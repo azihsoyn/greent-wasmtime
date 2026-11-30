@@ -1,0 +1,291 @@
+//! M:N runtime: every wasi-threads thread is its own Store + Instance running as
+//! one tokio task; all instances import the same SharedMemory.
+//! `__stack_pointer` / `__tls_base` are per-instance globals that wasi-libc's
+//! `wasi_thread_start` points at the stack and TLS block `pthread_create` allocated.
+
+use std::io::Write;
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use tokio::sync::Notify;
+use wasmtime::{Caller, Engine, ExternType, InstancePre, Linker, Module, SharedMemory, Store, UpdateDeadline};
+
+use crate::guest_memory::GuestMemory;
+use crate::parker::Parker;
+use crate::rewrite::{IMPORT_MODULE, NOTIFY, WAIT32, WAIT64};
+use crate::sched::yield_global;
+
+const WASI: &str = "wasi_snapshot_preview1";
+const ERRNO_SUCCESS: i32 = 0;
+const ERRNO_BADF: i32 = 8;
+const ERRNO_INVAL: i32 = 28;
+const CLOCK_REALTIME: i32 = 0;
+const CLOCK_MONOTONIC: i32 = 1;
+const FD_STDOUT: i32 = 1;
+const FD_STDERR: i32 = 2;
+/// wasi-threads: thread ids are positive and fit in 29 bits; negative means failure.
+const MAX_TID: i32 = 0x1FFF_FFFF;
+const SPAWN_FAILED: i32 = -1;
+const IOVEC_SIZE: u32 = 8;
+
+#[derive(Default)]
+pub struct Stats {
+    pub threads_spawned: AtomicU64,
+    pub preemptions: AtomicU64,
+    pub parks: AtomicU64,
+    pub wait_not_equal: AtomicU64,
+    pub notifies_woken: AtomicU64,
+}
+
+#[derive(Debug)]
+pub struct ProcExit(pub i32);
+
+impl std::fmt::Display for ProcExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "proc_exit({})", self.0)
+    }
+}
+
+impl std::error::Error for ProcExit {}
+
+pub struct Shared {
+    engine: Engine,
+    memory: GuestMemory,
+    pre: OnceLock<InstancePre<Host>>,
+    parker: Parker,
+    next_tid: AtomicI32,
+    started: Instant,
+    /// First exit status wins; any thread trapping or calling proc_exit ends the process.
+    exit: OnceLock<i32>,
+    exit_notify: Notify,
+    pub stats: Stats,
+}
+
+pub struct Host {
+    shared: Arc<Shared>,
+}
+
+impl Shared {
+    fn set_exit(&self, result: wasmtime::Result<()>) {
+        let code = match result {
+            Ok(()) => return,
+            Err(e) => match e.downcast_ref::<ProcExit>() {
+                Some(ProcExit(code)) => *code,
+                None => {
+                    eprintln!("mnwasm: guest thread trapped: {e:?}");
+                    1
+                }
+            },
+        };
+        if self.exit.set(code).is_ok() {
+            self.exit_notify.notify_one();
+        }
+    }
+}
+
+fn new_store(shared: &Arc<Shared>) -> Store<Host> {
+    let mut store = Store::new(&shared.engine, Host { shared: shared.clone() });
+    store.set_epoch_deadline(1);
+    store.epoch_deadline_callback(|s| {
+        s.data().shared.stats.preemptions.fetch_add(1, Ordering::Relaxed);
+        Ok(UpdateDeadline::YieldCustom(1, Box::pin(yield_global())))
+    });
+    store
+}
+
+fn spawn_thread(shared: &Arc<Shared>, start_arg: i32) -> i32 {
+    let tid = shared.next_tid.fetch_add(1, Ordering::Relaxed);
+    if tid > MAX_TID {
+        return SPAWN_FAILED;
+    }
+    shared.stats.threads_spawned.fetch_add(1, Ordering::Relaxed);
+    let shared = shared.clone();
+    tokio::spawn(async move {
+        let result = async {
+            let mut store = new_store(&shared);
+            let pre = shared.pre.get().expect("InstancePre is set before any guest runs");
+            let instance = pre.instantiate_async(&mut store).await?;
+            let start = instance.get_typed_func::<(i32, i32), ()>(&mut store, "wasi_thread_start")?;
+            start.call_async(&mut store, (tid, start_arg)).await
+        }
+        .await;
+        shared.set_exit(result);
+    });
+    tid
+}
+
+fn timeout_from_ns(ns: i64) -> Option<Duration> {
+    u64::try_from(ns).ok().map(Duration::from_nanos)
+}
+
+fn effective_addr(addr: i32, offset: i32) -> u64 {
+    u64::from(addr as u32) + u64::from(offset as u32)
+}
+
+fn add_atomics(linker: &mut Linker<Host>) -> wasmtime::Result<()> {
+    linker.func_wrap_async(
+        IMPORT_MODULE,
+        WAIT32,
+        |caller: Caller<'_, Host>, (addr, expected, timeout, offset): (i32, i32, i64, i32)| {
+            let shared = caller.data().shared.clone();
+            Box::new(async move {
+                let addr = effective_addr(addr, offset);
+                let cell = shared.memory.atomic_u32(addr)?;
+                let r = shared
+                    .parker
+                    .wait(addr, || cell.load(Ordering::SeqCst) == expected as u32, timeout_from_ns(timeout))
+                    .await;
+                record_wait(&shared.stats, r);
+                Ok(r)
+            })
+        },
+    )?;
+    linker.func_wrap_async(
+        IMPORT_MODULE,
+        WAIT64,
+        |caller: Caller<'_, Host>, (addr, expected, timeout, offset): (i32, i64, i64, i32)| {
+            let shared = caller.data().shared.clone();
+            Box::new(async move {
+                let addr = effective_addr(addr, offset);
+                let cell = shared.memory.atomic_u64(addr)?;
+                let r = shared
+                    .parker
+                    .wait(addr, || cell.load(Ordering::SeqCst) == expected as u64, timeout_from_ns(timeout))
+                    .await;
+                record_wait(&shared.stats, r);
+                Ok(r)
+            })
+        },
+    )?;
+    linker.func_wrap(
+        IMPORT_MODULE,
+        NOTIFY,
+        |caller: Caller<'_, Host>, addr: i32, count: i32, offset: i32| -> wasmtime::Result<i32> {
+            let shared = &caller.data().shared;
+            let addr = effective_addr(addr, offset);
+            // the instruction traps on out-of-bounds / misaligned addresses even with no waiters
+            shared.memory.atomic_u32(addr)?;
+            let woken = shared.parker.notify(addr, count as u32);
+            shared.stats.notifies_woken.fetch_add(u64::from(woken), Ordering::Relaxed);
+            Ok(woken as i32)
+        },
+    )?;
+    Ok(())
+}
+
+fn record_wait(stats: &Stats, r: i32) {
+    if r == crate::parker::WAIT_NOT_EQUAL {
+        stats.wait_not_equal.fetch_add(1, Ordering::Relaxed);
+    } else {
+        stats.parks.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn add_wasi(linker: &mut Linker<Host>) -> wasmtime::Result<()> {
+    linker.func_wrap(WASI, "environ_sizes_get", |caller: Caller<'_, Host>, count: i32, size: i32| {
+        let mem = &caller.data().shared.memory;
+        mem.write_u32(count as u32, 0)?;
+        mem.write_u32(size as u32, 0)?;
+        wasmtime::Result::Ok(ERRNO_SUCCESS)
+    })?;
+    linker.func_wrap(WASI, "environ_get", |_: Caller<'_, Host>, _environ: i32, _buf: i32| ERRNO_SUCCESS)?;
+    linker.func_wrap(
+        WASI,
+        "clock_time_get",
+        |caller: Caller<'_, Host>, id: i32, _precision: i64, out: i32| -> wasmtime::Result<i32> {
+            let shared = &caller.data().shared;
+            let ns = match id {
+                CLOCK_REALTIME => SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(),
+                CLOCK_MONOTONIC => shared.started.elapsed().as_nanos(),
+                _ => return Ok(ERRNO_INVAL),
+            };
+            shared.memory.write_u64(out as u32, ns as u64)?;
+            Ok(ERRNO_SUCCESS)
+        },
+    )?;
+    linker.func_wrap(
+        WASI,
+        "fd_write",
+        |caller: Caller<'_, Host>, fd: i32, iovs: i32, iovs_len: i32, nwritten: i32| -> wasmtime::Result<i32> {
+            let mem = &caller.data().shared.memory;
+            let mut buf = Vec::new();
+            for i in 0..iovs_len as u32 {
+                let iov = iovs as u32 + i * IOVEC_SIZE;
+                buf.extend(mem.read(mem.read_u32(iov)?, mem.read_u32(iov + 4)?)?);
+            }
+            match fd {
+                FD_STDOUT => std::io::stdout().lock().write_all(&buf)?,
+                FD_STDERR => std::io::stderr().lock().write_all(&buf)?,
+                _ => return Ok(ERRNO_BADF),
+            }
+            mem.write_u32(nwritten as u32, buf.len() as u32)?;
+            Ok(ERRNO_SUCCESS)
+        },
+    )?;
+    linker.func_wrap(WASI, "proc_exit", |_: Caller<'_, Host>, code: i32| -> wasmtime::Result<()> {
+        Err(wasmtime::Error::new(ProcExit(code)))
+    })?;
+    linker.func_wrap_async(WASI, "sched_yield", |_: Caller<'_, Host>, (): ()| {
+        Box::new(async {
+            yield_global().await;
+            ERRNO_SUCCESS
+        })
+    })?;
+    linker.func_wrap("wasi", "thread-spawn", |caller: Caller<'_, Host>, start_arg: i32| {
+        spawn_thread(&caller.data().shared, start_arg)
+    })?;
+    Ok(())
+}
+
+/// Runs `_start` and returns the process exit code once it returns or any thread exits the process.
+pub async fn run(engine: Engine, module: Module) -> wasmtime::Result<(i32, Arc<Shared>)> {
+    let memory_ty = module
+        .imports()
+        .find_map(|i| match i.ty() {
+            ExternType::Memory(m) if i.module() == "env" && i.name() == "memory" => Some(m),
+            _ => None,
+        })
+        .ok_or_else(|| wasmtime::Error::msg("guest must import env.memory (build for wasm32-wasip1-threads)"))?;
+    let memory = SharedMemory::new(&engine, memory_ty)?;
+
+    let shared = Arc::new(Shared {
+        engine: engine.clone(),
+        memory: GuestMemory(memory.clone()),
+        pre: OnceLock::new(),
+        parker: Parker::default(),
+        next_tid: AtomicI32::new(1),
+        started: Instant::now(),
+        exit: OnceLock::new(),
+        exit_notify: Notify::new(),
+        stats: Stats::default(),
+    });
+
+    let mut store = new_store(&shared);
+    let mut linker = Linker::new(&engine);
+    add_wasi(&mut linker)?;
+    add_atomics(&mut linker)?;
+    // SharedMemory is not tied to a store, so defining it once serves every thread's store.
+    linker.define(&store, "env", "memory", memory)?;
+    let pre = linker.instantiate_pre(&module)?;
+    let _ = shared.pre.set(pre.clone());
+
+    let main_shared = shared.clone();
+    let main = tokio::spawn(async move {
+        let result = async {
+            let instance = pre.instantiate_async(&mut store).await?;
+            let start = instance.get_typed_func::<(), ()>(&mut store, "_start")?;
+            start.call_async(&mut store, ()).await
+        }
+        .await;
+        main_shared.set_exit(result);
+        // returning from _start exits the process even if other threads still run
+        let _ = main_shared.exit.set(0);
+        main_shared.exit_notify.notify_one();
+    });
+
+    shared.exit_notify.notified().await;
+    drop(main);
+    let code = *shared.exit.get().expect("exit is set before notify");
+    Ok((code, shared))
+}

@@ -724,6 +724,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "tokio",
+ "wasm-encoder",
+ "wasmparser",
  "wasmtime",
 ]
 

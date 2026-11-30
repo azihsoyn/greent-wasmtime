@@ -1,0 +1,59 @@
+//! Bounds- and alignment-checked host access to the guest's shared linear memory.
+//! Guests may race with these accesses, as with any shared-memory host call.
+
+use std::sync::atomic::{AtomicU32, AtomicU64};
+
+use wasmtime::{SharedMemory, Trap};
+
+pub struct GuestMemory(pub SharedMemory);
+
+impl GuestMemory {
+    fn ptr(&self, addr: u64, len: u64, align: u64) -> wasmtime::Result<*mut u8> {
+        let end = addr.checked_add(len).ok_or(Trap::MemoryOutOfBounds)?;
+        if end > self.0.data_size() as u64 {
+            return Err(Trap::MemoryOutOfBounds.into());
+        }
+        if addr % align != 0 {
+            return Err(Trap::HeapMisaligned.into());
+        }
+        Ok(self.0.data()[addr as usize].get())
+    }
+
+    pub fn atomic_u32(&self, addr: u64) -> wasmtime::Result<&AtomicU32> {
+        // SAFETY: in bounds and 4-byte aligned; shared memory is never unmapped while we hold it.
+        Ok(unsafe { &*self.ptr(addr, 4, 4)?.cast::<AtomicU32>() })
+    }
+
+    pub fn atomic_u64(&self, addr: u64) -> wasmtime::Result<&AtomicU64> {
+        // SAFETY: in bounds and 8-byte aligned; shared memory is never unmapped while we hold it.
+        Ok(unsafe { &*self.ptr(addr, 8, 8)?.cast::<AtomicU64>() })
+    }
+
+    pub fn read(&self, addr: u32, len: u32) -> wasmtime::Result<Vec<u8>> {
+        let src = self.ptr(u64::from(addr), u64::from(len), 1)?;
+        let mut out = vec![0; len as usize];
+        // SAFETY: src..src+len is in bounds (checked above).
+        unsafe { std::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), out.len()) };
+        Ok(out)
+    }
+
+    pub fn read_u32(&self, addr: u32) -> wasmtime::Result<u32> {
+        let p = self.ptr(u64::from(addr), 4, 1)?;
+        // SAFETY: in bounds (checked above); wasm pointers need not be aligned.
+        Ok(u32::from_le(unsafe { p.cast::<u32>().read_unaligned() }))
+    }
+
+    pub fn write_u32(&self, addr: u32, v: u32) -> wasmtime::Result<()> {
+        let p = self.ptr(u64::from(addr), 4, 1)?;
+        // SAFETY: in bounds (checked above).
+        unsafe { p.cast::<u32>().write_unaligned(v.to_le()) };
+        Ok(())
+    }
+
+    pub fn write_u64(&self, addr: u32, v: u64) -> wasmtime::Result<()> {
+        let p = self.ptr(u64::from(addr), 8, 1)?;
+        // SAFETY: in bounds (checked above).
+        unsafe { p.cast::<u64>().write_unaligned(v.to_le()) };
+        Ok(())
+    }
+}
