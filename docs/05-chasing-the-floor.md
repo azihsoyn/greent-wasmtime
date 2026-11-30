@@ -22,7 +22,7 @@
 | 終わったスレッドの Store + Instance を次の spawn で使い回す | spawnloop 約 11 倍。wasi-threads のモジュールではスレッドごとの状態は `__stack_pointer` / `__tls_base` だけで、どちらも `wasi_thread_start` が設定し直すので安全 | `src/runtime.rs` |
 | ファイバーのスタックを OS に返さず使い回す（`Config::with_host_stack`） | spawn 1 万本 167 → 58ms。毎回の mmap / mprotect / munmap がほぼ半分を占めていた | `src/stack_cache.rs` |
 | tokio をやめて Go 型のスケジューラにする（runnext、FIFO のローカルキュー、グローバルキュー、spin しているワーカーがいれば起こさない） | park 1 回 約 17% 減（ワーカー 1 本） | `src/executor.rs` |
-| wasmtime に `Caller::block_on_poll` を足し、wait を同期のホスト関数にする（async のホスト関数は呼ぶたびに Future を Box に 2 回包む） | ワーカー 1 本で約 15% 減 | `patches/wasmtime-51-block-on-poll.patch` |
+| wasmtime に `Caller::block_on_poll` を足し、wait を同期のホスト関数にする（async のホスト関数は呼ぶたびに Future を Box に 2 回包む） | ワーカー 1 本で約 15% 減 | `patches/wasmtime-main-block-on-poll.patch` |
 | park の表のロックを `parking_lot` に | ワーカー 16 本で約 20% 減 | `src/parker.rs` |
 | 起こすための channel を作らず、スレッドごとの札（128 バイトに揃えた）を使い回す | 数 % | `src/parker.rs` |
 | 借用の waker（参照カウントに触らない） | 数 % | `src/executor.rs` |

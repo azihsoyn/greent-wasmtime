@@ -103,7 +103,7 @@ C の stdio に要る `fd_close` / `fd_seek` / `fd_fdstat_get`（標準入出力
 - wasmtime 51 が出した Mandelbrot の内側のループは、確認を入れると x・y・cx・cy を毎回スタックに書いて読み直していた（`stur` / `ldur`）。確認に引っかかったときに呼ぶランタイムの関数がレジスタを壊すので、その退避をめったに通らない側ではなく、ループ全体でやる形になっていた。メモリの往復が計算の依存の連鎖に毎回入るので、ほぼ 2 倍になる
 - 同じ命令の並び（確認あり／なし／確認の位置や形を変えたもの）をインライン asm でネイティブに走らせると、どれも約 1,580ms で差がない。ループの開始位置を 64 バイトの中で 4 バイトずつずらしても変わらない。epoch のカウンタを書き換えるタイマーの間隔（1ms と 1s）も関係ない
 - wasmtime main では退避が消えていた。`git bisect`（v51.0.0 の分岐点から main までの 170 コミット）で、直したのは [wasmtime#15331](https://github.com/bytecodealliance/wasmtime/pull/15331)「Update regalloc2 to v0.15.3」と特定した。regalloc2 0.15.3 は「どのブロックが cold か」を `is_block_cold` で教えてもらえるようになり（[regalloc2#279](https://github.com/bytecodealliance/regalloc2/pull/279)）、#15331 の Cranelift 側がそれを実装した。greent の依存も regalloc2 0.15.3 だったが、cranelift-codegen 0.138.0 は教えていないので、全部 hot とみなされていた
-- #15331 の cranelift-codegen の部分（`machinst/vcode.rs`、`is_block_cold` と、cold なブロックの前の退避命令のソース位置の付け直し）を 0.138.0 に当てた（`patches/cranelift-codegen-0.138-tell-regalloc-cold-blocks.patch`）。#15329、#15161、#15241 だけを当てても退避は消えなかった
+- #15331 の cranelift-codegen の部分（`machinst/vcode.rs`、`is_block_cold` と、cold なブロックの前の退避命令のソース位置の付け直し）を 0.138.0 に当てた（Wasmtime main は #15331 を含むので、このパッチは消した。コミット 19f264f に残っている）。#15329、#15161、#15241 だけを当てても退避は消えなかった
 
 当てた後（Mandelbrot 1600x1200、8 スレッド、3 回）:
 
