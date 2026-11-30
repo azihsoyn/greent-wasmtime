@@ -1,0 +1,111 @@
+name: Bench
+
+# Shared runners share CPUs with other jobs, so treat the numbers as rough.
+on:
+  workflow_dispatch:
+    inputs:
+      repeat:
+        description: Runs per configuration (the median is reported)
+        default: "5"
+      workers:
+        description: Workers for the M:N greent run (0 = number of CPUs)
+        default: "0"
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: "1.98.0"
+  CARGO_TERM_COLOR: always
+  WASMTIME46_VERSION: "46.0.0"
+  WASI_SDK_VERSION: "34.0"
+
+jobs:
+  bench:
+    name: bench (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            wasmtime46: x86_64-linux
+            wasmtime46_sha256: 2acc86341edd9ad8b6b8d0cbcea2bd0b1928b0b363c0a76f41ba56f33d9fd7bf
+            wasi_sdk: x86_64-linux
+            wasi_sdk_sha256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4
+          - os: ubuntu-24.04-arm
+            wasmtime46: aarch64-linux
+            wasmtime46_sha256: 9b2fd1fb7d5e735f9d8d728ccd67f594eb3d8884c12d913dd3780987cbd7f1f6
+            wasi_sdk: arm64-linux
+            wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971
+          - os: macos-15
+            wasmtime46: aarch64-macos
+            wasmtime46_sha256: ab4bdab6ea42a3245cda91cdc6e0430491c4b78ecd643406fc1764ccddbdcd25
+            wasi_sdk: arm64-macos
+            wasi_sdk_sha256: 9c59398106b417f8f14913380fdf0097a8cc0ff4af9eb3ce0065a859e88d49e9
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: bench-${{ matrix.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'patches/**', 'scripts/vendor-wasmtime.sh') }}
+
+      - name: Download Wasmtime 46 and wasi-sdk
+        env:
+          WASMTIME46_TARBALL: wasmtime-v${{ env.WASMTIME46_VERSION }}-${{ matrix.wasmtime46 }}.tar.xz
+          WASMTIME46_SHA256: ${{ matrix.wasmtime46_sha256 }}
+          WASI_SDK_TARBALL: wasi-sdk-${{ env.WASI_SDK_VERSION }}-${{ matrix.wasi_sdk }}.tar.gz
+          WASI_SDK_SHA256: ${{ matrix.wasi_sdk_sha256 }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/tools"
+          cd "$RUNNER_TEMP/tools"
+          curl -fsSL -o "$WASMTIME46_TARBALL" \
+            "https://github.com/bytecodealliance/wasmtime/releases/download/v$WASMTIME46_VERSION/$WASMTIME46_TARBALL"
+          curl -fsSL -o "$WASI_SDK_TARBALL" \
+            "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${WASI_SDK_VERSION%.*}/$WASI_SDK_TARBALL"
+          printf '%s  %s\n%s  %s\n' \
+            "$WASMTIME46_SHA256" "$WASMTIME46_TARBALL" "$WASI_SDK_SHA256" "$WASI_SDK_TARBALL" | shasum -a 256 -c -
+          tar -xf "$WASMTIME46_TARBALL"
+          tar -xf "$WASI_SDK_TARBALL"
+          echo "WASMTIME46=$PWD/${WASMTIME46_TARBALL%.tar.xz}/wasmtime" >> "$GITHUB_ENV"
+          echo "WASI_SDK=$PWD/${WASI_SDK_TARBALL%.tar.gz}" >> "$GITHUB_ENV"
+
+      - name: Vendor patched wasmtime
+        run: scripts/vendor-wasmtime.sh
+
+      - name: Build greent
+        run: cargo build --release --locked
+
+      # The cooperative-threads column needs a Wasmtime main CLI; build it from
+      # the same pinned commit greent uses.
+      - name: Build Wasmtime main CLI
+        run: |
+          cd vendor/wasmtime-src
+          cargo build --release --locked --bin wasmtime --target-dir "$GITHUB_WORKSPACE/target/wasmtime-cli"
+
+      - name: Build benchmark guests
+        run: guests/cbench/build.sh
+
+      - name: Run benchmark
+        shell: bash
+        env:
+          REPEAT: ${{ inputs.repeat }}
+          WORKERS: ${{ inputs.workers }}
+        run: |
+          cpus=$(getconf _NPROCESSORS_ONLN)
+          if [ "$WORKERS" = 0 ]; then WORKERS=$cpus; fi
+          {
+            echo "### ${{ matrix.os }} ($(uname -sm), $cpus CPUs)"
+            echo
+            python3 scripts/compare-coop.py --markdown --repeat "$REPEAT" --workers "$WORKERS" \
+              --wasmtime46 "$WASMTIME46" --wasmtime-main target/wasmtime-cli/release/wasmtime
+          } | tee -a "$GITHUB_STEP_SUMMARY"

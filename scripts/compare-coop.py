@@ -5,6 +5,7 @@ cooperative threads (WASIp3, wasi-libc experimental-coop-threads). Guest-reporte
 times, round-robin, median of N.
 
 usage: scripts/compare-coop.py --wasmtime46 PATH --wasmtime-main PATH [--repeat N]
+                               [--workers N] [--markdown]
 """
 import argparse, os, re, statistics, subprocess
 
@@ -39,14 +40,17 @@ def main():
     ap.add_argument("--wasmtime46", required=True)
     ap.add_argument("--wasmtime-main", required=True)
     ap.add_argument("--repeat", type=int, default=5)
+    ap.add_argument("--workers", type=int, default=8, help="workers for the M:N greent run")
+    ap.add_argument("--markdown", action="store_true", help="print one Markdown table")
     a = ap.parse_args()
     wasip1 = os.path.join(OUT, "bench-wasip1-threads.wasm")
+    table = []
     for wl in WORKLOADS:
         cfgs = [
             ("native", [os.path.join(OUT, "bench-native"), *wl]),
             ("wasmtime46 1:1", [a.wasmtime46, "run", "-W", "threads=y,shared-memory=y", "-S", "threads=y", wasip1, *wl]),
             ("greent 1 worker", [GREENT, "--workers", "1", wasip1, *wl]),
-            ("greent 8 workers", [GREENT, "--workers", "8", wasip1, *wl]),
+            (f"greent {a.workers} workers", [GREENT, "--workers", str(a.workers), wasip1, *wl]),
             ("wasmtime coop", [a.wasmtime_main, "run", *COOP_FLAGS, os.path.join(OUT, "bench-coop.wasm"), *wl]),
         ]
         res, err = {c: [] for c, _ in cfgs}, {}
@@ -54,10 +58,18 @@ def main():
             for c, cmd in cfgs:
                 t, e = run(cmd)
                 (res[c].append(t) if t is not None else err.__setitem__(c, e))
-        print("== " + " ".join(wl))
-        for c, _ in cfgs:
-            v = res[c]
-            print(f"   {c:<17} " + (f"median {statistics.median(v):9.2f} ms" if v else f"failed: {err.get(c)}"))
+        cells = [f"{statistics.median(res[c]):.1f}" if res[c] else f"failed: {err.get(c)}" for c, _ in cfgs]
+        table.append((" ".join(wl), [c for c, _ in cfgs], cells))
+        if not a.markdown:
+            print("== " + " ".join(wl))
+            for (c, _), cell in zip(cfgs, cells):
+                print(f"   {c:<17} " + (f"median {cell:>9} ms" if res[c] else cell))
+    if a.markdown:
+        print(f"Median of {a.repeat} runs, ms (guest-reported)\n")
+        print("| workload | " + " | ".join(table[0][1]) + " |")
+        print("| --- |" + " ---: |" * len(table[0][1]))
+        for wl, _, cells in table:
+            print(f"| {wl} | " + " | ".join(cells) + " |")
 
 
 if __name__ == "__main__":
