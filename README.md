@@ -6,7 +6,7 @@
 
 It takes an unmodified `wasm32-wasip1-threads` program (Rust `std::thread`, C pthreads) and schedules its threads M:N: many Wasm threads on a few OS threads. Each Wasm thread runs on a Wasmtime async fiber. `memory.atomic.wait` parks only the fiber, not the OS thread, and epoch interruption preempts threads that never block.
 
-> **Status: research project.** This is not an official Bytecode Alliance or Wasmtime project and is not affiliated with them. It depends on a patched Wasmtime 51, supports only a handful of WASI functions (args, environ, clocks, stdio output, exit, yield), and the direct fiber-to-fiber switch is implemented for aarch64 only (other targets fall back to switching through the scheduler). The research notes in `docs/` are in Japanese.
+> **Status: research project.** This is not an official Bytecode Alliance or Wasmtime project and is not affiliated with them. It depends on a patched Wasmtime (a pinned commit of `main`), supports only a handful of WASI functions (args, environ, clocks, stdio output, exit, yield), and the direct fiber-to-fiber switch is implemented for aarch64 only (other targets fall back to switching through the scheduler). The research notes in `docs/` are in Japanese.
 
 ## Results
 
@@ -19,7 +19,7 @@ All numbers below are guest-measured medians on an 18-core Apple Silicon machine
 | spawn + join 10,000 threads | 325 ms | 156 ms | 30.9 ms | 32.0 ms |
 | Mandelbrot 1600x1200, 8 threads | 205 ms | 203 ms | 200 ms | 1,583 ms |
 
-Compute runs at native speed with preemption enabled. That needed the cold-block hint described below.
+Compute runs at native speed with preemption enabled (on Wasmtime 51 this needed a backport of [wasmtime#15331](https://github.com/bytecodealliance/wasmtime/pull/15331); `main` already has it).
 
 ## How it works
 
@@ -31,20 +31,19 @@ Compute runs at native speed with preemption enabled. That needed the cold-block
 
 ## Patches to Wasmtime
 
-`patches/` holds changes to crates from crates.io. `scripts/vendor-wasmtime.sh` applies them into `vendor/`, and `Cargo.toml` points `[patch.crates-io]` at that directory.
+`scripts/vendor-wasmtime.sh` fetches Wasmtime at the commit pinned in the script into `vendor/wasmtime-src` and applies `patches/`. `Cargo.toml` depends on that checkout.
 
 | patch | what it does |
 | --- | --- |
-| `wasmtime-51-block-on-poll.patch` | `Caller::block_on_poll`: suspend the current fiber from a sync host function until a future is ready |
-| `wasmtime-51-fiber-handoff.patch`, `wasmtime-internal-fiber-51-handoff.patch` | Switch directly from one fiber to another (aarch64 assembly) |
-| `cranelift-codegen-0.138-tell-regalloc-cold-blocks.patch` | Backport of part of [wasmtime#15331](https://github.com/bytecodealliance/wasmtime/pull/15331): tell regalloc2 which blocks are cold, so the epoch check's slow path no longer forces spills inside hot loops (this halved Mandelbrot time) |
+| `wasmtime-main-block-on-poll.patch` | `Caller::block_on_poll`: suspend the current fiber from a sync host function until a future is ready |
+| `wasmtime-main-fiber-handoff.patch`, `wasmtime-fiber-main-handoff.patch` | Switch directly from one fiber to another (aarch64 assembly) |
 
 ## Build and run
 
-Requires Rust 1.97+ (the MSRV of Wasmtime 51) with the `wasm32-wasip1-threads` target.
+Requires Rust 1.98+ (the MSRV of Wasmtime `main`) with the `wasm32-wasip1-threads` target.
 
 ```sh
-scripts/vendor-wasmtime.sh            # copy and patch wasmtime / fiber / cranelift-codegen into vendor/
+scripts/vendor-wasmtime.sh            # fetch wasmtime at the pinned commit and patch it into vendor/
 cargo build --release
 (cd guests/threads-basic && cargo build --release --target wasm32-wasip1-threads)
 ./target/release/greent --workers 4 guests/threads-basic/target/wasm32-wasip1-threads/release/threads_basic.wasm
