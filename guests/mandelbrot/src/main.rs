@@ -4,6 +4,8 @@
 //! compared byte for byte.
 //!
 //! usage: mandelbrot WIDTH HEIGHT MAX_ITER THREADS > out.pgm
+//! THREADS=0 renders on the main thread without spawning (for runtimes or
+//! targets without threads, e.g. wasm32-wasip1).
 
 use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -54,9 +56,21 @@ fn fnv1a(data: &[u8]) -> u64 {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let (width, height) = (arg(&args, 1, "WIDTH"), arg(&args, 2, "HEIGHT"));
-    let (max_iter, threads) = (arg(&args, 3, "MAX_ITER"), arg(&args, 4, "THREADS").max(1));
+    let (max_iter, threads) = (arg(&args, 3, "MAX_ITER"), arg(&args, 4, "THREADS"));
 
     let started = Instant::now();
+    if threads == 0 {
+        let image: Vec<u8> = (0..height).flat_map(|row| render_row(row, width, height, max_iter)).collect();
+        let elapsed = started.elapsed();
+        let mut out = std::io::stdout().lock();
+        write!(out, "P5\n{width} {height}\n255\n").unwrap();
+        out.write_all(&image).unwrap();
+        eprintln!(
+            "mandelbrot {width}x{height} max_iter={max_iter} threads=0 render={elapsed:?} fnv1a={:016x}",
+            fnv1a(&image)
+        );
+        return;
+    }
     let next_row = Arc::new(AtomicUsize::new(0));
     let (tx, rx) = mpsc::channel::<(usize, usize, Vec<u8>)>();
     let workers: Vec<_> = (0..threads)

@@ -98,6 +98,24 @@ fn timeouts(pairs: u64, rounds: u64) {
     }
 }
 
+/// One thread computes for CPU_ITERS iterations while a pingpong pair does
+/// ROUNDS round trips; reports how long the pair took. Without preemption on
+/// a single worker, the pair cannot run until the compute thread finishes.
+fn starve(cpu_iters: u64, rounds: u64) {
+    let hog = spawn(move || {
+        let mut x = 1u64;
+        for i in 0..cpu_iters {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(i);
+        }
+        std::hint::black_box(x);
+    });
+    let started = Instant::now();
+    pingpong(1, rounds);
+    let pair = started.elapsed();
+    hog.join().unwrap();
+    println!("starve pair_done_after={pair:?} total={:?}", started.elapsed());
+}
+
 /// T threads do W iterations of pure arithmetic each.
 fn cpu(threads: u64, work: u64) {
     let handles: Vec<_> = (0..threads)
@@ -125,6 +143,7 @@ fn main() {
         Some("pingpong") => pingpong(arg(&args, 2), arg(&args, 3)),
         Some("cpu") => cpu(arg(&args, 2), arg(&args, 3)),
         Some("timeouts") => timeouts(arg(&args, 2), arg(&args, 3)),
+        Some("starve") => starve(arg(&args, 2), arg(&args, 3)),
         _ => panic!("usage: stress spawn N | spawnloop N ROUNDS | pingpong PAIRS ROUNDS | cpu THREADS WORK | timeouts PAIRS ROUNDS"),
     }
     println!("{} {:?}", args[1..].join(" "), started.elapsed());

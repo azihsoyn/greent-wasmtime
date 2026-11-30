@@ -35,3 +35,43 @@ wasmtime では、この確認を安くする PR が進んでいる: [#12990 MMU
 ## 比べていないもの
 
 WAMR（iwasm、wasi-threads 対応）は、ビルドに必要な手順（venv に cmake を入れ、ソースを取ってきてビルド）が自動の安全確認で止められたので比べていない。この Mac で手軽に使える WAMR はインタプリタなので、計算の速さでは大きく差が付く。
+
+## 割り込みなしのモードと、#12990 の MMU 方式（同じ日の続き）
+
+### wasmtime が速いのは epoch を使っていないから
+
+wasmtime 46 の CLI が Mandelbrot でネイティブと同じ速さなのは、既定で epoch interruption を有効にしていないから（#12990 とは関係ない）。PR #12990 のブランチ（wasmtime 50.0.0-dev）の CLI で、スレッドなしの Mandelbrot（`wasm32-wasip1`、`THREADS=0`）を比べると、epoch を有効にした wasmtime でも mnwasm と同じだけ遅くなる。
+
+| 実行（macOS、1 スレッド） | 描画時間 |
+| --- | --- |
+| 確認なし | 1.51〜1.56s |
+| `-W epoch-interruption=y,timeout=600s` | 2.79〜2.84s（+83%） |
+
+### 割り込みなしのモード（`MNWASM_EPOCH=false`）
+
+| 実行（Mandelbrot、8 スレッド、8 コア） | 描画時間 |
+| --- | --- |
+| ネイティブ | 219ms |
+| wasmtime 46（1:1） | 236ms |
+| mnwasm 8 ワーカー、割り込みあり | 455ms |
+| mnwasm 8 ワーカー、割り込みなし | 225ms |
+
+代わりに、計算だけを続けるスレッドに割り込めなくなる。ワーカー 1 本で、計算だけのスレッド（1e9 回のループ）と pingpong の組（1,000 往復）を同時に走らせる（`stress starve`）と:
+
+| 実行 | pingpong が終わるまで |
+| --- | --- |
+| mnwasm、割り込みあり | 1.3〜1.5ms |
+| mnwasm、割り込みなし | 127〜131ms（計算のスレッドが終わるまで待たされる） |
+| wasmtime 46（1:1、OS が割り込む） | 5.7ms |
+
+### #12990 の MMU 方式
+
+MMU 方式は Linux（x86_64 / aarch64）専用で、macOS では `MMU interruption is supported only on x86_64 and aarch64 linux` で失敗する。Docker の Linux arm64 コンテナの中で PR をビルドして測った（`scripts/mmu/bench-in-linux.sh`）。
+
+| 方式（Linux arm64 コンテナ、1 スレッド、3 回） | 描画時間 |
+| --- | --- |
+| 確認なし | 1.58〜1.60s |
+| epoch 方式 | 2.88〜2.92s（+83%） |
+| MMU 方式 | 1.59〜1.62s（+1% 未満） |
+
+短いループで epoch 方式の負担は 83%、MMU 方式では 1% 未満。mnwasm に取り込めば、割り込みを保ったまま計算も wasmtime 並みにできる見込み。ただし MMU 方式は Linux だけで、PR は wasmtime 50.0.0-dev が土台（mnwasm は 51.0.0 に Cranelift 以外のパッチを当てている）。
