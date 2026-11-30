@@ -3,6 +3,11 @@
 //!
 //! The memarg offset is pushed as an extra trailing i32 argument because the
 //! address operand sits under the other operands and cannot be adjusted in place.
+//!
+//! A module that defines its own memory (a plain `wasm32-wasip1` program) gets
+//! that memory turned into a shared `env.memory` import, so it runs on the same
+//! machinery as a threads module. Plain loads and stores compile the same way
+//! for shared and unshared memories.
 
 use wasm_encoder::reencode::{Error, Reencode};
 use wasm_encoder::{EntityType, Function, Instruction, ValType};
@@ -12,6 +17,9 @@ pub const IMPORT_MODULE: &str = "greent";
 pub const WAIT32: &str = "wait32";
 pub const WAIT64: &str = "wait64";
 pub const NOTIFY: &str = "notify";
+
+/// Maximum for a converted memory that declares none: shared memories need one.
+const MAX_PAGES_32: u64 = 1 << 16;
 
 /// (name, params, results) in the order the imports are appended.
 const HOST_IMPORTS: [(&str, &[ValType], &[ValType]); 3] = [
@@ -26,12 +34,14 @@ const ADDED: u32 = HOST_IMPORTS.len() as u32;
 #[derive(Debug)]
 pub enum RewriteError {
     MultiMemory,
+    NoImports,
 }
 
 impl std::fmt::Display for RewriteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::MultiMemory => write!(f, "atomic wait/notify on anything but memory 0 is not supported"),
+            Self::NoImports => write!(f, "a module that defines its memory must import at least one function (any WASI program does)"),
         }
     }
 }
@@ -39,6 +49,8 @@ impl std::fmt::Display for RewriteError {
 struct Rewriter {
     imported_funcs: u32,
     types: u32,
+    /// The module's own memory, to be imported as shared `env.memory` instead.
+    convert_memory: Option<wasm_encoder::MemoryType>,
 }
 
 impl Rewriter {
@@ -82,8 +94,23 @@ impl Reencode for Rewriter {
         section: wasmparser::ImportSectionReader<'_>,
     ) -> Result<(), Error<RewriteError>> {
         wasm_encoder::reencode::utils::parse_import_section(self, imports, section)?;
+        // Imported memories come before defined ones, so the converted memory keeps index 0.
+        if let Some(ty) = self.convert_memory {
+            imports.import("env", "memory", EntityType::Memory(ty));
+        }
         for (i, (name, _, _)) in HOST_IMPORTS.iter().enumerate() {
             imports.import(IMPORT_MODULE, name, EntityType::Function(self.types + i as u32));
+        }
+        Ok(())
+    }
+
+    fn parse_memory_section(
+        &mut self,
+        memories: &mut wasm_encoder::MemorySection,
+        section: wasmparser::MemorySectionReader<'_>,
+    ) -> Result<(), Error<RewriteError>> {
+        if self.convert_memory.is_none() {
+            wasm_encoder::reencode::utils::parse_memory_section(self, memories, section)?;
         }
         Ok(())
     }
@@ -115,6 +142,9 @@ pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<(Vec<u8>, usize)> {
     let mut imported_funcs = 0;
     let mut types = 0;
     let mut replaced = 0;
+    let mut has_imports = false;
+    let mut imported_memories = 0;
+    let mut defined_memories = Vec::new();
     for payload in Parser::new(0).parse_all(wasm) {
         match payload? {
             Payload::TypeSection(r) => {
@@ -124,9 +154,17 @@ pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<(Vec<u8>, usize)> {
             }
             Payload::ImportSection(r) => {
                 for imp in r.into_imports() {
-                    if matches!(imp?.ty, TypeRef::Func(_) | TypeRef::FuncExact(_)) {
-                        imported_funcs += 1;
+                    has_imports = true;
+                    match imp?.ty {
+                        TypeRef::Func(_) | TypeRef::FuncExact(_) => imported_funcs += 1,
+                        TypeRef::Memory(_) => imported_memories += 1,
+                        _ => {}
                     }
+                }
+            }
+            Payload::MemorySection(r) => {
+                for m in r {
+                    defined_memories.push(m?);
                 }
             }
             Payload::CodeSectionEntry(body) => {
@@ -146,8 +184,28 @@ pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<(Vec<u8>, usize)> {
         }
     }
 
+    let convert_memory = match (imported_memories, defined_memories.as_slice()) {
+        (0, [m]) => {
+            if m.memory64 {
+                wasmtime::bail!("64-bit memories are not supported");
+            }
+            if !has_imports {
+                return Err(wasmtime::Error::msg(RewriteError::NoImports.to_string()));
+            }
+            Some(wasm_encoder::MemoryType {
+                minimum: m.initial,
+                maximum: Some(m.maximum.unwrap_or(MAX_PAGES_32)),
+                memory64: false,
+                shared: true,
+                page_size_log2: m.page_size_log2,
+            })
+        }
+        (0, []) | (1, []) => None,
+        _ => wasmtime::bail!("modules with more than one memory are not supported"),
+    };
+
     let mut module = wasm_encoder::Module::new();
-    Rewriter { imported_funcs, types }
+    Rewriter { imported_funcs, types, convert_memory }
         .parse_core_module(&mut module, Parser::new(0), wasm)
         .map_err(|e| wasmtime::Error::msg(format!("rewrite failed: {e:?}")))?;
     Ok((module.finish(), replaced))

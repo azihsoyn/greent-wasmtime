@@ -18,7 +18,29 @@ const DEFAULT_EXECUTOR: &str = "mn";
 const DEFAULT_EVENT_INTERVAL: u32 = 1024;
 /// Set GREENT_DUMP_ADDRS=<path> to write every traced address (one hex per line).
 const DUMP_ADDRS_ENV: &str = "GREENT_DUMP_ADDRS";
-const USAGE: &str = "usage: greent [--workers N] [--tick-us N] [--stats] [--metrics] [--dir HOST[::GUEST]]... [--env KEY=VALUE]... <guest.wasm|guest.wat> [guest args...]";
+const USAGE: &str = "usage: greent [OPTIONS] <guest.wasm|guest.wat> [guest args...]";
+const HELP: &str = "\
+Runs a WebAssembly program with WASI preview 1, scheduling its threads
+(wasi-threads) as M:N green threads.
+
+usage: greent [OPTIONS] <guest.wasm|guest.wat> [guest args...]
+
+Options:
+  --dir HOST[::GUEST]   Give the guest the host directory HOST, named GUEST
+                        (default: the same as HOST). Repeatable.
+  --env KEY=VALUE       Set an environment variable for the guest. Repeatable.
+  --workers N           OS threads that run the green threads
+                        (default: the number of CPUs)
+  --tick-us N           Preemption tick in microseconds (default: 1000)
+  --stats               Print scheduler statistics to stderr on exit
+  --metrics             Print tokio scheduler metrics (GREENT_EXECUTOR=tokio)
+  -h, --help            Print this help
+  -V, --version         Print the version
+  --                    End of options; the next argument is the guest
+
+Options can also be written as --name=value. Everything after the guest
+path is passed to the guest. Environment variables named GREENT_* switch
+individual scheduler mechanisms for experiments (see the README).";
 
 struct Args {
     workers: usize,
@@ -29,41 +51,69 @@ struct Args {
     wasi: WasiCtxBuilder,
 }
 
-fn parse_args() -> wasmtime::Result<Args> {
+fn usage_error(msg: impl std::fmt::Display) -> wasmtime::Error {
+    wasmtime::Error::msg(format!("{msg}\n{USAGE}\nRun `greent --help` for the options."))
+}
+
+fn parse_number<T: std::str::FromStr>(name: &str, v: &str) -> wasmtime::Result<T> {
+    v.parse().map_err(|_| usage_error(format!("{name} takes a number, got `{v}`")))
+}
+
+/// `None` when --help or --version was handled.
+fn parse_args() -> wasmtime::Result<Option<Args>> {
     let mut workers = std::thread::available_parallelism()?.get();
     let mut tick = DEFAULT_TICK;
     let mut stats = false;
     let mut metrics = false;
-    let mut path = None;
     let mut wasi = WasiCtxBuilder::new();
     let mut it = std::env::args().skip(1);
-    let value = |it: &mut std::iter::Skip<std::env::Args>| it.next().ok_or_else(|| wasmtime::Error::msg(USAGE));
-    while let Some(a) = it.next() {
-        match a.as_str() {
+    let path = loop {
+        let Some(a) = it.next() else { return Err(usage_error("missing the guest program")) };
+        if !a.starts_with('-') {
+            break a;
+        }
+        let (name, inline) = match a.split_once('=') {
+            Some((n, v)) if n.starts_with("--") => (n.to_string(), Some(v.to_string())),
+            _ => (a.clone(), None),
+        };
+        let mut value = || -> wasmtime::Result<String> {
+            inline.clone().or_else(|| it.next()).ok_or_else(|| usage_error(format!("{name} needs a value")))
+        };
+        match name.as_str() {
+            "-h" | "--help" => {
+                println!("{HELP}");
+                return Ok(None);
+            }
+            "-V" | "--version" => {
+                println!("greent {}", env!("CARGO_PKG_VERSION"));
+                return Ok(None);
+            }
+            "--" => break it.next().ok_or_else(|| usage_error("missing the guest program"))?,
             // Same syntax as the wasmtime CLI.
             "--dir" => {
-                let v = value(&mut it)?;
+                let v = value()?;
                 let (host, guest) = v.split_once("::").unwrap_or((&v, &v));
                 wasi.preopen_dir(host, guest);
             }
             "--env" => {
-                let v = value(&mut it)?;
-                let (k, val) = v.split_once('=').ok_or_else(|| wasmtime::Error::msg("--env takes KEY=VALUE"))?;
+                let v = value()?;
+                let (k, val) = v.split_once('=').ok_or_else(|| usage_error("--env takes KEY=VALUE"))?;
                 wasi.env(k, val);
             }
-            "--workers" => workers = it.next().ok_or_else(|| wasmtime::Error::msg(USAGE))?.parse()?,
-            "--tick-us" => {
-                tick = Duration::from_micros(it.next().ok_or_else(|| wasmtime::Error::msg(USAGE))?.parse()?)
+            "--workers" => {
+                workers = parse_number("--workers", &value()?)?;
+                if workers == 0 {
+                    return Err(usage_error("--workers must be at least 1"));
+                }
             }
+            "--tick-us" => tick = Duration::from_micros(parse_number("--tick-us", &value()?)?),
             "--stats" => stats = true,
             "--metrics" => metrics = true,
-            _ => {
-                wasi.args([a.clone()]).args(it.by_ref());
-                path = Some(a);
-            }
+            _ => return Err(usage_error(format!("unknown option `{a}`"))),
         }
-    }
-    Ok(Args { workers, tick, stats, metrics, path: path.ok_or_else(|| wasmtime::Error::msg(USAGE))?, wasi })
+    };
+    wasi.args([path.clone()]).args(it);
+    Ok(Some(Args { workers, tick, stats, metrics, path, wasi }))
 }
 
 /// Direct fiber-to-fiber switching is implemented only for aarch64 unix (see
@@ -158,7 +208,7 @@ fn run_on_tokio(
 }
 
 fn main() -> wasmtime::Result<()> {
-    let args = parse_args()?;
+    let Some(args) = parse_args()? else { return Ok(()) };
     let tuning = runtime::Tuning {
         reset_deadline_on_resume: env_flag("GREENT_RESET_DEADLINE", true)?,
         parker_shards: env_flag("GREENT_PARKER_SHARDS", DEFAULT_PARKER_SHARDS)?,
@@ -166,7 +216,8 @@ fn main() -> wasmtime::Result<()> {
         reuse_instances: env_flag("GREENT_REUSE_INSTANCES", true)?,
         handoff: handoff_flag()?,
     };
-    let (wasm, replaced) = rewrite::rewrite(&wat::parse_file(&args.path)?)?;
+    let source = std::fs::read(&args.path).map_err(|e| wasmtime::Error::msg(format!("cannot read {}: {e}", args.path)))?;
+    let (wasm, replaced) = rewrite::rewrite(&wat::parse_bytes(&source)?)?;
 
     let mut config = Config::new();
     config

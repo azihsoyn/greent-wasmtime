@@ -27,7 +27,7 @@ jobs:
 
       - name: Install Rust
         run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target wasm32-wasip1-threads
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target wasm32-wasip1-threads --target wasm32-wasip1
           rustup default "$RUST_TOOLCHAIN"
 
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -49,6 +49,7 @@ jobs:
           for g in threads-basic stress wasi-fs; do
             (cd "guests/$g" && cargo build --release --locked --target wasm32-wasip1-threads)
           done
+          (cd guests/wasi-fs && cargo build --release --locked --target wasm32-wasip1)
 
       - name: Correctness battery
         run: scripts/check.sh 2
