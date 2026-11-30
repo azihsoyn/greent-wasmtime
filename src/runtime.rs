@@ -4,6 +4,7 @@
 //! `wasi_thread_start` points at the stack and TLS block `pthread_create` allocated.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::io::Write;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
@@ -103,7 +104,8 @@ pub struct Shared {
 }
 
 pub struct Host {
-    shared: Arc<Shared>,
+    /// Leaked: lives until the process exits, so host calls borrow it without refcounting.
+    shared: &'static Shared,
     /// Per-thread counters, merged into `Shared::stats` when the thread ends,
     /// so the hot path never writes a cache line shared by all cores.
     local: LocalStats,
@@ -156,8 +158,8 @@ impl Shared {
     }
 }
 
-fn new_store(shared: &Arc<Shared>) -> Store<Host> {
-    let mut store = Store::new(&shared.engine, Host { shared: shared.clone(), local: LocalStats::default(), waiter: Waiter::new() });
+fn new_store(shared: &'static Shared) -> Store<Host> {
+    let mut store = Store::new(&shared.engine, Host { shared, local: LocalStats::default(), waiter: Waiter::new() });
     store.set_epoch_deadline(1);
     store.epoch_deadline_callback(|mut s| {
         s.data_mut().local.preemptions += 1;
@@ -166,16 +168,14 @@ fn new_store(shared: &Arc<Shared>) -> Store<Host> {
     store
 }
 
-fn spawn_thread(shared: &Arc<Shared>, start_arg: i32) -> i32 {
+fn spawn_thread(shared: &'static Shared, start_arg: i32) -> i32 {
     let tid = shared.next_tid.fetch_add(1, Ordering::Relaxed);
     if tid > MAX_TID {
         return SPAWN_FAILED;
     }
     shared.stats.threads_spawned.fetch_add(1, Ordering::Relaxed);
-    let task_shared = shared.clone();
     shared.backend.spawn(async move {
-        let shared = task_shared;
-        let mut store = new_store(&shared);
+        let mut store = new_store(shared);
         let result = async {
             let pre = shared.pre.get().expect("InstancePre is set before any guest runs");
             let instance = pre.instantiate_async(&mut store).await?;
@@ -198,48 +198,24 @@ fn effective_addr(addr: i32, offset: i32) -> u64 {
 }
 
 fn add_atomics(linker: &mut Linker<Host>) -> wasmtime::Result<()> {
-    linker.func_wrap_async(
+    // Sync host functions that suspend through the patched `Caller::block_on_poll`:
+    // no boxed futures and none of the async host-function wrapping per wait.
+    linker.func_wrap(
         IMPORT_MODULE,
         WAIT32,
-        |mut caller: Caller<'_, Host>, (addr, expected, timeout, offset): (i32, i32, i64, i32)| {
-            Box::new(async move {
-                let addr = effective_addr(addr, offset);
-                // Borrow the Arc from the caller: cloning it here would bounce its refcount between cores.
-                let r = {
-                    let host = caller.data();
-                    let shared = &host.shared;
-                    let cell = shared.memory.atomic_u32(addr)?;
-                    shared
-                        .parker
-                        .wait(&host.waiter, addr, || cell.load(Ordering::SeqCst) == expected as u32, timeout_from_ns(timeout))
-                        .await
-                };
-                record_wait(caller.data_mut(), addr, r);
-                resumed(&mut caller);
-                Ok(r)
-            })
+        |mut caller: Caller<'_, Host>, addr: i32, expected: i32, timeout: i64, offset: i32| {
+            let addr = effective_addr(addr, offset);
+            let cell = caller.data().shared.memory.atomic_u32(addr)?;
+            wait_on(&mut caller, addr, move || cell.load(Ordering::SeqCst) == expected as u32, timeout)
         },
     )?;
-    linker.func_wrap_async(
+    linker.func_wrap(
         IMPORT_MODULE,
         WAIT64,
-        |mut caller: Caller<'_, Host>, (addr, expected, timeout, offset): (i32, i64, i64, i32)| {
-            Box::new(async move {
-                let addr = effective_addr(addr, offset);
-                // Borrow the Arc from the caller: cloning it here would bounce its refcount between cores.
-                let r = {
-                    let host = caller.data();
-                    let shared = &host.shared;
-                    let cell = shared.memory.atomic_u64(addr)?;
-                    shared
-                        .parker
-                        .wait(&host.waiter, addr, || cell.load(Ordering::SeqCst) == expected as u64, timeout_from_ns(timeout))
-                        .await
-                };
-                record_wait(caller.data_mut(), addr, r);
-                resumed(&mut caller);
-                Ok(r)
-            })
+        |mut caller: Caller<'_, Host>, addr: i32, expected: i64, timeout: i64, offset: i32| {
+            let addr = effective_addr(addr, offset);
+            let cell = caller.data().shared.memory.atomic_u64(addr)?;
+            wait_on(&mut caller, addr, move || cell.load(Ordering::SeqCst) == expected as u64, timeout)
         },
     )?;
     linker.func_wrap(
@@ -261,6 +237,23 @@ fn add_atomics(linker: &mut Linker<Host>) -> wasmtime::Result<()> {
         },
     )?;
     Ok(())
+}
+
+fn wait_on(
+    caller: &mut Caller<'_, Host>,
+    addr: u64,
+    still_expected: impl FnOnce() -> bool + Send,
+    timeout_ns: i64,
+) -> wasmtime::Result<i32> {
+    let shared = caller.data().shared;
+    let waiter = caller.data().waiter.clone();
+    let r = {
+        let mut wait = std::pin::pin!(shared.parker.wait(&waiter, addr, still_expected, timeout_from_ns(timeout_ns)));
+        caller.block_on_poll(|cx| wait.as_mut().poll(cx))?
+    };
+    record_wait(caller.data_mut(), addr, r);
+    resumed(caller);
+    Ok(r)
 }
 
 fn resumed(caller: &mut Caller<'_, Host>) {
@@ -355,7 +348,7 @@ fn add_wasi(linker: &mut Linker<Host>) -> wasmtime::Result<()> {
 }
 
 /// Runs `_start` and returns the process exit code once it returns or any thread exits the process.
-pub async fn run(engine: Engine, module: Module, args: Vec<String>, tuning: Tuning, backend: Backend) -> wasmtime::Result<(i32, Arc<Shared>)> {
+pub async fn run(engine: Engine, module: Module, args: Vec<String>, tuning: Tuning, backend: Backend) -> wasmtime::Result<(i32, &'static Shared)> {
     let memory_ty = module
         .imports()
         .find_map(|i| match i.ty() {
@@ -365,7 +358,7 @@ pub async fn run(engine: Engine, module: Module, args: Vec<String>, tuning: Tuni
         .ok_or_else(|| wasmtime::Error::msg("guest must import env.memory (build for wasm32-wasip1-threads)"))?;
     let memory = SharedMemory::new(&engine, memory_ty)?;
 
-    let shared = Arc::new(Shared {
+    let shared: &'static Shared = Box::leak(Box::new(Shared {
         engine: engine.clone(),
         memory: GuestMemory(memory.clone()),
         pre: OnceLock::new(),
@@ -378,7 +371,7 @@ pub async fn run(engine: Engine, module: Module, args: Vec<String>, tuning: Tuni
         tuning,
         backend,
         stats: Stats::default(),
-    });
+    }));
 
     let mut store = new_store(&shared);
     let mut linker = Linker::new(&engine);
@@ -389,7 +382,7 @@ pub async fn run(engine: Engine, module: Module, args: Vec<String>, tuning: Tuni
     let pre = linker.instantiate_pre(&module)?;
     let _ = shared.pre.set(pre.clone());
 
-    let main_shared = shared.clone();
+    let main_shared = shared;
     shared.backend.spawn(async move {
         let result = async {
             let instance = pre.instantiate_async(&mut store).await?;

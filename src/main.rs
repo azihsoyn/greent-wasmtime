@@ -104,7 +104,7 @@ fn run_on_tokio(
     module: Module,
     tuning: runtime::Tuning,
     started: Instant,
-) -> wasmtime::Result<(i32, Arc<runtime::Shared>)> {
+) -> wasmtime::Result<(i32, &'static runtime::Shared)> {
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder
         .worker_threads(args.workers)
