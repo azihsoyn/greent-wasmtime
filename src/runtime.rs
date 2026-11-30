@@ -16,7 +16,7 @@ use wasmtime::{AsContextMut, Caller, Engine, ExternType, InstancePre, Linker, Mo
 
 use crate::executor::Executor;
 use crate::guest_memory::GuestMemory;
-use crate::parker::{Parker, Waiter};
+use crate::parker::{Parker, WaiterHandle};
 use crate::rewrite::{IMPORT_MODULE, NOTIFY, WAIT32, WAIT64};
 use crate::sched::yield_global;
 
@@ -125,7 +125,7 @@ pub struct Host {
     /// Per-thread counters, merged into `Shared::stats` when the thread ends,
     /// so the hot path never writes a cache line shared by all cores.
     local: LocalStats,
-    waiter: Arc<Waiter>,
+    waiter: WaiterHandle,
 }
 
 #[derive(Default)]
@@ -175,7 +175,7 @@ impl Shared {
 }
 
 fn new_store(shared: &'static Shared) -> Store<Host> {
-    let mut store = Store::new(&shared.engine, Host { shared, local: LocalStats::default(), waiter: Waiter::new() });
+    let mut store = Store::new(&shared.engine, Host { shared, local: LocalStats::default(), waiter: WaiterHandle::new() });
     store.set_epoch_deadline(1);
     store.epoch_deadline_callback(|mut s| {
         s.data_mut().local.preemptions += 1;
@@ -284,9 +284,9 @@ fn wait_on(
     timeout_ns: i64,
 ) -> wasmtime::Result<i32> {
     let shared = caller.data().shared;
-    let waiter = caller.data().waiter.clone();
+    let waiter = caller.data().waiter.get();
     let r = {
-        let mut wait = std::pin::pin!(shared.parker.wait(&waiter, addr, still_expected, timeout_from_ns(timeout_ns)));
+        let mut wait = std::pin::pin!(shared.parker.wait(waiter, addr, still_expected, timeout_from_ns(timeout_ns)));
         if shared.tuning.handoff {
             // SAFETY: `pick_handoff` only returns parked green threads that this
             // worker owns until the current poll returns, with a Context that

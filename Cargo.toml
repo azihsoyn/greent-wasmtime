@@ -10,6 +10,7 @@ crossbeam-deque = "0.8.8"
 futures-task = "0.3.34"
 libc = "0.2.191"
 parking_lot = "0.13.0"
+smallvec = { version = "1.16.6", features = ["union"] }
 tokio = { version = "1", features = ["full"] }
 wasm-encoder = { version = "0.263", features = ["wasmparser"] }
 wasmparser = "0.263"
