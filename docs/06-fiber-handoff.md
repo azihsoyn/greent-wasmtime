@@ -6,7 +6,7 @@
 
 ## 仕組み
 
-### ファイバーの crate（`patches/wasmtime-internal-fiber-51-handoff.patch`）
+### ファイバーの crate（`patches/wasmtime-fiber-main-handoff.patch`）
 
 各ファイバーのスタックの先頭には欄が 2 つある。`[top - 8]` は再開した側の結果欄（`RunResult` の `Cell`）へのポインタ、`[top - 16]` は「いま走っていない側の SP」を入れる交換用の欄。
 
@@ -14,7 +14,7 @@
 - `Suspend::handoff(to, val)`: 結果欄へのポインタも to に移し、to への再開値をそこに書いてから上を呼ぶ。自分がまた再開されたら、自分の結果欄から再開値を受け取って返る
 - `Fiber::resume_any` / `set_done` / `clear_resume_slot`: 受け渡しの後は、再開した側に戻ってくるのが別のファイバーのことがあるので、「終わったか」の印は呼び出し側が実際に戻ってきたファイバーに付ける
 
-### wasmtime（`patches/wasmtime-51-fiber-handoff.patch`）
+### wasmtime（`patches/wasmtime-main-fiber-handoff.patch`）
 
 wasmtime はファイバーを再開するたびに、Store ごとの状態（TLS の呼び出し記録、スタックの上限、ガード領域、`current_suspend` / `current_future_cx`、実行器）を入れ替える。
 

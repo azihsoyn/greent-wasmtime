@@ -2,6 +2,7 @@
 name = "greent-wasmtime"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.98.0"
 description = "Run WebAssembly threads as M:N green threads on Wasmtime (research project)"
 license = "Apache-2.0 WITH LLVM-exception"
 repository = "https://github.com/azihsoyn/greent-wasmtime"
@@ -25,7 +26,8 @@ wasmparser = "0.263"
 wat = "1.263.0"
 # Only what greent uses: component-model(-async) in particular adds per-call
 # task bookkeeping to call_async (wasmtime#11209).
-wasmtime = { version = "51", default-features = false, features = [
+# Wasmtime main at a pinned commit with patches/ applied; run scripts/vendor-wasmtime.sh first.
+wasmtime = { path = "vendor/wasmtime-src/crates/wasmtime", default-features = false, features = [
     "anyhow",
     "async",
     "cranelift",
@@ -42,10 +44,3 @@ wasmtime = { version = "51", default-features = false, features = [
 [lints.rust]
 # .cargo/config.toml sets --cfg tokio_unstable for tokio's scheduler metrics.
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(tokio_unstable)"] }
-
-# wasmtime and its fiber crate with patches/ applied; run scripts/vendor-wasmtime.sh first.
-[patch.crates-io]
-wasmtime = { path = "vendor/wasmtime" }
-wasmtime-internal-fiber = { path = "vendor/wasmtime-internal-fiber-patched" }
-# wasmtime#15331 backport (see scripts/vendor-wasmtime.sh)
-cranelift-codegen = { path = "vendor/cranelift-codegen" }

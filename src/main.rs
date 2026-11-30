@@ -55,7 +55,7 @@ fn parse_args() -> wasmtime::Result<Args> {
 }
 
 /// Direct fiber-to-fiber switching is implemented only for aarch64 unix (see
-/// patches/wasmtime-internal-fiber-51-handoff.patch).
+/// patches/wasmtime-fiber-main-handoff.patch).
 const HANDOFF_SUPPORTED: bool = cfg!(all(unix, target_arch = "aarch64"));
 
 fn handoff_flag() -> wasmtime::Result<bool> {

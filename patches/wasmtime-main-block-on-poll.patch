@@ -1,6 +1,8 @@
+diff --git a/src/runtime/func.rs b/src/runtime/func.rs
+index b1f32666..41054d54 100644
 --- a/src/runtime/func.rs
 +++ b/src/runtime/func.rs
-@@ -2035,6 +2035,20 @@
+@@ -2045,6 +2045,20 @@ pub struct Caller<'a, T: 'static> {
  }
  
  impl<T> Caller<'_, T> {
