@@ -41,3 +41,5 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(tokio_unstable)"] }
 [patch.crates-io]
 wasmtime = { path = "vendor/wasmtime" }
 wasmtime-internal-fiber = { path = "vendor/wasmtime-internal-fiber-patched" }
+# wasmtime#15331 backport (see scripts/vendor-wasmtime.sh)
+cranelift-codegen = { path = "vendor/cranelift-codegen" }

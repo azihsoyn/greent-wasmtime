@@ -155,6 +155,10 @@ fn main() -> wasmtime::Result<()> {
     }
     let engine = Engine::new(&config)?;
     let module = Module::new(&engine, &wasm)?;
+    // For reading the generated machine code (it is an ELF: llvm-objdump -d).
+    if let Ok(path) = std::env::var("GREENT_SAVE_CODE") {
+        std::fs::write(path, module.serialize()?)?;
+    }
 
     let ticking = Arc::new(AtomicBool::new(true));
     {

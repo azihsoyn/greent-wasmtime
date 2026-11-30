@@ -46,7 +46,7 @@ def main():
             ("native", [os.path.join(OUT, "bench-native"), *wl]),
             ("wasmtime46 1:1", [a.wasmtime46, "run", "-W", "threads=y,shared-memory=y", "-S", "threads=y", wasip1, *wl]),
             ("greent 1 worker", [GREENT, "--workers", "1", wasip1, *wl]),
-            ("greent 6 workers", [GREENT, "--workers", "6", wasip1, *wl]),
+            ("greent 8 workers", [GREENT, "--workers", "8", wasip1, *wl]),
             ("wasmtime coop", [a.wasmtime_main, "run", *COOP_FLAGS, os.path.join(OUT, "bench-coop.wasm"), *wl]),
         ]
         res, err = {c: [] for c, _ in cfgs}, {}

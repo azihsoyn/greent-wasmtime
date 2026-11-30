@@ -95,3 +95,31 @@ wasmtime の協調スレッド（[#11751](https://github.com/bytecodealliance/wa
 - ネイティブの C は FMA（掛け算と足し算を 1 命令で丸めずに行う）を使うと画像が wasm と食い違うので、`-ffp-contract=off` でビルドしている
 
 C の stdio に要る `fd_close` / `fd_seek` / `fd_fdstat_get`（標準入出力だけ）を greent に足した。
+
+## epoch の負担の本当の原因はレジスタの退避（上の説明の訂正）
+
+上の節では「epoch の確認（期限との比較と分岐）が短いループには重い」と書いたが、これは誤りだった。確認の 3 命令そのものはほぼただで、遅かったのは wasmtime 51 以前の Cranelift のレジスタ割り当て。
+
+- wasmtime 51 が出した Mandelbrot の内側のループは、確認を入れると x・y・cx・cy を毎回スタックに書いて読み直していた（`stur` / `ldur`）。確認に引っかかったときに呼ぶランタイムの関数がレジスタを壊すので、その退避をめったに通らない側ではなく、ループ全体でやる形になっていた。メモリの往復が計算の依存の連鎖に毎回入るので、ほぼ 2 倍になる
+- 同じ命令の並び（確認あり／なし／確認の位置や形を変えたもの）をインライン asm でネイティブに走らせると、どれも約 1,580ms で差がない。ループの開始位置を 64 バイトの中で 4 バイトずつずらしても変わらない。epoch のカウンタを書き換えるタイマーの間隔（1ms と 1s）も関係ない
+- wasmtime main では退避が消えていた。`git bisect`（v51.0.0 の分岐点から main までの 170 コミット）で、直したのは [wasmtime#15331](https://github.com/bytecodealliance/wasmtime/pull/15331)「Update regalloc2 to v0.15.3」と特定した。regalloc2 0.15.3 は「どのブロックが cold か」を `is_block_cold` で教えてもらえるようになり（[regalloc2#279](https://github.com/bytecodealliance/regalloc2/pull/279)）、#15331 の Cranelift 側がそれを実装した。greent の依存も regalloc2 0.15.3 だったが、cranelift-codegen 0.138.0 は教えていないので、全部 hot とみなされていた
+- #15331 の cranelift-codegen の部分（`machinst/vcode.rs`、`is_block_cold` と、cold なブロックの前の退避命令のソース位置の付け直し）を 0.138.0 に当てた（`patches/cranelift-codegen-0.138-tell-regalloc-cold-blocks.patch`）。#15329、#15161、#15241 だけを当てても退避は消えなかった
+
+当てた後（Mandelbrot 1600x1200、8 スレッド、3 回）:
+
+| greent | 割り込みあり | 割り込みなし |
+| --- | --- | --- |
+| 1 ワーカー | 1,569〜1,626ms（前は 2,967ms） | 1,583〜1,592ms |
+| 8 ワーカー | 201〜206ms（前は 370ms） | 202〜210ms |
+| ネイティブ（8 スレッド） | 202〜233ms | |
+
+割り込みを残したまま、計算もネイティブと同じ速さになった。`compare-coop.py` を測り直した結果（greent は 8 ワーカー）:
+
+| 負荷 | ネイティブ | wasmtime 46（1:1） | greent 1 ワーカー | greent 8 ワーカー | wasmtime 協調スレッド |
+| --- | --- | --- | --- | --- | --- |
+| pingpong 100 組 × 1,000 往復 | 506ms | 666ms | 21ms | 5.6ms | 82ms |
+| spawn 2,000 本 | 23.9ms | 31.9ms | 5.8ms | 5.8ms | 6.2ms |
+| spawn 10,000 本 | 325ms | 156ms | 32.5ms | 30.9ms | 32.0ms |
+| Mandelbrot 1600x1200、8 スレッド | 205ms | 203ms | 1,559ms | 200ms | 1,583ms |
+
+これで、epoch の確認を安くするための #12990（MMU 方式）を取り込む理由は、greent にとってはほぼなくなった。確認の負担は、レジスタの退避が無ければもともと小さい。
