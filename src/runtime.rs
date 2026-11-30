@@ -3,7 +3,9 @@
 //! `__stack_pointer` / `__tls_base` are per-instance globals that wasi-libc's
 //! `wasi_thread_start` points at the stack and TLS block `pthread_create` allocated.
 
+use std::collections::HashMap;
 use std::io::Write;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -35,6 +37,8 @@ pub struct Tuning {
     /// Give a thread a fresh time slice when it resumes from a park or yield.
     pub reset_deadline_on_resume: bool,
     pub parker_shards: usize,
+    /// Count waits / notifies per guest address to find locks shared by every thread.
+    pub trace_addrs: bool,
 }
 
 #[derive(Default)]
@@ -44,6 +48,14 @@ pub struct Stats {
     pub parks: AtomicU64,
     pub wait_not_equal: AtomicU64,
     pub notifies_woken: AtomicU64,
+    pub notify_calls: AtomicU64,
+    pub addrs: Mutex<HashMap<u64, AddrCount>>,
+}
+
+#[derive(Default, Clone, Copy, Debug)]
+pub struct AddrCount {
+    pub waits: u64,
+    pub notifies: u64,
 }
 
 #[derive(Debug)]
@@ -75,6 +87,37 @@ pub struct Shared {
 
 pub struct Host {
     shared: Arc<Shared>,
+    /// Per-thread counters, merged into `Shared::stats` when the thread ends,
+    /// so the hot path never writes a cache line shared by all cores.
+    local: LocalStats,
+}
+
+#[derive(Default)]
+struct LocalStats {
+    preemptions: u64,
+    parks: u64,
+    wait_not_equal: u64,
+    notifies_woken: u64,
+    notify_calls: u64,
+    addrs: HashMap<u64, AddrCount>,
+}
+
+impl Stats {
+    fn merge(&self, l: &LocalStats) {
+        self.notify_calls.fetch_add(l.notify_calls, Ordering::Relaxed);
+        if !l.addrs.is_empty() {
+            let mut all = self.addrs.lock().unwrap();
+            for (addr, c) in &l.addrs {
+                let e = all.entry(*addr).or_default();
+                e.waits += c.waits;
+                e.notifies += c.notifies;
+            }
+        }
+        self.preemptions.fetch_add(l.preemptions, Ordering::Relaxed);
+        self.parks.fetch_add(l.parks, Ordering::Relaxed);
+        self.wait_not_equal.fetch_add(l.wait_not_equal, Ordering::Relaxed);
+        self.notifies_woken.fetch_add(l.notifies_woken, Ordering::Relaxed);
+    }
 }
 
 impl Shared {
@@ -96,10 +139,10 @@ impl Shared {
 }
 
 fn new_store(shared: &Arc<Shared>) -> Store<Host> {
-    let mut store = Store::new(&shared.engine, Host { shared: shared.clone() });
+    let mut store = Store::new(&shared.engine, Host { shared: shared.clone(), local: LocalStats::default() });
     store.set_epoch_deadline(1);
-    store.epoch_deadline_callback(|s| {
-        s.data().shared.stats.preemptions.fetch_add(1, Ordering::Relaxed);
+    store.epoch_deadline_callback(|mut s| {
+        s.data_mut().local.preemptions += 1;
         Ok(UpdateDeadline::YieldCustom(1, Box::pin(yield_global())))
     });
     store
@@ -113,14 +156,15 @@ fn spawn_thread(shared: &Arc<Shared>, start_arg: i32) -> i32 {
     shared.stats.threads_spawned.fetch_add(1, Ordering::Relaxed);
     let shared = shared.clone();
     tokio::spawn(async move {
+        let mut store = new_store(&shared);
         let result = async {
-            let mut store = new_store(&shared);
             let pre = shared.pre.get().expect("InstancePre is set before any guest runs");
             let instance = pre.instantiate_async(&mut store).await?;
             let start = instance.get_typed_func::<(i32, i32), ()>(&mut store, "wasi_thread_start")?;
             start.call_async(&mut store, (tid, start_arg)).await
         }
         .await;
+        shared.stats.merge(&store.data().local);
         shared.set_exit(result);
     });
     tid
@@ -139,16 +183,19 @@ fn add_atomics(linker: &mut Linker<Host>) -> wasmtime::Result<()> {
         IMPORT_MODULE,
         WAIT32,
         |mut caller: Caller<'_, Host>, (addr, expected, timeout, offset): (i32, i32, i64, i32)| {
-            let shared = caller.data().shared.clone();
             Box::new(async move {
                 let addr = effective_addr(addr, offset);
-                let cell = shared.memory.atomic_u32(addr)?;
-                let r = shared
-                    .parker
-                    .wait(addr, || cell.load(Ordering::SeqCst) == expected as u32, timeout_from_ns(timeout))
-                    .await;
-                record_wait(&shared.stats, r);
-                resumed(&mut caller, &shared);
+                // Borrow the Arc from the caller: cloning it here would bounce its refcount between cores.
+                let r = {
+                    let shared = &caller.data().shared;
+                    let cell = shared.memory.atomic_u32(addr)?;
+                    shared
+                        .parker
+                        .wait(addr, || cell.load(Ordering::SeqCst) == expected as u32, timeout_from_ns(timeout))
+                        .await
+                };
+                record_wait(caller.data_mut(), addr, r);
+                resumed(&mut caller);
                 Ok(r)
             })
         },
@@ -157,16 +204,19 @@ fn add_atomics(linker: &mut Linker<Host>) -> wasmtime::Result<()> {
         IMPORT_MODULE,
         WAIT64,
         |mut caller: Caller<'_, Host>, (addr, expected, timeout, offset): (i32, i64, i64, i32)| {
-            let shared = caller.data().shared.clone();
             Box::new(async move {
                 let addr = effective_addr(addr, offset);
-                let cell = shared.memory.atomic_u64(addr)?;
-                let r = shared
-                    .parker
-                    .wait(addr, || cell.load(Ordering::SeqCst) == expected as u64, timeout_from_ns(timeout))
-                    .await;
-                record_wait(&shared.stats, r);
-                resumed(&mut caller, &shared);
+                // Borrow the Arc from the caller: cloning it here would bounce its refcount between cores.
+                let r = {
+                    let shared = &caller.data().shared;
+                    let cell = shared.memory.atomic_u64(addr)?;
+                    shared
+                        .parker
+                        .wait(addr, || cell.load(Ordering::SeqCst) == expected as u64, timeout_from_ns(timeout))
+                        .await
+                };
+                record_wait(caller.data_mut(), addr, r);
+                resumed(&mut caller);
                 Ok(r)
             })
         },
@@ -174,30 +224,39 @@ fn add_atomics(linker: &mut Linker<Host>) -> wasmtime::Result<()> {
     linker.func_wrap(
         IMPORT_MODULE,
         NOTIFY,
-        |caller: Caller<'_, Host>, addr: i32, count: i32, offset: i32| -> wasmtime::Result<i32> {
+        |mut caller: Caller<'_, Host>, addr: i32, count: i32, offset: i32| -> wasmtime::Result<i32> {
             let shared = &caller.data().shared;
             let addr = effective_addr(addr, offset);
             // the instruction traps on out-of-bounds / misaligned addresses even with no waiters
             shared.memory.atomic_u32(addr)?;
             let woken = shared.parker.notify(addr, count as u32);
-            shared.stats.notifies_woken.fetch_add(u64::from(woken), Ordering::Relaxed);
+            let host = caller.data_mut();
+            host.local.notifies_woken += u64::from(woken);
+            host.local.notify_calls += 1;
+            if host.shared.tuning.trace_addrs {
+                host.local.addrs.entry(addr).or_default().notifies += 1;
+            }
             Ok(woken as i32)
         },
     )?;
     Ok(())
 }
 
-fn resumed(caller: &mut Caller<'_, Host>, shared: &Shared) {
-    if shared.tuning.reset_deadline_on_resume {
+fn resumed(caller: &mut Caller<'_, Host>) {
+    if caller.data().shared.tuning.reset_deadline_on_resume {
         caller.as_context_mut().set_epoch_deadline(1);
     }
 }
 
-fn record_wait(stats: &Stats, r: i32) {
+fn record_wait(host: &mut Host, addr: u64, r: i32) {
+    let local = &mut host.local;
+    if host.shared.tuning.trace_addrs {
+        local.addrs.entry(addr).or_default().waits += 1;
+    }
     if r == crate::parker::WAIT_NOT_EQUAL {
-        stats.wait_not_equal.fetch_add(1, Ordering::Relaxed);
+        local.wait_not_equal += 1;
     } else {
-        stats.parks.fetch_add(1, Ordering::Relaxed);
+        local.parks += 1;
     }
 }
 
@@ -264,8 +323,7 @@ fn add_wasi(linker: &mut Linker<Host>) -> wasmtime::Result<()> {
     linker.func_wrap_async(WASI, "sched_yield", |mut caller: Caller<'_, Host>, (): ()| {
         Box::new(async move {
             yield_global().await;
-            let shared = caller.data().shared.clone();
-            resumed(&mut caller, &shared);
+            resumed(&mut caller);
             ERRNO_SUCCESS
         })
     })?;
@@ -317,6 +375,7 @@ pub async fn run(engine: Engine, module: Module, args: Vec<String>, tuning: Tuni
             start.call_async(&mut store, ()).await
         }
         .await;
+        main_shared.stats.merge(&store.data().local);
         main_shared.set_exit(result);
         // returning from _start exits the process even if other threads still run
         let _ = main_shared.exit.set(0);

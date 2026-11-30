@@ -1,0 +1,3 @@
+# tokio's per-worker scheduler metrics (steals, noops, polls) are behind tokio_unstable.
+[build]
+rustflags = ["--cfg", "tokio_unstable"]

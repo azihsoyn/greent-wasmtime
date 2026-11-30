@@ -9,14 +9,17 @@ pub struct GuestMemory(pub SharedMemory);
 
 impl GuestMemory {
     fn ptr(&self, addr: u64, len: u64, align: u64) -> wasmtime::Result<*mut u8> {
+        // `data()` reads the length lock-free; `data_size()` takes an RwLock whose
+        // reader count every core writes, which showed up in profiles of wait/notify.
+        let data = self.0.data();
         let end = addr.checked_add(len).ok_or(Trap::MemoryOutOfBounds)?;
-        if end > self.0.data_size() as u64 {
+        if end > data.len() as u64 {
             return Err(Trap::MemoryOutOfBounds.into());
         }
         if addr % align != 0 {
             return Err(Trap::HeapMisaligned.into());
         }
-        Ok(self.0.data()[addr as usize].get())
+        Ok(data[addr as usize].get())
     }
 
     pub fn atomic_u32(&self, addr: u64) -> wasmtime::Result<&AtomicU32> {

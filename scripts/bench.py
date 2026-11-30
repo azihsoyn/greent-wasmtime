@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run mnwasm several times per (env, workers) and print medians.
 
-usage: scripts/bench.py [--repeat N] [--workers 1,2,8] [--env 'A=1 B=2' ...] -- <guest.wasm> [guest args]
+usage: scripts/bench.py [--bin PATH ...] [--repeat N] [--workers 1,2,8] [--env 'A=1 B=2' ...] -- <guest.wasm> [guest args]
 """
 import argparse
 import os
@@ -21,15 +21,15 @@ ELAPSED_RE = re.compile(r"elapsed=([\d.]+)(ms|µs|s)\b")
 UNIT = {"ms": 1.0, "µs": 1e-3, "s": 1e3}
 
 
-def run_once(env_extra, workers, guest):
+def run_once(binary, env_extra, workers, guest):
     env = dict(os.environ, **env_extra)
-    cmd = ["/usr/bin/time", "-l", BIN, "--workers", str(workers), "--stats", *guest]
+    cmd = ["/usr/bin/time", "-l", binary, "--workers", str(workers), "--stats", *guest]
     p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=TIMEOUT_S)
     if p.returncode != 0:
         sys.exit(f"failed ({p.returncode}): {' '.join(cmd)}\n{p.stdout}\n{p.stderr}")
     r = {}
     for line in p.stderr.splitlines():
-        if line.startswith("mnwasm:"):
+        if line.startswith("mnwasm:") and "elapsed=" in line:
             m = ELAPSED_RE.search(line)
             r["ms"] = float(m.group(1)) * UNIT[m.group(2)]
             for k, v in STAT_RE.findall(line):
@@ -47,19 +47,22 @@ def run_once(env_extra, workers, guest):
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--bin", action="append", default=[])
     ap.add_argument("--repeat", type=int, default=5)
     ap.add_argument("--workers", default="1,2,4,8")
     ap.add_argument("--env", action="append", default=[""])
     ap.add_argument("guest", nargs="+")
     a = ap.parse_args()
     cols = ["ms", "preemptions", "parks", "vcsw", "ivcsw", "user_ms", "sys_ms", "rss_mb"]
-    print(f"{'env':<44} {'w':>2} " + " ".join(f"{c:>11}" for c in cols))
-    for env_s in a.env if len(a.env) == 1 else a.env[1:]:
-        env_extra = dict(kv.split("=", 1) for kv in env_s.split())
-        for w in map(int, a.workers.split(",")):
-            runs = [run_once(env_extra, w, a.guest) for _ in range(a.repeat)]
-            med = {c: statistics.median(r[c] for r in runs) for c in cols}
-            print(f"{env_s or '(default)':<44} {w:>2} " + " ".join(f"{med[c]:>11.1f}" for c in cols))
+    print(f"{'bin / env':<44} {'w':>2} " + " ".join(f"{c:>11}" for c in cols))
+    for binary in a.bin or [BIN]:
+        for env_s in a.env if len(a.env) == 1 else a.env[1:]:
+            env_extra = dict(kv.split("=", 1) for kv in env_s.split())
+            label = f"{os.path.basename(binary)} {env_s}".strip()
+            for w in map(int, a.workers.split(",")):
+                runs = [run_once(binary, env_extra, w, a.guest) for _ in range(a.repeat)]
+                med = {c: statistics.median(r[c] for r in runs) for c in cols}
+                print(f"{label:<44} {w:>2} " + " ".join(f"{med[c]:>11.1f}" for c in cols))
 
 
 if __name__ == "__main__":
