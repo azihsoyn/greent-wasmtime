@@ -723,6 +723,7 @@ name = "mnwasm"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "crossbeam-deque",
  "tokio",
  "wasm-encoder",
  "wasmparser",

@@ -91,7 +91,7 @@ impl Parker {
             let _ = rx.await;
             return WAIT_OK;
         };
-        if tokio::time::timeout(timeout, rx).await.is_ok() {
+        if crate::timer::timeout(timeout, rx).await.is_some() {
             return WAIT_OK;
         }
         let mut shard = self.shard(addr).lock().unwrap();

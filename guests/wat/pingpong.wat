@@ -1,6 +1,8 @@
 ;; Pingpong without any guest library: PAIRS pairs of threads hand a turn word
 ;; back and forth ROUNDS times with memory.atomic.wait32 / notify directly.
-;; Layout: [0] finished-thread counter, [64 + 4*pair] turn word (0 = A's turn, 1 = B's).
+;; Layout: [0] finished-thread counter, [128 + 128*pair] turn word (0 = A's turn, 1 = B's).
+;; Turn words are 128 bytes apart (one Apple M cache line) so pairs on different
+;; workers do not falsely share lines; 4-byte spacing made 30 pairs share a line.
 (module
   (import "env" "memory" (memory 1 1 shared))
   (import "wasi" "thread-spawn" (func $spawn (param i32) (result i32)))
@@ -23,7 +25,7 @@
 
   (func (export "wasi_thread_start") (param $tid i32) (param $arg i32)
     (local $addr i32) (local $me i32) (local $r i32) (local $v i32)
-    (local.set $addr (i32.add (i32.const 64) (i32.shl (i32.shr_u (local.get $arg) (i32.const 1)) (i32.const 2))))
+    (local.set $addr (i32.add (i32.const 128) (i32.shl (i32.shr_u (local.get $arg) (i32.const 1)) (i32.const 7))))
     (local.set $me (i32.and (local.get $arg) (i32.const 1)))
     (local.set $r (global.get $ROUNDS))
     (loop $round

@@ -13,6 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
 use wasmtime::{AsContextMut, Caller, Engine, ExternType, InstancePre, Linker, Module, SharedMemory, Store, UpdateDeadline};
 
+use crate::executor::Executor;
 use crate::guest_memory::GuestMemory;
 use crate::parker::Parker;
 use crate::rewrite::{IMPORT_MODULE, NOTIFY, WAIT32, WAIT64};
@@ -30,6 +31,21 @@ const FD_STDERR: i32 = 2;
 const MAX_TID: i32 = 0x1FFF_FFFF;
 const SPAWN_FAILED: i32 = -1;
 const IOVEC_SIZE: u32 = 8;
+
+/// Which executor runs the green threads.
+pub enum Backend {
+    Tokio(tokio::runtime::Handle),
+    Mn(Arc<Executor>),
+}
+
+impl Backend {
+    fn spawn(&self, fut: impl std::future::Future<Output = ()> + Send + 'static) {
+        match self {
+            Backend::Tokio(h) => drop(h.spawn(fut)),
+            Backend::Mn(e) => e.spawn(fut),
+        }
+    }
+}
 
 /// Scheduler knobs, switchable at run time for A/B measurements.
 #[derive(Clone, Copy, Debug)]
@@ -82,6 +98,7 @@ pub struct Shared {
     /// NUL-terminated argv strings, argv[0] first.
     args: Vec<Vec<u8>>,
     tuning: Tuning,
+    backend: Backend,
     pub stats: Stats,
 }
 
@@ -154,8 +171,9 @@ fn spawn_thread(shared: &Arc<Shared>, start_arg: i32) -> i32 {
         return SPAWN_FAILED;
     }
     shared.stats.threads_spawned.fetch_add(1, Ordering::Relaxed);
-    let shared = shared.clone();
-    tokio::spawn(async move {
+    let task_shared = shared.clone();
+    shared.backend.spawn(async move {
+        let shared = task_shared;
         let mut store = new_store(&shared);
         let result = async {
             let pre = shared.pre.get().expect("InstancePre is set before any guest runs");
@@ -334,7 +352,7 @@ fn add_wasi(linker: &mut Linker<Host>) -> wasmtime::Result<()> {
 }
 
 /// Runs `_start` and returns the process exit code once it returns or any thread exits the process.
-pub async fn run(engine: Engine, module: Module, args: Vec<String>, tuning: Tuning) -> wasmtime::Result<(i32, Arc<Shared>)> {
+pub async fn run(engine: Engine, module: Module, args: Vec<String>, tuning: Tuning, backend: Backend) -> wasmtime::Result<(i32, Arc<Shared>)> {
     let memory_ty = module
         .imports()
         .find_map(|i| match i.ty() {
@@ -355,6 +373,7 @@ pub async fn run(engine: Engine, module: Module, args: Vec<String>, tuning: Tuni
         exit_notify: Notify::new(),
         args: args.into_iter().map(|a| [a.into_bytes(), vec![0]].concat()).collect(),
         tuning,
+        backend,
         stats: Stats::default(),
     });
 
@@ -368,7 +387,7 @@ pub async fn run(engine: Engine, module: Module, args: Vec<String>, tuning: Tuni
     let _ = shared.pre.set(pre.clone());
 
     let main_shared = shared.clone();
-    let main = tokio::spawn(async move {
+    shared.backend.spawn(async move {
         let result = async {
             let instance = pre.instantiate_async(&mut store).await?;
             let start = instance.get_typed_func::<(), ()>(&mut store, "_start")?;
@@ -383,7 +402,6 @@ pub async fn run(engine: Engine, module: Module, args: Vec<String>, tuning: Tuni
     });
 
     shared.exit_notify.notified().await;
-    drop(main);
     let code = *shared.exit.get().expect("exit is set before notify");
     Ok((code, shared))
 }

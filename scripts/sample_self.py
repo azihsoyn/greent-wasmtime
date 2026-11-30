@@ -10,6 +10,7 @@ from collections import Counter
 # "    596 Thread_123: tokio-rt-worker" starts a thread; call-graph lines look like
 # "    + ! : | 120 symbol  (in image)  + 0x12  [0x...]"
 THREAD_RE = re.compile(r"^\s+\d+ Thread_\d+(.*)$")
+WORKER_NAMES = ("tokio-rt-worker", "mnwasm-worker")
 NODE_RE = re.compile(r"^(\s+[+!:| ]*)(\d+) (.+?)(?:\s+\(in ([^)]+)\))?(?:\s+\+ \S+)?(?:\s+\[[^\]]*\])?\s*$")
 
 
@@ -31,7 +32,7 @@ def main():
             break
         if (m := THREAD_RE.match(line)):
             flush(0)
-            in_worker = "tokio-rt-worker" in m.group(1)
+            in_worker = any(n in m.group(1) for n in WORKER_NAMES)
             continue
         if not in_worker or not (m := NODE_RE.match(line)):
             continue
@@ -65,7 +66,7 @@ def callers(path, target, levels=4, top=12):
         if line.startswith("Total number in stack"):
             break
         if (m := THREAD_RE.match(line)):
-            in_worker = "tokio-rt-worker" in m.group(1)
+            in_worker = any(n in m.group(1) for n in WORKER_NAMES)
             stack = []
             continue
         if not in_worker or not (m := NODE_RE.match(line)):

@@ -1,7 +1,7 @@
-//! Yielding through tokio's global (inject) queue, so preempted green threads
-//! spread across busy workers (Go: `goschedImpl` → `globrunqput`).
-//! tokio only puts a task on the inject queue when it is woken from a thread
-//! outside the runtime, so the waker is handed to a dedicated thread.
+//! Yielding through the global queue, so preempted green threads spread across
+//! busy workers (Go: `goschedImpl` → `globrunqput`). The mnwasm executor does this
+//! directly; tokio only uses its inject queue for wakes from outside the runtime,
+//! so under tokio the waker is handed to a dedicated thread.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -32,7 +32,11 @@ impl Future for YieldGlobal {
             return Poll::Ready(());
         }
         self.sent = true;
-        requeue_thread().send(cx.waker().clone()).expect("requeue thread alive");
+        if crate::executor::yield_to_global() {
+            cx.waker().wake_by_ref();
+        } else {
+            requeue_thread().send(cx.waker().clone()).expect("requeue thread alive");
+        }
         Poll::Pending
     }
 }

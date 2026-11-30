@@ -11,8 +11,9 @@ use std::time::Instant;
 use mnwasm::parker::Parker;
 
 const SHARDS: usize = 1024;
-/// Same layout as the WAT guest: turn words start at byte 64, 4 bytes apart.
-const TURN_BASE: u64 = 64;
+/// Same addresses as the WAT guest: turn words start at byte 128, 128 bytes apart.
+const TURN_BASE: u64 = 128;
+const TURN_STRIDE: u64 = 128;
 
 fn main() {
     let args: Vec<u64> = std::env::args().skip(1).map(|a| a.parse().expect("number")).collect();
@@ -34,7 +35,7 @@ fn main() {
                 let (parker, turns) = (parker.clone(), turns.clone());
                 handles.push(tokio::spawn(async move {
                     let turn = &turns[pair as usize];
-                    let addr = TURN_BASE + pair * 4;
+                    let addr = TURN_BASE + pair * TURN_STRIDE;
                     for _ in 0..rounds {
                         loop {
                             let v = turn.load(Ordering::SeqCst);

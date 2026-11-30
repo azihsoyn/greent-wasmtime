@@ -10,8 +10,11 @@ const DEFAULT_TICK: Duration = Duration::from_millis(1);
 /// pingpong (200 threads, 16 workers): 256 shards still collide, 1024 and above are on par.
 const DEFAULT_PARKER_SHARDS: usize = 1024;
 const TOP_ADDRS: usize = 8;
-/// tokio's default: a worker checks timers/I/O (a kevent syscall) every 61 polls.
-const DEFAULT_EVENT_INTERVAL: u32 = 61;
+const DEFAULT_EXECUTOR: &str = "mn";
+/// tokio's default 61 checks timers/I/O (a kevent syscall plus clock reads) so often
+/// that it cost ~50 ns per park at one worker. A poll here is well under 1 µs, so
+/// 1024 polls still look at timers within tokio's 1 ms timer resolution.
+const DEFAULT_EVENT_INTERVAL: u32 = 1024;
 /// Set MNWASM_DUMP_ADDRS=<path> to write every traced address (one hex per line).
 const DUMP_ADDRS_ENV: &str = "MNWASM_DUMP_ADDRS";
 const USAGE: &str = "usage: mnwasm [--workers N] [--tick-us N] [--stats] [--metrics] <guest.wasm> [guest args...]";
@@ -95,6 +98,41 @@ fn print_scheduler_metrics(m: &tokio::runtime::RuntimeMetrics, elapsed: Duration
     );
 }
 
+fn run_on_tokio(
+    args: &Args,
+    engine: Engine,
+    module: Module,
+    tuning: runtime::Tuning,
+    started: Instant,
+) -> wasmtime::Result<(i32, Arc<runtime::Shared>)> {
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder
+        .worker_threads(args.workers)
+        .event_interval(env_flag("MNWASM_EVENT_INTERVAL", DEFAULT_EVENT_INTERVAL)?)
+        .enable_all();
+    if let Ok(v) = std::env::var("MNWASM_GLOBAL_QUEUE_INTERVAL") {
+        builder.global_queue_interval(v.parse()?);
+    }
+    #[cfg(tokio_unstable)]
+    if env_flag("MNWASM_DISABLE_LIFO", false)? {
+        builder.disable_lifo_slot();
+    }
+    let rt = builder.build()?;
+    let backend = runtime::Backend::Tokio(rt.handle().clone());
+    let result = rt.block_on(runtime::run(engine, module, args.guest_args.clone(), tuning, backend))?;
+    if args.metrics {
+        #[cfg(tokio_unstable)]
+        print_scheduler_metrics(&rt.metrics(), started.elapsed());
+        #[cfg(not(tokio_unstable))]
+        let _ = started;
+        #[cfg(not(tokio_unstable))]
+        eprintln!("mnwasm: --metrics needs a build with --cfg tokio_unstable (see .cargo/config.toml)");
+    }
+    // spinning guests only stop at their next yield; don't wait for them
+    rt.shutdown_background();
+    Ok(result)
+}
+
 fn main() -> wasmtime::Result<()> {
     let args = parse_args()?;
     let tuning = runtime::Tuning {
@@ -120,23 +158,23 @@ fn main() -> wasmtime::Result<()> {
         });
     }
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(args.workers)
-        .event_interval(env_flag("MNWASM_EVENT_INTERVAL", DEFAULT_EVENT_INTERVAL)?)
-        .enable_all()
-        .build()?;
+    let executor = std::env::var("MNWASM_EXECUTOR").unwrap_or_else(|_| DEFAULT_EXECUTOR.into());
     let started = Instant::now();
-    let (code, shared) = rt.block_on(runtime::run(engine, module, args.guest_args.clone(), tuning))?;
+    let (code, shared) = match executor.as_str() {
+        "tokio" => run_on_tokio(&args, engine, module, tuning, started)?,
+        "mn" => {
+            let ex = mnwasm::executor::Executor::new(args.workers);
+            let backend = runtime::Backend::Mn(ex.clone());
+            let r = ex.block_on(runtime::run(engine, module, args.guest_args.clone(), tuning, backend))?;
+            if args.stats {
+                eprintln!("mnwasm: executor {:?}", ex.stats());
+            }
+            r
+        }
+        other => return Err(wasmtime::Error::msg(format!("MNWASM_EXECUTOR must be mn or tokio, got {other}"))),
+    };
     let elapsed = started.elapsed();
     ticking.store(false, Ordering::Relaxed);
-    if args.metrics {
-        #[cfg(tokio_unstable)]
-        print_scheduler_metrics(&rt.metrics(), elapsed);
-        #[cfg(not(tokio_unstable))]
-        eprintln!("mnwasm: --metrics needs a build with --cfg tokio_unstable (see .cargo/config.toml)");
-    }
-    // spinning guests only stop at their next yield; don't wait for them
-    rt.shutdown_background();
 
     if args.stats {
         let s = &shared.stats;
