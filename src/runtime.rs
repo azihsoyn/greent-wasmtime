@@ -60,6 +60,9 @@ pub struct Tuning {
     /// wasi-threads modules, whose only per-thread instance state is
     /// `__stack_pointer` / `__tls_base`, both reset by `wasi_thread_start`.
     pub reuse_instances: bool,
+    /// Let a blocking green thread switch straight to another one's fiber
+    /// (patched wasmtime) instead of returning to the worker in between.
+    pub handoff: bool,
 }
 
 /// Upper bound on idle instances kept for reuse (each holds a fiber stack).
@@ -197,7 +200,11 @@ fn spawn_thread(shared: &'static Shared, start_arg: i32) -> i32 {
             },
         };
         thread.store.set_epoch_deadline(1);
+        if shared.tuning.handoff {
+            crate::executor::set_green(Some(thread.store.handoff_target()));
+        }
         let result = thread.start.call_async(&mut thread.store, (tid, start_arg)).await;
+        crate::executor::set_green(None);
         let local = std::mem::take(&mut thread.store.data_mut().local);
         shared.stats.merge(&local);
         let finished = result.is_ok();
@@ -280,7 +287,14 @@ fn wait_on(
     let waiter = caller.data().waiter.clone();
     let r = {
         let mut wait = std::pin::pin!(shared.parker.wait(&waiter, addr, still_expected, timeout_from_ns(timeout_ns)));
-        caller.block_on_poll(|cx| wait.as_mut().poll(cx))?
+        if shared.tuning.handoff {
+            // SAFETY: `pick_handoff` only returns parked green threads that this
+            // worker owns until the current poll returns, with a Context that
+            // stays valid while they run.
+            unsafe { caller.block_on_poll_handoff(|cx| wait.as_mut().poll(cx), crate::executor::pick_handoff)? }
+        } else {
+            caller.block_on_poll(|cx| wait.as_mut().poll(cx))?
+        }
     };
     record_wait(caller.data_mut(), addr, r);
     resumed(caller);
@@ -419,7 +433,12 @@ pub async fn run(engine: Engine, module: Module, args: Vec<String>, tuning: Tuni
         let result = async {
             let instance = pre.instantiate_async(&mut store).await?;
             let start = instance.get_typed_func::<(), ()>(&mut store, "_start")?;
-            start.call_async(&mut store, ()).await
+            if main_shared.tuning.handoff {
+                crate::executor::set_green(Some(store.handoff_target()));
+            }
+            let r = start.call_async(&mut store, ()).await;
+            crate::executor::set_green(None);
+            r
         }
         .await;
         main_shared.stats.merge(&store.data().local);

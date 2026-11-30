@@ -140,6 +140,7 @@ fn main() -> wasmtime::Result<()> {
         parker_shards: env_flag("MNWASM_PARKER_SHARDS", DEFAULT_PARKER_SHARDS)?,
         trace_addrs: env_flag("MNWASM_TRACE_ADDRS", false)?,
         reuse_instances: env_flag("MNWASM_REUSE_INSTANCES", true)?,
+        handoff: env_flag("MNWASM_HANDOFF", true)?,
     };
     let (wasm, replaced) = rewrite::rewrite(&std::fs::read(&args.path)?)?;
 

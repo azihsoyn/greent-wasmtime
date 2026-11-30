@@ -59,6 +59,45 @@ fn pingpong(pairs: u64, rounds: u64) {
     }
 }
 
+/// P pairs: A asks R times; B answers only even rounds. A waits without a
+/// timeout on even rounds and with a 200 µs timeout on odd ones, which must
+/// time out. Exercises timed waits mixed with wakeups.
+fn timeouts(pairs: u64, rounds: u64) {
+    let handles: Vec<_> = (0..pairs)
+        .flat_map(|_| {
+            let (to_b, from_a) = mpsc::channel::<u64>();
+            let (to_a, from_b) = mpsc::channel::<u64>();
+            let a = spawn(move || {
+                let mut answered = 0;
+                for i in 0..rounds {
+                    to_b.send(i).unwrap();
+                    if i % 2 == 0 {
+                        assert_eq!(from_b.recv().unwrap(), i);
+                        answered += 1;
+                    } else {
+                        match from_b.recv_timeout(std::time::Duration::from_micros(200)) {
+                            Err(mpsc::RecvTimeoutError::Timeout) => {}
+                            other => panic!("odd round {i}: expected a timeout, got {other:?}"),
+                        }
+                    }
+                }
+                assert_eq!(answered, rounds.div_ceil(2));
+            });
+            let b = spawn(move || {
+                for v in from_a {
+                    if v % 2 == 0 {
+                        to_a.send(v).unwrap();
+                    }
+                }
+            });
+            [a, b]
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+}
+
 /// T threads do W iterations of pure arithmetic each.
 fn cpu(threads: u64, work: u64) {
     let handles: Vec<_> = (0..threads)
@@ -85,7 +124,8 @@ fn main() {
         Some("spawnloop") => spawn_rounds(arg(&args, 2), arg(&args, 3)),
         Some("pingpong") => pingpong(arg(&args, 2), arg(&args, 3)),
         Some("cpu") => cpu(arg(&args, 2), arg(&args, 3)),
-        _ => panic!("usage: stress spawn N | spawnloop N ROUNDS | pingpong PAIRS ROUNDS | cpu THREADS WORK"),
+        Some("timeouts") => timeouts(arg(&args, 2), arg(&args, 3)),
+        _ => panic!("usage: stress spawn N | spawnloop N ROUNDS | pingpong PAIRS ROUNDS | cpu THREADS WORK | timeouts PAIRS ROUNDS"),
     }
     println!("{} {:?}", args[1..].join(" "), started.elapsed());
 }
