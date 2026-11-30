@@ -11,9 +11,11 @@ use std::time::{Duration, Instant};
 use wasmtime::{Config, Engine, Module};
 
 const DEFAULT_TICK: Duration = Duration::from_millis(1);
-/// 16 shards still contend at 8 workers in the pingpong benchmark; 64 and 256 are on par.
-const DEFAULT_PARKER_SHARDS: usize = 256;
+/// pingpong (200 threads, 16 workers): 256 shards still collide, 1024 and above are on par.
+const DEFAULT_PARKER_SHARDS: usize = 1024;
 const TOP_ADDRS: usize = 8;
+/// Set MNWASM_DUMP_ADDRS=<path> to write every traced address (one hex per line).
+const DUMP_ADDRS_ENV: &str = "MNWASM_DUMP_ADDRS";
 const USAGE: &str = "usage: mnwasm [--workers N] [--tick-us N] [--stats] [--metrics] <guest.wasm> [guest args...]";
 
 struct Args {
@@ -62,7 +64,7 @@ where
 }
 
 /// Sums tokio's per-worker counters; read before shutdown so they cover the guest run only.
-fn print_scheduler_metrics(m: &tokio::runtime::RuntimeMetrics) {
+fn print_scheduler_metrics(m: &tokio::runtime::RuntimeMetrics, elapsed: Duration) {
     let sum = |f: &dyn Fn(usize) -> u64| (0..m.num_workers()).map(f).sum::<u64>();
     let busy: Duration = (0..m.num_workers()).map(|w| m.worker_total_busy_duration(w)).sum();
     eprintln!(
@@ -76,6 +78,21 @@ fn print_scheduler_metrics(m: &tokio::runtime::RuntimeMetrics) {
         sum(&|w| m.worker_park_count(w)),
         sum(&|w| m.worker_park_unpark_count(w)),
         sum(&|w| m.worker_noop_count(w)),
+    );
+    // Busy share per worker: all near 100% means the workers were saturated,
+    // a wide spread means work was missing or unevenly placed.
+    let mut util: Vec<f64> = (0..m.num_workers())
+        .map(|w| m.worker_total_busy_duration(w).as_secs_f64() / elapsed.as_secs_f64() * 100.0)
+        .collect();
+    util.sort_by(f64::total_cmp);
+    let polls: Vec<u64> = (0..m.num_workers()).map(|w| m.worker_poll_count(w)).collect();
+    eprintln!(
+        "tokio: busy% min={:.0} median={:.0} max={:.0}  polls min={} max={}",
+        util[0],
+        util[util.len() / 2],
+        util[util.len() - 1],
+        polls.iter().min().unwrap(),
+        polls.iter().max().unwrap(),
     );
 }
 
@@ -113,7 +130,7 @@ fn main() -> wasmtime::Result<()> {
     let elapsed = started.elapsed();
     ticking.store(false, Ordering::Relaxed);
     if args.metrics {
-        print_scheduler_metrics(&rt.metrics());
+        print_scheduler_metrics(&rt.metrics(), elapsed);
     }
     // spinning guests only stop at their next yield; don't wait for them
     rt.shutdown_background();
@@ -135,6 +152,10 @@ fn main() -> wasmtime::Result<()> {
         top.sort_by_key(|(_, c)| std::cmp::Reverse(c.waits + c.notifies));
         if !top.is_empty() {
             eprintln!("mnwasm: {} distinct wait/notify addresses; busiest:", top.len());
+        }
+        if let Ok(path) = std::env::var(DUMP_ADDRS_ENV) {
+            let lines: String = top.iter().map(|(a, _)| format!("{a:#x}\n")).collect();
+            std::fs::write(path, lines)?;
         }
         for (addr, c) in top.iter().take(TOP_ADDRS) {
             eprintln!("  {addr:#010x} waits={} notifies={}", c.waits, c.notifies);
