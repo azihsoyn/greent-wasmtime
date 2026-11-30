@@ -145,7 +145,10 @@ fn main() -> wasmtime::Result<()> {
     let (wasm, replaced) = rewrite::rewrite(&std::fs::read(&args.path)?)?;
 
     let mut config = Config::new();
-    config.wasm_threads(true).shared_memory(true).epoch_interruption(true);
+    config
+        .wasm_threads(true)
+        .shared_memory(true)
+        .epoch_interruption(env_flag("MNWASM_EPOCH", true)?);
     if env_flag("MNWASM_STACK_CACHE", true)? {
         let cache = Arc::new(mnwasm::stack_cache::StackCache::default());
         config.with_host_stack(Arc::new(mnwasm::stack_cache::CachedStackCreator(cache)));
