@@ -7,7 +7,7 @@ crate のソース（`~/.cargo/registry/src/*/wasmtime-51.0.0`）と `examples/p
 | 機能 | 現状 | 根拠 |
 | --- | --- | --- |
 | async（ファイバー） | 常に有効。`Config::async_support` は非推奨で効果なし。`TypedFunc::call_async` / `Linker::instantiate_async` / `func_wrap_async` で使う | `src/config.rs:429`, `src/runtime/func/typed.rs:137` |
-| epoch interruption | `Config::epoch_interruption(true)` ＋ `Store::epoch_deadline_callback` から `UpdateDeadline::Yield(n)` を返す。`YieldCustom(n, future)` で yield の仕方を差し替えられる。doc にある `epoch_deadline_async_yield_and_update` は実体が無い | `src/runtime/store.rs:389`, `:1192` |
+| epoch interruption | `Config::epoch_interruption(true)` ＋ `Store::epoch_deadline_callback` から `UpdateDeadline::Yield(n)` を返す。`YieldCustom(n, future)` で yield の仕方を差し替えられる。`Store::epoch_deadline_async_yield_and_update` もある（`store/async_.rs` にある。当初 `store.rs` だけを検索して「実体が無い」と誤記していた） | `src/runtime/store.rs:389`, `:1192`, `src/runtime/store/async_.rs:141` |
 | threads（atomic 命令・shared 属性） | 既定で有効（tier 2）。Pulley では使えない | `src/config.rs:1040`, `:2516` |
 | SharedMemory | `Config::shared_memory(true)` を明示しないと作れない（既定 false）。`SharedMemory` は `Clone` で、`Linker::define` で複数の Store に import させられる | `src/config.rs:3490`, `src/runtime/memory.rs:1149` |
 | Wasm stack switching 提案 | x86_64 の Linux / macOS だけ。aarch64 では使えない | `src/config.rs:2526` |
