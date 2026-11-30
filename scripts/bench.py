@@ -55,14 +55,23 @@ def main():
     a = ap.parse_args()
     cols = ["ms", "preemptions", "parks", "vcsw", "ivcsw", "user_ms", "sys_ms", "rss_mb"]
     print(f"{'bin / env':<44} {'w':>2} " + " ".join(f"{c:>11}" for c in cols))
-    for binary in a.bin or [BIN]:
-        for env_s in a.env if len(a.env) == 1 else a.env[1:]:
-            env_extra = dict(kv.split("=", 1) for kv in env_s.split())
+    configs = [
+        (binary, env_s)
+        for binary in (a.bin or [BIN])
+        for env_s in (a.env if len(a.env) == 1 else a.env[1:])
+    ]
+    for w in map(int, a.workers.split(",")):
+        # Round-robin over configs so they all see the same background load;
+        # running one config's repeats back to back measured load drift instead.
+        runs = {c: [] for c in configs}
+        for _ in range(a.repeat):
+            for binary, env_s in configs:
+                env_extra = dict(kv.split("=", 1) for kv in env_s.split())
+                runs[(binary, env_s)].append(run_once(binary, env_extra, w, a.guest))
+        for binary, env_s in configs:
             label = f"{os.path.basename(binary)} {env_s}".strip()
-            for w in map(int, a.workers.split(",")):
-                runs = [run_once(binary, env_extra, w, a.guest) for _ in range(a.repeat)]
-                med = {c: statistics.median(r[c] for r in runs) for c in cols}
-                print(f"{label:<44} {w:>2} " + " ".join(f"{med[c]:>11.1f}" for c in cols))
+            med = {c: statistics.median(r[c] for r in runs[(binary, env_s)]) for c in cols}
+            print(f"{label:<44} {w:>2} " + " ".join(f"{med[c]:>11.1f}" for c in cols))
 
 
 if __name__ == "__main__":

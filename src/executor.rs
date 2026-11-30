@@ -48,6 +48,11 @@ const DONE: u8 = 4;
 
 type BoxFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 
+/// Cache-line aligned: `state` is CASed on every wake and handoff, and tasks
+/// owned by different workers must not share a line. Unaligned, which tasks
+/// ended up adjacent depended on allocation order, so unrelated code changes
+/// swung 16-worker pingpong by up to 40%.
+#[repr(align(128))]
 struct Task {
     state: AtomicU8,
     /// Worker that last ran the task, for the migration counter.

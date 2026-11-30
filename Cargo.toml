@@ -14,7 +14,21 @@ smallvec = { version = "1.16.6", features = ["union"] }
 tokio = { version = "1", features = ["full"] }
 wasm-encoder = { version = "0.263", features = ["wasmparser"] }
 wasmparser = "0.263"
-wasmtime = "51"
+# Only what mnwasm uses: component-model(-async) in particular adds per-call
+# task bookkeeping to call_async (wasmtime#11209).
+wasmtime = { version = "51", default-features = false, features = [
+    "anyhow",
+    "async",
+    "cranelift",
+    "runtime",
+    "std",
+    "threads",
+    "wat",
+    "parallel-compilation",
+    "backtrace",
+    "addr2line",
+    "demangle",
+] }
 
 [lints.rust]
 # .cargo/config.toml sets --cfg tokio_unstable for tokio's scheduler metrics.
