@@ -1,8 +1,4 @@
-mod guest_memory;
-mod parker;
-mod rewrite;
-mod runtime;
-mod sched;
+use mnwasm::{rewrite, runtime};
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,6 +10,8 @@ const DEFAULT_TICK: Duration = Duration::from_millis(1);
 /// pingpong (200 threads, 16 workers): 256 shards still collide, 1024 and above are on par.
 const DEFAULT_PARKER_SHARDS: usize = 1024;
 const TOP_ADDRS: usize = 8;
+/// tokio's default: a worker checks timers/I/O (a kevent syscall) every 61 polls.
+const DEFAULT_EVENT_INTERVAL: u32 = 61;
 /// Set MNWASM_DUMP_ADDRS=<path> to write every traced address (one hex per line).
 const DUMP_ADDRS_ENV: &str = "MNWASM_DUMP_ADDRS";
 const USAGE: &str = "usage: mnwasm [--workers N] [--tick-us N] [--stats] [--metrics] <guest.wasm> [guest args...]";
@@ -64,6 +62,7 @@ where
 }
 
 /// Sums tokio's per-worker counters; read before shutdown so they cover the guest run only.
+#[cfg(tokio_unstable)]
 fn print_scheduler_metrics(m: &tokio::runtime::RuntimeMetrics, elapsed: Duration) {
     let sum = |f: &dyn Fn(usize) -> u64| (0..m.num_workers()).map(f).sum::<u64>();
     let busy: Duration = (0..m.num_workers()).map(|w| m.worker_total_busy_duration(w)).sum();
@@ -123,6 +122,7 @@ fn main() -> wasmtime::Result<()> {
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(args.workers)
+        .event_interval(env_flag("MNWASM_EVENT_INTERVAL", DEFAULT_EVENT_INTERVAL)?)
         .enable_all()
         .build()?;
     let started = Instant::now();
@@ -130,7 +130,10 @@ fn main() -> wasmtime::Result<()> {
     let elapsed = started.elapsed();
     ticking.store(false, Ordering::Relaxed);
     if args.metrics {
+        #[cfg(tokio_unstable)]
         print_scheduler_metrics(&rt.metrics(), elapsed);
+        #[cfg(not(tokio_unstable))]
+        eprintln!("mnwasm: --metrics needs a build with --cfg tokio_unstable (see .cargo/config.toml)");
     }
     // spinning guests only stop at their next yield; don't wait for them
     rt.shutdown_background();

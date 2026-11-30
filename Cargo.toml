@@ -9,3 +9,7 @@ tokio = { version = "1", features = ["full"] }
 wasm-encoder = { version = "0.263", features = ["wasmparser"] }
 wasmparser = "0.263"
 wasmtime = "51"
+
+[lints.rust]
+# .cargo/config.toml sets --cfg tokio_unstable for tokio's scheduler metrics.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(tokio_unstable)"] }

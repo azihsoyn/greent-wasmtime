@@ -89,3 +89,32 @@ def short(sym):
     idents = re.findall(r"\d+([A-Za-z_][A-Za-z0-9_]*)", sym)
     idents = [i for i in idents if not re.fullmatch(r"[A-Za-z]?[0-9A-Za-z]{0,2}_?", i)]
     return "::".join(idents[-3:])[:70]
+
+
+GROUPS = [
+    ("fiber switch", ("wasmtime_internal_fiber",)),
+    ("wasmtime async/call plumbing", ("wasmtime",)),
+    ("tokio scheduler", ("tokio",)),
+    ("mnwasm (parker, host fns)", ("mnwasm",)),
+    ("malloc/free", ("malloc", "_xzm_", "free")),
+    ("kernel (kevent, psynch, ...)", ("libsystem_kernel",)),
+    ("JIT wasm code (???)", ("???",)),
+]
+
+
+def grouped(path):
+    """Self samples of worker threads bucketed into coarse cost groups (first match wins)."""
+    import io, contextlib
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        sys.argv = ["x", path, "100000"]
+        main()
+    lines = buf.getvalue().splitlines()
+    total = int(lines[0].split(":")[1])
+    sums = Counter()
+    for line in lines[1:]:
+        n, _pct, name = line.split(None, 2)
+        group = next((g for g, keys in GROUPS if any(k in name for k in keys)), "other")
+        sums[group] += int(n)
+    for g, n in sums.most_common():
+        print(f"{n:>7} {n / total * 100:5.1f}%  {g}")
