@@ -24,6 +24,13 @@ const WASI: &str = "wasi_snapshot_preview1";
 const ERRNO_SUCCESS: i32 = 0;
 const ERRNO_BADF: i32 = 8;
 const ERRNO_INVAL: i32 = 28;
+const ERRNO_SPIPE: i32 = 70;
+/// `filetype::character_device`; with no seek/tell rights wasi-libc treats it as a tty.
+const FILETYPE_CHARACTER_DEVICE: u8 = 2;
+const RIGHTS_FD_READ: u64 = 1 << 1;
+const RIGHTS_FD_WRITE: u64 = 1 << 6;
+const FDSTAT_SIZE: usize = 24;
+const FD_STDIN: i32 = 0;
 const CLOCK_REALTIME: i32 = 0;
 const CLOCK_MONOTONIC: i32 = 1;
 const FD_STDOUT: i32 = 1;
@@ -376,6 +383,24 @@ fn add_wasi(linker: &mut Linker<Host>) -> wasmtime::Result<()> {
             Ok(ERRNO_SUCCESS)
         },
     )?;
+    // Only stdio exists: enough for C stdio (printf) on top of fd_write.
+    linker.func_wrap(WASI, "fd_close", |_: Caller<'_, Host>, fd: i32| {
+        if (FD_STDIN..=FD_STDERR).contains(&fd) { ERRNO_SUCCESS } else { ERRNO_BADF }
+    })?;
+    linker.func_wrap(WASI, "fd_seek", |_: Caller<'_, Host>, fd: i32, _offset: i64, _whence: i32, _out: i32| {
+        if (FD_STDIN..=FD_STDERR).contains(&fd) { ERRNO_SPIPE } else { ERRNO_BADF }
+    })?;
+    linker.func_wrap(WASI, "fd_fdstat_get", |caller: Caller<'_, Host>, fd: i32, out: i32| -> wasmtime::Result<i32> {
+        if !(FD_STDIN..=FD_STDERR).contains(&fd) {
+            return Ok(ERRNO_BADF);
+        }
+        // fdstat: u8 filetype, u16 flags @2, u64 rights_base @8, u64 rights_inheriting @16
+        let mut buf = [0u8; FDSTAT_SIZE];
+        buf[0] = FILETYPE_CHARACTER_DEVICE;
+        buf[8..16].copy_from_slice(&(RIGHTS_FD_READ | RIGHTS_FD_WRITE).to_le_bytes());
+        caller.data().shared.memory.write(out as u32, &buf)?;
+        Ok(ERRNO_SUCCESS)
+    })?;
     linker.func_wrap(WASI, "proc_exit", |_: Caller<'_, Host>, code: i32| -> wasmtime::Result<()> {
         Err(wasmtime::Error::new(ProcExit(code)))
     })?;

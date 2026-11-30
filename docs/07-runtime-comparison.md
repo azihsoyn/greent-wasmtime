@@ -75,3 +75,23 @@ MMU 方式は Linux（x86_64 / aarch64）専用で、macOS では `MMU interrupt
 | MMU 方式 | 1.59〜1.62s（+1% 未満） |
 
 短いループで epoch 方式の負担は 83%、MMU 方式では 1% 未満。greent に取り込めば、割り込みを保ったまま計算も wasmtime 並みにできる見込み。ただし MMU 方式は Linux だけで、PR は wasmtime 50.0.0-dev が土台（greent は 51.0.0 に Cranelift 以外のパッチを当てている）。
+
+## component model の協調スレッドとの比較
+
+wasmtime の協調スレッド（[#11751](https://github.com/bytecodealliance/wasmtime/pull/11751)、component model の 🧵）は、1 つの component の中でスレッドが自分から譲り合って交代に動く。複数のコアで並列には動かない。C の pthread は wasi-libc がこの上に実装している（[wasi-libc #799](https://github.com/WebAssembly/wasi-libc/pull/799)、wasi-sdk 34 の `experimental-coop-threads` sysroot）。Rust の `std::thread` は WASIp3 ではまだ協調スレッドを使わない（`wasm32-wasip3` のビルドに `thread.new-indirect` が出てこない）。
+
+同じ C のソース（`guests/cbench/bench.c`、pthread の mutex + cond の pingpong、`pthread_create` / `join` の spawn、atomic な行の番号で分け合う Mandelbrot）を 3 通りにビルドした（`guests/cbench/build.sh`）。協調スレッド版は wasmtime main（52.0.0-dev）の CLI に `-W component-model-async=y,component-model-async-stackful=y,component-model-more-async-builtins=y,component-model-threading=y -S p3=y,max-fibers=100000` を付けて動かした（Store ごとの fiber の上限は既定 64 で、200 スレッドの pingpong はそれを超えて失敗する）。協調スレッドは 1 コアでしか動かないので、greent は 1 ワーカーでも測った。ゲスト自身が測った時間、5 回ずつ交互の中央値（`scripts/compare-coop.py`）。
+
+| 負荷 | ネイティブ | wasmtime 46（1:1） | greent 1 ワーカー | greent 6 ワーカー | wasmtime 協調スレッド |
+| --- | --- | --- | --- | --- | --- |
+| pingpong 100 組 × 1,000 往復 | 509ms | 651ms | 23ms | 5.0ms | 82ms |
+| spawn 2,000 本 | 27.5ms | 36.7ms | 9.3ms | 8.1ms | 7.0ms |
+| spawn 10,000 本 | 320ms | 157ms | 32.6ms | 34.9ms | 33.4ms |
+| Mandelbrot 1600x1200、8 スレッド | 200ms | 202ms | 2,967ms | 507ms | 1,569ms |
+
+- 待ちの多い pingpong は、同じ 1 コアで greent が 3.6 倍速い（23ms 対 82ms）。並列にすると 16 倍（5.0ms）
+- スレッドの立ち上げはほぼ同じ（協調スレッドがわずかに速い）
+- Mandelbrot は、協調スレッドは 1 コアなので並列にならないが、epoch の確認がないので 1 コアの計算は wasmtime 並み（1,569ms）。greent 1 ワーカーは epoch の確認のぶん遅い（2,967ms。`GREENT_EPOCH=false` なら約 1,600ms）。greent 6 ワーカーは並列で 507ms
+- ネイティブの C は FMA（掛け算と足し算を 1 命令で丸めずに行う）を使うと画像が wasm と食い違うので、`-ffp-contract=off` でビルドしている
+
+C の stdio に要る `fd_close` / `fd_seek` / `fd_fdstat_get`（標準入出力だけ）を greent に足した。
