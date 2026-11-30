@@ -1,3 +1,4 @@
+use greent_wasi::WasiCtxBuilder;
 use greent_wasmtime::{rewrite, runtime};
 
 use std::sync::Arc;
@@ -17,7 +18,7 @@ const DEFAULT_EXECUTOR: &str = "mn";
 const DEFAULT_EVENT_INTERVAL: u32 = 1024;
 /// Set GREENT_DUMP_ADDRS=<path> to write every traced address (one hex per line).
 const DUMP_ADDRS_ENV: &str = "GREENT_DUMP_ADDRS";
-const USAGE: &str = "usage: greent [--workers N] [--tick-us N] [--stats] [--metrics] <guest.wasm|guest.wat> [guest args...]";
+const USAGE: &str = "usage: greent [--workers N] [--tick-us N] [--stats] [--metrics] [--dir HOST[::GUEST]]... [--env KEY=VALUE]... <guest.wasm|guest.wat> [guest args...]";
 
 struct Args {
     workers: usize,
@@ -25,7 +26,7 @@ struct Args {
     stats: bool,
     metrics: bool,
     path: String,
-    guest_args: Vec<String>,
+    wasi: WasiCtxBuilder,
 }
 
 fn parse_args() -> wasmtime::Result<Args> {
@@ -34,10 +35,22 @@ fn parse_args() -> wasmtime::Result<Args> {
     let mut stats = false;
     let mut metrics = false;
     let mut path = None;
-    let mut guest_args = Vec::new();
+    let mut wasi = WasiCtxBuilder::new();
     let mut it = std::env::args().skip(1);
+    let value = |it: &mut std::iter::Skip<std::env::Args>| it.next().ok_or_else(|| wasmtime::Error::msg(USAGE));
     while let Some(a) = it.next() {
         match a.as_str() {
+            // Same syntax as the wasmtime CLI.
+            "--dir" => {
+                let v = value(&mut it)?;
+                let (host, guest) = v.split_once("::").unwrap_or((&v, &v));
+                wasi.preopen_dir(host, guest);
+            }
+            "--env" => {
+                let v = value(&mut it)?;
+                let (k, val) = v.split_once('=').ok_or_else(|| wasmtime::Error::msg("--env takes KEY=VALUE"))?;
+                wasi.env(k, val);
+            }
             "--workers" => workers = it.next().ok_or_else(|| wasmtime::Error::msg(USAGE))?.parse()?,
             "--tick-us" => {
                 tick = Duration::from_micros(it.next().ok_or_else(|| wasmtime::Error::msg(USAGE))?.parse()?)
@@ -45,13 +58,12 @@ fn parse_args() -> wasmtime::Result<Args> {
             "--stats" => stats = true,
             "--metrics" => metrics = true,
             _ => {
-                guest_args.push(a.clone());
+                wasi.args([a.clone()]).args(it.by_ref());
                 path = Some(a);
-                guest_args.extend(it.by_ref());
             }
         }
     }
-    Ok(Args { workers, tick, stats, metrics, path: path.ok_or_else(|| wasmtime::Error::msg(USAGE))?, guest_args })
+    Ok(Args { workers, tick, stats, metrics, path: path.ok_or_else(|| wasmtime::Error::msg(USAGE))?, wasi })
 }
 
 /// Direct fiber-to-fiber switching is implemented only for aarch64 unix (see
@@ -131,7 +143,7 @@ fn run_on_tokio(
     }
     let rt = builder.build()?;
     let backend = runtime::Backend::Tokio(rt.handle().clone());
-    let result = rt.block_on(runtime::run(engine, module, args.guest_args.clone(), tuning, backend))?;
+    let result = rt.block_on(runtime::run(engine, module, &args.wasi, tuning, backend))?;
     if args.metrics {
         #[cfg(tokio_unstable)]
         print_scheduler_metrics(&rt.metrics(), started.elapsed());
@@ -190,7 +202,7 @@ fn main() -> wasmtime::Result<()> {
         "mn" => {
             let ex = greent_wasmtime::executor::Executor::new(args.workers);
             let backend = runtime::Backend::Mn(ex.clone());
-            let r = ex.block_on(runtime::run(engine, module, args.guest_args.clone(), tuning, backend))?;
+            let r = ex.block_on(runtime::run(engine, module, &args.wasi, tuning, backend))?;
             if args.stats {
                 eprintln!("greent: executor {:?}", ex.stats());
             }

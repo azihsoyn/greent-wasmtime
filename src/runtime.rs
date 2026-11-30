@@ -5,40 +5,27 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::io::Write;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
 use wasmtime::{AsContextMut, Caller, Engine, ExternType, InstancePre, Linker, Module, SharedMemory, Store, UpdateDeadline};
 
+use greent_wasi::{BoxFuture, GuestMemory, WasiCtx, WasiCtxBuilder, WasiView};
+
 use crate::executor::Executor;
-use crate::guest_memory::GuestMemory;
 use crate::parker::{Parker, WaiterHandle};
 use crate::rewrite::{IMPORT_MODULE, NOTIFY, WAIT32, WAIT64};
 use crate::sched::yield_global;
 
 const WASI: &str = "wasi_snapshot_preview1";
 const ERRNO_SUCCESS: i32 = 0;
-const ERRNO_BADF: i32 = 8;
-const ERRNO_INVAL: i32 = 28;
-const ERRNO_SPIPE: i32 = 70;
-/// `filetype::character_device`; with no seek/tell rights wasi-libc treats it as a tty.
-const FILETYPE_CHARACTER_DEVICE: u8 = 2;
-const RIGHTS_FD_READ: u64 = 1 << 1;
-const RIGHTS_FD_WRITE: u64 = 1 << 6;
-const FDSTAT_SIZE: usize = 24;
-const FD_STDIN: i32 = 0;
-const CLOCK_REALTIME: i32 = 0;
-const CLOCK_MONOTONIC: i32 = 1;
-const FD_STDOUT: i32 = 1;
-const FD_STDERR: i32 = 2;
 /// wasi-threads: thread ids are positive and fit in 29 bits; negative means failure.
 const MAX_TID: i32 = 0x1FFF_FFFF;
 const SPAWN_FAILED: i32 = -1;
-const IOVEC_SIZE: u32 = 8;
 
 /// Which executor runs the green threads.
 pub enum Backend {
@@ -114,12 +101,10 @@ pub struct Shared {
     pre: OnceLock<InstancePre<Host>>,
     parker: Parker,
     next_tid: AtomicI32,
-    started: Instant,
     /// First exit status wins; any thread trapping or calling proc_exit ends the process.
     exit: OnceLock<i32>,
     exit_notify: Notify,
-    /// NUL-terminated argv strings, argv[0] first.
-    args: Vec<Vec<u8>>,
+    wasi: WasiCtx,
     tuning: Tuning,
     backend: Backend,
     idle_instances: parking_lot::Mutex<Vec<ThreadInstance>>,
@@ -143,6 +128,23 @@ struct LocalStats {
     notifies_woken: u64,
     notify_calls: u64,
     addrs: HashMap<u64, AddrCount>,
+}
+
+impl WasiView for Host {
+    fn wasi(&self) -> &'static WasiCtx {
+        &self.shared.wasi
+    }
+
+    fn block_on<F: Future + Send>(caller: &mut Caller<'_, Self>, fut: F) -> wasmtime::Result<F::Output> {
+        let mut fut = std::pin::pin!(fut);
+        let r = suspend(caller, |cx| fut.as_mut().poll(cx))?;
+        resumed(caller);
+        Ok(r)
+    }
+
+    fn sleep_until(&self, deadline: Instant) -> BoxFuture {
+        Box::pin(crate::timer::sleep_until(deadline))
+    }
 }
 
 impl Stats {
@@ -292,20 +294,26 @@ fn wait_on(
 ) -> wasmtime::Result<i32> {
     let shared = caller.data().shared;
     let waiter = caller.data().waiter.get();
-    let r = {
-        let mut wait = std::pin::pin!(shared.parker.wait(waiter, addr, still_expected, timeout_from_ns(timeout_ns)));
-        if shared.tuning.handoff {
-            // SAFETY: `pick_handoff` only returns parked green threads that this
-            // worker owns until the current poll returns, with a Context that
-            // stays valid while they run.
-            unsafe { caller.block_on_poll_handoff(|cx| wait.as_mut().poll(cx), crate::executor::pick_handoff)? }
-        } else {
-            caller.block_on_poll(|cx| wait.as_mut().poll(cx))?
-        }
-    };
+    let mut wait = std::pin::pin!(shared.parker.wait(waiter, addr, still_expected, timeout_from_ns(timeout_ns)));
+    let r = suspend(caller, |cx| wait.as_mut().poll(cx))?;
     record_wait(caller.data_mut(), addr, r);
     resumed(caller);
     Ok(r)
+}
+
+/// Suspends the calling green thread until `poll` is ready.
+fn suspend<R>(
+    caller: &mut Caller<'_, Host>,
+    poll: impl FnMut(&mut Context<'_>) -> Poll<R> + Send,
+) -> wasmtime::Result<R> {
+    if caller.data().shared.tuning.handoff {
+        // SAFETY: `pick_handoff` only returns parked green threads that this
+        // worker owns until the current poll returns, with a Context that
+        // stays valid while they run.
+        unsafe { caller.block_on_poll_handoff(poll, crate::executor::pick_handoff) }
+    } else {
+        caller.block_on_poll(poll)
+    }
 }
 
 fn resumed(caller: &mut Caller<'_, Host>) {
@@ -327,80 +335,7 @@ fn record_wait(host: &mut Host, addr: u64, r: i32) {
 }
 
 fn add_wasi(linker: &mut Linker<Host>) -> wasmtime::Result<()> {
-    linker.func_wrap(WASI, "environ_sizes_get", |caller: Caller<'_, Host>, count: i32, size: i32| {
-        let mem = &caller.data().shared.memory;
-        mem.write_u32(count as u32, 0)?;
-        mem.write_u32(size as u32, 0)?;
-        wasmtime::Result::Ok(ERRNO_SUCCESS)
-    })?;
-    linker.func_wrap(WASI, "args_sizes_get", |caller: Caller<'_, Host>, argc: i32, buf_size: i32| {
-        let shared = &caller.data().shared;
-        shared.memory.write_u32(argc as u32, shared.args.len() as u32)?;
-        shared.memory.write_u32(buf_size as u32, shared.args.iter().map(Vec::len).sum::<usize>() as u32)?;
-        wasmtime::Result::Ok(ERRNO_SUCCESS)
-    })?;
-    linker.func_wrap(WASI, "args_get", |caller: Caller<'_, Host>, argv: i32, buf: i32| {
-        let shared = &caller.data().shared;
-        let mut at = buf as u32;
-        for (i, arg) in shared.args.iter().enumerate() {
-            shared.memory.write_u32(argv as u32 + i as u32 * 4, at)?;
-            shared.memory.write(at, arg)?;
-            at += arg.len() as u32;
-        }
-        wasmtime::Result::Ok(ERRNO_SUCCESS)
-    })?;
-    linker.func_wrap(WASI, "environ_get", |_: Caller<'_, Host>, _environ: i32, _buf: i32| ERRNO_SUCCESS)?;
-    linker.func_wrap(
-        WASI,
-        "clock_time_get",
-        |caller: Caller<'_, Host>, id: i32, _precision: i64, out: i32| -> wasmtime::Result<i32> {
-            let shared = &caller.data().shared;
-            let ns = match id {
-                CLOCK_REALTIME => SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(),
-                CLOCK_MONOTONIC => shared.started.elapsed().as_nanos(),
-                _ => return Ok(ERRNO_INVAL),
-            };
-            shared.memory.write_u64(out as u32, ns as u64)?;
-            Ok(ERRNO_SUCCESS)
-        },
-    )?;
-    linker.func_wrap(
-        WASI,
-        "fd_write",
-        |caller: Caller<'_, Host>, fd: i32, iovs: i32, iovs_len: i32, nwritten: i32| -> wasmtime::Result<i32> {
-            let mem = &caller.data().shared.memory;
-            let mut buf = Vec::new();
-            for i in 0..iovs_len as u32 {
-                let iov = iovs as u32 + i * IOVEC_SIZE;
-                buf.extend(mem.read(mem.read_u32(iov)?, mem.read_u32(iov + 4)?)?);
-            }
-            match fd {
-                FD_STDOUT => std::io::stdout().lock().write_all(&buf)?,
-                FD_STDERR => std::io::stderr().lock().write_all(&buf)?,
-                _ => return Ok(ERRNO_BADF),
-            }
-            mem.write_u32(nwritten as u32, buf.len() as u32)?;
-            Ok(ERRNO_SUCCESS)
-        },
-    )?;
-    // Only stdio exists: enough for C stdio (printf) on top of fd_write.
-    linker.func_wrap(WASI, "fd_close", |_: Caller<'_, Host>, fd: i32| {
-        if (FD_STDIN..=FD_STDERR).contains(&fd) { ERRNO_SUCCESS } else { ERRNO_BADF }
-    })?;
-    linker.func_wrap(WASI, "fd_seek", |_: Caller<'_, Host>, fd: i32, _offset: i64, _whence: i32, _out: i32| {
-        if (FD_STDIN..=FD_STDERR).contains(&fd) { ERRNO_SPIPE } else { ERRNO_BADF }
-    })?;
-    linker.func_wrap(WASI, "fd_fdstat_get", |caller: Caller<'_, Host>, fd: i32, out: i32| -> wasmtime::Result<i32> {
-        if !(FD_STDIN..=FD_STDERR).contains(&fd) {
-            return Ok(ERRNO_BADF);
-        }
-        // fdstat: u8 filetype, u16 flags @2, u64 rights_base @8, u64 rights_inheriting @16
-        let mut buf = [0u8; FDSTAT_SIZE];
-        buf[0] = FILETYPE_CHARACTER_DEVICE;
-        buf[8..16].copy_from_slice(&(RIGHTS_FD_READ | RIGHTS_FD_WRITE).to_le_bytes());
-        caller.data().shared.memory.write(out as u32, &buf)?;
-        Ok(ERRNO_SUCCESS)
-    })?;
+    greent_wasi::add_to_linker(linker)?;
     linker.func_wrap(WASI, "proc_exit", |_: Caller<'_, Host>, code: i32| -> wasmtime::Result<()> {
         Err(wasmtime::Error::new(ProcExit(code)))
     })?;
@@ -418,7 +353,13 @@ fn add_wasi(linker: &mut Linker<Host>) -> wasmtime::Result<()> {
 }
 
 /// Runs `_start` and returns the process exit code once it returns or any thread exits the process.
-pub async fn run(engine: Engine, module: Module, args: Vec<String>, tuning: Tuning, backend: Backend) -> wasmtime::Result<(i32, &'static Shared)> {
+pub async fn run(
+    engine: Engine,
+    module: Module,
+    wasi: &WasiCtxBuilder,
+    tuning: Tuning,
+    backend: Backend,
+) -> wasmtime::Result<(i32, &'static Shared)> {
     let memory_ty = module
         .imports()
         .find_map(|i| match i.ty() {
@@ -427,17 +368,17 @@ pub async fn run(engine: Engine, module: Module, args: Vec<String>, tuning: Tuni
         })
         .ok_or_else(|| wasmtime::Error::msg("guest must import env.memory (build for wasm32-wasip1-threads)"))?;
     let memory = SharedMemory::new(&engine, memory_ty)?;
+    let guest_memory = GuestMemory(memory.clone());
 
     let shared: &'static Shared = Box::leak(Box::new(Shared {
         engine: engine.clone(),
-        memory: GuestMemory(memory.clone()),
+        memory: guest_memory.clone(),
         pre: OnceLock::new(),
         parker: Parker::new(tuning.parker_shards),
         next_tid: AtomicI32::new(1),
-        started: Instant::now(),
         exit: OnceLock::new(),
         exit_notify: Notify::new(),
-        args: args.into_iter().map(|a| [a.into_bytes(), vec![0]].concat()).collect(),
+        wasi: wasi.build(guest_memory)?,
         tuning,
         backend,
         idle_instances: parking_lot::Mutex::new(Vec::new()),

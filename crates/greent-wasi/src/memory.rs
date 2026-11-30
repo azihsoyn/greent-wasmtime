@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64};
 
 use wasmtime::{SharedMemory, Trap};
 
+#[derive(Clone)]
 pub struct GuestMemory(pub SharedMemory);
 
 impl GuestMemory {
@@ -44,6 +45,12 @@ impl GuestMemory {
         let p = self.ptr(u64::from(addr), 4, 1)?;
         // SAFETY: in bounds (checked above); wasm pointers need not be aligned.
         Ok(u32::from_le(unsafe { p.cast::<u32>().read_unaligned() }))
+    }
+
+    pub fn read_u64(&self, addr: u32) -> wasmtime::Result<u64> {
+        let p = self.ptr(u64::from(addr), 8, 1)?;
+        // SAFETY: in bounds (checked above); wasm pointers need not be aligned.
+        Ok(u64::from_le(unsafe { p.cast::<u64>().read_unaligned() }))
     }
 
     pub fn write_u32(&self, addr: u32, v: u32) -> wasmtime::Result<()> {

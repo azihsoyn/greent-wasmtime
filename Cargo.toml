@@ -8,11 +8,16 @@ license = "Apache-2.0 WITH LLVM-exception"
 repository = "https://github.com/azihsoyn/greent-wasmtime"
 publish = false
 
+[workspace]
+members = ["crates/greent-wasi"]
+exclude = ["guests", "vendor"]
+
 [[bin]]
 name = "greent"
 path = "src/main.rs"
 
 [dependencies]
+greent-wasi = { path = "crates/greent-wasi" }
 anyhow = "1.0.105"
 crossbeam-deque = "0.8.8"
 futures-task = "0.3.34"

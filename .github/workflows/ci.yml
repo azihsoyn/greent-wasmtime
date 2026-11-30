@@ -46,7 +46,7 @@ jobs:
 
       - name: Build guests
         run: |
-          for g in threads-basic stress; do
+          for g in threads-basic stress wasi-fs; do
             (cd "guests/$g" && cargo build --release --locked --target wasm32-wasip1-threads)
           done
 
