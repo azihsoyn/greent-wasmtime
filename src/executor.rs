@@ -142,16 +142,15 @@ struct Shared {
 
 impl Shared {
     fn schedule_woken(self: &Arc<Self>, task: Arc<Task>) {
-        let local = CURRENT.with(|c| {
-            let c = c.borrow();
-            let Some(ctx) = c.as_ref().filter(|ctx| Arc::ptr_eq(&ctx.exec, self)) else {
-                return Err(task);
-            };
-            if let Some(prev) = ctx.runnext.replace(Some(task)) {
-                ctx.local.push(prev);
+        let local = match current_ctx().filter(|ctx| Arc::ptr_eq(&ctx.exec, self)) {
+            Some(ctx) => {
+                if let Some(prev) = ctx.runnext.replace(Some(task)) {
+                    ctx.local.push(prev);
+                }
+                Ok(!ctx.local.is_empty())
             }
-            Ok(!ctx.local.is_empty())
-        });
+            None => Err(task),
+        };
         match local {
             // Only surplus work beyond the runnext slot is worth waking a sleeper for.
             Ok(surplus) => {
@@ -185,7 +184,9 @@ impl Shared {
             self.idle_count.store(idle.len(), Ordering::Relaxed);
             id
         };
-        bump(CURRENT.with(|c| c.borrow().as_ref().map(|ctx| &ctx.exec.stats[ctx.id].wakes_sent as *const AtomicU64)));
+        if let Some(ctx) = current_ctx() {
+            inc(&ctx.exec.stats[ctx.id].wakes_sent);
+        }
         let s = &self.sleepers[id];
         s.woken.store(true, Ordering::Release);
         s.thread.get().expect("idle worker registered its thread").unpark();
@@ -193,14 +194,6 @@ impl Shared {
 
     fn has_visible_work(&self) -> bool {
         !self.injector.is_empty() || self.stealers.iter().any(|s| !s.is_empty())
-    }
-}
-
-fn bump(counter: Option<*const AtomicU64>) {
-    if let Some(c) = counter {
-        // SAFETY: the pointer comes from this worker's own `Shared::stats` slot, alive for the program.
-        let c = unsafe { &*c };
-        c.store(c.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
     }
 }
 
@@ -229,20 +222,28 @@ struct WorkerCtx {
 }
 
 thread_local! {
-    static CURRENT: RefCell<Option<Rc<WorkerCtx>>> = const { RefCell::new(None) };
+    /// This worker's context; set once when the worker starts and never freed
+    /// while the thread runs. A raw pointer: no RefCell/Rc work on hot paths.
+    static CURRENT: Cell<*const WorkerCtx> = const { Cell::new(std::ptr::null()) };
+}
+
+/// The calling worker's context, if this is an mnwasm worker thread.
+fn current_ctx() -> Option<&'static WorkerCtx> {
+    // SAFETY: the context outlives its worker thread's loop, which never ends.
+    CURRENT.with(|c| unsafe { c.get().as_ref() })
 }
 
 /// Called from inside a task's poll: when the task returns Pending after waking
 /// itself, put it on the global queue instead of the local one. False when not
 /// running on an mnwasm worker (the caller must requeue some other way).
 pub fn yield_to_global() -> bool {
-    CURRENT.with(|c| match c.borrow().as_ref() {
+    match current_ctx() {
         Some(ctx) => {
             ctx.requeue_global.set(ctx.current.get());
             true
         }
         None => false,
-    })
+    }
 }
 
 /// A task held by a worker's chain was notified; if that is this worker, queue
@@ -252,46 +253,39 @@ fn note_chain_notified(t: &Arc<Task>) {
     if w == NO_WORKER {
         return;
     }
-    CURRENT.with(|c| {
-        if let Some(ctx) = c.borrow().as_ref()
-            && ctx.id == w
-            && Arc::ptr_eq(&ctx.exec, &t.exec)
-        {
-            ctx.chain_ready.borrow_mut().push_back(Arc::as_ptr(t));
-        }
-    });
+    if let Some(ctx) = current_ctx()
+        && ctx.id == w
+        && Arc::ptr_eq(&ctx.exec, &t.exec)
+    {
+        ctx.chain_ready.borrow_mut().push_back(Arc::as_ptr(t));
+    }
 }
 
 /// Called by a green thread's task future (outside its fiber) to register or
 /// clear its store as a handoff target. No-op off mnwasm workers.
 pub fn set_green(target: Option<HandoffTarget>) {
-    CURRENT.with(|c| {
-        if let Some(ctx) = c.borrow().as_ref() {
-            let owner = ctx.owner.get();
-            if !owner.is_null() {
-                // SAFETY: the owner is being polled by this worker, which owns it.
-                unsafe { *(*owner).green.get() = target };
-            }
+    if let Some(ctx) = current_ctx() {
+        let owner = ctx.owner.get();
+        if !owner.is_null() {
+            // SAFETY: the owner is being polled by this worker, which owns it.
+            unsafe { *(*owner).green.get() = target };
         }
-    })
+    }
 }
 
 /// Called from a blocking fiber: picks a green thread whose fiber is parked
 /// and that this worker may run, claims it, and returns its store and the
 /// Context to resume it with. `None` means: suspend normally.
 pub fn pick_handoff() -> Option<(HandoffTarget, NonNull<Context<'static>>)> {
-    CURRENT.with(|c| {
-        let c = c.borrow();
-        let ctx = c.as_ref()?;
-        let owner = ctx.owner.get();
-        if owner.is_null() || ctx.handoffs.get() >= HANDOFF_LIMIT {
-            return None;
-        }
-        let picked = claim_runnext(ctx).or_else(|| claim_notified(ctx))?;
-        ctx.handoffs.set(ctx.handoffs.get() + 1);
-        inc(&ctx.exec.stats[ctx.id].handoffs);
-        Some(picked)
-    })
+    let ctx = current_ctx()?;
+    let owner = ctx.owner.get();
+    if owner.is_null() || ctx.handoffs.get() >= HANDOFF_LIMIT {
+        return None;
+    }
+    let picked = claim_runnext(ctx).or_else(|| claim_notified(ctx))?;
+    ctx.handoffs.set(ctx.handoffs.get() + 1);
+    inc(&ctx.exec.stats[ctx.id].handoffs);
+    Some(picked)
 }
 
 /// The runnext task, if it is a green thread with a parked fiber.
@@ -562,7 +556,7 @@ fn worker_loop(id: usize, exec: Arc<Shared>, local: Worker<Arc<Task>>) {
         chain_ready: RefCell::new(std::collections::VecDeque::with_capacity(HANDOFF_LIMIT as usize)),
         handoffs: Cell::new(0),
     });
-    CURRENT.with(|c| *c.borrow_mut() = Some(ctx.clone()));
+    CURRENT.with(|c| c.set(Rc::as_ptr(&ctx)));
     let workers = exec.sleepers.len();
     let mut tick: u32 = 0;
     let mut spinning = false;
