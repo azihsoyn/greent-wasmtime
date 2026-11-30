@@ -6,7 +6,7 @@
 
 It takes an unmodified `wasm32-wasip1-threads` program (Rust `std::thread`, C pthreads) and schedules its threads M:N: many Wasm threads on a few OS threads. Each Wasm thread runs on a Wasmtime async fiber. `memory.atomic.wait` parks only the fiber, not the OS thread, and epoch interruption preempts threads that never block.
 
-> **Status: research project.** This is not an official Bytecode Alliance or Wasmtime project and is not affiliated with them. It depends on a patched Wasmtime (a pinned commit of `main`), implements WASI preview 1 without sockets, and the direct fiber-to-fiber switch is implemented for aarch64 only (other targets fall back to switching through the scheduler). The research notes in `docs/` are in Japanese.
+> **Status: research project.** This is not an official Bytecode Alliance or Wasmtime project and is not affiliated with them. It depends on a patched Wasmtime (a pinned commit of `main`), implements WASI preview 1 without sockets, and the direct fiber-to-fiber switch is implemented for aarch64 only (other targets fall back to switching through the scheduler). The research notes are in [`docs/en/`](docs/en/README.md) (English) and `docs/` (Japanese, the originals).
 
 ## Results
 
@@ -18,6 +18,16 @@ All numbers below are guest-measured medians on an 18-core Apple Silicon machine
 | spawn + join 2,000 threads | 23.9 ms | 31.9 ms | 5.8 ms | 6.2 ms |
 | spawn + join 10,000 threads | 325 ms | 156 ms | 30.9 ms | 32.0 ms |
 | Mandelbrot 1600x1200, 8 threads | 205 ms | 203 ms | 200 ms | 1,583 ms |
+
+The same benchmark on GitHub Actions runners (4 CPUs, so greent runs 4 workers; shared runners, so treat the numbers as rough; `.github/workflows/bench.yml`):
+
+| workload | Linux x86_64: native | wasmtime 46 | greent | Linux aarch64: native | wasmtime 46 | greent |
+| --- | --- | --- | --- | --- | --- | --- |
+| pingpong, 100 pairs x 1,000 round trips | 164 ms | 629 ms | 32 ms | 162 ms | 677 ms | 23 ms |
+| spawn + join 10,000 threads | 192 ms | 635 ms | 56 ms | 276 ms | 853 ms | 67 ms |
+| Mandelbrot 1600x1200, 8 threads | 539 ms | 547 ms | 540 ms | 532 ms | 716 ms | 736 ms |
+
+On the aarch64 runner, Wasmtime 46 is as far from native as greent on Mandelbrot, so the gap there is in the generated code, not in the scheduler.
 
 Compute runs at native speed with preemption enabled (on Wasmtime 51 this needed a backport of [wasmtime#15331](https://github.com/bytecodealliance/wasmtime/pull/15331); `main` already has it).
 
@@ -39,7 +49,22 @@ Compute runs at native speed with preemption enabled (on Wasmtime 51 this needed
 | `wasmtime-main-block-on-poll.patch` | `Caller::block_on_poll`: suspend the current fiber from a sync host function until a future is ready |
 | `wasmtime-main-fiber-handoff.patch`, `wasmtime-fiber-main-handoff.patch` | Switch directly from one fiber to another (aarch64 assembly) |
 
-## Build and run
+## Install
+
+Prebuilt binaries for Linux x86_64 and aarch64 (glibc 2.35 or later) and macOS aarch64 are on the [releases page](https://github.com/azihsoyn/greent-wasmtime/releases).
+
+```sh
+# pick one: x86_64-linux, aarch64-linux, aarch64-macos
+curl -LO https://github.com/azihsoyn/greent-wasmtime/releases/latest/download/greent-x86_64-linux.tar.gz
+tar -xzf greent-x86_64-linux.tar.gz
+./greent-x86_64-linux/greent --workers 4 your-program.wasm
+```
+
+The macOS binary is not signed. If macOS refuses to run it after a browser download, remove the quarantine attribute with `xattr -d com.apple.quarantine greent`.
+
+Guests are ordinary `wasm32-wasip1-threads` programs, for example `cargo build --target wasm32-wasip1-threads` for Rust or wasi-sdk's `--target=wasm32-wasip1-threads -pthread` for C (C needs `-Wl,--import-memory,--export-memory,--max-memory=<bytes>`).
+
+## Build from source
 
 Requires Rust 1.98+ (the MSRV of Wasmtime `main`) with the `wasm32-wasip1-threads` target.
 

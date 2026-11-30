@@ -1,0 +1,13 @@
+# Research notes
+
+English translations of the notes in `docs/` (the Japanese originals). They are in the order they were written, and later notes sometimes correct earlier ones.
+
+| note | what it covers |
+| --- | --- |
+| [01 Status of Wasmtime features](01-wasmtime-status.md) | Async fibers, epoch interruption and shared memory in Wasmtime 51, checked against the source and a preemption probe |
+| [02 wasi-threads as the base for green threads](02-wasi-threads-as-green-threads.md) | Running each wasi-threads thread as a Store on a fiber, and rewriting `memory.atomic.wait` into a host import, and first measurements |
+| [03 Why pingpong gets slower with more workers](03-pingpong-slowdown.md) | Isolating the cause; the main one was an RwLock in `SharedMemory::data_size()` that every core wrote to |
+| [04 The plateau at 6 workers and the cost of one park](04-plateau-and-park-cost.md) | Collisions in the park table, and a layer-by-layer breakdown of one park |
+| [05 Making it as fast as possible](05-chasing-the-floor.md) | `block_on_poll`, the Go-style executor and the other changes, with measurements |
+| [06 Direct fiber handoff](06-fiber-handoff.md) | Switching from one fiber to the next without going back through the scheduler |
+| [07 Comparison with other runtimes](07-runtime-comparison.md) | Native, Wasmtime 46, component-model cooperative threads, and why the epoch check looked expensive (Cranelift register allocation) |
