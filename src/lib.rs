@@ -6,4 +6,5 @@ pub mod parker;
 pub mod rewrite;
 pub mod runtime;
 pub mod sched;
+pub mod stack_cache;
 pub mod timer;

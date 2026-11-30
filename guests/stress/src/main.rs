@@ -27,6 +27,13 @@ fn spawn_many(n: u64) {
     assert_eq!(*counter.lock().unwrap(), n);
 }
 
+/// R rounds of `spawn_many(n)`: keeps spawning long enough to profile.
+fn spawn_rounds(n: u64, rounds: u64) {
+    for _ in 0..rounds {
+        spawn_many(n);
+    }
+}
+
 /// P pairs bounce a token M round trips through rendezvous channels.
 fn pingpong(pairs: u64, rounds: u64) {
     let handles: Vec<_> = (0..pairs)
@@ -75,9 +82,10 @@ fn main() {
     let started = Instant::now();
     match args.get(1).map(String::as_str) {
         Some("spawn") => spawn_many(arg(&args, 2)),
+        Some("spawnloop") => spawn_rounds(arg(&args, 2), arg(&args, 3)),
         Some("pingpong") => pingpong(arg(&args, 2), arg(&args, 3)),
         Some("cpu") => cpu(arg(&args, 2), arg(&args, 3)),
-        _ => panic!("usage: stress spawn N | pingpong PAIRS ROUNDS | cpu THREADS WORK"),
+        _ => panic!("usage: stress spawn N | spawnloop N ROUNDS | pingpong PAIRS ROUNDS | cpu THREADS WORK"),
     }
     println!("{} {:?}", args[1..].join(" "), started.elapsed());
 }

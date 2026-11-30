@@ -56,6 +56,18 @@ pub struct Tuning {
     pub parker_shards: usize,
     /// Count waits / notifies per guest address to find locks shared by every thread.
     pub trace_addrs: bool,
+    /// Keep a finished thread's Store + Instance for the next spawn. Sound for
+    /// wasi-threads modules, whose only per-thread instance state is
+    /// `__stack_pointer` / `__tls_base`, both reset by `wasi_thread_start`.
+    pub reuse_instances: bool,
+}
+
+/// Upper bound on idle instances kept for reuse (each holds a fiber stack).
+const MAX_IDLE_INSTANCES: usize = 16 * 1024;
+
+struct ThreadInstance {
+    store: Store<Host>,
+    start: wasmtime::TypedFunc<(i32, i32), ()>,
 }
 
 #[derive(Default)]
@@ -100,6 +112,7 @@ pub struct Shared {
     args: Vec<Vec<u8>>,
     tuning: Tuning,
     backend: Backend,
+    idle_instances: parking_lot::Mutex<Vec<ThreadInstance>>,
     pub stats: Stats,
 }
 
@@ -175,18 +188,36 @@ fn spawn_thread(shared: &'static Shared, start_arg: i32) -> i32 {
     }
     shared.stats.threads_spawned.fetch_add(1, Ordering::Relaxed);
     shared.backend.spawn(async move {
-        let mut store = new_store(shared);
-        let result = async {
-            let pre = shared.pre.get().expect("InstancePre is set before any guest runs");
-            let instance = pre.instantiate_async(&mut store).await?;
-            let start = instance.get_typed_func::<(i32, i32), ()>(&mut store, "wasi_thread_start")?;
-            start.call_async(&mut store, (tid, start_arg)).await
-        }
-        .await;
-        shared.stats.merge(&store.data().local);
+        let reused = if shared.tuning.reuse_instances { shared.idle_instances.lock().pop() } else { None };
+        let mut thread = match reused {
+            Some(t) => t,
+            None => match new_thread_instance(shared).await {
+                Ok(t) => t,
+                Err(e) => return shared.set_exit(Err(e)),
+            },
+        };
+        thread.store.set_epoch_deadline(1);
+        let result = thread.start.call_async(&mut thread.store, (tid, start_arg)).await;
+        let local = std::mem::take(&mut thread.store.data_mut().local);
+        shared.stats.merge(&local);
+        let finished = result.is_ok();
         shared.set_exit(result);
+        if finished && shared.tuning.reuse_instances {
+            let mut idle = shared.idle_instances.lock();
+            if idle.len() < MAX_IDLE_INSTANCES {
+                idle.push(thread);
+            }
+        }
     });
     tid
+}
+
+async fn new_thread_instance(shared: &'static Shared) -> wasmtime::Result<ThreadInstance> {
+    let mut store = new_store(shared);
+    let pre = shared.pre.get().expect("InstancePre is set before any guest runs");
+    let instance = pre.instantiate_async(&mut store).await?;
+    let start = instance.get_typed_func::<(i32, i32), ()>(&mut store, "wasi_thread_start")?;
+    Ok(ThreadInstance { store, start })
 }
 
 fn timeout_from_ns(ns: i64) -> Option<Duration> {
@@ -370,6 +401,7 @@ pub async fn run(engine: Engine, module: Module, args: Vec<String>, tuning: Tuni
         args: args.into_iter().map(|a| [a.into_bytes(), vec![0]].concat()).collect(),
         tuning,
         backend,
+        idle_instances: parking_lot::Mutex::new(Vec::new()),
         stats: Stats::default(),
     }));
 

@@ -741,6 +741,7 @@ dependencies = [
  "atomic-waker",
  "crossbeam-deque",
  "futures-task",
+ "libc",
  "parking_lot 0.13.0",
  "tokio",
  "wasm-encoder",

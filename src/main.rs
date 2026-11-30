@@ -139,11 +139,16 @@ fn main() -> wasmtime::Result<()> {
         reset_deadline_on_resume: env_flag("MNWASM_RESET_DEADLINE", true)?,
         parker_shards: env_flag("MNWASM_PARKER_SHARDS", DEFAULT_PARKER_SHARDS)?,
         trace_addrs: env_flag("MNWASM_TRACE_ADDRS", false)?,
+        reuse_instances: env_flag("MNWASM_REUSE_INSTANCES", true)?,
     };
     let (wasm, replaced) = rewrite::rewrite(&std::fs::read(&args.path)?)?;
 
     let mut config = Config::new();
     config.wasm_threads(true).shared_memory(true).epoch_interruption(true);
+    if env_flag("MNWASM_STACK_CACHE", true)? {
+        let cache = Arc::new(mnwasm::stack_cache::StackCache::default());
+        config.with_host_stack(Arc::new(mnwasm::stack_cache::CachedStackCreator(cache)));
+    }
     let engine = Engine::new(&config)?;
     let module = Module::new(&engine, &wasm)?;
 
