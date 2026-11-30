@@ -62,7 +62,12 @@ struct Task {
     /// in a chain; its waker holds an `Arc<Task>` (a cycle), dropped on release.
     handoff_waker: UnsafeCell<Option<Waker>>,
     handoff_cx: UnsafeCell<Option<Context<'static>>>,
+    /// Worker whose chain (or poll) holds this task, `NO_WORKER` otherwise; lets
+    /// a wake on that worker queue it for a handoff without scanning the chain.
+    chain_worker: AtomicUsize,
 }
+
+const NO_WORKER: usize = usize::MAX;
 
 // SAFETY: `future`, `green` and the handoff context are only touched by the single
 // worker that owns the task (RUNNING / NOTIFIED in its chain, or polling it), and
@@ -87,7 +92,7 @@ impl Task {
             };
             match this.state.compare_exchange_weak(s, next, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) if next == SCHEDULED => return this.exec.schedule_woken(this.clone()),
-                Ok(_) => return,
+                Ok(_) => return note_chain_notified(this),
                 Err(actual) => s = actual,
             }
         }
@@ -218,6 +223,8 @@ struct WorkerCtx {
     current: Cell<*const Task>,
     /// Tasks resumed by handoff during the owner's poll, owned until released.
     chain: RefCell<Vec<Arc<Task>>>,
+    /// Owner / chain members notified on this worker since they parked.
+    chain_ready: RefCell<std::collections::VecDeque<*const Task>>,
     handoffs: Cell<u32>,
 }
 
@@ -236,6 +243,23 @@ pub fn yield_to_global() -> bool {
         }
         None => false,
     })
+}
+
+/// A task held by a worker's chain was notified; if that is this worker, queue
+/// it as a handoff candidate. Wakes from elsewhere are picked up on release.
+fn note_chain_notified(t: &Arc<Task>) {
+    let w = t.chain_worker.load(Ordering::Relaxed);
+    if w == NO_WORKER {
+        return;
+    }
+    CURRENT.with(|c| {
+        if let Some(ctx) = c.borrow().as_ref()
+            && ctx.id == w
+            && Arc::ptr_eq(&ctx.exec, &t.exec)
+        {
+            ctx.chain_ready.borrow_mut().push_back(Arc::as_ptr(t));
+        }
+    });
 }
 
 /// Called by a green thread's task future (outside its fiber) to register or
@@ -290,35 +314,36 @@ fn claim_runnext(ctx: &WorkerCtx) -> Option<(HandoffTarget, NonNull<Context<'sta
         NonNull::from((*t.handoff_cx.get()).insert(Context::from_waker(w)))
     };
     ctx.current.set(Arc::as_ptr(&t));
+    t.chain_worker.store(ctx.id, Ordering::Relaxed);
     ctx.chain.borrow_mut().push(t);
     Some((target, cx))
 }
 
-/// A task in the chain (or its owner) that was notified while its fiber was parked.
+/// A task in the chain (or its owner) notified on this worker while its fiber
+/// was parked, in notification order.
 fn claim_notified(ctx: &WorkerCtx) -> Option<(HandoffTarget, NonNull<Context<'static>>)> {
     let current = ctx.current.get();
     let owner = ctx.owner.get();
-    let try_claim = |t: &Task| -> Option<HandoffTarget> {
-        // SAFETY: owner and chain members are owned by this worker until released.
-        let target = unsafe { *t.green.get() }?;
-        t.state.compare_exchange(NOTIFIED, RUNNING, Ordering::AcqRel, Ordering::Acquire).ok()?;
-        Some(target)
-    };
-    if owner != current {
-        // SAFETY: the owner outlives its own poll, during which this runs.
-        if let Some(target) = try_claim(unsafe { &*owner }) {
-            ctx.current.set(owner);
-            return Some((target, ctx.owner_cx.get().expect("owner context set while polling")));
+    let mut ready = ctx.chain_ready.borrow_mut();
+    while let Some(t) = ready.pop_front() {
+        if t == current {
+            continue;
         }
-    }
-    let chain = ctx.chain.borrow();
-    for t in chain.iter().filter(|t| Arc::as_ptr(t) != current) {
-        if let Some(target) = try_claim(t) {
-            ctx.current.set(Arc::as_ptr(t));
+        // SAFETY: owner and chain members are alive and owned by this worker
+        // until release, which also clears `chain_ready`.
+        let task = unsafe { &*t };
+        let Some(target) = (unsafe { *task.green.get() }) else { continue };
+        if task.state.compare_exchange(NOTIFIED, RUNNING, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            continue;
+        }
+        ctx.current.set(t);
+        let cx = if t == owner {
+            ctx.owner_cx.get().expect("owner context set while polling")
+        } else {
             // SAFETY: set when the task joined the chain; valid until release.
-            let cx = unsafe { (*t.handoff_cx.get()).as_mut().map(NonNull::from).expect("chain member has a context") };
-            return Some((target, cx));
-        }
+            unsafe { (*task.handoff_cx.get()).as_mut().map(NonNull::from).expect("chain member has a context") }
+        };
+        return Some((target, cx));
     }
     None
 }
@@ -327,11 +352,13 @@ fn claim_notified(ctx: &WorkerCtx) -> Option<(HandoffTarget, NonNull<Context<'st
 /// member goes idle; a notified one, or one whose fiber finished while handed
 /// to (its next poll returns the result), is queued.
 fn release_chain(ctx: &WorkerCtx) {
+    ctx.chain_ready.borrow_mut().clear();
     let mut chain = ctx.chain.borrow_mut();
     if chain.is_empty() {
         return;
     }
     for t in chain.drain(..) {
+        t.chain_worker.store(NO_WORKER, Ordering::Relaxed);
         // SAFETY: still owned by this worker; the Context borrows the waker, drop it first.
         let parked = unsafe {
             *t.handoff_cx.get() = None;
@@ -402,6 +429,7 @@ impl Executor {
             green: UnsafeCell::new(None),
             handoff_waker: UnsafeCell::new(None),
             handoff_cx: UnsafeCell::new(None),
+            chain_worker: AtomicUsize::new(NO_WORKER),
         });
         self.shared.schedule_woken(task);
     }
@@ -454,7 +482,9 @@ fn run_task(ctx: &WorkerCtx, task: Arc<Task>) {
     ctx.owner_cx.set(Some(NonNull::from(&mut cx).cast()));
     ctx.current.set(me);
     ctx.handoffs.set(0);
+    task.chain_worker.store(ctx.id, Ordering::Relaxed);
     let ready = fut.as_mut().poll(&mut cx).is_ready();
+    task.chain_worker.store(NO_WORKER, Ordering::Relaxed);
     ctx.owner.set(std::ptr::null());
     ctx.owner_cx.set(None);
     ctx.current.set(std::ptr::null());
@@ -529,6 +559,7 @@ fn worker_loop(id: usize, exec: Arc<Shared>, local: Worker<Arc<Task>>) {
         owner_cx: Cell::new(None),
         current: Cell::new(std::ptr::null()),
         chain: RefCell::new(Vec::with_capacity(HANDOFF_LIMIT as usize)),
+        chain_ready: RefCell::new(std::collections::VecDeque::with_capacity(HANDOFF_LIMIT as usize)),
         handoffs: Cell::new(0),
     });
     CURRENT.with(|c| *c.borrow_mut() = Some(ctx.clone()));
