@@ -6,7 +6,7 @@
 
 It takes an unmodified `wasm32-wasip1-threads` program (Rust `std::thread`, C pthreads) and schedules its threads M:N: many Wasm threads on a few OS threads. Each Wasm thread runs on a Wasmtime async fiber. `memory.atomic.wait` parks only the fiber, not the OS thread, and epoch interruption preempts threads that never block.
 
-> **Status: research project.** This is not an official Bytecode Alliance or Wasmtime project and is not affiliated with them. It depends on a patched Wasmtime 51, supports only a handful of WASI functions (args, environ, clocks, stdio output, exit, yield), and the direct fiber-to-fiber switch is implemented for aarch64 only. The research notes in `docs/` are in Japanese.
+> **Status: research project.** This is not an official Bytecode Alliance or Wasmtime project and is not affiliated with them. It depends on a patched Wasmtime 51, supports only a handful of WASI functions (args, environ, clocks, stdio output, exit, yield), and the direct fiber-to-fiber switch is implemented for aarch64 only (other targets fall back to switching through the scheduler). The research notes in `docs/` are in Japanese.
 
 ## Results
 
@@ -50,11 +50,11 @@ cargo build --release
 ./target/release/greent --workers 4 guests/threads-basic/target/wasm32-wasip1-threads/release/threads_basic.wasm
 ```
 
-`greent [--workers N] [--tick-us N] [--stats] <guest.wasm> [guest args...]`. Environment variables named `GREENT_*` (see `src/main.rs`) toggle individual mechanisms for experiments.
+`greent [--workers N] [--tick-us N] [--stats] <guest.wasm|guest.wat> [guest args...]`. Environment variables named `GREENT_*` (see `src/main.rs`) toggle individual mechanisms for experiments.
 
 | script | purpose |
 | --- | --- |
-| `scripts/check.sh` | correctness battery across worker counts (needs `guests/stress`, `guests/threads-basic` and `guests/wat/pingpong.wasm` built; build the last one with `wasm-tools parse guests/wat/pingpong.wat -o guests/wat/pingpong.wasm`) |
+| `scripts/check.sh` | correctness battery across worker counts (needs `guests/stress` and `guests/threads-basic` built for `wasm32-wasip1-threads`; CI runs it on Linux x86_64, Linux aarch64 and macOS aarch64) |
 | `scripts/demo-mandelbrot.sh` | renders Mandelbrot natively and on greent, and checks that the images are byte-identical |
 | `guests/cbench/build.sh`, `scripts/compare-coop.py` | the runtime comparison above (needs wasi-sdk 34+) |
 

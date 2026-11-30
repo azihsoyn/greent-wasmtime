@@ -17,7 +17,7 @@ const DEFAULT_EXECUTOR: &str = "mn";
 const DEFAULT_EVENT_INTERVAL: u32 = 1024;
 /// Set GREENT_DUMP_ADDRS=<path> to write every traced address (one hex per line).
 const DUMP_ADDRS_ENV: &str = "GREENT_DUMP_ADDRS";
-const USAGE: &str = "usage: greent [--workers N] [--tick-us N] [--stats] [--metrics] <guest.wasm> [guest args...]";
+const USAGE: &str = "usage: greent [--workers N] [--tick-us N] [--stats] [--metrics] <guest.wasm|guest.wat> [guest args...]";
 
 struct Args {
     workers: usize,
@@ -52,6 +52,18 @@ fn parse_args() -> wasmtime::Result<Args> {
         }
     }
     Ok(Args { workers, tick, stats, metrics, path: path.ok_or_else(|| wasmtime::Error::msg(USAGE))?, guest_args })
+}
+
+/// Direct fiber-to-fiber switching is implemented only for aarch64 unix (see
+/// patches/wasmtime-internal-fiber-51-handoff.patch).
+const HANDOFF_SUPPORTED: bool = cfg!(all(unix, target_arch = "aarch64"));
+
+fn handoff_flag() -> wasmtime::Result<bool> {
+    let on = env_flag("GREENT_HANDOFF", HANDOFF_SUPPORTED)?;
+    if on && !HANDOFF_SUPPORTED {
+        wasmtime::bail!("GREENT_HANDOFF=true needs aarch64 unix");
+    }
+    Ok(on)
 }
 
 fn env_flag<T: std::str::FromStr>(name: &str, default: T) -> wasmtime::Result<T>
@@ -140,9 +152,9 @@ fn main() -> wasmtime::Result<()> {
         parker_shards: env_flag("GREENT_PARKER_SHARDS", DEFAULT_PARKER_SHARDS)?,
         trace_addrs: env_flag("GREENT_TRACE_ADDRS", false)?,
         reuse_instances: env_flag("GREENT_REUSE_INSTANCES", true)?,
-        handoff: env_flag("GREENT_HANDOFF", true)?,
+        handoff: handoff_flag()?,
     };
-    let (wasm, replaced) = rewrite::rewrite(&std::fs::read(&args.path)?)?;
+    let (wasm, replaced) = rewrite::rewrite(&wat::parse_file(&args.path)?)?;
 
     let mut config = Config::new();
     config

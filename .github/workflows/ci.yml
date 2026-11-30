@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: "1.98.0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: check (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # x86_64 has no direct fiber handoff, so it also covers the scheduler fallback.
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target wasm32-wasip1-threads
+          rustup default "$RUST_TOOLCHAIN"
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+            guests/*/target
+          key: ${{ matrix.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'guests/*/Cargo.lock', 'patches/**') }}
+
+      - name: Vendor patched wasmtime
+        run: scripts/vendor-wasmtime.sh
+
+      - name: Build greent
+        run: cargo build --release --locked
+
+      - name: Build guests
+        run: |
+          for g in threads-basic stress; do
+            (cd "guests/$g" && cargo build --release --locked --target wasm32-wasip1-threads)
+          done
+
+      - name: Correctness battery
+        run: scripts/check.sh 2
+
+      - name: Correctness battery without fiber handoff
+        if: runner.arch == 'ARM64'
+        run: GREENT_HANDOFF=false scripts/check.sh 1

@@ -464,6 +464,7 @@ dependencies = [
  "wasm-encoder",
  "wasmparser",
  "wasmtime",
+ "wat",
 ]
 
 [[package]]
