@@ -1,0 +1,20 @@
+[package]
+name = "greent-wasi"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98.0"
+description = "WASI preview 1 for greent: one fd table shared by every thread of a shared-memory guest"
+license = "Apache-2.0 WITH LLVM-exception"
+repository = "https://github.com/azihsoyn/greent-wasmtime"
+publish = false
+
+[dependencies]
+cap-fs-ext = "4.0.3"
+cap-std = "4.0.3"
+fs-set-times = "0.20.3"
+getrandom = "0.3"
+libc = "0.2.191"
+parking_lot = "0.13.0"
+rustix = { version = "1.1.6", features = ["fs"] }
+tokio = { version = "1.54.1", default-features = false, features = ["sync"] }
+wasmtime = { path = "../../vendor/wasmtime-src/crates/wasmtime", default-features = false, features = ["runtime", "std", "threads", "async", "anyhow"] }

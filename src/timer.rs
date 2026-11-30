@@ -1,5 +1,6 @@
 //! Executor-agnostic timers: one thread keeps a deadline heap and wakes wakers.
-//! Only `memory.atomic.wait` timeouts use it, so a single global thread suffices.
+//! Only `memory.atomic.wait` timeouts and `poll_oneoff` use it, so a single
+//! global thread suffices.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -88,7 +89,11 @@ impl Future for Sleep {
 }
 
 pub fn sleep(d: Duration) -> Sleep {
-    Sleep { deadline: Instant::now() + d, registered: false }
+    sleep_until(Instant::now() + d)
+}
+
+pub fn sleep_until(deadline: Instant) -> Sleep {
+    Sleep { deadline, registered: false }
 }
 
 pub struct Timeout<F> {
