@@ -2,6 +2,10 @@
 name = "greent-wasmtime"
 version = "0.1.0"
 edition = "2024"
+description = "Run WebAssembly threads as M:N green threads on Wasmtime (research project)"
+license = "Apache-2.0 WITH LLVM-exception"
+repository = "https://github.com/azihsoyn/greent-wasmtime"
+publish = false
 
 [[bin]]
 name = "greent"
