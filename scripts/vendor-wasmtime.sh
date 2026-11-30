@@ -7,7 +7,22 @@ set -eu
 cd "$(dirname "$0")/.."
 VERSION=51.0.0
 DEST=${1:-vendor}
-cargo fetch --quiet
+# Fetch through a throwaway manifest: the repository's own Cargo.toml patches
+# these crates to vendor/, which does not exist yet on a fresh clone.
+FETCH=$(mktemp -d)
+trap 'rm -rf "$FETCH"' EXIT
+mkdir "$FETCH/src" && : > "$FETCH/src/lib.rs"
+cat > "$FETCH/Cargo.toml" <<TOML
+[package]
+name = "greent-vendor-fetch"
+version = "0.0.0"
+edition = "2024"
+[dependencies]
+wasmtime = { version = "=$VERSION", default-features = false }
+wasmtime-internal-fiber = "=$VERSION"
+cranelift-codegen = { version = "=0.138.0", default-features = false }
+TOML
+cargo fetch --quiet --manifest-path "$FETCH/Cargo.toml"
 REGISTRY=$(dirname "$(ls -d "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/wasmtime-$VERSION | head -n 1)")
 
 vendor() { # crate, target dir name, patch glob[, version]
