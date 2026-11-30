@@ -17,6 +17,8 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Wake, Waker};
+
+use futures_task::{ArcWake, waker_ref};
 use std::thread::Thread;
 
 use crossbeam_deque::{Injector, Steal, Stealer, Worker};
@@ -47,12 +49,9 @@ struct Task {
 // SAFETY: `future` is accessed only by the single worker that owns the RUNNING state.
 unsafe impl Sync for Task {}
 
-impl Wake for Task {
-    fn wake(self: Arc<Self>) {
-        Task::wake_arc(&self);
-    }
-    fn wake_by_ref(self: &Arc<Self>) {
-        Task::wake_arc(self);
+impl ArcWake for Task {
+    fn wake_by_ref(arc_self: &Arc<Self>) {
+        Task::wake_arc(arc_self);
     }
 }
 
@@ -283,11 +282,16 @@ fn run_task(ctx: &WorkerCtx, task: Arc<Task>) {
     task.state.store(RUNNING, Ordering::Release);
     let st = &ctx.exec.stats[ctx.id];
     inc(&st.runs);
-    let last = task.last_worker.swap(ctx.id, Ordering::Relaxed);
-    if last != ctx.id && last != usize::MAX {
-        inc(&st.migrations);
+    // Only the worker running the task writes `last_worker`, so no read-modify-write is needed.
+    let last = task.last_worker.load(Ordering::Relaxed);
+    if last != ctx.id {
+        task.last_worker.store(ctx.id, Ordering::Relaxed);
+        if last != usize::MAX {
+            inc(&st.migrations);
+        }
     }
-    let waker = Waker::from(task.clone());
+    // Borrowed waker: no refcount traffic unless a future clones it to keep it.
+    let waker = waker_ref(&task);
     let mut cx = Context::from_waker(&waker);
     // SAFETY: this worker owns the RUNNING state, so nobody else touches the future.
     let slot = unsafe { &mut *task.future.get() };

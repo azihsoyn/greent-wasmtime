@@ -15,7 +15,7 @@ use wasmtime::{AsContextMut, Caller, Engine, ExternType, InstancePre, Linker, Mo
 
 use crate::executor::Executor;
 use crate::guest_memory::GuestMemory;
-use crate::parker::Parker;
+use crate::parker::{Parker, Waiter};
 use crate::rewrite::{IMPORT_MODULE, NOTIFY, WAIT32, WAIT64};
 use crate::sched::yield_global;
 
@@ -107,6 +107,7 @@ pub struct Host {
     /// Per-thread counters, merged into `Shared::stats` when the thread ends,
     /// so the hot path never writes a cache line shared by all cores.
     local: LocalStats,
+    waiter: Arc<Waiter>,
 }
 
 #[derive(Default)]
@@ -156,7 +157,7 @@ impl Shared {
 }
 
 fn new_store(shared: &Arc<Shared>) -> Store<Host> {
-    let mut store = Store::new(&shared.engine, Host { shared: shared.clone(), local: LocalStats::default() });
+    let mut store = Store::new(&shared.engine, Host { shared: shared.clone(), local: LocalStats::default(), waiter: Waiter::new() });
     store.set_epoch_deadline(1);
     store.epoch_deadline_callback(|mut s| {
         s.data_mut().local.preemptions += 1;
@@ -205,11 +206,12 @@ fn add_atomics(linker: &mut Linker<Host>) -> wasmtime::Result<()> {
                 let addr = effective_addr(addr, offset);
                 // Borrow the Arc from the caller: cloning it here would bounce its refcount between cores.
                 let r = {
-                    let shared = &caller.data().shared;
+                    let host = caller.data();
+                    let shared = &host.shared;
                     let cell = shared.memory.atomic_u32(addr)?;
                     shared
                         .parker
-                        .wait(addr, || cell.load(Ordering::SeqCst) == expected as u32, timeout_from_ns(timeout))
+                        .wait(&host.waiter, addr, || cell.load(Ordering::SeqCst) == expected as u32, timeout_from_ns(timeout))
                         .await
                 };
                 record_wait(caller.data_mut(), addr, r);
@@ -226,11 +228,12 @@ fn add_atomics(linker: &mut Linker<Host>) -> wasmtime::Result<()> {
                 let addr = effective_addr(addr, offset);
                 // Borrow the Arc from the caller: cloning it here would bounce its refcount between cores.
                 let r = {
-                    let shared = &caller.data().shared;
+                    let host = caller.data();
+                    let shared = &host.shared;
                     let cell = shared.memory.atomic_u64(addr)?;
                     shared
                         .parker
-                        .wait(addr, || cell.load(Ordering::SeqCst) == expected as u64, timeout_from_ns(timeout))
+                        .wait(&host.waiter, addr, || cell.load(Ordering::SeqCst) == expected as u64, timeout_from_ns(timeout))
                         .await
                 };
                 record_wait(caller.data_mut(), addr, r);

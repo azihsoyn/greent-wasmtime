@@ -3,15 +3,22 @@
 //!
 //! The value check and the enqueue happen under the same lock that `notify`
 //! takes, so a notify issued after the guest's store can never be missed.
-//! Critical sections avoid allocation and hashing work: macOS pthread mutexes
-//! sleep in the kernel as soon as they are contended, so hold time is expensive.
+//! Critical sections avoid allocation and hashing work. parking_lot's mutex is a
+//! single CAS when uncontended and spins before sleeping; macOS pthread mutexes
+//! cost tens of ns even uncontended and sleep in the kernel on first contention.
 
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::Mutex;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use tokio::sync::oneshot;
+use atomic_waker::AtomicWaker;
 
 pub const WAIT_OK: i32 = 0;
 pub const WAIT_NOT_EQUAL: i32 = 1;
@@ -23,7 +30,44 @@ const FIB_MULTIPLIER: u64 = 0x9E37_79B9_7F4A_7C15;
 /// Empty queues are kept for reuse; prune them once a shard holds this many addresses.
 const PRUNE_THRESHOLD: usize = 64;
 
-type Queue = VecDeque<(u64, oneshot::Sender<()>)>;
+/// One per green thread, reused for every wait so parking allocates nothing.
+/// A green thread runs sequentially, so it is in at most one queue at a time.
+/// Cache-line aligned because notifiers on other cores write it.
+#[derive(Default)]
+#[repr(align(128))]
+pub struct Waiter {
+    notified: AtomicBool,
+    waker: AtomicWaker,
+}
+
+impl Waiter {
+    pub fn new() -> Arc<Self> {
+        Arc::default()
+    }
+
+    fn wake(&self) {
+        self.notified.store(true, Ordering::Release);
+        self.waker.wake();
+    }
+}
+
+struct Notified<'a>(&'a Waiter);
+
+impl Future for Notified<'_> {
+    type Output = ();
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.0.notified.load(Ordering::Acquire) {
+            return Poll::Ready(());
+        }
+        self.0.waker.register(cx.waker());
+        if self.0.notified.load(Ordering::Acquire) {
+            return Poll::Ready(());
+        }
+        Poll::Pending
+    }
+}
+
+type Queue = VecDeque<Arc<Waiter>>;
 
 #[derive(Default)]
 struct AddrHasher(u64);
@@ -43,8 +87,6 @@ impl Hasher for AddrHasher {
 #[derive(Default)]
 struct Shard {
     queues: HashMap<u64, Queue, BuildHasherDefault<AddrHasher>>,
-    /// Identifies a waiter for removal on timeout; per shard so no core-shared counter is touched.
-    next_id: u64,
 }
 
 impl Shard {
@@ -75,54 +117,62 @@ impl Parker {
         &self.shards[(mixed % self.shards.len() as u64) as usize].0
     }
 
-    pub async fn wait(&self, addr: u64, still_expected: impl FnOnce() -> bool, timeout: Option<Duration>) -> i32 {
-        let (tx, rx) = oneshot::channel();
-        let id = {
-            let mut shard = self.shard(addr).lock().unwrap();
+    pub async fn wait(
+        &self,
+        waiter: &Arc<Waiter>,
+        addr: u64,
+        still_expected: impl FnOnce() -> bool,
+        timeout: Option<Duration>,
+    ) -> i32 {
+        // Not in any queue now, so no notify can race with this reset.
+        waiter.notified.store(false, Ordering::Relaxed);
+        {
+            let mut shard = self.shard(addr).lock();
             if !still_expected() {
                 return WAIT_NOT_EQUAL;
             }
-            let id = shard.next_id;
-            shard.next_id += 1;
-            shard.queues.entry(addr).or_default().push_back((id, tx));
-            id
-        };
+            shard.queues.entry(addr).or_default().push_back(waiter.clone());
+        }
         let Some(timeout) = timeout else {
-            let _ = rx.await;
+            Notified(waiter).await;
             return WAIT_OK;
         };
-        if crate::timer::timeout(timeout, rx).await.is_some() {
+        if crate::timer::timeout(timeout, Notified(waiter)).await.is_some() {
             return WAIT_OK;
         }
-        let mut shard = self.shard(addr).lock().unwrap();
-        let Some(queue) = shard.queues.get_mut(&addr) else {
-            return WAIT_OK;
+        let removed = {
+            let mut shard = self.shard(addr).lock();
+            let removed = shard.queues.get_mut(&addr).and_then(|q| {
+                let pos = q.iter().position(|w| Arc::ptr_eq(w, waiter))?;
+                q.remove(pos)
+            });
+            shard.prune_if_large();
+            removed
         };
-        let Some(pos) = queue.iter().position(|(w, _)| *w == id) else {
-            // notify popped us between the timeout firing and taking the lock
-            return WAIT_OK;
-        };
-        let removed = queue.remove(pos);
-        shard.prune_if_large();
-        drop(shard);
-        drop(removed);
-        WAIT_TIMED_OUT
+        if removed.is_some() {
+            return WAIT_TIMED_OUT;
+        }
+        // A notify already popped us; wait for its flag so it cannot leak into our next wait.
+        Notified(waiter).await;
+        WAIT_OK
     }
 
     pub fn notify(&self, addr: u64, count: u32) -> u32 {
         // Waking may unpark another worker (a syscall); keep it outside the lock.
-        // A receiver dropped by a cancelled task is not a waiter any more.
         if count == 1 {
             let popped = {
-                let mut shard = self.shard(addr).lock().unwrap();
+                let mut shard = self.shard(addr).lock();
                 let popped = shard.queues.get_mut(&addr).and_then(VecDeque::pop_front);
                 shard.prune_if_large();
                 popped
             };
-            return popped.map_or(0, |(_, tx)| u32::from(tx.send(()).is_ok()));
+            return popped.map_or(0, |w| {
+                w.wake();
+                1
+            });
         }
         let popped: Vec<_> = {
-            let mut shard = self.shard(addr).lock().unwrap();
+            let mut shard = self.shard(addr).lock();
             let Some(queue) = shard.queues.get_mut(&addr) else {
                 return 0;
             };
@@ -131,6 +181,7 @@ impl Parker {
             shard.prune_if_large();
             popped
         };
-        popped.into_iter().filter_map(|(_, tx)| tx.send(()).ok()).count() as u32
+        popped.iter().for_each(|w| w.wake());
+        popped.len() as u32
     }
 }

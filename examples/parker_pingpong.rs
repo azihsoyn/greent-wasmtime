@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
-use mnwasm::parker::Parker;
+use mnwasm::parker::{Parker, Waiter};
 
 const SHARDS: usize = 1024;
 /// Same addresses as the WAT guest: turn words start at byte 128, 128 bytes apart.
@@ -35,6 +35,7 @@ fn main() {
                 let (parker, turns) = (parker.clone(), turns.clone());
                 handles.push(tokio::spawn(async move {
                     let turn = &turns[pair as usize];
+                    let waiter = Waiter::new();
                     let addr = TURN_BASE + pair * TURN_STRIDE;
                     for _ in 0..rounds {
                         loop {
@@ -42,7 +43,7 @@ fn main() {
                             if v == me {
                                 break;
                             }
-                            parker.wait(addr, || turn.load(Ordering::SeqCst) == v, None).await;
+                            parker.wait(&waiter, addr, || turn.load(Ordering::SeqCst) == v, None).await;
                         }
                         turn.store(me ^ 1, Ordering::SeqCst);
                         parker.notify(addr, 1);
