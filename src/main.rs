@@ -11,13 +11,14 @@ use std::time::{Duration, Instant};
 use wasmtime::{Config, Engine, Module};
 
 const DEFAULT_TICK: Duration = Duration::from_millis(1);
-const USAGE: &str = "usage: mnwasm [--workers N] [--tick-us N] [--stats] <guest.wasm>";
+const USAGE: &str = "usage: mnwasm [--workers N] [--tick-us N] [--stats] <guest.wasm> [guest args...]";
 
 struct Args {
     workers: usize,
     tick: Duration,
     stats: bool,
     path: String,
+    guest_args: Vec<String>,
 }
 
 fn parse_args() -> wasmtime::Result<Args> {
@@ -25,6 +26,7 @@ fn parse_args() -> wasmtime::Result<Args> {
     let mut tick = DEFAULT_TICK;
     let mut stats = false;
     let mut path = None;
+    let mut guest_args = Vec::new();
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -33,11 +35,14 @@ fn parse_args() -> wasmtime::Result<Args> {
                 tick = Duration::from_micros(it.next().ok_or_else(|| wasmtime::Error::msg(USAGE))?.parse()?)
             }
             "--stats" => stats = true,
-            _ if path.is_none() => path = Some(a),
-            _ => return Err(wasmtime::Error::msg(USAGE)),
+            _ => {
+                guest_args.push(a.clone());
+                path = Some(a);
+                guest_args.extend(it.by_ref());
+            }
         }
     }
-    Ok(Args { workers, tick, stats, path: path.ok_or_else(|| wasmtime::Error::msg(USAGE))? })
+    Ok(Args { workers, tick, stats, path: path.ok_or_else(|| wasmtime::Error::msg(USAGE))?, guest_args })
 }
 
 fn main() -> wasmtime::Result<()> {
@@ -65,7 +70,7 @@ fn main() -> wasmtime::Result<()> {
         .enable_all()
         .build()?;
     let started = Instant::now();
-    let (code, shared) = rt.block_on(runtime::run(engine, module))?;
+    let (code, shared) = rt.block_on(runtime::run(engine, module, args.guest_args.clone()))?;
     let elapsed = started.elapsed();
     ticking.store(false, Ordering::Relaxed);
     // spinning guests only stop at their next yield; don't wait for them

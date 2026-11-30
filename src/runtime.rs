@@ -59,6 +59,8 @@ pub struct Shared {
     /// First exit status wins; any thread trapping or calling proc_exit ends the process.
     exit: OnceLock<i32>,
     exit_notify: Notify,
+    /// NUL-terminated argv strings, argv[0] first.
+    args: Vec<Vec<u8>>,
     pub stats: Stats,
 }
 
@@ -189,6 +191,22 @@ fn add_wasi(linker: &mut Linker<Host>) -> wasmtime::Result<()> {
         mem.write_u32(size as u32, 0)?;
         wasmtime::Result::Ok(ERRNO_SUCCESS)
     })?;
+    linker.func_wrap(WASI, "args_sizes_get", |caller: Caller<'_, Host>, argc: i32, buf_size: i32| {
+        let shared = &caller.data().shared;
+        shared.memory.write_u32(argc as u32, shared.args.len() as u32)?;
+        shared.memory.write_u32(buf_size as u32, shared.args.iter().map(Vec::len).sum::<usize>() as u32)?;
+        wasmtime::Result::Ok(ERRNO_SUCCESS)
+    })?;
+    linker.func_wrap(WASI, "args_get", |caller: Caller<'_, Host>, argv: i32, buf: i32| {
+        let shared = &caller.data().shared;
+        let mut at = buf as u32;
+        for (i, arg) in shared.args.iter().enumerate() {
+            shared.memory.write_u32(argv as u32 + i as u32 * 4, at)?;
+            shared.memory.write(at, arg)?;
+            at += arg.len() as u32;
+        }
+        wasmtime::Result::Ok(ERRNO_SUCCESS)
+    })?;
     linker.func_wrap(WASI, "environ_get", |_: Caller<'_, Host>, _environ: i32, _buf: i32| ERRNO_SUCCESS)?;
     linker.func_wrap(
         WASI,
@@ -239,7 +257,7 @@ fn add_wasi(linker: &mut Linker<Host>) -> wasmtime::Result<()> {
 }
 
 /// Runs `_start` and returns the process exit code once it returns or any thread exits the process.
-pub async fn run(engine: Engine, module: Module) -> wasmtime::Result<(i32, Arc<Shared>)> {
+pub async fn run(engine: Engine, module: Module, args: Vec<String>) -> wasmtime::Result<(i32, Arc<Shared>)> {
     let memory_ty = module
         .imports()
         .find_map(|i| match i.ty() {
@@ -258,6 +276,7 @@ pub async fn run(engine: Engine, module: Module) -> wasmtime::Result<(i32, Arc<S
         started: Instant::now(),
         exit: OnceLock::new(),
         exit_notify: Notify::new(),
+        args: args.into_iter().map(|a| [a.into_bytes(), vec![0]].concat()).collect(),
         stats: Stats::default(),
     });
 

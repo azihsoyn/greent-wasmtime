@@ -50,6 +50,13 @@ impl GuestMemory {
         Ok(())
     }
 
+    pub fn write(&self, addr: u32, bytes: &[u8]) -> wasmtime::Result<()> {
+        let dst = self.ptr(u64::from(addr), bytes.len() as u64, 1)?;
+        // SAFETY: dst..dst+len is in bounds (checked above).
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
+        Ok(())
+    }
+
     pub fn write_u64(&self, addr: u32, v: u64) -> wasmtime::Result<()> {
         let p = self.ptr(u64::from(addr), 8, 1)?;
         // SAFETY: in bounds (checked above).
