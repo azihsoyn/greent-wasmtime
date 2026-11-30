@@ -8,7 +8,7 @@ use wasm_encoder::reencode::{Error, Reencode};
 use wasm_encoder::{EntityType, Function, Instruction, ValType};
 use wasmparser::{Operator, Parser, Payload, TypeRef};
 
-pub const IMPORT_MODULE: &str = "mnwasm";
+pub const IMPORT_MODULE: &str = "greent";
 pub const WAIT32: &str = "wait32";
 pub const WAIT64: &str = "wait64";
 pub const NOTIFY: &str = "notify";

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run mnwasm several times per (env, workers) and print medians.
+"""Run greent several times per (env, workers) and print medians.
 
 usage: scripts/bench.py [--bin PATH ...] [--repeat N] [--workers 1,2,8] [--env 'A=1 B=2' ...] -- <guest.wasm> [guest args]
 """
@@ -11,7 +11,7 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BIN = os.path.join(ROOT, "target", "release", "mnwasm")
+BIN = os.path.join(ROOT, "target", "release", "greent")
 TIMEOUT_S = 120
 
 STAT_RE = re.compile(r"(\w+)=(\d+)")
@@ -29,7 +29,7 @@ def run_once(binary, env_extra, workers, guest):
         sys.exit(f"failed ({p.returncode}): {' '.join(cmd)}\n{p.stdout}\n{p.stderr}")
     r = {}
     for line in p.stderr.splitlines():
-        if line.startswith("mnwasm:") and "elapsed=" in line:
+        if line.startswith("greent:") and "elapsed=" in line:
             m = ELAPSED_RE.search(line)
             r["ms"] = float(m.group(1)) * UNIT[m.group(2)]
             for k, v in STAT_RE.findall(line):

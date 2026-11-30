@@ -45,7 +45,7 @@
 | --- | --- |
 | ファイバーの切り替え（`wasmtime_fiber_switch` ほか） | 約 39% |
 | wasmtime の枠組み（`catch_unwind_and_record_trap`、`BlockingContext`、`resume_fiber`、TLS の出し入れ） | 約 30% |
-| mnwasm（Parker、スケジューラ、ホスト関数） | 約 25% |
+| greent（Parker、スケジューラ、ホスト関数） | 約 25% |
 | wasm のコード本体 | 約 3% |
 | malloc / free | 約 0% |
 

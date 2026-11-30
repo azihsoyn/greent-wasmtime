@@ -2,7 +2,7 @@
 
 `02-wasi-threads-as-green-threads.md` の pingpong（100 組が容量 0 の channel で 1,000 往復、park 約 20 万回）は、ワーカー 1 本で 85ms、8 本で 332ms と、ワーカーを増やすほど遅くなっていた。
 
-計測は `scripts/bench.py`（各条件 5 回の中央値、Apple M5 Pro 18 コア）。切り替えは環境変数 `MNWASM_RESET_DEADLINE` と `MNWASM_PARKER_SHARDS`。
+計測は `scripts/bench.py`（各条件 5 回の中央値、Apple M5 Pro 18 コア）。切り替えは環境変数 `GREENT_RESET_DEADLINE` と `GREENT_PARKER_SHARDS`。
 
 ## 結論
 
@@ -43,7 +43,7 @@ epoch の期限は「最後に割り込んだときの epoch + 1」なので、p
 
 `tokio_unstable` を付けて tokio のワーカーごとの数字を取った（`--metrics`）。park・空振り（起きたのに仕事が無い）・盗みは、どれも数百回止まりで、20 万回の操作に比べて桁違いに少なかった。一方、全ワーカーの busy 時間はワーカーの数に比例して増えた（4 本 179ms、8 本 466ms、16 本 888ms）。ワーカーはほとんど寝ておらず、**同じ量の操作に、ワーカーが多いほど CPU 時間がかかっていた**。
 
-### wasm を抜いた tokio だけの pingpong: 原因は mnwasm 側
+### wasm を抜いた tokio だけの pingpong: 原因は greent 側
 
 `examples/tokio_pingpong.rs`（同じ 100 組 × 1,000 往復を tokio のタスクと mpsc で）は、ワーカー 16 本まで速くなり続けた（1 本 9.2ms → 16 本 2.3ms）。曲線の形は tokio やハードウェアのせいではない。
 
@@ -61,7 +61,7 @@ wait / notify のたびに全ワーカーから書き込まれていた場所を
 
 ### ゲスト側の共通ロック: 無かった
 
-`MNWASM_TRACE_ADDRS=true` で wait / notify のアドレスを数えた。419 個のアドレスにそれぞれ約 1,000 回ずつで、どれもスレッドごとの park 用の値だった。組をまたいで共有されるロックは無い。
+`GREENT_TRACE_ADDRS=true` で wait / notify のアドレスを数えた。419 個のアドレスにそれぞれ約 1,000 回ずつで、どれもスレッドごとの park 用の値だった。組をまたいで共有されるロックは無い。
 
 ### 本命: wasmtime の `SharedMemory::data_size()` が RwLock を取っていた
 

@@ -24,7 +24,7 @@ wasmtime はファイバーを再開するたびに、Store ごとの状態（TL
 - `BlockingContext::handoff`: 自分の状態を、普通に止まったときに再開した側がするのとまったく同じ手順でしまい、相手の状態を `resume_fiber` と同じ手順で入れてから飛ぶ
 - 公開 API: `HandoffTarget`、`Store::handoff_target`、unsafe な `Caller::block_on_poll_handoff(poll, pick)`
 
-### mnwasm の実行系（`src/executor.rs`）
+### greent の実行系（`src/executor.rs`）
 
 - 待つ必要が出たら `pick_handoff` が相手を選ぶ。① 自分のワーカーの `runnext` にいて、ファイバーが止まっているスレッド。② 同じ連鎖の中で、このワーカーの上で起こされたスレッド（起こされた順）
 - 連鎖は 1 回の poll につき 61 回まで。超えたら普通に止まり、ワーカーのキューの公平さを保つ
@@ -96,7 +96,7 @@ park 1 回は約 85ns → 約 70ns。spawn と spawnloop は変わらない。
 | 試したこと | 結果 | 採否 |
 | --- | --- | --- |
 | `panic = "abort"`（ホスト関数を包む `catch_unwind` が消える） | WAT 2 本 127.4 → 120.3ms、6 本 45.0 → 42.0ms。16 本は 3 回の計測すべてで最も遅かった（負荷のぶれの可能性はある） | 見送り |
-| wasmtime の既定の機能を外す（component-model とその async、GC、debug、profiling、cache、pooling など） | WAT 1〜6 本で 0〜6% 速い。spawn は変わらず（wasmtime#11209 の `call_async` の遅さは mnwasm の使い方では効いていなかった）。バイナリ 18.4MB → 15.5MB | 採用 |
+| wasmtime の既定の機能を外す（component-model とその async、GC、debug、profiling、cache、pooling など） | WAT 1〜6 本で 0〜6% 速い。spawn は変わらず（wasmtime#11209 の `call_async` の遅さは greent の使い方では効いていなかった）。バイナリ 18.4MB → 15.5MB | 採用 |
 | `Task` を 128 バイトに揃える（タスクの状態は受け渡しのたびに CAS する） | 2〜6 本で base より 4〜5% 速い。悪くなる条件は確かめられず | 採用 |
 | 切り替えをインラインアセンブリにして、退避するレジスタを減らす | 実装前に見送り。ファイバーの 4 つの道（停止・再開・最初の起動・受け渡し）が同じ「20 本を決まった並びで積む」形でお互いのスタックを復元し合うので、受け渡しだけ変えられない。時間が付いているのは退避の命令ではなく切り替え直後の戻り先予測の外れ | 見送り |
 

@@ -55,7 +55,7 @@ fn median_ns(mut samples: Vec<f64>) -> f64 {
 
 fn main() -> wasmtime::Result<()> {
     let mut config = Config::new();
-    // Same compile-time settings as mnwasm, so the epoch checks are in the loop.
+    // Same compile-time settings as greent, so the epoch checks are in the loop.
     config.wasm_threads(true).shared_memory(true).epoch_interruption(true);
     let engine = Engine::new(&config)?;
     let module = Module::new(&engine, GUEST_WAT)?;

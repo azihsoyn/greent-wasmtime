@@ -1,7 +1,11 @@
 [package]
-name = "mnwasm"
+name = "greent-wasmtime"
 version = "0.1.0"
 edition = "2024"
+
+[[bin]]
+name = "greent"
+path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0.105"
@@ -13,7 +17,7 @@ smallvec = { version = "1.16.6", features = ["union"] }
 tokio = { version = "1", features = ["full"] }
 wasm-encoder = { version = "0.263", features = ["wasmparser"] }
 wasmparser = "0.263"
-# Only what mnwasm uses: component-model(-async) in particular adds per-call
+# Only what greent uses: component-model(-async) in particular adds per-call
 # task bookkeeping to call_async (wasmtime#11209).
 wasmtime = { version = "51", default-features = false, features = [
     "anyhow",

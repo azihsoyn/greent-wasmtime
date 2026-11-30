@@ -5,12 +5,12 @@
      pub(crate) live_fibers: u32,
      pub(crate) max_fibers: u32,
 +
-+    /// mnwasm patch: this store's fiber while it is suspended and can be
++    /// greent patch: this store's fiber while it is suspended and can be
 +    /// resumed by `BlockingContext::handoff` from another store's fiber.
 +    /// Points into the pinned `FiberFuture` that owns the fiber.
 +    pub(crate) parked_fiber: Option<NonNull<StoreFiber<'static>>>,
 +
-+    /// mnwasm patch: while this store's fiber is installed, the slot of the
++    /// greent patch: while this store's fiber is installed, the slot of the
 +    /// `resume_fiber` call it (transitively) returns to; see `Installed`.
 +    pub(crate) installed_slot: Option<NonNull<core::cell::Cell<Installed>>>,
  
@@ -33,7 +33,7 @@
 +        }
 +    }
 +
-+    /// mnwasm patch: like `block_on` over a poll function, but when the poll is
++    /// greent patch: like `block_on` over a poll function, but when the poll is
 +    /// pending `pick` may name another store whose fiber is parked; this fiber
 +    /// then switches straight to it instead of returning to its resumer.
 +    pub(crate) fn block_on_handoff<R>(
@@ -53,7 +53,7 @@
 +        }
 +    }
 +
-+    /// mnwasm patch: park the running fiber (of `store`) exactly as its
++    /// greent patch: park the running fiber (of `store`) exactly as its
 +    /// resumer would after a normal suspension, install the parked fiber of
 +    /// `to` exactly as `resume_fiber` would, and switch to it directly. `to`
 +    /// inherits this fiber's resumer. Returns once this fiber is resumed again,
@@ -104,7 +104,7 @@
 +        _to: HandoffTarget,
 +        _cx: NonNull<Context<'static>>,
 +    ) -> Result<()> {
-+        unreachable!("mnwasm handoff is only implemented on aarch64 unix")
++        unreachable!("greent handoff is only implemented on aarch64 unix")
 +    }
 +
      /// Suspend this fiber with `yield_` as the reason.
@@ -114,23 +114,23 @@
      /// Any attempt to resume a fiber with a different store than the one with
      /// which it was created will panic.
      id: StoreId,
-+    /// mnwasm patch: the resumer-side values saved by `install`, kept here
++    /// greent patch: the resumer-side values saved by `install`, kept here
 +    /// rather than on `resume_fiber`'s frame so a handoff can restore them on
 +    /// the fiber's own stack. `Some` exactly while the fiber is installed.
 +    prior: Option<SendPrior>,
-+    /// mnwasm patch: the result of a fiber that finished while running as a
++    /// greent patch: the result of a fiber that finished while running as a
 +    /// handoff target; the next `resume_fiber` returns it without resuming.
 +    completed: Option<WasmtimeComplete>,
  }
  
-+/// mnwasm patch: `PriorFiberResumeState` holds raw pointers; it is only
++/// greent patch: `PriorFiberResumeState` holds raw pointers; it is only
 +/// present while the fiber is installed on the current thread, during which
 +/// the `StoreFiber` cannot move to another thread.
 +struct SendPrior(PriorFiberResumeState);
 +unsafe impl Send for SendPrior {}
 +unsafe impl Sync for SendPrior {}
 +
-+/// mnwasm patch: a store whose parked fiber another fiber may hand off to.
++/// greent patch: a store whose parked fiber another fiber may hand off to.
 +///
 +/// # Safety (for users)
 +///
@@ -154,14 +154,14 @@
 +}
 +
 +impl<T> crate::Store<T> {
-+    /// mnwasm patch: a handle other fibers can hand off to; see [`HandoffTarget`].
++    /// greent patch: a handle other fibers can hand off to; see [`HandoffTarget`].
 +    pub fn handoff_target(&mut self) -> HandoffTarget {
 +        let opaque: &mut StoreOpaque = crate::AsContextMut::as_context_mut(self).0;
 +        HandoffTarget(NonNull::from(opaque))
 +    }
 +}
 +
-+/// mnwasm patch: which fiber is installed (its state swapped into its store
++/// greent patch: which fiber is installed (its state swapped into its store
 +/// and TLS) under a given `resume_fiber` call. The slot lives on that call's
 +/// stack; the installed store points at it (`AsyncState::installed_slot`) so a
 +/// handoff can update it. Whichever fiber returns to the resumer is the one in
@@ -174,7 +174,7 @@
 +
 +type InstalledSlot = NonNull<core::cell::Cell<Installed>>;
 +
-+/// mnwasm patch: swap a parked fiber's state into its store and TLS.
++/// greent patch: swap a parked fiber's state into its store and TLS.
 +unsafe fn install(store: &mut StoreOpaque, fiber: &mut StoreFiber<'_>, slot: InstalledSlot) {
 +    let state = store.fiber_async_state_mut();
 +    state.parked_fiber = None;
@@ -183,7 +183,7 @@
 +    fiber.prior = Some(SendPrior(prior));
 +}
 +
-+/// mnwasm patch: park `me` and install `to` exactly as `uninstall` + `install`
++/// greent patch: park `me` and install `to` exactly as `uninstall` + `install`
 +/// would, but swapping the TLS activation chains in one pass (one TLS write).
 +unsafe fn handoff_swap(
 +    me_store: &mut StoreOpaque,
@@ -210,7 +210,7 @@
 +    }
 +}
 +
-+/// mnwasm patch: undo `install` for the fiber that just returned to a
++/// greent patch: undo `install` for the fiber that just returned to a
 +/// resumer, and park it (or release its stack if it finished).
 +unsafe fn uninstall(back: Installed, finished: bool) {
 +    unsafe {
@@ -273,7 +273,7 @@
 +    }
 +}
 +
-+/// mnwasm patch: `FiberResumeState::replace` other than pushing the TLS chain.
++/// greent patch: `FiberResumeState::replace` other than pushing the TLS chain.
 +unsafe fn install_rest(
 +    store: &mut StoreOpaque,
 +    fiber: &mut StoreFiber<'_>,
@@ -316,7 +316,7 @@
 +        unsafe { rest.restore(store, tls) }
 +    }
 +
-+    /// mnwasm patch: separate the TLS part (see `handoff_swap`).
++    /// greent patch: separate the TLS part (see `handoff_swap`).
 +    fn split(self) -> (crate::runtime::vm::PreviousAsyncWasmCallState, PriorRest) {
 +        let PriorFiberResumeState {
 +            tls,
@@ -332,7 +332,7 @@
 +    }
 +}
 +
-+/// mnwasm patch: `PriorFiberResumeState` without its TLS part.
++/// greent patch: `PriorFiberResumeState` without its TLS part.
 +struct PriorRest {
 +    mpk: Option<ProtectionMask>,
 +    stack_limit: usize,
@@ -359,7 +359,7 @@
 -        store: &'b mut StoreOpaque,
 -        fiber: &'b mut StoreFiber<'a>,
 -        state: Option<PriorFiberResumeState>,
-+    // mnwasm patch: a fiber that finished while running as a handoff target.
++    // greent patch: a fiber that finished while running as a handoff target.
 +    if let Some(done) = fiber.completed.take() {
 +        return Ok(done);
      }
@@ -389,10 +389,10 @@
 -            state: Some(prev),
 -        };
 -        restore.fiber.fiber().unwrap().resume(result)
-+    // mnwasm patch: the prior state lives in the fiber (see `install`), and
++    // greent patch: the prior state lives in the fiber (see `install`), and
 +    // whichever fiber comes back is the installed one, which after handoffs
 +    // may belong to another store. A panic out of the fiber leaves its state
-+    // installed (Wasmtime restored it in a `Drop`); mnwasm aborts on that.
++    // installed (Wasmtime restored it in a `Drop`); greent aborts on that.
 +    let me = Installed {
 +        store: NonNull::from(&mut *store),
 +        fiber: NonNull::from(&mut *fiber).cast(),
@@ -457,7 +457,7 @@
              .with_blocking(|_store, cx| cx.block_on(core::future::poll_fn(poll)))
 +    }
 +
-+    /// mnwasm patch: like [`Caller::block_on_poll`], but while `poll` is
++    /// greent patch: like [`Caller::block_on_poll`], but while `poll` is
 +    /// pending `pick` may return another store whose fiber is parked (with
 +    /// the `Context` to resume it with); the calling fiber then switches
 +    /// straight to that fiber instead of returning to its resumer.
@@ -498,7 +498,7 @@
              tls_get().0
          }
 +
-+        /// mnwasm patch: read the head once, compute the new head, write it
++        /// greent patch: read the head once, compute the new head, write it
 +        /// once. The thread must already be initialized (it is running wasm).
 +        #[cfg_attr(feature = "async", inline(never))] // see module docs
 +        pub fn update(f: impl FnOnce(Ptr) -> Ptr) {
@@ -515,7 +515,7 @@
              assert!(self.state.is_null());
 +        }
 +
-+        /// mnwasm patch: `prev.restore()` immediately followed by `next.push()`,
++        /// greent patch: `prev.restore()` immediately followed by `next.push()`,
 +        /// for a fiber handoff where nothing observes the state in between.
 +        /// Both activation chains are relinked locally and the TLS head is
 +        /// written once instead of once per activation. Returns what those

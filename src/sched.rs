@@ -1,5 +1,5 @@
 //! Yielding through the global queue, so preempted green threads spread across
-//! busy workers (Go: `goschedImpl` → `globrunqput`). The mnwasm executor does this
+//! busy workers (Go: `goschedImpl` → `globrunqput`). The greent executor does this
 //! directly; tokio only uses its inject queue for wakes from outside the runtime,
 //! so under tokio the waker is handed to a dedicated thread.
 
@@ -14,7 +14,7 @@ fn requeue_thread() -> &'static mpsc::Sender<Waker> {
     TX.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<Waker>();
         std::thread::Builder::new()
-            .name("mnwasm-requeue".into())
+            .name("greent-requeue".into())
             .spawn(move || rx.into_iter().for_each(Waker::wake))
             .expect("spawn requeue thread");
         tx

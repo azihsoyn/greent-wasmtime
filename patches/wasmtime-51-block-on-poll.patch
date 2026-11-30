@@ -4,7 +4,7 @@
  }
  
  impl<T> Caller<'_, T> {
-+    /// mnwasm patch: suspends the calling fiber until `poll` returns
++    /// greent patch: suspends the calling fiber until `poll` returns
 +    /// `Poll::Ready`, without boxing a future or going through an async host
 +    /// function. Only valid while the store is running wasm on a fiber (an
 +    /// `*_async` call); panics otherwise.

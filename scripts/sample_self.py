@@ -10,7 +10,7 @@ from collections import Counter
 # "    596 Thread_123: tokio-rt-worker" starts a thread; call-graph lines look like
 # "    + ! : | 120 symbol  (in image)  + 0x12  [0x...]"
 THREAD_RE = re.compile(r"^\s+\d+ Thread_\d+(.*)$")
-WORKER_NAMES = ("tokio-rt-worker", "mnwasm-worker")
+WORKER_NAMES = ("tokio-rt-worker", "greent-worker")
 NODE_RE = re.compile(r"^(\s+[+!:| ]*)(\d+) (.+?)(?:\s+\(in ([^)]+)\))?(?:\s+\+ \S+)?(?:\s+\[[^\]]*\])?\s*$")
 
 
@@ -96,7 +96,7 @@ GROUPS = [
     ("fiber switch", ("wasmtime_internal_fiber",)),
     ("wasmtime async/call plumbing", ("wasmtime",)),
     ("tokio scheduler", ("tokio",)),
-    ("mnwasm (parker, host fns)", ("mnwasm",)),
+    ("greent (parker, host fns)", ("greent",)),
     ("malloc/free", ("malloc", "_xzm_", "free")),
     ("kernel (kevent, psynch, ...)", ("libsystem_kernel",)),
     ("JIT wasm code (???)", ("???",)),

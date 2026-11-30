@@ -41,7 +41,7 @@ fn timers() -> &'static Timers {
     T.get_or_init(|| {
         let t: &'static Timers =
             Box::leak(Box::new(Timers { heap: Mutex::default(), changed: Condvar::new() }));
-        std::thread::Builder::new().name("mnwasm-timer".into()).spawn(move || run(t)).expect("spawn timer thread");
+        std::thread::Builder::new().name("greent-timer".into()).spawn(move || run(t)).expect("spawn timer thread");
         t
     })
 }

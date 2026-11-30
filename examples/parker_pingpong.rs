@@ -1,5 +1,5 @@
 //! guests/wat/pingpong.wat re-written as plain tokio tasks that park through
-//! mnwasm's Parker: the same wait/notify protocol and addresses, minus Wasm,
+//! greent's Parker: the same wait/notify protocol and addresses, minus Wasm,
 //! fibers and host calls. Separates the Parker's cost from the Wasm side's.
 //!
 //! Usage: parker_pingpong <workers> <pairs> <rounds>
@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
-use mnwasm::parker::{Parker, WaiterHandle};
+use greent_wasmtime::parker::{Parker, WaiterHandle};
 
 const SHARDS: usize = 1024;
 /// Same addresses as the WAT guest: turn words start at byte 128, 128 bytes apart.

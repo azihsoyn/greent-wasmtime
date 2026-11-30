@@ -1,6 +1,6 @@
 //! Baseline without Wasm: the same pingpong as guests/stress, as plain tokio tasks.
 //! If this shows the same worker-count curve, the curve comes from tokio or the
-//! hardware rather than from mnwasm.
+//! hardware rather than from greent.
 //!
 //! Usage: tokio_pingpong <workers> <pairs> <rounds>
 

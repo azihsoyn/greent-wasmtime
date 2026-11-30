@@ -1,4 +1,4 @@
-use mnwasm::{rewrite, runtime};
+use greent_wasmtime::{rewrite, runtime};
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,9 +15,9 @@ const DEFAULT_EXECUTOR: &str = "mn";
 /// that it cost ~50 ns per park at one worker. A poll here is well under 1 µs, so
 /// 1024 polls still look at timers within tokio's 1 ms timer resolution.
 const DEFAULT_EVENT_INTERVAL: u32 = 1024;
-/// Set MNWASM_DUMP_ADDRS=<path> to write every traced address (one hex per line).
-const DUMP_ADDRS_ENV: &str = "MNWASM_DUMP_ADDRS";
-const USAGE: &str = "usage: mnwasm [--workers N] [--tick-us N] [--stats] [--metrics] <guest.wasm> [guest args...]";
+/// Set GREENT_DUMP_ADDRS=<path> to write every traced address (one hex per line).
+const DUMP_ADDRS_ENV: &str = "GREENT_DUMP_ADDRS";
+const USAGE: &str = "usage: greent [--workers N] [--tick-us N] [--stats] [--metrics] <guest.wasm> [guest args...]";
 
 struct Args {
     workers: usize,
@@ -108,13 +108,13 @@ fn run_on_tokio(
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder
         .worker_threads(args.workers)
-        .event_interval(env_flag("MNWASM_EVENT_INTERVAL", DEFAULT_EVENT_INTERVAL)?)
+        .event_interval(env_flag("GREENT_EVENT_INTERVAL", DEFAULT_EVENT_INTERVAL)?)
         .enable_all();
-    if let Ok(v) = std::env::var("MNWASM_GLOBAL_QUEUE_INTERVAL") {
+    if let Ok(v) = std::env::var("GREENT_GLOBAL_QUEUE_INTERVAL") {
         builder.global_queue_interval(v.parse()?);
     }
     #[cfg(tokio_unstable)]
-    if env_flag("MNWASM_DISABLE_LIFO", false)? {
+    if env_flag("GREENT_DISABLE_LIFO", false)? {
         builder.disable_lifo_slot();
     }
     let rt = builder.build()?;
@@ -126,7 +126,7 @@ fn run_on_tokio(
         #[cfg(not(tokio_unstable))]
         let _ = started;
         #[cfg(not(tokio_unstable))]
-        eprintln!("mnwasm: --metrics needs a build with --cfg tokio_unstable (see .cargo/config.toml)");
+        eprintln!("greent: --metrics needs a build with --cfg tokio_unstable (see .cargo/config.toml)");
     }
     // spinning guests only stop at their next yield; don't wait for them
     rt.shutdown_background();
@@ -136,11 +136,11 @@ fn run_on_tokio(
 fn main() -> wasmtime::Result<()> {
     let args = parse_args()?;
     let tuning = runtime::Tuning {
-        reset_deadline_on_resume: env_flag("MNWASM_RESET_DEADLINE", true)?,
-        parker_shards: env_flag("MNWASM_PARKER_SHARDS", DEFAULT_PARKER_SHARDS)?,
-        trace_addrs: env_flag("MNWASM_TRACE_ADDRS", false)?,
-        reuse_instances: env_flag("MNWASM_REUSE_INSTANCES", true)?,
-        handoff: env_flag("MNWASM_HANDOFF", true)?,
+        reset_deadline_on_resume: env_flag("GREENT_RESET_DEADLINE", true)?,
+        parker_shards: env_flag("GREENT_PARKER_SHARDS", DEFAULT_PARKER_SHARDS)?,
+        trace_addrs: env_flag("GREENT_TRACE_ADDRS", false)?,
+        reuse_instances: env_flag("GREENT_REUSE_INSTANCES", true)?,
+        handoff: env_flag("GREENT_HANDOFF", true)?,
     };
     let (wasm, replaced) = rewrite::rewrite(&std::fs::read(&args.path)?)?;
 
@@ -148,10 +148,10 @@ fn main() -> wasmtime::Result<()> {
     config
         .wasm_threads(true)
         .shared_memory(true)
-        .epoch_interruption(env_flag("MNWASM_EPOCH", true)?);
-    if env_flag("MNWASM_STACK_CACHE", true)? {
-        let cache = Arc::new(mnwasm::stack_cache::StackCache::default());
-        config.with_host_stack(Arc::new(mnwasm::stack_cache::CachedStackCreator(cache)));
+        .epoch_interruption(env_flag("GREENT_EPOCH", true)?);
+    if env_flag("GREENT_STACK_CACHE", true)? {
+        let cache = Arc::new(greent_wasmtime::stack_cache::StackCache::default());
+        config.with_host_stack(Arc::new(greent_wasmtime::stack_cache::CachedStackCreator(cache)));
     }
     let engine = Engine::new(&config)?;
     let module = Module::new(&engine, &wasm)?;
@@ -167,20 +167,20 @@ fn main() -> wasmtime::Result<()> {
         });
     }
 
-    let executor = std::env::var("MNWASM_EXECUTOR").unwrap_or_else(|_| DEFAULT_EXECUTOR.into());
+    let executor = std::env::var("GREENT_EXECUTOR").unwrap_or_else(|_| DEFAULT_EXECUTOR.into());
     let started = Instant::now();
     let (code, shared) = match executor.as_str() {
         "tokio" => run_on_tokio(&args, engine, module, tuning, started)?,
         "mn" => {
-            let ex = mnwasm::executor::Executor::new(args.workers);
+            let ex = greent_wasmtime::executor::Executor::new(args.workers);
             let backend = runtime::Backend::Mn(ex.clone());
             let r = ex.block_on(runtime::run(engine, module, args.guest_args.clone(), tuning, backend))?;
             if args.stats {
-                eprintln!("mnwasm: executor {:?}", ex.stats());
+                eprintln!("greent: executor {:?}", ex.stats());
             }
             r
         }
-        other => return Err(wasmtime::Error::msg(format!("MNWASM_EXECUTOR must be mn or tokio, got {other}"))),
+        other => return Err(wasmtime::Error::msg(format!("GREENT_EXECUTOR must be mn or tokio, got {other}"))),
     };
     let elapsed = started.elapsed();
     ticking.store(false, Ordering::Relaxed);
@@ -188,7 +188,7 @@ fn main() -> wasmtime::Result<()> {
     if args.stats {
         let s = &shared.stats;
         eprintln!(
-            "mnwasm: {tuning:?} workers={} elapsed={elapsed:?} rewritten_atomics={replaced} threads_spawned={} preemptions={} parks={} wait_not_equal={} notifies_woken={}",
+            "greent: {tuning:?} workers={} elapsed={elapsed:?} rewritten_atomics={replaced} threads_spawned={} preemptions={} parks={} wait_not_equal={} notifies_woken={}",
             args.workers,
             s.threads_spawned.load(Ordering::Relaxed),
             s.preemptions.load(Ordering::Relaxed),
@@ -196,12 +196,12 @@ fn main() -> wasmtime::Result<()> {
             s.wait_not_equal.load(Ordering::Relaxed),
             s.notifies_woken.load(Ordering::Relaxed),
         );
-        eprintln!("mnwasm: notify_calls={}", s.notify_calls.load(Ordering::Relaxed));
+        eprintln!("greent: notify_calls={}", s.notify_calls.load(Ordering::Relaxed));
         let addrs = s.addrs.lock().unwrap();
         let mut top: Vec<_> = addrs.iter().collect();
         top.sort_by_key(|(_, c)| std::cmp::Reverse(c.waits + c.notifies));
         if !top.is_empty() {
-            eprintln!("mnwasm: {} distinct wait/notify addresses; busiest:", top.len());
+            eprintln!("greent: {} distinct wait/notify addresses; busiest:", top.len());
         }
         if let Ok(path) = std::env::var(DUMP_ADDRS_ENV) {
             let lines: String = top.iter().map(|(a, _)| format!("{a:#x}\n")).collect();

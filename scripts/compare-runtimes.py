@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the same wasi-threads guests on mnwasm, other runtimes, and natively.
+"""Run the same wasi-threads guests on greent, other runtimes, and natively.
 
 Times are the guests' own measurements (render= / elapsed printed by the
 guest), so module compilation and runtime start-up are excluded. Runtimes are
@@ -14,7 +14,7 @@ import statistics
 import subprocess
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-MNWASM = os.path.join(ROOT, "target/release/mnwasm")
+GREENT = os.path.join(ROOT, "target/release/greent")
 STRESS = os.path.join(ROOT, "guests/stress/target/wasm32-wasip1-threads/release/stress.wasm")
 STRESS_NATIVE = os.path.join(ROOT, "guests/stress/target/release/stress")
 MANDEL = os.path.join(ROOT, "guests/mandelbrot/target/wasm32-wasip1-threads/release/mandelbrot.wasm")
@@ -56,7 +56,7 @@ def main():
         runtimes = [("native", [native, *args])]
         if a.wasmtime:
             runtimes.append(("wasmtime 1:1", [a.wasmtime, "run", "-W", "threads=y,shared-memory=y", "-S", "threads=y", wasm, *args]))
-        runtimes.append((f"mnwasm {a.workers}w", [MNWASM, "--workers", str(a.workers), wasm, *args]))
+        runtimes.append((f"greent {a.workers}w", [GREENT, "--workers", str(a.workers), wasm, *args]))
         results = {r: [] for r, _ in runtimes}
         errors = {}
         for _ in range(a.repeat):

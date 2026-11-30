@@ -1,11 +1,11 @@
 #!/bin/sh
 # Correctness battery: every guest workload, several worker counts, repeated.
-# usage: scripts/check.sh [repeats]   (env vars such as MNWASM_HANDOFF pass through)
+# usage: scripts/check.sh [repeats]   (env vars such as GREENT_HANDOFF pass through)
 cd "$(dirname "$0")/.." || exit 1
 REPEATS=${1:-3}
 S=guests/stress/target/wasm32-wasip1-threads/release/stress.wasm
 BASIC=guests/threads-basic/target/wasm32-wasip1-threads/release/threads_basic.wasm
-run() { perl -e 'alarm 60; exec @ARGV' ./target/release/mnwasm "$@" 2>&1; }
+run() { perl -e 'alarm 60; exec @ARGV' ./target/release/greent "$@" 2>&1; }
 fails=0; runs=0
 for w in 1 2 4 16; do
   for i in $(seq "$REPEATS"); do

@@ -6,7 +6,7 @@
 
 - スレッド 1 本 = Store 1 個 + Instance 1 個 = tokio タスク 1 個。全 Instance が同じ SharedMemory を import する
 - `__stack_pointer` と `__tls_base` は Instance ごとの global なので、スレッドごとに別々になる。スタックと TLS の確保は wasi-libc の `pthread_create` が行い、`wasi_thread_start` が global に設定する。自前で切り替える必要は無い
-- `memory.atomic.wait32/64` と `notify` はロード時に書き換え、ホスト関数 `mnwasm.wait32 / wait64 / notify` の呼び出しにする（`src/rewrite.rs`）。待つスレッドはワーカーを止めず、Future として park する（`src/parker.rs`）
+- `memory.atomic.wait32/64` と `notify` はロード時に書き換え、ホスト関数 `greent.wait32 / wait64 / notify` の呼び出しにする（`src/rewrite.rs`）。待つスレッドはワーカーを止めず、Future として park する（`src/parker.rs`）
 - その結果、ゲストの `std::thread` / `Mutex` / `mpsc` / `join` が書き換えずに動く。独自 ABI の spawn は `wasi.thread-spawn`、chan は std の mpsc、yield は `sched_yield` が担う
 - プリエンプトしたスレッドは tokio の inject queue（グローバルキュー）に戻す（`src/sched.rs`、`01-wasmtime-status.md` の probe_balance）
 

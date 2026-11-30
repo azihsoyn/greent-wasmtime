@@ -31,18 +31,18 @@ pingpong（100 組 × 1,000 往復）は、ワーカー 6 本まで速くなり�
 | + ロックの中を短く（確保はロックの外、ハッシュはアドレスの掛け算だけ、空の待ち行列は使い回す、1 人だけ起こすときは Vec を作らない） | 13.8ms | 15.0ms | 12.6ms | 10.0ms |
 | + 表を 256 → 1,024 個 | 13.8ms | 13.1ms | 10.1ms | 8.5ms |
 
-表の数は 4,096 や 16,384 にしても 1,024 と変わらなかった。既定は 1,024（`MNWASM_PARKER_SHARDS`）。修正後の 16 本のプロファイルでは、ロック待ちは約 21% まで減り、tokio のワーカーが暇で寝ている時間（`__psynch_cvwait`）が 7% 出るようになった。
+表の数は 4,096 や 16,384 にしても 1,024 と変わらなかった。既定は 1,024（`GREENT_PARKER_SHARDS`）。修正後の 16 本のプロファイルでは、ロック待ちは約 21% まで減り、tokio のワーカーが暇で寝ている時間（`__psynch_cvwait`）が 7% 出るようになった。
 
 ## B. park 1 回の内訳
 
-ワーカー 1 本で、park 1 回あたり mnwasm は約 350ns、tokio だけで書いた pingpong は約 41ns だった。pingpong と同じ形のまま部品を 1 段ずつ足して比べた（各 7 回の中央値、park は約 20 万回）。
+ワーカー 1 本で、park 1 回あたり greent は約 350ns、tokio だけで書いた pingpong は約 41ns だった。pingpong と同じ形のまま部品を 1 段ずつ足して比べた（各 7 回の中央値、park は約 20 万回）。
 
 | 段 | 中身 | ワーカー 1 | park 1 回 | 前の段との差 |
 | --- | --- | --- | --- | --- |
 | (a) | tokio のタスク + tokio の mpsc（`examples/tokio_pingpong.rs`） | 8.3ms | 41ns | — |
-| (b) | tokio のタスク + mnwasm の Parker（`examples/parker_pingpong.rs`） | 20.8ms | 104ns | +63ns: Parker（oneshot の確保と解放、表のロック） |
-| (c) | mnwasm 上の WAT ゲスト。std を通さず wait / notify を直接使う（`guests/wat/pingpong.wat`） | 60.9ms | 305ns | +201ns: wasm・ファイバー・ホスト呼び出し |
-| (d) | mnwasm 上の Rust std ゲスト（`guests/stress`） | 70.8ms | 354ns | +49ns: ゲストの std（rendezvous channel と Thread::park） |
+| (b) | tokio のタスク + greent の Parker（`examples/parker_pingpong.rs`） | 20.8ms | 104ns | +63ns: Parker（oneshot の確保と解放、表のロック） |
+| (c) | greent 上の WAT ゲスト。std を通さず wait / notify を直接使う（`guests/wat/pingpong.wat`） | 60.9ms | 305ns | +201ns: wasm・ファイバー・ホスト呼び出し |
+| (d) | greent 上の Rust std ゲスト（`guests/stress`） | 70.8ms | 354ns | +49ns: ゲストの std（rendezvous channel と Thread::park） |
 
 ワーカー 16 本では (a) 2.3ms、(b) 5.6ms、(c) 8.1ms、(d) 9.0ms。
 
@@ -61,7 +61,7 @@ pingpong（100 組 × 1,000 往復）は、ワーカー 6 本まで速くなり�
 
 ファイバーを止めて再開する往復は、385 − 225 = 約 160ns。`tokio::task::yield_now` は、ほかに動けるタスクが無いとワーカーを寝かせて I/O を確認するので 1 回 12.8µs かかり、比較には使えなかった。
 
-WAT 版をワーカー 1 本で回したプロファイル（その関数自身で使った時間、`MNWASM_EVENT_INTERVAL=1000`）:
+WAT 版をワーカー 1 本で回したプロファイル（その関数自身で使った時間、`GREENT_EVENT_INTERVAL=1000`）:
 
 | 分類 | 割合 |
 | --- | --- |
@@ -69,13 +69,13 @@ WAT 版をワーカー 1 本で回したプロファイル（その関数自身�
 | wasmtime の async 呼び出しの枠組み（`BlockingContext`、`catch_unwind_and_record_trap`、トランポリン） | 19.1% |
 | tokio のスケジューラ | 16.5% |
 | malloc / free | 12.3% |
-| mnwasm（Parker、ホスト関数） | 11.7% |
+| greent（Parker、ホスト関数） | 11.7% |
 | カーネル（時刻の読み取り、`kevent`） | 9.5% |
 | wasm のコード本体 | 3.4% |
 
 - malloc / free は 1 回の park につき 3 か所: wasmtime が async のホスト呼び出しごとに Future を Box に入れる分、oneshot の分、wasmtime の `block_on` の分
 - 時刻の読み取りは tokio のワーカーが poll の平均時間を計る分。`tokio_unstable` を外したビルドでも速さは同じだった（62.5ms と 65.4ms）
-- tokio は 61 回 poll するごとに `kevent` で I/O とタイマーを確認する。間隔を 1,000 にすると、ワーカー 1 本で WAT 版 60.8ms → 50.4ms、std 版 71.0ms → 60.4ms（park 1 回あたり約 50ns 減）。16 本では変わらない。間隔を広げるとタイマーの確認も遅れるので、既定は 61 のままにし、`MNWASM_EVENT_INTERVAL` で切り替えられるようにした
+- tokio は 61 回 poll するごとに `kevent` で I/O とタイマーを確認する。間隔を 1,000 にすると、ワーカー 1 本で WAT 版 60.8ms → 50.4ms、std 版 71.0ms → 60.4ms（park 1 回あたり約 50ns 減）。16 本では変わらない。間隔を広げるとタイマーの確認も遅れるので、既定は 61 のままにし、`GREENT_EVENT_INTERVAL` で切り替えられるようにした
 
 ### まとめ
 

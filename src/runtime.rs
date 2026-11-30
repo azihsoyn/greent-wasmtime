@@ -163,7 +163,7 @@ impl Shared {
             Err(e) => match e.downcast_ref::<ProcExit>() {
                 Some(ProcExit(code)) => *code,
                 None => {
-                    eprintln!("mnwasm: guest thread trapped: {e:?}");
+                    eprintln!("greent: guest thread trapped: {e:?}");
                     1
                 }
             },

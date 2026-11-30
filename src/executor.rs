@@ -232,7 +232,7 @@ thread_local! {
     static CURRENT: Cell<*const WorkerCtx> = const { Cell::new(std::ptr::null()) };
 }
 
-/// The calling worker's context, if this is an mnwasm worker thread.
+/// The calling worker's context, if this is an greent worker thread.
 fn current_ctx() -> Option<&'static WorkerCtx> {
     // SAFETY: the context outlives its worker thread's loop, which never ends.
     CURRENT.with(|c| unsafe { c.get().as_ref() })
@@ -240,7 +240,7 @@ fn current_ctx() -> Option<&'static WorkerCtx> {
 
 /// Called from inside a task's poll: when the task returns Pending after waking
 /// itself, put it on the global queue instead of the local one. False when not
-/// running on an mnwasm worker (the caller must requeue some other way).
+/// running on an greent worker (the caller must requeue some other way).
 pub fn yield_to_global() -> bool {
     match current_ctx() {
         Some(ctx) => {
@@ -267,7 +267,7 @@ fn note_chain_notified(t: &Arc<Task>) {
 }
 
 /// Called by a green thread's task future (outside its fiber) to register or
-/// clear its store as a handoff target. No-op off mnwasm workers.
+/// clear its store as a handoff target. No-op off greent workers.
 pub fn set_green(target: Option<HandoffTarget>) {
     if let Some(ctx) = current_ctx() {
         let owner = ctx.owner.get();
@@ -399,7 +399,7 @@ impl Executor {
         for (id, local) in locals.into_iter().enumerate() {
             let exec = shared.clone();
             std::thread::Builder::new()
-                .name(format!("mnwasm-worker-{id}"))
+                .name(format!("greent-worker-{id}"))
                 .spawn(move || worker_loop(id, exec, local))
                 .expect("spawn worker");
         }

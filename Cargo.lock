@@ -453,6 +453,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "greent-wasmtime"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "crossbeam-deque",
+ "futures-task",
+ "libc",
+ "parking_lot 0.13.0",
+ "smallvec",
+ "tokio",
+ "wasm-encoder",
+ "wasmparser",
+ "wasmtime",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -586,22 +602,6 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys",
-]
-
-[[package]]
-name = "mnwasm"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "crossbeam-deque",
- "futures-task",
- "libc",
- "parking_lot 0.13.0",
- "smallvec",
- "tokio",
- "wasm-encoder",
- "wasmparser",
- "wasmtime",
 ]
 
 [[package]]
