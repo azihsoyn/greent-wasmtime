@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 use wasmtime::{Config, Engine, Module};
 
 const DEFAULT_TICK: Duration = Duration::from_millis(1);
+/// 16 shards still contend at 8 workers in the pingpong benchmark; 64 and 256 are on par.
+const DEFAULT_PARKER_SHARDS: usize = 256;
 const USAGE: &str = "usage: mnwasm [--workers N] [--tick-us N] [--stats] <guest.wasm> [guest args...]";
 
 struct Args {
@@ -45,8 +47,22 @@ fn parse_args() -> wasmtime::Result<Args> {
     Ok(Args { workers, tick, stats, path: path.ok_or_else(|| wasmtime::Error::msg(USAGE))?, guest_args })
 }
 
+fn env_flag<T: std::str::FromStr>(name: &str, default: T) -> wasmtime::Result<T>
+where
+    T::Err: std::error::Error + Send + Sync + 'static,
+{
+    match std::env::var(name) {
+        Ok(v) => Ok(v.parse()?),
+        Err(_) => Ok(default),
+    }
+}
+
 fn main() -> wasmtime::Result<()> {
     let args = parse_args()?;
+    let tuning = runtime::Tuning {
+        reset_deadline_on_resume: env_flag("MNWASM_RESET_DEADLINE", true)?,
+        parker_shards: env_flag("MNWASM_PARKER_SHARDS", DEFAULT_PARKER_SHARDS)?,
+    };
     let (wasm, replaced) = rewrite::rewrite(&std::fs::read(&args.path)?)?;
 
     let mut config = Config::new();
@@ -70,7 +86,7 @@ fn main() -> wasmtime::Result<()> {
         .enable_all()
         .build()?;
     let started = Instant::now();
-    let (code, shared) = rt.block_on(runtime::run(engine, module, args.guest_args.clone()))?;
+    let (code, shared) = rt.block_on(runtime::run(engine, module, args.guest_args.clone(), tuning))?;
     let elapsed = started.elapsed();
     ticking.store(false, Ordering::Relaxed);
     // spinning guests only stop at their next yield; don't wait for them
@@ -79,7 +95,7 @@ fn main() -> wasmtime::Result<()> {
     if args.stats {
         let s = &shared.stats;
         eprintln!(
-            "mnwasm: workers={} elapsed={elapsed:?} rewritten_atomics={replaced} threads_spawned={} preemptions={} parks={} wait_not_equal={} notifies_woken={}",
+            "mnwasm: {tuning:?} workers={} elapsed={elapsed:?} rewritten_atomics={replaced} threads_spawned={} preemptions={} parks={} wait_not_equal={} notifies_woken={}",
             args.workers,
             s.threads_spawned.load(Ordering::Relaxed),
             s.preemptions.load(Ordering::Relaxed),

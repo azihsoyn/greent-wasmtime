@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::Notify;
-use wasmtime::{Caller, Engine, ExternType, InstancePre, Linker, Module, SharedMemory, Store, UpdateDeadline};
+use wasmtime::{AsContextMut, Caller, Engine, ExternType, InstancePre, Linker, Module, SharedMemory, Store, UpdateDeadline};
 
 use crate::guest_memory::GuestMemory;
 use crate::parker::Parker;
@@ -28,6 +28,14 @@ const FD_STDERR: i32 = 2;
 const MAX_TID: i32 = 0x1FFF_FFFF;
 const SPAWN_FAILED: i32 = -1;
 const IOVEC_SIZE: u32 = 8;
+
+/// Scheduler knobs, switchable at run time for A/B measurements.
+#[derive(Clone, Copy, Debug)]
+pub struct Tuning {
+    /// Give a thread a fresh time slice when it resumes from a park or yield.
+    pub reset_deadline_on_resume: bool,
+    pub parker_shards: usize,
+}
 
 #[derive(Default)]
 pub struct Stats {
@@ -61,6 +69,7 @@ pub struct Shared {
     exit_notify: Notify,
     /// NUL-terminated argv strings, argv[0] first.
     args: Vec<Vec<u8>>,
+    tuning: Tuning,
     pub stats: Stats,
 }
 
@@ -129,7 +138,7 @@ fn add_atomics(linker: &mut Linker<Host>) -> wasmtime::Result<()> {
     linker.func_wrap_async(
         IMPORT_MODULE,
         WAIT32,
-        |caller: Caller<'_, Host>, (addr, expected, timeout, offset): (i32, i32, i64, i32)| {
+        |mut caller: Caller<'_, Host>, (addr, expected, timeout, offset): (i32, i32, i64, i32)| {
             let shared = caller.data().shared.clone();
             Box::new(async move {
                 let addr = effective_addr(addr, offset);
@@ -139,6 +148,7 @@ fn add_atomics(linker: &mut Linker<Host>) -> wasmtime::Result<()> {
                     .wait(addr, || cell.load(Ordering::SeqCst) == expected as u32, timeout_from_ns(timeout))
                     .await;
                 record_wait(&shared.stats, r);
+                resumed(&mut caller, &shared);
                 Ok(r)
             })
         },
@@ -146,7 +156,7 @@ fn add_atomics(linker: &mut Linker<Host>) -> wasmtime::Result<()> {
     linker.func_wrap_async(
         IMPORT_MODULE,
         WAIT64,
-        |caller: Caller<'_, Host>, (addr, expected, timeout, offset): (i32, i64, i64, i32)| {
+        |mut caller: Caller<'_, Host>, (addr, expected, timeout, offset): (i32, i64, i64, i32)| {
             let shared = caller.data().shared.clone();
             Box::new(async move {
                 let addr = effective_addr(addr, offset);
@@ -156,6 +166,7 @@ fn add_atomics(linker: &mut Linker<Host>) -> wasmtime::Result<()> {
                     .wait(addr, || cell.load(Ordering::SeqCst) == expected as u64, timeout_from_ns(timeout))
                     .await;
                 record_wait(&shared.stats, r);
+                resumed(&mut caller, &shared);
                 Ok(r)
             })
         },
@@ -174,6 +185,12 @@ fn add_atomics(linker: &mut Linker<Host>) -> wasmtime::Result<()> {
         },
     )?;
     Ok(())
+}
+
+fn resumed(caller: &mut Caller<'_, Host>, shared: &Shared) {
+    if shared.tuning.reset_deadline_on_resume {
+        caller.as_context_mut().set_epoch_deadline(1);
+    }
 }
 
 fn record_wait(stats: &Stats, r: i32) {
@@ -244,9 +261,11 @@ fn add_wasi(linker: &mut Linker<Host>) -> wasmtime::Result<()> {
     linker.func_wrap(WASI, "proc_exit", |_: Caller<'_, Host>, code: i32| -> wasmtime::Result<()> {
         Err(wasmtime::Error::new(ProcExit(code)))
     })?;
-    linker.func_wrap_async(WASI, "sched_yield", |_: Caller<'_, Host>, (): ()| {
-        Box::new(async {
+    linker.func_wrap_async(WASI, "sched_yield", |mut caller: Caller<'_, Host>, (): ()| {
+        Box::new(async move {
             yield_global().await;
+            let shared = caller.data().shared.clone();
+            resumed(&mut caller, &shared);
             ERRNO_SUCCESS
         })
     })?;
@@ -257,7 +276,7 @@ fn add_wasi(linker: &mut Linker<Host>) -> wasmtime::Result<()> {
 }
 
 /// Runs `_start` and returns the process exit code once it returns or any thread exits the process.
-pub async fn run(engine: Engine, module: Module, args: Vec<String>) -> wasmtime::Result<(i32, Arc<Shared>)> {
+pub async fn run(engine: Engine, module: Module, args: Vec<String>, tuning: Tuning) -> wasmtime::Result<(i32, Arc<Shared>)> {
     let memory_ty = module
         .imports()
         .find_map(|i| match i.ty() {
@@ -271,12 +290,13 @@ pub async fn run(engine: Engine, module: Module, args: Vec<String>) -> wasmtime:
         engine: engine.clone(),
         memory: GuestMemory(memory.clone()),
         pre: OnceLock::new(),
-        parker: Parker::default(),
+        parker: Parker::new(tuning.parker_shards),
         next_tid: AtomicI32::new(1),
         started: Instant::now(),
         exit: OnceLock::new(),
         exit_notify: Notify::new(),
         args: args.into_iter().map(|a| [a.into_bytes(), vec![0]].concat()).collect(),
+        tuning,
         stats: Stats::default(),
     });
 

@@ -17,16 +17,29 @@ pub const WAIT_TIMED_OUT: i32 = 2;
 
 type Queue = VecDeque<(u64, oneshot::Sender<()>)>;
 
-#[derive(Default)]
 pub struct Parker {
-    queues: Mutex<HashMap<u64, Queue>>,
+    shards: Box<[Mutex<HashMap<u64, Queue>>]>,
     next_id: AtomicU64,
 }
 
+/// wait/notify addresses are at least 4-byte aligned, so the low bits carry no entropy.
+const ADDR_ALIGN_BITS: u32 = 2;
+
 impl Parker {
+    pub fn new(shards: usize) -> Self {
+        Self {
+            shards: (0..shards.max(1)).map(|_| Mutex::default()).collect(),
+            next_id: AtomicU64::new(0),
+        }
+    }
+
+    fn shard(&self, addr: u64) -> &Mutex<HashMap<u64, Queue>> {
+        &self.shards[((addr >> ADDR_ALIGN_BITS) % self.shards.len() as u64) as usize]
+    }
+
     pub async fn wait(&self, addr: u64, still_expected: impl FnOnce() -> bool, timeout: Option<Duration>) -> i32 {
         let (id, rx) = {
-            let mut queues = self.queues.lock().unwrap();
+            let mut queues = self.shard(addr).lock().unwrap();
             if !still_expected() {
                 return WAIT_NOT_EQUAL;
             }
@@ -42,7 +55,7 @@ impl Parker {
         if tokio::time::timeout(timeout, rx).await.is_ok() {
             return WAIT_OK;
         }
-        let mut queues = self.queues.lock().unwrap();
+        let mut queues = self.shard(addr).lock().unwrap();
         let Some(queue) = queues.get_mut(&addr) else {
             return WAIT_OK;
         };
@@ -58,21 +71,20 @@ impl Parker {
     }
 
     pub fn notify(&self, addr: u64, count: u32) -> u32 {
-        let mut queues = self.queues.lock().unwrap();
-        let Some(queue) = queues.get_mut(&addr) else {
-            return 0;
-        };
-        let mut woken = 0;
-        while woken < count {
-            let Some((_, tx)) = queue.pop_front() else { break };
-            // a receiver dropped by a cancelled task is not a waiter any more
-            if tx.send(()).is_ok() {
-                woken += 1;
+        let popped: Vec<_> = {
+            let mut queues = self.shard(addr).lock().unwrap();
+            let Some(queue) = queues.get_mut(&addr) else {
+                return 0;
+            };
+            let n = queue.len().min(count as usize);
+            let popped = queue.drain(..n).collect();
+            if queue.is_empty() {
+                queues.remove(&addr);
             }
-        }
-        if queue.is_empty() {
-            queues.remove(&addr);
-        }
-        woken
+            popped
+        };
+        // Waking may unpark another worker (a syscall); keep it outside the lock.
+        // A receiver dropped by a cancelled task is not a waiter any more.
+        popped.into_iter().filter_map(|(_, tx)| tx.send(()).ok()).count() as u32
     }
 }
