@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo.svg" width="160" alt="greent logo: a cup of green tea whose steam rises as three intertwined threads"></p>
+
 # greent-wasmtime
 
 **greent** runs WebAssembly threads as green threads (and, yes, it reads a bit like green tea) on top of [Wasmtime](https://github.com/bytecodealliance/wasmtime).
