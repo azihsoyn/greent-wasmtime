@@ -54,6 +54,9 @@ jobs:
       - name: Correctness battery
         run: scripts/check.sh 2
 
+      - name: WASI test suite (preview 1)
+        run: scripts/wasi-testsuite.sh
+
       - name: Correctness battery without fiber handoff
         if: runner.arch == 'ARM64'
         run: GREENT_HANDOFF=false scripts/check.sh 1

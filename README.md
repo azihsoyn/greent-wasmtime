@@ -38,7 +38,7 @@ Compute runs at native speed with preemption enabled (on Wasmtime 51 this needed
 - **Executor**: a work-stealing scheduler modeled on Go's (runnext slot, FIFO local queues, a global injector, spinning-worker rules) (`src/executor.rs`).
 - **Fiber handoff**: when a thread blocks and another is ready on the same worker, greent switches directly from one fiber to the next instead of going back through the scheduler (`patches/*handoff*`).
 - **Instance and stack reuse** for wasi-threads instances (`src/runtime.rs`, `src/stack_cache.rs`).
-- **WASI** (`crates/greent-wasi`): every thread has its own Store, but all of them share one WASI context, so there is one descriptor table for the whole program, as with POSIX threads. Paths are resolved with [cap-std](https://github.com/bytecodealliance/cap-std), so a guest cannot leave its preopened directories. Calls that can block indefinitely (reading stdin, `poll_oneoff`, including `sleep`) park only the calling green thread; file and directory calls run on the calling worker. Sockets (`sock_*`) are not implemented.
+- **WASI** (`crates/greent-wasi`): every thread has its own Store, but all of them share one WASI context, so there is one descriptor table for the whole program, as with POSIX threads. Paths are resolved with [cap-std](https://github.com/bytecodealliance/cap-std), so a guest cannot leave its preopened directories. greent passes all 72 WASI preview 1 tests of the official [wasi-testsuite](https://github.com/WebAssembly/wasi-testsuite) (`scripts/wasi-testsuite.sh`, run in CI). Calls that can block indefinitely (reading stdin, `poll_oneoff`, including `sleep`) park only the calling green thread; file and directory calls run on the calling worker. Sockets (`sock_*`) are not implemented.
 
 ## Patches to Wasmtime
 
@@ -84,6 +84,7 @@ cargo build --release
 | script | purpose |
 | --- | --- |
 | `scripts/check.sh` | correctness battery across worker counts (needs `guests/stress`, `guests/threads-basic` and `guests/wasi-fs` built for `wasm32-wasip1-threads`, and `guests/wasi-fs` also for `wasm32-wasip1`; CI runs it on Linux x86_64, Linux aarch64 and macOS aarch64) |
+| `scripts/wasi-testsuite.sh` | runs the WASI preview 1 tests of wasi-testsuite (pinned commit) against greent; needs `python3` |
 | `scripts/demo-mandelbrot.sh` | renders Mandelbrot natively and on greent, and checks that the images are byte-identical |
 | `guests/cbench/build.sh`, `scripts/compare-coop.py` | the runtime comparison above (needs wasi-sdk 34+) |
 

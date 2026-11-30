@@ -75,6 +75,7 @@ const RIGHTS_FD_READDIR: u64 = 1 << 14;
 const RIGHTS_FD_FILESTAT_GET: u64 = 1 << 21;
 const RIGHTS_FD_FILESTAT_SET_SIZE: u64 = 1 << 22;
 const RIGHTS_FD_FILESTAT_SET_TIMES: u64 = 1 << 23;
+const RIGHTS_PATH_FILESTAT_SET_SIZE: u64 = 1 << 19;
 pub(crate) const RIGHTS_POLL_FD_READWRITE: u64 = 1 << 27;
 /// `path_create_directory` (bit 9) to `path_filestat_set_times` (bit 20), except
 /// `fd_readdir` (bit 14), plus `path_symlink`, `path_remove_directory` and
@@ -202,11 +203,16 @@ pub(crate) fn add_to_linker<T: WasiView>(linker: &mut Linker<T>) -> wasmtime::Re
     wrap!(linker, poll_oneoff(subs: i32, events: i32, nsubs: i32, out: i32));
     wrap!(linker, random_get(buf: i32, len: i32));
     linker.func_wrap(WASI, "proc_raise", |_: Caller<'_, T>, _sig: i32| NOSYS)?;
-    linker.func_wrap(WASI, "sock_accept", |_: Caller<'_, T>, _fd: i32, _flags: i32, _out: i32| NOTSUP)?;
-    linker.func_wrap(WASI, "sock_recv", |_: Caller<'_, T>, _: i32, _: i32, _: i32, _: i32, _: i32, _: i32| NOTSUP)?;
-    linker.func_wrap(WASI, "sock_send", |_: Caller<'_, T>, _: i32, _: i32, _: i32, _: i32, _: i32| NOTSUP)?;
-    linker.func_wrap(WASI, "sock_shutdown", |_: Caller<'_, T>, _fd: i32, _how: i32| NOTSUP)?;
+    linker.func_wrap(WASI, "sock_accept", |c: Caller<'_, T>, fd: i32, _flags: i32, _out: i32| not_sock(&c, fd))?;
+    linker.func_wrap(WASI, "sock_recv", |c: Caller<'_, T>, fd: i32, _: i32, _: i32, _: i32, _: i32, _: i32| not_sock(&c, fd))?;
+    linker.func_wrap(WASI, "sock_send", |c: Caller<'_, T>, fd: i32, _: i32, _: i32, _: i32, _: i32| not_sock(&c, fd))?;
+    linker.func_wrap(WASI, "sock_shutdown", |c: Caller<'_, T>, fd: i32, _how: i32| not_sock(&c, fd))?;
     Ok(())
+}
+
+/// No descriptor is a socket yet.
+fn not_sock<T: WasiView>(c: &Caller<'_, T>, fd: i32) -> Errno {
+    if ctx(c).fds.get(fd).is_ok() { NOTSOCK } else { BADF }
 }
 
 fn ctx<T: WasiView>(c: &Caller<'_, T>) -> &'static WasiCtx {
@@ -289,6 +295,11 @@ fn random_get<T: WasiView>(c: &mut Caller<'_, T>, buf: i32, len: i32) -> R {
 }
 
 // ---- descriptors ----
+
+/// Rights that `fd_fdstat_set_rights` dropped stay dropped.
+fn need(desc: &Desc, right: u64) -> Result<(), Errno> {
+    if desc.rights_base.load(Ordering::Relaxed) & right == 0 { Err(NOTCAPABLE) } else { Ok(()) }
+}
 
 fn file(desc: &Desc) -> Result<&cap_std::fs::File, Errno> {
     match &desc.kind {
@@ -478,7 +489,9 @@ fn fd_filestat_get<T: WasiView>(c: &mut Caller<'_, T>, fd: i32, out: i32) -> R {
 }
 
 fn fd_filestat_set_size<T: WasiView>(c: &mut Caller<'_, T>, fd: i32, size: i64) -> R {
-    file(&*ctx(c).fds.get(fd)?)?.set_len(size as u64)?;
+    let desc = ctx(c).fds.get(fd)?;
+    need(&desc, RIGHTS_FD_FILESTAT_SET_SIZE)?;
+    file(&desc)?.set_len(size as u64)?;
     Ok(())
 }
 
@@ -559,6 +572,7 @@ fn gather(ctx: &WasiCtx, iovs: &[(u32, u32)]) -> R<Vec<u8>> {
 fn fd_read<T: WasiView>(c: &mut Caller<'_, T>, fd: i32, iovs: i32, iovs_len: i32, out: i32) -> R {
     let ctx = ctx(c);
     let desc = ctx.fds.get(fd)?;
+    need(&desc, RIGHTS_FD_READ)?;
     let iovs = iovecs(ctx, iovs, iovs_len)?;
     let mut buf = vec![0u8; total_len(&iovs)];
     let n = match &desc.kind {
@@ -584,6 +598,7 @@ fn fd_pread<T: WasiView>(c: &mut Caller<'_, T>, fd: i32, iovs: i32, iovs_len: i3
     let ctx = ctx(c);
     let desc = ctx.fds.get(fd)?;
     let f = file(&desc).map_err(|e| if e == BADF { SPIPE } else { e })?;
+    need(&desc, RIGHTS_FD_READ)?;
     let iovs = iovecs(ctx, iovs, iovs_len)?;
     let mut buf = vec![0u8; total_len(&iovs)];
     let n = f.read_at(&mut buf, offset as u64)?;
@@ -595,6 +610,7 @@ fn fd_pread<T: WasiView>(c: &mut Caller<'_, T>, fd: i32, iovs: i32, iovs_len: i3
 fn fd_write<T: WasiView>(c: &mut Caller<'_, T>, fd: i32, iovs: i32, iovs_len: i32, out: i32) -> R {
     let ctx = ctx(c);
     let desc = ctx.fds.get(fd)?;
+    need(&desc, RIGHTS_FD_WRITE)?;
     let data = gather(ctx, &iovecs(ctx, iovs, iovs_len)?)?;
     let n = match &desc.kind {
         Kind::File(f) => (&*f).write(&data)?,
@@ -617,6 +633,7 @@ fn fd_pwrite<T: WasiView>(c: &mut Caller<'_, T>, fd: i32, iovs: i32, iovs_len: i
     let ctx = ctx(c);
     let desc = ctx.fds.get(fd)?;
     let f = file(&desc).map_err(|e| if e == BADF { SPIPE } else { e })?;
+    need(&desc, RIGHTS_FD_WRITE)?;
     let data = gather(ctx, &iovecs(ctx, iovs, iovs_len)?)?;
     let n = f.write_at(&data, offset as u64)?;
     ctx.memory.write_u32(out as u32, n as u32)?;
@@ -761,13 +778,17 @@ fn path_filestat_set_times<T: WasiView>(
 fn path_link<T: WasiView>(
     c: &mut Caller<'_, T>,
     old_fd: i32,
-    _old_flags: i32,
+    old_flags: i32,
     old_path: i32,
     old_len: i32,
     new_fd: i32,
     new_path: i32,
     new_len: i32,
 ) -> R {
+    // Hard links to the target of a symlink are not portable (Wasmtime refuses them too).
+    if old_flags as u32 & LOOKUP_SYMLINK_FOLLOW != 0 {
+        return Err(INVAL.into());
+    }
     let ctx = ctx(c);
     let (old, new) = (ctx.fds.get(old_fd)?, ctx.fds.get(new_fd)?);
     dir(&old)?.dir.hard_link(read_path(ctx, old_path, old_len)?, &dir(&new)?.dir, read_path(ctx, new_path, new_len)?)?;
@@ -828,9 +849,15 @@ fn path_open<T: WasiView>(
     let (oflags, fdflags, base, inheriting) = (oflags as u16, fdflags as u16, base as u64, inheriting as u64);
     let follow = if dirflags as u32 & LOOKUP_SYMLINK_FOLLOW != 0 { FollowSymlinks::Yes } else { FollowSymlinks::No };
 
+    if oflags & OFLAGS_TRUNC != 0 {
+        need(&desc, RIGHTS_PATH_FILESTAT_SET_SIZE)?;
+    }
     let kind = if oflags & OFLAGS_DIRECTORY != 0 {
         if oflags & (OFLAGS_CREAT | OFLAGS_TRUNC) != 0 {
             return Err(INVAL.into());
+        }
+        if base & RIGHTS_FD_WRITE != 0 {
+            return Err(ISDIR.into());
         }
         let d = match follow {
             FollowSymlinks::Yes => parent.open_dir(&path)?,
@@ -843,7 +870,9 @@ fn path_open<T: WasiView>(
         let read = base & (RIGHTS_FD_READ | RIGHTS_FD_READDIR) != 0 || !write;
         let mut opts = OpenOptions::new();
         opts.read(read).write(write).follow(follow);
-        if fdflags & FDFLAGS_APPEND != 0 {
+        // std and cap-std reject append together with truncate; set O_APPEND after opening then.
+        let append_later = fdflags & FDFLAGS_APPEND != 0 && oflags & OFLAGS_TRUNC != 0;
+        if fdflags & FDFLAGS_APPEND != 0 && !append_later {
             opts.append(true);
         }
         if oflags & OFLAGS_CREAT != 0 {
@@ -867,7 +896,24 @@ fn path_open<T: WasiView>(
             custom |= libc::O_DSYNC;
         }
         opts.custom_flags(custom);
+        if !write && oflags & OFLAGS_CREAT != 0 {
+            // std and cap-std reject create without write (POSIX allows O_CREAT|O_RDONLY):
+            // create the file first, then open it read-only below.
+            let mut create = OpenOptions::new();
+            create.write(true).follow(follow);
+            if oflags & OFLAGS_EXCL != 0 {
+                create.create_new(true);
+            } else {
+                create.create(true);
+            }
+            parent.open_with(&path, &create)?;
+            opts.create(false).create_new(false);
+        }
         let f = parent.open_with(&path, &opts)?;
+        if append_later {
+            let flags = rustix::fs::fcntl_getfl(&f)?;
+            rustix::fs::fcntl_setfl(&f, flags | rustix::fs::OFlags::APPEND)?;
+        }
         // Opening a directory read-only succeeds; hand it out as a directory.
         if f.metadata()?.is_dir() {
             new_dir(cap_std::fs::Dir::from_std_file(f.into_std()))
