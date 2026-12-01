@@ -55,6 +55,14 @@ net 1 $NET 200 200 1
 net 16 $NET 200 200 1
 net 1 $NET_P1 3 1 3
 
+# File calls on the blocking pool.
+runs=$((runs + 1))
+out=$(run --workers 2 --file-io-pool --env GREENT_TEST=yes --dir "$WORK::/work" $FS 32)
+if ! printf '%s\n' "$out" | grep -q "wasi-fs ok"; then
+  fails=$((fails + 1))
+  echo "FAIL wasifs --file-io-pool:"; printf '%s\n' "$out" | tail -5
+fi
+
 # stdin is read off the workers, so one worker still serves it.
 runs=$((runs + 1))
 out=$(printf 'hello\n' | perl -e 'alarm 60; exec @ARGV' "$BIN" --workers 1 $FS cat 2>&1)

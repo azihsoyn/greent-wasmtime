@@ -18,6 +18,7 @@ const DEFAULT_EXECUTOR: &str = "mn";
 const DEFAULT_EVENT_INTERVAL: u32 = 1024;
 /// Set GREENT_DUMP_ADDRS=<path> to write every traced address (one hex per line).
 const DUMP_ADDRS_ENV: &str = "GREENT_DUMP_ADDRS";
+const LISTEN_BACKLOG: i32 = 4096;
 const USAGE: &str = "usage: greent [OPTIONS] <guest.wasm|guest.wat> [guest args...]";
 const HELP: &str = "\
 Runs a WebAssembly program with WASI preview 1, scheduling its threads
@@ -32,6 +33,10 @@ Options:
   --tcplisten ADDR      Listen on ADDR (for example 127.0.0.1:8080) and give
                         the guest the socket. Sockets get the fds after the
                         directories (fd 3 if there are none). Repeatable.
+  --file-io-pool        Run file reads, writes and syncs on a pool of OS
+                        threads, so a slow disk or network file system
+                        stalls only the calling green thread (each call
+                        costs a few microseconds more)
   --workers N           OS threads that run the green threads
                         (default: the number of CPUs)
   --tick-us N           Preemption tick in microseconds (default: 1000)
@@ -106,6 +111,11 @@ fn parse_args() -> wasmtime::Result<Option<Args>> {
             "--tcplisten" => {
                 let v = value()?;
                 let l = std::net::TcpListener::bind(&v).map_err(|e| wasmtime::Error::msg(format!("--tcplisten {v}: {e}")))?;
+                // std listens with a backlog of 128; a burst of connections beyond that
+                // gets its SYNs dropped and retried after a second or more. Calling
+                // listen again only raises the backlog (the kernel caps it at somaxconn).
+                // SAFETY: plain syscall on a socket we own.
+                unsafe { libc::listen(std::os::fd::AsRawFd::as_raw_fd(&l), LISTEN_BACKLOG) };
                 wasi.preopen_tcp_listener(l);
             }
             "--workers" => {
@@ -115,6 +125,9 @@ fn parse_args() -> wasmtime::Result<Option<Args>> {
                 }
             }
             "--tick-us" => tick = Duration::from_micros(parse_number("--tick-us", &value()?)?),
+            "--file-io-pool" => {
+                wasi.file_io_pool(true);
+            }
             "--stats" => stats = true,
             "--metrics" => metrics = true,
             _ => return Err(usage_error(format!("unknown option `{a}`"))),
@@ -215,8 +228,33 @@ fn run_on_tokio(
     Ok(result)
 }
 
+/// Raises the soft open-file limit to the hard limit, as Go does at startup:
+/// every socket the guest accepts is a host descriptor, and the default soft
+/// limit (256 on macOS, 1024 on many Linux systems) caps a server far below
+/// what green threads can hold.
+fn raise_fd_limit() {
+    let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: valid pointer to an rlimit.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } != 0 {
+        return;
+    }
+    // macOS rejects values above kern.maxfilesperproc even when the hard limit is
+    // "unlimited"; step down until one is accepted.
+    for want in [lim.rlim_max, 1 << 20, 1 << 18, 1 << 16, 10240] {
+        if want <= lim.rlim_cur {
+            return;
+        }
+        let new = libc::rlimit { rlim_cur: want.min(lim.rlim_max), rlim_max: lim.rlim_max };
+        // SAFETY: valid pointer to an rlimit.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &new) } == 0 {
+            return;
+        }
+    }
+}
+
 fn main() -> wasmtime::Result<()> {
     let Some(args) = parse_args()? else { return Ok(()) };
+    raise_fd_limit();
     let tuning = runtime::Tuning {
         reset_deadline_on_resume: env_flag("GREENT_RESET_DEADLINE", true)?,
         parker_shards: env_flag("GREENT_PARKER_SHARDS", DEFAULT_PARKER_SHARDS)?,

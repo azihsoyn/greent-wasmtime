@@ -5,15 +5,17 @@
 //! - Host calls copy between guest memory and host buffers; nothing borrows the
 //!   shared memory across a system call, because other threads may write it.
 //! - Calls that can block indefinitely (reading stdin, `poll_oneoff`) suspend
-//!   only the calling green thread through [`WasiView::block_on`]. File and
-//!   directory calls run on the calling worker: they are bounded and usually
-//!   served from the page cache.
+//!   only the calling green thread through [`WasiView::block_on`]. File reads,
+//!   writes and syncs run on the calling worker by default (a 4 KiB read from
+//!   the page cache takes about 1 µs there, and about 8 µs through the pool);
+//!   [`WasiCtxBuilder::file_io_pool`] moves them to a pool of OS threads.
 //! - Paths resolve with cap-std, so a guest cannot leave its preopened directories.
 //! - Sockets: listening TCP sockets handed in by the embedder
 //!   ([`WasiCtxBuilder::preopen_tcp_listener`]) and the connections accepted
 //!   from them. Host sockets are non-blocking; a call that would block parks the
 //!   green thread until a reactor thread (epoll / kqueue) reports readiness.
 
+mod blocking;
 mod errno;
 mod fd;
 mod memory;
@@ -42,6 +44,7 @@ pub struct WasiCtx {
     fds: FdTable,
     /// Origin of `CLOCK_MONOTONIC`.
     started: Instant,
+    file_io_pool: bool,
 }
 
 #[derive(Default)]
@@ -50,6 +53,7 @@ pub struct WasiCtxBuilder {
     env: Vec<(String, String)>,
     preopens: Vec<(PathBuf, String)>,
     listeners: Vec<std::net::TcpListener>,
+    file_io_pool: bool,
 }
 
 impl WasiCtxBuilder {
@@ -71,6 +75,14 @@ impl WasiCtxBuilder {
     /// in the order they are added.
     pub fn preopen_dir(&mut self, host: impl Into<PathBuf>, guest: impl Into<String>) -> &mut Self {
         self.preopens.push((host.into(), guest.into()));
+        self
+    }
+
+    /// Runs reads, writes and syncs of regular files on a pool of OS threads, so
+    /// a slow disk or network file system stalls only the calling green thread.
+    /// Off, they run on the calling worker, which is faster on a local disk.
+    pub fn file_io_pool(&mut self, on: bool) -> &mut Self {
+        self.file_io_pool = on;
         self
     }
 
@@ -105,6 +117,7 @@ impl WasiCtxBuilder {
             env: self.env.iter().map(|(k, v)| nul_terminated(format!("{k}={v}").as_bytes())).collect(),
             fds,
             started: Instant::now(),
+            file_io_pool: self.file_io_pool,
         })
     }
 }

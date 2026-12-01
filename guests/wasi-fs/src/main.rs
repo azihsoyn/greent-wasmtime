@@ -33,6 +33,9 @@ fn main() {
         eprintln!("copied={copied}");
         return;
     }
+    if std::env::args().nth(1).as_deref() == Some("read") {
+        return read_bench();
+    }
     let threads: usize = std::env::args().nth(1).map_or(16, |a| a.parse().unwrap());
     let mut checks = 0;
     let mut check = |ok: bool, what: &str| {
@@ -127,4 +130,33 @@ fn main() {
     fs::remove_dir_all(ROOT).unwrap();
     check(fs::metadata(ROOT).is_err(), "remove_dir_all");
     println!("wasi-fs ok checks={checks} threads={threads}");
+}
+
+/// `wasi_fs.wasm read PATH CHUNK THREADS`: every thread reads the whole file in
+/// CHUNK-byte reads; prints the time and bytes read.
+fn read_bench() {
+    let args: Vec<String> = std::env::args().collect();
+    let (path, chunk, threads) = (args[2].clone(), args[3].parse::<usize>().unwrap(), args[4].parse::<usize>().unwrap());
+    let t = Instant::now();
+    let total: usize = (0..threads)
+        .map(|_| {
+            let path = path.clone();
+            thread::spawn(move || {
+                let mut f = File::open(path).unwrap();
+                let mut buf = vec![0u8; chunk];
+                let mut n = 0;
+                loop {
+                    let got = f.read(&mut buf).unwrap();
+                    if got == 0 {
+                        return n;
+                    }
+                    n += got;
+                }
+            })
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|h| h.join().unwrap())
+        .sum();
+    println!("read bytes={total} chunk={chunk} threads={threads} elapsed={:?}", t.elapsed());
 }
