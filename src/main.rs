@@ -29,6 +29,9 @@ Options:
   --dir HOST[::GUEST]   Give the guest the host directory HOST, named GUEST
                         (default: the same as HOST). Repeatable.
   --env KEY=VALUE       Set an environment variable for the guest. Repeatable.
+  --tcplisten ADDR      Listen on ADDR (for example 127.0.0.1:8080) and give
+                        the guest the socket. Sockets get the fds after the
+                        directories (fd 3 if there are none). Repeatable.
   --workers N           OS threads that run the green threads
                         (default: the number of CPUs)
   --tick-us N           Preemption tick in microseconds (default: 1000)
@@ -99,6 +102,11 @@ fn parse_args() -> wasmtime::Result<Option<Args>> {
                 let v = value()?;
                 let (k, val) = v.split_once('=').ok_or_else(|| usage_error("--env takes KEY=VALUE"))?;
                 wasi.env(k, val);
+            }
+            "--tcplisten" => {
+                let v = value()?;
+                let l = std::net::TcpListener::bind(&v).map_err(|e| wasmtime::Error::msg(format!("--tcplisten {v}: {e}")))?;
+                wasi.preopen_tcp_listener(l);
             }
             "--workers" => {
                 workers = parse_number("--workers", &value()?)?;

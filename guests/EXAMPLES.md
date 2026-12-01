@@ -50,6 +50,20 @@ mkdir -p work
 
 It prints `wasi-fs ok checks=16 threads=16`.
 
+## A TCP server
+
+`net_echo.wasm` is an echo server with one thread per connection, on the
+listening socket that `--tcplisten` hands in. It serves the given number of
+connections and exits.
+
+```sh
+./greent --workers 1 --tcplisten 127.0.0.1:8080 examples/net_echo.wasm 1000
+```
+
+Connect with anything, for example `nc 127.0.0.1 8080`. Even with one worker,
+all 1,000 connections can sit in a blocking read at the same time: a read that
+would block parks only its green thread.
+
 ## Your own programs
 
 Any `wasm32-wasip1` or `wasm32-wasip1-threads` program works:

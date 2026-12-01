@@ -49,10 +49,10 @@ jobs:
       # The same correctness battery as CI, on the binary that gets published.
       - name: Build guests
         run: |
-          for g in threads-basic stress wasi-fs mandelbrot; do
+          for g in threads-basic stress wasi-fs mandelbrot net-echo; do
             (cd "guests/$g" && cargo build --release --locked --target wasm32-wasip1-threads)
           done
-          for g in wasi-fs mandelbrot; do
+          for g in wasi-fs mandelbrot net-echo; do
             (cd "guests/$g" && cargo build --release --locked --target wasm32-wasip1)
           done
 
@@ -68,7 +68,7 @@ jobs:
           T=wasm32-wasip1-threads/release
           cp guests/EXAMPLES.md "dist/$NAME/examples/README.md"
           cp "guests/stress/target/$T/stress.wasm" "guests/mandelbrot/target/$T/mandelbrot.wasm" \
-            "guests/wasi-fs/target/$T/wasi_fs.wasm" "dist/$NAME/examples/"
+            "guests/wasi-fs/target/$T/wasi_fs.wasm" "guests/net-echo/target/$T/net_echo.wasm" "dist/$NAME/examples/"
           cp guests/mandelbrot/target/wasm32-wasip1/release/mandelbrot.wasm "dist/$NAME/examples/mandelbrot-nothreads.wasm"
           tar -C dist -czf "dist/$NAME.tar.gz" "$NAME"
           (cd dist && shasum -a 256 "$NAME.tar.gz" > "$NAME.tar.gz.sha256")

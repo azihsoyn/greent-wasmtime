@@ -46,10 +46,12 @@ jobs:
 
       - name: Build guests
         run: |
-          for g in threads-basic stress wasi-fs; do
+          for g in threads-basic stress wasi-fs net-echo; do
             (cd "guests/$g" && cargo build --release --locked --target wasm32-wasip1-threads)
           done
-          (cd guests/wasi-fs && cargo build --release --locked --target wasm32-wasip1)
+          for g in wasi-fs net-echo; do
+            (cd "guests/$g" && cargo build --release --locked --target wasm32-wasip1)
+          done
 
       - name: Correctness battery
         run: scripts/check.sh 2

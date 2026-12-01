@@ -32,6 +32,29 @@ for w in 1 2 4 16; do
     done
   done
 done
+# TCP: every connection is open before any data flows, so the server holds all
+# of them in a blocking read at once (one worker included).
+NET=guests/net-echo/target/wasm32-wasip1-threads/release/net_echo.wasm
+NET_P1=guests/net-echo/target/wasm32-wasip1/release/net_echo.wasm
+free_port() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
+net() {  # workers guest connections client-connections-per-run client-runs
+  runs=$((runs + 1))
+  port=$(free_port)
+  perl -e 'alarm 60; exec @ARGV' "$BIN" --workers "$1" --tcplisten "127.0.0.1:$port" "$2" "$3" > "$WORK/net.out" 2>&1 &
+  server=$!
+  client=""
+  for _ in $(seq "$5"); do client="$client$(perl -e 'alarm 60; exec @ARGV' python3 scripts/echo-client.py "$port" "$4" 2>&1)"; done
+  wait $server
+  if ! grep -q "served connections=$3 " "$WORK/net.out" || printf '%s' "$client" | grep -qv "echo ok"; then
+    fails=$((fails + 1))
+    echo "FAIL net workers=$1 $2:"; tail -5 "$WORK/net.out"; printf '%s\n' "$client" | tail -5
+  fi
+  rm "$WORK/net.out"
+}
+net 1 $NET 200 200 1
+net 16 $NET 200 200 1
+net 1 $NET_P1 3 1 3
+
 # stdin is read off the workers, so one worker still serves it.
 runs=$((runs + 1))
 out=$(printf 'hello\n' | perl -e 'alarm 60; exec @ARGV' "$BIN" --workers 1 $FS cat 2>&1)

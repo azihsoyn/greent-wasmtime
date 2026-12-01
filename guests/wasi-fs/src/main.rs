@@ -28,7 +28,8 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("cat") {
         // Blocks in fd_read on stdin while the main thread waits in join.
         let copy = || std::io::copy(&mut std::io::stdin(), &mut std::io::stdout()).unwrap();
-        let copied = if cfg!(target_feature = "atomics") { thread::spawn(copy).join().unwrap() } else { copy() };
+        // A wasm32-wasip1 build cannot spawn threads; copy on the main thread there.
+        let copied = thread::Builder::new().spawn(copy).map_or_else(|_| copy(), |h| h.join().unwrap());
         eprintln!("copied={copied}");
         return;
     }

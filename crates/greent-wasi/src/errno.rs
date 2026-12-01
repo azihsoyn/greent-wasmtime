@@ -27,6 +27,7 @@ pub const NOENT: Errno = 44;
 pub const NOMEM: Errno = 48;
 pub const NOSPC: Errno = 51;
 pub const NOSYS: Errno = 52;
+pub const NOTCONN: Errno = 53;
 pub const NOTDIR: Errno = 54;
 pub const NOTEMPTY: Errno = 55;
 pub const NOTSOCK: Errno = 57;

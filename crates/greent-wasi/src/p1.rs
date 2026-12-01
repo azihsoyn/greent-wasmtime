@@ -4,6 +4,7 @@
 use std::ffi::OsStr;
 use std::future::Future;
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::pin::Pin;
@@ -20,6 +21,7 @@ use wasmtime::{Caller, Linker};
 
 use crate::errno::*;
 use crate::fd::{self, Desc, Kind};
+use crate::reactor;
 use crate::{WasiCtx, WasiView};
 
 const WASI: &str = "wasi_snapshot_preview1";
@@ -203,16 +205,11 @@ pub(crate) fn add_to_linker<T: WasiView>(linker: &mut Linker<T>) -> wasmtime::Re
     wrap!(linker, poll_oneoff(subs: i32, events: i32, nsubs: i32, out: i32));
     wrap!(linker, random_get(buf: i32, len: i32));
     linker.func_wrap(WASI, "proc_raise", |_: Caller<'_, T>, _sig: i32| NOSYS)?;
-    linker.func_wrap(WASI, "sock_accept", |c: Caller<'_, T>, fd: i32, _flags: i32, _out: i32| not_sock(&c, fd))?;
-    linker.func_wrap(WASI, "sock_recv", |c: Caller<'_, T>, fd: i32, _: i32, _: i32, _: i32, _: i32, _: i32| not_sock(&c, fd))?;
-    linker.func_wrap(WASI, "sock_send", |c: Caller<'_, T>, fd: i32, _: i32, _: i32, _: i32, _: i32| not_sock(&c, fd))?;
-    linker.func_wrap(WASI, "sock_shutdown", |c: Caller<'_, T>, fd: i32, _how: i32| not_sock(&c, fd))?;
+    wrap!(linker, sock_accept(fd: i32, flags: i32, out: i32));
+    wrap!(linker, sock_recv(fd: i32, iovs: i32, iovs_len: i32, flags: i32, out_len: i32, out_flags: i32));
+    wrap!(linker, sock_send(fd: i32, iovs: i32, iovs_len: i32, flags: i32, out_len: i32));
+    wrap!(linker, sock_shutdown(fd: i32, how: i32));
     Ok(())
-}
-
-/// No descriptor is a socket yet.
-fn not_sock<T: WasiView>(c: &Caller<'_, T>, fd: i32) -> Errno {
-    if ctx(c).fds.get(fd).is_ok() { NOTSOCK } else { BADF }
 }
 
 fn ctx<T: WasiView>(c: &Caller<'_, T>) -> &'static WasiCtx {
@@ -337,6 +334,7 @@ fn filetype(ft: FileType) -> u8 {
 fn desc_filetype(desc: &Desc) -> R<u8> {
     Ok(match &desc.kind {
         Kind::Stdin | Kind::Stdout | Kind::Stderr => FILETYPE_CHARACTER_DEVICE,
+        Kind::TcpListener(_) | Kind::TcpStream(_) => FILETYPE_SOCKET_STREAM,
         Kind::File(f) => filetype(f.metadata()?.file_type()),
         Kind::Dir(_) => FILETYPE_DIRECTORY,
     })
@@ -369,6 +367,15 @@ fn fd_fdstat_set_flags<T: WasiView>(c: &mut Caller<'_, T>, fd: i32, flags: i32) 
     let sync = FDFLAGS_DSYNC | FDFLAGS_RSYNC | FDFLAGS_SYNC;
     if flags & sync != desc.fdflags() & sync {
         return Err(NOTSUP.into());
+    }
+    if matches!(desc.kind, Kind::TcpListener(_) | Kind::TcpStream(_)) {
+        // Host sockets stay non-blocking; the flag only decides whether a call
+        // that would block returns EAGAIN or parks the green thread.
+        if flags & FDFLAGS_APPEND != 0 {
+            return Err(NOTSUP.into());
+        }
+        desc.fdflags.store(flags, Ordering::Relaxed);
+        return Ok(());
     }
     let f = file(&desc)?;
     let mut oflags = rustix::fs::fcntl_getfl(f)?;
@@ -480,7 +487,7 @@ fn fd_filestat_get<T: WasiView>(c: &mut Caller<'_, T>, fd: i32, out: i32) -> R {
         Kind::Dir(d) => d.dir.dir_metadata()?,
         _ => {
             let mut buf = [0u8; FILESTAT_SIZE];
-            buf[16] = FILETYPE_CHARACTER_DEVICE;
+            buf[16] = desc_filetype(&desc)?;
             ctx.memory.write(out as u32, &buf)?;
             return Ok(());
         }
@@ -586,8 +593,9 @@ fn fd_read<T: WasiView>(c: &mut Caller<'_, T>, fd: i32, iovs: i32, iovs_len: i32
             buf = back;
             n?
         }
+        Kind::TcpStream(s) => sock_io(c, &desc, s.0.as_raw_fd(), false, || (&s.0).read(&mut buf))?,
         Kind::Dir(_) => return Err(ISDIR.into()),
-        Kind::Stdout | Kind::Stderr => return Err(BADF.into()),
+        Kind::Stdout | Kind::Stderr | Kind::TcpListener(_) => return Err(BADF.into()),
     };
     scatter(ctx, &iovs, &buf[..n])?;
     ctx.memory.write_u32(out as u32, n as u32)?;
@@ -622,8 +630,9 @@ fn fd_write<T: WasiView>(c: &mut Caller<'_, T>, fd: i32, iovs: i32, iovs_len: i3
             io::stderr().lock().write_all(&data)?;
             data.len()
         }
+        Kind::TcpStream(s) => sock_io(c, &desc, s.0.as_raw_fd(), true, || (&s.0).write(&data))?,
         Kind::Dir(_) => return Err(ISDIR.into()),
-        Kind::Stdin => return Err(BADF.into()),
+        Kind::Stdin | Kind::TcpListener(_) => return Err(BADF.into()),
     };
     ctx.memory.write_u32(out as u32, n as u32)?;
     Ok(())
@@ -931,11 +940,134 @@ fn new_dir(dir: cap_std::fs::Dir) -> Kind {
     Kind::Dir(fd::Dir { dir, preopen: None, listing: Default::default() })
 }
 
+// ---- sockets ----
+
+const RIGHTS_SOCK_SHUTDOWN: u64 = 1 << 28;
+const RIGHTS_SOCK_ACCEPT: u64 = 1 << 29;
+pub(crate) const LISTENER_RIGHTS: u64 = RIGHTS_SOCK_ACCEPT | RIGHTS_POLL_FD_READWRITE | RIGHTS_FD_FDSTAT_SET_FLAGS;
+const STREAM_RIGHTS: u64 =
+    RIGHTS_FD_READ | RIGHTS_FD_WRITE | RIGHTS_POLL_FD_READWRITE | RIGHTS_SOCK_SHUTDOWN | RIGHTS_FD_FDSTAT_SET_FLAGS;
+const RIFLAGS_RECV_PEEK: u16 = 1 << 0;
+const RIFLAGS_RECV_WAITALL: u16 = 1 << 1;
+const SDFLAGS_RD: u8 = 1 << 0;
+const SDFLAGS_WR: u8 = 1 << 1;
+
+/// Runs `op` until it no longer returns `WouldBlock`, parking the green
+/// thread on the reactor in between, unless the guest asked for non-blocking.
+fn sock_io<T: WasiView, V>(
+    c: &mut Caller<'_, T>,
+    desc: &Desc,
+    fd: RawFd,
+    write: bool,
+    mut op: impl FnMut() -> io::Result<V>,
+) -> R<V> {
+    loop {
+        match op() {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if desc.fdflags() & FDFLAGS_NONBLOCK != 0 {
+                    return Err(AGAIN.into());
+                }
+                T::block_on(c, reactor::ready(fd, write))?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            r => return Ok(r?),
+        }
+    }
+}
+
+fn stream(desc: &Desc) -> Result<&std::net::TcpStream, Errno> {
+    match &desc.kind {
+        Kind::TcpStream(s) => Ok(&s.0),
+        Kind::TcpListener(_) => Err(NOTCONN),
+        _ => Err(NOTSOCK),
+    }
+}
+
+fn sock_accept<T: WasiView>(c: &mut Caller<'_, T>, fd: i32, flags: i32, out: i32) -> R {
+    let ctx = ctx(c);
+    let desc = ctx.fds.get(fd)?;
+    let Kind::TcpListener(l) = &desc.kind else { return Err(NOTSOCK.into()) };
+    need(&desc, RIGHTS_SOCK_ACCEPT)?;
+    let (conn, _) = sock_io(c, &desc, l.0.as_raw_fd(), false, || l.0.accept())?;
+    conn.set_nonblocking(true)?;
+    let fdflags = flags as u16 & FDFLAGS_NONBLOCK;
+    let new = ctx.fds.insert(Desc::new(Kind::TcpStream(fd::Socket(conn)), fdflags, STREAM_RIGHTS, 0))?;
+    ctx.memory.write_u32(out as u32, new)?;
+    Ok(())
+}
+
+fn sock_recv<T: WasiView>(c: &mut Caller<'_, T>, fd: i32, iovs: i32, iovs_len: i32, flags: i32, out_len: i32, out_flags: i32) -> R {
+    let ctx = ctx(c);
+    let desc = ctx.fds.get(fd)?;
+    let s = stream(&desc)?;
+    need(&desc, RIGHTS_FD_READ)?;
+    let iovs = iovecs(ctx, iovs, iovs_len)?;
+    let mut buf = vec![0u8; total_len(&iovs)];
+    let flags = flags as u16;
+    let n = if flags & RIFLAGS_RECV_PEEK != 0 {
+        sock_io(c, &desc, s.as_raw_fd(), false, || s.peek(&mut buf))?
+    } else if flags & RIFLAGS_RECV_WAITALL != 0 {
+        let mut n = 0;
+        while n < buf.len() {
+            let got = sock_io(c, &desc, s.as_raw_fd(), false, || (&*s).read(&mut buf[n..]))?;
+            if got == 0 {
+                break;
+            }
+            n += got;
+        }
+        n
+    } else {
+        sock_io(c, &desc, s.as_raw_fd(), false, || (&*s).read(&mut buf))?
+    };
+    scatter(ctx, &iovs, &buf[..n])?;
+    ctx.memory.write_u32(out_len as u32, n as u32)?;
+    // roflags: RECV_DATA_TRUNCATED only applies to datagrams.
+    ctx.memory.write(out_flags as u32, &0u16.to_le_bytes())?;
+    Ok(())
+}
+
+fn sock_send<T: WasiView>(c: &mut Caller<'_, T>, fd: i32, iovs: i32, iovs_len: i32, _flags: i32, out_len: i32) -> R {
+    let ctx = ctx(c);
+    let desc = ctx.fds.get(fd)?;
+    let s = stream(&desc)?;
+    need(&desc, RIGHTS_FD_WRITE)?;
+    let data = gather(ctx, &iovecs(ctx, iovs, iovs_len)?)?;
+    let n = sock_io(c, &desc, s.as_raw_fd(), true, || (&*s).write(&data))?;
+    ctx.memory.write_u32(out_len as u32, n as u32)?;
+    Ok(())
+}
+
+fn sock_shutdown<T: WasiView>(c: &mut Caller<'_, T>, fd: i32, how: i32) -> R {
+    let desc = ctx(c).fds.get(fd)?;
+    let s = stream(&desc)?;
+    need(&desc, RIGHTS_SOCK_SHUTDOWN)?;
+    let how = match how as u8 {
+        SDFLAGS_RD => std::net::Shutdown::Read,
+        SDFLAGS_WR => std::net::Shutdown::Write,
+        h if h == SDFLAGS_RD | SDFLAGS_WR => std::net::Shutdown::Both,
+        _ => return Err(INVAL.into()),
+    };
+    s.shutdown(how)?;
+    Ok(())
+}
+
 // ---- poll_oneoff ----
+
+const FDREADWRITE_HANGUP: u16 = 1 << 0;
+/// While stdin is waited on together with sockets, its helper thread gives up
+/// after this long so that threads do not pile up behind a quiet stdin.
+const STDIN_POLL_CAP_MS: i32 = 1000;
 
 enum Sub {
     Clock { deadline: Instant },
     Fd { desc: Result<Arc<Desc>, Errno>, eventtype: u8 },
+}
+
+/// A subscription that can actually wait: stdin or a socket.
+struct Pollable {
+    userdata: u64,
+    fd: RawFd,
+    eventtype: u8,
 }
 
 fn poll_oneoff<T: WasiView>(c: &mut Caller<'_, T>, subs: i32, events: i32, nsubs: i32, out: i32) -> R {
@@ -977,41 +1109,60 @@ fn poll_oneoff<T: WasiView>(c: &mut Caller<'_, T>, subs: i32, events: i32, nsubs
         parsed.push((userdata, sub));
     }
 
-    // Files, directories and stdout/stderr are always ready; only stdin can wait.
-    let mut ready = Vec::new();
-    let mut stdin_waiters = Vec::new();
+    // Files, directories and stdout/stderr are always ready; stdin and sockets can wait.
+    let mut immediate = Vec::new();
+    let mut pollables = Vec::new();
     for (userdata, sub) in &parsed {
-        if let Sub::Fd { desc, eventtype } = sub {
-            match desc {
-                Err(e) => ready.push(event(*userdata, *e, *eventtype, 0)),
-                Ok(d) if matches!(d.kind, Kind::Stdin) && *eventtype == EVENTTYPE_FD_READ => stdin_waiters.push(*userdata),
-                Ok(d) => ready.push(event(*userdata, SUCCESS, *eventtype, readable_bytes(d))),
-            }
+        let Sub::Fd { desc, eventtype } = sub else { continue };
+        let (userdata, eventtype) = (*userdata, *eventtype);
+        match desc {
+            Err(e) => immediate.push(event(userdata, *e, eventtype, 0, 0)),
+            Ok(d) => match &d.kind {
+                Kind::Stdin if eventtype == EVENTTYPE_FD_READ => {
+                    pollables.push(Pollable { userdata, fd: libc::STDIN_FILENO, eventtype })
+                }
+                Kind::TcpListener(s) => pollables.push(Pollable { userdata, fd: s.0.as_raw_fd(), eventtype }),
+                Kind::TcpStream(s) => pollables.push(Pollable { userdata, fd: s.0.as_raw_fd(), eventtype }),
+                _ => immediate.push(event(userdata, SUCCESS, eventtype, readable_bytes(d), 0)),
+            },
         }
     }
     let deadline = parsed.iter().filter_map(|(_, s)| if let Sub::Clock { deadline } = s { Some(*deadline) } else { None }).min();
 
-    if ready.is_empty() {
-        let stdin_ready = if stdin_waiters.is_empty() {
-            if let Some(d) = deadline {
-                let sleep = c.data().sleep_until(d);
-                T::block_on(c, sleep)?;
-            }
-            false
-        } else {
-            let timeout_ms = deadline.map(|d| d.saturating_duration_since(Instant::now()).as_millis().min(i32::MAX as u128) as i32);
-            T::block_on(c, offload(move || wait_stdin(timeout_ms.unwrap_or(-1))))?
-        };
-        if stdin_ready {
-            ready.extend(stdin_waiters.iter().map(|&u| event(u, SUCCESS, EVENTTYPE_FD_READ, 0)));
-        }
+    let ready = loop {
+        let mut ready = immediate.clone();
+        ready.extend(poll_now(&pollables));
         let now = Instant::now();
         for (userdata, sub) in &parsed {
             if matches!(sub, Sub::Clock { deadline } if *deadline <= now) {
-                ready.push(event(*userdata, SUCCESS, EVENTTYPE_CLOCK, 0));
+                ready.push(event(*userdata, SUCCESS, EVENTTYPE_CLOCK, 0, 0));
             }
         }
-    }
+        if !ready.is_empty() {
+            break ready;
+        }
+        let mut waits: Vec<crate::BoxFuture> = Vec::new();
+        if let Some(d) = deadline {
+            waits.push(c.data().sleep_until(d));
+        }
+        let sockets = pollables.iter().filter(|p| p.fd != libc::STDIN_FILENO).count();
+        for p in &pollables {
+            if p.fd == libc::STDIN_FILENO {
+                let until_deadline = deadline.map(|d| d.saturating_duration_since(now).as_millis().min(i32::MAX as u128) as i32);
+                let timeout = match (until_deadline, sockets > 0) {
+                    (Some(t), true) => t.min(STDIN_POLL_CAP_MS),
+                    (None, true) => STDIN_POLL_CAP_MS,
+                    (t, false) => t.unwrap_or(-1),
+                };
+                waits.push(Box::pin(async move {
+                    offload(move || wait_stdin(timeout)).await;
+                }));
+            } else {
+                waits.push(Box::pin(reactor::ready(p.fd, p.eventtype == EVENTTYPE_FD_WRITE)));
+            }
+        }
+        T::block_on(c, AnyOf(waits))?;
+    };
     for (i, e) in ready.iter().enumerate() {
         ctx.memory.write(events as u32 + (i * EVENT_SIZE) as u32, e)?;
     }
@@ -1019,12 +1170,51 @@ fn poll_oneoff<T: WasiView>(c: &mut Caller<'_, T>, subs: i32, events: i32, nsubs
     Ok(())
 }
 
-fn event(userdata: u64, error: Errno, eventtype: u8, nbytes: u64) -> [u8; EVENT_SIZE] {
+/// Events for the pollables that are ready right now (`poll` with no timeout).
+fn poll_now(pollables: &[Pollable]) -> Vec<[u8; EVENT_SIZE]> {
+    if pollables.is_empty() {
+        return Vec::new();
+    }
+    let mut pfds: Vec<libc::pollfd> = pollables
+        .iter()
+        .map(|p| libc::pollfd {
+            fd: p.fd,
+            events: if p.eventtype == EVENTTYPE_FD_WRITE { libc::POLLOUT } else { libc::POLLIN },
+            revents: 0,
+        })
+        .collect();
+    // SAFETY: `pfds` is a valid array of `pfds.len()` pollfds.
+    if unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 0) } <= 0 {
+        return Vec::new();
+    }
+    pollables
+        .iter()
+        .zip(&pfds)
+        .filter(|(_, pfd)| pfd.revents != 0)
+        .map(|(p, pfd)| {
+            let hangup = if pfd.revents & libc::POLLHUP != 0 { FDREADWRITE_HANGUP } else { 0 };
+            event(p.userdata, SUCCESS, p.eventtype, 0, hangup)
+        })
+        .collect()
+}
+
+/// Completes when any of the futures completes.
+struct AnyOf(Vec<crate::BoxFuture>);
+
+impl Future for AnyOf {
+    type Output = ();
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.0.iter_mut().any(|f| f.as_mut().poll(cx).is_ready()) { Poll::Ready(()) } else { Poll::Pending }
+    }
+}
+
+fn event(userdata: u64, error: Errno, eventtype: u8, nbytes: u64, flags: u16) -> [u8; EVENT_SIZE] {
     let mut e = [0u8; EVENT_SIZE];
     e[0..8].copy_from_slice(&userdata.to_le_bytes());
     e[8..10].copy_from_slice(&(error as u16).to_le_bytes());
     e[10] = eventtype;
     e[16..24].copy_from_slice(&nbytes.to_le_bytes());
+    e[24..26].copy_from_slice(&flags.to_le_bytes());
     e
 }
 

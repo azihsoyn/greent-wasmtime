@@ -9,12 +9,16 @@
 //!   directory calls run on the calling worker: they are bounded and usually
 //!   served from the page cache.
 //! - Paths resolve with cap-std, so a guest cannot leave its preopened directories.
-//! - Sockets are not implemented (`sock_*` return `NOTSUP`).
+//! - Sockets: listening TCP sockets handed in by the embedder
+//!   ([`WasiCtxBuilder::preopen_tcp_listener`]) and the connections accepted
+//!   from them. Host sockets are non-blocking; a call that would block parks the
+//!   green thread until a reactor thread (epoll / kqueue) reports readiness.
 
 mod errno;
 mod fd;
 mod memory;
 mod p1;
+mod reactor;
 
 use std::future::Future;
 use std::io;
@@ -45,6 +49,7 @@ pub struct WasiCtxBuilder {
     args: Vec<String>,
     env: Vec<(String, String)>,
     preopens: Vec<(PathBuf, String)>,
+    listeners: Vec<std::net::TcpListener>,
 }
 
 impl WasiCtxBuilder {
@@ -69,6 +74,12 @@ impl WasiCtxBuilder {
         self
     }
 
+    /// Gives the guest a listening socket. Sockets take the fds after the preopened directories.
+    pub fn preopen_tcp_listener(&mut self, listener: std::net::TcpListener) -> &mut Self {
+        self.listeners.push(listener);
+        self
+    }
+
     pub fn build(&self, memory: GuestMemory) -> io::Result<WasiCtx> {
         let fds = FdTable::default();
         let stdio = p1::RIGHTS_FD_READ | p1::RIGHTS_FD_WRITE | p1::RIGHTS_POLL_FD_READWRITE;
@@ -80,6 +91,12 @@ impl WasiCtxBuilder {
                 .map_err(|e| io::Error::new(e.kind(), format!("preopen {}: {e}", host.display())))?;
             let kind = Kind::Dir(fd::Dir { dir, preopen: Some(guest.clone().into_bytes()), listing: Default::default() });
             fds.insert(Desc::new(kind, 0, p1::DIR_RIGHTS, p1::DIR_RIGHTS | p1::FILE_RIGHTS))
+                .map_err(|_| io::Error::other("fd table full"))?;
+        }
+        for l in &self.listeners {
+            let l = l.try_clone()?;
+            l.set_nonblocking(true)?;
+            fds.insert(Desc::new(Kind::TcpListener(fd::Socket(l)), 0, p1::LISTENER_RIGHTS, 0))
                 .map_err(|_| io::Error::other("fd table full"))?;
         }
         Ok(WasiCtx {
