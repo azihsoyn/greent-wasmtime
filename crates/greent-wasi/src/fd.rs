@@ -6,6 +6,8 @@ use std::collections::BinaryHeap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 
+use std::os::fd::AsRawFd;
+
 use parking_lot::{Mutex, RwLock};
 
 use crate::errno::{BADF, Errno, MFILE};
@@ -19,6 +21,18 @@ pub enum Kind {
     Stderr,
     File(cap_std::fs::File),
     Dir(Dir),
+    TcpListener(Socket<std::net::TcpListener>),
+    TcpStream(Socket<std::net::TcpStream>),
+}
+
+/// A host socket in non-blocking mode: a call that would block waits for
+/// readiness in the reactor instead of blocking the worker.
+pub struct Socket<S: AsRawFd>(pub S);
+
+impl<S: AsRawFd> Drop for Socket<S> {
+    fn drop(&mut self) {
+        crate::reactor::forget(self.0.as_raw_fd());
+    }
 }
 
 pub struct Dir {

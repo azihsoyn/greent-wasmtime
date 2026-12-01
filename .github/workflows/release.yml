@@ -37,7 +37,7 @@ jobs:
 
       - name: Install Rust
         run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target wasm32-wasip1-threads
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target wasm32-wasip1-threads --target wasm32-wasip1
           rustup default "$RUST_TOOLCHAIN"
 
       - name: Vendor patched wasmtime
@@ -47,19 +47,29 @@ jobs:
         run: cargo build --release --locked
 
       # The same correctness battery as CI, on the binary that gets published.
-      - name: Check
+      - name: Build guests
         run: |
-          for g in threads-basic stress wasi-fs; do
+          for g in threads-basic stress wasi-fs mandelbrot net-echo; do
             (cd "guests/$g" && cargo build --release --locked --target wasm32-wasip1-threads)
           done
-          scripts/check.sh 1
+          for g in wasi-fs mandelbrot net-echo; do
+            (cd "guests/$g" && cargo build --release --locked --target wasm32-wasip1)
+          done
+
+      - name: Check
+        run: scripts/check.sh 1
 
       - name: Package
         env:
           NAME: greent-${{ matrix.target }}
         run: |
-          mkdir -p "dist/$NAME"
+          mkdir -p "dist/$NAME/examples"
           cp target/release/greent LICENSE README.md "dist/$NAME/"
+          T=wasm32-wasip1-threads/release
+          cp guests/EXAMPLES.md "dist/$NAME/examples/README.md"
+          cp "guests/stress/target/$T/stress.wasm" "guests/mandelbrot/target/$T/mandelbrot.wasm" \
+            "guests/wasi-fs/target/$T/wasi_fs.wasm" "guests/net-echo/target/$T/net_echo.wasm" "dist/$NAME/examples/"
+          cp guests/mandelbrot/target/wasm32-wasip1/release/mandelbrot.wasm "dist/$NAME/examples/mandelbrot-nothreads.wasm"
           tar -C dist -czf "dist/$NAME.tar.gz" "$NAME"
           (cd dist && shasum -a 256 "$NAME.tar.gz" > "$NAME.tar.gz.sha256")
 

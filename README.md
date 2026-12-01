@@ -4,9 +4,9 @@
 
 **greent** runs WebAssembly threads as green threads (and, yes, it reads a bit like green tea) on top of [Wasmtime](https://github.com/bytecodealliance/wasmtime).
 
-It takes an unmodified `wasm32-wasip1-threads` program (Rust `std::thread`, C pthreads) and schedules its threads M:N: many Wasm threads on a few OS threads. Each Wasm thread runs on a Wasmtime async fiber. `memory.atomic.wait` parks only the fiber, not the OS thread, and epoch interruption preempts threads that never block.
+It runs unmodified WASI preview 1 programs. For `wasm32-wasip1-threads` programs (Rust `std::thread`, C pthreads), it schedules the threads M:N: many Wasm threads on a few OS threads. Each Wasm thread runs on a Wasmtime async fiber. `memory.atomic.wait` parks only the fiber, not the OS thread, and epoch interruption preempts threads that never block.
 
-> **Status: research project.** This is not an official Bytecode Alliance or Wasmtime project and is not affiliated with them. It depends on a patched Wasmtime (a pinned commit of `main`), implements WASI preview 1 without sockets, and the direct fiber-to-fiber switch is implemented for aarch64 only (other targets fall back to switching through the scheduler). The research notes are in [`docs/en/`](docs/en/README.md) (English) and `docs/` (Japanese, the originals).
+> **Status: research project.** This is not an official Bytecode Alliance or Wasmtime project and is not affiliated with them. It depends on a patched Wasmtime (a pinned commit of `main`), implements WASI preview 1 (TCP only through listening sockets handed in with `--tcplisten`, as preview 1 has no `connect`), and the direct fiber-to-fiber switch is implemented for aarch64 only (other targets fall back to switching through the scheduler). The research notes are in [`docs/en/`](docs/en/README.md) (English) and `docs/` (Japanese, the originals).
 
 ## Results
 
@@ -38,7 +38,7 @@ Compute runs at native speed with preemption enabled (on Wasmtime 51 this needed
 - **Executor**: a work-stealing scheduler modeled on Go's (runnext slot, FIFO local queues, a global injector, spinning-worker rules) (`src/executor.rs`).
 - **Fiber handoff**: when a thread blocks and another is ready on the same worker, greent switches directly from one fiber to the next instead of going back through the scheduler (`patches/*handoff*`).
 - **Instance and stack reuse** for wasi-threads instances (`src/runtime.rs`, `src/stack_cache.rs`).
-- **WASI** (`crates/greent-wasi`): every thread has its own Store, but all of them share one WASI context, so there is one descriptor table for the whole program, as with POSIX threads. Paths are resolved with [cap-std](https://github.com/bytecodealliance/cap-std), so a guest cannot leave its preopened directories. Calls that can block indefinitely (reading stdin, `poll_oneoff`, including `sleep`) park only the calling green thread; file and directory calls run on the calling worker. Sockets (`sock_*`) are not implemented.
+- **WASI** (`crates/greent-wasi`): every thread has its own Store, but all of them share one WASI context, so there is one descriptor table for the whole program, as with POSIX threads. Paths are resolved with [cap-std](https://github.com/bytecodealliance/cap-std), so a guest cannot leave its preopened directories. greent passes all 72 WASI preview 1 tests of the official [wasi-testsuite](https://github.com/WebAssembly/wasi-testsuite) (`scripts/wasi-testsuite.sh`, run in CI). Calls that can block indefinitely (reading stdin, `poll_oneoff`, including `sleep`) park only the calling green thread; file and directory calls run on the calling worker. Sockets handed in with `--tcplisten` (and the connections accepted from them) are non-blocking on the host: a call that would block parks the green thread until a reactor thread (epoll / kqueue) reports readiness, so one worker can hold 1,000 connections in a blocking read at once (`guests/net-echo`).
 
 ## Patches to Wasmtime
 
@@ -57,16 +57,20 @@ Prebuilt binaries for Linux x86_64 and aarch64 (glibc 2.35 or later) and macOS a
 # pick one: x86_64-linux, aarch64-linux, aarch64-macos
 curl -LO https://github.com/azihsoyn/greent-wasmtime/releases/latest/download/greent-x86_64-linux.tar.gz
 tar -xzf greent-x86_64-linux.tar.gz
-./greent-x86_64-linux/greent --workers 4 your-program.wasm
+cd greent-x86_64-linux
+./greent examples/stress.wasm spawn 10000     # 10,000 threads
+./greent --help
 ```
+
+Each archive has prebuilt example programs in `examples/` (thread stress tests, a Mandelbrot renderer, WASI file system checks); `examples/README.md` explains them.
 
 The macOS binary is not signed. If macOS refuses to run it after a browser download, remove the quarantine attribute with `xattr -d com.apple.quarantine greent`.
 
-Guests are ordinary `wasm32-wasip1-threads` programs, for example `cargo build --target wasm32-wasip1-threads` for Rust or wasi-sdk's `--target=wasm32-wasip1-threads -pthread` for C (C needs `-Wl,--import-memory,--export-memory,--max-memory=<bytes>`).
+Guests are ordinary `wasm32-wasip1` or `wasm32-wasip1-threads` programs. greent turns the memory of a program without threads into a shared memory when it loads it, so both kinds run the same way. To build your own: `cargo build --target wasm32-wasip1-threads` for Rust or wasi-sdk's `--target=wasm32-wasip1-threads -pthread` for C (C needs `-Wl,--import-memory,--export-memory,--max-memory=<bytes>`).
 
 ## Build from source
 
-Requires Rust 1.98+ (the MSRV of Wasmtime `main`) with the `wasm32-wasip1-threads` target.
+Requires Rust 1.98+ (the MSRV of Wasmtime `main`) with the `wasm32-wasip1-threads` and `wasm32-wasip1` targets.
 
 ```sh
 scripts/vendor-wasmtime.sh            # fetch wasmtime at the pinned commit and patch it into vendor/
@@ -75,11 +79,12 @@ cargo build --release
 ./target/release/greent --workers 4 guests/threads-basic/target/wasm32-wasip1-threads/release/threads_basic.wasm
 ```
 
-`greent [--workers N] [--tick-us N] [--stats] [--dir HOST[::GUEST]]... [--env KEY=VALUE]... <guest.wasm|guest.wat> [guest args...]`. `--dir` and `--env` take the same syntax as the Wasmtime CLI. Environment variables named `GREENT_*` (see `src/main.rs`) toggle individual mechanisms for experiments.
+`greent [OPTIONS] <guest.wasm|guest.wat> [guest args...]`; `greent --help` lists the options. `--dir` and `--env` take the same syntax as the Wasmtime CLI. Environment variables named `GREENT_*` (see `src/main.rs`) toggle individual mechanisms for experiments.
 
 | script | purpose |
 | --- | --- |
-| `scripts/check.sh` | correctness battery across worker counts (needs `guests/stress`, `guests/threads-basic` and `guests/wasi-fs` built for `wasm32-wasip1-threads`; CI runs it on Linux x86_64, Linux aarch64 and macOS aarch64) |
+| `scripts/check.sh` | correctness battery across worker counts (needs `guests/stress`, `guests/threads-basic` and `guests/wasi-fs` built for `wasm32-wasip1-threads`, and `guests/wasi-fs` also for `wasm32-wasip1`; CI runs it on Linux x86_64, Linux aarch64 and macOS aarch64) |
+| `scripts/wasi-testsuite.sh` | runs the WASI preview 1 tests of wasi-testsuite (pinned commit) against greent; needs `python3` |
 | `scripts/demo-mandelbrot.sh` | renders Mandelbrot natively and on greent, and checks that the images are byte-identical |
 | `guests/cbench/build.sh`, `scripts/compare-coop.py` | the runtime comparison above (needs wasi-sdk 34+) |
 

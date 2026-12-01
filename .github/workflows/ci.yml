@@ -27,7 +27,7 @@ jobs:
 
       - name: Install Rust
         run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target wasm32-wasip1-threads
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target wasm32-wasip1-threads --target wasm32-wasip1
           rustup default "$RUST_TOOLCHAIN"
 
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -46,12 +46,18 @@ jobs:
 
       - name: Build guests
         run: |
-          for g in threads-basic stress wasi-fs; do
+          for g in threads-basic stress wasi-fs net-echo; do
             (cd "guests/$g" && cargo build --release --locked --target wasm32-wasip1-threads)
+          done
+          for g in wasi-fs net-echo; do
+            (cd "guests/$g" && cargo build --release --locked --target wasm32-wasip1)
           done
 
       - name: Correctness battery
         run: scripts/check.sh 2
+
+      - name: WASI test suite (preview 1)
+        run: scripts/wasi-testsuite.sh
 
       - name: Correctness battery without fiber handoff
         if: runner.arch == 'ARM64'

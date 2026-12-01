@@ -2,6 +2,8 @@
 //!   greent --dir <host dir>::/work wasi_fs.wasm [threads]
 //! Every thread shares one fd table, so files opened on one thread are used on others.
 //! `wasi_fs.wasm cat` copies stdin to stdout from a spawned thread instead.
+//! With 0 threads every check runs on the main thread, so a `wasm32-wasip1`
+//! (no threads) build exercises the same calls.
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -25,8 +27,10 @@ fn symlink(target: &str, link: &str) -> std::io::Result<()> {
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("cat") {
         // Blocks in fd_read on stdin while the main thread waits in join.
-        let copied = thread::spawn(|| std::io::copy(&mut std::io::stdin(), &mut std::io::stdout()).unwrap());
-        eprintln!("copied={}", copied.join().unwrap());
+        let copy = || std::io::copy(&mut std::io::stdin(), &mut std::io::stdout()).unwrap();
+        // A wasm32-wasip1 build cannot spawn threads; copy on the main thread there.
+        let copied = thread::Builder::new().spawn(copy).map_or_else(|_| copy(), |h| h.join().unwrap());
+        eprintln!("copied={copied}");
         return;
     }
     let threads: usize = std::env::args().nth(1).map_or(16, |a| a.parse().unwrap());
@@ -112,6 +116,9 @@ fn main() {
 
     // sleep goes through poll_oneoff and only parks this green thread.
     let t = Instant::now();
+    if threads == 0 {
+        thread::sleep(SLEEP);
+    }
     let sleepers: Vec<_> = (0..threads).map(|_| thread::spawn(|| thread::sleep(SLEEP))).collect();
     sleepers.into_iter().for_each(|h| h.join().unwrap());
     let slept = t.elapsed();

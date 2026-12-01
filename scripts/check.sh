@@ -7,6 +7,8 @@ REPEATS=${1:-3}
 S=guests/stress/target/wasm32-wasip1-threads/release/stress.wasm
 BASIC=guests/threads-basic/target/wasm32-wasip1-threads/release/threads_basic.wasm
 FS=guests/wasi-fs/target/wasm32-wasip1-threads/release/wasi_fs.wasm
+# The same checks built for wasm32-wasip1 (no threads, the module defines its own memory).
+FS_P1=guests/wasi-fs/target/wasm32-wasip1/release/wasi_fs.wasm
 # Preopened as /work for the WASI file system checks; the guest leaves it empty.
 WORK=$(mktemp -d)
 BIN=${GREENT_BIN:-./target/release/greent}
@@ -14,12 +16,13 @@ run() { perl -e 'alarm 60; exec @ARGV' "$BIN" "$@" 2>&1; }
 fails=0; runs=0
 for w in 1 2 4 16; do
   for i in $(seq "$REPEATS"); do
-    for wl in basic wat wasifs "spawn 10000" "spawnloop 1000 20" "pingpong 100 1000" "cpu 64 20000000" "timeouts 50 200"; do
+    for wl in basic wat wasifs wasifs-p1 "spawn 10000" "spawnloop 1000 20" "pingpong 100 1000" "cpu 64 20000000" "timeouts 50 200"; do
       runs=$((runs + 1))
       case $wl in
         basic) out=$(run --workers $w $BASIC); want="threads=100 received=100 counter=100" ;;
         wat) out=$(run --workers $w --stats guests/wat/pingpong.wat); want="notify_calls=200200" ;;
         wasifs) out=$(run --workers $w --env GREENT_TEST=yes --dir "$WORK::/work" $FS 32); want="wasi-fs ok" ;;
+        wasifs-p1) out=$(run --workers $w --env GREENT_TEST=yes --dir "$WORK::/work" $FS_P1 0); want="wasi-fs ok" ;;
         *) set -- $wl; out=$(run --workers $w $S "$@"); want="$1 " ;;
       esac
       if ! printf '%s\n' "$out" | grep -q "$want"; then
@@ -29,6 +32,29 @@ for w in 1 2 4 16; do
     done
   done
 done
+# TCP: every connection is open before any data flows, so the server holds all
+# of them in a blocking read at once (one worker included).
+NET=guests/net-echo/target/wasm32-wasip1-threads/release/net_echo.wasm
+NET_P1=guests/net-echo/target/wasm32-wasip1/release/net_echo.wasm
+free_port() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
+net() {  # workers guest connections client-connections-per-run client-runs
+  runs=$((runs + 1))
+  port=$(free_port)
+  perl -e 'alarm 60; exec @ARGV' "$BIN" --workers "$1" --tcplisten "127.0.0.1:$port" "$2" "$3" > "$WORK/net.out" 2>&1 &
+  server=$!
+  client=""
+  for _ in $(seq "$5"); do client="$client$(perl -e 'alarm 60; exec @ARGV' python3 scripts/echo-client.py "$port" "$4" 2>&1)"; done
+  wait $server
+  if ! grep -q "served connections=$3 " "$WORK/net.out" || printf '%s' "$client" | grep -qv "echo ok"; then
+    fails=$((fails + 1))
+    echo "FAIL net workers=$1 $2:"; tail -5 "$WORK/net.out"; printf '%s\n' "$client" | tail -5
+  fi
+  rm "$WORK/net.out"
+}
+net 1 $NET 200 200 1
+net 16 $NET 200 200 1
+net 1 $NET_P1 3 1 3
+
 # stdin is read off the workers, so one worker still serves it.
 runs=$((runs + 1))
 out=$(printf 'hello\n' | perl -e 'alarm 60; exec @ARGV' "$BIN" --workers 1 $FS cat 2>&1)
