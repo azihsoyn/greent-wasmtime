@@ -308,6 +308,8 @@ fn suspend<R>(
     caller: &mut Caller<'_, Host>,
     poll: impl FnMut(&mut Context<'_>) -> Poll<R> + Send,
 ) -> wasmtime::Result<R> {
+    let in_this_frame = 0u8;
+    crate::executor::note_stack(std::ptr::addr_of!(in_this_frame) as usize);
     if caller.data().shared.tuning.handoff {
         // SAFETY: `pick_handoff` only returns parked green threads that this
         // worker owns until the current poll returns, with a Context that

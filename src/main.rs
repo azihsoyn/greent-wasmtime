@@ -12,6 +12,9 @@ const DEFAULT_TICK: Duration = Duration::from_millis(1);
 const DEFAULT_PARKER_SHARDS: usize = 1024;
 const TOP_ADDRS: usize = 8;
 const DEFAULT_EXECUTOR: &str = "mn";
+/// How often parked green threads are checked for stack compaction; one parked
+/// for two checks has its fiber stack copied out and the pages returned to the OS.
+const DEFAULT_COMPACT_MS: u64 = 100;
 /// tokio's default 61 checks timers/I/O (a kevent syscall plus clock reads) so often
 /// that it cost ~50 ns per park at one worker. A poll here is well under 1 µs, so
 /// 1024 polls still look at timers within tokio's 1 ms timer resolution.
@@ -297,7 +300,9 @@ fn main() -> wasmtime::Result<()> {
     let (code, shared) = match executor.as_str() {
         "tokio" => run_on_tokio(&args, engine, module, tuning, started)?,
         "mn" => {
-            let ex = greent_wasmtime::executor::Executor::new(args.workers);
+            let compact_ms: u64 = env_flag("GREENT_COMPACT_MS", DEFAULT_COMPACT_MS)?;
+            let compact = (compact_ms > 0).then(|| Duration::from_millis(compact_ms));
+            let ex = greent_wasmtime::executor::Executor::new(args.workers, compact);
             let backend = runtime::Backend::Mn(ex.clone());
             let r = ex.block_on(runtime::run(engine, module, &args.wasi, tuning, backend))?;
             if args.stats {

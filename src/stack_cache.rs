@@ -6,6 +6,7 @@
 //! Without `async_stack_zeroing` wasmtime itself reuses dirty stacks within a
 //! store, so handing out a used stack is no weaker than its own behaviour.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -83,6 +84,8 @@ unsafe impl StackCreator for CachedStackCreator {
             }
             None => RawStack::map(usable, page)?,
         };
+        let (p, len) = raw.usable();
+        LIVE.lock().insert(p as usize + len, p as usize);
         Ok(Box::new(CachedStack { raw: Some(raw), cache: self.0.clone() }))
     }
 }
@@ -119,7 +122,93 @@ unsafe impl StackMemory for CachedStack {
 impl Drop for CachedStack {
     fn drop(&mut self) {
         if let Some(raw) = self.raw.take() {
+            let (p, len) = raw.usable();
+            LIVE.lock().remove(&(p as usize + len));
             self.cache.free.lock().push(raw);
         }
+    }
+}
+
+/// Usable range of every stack handed out and not yet dropped, keyed by its top.
+static LIVE: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+/// wasmtime-fiber keeps a suspended fiber's stack pointer in the word 16 bytes
+/// below the top of its stack (`wasmtime_fiber_switch` on aarch64 and x86_64;
+/// other architectures are not compacted).
+const SAVED_SP_OFFSET: usize = 16;
+/// A parked stack deeper than this is left alone: copying it costs more than
+/// the pages it would free.
+const MAX_SAVED_BYTES: usize = 64 * 1024;
+
+/// The live part of a parked fiber's stack, copied out by [`compact`] while its
+/// pages went back to the OS.
+pub struct Saved {
+    sp: usize,
+    bytes: Box<[u8]>,
+}
+
+/// Copies the live part of the parked fiber stack that contains `hint` (an
+/// address inside one of its frames) to the heap and returns all of the
+/// stack's pages to the OS. `None` if `hint` is in no known stack or the
+/// stack does not look parked there.
+///
+/// # Safety
+///
+/// The fiber that owns the stack must stay suspended until [`Saved::restore`]
+/// has run, and `hint` must come from that fiber's current call.
+pub unsafe fn compact(hint: usize) -> Option<Saved> {
+    if !cfg!(any(target_arch = "aarch64", target_arch = "x86_64")) {
+        return None;
+    }
+    let (start, top) = LIVE.lock().range(hint + 1..).next().map(|(&top, &start)| (start, top))?;
+    if hint < start {
+        return None;
+    }
+    // SAFETY: the word lies inside the stack's usable range.
+    let sp = unsafe { ((top - SAVED_SP_OFFSET) as *const usize).read() };
+    if !(start..hint).contains(&sp) || top - sp > MAX_SAVED_BYTES {
+        return None;
+    }
+    // SAFETY: [sp, top) is mapped and, the fiber being suspended, not changing.
+    let bytes: Box<[u8]> = unsafe { std::slice::from_raw_parts(sp as *const u8, top - sp) }.into();
+    release(start, top - start);
+    Some(Saved { sp, bytes })
+}
+
+impl Saved {
+    /// Writes the stack back where it was; the fiber can then be resumed.
+    ///
+    /// # Safety
+    ///
+    /// The stack must not have been dropped since [`compact`].
+    pub unsafe fn restore(self) {
+        // SAFETY: the destination is the same range of the same, still mapped, stack.
+        unsafe { std::ptr::copy_nonoverlapping(self.bytes.as_ptr(), self.sp as *mut u8, self.bytes.len()) };
+    }
+}
+
+/// Drops the contents of `[start, start + len)`; the range stays mapped and
+/// reads as zeros.
+fn release(start: usize, len: usize) {
+    #[cfg(target_os = "linux")]
+    // SAFETY: page-aligned range inside a private anonymous mapping we own.
+    let ok = unsafe { libc::madvise(start as *mut _, len, libc::MADV_DONTNEED) } == 0;
+    // macOS keeps MADV_DONTNEED pages resident; a fresh mapping on top frees them.
+    #[cfg(not(target_os = "linux"))]
+    // SAFETY: replaces part of a private anonymous mapping we own with an identical one.
+    let ok = unsafe {
+        libc::mmap(
+            start as *mut _,
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED,
+            -1,
+            0,
+        )
+    } != libc::MAP_FAILED;
+    if !ok {
+        // A failed MAP_FIXED may leave the range unmapped under a parked fiber.
+        eprintln!("greent: releasing a fiber stack failed: {}", std::io::Error::last_os_error());
+        std::process::abort();
     }
 }
