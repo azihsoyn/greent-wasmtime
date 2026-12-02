@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -18,7 +18,8 @@ use greent_wasi::{BoxFuture, GuestMemory, WasiCtx, WasiCtxBuilder, WasiView};
 
 use crate::executor::Executor;
 use crate::parker::{Parker, WaiterHandle};
-use crate::rewrite::{IMPORT_MODULE, NOTIFY, WAIT32, WAIT64};
+use crate::guest_stack;
+use crate::rewrite::{IMPORT_MODULE, NOTIFY, STACK_POINTER_EXPORT, WAIT32, WAIT64};
 use crate::sched::yield_global;
 
 const WASI: &str = "wasi_snapshot_preview1";
@@ -57,6 +58,9 @@ pub struct Tuning {
     /// Let a blocking green thread switch straight to another one's fiber
     /// (patched wasmtime) instead of returning to the worker in between.
     pub handoff: bool,
+    /// Return the dead part of waiting threads' guest stacks to the OS
+    /// (`guest_stack`); needs the M:N executor with compaction on.
+    pub release_guest_stacks: bool,
 }
 
 /// Upper bound on idle instances kept for reuse (each holds a fiber stack).
@@ -65,7 +69,16 @@ const MAX_IDLE_INSTANCES: usize = 16 * 1024;
 struct ThreadInstance {
     store: Store<Host>,
     start: wasmtime::TypedFunc<(i32, i32), ()>,
+    /// Where the instance's guest `__stack_pointer` is stored.
+    stack_pointer: Option<GlobalPtr>,
 }
+
+/// The address of a guest global's value, kept with the instance that owns it.
+#[derive(Clone, Copy)]
+struct GlobalPtr(*const i32);
+
+// SAFETY: only read by the compactor while the owning thread cannot run.
+unsafe impl Send for GlobalPtr {}
 
 #[derive(Default)]
 pub struct Stats {
@@ -111,6 +124,9 @@ pub struct Shared {
     tuning: Tuning,
     backend: Backend,
     idle_instances: parking_lot::Mutex<Vec<ThreadInstance>>,
+    /// Where `struct pthread` sits in a thread's TLS block, once found; every
+    /// thread has it at the same offset.
+    pthread_offset: AtomicU32,
     pub stats: Stats,
 }
 
@@ -200,7 +216,8 @@ impl Shared {
 }
 
 fn new_store(shared: &'static Shared) -> Store<Host> {
-    let mut store = Store::new(&shared.engine, Host { shared, local: LocalStats::default(), waiter: WaiterHandle::new() });
+    let host = Host { shared, local: LocalStats::default(), waiter: WaiterHandle::new() };
+    let mut store = Store::new(&shared.engine, host);
     store.set_epoch_deadline(1);
     store.epoch_deadline_callback(|mut s| {
         s.data_mut().local.preemptions += 1;
@@ -230,6 +247,12 @@ fn spawn_thread(shared: &'static Shared, start_arg: i32) -> i32 {
             },
         };
         thread.store.set_epoch_deadline(1);
+        if shared.tuning.release_guest_stacks
+            && let Some(sp) = thread.stack_pointer
+            && let Some(r) = find_guest_stack(shared, start_arg as u32)
+        {
+            crate::executor::set_guest_stack(r.lo, r.top, sp.0);
+        }
         if shared.tuning.handoff {
             crate::executor::set_green(Some(thread.store.handoff_target()));
         }
@@ -255,8 +278,22 @@ async fn new_thread_instance(shared: &'static Shared) -> wasmtime::Result<Thread
     let pre = shared.pre.get().expect("InstancePre is set before any guest runs");
     let instance = pre.instantiate_async(&mut store).await?;
     let start = instance.get_typed_func::<(i32, i32), ()>(&mut store, "wasi_thread_start")?;
-    Ok(ThreadInstance { store, start })
+    let stack_pointer = instance
+        .get_global(&mut store, STACK_POINTER_EXPORT)
+        .filter(|g| matches!(g.ty(&store).content(), wasmtime::ValType::I32))
+        .map(|g| GlobalPtr(g.as_ptr(&store).cast()));
+    Ok(ThreadInstance { store, start, stack_pointer })
 }
+
+/// The new thread's guest stack, trying the `struct pthread` offset that
+/// matched for earlier threads first.
+fn find_guest_stack(shared: &Shared, start_arg: u32) -> Option<guest_stack::Range> {
+    let hint = shared.pthread_offset.load(Ordering::Relaxed);
+    let found = guest_stack::find(&shared.memory, start_arg, hint)?;
+    shared.pthread_offset.store(found.1, Ordering::Relaxed);
+    Some(found.0)
+}
+
 
 fn timeout_from_ns(ns: i64) -> Option<Duration> {
     u64::try_from(ns).ok().map(Duration::from_nanos)
@@ -393,6 +430,18 @@ pub async fn run(
         .ok_or_else(|| wasmtime::Error::msg("guest must import env.memory (build for wasm32-wasip1-threads)"))?;
     let memory = SharedMemory::new(&engine, memory_ty)?;
     let guest_memory = GuestMemory(memory.clone());
+    if tuning.release_guest_stacks
+        && let Backend::Mn(ex) = &backend
+    {
+        let (mem, page) = (guest_memory.clone(), crate::stack_cache::page_size());
+        ex.set_guest_release(Box::new(move |lo, sp| match guest_stack::dead_pages(&mem, lo, sp, page) {
+            Some((start, len)) => {
+                crate::stack_cache::release(start, len);
+                len
+            }
+            None => 0,
+        }));
+    }
 
     let shared: &'static Shared = Box::leak(Box::new(Shared {
         engine: engine.clone(),
@@ -406,6 +455,7 @@ pub async fn run(
         tuning,
         backend,
         idle_instances: parking_lot::Mutex::new(Vec::new()),
+        pthread_offset: AtomicU32::new(0),
         stats: Stats::default(),
     }));
 

@@ -266,6 +266,8 @@ fn main() -> wasmtime::Result<()> {
         trace_addrs: env_flag("GREENT_TRACE_ADDRS", false)?,
         reuse_instances: env_flag("GREENT_REUSE_INSTANCES", true)?,
         handoff: handoff_flag()?,
+        // Takes effect only with the M:N executor and compaction (set below).
+        release_guest_stacks: env_flag("GREENT_GUEST_STACK_RELEASE", true)?,
     };
     let source = std::fs::read(&args.path).map_err(|e| wasmtime::Error::msg(format!("cannot read {}: {e}", args.path)))?;
     let (wasm, replaced) = rewrite::rewrite(&wat::parse_bytes(&source)?)?;
@@ -305,10 +307,11 @@ fn main() -> wasmtime::Result<()> {
     let executor = std::env::var("GREENT_EXECUTOR").unwrap_or_else(|_| DEFAULT_EXECUTOR.into());
     let started = Instant::now();
     let (code, shared) = match executor.as_str() {
-        "tokio" => run_on_tokio(&args, engine, module, tuning, started)?,
+        "tokio" => run_on_tokio(&args, engine, module, runtime::Tuning { release_guest_stacks: false, ..tuning }, started)?,
         "mn" => {
             let compact_ms: u64 = env_flag("GREENT_COMPACT_MS", DEFAULT_COMPACT_MS)?;
             let compact = (compact_ms > 0).then(|| Duration::from_millis(compact_ms));
+            let tuning = runtime::Tuning { release_guest_stacks: tuning.release_guest_stacks && compact.is_some(), ..tuning };
             let ex = greent_wasmtime::executor::Executor::new(args.workers, compact);
             let backend = runtime::Backend::Mn(ex.clone());
             let r = ex.block_on(runtime::run(engine, module, &args.wasi, tuning, backend))?;

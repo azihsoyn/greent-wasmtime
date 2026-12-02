@@ -28,7 +28,7 @@ use std::pin::Pin;
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use std::task::{Context, Poll, Wake, Waker};
 
@@ -84,6 +84,10 @@ struct Task {
     stack_hint: AtomicUsize,
     /// Compactor pass during which the task last went IDLE.
     idle_pass: AtomicU32,
+    /// The green thread's guest stack, low end << 32 | top (`set_guest_stack`).
+    guest_stack: AtomicU64,
+    /// Where the green thread's guest `__stack_pointer` is stored; 0 if unknown.
+    guest_sp: AtomicUsize,
     /// The fiber stack's contents while compacted. Written by the compactor
     /// (COMPACTING) and taken by the worker that next runs the task.
     saved: UnsafeCell<Option<crate::stack_cache::Saved>>,
@@ -145,6 +149,8 @@ pub struct ExecStats {
     pub handoffs: u64,
     pub compactions: u64,
     pub restores: u64,
+    /// Bytes of waiting threads' guest stacks returned to the OS.
+    pub guest_bytes_released: u64,
 }
 
 struct Shared {
@@ -159,7 +165,12 @@ struct Shared {
     pass: AtomicU32,
     compactions: AtomicU64,
     restores: AtomicU64,
+    /// Returns the dead part of a guest stack to the OS (lo, sp) -> bytes.
+    guest_release: OnceLock<GuestRelease>,
+    guest_bytes_released: AtomicU64,
 }
+
+pub type GuestRelease = Box<dyn Fn(u32, u32) -> usize + Send + Sync>;
 
 impl Shared {
     fn schedule_woken(self: &Arc<Self>, task: Arc<Task>) {
@@ -355,6 +366,24 @@ pub fn note_stack(addr: usize) {
     }
 }
 
+/// Called by a green thread's task as the thread starts: its guest stack is
+/// [lo, top), and `sp` is where its `__stack_pointer` is stored (it must stay
+/// valid for the task's life). When the thread has waited long enough to be
+/// compacted, the pages of [lo, stack pointer) go back to the OS through the
+/// `set_guest_release` hook. `sp` null clears it. No-op off greent workers.
+pub fn set_guest_stack(lo: u32, top: u32, sp: *const i32) {
+    if let Some(ctx) = current_ctx() {
+        let t = ctx.owner.get();
+        if !t.is_null() {
+            // SAFETY: the task being polled is owned by this worker and alive.
+            unsafe {
+                (*t).guest_stack.store((u64::from(lo) << 32) | u64::from(top), Ordering::Relaxed);
+                (*t).guest_sp.store(sp as usize, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 /// Copies a compacted task's stack back; the caller has just made the task
 /// RUNNING and is about to resume its fiber.
 fn restore_stack(exec: &Shared, task: &Task) {
@@ -394,6 +423,22 @@ fn compact_idle(exec: &Arc<Shared>) {
             // SAFETY: the compactor owns the task while COMPACTING.
             unsafe { *t.saved.get() = Some(saved) };
             exec.compactions.fetch_add(1, Ordering::Relaxed);
+        }
+        let sp = t.guest_sp.load(Ordering::Relaxed);
+        if sp != 0
+            && let Some(release) = exec.guest_release.get()
+        {
+            let range = t.guest_stack.load(Ordering::Relaxed);
+            let (lo, top) = ((range >> 32) as u32, range as u32);
+            // SAFETY: `sp` points at the guest `__stack_pointer` of the task's
+            // instance, which outlives the task. The thread cannot run while
+            // COMPACTING, and taking COMPACTING acquired its last write.
+            let sp = unsafe { (sp as *const i32).read_volatile() } as u32;
+            // Nothing grows into [lo, sp) until the thread runs again.
+            if lo < sp && sp <= top {
+                let bytes = release(lo, sp);
+                exec.guest_bytes_released.fetch_add(bytes as u64, Ordering::Relaxed);
+            }
         }
         if !t.state.end_compact() {
             exec.schedule_woken(t);
@@ -457,6 +502,8 @@ impl Executor {
             pass: AtomicU32::new(0),
             compactions: AtomicU64::new(0),
             restores: AtomicU64::new(0),
+            guest_release: OnceLock::new(),
+            guest_bytes_released: AtomicU64::new(0),
         });
         if let Some(every) = compact_every {
             let exec = shared.clone();
@@ -490,7 +537,14 @@ impl Executor {
         }
         t.compactions = self.shared.compactions.load(Ordering::Relaxed);
         t.restores = self.shared.restores.load(Ordering::Relaxed);
+        t.guest_bytes_released = self.shared.guest_bytes_released.load(Ordering::Relaxed);
         t
+    }
+
+    /// Lets the compactor also return the dead part of waiting threads' guest
+    /// stacks (see `note_stack`). Only takes effect with compaction on.
+    pub fn set_guest_release(&self, release: GuestRelease) {
+        let _ = self.shared.guest_release.set(release);
     }
 
     pub fn spawn(&self, fut: impl Future<Output = ()> + Send + 'static) {
@@ -505,6 +559,8 @@ impl Executor {
             chain_worker: AtomicUsize::new(NO_WORKER),
             stack_hint: AtomicUsize::new(0),
             idle_pass: AtomicU32::new(0),
+            guest_stack: AtomicU64::new(0),
+            guest_sp: AtomicUsize::new(0),
             saved: UnsafeCell::new(None),
         });
         if let Some(tasks) = &self.shared.tasks {

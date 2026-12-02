@@ -8,6 +8,9 @@
 //! that memory turned into a shared `env.memory` import, so it runs on the same
 //! machinery as a threads module. Plain loads and stores compile the same way
 //! for shared and unshared memories.
+//!
+//! The guest's `__stack_pointer` global is exported as `STACK_POINTER_EXPORT`
+//! so the host can tell how much of a waiting thread's stack is in use.
 
 use wasm_encoder::reencode::{Error, Reencode};
 use wasm_encoder::{EntityType, Function, Instruction, ValType};
@@ -17,6 +20,7 @@ pub const IMPORT_MODULE: &str = "greent";
 pub const WAIT32: &str = "wait32";
 pub const WAIT64: &str = "wait64";
 pub const NOTIFY: &str = "notify";
+pub const STACK_POINTER_EXPORT: &str = "__greent_stack_pointer";
 
 /// Maximum for a converted memory that declares none: shared memories need one.
 const MAX_PAGES_32: u64 = 1 << 16;
@@ -51,6 +55,8 @@ struct Rewriter {
     types: u32,
     /// The module's own memory, to be imported as shared `env.memory` instead.
     convert_memory: Option<wasm_encoder::MemoryType>,
+    /// Index of `__stack_pointer`, to export as `STACK_POINTER_EXPORT`.
+    stack_pointer: Option<u32>,
 }
 
 impl Rewriter {
@@ -104,6 +110,18 @@ impl Reencode for Rewriter {
         Ok(())
     }
 
+    fn parse_export_section(
+        &mut self,
+        exports: &mut wasm_encoder::ExportSection,
+        section: wasmparser::ExportSectionReader<'_>,
+    ) -> Result<(), Error<RewriteError>> {
+        wasm_encoder::reencode::utils::parse_export_section(self, exports, section)?;
+        if let Some(g) = self.stack_pointer {
+            exports.export(STACK_POINTER_EXPORT, wasm_encoder::ExportKind::Global, g);
+        }
+        Ok(())
+    }
+
     fn parse_memory_section(
         &mut self,
         memories: &mut wasm_encoder::MemorySection,
@@ -145,6 +163,9 @@ pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<(Vec<u8>, usize)> {
     let mut has_imports = false;
     let mut imported_memories = 0;
     let mut defined_memories = Vec::new();
+    let mut imported_globals = 0;
+    let mut first_defined_global = None;
+    let mut named_stack_pointer = None;
     for payload in Parser::new(0).parse_all(wasm) {
         match payload? {
             Payload::TypeSection(r) => {
@@ -158,6 +179,7 @@ pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<(Vec<u8>, usize)> {
                     match imp?.ty {
                         TypeRef::Func(_) | TypeRef::FuncExact(_) => imported_funcs += 1,
                         TypeRef::Memory(_) => imported_memories += 1,
+                        TypeRef::Global(_) => imported_globals += 1,
                         _ => {}
                     }
                 }
@@ -165,6 +187,24 @@ pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<(Vec<u8>, usize)> {
             Payload::MemorySection(r) => {
                 for m in r {
                     defined_memories.push(m?);
+                }
+            }
+            Payload::GlobalSection(r) => {
+                if let Some(g) = r.into_iter().next() {
+                    first_defined_global = Some(g?.ty);
+                }
+            }
+            Payload::CustomSection(c) => {
+                if let wasmparser::KnownCustom::Name(names) = c.as_known() {
+                    for name in names {
+                        if let Ok(wasmparser::Name::Global(map)) = name {
+                            for n in map.into_iter().flatten() {
+                                if n.name == "__stack_pointer" {
+                                    named_stack_pointer = Some(n.index);
+                                }
+                            }
+                        }
+                    }
                 }
             }
             Payload::CodeSectionEntry(body) => {
@@ -204,8 +244,15 @@ pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<(Vec<u8>, usize)> {
         _ => wasmtime::bail!("modules with more than one memory are not supported"),
     };
 
+    // wasm-ld makes `__stack_pointer` the first global; trust that without a
+    // name section only when the first global is a defined, mutable i32.
+    let stack_pointer = named_stack_pointer.or_else(|| {
+        let g = first_defined_global?;
+        (imported_globals == 0 && g.mutable && g.content_type == wasmparser::ValType::I32).then_some(0)
+    });
+
     let mut module = wasm_encoder::Module::new();
-    Rewriter { imported_funcs, types, convert_memory }
+    Rewriter { imported_funcs, types, convert_memory, stack_pointer }
         .parse_core_module(&mut module, Parser::new(0), wasm)
         .map_err(|e| wasmtime::Error::msg(format!("rewrite failed: {e:?}")))?;
     Ok((module.finish(), replaced))
