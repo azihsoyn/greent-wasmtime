@@ -411,10 +411,22 @@ index 66d8498..b24b887 100644
      for_each_vm_type!(define_vm_type_offsets);
      for_each_vmctx_type!(define_vmctx_static_offsets);
 diff --git a/crates/environ/src/vmtypes.rs b/crates/environ/src/vmtypes.rs
-index 880a0bd..8c442b0 100644
+index 880a0bd..fab3e8c 100644
 --- a/crates/environ/src/vmtypes.rs
 +++ b/crates/environ/src/vmtypes.rs
-@@ -495,6 +495,12 @@ macro_rules! for_each_vm_type {
+@@ -336,7 +336,10 @@ macro_rules! for_each_vm_type {
+             // System V ABI aligns 64-bit integers to 4 bytes, and `VMOffsets`
+             // can't tell that target apart from the ones that align them to 8,
+             // since it only knows the target's pointer width.
+-            #[repr(C, align(8))]
++            //
++            // greent patch: `align(16)` so that `thread_globals` holds
++            // 16-aligned `VMGlobalDefinition`s.
++            #[repr(C, align(16))]
+             #[snake_name = vm_store_context]
+             pub struct VMStoreContext {
+                 // NB: 64-bit integer fields are located first with pointer-sized fields
+@@ -495,6 +498,12 @@ macro_rules! for_each_vm_type {
                  /// `component_context` it is present even without the `rr`
                  /// feature to keep `VMOffsets` unconditional.
                  pub recording: u32,
@@ -592,7 +604,7 @@ index f442807..431bb59 100644
      ///
      /// Returns both import and defined globals.
 diff --git a/crates/wasmtime/src/runtime/vm/vmcontext.rs b/crates/wasmtime/src/runtime/vm/vmcontext.rs
-index 7864e93..2819c39 100644
+index 7864e93..ddd4eb0 100644
 --- a/crates/wasmtime/src/runtime/vm/vmcontext.rs
 +++ b/crates/wasmtime/src/runtime/vm/vmcontext.rs
 @@ -20,7 +20,7 @@ use core::ptr::{self, NonNull};
@@ -604,7 +616,24 @@ index 7864e93..2819c39 100644
  };
  
  /// A function pointer that exposes the array calling convention.
-@@ -1071,6 +1071,7 @@ impl Default for VMStoreContext {
+@@ -1038,6 +1038,16 @@ impl VMStoreContext {
+     }
+ }
+ 
++// greent patch: `VMGlobalDefinition` is 16-aligned, and `thread_globals` holds
++// them, so the field must start on a 16-byte boundary of the 16-aligned struct.
++const _: () = {
++    assert!(core::mem::offset_of!(VMStoreContext, thread_globals) % 16 == 0);
++    assert!(core::mem::align_of::<VMStoreContext>() % 16 == 0);
++    assert!(
++        core::mem::size_of::<VMGlobalDefinition>() == wasmtime_environ::THREAD_GLOBAL_BYTES as usize
++    );
++};
++
+ // The `VMStoreContext` type is a pod-type with no destructor, and we don't
+ // access any fields from other threads, so add in these trait impls which are
+ // otherwise not available due to the `fuel_consumed` and `epoch_deadline`
+@@ -1071,6 +1081,7 @@ impl Default for VMStoreContext {
              lazy_lenders: VmPtr::dangling(),
              lazy_lenders_len: UnsafeCell::new(0),
              recording: 0,
