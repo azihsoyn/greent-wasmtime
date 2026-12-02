@@ -608,7 +608,7 @@ index ea39b5e..34faaa9 100644
          self.compiled_module().module()
      }
 diff --git a/crates/wasmtime/src/runtime/store.rs b/crates/wasmtime/src/runtime/store.rs
-index ec8da7c..d0c05a5 100644
+index ec8da7c..726492f 100644
 --- a/crates/wasmtime/src/runtime/store.rs
 +++ b/crates/wasmtime/src/runtime/store.rs
 @@ -486,6 +486,12 @@ pub struct StoreOpaque {
@@ -624,7 +624,27 @@ index ec8da7c..d0c05a5 100644
  
      /// A stand-in for all state that Wasm execution can mutate in this
      /// store (e.g. its stack frames); see `WasmState`.
-@@ -774,6 +780,69 @@ enum StoreInstanceKind {
+@@ -511,7 +517,9 @@ pub struct StoreOpaque {
+     func_refs: FuncRefs,
+     host_globals: TryPrimaryMap<DefinedGlobalIndex, StoreBox<VMHostGlobalContext>>,
+     // GC-related fields.
+-    gc_store: Option<GcStore>,
++    /// greent patch: boxed, since most stores never have a GC heap and the
++    /// inline `GcStore` made every store 160 bytes bigger.
++    gc_store: Option<Box<GcStore>>,
+     #[cfg(feature = "gc")]
+     gc_data: gc::StoreGcData,
+ 
+@@ -684,7 +692,7 @@ impl<'a> AutoAssertNoGc<'a> {
+     pub fn new(store: &'a mut StoreOpaque) -> Self {
+         let entered = if !cfg!(feature = "gc") {
+             false
+-        } else if let Some(gc_store) = store.gc_store.as_mut() {
++        } else if let Some(gc_store) = store.gc_store.as_deref_mut() {
+             gc_store.gc_heap.get_mut().enter_no_gc_scope();
+             true
+         } else {
+@@ -774,6 +782,69 @@ enum StoreInstanceKind {
  }
  
  impl<T> Store<T> {
@@ -694,7 +714,7 @@ index ec8da7c..d0c05a5 100644
      /// Creates a new [`Store`] to be associated with the given [`Engine`] and
      /// `data` provided.
      ///
-@@ -807,6 +876,8 @@ impl<T> Store<T> {
+@@ -807,6 +878,8 @@ impl<T> Store<T> {
              _marker: marker::PhantomPinned,
              engine: engine.clone(),
              vm_store_context: Default::default(),
@@ -703,7 +723,61 @@ index ec8da7c..d0c05a5 100644
              wasm_state,
              rr: Default::default(),
              #[cfg(feature = "stack-switching")]
-@@ -2180,6 +2251,28 @@ impl StoreOpaque {
+@@ -1858,7 +1931,7 @@ impl StoreOpaque {
+             .get_disjoint_mut(ids)
+             .unwrap()
+             .map(|h| h.handle.get_mut());
+-        (self.gc_store.as_mut(), instances)
++        (self.gc_store.as_deref_mut(), instances)
+     }
+ 
+     /// Pair of `Self::optional_gc_store_mut` and `Self::instance_mut`
+@@ -1866,7 +1939,7 @@ impl StoreOpaque {
+         &mut self,
+         id: InstanceId,
+     ) -> (Option<&mut GcStore>, Pin<&mut vm::Instance>) {
+-        (self.gc_store.as_mut(), self.instances[id].handle.get_mut())
++        (self.gc_store.as_deref_mut(), self.instances[id].handle.get_mut())
+     }
+ 
+     /// Tuple of `Self::optional_gc_store_mut`, `Self::modules`, and
+@@ -1880,7 +1953,7 @@ impl StoreOpaque {
+         Pin<&mut vm::Instance>,
+     ) {
+         (
+-            self.gc_store.as_mut(),
++            self.gc_store.as_deref_mut(),
+             &self.modules,
+             self.instances[id].handle.get_mut(),
+         )
+@@ -2020,7 +2093,7 @@ impl StoreOpaque {
+     #[inline]
+     #[cfg(feature = "gc")]
+     pub(crate) fn optional_gc_store(&self) -> Option<&GcStore> {
+-        self.gc_store.as_ref()
++        self.gc_store.as_deref()
+     }
+ 
+     /// Attempts to access the GC store that has been previously allocated.
+@@ -2036,7 +2109,7 @@ impl StoreOpaque {
+             debug_assert!(self.gc_store.is_none());
+             None
+         } else {
+-            self.gc_store.as_mut()
++            self.gc_store.as_deref_mut()
+         }
+     }
+ 
+@@ -2069,7 +2142,7 @@ impl StoreOpaque {
+     #[inline]
+     #[cfg(any(feature = "gc-drc", feature = "gc-copying"))]
+     pub(crate) fn try_gc_store_mut(&mut self) -> Option<&mut GcStore> {
+-        self.gc_store.as_mut()
++        self.gc_store.as_deref_mut()
+     }
+ 
+     /// Helper function execute a `init_gc_ref` when placing `gc_ref` in `dest`.
+@@ -2180,6 +2253,28 @@ impl StoreOpaque {
      }
  
      #[inline]
@@ -732,7 +806,7 @@ index ec8da7c..d0c05a5 100644
      pub fn traitobj(&self) -> NonNull<dyn VMStore> {
          self.traitobj.0.unwrap()
      }
-@@ -2429,6 +2522,16 @@ at https://bytecodealliance.org/security.
+@@ -2429,6 +2524,16 @@ at https://bytecodealliance.org/security.
      ) -> Result<InstanceId> {
          self.instances.reserve(1)?;
  
@@ -749,7 +823,7 @@ index ec8da7c..d0c05a5 100644
          let id = self.instances.next_key();
  
          let allocator = match kind {
-@@ -2449,6 +2552,8 @@ at https://bytecodealliance.org/security.
+@@ -2449,6 +2554,8 @@ at https://bytecodealliance.org/security.
                  .await?
          };
  
@@ -758,6 +832,19 @@ index ec8da7c..d0c05a5 100644
          let actual = match kind {
              AllocateInstanceKind::Module(module_id) => {
                  log::trace!(
+diff --git a/crates/wasmtime/src/runtime/store/gc.rs b/crates/wasmtime/src/runtime/store/gc.rs
+index 861a0ec..72f70bb 100644
+--- a/crates/wasmtime/src/runtime/store/gc.rs
++++ b/crates/wasmtime/src/runtime/store/gc.rs
+@@ -1037,7 +1037,7 @@ impl StoreOpaque {
+             engine.tunables().gc_zeal_alloc_counter,
+         );
+         *self.vm_store_context.gc_heap.get_mut() = gc_store.vmmemory_definition();
+-        Ok(self.gc_store.insert(gc_store))
++        Ok(self.gc_store.insert(Box::new(gc_store)))
+     }
+ 
+     /// Tests whether there is a pending exception.
 diff --git a/crates/wasmtime/src/runtime/vm.rs b/crates/wasmtime/src/runtime/vm.rs
 index 161e342..451f585 100644
 --- a/crates/wasmtime/src/runtime/vm.rs
