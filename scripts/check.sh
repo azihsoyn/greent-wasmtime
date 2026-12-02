@@ -117,6 +117,16 @@ for m in writes-table five-mutable-globals; do
     echo "FAIL shared-instance fallback $m:"; show "$out"
   fi
 done
+# A trap on a spawned thread is reported the same way, with the guest's
+# function names, whether or not the thread runs a shared instance.
+runs=$((runs + 1))
+trap_default=$(GREENT_SHARED_INSTANCE=false run $S trap); code_default=$?
+trap_shared=$(GREENT_SHARED_INSTANCE=true run $S trap); code_shared=$?
+if [ $code_default -eq 0 ] || [ $code_default -ne $code_shared ] || [ "$trap_default" != "$trap_shared" ] ||
+  ! printf '%s\n' "$trap_shared" | grep -q "trap_in_thread"; then
+  fails=$((fails + 1))
+  echo "FAIL trap report (exit $code_default / $code_shared):"; printf '%s\n' "$trap_default" "$trap_shared" | tail -12
+fi
 rmdir "$WORK"
 echo "runs=$runs failures=$fails"
 [ "$fails" -eq 0 ]

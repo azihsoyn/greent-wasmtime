@@ -236,6 +236,17 @@ fn deepstack(threads: u64, rounds: u64) {
     }
 }
 
+/// A spawned thread executes `unreachable` in a named function, so the
+/// host's report can be checked for the backtrace (scripts/check.sh).
+#[inline(never)]
+fn trap_in_thread() -> ! {
+    core::arch::wasm32::unreachable()
+}
+
+fn trap() {
+    spawn(|| trap_in_thread()).join().unwrap();
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let started = Instant::now();
@@ -248,7 +259,8 @@ fn main() {
         Some("starve") => starve(arg(&args, 2), arg(&args, 3)),
         Some("sleepers") => sleepers(arg(&args, 2), arg(&args, 3)),
         Some("deepstack") => deepstack(arg(&args, 2), arg(&args, 3)),
-        _ => panic!("usage: stress spawn N | spawnloop N ROUNDS | pingpong PAIRS ROUNDS | cpu THREADS WORK | timeouts PAIRS ROUNDS | sleepers THREADS ROUNDS | deepstack THREADS ROUNDS"),
+        Some("trap") => trap(),
+        _ => panic!("usage: stress spawn N | spawnloop N ROUNDS | pingpong PAIRS ROUNDS | cpu THREADS WORK | timeouts PAIRS ROUNDS | sleepers THREADS ROUNDS | deepstack THREADS ROUNDS | trap"),
     }
     println!("{} {:?}", args[1..].join(" "), started.elapsed());
 }
