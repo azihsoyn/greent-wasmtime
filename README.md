@@ -14,53 +14,55 @@ All numbers below are guest-measured medians on an 18-core Apple Silicon machine
 
 | workload | native | wasmtime 46 (1:1 threads) | greent, 8 workers | wasmtime coop |
 | --- | --- | --- | --- | --- |
-| pingpong, 100 pairs x 1,000 round trips (mutex + condvar) | 506 ms | 666 ms | 5.6 ms | 82 ms |
-| spawn + join 2,000 threads | 23.9 ms | 31.9 ms | 5.8 ms | 6.2 ms |
-| spawn + join 10,000 threads | 325 ms | 156 ms | 30.9 ms | 32.0 ms |
-| Mandelbrot 1600x1200, 8 threads | 205 ms | 203 ms | 200 ms | 1,583 ms |
+| pingpong, 100 pairs x 1,000 round trips (mutex + condvar) | 507 ms | 628 ms | 5.0 ms | 89 ms |
+| spawn + join 2,000 threads | 27.5 ms | 35.4 ms | 6.4 ms | 7.1 ms |
+| spawn + join 10,000 threads | 333 ms | 158 ms | 29.9 ms | 33.8 ms |
+| Mandelbrot 1600x1200, 8 threads | 198 ms | 199 ms | 202 ms | 1,575 ms |
 
 The same benchmark on GitHub Actions runners (4 CPUs, so greent runs 4 workers; shared runners, so treat the numbers as rough; `.github/workflows/bench.yml`):
 
 | workload | Linux x86_64: native | wasmtime 46 | greent | Linux aarch64: native | wasmtime 46 | greent |
 | --- | --- | --- | --- | --- | --- | --- |
-| pingpong, 100 pairs x 1,000 round trips | 164 ms | 629 ms | 32 ms | 162 ms | 677 ms | 23 ms |
-| spawn + join 10,000 threads | 192 ms | 635 ms | 56 ms | 276 ms | 853 ms | 67 ms |
-| Mandelbrot 1600x1200, 8 threads | 539 ms | 547 ms | 540 ms | 532 ms | 716 ms | 736 ms |
+| pingpong, 100 pairs x 1,000 round trips | 169 ms | 634 ms | 26 ms | 156 ms | 648 ms | 24 ms |
+| spawn + join 10,000 threads | 194 ms | 640 ms | 58 ms | 279 ms | 842 ms | 66 ms |
+| Mandelbrot 1600x1200, 8 threads | 538 ms | 546 ms | 533 ms | 532 ms | 717 ms | 719 ms |
 
-On the aarch64 runner, Wasmtime 46 is as far from native as greent on Mandelbrot, so the gap there is in the generated code, not in the scheduler.
+On the aarch64 runner, Wasmtime 46 is as far from native as greent on Mandelbrot, so the gap there is in the generated code, not in the scheduler. Without direct fiber handoff (`GREENT_HANDOFF=false`), greent's pingpong takes 34 ms on x86_64 and 29 ms on aarch64; the workflow measures both in the same run.
 
 ### Thread-per-connection servers (C10K)
 
-`guests/cbench/echo.c` is an echo server written the plain blocking way: `accept`, then one pthread per connection doing `recv` / `send`. The client (`examples/echo_load.rs`) opens and holds every connection before any data flows, then each connection echoes 1,000 bytes at once. Linux aarch64 in Docker on the same machine (18 CPUs), `scripts/c10k.sh`:
+`guests/cbench/echo.c` is an echo server written the plain blocking way: `accept`, then one pthread per connection doing `recv` / `send`. The client (`examples/echo_load.rs`) opens and holds every connection before any data flows, then each connection echoes 1,000 bytes at once. Linux aarch64 in Docker on the same machine (18 CPUs), `scripts/c10k.sh`, median of 3 runs:
 
 | connections | native: open / echo / RSS | greent, 1 worker | greent, 18 workers |
 | --- | --- | --- | --- |
-| 10,000 | 1.15 s / 134 ms / 120 MB | 1.18 s / 128 ms / 236 MB | 1.15 s / 95 ms / 234 MB |
-| 30,000 | 6.40 s / 275 ms / 360 MB | 4.40 s / 527 ms / 732 MB | 6.46 s / 351 ms / 785 MB |
-| 50,000 | 10.9 s / 448 ms / 600 MB | 7.70 s / 994 ms / 1,248 MB | 8.60 s / 917 ms / 1,275 MB |
+| 10,000 | 1.17 s / 135 ms / 120 MB | 1.15 s / 164 ms / 214 MB | 1.18 s / 75 ms / 202 MB |
+| 30,000 | 6.50 s / 384 ms / 360 MB | 4.96 s / 572 ms / 641 MB | 5.44 s / 251 ms / 682 MB |
+| 50,000 | 10.9 s / 492 ms / 600 MB | 9.77 s / 1,130 ms / 969 MB | 9.61 s / 442 ms / 1,045 MB |
+
+With 18 workers, greent echoes faster than the native thread-per-connection server at every size. When tens of thousands of threads exit at once, thousands of them queue on wasi-libc's thread list lock; greent's wait queues take the oldest waiter in constant time, which made the echo phase at 30,000 connections 2.2x faster (#20, with client and server on separate CPUs).
 
 - One greent worker holds 50,000 connections in a blocking `recv` at once: a call that would block parks only its green thread, and a reactor thread (epoll / kqueue) wakes it.
 - On macOS, the native server stops at 12,287 connections (`pthread_create` fails at the per-process thread limit); greent serves 15,000 on one worker (more needs more client source addresses than macOS loopback has).
 - Wasmtime 46 cannot run this program: its `--tcplisten` socket returns `EAGAIN` from a blocking `accept`, so a server written this way exits at once.
-- greent uses about 26 KB per connection against native's 12 KB while every connection is active (the RSS above is the peak, when all of them echo at once). A connection idle for more than 100-200 ms uses about 20 KB: greent copies the 2-3 KB its parked fiber stack actually uses to the heap and returns the stack's pages to the OS. Of the rest, measured with 10,000 idle connections, about 11 KB is the guest's own thread stack and TLS (wasi-libc allocates them with `malloc` in linear memory) and 7 KB the Store and instance.
+- greent uses about 20-23 KB per connection against native's 12 KB while every connection is active (the RSS above is the peak, when all of them echo at once). A connection idle for more than 100-200 ms uses 14.4 KB against native's 12.0 KB (10,000 idle connections against 2,000): greent copies the 2-3 KB its parked fiber stack actually uses to the heap and returns the stack's pages to the OS, along with the guest stack pages below the thread's stack pointer. Most of the rest is the guest's own thread stack and TLS (one page) and the Store and instance (about 5 KB).
 - With only threads waiting on a condition variable (no sockets), one waiting thread costs 12.8 KB in greent, 52.0 KB in Wasmtime 46 and 8.3 KB natively on Linux (64 KB guest stacks; with 8 KB stacks greent matches native) ([docs/en/08](docs/en/08-memory-per-thread.md)).
 
 ### Existing threaded programs
 
-- **zstd**: the zstd 1.5.7 command-line tool, built from unmodified source with pthreads (`guests/zstd/build.sh`; wasi-libc has no `chown`, which becomes a no-op). `zstd -T8` compresses on 8 threads under greent, and the output is byte-identical to the native zstd's. Compressing 143 MB of Rust source at level 12, median of 3 runs on the 18-core Apple Silicon machine:
+- **zstd**: the zstd 1.5.7 command-line tool, built from unmodified source with pthreads (`guests/zstd/build.sh`; wasi-libc has no `chown`, which becomes a no-op). `zstd -T8` compresses on 8 threads under greent, and the output is byte-identical to the native zstd's. Compressing 143 MB of Rust source at level 12, median of 7 interleaved runs on the 18-core Apple Silicon machine:
 
   | threads | native | wasmtime 46 | greent |
   | --- | --- | --- | --- |
-  | 1 (`-T1`) | 487 ms | 643 ms | 770 ms |
-  | 4 (`-T4`) | 196 ms | 268 ms | 341 ms |
-  | 8 (`-T8`) | 147 ms | 217 ms | 283 ms |
+  | 1 (`-T1`) | 511 ms | 702 ms | 777 ms |
+  | 4 (`-T4`) | 206 ms | 291 ms | 344 ms |
+  | 8 (`-T8`) | 164 ms | 233 ms | 257 ms |
 
-  Most of greent's gap to Wasmtime 46 is the epoch check that makes preemption possible: with `GREENT_EPOCH=false`, `-T1` takes 682 ms.
+  Most of greent's gap to Wasmtime 46 is the epoch check that makes preemption possible: a loop iteration checks the epoch counter, and zstd's inner loops are only 15-20 instructions long. Wasmtime pays the same when it enables epoch interruption.
 - **rayon**: parallel iterators, a parallel sort, `join`, `scope`, `broadcast` and nested thread pools run unchanged (`guests/rayon`). WASI cannot report the number of CPUs, so rayon starts one thread unless `RAYON_NUM_THREADS` is set (`greent --env RAYON_NUM_THREADS=8 ...`).
 
 CI builds both and runs them in `scripts/check.sh`.
 
-Compute runs at native speed with preemption enabled (on Wasmtime 51 this needed a backport of [wasmtime#15331](https://github.com/bytecodealliance/wasmtime/pull/15331); `main` already has it).
+Mandelbrot runs at native speed with preemption enabled (on Wasmtime 51 this needed a backport of [wasmtime#15331](https://github.com/bytecodealliance/wasmtime/pull/15331); `main` already has it); code with tighter loops, like zstd's, pays for the epoch check.
 
 ## How it works
 
