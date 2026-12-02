@@ -203,7 +203,9 @@ fn spawn_thread(shared: &'static Shared, start_arg: i32) -> i32 {
         let reused = if shared.tuning.reuse_instances { shared.idle_instances.lock().pop() } else { None };
         let mut thread = match reused {
             Some(t) => t,
-            None => match new_thread_instance(shared).await {
+            // Boxed: the instantiation future is large, and inline it would stay in
+            // every parked thread's task for the thread's whole life.
+            None => match Box::pin(new_thread_instance(shared)).await {
                 Ok(t) => t,
                 Err(e) => return shared.set_exit(Err(e)),
             },

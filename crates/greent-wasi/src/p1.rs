@@ -600,6 +600,11 @@ fn fd_read<T: WasiView>(c: &mut Caller<'_, T>, fd: i32, iovs: i32, iovs_len: i32
     let ctx = ctx(c);
     let desc = ctx.fds.get(fd)?;
     need(&desc, RIGHTS_FD_READ)?;
+    if let Kind::TcpStream(s) = &desc.kind {
+        let n = sock_read(c, &desc, &s.0, iovs, iovs_len, 0)?;
+        ctx.memory.write_u32(out as u32, n as u32)?;
+        return Ok(());
+    }
     let iovs = iovecs(ctx, iovs, iovs_len)?;
     let mut buf = vec![0u8; total_len(&iovs)];
     let n = match &desc.kind {
@@ -617,9 +622,8 @@ fn fd_read<T: WasiView>(c: &mut Caller<'_, T>, fd: i32, iovs: i32, iovs_len: i32
             buf = back;
             n?
         }
-        Kind::TcpStream(s) => sock_io(c, &desc, s.0.as_raw_fd(), false, || (&s.0).read(&mut buf))?,
         Kind::Dir(_) => return Err(ISDIR.into()),
-        Kind::Stdout | Kind::Stderr | Kind::TcpListener(_) => return Err(BADF.into()),
+        Kind::Stdout | Kind::Stderr | Kind::TcpListener(_) | Kind::TcpStream(_) => return Err(BADF.into()),
     };
     scatter(ctx, &iovs, &buf[..n])?;
     ctx.memory.write_u32(out as u32, n as u32)?;
@@ -643,6 +647,11 @@ fn fd_write<T: WasiView>(c: &mut Caller<'_, T>, fd: i32, iovs: i32, iovs_len: i3
     let ctx = ctx(c);
     let desc = ctx.fds.get(fd)?;
     need(&desc, RIGHTS_FD_WRITE)?;
+    if let Kind::TcpStream(s) = &desc.kind {
+        let n = sock_write(c, &desc, &s.0, iovs, iovs_len)?;
+        ctx.memory.write_u32(out as u32, n as u32)?;
+        return Ok(());
+    }
     let data = gather(ctx, &iovecs(ctx, iovs, iovs_len)?)?;
     let n = match &desc.kind {
         Kind::File(_) => file_call(c, &desc, move |f| (&*f).write(&data))?,
@@ -654,9 +663,8 @@ fn fd_write<T: WasiView>(c: &mut Caller<'_, T>, fd: i32, iovs: i32, iovs_len: i3
             io::stderr().lock().write_all(&data)?;
             data.len()
         }
-        Kind::TcpStream(s) => sock_io(c, &desc, s.0.as_raw_fd(), true, || (&s.0).write(&data))?,
         Kind::Dir(_) => return Err(ISDIR.into()),
-        Kind::Stdin | Kind::TcpListener(_) => return Err(BADF.into()),
+        Kind::Stdin | Kind::TcpListener(_) | Kind::TcpStream(_) => return Err(BADF.into()),
     };
     ctx.memory.write_u32(out as u32, n as u32)?;
     Ok(())
@@ -1020,30 +1028,72 @@ fn sock_accept<T: WasiView>(c: &mut Caller<'_, T>, fd: i32, flags: i32, out: i32
     Ok(())
 }
 
+/// IOV_MAX on Linux and macOS; the iovecs past it are left for the next call.
+const MAX_IOVS: usize = 1024;
+#[cfg(target_os = "linux")]
+const SEND_FLAGS: i32 = libc::MSG_NOSIGNAL;
+#[cfg(not(target_os = "linux"))]
+const SEND_FLAGS: i32 = 0;
+
+fn sock_msg(fd: RawFd, iov: &[libc::iovec], flags: i32, send: bool) -> io::Result<usize> {
+    // SAFETY: an all-zero msghdr is valid (no name, no control data).
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = iov.as_ptr().cast_mut();
+    msg.msg_iovlen = iov.len().min(MAX_IOVS) as _;
+    // SAFETY: every iovec points into guest memory checked by host_iovecs, which stays mapped.
+    let n = unsafe { if send { libc::sendmsg(fd, &msg, flags | SEND_FLAGS) } else { libc::recvmsg(fd, &mut msg, flags) } };
+    if n < 0 { Err(io::Error::last_os_error()) } else { Ok(n as usize) }
+}
+
+/// Drops the first `n` bytes from `iov`.
+fn advance(iov: &mut Vec<libc::iovec>, mut n: usize) {
+    let mut done = 0;
+    for v in iov.iter_mut() {
+        if n < v.iov_len {
+            // SAFETY: n < iov_len, so the result stays inside the same buffer.
+            v.iov_base = unsafe { v.iov_base.cast::<u8>().add(n).cast() };
+            v.iov_len -= n;
+            break;
+        }
+        n -= v.iov_len;
+        done += 1;
+    }
+    iov.drain(..done);
+}
+
+fn sock_read<T: WasiView>(c: &mut Caller<'_, T>, desc: &Desc, s: &std::net::TcpStream, iovs: i32, iovs_len: i32, flags: u16) -> R<usize> {
+    let ctx = ctx(c);
+    let mut iov = ctx.memory.host_iovecs(&iovecs(ctx, iovs, iovs_len)?, MAX_IO_BYTES)?;
+    let fd = s.as_raw_fd();
+    if flags & RIFLAGS_RECV_WAITALL != 0 && flags & RIFLAGS_RECV_PEEK == 0 {
+        let mut n = 0;
+        while !iov.is_empty() {
+            let got = sock_io(c, desc, fd, false, || sock_msg(fd, &iov, 0, false))?;
+            if got == 0 {
+                break;
+            }
+            n += got;
+            advance(&mut iov, got);
+        }
+        return Ok(n);
+    }
+    let f = if flags & RIFLAGS_RECV_PEEK != 0 { libc::MSG_PEEK } else { 0 };
+    sock_io(c, desc, fd, false, || sock_msg(fd, &iov, f, false))
+}
+
+fn sock_write<T: WasiView>(c: &mut Caller<'_, T>, desc: &Desc, s: &std::net::TcpStream, iovs: i32, iovs_len: i32) -> R<usize> {
+    let ctx = ctx(c);
+    let iov = ctx.memory.host_iovecs(&iovecs(ctx, iovs, iovs_len)?, MAX_IO_BYTES)?;
+    let fd = s.as_raw_fd();
+    sock_io(c, desc, fd, true, || sock_msg(fd, &iov, 0, true))
+}
+
 fn sock_recv<T: WasiView>(c: &mut Caller<'_, T>, fd: i32, iovs: i32, iovs_len: i32, flags: i32, out_len: i32, out_flags: i32) -> R {
     let ctx = ctx(c);
     let desc = ctx.fds.get(fd)?;
     let s = stream(&desc)?;
     need(&desc, RIGHTS_FD_READ)?;
-    let iovs = iovecs(ctx, iovs, iovs_len)?;
-    let mut buf = vec![0u8; total_len(&iovs)];
-    let flags = flags as u16;
-    let n = if flags & RIFLAGS_RECV_PEEK != 0 {
-        sock_io(c, &desc, s.as_raw_fd(), false, || s.peek(&mut buf))?
-    } else if flags & RIFLAGS_RECV_WAITALL != 0 {
-        let mut n = 0;
-        while n < buf.len() {
-            let got = sock_io(c, &desc, s.as_raw_fd(), false, || (&*s).read(&mut buf[n..]))?;
-            if got == 0 {
-                break;
-            }
-            n += got;
-        }
-        n
-    } else {
-        sock_io(c, &desc, s.as_raw_fd(), false, || (&*s).read(&mut buf))?
-    };
-    scatter(ctx, &iovs, &buf[..n])?;
+    let n = sock_read(c, &desc, s, iovs, iovs_len, flags as u16)?;
     ctx.memory.write_u32(out_len as u32, n as u32)?;
     // roflags: RECV_DATA_TRUNCATED only applies to datagrams.
     ctx.memory.write(out_flags as u32, &0u16.to_le_bytes())?;
@@ -1055,8 +1105,7 @@ fn sock_send<T: WasiView>(c: &mut Caller<'_, T>, fd: i32, iovs: i32, iovs_len: i
     let desc = ctx.fds.get(fd)?;
     let s = stream(&desc)?;
     need(&desc, RIGHTS_FD_WRITE)?;
-    let data = gather(ctx, &iovecs(ctx, iovs, iovs_len)?)?;
-    let n = sock_io(c, &desc, s.as_raw_fd(), true, || (&*s).write(&data))?;
+    let n = sock_write(c, &desc, s, iovs, iovs_len)?;
     ctx.memory.write_u32(out_len as u32, n as u32)?;
     Ok(())
 }

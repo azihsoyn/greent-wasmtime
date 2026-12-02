@@ -41,6 +41,25 @@ impl GuestMemory {
         Ok(out)
     }
 
+    /// Host addresses of guest buffers, at most `max` bytes in total, so that
+    /// socket I/O goes straight to shared memory and no host buffer is held
+    /// while a green thread waits. Shared memory never moves, so the pointers
+    /// stay valid across a park.
+    pub fn host_iovecs(&self, iovs: &[(u32, u32)], max: usize) -> wasmtime::Result<Vec<libc::iovec>> {
+        let mut left = max;
+        let mut out = Vec::with_capacity(iovs.len());
+        for &(buf, len) in iovs {
+            let len = (len as usize).min(left);
+            if len == 0 {
+                continue;
+            }
+            let p = self.ptr(u64::from(buf), len as u64, 1)?;
+            out.push(libc::iovec { iov_base: p.cast(), iov_len: len });
+            left -= len;
+        }
+        Ok(out)
+    }
+
     pub fn read_u32(&self, addr: u32) -> wasmtime::Result<u32> {
         let p = self.ptr(u64::from(addr), 4, 1)?;
         // SAFETY: in bounds (checked above); wasm pointers need not be aligned.

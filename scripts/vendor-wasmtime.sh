@@ -1,6 +1,6 @@
 #!/bin/sh
 # Fetches Wasmtime at a pinned commit of main into vendor/wasmtime-src and
-# applies patches/wasmtime-*main*.patch (Cargo.toml depends on that checkout).
+# applies patches/ (Cargo.toml depends on that checkout).
 # Refuses to overwrite an existing checkout: move it away first to re-vendor.
 # usage: scripts/vendor-wasmtime.sh [DEST_DIR]   (default: vendor)
 set -eu
@@ -22,4 +22,5 @@ for p in "$PATCHES"/wasmtime-main-*.patch; do
   patch -d "$dst/crates/wasmtime" -p1 --quiet < "$p"
 done
 patch -d "$dst/crates/fiber" -p1 --quiet < "$PATCHES/wasmtime-fiber-main-handoff.patch"
+patch -d "$dst" -p1 --quiet < "$PATCHES/wasmtime-store-memory.patch"
 echo "vendored wasmtime $WASMTIME_REV into $dst"
