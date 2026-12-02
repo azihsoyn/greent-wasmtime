@@ -277,6 +277,13 @@ fn main() -> wasmtime::Result<()> {
         .wasm_threads(true)
         .shared_memory(true)
         .epoch_interruption(env_flag("GREENT_EPOCH", true)?);
+    // Experiment: reserve the pinned register (x21 / r15) in generated code,
+    // to measure what a register reserved for a thread context costs.
+    if env_flag("GREENT_PINNED_REG", false)? {
+        // SAFETY: generated code does not use the pinned register yet, so
+        // reserving it only removes one register from allocation.
+        unsafe { config.cranelift_flag_enable("enable_pinned_reg") };
+    }
     // Compiled code is cached on disk the way the Wasmtime CLI does (same
     // default location), so a second run skips compilation.
     if env_flag("GREENT_CACHE", true)? {
