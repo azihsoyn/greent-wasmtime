@@ -21,7 +21,7 @@ use wasmtime::{Caller, Linker};
 
 use crate::errno::*;
 use crate::fd::{self, Desc, Kind};
-use crate::reactor;
+use crate::{blocking, reactor};
 use crate::{WasiCtx, WasiView};
 
 const WASI: &str = "wasi_snapshot_preview1";
@@ -442,7 +442,7 @@ fn fd_allocate<T: WasiView>(c: &mut Caller<'_, T>, fd: i32, _offset: i64, _len: 
 fn fd_sync<T: WasiView>(c: &mut Caller<'_, T>, fd: i32) -> R {
     let desc = ctx(c).fds.get(fd)?;
     match &desc.kind {
-        Kind::File(f) => f.sync_all()?,
+        Kind::File(_) => file_call(c, &desc, |f| f.sync_all())?,
         Kind::Dir(d) => rustix::fs::fsync(&d.dir)?,
         _ => return Err(INVAL.into()),
     }
@@ -452,11 +452,31 @@ fn fd_sync<T: WasiView>(c: &mut Caller<'_, T>, fd: i32) -> R {
 fn fd_datasync<T: WasiView>(c: &mut Caller<'_, T>, fd: i32) -> R {
     let desc = ctx(c).fds.get(fd)?;
     match &desc.kind {
-        Kind::File(f) => f.sync_data()?,
+        Kind::File(_) => file_call(c, &desc, |f| f.sync_data())?,
         Kind::Dir(d) => rustix::fs::fsync(&d.dir)?,
         _ => return Err(INVAL.into()),
     }
     Ok(())
+}
+
+/// Runs a call on an open regular file: on the blocking pool when the context
+/// asks for it (`WasiCtxBuilder::file_io_pool`), so a slow disk stalls only
+/// the calling green thread, otherwise inline on the worker.
+fn file_call<T: WasiView, V: Send + 'static>(
+    c: &mut Caller<'_, T>,
+    desc: &Arc<Desc>,
+    f: impl FnOnce(&cap_std::fs::File) -> io::Result<V> + Send + 'static,
+) -> R<V> {
+    let file_ref = file(desc)?;
+    if !ctx(c).file_io_pool {
+        return Ok(f(file_ref)?);
+    }
+    let desc = desc.clone();
+    let r = T::block_on(c, blocking::run(move || match &desc.kind {
+        Kind::File(file) => f(file),
+        _ => unreachable!("checked above"),
+    }))?;
+    Ok(r?)
 }
 
 // ---- filestat ----
@@ -583,10 +603,14 @@ fn fd_read<T: WasiView>(c: &mut Caller<'_, T>, fd: i32, iovs: i32, iovs_len: i32
     let iovs = iovecs(ctx, iovs, iovs_len)?;
     let mut buf = vec![0u8; total_len(&iovs)];
     let n = match &desc.kind {
-        Kind::File(f) => (&*f).read(&mut buf)?,
+        Kind::File(_) => {
+            let (n, back) = file_call(c, &desc, move |f| (&*f).read(&mut buf).map(|n| (n, buf)))?;
+            buf = back;
+            n
+        }
         Kind::Stdin => {
             // stdin can block for ever: read it off the workers.
-            let (n, back) = T::block_on(c, offload(move || {
+            let (n, back) = T::block_on(c, blocking::run(move || {
                 let r = io::stdin().lock().read(&mut buf);
                 (r, buf)
             }))?;
@@ -605,11 +629,11 @@ fn fd_read<T: WasiView>(c: &mut Caller<'_, T>, fd: i32, iovs: i32, iovs_len: i32
 fn fd_pread<T: WasiView>(c: &mut Caller<'_, T>, fd: i32, iovs: i32, iovs_len: i32, offset: i64, out: i32) -> R {
     let ctx = ctx(c);
     let desc = ctx.fds.get(fd)?;
-    let f = file(&desc).map_err(|e| if e == BADF { SPIPE } else { e })?;
+    file(&desc).map_err(|e| if e == BADF { SPIPE } else { e })?;
     need(&desc, RIGHTS_FD_READ)?;
     let iovs = iovecs(ctx, iovs, iovs_len)?;
     let mut buf = vec![0u8; total_len(&iovs)];
-    let n = f.read_at(&mut buf, offset as u64)?;
+    let (n, buf) = file_call(c, &desc, move |f| f.read_at(&mut buf, offset as u64).map(|n| (n, buf)))?;
     scatter(ctx, &iovs, &buf[..n])?;
     ctx.memory.write_u32(out as u32, n as u32)?;
     Ok(())
@@ -621,7 +645,7 @@ fn fd_write<T: WasiView>(c: &mut Caller<'_, T>, fd: i32, iovs: i32, iovs_len: i3
     need(&desc, RIGHTS_FD_WRITE)?;
     let data = gather(ctx, &iovecs(ctx, iovs, iovs_len)?)?;
     let n = match &desc.kind {
-        Kind::File(f) => (&*f).write(&data)?,
+        Kind::File(_) => file_call(c, &desc, move |f| (&*f).write(&data))?,
         Kind::Stdout => {
             io::stdout().lock().write_all(&data)?;
             data.len()
@@ -641,10 +665,10 @@ fn fd_write<T: WasiView>(c: &mut Caller<'_, T>, fd: i32, iovs: i32, iovs_len: i3
 fn fd_pwrite<T: WasiView>(c: &mut Caller<'_, T>, fd: i32, iovs: i32, iovs_len: i32, offset: i64, out: i32) -> R {
     let ctx = ctx(c);
     let desc = ctx.fds.get(fd)?;
-    let f = file(&desc).map_err(|e| if e == BADF { SPIPE } else { e })?;
+    file(&desc).map_err(|e| if e == BADF { SPIPE } else { e })?;
     need(&desc, RIGHTS_FD_WRITE)?;
     let data = gather(ctx, &iovecs(ctx, iovs, iovs_len)?)?;
-    let n = f.write_at(&data, offset as u64)?;
+    let n = file_call(c, &desc, move |f| f.write_at(&data, offset as u64))?;
     ctx.memory.write_u32(out as u32, n as u32)?;
     Ok(())
 }
@@ -1155,7 +1179,7 @@ fn poll_oneoff<T: WasiView>(c: &mut Caller<'_, T>, subs: i32, events: i32, nsubs
                     (t, false) => t.unwrap_or(-1),
                 };
                 waits.push(Box::pin(async move {
-                    offload(move || wait_stdin(timeout)).await;
+                    blocking::run(move || wait_stdin(timeout)).await;
                 }));
             } else {
                 waits.push(Box::pin(reactor::ready(p.fd, p.eventtype == EVENTTYPE_FD_WRITE)));
@@ -1235,25 +1259,4 @@ fn wait_stdin(timeout_ms: i32) -> bool {
     let mut pfd = libc::pollfd { fd: libc::STDIN_FILENO, events: libc::POLLIN, revents: 0 };
     // SAFETY: one valid pollfd.
     unsafe { libc::poll(&mut pfd, 1, timeout_ms) > 0 }
-}
-
-/// Runs `f` on its own thread so the green thread, not a worker, waits for it.
-fn offload<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> impl Future<Output = R> + Send {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    std::thread::Builder::new()
-        .name("greent-wasi-blocking".into())
-        .spawn(move || {
-            let _ = tx.send(f());
-        })
-        .expect("spawn blocking thread");
-    Recv(rx)
-}
-
-struct Recv<R>(tokio::sync::oneshot::Receiver<R>);
-
-impl<R> Future for Recv<R> {
-    type Output = R;
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<R> {
-        Pin::new(&mut self.0).poll(cx).map(|r| r.expect("blocking thread finished"))
-    }
 }

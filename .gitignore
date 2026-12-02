@@ -3,3 +3,4 @@
 /vendor
 /target-linux
 /target-x86
+__pycache__/
