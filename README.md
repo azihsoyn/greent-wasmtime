@@ -111,7 +111,7 @@ cargo build --release
 ./target/release/greent --workers 4 guests/threads-basic/target/wasm32-wasip1-threads/release/threads_basic.wasm
 ```
 
-`greent [OPTIONS] <guest.wasm|guest.wat> [guest args...]`; `greent --help` lists the options. `--dir` and `--env` take the same syntax as the Wasmtime CLI. Environment variables named `GREENT_*` (see `src/main.rs`) toggle individual mechanisms for experiments.
+`greent [OPTIONS] <guest.wasm|guest.wat> [guest args...]`; `greent --help` lists the options. `--dir` and `--env` take the same syntax as the Wasmtime CLI. Like the Wasmtime CLI, greent caches compiled code on disk (in Wasmtime's cache directory), so later runs of the same program start without compiling it; `GREENT_CACHE=false` turns this off. Environment variables named `GREENT_*` (see `src/main.rs`) toggle individual mechanisms for experiments.
 
 | script | purpose |
 | --- | --- |

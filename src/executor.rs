@@ -2,6 +2,8 @@
 //!
 //! - A woken task goes to the waking worker's `runnext` slot (runs as soon as the
 //!   current task parks), so a handoff between two green threads stays on one core.
+//!   If the waker keeps running instead, an idle worker steals it after
+//!   `RUNNEXT_GRACE` (Go's `runqsteal` with `stealRunNextG`).
 //! - A preempted task goes to the global queue so busy workers even out.
 //! - Every `FAIRNESS_INTERVAL` ticks a worker looks at the global queue first and
 //!   runs its local queue before `runnext`, so a pair of threads handing off
@@ -25,9 +27,9 @@ use std::future::Future;
 use std::pin::Pin;
 use std::ptr::NonNull;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::task::{Context, Poll, Wake, Waker};
 
 use futures_task::{ArcWake, waker_ref};
@@ -44,6 +46,9 @@ const HANDOFF_LIMIT: u32 = FAIRNESS_INTERVAL;
 /// Rounds of re-checking every queue before a worker sleeps; avoids a sleep/wake
 /// syscall pair when work shows up within a few microseconds.
 const SPIN_ROUNDS: u32 = 64;
+/// How long a thief leaves a running worker's `runnext` task alone, so that a
+/// waker about to park can still run it on its own core (Go waits 3 us too).
+const RUNNEXT_GRACE: Duration = Duration::from_micros(3);
 
 const IDLE: u8 = 0;
 const SCHEDULED: u8 = 1;
@@ -159,6 +164,50 @@ pub struct ExecStats {
     pub restores: u64,
 }
 
+/// A worker's `runnext` task (an `Arc<Task>` turned into a raw pointer). Only
+/// the owning worker puts a task in; any worker may take it out.
+#[derive(Default)]
+#[repr(align(128))]
+struct RunNext(AtomicPtr<Task>);
+
+impl RunNext {
+    /// Owner only. Returns the task it displaces.
+    fn put(&self, t: Arc<Task>) -> Option<Arc<Task>> {
+        Self::arc(self.0.swap(Arc::into_raw(t).cast_mut(), Ordering::AcqRel))
+    }
+
+    fn take(&self) -> Option<Arc<Task>> {
+        Self::arc(self.0.swap(std::ptr::null_mut(), Ordering::AcqRel))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.load(Ordering::Relaxed).is_null()
+    }
+
+    /// Takes the task if it is still in the slot after `RUNNEXT_GRACE`.
+    fn steal(&self) -> Option<Arc<Task>> {
+        let seen = self.0.load(Ordering::Acquire);
+        if seen.is_null() {
+            return None;
+        }
+        let start = Instant::now();
+        while start.elapsed() < RUNNEXT_GRACE {
+            std::hint::spin_loop();
+            if self.0.load(Ordering::Relaxed) != seen {
+                return None;
+            }
+        }
+        let won = self.0.compare_exchange(seen, std::ptr::null_mut(), Ordering::AcqRel, Ordering::Relaxed);
+        Self::arc(won.unwrap_or(std::ptr::null_mut()))
+    }
+
+    fn arc(p: *mut Task) -> Option<Arc<Task>> {
+        // SAFETY: every non-null pointer in the slot came from `Arc::into_raw`,
+        // and swapping or exchanging it out hands that reference to the caller.
+        (!p.is_null()).then(|| unsafe { Arc::from_raw(p) })
+    }
+}
+
 #[derive(Default)]
 struct Sleeper {
     /// Set by the worker itself before it can ever go idle.
@@ -169,6 +218,7 @@ struct Sleeper {
 struct Shared {
     injector: Injector<Arc<Task>>,
     stealers: Vec<Stealer<Arc<Task>>>,
+    runnext: Vec<RunNext>,
     sleepers: Vec<Sleeper>,
     stats: Vec<WorkerStats>,
     /// Ids of sleeping workers; `idle_count` mirrors its length for a lock-free check.
@@ -188,25 +238,19 @@ impl Shared {
     fn schedule_woken(self: &Arc<Self>, task: Arc<Task>) {
         let local = match current_ctx().filter(|ctx| Arc::ptr_eq(&ctx.exec, self)) {
             Some(ctx) => {
-                if let Some(prev) = ctx.runnext.replace(Some(task)) {
+                if let Some(prev) = self.runnext[ctx.id].put(task) {
                     ctx.local.push(prev);
                 }
-                Ok(!ctx.local.is_empty())
+                None
             }
-            None => Err(task),
+            None => Some(task),
         };
-        match local {
-            // Only surplus work beyond the runnext slot is worth waking a sleeper for.
-            Ok(surplus) => {
-                if surplus {
-                    self.wake_one();
-                }
-            }
-            Err(task) => {
-                self.injector.push(task);
-                self.wake_one();
-            }
+        if let Some(task) = local {
+            self.injector.push(task);
         }
+        // Even for runnext: the waker may keep running, and then a woken
+        // spinner steals the task (Go's `ready` calls `wakep` the same way).
+        self.wake_one();
     }
 
     /// Wakes a sleeper as the new spinner, unless someone is already spinning.
@@ -237,7 +281,9 @@ impl Shared {
     }
 
     fn has_visible_work(&self) -> bool {
-        !self.injector.is_empty() || self.stealers.iter().any(|s| !s.is_empty())
+        !self.injector.is_empty()
+            || self.stealers.iter().any(|s| !s.is_empty())
+            || self.runnext.iter().any(|r| !r.is_empty())
     }
 }
 
@@ -249,7 +295,6 @@ struct WorkerCtx {
     id: usize,
     exec: Arc<Shared>,
     local: Worker<Arc<Task>>,
-    runnext: Cell<Option<Arc<Task>>>,
     /// The task that asked (`yield_to_global`) to be requeued on the global queue.
     requeue_global: Cell<*const Task>,
     /// The task whose poll is on this worker's stack (it owns the resumer frame
@@ -334,15 +379,17 @@ pub fn pick_handoff() -> Option<(HandoffTarget, NonNull<Context<'static>>)> {
 
 /// The runnext task, if it is a green thread with a parked fiber.
 fn claim_runnext(ctx: &WorkerCtx) -> Option<(HandoffTarget, NonNull<Context<'static>>)> {
-    let t = ctx.runnext.take()?;
-    // SAFETY: a task in this worker's runnext is SCHEDULED and owned by it.
+    let slot = &ctx.exec.runnext[ctx.id];
+    let t = slot.take()?;
+    // SAFETY: a task taken out of runnext is SCHEDULED and owned by the taker.
     let target = unsafe { *t.green.get() }.filter(|g| unsafe { g.is_parked() });
     let Some(target) = target else {
-        ctx.runnext.set(Some(t));
+        // Only this worker puts tasks in its slot, so it is still empty.
+        slot.put(t);
         return None;
     };
     if t.state.compare_exchange(SCHEDULED, RUNNING, Ordering::AcqRel, Ordering::Acquire).is_err() {
-        ctx.runnext.set(Some(t));
+        slot.put(t);
         return None;
     }
     restore_stack(&ctx.exec, &t);
@@ -493,6 +540,7 @@ impl Executor {
         let shared = Arc::new(Shared {
             injector: Injector::new(),
             stealers: locals.iter().map(Worker::stealer).collect(),
+            runnext: (0..workers).map(|_| RunNext::default()).collect(),
             sleepers: (0..workers).map(|_| Sleeper::default()).collect(),
             stats: (0..workers).map(|_| WorkerStats::default()).collect(),
             idle: Mutex::new(Vec::with_capacity(workers)),
@@ -645,18 +693,19 @@ fn steal_into(ctx: &WorkerCtx, src: impl Fn(&Worker<Arc<Task>>) -> Steal<Arc<Tas
 
 fn find_task(ctx: &WorkerCtx, tick: u32) -> Option<Arc<Task>> {
     let exec = &ctx.exec;
+    let runnext = &exec.runnext[ctx.id];
     if tick % FAIRNESS_INTERVAL == 0 {
         if let Some(t) = steal_into(ctx, |l| exec.injector.steal_batch_and_pop(l)) {
             return Some(t);
         }
         if let Some(t) = ctx.local.pop() {
-            if let Some(next) = ctx.runnext.take() {
+            if let Some(next) = runnext.take() {
                 ctx.local.push(next);
             }
             return Some(t);
         }
     }
-    if let Some(t) = ctx.runnext.take() {
+    if let Some(t) = runnext.take() {
         return Some(t);
     }
     if let Some(t) = ctx.local.pop() {
@@ -666,7 +715,9 @@ fn find_task(ctx: &WorkerCtx, tick: u32) -> Option<Arc<Task>> {
         return Some(t);
     }
     let n = exec.stealers.len();
-    let t = (1..n).find_map(|i| steal_into(ctx, |l| exec.stealers[(ctx.id + i) % n].steal_batch_and_pop(l)));
+    let t = (1..n)
+        .find_map(|i| steal_into(ctx, |l| exec.stealers[(ctx.id + i) % n].steal_batch_and_pop(l)))
+        .or_else(|| (1..n).find_map(|i| exec.runnext[(ctx.id + i) % n].steal()));
     if t.is_some() {
         inc(&exec.stats[ctx.id].steals);
     }
@@ -679,7 +730,6 @@ fn worker_loop(id: usize, exec: Arc<Shared>, local: Worker<Arc<Task>>) {
         id,
         exec: exec.clone(),
         local,
-        runnext: Cell::new(None),
         requeue_global: Cell::new(std::ptr::null()),
         owner: Cell::new(std::ptr::null()),
         owner_cx: Cell::new(None),
