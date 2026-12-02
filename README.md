@@ -35,14 +35,14 @@ On the aarch64 runner, Wasmtime 46 is as far from native as greent on Mandelbrot
 
 | connections | native: open / echo / RSS | greent, 1 worker | greent, 18 workers |
 | --- | --- | --- | --- |
-| 10,000 | 1.15 s / 134 ms / 120 MB | 1.17 s / 160 ms / 279 MB | 1.16 s / 85 ms / 271 MB |
-| 30,000 | 6.40 s / 275 ms / 360 MB | 5.42 s / 591 ms / 993 MB | 5.48 s / 473 ms / 942 MB |
-| 50,000 | 10.9 s / 448 ms / 600 MB | 10.9 s / 1.21 s / 1.64 GB | 9.55 s / 811 ms / 1.59 GB |
+| 10,000 | 1.15 s / 134 ms / 120 MB | 1.18 s / 128 ms / 236 MB | 1.15 s / 95 ms / 234 MB |
+| 30,000 | 6.40 s / 275 ms / 360 MB | 4.40 s / 527 ms / 732 MB | 6.46 s / 351 ms / 785 MB |
+| 50,000 | 10.9 s / 448 ms / 600 MB | 7.70 s / 994 ms / 1,248 MB | 8.60 s / 917 ms / 1,275 MB |
 
 - One greent worker holds 50,000 connections in a blocking `recv` at once: a call that would block parks only its green thread, and a reactor thread (epoll / kqueue) wakes it.
 - On macOS, the native server stops at 12,287 connections (`pthread_create` fails at the per-process thread limit); greent serves 15,000 on one worker (more needs more client source addresses than macOS loopback has).
 - Wasmtime 46 cannot run this program: its `--tcplisten` socket returns `EAGAIN` from a blocking `accept`, so a server written this way exits at once.
-- greent uses about 32 KB per connection against native's 12 KB (host fiber stack, Store and instance, and the guest's thread stack and TLS); reducing that is open work.
+- greent uses about 26 KB per connection against native's 12 KB. Measured with 10,000 idle connections: about 11 KB is the guest's own thread stack and TLS (wasi-libc allocates them with `malloc` in linear memory), 8 KB the host fiber stack, and 7 KB the Store and instance.
 
 Compute runs at native speed with preemption enabled (on Wasmtime 51 this needed a backport of [wasmtime#15331](https://github.com/bytecodealliance/wasmtime/pull/15331); `main` already has it).
 
@@ -63,6 +63,7 @@ Compute runs at native speed with preemption enabled (on Wasmtime 51 this needed
 | --- | --- |
 | `wasmtime-main-block-on-poll.patch` | `Caller::block_on_poll`: suspend the current fiber from a sync host function until a future is ready |
 | `wasmtime-main-fiber-handoff.patch`, `wasmtime-fiber-main-handoff.patch` | Switch directly from one fiber to another (aarch64 assembly) |
+| `wasmtime-store-memory.patch` | Less memory per Store: a shared memory's import module is built once instead of in every store, and small internal tables no longer reserve 16 entries up front |
 
 ## Install
 
