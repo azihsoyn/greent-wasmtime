@@ -16,13 +16,18 @@ run() { perl -e 'alarm 60; exec @ARGV' "$BIN" "$@" 2>&1; }
 fails=0; runs=0
 for w in 1 2 4 16; do
   for i in $(seq "$REPEATS"); do
-    for wl in basic wat wasifs wasifs-p1 "spawn 10000" "spawnloop 1000 20" "pingpong 100 1000" "cpu 64 20000000" "timeouts 50 200"; do
+    for wl in basic wat wasifs wasifs-p1 "spawn 10000" "spawnloop 1000 20" "pingpong 100 1000" "cpu 64 20000000" "timeouts 50 200" sleepers; do
       runs=$((runs + 1))
       case $wl in
         basic) out=$(run --workers $w $BASIC); want="threads=100 received=100 counter=100" ;;
         wat) out=$(run --workers $w --stats guests/wat/pingpong.wat); want="notify_calls=200200" ;;
         wasifs) out=$(run --workers $w --env GREENT_TEST=yes --dir "$WORK::/work" $FS 32); want="wasi-fs ok" ;;
         wasifs-p1) out=$(run --workers $w --env GREENT_TEST=yes --dir "$WORK::/work" $FS_P1 0); want="wasi-fs ok" ;;
+        # Parks of 3 ms with the compactor looking every 1 ms: stacks move out and back.
+        sleepers)
+          out=$(GREENT_COMPACT_MS=1 run --workers $w --stats $S sleepers 200 5)
+          printf '%s\n' "$out" | grep -q "compactions: [1-9]" || out="no stack was compacted: $out"
+          want="^sleepers " ;;
         *) set -- $wl; out=$(run --workers $w $S "$@"); want="$1 " ;;
       esac
       if ! printf '%s\n' "$out" | grep -q "$want"; then
