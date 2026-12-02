@@ -70,6 +70,9 @@ struct ThreadInstance {
 #[derive(Default)]
 pub struct Stats {
     pub threads_spawned: AtomicU64,
+    /// Spawned threads that have finished and merged their counters (or
+    /// failed to start); the main thread may return before the last ones do.
+    pub threads_done: AtomicU64,
     pub preemptions: AtomicU64,
     pub parks: AtomicU64,
     pub wait_not_equal: AtomicU64,
@@ -148,6 +151,19 @@ impl WasiView for Host {
 }
 
 impl Stats {
+    /// Waits up to `timeout` for every spawned thread to merge its counters;
+    /// returns how many are still running.
+    pub fn wait_for_threads(&self, timeout: Duration) -> u64 {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let running = self.threads_spawned.load(Ordering::Relaxed) - self.threads_done.load(Ordering::Acquire);
+            if running == 0 || Instant::now() >= deadline {
+                return running;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     fn merge(&self, l: &LocalStats) {
         self.notify_calls.fetch_add(l.notify_calls, Ordering::Relaxed);
         if !l.addrs.is_empty() {
@@ -207,7 +223,10 @@ fn spawn_thread(shared: &'static Shared, start_arg: i32) -> i32 {
             // every parked thread's task for the thread's whole life.
             None => match Box::pin(new_thread_instance(shared)).await {
                 Ok(t) => t,
-                Err(e) => return shared.set_exit(Err(e)),
+                Err(e) => {
+                    shared.stats.threads_done.fetch_add(1, Ordering::Release);
+                    return shared.set_exit(Err(e));
+                }
             },
         };
         thread.store.set_epoch_deadline(1);
@@ -218,6 +237,7 @@ fn spawn_thread(shared: &'static Shared, start_arg: i32) -> i32 {
         crate::executor::set_green(None);
         let local = std::mem::take(&mut thread.store.data_mut().local);
         shared.stats.merge(&local);
+        shared.stats.threads_done.fetch_add(1, Ordering::Release);
         let finished = result.is_ok();
         shared.set_exit(result);
         if finished && shared.tuning.reuse_instances {
