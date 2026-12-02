@@ -134,6 +134,35 @@ fn cpu(threads: u64, work: u64) {
     }
 }
 
+fn mix(seed: u64, k: u64) -> u64 {
+    (seed ^ k.wrapping_mul(0x9e37_79b9_7f4a_7c15)).wrapping_mul(0xbf58_476d_1ce4_e5b9).rotate_left(k as u32 + 7)
+}
+
+/// T threads each sleep ROUNDS times for 3 ms while holding values computed
+/// before the sleep, then check them. A host's native frames keep those values
+/// across the call, so a parked thread whose stack the runtime moved out and
+/// back (greent's stack compaction) must get every one of them back intact.
+fn sleepers(threads: u64, rounds: u64) {
+    let handles: Vec<_> = (0..threads)
+        .map(|t| {
+            spawn(move || {
+                for r in 0..rounds {
+                    let seed = std::hint::black_box(t << 32 | r);
+                    let v = [mix(seed, 1), mix(seed, 2), mix(seed, 3), mix(seed, 4), mix(seed, 5), mix(seed, 6)];
+                    thread::sleep(std::time::Duration::from_millis(3));
+                    let again = std::hint::black_box(t << 32 | r);
+                    for (k, &x) in v.iter().enumerate() {
+                        assert_eq!(x, mix(again, k as u64 + 1), "thread {t} round {r} value {k}");
+                    }
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let started = Instant::now();
@@ -144,7 +173,8 @@ fn main() {
         Some("cpu") => cpu(arg(&args, 2), arg(&args, 3)),
         Some("timeouts") => timeouts(arg(&args, 2), arg(&args, 3)),
         Some("starve") => starve(arg(&args, 2), arg(&args, 3)),
-        _ => panic!("usage: stress spawn N | spawnloop N ROUNDS | pingpong PAIRS ROUNDS | cpu THREADS WORK | timeouts PAIRS ROUNDS"),
+        Some("sleepers") => sleepers(arg(&args, 2), arg(&args, 3)),
+        _ => panic!("usage: stress spawn N | spawnloop N ROUNDS | pingpong PAIRS ROUNDS | cpu THREADS WORK | timeouts PAIRS ROUNDS | sleepers THREADS ROUNDS"),
     }
     println!("{} {:?}", args[1..].join(" "), started.elapsed());
 }

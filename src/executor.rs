@@ -15,14 +15,19 @@
 //!   owner's "chain" and stays owned by this worker (RUNNING / NOTIFIED, never
 //!   queued) until the owner's poll returns, because only then has the resumer
 //!   frame on this worker's stack gone away.
+//! - Stack compaction: a green thread parked for a while has the live part of
+//!   its fiber stack copied to the heap and the stack's pages returned to the
+//!   OS (`compact_idle`); the worker that next runs it copies the stack back
+//!   first (`restore_stack`).
 
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::future::Future;
 use std::pin::Pin;
 use std::ptr::NonNull;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering, fence};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
 use std::task::{Context, Poll, Wake, Waker};
 
 use futures_task::{ArcWake, waker_ref};
@@ -45,6 +50,13 @@ const SCHEDULED: u8 = 1;
 const RUNNING: u8 = 2;
 const NOTIFIED: u8 = 3;
 const DONE: u8 = 4;
+/// Owned by the compactor; a wake is recorded and acted on when it finishes.
+const COMPACTING: u8 = 5;
+const COMPACTING_NOTIFIED: u8 = 6;
+
+/// A task parked through this many compactor passes gets its stack compacted
+/// (with the default interval: idle for 100 to 200 ms).
+const COMPACT_AFTER_PASSES: u32 = 2;
 
 type BoxFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 
@@ -70,6 +82,24 @@ struct Task {
     /// Worker whose chain (or poll) holds this task, `NO_WORKER` otherwise; lets
     /// a wake on that worker queue it for a handoff without scanning the chain.
     chain_worker: AtomicUsize,
+    /// An address inside the task's fiber stack, recorded when it last parked
+    /// (`note_stack`); 0 until then.
+    stack_hint: AtomicUsize,
+    /// Compactor pass during which the task last went IDLE.
+    idle_pass: AtomicU32,
+    /// The fiber stack's contents while compacted. Written by the compactor
+    /// (COMPACTING) and taken by the worker that next runs the task.
+    saved: UnsafeCell<Option<crate::stack_cache::Saved>>,
+}
+
+impl Drop for Task {
+    fn drop(&mut self) {
+        // Dropping the future may resume the fiber to unwind it.
+        if let Some(saved) = self.saved.get_mut().take() {
+            // SAFETY: the future, and so the fiber's stack, is still alive.
+            unsafe { saved.restore() };
+        }
+    }
 }
 
 const NO_WORKER: usize = usize::MAX;
@@ -93,6 +123,7 @@ impl Task {
             let next = match s {
                 IDLE => SCHEDULED,
                 RUNNING => NOTIFIED,
+                COMPACTING => COMPACTING_NOTIFIED,
                 _ => return,
             };
             match this.state.compare_exchange_weak(s, next, Ordering::AcqRel, Ordering::Acquire) {
@@ -124,6 +155,8 @@ pub struct ExecStats {
     pub sleeps: u64,
     pub wakes_sent: u64,
     pub handoffs: u64,
+    pub compactions: u64,
+    pub restores: u64,
 }
 
 #[derive(Default)]
@@ -143,6 +176,12 @@ struct Shared {
     idle_count: AtomicUsize,
     /// Workers currently searching for work (Go's `nmspinning`).
     spinning: AtomicUsize,
+    /// Every spawned task, for the compactor; `None` when compaction is off.
+    tasks: Option<Mutex<Vec<Weak<Task>>>>,
+    /// Compactor passes so far.
+    pass: AtomicU32,
+    compactions: AtomicU64,
+    restores: AtomicU64,
 }
 
 impl Shared {
@@ -306,6 +345,7 @@ fn claim_runnext(ctx: &WorkerCtx) -> Option<(HandoffTarget, NonNull<Context<'sta
         ctx.runnext.set(Some(t));
         return None;
     }
+    restore_stack(&ctx.exec, &t);
     // SAFETY: the task is now RUNNING and owned by this worker.
     let cx = unsafe {
         let waker = &mut *t.handoff_waker.get();
@@ -347,6 +387,66 @@ fn claim_notified(ctx: &WorkerCtx) -> Option<(HandoffTarget, NonNull<Context<'st
     None
 }
 
+/// Called on a green thread's fiber as it parks: remembers where its stack is,
+/// for the compactor. No-op off greent workers.
+pub fn note_stack(addr: usize) {
+    if let Some(ctx) = current_ctx() {
+        let t = ctx.current.get();
+        if !t.is_null() {
+            // SAFETY: the current task is owned by this worker and alive.
+            unsafe { (*t).stack_hint.store(addr, Ordering::Relaxed) };
+        }
+    }
+}
+
+/// Copies a compacted task's stack back; the caller has just made the task
+/// RUNNING and is about to resume its fiber.
+fn restore_stack(exec: &Shared, task: &Task) {
+    // SAFETY: the RUNNING task is owned by the calling worker.
+    if let Some(saved) = unsafe { (*task.saved.get()).take() } {
+        // SAFETY: the task's future, and so its fiber stack, is alive.
+        unsafe { saved.restore() };
+        exec.restores.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// One compactor pass: compacts the stacks of tasks that stayed IDLE since
+/// `COMPACT_AFTER_PASSES` passes ago.
+fn compact_idle(exec: &Arc<Shared>) {
+    let pass = exec.pass.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    let Some(tasks) = &exec.tasks else { return };
+    let mut candidates = Vec::new();
+    tasks.lock().unwrap().retain(|w| {
+        let Some(t) = w.upgrade() else { return false };
+        if t.state.load(Ordering::Relaxed) == IDLE
+            && t.stack_hint.load(Ordering::Relaxed) != 0
+            && pass.wrapping_sub(t.idle_pass.load(Ordering::Relaxed)) >= COMPACT_AFTER_PASSES
+        {
+            candidates.push(t);
+        }
+        true
+    });
+    for t in candidates {
+        if t.state.compare_exchange(IDLE, COMPACTING, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            continue;
+        }
+        // Cleared so the task is not picked again until it parks anew.
+        let hint = t.stack_hint.swap(0, Ordering::Relaxed);
+        // SAFETY: COMPACTING keeps every worker away from the task, so its fiber
+        // stays suspended, and the hint was recorded by that fiber.
+        if let Some(saved) = unsafe { crate::stack_cache::compact(hint) } {
+            // SAFETY: the compactor owns the task while COMPACTING.
+            unsafe { *t.saved.get() = Some(saved) };
+            exec.compactions.fetch_add(1, Ordering::Relaxed);
+        }
+        if t.state.compare_exchange(COMPACTING, IDLE, Ordering::Release, Ordering::Relaxed).is_err() {
+            // Woken meanwhile (COMPACTING_NOTIFIED).
+            t.state.store(SCHEDULED, Ordering::Release);
+            exec.schedule_woken(t);
+        }
+    }
+}
+
 /// After the owner's poll: give up the chain members. A parked, un-notified
 /// member goes idle; a notified one, or one whose fiber finished while handed
 /// to (its next poll returns the result), is queued.
@@ -364,6 +464,7 @@ fn release_chain(ctx: &WorkerCtx) {
             *t.handoff_waker.get() = None;
             (*t.green.get()).is_some_and(|g| g.is_parked())
         };
+        t.idle_pass.store(ctx.exec.pass.load(Ordering::Relaxed), Ordering::Relaxed);
         if parked && t.state.compare_exchange(RUNNING, IDLE, Ordering::AcqRel, Ordering::Acquire).is_ok() {
             continue;
         }
@@ -385,7 +486,9 @@ pub struct Executor {
 }
 
 impl Executor {
-    pub fn new(workers: usize) -> Arc<Self> {
+    /// `compact_every`: how often the compactor looks for parked tasks to
+    /// compact; `None` turns compaction off.
+    pub fn new(workers: usize, compact_every: Option<Duration>) -> Arc<Self> {
         let locals: Vec<Worker<Arc<Task>>> = (0..workers).map(|_| Worker::new_fifo()).collect();
         let shared = Arc::new(Shared {
             injector: Injector::new(),
@@ -395,7 +498,21 @@ impl Executor {
             idle: Mutex::new(Vec::with_capacity(workers)),
             idle_count: AtomicUsize::new(0),
             spinning: AtomicUsize::new(0),
+            tasks: compact_every.map(|_| Mutex::new(Vec::new())),
+            pass: AtomicU32::new(0),
+            compactions: AtomicU64::new(0),
+            restores: AtomicU64::new(0),
         });
+        if let Some(every) = compact_every {
+            let exec = shared.clone();
+            std::thread::Builder::new()
+                .name("greent-compactor".into())
+                .spawn(move || loop {
+                    std::thread::sleep(every);
+                    compact_idle(&exec);
+                })
+                .expect("spawn compactor");
+        }
         for (id, local) in locals.into_iter().enumerate() {
             let exec = shared.clone();
             std::thread::Builder::new()
@@ -416,6 +533,8 @@ impl Executor {
             t.wakes_sent += s.wakes_sent.load(Ordering::Relaxed);
             t.handoffs += s.handoffs.load(Ordering::Relaxed);
         }
+        t.compactions = self.shared.compactions.load(Ordering::Relaxed);
+        t.restores = self.shared.restores.load(Ordering::Relaxed);
         t
     }
 
@@ -429,7 +548,13 @@ impl Executor {
             handoff_waker: UnsafeCell::new(None),
             handoff_cx: UnsafeCell::new(None),
             chain_worker: AtomicUsize::new(NO_WORKER),
+            stack_hint: AtomicUsize::new(0),
+            idle_pass: AtomicU32::new(0),
+            saved: UnsafeCell::new(None),
         });
+        if let Some(tasks) = &self.shared.tasks {
+            tasks.lock().unwrap().push(Arc::downgrade(&task));
+        }
         self.shared.schedule_woken(task);
     }
 
@@ -470,6 +595,7 @@ fn run_task(ctx: &WorkerCtx, task: Arc<Task>) {
         }
     }
     // Borrowed waker: no refcount traffic unless a future clones it to keep it.
+    restore_stack(&ctx.exec, &task);
     let waker = waker_ref(&task);
     let mut cx = Context::from_waker(&waker);
     // SAFETY: this worker owns the RUNNING state, so nobody else touches the future.
@@ -493,6 +619,7 @@ fn run_task(ctx: &WorkerCtx, task: Arc<Task>) {
         task.state.store(DONE, Ordering::Release);
         return;
     }
+    task.idle_pass.store(ctx.exec.pass.load(Ordering::Relaxed), Ordering::Relaxed);
     if task.state.compare_exchange(RUNNING, IDLE, Ordering::AcqRel, Ordering::Acquire).is_ok() {
         return;
     }
