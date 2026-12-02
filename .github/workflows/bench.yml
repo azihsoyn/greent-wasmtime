@@ -95,6 +95,24 @@ jobs:
       - name: Build benchmark guests
         run: guests/cbench/build.sh
 
+      # TEMPORARY: inspect the x86_64 crash with the pinned store context.
+      - name: Debug pinned crash
+        if: matrix.os == 'ubuntu-24.04'
+        shell: bash
+        run: |
+          sudo apt-get install -y -q gdb > /dev/null
+          grep -m1 '^flags' /proc/cpuinfo
+          sudo sysctl -w kernel.core_pattern="$PWD/core.%p"
+          ulimit -c unlimited
+          GREENT_PINNED_REG=true target/release/greent guests/cbench/out/bench-wasip1-threads.wasm spawn 10 || echo "exit=$?"
+          GREENT_PINNED_REG=true RUST_BACKTRACE=1 target/release/greent --workers 1 guests/cbench/out/bench-wasip1-threads.wasm spawn 10 || echo "exit=$?"
+          for c in core.*; do
+            gdb -q -batch -ex "info registers" -ex "x/16i \$pc-32" -ex "bt 30" -ex "thread apply all bt 8" target/release/greent "$c" 2>&1 | head -150
+            break
+          done
+      - name: Stop after debugging
+        run: exit 1
+
       - name: Run benchmark
         shell: bash
         env:
