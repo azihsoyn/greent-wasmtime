@@ -44,6 +44,21 @@ On the aarch64 runner, Wasmtime 46 is as far from native as greent on Mandelbrot
 - Wasmtime 46 cannot run this program: its `--tcplisten` socket returns `EAGAIN` from a blocking `accept`, so a server written this way exits at once.
 - greent uses about 26 KB per connection against native's 12 KB while every connection is active (the RSS above is the peak, when all of them echo at once). A connection idle for more than 100-200 ms uses about 20 KB: greent copies the 2-3 KB its parked fiber stack actually uses to the heap and returns the stack's pages to the OS. Of the rest, measured with 10,000 idle connections, about 11 KB is the guest's own thread stack and TLS (wasi-libc allocates them with `malloc` in linear memory) and 7 KB the Store and instance.
 
+### Existing threaded programs
+
+- **zstd**: the zstd 1.5.7 command-line tool, built from unmodified source with pthreads (`guests/zstd/build.sh`; wasi-libc has no `chown`, which becomes a no-op). `zstd -T8` compresses on 8 threads under greent, and the output is byte-identical to the native zstd's. Compressing 143 MB of Rust source at level 12, median of 3 runs on the 18-core Apple Silicon machine:
+
+  | threads | native | wasmtime 46 | greent |
+  | --- | --- | --- | --- |
+  | 1 (`-T1`) | 487 ms | 643 ms | 770 ms |
+  | 4 (`-T4`) | 196 ms | 268 ms | 341 ms |
+  | 8 (`-T8`) | 147 ms | 217 ms | 283 ms |
+
+  Most of greent's gap to Wasmtime 46 is the epoch check that makes preemption possible: with `GREENT_EPOCH=false`, `-T1` takes 682 ms.
+- **rayon**: parallel iterators, a parallel sort, `join`, `scope`, `broadcast` and nested thread pools run unchanged (`guests/rayon`). WASI cannot report the number of CPUs, so rayon starts one thread unless `RAYON_NUM_THREADS` is set (`greent --env RAYON_NUM_THREADS=8 ...`).
+
+CI builds both and runs them in `scripts/check.sh`.
+
 Compute runs at native speed with preemption enabled (on Wasmtime 51 this needed a backport of [wasmtime#15331](https://github.com/bytecodealliance/wasmtime/pull/15331); `main` already has it).
 
 ## How it works
@@ -79,7 +94,7 @@ cd greent-x86_64-linux
 ./greent --help
 ```
 
-Each archive has prebuilt example programs in `examples/` (thread stress tests, a Mandelbrot renderer, WASI file system checks); `examples/README.md` explains them.
+Each archive has prebuilt example programs in `examples/` (thread stress tests, a Mandelbrot renderer, WASI file system checks, a TCP echo server, rayon); `examples/README.md` explains them.
 
 The macOS binary is not signed. If macOS refuses to run it after a browser download, remove the quarantine attribute with `xattr -d com.apple.quarantine greent`.
 
@@ -100,7 +115,8 @@ cargo build --release
 
 | script | purpose |
 | --- | --- |
-| `scripts/check.sh` | correctness battery across worker counts (needs `guests/stress`, `guests/threads-basic` and `guests/wasi-fs` built for `wasm32-wasip1-threads`, and `guests/wasi-fs` also for `wasm32-wasip1`; CI runs it on Linux x86_64, Linux aarch64 and macOS aarch64) |
+| `scripts/check.sh` | correctness battery across worker counts (needs `guests/stress`, `guests/threads-basic`, `guests/wasi-fs`, `guests/net-echo` and `guests/rayon` built for `wasm32-wasip1-threads`, and `guests/wasi-fs` and `guests/net-echo` also for `wasm32-wasip1`; the zstd round trip runs when `guests/zstd/build.sh` has been run; CI runs it on Linux x86_64, Linux aarch64 and macOS aarch64) |
+| `guests/zstd/build.sh` | builds zstd 1.5.7 from unmodified source for `wasm32-wasip1-threads` (needs wasi-sdk 34+) |
 | `scripts/c10k.sh` | the thread-per-connection server comparison above (needs `guests/cbench/build.sh` output) |
 | `scripts/wasi-testsuite.sh` | runs the WASI preview 1 tests of wasi-testsuite (pinned commit) against greent; needs `python3` |
 | `scripts/demo-mandelbrot.sh` | renders Mandelbrot natively and on greent, and checks that the images are byte-identical |

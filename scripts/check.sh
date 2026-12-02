@@ -9,6 +9,9 @@ BASIC=guests/threads-basic/target/wasm32-wasip1-threads/release/threads_basic.wa
 FS=guests/wasi-fs/target/wasm32-wasip1-threads/release/wasi_fs.wasm
 # The same checks built for wasm32-wasip1 (no threads, the module defines its own memory).
 FS_P1=guests/wasi-fs/target/wasm32-wasip1/release/wasi_fs.wasm
+RAYON=guests/rayon/target/wasm32-wasip1-threads/release/rayon_guest.wasm
+# Built by guests/zstd/build.sh (needs wasi-sdk); skipped with a notice when absent.
+ZSTD=guests/zstd/out/zstd.wasm
 # Preopened as /work for the WASI file system checks; the guest leaves it empty.
 WORK=$(mktemp -d)
 BIN=${GREENT_BIN:-./target/release/greent}
@@ -16,7 +19,7 @@ run() { perl -e 'alarm 60; exec @ARGV' "$BIN" "$@" 2>&1; }
 fails=0; runs=0
 for w in 1 2 4 16; do
   for i in $(seq "$REPEATS"); do
-    for wl in basic wat wasifs wasifs-p1 "spawn 10000" "spawnloop 1000 20" "pingpong 100 1000" "cpu 64 20000000" "timeouts 50 200" sleepers; do
+    for wl in basic wat wasifs wasifs-p1 "spawn 10000" "spawnloop 1000 20" "pingpong 100 1000" "cpu 64 20000000" "timeouts 50 200" sleepers "rayon 3" "rayon 64"; do
       runs=$((runs + 1))
       case $wl in
         basic) out=$(run --workers $w $BASIC); want="threads=100 received=100 counter=100" ;;
@@ -28,6 +31,8 @@ for w in 1 2 4 16; do
           out=$(GREENT_COMPACT_MS=1 run --workers $w --stats $S sleepers 200 5)
           printf '%s\n' "$out" | grep -q "compactions: [1-9]" || out="no stack was compacted: $out"
           want="^sleepers " ;;
+        # WASI has no CPU count, so rayon's pool size comes from RAYON_NUM_THREADS.
+        rayon*) set -- $wl; out=$(run --workers $w --env RAYON_NUM_THREADS=$2 $RAYON 2); want="^rayon threads=$2 " ;;
         *) set -- $wl; out=$(run --workers $w $S "$@"); want="$1 " ;;
       esac
       if ! printf '%s\n' "$out" | grep -q "$want"; then
@@ -74,6 +79,25 @@ out=$(printf 'hello\n' | perl -e 'alarm 60; exec @ARGV' "$BIN" --workers 1 $FS c
 if [ "$out" != "$(printf 'hello\ncopied=6')" ]; then
   fails=$((fails + 1))
   echo "FAIL stdin:"; printf '%s\n' "$out" | tail -5
+fi
+# Unmodified zstd, compressing with 8 threads in 1 MiB jobs; the round trip must
+# give back the input, and the host's zstd (if any) must decode the output.
+if [ -f "$ZSTD" ]; then
+  cat "$BIN" "$BIN" > "$WORK/in"
+  for w in 1 16; do
+    runs=$((runs + 1))
+    out=$(run --workers $w --dir "$WORK::/w" $ZSTD -q -f -T8 --block-size=1MiB /w/in -o /w/in.zst &&
+      run --workers $w --dir "$WORK::/w" $ZSTD -q -f -d /w/in.zst -o /w/back)
+    if [ $? -ne 0 ] || ! cmp -s "$WORK/in" "$WORK/back" ||
+      { command -v zstd > /dev/null && ! zstd -q -d -c "$WORK/in.zst" | cmp -s - "$WORK/in"; }; then
+      fails=$((fails + 1))
+      echo "FAIL zstd workers=$w:"; printf '%s\n' "$out" | tail -5
+    fi
+    rm -f "$WORK/in.zst" "$WORK/back"
+  done
+  rm "$WORK/in"
+else
+  echo "skip zstd: $ZSTD not built (guests/zstd/build.sh)"
 fi
 rmdir "$WORK"
 echo "runs=$runs failures=$fails"
