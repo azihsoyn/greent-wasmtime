@@ -125,7 +125,7 @@ fn main() {
     let sleepers: Vec<_> = (0..threads).map(|_| thread::spawn(|| thread::sleep(SLEEP))).collect();
     sleepers.into_iter().for_each(|h| h.join().unwrap());
     let slept = t.elapsed();
-    check(slept >= SLEEP && slept < SLEEP * 4, "sleep in every thread at once");
+    check(slept >= SLEEP && slept < SLEEP * 4, &format!("sleep in every thread at once (took {slept:?})"));
 
     fs::remove_dir_all(ROOT).unwrap();
     check(fs::metadata(ROOT).is_err(), "remove_dir_all");

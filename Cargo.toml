@@ -35,6 +35,7 @@ wat = "1.263.0"
 wasmtime = { path = "vendor/wasmtime-src/crates/wasmtime", default-features = false, features = [
     "anyhow",
     "async",
+    "cache",
     "cranelift",
     "runtime",
     "std",

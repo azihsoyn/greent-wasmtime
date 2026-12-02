@@ -273,6 +273,11 @@ fn main() -> wasmtime::Result<()> {
         .wasm_threads(true)
         .shared_memory(true)
         .epoch_interruption(env_flag("GREENT_EPOCH", true)?);
+    // Compiled code is cached on disk the way the Wasmtime CLI does (same
+    // default location), so a second run skips compilation.
+    if env_flag("GREENT_CACHE", true)? {
+        config.cache(Some(wasmtime::Cache::from_file(None)?));
+    }
     if env_flag("GREENT_STACK_CACHE", true)? {
         let cache = Arc::new(greent_wasmtime::stack_cache::StackCache::default());
         config.with_host_stack(Arc::new(greent_wasmtime::stack_cache::CachedStackCreator(cache)));
