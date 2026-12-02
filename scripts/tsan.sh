@@ -18,6 +18,11 @@ runs=0
 if ! GREENT_CACHE=false timeout 600 "$T" --workers 1 guests/wat/writes-table.wat > "$OUT" 2>&1; then
   echo "FAIL without threads:"; tail -20 "$OUT"
 fi
+# Threads without greent's own stack tricks (handoff, compaction, stack cache).
+if ! GREENT_HANDOFF=false GREENT_COMPACT_MS=0 GREENT_STACK_CACHE=false GREENT_CACHE=false \
+  timeout 600 "$T" --workers 4 "$S" spawn 200 > "$OUT" 2>&1; then
+  echo "FAIL threads without handoff, compaction or stack cache:"; tail -20 "$OUT"
+fi
 for shared in false true; do
   for args in "$S spawn 200" "$S pingpong 10 200" "guests/wat/thread-globals.wat" \
     "$S deepstack 20 3" "$S timeouts 10 20" "$S sleepers 8 4"; do

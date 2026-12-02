@@ -127,15 +127,17 @@ jobs:
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown --target wasm32-wasip1 --target wasm32-wasip1-threads
           rustup default "$RUST_TOOLCHAIN"
 
+      # Outside vendor/: restoring a cache there would make the vendor script
+      # think Wasmtime is already fetched.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
-            vendor/wasmtime-src/target
+            target-wast
           key: wast-${{ matrix.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('patches/**', 'scripts/vendor-wasmtime.sh') }}
 
       - name: Vendor patched wasmtime
         run: scripts/vendor-wasmtime.sh
 
       - name: wast suite with the pinned store context
-        run: scripts/wasmtime-wast.sh
+        run: CARGO_TARGET_DIR="$PWD/target-wast" scripts/wasmtime-wast.sh
