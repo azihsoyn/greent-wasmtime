@@ -142,14 +142,14 @@ fn parse_args() -> wasmtime::Result<Option<Args>> {
     Ok(Some(Args { workers, tick, stats, metrics, path, wasi }))
 }
 
-/// Direct fiber-to-fiber switching is implemented only for aarch64 unix (see
-/// patches/wasmtime-fiber-main-handoff.patch).
-const HANDOFF_SUPPORTED: bool = cfg!(all(unix, target_arch = "aarch64"));
+/// Direct fiber-to-fiber switching is implemented for aarch64 and x86_64 unix
+/// (see patches/wasmtime-fiber-main-handoff.patch).
+const HANDOFF_SUPPORTED: bool = cfg!(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")));
 
 fn handoff_flag() -> wasmtime::Result<bool> {
     let on = env_flag("GREENT_HANDOFF", HANDOFF_SUPPORTED)?;
     if on && !HANDOFF_SUPPORTED {
-        wasmtime::bail!("GREENT_HANDOFF=true needs aarch64 unix");
+        wasmtime::bail!("GREENT_HANDOFF=true needs aarch64 or x86_64 unix");
     }
     Ok(on)
 }

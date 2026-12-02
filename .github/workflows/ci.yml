@@ -19,7 +19,6 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # x86_64 has no direct fiber handoff, so it also covers the scheduler fallback.
         include:
           - os: ubuntu-24.04
             wasi_sdk: x86_64-linux
@@ -90,6 +89,6 @@ jobs:
       - name: WASI test suite (preview 1)
         run: scripts/wasi-testsuite.sh
 
+      # The scheduler path that fiber handoff skips, on every platform.
       - name: Correctness battery without fiber handoff
-        if: runner.arch == 'ARM64'
         run: GREENT_HANDOFF=false scripts/check.sh 1

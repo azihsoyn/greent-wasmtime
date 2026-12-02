@@ -69,7 +69,7 @@ index 3f8676d8..f473b9a6 100644
 +    /// `to` exactly as `resume_fiber` would, and switch to it directly. `to`
 +    /// inherits this fiber's resumer. Returns once this fiber is resumed again,
 +    /// by `resume_fiber` or by another handoff.
-+    #[cfg(all(unix, target_arch = "aarch64"))]
++    #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
 +    fn handoff(
 +        &mut self,
 +        store: &mut StoreOpaque,
@@ -108,14 +108,14 @@ index 3f8676d8..f473b9a6 100644
 +        Ok(())
 +    }
 +
-+    #[cfg(not(all(unix, target_arch = "aarch64")))]
++    #[cfg(not(all(unix, any(target_arch = "aarch64", target_arch = "x86_64"))))]
 +    fn handoff(
 +        &mut self,
 +        _store: &mut StoreOpaque,
 +        _to: HandoffTarget,
 +        _cx: NonNull<Context<'static>>,
 +    ) -> Result<()> {
-+        unreachable!("greent handoff is only implemented on aarch64 unix")
++        unreachable!("greent handoff is only implemented on aarch64 and x86_64 unix")
 +    }
 +
      /// Suspend this fiber with `yield_` as the reason.
