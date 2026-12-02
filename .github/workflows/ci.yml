@@ -92,3 +92,7 @@ jobs:
       # The scheduler path that fiber handoff skips, on every platform.
       - name: Correctness battery without fiber handoff
         run: GREENT_HANDOFF=false scripts/check.sh 1
+
+      # Every thread running the main thread's instance (docs/09).
+      - name: Correctness battery with a shared instance
+        run: GREENT_SHARED_INSTANCE=true scripts/check.sh 1

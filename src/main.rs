@@ -260,7 +260,7 @@ fn raise_fd_limit() {
 fn main() -> wasmtime::Result<()> {
     let Some(args) = parse_args()? else { return Ok(()) };
     raise_fd_limit();
-    let tuning = runtime::Tuning {
+    let mut tuning = runtime::Tuning {
         reset_deadline_on_resume: env_flag("GREENT_RESET_DEADLINE", true)?,
         parker_shards: env_flag("GREENT_PARKER_SHARDS", DEFAULT_PARKER_SHARDS)?,
         trace_addrs: env_flag("GREENT_TRACE_ADDRS", false)?,
@@ -271,7 +271,8 @@ fn main() -> wasmtime::Result<()> {
         shared_instance: env_flag("GREENT_SHARED_INSTANCE", false)?,
     };
     let source = std::fs::read(&args.path).map_err(|e| wasmtime::Error::msg(format!("cannot read {}: {e}", args.path)))?;
-    let (wasm, replaced) = rewrite::rewrite(&wat::parse_bytes(&source)?)?;
+    let rewritten = rewrite::rewrite(&wat::parse_bytes(&source)?)?;
+    let (wasm, replaced) = (rewritten.wasm, rewritten.replaced);
 
     let mut config = Config::new();
     config
@@ -295,6 +296,17 @@ fn main() -> wasmtime::Result<()> {
     }
     let engine = Engine::new(&config)?;
     let module = Module::new(&engine, &wasm)?;
+    if tuning.shared_instance {
+        let shareable = if rewritten.writes_tables {
+            Err(wasmtime::Error::msg("the module writes tables"))
+        } else {
+            module.check_shareable_instance()
+        };
+        if let Err(why) = shareable {
+            eprintln!("greent: not sharing the instance between threads: {why}");
+            tuning.shared_instance = false;
+        }
+    }
     // For reading the generated machine code (it is an ELF: llvm-objdump -d).
     if let Ok(path) = std::env::var("GREENT_SAVE_CODE") {
         std::fs::write(path, module.serialize()?)?;

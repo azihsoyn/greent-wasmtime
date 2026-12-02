@@ -583,13 +583,43 @@ index db0df1a..75e31fc 100644
  
          // At this point the instance is created and stored within the store,
 diff --git a/crates/wasmtime/src/runtime/module.rs b/crates/wasmtime/src/runtime/module.rs
-index ea39b5e..34faaa9 100644
+index ea39b5e..ab5ff1d 100644
 --- a/crates/wasmtime/src/runtime/module.rs
 +++ b/crates/wasmtime/src/runtime/module.rs
-@@ -662,6 +662,20 @@ impl Module {
+@@ -662,6 +662,50 @@ impl Module {
          &self.inner.code
      }
  
++    /// greent patch: whether an instance of this module can be shared by
++    /// several stores (`Store::adopt_shared_module`) without changing what
++    /// any thread observes: every mutable global must be per-thread and every
++    /// memory shared. It does not look at code, so instructions that write
++    /// tables (`table.set`, `table.grow`, `table.fill`, `table.copy`,
++    /// `table.init`, `elem.drop`) are the caller's to rule out.
++    pub fn check_shareable_instance(&self) -> Result<()> {
++        ensure!(
++            self.engine().tunables().pinned_store_context,
++            "sharing an instance needs Config::pinned_store_context"
++        );
++        let env = self.env_module();
++        let mutable = env
++            .globals
++            .values()
++            .skip(env.num_imported_globals)
++            .filter(|g| g.mutability)
++            .count();
++        ensure!(
++            mutable == env.thread_globals.len(),
++            "only the first {} mutable non-v128 globals can be per-thread, and this module has {mutable} mutable globals",
++            wasmtime_environ::NUM_THREAD_GLOBALS
++        );
++        ensure!(
++            env.memories.values().all(|m| m.shared),
++            "every memory of a shared instance must be a shared memory"
++        );
++        Ok(())
++    }
++
 +    /// greent patch: the `VMStoreContext::thread_globals` slot of the
 +    /// exported global `name`, when compiled with `pinned_store_context`.
 +    pub fn thread_global_slot(&self, name: &str) -> Option<u32> {
@@ -608,7 +638,7 @@ index ea39b5e..34faaa9 100644
          self.compiled_module().module()
      }
 diff --git a/crates/wasmtime/src/runtime/store.rs b/crates/wasmtime/src/runtime/store.rs
-index ec8da7c..726492f 100644
+index ec8da7c..c6a1513 100644
 --- a/crates/wasmtime/src/runtime/store.rs
 +++ b/crates/wasmtime/src/runtime/store.rs
 @@ -486,6 +486,12 @@ pub struct StoreOpaque {
@@ -644,7 +674,7 @@ index ec8da7c..726492f 100644
              gc_store.gc_heap.get_mut().enter_no_gc_scope();
              true
          } else {
-@@ -774,6 +782,69 @@ enum StoreInstanceKind {
+@@ -774,6 +782,71 @@ enum StoreInstanceKind {
  }
  
  impl<T> Store<T> {
@@ -653,6 +683,7 @@ index ec8da7c..726492f 100644
 +    /// `Config::pinned_store_context`), by taking their raw `funcref` with
 +    /// `Func::from_raw`. Registers the module for traps and backtraces and
 +    /// gives this store's thread globals the module's initial values.
++    /// Refuses modules that `Module::check_shareable_instance` refuses.
 +    ///
 +    /// The owning store must outlive every call this store makes into it.
 +    pub fn adopt_shared_module(&mut self, module: &crate::Module) -> crate::Result<()> {
@@ -670,6 +701,7 @@ index ec8da7c..726492f 100644
 +            !self.inner.thread_globals_taken,
 +            "this store already holds an instance's thread globals"
 +        );
++        module.check_shareable_instance()?;
 +        let (modules, engine, breakpoints) = self.inner.modules_and_engine_and_breakpoints_mut();
 +        modules.register_module(module, engine, breakpoints)?;
 +
@@ -714,7 +746,7 @@ index ec8da7c..726492f 100644
      /// Creates a new [`Store`] to be associated with the given [`Engine`] and
      /// `data` provided.
      ///
-@@ -807,6 +878,8 @@ impl<T> Store<T> {
+@@ -807,6 +880,8 @@ impl<T> Store<T> {
              _marker: marker::PhantomPinned,
              engine: engine.clone(),
              vm_store_context: Default::default(),
@@ -723,7 +755,7 @@ index ec8da7c..726492f 100644
              wasm_state,
              rr: Default::default(),
              #[cfg(feature = "stack-switching")]
-@@ -1858,7 +1931,7 @@ impl StoreOpaque {
+@@ -1858,7 +1933,7 @@ impl StoreOpaque {
              .get_disjoint_mut(ids)
              .unwrap()
              .map(|h| h.handle.get_mut());
@@ -732,7 +764,7 @@ index ec8da7c..726492f 100644
      }
  
      /// Pair of `Self::optional_gc_store_mut` and `Self::instance_mut`
-@@ -1866,7 +1939,7 @@ impl StoreOpaque {
+@@ -1866,7 +1941,7 @@ impl StoreOpaque {
          &mut self,
          id: InstanceId,
      ) -> (Option<&mut GcStore>, Pin<&mut vm::Instance>) {
@@ -741,7 +773,7 @@ index ec8da7c..726492f 100644
      }
  
      /// Tuple of `Self::optional_gc_store_mut`, `Self::modules`, and
-@@ -1880,7 +1953,7 @@ impl StoreOpaque {
+@@ -1880,7 +1955,7 @@ impl StoreOpaque {
          Pin<&mut vm::Instance>,
      ) {
          (
@@ -750,7 +782,7 @@ index ec8da7c..726492f 100644
              &self.modules,
              self.instances[id].handle.get_mut(),
          )
-@@ -2020,7 +2093,7 @@ impl StoreOpaque {
+@@ -2020,7 +2095,7 @@ impl StoreOpaque {
      #[inline]
      #[cfg(feature = "gc")]
      pub(crate) fn optional_gc_store(&self) -> Option<&GcStore> {
@@ -759,7 +791,7 @@ index ec8da7c..726492f 100644
      }
  
      /// Attempts to access the GC store that has been previously allocated.
-@@ -2036,7 +2109,7 @@ impl StoreOpaque {
+@@ -2036,7 +2111,7 @@ impl StoreOpaque {
              debug_assert!(self.gc_store.is_none());
              None
          } else {
@@ -768,7 +800,7 @@ index ec8da7c..726492f 100644
          }
      }
  
-@@ -2069,7 +2142,7 @@ impl StoreOpaque {
+@@ -2069,7 +2144,7 @@ impl StoreOpaque {
      #[inline]
      #[cfg(any(feature = "gc-drc", feature = "gc-copying"))]
      pub(crate) fn try_gc_store_mut(&mut self) -> Option<&mut GcStore> {
@@ -777,7 +809,7 @@ index ec8da7c..726492f 100644
      }
  
      /// Helper function execute a `init_gc_ref` when placing `gc_ref` in `dest`.
-@@ -2180,6 +2253,28 @@ impl StoreOpaque {
+@@ -2180,6 +2255,28 @@ impl StoreOpaque {
      }
  
      #[inline]
@@ -806,7 +838,7 @@ index ec8da7c..726492f 100644
      pub fn traitobj(&self) -> NonNull<dyn VMStore> {
          self.traitobj.0.unwrap()
      }
-@@ -2429,6 +2524,16 @@ at https://bytecodealliance.org/security.
+@@ -2429,6 +2526,16 @@ at https://bytecodealliance.org/security.
      ) -> Result<InstanceId> {
          self.instances.reserve(1)?;
  
@@ -823,7 +855,7 @@ index ec8da7c..726492f 100644
          let id = self.instances.next_key();
  
          let allocator = match kind {
-@@ -2449,6 +2554,8 @@ at https://bytecodealliance.org/security.
+@@ -2449,6 +2556,8 @@ at https://bytecodealliance.org/security.
                  .await?
          };
  

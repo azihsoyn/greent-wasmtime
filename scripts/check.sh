@@ -107,6 +107,16 @@ if [ -f "$ZSTD" ]; then
 else
   echo "skip zstd: $ZSTD not built (guests/zstd/build.sh)"
 fi
+# A shared instance must not be used for modules whose threads would then see
+# each other's tables or globals (docs/09).
+for m in writes-table five-mutable-globals; do
+  runs=$((runs + 1))
+  out=$(GREENT_SHARED_INSTANCE=true run guests/wat/$m.wat)
+  if [ $? -ne 0 ] || ! printf '%s\n' "$out" | grep -q "not sharing the instance"; then
+    fails=$((fails + 1))
+    echo "FAIL shared-instance fallback $m:"; show "$out"
+  fi
+done
 rmdir "$WORK"
 echo "runs=$runs failures=$fails"
 [ "$fails" -eq 0 ]

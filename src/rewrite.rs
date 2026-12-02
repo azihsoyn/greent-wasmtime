@@ -155,11 +155,22 @@ impl Reencode for Rewriter {
     }
 }
 
-/// Returns the rewritten module and how many instructions were replaced.
-pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<(Vec<u8>, usize)> {
+/// What `rewrite` found besides the rewritten module.
+pub struct Rewritten {
+    pub wasm: Vec<u8>,
+    /// How many `memory.atomic.*` instructions became host calls.
+    pub replaced: usize,
+    /// Whether any code writes a table, which threads sharing one instance
+    /// would observe from each other.
+    pub writes_tables: bool,
+}
+
+/// Rewrites the module (see the module docs).
+pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<Rewritten> {
     let mut imported_funcs = 0;
     let mut types = 0;
     let mut replaced = 0;
+    let mut writes_tables = false;
     let mut has_imports = false;
     let mut imported_memories = 0;
     let mut defined_memories = Vec::new();
@@ -210,13 +221,17 @@ pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<(Vec<u8>, usize)> {
             Payload::CodeSectionEntry(body) => {
                 let mut ops = body.get_operators_reader()?;
                 while !ops.eof() {
-                    if matches!(
-                        ops.read()?,
+                    match ops.read()? {
                         Operator::MemoryAtomicWait32 { .. }
-                            | Operator::MemoryAtomicWait64 { .. }
-                            | Operator::MemoryAtomicNotify { .. }
-                    ) {
-                        replaced += 1;
+                        | Operator::MemoryAtomicWait64 { .. }
+                        | Operator::MemoryAtomicNotify { .. } => replaced += 1,
+                        Operator::TableSet { .. }
+                        | Operator::TableGrow { .. }
+                        | Operator::TableFill { .. }
+                        | Operator::TableCopy { .. }
+                        | Operator::TableInit { .. }
+                        | Operator::ElemDrop { .. } => writes_tables = true,
+                        _ => {}
                     }
                 }
             }
@@ -255,5 +270,5 @@ pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<(Vec<u8>, usize)> {
     Rewriter { imported_funcs, types, convert_memory, stack_pointer }
         .parse_core_module(&mut module, Parser::new(0), wasm)
         .map_err(|e| wasmtime::Error::msg(format!("rewrite failed: {e:?}")))?;
-    Ok((module.finish(), replaced))
+    Ok(Rewritten { wasm: module.finish(), replaced, writes_tables })
 }

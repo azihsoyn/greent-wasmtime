@@ -4,11 +4,11 @@
 
 Go の goroutine と同じ形にする。ランタイム（Store と Instance）はプロセスに 1 つで、どの OS スレッドからも同時に実行できる。スレッドごとに持つのは、小さな実行の文脈とスタックだけ。
 
-今の greent は wasm のスレッド 1 本ごとに Store と Instance を作る。待っているスレッド 1 本あたり（Linux、ゲストのスタック 64KB）のメモリは 14.4KB で、そのうち約 5KB が Store と Instance（Store 1.3KB、Instance と VMContext 1.8KB、モジュール登録表 0.7KB、共有メモリを import するための Instance 0.7KB）。これをスレッドごとに数百バイトの「実行の文脈」に置き換える。
+今の greent は wasm のスレッド 1 本ごとに Store と Instance を作る。C10K の echo で待っている接続 1 本あたり（Linux）のメモリは 14.4KB で、そのうち約 5KB が Store と Instance（Store 1.3KB、Instance と VMContext 1.8KB、モジュール登録表 0.7KB、共有メモリを import するための Instance 0.7KB）。これをスレッドごとに数百バイトの「実行の文脈」に置き換える。
 
 見込み:
 
-- 待っているスレッド 1 本あたり、Linux で 14.4KB から 9KB 前後（native は 12.0KB）
+- 待っている接続 1 本あたり、Linux で 14.4KB から 9KB 前後（native は 12.0KB）
 - スレッドの生成で Instance を作らないので、spawn が速くなる
 - 並列性は今のまま。どのスレッドも、どのワーカーで動いてもよい
 
@@ -103,13 +103,14 @@ wasmtime のソースを、コード生成、実行時、ホスト関数とフ�
 
 ### 変えるところ
 
-1. **ホスト関数と組み込み関数が Store を探す経路**: 今は vmctx から Instance を辿り、Instance が覚えている Store（作った時の Store）を使う。共有 Instance では、これが別のスレッドの Store になる。予約レジスタの `VMStoreContext` に、それを持つ Store への後ろ向きのポインタを足し、そこから Store を探す。
-2. **組み込み関数が Instance を探す経路**: 今は `store.instance_mut(id)` で、Store の Instance 一覧から `&mut Instance` を取る。共有 Instance はスレッドの Store の一覧に無く、`&mut` も作れない。vmctx から `&Instance` を取る形にして、実行中に呼ばれる組み込み関数（共有メモリの `memory.grow`、epoch、トラップ）は `&` だけで動くようにする。
+1. **ホスト関数と組み込み関数が Store を探す経路**: 今は vmctx から Instance を辿り、Instance が覚えている Store（作った時の Store）を使う。共有 Instance では、これが別のスレッドの Store になる。代わりに、このスレッドで一番内側の wasm の実行記録（TLS の `CallThreadState`）が指す `VMStoreContext` から、それを持つ Store を探す（`StoreOpaque::running_pinned_store`）。
+2. **組み込み関数が Instance を探す経路**: 今は `store.instance_mut(id)` で、Store の Instance 一覧から `&mut Instance` を取る。共有 Instance はスレッドの Store の一覧に無く、`&mut` も作れない。別の Store の Instance は `u32::MAX` の番号で渡し、一覧を引けば範囲外の参照で止まるようにする。実行中に呼ばれる組み込み関数のうち、Instance が要る共有メモリの `memory.grow` は、vmctx から取った `&Instance` だけで伸ばす。epoch とトラップは Instance を使わない。
 3. **実行中の Instance への書き込みをなくす**:
    - テーブルの遅延初期化は、wasmtime の設定（`table_lazy_init(false)`）で切る。
    - `ref.func` の関数参照（`VMFuncRef`）の遅延初期化は、インスタンス化のときに全部初期化しておき、生成コードは書き込まない。
    - `data.drop` は、atomic な書き込みにする（wasi-libc は、最初のスレッドがメモリを初期化した後に 1 回だけ使う）。
-   - `table.set`、`table.grow`、`table.fill`、`elem.drop` を含むモジュールは、共有しない（今の作りで動かす）。
+   - `table.set`、`table.grow`、`table.fill`、`table.copy`、`table.init`、`elem.drop` を含むモジュールは、共有しない（今の作りで動かす）。greent が命令を読む時に見つける（`rewrite.rs`）。
+   - 書き換え可能なグローバル変数が枠（4 つ）に収まらない、v128 のものがある、共有メモリでないメモリがある、のどれかに当たるモジュールも共有しない。wasmtime の `Module::check_shareable_instance` が判定し、`Store::adopt_shared_module` もこれで拒否する。
 4. **スレッドの生成**: `thread-spawn` は、新しい Store（今と同じ）を作るが、インスタンス化はしない。共有 Instance の関数を、新しい Store の文脈で呼ぶ入口を足す。
 5. **トラップとバックトレース**: プログラムカウンタからモジュールを探すのに Store のモジュール登録表を使っている。スレッドの Store にも、共有 Instance のモジュールを登録する（インスタンス化はしない）。
 
@@ -127,8 +128,47 @@ wasmtime のソースを、コード生成、実行時、ホスト関数とフ�
 
 1. **ThreadCtx と予約レジスタ**: Store と Instance はスレッドごとのまま、実行中の状態とグローバル変数だけを ThreadCtx に移す。速さが落ちないこと（予約レジスタで、生成コードが使えるレジスタが 1 本減る）と、仕様テストが通ることを確かめる。
 2. **Instance の共有**（上の「段階 2 の見直し」）: Store はスレッドごとのまま、Instance を 1 つにする。ホスト関数と組み込み関数は、予約レジスタから自分の Store を見つける。対象外の命令を含むモジュールは、今の作りに戻す。
-3. **Store を小さくする**: スレッドの Store が実際に使うものだけを残す。
+3. **Store を小さくする**: スレッドの Store が実際に使うものだけを残す。`GcStore` を Box に入れて 160 バイト減らした。残りは「結果」の表。
 4. **測定**: メモリ、spawn、pingpong、C10K、zstd を、今の作りと比べる。
+
+## 結果（2026-12-03）
+
+段階 1 と 2 を実装した。設定は `GREENT_PINNED_REG=true`（段階 1 だけ）と `GREENT_SHARED_INSTANCE=true`（段階 1 と 2）で、どちらも既定では切ってある。
+
+- テスト: `scripts/check.sh`（163 本）と `cargo test` が、既定、段階 1 だけ、段階 1 と 2 の 3 つの設定で通る。CI の bench（Linux x86_64、Linux aarch64、macOS）も 3 環境で通る。
+- メモリ（Linux、Docker、ゲストのスタック 64KB、待っているスレッド 1 本あたり、08 と同じ測り方）:
+
+  | | 1 本あたり |
+  | --- | --- |
+  | native | 8.3KB |
+  | main の greent | 7.9KB |
+  | このブランチ、既定 | 8.2〜8.4KB（3 回） |
+  | このブランチ、共有 Instance | 5.2〜5.5KB（4 回） |
+
+  既定は main と揺れの範囲（±0.3KB）で同じ。共有 Instance で 1 本あたり 2.4〜3.2KB 減る。README の greent 12.8KB は、今の Docker の環境では main でも再現しなかった（原因は未確認）。
+- 速さ: spawn、pingpong、mandel、zstd とも、3 つの設定で誤差の範囲。予約レジスタで 1 本減るレジスタも、aarch64 と x86_64 の mandel と zstd で差が出なかった。
+- 共有できないモジュール（テーブルを書き換える、書き換え可能なグローバル変数が 5 つある）は、理由を表示して今の作りで動く。`scripts/check.sh` が `guests/wat/` の 2 つで確かめ、CI は共有 Instance でもテスト一式を回す。
+- まだやっていない確かめ方: wasmtime の仕様テストを予約レジスタの設定で流すこと、ThreadSanitizer、shuttle のモデル、わざとバグを入れて捕まるかの確認。
+
+実装で分かったこと:
+
+- `VMStoreContext` は 8 バイト境界にしか揃っていなかった。16 バイト境界を前提とする `VMGlobalDefinition` をその末尾に置いたところ、x86_64 でホスト側の `movaps` が落ちた（aarch64 は揃っていない書き込みを許すので落ちなかった）。構造体を 16 バイト境界に揃え、位置をコンパイル時に検査するようにした。
+- ホストから wasm に入る trampoline は、Store の文脈を、呼ばれる関数の vmctx ではなく、呼び出し元（`caller_vmctx`、呼んでいる Store の既定の呼び出し元）から取る。共有 Instance の vmctx は、最初に作った Store の文脈を指しているため。
+- 組み込み関数は、別の Store の Instance を `u32::MAX` の番号で受け取る。想定していない組み込み関数がそれを Store の一覧で引くと、範囲外の参照で止まる。実際に、テーブルの遅延初期化を切り忘れていた時はこれで止まって原因が分かった。
+
+### 待っているスレッド 1 本あたりに残っているもの（段階 3 の調査）
+
+共有 Instance で、ヒープの確保を大きさごとに数えた（macOS、待っているスレッド 1,000 本と 5,000 本の差）。合計 5.4KB。
+
+| 中身 | バイト |
+| --- | --- |
+| 待っている間のホスト側スタックの退避分（`stack_cache::compact`） | 2384 |
+| Store 本体（`GcStore` を Box に入れた後） | 1088 |
+| spawn したスレッドの future | 408 |
+| greent のタスク（`Arc<Task>`、128 バイト境界に揃えているため隙間 112 バイト） | 384 |
+| モジュールの登録表、`WaiterHandle` ほか | 約 1KB |
+
+退避分の内訳は、wasm のフレームが 736 バイト、ホスト側が約 1.6KB（ファイバー切り替えのレジスタ保存 160、wasmtime の中断処理 224、greent の `wait_on` 272、wasmtime のホスト関数の入口 192、wasmtime の wasm への入口 784）。残りはどれも 100〜300 バイト単位で、詰めても 1 本あたり 0.3〜0.5KB と見ている。モジュールの登録表は、外すとスレッドでトラップした時のバックトレースから wasm の関数名が消えるので残した。
 
 ## 危険
 
