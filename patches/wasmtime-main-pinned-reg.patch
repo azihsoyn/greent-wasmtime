@@ -1,14 +1,17 @@
 diff --git a/src/engine.rs b/src/engine.rs
-index 97e2fc9..ec40975 100644
+index 97e2fc9..3fe40c6 100644
 --- a/src/engine.rs
 +++ b/src/engine.rs
-@@ -472,7 +472,8 @@ information about this check\
+@@ -472,7 +472,11 @@ information about this check\
              // otherwise if they are enabled it could change the behavior of
              // generated code.
              "enable_llvm_abi_extensions" => *value == FlagValue::Bool(false),
 -            "enable_pinned_reg" => *value == FlagValue::Bool(false),
-+            // greent patch: generated code may reserve the pinned register.
-+            "enable_pinned_reg" => true,
++            // greent patch: the pinned register holds the `VMStoreContext`
++            // pointer. Component trampolines do not set it.
++            "enable_pinned_reg" => {
++                *value == FlagValue::Bool(false) || !cfg!(feature = "component-model")
++            }
              "use_colocated_libcalls" => *value == FlagValue::Bool(false),
              "use_pinned_reg_as_heap_base" => *value == FlagValue::Bool(false),
  

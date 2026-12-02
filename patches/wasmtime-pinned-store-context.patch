@@ -1,0 +1,236 @@
+diff --git a/cranelift/codegen/src/inline.rs b/cranelift/codegen/src/inline.rs
+index 55b7f92..d45e2ea 100644
+--- a/cranelift/codegen/src/inline.rs
++++ b/cranelift/codegen/src/inline.rs
+@@ -1540,7 +1540,9 @@ fn create_global_values(
+ 
+             // These kinds of global values do not reference other entities,
+             // so we can just clone them.
+-            ir::GlobalValueData::VMContext | ir::GlobalValueData::DynScaleTargetConst { .. } => {
++            ir::GlobalValueData::VMContext
++            | ir::GlobalValueData::PinnedReg
++            | ir::GlobalValueData::DynScaleTargetConst { .. } => {
+                 gv.clone()
+             }
+         });
+diff --git a/cranelift/codegen/src/ir/globalvalue.rs b/cranelift/codegen/src/ir/globalvalue.rs
+index b59751e..8884273 100644
+--- a/cranelift/codegen/src/ir/globalvalue.rs
++++ b/cranelift/codegen/src/ir/globalvalue.rs
+@@ -15,6 +15,9 @@ pub enum GlobalValueData {
+     /// Value is the address of the VM context struct.
+     VMContext,
+ 
++    /// Value is the contents of the pinned register (`enable_pinned_reg`).
++    PinnedReg,
++
+     /// Value is pointed to by another global value.
+     ///
+     /// The `base` global value is assumed to contain a pointer. This global value is computed
+@@ -95,7 +98,7 @@ impl GlobalValueData {
+     /// Return the type of this global.
+     pub fn global_type(&self, isa: &dyn TargetIsa) -> Type {
+         match *self {
+-            Self::VMContext { .. } | Self::Symbol { .. } => isa.pointer_type(),
++            Self::VMContext { .. } | Self::PinnedReg | Self::Symbol { .. } => isa.pointer_type(),
+             Self::IAddImm { global_type, .. } | Self::Load { global_type, .. } => global_type,
+             Self::DynScaleTargetConst { .. } => isa.pointer_type(),
+         }
+@@ -122,6 +125,7 @@ impl fmt::Display for DisplayGlobalValueData<'_> {
+     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+         match *self.data {
+             GlobalValueData::VMContext => write!(f, "vmctx"),
++            GlobalValueData::PinnedReg => write!(f, "pinned_reg"),
+             GlobalValueData::Load {
+                 base,
+                 offset,
+@@ -169,6 +173,7 @@ impl fmt::Display for GlobalValueData {
+     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+         match *self {
+             Self::VMContext => write!(f, "vmctx"),
++            Self::PinnedReg => write!(f, "pinned_reg"),
+             Self::Load {
+                 base,
+                 offset,
+diff --git a/cranelift/codegen/src/isa/aarch64/abi.rs b/cranelift/codegen/src/isa/aarch64/abi.rs
+index 57f6d3a..a1e4aca 100644
+--- a/cranelift/codegen/src/isa/aarch64/abi.rs
++++ b/cranelift/codegen/src/isa/aarch64/abi.rs
+@@ -593,6 +593,10 @@ impl ABIMachineSpec for AArch64MachineDeps {
+         Inst::LoadAddr { rd: into_reg, mem }
+     }
+ 
++    fn pinned_reg() -> Option<Reg> {
++        Some(crate::isa::aarch64::inst::regs::pinned_reg())
++    }
++
+     fn get_stacklimit_reg(_call_conv: isa::CallConv) -> Reg {
+         spilltmp_reg()
+     }
+diff --git a/cranelift/codegen/src/isa/x64/abi.rs b/cranelift/codegen/src/isa/x64/abi.rs
+index 88563c0..1157927 100644
+--- a/cranelift/codegen/src/isa/x64/abi.rs
++++ b/cranelift/codegen/src/isa/x64/abi.rs
+@@ -545,6 +545,10 @@ impl ABIMachineSpec for X64ABIMachineSpec {
+         }
+     }
+ 
++    fn pinned_reg() -> Option<Reg> {
++        Some(regs::pinned_reg())
++    }
++
+     fn get_stacklimit_reg(_call_conv: isa::CallConv) -> Reg {
+         // As per comment on trait definition, we must return a caller-save
+         // register that is not used as an argument here.
+diff --git a/cranelift/codegen/src/machinst/abi.rs b/cranelift/codegen/src/machinst/abi.rs
+index 347a569..c04a468 100644
+--- a/cranelift/codegen/src/machinst/abi.rs
++++ b/cranelift/codegen/src/machinst/abi.rs
+@@ -512,6 +512,11 @@ pub trait ABIMachineSpec {
+     ///   temporary as this one.
+     fn get_stacklimit_reg(call_conv: isa::CallConv) -> Reg;
+ 
++    /// The pinned register (`enable_pinned_reg`), if this ISA has one.
++    fn pinned_reg() -> Option<Reg> {
++        None
++    }
++
+     /// Generate a load to the given [base+offset] address.
+     fn gen_load_base_offset(into_reg: Writable<Reg>, base: Reg, offset: i32, ty: Type) -> Self::I;
+ 
+@@ -1528,6 +1533,7 @@ fn generate_gv<M: ABIMachineSpec>(
+             get_special_purpose_param_register(f, sigs, sig, ir::ArgumentPurpose::VMContext)
+                 .expect("no vmcontext parameter found")
+         }
++        ir::GlobalValueData::PinnedReg => M::pinned_reg().expect("no pinned register on this ISA"),
+         // Load our base value into a register, then load from that register
+         // in to a temporary register.
+         ir::GlobalValueData::Load {
+diff --git a/cranelift/codegen/src/verifier/mod.rs b/cranelift/codegen/src/verifier/mod.rs
+index 3ce9991..79720fe 100644
+--- a/cranelift/codegen/src/verifier/mod.rs
++++ b/cranelift/codegen/src/verifier/mod.rs
+@@ -371,6 +371,13 @@ impl<'a> Verifier<'a> {
+                         errors.report((gv, format!("undeclared vmctx reference {gv}")));
+                     }
+                 }
++                ir::GlobalValueData::PinnedReg => {
++                    if let Some(isa) = self.isa
++                        && !isa.flags().enable_pinned_reg()
++                    {
++                        errors.report((gv, format!("{gv} needs enable_pinned_reg")));
++                    }
++                }
+                 ir::GlobalValueData::IAddImm {
+                     base, global_type, ..
+                 } => {
+diff --git a/crates/cranelift/src/compiler.rs b/crates/cranelift/src/compiler.rs
+index 5a98b08..938cb05 100644
+--- a/crates/cranelift/src/compiler.rs
++++ b/crates/cranelift/src/compiler.rs
+@@ -252,10 +252,15 @@ impl Compiler {
+             caller_vmctx,
+             wasmtime_environ::VMCONTEXT_MAGIC,
+         );
+-        let vm_store_context = alias_regions
+-            .vmctx()
+-            .store_context()
+-            .load(&mut builder.cursor(), caller_vmctx);
++        // greent patch: called from wasm, which keeps it in the pinned register.
++        let vm_store_context = if isa.flags().enable_pinned_reg() {
++            builder.ins().get_pinned_reg(pointer_type)
++        } else {
++            alias_regions
++                .vmctx()
++                .store_context()
++                .load(&mut builder.cursor(), caller_vmctx)
++        };
+         save_last_wasm_exit_fp_and_pc(
+             &mut builder,
+             pointer_type,
+@@ -390,10 +395,15 @@ impl Compiler {
+             vmctx,
+             wasmtime_environ::VMCONTEXT_MAGIC,
+         );
+-        let vm_store_context = alias_regions
+-            .vmctx()
+-            .store_context()
+-            .load(&mut builder.cursor(), vmctx);
++        // greent patch: called from wasm, which keeps it in the pinned register.
++        let vm_store_context = if isa.flags().enable_pinned_reg() {
++            builder.ins().get_pinned_reg(pointer_type)
++        } else {
++            alias_regions
++                .vmctx()
++                .store_context()
++                .load(&mut builder.cursor(), vmctx)
++        };
+         save_last_wasm_exit_fp_and_pc(
+             &mut builder,
+             pointer_type,
+@@ -610,8 +620,13 @@ impl wasmtime_environ::Compiler for Compiler {
+                 .vm_store_context()
+                 .stack_limit()
+                 .to_deferred_load(&mut context.func);
+-            let stack_limit = VmctxLoadChain::new([store_ctx, stack_limit].into());
+-            let limit = stack_limit.emit_global(&mut context.func);
++            // greent patch: with the pinned register, it holds the store context.
++            let limit = if isa.flags().enable_pinned_reg() {
++                let base = context.func.global_values.push(ir::GlobalValueData::PinnedReg);
++                stack_limit.emit_global(&mut context.func, base)
++            } else {
++                VmctxLoadChain::new([store_ctx, stack_limit].into()).emit_global(&mut context.func)
++            };
+             context.func.stack_limit = if self.tunables.signals_based_traps {
+                 ir::StackLimit::Trap { limit }
+             } else {
+@@ -1778,6 +1793,14 @@ impl Compiler {
+             vm_store_ctx,
+             try_call_block,
+         );
++        // greent patch: wasm reads the store context from the pinned register.
++        // The caller's value is callee-saved in the native ABI, so put it back
++        // on both returns.
++        let caller_pinned = isa.flags().enable_pinned_reg().then(|| {
++            let old = builder.ins().get_pinned_reg(pointer_type);
++            builder.ins().set_pinned_reg(vm_store_ctx);
++            old
++        });
+ 
+         // Create the invocation of wasm, which is notably done with a
+         // `try_call` with an exception handler that's used to handle traps.
+@@ -1855,6 +1878,9 @@ impl Compiler {
+                 succeeded,
+             );
+         }
++        if let Some(old) = caller_pinned {
++            builder.ins().set_pinned_reg(old);
++        }
+         builder.ins().return_(&[succeeded]);
+ 
+         // On the exceptional return path just return "false" for "did not
+@@ -1902,6 +1928,9 @@ impl Compiler {
+                 false_return,
+             );
+         }
++        if let Some(old) = caller_pinned {
++            builder.ins().set_pinned_reg(old);
++        }
+         builder.ins().return_(&[false_return]);
+ 
+         builder.finalize(self.isa().frontend_config());
+diff --git a/crates/cranelift/src/func_environ.rs b/crates/cranelift/src/func_environ.rs
+index f5b1210..6c7a6a2 100644
+--- a/crates/cranelift/src/func_environ.rs
++++ b/crates/cranelift/src/func_environ.rs
+@@ -582,6 +582,10 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
+ 
+     /// Get the `*mut VMStoreContext` value for our `VMContext`.
+     fn get_vmstore_context_ptr(&mut self, builder: &mut FunctionBuilder) -> ir::Value {
++        // greent patch: the entry trampoline put the pointer in the pinned register.
++        if self.isa.flags().enable_pinned_reg() {
++            return builder.ins().get_pinned_reg(self.pointer_type());
++        }
+         let vmctx = self.vmctx_val(&mut builder.cursor());
+         self.alias_regions
+             .vmctx()

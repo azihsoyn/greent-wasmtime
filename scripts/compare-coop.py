@@ -55,8 +55,8 @@ def main():
             # The same without direct fiber handoff, to see what handoff is worth.
             (f"greent {a.workers} workers, no handoff",
              ["env", "GREENT_HANDOFF=false", GREENT, "--workers", str(a.workers), wasip1, *wl]),
-            # The same with one register reserved, to see what a reserved
-            # thread-context register costs.
+            # The same with the store context in a reserved register
+            # (stage 1 of docs/09).
             (f"greent {a.workers} workers, pinned reg",
              ["env", "GREENT_PINNED_REG=true", GREENT, "--workers", str(a.workers), wasip1, *wl]),
             ("wasmtime coop", [a.wasmtime_main, "run", *COOP_FLAGS, os.path.join(OUT, "bench-coop.wasm"), *wl]),
