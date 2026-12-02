@@ -10,6 +10,7 @@
 //! `&'static` references (no refcount traffic between the waiting and the
 //! notifying core) and a notifier can never touch freed memory.
 
+use std::sync::atomic::{AtomicU32, Ordering, fence};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -62,14 +63,81 @@ impl Drop for WaiterHandle {
 /// which made cores working on different shards contend (16 workers: +18%).
 const INLINE_WAITERS: usize = 4;
 
-/// FIFO in insertion order; removal shifts the (almost always tiny) tail.
-type Shard = SmallVec<[(u64, &'static Waiter); INLINE_WAITERS]>;
+/// Taken entries pile up at the front of a queue until there are this many,
+/// and at least as many as live ones; then they are dropped in one go.
+const DROP_TAKEN_AT: usize = 64;
+
+/// One shard's waiters in arrival order. Almost always 0-2 entries, kept
+/// inline. When a lock convoy queues thousands on one address (threads
+/// exiting at once all wait for wasi-libc's thread list lock), taking the
+/// oldest only advances `head`: removing it shifted all the others, which made
+/// every notify O(n) and cost the echo benchmark a sixth of the server's time.
+#[derive(Default)]
+struct Shard {
+    items: SmallVec<[(u64, &'static Waiter); INLINE_WAITERS]>,
+    /// Entries before `head` are already taken.
+    head: usize,
+}
+
+impl Shard {
+    fn push(&mut self, addr: u64, waiter: &'static Waiter) {
+        self.items.push((addr, waiter));
+    }
+
+    fn position(&self, mut pred: impl FnMut(&(u64, &'static Waiter)) -> bool) -> Option<usize> {
+        self.items[self.head..].iter().position(&mut pred)
+    }
+
+    /// Removes the `i`th live entry.
+    fn take(&mut self, i: usize) -> (u64, &'static Waiter) {
+        let at = self.head + i;
+        let entry = self.items[at];
+        if i == 0 {
+            self.head += 1;
+        } else {
+            self.items.remove(at);
+        }
+        self.drop_taken();
+        entry
+    }
+
+    /// Takes up to `n` entries for `addr`, oldest first.
+    fn take_all(&mut self, addr: u64, n: usize) -> Vec<&'static Waiter> {
+        self.items.drain(..self.head);
+        self.head = 0;
+        let mut taken = Vec::new();
+        self.items.retain(|&mut (a, w)| {
+            let take = a == addr && taken.len() < n;
+            if take {
+                taken.push(w);
+            }
+            !take
+        });
+        taken
+    }
+
+    fn drop_taken(&mut self) {
+        if self.head == self.items.len() {
+            self.items.clear();
+            self.head = 0;
+        } else if self.head >= DROP_TAKEN_AT && self.head * 2 >= self.items.len() {
+            self.items.drain(..self.head);
+            self.head = 0;
+        }
+    }
+}
 
 /// Apple M-series and recent x86 prefetch pairs use 128-byte lines; keep each
 /// shard's lock on its own line so locking one shard does not contend with its neighbour.
 #[derive(Default)]
 #[repr(align(128))]
-struct PaddedShard(Mutex<Shard>);
+struct PaddedShard {
+    queue: Mutex<Shard>,
+    /// Waiters in `queue`. Changed under its lock; `notify` reads it without
+    /// the lock to skip shards nobody waits in (most notifies: wasi-libc's
+    /// unlock paths notify whether or not anyone waits).
+    waiters: AtomicU32,
+}
 
 pub struct Parker {
     shards: Box<[PaddedShard]>,
@@ -97,17 +165,19 @@ impl Parker {
         Self { shards: (0..shards.max(1)).map(|_| PaddedShard::default()).collect() }
     }
 
-    fn shard(&self, addr: u64) -> &Mutex<Shard> {
+    fn shard(&self, addr: u64) -> &PaddedShard {
         let mixed = addr.wrapping_mul(FIB_MULTIPLIER) >> 32;
-        &self.shards[(mixed % self.shards.len() as u64) as usize].0
+        &self.shards[(mixed % self.shards.len() as u64) as usize]
     }
 
     /// True if `waiter` was still queued (so no notify will come for it).
     fn remove(&self, addr: u64, waiter: &'static Waiter) -> bool {
-        let mut q = self.shard(addr).lock();
-        match q.iter().position(|(a, w)| *a == addr && std::ptr::eq(*w, waiter)) {
+        let shard = self.shard(addr);
+        let mut q = shard.queue.lock();
+        match q.position(|(a, w)| *a == addr && std::ptr::eq(*w, waiter)) {
             Some(i) => {
-                q.remove(i);
+                q.take(i);
+                shard.waiters.fetch_sub(1, Ordering::Relaxed);
                 true
             }
             None => false,
@@ -124,11 +194,17 @@ impl Parker {
         // Not in any queue now, so no notify can race with this reset.
         waiter.reset();
         {
-            let mut q = self.shard(addr).lock();
+            let shard = self.shard(addr);
+            let mut q = shard.queue.lock();
+            // Counted before the value check, which pairs with the fence in
+            // `notify`: either the notifier sees this waiter, or the check sees
+            // the value the guest stored before notifying.
+            shard.waiters.fetch_add(1, Ordering::SeqCst);
             if !still_expected() {
+                shard.waiters.fetch_sub(1, Ordering::Relaxed);
                 return WAIT_NOT_EQUAL;
             }
-            q.push((addr, waiter));
+            q.push(addr, waiter);
         }
         let mut guard = Enqueued { parker: self, waiter, addr, armed: true };
         let Some(timeout) = timeout else {
@@ -150,11 +226,21 @@ impl Parker {
     }
 
     pub fn notify(&self, addr: u64, count: u32) -> u32 {
+        let shard = self.shard(addr);
+        // Pairs with the counting in `wait` (as in the kernel's futex_wake).
+        fence(Ordering::SeqCst);
+        if shard.waiters.load(Ordering::Relaxed) == 0 {
+            return 0;
+        }
         // Waking may unpark another worker (a syscall); keep it outside the lock.
         if count == 1 {
             let popped = {
-                let mut q = self.shard(addr).lock();
-                q.iter().position(|(a, _)| *a == addr).map(|i| q.remove(i))
+                let mut q = shard.queue.lock();
+                let popped = q.position(|(a, _)| *a == addr).map(|i| q.take(i));
+                if popped.is_some() {
+                    shard.waiters.fetch_sub(1, Ordering::Relaxed);
+                }
+                popped
             };
             return popped.map_or(0, |(_, w)| {
                 w.wake();
@@ -162,17 +248,9 @@ impl Parker {
             });
         }
         let popped: Vec<&'static Waiter> = {
-            let mut q = self.shard(addr).lock();
-            let mut taken = Vec::new();
-            q.retain(|entry| {
-                let (a, w) = *entry;
-                if a == addr && taken.len() < count as usize {
-                    taken.push(w);
-                    false
-                } else {
-                    true
-                }
-            });
+            let mut q = shard.queue.lock();
+            let taken = q.take_all(addr, count as usize);
+            shard.waiters.fetch_sub(taken.len() as u32, Ordering::Relaxed);
             taken
         };
         popped.iter().for_each(|w| w.wake());

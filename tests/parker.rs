@@ -150,3 +150,46 @@ fn futures_poll_once<F: std::future::Future>(f: std::pin::Pin<&mut F>) -> Option
         std::task::Poll::Pending => None,
     }
 }
+
+/// A lock convoy: thousands of waiters on one address, woken one at a time,
+/// some timing out from the middle of the queue. Every waiter returns, and the
+/// notifies that woke someone match the waits that returned WAIT_OK.
+#[test]
+fn convoy_on_one_address() {
+    const WAITERS: u32 = 2_000;
+    const TIMEOUT_EVERY: u32 = 7;
+    for workers in WORKER_COUNTS {
+        let exec = Executor::new(workers, None);
+        let parker = Arc::new(Parker::new(SHARDS));
+        let queued = Arc::new(Counter::new(0x5000));
+        let (ok, timed_out, notified) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let addr = 0x5008;
+        run_all(&exec, &parker, WAITERS + 1, "convoy", |i| {
+            let (parker, queued, ok, timed_out, notified) =
+                (parker.clone(), queued.clone(), ok.clone(), timed_out.clone(), notified.clone());
+            async move {
+                if i < WAITERS {
+                    let waiter = WaiterHandle::new();
+                    let timeout = (i % TIMEOUT_EVERY == 0).then(|| Duration::from_millis(u64::from(i % 5)));
+                    queued.add(&parker, 1);
+                    match parker.wait(waiter.get(), addr, || true, timeout).await {
+                        WAIT_OK => ok.fetch_add(1, Ordering::Relaxed),
+                        WAIT_TIMED_OUT => timed_out.fetch_add(1, Ordering::Relaxed),
+                        other => panic!("unexpected wait result {other}"),
+                    };
+                    return;
+                }
+                // Wake one at a time until every waiter has returned.
+                queued.wait_for(&parker, WAITERS).await;
+                while ok.load(Ordering::Relaxed) + timed_out.load(Ordering::Relaxed) < u64::from(WAITERS) {
+                    notified.fetch_add(u64::from(parker.notify(addr, 1)), Ordering::Relaxed);
+                    greent_wasmtime::sched::yield_global().await;
+                }
+            }
+        });
+        let (ok, timed_out) = (ok.load(Ordering::Relaxed), timed_out.load(Ordering::Relaxed));
+        assert_eq!(ok + timed_out, u64::from(WAITERS), "workers={workers}");
+        assert_eq!(ok, notified.load(Ordering::Relaxed), "workers={workers}: ok={ok} timed_out={timed_out}");
+        assert_eq!(parker.notify(addr, u32::MAX), 0, "workers={workers}: entries left behind");
+    }
+}
