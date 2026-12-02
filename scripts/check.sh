@@ -16,6 +16,8 @@ ZSTD=guests/zstd/out/zstd.wasm
 WORK=$(mktemp -d)
 BIN=${GREENT_BIN:-./target/release/greent}
 run() { perl -e 'alarm 60; exec @ARGV' "$BIN" "$@" 2>&1; }
+# The guest's panic message (often far above the backtrace), then the last lines.
+show() { printf '%s\n' "$1" | grep -m 3 -E 'panicked|check failed'; printf '%s\n' "$1" | tail -5; }
 fails=0; runs=0
 for w in 1 2 4 16; do
   for i in $(seq "$REPEATS"); do
@@ -37,7 +39,7 @@ for w in 1 2 4 16; do
       esac
       if ! printf '%s\n' "$out" | grep -q "$want"; then
         fails=$((fails + 1))
-        echo "FAIL workers=$w $wl:"; printf '%s\n' "$out" | tail -5
+        echo "FAIL workers=$w $wl:"; show "$out"
       fi
     done
   done
@@ -70,7 +72,7 @@ runs=$((runs + 1))
 out=$(run --workers 2 --file-io-pool --env GREENT_TEST=yes --dir "$WORK::/work" $FS 32)
 if ! printf '%s\n' "$out" | grep -q "wasi-fs ok"; then
   fails=$((fails + 1))
-  echo "FAIL wasifs --file-io-pool:"; printf '%s\n' "$out" | tail -5
+  echo "FAIL wasifs --file-io-pool:"; show "$out"
 fi
 
 # stdin is read off the workers, so one worker still serves it.
@@ -78,7 +80,7 @@ runs=$((runs + 1))
 out=$(printf 'hello\n' | perl -e 'alarm 60; exec @ARGV' "$BIN" --workers 1 $FS cat 2>&1)
 if [ "$out" != "$(printf 'hello\ncopied=6')" ]; then
   fails=$((fails + 1))
-  echo "FAIL stdin:"; printf '%s\n' "$out" | tail -5
+  echo "FAIL stdin:"; show "$out"
 fi
 # Unmodified zstd, compressing with 8 threads in 1 MiB jobs; the round trip must
 # give back the input, and the host's zstd (if any) must decode the output.
