@@ -6,7 +6,7 @@
 
 It runs unmodified WASI preview 1 programs. For `wasm32-wasip1-threads` programs (Rust `std::thread`, C pthreads), it schedules the threads M:N: many Wasm threads on a few OS threads. Each Wasm thread runs on a Wasmtime async fiber. `memory.atomic.wait` parks only the fiber, not the OS thread, and epoch interruption preempts threads that never block.
 
-> **Status: research project.** This is not an official Bytecode Alliance or Wasmtime project and is not affiliated with them. It depends on a patched Wasmtime (a pinned commit of `main`), implements WASI preview 1 (TCP only through listening sockets handed in with `--tcplisten`, as preview 1 has no `connect`), and the direct fiber-to-fiber switch is implemented for aarch64 only (other targets fall back to switching through the scheduler). The research notes are in [`docs/en/`](docs/en/README.md) (English) and `docs/` (Japanese, the originals).
+> **Status: research project.** This is not an official Bytecode Alliance or Wasmtime project and is not affiliated with them. It depends on a patched Wasmtime (a pinned commit of `main`), implements WASI preview 1 (TCP only through listening sockets handed in with `--tcplisten`, as preview 1 has no `connect`), and the direct fiber-to-fiber switch is implemented for aarch64 and x86_64 (other targets fall back to switching through the scheduler). The research notes are in [`docs/en/`](docs/en/README.md) (English) and `docs/` (Japanese, the originals).
 
 ## Results
 
@@ -79,7 +79,7 @@ Compute runs at native speed with preemption enabled (on Wasmtime 51 this needed
 | patch | what it does |
 | --- | --- |
 | `wasmtime-main-block-on-poll.patch` | `Caller::block_on_poll`: suspend the current fiber from a sync host function until a future is ready |
-| `wasmtime-main-fiber-handoff.patch`, `wasmtime-fiber-main-handoff.patch` | Switch directly from one fiber to another (aarch64 assembly) |
+| `wasmtime-main-fiber-handoff.patch`, `wasmtime-fiber-main-handoff.patch` | Switch directly from one fiber to another (aarch64 and x86_64 assembly) |
 | `wasmtime-store-memory.patch` | Less memory per Store: a shared memory's import module is built once instead of in every store, and small internal tables no longer reserve 16 entries up front |
 | `wasmtime-global-ptr.patch` | `Global::as_ptr`: where a global's value lives, so the compactor can read a waiting thread's stack pointer without its Store |
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Same C pthread benchmark (guests/cbench) on: native, wasmtime 46 (wasi-threads,
-1:1), greent (wasi-threads, M:N), and wasmtime main with component-model
+1:1), greent (wasi-threads, M:N; also without fiber handoff), and wasmtime main with component-model
 cooperative threads (WASIp3, wasi-libc experimental-coop-threads). Guest-reported
 times, round-robin, median of N.
 
@@ -51,6 +51,9 @@ def main():
             ("wasmtime46 1:1", [a.wasmtime46, "run", "-W", "threads=y,shared-memory=y", "-S", "threads=y", wasip1, *wl]),
             ("greent 1 worker", [GREENT, "--workers", "1", wasip1, *wl]),
             (f"greent {a.workers} workers", [GREENT, "--workers", str(a.workers), wasip1, *wl]),
+            # The same without direct fiber handoff, to see what handoff is worth.
+            (f"greent {a.workers} workers, no handoff",
+             ["env", "GREENT_HANDOFF=false", GREENT, "--workers", str(a.workers), wasip1, *wl]),
             ("wasmtime coop", [a.wasmtime_main, "run", *COOP_FLAGS, os.path.join(OUT, "bench-coop.wasm"), *wl]),
         ]
         res, err = {c: [] for c, _ in cfgs}, {}
