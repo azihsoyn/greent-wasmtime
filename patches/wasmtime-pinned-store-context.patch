@@ -125,7 +125,7 @@ index 3ce9991..79720fe 100644
                      base, global_type, ..
                  } => {
 diff --git a/crates/cranelift/src/compiler.rs b/crates/cranelift/src/compiler.rs
-index 5a98b08..938cb05 100644
+index 5a98b08..1920d1d 100644
 --- a/crates/cranelift/src/compiler.rs
 +++ b/crates/cranelift/src/compiler.rs
 @@ -252,10 +252,15 @@ impl Compiler {
@@ -137,7 +137,7 @@ index 5a98b08..938cb05 100644
 -            .store_context()
 -            .load(&mut builder.cursor(), caller_vmctx);
 +        // greent patch: called from wasm, which keeps it in the pinned register.
-+        let vm_store_context = if isa.flags().enable_pinned_reg() {
++        let vm_store_context = if self.tunables.pinned_store_context {
 +            builder.ins().get_pinned_reg(pointer_type)
 +        } else {
 +            alias_regions
@@ -157,7 +157,7 @@ index 5a98b08..938cb05 100644
 -            .store_context()
 -            .load(&mut builder.cursor(), vmctx);
 +        // greent patch: called from wasm, which keeps it in the pinned register.
-+        let vm_store_context = if isa.flags().enable_pinned_reg() {
++        let vm_store_context = if self.tunables.pinned_store_context {
 +            builder.ins().get_pinned_reg(pointer_type)
 +        } else {
 +            alias_regions
@@ -175,7 +175,7 @@ index 5a98b08..938cb05 100644
 -            let stack_limit = VmctxLoadChain::new([store_ctx, stack_limit].into());
 -            let limit = stack_limit.emit_global(&mut context.func);
 +            // greent patch: with the pinned register, it holds the store context.
-+            let limit = if isa.flags().enable_pinned_reg() {
++            let limit = if self.tunables.pinned_store_context {
 +                let base = context.func.global_values.push(ir::GlobalValueData::PinnedReg);
 +                stack_limit.emit_global(&mut context.func, base)
 +            } else {
@@ -191,7 +191,7 @@ index 5a98b08..938cb05 100644
 +        // greent patch: wasm reads the store context from the pinned register.
 +        // The caller's value is callee-saved in the native ABI, so put it back
 +        // on both returns.
-+        let caller_pinned = isa.flags().enable_pinned_reg().then(|| {
++        let caller_pinned = self.tunables.pinned_store_context.then(|| {
 +            let old = builder.ins().get_pinned_reg(pointer_type);
 +            builder.ins().set_pinned_reg(vm_store_ctx);
 +            old
@@ -220,17 +220,395 @@ index 5a98b08..938cb05 100644
  
          builder.finalize(self.isa().frontend_config());
 diff --git a/crates/cranelift/src/func_environ.rs b/crates/cranelift/src/func_environ.rs
-index f5b1210..6c7a6a2 100644
+index f5b1210..7f423ce 100644
 --- a/crates/cranelift/src/func_environ.rs
 +++ b/crates/cranelift/src/func_environ.rs
-@@ -582,6 +582,10 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
+@@ -566,6 +566,9 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
+     ) -> (ir::Value, i32) {
+         let vmctx = self.vmctx_val(pos);
+         if let Some(def_index) = self.module.defined_global_index(index) {
++            if let Some(location) = self.thread_global_location(pos, def_index) {
++                return location;
++            }
+             let offset = i32::try_from(self.offsets.globals().at(def_index)).unwrap();
+             (vmctx, offset)
+         } else {
+@@ -580,8 +583,28 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
+         }
+     }
  
++    /// greent patch: where a defined global lives when it is a thread global.
++    fn thread_global_location(
++        &mut self,
++        pos: &mut FuncCursor<'_>,
++        index: DefinedGlobalIndex,
++    ) -> Option<(ir::Value, i32)> {
++        if !self.tunables.pinned_store_context {
++            return None;
++        }
++        let slot = self.module.thread_global_slot(index)?;
++        let base = pos.ins().get_pinned_reg(self.pointer_type());
++        let offset = u32::from(wasmtime_environ::PtrSize::vm_store_context(&self.offsets.ptr).thread_globals())
++            + slot * wasmtime_environ::THREAD_GLOBAL_BYTES;
++        Some((base, i32::try_from(offset).unwrap()))
++    }
++
      /// Get the `*mut VMStoreContext` value for our `VMContext`.
      fn get_vmstore_context_ptr(&mut self, builder: &mut FunctionBuilder) -> ir::Value {
 +        // greent patch: the entry trampoline put the pointer in the pinned register.
-+        if self.isa.flags().enable_pinned_reg() {
++        if self.tunables.pinned_store_context {
 +            return builder.ins().get_pinned_reg(self.pointer_type());
 +        }
          let vmctx = self.vmctx_val(&mut builder.cursor());
          self.alias_regions
              .vmctx()
+diff --git a/crates/environ/src/compile/module_environ.rs b/crates/environ/src/compile/module_environ.rs
+index 9fea52a..3a04298 100644
+--- a/crates/environ/src/compile/module_environ.rs
++++ b/crates/environ/src/compile/module_environ.rs
+@@ -8,7 +8,7 @@ use crate::{
+     ConstExpr, ConstOp, DataIndex, DefinedFuncIndex, DefinedGlobalIndex, DefinedMemoryIndex,
+     DefinedTableIndex, ElemIndex, EngineOrModuleTypeIndex, EntityIndex, EntityType, FuncIndex,
+     FuncKey, GlobalIndex, IndexType, MemoryIndex, MemoryInitializer, ModuleInternedTypeIndex,
+-    ModuleStartup, ModuleTypesBuilder, PanicOnOom as _, PassiveElemIndex, PrimaryMap,
++    ModuleStartup, ModuleTypesBuilder, NUM_THREAD_GLOBALS, PanicOnOom as _, PassiveElemIndex, PrimaryMap,
+     RuntimeDataIndex, StaticModuleIndex, TableIndex, TableInitialValue, TableInitialization, Tag,
+     TagIndex, Trap, Tunables, TypeConvert, TypeIndex, WasmHeapTopType, WasmHeapType, WasmResult,
+     WasmValType, WasmparserTypeConverter,
+@@ -699,6 +699,12 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
+                     let ty = self.convert_global_type(&ty)?;
+                     let index = self.result.module.globals.push(ty)?;
+                     let defined_index = self.result.module.defined_global_index(index).unwrap();
++                    if ty.mutability
++                        && ty.wasm_ty != WasmValType::V128
++                        && self.result.module.thread_globals.len() < NUM_THREAD_GLOBALS
++                    {
++                        self.result.module.thread_globals.push(defined_index)?;
++                    }
+                     match initializer.const_eval() {
+                         Some(val) => {
+                             self.result
+diff --git a/crates/environ/src/module.rs b/crates/environ/src/module.rs
+index 8442e2c..3162b65 100644
+--- a/crates/environ/src/module.rs
++++ b/crates/environ/src/module.rs
+@@ -317,6 +317,10 @@ pub struct Module {
+ 
+     /// WebAssembly exception and control tags.
+     pub tags: TryPrimaryMap<TagIndex, Tag>,
++
++    /// greent patch: the first `NUM_THREAD_GLOBALS` defined mutable non-v128
++    /// globals, which live in the `VMStoreContext` with `pinned_store_context`.
++    pub thread_globals: TryVec<DefinedGlobalIndex>,
+ }
+ 
+ /// Initialization routines for creating an instance, encompassing imports,
+@@ -393,6 +397,7 @@ impl Module {
+             globals: Default::default(),
+             global_initializers: Default::default(),
+             tags: Default::default(),
++            thread_globals: Default::default(),
+         }
+     }
+ 
+@@ -511,6 +516,12 @@ impl Module {
+         GlobalIndex::new(self.num_imported_globals + defined_global.index())
+     }
+ 
++    /// greent patch: the `VMStoreContext::thread_globals` slot of `index`.
++    pub fn thread_global_slot(&self, index: DefinedGlobalIndex) -> Option<u32> {
++        let slot = self.thread_globals.iter().position(|g| *g == index)?;
++        Some(u32::try_from(slot).unwrap())
++    }
++
+     /// Convert a `GlobalIndex` into a `DefinedGlobalIndex`. Returns None if the
+     /// index is an imported global.
+     #[inline]
+@@ -741,6 +752,7 @@ impl TypeTrace for Module {
+             globals,
+             global_initializers: _,
+             tags,
++            thread_globals: _,
+         } = self;
+ 
+         for t in types.values().copied() {
+@@ -794,6 +806,7 @@ impl TypeTrace for Module {
+             globals,
+             global_initializers: _,
+             tags,
++            thread_globals: _,
+         } = self;
+ 
+         for t in types.values_mut() {
+diff --git a/crates/environ/src/tunables.rs b/crates/environ/src/tunables.rs
+index ffa4129..7286420 100644
+--- a/crates/environ/src/tunables.rs
++++ b/crates/environ/src/tunables.rs
+@@ -86,6 +86,10 @@ define_tunables! {
+         /// final `*.cwasm`.
+         pub debug_symbols: bool,
+ 
++        /// greent patch: whether wasm keeps the `VMStoreContext` pointer in
++        /// the pinned register and the module's `thread_globals` in it.
++        pub pinned_store_context: bool,
++
+         /// Whether or not to retain DWARF sections in compiled modules.
+         pub parse_wasm_debuginfo: bool,
+ 
+@@ -307,6 +311,7 @@ impl Tunables {
+             metadata_for_gc_heap_corruption: true,
+             branch_hinting: false,
+             debug_symbols: true,
++            pinned_store_context: false,
+         }
+     }
+ 
+diff --git a/crates/environ/src/vmoffsets.rs b/crates/environ/src/vmoffsets.rs
+index 66d8498..b24b887 100644
+--- a/crates/environ/src/vmoffsets.rs
++++ b/crates/environ/src/vmoffsets.rs
+@@ -16,6 +16,17 @@ use crate::{
+ /// defined by the component model's `context.{get,set}` intrinsics.
+ pub const NUM_COMPONENT_CONTEXT_SLOTS: usize = 2;
+ 
++/// greent patch: how many mutable globals of a module live in the
++/// `VMStoreContext` (one per guest thread) instead of the `VMContext`.
++pub const NUM_THREAD_GLOBALS: usize = 4;
++
++/// greent patch: bytes per `VMStoreContext::thread_globals` slot, the size of
++/// a `VMGlobalDefinition`.
++pub const THREAD_GLOBAL_BYTES: u32 = 16;
++
++/// greent patch: `u64` words in `VMStoreContext::thread_globals`.
++pub const THREAD_GLOBAL_WORDS: usize = NUM_THREAD_GLOBALS * 2;
++
+ /// Capacity of the `lazy_lenders` buffer in the `VMStoreContext`.
+ ///
+ /// Fast paths usually lend only one or two handles, so this is small; a lend
+@@ -76,6 +87,7 @@ macro_rules! define_vm_type_offsets {
+     (@size ($p:expr) NonZeroU32) => { 4u32 };
+     (@size ($p:expr) Option < VMGcRef >) => { 4u32 };
+     (@size ($p:expr) [u32; $n:expr]) => { 4u32 * u32::try_from($n).unwrap() };
++    (@size ($p:expr) [u64; $n:expr]) => { 8u32 * u32::try_from($n).unwrap() };
+     (@size ($p:expr) VMSharedTypeIndex) => { u32::from(($p).size_of_vmshared_type_index()) };
+     (@size ($p:expr) DefinedTableIndex) => { 4u32 };
+     (@size ($p:expr) DefinedMemoryIndex) => { 4u32 };
+@@ -135,6 +147,7 @@ macro_rules! define_vm_type_offsets {
+     (@align ($p:expr) NonZeroU32) => { 4u32 };
+     (@align ($p:expr) Option < VMGcRef >) => { 4u32 };
+     (@align ($p:expr) [u32; $n:expr]) => { 4u32 };
++    (@align ($p:expr) [u64; $n:expr]) => { 8u32 };
+     (@align ($p:expr) VMSharedTypeIndex) => { u32::from(($p).align_of_vmshared_type_index()) };
+     (@align ($p:expr) DefinedTableIndex) => { 4u32 };
+     (@align ($p:expr) DefinedMemoryIndex) => { 4u32 };
+@@ -650,7 +663,7 @@ macro_rules! define_vmctx_static_offsets {
+ /// These types are namespaced within their own module so that they never collide
+ /// with the real definitions of the `VM*` types themselves.
+ pub mod offsets {
+-    use super::{NUM_COMPONENT_CONTEXT_SLOTS, PtrSize, align};
++    use super::{NUM_COMPONENT_CONTEXT_SLOTS, PtrSize, THREAD_GLOBAL_WORDS, align};
+ 
+     for_each_vm_type!(define_vm_type_offsets);
+     for_each_vmctx_type!(define_vmctx_static_offsets);
+diff --git a/crates/environ/src/vmtypes.rs b/crates/environ/src/vmtypes.rs
+index 880a0bd..8c442b0 100644
+--- a/crates/environ/src/vmtypes.rs
++++ b/crates/environ/src/vmtypes.rs
+@@ -495,6 +495,12 @@ macro_rules! for_each_vm_type {
+                 /// `component_context` it is present even without the `rr`
+                 /// feature to keep `VMOffsets` unconditional.
+                 pub recording: u32,
++
++                /// greent patch: the module's first `NUM_THREAD_GLOBALS`
++                /// mutable globals (`Module::thread_globals`), each laid out
++                /// as a `VMGlobalDefinition`, when `pinned_store_context` is on.
++                #[aggregate]
++                pub thread_globals: UnsafeCell<[u64; THREAD_GLOBAL_WORDS]>,
+             }
+ 
+             /// JIT-visible representation of the store's current thread for the component
+diff --git a/crates/wasmtime/src/config.rs b/crates/wasmtime/src/config.rs
+index 2e454f8..750adb7 100644
+--- a/crates/wasmtime/src/config.rs
++++ b/crates/wasmtime/src/config.rs
+@@ -799,6 +799,14 @@ impl Config {
+         self
+     }
+ 
++    /// greent patch: keep the `VMStoreContext` pointer in the pinned register
++    /// (x21 / r15) and the module's first mutable globals in the
++    /// `VMStoreContext`. Only one instance per store may use them.
++    pub fn pinned_store_context(&mut self, enable: bool) -> &mut Self {
++        self.tunables.pinned_store_context = Some(enable);
++        self
++    }
++
+     /// XXX: MMU interruption is not yet fully landed; this config flag, not yet
+     /// plumbed through to the CLI, serves as a feature flag that keeps its
+     /// landed portions from kicking in.
+@@ -3223,6 +3231,16 @@ impl Config {
+             .flags
+             .insert("enable_probestack".into(), UserSpecified::No);
+ 
++        // greent patch: the pinned register holds the `VMStoreContext`.
++        if tunables.pinned_store_context {
++            if cfg!(feature = "component-model") {
++                bail!("pinned_store_context: component trampolines do not set the pinned register");
++            }
++            self.compiler_config_mut()
++                .flags
++                .insert("enable_pinned_reg".into(), UserSpecified::No);
++        }
++
+         // The current wasm multivalue implementation depends on this.
+         // FIXME(#9510) handle this in wasmtime-cranelift instead.
+         self.compiler_config_mut()
+diff --git a/crates/wasmtime/src/engine/serialization.rs b/crates/wasmtime/src/engine/serialization.rs
+index 99e175b..b150e34 100644
+--- a/crates/wasmtime/src/engine/serialization.rs
++++ b/crates/wasmtime/src/engine/serialization.rs
+@@ -351,6 +351,7 @@ impl Metadata<'_> {
+             // Only affects cold-block layout; a compiled artifact loads into an
+             // engine configured either way.
+             branch_hinting: _,
++            pinned_store_context,
+         } = self.tunables;
+ 
+         Self::check_collector(collector, other.collector)?;
+@@ -384,6 +385,12 @@ impl Metadata<'_> {
+             "epoch interruption",
+         )?;
+         Self::check_bool(mmu_interruption, other.mmu_interruption, "MMU interruption")?;
++        // greent patch: the code's register and global layout depend on it.
++        Self::check_bool(
++            pinned_store_context,
++            other.pinned_store_context,
++            "pinned store context",
++        )?;
+         Self::check_bool(memory_may_move, other.memory_may_move, "memory may move")?;
+         Self::check_bool(
+             guard_before_linear_memory,
+diff --git a/crates/wasmtime/src/runtime/store.rs b/crates/wasmtime/src/runtime/store.rs
+index ec8da7c..a144198 100644
+--- a/crates/wasmtime/src/runtime/store.rs
++++ b/crates/wasmtime/src/runtime/store.rs
+@@ -486,6 +486,9 @@ pub struct StoreOpaque {
+ 
+     engine: Engine,
+     vm_store_context: VMStoreContext,
++    /// greent patch: an instance keeps its mutable globals in
++    /// `vm_store_context.thread_globals`.
++    thread_globals_taken: bool,
+ 
+     /// A stand-in for all state that Wasm execution can mutate in this
+     /// store (e.g. its stack frames); see `WasmState`.
+@@ -807,6 +810,7 @@ impl<T> Store<T> {
+             _marker: marker::PhantomPinned,
+             engine: engine.clone(),
+             vm_store_context: Default::default(),
++            thread_globals_taken: false,
+             wasm_state,
+             rr: Default::default(),
+             #[cfg(feature = "stack-switching")]
+@@ -2429,6 +2433,16 @@ at https://bytecodealliance.org/security.
+     ) -> Result<InstanceId> {
+         self.instances.reserve(1)?;
+ 
++        // greent patch: thread globals have one home per store context.
++        let takes_thread_globals = runtime_info
++            .env_module()
++            .thread_globals
++            .first()
++            .is_some_and(|g| runtime_info.thread_global_slot(*g).is_some());
++        if takes_thread_globals && self.thread_globals_taken {
++            bail!("pinned_store_context: only one instance per store may have mutable globals");
++        }
++
+         let id = self.instances.next_key();
+ 
+         let allocator = match kind {
+@@ -2449,6 +2463,8 @@ at https://bytecodealliance.org/security.
+                 .await?
+         };
+ 
++        self.thread_globals_taken |= takes_thread_globals;
++
+         let actual = match kind {
+             AllocateInstanceKind::Module(module_id) => {
+                 log::trace!(
+diff --git a/crates/wasmtime/src/runtime/vm.rs b/crates/wasmtime/src/runtime/vm.rs
+index 161e342..451f585 100644
+--- a/crates/wasmtime/src/runtime/vm.rs
++++ b/crates/wasmtime/src/runtime/vm.rs
+@@ -359,6 +359,20 @@ impl ModuleRuntimeInfo {
+         }
+     }
+ 
++    /// greent patch: the `VMStoreContext::thread_globals` slot of a global,
++    /// when this module was compiled with `pinned_store_context`.
++    pub(crate) fn thread_global_slot(
++        &self,
++        index: wasmtime_environ::DefinedGlobalIndex,
++    ) -> Option<u32> {
++        match self {
++            ModuleRuntimeInfo::Module(m) if m.engine().tunables().pinned_store_context => {
++                m.env_module().thread_global_slot(index)
++            }
++            _ => None,
++        }
++    }
++
+     /// Translate a module-level interned type index into an engine-level
+     /// interned type index.
+     #[cfg(feature = "gc")]
+diff --git a/crates/wasmtime/src/runtime/vm/instance.rs b/crates/wasmtime/src/runtime/vm/instance.rs
+index f442807..431bb59 100644
+--- a/crates/wasmtime/src/runtime/vm/instance.rs
++++ b/crates/wasmtime/src/runtime/vm/instance.rs
+@@ -505,9 +505,25 @@ impl Instance {
+ 
+     /// Return the indexed `VMGlobalDefinition`.
+     pub fn global_ptr(&self, index: DefinedGlobalIndex) -> NonNull<VMGlobalDefinition> {
++        // greent patch: thread globals live in the store context, which
++        // `set_store` installed before anything reads a global.
++        if let Some(slot) = self.thread_global_slot(index) {
++            let offset = u32::from(self.offsets().ptr.vm_store_context().thread_globals())
++                + slot * wasmtime_environ::THREAD_GLOBAL_BYTES;
++            // SAFETY: the store context outlives the instance, and the slot
++            // is inside its `thread_globals` array.
++            unsafe {
++                let ctx = self.vm_store_context().read().unwrap().as_non_null();
++                return ctx.byte_add(usize::try_from(offset).unwrap()).cast();
++            }
++        }
+         unsafe { self.vmctx_plus_offset_raw(self.offsets().globals().at(index)) }
+     }
+ 
++    fn thread_global_slot(&self, index: DefinedGlobalIndex) -> Option<u32> {
++        self.runtime_info.thread_global_slot(index)
++    }
++
+     /// Get all globals within this instance.
+     ///
+     /// Returns both import and defined globals.
+diff --git a/crates/wasmtime/src/runtime/vm/vmcontext.rs b/crates/wasmtime/src/runtime/vm/vmcontext.rs
+index 7864e93..2819c39 100644
+--- a/crates/wasmtime/src/runtime/vm/vmcontext.rs
++++ b/crates/wasmtime/src/runtime/vm/vmcontext.rs
+@@ -20,7 +20,7 @@ use core::ptr::{self, NonNull};
+ use core::sync::atomic::{AtomicUsize, Ordering};
+ use wasmtime_environ::{
+     BuiltinFunctionIndex, DefinedGlobalIndex, DefinedMemoryIndex, DefinedTableIndex,
+-    DefinedTagIndex, NUM_COMPONENT_CONTEXT_SLOTS, VMCONTEXT_MAGIC, VMSharedTypeIndex,
++    DefinedTagIndex, NUM_COMPONENT_CONTEXT_SLOTS, THREAD_GLOBAL_WORDS, VMCONTEXT_MAGIC, VMSharedTypeIndex,
+ };
+ 
+ /// A function pointer that exposes the array calling convention.
+@@ -1071,6 +1071,7 @@ impl Default for VMStoreContext {
+             lazy_lenders: VmPtr::dangling(),
+             lazy_lenders_len: UnsafeCell::new(0),
+             recording: 0,
++            thread_globals: UnsafeCell::new([0; THREAD_GLOBAL_WORDS]),
+         }
+     }
+ }

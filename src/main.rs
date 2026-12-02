@@ -277,14 +277,10 @@ fn main() -> wasmtime::Result<()> {
         .wasm_threads(true)
         .shared_memory(true)
         .epoch_interruption(env_flag("GREENT_EPOCH", true)?);
-    // Stage 1 of docs/09: generated code reads the store context from the
-    // pinned register (x21 / r15) instead of loading it through the vmctx.
+    // Stage 1 of docs/09: generated code reads the store context, and the
+    // mutable globals kept in it, through the pinned register (x21 / r15).
     if env_flag("GREENT_PINNED_REG", false)? {
-        // SAFETY: the patched entry trampoline sets the register before
-        // calling wasm and restores the caller's value on both returns, and
-        // the patched engine refuses the flag where component trampolines
-        // could enter wasm without setting it.
-        unsafe { config.cranelift_flag_enable("enable_pinned_reg") };
+        config.pinned_store_context(true);
     }
     // Compiled code is cached on disk the way the Wasmtime CLI does (same
     // default location), so a second run skips compilation.
