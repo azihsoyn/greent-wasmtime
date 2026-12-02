@@ -1,0 +1,151 @@
+//! How workers look for work, spin, sleep and wake each other (Go's
+//! `findrunnable` / `wakep` / `resetspinning`). The guarantee: work made
+//! visible before `wake_one` is found by some worker, never left queued while
+//! every worker sleeps.
+
+use crate::sync::{AtomicBool, AtomicUsize, Mutex, Ordering, ThreadSlot, fence, spin_loop};
+
+#[derive(Default)]
+struct Sleeper {
+    /// Registered by the worker itself before it can ever go idle.
+    thread: ThreadSlot,
+    woken: AtomicBool,
+}
+
+pub struct Idle {
+    sleepers: Box<[Sleeper]>,
+    /// Ids of sleeping workers; `idle_count` mirrors its length for a lock-free check.
+    idle: Mutex<Vec<usize>>,
+    idle_count: AtomicUsize,
+    /// Workers currently searching for work (Go's `nmspinning`).
+    spinning: AtomicUsize,
+}
+
+/// Callbacks for the executor's counters.
+pub trait Events {
+    /// This worker is about to park.
+    fn parking(&mut self) {}
+    /// This worker woke a sleeper.
+    fn woke_one(&mut self) {}
+}
+
+impl Idle {
+    pub fn new(workers: usize) -> Self {
+        Self {
+            sleepers: (0..workers).map(|_| Sleeper::default()).collect(),
+            idle: Mutex::new(Vec::with_capacity(workers)),
+            idle_count: AtomicUsize::new(0),
+            spinning: AtomicUsize::new(0),
+        }
+    }
+
+    /// Called once by worker `id` on its own thread, before `next_task`.
+    pub fn register(&self, id: usize) {
+        self.sleepers[id].thread.register_current();
+    }
+
+    /// Wakes a sleeper as the new spinner, unless someone is already spinning.
+    /// Call after making work visible. True if a sleeper was woken.
+    pub fn wake_one(&self) -> bool {
+        // Pairs with the fence in `sleep`: either we see the sleeper, or it sees our push.
+        fence(Ordering::SeqCst);
+        if self.spinning.load(Ordering::Relaxed) != 0 || self.idle_count.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
+        if self.spinning.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+            return false;
+        }
+        let id = {
+            let mut idle = self.idle.lock().unwrap();
+            let Some(id) = idle.pop() else {
+                self.spinning.fetch_sub(1, Ordering::AcqRel);
+                return false;
+            };
+            self.idle_count.store(idle.len(), Ordering::Relaxed);
+            id
+        };
+        let s = &self.sleepers[id];
+        s.woken.store(true, Ordering::Release);
+        s.thread.unpark();
+        true
+    }
+
+    /// Worker `id`'s loop between tasks: `find(first)` looks for a task
+    /// (`first` is false while spinning), `has_work` says whether any queue
+    /// holds a task. Spins up to `spin_rounds` times when allowed, then sleeps
+    /// until woken. `spinning` carries over between calls.
+    pub fn next_task<T>(
+        &self,
+        id: usize,
+        spinning: &mut bool,
+        spin_rounds: u32,
+        mut find: impl FnMut(bool) -> Option<T>,
+        has_work: impl Fn() -> bool,
+        events: &mut impl Events,
+    ) -> T {
+        loop {
+            if let Some(t) = find(true) {
+                self.stop_spinning(spinning, &has_work, events);
+                return t;
+            }
+            // Go caps spinners at half the busy workers so idle cores don't burn CPU.
+            if !*spinning {
+                let busy = self.sleepers.len() - self.idle_count.load(Ordering::Relaxed);
+                if 2 * self.spinning.load(Ordering::Relaxed) < busy {
+                    self.spinning.fetch_add(1, Ordering::AcqRel);
+                    *spinning = true;
+                }
+            }
+            if *spinning {
+                let spun = (0..spin_rounds).find_map(|_| {
+                    spin_loop();
+                    find(false)
+                });
+                if let Some(t) = spun {
+                    self.stop_spinning(spinning, &has_work, events);
+                    return t;
+                }
+                self.spinning.fetch_sub(1, Ordering::AcqRel);
+            }
+            *spinning = self.sleep(id, &has_work, events);
+        }
+    }
+
+    /// A spinner that found work stops searching; if it was the last one, wake a
+    /// sleeper to take over in case more work is queued (Go's `resetspinning`).
+    fn stop_spinning(&self, spinning: &mut bool, has_work: &impl Fn() -> bool, events: &mut impl Events) {
+        if !*spinning {
+            return;
+        }
+        *spinning = false;
+        if self.spinning.fetch_sub(1, Ordering::AcqRel) == 1 && has_work() && self.wake_one() {
+            events.woke_one();
+        }
+    }
+
+    /// Returns true when woken by `wake_one`, which counted this worker as spinning.
+    fn sleep(&self, id: usize, has_work: &impl Fn() -> bool, events: &mut impl Events) -> bool {
+        {
+            let mut idle = self.idle.lock().unwrap();
+            idle.push(id);
+            self.idle_count.store(idle.len(), Ordering::Relaxed);
+        }
+        // Pairs with the fence in `wake_one`.
+        fence(Ordering::SeqCst);
+        if has_work() {
+            let mut idle = self.idle.lock().unwrap();
+            if let Some(pos) = idle.iter().position(|&i| i == id) {
+                idle.swap_remove(pos);
+                self.idle_count.store(idle.len(), Ordering::Relaxed);
+                return false;
+            }
+            // A waker already popped us; fall through to consume its wake.
+        }
+        events.parking();
+        let me = &self.sleepers[id];
+        while !me.woken.swap(false, Ordering::Acquire) {
+            me.thread.park();
+        }
+        true
+    }
+}

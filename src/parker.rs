@@ -10,15 +10,12 @@
 //! `&'static` references (no refcount traffic between the waiting and the
 //! notifying core) and a notifier can never touch freed memory.
 
-use std::cell::UnsafeCell;
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use parking_lot::Mutex;
 use smallvec::SmallVec;
+
+pub use crate::waiter::Waiter;
 
 pub const WAIT_OK: i32 = 0;
 pub const WAIT_NOT_EQUAL: i32 = 1;
@@ -27,57 +24,6 @@ pub const WAIT_TIMED_OUT: i32 = 2;
 /// Fibonacci hashing: guest park words sit at similar offsets inside per-thread
 /// blocks, so plain `addr % n` piled many threads onto a few shards.
 const FIB_MULTIPLIER: u64 = 0x9E37_79B9_7F4A_7C15;
-
-/// One per green thread, reused for every wait. A green thread runs
-/// sequentially, so it is in at most one queue at a time. Cache-line aligned
-/// because notifiers on other cores write it.
-#[repr(align(128))]
-pub struct Waiter {
-    notified: AtomicBool,
-    /// Guards `waker` against a concurrent `wake`; only the waiting thread writes it.
-    lock: AtomicBool,
-    waker: UnsafeCell<Option<Waker>>,
-}
-
-// SAFETY: `waker` is written only by the waiting thread with `lock` held, and
-// read by notifiers with `lock` held (or by the waiting thread itself).
-unsafe impl Sync for Waiter {}
-
-impl Waiter {
-    const fn new() -> Self {
-        Self { notified: AtomicBool::new(false), lock: AtomicBool::new(false), waker: UnsafeCell::new(None) }
-    }
-
-    fn with_lock<R>(&self, f: impl FnOnce(&mut Option<Waker>) -> R) -> R {
-        while self.lock.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-            std::hint::spin_loop();
-        }
-        // SAFETY: `lock` is held.
-        let r = f(unsafe { &mut *self.waker.get() });
-        self.lock.store(false, Ordering::Release);
-        r
-    }
-
-    /// Called only by the waiting thread. A task's waker does not change between
-    /// waits, so after the first wait this is a comparison and nothing else.
-    fn register(&self, w: &Waker) {
-        // SAFETY: only this thread writes `waker`; a notifier may read it
-        // concurrently, which is fine for a read.
-        if unsafe { (*self.waker.get()).as_ref().is_some_and(|cur| cur.will_wake(w)) } {
-            return;
-        }
-        self.with_lock(|slot| *slot = Some(w.clone()));
-    }
-
-    fn wake(&self) {
-        self.notified.store(true, Ordering::Release);
-        self.with_lock(|slot| {
-            if let Some(w) = slot {
-                w.wake_by_ref();
-            }
-        });
-    }
-}
 
 /// Waiters are recycled, never freed. A late wake from a notifier that popped
 /// a waiter just before its previous owner returned is a spurious wake for the
@@ -107,22 +53,6 @@ impl Default for WaiterHandle {
 impl Drop for WaiterHandle {
     fn drop(&mut self) {
         WAITER_POOL.lock().push(self.0);
-    }
-}
-
-struct Notified(&'static Waiter);
-
-impl Future for Notified {
-    type Output = ();
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        if self.0.notified.load(Ordering::Acquire) {
-            return Poll::Ready(());
-        }
-        self.0.register(cx.waker());
-        if self.0.notified.load(Ordering::Acquire) {
-            return Poll::Ready(());
-        }
-        Poll::Pending
     }
 }
 
@@ -156,7 +86,7 @@ struct Enqueued<'a> {
 
 impl Drop for Enqueued<'_> {
     fn drop(&mut self) {
-        if self.armed && !self.waiter.notified.load(Ordering::Acquire) {
+        if self.armed && !self.waiter.is_notified() {
             self.parker.remove(self.addr, self.waiter);
         }
     }
@@ -192,7 +122,7 @@ impl Parker {
         timeout: Option<Duration>,
     ) -> i32 {
         // Not in any queue now, so no notify can race with this reset.
-        waiter.notified.store(false, Ordering::Relaxed);
+        waiter.reset();
         {
             let mut q = self.shard(addr).lock();
             if !still_expected() {
@@ -202,11 +132,11 @@ impl Parker {
         }
         let mut guard = Enqueued { parker: self, waiter, addr, armed: true };
         let Some(timeout) = timeout else {
-            Notified(waiter).await;
+            waiter.notified().await;
             guard.armed = false;
             return WAIT_OK;
         };
-        if crate::timer::timeout(timeout, Notified(waiter)).await.is_some() {
+        if crate::timer::timeout(timeout, waiter.notified()).await.is_some() {
             guard.armed = false;
             return WAIT_OK;
         }
@@ -215,7 +145,7 @@ impl Parker {
             return WAIT_TIMED_OUT;
         }
         // A notify already popped us; wait for its flag so it cannot leak into our next wait.
-        Notified(waiter).await;
+        waiter.notified().await;
         WAIT_OK
     }
 
