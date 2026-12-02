@@ -37,6 +37,20 @@ PGM image to stdout. The render time goes to stderr.
 
 Both print the same `fnv1a=` hash: the images are identical.
 
+## rayon
+
+`rayon_guest.wasm` uses [rayon](https://github.com/rayon-rs/rayon): parallel
+iterators, a parallel sort, `join`, `scope`, `broadcast` and a second thread
+pool, each checked against a sequential answer. WASI has no way to ask for the
+number of CPUs, so rayon starts one thread unless `RAYON_NUM_THREADS` says
+otherwise.
+
+```sh
+./greent --env RAYON_NUM_THREADS=8 examples/rayon_guest.wasm 3    # 3 rounds
+```
+
+It prints `rayon threads=8 rounds=3` and the time it took.
+
 ## Files
 
 `wasi_fs.wasm` checks WASI file system calls from many threads that share one
