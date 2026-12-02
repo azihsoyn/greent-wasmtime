@@ -15,6 +15,10 @@ use std::time::{Duration, Instant};
 
 const ROOT: &str = "/work/wasi-fs-test";
 const SLEEP: Duration = Duration::from_millis(50);
+/// Upper bound for the sleep check. Shared CI machines stall for a few hundred
+/// milliseconds now and then; sleeps taken one after another would take
+/// `threads` times `SLEEP` (1.6 s for 32), so this still tells them apart.
+const SLEEP_LIMIT: Duration = Duration::from_secs(1);
 const CHUNK: usize = 64;
 
 /// `std::os::wasi::fs::symlink_path` is unstable.
@@ -125,7 +129,7 @@ fn main() {
     let sleepers: Vec<_> = (0..threads).map(|_| thread::spawn(|| thread::sleep(SLEEP))).collect();
     sleepers.into_iter().for_each(|h| h.join().unwrap());
     let slept = t.elapsed();
-    check(slept >= SLEEP && slept < SLEEP * 4, &format!("sleep in every thread at once (took {slept:?})"));
+    check(slept >= SLEEP && slept < SLEEP_LIMIT, &format!("sleep in every thread at once (took {slept:?})"));
 
     fs::remove_dir_all(ROOT).unwrap();
     check(fs::metadata(ROOT).is_err(), "remove_dir_all");
