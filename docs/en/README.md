@@ -11,3 +11,4 @@ English translations of the notes in `docs/` (the Japanese originals). They are 
 | [05 Making it as fast as possible](05-chasing-the-floor.md) | `block_on_poll`, the Go-style executor and the other changes, with measurements |
 | [06 Direct fiber handoff](06-fiber-handoff.md) | Switching from one fiber to the next without going back through the scheduler |
 | [07 Comparison with other runtimes](07-runtime-comparison.md) | Native, Wasmtime 46, component-model cooperative threads, and why the epoch check looked expensive (Cranelift register allocation) |
+| [08 Memory per blocked thread](08-memory-per-thread.md) | Native, wasmtime 46 and greent with thousands of waiting threads; the breakdown, and the extra page per thread that wasi-libc's `malloc` writes |

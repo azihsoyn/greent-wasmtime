@@ -43,6 +43,7 @@ On the aarch64 runner, Wasmtime 46 is as far from native as greent on Mandelbrot
 - On macOS, the native server stops at 12,287 connections (`pthread_create` fails at the per-process thread limit); greent serves 15,000 on one worker (more needs more client source addresses than macOS loopback has).
 - Wasmtime 46 cannot run this program: its `--tcplisten` socket returns `EAGAIN` from a blocking `accept`, so a server written this way exits at once.
 - greent uses about 26 KB per connection against native's 12 KB while every connection is active (the RSS above is the peak, when all of them echo at once). A connection idle for more than 100-200 ms uses about 20 KB: greent copies the 2-3 KB its parked fiber stack actually uses to the heap and returns the stack's pages to the OS. Of the rest, measured with 10,000 idle connections, about 11 KB is the guest's own thread stack and TLS (wasi-libc allocates them with `malloc` in linear memory) and 7 KB the Store and instance.
+- With only threads waiting on a condition variable (no sockets), one waiting thread costs 16.5 KB in greent, 52.0 KB in Wasmtime 46 and 8.3 KB natively on Linux (64 KB guest stacks; with 8 KB stacks greent matches native). One of greent's two guest pages per thread is a marker that wasi-libc's `malloc` writes each time it grows memory for a thread ([docs/en/08](docs/en/08-memory-per-thread.md)).
 
 ### Existing threaded programs
 

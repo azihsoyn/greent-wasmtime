@@ -1,0 +1,82 @@
+# Memory per blocked thread (2026-12-02)
+
+We added `idle` to the C benchmark (`guests/cbench/bench.c`). It starts N threads and leaves all of them waiting on one condition variable.
+
+```
+bench idle N HOLD_MS [STACK_KB]
+```
+
+Once every thread waits, it prints `ready` and holds for `HOLD_MS`; we measure the process's memory in that time. We measured native, wasmtime 46.0.1 (one wasm thread = one OS thread) and greent the same way.
+
+- Measured 1.5 seconds after `ready`, after greent has compacted the fiber stacks of the waiting threads (those parked for 100-200 ms)
+- The difference between N = 1,000 and N = 5,000, divided by 4,000, is the cost per thread; this cancels the fixed cost of the process
+- macOS: phys_footprint from `footprint`; Linux (Docker `rust:1.98`, 4 KB pages): the sum of Rss in `/proc/PID/smaps`
+- `STACK_KB` is the stack size passed to `pthread_attr_setstacksize` (default 64 KB)
+
+## Results
+
+| Guest stack | | Native | wasmtime 46 | greent |
+| --- | --- | --- | --- | --- |
+| 64 KB | Linux | 8.3 KB | 52.0 KB | 16.5 KB |
+| 64 KB | macOS | 15.9 KB | 91.9 KB | 37.4 KB |
+| 8 KB | Linux | 8.3 KB | 40.3 KB | 8.2 KB |
+| 8 KB | macOS | 15.9 KB | 71.9 KB | 17.4 KB |
+
+- greent uses 20-40% of what wasmtime 46 uses under the same conditions. wasmtime 46 has an OS thread with its stack, a Store and an Instance per thread
+- Native does not change with the stack size: each stack is a separate mapping, and only the pages touched (about one) use memory
+- In wasm, the stacks are packed into the guest's linear memory by `malloc`, so their size changes how many pages are used. wasmtime 46 goes down in the same way
+
+greent on macOS by guest stack size (per thread):
+
+| 8 KB | 16 KB | 32 KB | 64 KB | 128 KB |
+| --- | --- | --- | --- | --- |
+| 17.4 KB | 25.3 KB | 29.4 KB | 37.1 KB | 37.4 KB |
+
+## Breakdown (64 KB guest stacks)
+
+| | Linux | macOS |
+| --- | --- | --- |
+| Guest linear memory | 7.9 KB (2 pages) | 28.5 KB (about two 16 KB pages) |
+| greent itself | about 5 KB | about 10 KB |
+
+In macOS's vmmap, the guest's linear memory shows up as 64 KB regions. They are not fiber stacks; they are the guest's pthread stacks.
+
+greent's own part (macOS, `heap` and `malloc_history`, divided by 2,000 threads):
+
+| Allocated by | Per thread |
+| --- | --- |
+| Compacted fiber stack contents (`stack_cache::compact`) | 2.5 KB |
+| The thread's Instance (`Instance::new`, including the VMContext) | 1.8 KB |
+| Store (`Store::try_new`) | 1.3 KB |
+| The Store's module registry (`ModuleRegistry`) | about 0.7 KB |
+| The Instance for importing the shared memory (`SharedMemory::vmimport`) | about 0.7 KB |
+| Task (128-byte aligned), its future, and the Waiter | about 1.2 KB |
+
+## What the two guest pages are
+
+Each thread uses two pages of the guest's linear memory. We listed which pages are resident with `/proc/PID/pagemap` and read them with `/proc/PID/mem`.
+
+1. **The top page of the thread's block.** wasi-libc's `pthread_create` allocates "stack + TLS + thread-specific data (512 bytes)" with one `malloc`, puts the thread-specific data (zero-filled) and the TLS (which holds `struct pthread`) at the top, and the stack below them. The top of the stack is on this page too
+2. **A page with one word written 52 bytes before a 64 KB boundary** (`0x1ffcc`, `0x2ffcc`, ...). There is one per 64 KB, unrelated to where the thread blocks are
+
+The second comes from wasi-libc's `malloc` (dlmalloc). Each thread start allocates about 64 KB, so each one grows the linear memory by one wasm page (64 KB). dlmalloc writes a marker for the end of the free top chunk (the top foot, `TOP_FOOT_SIZE` = 52 bytes) at the end of the grown region. That spot later becomes the bottom of some thread's stack, which never grows that far, so the stale value stays. The OS page still counts in full.
+
+What we checked:
+
+- How deep the guest stack goes before the wait: we filled the stack with 0xAA and counted. 609 bytes from the top, and waiting on the condition variable goes no deeper. The second page is not stack depth
+- Running the same wasm on wasmtime 46 gives exactly the same resident pages as greent. The guest writes them, not greent (the host)
+
+## Can greent make it smaller?
+
+**The second guest page**: it lies below the stack pointer of a waiting thread, so returning it to the OS (it reads back as zeros) does not affect a correct program. To do it safely, greent must know the thread's stack range:
+
+- The top can be read from the `start_args` that wasi-libc passes to `thread-spawn` (the stack top and the TLS location)
+- The bottom is only in `struct pthread` inside the TLS (`stack` and `stack_size`), which depends on wasi-libc's struct layout. Checking that `self` points to itself and that `stack` equals the top from `start_args` guards against misreading it
+
+That would save 4 KB per waiting thread on Linux and 16 KB on macOS. A thread that went deep into its stack before waiting would also give those pages back (close to how Go shrinks goroutine stacks). Treating memory below the stack pointer as dead is a C and Rust convention, not something the wasm spec guarantees, so only threads confirmed to be wasi-libc pthreads would be touched.
+
+If wasi-libc did not write that marker, or grew the linear memory in steps larger than 64 KB, the page would go away on every runtime.
+
+**greent's own part**: patching wasmtime to share the module registry and the shared-memory Instance across Stores would save a little over 1 KB. The compacted fiber stack (2.5 KB) shrinks only if the call chain at a wait gets shallower.
+
+**Guest stack size**: with small guest stacks (8 KB), greent matches native on Linux. The guest decides the size (`pthread_attr_setstacksize`, or `std::thread::Builder::stack_size` in Rust), not greent. wasm linear memory has no guard pages, so a stack that is too small silently overwrites other data when it overflows.

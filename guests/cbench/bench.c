@@ -5,6 +5,9 @@
 //   bench pingpong PAIRS ROUNDS   pairs hand a turn back and forth (mutex + condvar)
 //   bench spawn N                 start N threads, each bumps a shared counter, join all
 //   bench mandel W H ITER THREADS Mandelbrot rows shared through an atomic counter
+//   bench idle N HOLD_MS [STACK_KB] start N threads that all block on one condvar,
+//                                 print "ready", hold HOLD_MS, then release and join
+//                                 (to measure memory per blocked thread)
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -20,10 +23,10 @@ static double now_ms(void) {
     return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
 }
 
-static pthread_t start(void *(*fn)(void *), void *arg) {
+static pthread_t start_sized(void *(*fn)(void *), void *arg, size_t stack) {
     pthread_attr_t attr;
     pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, STACK_SIZE);
+    pthread_attr_setstacksize(&attr, stack);
     pthread_t t;
     if (pthread_create(&t, &attr, fn, arg) != 0) {
         fprintf(stderr, "pthread_create failed\n");
@@ -31,6 +34,10 @@ static pthread_t start(void *(*fn)(void *), void *arg) {
     }
     pthread_attr_destroy(&attr);
     return t;
+}
+
+static pthread_t start(void *(*fn)(void *), void *arg) {
+    return start_sized(fn, arg, STACK_SIZE);
 }
 
 // ---- pingpong
@@ -140,10 +147,50 @@ static void mandel(long w, long h, long iter, long threads) {
            (unsigned long long)hsh);
 }
 
+// ---- idle
+static pthread_mutex_t idle_m = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t idle_c = PTHREAD_COND_INITIALIZER;
+static int idle_go;
+static long idle_waiting;
+
+static void *idle_thread(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&idle_m);
+    idle_waiting++;
+    while (!idle_go) pthread_cond_wait(&idle_c, &idle_m);
+    pthread_mutex_unlock(&idle_m);
+    return NULL;
+}
+
+static void idle(long n, long hold_ms, long stack_kb) {
+    pthread_t *t = malloc(sizeof(pthread_t) * n);
+    for (long i = 0; i < n; i++) t[i] = start_sized(idle_thread, NULL, (size_t)stack_kb * 1024);
+    for (;;) {
+        pthread_mutex_lock(&idle_m);
+        long w = idle_waiting;
+        pthread_mutex_unlock(&idle_m);
+        if (w == n) break;
+        struct timespec ts = {0, 1000000};
+        nanosleep(&ts, NULL);
+    }
+    printf("idle %ld ready\n", n);
+    fflush(stdout);
+    struct timespec hold = {hold_ms / 1000, (hold_ms % 1000) * 1000000};
+    nanosleep(&hold, NULL);
+    pthread_mutex_lock(&idle_m);
+    idle_go = 1;
+    pthread_cond_broadcast(&idle_c);
+    pthread_mutex_unlock(&idle_m);
+    for (long i = 0; i < n; i++) pthread_join(t[i], NULL);
+    free(t);
+    printf("idle %ld done\n", n);
+}
+
 int main(int argc, char **argv) {
     if (argc >= 4 && !strcmp(argv[1], "pingpong")) pingpong(atol(argv[2]), atol(argv[3]));
     else if (argc >= 3 && !strcmp(argv[1], "spawn")) spawn(atol(argv[2]));
     else if (argc >= 6 && !strcmp(argv[1], "mandel")) mandel(atol(argv[2]), atol(argv[3]), atol(argv[4]), atol(argv[5]));
+    else if (argc >= 4 && !strcmp(argv[1], "idle")) idle(atol(argv[2]), atol(argv[3]), argc >= 5 ? atol(argv[4]) : STACK_SIZE / 1024);
     else {
         fprintf(stderr, "usage: bench pingpong PAIRS ROUNDS | spawn N | mandel W H ITER THREADS\n");
         return 2;
