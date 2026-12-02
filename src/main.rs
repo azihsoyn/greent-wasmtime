@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 use wasmtime::{Config, Engine, Module};
 
 const DEFAULT_TICK: Duration = Duration::from_millis(1);
+/// How long `--stats` waits for threads still finishing when the program ends.
+const STATS_WAIT: Duration = Duration::from_secs(1);
 /// pingpong (200 threads, 16 workers): 256 shards still collide, 1024 and above are on par.
 const DEFAULT_PARKER_SHARDS: usize = 1024;
 const TOP_ADDRS: usize = 8;
@@ -322,6 +324,12 @@ fn main() -> wasmtime::Result<()> {
 
     if args.stats {
         let s = &shared.stats;
+        // Returning from _start ends the program while the last threads may
+        // still be merging their counters; give them a moment.
+        let running = s.wait_for_threads(STATS_WAIT);
+        if running > 0 {
+            eprintln!("greent: {running} threads still running; their counters are not included");
+        }
         eprintln!(
             "greent: {tuning:?} workers={} elapsed={elapsed:?} rewritten_atomics={replaced} threads_spawned={} preemptions={} parks={} wait_not_equal={} notifies_woken={}",
             args.workers,
