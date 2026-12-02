@@ -96,3 +96,34 @@ jobs:
       # Every thread running the main thread's instance (docs/09).
       - name: Correctness battery with a shared instance
         run: GREENT_SHARED_INSTANCE=true scripts/check.sh 1
+
+  # Wasmtime's own wast suite on the patched Wasmtime, with the store context in
+  # the pinned register (docs/09).
+  wast:
+    name: wasmtime wast (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown --target wasm32-wasip1 --target wasm32-wasip1-threads
+          rustup default "$RUST_TOOLCHAIN"
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            vendor/wasmtime-src/target
+          key: wast-${{ matrix.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('patches/**', 'scripts/vendor-wasmtime.sh') }}
+
+      - name: Vendor patched wasmtime
+        run: scripts/vendor-wasmtime.sh
+
+      - name: wast suite with the pinned store context
+        run: scripts/wasmtime-wast.sh

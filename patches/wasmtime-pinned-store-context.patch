@@ -375,36 +375,50 @@ index f5b1210..d6f6e73 100644
              .vmctx()
              .runtime_data_lengths(runtime_index)
 diff --git a/crates/environ/src/compile/module_environ.rs b/crates/environ/src/compile/module_environ.rs
-index 9fea52a..1c50478 100644
+index 9fea52a..133a98e 100644
 --- a/crates/environ/src/compile/module_environ.rs
 +++ b/crates/environ/src/compile/module_environ.rs
-@@ -699,6 +699,9 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
+@@ -689,6 +689,12 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
+ 
+                 let cnt = usize::try_from(globals.count()).unwrap();
+                 self.result.module.globals.reserve_exact(cnt)?;
++                // greent patch: only modules that can run on several threads
++                // (some memory, all of it shared) keep per-thread globals.
++                // Memories, imported or defined, precede the global section.
++                let memories = &self.result.module.memories;
++                let per_thread_globals =
++                    !memories.is_empty() && memories.values().all(|m| m.shared);
+ 
+                 for entry in globals {
+                     let wasmparser::Global { ty, init_expr } = entry?;
+@@ -699,6 +705,9 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
                      let ty = self.convert_global_type(&ty)?;
                      let index = self.result.module.globals.push(ty)?;
                      let defined_index = self.result.module.defined_global_index(index).unwrap();
-+                    if ty.mutability {
++                    if ty.mutability && per_thread_globals {
 +                        self.result.module.thread_globals.push(defined_index)?;
 +                    }
                      match initializer.const_eval() {
                          Some(val) => {
                              self.result
 diff --git a/crates/environ/src/module.rs b/crates/environ/src/module.rs
-index 8442e2c..c7c5176 100644
+index 8442e2c..eb31ac2 100644
 --- a/crates/environ/src/module.rs
 +++ b/crates/environ/src/module.rs
-@@ -317,6 +317,11 @@ pub struct Module {
+@@ -317,6 +317,12 @@ pub struct Module {
  
      /// WebAssembly exception and control tags.
      pub tags: TryPrimaryMap<TagIndex, Tag>,
 +
-+    /// greent patch: the defined mutable globals, which live in the
-+    /// `VMStoreContext` with `pinned_store_context` (the first
-+    /// `NUM_THREAD_GLOBALS` inline, the rest in `thread_globals_overflow`).
++    /// greent patch: the defined mutable globals of a module whose memories
++    /// are all shared, which live in the `VMStoreContext` with
++    /// `pinned_store_context` (the first `NUM_THREAD_GLOBALS` inline, the rest
++    /// in `thread_globals_overflow`). Empty for other modules.
 +    pub thread_globals: TryVec<DefinedGlobalIndex>,
  }
  
  /// Initialization routines for creating an instance, encompassing imports,
-@@ -393,6 +398,7 @@ impl Module {
+@@ -393,6 +399,7 @@ impl Module {
              globals: Default::default(),
              global_initializers: Default::default(),
              tags: Default::default(),
@@ -412,7 +426,7 @@ index 8442e2c..c7c5176 100644
          }
      }
  
-@@ -511,6 +517,13 @@ impl Module {
+@@ -511,6 +518,13 @@ impl Module {
          GlobalIndex::new(self.num_imported_globals + defined_global.index())
      }
  
@@ -426,7 +440,7 @@ index 8442e2c..c7c5176 100644
      /// Convert a `GlobalIndex` into a `DefinedGlobalIndex`. Returns None if the
      /// index is an imported global.
      #[inline]
-@@ -741,6 +754,7 @@ impl TypeTrace for Module {
+@@ -741,6 +755,7 @@ impl TypeTrace for Module {
              globals,
              global_initializers: _,
              tags,
@@ -434,7 +448,7 @@ index 8442e2c..c7c5176 100644
          } = self;
  
          for t in types.values().copied() {
-@@ -794,6 +808,7 @@ impl TypeTrace for Module {
+@@ -794,6 +809,7 @@ impl TypeTrace for Module {
              globals,
              global_initializers: _,
              tags,
@@ -547,8 +561,132 @@ index 880a0bd..4bf884a 100644
              }
  
              /// JIT-visible representation of the store's current thread for the component
+diff --git a/crates/unwinder/src/arch/aarch64.rs b/crates/unwinder/src/arch/aarch64.rs
+index a79ccfb..ae89d34 100644
+--- a/crates/unwinder/src/arch/aarch64.rs
++++ b/crates/unwinder/src/arch/aarch64.rs
+@@ -135,6 +135,39 @@ pub unsafe fn resume_to_exception_handler(
+     }
+ }
+ 
++/// greent patch: `resume_to_exception_handler` that also sets x21, the pinned
++/// register, which the Rust frames being skipped may have used and never
++/// restore.
++pub unsafe fn resume_to_exception_handler_pinned(
++    pc: usize,
++    sp: usize,
++    fp: usize,
++    payload1: usize,
++    payload2: usize,
++    pinned: usize,
++) -> ! {
++    let pc = u64::try_from(pc).unwrap();
++    let sp = u64::try_from(sp).unwrap();
++    let fp = u64::try_from(fp).unwrap();
++    let payload1 = u64::try_from(payload1).unwrap();
++    let payload2 = u64::try_from(payload2).unwrap();
++    let pinned = u64::try_from(pinned).unwrap();
++    unsafe {
++        core::arch::asm!(
++            "mov sp, x2",
++            "mov fp, x3",
++            "br x4",
++            in("x0") payload1,
++            in("x1") payload2,
++            in("x2") sp,
++            in("x3") fp,
++            in("x4") pc,
++            in("x21") pinned,
++            options(nostack, nomem, noreturn),
++        );
++    }
++}
++
+ // And the current frame pointer points to the next older frame pointer.
+ pub const NEXT_OLDER_FP_FROM_FP_OFFSET: usize = 0;
+ 
+diff --git a/crates/unwinder/src/arch/mod.rs b/crates/unwinder/src/arch/mod.rs
+index ac160e3..93da282 100644
+--- a/crates/unwinder/src/arch/mod.rs
++++ b/crates/unwinder/src/arch/mod.rs
+@@ -100,6 +100,37 @@ cfg_select! {
+             }
+         }
+ 
++        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
++        impl crate::Handler {
++            /// greent patch: `resume_tailcc`, also setting the pinned register
++            /// (x21 / r15) to `pinned`, for code that keeps a value there.
++            ///
++            /// # Safety
++            ///
++            /// As for `resume_tailcc`.
++            pub unsafe fn resume_tailcc_pinned(
++                &self,
++                payload1: usize,
++                payload2: usize,
++                pinned: usize,
++            ) -> ! {
++                #[cfg(asan)]
++                {
++                    unsafe extern "C" {
++                        fn __asan_handle_no_return();
++                    }
++                    unsafe {
++                        __asan_handle_no_return();
++                    }
++                }
++                unsafe {
++                    imp::resume_to_exception_handler_pinned(
++                        self.pc, self.sp, self.fp, payload1, payload2, pinned,
++                    )
++                }
++            }
++        }
++
+         /// Get the return address in the function at the next-older
+         /// frame from the given FP.
+         ///
+diff --git a/crates/unwinder/src/arch/x86.rs b/crates/unwinder/src/arch/x86.rs
+index 71b2311..8131477 100644
+--- a/crates/unwinder/src/arch/x86.rs
++++ b/crates/unwinder/src/arch/x86.rs
+@@ -42,6 +42,33 @@ pub unsafe fn resume_to_exception_handler(
+     }
+ }
+ 
++/// greent patch: `resume_to_exception_handler` that also sets r15, the pinned
++/// register, which the Rust frames being skipped may have used and never
++/// restore.
++pub unsafe fn resume_to_exception_handler_pinned(
++    pc: usize,
++    sp: usize,
++    fp: usize,
++    payload1: usize,
++    payload2: usize,
++    pinned: usize,
++) -> ! {
++    unsafe {
++        core::arch::asm!(
++            "mov rsp, rcx",
++            "mov rbp, rsi",
++            "jmp rdi",
++            in("rax") payload1,
++            in("rdx") payload2,
++            in("rcx") sp,
++            in("rsi") fp,
++            in("rdi") pc,
++            in("r15") pinned,
++            options(nostack, nomem, noreturn),
++        );
++    }
++}
++
+ // And the current frame pointer points to the next older frame pointer.
+ pub const NEXT_OLDER_FP_FROM_FP_OFFSET: usize = 0;
+ 
 diff --git a/crates/wasmtime/src/config.rs b/crates/wasmtime/src/config.rs
-index 2e454f8..4ac962e 100644
+index 2e454f8..b51b737 100644
 --- a/crates/wasmtime/src/config.rs
 +++ b/crates/wasmtime/src/config.rs
 @@ -799,6 +799,14 @@ impl Config {
@@ -579,7 +717,7 @@ index 2e454f8..4ac962e 100644
          // Debuggers set watchpoints through linear memories' shadows.
          tunables.memory_watchpoints = tunables.debug_guest;
  
-@@ -3223,6 +3237,20 @@ impl Config {
+@@ -3223,6 +3237,26 @@ impl Config {
              .flags
              .insert("enable_probestack".into(), UserSpecified::No);
  
@@ -588,6 +726,12 @@ index 2e454f8..4ac962e 100644
 +        if tunables.pinned_store_context {
 +            if target.is_pulley() {
 +                bail!("pinned_store_context: Pulley has no pinned register");
++            }
++            if !matches!(
++                target.architecture,
++                target_lexicon::Architecture::Aarch64(_) | target_lexicon::Architecture::X86_64
++            ) {
++                bail!("pinned_store_context is implemented for aarch64 and x86_64 only");
 +            }
 +            if !matches!(self.compiler_config_mut().strategy, Some(Strategy::Cranelift)) {
 +                bail!("pinned_store_context needs the Cranelift compiler");
@@ -644,7 +788,7 @@ index db0df1a..75e31fc 100644
  
          // At this point the instance is created and stored within the store,
 diff --git a/crates/wasmtime/src/runtime/module.rs b/crates/wasmtime/src/runtime/module.rs
-index ea39b5e..ddfb836 100644
+index ea39b5e..8e5ebe2 100644
 --- a/crates/wasmtime/src/runtime/module.rs
 +++ b/crates/wasmtime/src/runtime/module.rs
 @@ -662,6 +662,39 @@ impl Module {
@@ -653,8 +797,8 @@ index ea39b5e..ddfb836 100644
  
 +    /// greent patch: whether an instance of this module can be shared by
 +    /// several stores (`Store::adopt_shared_module`) without changing what
-+    /// any thread observes. Mutable globals are always per-thread; every
-+    /// memory must be shared. It does not look at code, so instructions that
++    /// any thread observes. It needs a memory and every memory shared, which
++    /// is also what makes its mutable globals per-thread. It does not look at code, so instructions that
 +    /// write tables (`table.set`, `table.grow`, `table.fill`, `table.copy`,
 +    /// `table.init`, `elem.drop`) are the caller's to rule out.
 +    pub fn check_shareable_instance(&self) -> Result<()> {
@@ -664,8 +808,8 @@ index ea39b5e..ddfb836 100644
 +        );
 +        let env = self.env_module();
 +        ensure!(
-+            env.memories.values().all(|m| m.shared),
-+            "every memory of a shared instance must be a shared memory"
++            !env.memories.is_empty() && env.memories.values().all(|m| m.shared),
++            "a shared instance needs a memory, and every memory must be shared"
 +        );
 +        Ok(())
 +    }

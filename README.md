@@ -86,6 +86,8 @@ Mandelbrot runs at native speed with preemption enabled (on Wasmtime 51 this nee
 | `wasmtime-store-memory.patch` | Less memory per Store: a shared memory's import module is built once instead of in every store, and small internal tables no longer reserve 16 entries up front |
 | `wasmtime-global-ptr.patch` | `Global::as_ptr`: where a global's value lives, so the compactor can read a waiting thread's stack pointer without its Store |
 | `wasmtime-pinned-store-context.patch`, `wasmtime-main-pinned-reg.patch` | `Config::pinned_store_context`: generated code keeps the store context in the pinned register and the first four mutable globals in it; `Store::adopt_shared_module` lets a Store call into another Store's Instance; `GcStore` is boxed |
+| `wasmtime-pinned-resume.patch` | Resuming into a wasm exception handler sets the pinned register again, since the skipped Rust frames may have used it |
+| `wasmtime-wast-pinned.patch` | `GREENT_WAST_PINNED` runs Wasmtime's wast suite with the pinned store context (`scripts/wasmtime-wast.sh`, run in CI) |
 
 ## Install
 

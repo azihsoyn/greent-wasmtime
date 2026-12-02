@@ -25,4 +25,6 @@ patch -d "$dst/crates/fiber" -p1 --quiet < "$PATCHES/wasmtime-fiber-main-handoff
 patch -d "$dst" -p1 --quiet < "$PATCHES/wasmtime-store-memory.patch"
 patch -d "$dst" -p1 --quiet < "$PATCHES/wasmtime-global-ptr.patch"
 patch -d "$dst" -p1 --quiet < "$PATCHES/wasmtime-pinned-store-context.patch"
+patch -d "$dst" -p1 --quiet < "$PATCHES/wasmtime-wast-pinned.patch"
+patch -d "$dst" -p1 --quiet < "$PATCHES/wasmtime-pinned-resume.patch"
 echo "vendored wasmtime $WASMTIME_REV into $dst"
