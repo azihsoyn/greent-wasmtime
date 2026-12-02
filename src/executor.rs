@@ -3,7 +3,7 @@
 //! - A woken task goes to the waking worker's `runnext` slot (runs as soon as the
 //!   current task parks), so a handoff between two green threads stays on one core.
 //!   If the waker keeps running instead, an idle worker steals it after
-//!   `RUNNEXT_GRACE` (Go's `runqsteal` with `stealRunNextG`).
+//!   `runnext::RUNNEXT_GRACE` (Go's `runqsteal` with `stealRunNextG`).
 //! - A preempted task goes to the global queue so busy workers even out.
 //! - Every `FAIRNESS_INTERVAL` ticks a worker looks at the global queue first and
 //!   runs its local queue before `runnext`, so a pair of threads handing off
@@ -27,15 +27,19 @@ use std::future::Future;
 use std::pin::Pin;
 use std::ptr::NonNull;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 use std::task::{Context, Poll, Wake, Waker};
 
 use futures_task::{ArcWake, waker_ref};
 use std::thread::Thread;
 
 use crossbeam_deque::{Injector, Steal, Stealer, Worker};
+
+use crate::idle::{self, Idle};
+use crate::runnext::RunNext;
+use crate::task_state::{TaskState, Woken};
 use wasmtime::HandoffTarget;
 
 /// Same as tokio and Go (`schedtick % 61`).
@@ -46,18 +50,6 @@ const HANDOFF_LIMIT: u32 = FAIRNESS_INTERVAL;
 /// Rounds of re-checking every queue before a worker sleeps; avoids a sleep/wake
 /// syscall pair when work shows up within a few microseconds.
 const SPIN_ROUNDS: u32 = 64;
-/// How long a thief leaves a running worker's `runnext` task alone, so that a
-/// waker about to park can still run it on its own core (Go waits 3 us too).
-const RUNNEXT_GRACE: Duration = Duration::from_micros(3);
-
-const IDLE: u8 = 0;
-const SCHEDULED: u8 = 1;
-const RUNNING: u8 = 2;
-const NOTIFIED: u8 = 3;
-const DONE: u8 = 4;
-/// Owned by the compactor; a wake is recorded and acted on when it finishes.
-const COMPACTING: u8 = 5;
-const COMPACTING_NOTIFIED: u8 = 6;
 
 /// A task parked through this many compactor passes gets its stack compacted
 /// (with the default interval: idle for 100 to 200 ms).
@@ -71,7 +63,7 @@ type BoxFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 /// swung 16-worker pingpong by up to 40%.
 #[repr(align(128))]
 struct Task {
-    state: AtomicU8,
+    state: TaskState,
     /// Worker that last ran the task, for the migration counter.
     last_worker: AtomicUsize,
     /// Only the worker that moved `state` to RUNNING touches the future.
@@ -123,19 +115,10 @@ impl ArcWake for Task {
 
 impl Task {
     fn wake_arc(this: &Arc<Task>) {
-        let mut s = this.state.load(Ordering::Acquire);
-        loop {
-            let next = match s {
-                IDLE => SCHEDULED,
-                RUNNING => NOTIFIED,
-                COMPACTING => COMPACTING_NOTIFIED,
-                _ => return,
-            };
-            match this.state.compare_exchange_weak(s, next, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) if next == SCHEDULED => return this.exec.schedule_woken(this.clone()),
-                Ok(_) => return note_chain_notified(this),
-                Err(actual) => s = actual,
-            }
+        match this.state.wake() {
+            Woken::Schedule => this.exec.schedule_woken(this.clone()),
+            Woken::Owned => note_chain_notified(this),
+            Woken::Nothing => {}
         }
     }
 }
@@ -164,68 +147,12 @@ pub struct ExecStats {
     pub restores: u64,
 }
 
-/// A worker's `runnext` task (an `Arc<Task>` turned into a raw pointer). Only
-/// the owning worker puts a task in; any worker may take it out.
-#[derive(Default)]
-#[repr(align(128))]
-struct RunNext(AtomicPtr<Task>);
-
-impl RunNext {
-    /// Owner only. Returns the task it displaces.
-    fn put(&self, t: Arc<Task>) -> Option<Arc<Task>> {
-        Self::arc(self.0.swap(Arc::into_raw(t).cast_mut(), Ordering::AcqRel))
-    }
-
-    fn take(&self) -> Option<Arc<Task>> {
-        Self::arc(self.0.swap(std::ptr::null_mut(), Ordering::AcqRel))
-    }
-
-    fn is_empty(&self) -> bool {
-        self.0.load(Ordering::Relaxed).is_null()
-    }
-
-    /// Takes the task if it is still in the slot after `RUNNEXT_GRACE`.
-    fn steal(&self) -> Option<Arc<Task>> {
-        let seen = self.0.load(Ordering::Acquire);
-        if seen.is_null() {
-            return None;
-        }
-        let start = Instant::now();
-        while start.elapsed() < RUNNEXT_GRACE {
-            std::hint::spin_loop();
-            if self.0.load(Ordering::Relaxed) != seen {
-                return None;
-            }
-        }
-        let won = self.0.compare_exchange(seen, std::ptr::null_mut(), Ordering::AcqRel, Ordering::Relaxed);
-        Self::arc(won.unwrap_or(std::ptr::null_mut()))
-    }
-
-    fn arc(p: *mut Task) -> Option<Arc<Task>> {
-        // SAFETY: every non-null pointer in the slot came from `Arc::into_raw`,
-        // and swapping or exchanging it out hands that reference to the caller.
-        (!p.is_null()).then(|| unsafe { Arc::from_raw(p) })
-    }
-}
-
-#[derive(Default)]
-struct Sleeper {
-    /// Set by the worker itself before it can ever go idle.
-    thread: OnceLock<Thread>,
-    woken: AtomicBool,
-}
-
 struct Shared {
     injector: Injector<Arc<Task>>,
     stealers: Vec<Stealer<Arc<Task>>>,
-    runnext: Vec<RunNext>,
-    sleepers: Vec<Sleeper>,
+    runnext: Vec<RunNext<Task>>,
     stats: Vec<WorkerStats>,
-    /// Ids of sleeping workers; `idle_count` mirrors its length for a lock-free check.
-    idle: Mutex<Vec<usize>>,
-    idle_count: AtomicUsize,
-    /// Workers currently searching for work (Go's `nmspinning`).
-    spinning: AtomicUsize,
+    idle: Idle,
     /// Every spawned task, for the compactor; `None` when compaction is off.
     tasks: Option<Mutex<Vec<Weak<Task>>>>,
     /// Compactor passes so far.
@@ -255,29 +182,11 @@ impl Shared {
 
     /// Wakes a sleeper as the new spinner, unless someone is already spinning.
     fn wake_one(&self) {
-        // Pairs with the fence in `sleep`: either we see the sleeper, or it sees our push.
-        fence(Ordering::SeqCst);
-        if self.spinning.load(Ordering::Relaxed) != 0 || self.idle_count.load(Ordering::Relaxed) == 0 {
-            return;
-        }
-        if self.spinning.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed).is_err() {
-            return;
-        }
-        let id = {
-            let mut idle = self.idle.lock().unwrap();
-            let Some(id) = idle.pop() else {
-                self.spinning.fetch_sub(1, Ordering::AcqRel);
-                return;
-            };
-            self.idle_count.store(idle.len(), Ordering::Relaxed);
-            id
-        };
-        if let Some(ctx) = current_ctx() {
+        if self.idle.wake_one()
+            && let Some(ctx) = current_ctx()
+        {
             inc(&ctx.exec.stats[ctx.id].wakes_sent);
         }
-        let s = &self.sleepers[id];
-        s.woken.store(true, Ordering::Release);
-        s.thread.get().expect("idle worker registered its thread").unpark();
     }
 
     fn has_visible_work(&self) -> bool {
@@ -388,7 +297,7 @@ fn claim_runnext(ctx: &WorkerCtx) -> Option<(HandoffTarget, NonNull<Context<'sta
         slot.put(t);
         return None;
     };
-    if t.state.compare_exchange(SCHEDULED, RUNNING, Ordering::AcqRel, Ordering::Acquire).is_err() {
+    if !t.state.claim_scheduled() {
         slot.put(t);
         return None;
     }
@@ -419,7 +328,7 @@ fn claim_notified(ctx: &WorkerCtx) -> Option<(HandoffTarget, NonNull<Context<'st
         // until release, which also clears `chain_ready`.
         let task = unsafe { &*t };
         let Some(target) = (unsafe { *task.green.get() }) else { continue };
-        if task.state.compare_exchange(NOTIFIED, RUNNING, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        if !task.state.claim_notified() {
             continue;
         }
         ctx.current.set(t);
@@ -465,7 +374,7 @@ fn compact_idle(exec: &Arc<Shared>) {
     let mut candidates = Vec::new();
     tasks.lock().unwrap().retain(|w| {
         let Some(t) = w.upgrade() else { return false };
-        if t.state.load(Ordering::Relaxed) == IDLE
+        if t.state.is_idle()
             && t.stack_hint.load(Ordering::Relaxed) != 0
             && pass.wrapping_sub(t.idle_pass.load(Ordering::Relaxed)) >= COMPACT_AFTER_PASSES
         {
@@ -474,7 +383,7 @@ fn compact_idle(exec: &Arc<Shared>) {
         true
     });
     for t in candidates {
-        if t.state.compare_exchange(IDLE, COMPACTING, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        if !t.state.begin_compact() {
             continue;
         }
         // Cleared so the task is not picked again until it parks anew.
@@ -486,9 +395,7 @@ fn compact_idle(exec: &Arc<Shared>) {
             unsafe { *t.saved.get() = Some(saved) };
             exec.compactions.fetch_add(1, Ordering::Relaxed);
         }
-        if t.state.compare_exchange(COMPACTING, IDLE, Ordering::Release, Ordering::Relaxed).is_err() {
-            // Woken meanwhile (COMPACTING_NOTIFIED).
-            t.state.store(SCHEDULED, Ordering::Release);
+        if !t.state.end_compact() {
             exec.schedule_woken(t);
         }
     }
@@ -512,10 +419,13 @@ fn release_chain(ctx: &WorkerCtx) {
             (*t.green.get()).is_some_and(|g| g.is_parked())
         };
         t.idle_pass.store(ctx.exec.pass.load(Ordering::Relaxed), Ordering::Relaxed);
-        if parked && t.state.compare_exchange(RUNNING, IDLE, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-            continue;
+        if parked {
+            if t.state.park() {
+                continue;
+            }
+        } else {
+            t.state.reschedule();
         }
-        t.state.store(SCHEDULED, Ordering::Release);
         if ctx.requeue_global.get() == Arc::as_ptr(&t) {
             ctx.exec.injector.push(t);
         } else {
@@ -541,11 +451,8 @@ impl Executor {
             injector: Injector::new(),
             stealers: locals.iter().map(Worker::stealer).collect(),
             runnext: (0..workers).map(|_| RunNext::default()).collect(),
-            sleepers: (0..workers).map(|_| Sleeper::default()).collect(),
             stats: (0..workers).map(|_| WorkerStats::default()).collect(),
-            idle: Mutex::new(Vec::with_capacity(workers)),
-            idle_count: AtomicUsize::new(0),
-            spinning: AtomicUsize::new(0),
+            idle: Idle::new(workers),
             tasks: compact_every.map(|_| Mutex::new(Vec::new())),
             pass: AtomicU32::new(0),
             compactions: AtomicU64::new(0),
@@ -588,7 +495,7 @@ impl Executor {
 
     pub fn spawn(&self, fut: impl Future<Output = ()> + Send + 'static) {
         let task = Arc::new(Task {
-            state: AtomicU8::new(SCHEDULED),
+            state: TaskState::scheduled(),
             last_worker: AtomicUsize::new(usize::MAX),
             future: UnsafeCell::new(Some(Box::pin(fut))),
             exec: self.shared.clone(),
@@ -631,7 +538,7 @@ impl Executor {
 }
 
 fn run_task(ctx: &WorkerCtx, task: Arc<Task>) {
-    task.state.store(RUNNING, Ordering::Release);
+    task.state.run();
     let st = &ctx.exec.stats[ctx.id];
     inc(&st.runs);
     // Only the worker running the task writes `last_worker`, so no read-modify-write is needed.
@@ -664,15 +571,14 @@ fn run_task(ctx: &WorkerCtx, task: Arc<Task>) {
     release_chain(ctx);
     if ready {
         *slot = None;
-        task.state.store(DONE, Ordering::Release);
+        task.state.finish();
         return;
     }
     task.idle_pass.store(ctx.exec.pass.load(Ordering::Relaxed), Ordering::Relaxed);
-    if task.state.compare_exchange(RUNNING, IDLE, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+    if task.state.park() {
         return;
     }
     // Woken while running: a self-wake from a yield, or a notify that raced the park.
-    task.state.store(SCHEDULED, Ordering::Release);
     if ctx.requeue_global.get() == me {
         ctx.exec.injector.push(task);
         ctx.exec.wake_one();
@@ -725,7 +631,7 @@ fn find_task(ctx: &WorkerCtx, tick: u32) -> Option<Arc<Task>> {
 }
 
 fn worker_loop(id: usize, exec: Arc<Shared>, local: Worker<Arc<Task>>) {
-    exec.sleepers[id].thread.set(std::thread::current()).expect("worker thread registered once");
+    exec.idle.register(id);
     let ctx = Rc::new(WorkerCtx {
         id,
         exec: exec.clone(),
@@ -739,78 +645,31 @@ fn worker_loop(id: usize, exec: Arc<Shared>, local: Worker<Arc<Task>>) {
         handoffs: Cell::new(0),
     });
     CURRENT.with(|c| c.set(Rc::as_ptr(&ctx)));
-    let workers = exec.sleepers.len();
     let mut tick: u32 = 0;
     let mut spinning = false;
+    let mut events = Counters(&exec.stats[id]);
     loop {
         tick = tick.wrapping_add(1);
-        if let Some(t) = find_task(&ctx, tick) {
-            stop_spinning(&exec, &mut spinning);
-            run_task(&ctx, t);
-            continue;
-        }
-        // Go caps spinners at half the busy workers so idle cores don't burn CPU.
-        if !spinning {
-            let busy = workers - exec.idle_count.load(Ordering::Relaxed);
-            if 2 * exec.spinning.load(Ordering::Relaxed) < busy {
-                exec.spinning.fetch_add(1, Ordering::AcqRel);
-                spinning = true;
-            }
-        }
-        let spun = if spinning {
-            (0..SPIN_ROUNDS).find_map(|_| {
-                std::hint::spin_loop();
-                find_task(&ctx, 1)
-            })
-        } else {
-            None
-        };
-        if let Some(t) = spun {
-            stop_spinning(&exec, &mut spinning);
-            run_task(&ctx, t);
-            continue;
-        }
-        if spinning {
-            exec.spinning.fetch_sub(1, Ordering::AcqRel);
-        }
-        spinning = sleep(id, &exec);
+        let t = exec.idle.next_task(
+            id,
+            &mut spinning,
+            SPIN_ROUNDS,
+            |first| find_task(&ctx, if first { tick } else { 1 }),
+            || exec.has_visible_work(),
+            &mut events,
+        );
+        run_task(&ctx, t);
     }
 }
 
-/// A spinner that found work stops searching; if it was the last one, wake a
-/// sleeper to take over in case more work is queued (Go's `resetspinning`).
-fn stop_spinning(exec: &Shared, spinning: &mut bool) {
-    if !*spinning {
-        return;
-    }
-    *spinning = false;
-    if exec.spinning.fetch_sub(1, Ordering::AcqRel) == 1 && exec.has_visible_work() {
-        exec.wake_one();
-    }
-}
+/// Counts a worker's sleeps and the wakes it sends.
+struct Counters<'a>(&'a WorkerStats);
 
-/// Returns true when woken by `wake_one`, which counted this worker as spinning.
-fn sleep(id: usize, exec: &Shared) -> bool {
-    {
-        let mut idle = exec.idle.lock().unwrap();
-        idle.push(id);
-        exec.idle_count.store(idle.len(), Ordering::Relaxed);
+impl idle::Events for Counters<'_> {
+    fn parking(&mut self) {
+        inc(&self.0.sleeps);
     }
-    // Pairs with the fence in `wake_one`.
-    fence(Ordering::SeqCst);
-    if exec.has_visible_work() {
-        let mut idle = exec.idle.lock().unwrap();
-        if let Some(pos) = idle.iter().position(|&i| i == id) {
-            idle.swap_remove(pos);
-            exec.idle_count.store(idle.len(), Ordering::Relaxed);
-            return false;
-        }
-        // A waker already popped us; fall through to consume its wake.
+    fn woke_one(&mut self) {
+        inc(&self.0.wakes_sent);
     }
-    inc(&exec.stats[id].sleeps);
-    let me = &exec.sleepers[id];
-    while !me.woken.swap(false, Ordering::Acquire) {
-        std::thread::park();
-    }
-    true
 }
