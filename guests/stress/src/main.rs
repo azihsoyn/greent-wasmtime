@@ -220,7 +220,8 @@ fn deepstack(threads: u64, rounds: u64) {
                         *x = mix(seed, k as u64);
                     }
                     std::hint::black_box(&mut v);
-                    thread::sleep(std::time::Duration::from_millis(3));
+                    // Long enough for the compactor to run on a busy CI machine.
+                    thread::sleep(std::time::Duration::from_millis(20));
                     std::hint::black_box(&mut v);
                     for (k, &x) in v.iter().enumerate() {
                         assert_eq!(x, mix(seed, k as u64), "thread {t} round {r} word {k}");

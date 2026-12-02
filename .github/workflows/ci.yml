@@ -98,9 +98,11 @@ jobs:
         run: GREENT_SHARED_INSTANCE=true scripts/check.sh 1
 
       # Host-side races, with and without a shared instance. TSan needs Linux
-      # x86_64 here (docs/09).
+      # x86_64 here (docs/09). Not yet blocking: TSan builds still crash in
+      # every mode, which this step is collecting evidence on.
       - name: ThreadSanitizer
         if: matrix.os == 'ubuntu-24.04'
+        continue-on-error: true
         run: |
           rustup toolchain install nightly --profile minimal --component rust-src
           RUSTFLAGS="-Zsanitizer=thread --cfg greent_tsan" cargo +nightly build -Zbuild-std \

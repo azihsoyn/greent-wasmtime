@@ -9,14 +9,17 @@
 set -u
 cd "$(dirname "$0")/.."
 T=${GREENT_TSAN_BIN:-target-tsan/x86_64-unknown-linux-gnu/release/greent}
-C=guests/cbench/out/bench-wasip1-threads.wasm
 S=guests/stress/target/wasm32-wasip1-threads/release/stress.wasm
 export TSAN_OPTIONS="halt_on_error=1 exitcode=66 second_deadlock_stack=1"
 OUT=$(mktemp)
 fails=0
 runs=0
+# The simplest case first: one thread, no shared memory.
+if ! GREENT_CACHE=false timeout 600 "$T" --workers 1 guests/wat/writes-table.wat > "$OUT" 2>&1; then
+  echo "FAIL without threads:"; tail -20 "$OUT"
+fi
 for shared in false true; do
-  for args in "$C spawn 200" "$C pingpong 10 200" "guests/wat/thread-globals.wat" \
+  for args in "$S spawn 200" "$S pingpong 10 200" "guests/wat/thread-globals.wat" \
     "$S deepstack 20 3" "$S timeouts 10 20" "$S sleepers 8 4"; do
     runs=$((runs + 1))
     # shellcheck disable=SC2086
