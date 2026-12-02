@@ -58,7 +58,7 @@ pub struct StackCache {
 
 pub struct CachedStackCreator(pub Arc<StackCache>);
 
-fn page_size() -> usize {
+pub(crate) fn page_size() -> usize {
     // SAFETY: sysconf has no preconditions.
     unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
 }
@@ -189,7 +189,9 @@ impl Saved {
 
 /// Drops the contents of `[start, start + len)`; the range stays mapped and
 /// reads as zeros.
-fn release(start: usize, len: usize) {
+/// Returns the pages of a private anonymous mapping to the OS; they read back
+/// as zeros. Aborts on failure, which could leave the range unmapped.
+pub(crate) fn release(start: usize, len: usize) {
     #[cfg(target_os = "linux")]
     // SAFETY: page-aligned range inside a private anonymous mapping we own.
     let ok = unsafe { libc::madvise(start as *mut _, len, libc::MADV_DONTNEED) } == 0;
@@ -208,7 +210,7 @@ fn release(start: usize, len: usize) {
     } != libc::MAP_FAILED;
     if !ok {
         // A failed MAP_FIXED may leave the range unmapped under a parked fiber.
-        eprintln!("greent: releasing a fiber stack failed: {}", std::io::Error::last_os_error());
+        eprintln!("greent: releasing pages failed: {}", std::io::Error::last_os_error());
         std::process::abort();
     }
 }

@@ -43,7 +43,7 @@ On the aarch64 runner, Wasmtime 46 is as far from native as greent on Mandelbrot
 - On macOS, the native server stops at 12,287 connections (`pthread_create` fails at the per-process thread limit); greent serves 15,000 on one worker (more needs more client source addresses than macOS loopback has).
 - Wasmtime 46 cannot run this program: its `--tcplisten` socket returns `EAGAIN` from a blocking `accept`, so a server written this way exits at once.
 - greent uses about 26 KB per connection against native's 12 KB while every connection is active (the RSS above is the peak, when all of them echo at once). A connection idle for more than 100-200 ms uses about 20 KB: greent copies the 2-3 KB its parked fiber stack actually uses to the heap and returns the stack's pages to the OS. Of the rest, measured with 10,000 idle connections, about 11 KB is the guest's own thread stack and TLS (wasi-libc allocates them with `malloc` in linear memory) and 7 KB the Store and instance.
-- With only threads waiting on a condition variable (no sockets), one waiting thread costs 16.5 KB in greent, 52.0 KB in Wasmtime 46 and 8.3 KB natively on Linux (64 KB guest stacks; with 8 KB stacks greent matches native). One of greent's two guest pages per thread is a marker that wasi-libc's `malloc` writes each time it grows memory for a thread ([docs/en/08](docs/en/08-memory-per-thread.md)).
+- With only threads waiting on a condition variable (no sockets), one waiting thread costs 12.8 KB in greent, 52.0 KB in Wasmtime 46 and 8.3 KB natively on Linux (64 KB guest stacks; with 8 KB stacks greent matches native) ([docs/en/08](docs/en/08-memory-per-thread.md)).
 
 ### Existing threaded programs
 
@@ -69,7 +69,7 @@ Compute runs at native speed with preemption enabled (on Wasmtime 51 this needed
 - **Executor**: a work-stealing scheduler modeled on Go's (runnext slot, FIFO local queues, a global injector, spinning-worker rules) (`src/executor.rs`).
 - **Fiber handoff**: when a thread blocks and another is ready on the same worker, greent switches directly from one fiber to the next instead of going back through the scheduler (`patches/*handoff*`).
 - **Instance and stack reuse** for wasi-threads instances (`src/runtime.rs`, `src/stack_cache.rs`).
-- **Stack compaction**: a green thread parked for 100-200 ms has the live part of its fiber stack (2-3 KB for a server blocked in `recv`) copied to the heap, and the stack's pages go back to the OS. The worker that resumes it first copies the stack back to the same address, so pointers into it stay valid (`src/executor.rs`, `src/stack_cache.rs`; `GREENT_COMPACT_MS=0` turns it off).
+- **Stack compaction**: a green thread parked for 100-200 ms has the live part of its fiber stack (2-3 KB for a server blocked in `recv`) copied to the heap, and the stack's pages go back to the OS. The worker that resumes it first copies the stack back to the same address, so pointers into it stay valid (`src/executor.rs`, `src/stack_cache.rs`; `GREENT_COMPACT_MS=0` turns it off). The same pass returns the pages of the thread's guest stack below its stack pointer, whose bounds greent reads and checks from wasi-libc's thread structures (`src/guest_stack.rs`; `GREENT_GUEST_STACK_RELEASE=false` turns it off).
 - **WASI** (`crates/greent-wasi`): every thread has its own Store, but all of them share one WASI context, so there is one descriptor table for the whole program, as with POSIX threads. Paths are resolved with [cap-std](https://github.com/bytecodealliance/cap-std), so a guest cannot leave its preopened directories. greent passes all 72 WASI preview 1 tests of the official [wasi-testsuite](https://github.com/WebAssembly/wasi-testsuite) (`scripts/wasi-testsuite.sh`, run in CI). Calls that can block indefinitely (reading stdin, `poll_oneoff`, including `sleep`) park only the calling green thread; file and directory calls run on the calling worker. Sockets handed in with `--tcplisten` (and the connections accepted from them) are non-blocking on the host: a call that would block parks the green thread until a reactor thread (epoll / kqueue) reports readiness, so one worker can hold 1,000 connections in a blocking read at once (`guests/net-echo`).
 
 ## Patches to Wasmtime
@@ -81,6 +81,7 @@ Compute runs at native speed with preemption enabled (on Wasmtime 51 this needed
 | `wasmtime-main-block-on-poll.patch` | `Caller::block_on_poll`: suspend the current fiber from a sync host function until a future is ready |
 | `wasmtime-main-fiber-handoff.patch`, `wasmtime-fiber-main-handoff.patch` | Switch directly from one fiber to another (aarch64 assembly) |
 | `wasmtime-store-memory.patch` | Less memory per Store: a shared memory's import module is built once instead of in every store, and small internal tables no longer reserve 16 entries up front |
+| `wasmtime-global-ptr.patch` | `Global::as_ptr`: where a global's value lives, so the compactor can read a waiting thread's stack pointer without its Store |
 
 ## Install
 

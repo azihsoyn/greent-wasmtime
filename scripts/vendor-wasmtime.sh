@@ -23,4 +23,5 @@ for p in "$PATCHES"/wasmtime-main-*.patch; do
 done
 patch -d "$dst/crates/fiber" -p1 --quiet < "$PATCHES/wasmtime-fiber-main-handoff.patch"
 patch -d "$dst" -p1 --quiet < "$PATCHES/wasmtime-store-memory.patch"
+patch -d "$dst" -p1 --quiet < "$PATCHES/wasmtime-global-ptr.patch"
 echo "vendored wasmtime $WASMTIME_REV into $dst"

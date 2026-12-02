@@ -23,6 +23,16 @@ impl GuestMemory {
         Ok(data[addr as usize].get())
     }
 
+    /// Host address of guest address 0. Shared memories never move.
+    pub fn base(&self) -> *mut u8 {
+        self.0.data().as_ptr().cast_mut().cast()
+    }
+
+    /// Current size in bytes.
+    pub fn size(&self) -> usize {
+        self.0.data().len()
+    }
+
     pub fn atomic_u32(&self, addr: u64) -> wasmtime::Result<&AtomicU32> {
         // SAFETY: in bounds and 4-byte aligned; shared memory is never unmapped while we hold it.
         Ok(unsafe { &*self.ptr(addr, 4, 4)?.cast::<AtomicU32>() })

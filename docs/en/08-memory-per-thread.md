@@ -80,3 +80,25 @@ If wasi-libc did not write that marker, or grew the linear memory in steps large
 **greent's own part**: patching wasmtime to share the module registry and the shared-memory Instance across Stores would save a little over 1 KB. The compacted fiber stack (2.5 KB) shrinks only if the call chain at a wait gets shallower.
 
 **Guest stack size**: with small guest stacks (8 KB), greent matches native on Linux. The guest decides the size (`pthread_attr_setstacksize`, or `std::thread::Builder::stack_size` in Rust), not greent. wasm linear memory has no guard pages, so a stack that is too small silently overwrites other data when it overflows.
+
+## Implemented: returning the pages below a waiting thread's stack pointer (later the same day)
+
+We implemented the idea above (`src/guest_stack.rs`; `GREENT_GUEST_STACK_RELEASE=false` turns it off).
+
+- When a thread is created, greent reads the stack top and the TLS location from the `start_args` passed to `thread-spawn`, and looks for `struct pthread` in the TLS block. It does not rely on fixed offsets: `self` must point to itself, `stack` must equal the top, and `map_base`, `map_size` and `stack_size` must describe a block that contains the stack. A thread that fails any check is left alone
+- The rewriter exports `__stack_pointer` as `__greent_stack_pointer` (the index from the name section, or global 0 when it is a defined mutable i32, as wasm-ld lays it out). A patch to wasmtime (`patches/wasmtime-global-ptr.patch`) adds `Global::as_ptr`, and greent records where the value lives in the task once, when the thread starts
+- Nothing happens at each wait. When the compactor compacts a fiber stack (a thread that has waited 100-200 ms), it reads the stack pointer directly from that location and returns the whole pages in [low end, stack pointer) to the OS. The task's move from waiting (IDLE) to compacting (COMPACTING) makes the thread's last write visible. The first version read it with `Global::get` at every wait, which slowed pingpong by 3-4%, hence this design
+
+| Guest stack | | Before | After |
+| --- | --- | --- | --- |
+| 64 KB | Linux | 16.5 KB | 12.8 KB |
+| 64 KB | macOS | 37.4 KB | 25.3 KB |
+| 8 KB | Linux | 8.2 KB | 8.4 KB (unchanged) |
+| 8 KB | macOS | 17.4 KB | 17.4 KB (unchanged) |
+
+An 8 KB stack has no whole page to return. Wait-heavy workloads (pingpong, spawn) run at the same speed (medians of 15 interleaved runs each).
+
+What we checked:
+
+- `stress deepstack` (in `scripts/check.sh` with `GREENT_COMPACT_MS=1`): threads wait with arrays in guest memory, both in a shallow frame after a deep call has returned and at the bottom of a deep call; after resuming, every frame's array and the thread-local values are checked. The check fails if no bytes were returned
+- Planted bugs: returning pages up to the stack top fails the checks; shifting the returned range 64 KB down after validation wipes the neighbouring block and the guest traps; misreading the low end below `map_base` is rejected by validation, so nothing is returned

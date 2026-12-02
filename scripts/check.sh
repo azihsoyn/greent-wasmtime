@@ -21,7 +21,7 @@ show() { printf '%s\n' "$1" | grep -m 3 -E 'panicked|check failed'; printf '%s\n
 fails=0; runs=0
 for w in 1 2 4 16; do
   for i in $(seq "$REPEATS"); do
-    for wl in basic wat wasifs wasifs-p1 "spawn 10000" "spawnloop 1000 20" "pingpong 100 1000" "cpu 64 20000000" "timeouts 50 200" sleepers "rayon 3" "rayon 64"; do
+    for wl in basic wat wasifs wasifs-p1 "spawn 10000" "spawnloop 1000 20" "pingpong 100 1000" "cpu 64 20000000" "timeouts 50 200" sleepers deepstack "rayon 3" "rayon 64"; do
       runs=$((runs + 1))
       case $wl in
         basic) out=$(run --workers $w $BASIC); want="threads=100 received=100 counter=100" ;;
@@ -33,6 +33,12 @@ for w in 1 2 4 16; do
           out=$(GREENT_COMPACT_MS=1 run --workers $w --stats $S sleepers 200 5)
           printf '%s\n' "$out" | grep -q "compactions: [1-9]" || out="no stack was compacted: $out"
           want="^sleepers " ;;
+        # The same with data in the guest stacks: pages below a waiting thread's
+        # stack pointer go back to the OS, everything above it must survive.
+        deepstack)
+          out=$(GREENT_COMPACT_MS=1 run --workers $w --stats $S deepstack 100 5)
+          printf '%s\n' "$out" | grep -q "guest_bytes_released: [1-9]" || out="no guest stack page was released: $out"
+          want="^deepstack " ;;
         # WASI has no CPU count, so rayon's pool size comes from RAYON_NUM_THREADS.
         rayon*) set -- $wl; out=$(run --workers $w --env RAYON_NUM_THREADS=$2 $RAYON 2); want="^rayon threads=$2 " ;;
         *) set -- $wl; out=$(run --workers $w $S "$@"); want="$1 " ;;

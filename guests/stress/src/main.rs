@@ -163,6 +163,79 @@ fn sleepers(threads: u64, rounds: u64) {
     }
 }
 
+/// Recursion depth for `deepstack`: about 40 KiB of guest stack.
+const DEEP: u64 = 64;
+const FRAME_WORDS: usize = 64;
+
+/// One frame whose array lives in the guest's linear memory (its address
+/// escapes), checked after everything below it has returned. Waits at the
+/// bottom when `wait_at_bottom`.
+#[inline(never)]
+fn deep(depth: u64, seed: u64, wait_at_bottom: bool) -> u64 {
+    let mut frame = [0u64; FRAME_WORDS];
+    for (k, x) in frame.iter_mut().enumerate() {
+        *x = mix(seed ^ depth, k as u64);
+    }
+    std::hint::black_box(&mut frame);
+    let below = if depth > 0 {
+        deep(depth - 1, seed, wait_at_bottom)
+    } else {
+        if wait_at_bottom {
+            thread::sleep(std::time::Duration::from_millis(3));
+        }
+        0
+    };
+    std::hint::black_box(&mut frame);
+    for (k, &x) in frame.iter().enumerate() {
+        assert_eq!(x, mix(seed ^ depth, k as u64), "frame at depth {depth} word {k}");
+    }
+    below.wrapping_add(frame[1])
+}
+
+thread_local! {
+    /// Lives in the thread's TLS block, right above its stack.
+    static MINE: std::cell::Cell<[u64; 8]> = const { std::cell::Cell::new([0; 8]) };
+}
+
+fn check_tls(t: u64) {
+    let want: [u64; 8] = std::array::from_fn(|k| mix(t, 100 + k as u64));
+    assert_eq!(MINE.with(|m| m.get()), want, "thread {t}: thread-local data changed");
+}
+
+/// Threads that wait with live data in their guest stacks, after deep calls
+/// have left pages below the stack pointer, and at the bottom of a deep call.
+/// greent returns the pages below a waiting thread's stack pointer to the OS;
+/// everything above it, and every thread's TLS block, must survive.
+fn deepstack(threads: u64, rounds: u64) {
+    let handles: Vec<_> = (0..threads)
+        .map(|t| {
+            spawn(move || {
+                MINE.with(|m| m.set(std::array::from_fn(|k| mix(t, 100 + k as u64))));
+                for r in 0..rounds {
+                    let seed = std::hint::black_box(t << 32 | r);
+                    check_tls(t);
+                    deep(DEEP, seed, false);
+                    let mut v = [0u64; FRAME_WORDS];
+                    for (k, x) in v.iter_mut().enumerate() {
+                        *x = mix(seed, k as u64);
+                    }
+                    std::hint::black_box(&mut v);
+                    thread::sleep(std::time::Duration::from_millis(3));
+                    std::hint::black_box(&mut v);
+                    for (k, &x) in v.iter().enumerate() {
+                        assert_eq!(x, mix(seed, k as u64), "thread {t} round {r} word {k}");
+                    }
+                    deep(DEEP, !seed, true);
+                    check_tls(t);
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let started = Instant::now();
@@ -174,7 +247,8 @@ fn main() {
         Some("timeouts") => timeouts(arg(&args, 2), arg(&args, 3)),
         Some("starve") => starve(arg(&args, 2), arg(&args, 3)),
         Some("sleepers") => sleepers(arg(&args, 2), arg(&args, 3)),
-        _ => panic!("usage: stress spawn N | spawnloop N ROUNDS | pingpong PAIRS ROUNDS | cpu THREADS WORK | timeouts PAIRS ROUNDS | sleepers THREADS ROUNDS"),
+        Some("deepstack") => deepstack(arg(&args, 2), arg(&args, 3)),
+        _ => panic!("usage: stress spawn N | spawnloop N ROUNDS | pingpong PAIRS ROUNDS | cpu THREADS WORK | timeouts PAIRS ROUNDS | sleepers THREADS ROUNDS | deepstack THREADS ROUNDS"),
     }
     println!("{} {:?}", args[1..].join(" "), started.elapsed());
 }
