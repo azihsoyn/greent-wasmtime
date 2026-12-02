@@ -115,6 +115,7 @@ cargo build --release
 
 | script | purpose |
 | --- | --- |
+| `cargo test --release` | stress tests for the parker and the executor (`tests/`): lost wakeups, wait/notify accounting with racing timeouts, cancellation, wakes from outside threads, a task woken by a busy one |
 | `scripts/check.sh` | correctness battery across worker counts (needs `guests/stress`, `guests/threads-basic`, `guests/wasi-fs`, `guests/net-echo` and `guests/rayon` built for `wasm32-wasip1-threads`, and `guests/wasi-fs` and `guests/net-echo` also for `wasm32-wasip1`; the zstd round trip runs when `guests/zstd/build.sh` has been run; CI runs it on Linux x86_64, Linux aarch64 and macOS aarch64) |
 | `guests/zstd/build.sh` | builds zstd 1.5.7 from unmodified source for `wasm32-wasip1-threads` (needs wasi-sdk 34+) |
 | `scripts/c10k.sh` | the thread-per-connection server comparison above (needs `guests/cbench/build.sh` output) |
