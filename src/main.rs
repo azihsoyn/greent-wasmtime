@@ -268,6 +268,7 @@ fn main() -> wasmtime::Result<()> {
         handoff: handoff_flag()?,
         // Takes effect only with the M:N executor and compaction (set below).
         release_guest_stacks: env_flag("GREENT_GUEST_STACK_RELEASE", true)?,
+        shared_instance: env_flag("GREENT_SHARED_INSTANCE", false)?,
     };
     let source = std::fs::read(&args.path).map_err(|e| wasmtime::Error::msg(format!("cannot read {}: {e}", args.path)))?;
     let (wasm, replaced) = rewrite::rewrite(&wat::parse_bytes(&source)?)?;
@@ -279,7 +280,8 @@ fn main() -> wasmtime::Result<()> {
         .epoch_interruption(env_flag("GREENT_EPOCH", true)?);
     // Stage 1 of docs/09: generated code reads the store context, and the
     // mutable globals kept in it, through the pinned register (x21 / r15).
-    if env_flag("GREENT_PINNED_REG", false)? {
+    // Sharing the instance needs the store context in the pinned register.
+    if tuning.shared_instance || env_flag("GREENT_PINNED_REG", false)? {
         config.pinned_store_context(true);
     }
     // Compiled code is cached on disk the way the Wasmtime CLI does (same

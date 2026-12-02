@@ -61,6 +61,9 @@ pub struct Tuning {
     /// Return the dead part of waiting threads' guest stacks to the OS
     /// (`guest_stack`); needs the M:N executor with compaction on.
     pub release_guest_stacks: bool,
+    /// Spawned threads call into the main thread's instance from their own
+    /// store instead of instantiating the module (docs/09, stage 2).
+    pub shared_instance: bool,
 }
 
 /// Upper bound on idle instances kept for reuse (each holds a fiber stack).
@@ -72,6 +75,15 @@ struct ThreadInstance {
     /// Where the instance's guest `__stack_pointer` is stored.
     stack_pointer: Option<GlobalPtr>,
 }
+
+/// A `funcref` of the main instance, callable from any thread's store once
+/// it has adopted the module.
+#[derive(Clone, Copy)]
+struct RawFunc(*mut std::ffi::c_void);
+
+// SAFETY: the main store, which owns the function, is never dropped.
+unsafe impl Send for RawFunc {}
+unsafe impl Sync for RawFunc {}
 
 /// The address of a guest global's value, kept with the instance that owns it.
 #[derive(Clone, Copy)]
@@ -115,6 +127,8 @@ pub struct Shared {
     engine: Engine,
     memory: GuestMemory,
     pre: OnceLock<InstancePre<Host>>,
+    /// With `shared_instance`: the main instance's `wasi_thread_start`.
+    shared_start: OnceLock<RawFunc>,
     parker: Parker,
     next_tid: AtomicI32,
     /// First exit status wins; any thread trapping or calling proc_exit ends the process.
@@ -276,6 +290,19 @@ fn spawn_thread(shared: &'static Shared, start_arg: i32) -> i32 {
 async fn new_thread_instance(shared: &'static Shared) -> wasmtime::Result<ThreadInstance> {
     let mut store = new_store(shared);
     let pre = shared.pre.get().expect("InstancePre is set before any guest runs");
+    if let Some(start) = shared.shared_start.get() {
+        let module = pre.module();
+        store.adopt_shared_module(module)?;
+        // SAFETY: the funcref is the main instance's, whose store is never
+        // dropped, and this store adopted its module.
+        let start = unsafe { wasmtime::Func::from_raw(&mut store, start.0) }
+            .expect("wasi_thread_start is not null")
+            .typed::<(i32, i32), ()>(&store)?;
+        let stack_pointer = module
+            .thread_global_slot(STACK_POINTER_EXPORT)
+            .map(|slot| GlobalPtr(store.thread_global_ptr(slot).as_ptr().cast_const().cast()));
+        return Ok(ThreadInstance { store, start, stack_pointer });
+    }
     let instance = pre.instantiate_async(&mut store).await?;
     let start = instance.get_typed_func::<(i32, i32), ()>(&mut store, "wasi_thread_start")?;
     let stack_pointer = instance
@@ -447,6 +474,7 @@ pub async fn run(
         engine: engine.clone(),
         memory: guest_memory.clone(),
         pre: OnceLock::new(),
+        shared_start: OnceLock::new(),
         parker: Parker::new(tuning.parker_shards),
         next_tid: AtomicI32::new(1),
         exit: OnceLock::new(),
@@ -472,6 +500,12 @@ pub async fn run(
     shared.backend.spawn(async move {
         let result = async {
             let instance = pre.instantiate_async(&mut store).await?;
+            // Without `wasi_thread_start` the module cannot spawn threads.
+            if main_shared.tuning.shared_instance
+                && let Some(start) = instance.get_func(&mut store, "wasi_thread_start")
+            {
+                let _ = main_shared.shared_start.set(RawFunc(start.to_raw(&mut store)));
+            }
             let start = instance.get_typed_func::<(), ()>(&mut store, "_start")?;
             if main_shared.tuning.handoff {
                 crate::executor::set_green(Some(store.handoff_target()));
@@ -486,6 +520,11 @@ pub async fn run(
         // returning from _start exits the process even if other threads still run
         let _ = main_shared.exit.set(0);
         main_shared.exit_notify.notify_one();
+        // Other threads' stores call into this store's instance until the
+        // process exits.
+        if main_shared.tuning.shared_instance {
+            std::mem::forget(store);
+        }
     });
 
     shared.exit_notify.notified().await;

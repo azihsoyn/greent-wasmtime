@@ -125,7 +125,7 @@ index 3ce9991..79720fe 100644
                      base, global_type, ..
                  } => {
 diff --git a/crates/cranelift/src/compiler.rs b/crates/cranelift/src/compiler.rs
-index 5a98b08..1920d1d 100644
+index 5a98b08..21d7faa 100644
 --- a/crates/cranelift/src/compiler.rs
 +++ b/crates/cranelift/src/compiler.rs
 @@ -252,10 +252,15 @@ impl Compiler {
@@ -184,7 +184,31 @@ index 5a98b08..1920d1d 100644
              context.func.stack_limit = if self.tunables.signals_based_traps {
                  ir::StackLimit::Trap { limit }
              } else {
-@@ -1778,6 +1793,14 @@ impl Compiler {
+@@ -1765,12 +1780,17 @@ impl Compiler {
+             vmctx,
+             expected_vmctx_magic,
+         );
+-        let vm_store_ctx = load_vm_store_context(
+-            &mut alias_regions,
+-            pointer_type,
+-            &mut builder.cursor(),
+-            vmctx,
+-        );
++        // greent patch: the callee's instance may be shared by several stores,
++        // so take the store context from the caller, which belongs to the store
++        // making the call.
++        let vm_store_ctx = if self.tunables.pinned_store_context {
++            alias_regions
++                .vmctx()
++                .store_context()
++                .load(&mut builder.cursor(), caller_vmctx)
++        } else {
++            load_vm_store_context(&mut alias_regions, pointer_type, &mut builder.cursor(), vmctx)
++        };
+         save_last_wasm_entry_context(
+             &mut builder,
+             pointer_type,
+@@ -1778,6 +1798,14 @@ impl Compiler {
              vm_store_ctx,
              try_call_block,
          );
@@ -199,7 +223,7 @@ index 5a98b08..1920d1d 100644
  
          // Create the invocation of wasm, which is notably done with a
          // `try_call` with an exception handler that's used to handle traps.
-@@ -1855,6 +1878,9 @@ impl Compiler {
+@@ -1855,6 +1883,9 @@ impl Compiler {
                  succeeded,
              );
          }
@@ -209,7 +233,7 @@ index 5a98b08..1920d1d 100644
          builder.ins().return_(&[succeeded]);
  
          // On the exceptional return path just return "false" for "did not
-@@ -1902,6 +1928,9 @@ impl Compiler {
+@@ -1902,6 +1933,9 @@ impl Compiler {
                  false_return,
              );
          }
@@ -220,7 +244,7 @@ index 5a98b08..1920d1d 100644
  
          builder.finalize(self.isa().frontend_config());
 diff --git a/crates/cranelift/src/func_environ.rs b/crates/cranelift/src/func_environ.rs
-index f5b1210..7f423ce 100644
+index f5b1210..f30a5a8 100644
 --- a/crates/cranelift/src/func_environ.rs
 +++ b/crates/cranelift/src/func_environ.rs
 @@ -566,6 +566,9 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
@@ -262,6 +286,33 @@ index f5b1210..7f423ce 100644
          let vmctx = self.vmctx_val(&mut builder.cursor());
          self.alias_regions
              .vmctx()
+@@ -3751,6 +3774,12 @@ impl FuncEnvironment<'_> {
+         let func = &self.module.functions[func_index];
+         assert!(func.is_escaping());
+         let func_ref_offset = self.offsets.func_refs().at(func.func_ref);
++        // greent patch: instantiation wrote it (`initialize_all_funcrefs`),
++        // and the instance may be running on other threads.
++        if self.tunables.pinned_store_context {
++            let vmctx = self.vmctx_val(pos);
++            return pos.ins().iadd_imm_s(vmctx, i64::from(func_ref_offset));
++        }
+         let sig = func.signature.unwrap_module_type_index();
+ 
+         let wasm_func = self.get_or_create_defined_func_ref(pos.func, def_index);
+@@ -4614,6 +4643,13 @@ impl FuncEnvironment<'_> {
+         // the value 0 to the `VMContext`'s slot for this passive data segment.
+         let vmctx = self.vmctx_val(&mut pos);
+         let new_length = pos.ins().iconst(I32, 0);
++        // greent patch: threads sharing the instance may drop it at once.
++        if self.tunables.pinned_store_context {
++            let offset = self.offsets.runtime_data_lengths().at(runtime_index);
++            let addr = pos.ins().iadd_imm_s(vmctx, i64::from(offset));
++            pos.ins().atomic_store(ir::MemFlagsData::trusted(), new_length, addr);
++            return Ok(());
++        }
+         self.alias_regions
+             .vmctx()
+             .runtime_data_lengths(runtime_index)
 diff --git a/crates/environ/src/compile/module_environ.rs b/crates/environ/src/compile/module_environ.rs
 index 9fea52a..3a04298 100644
 --- a/crates/environ/src/compile/module_environ.rs
@@ -440,7 +491,7 @@ index 880a0bd..fab3e8c 100644
  
              /// JIT-visible representation of the store's current thread for the component
 diff --git a/crates/wasmtime/src/config.rs b/crates/wasmtime/src/config.rs
-index 2e454f8..750adb7 100644
+index 2e454f8..6d9a1ce 100644
 --- a/crates/wasmtime/src/config.rs
 +++ b/crates/wasmtime/src/config.rs
 @@ -799,6 +799,14 @@ impl Config {
@@ -458,7 +509,20 @@ index 2e454f8..750adb7 100644
      /// XXX: MMU interruption is not yet fully landed; this config flag, not yet
      /// plumbed through to the CLI, serves as a feature flag that keeps its
      /// landed portions from kicking in.
-@@ -3223,6 +3231,16 @@ impl Config {
+@@ -2905,6 +2913,12 @@ impl Config {
+ 
+         self.tunables.configure(&mut tunables);
+ 
++        // greent patch: an instance shared by several stores must not be
++        // written while running, and lazy table init writes its tables.
++        if tunables.pinned_store_context {
++            tunables.table_lazy_init = false;
++        }
++
+         // Debuggers set watchpoints through linear memories' shadows.
+         tunables.memory_watchpoints = tunables.debug_guest;
+ 
+@@ -3223,6 +3237,16 @@ impl Config {
              .flags
              .insert("enable_probestack".into(), UserSpecified::No);
  
@@ -500,29 +564,175 @@ index 99e175b..b150e34 100644
          Self::check_bool(memory_may_move, other.memory_may_move, "memory may move")?;
          Self::check_bool(
              guard_before_linear_memory,
+diff --git a/crates/wasmtime/src/runtime/instance.rs b/crates/wasmtime/src/runtime/instance.rs
+index db0df1a..75e31fc 100644
+--- a/crates/wasmtime/src/runtime/instance.rs
++++ b/crates/wasmtime/src/runtime/instance.rs
+@@ -341,6 +341,13 @@ impl Instance {
+ 
+         let instance = Instance::from_wasmtime(id, store);
+ 
++        // greent patch: other stores may run this instance, so nothing may
++        // write its funcrefs while it runs; write them all now.
++        if store.engine().tunables().pinned_store_context {
++            let (handle, registry) = instance.id.get_mut_and_module_registry(store);
++            handle.initialize_all_funcrefs(registry);
++        }
++
+         let needs_startup = instance.id.get_mut(store).needs_startup();
+ 
+         // At this point the instance is created and stored within the store,
+diff --git a/crates/wasmtime/src/runtime/module.rs b/crates/wasmtime/src/runtime/module.rs
+index ea39b5e..34faaa9 100644
+--- a/crates/wasmtime/src/runtime/module.rs
++++ b/crates/wasmtime/src/runtime/module.rs
+@@ -662,6 +662,20 @@ impl Module {
+         &self.inner.code
+     }
+ 
++    /// greent patch: the `VMStoreContext::thread_globals` slot of the
++    /// exported global `name`, when compiled with `pinned_store_context`.
++    pub fn thread_global_slot(&self, name: &str) -> Option<u32> {
++        if !self.engine().tunables().pinned_store_context {
++            return None;
++        }
++        let env = self.env_module();
++        let index = env.exports.iter().find_map(|(atom, entity)| match entity {
++            wasmtime_environ::EntityIndex::Global(g) if &env.strings[*atom] == name => Some(*g),
++            _ => None,
++        })?;
++        env.thread_global_slot(env.defined_global_index(index)?)
++    }
++
+     pub(crate) fn env_module(&self) -> &Arc<wasmtime_environ::Module> {
+         self.compiled_module().module()
+     }
 diff --git a/crates/wasmtime/src/runtime/store.rs b/crates/wasmtime/src/runtime/store.rs
-index ec8da7c..a144198 100644
+index ec8da7c..d0c05a5 100644
 --- a/crates/wasmtime/src/runtime/store.rs
 +++ b/crates/wasmtime/src/runtime/store.rs
-@@ -486,6 +486,9 @@ pub struct StoreOpaque {
+@@ -486,6 +486,12 @@ pub struct StoreOpaque {
  
      engine: Engine,
      vm_store_context: VMStoreContext,
 +    /// greent patch: an instance keeps its mutable globals in
 +    /// `vm_store_context.thread_globals`.
 +    thread_globals_taken: bool,
++    /// greent patch: the vmctx of the libcall or host call in progress, for
++    /// libcalls on instances shared with other stores.
++    pub(crate) pinned_host_vmctx: Option<SendSyncPtr<VMContext>>,
  
      /// A stand-in for all state that Wasm execution can mutate in this
      /// store (e.g. its stack frames); see `WasmState`.
-@@ -807,6 +810,7 @@ impl<T> Store<T> {
+@@ -774,6 +780,69 @@ enum StoreInstanceKind {
+ }
+ 
+ impl<T> Store<T> {
++    /// greent patch: lets this store call functions of an instance of
++    /// `module` that another store of the same engine owns (see
++    /// `Config::pinned_store_context`), by taking their raw `funcref` with
++    /// `Func::from_raw`. Registers the module for traps and backtraces and
++    /// gives this store's thread globals the module's initial values.
++    ///
++    /// The owning store must outlive every call this store makes into it.
++    pub fn adopt_shared_module(&mut self, module: &crate::Module) -> crate::Result<()> {
++        use crate::runtime::vm::VMGlobalDefinition;
++        use wasmtime_environ::GlobalConstValue;
++        ensure!(
++            self.inner.engine().tunables().pinned_store_context,
++            "adopt_shared_module needs Config::pinned_store_context"
++        );
++        ensure!(
++            crate::Engine::same(self.inner.engine(), module.engine()),
++            "the module belongs to another engine"
++        );
++        ensure!(
++            !self.inner.thread_globals_taken,
++            "this store already holds an instance's thread globals"
++        );
++        let (modules, engine, breakpoints) = self.inner.modules_and_engine_and_breakpoints_mut();
++        modules.register_module(module, engine, breakpoints)?;
++
++        let env = module.env_module();
++        let mut initialized = 0;
++        let words = self.inner.vm_store_context.thread_globals.get_mut();
++        words.fill(0);
++        for (index, val) in env.global_initializers.iter() {
++            let Some(slot) = env.thread_global_slot(*index) else { continue };
++            let mut def = VMGlobalDefinition::new();
++            // SAFETY: the setter matches the global's type, as in instance
++            // initialisation.
++            unsafe {
++                match val {
++                    GlobalConstValue::I32(i) => def.set_i32(*i),
++                    GlobalConstValue::I64(i) => def.set_i64(*i),
++                    GlobalConstValue::F32(i) => def.set_f32_bits(*i),
++                    GlobalConstValue::F64(i) => def.set_f64_bits(*i),
++                    GlobalConstValue::V128(i) => def.set_u128(*i),
++                }
++            }
++            let at = usize::try_from(slot).unwrap() * 2;
++            // SAFETY: the slot is in bounds and 16-aligned (asserted in vmcontext.rs).
++            unsafe { words.as_mut_ptr().add(at).cast::<VMGlobalDefinition>().write(def) };
++            initialized += 1;
++        }
++        ensure!(
++            initialized == env.thread_globals.len(),
++            "a mutable global's initializer is not a constant"
++        );
++        self.inner.thread_globals_taken = true;
++        Ok(())
++    }
++
++    /// greent patch: where this store keeps the value of thread global
++    /// `slot` (`Module::thread_global_slot`).
++    pub fn thread_global_ptr(&mut self, slot: u32) -> NonNull<u8> {
++        let words = self.inner.vm_store_context.thread_globals.get_mut();
++        NonNull::from(&mut words[usize::try_from(slot).unwrap() * 2]).cast()
++    }
++
+     /// Creates a new [`Store`] to be associated with the given [`Engine`] and
+     /// `data` provided.
+     ///
+@@ -807,6 +876,8 @@ impl<T> Store<T> {
              _marker: marker::PhantomPinned,
              engine: engine.clone(),
              vm_store_context: Default::default(),
 +            thread_globals_taken: false,
++            pinned_host_vmctx: None,
              wasm_state,
              rr: Default::default(),
              #[cfg(feature = "stack-switching")]
-@@ -2429,6 +2433,16 @@ at https://bytecodealliance.org/security.
+@@ -2180,6 +2251,28 @@ impl StoreOpaque {
+     }
+ 
+     #[inline]
++    /// greent patch: with `pinned_store_context`, the store whose context
++    /// this thread's innermost wasm activation entered with.
++    ///
++    /// # Safety
++    ///
++    /// Only for code called from wasm, which runs on that store's behalf.
++    pub(crate) unsafe fn running_pinned_store() -> Option<NonNull<dyn VMStore>> {
++        let ctx = crate::runtime::vm::tls::with(|state| state.map(|s| s.vm_store_context.get()))?;
++        // SAFETY: every `VMStoreContext` lives in a `StoreOpaque`, and the
++        // activation's store outlives it.
++        unsafe {
++            let opaque = ctx
++                .byte_sub(core::mem::offset_of!(StoreOpaque, vm_store_context))
++                .cast::<StoreOpaque>();
++            let opaque = opaque.as_ref();
++            if !opaque.engine().tunables().pinned_store_context {
++                return None;
++            }
++            Some(opaque.traitobj())
++        }
++    }
++
+     pub fn traitobj(&self) -> NonNull<dyn VMStore> {
+         self.traitobj.0.unwrap()
+     }
+@@ -2429,6 +2522,16 @@ at https://bytecodealliance.org/security.
      ) -> Result<InstanceId> {
          self.instances.reserve(1)?;
  
@@ -539,7 +749,7 @@ index ec8da7c..a144198 100644
          let id = self.instances.next_key();
  
          let allocator = match kind {
-@@ -2449,6 +2463,8 @@ at https://bytecodealliance.org/security.
+@@ -2449,6 +2552,8 @@ at https://bytecodealliance.org/security.
                  .await?
          };
  
@@ -574,11 +784,49 @@ index 161e342..451f585 100644
      /// interned type index.
      #[cfg(feature = "gc")]
 diff --git a/crates/wasmtime/src/runtime/vm/instance.rs b/crates/wasmtime/src/runtime/vm/instance.rs
-index f442807..431bb59 100644
+index f442807..c872102 100644
 --- a/crates/wasmtime/src/runtime/vm/instance.rs
 +++ b/crates/wasmtime/src/runtime/vm/instance.rs
-@@ -505,9 +505,25 @@ impl Instance {
+@@ -331,8 +331,25 @@ impl Instance {
+         let (store, instance) = unsafe {
+             let instance = Instance::from_vmctx(vmctx);
+             let instance = instance.as_ref();
+-            let store = &mut *instance.store.unwrap().0.as_ptr();
+-            (store, instance.id)
++            match StoreOpaque::running_pinned_store() {
++                // greent patch: with `pinned_store_context` an instance may be
++                // shared by several stores, and the one running this wasm is
++                // the one this thread's innermost activation entered with.
++                // Another store's `InstanceId` means nothing here, so it is
++                // replaced by one that panics if a libcall looks it up.
++                Some(running) => {
++                    let store = &mut *running.as_ptr();
++                    let owner = instance.store.unwrap().0;
++                    let id = if core::ptr::addr_eq(owner.as_ptr(), running.as_ptr()) {
++                        instance.id
++                    } else {
++                        InstanceId::from_u32(u32::MAX)
++                    };
++                    store.pinned_host_vmctx = Some(SendSyncPtr::new(vmctx));
++                    (store, id)
++                }
++                None => (&mut *instance.store.unwrap().0.as_ptr(), instance.id),
++            }
+         };
  
+         // Thread the `store` and `instance` through panic/trap infrastructure
+@@ -503,11 +520,35 @@ impl Instance {
+         }
+     }
+ 
++    /// greent patch: a defined memory that is shared, through `&self`.
++    pub(crate) fn defined_shared_memory(
++        &self,
++        index: DefinedMemoryIndex,
++    ) -> Option<&crate::runtime::vm::SharedMemory> {
++        self.memories[index].1.as_shared_memory()
++    }
++
      /// Return the indexed `VMGlobalDefinition`.
      pub fn global_ptr(&self, index: DefinedGlobalIndex) -> NonNull<VMGlobalDefinition> {
 +        // greent patch: thread globals live in the store context, which
@@ -603,6 +851,55 @@ index f442807..431bb59 100644
      /// Get all globals within this instance.
      ///
      /// Returns both import and defined globals.
+@@ -857,6 +898,20 @@ impl Instance {
+         }
+     }
+ 
++    /// greent patch: initializes every escaping defined function's `VMFuncRef`,
++    /// so that compiled code never writes them (`pinned_store_context`).
++    pub(crate) fn initialize_all_funcrefs(mut self: Pin<&mut Self>, registry: &ModuleRegistry) {
++        let module = self.env_module().clone();
++        for (index, func) in module.functions.iter() {
++            if !func.is_escaping() {
++                continue;
++            }
++            if let Some(def_index) = module.defined_func_index(index) {
++                self.as_mut().initialize_defined_funcref(registry, def_index);
++            }
++        }
++    }
++
+     /// Initializes a defined function's `VMFuncRef` in-place and then returns a
+     /// pointer to that location.
+     fn initialize_defined_funcref(
+diff --git a/crates/wasmtime/src/runtime/vm/libcalls.rs b/crates/wasmtime/src/runtime/vm/libcalls.rs
+index 7a52ab3..4dd7300 100644
+--- a/crates/wasmtime/src/runtime/vm/libcalls.rs
++++ b/crates/wasmtime/src/runtime/vm/libcalls.rs
+@@ -250,6 +250,23 @@ fn memory_grow(
+     memory_index: u32,
+ ) -> Result<Option<AllocationSize>> {
+     let memory_index = DefinedMemoryIndex::from_u32(memory_index);
++    // greent patch: an instance shared by several stores is only reached
++    // through `&`, which is enough to grow a shared memory.
++    // An unshared memory's instance is never shared either, so it takes the
++    // usual path (which panics on another store's instance).
++    if store.engine().tunables().pinned_store_context {
++        let vmctx = store.pinned_host_vmctx.take().expect("set by enter_host_from_wasm");
++        // SAFETY: the vmctx is of the instance that called this libcall,
++        // which outlives the call.
++        let instance = unsafe { vm::Instance::from_vmctx(vmctx.as_non_null()).as_ref() };
++        if let Some(memory) = instance.defined_shared_memory(memory_index) {
++            let module = instance.env_module();
++            let page_size_log2 = module.memories[module.memory_index(memory_index)].page_size_log2;
++            return Ok(memory
++                .grow(delta)?
++                .map(|(old, _new)| AllocationSize(old >> page_size_log2)));
++        }
++    }
+     let (mut limiter, store) = store.resource_limiter_and_store_opaque();
+     let limiter = limiter.as_mut();
+     block_on!(store, async |store, _| {
 diff --git a/crates/wasmtime/src/runtime/vm/vmcontext.rs b/crates/wasmtime/src/runtime/vm/vmcontext.rs
 index 7864e93..ddd4eb0 100644
 --- a/crates/wasmtime/src/runtime/vm/vmcontext.rs
