@@ -54,6 +54,10 @@ jobs:
       - name: Build greent
         run: cargo build --release --locked
 
+      # Parker and executor stress tests (tests/), without Wasm.
+      - name: Stress tests
+        run: cargo test --release --locked
+
       - name: Build guests
         run: |
           for g in threads-basic stress wasi-fs net-echo rayon; do
