@@ -180,7 +180,7 @@ What the implementation taught us:
 
 ### What is left per idle thread (stage 3 investigation)
 
-With the shared instance we counted live heap allocations by size (macOS; the difference between 1,000 and 5,000 idle threads). 5.4 KB in total.
+With the shared instance we counted live heap allocations by size (macOS; the difference between 1,000 and 5,000 idle threads). 5.4 KB in total. Stage 3's results are in docs/11, which also found that memory values like those in the table above come out 3-4 KB per thread lower when measured with an empty compilation cache; the table above was probably affected.
 
 | What | bytes |
 | --- | --- |

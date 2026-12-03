@@ -14,6 +14,8 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use wasmtime::{StackCreator, StackMemory};
 
+use crate::stack_delta::{Template, Templates};
+
 struct RawStack {
     /// Start of the mapping; the guard region comes first (stacks grow down).
     base: NonNull<u8>,
@@ -141,11 +143,20 @@ const SAVED_SP_OFFSET: usize = 16;
 const MAX_SAVED_BYTES: usize = 64 * 1024;
 
 /// The live part of a parked fiber's stack, copied out by [`compact`] while its
-/// pages went back to the OS.
+/// pages went back to the OS: whole, or as differences from a template
+/// (`stack_delta`).
 pub struct Saved {
     sp: usize,
-    bytes: Box<[u8]>,
+    /// The stack's top; `[sp, top)` was saved.
+    top: usize,
+    template: Option<Arc<Template>>,
+    /// The bytes themselves without a template, the encoded differences with one.
+    data: Box<[u8]>,
 }
+
+/// Parked stacks are compacted by one thread at a time (the compactor), so
+/// this lock is not contended.
+static TEMPLATES: Mutex<Templates> = Mutex::new(Templates::new());
 
 /// Copies the live part of the parked fiber stack that contains `hint` (an
 /// address inside one of its frames) to the heap and returns all of the
@@ -169,10 +180,16 @@ pub unsafe fn compact(hint: usize) -> Option<Saved> {
     if !(start..hint).contains(&sp) || top - sp > MAX_SAVED_BYTES {
         return None;
     }
-    // SAFETY: [sp, top) is mapped and, the fiber being suspended, not changing.
-    let bytes: Box<[u8]> = unsafe { std::slice::from_raw_parts(sp as *const u8, top - sp) }.into();
+    // SAFETY: [sp, top) is mapped and, the fiber being suspended, not changing;
+    // sp is 16-aligned and the top page-aligned.
+    let words = unsafe { std::slice::from_raw_parts(sp as *const u64, (top - sp) / 8) };
+    let saved = match TEMPLATES.lock().encode(start, top, words) {
+        Some((template, data)) => Saved { sp, top, template: Some(template), data },
+        // SAFETY: as above.
+        None => Saved { sp, top, template: None, data: unsafe { std::slice::from_raw_parts(sp as *const u8, top - sp) }.into() },
+    };
     release(start, top - start);
-    Some(Saved { sp, bytes })
+    Some(saved)
 }
 
 impl Saved {
@@ -182,8 +199,14 @@ impl Saved {
     ///
     /// The stack must not have been dropped since [`compact`].
     pub unsafe fn restore(self) {
-        // SAFETY: the destination is the same range of the same, still mapped, stack.
-        unsafe { std::ptr::copy_nonoverlapping(self.bytes.as_ptr(), self.sp as *mut u8, self.bytes.len()) };
+        // SAFETY: the destination is the same range of the same, still mapped,
+        // 16-aligned stack.
+        match &self.template {
+            Some(t) => crate::stack_delta::decode(t, self.top, &self.data, |i, w| unsafe {
+                (self.sp as *mut u64).add(i).write(w);
+            }),
+            None => unsafe { std::ptr::copy_nonoverlapping(self.data.as_ptr(), self.sp as *mut u8, self.data.len()) },
+        }
     }
 }
 
