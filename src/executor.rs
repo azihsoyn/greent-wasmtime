@@ -158,6 +158,14 @@ struct Shared {
     stealers: Vec<Stealer<Arc<Task>>>,
     runnext: Vec<RunNext<Task>>,
     stats: Vec<WorkerStats>,
+    /// Each worker's OS thread (`pthread_t`), for asynchronous preemption.
+    threads: Vec<AtomicUsize>,
+    /// Whether each worker is polling a task, so a preemption signal can
+    /// find a green thread to stop.
+    polling: Vec<AtomicBool>,
+    /// Whether each worker holds a handoff chain: its members (woken ones
+    /// included) wait for the running green thread, invisible to the queues.
+    chained: Vec<AtomicBool>,
     idle: Idle,
     /// Every spawned task, for the compactor; `None` when compaction is off.
     tasks: Option<Mutex<Vec<Weak<Task>>>>,
@@ -322,6 +330,7 @@ fn claim_runnext(ctx: &WorkerCtx) -> Option<(HandoffTarget, NonNull<Context<'sta
     ctx.current.set(Arc::as_ptr(&t));
     t.chain_worker.store(ctx.id, Ordering::Relaxed);
     ctx.chain.borrow_mut().push(t);
+    ctx.exec.chained[ctx.id].store(true, Ordering::Relaxed);
     Some((target, cx))
 }
 
@@ -455,6 +464,7 @@ fn release_chain(ctx: &WorkerCtx) {
     if chain.is_empty() {
         return;
     }
+    ctx.exec.chained[ctx.id].store(false, Ordering::Relaxed);
     for t in chain.drain(..) {
         t.chain_worker.store(NO_WORKER, Ordering::Relaxed);
         // SAFETY: still owned by this worker; the Context borrows the waker, drop it first.
@@ -497,6 +507,9 @@ impl Executor {
             stealers: locals.iter().map(Worker::stealer).collect(),
             runnext: (0..workers).map(|_| RunNext::default()).collect(),
             stats: (0..workers).map(|_| WorkerStats::default()).collect(),
+            threads: (0..workers).map(|_| AtomicUsize::new(0)).collect(),
+            polling: (0..workers).map(|_| AtomicBool::new(false)).collect(),
+            chained: (0..workers).map(|_| AtomicBool::new(false)).collect(),
             idle: Idle::new(workers),
             tasks: compact_every.map(|_| Mutex::new(Vec::new())),
             pass: AtomicU32::new(0),
@@ -523,6 +536,26 @@ impl Executor {
                 .expect("spawn worker");
         }
         Arc::new(Self { shared })
+    }
+
+    /// Signals every worker polling a task: green threads running wasm there
+    /// give up their worker (`preempt`, docs/10). A worker in host code or
+    /// between tasks ignores the signal. Nothing is sent to a worker while no
+    /// task waits for it: a yield would only resume the same thread, and costs
+    /// two signals.
+    #[cfg(unix)]
+    pub fn preempt_running(&self) {
+        let s = &*self.shared;
+        let queued = s.has_visible_work();
+        for id in 0..s.threads.len() {
+            let thread = s.threads[id].load(Ordering::Relaxed);
+            if thread != 0
+                && s.polling[id].load(Ordering::Relaxed)
+                && (queued || s.chained[id].load(Ordering::Relaxed))
+            {
+                crate::preempt::signal(thread as libc::pthread_t);
+            }
+        }
     }
 
     pub fn stats(&self) -> ExecStats {
@@ -619,7 +652,9 @@ fn run_task(ctx: &WorkerCtx, task: Arc<Task>) {
     ctx.current.set(me);
     ctx.handoffs.set(0);
     task.chain_worker.store(ctx.id, Ordering::Relaxed);
+    ctx.exec.polling[ctx.id].store(true, Ordering::Relaxed);
     let ready = fut.as_mut().poll(&mut cx).is_ready();
+    ctx.exec.polling[ctx.id].store(false, Ordering::Relaxed);
     task.chain_worker.store(NO_WORKER, Ordering::Relaxed);
     ctx.owner.set(std::ptr::null());
     ctx.owner_cx.set(None);
@@ -688,6 +723,9 @@ fn find_task(ctx: &WorkerCtx, tick: u32) -> Option<Arc<Task>> {
 
 fn worker_loop(id: usize, exec: Arc<Shared>, local: Worker<Arc<Task>>) {
     exec.idle.register(id);
+    #[cfg(unix)]
+    // SAFETY: plain query of the calling thread.
+    exec.threads[id].store(unsafe { libc::pthread_self() } as usize, Ordering::Relaxed);
     let ctx = Rc::new(WorkerCtx {
         id,
         exec: exec.clone(),

@@ -1,0 +1,217 @@
+--- a/crates/cranelift/src/func_environ.rs
++++ b/crates/cranelift/src/func_environ.rs
+@@ -856,6 +856,10 @@
+     }
+ 
+     fn epoch_function_entry(&mut self, builder: &mut FunctionBuilder<'_>) {
++        // greent patch: a signal stops the wasm instead (`async_preemption`).
++        if self.tunables.async_preemption {
++            return;
++        }
+         debug_assert!(self.epoch_deadline_var.is_reserved_value());
+         self.epoch_deadline_var = builder.declare_var(ir::types::I64);
+         // Let epoch_check_full load the current deadline and call def_var
+@@ -943,6 +947,9 @@
+     }
+ 
+     fn epoch_check(&mut self, builder: &mut FunctionBuilder<'_>) {
++        if self.tunables.async_preemption {
++            return;
++        }
+         let continuation_block = builder.create_block();
+ 
+         // Load new epoch and check against the cached deadline.
+--- a/crates/environ/src/tunables.rs
++++ b/crates/environ/src/tunables.rs
+@@ -89,6 +89,11 @@
+         /// greent patch: whether wasm keeps the `VMStoreContext` pointer in
+         /// the pinned register and the module's `thread_globals` in it.
+         pub pinned_store_context: bool,
++
++        /// greent patch: whether epoch interruption comes from a signal that
++        /// stops wasm anywhere (`preempt_running_wasm`), so compiled code has
++        /// no epoch checks.
++        pub async_preemption: bool,
+ 
+         /// Whether or not to retain DWARF sections in compiled modules.
+         pub parse_wasm_debuginfo: bool,
+@@ -312,6 +317,7 @@
+             branch_hinting: false,
+             debug_symbols: true,
+             pinned_store_context: false,
++            async_preemption: false,
+         }
+     }
+ 
+--- a/crates/wasmtime/src/config.rs
++++ b/crates/wasmtime/src/config.rs
+@@ -796,6 +796,14 @@
+     /// - [`Store::epoch_deadline_async_yield_and_update`](crate::Store::epoch_deadline_async_yield_and_update)
+     pub fn epoch_interruption(&mut self, enable: bool) -> &mut Self {
+         self.tunables.epoch_interruption = Some(enable);
++        self
++    }
++
++    /// greent patch: compile wasm without epoch checks; the embedder stops it
++    /// with a signal instead and calls `preempt_running_wasm` with every
++    /// register saved. Needs `epoch_interruption`.
++    pub fn async_preemption(&mut self, enable: bool) -> &mut Self {
++        self.tunables.async_preemption = Some(enable);
+         self
+     }
+ 
+@@ -2918,6 +2926,10 @@
+         if tunables.pinned_store_context {
+             tunables.table_lazy_init = false;
+         }
++        if tunables.async_preemption {
++            ensure!(tunables.epoch_interruption, "async_preemption needs epoch_interruption");
++            ensure!(!tunables.debug_guest, "async_preemption runs the engine's code, not copies");
++        }
+ 
+         // Debuggers set watchpoints through linear memories' shadows.
+         tunables.memory_watchpoints = tunables.debug_guest;
+--- a/crates/wasmtime/src/engine/serialization.rs
++++ b/crates/wasmtime/src/engine/serialization.rs
+@@ -352,6 +352,7 @@
+             // engine configured either way.
+             branch_hinting: _,
+             pinned_store_context,
++            async_preemption,
+         } = self.tunables;
+ 
+         Self::check_collector(collector, other.collector)?;
+@@ -391,6 +392,7 @@
+             other.pinned_store_context,
+             "pinned store context",
+         )?;
++        Self::check_bool(async_preemption, other.async_preemption, "async preemption")?;
+         Self::check_bool(memory_may_move, other.memory_may_move, "memory may move")?;
+         Self::check_bool(
+             guard_before_linear_memory,
+--- a/crates/wasmtime/src/runtime/module.rs
++++ b/crates/wasmtime/src/runtime/module.rs
+@@ -662,6 +662,19 @@
+         &self.inner.code
+     }
+ 
++    /// greent patch: the address ranges of this module's compiled wasm
++    /// function bodies (not trampolines), sorted, for telling from a signal
++    /// whether wasm was running (`Config::async_preemption`).
++    pub fn function_body_ranges(&self) -> Vec<core::ops::Range<usize>> {
++        let base = self.engine_code().text().as_ptr() as usize;
++        let mut ranges: Vec<_> = self
++            .functions()
++            .map(|f| base + f.offset..base + f.offset + f.len)
++            .collect();
++        ranges.sort_by_key(|r| r.start);
++        ranges
++    }
++
+     /// greent patch: whether an instance of this module can be shared by
+     /// several stores (`Store::adopt_shared_module`) without changing what
+     /// any thread observes. It needs a memory and every memory shared, which
+--- a/crates/wasmtime/src/runtime/store.rs
++++ b/crates/wasmtime/src/runtime/store.rs
+@@ -2393,18 +2393,31 @@
+     ///
+     /// Only for code called from wasm, which runs on that store's behalf.
+     pub(crate) unsafe fn running_pinned_store() -> Option<NonNull<dyn VMStore>> {
+-        let ctx = crate::runtime::vm::tls::with(|state| state.map(|s| s.vm_store_context.get()))?;
+-        // SAFETY: every `VMStoreContext` lives in a `StoreOpaque`, and the
+-        // activation's store outlives it.
++        // SAFETY: per this function's contract.
++        let opaque = unsafe { Self::running_store()? };
++        // SAFETY: the activation's store outlives this call.
++        let opaque = unsafe { opaque.as_ref() };
++        if !opaque.engine().tunables().pinned_store_context {
++            return None;
++        }
++        Some(opaque.traitobj())
++    }
++
++    /// greent patch: the store of the innermost wasm activation on this
++    /// thread, in any mode.
++    ///
++    /// # Safety
++    ///
++    /// Only for code called from (or interrupting) wasm, which runs on that
++    /// store's behalf.
++    pub(crate) unsafe fn running_store() -> Option<NonNull<StoreOpaque>> {
++        let ctx = crate::runtime::vm::tls::with(|state| state.map(|s| s.vm_store_context.get()))?;
++        // SAFETY: every `VMStoreContext` lives in a `StoreOpaque`.
+         unsafe {
+-            let opaque = ctx
+-                .byte_sub(core::mem::offset_of!(StoreOpaque, vm_store_context))
+-                .cast::<StoreOpaque>();
+-            let opaque = opaque.as_ref();
+-            if !opaque.engine().tunables().pinned_store_context {
+-                return None;
+-            }
+-            Some(opaque.traitobj())
++            Some(
++                ctx.byte_sub(core::mem::offset_of!(StoreOpaque, vm_store_context))
++                    .cast::<StoreOpaque>(),
++            )
+         }
+     }
+ 
+--- a/crates/wasmtime/src/runtime/vm/libcalls.rs
++++ b/crates/wasmtime/src/runtime/vm/libcalls.rs
+@@ -326,6 +326,35 @@
+     }
+ }
+ 
++/// greent patch: lets the store running wasm on this thread act on an epoch
++/// tick, as the `new_epoch` builtin would (greent's callback suspends the
++/// fiber). For `Config::async_preemption`: the caller interrupted that wasm at
++/// an arbitrary instruction and saved every register, and resumes it after
++/// this returns. With the wasm's frames possibly half built, a trap cannot be
++/// raised from here, so an error or a panic aborts the process.
++///
++/// # Safety
++///
++/// Only on the fiber of a store whose wasm (compiled with `async_preemption`)
++/// was interrupted on this thread, with every register saved, in a wasm
++/// function body (where that store's activation is the innermost).
++pub unsafe fn preempt_running_wasm() {
++    // SAFETY: per this function's contract, wasm of that store is running.
++    let Some(opaque) = (unsafe { StoreOpaque::running_store() }) else {
++        std::process::abort();
++    };
++    // SAFETY: the interrupted wasm holds no reference to the store.
++    let store = unsafe { &mut *opaque.as_ref().traitobj().as_ptr() };
++    store.on_wasm_to_host_transition();
++    let result = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
++        new_epoch(store, InstanceId::from_u32(u32::MAX))
++    }));
++    if !matches!(result, Ok(Ok(_))) {
++        eprintln!("wasmtime: an asynchronous epoch interruption failed; aborting");
++        std::process::abort();
++    }
++}
++
+ /// greent patch: the id `enter_host_from_wasm` gives another store's
+ /// (shared) instance; its per-thread state is the calling store's own.
+ fn is_foreign(instance: InstanceId) -> bool {
+--- a/crates/wasmtime/src/runtime/vm.rs
++++ b/crates/wasmtime/src/runtime/vm.rs
+@@ -115,6 +115,7 @@
+ };
+ pub use crate::runtime::vm::interpreter::*;
+ pub(crate) use crate::runtime::vm::instance::PassiveElementSegment;
++pub use crate::runtime::vm::libcalls::preempt_running_wasm;
+ #[cfg(feature = "debug")]
+ pub use crate::runtime::vm::memory::WATCH_DEBUG;
+ pub use crate::runtime::vm::memory::{Memory, ShadowMemory, SharedMemory};
+--- a/crates/wasmtime/src/runtime.rs
++++ b/crates/wasmtime/src/runtime.rs
+@@ -115,7 +115,7 @@
+     AsContext, AsContextMut, CallHook, Store, StoreContext, StoreContextMut, StoreHookState,
+     UpdateDeadline,
+ };
+-pub use vm::ThreadTemplate;
++pub use vm::{ThreadTemplate, preempt_running_wasm};
+ pub use trap::*;
+ pub use types::*;
+ pub use v128::V128;

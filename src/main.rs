@@ -44,7 +44,7 @@ Options:
                         costs a few microseconds more)
   --workers N           OS threads that run the green threads
                         (default: the number of CPUs)
-  --tick-us N           Preemption tick in microseconds (default: 1000)
+  --tick-us N           Preemption tick in microseconds (default: 1000, or GREENT_TICK_US)
   --stats               Print scheduler statistics to stderr on exit
   --metrics             Print tokio scheduler metrics (GREENT_EXECUTOR=tokio)
   -h, --help            Print this help
@@ -75,7 +75,8 @@ fn parse_number<T: std::str::FromStr>(name: &str, v: &str) -> wasmtime::Result<T
 /// `None` when --help or --version was handled.
 fn parse_args() -> wasmtime::Result<Option<Args>> {
     let mut workers = std::thread::available_parallelism()?.get();
-    let mut tick = DEFAULT_TICK;
+    // The environment variable lets a test battery run with a finer tick.
+    let mut tick = Duration::from_micros(env_flag("GREENT_TICK_US", DEFAULT_TICK.as_micros() as u64)?);
     let mut stats = false;
     let mut metrics = false;
     let mut wasi = WasiCtxBuilder::new();
@@ -278,16 +279,25 @@ fn main() -> wasmtime::Result<()> {
     let rewritten = rewrite::rewrite(&wat::parse_bytes(&source)?)?;
     let (wasm, replaced) = (rewritten.wasm, rewritten.replaced);
 
+    let executor = std::env::var("GREENT_EXECUTOR").unwrap_or_else(|_| DEFAULT_EXECUTOR.into());
+    let epoch = env_flag("GREENT_EPOCH", true)?;
     let mut config = Config::new();
-    config
-        .wasm_threads(true)
-        .shared_memory(true)
-        .epoch_interruption(env_flag("GREENT_EPOCH", true)?);
+    config.wasm_threads(true).shared_memory(true).epoch_interruption(epoch);
     // Stage 1 of docs/09: generated code reads the store context, and the
     // mutable globals kept in it, through the pinned register (x21 / r15).
     // Sharing the instance needs the store context in the pinned register.
     if tuning.shared_instance || env_flag("GREENT_PINNED_REG", false)? {
         config.pinned_store_context(true);
+    }
+    // docs/10: no epoch checks in compiled code; the ticker signals the
+    // workers instead. Needs the M:N executor.
+    let async_possible = epoch && executor == "mn" && cfg!(unix) && greent_wasmtime::preempt::SUPPORTED;
+    let async_preemption = env_flag("GREENT_ASYNC_PREEMPTION", async_possible)?;
+    if async_preemption {
+        if !async_possible {
+            wasmtime::bail!("GREENT_ASYNC_PREEMPTION needs aarch64 or x86_64 (Linux or macOS), epochs and the mn executor");
+        }
+        config.async_preemption(true);
     }
     // Compiled code is cached on disk the way the Wasmtime CLI does (same
     // default location), so a second run skips compilation.
@@ -300,6 +310,9 @@ fn main() -> wasmtime::Result<()> {
     }
     let engine = Engine::new(&config)?;
     let module = Module::new(&engine, &wasm)?;
+    if async_preemption {
+        greent_wasmtime::preempt::install(module.function_body_ranges())?;
+    }
     // A shared instance resets a reused thread's state (`reset_shared_module`);
     // an instance per thread cannot, so it is reused only when nothing carries over.
     let reuse_needs_reset = !rewritten.reusable_instances;
@@ -328,7 +341,6 @@ fn main() -> wasmtime::Result<()> {
         });
     }
 
-    let executor = std::env::var("GREENT_EXECUTOR").unwrap_or_else(|_| DEFAULT_EXECUTOR.into());
     let started = Instant::now();
     let (code, shared) = match executor.as_str() {
         "tokio" => run_on_tokio(&args, engine, module, runtime::Tuning { release_guest_stacks: false, ..tuning }, started)?,
@@ -337,6 +349,16 @@ fn main() -> wasmtime::Result<()> {
             let compact = (compact_ms > 0).then(|| Duration::from_millis(compact_ms));
             let tuning = runtime::Tuning { release_guest_stacks: tuning.release_guest_stacks && compact.is_some(), ..tuning };
             let ex = greent_wasmtime::executor::Executor::new(args.workers, compact);
+            if async_preemption {
+                let (ex, ticking, tick) = (ex.clone(), ticking.clone(), args.tick);
+                std::thread::spawn(move || {
+                    while ticking.load(Ordering::Relaxed) {
+                        std::thread::sleep(tick);
+                        #[cfg(unix)]
+                        ex.preempt_running();
+                    }
+                });
+            }
             let backend = runtime::Backend::Mn(ex.clone());
             let r = ex.block_on(runtime::run(engine, module, &args.wasi, tuning, backend))?;
             if args.stats {
