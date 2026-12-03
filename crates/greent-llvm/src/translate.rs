@@ -1401,8 +1401,17 @@ impl<'a> T<'a> {
         unsafe {
             let base = self.mem_bases[mi.as_u32() as usize].ok_or("memory base")?;
             let a = LLVMBuildZExt(self.b, addr, self.i64, NO_NAME);
-            let covered = self.tunables.memory_reservation >= 1 << 32
-                && offset + size <= self.tunables.memory_guard_size;
+            // As Cranelift decides (`bounds_checks.rs`): guard pages cover the
+            // access only for memories whose pages are at least the host's.
+            let mt = wasmtime_environ::MemoryTunables::new(
+                self.tunables,
+                wasmtime_environ::MemoryKind::LinearMemory,
+            );
+            let covered = self.translation.module.memories[mi]
+                .can_elide_bounds_check(&mt, HOST_PAGE_SIZE_LOG2)
+                && (mt.reservation() + mt.guard_size())
+                    .checked_sub(offset + size)
+                    .is_some_and(|room| u64::from(u32::MAX) <= room);
             if !covered {
                 let end = LLVMBuildAdd(self.b, a, self.i64c((offset + size) as i64), NO_NAME);
                 let len = self.memory_length(mi)?;
@@ -1449,6 +1458,7 @@ impl<'a> T<'a> {
             let p = self.heap_addr(mem_of(&memarg)?, addr, memarg.offset, size)?;
             let v = self.load(ty, p);
             LLVMSetAlignment(v, 1);
+            self.keep_load(v);
             let v = match ext {
                 None => v,
                 Some((wide, true)) => LLVMBuildSExt(self.b, v, wide, NO_NAME),
@@ -1456,6 +1466,16 @@ impl<'a> T<'a> {
             };
             self.stack.push(v);
             Ok(())
+        }
+    }
+
+    /// Keeps a load whose result wasm drops: it still traps when out of
+    /// bounds. Unlike an inline asm use, this lets LLVM hoist the load.
+    unsafe fn keep_load(&self, v: LLVMValueRef) {
+        unsafe {
+            let (f, fty) = self.intrinsic("llvm.fake.use", &[]);
+            let mut args = [v];
+            LLVMBuildCall2(self.b, fty, f, args.as_mut_ptr(), 1, NO_NAME);
         }
     }
 
@@ -1968,6 +1988,10 @@ const FUNC_PREFIX: &str = "wasm_defined_";
 const BUILTIN_PREFIX: &str = "wasm_builtin_";
 /// `udf` immediates at or above this name a `Trap`.
 const UDF_BASE: u32 = 0x4700;
+
+/// The host's page size as Cranelift's aarch64 backend assumes it
+/// (`page_size_align_log2`): 16 KiB on macOS, 64 KiB elsewhere.
+const HOST_PAGE_SIZE_LOG2: u8 = if cfg!(target_vendor = "apple") { 14 } else { 16 };
 
 unsafe fn take_msg(m: *mut i8) -> String {
     if m.is_null() {

@@ -91,7 +91,8 @@ Mandelbrot runs at native speed with preemption enabled (on Wasmtime 51 this nee
 | `wasmtime-pinned-store-context.patch`, `wasmtime-main-pinned-reg.patch` | `Config::pinned_store_context`: generated code keeps the store context in the pinned register and the first four mutable globals in it; `Store::adopt_shared_module` lets a Store call into another Store's Instance, with its own copies of the tables and element segments of a module that writes them (`Instance::thread_template`); `GcStore` is boxed |
 | `wasmtime-pinned-resume.patch` | The parts of the pinned store context in files the handoff patch also changes: resuming into a wasm exception handler sets the pinned register again, since the skipped Rust frames may have used it, and `ThreadTemplate` is exported |
 | `wasmtime-wast-pinned.patch` | `GREENT_WAST_PINNED` runs Wasmtime's wast suite with the pinned store context (`scripts/wasmtime-wast.sh`, run in CI) |
-| `wasmtime-external-compiler.patch` | `Config::external_function_compiler`: another compiler may compile defined wasm functions, which then use the System V calling convention; a System V `try_call` treats every register as clobbered when unwinding ([docs/en/12](docs/en/12-llvm-backend.md)) |
+| `wasmtime-external-compiler.patch` | `Config::external_function_compiler`: another compiler may compile defined, validated wasm functions, which then use the System V calling convention (tail calls are turned off); a System V `try_call` treats every register as clobbered when unwinding ([docs/en/12](docs/en/12-llvm-backend.md)) |
+| `wasmtime-wast-llvm.patch` | `GREENT_WAST_LLVM` runs Wasmtime's wast suite with functions compiled by LLVM (`scripts/wasmtime-wast-llvm.sh`, needs LLVM 23; not in CI) |
 
 ## Install
 

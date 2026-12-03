@@ -65,11 +65,10 @@ diff --git a/cranelift/codegen/src/isa/x64/abi.rs b/cranelift/codegen/src/isa/x6
 diff --git a/crates/environ/src/compile/mod.rs b/crates/environ/src/compile/mod.rs
 --- a/crates/environ/src/compile/mod.rs
 +++ b/crates/environ/src/compile/mod.rs
-@@ -30,6 +30,38 @@
- pub use self::module_types::*;
+@@ -31,6 +31,38 @@
  pub use self::stack_maps::*;
  pub use self::trap_encoding::*;
-+
+ 
 +/// greent patch: compiles the bodies of defined wasm functions outside
 +/// Cranelift (to compare code generators). Functions it declines are compiled
 +/// by Cranelift; both use the platform's C calling convention
@@ -101,9 +100,10 @@ diff --git a/crates/environ/src/compile/mod.rs b/crates/environ/src/compile/mod.
 +    /// The instructions that may trap, and the trap each raises.
 +    pub traps: Vec<(u32, crate::Trap)>,
 +}
- 
++
  /// An error while compiling WebAssembly to machine code.
  #[derive(Debug)]
+ pub enum CompileError {
 @@ -155,6 +187,12 @@
  
      /// Enables or disables wmemcheck during runtime according to the wmemcheck CLI flag.
@@ -120,18 +120,18 @@ diff --git a/crates/environ/src/compile/mod.rs b/crates/environ/src/compile/mod.
 diff --git a/crates/environ/src/tunables.rs b/crates/environ/src/tunables.rs
 --- a/crates/environ/src/tunables.rs
 +++ b/crates/environ/src/tunables.rs
-@@ -94,6 +94,11 @@
-         /// stops wasm anywhere (`preempt_running_wasm`), so compiled code has
+@@ -95,6 +95,11 @@
          /// no epoch checks.
          pub async_preemption: bool,
-+
+ 
 +        /// greent patch: wasm functions use the platform's C calling
 +        /// convention (System V / AAPCS) so that code from an
 +        /// `ExternalFunctionCompiler` and Cranelift's can call each other.
 +        pub external_wasm_abi: bool,
- 
++
          /// Whether or not to retain DWARF sections in compiled modules.
          pub parse_wasm_debuginfo: bool,
+ 
 @@ -318,6 +323,7 @@
              debug_symbols: true,
              pinned_store_context: false,
@@ -242,34 +242,48 @@ diff --git a/crates/cranelift/src/compiler.rs b/crates/cranelift/src/compiler.rs
          }
      }
  
-@@ -550,6 +554,26 @@
+@@ -550,6 +554,40 @@
              .unwrap_module_type_index();
          let wasm_func_ty = types[sig].unwrap_func();
  
++        // greent patch: `external_wasm_abi` is off when the configuration rules
++        // the external compiler out (see `Config::validate`).
 +        if let Some(external) = &self.external
-+            && let Some(code) = external.compile(
++            && self.tunables.external_wasm_abi
++            && !self.isa.flags().enable_nan_canonicalization()
++        {
++            // The external compiler only sees valid bodies. This
++            // validates with borrowed resources, leaving `input.validator` for
++            // Cranelift's translation if the external compiler declines.
++            let v = &input.validator;
++            let mut validator = wasmparser::FuncToValidate {
++                resources: &v.resources,
++                index: v.index,
++                ty: v.ty,
++                features: v.features,
++            }
++            .into_validator(Default::default());
++            validator
++                .validate(&input.body)
++                .map_err(|e| CompileError::Wasm(e.into()))?;
++            if let Some(code) = external.compile(
 +                translation,
 +                types,
 +                &self.tunables,
 +                def_func_index,
 +                input.body.clone(),
-+            )
-+        {
-+            // greent patch: validate the body, as Cranelift's translation would.
-+            let mut validator = input.validator.into_validator(Default::default());
-+            validator
-+                .validate(&input.body)
-+                .map_err(|e| CompileError::Wasm(e.into()))?;
-+            return Ok(CompiledFunctionBody {
-+                code: box_dyn_any_compiled_function(self.external_function(code)),
-+                needs_gc_heap: false,
-+            });
++            ) {
++                return Ok(CompiledFunctionBody {
++                    code: box_dyn_any_compiled_function(self.external_function(code)),
++                    needs_gc_heap: false,
++                });
++            }
 +        }
 +
          let mut compiler = self.function_compiler();
  
          let context = &mut compiler.cx.codegen_context;
-@@ -1064,7 +1088,10 @@
+@@ -1064,7 +1102,10 @@
  
  impl InliningCompiler for Compiler {
      fn calls(&self, func_body: &CompiledFunctionBody, calls: &mut IndexSet<FuncKey>) -> Result<()> {
@@ -281,7 +295,7 @@ diff --git a/crates/cranelift/src/compiler.rs b/crates/cranelift/src/compiler.rs
          debug_assert!(func_body.code.is::<Option<Box<CompilerContext>>>());
          let cx = func_body
              .code
-@@ -1088,7 +1115,9 @@
+@@ -1088,7 +1129,9 @@
      }
  
      fn size(&self, func_body: &CompiledFunctionBody) -> u32 {
@@ -292,7 +306,7 @@ diff --git a/crates/cranelift/src/compiler.rs b/crates/cranelift/src/compiler.rs
          debug_assert!(func_body.code.is::<Option<Box<CompilerContext>>>());
          let cx = func_body
              .code
-@@ -1106,7 +1135,9 @@
+@@ -1106,7 +1149,9 @@
          func_body: &mut CompiledFunctionBody,
          get_callee: &'a mut dyn FnMut(FuncKey, CallSite) -> Option<&'a CompiledFunctionBody>,
      ) -> Result<()> {
@@ -303,7 +317,7 @@ diff --git a/crates/cranelift/src/compiler.rs b/crates/cranelift/src/compiler.rs
          debug_assert!(func_body.code.is::<Option<Box<CompilerContext>>>());
          let code = func_body
              .code
-@@ -1150,8 +1181,10 @@
+@@ -1150,8 +1195,10 @@
                      .is_some_and(|block| caller.layout.is_cold(block));
                  match (self.0)(callee, CallSite { is_cold }) {
                      None => InlineCommand::KeepCall,
@@ -315,7 +329,7 @@ diff --git a/crates/cranelift/src/compiler.rs b/crates/cranelift/src/compiler.rs
                          debug_assert!(func_body.code.is::<Option<Box<CompilerContext>>>());
                          let cx = func_body
                              .code
-@@ -1177,7 +1210,9 @@
+@@ -1177,7 +1224,9 @@
          symbol: &str,
      ) -> Result<()> {
          log::trace!("finish compiling {symbol:?}");
@@ -326,12 +340,10 @@ diff --git a/crates/cranelift/src/compiler.rs b/crates/cranelift/src/compiler.rs
          debug_assert!(func_body.code.is::<Option<Box<CompilerContext>>>());
          let cx = func_body
              .code
-@@ -1400,6 +1435,47 @@
-             ));
-         }
+@@ -1402,6 +1451,47 @@
          results
-+    }
-+
+     }
+ 
 +    /// greent patch: code from the external compiler as a `CompiledFunction`.
 +    fn external_function(&self, code: wasmtime_environ::ExternalCode) -> CompiledFunction {
 +        let call_kind = match self.isa.triple().architecture {
@@ -371,9 +383,11 @@ diff --git a/crates/cranelift/src/compiler.rs b/crates/cranelift/src/compiler.rs
 +        let len = u32::try_from(code.code.len()).unwrap();
 +        func.set_address_map(0, len, false);
 +        func
-     }
- 
++    }
++
      fn function_compiler(&self) -> FunctionCompiler<'_> {
+         let saved_context = self.contexts.lock().unwrap().pop();
+         FunctionCompiler {
 diff --git a/crates/wasmtime/src/config.rs b/crates/wasmtime/src/config.rs
 --- a/crates/wasmtime/src/config.rs
 +++ b/crates/wasmtime/src/config.rs
@@ -394,13 +408,17 @@ diff --git a/crates/wasmtime/src/config.rs b/crates/wasmtime/src/config.rs
          }
      }
  
-@@ -815,6 +818,19 @@
+@@ -815,6 +818,24 @@
          self
      }
  
 +    /// greent patch: compile defined wasm functions with `compiler` where it
 +    /// can (Cranelift compiles the rest). Wasm functions then use the
 +    /// platform's C calling convention.
++    ///
++    /// Cranelift has no tail calls in that convention, so this also turns off
++    /// `wasm_tail_call`; turning it back on makes `Engine::new` fail. Without
++    /// signals-based traps the external compiler is not used.
 +    #[cfg(feature = "cranelift")]
 +    pub fn external_function_compiler(
 +        &mut self,
@@ -408,13 +426,35 @@ diff --git a/crates/wasmtime/src/config.rs b/crates/wasmtime/src/config.rs
 +    ) -> &mut Self {
 +        self.compiler_config_mut().external = Some(compiler);
 +        self.tunables.external_wasm_abi = Some(true);
++        self.wasm_tail_call(false);
 +        self
 +    }
 +
      /// XXX: MMU interruption is not yet fully landed; this config flag, not yet
      /// plumbed through to the CLI, serves as a feature flag that keeps its
      /// landed portions from kicking in.
-@@ -3375,6 +3391,9 @@
+@@ -2921,6 +2942,20 @@
+ 
+         self.tunables.configure(&mut tunables);
+ 
++        // greent patch: without signals-based traps Cranelift's stack checks
++        // call a handler, which needs its own calling convention; and the
++        // external compiler needs signals-based traps anyway.
++        if tunables.external_wasm_abi {
++            if !tunables.signals_based_traps {
++                tunables.external_wasm_abi = false;
++            } else {
++                ensure!(
++                    !features.contains(WasmFeatures::TAIL_CALL),
++                    "tail calls are not supported with an external function compiler"
++                );
++            }
++        }
++
+         // greent patch: an instance shared by several stores must not be
+         // written while running, and lazy table init writes its tables.
+         if tunables.pinned_store_context {
+@@ -3375,6 +3410,9 @@
          }
  
          compiler.wmemcheck(self.compiler_config_mut().wmemcheck);

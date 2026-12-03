@@ -11,3 +11,7 @@ publish = false
 llvm-sys = "231"
 object = { version = "0.40.0", default-features = false, features = ["read_core", "elf", "std"] }
 wasmtime-environ = { path = "../../vendor/wasmtime-src/crates/environ", features = ["compile", "threads"] }
+
+# Built from Wasmtime's workspace too (its tests/wast.rs), whose lints are not
+# meant for this crate.
+[lints]
