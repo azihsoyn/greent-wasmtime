@@ -4,7 +4,7 @@
 
 **greent** runs WebAssembly threads as green threads (and, yes, it reads a bit like green tea) on top of [Wasmtime](https://github.com/bytecodealliance/wasmtime).
 
-It runs unmodified WASI preview 1 programs. For `wasm32-wasip1-threads` programs (Rust `std::thread`, C pthreads), it schedules the threads M:N: many Wasm threads on a few OS threads. Each Wasm thread runs on a Wasmtime async fiber. `memory.atomic.wait` parks only the fiber, not the OS thread, and epoch interruption preempts threads that never block.
+It runs unmodified WASI preview 1 programs. For `wasm32-wasip1-threads` programs (Rust `std::thread`, C pthreads), it schedules the threads M:N: many Wasm threads on a few OS threads. Each Wasm thread runs on a Wasmtime async fiber. `memory.atomic.wait` parks only the fiber, not the OS thread, and threads that never block are preempted: by a signal on aarch64 and x86_64, by an epoch check elsewhere.
 
 > **Status: research project.** This is not an official Bytecode Alliance or Wasmtime project and is not affiliated with them. It depends on a patched Wasmtime (a pinned commit of `main`), implements WASI preview 1 (TCP only through listening sockets handed in with `--tcplisten`, as preview 1 has no `connect`), and the direct fiber-to-fiber switch is implemented for aarch64 and x86_64 (other targets fall back to switching through the scheduler). The research notes are in [`docs/en/`](docs/en/README.md) (English) and `docs/` (Japanese, the originals).
 
@@ -51,18 +51,18 @@ With 18 workers, greent echoes faster than the native thread-per-connection serv
 
 - **zstd**: the zstd 1.5.7 command-line tool, built from unmodified source with pthreads (`guests/zstd/build.sh`; wasi-libc has no `chown`, which becomes a no-op). `zstd -T8` compresses on 8 threads under greent, and the output is byte-identical to the native zstd's. Compressing 143 MB of Rust source at level 12, median of 7 interleaved runs on the 18-core Apple Silicon machine:
 
-  | threads | native | wasmtime 46 | greent |
-  | --- | --- | --- | --- |
-  | 1 (`-T1`) | 511 ms | 702 ms | 777 ms |
-  | 4 (`-T4`) | 206 ms | 291 ms | 344 ms |
-  | 8 (`-T8`) | 164 ms | 233 ms | 257 ms |
+  | threads | native | greent |
+  | --- | --- | --- |
+  | 1 (`-T1`) | 490 ms | 653 ms |
+  | 4 (`-T4`) | 195 ms | 279 ms |
+  | 8 (`-T8`) | 154 ms | 229 ms |
 
-  Most of greent's gap to Wasmtime 46 is the epoch check that makes preemption possible: a loop iteration checks the epoch counter, and zstd's inner loops are only 15-20 instructions long. Wasmtime pays the same when it enables epoch interruption.
+  With an epoch check in every loop (`GREENT_ASYNC_PREEMPTION=false`) the same run takes 745 / 322 / 240 ms: zstd's inner loops are only 15-20 instructions long. greent stops threads with a signal instead ([docs/en/10](docs/en/10-async-preemption-design.md)). In an earlier run Wasmtime 46, which does not preempt, took 702 / 291 / 233 ms.
 - **rayon**: parallel iterators, a parallel sort, `join`, `scope`, `broadcast` and nested thread pools run unchanged (`guests/rayon`). WASI cannot report the number of CPUs, so rayon starts one thread unless `RAYON_NUM_THREADS` is set (`greent --env RAYON_NUM_THREADS=8 ...`).
 
 CI builds both and runs them in `scripts/check.sh`.
 
-Mandelbrot runs at native speed with preemption enabled (on Wasmtime 51 this needed a backport of [wasmtime#15331](https://github.com/bytecodealliance/wasmtime/pull/15331); `main` already has it); code with tighter loops, like zstd's, pays for the epoch check.
+Mandelbrot runs at native speed with preemption enabled (on Wasmtime 51 this needed a backport of [wasmtime#15331](https://github.com/bytecodealliance/wasmtime/pull/15331); `main` already has it).
 
 ## How it works
 
@@ -73,6 +73,7 @@ Mandelbrot runs at native speed with preemption enabled (on Wasmtime 51 this nee
 - **Instance and stack reuse** for wasi-threads instances (`src/runtime.rs`, `src/stack_cache.rs`).
 - **Stack compaction**: a green thread parked for 100-200 ms has the live part of its fiber stack (2-3 KB for a server blocked in `recv`) copied to the heap, and the stack's pages go back to the OS. The worker that resumes it first copies the stack back to the same address, so pointers into it stay valid (`src/executor.rs`, `src/stack_cache.rs`; `GREENT_COMPACT_MS=0` turns it off). The same pass returns the pages of the thread's guest stack below its stack pointer, whose bounds greent reads and checks from wasi-libc's thread structures (`src/guest_stack.rs`; `GREENT_GUEST_STACK_RELEASE=false` turns it off).
 - **Shared instance** (default on aarch64 and x86_64; `GREENT_SHARED_INSTANCE=false` gives each thread an instance of its own): spawned threads keep their own Store but run the main thread's Instance instead of instantiating the module. Generated code finds the running thread's store context, and the mutable globals kept in it, through a reserved register (x21 / r15). An idle thread costs about 5.3 KB instead of about 8.3 KB on Linux. A module that writes its tables gets them per thread ([docs/en/09](docs/en/09-shared-instance-design.md)).
+- **Preemption by signal** (default on aarch64 and x86_64 Linux and macOS; `GREENT_ASYNC_PREEMPTION=false` brings back epoch checks): compiled code has no interruption checks. Every tick, greent sends `SIGURG` to workers running a thread while other tasks wait. If the signal lands in a wasm function body, the handler saves every register below the stack pointer and makes the thread yield; on resume a second signal puts every register back. zstd runs 5-13% faster ([docs/en/10](docs/en/10-async-preemption-design.md)).
 - **WASI** (`crates/greent-wasi`): every thread has its own Store, but all of them share one WASI context, so there is one descriptor table for the whole program, as with POSIX threads. Paths are resolved with [cap-std](https://github.com/bytecodealliance/cap-std), so a guest cannot leave its preopened directories. greent passes all 72 WASI preview 1 tests of the official [wasi-testsuite](https://github.com/WebAssembly/wasi-testsuite) (`scripts/wasi-testsuite.sh`, run in CI). Calls that can block indefinitely (reading stdin, `poll_oneoff`, including `sleep`) park only the calling green thread; file and directory calls run on the calling worker. Sockets handed in with `--tcplisten` (and the connections accepted from them) are non-blocking on the host: a call that would block parks the green thread until a reactor thread (epoll / kqueue) reports readiness, so one worker can hold 1,000 connections in a blocking read at once (`guests/net-echo`).
 
 ## Patches to Wasmtime

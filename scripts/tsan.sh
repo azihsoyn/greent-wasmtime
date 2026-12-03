@@ -11,6 +11,10 @@ cd "$(dirname "$0")/.."
 T=${GREENT_TSAN_BIN:-target-tsan/x86_64-unknown-linux-gnu/release/greent}
 S=guests/stress/target/wasm32-wasip1-threads/release/stress.wasm
 export TSAN_OPTIONS="halt_on_error=1 exitcode=66 second_deadlock_stack=1"
+# TSan runs a signal handler later, at its own sync points, when the stack
+# below the stopped wasm is in use again: asynchronous preemption (docs/10)
+# would write over it.
+export GREENT_ASYNC_PREEMPTION=false
 OUT=$(mktemp)
 fails=0
 runs=0

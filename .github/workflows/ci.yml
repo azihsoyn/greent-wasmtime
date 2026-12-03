@@ -97,6 +97,14 @@ jobs:
       - name: Correctness battery with an instance per thread
         run: GREENT_SHARED_INSTANCE=false scripts/check.sh 1
 
+      # Epoch checks in the compiled code instead of signals (docs/10).
+      - name: Correctness battery with epoch checks
+        run: GREENT_ASYNC_PREEMPTION=false scripts/check.sh 1
+
+      # Signals ten times as often, so wasm is stopped at many more places.
+      - name: Correctness battery with a 100 µs preemption tick
+        run: GREENT_TICK_US=100 scripts/check.sh 1
+
       # Host-side races, with and without a shared instance. TSan needs Linux
       # x86_64 here (docs/09). Not yet blocking: TSan builds still crash in
       # every mode, which this step is collecting evidence on.

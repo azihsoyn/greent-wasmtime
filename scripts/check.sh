@@ -133,6 +133,14 @@ for shared in false true; do
     done
   done
 done
+# Every register survives being stopped by preemption (by a signal anywhere
+# in the code, or at an epoch check): more threads than workers keep yielding.
+runs=$((runs + 1))
+out=$(run --workers 3 --stats guests/wat/preempt-registers.wat)
+if [ $? -ne 0 ] || ! printf '%s\n' "$out" | grep -q "preemptions=[1-9]"; then
+  fails=$((fails + 1))
+  echo "FAIL preempt-registers:"; show "$out"
+fi
 # A trap on a spawned thread is reported the same way, with the guest's
 # function names, whether or not the thread runs a shared instance.
 runs=$((runs + 1))
