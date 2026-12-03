@@ -58,8 +58,10 @@ Both were reverted.
   - It gets the body of a defined wasm function and returns `ExternalCode` or `None`.
   - `ExternalCode` holds the machine code, the offsets of `bl` instructions and their callees, and the offsets and kinds of the instructions that may trap.
   - It is set with `Config::external_function_compiler`.
-- Cranelift's compiler hands each function to the external compiler first.
-  - When it gets `ExternalCode`, it validates the body and wraps the code in a Cranelift `CompiledFunction` with `MachBufferFinalized::from_external`.
+- Cranelift's compiler validates each function body, then hands it to the external compiler first.
+  - Validation borrows the original validator's resources. If the external compiler declines, Cranelift translates with the original validator.
+  - The external compiler only sees valid bodies. (At first validation came after it, and the translator panicked on the wast suite's invalid modules.)
+  - When it gets `ExternalCode`, it wraps the code in a Cranelift `CompiledFunction` with `MachBufferFinalized::from_external`.
   - Linking, the trap table and function body ranges (which preemption by signal uses) then work as for Cranelift's functions.
   - Such functions are not inlined.
 - With an external compiler, wasm functions use `SystemV` (AAPCS on aarch64) instead of Cranelift's own `Tail` convention (`Tunables::external_wasm_abi`).
@@ -67,6 +69,10 @@ Both were reverted.
 - A `SystemV` `try_call` treats every register as clobbered on the exceptional edge (`get_regs_clobbered_by_call`, aarch64 and x86_64).
   - On a trap, Wasmtime skips the wasm frames back to the entry trampoline and restores no callee-saved registers.
   - `Tail` already assumed this. With `SystemV` alone, host Rust code crashed after a trap using a clobbered x19 (the trap report in `scripts/check.sh`).
+- Cranelift's `SystemV` lacks things only `Tail` has.
+  - No tail calls (`return_call` and others). So `Config::external_function_compiler` turns `wasm_tail_call` off; turning it back on makes `Engine::new` fail.
+  - Without signals-based traps, the stack check calls a handler with its own convention. In that configuration (guest debugging included) wasm functions keep `Tail` and the external compiler is not used. LLVM declines such functions anyway.
+- With Cranelift's NaN canonicalization (`enable_nan_canonicalization`) the external compiler is not used either.
 
 ### In greent (`crates/greent-llvm`)
 
@@ -77,7 +83,9 @@ Built with `cargo build --features llvm` (needs LLVM 23, `LLVM_SYS_231_PREFIX`) 
   - Locals and block values live in allocas; `default<O3>` (mem2reg and the rest) makes them SSA.
 - Linear memory
   - The base is loaded once at function entry. Only memories that never move are supported; with `memory_may_move` the function goes to Cranelift.
-  - Bounds come from guard pages as with Cranelift. Only offsets the reservation and guard do not cover get an explicit check.
+  - Bounds come from guard pages as with Cranelift. An explicit check is left out under the same condition as in Cranelift's `bounds_checks.rs` (`Memory::can_elide_bounds_check`, and the reservation plus guard covering the offset).
+    - At first only the reservation and guard sizes decided, and memories with small pages (custom-page-sizes, 1-byte pages) missed their checks.
+  - A load whose value wasm drops is kept with `llvm.fake.use`. LLVM removes unused loads, so an out-of-bounds one did not trap (the wast `no_dce` tests). Unlike keeping it with inline asm, this still lets LLVM hoist loads out of loops.
 - vmctx layouts come from `VMOffsets` and `PtrSize`.
   - Covered: globals, imported functions, tables, and `call_indirect` (with lazy initialization and the signature check).
   - Also the per-thread globals that the pinned register (x21) points to.
@@ -97,7 +105,7 @@ Built with `cargo build --features llvm` (needs LLVM 23, `LLVM_SYS_231_PREFIX`) 
   - An unknown relocation or external symbol sends the function to Cranelift.
 - So does IR that fails LLVM's verifier.
 
-**Not covered**: SIMD, reference types, data and element segments (`memory.init` and others), memory64, more than one result, epoch checks (configurations that use epochs instead of signals), fuel, debugging, and targets other than aarch64. Cranelift compiles the functions that use them.
+**Not covered**: SIMD, reference types, data and element segments (`memory.init` and others), memory64, more than one result, epoch checks (configurations that use epochs instead of signals), fuel, debugging, and targets other than aarch64. Cranelift compiles the functions that use them. Tail calls cannot be used in an engine with an external compiler.
 
 ## Why it is safe
 
@@ -115,6 +123,8 @@ Built with `cargo build --features llvm` (needs LLVM 23, `LLVM_SYS_231_PREFIX`) 
    - Explicit checks stop at a `udf` that names their trap: division by zero, out-of-range float-to-integer conversion, `unreachable`, table out of bounds, signature mismatch, stack limit, and atomic alignment.
    - Unwinding is correct thanks to the second Wasmtime change above.
    - However, a bad access caused by a bug in greent or LLVM is also reported as an out-of-bounds trap.
+   - LLVM may move a load before an earlier store to another address. If that load traps, memory after the trap may lack the earlier store. Cranelift keeps the order of accesses that may trap. This has not happened in the wast suite.
+6. **NaN bit patterns**: LLVM folds `x - 0.0`, `x * 1.0`, `x / 1.0` and others to `x`, so a signaling NaN comes back unquieted (the spec requires a NaN with the quiet bit set). This does not affect memory safety. Fixing it needs LLVM's strict floating-point mode, which turns off most floating-point optimizations.
 5. **Frame pointers**: every function builds a frame record, so trap backtraces and Wasmtime's stack walks still follow the frames.
 
 ## What was checked
@@ -127,7 +137,11 @@ Built with `cargo build --features llvm` (needs LLVM 23, `LLVM_SYS_231_PREFIX`) 
 - zstd's `-T1` and `-T8` output decompresses back to the input.
 - In zstd, only two start-up functions (they use `memory.init`) go to Cranelift.
 - Wasmtime fetched again with `scripts/vendor-wasmtime.sh` matches the working tree (apart from the test-data submodules).
-- Wasmtime's wast (spec) tests have not been run with LLVM.
+- Wasmtime's wast (spec) suite, 1,624 tests, passes with LLVM (`scripts/wasmtime-wast-llvm.sh`), with and without the pinned register.
+  - LLVM compiled 10,477 functions. The rest (SIMD, reference types, memory64, several results and so on) went to Cranelift.
+  - Tests that use tail calls run without LLVM.
+  - `float_exprs.wast` fails on the NaN bit patterns above, so with LLVM it is expected to fail. Without the asserts that pass signaling NaNs, the rest of it passes.
+  - The first run had 24 failures: the four causes above (validation order, `SystemV` lacking tail calls and others, removed loads, memories with small pages) and the NaN bit patterns.
 - `guests/wat/preempt-registers.wat` uses v128, so Cranelift compiles it. This test therefore does not cover saving and restoring registers in LLVM's code.
 
 ## Results
@@ -148,6 +162,7 @@ Time (medians of 11 interleaved runs, from a session with low load, about 3):
 | `-T8` | 146 ms | 231 ms | 211 ms |
 
 - The ratio to native at `-T1` went from 1.46 to 1.32.
+- Fixing what the wast suite found did not change the instruction count (10.42 G → 10.43 G, five runs each).
 - On the harness, LLVM's instruction count (10.57 G) is about the same as wasm2c's (10.51 G). It takes about 4% more cycles than wasm2c, which we attribute to the stack check at function entry and the frame records.
 - Compilation is expensive. For zstd, Cranelift uses 0.4 s of CPU (0.06 s in parallel), LLVM 14 s of CPU (about 1.1 s in parallel). Later runs use the cache.
 
@@ -155,4 +170,4 @@ Time (medians of 11 interleaved runs, from a session with low load, about 3):
 
 - The gap to wasm2c (about 4%).
 - More than one result, SIMD, and x86_64.
-- Running Wasmtime's wast tests with LLVM.
+- Quieting signaling NaNs (if it becomes necessary).

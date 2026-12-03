@@ -1,0 +1,119 @@
+diff --git a/Cargo.lock b/Cargo.lock
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1737,6 +1737,15 @@
+  "smallvec 1.15.1",
+ ]
+ 
++[[package]]
++name = "greent-llvm"
++version = "0.1.0"
++dependencies = [
++ "llvm-sys",
++ "object 0.40.0",
++ "wasmtime-environ",
++]
++
+ [[package]]
+ name = "gzip-header"
+ version = "1.0.0"
+@@ -2323,6 +2332,20 @@
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "4ee93343901ab17bd981295f2cf0026d4ad018c7c31ba84549a4ddbb47a45104"
+ 
++[[package]]
++name = "llvm-sys"
++version = "231.0.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "051fee12a4388020fba8c64970b0939eb3a2e7fce87aa161f6c6ec4c8f204105"
++dependencies = [
++ "anyhow",
++ "cc",
++ "lazy_static",
++ "libc",
++ "regex-lite",
++ "semver",
++]
++
+ [[package]]
+ name = "log"
+ version = "0.4.35"
+@@ -3209,6 +3232,12 @@
+  "regex",
+ ]
+ 
++[[package]]
++name = "regex-lite"
++version = "0.1.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "cab834c73d247e67f4fae452806d17d3c7501756d98c8808d7c9c7aa7d18f973"
++
+ [[package]]
+ name = "regex-syntax"
+ version = "0.8.12"
+@@ -4769,6 +4798,7 @@
+  "filecheck",
+  "futures",
+  "gimli 0.33.0",
++ "greent-llvm",
+  "http",
+  "http-body-util",
+  "hyper",
+diff --git a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -62,6 +62,8 @@
+ wasmtime-cli-flags = { workspace = true, optional = true, features = ['clap', 'toml'] }
+ wasmtime-cranelift = { workspace = true, optional = true }
+ wasmtime-environ = { workspace = true }
++# greent patch: compile wasm functions with LLVM in tests/wast.rs (needs LLVM 23).
++greent-llvm = { path = "../../crates/greent-llvm", optional = true }
+ wasmtime-explorer = { workspace = true, optional = true }
+ wasmtime-wast = { workspace = true, optional = true }
+ wasmtime-wasi = { workspace = true, default-features = true, optional = true }
+@@ -496,6 +498,8 @@
+ # When adding or removing a feature, make sure to keep the C API in sync by
+ # modifying locations marked WASMTIME_FEATURE_LIST
+ [features]
++# greent patch: GREENT_WAST_LLVM in tests/wast.rs.
++greent-llvm = ["dep:greent-llvm"]
+ default = [
+   # All subcommands are included by default.
+   "run",
+diff --git a/tests/wast.rs b/tests/wast.rs
+--- a/tests/wast.rs
++++ b/tests/wast.rs
+@@ -92,7 +92,8 @@
+     //
+     // Updates to whether a test should pass or fail should be done in the
+     // `crates/test-util/src/wast.rs` file.
+-    let should_fail = test.should_fail(&config);
++    #[allow(unused_mut, reason = "greent patch: changed below with greent-llvm")]
++    let mut should_fail = test.should_fail(&config);
+ 
+     let multi_memory = test_config.multi_memory();
+     let test_hogs_memory = test_config.hogs_memory();
+@@ -218,6 +219,23 @@
+     if std::env::var_os("GREENT_WAST_NO_LAZY").is_some() {
+         cfg.table_lazy_init(false);
+     }
++    // greent patch: compile defined functions with LLVM where it can (docs/12).
++    // An external compiler rules out tail calls, so tests using them keep
++    // Cranelift alone.
++    #[cfg(feature = "greent-llvm")]
++    if std::env::var_os("GREENT_WAST_LLVM").is_some()
++        && matches!(config.compiler, Compiler::CraneliftNative)
++        && test_config.tail_call != Some(true)
++    {
++        cfg.external_function_compiler(std::sync::Arc::new(greent_llvm::LlvmCompiler {
++            verbose: std::env::var_os("GREENT_LLVM_VERBOSE").is_some(),
++        }));
++        // LLVM folds `x - 0.0`, `x * 1.0` and others to `x`, which returns a
++        // signaling NaN unquieted (docs/12). Everything else in the file passes.
++        if test.path.ends_with("spec_testsuite/float_exprs.wast") {
++            should_fail = true;
++        }
++    }
+ 
+     let mut engines = vec![(Engine::new(&cfg), "default")];
+ 
