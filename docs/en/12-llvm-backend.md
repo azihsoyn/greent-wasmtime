@@ -70,7 +70,7 @@ Both were reverted.
   - On a trap, Wasmtime skips the wasm frames back to the entry trampoline and restores no callee-saved registers.
   - `Tail` already assumed this. With `SystemV` alone, host Rust code crashed after a trap using a clobbered x19 (the trap report in `scripts/check.sh`).
 - Cranelift's `SystemV` lacks things only `Tail` has.
-  - No tail calls (`return_call` and others). So `Config::external_function_compiler` turns `wasm_tail_call` off; turning it back on makes `Engine::new` fail.
+  - No tail calls (`return_call` and others) and no stack switching (on x86_64 it panics on i128 arguments). So `Config::external_function_compiler` turns `wasm_tail_call` and `wasm_stack_switching` off; turning either back on makes `Engine::new` fail.
   - Without signals-based traps, the stack check calls a handler with its own convention. In that configuration (guest debugging included) wasm functions keep `Tail` and the external compiler is not used. LLVM declines such functions anyway.
 - With Cranelift's NaN canonicalization (`enable_nan_canonicalization`) the external compiler is not used either.
 
@@ -105,11 +105,11 @@ Built with `cargo build --features llvm` (needs LLVM 23, `LLVM_SYS_231_PREFIX`) 
   - An unknown relocation or external symbol sends the function to Cranelift.
 - So does IR that fails LLVM's verifier.
 
-**Not covered**: SIMD, reference types, data and element segments (`memory.init` and others), memory64, more than one result, epoch checks (configurations that use epochs instead of signals), fuel, debugging, and targets other than aarch64. Cranelift compiles the functions that use them. Tail calls cannot be used in an engine with an external compiler.
+**Not covered**: SIMD, reference types, data and element segments (`memory.init` and others), memory64, more than one result, epoch checks (configurations that use epochs instead of signals), fuel, debugging, and targets other than aarch64 and x86_64. Cranelift compiles the functions that use them. Tail calls and stack switching cannot be used in an engine with an external compiler.
 
 ## Why it is safe
 
-1. **The calling conventions agree**: LLVM (aarch64-linux) and Cranelift's `SystemV` both follow AAPCS.
+1. **The calling conventions agree**: LLVM (aarch64-linux) and Cranelift's `SystemV` both follow AAPCS (x86_64: see the section below).
    - Registers: x0-x7 and v0-v7.
    - Arguments past the registers: 8-byte stack slots.
    - Callee-saved registers: x19-x28 and d8-d15.
@@ -124,8 +124,8 @@ Built with `cargo build --features llvm` (needs LLVM 23, `LLVM_SYS_231_PREFIX`) 
    - Unwinding is correct thanks to the second Wasmtime change above.
    - However, a bad access caused by a bug in greent or LLVM is also reported as an out-of-bounds trap.
    - LLVM may move a load before an earlier store to another address. If that load traps, memory after the trap may lack the earlier store. Cranelift keeps the order of accesses that may trap. This has not happened in the wast suite.
-6. **NaN bit patterns**: LLVM folds `x - 0.0`, `x * 1.0`, `x / 1.0` and others to `x`, so a signaling NaN comes back unquieted (the spec requires a NaN with the quiet bit set). This does not affect memory safety. Fixing it needs LLVM's strict floating-point mode, which turns off most floating-point optimizations.
-5. **Frame pointers**: every function builds a frame record, so trap backtraces and Wasmtime's stack walks still follow the frames.
+5. **NaN bit patterns**: LLVM folds `x - 0.0`, `x * 1.0`, `x / 1.0` and others to `x`, so a signaling NaN comes back unquieted (the spec requires a NaN with the quiet bit set). This does not affect memory safety. Fixing it needs LLVM's strict floating-point mode, which turns off most floating-point optimizations.
+6. **Frame pointers**: every function builds a frame record, so trap backtraces and Wasmtime's stack walks still follow the frames.
 
 ## What was checked
 
@@ -139,10 +139,48 @@ Built with `cargo build --features llvm` (needs LLVM 23, `LLVM_SYS_231_PREFIX`) 
 - Wasmtime fetched again with `scripts/vendor-wasmtime.sh` matches the working tree (apart from the test-data submodules).
 - Wasmtime's wast (spec) suite, 1,624 tests, passes with LLVM (`scripts/wasmtime-wast-llvm.sh`), with and without the pinned register.
   - LLVM compiled 10,477 functions. The rest (SIMD, reference types, memory64, several results and so on) went to Cranelift.
-  - Tests that use tail calls run without LLVM.
+  - Tests that use tail calls or stack switching run without LLVM.
   - `float_exprs.wast` fails on the NaN bit patterns above, so with LLVM it is expected to fail. Without the asserts that pass signaling NaNs, the rest of it passes.
   - The first run had 24 failures: the four causes above (validation order, `SystemV` lacking tail calls and others, removed loads, memories with small pages) and the NaN bit patterns.
 - `guests/wat/preempt-registers.wat` uses v128, so Cranelift compiles it. This test therefore does not cover saving and restoring registers in LLVM's code.
+
+## x86_64 (added 2026-12-03)
+
+What differs from aarch64 is in `crates/greent-llvm/src/arch.rs`. Code is generated for the host's instruction set.
+
+| | aarch64 | x86_64 |
+| --- | --- | --- |
+| target and code model | `aarch64-unknown-linux-gnu`, tiny | `x86_64-unknown-linux-gnu`, small (rip-relative) |
+| pinned register | x21 (`+reserve-x21`; x18 reserved too) | r15 (`+reserve-r15`) |
+| trap instruction | `udf #code` | `ud1 code(%rax), %eax` (written as bytes) |
+| instruction starts in the trap table | every 4 bytes | found with LLVM's disassembler |
+| host page size | 16 KB (macOS), 64 KB | 4 KB |
+
+- Calling convention: System V on both. On x86_64, six integer arguments go in registers and the rest in 8-byte slots; rbx, rbp and r12-r15 are callee-saved.
+- Data: x86_64 jump tables are in `.rodata`, and their entries point back into the code, so relocations in data sections are resolved too.
+- Red zone: x86_64 System V has a 128-byte red zone below sp. Preemption by signal saves registers below sp, so `noredzone` keeps LLVM out of it.
+- `min` / `max`: on x86_64, `llvm.minimum` / `llvm.maximum` become compares and blends that return a signaling NaN operand as it is. The result goes through `llvm.canonicalize` to quiet it (aarch64's `fmin` / `fmax` already do).
+
+### Preemption by signal and vector registers (fixed)
+
+- On Linux x86_64, preemption saved only the 512-byte FXSAVE area (xmm0-15). Cranelift uses nothing wider, so that was enough.
+- LLVM uses ymm (256 bits) when the host has AVX2. The upper halves of a stopped green thread's ymm registers were overwritten meanwhile by other threads or glibc's `memcpy`, and the rayon guest sometimes got wrong answers.
+- On Linux x86_64, the XSAVE area the kernel puts in the signal frame is now saved and restored whole, at the size `sw_reserved` gives (`extended_size`, `src/preempt.rs`).
+  - With AVX-512 it is about 2.7 KB. It goes on the stopped thread's stack, which has room between wasm's limit (512 KB) and the stack's size (2 MB).
+- macOS x86_64 still saves only the FXSAVE part, so LLVM does not use AVX there (`-avx`).
+- aarch64 also saves only the 128-bit NEON registers. `-sve,-sve2,-sme` keeps LLVM from using SVE on CPUs that have it (Graviton3, Neoverse N2 and others).
+
+### Checked on x86_64
+
+In Docker's linux/amd64 (emulated by Rosetta on Apple Silicon), with an image that has LLVM 23 (`scripts/docker/llvm-amd64.Dockerfile`):
+
+- `scripts/check.sh` passes by default, with `GREENT_LLVM=true`, and with `GREENT_LLVM=true GREENT_SHARED_INSTANCE=false`.
+  - Before the preemption fix, the rayon guest sometimes gave wrong answers; after it, all of ten runs were right.
+- wast with LLVM: 1,736 tests with the pinned register and 1,738 without, all passing.
+  - Rosetta cannot reserve huge amounts of virtual memory, so `WASMTIME_TEST_NO_HOG_MEMORY=1` was set. It skips the pooling-allocator and memory-hungry tests and reserves less for linear memory (so explicit bounds checks are exercised).
+  - The first run had 31 failures: NaNs from `min` / `max`, and stack switching (tests that run only on Linux x86_64).
+- CI has a new `llvm` job (Linux x86_64 and arm64) that runs `check.sh` and the wast suite (without reduced reservations) on real CPUs.
+- x86_64 speed was not measured, since it ran under emulation.
 
 ## Results
 
@@ -169,5 +207,5 @@ Time (medians of 11 interleaved runs, from a session with low load, about 3):
 ## What is left
 
 - The gap to wasm2c (about 4%).
-- More than one result, SIMD, and x86_64.
+- More than one result, and SIMD.
 - Quieting signaling NaNs (if it becomes necessary).

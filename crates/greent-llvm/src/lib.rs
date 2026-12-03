@@ -9,10 +9,12 @@
 //! access. Functions using anything not handled here (SIMD, references,
 //! segments, several results) are left to Cranelift. See docs/12.
 //!
-//! Only aarch64 is supported. For experiments, `GREENT_LLVM_PASSES` replaces
-//! the pass pipeline (`default<O3>`) and `GREENT_LLVM_DUMP=<dir>` writes each
-//! function's optimized IR there.
+//! Code is generated for the host, aarch64 or x86_64 (see `arch`). For
+//! experiments, `GREENT_LLVM_PASSES` replaces the pass pipeline
+//! (`default<O3>`) and `GREENT_LLVM_DUMP=<dir>` writes each function's
+//! optimized IR there.
 
+mod arch;
 mod translate;
 
 use std::sync::Once;
