@@ -170,6 +170,12 @@ What differs from aarch64 is in `crates/greent-llvm/src/arch.rs`. Code is genera
 - macOS x86_64 still saves only the FXSAVE part, so LLVM does not use AVX there (`-avx`).
 - aarch64 also saves only the 128-bit NEON registers. `-sve,-sve2,-sme` keeps LLVM from using SVE on CPUs that have it (Graviton3, Neoverse N2 and others).
 
+### Constant alignment and the cache key (found by CI, fixed)
+
+- Alignment: LLVM puts ymm constants in `.rodata.cst32`, aligned to 32 bytes, and reads them with `vmovaps`, which faults on a misaligned address. The code-and-data blob was handed to Wasmtime as 16-byte aligned only, so whenever it did not happen to land on a 32-byte boundary, the constant load faulted (`out of bounds memory access` in the guest's `dlmalloc`). The blob is now aligned to the largest alignment of the sections placed in it.
+  - Rosetta does not fault on a misaligned `vmovaps`, so it passed locally. CI's x86_64 job, where nearly every guest failed, showed it.
+- Cache key: LLVM generates code for the host CPU's name and features, but Wasmtime's cache key covered only Cranelift's settings, and did not change when greent-llvm's source did. `ExternalFunctionCompiler::cache_key` was added; the key now includes LLVM's version, the CPU name and features, and a hash of greent-llvm's source (`build.rs`).
+
 ### Checked on x86_64
 
 In Docker's linux/amd64 (emulated by Rosetta on Apple Silicon), with an image that has LLVM 23 (`scripts/docker/llvm-amd64.Dockerfile`):
@@ -179,6 +185,7 @@ In Docker's linux/amd64 (emulated by Rosetta on Apple Silicon), with an image th
 - wast with LLVM: 1,736 tests with the pinned register and 1,738 without, all passing.
   - Rosetta cannot reserve huge amounts of virtual memory, so `WASMTIME_TEST_NO_HOG_MEMORY=1` was set. It skips the pooling-allocator and memory-hungry tests and reserves less for linear memory (so explicit bounds checks are exercised).
   - The first run had 31 failures: NaNs from `min` / `max`, and stack switching (tests that run only on Linux x86_64).
+- After the alignment fix, threads-basic (EPYC-Rome, EPYC-Milan, Cascade Lake) and rayon and stress (EPYC-Milan, Cascade Lake) pass under qemu-user with those CPU models (before it, they failed in `dlmalloc`). Each CPU gets its own cache entry.
 - CI has a new `llvm` job (Linux x86_64 and arm64) that runs `check.sh` and the wast suite (without reduced reservations) on real CPUs.
 - x86_64 speed was not measured, since it ran under emulation.
 

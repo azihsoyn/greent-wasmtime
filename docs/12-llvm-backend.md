@@ -170,6 +170,12 @@ aarch64 と違う所は `crates/greent-llvm/src/arch.rs` にまとめた。コ�
 - macOS の x86_64 は FXSAVE の分だけを退避する作りのままなので、LLVM に AVX を使わせない（`-avx`）。
 - aarch64 も、退避するのは 128 ビットの NEON レジスタだけ。SVE のある CPU（Graviton3、Neoverse N2 など）で LLVM が SVE を使わないように、`-sve,-sve2,-sme` を付けた。
 
+### 定数の整列とキャッシュの鍵（CI で見つけて直した）
+
+- 整列: LLVM は ymm の定数を 32 バイトに揃えた `.rodata.cst32` に置き、`vmovaps` で読む（揃っていないと例外になる）。コードとデータの塊を 16 バイト境界としてしか Wasmtime に渡していなかったので、塊がたまたま 32 バイト境界に乗らないと、定数を読んだ所で落ちた（ゲストの `dlmalloc` で `out of bounds memory access`）。塊の整列を、置いたセクションの整列の最大にした。
+  - Rosetta は揃っていない `vmovaps` でも例外にしないので、手元では通っていた。CI の x86_64 で、ほぼ全部のゲストが落ちて分かった。
+- キャッシュの鍵: LLVM はホストの CPU 名と機能に合わせてコードを作るが、Wasmtime のキャッシュの鍵には Cranelift の設定しか入っていなかった。greent-llvm のソースを変えても鍵は変わらなかった。`ExternalFunctionCompiler::cache_key` を足し、LLVM の版、CPU 名と機能、greent-llvm のソースのハッシュ（`build.rs`）を鍵に入れた。
+
 ### x86_64 で確かめたこと
 
 Docker の linux/amd64（Apple Silicon の上の Rosetta でエミュレーションする）で、LLVM 23 を入れたイメージ（`scripts/docker/llvm-amd64.Dockerfile`）を作って確かめた。
@@ -179,6 +185,7 @@ Docker の linux/amd64（Apple Silicon の上の Rosetta でエミュレーシ�
 - wast（LLVM）: ピン留めしたレジスタを使う構成で 1,736 件、使わない構成で 1,738 件、全部通った。
   - Rosetta は巨大な仮想メモリを予約できないので、`WASMTIME_TEST_NO_HOG_MEMORY=1` を付けた。プールのアロケータのテストとメモリを大量に使うテストを除き、線形メモリの予約を小さくする（明示的な境界の検査を通る）。
   - 最初に回したときは 31 件落ちた。`min` / `max` の NaN と、stack switching（Linux の x86_64 だけで動くテスト）だった。
+- 整列を直した後、qemu-user で CPU を変えて、threads-basic（EPYC-Rome、EPYC-Milan、Cascade Lake）と rayon、stress（EPYC-Milan、Cascade Lake）が通った。キャッシュは CPU ごとに別の項目になった（直す前は、どれも `dlmalloc` で落ちた）。
 - CI に `llvm` のジョブを足した（Linux の x86_64 と arm64）。本物の CPU で、`check.sh` と wast（予約を減らさない）を回す。
 - エミュレーションの上なので、x86_64 の速さは測っていない。
 

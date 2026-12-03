@@ -58,4 +58,15 @@ impl ExternalFunctionCompiler for LlvmCompiler {
             }
         }
     }
+
+    fn cache_key(&self) -> String {
+        let (mut major, mut minor, mut patch) = (0, 0, 0);
+        unsafe { llvm_sys::core::LLVMGetVersion(&mut major, &mut minor, &mut patch) };
+        let (cpu, features) = translate::target_cpu();
+        format!(
+            "greent-llvm {} LLVM {major}.{minor}.{patch} {} {cpu} {features}",
+            env!("GREENT_LLVM_SOURCE_HASH"),
+            arch::TRIPLE,
+        )
+    }
 }

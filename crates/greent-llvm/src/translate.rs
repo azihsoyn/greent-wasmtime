@@ -9,7 +9,7 @@ use llvm_sys::{
     LLVMAtomicOrdering, LLVMAtomicRMWBinOp, LLVMInlineAsmDialect, LLVMIntPredicate,
     LLVMRealPredicate,
 };
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, CString, c_char};
 use std::ptr;
 use crate::arch;
 use wasmtime_environ::wasmparser::{self, BlockType, MemArg, Operator, ValType};
@@ -33,7 +33,7 @@ fn c(s: &str) -> CString {
     CString::new(s).unwrap()
 }
 
-const NO_NAME: *const i8 = c"".as_ptr();
+const NO_NAME: *const c_char = c"".as_ptr();
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Ty {
@@ -1168,7 +1168,7 @@ impl<'a> T<'a> {
             LLVMBuilderRef,
             LLVMValueRef,
             LLVMValueRef,
-            *const i8,
+            *const c_char,
         ) -> LLVMValueRef,
     ) {
         unsafe {
@@ -1990,7 +1990,26 @@ unsafe fn target_machine() -> R<LLVMTargetMachineRef> {
         if LLVMGetTargetFromTriple(triple.as_ptr(), &mut target, &mut err) != 0 {
             bail!("target: {}", take_msg(err));
         }
-        let cpu = LLVMGetHostCPUName();
+        let (cpu, features) = target_cpu();
+        let (cpu, features) = (c(&cpu), c(&features));
+        let tm = LLVMCreateTargetMachine(
+            target,
+            triple.as_ptr(),
+            cpu.as_ptr(),
+            features.as_ptr(),
+            LLVMCodeGenOptLevel::LLVMCodeGenLevelAggressive,
+            LLVMRelocMode::LLVMRelocPIC,
+            arch::CODE_MODEL,
+        );
+        TARGET_MACHINE.set(Some(TargetMachine(tm)));
+        Ok(tm)
+    }
+}
+
+/// The host CPU's name and LLVM's features for it, with ours added.
+pub(crate) fn target_cpu() -> (String, String) {
+    unsafe {
+        let cpu = take_msg(LLVMGetHostCPUName());
         let host = take_msg(LLVMGetHostCPUFeatures());
         // An empty item crashes LLVM.
         let features: Vec<&str> = host
@@ -1998,26 +2017,14 @@ unsafe fn target_machine() -> R<LLVMTargetMachineRef> {
             .chain(arch::FEATURES.iter().copied())
             .filter(|f| !f.is_empty())
             .collect();
-        let features = c(&features.join(","));
-        let tm = LLVMCreateTargetMachine(
-            target,
-            triple.as_ptr(),
-            cpu,
-            features.as_ptr(),
-            LLVMCodeGenOptLevel::LLVMCodeGenLevelAggressive,
-            LLVMRelocMode::LLVMRelocPIC,
-            arch::CODE_MODEL,
-        );
-        LLVMDisposeMessage(cpu);
-        TARGET_MACHINE.set(Some(TargetMachine(tm)));
-        Ok(tm)
+        (cpu, features.join(","))
     }
 }
 
 const FUNC_PREFIX: &str = "wasm_defined_";
 const BUILTIN_PREFIX: &str = "wasm_builtin_";
 
-unsafe fn take_msg(m: *mut i8) -> String {
+unsafe fn take_msg(m: *mut c_char) -> String {
     if m.is_null() {
         return String::new();
     }
@@ -2129,6 +2136,9 @@ fn link(obj: &[u8], module_index: wasmtime_environ::StaticModuleIndex) -> R<Exte
     // Each data section referred to goes after the code; its own relocations
     // (x86_64 jump tables refer back to the code) are applied in turn.
     let mut placed: Vec<(SectionIndex, usize)> = vec![(text.index(), 0)];
+    // Data placed after the code keeps its alignment (32 for AVX constants)
+    // only if the whole blob is aligned as strictly.
+    let mut alignment = text.align().max(16);
     let mut todo = vec![(text.index(), 0)];
     let mut calls = Vec::new();
     while let Some((sec_index, sec_at)) = todo.pop() {
@@ -2168,6 +2178,7 @@ fn link(obj: &[u8], module_index: wasmtime_environ::StaticModuleIndex) -> R<Exte
                 None => {
                     let s = file.section_by_index(target_sec).map_err(|e| e.to_string())?;
                     let align = s.align().max(4) as usize;
+                    alignment = alignment.max(s.align());
                     while !code.len().is_multiple_of(align) {
                         code.push(0);
                     }
@@ -2197,7 +2208,7 @@ fn link(obj: &[u8], module_index: wasmtime_environ::StaticModuleIndex) -> R<Exte
     }
     Ok(ExternalCode {
         code,
-        alignment: 16,
+        alignment: alignment.try_into().map_err(|_| "alignment")?,
         calls,
         traps,
     })
