@@ -4,6 +4,8 @@
 ;; amount and check both after parking a few times; even threads drop the
 ;; passive segment that odd threads then copy from, which traps if the dropped
 ;; state leaked between threads. The main thread checks its own table too.
+;; Threads start in two waves, the second after the first finished, so the
+;; second runs on reused thread stores and must still start from scratch.
 ;; Layout: [0] finished-thread counter, [4] mismatch counter, [8] always 0.
 (module
   (import "env" "memory" (memory 1 1 shared))
@@ -40,6 +42,16 @@
         (then
           (drop (memory.atomic.wait32 (i32.const 0) (local.get $i) (i64.const -1)))
           (br $w))))
+    (loop $l2
+      (drop (call $spawn (local.get $i)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $l2 (i32.lt_u (local.get $i) (i32.mul (global.get $THREADS) (i32.const 2)))))
+    (loop $w2
+      (local.set $i (i32.atomic.load (i32.const 0)))
+      (if (i32.ne (local.get $i) (i32.mul (global.get $THREADS) (i32.const 2)))
+        (then
+          (drop (memory.atomic.wait32 (i32.const 0) (local.get $i) (i64.const -1)))
+          (br $w2))))
     (if (i32.or
           (i32.atomic.load (i32.const 4))
           (i32.or

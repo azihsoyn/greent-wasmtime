@@ -296,11 +296,17 @@ fn main() -> wasmtime::Result<()> {
     }
     let engine = Engine::new(&config)?;
     let module = Module::new(&engine, &wasm)?;
+    // A shared instance resets a reused thread's state (`reset_shared_module`);
+    // an instance per thread cannot, so it is reused only when nothing carries over.
+    let reuse_needs_reset = !rewritten.reusable_instances;
     if tuning.shared_instance {
         if let Err(why) = module.check_shareable_instance() {
             eprintln!("greent: not sharing the instance between threads: {why}");
             tuning.shared_instance = false;
         }
+    }
+    if reuse_needs_reset && !tuning.shared_instance {
+        tuning.reuse_instances = false;
     }
     // For reading the generated machine code (it is an ELF: llvm-objdump -d).
     if let Ok(path) = std::env::var("GREENT_SAVE_CODE") {

@@ -264,7 +264,15 @@ fn spawn_thread(shared: &'static Shared, start_arg: i32) -> i32 {
     shared.backend.spawn(async move {
         let reused = if shared.tuning.reuse_instances { shared.idle_instances.lock().pop() } else { None };
         let mut thread = match reused {
-            Some(t) => t,
+            Some(mut t) => {
+                // A shared instance's per-thread state starts over; a reused
+                // instance of its own needs nothing (see `reusable_instances`).
+                if let Err(e) = reset_thread_state(shared, &mut t) {
+                    shared.stats.threads_done.fetch_add(1, Ordering::Release);
+                    return shared.set_exit(Err(e));
+                }
+                t
+            }
             // Boxed: the instantiation future is large, and inline it would stay in
             // every parked thread's task for the thread's whole life.
             None => match Box::pin(new_thread_instance(shared)).await {
@@ -302,6 +310,17 @@ fn spawn_thread(shared: &'static Shared, start_arg: i32) -> i32 {
         }
     });
     tid
+}
+
+/// Puts a reused thread store's globals and tables back to a new thread's.
+fn reset_thread_state(shared: &'static Shared, thread: &mut ThreadInstance) -> wasmtime::Result<()> {
+    let Some(start) = shared.shared_start.get() else { return Ok(()) };
+    let module = shared.pre.get().expect("InstancePre is set before any guest runs").module();
+    thread.store.reset_shared_module(module, Some(&start.template))?;
+    thread.stack_pointer = module
+        .thread_global_slot(STACK_POINTER_EXPORT)
+        .map(|slot| GlobalPtr(thread.store.thread_global_ptr(slot).as_ptr().cast_const().cast()));
+    Ok(())
 }
 
 async fn new_thread_instance(shared: &'static Shared) -> wasmtime::Result<ThreadInstance> {
