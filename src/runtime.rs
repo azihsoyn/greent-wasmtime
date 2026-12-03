@@ -61,6 +61,9 @@ pub struct Tuning {
     /// Return the dead part of waiting threads' guest stacks to the OS
     /// (`guest_stack`); needs the M:N executor with compaction on.
     pub release_guest_stacks: bool,
+    /// Spawned threads call into the main thread's instance from their own
+    /// store instead of instantiating the module (docs/09, stage 2).
+    pub shared_instance: bool,
 }
 
 /// Upper bound on idle instances kept for reuse (each holds a fiber stack).
@@ -71,7 +74,31 @@ struct ThreadInstance {
     start: wasmtime::TypedFunc<(i32, i32), ()>,
     /// Where the instance's guest `__stack_pointer` is stored.
     stack_pointer: Option<GlobalPtr>,
+    /// With `shared_instance`, keeps the main store, whose instance `start`
+    /// belongs to, alive. Declared after `store`, so it is dropped after it.
+    _main: Option<Arc<MainStore>>,
 }
+
+/// The main thread's store once its `_start` returned, dropped when the last
+/// thread store that runs its instance is.
+struct MainStore(parking_lot::Mutex<Option<Store<Host>>>);
+
+/// The main instance's `wasi_thread_start`, callable from any thread's store
+/// once it has adopted the module.
+struct SharedStart {
+    func: *mut std::ffi::c_void,
+    /// The main instance's tables right after instantiation, for modules that
+    /// keep tables per thread.
+    template: wasmtime::ThreadTemplate,
+    /// Only weak: `Shared` lives until the process exits. Every spawn comes
+    /// from a running thread, which keeps the main store alive.
+    main: std::sync::Weak<MainStore>,
+}
+
+// SAFETY: `func` is only used while `main` can be upgraded, which keeps the
+// store that owns it alive.
+unsafe impl Send for SharedStart {}
+unsafe impl Sync for SharedStart {}
 
 /// The address of a guest global's value, kept with the instance that owns it.
 #[derive(Clone, Copy)]
@@ -115,6 +142,8 @@ pub struct Shared {
     engine: Engine,
     memory: GuestMemory,
     pre: OnceLock<InstancePre<Host>>,
+    /// With `shared_instance`: the main instance's `wasi_thread_start`.
+    shared_start: OnceLock<SharedStart>,
     parker: Parker,
     next_tid: AtomicI32,
     /// First exit status wins; any thread trapping or calling proc_exit ends the process.
@@ -235,7 +264,15 @@ fn spawn_thread(shared: &'static Shared, start_arg: i32) -> i32 {
     shared.backend.spawn(async move {
         let reused = if shared.tuning.reuse_instances { shared.idle_instances.lock().pop() } else { None };
         let mut thread = match reused {
-            Some(t) => t,
+            Some(mut t) => {
+                // A shared instance's per-thread state starts over; a reused
+                // instance of its own needs nothing (see `reusable_instances`).
+                if let Err(e) = reset_thread_state(shared, &mut t) {
+                    shared.stats.threads_done.fetch_add(1, Ordering::Release);
+                    return shared.set_exit(Err(e));
+                }
+                t
+            }
             // Boxed: the instantiation future is large, and inline it would stay in
             // every parked thread's task for the thread's whole life.
             None => match Box::pin(new_thread_instance(shared)).await {
@@ -265,7 +302,9 @@ fn spawn_thread(shared: &'static Shared, start_arg: i32) -> i32 {
         shared.set_exit(result);
         if finished && shared.tuning.reuse_instances {
             let mut idle = shared.idle_instances.lock();
-            if idle.len() < MAX_IDLE_INSTANCES {
+            // Checked under the lock that `run` clears the pool under, so no
+            // instance (and the main store it may keep) outlives the run.
+            if idle.len() < MAX_IDLE_INSTANCES && shared.exit.get().is_none() {
                 idle.push(thread);
             }
         }
@@ -273,16 +312,41 @@ fn spawn_thread(shared: &'static Shared, start_arg: i32) -> i32 {
     tid
 }
 
+/// Puts a reused thread store's globals and tables back to a new thread's.
+fn reset_thread_state(shared: &'static Shared, thread: &mut ThreadInstance) -> wasmtime::Result<()> {
+    let Some(start) = shared.shared_start.get() else { return Ok(()) };
+    let module = shared.pre.get().expect("InstancePre is set before any guest runs").module();
+    thread.store.reset_shared_module(module, Some(&start.template))?;
+    thread.stack_pointer = module
+        .thread_global_slot(STACK_POINTER_EXPORT)
+        .map(|slot| GlobalPtr(thread.store.thread_global_ptr(slot).as_ptr().cast_const().cast()));
+    Ok(())
+}
+
 async fn new_thread_instance(shared: &'static Shared) -> wasmtime::Result<ThreadInstance> {
     let mut store = new_store(shared);
     let pre = shared.pre.get().expect("InstancePre is set before any guest runs");
+    if let Some(start) = shared.shared_start.get() {
+        let main = start.main.upgrade().ok_or_else(|| wasmtime::Error::msg("the main store is gone"))?;
+        let module = pre.module();
+        store.adopt_shared_module(module, Some(&start.template))?;
+        // SAFETY: the funcref is the main instance's, whose store `main`
+        // keeps alive, and this store adopted its module.
+        let start = unsafe { wasmtime::Func::from_raw(&mut store, start.func) }
+            .expect("wasi_thread_start is not null")
+            .typed::<(i32, i32), ()>(&store)?;
+        let stack_pointer = module
+            .thread_global_slot(STACK_POINTER_EXPORT)
+            .map(|slot| GlobalPtr(store.thread_global_ptr(slot).as_ptr().cast_const().cast()));
+        return Ok(ThreadInstance { store, start, stack_pointer, _main: Some(main) });
+    }
     let instance = pre.instantiate_async(&mut store).await?;
     let start = instance.get_typed_func::<(i32, i32), ()>(&mut store, "wasi_thread_start")?;
     let stack_pointer = instance
         .get_global(&mut store, STACK_POINTER_EXPORT)
         .filter(|g| matches!(g.ty(&store).content(), wasmtime::ValType::I32))
         .map(|g| GlobalPtr(g.as_ptr(&store).cast()));
-    Ok(ThreadInstance { store, start, stack_pointer })
+    Ok(ThreadInstance { store, start, stack_pointer, _main: None })
 }
 
 /// The new thread's guest stack, trying the `struct pthread` offset that
@@ -447,6 +511,7 @@ pub async fn run(
         engine: engine.clone(),
         memory: guest_memory.clone(),
         pre: OnceLock::new(),
+        shared_start: OnceLock::new(),
         parker: Parker::new(tuning.parker_shards),
         next_tid: AtomicI32::new(1),
         exit: OnceLock::new(),
@@ -470,8 +535,22 @@ pub async fn run(
 
     let main_shared = shared;
     shared.backend.spawn(async move {
+        let main_store = Arc::new(MainStore(parking_lot::Mutex::new(None)));
         let result = async {
             let instance = pre.instantiate_async(&mut store).await?;
+            // Without `wasi_thread_start` the module cannot spawn threads.
+            if main_shared.tuning.shared_instance
+                && let Some(start) = instance.get_func(&mut store, "wasi_thread_start")
+            {
+                match instance.thread_template(&mut store) {
+                    Ok(template) => {
+                        let func = start.to_raw(&mut store);
+                        let main = Arc::downgrade(&main_store);
+                        let _ = main_shared.shared_start.set(SharedStart { func, template, main });
+                    }
+                    Err(why) => eprintln!("greent: not sharing the instance between threads: {why}"),
+                }
+            }
             let start = instance.get_typed_func::<(), ()>(&mut store, "_start")?;
             if main_shared.tuning.handoff {
                 crate::executor::set_green(Some(store.handoff_target()));
@@ -486,9 +565,14 @@ pub async fn run(
         // returning from _start exits the process even if other threads still run
         let _ = main_shared.exit.set(0);
         main_shared.exit_notify.notify_one();
+        // Threads may still run this store's instance; the last of them drops it.
+        *main_store.0.lock() = Some(store);
     });
 
     shared.exit_notify.notified().await;
     let code = *shared.exit.get().expect("exit is set before notify");
+    // The program is over: drop pooled instances, and with them the main
+    // store once no thread still runs its instance.
+    shared.idle_instances.lock().clear();
     Ok((code, shared))
 }

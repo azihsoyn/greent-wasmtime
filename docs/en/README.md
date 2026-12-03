@@ -12,3 +12,4 @@ English translations of the notes in `docs/` (the Japanese originals). They are 
 | [06 Direct fiber handoff](06-fiber-handoff.md) | Switching from one fiber to the next without going back through the scheduler |
 | [07 Comparison with other runtimes](07-runtime-comparison.md) | Native, Wasmtime 46, component-model cooperative threads, and why the epoch check looked expensive (Cranelift register allocation) |
 | [08 Memory per blocked thread](08-memory-per-thread.md) | Native, wasmtime 46 and greent with thousands of waiting threads; the breakdown, and the extra page per thread that wasi-libc's `malloc` writes |
+| [09 One Instance shared by every thread](09-shared-instance-design.md) | The design, the pinned register that holds the store context, sharing the main thread's Instance with every thread's Store, and what is left per idle thread |

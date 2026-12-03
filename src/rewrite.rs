@@ -155,11 +155,26 @@ impl Reencode for Rewriter {
     }
 }
 
-/// Returns the rewritten module and how many instructions were replaced.
-pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<(Vec<u8>, usize)> {
+/// What `rewrite` found besides the rewritten module.
+pub struct Rewritten {
+    pub wasm: Vec<u8>,
+    /// How many `memory.atomic.*` instructions became host calls.
+    pub replaced: usize,
+    /// Whether a finished thread's instance may run the next thread: true when
+    /// its only per-thread state is `__stack_pointer` / `__tls_base`, which
+    /// `wasi_thread_start` sets again. Tables written by the code, or other
+    /// mutable globals, would carry over.
+    pub reusable_instances: bool,
+}
+
+/// Rewrites the module (see the module docs).
+pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<Rewritten> {
     let mut imported_funcs = 0;
     let mut types = 0;
     let mut replaced = 0;
+    let mut writes_tables = false;
+    let mut mutable_globals = Vec::new();
+    let mut global_names = std::collections::HashMap::new();
     let mut has_imports = false;
     let mut imported_memories = 0;
     let mut defined_memories = Vec::new();
@@ -190,8 +205,14 @@ pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<(Vec<u8>, usize)> {
                 }
             }
             Payload::GlobalSection(r) => {
-                if let Some(g) = r.into_iter().next() {
-                    first_defined_global = Some(g?.ty);
+                for (i, g) in r.into_iter().enumerate() {
+                    let ty = g?.ty;
+                    if i == 0 {
+                        first_defined_global = Some(ty);
+                    }
+                    if ty.mutable {
+                        mutable_globals.push(imported_globals + i as u32);
+                    }
                 }
             }
             Payload::CustomSection(c) => {
@@ -202,6 +223,7 @@ pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<(Vec<u8>, usize)> {
                                 if n.name == "__stack_pointer" {
                                     named_stack_pointer = Some(n.index);
                                 }
+                                global_names.insert(n.index, n.name.to_string());
                             }
                         }
                     }
@@ -210,13 +232,17 @@ pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<(Vec<u8>, usize)> {
             Payload::CodeSectionEntry(body) => {
                 let mut ops = body.get_operators_reader()?;
                 while !ops.eof() {
-                    if matches!(
-                        ops.read()?,
+                    match ops.read()? {
                         Operator::MemoryAtomicWait32 { .. }
-                            | Operator::MemoryAtomicWait64 { .. }
-                            | Operator::MemoryAtomicNotify { .. }
-                    ) {
-                        replaced += 1;
+                        | Operator::MemoryAtomicWait64 { .. }
+                        | Operator::MemoryAtomicNotify { .. } => replaced += 1,
+                        Operator::TableSet { .. }
+                        | Operator::TableGrow { .. }
+                        | Operator::TableFill { .. }
+                        | Operator::TableCopy { .. }
+                        | Operator::TableInit { .. }
+                        | Operator::ElemDrop { .. } => writes_tables = true,
+                        _ => {}
                     }
                 }
             }
@@ -255,5 +281,15 @@ pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<(Vec<u8>, usize)> {
     Rewriter { imported_funcs, types, convert_memory, stack_pointer }
         .parse_core_module(&mut module, Parser::new(0), wasm)
         .map_err(|e| wasmtime::Error::msg(format!("rewrite failed: {e:?}")))?;
-    Ok((module.finish(), replaced))
+    // Without a name section, trust the usual two (wasm-ld's stack pointer and
+    // TLS base).
+    let only_reset_globals = if global_names.is_empty() {
+        mutable_globals.len() <= 2
+    } else {
+        mutable_globals.iter().all(|g| {
+            matches!(global_names.get(g).map(String::as_str), Some("__stack_pointer" | "__tls_base"))
+        })
+    };
+    let reusable_instances = !writes_tables && only_reset_globals;
+    Ok(Rewritten { wasm: module.finish(), replaced, reusable_instances })
 }

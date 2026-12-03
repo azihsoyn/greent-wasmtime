@@ -30,7 +30,7 @@ jobs:
             wasi_sdk: arm64-macos
             wasi_sdk_sha256: 9c59398106b417f8f14913380fdf0097a8cc0ff4af9eb3ce0065a859e88d49e9
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -92,3 +92,52 @@ jobs:
       # The scheduler path that fiber handoff skips, on every platform.
       - name: Correctness battery without fiber handoff
         run: GREENT_HANDOFF=false scripts/check.sh 1
+
+      # Every thread running the main thread's instance (docs/09).
+      - name: Correctness battery with a shared instance
+        run: GREENT_SHARED_INSTANCE=true scripts/check.sh 1
+
+      # Host-side races, with and without a shared instance. TSan needs Linux
+      # x86_64 here (docs/09). Not yet blocking: TSan builds still crash in
+      # every mode, which this step is collecting evidence on.
+      - name: ThreadSanitizer
+        if: matrix.os == 'ubuntu-24.04'
+        continue-on-error: true
+        run: |
+          rustup toolchain install nightly --profile minimal --component rust-src
+          RUSTFLAGS="-Zsanitizer=thread --cfg greent_tsan" cargo +nightly build -Zbuild-std \
+            --target x86_64-unknown-linux-gnu --release --target-dir target-tsan
+          scripts/tsan.sh
+
+  # Wasmtime's own wast suite on the patched Wasmtime, with the store context in
+  # the pinned register (docs/09).
+  wast:
+    name: wasmtime wast (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown --target wasm32-wasip1 --target wasm32-wasip1-threads
+          rustup default "$RUST_TOOLCHAIN"
+
+      # Outside vendor/: restoring a cache there would make the vendor script
+      # think Wasmtime is already fetched.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            target-wast
+          key: wast-${{ matrix.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('patches/**', 'scripts/vendor-wasmtime.sh') }}
+
+      - name: Vendor patched wasmtime
+        run: scripts/vendor-wasmtime.sh
+
+      - name: wast suite with the pinned store context
+        run: CARGO_TARGET_DIR="$PWD/target-wast" scripts/wasmtime-wast.sh

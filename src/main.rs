@@ -260,7 +260,7 @@ fn raise_fd_limit() {
 fn main() -> wasmtime::Result<()> {
     let Some(args) = parse_args()? else { return Ok(()) };
     raise_fd_limit();
-    let tuning = runtime::Tuning {
+    let mut tuning = runtime::Tuning {
         reset_deadline_on_resume: env_flag("GREENT_RESET_DEADLINE", true)?,
         parker_shards: env_flag("GREENT_PARKER_SHARDS", DEFAULT_PARKER_SHARDS)?,
         trace_addrs: env_flag("GREENT_TRACE_ADDRS", false)?,
@@ -268,15 +268,23 @@ fn main() -> wasmtime::Result<()> {
         handoff: handoff_flag()?,
         // Takes effect only with the M:N executor and compaction (set below).
         release_guest_stacks: env_flag("GREENT_GUEST_STACK_RELEASE", true)?,
+        shared_instance: env_flag("GREENT_SHARED_INSTANCE", false)?,
     };
     let source = std::fs::read(&args.path).map_err(|e| wasmtime::Error::msg(format!("cannot read {}: {e}", args.path)))?;
-    let (wasm, replaced) = rewrite::rewrite(&wat::parse_bytes(&source)?)?;
+    let rewritten = rewrite::rewrite(&wat::parse_bytes(&source)?)?;
+    let (wasm, replaced) = (rewritten.wasm, rewritten.replaced);
 
     let mut config = Config::new();
     config
         .wasm_threads(true)
         .shared_memory(true)
         .epoch_interruption(env_flag("GREENT_EPOCH", true)?);
+    // Stage 1 of docs/09: generated code reads the store context, and the
+    // mutable globals kept in it, through the pinned register (x21 / r15).
+    // Sharing the instance needs the store context in the pinned register.
+    if tuning.shared_instance || env_flag("GREENT_PINNED_REG", false)? {
+        config.pinned_store_context(true);
+    }
     // Compiled code is cached on disk the way the Wasmtime CLI does (same
     // default location), so a second run skips compilation.
     if env_flag("GREENT_CACHE", true)? {
@@ -288,6 +296,18 @@ fn main() -> wasmtime::Result<()> {
     }
     let engine = Engine::new(&config)?;
     let module = Module::new(&engine, &wasm)?;
+    // A shared instance resets a reused thread's state (`reset_shared_module`);
+    // an instance per thread cannot, so it is reused only when nothing carries over.
+    let reuse_needs_reset = !rewritten.reusable_instances;
+    if tuning.shared_instance {
+        if let Err(why) = module.check_shareable_instance() {
+            eprintln!("greent: not sharing the instance between threads: {why}");
+            tuning.shared_instance = false;
+        }
+    }
+    if reuse_needs_reset && !tuning.shared_instance {
+        tuning.reuse_instances = false;
+    }
     // For reading the generated machine code (it is an ELF: llvm-objdump -d).
     if let Ok(path) = std::env::var("GREENT_SAVE_CODE") {
         std::fs::write(path, module.serialize()?)?;
