@@ -55,9 +55,9 @@ def main():
             # The same without direct fiber handoff, to see what handoff is worth.
             (f"greent {a.workers} workers, no handoff",
              ["env", "GREENT_HANDOFF=false", GREENT, "--workers", str(a.workers), wasip1, *wl]),
-            # The same with one instance shared by every thread (docs/09).
-            (f"greent {a.workers} workers, shared instance",
-             ["env", "GREENT_SHARED_INSTANCE=true", GREENT, "--workers", str(a.workers), wasip1, *wl]),
+            # The same with an instance per thread instead of the shared one (docs/09).
+            (f"greent {a.workers} workers, instance per thread",
+             ["env", "GREENT_SHARED_INSTANCE=false", GREENT, "--workers", str(a.workers), wasip1, *wl]),
             ("wasmtime coop", [a.wasmtime_main, "run", *COOP_FLAGS, os.path.join(OUT, "bench-coop.wasm"), *wl]),
         ]
         res, err = {c: [] for c, _ in cfgs}, {}

@@ -143,7 +143,7 @@ Every stage passes all tests and is measured for speed and memory.
 
 ## Results (2026-12-03)
 
-Stages 1 and 2 are implemented, behind `GREENT_PINNED_REG=true` (stage 1 only) and `GREENT_SHARED_INSTANCE=true` (stages 1 and 2). Both are off by default.
+Stages 1 and 2 are implemented, behind `GREENT_PINNED_REG=true` (stage 1 only) and `GREENT_SHARED_INSTANCE=true` (stages 1 and 2). After #22 the shared instance became the default on aarch64 and x86_64 (`GREENT_SHARED_INSTANCE=false` gives each thread an instance).
 
 - Tests: `scripts/check.sh` (163 runs) and `cargo test` pass in all three settings: default, stage 1 only, stages 1 and 2. The CI bench runs on Linux x86_64, Linux aarch64 and macOS.
 - Memory (Linux in Docker, 64 KB guest stacks, per idle thread, measured as in 08):

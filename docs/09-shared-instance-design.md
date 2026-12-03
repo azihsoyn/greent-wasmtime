@@ -143,7 +143,7 @@ wasmtime のソースを、コード生成、実行時、ホスト関数とフ�
 
 ## 結果（2026-12-03）
 
-段階 1 と 2 を実装した。設定は `GREENT_PINNED_REG=true`（段階 1 だけ）と `GREENT_SHARED_INSTANCE=true`（段階 1 と 2）で、どちらも既定では切ってある。
+段階 1 と 2 を実装した。設定は `GREENT_PINNED_REG=true`（段階 1 だけ）と `GREENT_SHARED_INSTANCE=true`（段階 1 と 2）。共有 Instance は、#22 のあとで aarch64 と x86_64 の既定にした（`GREENT_SHARED_INSTANCE=false` でスレッドごとに Instance）。
 
 - テスト: `scripts/check.sh`（163 本）と `cargo test` が、既定、段階 1 だけ、段階 1 と 2 の 3 つの設定で通る。CI の bench（Linux x86_64、Linux aarch64、macOS）も 3 環境で通る。
 - メインの Store は、それを使うスレッドの Store が全部無くなった時に解放する（参照カウント）。実行の終わりには、使い回し用に取っておいたスレッドの Store も捨てる。

@@ -145,6 +145,10 @@ fn parse_args() -> wasmtime::Result<Option<Args>> {
 /// Direct fiber-to-fiber switching is implemented for aarch64 and x86_64 unix
 /// (see patches/wasmtime-fiber-main-handoff.patch).
 const HANDOFF_SUPPORTED: bool = cfg!(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")));
+/// Spawned threads run the main thread's instance (docs/09). It needs the
+/// store context in the pinned register, which patched Wasmtime implements on
+/// aarch64 and x86_64.
+const SHARED_INSTANCE_SUPPORTED: bool = cfg!(any(target_arch = "aarch64", target_arch = "x86_64"));
 
 fn handoff_flag() -> wasmtime::Result<bool> {
     let on = env_flag("GREENT_HANDOFF", HANDOFF_SUPPORTED)?;
@@ -268,7 +272,7 @@ fn main() -> wasmtime::Result<()> {
         handoff: handoff_flag()?,
         // Takes effect only with the M:N executor and compaction (set below).
         release_guest_stacks: env_flag("GREENT_GUEST_STACK_RELEASE", true)?,
-        shared_instance: env_flag("GREENT_SHARED_INSTANCE", false)?,
+        shared_instance: env_flag("GREENT_SHARED_INSTANCE", SHARED_INSTANCE_SUPPORTED)?,
     };
     let source = std::fs::read(&args.path).map_err(|e| wasmtime::Error::msg(format!("cannot read {}: {e}", args.path)))?;
     let rewritten = rewrite::rewrite(&wat::parse_bytes(&source)?)?;
