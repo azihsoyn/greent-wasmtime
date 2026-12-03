@@ -93,9 +93,9 @@ jobs:
       - name: Correctness battery without fiber handoff
         run: GREENT_HANDOFF=false scripts/check.sh 1
 
-      # Every thread running the main thread's instance (docs/09).
-      - name: Correctness battery with a shared instance
-        run: GREENT_SHARED_INSTANCE=true scripts/check.sh 1
+      # Each thread with an instance of its own instead of the shared one (docs/09).
+      - name: Correctness battery with an instance per thread
+        run: GREENT_SHARED_INSTANCE=false scripts/check.sh 1
 
       # Host-side races, with and without a shared instance. TSan needs Linux
       # x86_64 here (docs/09). Not yet blocking: TSan builds still crash in
