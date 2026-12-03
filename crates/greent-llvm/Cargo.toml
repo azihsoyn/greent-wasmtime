@@ -1,0 +1,13 @@
+[package]
+name = "greent-llvm"
+version = "0.1.0"
+edition = "2024"
+description = "Compiles wasm function bodies with LLVM for Wasmtime (research)"
+license = "Apache-2.0 WITH LLVM-exception"
+publish = false
+
+[dependencies]
+# Needs LLVM 23 (LLVM_SYS_231_PREFIX, for example /opt/homebrew/opt/llvm).
+llvm-sys = "231"
+object = { version = "0.40.0", default-features = false, features = ["read_core", "elf", "std"] }
+wasmtime-environ = { path = "../../vendor/wasmtime-src/crates/environ", features = ["compile", "threads"] }

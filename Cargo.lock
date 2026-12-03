@@ -606,6 +606,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "greent-llvm"
+version = "0.1.0"
+dependencies = [
+ "llvm-sys",
+ "object",
+ "wasmtime-environ",
+]
+
+[[package]]
 name = "greent-wasi"
 version = "0.1.0"
 dependencies = [
@@ -628,6 +637,7 @@ dependencies = [
  "anyhow",
  "crossbeam-deque",
  "futures-task",
+ "greent-llvm",
  "greent-wasi",
  "libc",
  "parking_lot 0.13.0",
@@ -747,6 +757,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "lazy_static"
+version = "1.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
+
+[[package]]
 name = "leb128fmt"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -778,6 +794,20 @@ name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
+
+[[package]]
+name = "llvm-sys"
+version = "231.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "051fee12a4388020fba8c64970b0939eb3a2e7fce87aa161f6c6ec4c8f204105"
+dependencies = [
+ "anyhow",
+ "cc",
+ "lazy_static",
+ "libc",
+ "regex-lite",
+ "semver",
+]
 
 [[package]]
 name = "lock_api"
@@ -1118,6 +1148,12 @@ dependencies = [
  "serde",
  "smallvec",
 ]
+
+[[package]]
+name = "regex-lite"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cab834c73d247e67f4fae452806d17d3c7501756d98c8808d7c9c7aa7d18f973"
 
 [[package]]
 name = "rustc-demangle"

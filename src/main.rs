@@ -299,6 +299,13 @@ fn main() -> wasmtime::Result<()> {
         }
         config.async_preemption(true);
     }
+    // Defined functions compiled by LLVM where possible (docs/12).
+    #[cfg(feature = "llvm")]
+    if env_flag("GREENT_LLVM", false)? {
+        config.external_function_compiler(Arc::new(greent_llvm::LlvmCompiler {
+            verbose: env_flag("GREENT_LLVM_VERBOSE", false)?,
+        }));
+    }
     // Compiled code is cached on disk the way the Wasmtime CLI does (same
     // default location), so a second run skips compilation.
     if env_flag("GREENT_CACHE", true)? {

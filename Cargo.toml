@@ -9,7 +9,7 @@ repository = "https://github.com/azihsoyn/greent-wasmtime"
 publish = false
 
 [workspace]
-members = ["crates/greent-wasi"]
+members = ["crates/greent-wasi", "crates/greent-llvm"]
 exclude = ["guests", "vendor"]
 
 [[bin]]
@@ -18,6 +18,8 @@ path = "src/main.rs"
 
 [dependencies]
 greent-wasi = { path = "crates/greent-wasi" }
+# Compiles wasm with LLVM (`--features llvm`, GREENT_LLVM=true); needs LLVM 23.
+greent-llvm = { path = "crates/greent-llvm", optional = true }
 anyhow = "1.0.105"
 crossbeam-deque = "0.8.8"
 futures-task = "0.3.34"
@@ -46,6 +48,9 @@ wasmtime = { path = "vendor/wasmtime-src/crates/wasmtime", default-features = fa
     "addr2line",
     "demangle",
 ] }
+
+[features]
+llvm = ["dep:greent-llvm"]
 
 [lints.rust]
 # .cargo/config.toml sets --cfg tokio_unstable for tokio's scheduler metrics.
