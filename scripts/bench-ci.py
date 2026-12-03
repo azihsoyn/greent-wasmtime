@@ -30,7 +30,7 @@ def build():
     z = f"{ROOT}/guests/zstd/src"
     if not os.path.exists(f"{B}/zstd-native"):
         sh(f"cd {z} && cc -O2 -pthread -DZSTD_MULTITHREAD -DZSTD_NOBENCH -DZSTD_NODICT -DZSTD_NOTRACE "
-           f"-DBACKTRACE_ENABLE=0 -Ilib -Ilib/common lib/common/*.c lib/compress/*.c lib/decompress/*.c "
+           f"-DBACKTRACE_ENABLE=0 -Ilib -Ilib/common lib/common/*.c lib/compress/*.c lib/decompress/*.c $(ls lib/decompress/*.S 2>/dev/null) "
            f"programs/zstdcli.c programs/fileio.c programs/fileio_asyncio.c programs/util.c programs/timefn.c "
            f"-o {B}/zstd-native")
     if not os.path.exists(f"{B}/zstd-in"):
@@ -115,7 +115,8 @@ def run(cmd, env, perf):
 def main():
     build()
     perf = perf_works()
-    print("perf counters:", perf, "| cpu:", open("/proc/cpuinfo").read().split("model name")[1].split("\n")[0].strip(": "))
+    cpu = subprocess.run("lscpu | grep -E '^(Model name|Vendor ID)'", shell=True, capture_output=True, text=True).stdout
+    print(f"perf counters: {perf}\n{cpu}", flush=True)
     vs = list(variants())
     for _, _, cmd, env in vs:  # fills the compile cache
         if cmd[0] == G:

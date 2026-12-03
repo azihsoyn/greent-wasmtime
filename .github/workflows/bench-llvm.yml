@@ -78,6 +78,8 @@ jobs:
           echo "WASI_SDK=$PWD/${WASI_SDK_TARBALL%.tar.gz}" >> "$GITHUB_ENV"
 
       - name: Benchmark
+        shell: bash
         run: |
+          set -o pipefail
           echo "### ${{ matrix.os }}" >> "$GITHUB_STEP_SUMMARY"
           scripts/bench-ci.py 7 | tee -a "$GITHUB_STEP_SUMMARY"
