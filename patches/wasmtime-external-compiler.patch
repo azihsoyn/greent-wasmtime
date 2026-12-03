@@ -1,0 +1,445 @@
+diff --git a/cranelift/codegen/src/machinst/buffer.rs b/cranelift/codegen/src/machinst/buffer.rs
+--- a/cranelift/codegen/src/machinst/buffer.rs
++++ b/cranelift/codegen/src/machinst/buffer.rs
+@@ -465,6 +465,34 @@
+ }
+ 
+ impl MachBufferFinalized {
++    /// greent patch: a finalized buffer holding machine code produced outside
++    /// Cranelift, with its external relocations and trap sites.
++    pub fn from_external(
++        data: &[u8],
++        relocs: Vec<MachReloc>,
++        traps: Vec<MachTrap>,
++        min_alignment: u32,
++    ) -> Self {
++        MachBufferFinalized {
++            inner: Box::new(MachBufferInner {
++                data: data.into(),
++                traps: traps.into_iter().collect(),
++                relocs: relocs.into_iter().collect(),
++                exception_handlers: SmallVec::new(),
++                call_sites: SmallVec::new(),
++                patchable_call_sites: SmallVec::new(),
++                debug_tags: Vec::new(),
++                debug_tag_pool: Vec::new(),
++                user_stack_maps: SmallVec::new(),
++                unwind_info: SmallVec::new(),
++                frame_layout: None,
++                srclocs: SmallVec::new(),
++                min_alignment,
++            }),
++            nop_units: Vec::new(),
++        }
++    }
++
+     /// Get a finalized machine buffer by applying the function's base source location.
+     pub fn apply_base_srcloc(&mut self, base_srcloc: SourceLoc) {
+         for loc in &mut self.inner.srclocs {
+diff --git a/cranelift/codegen/src/isa/aarch64/abi.rs b/cranelift/codegen/src/isa/aarch64/abi.rs
+--- a/cranelift/codegen/src/isa/aarch64/abi.rs
++++ b/cranelift/codegen/src/isa/aarch64/abi.rs
+@@ -1261,6 +1261,9 @@
+             // register restores" for this ABI (so as to work with
+             // Wasmtime).
+             (isa::CallConv::PreserveAll, true) => ALL_CLOBBERS,
++            // greent patch: Wasmtime's unwinder restores no registers, and
++            // wasm functions use System V with an external compiler.
++            (isa::CallConv::SystemV, true) => ALL_CLOBBERS,
+             (isa::CallConv::SystemV, _) => DEFAULT_AAPCS_CLOBBERS,
+             // On Mach-O, the compact unwind info properly describes how are callee-save
+             // registers restored during unwinding.
+diff --git a/cranelift/codegen/src/isa/x64/abi.rs b/cranelift/codegen/src/isa/x64/abi.rs
+--- a/cranelift/codegen/src/isa/x64/abi.rs
++++ b/cranelift/codegen/src/isa/x64/abi.rs
+@@ -954,6 +954,9 @@
+             // Wasmtime).
+             (isa::CallConv::PreserveAll, true) => ALL_CLOBBERS,
+             (isa::CallConv::Winch, _) => ALL_CLOBBERS,
++            // greent patch: Wasmtime's unwinder restores no registers, and
++            // wasm functions use System V with an external compiler.
++            (isa::CallConv::SystemV, true) => ALL_CLOBBERS,
+             (isa::CallConv::SystemV, _) => SYSV_CLOBBERS,
+             (isa::CallConv::WindowsFastcall, false) => WINDOWS_CLOBBERS,
+             (isa::CallConv::PreserveAll, _) => NO_CLOBBERS,
+diff --git a/crates/environ/src/compile/mod.rs b/crates/environ/src/compile/mod.rs
+--- a/crates/environ/src/compile/mod.rs
++++ b/crates/environ/src/compile/mod.rs
+@@ -30,6 +30,38 @@
+ pub use self::module_types::*;
+ pub use self::stack_maps::*;
+ pub use self::trap_encoding::*;
++
++/// greent patch: compiles the bodies of defined wasm functions outside
++/// Cranelift (to compare code generators). Functions it declines are compiled
++/// by Cranelift; both use the platform's C calling convention
++/// (`Tunables::external_wasm_abi`), with the callee's and the caller's
++/// `VMContext` as the first two arguments.
++pub trait ExternalFunctionCompiler: Send + Sync + fmt::Debug {
++    /// Compiles function `index` of `translation`, or returns `None` to leave
++    /// it to Cranelift.
++    fn compile(
++        &self,
++        translation: &ModuleTranslation<'_>,
++        types: &ModuleTypesBuilder,
++        tunables: &Tunables,
++        index: DefinedFuncIndex,
++        body: wasmparser::FunctionBody<'_>,
++    ) -> Option<ExternalCode>;
++}
++
++/// greent patch: machine code from an [`ExternalFunctionCompiler`].
++#[derive(Debug, Default)]
++pub struct ExternalCode {
++    /// The function's code, then any read-only data it uses.
++    pub code: Vec<u8>,
++    /// How the code must be aligned, in bytes.
++    pub alignment: u32,
++    /// The offsets of direct calls (aarch64 `bl`, x86_64 `call rel32`) and
++    /// what they call.
++    pub calls: Vec<(u32, FuncKey)>,
++    /// The instructions that may trap, and the trap each raises.
++    pub traps: Vec<(u32, crate::Trap)>,
++}
+ 
+ /// An error while compiling WebAssembly to machine code.
+ #[derive(Debug)]
+@@ -155,6 +187,12 @@
+ 
+     /// Enables or disables wmemcheck during runtime according to the wmemcheck CLI flag.
+     fn wmemcheck(&mut self, _enable: bool) {}
++
++    /// greent patch: compiles defined wasm functions with `compiler` where it
++    /// can.
++    fn external_function_compiler(&mut self, _compiler: Arc<dyn ExternalFunctionCompiler>) -> Result<()> {
++        crate::error::bail!("this compiler cannot use an external function compiler")
++    }
+ }
+ 
+ /// Description of compiler settings returned by [`CompilerBuilder::settings`].
+diff --git a/crates/environ/src/tunables.rs b/crates/environ/src/tunables.rs
+--- a/crates/environ/src/tunables.rs
++++ b/crates/environ/src/tunables.rs
+@@ -94,6 +94,11 @@
+         /// stops wasm anywhere (`preempt_running_wasm`), so compiled code has
+         /// no epoch checks.
+         pub async_preemption: bool,
++
++        /// greent patch: wasm functions use the platform's C calling
++        /// convention (System V / AAPCS) so that code from an
++        /// `ExternalFunctionCompiler` and Cranelift's can call each other.
++        pub external_wasm_abi: bool,
+ 
+         /// Whether or not to retain DWARF sections in compiled modules.
+         pub parse_wasm_debuginfo: bool,
+@@ -318,6 +323,7 @@
+             debug_symbols: true,
+             pinned_store_context: false,
+             async_preemption: false,
++            external_wasm_abi: false,
+         }
+     }
+ 
+diff --git a/crates/cranelift/src/lib.rs b/crates/cranelift/src/lib.rs
+--- a/crates/cranelift/src/lib.rs
++++ b/crates/cranelift/src/lib.rs
+@@ -237,11 +237,28 @@
+             "The Winch calling convention is only implemented for x86_64 and aarch64"
+         );
+         CallConv::Winch
++    } else if tunables.external_wasm_abi {
++        // greent patch: the platform's C convention, which other compilers
++        // can generate too.
++        CallConv::SystemV
+     } else {
+         CallConv::Tail
+     }
+ }
+ 
++/// greent patch: the Cranelift trap code that `clif_trap_to_env_trap` maps
++/// back to `trap`.
++fn env_trap_to_clif(trap: Trap) -> ir::TrapCode {
++    match trap {
++        Trap::StackOverflow => ir::TrapCode::STACK_OVERFLOW,
++        Trap::MemoryOutOfBounds => ir::TrapCode::HEAP_OUT_OF_BOUNDS,
++        Trap::IntegerOverflow => ir::TrapCode::INTEGER_OVERFLOW,
++        Trap::IntegerDivisionByZero => ir::TrapCode::INTEGER_DIVISION_BY_ZERO,
++        Trap::BadConversionToInteger => ir::TrapCode::BAD_CONVERSION_TO_INTEGER,
++        other => ir::TrapCode::unwrap_user(other as u8 + TRAP_OFFSET),
++    }
++}
++
+ /// Get the internal Wasm calling convention signature for the given type.
+ fn wasm_call_signature(
+     isa: &dyn TargetIsa,
+diff --git a/crates/cranelift/src/builder.rs b/crates/cranelift/src/builder.rs
+--- a/crates/cranelift/src/builder.rs
++++ b/crates/cranelift/src/builder.rs
+@@ -23,6 +23,7 @@
+     cache_store: Option<Arc<dyn CacheStore>>,
+     clif_dir: Option<path::PathBuf>,
+     wmemcheck: bool,
++    external: Option<Arc<dyn wasmtime_environ::ExternalFunctionCompiler>>,
+ }
+ 
+ #[derive(Clone, Default)]
+@@ -47,6 +48,7 @@
+         clif_dir: None,
+         wmemcheck: false,
+         emit_debug_checks: false,
++        external: None,
+     };
+ 
+     builder.set("enable_verifier", "false").unwrap();
+@@ -144,6 +146,7 @@
+             self.linkopts.clone(),
+             self.clif_dir.clone(),
+             self.wmemcheck,
++            self.external.clone(),
+         )))
+     }
+ 
+@@ -162,6 +165,14 @@
+     fn wmemcheck(&mut self, enable: bool) {
+         self.wmemcheck = enable;
+     }
++
++    fn external_function_compiler(
++        &mut self,
++        compiler: Arc<dyn wasmtime_environ::ExternalFunctionCompiler>,
++    ) -> Result<()> {
++        self.external = Some(compiler);
++        Ok(())
++    }
+ }
+ 
+ impl fmt::Debug for Builder {
+diff --git a/crates/cranelift/src/compiler.rs b/crates/cranelift/src/compiler.rs
+--- a/crates/cranelift/src/compiler.rs
++++ b/crates/cranelift/src/compiler.rs
+@@ -90,6 +90,8 @@
+     cache_store: Option<Arc<dyn CacheStore>>,
+     clif_dir: Option<path::PathBuf>,
+     pub(crate) wmemcheck: bool,
++    /// greent patch: compiles defined wasm functions where it can.
++    external: Option<Arc<dyn wasmtime_environ::ExternalFunctionCompiler>>,
+ }
+ 
+ impl Drop for Compiler {
+@@ -136,6 +138,7 @@
+         linkopts: LinkOptions,
+         clif_dir: Option<path::PathBuf>,
+         wmemcheck: bool,
++        external: Option<Arc<dyn wasmtime_environ::ExternalFunctionCompiler>>,
+     ) -> Compiler {
+         let _ = wmemcheck;
+         Compiler {
+@@ -147,6 +150,7 @@
+             cache_store,
+             clif_dir,
+             wmemcheck,
++            external,
+         }
+     }
+ 
+@@ -550,6 +554,26 @@
+             .unwrap_module_type_index();
+         let wasm_func_ty = types[sig].unwrap_func();
+ 
++        if let Some(external) = &self.external
++            && let Some(code) = external.compile(
++                translation,
++                types,
++                &self.tunables,
++                def_func_index,
++                input.body.clone(),
++            )
++        {
++            // greent patch: validate the body, as Cranelift's translation would.
++            let mut validator = input.validator.into_validator(Default::default());
++            validator
++                .validate(&input.body)
++                .map_err(|e| CompileError::Wasm(e.into()))?;
++            return Ok(CompiledFunctionBody {
++                code: box_dyn_any_compiled_function(self.external_function(code)),
++                needs_gc_heap: false,
++            });
++        }
++
+         let mut compiler = self.function_compiler();
+ 
+         let context = &mut compiler.cx.codegen_context;
+@@ -1064,7 +1088,10 @@
+ 
+ impl InliningCompiler for Compiler {
+     fn calls(&self, func_body: &CompiledFunctionBody, calls: &mut IndexSet<FuncKey>) -> Result<()> {
+-        debug_assert!(!func_body.code.is::<CompiledFunction>());
++        // greent patch: code from the external compiler is final.
++        if func_body.code.is::<CompiledFunction>() {
++            return Ok(());
++        }
+         debug_assert!(func_body.code.is::<Option<Box<CompilerContext>>>());
+         let cx = func_body
+             .code
+@@ -1088,7 +1115,9 @@
+     }
+ 
+     fn size(&self, func_body: &CompiledFunctionBody) -> u32 {
+-        debug_assert!(!func_body.code.is::<CompiledFunction>());
++        if func_body.code.is::<CompiledFunction>() {
++            return u32::MAX;
++        }
+         debug_assert!(func_body.code.is::<Option<Box<CompilerContext>>>());
+         let cx = func_body
+             .code
+@@ -1106,7 +1135,9 @@
+         func_body: &mut CompiledFunctionBody,
+         get_callee: &'a mut dyn FnMut(FuncKey, CallSite) -> Option<&'a CompiledFunctionBody>,
+     ) -> Result<()> {
+-        debug_assert!(!func_body.code.is::<CompiledFunction>());
++        if func_body.code.is::<CompiledFunction>() {
++            return Ok(());
++        }
+         debug_assert!(func_body.code.is::<Option<Box<CompilerContext>>>());
+         let code = func_body
+             .code
+@@ -1150,8 +1181,10 @@
+                     .is_some_and(|block| caller.layout.is_cold(block));
+                 match (self.0)(callee, CallSite { is_cold }) {
+                     None => InlineCommand::KeepCall,
++                    Some(func_body) if func_body.code.is::<CompiledFunction>() => {
++                        InlineCommand::KeepCall
++                    }
+                     Some(func_body) => {
+-                        debug_assert!(!func_body.code.is::<CompiledFunction>());
+                         debug_assert!(func_body.code.is::<Option<Box<CompilerContext>>>());
+                         let cx = func_body
+                             .code
+@@ -1177,7 +1210,9 @@
+         symbol: &str,
+     ) -> Result<()> {
+         log::trace!("finish compiling {symbol:?}");
+-        debug_assert!(!func_body.code.is::<CompiledFunction>());
++        if func_body.code.is::<CompiledFunction>() {
++            return Ok(());
++        }
+         debug_assert!(func_body.code.is::<Option<Box<CompilerContext>>>());
+         let cx = func_body
+             .code
+@@ -1400,6 +1435,47 @@
+             ));
+         }
+         results
++    }
++
++    /// greent patch: code from the external compiler as a `CompiledFunction`.
++    fn external_function(&self, code: wasmtime_environ::ExternalCode) -> CompiledFunction {
++        let call_kind = match self.isa.triple().architecture {
++            target_lexicon::Architecture::Aarch64(_) => (cranelift_codegen::binemit::Reloc::Arm64Call, 0),
++            _ => (cranelift_codegen::binemit::Reloc::X86CallPCRel4, -4),
++        };
++        let mut name_map = PrimaryMap::new();
++        let relocs = code
++            .calls
++            .iter()
++            .map(|&(offset, key)| {
++                let (namespace, index) = key.into_raw_parts();
++                let name = name_map.push(ir::UserExternalName { namespace, index });
++                cranelift_codegen::MachReloc {
++                    offset,
++                    kind: call_kind.0,
++                    target: cranelift_codegen::RelocTarget::ExternalName(ir::ExternalName::User(name)),
++                    addend: call_kind.1,
++                }
++            })
++            .collect();
++        let traps = code
++            .traps
++            .iter()
++            .map(|&(offset, trap)| cranelift_codegen::MachTrap {
++                offset,
++                code: crate::env_trap_to_clif(trap),
++            })
++            .collect();
++        let buffer = cranelift_codegen::MachBufferFinalized::from_external(
++            &code.code,
++            relocs,
++            traps,
++            code.alignment,
++        );
++        let mut func = CompiledFunction::new(buffer, name_map, code.alignment);
++        let len = u32::try_from(code.code.len()).unwrap();
++        func.set_address_map(0, len, false);
++        func
+     }
+ 
+     fn function_compiler(&self) -> FunctionCompiler<'_> {
+diff --git a/crates/wasmtime/src/config.rs b/crates/wasmtime/src/config.rs
+--- a/crates/wasmtime/src/config.rs
++++ b/crates/wasmtime/src/config.rs
+@@ -200,6 +200,8 @@
+     cache_store: Option<Arc<dyn CacheStore>>,
+     clif_dir: Option<std::path::PathBuf>,
+     wmemcheck: bool,
++    /// greent patch: see `Config::external_function_compiler`.
++    external: Option<Arc<dyn wasmtime_environ::ExternalFunctionCompiler>>,
+ }
+ 
+ #[cfg(any(feature = "cranelift", feature = "winch"))]
+@@ -220,6 +222,7 @@
+             cache_store: None,
+             clif_dir: None,
+             wmemcheck: false,
++            external: None,
+         }
+     }
+ 
+@@ -815,6 +818,19 @@
+         self
+     }
+ 
++    /// greent patch: compile defined wasm functions with `compiler` where it
++    /// can (Cranelift compiles the rest). Wasm functions then use the
++    /// platform's C calling convention.
++    #[cfg(feature = "cranelift")]
++    pub fn external_function_compiler(
++        &mut self,
++        compiler: Arc<dyn wasmtime_environ::ExternalFunctionCompiler>,
++    ) -> &mut Self {
++        self.compiler_config_mut().external = Some(compiler);
++        self.tunables.external_wasm_abi = Some(true);
++        self
++    }
++
+     /// XXX: MMU interruption is not yet fully landed; this config flag, not yet
+     /// plumbed through to the CLI, serves as a feature flag that keeps its
+     /// landed portions from kicking in.
+@@ -3375,6 +3391,9 @@
+         }
+ 
+         compiler.wmemcheck(self.compiler_config_mut().wmemcheck);
++        if let Some(external) = self.compiler_config_mut().external.clone() {
++            compiler.external_function_compiler(external)?;
++        }
+ 
+         let compiler = compiler.build()?;
+ 
+diff --git a/crates/wasmtime/src/engine/serialization.rs b/crates/wasmtime/src/engine/serialization.rs
+--- a/crates/wasmtime/src/engine/serialization.rs
++++ b/crates/wasmtime/src/engine/serialization.rs
+@@ -353,6 +353,7 @@
+             branch_hinting: _,
+             pinned_store_context,
+             async_preemption,
++            external_wasm_abi,
+         } = self.tunables;
+ 
+         Self::check_collector(collector, other.collector)?;
+@@ -393,6 +394,7 @@
+             "pinned store context",
+         )?;
+         Self::check_bool(async_preemption, other.async_preemption, "async preemption")?;
++        Self::check_bool(external_wasm_abi, other.external_wasm_abi, "external wasm ABI")?;
+         Self::check_bool(memory_may_move, other.memory_may_move, "memory may move")?;
+         Self::check_bool(
+             guard_before_linear_memory,

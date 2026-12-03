@@ -1,0 +1,158 @@
+# wasm 関数を LLVM でコンパイルする（2026-12-03）
+
+## 目的
+
+計算の速さで、ネイティブとの残りの差のうち、コンパイラが原因の分を取る。
+
+## 差の内訳
+
+zstd 1.5.7 を 1 スレッドで動かし、時間を 3 通りで比べた。
+
+- 入力: 8MiB のソースを 8 回、レベル 12 で圧縮する小さなハーネス。WASI は `fd_write` などだけを使う。
+- 環境: Apple M5 Pro。15 回ずつ交互に測った中央値。
+- 2 行目と 3 行目は同じ `.wasm`。
+
+| | 時間 | 前の行との差 |
+| --- | --- | --- |
+| ネイティブ（clang `-O2`、SIMD の intrinsics なし） | 470ms | |
+| 同じ wasm を wasm2c で C にし、clang `-O2` でコンパイル（LLVM） | 638ms | +36% |
+| 同じ wasm を greent（Cranelift）で | 720ms | +13% |
+
+- **+36% は wasm32 そのものの分**で、コンパイラを変えても残る。
+  - `size_t` が 32 ビットなので、zstd は一致の長さを 4 バイトずつ数える（ネイティブは 8 バイトずつ）。
+  - zstd が使える SIMD が無い。
+  - アクセスのたびに線形メモリの先頭を足す。
+  - wasm2c もガードページを使うので、境界検査はどちらにも無い。
+- **+13% は Cranelift の分**。
+  - greent の仕組み（epoch の検査、信号での割り込み、共有 Instance）は効いていない。外しても差はノイズの範囲だった。
+  - 時間はほぼ全部ユーザーの CPU 時間で、wasm の時間の 84% が `ZSTD_RowFindBestMatch_noDict_5_6` だった。
+
+## Cranelift を直す試み（採らなかった）
+
+その関数を、LLVM（wasm2c 経由）と Cranelift の逆アセンブルで比べた。Cranelift だけに次のものがあった:
+
+- ループの中での 64 ビット定数の作り直し
+- 32 ビットの値のゼロ拡張し直し（`mov w9, w9`）
+- 1 周に 2 回の分岐
+- ループの中でのスタックへの出し入れ
+
+2 つ直して、命令数（`/usr/bin/time -l` の instructions retired）と時間を測った。
+
+| 変更 | 命令数 | 時間 |
+| --- | --- | --- |
+| 1 命令で作れない定数をループの外に置く | ほぼ同じ | 2% 遅い |
+| 即値との足し算を使う所ごとに作り直すのをやめる | 4.5% 減 | 8% 遅い |
+
+どちらも元に戻した。
+
+- 命令ごとのサンプル数を見ると、時間の大半は、候補の番号を読む `ldr` と候補のデータを読む `ldr` の直後に付いていた。つまりキャッシュミスを待っている。
+- 定数をループの外に置くと、その分レジスタが埋まって、別の値がスタックに出る。
+- 残りの差は、ループの形とレジスタの割り当てから来ている。たとえば、wasm は終わりの判定に「1 足す前の値」を使うので、古い値と新しい値を同じレジスタにまとめられない。LLVM は判定の式を書き換えてこれを避けている。
+- これを Cranelift で直すには、ループを変形する仕組みと regalloc2 に手を入れることになる。
+
+## LLVM でコンパイルする仕組み
+
+### Wasmtime 側（`patches/wasmtime-external-compiler.patch`）
+
+- `ExternalFunctionCompiler` トレイトを足した（wasmtime-environ）。
+  - 定義された wasm 関数の中身を受け取り、`ExternalCode` か `None` を返す。
+  - `ExternalCode` は、機械語、`bl` の位置と呼び先、トラップする命令の位置と種類。
+  - `Config::external_function_compiler` で渡す。
+- Cranelift のコンパイラは、まず外部のコンパイラに渡す。
+  - `ExternalCode` が返ったら、関数本体を検証してから、`MachBufferFinalized::from_external` で Cranelift の `CompiledFunction` に包む。
+  - リンク、トラップの表、関数の範囲（信号での割り込みが使う）は、Cranelift の関数と同じ扱いになる。
+  - インライン化の対象にはしない。
+- 外部のコンパイラを使うときは、wasm 関数の呼び出し規約を、Cranelift 独自の `Tail` から `SystemV`（aarch64 では AAPCS）に替える（`Tunables::external_wasm_abi`）。
+  - LLVM のコードと Cranelift のコード（ほかの関数、トランポリン、builtin）が、互いに呼び合えるようにするためだ。
+- `SystemV` の `try_call` で、例外の経路では全レジスタを壊れたものとして扱う（aarch64 と x86_64 の `get_regs_clobbered_by_call`）。
+  - Wasmtime はトラップのとき、wasm のフレームを飛ばしてエントリのトランポリンに戻り、callee-saved レジスタを戻さない。
+  - `Tail` ではこれが前提になっていた。`SystemV` に替えたままにすると、トラップの後でホストの Rust コードが壊れた x19 などを使って落ちた（`scripts/check.sh` の trap report）。
+
+### greent 側（`crates/greent-llvm`）
+
+`cargo build --features llvm`（LLVM 23 が要る。`LLVM_SYS_231_PREFIX`）でビルドし、`GREENT_LLVM=true` で使う。既定では使わない。
+
+- 1 関数を 1 つの LLVM モジュールにする。
+  - シグネチャ: `(呼ばれる側の vmctx, 呼ぶ側の vmctx, 引数...) -> 結果`
+  - ローカルとブロックの値は alloca に置き、`default<O3>` の mem2reg などで SSA にする。
+- 線形メモリ
+  - 先頭の番地は関数の入口で一度だけ読む。動かないメモリに限る（`memory_may_move` なら Cranelift に回す）。
+  - 境界は、Cranelift と同じくガードページに任せる。予約とガードで覆えないオフセットだけ、明示的に検査する。
+- vmctx の配置は `VMOffsets` と `PtrSize` から引く。
+  - グローバル、取り込んだ関数、テーブル、`call_indirect`（遅延初期化と型の検査を含む）を扱う。
+  - ピン留めしたレジスタ（x21）が指すスレッドごとのグローバルも扱う。
+- builtin は、Cranelift と同じトランポリン（`WasmToBuiltinTrampoline`）を `bl` で呼ぶ。
+  - `memory.grow`、`memory.copy`/`fill`、atomic の wait/notify、テーブルの遅延初期化が対象。
+- トラップ
+  - 明示的な検査は `udf #(0x4700 + トラップの番号)` にする。
+  - 関数のすべての命令の位置をトラップの表に載せる。`udf` はその番号のトラップ、ほかはメモリの範囲外として載せる。ガードページに当たった読み書きを wasm のトラップとして扱うためだ。
+- コード生成
+  - ターゲットは `aarch64-unknown-linux-gnu` で、tiny コードモデルを使う（定数は pc 相対の `ldr`/`adr` で、関数のすぐ後ろに置く）。
+  - CPU はホストのもの。
+  - x18 と x21 は予約する（`+reserve-x18,+reserve-x21`）。atomics は LSE で、外部の関数を呼ばない。
+  - `frame-pointer=all`、`no-builtins`、`disable-tail-calls` を付ける。
+- ELF のオブジェクトから `.text` を取り出す。
+  - 参照される読み取り専用データはその後ろに並べ、pc 相対の再配置を自分で解決する。
+  - 呼び出しだけを `ExternalCode` に返す。
+  - 知らない再配置や外部シンボルがあれば、その関数は Cranelift に回す。
+- LLVM の IR 検査に通らない関数も Cranelift に回す。
+
+**扱わないもの**: SIMD、参照型、データとエレメントのセグメント（`memory.init` など）、memory64、2 個以上の戻り値、epoch の検査（信号での割り込みでなく epoch を使う構成）、燃料、デバッグ、aarch64 以外。これらを使う関数は Cranelift がコンパイルする。
+
+## なぜ安全か
+
+1. **呼び出し規約が一致する**: LLVM（aarch64-linux）と Cranelift の `SystemV` は、どちらも AAPCS に従う。
+   - レジスタ: x0-x7、v0-v7。
+   - レジスタに載りきらない引数: 1 個につき 8 バイトの枠に置く。
+   - 呼ばれた側が保存するレジスタ: x19-x28、d8-d15。
+   - 結果の数が 2 以上の関数は、構造体の返し方が両者で違うので扱わない。
+2. **ピン留めしたレジスタを壊さない**: x21 を予約するので、LLVM のコードは x21 を使わない。x21 をピン留めしたレジスタとして使う Cranelift のコードやトランポリンは、呼び出しの前後で同じ値を見る。
+3. **信号での割り込み（docs/10）が同じように効く**:
+   - LLVM の関数本体も関数の範囲の表に入る。
+   - 割り込みは sp の下にレジスタを退避する。そこで、LLVM のコードが sp より下を使わないことを逆アセンブルで確かめた。zstd とハーネス、合わせて約 29 万行で、sp から負のオフセットへの読み書きは、sp を先に下げる `stp ..., [sp, #-16]!` を除いて 0 件だった。aarch64-linux にはレッドゾーンが無い。
+4. **トラップ**:
+   - ガードページに当たると、その命令の位置がトラップの表にあるので、Wasmtime はメモリの範囲外のトラップとして扱う。
+   - 明示的な検査（ゼロ除算、整数の範囲外の変換、`unreachable`、テーブルの範囲外、型の不一致、スタックの上限、atomic の境界合わせ）は、それぞれの番号の `udf` で止まる。
+   - 巻き戻しは上の 2 つ目の変更で正しくなった。
+   - ただし、greent や LLVM の誤りで起きた不正なアクセスも、メモリの範囲外のトラップとして報告される。
+5. **フレームポインタ**: すべての関数がフレームレコードを作るので、トラップの時の backtrace と Wasmtime のスタックの走査は、今までどおりフレームをたどれる。
+
+## 確かめたこと
+
+- `scripts/check.sh`（175 件）は、次の 4 つの構成で全部通った。
+  - 既定（Cranelift）
+  - `GREENT_LLVM=true`
+  - `GREENT_LLVM=true GREENT_SHARED_INSTANCE=false`
+  - `GREENT_LLVM=true GREENT_ASYNC_PREEMPTION=false`（このときは全関数が Cranelift になる）
+- zstd を `-T1` と `-T8` で圧縮した出力は、展開すると入力と一致した。
+- zstd で Cranelift に回るのは、`memory.init` を使う起動時の 2 関数だけだった。
+- `scripts/vendor-wasmtime.sh` で取り直した Wasmtime は、作業していた木と一致した（submodule のテストデータを除く）。
+- Wasmtime の wast（仕様テスト）は LLVM では回していない。
+- `guests/wat/preempt-registers.wat` は v128 を使うので Cranelift がコンパイルする。そのため、LLVM のコードでのレジスタの退避と復元は、このテストでは確かめていない。
+
+## 結果
+
+zstd（Wasmtime のソースを連結した 143MB、`-12`）を Apple M5 Pro で動かした。キャッシュは温めてある。
+
+命令数（`/usr/bin/time -l`、`-T1`、2 回の値。負荷の影響を受けない）:
+
+| | ネイティブ | greent（Cranelift） | greent（LLVM） |
+| --- | --- | --- | --- |
+| instructions retired | 7.80G | 13.31G | 10.45G |
+
+時間（11 回ずつ交互に測った中央値。負荷が低かった回、load 3 前後）:
+
+| | ネイティブ | greent（Cranelift） | greent（LLVM） |
+| --- | --- | --- | --- |
+| `-T1` | 448ms | 655ms | 591ms |
+| `-T8` | 146ms | 231ms | 211ms |
+
+- ネイティブとの比は、`-T1` で 1.46 倍から 1.32 倍になった。
+- ハーネスでは、LLVM の命令数（10.57G）が wasm2c（10.51G）とほぼ同じになった。サイクル数は wasm2c より約 4% 多い。入口のスタックの検査とフレームレコードの分だと見ている。
+- コンパイルは重い。zstd では、Cranelift が CPU 0.4 秒（並列で 0.06 秒）なのに対し、LLVM は CPU 14 秒（並列で約 1.1 秒）かかる。2 回目からはキャッシュが効く。
+
+## 残り
+
+- wasm2c との差（約 4%）。
+- 2 個以上の戻り値、SIMD、x86_64。
+- Wasmtime の wast を LLVM で回すこと。
