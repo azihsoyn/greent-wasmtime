@@ -1,0 +1,83 @@
+name: bench-llvm
+
+# zstd and QuickJS natively and on greent (Cranelift / LLVM), on CI runners
+# (scripts/bench-ci.py). Run by hand, or by pushing a bench-* branch.
+on:
+  workflow_dispatch:
+  push:
+    branches: ["bench-*"]
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: "1.98.0"
+  WASI_SDK_VERSION: "34.0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  bench:
+    name: bench-llvm (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            wasi_sdk: x86_64-linux
+            wasi_sdk_sha256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4
+          - os: ubuntu-24.04-arm
+            wasi_sdk: arm64-linux
+            wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    env:
+      LLVM_SYS_231_PREFIX: /usr/lib/llvm-23
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+
+      # perf counts instructions and cycles where the runner's VM allows it.
+      - name: Install LLVM 23 and perf
+        run: |
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends llvm-23-dev libpolly-23-dev
+          sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" linux-tools-common || true
+          sudo sysctl -w kernel.perf_event_paranoid=1 || true
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: bench-llvm-${{ matrix.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'patches/**', 'scripts/vendor-wasmtime.sh') }}
+
+      - name: Vendor patched wasmtime
+        run: scripts/vendor-wasmtime.sh
+
+      - name: Build greent with LLVM
+        run: cargo build --release --locked --features llvm
+
+      - name: Download wasi-sdk
+        env:
+          WASI_SDK_TARBALL: wasi-sdk-${{ env.WASI_SDK_VERSION }}-${{ matrix.wasi_sdk }}.tar.gz
+          WASI_SDK_SHA256: ${{ matrix.wasi_sdk_sha256 }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/tools"
+          cd "$RUNNER_TEMP/tools"
+          curl -fsSL -o "$WASI_SDK_TARBALL" \
+            "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${WASI_SDK_VERSION%.*}/$WASI_SDK_TARBALL"
+          printf '%s  %s\n' "$WASI_SDK_SHA256" "$WASI_SDK_TARBALL" | shasum -a 256 -c -
+          tar -xf "$WASI_SDK_TARBALL"
+          echo "WASI_SDK=$PWD/${WASI_SDK_TARBALL%.tar.gz}" >> "$GITHUB_ENV"
+
+      - name: Benchmark
+        run: |
+          echo "### ${{ matrix.os }}" >> "$GITHUB_STEP_SUMMARY"
+          scripts/bench-ci.py 7 | tee -a "$GITHUB_STEP_SUMMARY"
