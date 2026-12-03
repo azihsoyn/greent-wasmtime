@@ -14,3 +14,4 @@ English translations of the notes in `docs/` (the Japanese originals). They are 
 | [08 Memory per blocked thread](08-memory-per-thread.md) | Native, wasmtime 46 and greent with thousands of waiting threads; the breakdown, and the extra page per thread that wasi-libc's `malloc` writes |
 | [09 One Instance shared by every thread](09-shared-instance-design.md) | The design, the pinned register that holds the store context, sharing the main thread's Instance with every thread's Store, and what is left per idle thread |
 | [10 Preemption by signal](10-async-preemption-design.md) | What the epoch check costs in short loops, stopping wasm with SIGURG and restoring every register, why that is safe, and the results |
+| [11 Less memory per waiting thread](11-per-thread-memory.md) | What a waiting thread still costs, saved stacks as differences from a template, a module registry shared between stores, and a flaw in the earlier memory measurements |

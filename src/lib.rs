@@ -11,6 +11,7 @@ pub mod runnext;
 pub mod runtime;
 pub mod sched;
 pub mod stack_cache;
+pub mod stack_delta;
 pub mod sync;
 pub mod task_state;
 pub mod timer;
