@@ -9,8 +9,9 @@ use llvm_sys::{
     LLVMAtomicOrdering, LLVMAtomicRMWBinOp, LLVMInlineAsmDialect, LLVMIntPredicate,
     LLVMRealPredicate,
 };
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, CString, c_char};
 use std::ptr;
+use crate::arch;
 use wasmtime_environ::wasmparser::{self, BlockType, MemArg, Operator, ValType};
 use wasmtime_environ::{
     BuiltinFunctionIndex, DefinedFuncIndex, ExternalCode, FuncIndex, FuncKey, GlobalIndex,
@@ -25,21 +26,14 @@ macro_rules! bail {
 }
 
 pub fn init_llvm() {
-    unsafe {
-        LLVMInitializeAArch64TargetInfo();
-        LLVMInitializeAArch64Target();
-        LLVMInitializeAArch64TargetMC();
-        LLVMInitializeAArch64AsmPrinter();
-        // Inline assembly (`udf`) is assembled when the object is written.
-        LLVMInitializeAArch64AsmParser();
-    }
+    arch::init();
 }
 
 fn c(s: &str) -> CString {
     CString::new(s).unwrap()
 }
 
-const NO_NAME: *const i8 = c"".as_ptr();
+const NO_NAME: *const c_char = c"".as_ptr();
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Ty {
@@ -356,7 +350,7 @@ impl<'a> T<'a> {
         unsafe { LLVMAppendBasicBlockInContext(self.cx, self.func, NO_NAME) }
     }
 
-    /// A block that raises `trap` (a `udf` whose immediate names it).
+    /// A block that raises `trap` (an instruction that names it, see `arch`).
     unsafe fn trap_block(&mut self, trap: Trap) -> LLVMBasicBlockRef {
         if let Some(&(_, bb)) = self.trap_blocks.iter().find(|(t, _)| *t == trap) {
             return bb;
@@ -365,7 +359,7 @@ impl<'a> T<'a> {
             let here = LLVMGetInsertBlock(self.b);
             let bb = self.new_block();
             LLVMPositionBuilderAtEnd(self.b, bb);
-            let asm = c(&format!("udf #{}", UDF_BASE + trap as u32));
+            let asm = c(&arch::trap_asm(arch::TRAP_BASE + trap as u32));
             let fty = LLVMFunctionType(self.void, ptr::null_mut(), 0, 0);
             let ia = LLVMGetInlineAsm(
                 fty,
@@ -424,7 +418,7 @@ impl<'a> T<'a> {
     unsafe fn store_context(&self) -> LLVMValueRef {
         unsafe {
             if self.tunables.pinned_store_context {
-                let v = self.read_register("x21");
+                let v = self.read_register(arch::PINNED_REG);
                 LLVMBuildIntToPtr(self.b, v, self.ptr, NO_NAME)
             } else {
                 let off = u32::from(PtrSize::vmctx(&8u8).store_context());
@@ -443,6 +437,9 @@ impl<'a> T<'a> {
             self.attr(self.func, "no-builtins", "");
             self.attr(self.func, "disable-tail-calls", "true");
             self.enum_attr(self.func, "nounwind");
+            if arch::NO_RED_ZONE {
+                self.enum_attr(self.func, "noredzone");
+            }
             self.vmctx = LLVMGetParam(self.func, 0);
 
             self.entry = self.new_block();
@@ -473,7 +470,7 @@ impl<'a> T<'a> {
             let sc = self.store_context();
             let limit_off = u32::from(PtrSize::vm_store_context(&8u8).stack_limit());
             let limit = self.load_vm(self.i64, sc, limit_off);
-            let sp = self.read_register("sp");
+            let sp = self.read_register(arch::SP);
             let below = self.icmp(LLVMIntPredicate::LLVMIntULT, sp, limit);
             self.trap_if(below, Trap::StackOverflow);
 
@@ -1039,10 +1036,10 @@ impl<'a> T<'a> {
                 O::F32Sub | O::F64Sub => bin!(LLVMBuildFSub),
                 O::F32Mul | O::F64Mul => bin!(LLVMBuildFMul),
                 O::F32Div | O::F64Div => bin!(LLVMBuildFDiv),
-                O::F32Min => bin_intr!("llvm.minimum", self.f32),
-                O::F64Min => bin_intr!("llvm.minimum", self.f64),
-                O::F32Max => bin_intr!("llvm.maximum", self.f32),
-                O::F64Max => bin_intr!("llvm.maximum", self.f64),
+                O::F32Min => self.min_max("llvm.minimum", self.f32),
+                O::F64Min => self.min_max("llvm.minimum", self.f64),
+                O::F32Max => self.min_max("llvm.maximum", self.f32),
+                O::F64Max => self.min_max("llvm.maximum", self.f64),
                 O::F32Copysign => bin_intr!("llvm.copysign", self.f32),
                 O::F64Copysign => bin_intr!("llvm.copysign", self.f64),
 
@@ -1171,7 +1168,7 @@ impl<'a> T<'a> {
             LLVMBuilderRef,
             LLVMValueRef,
             LLVMValueRef,
-            *const i8,
+            *const c_char,
         ) -> LLVMValueRef,
     ) {
         unsafe {
@@ -1190,6 +1187,20 @@ impl<'a> T<'a> {
             let x = self.pop();
             let n = LLVMBuildTrunc(self.b, x, narrow, NO_NAME);
             self.stack.push(LLVMBuildSExt(self.b, n, wide, NO_NAME));
+        }
+    }
+
+    /// `min` / `max`: a NaN result must be quiet, which x86_64's lowering
+    /// (compare and select) does not ensure for a signaling NaN operand.
+    unsafe fn min_max(&mut self, name: &str, t: LLVMTypeRef) {
+        unsafe {
+            let y = self.pop();
+            let x = self.pop();
+            let mut r = self.call_intrinsic(name, &[t], &[x, y]);
+            if arch::QUIET_MIN_MAX {
+                r = self.call_intrinsic("llvm.canonicalize", &[t], &[r]);
+            }
+            self.stack.push(r);
         }
     }
 
@@ -1408,7 +1419,7 @@ impl<'a> T<'a> {
                 wasmtime_environ::MemoryKind::LinearMemory,
             );
             let covered = self.translation.module.memories[mi]
-                .can_elide_bounds_check(&mt, HOST_PAGE_SIZE_LOG2)
+                .can_elide_bounds_check(&mt, arch::HOST_PAGE_SIZE_LOG2)
                 && (mt.reservation() + mt.guard_size())
                     .checked_sub(offset + size)
                     .is_some_and(|room| u64::from(u32::MAX) <= room);
@@ -1900,7 +1911,7 @@ impl<'a> T<'a> {
     unsafe fn emit(&mut self) -> R<ExternalCode> {
         unsafe {
             LLVMDisposeBuilder(self.b);
-            let triple = c(TRIPLE);
+            let triple = c(arch::TRIPLE);
             let tm = target_machine()?;
             let dl = LLVMCreateTargetDataLayout(tm);
             LLVMSetModuleDataLayout(self.m, dl);
@@ -1956,8 +1967,6 @@ impl<'a> T<'a> {
     }
 }
 
-const TRIPLE: &str = "aarch64-unknown-linux-gnu";
-
 thread_local! {
     // One per compiling thread, never freed: creating it (and its subtarget)
     // for every function took 8% of the compile time.
@@ -1975,47 +1984,47 @@ unsafe fn target_machine() -> R<LLVMTargetMachineRef> {
         return Ok(tm.0);
     }
     unsafe {
-        let triple = c(TRIPLE);
+        let triple = c(arch::TRIPLE);
         let mut target = ptr::null_mut();
         let mut err = ptr::null_mut();
         if LLVMGetTargetFromTriple(triple.as_ptr(), &mut target, &mut err) != 0 {
             bail!("target: {}", take_msg(err));
         }
-        let cpu = LLVMGetHostCPUName();
-        let host = take_msg(LLVMGetHostCPUFeatures());
-        // x18 is the platform register on macOS; x21 holds the store
-        // context with the pinned register. (An empty item crashes LLVM.)
-        let features: Vec<&str> = host
-            .split(',')
-            .chain(["+reserve-x18", "+reserve-x21", "+lse", "-outline-atomics"])
-            .filter(|f| !f.is_empty())
-            .collect();
-        let features = c(&features.join(","));
+        let (cpu, features) = target_cpu();
+        let (cpu, features) = (c(&cpu), c(&features));
         let tm = LLVMCreateTargetMachine(
             target,
             triple.as_ptr(),
-            cpu,
+            cpu.as_ptr(),
             features.as_ptr(),
             LLVMCodeGenOptLevel::LLVMCodeGenLevelAggressive,
             LLVMRelocMode::LLVMRelocPIC,
-            LLVMCodeModel::LLVMCodeModelTiny,
+            arch::CODE_MODEL,
         );
-        LLVMDisposeMessage(cpu);
         TARGET_MACHINE.set(Some(TargetMachine(tm)));
         Ok(tm)
     }
 }
 
+/// The host CPU's name and LLVM's features for it, with ours added.
+pub(crate) fn target_cpu() -> (String, String) {
+    unsafe {
+        let cpu = take_msg(LLVMGetHostCPUName());
+        let host = take_msg(LLVMGetHostCPUFeatures());
+        // An empty item crashes LLVM.
+        let features: Vec<&str> = host
+            .split(',')
+            .chain(arch::FEATURES.iter().copied())
+            .filter(|f| !f.is_empty())
+            .collect();
+        (cpu, features.join(","))
+    }
+}
+
 const FUNC_PREFIX: &str = "wasm_defined_";
 const BUILTIN_PREFIX: &str = "wasm_builtin_";
-/// `udf` immediates at or above this name a `Trap`.
-const UDF_BASE: u32 = 0x4700;
 
-/// The host's page size as Cranelift's aarch64 backend assumes it
-/// (`page_size_align_log2`): 16 KiB on macOS, 64 KiB elsewhere.
-const HOST_PAGE_SIZE_LOG2: u8 = if cfg!(target_vendor = "apple") { 14 } else { 16 };
-
-unsafe fn take_msg(m: *mut i8) -> String {
+unsafe fn take_msg(m: *mut c_char) -> String {
     if m.is_null() {
         return String::new();
     }
@@ -2106,10 +2115,9 @@ fn memarg_of(op: &Operator<'_>) -> Option<MemArg> {
 }
 
 /// The object code of one function to an `ExternalCode`: the function's
-/// `.text`, then the read-only data it refers to (pc-relative in the tiny
-/// code model), with calls left as relocations.
+/// `.text`, then the read-only data it refers to (pc-relative), with calls
+/// left as relocations.
 fn link(obj: &[u8], module_index: wasmtime_environ::StaticModuleIndex) -> R<ExternalCode> {
-    use object::elf;
     use object::{
         Object, ObjectSection, ObjectSymbol, RelocationFlags, RelocationTarget, SectionIndex,
     };
@@ -2125,35 +2133,30 @@ fn link(obj: &[u8], module_index: wasmtime_environ::StaticModuleIndex) -> R<Exte
         bail!("function not at the start of .text");
     }
 
-    // Place each data section referred to after the code.
-    let mut placed: Vec<(SectionIndex, usize)> = Vec::new();
-    let mut place = |code: &mut Vec<u8>, idx: SectionIndex| -> R<usize> {
-        if let Some(&(_, at)) = placed.iter().find(|(i, _)| *i == idx) {
-            return Ok(at);
-        }
-        let s = file.section_by_index(idx).map_err(|e| e.to_string())?;
-        let align = s.align().max(4) as usize;
-        while !code.len().is_multiple_of(align) {
-            code.push(0);
-        }
-        let at = code.len();
-        code.extend_from_slice(s.data().map_err(|e| e.to_string())?);
-        placed.push((idx, at));
-        Ok(at)
-    };
-
+    // Each data section referred to goes after the code; its own relocations
+    // (x86_64 jump tables refer back to the code) are applied in turn.
+    let mut placed: Vec<(SectionIndex, usize)> = vec![(text.index(), 0)];
+    // Data placed after the code keeps its alignment (32 for AVX constants)
+    // only if the whole blob is aligned as strictly.
+    let mut alignment = text.align().max(16);
+    let mut todo = vec![(text.index(), 0)];
     let mut calls = Vec::new();
-    for (offset, rel) in text.relocations() {
-        let RelocationFlags::Elf { r_type } = rel.flags() else {
-            bail!("not ELF")
-        };
-        let RelocationTarget::Symbol(si) = rel.target() else {
-            bail!("relocation target")
-        };
-        let sym = file.symbol_by_index(si).map_err(|e| e.to_string())?;
-        let offset = offset as usize;
-        match r_type {
-            elf::R_AARCH64_CALL26 | elf::R_AARCH64_JUMP26 => {
+    while let Some((sec_index, sec_at)) = todo.pop() {
+        let sec = file.section_by_index(sec_index).map_err(|e| e.to_string())?;
+        for (offset, rel) in sec.relocations() {
+            let RelocationFlags::Elf { r_type } = rel.flags() else {
+                bail!("not ELF")
+            };
+            let RelocationTarget::Symbol(si) = rel.target() else {
+                bail!("relocation target")
+            };
+            let sym = file.symbol_by_index(si).map_err(|e| e.to_string())?;
+            let at = sec_at + offset as usize;
+            let Some(target_sec) = sym.section_index() else {
+                // An undefined symbol: a call to another function.
+                if sec_index != text.index() || !arch_reloc::is_call(r_type) {
+                    bail!("relocation type {r_type:?} to an undefined symbol");
+                }
                 let name = sym.name().map_err(|e| e.to_string())?;
                 let key = if let Some(n) = name.strip_prefix(FUNC_PREFIX) {
                     FuncKey::DefinedWasmFunction(
@@ -2167,49 +2170,114 @@ fn link(obj: &[u8], module_index: wasmtime_environ::StaticModuleIndex) -> R<Exte
                 } else {
                     bail!("call to `{name}`");
                 };
-                calls.push((offset as u32, key));
-            }
-            elf::R_AARCH64_LD_PREL_LO19 | elf::R_AARCH64_ADR_PREL_LO21 => {
-                let sec = sym.section_index().ok_or("relocation to undefined data")?;
-                let at = place(&mut code, sec)?;
-                let target = at as i64 + sym.address() as i64 + rel.addend();
-                let delta = target - offset as i64;
-                let mut insn = u32::from_le_bytes(code[offset..offset + 4].try_into().unwrap());
-                if r_type == elf::R_AARCH64_LD_PREL_LO19 {
-                    if delta % 4 != 0 || !(-(1 << 20)..(1 << 20)).contains(&delta) {
-                        bail!("literal out of range");
+                calls.push((arch_reloc::call_site(at) as u32, key));
+                continue;
+            };
+            let target_at = match placed.iter().find(|(i, _)| *i == target_sec) {
+                Some(&(_, a)) => a,
+                None => {
+                    let s = file.section_by_index(target_sec).map_err(|e| e.to_string())?;
+                    let align = s.align().max(4) as usize;
+                    alignment = alignment.max(s.align());
+                    while !code.len().is_multiple_of(align) {
+                        code.push(0);
                     }
-                    insn = (insn & !(0x7ffff << 5)) | ((((delta >> 2) as u32) & 0x7ffff) << 5);
-                } else {
-                    if !(-(1 << 20)..(1 << 20)).contains(&delta) {
-                        bail!("adr out of range");
-                    }
-                    let d = delta as u32;
-                    insn = (insn & !((3 << 29) | (0x7ffff << 5)))
-                        | ((d & 3) << 29)
-                        | (((d >> 2) & 0x7ffff) << 5);
+                    let a = code.len();
+                    code.extend_from_slice(s.data().map_err(|e| e.to_string())?);
+                    placed.push((target_sec, a));
+                    todo.push((target_sec, a));
+                    a
                 }
-                code[offset..offset + 4].copy_from_slice(&insn.to_le_bytes());
-            }
-            other => bail!("relocation type {other}"),
+            };
+            let target = target_at as i64 + sym.address() as i64 + rel.addend();
+            arch_reloc::apply(&mut code, r_type, at, target)?;
         }
     }
 
-    // Every instruction may fault on a guard page; `udf`s name their trap.
+    // Every instruction may fault on a guard page; trap instructions name
+    // their trap.
     let mut traps = Vec::new();
-    for off in (0..text_len).step_by(4) {
-        let w = u32::from_le_bytes(code[off..off + 4].try_into().unwrap());
-        let trap = if w >> 16 == 0 && (w & 0xffff) >= UDF_BASE {
-            Trap::from_u8(((w & 0xffff) - UDF_BASE) as u8).ok_or("udf immediate")?
-        } else {
-            Trap::MemoryOutOfBounds
+    for (off, code) in arch::trap_sites(&code[..text_len])? {
+        let trap = match code {
+            Some(c) if c >= arch::TRAP_BASE => {
+                Trap::from_u8((c - arch::TRAP_BASE) as u8).ok_or("trap code")?
+            }
+            _ => Trap::MemoryOutOfBounds,
         };
-        traps.push((off as u32, trap));
+        traps.push((off, trap));
     }
     Ok(ExternalCode {
         code,
-        alignment: 16,
+        alignment: alignment.try_into().map_err(|_| "alignment")?,
         calls,
         traps,
     })
+}
+
+/// Relocations: which are calls, and how pc-relative data references are
+/// written.
+#[cfg(target_arch = "aarch64")]
+mod arch_reloc {
+    use super::R;
+    use object::elf;
+
+    pub fn is_call(r_type: elf::RelocationType) -> bool {
+        matches!(r_type, elf::R_AARCH64_CALL26 | elf::R_AARCH64_JUMP26)
+    }
+
+    /// The offset Wasmtime patches: the `bl` itself.
+    pub fn call_site(at: usize) -> usize {
+        at
+    }
+
+    pub fn apply(code: &mut [u8], r_type: elf::RelocationType, at: usize, target: i64) -> R<()> {
+        let delta = target - at as i64;
+        let mut insn = u32::from_le_bytes(code[at..at + 4].try_into().unwrap());
+        match r_type {
+            elf::R_AARCH64_LD_PREL_LO19 => {
+                if delta % 4 != 0 || !(-(1 << 20)..(1 << 20)).contains(&delta) {
+                    return Err("literal out of range".into());
+                }
+                insn = (insn & !(0x7ffff << 5)) | ((((delta >> 2) as u32) & 0x7ffff) << 5);
+            }
+            elf::R_AARCH64_ADR_PREL_LO21 => {
+                if !(-(1 << 20)..(1 << 20)).contains(&delta) {
+                    return Err("adr out of range".into());
+                }
+                let d = delta as u32;
+                insn = (insn & !((3 << 29) | (0x7ffff << 5)))
+                    | ((d & 3) << 29)
+                    | (((d >> 2) & 0x7ffff) << 5);
+            }
+            other => return Err(format!("relocation type {other:?}")),
+        }
+        code[at..at + 4].copy_from_slice(&insn.to_le_bytes());
+        Ok(())
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod arch_reloc {
+    use super::R;
+    use object::elf;
+
+    pub fn is_call(r_type: elf::RelocationType) -> bool {
+        matches!(r_type, elf::R_X86_64_PLT32 | elf::R_X86_64_PC32)
+    }
+
+    /// The offset Wasmtime patches: the `call`'s 32-bit displacement.
+    pub fn call_site(at: usize) -> usize {
+        at
+    }
+
+    pub fn apply(code: &mut [u8], r_type: elf::RelocationType, at: usize, target: i64) -> R<()> {
+        match r_type {
+            elf::R_X86_64_PC32 | elf::R_X86_64_PLT32 => {
+                let v = i32::try_from(target - at as i64).map_err(|_| "pc32 out of range")?;
+                code[at..at + 4].copy_from_slice(&v.to_le_bytes());
+                Ok(())
+            }
+            other => Err(format!("relocation type {other:?}")),
+        }
+    }
 }

@@ -93,17 +93,18 @@ diff --git a/tests/wast.rs b/tests/wast.rs
  
      let multi_memory = test_config.multi_memory();
      let test_hogs_memory = test_config.hogs_memory();
-@@ -218,6 +219,23 @@
+@@ -218,6 +219,24 @@
      if std::env::var_os("GREENT_WAST_NO_LAZY").is_some() {
          cfg.table_lazy_init(false);
      }
 +    // greent patch: compile defined functions with LLVM where it can (docs/12).
-+    // An external compiler rules out tail calls, so tests using them keep
-+    // Cranelift alone.
++    // An external compiler rules out tail calls and stack switching, so tests
++    // using them keep Cranelift alone.
 +    #[cfg(feature = "greent-llvm")]
 +    if std::env::var_os("GREENT_WAST_LLVM").is_some()
 +        && matches!(config.compiler, Compiler::CraneliftNative)
 +        && test_config.tail_call != Some(true)
++        && !test_config.stack_switching()
 +    {
 +        cfg.external_function_compiler(std::sync::Arc::new(greent_llvm::LlvmCompiler {
 +            verbose: std::env::var_os("GREENT_LLVM_VERBOSE").is_some(),

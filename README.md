@@ -59,7 +59,7 @@ With 18 workers, greent echoes faster than the native thread-per-connection serv
 
   With an epoch check in every loop (`GREENT_ASYNC_PREEMPTION=false`) the same run takes 745 / 322 / 240 ms: zstd's inner loops are only 15-20 instructions long. greent stops threads with a signal instead ([docs/en/10](docs/en/10-async-preemption-design.md)). In an earlier run Wasmtime 46, which does not preempt, took 702 / 291 / 233 ms.
 
-  Built with `--features llvm` (LLVM 23) and run with `GREENT_LLVM=true`, greent compiles the functions with LLVM instead of Cranelift: in another session `-T1` went from 655 to 591 ms and `-T8` from 231 to 211 ms (native: 448 / 146 ms), with 21% fewer instructions. Most of what is left is wasm32 itself, such as 32-bit `size_t` ([docs/en/12](docs/en/12-llvm-backend.md)). On QuickJS running Octane, LLVM's code reaches 0.85 of native speed and Cranelift's 0.67, and LLVM runs 4% fewer instructions than the same wasm through wasm2c ([docs/en/13](docs/en/13-quickjs.md)).
+  Built with `--features llvm` (LLVM 23) and run with `GREENT_LLVM=true`, greent compiles the functions with LLVM instead of Cranelift (aarch64 and x86_64): in another session `-T1` went from 655 to 591 ms and `-T8` from 231 to 211 ms (native: 448 / 146 ms), with 21% fewer instructions. Most of what is left is wasm32 itself, such as 32-bit `size_t` ([docs/en/12](docs/en/12-llvm-backend.md)). On QuickJS running Octane, LLVM's code reaches 0.85 of native speed and Cranelift's 0.67, and LLVM runs 4% fewer instructions than the same wasm through wasm2c ([docs/en/13](docs/en/13-quickjs.md)).
 - **rayon**: parallel iterators, a parallel sort, `join`, `scope`, `broadcast` and nested thread pools run unchanged (`guests/rayon`). WASI cannot report the number of CPUs, so rayon starts one thread unless `RAYON_NUM_THREADS` is set (`greent --env RAYON_NUM_THREADS=8 ...`).
 
 CI builds both and runs them in `scripts/check.sh`.
@@ -91,8 +91,8 @@ Mandelbrot runs at native speed with preemption enabled (on Wasmtime 51 this nee
 | `wasmtime-pinned-store-context.patch`, `wasmtime-main-pinned-reg.patch` | `Config::pinned_store_context`: generated code keeps the store context in the pinned register and the first four mutable globals in it; `Store::adopt_shared_module` lets a Store call into another Store's Instance, with its own copies of the tables and element segments of a module that writes them (`Instance::thread_template`); `GcStore` is boxed |
 | `wasmtime-pinned-resume.patch` | The parts of the pinned store context in files the handoff patch also changes: resuming into a wasm exception handler sets the pinned register again, since the skipped Rust frames may have used it, and `ThreadTemplate` is exported |
 | `wasmtime-wast-pinned.patch` | `GREENT_WAST_PINNED` runs Wasmtime's wast suite with the pinned store context (`scripts/wasmtime-wast.sh`, run in CI) |
-| `wasmtime-external-compiler.patch` | `Config::external_function_compiler`: another compiler may compile defined, validated wasm functions, which then use the System V calling convention (tail calls are turned off); a System V `try_call` treats every register as clobbered when unwinding ([docs/en/12](docs/en/12-llvm-backend.md)) |
-| `wasmtime-wast-llvm.patch` | `GREENT_WAST_LLVM` runs Wasmtime's wast suite with functions compiled by LLVM (`scripts/wasmtime-wast-llvm.sh`, needs LLVM 23; not in CI) |
+| `wasmtime-external-compiler.patch` | `Config::external_function_compiler`: another compiler may compile defined, validated wasm functions, which then use the System V calling convention (tail calls and stack switching are turned off); a System V `try_call` treats every register as clobbered when unwinding ([docs/en/12](docs/en/12-llvm-backend.md)) |
+| `wasmtime-wast-llvm.patch` | `GREENT_WAST_LLVM` runs Wasmtime's wast suite with functions compiled by LLVM (`scripts/wasmtime-wast-llvm.sh`, needs LLVM 23; the `llvm` CI job) |
 
 ## Install
 

@@ -70,7 +70,7 @@ zstd 1.5.7 を 1 スレッドで動かし、時間を 3 通りで比べた。
   - Wasmtime はトラップのとき、wasm のフレームを飛ばしてエントリのトランポリンに戻り、callee-saved レジスタを戻さない。
   - `Tail` ではこれが前提になっていた。`SystemV` に替えたままにすると、トラップの後でホストの Rust コードが壊れた x19 などを使って落ちた（`scripts/check.sh` の trap report）。
 - Cranelift の `SystemV` には、`Tail` にしかない機能がある。
-  - 末尾呼び出し（`return_call` など）が無い。そこで `Config::external_function_compiler` は `wasm_tail_call` を切る。あとで有効にすると、`Engine::new` がエラーを返す。
+  - 末尾呼び出し（`return_call` など）と stack switching が無い（x86_64 の stack switching は i128 の引数で panic する）。そこで `Config::external_function_compiler` は `wasm_tail_call` と `wasm_stack_switching` を切る。あとで有効にすると、`Engine::new` がエラーを返す。
   - 信号を使わないトラップでは、スタックの検査が専用の規約で handler を呼ぶ。この構成（ゲストのデバッグを含む）では、呼び出し規約を `Tail` のままにし、外部のコンパイラを使わない。LLVM はどのみち、この構成の関数を引き受けない。
 - Cranelift の NaN の正規化（`enable_nan_canonicalization`）を有効にしたときも、外部のコンパイラを使わない。
 
@@ -105,11 +105,11 @@ zstd 1.5.7 を 1 スレッドで動かし、時間を 3 通りで比べた。
   - 知らない再配置や外部シンボルがあれば、その関数は Cranelift に回す。
 - LLVM の IR 検査に通らない関数も Cranelift に回す。
 
-**扱わないもの**: SIMD、参照型、データとエレメントのセグメント（`memory.init` など）、memory64、2 個以上の戻り値、epoch の検査（信号での割り込みでなく epoch を使う構成）、燃料、デバッグ、aarch64 以外。これらを使う関数は Cranelift がコンパイルする。末尾呼び出しは、外部のコンパイラを使う Engine では使えない。
+**扱わないもの**: SIMD、参照型、データとエレメントのセグメント（`memory.init` など）、memory64、2 個以上の戻り値、epoch の検査（信号での割り込みでなく epoch を使う構成）、燃料、デバッグ、aarch64 と x86_64 以外。これらを使う関数は Cranelift がコンパイルする。末尾呼び出しと stack switching は、外部のコンパイラを使う Engine では使えない。
 
 ## なぜ安全か
 
-1. **呼び出し規約が一致する**: LLVM（aarch64-linux）と Cranelift の `SystemV` は、どちらも AAPCS に従う。
+1. **呼び出し規約が一致する**: LLVM（aarch64-linux）と Cranelift の `SystemV` は、どちらも AAPCS に従う（x86_64 は下の「x86_64」の節）。
    - レジスタ: x0-x7、v0-v7。
    - レジスタに載りきらない引数: 1 個につき 8 バイトの枠に置く。
    - 呼ばれた側が保存するレジスタ: x19-x28、d8-d15。
@@ -124,8 +124,8 @@ zstd 1.5.7 を 1 スレッドで動かし、時間を 3 通りで比べた。
    - 巻き戻しは上の 2 つ目の変更で正しくなった。
    - ただし、greent や LLVM の誤りで起きた不正なアクセスも、メモリの範囲外のトラップとして報告される。
    - LLVM は、別の番地への store より先に load を実行するよう並べ替えてよい。その load がトラップすると、トラップした後のメモリに、前にあるはずの store が抜けることがありうる。Cranelift はトラップしうるアクセスの順番を変えない。wast では起きていない。
-6. **NaN のビット列**: LLVM は `x - 0.0`、`x * 1.0`、`x / 1.0` などを `x` に畳む。そのため signaling NaN が quiet にならずに返る（wasm の仕様では、結果は quiet bit の立った NaN でなければならない）。メモリの安全には関係しない。直すには LLVM の strict な浮動小数点モードが要り、浮動小数点の最適化がほとんど効かなくなる。
-5. **フレームポインタ**: すべての関数がフレームレコードを作るので、トラップの時の backtrace と Wasmtime のスタックの走査は、今までどおりフレームをたどれる。
+5. **NaN のビット列**: LLVM は `x - 0.0`、`x * 1.0`、`x / 1.0` などを `x` に畳む。そのため signaling NaN が quiet にならずに返る（wasm の仕様では、結果は quiet bit の立った NaN でなければならない）。メモリの安全には関係しない。直すには LLVM の strict な浮動小数点モードが要り、浮動小数点の最適化がほとんど効かなくなる。
+6. **フレームポインタ**: すべての関数がフレームレコードを作るので、トラップの時の backtrace と Wasmtime のスタックの走査は、今までどおりフレームをたどれる。
 
 ## 確かめたこと
 
@@ -139,10 +139,55 @@ zstd 1.5.7 を 1 スレッドで動かし、時間を 3 通りで比べた。
 - `scripts/vendor-wasmtime.sh` で取り直した Wasmtime は、作業していた木と一致した（submodule のテストデータを除く）。
 - Wasmtime の wast（仕様テスト、1,624 件）を LLVM で回した（`scripts/wasmtime-wast-llvm.sh`）。ピン留めしたレジスタを使う構成と使わない構成の両方で、全部通った。
   - LLVM がコンパイルした関数は 10,477 個。残りは SIMD・参照型・memory64・複数の戻り値などで Cranelift に回った。
-  - 末尾呼び出しを使うテストは、LLVM を使わずに回す。
+  - 末尾呼び出しと stack switching を使うテストは、LLVM を使わずに回す。
   - `float_exprs.wast` は、上の NaN のビット列の違いで落ちる。そこで、LLVM を使うときは「落ちるはずのテスト」として扱う。signaling NaN を渡す assert を抜くと、残りは全部通った。
   - 最初に回したときは 24 件落ちた。原因は、上に書いた 4 つ（検証の順番、末尾呼び出しなど `SystemV` で使えない機能、消された load、ページの小さいメモリ）と NaN だった。
 - `guests/wat/preempt-registers.wat` は v128 を使うので Cranelift がコンパイルする。そのため、LLVM のコードでのレジスタの退避と復元は、このテストでは確かめていない。
+
+## x86_64（2026-12-03 に追加）
+
+aarch64 と違う所は `crates/greent-llvm/src/arch.rs` にまとめた。コードはホストの命令セット向けに作る。
+
+| | aarch64 | x86_64 |
+| --- | --- | --- |
+| ターゲットとコードモデル | `aarch64-unknown-linux-gnu`、tiny | `x86_64-unknown-linux-gnu`、small（rip 相対） |
+| ピン留めしたレジスタ | x21（`+reserve-x21`。x18 も予約） | r15（`+reserve-r15`） |
+| トラップの命令 | `udf #番号` | `ud1 番号(%rax), %eax`（バイト列で出す） |
+| トラップの表に載せる命令の先頭 | 4 バイトごと | LLVM の逆アセンブラで拾う |
+| ホストのページの大きさ | 16KB（macOS）、64KB | 4KB |
+
+- 呼び出し規約: どちらも System V。x86_64 では、整数の引数は 6 個までレジスタ、残りは 1 個 8 バイトの枠。呼ばれた側が保存するレジスタは rbx、rbp、r12-r15。
+- データ: x86_64 のジャンプ表は `.rodata` にあり、表の中身がコードを指す。データの側の再配置も解決する。
+- レッドゾーン: x86_64 の System V には sp の下 128 バイトのレッドゾーンがある。信号での割り込みは sp の下に退避するので、`noredzone` で使わせない。
+- `min` / `max`: x86_64 では `llvm.minimum` / `llvm.maximum` が比較と選択になり、signaling NaN をそのまま返す。結果に `llvm.canonicalize` を挟んで quiet にする（aarch64 の `fmin` / `fmax` は quiet にする）。
+
+### 信号での割り込みとベクトルレジスタ（直した）
+
+- 割り込みの退避は、x86_64 の Linux では 512 バイトの FXSAVE 領域（xmm0-15）だけだった。Cranelift は xmm より広いレジスタを使わないので、これで足りていた。
+- LLVM は、ホストの CPU に AVX2 があると ymm（256 ビット）を使う。止めたグリーンスレッドの ymm の上半分が、その間に動いたほかのスレッドや glibc の `memcpy` に書き換えられた。rayon のゲストの答えが、時々ずれた。
+- Linux の x86_64 では、カーネルが信号のフレームに置く XSAVE 領域を、`sw_reserved` にある `extended_size` の大きさのまま退避・復元するようにした（`src/preempt.rs`）。
+  - AVX-512 があると約 2.7KB になる。退避先は止めたスレッドのスタックで、wasm が使える上限（512KB）とスタック（2MB）の間に余裕がある。
+- macOS の x86_64 は FXSAVE の分だけを退避する作りのままなので、LLVM に AVX を使わせない（`-avx`）。
+- aarch64 も、退避するのは 128 ビットの NEON レジスタだけ。SVE のある CPU（Graviton3、Neoverse N2 など）で LLVM が SVE を使わないように、`-sve,-sve2,-sme` を付けた。
+
+### 定数の整列とキャッシュの鍵（CI で見つけて直した）
+
+- 整列: LLVM は ymm の定数を 32 バイトに揃えた `.rodata.cst32` に置き、`vmovaps` で読む（揃っていないと例外になる）。コードとデータの塊を 16 バイト境界としてしか Wasmtime に渡していなかったので、塊がたまたま 32 バイト境界に乗らないと、定数を読んだ所で落ちた（ゲストの `dlmalloc` で `out of bounds memory access`）。塊の整列を、置いたセクションの整列の最大にした。
+  - Rosetta は揃っていない `vmovaps` でも例外にしないので、手元では通っていた。CI の x86_64 で、ほぼ全部のゲストが落ちて分かった。
+- キャッシュの鍵: LLVM はホストの CPU 名と機能に合わせてコードを作るが、Wasmtime のキャッシュの鍵には Cranelift の設定しか入っていなかった。greent-llvm のソースを変えても鍵は変わらなかった。`ExternalFunctionCompiler::cache_key` を足し、LLVM の版、CPU 名と機能、greent-llvm のソースのハッシュ（`build.rs`）を鍵に入れた。
+
+### x86_64 で確かめたこと
+
+Docker の linux/amd64（Apple Silicon の上の Rosetta でエミュレーションする）で、LLVM 23 を入れたイメージ（`scripts/docker/llvm-amd64.Dockerfile`）を作って確かめた。
+
+- `scripts/check.sh`: 既定、`GREENT_LLVM=true`、`GREENT_LLVM=true GREENT_SHARED_INSTANCE=false` で全部通った。
+  - 割り込みを直す前は、rayon のゲストが時々誤った答えを出していた。直した後は 10 回とも正しかった。
+- wast（LLVM）: ピン留めしたレジスタを使う構成で 1,736 件、使わない構成で 1,738 件、全部通った。
+  - Rosetta は巨大な仮想メモリを予約できないので、`WASMTIME_TEST_NO_HOG_MEMORY=1` を付けた。プールのアロケータのテストとメモリを大量に使うテストを除き、線形メモリの予約を小さくする（明示的な境界の検査を通る）。
+  - 最初に回したときは 31 件落ちた。`min` / `max` の NaN と、stack switching（Linux の x86_64 だけで動くテスト）だった。
+- 整列を直した後、qemu-user で CPU を変えて、threads-basic（EPYC-Rome、EPYC-Milan、Cascade Lake）と rayon、stress（EPYC-Milan、Cascade Lake）が通った。キャッシュは CPU ごとに別の項目になった（直す前は、どれも `dlmalloc` で落ちた）。
+- CI に `llvm` のジョブを足した（Linux の x86_64 と arm64）。本物の CPU で、`check.sh` と wast（予約を減らさない）を回す。
+- エミュレーションの上なので、x86_64 の速さは測っていない。
 
 ## 結果
 
@@ -169,5 +214,5 @@ zstd（Wasmtime のソースを連結した 143MB、`-12`）を Apple M5 Pro で
 ## 残り
 
 - wasm2c との差（約 4%）。
-- 2 個以上の戻り値、SIMD、x86_64。
+- 2 個以上の戻り値、SIMD。
 - signaling NaN を quiet にすること（必要になったら）。

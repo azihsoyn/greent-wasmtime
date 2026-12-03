@@ -36,13 +36,20 @@ struct Saved {
     fpcr: u32,
     vregs: [u128; 32],
 }
-/// The general registers and the legacy FXSAVE area (x87, MXCSR, xmm0-15);
-/// wasm uses no wider vector registers. Linux honours this area on return.
+/// The general registers, then the kernel's FP area (`fp_len` bytes): the
+/// whole XSAVE area, since code from LLVM (docs/12) uses ymm and zmm. Linux
+/// honours this area on return.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[repr(C, align(16))]
 struct Saved {
     gregs: [libc::greg_t; 23],
-    fp: libc::_libc_fpstate,
+    fp_len: usize,
+}
+
+/// Bytes `save` writes below the stack pointer.
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+unsafe fn saved_size(_cx: *mut libc::c_void) -> usize {
+    std::mem::size_of::<Saved>()
 }
 
 /// Whether this build can preempt asynchronously.
@@ -97,7 +104,7 @@ extern "C" fn handler(_sig: libc::c_int, _info: *mut libc::siginfo_t, cx: *mut l
         }
         // Room for the copy below the interrupted stack pointer, aligned for
         // the call `redirect` sets up.
-        let area = (sp - std::mem::size_of::<Saved>()) & !15;
+        let area = (sp - saved_size(cx)) & !15;
         save(cx, area as *mut Saved);
         redirect(cx, area);
     }
@@ -251,12 +258,41 @@ unsafe fn pc_and_sp(cx: *mut libc::c_void) -> (usize, usize) {
     (g[libc::REG_RIP as usize] as usize, g[libc::REG_RSP as usize] as usize)
 }
 
+/// The size of the kernel's FP area for this signal: the XSAVE area with
+/// every enabled component when `sw_reserved` says so, else the 512-byte
+/// FXSAVE area.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+unsafe fn fp_len(fp: *const u8) -> usize {
+    // `struct _fpx_sw_bytes` at the end of the FXSAVE area (asm/sigcontext.h).
+    const SW_RESERVED: usize = 464;
+    const FP_XSTATE_MAGIC1: u32 = 0x4650_5853;
+    unsafe {
+        let magic1 = fp.add(SW_RESERVED).cast::<u32>().read_unaligned();
+        if magic1 == FP_XSTATE_MAGIC1 {
+            // `extended_size`, including the trailing `FP_XSTATE_MAGIC2`.
+            fp.add(SW_RESERVED + 4).cast::<u32>().read_unaligned() as usize
+        } else {
+            512
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+unsafe fn saved_size(cx: *mut libc::c_void) -> usize {
+    unsafe {
+        let fp = (*(cx as *mut libc::ucontext_t)).uc_mcontext.fpregs.cast::<u8>();
+        std::mem::size_of::<Saved>() + fp_len(fp)
+    }
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 unsafe fn save(cx: *mut libc::c_void, area: *mut Saved) {
     unsafe {
         let uc = &*(cx as *mut libc::ucontext_t);
-        (&raw mut (*area).gregs).write(uc.uc_mcontext.gregs);
-        (&raw mut (*area).fp).write(std::ptr::read(uc.uc_mcontext.fpregs));
+        let fp = uc.uc_mcontext.fpregs.cast::<u8>();
+        let len = fp_len(fp);
+        area.write(Saved { gregs: uc.uc_mcontext.gregs, fp_len: len });
+        std::ptr::copy_nonoverlapping(fp, area.add(1).cast::<u8>(), len);
     }
 }
 
@@ -264,8 +300,14 @@ unsafe fn save(cx: *mut libc::c_void, area: *mut Saved) {
 unsafe fn put_back(cx: *mut libc::c_void, saved: &Saved) {
     unsafe {
         let uc = &mut *(cx as *mut libc::ucontext_t);
+        let fp = uc.uc_mcontext.fpregs.cast::<u8>();
+        // Both signals come to the same process, with the same components.
+        if fp_len(fp) != saved.fp_len {
+            std::process::abort();
+        }
         uc.uc_mcontext.gregs = saved.gregs;
-        std::ptr::write(uc.uc_mcontext.fpregs, std::ptr::read(&saved.fp));
+        let from = (saved as *const Saved).add(1).cast::<u8>();
+        std::ptr::copy_nonoverlapping(from, fp, saved.fp_len);
     }
 }
 

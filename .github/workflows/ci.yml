@@ -149,3 +149,65 @@ jobs:
 
       - name: wast suite with the pinned store context
         run: CARGO_TARGET_DIR="$PWD/target-wast" scripts/wasmtime-wast.sh
+
+  # Wasm functions compiled by LLVM (docs/12): the correctness battery and
+  # Wasmtime's wast suite. The arm64 runners have SVE2, which LLVM must not use.
+  llvm:
+    name: llvm (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      LLVM_SYS_231_PREFIX: /usr/lib/llvm-23
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown --target wasm32-wasip1 --target wasm32-wasip1-threads
+          rustup default "$RUST_TOOLCHAIN"
+
+      # LLVM 23 from apt.llvm.org's signed repository.
+      - name: Install LLVM 23
+        run: |
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends llvm-23-dev libpolly-23-dev
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+            target-wast-llvm
+            guests/*/target
+          key: llvm-${{ matrix.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'guests/*/Cargo.lock', 'patches/**', 'scripts/vendor-wasmtime.sh') }}
+
+      - name: Vendor patched wasmtime
+        run: scripts/vendor-wasmtime.sh
+
+      - name: Build greent with LLVM
+        run: cargo build --release --locked --features llvm
+
+      - name: Build guests
+        run: |
+          for g in threads-basic stress wasi-fs net-echo rayon; do
+            (cd "guests/$g" && cargo build --release --locked --target wasm32-wasip1-threads)
+          done
+          for g in wasi-fs net-echo; do
+            (cd "guests/$g" && cargo build --release --locked --target wasm32-wasip1)
+          done
+
+      - name: Correctness battery with LLVM
+        run: GREENT_LLVM=true scripts/check.sh 1
+
+      - name: Correctness battery with LLVM and an instance per thread
+        run: GREENT_LLVM=true GREENT_SHARED_INSTANCE=false scripts/check.sh 1
+
+      - name: wast suite with LLVM
+        run: CARGO_TARGET_DIR="$PWD/target-wast-llvm" scripts/wasmtime-wast-llvm.sh

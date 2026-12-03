@@ -65,7 +65,7 @@ diff --git a/cranelift/codegen/src/isa/x64/abi.rs b/cranelift/codegen/src/isa/x6
 diff --git a/crates/environ/src/compile/mod.rs b/crates/environ/src/compile/mod.rs
 --- a/crates/environ/src/compile/mod.rs
 +++ b/crates/environ/src/compile/mod.rs
-@@ -31,6 +31,38 @@
+@@ -31,6 +31,42 @@
  pub use self::stack_maps::*;
  pub use self::trap_encoding::*;
  
@@ -85,6 +85,10 @@ diff --git a/crates/environ/src/compile/mod.rs b/crates/environ/src/compile/mod.
 +        index: DefinedFuncIndex,
 +        body: wasmparser::FunctionBody<'_>,
 +    ) -> Option<ExternalCode>;
++
++    /// What the generated code depends on besides Wasmtime's configuration
++    /// (the compiler's version, the target CPU), for the cache key.
++    fn cache_key(&self) -> String;
 +}
 +
 +/// greent patch: machine code from an [`ExternalFunctionCompiler`].
@@ -104,7 +108,7 @@ diff --git a/crates/environ/src/compile/mod.rs b/crates/environ/src/compile/mod.
  /// An error while compiling WebAssembly to machine code.
  #[derive(Debug)]
  pub enum CompileError {
-@@ -155,6 +187,12 @@
+@@ -155,6 +191,12 @@
  
      /// Enables or disables wmemcheck during runtime according to the wmemcheck CLI flag.
      fn wmemcheck(&mut self, _enable: bool) {}
@@ -408,7 +412,21 @@ diff --git a/crates/wasmtime/src/config.rs b/crates/wasmtime/src/config.rs
          }
      }
  
-@@ -815,6 +818,24 @@
+@@ -316,6 +319,13 @@
+         self.compiler_config.is_some()
+     }
+ 
++    /// greent patch: the external compiler's part of the cache key.
++    #[cfg(any(feature = "cranelift", feature = "winch"))]
++    pub(crate) fn external_cache_key(&self) -> Option<String> {
++        let external = self.compiler_config.as_ref()?.external.as_ref()?;
++        Some(external.cache_key())
++    }
++
+     #[track_caller]
+     #[cfg(any(feature = "cranelift", feature = "winch"))]
+     fn compiler_config_mut(&mut self) -> &mut CompilerConfig {
+@@ -815,6 +825,26 @@
          self
      }
  
@@ -416,9 +434,10 @@ diff --git a/crates/wasmtime/src/config.rs b/crates/wasmtime/src/config.rs
 +    /// can (Cranelift compiles the rest). Wasm functions then use the
 +    /// platform's C calling convention.
 +    ///
-+    /// Cranelift has no tail calls in that convention, so this also turns off
-+    /// `wasm_tail_call`; turning it back on makes `Engine::new` fail. Without
-+    /// signals-based traps the external compiler is not used.
++    /// Cranelift has no tail calls or stack switching in that convention, so
++    /// this also turns off `wasm_tail_call` and `wasm_stack_switching`;
++    /// turning either back on makes `Engine::new` fail. Without signals-based
++    /// traps the external compiler is not used.
 +    #[cfg(feature = "cranelift")]
 +    pub fn external_function_compiler(
 +        &mut self,
@@ -427,13 +446,14 @@ diff --git a/crates/wasmtime/src/config.rs b/crates/wasmtime/src/config.rs
 +        self.compiler_config_mut().external = Some(compiler);
 +        self.tunables.external_wasm_abi = Some(true);
 +        self.wasm_tail_call(false);
++        self.wasm_features(WasmFeatures::STACK_SWITCHING, false);
 +        self
 +    }
 +
      /// XXX: MMU interruption is not yet fully landed; this config flag, not yet
      /// plumbed through to the CLI, serves as a feature flag that keeps its
      /// landed portions from kicking in.
-@@ -2921,6 +2942,20 @@
+@@ -2921,6 +2951,20 @@
  
          self.tunables.configure(&mut tunables);
  
@@ -445,8 +465,8 @@ diff --git a/crates/wasmtime/src/config.rs b/crates/wasmtime/src/config.rs
 +                tunables.external_wasm_abi = false;
 +            } else {
 +                ensure!(
-+                    !features.contains(WasmFeatures::TAIL_CALL),
-+                    "tail calls are not supported with an external function compiler"
++                    !features.intersects(WasmFeatures::TAIL_CALL | WasmFeatures::STACK_SWITCHING),
++                    "tail calls and stack switching are not supported with an external function compiler"
 +                );
 +            }
 +        }
@@ -454,7 +474,7 @@ diff --git a/crates/wasmtime/src/config.rs b/crates/wasmtime/src/config.rs
          // greent patch: an instance shared by several stores must not be
          // written while running, and lazy table init writes its tables.
          if tunables.pinned_store_context {
-@@ -3375,6 +3410,9 @@
+@@ -3375,6 +3419,9 @@
          }
  
          compiler.wmemcheck(self.compiler_config_mut().wmemcheck);
@@ -464,6 +484,17 @@ diff --git a/crates/wasmtime/src/config.rs b/crates/wasmtime/src/config.rs
  
          let compiler = compiler.build()?;
  
+diff --git a/crates/wasmtime/src/compile/code_builder.rs b/crates/wasmtime/src/compile/code_builder.rs
+--- a/crates/wasmtime/src/compile/code_builder.rs
++++ b/crates/wasmtime/src/compile/code_builder.rs
+@@ -859,6 +859,7 @@
+         self.0.tunables().hash(hasher);
+         self.0.features().hash(hasher);
+         config.wmemcheck.hash(hasher);
++        config.external_cache_key().hash(hasher);
+ 
+         // Catch accidental bugs of reusing across crate versions.
+         config.module_version.hash(hasher);
 diff --git a/crates/wasmtime/src/engine/serialization.rs b/crates/wasmtime/src/engine/serialization.rs
 --- a/crates/wasmtime/src/engine/serialization.rs
 +++ b/crates/wasmtime/src/engine/serialization.rs
