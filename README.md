@@ -59,7 +59,7 @@ With 18 workers, greent echoes faster than the native thread-per-connection serv
 
   With an epoch check in every loop (`GREENT_ASYNC_PREEMPTION=false`) the same run takes 745 / 322 / 240 ms: zstd's inner loops are only 15-20 instructions long. greent stops threads with a signal instead ([docs/en/10](docs/en/10-async-preemption-design.md)). In an earlier run Wasmtime 46, which does not preempt, took 702 / 291 / 233 ms.
 
-  Built with `--features llvm` (LLVM 23) and run with `GREENT_LLVM=true`, greent compiles the functions with LLVM instead of Cranelift: in another session `-T1` went from 655 to 591 ms and `-T8` from 231 to 211 ms (native: 448 / 146 ms), with 21% fewer instructions. Most of what is left is wasm32 itself, such as 32-bit `size_t` ([docs/en/12](docs/en/12-llvm-backend.md)).
+  Built with `--features llvm` (LLVM 23) and run with `GREENT_LLVM=true`, greent compiles the functions with LLVM instead of Cranelift: in another session `-T1` went from 655 to 591 ms and `-T8` from 231 to 211 ms (native: 448 / 146 ms), with 21% fewer instructions. Most of what is left is wasm32 itself, such as 32-bit `size_t` ([docs/en/12](docs/en/12-llvm-backend.md)). On QuickJS running Octane, LLVM's code reaches 0.85 of native speed and Cranelift's 0.67, and LLVM runs 4% fewer instructions than the same wasm through wasm2c ([docs/en/13](docs/en/13-quickjs.md)).
 - **rayon**: parallel iterators, a parallel sort, `join`, `scope`, `broadcast` and nested thread pools run unchanged (`guests/rayon`). WASI cannot report the number of CPUs, so rayon starts one thread unless `RAYON_NUM_THREADS` is set (`greent --env RAYON_NUM_THREADS=8 ...`).
 
 CI builds both and runs them in `scripts/check.sh`.

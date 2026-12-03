@@ -1900,32 +1900,8 @@ impl<'a> T<'a> {
     unsafe fn emit(&mut self) -> R<ExternalCode> {
         unsafe {
             LLVMDisposeBuilder(self.b);
-            let triple = c("aarch64-unknown-linux-gnu");
-            let mut target = ptr::null_mut();
-            let mut err = ptr::null_mut();
-            if LLVMGetTargetFromTriple(triple.as_ptr(), &mut target, &mut err) != 0 {
-                bail!("target: {}", take_msg(err));
-            }
-            let cpu = LLVMGetHostCPUName();
-            let host = take_msg(LLVMGetHostCPUFeatures());
-            // x18 is the platform register on macOS; x21 holds the store
-            // context with the pinned register. (An empty item crashes LLVM.)
-            let features: Vec<&str> = host
-                .split(',')
-                .chain(["+reserve-x18", "+reserve-x21", "+lse", "-outline-atomics"])
-                .filter(|f| !f.is_empty())
-                .collect();
-            let features = c(&features.join(","));
-            let tm = LLVMCreateTargetMachine(
-                target,
-                triple.as_ptr(),
-                cpu,
-                features.as_ptr(),
-                LLVMCodeGenOptLevel::LLVMCodeGenLevelAggressive,
-                LLVMRelocMode::LLVMRelocPIC,
-                LLVMCodeModel::LLVMCodeModelTiny,
-            );
-            LLVMDisposeMessage(cpu);
+            let triple = c(TRIPLE);
+            let tm = target_machine()?;
             let dl = LLVMCreateTargetDataLayout(tm);
             LLVMSetModuleDataLayout(self.m, dl);
             LLVMSetTarget(self.m, triple.as_ptr());
@@ -1939,7 +1915,6 @@ impl<'a> T<'a> {
             ) != 0
             {
                 let m = take_msg(msg);
-                LLVMDisposeTargetMachine(tm);
                 bail!("invalid IR: {m}");
             }
             let opts = LLVMCreatePassBuilderOptions();
@@ -1950,7 +1925,6 @@ impl<'a> T<'a> {
             if !e.is_null() {
                 let m = llvm_sys::error::LLVMGetErrorMessage(e);
                 let s = take_msg(m);
-                LLVMDisposeTargetMachine(tm);
                 bail!("passes: {s}");
             }
             if let Ok(dir) = std::env::var("GREENT_LLVM_DUMP") {
@@ -1970,10 +1944,8 @@ impl<'a> T<'a> {
             ) != 0
             {
                 let m = take_msg(err);
-                LLVMDisposeTargetMachine(tm);
                 bail!("codegen: {m}");
             }
-            LLVMDisposeTargetMachine(tm);
             let start = LLVMGetBufferStart(buf) as *const u8;
             let len = LLVMGetBufferSize(buf);
             let obj = std::slice::from_raw_parts(start, len).to_vec();
@@ -1981,6 +1953,56 @@ impl<'a> T<'a> {
             LLVMDisposeModule(self.m);
             link(&obj, self.translation.module_index())
         }
+    }
+}
+
+const TRIPLE: &str = "aarch64-unknown-linux-gnu";
+
+thread_local! {
+    // One per compiling thread, never freed: creating it (and its subtarget)
+    // for every function took 8% of the compile time.
+    static TARGET_MACHINE: std::cell::Cell<Option<TargetMachine>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[derive(Clone, Copy)]
+struct TargetMachine(LLVMTargetMachineRef);
+
+/// This thread's target machine. Each function is its own module and context,
+/// and the target machine holds no state from one compilation to the next.
+unsafe fn target_machine() -> R<LLVMTargetMachineRef> {
+    if let Some(tm) = TARGET_MACHINE.get() {
+        return Ok(tm.0);
+    }
+    unsafe {
+        let triple = c(TRIPLE);
+        let mut target = ptr::null_mut();
+        let mut err = ptr::null_mut();
+        if LLVMGetTargetFromTriple(triple.as_ptr(), &mut target, &mut err) != 0 {
+            bail!("target: {}", take_msg(err));
+        }
+        let cpu = LLVMGetHostCPUName();
+        let host = take_msg(LLVMGetHostCPUFeatures());
+        // x18 is the platform register on macOS; x21 holds the store
+        // context with the pinned register. (An empty item crashes LLVM.)
+        let features: Vec<&str> = host
+            .split(',')
+            .chain(["+reserve-x18", "+reserve-x21", "+lse", "-outline-atomics"])
+            .filter(|f| !f.is_empty())
+            .collect();
+        let features = c(&features.join(","));
+        let tm = LLVMCreateTargetMachine(
+            target,
+            triple.as_ptr(),
+            cpu,
+            features.as_ptr(),
+            LLVMCodeGenOptLevel::LLVMCodeGenLevelAggressive,
+            LLVMRelocMode::LLVMRelocPIC,
+            LLVMCodeModel::LLVMCodeModelTiny,
+        );
+        LLVMDisposeMessage(cpu);
+        TARGET_MACHINE.set(Some(TargetMachine(tm)));
+        Ok(tm)
     }
 }
 

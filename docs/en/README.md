@@ -16,3 +16,4 @@ English translations of the notes in `docs/` (the Japanese originals). They are 
 | [10 Preemption by signal](10-async-preemption-design.md) | What the epoch check costs in short loops, stopping wasm with SIGURG and restoring every register, why that is safe, and the results |
 | [11 Less memory per waiting thread](11-per-thread-memory.md) | What a waiting thread still costs, saved stacks as differences from a template, a module registry shared between stores, and a flaw in the earlier memory measurements |
 | [12 Compiling wasm functions with LLVM](12-llvm-backend.md) | How much of the gap to native is wasm32 and how much Cranelift, why tuning Cranelift did not help, and an LLVM back end for defined functions plugged into Wasmtime |
+| [13 Running JavaScript with QuickJS](13-quickjs.md) | Octane on QuickJS natively and on greent, where the gap comes from (dispatch, spills, wasm32 addressing), a comparison with wasm2c, and LLVM's compile time |
