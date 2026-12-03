@@ -109,8 +109,8 @@ wasmtime のソースを、コード生成、実行時、ホスト関数とフ�
    - テーブルの遅延初期化は、wasmtime の設定（`table_lazy_init(false)`）で切る。
    - `ref.func` の関数参照（`VMFuncRef`）の遅延初期化は、インスタンス化のときに全部初期化しておき、生成コードは書き込まない。
    - `data.drop` は、atomic な書き込みにする（wasi-libc は、最初のスレッドがメモリを初期化した後に 1 回だけ使う）。
-   - `table.set`、`table.grow`、`table.fill`、`table.copy`、`table.init`、`elem.drop` を含むモジュールは、共有しない（今の作りで動かす）。greent が命令を読む時に見つける（`rewrite.rs`）。
-   - 書き換え可能なグローバル変数が枠（4 つ）に収まらない、v128 のものがある、共有メモリでないメモリがある、のどれかに当たるモジュールも共有しない。wasmtime の `Module::check_shareable_instance` が判定し、`Store::adopt_shared_module` もこれで拒否する。
+   - `table.set`、`table.grow`、`table.fill`、`table.copy`、`table.init`、`elem.drop` を含むモジュールは、テーブルと passive な要素セグメントをスレッドごとに持つ（下の「スレッドごとのテーブル」）。
+   - 共有メモリでないメモリがあるモジュールは共有しない。wasmtime の `Module::check_shareable_instance` が判定し、`Store::adopt_shared_module` もこれで拒否する。
 4. **スレッドの生成**: `thread-spawn` は、新しい Store（今と同じ）を作るが、インスタンス化はしない。共有 Instance の関数を、新しい Store の文脈で呼ぶ入口を足す。
 5. **トラップとバックトレース**: プログラムカウンタからモジュールを探すのに Store のモジュール登録表を使っている。スレッドの Store にも、共有 Instance のモジュールを登録する（インスタンス化はしない）。
 
@@ -127,15 +127,26 @@ wasmtime のソースを、コード生成、実行時、ホスト関数とフ�
 各段階で全テストを通し、速さとメモリを測る。
 
 1. **ThreadCtx と予約レジスタ**: Store と Instance はスレッドごとのまま、実行中の状態とグローバル変数だけを ThreadCtx に移す。速さが落ちないこと（予約レジスタで、生成コードが使えるレジスタが 1 本減る）と、仕様テストが通ることを確かめる。
-2. **Instance の共有**（上の「段階 2 の見直し」）: Store はスレッドごとのまま、Instance を 1 つにする。ホスト関数と組み込み関数は、予約レジスタから自分の Store を見つける。対象外の命令を含むモジュールは、今の作りに戻す。
+2. **Instance の共有**（上の「段階 2 の見直し」）: Store はスレッドごとのまま、Instance を 1 つにする。ホスト関数と組み込み関数は、予約レジスタから自分の Store を見つける。共有メモリでないメモリを持つモジュールは、今の作りに戻す。
 3. **Store を小さくする**: スレッドの Store が実際に使うものだけを残す。`GcStore` を Box に入れて 160 バイト減らした。残りは「結果」の表。
 4. **測定**: メモリ、spawn、pingpong、C10K、zstd を、今の作りと比べる。
+5. **wasmtime の機能との組み合わせ**: 予約レジスタの設定は、コンポーネントモデルを有効にしたビルドでも使える。Pulley、Winch、aarch64 と x86_64 以外のアーキテクチャは拒否する。テーブルの遅延初期化は、予約レジスタの設定では切る（共有 Instance のテーブルに実行中に書かないため）。
+
+### スレッドごとのグローバル変数とテーブル（2026-12-03 追記）
+
+- **グローバル変数**: メモリが全部共有メモリのモジュールでは、書き換え可能なグローバル変数を全部スレッドごとにする（数と型の制限なし。v128 も入る）。最初の 4 つは `VMStoreContext` の中、5 つ目からは Store が確保する領域（`thread_globals_overflow`）に置く。共有メモリを持たないモジュールは、今までどおり vmctx に置くので、1 つの Store にいくつでも作れる。
+- **テーブル**: メモリが全部共有メモリで、テーブルを書き換える命令を含むモジュールは `per_thread_tables` になる（wasmtime がモジュールを読む時に判定する）。
+  - 生成コードは、定義したテーブルを `VMStoreContext` の `thread_tables` から引く（予約レジスタから始まる読み込みの連鎖）。
+  - Instance を作った Store は、`thread_tables` に Instance 自身のテーブルの定義を指させるので、今までどおりの経路で動く。
+  - ほかの Store は、インスタンス化の直後に取った写し（`Instance::thread_template`）から、自分用のテーブルと passive な要素セグメントを作る（`adopt_shared_module`）。wasi-threads で新しい Instance を作った時と同じ初期状態になる。funcref のテーブルだけ扱う（greent は GC の型を受け付けないので、ほかの型は来ない）。
+  - `table.grow`、passive な要素セグメントの長さと先頭、`elem.drop` の組み込み関数は、別の Store の Instance を渡されたら、呼んだ Store の写しを使う。
 
 ## 結果（2026-12-03）
 
 段階 1 と 2 を実装した。設定は `GREENT_PINNED_REG=true`（段階 1 だけ）と `GREENT_SHARED_INSTANCE=true`（段階 1 と 2）で、どちらも既定では切ってある。
 
 - テスト: `scripts/check.sh`（163 本）と `cargo test` が、既定、段階 1 だけ、段階 1 と 2 の 3 つの設定で通る。CI の bench（Linux x86_64、Linux aarch64、macOS）も 3 環境で通る。
+- メインの Store は、それを使うスレッドの Store が全部無くなった時に解放する（参照カウント）。実行の終わりには、使い回し用に取っておいたスレッドの Store も捨てる。
 - メモリ（Linux、Docker、ゲストのスタック 64KB、待っているスレッド 1 本あたり、08 と同じ測り方）:
 
   | | 1 本あたり |
@@ -147,8 +158,18 @@ wasmtime のソースを、コード生成、実行時、ホスト関数とフ�
 
   既定は main と揺れの範囲（±0.3KB）で同じ。共有 Instance で 1 本あたり 2.4〜3.2KB 減る。README の greent 12.8KB は、今の Docker の環境では main でも再現しなかった（原因は未確認）。
 - 速さ: spawn、pingpong、mandel、zstd とも、3 つの設定で誤差の範囲。予約レジスタで 1 本減るレジスタも、aarch64 と x86_64 の mandel と zstd で差が出なかった。
-- 共有できないモジュール（テーブルを書き換える、書き換え可能なグローバル変数が 5 つある）は、理由を表示して今の作りで動く。`scripts/check.sh` が `guests/wat/` の 2 つで確かめ、CI は共有 Instance でもテスト一式を回す。
-- まだやっていない確かめ方: wasmtime の仕様テストを予約レジスタの設定で流すこと、ThreadSanitizer、shuttle のモデル、わざとバグを入れて捕まるかの確認。
+- テーブルを書き換えるモジュールも、書き換え可能なグローバル変数が 5 つ以上あるモジュールも、共有 Instance で動く。`scripts/check.sh` が `guests/wat/` の `writes-table.wat`、`five-mutable-globals.wat`、`thread-globals.wat`、`thread-tables.wat` で確かめ、CI は共有 Instance でもテスト一式を回す。
+
+### 確かめ方の結果
+
+- **wasmtime の wast テスト**（仕様、wasmtime 独自、コンポーネントモデル）: 予約レジスタの設定で 1626 本中 1624 本が通る（`scripts/wasmtime-wast.sh`、CI の Linux x86_64 と aarch64）。除外した `fuel/costs.wast` の 2 本は、予約レジスタなしでもテーブルの遅延初期化を切ると同じように失敗する（wasmtime のテストが遅延初期化を前提にしている）。スクリプトはこれも毎回確かめる。このテストで次の不具合を見つけて直した。
+  - コンポーネントから wasm に入る時、呼び出し元の vmctx がコンポーネント用のレイアウトなのに、コアの vmctx として Store の文脈を読んでいた。呼び出し元がコアの vmctx の時だけ、そこから取るようにした。
+  - wasm の中で例外を捕まえる時、handler へ直接飛ぶので、途中の Rust の関数が使った予約レジスタが戻らなかった（`throw_ref.wast` が止まらなかった）。飛ぶ処理（aarch64 と x86_64 のアセンブリ）で予約レジスタを設定し直す。ほかのアーキテクチャでは予約レジスタの設定そのものを拒否する。
+  - 書き換え可能なグローバル変数を持つ Instance を、1 つの Store に 2 つ作れなかった。スレッドごとにするのを、共有メモリを持つモジュールだけにした。
+- **わざとバグを入れる確認**: 5 つ目以降のグローバル変数を共有の vmctx に置く、テーブルを共有の Instance から引く、の 2 つで、`thread-globals.wat` と `thread-tables.wat` がそれぞれ失敗した（直した版は通る）。
+- **トラップの報告**: スレッドでトラップした時の報告（関数名入りのバックトレースと終了コード）が、既定と共有 Instance で同じになることを `check.sh` が比べる。
+- **ThreadSanitizer**: ファイバーの切り替えを TSan に知らせる処理（`--cfg greent_tsan`、`patches/wasmtime-fiber-tsan.patch`）を足したが、スレッドを使うと既定の設定でも TSan が落ちる（macOS ではファイバーの開始の所、Docker の Linux aarch64 では TSan の初期化、GitHub の Linux x86_64 ではセグメンテーション違反）。greent の handoff、スタックを詰める処理、スタックの使い回しを切っても同じで、スレッドを使わないモジュールは通る。TSan が見えるのはホスト側の Rust のコードだけでもあるので、ここで止めた。CI のステップ（`scripts/tsan.sh`）は調査用に残し、失敗しても CI を止めない。
+- **shuttle のモデル**: 今回の変更は、新しい同期の仕組み（ロックや atomic を組み合わせた手順）を足していない。共有 Instance に書くのは atomic な 1 命令（`data.drop`）だけで、ほかは Store ごとの状態なので、モデルにする対象がない。
 
 実装で分かったこと:
 

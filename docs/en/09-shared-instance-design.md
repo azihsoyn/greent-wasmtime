@@ -109,8 +109,8 @@ Expected memory: no Instance and VMContext (1.8 KB) and no memory-import Instanc
    - Lazy table initialisation is turned off (`table_lazy_init(false)`).
    - Function references (`VMFuncRef`) are all written at instantiation, and `ref.func` no longer writes them.
    - `data.drop` is an atomic store (wasi-libc uses it once, after the first thread initialised memory).
-   - Modules with `table.set`, `table.grow`, `table.fill`, `table.copy`, `table.init` or `elem.drop` are not shared (they run as today). greent finds them while reading the code (`rewrite.rs`).
-   - Modules whose mutable globals do not fit the four per-thread slots, that have a mutable v128 global, or that have a memory that is not shared, are not shared either. Wasmtime's `Module::check_shareable_instance` decides, and `Store::adopt_shared_module` refuses them too.
+   - Modules with `table.set`, `table.grow`, `table.fill`, `table.copy`, `table.init` or `elem.drop` keep their tables and passive element segments per thread (see "Per-thread globals and tables" below).
+   - Modules with a memory that is not shared are not shared. Wasmtime's `Module::check_shareable_instance` decides, and `Store::adopt_shared_module` refuses them too.
 4. **Spawning.** `thread-spawn` creates a new Store (as today) but does not instantiate the module; it calls the shared Instance's function from the new Store.
 5. **Traps and backtraces.** Mapping a program counter to a module uses the Store's module registry, so the thread's Store registers the shared Instance's module (without instantiating it).
 
@@ -127,9 +127,19 @@ Expected memory: no Instance and VMContext (1.8 KB) and no memory-import Instanc
 Every stage passes all tests and is measured for speed and memory.
 
 1. **ThreadCtx and the pinned register**: keep a Store and an Instance per thread and move only the execution state and the mutable globals into the ThreadCtx. Check that speed does not drop (the pinned register leaves generated code one register fewer) and that the spec tests pass.
-2. **Sharing the Instance** (the revised stage 2 above): keep a Store per thread and use one Instance. Host calls and builtins find their Store from the pinned register. Modules with excluded instructions fall back to today's design.
+2. **Sharing the Instance** (the revised stage 2 above): keep a Store per thread and use one Instance. Host calls and builtins find their Store from the pinned register. Modules with a memory that is not shared fall back to today's design.
 3. **A smaller Store**: keep only what a thread's Store actually uses. Boxing `GcStore` saved 160 bytes; the rest is in the table under Results.
 4. **Measurement**: memory, spawn, pingpong, C10K and zstd against today's design.
+5. **Combining with other Wasmtime features**: the pinned store context also works in builds with the component model. Pulley, Winch and architectures other than aarch64 and x86_64 are refused. Lazy table initialisation is turned off with the pinned store context (so nothing writes a shared instance's tables while running).
+
+### Per-thread globals and tables (added 2026-12-03)
+
+- **Globals**: in a module whose memories are all shared, every mutable global is per thread (any number, any type, v128 too). The first four live in the `VMStoreContext`, the rest in memory the store allocates (`thread_globals_overflow`). Modules without a shared memory keep them in the vmctx as before, so a store can hold any number of them.
+- **Tables**: a module whose memories are all shared and whose code writes tables is `per_thread_tables` (Wasmtime decides while reading the module).
+  - Generated code reaches its defined tables through the `VMStoreContext`'s `thread_tables` (a load chain that starts at the pinned register).
+  - The store that created the instance points `thread_tables` at the instance's own table definitions, so it runs as before.
+  - Other stores build their own tables and passive element segments from a snapshot taken right after instantiation (`Instance::thread_template`) in `adopt_shared_module`: the same starting state as a new wasi-threads instance. Only funcref tables are handled (greent refuses GC types, so no others arrive).
+  - The `table.grow`, passive-segment length and base, and `elem.drop` builtins use the calling store's copies when given another store's instance.
 
 ## Results (2026-12-03)
 
@@ -147,8 +157,19 @@ Stages 1 and 2 are implemented, behind `GREENT_PINNED_REG=true` (stage 1 only) a
 
   The default matches main within the noise (±0.3 KB). The shared instance saves 2.4-3.2 KB per thread. The README's 12.8 KB for greent did not reproduce in today's Docker environment, not even on main (cause not checked).
 - Speed: spawn, pingpong, mandel and zstd are within noise in all three settings. Losing one register to the pinned register made no difference to mandel or zstd on aarch64 or x86_64.
-- Modules that cannot be shared (one writes a table, one has five mutable globals) print why and run as today. `scripts/check.sh` checks both with the modules in `guests/wat/`, and CI also runs the battery with a shared instance.
-- Not yet done: Wasmtime's spec tests with the pinned register, ThreadSanitizer, a shuttle model, and planting bugs to see the tests catch them.
+- Modules that write tables and modules with five or more mutable globals run with a shared instance. `scripts/check.sh` checks them with `writes-table.wat`, `five-mutable-globals.wat`, `thread-globals.wat` and `thread-tables.wat` in `guests/wat/`, and CI also runs the battery with a shared instance.
+- The main store is dropped once no thread's store runs its instance (reference counting). At the end of a run, pooled thread stores are dropped too.
+
+### How it was checked
+
+- **Wasmtime's wast suite** (spec, Wasmtime's own, component model): 1624 of 1626 tests pass with the pinned store context (`scripts/wasmtime-wast.sh`, in CI on Linux x86_64 and aarch64). The two skipped `fuel/costs.wast` tests also fail without the pinned register once lazy table initialisation is off (the test assumes it on); the script checks that every time. The suite found these bugs, now fixed:
+  - Entering wasm from a component read the store context from the caller's vmctx as a core vmctx, though a component's has another layout. Now only a core caller's vmctx is used.
+  - Catching an exception in wasm jumps straight to the handler, so the pinned register stayed whatever the skipped Rust frames left (`throw_ref.wast` never ended). The jump (aarch64 and x86_64 assembly) now sets it again; other architectures refuse the pinned store context.
+  - A store could not hold two instances with mutable globals. Only modules with a shared memory keep per-thread globals now.
+- **Planted bugs**: keeping the globals past the fourth in the shared vmctx, and reading tables from the shared instance, each make `thread-globals.wat` and `thread-tables.wat` fail (the real code passes).
+- **Trap reports**: `check.sh` compares the report of a trap on a spawned thread (backtrace with function names, exit code) with and without a shared instance.
+- **ThreadSanitizer**: fiber switches are announced to TSan (`--cfg greent_tsan`, `patches/wasmtime-fiber-tsan.patch`), but with threads TSan still crashes in the default mode too (macOS at fiber start, Docker's Linux aarch64 at TSan's own startup, GitHub's Linux x86_64 with a segfault), also with handoff, compaction and the stack cache off; single-threaded modules pass. TSan only sees the host's Rust code anyway, so this stopped here. The CI step (`scripts/tsan.sh`) stays for investigation and does not fail CI.
+- **A shuttle model**: these changes add no synchronisation protocol (no lock-and-atomic sequence). The only write to a shared instance is one atomic store (`data.drop`); everything else is per-store state, so there is nothing to model.
 
 What the implementation taught us:
 
