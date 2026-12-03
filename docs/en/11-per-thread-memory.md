@@ -63,7 +63,7 @@ Process memory (Linux, per waiting thread, 64 KB guest stacks):
 | shared instance (default) | 8.29 KB | 9.85 KB | 6.89 KB |
 | instance per thread | | 12.65 KB | 10.70 KB |
 
-- Of this branch's 6.89 KB, the guest's linear memory is 5.22 KB and the host side about 1.65 KB.
+- Of this branch's 6.89 KB, the guest's linear memory is about 4.3 KB and the host side about 2.6 KB (the heap, and the 64 MB arenas glibc's malloc creates for each worker thread). The 5.22 KB first given for the guest included about 0.9 KB of those arenas (every anonymous mapping of 64 MB or more was counted as the guest's).
 - 1.4 KB less than native, where each thread is an OS thread with its own stack.
 
 Speed (macOS, medians of 11-21 runs) is unchanged:
@@ -96,4 +96,8 @@ The 2,385 heap bytes:
 
 - The Store is many fields of tens of bytes: `VMStoreContext` 240, `async_state` 88, `func_refs` 72 and others.
 - Aligning the task and the `Waiter` to 64 bytes would save some, but Apple Silicon's cache lines are 128 bytes, so fields other cores write would share a line with the next task.
-- The guest's linear memory, 5.22 KB, is now the larger part (not examined yet).
+- The guest's linear memory, about 4.3 KB, cannot get smaller.
+  - `/proc/PID/pagemap` shows 1.044 resident pages per thread in the threads' area (blocks 64 KB apart). A waiting thread uses 48 bytes of its guest stack (from `sp` to the top), and above it are 144 bytes of TLS, `struct pthread` and others.
+  - Every page below `sp` has been released; none is left behind.
+  - The remaining page is in shared memory and holds values other threads write (such as a condition variable's wait queue entries), so it cannot be moved.
+  - As with native threads, this floor follows the stack size the guest program chooses (as in docs/08, 8 KB stacks pack tighter).
