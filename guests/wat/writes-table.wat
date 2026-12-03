@@ -1,6 +1,6 @@
-;; Writes a table with table.set. Threads sharing one instance would see each
-;; other's writes, so GREENT_SHARED_INSTANCE must fall back to an instance per
-;; thread (checked by scripts/check.sh).
+;; Writes a table with table.set, so its tables are per thread (docs/09);
+;; GREENT_SHARED_INSTANCE still shares the instance (checked by
+;; scripts/check.sh; thread-tables.wat checks the tables).
 (module
   (import "env" "memory" (memory 1 1 shared))
   (table 1 funcref)

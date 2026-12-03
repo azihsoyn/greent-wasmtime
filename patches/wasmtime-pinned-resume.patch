@@ -39,3 +39,13 @@
              }
          }
      }
+--- a/crates/wasmtime/src/runtime.rs
++++ b/crates/wasmtime/src/runtime.rs
+@@ -115,6 +115,7 @@
+     AsContext, AsContextMut, CallHook, Store, StoreContext, StoreContextMut, StoreHookState,
+     UpdateDeadline,
+ };
++pub use vm::ThreadTemplate;
+ pub use trap::*;
+ pub use types::*;
+ pub use v128::V128;

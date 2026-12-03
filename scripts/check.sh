@@ -107,13 +107,12 @@ if [ -f "$ZSTD" ]; then
 else
   echo "skip zstd: $ZSTD not built (guests/zstd/build.sh)"
 fi
-# A shared instance must not be used for modules whose threads would then see
-# each other's tables (docs/09).
+# A shared instance keeps tables per thread for modules that write them.
 runs=$((runs + 1))
 out=$(GREENT_SHARED_INSTANCE=true run guests/wat/writes-table.wat)
-if [ $? -ne 0 ] || ! printf '%s\n' "$out" | grep -q "not sharing the instance"; then
+if [ $? -ne 0 ] || printf '%s\n' "$out" | grep -q "not sharing the instance"; then
   fails=$((fails + 1))
-  echo "FAIL shared-instance fallback writes-table:"; show "$out"
+  echo "FAIL shared-instance writes-table:"; show "$out"
 fi
 # Mutable globals stay per thread, also past the four held inline and for v128.
 runs=$((runs + 1))
@@ -124,12 +123,14 @@ if [ $? -ne 0 ] || printf '%s\n' "$out" | grep -q "not sharing the instance"; th
 fi
 for shared in false true; do
   for w in 1 8; do
-    runs=$((runs + 1))
-    out=$(GREENT_SHARED_INSTANCE=$shared run --workers $w guests/wat/thread-globals.wat)
-    if [ $? -ne 0 ]; then
-      fails=$((fails + 1))
-      echo "FAIL thread-globals shared=$shared workers=$w:"; show "$out"
-    fi
+    for m in thread-globals thread-tables; do
+      runs=$((runs + 1))
+      out=$(GREENT_SHARED_INSTANCE=$shared run --workers $w guests/wat/$m.wat)
+      if [ $? -ne 0 ]; then
+        fails=$((fails + 1))
+        echo "FAIL $m shared=$shared workers=$w:"; show "$out"
+      fi
+    done
   done
 done
 # A trap on a spawned thread is reported the same way, with the guest's

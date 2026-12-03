@@ -87,6 +87,9 @@ struct MainStore(parking_lot::Mutex<Option<Store<Host>>>);
 /// once it has adopted the module.
 struct SharedStart {
     func: *mut std::ffi::c_void,
+    /// The main instance's tables right after instantiation, for modules that
+    /// keep tables per thread.
+    template: wasmtime::ThreadTemplate,
     /// Only weak: `Shared` lives until the process exits. Every spawn comes
     /// from a running thread, which keeps the main store alive.
     main: std::sync::Weak<MainStore>,
@@ -307,7 +310,7 @@ async fn new_thread_instance(shared: &'static Shared) -> wasmtime::Result<Thread
     if let Some(start) = shared.shared_start.get() {
         let main = start.main.upgrade().ok_or_else(|| wasmtime::Error::msg("the main store is gone"))?;
         let module = pre.module();
-        store.adopt_shared_module(module)?;
+        store.adopt_shared_module(module, Some(&start.template))?;
         // SAFETY: the funcref is the main instance's, whose store `main`
         // keeps alive, and this store adopted its module.
         let start = unsafe { wasmtime::Func::from_raw(&mut store, start.func) }
@@ -520,8 +523,14 @@ pub async fn run(
             if main_shared.tuning.shared_instance
                 && let Some(start) = instance.get_func(&mut store, "wasi_thread_start")
             {
-                let func = start.to_raw(&mut store);
-                let _ = main_shared.shared_start.set(SharedStart { func, main: Arc::downgrade(&main_store) });
+                match instance.thread_template(&mut store) {
+                    Ok(template) => {
+                        let func = start.to_raw(&mut store);
+                        let main = Arc::downgrade(&main_store);
+                        let _ = main_shared.shared_start.set(SharedStart { func, template, main });
+                    }
+                    Err(why) => eprintln!("greent: not sharing the instance between threads: {why}"),
+                }
             }
             let start = instance.get_typed_func::<(), ()>(&mut store, "_start")?;
             if main_shared.tuning.handoff {

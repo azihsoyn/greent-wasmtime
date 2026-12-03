@@ -297,12 +297,7 @@ fn main() -> wasmtime::Result<()> {
     let engine = Engine::new(&config)?;
     let module = Module::new(&engine, &wasm)?;
     if tuning.shared_instance {
-        let shareable = if rewritten.writes_tables {
-            Err(wasmtime::Error::msg("the module writes tables"))
-        } else {
-            module.check_shareable_instance()
-        };
-        if let Err(why) = shareable {
+        if let Err(why) = module.check_shareable_instance() {
             eprintln!("greent: not sharing the instance between threads: {why}");
             tuning.shared_instance = false;
         }
