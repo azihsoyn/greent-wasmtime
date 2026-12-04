@@ -19,9 +19,27 @@ STAT_EVENTS = ["cycles:u", "instructions:u", "branches:u", "branch-misses:u", "L
                "L1-icache-load-misses:u"]
 
 
+# Native builds without what the wasm build cannot use: prefetching (wasm has
+# no prefetch instruction) and SIMD (the wasm build has no simd128 path).
+NATIVE = {"native": [], "native-noprefetch": ["-DNO_PREFETCH"], "native-nosimd": ["-DZSTD_NO_INTRINSICS"],
+          "native-neither": ["-DNO_PREFETCH", "-DZSTD_NO_INTRINSICS"]}
+
+
+def build_native():
+    z = f"{ROOT}/guests/zstd/src"
+    for name, flags in NATIVE.items():
+        out = f"{P}/zstd-{name}"
+        if not os.path.exists(out):
+            bench.sh(f"cd {z} && cc -O2 -pthread {' '.join(flags)} -DZSTD_MULTITHREAD -DZSTD_NOBENCH -DZSTD_NODICT "
+                     f"-DZSTD_NOTRACE -DBACKTRACE_ENABLE=0 -Ilib -Ilib/common lib/common/*.c lib/compress/*.c "
+                     f"lib/decompress/*.c $(ls lib/decompress/*.S 2>/dev/null) programs/zstdcli.c programs/fileio.c "
+                     f"programs/fileio_asyncio.c programs/util.c programs/timefn.c -o {out}")
+
+
 def variants():
     args = ["-q", "-f", "-12", "-c", "-T1"]
-    yield "native", [f"{B}/zstd-native", *args, f"{B}/zstd-in"], {}
+    for name in NATIVE:
+        yield name, [f"{P}/zstd-{name}", *args, f"{B}/zstd-in"], {}
     for v in ("cranelift", "llvm"):
         yield v, [G, "--dir", f"{B}::/b", f"{ROOT}/guests/zstd/out/zstd.wasm", *args, "/b/zstd-in"], {
             "GREENT_LLVM": str(v == "llvm").lower(), "GREENT_PERF_MAP": "true",
@@ -33,12 +51,17 @@ def run(cmd, env, **kw):
                           text=True, check=True, timeout=1200, **kw).stderr
 
 
-def stat(cmd, env):
-    out = run(["perf", "stat", "-x,", "-e", ",".join(STAT_EVENTS), *cmd], env)
+def usable_events():
+    return [e for e in STAT_EVENTS
+            if subprocess.run(["perf", "stat", "-x,", "-e", e, "true"], capture_output=True).returncode == 0]
+
+
+def stat(cmd, env, events):
+    out = run(["perf", "stat", "-x,", "-e", ",".join(events), *cmd], env)
     r = {}
     for line in out.splitlines():
         f = line.split(",")
-        if len(f) > 2 and f[2] in STAT_EVENTS:
+        if len(f) > 2 and f[2] in events:
             r[f[2].split(":")[0]] = int(f[0]) if f[0].isdigit() else None
     return r
 
@@ -67,17 +90,19 @@ def record(name, cmd, env):
 def main():
     bench.build()
     os.makedirs(P, exist_ok=True)
+    build_native()
+    events = usable_events()
     cpu = subprocess.run("lscpu | grep -E '^(Model name|Vendor ID)'", shell=True, capture_output=True, text=True).stdout
     print(cpu, flush=True)
     vs = list(variants())
     for _, cmd, env in vs:  # fills the compile cache
         if cmd[0] == G:
             run(cmd, {**env, "GREENT_PERF_MAP": "false"})
-    stats = {name: stat(cmd, {**env, "GREENT_PERF_MAP": "false"}) for name, cmd, env in vs}
+    stats = {name: stat(cmd, {**env, "GREENT_PERF_MAP": "false"}, events) for name, cmd, env in vs}
     names = [n for n, _, _ in vs]
     print("| event | " + " | ".join(names) + " |")
     print("| --- | " + " | ".join("---" for _ in names) + " |")
-    for e in STAT_EVENTS:
+    for e in events:
         k = e.split(":")[0]
         print(f"| {k} | " + " | ".join("n/a" if stats[n].get(k) is None else f"{stats[n][k] / 1e6:,.1f} M" for n in names) + " |")
     for name, cmd, env in vs:
@@ -87,12 +112,12 @@ def main():
         print("| function | cycles | instructions | cycles % | CPI |")
         print("| --- | --- | --- | --- | --- |")
         rows = sorted(funcs.items(), key=lambda kv: -kv[1].get("cycles", 0))[:TOP]
+        rows = [r for r in rows if r[1].get("cycles", 0) >= 0.002]
         for f, v in rows:
             fc, fi = v.get("cycles", 0) * c, v.get("instructions", 0) * i
             cpi = f"{fc / fi:.2f}" if fi else "-"
             print(f"| `{f[:60]}` | {fc / 1e9:.3f} G | {fi / 1e9:.3f} G | {v.get('cycles', 0) * 100:.1f} | {cpi} |")
         sys.stdout.flush()
-    shutil.copy(f"{B}/zstd-native", P)
 
 
 if __name__ == "__main__":
