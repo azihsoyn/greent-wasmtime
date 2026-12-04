@@ -4,7 +4,7 @@ and on greent (Cranelift / LLVM), for CI runners. Prints, per variant, counts of
 (`perf stat`), then per function the share of cycles and instructions and the
 cycles per instruction (`perf record`; greent's functions are named through
 its perf map). Leaves the profiles, perf maps and compiled code in
-bench/profile/ for a closer look.
+bench/profile/ for a closer look, with the wasm it ran.
 usage: WASI_SDK=... scripts/profile-ci.py [zstd|qjs] [TOP]   (greent built with --features llvm,perf-map)"""
 import glob, importlib.util, os, re, shutil, subprocess, sys
 
@@ -150,6 +150,10 @@ def main():
     os.makedirs(P, exist_ok=True)
     if TARGET == "zstd":
         build_native()
+    # The guest that was profiled, to compile and look at elsewhere.
+    for _, cmd, _ in variants():
+        if cmd[0] == G:
+            shutil.copy(next(a for a in cmd if a.endswith(".wasm")), P)
     events = usable_events()
     if "cycles:u" not in events:
         raise SystemExit(f"this runner's CPU cannot count cycles (usable events: {events})")
