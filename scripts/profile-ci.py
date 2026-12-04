@@ -92,7 +92,7 @@ def annotate(name, data, code, sym):
     """Disassembly of `sym` with the share of the function's cycles and
     instructions at each instruction, into {P}/{name}.annotate.txt; prints the
     hottest instructions."""
-    out = subprocess.run(["perf", "script", "-F", "event,sym,symoff", "-i", data], capture_output=True, text=True).stdout
+    out = subprocess.run(["perf", "script", "-F", "event,ip,sym,symoff", "-i", data], capture_output=True, text=True).stdout
     with open(f"{P}/{name}.script.txt", "w") as f:
         f.write(out)
     counts, totals = {}, {}
