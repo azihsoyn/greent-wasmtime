@@ -1,9 +1,16 @@
 name: bench-llvm
 
 # zstd and QuickJS natively and on greent (Cranelift / LLVM), on CI runners
-# (scripts/bench-ci.py). Run by hand.
+# (scripts/bench-ci.py), or a profile of zstd -T1 (scripts/profile-ci.py).
+# Run by hand.
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: bench (time, instructions, cycles) or profile (per function, zstd -T1)
+        type: choice
+        options: [bench, profile]
+        default: bench
 
 permissions:
   contents: read
@@ -60,7 +67,7 @@ jobs:
         run: scripts/vendor-wasmtime.sh
 
       - name: Build greent with LLVM
-        run: cargo build --release --locked --features llvm
+        run: cargo build --release --locked --features llvm,perf-map
 
       - name: Download wasi-sdk
         env:
@@ -76,8 +83,24 @@ jobs:
           echo "WASI_SDK=$PWD/${WASI_SDK_TARBALL%.tar.gz}" >> "$GITHUB_ENV"
 
       - name: Benchmark
+        if: inputs.mode != 'profile'
         shell: bash
         run: |
           set -o pipefail
           echo "### ${{ matrix.os }}" >> "$GITHUB_STEP_SUMMARY"
           scripts/bench-ci.py 7 | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Profile
+        if: inputs.mode == 'profile'
+        shell: bash
+        run: |
+          set -o pipefail
+          echo "### ${{ matrix.os }}" >> "$GITHUB_STEP_SUMMARY"
+          scripts/profile-ci.py | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.mode == 'profile'
+        with:
+          name: profile-${{ matrix.os }}
+          path: bench/profile
+          retention-days: 7

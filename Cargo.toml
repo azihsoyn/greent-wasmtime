@@ -51,6 +51,8 @@ wasmtime = { path = "vendor/wasmtime-src/crates/wasmtime", default-features = fa
 
 [features]
 llvm = ["dep:greent-llvm"]
+# Writes /tmp/perf-<pid>.map for `perf` (GREENT_PERF_MAP=true).
+perf-map = ["wasmtime/profiling"]
 
 [lints.rust]
 # .cargo/config.toml sets --cfg tokio_unstable for tokio's scheduler metrics.

@@ -137,4 +137,5 @@ def main():
         print(f"| {bench} | {name} | " + " | ".join(cells) + " |")
 
 
-main()
+if __name__ == "__main__":
+    main()

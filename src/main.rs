@@ -315,6 +315,10 @@ fn main() -> wasmtime::Result<()> {
         let cache = Arc::new(greent_wasmtime::stack_cache::StackCache::default());
         config.with_host_stack(Arc::new(greent_wasmtime::stack_cache::CachedStackCreator(cache)));
     }
+    #[cfg(feature = "perf-map")]
+    if env_flag("GREENT_PERF_MAP", false)? {
+        config.profiler(wasmtime::ProfilingStrategy::PerfMap);
+    }
     let engine = Engine::new(&config)?;
     let module = Module::new(&engine, &wasm)?;
     if async_preemption {
