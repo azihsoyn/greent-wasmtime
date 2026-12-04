@@ -1,16 +1,21 @@
 name: bench-llvm
 
 # zstd and QuickJS natively and on greent (Cranelift / LLVM), on CI runners
-# (scripts/bench-ci.py), or a profile of zstd -T1 (scripts/profile-ci.py).
+# (scripts/bench-ci.py), or a profile of zstd -T1 or QuickJS (scripts/profile-ci.py).
 # Run by hand.
 on:
   workflow_dispatch:
     inputs:
       mode:
-        description: bench (time, instructions, cycles) or profile (per function, zstd -T1)
+        description: bench (time, instructions, cycles) or profile (per function)
         type: choice
         options: [bench, profile]
         default: bench
+      target:
+        description: what profile measures
+        type: choice
+        options: [zstd, qjs]
+        default: zstd
 
 permissions:
   contents: read
@@ -96,11 +101,11 @@ jobs:
         run: |
           set -o pipefail
           echo "### ${{ matrix.os }}" >> "$GITHUB_STEP_SUMMARY"
-          scripts/profile-ci.py | tee -a "$GITHUB_STEP_SUMMARY"
+          scripts/profile-ci.py "${{ inputs.target }}" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: inputs.mode == 'profile'
         with:
-          name: profile-${{ matrix.os }}
+          name: profile-${{ inputs.target }}-${{ matrix.os }}
           path: bench/profile
           retention-days: 7
