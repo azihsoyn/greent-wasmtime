@@ -65,7 +65,23 @@ Medians of seven runs (`scripts/bench-ci.py`). zstd `-T1`, cycles relative to na
 - Instructions go up by the prefetches (8.64 G → 9.28 G on arm64, 9.52 G → 10.31 G on x86_64); native also runs 0.6 G fewer without them.
 - `scripts/check.sh` passes all 176 runs on an Apple M5 Pro, both by default and with `GREENT_LLVM=true`.
 
+## What remains on x86_64 (added 2026-12-04)
+
+With prefetching, x86_64 still runs 1.40 times native's instructions (1.25 on arm64). Why:
+
+- Not SIMD. Against native without SIMD on x86_64 (7.67 G instructions, 2.53 G cycles), LLVM is at 1.34× instructions and 1.33× cycles; the same comparison on arm64 gives 1.18× and 1.11×.
+- On arm64 the three hot loops of the function (gathering candidates, checking a candidate's first four bytes, updating the hash table) have about native's instruction counts (18 vs 19, 12 vs 14, 34 vs 38). `profile-ci.py` gives the share of each instruction.
+- On x86_64 the same loops take 15 instructions against gcc's 9, and 37 against 27. Two things add them:
+  - Address arithmetic. Native folds it into one addressing mode, as in `movl (%r11,%rdx,4)` or `cmpl -0x3(%rax,%rdi)`. wasm addresses wrap at 32 bits, so the sum is computed with a 32-bit `leal` and then added to the base. arm64 zero-extends inside the addressing mode (`[x8, w9, uxtw]`), so the gap there is small.
+  - Reloads from the stack inside the loops, from the number of live values.
+- Tried without effect (measurement-only experiments, not merged):
+  - Letting LLVM use the frame pointer and r15: zstd cycles within ±2%.
+  - Register allocation options (`-regalloc=pbqp`, `-split-spill-mode=speed` and others): no improvement.
+  - Dropping the `llvm.fake.use` on every load (which lets loads fold into `cmp`): no change for zstd, about 1% for QuickJS. Loads whose result is dropped would no longer be guaranteed to trap, so it is not taken.
+- Folding 32-bit sums into 64-bit addressing modes changes the result of correct programs that subtract from pointers (an add that wraps, in wasm). Only adding a negative constant is safe, and that saves about one instruction in the hot loop.
+
+Most of what remains on x86_64 comes from how wasm32 addresses work, and little of it can be removed safely in the compiler.
+
 ## What is left
 
-- On x86_64, instructions are still 1.40 times native's (1.25 on arm64). Compare the machine code of `ZSTD_RowFindBestMatch` with native's.
 - A guest has to be rebuilt with `greent-prefetch.h` to use prefetching.
