@@ -27,6 +27,22 @@ macro_rules! bail {
 
 pub fn init_llvm() {
     arch::init();
+    // Options for LLVM's code generator, as `llc` takes them.
+    let args = llvm_args();
+    if !args.is_empty() {
+        let owned: Vec<CString> = std::iter::once("greent")
+            .chain(args.split_whitespace())
+            .map(c)
+            .collect();
+        let ptrs: Vec<*const c_char> = owned.iter().map(|s| s.as_ptr()).collect();
+        unsafe {
+            llvm_sys::support::LLVMParseCommandLineOptions(ptrs.len() as i32, ptrs.as_ptr(), NO_NAME)
+        };
+    }
+}
+
+pub fn llvm_args() -> String {
+    std::env::var("GREENT_LLVM_ARGS").unwrap_or_default()
 }
 
 fn c(s: &str) -> CString {

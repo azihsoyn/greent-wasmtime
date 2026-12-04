@@ -11,8 +11,9 @@
 //!
 //! Code is generated for the host, aarch64 or x86_64 (see `arch`). For
 //! experiments, `GREENT_LLVM_PASSES` replaces the pass pipeline
-//! (`default<O3>`) and `GREENT_LLVM_DUMP=<dir>` writes each function's
-//! optimized IR there.
+//! (`default<O3>`), `GREENT_LLVM_ARGS` passes options to the code
+//! generator as `llc` takes them (`-split-spill-mode=size`), and
+//! `GREENT_LLVM_DUMP=<dir>` writes each function's optimized IR there.
 
 mod arch;
 mod translate;
@@ -64,9 +65,10 @@ impl ExternalFunctionCompiler for LlvmCompiler {
         unsafe { llvm_sys::core::LLVMGetVersion(&mut major, &mut minor, &mut patch) };
         let (cpu, features) = translate::target_cpu();
         format!(
-            "greent-llvm {} LLVM {major}.{minor}.{patch} {} {cpu} {features}",
+            "greent-llvm {} LLVM {major}.{minor}.{patch} {} {cpu} {features} {}",
             env!("GREENT_LLVM_SOURCE_HASH"),
             arch::TRIPLE,
+            translate::llvm_args(),
         )
     }
 }
