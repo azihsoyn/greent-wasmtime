@@ -88,6 +88,46 @@ def record(name, cmd, env):
     return funcs, totals
 
 
+def annotate(name, data, code, sym):
+    """Disassembly of `sym` with the share of the function's cycles and
+    instructions at each instruction, into {P}/{name}.annotate.txt; prints the
+    hottest instructions."""
+    out = subprocess.run(["perf", "script", "-F", "event,sym,symoff", "-i", data], capture_output=True, text=True).stdout
+    counts, totals = {}, {}
+    for line in out.splitlines():
+        m = re.match(r"\s*(\w+)(?::u)?:\s+(\S+)\+0x([0-9a-f]+)", line)
+        if m and (m.group(2) == sym or m.group(2).startswith(sym + ".")):
+            ev, off = m.group(1), int(m.group(3), 16)
+            counts[(ev, off)] = counts.get((ev, off), 0) + 1
+            totals[ev] = totals.get(ev, 0) + 1
+    od = shutil.which("llvm-objdump") or "/usr/lib/llvm-23/bin/llvm-objdump"
+    dis = subprocess.run([od, "-d", "--no-show-raw-insn", code], capture_output=True, text=True).stdout
+    lines, start = [], None
+    for line in dis.splitlines():
+        h = re.match(r"([0-9a-f]+) <(.+)>:", line)
+        if h:
+            if start is not None:
+                break
+            label = h.group(2)
+            if label == sym or label.startswith(sym + ".") or label.endswith("::" + sym):
+                start = int(h.group(1), 16)
+            continue
+        if start is not None:
+            m = re.match(r"\s*([0-9a-f]+):\s*(.*)", line)
+            if m:
+                off = int(m.group(1), 16) - start
+                c = counts.get(("cycles", off), 0) / max(totals.get("cycles", 1), 1) * 100
+                i = counts.get(("instructions", off), 0) / max(totals.get("instructions", 1), 1) * 100
+                lines.append((c, i, off, m.group(2).strip()))
+    with open(f"{P}/{name}.annotate.txt", "w") as f:
+        for c, i, off, ins in lines:
+            f.write(f"{c:6.2f} {i:6.2f}  {off:5x}  {ins}\n")
+    print(f"\n{name}: {sym}, {len(lines)} instructions; hottest by cycles (%, then % of instructions)\n```")
+    for c, i, off, ins in sorted(lines, reverse=True)[:25]:
+        print(f"{c:6.2f} {i:6.2f}  {off:5x}  {ins}")
+    print("```")
+
+
 def main():
     bench.build()
     os.makedirs(P, exist_ok=True)
@@ -108,8 +148,10 @@ def main():
     for e in events:
         k = e.split(":")[0]
         print(f"| {k} | " + " | ".join("n/a" if stats[n].get(k) is None else f"{stats[n][k] / 1e6:,.1f} M" for n in names) + " |")
+    hot = "ZSTD_RowFindBestMatch_noDict_5_6"
     for name, cmd, env in vs:
         funcs, totals = record(name, cmd, env)
+        annotate(name, f"{P}/{name}.data", env.get("GREENT_SAVE_CODE", cmd[0]), hot)
         c, i = totals.get("cycles", 0), totals.get("instructions", 0)
         print(f"\n#### {name}: {c / 1e9:.2f} G cycles, {i / 1e9:.2f} G instructions (sampled)\n")
         print("| function | cycles | instructions | cycles % | CPI |")
