@@ -1483,6 +1483,10 @@ impl<'a> T<'a> {
     /// Keeps a load whose result wasm drops: it still traps when out of
     /// bounds. Unlike an inline asm use, this lets LLVM hoist the load.
     unsafe fn keep_load(&self, v: LLVMValueRef) {
+        // EXPERIMENT: GREENT_LLVM_X_NOFAKE=true measures what the fake uses cost.
+        if std::env::var("GREENT_LLVM_X_NOFAKE").is_ok_and(|v| v == "true") {
+            return;
+        }
         unsafe {
             let (f, fty) = self.intrinsic("llvm.fake.use", &[]);
             let mut args = [v];

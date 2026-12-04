@@ -92,7 +92,12 @@ def variants():
             wasm = "zstd-prefetch.wasm" if "prefetch" in v else "zstd.wasm"
             yield f"zstd -T{t}", v, [G, "--dir", f"{B}::/b", f"{ROOT}/guests/zstd/out/{wasm}", *zargs, f"-T{t}",
                                     "/b/zstd-in"], {"GREENT_LLVM": str(v != "cranelift").lower()}
+    # EXPERIMENT: without the fake uses that keep every load.
+    nofake = {"GREENT_LLVM": "true", "GREENT_LLVM_X_NOFAKE": "true"}
+    yield "zstd -T1 x", "llvm (prefetch) no fake use", [G, "--dir", f"{B}::/b", f"{ROOT}/guests/zstd/out/zstd-prefetch.wasm",
+                                                       *zargs, "-T1", "/b/zstd-in"], nofake
     ts = ["--script", "ts-fixed.js", "4"]
+    yield "qjs typescript x", "llvm no fake use", [G, "--dir", ".", f"{B}/qjs-switch.wasm", *ts], nofake
     yield "qjs typescript", "native (goto)", [f"{B}/qjs-native", *ts], {}
     yield "qjs typescript", "native (switch)", [f"{B}/qjs-native-switch", *ts], {}
     for v in ("cranelift", "llvm"):
