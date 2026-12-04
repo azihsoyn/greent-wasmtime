@@ -187,7 +187,7 @@ In Docker's linux/amd64 (emulated by Rosetta on Apple Silicon), with an image th
   - The first run had 31 failures: NaNs from `min` / `max`, and stack switching (tests that run only on Linux x86_64).
 - After the alignment fix, threads-basic (EPYC-Rome, EPYC-Milan, Cascade Lake) and rayon and stress (EPYC-Milan, Cascade Lake) pass under qemu-user with those CPU models (before it, they failed in `dlmalloc`). Each CPU gets its own cache entry.
 - CI has a new `llvm` job (Linux x86_64 and arm64) that runs `check.sh` and the wast suite (without reduced reservations) on real CPUs.
-- x86_64 speed was not measured, since it ran under emulation.
+- Speed was measured on CI runners, not under emulation (see "On CI runners" under Results).
 
 ## Results
 
@@ -210,6 +210,49 @@ Time (medians of 11 interleaved runs, from a session with low load, about 3):
 - Fixing what the wast suite found did not change the instruction count (10.42 G → 10.43 G, five runs each).
 - On the harness, LLVM's instruction count (10.57 G) is about the same as wasm2c's (10.51 G). It takes about 4% more cycles than wasm2c, which we attribute to the stack check at function entry and the frame records.
 - Compilation is expensive. For zstd, Cranelift uses 0.4 s of CPU (0.06 s in parallel), LLVM 14 s of CPU (about 1.1 s in parallel). Later runs use the cache.
+
+### On CI runners (2026-12-04)
+
+`.github/workflows/bench-llvm.yml` (run by hand) runs `scripts/bench-ci.py`. It runs zstd (the same input, `-12`) and QuickJS (quickjs-ng v0.18.0 running Octane's typescript four times) natively and on greent (Cranelift, LLVM), seven interleaved rounds, and reports medians. Instructions and cycles are `perf stat`'s `instructions:u` and `cycles:u`. The QuickJS wasm dispatches opcodes with a switch, so it is compared with the native switch build (computed goto cannot be written in wasm).
+
+The runners were an Intel Xeon 6975P-C (x86_64) and a Neoverse N2 (arm64), four CPUs each. Load was 1.1 to 1.7.
+
+Cycles relative to native:
+
+| | x86_64 Cranelift | x86_64 LLVM | arm64 Cranelift | arm64 LLVM |
+| --- | --- | --- | --- | --- |
+| zstd `-T1` | 1.75× | 1.59× | 1.75× | 1.56× |
+| QuickJS (vs. the switch build) | 1.28× | 1.06× | 1.21× | 1.12× |
+
+x86_64:
+
+| | time | instructions | cycles |
+| --- | --- | --- | --- |
+| zstd `-T1` native | 0.67 s | 7.37 G | 2.43 G |
+| zstd `-T1` Cranelift | 1.16 s | 12.02 G | 4.26 G |
+| zstd `-T1` LLVM | 1.06 s | 9.52 G | 3.86 G |
+| QuickJS native (goto) | 7.71 s | 84.62 G | 29.44 G |
+| QuickJS native (switch) | 8.13 s | 87.85 G | 31.05 G |
+| QuickJS Cranelift | 10.41 s | 124.76 G | 39.89 G |
+| QuickJS LLVM | 8.56 s | 98.50 G | 32.76 G |
+
+arm64:
+
+| | time | instructions | cycles |
+| --- | --- | --- | --- |
+| zstd `-T1` native | 0.99 s | 7.44 G | 3.16 G |
+| zstd `-T1` Cranelift | 1.72 s | 10.73 G | 5.53 G |
+| zstd `-T1` LLVM | 1.53 s | 8.64 G | 4.92 G |
+| QuickJS native (goto) | 9.67 s | 83.73 G | 32.23 G |
+| QuickJS native (switch) | 9.24 s | 85.40 G | 30.84 G |
+| QuickJS Cranelift | 11.12 s | 107.64 G | 37.24 G |
+| QuickJS LLVM | 10.30 s | 97.30 G | 34.48 G |
+
+- On x86_64 too, LLVM is faster than Cranelift for both guests. For QuickJS it is within 1.06× of the native switch build.
+- Cranelift executes more instructions on x86_64 (1.42× native for QuickJS, against 1.26× on arm64), so LLVM gains more there.
+- For zstd, the cycle ratio (1.59× with LLVM) is larger than the instruction ratio (1.29×): each instruction takes more cycles. This has not been investigated yet.
+- Both runners show a larger gap than the M5 Pro (1.32× in time at `-T1`).
+- `-T8` was also measured, but the runners have only four CPUs, so it does not show parallel scaling.
 
 ## What is left
 
