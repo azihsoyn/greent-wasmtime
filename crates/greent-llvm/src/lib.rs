@@ -64,9 +64,10 @@ impl ExternalFunctionCompiler for LlvmCompiler {
         unsafe { llvm_sys::core::LLVMGetVersion(&mut major, &mut minor, &mut patch) };
         let (cpu, features) = translate::target_cpu();
         format!(
-            "greent-llvm {} LLVM {major}.{minor}.{patch} {} {cpu} {features}",
+            "greent-llvm {} LLVM {major}.{minor}.{patch} {} {cpu} {features} fp={:?}",
             env!("GREENT_LLVM_SOURCE_HASH"),
             arch::TRIPLE,
+            std::env::var("GREENT_LLVM_X_FP").ok(),
         )
     }
 }

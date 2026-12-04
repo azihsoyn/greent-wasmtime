@@ -433,7 +433,9 @@ impl<'a> T<'a> {
         unsafe {
             let fty = self.fn_type(sig);
             self.func = LLVMAddFunction(self.m, c"wasm_function".as_ptr(), fty);
-            self.attr(self.func, "frame-pointer", "all");
+            // EXPERIMENT: GREENT_LLVM_X_FP=none measures what the frame pointer costs.
+            let fp = std::env::var("GREENT_LLVM_X_FP").unwrap_or_else(|_| "all".into());
+            self.attr(self.func, "frame-pointer", &fp);
             self.attr(self.func, "no-builtins", "");
             self.attr(self.func, "disable-tail-calls", "true");
             self.enum_attr(self.func, "nounwind");
@@ -2030,6 +2032,8 @@ pub(crate) fn target_cpu() -> (String, String) {
             .split(',')
             .chain(arch::FEATURES.iter().copied())
             .filter(|f| !f.is_empty())
+            // EXPERIMENT: GREENT_LLVM_X_FREE_R15=true (only without the pinned store context).
+            .filter(|f| !(*f == "+reserve-r15" && std::env::var("GREENT_LLVM_X_FREE_R15").is_ok_and(|v| v == "true")))
             .collect();
         (cpu, features.join(","))
     }

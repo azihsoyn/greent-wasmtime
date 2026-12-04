@@ -92,6 +92,14 @@ def variants():
             wasm = "zstd-prefetch.wasm" if "prefetch" in v else "zstd.wasm"
             yield f"zstd -T{t}", v, [G, "--dir", f"{B}::/b", f"{ROOT}/guests/zstd/out/{wasm}", *zargs, f"-T{t}",
                                     "/b/zstd-in"], {"GREENT_LLVM": str(v != "cranelift").lower()}
+    # EXPERIMENT: registers on x86_64 (zstd-prefetch, -T1).
+    zp = [G, "--dir", f"{B}::/b", f"{ROOT}/guests/zstd/out/zstd-prefetch.wasm", *zargs, "-T1", "/b/zstd-in"]
+    nopin = {"GREENT_LLVM": "true", "GREENT_SHARED_INSTANCE": "false"}
+    yield "zstd -T1 x", "llvm (prefetch) no pin", zp, nopin
+    yield "zstd -T1 x", "llvm (prefetch) no pin, r15 free", zp, {**nopin, "GREENT_LLVM_X_FREE_R15": "true"}
+    yield "zstd -T1 x", "llvm (prefetch) no fp", zp, {"GREENT_LLVM": "true", "GREENT_LLVM_X_FP": "none"}
+    yield "zstd -T1 x", "llvm (prefetch) no pin, r15 free, no fp", zp, {
+        **nopin, "GREENT_LLVM_X_FREE_R15": "true", "GREENT_LLVM_X_FP": "none"}
     ts = ["--script", "ts-fixed.js", "4"]
     yield "qjs typescript", "native (goto)", [f"{B}/qjs-native", *ts], {}
     yield "qjs typescript", "native (switch)", [f"{B}/qjs-native-switch", *ts], {}
