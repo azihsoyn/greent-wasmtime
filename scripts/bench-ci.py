@@ -33,6 +33,12 @@ def build():
            f"-DBACKTRACE_ENABLE=0 -Ilib -Ilib/common lib/common/*.c lib/compress/*.c lib/decompress/*.c $(ls lib/decompress/*.S 2>/dev/null) "
            f"programs/zstdcli.c programs/fileio.c programs/fileio_asyncio.c programs/util.c programs/timefn.c "
            f"-o {B}/zstd-native")
+    for name, extra in (("nosimd", "-DZSTD_NO_INTRINSICS"), ("neither", "-DZSTD_NO_INTRINSICS -DNO_PREFETCH")):
+        if not os.path.exists(f"{B}/zstd-native-{name}"):
+            sh(f"cd {z} && cc -O2 -pthread {extra} -DZSTD_MULTITHREAD -DZSTD_NOBENCH -DZSTD_NODICT -DZSTD_NOTRACE "
+               f"-DBACKTRACE_ENABLE=0 -Ilib -Ilib/common lib/common/*.c lib/compress/*.c lib/decompress/*.c $(ls lib/decompress/*.S 2>/dev/null) "
+               f"programs/zstdcli.c programs/fileio.c programs/fileio_asyncio.c programs/util.c programs/timefn.c "
+               f"-o {B}/zstd-native-{name}")
     if not os.path.exists(f"{B}/zstd-in"):
         # Wasmtime's Rust sources, concatenated (about 140 MB).
         sh(f"find {ROOT}/vendor/wasmtime-src -name '*.rs' | LC_ALL=C sort | xargs cat > {B}/zstd-in")
@@ -92,14 +98,9 @@ def variants():
             wasm = "zstd-prefetch.wasm" if "prefetch" in v else "zstd.wasm"
             yield f"zstd -T{t}", v, [G, "--dir", f"{B}::/b", f"{ROOT}/guests/zstd/out/{wasm}", *zargs, f"-T{t}",
                                     "/b/zstd-in"], {"GREENT_LLVM": str(v != "cranelift").lower()}
-    # EXPERIMENT: registers on x86_64 (zstd-prefetch, -T1).
-    zp = [G, "--dir", f"{B}::/b", f"{ROOT}/guests/zstd/out/zstd-prefetch.wasm", *zargs, "-T1", "/b/zstd-in"]
-    nopin = {"GREENT_LLVM": "true", "GREENT_SHARED_INSTANCE": "false"}
-    yield "zstd -T1 x", "llvm (prefetch) no pin", zp, nopin
-    yield "zstd -T1 x", "llvm (prefetch) no pin, r15 free", zp, {**nopin, "GREENT_LLVM_X_FREE_R15": "true"}
-    yield "zstd -T1 x", "llvm (prefetch) no fp", zp, {"GREENT_LLVM": "true", "GREENT_LLVM_X_FP": "none"}
-    yield "zstd -T1 x", "llvm (prefetch) no pin, r15 free, no fp", zp, {
-        **nopin, "GREENT_LLVM_X_FREE_R15": "true", "GREENT_LLVM_X_FP": "none"}
+    # EXPERIMENT: native zstd without SIMD (the wasm build has none), -T1.
+    yield "zstd -T1 x", "native (no SIMD)", [f"{B}/zstd-native-nosimd", *zargs, "-T1", f"{B}/zstd-in"], {}
+    yield "zstd -T1 x", "native (no SIMD, no prefetch)", [f"{B}/zstd-native-neither", *zargs, "-T1", f"{B}/zstd-in"], {}
     ts = ["--script", "ts-fixed.js", "4"]
     yield "qjs typescript", "native (goto)", [f"{B}/qjs-native", *ts], {}
     yield "qjs typescript", "native (switch)", [f"{B}/qjs-native-switch", *ts], {}
