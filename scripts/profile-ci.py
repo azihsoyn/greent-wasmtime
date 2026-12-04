@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Where zstd -T1 spends its cycles, natively and on greent (Cranelift / LLVM),
-for CI runners. Prints, per variant, counts of a few hardware events
+"""Where zstd -T1 or QuickJS (Octane's typescript) spends its cycles, natively
+and on greent (Cranelift / LLVM), for CI runners. Prints, per variant, counts of a few hardware events
 (`perf stat`), then per function the share of cycles and instructions and the
 cycles per instruction (`perf record`; greent's functions are named through
 its perf map). Leaves the profiles, perf maps and compiled code in
 bench/profile/ for a closer look.
-usage: WASI_SDK=... scripts/profile-ci.py [TOP]   (greent built with --features llvm,perf-map)"""
+usage: WASI_SDK=... scripts/profile-ci.py [zstd|qjs] [TOP]   (greent built with --features llvm,perf-map)"""
 import glob, importlib.util, os, re, shutil, subprocess, sys
 
 spec = importlib.util.spec_from_file_location("bench_ci", os.path.join(os.path.dirname(os.path.abspath(__file__)), "bench-ci.py"))
@@ -13,7 +13,10 @@ bench = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(bench)
 B, G, ROOT = bench.B, bench.G, bench.ROOT
 P = os.path.join(B, "profile")
-TOP = int(sys.argv[1]) if len(sys.argv) > 1 else 25
+TARGET = sys.argv[1] if len(sys.argv) > 1 else "zstd"
+TOP = int(sys.argv[2]) if len(sys.argv) > 2 else 25
+# The function whose instructions are annotated.
+HOT = {"zstd": "ZSTD_RowFindBestMatch_noDict_5_6", "qjs": "JS_CallInternal"}[TARGET]
 STAT_EVENTS = ["cycles:u", "instructions:u", "branches:u", "branch-misses:u", "L1-dcache-loads:u",
                "L1-dcache-load-misses:u", "LLC-load-misses:u", "dTLB-load-misses:u", "iTLB-load-misses:u",
                "L1-icache-load-misses:u"]
@@ -37,6 +40,14 @@ def build_native():
 
 
 def variants():
+    if TARGET == "qjs":
+        ts = ["--script", "ts-fixed.js", "4"]
+        yield "native-goto", [f"{B}/qjs-native", *ts], {}
+        yield "native-switch", [f"{B}/qjs-native-switch", *ts], {}
+        for v in ("cranelift", "llvm"):
+            yield v, [G, "--dir", ".", f"{B}/qjs-switch.wasm", *ts], {
+                "GREENT_LLVM": str(v == "llvm").lower(), "GREENT_PERF_MAP": "true", "GREENT_SAVE_CODE": f"{P}/{v}.cwasm"}
+        return
     args = ["-q", "-f", "-12", "-c", "-T1"]
     for name in NATIVE:
         yield name, [f"{P}/zstd-{name}", *args, f"{B}/zstd-in"], {}
@@ -137,7 +148,8 @@ def annotate(name, data, code, sym):
 def main():
     bench.build()
     os.makedirs(P, exist_ok=True)
-    build_native()
+    if TARGET == "zstd":
+        build_native()
     events = usable_events()
     if "cycles:u" not in events:
         raise SystemExit(f"this runner's CPU cannot count cycles (usable events: {events})")
@@ -154,10 +166,9 @@ def main():
     for e in events:
         k = e.split(":")[0]
         print(f"| {k} | " + " | ".join("n/a" if stats[n].get(k) is None else f"{stats[n][k] / 1e6:,.1f} M" for n in names) + " |")
-    hot = "ZSTD_RowFindBestMatch_noDict_5_6"
     for name, cmd, env in vs:
         funcs, totals = record(name, cmd, env)
-        annotate(name, f"{P}/{name}.data", env.get("GREENT_SAVE_CODE", cmd[0]), hot)
+        annotate(name, f"{P}/{name}.data", env.get("GREENT_SAVE_CODE", cmd[0]), HOT)
         c, i = totals.get("cycles", 0), totals.get("instructions", 0)
         print(f"\n#### {name}: {c / 1e9:.2f} G cycles, {i / 1e9:.2f} G instructions (sampled)\n")
         print("| function | cycles | instructions | cycles % | CPI |")
