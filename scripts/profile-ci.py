@@ -44,9 +44,10 @@ def variants():
         ts = ["--script", "ts-fixed.js", "4"]
         yield "native-goto", [f"{B}/qjs-native", *ts], {}
         yield "native-switch", [f"{B}/qjs-native-switch", *ts], {}
-        for v in ("cranelift", "llvm"):
-            yield v, [G, "--dir", ".", f"{B}/qjs-switch.wasm", *ts], {
-                "GREENT_LLVM": str(v == "llvm").lower(), "GREENT_PERF_MAP": "true", "GREENT_SAVE_CODE": f"{P}/{v}.cwasm"}
+        for v in ("cranelift", "llvm", "llvm-nonan"):
+            wasm = "qjs-switch-nonan.wasm" if v == "llvm-nonan" else "qjs-switch.wasm"
+            yield v, [G, "--dir", ".", f"{B}/{wasm}", *ts], {
+                "GREENT_LLVM": str(v != "cranelift").lower(), "GREENT_PERF_MAP": "true", "GREENT_SAVE_CODE": f"{P}/{v}.cwasm"}
         return
     args = ["-q", "-f", "-12", "-c", "-T1"]
     for name in NATIVE:

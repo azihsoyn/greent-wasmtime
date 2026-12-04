@@ -54,6 +54,11 @@ def build():
         sh(wcc + ["-D_GNU_SOURCE", "-D_WASI_EMULATED_PROCESS_CLOCKS", "-D_WASI_EMULATED_SIGNAL", f"-I{q}", *srcs, sw,
                   "-lwasi-emulated-process-clocks", "-lwasi-emulated-signal", "-Wl,-z,stack-size=2097152",
                   "-Wl,--import-memory,--export-memory,--max-memory=1073741824", "-o", f"{B}/qjs-switch.wasm"])
+    if not os.path.exists(f"{B}/qjs-switch-nonan.wasm"):  # EXPERIMENT: JSValue as a 16-byte struct, as natively
+        sh(wcc + ["-D_GNU_SOURCE", "-D_WASI_EMULATED_PROCESS_CLOCKS", "-D_WASI_EMULATED_SIGNAL", "-DJS_NAN_BOXING=0",
+                  f"-I{q}", *srcs, sw, "-lwasi-emulated-process-clocks", "-lwasi-emulated-signal",
+                  "-Wl,-z,stack-size=2097152", "-Wl,--import-memory,--export-memory,--max-memory=1073741824",
+                  "-o", f"{B}/qjs-switch-nonan.wasm"])
     # Octane's typescript, run a fixed number of times.
     o = f"{B}/octane"
     if not os.path.exists(o):
