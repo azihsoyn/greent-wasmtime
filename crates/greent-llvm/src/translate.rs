@@ -1769,8 +1769,22 @@ impl<'a> T<'a> {
             if !sig_supported(&sig) {
                 bail!("calls a function returning several values");
             }
-            let fty = self.fn_type(&sig);
             let module = &self.translation.module;
+            // A prefetch hint (`Module::is_greent_prefetch`). A prefetch never
+            // faults, whatever the address, so the address is not checked.
+            if module.is_greent_prefetch(f)
+                && sig.params == [Ty::I32]
+                && sig.results.is_empty()
+                && let Some(Some(base)) = self.mem_bases.first().copied()
+            {
+                let a = LLVMBuildZExt(self.b, self.pop(), self.i64, NO_NAME);
+                let p = self.gep(base, a);
+                let i32c = |v| LLVMConstInt(self.i32, v, 0);
+                // read, highest locality (keep in all levels), data cache
+                self.call_intrinsic("llvm.prefetch", &[self.ptr], &[p, i32c(0), i32c(3), i32c(1)]);
+                return Ok(());
+            }
+            let fty = self.fn_type(&sig);
             if let Some(def) = module.defined_func_index(f) {
                 let name = c(&format!("{FUNC_PREFIX}{}", def.as_u32()));
                 let callee = match LLVMGetNamedFunction(self.m, name.as_ptr()) {

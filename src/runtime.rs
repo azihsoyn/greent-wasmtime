@@ -19,7 +19,7 @@ use greent_wasi::{BoxFuture, GuestMemory, WasiCtx, WasiCtxBuilder, WasiView};
 use crate::executor::Executor;
 use crate::parker::{Parker, WaiterHandle};
 use crate::guest_stack;
-use crate::rewrite::{IMPORT_MODULE, NOTIFY, STACK_POINTER_EXPORT, WAIT32, WAIT64};
+use crate::rewrite::{IMPORT_MODULE, NOTIFY, PREFETCH, STACK_POINTER_EXPORT, WAIT32, WAIT64};
 use crate::sched::yield_global;
 
 const WASI: &str = "wasi_snapshot_preview1";
@@ -368,6 +368,9 @@ fn effective_addr(addr: i32, offset: i32) -> u64 {
 }
 
 fn add_atomics(linker: &mut Linker<Host>) -> wasmtime::Result<()> {
+    // Only reached through call_indirect or a ref.func; direct calls compile
+    // to a prefetch or to nothing.
+    linker.func_wrap(IMPORT_MODULE, PREFETCH, |_: Caller<'_, Host>, _addr: i32| {})?;
     // Sync host functions that suspend through the patched `Caller::block_on_poll`:
     // no boxed futures and none of the async host-function wrapping per wait.
     linker.func_wrap(

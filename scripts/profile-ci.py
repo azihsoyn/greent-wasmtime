@@ -40,9 +40,10 @@ def variants():
     args = ["-q", "-f", "-12", "-c", "-T1"]
     for name in NATIVE:
         yield name, [f"{P}/zstd-{name}", *args, f"{B}/zstd-in"], {}
-    for v in ("cranelift", "llvm"):
-        yield v, [G, "--dir", f"{B}::/b", f"{ROOT}/guests/zstd/out/zstd.wasm", *args, "/b/zstd-in"], {
-            "GREENT_LLVM": str(v == "llvm").lower(), "GREENT_PERF_MAP": "true",
+    for v in ("cranelift", "llvm", "llvm-prefetch"):
+        wasm = "zstd-prefetch.wasm" if v == "llvm-prefetch" else "zstd.wasm"
+        yield v, [G, "--dir", f"{B}::/b", f"{ROOT}/guests/zstd/out/{wasm}", *args, "/b/zstd-in"], {
+            "GREENT_LLVM": str(v != "cranelift").lower(), "GREENT_PERF_MAP": "true",
             "GREENT_SAVE_CODE": f"{P}/{v}.cwasm"}
 
 
@@ -92,6 +93,8 @@ def main():
     os.makedirs(P, exist_ok=True)
     build_native()
     events = usable_events()
+    if "cycles:u" not in events:
+        raise SystemExit(f"this runner's CPU cannot count cycles (usable events: {events})")
     cpu = subprocess.run("lscpu | grep -E '^(Model name|Vendor ID)'", shell=True, capture_output=True, text=True).stdout
     print(cpu, flush=True)
     vs = list(variants())
