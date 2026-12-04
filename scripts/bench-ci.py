@@ -25,7 +25,7 @@ def build():
     wcc = [f"{WASI}/bin/clang", "--target=wasm32-wasip1-threads", f"--sysroot={WASI}/share/wasi-sysroot",
            "-pthread", "-O2"]
     # zstd: the wasm from guests/zstd/build.sh, and the same sources natively.
-    if not os.path.exists(f"{ROOT}/guests/zstd/out/zstd.wasm"):
+    if not os.path.exists(f"{ROOT}/guests/zstd/out/zstd-prefetch.wasm"):
         sh([f"{ROOT}/guests/zstd/build.sh"])
     z = f"{ROOT}/guests/zstd/src"
     if not os.path.exists(f"{B}/zstd-native"):
@@ -85,12 +85,13 @@ def perf_works():
 
 
 def variants():
-    gz = ["--dir", f"{B}::/b", f"{ROOT}/guests/zstd/out/zstd.wasm"]
     zargs = ["-q", "-f", "-12", "-c"]
     for t in ("1", "8"):
         yield f"zstd -T{t}", "native", [f"{B}/zstd-native", *zargs, f"-T{t}", f"{B}/zstd-in"], {}
-        for v in ("cranelift", "llvm"):
-            yield f"zstd -T{t}", v, [G, *gz, *zargs, f"-T{t}", "/b/zstd-in"], {"GREENT_LLVM": str(v == "llvm").lower()}
+        for v in ("cranelift", "llvm", "llvm (prefetch)"):
+            wasm = "zstd-prefetch.wasm" if "prefetch" in v else "zstd.wasm"
+            yield f"zstd -T{t}", v, [G, "--dir", f"{B}::/b", f"{ROOT}/guests/zstd/out/{wasm}", *zargs, f"-T{t}",
+                                    "/b/zstd-in"], {"GREENT_LLVM": str(v != "cranelift").lower()}
     ts = ["--script", "ts-fixed.js", "4"]
     yield "qjs typescript", "native (goto)", [f"{B}/qjs-native", *ts], {}
     yield "qjs typescript", "native (switch)", [f"{B}/qjs-native-switch", *ts], {}
@@ -137,4 +138,5 @@ def main():
         print(f"| {bench} | {name} | " + " | ".join(cells) + " |")
 
 
-main()
+if __name__ == "__main__":
+    main()

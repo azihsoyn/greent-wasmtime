@@ -31,6 +31,7 @@ patch -d "$dst" -p1 --quiet < "$PATCHES/wasmtime-fiber-tsan.patch"
 patch -d "$dst" -p1 --quiet < "$PATCHES/wasmtime-async-preemption.patch"
 patch -d "$dst" -p1 --quiet < "$PATCHES/wasmtime-share-module-registry.patch"
 patch -d "$dst" -p1 --quiet < "$PATCHES/wasmtime-external-compiler.patch"
+patch -d "$dst" -p1 --quiet < "$PATCHES/wasmtime-greent-prefetch.patch"
 # tests/wast.rs can compile with LLVM (feature greent-llvm), through a path
 # dependency on crates/greent-llvm that assumes the default DEST_DIR.
 patch -d "$dst" -p1 --quiet < "$PATCHES/wasmtime-wast-llvm.patch"

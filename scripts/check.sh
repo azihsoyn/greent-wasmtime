@@ -133,6 +133,13 @@ for shared in false true; do
     done
   done
 done
+# greent.prefetch neither traps nor disturbs the values around it, at any address.
+runs=$((runs + 1))
+out=$(run guests/wat/prefetch.wat)
+if [ $? -ne 0 ]; then
+  fails=$((fails + 1))
+  echo "FAIL prefetch:"; show "$out"
+fi
 # Every register survives being stopped by preemption (by a signal anywhere
 # in the code, or at an epoch check): more threads than workers keep yielding.
 runs=$((runs + 1))

@@ -20,6 +20,9 @@ pub const IMPORT_MODULE: &str = "greent";
 pub const WAIT32: &str = "wait32";
 pub const WAIT64: &str = "wait64";
 pub const NOTIFY: &str = "notify";
+/// A cache hint the guest may import, `(i32) -> ()`: LLVM compiles a direct
+/// call to it as a prefetch, Cranelift as nothing (`Module::is_greent_prefetch`).
+pub const PREFETCH: &str = "prefetch";
 pub const STACK_POINTER_EXPORT: &str = "__greent_stack_pointer";
 
 /// Maximum for a converted memory that declares none: shared memories need one.
