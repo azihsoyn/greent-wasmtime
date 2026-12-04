@@ -187,7 +187,7 @@ Docker の linux/amd64（Apple Silicon の上の Rosetta でエミュレーシ�
   - 最初に回したときは 31 件落ちた。`min` / `max` の NaN と、stack switching（Linux の x86_64 だけで動くテスト）だった。
 - 整列を直した後、qemu-user で CPU を変えて、threads-basic（EPYC-Rome、EPYC-Milan、Cascade Lake）と rayon、stress（EPYC-Milan、Cascade Lake）が通った。キャッシュは CPU ごとに別の項目になった（直す前は、どれも `dlmalloc` で落ちた）。
 - CI に `llvm` のジョブを足した（Linux の x86_64 と arm64）。本物の CPU で、`check.sh` と wast（予約を減らさない）を回す。
-- エミュレーションの上なので、x86_64 の速さは測っていない。
+- 速さは、エミュレーションでなく CI のランナーで測った（「結果」の「CI のランナーで」）。
 
 ## 結果
 
@@ -210,6 +210,49 @@ zstd（Wasmtime のソースを連結した 143MB、`-12`）を Apple M5 Pro で
 - wast で見つけた誤りを直した後も、命令数は変わらなかった（10.42G → 10.43G、5 回ずつ）。
 - ハーネスでは、LLVM の命令数（10.57G）が wasm2c（10.51G）とほぼ同じになった。サイクル数は wasm2c より約 4% 多い。入口のスタックの検査とフレームレコードの分だと見ている。
 - コンパイルは重い。zstd では、Cranelift が CPU 0.4 秒（並列で 0.06 秒）なのに対し、LLVM は CPU 14 秒（並列で約 1.1 秒）かかる。2 回目からはキャッシュが効く。
+
+### CI のランナーで（2026-12-04）
+
+`.github/workflows/bench-llvm.yml`（手で回す）が `scripts/bench-ci.py` を動かす。zstd（同じ入力、`-12`）と QuickJS（quickjs-ng v0.18.0 で Octane の typescript を 4 回）を、ネイティブと greent（Cranelift、LLVM）で 7 回ずつ交互に動かした中央値。命令数とサイクル数は `perf stat` の `instructions:u` と `cycles:u`。QuickJS の wasm は switch で命令を振り分ける版なので、ネイティブも switch 版と比べる（computed goto は wasm では書けない）。
+
+ランナーの CPU は、x86_64 が Intel Xeon 6975P-C、arm64 が Neoverse N2（どちらも 4 個）。負荷は 1.1〜1.7。
+
+ネイティブとのサイクル数の比:
+
+| | x86_64 Cranelift | x86_64 LLVM | arm64 Cranelift | arm64 LLVM |
+| --- | --- | --- | --- | --- |
+| zstd `-T1` | 1.75 倍 | 1.59 倍 | 1.75 倍 | 1.56 倍 |
+| QuickJS（switch 版との比） | 1.28 倍 | 1.06 倍 | 1.21 倍 | 1.12 倍 |
+
+x86_64:
+
+| | 時間 | 命令数 | サイクル数 |
+| --- | --- | --- | --- |
+| zstd `-T1` ネイティブ | 0.67 s | 7.37G | 2.43G |
+| zstd `-T1` Cranelift | 1.16 s | 12.02G | 4.26G |
+| zstd `-T1` LLVM | 1.06 s | 9.52G | 3.86G |
+| QuickJS ネイティブ（goto） | 7.71 s | 84.62G | 29.44G |
+| QuickJS ネイティブ（switch） | 8.13 s | 87.85G | 31.05G |
+| QuickJS Cranelift | 10.41 s | 124.76G | 39.89G |
+| QuickJS LLVM | 8.56 s | 98.50G | 32.76G |
+
+arm64:
+
+| | 時間 | 命令数 | サイクル数 |
+| --- | --- | --- | --- |
+| zstd `-T1` ネイティブ | 0.99 s | 7.44G | 3.16G |
+| zstd `-T1` Cranelift | 1.72 s | 10.73G | 5.53G |
+| zstd `-T1` LLVM | 1.53 s | 8.64G | 4.92G |
+| QuickJS ネイティブ（goto） | 9.67 s | 83.73G | 32.23G |
+| QuickJS ネイティブ（switch） | 9.24 s | 85.40G | 30.84G |
+| QuickJS Cranelift | 11.12 s | 107.64G | 37.24G |
+| QuickJS LLVM | 10.30 s | 97.30G | 34.48G |
+
+- x86_64 でも、LLVM はどちらのゲストでも Cranelift より速い。QuickJS ではネイティブの switch 版の 1.06 倍まで来た。
+- x86_64 の Cranelift は命令数が多い（QuickJS でネイティブの 1.42 倍、arm64 では 1.26 倍）。その分、x86_64 のほうが LLVM で縮む幅が大きい。
+- zstd は、命令数の比（LLVM で 1.29 倍）よりサイクル数の比（1.59 倍）のほうが大きい。1 命令あたりのサイクル数が増えている。理由はまだ調べていない。
+- 手元の M5 Pro の時間の比（`-T1` で 1.32 倍）より、どちらのランナーも差が大きい。
+- `-T8` も測ったが、ランナーの CPU が 4 個なので並列の伸びは見られない。
 
 ## 残り
 

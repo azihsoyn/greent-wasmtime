@@ -1,11 +1,9 @@
 name: bench-llvm
 
 # zstd and QuickJS natively and on greent (Cranelift / LLVM), on CI runners
-# (scripts/bench-ci.py). Run by hand, or by pushing a bench-* branch.
+# (scripts/bench-ci.py). Run by hand.
 on:
   workflow_dispatch:
-  push:
-    branches: ["bench-*"]
 
 permissions:
   contents: read
