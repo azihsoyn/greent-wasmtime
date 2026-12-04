@@ -10,7 +10,6 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 B = os.path.join(ROOT, "bench")
 G = os.path.join(ROOT, "target/release/greent")
 WASI = os.environ["WASI_SDK"]
-ROUNDS = int(sys.argv[1]) if len(sys.argv) > 1 else 5
 QJS_TAG, QJS_COMMIT = "v0.18.0", "d7215b0"
 OCTANE_COMMIT = "570ad1c"
 
@@ -114,6 +113,7 @@ def run(cmd, env, perf):
 
 
 def main():
+    rounds = int(sys.argv[1]) if len(sys.argv) > 1 else 5
     build()
     perf = perf_works()
     cpu = subprocess.run("lscpu | grep -E '^(Model name|Vendor ID)'", shell=True, capture_output=True, text=True).stdout
@@ -123,10 +123,10 @@ def main():
         if cmd[0] == G:
             run(cmd, env, False)
     res = {}
-    for r in range(ROUNDS):
+    for r in range(rounds):
         for bench, name, cmd, env in vs:
             res.setdefault((bench, name), []).append(run(cmd, env, perf))
-        print(f"round {r + 1}/{ROUNDS} done, load {os.getloadavg()[0]:.1f}", flush=True)
+        print(f"round {r + 1}/{rounds} done, load {os.getloadavg()[0]:.1f}", flush=True)
     keys = ["time", "instructions", "cycles"] if perf else ["time"]
     print("\n| benchmark | variant | " + " | ".join(keys) + " |")
     print("| --- | --- | " + " | ".join("---" for _ in keys) + " |")
