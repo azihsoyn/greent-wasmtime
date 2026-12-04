@@ -46,7 +46,9 @@ def variants():
         yield "native-switch", [f"{B}/qjs-native-switch", *ts], {}
         for v in ("cranelift", "llvm", "llvm-nonan"):
             wasm = "qjs-switch-nonan.wasm" if v == "llvm-nonan" else "qjs-switch.wasm"
-            yield v, [G, "--dir", ".", f"{B}/{wasm}", *ts], {
+            # 16-byte values take more C stack than QuickJS's default limit of 1 MiB allows.
+            stack = ["--stack-size", "6M"] if v == "llvm-nonan" else []
+            yield v, [G, "--dir", ".", f"{B}/{wasm}", *stack, *ts], {
                 "GREENT_LLVM": str(v != "cranelift").lower(), "GREENT_PERF_MAP": "true", "GREENT_SAVE_CODE": f"{P}/{v}.cwasm"}
         return
     args = ["-q", "-f", "-12", "-c", "-T1"]
