@@ -93,11 +93,14 @@ def annotate(name, data, code, sym):
     instructions at each instruction, into {P}/{name}.annotate.txt; prints the
     hottest instructions."""
     out = subprocess.run(["perf", "script", "-F", "event,sym,symoff", "-i", data], capture_output=True, text=True).stdout
+    with open(f"{P}/{name}.script.txt", "w") as f:
+        f.write(out)
     counts, totals = {}, {}
     for line in out.splitlines():
-        m = re.match(r"\s*(\w+)(?::u)?:\s+(\S+)\+0x([0-9a-f]+)", line)
-        if m and (m.group(2) == sym or m.group(2).startswith(sym + ".")):
-            ev, off = m.group(1), int(m.group(3), 16)
+        ev = re.search(r"(cycles|instructions)", line)
+        m = re.search(r"(\S+)\+0x([0-9a-f]+)", line)
+        if ev and m and (m.group(1) == sym or m.group(1).startswith(sym + ".")):
+            ev, off = ev.group(1), int(m.group(2), 16)
             counts[(ev, off)] = counts.get((ev, off), 0) + 1
             totals[ev] = totals.get(ev, 0) + 1
     od = shutil.which("llvm-objdump") or "/usr/lib/llvm-23/bin/llvm-objdump"
@@ -122,6 +125,9 @@ def annotate(name, data, code, sym):
     with open(f"{P}/{name}.annotate.txt", "w") as f:
         for c, i, off, ins in lines:
             f.write(f"{c:6.2f} {i:6.2f}  {off:5x}  {ins}\n")
+    if not totals:
+        print(f"\n{name}: no samples matched {sym}; perf script starts with:\n```\n" + "\n".join(out.splitlines()[:5]) + "\n```")
+        return
     print(f"\n{name}: {sym}, {len(lines)} instructions; hottest by cycles (%, then % of instructions)\n```")
     for c, i, off, ins in sorted(lines, reverse=True)[:25]:
         print(f"{c:6.2f} {i:6.2f}  {off:5x}  {ins}")
