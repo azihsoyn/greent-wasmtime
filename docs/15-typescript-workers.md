@@ -7,10 +7,10 @@ TypeScript を複数のコアで並列に動かす。題材は QuickJS（quickjs
 - TypeScript をそのまま動かす
 - Worker 1 個あたりのメモリを減らす
 - 標準の Web Worker の API と `node:worker_threads` にそろえる
-- Worker より軽い単位のタスク（`go()`）
+- Worker より軽い単位のタスク（`go()`）と、タスク同士のチャネル
 - スレッド 1 本あたりの速さ
 
-コードは `guests/quickjs`（`build.sh` と 7 つのパッチ）と `src/ts.rs`。
+コードは `guests/quickjs`（`build.sh` と 8 つのパッチ）と `src/ts.rs`。
 
 ## Worker を wasm で動かす（`worker-wasi.patch`）
 
@@ -190,6 +190,45 @@ Apple M5 Pro で測った。
 
 待っているタスクは、すでにある Worker の中で止まっている async 関数とその Promise なので、goroutine（2〜8 KB）と同じくらいの量で済む。
 
+## チャネル（`channel.patch`）
+
+動いているタスク同士で値を渡す手段が無かった。`qjs:channel` で、Go と同じチャネルを Promise で使えるようにした。
+
+```ts
+// work.ts
+import type { Channel } from "qjs:tasks";
+export async function produce(ch: Channel<number>, n: number) {
+    for (let i = 0; i < n; i++) await ch.send(i);
+    ch.close();
+}
+
+// main.ts
+import { go, Channel } from "qjs:tasks";
+import { produce } from "./work.ts";
+const ch = new Channel<number>(16);
+go(produce, ch, 1000);
+for await (const v of ch) console.log(v);
+```
+
+- `send(value)` は、値が受け取られたとき、または待っている値が容量より少なければすぐに完了する。`recv()` は `{ value, done }` を返す。`for await` は、チャネルが閉じられて空になるまで受け取る。
+- チャネルは、全スレッドが共有する wasm のメモリの中にある。値はメッセージと同じくコピーして出し入れするが、チャネル自体は参照で渡る。`go` の引数、`postMessage`、別のチャネルのどれで渡しても、どのスレッドも同じチャネルを見る。
+  - QuickJS は SharedArrayBuffer を参照カウント付きの参照でコピーする。`channel.patch` で `JS_SetSharedObjectClass` を足して、もう 1 つのクラスのオブジェクトも同じようにコピーされるようにした。どのスレッドも持たなくなったら解放する。
+- チャネルを待つスレッドは、`worker-wasi.patch` の条件変数（メッセージで起こされるのと同じもの）で寝る。送信・受信・クローズのたびに、そのチャネルを待っているスレッドを起こす。
+- QuickJS の `js_std_await`（トップレベルの `await`）は、まだ実行待ちのジョブがあっても、ジョブを 1 つ実行するごとにイベントを待っていた。走り続けるタスクがあると、Promise が決まった後も永遠に待つことがあった。ジョブが残っていないときだけ待つように直した。
+
+Apple M5 Pro で測った。
+
+| | 時間 |
+| --- | --- |
+| メインスレッドとタスクの往復（バッファなしのチャネル 2 本） | 約 2.5 µs |
+| 比較: Worker の `postMessage` の往復 | 1.0 µs |
+| メインスレッドへ値を流す（バッファなし） | 1 個あたり約 1.5 µs |
+| 値を流す（容量 1,024） | 1 個あたり約 0.85 µs |
+
+往復は `postMessage` より遅い。往復の 4 つの操作がそれぞれ Promise と `{ value, done }` のオブジェクトを作る。バッファなしの送信は、値が取られた後にもう 1 回起こされてから完了する。
+
+次のものは無い: `select`、待たない送信・受信、デッドロックの検出（Go は報告するが、ここではプログラムが待ち続ける）。
+
 ## スレッド 1 本あたりの速さ
 
 arm64 のランナーで Octane の raytrace をプロファイルすると、LLVM の `JS_CallInternal` で、バイトコードの命令 1 つごとにロードが 2 つあった。quickjs-ng は `NDEBUG` が無いと `ENABLE_DUMPS` を定義し、インタプリタは命令ごとに `JS_DUMP_BYTECODE_STEP` の設定を確かめる。ネイティブのビルドにも同じ確認があった。`build.sh`（と CI のベンチマーク。ネイティブも）で `ENABLE_DUMPS` を外した。assert は残している。
@@ -217,4 +256,4 @@ arm64 のランナーでのネイティブとの差（どちらも `ENABLE_DUMPS
 
 - Worker 1 個あたり約 118 KB の大半は、JS のランタイム 1 つ分だ。内訳は、ランタイムと atom で 20 KB、基本の組み込みで 20 KB、Promise、qjs:std/os、スタックなど。Worker ごとにランタイムを持つ限り、Worker は goroutine には届かない。軽い単位はタスクが受け持つ。
 - wasi-libc の malloc はロックが 1 本で、Worker を一度にたくさん作ると、そこで待つ。
-- 動いているタスク同士で値を渡す手段（Go のチャネルのようなもの）が無い。
+- チャネルには `select` が無く、デッドロックも検出しない。
