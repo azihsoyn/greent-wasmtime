@@ -44,12 +44,16 @@ def build():
     assert subprocess.run(["git", "-C", q, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.startswith(QJS_COMMIT)
     srcs = [f"{q}/{f}" for f in ["dtoa.c", "libregexp.c", "libunicode.c", "quickjs-libc.c", "qjs.c", "gen/repl.c",
                                   "gen/standalone.c"]]
-    sw = f"{B}/quickjs-switch.c"
+    # Both without ENABLE_DUMPS, as guests/quickjs/build.sh builds it: it
+    # checks a debug flag before every bytecode instruction.
+    gt, sw = f"{B}/quickjs-goto.c", f"{B}/quickjs-switch.c"
     text = open(f"{q}/quickjs.c").read()
-    assert "#define DIRECT_DISPATCH  1\n" in text
+    assert "#define DIRECT_DISPATCH  1\n" in text and "#define ENABLE_DUMPS\n" in text
+    text = text.replace("#define ENABLE_DUMPS\n", "/* ENABLE_DUMPS: off */\n")
+    open(gt, "w").write(text)
     open(sw, "w").write(text.replace("#define DIRECT_DISPATCH  1\n", "#define DIRECT_DISPATCH  0\n"))
     if not os.path.exists(f"{B}/qjs-native"):
-        sh(["cc", "-O2", "-D_GNU_SOURCE", f"-I{q}", *srcs, f"{q}/quickjs.c", "-lm", "-lpthread", "-o", f"{B}/qjs-native"])
+        sh(["cc", "-O2", "-D_GNU_SOURCE", f"-I{q}", *srcs, gt, "-lm", "-lpthread", "-o", f"{B}/qjs-native"])
         sh(["cc", "-O2", "-D_GNU_SOURCE", f"-I{q}", *srcs, sw, "-lm", "-lpthread", "-o", f"{B}/qjs-native-switch"])
         sh(wcc + ["-D_GNU_SOURCE", "-D_WASI_EMULATED_PROCESS_CLOCKS", "-D_WASI_EMULATED_SIGNAL", f"-I{q}", *srcs, sw,
                   "-lwasi-emulated-process-clocks", "-lwasi-emulated-signal", "-Wl,-z,stack-size=2097152",

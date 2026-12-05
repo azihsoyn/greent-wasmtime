@@ -22,6 +22,10 @@
 # web-worker.patch adds the Web Worker API, and tasks.patch go() on a pool of
 # Workers (qjs:tasks) and navigator.hardwareConcurrency, and
 # node-worker-threads.patch node:worker_threads (README.md).
+# Without NDEBUG, QuickJS defines ENABLE_DUMPS, which checks a debug flag
+# (JS_DUMP_BYTECODE_STEP) before every bytecode instruction; the build turns
+# that off (asserts stay): Octane's typescript runs 9.5% fewer instructions
+# and raytrace 5.4% fewer. qjs's -D (dump flags) does nothing then.
 # Bytecode is dispatched with a switch (DIRECT_DISPATCH 0), which is faster
 # than computed goto in wasm (docs/13).
 # usage: WASI_SDK=/path/to/wasi-sdk-34.0-arm64-macos guests/quickjs/build.sh
@@ -36,8 +40,10 @@ if [ ! -d src ]; then
 fi
 [ "$(git -C src rev-parse HEAD)" = "$COMMIT" ] || { echo "src is not quickjs-ng $TAG ($COMMIT)" >&2; exit 1; }
 mkdir -p out
-sed 's/^#define DIRECT_DISPATCH  1$/#define DIRECT_DISPATCH  0/' src/quickjs.c > out/quickjs-switch.c
+sed -e 's/^#define DIRECT_DISPATCH  1$/#define DIRECT_DISPATCH  0/' \
+    -e 's|^#define ENABLE_DUMPS$|/* ENABLE_DUMPS: off (build.sh) */|' src/quickjs.c > out/quickjs-switch.c
 grep -q '^#define DIRECT_DISPATCH  0$' out/quickjs-switch.c
+grep -q '^/\* ENABLE_DUMPS: off (build.sh) \*/$' out/quickjs-switch.c
 cd src
 "$WASI_SDK/bin/clang" --target=wasm32-wasip1-threads --sysroot="$WASI_SDK/share/wasi-sysroot" -pthread -O2 \
   -D_GNU_SOURCE -D_WASI_EMULATED_PROCESS_CLOCKS -D_WASI_EMULATED_SIGNAL -DJS_THREAD_STACK_SIZE=262144 -DJS_ARENA_FIRST_SIZE=512 -DJS_LAZY_INTRINSICS=1 -I. \
