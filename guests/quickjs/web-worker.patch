@@ -1,0 +1,1075 @@
+diff --git a/quickjs-libc.c b/quickjs-libc.c
+index 28fbbfc..85a38bd 100644
+--- a/quickjs-libc.c
++++ b/quickjs-libc.c
+@@ -158,8 +158,22 @@ typedef struct {
+     /* list of SharedArrayBuffers, necessary to free the message */
+     uint8_t **sab_tab;
+     size_t sab_tab_len;
++    int kind; /* JS_WORKER_MSG_x */
+ } JSWorkerMessage;
+ 
++enum {
++    JS_WORKER_MSG_DATA,  /* postMessage() */
++    JS_WORKER_MSG_ERROR, /* an error the worker did not catch: { name, message, stack } */
++    JS_WORKER_MSG_EXIT,  /* the worker has ended; no message follows */
++};
++
++/* JSWorkerMessagePipe.terminated, set for the thread that reads the pipe */
++enum {
++    JS_WORKER_RUNNING,
++    JS_WORKER_CLOSE,     /* close(): end after the current task */
++    JS_WORKER_TERMINATE, /* terminate(): interrupt the running code too */
++};
++
+ #ifdef __wasi__
+ /* WASI preview 1 has no pipe(), so a thread waits on a condition variable of
+    its own, and every pipe it reads from signals it. */
+@@ -187,12 +201,25 @@ typedef struct {
+     js_mutex_t mutex;
+     struct list_head msg_queue; /* list of JSWorkerMessage.link */
+     JSWaker waker;
++    int terminated; /* JS_WORKER_x, atomic */
++    int child_index; /* in the creating thread's JSThreadState.children */
+ } JSWorkerMessagePipe;
+ 
++struct JSWorkerData;
++
++/* Listeners of one event type: onmessage / onerror and addEventListener */
++typedef struct {
++    JSValue on;
++    JSValue *list;
++    int len, size;
++} JSWorkerListeners;
++
+ typedef struct {
+     struct list_head link;
+     JSWorkerMessagePipe *recv_pipe;
+-    JSValue on_message_func;
++    JSWorkerListeners listeners[2]; /* message, error */
++    JSValue target; /* the events' target */
++    struct JSWorkerData *worker;
+ } JSWorkerMessageHandler;
+ 
+ #endif // USE_WORKER
+@@ -212,6 +239,15 @@ typedef struct JSThreadState {
+ #ifdef __wasi__
+     JSWakeup *wakeup;
+ #endif
++    JSValue worker_ctor; /* JS_UNDEFINED until the Worker class exists */
++    JSValue parent_worker; /* Worker.parent in a worker, else JS_UNDEFINED */
++    /* for message events, made on the first one */
++    JSAtom atom_type, atom_target, atom_data;
++    JSValue str_message;
++    /* the input pipes of the workers this thread created and that have not
++       ended, so that they end with it */
++    JSWorkerMessagePipe **children;
++    int n_children, children_size;
+ #else
+     void *recv_pipe;
+ #endif // USE_WORKER
+@@ -2835,6 +2871,128 @@ static void js_waker_close(JSWaker *w)
+ #endif // _WIN32
+ 
+ static void js_free_message(JSWorkerMessage *msg);
++static void js_worker_ended(JSRuntime *rt, struct JSWorkerData *worker);
++static void js_worker_report_error(JSContext *ctx);
++static void js_std_dump_error1(JSContext *ctx, JSValueConst exception_val);
++static int js_worker_post(JSContext *ctx, JSWorkerMessagePipe *ps,
++                          JSValueConst val, int kind);
++
++static bool js_listeners_empty(JSWorkerListeners *l)
++{
++    return JS_IsNull(l->on) && l->len == 0;
++}
++
++static bool js_port_listening(JSWorkerMessageHandler *port)
++{
++    return !js_listeners_empty(&port->listeners[0]) ||
++           !js_listeners_empty(&port->listeners[1]);
++}
++
++/* Calls onX and the listeners of 'l' with 'ev'; an exception in one is
++   reported and the others still run. */
++static void js_worker_dispatch(JSContext *ctx, JSWorkerListeners *l,
++                               JSValueConst target, JSValueConst ev)
++{
++    int i, n = (JS_IsNull(l->on) ? 0 : 1) + l->len;
++    JSValue *funcs, funcs_local[4], ret;
++
++    if (n == 0)
++        return;
++    /* a listener may change the listeners */
++    funcs = funcs_local;
++    if (n > countof(funcs_local)) {
++        funcs = js_malloc(ctx, sizeof(*funcs) * n);
++        if (!funcs) {
++            js_worker_report_error(ctx);
++            return;
++        }
++    }
++    n = 0;
++    if (!JS_IsNull(l->on))
++        funcs[n++] = JS_DupValue(ctx, l->on);
++    for (i = 0; i < l->len; i++)
++        funcs[n++] = JS_DupValue(ctx, l->list[i]);
++    for (i = 0; i < n; i++) {
++        if (JS_IsFunction(ctx, funcs[i])) {
++            ret = JS_Call(ctx, funcs[i], target, 1, &ev);
++        } else {
++            JSValue handle = JS_GetPropertyStr(ctx, funcs[i], "handleEvent");
++            ret = JS_IsException(handle) ? handle :
++                  JS_Call(ctx, handle, funcs[i], 1, &ev);
++            JS_FreeValue(ctx, handle);
++        }
++        if (JS_IsException(ret))
++            js_worker_report_error(ctx);
++        JS_FreeValue(ctx, ret);
++        JS_FreeValue(ctx, funcs[i]);
++    }
++    if (funcs != funcs_local)
++        js_free(ctx, funcs);
++}
++
++/* The error event for the { name, message, stack } a worker sent: message,
++   and filename, lineno and colno from the first frame of the stack. */
++static JSValue js_worker_error_event(JSContext *ctx, JSValue d, JSValueConst target)
++{
++    JSValue ev = JS_NewObject(ctx), name, msg, str;
++    const char *stack, *p, *q, *colon1 = NULL, *colon2 = NULL;
++
++    if (JS_IsException(ev)) {
++        JS_FreeValue(ctx, d);
++        return ev;
++    }
++    JS_SetPropertyStr(ctx, ev, "type", JS_NewString(ctx, "error"));
++    JS_SetPropertyStr(ctx, ev, "target", JS_DupValue(ctx, target));
++    name = JS_GetPropertyStr(ctx, d, "name");
++    msg = JS_GetPropertyStr(ctx, d, "message");
++    if (JS_IsUndefined(name)) {
++        str = JS_ToString(ctx, msg);
++    } else {
++        /* "TypeError: bad 1", as browsers write it */
++        const char *n = JS_ToCString(ctx, name), *m = JS_ToCString(ctx, msg);
++        size_t len = (n ? strlen(n) : 0) + (m ? strlen(m) : 0) + 3;
++        char *buf = js_malloc(ctx, len);
++        if (buf) {
++            snprintf(buf, len, "%s: %s", n ? n : "", m ? m : "");
++            str = JS_NewString(ctx, buf);
++            js_free(ctx, buf);
++        } else {
++            str = JS_EXCEPTION;
++        }
++        JS_FreeCString(ctx, n);
++        JS_FreeCString(ctx, m);
++    }
++    JS_FreeValue(ctx, name);
++    JS_FreeValue(ctx, msg);
++    JS_SetPropertyStr(ctx, ev, "message", str);
++    JS_SetPropertyStr(ctx, ev, "filename", JS_NewString(ctx, ""));
++    JS_SetPropertyStr(ctx, ev, "lineno", JS_NewInt32(ctx, 0));
++    JS_SetPropertyStr(ctx, ev, "colno", JS_NewInt32(ctx, 0));
++    str = JS_GetPropertyStr(ctx, d, "stack");
++    stack = JS_IsString(str) ? JS_ToCString(ctx, str) : NULL;
++    if (stack) {
++        /* "    at f (file.ts:3:71)" */
++        p = strchr(stack, '(');
++        q = p ? strchr(p, ')') : NULL;
++        if (p && q) {
++            for (const char *c = q; c > p; c--) {
++                if (*c == ':') {
++                    if (!colon2) colon2 = c;
++                    else { colon1 = c; break; }
++                }
++            }
++        }
++        if (colon1 && colon2) {
++            JS_SetPropertyStr(ctx, ev, "filename", JS_NewStringLen(ctx, p + 1, colon1 - p - 1));
++            JS_SetPropertyStr(ctx, ev, "lineno", JS_NewInt32(ctx, atoi(colon1 + 1)));
++            JS_SetPropertyStr(ctx, ev, "colno", JS_NewInt32(ctx, atoi(colon2 + 1)));
++        }
++        JS_FreeCString(ctx, stack);
++    }
++    JS_FreeValue(ctx, str);
++    JS_SetPropertyStr(ctx, ev, "error", d);
++    return ev;
++}
+ 
+ /* return 1 if a message was handled, 0 if no message */
+ static int handle_posted_message(JSRuntime *rt, JSContext *ctx,
+@@ -2844,12 +3002,20 @@ static int handle_posted_message(JSRuntime *rt, JSContext *ctx,
+     int ret;
+     struct list_head *el;
+     JSWorkerMessage *msg;
+-    JSValue obj, data_obj, func, retval;
++    JSValue obj, data_obj, target;
+ 
+     js_mutex_lock(&ps->mutex);
+     if (!list_empty(&ps->msg_queue)) {
++        int kind;
++
+         el = ps->msg_queue.next;
+         msg = list_entry(el, JSWorkerMessage, link);
++        kind = msg->kind;
++        /* only an error handler: keep data messages for onmessage */
++        if (kind == JS_WORKER_MSG_DATA && js_listeners_empty(&port->listeners[0])) {
++            js_mutex_unlock(&ps->mutex);
++            return 0;
++        }
+ 
+         /* remove the message from the queue */
+         list_del(&msg->link);
+@@ -2867,26 +3033,46 @@ static int handle_posted_message(JSRuntime *rt, JSContext *ctx,
+ 
+         if (JS_IsException(data_obj))
+             goto fail;
+-        obj = JS_NewObject(ctx);
+-        if (JS_IsException(obj)) {
++        if (kind == JS_WORKER_MSG_EXIT) {
++            /* frees 'port' */
+             JS_FreeValue(ctx, data_obj);
++            js_worker_ended(rt, port->worker);
++            return 1;
++        }
++        /* the port may be freed by a listener */
++        target = JS_DupValue(ctx, port->target);
++        if (kind == JS_WORKER_MSG_ERROR) {
++            obj = js_worker_error_event(ctx, data_obj, target);
++        } else {
++            JSThreadState *ts = js_get_thread_state(rt);
++            if (JS_IsUndefined(ts->str_message)) {
++                ts->atom_type = JS_NewAtom(ctx, "type");
++                ts->atom_target = JS_NewAtom(ctx, "target");
++                ts->atom_data = JS_NewAtom(ctx, "data");
++                ts->str_message = JS_NewString(ctx, "message");
++            }
++            obj = JS_NewObject(ctx);
++            if (!JS_IsException(obj)) {
++                JS_DefinePropertyValue(ctx, obj, ts->atom_type, JS_DupValue(ctx, ts->str_message), JS_PROP_C_W_E);
++                JS_DefinePropertyValue(ctx, obj, ts->atom_target, JS_DupValue(ctx, target), JS_PROP_C_W_E);
++                JS_DefinePropertyValue(ctx, obj, ts->atom_data, data_obj, JS_PROP_C_W_E);
++            } else {
++                JS_FreeValue(ctx, data_obj);
++            }
++        }
++        if (JS_IsException(obj)) {
++            JS_FreeValue(ctx, target);
+             goto fail;
+         }
+-        JS_DefinePropertyValueStr(ctx, obj, "data", data_obj, JS_PROP_C_W_E);
+-
+-        /* 'func' might be destroyed when calling itself (if it frees the
+-           handler), so must take extra care */
+-        func = JS_DupValue(ctx, port->on_message_func);
+-        retval = JS_Call(ctx, func, JS_UNDEFINED, 1, (JSValueConst *)&obj);
++        js_worker_dispatch(ctx, &port->listeners[kind == JS_WORKER_MSG_ERROR], target, obj);
+         JS_FreeValue(ctx, obj);
+-        JS_FreeValue(ctx, func);
+-        if (JS_IsException(retval)) {
+-        fail:
+-            js_std_dump_error(ctx);
+-        } else {
+-            JS_FreeValue(ctx, retval);
+-        }
++        JS_FreeValue(ctx, target);
+         ret = 1;
++        if (0) {
++        fail:
++            js_worker_report_error(ctx);
++            ret = 1;
++        }
+     } else {
+         js_mutex_unlock(&ps->mutex);
+         ret = 0;
+@@ -2937,7 +3123,7 @@ static int js_os_poll_internal(JSContext *ctx, int timeout_ms, int flags)
+     if (flags & JS_OS_POLL_WORKERS) {
+         list_for_each(el, &ts->port_list) {
+             JSWorkerMessageHandler *port = list_entry(el, JSWorkerMessageHandler, link);
+-            if (JS_IsNull(port->on_message_func))
++            if (!js_port_listening(port))
+                 continue;
+             handles[count++] = port->recv_pipe->waker.handle;
+             if (count == (int)countof(handles))
+@@ -2962,7 +3148,7 @@ static int js_os_poll_internal(JSContext *ctx, int timeout_ms, int flags)
+             if (flags & JS_OS_POLL_WORKERS) {
+                 list_for_each(el, &ts->port_list) {
+                     JSWorkerMessageHandler *port = list_entry(el, JSWorkerMessageHandler, link);
+-                    if (!JS_IsNull(port->on_message_func)) {
++                    if (js_port_listening(port)) {
+                         JSWorkerMessagePipe *ps = port->recv_pipe;
+                         if (ps->waker.handle == handles[ret]) {
+                             if (handle_posted_message(rt, ctx, port))
+@@ -3003,6 +3189,11 @@ static int js_os_poll_internal(JSContext *ctx, int timeout_ms, int flags)
+     struct list_head *el;
+     struct pollfd *pfd, *pfds, pfds_local[64];
+ 
++    /* close() or terminate(): end the event loop */
++    if (ts->recv_pipe &&
++        __atomic_load_n(&ts->recv_pipe->terminated, __ATOMIC_ACQUIRE) != JS_WORKER_RUNNING)
++        return -1;
++
+     min_delay = timeout_ms;
+ 
+     /* only check signals in the main thread */
+@@ -3037,7 +3228,7 @@ static int js_os_poll_internal(JSContext *ctx, int timeout_ms, int flags)
+         bool listening = false;
+         list_for_each(el, &ts->port_list) {
+             JSWorkerMessageHandler *port = list_entry(el, JSWorkerMessageHandler, link);
+-            if (!JS_IsNull(port->on_message_func)) {
++            if (js_port_listening(port)) {
+                 listening = true;
+                 if (handle_posted_message(rt, ctx, port))
+                     return 0;
+@@ -3066,7 +3257,7 @@ static int js_os_poll_internal(JSContext *ctx, int timeout_ms, int flags)
+     if (flags & JS_OS_POLL_WORKERS) {
+         list_for_each(el, &ts->port_list) {
+             JSWorkerMessageHandler *port = list_entry(el, JSWorkerMessageHandler, link);
+-            nfds += !JS_IsNull(port->on_message_func);
++            nfds += js_port_listening(port);
+         }
+     }
+ #endif // USE_WORKER
+@@ -3104,7 +3295,7 @@ static int js_os_poll_internal(JSContext *ctx, int timeout_ms, int flags)
+     if (flags & JS_OS_POLL_WORKERS) {
+         list_for_each(el, &ts->port_list) {
+             JSWorkerMessageHandler *port = list_entry(el, JSWorkerMessageHandler, link);
+-            if (!JS_IsNull(port->on_message_func)) {
++            if (js_port_listening(port)) {
+                 JSWorkerMessagePipe *ps = port->recv_pipe;
+                 *pfd++ = (struct pollfd){ps->waker.read_fd, POLLIN, 0};
+             }
+@@ -3143,7 +3334,7 @@ static int js_os_poll_internal(JSContext *ctx, int timeout_ms, int flags)
+         else if (flags & JS_OS_POLL_WORKERS) {
+             list_for_each(el, &ts->port_list) {
+                 JSWorkerMessageHandler *port = list_entry(el, JSWorkerMessageHandler, link);
+-                if (!JS_IsNull(port->on_message_func)) {
++                if (js_port_listening(port)) {
+                     JSWorkerMessagePipe *ps = port->recv_pipe;
+                     if (pfd->fd == ps->waker.read_fd) {
+                         if (handle_posted_message(rt, ctx, port))
+@@ -4107,10 +4298,13 @@ static JSValue js_os_dup2(JSContext *ctx, JSValueConst this_val,
+ 
+ /* Worker */
+ 
+-typedef struct {
++static JSValue js_worker_get_ctor(JSContext *ctx);
++
++typedef struct JSWorkerData {
+     JSWorkerMessagePipe *recv_pipe;
+     JSWorkerMessagePipe *send_pipe;
+     JSWorkerMessageHandler *msg_handler;
++    bool ended; /* the worker has ended or was terminated: no more events */
+ } JSWorkerData;
+ 
+ typedef struct {
+@@ -4174,6 +4368,8 @@ static JSWorkerMessagePipe *js_new_message_pipe(void)
+         return NULL;
+     }
+     ps->ref_count = 1;
++    ps->terminated = JS_WORKER_RUNNING;
++    ps->child_index = -1;
+     init_list_head(&ps->msg_queue);
+     js_mutex_init(&ps->mutex);
+     return ps;
+@@ -4223,7 +4419,14 @@ static void js_free_port(JSRuntime *rt, JSWorkerMessageHandler *port)
+ {
+     if (port) {
+         js_free_message_pipe(port->recv_pipe);
+-        JS_FreeValueRT(rt, port->on_message_func);
++        for (int k = 0; k < 2; k++) {
++            JSWorkerListeners *l = &port->listeners[k];
++            JS_FreeValueRT(rt, l->on);
++            for (int i = 0; i < l->len; i++)
++                JS_FreeValueRT(rt, l->list[i]);
++            js_free_rt(rt, l->list);
++        }
++        JS_FreeValueRT(rt, port->target);
+         list_del(&port->link);
+         js_free_rt(rt, port);
+     }
+@@ -4246,6 +4449,12 @@ static JSClassDef js_worker_class = {
+     .finalizer = js_worker_finalizer,
+ };
+ 
++static int js_worker_interrupt(JSContext *ctx, void *opaque)
++{
++    JSWorkerMessagePipe *ps = opaque;
++    return __atomic_load_n(&ps->terminated, __ATOMIC_RELAXED) == JS_WORKER_TERMINATE;
++}
++
+ static void worker_func(void *opaque)
+ {
+     JSRuntime *(*new_runtime_func)(void);
+@@ -4274,6 +4483,8 @@ static void worker_func(void *opaque)
+     ts = js_get_thread_state(rt);
+     ts->recv_pipe = args->recv_pipe;
+     ts->send_pipe = args->send_pipe;
++    /* terminate() from the parent stops running code */
++    JS_SetInterruptHandler(rt, js_worker_interrupt, ts->recv_pipe);
+ 
+     /* function pointer to avoid linking the whole JS_NewContext() if
+        not needed */
+@@ -4296,11 +4507,15 @@ static void worker_func(void *opaque)
+     free(args);
+     val = js_std_await(ctx, val);
+     if (JS_IsException(val))
+-        js_std_dump_error(ctx);
++        js_worker_report_error(ctx);
+     JS_FreeValue(ctx, val);
+ 
+-    js_std_loop(ctx);
++    if (js_std_loop(ctx))
++        js_worker_report_error(ctx);
+ 
++    /* tell the parent, so that its onmessage no longer waits for us */
++    if (js_worker_post(ctx, ts->send_pipe, JS_UNDEFINED, JS_WORKER_MSG_EXIT))
++        JS_FreeValue(ctx, JS_GetException(ctx));
+     js_std_free_handlers(rt);
+     JS_FreeContext(ctx);
+     JS_FreeRuntime(rt);
+@@ -4351,10 +4566,8 @@ static JSValue js_worker_ctor(JSContext *ctx, JSValueConst new_target,
+     const char *filename = NULL, *basename;
+     JSAtom basename_atom;
+ 
+-    /* XXX: in order to avoid problems with resource liberation, we
+-       don't support creating workers inside workers */
+-    if (!is_main_thread(rt))
+-        return JS_ThrowTypeError(ctx, "cannot create a worker inside a worker");
++    /* Workers may create workers: a worker's children are terminated when
++       it ends (see js_std_free_handlers). */
+ 
+     /* base name, assuming the calling function is a normal JS
+        function */
+@@ -4367,10 +4580,25 @@ static JSValue js_worker_ctor(JSContext *ctx, JSValueConst new_target,
+     if (!basename)
+         goto fail;
+ 
+-    /* module name */
+-    filename = JS_ToCString(ctx, argv[0]);
++
++    /* module name: a string, or a URL-like object (its href); file://
++       URLs name local files */
++    {
++        JSValue url = JS_DupValue(ctx, argv[0]);
++        if (JS_IsObject(url)) {
++            JSValue href = JS_GetPropertyStr(ctx, url, "href");
++            if (!JS_IsUndefined(href)) {
++                JS_FreeValue(ctx, url);
++                url = href;
++            }
++        }
++        filename = JS_ToCString(ctx, url);
++        JS_FreeValue(ctx, url);
++    }
+     if (!filename)
+         goto fail;
++    if (!strncmp(filename, "file://", 7))
++        memmove((char *)filename, filename + 7, strlen(filename + 7) + 1);
+ 
+     args = malloc(sizeof(*args));
+     if (!args)
+@@ -4392,11 +4620,31 @@ static JSValue js_worker_ctor(JSContext *ctx, JSValueConst new_target,
+     if (JS_IsException(obj))
+         goto fail;
+ 
++    /* a child, so that it ends with this thread */
++    {
++        JSThreadState *ts = js_get_thread_state(rt);
++        if (ts->n_children == ts->children_size) {
++            int size = ts->children_size ? ts->children_size * 2 : 16;
++            JSWorkerMessagePipe **children =
++                js_realloc_rt(rt, ts->children, sizeof(*children) * size);
++            if (!children)
++                goto oom_fail;
++            ts->children = children;
++            ts->children_size = size;
++        }
++    }
++
+     ret = js_thread_create(&thr, worker_func, args, JS_THREAD_CREATE_DETACHED);
+     if (ret != 0) {
+         JS_ThrowTypeError(ctx, "could not create worker");
+         goto fail;
+     }
++    {
++        JSThreadState *ts = js_get_thread_state(rt);
++        JSWorkerMessagePipe *child = ((JSWorkerData *)JS_GetOpaque(obj, ts->worker_class_id))->send_pipe;
++        child->child_index = ts->n_children;
++        ts->children[ts->n_children++] = js_dup_message_pipe(child);
++    }
+     JS_FreeCString(ctx, basename);
+     JS_FreeCString(ctx, filename);
+     return obj;
+@@ -4416,32 +4664,27 @@ static JSValue js_worker_ctor(JSContext *ctx, JSValueConst new_target,
+     return JS_EXCEPTION;
+ }
+ 
+-static JSValue js_worker_postMessage(JSContext *ctx, JSValueConst this_val,
+-                                     int argc, JSValueConst *argv)
++/* Appends 'val' to the pipe as a message of the given kind. */
++static int js_worker_post(JSContext *ctx, JSWorkerMessagePipe *ps,
++                          JSValueConst val, int kind)
+ {
+-    JSRuntime *rt = JS_GetRuntime(ctx);
+-    JSThreadState *ts = js_get_thread_state(rt);
+-    JSWorkerData *worker = JS_GetOpaque2(ctx, this_val, ts->worker_class_id);
+-    JSWorkerMessagePipe *ps;
+     size_t data_len, i;
+     uint8_t *data;
+     JSWorkerMessage *msg;
+     JSSABTab sab_tab;
+ 
+-    if (!worker)
+-        return JS_EXCEPTION;
+-
+-    data = JS_WriteObject2(ctx, &data_len, argv[0],
++    data = JS_WriteObject2(ctx, &data_len, val,
+                            JS_WRITE_OBJ_SAB | JS_WRITE_OBJ_REFERENCE,
+                            &sab_tab);
+     if (!data)
+-        return JS_EXCEPTION;
++        return -1;
+ 
+     msg = malloc(sizeof(*msg));
+     if (!msg)
+         goto fail;
+     msg->data = NULL;
+     msg->sab_tab = NULL;
++    msg->kind = kind;
+ 
+     /* must reallocate because the allocator may be different */
+     msg->data = malloc(data_len);
+@@ -4466,14 +4709,13 @@ static JSValue js_worker_postMessage(JSContext *ctx, JSValueConst this_val,
+         js_sab_dup(NULL, msg->sab_tab[i]);
+     }
+ 
+-    ps = worker->send_pipe;
+     js_mutex_lock(&ps->mutex);
+     /* indicate that data is present */
+     if (list_empty(&ps->msg_queue))
+         js_waker_signal(&ps->waker);
+     list_add_tail(&msg->link, &ps->msg_queue);
+     js_mutex_unlock(&ps->mutex);
+-    return JS_UNDEFINED;
++    return 0;
+  fail:
+     if (msg) {
+         free(msg->data);
+@@ -4482,52 +4724,142 @@ static JSValue js_worker_postMessage(JSContext *ctx, JSValueConst this_val,
+     }
+     js_free(ctx, data);
+     js_free(ctx, sab_tab.tab);
+-    return JS_EXCEPTION;
+-
++    JS_ThrowOutOfMemory(ctx);
++    return -1;
+ }
+ 
+-static JSValue js_worker_set_onmessage(JSContext *ctx, JSValueConst this_val,
+-                                       JSValueConst func)
++static bool js_worker_terminating(JSThreadState *ts)
++{
++    return ts->recv_pipe &&
++        __atomic_load_n(&ts->recv_pipe->terminated, __ATOMIC_ACQUIRE) == JS_WORKER_TERMINATE;
++}
++
++/* An exception nothing caught: printed, and in a worker also sent to the
++   parent's onerror as { name, message, stack } (not when terminate() is
++   interrupting the worker). */
++static void js_worker_report_error(JSContext *ctx)
++{
++    JSThreadState *ts = js_get_thread_state(JS_GetRuntime(ctx));
++    JSValue exc = JS_GetException(ctx), obj;
++
++    if (js_worker_terminating(ts)) {
++        JS_FreeValue(ctx, exc);
++        return;
++    }
++    js_std_dump_error1(ctx, exc);
++    if (ts->send_pipe) {
++        obj = JS_NewObject(ctx);
++        if (JS_IsError(exc)) {
++            JS_SetPropertyStr(ctx, obj, "name", JS_GetPropertyStr(ctx, exc, "name"));
++            JS_SetPropertyStr(ctx, obj, "message", JS_GetPropertyStr(ctx, exc, "message"));
++            JS_SetPropertyStr(ctx, obj, "stack", JS_GetPropertyStr(ctx, exc, "stack"));
++        } else {
++            JS_SetPropertyStr(ctx, obj, "message", JS_ToString(ctx, exc));
++        }
++        if (JS_IsException(obj) ||
++            js_worker_post(ctx, ts->send_pipe, obj, JS_WORKER_MSG_ERROR))
++            JS_FreeValue(ctx, JS_GetException(ctx));
++        JS_FreeValue(ctx, obj);
++    }
++    JS_FreeValue(ctx, exc);
++}
++
++static JSValue js_worker_postMessage(JSContext *ctx, JSValueConst this_val,
++                                     int argc, JSValueConst *argv)
++{
++    JSRuntime *rt = JS_GetRuntime(ctx);
++    JSThreadState *ts = js_get_thread_state(rt);
++    JSWorkerData *worker = JS_GetOpaque2(ctx, this_val, ts->worker_class_id);
++
++    if (!worker)
++        return JS_EXCEPTION;
++    /* as in browsers, messages to a worker that has ended are dropped */
++    if (worker->ended)
++        return JS_UNDEFINED;
++    if (js_worker_post(ctx, worker->send_pipe, argv[0], JS_WORKER_MSG_DATA))
++        return JS_EXCEPTION;
++    return JS_UNDEFINED;
++}
++
++/* The port of 'worker', created if needed: it receives while it has
++   listeners. */
++static JSWorkerMessageHandler *js_worker_port(JSContext *ctx, JSWorkerData *worker,
++                                              JSValueConst target)
++{
++    JSThreadState *ts = js_get_thread_state(JS_GetRuntime(ctx));
++    JSWorkerMessageHandler *port = worker->msg_handler;
++
++    if (port)
++        return port;
++    port = js_mallocz(ctx, sizeof(*port));
++    if (!port)
++        return NULL;
++    port->recv_pipe = js_dup_message_pipe(worker->recv_pipe);
++    port->listeners[0].on = JS_NULL;
++    port->listeners[1].on = JS_NULL;
++    port->target = JS_DupValue(ctx, target);
++    port->worker = worker;
++    /* the event loop waits for messages even if qjs:os was never
++       imported (the global Worker, a worker's onmessage) */
++    ts->can_js_os_poll = true;
++#ifdef __wasi__
++    js_mutex_lock(&port->recv_pipe->mutex);
++    if (!port->recv_pipe->waker.wakeup)
++        port->recv_pipe->waker.wakeup = js_dup_wakeup(ts->wakeup);
++    js_mutex_unlock(&port->recv_pipe->mutex);
++#endif
++    list_add_tail(&port->link, &ts->port_list);
++    worker->msg_handler = port;
++    return port;
++}
++
++static void js_worker_port_check(JSRuntime *rt, JSWorkerData *worker)
++{
++    if (worker->msg_handler && !js_port_listening(worker->msg_handler)) {
++        js_free_port(rt, worker->msg_handler);
++        worker->msg_handler = NULL;
++    }
++}
++
++/* onmessage (magic 0) or onerror (magic 1) of the Worker 'this_val' */
++static JSValue js_worker_set_handler(JSContext *ctx, JSValueConst this_val,
++                                     JSValueConst target, JSValueConst func,
++                                     int magic)
+ {
+     JSRuntime *rt = JS_GetRuntime(ctx);
+     JSThreadState *ts = js_get_thread_state(rt);
+     JSWorkerData *worker = JS_GetOpaque2(ctx, this_val, ts->worker_class_id);
+     JSWorkerMessageHandler *port;
++    JSWorkerListeners *l;
+ 
+     if (!worker)
+         return JS_EXCEPTION;
+-
+-    port = worker->msg_handler;
+-    if (JS_IsNull(func)) {
+-        if (port) {
+-            js_free_port(rt, port);
+-            worker->msg_handler = NULL;
+-        }
+-    } else {
+-        if (!JS_IsFunction(ctx, func))
+-            return JS_ThrowTypeError(ctx, "not a function");
+-        if (!port) {
+-            port = js_mallocz(ctx, sizeof(*port));
+-            if (!port)
+-                return JS_EXCEPTION;
+-            port->recv_pipe = js_dup_message_pipe(worker->recv_pipe);
+-            port->on_message_func = JS_NULL;
+-#ifdef __wasi__
+-            js_mutex_lock(&port->recv_pipe->mutex);
+-            if (!port->recv_pipe->waker.wakeup)
+-                port->recv_pipe->waker.wakeup = js_dup_wakeup(ts->wakeup);
+-            js_mutex_unlock(&port->recv_pipe->mutex);
+-#endif
+-            list_add_tail(&port->link, &ts->port_list);
+-            worker->msg_handler = port;
+-        }
+-        JS_FreeValue(ctx, port->on_message_func);
+-        port->on_message_func = JS_DupValue(ctx, func);
+-    }
++    /* as for Web event handlers, anything but a function clears it */
++    if (!JS_IsFunction(ctx, func))
++        func = JS_NULL;
++    /* nothing more will come */
++    if (worker->ended)
++        return JS_UNDEFINED;
++    if (JS_IsNull(func) && !worker->msg_handler)
++        return JS_UNDEFINED;
++    port = js_worker_port(ctx, worker, target);
++    if (!port)
++        return JS_EXCEPTION;
++    l = &port->listeners[magic];
++    JS_FreeValue(ctx, l->on);
++    l->on = JS_DupValue(ctx, func);
++    js_worker_port_check(rt, worker);
+     return JS_UNDEFINED;
+ }
+ 
+-static JSValue js_worker_get_onmessage(JSContext *ctx, JSValueConst this_val)
++static JSValue js_worker_set_onmessage(JSContext *ctx, JSValueConst this_val,
++                                       JSValueConst func, int magic)
++{
++    return js_worker_set_handler(ctx, this_val, this_val, func, magic);
++}
++
++static JSValue js_worker_get_onmessage(JSContext *ctx, JSValueConst this_val,
++                                       int magic)
+ {
+     JSRuntime *rt = JS_GetRuntime(ctx);
+     JSThreadState *ts = js_get_thread_state(rt);
+@@ -4537,17 +4869,250 @@ static JSValue js_worker_get_onmessage(JSContext *ctx, JSValueConst this_val)
+         return JS_EXCEPTION;
+     port = worker->msg_handler;
+     if (port) {
+-        return JS_DupValue(ctx, port->on_message_func);
++        return JS_DupValue(ctx, port->listeners[magic].on);
+     } else {
+         return JS_NULL;
+     }
+ }
+ 
++/* addEventListener (magic 1) / removeEventListener (magic 0) for "message"
++   and "error"; other types are ignored */
++static JSValue js_worker_listener(JSContext *ctx, JSValueConst this_val,
++                                  JSValueConst target, int argc,
++                                  JSValueConst *argv, int magic)
++{
++    JSRuntime *rt = JS_GetRuntime(ctx);
++    JSThreadState *ts = js_get_thread_state(rt);
++    JSWorkerData *worker = JS_GetOpaque2(ctx, this_val, ts->worker_class_id);
++    JSWorkerMessageHandler *port;
++    JSWorkerListeners *l;
++    const char *type;
++    int k, i;
++
++    if (!worker)
++        return JS_EXCEPTION;
++    if (argc < 2 || !JS_IsObject(argv[1]))
++        return JS_UNDEFINED;
++    type = JS_ToCString(ctx, argv[0]);
++    if (!type)
++        return JS_EXCEPTION;
++    k = !strcmp(type, "message") ? 0 : !strcmp(type, "error") ? 1 : -1;
++    JS_FreeCString(ctx, type);
++    if (k < 0 || worker->ended)
++        return JS_UNDEFINED;
++    if (!magic && !worker->msg_handler)
++        return JS_UNDEFINED;
++    port = js_worker_port(ctx, worker, target);
++    if (!port)
++        return JS_EXCEPTION;
++    l = &port->listeners[k];
++    for (i = 0; i < l->len; i++) {
++        if (JS_IsStrictEqual(ctx, l->list[i], argv[1]))
++            break;
++    }
++    if (magic) {
++        if (i == l->len) {
++            if (l->len == l->size) {
++                int size = l->size ? l->size * 2 : 2;
++                JSValue *list = js_realloc(ctx, l->list, sizeof(*list) * size);
++                if (!list)
++                    return JS_EXCEPTION;
++                l->list = list;
++                l->size = size;
++            }
++            l->list[l->len++] = JS_DupValue(ctx, argv[1]);
++        }
++    } else if (i < l->len) {
++        JS_FreeValue(ctx, l->list[i]);
++        memmove(&l->list[i], &l->list[i + 1], sizeof(*l->list) * (l->len - i - 1));
++        l->len--;
++    }
++    js_worker_port_check(rt, worker);
++    return JS_UNDEFINED;
++}
++
++static JSValue js_worker_proto_listener(JSContext *ctx, JSValueConst this_val,
++                                        int argc, JSValueConst *argv, int magic)
++{
++    return js_worker_listener(ctx, this_val, this_val, argc, argv, magic);
++}
++
++/* Asks the thread that reads the pipe to end: JS_WORKER_CLOSE after its
++   current task, JS_WORKER_TERMINATE at once. */
++static void js_worker_request_end(JSWorkerMessagePipe *ps, int how)
++{
++    js_mutex_lock(&ps->mutex);
++    if (__atomic_load_n(&ps->terminated, __ATOMIC_RELAXED) < how)
++        __atomic_store_n(&ps->terminated, how, __ATOMIC_RELEASE);
++    js_waker_signal(&ps->waker);
++    js_mutex_unlock(&ps->mutex);
++}
++
++/* No more events come from this worker. Frees its port. */
++static void js_worker_ended(JSRuntime *rt, JSWorkerData *worker)
++{
++    JSThreadState *ts = js_get_thread_state(rt);
++    JSWorkerMessagePipe *ps = worker->send_pipe;
++
++    worker->ended = true;
++    if (worker->msg_handler) {
++        js_free_port(rt, worker->msg_handler);
++        worker->msg_handler = NULL;
++    }
++    /* no longer a child that must end with this thread */
++    if (ps->child_index >= 0 && ps->child_index < ts->n_children &&
++        ts->children[ps->child_index] == ps) {
++        JSWorkerMessagePipe *last = ts->children[--ts->n_children];
++        ts->children[ps->child_index] = last;
++        last->child_index = ps->child_index;
++        ps->child_index = -1;
++        js_free_message_pipe(ps);
++    }
++}
++
++/* terminate() on a Worker; in a worker, on Worker.parent, it closes the
++   worker itself (the Web close()) */
++static JSValue js_worker_terminate(JSContext *ctx, JSValueConst this_val,
++                                   int argc, JSValueConst *argv)
++{
++    JSRuntime *rt = JS_GetRuntime(ctx);
++    JSThreadState *ts = js_get_thread_state(rt);
++    JSWorkerData *worker = JS_GetOpaque2(ctx, this_val, ts->worker_class_id);
++
++    if (!worker)
++        return JS_EXCEPTION;
++    if (ts->recv_pipe && worker->recv_pipe == ts->recv_pipe) {
++        js_worker_request_end(ts->recv_pipe, JS_WORKER_CLOSE);
++    } else if (!worker->ended) {
++        js_worker_request_end(worker->send_pipe, JS_WORKER_TERMINATE);
++        js_worker_ended(rt, worker);
++    }
++    return JS_UNDEFINED;
++}
++
+ static const JSCFunctionListEntry js_worker_proto_funcs[] = {
+     JS_CFUNC_DEF("postMessage", 1, js_worker_postMessage ),
+-    JS_CGETSET_DEF("onmessage", js_worker_get_onmessage, js_worker_set_onmessage ),
++    JS_CFUNC_DEF("terminate", 0, js_worker_terminate ),
++    JS_CFUNC_MAGIC_DEF("addEventListener", 2, js_worker_proto_listener, 1 ),
++    JS_CFUNC_MAGIC_DEF("removeEventListener", 2, js_worker_proto_listener, 0 ),
++    JS_CGETSET_MAGIC_DEF("onmessage", js_worker_get_onmessage, js_worker_set_onmessage, 0 ),
++    JS_CGETSET_MAGIC_DEF("onerror", js_worker_get_onmessage, js_worker_set_onmessage, 1 ),
+ };
+ 
++/* The Worker class of qjs:os, created once per thread: also the base of the
++   global Web Worker class. */
++static JSValue js_worker_get_ctor(JSContext *ctx)
++{
++    JSRuntime *rt = JS_GetRuntime(ctx);
++    JSThreadState *ts = js_get_thread_state(rt);
++    JSValue proto, obj;
++
++    if (!JS_IsUndefined(ts->worker_ctor))
++        return JS_DupValue(ctx, ts->worker_ctor);
++    JS_NewClassID(rt, &ts->worker_class_id);
++    JS_NewClass(rt, ts->worker_class_id, &js_worker_class);
++    proto = JS_NewObject(ctx);
++    if (JS_IsException(proto))
++        return proto;
++    JS_SetPropertyFunctionList(ctx, proto, js_worker_proto_funcs, countof(js_worker_proto_funcs));
++
++    obj = JS_NewCFunction2(ctx, js_worker_ctor, "Worker", 1,
++                           JS_CFUNC_constructor, 0);
++    if (JS_IsException(obj)) {
++        JS_FreeValue(ctx, proto);
++        return obj;
++    }
++    JS_SetConstructor(ctx, obj, proto);
++
++    JS_SetClassProto(ctx, ts->worker_class_id, proto);
++
++    /* set 'Worker.parent' if necessary */
++    if (ts->recv_pipe && ts->send_pipe) {
++        ts->parent_worker = js_worker_ctor_internal(ctx, JS_UNDEFINED, ts->recv_pipe, ts->send_pipe);
++        JS_DefinePropertyValueStr(ctx, obj, "parent",
++                                  JS_DupValue(ctx, ts->parent_worker),
++                                  JS_PROP_C_W_E);
++    }
++    ts->worker_ctor = JS_DupValue(ctx, obj);
++    return obj;
++}
++
++/* The Web Worker API: the global Worker and self, and in a worker the
++   globals postMessage, close, addEventListener, removeEventListener and
++   onmessage, which act on Worker.parent with the global object as the
++   events' target. */
++static JSValue js_worker_scope_post(JSContext *ctx, JSValueConst this_val,
++                                    int argc, JSValueConst *argv)
++{
++    JSThreadState *ts = js_get_thread_state(JS_GetRuntime(ctx));
++    if (js_worker_post(ctx, ts->send_pipe, argc > 0 ? argv[0] : JS_UNDEFINED,
++                       JS_WORKER_MSG_DATA))
++        return JS_EXCEPTION;
++    return JS_UNDEFINED;
++}
++
++static JSValue js_worker_scope_close(JSContext *ctx, JSValueConst this_val,
++                                     int argc, JSValueConst *argv)
++{
++    JSThreadState *ts = js_get_thread_state(JS_GetRuntime(ctx));
++    js_worker_request_end(ts->recv_pipe, JS_WORKER_CLOSE);
++    return JS_UNDEFINED;
++}
++
++static JSValue js_worker_scope_listener(JSContext *ctx, JSValueConst this_val,
++                                        int argc, JSValueConst *argv, int magic)
++{
++    JSThreadState *ts = js_get_thread_state(JS_GetRuntime(ctx));
++    JSValue global = JS_GetGlobalObject(ctx), ret;
++    ret = js_worker_listener(ctx, ts->parent_worker, global, argc, argv, magic);
++    JS_FreeValue(ctx, global);
++    return ret;
++}
++
++static JSValue js_worker_scope_get_onmessage(JSContext *ctx, JSValueConst this_val)
++{
++    JSThreadState *ts = js_get_thread_state(JS_GetRuntime(ctx));
++    return js_worker_get_onmessage(ctx, ts->parent_worker, 0);
++}
++
++static JSValue js_worker_scope_set_onmessage(JSContext *ctx, JSValueConst this_val,
++                                             JSValueConst func)
++{
++    JSThreadState *ts = js_get_thread_state(JS_GetRuntime(ctx));
++    JSValue global = JS_GetGlobalObject(ctx), ret;
++    ret = js_worker_set_handler(ctx, ts->parent_worker, global, func, 0);
++    JS_FreeValue(ctx, global);
++    return ret;
++}
++
++static const JSCFunctionListEntry js_worker_scope_funcs[] = {
++    JS_CFUNC_DEF("postMessage", 1, js_worker_scope_post ),
++    JS_CFUNC_DEF("close", 0, js_worker_scope_close ),
++    JS_CFUNC_MAGIC_DEF("addEventListener", 2, js_worker_scope_listener, 1 ),
++    JS_CFUNC_MAGIC_DEF("removeEventListener", 2, js_worker_scope_listener, 0 ),
++    JS_CGETSET_DEF("onmessage", js_worker_scope_get_onmessage, js_worker_scope_set_onmessage ),
++};
++
++static int js_add_web_worker(JSContext *ctx)
++{
++    JSThreadState *ts = js_get_thread_state(JS_GetRuntime(ctx));
++    JSValue global, ctor;
++
++    ctor = js_worker_get_ctor(ctx);
++    if (JS_IsException(ctor))
++        return -1;
++    global = JS_GetGlobalObject(ctx);
++    JS_DefinePropertyValueStr(ctx, global, "Worker", ctor,
++                              JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
++    JS_DefinePropertyValueStr(ctx, global, "self", JS_DupValue(ctx, global),
++                              JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
++    if (ts->recv_pipe)
++        JS_SetPropertyFunctionList(ctx, global, js_worker_scope_funcs,
++                                   countof(js_worker_scope_funcs));
++    JS_FreeValue(ctx, global);
++    return 0;
++}
++
+ #endif /* USE_WORKER */
+ 
+ void js_std_set_worker_new_runtime_func(JSRuntime *(*func)(void))
+@@ -4697,26 +5262,10 @@ static int js_os_init(JSContext *ctx, JSModuleDef *m)
+ 
+ #ifdef USE_WORKER
+     {
+-        JSValue proto, obj;
+-        /* Worker class */
+-        JS_NewClassID(rt, &ts->worker_class_id);
+-        JS_NewClass(rt, ts->worker_class_id, &js_worker_class);
+-        proto = JS_NewObject(ctx);
+-        JS_SetPropertyFunctionList(ctx, proto, js_worker_proto_funcs, countof(js_worker_proto_funcs));
+-
+-        obj = JS_NewCFunction2(ctx, js_worker_ctor, "Worker", 1,
+-                               JS_CFUNC_constructor, 0);
+-        JS_SetConstructor(ctx, obj, proto);
+-
+-        JS_SetClassProto(ctx, ts->worker_class_id, proto);
+-
+-        /* set 'Worker.parent' if necessary */
+-        if (ts->recv_pipe && ts->send_pipe) {
+-            JS_DefinePropertyValueStr(ctx, obj, "parent",
+-                                      js_worker_ctor_internal(ctx, JS_UNDEFINED, ts->recv_pipe, ts->send_pipe),
+-                                      JS_PROP_C_W_E);
+-        }
+-
++        JSValue obj;
++        obj = js_worker_get_ctor(ctx);
++        if (JS_IsException(obj))
++            return -1;
+         JS_SetModuleExport(ctx, m, "Worker", obj);
+     }
+ #endif /* USE_WORKER */
+@@ -4845,6 +5394,11 @@ void js_std_add_helpers(JSContext *ctx, int argc, char **argv)
+     JS_SetPropertyStr(ctx, global_obj, "print",
+                       JS_NewCFunction(ctx, js_print, "print", 1));
+ 
++#ifdef USE_WORKER
++    if (js_add_web_worker(ctx))
++        js_std_dump_error(ctx);
++#endif
++
+     JS_FreeValue(ctx, global_obj);
+ }
+ 
+@@ -4871,6 +5425,11 @@ void js_std_init_handlers(JSRuntime *rt)
+     init_list_head(&ts->rejected_promise_list);
+ 
+     ts->next_timer_id = 1;
++#ifdef USE_WORKER
++    ts->worker_ctor = JS_UNDEFINED;
++    ts->parent_worker = JS_UNDEFINED;
++    ts->str_message = JS_UNDEFINED;
++#endif
+ #if defined(USE_WORKER) && defined(__wasi__)
+     ts->wakeup = js_new_wakeup();
+     if (!ts->wakeup) {
+@@ -4929,7 +5488,32 @@ void js_std_free_handlers(JSRuntime *rt)
+     }
+ 
+ #ifdef USE_WORKER
+-    /* XXX: free port_list ? */
++    /* the workers this thread created end with it */
++    for (int i = 0; i < ts->n_children; i++) {
++        js_worker_request_end(ts->children[i], JS_WORKER_TERMINATE);
++        ts->children[i]->child_index = -1;
++        js_free_message_pipe(ts->children[i]);
++    }
++    js_free_rt(rt, ts->children);
++    ts->children = NULL;
++    ts->n_children = ts->children_size = 0;
++    JS_FreeValueRT(rt, ts->worker_ctor);
++    ts->worker_ctor = JS_UNDEFINED;
++    JS_FreeValueRT(rt, ts->parent_worker);
++    ts->parent_worker = JS_UNDEFINED;
++    if (!JS_IsUndefined(ts->str_message)) {
++        JS_FreeAtomRT(rt, ts->atom_type);
++        JS_FreeAtomRT(rt, ts->atom_target);
++        JS_FreeAtomRT(rt, ts->atom_data);
++        JS_FreeValueRT(rt, ts->str_message);
++        ts->str_message = JS_UNDEFINED;
++    }
++    /* the ports still listening when the thread ends */
++    list_for_each_safe(el, el1, &ts->port_list) {
++        JSWorkerMessageHandler *port = list_entry(el, JSWorkerMessageHandler, link);
++        port->worker->msg_handler = NULL;
++        js_free_port(rt, port);
++    }
+     js_free_message_pipe(ts->recv_pipe);
+     js_free_message_pipe(ts->send_pipe);
+ #ifdef __wasi__

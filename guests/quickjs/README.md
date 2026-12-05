@@ -1,9 +1,44 @@
-# QuickJS with os.Worker and TypeScript
+# QuickJS with Web Workers and TypeScript
 
 [QuickJS](https://github.com/quickjs-ng/quickjs) (quickjs-ng v0.18.0) for
-`wasm32-wasip1-threads`, with `os.Worker`, `SharedArrayBuffer` and `Atomics`.
-Each Worker is a pthread with its own JS runtime, so on greent a green thread.
-Scripts, modules and Workers can be TypeScript (`.ts`, `.mts`, `.cts`).
+`wasm32-wasip1-threads`, with the Web Worker API, `SharedArrayBuffer` and
+`Atomics`. Each Worker is a pthread with its own JS runtime, so on greent a
+green thread. Scripts, modules and Workers can be TypeScript (`.ts`, `.mts`,
+`.cts`).
+
+```ts
+// main.ts
+const w = new Worker("./square.ts", { type: "module" });
+w.onmessage = (e: MessageEvent<number>) => { console.log(e.data); w.terminate(); };
+w.postMessage(7);
+
+// square.ts
+self.onmessage = (e: MessageEvent<number>) => postMessage(e.data * e.data);
+```
+
+The Web Worker API (`web-worker.patch`, in C on QuickJS's `os.Worker`):
+
+- Global `Worker`: `new Worker(url, options)` with a path relative to the
+  calling script, or a `file://` URL or an object with `href`; the module is
+  loaded as a module whatever `options.type` says. `postMessage` (messages are
+  copied; a transfer list is accepted and ignored), `onmessage`, `onerror`,
+  `addEventListener` / `removeEventListener` for `"message"` and `"error"`,
+  `terminate()`.
+- In a worker: `self`, `postMessage`, `onmessage`, `addEventListener`,
+  `removeEventListener`, `close()`.
+- Events have `type`, `target` and `data`; error events have `message`
+  (`"TypeError: bad 1"`), `filename`, `lineno`, `colno` and `error` (the
+  `name`, `message` and `stack` the worker sent).
+- An error a worker does not catch (at the top level, in a listener or in a
+  promise job) is printed and reaches the parent's error listeners.
+- When a worker ends, its parent stops listening to it, so a program ends by
+  itself without clearing handlers. Workers can create workers; a worker's
+  workers are terminated when it ends.
+- `terminate()` interrupts running code (a loop that never yields included)
+  through QuickJS's interrupt handler. A worker blocked in `Atomics.wait`
+  ends only when the wait does.
+- Not provided: `MessageChannel`, `importScripts`, `name` and other options,
+  `onmessageerror`, `structuredClone`.
 
 ```sh
 WASI_SDK=/path/to/wasi-sdk-34.0-arm64-macos guests/quickjs/build.sh
@@ -11,6 +46,7 @@ cd guests/quickjs/js
 ../../../target/release/greent --dir . ../out/qjs.wasm spawn.js 1000 10000   # start 1,000 workers, then 10,000 round trips with one
 ../../../target/release/greent --dir . ../out/qjs.wasm atomics.js 100 10000  # 100 workers add to a shared counter
 ../../../target/release/greent --dir . ../out/qjs.wasm workers.ts 100        # 100 workers written in TypeScript
+cd web && ../../../../target/release/greent --dir . ../../out/qjs.wasm main.ts # the Web Worker API
 ```
 
 `worker-wasi.patch` changes QuickJS where it assumed that WASI has no threads:
