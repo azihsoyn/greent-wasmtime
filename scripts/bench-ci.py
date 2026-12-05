@@ -74,6 +74,11 @@ print("done " + ITER);
         for n in ["base.js", "typescript.js", "typescript-input.js", "typescript-compiler.js"]:
             f.write(open(f"{o}/{n}").read())
         f.write(driver)
+    # Octane's raytrace the same way (property accesses and float math).
+    with open(f"{B}/rt-fixed.js", "w") as f:
+        for n in ["base.js", "raytrace.js"]:
+            f.write(open(f"{o}/{n}").read())
+        f.write(driver)
 
 
 def perf_works():

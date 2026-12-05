@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Where zstd -T1 or QuickJS (Octane's typescript) spends its cycles, natively
+"""Where zstd -T1 or QuickJS (Octane's typescript or raytrace) spends its cycles, natively
 and on greent (Cranelift / LLVM), for CI runners. Prints, per variant, counts of a few hardware events
 (`perf stat`), then per function the share of cycles and instructions and the
 cycles per instruction (`perf record`; greent's functions are named through
 its perf map). Leaves the profiles, perf maps and compiled code in
 bench/profile/ for a closer look, with the wasm it ran.
-usage: WASI_SDK=... scripts/profile-ci.py [zstd|qjs] [TOP]   (greent built with --features llvm,perf-map)"""
+usage: WASI_SDK=... scripts/profile-ci.py [zstd|qjs|qjs-raytrace] [TOP]   (greent built with --features llvm,perf-map)"""
 import glob, importlib.util, os, re, shutil, subprocess, sys
 
 spec = importlib.util.spec_from_file_location("bench_ci", os.path.join(os.path.dirname(os.path.abspath(__file__)), "bench-ci.py"))
@@ -16,7 +16,8 @@ P = os.path.join(B, "profile")
 TARGET = sys.argv[1] if len(sys.argv) > 1 else "zstd"
 TOP = int(sys.argv[2]) if len(sys.argv) > 2 else 25
 # The function whose instructions are annotated.
-HOT = {"zstd": "ZSTD_RowFindBestMatch_noDict_5_6", "qjs": "JS_CallInternal"}[TARGET]
+HOT = {"zstd": "ZSTD_RowFindBestMatch_noDict_5_6", "qjs": "JS_CallInternal",
+       "qjs-raytrace": "JS_CallInternal"}[TARGET]
 STAT_EVENTS = ["cycles:u", "instructions:u", "branches:u", "branch-misses:u", "L1-dcache-loads:u",
                "L1-dcache-load-misses:u", "LLC-load-misses:u", "dTLB-load-misses:u", "iTLB-load-misses:u",
                "L1-icache-load-misses:u"]
@@ -40,8 +41,8 @@ def build_native():
 
 
 def variants():
-    if TARGET == "qjs":
-        ts = ["--script", "ts-fixed.js", "4"]
+    if TARGET.startswith("qjs"):
+        ts = ["--script", "rt-fixed.js", "60"] if TARGET == "qjs-raytrace" else ["--script", "ts-fixed.js", "4"]
         yield "native-goto", [f"{B}/qjs-native", *ts], {}
         yield "native-switch", [f"{B}/qjs-native-switch", *ts], {}
         for v in ("cranelift", "llvm"):
