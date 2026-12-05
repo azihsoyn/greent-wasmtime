@@ -30,6 +30,15 @@ cd guests/quickjs/js
 to 4 KiB. A fresh runtime uses most of the 31 size classes, and with 4 KiB
 arenas it held about 166 KB from malloc for 92 KB of blocks.
 
+`lazy-intrinsics.patch` (`JS_LAZY_INTRINSICS`, on in `build.sh`) creates Date,
+RegExp, Map/Set/WeakMap/WeakSet, the typed arrays (with ArrayBuffer,
+SharedArrayBuffer, DataView and Atomics) and WeakRef/FinalizationRegistry the
+first time one of their global bindings is read or QuickJS needs one of their
+classes (a regexp literal, `"abc".match("b")`, reading a message that holds a
+typed array). Until then the global bindings exist with the same attributes
+and order, so `Reflect.ownKeys(globalThis)` does not change. Promise is not
+deferred: loading a module uses it.
+
 `typescript.patch` sends each TypeScript file that QuickJS runs or imports
 (not files read as text or bytes) to greent's import `greent.strip_types`
 (`src/ts.rs`). greent replaces the types with whitespace, using the
@@ -46,4 +55,4 @@ On an Apple M5 Pro (with a busy machine, so rough), `spawn.js`:
 | start 1,000 workers | 81 ms | 847 ms |
 | start 5,000 workers | 0.52 s | 113 s |
 | round trip of a message | 0.9 µs | 8-28 µs |
-| memory per idle worker (RSS) | about 140 KB | about 250 KB |
+| memory per idle worker (RSS) | about 114 KB | about 250 KB |
