@@ -156,6 +156,8 @@ pub struct Shared {
     /// Where `struct pthread` sits in a thread's TLS block, once found; every
     /// thread has it at the same offset.
     pthread_offset: AtomicU32,
+    /// `greent.strip_types` results (TypeScript).
+    ts: crate::ts::Cache,
     pub stats: Stats,
 }
 
@@ -412,6 +414,34 @@ fn add_atomics(linker: &mut Linker<Host>) -> wasmtime::Result<()> {
     Ok(())
 }
 
+/// `greent.strip_types(name, name_len, src, src_len, out, cap) -> i32`: writes
+/// the JavaScript for the TypeScript at `src` to `out` and returns its length,
+/// or on an error writes the messages and returns minus their length. Writes
+/// nothing when the result is longer than `cap`, so the guest can call again
+/// with a larger buffer.
+fn add_strip_types(linker: &mut Linker<Host>) -> wasmtime::Result<()> {
+    linker.func_wrap(
+        IMPORT_MODULE,
+        crate::ts::STRIP_TYPES,
+        |caller: Caller<'_, Host>, name: i32, name_len: i32, src: i32, src_len: i32, out: i32, cap: i32| {
+            let shared = caller.data().shared;
+            let name = shared.memory.read(name as u32, name_len as u32)?;
+            let source = shared.memory.read(src as u32, src_len as u32)?;
+            let result = shared.ts.strip(&String::from_utf8_lossy(&name), source);
+            let (bytes, sign) = match &*result {
+                Ok(js) => (js.as_bytes(), 1),
+                Err(messages) => (messages.as_bytes(), -1),
+            };
+            let len = i32::try_from(bytes.len()).map_err(|_| wasmtime::Error::msg("strip_types: result over 2 GiB"))?;
+            if bytes.len() <= cap as u32 as usize {
+                shared.memory.write(out as u32, bytes)?;
+            }
+            Ok(sign * len)
+        },
+    )?;
+    Ok(())
+}
+
 fn wait_on(
     caller: &mut Caller<'_, Host>,
     addr: u64,
@@ -524,6 +554,7 @@ pub async fn run(
         backend,
         idle_instances: parking_lot::Mutex::new(Vec::new()),
         pthread_offset: AtomicU32::new(0),
+        ts: crate::ts::Cache::default(),
         stats: Stats::default(),
     }));
 
@@ -531,6 +562,7 @@ pub async fn run(
     let mut linker = Linker::new(&engine);
     add_wasi(&mut linker)?;
     add_atomics(&mut linker)?;
+    add_strip_types(&mut linker)?;
     // SharedMemory is not tied to a store, so defining it once serves every thread's store.
     linker.define(&store, "env", "memory", memory)?;
     let pre = linker.instantiate_pre(&module)?;

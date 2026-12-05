@@ -1,14 +1,16 @@
-# QuickJS with os.Worker
+# QuickJS with os.Worker and TypeScript
 
 [QuickJS](https://github.com/quickjs-ng/quickjs) (quickjs-ng v0.18.0) for
 `wasm32-wasip1-threads`, with `os.Worker`, `SharedArrayBuffer` and `Atomics`.
 Each Worker is a pthread with its own JS runtime, so on greent a green thread.
+Scripts, modules and Workers can be TypeScript (`.ts`, `.mts`, `.cts`).
 
 ```sh
 WASI_SDK=/path/to/wasi-sdk-34.0-arm64-macos guests/quickjs/build.sh
 cd guests/quickjs/js
 ../../../target/release/greent --dir . ../out/qjs.wasm spawn.js 1000 10000   # start 1,000 workers, then 10,000 round trips with one
 ../../../target/release/greent --dir . ../out/qjs.wasm atomics.js 100 10000  # 100 workers add to a shared counter
+../../../target/release/greent --dir . ../out/qjs.wasm workers.ts 100        # 100 workers written in TypeScript
 ```
 
 `worker-wasi.patch` changes QuickJS where it assumed that WASI has no threads:
@@ -22,6 +24,15 @@ cd guests/quickjs/js
   goes through a trampoline instead of being cast to `void *(*)(void *)`.
 - A Worker's C stack size is `JS_THREAD_STACK_SIZE` (QuickJS's 2 MiB by
   default; `build.sh` uses 256 KiB), and its JS stack limit is half of that.
+
+`typescript.patch` sends each TypeScript file that QuickJS runs or imports
+(not files read as text or bytes) to greent's import `greent.strip_types`
+(`src/ts.rs`). greent replaces the types with whitespace, using the
+stripper that Node.js uses (swc's strip-only mode), so errors point at the
+right line and column of the `.ts` file. As in Node.js, syntax that needs code
+generated (`enum`, `namespace` with values, parameter properties) is an error,
+and imports name the `.ts` file. greent keeps the results, so a thousand
+Workers on the same file strip it once. Types are not checked.
 
 On an Apple M5 Pro (with a busy machine, so rough), `spawn.js`:
 

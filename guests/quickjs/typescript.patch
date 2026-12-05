@@ -1,0 +1,109 @@
+diff --git a/qjs.c b/qjs.c
+index d9f0ecb..491894f 100644
+--- a/qjs.c
++++ b/qjs.c
+@@ -174,6 +174,15 @@ static int eval_file(JSContext *ctx, const char *filename, int module)
+         perror(filename);
+         exit(1);
+     }
++#ifdef __wasi__
++    if (js_is_typescript(filename)) {
++        buf = js_strip_types(ctx, filename, buf, &buf_len);
++        if (!buf) {
++            js_std_dump_error(ctx);
++            return -1;
++        }
++    }
++#endif
+ 
+     if (module < 0) {
+         module = (js__has_suffix(filename, ".mjs") ||
+diff --git a/quickjs-libc.c b/quickjs-libc.c
+index bdac3c2..28fbbfc 100644
+--- a/quickjs-libc.c
++++ b/quickjs-libc.c
+@@ -899,6 +899,53 @@ static int js_module_import_type(JSContext *ctx, JSValueConst attributes)
+     return res;
+ }
+ 
++#ifdef __wasi__
++__attribute__((import_module("greent"), import_name("strip_types")))
++int32_t greent_strip_types(const char *name, size_t name_len,
++                           const uint8_t *src, size_t src_len,
++                           uint8_t *out, size_t cap);
++
++bool js_is_typescript(const char *filename)
++{
++    return js__has_suffix(filename, ".ts") || js__has_suffix(filename, ".mts") ||
++           js__has_suffix(filename, ".cts");
++}
++
++/* Replaces buf (from js_load_file) with its JavaScript, which greent makes by
++   turning TypeScript's types into whitespace. On an error, frees buf, throws
++   a SyntaxError and returns NULL. */
++uint8_t *js_strip_types(JSContext *ctx, const char *filename, uint8_t *buf,
++                        size_t *pbuf_len)
++{
++    size_t cap = *pbuf_len + 1;
++    uint8_t *out;
++    int32_t n;
++
++    for (;;) {
++        out = js_malloc(ctx, cap + 1);
++        if (!out) {
++            js_free(ctx, buf);
++            return NULL;
++        }
++        n = greent_strip_types(filename, strlen(filename), buf, *pbuf_len, out, cap);
++        if ((n >= 0 ? (size_t)n : -(size_t)n) <= cap)
++            break;
++        cap = n >= 0 ? (size_t)n : -(size_t)n;
++        js_free(ctx, out);
++    }
++    js_free(ctx, buf);
++    if (n < 0) {
++        out[-(size_t)n] = '\0';
++        JS_ThrowSyntaxError(ctx, "%s", (char *)out);
++        js_free(ctx, out);
++        return NULL;
++    }
++    out[n] = '\0';
++    *pbuf_len = n;
++    return out;
++}
++#endif
++
+ JSModuleDef *js_module_load(JSContext *ctx, const char *module_name,
+                             void *opaque, JSValueConst attributes,
+                             JSLoadFileFunc *load_file)
+@@ -923,6 +970,13 @@ JSModuleDef *js_module_load(JSContext *ctx, const char *module_name,
+                                module_name);
+         return NULL;
+     }
++#ifdef __wasi__
++    if (type == JS_IMPORT_TYPE_JS && js_is_typescript(module_name)) {
++        buf = (char *)js_strip_types(ctx, module_name, (uint8_t *)buf, &buf_len);
++        if (!buf)
++            return NULL;
++    }
++#endif
+     switch (type) {
+     case JS_IMPORT_TYPE_JS:
+         val = JS_Eval(ctx, buf, buf_len, module_name,
+diff --git a/quickjs-libc.h b/quickjs-libc.h
+index fd91a2f..f1c9773 100644
+--- a/quickjs-libc.h
++++ b/quickjs-libc.h
+@@ -52,6 +52,12 @@ JS_LIBC_EXTERN JSValue js_std_await(JSContext *ctx, JSValue obj);
+ JS_LIBC_EXTERN void js_std_init_handlers(JSRuntime *rt);
+ JS_LIBC_EXTERN void js_std_free_handlers(JSRuntime *rt);
+ JS_LIBC_EXTERN void js_std_dump_error(JSContext *ctx);
++#ifdef __wasi__
++/* TypeScript (.ts, .mts, .cts) through greent's strip_types import. */
++JS_LIBC_EXTERN bool js_is_typescript(const char *filename);
++JS_LIBC_EXTERN uint8_t *js_strip_types(JSContext *ctx, const char *filename,
++                                       uint8_t *buf, size_t *pbuf_len);
++#endif
+ JS_LIBC_EXTERN uint8_t *js_load_file(JSContext *ctx, size_t *pbuf_len,
+                                      const char *filename);
+ JS_LIBC_EXTERN int js_module_set_import_meta(JSContext *ctx, JSValueConst func_val,

@@ -48,6 +48,8 @@ wasmtime = { path = "vendor/wasmtime-src/crates/wasmtime", default-features = fa
     "addr2line",
     "demangle",
 ] }
+swc_ts_fast_strip = "61"
+swc_common = "28"
 
 [features]
 llvm = ["dep:greent-llvm"]

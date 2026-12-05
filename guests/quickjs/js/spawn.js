@@ -1,13 +1,13 @@
 // Starts N workers, waits until each has said it is ready, then has one
-// worker echo M messages. usage: qjs spawn.js N M
+// worker echo M messages. usage: qjs spawn.js N M [worker file, ./echo.js]
 import * as os from "qjs:os";
 import * as std from "qjs:std";
-const N = +scriptArgs[1], M = +scriptArgs[2];
+const N = +scriptArgs[1], M = +scriptArgs[2], file = scriptArgs[3] ?? "./echo.js";
 const now = () => os.now() / 1000; // ms
 let t0 = now(), ready = 0;
 const workers = [];
 for (let i = 0; i < N; i++) {
-    const w = new os.Worker("./echo.js");
+    const w = new os.Worker(file);
     w.onmessage = () => { if (++ready === N) spawned(); };
     workers.push(w);
 }

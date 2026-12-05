@@ -114,14 +114,19 @@ fi
 # QuickJS's os.Worker: QuickJS's own worker test, a shared counter that 16
 # workers add to while another blocks in Atomics.wait, and deep recursion in a
 # worker, which must end in a RangeError rather than overflow its stack.
+# TypeScript: workers written in TypeScript, an error's position in the .ts
+# source, and an enum (which needs code generated) rejected with its position.
 if [ -f "$QJS" ]; then
   for w in 1 4; do
-    for wl in test_worker atomics deep; do
+    for wl in test_worker atomics deep ts-workers ts-throws ts-enum; do
       runs=$((runs + 1))
       case $wl in
         test_worker) out=$(cd guests/quickjs/src/tests && run --workers $w --dir . ../../out/qjs.wasm test_worker.js && echo ok); want=ok ;;
         atomics) out=$(cd guests/quickjs/js && run --workers $w --dir . ../out/qjs.wasm atomics.js 16 1000); want="counter 16000 (expected 16000)" ;;
         deep) out=$(cd guests/quickjs/js && run --workers $w --dir . ../out/qjs.wasm deep.js); want="RangeError: Maximum call stack size exceeded" ;;
+        ts-workers) out=$(cd guests/quickjs/js && run --workers $w --dir . ../out/qjs.wasm workers.ts 16); want="sum 1496 (expected 1496)" ;;
+        ts-throws) out=$(cd guests/quickjs/js && run --workers $w --dir . ../out/qjs.wasm throws.ts); want="    at f (throws.ts:3:71)" ;;
+        ts-enum) out=$(cd guests/quickjs/js && run --workers $w --dir . ../out/qjs.wasm enum.ts); want=" --> enum.ts:1:1" ;;
       esac
       if ! printf '%s\n' "$out" | grep -qxF "$want"; then
         fails=$((fails + 1))

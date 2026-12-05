@@ -1,11 +1,14 @@
 #!/bin/sh
-# Builds QuickJS (quickjs-ng) for wasm32-wasip1-threads with os.Worker:
+# Builds QuickJS (quickjs-ng) for wasm32-wasip1-threads with os.Worker and TypeScript:
 # out/qjs.wasm. Each Worker is a pthread, so on greent a green thread.
 # worker-wasi.patch turns threads on for WASI and, since WASI preview 1 has no
 # pipe(), wakes a thread waiting for messages with a condition variable.
 # A Worker's C stack is 256 KiB of linear memory (JS_THREAD_STACK_SIZE; QuickJS
 # takes 2 MiB, which caps a 1 GiB memory at about 450 workers), and its JS stack
 # limit is half of that.
+# typescript.patch runs .ts, .mts and .cts files (scripts, modules and
+# Workers) through greent's strip_types import, which turns TypeScript's types
+# into whitespace (src/ts.rs). The wasm therefore needs greent.
 # Bytecode is dispatched with a switch (DIRECT_DISPATCH 0), which is faster
 # than computed goto in wasm (docs/13).
 # usage: WASI_SDK=/path/to/wasi-sdk-34.0-arm64-macos guests/quickjs/build.sh
@@ -16,7 +19,7 @@ TAG=v0.18.0
 COMMIT=d7215b0ad3fc2c562e8317fd9bca058fd4863804
 if [ ! -d src ]; then
   git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$TAG" https://github.com/quickjs-ng/quickjs.git src
-  git -C src apply ../worker-wasi.patch
+  git -C src apply ../worker-wasi.patch ../typescript.patch
 fi
 [ "$(git -C src rev-parse HEAD)" = "$COMMIT" ] || { echo "src is not quickjs-ng $TAG ($COMMIT)" >&2; exit 1; }
 mkdir -p out
