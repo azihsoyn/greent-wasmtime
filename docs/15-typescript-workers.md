@@ -2,13 +2,15 @@
 
 ## 目的
 
-TypeScript を複数のコアで並列に動かす。題材は QuickJS（quickjs-ng v0.18.0）で、Worker 1 個を greent のグリーンスレッド 1 本として動かす。ここでは次の 4 つを扱う。
+TypeScript を複数のコアで並列に動かす。題材は QuickJS（quickjs-ng v0.18.0）で、Worker 1 個を greent のグリーンスレッド 1 本として動かす。ここでは次のものを扱う。
 - Worker を wasm で使えるようにする
 - TypeScript をそのまま動かす
 - Worker 1 個あたりのメモリを減らす
-- 標準の Web Worker の API にそろえる
+- 標準の Web Worker の API と `node:worker_threads` にそろえる
+- Worker より軽い単位のタスク（`go()`）
+- スレッド 1 本あたりの速さ
 
-コードは `guests/quickjs`（`build.sh` と 5 つのパッチ）と `src/ts.rs`。
+コードは `guests/quickjs`（`build.sh` と 7 つのパッチ）と `src/ts.rs`。
 
 ## Worker を wasm で動かす（`worker-wasi.patch`）
 
@@ -107,7 +109,7 @@ Octane の 4 種目を、Worker 1 個あたり同じ回数だけ回した。Work
 
 並列の伸び方はネイティブとほぼ同じだった。malloc のロックも greent の仕組みも、6 並列までは足を引っ張っていない。splay が伸びないのはネイティブも同じで、マシン側の限界と見ている。
 
-1 本あたりの速さは、LLVM でネイティブより 3〜21% 遅い。差がいちばん大きいのは raytrace（+21%）。Math の関数を測ると、差が大きいのは sin（+35%）だけで、ほかは 0〜13% だった。raytrace は sin をほとんど使わないので、差は JS を解釈して実行する部分全体のものと見ている（docs/13 と同じ）。
+1 本あたりの速さは、LLVM でネイティブより 3〜21% 遅い。差がいちばん大きいのは raytrace（+21%）。Math の関数を測ると、差が大きいのは sin（+35%）だけで、ほかは 0〜13% だった。raytrace は sin をほとんど使わないので、差は JS を解釈して実行する部分全体のものと見ている（docs/13 と同じ）。その後に分かったことは、下の「スレッド 1 本あたりの速さ」に書いた。
 
 ## Web Worker の API（`web-worker.patch`）
 
@@ -133,7 +135,86 @@ self.onmessage = (e: MessageEvent<number>) => postMessage(e.data * e.data);
   - メッセージの往復は 0.9 µs から 1.0 µs になる。イベントに `type` と `target` が付く分だ。
 - 次のものは無い: `MessageChannel`、`importScripts`、`name` などのオプション、`structuredClone`。転送リストは受け付けて無視する（コピーで渡す）。
 
+## `node:worker_threads`（`node-worker-threads.patch`）
+
+Web Worker の API の上に、Node.js 向けのコードが動く JS のモジュールを足した。
+
+```ts
+// main.ts
+import { Worker } from "node:worker_threads";
+const w = new Worker("./square.ts", { workerData: { n: 7 } });
+w.on("message", (m) => console.log(m));
+w.on("exit", (code) => console.log("exit", code));
+
+// square.ts
+import { parentPort, workerData } from "node:worker_threads";
+parentPort!.postMessage(workerData.n * workerData.n);
+```
+
+- `Worker` はイベントを出すオブジェクトで、`message`、`error`（Worker が投げたのと同じクラスの `Error`）、`exit`、`online` がある。`terminate()` は終了コードの Promise を返す。
+- Node.js と同じく、Worker が終わるまでプログラムも終わらない。
+- Worker は小さな起動用のモジュールから始まり、`parentPort` と `workerData` を用意してから指定のファイルを読み込む。
+- 次のものは無い: `MessageChannel`・`MessagePort` のオブジェクト、`SHARE_ENV`、`resourceLimits`、`eval: true`、`stdout`・`stderr` のストリーム、`process`。
+
+AddressSanitizer で、Worker の後片付けで解放済みのメモリを使う不具合が見つかった。Web Worker の API にもあった。ポートのリスナーを解放すると Worker のオブジェクトのファイナライザが走り、同じポートをもう一度解放していた。今は、ポートを外して解放してから、ポートが持っていた値を解放する。
+
+## タスク: `go()`（`tasks.patch`）
+
+Worker は 1 個あたり約 118 KB、作るのに約 90 µs かかる。`qjs:tasks` は、呼び出しごとに Worker を作る代わりに、Worker のプールで関数を動かす。
+
+```ts
+// work.ts
+export function fib(n: number): number { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
+
+// main.ts
+import { go } from "qjs:tasks";
+import { fib } from "./work.ts";
+const results = await Promise.all([30, 31, 32].map((n) => go(fib, n)));
+```
+
+- `go(fn, ...args)` は結果の Promise を返す。引数と結果は、メッセージと同じくコピーされる。
+- プールの Worker の数は `navigator.hardwareConcurrency`。WASI では CPU の数が分からないので、greent のワーカーの数を返す host import `greent.available_parallelism` を足した。
+- 関数はスレッドをまたげない。`go` は関数のファイル・名前・行・列を送り、Worker はそのモジュールを読み込んで、同じ場所で定義された同じ名前の export を呼ぶ。
+  - そのため、送れるのは export した関数だけで、メインのスクリプトの関数も送れない（Worker がメインのスクリプトをもう一度実行してしまう）。
+  - モジュールは Worker ごとに読み込むので、モジュールの状態は Worker ごとに別々になる。
+- 1 つの Worker が多数のタスクを、`await` ごとに切り替えて動かす。タスクは、動いているタスクがいちばん少ない Worker に入る。`await` しないタスクが止めるのは、同じ Worker のタスクだけ。
+- タスクの中の `go` はプールの持ち主に回すので、プールは 1 つだけ。
+
+Apple M5 Pro で測った。
+
+| | 結果 |
+| --- | --- |
+| `fib(27)` を 6 回 | 順番に 80 ms、`go` で 16 ms |
+| 10 万個のタスクが同時に待つ | 1 個あたり約 3.2 KB（RSS 339 MB） |
+| 小さいタスク 1 万個 | 1 個あたり約 8〜9 µs |
+
+待っているタスクは、すでにある Worker の中で止まっている async 関数とその Promise なので、goroutine（2〜8 KB）と同じくらいの量で済む。
+
+## スレッド 1 本あたりの速さ
+
+arm64 のランナーで Octane の raytrace をプロファイルすると、LLVM の `JS_CallInternal` で、バイトコードの命令 1 つごとにロードが 2 つあった。quickjs-ng は `NDEBUG` が無いと `ENABLE_DUMPS` を定義し、インタプリタは命令ごとに `JS_DUMP_BYTECODE_STEP` の設定を確かめる。ネイティブのビルドにも同じ確認があった。`build.sh`（と CI のベンチマーク。ネイティブも）で `ENABLE_DUMPS` を外した。assert は残している。
+
+Apple M5 Pro、greent（LLVM）、ワーカー 1 本:
+
+| | 前 | 後 |
+| --- | --- | --- |
+| Octane typescript ×4 の命令数 | 96.34 G | 87.22 G（−9.5%） |
+| Octane typescript ×4 の時間 | 4.34〜4.36 s | 4.08〜4.10 s（−6%） |
+| raytrace ×40 の命令数 | 25.78 G | 24.40 G（−5.4%） |
+
+代わりに、このビルドでは qjs の `-D`（バイトコード・GC・リークの出力）が効かない。
+
+arm64 のランナーでのネイティブとの差（どちらも `ENABLE_DUMPS` なし）:
+
+| | ネイティブ（switch） | greent LLVM | 比 |
+| --- | --- | --- | --- |
+| typescript のサイクル / 命令数 | 20.9 G / 77.9 G | 24.8 G / 86.6 G | 1.18 / 1.11 |
+| raytrace のサイクル / 命令数 | 9.10 G / 31.4 G | 11.9 G / 37.1 G | 1.31 / 1.18 |
+
+残りの差は `JS_CallInternal` の中にあり、原因は docs/13 と同じだ。命令を取り出すたびに `pc` をメモリに書いて読み直すことと、アドレスに wasm のメモリの先頭を足すこと。どちらも、1 か所直せば済む箇所は見つからなかった。
+
 ## 残り
 
-- Worker 1 個あたり約 118 KB の大半は、JS のランタイム 1 つ分だ。内訳は、ランタイムと atom で 20 KB、基本の組み込みで 20 KB、Promise、qjs:std/os、スタックなど。Worker ごとにランタイムを持つ限り、goroutine（数 KB）には届かない。
+- Worker 1 個あたり約 118 KB の大半は、JS のランタイム 1 つ分だ。内訳は、ランタイムと atom で 20 KB、基本の組み込みで 20 KB、Promise、qjs:std/os、スタックなど。Worker ごとにランタイムを持つ限り、Worker は goroutine には届かない。軽い単位はタスクが受け持つ。
 - wasi-libc の malloc はロックが 1 本で、Worker を一度にたくさん作ると、そこで待つ。
+- 動いているタスク同士で値を渡す手段（Go のチャネルのようなもの）が無い。

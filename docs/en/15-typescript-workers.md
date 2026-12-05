@@ -2,13 +2,15 @@
 
 ## Goal
 
-Run TypeScript on several cores at once. The guest is QuickJS (quickjs-ng v0.18.0), with each Worker as one greent green thread. This note covers four things:
+Run TypeScript on several cores at once. The guest is QuickJS (quickjs-ng v0.18.0), with each Worker as one greent green thread. This note covers:
 - making Workers work in wasm
 - running TypeScript directly
 - reducing the memory per Worker
-- matching the standard Web Worker API
+- matching the standard Web Worker API and `node:worker_threads`
+- tasks (`go()`), a unit lighter than a Worker
+- the speed of one thread
 
-The code is in `guests/quickjs` (`build.sh` and five patches) and `src/ts.rs`.
+The code is in `guests/quickjs` (`build.sh` and seven patches) and `src/ts.rs`.
 
 ## Workers in wasm (`worker-wasi.patch`)
 
@@ -107,7 +109,7 @@ Four Octane benchmarks ran with the same number of runs per Worker. The table sh
 
 greent scales about like native. Up to 6 Workers, neither malloc's lock nor greent holds it back. splay stops scaling natively too, which points at the machine.
 
-Per thread, LLVM is 3-21% slower than native. The biggest gap is raytrace (+21%). Of the Math functions, only sin shows a large gap (+35%); the others are within 0-13%. raytrace hardly calls sin, so its gap is the interpreter as a whole (as in docs/13).
+Per thread, LLVM is 3-21% slower than native. The biggest gap is raytrace (+21%). Of the Math functions, only sin shows a large gap (+35%); the others are within 0-13%. raytrace hardly calls sin, so its gap is the interpreter as a whole (as in docs/13). See "The speed of one thread" below for what was found after this.
 
 ## The Web Worker API (`web-worker.patch`)
 
@@ -133,7 +135,86 @@ self.onmessage = (e: MessageEvent<number>) => postMessage(e.data * e.data);
   - A message round trip goes from 0.9 µs to 1.0 µs, because events now carry `type` and `target`.
 - Not provided: `MessageChannel`, `importScripts`, `name` and other options, `structuredClone`. A transfer list is accepted and ignored (messages are copied).
 
+## `node:worker_threads` (`node-worker-threads.patch`)
+
+A JS module on top of the Web Worker API, for code written for Node.js:
+
+```ts
+// main.ts
+import { Worker } from "node:worker_threads";
+const w = new Worker("./square.ts", { workerData: { n: 7 } });
+w.on("message", (m) => console.log(m));
+w.on("exit", (code) => console.log("exit", code));
+
+// square.ts
+import { parentPort, workerData } from "node:worker_threads";
+parentPort!.postMessage(workerData.n * workerData.n);
+```
+
+- `Worker` is an event emitter with `message`, `error` (an `Error` of the class the Worker threw), `exit` and `online`. `terminate()` returns a Promise of the exit code.
+- As in Node.js, the program keeps running until its Workers end.
+- A Worker starts through a small boot module that sets up `parentPort` and `workerData`, then imports the file.
+- Not provided: `MessageChannel`/`MessagePort` objects, `SHARE_ENV`, `resourceLimits`, `eval: true`, `stdout`/`stderr` streams, `process`.
+
+AddressSanitizer found a use after free while a Worker was cleaned up, which the Web Worker API had too. Freeing a port's listeners could run the Worker object's finalizer, which freed the same port again. The port is now unlinked and freed before its values are.
+
+## Tasks: `go()` (`tasks.patch`)
+
+A Worker costs about 118 KB and about 90 µs to start. `qjs:tasks` runs functions on a pool of Workers instead of one Worker per call:
+
+```ts
+// work.ts
+export function fib(n: number): number { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
+
+// main.ts
+import { go } from "qjs:tasks";
+import { fib } from "./work.ts";
+const results = await Promise.all([30, 31, 32].map((n) => go(fib, n)));
+```
+
+- `go(fn, ...args)` returns a Promise of the result. Arguments and results are copied as messages are.
+- The pool has `navigator.hardwareConcurrency` Workers. WASI cannot tell the number of CPUs, so greent has a host import, `greent.available_parallelism`, that returns its number of workers.
+- A function cannot move to another thread. `go` sends the function's file, name, line and column; the Worker imports the module and calls the export of that name if it was defined at the same place.
+  - So only exported functions can be sent, and not those in the main script (the Worker would run the main script again).
+  - Each Worker has its own instance of the module, so module-level state is per Worker.
+- A Worker runs many tasks at once, switching at `await`. A task goes to the Worker with the fewest tasks. A task that never awaits holds up the other tasks of its Worker only.
+- `go` inside a task goes to the pool's owner, so there is one pool.
+
+Apple M5 Pro:
+
+| | result |
+| --- | --- |
+| 6 × `fib(27)` | 80 ms one after another, 16 ms with `go` |
+| 100,000 tasks waiting at once | about 3.2 KB per task (RSS 339 MB) |
+| 10,000 small tasks | about 8-9 µs per task |
+
+A waiting task is a suspended async function and its Promise in a Worker that already exists, so it costs about as much as a goroutine (2-8 KB).
+
+## The speed of one thread
+
+The profile of Octane's raytrace on an arm64 runner showed two loads before every bytecode instruction in LLVM's `JS_CallInternal`. Without `NDEBUG`, quickjs-ng defines `ENABLE_DUMPS`, and the interpreter checks the `JS_DUMP_BYTECODE_STEP` flag before each instruction. Native builds had the same check. `build.sh` (and the CI benchmark, for native too) now removes `ENABLE_DUMPS`; asserts stay.
+
+Apple M5 Pro, greent with LLVM, one worker:
+
+| | before | after |
+| --- | --- | --- |
+| Octane typescript ×4, instructions | 96.34 G | 87.22 G (-9.5%) |
+| Octane typescript ×4, time | 4.34-4.36 s | 4.08-4.10 s (-6%) |
+| raytrace ×40, instructions | 25.78 G | 24.40 G (-5.4%) |
+
+In exchange, qjs's `-D` (dumps of bytecode, GC, leaks) does nothing in this build.
+
+Gap to native on an arm64 runner, both without dumps:
+
+| | native (switch) | greent LLVM | ratio |
+| --- | --- | --- | --- |
+| typescript, cycles / instructions | 20.9 G / 77.9 G | 24.8 G / 86.6 G | 1.18 / 1.11 |
+| raytrace, cycles / instructions | 9.10 G / 31.4 G | 11.9 G / 37.1 G | 1.31 / 1.18 |
+
+The rest is in `JS_CallInternal`, from the same causes as in docs/13: `pc` is stored and reloaded at every dispatch, and the linear memory base is added to addresses. No single fix was found for those.
+
 ## What is left
 
-- Most of the 118 KB per Worker is one JS runtime: 20 KB for the runtime and atoms, 20 KB for the basic intrinsics, then Promise, qjs:std/os, stacks and more. As long as every Worker has its own runtime, it cannot get near a goroutine (a few KB).
+- Most of the 118 KB per Worker is one JS runtime: 20 KB for the runtime and atoms, 20 KB for the basic intrinsics, then Promise, qjs:std/os, stacks and more. As long as every Worker has its own runtime, a Worker cannot get near a goroutine. Tasks are the light unit instead.
 - wasi-libc's malloc has one lock, and starting many Workers at once waits on it.
+- Tasks have no way to pass values to each other while they run (like Go's channels).
