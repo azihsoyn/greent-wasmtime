@@ -225,7 +225,7 @@ Apple M5 Pro:
 | values streamed to the main thread, unbuffered | about 1.5 µs per value |
 | values streamed, capacity 1,024 | about 0.85 µs per value |
 
-A round trip is slower than with `postMessage`. Each of its four operations creates a Promise and a `{ value, done }` object. An unbuffered send also resolves only after a second wakeup, once the value has been taken.
+A round trip is slower than with `postMessage`; it has not been profiled yet. Each of its four operations creates a Promise and a `{ value, done }` object. An unbuffered send also resolves only after a second wakeup, once the value has been taken.
 
 Not provided: `select`, sends and receives that do not wait, and detecting a deadlock (Go reports one; here the program waits).
 
