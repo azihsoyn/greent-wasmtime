@@ -7,10 +7,10 @@ Run TypeScript on several cores at once. The guest is QuickJS (quickjs-ng v0.18.
 - running TypeScript directly
 - reducing the memory per Worker
 - matching the standard Web Worker API and `node:worker_threads`
-- tasks (`go()`), a unit lighter than a Worker
+- tasks (`go()`), a unit lighter than a Worker, and channels between them
 - the speed of one thread
 
-The code is in `guests/quickjs` (`build.sh` and seven patches) and `src/ts.rs`.
+The code is in `guests/quickjs` (`build.sh` and eight patches) and `src/ts.rs`.
 
 ## Workers in wasm (`worker-wasi.patch`)
 
@@ -190,6 +190,45 @@ Apple M5 Pro:
 
 A waiting task is a suspended async function and its Promise in a Worker that already exists, so it costs about as much as a goroutine (2-8 KB).
 
+## Channels (`channel.patch`)
+
+Tasks had no way to pass values to each other while they run. `qjs:channel` adds channels, as in Go, with Promises:
+
+```ts
+// work.ts
+import type { Channel } from "qjs:tasks";
+export async function produce(ch: Channel<number>, n: number) {
+    for (let i = 0; i < n; i++) await ch.send(i);
+    ch.close();
+}
+
+// main.ts
+import { go, Channel } from "qjs:tasks";
+import { produce } from "./work.ts";
+const ch = new Channel<number>(16);
+go(produce, ch, 1000);
+for await (const v of ch) console.log(v);
+```
+
+- `send(value)` resolves when the value has been received, or right away while fewer than the capacity wait. `recv()` gives `{ value, done }`, and `for await` receives until the channel is closed and empty.
+- The channel lives in linear memory, which all threads share. Values are copied in and out of it as messages are, but the channel itself is passed by reference: through `go`, `postMessage` or another channel, every thread sees the same one.
+  - QuickJS copies a SharedArrayBuffer by reference, with a reference count. `channel.patch` adds `JS_SetSharedObjectClass`, so that objects of one more class are copied the same way. The channel is freed when no thread holds it.
+- A thread waiting on a channel sleeps on the condition variable from `worker-wasi.patch`, the same one messages wake. Every send, receive and close wakes the threads that wait on that channel.
+- QuickJS's `js_std_await` (a top-level `await`) waited for events after each job, even with more jobs pending. With a task still running, it could wait forever after its promise was already settled. It now waits only when no job is left.
+
+Apple M5 Pro:
+
+| | time |
+| --- | --- |
+| round trip between the main thread and a task (two unbuffered channels) | about 2.5 µs |
+| for comparison: round trip of a Worker's `postMessage` | 1.0 µs |
+| values streamed to the main thread, unbuffered | about 1.5 µs per value |
+| values streamed, capacity 1,024 | about 0.85 µs per value |
+
+A round trip is slower than with `postMessage`; it has not been profiled yet. Each of its four operations creates a Promise and a `{ value, done }` object. An unbuffered send also resolves only after a second wakeup, once the value has been taken.
+
+Not provided: `select`, sends and receives that do not wait, and detecting a deadlock (Go reports one; here the program waits).
+
 ## The speed of one thread
 
 The profile of Octane's raytrace on an arm64 runner showed two loads before every bytecode instruction in LLVM's `JS_CallInternal`. Without `NDEBUG`, quickjs-ng defines `ENABLE_DUMPS`, and the interpreter checks the `JS_DUMP_BYTECODE_STEP` flag before each instruction. Native builds had the same check. `build.sh` (and the CI benchmark, for native too) now removes `ENABLE_DUMPS`; asserts stay.
@@ -217,4 +256,4 @@ The rest is in `JS_CallInternal`, from the same causes as in docs/13: `pc` is st
 
 - Most of the 118 KB per Worker is one JS runtime: 20 KB for the runtime and atoms, 20 KB for the basic intrinsics, then Promise, qjs:std/os, stacks and more. As long as every Worker has its own runtime, a Worker cannot get near a goroutine. Tasks are the light unit instead.
 - wasi-libc's malloc has one lock, and starting many Workers at once waits on it.
-- Tasks have no way to pass values to each other while they run (like Go's channels).
+- Channels have no `select`, and a deadlock is not detected.

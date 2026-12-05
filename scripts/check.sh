@@ -124,9 +124,12 @@ fi
 # cannot be sent, and 10,000 small tasks.
 # node:worker_threads: workerData, an error while loading, terminate() and a
 # nested worker.
+# qjs:channel: unbuffered and buffered channels between tasks, ping-pong, a
+# channel in a message on a channel, close(), and a channel sent to a Web
+# Worker.
 if [ -f "$QJS" ]; then
   for w in 1 4; do
-    for wl in test_worker atomics deep ts-workers ts-throws ts-enum lazy lazy-bindings lazy-message web web-terminate web-error-top web-error-handler tasks node; do
+    for wl in test_worker atomics deep ts-workers ts-throws ts-enum lazy lazy-bindings lazy-message web web-terminate web-error-top web-error-handler tasks node chan; do
       runs=$((runs + 1))
       case $wl in
         test_worker) out=$(cd guests/quickjs/src/tests && run --workers $w --dir . ../../out/qjs.wasm test_worker.js && echo ok); want=ok ;;
@@ -148,9 +151,12 @@ if [ -f "$QJS" ]; then
         node) out=$(cd guests/quickjs/js/node && run --workers $w --dir . ../../out/qjs.wasm main.ts); want=$(printf '%s\n' "main true 0" \
             'message {"square":49,"isMainThread":false,"threadId":1} | exit 0' "error TypeError: broken 1 | exit 1" \
             'message "spinning" | exit 1' "terminated 1" "message 1 | message 2 | message 3 | exit 0") ;;
+        chan) out=$(cd guests/quickjs/js/chan && run --workers $w --dir . ../../out/qjs.wasm main.ts); want=$(printf '%s\n' "unbuffered 499500" \
+            "buffered 4000 7998000" "ping-pong 1000 pong done" "through a channel in a message" "send after close: TypeError send on a closed channel" \
+            'recv {"value":1,"done":false} {"done":true}' "[object Channel] true" "capacity -1: RangeError" "web worker 5050 true") ;;
       esac
-      # tasks, node: the whole output; the others: one line of it
-      case $wl in tasks|node) whole=1 ;; *) whole=0 ;; esac
+      # tasks, node, chan: the whole output; the others: one line of it
+      case $wl in tasks|node|chan) whole=1 ;; *) whole=0 ;; esac
       if { [ $whole = 1 ] && [ "$out" != "$want" ]; } ||
         { [ $whole = 0 ] && ! printf '%s\n' "$out" | grep -qxF "$want"; }; then
         fails=$((fails + 1))

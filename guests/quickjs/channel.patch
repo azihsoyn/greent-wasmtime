@@ -1,0 +1,745 @@
+diff --git a/quickjs-libc.c b/quickjs-libc.c
+index 44c611d..3c3d90c 100644
+--- a/quickjs-libc.c
++++ b/quickjs-libc.c
+@@ -238,6 +238,8 @@ typedef struct JSThreadState {
+     JSWorkerMessagePipe *recv_pipe, *send_pipe;
+ #ifdef __wasi__
+     JSWakeup *wakeup;
++    struct list_head chan_ops; /* list of JSChannelOp.link: sends and receives waiting */
++    JSClassID channel_class_id;
+ #endif
+     JSValue worker_ctor; /* JS_UNDEFINED until the Worker class exists */
+     JSValue parent_worker; /* Worker.parent in a worker, else JS_UNDEFINED */
+@@ -1070,6 +1072,7 @@ JSModuleDef *js_module_load(JSContext *ctx, const char *module_name,
+ static const char js_tasks_source[] =
+ "// qjs:tasks: go(fn, ...args) runs an exported function on a pool of Workers\n"
+ "// (navigator.hardwareConcurrency of them) and returns a Promise of its result.\n"
++"export { Channel } from \"qjs:channel\";\n"
+ "const RUNNER = Symbol.for(\"qjs:tasks.runner\");\n"
+ "\n"
+ "function check(fn) {\n"
+@@ -1330,6 +1333,10 @@ static const char js_worker_threads_boot_source[] =
+ "};\n"
+ "\n";
+ 
++#ifdef __wasi__
++static JSModuleDef *js_init_module_channel(JSContext *ctx, const char *module_name);
++#endif
++
+ /* The modules written in JS that come with qjs, or NULL. */
+ static JSModuleDef *js_builtin_js_module(JSContext *ctx, const char *module_name)
+ {
+@@ -1338,6 +1345,10 @@ static JSModuleDef *js_builtin_js_module(JSContext *ctx, const char *module_name
+     JSValue val;
+     JSModuleDef *m;
+ 
++#ifdef __wasi__
++    if (!strcmp(module_name, "qjs:channel"))
++        return js_init_module_channel(ctx, module_name);
++#endif
+     if (!strcmp(module_name, "qjs:tasks")) {
+         src = js_tasks_source;
+         len = sizeof(js_tasks_source) - 1;
+@@ -3186,6 +3197,9 @@ static void js_worker_report_error(JSContext *ctx);
+ static void js_std_dump_error1(JSContext *ctx, JSValueConst exception_val);
+ static int js_worker_post(JSContext *ctx, JSWorkerMessagePipe *ps,
+                           JSValueConst val, int kind);
++#ifdef __wasi__
++static int js_channel_run_ops(JSContext *ctx, JSThreadState *ts);
++#endif
+ 
+ static bool js_listeners_empty(JSWorkerListeners *l)
+ {
+@@ -3548,13 +3562,22 @@ static int js_os_poll_internal(JSContext *ctx, int timeout_ms, int flags)
+         if (min_delay == 0)
+             return 0; // expired timer
+         if (min_delay < 0)
+-            if (list_empty(&ts->os_rw_handlers) && list_empty(&ts->port_list))
++            if (list_empty(&ts->os_rw_handlers) && list_empty(&ts->port_list)
++#if defined(USE_WORKER) && defined(__wasi__)
++                && list_empty(&ts->chan_ops)
++#endif
++                )
+                 return -1; /* no more events */
+     }
+ 
+ #if defined(USE_WORKER) && defined(__wasi__)
+     if (flags & JS_OS_POLL_WORKERS) {
+         bool listening = false;
++        if (!list_empty(&ts->chan_ops)) {
++            if (js_channel_run_ops(ctx, ts))
++                return 0;
++            listening = true;
++        }
+         list_for_each(el, &ts->port_list) {
+             JSWorkerMessageHandler *port = list_entry(el, JSWorkerMessageHandler, link);
+             if (js_port_listening(port)) {
+@@ -4644,6 +4667,7 @@ typedef struct {
+ 
+ typedef struct {
+     int ref_count;
++    void (*free_func)(void *ptr); /* called before the memory is freed, or NULL */
+     uint64_t buf[];
+ } JSSABHeader;
+ 
+@@ -4663,6 +4687,7 @@ static void *js_sab_alloc(void *opaque, size_t size)
+     if (!sab)
+         return NULL;
+     sab->ref_count = 1;
++    sab->free_func = NULL;
+     return sab->buf;
+ }
+ 
+@@ -4674,6 +4699,8 @@ static void js_sab_free(void *opaque, void *ptr)
+     ref_count = atomic_add_int(&sab->ref_count, -1);
+     assert(ref_count >= 0);
+     if (ref_count == 0) {
++        if (sab->free_func)
++            sab->free_func(sab->buf);
+         free(sab);
+     }
+ }
+@@ -4999,9 +5026,8 @@ static JSValue js_worker_ctor(JSContext *ctx, JSValueConst new_target,
+     return JS_EXCEPTION;
+ }
+ 
+-/* Appends 'val' to the pipe as a message of the given kind. */
+-static int js_worker_post(JSContext *ctx, JSWorkerMessagePipe *ps,
+-                          JSValueConst val, int kind)
++/* Copies 'val' into a message of the given kind, or NULL with an exception. */
++static JSWorkerMessage *js_new_message(JSContext *ctx, JSValueConst val, int kind)
+ {
+     size_t data_len, i;
+     uint8_t *data;
+@@ -5012,7 +5038,7 @@ static int js_worker_post(JSContext *ctx, JSWorkerMessagePipe *ps,
+                            JS_WRITE_OBJ_SAB | JS_WRITE_OBJ_REFERENCE,
+                            &sab_tab);
+     if (!data)
+-        return -1;
++        return NULL;
+ 
+     msg = malloc(sizeof(*msg));
+     if (!msg)
+@@ -5043,14 +5069,7 @@ static int js_worker_post(JSContext *ctx, JSWorkerMessagePipe *ps,
+     for(i = 0; i < msg->sab_tab_len; i++) {
+         js_sab_dup(NULL, msg->sab_tab[i]);
+     }
+-
+-    js_mutex_lock(&ps->mutex);
+-    /* indicate that data is present */
+-    if (list_empty(&ps->msg_queue))
+-        js_waker_signal(&ps->waker);
+-    list_add_tail(&msg->link, &ps->msg_queue);
+-    js_mutex_unlock(&ps->mutex);
+-    return 0;
++    return msg;
+  fail:
+     if (msg) {
+         free(msg->data);
+@@ -5060,9 +5079,434 @@ static int js_worker_post(JSContext *ctx, JSWorkerMessagePipe *ps,
+     js_free(ctx, data);
+     js_free(ctx, sab_tab.tab);
+     JS_ThrowOutOfMemory(ctx);
+-    return -1;
++    return NULL;
+ }
+ 
++/* Appends 'val' to the pipe as a message of the given kind. */
++static int js_worker_post(JSContext *ctx, JSWorkerMessagePipe *ps,
++                          JSValueConst val, int kind)
++{
++    JSWorkerMessage *msg = js_new_message(ctx, val, kind);
++    if (!msg)
++        return -1;
++    js_mutex_lock(&ps->mutex);
++    /* indicate that data is present */
++    if (list_empty(&ps->msg_queue))
++        js_waker_signal(&ps->waker);
++    list_add_tail(&msg->link, &ps->msg_queue);
++    js_mutex_unlock(&ps->mutex);
++    return 0;
++}
++
++#ifdef __wasi__
++/* qjs:channel: channels between threads (Go's channels, with Promises).
++   A channel lives in memory from sab_alloc, so a message (or a task's
++   arguments) holds a reference to it like to a SharedArrayBuffer, and each
++   thread's Channel object points at the same one. */
++typedef struct {
++    js_mutex_t mutex;
++    uint64_t cap;
++    uint64_t sent;  /* number of the last message sent */
++    uint64_t taken; /* messages received */
++    bool closed;
++    struct list_head queue;   /* list of JSWorkerMessage.link */
++    struct list_head waiters; /* list of JSChannelOp.chan_link */
++} JSChannel;
++
++/* A send or a receive that waits, in its thread's JSThreadState.chan_ops */
++typedef struct {
++    struct list_head link;
++    struct list_head chan_link; /* under the channel's mutex */
++    JSChannel *ch;              /* a reference */
++    JSWakeup *wakeup;           /* the waiting thread's */
++    uint64_t seq;               /* a send: its message's number; a receive: 0 */
++    JSValue resolve, reject;
++} JSChannelOp;
++
++static void js_wakeup_signal(JSWakeup *u)
++{
++    js_mutex_lock(&u->mutex);
++    u->pending = true;
++    js_cond_signal(&u->cond);
++    js_mutex_unlock(&u->mutex);
++}
++
++/* Wakes the threads that wait on the channel. Called with its mutex held. */
++static void js_channel_wake(JSChannel *ch)
++{
++    struct list_head *el;
++    list_for_each(el, &ch->waiters)
++        js_wakeup_signal(list_entry(el, JSChannelOp, chan_link)->wakeup);
++}
++
++/* sab free_func: the last reference is gone */
++static void js_channel_free_shared(void *ptr)
++{
++    JSChannel *ch = ptr;
++    while (!list_empty(&ch->queue)) {
++        JSWorkerMessage *msg = list_entry(ch->queue.next, JSWorkerMessage, link);
++        list_del(&msg->link);
++        js_free_message(msg);
++    }
++    js_mutex_destroy(&ch->mutex);
++}
++
++static void js_channel_finalizer(JSRuntime *rt, JSValueConst val)
++{
++    JSThreadState *ts = js_get_thread_state(rt);
++    JSChannel *ch = JS_GetOpaque(val, ts->channel_class_id);
++    if (ch)
++        js_sab_free(NULL, ch);
++}
++
++static JSClassDef js_channel_class = {
++    "Channel",
++    .finalizer = js_channel_finalizer,
++};
++
++static JSValue js_channel_proto(JSContext *ctx);
++
++static JSValue js_channel_wrap(JSContext *ctx, JSValueConst proto, JSChannel *ch)
++{
++    JSThreadState *ts = js_get_thread_state(JS_GetRuntime(ctx));
++    JSValue obj = JS_NewObjectProtoClass(ctx, proto, ts->channel_class_id);
++    if (JS_IsException(obj))
++        return obj;
++    js_sab_dup(NULL, ch);
++    JS_SetOpaque(obj, ch);
++    return obj;
++}
++
++/* JS_SetSharedObjectClass: a channel read from a message */
++static JSValue js_channel_make(JSContext *ctx, void *ptr)
++{
++    JSValue proto = js_channel_proto(ctx), obj;
++    if (JS_IsException(proto))
++        return proto;
++    obj = js_channel_wrap(ctx, proto, ptr);
++    JS_FreeValue(ctx, proto);
++    return obj;
++}
++
++static JSValue js_channel_ctor(JSContext *ctx, JSValueConst new_target,
++                               int argc, JSValueConst *argv)
++{
++    uint64_t cap = 0;
++    JSChannel *ch;
++    JSValue proto, obj;
++
++    if (argc > 0 && !JS_IsUndefined(argv[0]) && JS_ToIndex(ctx, &cap, argv[0]))
++        return JS_EXCEPTION;
++    proto = JS_GetPropertyStr(ctx, new_target, "prototype");
++    if (JS_IsException(proto))
++        return proto;
++    ch = js_sab_alloc(NULL, sizeof(*ch));
++    if (!ch) {
++        JS_FreeValue(ctx, proto);
++        return JS_ThrowOutOfMemory(ctx);
++    }
++    ((JSSABHeader *)((uint8_t *)ch - sizeof(JSSABHeader)))->free_func = js_channel_free_shared;
++    js_mutex_init(&ch->mutex);
++    ch->cap = cap;
++    ch->sent = ch->taken = 0;
++    ch->closed = false;
++    init_list_head(&ch->queue);
++    init_list_head(&ch->waiters);
++    obj = js_channel_wrap(ctx, proto, ch);
++    JS_FreeValue(ctx, proto);
++    js_sab_free(NULL, ch); /* the object holds it now */
++    return obj;
++}
++
++static JSChannel *js_channel_get(JSContext *ctx, JSValueConst this_val)
++{
++    JSThreadState *ts = js_get_thread_state(JS_GetRuntime(ctx));
++    return JS_GetOpaque2(ctx, this_val, ts->channel_class_id);
++}
++
++/* { value, done } */
++static JSValue js_channel_result(JSContext *ctx, JSValue value, bool done)
++{
++    JSValue obj = JS_NewObject(ctx);
++    if (JS_IsException(obj)) {
++        JS_FreeValue(ctx, value);
++        return obj;
++    }
++    JS_DefinePropertyValueStr(ctx, obj, "value", value, JS_PROP_C_W_E);
++    JS_DefinePropertyValueStr(ctx, obj, "done", JS_NewBool(ctx, done), JS_PROP_C_W_E);
++    return obj;
++}
++
++/* Takes the first message, or NULL. Called with the mutex held. */
++static JSWorkerMessage *js_channel_take(JSChannel *ch)
++{
++    JSWorkerMessage *msg;
++    if (list_empty(&ch->queue))
++        return NULL;
++    msg = list_entry(ch->queue.next, JSWorkerMessage, link);
++    list_del(&msg->link);
++    ch->taken++;
++    js_channel_wake(ch); /* a send may be done */
++    return msg;
++}
++
++/* The { value, done } of a message, or of the end (msg NULL) */
++static JSValue js_channel_received(JSContext *ctx, JSWorkerMessage *msg)
++{
++    JSValue v;
++    if (!msg)
++        return js_channel_result(ctx, JS_UNDEFINED, true);
++    v = JS_ReadObject(ctx, msg->data, msg->data_len,
++                      JS_READ_OBJ_SAB | JS_READ_OBJ_REFERENCE);
++    js_free_message(msg);
++    if (JS_IsException(v))
++        return v;
++    return js_channel_result(ctx, v, false);
++}
++
++/* A Promise settled with the value, or rejected with the exception */
++static JSValue js_channel_settled(JSContext *ctx, JSValue v)
++{
++    JSValue funcs[2], p, r;
++    bool failed = JS_IsException(v);
++    if (failed)
++        v = JS_GetException(ctx);
++    p = JS_NewPromiseCapability(ctx, funcs);
++    if (!JS_IsException(p)) {
++        r = JS_Call(ctx, funcs[failed], JS_UNDEFINED, 1, (JSValueConst *)&v);
++        JS_FreeValue(ctx, r);
++        JS_FreeValue(ctx, funcs[0]);
++        JS_FreeValue(ctx, funcs[1]);
++    }
++    JS_FreeValue(ctx, v);
++    return p;
++}
++
++/* Waits: returns the Promise. Called with the mutex held. */
++static JSValue js_channel_wait(JSContext *ctx, JSChannel *ch, uint64_t seq)
++{
++    JSThreadState *ts = js_get_thread_state(JS_GetRuntime(ctx));
++    JSValue funcs[2], p;
++    JSChannelOp *op = js_malloc(ctx, sizeof(*op));
++    if (!op)
++        return JS_EXCEPTION;
++    p = JS_NewPromiseCapability(ctx, funcs);
++    if (JS_IsException(p)) {
++        js_free(ctx, op);
++        return p;
++    }
++    js_sab_dup(NULL, ch);
++    op->ch = ch;
++    op->wakeup = js_dup_wakeup(ts->wakeup);
++    op->seq = seq;
++    op->resolve = funcs[0];
++    op->reject = funcs[1];
++    list_add_tail(&op->chan_link, &ch->waiters);
++    list_add_tail(&op->link, &ts->chan_ops);
++    ts->can_js_os_poll = true;
++    return p;
++}
++
++static void js_channel_free_op(JSRuntime *rt, JSChannelOp *op)
++{
++    JSChannel *ch = op->ch;
++    js_mutex_lock(&ch->mutex);
++    list_del(&op->chan_link);
++    js_mutex_unlock(&ch->mutex);
++    list_del(&op->link);
++    js_free_wakeup(op->wakeup);
++    JS_FreeValueRT(rt, op->resolve);
++    JS_FreeValueRT(rt, op->reject);
++    js_sab_free(NULL, ch);
++    js_free_rt(rt, op);
++}
++
++/* send(value): a Promise that resolves when the value is received, or right
++   away while fewer than 'capacity' values wait */
++static JSValue js_channel_send(JSContext *ctx, JSValueConst this_val,
++                               int argc, JSValueConst *argv)
++{
++    JSChannel *ch = js_channel_get(ctx, this_val);
++    JSWorkerMessage *msg;
++    JSValue p;
++    uint64_t seq;
++
++    if (!ch)
++        return js_channel_settled(ctx, JS_EXCEPTION);
++    msg = js_new_message(ctx, argc > 0 ? argv[0] : JS_UNDEFINED, JS_WORKER_MSG_DATA);
++    if (!msg)
++        return js_channel_settled(ctx, JS_EXCEPTION);
++    js_mutex_lock(&ch->mutex);
++    if (ch->closed) {
++        js_mutex_unlock(&ch->mutex);
++        js_free_message(msg);
++        return js_channel_settled(ctx, JS_ThrowTypeError(ctx, "send on a closed channel"));
++    }
++    seq = ++ch->sent;
++    list_add_tail(&msg->link, &ch->queue);
++    js_channel_wake(ch); /* a receive may be done */
++    if (ch->taken + ch->cap >= seq) {
++        js_mutex_unlock(&ch->mutex);
++        return js_channel_settled(ctx, JS_UNDEFINED);
++    }
++    p = js_channel_wait(ctx, ch, seq);
++    js_mutex_unlock(&ch->mutex);
++    return JS_IsException(p) ? js_channel_settled(ctx, p) : p;
++}
++
++/* recv(): a Promise of { value, done }; done once the channel is closed and
++   empty */
++static JSValue js_channel_recv(JSContext *ctx, JSValueConst this_val,
++                               int argc, JSValueConst *argv)
++{
++    JSChannel *ch = js_channel_get(ctx, this_val);
++    JSWorkerMessage *msg;
++    JSValue p;
++
++    if (!ch)
++        return js_channel_settled(ctx, JS_EXCEPTION);
++    js_mutex_lock(&ch->mutex);
++    msg = js_channel_take(ch);
++    if (msg || ch->closed) {
++        js_mutex_unlock(&ch->mutex);
++        return js_channel_settled(ctx, js_channel_received(ctx, msg));
++    }
++    p = js_channel_wait(ctx, ch, 0);
++    js_mutex_unlock(&ch->mutex);
++    return JS_IsException(p) ? js_channel_settled(ctx, p) : p;
++}
++
++/* close(): no more sends; receives get the values already sent, then done */
++static JSValue js_channel_close(JSContext *ctx, JSValueConst this_val,
++                                int argc, JSValueConst *argv)
++{
++    JSChannel *ch = js_channel_get(ctx, this_val);
++    if (!ch)
++        return JS_EXCEPTION;
++    js_mutex_lock(&ch->mutex);
++    ch->closed = true;
++    js_channel_wake(ch);
++    js_mutex_unlock(&ch->mutex);
++    return JS_UNDEFINED;
++}
++
++static JSValue js_channel_iter_next(JSContext *ctx, JSValueConst this_val,
++                                    int argc, JSValueConst *argv, int magic,
++                                    JSValueConst *func_data)
++{
++    return js_channel_recv(ctx, func_data[0], 0, NULL);
++}
++
++/* for await (const v of ch) */
++static JSValue js_channel_iterator(JSContext *ctx, JSValueConst this_val,
++                                   int argc, JSValueConst *argv)
++{
++    JSValue it, next;
++    if (!js_channel_get(ctx, this_val))
++        return JS_EXCEPTION;
++    it = JS_NewObject(ctx);
++    if (JS_IsException(it))
++        return it;
++    next = JS_NewCFunctionData(ctx, js_channel_iter_next, 0, 0, 1, &this_val);
++    if (JS_IsException(next)) {
++        JS_FreeValue(ctx, it);
++        return next;
++    }
++    JS_DefinePropertyValueStr(ctx, it, "next", next, JS_PROP_C_W_E);
++    return it;
++}
++
++/* Settles the waiting sends and receives that can be. Returns 1 if any was. */
++static int js_channel_run_ops(JSContext *ctx, JSThreadState *ts)
++{
++    JSRuntime *rt = JS_GetRuntime(ctx);
++    struct list_head *el, *el1;
++    int ret = 0;
++
++    list_for_each_safe(el, el1, &ts->chan_ops) {
++        JSChannelOp *op = list_entry(el, JSChannelOp, link);
++        JSChannel *ch = op->ch;
++        JSWorkerMessage *msg = NULL;
++        JSValue v, r;
++        bool done;
++
++        js_mutex_lock(&ch->mutex);
++        if (op->seq) {
++            done = ch->taken + ch->cap >= op->seq;
++        } else {
++            msg = js_channel_take(ch);
++            done = msg || ch->closed;
++        }
++        js_mutex_unlock(&ch->mutex);
++        if (!done)
++            continue;
++        v = op->seq ? JS_UNDEFINED : js_channel_received(ctx, msg);
++        if (JS_IsException(v)) {
++            v = JS_GetException(ctx);
++            r = JS_Call(ctx, op->reject, JS_UNDEFINED, 1, (JSValueConst *)&v);
++        } else {
++            r = JS_Call(ctx, op->resolve, JS_UNDEFINED, 1, (JSValueConst *)&v);
++        }
++        JS_FreeValue(ctx, r);
++        JS_FreeValue(ctx, v);
++        js_channel_free_op(rt, op);
++        ret = 1;
++    }
++    return ret;
++}
++
++static const JSCFunctionListEntry js_channel_proto_funcs[] = {
++    JS_CFUNC_DEF("send", 1, js_channel_send),
++    JS_CFUNC_DEF("recv", 0, js_channel_recv),
++    JS_CFUNC_DEF("close", 0, js_channel_close),
++    JS_CFUNC_DEF("[Symbol.asyncIterator]", 0, js_channel_iterator),
++    JS_PROP_STRING_DEF("[Symbol.toStringTag]", "Channel", JS_PROP_CONFIGURABLE),
++};
++
++/* The class's prototype in this context, made on first use */
++static JSValue js_channel_proto(JSContext *ctx)
++{
++    JSThreadState *ts = js_get_thread_state(JS_GetRuntime(ctx));
++    JSValue proto = JS_GetClassProto(ctx, ts->channel_class_id);
++    if (!JS_IsObject(proto)) {
++        JS_FreeValue(ctx, proto);
++        proto = JS_NewObject(ctx);
++        if (JS_IsException(proto))
++            return proto;
++        JS_SetPropertyFunctionList(ctx, proto, js_channel_proto_funcs,
++                                   countof(js_channel_proto_funcs));
++        JS_SetClassProto(ctx, ts->channel_class_id, JS_DupValue(ctx, proto));
++    }
++    return proto;
++}
++
++static int js_channel_module_init(JSContext *ctx, JSModuleDef *m)
++{
++    JSValue proto = js_channel_proto(ctx), ctor;
++    if (JS_IsException(proto))
++        return -1;
++    ctor = JS_NewCFunction2(ctx, js_channel_ctor, "Channel", 0,
++                            JS_CFUNC_constructor, 0);
++    if (JS_IsException(ctor)) {
++        JS_FreeValue(ctx, proto);
++        return -1;
++    }
++    JS_SetConstructor(ctx, ctor, proto);
++    JS_FreeValue(ctx, proto);
++    return JS_SetModuleExport(ctx, m, "Channel", ctor);
++}
++
++static JSModuleDef *js_init_module_channel(JSContext *ctx, const char *module_name)
++{
++    JSModuleDef *m = JS_NewCModule(ctx, module_name, js_channel_module_init);
++    if (!m)
++        return NULL;
++    JS_AddModuleExport(ctx, m, "Channel");
++    return m;
++}
++#endif // __wasi__
++
++
+ static bool js_worker_terminating(JSThreadState *ts)
+ {
+     return ts->recv_pipe &&
+@@ -5781,6 +6225,10 @@ void js_std_init_handlers(JSRuntime *rt)
+         fprintf(stderr, "Could not allocate memory for the worker");
+         exit(1);
+     }
++    init_list_head(&ts->chan_ops);
++    JS_NewClassID(rt, &ts->channel_class_id);
++    JS_NewClass(rt, ts->channel_class_id, &js_channel_class);
++    JS_SetSharedObjectClass(rt, ts->channel_class_id, js_channel_make);
+ #endif
+ 
+     js_set_thread_state(rt, ts);
+@@ -5860,6 +6308,8 @@ void js_std_free_handlers(JSRuntime *rt)
+     js_free_message_pipe(ts->recv_pipe);
+     js_free_message_pipe(ts->send_pipe);
+ #ifdef __wasi__
++    while (!list_empty(&ts->chan_ops))
++        js_channel_free_op(rt, list_entry(ts->chan_ops.next, JSChannelOp, link));
+     js_free_wakeup(ts->wakeup);
+ #endif
+ #endif
+@@ -6072,10 +6522,13 @@ JSValue js_std_await(JSContext *ctx, JSValue obj)
+             if (err < 0) {
+                 js_std_dump_error(ctx1);
+             }
+-            if (err == 0)
++            /* wait for events only when no job is left: a job may settle
++               the promise, and the poll may wait forever */
++            if (err == 0) {
+                 js_std_promise_rejection_check(ctx);
+-            if (ts->can_js_os_poll)
+-                js_os_poll(ctx);
++                if (ts->can_js_os_poll)
++                    js_os_poll(ctx);
++            }
+         } else {
+             /* not a promise */
+             ret = obj;
+diff --git a/quickjs.c b/quickjs.c
+index 60ff9c5..40afa84 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -434,6 +434,9 @@ struct JSRuntime {
+ 
+     /* used to allocate, free and clone SharedArrayBuffers */
+     JSSharedArrayBufferFunctions sab_funcs;
++    /* objects copied by reference in messages (JS_SetSharedObjectClass) */
++    JSClassID shared_obj_class_id;
++    JSSharedObjectMake *shared_obj_make;
+ 
+     bool can_block; /* true if Atomics.wait can block */
+     uint32_t dump_flags : 24;
+@@ -2517,6 +2520,13 @@ void JS_SetSharedArrayBufferFunctions(JSRuntime *rt,
+     rt->sab_funcs = *sf;
+ }
+ 
++void JS_SetSharedObjectClass(JSRuntime *rt, JSClassID class_id,
++                             JSSharedObjectMake *make)
++{
++    rt->shared_obj_class_id = class_id;
++    rt->shared_obj_make = make;
++}
++
+ /* return 0 if OK, < 0 if exception */
+ int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
+                   int argc, JSValueConst *argv)
+@@ -38743,6 +38753,7 @@ typedef enum BCTagEnum {
+     BC_TAG_MAP,
+     BC_TAG_SET,
+     BC_TAG_SYMBOL,
++    BC_TAG_SHARED_OBJECT, /* JS_SetSharedObjectClass */
+ } BCTagEnum;
+ 
+ #define BC_VERSION 29
+@@ -38794,6 +38805,7 @@ static const char * const bc_tag_str[] = {
+     "Map",
+     "Set",
+     "Symbol",
++    "SharedObject",
+ };
+ 
+ static const char *bc_tag_name(uint8_t tag)
+@@ -39295,6 +39307,20 @@ static int JS_WriteSharedArrayBuffer(BCWriterState *s, JSValueConst obj)
+     return 0;
+ }
+ 
++/* The object's opaque comes from sab_alloc: like a SharedArrayBuffer, the
++   message holds a reference to it, and the reader makes an object of it. */
++static int JS_WriteSharedObject(BCWriterState *s, JSValueConst obj)
++{
++    void *ptr = JS_VALUE_GET_OBJ(obj)->u.opaque;
++    bc_put_u8(s, BC_TAG_SHARED_OBJECT);
++    bc_put_u64(s, (uintptr_t)ptr);
++    if (js_resize_array(s->ctx, (void **)&s->sab_tab, sizeof(s->sab_tab[0]),
++                        &s->sab_tab_size, s->sab_tab_len + 1))
++        return -1;
++    s->sab_tab[s->sab_tab_len++] = ptr;
++    return 0;
++}
++
+ static int JS_WriteRegExp(BCWriterState *s, JSRegExp regexp)
+ {
+     JSString *bc = regexp.bytecode;
+@@ -39434,6 +39460,9 @@ static int JS_WriteObjectRec(BCWriterState *s, JSValueConst obj)
+             default:
+                 if (is_typed_array(p->class_id)) {
+                     ret = JS_WriteTypedArray(s, obj);
++                } else if (s->allow_sab && p->class_id != 0 &&
++                           p->class_id == s->ctx->rt->shared_obj_class_id) {
++                    ret = JS_WriteSharedObject(s, obj);
+                 } else {
+                     JS_ThrowTypeError(s->ctx, "unsupported object class");
+                     ret = -1;
+@@ -40482,6 +40511,28 @@ static JSValue JS_ReadArrayBuffer(BCReaderState *s)
+     return JS_EXCEPTION;
+ }
+ 
++static JSValue JS_ReadSharedObject(BCReaderState *s)
++{
++    JSContext *ctx = s->ctx;
++    uint64_t u64;
++    JSValue obj;
++
++    if (bc_get_u64(s, &u64))
++        return JS_EXCEPTION;
++    if (js_resize_array(s->ctx, (void **)&s->sab_tab, sizeof(s->sab_tab[0]),
++                        &s->sab_tab_size, s->sab_tab_len + 1))
++        return JS_EXCEPTION;
++    s->sab_tab[s->sab_tab_len++] = (uint8_t *)(uintptr_t)u64;
++    obj = ctx->rt->shared_obj_make(ctx, (void *)(uintptr_t)u64);
++    if (JS_IsException(obj))
++        return obj;
++    if (BC_add_object_ref(s, obj)) {
++        JS_FreeValue(ctx, obj);
++        return JS_EXCEPTION;
++    }
++    return obj;
++}
++
+ static JSValue JS_ReadSharedArrayBuffer(BCReaderState *s)
+ {
+     JSContext *ctx = s->ctx;
+@@ -40687,6 +40738,11 @@ static JSValue JS_ReadObjectRec(BCReaderState *s)
+             goto invalid_tag;
+         obj = JS_ReadSharedArrayBuffer(s);
+         break;
++    case BC_TAG_SHARED_OBJECT:
++        if (!s->allow_sab || !ctx->rt->shared_obj_make)
++            goto invalid_tag;
++        obj = JS_ReadSharedObject(s);
++        break;
+     case BC_TAG_REGEXP:
+         obj = JS_ReadRegExp(s);
+         break;
+diff --git a/quickjs.h b/quickjs.h
+index 1324066..1aacb10 100644
+--- a/quickjs.h
++++ b/quickjs.h
+@@ -1140,6 +1140,12 @@ typedef struct {
+     void *sab_opaque;
+ } JSSharedArrayBufferFunctions;
+ JS_EXTERN void JS_SetSharedArrayBufferFunctions(JSRuntime *rt, const JSSharedArrayBufferFunctions *sf);
++/* Objects of class_id, whose opaque is a pointer from sab_alloc, are copied
++   by reference when SharedArrayBuffers are (JS_WRITE_OBJ_SAB): the message
++   holds a reference, and 'make' creates the object for it in the reader
++   (taking its own reference). */
++typedef JSValue JSSharedObjectMake(JSContext *ctx, void *ptr);
++JS_EXTERN void JS_SetSharedObjectClass(JSRuntime *rt, JSClassID class_id, JSSharedObjectMake *make);
+ 
+ typedef enum JSPromiseStateEnum {
+     // argument to JS_PromiseState() was not in fact a promise

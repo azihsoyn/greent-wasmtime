@@ -1,4 +1,4 @@
-# QuickJS with Web Workers, node:worker_threads, tasks and TypeScript
+# QuickJS with Web Workers, node:worker_threads, tasks, channels and TypeScript
 
 [QuickJS](https://github.com/quickjs-ng/quickjs) (quickjs-ng v0.18.0) for
 `wasm32-wasip1-threads`, with the Web Worker API, `SharedArrayBuffer` and
@@ -109,6 +109,59 @@ On an Apple M5 Pro: six `fib(27)` take 80 ms one after another and 16 ms with
 `go`; 100,000 tasks waiting at once take about 3.2 KB each (RSS 339 MB), and
 10,000 small tasks about 8-9 µs each.
 
+## Channels
+
+`qjs:channel` (`channel.patch`; `Channel` is also exported by `qjs:tasks`)
+passes values between tasks, Workers and the main thread while they run, as
+Go's channels do:
+
+```ts
+// work.ts
+import type { Channel } from "qjs:tasks";
+export async function produce(ch: Channel<number>, n: number) {
+    for (let i = 0; i < n; i++) await ch.send(i);
+    ch.close();
+}
+
+// main.ts
+import { go, Channel } from "qjs:tasks";
+import { produce } from "./work.ts";
+const ch = new Channel<number>(16);
+go(produce, ch, 1000);
+for await (const v of ch) console.log(v);
+```
+
+- `new Channel(capacity = 0)`. `send(value)` returns a Promise that resolves
+  when the value has been received, or right away while fewer than `capacity`
+  values wait (Go's buffered channel). `recv()` returns a Promise of
+  `{ value, done }`; `done` is true once the channel is closed and empty.
+  `for await` receives until then.
+- `close()` ends the channel: `send` rejects with a TypeError, and receivers
+  get the values already sent first. Closing twice does nothing.
+- Values are copied as messages are. A channel itself is passed by reference:
+  as an argument of `go`, in `postMessage`, or inside a value sent on a
+  channel, every thread sees the same channel. Values wait in the order they
+  were sent, and each goes to one receiver.
+- A channel lives in shared memory with a reference count (like a
+  SharedArrayBuffer), and is freed when no thread holds it. A channel that is
+  sent on itself and never received keeps itself alive.
+- A pending `send` or `recv` keeps its thread's event loop running. If all of
+  them wait on each other, the program hangs (Go reports a deadlock).
+- WASI only (it wakes threads with the condition variable of
+  `worker-wasi.patch`). Not provided: `select`, sends and receives that do not
+  wait, the capacity or length of a channel.
+
+`channel.patch` adds `JS_SetSharedObjectClass` to QuickJS: objects of one
+class whose opaque comes from the SharedArrayBuffer allocator are copied by
+reference, as SharedArrayBuffers are. It also fixes `js_std_await`, which
+waited for events after each job even when more jobs were pending, so a
+top-level `await` could wait forever.
+
+On an Apple M5 Pro, a round trip between the main thread and a task on two
+unbuffered channels takes about 2.5 µs (a Worker's `postMessage` round trip:
+1.0 µs); streaming values to the main thread takes about 1.5 µs per value
+unbuffered and 0.85 µs with a capacity of 1024.
+
 ```sh
 WASI_SDK=/path/to/wasi-sdk-34.0-arm64-macos guests/quickjs/build.sh
 cd guests/quickjs/js
@@ -118,6 +171,7 @@ cd guests/quickjs/js
 cd web && ../../../../target/release/greent --dir . ../../out/qjs.wasm main.ts # the Web Worker API
 cd ../tasks && ../../../../target/release/greent --dir . ../../out/qjs.wasm main.ts  # go()
 cd ../node && ../../../../target/release/greent --dir . ../../out/qjs.wasm main.ts   # node:worker_threads
+cd ../chan && ../../../../target/release/greent --dir . ../../out/qjs.wasm main.ts   # channels
 ```
 
 `worker-wasi.patch` changes QuickJS where it assumed that WASI has no threads:
