@@ -83,6 +83,10 @@ jobs:
       - name: Build zstd
         run: guests/zstd/build.sh
 
+      # QuickJS with os.Worker (a pthread per worker).
+      - name: Build QuickJS
+        run: guests/quickjs/build.sh
+
       - name: Correctness battery
         run: scripts/check.sh 2
 

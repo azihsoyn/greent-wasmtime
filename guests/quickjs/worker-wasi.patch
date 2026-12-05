@@ -1,0 +1,313 @@
+diff --git a/cutils.h b/cutils.h
+index d441bba..958252b 100644
+--- a/cutils.h
++++ b/cutils.h
+@@ -61,7 +61,7 @@ extern "C" {
+ #include <windows.h>
+ #include <process.h> // _beginthread
+ #endif
+-#if !defined(_WIN32) && !defined(EMSCRIPTEN) && !defined(__wasi__) && !defined(__DJGPP)
++#if !defined(_WIN32) && !defined(EMSCRIPTEN) && (!defined(__wasi__) || defined(_REENTRANT)) && !defined(__DJGPP)
+ #include <errno.h>
+ #include <pthread.h>
+ #endif
+@@ -638,7 +638,11 @@ static inline int js_exepath(char* buffer, size_t* size);
+ 
+ /* Cross-platform threading APIs. */
+ 
+-#if defined(EMSCRIPTEN) || defined(__wasi__) || defined(__DJGPP)
++#ifndef JS_THREAD_STACK_SIZE
++#define JS_THREAD_STACK_SIZE (2 << 20)
++#endif
++
++#if defined(EMSCRIPTEN) || (defined(__wasi__) && !defined(_REENTRANT)) || defined(__DJGPP)
+ 
+ #define JS_HAVE_THREADS 0
+ 
+@@ -1976,13 +1980,34 @@ static inline int js_cond_timedwait(js_cond_t *cond, js_mutex_t *mutex, uint64_t
+     return -1;
+ }
+ 
++#ifdef __wasi__
++struct js__thread_start {
++    void (*start)(void *);
++    void *arg;
++};
++
++static void *js__thread_trampoline(void *p)
++{
++    struct js__thread_start t = *(struct js__thread_start *)p;
++    free(p);
++    t.start(t.arg);
++    return NULL;
++}
++#endif
++
+ static inline int js_thread_create(js_thread_t *thrd, void (*start)(void *), void *arg,
+                      int flags)
+ {
++#ifdef __wasi__
++    /* wasm checks the type of an indirect call, so `start` cannot be called
++       as a function that returns a pointer. */
++    struct js__thread_start *t;
++#else
+     union {
+         void (*x)(void *);
+         void *(*f)(void *);
+     } u = {start};
++#endif
+     pthread_attr_t attr;
+     int ret;
+ 
+@@ -1991,13 +2016,25 @@ static inline int js_thread_create(js_thread_t *thrd, void (*start)(void *), voi
+     if (pthread_attr_init(&attr))
+         return -1;
+     ret = -1;
+-    if (pthread_attr_setstacksize(&attr, 2<<20))
++    if (pthread_attr_setstacksize(&attr, JS_THREAD_STACK_SIZE))
+         goto fail;
+     if (flags & JS_THREAD_CREATE_DETACHED)
+         if (pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED))
+             goto fail;
++#ifdef __wasi__
++    t = malloc(sizeof(*t));
++    if (!t)
++        goto fail;
++    t->start = start;
++    t->arg = arg;
++    if (pthread_create(thrd, &attr, js__thread_trampoline, t)) {
++        free(t);
++        goto fail;
++    }
++#else
+     if (pthread_create(thrd, &attr, u.f, arg))
+         goto fail;
++#endif
+     ret = 0;
+ fail:
+     pthread_attr_destroy(&attr);
+diff --git a/quickjs-libc.c b/quickjs-libc.c
+index 42d7f03..bdac3c2 100644
+--- a/quickjs-libc.c
++++ b/quickjs-libc.c
+@@ -160,9 +160,22 @@ typedef struct {
+     size_t sab_tab_len;
+ } JSWorkerMessage;
+ 
++#ifdef __wasi__
++/* WASI preview 1 has no pipe(), so a thread waits on a condition variable of
++   its own, and every pipe it reads from signals it. */
++typedef struct JSWakeup {
++    int ref_count;
++    js_mutex_t mutex;
++    js_cond_t cond;
++    bool pending;
++} JSWakeup;
++#endif
++
+ typedef struct JSWaker {
+ #ifdef _WIN32
+     HANDLE handle;
++#elif defined(__wasi__)
++    JSWakeup *wakeup; /* the reading thread's, once it has a handler; under the pipe's mutex */
+ #else
+     int read_fd;
+     int write_fd;
+@@ -196,6 +209,9 @@ typedef struct JSThreadState {
+     /* not used in the main thread */
+ #ifdef USE_WORKER
+     JSWorkerMessagePipe *recv_pipe, *send_pipe;
++#ifdef __wasi__
++    JSWakeup *wakeup;
++#endif
+ #else
+     void *recv_pipe;
+ #endif // USE_WORKER
+@@ -2643,7 +2659,78 @@ static void js_waker_close(JSWaker *w)
+     w->handle = INVALID_HANDLE_VALUE;
+ }
+ 
+-#else // !_WIN32
++#elif defined(__wasi__)
++
++static JSWakeup *js_new_wakeup(void)
++{
++    JSWakeup *u = malloc(sizeof(*u));
++    if (!u)
++        return NULL;
++    u->ref_count = 1;
++    js_mutex_init(&u->mutex);
++    js_cond_init(&u->cond);
++    u->pending = false;
++    return u;
++}
++
++static JSWakeup *js_dup_wakeup(JSWakeup *u)
++{
++    __atomic_add_fetch(&u->ref_count, 1, __ATOMIC_SEQ_CST);
++    return u;
++}
++
++static void js_free_wakeup(JSWakeup *u)
++{
++    if (u && __atomic_sub_fetch(&u->ref_count, 1, __ATOMIC_SEQ_CST) == 0) {
++        js_cond_destroy(&u->cond);
++        js_mutex_destroy(&u->mutex);
++        free(u);
++    }
++}
++
++/* Waits until a pipe signals or timeout_ms (< 0: no limit) passes. */
++static void js_wakeup_wait(JSWakeup *u, int timeout_ms)
++{
++    js_mutex_lock(&u->mutex);
++    if (!u->pending) {
++        if (timeout_ms < 0)
++            js_cond_wait(&u->cond, &u->mutex);
++        else
++            js_cond_timedwait(&u->cond, &u->mutex, (uint64_t)timeout_ms * 1000000);
++    }
++    u->pending = false;
++    js_mutex_unlock(&u->mutex);
++}
++
++static int js_waker_init(JSWaker *w)
++{
++    w->wakeup = NULL;
++    return 0;
++}
++
++/* Called with the pipe's mutex held. */
++static void js_waker_signal(JSWaker *w)
++{
++    JSWakeup *u = w->wakeup;
++    if (u) {
++        js_mutex_lock(&u->mutex);
++        u->pending = true;
++        js_cond_signal(&u->cond);
++        js_mutex_unlock(&u->mutex);
++    }
++}
++
++static void js_waker_clear(JSWaker *w)
++{
++}
++
++static void js_waker_close(JSWaker *w)
++{
++    js_free_wakeup(w->wakeup);
++    w->wakeup = NULL;
++}
++
++#else // !_WIN32 && !__wasi__
+ 
+ static int js_waker_init(JSWaker *w)
+ {
+@@ -2891,6 +2978,30 @@ static int js_os_poll_internal(JSContext *ctx, int timeout_ms, int flags)
+                 return -1; /* no more events */
+     }
+ 
++#if defined(USE_WORKER) && defined(__wasi__)
++    if (flags & JS_OS_POLL_WORKERS) {
++        bool listening = false;
++        list_for_each(el, &ts->port_list) {
++            JSWorkerMessageHandler *port = list_entry(el, JSWorkerMessageHandler, link);
++            if (!JS_IsNull(port->on_message_func)) {
++                listening = true;
++                if (handle_posted_message(rt, ctx, port))
++                    return 0;
++            }
++        }
++        if (listening) {
++            if (list_empty(&ts->os_rw_handlers)) {
++                js_wakeup_wait(ts->wakeup, min_delay);
++                return 0;
++            }
++            /* No descriptor to wait on for messages: look again soon. */
++            if (min_delay < 0 || min_delay > 10)
++                min_delay = 10;
++        }
++        flags &= ~JS_OS_POLL_WORKERS;
++    }
++#endif
++
+     nfds = 0;
+     list_for_each(el, &ts->os_rw_handlers) {
+         rh = list_entry(el, JSOSRWHandler, link);
+@@ -2935,7 +3046,7 @@ static int js_os_poll_internal(JSContext *ctx, int timeout_ms, int flags)
+             *pfd++ = (struct pollfd){rh->fd, r|w, 0};
+     }
+ 
+-#ifdef USE_WORKER
++#if defined(USE_WORKER) && !defined(__wasi__)
+     if (flags & JS_OS_POLL_WORKERS) {
+         list_for_each(el, &ts->port_list) {
+             JSWorkerMessageHandler *port = list_entry(el, JSWorkerMessageHandler, link);
+@@ -2974,7 +3085,7 @@ static int js_os_poll_internal(JSContext *ctx, int timeout_ms, int flags)
+                 /* must stop because the list may have been modified */
+             }
+         }
+-#ifdef USE_WORKER
++#if defined(USE_WORKER) && !defined(__wasi__)
+         else if (flags & JS_OS_POLL_WORKERS) {
+             list_for_each(el, &ts->port_list) {
+                 JSWorkerMessageHandler *port = list_entry(el, JSWorkerMessageHandler, link);
+@@ -4100,6 +4211,8 @@ static void worker_func(void *opaque)
+         exit(1);
+     }
+     js_std_init_handlers(rt);
++    /* Half of the thread's stack, as the default limit is for 2 MiB. */
++    JS_SetMaxStackSize(rt, JS_THREAD_STACK_SIZE / 2);
+ 
+     JS_SetModuleLoaderFunc2(rt, NULL, js_module_loader, js_module_check_attributes, NULL);
+ 
+@@ -4345,6 +4458,12 @@ static JSValue js_worker_set_onmessage(JSContext *ctx, JSValueConst this_val,
+                 return JS_EXCEPTION;
+             port->recv_pipe = js_dup_message_pipe(worker->recv_pipe);
+             port->on_message_func = JS_NULL;
++#ifdef __wasi__
++            js_mutex_lock(&port->recv_pipe->mutex);
++            if (!port->recv_pipe->waker.wakeup)
++                port->recv_pipe->waker.wakeup = js_dup_wakeup(ts->wakeup);
++            js_mutex_unlock(&port->recv_pipe->mutex);
++#endif
+             list_add_tail(&port->link, &ts->port_list);
+             worker->msg_handler = port;
+         }
+@@ -4698,6 +4817,13 @@ void js_std_init_handlers(JSRuntime *rt)
+     init_list_head(&ts->rejected_promise_list);
+ 
+     ts->next_timer_id = 1;
++#if defined(USE_WORKER) && defined(__wasi__)
++    ts->wakeup = js_new_wakeup();
++    if (!ts->wakeup) {
++        fprintf(stderr, "Could not allocate memory for the worker");
++        exit(1);
++    }
++#endif
+ 
+     js_set_thread_state(rt, ts);
+     JS_AddRuntimeFinalizer(rt, js_std_finalize, ts);
+@@ -4752,6 +4878,9 @@ void js_std_free_handlers(JSRuntime *rt)
+     /* XXX: free port_list ? */
+     js_free_message_pipe(ts->recv_pipe);
+     js_free_message_pipe(ts->send_pipe);
++#ifdef __wasi__
++    js_free_wakeup(ts->wakeup);
++#endif
+ #endif
+ }
+ 
+diff --git a/quickjs.c b/quickjs.c
+index 8cbc85e..9b71e6f 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -72,7 +72,7 @@
+ // atomic_store etc. are completely busted in recent versions of tcc;
+ // somehow the compiler forgets to load |ptr| into %rdi when calling
+ // the __atomic_*() helpers in its lib/stdatomic.c and lib/atomic.S
+-#if !defined(__TINYC__) && !defined(EMSCRIPTEN) && !defined(__wasi__) && !__STDC_NO_ATOMICS__ && !defined(__DJGPP)
++#if !defined(__TINYC__) && !defined(EMSCRIPTEN) && (!defined(__wasi__) || defined(_REENTRANT)) && !__STDC_NO_ATOMICS__ && !defined(__DJGPP)
+ #include "quickjs-c-atomics.h"
+ #define CONFIG_ATOMICS
+ #endif
