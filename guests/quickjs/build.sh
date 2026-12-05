@@ -19,7 +19,8 @@
 # the typed arrays and WeakRef the first time their global bindings are read
 # or their classes are needed (a regexp literal, a message with a typed array),
 # so that a Worker that never uses them does not hold them (about 29 KB).
-# web-worker.patch adds the Web Worker API (README.md).
+# web-worker.patch adds the Web Worker API, and tasks.patch go() on a pool of
+# Workers (qjs:tasks) and navigator.hardwareConcurrency (README.md).
 # Bytecode is dispatched with a switch (DIRECT_DISPATCH 0), which is faster
 # than computed goto in wasm (docs/13).
 # usage: WASI_SDK=/path/to/wasi-sdk-34.0-arm64-macos guests/quickjs/build.sh
@@ -30,7 +31,7 @@ TAG=v0.18.0
 COMMIT=d7215b0ad3fc2c562e8317fd9bca058fd4863804
 if [ ! -d src ]; then
   git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$TAG" https://github.com/quickjs-ng/quickjs.git src
-  git -C src apply ../worker-wasi.patch ../typescript.patch ../small-arenas.patch ../lazy-intrinsics.patch ../web-worker.patch
+  git -C src apply ../worker-wasi.patch ../typescript.patch ../small-arenas.patch ../lazy-intrinsics.patch ../web-worker.patch ../tasks.patch
 fi
 [ "$(git -C src rev-parse HEAD)" = "$COMMIT" ] || { echo "src is not quickjs-ng $TAG ($COMMIT)" >&2; exit 1; }
 mkdir -p out

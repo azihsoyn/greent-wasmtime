@@ -1,4 +1,4 @@
-# QuickJS with Web Workers and TypeScript
+# QuickJS with Web Workers, tasks and TypeScript
 
 [QuickJS](https://github.com/quickjs-ng/quickjs) (quickjs-ng v0.18.0) for
 `wasm32-wasip1-threads`, with the Web Worker API, `SharedArrayBuffer` and
@@ -40,6 +40,43 @@ The Web Worker API (`web-worker.patch`, in C on QuickJS's `os.Worker`):
 - Not provided: `MessageChannel`, `importScripts`, `name` and other options,
   `onmessageerror`, `structuredClone`.
 
+## Tasks: `go()`
+
+`qjs:tasks` (`tasks.patch`) runs exported functions on a pool of Workers,
+`navigator.hardwareConcurrency` of them (on greent, its number of workers):
+
+```ts
+// work.ts
+export function fib(n: number): number { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
+
+// main.ts
+import { go } from "qjs:tasks";
+import { fib } from "./work.ts";
+const results = await Promise.all([30, 31, 32].map((n) => go(fib, n)));
+```
+
+- `go(fn, ...args)` returns a Promise of `fn(...args)`. Arguments and results
+  are copied as messages are; an exception rejects the Promise with an error of
+  the same class and message.
+- A function cannot move to another thread, so `go` sends where it was
+  defined: a pool Worker imports the function's module and calls the export
+  of that name, checking that it was defined at the same line and column.
+  Functions that are not exported (closures, arrow functions, bound
+  functions) are refused, and so are functions in the main script, which the
+  Worker would run again. Each Worker has its own instance of the module, so
+  module-level state is per Worker.
+- A Worker runs many tasks at once, switching at `await`. A task goes to the
+  Worker with the fewest tasks, and the pool grows to its size when all are
+  busy, so a task that keeps the CPU busy holds up only its own Worker's
+  other tasks. A task that blocks (`Atomics.wait`, synchronous I/O) blocks its
+  Worker.
+- `go` in a task is passed to the pool's owner, so all tasks share one pool.
+- The pool does not keep the program running when no task is left.
+
+On an Apple M5 Pro: six `fib(27)` take 80 ms one after another and 16 ms with
+`go`; 100,000 tasks waiting at once take about 3.2 KB each (RSS 339 MB), and
+10,000 small tasks about 8-9 µs each.
+
 ```sh
 WASI_SDK=/path/to/wasi-sdk-34.0-arm64-macos guests/quickjs/build.sh
 cd guests/quickjs/js
@@ -47,6 +84,7 @@ cd guests/quickjs/js
 ../../../target/release/greent --dir . ../out/qjs.wasm atomics.js 100 10000  # 100 workers add to a shared counter
 ../../../target/release/greent --dir . ../out/qjs.wasm workers.ts 100        # 100 workers written in TypeScript
 cd web && ../../../../target/release/greent --dir . ../../out/qjs.wasm main.ts # the Web Worker API
+cd ../tasks && ../../../../target/release/greent --dir . ../../out/qjs.wasm main.ts  # go()
 ```
 
 `worker-wasi.patch` changes QuickJS where it assumed that WASI has no threads:
