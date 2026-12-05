@@ -120,9 +120,11 @@ fi
 # created by reading a message in a worker that has not used them.
 # The Web Worker API: workers with a nested worker that end by themselves,
 # terminate() of a busy and an idle worker, and errors reaching onerror.
+# go() (qjs:tasks): results, tasks starting tasks, errors, functions that
+# cannot be sent, and 10,000 small tasks.
 if [ -f "$QJS" ]; then
   for w in 1 4; do
-    for wl in test_worker atomics deep ts-workers ts-throws ts-enum lazy lazy-bindings lazy-message web web-terminate web-error-top web-error-handler; do
+    for wl in test_worker atomics deep ts-workers ts-throws ts-enum lazy lazy-bindings lazy-message web web-terminate web-error-top web-error-handler tasks; do
       runs=$((runs + 1))
       case $wl in
         test_worker) out=$(cd guests/quickjs/src/tests && run --workers $w --dir . ../../out/qjs.wasm test_worker.js && echo ok); want=ok ;;
@@ -138,8 +140,13 @@ if [ -f "$QJS" ]; then
         web-terminate) out=$(cd guests/quickjs/js/web && run --workers $w --dir . ../../out/qjs.wasm terminate.ts); want="terminated both" ;;
         web-error-top) out=$(cd guests/quickjs/js/web && run --workers $w --dir . ../../out/qjs.wasm errors.ts); want="top: TypeError: bad 1 at throw-top.ts:2" ;;
         web-error-handler) out=$(cd guests/quickjs/js/web && run --workers $w --dir . ../../out/qjs.wasm errors.ts); want="handler: RangeError: no 1 at throw-in-handler.ts:2" ;;
+        tasks) out=$(cd guests/quickjs/js/tasks && run --workers $w --dir . ../../out/qjs.wasm main.ts | grep -v '^time'); want=$(printf '%s\n' "results true" "nested 81845 81845" "error true no 3" "closure 2" \
+            "refused TypeError: go(): pass a function exported from a module" "refused TypeError: go(): pass a function exported from a module" \
+            "refused TypeError: go(): inMain is in the main script, which a worker would run again; export it from another module" "many 10000 true") ;;
       esac
-      if ! printf '%s\n' "$out" | grep -qxF "$want"; then
+      # tasks: the whole output; the others: one line of it
+      if { [ "$wl" = tasks ] && [ "$out" != "$want" ]; } ||
+        { [ "$wl" != tasks ] && ! printf '%s\n' "$out" | grep -qxF "$want"; }; then
         fails=$((fails + 1))
         echo "FAIL qjs $wl workers=$w:"; show "$out"
       fi

@@ -1,0 +1,217 @@
+diff --git a/qjs.c b/qjs.c
+index 491894f..75cbd26 100644
+--- a/qjs.c
++++ b/qjs.c
+@@ -240,8 +240,29 @@ static JSValue js_navigator_get_userAgent(JSContext *ctx, JSValueConst this_val)
+     return JS_NewString(ctx, version);
+ }
+ 
++#ifdef __wasi__
++__attribute__((import_module("greent"), import_name("available_parallelism")))
++int32_t greent_available_parallelism(void);
++#endif
++
++static JSValue js_navigator_get_hardwareConcurrency(JSContext *ctx, JSValueConst this_val)
++{
++#ifdef __wasi__
++    /* WASI cannot tell; greent gives its number of workers */
++    return JS_NewInt32(ctx, greent_available_parallelism());
++#elif defined(_WIN32)
++    SYSTEM_INFO info;
++    GetSystemInfo(&info);
++    return JS_NewInt32(ctx, info.dwNumberOfProcessors);
++#else
++    long n = sysconf(_SC_NPROCESSORS_ONLN);
++    return JS_NewInt32(ctx, n > 0 ? (int32_t)n : 1);
++#endif
++}
++
+ static const JSCFunctionListEntry navigator_proto_funcs[] = {
+     JS_CGETSET_DEF2("userAgent", js_navigator_get_userAgent, NULL, JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE),
++    JS_CGETSET_DEF2("hardwareConcurrency", js_navigator_get_hardwareConcurrency, NULL, JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE),
+     JS_PROP_STRING_DEF("[Symbol.toStringTag]", "Navigator", JS_PROP_CONFIGURABLE),
+ };
+ 
+diff --git a/quickjs-libc.c b/quickjs-libc.c
+index 85a38bd..432c81a 100644
+--- a/quickjs-libc.c
++++ b/quickjs-libc.c
+@@ -1064,9 +1064,178 @@ JSModuleDef *js_module_load(JSContext *ctx, const char *module_name,
+     return m;
+ }
+ 
++#ifdef USE_WORKER
++/* qjs:tasks: go(fn, ...args) on a pool of Workers (README of greent's
++   guests/quickjs). Compiled only by the runtimes that import it. */
++static const char js_tasks_source[] =
++"// qjs:tasks: go(fn, ...args) runs an exported function on a pool of Workers\n"
++"// (navigator.hardwareConcurrency of them) and returns a Promise of its result.\n"
++"const RUNNER = Symbol.for(\"qjs:tasks.runner\");\n"
++"\n"
++"function check(fn) {\n"
++"    if (typeof fn !== \"function\" || !fn.name || !fn.fileName)\n"
++"        throw new TypeError(\"go(): pass a function exported from a module\");\n"
++"    if (typeof scriptArgs !== \"undefined\" && fn.fileName === scriptArgs[0])\n"
++"        throw new TypeError(`go(): ${fn.name} is in the main script, which a worker would run again; export it from another module`);\n"
++"}\n"
++"\n"
++"function remoteError(e) {\n"
++"    const C = typeof globalThis[e.name] === \"function\" && globalThis[e.name].prototype instanceof Error ? globalThis[e.name] : Error;\n"
++"    const err = new C(e.message);\n"
++"    if (e.stack !== undefined) Object.defineProperty(err, \"stack\", { value: e.stack, writable: true, configurable: true });\n"
++"    return err;\n"
++"}\n"
++"\n"
++"class Pool {\n"
++"    constructor(size) {\n"
++"        this.size = Math.max(1, size | 0);\n"
++"        this.workers = [];\n"
++"        this.running = [];\n"
++"        this.pending = new Map();\n"
++"        this.nextId = 1;\n"
++"        this.active = 0;\n"
++"    }\n"
++"    listen(on) {\n"
++"        for (const w of this.workers) w.onmessage = on ? w.handler : null;\n"
++"    }\n"
++"    pick() {\n"
++"        let best = -1;\n"
++"        for (let i = 0; i < this.workers.length; i++)\n"
++"            if (best < 0 || this.running[i] < this.running[best]) best = i;\n"
++"        if ((best < 0 || this.running[best] > 0) && this.workers.length < this.size) {\n"
++"            const w = new Worker(\"qjs:tasks-runner\");\n"
++"            const i = this.workers.length;\n"
++"            w.handler = (e) => this.receive(i, e.data);\n"
++"            this.workers.push(w);\n"
++"            this.running.push(0);\n"
++"            if (this.active > 0) w.onmessage = w.handler;\n"
++"            best = i;\n"
++"        }\n"
++"        return best;\n"
++"    }\n"
++"    submit(task) {\n"
++"        return new Promise((resolve, reject) => {\n"
++"            const i = this.pick(), id = this.nextId++;\n"
++"            this.pending.set(id, { resolve, reject, i });\n"
++"            this.running[i]++;\n"
++"            if (this.active++ === 0) this.listen(true);\n"
++"            this.workers[i].postMessage({ t: \"run\", id, ...task });\n"
++"        });\n"
++"    }\n"
++"    receive(i, d) {\n"
++"        if (d.t === \"spawn\") {\n"
++"            const w = this.workers[i];\n"
++"            this.submit(d.task).then(\n"
++"                (value) => w.postMessage({ t: \"spawned\", id: d.id, ok: true, value }),\n"
++"                (err) => w.postMessage({ t: \"spawned\", id: d.id, ok: false, error: { name: err?.name, message: err?.message ?? String(err), stack: err?.stack } }));\n"
++"            return;\n"
++"        }\n"
++"        const p = this.pending.get(d.id);\n"
++"        this.pending.delete(d.id);\n"
++"        this.running[p.i]--;\n"
++"        if (--this.active === 0) this.listen(false);\n"
++"        if (d.ok) p.resolve(d.value);\n"
++"        else p.reject(remoteError(d.error));\n"
++"    }\n"
++"}\n"
++"\n"
++"let pool = null;\n"
++"\n"
++"export function go(fn, ...args) {\n"
++"    try {\n"
++"        check(fn);\n"
++"    } catch (e) {\n"
++"        return Promise.reject(e);\n"
++"    }\n"
++"    const task = { file: fn.fileName, line: fn.lineNumber, col: fn.columnNumber, name: fn.name, args };\n"
++"    if (globalThis[RUNNER]) return globalThis[RUNNER](task);\n"
++"    if (!pool) pool = new Pool(globalThis.navigator?.hardwareConcurrency || 4);\n"
++"    return pool.submit(task);\n"
++"}\n"
++"\n";
++
++/* qjs:tasks-runner: the module the pool's Workers run */
++static const char js_tasks_runner_source[] =
++"// qjs:tasks-runner: a worker of the qjs:tasks pool. Runs tasks, many at once\n"
++"// (they take turns at await), and passes go() in a task to the pool's owner.\n"
++"const waiting = new Map();\n"
++"let nextId = 1;\n"
++"\n"
++"globalThis[Symbol.for(\"qjs:tasks.runner\")] = (task) => new Promise((resolve, reject) => {\n"
++"    const id = nextId++;\n"
++"    waiting.set(id, { resolve, reject });\n"
++"    postMessage({ t: \"spawn\", id, task });\n"
++"});\n"
++"\n"
++"function errorData(err) {\n"
++"    return { name: err?.name, message: err?.message ?? String(err), stack: err?.stack };\n"
++"}\n"
++"\n"
++"onmessage = async (e) => {\n"
++"    const d = e.data;\n"
++"    if (d.t === \"spawned\") {\n"
++"        const p = waiting.get(d.id);\n"
++"        waiting.delete(d.id);\n"
++"        if (d.ok) {\n"
++"            p.resolve(d.value);\n"
++"        } else {\n"
++"            const err = new Error(d.error.message);\n"
++"            err.name = d.error.name ?? \"Error\";\n"
++"            if (d.error.stack !== undefined) Object.defineProperty(err, \"stack\", { value: d.error.stack, writable: true, configurable: true });\n"
++"            p.reject(err);\n"
++"        }\n"
++"        return;\n"
++"    }\n"
++"    try {\n"
++"        const mod = await import(d.file);\n"
++"        const f = mod[d.name];\n"
++"        if (typeof f !== \"function\" || f.lineNumber !== d.line || f.columnNumber !== d.col)\n"
++"            throw new TypeError(`go(): ${d.name} is not exported from ${d.file}`);\n"
++"        const value = await f(...d.args);\n"
++"        postMessage({ t: \"done\", id: d.id, ok: true, value });\n"
++"    } catch (err) {\n"
++"        postMessage({ t: \"done\", id: d.id, ok: false, error: errorData(err) });\n"
++"    }\n"
++"};\n"
++"\n";
++
++/* The modules written in JS that come with qjs, or NULL. */
++static JSModuleDef *js_builtin_js_module(JSContext *ctx, const char *module_name)
++{
++    const char *src;
++    size_t len;
++    JSValue val;
++    JSModuleDef *m;
++
++    if (!strcmp(module_name, "qjs:tasks")) {
++        src = js_tasks_source;
++        len = sizeof(js_tasks_source) - 1;
++    } else if (!strcmp(module_name, "qjs:tasks-runner")) {
++        src = js_tasks_runner_source;
++        len = sizeof(js_tasks_runner_source) - 1;
++    } else {
++        return NULL;
++    }
++    val = JS_Eval(ctx, src, len, module_name,
++                  JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
++    if (JS_IsException(val))
++        return NULL;
++    m = JS_VALUE_GET_PTR(val);
++    JS_FreeValue(ctx, val);
++    return m;
++}
++#endif
++
+ JSModuleDef *js_module_loader(JSContext *ctx, const char *module_name,
+                               void *opaque, JSValueConst attributes)
+ {
++#ifdef USE_WORKER
++    if (!strncmp(module_name, "qjs:", 4)) {
++        JSModuleDef *m = js_builtin_js_module(ctx, module_name);
++        if (m || JS_HasException(ctx))
++            return m;
++    }
++#endif
+     if (js__has_suffix(module_name, QJS_NATIVE_MODULE_SUFFIX))
+         return js_module_loader_so(ctx, module_name);
+     return js_module_load(ctx, module_name, opaque, attributes, js_load_file);

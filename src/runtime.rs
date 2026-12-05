@@ -35,6 +35,14 @@ pub enum Backend {
 }
 
 impl Backend {
+    /// How many OS threads run the green threads.
+    fn workers(&self) -> usize {
+        match self {
+            Backend::Tokio(h) => h.metrics().num_workers(),
+            Backend::Mn(e) => e.workers(),
+        }
+    }
+
     fn spawn(&self, fut: impl std::future::Future<Output = ()> + Send + 'static) {
         match self {
             Backend::Tokio(h) => drop(h.spawn(fut)),
@@ -158,6 +166,8 @@ pub struct Shared {
     pthread_offset: AtomicU32,
     /// `greent.strip_types` results (TypeScript).
     ts: crate::ts::Cache,
+    /// `greent.available_parallelism`: the number of workers.
+    parallelism: i32,
     pub stats: Stats,
 }
 
@@ -540,6 +550,7 @@ pub async fn run(
         }));
     }
 
+    let parallelism = i32::try_from(backend.workers()).unwrap_or(i32::MAX);
     let shared: &'static Shared = Box::leak(Box::new(Shared {
         engine: engine.clone(),
         memory: guest_memory.clone(),
@@ -555,6 +566,7 @@ pub async fn run(
         idle_instances: parking_lot::Mutex::new(Vec::new()),
         pthread_offset: AtomicU32::new(0),
         ts: crate::ts::Cache::default(),
+        parallelism,
         stats: Stats::default(),
     }));
 
@@ -563,6 +575,10 @@ pub async fn run(
     add_wasi(&mut linker)?;
     add_atomics(&mut linker)?;
     add_strip_types(&mut linker)?;
+    // `() -> i32`: how many green threads can run at once (the workers), for
+    // guests that size thread pools (navigator.hardwareConcurrency); WASI
+    // has no way to ask.
+    linker.func_wrap(IMPORT_MODULE, "available_parallelism", |c: Caller<'_, Host>| c.data().shared.parallelism)?;
     // SharedMemory is not tied to a store, so defining it once serves every thread's store.
     linker.define(&store, "env", "memory", memory)?;
     let pre = linker.instantiate_pre(&module)?;

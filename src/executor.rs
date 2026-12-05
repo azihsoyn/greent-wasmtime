@@ -500,6 +500,11 @@ pub struct Executor {
 impl Executor {
     /// `compact_every`: how often the compactor looks for parked tasks to
     /// compact; `None` turns compaction off.
+    /// How many OS threads run tasks.
+    pub fn workers(&self) -> usize {
+        self.shared.stealers.len()
+    }
+
     pub fn new(workers: usize, compact_every: Option<Duration>) -> Arc<Self> {
         let locals: Vec<Worker<Arc<Task>>> = (0..workers).map(|_| Worker::new_fifo()).collect();
         let shared = Arc::new(Shared {
