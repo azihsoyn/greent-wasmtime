@@ -59,8 +59,11 @@ def variants():
 
 
 def run(cmd, env, **kw):
-    return subprocess.run(cmd, cwd=B, env={**os.environ, **env}, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                          text=True, check=True, timeout=1200, **kw).stderr
+    p = subprocess.run(cmd, cwd=B, env={**os.environ, **env}, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                       text=True, timeout=1200, **kw)
+    if p.returncode != 0:
+        raise SystemExit(f"{cmd} failed:\n{p.stderr[-3000:]}")
+    return p.stderr
 
 
 def usable_events():

@@ -90,6 +90,39 @@ wasm も switch でビルドすると（`DIRECT_DISPATCH` を 0 にした版）:
 
 greent の LLVM は wasm2c より約 4% 少ない。ネイティブとの残りの差は、wasm32 で動かす限り避けにくい分と見ている。
 
+### 4. Neoverse N2 での内訳（2026-12-05 に追加）
+
+GitHub の arm64 ランナー（Neoverse N2）で、`scripts/profile-ci.py qjs` で測った（`typescript` を 4 回）。
+
+| | サイクル数 | 命令数 |
+| --- | --- | --- |
+| ネイティブ（computed goto） | 32.3G | 83.7G |
+| ネイティブ（switch） | 31.0G | 85.4G |
+| greent（Cranelift） | 37.5G | 107.6G |
+| greent（LLVM） | 35.0G | 97.3G |
+
+LLVM はネイティブ（switch）よりサイクル数で 12.8% 多い。`JS_CallInternal` の命令ごとの割合を見ると、差は小さいものの合計だった。
+
+- 振り分けのたびに、バイトコードの位置（`pc`）をスタックに書いて読み戻す。clang のネイティブは `pc` をレジスタに置いたままにする。
+- 線形メモリの先頭を足す `add`（約 3G 命令）。
+
+試したが効かなかったもの（どれも測るための実験で、取り込んでいない）:
+
+- `-split-spill-mode=size`: `-mcpu` を指定すると振り分けの退避は消えず、速さも変わらなかった。
+- NaN boxing をやめる（`-DJS_NAN_BOXING=0`）: 値が 16 バイトの構造体になり、遅くなった。
+
+| | NaN boxing あり（今） | NaN boxing なし |
+| --- | --- | --- |
+| サイクル数 | 35.0G | 41.8G（+19%） |
+| 命令数 | 97.3G | 108.9G（+12%） |
+| L1 データキャッシュの読み込み | 36.3G | 48.5G（+34%） |
+| L1 データキャッシュのミス | 267M | 509M |
+
+- 値が 2 倍の大きさになり、JS のスタックと配列の読み書きが増える。C のスタックも多く使うので、`-Wl,-z,stack-size=8388608` と `--stack-size 6M` を付けないと `Maximum call stack size exceeded` で止まった。
+- wasm32 では NaN boxing のほうが速いので、今のままにする。
+
+zstd の prefetch（docs/14）のように、1 つ直せば大きく縮む箇所は見つからなかった。
+
 ## LLVM のコンパイル時間
 
 qjs（1,575 関数）を LLVM でコンパイルすると、CPU で約 17 秒（実時間で約 1.6 秒）かかる。Cranelift は CPU 0.7 秒。2 回目からはキャッシュが効く。
