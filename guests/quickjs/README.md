@@ -25,6 +25,11 @@ cd guests/quickjs/js
 - A Worker's C stack size is `JS_THREAD_STACK_SIZE` (QuickJS's 2 MiB by
   default; `build.sh` uses 256 KiB), and its JS stack limit is half of that.
 
+`small-arenas.patch` makes QuickJS's small-block arenas start at
+`JS_ARENA_FIRST_SIZE` bytes per size class (`build.sh` uses 512) and double up
+to 4 KiB. A fresh runtime uses most of the 31 size classes, and with 4 KiB
+arenas it held about 166 KB from malloc for 92 KB of blocks.
+
 `typescript.patch` sends each TypeScript file that QuickJS runs or imports
 (not files read as text or bytes) to greent's import `greent.strip_types`
 (`src/ts.rs`). greent replaces the types with whitespace, using the
@@ -41,4 +46,4 @@ On an Apple M5 Pro (with a busy machine, so rough), `spawn.js`:
 | start 1,000 workers | 81 ms | 847 ms |
 | start 5,000 workers | 0.52 s | 113 s |
 | round trip of a message | 0.9 µs | 8-28 µs |
-| memory per worker (max RSS) | about 150-200 KB | about 250 KB |
+| memory per idle worker (RSS) | about 140 KB | about 250 KB |
