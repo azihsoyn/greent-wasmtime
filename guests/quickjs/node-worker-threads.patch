@@ -1,0 +1,337 @@
+diff --git a/quickjs-libc.c b/quickjs-libc.c
+index 432c81a..44c611d 100644
+--- a/quickjs-libc.c
++++ b/quickjs-libc.c
+@@ -217,7 +217,7 @@ typedef struct {
+ typedef struct {
+     struct list_head link;
+     JSWorkerMessagePipe *recv_pipe;
+-    JSWorkerListeners listeners[2]; /* message, error */
++    JSWorkerListeners listeners[3]; /* message, error, exit */
+     JSValue target; /* the events' target */
+     struct JSWorkerData *worker;
+ } JSWorkerMessageHandler;
+@@ -1199,6 +1199,137 @@ static const char js_tasks_runner_source[] =
+ "};\n"
+ "\n";
+ 
++/* node:worker_threads (also worker_threads) on the Web Worker API */
++static const char js_worker_threads_source[] =
++"// node:worker_threads on the Web Worker API: Worker (an event emitter),\n"
++"// parentPort, workerData, isMainThread and threadId.\n"
++"const BOOT = Symbol.for(\"qjs:worker_threads.boot\");\n"
++"const LOAD_ERROR = \"qjs:worker_threads.error\"; // messages copy string keys only\n"
++"const boot = globalThis[BOOT] ?? { workerData: undefined, threadId: 0 };\n"
++"\n"
++"class EventEmitter {\n"
++"    #listeners = new Map();\n"
++"    on(name, f) { (this.#listeners.get(name) ?? this.#listeners.set(name, []).get(name)).push({ f, once: false }); this._listening?.(name); return this; }\n"
++"    addListener(name, f) { return this.on(name, f); }\n"
++"    once(name, f) { (this.#listeners.get(name) ?? this.#listeners.set(name, []).get(name)).push({ f, once: true }); this._listening?.(name); return this; }\n"
++"    off(name, f) {\n"
++"        const a = this.#listeners.get(name);\n"
++"        const i = a ? a.findIndex((l) => l.f === f) : -1;\n"
++"        if (i >= 0) a.splice(i, 1);\n"
++"        this._listening?.(name);\n"
++"        return this;\n"
++"    }\n"
++"    removeListener(name, f) { return this.off(name, f); }\n"
++"    removeAllListeners(name) { if (name === undefined) this.#listeners.clear(); else this.#listeners.delete(name); this._listening?.(name); return this; }\n"
++"    listenerCount(name) { return this.#listeners.get(name)?.length ?? 0; }\n"
++"    emit(name, ...args) {\n"
++"        const a = this.#listeners.get(name);\n"
++"        if (!a || a.length === 0) {\n"
++"            if (name === \"error\") throw args[0];\n"
++"            return false;\n"
++"        }\n"
++"        for (const l of [...a]) {\n"
++"            if (l.once) this.off(name, l.f);\n"
++"            l.f.apply(this, args);\n"
++"        }\n"
++"        return true;\n"
++"    }\n"
++"}\n"
++"\n"
++"function toError(e) {\n"
++"    const d = e.error ?? {};\n"
++"    const C = typeof globalThis[d.name] === \"function\" && globalThis[d.name].prototype instanceof Error ? globalThis[d.name] : Error;\n"
++"    const err = new C(d.message ?? e.message);\n"
++"    if (d.stack !== undefined) Object.defineProperty(err, \"stack\", { value: d.stack, writable: true, configurable: true });\n"
++"    return err;\n"
++"}\n"
++"\n"
++"let nextThreadId = 1;\n"
++"\n"
++"export class Worker extends EventEmitter {\n"
++"    #w;\n"
++"    #exitCode = undefined;\n"
++"    #exited;\n"
++"    #resolveExit;\n"
++"    threadId;\n"
++"    constructor(filename, options = {}) {\n"
++"        super();\n"
++"        let file = typeof filename === \"string\" ? filename : String(filename?.href ?? filename);\n"
++"        if (file.startsWith(\"file://\")) file = file.slice(7);\n"
++"        this.threadId = nextThreadId++;\n"
++"        this.#exited = new Promise((r) => { this.#resolveExit = r; });\n"
++"        this.#w = new globalThis.Worker(\"qjs:worker_threads-boot\");\n"
++"        this.#w.addEventListener(\"message\", (e) => {\n"
++"            const d = e.data;\n"
++"            if (d !== null && typeof d === \"object\" && d[LOAD_ERROR] === true) {\n"
++"                this.#exitCode = 1;\n"
++"                this.emit(\"error\", toError(d));\n"
++"                return;\n"
++"            }\n"
++"            this.emit(\"message\", d);\n"
++"        });\n"
++"        this.#w.addEventListener(\"error\", (e) => {\n"
++"            this.#exitCode = 1;\n"
++"            this.emit(\"error\", toError(e));\n"
++"        });\n"
++"        // keeps the program running until the worker ends, as in Node.js\n"
++"        this.#w.addEventListener(\"exit\", () => this.#onExit());\n"
++"        this.#w.postMessage({ file, workerData: options.workerData, threadId: this.threadId });\n"
++"        queueMicrotask(() => this.emit(\"online\"));\n"
++"    }\n"
++"    #onExit() {\n"
++"        const code = this.#exitCode ?? 0;\n"
++"        this.#exitCode = code;\n"
++"        this.#resolveExit(code);\n"
++"        this.emit(\"exit\", code);\n"
++"    }\n"
++"    postMessage(value, transferList) { this.#w.postMessage(value); }\n"
++"    terminate() {\n"
++"        if (this.#exitCode === undefined) {\n"
++"            this.#exitCode = 1;\n"
++"            this.#w.terminate();\n"
++"            this.#onExit();\n"
++"        }\n"
++"        return this.#exited;\n"
++"    }\n"
++"    ref() { return this; }\n"
++"    unref() { return this; }\n"
++"}\n"
++"\n"
++"class ParentPort extends EventEmitter {\n"
++"    constructor() {\n"
++"        super();\n"
++"        this._listening = () => {\n"
++"            globalThis.onmessage = this.listenerCount(\"message\") > 0 ? (e) => this.emit(\"message\", e.data) : null;\n"
++"        };\n"
++"    }\n"
++"    postMessage(value, transferList) { globalThis.postMessage(value); }\n"
++"    close() { globalThis.close(); }\n"
++"    ref() { return this; }\n"
++"    unref() { return this; }\n"
++"}\n"
++"\n"
++"export const isMainThread = typeof globalThis.postMessage !== \"function\";\n"
++"export const parentPort = isMainThread ? null : new ParentPort();\n"
++"export const workerData = boot.workerData;\n"
++"export const threadId = boot.threadId;\n"
++"export default { Worker, isMainThread, parentPort, workerData, threadId };\n"
++"\n";
++
++/* qjs:worker_threads-boot: what a node:worker_threads Worker runs first */
++static const char js_worker_threads_boot_source[] =
++"// qjs:worker_threads-boot: a Worker made by node:worker_threads. Takes the\n"
++"// file and workerData from the first message, then loads the file.\n"
++"onmessage = (e) => {\n"
++"    onmessage = null;\n"
++"    const { file, workerData, threadId } = e.data;\n"
++"    globalThis[Symbol.for(\"qjs:worker_threads.boot\")] = { workerData, threadId };\n"
++"    // an error while loading reaches the parent's \"error\" listeners\n"
++"    import(file).catch((err) => postMessage({ \"qjs:worker_threads.error\": true,\n"
++"        error: { name: err?.name, message: err?.message ?? String(err), stack: err?.stack } }));\n"
++"};\n"
++"\n";
++
+ /* The modules written in JS that come with qjs, or NULL. */
+ static JSModuleDef *js_builtin_js_module(JSContext *ctx, const char *module_name)
+ {
+@@ -1213,6 +1344,13 @@ static JSModuleDef *js_builtin_js_module(JSContext *ctx, const char *module_name
+     } else if (!strcmp(module_name, "qjs:tasks-runner")) {
+         src = js_tasks_runner_source;
+         len = sizeof(js_tasks_runner_source) - 1;
++    } else if (!strcmp(module_name, "node:worker_threads") ||
++               !strcmp(module_name, "worker_threads")) {
++        src = js_worker_threads_source;
++        len = sizeof(js_worker_threads_source) - 1;
++    } else if (!strcmp(module_name, "qjs:worker_threads-boot")) {
++        src = js_worker_threads_boot_source;
++        len = sizeof(js_worker_threads_boot_source) - 1;
+     } else {
+         return NULL;
+     }
+@@ -1230,7 +1368,8 @@ JSModuleDef *js_module_loader(JSContext *ctx, const char *module_name,
+                               void *opaque, JSValueConst attributes)
+ {
+ #ifdef USE_WORKER
+-    if (!strncmp(module_name, "qjs:", 4)) {
++    if (!strncmp(module_name, "qjs:", 4) || !strncmp(module_name, "node:", 5) ||
++        !strcmp(module_name, "worker_threads")) {
+         JSModuleDef *m = js_builtin_js_module(ctx, module_name);
+         if (m || JS_HasException(ctx))
+             return m;
+@@ -3041,6 +3180,8 @@ static void js_waker_close(JSWaker *w)
+ 
+ static void js_free_message(JSWorkerMessage *msg);
+ static void js_worker_ended(JSRuntime *rt, struct JSWorkerData *worker);
++static void js_worker_set_ended(struct JSWorkerData *worker, bool ended);
++static void js_worker_detach_port(struct JSWorkerData *worker, JSWorkerMessageHandler *port);
+ static void js_worker_report_error(JSContext *ctx);
+ static void js_std_dump_error1(JSContext *ctx, JSValueConst exception_val);
+ static int js_worker_post(JSContext *ctx, JSWorkerMessagePipe *ps,
+@@ -3054,7 +3195,8 @@ static bool js_listeners_empty(JSWorkerListeners *l)
+ static bool js_port_listening(JSWorkerMessageHandler *port)
+ {
+     return !js_listeners_empty(&port->listeners[0]) ||
+-           !js_listeners_empty(&port->listeners[1]);
++           !js_listeners_empty(&port->listeners[1]) ||
++           !js_listeners_empty(&port->listeners[2]);
+ }
+ 
+ /* Calls onX and the listeners of 'l' with 'ev'; an exception in one is
+@@ -3203,8 +3345,26 @@ static int handle_posted_message(JSRuntime *rt, JSContext *ctx,
+         if (JS_IsException(data_obj))
+             goto fail;
+         if (kind == JS_WORKER_MSG_EXIT) {
+-            /* frees 'port' */
+             JS_FreeValue(ctx, data_obj);
++            if (!js_listeners_empty(&port->listeners[2])) {
++                struct JSWorkerData *worker = port->worker;
++                target = JS_DupValue(ctx, port->target);
++                obj = JS_NewObject(ctx);
++                if (!JS_IsException(obj)) {
++                    JS_SetPropertyStr(ctx, obj, "type", JS_NewString(ctx, "exit"));
++                    JS_SetPropertyStr(ctx, obj, "target", JS_DupValue(ctx, target));
++                    /* a listener may free the port; no event comes after */
++                    js_worker_set_ended(worker, true);
++                    js_worker_dispatch(ctx, &port->listeners[2], target, obj);
++                    js_worker_set_ended(worker, false);
++                }
++                JS_FreeValue(ctx, obj);
++                JS_FreeValue(ctx, target);
++                /* frees the port */
++                js_worker_ended(rt, worker);
++                return 1;
++            }
++            /* frees 'port' */
+             js_worker_ended(rt, port->worker);
+             return 1;
+         }
+@@ -4587,17 +4747,23 @@ static void js_free_message_pipe(JSWorkerMessagePipe *ps)
+ static void js_free_port(JSRuntime *rt, JSWorkerMessageHandler *port)
+ {
+     if (port) {
+-        js_free_message_pipe(port->recv_pipe);
+-        for (int k = 0; k < 2; k++) {
+-            JSWorkerListeners *l = &port->listeners[k];
++        JSWorkerMessageHandler p = *port;
++
++        /* Detach and free the port before its values: freeing them may
++           finalize the Worker object (the target, or one a listener holds),
++           whose finalizer frees its port. */
++        js_worker_detach_port(port->worker, port);
++        list_del(&port->link);
++        js_free_rt(rt, port);
++        js_free_message_pipe(p.recv_pipe);
++        for (int k = 0; k < 3; k++) {
++            JSWorkerListeners *l = &p.listeners[k];
+             JS_FreeValueRT(rt, l->on);
+             for (int i = 0; i < l->len; i++)
+                 JS_FreeValueRT(rt, l->list[i]);
+             js_free_rt(rt, l->list);
+         }
+-        JS_FreeValueRT(rt, port->target);
+-        list_del(&port->link);
+-        js_free_rt(rt, port);
++        JS_FreeValueRT(rt, p.target);
+     }
+ }
+ 
+@@ -4965,6 +5131,7 @@ static JSWorkerMessageHandler *js_worker_port(JSContext *ctx, JSWorkerData *work
+         return NULL;
+     port->recv_pipe = js_dup_message_pipe(worker->recv_pipe);
+     port->listeners[0].on = JS_NULL;
++    port->listeners[2].on = JS_NULL;
+     port->listeners[1].on = JS_NULL;
+     port->target = JS_DupValue(ctx, target);
+     port->worker = worker;
+@@ -4984,10 +5151,8 @@ static JSWorkerMessageHandler *js_worker_port(JSContext *ctx, JSWorkerData *work
+ 
+ static void js_worker_port_check(JSRuntime *rt, JSWorkerData *worker)
+ {
+-    if (worker->msg_handler && !js_port_listening(worker->msg_handler)) {
+-        js_free_port(rt, worker->msg_handler);
+-        worker->msg_handler = NULL;
+-    }
++    if (worker->msg_handler && !js_port_listening(worker->msg_handler))
++        js_free_port(rt, worker->msg_handler); /* 'worker' may be freed now */
+ }
+ 
+ /* onmessage (magic 0) or onerror (magic 1) of the Worker 'this_val' */
+@@ -5065,7 +5230,9 @@ static JSValue js_worker_listener(JSContext *ctx, JSValueConst this_val,
+     type = JS_ToCString(ctx, argv[0]);
+     if (!type)
+         return JS_EXCEPTION;
+-    k = !strcmp(type, "message") ? 0 : !strcmp(type, "error") ? 1 : -1;
++    /* "exit" is not a Web event: node:worker_threads uses it */
++    k = !strcmp(type, "message") ? 0 : !strcmp(type, "error") ? 1 :
++        !strcmp(type, "exit") ? 2 : -1;
+     JS_FreeCString(ctx, type);
+     if (k < 0 || worker->ended)
+         return JS_UNDEFINED;
+@@ -5117,6 +5284,17 @@ static void js_worker_request_end(JSWorkerMessagePipe *ps, int how)
+     js_mutex_unlock(&ps->mutex);
+ }
+ 
++static void js_worker_set_ended(JSWorkerData *worker, bool ended)
++{
++    worker->ended = ended;
++}
++
++static void js_worker_detach_port(JSWorkerData *worker, JSWorkerMessageHandler *port)
++{
++    if (worker && worker->msg_handler == port)
++        worker->msg_handler = NULL;
++}
++
+ /* No more events come from this worker. Frees its port. */
+ static void js_worker_ended(JSRuntime *rt, JSWorkerData *worker)
+ {
+@@ -5124,10 +5302,6 @@ static void js_worker_ended(JSRuntime *rt, JSWorkerData *worker)
+     JSWorkerMessagePipe *ps = worker->send_pipe;
+ 
+     worker->ended = true;
+-    if (worker->msg_handler) {
+-        js_free_port(rt, worker->msg_handler);
+-        worker->msg_handler = NULL;
+-    }
+     /* no longer a child that must end with this thread */
+     if (ps->child_index >= 0 && ps->child_index < ts->n_children &&
+         ts->children[ps->child_index] == ps) {
+@@ -5137,6 +5311,8 @@ static void js_worker_ended(JSRuntime *rt, JSWorkerData *worker)
+         ps->child_index = -1;
+         js_free_message_pipe(ps);
+     }
++    /* last: freeing the port may free 'worker' */
++    js_free_port(rt, worker->msg_handler);
+ }
+ 
+ /* terminate() on a Worker; in a worker, on Worker.parent, it closes the
+@@ -5678,11 +5854,9 @@ void js_std_free_handlers(JSRuntime *rt)
+         ts->str_message = JS_UNDEFINED;
+     }
+     /* the ports still listening when the thread ends */
+-    list_for_each_safe(el, el1, &ts->port_list) {
+-        JSWorkerMessageHandler *port = list_entry(el, JSWorkerMessageHandler, link);
+-        port->worker->msg_handler = NULL;
+-        js_free_port(rt, port);
+-    }
++    /* freeing one may free others (through finalizers): take the first */
++    while (!list_empty(&ts->port_list))
++        js_free_port(rt, list_entry(ts->port_list.next, JSWorkerMessageHandler, link));
+     js_free_message_pipe(ts->recv_pipe);
+     js_free_message_pipe(ts->send_pipe);
+ #ifdef __wasi__

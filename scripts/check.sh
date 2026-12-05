@@ -122,9 +122,11 @@ fi
 # terminate() of a busy and an idle worker, and errors reaching onerror.
 # go() (qjs:tasks): results, tasks starting tasks, errors, functions that
 # cannot be sent, and 10,000 small tasks.
+# node:worker_threads: workerData, an error while loading, terminate() and a
+# nested worker.
 if [ -f "$QJS" ]; then
   for w in 1 4; do
-    for wl in test_worker atomics deep ts-workers ts-throws ts-enum lazy lazy-bindings lazy-message web web-terminate web-error-top web-error-handler tasks; do
+    for wl in test_worker atomics deep ts-workers ts-throws ts-enum lazy lazy-bindings lazy-message web web-terminate web-error-top web-error-handler tasks node; do
       runs=$((runs + 1))
       case $wl in
         test_worker) out=$(cd guests/quickjs/src/tests && run --workers $w --dir . ../../out/qjs.wasm test_worker.js && echo ok); want=ok ;;
@@ -143,10 +145,14 @@ if [ -f "$QJS" ]; then
         tasks) out=$(cd guests/quickjs/js/tasks && run --workers $w --dir . ../../out/qjs.wasm main.ts | grep -v '^time'); want=$(printf '%s\n' "results true" "nested 81845 81845" "error true no 3" "closure 2" \
             "refused TypeError: go(): pass a function exported from a module" "refused TypeError: go(): pass a function exported from a module" \
             "refused TypeError: go(): inMain is in the main script, which a worker would run again; export it from another module" "many 10000 true") ;;
+        node) out=$(cd guests/quickjs/js/node && run --workers $w --dir . ../../out/qjs.wasm main.ts); want=$(printf '%s\n' "main true 0" \
+            'message {"square":49,"isMainThread":false,"threadId":1} | exit 0' "error TypeError: broken 1 | exit 1" \
+            'message "spinning" | exit 1' "terminated 1" "message 1 | message 2 | message 3 | exit 0") ;;
       esac
-      # tasks: the whole output; the others: one line of it
-      if { [ "$wl" = tasks ] && [ "$out" != "$want" ]; } ||
-        { [ "$wl" != tasks ] && ! printf '%s\n' "$out" | grep -qxF "$want"; }; then
+      # tasks, node: the whole output; the others: one line of it
+      case $wl in tasks|node) whole=1 ;; *) whole=0 ;; esac
+      if { [ $whole = 1 ] && [ "$out" != "$want" ]; } ||
+        { [ $whole = 0 ] && ! printf '%s\n' "$out" | grep -qxF "$want"; }; then
         fails=$((fails + 1))
         echo "FAIL qjs $wl workers=$w:"; show "$out"
       fi

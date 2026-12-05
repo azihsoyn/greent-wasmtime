@@ -1,4 +1,4 @@
-# QuickJS with Web Workers, tasks and TypeScript
+# QuickJS with Web Workers, node:worker_threads, tasks and TypeScript
 
 [QuickJS](https://github.com/quickjs-ng/quickjs) (quickjs-ng v0.18.0) for
 `wasm32-wasip1-threads`, with the Web Worker API, `SharedArrayBuffer` and
@@ -39,6 +39,38 @@ The Web Worker API (`web-worker.patch`, in C on QuickJS's `os.Worker`):
   ends only when the wait does.
 - Not provided: `MessageChannel`, `importScripts`, `name` and other options,
   `onmessageerror`, `structuredClone`.
+
+## `node:worker_threads`
+
+`node-worker-threads.patch` adds `node:worker_threads` (also importable as
+`worker_threads`) on the Web Worker API, for code written for Node.js:
+
+```ts
+// main.ts
+import { Worker } from "node:worker_threads";
+const w = new Worker("./square.ts", { workerData: { n: 7 } });
+w.on("message", (m) => console.log(m));
+w.on("exit", (code) => console.log("exit", code));
+
+// square.ts
+import { parentPort, workerData } from "node:worker_threads";
+parentPort!.postMessage(workerData.n * workerData.n);
+```
+
+- `Worker` is an event emitter (`on`, `once`, `off`, `emit`, ...) with the
+  events `message` (the value itself), `error` (an `Error` of the class the
+  worker threw), `exit` (the exit code: 0, or 1 after an uncaught error or
+  `terminate()`) and `online`. `terminate()` returns a Promise of the exit
+  code. As in Node.js, the program keeps running until its workers end.
+- In a worker: `parentPort` (`on("message")`, `postMessage`, `close`),
+  `workerData` (copied), `isMainThread`, `threadId`.
+- The file is a path relative to the current directory or a `file://` URL,
+  loaded as a module (ES modules only; no `require`). An error while loading
+  it reaches the `error` listeners.
+- `"exit"` is also an event of the Web `Worker` here (not a Web standard):
+  `addEventListener("exit", ...)` runs when the worker has ended.
+- Not provided: `MessageChannel`/`MessagePort` objects, `SHARE_ENV`,
+  `resourceLimits`, `eval: true`, `stdout`/`stderr` streams, `process`.
 
 ## Tasks: `go()`
 
@@ -85,6 +117,7 @@ cd guests/quickjs/js
 ../../../target/release/greent --dir . ../out/qjs.wasm workers.ts 100        # 100 workers written in TypeScript
 cd web && ../../../../target/release/greent --dir . ../../out/qjs.wasm main.ts # the Web Worker API
 cd ../tasks && ../../../../target/release/greent --dir . ../../out/qjs.wasm main.ts  # go()
+cd ../node && ../../../../target/release/greent --dir . ../../out/qjs.wasm main.ts   # node:worker_threads
 ```
 
 `worker-wasi.patch` changes QuickJS where it assumed that WASI has no threads:
