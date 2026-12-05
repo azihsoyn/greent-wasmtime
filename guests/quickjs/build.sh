@@ -9,6 +9,12 @@
 # typescript.patch runs .ts, .mts and .cts files (scripts, modules and
 # Workers) through greent's strip_types import, which turns TypeScript's types
 # into whitespace (src/ts.rs). The wasm therefore needs greent.
+# small-arenas.patch lets QuickJS's small-block arenas start at
+# JS_ARENA_FIRST_SIZE bytes per size class (512 here, instead of 4 KiB) and
+# double up to 4 KiB, so a fresh Worker does not hold a mostly empty 4 KiB
+# arena for each of the 31 size classes. (256 saves a little more memory but
+# starts Workers about 30% slower: more calls to malloc, whose lock all
+# threads share.)
 # Bytecode is dispatched with a switch (DIRECT_DISPATCH 0), which is faster
 # than computed goto in wasm (docs/13).
 # usage: WASI_SDK=/path/to/wasi-sdk-34.0-arm64-macos guests/quickjs/build.sh
@@ -19,7 +25,7 @@ TAG=v0.18.0
 COMMIT=d7215b0ad3fc2c562e8317fd9bca058fd4863804
 if [ ! -d src ]; then
   git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$TAG" https://github.com/quickjs-ng/quickjs.git src
-  git -C src apply ../worker-wasi.patch ../typescript.patch
+  git -C src apply ../worker-wasi.patch ../typescript.patch ../small-arenas.patch
 fi
 [ "$(git -C src rev-parse HEAD)" = "$COMMIT" ] || { echo "src is not quickjs-ng $TAG ($COMMIT)" >&2; exit 1; }
 mkdir -p out
@@ -27,7 +33,7 @@ sed 's/^#define DIRECT_DISPATCH  1$/#define DIRECT_DISPATCH  0/' src/quickjs.c >
 grep -q '^#define DIRECT_DISPATCH  0$' out/quickjs-switch.c
 cd src
 "$WASI_SDK/bin/clang" --target=wasm32-wasip1-threads --sysroot="$WASI_SDK/share/wasi-sysroot" -pthread -O2 \
-  -D_GNU_SOURCE -D_WASI_EMULATED_PROCESS_CLOCKS -D_WASI_EMULATED_SIGNAL -DJS_THREAD_STACK_SIZE=262144 -I. \
+  -D_GNU_SOURCE -D_WASI_EMULATED_PROCESS_CLOCKS -D_WASI_EMULATED_SIGNAL -DJS_THREAD_STACK_SIZE=262144 -DJS_ARENA_FIRST_SIZE=512 -I. \
   dtoa.c libregexp.c libunicode.c quickjs-libc.c qjs.c gen/repl.c gen/standalone.c ../out/quickjs-switch.c \
   -lwasi-emulated-process-clocks -lwasi-emulated-signal -Wl,-z,stack-size=2097152 \
   -Wl,--import-memory,--export-memory,--max-memory=4294967296 -o ../out/qjs.wasm

@@ -1,0 +1,46 @@
+diff --git a/quickjs.c b/quickjs.c
+index 9b71e6f..ce9d626 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -268,6 +268,12 @@ typedef struct JSMallocState {
+ #define JS_ARENA_BLOCK_SIZE_COUNT  31
+ #define JS_ARENA_MAX_SMALL_SIZE    512
+ #define JS_ARENA_FREE_NIL          0xffff
++/* Size of the first arena of each size class; later ones double up to
++   JS_ARENA_SIZE. Smaller saves memory in runtimes that allocate little
++   (a fresh runtime touches most of the 31 size classes). */
++#ifndef JS_ARENA_FIRST_SIZE
++#define JS_ARENA_FIRST_SIZE        JS_ARENA_SIZE
++#endif
+ 
+ #if defined(__SANITIZE_ADDRESS__) || defined(FORCE_GC_AT_MALLOC)
+ /* Route every allocation through the backing malloc so each block is seen
+@@ -310,6 +316,7 @@ typedef struct JSArena {
+ typedef struct JSArenaState {
+     struct list_head arena_list[JS_ARENA_BLOCK_SIZE_COUNT];
+     struct list_head free_arena_list[JS_ARENA_BLOCK_SIZE_COUNT];
++    uint16_t next_arena_size[JS_ARENA_BLOCK_SIZE_COUNT];
+     _Alignas(JS_ARENA_ALIGN) uint8_t zero_size_block[sizeof(JSMallocBlockHeader)];
+ } JSArenaState;
+ 
+@@ -1738,6 +1745,7 @@ static void js_arena_init(JSRuntime *rt)
+     for (i = 0; i < JS_ARENA_BLOCK_SIZE_COUNT; i++) {
+         init_list_head(&s->arena_list[i]);
+         init_list_head(&s->free_arena_list[i]);
++        s->next_arena_size[i] = JS_ARENA_FIRST_SIZE;
+     }
+ }
+ 
+@@ -1754,7 +1762,11 @@ static no_inline JSArena *arena_new(JSRuntime *rt, int block_size_idx)
+     int n_blocks, block_size, i;
+ 
+     block_size = arena_block_sizes[block_size_idx];
+-    n_blocks = (JS_ARENA_SIZE - sizeof(JSArena)) / block_size;
++    n_blocks = ((int)rt->arena_state.next_arena_size[block_size_idx] - (int)sizeof(JSArena)) / block_size;
++    if (n_blocks < 1)
++        n_blocks = 1;
++    if (rt->arena_state.next_arena_size[block_size_idx] < JS_ARENA_SIZE)
++        rt->arena_state.next_arena_size[block_size_idx] *= 2;
+     ar = rt->mf.js_malloc(rt->malloc_state.opaque,
+                           sizeof(JSArena) + (size_t)n_blocks * block_size);
+     if (!ar)
