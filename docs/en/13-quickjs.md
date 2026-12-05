@@ -90,6 +90,39 @@ The same `.wasm` (wasm32-wasip1 without threads, switch dispatch) through wasm2c
 
 greent with LLVM runs about 4% fewer instructions than wasm2c. We take the remaining gap to native as hard to avoid while running wasm32.
 
+### 4. Breakdown on Neoverse N2 (added 2026-12-05)
+
+Measured on GitHub's arm64 runners (Neoverse N2) with `scripts/profile-ci.py qjs` (`typescript` four times).
+
+| | cycles | instructions |
+| --- | --- | --- |
+| native (computed goto) | 32.3 G | 83.7 G |
+| native (switch) | 31.0 G | 85.4 G |
+| greent (Cranelift) | 37.5 G | 107.6 G |
+| greent (LLVM) | 35.0 G | 97.3 G |
+
+LLVM takes 12.8% more cycles than native (switch). The share of each instruction in `JS_CallInternal` shows the gap is a sum of small things:
+
+- At every dispatch, the bytecode position (`pc`) is written to the stack and read back. Native clang keeps `pc` in a register.
+- `add` of the linear memory's base (about 3 G instructions).
+
+Tried without effect (measurement-only experiments, not merged):
+
+- `-split-spill-mode=size`: with `-mcpu` set, the spill at dispatch stays, and speed does not change.
+- Dropping NaN boxing (`-DJS_NAN_BOXING=0`): values become a 16-byte struct, and it is slower.
+
+| | NaN boxing (now) | no NaN boxing |
+| --- | --- | --- |
+| cycles | 35.0 G | 41.8 G (+19%) |
+| instructions | 97.3 G | 108.9 G (+12%) |
+| L1 data cache loads | 36.3 G | 48.5 G (+34%) |
+| L1 data cache misses | 267 M | 509 M |
+
+- Values double in size, so the JS stack and arrays take more loads and stores. It also uses more C stack: without `-Wl,-z,stack-size=8388608` and `--stack-size 6M` it stops with `Maximum call stack size exceeded`.
+- NaN boxing is faster on wasm32, so it stays.
+
+Nothing like zstd's prefetching (docs/14) was found: no single fix that closes much of the gap.
+
 ## LLVM's compile time
 
 Compiling qjs (1,575 functions) with LLVM takes about 17 s of CPU (about 1.6 s of wall time); Cranelift takes 0.7 s of CPU. Later runs use the cache.
