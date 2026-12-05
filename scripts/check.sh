@@ -116,9 +116,11 @@ fi
 # worker, which must end in a RangeError rather than overflow its stack.
 # TypeScript: workers written in TypeScript, an error's position in the .ts
 # source, and an enum (which needs code generated) rejected with its position.
+# Lazily created intrinsics: used before their global bindings are read, and
+# created by reading a message in a worker that has not used them.
 if [ -f "$QJS" ]; then
   for w in 1 4; do
-    for wl in test_worker atomics deep ts-workers ts-throws ts-enum; do
+    for wl in test_worker atomics deep ts-workers ts-throws ts-enum lazy lazy-bindings lazy-message; do
       runs=$((runs + 1))
       case $wl in
         test_worker) out=$(cd guests/quickjs/src/tests && run --workers $w --dir . ../../out/qjs.wasm test_worker.js && echo ok); want=ok ;;
@@ -127,6 +129,9 @@ if [ -f "$QJS" ]; then
         ts-workers) out=$(cd guests/quickjs/js && run --workers $w --dir . ../out/qjs.wasm workers.ts 16); want="sum 1496 (expected 1496)" ;;
         ts-throws) out=$(cd guests/quickjs/js && run --workers $w --dir . ../out/qjs.wasm throws.ts); want="    at f (throws.ts:3:71)" ;;
         ts-enum) out=$(cd guests/quickjs/js && run --workers $w --dir . ../out/qjs.wasm enum.ts); want=" --> enum.ts:1:1" ;;
+        lazy) out=$(cd guests/quickjs/js && run --workers $w --dir . ../out/qjs.wasm lazy.js); want="true b 2 {\"0\":[2],\"1\":[1,3]} true true 2 true 1,2 6 4 function 1970-01-01T00:00:00.000Z function [object Float64Array] true" ;;
+        lazy-bindings) out=$(cd guests/quickjs/js && run --workers $w --dir . ../out/qjs.wasm lazy.js); want="undefined 42 function [object Map]" ;;
+        lazy-message) out=$(cd guests/quickjs/js && run --workers $w --dir . ../out/qjs.wasm lazy-message.js); want="1970-01-01T00:00:00.000Z true 2.5 true 1" ;;
       esac
       if ! printf '%s\n' "$out" | grep -qxF "$want"; then
         fails=$((fails + 1))

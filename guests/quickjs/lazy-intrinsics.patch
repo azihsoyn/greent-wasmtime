@@ -1,0 +1,296 @@
+diff --git a/quickjs.c b/quickjs.c
+index ce9d626..60ff9c5 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -285,6 +285,21 @@ typedef struct JSMallocState {
+ #define JS_ARENA_LARGE_BLOCKS_ONLY 0
+ #endif
+ 
++/* JS_LAZY_INTRINSICS: these groups of intrinsics are created the first time
++   one of their global bindings is read or one of their classes is needed, so
++   that a context that never uses them does not hold them. */
++#ifndef JS_LAZY_INTRINSICS
++#define JS_LAZY_INTRINSICS 0
++#endif
++enum {
++    JS_LAZY_DATE,
++    JS_LAZY_REGEXP,
++    JS_LAZY_MAP_SET,
++    JS_LAZY_TYPED_ARRAYS,
++    JS_LAZY_WEAK_REF,
++};
++#define JS_DEF_LAZY_INTRINSIC 100 /* internal: magic is the JS_LAZY_x group */
++
+ /* 8-byte header preceding every user allocation. It carries the allocator
+    bookkeeping (block_idx/free_next + block_size_idx) and, the
+    GC/refcount fields (gc_obj_type/mark/ref_count) that would otherwise sit in
+@@ -592,6 +607,10 @@ struct JSContext {
+     JSValue array_ctor;
+     JSValue regexp_ctor;
+     JSValue promise_ctor;
++    /* JS_LAZY_INTRINSICS: groups of intrinsics not created yet (bit per
++       JS_LAZY_x), and the object their global bindings are created on */
++    uint8_t lazy_pending;
++    JSValue lazy_globals;
+     JSValue native_error_proto[JS_NATIVE_ERROR_COUNT];
+     JSValue error_ctor;
+     JSValue error_back_trace;
+@@ -2884,6 +2903,7 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
+     ctx->iterator_ctor_getset = JS_NULL;
+     ctx->regexp_ctor = JS_NULL;
+     ctx->promise_ctor = JS_NULL;
++    ctx->lazy_globals = JS_UNDEFINED;
+     ctx->error_ctor = JS_NULL;
+     ctx->error_back_trace = JS_UNDEFINED;
+     ctx->error_prepare_stack = JS_UNDEFINED;
+@@ -2903,6 +2923,50 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
+     return ctx;
+ }
+ 
++#if JS_LAZY_INTRINSICS
++#define JS_LAZY_DEF(name, group) { name, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE, JS_DEF_LAZY_INTRINSIC, group, { .i32 = 0 } }
++/* the global bindings of each group, in the order JS_AddIntrinsicX defines them */
++static const JSCFunctionListEntry js_lazy_date_globals[] = {
++    JS_LAZY_DEF("Date", JS_LAZY_DATE),
++};
++static const JSCFunctionListEntry js_lazy_regexp_globals[] = {
++    JS_LAZY_DEF("RegExp", JS_LAZY_REGEXP),
++};
++static const JSCFunctionListEntry js_lazy_map_set_globals[] = {
++    JS_LAZY_DEF("Map", JS_LAZY_MAP_SET),
++    JS_LAZY_DEF("Set", JS_LAZY_MAP_SET),
++    JS_LAZY_DEF("WeakMap", JS_LAZY_MAP_SET),
++    JS_LAZY_DEF("WeakSet", JS_LAZY_MAP_SET),
++};
++static const JSCFunctionListEntry js_lazy_typed_array_globals[] = {
++    JS_LAZY_DEF("ArrayBuffer", JS_LAZY_TYPED_ARRAYS),
++    JS_LAZY_DEF("SharedArrayBuffer", JS_LAZY_TYPED_ARRAYS),
++    JS_LAZY_DEF("Uint8ClampedArray", JS_LAZY_TYPED_ARRAYS),
++    JS_LAZY_DEF("Int8Array", JS_LAZY_TYPED_ARRAYS),
++    JS_LAZY_DEF("Uint8Array", JS_LAZY_TYPED_ARRAYS),
++    JS_LAZY_DEF("Int16Array", JS_LAZY_TYPED_ARRAYS),
++    JS_LAZY_DEF("Uint16Array", JS_LAZY_TYPED_ARRAYS),
++    JS_LAZY_DEF("Int32Array", JS_LAZY_TYPED_ARRAYS),
++    JS_LAZY_DEF("Uint32Array", JS_LAZY_TYPED_ARRAYS),
++    JS_LAZY_DEF("BigInt64Array", JS_LAZY_TYPED_ARRAYS),
++    JS_LAZY_DEF("BigUint64Array", JS_LAZY_TYPED_ARRAYS),
++    JS_LAZY_DEF("Float16Array", JS_LAZY_TYPED_ARRAYS),
++    JS_LAZY_DEF("Float32Array", JS_LAZY_TYPED_ARRAYS),
++    JS_LAZY_DEF("Float64Array", JS_LAZY_TYPED_ARRAYS),
++    JS_LAZY_DEF("DataView", JS_LAZY_TYPED_ARRAYS),
++#ifdef CONFIG_ATOMICS
++    JS_LAZY_DEF("Atomics", JS_LAZY_TYPED_ARRAYS),
++#endif
++};
++static const JSCFunctionListEntry js_lazy_weak_ref_globals[] = {
++    JS_LAZY_DEF("WeakRef", JS_LAZY_WEAK_REF),
++    JS_LAZY_DEF("FinalizationRegistry", JS_LAZY_WEAK_REF),
++};
++#define JS_ADD_LAZY(ctx, tab, group) \
++    (ctx->lazy_pending |= 1 << (group), \
++     JS_SetPropertyFunctionList(ctx, ctx->global_obj, tab, countof(tab)))
++#endif
++
+ JSContext *JS_NewContext(JSRuntime *rt)
+ {
+     JSContext *ctx;
+@@ -2910,6 +2974,26 @@ JSContext *JS_NewContext(JSRuntime *rt)
+     if (!ctx)
+         return NULL;
+ 
++#if JS_LAZY_INTRINSICS
++    /* same order of global bindings as below */
++    JS_AddIntrinsicRegExpCompiler(ctx);
++    if (JS_AddIntrinsicBaseObjects(ctx) ||
++        JS_ADD_LAZY(ctx, js_lazy_date_globals, JS_LAZY_DATE) ||
++        JS_AddIntrinsicEval(ctx) ||
++        JS_ADD_LAZY(ctx, js_lazy_regexp_globals, JS_LAZY_REGEXP) ||
++        JS_AddIntrinsicJSON(ctx) ||
++        JS_AddIntrinsicProxy(ctx) ||
++        JS_ADD_LAZY(ctx, js_lazy_map_set_globals, JS_LAZY_MAP_SET) ||
++        JS_ADD_LAZY(ctx, js_lazy_typed_array_globals, JS_LAZY_TYPED_ARRAYS) ||
++        JS_AddIntrinsicPromise(ctx) ||
++        JS_ADD_LAZY(ctx, js_lazy_weak_ref_globals, JS_LAZY_WEAK_REF) ||
++        JS_AddIntrinsicAToB(ctx) ||
++        JS_AddPerformance(ctx)) {
++        JS_FreeContext(ctx);
++        return NULL;
++    }
++    return ctx;
++#endif
+     if (JS_AddIntrinsicBaseObjects(ctx) ||
+         JS_AddIntrinsicDate(ctx) ||
+         JS_AddIntrinsicEval(ctx) ||
+@@ -2949,6 +3033,81 @@ static inline void set_value(JSContext *ctx, JSValue *pval, JSValue new_val)
+     JS_FreeValue(ctx, old_val);
+ }
+ 
++static int js_lazy_intrinsics_init(JSContext *ctx, int group)
++{
++    JSValue global_obj;
++    int ret;
++
++    if (!(ctx->lazy_pending & (1 << group)))
++        return 0;
++    if (JS_IsUndefined(ctx->lazy_globals)) {
++        ctx->lazy_globals = JS_NewObject(ctx);
++        if (JS_IsException(ctx->lazy_globals)) {
++            ctx->lazy_globals = JS_UNDEFINED;
++            return -1;
++        }
++    }
++    ctx->lazy_pending &= ~(1 << group);
++    /* the JS_AddIntrinsicX functions define their global bindings on
++       ctx->global_obj; the real bindings take the values from there */
++    global_obj = ctx->global_obj;
++    ctx->global_obj = ctx->lazy_globals;
++    switch (group) {
++    case JS_LAZY_DATE:         ret = JS_AddIntrinsicDate(ctx); break;
++    case JS_LAZY_REGEXP:       ret = JS_AddIntrinsicRegExp(ctx); break;
++    case JS_LAZY_MAP_SET:      ret = JS_AddIntrinsicMapSet(ctx); break;
++    case JS_LAZY_TYPED_ARRAYS: ret = JS_AddIntrinsicTypedArrays(ctx); break;
++    case JS_LAZY_WEAK_REF:     ret = JS_AddIntrinsicWeakRef(ctx); break;
++    default: abort();
++    }
++    ctx->global_obj = global_obj;
++    return ret;
++}
++
++/* Creates the intrinsics that class_id belongs to if they are pending. */
++static no_inline int js_lazy_intrinsics_init_class(JSContext *ctx, JSClassID class_id)
++{
++    int group;
++
++    switch (class_id) {
++    case JS_CLASS_DATE:
++        group = JS_LAZY_DATE;
++        break;
++    case JS_CLASS_REGEXP:
++    case JS_CLASS_REGEXP_STRING_ITERATOR:
++        group = JS_LAZY_REGEXP;
++        break;
++    case JS_CLASS_MAP:
++    case JS_CLASS_SET:
++    case JS_CLASS_WEAKMAP:
++    case JS_CLASS_WEAKSET:
++    case JS_CLASS_MAP_ITERATOR:
++    case JS_CLASS_SET_ITERATOR:
++        group = JS_LAZY_MAP_SET;
++        break;
++    case JS_CLASS_ARRAY_BUFFER:
++    case JS_CLASS_SHARED_ARRAY_BUFFER:
++    case JS_CLASS_UINT8C_ARRAY ... JS_CLASS_FLOAT64_ARRAY:
++    case JS_CLASS_DATAVIEW:
++        group = JS_LAZY_TYPED_ARRAYS;
++        break;
++    case JS_CLASS_WEAK_REF:
++    case JS_CLASS_FINALIZATION_REGISTRY:
++        group = JS_LAZY_WEAK_REF;
++        break;
++    default:
++        return 0;
++    }
++    return js_lazy_intrinsics_init(ctx, group);
++}
++
++static inline int js_ensure_class_proto(JSContext *ctx, JSClassID class_id)
++{
++    if (unlikely(ctx->lazy_pending) && JS_IsNull(ctx->class_proto[class_id]))
++        return js_lazy_intrinsics_init_class(ctx, class_id);
++    return 0;
++}
++
+ void JS_SetClassProto(JSContext *ctx, JSClassID class_id, JSValue obj)
+ {
+     assert(class_id < ctx->rt->class_count);
+@@ -2958,6 +3117,8 @@ void JS_SetClassProto(JSContext *ctx, JSClassID class_id, JSValue obj)
+ JSValue JS_GetClassProto(JSContext *ctx, JSClassID class_id)
+ {
+     assert(class_id < ctx->rt->class_count);
++    if (js_ensure_class_proto(ctx, class_id))
++        return JS_EXCEPTION;
+     return js_dup(ctx->class_proto[class_id]);
+ }
+ 
+@@ -3027,6 +3188,7 @@ static void JS_MarkContext(JSRuntime *rt, JSContext *ctx,
+     JS_MarkValue(rt, ctx->promise_ctor, mark_func);
+     JS_MarkValue(rt, ctx->array_ctor, mark_func);
+     JS_MarkValue(rt, ctx->regexp_ctor, mark_func);
++    JS_MarkValue(rt, ctx->lazy_globals, mark_func);
+     JS_MarkValue(rt, ctx->function_ctor, mark_func);
+     JS_MarkValue(rt, ctx->function_proto, mark_func);
+ 
+@@ -3110,6 +3272,7 @@ void JS_FreeContext(JSContext *ctx)
+     JS_FreeValue(ctx, ctx->promise_ctor);
+     JS_FreeValue(ctx, ctx->array_ctor);
+     JS_FreeValue(ctx, ctx->regexp_ctor);
++    JS_FreeValue(ctx, ctx->lazy_globals);
+     JS_FreeValue(ctx, ctx->function_ctor);
+     JS_FreeValue(ctx, ctx->function_proto);
+ 
+@@ -6335,6 +6498,8 @@ static int JS_SetObjectData(JSContext *ctx, JSValueConst obj, JSValue val)
+ 
+ JSValue JS_NewObjectClass(JSContext *ctx, JSClassID class_id)
+ {
++    if (js_ensure_class_proto(ctx, class_id))
++        return JS_EXCEPTION;
+     return JS_NewObjectProtoClass(ctx, ctx->class_proto[class_id], class_id);
+ }
+ 
+@@ -21071,6 +21236,8 @@ static JSValue js_create_from_ctor(JSContext *ctx, JSValueConst ctor,
+     JSContext *realm;
+ 
+     if (JS_IsUndefined(ctor)) {
++        if (js_ensure_class_proto(ctx, class_id))
++            return JS_EXCEPTION;
+         proto = js_dup(ctx->class_proto[class_id]);
+     } else {
+         proto = JS_GetProperty(ctx, ctor, JS_ATOM_prototype);
+@@ -21081,6 +21248,8 @@ static JSValue js_create_from_ctor(JSContext *ctx, JSValueConst ctor,
+             realm = JS_GetFunctionRealm(ctx, ctor);
+             if (!realm)
+                 return JS_EXCEPTION;
++            if (js_ensure_class_proto(realm, class_id))
++                return JS_EXCEPTION;
+             proto = js_dup(realm->class_proto[class_id]);
+         }
+     }
+@@ -40396,6 +40565,8 @@ static JSValue JS_ReadDate(BCReaderState *s)
+         JS_ThrowTypeError(ctx, "Number tag expected for date");
+         goto fail;
+     }
++    if (js_ensure_class_proto(ctx, JS_CLASS_DATE))
++        goto fail;
+     obj = JS_NewObjectProtoClass(ctx, ctx->class_proto[JS_CLASS_DATE],
+                                  JS_CLASS_DATE);
+     if (JS_IsException(obj))
+@@ -40757,6 +40928,10 @@ static JSValue JS_InstantiateFunctionListItem2(JSContext *ctx, JSObject *p,
+     case JS_DEF_PROP_STRING:
+         val = JS_NewAtomString(ctx, e->u.str);
+         break;
++    case JS_DEF_LAZY_INTRINSIC:
++        if (js_lazy_intrinsics_init(ctx, e->magic))
++            return JS_EXCEPTION;
++        return JS_GetProperty(ctx, ctx->lazy_globals, atom);
+     case JS_DEF_OBJECT:
+         /* XXX: could add a flag */
+         if (atom == JS_ATOM_Symbol_unscopables)
+@@ -40861,6 +41036,7 @@ static int JS_InstantiateFunctionListItem(JSContext *ctx, JSValueConst obj,
+         break;
+     case JS_DEF_PROP_STRING:
+     case JS_DEF_OBJECT:
++    case JS_DEF_LAZY_INTRINSIC:
+         JS_DefineAutoInitProperty(ctx, obj, atom, JS_AUTOINIT_ID_PROP,
+                                   (void *)e, prop_flags);
+         return 0;
+@@ -47662,6 +47838,10 @@ static JSValue js_string_match(JSContext *ctx, JSValueConst this_val,
+             goto fail;
+         args[args_len++] = str;
+     }
++    if (js_lazy_intrinsics_init(ctx, JS_LAZY_REGEXP)) {
++        JS_FreeValue(ctx, str);
++        return JS_EXCEPTION;
++    }
+     rx = JS_CallConstructor(ctx, ctx->regexp_ctor, args_len, args);
+     JS_FreeValue(ctx, str);
+     if (JS_IsException(rx)) {
