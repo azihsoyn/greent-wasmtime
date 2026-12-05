@@ -1,0 +1,369 @@
+cutils.h --- 1/4 --- Text (12 C++ parse errors, exceeded DFT_PARSE_ERROR_LIMIT)
+  61 #include <windows.h>                  61 #include <windows.h>
+  62 #include <process.h> // _beginthre    62 #include <process.h> // _beginthre
+  .. ad                                    .. ad
+  63 #endif                                63 #endif
+  64 #if !defined(_WIN32) && !defined(E    64 #if !defined(_WIN32) && !defined(E
+  .. MSCRIPTEN) && !defined(__wasi__) &    .. MSCRIPTEN) && (!defined(__wasi__) 
+  .. & !defined(__DJGPP)                   .. || defined(_REENTRANT)) && !define
+  ..                                       .. d(__DJGPP)
+  65 #include <errno.h>                    65 #include <errno.h>
+  66 #include <pthread.h>                  66 #include <pthread.h>
+  67 #endif                                67 #endif
+
+cutils.h --- 2/4 --- Text (12 C++ parse errors, exceeded DFT_PARSE_ERROR_LIMIT)
+ 638                                      638 
+ 639 /* Cross-platform threading APIs.    639 /* Cross-platform threading APIs. 
+ ... */                                   ... */
+ 640                                      640 
+ 641 #if defined(EMSCRIPTEN) || defined   641 #ifndef JS_THREAD_STACK_SIZE
+ ... (__wasi__) || defined(__DJGPP)       ... 
+ ...                                      642 #define JS_THREAD_STACK_SIZE (2 <<
+ ...                                      ...  20)
+ ...                                      643 #endif
+ 642                                      644 
+ ...                                      645 #if defined(EMSCRIPTEN) || (define
+ ...                                      ... d(__wasi__) && !defined(_REENTRANT
+ ...                                      ... )) || defined(__DJGPP)
+ ...                                      646 
+ 643 #define JS_HAVE_THREADS 0            647 #define JS_HAVE_THREADS 0
+ 644                                      648 
+ 645 #else                                649 #else
+
+cutils.h --- 3/4 --- Text (12 C++ parse errors, exceeded DFT_PARSE_ERROR_LIMIT)
+1976 1980     return -1;
+1977 1981 }
+1978 1982 
+.... 1983 #ifdef __wasi__
+.... 1984 struct js__thread_start {
+.... 1985     void (*start)(void *);
+.... 1986     void *arg;
+.... 1987 };
+.... 1988 
+.... 1989 static void *js__thread_trampoline(void *p)
+.... 1990 {
+.... 1991     struct js__thread_start t = *(struct js__thread_start *)p;
+.... 1992     free(p);
+.... 1993     t.start(t.arg);
+.... 1994     return NULL;
+.... 1995 }
+.... 1996 #endif
+.... 1997 
+1979 1998 static inline int js_thread_create(js_thread_t *thrd, void (*start)(void *), void *arg,
+1980 1999                      int flags)
+1981 2000 {
+.... 2001 #ifdef __wasi__
+.... 2002     /* wasm checks the type of an indirect call, so `start` cannot be called
+.... 2003        as a function that returns a pointer. */
+.... 2004     struct js__thread_start *t;
+.... 2005 #else
+1982 2006     union {
+1983 2007         void (*x)(void *);
+1984 2008         void *(*f)(void *);
+1985 2009     } u = {start};
+.... 2010 #endif
+1986 2011     pthread_attr_t attr;
+1987 2012     int ret;
+1988 2013 
+
+cutils.h --- 4/4 --- Text (12 C++ parse errors, exceeded DFT_PARSE_ERROR_LIMIT)
+1991     if (pthread_attr_init(&attr))   2016     if (pthread_attr_init(&attr))
+1992         return -1;                  2017         return -1;
+1993     ret = -1;                       2018     ret = -1;
+1994     if (pthread_attr_setstacksize(  2019     if (pthread_attr_setstacksize(
+.... &attr, 2<<20))                      .... &attr, JS_THREAD_STACK_SIZE))
+1995         goto fail;                  2020         goto fail;
+1996     if (flags & JS_THREAD_CREATE_D  2021     if (flags & JS_THREAD_CREATE_D
+.... ETACHED)                            .... ETACHED)
+1997         if (pthread_attr_setdetach  2022         if (pthread_attr_setdetach
+.... state(&attr, PTHREAD_CREATE_DETACH  .... state(&attr, PTHREAD_CREATE_DETACH
+.... ED))                                .... ED))
+1998             goto fail;              2023             goto fail;
+....                                     2024 #ifdef __wasi__
+....                                     2025     t = malloc(sizeof(*t));
+....                                     2026     if (!t)
+....                                     2027         goto fail;
+....                                     2028     t->start = start;
+....                                     2029     t->arg = arg;
+....                                     2030     if (pthread_create(thrd, &attr
+....                                     .... , js__thread_trampoline, t)) {
+....                                     2031         free(t);
+....                                     2032         goto fail;
+....                                     2033     }
+....                                     2034 #else
+1999     if (pthread_create(thrd, &attr  2035     if (pthread_create(thrd, &attr
+.... , u.f, arg))                        .... , u.f, arg))
+2000         goto fail;                  2036         goto fail;
+....                                     2037 #endif
+2001     ret = 0;                        2038     ret = 0;
+2002 fail:                               2039 fail:
+2003     pthread_attr_destroy(&attr);    2040     pthread_attr_destroy(&attr);
+
+quickjs-libc.c --- 1/10 --- Text (70 C parse errors, exceeded DFT_PARSE_ERROR_LIMIT)
+ 160  160     size_t sab_tab_len;
+ 161  161 } JSWorkerMessage;
+ 162  162 
+ ...  163 #ifdef __wasi__
+ ...  164 /* WASI preview 1 has no pipe(), so a thread waits on a condition variable of
+ ...  165    its own, and every pipe it reads from signals it. */
+ ...  166 typedef struct JSWakeup {
+ ...  167     int ref_count;
+ ...  168     js_mutex_t mutex;
+ ...  169     js_cond_t cond;
+ ...  170     bool pending;
+ ...  171 } JSWakeup;
+ ...  172 #endif
+ ...  173 
+ 163  174 typedef struct JSWaker {
+ 164  175 #ifdef _WIN32
+ 165  176     HANDLE handle;
+ ...  177 #elif defined(__wasi__)
+ ...  178     JSWakeup *wakeup; /* the reading thread's, once it has a handler; under the pipe's mutex */
+ 166  179 #else
+ 167  180     int read_fd;
+ 168  181     int write_fd;
+
+quickjs-libc.c --- 2/10 --- Text (70 C parse errors, exceeded DFT_PARSE_ERROR_LIMIT)
+ 196  209     /* not used in the main thread */
+ 197  210 #ifdef USE_WORKER
+ 198  211     JSWorkerMessagePipe *recv_pipe, *send_pipe;
+ ...  212 #ifdef __wasi__
+ ...  213     JSWakeup *wakeup;
+ ...  214 #endif
+ 199  215 #else
+ 200  216     void *recv_pipe;
+ 201  217 #endif // USE_WORKER
+
+quickjs-libc.c --- 3/10 --- Text (70 C parse errors, exceeded DFT_PARSE_ERROR_LIMIT)
+2643     w->handle = INVALID_HANDLE_VAL  2659     w->handle = INVALID_HANDLE_VAL
+.... UE;                                 .... UE;
+2644 }                                   2660 }
+2645                                     2661 
+2646 #else // !_WIN32                    2662 #elif defined(__wasi__)
+2647                                     2663 
+....                                     2664 static JSWakeup *js_new_wakeup(voi
+....                                     .... d)
+....                                     2665 {
+....                                     2666     JSWakeup *u = malloc(sizeof(*u
+....                                     .... ));
+....                                     2667     if (!u)
+....                                     2668         return NULL;
+....                                     2669     u->ref_count = 1;
+....                                     2670     js_mutex_init(&u->mutex);
+....                                     2671     js_cond_init(&u->cond);
+....                                     2672     u->pending = false;
+....                                     2673     return u;
+....                                     2674 }
+....                                     2675 
+....                                     2676 static JSWakeup *js_dup_wakeup(JSW
+....                                     .... akeup *u)
+....                                     2677 {
+....                                     2678     __atomic_add_fetch(&u->ref_cou
+....                                     .... nt, 1, __ATOMIC_SEQ_CST);
+....                                     2679     return u;
+....                                     2680 }
+....                                     2681 
+....                                     2682 static void js_free_wakeup(JSWakeu
+....                                     .... p *u)
+....                                     2683 {
+....                                     2684     if (u && __atomic_sub_fetch(&u
+....                                     .... ->ref_count, 1, __ATOMIC_SEQ_CST) 
+....                                     .... == 0) {
+....                                     2685         js_cond_destroy(&u->cond);
+....                                     2686         js_mutex_destroy(&u->mutex
+....                                     .... );
+....                                     2687         free(u);
+....                                     2688     }
+....                                     2689 }
+....                                     2690 
+....                                     2691 /* Waits until a pipe signals or t
+....                                     .... imeout_ms (< 0: no limit) passes. 
+....                                     .... */
+....                                     2692 static void js_wakeup_wait(JSWakeu
+....                                     .... p *u, int timeout_ms)
+....                                     2693 {
+....                                     2694     js_mutex_lock(&u->mutex);
+....                                     2695     if (!u->pending) {
+....                                     2696         if (timeout_ms < 0)
+....                                     2697             js_cond_wait(&u->cond,
+....                                     ....  &u->mutex);
+....                                     2698         else
+....                                     2699             js_cond_timedwait(&u->
+....                                     .... cond, &u->mutex, (uint64_t)timeout
+....                                     .... _ms * 1000000);
+....                                     2700     }
+....                                     2701     u->pending = false;
+....                                     2702     js_mutex_unlock(&u->mutex);
+....                                     2703 }
+....                                     2704 
+2648 static int js_waker_init(JSWaker *  2705 static int js_waker_init(JSWaker *
+.... w)                                  .... w)
+2649 {                                   2706 {
+....                                     2707     w->wakeup = NULL;
+....                                     2708     return 0;
+....                                     2709 }
+....                                     2710 
+....                                     2711 /* Called with the pipe's mutex he
+....                                     .... ld. */
+....                                     2712 static void js_waker_signal(JSWake
+....                                     .... r *w)
+....                                     2713 {
+....                                     2714     JSWakeup *u = w->wakeup;
+....                                     2715     if (u) {
+....                                     2716         js_mutex_lock(&u->mutex);
+....                                     2717         u->pending = true;
+....                                     2718         js_cond_signal(&u->cond);
+....                                     2719         js_mutex_unlock(&u->mutex)
+....                                     .... ;
+....                                     2720     }
+....                                     2721 }
+....                                     2722 
+....                                     2723 static void js_waker_clear(JSWaker
+....                                     ....  *w)
+....                                     2724 {
+....                                     2725 }
+....                                     2726 
+....                                     2727 static void js_waker_close(JSWaker
+....                                     ....  *w)
+....                                     2728 {
+....                                     2729     js_free_wakeup(w->wakeup);
+....                                     2730     w->wakeup = NULL;
+....                                     2731 }
+....                                     2732 
+....                                     2733 #else // !_WIN32 && !__wasi__
+....                                     2734 
+....                                     2735 static int js_waker_init(JSWaker *
+....                                     .... w)
+....                                     2736 {
+2650     int fds[2];                     2737     int fds[2];
+2651                                     2738 
+2652     if (pipe(fds) < 0)              2739     if (pipe(fds) < 0)
+
+quickjs-libc.c --- 4/10 --- Text (70 C parse errors, exceeded DFT_PARSE_ERROR_LIMIT)
+2891 2978                 return -1; /* no more events */
+2892 2979     }
+2893 2980 
+.... 2981 #if defined(USE_WORKER) && defined(__wasi__)
+.... 2982     if (flags & JS_OS_POLL_WORKERS) {
+.... 2983         bool listening = false;
+.... 2984         list_for_each(el, &ts->port_list) {
+.... 2985             JSWorkerMessageHandler *port = list_entry(el, JSWorkerMessageHandler, link);
+.... 2986             if (!JS_IsNull(port->on_message_func)) {
+.... 2987                 listening = true;
+.... 2988                 if (handle_posted_message(rt, ctx, port))
+.... 2989                     return 0;
+.... 2990             }
+.... 2991         }
+.... 2992         if (listening) {
+.... 2993             if (list_empty(&ts->os_rw_handlers)) {
+.... 2994                 js_wakeup_wait(ts->wakeup, min_delay);
+.... 2995                 return 0;
+.... 2996             }
+.... 2997             /* No descriptor to wait on for messages: look again soon. */
+.... 2998             if (min_delay < 0 || min_delay > 10)
+.... 2999                 min_delay = 10;
+.... 3000         }
+.... 3001         flags &= ~JS_OS_POLL_WORKERS;
+.... 3002     }
+.... 3003 #endif
+.... 3004 
+2894 3005     nfds = 0;
+2895 3006     list_for_each(el, &ts->os_rw_handlers) {
+2896 3007         rh = list_entry(el, JSOSRWHandler, link);
+
+quickjs-libc.c --- 5/10 --- Text (70 C parse errors, exceeded DFT_PARSE_ERROR_LIMIT)
+2935             *pfd++ = (struct pollf  3046             *pfd++ = (struct pollf
+.... d){rh->fd, r|w, 0};                 .... d){rh->fd, r|w, 0};
+2936     }                               3047     }
+2937                                     3048 
+2938 #ifdef USE_WORKER                   3049 #if defined(USE_WORKER) && !define
+....                                     .... d(__wasi__)
+2939     if (flags & JS_OS_POLL_WORKERS  3050     if (flags & JS_OS_POLL_WORKERS
+.... ) {                                 .... ) {
+2940         list_for_each(el, &ts->por  3051         list_for_each(el, &ts->por
+.... t_list) {                           .... t_list) {
+2941             JSWorkerMessageHandler  3052             JSWorkerMessageHandler
+....  *port = list_entry(el, JSWorkerMe  ....  *port = list_entry(el, JSWorkerMe
+.... ssageHandler, link);                .... ssageHandler, link);
+
+quickjs-libc.c --- 6/10 --- Text (70 C parse errors, exceeded DFT_PARSE_ERROR_LIMIT)
+2974                 /* must stop becau  3085                 /* must stop becau
+.... se the list may have been modified  .... se the list may have been modified
+....  */                                 ....  */
+2975             }                       3086             }
+2976         }                           3087         }
+2977 #ifdef USE_WORKER                   3088 #if defined(USE_WORKER) && !define
+....                                     .... d(__wasi__)
+2978         else if (flags & JS_OS_POL  3089         else if (flags & JS_OS_POL
+.... L_WORKERS) {                        .... L_WORKERS) {
+2979             list_for_each(el, &ts-  3090             list_for_each(el, &ts-
+.... >port_list) {                       .... >port_list) {
+2980                 JSWorkerMessageHan  3091                 JSWorkerMessageHan
+.... dler *port = list_entry(el, JSWork  .... dler *port = list_entry(el, JSWork
+.... erMessageHandler, link);            .... erMessageHandler, link);
+
+quickjs-libc.c --- 7/10 --- Text (70 C parse errors, exceeded DFT_PARSE_ERROR_LIMIT)
+4100 4211         exit(1);
+4101 4212     }
+4102 4213     js_std_init_handlers(rt);
+.... 4214     /* Half of the thread's stack, as the default limit is for 2 MiB. */
+.... 4215     JS_SetMaxStackSize(rt, JS_THREAD_STACK_SIZE / 2);
+4103 4216 
+4104 4217     JS_SetModuleLoaderFunc2(rt, NULL, js_module_loader, js_module_check_attributes, NULL);
+4105 4218 
+
+quickjs-libc.c --- 8/10 --- Text (70 C parse errors, exceeded DFT_PARSE_ERROR_LIMIT)
+4345 4458                 return JS_EXCEPTION;
+4346 4459             port->recv_pipe = js_dup_message_pipe(worker->recv_pipe);
+4347 4460             port->on_message_func = JS_NULL;
+.... 4461 #ifdef __wasi__
+.... 4462             js_mutex_lock(&port->recv_pipe->mutex);
+.... 4463             if (!port->recv_pipe->waker.wakeup)
+.... 4464                 port->recv_pipe->waker.wakeup = js_dup_wakeup(ts->wakeup);
+.... 4465             js_mutex_unlock(&port->recv_pipe->mutex);
+.... 4466 #endif
+4348 4467             list_add_tail(&port->link, &ts->port_list);
+4349 4468             worker->msg_handler = port;
+4350 4469         }
+
+quickjs-libc.c --- 9/10 --- Text (70 C parse errors, exceeded DFT_PARSE_ERROR_LIMIT)
+4698 4817     init_list_head(&ts->rejected_promise_list);
+4699 4818 
+4700 4819     ts->next_timer_id = 1;
+.... 4820 #if defined(USE_WORKER) && defined(__wasi__)
+.... 4821     ts->wakeup = js_new_wakeup();
+.... 4822     if (!ts->wakeup) {
+.... 4823         fprintf(stderr, "Could not allocate memory for the worker");
+.... 4824         exit(1);
+.... 4825     }
+.... 4826 #endif
+4701 4827 
+4702 4828     js_set_thread_state(rt, ts);
+4703 4829     JS_AddRuntimeFinalizer(rt, js_std_finalize, ts);
+
+quickjs-libc.c --- 10/10 --- Text (70 C parse errors, exceeded DFT_PARSE_ERROR_LIMIT)
+4752 4878     /* XXX: free port_list ? */
+4753 4879     js_free_message_pipe(ts->recv_pipe);
+4754 4880     js_free_message_pipe(ts->send_pipe);
+.... 4881 #ifdef __wasi__
+.... 4882     js_free_wakeup(ts->wakeup);
+.... 4883 #endif
+4755 4884 #endif
+4756 4885 }
+4757 4886 
+
+quickjs.c --- Text (2.1 MiB exceeded DFT_BYTE_LIMIT)
+72 // atomic_store etc. are completely   72 // atomic_store etc. are completely 
+.. busted in recent versions of tcc;     .. busted in recent versions of tcc;
+73 // somehow the compiler forgets to l  73 // somehow the compiler forgets to l
+.. oad |ptr| into %rdi when calling      .. oad |ptr| into %rdi when calling
+74 // the __atomic_*() helpers in its l  74 // the __atomic_*() helpers in its l
+.. ib/stdatomic.c and lib/atomic.S       .. ib/stdatomic.c and lib/atomic.S
+75 #if !defined(__TINYC__) && !defined(  75 #if !defined(__TINYC__) && !defined(
+.. EMSCRIPTEN) && !defined(__wasi__) &&  .. EMSCRIPTEN) && (!defined(__wasi__) |
+..  !__STDC_NO_ATOMICS__ && !defined(__  .. | defined(_REENTRANT)) && !__STDC_NO
+.. DJGPP)                                .. _ATOMICS__ && !defined(__DJGPP)
+76 #include "quickjs-c-atomics.h"        76 #include "quickjs-c-atomics.h"
+77 #define CONFIG_ATOMICS                77 #define CONFIG_ATOMICS
+78 #endif                                78 #endif
+

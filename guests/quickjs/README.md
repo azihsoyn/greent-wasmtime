@@ -1,0 +1,33 @@
+# QuickJS with os.Worker
+
+[QuickJS](https://github.com/quickjs-ng/quickjs) (quickjs-ng v0.18.0) for
+`wasm32-wasip1-threads`, with `os.Worker`, `SharedArrayBuffer` and `Atomics`.
+Each Worker is a pthread with its own JS runtime, so on greent a green thread.
+
+```sh
+WASI_SDK=/path/to/wasi-sdk-34.0-arm64-macos guests/quickjs/build.sh
+cd guests/quickjs/js
+../../../target/release/greent --dir . ../out/qjs.wasm spawn.js 1000 10000   # start 1,000 workers, then 10,000 round trips with one
+../../../target/release/greent --dir . ../out/qjs.wasm atomics.js 100 10000  # 100 workers add to a shared counter
+```
+
+`worker-wasi.patch` changes QuickJS where it assumed that WASI has no threads:
+
+- Threads, Workers and Atomics are turned on when `_REENTRANT` is defined
+  (`-pthread`).
+- WASI preview 1 has no `pipe()`, which Workers use to wake a thread when a
+  message arrives. On WASI each thread has a condition variable, and every
+  pipe it reads from signals it.
+- wasm checks the type of an indirect call, so the thread's start function
+  goes through a trampoline instead of being cast to `void *(*)(void *)`.
+- A Worker's C stack size is `JS_THREAD_STACK_SIZE` (QuickJS's 2 MiB by
+  default; `build.sh` uses 256 KiB), and its JS stack limit is half of that.
+
+On an Apple M5 Pro (with a busy machine, so rough), `spawn.js`:
+
+| | greent | native qjs (OS threads) |
+| --- | --- | --- |
+| start 1,000 workers | 81 ms | 847 ms |
+| start 5,000 workers | 0.52 s | 113 s |
+| round trip of a message | 0.9 µs | 8-28 µs |
+| memory per worker (max RSS) | about 150-200 KB | about 250 KB |

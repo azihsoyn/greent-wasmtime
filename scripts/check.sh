@@ -12,9 +12,13 @@ FS_P1=guests/wasi-fs/target/wasm32-wasip1/release/wasi_fs.wasm
 RAYON=guests/rayon/target/wasm32-wasip1-threads/release/rayon_guest.wasm
 # Built by guests/zstd/build.sh (needs wasi-sdk); skipped with a notice when absent.
 ZSTD=guests/zstd/out/zstd.wasm
+# Built by guests/quickjs/build.sh, the same way.
+QJS=guests/quickjs/out/qjs.wasm
 # Preopened as /work for the WASI file system checks; the guest leaves it empty.
 WORK=$(mktemp -d)
 BIN=${GREENT_BIN:-./target/release/greent}
+# Absolute, for the checks that run in a guest's directory.
+BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
 run() { perl -e 'alarm 60; exec @ARGV' "$BIN" "$@" 2>&1; }
 # The guest's panic message (often far above the backtrace), then the last lines.
 show() { printf '%s\n' "$1" | grep -m 3 -E 'panicked|check failed'; printf '%s\n' "$1" | tail -5; }
@@ -106,6 +110,27 @@ if [ -f "$ZSTD" ]; then
   rm "$WORK/in"
 else
   echo "skip zstd: $ZSTD not built (guests/zstd/build.sh)"
+fi
+# QuickJS's os.Worker: QuickJS's own worker test, a shared counter that 16
+# workers add to while another blocks in Atomics.wait, and deep recursion in a
+# worker, which must end in a RangeError rather than overflow its stack.
+if [ -f "$QJS" ]; then
+  for w in 1 4; do
+    for wl in test_worker atomics deep; do
+      runs=$((runs + 1))
+      case $wl in
+        test_worker) out=$(cd guests/quickjs/src/tests && run --workers $w --dir . ../../out/qjs.wasm test_worker.js && echo ok); want=ok ;;
+        atomics) out=$(cd guests/quickjs/js && run --workers $w --dir . ../out/qjs.wasm atomics.js 16 1000); want="counter 16000 (expected 16000)" ;;
+        deep) out=$(cd guests/quickjs/js && run --workers $w --dir . ../out/qjs.wasm deep.js); want="RangeError: Maximum call stack size exceeded" ;;
+      esac
+      if ! printf '%s\n' "$out" | grep -qxF "$want"; then
+        fails=$((fails + 1))
+        echo "FAIL qjs $wl workers=$w:"; show "$out"
+      fi
+    done
+  done
+else
+  echo "skip qjs: $QJS not built (guests/quickjs/build.sh)"
 fi
 # A shared instance keeps tables per thread for modules that write them.
 runs=$((runs + 1))
