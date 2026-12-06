@@ -28,6 +28,9 @@
 # functions), and reuses an async function's resume functions between awaits.
 # select.patch adds select() and trySelect() to qjs:channel, and
 # deadlock.patch reports a program whose threads all wait on each other.
+# fast-paths.patch passes numbers, booleans, null and undefined in messages
+# without serializing them, and lets await skip the constructor lookup of a
+# plain promise.
 # Without NDEBUG, QuickJS defines ENABLE_DUMPS, which checks a debug flag
 # (JS_DUMP_BYTECODE_STEP) before every bytecode instruction; the build turns
 # that off (asserts stay): Octane's typescript runs 9.5% fewer instructions
@@ -42,7 +45,7 @@ TAG=v0.18.0
 COMMIT=d7215b0ad3fc2c562e8317fd9bca058fd4863804
 if [ ! -d src ]; then
   git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$TAG" https://github.com/quickjs-ng/quickjs.git src
-  git -C src apply ../worker-wasi.patch ../typescript.patch ../small-arenas.patch ../lazy-intrinsics.patch ../web-worker.patch ../tasks.patch ../node-worker-threads.patch ../channel.patch ../promises.patch ../select.patch ../deadlock.patch
+  git -C src apply ../worker-wasi.patch ../typescript.patch ../small-arenas.patch ../lazy-intrinsics.patch ../web-worker.patch ../tasks.patch ../node-worker-threads.patch ../channel.patch ../promises.patch ../select.patch ../deadlock.patch ../fast-paths.patch
 fi
 [ "$(git -C src rev-parse HEAD)" = "$COMMIT" ] || { echo "src is not quickjs-ng $TAG ($COMMIT)" >&2; exit 1; }
 mkdir -p out

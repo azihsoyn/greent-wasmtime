@@ -10,7 +10,7 @@ TypeScript を複数のコアで並列に動かす。題材は QuickJS（quickjs
 - Worker より軽い単位のタスク（`go()`）と、タスク同士のチャネル
 - スレッド 1 本あたりの速さ
 
-コードは `guests/quickjs`（`build.sh` と 11 個のパッチ）と `src/ts.rs`。
+コードは `guests/quickjs`（`build.sh` と 12 個のパッチ）と `src/ts.rs`。
 
 ## Worker を wasm で動かす（`worker-wasi.patch`）
 
@@ -289,6 +289,22 @@ const r = await select([jobs, quit, [results, value]]);
 | チャネル: スレッド間の往復 | 1.57 µs | 1.39 µs |
 
 test262（82,220 件、ネイティブで実行）のエラーは、前後とも同じ 40 件だった。
+
+### コピーの要らない値（`fast-paths.patch`）
+
+ここまでの変更の後にプロファイルを取り直すと（arm64）、往復は 14,300 サイクルから約 9,100 サイクルになっていた。残りのうち 6〜10% は値の直列化で（`JS_WriteObject` がバッファを広げる処理）、数値 1 つでも通っていた。
+
+- 数値、真偽値、`null`、`undefined` は、送る側のランタイムのメモリを持たない。そこでメッセージにそのまま入れ、受け取る側は `JS_ReadObject` を通さずに使う。`postMessage`、チャネル、`go` の引数と結果のどれにも効く。
+- Promise の `await` は、毎回その `constructor` を探していた。自分のプロパティを持たず、プロトタイプが `Promise.prototype` で、その `constructor` が `Promise` のままの Promise なら、探すのを省く。
+- 自分のチャネル操作で自分のスレッドを起こさないようにする変更も試したが、差が測れなかったので入れていない。
+
+| | 前 | 後 |
+| --- | --- | --- |
+| チャネル: 1 本のスレッドで `send` + `recv` | 0.46 µs | 0.31 µs |
+| チャネル: スレッド間の往復 | 1.36 µs | 1.08 µs |
+| チャネル: タスクからメインスレッドへ値を流す（容量 1,024） | 0.52 µs | 0.40 µs |
+| Worker の `postMessage` の往復 | 1.0 µs | 0.7 µs |
+| 決まった Promise を `await` | 76 ns | 72 ns |
 
 ## スレッド 1 本あたりの速さ
 

@@ -10,7 +10,7 @@ Run TypeScript on several cores at once. The guest is QuickJS (quickjs-ng v0.18.
 - tasks (`go()`), a unit lighter than a Worker, and channels between them
 - the speed of one thread
 
-The code is in `guests/quickjs` (`build.sh` and eleven patches) and `src/ts.rs`.
+The code is in `guests/quickjs` (`build.sh` and twelve patches) and `src/ts.rs`.
 
 ## Workers in wasm (`worker-wasi.patch`)
 
@@ -289,6 +289,22 @@ A subclass of `Promise`, or a `Symbol.species` that is not `Promise`, still goes
 | channels: round trip between threads | 1.57 µs | 1.39 µs |
 
 test262 (82,220 tests, run natively) gives the same 40 errors before and after.
+
+### Values that need no copying (`fast-paths.patch`)
+
+A profile after these changes (arm64) put the round trip at about 9,100 cycles, down from 14,300. Of what was left, serializing each value took 6-10% (`JS_WriteObject` growing its buffer), even for a number.
+
+- A number, boolean, `null` or `undefined` holds no memory of the runtime that sends it, so a message now keeps it as it is, and the receiver uses it without `JS_ReadObject`. This serves `postMessage`, channels and the arguments and results of `go` alike.
+- `await` of a promise looked up its `constructor` every time. For a promise with no own properties whose prototype is `Promise.prototype`, with `constructor` still `Promise`, the lookup is skipped.
+- Not waking the current thread from its own channel operations was also tried; it made no measurable difference and was left out.
+
+| | before | after |
+| --- | --- | --- |
+| channels: `send` + `recv` on one thread | 0.46 µs | 0.31 µs |
+| channels: round trip between threads | 1.36 µs | 1.08 µs |
+| channels: values from a task to the main thread (capacity 1,024) | 0.52 µs | 0.40 µs |
+| Worker `postMessage` round trip | 1.0 µs | 0.7 µs |
+| `await` a settled promise | 76 ns | 72 ns |
 
 ## The speed of one thread
 
