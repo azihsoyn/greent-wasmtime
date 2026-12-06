@@ -24,6 +24,8 @@ pub const NOTIFY: &str = "notify";
 /// call to it as a prefetch, Cranelift as nothing (`Module::is_greent_prefetch`).
 pub const PREFETCH: &str = "prefetch";
 pub const STACK_POINTER_EXPORT: &str = "__greent_stack_pointer";
+/// Prefix of the exports of other mutable globals (`Rewritten::reset_globals`).
+pub const RESET_GLOBAL_PREFIX: &str = "__greent_global_";
 
 /// Maximum for a converted memory that declares none: shared memories need one.
 const MAX_PAGES_32: u64 = 1 << 16;
@@ -58,6 +60,8 @@ struct Rewriter {
     types: u32,
     /// The module's own memory, to be imported as shared `env.memory` instead.
     convert_memory: Option<wasm_encoder::MemoryType>,
+    /// Mutable globals to export as `RESET_GLOBAL_PREFIX` + index.
+    reset_globals: Vec<u32>,
     /// Index of `__stack_pointer`, to export as `STACK_POINTER_EXPORT`.
     stack_pointer: Option<u32>,
 }
@@ -122,6 +126,9 @@ impl Reencode for Rewriter {
         if let Some(g) = self.stack_pointer {
             exports.export(STACK_POINTER_EXPORT, wasm_encoder::ExportKind::Global, g);
         }
+        for &g in &self.reset_globals {
+            exports.export(&format!("{RESET_GLOBAL_PREFIX}{g}"), wasm_encoder::ExportKind::Global, g);
+        }
         Ok(())
     }
 
@@ -168,6 +175,10 @@ pub struct Rewritten {
     /// `wasi_thread_start` sets again. Tables written by the code, or other
     /// mutable globals, would carry over.
     pub reusable_instances: bool,
+    /// Exports (`RESET_GLOBAL_PREFIX` + index) of the mutable globals other
+    /// than `__stack_pointer` / `__tls_base`, which a reused instance puts
+    /// back to their values in a new instance (Ayu keeps per-task state in them).
+    pub reset_globals: Vec<String>,
     /// Whether the module defines or imports exception tags.
     pub uses_exceptions: bool,
 }
@@ -285,19 +296,24 @@ pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<Rewritten> {
         (imported_globals == 0 && g.mutable && g.content_type == wasmparser::ValType::I32).then_some(0)
     });
 
+    // The globals `wasi_thread_start` sets again: wasm-ld's stack pointer and
+    // TLS base (without a name section, trust that the usual two are those).
+    let set_by_start = |g: &u32| {
+        if global_names.is_empty() {
+            mutable_globals.len() <= 2
+        } else {
+            matches!(global_names.get(g).map(String::as_str), Some("__stack_pointer" | "__tls_base"))
+        }
+    };
+    // Only globals the module defines: an imported one is shared, not reset.
+    let reset_globals: Vec<u32> =
+        mutable_globals.iter().copied().filter(|g| !set_by_start(g) && *g >= imported_globals).collect();
+    let resets_all = mutable_globals.iter().all(|g| set_by_start(g) || *g >= imported_globals);
     let mut module = wasm_encoder::Module::new();
-    Rewriter { imported_funcs, types, convert_memory, stack_pointer }
+    Rewriter { imported_funcs, types, convert_memory, reset_globals: reset_globals.clone(), stack_pointer }
         .parse_core_module(&mut module, Parser::new(0), wasm)
         .map_err(|e| wasmtime::Error::msg(format!("rewrite failed: {e:?}")))?;
-    // Without a name section, trust the usual two (wasm-ld's stack pointer and
-    // TLS base).
-    let only_reset_globals = if global_names.is_empty() {
-        mutable_globals.len() <= 2
-    } else {
-        mutable_globals.iter().all(|g| {
-            matches!(global_names.get(g).map(String::as_str), Some("__stack_pointer" | "__tls_base"))
-        })
-    };
-    let reusable_instances = !writes_tables && only_reset_globals;
-    Ok(Rewritten { wasm: module.finish(), replaced, reusable_instances, uses_exceptions })
+    let reusable_instances = !writes_tables && resets_all;
+    let reset_globals = reset_globals.iter().map(|g| format!("{RESET_GLOBAL_PREFIX}{g}")).collect();
+    Ok(Rewritten { wasm: module.finish(), replaced, reusable_instances, reset_globals, uses_exceptions })
 }

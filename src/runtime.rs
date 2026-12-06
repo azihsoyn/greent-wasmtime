@@ -20,7 +20,7 @@ use greent_wasi::{BoxFuture, GuestMemory, WasiCtx, WasiCtxBuilder, WasiView};
 use crate::executor::Executor;
 use crate::parker::{Parker, WaiterHandle};
 use crate::guest_stack;
-use crate::rewrite::{IMPORT_MODULE, NOTIFY, PREFETCH, STACK_POINTER_EXPORT, WAIT32, WAIT64};
+use crate::rewrite::{IMPORT_MODULE, NOTIFY, PREFETCH, RESET_GLOBAL_PREFIX, STACK_POINTER_EXPORT, WAIT32, WAIT64};
 use crate::sched::yield_global;
 
 const WASI: &str = "wasi_snapshot_preview1";
@@ -91,6 +91,9 @@ struct ThreadInstance {
     start: wasmtime::TypedFunc<(i32, i32), ()>,
     /// Where the instance's guest `__stack_pointer` is stored.
     stack_pointer: Option<GlobalPtr>,
+    /// An instance of its own: its per-thread globals and their values in a
+    /// new instance, put back before the instance runs another thread.
+    initial_globals: Vec<(wasmtime::Global, Val)>,
     /// With `shared_instance`, keeps the main store, whose instance `start`
     /// belongs to, alive. Declared after `store`, so it is dropped after it.
     _main: Option<Arc<MainStore>>,
@@ -704,7 +707,12 @@ async fn call_entry(
 
 /// Puts a reused thread store's globals and tables back to a new thread's.
 fn reset_thread_state(shared: &'static Shared, thread: &mut ThreadInstance) -> wasmtime::Result<()> {
-    let Some(start) = shared.shared_start.get() else { return Ok(()) };
+    let Some(start) = shared.shared_start.get() else {
+        for (global, value) in &thread.initial_globals {
+            global.set(&mut thread.store, value.clone())?;
+        }
+        return Ok(());
+    };
     let module = shared.pre.get().expect("InstancePre is set before any guest runs").module();
     thread.store.reset_shared_module(module, Some(&start.template))?;
     thread.stack_pointer = module
@@ -728,7 +736,7 @@ async fn new_thread_instance(shared: &'static Shared) -> wasmtime::Result<Thread
         let stack_pointer = module
             .thread_global_slot(STACK_POINTER_EXPORT)
             .map(|slot| GlobalPtr(store.thread_global_ptr(slot).as_ptr().cast_const().cast()));
-        return Ok(ThreadInstance { store, start, stack_pointer, _main: Some(main) });
+        return Ok(ThreadInstance { store, start, stack_pointer, initial_globals: Vec::new(), _main: Some(main) });
     }
     let instance = pre.instantiate_async(&mut store).await?;
     let start = instance.get_typed_func::<(i32, i32), ()>(&mut store, "wasi_thread_start")?;
@@ -736,7 +744,13 @@ async fn new_thread_instance(shared: &'static Shared) -> wasmtime::Result<Thread
         .get_global(&mut store, STACK_POINTER_EXPORT)
         .filter(|g| matches!(g.ty(&store).content(), wasmtime::ValType::I32))
         .map(|g| GlobalPtr(g.as_ptr(&store).cast()));
-    Ok(ThreadInstance { store, start, stack_pointer, _main: None })
+    let globals: Vec<wasmtime::Global> = instance
+        .exports(&mut store)
+        .filter(|e| e.name().starts_with(RESET_GLOBAL_PREFIX))
+        .filter_map(|e| e.into_global())
+        .collect();
+    let initial_globals = globals.into_iter().map(|g| { let v = g.get(&mut store); (g, v) }).collect();
+    Ok(ThreadInstance { store, start, stack_pointer, initial_globals, _main: None })
 }
 
 /// The new thread's guest stack, trying the `struct pthread` offset that

@@ -215,7 +215,7 @@ if [ $? -ne 0 ] || printf '%s\n' "$out" | grep -q "not sharing the instance"; th
 fi
 for shared in false true; do
   for w in 1 8; do
-    for m in thread-globals thread-tables; do
+    for m in thread-globals thread-tables reset-globals; do
       runs=$((runs + 1))
       out=$(GREENT_SHARED_INSTANCE=$shared run --workers $w guests/wat/$m.wat)
       if [ $? -ne 0 ]; then
