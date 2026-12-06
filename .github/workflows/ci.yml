@@ -48,7 +48,10 @@ jobs:
           key: ${{ matrix.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'guests/*/Cargo.lock', 'patches/**') }}
 
       - name: Vendor patched wasmtime
-        run: scripts/vendor-wasmtime.sh
+        run: git submodule update --init --depth 1 vendor/wasmtime-src
+
+      - name: Submodule matches patches/
+        run: scripts/check-vendor.sh
 
       - name: Build greent
         run: cargo build --release --locked
@@ -139,8 +142,7 @@ jobs:
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown --target wasm32-wasip1 --target wasm32-wasip1-threads
           rustup default "$RUST_TOOLCHAIN"
 
-      # Outside vendor/: restoring a cache there would make the vendor script
-      # think Wasmtime is already fetched.
+      # Outside vendor/, which is the submodule's checkout.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -149,7 +151,7 @@ jobs:
           key: wast-${{ matrix.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('patches/**', 'scripts/vendor-wasmtime.sh') }}
 
       - name: Vendor patched wasmtime
-        run: scripts/vendor-wasmtime.sh
+        run: git submodule update --init --depth 1 vendor/wasmtime-src
 
       - name: wast suite with the pinned store context
         run: CARGO_TARGET_DIR="$PWD/target-wast" scripts/wasmtime-wast.sh
@@ -193,7 +195,7 @@ jobs:
           key: llvm-${{ matrix.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'guests/*/Cargo.lock', 'patches/**', 'scripts/vendor-wasmtime.sh') }}
 
       - name: Vendor patched wasmtime
-        run: scripts/vendor-wasmtime.sh
+        run: git submodule update --init --depth 1 vendor/wasmtime-src
 
       - name: Build greent with LLVM
         run: cargo build --release --locked --features llvm

@@ -1,6 +1,7 @@
 /target
 /target-stable
-/vendor
+/vendor/*
+!/vendor/wasmtime-src
 /target-linux
 /target-x86
 __pycache__/
