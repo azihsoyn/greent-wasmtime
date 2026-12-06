@@ -9,6 +9,10 @@
 # typescript.patch runs .ts, .mts and .cts files (scripts, modules and
 # Workers) through greent's strip_types import, which turns TypeScript's types
 # into whitespace (src/ts.rs). The wasm therefore needs greent.
+# arena-lazy.patch (JS_ARENA_LAZY=16384) has a runtime take its first 16,384
+# small blocks from malloc and only then use arenas: an idle worker holds no
+# half-empty arenas (about 117 KB -> 93 KB per worker), a busy one still gets
+# them.
 # small-arenas.patch lets QuickJS's small-block arenas start at
 # JS_ARENA_FIRST_SIZE bytes per size class (512 here, instead of 4 KiB) and
 # double up to 4 KiB, so a fresh Worker does not hold a mostly empty 4 KiB
@@ -55,7 +59,7 @@ TAG=v0.18.0
 COMMIT=d7215b0ad3fc2c562e8317fd9bca058fd4863804
 if [ ! -d src ]; then
   git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$TAG" https://github.com/quickjs-ng/quickjs.git src
-  git -C src apply ../worker-wasi.patch ../typescript.patch ../small-arenas.patch ../lazy-intrinsics.patch ../web-worker.patch ../tasks.patch ../node-worker-threads.patch ../channel.patch ../promises.patch ../select.patch ../deadlock.patch ../fast-paths.patch ../channels-2.patch ../web-apis.patch ../rt-malloc.patch ../api-more.patch
+  git -C src apply ../worker-wasi.patch ../typescript.patch ../small-arenas.patch ../lazy-intrinsics.patch ../web-worker.patch ../tasks.patch ../node-worker-threads.patch ../channel.patch ../promises.patch ../select.patch ../deadlock.patch ../fast-paths.patch ../channels-2.patch ../web-apis.patch ../rt-malloc.patch ../api-more.patch ../arena-lazy.patch
 fi
 [ "$(git -C src rev-parse HEAD)" = "$COMMIT" ] || { echo "src is not quickjs-ng $TAG ($COMMIT)" >&2; exit 1; }
 # wasi-libc's dlmalloc, for an mspace per worker runtime (rt-malloc.c)
@@ -72,7 +76,7 @@ grep -q '^#define DIRECT_DISPATCH  0$' out/quickjs-switch.c
 grep -q '^/\* ENABLE_DUMPS: off (build.sh) \*/$' out/quickjs-switch.c
 cd src
 "$WASI_SDK/bin/clang" --target=wasm32-wasip1-threads --sysroot="$WASI_SDK/share/wasi-sysroot" -pthread -O2 \
-  -D_GNU_SOURCE -D_WASI_EMULATED_PROCESS_CLOCKS -D_WASI_EMULATED_SIGNAL -DJS_THREAD_STACK_SIZE=262144 -DJS_ARENA_FIRST_SIZE=512 -DJS_LAZY_INTRINSICS=1 -DQJS_RT_MALLOC -I. -I../dlmalloc/dlmalloc/src \
+  -D_GNU_SOURCE -D_WASI_EMULATED_PROCESS_CLOCKS -D_WASI_EMULATED_SIGNAL -DJS_THREAD_STACK_SIZE=262144 -DJS_ARENA_FIRST_SIZE=512 -DJS_ARENA_LAZY=16384 -DJS_LAZY_INTRINSICS=1 -DQJS_RT_MALLOC -I. -I../dlmalloc/dlmalloc/src \
   ../rt-malloc.c dtoa.c libregexp.c libunicode.c quickjs-libc.c qjs.c gen/repl.c gen/standalone.c ../out/quickjs-switch.c \
   -lwasi-emulated-process-clocks -lwasi-emulated-signal -Wl,-z,stack-size=2097152 \
   -Wl,--import-memory,--export-memory,--max-memory=4294967296 -o ../out/qjs.wasm

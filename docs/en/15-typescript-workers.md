@@ -10,7 +10,7 @@ Run TypeScript on several cores at once. The guest is QuickJS (quickjs-ng v0.18.
 - tasks (`go()`), a unit lighter than a Worker, and channels between them
 - the speed of one thread
 
-The code is in `guests/quickjs` (`build.sh` and sixteen patches) and `src/ts.rs`.
+The code is in `guests/quickjs` (`build.sh` and seventeen patches) and `src/ts.rs`.
 
 ## Workers in wasm (`worker-wasi.patch`)
 
@@ -106,6 +106,21 @@ wasi-libc's malloc has one lock for all threads. Starting 1,000 workers took 92 
 
 Of the 117 KB, the JS runtime's own allocations are about 56 KB (`JS_ComputeMemoryUsage`: atoms 20 KB, shapes 11 KB, properties 6 KB, objects 5 KB); the rest is outside it (the thread's libc data and stack pages, the message pipes, the allocator). Registering `qjs:std` / `qjs:os` / `qjs:bjson` only when imported was tried and saved nothing measurable while workers wait, so it was left out.
 
+
+### Arenas only once a runtime allocates a lot (`arena-lazy.patch`)
+
+Of an idle worker's 117 KB, its mspace was 98 KB, but the JS runtime counted 61 KB of allocations and dlmalloc's free chunks were only 5 KB: the rest was QuickJS's small-block arenas, half-empty after start-up (`JS_ComputeMemoryUsage` and `mspace_inspect_all` in a build made to look).
+
+- With no arenas, an idle worker takes 92.6 KB, but an allocation-heavy task is 25-35% slower (220 ms → 275-294 ms).
+- `JS_ARENA_LAZY=16384`: a runtime takes its first 16,384 small blocks from malloc (its mspace, for a worker) and uses arenas after that. Freeing tells the two apart by the block header, as it already did for large blocks.
+
+| | before | after |
+| --- | --- | --- |
+| idle Web Worker that imports nothing | 116-117 KB | 92-93 KB |
+| allocation-heavy task, alone / 6 at once | 220-236 / 257-274 ms | 222 / 256-257 ms (+0.9% instructions) |
+| 100,000 waiting tasks, peak RSS | 117.4 MB | 117.7 MB |
+
+The thread's C stack size made no difference (256 KB and 64 KB alike): greent already gives the dead part of a waiting thread's stack back (245 MB for 1,000 workers).
 
 ### Atoms are not shared
 
