@@ -10,7 +10,7 @@ Run TypeScript on several cores at once. The guest is QuickJS (quickjs-ng v0.18.
 - tasks (`go()`), a unit lighter than a Worker, and channels between them
 - the speed of one thread
 
-The code is in `guests/quickjs` (`build.sh` and eight patches) and `src/ts.rs`.
+The code is in `guests/quickjs` (`build.sh` and nine patches) and `src/ts.rs`.
 
 ## Workers in wasm (`worker-wasi.patch`)
 
@@ -245,6 +245,29 @@ Threads and locks were not the cost. Each send and receive created a Promise wit
 - A round trip is still 1.6 times a `postMessage` round trip (1.0 µs): it has four operations, each with a Promise and an `await`, where `postMessage` has two messages and two event handlers.
 
 Not provided: `select`, and detecting a deadlock (Go reports one; here the program waits).
+
+### Faster `await` (`promises.patch`)
+
+The same cost was in QuickJS's own promises. Each promise QuickJS made came with two resolving functions, and each `await` made two more functions to resume the async function. Where nothing else can see those functions, they are no longer made:
+
+- `Promise.resolve(v)` and `await v` of a value that is not a promise: the new promise is settled directly.
+- An async function's own promise is settled directly when it returns or throws.
+- `then` on a promise whose species is `Promise`: the reaction settles the derived promise directly.
+- The two functions that resume an async function are made at its first `await` and reused until it returns.
+
+A subclass of `Promise`, or a `Symbol.species` that is not `Promise`, still goes through resolving functions. Apple M5 Pro, one greent worker:
+
+| | before | after |
+| --- | --- | --- |
+| `await` a settled promise | 122 ns | 76 ns |
+| `await 1` | 434 ns | 112 ns |
+| `await Promise.resolve(i)` | 476 ns | 141 ns |
+| `await f(i)` (an async function) | 485 ns | 185 ns |
+| `p.then((v) => v)` | 640 ns | 362 ns |
+| channels: `send` + `recv` on one thread | 0.54 µs | 0.45 µs |
+| channels: round trip between threads | 1.57 µs | 1.39 µs |
+
+test262 (82,220 tests, run natively) gives the same 40 errors before and after.
 
 ## The speed of one thread
 

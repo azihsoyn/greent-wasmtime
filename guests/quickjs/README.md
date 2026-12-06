@@ -169,7 +169,15 @@ for await (const v of ch) console.log(v);
   111 ns, of a generator 77 ns instead of 124 ns (`for-of` does not create
   these objects and is unchanged).
 
-It also fixes `js_std_await`, which
+`promises.patch` makes QuickJS's own promises cheaper: `await` of a
+non-promise, `Promise.resolve`, `then` (species `Promise`) and async functions
+settle their promises without making resolving functions, and an async
+function reuses its two resume functions between awaits. `await 1` takes
+112 ns instead of 434 ns, calling and awaiting an async function 185 ns
+instead of 485 ns, and `then` 362 ns instead of 640 ns. test262 gives the same
+results.
+
+`channel.patch` also fixes `js_std_await`, which
 waited for events after each job even when more jobs were pending, so a
 top-level `await` could wait forever.
 
@@ -177,10 +185,10 @@ On an Apple M5 Pro (`js/chan/bench.ts`, 2 greent workers):
 
 | | time |
 | --- | --- |
-| round trip between the main thread and a task (two unbuffered channels) | 1.57 µs (a Worker's `postMessage` round trip: 1.0 µs) |
-| `send` and `recv` on one thread | 0.54 µs |
+| round trip between the main thread and a task (two unbuffered channels) | 1.39 µs (a Worker's `postMessage` round trip: 1.0 µs) |
+| `send` and `recv` on one thread | 0.45 µs |
 | `trySend` and `tryRecv` on one thread | 0.23 µs |
-| values from a task to the main thread (capacity 1,024) | 0.51 µs each, 0.35 µs with `trySend` / `tryRecv` first |
+| values from a task to the main thread (capacity 1,024) | 0.48 µs each, 0.34 µs with `trySend` / `tryRecv` first |
 
 ```sh
 WASI_SDK=/path/to/wasi-sdk-34.0-arm64-macos guests/quickjs/build.sh

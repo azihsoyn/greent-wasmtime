@@ -10,7 +10,7 @@ TypeScript を複数のコアで並列に動かす。題材は QuickJS（quickjs
 - Worker より軽い単位のタスク（`go()`）と、タスク同士のチャネル
 - スレッド 1 本あたりの速さ
 
-コードは `guests/quickjs`（`build.sh` と 8 つのパッチ）と `src/ts.rs`。
+コードは `guests/quickjs`（`build.sh` と 9 つのパッチ）と `src/ts.rs`。
 
 ## Worker を wasm で動かす（`worker-wasi.patch`）
 
@@ -245,6 +245,29 @@ for await (const v of ch) console.log(v);
 - 往復は今も `postMessage` の往復（1.0 µs）の 1.6 倍ある。往復には操作が 4 つあり、それぞれに Promise と `await` がある。`postMessage` はメッセージ 2 つとイベントのハンドラ 2 回で済む。
 
 次のものは無い: `select`、デッドロックの検出（Go は報告するが、ここではプログラムが待ち続ける）。
+
+### `await` を速くする（`promises.patch`）
+
+同じコストは QuickJS 自身の Promise にもあった。QuickJS が作る Promise には resolve 用の関数が 2 個付き、`await` のたびに async 関数を再開する関数をさらに 2 個作っていた。その関数をほかから見られない場所では、作らないようにした。
+
+- `Promise.resolve(v)` と、Promise でない値の `await v`: 新しい Promise を直接決める。
+- async 関数自身の Promise は、return や throw のときに直接決める。
+- species が `Promise` の Promise の `then`: reaction が派生した Promise を直接決める。
+- async 関数を再開する関数 2 個は、最初の `await` で作り、関数が終わるまで使い回す。
+
+`Promise` のサブクラスや、`Promise` でない `Symbol.species` は、今までどおり resolve 用の関数を通す。Apple M5 Pro、greent のワーカー 1 本:
+
+| | 前 | 後 |
+| --- | --- | --- |
+| 決まった Promise を `await` | 122 ns | 76 ns |
+| `await 1` | 434 ns | 112 ns |
+| `await Promise.resolve(i)` | 476 ns | 141 ns |
+| `await f(i)`（async 関数） | 485 ns | 185 ns |
+| `p.then((v) => v)` | 640 ns | 362 ns |
+| チャネル: 1 本のスレッドで `send` + `recv` | 0.54 µs | 0.45 µs |
+| チャネル: スレッド間の往復 | 1.57 µs | 1.39 µs |
+
+test262（82,220 件、ネイティブで実行）のエラーは、前後とも同じ 40 件だった。
 
 ## スレッド 1 本あたりの速さ
 
