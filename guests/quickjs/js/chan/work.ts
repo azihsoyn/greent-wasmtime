@@ -45,3 +45,21 @@ export async function merge(a: Channel<number>, b: Channel<number>): Promise<str
     }
     return sums.join(" ");
 }
+
+// Sends n values with select (one case per send), then returns.
+export async function selectSend(ch: Channel<number>, from: number, n: number): Promise<number> {
+    for (let i = from; i < from + n; i++) await select([[ch, i]]);
+    return n;
+}
+
+// Receives n values with select and returns their sum.
+export async function selectRecv(ch: Channel<number>, n: number): Promise<number> {
+    let total = 0;
+    for (let i = 0; i < n; i++) total += (await select([ch])).value as number;
+    return total;
+}
+
+// Receives one value with recv().
+export async function recvOne(ch: Channel<string>): Promise<string> {
+    return (await ch.recv()).value!;
+}

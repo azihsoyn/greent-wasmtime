@@ -158,6 +158,8 @@ if [ -f "$QJS" ]; then
             'closed try {"done":true}' "trySend after close: TypeError" "select merge 124750 624750" "trySelect none undefined" \
             "both chosen true" 'send case {"index":0,"done":false} hi' 'select waits {"index":0,"value":"late","done":false}' \
             "select send after close: TypeError" 'select closed {"index":0,"done":true}' "no cases: RangeError" "not a channel: TypeError" \
+            "select-select same thread 0 a" "select send, then recv in a task z 0" "trySend to a waiting select true t" \
+            'tryRecv from a waiting select {"value":"u","done":false} 0' "select-select between tasks 600 389700" \
             "web worker 5050 true") ;;
       esac
       # tasks, node, chan: the whole output; the others: one line of it

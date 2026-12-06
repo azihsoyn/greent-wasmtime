@@ -1,5 +1,5 @@
 import { go, Channel, select, trySelect } from "qjs:tasks";
-import { produce, sum, pong, nested, merge } from "./work.ts";
+import { produce, sum, pong, nested, merge, selectSend, selectRecv, recvOne } from "./work.ts";
 
 // One producer, unbuffered, consumed here.
 {
@@ -99,6 +99,24 @@ import { produce, sum, pong, nested, merge } from "./work.ts";
     console.log("select closed", JSON.stringify(trySelect([un])));
     try { trySelect([]); } catch (e) { console.log("no cases:", (e as Error).name); }
     try { trySelect([1]); } catch (e) { console.log("not a channel:", (e as Error).name); }
+}
+
+// select meets select on an unbuffered channel.
+{
+    const un = new Channel<string>();
+    const [s1, s2] = await Promise.all([select([[un, "a"]]), select([un])]);
+    console.log("select-select same thread", s1.index, s2.value);
+    const late = select([[un, "z"]]);
+    console.log("select send, then recv in a task", await go(recvOne, un), (await late).index);
+    const r = select([un]);
+    console.log("trySend to a waiting select", un.trySend("t"), (await r).value);
+    const w = select([[un, "u"]]);
+    console.log("tryRecv from a waiting select", JSON.stringify(un.tryRecv()), (await w).index);
+    const ch = new Channel<number>();
+    const sums = await Promise.all([
+        go(selectSend, ch, 0, 300), go(selectSend, ch, 1000, 300),
+        go(selectRecv, ch, 200), go(selectRecv, ch, 200), go(selectRecv, ch, 200)]);
+    console.log("select-select between tasks", sums[0] + sums[1], sums[2] + sums[3] + sums[4]);
 }
 
 // A channel sent to a Web Worker.

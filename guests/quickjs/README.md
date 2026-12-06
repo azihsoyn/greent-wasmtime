@@ -159,10 +159,11 @@ for await (const v of ch) console.log(v);
   sent on itself and never received keeps itself alive.
 - A pending `send` or `recv` keeps its thread's event loop running. If all of
   them wait on each other, the program hangs (Go reports a deadlock).
-- A send case of a `select` can go when the buffer has room or a `recv()`
-  waits; a waiting `select` does not count as a receiver, so a send case on an
-  unbuffered channel and a receive case of another `select` on it do not meet
-  while both wait (Go matches them).
+- A send case of a `select` can go when the buffer has room, a `recv()`
+  waits, or another `select` waits with a receive case on the channel (and the
+  other way round), as in Go. The thread that finds the waiting `select`
+  completes it: it marks it done with an atomic compare-and-swap, so that only
+  one thread can, and hands the value over directly.
 - WASI only (it wakes threads with the condition variable of
   `worker-wasi.patch`). Not provided: the capacity or length of a channel.
 
