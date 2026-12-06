@@ -239,6 +239,7 @@ Threads and locks were not the cost. Each send and receive created a Promise wit
 | D. `trySend` / `tryRecv` (no Promise) | 0.23 µs | - |
 
 - A: QuickJS settles a promise through its resolving functions, two function objects made with every promise. A channel settles its own promises, so it makes them without those functions and settles them directly, doing what a resolving function would (including following a thenable).
+- B also serves QuickJS's own iterators: calling `next()` on an array iterator takes 64 ns instead of 111 ns, on a generator 77 ns instead of 124 ns. `for-of` does not create these objects and is unchanged. QuickJS's tests give the same results.
 - C made no measurable difference, but leaves fewer failure paths.
 - Values sent from a task to the main thread (capacity 1,024) take 0.51 µs each, and 0.35 µs when both ends try `trySend` / `tryRecv` first.
 - A round trip is still 1.6 times a `postMessage` round trip (1.0 µs): it has four operations, each with a Promise and an `await`, where `postMessage` has two messages and two event handlers.

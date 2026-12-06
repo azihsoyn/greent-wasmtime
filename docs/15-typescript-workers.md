@@ -239,6 +239,7 @@ for await (const v of ch) console.log(v);
 | D. `trySend` / `tryRecv`（Promise を作らない） | 0.23 µs | - |
 
 - A: QuickJS は Promise を resolve 用の関数（Promise ごとに 2 個作る関数オブジェクト）で決める。チャネルは自分の Promise を自分で決めるので、その関数を作らずに、関数がするのと同じこと（thenable をたどることも含む）を直接する。
+- B は QuickJS 自身のイテレータでも使う。配列のイテレータの `next()` は 111 ns から 64 ns、ジェネレータの `next()` は 124 ns から 77 ns になった。`for-of` はこのオブジェクトを作らないので変わらない。QuickJS 付属のテストの結果は同じだった。
 - C の差は測れなかったが、確保に失敗したときの経路が減った。
 - タスクからメインスレッドへ値を流すと（容量 1,024）、1 個あたり 0.51 µs、両側で先に `trySend` / `tryRecv` を試すと 0.35 µs。
 - 往復は今も `postMessage` の往復（1.0 µs）の 1.6 倍ある。往復には操作が 4 つあり、それぞれに Promise と `await` がある。`postMessage` はメッセージ 2 つとイベントのハンドラ 2 回で済む。
