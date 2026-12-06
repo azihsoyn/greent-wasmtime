@@ -1,5 +1,5 @@
 diff --git a/quickjs-libc.c b/quickjs-libc.c
-index 44c611d..55eda86 100644
+index 44c611d..17e87a8 100644
 --- a/quickjs-libc.c
 +++ b/quickjs-libc.c
 @@ -238,6 +238,8 @@ typedef struct JSThreadState {
@@ -137,7 +137,7 @@ index 44c611d..55eda86 100644
   fail:
      if (msg) {
          free(msg->data);
-@@ -5060,9 +5079,425 @@ static int js_worker_post(JSContext *ctx, JSWorkerMessagePipe *ps,
+@@ -5060,9 +5079,418 @@ static int js_worker_post(JSContext *ctx, JSWorkerMessagePipe *ps,
      js_free(ctx, data);
      js_free(ctx, sab_tab.tab);
      JS_ThrowOutOfMemory(ctx);
@@ -290,14 +290,7 @@ index 44c611d..55eda86 100644
 +/* { value, done } */
 +static JSValue js_channel_result(JSContext *ctx, JSValue value, bool done)
 +{
-+    JSValue obj = JS_NewObject(ctx);
-+    if (JS_IsException(obj)) {
-+        JS_FreeValue(ctx, value);
-+        return obj;
-+    }
-+    JS_DefinePropertyValueStr(ctx, obj, "value", value, JS_PROP_C_W_E);
-+    JS_DefinePropertyValueStr(ctx, obj, "done", JS_NewBool(ctx, done), JS_PROP_C_W_E);
-+    return obj;
++    return JS_NewIteratorResult(ctx, value, done);
 +}
 +
 +/* Takes the first message, or NULL. Called with the mutex held. */
@@ -564,7 +557,7 @@ index 44c611d..55eda86 100644
  static bool js_worker_terminating(JSThreadState *ts)
  {
      return ts->recv_pipe &&
-@@ -5781,6 +6216,10 @@ void js_std_init_handlers(JSRuntime *rt)
+@@ -5781,6 +6209,10 @@ void js_std_init_handlers(JSRuntime *rt)
          fprintf(stderr, "Could not allocate memory for the worker");
          exit(1);
      }
@@ -575,7 +568,7 @@ index 44c611d..55eda86 100644
  #endif
  
      js_set_thread_state(rt, ts);
-@@ -5860,6 +6299,8 @@ void js_std_free_handlers(JSRuntime *rt)
+@@ -5860,6 +6292,8 @@ void js_std_free_handlers(JSRuntime *rt)
      js_free_message_pipe(ts->recv_pipe);
      js_free_message_pipe(ts->send_pipe);
  #ifdef __wasi__
@@ -584,7 +577,7 @@ index 44c611d..55eda86 100644
      js_free_wakeup(ts->wakeup);
  #endif
  #endif
-@@ -6072,10 +6513,13 @@ JSValue js_std_await(JSContext *ctx, JSValue obj)
+@@ -6072,10 +6506,13 @@ JSValue js_std_await(JSContext *ctx, JSValue obj)
              if (err < 0) {
                  js_std_dump_error(ctx1);
              }
@@ -602,7 +595,7 @@ index 44c611d..55eda86 100644
              /* not a promise */
              ret = obj;
 diff --git a/quickjs.c b/quickjs.c
-index 60ff9c5..005904f 100644
+index 60ff9c5..558a3f6 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -434,6 +434,9 @@ struct JSRuntime {
@@ -615,7 +608,15 @@ index 60ff9c5..005904f 100644
  
      bool can_block; /* true if Atomics.wait can block */
      uint32_t dump_flags : 24;
-@@ -2517,6 +2520,13 @@ void JS_SetSharedArrayBufferFunctions(JSRuntime *rt,
+@@ -598,6 +601,7 @@ struct JSContext {
+     JSShape *array_shape;   /* initial shape for Array objects */
+     JSShape *arguments_shape;  /* shape for arguments objects */
+     JSShape *mapped_arguments_shape;  /* shape for mapped arguments objects */
++    JSShape *iter_result_shape; /* { value, done }, made on first use */
+     JSShape *regexp_shape;  /* shape for regexp objects */
+     JSShape *regexp_result_shape;  /* shape for regexp result objects */
+ 
+@@ -2517,6 +2521,13 @@ void JS_SetSharedArrayBufferFunctions(JSRuntime *rt,
      rt->sab_funcs = *sf;
  }
  
@@ -629,7 +630,54 @@ index 60ff9c5..005904f 100644
  /* return 0 if OK, < 0 if exception */
  int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
                    int argc, JSValueConst *argv)
-@@ -38743,6 +38753,7 @@ typedef enum BCTagEnum {
+@@ -3200,6 +3211,8 @@ static void JS_MarkContext(JSRuntime *rt, JSContext *ctx,
+ 
+     if (ctx->mapped_arguments_shape)
+         mark_func(rt, &ctx->mapped_arguments_shape->header);
++    if (ctx->iter_result_shape)
++        mark_func(rt, &ctx->iter_result_shape->header);
+ 
+     if (ctx->regexp_shape)
+         mark_func(rt, &ctx->regexp_shape->header);
+@@ -3279,6 +3292,7 @@ void JS_FreeContext(JSContext *ctx)
+     js_free_shape_null(ctx->rt, ctx->array_shape);
+     js_free_shape_null(ctx->rt, ctx->arguments_shape);
+     js_free_shape_null(ctx->rt, ctx->mapped_arguments_shape);
++    js_free_shape_null(ctx->rt, ctx->iter_result_shape);
+     js_free_shape_null(ctx->rt, ctx->regexp_shape);
+     js_free_shape_null(ctx->rt, ctx->regexp_result_shape);
+ 
+@@ -17444,6 +17458,29 @@ static __exception int js_iterator_get_value_done(JSContext *ctx, JSValue *sp)
+     return 0;
+ }
+ 
++/* { value, done }, from a shape made once per context */
++JSValue JS_NewIteratorResult(JSContext *ctx, JSValue val, bool done)
++{
++    static const JSShapeProperty props[] = {
++        {.atom=JS_ATOM_value, .flags=JS_PROP_C_W_E},
++        {.atom=JS_ATOM_done,  .flags=JS_PROP_C_W_E},
++    };
++    JSProperty pr[2];
++
++    if (!ctx->iter_result_shape &&
++        js_new_shape_with(ctx, &ctx->iter_result_shape,
++                          ctx->class_proto[JS_CLASS_OBJECT],
++                          countof(props), props)) {
++        JS_FreeValue(ctx, val);
++        return JS_EXCEPTION;
++    }
++    pr[0].u.value = val;
++    pr[1].u.value = js_bool(done);
++    /* frees pr[] if it fails */
++    return JS_NewObjectFromShape(ctx, js_dup_shape(ctx->iter_result_shape),
++                                 JS_CLASS_OBJECT, pr);
++}
++
+ static JSValue js_create_iterator_result(JSContext *ctx,
+                                          JSValue val,
+                                          bool done)
+@@ -38743,6 +38780,7 @@ typedef enum BCTagEnum {
      BC_TAG_MAP,
      BC_TAG_SET,
      BC_TAG_SYMBOL,
@@ -637,7 +685,7 @@ index 60ff9c5..005904f 100644
  } BCTagEnum;
  
  #define BC_VERSION 29
-@@ -38794,6 +38805,7 @@ static const char * const bc_tag_str[] = {
+@@ -38794,6 +38832,7 @@ static const char * const bc_tag_str[] = {
      "Map",
      "Set",
      "Symbol",
@@ -645,7 +693,7 @@ index 60ff9c5..005904f 100644
  };
  
  static const char *bc_tag_name(uint8_t tag)
-@@ -39295,6 +39307,20 @@ static int JS_WriteSharedArrayBuffer(BCWriterState *s, JSValueConst obj)
+@@ -39295,6 +39334,20 @@ static int JS_WriteSharedArrayBuffer(BCWriterState *s, JSValueConst obj)
      return 0;
  }
  
@@ -666,7 +714,7 @@ index 60ff9c5..005904f 100644
  static int JS_WriteRegExp(BCWriterState *s, JSRegExp regexp)
  {
      JSString *bc = regexp.bytecode;
-@@ -39434,6 +39460,9 @@ static int JS_WriteObjectRec(BCWriterState *s, JSValueConst obj)
+@@ -39434,6 +39487,9 @@ static int JS_WriteObjectRec(BCWriterState *s, JSValueConst obj)
              default:
                  if (is_typed_array(p->class_id)) {
                      ret = JS_WriteTypedArray(s, obj);
@@ -676,7 +724,7 @@ index 60ff9c5..005904f 100644
                  } else {
                      JS_ThrowTypeError(s->ctx, "unsupported object class");
                      ret = -1;
-@@ -40482,6 +40511,28 @@ static JSValue JS_ReadArrayBuffer(BCReaderState *s)
+@@ -40482,6 +40538,28 @@ static JSValue JS_ReadArrayBuffer(BCReaderState *s)
      return JS_EXCEPTION;
  }
  
@@ -705,7 +753,7 @@ index 60ff9c5..005904f 100644
  static JSValue JS_ReadSharedArrayBuffer(BCReaderState *s)
  {
      JSContext *ctx = s->ctx;
-@@ -40687,6 +40738,11 @@ static JSValue JS_ReadObjectRec(BCReaderState *s)
+@@ -40687,6 +40765,11 @@ static JSValue JS_ReadObjectRec(BCReaderState *s)
              goto invalid_tag;
          obj = JS_ReadSharedArrayBuffer(s);
          break;
@@ -717,7 +765,7 @@ index 60ff9c5..005904f 100644
      case BC_TAG_REGEXP:
          obj = JS_ReadRegExp(s);
          break;
-@@ -56072,6 +56128,9 @@ static void js_promise_resolve_function_mark(JSRuntime *rt, JSValueConst val,
+@@ -56072,6 +56155,9 @@ static void js_promise_resolve_function_mark(JSRuntime *rt, JSValueConst val,
      }
  }
  
@@ -727,7 +775,7 @@ index 60ff9c5..005904f 100644
  static JSValue js_promise_resolve_function_call(JSContext *ctx,
                                                  JSValueConst func_obj,
                                                  JSValueConst this_val,
-@@ -56080,9 +56139,7 @@ static JSValue js_promise_resolve_function_call(JSContext *ctx,
+@@ -56080,9 +56166,7 @@ static JSValue js_promise_resolve_function_call(JSContext *ctx,
  {
      JSObject *p = JS_VALUE_GET_OBJ(func_obj);
      JSPromiseFunctionData *s;
@@ -737,7 +785,7 @@ index 60ff9c5..005904f 100644
      bool is_reject;
  
      s = p->u.promise_function_data;
-@@ -56094,6 +56151,17 @@ static JSValue js_promise_resolve_function_call(JSContext *ctx,
+@@ -56094,6 +56178,17 @@ static JSValue js_promise_resolve_function_call(JSContext *ctx,
          resolution = argv[0];
      else
          resolution = JS_UNDEFINED;
@@ -755,7 +803,7 @@ index 60ff9c5..005904f 100644
  #ifdef ENABLE_DUMPS // JS_DUMP_PROMISE
      if (check_dump_flag(ctx->rt, JS_DUMP_PROMISE)) {
          printf("js_promise_resolving_function_call: is_reject=%d resolution=", is_reject);
-@@ -56103,7 +56171,7 @@ static JSValue js_promise_resolve_function_call(JSContext *ctx,
+@@ -56103,7 +56198,7 @@ static JSValue js_promise_resolve_function_call(JSContext *ctx,
  #endif
      if (is_reject || !JS_IsObject(resolution)) {
          goto done;
@@ -764,7 +812,7 @@ index 60ff9c5..005904f 100644
          JS_ThrowTypeError(ctx, "promise self resolution");
          goto fail_reject;
      }
-@@ -56112,20 +56180,19 @@ static JSValue js_promise_resolve_function_call(JSContext *ctx,
+@@ -56112,20 +56207,19 @@ static JSValue js_promise_resolve_function_call(JSContext *ctx,
          JSValue error;
      fail_reject:
          error = JS_GetException(ctx);
@@ -788,7 +836,7 @@ index 60ff9c5..005904f 100644
  }
  
  static void js_promise_finalizer(JSRuntime *rt, JSValueConst val)
-@@ -56191,7 +56258,8 @@ static JSValue js_promise_new(JSContext *ctx, JSValueConst new_target,
+@@ -56191,7 +56285,8 @@ static JSValue js_promise_new(JSContext *ctx, JSValueConst new_target,
      init_list_head(&s->promise_reactions[1]);
      s->promise_result = JS_UNDEFINED;
      JS_SetOpaqueInternal(obj, s);
@@ -798,7 +846,7 @@ index 60ff9c5..005904f 100644
          JS_FreeValue(ctx, obj);
          return JS_EXCEPTION;
      }
-@@ -56301,6 +56369,21 @@ JSValue JS_NewPromiseCapability(JSContext *ctx, JSValue *resolving_funcs)
+@@ -56301,6 +56396,21 @@ JSValue JS_NewPromiseCapability(JSContext *ctx, JSValue *resolving_funcs)
      return js_new_promise_capability(ctx, resolving_funcs, JS_UNDEFINED);
  }
  
@@ -821,10 +869,19 @@ index 60ff9c5..005904f 100644
                         JSValueConst on_fulfilled,
                         JSValueConst on_rejected)
 diff --git a/quickjs.h b/quickjs.h
-index 1324066..7ea81d4 100644
+index 1324066..8f35c4e 100644
 --- a/quickjs.h
 +++ b/quickjs.h
-@@ -1140,6 +1140,12 @@ typedef struct {
+@@ -933,6 +933,8 @@ JS_EXTERN JSValue JS_NewObjectClass(JSContext *ctx, JSClassID class_id);
+ JS_EXTERN JSValue JS_NewObjectProto(JSContext *ctx, JSValueConst proto);
+ JS_EXTERN JSValue JS_NewObject(JSContext *ctx);
+ // takes ownership of the values
++/* { value, done } with a shape shared by all of them (takes 'val') */
++JS_EXTERN JSValue JS_NewIteratorResult(JSContext *ctx, JSValue val, bool done);
+ JS_EXTERN JSValue JS_NewObjectFrom(JSContext *ctx, int count,
+                                    const JSAtom *props,
+                                    const JSValue *values);
+@@ -1140,6 +1142,12 @@ typedef struct {
      void *sab_opaque;
  } JSSharedArrayBufferFunctions;
  JS_EXTERN void JS_SetSharedArrayBufferFunctions(JSRuntime *rt, const JSSharedArrayBufferFunctions *sf);
@@ -837,7 +894,7 @@ index 1324066..7ea81d4 100644
  
  typedef enum JSPromiseStateEnum {
      // argument to JS_PromiseState() was not in fact a promise
-@@ -1150,6 +1156,11 @@ typedef enum JSPromiseStateEnum {
+@@ -1150,6 +1158,11 @@ typedef enum JSPromiseStateEnum {
  } JSPromiseStateEnum;
  
  JS_EXTERN JSValue JS_NewPromiseCapability(JSContext *ctx, JSValue *resolving_funcs);
