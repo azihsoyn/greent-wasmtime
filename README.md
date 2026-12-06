@@ -97,6 +97,7 @@ Mandelbrot runs at native speed with preemption enabled (on Wasmtime 51 this nee
 | `wasmtime-external-compiler.patch` | `Config::external_function_compiler`: another compiler may compile defined, validated wasm functions, which then use the System V calling convention (tail calls and stack switching are turned off); a System V `try_call` treats every register as clobbered when unwinding ([docs/en/12](docs/en/12-llvm-backend.md)) |
 | `wasmtime-wast-llvm.patch` | `GREENT_WAST_LLVM` runs Wasmtime's wast suite with functions compiled by LLVM (`scripts/wasmtime-wast-llvm.sh`, needs LLVM 23; the `llvm` CI job) |
 | `wasmtime-greent-prefetch.patch` | A direct call to the import `greent.prefetch` compiles to nothing with Cranelift (`Module::is_greent_prefetch`; LLVM compiles it as a prefetch) ([docs/en/14](docs/en/14-prefetch.md)) |
+| `wasmtime-winch-gc-ref.patch` | Winch zero-extends a GC reference before adding it to the GC heap's base: one returned by `gc_alloc_raw` may have garbage in its upper 32 bits, which crashed Winch's exception tests on aarch64 macOS |
 
 ## Install
 
