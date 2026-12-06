@@ -1,0 +1,176 @@
+diff --git a/quickjs-libc.c b/quickjs-libc.c
+index e4c431f..9840206 100644
+--- a/quickjs-libc.c
++++ b/quickjs-libc.c
+@@ -182,7 +182,17 @@ typedef struct JSWakeup {
+     js_mutex_t mutex;
+     js_cond_t cond;
+     bool pending;
++    bool idle; /* counted in js_threads_idle; under the mutex */
+ } JSWakeup;
++
++/* Deadlock detection, as Go's "all goroutines are asleep": the threads that
++   run JS (counted when they are created), and those of them waiting with
++   no limit and nothing outside the program to wake them (no timer, no file
++   descriptor, no signal handler). A thread that wakes another takes it off
++   the count, so a thread woken but not yet running is not counted. When
++   all are counted, none can ever wake another. */
++static int js_threads_total, js_threads_idle;
++static int js_deadlock_check_off; /* the main thread is ending */
+ #endif
+ 
+ typedef struct JSWaker {
+@@ -3079,6 +3089,7 @@ static JSWakeup *js_new_wakeup(void)
+     js_mutex_init(&u->mutex);
+     js_cond_init(&u->cond);
+     u->pending = false;
++    u->idle = false;
+     return u;
+ }
+ 
+@@ -3097,20 +3108,53 @@ static void js_free_wakeup(JSWakeup *u)
+     }
+ }
+ 
+-/* Waits until a pipe signals or timeout_ms (< 0: no limit) passes. */
+-static void js_wakeup_wait(JSWakeup *u, int timeout_ms)
++static void js_report_deadlock(void)
++{
++    fflush(stdout);
++    fprintf(stderr, "qjs: deadlock: every thread is waiting for a channel or a "
++            "message, and none of them can wake another\n");
++    exit(2);
++}
++
++/* Waits until a pipe signals or timeout_ms (< 0: no limit) passes. 'alone':
++   nothing outside the program can wake the thread. */
++static void js_wakeup_wait(JSWakeup *u, int timeout_ms, bool alone)
+ {
+     js_mutex_lock(&u->mutex);
+     if (!u->pending) {
+-        if (timeout_ms < 0)
++        if (timeout_ms < 0) {
++            if (alone) {
++                u->idle = true;
++                if (__atomic_add_fetch(&js_threads_idle, 1, __ATOMIC_SEQ_CST) ==
++                    __atomic_load_n(&js_threads_total, __ATOMIC_SEQ_CST) &&
++                    !__atomic_load_n(&js_deadlock_check_off, __ATOMIC_SEQ_CST))
++                    js_report_deadlock();
++            }
+             js_cond_wait(&u->cond, &u->mutex);
+-        else
++        } else {
+             js_cond_timedwait(&u->cond, &u->mutex, (uint64_t)timeout_ms * 1000000);
++        }
++    }
++    if (u->idle) { /* woken without a signal */
++        u->idle = false;
++        __atomic_sub_fetch(&js_threads_idle, 1, __ATOMIC_SEQ_CST);
+     }
+     u->pending = false;
+     js_mutex_unlock(&u->mutex);
+ }
+ 
++static void js_wakeup_signal(JSWakeup *u)
++{
++    js_mutex_lock(&u->mutex);
++    if (u->idle) {
++        u->idle = false;
++        __atomic_sub_fetch(&js_threads_idle, 1, __ATOMIC_SEQ_CST);
++    }
++    u->pending = true;
++    js_cond_signal(&u->cond);
++    js_mutex_unlock(&u->mutex);
++}
++
+ static int js_waker_init(JSWaker *w)
+ {
+     w->wakeup = NULL;
+@@ -3120,13 +3164,8 @@ static int js_waker_init(JSWaker *w)
+ /* Called with the pipe's mutex held. */
+ static void js_waker_signal(JSWaker *w)
+ {
+-    JSWakeup *u = w->wakeup;
+-    if (u) {
+-        js_mutex_lock(&u->mutex);
+-        u->pending = true;
+-        js_cond_signal(&u->cond);
+-        js_mutex_unlock(&u->mutex);
+-    }
++    if (w->wakeup)
++        js_wakeup_signal(w->wakeup);
+ }
+ 
+ static void js_waker_clear(JSWaker *w)
+@@ -3588,7 +3627,8 @@ static int js_os_poll_internal(JSContext *ctx, int timeout_ms, int flags)
+         }
+         if (listening) {
+             if (list_empty(&ts->os_rw_handlers)) {
+-                js_wakeup_wait(ts->wakeup, min_delay);
++                js_wakeup_wait(ts->wakeup, min_delay,
++                               list_empty(&ts->os_signal_handlers));
+                 return 0;
+             }
+             /* No descriptor to wait on for messages: look again soon. */
+@@ -4994,8 +5034,15 @@ static JSValue js_worker_ctor(JSContext *ctx, JSValueConst new_target,
+         }
+     }
+ 
++#ifdef __wasi__
++    /* counted before it starts, so that it counts as running until it waits */
++    __atomic_add_fetch(&js_threads_total, 1, __ATOMIC_SEQ_CST);
++#endif
+     ret = js_thread_create(&thr, worker_func, args, JS_THREAD_CREATE_DETACHED);
+     if (ret != 0) {
++#ifdef __wasi__
++        __atomic_sub_fetch(&js_threads_total, 1, __ATOMIC_SEQ_CST);
++#endif
+         JS_ThrowTypeError(ctx, "could not create worker");
+         goto fail;
+     }
+@@ -5149,14 +5196,6 @@ static bool js_channel_handoff_send(JSChannel *ch, JSChannelSelect *self,
+                                     JSWorkerMessage *msg);
+ static JSWorkerMessage *js_channel_handoff_recv(JSChannel *ch, JSChannelSelect *self);
+ 
+-static void js_wakeup_signal(JSWakeup *u)
+-{
+-    js_mutex_lock(&u->mutex);
+-    u->pending = true;
+-    js_cond_signal(&u->cond);
+-    js_mutex_unlock(&u->mutex);
+-}
+-
+ /* Wakes the threads that wait on the channel. Called with its mutex held. */
+ static void js_channel_wake(JSChannel *ch)
+ {
+@@ -6649,6 +6688,13 @@ void js_std_init_handlers(JSRuntime *rt)
+         exit(1);
+     }
+     init_list_head(&ts->chan_ops);
++    {
++        /* the first runtime is the main thread's; a worker is counted by
++           the thread that creates it */
++        static int main_counted;
++        if (!__atomic_exchange_n(&main_counted, 1, __ATOMIC_SEQ_CST))
++            __atomic_add_fetch(&js_threads_total, 1, __ATOMIC_SEQ_CST);
++    }
+     JS_NewClassID(rt, &ts->channel_class_id);
+     JS_NewClass(rt, ts->channel_class_id, &js_channel_class);
+     JS_SetSharedObjectClass(rt, ts->channel_class_id, js_channel_make);
+@@ -6733,6 +6779,16 @@ void js_std_free_handlers(JSRuntime *rt)
+ #ifdef __wasi__
+     while (!list_empty(&ts->chan_ops))
+         js_channel_free_op(rt, list_entry(ts->chan_ops.next, JSChannelOp, link));
++    /* the program is ending: workers left waiting are not a deadlock */
++    if (!ts->recv_pipe)
++        __atomic_store_n(&js_deadlock_check_off, 1, __ATOMIC_SEQ_CST);
++    {
++        /* the threads left may all be waiting for this one */
++        int total = __atomic_sub_fetch(&js_threads_total, 1, __ATOMIC_SEQ_CST);
++        if (total > 0 && __atomic_load_n(&js_threads_idle, __ATOMIC_SEQ_CST) == total &&
++            !__atomic_load_n(&js_deadlock_check_off, __ATOMIC_SEQ_CST))
++            js_report_deadlock();
++    }
+     js_free_wakeup(ts->wakeup);
+ #endif
+ #endif

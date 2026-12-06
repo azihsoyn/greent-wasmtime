@@ -10,7 +10,7 @@ Run TypeScript on several cores at once. The guest is QuickJS (quickjs-ng v0.18.
 - tasks (`go()`), a unit lighter than a Worker, and channels between them
 - the speed of one thread
 
-The code is in `guests/quickjs` (`build.sh` and ten patches) and `src/ts.rs`.
+The code is in `guests/quickjs` (`build.sh` and eleven patches) and `src/ts.rs`.
 
 ## Workers in wasm (`worker-wasi.patch`)
 
@@ -244,7 +244,14 @@ Threads and locks were not the cost. Each send and receive created a Promise wit
 - Values sent from a task to the main thread (capacity 1,024) take 0.51 µs each, and 0.35 µs when both ends try `trySend` / `tryRecv` first.
 - A round trip is still 1.6 times a `postMessage` round trip (1.0 µs): it has four operations, each with a Promise and an `await`, where `postMessage` has two messages and two event handlers.
 
-Not detected: a deadlock (Go reports one; here the program waits).
+Deadlocks are reported (`deadlock.patch`), as Go reports "all goroutines are asleep":
+
+- Two process-wide counts: the threads that run JS, and those of them waiting with no time limit and nothing outside the program to wake them (no timer, no file descriptor, no signal handler).
+- A thread waking another takes it off the second count before it runs, so a thread that is woken but not yet running is not counted.
+- A worker is counted by the thread that creates it, before it starts, so a thread still starting counts as running.
+- When the counts are equal, no thread can ever wake another: the program prints `qjs: deadlock: ...` and exits with status 2. The check also runs when a thread ends, since the others may be waiting for it.
+- A thread blocked in `Atomics.wait` is not counted, so such a deadlock is not reported (but nothing is reported wrongly either). The check stops when the main thread ends.
+- A program whose only Worker waits for a message nothing will send used to wait forever; it is now reported too.
 
 ### `select` (`select.patch`)
 
@@ -310,4 +317,4 @@ The rest is in `JS_CallInternal`, from the same causes as in docs/13: `pc` is st
 
 - Most of the 118 KB per Worker is one JS runtime: 20 KB for the runtime and atoms, 20 KB for the basic intrinsics, then Promise, qjs:std/os, stacks and more. As long as every Worker has its own runtime, a Worker cannot get near a goroutine. Tasks are the light unit instead.
 - wasi-libc's malloc has one lock, and starting many Workers at once waits on it.
-- A deadlock of channels is not detected.
+- A deadlock through `Atomics.wait` is not detected.
