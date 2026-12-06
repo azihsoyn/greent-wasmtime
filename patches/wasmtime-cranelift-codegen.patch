@@ -1,17 +1,17 @@
 --- a/cranelift/codegen/src/machinst/lower.rs
 +++ b/cranelift/codegen/src/machinst/lower.rs
-@@ -203,6 +203,11 @@
- 
+@@ -204,6 +204,11 @@
      /// Actual uses of each SSA value so far, incremented while lowering.
      value_lowered_uses: SecondaryMap<Value, u32>,
-+
+ 
 +    /// greent patch (on unless `GREENT_CRANELIFT_EDGE_SINK=0`): block-call arguments of the
 +    /// critical-edge block being lowered whose definitions were lowered into
 +    /// that edge block instead of the predecessor.
 +    edge_sunk: FxHashMap<Value, ValueRegs<Reg>>,
- 
++
      /// "Opportunistic defs" of values: when lowering an instruction that
      /// incidentally computes another value (e.g., a branch that directly
+     /// consumes the flags of an `uadd_overflow` also computes the sum), we
 @@ -506,6 +511,7 @@
              side_effect_inst_entry_colors,
              value_ir_uses,
@@ -137,32 +137,32 @@
 +}
 --- a/cranelift/codegen/src/egraph/elaborate.rs
 +++ b/cranelift/codegen/src/egraph/elaborate.rs
-@@ -93,6 +93,9 @@
-     /// Chaos-mode control-plane so we can test that we still get
-     /// correct results when our heuristics make bad decisions.
+@@ -96,6 +96,9 @@
      ctrl_plane: &'a mut ControlPlane,
+     /// Whether loop-invariant code motion is enabled.
+     enable_licm: bool,
 +    /// greent patch (off unless `GREENT_CRANELIFT_LICM_MAX_BLOCKS=N`): loops
 +    /// with more than N blocks, which nothing is hoisted out of.
 +    licm_blocked: Option<SecondaryMap<Loop, bool>>,
  }
  
  /// Sentinel for `Elaborator::loop_stack_index`: this loop is not currently on
-@@ -202,9 +205,42 @@
-             remat_copies: FxHashMap::default(),
+@@ -207,7 +210,40 @@
              stats,
              ctrl_plane,
+             enable_licm,
 +            licm_blocked: None,
          }
 +        .with_licm_limit()
-     }
- 
++    }
++
 +    /// greent patch: an invariant hoisted out of a loop is live, and in a
 +    /// large loop usually spilled, across the whole loop, and computed and
 +    /// stored on every entry even when only a rarely taken path uses it (an
 +    /// interpreter loop with a block per opcode).
 +    fn with_licm_limit(mut self) -> Self {
 +        let limit = licm_max_blocks();
-+        if limit == 0 {
++        if limit == 0 || !self.enable_licm {
 +            return self;
 +        }
 +        let mut counts: SecondaryMap<Loop, u32> = SecondaryMap::with_default(0);
@@ -185,12 +185,10 @@
 +            self.licm_blocked = Some(blocked);
 +        }
 +        self
-+    }
-+
+     }
+ 
      fn start_block(&mut self, idom: Option<Block>, block: Block) {
-         trace!(
-             "start_block: block {:?} with idom {:?} at loop depth {:?} scope depth {}",
-@@ -658,6 +694,21 @@
+@@ -664,6 +700,21 @@
                          })
                          .max()
                          .unwrap_or(active_loop_depth.saturating_sub(1));
@@ -212,7 +210,7 @@
                      trace!(
                          " -> loop hoist level: {:?}; cur loop depth: {:?}, loop_stack: {:?}",
                          loop_hoist_level, active_loop_depth, self.loop_stack,
-@@ -952,3 +1003,19 @@
+@@ -958,3 +1009,19 @@
          self.stats.elaborate_func_post_insts += self.func.dfg.num_insts() as u64;
      }
  }
@@ -234,7 +232,7 @@
 +}
 --- a/crates/cranelift/src/translate/code_translator.rs
 +++ b/crates/cranelift/src/translate/code_translator.rs
-@@ -582,7 +582,7 @@
+@@ -580,7 +580,7 @@
                          frame.set_branched_to_exit();
                          frame.br_destination()
                      };
@@ -243,7 +241,7 @@
                  }
                  let block = {
                      let i = environ.stacks.control_stack.len() - 1 - (default as usize);
-@@ -590,9 +590,7 @@
+@@ -588,9 +588,7 @@
                      frame.set_branched_to_exit();
                      frame.br_destination()
                  };
@@ -254,7 +252,7 @@
              } else {
                  // Here we have jump arguments, but Cranelift's br_table doesn't support them
                  // We then proceed to split the edges going out of the br_table
-@@ -609,7 +607,7 @@
+@@ -607,7 +605,7 @@
                              *entry.insert(block)
                          }
                      };
@@ -263,7 +261,7 @@
                  }
                  let default_branch_block = match dest_block_map.entry(default as usize) {
                      hash_map::Entry::Occupied(entry) => *entry.get(),
-@@ -619,9 +617,7 @@
+@@ -617,9 +615,7 @@
                          *entry.insert(block)
                      }
                  };
@@ -274,11 +272,10 @@
                  for (depth, dest_block) in dest_block_sequence {
                      builder.switch_to_block(dest_block);
                      builder.seal_block(dest_block);
-@@ -4770,4 +4766,61 @@
-     canonicalise_then_jump(environ, builder, br_destination, &params);
+@@ -4764,3 +4760,60 @@
  
      Ok(block)
-+}
+ }
 +
 +/// greent patch (on unless `GREENT_CRANELIFT_SMALL_BR_TABLE=0`): the most compares a
 +/// `br_table` becomes instead of a jump table.
@@ -289,7 +286,7 @@
 +    *ON.get_or_init(|| {
 +        std::env::var_os("GREENT_CRANELIFT_SMALL_BR_TABLE").is_none_or(|v| v != "0")
 +    })
- }
++}
 +
 +/// Emits `br_table val, default, targets`, or, when the targets form at most
 +/// `SMALL_BR_TABLE_MAX_COMPARES` runs of equal blocks before the default's,
@@ -338,11 +335,10 @@
 +}
 --- a/cranelift/codegen/src/isa/aarch64/inst.isle
 +++ b/cranelift/codegen/src/isa/aarch64/inst.isle
-@@ -5386,6 +5386,76 @@
- 
+@@ -5406,6 +5406,76 @@
  (rule 6 (emit_icmp cond rn @ (value_type (ty_32_or_64 ty)) (u64_from_iconst (imm12_from_u64 c)))
    (CondResult.Cond (cmp_imm (operand_size ty) rn c) (cond_code cond)))
-+
+ 
 +;; greent patch (on unless `GREENT_CRANELIFT_CMN=0`): compare with a small negative
 +;; constant as `cmn` with its negation (the same flags) instead of
 +;; materializing it.
@@ -412,12 +408,13 @@
 +(rule 4 (emit_icmp (IntCC.SignedLessThanOrEqual) a @ (value_type $I64) (u64_from_iconst b))
 +      (if-let c (cheaper_cmp_const $I64 b true true))
 +  (CondResult.Cond (cmp (operand_size $I64) a (imm $I64 (ImmExtend.Zero) c)) (Cond.Lt)))
- 
++
  ;; For direct equality comparisons to zero transform the other operand into a
  ;; nonzero comparison and then invert the whole conditional to test for zero.
+ (rule 7 (emit_icmp (IntCC.Equal) a (u64_from_iconst 0)) (cond_result_invert (is_nonzero a)))
 --- a/cranelift/codegen/src/isa/aarch64/lower/isle.rs
 +++ b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
-@@ -261,6 +261,39 @@
+@@ -276,6 +276,39 @@
          Imm12::maybe_from_u64(n)
      }
  
@@ -457,7 +454,7 @@
      fn imm_shift_from_u8(&mut self, n: u8) -> ImmShift {
          ImmShift::maybe_from_u64(n.into()).unwrap()
      }
-@@ -927,3 +960,41 @@
+@@ -942,3 +975,41 @@
          self.backend.flags.is_pic()
      }
  }
@@ -535,12 +532,10 @@
 +      (uge ty (ushr bty x (iconst_u bty s)) (iconst_u bty (u64_shr_greent bty k s))))
 --- a/cranelift/codegen/src/opts.rs
 +++ b/cranelift/codegen/src/opts.rs
-@@ -343,8 +343,31 @@
-         };
- 
+@@ -345,6 +345,29 @@
          is_all_zero.then_some(ty)
-+    }
-+
+     }
+ 
 +    fn high_mask_shift(&mut self, ty: Type, mask: u64, k: u64) -> Option<u64> {
 +        if !mask_cmp_enabled() || !ty.is_int() || ty.bits() > 64 {
 +            return None;
@@ -557,8 +552,8 @@
 +            && k & ((1u64 << s) - 1) == 0
 +            && k >> s < MASK_CMP_MAX_SHIFTED)
 +            .then_some(u64::from(s))
-     }
- 
++    }
++
 +    fn u64_shr_greent(&mut self, ty: Type, k: u64, s: u64) -> u64 {
 +        let ones = if ty.bits() >= 64 { u64::MAX } else { (1u64 << ty.bits()) - 1 };
 +        (k & ones) >> s
