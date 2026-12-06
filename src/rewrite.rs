@@ -168,6 +168,8 @@ pub struct Rewritten {
     /// `wasi_thread_start` sets again. Tables written by the code, or other
     /// mutable globals, would carry over.
     pub reusable_instances: bool,
+    /// Whether the module defines or imports exception tags.
+    pub uses_exceptions: bool,
 }
 
 /// Rewrites the module (see the module docs).
@@ -184,8 +186,10 @@ pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<Rewritten> {
     let mut imported_globals = 0;
     let mut first_defined_global = None;
     let mut named_stack_pointer = None;
+    let mut uses_exceptions = false;
     for payload in Parser::new(0).parse_all(wasm) {
         match payload? {
+            Payload::TagSection(_) => uses_exceptions = true,
             Payload::TypeSection(r) => {
                 for group in r {
                     types += group?.types().len() as u32;
@@ -198,6 +202,7 @@ pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<Rewritten> {
                         TypeRef::Func(_) | TypeRef::FuncExact(_) => imported_funcs += 1,
                         TypeRef::Memory(_) => imported_memories += 1,
                         TypeRef::Global(_) => imported_globals += 1,
+                        TypeRef::Tag(_) => uses_exceptions = true,
                         _ => {}
                     }
                 }
@@ -294,5 +299,5 @@ pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<Rewritten> {
         })
     };
     let reusable_instances = !writes_tables && only_reset_globals;
-    Ok(Rewritten { wasm: module.finish(), replaced, reusable_instances })
+    Ok(Rewritten { wasm: module.finish(), replaced, reusable_instances, uses_exceptions })
 }

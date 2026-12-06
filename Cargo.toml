@@ -43,6 +43,9 @@ wasmtime = { path = "vendor/wasmtime-src/crates/wasmtime", default-features = fa
     "std",
     "threads",
     "wat",
+    # Wasm exceptions keep their objects in the GC heap (Ayu fails tasks with them).
+    "gc",
+    "gc-drc",
     "parallel-compilation",
     "backtrace",
     "addr2line",

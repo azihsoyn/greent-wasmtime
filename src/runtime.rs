@@ -387,6 +387,37 @@ fn effective_addr(addr: i32, offset: i32) -> u64 {
     u64::from(addr as u32) + u64::from(offset as u32)
 }
 
+/// The host functions of Ayu's modules (ayu-lang SPEC §10) that greent has so far.
+fn add_ayu(linker: &mut Linker<Host>) -> wasmtime::Result<()> {
+    // An Ayu string: its length (u32) at `ptr`, its UTF-8 bytes after it.
+    linker.func_wrap("ayu:stdio", "print_str", |mut caller: Caller<'_, Host>, ptr: i32| -> wasmtime::Result<()> {
+        let Some(wasmtime::Extern::SharedMemory(memory)) = caller.get_export("memory") else {
+            wasmtime::bail!("ayu:stdio.print_str: no shared memory exported");
+        };
+        let data = memory.data();
+        let read = |at: usize, len: usize| -> wasmtime::Result<Vec<u8>> {
+            let cells = data.get(at..at.checked_add(len).unwrap_or(usize::MAX))
+                .ok_or_else(|| wasmtime::format_err!("ayu:stdio.print_str: string out of bounds"))?;
+            // SAFETY: reading bytes of the guest's shared memory; a racing
+            // writer can only change what is printed.
+            Ok(cells.iter().map(|c| unsafe { *c.get() }).collect())
+        };
+        let at = ptr as u32 as usize;
+        let len = u32::from_le_bytes(read(at, 4)?.try_into().expect("4 bytes")) as usize;
+        let bytes = read(at + 4, len)?;
+        use std::io::Write;
+        let mut out = std::io::stdout().lock();
+        out.write_all(&bytes)?;
+        out.write_all(b"\n")?;
+        Ok(())
+    })?;
+    linker.func_wrap("ayu:clock", "monotonic", |_: Caller<'_, Host>| -> i64 {
+        static START: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
+        START.elapsed().as_nanos() as i64
+    })?;
+    Ok(())
+}
+
 fn add_atomics(linker: &mut Linker<Host>) -> wasmtime::Result<()> {
     // Only reached through call_indirect or a ref.func; direct calls compile
     // to a prefetch or to nothing.
@@ -603,6 +634,7 @@ pub async fn run(
     add_wasi(&mut linker)?;
     add_atomics(&mut linker)?;
     add_strip_types(&mut linker)?;
+    add_ayu(&mut linker)?;
     // `() -> i32`: how many green threads can run at once (the workers), for
     // guests that size thread pools (navigator.hardwareConcurrency); WASI
     // has no way to ask.
@@ -630,7 +662,9 @@ pub async fn run(
                     Err(why) => eprintln!("greent: not sharing the instance between threads: {why}"),
                 }
             }
-            let start = instance.get_typed_func::<(), ()>(&mut store, "_start")?;
+            // Ayu's modules export `main` rather than WASI's `_start`.
+            let entry = if instance.get_func(&mut store, "_start").is_some() { "_start" } else { "main" };
+            let start = instance.get_typed_func::<(), ()>(&mut store, entry)?;
             if main_shared.tuning.handoff {
                 crate::executor::set_green(Some(store.handoff_target()));
             }

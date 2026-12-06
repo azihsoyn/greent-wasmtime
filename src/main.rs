@@ -283,7 +283,7 @@ fn main() -> wasmtime::Result<()> {
     let executor = std::env::var("GREENT_EXECUTOR").unwrap_or_else(|_| DEFAULT_EXECUTOR.into());
     let epoch = env_flag("GREENT_EPOCH", true)?;
     let mut config = Config::new();
-    config.wasm_threads(true).shared_memory(true).epoch_interruption(epoch);
+    config.wasm_threads(true).shared_memory(true).wasm_exceptions(true).epoch_interruption(epoch);
     // Stage 1 of docs/09: generated code reads the store context, and the
     // mutable globals kept in it, through the pinned register (x21 / r15).
     // Sharing the instance needs the store context in the pinned register.
@@ -338,6 +338,11 @@ fn main() -> wasmtime::Result<()> {
     // A shared instance resets a reused thread's state (`reset_shared_module`);
     // an instance per thread cannot, so it is reused only when nothing carries over.
     let reuse_needs_reset = !rewritten.reusable_instances;
+    // An exception object lives in a store's GC heap, and a shared instance
+    // runs every thread against the main store's.
+    if tuning.shared_instance && rewritten.uses_exceptions {
+        tuning.shared_instance = false;
+    }
     if tuning.shared_instance {
         if let Err(why) = module.check_shareable_instance() {
             eprintln!("greent: not sharing the instance between threads: {why}");
