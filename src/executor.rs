@@ -250,6 +250,11 @@ fn current_ctx() -> Option<&'static WorkerCtx> {
     CURRENT.with(|c| unsafe { c.get().as_ref() })
 }
 
+/// The calling worker's index, if this is a greent worker thread.
+pub fn current_worker() -> Option<usize> {
+    current_ctx().map(|ctx| ctx.id)
+}
+
 /// Called from inside a task's poll: when the task returns Pending after waking
 /// itself, put it on the global queue instead of the local one. False when not
 /// running on an greent worker (the caller must requeue some other way).
