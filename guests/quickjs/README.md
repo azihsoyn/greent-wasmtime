@@ -46,14 +46,17 @@ The Web Worker API (`web-worker.patch`, in C on QuickJS's `os.Worker`):
 - `MessageChannel` / `MessagePort` (`web-apis.patch`): each port receives on
   one channel with no capacity limit and sends on the other. A port in a
   message is passed by reference, like a channel, so the transfer list is not
-  needed (and is ignored; the sender's port stays usable). Setting
+  needed; a port in the transfer list is detached from the sender (its
+  methods do nothing there). Setting
   `onmessage` or calling `start()` starts dispatching; a started port keeps
   its thread's event loop running until it is closed. When every thread waits
   for nothing but MessagePorts, the program ends with status 0 instead of
   reporting a deadlock. These globals are made the first time they are read
   (`JS_DefineLazyProperty`), so a worker that does not use them pays about
   0.5 KB.
-- Not provided: `onmessageerror`, `BroadcastChannel`.
+- `BroadcastChannel(name)`: every other open channel of that name, in any
+  thread, gets what one posts.
+- Not provided: `onmessageerror`.
 
 ## `node:worker_threads`
 
@@ -91,8 +94,11 @@ parentPort!.postMessage(workerData.n * workerData.n);
 - `resourceLimits`: `maxOldGenerationSizeMb` limits the worker's JS memory
   (`JS_SetMemoryLimit`) and `stackSizeMb` its JS stack; a worker over the
   limit gets an `InternalError: out of memory` "error" event.
-- `eval: true` runs the string as a script in the worker's global scope (no
-  `require`; `import()` works).
+- `eval: true` runs the string as a script in the worker's global scope,
+  with `require` for built-in modules.
+- `require` for built-in modules (`node:worker_threads`, `node:process`,
+  `node:module`, `qjs:...`) also comes from `createRequire` in
+  `node:module`; it returns the same module as `import`.
 - `stdout: true` / `stderr: true` sends the worker's `console.log` /
   `console.error` output to `worker.stdout` / `worker.stderr` "data" events.
 - `SHARE_ENV` is accepted; workers share the environment anyway.
@@ -185,7 +191,8 @@ for await (const v of ch) console.log(v);
   were sent, and each goes to one receiver.
 - A channel lives in shared memory with a reference count (like a
   SharedArrayBuffer), and is freed when no thread holds it. A channel that is
-  sent on itself is freed once only its own queue holds it.
+  sent on itself, or channels sent on each other, are freed once only their
+  own queues hold them (`api-more.patch`).
 - A pending `send` or `recv` keeps its thread's event loop running. When
   every thread waits for a channel or a message and nothing outside the
   program can wake any of them (no timer, no file descriptor, no signal

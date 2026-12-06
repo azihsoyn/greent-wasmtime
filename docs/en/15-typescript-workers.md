@@ -10,7 +10,7 @@ Run TypeScript on several cores at once. The guest is QuickJS (quickjs-ng v0.18.
 - tasks (`go()`), a unit lighter than a Worker, and channels between them
 - the speed of one thread
 
-The code is in `guests/quickjs` (`build.sh` and fourteen patches) and `src/ts.rs`.
+The code is in `guests/quickjs` (`build.sh` and sixteen patches) and `src/ts.rs`.
 
 ## Workers in wasm (`worker-wasi.patch`)
 
@@ -183,6 +183,13 @@ AddressSanitizer found a use after free while a Worker was cleaned up, which the
 - These globals are made the first time they are read, through a new `JS_DefineLazyProperty` in QuickJS. Making them up front cost about 8.6 KB per worker (1,000 idle workers: 175.2 MB → 183.8 MB RSS); made lazily, about 0.5 KB.
 - `node:worker_threads`: `MessageChannel` / `MessagePort` with Node's event emitter methods, `receiveMessageOnPort`, `SHARE_ENV`, `resourceLimits` (`maxOldGenerationSizeMb` and `stackSizeMb` are enforced as the worker's JS memory and stack limits), `eval: true`, and `stdout` / `stderr` (the worker's console output as "data" events).
 - `node:process`: `argv`, `env`, `platform`, `cwd`, `nextTick`, `hrtime`, `exit` (in a worker, ends that worker with the code), `exitCode`.
+
+### More (`api-more.patch`)
+
+- Channels that hold each other in their queues are freed. When a channel's references all come from queues, the channels reachable from its queue are locked with trylock (a busy one means it is in use, or it is checked again later); if every reference to each of them comes from the queues of that set, no thread can reach any of them, and the queues are freed. 100,000 to 300,000 pairs and rings of three dropped: RSS stays at 25 MB (before: 69 MB for 100,000).
+- `BroadcastChannel`: a registry for all threads of name → inboxes (channels with no capacity limit); posting copies the value into every other inbox of that name.
+- A MessagePort in a transfer list is detached from the sender after the message is sent: its methods do nothing there.
+- `require` for built-in modules (`JS_FindLoadedModule` in QuickJS): in `eval: true` workers, and from `createRequire` in a new `node:module`. It returns the same instance as `import` (loading a built-in module runs it to the end, as none has top-level await).
 
 ## Tasks: `go()` (`tasks.patch`)
 

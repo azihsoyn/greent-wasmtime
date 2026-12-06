@@ -38,7 +38,9 @@
 # wasi-libc's malloc, whose single lock thousands of starting workers wait on.
 # web-apis.patch adds structuredClone, a worker's name, importScripts,
 # MessageChannel/MessagePort, and the rest of node:worker_threads and
-# node:process.
+# node:process. api-more.patch frees channels that hold each other,
+# adds BroadcastChannel, detaches transferred ports, and require for
+# built-in modules.
 # Without NDEBUG, QuickJS defines ENABLE_DUMPS, which checks a debug flag
 # (JS_DUMP_BYTECODE_STEP) before every bytecode instruction; the build turns
 # that off (asserts stay): Octane's typescript runs 9.5% fewer instructions
@@ -53,7 +55,7 @@ TAG=v0.18.0
 COMMIT=d7215b0ad3fc2c562e8317fd9bca058fd4863804
 if [ ! -d src ]; then
   git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$TAG" https://github.com/quickjs-ng/quickjs.git src
-  git -C src apply ../worker-wasi.patch ../typescript.patch ../small-arenas.patch ../lazy-intrinsics.patch ../web-worker.patch ../tasks.patch ../node-worker-threads.patch ../channel.patch ../promises.patch ../select.patch ../deadlock.patch ../fast-paths.patch ../channels-2.patch ../web-apis.patch ../rt-malloc.patch
+  git -C src apply ../worker-wasi.patch ../typescript.patch ../small-arenas.patch ../lazy-intrinsics.patch ../web-worker.patch ../tasks.patch ../node-worker-threads.patch ../channel.patch ../promises.patch ../select.patch ../deadlock.patch ../fast-paths.patch ../channels-2.patch ../web-apis.patch ../rt-malloc.patch ../api-more.patch
 fi
 [ "$(git -C src rev-parse HEAD)" = "$COMMIT" ] || { echo "src is not quickjs-ng $TAG ($COMMIT)" >&2; exit 1; }
 # wasi-libc's dlmalloc, for an mspace per worker runtime (rt-malloc.c)
