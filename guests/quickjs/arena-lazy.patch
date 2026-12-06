@@ -1,0 +1,78 @@
+diff --git a/quickjs.c b/quickjs.c
+index 36f7e58..251f9cb 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -275,6 +275,14 @@ typedef struct JSMallocState {
+ #define JS_ARENA_FIRST_SIZE        JS_ARENA_SIZE
+ #endif
+ 
++/* JS_ARENA_LAZY: a runtime takes its first JS_ARENA_LAZY small blocks from
++   the backing allocator and only then starts using arenas, so a runtime that
++   allocates little (an idle worker) holds no half-empty arenas, and one that
++   allocates a lot still gets them. 0: arenas from the start. */
++#ifndef JS_ARENA_LAZY
++#define JS_ARENA_LAZY 0
++#endif
++
+ #if defined(__SANITIZE_ADDRESS__) || defined(FORCE_GC_AT_MALLOC)
+ /* Route every allocation through the backing malloc so each block is seen
+    individually: ASan can then poison a freed block, and a GC-stress build
+@@ -331,6 +339,7 @@ typedef struct JSArena {
+ typedef struct JSArenaState {
+     struct list_head arena_list[JS_ARENA_BLOCK_SIZE_COUNT];
+     struct list_head free_arena_list[JS_ARENA_BLOCK_SIZE_COUNT];
++    uint32_t direct_small; /* small blocks taken from the backing allocator (JS_ARENA_LAZY) */
+     uint16_t next_arena_size[JS_ARENA_BLOCK_SIZE_COUNT];
+     _Alignas(JS_ARENA_ALIGN) uint8_t zero_size_block[sizeof(JSMallocBlockHeader)];
+ } JSArenaState;
+@@ -1842,6 +1851,15 @@ static no_inline void *arena_calloc_large(JSRuntime *rt, size_t size)
+     return b->user_data;
+ }
+ 
++/* Whether small blocks come from arenas yet (JS_ARENA_LAZY) */
++static inline bool arena_active(JSRuntime *rt)
++{
++    if (JS_ARENA_LAZY == 0 || rt->arena_state.direct_small >= JS_ARENA_LAZY)
++        return true;
++    rt->arena_state.direct_small++;
++    return false;
++}
++
+ static void *js_arena_malloc(JSRuntime *rt, size_t size)
+ {
+     size_t total_size;
+@@ -1850,7 +1868,8 @@ static void *js_arena_malloc(JSRuntime *rt, size_t size)
+         return arena_zero_block(rt)->user_data;
+     total_size = ((size + JS_ARENA_ALIGN - 1) & ~(size_t)(JS_ARENA_ALIGN - 1)) +
+         sizeof(JSMallocBlockHeader);
+-    if (!JS_ARENA_LARGE_BLOCKS_ONLY && total_size <= JS_ARENA_MAX_SMALL_SIZE) {
++    if (!JS_ARENA_LARGE_BLOCKS_ONLY && total_size <= JS_ARENA_MAX_SMALL_SIZE &&
++        arena_active(rt)) {
+         int block_size_idx;
+         unsigned int block_idx, block_size;
+         JSMallocBlockHeader *b;
+@@ -1908,7 +1927,13 @@ static void js_arena_free(JSRuntime *rt, void *ptr)
+             list_add(&ar->free_link,
+                      &rt->arena_state.free_arena_list[block_size_idx]);
+         ar->n_used_blocks--;
+-        if (unlikely(ar->n_used_blocks == 0)) {
++        /* An empty arena is freed unless it is its size class's only one:
++           a class whose blocks are all short-lived (as with JS_ARENA_LAZY,
++           where the long-lived ones of start-up are not in arenas) would
++           otherwise free and recreate it again and again. */
++        if (unlikely(ar->n_used_blocks == 0) &&
++            !(ar->link.prev == &rt->arena_state.arena_list[block_size_idx] &&
++              ar->link.next == &rt->arena_state.arena_list[block_size_idx])) {
+             list_del(&ar->link);
+             list_del(&ar->free_link);
+             rt->mf.js_free(rt->malloc_state.opaque, ar);
+@@ -1989,7 +2014,8 @@ static void *js_arena_calloc(JSRuntime *rt, size_t count, size_t size)
+     size_t n = count * size; /* overflow already checked by js_calloc_rt */
+     size_t total_size = ((n + JS_ARENA_ALIGN - 1) & ~(size_t)(JS_ARENA_ALIGN - 1)) +
+         sizeof(JSMallocBlockHeader);
+-    if (!JS_ARENA_LARGE_BLOCKS_ONLY && total_size <= JS_ARENA_MAX_SMALL_SIZE) {
++    if (!JS_ARENA_LARGE_BLOCKS_ONLY && total_size <= JS_ARENA_MAX_SMALL_SIZE &&
++        arena_active(rt)) {
+         /* Small blocks are carved from recycled (dirty) arena memory, so they
+            must be zeroed explicitly. */
+         void *ptr = js_arena_malloc(rt, n);
