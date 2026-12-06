@@ -25,8 +25,31 @@ macro_rules! bail {
     ($($t:tt)*) => { return Err(format!($($t)*)) };
 }
 
+/// Large br_tables become an indirect branch (`GREENT_LLVM_INDIRECTBR=false`
+/// keeps LLVM's switch).
+fn indirect_br_tables() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("GREENT_LLVM_INDIRECTBR").map_or(true, |v| v != "false"))
+}
+
 pub fn init_llvm() {
     arch::init();
+    // LLVM's own options, separated by spaces (GREENT_LLVM_ARGS replaces
+    // these). Tail duplication copies a large br_table's dispatch block
+    // (an indirect branch, below) into each of its many predecessors, which
+    // the default limits of 16 predecessors and successors prevent.
+    let args = std::env::var("GREENT_LLVM_ARGS")
+        .unwrap_or_else(|_| "-tail-dup-pred-size=1000 -tail-dup-succ-size=1000".into());
+    {
+        let owned: Vec<CString> = std::iter::once("greent".to_string())
+            .chain(args.split_whitespace().map(str::to_string))
+            .map(|a| c(&a))
+            .collect();
+        let ptrs: Vec<*const c_char> = owned.iter().map(|a| a.as_ptr()).collect();
+        unsafe {
+            llvm_sys::support::LLVMParseCommandLineOptions(ptrs.len() as i32, ptrs.as_ptr(), NO_NAME);
+        }
+    }
 }
 
 fn c(s: &str) -> CString {
@@ -433,6 +456,9 @@ impl<'a> T<'a> {
         unsafe {
             let fty = self.fn_type(sig);
             self.func = LLVMAddFunction(self.m, c"wasm_function".as_ptr(), fty);
+            // Hidden: its own address (the base of a br_table's offsets) is
+            // taken pc-relative, not through a GOT entry.
+            LLVMSetVisibility(self.func, llvm_sys::LLVMVisibility::LLVMHiddenVisibility);
             self.attr(self.func, "frame-pointer", "all");
             self.attr(self.func, "no-builtins", "");
             self.attr(self.func, "disable-tail-calls", "true");
@@ -807,10 +833,56 @@ impl<'a> T<'a> {
                         self.store_slots(&slots, &vals);
                     }
                     let (_, dbb, _) = self.branch_info(default);
-                    let sw = LLVMBuildSwitch(b, idx, dbb, depths.len() as u32);
-                    for (i, &d) in depths.iter().enumerate() {
-                        let (_, bb, _) = self.branch_info(d);
-                        LLVMAddCase(sw, self.i32c(i as i64), bb);
+                    if depths.len() >= 32 && indirect_br_tables() {
+                        // A table of block offsets from the function's start
+                        // and an indirect branch, as clang makes for a
+                        // computed goto: LLVM can then copy the dispatch into
+                        // each target (one indirect branch per handler), which
+                        // it does not do for a switch's jump table. The
+                        // offsets are differences within .text, constants
+                        // with no relocation.
+                        let n = depths.len();
+                        let fbase = LLVMConstPtrToInt(self.func, self.i64);
+                        let mut entries: Vec<LLVMValueRef> = depths
+                            .iter()
+                            .chain([&default])
+                            .map(|&d| {
+                                let (_, bb, _) = self.branch_info(d);
+                                LLVMConstSub(LLVMConstPtrToInt(LLVMBlockAddress(self.func, bb), self.i64), fbase)
+                            })
+                            .collect();
+                        let aty = LLVMArrayType2(self.i64, entries.len() as u64);
+                        let table = LLVMAddGlobal(self.m, aty, c"br_table".as_ptr());
+                        LLVMSetInitializer(table, LLVMConstArray2(self.i64, entries.as_mut_ptr(), entries.len() as u64));
+                        LLVMSetGlobalConstant(table, 1);
+                        LLVMSetLinkage(table, llvm_sys::LLVMLinkage::LLVMPrivateLinkage);
+                        LLVMSetUnnamedAddress(table, llvm_sys::LLVMUnnamedAddr::LLVMGlobalUnnamedAddr);
+                        let inb = self.icmp(LLVMIntPredicate::LLVMIntULT, idx, self.i32c(n as i64));
+                        let i = LLVMBuildSelect(b, inb, idx, self.i32c(n as i64), NO_NAME);
+                        let i = LLVMBuildZExt(b, i, self.i64, NO_NAME);
+                        let mut gidx = [self.i64c(0), i];
+                        let slot = LLVMBuildInBoundsGEP2(b, aty, table, gidx.as_mut_ptr(), 2, NO_NAME);
+                        let off = LLVMBuildLoad2(b, self.i64, slot, NO_NAME);
+                        let base = LLVMBuildPtrToInt(b, self.func, self.i64, NO_NAME);
+                        let addr = LLVMBuildAdd(b, base, off, NO_NAME);
+                        let addr = LLVMBuildIntToPtr(b, addr, self.ptr, NO_NAME);
+                        let mut dests: Vec<LLVMBasicBlockRef> = Vec::new();
+                        for &d in depths.iter().chain([&default]) {
+                            let (_, bb, _) = self.branch_info(d);
+                            if !dests.contains(&bb) {
+                                dests.push(bb);
+                            }
+                        }
+                        let ib = LLVMBuildIndirectBr(b, addr, dests.len() as u32);
+                        for bb in dests {
+                            LLVMAddDestination(ib, bb);
+                        }
+                    } else {
+                        let sw = LLVMBuildSwitch(b, idx, dbb, depths.len() as u32);
+                        for (i, &d) in depths.iter().enumerate() {
+                            let (_, bb, _) = self.branch_info(d);
+                            LLVMAddCase(sw, self.i32c(i as i64), bb);
+                        }
                     }
                     self.mark_unreachable();
                 }
