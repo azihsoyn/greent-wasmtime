@@ -10,7 +10,7 @@ Run TypeScript on several cores at once. The guest is QuickJS (quickjs-ng v0.18.
 - tasks (`go()`), a unit lighter than a Worker, and channels between them
 - the speed of one thread
 
-The code is in `guests/quickjs` (`build.sh` and twelve patches) and `src/ts.rs`.
+The code is in `guests/quickjs` (`build.sh` and thirteen patches) and `src/ts.rs`.
 
 ## Workers in wasm (`worker-wasi.patch`)
 
@@ -250,7 +250,7 @@ Deadlocks are reported (`deadlock.patch`), as Go reports "all goroutines are asl
 - A thread waking another takes it off the second count before it runs, so a thread that is woken but not yet running is not counted.
 - A worker is counted by the thread that creates it, before it starts, so a thread still starting counts as running.
 - When the counts are equal, no thread can ever wake another: the program prints `qjs: deadlock: ...` and exits with status 2. The check also runs when a thread ends, since the others may be waiting for it.
-- A thread blocked in `Atomics.wait` is not counted, so such a deadlock is not reported (but nothing is reported wrongly either). The check stops when the main thread ends.
+- The check stops when the main thread ends. (`Atomics.wait` is counted since `channels-2.patch`, below.)
 - A program whose only Worker waits for a message nothing will send used to wait forever; it is now reported too.
 
 ### `select` (`select.patch`)
@@ -289,6 +289,14 @@ A subclass of `Promise`, or a `Symbol.species` that is not `Promise`, still goes
 | channels: round trip between threads | 1.57 µs | 1.39 µs |
 
 test262 (82,220 tests, run natively) gives the same 40 errors before and after.
+
+### More for channels (`channels-2.patch`)
+
+- Strings: a message holds a string's characters (8 or 16 bits each, as QuickJS stores them) instead of its serialized form; `JS_GetStringData` / `JS_NewStringData` read and make them. Sending and receiving a short string on one thread: 0.24 µs → 0.12 µs; 100 characters: 0.29 µs → 0.12 µs.
+- Waking: a new value wakes only receivers, a taken value only the send whose message's turn has come. 8 tasks sending to one receiver (capacity 4): 0.95-1.34 µs → 0.66-1.00 µs per value; one sender to 8 tasks: 1.13-1.36 µs → 0.79-0.91 µs.
+- A channel sent on itself kept itself alive. The channel counts the references to itself held by values in its own queue; when those are all that is left, no thread can reach it, and the queue is freed (500,000 such channels: 104 MB → 24 MB RSS).
+- `length` (values waiting in the buffer, at most the capacity, as Go's `len`) and `capacity`.
+- An `Atomics.wait()` with no time limit counts as waiting in deadlock detection: QuickJS calls hooks (`JS_SetAtomicsWaitHooks`) when it starts waiting, when `Atomics.notify()` wakes it (in the notifying thread), and when it runs again.
 
 ### Values that need no copying (`fast-paths.patch`)
 
@@ -333,4 +341,3 @@ The rest is in `JS_CallInternal`, from the same causes as in docs/13: `pc` is st
 
 - Most of the 118 KB per Worker is one JS runtime: 20 KB for the runtime and atoms, 20 KB for the basic intrinsics, then Promise, qjs:std/os, stacks and more. As long as every Worker has its own runtime, a Worker cannot get near a goroutine. Tasks are the light unit instead.
 - wasi-libc's malloc has one lock, and starting many Workers at once waits on it.
-- A deadlock through `Atomics.wait` is not detected.

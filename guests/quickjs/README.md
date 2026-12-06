@@ -156,11 +156,12 @@ for await (const v of ch) console.log(v);
   were sent, and each goes to one receiver.
 - A channel lives in shared memory with a reference count (like a
   SharedArrayBuffer), and is freed when no thread holds it. A channel that is
-  sent on itself and never received keeps itself alive.
+  sent on itself is freed once only its own queue holds it.
 - A pending `send` or `recv` keeps its thread's event loop running. When
   every thread waits for a channel or a message and nothing outside the
   program can wake any of them (no timer, no file descriptor, no signal
-  handler), the program prints `qjs: deadlock: ...` and exits with status 2,
+  handler; an `Atomics.wait()` with no time limit counts as waiting too), the
+  program prints `qjs: deadlock: ...` and exits with status 2,
   as Go's "all goroutines are asleep" (`deadlock.patch`). This also ends a
   program whose only Worker waits for a message that nothing will send, which
   used to wait forever.
@@ -170,7 +171,9 @@ for await (const v of ch) console.log(v);
   completes it: it marks it done with an atomic compare-and-swap, so that only
   one thread can, and hands the value over directly.
 - WASI only (it wakes threads with the condition variable of
-  `worker-wasi.patch`). Not provided: the capacity or length of a channel.
+  `worker-wasi.patch`).
+- `capacity` is the capacity passed to the constructor; `length` the number
+  of values waiting in the buffer (at most the capacity, as Go's `len`).
 
 `channel.patch` adds to QuickJS:
 
@@ -192,6 +195,14 @@ function reuses its two resume functions between awaits. `await 1` takes
 112 ns instead of 434 ns, calling and awaiting an async function 185 ns
 instead of 485 ns, and `then` 362 ns instead of 640 ns. test262 gives the same
 results.
+
+`channels-2.patch` copies a string in a message as its characters (8 or 16
+bits each) instead of serializing it: sending and receiving a short string on
+one thread takes 0.12 µs instead of 0.24 µs. A change to a channel wakes only
+the waiters it can help (a new value wakes receivers, a taken value the one
+sender whose turn has come): eight tasks sending to one receiver take
+0.66-1.00 µs per value instead of 0.95-1.34 µs, one sender to eight tasks
+0.79-0.91 µs instead of 1.13-1.36 µs.
 
 `fast-paths.patch` keeps a number, boolean, `null` or `undefined` sent in a
 message (`postMessage`, channels, `go`) as is instead of serializing it: such

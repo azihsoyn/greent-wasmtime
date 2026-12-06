@@ -1,0 +1,488 @@
+diff --git a/quickjs-libc.c b/quickjs-libc.c
+index d337447..ac0497f 100644
+--- a/quickjs-libc.c
++++ b/quickjs-libc.c
+@@ -162,6 +162,8 @@ typedef struct {
+     /* a number, boolean, null or undefined is kept as is (data NULL): such a
+        value holds no memory of the runtime, so any thread can use it */
+     JSValue imm;
++    /* a string: 'data' holds its characters, 8 or 16 bits each */
++    int8_t string_width; /* 0: not a string, 1 or 2 */
+ } JSWorkerMessage;
+ 
+ /* The value of a message (which is not freed) */
+@@ -169,6 +171,9 @@ static JSValue js_message_value(JSContext *ctx, JSWorkerMessage *msg)
+ {
+     if (!msg->data)
+         return msg->imm;
++    if (msg->string_width)
++        return JS_NewStringData(ctx, msg->data, msg->data_len / msg->string_width,
++                                msg->string_width == 2);
+     return JS_ReadObject(ctx, msg->data, msg->data_len,
+                          JS_READ_OBJ_SAB | JS_READ_OBJ_REFERENCE);
+ }
+@@ -204,6 +209,7 @@ typedef struct JSWakeup {
+    the count, so a thread woken but not yet running is not counted. When
+    all are counted, none can ever wake another. */
+ static int js_threads_total, js_threads_idle;
++static __thread JSWakeup *js_this_thread_wakeup;
+ static int js_deadlock_check_off; /* the main thread is ending */
+ #endif
+ 
+@@ -3123,8 +3129,8 @@ static void js_free_wakeup(JSWakeup *u)
+ static void js_report_deadlock(void)
+ {
+     fflush(stdout);
+-    fprintf(stderr, "qjs: deadlock: every thread is waiting for a channel or a "
+-            "message, and none of them can wake another\n");
++    fprintf(stderr, "qjs: deadlock: every thread is waiting (for a channel, a "
++            "message or Atomics.wait), and none of them can wake another\n");
+     exit(2);
+ }
+ 
+@@ -3155,6 +3161,34 @@ static void js_wakeup_wait(JSWakeup *u, int timeout_ms, bool alone)
+     js_mutex_unlock(&u->mutex);
+ }
+ 
++/* An Atomics.wait() with no time limit counts as waiting like a thread
++   waiting for a channel: only another thread's Atomics.notify() wakes it. */
++static void *js_atomics_wait_start(void)
++{
++    JSWakeup *u = js_this_thread_wakeup;
++    if (!u)
++        return NULL;
++    js_mutex_lock(&u->mutex);
++    u->idle = true;
++    if (__atomic_add_fetch(&js_threads_idle, 1, __ATOMIC_SEQ_CST) ==
++        __atomic_load_n(&js_threads_total, __ATOMIC_SEQ_CST) &&
++        !__atomic_load_n(&js_deadlock_check_off, __ATOMIC_SEQ_CST))
++        js_report_deadlock();
++    js_mutex_unlock(&u->mutex);
++    return u;
++}
++
++static void js_atomics_woken(void *token)
++{
++    JSWakeup *u = token;
++    js_mutex_lock(&u->mutex);
++    if (u->idle) {
++        u->idle = false;
++        __atomic_sub_fetch(&js_threads_idle, 1, __ATOMIC_SEQ_CST);
++    }
++    js_mutex_unlock(&u->mutex);
++}
++
+ static void js_wakeup_signal(JSWakeup *u)
+ {
+     js_mutex_lock(&u->mutex);
+@@ -4742,6 +4776,11 @@ static void *js_sab_alloc(void *opaque, size_t size)
+     return sab->buf;
+ }
+ 
++#if defined(USE_WORKER) && defined(__wasi__)
++static void js_channel_free_shared(void *ptr);
++static void js_channel_check_reachable(void *ptr, int refs);
++#endif
++
+ static void js_sab_free(void *opaque, void *ptr)
+ {
+     JSSABHeader *sab;
+@@ -4754,6 +4793,11 @@ static void js_sab_free(void *opaque, void *ptr)
+             sab->free_func(sab->buf);
+         free(sab);
+     }
++#if defined(USE_WORKER) && defined(__wasi__)
++    else if (sab->free_func == js_channel_free_shared) {
++        js_channel_check_reachable(sab->buf, ref_count);
++    }
++#endif
+ }
+ 
+ static void js_sab_dup(void *opaque, void *ptr)
+@@ -5102,6 +5146,33 @@ static JSWorkerMessage *js_new_message(JSContext *ctx, JSValueConst val, int kin
+         msg->sab_tab = NULL;
+         msg->sab_tab_len = 0;
+         msg->imm = val;
++        msg->string_width = 0;
++        return msg;
++    }
++    if (JS_IsString(val)) {
++        /* the characters only: no serializer, no atom table */
++        JSValue flat;
++        uint32_t len;
++        bool wide;
++        const void *chars = JS_GetStringData(ctx, val, &flat, &len, &wide);
++        if (!chars)
++            return NULL;
++        data_len = (size_t)len << wide;
++        msg = malloc(sizeof(*msg) + data_len);
++        if (!msg) {
++            JS_FreeValue(ctx, flat);
++            JS_ThrowOutOfMemory(ctx);
++            return NULL;
++        }
++        msg->kind = kind;
++        msg->data = (uint8_t *)(msg + 1);
++        msg->data_len = data_len;
++        memcpy(msg->data, chars, data_len);
++        JS_FreeValue(ctx, flat);
++        msg->sab_tab = NULL;
++        msg->sab_tab_len = 0;
++        msg->imm = JS_UNDEFINED;
++        msg->string_width = 1 + wide;
+         return msg;
+     }
+     data = JS_WriteObject2(ctx, &data_len, val,
+@@ -5120,6 +5191,7 @@ static JSWorkerMessage *js_new_message(JSContext *ctx, JSValueConst val, int kin
+         return NULL;
+     }
+     msg->kind = kind;
++    msg->string_width = 0;
+     msg->sab_tab = (uint8_t **)(msg + 1);
+     msg->sab_tab_len = sab_tab.len;
+     if (sab_tab.len > 0)
+@@ -5165,6 +5237,7 @@ typedef struct {
+     uint64_t sent;  /* number of the last message sent */
+     uint64_t taken; /* messages received */
+     uint64_t receivers; /* receives waiting */
++    int self_refs; /* references to this channel held by values in its own queue (atomic) */
+     bool closed;
+     struct list_head queue;   /* list of JSWorkerMessage.link */
+     struct list_head waiters; /* list of JSChannelWaiter.link */
+@@ -5177,6 +5250,8 @@ typedef struct {
+     struct list_head link; /* in JSChannel.waiters, under its mutex; empty once taken off */
+     JSWakeup *wakeup;      /* the waiting thread's */
+     bool receiver;         /* a recv(): counts in JSChannel.receivers */
++    uint8_t role;          /* JS_CHAN_WAKE_RECV or _SEND: what it waits to do */
++    uint64_t seq;          /* a send(): its message's number, else 0 */
+     struct JSChannelSelect *sel; /* a select's case, else NULL */
+     int index;             /* the case */
+ } JSChannelWaiter;
+@@ -5221,12 +5296,23 @@ static bool js_channel_handoff_send(JSChannel *ch, JSChannelSelect *self,
+                                     JSWorkerMessage *msg);
+ static JSWorkerMessage *js_channel_handoff_recv(JSChannel *ch, JSChannelSelect *self);
+ 
+-/* Wakes the threads that wait on the channel. Called with its mutex held. */
+-static void js_channel_wake(JSChannel *ch)
++#define JS_CHAN_WAKE_RECV 1 /* a value was added, or the channel closed */
++#define JS_CHAN_WAKE_SEND 2 /* a value was taken, or a receiver came */
++
++/* Wakes the threads waiting on the channel to do what 'roles' can now let
++   them do. A send() waits for its own message to be taken, so only the one
++   whose turn has come is woken. Called with its mutex held. */
++static void js_channel_wake(JSChannel *ch, int roles)
+ {
+     struct list_head *el;
+-    list_for_each(el, &ch->waiters)
+-        js_wakeup_signal(list_entry(el, JSChannelWaiter, link)->wakeup);
++    list_for_each(el, &ch->waiters) {
++        JSChannelWaiter *w = list_entry(el, JSChannelWaiter, link);
++        if (!(w->role & roles))
++            continue;
++        if (w->seq && ch->taken + ch->cap < w->seq)
++            continue;
++        js_wakeup_signal(w->wakeup);
++    }
+ }
+ 
+ /* sab free_func: the last reference is gone */
+@@ -5241,6 +5327,46 @@ static void js_channel_free_shared(void *ptr)
+     js_mutex_destroy(&ch->mutex);
+ }
+ 
++/* References to 'ptr' in a message */
++static int js_message_refs(JSWorkerMessage *msg, void *ptr)
++{
++    int n = 0;
++    for (size_t i = 0; i < msg->sab_tab_len; i++)
++        n += msg->sab_tab[i] == ptr;
++    return n;
++}
++
++/* Appends a message to the channel's queue. Called with the mutex held. */
++static void js_channel_enqueue(JSChannel *ch, JSWorkerMessage *msg)
++{
++    list_add_tail(&msg->link, &ch->queue);
++    __atomic_add_fetch(&ch->self_refs, js_message_refs(msg, ch), __ATOMIC_SEQ_CST);
++}
++
++/* A channel sent on itself keeps itself alive. When the only references
++   left are those in its own queue, no thread can reach it: free the queue,
++   which drops them (the last one frees the channel). */
++static void js_channel_check_reachable(void *ptr, int refs)
++{
++    JSChannel *ch = ptr;
++    struct list_head q;
++    if (__atomic_load_n(&ch->self_refs, __ATOMIC_SEQ_CST) != refs)
++        return;
++    /* nothing else holds it, so no other thread can be using it */
++    init_list_head(&q);
++    while (!list_empty(&ch->queue)) {
++        struct list_head *el = ch->queue.next;
++        list_del(el);
++        list_add_tail(el, &q);
++    }
++    __atomic_store_n(&ch->self_refs, 0, __ATOMIC_SEQ_CST);
++    while (!list_empty(&q)) {
++        JSWorkerMessage *msg = list_entry(q.next, JSWorkerMessage, link);
++        list_del(&msg->link);
++        js_free_message(msg); /* may free the channel: not touched after */
++    }
++}
++
+ static void js_channel_finalizer(JSRuntime *rt, JSValueConst val)
+ {
+     JSThreadState *ts = js_get_thread_state(rt);
+@@ -5299,6 +5425,7 @@ static JSValue js_channel_ctor(JSContext *ctx, JSValueConst new_target,
+     js_mutex_init(&ch->mutex);
+     ch->cap = cap;
+     ch->sent = ch->taken = ch->receivers = 0;
++    ch->self_refs = 0;
+     ch->closed = false;
+     init_list_head(&ch->queue);
+     init_list_head(&ch->waiters);
+@@ -5328,8 +5455,9 @@ static JSWorkerMessage *js_channel_take(JSChannel *ch)
+         return NULL;
+     msg = list_entry(ch->queue.next, JSWorkerMessage, link);
+     list_del(&msg->link);
++    __atomic_sub_fetch(&ch->self_refs, js_message_refs(msg, ch), __ATOMIC_SEQ_CST);
+     ch->taken++;
+-    js_channel_wake(ch); /* a send may be done */
++    js_channel_wake(ch, JS_CHAN_WAKE_SEND); /* a send may be done */
+     return msg;
+ }
+ 
+@@ -5385,6 +5513,8 @@ static JSValue js_channel_wait(JSContext *ctx, JSChannel *ch, uint64_t seq)
+     op->sel = NULL;
+     op->w.wakeup = js_dup_wakeup(ts->wakeup);
+     op->w.receiver = !seq;
++    op->w.role = seq ? JS_CHAN_WAKE_SEND : JS_CHAN_WAKE_RECV;
++    op->w.seq = seq;
+     op->w.sel = NULL;
+     op->w.index = 0;
+     op->seq = seq;
+@@ -5393,7 +5523,7 @@ static JSValue js_channel_wait(JSContext *ctx, JSChannel *ch, uint64_t seq)
+     list_add_tail(&op->link, &ts->chan_ops);
+     if (!seq) {
+         ch->receivers++;
+-        js_channel_wake(ch); /* a waiting select's send case may go now */
++        js_channel_wake(ch, JS_CHAN_WAKE_SEND); /* a waiting select's send case may go now */
+     }
+     ts->can_js_os_poll = true;
+     return p;
+@@ -5466,8 +5596,8 @@ static JSValue js_channel_send(JSContext *ctx, JSValueConst this_val,
+         return js_channel_settled(ctx, JS_ThrowTypeError(ctx, "send on a closed channel"));
+     }
+     seq = ++ch->sent;
+-    list_add_tail(&msg->link, &ch->queue);
+-    js_channel_wake(ch); /* a receive may be done */
++    js_channel_enqueue(ch, msg);
++    js_channel_wake(ch, JS_CHAN_WAKE_RECV); /* a receive may be done */
+     if (ch->taken + ch->cap >= seq) {
+         js_mutex_unlock(&ch->mutex);
+         return js_channel_settled(ctx, JS_UNDEFINED);
+@@ -5539,8 +5669,8 @@ static JSValue js_channel_try_send(JSContext *ctx, JSValueConst this_val,
+         return JS_NewBool(ctx, handed);
+     }
+     ch->sent++;
+-    list_add_tail(&msg->link, &ch->queue);
+-    js_channel_wake(ch);
++    js_channel_enqueue(ch, msg);
++    js_channel_wake(ch, JS_CHAN_WAKE_RECV);
+     js_mutex_unlock(&ch->mutex);
+     return JS_TRUE;
+ }
+@@ -5575,7 +5705,7 @@ static JSValue js_channel_close(JSContext *ctx, JSValueConst this_val,
+         return JS_EXCEPTION;
+     js_mutex_lock(&ch->mutex);
+     ch->closed = true;
+-    js_channel_wake(ch);
++    js_channel_wake(ch, JS_CHAN_WAKE_RECV | JS_CHAN_WAKE_SEND);
+     js_mutex_unlock(&ch->mutex);
+     return JS_UNDEFINED;
+ }
+@@ -5733,9 +5863,9 @@ static JSValue js_channel_select_try(JSContext *ctx, JSChannelSelect *sel)
+                 index = i;
+             } else if (ch->sent - ch->taken < ch->cap + ch->receivers) {
+                 ch->sent++;
+-                list_add_tail(&c->msg->link, &ch->queue);
++                js_channel_enqueue(ch, c->msg);
+                 c->msg = NULL;
+-                js_channel_wake(ch);
++                js_channel_wake(ch, JS_CHAN_WAKE_RECV);
+                 index = i;
+             } else if (list_empty(&ch->queue) && js_channel_handoff_send(ch, sel, c->msg)) {
+                 c->msg = NULL;
+@@ -5852,6 +5982,7 @@ static JSChannelSelect *js_channel_select_new(JSContext *ctx, JSValueConst cases
+         js_sab_dup(NULL, ch);
+         c->ch = ch;
+         c->w.wakeup = js_dup_wakeup(ts->wakeup);
++        c->w.role = c->is_send ? JS_CHAN_WAKE_SEND : JS_CHAN_WAKE_RECV;
+         init_list_head(&c->w.link);
+         sel->n = i + 1;
+         if (c->is_send) {
+@@ -5912,7 +6043,7 @@ static JSValue js_channel_select(JSContext *ctx, JSValueConst this_val,
+     /* a select that waited before us may now be able to complete with us */
+     for (int i = 0; i < sel->n; i++) {
+         js_mutex_lock(&sel->c[i].ch->mutex);
+-        js_channel_wake(sel->c[i].ch);
++        js_channel_wake(sel->c[i].ch, JS_CHAN_WAKE_RECV | JS_CHAN_WAKE_SEND);
+         js_mutex_unlock(&sel->c[i].ch->mutex);
+     }
+     list_add_tail(&op->link, &ts->chan_ops);
+@@ -5934,7 +6065,33 @@ static JSValue js_channel_try_select(JSContext *ctx, JSValueConst this_val,
+     return v;
+ }
+ 
++/* capacity: as passed to the constructor */
++static JSValue js_channel_get_capacity(JSContext *ctx, JSValueConst this_val)
++{
++    JSChannel *ch = js_channel_get(ctx, this_val);
++    if (!ch)
++        return JS_EXCEPTION;
++    return JS_NewFloat64(ctx, (double)ch->cap);
++}
++
++/* length: values waiting in the buffer (at most the capacity; as Go's len) */
++static JSValue js_channel_get_length(JSContext *ctx, JSValueConst this_val)
++{
++    JSChannel *ch = js_channel_get(ctx, this_val);
++    uint64_t n;
++    if (!ch)
++        return JS_EXCEPTION;
++    js_mutex_lock(&ch->mutex);
++    n = ch->sent - ch->taken;
++    if (n > ch->cap)
++        n = ch->cap;
++    js_mutex_unlock(&ch->mutex);
++    return JS_NewFloat64(ctx, (double)n);
++}
++
+ static const JSCFunctionListEntry js_channel_proto_funcs[] = {
++    JS_CGETSET_DEF("capacity", js_channel_get_capacity, NULL),
++    JS_CGETSET_DEF("length", js_channel_get_length, NULL),
+     JS_CFUNC_DEF("send", 1, js_channel_send),
+     JS_CFUNC_DEF("recv", 0, js_channel_recv),
+     JS_CFUNC_DEF("trySend", 1, js_channel_try_send),
+@@ -6712,6 +6869,13 @@ void js_std_init_handlers(JSRuntime *rt)
+         exit(1);
+     }
+     init_list_head(&ts->chan_ops);
++    js_this_thread_wakeup = ts->wakeup;
++    {
++        static const JSAtomicsWaitHooks hooks = {
++            js_atomics_wait_start, js_atomics_woken, js_atomics_woken,
++        };
++        JS_SetAtomicsWaitHooks(&hooks);
++    }
+     {
+         /* the first runtime is the main thread's; a worker is counted by
+            the thread that creates it */
+diff --git a/quickjs.c b/quickjs.c
+index 20dead9..af96bf4 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -5621,6 +5621,35 @@ static JSValue js_linearize_string_rope(JSContext *ctx, JSValueConst rope)
+     return JS_EXCEPTION;
+ }
+ 
++/* The characters of a string: 8 bits each, or 16 if *pwide. A rope is
++   joined first; *pflat holds the string the characters belong to, to free
++   once they are no longer used. NULL with an exception. */
++const void *JS_GetStringData(JSContext *ctx, JSValueConst v, JSValue *pflat,
++                             uint32_t *plen, bool *pwide)
++{
++    JSString *p;
++    if (JS_VALUE_GET_TAG(v) == JS_TAG_STRING_ROPE)
++        *pflat = js_linearize_string_rope(ctx, v);
++    else if (JS_VALUE_GET_TAG(v) == JS_TAG_STRING)
++        *pflat = js_dup(v);
++    else
++        *pflat = JS_ThrowTypeError(ctx, "not a string");
++    if (JS_IsException(*pflat))
++        return NULL;
++    p = JS_VALUE_GET_STRING(*pflat);
++    *plen = p->len;
++    *pwide = p->is_wide_char;
++    return strv(p);
++}
++
++/* A string of 'len' characters of 8 bits, or 16 if 'wide' */
++JSValue JS_NewStringData(JSContext *ctx, const void *buf, uint32_t len, bool wide)
++{
++    if (wide)
++        return js_new_string16_len(ctx, buf, len);
++    return js_new_string8_len(ctx, buf, len);
++}
++
+ /* flat string concatenation - used by rope when concatenating short strings */
+ static JSValue JS_ConcatString2(JSContext *ctx, JSValue op1, JSValue op2);
+ 
+@@ -63094,8 +63123,16 @@ typedef struct JSAtomicsWaiter {
+     bool linked;
+     js_cond_t cond;
+     int32_t *ptr;
++    void *token; /* from JSAtomicsWaitHooks.wait_start, or NULL */
+ } JSAtomicsWaiter;
+ 
++static JSAtomicsWaitHooks js_atomics_wait_hooks;
++
++void JS_SetAtomicsWaitHooks(const JSAtomicsWaitHooks *hooks)
++{
++    js_atomics_wait_hooks = *hooks;
++}
++
+ static js_once_t js_atomics_once = JS_ONCE_INIT;
+ static js_mutex_t js_atomics_mutex;
+ static struct list_head js_atomics_waiter_list =
+@@ -63187,10 +63224,15 @@ static JSValue js_atomics_wait(JSContext *ctx,
+     waiter->ptr = ptr;
+     js_cond_init(&waiter->cond);
+     waiter->linked = true;
++    waiter->token = NULL;
+     list_add_tail(&waiter->link, &js_atomics_waiter_list);
+ 
+     if (timeout == INT64_MAX) {
++        if (js_atomics_wait_hooks.wait_start)
++            waiter->token = js_atomics_wait_hooks.wait_start();
+         js_cond_wait(&waiter->cond, &js_atomics_mutex);
++        if (waiter->token)
++            js_atomics_wait_hooks.wait_end(waiter->token);
+         ret = 0;
+     } else {
+         ret = js_cond_timedwait(&waiter->cond, &js_atomics_mutex, timeout * 1e6 /* to ns */);
+@@ -63255,6 +63297,8 @@ static JSValue js_atomics_notify(JSContext *ctx,
+         }
+         list_for_each(el, &waiter_list) {
+             waiter = list_entry(el, JSAtomicsWaiter, link);
++            if (waiter->token)
++                js_atomics_wait_hooks.woken(waiter->token);
+             js_cond_signal(&waiter->cond);
+         }
+         js_mutex_unlock(&js_atomics_mutex);
+diff --git a/quickjs.h b/quickjs.h
+index 8f35c4e..4adf45b 100644
+--- a/quickjs.h
++++ b/quickjs.h
+@@ -935,6 +935,21 @@ JS_EXTERN JSValue JS_NewObject(JSContext *ctx);
+ // takes ownership of the values
+ /* { value, done } with a shape shared by all of them (takes 'val') */
+ JS_EXTERN JSValue JS_NewIteratorResult(JSContext *ctx, JSValue val, bool done);
++/* The characters of a string (8 bits each, or 16 if *pwide), and a string
++   from such characters; JS_GetStringData sets *pflat to free afterwards */
++JS_EXTERN const void *JS_GetStringData(JSContext *ctx, JSValueConst v, JSValue *pflat,
++                                       uint32_t *plen, bool *pwide);
++JS_EXTERN JSValue JS_NewStringData(JSContext *ctx, const void *buf, uint32_t len, bool wide);
++/* Called around an Atomics.wait() with no time limit (all threads):
++   wait_start() before it waits (with the Atomics lock held), returning a
++   token; woken(token) by the thread whose Atomics.notify() wakes it, before
++   it runs; wait_end(token) when it runs again. */
++typedef struct JSAtomicsWaitHooks {
++    void *(*wait_start)(void);
++    void (*woken)(void *token);
++    void (*wait_end)(void *token);
++} JSAtomicsWaitHooks;
++JS_EXTERN void JS_SetAtomicsWaitHooks(const JSAtomicsWaitHooks *hooks);
+ JS_EXTERN JSValue JS_NewObjectFrom(JSContext *ctx, int count,
+                                    const JSAtom *props,
+                                    const JSValue *values);

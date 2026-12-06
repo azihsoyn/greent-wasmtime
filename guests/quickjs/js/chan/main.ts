@@ -119,6 +119,15 @@ import { produce, sum, pong, nested, merge, selectSend, selectRecv, recvOne } fr
     console.log("select-select between tasks", sums[0] + sums[1], sums[2] + sums[3] + sums[4]);
 }
 
+// length and capacity; strings of 8- and 16-bit characters.
+{
+    const c = new Channel<string>(3);
+    c.trySend("abc");
+    c.trySend("日本語 😀");
+    console.log("len/cap", c.length, c.capacity, new Channel().capacity);
+    console.log("strings", c.tryRecv()!.value, c.tryRecv()!.value, c.length);
+}
+
 // A channel sent to a Web Worker.
 {
     const { Channel: C } = await import("qjs:channel");

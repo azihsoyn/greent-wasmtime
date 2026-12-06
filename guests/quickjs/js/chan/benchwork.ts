@@ -9,10 +9,17 @@ export async function echo(ping: Channel<number>, reply: Channel<number>): Promi
     }
 }
 
-// Sends 0 .. n - 1 and closes the channel.
-export async function produce(ch: Channel<number>, n: number): Promise<void> {
+// Sends 0 .. n - 1 and closes the channel (unless told not to).
+export async function produce(ch: Channel<number>, n: number, close = true): Promise<void> {
     for (let i = 0; i < n; i++) await ch.send(i);
-    ch.close();
+    if (close) ch.close();
+}
+
+// Receives until the channel is closed; returns how many.
+export async function drain(ch: Channel<number>): Promise<number> {
+    let n = 0;
+    for await (const _ of ch) n++;
+    return n;
 }
 
 // The same, waiting only when trySend cannot send.
