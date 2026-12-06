@@ -136,6 +136,11 @@ for await (const v of ch) console.log(v);
   values wait (Go's buffered channel). `recv()` returns a Promise of
   `{ value, done }`; `done` is true once the channel is closed and empty.
   `for await` receives until then.
+- `trySend(value)` sends and returns true if that needs no waiting (there is
+  room in the buffer, or a `recv` waits); otherwise it sends nothing and
+  returns false. `tryRecv()` returns `{ value, done }` if that needs no
+  waiting, otherwise `undefined`. Neither creates a Promise:
+  `ch.tryRecv() ?? await ch.recv()` waits only when it has to.
 - `close()` ends the channel: `send` rejects with a TypeError, and receivers
   get the values already sent first. Closing twice does nothing.
 - Values are copied as messages are. A channel itself is passed by reference:
@@ -148,19 +153,31 @@ for await (const v of ch) console.log(v);
 - A pending `send` or `recv` keeps its thread's event loop running. If all of
   them wait on each other, the program hangs (Go reports a deadlock).
 - WASI only (it wakes threads with the condition variable of
-  `worker-wasi.patch`). Not provided: `select`, sends and receives that do not
-  wait, the capacity or length of a channel.
+  `worker-wasi.patch`). Not provided: `select`, the capacity or length of a
+  channel.
 
-`channel.patch` adds `JS_SetSharedObjectClass` to QuickJS: objects of one
-class whose opaque comes from the SharedArrayBuffer allocator are copied by
-reference, as SharedArrayBuffers are. It also fixes `js_std_await`, which
+`channel.patch` adds to QuickJS:
+
+- `JS_SetSharedObjectClass`: objects of one class whose opaque comes from the
+  SharedArrayBuffer allocator are copied by reference, as SharedArrayBuffers
+  are.
+- `JS_NewPromise` and `JS_SettlePromise`: a promise without resolving
+  functions (two function objects fewer), settled as calling one would.
+- `JS_NewIteratorResult`: `{ value, done }` from a shape made once per
+  context, instead of adding two properties to an empty object.
+
+It also fixes `js_std_await`, which
 waited for events after each job even when more jobs were pending, so a
 top-level `await` could wait forever.
 
-On an Apple M5 Pro, a round trip between the main thread and a task on two
-unbuffered channels takes about 2.5 µs (a Worker's `postMessage` round trip:
-1.0 µs); streaming values to the main thread takes about 1.5 µs per value
-unbuffered and 0.85 µs with a capacity of 1024.
+On an Apple M5 Pro (`js/chan/bench.ts`, 2 greent workers):
+
+| | time |
+| --- | --- |
+| round trip between the main thread and a task (two unbuffered channels) | 1.57 µs (a Worker's `postMessage` round trip: 1.0 µs) |
+| `send` and `recv` on one thread | 0.54 µs |
+| `trySend` and `tryRecv` on one thread | 0.23 µs |
+| values from a task to the main thread (capacity 1,024) | 0.51 µs each, 0.35 µs with `trySend` / `tryRecv` first |
 
 ```sh
 WASI_SDK=/path/to/wasi-sdk-34.0-arm64-macos guests/quickjs/build.sh
