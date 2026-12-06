@@ -127,9 +127,11 @@ fi
 # qjs:channel: unbuffered and buffered channels between tasks, ping-pong, a
 # channel in a message on a channel, close(), trySend/tryRecv, select/trySelect,
 # and a channel sent to a Web Worker.
+# Deadlock detection: the main thread, and two tasks, waiting for channels
+# nobody can send on are reported (exit 2); tasks a timer will wake are not.
 if [ -f "$QJS" ]; then
   for w in 1 4; do
-    for wl in test_worker atomics deep ts-workers ts-throws ts-enum lazy lazy-bindings lazy-message web web-terminate web-error-top web-error-handler tasks node chan; do
+    for wl in test_worker atomics deep ts-workers ts-throws ts-enum lazy lazy-bindings lazy-message web web-terminate web-error-top web-error-handler tasks node chan deadlock; do
       runs=$((runs + 1))
       case $wl in
         test_worker) out=$(cd guests/quickjs/src/tests && run --workers $w --dir . ../../out/qjs.wasm test_worker.js && echo ok); want=ok ;;
@@ -161,9 +163,13 @@ if [ -f "$QJS" ]; then
             "select-select same thread 0 a" "select send, then recv in a task z 0" "trySend to a waiting select true t" \
             'tryRecv from a waiting select {"value":"u","done":false} 0' "select-select between tasks 600 389700" \
             "web worker 5050 true") ;;
+        deadlock) out=$(cd guests/quickjs/js/chan && for f in deadlock-main.ts deadlock-tasks.ts deadlock-not.ts; do run --workers $w --dir . ../../out/qjs.wasm $f; echo "exit $?"; done)
+          want=$(printf '%s\n' "waiting" "qjs: deadlock: every thread is waiting for a channel or a message, and none of them can wake another" "exit 2" \
+            "waiting" "qjs: deadlock: every thread is waiting for a channel or a message, and none of them can wake another" "exit 2" \
+            "relayed 42 relay done" "exit 0") ;;
       esac
       # tasks, node, chan: the whole output; the others: one line of it
-      case $wl in tasks|node|chan) whole=1 ;; *) whole=0 ;; esac
+      case $wl in tasks|node|chan|deadlock) whole=1 ;; *) whole=0 ;; esac
       if { [ $whole = 1 ] && [ "$out" != "$want" ]; } ||
         { [ $whole = 0 ] && ! printf '%s\n' "$out" | grep -qxF "$want"; }; then
         fails=$((fails + 1))

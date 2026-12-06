@@ -157,8 +157,13 @@ for await (const v of ch) console.log(v);
 - A channel lives in shared memory with a reference count (like a
   SharedArrayBuffer), and is freed when no thread holds it. A channel that is
   sent on itself and never received keeps itself alive.
-- A pending `send` or `recv` keeps its thread's event loop running. If all of
-  them wait on each other, the program hangs (Go reports a deadlock).
+- A pending `send` or `recv` keeps its thread's event loop running. When
+  every thread waits for a channel or a message and nothing outside the
+  program can wake any of them (no timer, no file descriptor, no signal
+  handler), the program prints `qjs: deadlock: ...` and exits with status 2,
+  as Go's "all goroutines are asleep" (`deadlock.patch`). This also ends a
+  program whose only Worker waits for a message that nothing will send, which
+  used to wait forever.
 - A send case of a `select` can go when the buffer has room, a `recv()`
   waits, or another `select` waits with a receive case on the channel (and the
   other way round), as in Go. The thread that finds the waiting `select`

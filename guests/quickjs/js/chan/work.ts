@@ -63,3 +63,10 @@ export async function selectRecv(ch: Channel<number>, n: number): Promise<number
 export async function recvOne(ch: Channel<string>): Promise<string> {
     return (await ch.recv()).value!;
 }
+
+// Receives one value on 'from' and sends it plus one on 'to'.
+export async function relay(from: Channel<number>, to: Channel<number>): Promise<string> {
+    const { value } = await from.recv();
+    await to.send(value! + 1);
+    return "relay done";
+}
