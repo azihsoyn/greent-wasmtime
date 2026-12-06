@@ -54,6 +54,19 @@ import { produce, sum, pong, nested } from "./work.ts";
     try { new Channel(-1); } catch (e) { console.log("capacity -1:", (e as Error).name); }
 }
 
+// Sends and receives that do not wait.
+{
+    const un = new Channel<number>();
+    console.log("unbuffered try", un.trySend(1), un.tryRecv());
+    const r = un.recv();
+    console.log("with a receiver", un.trySend(2), un.trySend(3), (await r).value);
+    const ch = new Channel<number>(1);
+    console.log("buffered try", ch.trySend(1), ch.trySend(2), JSON.stringify(ch.tryRecv()), ch.tryRecv());
+    ch.close();
+    console.log("closed try", JSON.stringify(ch.tryRecv()));
+    try { ch.trySend(4); } catch (e) { console.log("trySend after close:", (e as Error).name); }
+}
+
 // A channel sent to a Web Worker.
 {
     const { Channel: C } = await import("qjs:channel");

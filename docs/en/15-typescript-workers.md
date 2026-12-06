@@ -211,23 +211,39 @@ for await (const v of ch) console.log(v);
 ```
 
 - `send(value)` resolves when the value has been received, or right away while fewer than the capacity wait. `recv()` gives `{ value, done }`, and `for await` receives until the channel is closed and empty.
+- `trySend(value)` and `tryRecv()` do the same only if that needs no waiting, and create no Promise: `ch.tryRecv() ?? await ch.recv()` waits only when it has to.
 - The channel lives in linear memory, which all threads share. Values are copied in and out of it as messages are, but the channel itself is passed by reference: through `go`, `postMessage` or another channel, every thread sees the same one.
   - QuickJS copies a SharedArrayBuffer by reference, with a reference count. `channel.patch` adds `JS_SetSharedObjectClass`, so that objects of one more class are copied the same way. The channel is freed when no thread holds it.
 - A thread waiting on a channel sleeps on the condition variable from `worker-wasi.patch`, the same one messages wake. Every send, receive and close wakes the threads that wait on that channel.
 - QuickJS's `js_std_await` (a top-level `await`) waited for events after each job, even with more jobs pending. With a task still running, it could wait forever after its promise was already settled. It now waits only when no job is left.
 
-Apple M5 Pro:
+### Making channels faster
 
-| | time |
+The first version took 2.5 µs for a round trip, 2.5 times a `postMessage` round trip. A profile on an arm64 runner (`scripts/profile-ci.py qjs-chan`) showed where the cycles went:
+
+| | share of a round trip |
 | --- | --- |
-| round trip between the main thread and a task (two unbuffered channels) | about 2.5 µs |
-| for comparison: round trip of a Worker's `postMessage` | 1.0 µs |
-| values streamed to the main thread, unbuffered | about 1.5 µs per value |
-| values streamed, capacity 1,024 | about 0.85 µs per value |
+| creating and freeing objects, adding properties | about 39% |
+| Promise internals (resolving functions, reactions, finalizers) | about 8% |
+| locks and condition variables | about 10% |
+| running JS (`JS_CallInternal`) | about 7% |
 
-A round trip is slower than with `postMessage`; it has not been profiled yet. Each of its four operations creates a Promise and a `{ value, done }` object. An unbuffered send also resolves only after a second wakeup, once the value has been taken.
+Threads and locks were not the cost. Each send and receive created a Promise with two resolving functions, the `await` on it created more, and each receive built `{ value, done }` by adding two properties to an empty object. Four changes, in order (Apple M5 Pro, 2 greent workers, `guests/quickjs/js/chan/bench.ts`):
 
-Not provided: `select`, sends and receives that do not wait, and detecting a deadlock (Go reports one; here the program waits).
+| | `send` + `recv` on one thread | round trip between threads |
+| --- | --- | --- |
+| first version | 1.00 µs | 2.50 µs |
+| A. promises without resolving functions (`JS_NewPromise`, `JS_SettlePromise`) | 0.63 µs | 1.84 µs |
+| B. `{ value, done }` from a shape made once (`JS_NewIteratorResult`) | 0.55 µs | 1.58 µs |
+| C. a message in one block of memory instead of two or three | 0.54 µs | 1.57 µs |
+| D. `trySend` / `tryRecv` (no Promise) | 0.23 µs | - |
+
+- A: QuickJS settles a promise through its resolving functions, two function objects made with every promise. A channel settles its own promises, so it makes them without those functions and settles them directly, doing what a resolving function would (including following a thenable).
+- C made no measurable difference, but leaves fewer failure paths.
+- Values sent from a task to the main thread (capacity 1,024) take 0.51 µs each, and 0.35 µs when both ends try `trySend` / `tryRecv` first.
+- A round trip is still 1.6 times a `postMessage` round trip (1.0 µs): it has four operations, each with a Promise and an `await`, where `postMessage` has two messages and two event handlers.
+
+Not provided: `select`, and detecting a deadlock (Go reports one; here the program waits).
 
 ## The speed of one thread
 
