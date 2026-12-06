@@ -1,5 +1,5 @@
 diff --git a/quickjs-libc.c b/quickjs-libc.c
-index 44c611d..3c3d90c 100644
+index 44c611d..55eda86 100644
 --- a/quickjs-libc.c
 +++ b/quickjs-libc.c
 @@ -238,6 +238,8 @@ typedef struct JSThreadState {
@@ -137,7 +137,7 @@ index 44c611d..3c3d90c 100644
   fail:
      if (msg) {
          free(msg->data);
-@@ -5060,9 +5079,434 @@ static int js_worker_post(JSContext *ctx, JSWorkerMessagePipe *ps,
+@@ -5060,9 +5079,425 @@ static int js_worker_post(JSContext *ctx, JSWorkerMessagePipe *ps,
      js_free(ctx, data);
      js_free(ctx, sab_tab.tab);
      JS_ThrowOutOfMemory(ctx);
@@ -183,7 +183,7 @@ index 44c611d..3c3d90c 100644
 +    JSChannel *ch;              /* a reference */
 +    JSWakeup *wakeup;           /* the waiting thread's */
 +    uint64_t seq;               /* a send: its message's number; a receive: 0 */
-+    JSValue resolve, reject;
++    JSValue promise;            /* settled with JS_SettlePromise */
 +} JSChannelOp;
 +
 +static void js_wakeup_signal(JSWakeup *u)
@@ -330,17 +330,13 @@ index 44c611d..3c3d90c 100644
 +/* A Promise settled with the value, or rejected with the exception */
 +static JSValue js_channel_settled(JSContext *ctx, JSValue v)
 +{
-+    JSValue funcs[2], p, r;
++    JSValue p;
 +    bool failed = JS_IsException(v);
 +    if (failed)
 +        v = JS_GetException(ctx);
-+    p = JS_NewPromiseCapability(ctx, funcs);
-+    if (!JS_IsException(p)) {
-+        r = JS_Call(ctx, funcs[failed], JS_UNDEFINED, 1, (JSValueConst *)&v);
-+        JS_FreeValue(ctx, r);
-+        JS_FreeValue(ctx, funcs[0]);
-+        JS_FreeValue(ctx, funcs[1]);
-+    }
++    p = JS_NewPromise(ctx);
++    if (!JS_IsException(p))
++        JS_SettlePromise(ctx, p, v, failed);
 +    JS_FreeValue(ctx, v);
 +    return p;
 +}
@@ -349,11 +345,11 @@ index 44c611d..3c3d90c 100644
 +static JSValue js_channel_wait(JSContext *ctx, JSChannel *ch, uint64_t seq)
 +{
 +    JSThreadState *ts = js_get_thread_state(JS_GetRuntime(ctx));
-+    JSValue funcs[2], p;
++    JSValue p;
 +    JSChannelOp *op = js_malloc(ctx, sizeof(*op));
 +    if (!op)
 +        return JS_EXCEPTION;
-+    p = JS_NewPromiseCapability(ctx, funcs);
++    p = JS_NewPromise(ctx);
 +    if (JS_IsException(p)) {
 +        js_free(ctx, op);
 +        return p;
@@ -362,8 +358,7 @@ index 44c611d..3c3d90c 100644
 +    op->ch = ch;
 +    op->wakeup = js_dup_wakeup(ts->wakeup);
 +    op->seq = seq;
-+    op->resolve = funcs[0];
-+    op->reject = funcs[1];
++    op->promise = JS_DupValue(ctx, p);
 +    list_add_tail(&op->chan_link, &ch->waiters);
 +    list_add_tail(&op->link, &ts->chan_ops);
 +    ts->can_js_os_poll = true;
@@ -378,8 +373,7 @@ index 44c611d..3c3d90c 100644
 +    js_mutex_unlock(&ch->mutex);
 +    list_del(&op->link);
 +    js_free_wakeup(op->wakeup);
-+    JS_FreeValueRT(rt, op->resolve);
-+    JS_FreeValueRT(rt, op->reject);
++    JS_FreeValueRT(rt, op->promise);
 +    js_sab_free(NULL, ch);
 +    js_free_rt(rt, op);
 +}
@@ -490,8 +484,8 @@ index 44c611d..3c3d90c 100644
 +        JSChannelOp *op = list_entry(el, JSChannelOp, link);
 +        JSChannel *ch = op->ch;
 +        JSWorkerMessage *msg = NULL;
-+        JSValue v, r;
-+        bool done;
++        JSValue v;
++        bool done, failed;
 +
 +        js_mutex_lock(&ch->mutex);
 +        if (op->seq) {
@@ -504,13 +498,10 @@ index 44c611d..3c3d90c 100644
 +        if (!done)
 +            continue;
 +        v = op->seq ? JS_UNDEFINED : js_channel_received(ctx, msg);
-+        if (JS_IsException(v)) {
++        failed = JS_IsException(v);
++        if (failed)
 +            v = JS_GetException(ctx);
-+            r = JS_Call(ctx, op->reject, JS_UNDEFINED, 1, (JSValueConst *)&v);
-+        } else {
-+            r = JS_Call(ctx, op->resolve, JS_UNDEFINED, 1, (JSValueConst *)&v);
-+        }
-+        JS_FreeValue(ctx, r);
++        JS_SettlePromise(ctx, op->promise, v, failed);
 +        JS_FreeValue(ctx, v);
 +        js_channel_free_op(rt, op);
 +        ret = 1;
@@ -573,7 +564,7 @@ index 44c611d..3c3d90c 100644
  static bool js_worker_terminating(JSThreadState *ts)
  {
      return ts->recv_pipe &&
-@@ -5781,6 +6225,10 @@ void js_std_init_handlers(JSRuntime *rt)
+@@ -5781,6 +6216,10 @@ void js_std_init_handlers(JSRuntime *rt)
          fprintf(stderr, "Could not allocate memory for the worker");
          exit(1);
      }
@@ -584,7 +575,7 @@ index 44c611d..3c3d90c 100644
  #endif
  
      js_set_thread_state(rt, ts);
-@@ -5860,6 +6308,8 @@ void js_std_free_handlers(JSRuntime *rt)
+@@ -5860,6 +6299,8 @@ void js_std_free_handlers(JSRuntime *rt)
      js_free_message_pipe(ts->recv_pipe);
      js_free_message_pipe(ts->send_pipe);
  #ifdef __wasi__
@@ -593,7 +584,7 @@ index 44c611d..3c3d90c 100644
      js_free_wakeup(ts->wakeup);
  #endif
  #endif
-@@ -6072,10 +6522,13 @@ JSValue js_std_await(JSContext *ctx, JSValue obj)
+@@ -6072,10 +6513,13 @@ JSValue js_std_await(JSContext *ctx, JSValue obj)
              if (err < 0) {
                  js_std_dump_error(ctx1);
              }
@@ -611,7 +602,7 @@ index 44c611d..3c3d90c 100644
              /* not a promise */
              ret = obj;
 diff --git a/quickjs.c b/quickjs.c
-index 60ff9c5..40afa84 100644
+index 60ff9c5..005904f 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -434,6 +434,9 @@ struct JSRuntime {
@@ -726,8 +717,111 @@ index 60ff9c5..40afa84 100644
      case BC_TAG_REGEXP:
          obj = JS_ReadRegExp(s);
          break;
+@@ -56072,6 +56128,9 @@ static void js_promise_resolve_function_mark(JSRuntime *rt, JSValueConst val,
+     }
+ }
+ 
++static void js_promise_resolve_value(JSContext *ctx, JSValueConst promise,
++                                     JSValueConst resolution, bool is_reject);
++
+ static JSValue js_promise_resolve_function_call(JSContext *ctx,
+                                                 JSValueConst func_obj,
+                                                 JSValueConst this_val,
+@@ -56080,9 +56139,7 @@ static JSValue js_promise_resolve_function_call(JSContext *ctx,
+ {
+     JSObject *p = JS_VALUE_GET_OBJ(func_obj);
+     JSPromiseFunctionData *s;
+-    JSValueConst args[3];
+     JSValueConst resolution;
+-    JSValue then;
+     bool is_reject;
+ 
+     s = p->u.promise_function_data;
+@@ -56094,6 +56151,17 @@ static JSValue js_promise_resolve_function_call(JSContext *ctx,
+         resolution = argv[0];
+     else
+         resolution = JS_UNDEFINED;
++    js_promise_resolve_value(ctx, s->promise, resolution, is_reject);
++    return JS_UNDEFINED;
++}
++
++/* What a resolving function does once: fulfill, reject, or follow a thenable */
++static void js_promise_resolve_value(JSContext *ctx, JSValueConst promise,
++                                     JSValueConst resolution, bool is_reject)
++{
++    JSValueConst args[3];
++    JSValue then;
++
+ #ifdef ENABLE_DUMPS // JS_DUMP_PROMISE
+     if (check_dump_flag(ctx->rt, JS_DUMP_PROMISE)) {
+         printf("js_promise_resolving_function_call: is_reject=%d resolution=", is_reject);
+@@ -56103,7 +56171,7 @@ static JSValue js_promise_resolve_function_call(JSContext *ctx,
+ #endif
+     if (is_reject || !JS_IsObject(resolution)) {
+         goto done;
+-    } else if (js_same_value(ctx, resolution, s->promise)) {
++    } else if (js_same_value(ctx, resolution, promise)) {
+         JS_ThrowTypeError(ctx, "promise self resolution");
+         goto fail_reject;
+     }
+@@ -56112,20 +56180,19 @@ static JSValue js_promise_resolve_function_call(JSContext *ctx,
+         JSValue error;
+     fail_reject:
+         error = JS_GetException(ctx);
+-        fulfill_or_reject_promise(ctx, s->promise, error, true);
++        fulfill_or_reject_promise(ctx, promise, error, true);
+         JS_FreeValue(ctx, error);
+     } else if (!JS_IsFunction(ctx, then)) {
+         JS_FreeValue(ctx, then);
+     done:
+-        fulfill_or_reject_promise(ctx, s->promise, resolution, is_reject);
++        fulfill_or_reject_promise(ctx, promise, resolution, is_reject);
+     } else {
+-        args[0] = s->promise;
++        args[0] = promise;
+         args[1] = resolution;
+         args[2] = then;
+         JS_EnqueueJob(ctx, js_promise_resolve_thenable_job, 3, args);
+         JS_FreeValue(ctx, then);
+     }
+-    return JS_UNDEFINED;
+ }
+ 
+ static void js_promise_finalizer(JSRuntime *rt, JSValueConst val)
+@@ -56191,7 +56258,8 @@ static JSValue js_promise_new(JSContext *ctx, JSValueConst new_target,
+     init_list_head(&s->promise_reactions[1]);
+     s->promise_result = JS_UNDEFINED;
+     JS_SetOpaqueInternal(obj, s);
+-    if (js_create_resolving_functions(ctx, resolving_funcs, obj)) {
++    /* JS_NewPromise: no resolving functions */
++    if (resolving_funcs && js_create_resolving_functions(ctx, resolving_funcs, obj)) {
+         JS_FreeValue(ctx, obj);
+         return JS_EXCEPTION;
+     }
+@@ -56301,6 +56369,21 @@ JSValue JS_NewPromiseCapability(JSContext *ctx, JSValue *resolving_funcs)
+     return js_new_promise_capability(ctx, resolving_funcs, JS_UNDEFINED);
+ }
+ 
++/* A pending promise without resolving functions: settle it with
++   JS_SettlePromise, once. */
++JSValue JS_NewPromise(JSContext *ctx)
++{
++    return js_promise_new(ctx, JS_UNDEFINED, NULL);
++}
++
++/* Does what calling a resolving function of 'promise' does: rejects it, or
++   resolves it with 'value' (following a thenable). */
++void JS_SettlePromise(JSContext *ctx, JSValueConst promise, JSValueConst value,
++                      bool is_reject)
++{
++    js_promise_resolve_value(ctx, promise, value, is_reject);
++}
++
+ JSValue JS_PromiseThen(JSContext *ctx, JSValueConst promise,
+                        JSValueConst on_fulfilled,
+                        JSValueConst on_rejected)
 diff --git a/quickjs.h b/quickjs.h
-index 1324066..1aacb10 100644
+index 1324066..7ea81d4 100644
 --- a/quickjs.h
 +++ b/quickjs.h
 @@ -1140,6 +1140,12 @@ typedef struct {
@@ -743,3 +837,15 @@ index 1324066..1aacb10 100644
  
  typedef enum JSPromiseStateEnum {
      // argument to JS_PromiseState() was not in fact a promise
+@@ -1150,6 +1156,11 @@ typedef enum JSPromiseStateEnum {
+ } JSPromiseStateEnum;
+ 
+ JS_EXTERN JSValue JS_NewPromiseCapability(JSContext *ctx, JSValue *resolving_funcs);
++/* A pending promise with no resolving functions; JS_SettlePromise settles it
++   (once) as calling one of them would. */
++JS_EXTERN JSValue JS_NewPromise(JSContext *ctx);
++JS_EXTERN void JS_SettlePromise(JSContext *ctx, JSValueConst promise,
++                                JSValueConst value, bool is_reject);
+ JS_EXTERN JSValue JS_PromiseThen(JSContext *ctx, JSValueConst promise,
+                                 JSValueConst on_fulfilled,
+                                 JSValueConst on_rejected);
