@@ -1,3 +1,4 @@
+import { select } from "qjs:tasks";
 import type { Channel } from "qjs:tasks";
 
 // Sends from, from + 1, ..., to - 1, then returns how many it sent.
@@ -26,4 +27,21 @@ export async function pong(ping: Channel<number>, reply: Channel<number>): Promi
 export async function nested(outer: Channel<{ ch: Channel<string> }>): Promise<void> {
     const { value } = await outer.recv();
     await value!.ch.send("through a channel in a message");
+}
+
+// Receives from both channels until both are closed; returns the sums.
+export async function merge(a: Channel<number>, b: Channel<number>): Promise<string> {
+    const sums = [0, 0];
+    let open = [a, b];
+    const idx = [0, 1];
+    while (open.length > 0) {
+        const r = await select(open);
+        if (r.done) {
+            open = open.filter((_, i) => i !== r.index);
+            idx.splice(r.index, 1);
+        } else {
+            sums[idx[r.index]] += r.value as number;
+        }
+    }
+    return sums.join(" ");
 }

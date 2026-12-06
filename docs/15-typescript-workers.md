@@ -10,7 +10,7 @@ TypeScript を複数のコアで並列に動かす。題材は QuickJS（quickjs
 - Worker より軽い単位のタスク（`go()`）と、タスク同士のチャネル
 - スレッド 1 本あたりの速さ
 
-コードは `guests/quickjs`（`build.sh` と 9 つのパッチ）と `src/ts.rs`。
+コードは `guests/quickjs`（`build.sh` と 10 個のパッチ）と `src/ts.rs`。
 
 ## Worker を wasm で動かす（`worker-wasi.patch`）
 
@@ -244,7 +244,21 @@ for await (const v of ch) console.log(v);
 - タスクからメインスレッドへ値を流すと（容量 1,024）、1 個あたり 0.51 µs、両側で先に `trySend` / `tryRecv` を試すと 0.35 µs。
 - 往復は今も `postMessage` の往復（1.0 µs）の 1.6 倍ある。往復には操作が 4 つあり、それぞれに Promise と `await` がある。`postMessage` はメッセージ 2 つとイベントのハンドラ 2 回で済む。
 
-次のものは無い: `select`、デッドロックの検出（Go は報告するが、ここではプログラムが待ち続ける）。
+デッドロックは検出しない（Go は報告するが、ここではプログラムが待ち続ける）。
+
+### `select`（`select.patch`）
+
+```ts
+import { select, trySelect } from "qjs:tasks";
+const r = await select([jobs, quit, [results, value]]);
+// r.index: 成立した候補の番号。r.value と r.done は recv() と同じ
+```
+
+- 一覧のチャネルは受信、`[チャネル, 値]` は送信の候補になる。`select` は、どれかの候補が成立できるまで待ち、その 1 つだけを行う。複数成立できるときは、Go と同じくランダムに 1 つ選ぶ。
+- `trySelect` は待たない。成立できる候補が無ければ `undefined` を返す（Go の `default`）。
+- 待っている間、`select` は各チャネルの待ち一覧に載り、どれかのチャネルが変わるたびにスレッドが確かめ直す。チャネルのロックはアドレスの順に取るので、同じチャネルを使う 2 つの `select` が互いに止め合うことはない。
+- 送信の候補は、バッファに空きがあるか `recv()` が待っていれば成立する。待っている `select` は受け手に数えない。そのため、バッファなしのチャネルへの送信の候補と、別の `select` の同じチャネルからの受信の候補は、両方が待っている間は出会わない（Go は出会わせる）。
+- 1 本のスレッドで `trySend` と 2 本のチャネルの `select` を 1 回ずつ行うと 0.60 µs（`send` と `recv` は 0.45 µs）。
 
 ### `await` を速くする（`promises.patch`）
 
@@ -296,4 +310,4 @@ arm64 のランナーでのネイティブとの差（どちらも `ENABLE_DUMPS
 
 - Worker 1 個あたり約 118 KB の大半は、JS のランタイム 1 つ分だ。内訳は、ランタイムと atom で 20 KB、基本の組み込みで 20 KB、Promise、qjs:std/os、スタックなど。Worker ごとにランタイムを持つ限り、Worker は goroutine には届かない。軽い単位はタスクが受け持つ。
 - wasi-libc の malloc はロックが 1 本で、Worker を一度にたくさん作ると、そこで待つ。
-- チャネルには `select` が無く、デッドロックも検出しない。
+- チャネルのデッドロックは検出しない。バッファなしのチャネルへの `select` の送信の候補は、別の `select` の受信の候補と出会わない。

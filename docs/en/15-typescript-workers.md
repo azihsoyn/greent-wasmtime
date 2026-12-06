@@ -10,7 +10,7 @@ Run TypeScript on several cores at once. The guest is QuickJS (quickjs-ng v0.18.
 - tasks (`go()`), a unit lighter than a Worker, and channels between them
 - the speed of one thread
 
-The code is in `guests/quickjs` (`build.sh` and nine patches) and `src/ts.rs`.
+The code is in `guests/quickjs` (`build.sh` and ten patches) and `src/ts.rs`.
 
 ## Workers in wasm (`worker-wasi.patch`)
 
@@ -244,7 +244,21 @@ Threads and locks were not the cost. Each send and receive created a Promise wit
 - Values sent from a task to the main thread (capacity 1,024) take 0.51 µs each, and 0.35 µs when both ends try `trySend` / `tryRecv` first.
 - A round trip is still 1.6 times a `postMessage` round trip (1.0 µs): it has four operations, each with a Promise and an `await`, where `postMessage` has two messages and two event handlers.
 
-Not provided: `select`, and detecting a deadlock (Go reports one; here the program waits).
+Not detected: a deadlock (Go reports one; here the program waits).
+
+### `select` (`select.patch`)
+
+```ts
+import { select, trySelect } from "qjs:tasks";
+const r = await select([jobs, quit, [results, value]]);
+// r.index: which case went; r.value and r.done as from recv()
+```
+
+- A channel in the list is a receive, `[channel, value]` a send. `select` waits until one case can go and does only that one. If several can go, it picks one at random, as Go does.
+- `trySelect` does not wait: it returns `undefined` if no case can go (Go's `default`).
+- While it waits, a `select` is on the waiting list of each of its channels, and the thread checks it again whenever one of them changes. It locks its channels in address order, so two selects over the same channels cannot lock each other out.
+- A send case goes when the buffer has room or a `recv()` waits. A waiting `select` does not count as a receiver. So a send case on an unbuffered channel and a receive case of another `select` on that channel do not meet while both wait; Go matches them.
+- `trySend` and a `select` over two channels on one thread take 0.60 µs (a `send` and a `recv`: 0.45 µs).
 
 ### Faster `await` (`promises.patch`)
 
@@ -296,4 +310,4 @@ The rest is in `JS_CallInternal`, from the same causes as in docs/13: `pc` is st
 
 - Most of the 118 KB per Worker is one JS runtime: 20 KB for the runtime and atoms, 20 KB for the basic intrinsics, then Promise, qjs:std/os, stacks and more. As long as every Worker has its own runtime, a Worker cannot get near a goroutine. Tasks are the light unit instead.
 - wasi-libc's malloc has one lock, and starting many Workers at once waits on it.
-- Channels have no `select`, and a deadlock is not detected.
+- A deadlock of channels is not detected, and a send case of a `select` on an unbuffered channel does not meet a receive case of another `select`.

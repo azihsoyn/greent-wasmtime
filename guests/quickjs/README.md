@@ -141,6 +141,13 @@ for await (const v of ch) console.log(v);
   returns false. `tryRecv()` returns `{ value, done }` if that needs no
   waiting, otherwise `undefined`. Neither creates a Promise:
   `ch.tryRecv() ?? await ch.recv()` waits only when it has to.
+- `select(cases)` (`select.patch`) waits until one case can go and does it,
+  as Go's `select`: a channel in `cases` is a receive, `[channel, value]` a
+  send. It returns a Promise of `{ index, value, done }` (`value` and `done`
+  as from `recv()`; a send gives `done: false`). If several cases can go, one
+  is chosen at random. `trySelect(cases)` does the same without waiting and
+  returns `undefined` if no case can go (Go's `default`). Both are exported by
+  `qjs:channel` and `qjs:tasks`.
 - `close()` ends the channel: `send` rejects with a TypeError, and receivers
   get the values already sent first. Closing twice does nothing.
 - Values are copied as messages are. A channel itself is passed by reference:
@@ -152,9 +159,12 @@ for await (const v of ch) console.log(v);
   sent on itself and never received keeps itself alive.
 - A pending `send` or `recv` keeps its thread's event loop running. If all of
   them wait on each other, the program hangs (Go reports a deadlock).
+- A send case of a `select` can go when the buffer has room or a `recv()`
+  waits; a waiting `select` does not count as a receiver, so a send case on an
+  unbuffered channel and a receive case of another `select` on it do not meet
+  while both wait (Go matches them).
 - WASI only (it wakes threads with the condition variable of
-  `worker-wasi.patch`). Not provided: `select`, the capacity or length of a
-  channel.
+  `worker-wasi.patch`). Not provided: the capacity or length of a channel.
 
 `channel.patch` adds to QuickJS:
 
@@ -189,6 +199,7 @@ On an Apple M5 Pro (`js/chan/bench.ts`, 2 greent workers):
 | `send` and `recv` on one thread | 0.45 µs |
 | `trySend` and `tryRecv` on one thread | 0.23 µs |
 | values from a task to the main thread (capacity 1,024) | 0.48 µs each, 0.34 µs with `trySend` / `tryRecv` first |
+| `trySend` and a `select` over two channels on one thread | 0.60 µs |
 
 ```sh
 WASI_SDK=/path/to/wasi-sdk-34.0-arm64-macos guests/quickjs/build.sh

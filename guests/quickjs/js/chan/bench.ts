@@ -1,10 +1,11 @@
-// Channel timings: bench.ts [roundtrip|local|local-try|stream|stream-try] N
+// Channel timings: bench.ts [roundtrip|local|local-try|stream|stream-try|select] N
 //   roundtrip: N round trips between this thread and a task (two unbuffered channels)
 //   local: N sends and receives on one thread (a buffered channel, nothing waits)
 //   local-try: the same with trySend and tryRecv
 //   stream: N values from a task to this thread (capacity 1,024)
 //   stream-try: the same, trying trySend and tryRecv before waiting
-import { go, Channel } from "qjs:tasks";
+//   select: N sends on one thread, each received with select over two channels
+import { go, Channel, select } from "qjs:tasks";
 import { echo, produce, produceTry } from "./benchwork.ts";
 
 const mode = scriptArgs[1] ?? "roundtrip", N = +(scriptArgs[2] ?? 100000);
@@ -29,6 +30,12 @@ if (mode === "roundtrip") {
     for (let i = 0; i < N; i++) {
         ch.trySend(i);
         ch.tryRecv();
+    }
+} else if (mode === "select") {
+    const a = new Channel<number>(1), b = new Channel<number>(1);
+    for (let i = 0; i < N; i++) {
+        (i & 1 ? a : b).trySend(i);
+        await select([a, b]);
     }
 } else {
     const ch = new Channel<number>(1024);
