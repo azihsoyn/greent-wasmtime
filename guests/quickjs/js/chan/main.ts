@@ -1,5 +1,5 @@
-import { go, Channel } from "qjs:tasks";
-import { produce, sum, pong, nested } from "./work.ts";
+import { go, Channel, select, trySelect } from "qjs:tasks";
+import { produce, sum, pong, nested, merge } from "./work.ts";
 
 // One producer, unbuffered, consumed here.
 {
@@ -65,6 +65,40 @@ import { produce, sum, pong, nested } from "./work.ts";
     ch.close();
     console.log("closed try", JSON.stringify(ch.tryRecv()));
     try { ch.trySend(4); } catch (e) { console.log("trySend after close:", (e as Error).name); }
+}
+
+// select: a task merging two channels fed by two other tasks.
+{
+    const a = new Channel<number>(), b = new Channel<number>(4);
+    const merged = go(merge, a, b);
+    await Promise.all([go(produce, a, 0, 500), go(produce, b, 1000, 1500)]);
+    a.close();
+    b.close();
+    console.log("select merge", await merged);
+}
+
+// select: which case goes, random choice, send cases, errors.
+{
+    const a = new Channel<number>(1), b = new Channel<number>(1);
+    console.log("trySelect none", trySelect([a, b]));
+    const counts = [0, 0];
+    for (let i = 0; i < 1000; i++) {
+        a.trySend(1);
+        b.trySend(2);
+        counts[trySelect([a, b])!.index]++;
+    }
+    console.log("both chosen", counts[0] > 100 && counts[1] > 100);
+    const un = new Channel<string>();
+    const waiting = un.recv();
+    console.log("send case", JSON.stringify(trySelect([[un, "hi"]])), (await waiting).value);
+    const later = select([un]);
+    await un.send("late");
+    console.log("select waits", JSON.stringify(await later));
+    un.close();
+    await select([[un, "x"]]).catch((e) => console.log("select send after close:", e.name));
+    console.log("select closed", JSON.stringify(trySelect([un])));
+    try { trySelect([]); } catch (e) { console.log("no cases:", (e as Error).name); }
+    try { trySelect([1]); } catch (e) { console.log("not a channel:", (e as Error).name); }
 }
 
 // A channel sent to a Web Worker.

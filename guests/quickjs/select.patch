@@ -1,0 +1,438 @@
+diff --git a/quickjs-libc.c b/quickjs-libc.c
+index 90d74d0..4ebe80f 100644
+--- a/quickjs-libc.c
++++ b/quickjs-libc.c
+@@ -1072,7 +1072,7 @@ JSModuleDef *js_module_load(JSContext *ctx, const char *module_name,
+ static const char js_tasks_source[] =
+ "// qjs:tasks: go(fn, ...args) runs an exported function on a pool of Workers\n"
+ "// (navigator.hardwareConcurrency of them) and returns a Promise of its result.\n"
+-"export { Channel } from \"qjs:channel\";\n"
++"export { Channel, select, trySelect } from \"qjs:channel\";\n"
+ "const RUNNER = Symbol.for(\"qjs:tasks.runner\");\n"
+ "\n"
+ "function check(fn) {\n"
+@@ -5095,16 +5095,37 @@ typedef struct {
+     uint64_t receivers; /* receives waiting */
+     bool closed;
+     struct list_head queue;   /* list of JSWorkerMessage.link */
+-    struct list_head waiters; /* list of JSChannelOp.chan_link */
++    struct list_head waiters; /* list of JSChannelWaiter.link */
+ } JSChannel;
+ 
+-/* A send or a receive that waits, in its thread's JSThreadState.chan_ops */
++/* A thread waiting on a channel */
++typedef struct {
++    struct list_head link; /* in JSChannel.waiters, under its mutex; empty once taken off */
++    JSWakeup *wakeup;      /* the waiting thread's */
++    bool receiver;         /* a recv(): counts in JSChannel.receivers */
++} JSChannelWaiter;
++
++/* One case of a select(): a receive, or a send of 'msg' */
++typedef struct {
++    JSChannel *ch;         /* a reference */
++    JSWorkerMessage *msg;  /* a send's value until it is sent */
++    bool is_send;
++    JSChannelWaiter w;
++} JSChannelCase;
++
++typedef struct {
++    int n;
++    JSChannelCase c[];
++} JSChannelSelect;
++
++/* A send, a receive or a select that waits, in its thread's
++   JSThreadState.chan_ops */
+ typedef struct {
+     struct list_head link;
+-    struct list_head chan_link; /* under the channel's mutex */
+-    JSChannel *ch;              /* a reference */
+-    JSWakeup *wakeup;           /* the waiting thread's */
++    JSChannel *ch;              /* a reference; NULL for a select */
++    JSChannelWaiter w;
+     uint64_t seq;               /* a send: its message's number; a receive: 0 */
++    JSChannelSelect *sel;       /* a select, else NULL */
+     JSValue promise;            /* settled with JS_SettlePromise */
+ } JSChannelOp;
+ 
+@@ -5121,7 +5142,7 @@ static void js_channel_wake(JSChannel *ch)
+ {
+     struct list_head *el;
+     list_for_each(el, &ch->waiters)
+-        js_wakeup_signal(list_entry(el, JSChannelOp, chan_link)->wakeup);
++        js_wakeup_signal(list_entry(el, JSChannelWaiter, link)->wakeup);
+ }
+ 
+ /* sab free_func: the last reference is gone */
+@@ -5228,15 +5249,22 @@ static JSWorkerMessage *js_channel_take(JSChannel *ch)
+     return msg;
+ }
+ 
++/* The value of a message, which is freed */
++static JSValue js_channel_read(JSContext *ctx, JSWorkerMessage *msg)
++{
++    JSValue v = JS_ReadObject(ctx, msg->data, msg->data_len,
++                              JS_READ_OBJ_SAB | JS_READ_OBJ_REFERENCE);
++    js_free_message(msg);
++    return v;
++}
++
+ /* The { value, done } of a message, or of the end (msg NULL) */
+ static JSValue js_channel_received(JSContext *ctx, JSWorkerMessage *msg)
+ {
+     JSValue v;
+     if (!msg)
+         return js_channel_result(ctx, JS_UNDEFINED, true);
+-    v = JS_ReadObject(ctx, msg->data, msg->data_len,
+-                      JS_READ_OBJ_SAB | JS_READ_OBJ_REFERENCE);
+-    js_free_message(msg);
++    v = js_channel_read(ctx, msg);
+     if (JS_IsException(v))
+         return v;
+     return js_channel_result(ctx, v, false);
+@@ -5271,10 +5299,12 @@ static JSValue js_channel_wait(JSContext *ctx, JSChannel *ch, uint64_t seq)
+     }
+     js_sab_dup(NULL, ch);
+     op->ch = ch;
+-    op->wakeup = js_dup_wakeup(ts->wakeup);
++    op->sel = NULL;
++    op->w.wakeup = js_dup_wakeup(ts->wakeup);
++    op->w.receiver = !seq;
+     op->seq = seq;
+     op->promise = JS_DupValue(ctx, p);
+-    list_add_tail(&op->chan_link, &ch->waiters);
++    list_add_tail(&op->w.link, &ch->waiters);
+     list_add_tail(&op->link, &ts->chan_ops);
+     if (!seq)
+         ch->receivers++;
+@@ -5282,27 +5312,46 @@ static JSValue js_channel_wait(JSContext *ctx, JSChannel *ch, uint64_t seq)
+     return p;
+ }
+ 
+-/* Takes the op off the channel's waiters, once. Called with the mutex held. */
+-static void js_channel_unlink_op(JSChannel *ch, JSChannelOp *op)
++/* Takes a waiter off the channel, once. Called with the mutex held. */
++static void js_channel_unlink(JSChannel *ch, JSChannelWaiter *w)
+ {
+-    if (list_empty(&op->chan_link))
++    if (list_empty(&w->link))
+         return;
+-    list_del(&op->chan_link);
+-    init_list_head(&op->chan_link);
+-    if (!op->seq)
++    list_del(&w->link);
++    init_list_head(&w->link);
++    if (w->receiver)
+         ch->receivers--;
+ }
+ 
++/* Frees the cases of a select: unsent values, waiters, references */
++static void js_channel_free_select(JSRuntime *rt, JSChannelSelect *sel)
++{
++    for (int i = 0; i < sel->n; i++) {
++        JSChannelCase *c = &sel->c[i];
++        js_mutex_lock(&c->ch->mutex);
++        js_channel_unlink(c->ch, &c->w);
++        js_mutex_unlock(&c->ch->mutex);
++        if (c->msg)
++            js_free_message(c->msg);
++        js_free_wakeup(c->w.wakeup);
++        js_sab_free(NULL, c->ch);
++    }
++    js_free_rt(rt, sel);
++}
++
+ static void js_channel_free_op(JSRuntime *rt, JSChannelOp *op)
+ {
+-    JSChannel *ch = op->ch;
+-    js_mutex_lock(&ch->mutex);
+-    js_channel_unlink_op(ch, op);
+-    js_mutex_unlock(&ch->mutex);
+     list_del(&op->link);
+-    js_free_wakeup(op->wakeup);
++    if (op->sel) {
++        js_channel_free_select(rt, op->sel);
++    } else {
++        js_mutex_lock(&op->ch->mutex);
++        js_channel_unlink(op->ch, &op->w);
++        js_mutex_unlock(&op->ch->mutex);
++        js_free_wakeup(op->w.wakeup);
++        js_sab_free(NULL, op->ch);
++    }
+     JS_FreeValueRT(rt, op->promise);
+-    js_sab_free(NULL, ch);
+     js_free_rt(rt, op);
+ }
+ 
+@@ -5461,6 +5510,107 @@ static JSValue js_channel_iterator(JSContext *ctx, JSValueConst this_val,
+     return it;
+ }
+ 
++static int js_channel_cmp(const void *a, const void *b)
++{
++    uintptr_t x = (uintptr_t)*(JSChannel *const *)a, y = (uintptr_t)*(JSChannel *const *)b;
++    return x < y ? -1 : x > y;
++}
++
++/* Locks (or unlocks) the select's channels, each once, in address order so
++   that two selects cannot wait on each other. 'chs' has room for sel->n. */
++static int js_channel_select_lock(JSChannelSelect *sel, JSChannel **chs, bool lock)
++{
++    int n = 0;
++    if (lock) {
++        for (int i = 0; i < sel->n; i++)
++            chs[i] = sel->c[i].ch;
++        qsort(chs, sel->n, sizeof(chs[0]), js_channel_cmp);
++    }
++    for (int i = 0; i < sel->n; i++) {
++        if (i > 0 && chs[i] == chs[i - 1])
++            continue;
++        if (lock)
++            js_mutex_lock(&chs[i]->mutex);
++        else
++            js_mutex_unlock(&chs[i]->mutex);
++        n++;
++    }
++    return n;
++}
++
++/* The { index, value, done } of a select's case */
++static JSValue js_channel_select_result(JSContext *ctx, int index, JSValue value, bool done)
++{
++    JSValue obj;
++    if (JS_IsException(value))
++        return value;
++    obj = JS_NewObject(ctx);
++    if (JS_IsException(obj)) {
++        JS_FreeValue(ctx, value);
++        return obj;
++    }
++    JS_DefinePropertyValueStr(ctx, obj, "index", JS_NewInt32(ctx, index), JS_PROP_C_W_E);
++    JS_DefinePropertyValueStr(ctx, obj, "value", value, JS_PROP_C_W_E);
++    JS_DefinePropertyValueStr(ctx, obj, "done", JS_NewBool(ctx, done), JS_PROP_C_W_E);
++    return obj;
++}
++
++/* Does one case of the select that needs no waiting, chosen at random among
++   those that can go, as Go does. Returns its { index, value, done } (or an
++   exception: a send on a closed channel), or undefined if none can go. */
++static JSValue js_channel_select_try(JSContext *ctx, JSChannelSelect *sel)
++{
++    static uint32_t counter;
++    JSChannel *chs_local[8], **chs = chs_local;
++    JSWorkerMessage *msg = NULL;
++    int start, index = -1, i;
++    bool closed_send = false;
++
++    if (sel->n > (int)countof(chs_local)) {
++        chs = js_malloc(ctx, sizeof(chs[0]) * sel->n);
++        if (!chs)
++            return JS_EXCEPTION;
++    }
++    start = (int)((__atomic_add_fetch(&counter, 0x9e3779b9u, __ATOMIC_RELAXED) >> 8) % (uint32_t)sel->n);
++    js_channel_select_lock(sel, chs, true);
++    for (int k = 0; k < sel->n && index < 0; k++) {
++        JSChannelCase *c = &sel->c[i = (start + k) % sel->n];
++        JSChannel *ch = c->ch;
++        if (c->is_send) {
++            if (ch->closed) {
++                closed_send = true;
++                index = i;
++            } else if (ch->sent - ch->taken < ch->cap + ch->receivers) {
++                ch->sent++;
++                list_add_tail(&c->msg->link, &ch->queue);
++                c->msg = NULL;
++                js_channel_wake(ch);
++                index = i;
++            }
++        } else {
++            msg = js_channel_take(ch);
++            if (msg || ch->closed)
++                index = i;
++        }
++    }
++    if (index >= 0) {
++        for (i = 0; i < sel->n; i++)
++            js_channel_unlink(sel->c[i].ch, &sel->c[i].w);
++    }
++    js_channel_select_lock(sel, chs, false);
++    if (chs != chs_local)
++        js_free(ctx, chs);
++    if (index < 0)
++        return JS_UNDEFINED;
++    if (closed_send)
++        return JS_ThrowTypeError(ctx, "send on a closed channel");
++    if (sel->c[index].is_send)
++        return js_channel_select_result(ctx, index, JS_UNDEFINED, false);
++    if (!msg) /* closed and empty */
++        return js_channel_select_result(ctx, index, JS_UNDEFINED, true);
++    return js_channel_select_result(ctx, index, js_channel_read(ctx, msg), false);
++}
++
+ /* Settles the waiting sends and receives that can be. Returns 1 if any was. */
+ static int js_channel_run_ops(JSContext *ctx, JSThreadState *ts)
+ {
+@@ -5475,6 +5625,12 @@ static int js_channel_run_ops(JSContext *ctx, JSThreadState *ts)
+         JSValue v;
+         bool done, failed;
+ 
++        if (op->sel) {
++            v = js_channel_select_try(ctx, op->sel);
++            if (JS_IsUndefined(v))
++                continue;
++            goto settle;
++        }
+         js_mutex_lock(&ch->mutex);
+         if (op->seq) {
+             done = ch->taken + ch->cap >= op->seq;
+@@ -5484,11 +5640,12 @@ static int js_channel_run_ops(JSContext *ctx, JSThreadState *ts)
+         }
+         /* a receive that is done no longer counts for trySend */
+         if (done)
+-            js_channel_unlink_op(ch, op);
++            js_channel_unlink(ch, &op->w);
+         js_mutex_unlock(&ch->mutex);
+         if (!done)
+             continue;
+         v = op->seq ? JS_UNDEFINED : js_channel_received(ctx, msg);
++    settle:
+         failed = JS_IsException(v);
+         if (failed)
+             v = JS_GetException(ctx);
+@@ -5500,6 +5657,116 @@ static int js_channel_run_ops(JSContext *ctx, JSThreadState *ts)
+     return ret;
+ }
+ 
++/* The cases of select(cases): a Channel receives, [channel, value] sends */
++static JSChannelSelect *js_channel_select_new(JSContext *ctx, JSValueConst cases)
++{
++    JSThreadState *ts = js_get_thread_state(JS_GetRuntime(ctx));
++    JSChannelSelect *sel;
++    int64_t len;
++
++    if (JS_GetLength(ctx, cases, &len))
++        return NULL;
++    if (len < 1 || len > 1024) {
++        JS_ThrowRangeError(ctx, "select(): pass 1 to 1024 cases");
++        return NULL;
++    }
++    sel = js_mallocz(ctx, sizeof(*sel) + sizeof(sel->c[0]) * len);
++    if (!sel)
++        return NULL;
++    for (int i = 0; i < len; i++) {
++        JSChannelCase *c = &sel->c[i];
++        JSValue item = JS_GetPropertyUint32(ctx, cases, i), chv = JS_UNDEFINED, v;
++        JSChannel *ch;
++        if (JS_IsException(item))
++            goto fail;
++        ch = JS_GetOpaque(item, ts->channel_class_id);
++        if (!ch && JS_IsArray(item)) {
++            chv = JS_GetPropertyUint32(ctx, item, 0);
++            ch = JS_GetOpaque(chv, ts->channel_class_id);
++            c->is_send = true;
++        }
++        if (!ch) {
++            JS_FreeValue(ctx, item);
++            JS_FreeValue(ctx, chv);
++            JS_ThrowTypeError(ctx, "select(): case %d is not a channel or [channel, value]", i);
++            goto fail;
++        }
++        js_sab_dup(NULL, ch);
++        c->ch = ch;
++        c->w.wakeup = js_dup_wakeup(ts->wakeup);
++        init_list_head(&c->w.link);
++        sel->n = i + 1;
++        if (c->is_send) {
++            v = JS_GetPropertyUint32(ctx, item, 1);
++            c->msg = JS_IsException(v) ? NULL : js_new_message(ctx, v, JS_WORKER_MSG_DATA);
++            JS_FreeValue(ctx, v);
++        }
++        JS_FreeValue(ctx, item);
++        JS_FreeValue(ctx, chv);
++        if (c->is_send && !c->msg)
++            goto fail;
++    }
++    return sel;
++ fail:
++    js_channel_free_select(JS_GetRuntime(ctx), sel);
++    return NULL;
++}
++
++/* select(cases): a Promise of { index, value, done } for the first case
++   that can go (a random one if several can) */
++static JSValue js_channel_select(JSContext *ctx, JSValueConst this_val,
++                                 int argc, JSValueConst *argv)
++{
++    JSThreadState *ts = js_get_thread_state(JS_GetRuntime(ctx));
++    JSChannelSelect *sel = js_channel_select_new(ctx, argc > 0 ? argv[0] : JS_UNDEFINED);
++    JSChannelOp *op;
++    JSValue v, p;
++
++    if (!sel)
++        return js_channel_settled(ctx, JS_EXCEPTION);
++    v = js_channel_select_try(ctx, sel);
++    if (!JS_IsUndefined(v)) {
++        js_channel_free_select(JS_GetRuntime(ctx), sel);
++        return js_channel_settled(ctx, v);
++    }
++    op = js_malloc(ctx, sizeof(*op));
++    p = op ? JS_NewPromise(ctx) : JS_EXCEPTION;
++    if (JS_IsException(p)) {
++        js_free(ctx, op);
++        js_channel_free_select(JS_GetRuntime(ctx), sel);
++        return js_channel_settled(ctx, p);
++    }
++    op->ch = NULL;
++    op->sel = sel;
++    op->seq = 0;
++    op->w.wakeup = NULL;
++    init_list_head(&op->w.link);
++    op->promise = JS_DupValue(ctx, p);
++    for (int i = 0; i < sel->n; i++) {
++        JSChannelCase *c = &sel->c[i];
++        js_mutex_lock(&c->ch->mutex);
++        list_add_tail(&c->w.link, &c->ch->waiters);
++        js_mutex_unlock(&c->ch->mutex);
++    }
++    list_add_tail(&op->link, &ts->chan_ops);
++    ts->can_js_os_poll = true;
++    return p;
++}
++
++/* trySelect(cases): { index, value, done } if a case can go without waiting,
++   else undefined (Go's select with a default case) */
++static JSValue js_channel_try_select(JSContext *ctx, JSValueConst this_val,
++                                     int argc, JSValueConst *argv)
++{
++    JSChannelSelect *sel = js_channel_select_new(ctx, argc > 0 ? argv[0] : JS_UNDEFINED);
++    JSValue v;
++    if (!sel)
++        return JS_EXCEPTION;
++    v = js_channel_select_try(ctx, sel);
++    js_channel_free_select(JS_GetRuntime(ctx), sel);
++    return v;
++}
++
+ static const JSCFunctionListEntry js_channel_proto_funcs[] = {
+     JS_CFUNC_DEF("send", 1, js_channel_send),
+     JS_CFUNC_DEF("recv", 0, js_channel_recv),
+@@ -5540,7 +5807,10 @@ static int js_channel_module_init(JSContext *ctx, JSModuleDef *m)
+     }
+     JS_SetConstructor(ctx, ctor, proto);
+     JS_FreeValue(ctx, proto);
+-    return JS_SetModuleExport(ctx, m, "Channel", ctor);
++    if (JS_SetModuleExport(ctx, m, "Channel", ctor) ||
++        JS_SetModuleExport(ctx, m, "select", JS_NewCFunction(ctx, js_channel_select, "select", 1)))
++        return -1;
++    return JS_SetModuleExport(ctx, m, "trySelect", JS_NewCFunction(ctx, js_channel_try_select, "trySelect", 1));
+ }
+ 
+ static JSModuleDef *js_init_module_channel(JSContext *ctx, const char *module_name)
+@@ -5549,6 +5819,8 @@ static JSModuleDef *js_init_module_channel(JSContext *ctx, const char *module_na
+     if (!m)
+         return NULL;
+     JS_AddModuleExport(ctx, m, "Channel");
++    JS_AddModuleExport(ctx, m, "select");
++    JS_AddModuleExport(ctx, m, "trySelect");
+     return m;
+ }
+ #endif // __wasi__
