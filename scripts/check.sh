@@ -125,8 +125,8 @@ fi
 # node:worker_threads: workerData, an error while loading, terminate() and a
 # nested worker.
 # qjs:channel: unbuffered and buffered channels between tasks, ping-pong, a
-# channel in a message on a channel, close(), and a channel sent to a Web
-# Worker.
+# channel in a message on a channel, close(), trySend/tryRecv, and a channel
+# sent to a Web Worker.
 if [ -f "$QJS" ]; then
   for w in 1 4; do
     for wl in test_worker atomics deep ts-workers ts-throws ts-enum lazy lazy-bindings lazy-message web web-terminate web-error-top web-error-handler tasks node chan; do
@@ -153,7 +153,9 @@ if [ -f "$QJS" ]; then
             'message "spinning" | exit 1' "terminated 1" "message 1 | message 2 | message 3 | exit 0") ;;
         chan) out=$(cd guests/quickjs/js/chan && run --workers $w --dir . ../../out/qjs.wasm main.ts); want=$(printf '%s\n' "unbuffered 499500" \
             "buffered 4000 7998000" "ping-pong 1000 pong done" "through a channel in a message" "send after close: TypeError send on a closed channel" \
-            'recv {"value":1,"done":false} {"done":true}' "[object Channel] true" "capacity -1: RangeError" "web worker 5050 true") ;;
+            'recv {"value":1,"done":false} {"done":true}' "[object Channel] true" "capacity -1: RangeError" \
+            "unbuffered try false undefined" "with a receiver true false 2" 'buffered try true false {"value":1,"done":false} undefined' \
+            'closed try {"done":true}' "trySend after close: TypeError" "web worker 5050 true") ;;
       esac
       # tasks, node, chan: the whole output; the others: one line of it
       case $wl in tasks|node|chan) whole=1 ;; *) whole=0 ;; esac

@@ -1,5 +1,5 @@
 diff --git a/quickjs-libc.c b/quickjs-libc.c
-index 44c611d..1adedbd 100644
+index 44c611d..90d74d0 100644
 --- a/quickjs-libc.c
 +++ b/quickjs-libc.c
 @@ -238,6 +238,8 @@ typedef struct JSThreadState {
@@ -186,7 +186,7 @@ index 44c611d..1adedbd 100644
      js_mutex_lock(&ps->mutex);
      /* indicate that data is present */
      if (list_empty(&ps->msg_queue))
-@@ -5051,18 +5080,401 @@ static int js_worker_post(JSContext *ctx, JSWorkerMessagePipe *ps,
+@@ -5051,18 +5080,480 @@ static int js_worker_post(JSContext *ctx, JSWorkerMessagePipe *ps,
      list_add_tail(&msg->link, &ps->msg_queue);
      js_mutex_unlock(&ps->mutex);
      return 0;
@@ -212,6 +212,7 @@ index 44c611d..1adedbd 100644
 +    uint64_t cap;
 +    uint64_t sent;  /* number of the last message sent */
 +    uint64_t taken; /* messages received */
++    uint64_t receivers; /* receives waiting */
 +    bool closed;
 +    struct list_head queue;   /* list of JSWorkerMessage.link */
 +    struct list_head waiters; /* list of JSChannelOp.chan_link */
@@ -312,7 +313,7 @@ index 44c611d..1adedbd 100644
 +    ((JSSABHeader *)((uint8_t *)ch - sizeof(JSSABHeader)))->free_func = js_channel_free_shared;
 +    js_mutex_init(&ch->mutex);
 +    ch->cap = cap;
-+    ch->sent = ch->taken = 0;
++    ch->sent = ch->taken = ch->receivers = 0;
 +    ch->closed = false;
 +    init_list_head(&ch->queue);
 +    init_list_head(&ch->waiters);
@@ -395,15 +396,28 @@ index 44c611d..1adedbd 100644
 +    op->promise = JS_DupValue(ctx, p);
 +    list_add_tail(&op->chan_link, &ch->waiters);
 +    list_add_tail(&op->link, &ts->chan_ops);
++    if (!seq)
++        ch->receivers++;
 +    ts->can_js_os_poll = true;
 +    return p;
++}
++
++/* Takes the op off the channel's waiters, once. Called with the mutex held. */
++static void js_channel_unlink_op(JSChannel *ch, JSChannelOp *op)
++{
++    if (list_empty(&op->chan_link))
++        return;
++    list_del(&op->chan_link);
++    init_list_head(&op->chan_link);
++    if (!op->seq)
++        ch->receivers--;
 +}
 +
 +static void js_channel_free_op(JSRuntime *rt, JSChannelOp *op)
 +{
 +    JSChannel *ch = op->ch;
 +    js_mutex_lock(&ch->mutex);
-+    list_del(&op->chan_link);
++    js_channel_unlink_op(ch, op);
 +    js_mutex_unlock(&ch->mutex);
 +    list_del(&op->link);
 +    js_free_wakeup(op->wakeup);
@@ -467,6 +481,66 @@ index 44c611d..1adedbd 100644
 +    return JS_IsException(p) ? js_channel_settled(ctx, p) : p;
 +}
 +
++/* trySend(value): sends if that needs no waiting (there is room in the buffer
++   or a receive waits) and returns true; else returns false */
++static JSValue js_channel_try_send(JSContext *ctx, JSValueConst this_val,
++                                   int argc, JSValueConst *argv)
++{
++    JSChannel *ch = js_channel_get(ctx, this_val);
++    JSWorkerMessage *msg;
++    bool room, closed;
++
++    if (!ch)
++        return JS_EXCEPTION;
++    /* checked again after copying the value, which can run JS (getters) */
++    js_mutex_lock(&ch->mutex);
++    room = ch->sent - ch->taken < ch->cap + ch->receivers;
++    closed = ch->closed;
++    js_mutex_unlock(&ch->mutex);
++    if (closed)
++        return JS_ThrowTypeError(ctx, "send on a closed channel");
++    if (!room)
++        return JS_FALSE;
++    msg = js_new_message(ctx, argc > 0 ? argv[0] : JS_UNDEFINED, JS_WORKER_MSG_DATA);
++    if (!msg)
++        return JS_EXCEPTION;
++    js_mutex_lock(&ch->mutex);
++    if (ch->closed) {
++        js_mutex_unlock(&ch->mutex);
++        js_free_message(msg);
++        return JS_ThrowTypeError(ctx, "send on a closed channel");
++    }
++    if (ch->sent - ch->taken >= ch->cap + ch->receivers) {
++        js_mutex_unlock(&ch->mutex);
++        js_free_message(msg);
++        return JS_FALSE;
++    }
++    ch->sent++;
++    list_add_tail(&msg->link, &ch->queue);
++    js_channel_wake(ch);
++    js_mutex_unlock(&ch->mutex);
++    return JS_TRUE;
++}
++
++/* tryRecv(): { value, done } if that needs no waiting, else undefined */
++static JSValue js_channel_try_recv(JSContext *ctx, JSValueConst this_val,
++                                   int argc, JSValueConst *argv)
++{
++    JSChannel *ch = js_channel_get(ctx, this_val);
++    JSWorkerMessage *msg;
++    bool closed;
++
++    if (!ch)
++        return JS_EXCEPTION;
++    js_mutex_lock(&ch->mutex);
++    msg = js_channel_take(ch);
++    closed = ch->closed;
++    js_mutex_unlock(&ch->mutex);
++    if (!msg && !closed)
++        return JS_UNDEFINED;
++    return js_channel_received(ctx, msg);
++}
++
 +/* close(): no more sends; receives get the values already sent, then done */
 +static JSValue js_channel_close(JSContext *ctx, JSValueConst this_val,
 +                                int argc, JSValueConst *argv)
@@ -528,6 +602,9 @@ index 44c611d..1adedbd 100644
 +            msg = js_channel_take(ch);
 +            done = msg || ch->closed;
 +        }
++        /* a receive that is done no longer counts for trySend */
++        if (done)
++            js_channel_unlink_op(ch, op);
 +        js_mutex_unlock(&ch->mutex);
 +        if (!done)
 +            continue;
@@ -546,6 +623,8 @@ index 44c611d..1adedbd 100644
 +static const JSCFunctionListEntry js_channel_proto_funcs[] = {
 +    JS_CFUNC_DEF("send", 1, js_channel_send),
 +    JS_CFUNC_DEF("recv", 0, js_channel_recv),
++    JS_CFUNC_DEF("trySend", 1, js_channel_try_send),
++    JS_CFUNC_DEF("tryRecv", 0, js_channel_try_recv),
 +    JS_CFUNC_DEF("close", 0, js_channel_close),
 +    JS_CFUNC_DEF("[Symbol.asyncIterator]", 0, js_channel_iterator),
 +    JS_PROP_STRING_DEF("[Symbol.toStringTag]", "Channel", JS_PROP_CONFIGURABLE),
@@ -598,7 +677,7 @@ index 44c611d..1adedbd 100644
  static bool js_worker_terminating(JSThreadState *ts)
  {
      return ts->recv_pipe &&
-@@ -5781,6 +6193,10 @@ void js_std_init_handlers(JSRuntime *rt)
+@@ -5781,6 +6272,10 @@ void js_std_init_handlers(JSRuntime *rt)
          fprintf(stderr, "Could not allocate memory for the worker");
          exit(1);
      }
@@ -609,7 +688,7 @@ index 44c611d..1adedbd 100644
  #endif
  
      js_set_thread_state(rt, ts);
-@@ -5860,6 +6276,8 @@ void js_std_free_handlers(JSRuntime *rt)
+@@ -5860,6 +6355,8 @@ void js_std_free_handlers(JSRuntime *rt)
      js_free_message_pipe(ts->recv_pipe);
      js_free_message_pipe(ts->send_pipe);
  #ifdef __wasi__
@@ -618,7 +697,7 @@ index 44c611d..1adedbd 100644
      js_free_wakeup(ts->wakeup);
  #endif
  #endif
-@@ -6072,10 +6490,13 @@ JSValue js_std_await(JSContext *ctx, JSValue obj)
+@@ -6072,10 +6569,13 @@ JSValue js_std_await(JSContext *ctx, JSValue obj)
              if (err < 0) {
                  js_std_dump_error(ctx1);
              }
