@@ -88,6 +88,21 @@ Checked:
 - QuickJS's own tests give the same output.
 - Octane's typescript runs the same number of instructions (108.1-108.2 G).
 
+### An allocator per worker (`rt-malloc.c`)
+
+wasi-libc's malloc has one lock for all threads. Starting 1,000 workers took 92 ms with one greent worker, 44 ms with four, and 88 ms with eighteen: past four, the threads mostly waited on that lock.
+
+- Each worker's JS runtime now allocates from its own dlmalloc mspace (wasi-libc's dlmalloc, built with `MSPACES`), with no lock: a runtime allocates and frees only on its own thread. Messages, SharedArrayBuffers and channels still use malloc, since other threads free them.
+- An mspace takes memory from malloc in 8 KB segments (one lock per segment). Segments need no page alignment (aligning them wasted the padding in malloc). dlmalloc does not walk its segments to release free ones (with many small segments, that walk made one busy worker 7% slower).
+- When a worker ends, its mspace is kept and given to the next worker. Giving the segments back to malloc scattered them, and starting and ending workers grew memory.
+
+| | before | after |
+| --- | --- | --- |
+| start 1,000 workers, 18 greent workers | 87 ms | 37-41 ms |
+| 1,000 idle workers, RSS | 175.6 MB | 185.1-185.9 MB (about +10 KB per worker) |
+| start and end 200 workers 50 times, RSS | 111.6 MB | 90.9 MB |
+| an allocation-heavy task, alone / 6 at once | 221 / 295 ms | 221 / 245 ms |
+
 ### Atoms are not shared
 
 The atoms (the table of built-in names, about 31 KB) are the same in every Worker, but they are not shared:
@@ -347,4 +362,3 @@ The rest is in `JS_CallInternal`, from the same causes as in docs/13: `pc` is st
 ## What is left
 
 - Most of the 118 KB per Worker is one JS runtime: 20 KB for the runtime and atoms, 20 KB for the basic intrinsics, then Promise, qjs:std/os, stacks and more. As long as every Worker has its own runtime, a Worker cannot get near a goroutine. Tasks are the light unit instead.
-- wasi-libc's malloc has one lock, and starting many Workers at once waits on it.

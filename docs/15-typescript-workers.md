@@ -88,6 +88,21 @@ Date、RegExp、Map/Set、TypedArray（ArrayBuffer、DataView、Atomics を含�
 - QuickJS 付属のテストの出力も一致した。
 - Octane の typescript の命令数は変わらなかった（108.1〜108.2G）。
 
+### Worker ごとの割り当て器（`rt-malloc.c`）
+
+wasi-libc の malloc は、全スレッドでロックが 1 本しかない。Worker 1,000 個を作る時間は、greent のワーカー 1 本で 92 ms、4 本で 44 ms、18 本で 88 ms だった。4 本を超えると、スレッドはほとんどそのロックを待っていた。
+
+- Worker の JS ランタイムごとに dlmalloc の mspace（wasi-libc の dlmalloc を `MSPACES` 付きでビルドしたもの）を持たせ、そこからロックなしで確保する。ランタイムは自分のスレッドでしか確保・解放しないからだ。メッセージ、SharedArrayBuffer、チャネルはほかのスレッドが解放するので、今までどおり malloc を使う。
+- mspace は malloc から 8 KB ずつの塊でメモリをもらう（ロックは塊ごとに 1 回）。塊はページの境界にそろえない（そろえると、その余白が malloc の中で無駄になった）。dlmalloc が空いた塊を探して塊を一つずつ見て回る処理は止めた（小さい塊が多いと、忙しい Worker 1 本で 7% 遅くなった）。
+- Worker が終わったら mspace を取っておき、次の Worker に渡す。塊を malloc に返すと散らばって、Worker を作っては終えるたびにメモリが増えた。
+
+| | 前 | 後 |
+| --- | --- | --- |
+| Worker 1,000 個を作る（greent のワーカー 18 本） | 87 ms | 37〜41 ms |
+| 待っている Worker 1,000 個の RSS | 175.6 MB | 185.1〜185.9 MB（1 個あたり約 +10 KB） |
+| Worker 200 個を作って終えるのを 50 回の RSS | 111.6 MB | 90.9 MB |
+| 割り当ての多いタスク、1 本 / 6 本同時 | 221 / 295 ms | 221 / 245 ms |
+
 ### atom は共有しなかった
 
 atom（組み込みの名前の表、約 31 KB）は全 Worker で同じ中身だが、共有しなかった。理由は次のとおり。
@@ -347,4 +362,3 @@ arm64 のランナーでのネイティブとの差（どちらも `ENABLE_DUMPS
 ## 残り
 
 - Worker 1 個あたり約 118 KB の大半は、JS のランタイム 1 つ分だ。内訳は、ランタイムと atom で 20 KB、基本の組み込みで 20 KB、Promise、qjs:std/os、スタックなど。Worker ごとにランタイムを持つ限り、Worker は goroutine には届かない。軽い単位はタスクが受け持つ。
-- wasi-libc の malloc はロックが 1 本で、Worker を一度にたくさん作ると、そこで待つ。

@@ -33,6 +33,9 @@
 # plain promise. channels-2.patch passes strings as their characters, frees a
 # channel only its own queue holds, adds length and capacity, wakes only the
 # waiters a change can help, and counts Atomics.wait in deadlock detection.
+# Each worker's JS runtime allocates from its own dlmalloc mspace
+# (rt-malloc.c, hooked in by rt-malloc.patch), with no lock, instead of
+# wasi-libc's malloc, whose single lock thousands of starting workers wait on.
 # web-apis.patch adds structuredClone, a worker's name, importScripts,
 # MessageChannel/MessagePort, and the rest of node:worker_threads and
 # node:process.
@@ -50,9 +53,16 @@ TAG=v0.18.0
 COMMIT=d7215b0ad3fc2c562e8317fd9bca058fd4863804
 if [ ! -d src ]; then
   git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$TAG" https://github.com/quickjs-ng/quickjs.git src
-  git -C src apply ../worker-wasi.patch ../typescript.patch ../small-arenas.patch ../lazy-intrinsics.patch ../web-worker.patch ../tasks.patch ../node-worker-threads.patch ../channel.patch ../promises.patch ../select.patch ../deadlock.patch ../fast-paths.patch ../channels-2.patch ../web-apis.patch
+  git -C src apply ../worker-wasi.patch ../typescript.patch ../small-arenas.patch ../lazy-intrinsics.patch ../web-worker.patch ../tasks.patch ../node-worker-threads.patch ../channel.patch ../promises.patch ../select.patch ../deadlock.patch ../fast-paths.patch ../channels-2.patch ../web-apis.patch ../rt-malloc.patch
 fi
 [ "$(git -C src rev-parse HEAD)" = "$COMMIT" ] || { echo "src is not quickjs-ng $TAG ($COMMIT)" >&2; exit 1; }
+# wasi-libc's dlmalloc, for an mspace per worker runtime (rt-malloc.c)
+DLMALLOC_COMMIT=2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13 # wasi-sdk-34
+if [ ! -d dlmalloc ]; then
+  git -c advice.detachedHead=false clone --quiet --depth 1 --filter=blob:none --sparse --branch wasi-sdk-34 https://github.com/WebAssembly/wasi-libc.git dlmalloc
+  git -C dlmalloc sparse-checkout set dlmalloc
+fi
+[ "$(git -C dlmalloc rev-parse HEAD)" = "$DLMALLOC_COMMIT" ] || { echo "dlmalloc is not wasi-libc wasi-sdk-34" >&2; exit 1; }
 mkdir -p out
 sed -e 's/^#define DIRECT_DISPATCH  1$/#define DIRECT_DISPATCH  0/' \
     -e 's|^#define ENABLE_DUMPS$|/* ENABLE_DUMPS: off (build.sh) */|' src/quickjs.c > out/quickjs-switch.c
@@ -60,7 +70,7 @@ grep -q '^#define DIRECT_DISPATCH  0$' out/quickjs-switch.c
 grep -q '^/\* ENABLE_DUMPS: off (build.sh) \*/$' out/quickjs-switch.c
 cd src
 "$WASI_SDK/bin/clang" --target=wasm32-wasip1-threads --sysroot="$WASI_SDK/share/wasi-sysroot" -pthread -O2 \
-  -D_GNU_SOURCE -D_WASI_EMULATED_PROCESS_CLOCKS -D_WASI_EMULATED_SIGNAL -DJS_THREAD_STACK_SIZE=262144 -DJS_ARENA_FIRST_SIZE=512 -DJS_LAZY_INTRINSICS=1 -I. \
-  dtoa.c libregexp.c libunicode.c quickjs-libc.c qjs.c gen/repl.c gen/standalone.c ../out/quickjs-switch.c \
+  -D_GNU_SOURCE -D_WASI_EMULATED_PROCESS_CLOCKS -D_WASI_EMULATED_SIGNAL -DJS_THREAD_STACK_SIZE=262144 -DJS_ARENA_FIRST_SIZE=512 -DJS_LAZY_INTRINSICS=1 -DQJS_RT_MALLOC -I. -I../dlmalloc/dlmalloc/src \
+  ../rt-malloc.c dtoa.c libregexp.c libunicode.c quickjs-libc.c qjs.c gen/repl.c gen/standalone.c ../out/quickjs-switch.c \
   -lwasi-emulated-process-clocks -lwasi-emulated-signal -Wl,-z,stack-size=2097152 \
   -Wl,--import-memory,--export-memory,--max-memory=4294967296 -o ../out/qjs.wasm
