@@ -37,8 +37,23 @@ The Web Worker API (`web-worker.patch`, in C on QuickJS's `os.Worker`):
 - `terminate()` interrupts running code (a loop that never yields included)
   through QuickJS's interrupt handler. A worker blocked in `Atomics.wait`
   ends only when the wait does.
-- Not provided: `MessageChannel`, `importScripts`, `name` and other options,
-  `onmessageerror`, `structuredClone`.
+- `structuredClone(value)` copies as `postMessage` does. `new Worker(url,
+  { name })` sets `self.name` in the worker.
+- `importScripts(...paths)` runs scripts (JS or TS) in the worker's global
+  scope, in order, relative to the worker's module. The Web standard has no
+  `importScripts` in module workers; workers here are always modules, so it
+  is provided for older code.
+- `MessageChannel` / `MessagePort` (`web-apis.patch`): each port receives on
+  one channel with no capacity limit and sends on the other. A port in a
+  message is passed by reference, like a channel, so the transfer list is not
+  needed (and is ignored; the sender's port stays usable). Setting
+  `onmessage` or calling `start()` starts dispatching; a started port keeps
+  its thread's event loop running until it is closed. When every thread waits
+  for nothing but MessagePorts, the program ends with status 0 instead of
+  reporting a deadlock. These globals are made the first time they are read
+  (`JS_DefineLazyProperty`), so a worker that does not use them pays about
+  0.5 KB.
+- Not provided: `onmessageerror`, `BroadcastChannel`.
 
 ## `node:worker_threads`
 
@@ -69,8 +84,22 @@ parentPort!.postMessage(workerData.n * workerData.n);
   it reaches the `error` listeners.
 - `"exit"` is also an event of the Web `Worker` here (not a Web standard):
   `addEventListener("exit", ...)` runs when the worker has ended.
-- Not provided: `MessageChannel`/`MessagePort` objects, `SHARE_ENV`,
-  `resourceLimits`, `eval: true`, `stdout`/`stderr` streams, `process`.
+- `MessageChannel` and `MessagePort` are the Web ones with an event
+  emitter's methods (`on("message")` gets the value and starts the port,
+  `once`, `off`, a `"close"` event, `ref`/`unref`), and
+  `receiveMessageOnPort(port)` takes a waiting message without waiting.
+- `resourceLimits`: `maxOldGenerationSizeMb` limits the worker's JS memory
+  (`JS_SetMemoryLimit`) and `stackSizeMb` its JS stack; a worker over the
+  limit gets an `InternalError: out of memory` "error" event.
+- `eval: true` runs the string as a script in the worker's global scope (no
+  `require`; `import()` works).
+- `stdout: true` / `stderr: true` sends the worker's `console.log` /
+  `console.error` output to `worker.stdout` / `worker.stderr` "data" events.
+- `SHARE_ENV` is accepted; workers share the environment anyway.
+- `node:process` (also `process`): `argv`, `env`, `platform` (`"wasi"`),
+  `cwd()`, `nextTick`, `hrtime` / `hrtime.bigint()`, `exit()`, `exitCode`.
+  In a worker, `exit(code)` ends that worker, whose "exit" event gets the
+  code.
 
 ## Tasks: `go()`
 
