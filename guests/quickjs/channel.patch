@@ -715,7 +715,7 @@ index 44c611d..90d74d0 100644
              /* not a promise */
              ret = obj;
 diff --git a/quickjs.c b/quickjs.c
-index 60ff9c5..558a3f6 100644
+index 60ff9c5..6b0a961 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -434,6 +434,9 @@ struct JSRuntime {
@@ -767,7 +767,7 @@ index 60ff9c5..558a3f6 100644
      js_free_shape_null(ctx->rt, ctx->regexp_shape);
      js_free_shape_null(ctx->rt, ctx->regexp_result_shape);
  
-@@ -17444,6 +17458,29 @@ static __exception int js_iterator_get_value_done(JSContext *ctx, JSValue *sp)
+@@ -17444,27 +17458,34 @@ static __exception int js_iterator_get_value_done(JSContext *ctx, JSValue *sp)
      return 0;
  }
  
@@ -797,7 +797,29 @@ index 60ff9c5..558a3f6 100644
  static JSValue js_create_iterator_result(JSContext *ctx,
                                           JSValue val,
                                           bool done)
-@@ -38743,6 +38780,7 @@ typedef enum BCTagEnum {
+ {
+-    JSValue obj;
+-    obj = JS_NewObject(ctx);
+-    if (JS_IsException(obj)) {
+-        JS_FreeValue(ctx, val);
+-        return obj;
+-    }
+-    if (JS_DefinePropertyValue(ctx, obj, JS_ATOM_value,
+-                               val, JS_PROP_C_W_E) < 0) {
+-        goto fail;
+-    }
+-    if (JS_DefinePropertyValue(ctx, obj, JS_ATOM_done,
+-                               js_bool(done), JS_PROP_C_W_E) < 0) {
+-    fail:
+-        JS_FreeValue(ctx, obj);
+-        return JS_EXCEPTION;
+-    }
+-    return obj;
++    return JS_NewIteratorResult(ctx, val, done);
+ }
+ 
+ static JSValue js_array_iterator_next(JSContext *ctx, JSValueConst this_val,
+@@ -38743,6 +38764,7 @@ typedef enum BCTagEnum {
      BC_TAG_MAP,
      BC_TAG_SET,
      BC_TAG_SYMBOL,
@@ -805,7 +827,7 @@ index 60ff9c5..558a3f6 100644
  } BCTagEnum;
  
  #define BC_VERSION 29
-@@ -38794,6 +38832,7 @@ static const char * const bc_tag_str[] = {
+@@ -38794,6 +38816,7 @@ static const char * const bc_tag_str[] = {
      "Map",
      "Set",
      "Symbol",
@@ -813,7 +835,7 @@ index 60ff9c5..558a3f6 100644
  };
  
  static const char *bc_tag_name(uint8_t tag)
-@@ -39295,6 +39334,20 @@ static int JS_WriteSharedArrayBuffer(BCWriterState *s, JSValueConst obj)
+@@ -39295,6 +39318,20 @@ static int JS_WriteSharedArrayBuffer(BCWriterState *s, JSValueConst obj)
      return 0;
  }
  
@@ -834,7 +856,7 @@ index 60ff9c5..558a3f6 100644
  static int JS_WriteRegExp(BCWriterState *s, JSRegExp regexp)
  {
      JSString *bc = regexp.bytecode;
-@@ -39434,6 +39487,9 @@ static int JS_WriteObjectRec(BCWriterState *s, JSValueConst obj)
+@@ -39434,6 +39471,9 @@ static int JS_WriteObjectRec(BCWriterState *s, JSValueConst obj)
              default:
                  if (is_typed_array(p->class_id)) {
                      ret = JS_WriteTypedArray(s, obj);
@@ -844,7 +866,7 @@ index 60ff9c5..558a3f6 100644
                  } else {
                      JS_ThrowTypeError(s->ctx, "unsupported object class");
                      ret = -1;
-@@ -40482,6 +40538,28 @@ static JSValue JS_ReadArrayBuffer(BCReaderState *s)
+@@ -40482,6 +40522,28 @@ static JSValue JS_ReadArrayBuffer(BCReaderState *s)
      return JS_EXCEPTION;
  }
  
@@ -873,7 +895,7 @@ index 60ff9c5..558a3f6 100644
  static JSValue JS_ReadSharedArrayBuffer(BCReaderState *s)
  {
      JSContext *ctx = s->ctx;
-@@ -40687,6 +40765,11 @@ static JSValue JS_ReadObjectRec(BCReaderState *s)
+@@ -40687,6 +40749,11 @@ static JSValue JS_ReadObjectRec(BCReaderState *s)
              goto invalid_tag;
          obj = JS_ReadSharedArrayBuffer(s);
          break;
@@ -885,7 +907,7 @@ index 60ff9c5..558a3f6 100644
      case BC_TAG_REGEXP:
          obj = JS_ReadRegExp(s);
          break;
-@@ -56072,6 +56155,9 @@ static void js_promise_resolve_function_mark(JSRuntime *rt, JSValueConst val,
+@@ -56072,6 +56139,9 @@ static void js_promise_resolve_function_mark(JSRuntime *rt, JSValueConst val,
      }
  }
  
@@ -895,7 +917,7 @@ index 60ff9c5..558a3f6 100644
  static JSValue js_promise_resolve_function_call(JSContext *ctx,
                                                  JSValueConst func_obj,
                                                  JSValueConst this_val,
-@@ -56080,9 +56166,7 @@ static JSValue js_promise_resolve_function_call(JSContext *ctx,
+@@ -56080,9 +56150,7 @@ static JSValue js_promise_resolve_function_call(JSContext *ctx,
  {
      JSObject *p = JS_VALUE_GET_OBJ(func_obj);
      JSPromiseFunctionData *s;
@@ -905,7 +927,7 @@ index 60ff9c5..558a3f6 100644
      bool is_reject;
  
      s = p->u.promise_function_data;
-@@ -56094,6 +56178,17 @@ static JSValue js_promise_resolve_function_call(JSContext *ctx,
+@@ -56094,6 +56162,17 @@ static JSValue js_promise_resolve_function_call(JSContext *ctx,
          resolution = argv[0];
      else
          resolution = JS_UNDEFINED;
@@ -923,7 +945,7 @@ index 60ff9c5..558a3f6 100644
  #ifdef ENABLE_DUMPS // JS_DUMP_PROMISE
      if (check_dump_flag(ctx->rt, JS_DUMP_PROMISE)) {
          printf("js_promise_resolving_function_call: is_reject=%d resolution=", is_reject);
-@@ -56103,7 +56198,7 @@ static JSValue js_promise_resolve_function_call(JSContext *ctx,
+@@ -56103,7 +56182,7 @@ static JSValue js_promise_resolve_function_call(JSContext *ctx,
  #endif
      if (is_reject || !JS_IsObject(resolution)) {
          goto done;
@@ -932,7 +954,7 @@ index 60ff9c5..558a3f6 100644
          JS_ThrowTypeError(ctx, "promise self resolution");
          goto fail_reject;
      }
-@@ -56112,20 +56207,19 @@ static JSValue js_promise_resolve_function_call(JSContext *ctx,
+@@ -56112,20 +56191,19 @@ static JSValue js_promise_resolve_function_call(JSContext *ctx,
          JSValue error;
      fail_reject:
          error = JS_GetException(ctx);
@@ -956,7 +978,7 @@ index 60ff9c5..558a3f6 100644
  }
  
  static void js_promise_finalizer(JSRuntime *rt, JSValueConst val)
-@@ -56191,7 +56285,8 @@ static JSValue js_promise_new(JSContext *ctx, JSValueConst new_target,
+@@ -56191,7 +56269,8 @@ static JSValue js_promise_new(JSContext *ctx, JSValueConst new_target,
      init_list_head(&s->promise_reactions[1]);
      s->promise_result = JS_UNDEFINED;
      JS_SetOpaqueInternal(obj, s);
@@ -966,7 +988,7 @@ index 60ff9c5..558a3f6 100644
          JS_FreeValue(ctx, obj);
          return JS_EXCEPTION;
      }
-@@ -56301,6 +56396,21 @@ JSValue JS_NewPromiseCapability(JSContext *ctx, JSValue *resolving_funcs)
+@@ -56301,6 +56380,21 @@ JSValue JS_NewPromiseCapability(JSContext *ctx, JSValue *resolving_funcs)
      return js_new_promise_capability(ctx, resolving_funcs, JS_UNDEFINED);
  }
  

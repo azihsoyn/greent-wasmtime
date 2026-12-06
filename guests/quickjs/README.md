@@ -164,7 +164,10 @@ for await (const v of ch) console.log(v);
 - `JS_NewPromise` and `JS_SettlePromise`: a promise without resolving
   functions (two function objects fewer), settled as calling one would.
 - `JS_NewIteratorResult`: `{ value, done }` from a shape made once per
-  context, instead of adding two properties to an empty object.
+  context, instead of adding two properties to an empty object. QuickJS's own
+  iterators use it too: `next()` of an array iterator takes 64 ns instead of
+  111 ns, of a generator 77 ns instead of 124 ns (`for-of` does not create
+  these objects and is unchanged).
 
 It also fixes `js_std_await`, which
 waited for events after each job even when more jobs were pending, so a
