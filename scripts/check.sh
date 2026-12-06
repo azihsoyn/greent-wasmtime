@@ -128,7 +128,8 @@ fi
 # channel in a message on a channel, close(), trySend/tryRecv, select/trySelect,
 # and a channel sent to a Web Worker.
 # Deadlock detection: the main thread, and two tasks, waiting for channels
-# nobody can send on are reported (exit 2); tasks a timer will wake are not.
+# nobody can send on, and a worker in Atomics.wait nobody notifies, are
+# reported (exit 2); tasks a timer will wake, and a notified worker, are not.
 if [ -f "$QJS" ]; then
   for w in 1 4; do
     for wl in test_worker atomics deep ts-workers ts-throws ts-enum lazy lazy-bindings lazy-message web web-terminate web-error-top web-error-handler tasks node chan deadlock; do
@@ -162,11 +163,12 @@ if [ -f "$QJS" ]; then
             "select send after close: TypeError" 'select closed {"index":0,"done":true}' "no cases: RangeError" "not a channel: TypeError" \
             "select-select same thread 0 a" "select send, then recv in a task z 0" "trySend to a waiting select true t" \
             'tryRecv from a waiting select {"value":"u","done":false} 0' "select-select between tasks 600 389700" \
-            "web worker 5050 true") ;;
-        deadlock) out=$(cd guests/quickjs/js/chan && for f in deadlock-main.ts deadlock-tasks.ts deadlock-not.ts; do run --workers $w --dir . ../../out/qjs.wasm $f; echo "exit $?"; done)
-          want=$(printf '%s\n' "waiting" "qjs: deadlock: every thread is waiting for a channel or a message, and none of them can wake another" "exit 2" \
-            "waiting" "qjs: deadlock: every thread is waiting for a channel or a message, and none of them can wake another" "exit 2" \
-            "relayed 42 relay done" "exit 0") ;;
+            "len/cap 2 3 0" "strings abc 日本語 😀 0" "web worker 5050 true") ;;
+        deadlock) DL="qjs: deadlock: every thread is waiting (for a channel, a message or Atomics.wait), and none of them can wake another"
+          out=$(cd guests/quickjs/js/chan && for f in deadlock-main.ts deadlock-tasks.ts deadlock-not.ts deadlock-atomics.ts deadlock-atomics-not.ts; do run --workers $w --dir . ../../out/qjs.wasm $f; echo "exit $?"; done)
+          want=$(printf '%s\n' "waiting" "$DL" "exit 2" \
+            "waiting" "$DL" "exit 2" \
+            "relayed 42 relay done" "exit 0" "waiting" "$DL" "exit 2" "woken" "exit 0") ;;
       esac
       # tasks, node, chan: the whole output; the others: one line of it
       case $wl in tasks|node|chan|deadlock) whole=1 ;; *) whole=0 ;; esac
