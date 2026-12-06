@@ -259,3 +259,19 @@ arm64:
 - The gap to wasm2c (about 4%).
 - More than one result, and SIMD.
 - Quieting signaling NaNs (if it becomes necessary).
+
+## The guest memory at a fixed address (`GREENT_FIXED_MEMORY=true`, 2026-12-06)
+
+In QuickJS's interpreter loop (LLVM), `pc` lives in a stack slot: every bytecode dispatch loads it, adds one and stores it back, where native code keeps it in a register. LLVM's code has two callee-saved registers fewer than native code: x21 (the pinned register) and the linear memory base. With `GREENT_FIXED_MEMORY=true` (with `GREENT_LLVM=true`):
+
+- greent asks the kernel to place the guest's shared memory at 0x2000_0000_0000 (`SharedMemory::new_with_address_hint`, `patches/wasmtime-fixed-memory.patch`: a hint to the reservation's `mmap`, not `MAP_FIXED`). The reservation starts with a guard region, so greent asks again that much lower. If the memory is not there, greent stops with an error.
+- LLVM's code uses that address as a constant for the imported shared memory instead of loading the base from the vmctx (`greent_llvm::FIXED_MEMORY_BASE`). The cache keeps this code apart (`ModuleVersionStrategy::Custom`).
+
+Apple M5 Pro, one worker, three runs:
+
+| | base loaded | base constant |
+| --- | --- | --- |
+| raytrace ×40 | 1.03-1.04 s, 24.35 G instructions | 1.00-1.01 s, 24.29 G |
+| Octane typescript ×4 | 4.07-4.14 s, 86.93 G | 4.04-4.10 s, 86.64 G |
+
+LLVM still keeps the constant in a register (it is used everywhere), so `pc` stays in its stack slot; the gain is the base load at function entry and a little scheduling. Building addresses as `base | addr` (one bit set, an `orr` immediate on aarch64) so that no register holds the base made code 13% longer: a pointer made from an integer hides where it points from LLVM's alias analysis. It stays off by default.

@@ -274,6 +274,7 @@ fn main() -> wasmtime::Result<()> {
         // Takes effect only with the M:N executor and compaction (set below).
         release_guest_stacks: env_flag("GREENT_GUEST_STACK_RELEASE", true)?,
         shared_instance: env_flag("GREENT_SHARED_INSTANCE", SHARED_INSTANCE_SUPPORTED)?,
+        fixed_memory_base: 0,
     };
     let source = std::fs::read(&args.path).map_err(|e| wasmtime::Error::msg(format!("cannot read {}: {e}", args.path)))?;
     let rewritten = rewrite::rewrite(&wat::parse_bytes(&source)?)?;
@@ -305,6 +306,16 @@ fn main() -> wasmtime::Result<()> {
         config.external_function_compiler(Arc::new(greent_llvm::LlvmCompiler {
             verbose: env_flag("GREENT_LLVM_VERBOSE", false)?,
         }));
+        // The guest memory at a fixed address, its base a constant in LLVM's
+        // code; the cache keeps that code apart from code without it.
+        if env_flag("GREENT_FIXED_MEMORY", false)? {
+            tuning.fixed_memory_base = runtime::FIXED_MEMORY_BASE;
+            greent_llvm::FIXED_MEMORY_BASE.store(runtime::FIXED_MEMORY_BASE as u64, std::sync::atomic::Ordering::Relaxed);
+            config.module_version(wasmtime::ModuleVersionStrategy::Custom(format!(
+                "greent-fixed-memory-{:#x}",
+                runtime::FIXED_MEMORY_BASE
+            )))?;
+        }
     }
     // Compiled code is cached on disk the way the Wasmtime CLI does (same
     // default location), so a second run skips compilation.

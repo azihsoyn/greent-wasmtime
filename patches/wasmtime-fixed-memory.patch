@@ -1,0 +1,86 @@
+diff --git a/crates/wasmtime/src/runtime/memory.rs b/crates/wasmtime/src/runtime/memory.rs
+index da78f48..d34e100 100644
+--- a/crates/wasmtime/src/runtime/memory.rs
++++ b/crates/wasmtime/src/runtime/memory.rs
+@@ -1341,6 +1341,16 @@ pub struct SharedMemory {
+ }
+ 
+ impl SharedMemory {
++    /// greent patch: as [`SharedMemory::new`], asking the kernel to place
++    /// the memory's reservation at `addr`. It is a hint: compare
++    /// `data().as_ptr()` with `addr` to know whether it was honored.
++    pub fn new_with_address_hint(engine: &Engine, ty: MemoryType, addr: usize) -> Result<Self> {
++        crate::runtime::vm::set_reserve_hint(addr);
++        let memory = Self::new(engine, ty);
++        crate::runtime::vm::set_reserve_hint(0);
++        memory
++    }
++
+     /// Construct a [`SharedMemory`] by providing both the `minimum` and
+     /// `maximum` number of 64K-sized pages. This call allocates the necessary
+     /// pages on the system.
+diff --git a/crates/wasmtime/src/runtime/vm/sys/unix/mmap.rs b/crates/wasmtime/src/runtime/vm/sys/unix/mmap.rs
+index 5220af7..972b025 100644
+--- a/crates/wasmtime/src/runtime/vm/sys/unix/mmap.rs
++++ b/crates/wasmtime/src/runtime/vm/sys/unix/mmap.rs
+@@ -3,6 +3,28 @@ use crate::runtime::vm::{HostAlignedByteCount, SendSyncPtr};
+ use rustix::mm::{MprotectFlags, mprotect};
+ use std::ops::Range;
+ use std::ptr::{self, NonNull};
++
++// greent patch: an address the next reservation on this thread asks for (a
++// hint, not MAP_FIXED: the kernel may place it elsewhere), or 0.
++#[cfg(feature = "std")]
++std::thread_local! {
++    static RESERVE_HINT: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
++}
++
++/// greent patch: see `SharedMemory::new_with_address_hint`.
++pub fn set_reserve_hint(addr: usize) {
++    #[cfg(feature = "std")]
++    RESERVE_HINT.with(|h| h.set(addr));
++    #[cfg(not(feature = "std"))]
++    let _ = addr;
++}
++
++fn take_reserve_hint() -> usize {
++    #[cfg(feature = "std")]
++    return RESERVE_HINT.with(|h| h.replace(0));
++    #[cfg(not(feature = "std"))]
++    0
++}
+ #[cfg(feature = "std")]
+ use std::{fs::File, path::Path};
+ 
+@@ -57,9 +79,10 @@ impl Mmap {
+     }
+ 
+     pub fn reserve(size: HostAlignedByteCount) -> Result<Self> {
++        let hint = take_reserve_hint();
+         let ptr = unsafe {
+             rustix::mm::mmap_anonymous(
+-                ptr::null_mut(),
++                hint as *mut core::ffi::c_void,
+                 size.byte_count(),
+                 rustix::mm::ProtFlags::empty(),
+                 // Astute readers might be wondering why a function called "reserve" passes in a
+diff --git a/crates/wasmtime/src/runtime/vm.rs b/crates/wasmtime/src/runtime/vm.rs
+index 161e342..3234b48 100644
+--- a/crates/wasmtime/src/runtime/vm.rs
++++ b/crates/wasmtime/src/runtime/vm.rs
+@@ -71,6 +71,15 @@ mod send_sync_ptr;
+ mod stack_switching;
+ mod store_box;
+ mod sys;
++
++/// greent patch: the next memory reservation on this thread asks the kernel
++/// for `addr` (see `SharedMemory::new_with_address_hint`). Unix only.
++pub fn set_reserve_hint(addr: usize) {
++    #[cfg(all(unix, not(miri)))]
++    sys::mmap::set_reserve_hint(addr);
++    #[cfg(not(all(unix, not(miri))))]
++    let _ = addr;
++}
+ mod table;
+ #[cfg(feature = "gc")]
+ mod throw;
