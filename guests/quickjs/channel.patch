@@ -1,5 +1,5 @@
 diff --git a/quickjs-libc.c b/quickjs-libc.c
-index 44c611d..17e87a8 100644
+index 44c611d..1adedbd 100644
 --- a/quickjs-libc.c
 +++ b/quickjs-libc.c
 @@ -238,6 +238,8 @@ typedef struct JSThreadState {
@@ -100,7 +100,18 @@ index 44c611d..17e87a8 100644
          free(sab);
      }
  }
-@@ -4999,9 +5026,8 @@ static JSValue js_worker_ctor(JSContext *ctx, JSValueConst new_target,
+@@ -4717,9 +4744,7 @@ static void js_free_message(JSWorkerMessage *msg)
+     for(i = 0; i < msg->sab_tab_len; i++) {
+         js_sab_free(NULL, msg->sab_tab[i]);
+     }
+-    free(msg->sab_tab);
+-    free(msg->data);
+-    free(msg);
++    free(msg); /* with its SAB table and data */
+ }
+ 
+ static void js_free_message_pipe(JSWorkerMessagePipe *ps)
+@@ -4999,9 +5024,8 @@ static JSValue js_worker_ctor(JSContext *ctx, JSValueConst new_target,
      return JS_EXCEPTION;
  }
  
@@ -112,38 +123,58 @@ index 44c611d..17e87a8 100644
  {
      size_t data_len, i;
      uint8_t *data;
-@@ -5012,7 +5038,7 @@ static int js_worker_post(JSContext *ctx, JSWorkerMessagePipe *ps,
+@@ -5012,29 +5036,25 @@ static int js_worker_post(JSContext *ctx, JSWorkerMessagePipe *ps,
                             JS_WRITE_OBJ_SAB | JS_WRITE_OBJ_REFERENCE,
                             &sab_tab);
      if (!data)
 -        return -1;
 +        return NULL;
  
-     msg = malloc(sizeof(*msg));
-     if (!msg)
-@@ -5043,14 +5069,7 @@ static int js_worker_post(JSContext *ctx, JSWorkerMessagePipe *ps,
+-    msg = malloc(sizeof(*msg));
+-    if (!msg)
+-        goto fail;
+-    msg->data = NULL;
+-    msg->sab_tab = NULL;
+-    msg->kind = kind;
+-
+-    /* must reallocate because the allocator may be different */
+-    msg->data = malloc(data_len);
+-    if (!msg->data)
+-        goto fail;
+-    memcpy(msg->data, data, data_len);
+-    msg->data_len = data_len;
+-
+-    if (sab_tab.len > 0) {
+-        msg->sab_tab = malloc(sizeof(msg->sab_tab[0]) * sab_tab.len);
+-        if (!msg->sab_tab)
+-            goto fail;
+-        memcpy(msg->sab_tab, sab_tab.tab, sizeof(msg->sab_tab[0]) * sab_tab.len);
++    /* one block: the message, its SAB table, then the data (the allocator
++       may differ from the runtime's, so the data is copied) */
++    msg = malloc(sizeof(*msg) + sizeof(msg->sab_tab[0]) * sab_tab.len + data_len);
++    if (!msg) {
++        js_free(ctx, data);
++        js_free(ctx, sab_tab.tab);
++        JS_ThrowOutOfMemory(ctx);
++        return NULL;
+     }
++    msg->kind = kind;
++    msg->sab_tab = (uint8_t **)(msg + 1);
+     msg->sab_tab_len = sab_tab.len;
++    if (sab_tab.len > 0)
++        memcpy(msg->sab_tab, sab_tab.tab, sizeof(msg->sab_tab[0]) * sab_tab.len);
++    msg->data = (uint8_t *)(msg->sab_tab + sab_tab.len);
++    msg->data_len = data_len;
++    memcpy(msg->data, data, data_len);
+ 
+     js_free(ctx, data);
+     js_free(ctx, sab_tab.tab);
+@@ -5043,7 +5063,16 @@ static int js_worker_post(JSContext *ctx, JSWorkerMessagePipe *ps,
      for(i = 0; i < msg->sab_tab_len; i++) {
          js_sab_dup(NULL, msg->sab_tab[i]);
      }
--
--    js_mutex_lock(&ps->mutex);
--    /* indicate that data is present */
--    if (list_empty(&ps->msg_queue))
--        js_waker_signal(&ps->waker);
--    list_add_tail(&msg->link, &ps->msg_queue);
--    js_mutex_unlock(&ps->mutex);
--    return 0;
 +    return msg;
-  fail:
-     if (msg) {
-         free(msg->data);
-@@ -5060,9 +5079,418 @@ static int js_worker_post(JSContext *ctx, JSWorkerMessagePipe *ps,
-     js_free(ctx, data);
-     js_free(ctx, sab_tab.tab);
-     JS_ThrowOutOfMemory(ctx);
--    return -1;
-+    return NULL;
- }
++}
  
 +/* Appends 'val' to the pipe as a message of the given kind. */
 +static int js_worker_post(JSContext *ctx, JSWorkerMessagePipe *ps,
@@ -152,15 +183,25 @@ index 44c611d..17e87a8 100644
 +    JSWorkerMessage *msg = js_new_message(ctx, val, kind);
 +    if (!msg)
 +        return -1;
-+    js_mutex_lock(&ps->mutex);
-+    /* indicate that data is present */
-+    if (list_empty(&ps->msg_queue))
-+        js_waker_signal(&ps->waker);
-+    list_add_tail(&msg->link, &ps->msg_queue);
-+    js_mutex_unlock(&ps->mutex);
-+    return 0;
-+}
-+
+     js_mutex_lock(&ps->mutex);
+     /* indicate that data is present */
+     if (list_empty(&ps->msg_queue))
+@@ -5051,18 +5080,401 @@ static int js_worker_post(JSContext *ctx, JSWorkerMessagePipe *ps,
+     list_add_tail(&msg->link, &ps->msg_queue);
+     js_mutex_unlock(&ps->mutex);
+     return 0;
+- fail:
+-    if (msg) {
+-        free(msg->data);
+-        free(msg->sab_tab);
+-        free(msg);
+-    }
+-    js_free(ctx, data);
+-    js_free(ctx, sab_tab.tab);
+-    JS_ThrowOutOfMemory(ctx);
+-    return -1;
+ }
+ 
 +#ifdef __wasi__
 +/* qjs:channel: channels between threads (Go's channels, with Promises).
 +   A channel lives in memory from sab_alloc, so a message (or a task's
@@ -557,7 +598,7 @@ index 44c611d..17e87a8 100644
  static bool js_worker_terminating(JSThreadState *ts)
  {
      return ts->recv_pipe &&
-@@ -5781,6 +6209,10 @@ void js_std_init_handlers(JSRuntime *rt)
+@@ -5781,6 +6193,10 @@ void js_std_init_handlers(JSRuntime *rt)
          fprintf(stderr, "Could not allocate memory for the worker");
          exit(1);
      }
@@ -568,7 +609,7 @@ index 44c611d..17e87a8 100644
  #endif
  
      js_set_thread_state(rt, ts);
-@@ -5860,6 +6292,8 @@ void js_std_free_handlers(JSRuntime *rt)
+@@ -5860,6 +6276,8 @@ void js_std_free_handlers(JSRuntime *rt)
      js_free_message_pipe(ts->recv_pipe);
      js_free_message_pipe(ts->send_pipe);
  #ifdef __wasi__
@@ -577,7 +618,7 @@ index 44c611d..17e87a8 100644
      js_free_wakeup(ts->wakeup);
  #endif
  #endif
-@@ -6072,10 +6506,13 @@ JSValue js_std_await(JSContext *ctx, JSValue obj)
+@@ -6072,10 +6490,13 @@ JSValue js_std_await(JSContext *ctx, JSValue obj)
              if (err < 0) {
                  js_std_dump_error(ctx1);
              }
