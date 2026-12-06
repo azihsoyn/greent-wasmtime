@@ -8,14 +8,19 @@
 
 use std::cell::Cell;
 use std::ops::Range;
-use std::sync::OnceLock;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 /// The signal Go uses for the same purpose: rarely used by anything else, and
 /// it does not terminate a process that ignores it.
 pub const SIGNAL: libc::c_int = libc::SIGURG;
 
-/// Sorted address ranges of wasm function bodies (not trampolines).
-static WASM_CODE: OnceLock<Vec<Range<usize>>> = OnceLock::new();
+/// Sorted address ranges of wasm function bodies (not trampolines) of every
+/// installed module. Replaced, never freed, when another module is installed,
+/// so the handler can read it without a lock.
+static WASM_CODE: AtomicPtr<Vec<Range<usize>>> = AtomicPtr::new(std::ptr::null_mut());
+/// Serializes `install`s.
+static INSTALL: Mutex<()> = Mutex::new(());
 
 thread_local! {
     /// Registers `preempted` asks the next signal on this thread to restore.
@@ -58,10 +63,22 @@ pub const SUPPORTED: bool = cfg!(any(
     all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")),
 ));
 
-/// Installs the signal handler; `wasm_code` comes from
-/// `Module::function_body_ranges`.
+/// Installs the signal handler, or with it installed adds a module's code;
+/// `wasm_code` comes from `Module::function_body_ranges`.
 pub fn install(wasm_code: Vec<Range<usize>>) -> std::io::Result<()> {
-    WASM_CODE.set(wasm_code).map_err(|_| std::io::Error::other("preemption already installed"))?;
+    let _lock = INSTALL.lock().unwrap_or_else(|e| e.into_inner());
+    let old = WASM_CODE.load(Ordering::Acquire);
+    if !old.is_null() {
+        // SAFETY: published vectors are leaked, never freed.
+        let mut all = unsafe { (*old).clone() };
+        all.extend(wasm_code);
+        all.sort_by_key(|r| r.start);
+        WASM_CODE.store(Box::into_raw(Box::new(all)), Ordering::Release);
+        return Ok(());
+    }
+    let mut wasm_code = wasm_code;
+    wasm_code.sort_by_key(|r| r.start);
+    WASM_CODE.store(Box::into_raw(Box::new(wasm_code)), Ordering::Release);
     // SAFETY: a plain sigaction with an extern "C" handler.
     unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
@@ -82,7 +99,12 @@ pub fn signal(thread: libc::pthread_t) {
 }
 
 fn in_wasm(pc: usize) -> bool {
-    let Some(code) = WASM_CODE.get() else { return false };
+    let code = WASM_CODE.load(Ordering::Acquire);
+    if code.is_null() {
+        return false;
+    }
+    // SAFETY: published vectors are leaked, never freed.
+    let code = unsafe { &*code };
     let i = code.partition_point(|r| r.start <= pc);
     i > 0 && pc < code[i - 1].end
 }

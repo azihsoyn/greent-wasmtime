@@ -193,3 +193,42 @@ fn convoy_on_one_address() {
         assert_eq!(parker.notify(addr, u32::MAX), 0, "workers={workers}: entries left behind");
     }
 }
+
+/// `wake_all` (a stopped run) wakes every queued waiter whatever its address
+/// and leaves the shards empty, so later waits and notifies work as before.
+#[test]
+fn wake_all_wakes_every_waiter() {
+    const WAITERS: u32 = 300;
+    const ADDRS: u32 = 7;
+    for workers in WORKER_COUNTS {
+        let exec = Executor::new(workers, None);
+        let parker = Arc::new(Parker::new(SHARDS));
+        let queued = Arc::new(AtomicU32::new(0));
+        let woken = Arc::new(AtomicU32::new(0));
+        for i in 0..WAITERS {
+            let (parker, queued, woken) = (parker.clone(), queued.clone(), woken.clone());
+            exec.spawn(async move {
+                let waiter = WaiterHandle::new();
+                let addr = u64::from(i % ADDRS) * 4;
+                let check = || {
+                    queued.fetch_add(1, Ordering::SeqCst);
+                    true
+                };
+                assert_eq!(parker.wait(waiter.get(), addr, check, None).await, WAIT_OK);
+                woken.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+        let deadline = std::time::Instant::now() + common::WATCHDOG;
+        while queued.load(Ordering::SeqCst) < WAITERS {
+            assert!(std::time::Instant::now() < deadline, "waiters never queued");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(parker.wake_all(), WAITERS as usize);
+        while woken.load(Ordering::SeqCst) < WAITERS {
+            assert!(std::time::Instant::now() < deadline, "workers={workers}: a waiter was not woken");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(parker.notify(0, u32::MAX), 0);
+        assert_eq!(parker.wake_all(), 0);
+    }
+}

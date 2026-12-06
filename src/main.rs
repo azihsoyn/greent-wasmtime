@@ -1,22 +1,15 @@
 use greent_wasi::WasiCtxBuilder;
-use greent_wasmtime::{rewrite, runtime};
+use greent_wasmtime::embed::{DEFAULT_TICK, ExecutorKind, Options, Program};
+use greent_wasmtime::runtime;
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use wasmtime::{Config, Engine, Module};
+use wasmtime::{Engine, Module};
 
-const DEFAULT_TICK: Duration = Duration::from_millis(1);
 /// How long `--stats` waits for threads still finishing when the program ends.
 const STATS_WAIT: Duration = Duration::from_secs(1);
-/// pingpong (200 threads, 16 workers): 256 shards still collide, 1024 and above are on par.
-const DEFAULT_PARKER_SHARDS: usize = 1024;
 const TOP_ADDRS: usize = 8;
-const DEFAULT_EXECUTOR: &str = "mn";
-/// How often parked green threads are checked for stack compaction; one parked
-/// for two checks has its fiber stack copied out and the pages returned to the OS.
-const DEFAULT_COMPACT_MS: u64 = 100;
 /// tokio's default 61 checks timers/I/O (a kevent syscall plus clock reads) so often
 /// that it cost ~50 ns per park at one worker. A poll here is well under 1 µs, so
 /// 1024 polls still look at timers within tokio's 1 ms timer resolution.
@@ -143,22 +136,6 @@ fn parse_args() -> wasmtime::Result<Option<Args>> {
     Ok(Some(Args { workers, tick, stats, metrics, path, wasi }))
 }
 
-/// Direct fiber-to-fiber switching is implemented for aarch64 and x86_64 unix
-/// (see patches/wasmtime-fiber-main-handoff.patch).
-const HANDOFF_SUPPORTED: bool = cfg!(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")));
-/// Spawned threads run the main thread's instance (docs/09). It needs the
-/// store context in the pinned register, which patched Wasmtime implements on
-/// aarch64 and x86_64.
-const SHARED_INSTANCE_SUPPORTED: bool = cfg!(any(target_arch = "aarch64", target_arch = "x86_64"));
-
-fn handoff_flag() -> wasmtime::Result<bool> {
-    let on = env_flag("GREENT_HANDOFF", HANDOFF_SUPPORTED)?;
-    if on && !HANDOFF_SUPPORTED {
-        wasmtime::bail!("GREENT_HANDOFF=true needs aarch64 or x86_64 unix");
-    }
-    Ok(on)
-}
-
 fn env_flag<T: std::str::FromStr>(name: &str, default: T) -> wasmtime::Result<T>
 where
     T::Err: std::error::Error + Send + Sync + 'static,
@@ -262,153 +239,37 @@ fn raise_fd_limit() {
     }
 }
 
-/// Address space reserved for a store's GC heap (see `run`).
-const GC_HEAP_RESERVATION: u64 = 1 << 20;
-
 fn main() -> wasmtime::Result<()> {
     let Some(args) = parse_args()? else { return Ok(()) };
     raise_fd_limit();
-    let mut tuning = runtime::Tuning {
-        reset_deadline_on_resume: env_flag("GREENT_RESET_DEADLINE", true)?,
-        parker_shards: env_flag("GREENT_PARKER_SHARDS", DEFAULT_PARKER_SHARDS)?,
-        trace_addrs: env_flag("GREENT_TRACE_ADDRS", false)?,
-        reuse_instances: env_flag("GREENT_REUSE_INSTANCES", true)?,
-        handoff: handoff_flag()?,
-        // Takes effect only with the M:N executor and compaction (set below).
-        release_guest_stacks: env_flag("GREENT_GUEST_STACK_RELEASE", true)?,
-        shared_instance: env_flag("GREENT_SHARED_INSTANCE", SHARED_INSTANCE_SUPPORTED)?,
-        fixed_memory_base: 0,
-    };
+    let mut options = Options::from_env()?;
+    options.workers = args.workers;
+    options.tick = args.tick;
     let source = std::fs::read(&args.path).map_err(|e| wasmtime::Error::msg(format!("cannot read {}: {e}", args.path)))?;
-    let rewritten = rewrite::rewrite(&wat::parse_bytes(&source)?)?;
-    let (wasm, replaced) = (rewritten.wasm, rewritten.replaced);
-
-    let executor = std::env::var("GREENT_EXECUTOR").unwrap_or_else(|_| DEFAULT_EXECUTOR.into());
-    let epoch = env_flag("GREENT_EPOCH", true)?;
-    let mut config = Config::new();
-    config.wasm_threads(true).shared_memory(true).wasm_exceptions(true).epoch_interruption(epoch);
-    // Each thread's store of a module with exception tags gets a GC heap at
-    // instantiation. Wasmtime's default reserves 4 GiB of address space for it,
-    // and unmapping that at every thread's exit serializes spawns across
-    // workers (TLB shootdowns). Exceptions need little: 1 MiB that may move.
-    config
-        .gc_heap_reservation(GC_HEAP_RESERVATION)
-        .gc_heap_guard_size(0)
-        .gc_heap_reservation_for_growth(GC_HEAP_RESERVATION)
-        .gc_heap_may_move(true);
-    // Stage 1 of docs/09: generated code reads the store context, and the
-    // mutable globals kept in it, through the pinned register (x21 / r15).
-    // Sharing the instance needs the store context in the pinned register.
-    if tuning.shared_instance || env_flag("GREENT_PINNED_REG", false)? {
-        config.pinned_store_context(true);
-    }
-    // docs/10: no epoch checks in compiled code; the ticker signals the
-    // workers instead. Needs the M:N executor.
-    let async_possible = epoch && executor == "mn" && cfg!(unix) && greent_wasmtime::preempt::SUPPORTED;
-    let async_preemption = env_flag("GREENT_ASYNC_PREEMPTION", async_possible)?;
-    if async_preemption {
-        if !async_possible {
-            wasmtime::bail!("GREENT_ASYNC_PREEMPTION needs aarch64 or x86_64 (Linux or macOS), epochs and the mn executor");
-        }
-        config.async_preemption(true);
-    }
-    // Defined functions compiled by LLVM where possible (docs/12).
-    #[cfg(feature = "llvm")]
-    if env_flag("GREENT_LLVM", false)? {
-        config.external_function_compiler(Arc::new(greent_llvm::LlvmCompiler {
-            verbose: env_flag("GREENT_LLVM_VERBOSE", false)?,
-        }));
-        // The guest memory at a fixed address, its base a constant in LLVM's
-        // code; the cache keeps that code apart from code without it.
-        if env_flag("GREENT_FIXED_MEMORY", false)? {
-            tuning.fixed_memory_base = runtime::FIXED_MEMORY_BASE;
-            greent_llvm::FIXED_MEMORY_BASE.store(runtime::FIXED_MEMORY_BASE as u64, std::sync::atomic::Ordering::Relaxed);
-            config.module_version(wasmtime::ModuleVersionStrategy::Custom(format!(
-                "greent-fixed-memory-{:#x}",
-                runtime::FIXED_MEMORY_BASE
-            )))?;
-        }
-    }
-    // Compiled code is cached on disk the way the Wasmtime CLI does (same
-    // default location), so a second run skips compilation.
-    if env_flag("GREENT_CACHE", true)? {
-        config.cache(Some(wasmtime::Cache::from_file(None)?));
-    }
-    if env_flag("GREENT_STACK_CACHE", true)? {
-        let cache = Arc::new(greent_wasmtime::stack_cache::StackCache::default());
-        config.with_host_stack(Arc::new(greent_wasmtime::stack_cache::CachedStackCreator(cache)));
-    }
-    #[cfg(feature = "perf-map")]
-    if env_flag("GREENT_PERF_MAP", false)? {
-        config.profiler(wasmtime::ProfilingStrategy::PerfMap);
-    }
-    let engine = Engine::new(&config)?;
-    let module = Module::new(&engine, &wasm)?;
-    if async_preemption {
-        greent_wasmtime::preempt::install(module.function_body_ranges())?;
-    }
-    // A shared instance resets a reused thread's state (`reset_shared_module`);
-    // an instance per thread cannot, so it is reused only when nothing carries over.
-    let reuse_needs_reset = !rewritten.reusable_instances;
-    // An exception object lives in a store's GC heap, and a shared instance
-    // runs every thread against the main store's.
-    if tuning.shared_instance && rewritten.uses_exceptions {
-        tuning.shared_instance = false;
-    }
-    if tuning.shared_instance {
-        if let Err(why) = module.check_shareable_instance() {
-            eprintln!("greent: not sharing the instance between threads: {why}");
-            tuning.shared_instance = false;
-        }
-    }
-    if reuse_needs_reset && !tuning.shared_instance {
-        tuning.reuse_instances = false;
-    }
+    let program = Program::new(&options, &source)?;
+    let tuning = program.tuning();
+    let replaced = program.rewritten_atomics();
     // For reading the generated machine code (it is an ELF: llvm-objdump -d).
     if let Ok(path) = std::env::var("GREENT_SAVE_CODE") {
-        std::fs::write(path, module.serialize()?)?;
+        std::fs::write(path, program.module().serialize()?)?;
     }
-
-    let ticking = Arc::new(AtomicBool::new(true));
-    {
-        let (engine, ticking, tick) = (engine.clone(), ticking.clone(), args.tick);
-        std::thread::spawn(move || {
-            while ticking.load(Ordering::Relaxed) {
-                std::thread::sleep(tick);
-                engine.increment_epoch();
-            }
-        });
-    }
+    let (engine, module) = (program.engine().clone(), program.module().clone());
 
     let started = Instant::now();
-    let (code, shared) = match executor.as_str() {
-        "tokio" => run_on_tokio(&args, engine, module, runtime::Tuning { release_guest_stacks: false, ..tuning }, started)?,
-        "mn" => {
-            let compact_ms: u64 = env_flag("GREENT_COMPACT_MS", DEFAULT_COMPACT_MS)?;
-            let compact = (compact_ms > 0).then(|| Duration::from_millis(compact_ms));
-            let tuning = runtime::Tuning { release_guest_stacks: tuning.release_guest_stacks && compact.is_some(), ..tuning };
-            let ex = greent_wasmtime::executor::Executor::new(args.workers, compact);
-            if async_preemption {
-                let (ex, ticking, tick) = (ex.clone(), ticking.clone(), args.tick);
-                std::thread::spawn(move || {
-                    while ticking.load(Ordering::Relaxed) {
-                        std::thread::sleep(tick);
-                        #[cfg(unix)]
-                        ex.preempt_running();
-                    }
-                });
-            }
+    let (code, shared) = match options.executor {
+        ExecutorKind::Tokio => run_on_tokio(&args, engine, module, program.run_tuning(ExecutorKind::Tokio), started)?,
+        ExecutorKind::Mn => {
+            let ex = greent_wasmtime::executor::Executor::new(args.workers, options.compact);
+            program.start_preemption(&ex);
             let backend = runtime::Backend::Mn(ex.clone());
-            let r = ex.block_on(runtime::run(engine, module, &args.wasi, tuning, backend))?;
+            let r = ex.block_on(runtime::run(engine, module, &args.wasi, program.run_tuning(ExecutorKind::Mn), backend))?;
             if args.stats {
                 eprintln!("greent: executor {:?}", ex.stats());
             }
             r
         }
-        other => return Err(wasmtime::Error::msg(format!("GREENT_EXECUTOR must be mn or tokio, got {other}"))),
     };
     let elapsed = started.elapsed();
-    ticking.store(false, Ordering::Relaxed);
 
     if args.stats {
         let s = &shared.stats;

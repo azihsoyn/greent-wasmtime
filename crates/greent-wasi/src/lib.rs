@@ -15,7 +15,7 @@
 //!   from them. Host sockets are non-blocking; a call that would block parks the
 //!   green thread until a reactor thread (epoll / kqueue) reports readiness.
 
-mod blocking;
+pub mod blocking;
 mod errno;
 mod fd;
 mod memory;
