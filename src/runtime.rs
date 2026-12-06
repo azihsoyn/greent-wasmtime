@@ -99,6 +99,48 @@ struct ThreadInstance {
     _main: Option<Arc<MainStore>>,
 }
 
+/// Finished threads' instances, one shard per worker so that spawns on
+/// different workers do not contend for one lock.
+struct IdlePool {
+    shards: Box<[IdleShard]>,
+}
+
+#[repr(align(128))]
+struct IdleShard(parking_lot::Mutex<Vec<ThreadInstance>>);
+
+impl IdlePool {
+    fn new(workers: usize) -> IdlePool {
+        IdlePool { shards: (0..workers).map(|_| IdleShard(parking_lot::Mutex::new(Vec::new()))).collect() }
+    }
+
+    fn home(&self) -> usize {
+        crate::executor::current_worker().unwrap_or(0) % self.shards.len()
+    }
+
+    /// This worker's shard first, then the others.
+    fn pop(&self) -> Option<ThreadInstance> {
+        let n = self.shards.len();
+        let home = self.home();
+        (0..n).find_map(|i| self.shards[(home + i) % n].0.lock().pop())
+    }
+
+    /// Keeps `thread` if `keep()` still holds under the shard's lock, which
+    /// `clear` takes after the run's end is set, so no instance (and the main
+    /// store it may keep) outlives the run.
+    fn push(&self, thread: ThreadInstance, keep: impl FnOnce() -> bool) {
+        let mut shard = self.shards[self.home()].0.lock();
+        if shard.len() < MAX_IDLE_INSTANCES / self.shards.len() && keep() {
+            shard.push(thread);
+        }
+    }
+
+    fn clear(&self) {
+        for shard in &self.shards {
+            shard.0.lock().clear();
+        }
+    }
+}
+
 /// The main thread's store once its `_start` returned, dropped when the last
 /// thread store that runs its instance is.
 struct MainStore(parking_lot::Mutex<Option<Store<Host>>>);
@@ -249,7 +291,7 @@ pub struct Shared {
     wasi: WasiCtx,
     tuning: Tuning,
     backend: Backend,
-    idle_instances: parking_lot::Mutex<Vec<ThreadInstance>>,
+    idle_instances: IdlePool,
     /// Where `struct pthread` sits in a thread's TLS block, once found; every
     /// thread has it at the same offset.
     pthread_offset: AtomicU32,
@@ -595,7 +637,7 @@ fn spawn_thread(caller: &mut Caller<'_, Host>, start_arg: i32) -> wasmtime::Resu
         if shared.stopped.load(Ordering::Relaxed) {
             return shared.thread_ended(state);
         }
-        let reused = if shared.tuning.reuse_instances { shared.idle_instances.lock().pop() } else { None };
+        let reused = if shared.tuning.reuse_instances { shared.idle_instances.pop() } else { None };
         let mut thread = match reused {
             Some(mut t) => {
                 // A shared instance's per-thread state starts over; a reused
@@ -641,12 +683,7 @@ fn spawn_thread(caller: &mut Caller<'_, Host>, start_arg: i32) -> wasmtime::Resu
         }
         shared.thread_ended(state);
         if finished && shared.tuning.reuse_instances {
-            let mut idle = shared.idle_instances.lock();
-            // Checked under the lock that `run` clears the pool under, so no
-            // instance (and the main store it may keep) outlives the run.
-            if idle.len() < MAX_IDLE_INSTANCES && shared.ending.get().is_none() {
-                idle.push(thread);
-            }
+            shared.idle_instances.push(thread, || shared.ending.get().is_none());
         }
     });
     Ok(tid)
@@ -1010,7 +1047,7 @@ pub async fn run(
     };
     // The program is over: drop pooled instances, and with them the main
     // store once no thread still runs its instance.
-    shared.idle_instances.lock().clear();
+    shared.idle_instances.clear();
     Ok((code, shared))
 }
 
@@ -1030,7 +1067,7 @@ pub(crate) async fn run_embedded(
         shared.stop();
     }
     let (results, main) = main_rx.expect("an embedded run has a main receiver").await.expect("the main thread reports its end");
-    shared.idle_instances.lock().clear();
+    shared.idle_instances.clear();
     let ending = *shared.ending.get().expect("ending is set before notify");
     let trap = shared.trap.lock().unwrap_or_else(|e| e.into_inner()).take();
     Ok(EmbeddedEnd { ending, trap, results, main, run: RunHandle { shared } })
@@ -1114,7 +1151,7 @@ fn launch(
         wasi: wasi.build(guest_memory)?,
         tuning,
         backend,
-        idle_instances: parking_lot::Mutex::new(Vec::new()),
+        idle_instances: IdlePool::new(parallelism.max(1) as usize),
         pthread_offset: AtomicU32::new(0),
         ts: crate::ts::Cache::default(),
         parallelism,
