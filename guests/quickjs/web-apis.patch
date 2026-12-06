@@ -1,0 +1,1324 @@
+diff --git a/quickjs-libc.c b/quickjs-libc.c
+index ac0497f..e7a52f7 100644
+--- a/quickjs-libc.c
++++ b/quickjs-libc.c
+@@ -200,6 +200,7 @@ typedef struct JSWakeup {
+     js_cond_t cond;
+     bool pending;
+     bool idle; /* counted in js_threads_idle; under the mutex */
++    bool idle_hard; /* and in js_threads_idle_hard: it waits for more than MessagePorts */
+ } JSWakeup;
+ 
+ /* Deadlock detection, as Go's "all goroutines are asleep": the threads that
+@@ -208,7 +209,7 @@ typedef struct JSWakeup {
+    descriptor, no signal handler). A thread that wakes another takes it off
+    the count, so a thread woken but not yet running is not counted. When
+    all are counted, none can ever wake another. */
+-static int js_threads_total, js_threads_idle;
++static int js_threads_total, js_threads_idle, js_threads_idle_hard;
+ static __thread JSWakeup *js_this_thread_wakeup;
+ static int js_deadlock_check_off; /* the main thread is ending */
+ #endif
+@@ -268,6 +269,7 @@ typedef struct JSThreadState {
+     JSWakeup *wakeup;
+     struct list_head chan_ops; /* list of JSChannelOp.link: sends and receives waiting */
+     JSClassID channel_class_id;
++    JSClassID port_class_id;
+ #endif
+     JSValue worker_ctor; /* JS_UNDEFINED until the Worker class exists */
+     JSValue parent_worker; /* Worker.parent in a worker, else JS_UNDEFINED */
+@@ -278,6 +280,7 @@ typedef struct JSThreadState {
+        ended, so that they end with it */
+     JSWorkerMessagePipe **children;
+     int n_children, children_size;
++    char *worker_script; /* a worker's module file, for importScripts() */
+ #else
+     void *recv_pipe;
+ #endif // USE_WORKER
+@@ -1233,10 +1236,15 @@ static const char js_tasks_runner_source[] =
+ /* node:worker_threads (also worker_threads) on the Web Worker API */
+ static const char js_worker_threads_source[] =
+ "// node:worker_threads on the Web Worker API: Worker (an event emitter),\n"
+-"// parentPort, workerData, isMainThread and threadId.\n"
++"// parentPort, workerData, isMainThread, threadId, MessageChannel and\n"
++"// MessagePort, receiveMessageOnPort, SHARE_ENV and resourceLimits.\n"
++"import { receiveMessage } from \"qjs:channel\";\n"
+ "const BOOT = Symbol.for(\"qjs:worker_threads.boot\");\n"
+-"const LOAD_ERROR = \"qjs:worker_threads.error\"; // messages copy string keys only\n"
+-"const boot = globalThis[BOOT] ?? { workerData: undefined, threadId: 0 };\n"
++"// messages copy string keys only\n"
++"const LOAD_ERROR = \"qjs:worker_threads.error\";\n"
++"const OUTPUT = \"qjs:worker_threads.output\";\n"
++"const EXIT = \"qjs:worker_threads.exit\";\n"
++"const boot = globalThis[BOOT] ?? { workerData: undefined, threadId: 0, resourceLimits: {} };\n"
+ "\n"
+ "class EventEmitter {\n"
+ "    #listeners = new Map();\n"
+@@ -1277,6 +1285,15 @@ static const char js_worker_threads_source[] =
+ "\n"
+ "let nextThreadId = 1;\n"
+ "\n"
++"// stdout / stderr of a Worker made with { stdout: true } / { stderr: true }:\n"
++"// the worker's console output, as \"data\" events (strings)\n"
++"class Output extends EventEmitter {\n"
++"    setEncoding() { return this; }\n"
++"    pipe(dest) { this.on(\"data\", (s) => dest.write ? dest.write(s) : print(s)); return dest; }\n"
++"}\n"
++"\n"
++"const MB = 1024 * 1024;\n"
++"\n"
+ "export class Worker extends EventEmitter {\n"
+ "    #w;\n"
+ "    #exitCode = undefined;\n"
+@@ -1289,13 +1306,30 @@ static const char js_worker_threads_source[] =
+ "        if (file.startsWith(\"file://\")) file = file.slice(7);\n"
+ "        this.threadId = nextThreadId++;\n"
+ "        this.#exited = new Promise((r) => { this.#resolveExit = r; });\n"
+-"        this.#w = new globalThis.Worker(\"qjs:worker_threads-boot\");\n"
++"        const limits = options.resourceLimits ?? {};\n"
++"        this.resourceLimits = { maxYoungGenerationSizeMb: limits.maxYoungGenerationSizeMb ?? 0,\n"
++"            maxOldGenerationSizeMb: limits.maxOldGenerationSizeMb ?? 0, codeRangeSizeMb: limits.codeRangeSizeMb ?? 0,\n"
++"            stackSizeMb: limits.stackSizeMb ?? 0 };\n"
++"        this.stdout = new Output();\n"
++"        this.stderr = new Output();\n"
++"        this.#w = new globalThis.Worker(\"qjs:worker_threads-boot\", { name: options.name,\n"
++"            qjsLimits: { memory: (limits.maxOldGenerationSizeMb ?? 0) * MB, stack: (limits.stackSizeMb ?? 0) * MB } });\n"
+ "        this.#w.addEventListener(\"message\", (e) => {\n"
+ "            const d = e.data;\n"
+-"            if (d !== null && typeof d === \"object\" && d[LOAD_ERROR] === true) {\n"
+-"                this.#exitCode = 1;\n"
+-"                this.emit(\"error\", toError(d));\n"
+-"                return;\n"
++"            if (d !== null && typeof d === \"object\") {\n"
++"                if (d[LOAD_ERROR] === true) {\n"
++"                    this.#exitCode = 1;\n"
++"                    this.emit(\"error\", toError(d));\n"
++"                    return;\n"
++"                }\n"
++"                if (typeof d[OUTPUT] === \"string\") {\n"
++"                    (d.stream === \"stderr\" ? this.stderr : this.stdout).emit(\"data\", d[OUTPUT]);\n"
++"                    return;\n"
++"                }\n"
++"                if (typeof d[EXIT] === \"number\") {\n"
++"                    this.#exitCode = d[EXIT];\n"
++"                    return;\n"
++"                }\n"
+ "            }\n"
+ "            this.emit(\"message\", d);\n"
+ "        });\n"
+@@ -1305,7 +1339,9 @@ static const char js_worker_threads_source[] =
+ "        });\n"
+ "        // keeps the program running until the worker ends, as in Node.js\n"
+ "        this.#w.addEventListener(\"exit\", () => this.#onExit());\n"
+-"        this.#w.postMessage({ file, workerData: options.workerData, threadId: this.threadId });\n"
++"        this.#w.postMessage({ file, eval: options.eval === true, workerData: options.workerData,\n"
++"            threadId: this.threadId, resourceLimits: this.resourceLimits,\n"
++"            stdout: options.stdout === true, stderr: options.stderr === true });\n"
+ "        queueMicrotask(() => this.emit(\"online\"));\n"
+ "    }\n"
+ "    #onExit() {\n"
+@@ -1340,31 +1376,137 @@ static const char js_worker_threads_source[] =
+ "    unref() { return this; }\n"
+ "}\n"
+ "\n"
++"// Node's MessagePort is the Web one with an event emitter's methods: a\n"
++"// \"message\" listener gets the value, and adding one starts the port.\n"
++"const WebPort = globalThis.MessagePort;\n"
++"const wrapped = new WeakMap(); // listener -> its Web listener, per port\n"
++"const closeListeners = new WeakMap();\n"
++"function portListeners(port) {\n"
++"    let m = wrapped.get(port);\n"
++"    if (!m) wrapped.set(port, m = new Map());\n"
++"    return m;\n"
++"}\n"
++"Object.assign(WebPort.prototype, {\n"
++"    on(name, f) {\n"
++"        if (name === \"close\") {\n"
++"            (closeListeners.get(this) ?? closeListeners.set(this, []).get(this)).push(f);\n"
++"        } else if (name === \"message\") {\n"
++"            const g = (e) => f.call(this, e.data);\n"
++"            portListeners(this).set(f, g);\n"
++"            this.addEventListener(\"message\", g);\n"
++"            this.start();\n"
++"        }\n"
++"        return this;\n"
++"    },\n"
++"    addListener(name, f) { return this.on(name, f); },\n"
++"    once(name, f) {\n"
++"        const g = (...a) => { this.off(name, g); f.apply(this, a); };\n"
++"        return this.on(name, g);\n"
++"    },\n"
++"    off(name, f) {\n"
++"        if (name === \"close\") {\n"
++"            const a = closeListeners.get(this);\n"
++"            const i = a ? a.indexOf(f) : -1;\n"
++"            if (i >= 0) a.splice(i, 1);\n"
++"        } else if (name === \"message\") {\n"
++"            const g = portListeners(this).get(f);\n"
++"            if (g) {\n"
++"                this.removeEventListener(\"message\", g);\n"
++"                portListeners(this).delete(f);\n"
++"            }\n"
++"        }\n"
++"        return this;\n"
++"    },\n"
++"    removeListener(name, f) { return this.off(name, f); },\n"
++"    ref() { return this; },\n"
++"    unref() { return this; },\n"
++"    hasRef() { return true; },\n"
++"});\n"
++"const webClose = WebPort.prototype.close;\n"
++"WebPort.prototype.close = function () {\n"
++"    webClose.call(this);\n"
++"    for (const f of closeListeners.get(this) ?? []) queueMicrotask(() => f.call(this));\n"
++"};\n"
++"\n"
++"export const MessagePort = WebPort;\n"
++"export const MessageChannel = globalThis.MessageChannel;\n"
++"export function receiveMessageOnPort(port) { return receiveMessage(port); }\n"
++"// Workers share the process's environment variables already\n"
++"export const SHARE_ENV = Symbol.for(\"nodejs.worker_threads.SHARE_ENV\");\n"
+ "export const isMainThread = typeof globalThis.postMessage !== \"function\";\n"
+ "export const parentPort = isMainThread ? null : new ParentPort();\n"
+ "export const workerData = boot.workerData;\n"
+ "export const threadId = boot.threadId;\n"
+-"export default { Worker, isMainThread, parentPort, workerData, threadId };\n"
+-"\n";
++"export const resourceLimits = boot.resourceLimits ?? {};\n"
++"export default { Worker, isMainThread, parentPort, workerData, threadId, MessageChannel, MessagePort,\n"
++"    receiveMessageOnPort, SHARE_ENV, resourceLimits };\n";
+ 
+ /* qjs:worker_threads-boot: what a node:worker_threads Worker runs first */
+ static const char js_worker_threads_boot_source[] =
+ "// qjs:worker_threads-boot: a Worker made by node:worker_threads. Takes the\n"
+-"// file and workerData from the first message, then loads the file.\n"
++"// file (or code, with eval) and workerData from the first message, then runs it.\n"
+ "onmessage = (e) => {\n"
+ "    onmessage = null;\n"
+-"    const { file, workerData, threadId } = e.data;\n"
+-"    globalThis[Symbol.for(\"qjs:worker_threads.boot\")] = { workerData, threadId };\n"
++"    const d = e.data;\n"
++"    globalThis[Symbol.for(\"qjs:worker_threads.boot\")] = { workerData: d.workerData, threadId: d.threadId,\n"
++"        resourceLimits: d.resourceLimits };\n"
++"    // { stdout: true } / { stderr: true }: console output goes to the parent\n"
++"    const send = (stream) => (...a) => postMessage({ \"qjs:worker_threads.output\": a.map(String).join(\" \") + \"\\n\", stream });\n"
++"    if (d.stdout) { console.log = console.info = console.debug = send(\"stdout\"); globalThis.print = send(\"stdout\"); }\n"
++"    if (d.stderr) { console.error = console.warn = send(\"stderr\"); }\n"
++"    const fail = (err) => postMessage({ \"qjs:worker_threads.error\": true,\n"
++"        error: { name: err?.name, message: err?.message ?? String(err), stack: err?.stack } });\n"
++"    if (d.eval) {\n"
++"        // { eval: true }: the code itself, as a script in the global scope\n"
++"        try { (0, eval)(d.file); } catch (err) { fail(err); }\n"
++"        return;\n"
++"    }\n"
+ "    // an error while loading reaches the parent's \"error\" listeners\n"
+-"    import(file).catch((err) => postMessage({ \"qjs:worker_threads.error\": true,\n"
+-"        error: { name: err?.name, message: err?.message ?? String(err), stack: err?.stack } }));\n"
+-"};\n"
+-"\n";
++"    import(d.file).catch(fail);\n"
++"};\n";
+ 
+ #ifdef __wasi__
+ static JSModuleDef *js_init_module_channel(JSContext *ctx, const char *module_name);
+ #endif
+ 
++/* node:process */
++static const char js_node_process_source[] =
++"// node:process: the parts of Node's process that make sense here.\n"
++"import * as std from \"qjs:std\";\n"
++"import * as os from \"qjs:os\";\n"
++"const inWorker = typeof globalThis.postMessage === \"function\";\n"
++"export const argv = [\"qjs\", ...(globalThis.scriptArgs ?? [])];\n"
++"export const env = std.getenviron();\n"
++"export const platform = \"wasi\";\n"
++"export const pid = 1;\n"
++"export const version = \"v0.0.0-qjs\";\n"
++"export const versions = { qjs: \"0.18.0\" };\n"
++"export let exitCode = undefined;\n"
++"export function cwd() { const [dir, err] = os.getcwd(); if (err) throw new Error(\"cwd(): error \" + err); return dir; }\n"
++"export function nextTick(f, ...args) { queueMicrotask(() => f(...args)); }\n"
++"export function hrtime(prev) {\n"
++"    const ns = BigInt(Math.round(performance.now() * 1e6));\n"
++"    const t = [Number(ns / 1000000000n), Number(ns % 1000000000n)];\n"
++"    if (!prev) return t;\n"
++"    let s = t[0] - prev[0], n = t[1] - prev[1];\n"
++"    if (n < 0) { s--; n += 1e9; }\n"
++"    return [s, n];\n"
++"}\n"
++"hrtime.bigint = () => BigInt(Math.round(performance.now() * 1e6));\n"
++"// In a node:worker_threads Worker, exit() ends that worker (its \"exit\" event\n"
++"// gets the code); in the main thread, the program.\n"
++"export function exit(code = exitCode ?? 0) {\n"
++"    if (inWorker) {\n"
++"        postMessage({ \"qjs:worker_threads.exit\": code });\n"
++"        globalThis.close();\n"
++"        return;\n"
++"    }\n"
++"    std.exit(code);\n"
++"}\n"
++"const process = { argv, env, platform, pid, version, versions, cwd, nextTick, hrtime, exit,\n"
++"    get exitCode() { return exitCode; }, set exitCode(c) { exitCode = c; } };\n"
++"export default process;\n";
++
+ /* The modules written in JS that come with qjs, or NULL. */
+ static JSModuleDef *js_builtin_js_module(JSContext *ctx, const char *module_name)
+ {
+@@ -1387,6 +1529,9 @@ static JSModuleDef *js_builtin_js_module(JSContext *ctx, const char *module_name
+                !strcmp(module_name, "worker_threads")) {
+         src = js_worker_threads_source;
+         len = sizeof(js_worker_threads_source) - 1;
++    } else if (!strcmp(module_name, "node:process") || !strcmp(module_name, "process")) {
++        src = js_node_process_source;
++        len = sizeof(js_node_process_source) - 1;
+     } else if (!strcmp(module_name, "qjs:worker_threads-boot")) {
+         src = js_worker_threads_boot_source;
+         len = sizeof(js_worker_threads_boot_source) - 1;
+@@ -3108,6 +3253,7 @@ static JSWakeup *js_new_wakeup(void)
+     js_cond_init(&u->cond);
+     u->pending = false;
+     u->idle = false;
++    u->idle_hard = false;
+     return u;
+ }
+ 
+@@ -3126,6 +3272,46 @@ static void js_free_wakeup(JSWakeup *u)
+     }
+ }
+ 
++static void js_report_deadlock(void);
++
++/* Every thread waits and none can wake another: a deadlock, unless all
++   they wait for is MessagePorts (left open, as they often are): then the
++   program has simply nothing left to do. */
++static void js_all_asleep(void)
++{
++    if (__atomic_load_n(&js_threads_idle_hard, __ATOMIC_SEQ_CST) == 0) {
++        fflush(stdout);
++        exit(0);
++    }
++    js_report_deadlock();
++}
++
++/* Takes a thread off the counts. Called with its wakeup's mutex held. */
++static void js_wakeup_unidle(JSWakeup *u)
++{
++    if (u->idle) {
++        u->idle = false;
++        __atomic_sub_fetch(&js_threads_idle, 1, __ATOMIC_SEQ_CST);
++        if (u->idle_hard) {
++            u->idle_hard = false;
++            __atomic_sub_fetch(&js_threads_idle_hard, 1, __ATOMIC_SEQ_CST);
++        }
++    }
++}
++
++/* Puts a thread on the counts. Called with its wakeup's mutex held. */
++static void js_wakeup_idle(JSWakeup *u, bool hard)
++{
++    u->idle = true;
++    u->idle_hard = hard;
++    if (hard)
++        __atomic_add_fetch(&js_threads_idle_hard, 1, __ATOMIC_SEQ_CST);
++    if (__atomic_add_fetch(&js_threads_idle, 1, __ATOMIC_SEQ_CST) ==
++        __atomic_load_n(&js_threads_total, __ATOMIC_SEQ_CST) &&
++        !__atomic_load_n(&js_deadlock_check_off, __ATOMIC_SEQ_CST))
++        js_all_asleep();
++}
++
+ static void js_report_deadlock(void)
+ {
+     fflush(stdout);
+@@ -3135,28 +3321,21 @@ static void js_report_deadlock(void)
+ }
+ 
+ /* Waits until a pipe signals or timeout_ms (< 0: no limit) passes. 'alone':
+-   nothing outside the program can wake the thread. */
+-static void js_wakeup_wait(JSWakeup *u, int timeout_ms, bool alone)
++   nothing outside the program can wake the thread; 'ports_only': all it
++   waits for is MessagePorts. */
++static void js_wakeup_wait(JSWakeup *u, int timeout_ms, bool alone, bool ports_only)
+ {
+     js_mutex_lock(&u->mutex);
+     if (!u->pending) {
+         if (timeout_ms < 0) {
+-            if (alone) {
+-                u->idle = true;
+-                if (__atomic_add_fetch(&js_threads_idle, 1, __ATOMIC_SEQ_CST) ==
+-                    __atomic_load_n(&js_threads_total, __ATOMIC_SEQ_CST) &&
+-                    !__atomic_load_n(&js_deadlock_check_off, __ATOMIC_SEQ_CST))
+-                    js_report_deadlock();
+-            }
++            if (alone)
++                js_wakeup_idle(u, !ports_only);
+             js_cond_wait(&u->cond, &u->mutex);
+         } else {
+             js_cond_timedwait(&u->cond, &u->mutex, (uint64_t)timeout_ms * 1000000);
+         }
+     }
+-    if (u->idle) { /* woken without a signal */
+-        u->idle = false;
+-        __atomic_sub_fetch(&js_threads_idle, 1, __ATOMIC_SEQ_CST);
+-    }
++    js_wakeup_unidle(u); /* woken without a signal */
+     u->pending = false;
+     js_mutex_unlock(&u->mutex);
+ }
+@@ -3169,11 +3348,7 @@ static void *js_atomics_wait_start(void)
+     if (!u)
+         return NULL;
+     js_mutex_lock(&u->mutex);
+-    u->idle = true;
+-    if (__atomic_add_fetch(&js_threads_idle, 1, __ATOMIC_SEQ_CST) ==
+-        __atomic_load_n(&js_threads_total, __ATOMIC_SEQ_CST) &&
+-        !__atomic_load_n(&js_deadlock_check_off, __ATOMIC_SEQ_CST))
+-        js_report_deadlock();
++    js_wakeup_idle(u, true);
+     js_mutex_unlock(&u->mutex);
+     return u;
+ }
+@@ -3182,20 +3357,14 @@ static void js_atomics_woken(void *token)
+ {
+     JSWakeup *u = token;
+     js_mutex_lock(&u->mutex);
+-    if (u->idle) {
+-        u->idle = false;
+-        __atomic_sub_fetch(&js_threads_idle, 1, __ATOMIC_SEQ_CST);
+-    }
++    js_wakeup_unidle(u);
+     js_mutex_unlock(&u->mutex);
+ }
+ 
+ static void js_wakeup_signal(JSWakeup *u)
+ {
+     js_mutex_lock(&u->mutex);
+-    if (u->idle) {
+-        u->idle = false;
+-        __atomic_sub_fetch(&js_threads_idle, 1, __ATOMIC_SEQ_CST);
+-    }
++    js_wakeup_unidle(u);
+     u->pending = true;
+     js_cond_signal(&u->cond);
+     js_mutex_unlock(&u->mutex);
+@@ -3284,6 +3453,7 @@ static int js_worker_post(JSContext *ctx, JSWorkerMessagePipe *ps,
+                           JSValueConst val, int kind);
+ #ifdef __wasi__
+ static int js_channel_run_ops(JSContext *ctx, JSThreadState *ts);
++static bool js_channel_hard_ops(JSThreadState *ts);
+ #endif
+ 
+ static bool js_listeners_empty(JSWorkerListeners *l)
+@@ -3656,16 +3826,17 @@ static int js_os_poll_internal(JSContext *ctx, int timeout_ms, int flags)
+ 
+ #if defined(USE_WORKER) && defined(__wasi__)
+     if (flags & JS_OS_POLL_WORKERS) {
+-        bool listening = false;
++        bool listening = false, hard = false;
+         if (!list_empty(&ts->chan_ops)) {
+             if (js_channel_run_ops(ctx, ts))
+                 return 0;
+             listening = true;
++            hard = js_channel_hard_ops(ts);
+         }
+         list_for_each(el, &ts->port_list) {
+             JSWorkerMessageHandler *port = list_entry(el, JSWorkerMessageHandler, link);
+             if (js_port_listening(port)) {
+-                listening = true;
++                listening = hard = true;
+                 if (handle_posted_message(rt, ctx, port))
+                     return 0;
+             }
+@@ -3673,7 +3844,7 @@ static int js_os_poll_internal(JSContext *ctx, int timeout_ms, int flags)
+         if (listening) {
+             if (list_empty(&ts->os_rw_handlers)) {
+                 js_wakeup_wait(ts->wakeup, min_delay,
+-                               list_empty(&ts->os_signal_handlers));
++                               list_empty(&ts->os_signal_handlers), !hard);
+                 return 0;
+             }
+             /* No descriptor to wait on for messages: look again soon. */
+@@ -4747,6 +4918,8 @@ typedef struct JSWorkerData {
+ typedef struct {
+     char *filename; /* module filename */
+     char *basename; /* module base name */
++    char *name;     /* options.name, or NULL */
++    double memory_limit, stack_limit; /* options.qjsLimits (bytes), or 0 */
+     JSWorkerMessagePipe *recv_pipe, *send_pipe;
+ } WorkerFuncArgs;
+ 
+@@ -4931,6 +5104,11 @@ static void worker_func(void *opaque)
+     js_std_init_handlers(rt);
+     /* Half of the thread's stack, as the default limit is for 2 MiB. */
+     JS_SetMaxStackSize(rt, JS_THREAD_STACK_SIZE / 2);
++    /* options.qjsLimits (node:worker_threads' resourceLimits) */
++    if (args->memory_limit > 0)
++        JS_SetMemoryLimit(rt, (size_t)args->memory_limit);
++    if (args->stack_limit > 0 && args->stack_limit < JS_THREAD_STACK_SIZE / 2)
++        JS_SetMaxStackSize(rt, (size_t)args->stack_limit);
+ 
+     JS_SetModuleLoaderFunc2(rt, NULL, js_module_loader, js_module_check_attributes, NULL);
+ 
+@@ -4955,10 +5133,20 @@ static void worker_func(void *opaque)
+     JS_SetCanBlock(rt, true);
+ 
+     js_std_add_helpers(ctx, -1, NULL);
++    {
++        /* self.name, and the base for importScripts() */
++        JSValue global = JS_GetGlobalObject(ctx);
++        JS_DefinePropertyValueStr(ctx, global, "name",
++                                  JS_NewString(ctx, args->name ? args->name : ""),
++                                  JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
++        JS_FreeValue(ctx, global);
++        ts->worker_script = strdup(args->filename);
++    }
+ 
+     val = JS_LoadModule(ctx, args->basename, args->filename, JS_UNDEFINED);
+     free(args->filename);
+     free(args->basename);
++    free(args->name);
+     free(args);
+     val = js_std_await(ctx, val);
+     if (JS_IsException(val))
+@@ -5061,6 +5249,27 @@ static JSValue js_worker_ctor(JSContext *ctx, JSValueConst new_target,
+     memset(args, 0, sizeof(*args));
+     args->filename = strdup(filename);
+     args->basename = strdup(basename);
++    if (argc > 1 && JS_IsObject(argv[1])) {
++        JSValue limits = JS_GetPropertyStr(ctx, argv[1], "qjsLimits");
++        if (JS_IsObject(limits)) {
++            JSValue m = JS_GetPropertyStr(ctx, limits, "memory");
++            JSValue st = JS_GetPropertyStr(ctx, limits, "stack");
++            JS_ToFloat64(ctx, &args->memory_limit, m);
++            JS_ToFloat64(ctx, &args->stack_limit, st);
++            JS_FreeValue(ctx, m);
++            JS_FreeValue(ctx, st);
++        }
++        JS_FreeValue(ctx, limits);
++        JSValue name = JS_GetPropertyStr(ctx, argv[1], "name");
++        if (!JS_IsUndefined(name)) {
++            const char *str = JS_ToCString(ctx, name);
++            if (str) {
++                args->name = strdup(str);
++                JS_FreeCString(ctx, str);
++            }
++        }
++        JS_FreeValue(ctx, name);
++    }
+ 
+     /* ports */
+     args->recv_pipe = js_new_message_pipe();
+@@ -5118,6 +5327,7 @@ static JSValue js_worker_ctor(JSContext *ctx, JSValueConst new_target,
+     if (args) {
+         free(args->filename);
+         free(args->basename);
++        free(args->name);
+         js_free_message_pipe(args->recv_pipe);
+         js_free_message_pipe(args->send_pipe);
+         free(args);
+@@ -5290,6 +5500,7 @@ typedef struct {
+     uint64_t seq;               /* a send: its message's number; a receive: 0 */
+     JSChannelSelect *sel;       /* a select, else NULL */
+     JSValue promise;            /* settled with JS_SettlePromise */
++    JSValue port;               /* a started MessagePort: dispatches each message, else undefined */
+ } JSChannelOp;
+ 
+ static bool js_channel_handoff_send(JSChannel *ch, JSChannelSelect *self,
+@@ -5404,6 +5615,23 @@ static JSValue js_channel_make(JSContext *ctx, void *ptr)
+     return obj;
+ }
+ 
++/* A new channel, holding one reference, or NULL */
++static JSChannel *js_channel_alloc(uint64_t cap)
++{
++    JSChannel *ch = js_sab_alloc(NULL, sizeof(*ch));
++    if (!ch)
++        return NULL;
++    ((JSSABHeader *)((uint8_t *)ch - sizeof(JSSABHeader)))->free_func = js_channel_free_shared;
++    js_mutex_init(&ch->mutex);
++    ch->cap = cap;
++    ch->sent = ch->taken = ch->receivers = 0;
++    ch->self_refs = 0;
++    ch->closed = false;
++    init_list_head(&ch->queue);
++    init_list_head(&ch->waiters);
++    return ch;
++}
++
+ static JSValue js_channel_ctor(JSContext *ctx, JSValueConst new_target,
+                                int argc, JSValueConst *argv)
+ {
+@@ -5416,19 +5644,11 @@ static JSValue js_channel_ctor(JSContext *ctx, JSValueConst new_target,
+     proto = JS_GetPropertyStr(ctx, new_target, "prototype");
+     if (JS_IsException(proto))
+         return proto;
+-    ch = js_sab_alloc(NULL, sizeof(*ch));
++    ch = js_channel_alloc(cap);
+     if (!ch) {
+         JS_FreeValue(ctx, proto);
+         return JS_ThrowOutOfMemory(ctx);
+     }
+-    ((JSSABHeader *)((uint8_t *)ch - sizeof(JSSABHeader)))->free_func = js_channel_free_shared;
+-    js_mutex_init(&ch->mutex);
+-    ch->cap = cap;
+-    ch->sent = ch->taken = ch->receivers = 0;
+-    ch->self_refs = 0;
+-    ch->closed = false;
+-    init_list_head(&ch->queue);
+-    init_list_head(&ch->waiters);
+     obj = js_channel_wrap(ctx, proto, ch);
+     JS_FreeValue(ctx, proto);
+     js_sab_free(NULL, ch); /* the object holds it now */
+@@ -5519,6 +5739,7 @@ static JSValue js_channel_wait(JSContext *ctx, JSChannel *ch, uint64_t seq)
+     op->w.index = 0;
+     op->seq = seq;
+     op->promise = JS_DupValue(ctx, p);
++    op->port = JS_UNDEFINED;
+     list_add_tail(&op->w.link, &ch->waiters);
+     list_add_tail(&op->link, &ts->chan_ops);
+     if (!seq) {
+@@ -5571,6 +5792,7 @@ static void js_channel_free_op(JSRuntime *rt, JSChannelOp *op)
+         js_sab_free(NULL, op->ch);
+     }
+     JS_FreeValueRT(rt, op->promise);
++    JS_FreeValueRT(rt, op->port);
+     js_free_rt(rt, op);
+ }
+ 
+@@ -5899,6 +6121,406 @@ static JSValue js_channel_select_try(JSContext *ctx, JSChannelSelect *sel)
+     return js_channel_select_result(ctx, index, js_channel_read(ctx, msg), false);
+ }
+ 
++
++/* MessageChannel / MessagePort. A port is an end of two channels with no
++   capacity limit: it receives on one and sends on the other, and the other
++   port the other way round. An end lives in memory from sab_alloc, so a
++   port in a message is passed by reference, like a channel. */
++typedef struct {
++    JSChannel *in, *out; /* references */
++} JSPortEnd;
++
++/* sab free_func: no port object or message holds the end any more */
++static void js_port_end_free(void *ptr)
++{
++    JSPortEnd *e = ptr;
++    js_mutex_lock(&e->out->mutex);
++    e->out->closed = true; /* the other port gets no more messages */
++    js_channel_wake(e->out, JS_CHAN_WAKE_RECV | JS_CHAN_WAKE_SEND);
++    js_mutex_unlock(&e->out->mutex);
++    js_sab_free(NULL, e->in);
++    js_sab_free(NULL, e->out);
++}
++
++static JSValue js_port_proto(JSContext *ctx);
++
++static void js_port_finalizer(JSRuntime *rt, JSValueConst val)
++{
++    JSThreadState *ts = js_get_thread_state(rt);
++    JSPortEnd *e = JS_GetOpaque(val, ts->port_class_id);
++    if (e)
++        js_sab_free(NULL, e);
++}
++
++static JSClassDef js_port_class = {
++    "MessagePort",
++    .finalizer = js_port_finalizer,
++};
++
++static JSValue js_port_wrap(JSContext *ctx, JSPortEnd *e)
++{
++    JSThreadState *ts = js_get_thread_state(JS_GetRuntime(ctx));
++    JSValue proto = js_port_proto(ctx), obj;
++    if (JS_IsException(proto))
++        return proto;
++    obj = JS_NewObjectProtoClass(ctx, proto, ts->port_class_id);
++    JS_FreeValue(ctx, proto);
++    if (JS_IsException(obj))
++        return obj;
++    js_sab_dup(NULL, e);
++    JS_SetOpaque(obj, e);
++    return obj;
++}
++
++/* JS_SetSharedObjectClass: a port read from a message */
++static JSValue js_port_make(JSContext *ctx, void *ptr)
++{
++    return js_port_wrap(ctx, ptr);
++}
++
++static JSPortEnd *js_port_get(JSContext *ctx, JSValueConst this_val)
++{
++    JSThreadState *ts = js_get_thread_state(JS_GetRuntime(ctx));
++    return JS_GetOpaque2(ctx, this_val, ts->port_class_id);
++}
++
++/* The port's started op on this thread, or NULL */
++static JSChannelOp *js_port_op(JSThreadState *ts, JSValueConst port)
++{
++    struct list_head *el;
++    list_for_each(el, &ts->chan_ops) {
++        JSChannelOp *op = list_entry(el, JSChannelOp, link);
++        if (JS_IsObject(op->port) && JS_VALUE_GET_PTR(op->port) == JS_VALUE_GET_PTR(port))
++            return op;
++    }
++    return NULL;
++}
++
++/* postMessage(value): to the other port (nothing once either is closed) */
++static JSValue js_port_post(JSContext *ctx, JSValueConst this_val,
++                            int argc, JSValueConst *argv)
++{
++    JSPortEnd *e = js_port_get(ctx, this_val);
++    JSWorkerMessage *msg;
++    if (!e)
++        return JS_EXCEPTION;
++    msg = js_new_message(ctx, argc > 0 ? argv[0] : JS_UNDEFINED, JS_WORKER_MSG_DATA);
++    if (!msg)
++        return JS_EXCEPTION;
++    js_mutex_lock(&e->out->mutex);
++    if (e->out->closed) {
++        js_mutex_unlock(&e->out->mutex);
++        js_free_message(msg);
++        return JS_UNDEFINED;
++    }
++    e->out->sent++;
++    js_channel_enqueue(e->out, msg);
++    js_channel_wake(e->out, JS_CHAN_WAKE_RECV);
++    js_mutex_unlock(&e->out->mutex);
++    return JS_UNDEFINED;
++}
++
++/* start(): dispatch the messages that arrive (setting onmessage starts too) */
++static JSValue js_port_start(JSContext *ctx, JSValueConst this_val,
++                             int argc, JSValueConst *argv)
++{
++    JSThreadState *ts = js_get_thread_state(JS_GetRuntime(ctx));
++    JSPortEnd *e = js_port_get(ctx, this_val);
++    JSChannelOp *op;
++    if (!e)
++        return JS_EXCEPTION;
++    if (js_port_op(ts, this_val))
++        return JS_UNDEFINED;
++    op = js_mallocz(ctx, sizeof(*op));
++    if (!op)
++        return JS_EXCEPTION;
++    js_sab_dup(NULL, e->in);
++    op->ch = e->in;
++    op->sel = NULL;
++    op->seq = 0;
++    op->promise = JS_UNDEFINED;
++    op->port = JS_DupValue(ctx, this_val);
++    op->w.wakeup = js_dup_wakeup(ts->wakeup);
++    op->w.receiver = false;
++    op->w.role = JS_CHAN_WAKE_RECV;
++    js_mutex_lock(&e->in->mutex);
++    list_add_tail(&op->w.link, &e->in->waiters);
++    js_mutex_unlock(&e->in->mutex);
++    list_add_tail(&op->link, &ts->chan_ops);
++    ts->can_js_os_poll = true;
++    return JS_UNDEFINED;
++}
++
++/* close(): this port stops; the other gets no more messages */
++static JSValue js_port_close(JSContext *ctx, JSValueConst this_val,
++                             int argc, JSValueConst *argv)
++{
++    JSThreadState *ts = js_get_thread_state(JS_GetRuntime(ctx));
++    JSPortEnd *e = js_port_get(ctx, this_val);
++    JSChannelOp *op;
++    if (!e)
++        return JS_EXCEPTION;
++    js_mutex_lock(&e->out->mutex);
++    e->out->closed = true;
++    js_channel_wake(e->out, JS_CHAN_WAKE_RECV | JS_CHAN_WAKE_SEND);
++    js_mutex_unlock(&e->out->mutex);
++    js_mutex_lock(&e->in->mutex);
++    e->in->closed = true;
++    js_mutex_unlock(&e->in->mutex);
++    op = js_port_op(ts, this_val);
++    if (op)
++        js_channel_free_op(JS_GetRuntime(ctx), op);
++    return JS_UNDEFINED;
++}
++
++static JSValue js_port_get_onmessage(JSContext *ctx, JSValueConst this_val)
++{
++    if (!js_port_get(ctx, this_val))
++        return JS_EXCEPTION;
++    return JS_GetPropertyStr(ctx, this_val, "qjs:port.onmessage");
++}
++
++static JSValue js_port_set_onmessage(JSContext *ctx, JSValueConst this_val, JSValueConst f)
++{
++    if (!js_port_get(ctx, this_val))
++        return JS_EXCEPTION;
++    if (JS_DefinePropertyValueStr(ctx, this_val, "qjs:port.onmessage", JS_DupValue(ctx, f),
++                                  JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) < 0)
++        return JS_EXCEPTION;
++    if (JS_IsFunction(ctx, f))
++        return js_port_start(ctx, this_val, 0, NULL);
++    return JS_UNDEFINED;
++}
++
++/* addEventListener("message", f) / removeEventListener("message", f) */
++static JSValue js_port_listener(JSContext *ctx, JSValueConst this_val,
++                                int argc, JSValueConst *argv, int add)
++{
++    JSValue list, ret = JS_UNDEFINED;
++    const char *type;
++    int64_t len;
++    if (!js_port_get(ctx, this_val))
++        return JS_EXCEPTION;
++    type = JS_ToCString(ctx, argc > 0 ? argv[0] : JS_UNDEFINED);
++    if (!type)
++        return JS_EXCEPTION;
++    if (strcmp(type, "message") || argc < 2 || !JS_IsFunction(ctx, argv[1])) {
++        JS_FreeCString(ctx, type);
++        return JS_UNDEFINED;
++    }
++    JS_FreeCString(ctx, type);
++    list = JS_GetPropertyStr(ctx, this_val, "qjs:port.listeners");
++    if (JS_IsUndefined(list)) {
++        list = JS_NewArray(ctx);
++        JS_DefinePropertyValueStr(ctx, this_val, "qjs:port.listeners", JS_DupValue(ctx, list),
++                                  JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
++    }
++    if (JS_IsException(list) || JS_GetLength(ctx, list, &len))
++        return JS_EXCEPTION;
++    for (int64_t i = 0; i < len; i++) {
++        JSValue f = JS_GetPropertyInt64(ctx, list, i);
++        bool same = JS_IsStrictEqual(ctx, f, argv[1]);
++        JS_FreeValue(ctx, f);
++        if (same) {
++            if (!add) {
++                JSValue splice = JS_GetPropertyStr(ctx, list, "splice");
++                JSValue args[2] = { JS_NewInt64(ctx, i), JS_NewInt32(ctx, 1) };
++                JS_FreeValue(ctx, JS_Call(ctx, splice, list, 2, args));
++                JS_FreeValue(ctx, splice);
++            }
++            JS_FreeValue(ctx, list);
++            return ret;
++        }
++    }
++    if (add)
++        JS_SetPropertyInt64(ctx, list, len, JS_DupValue(ctx, argv[1]));
++    JS_FreeValue(ctx, list);
++    return ret;
++}
++
++/* Calls onmessage and the listeners with { type, data, target, ports } */
++static void js_port_dispatch(JSContext *ctx, JSValueConst port, JSValue data)
++{
++    JSValue ev = JS_NewObject(ctx), on, list;
++    int64_t len = 0;
++    JS_DefinePropertyValueStr(ctx, ev, "type", JS_NewString(ctx, "message"), JS_PROP_C_W_E);
++    JS_DefinePropertyValueStr(ctx, ev, "data", data, JS_PROP_C_W_E);
++    JS_DefinePropertyValueStr(ctx, ev, "target", JS_DupValue(ctx, port), JS_PROP_C_W_E);
++    JS_DefinePropertyValueStr(ctx, ev, "ports", JS_NewArray(ctx), JS_PROP_C_W_E);
++    on = JS_GetPropertyStr(ctx, port, "qjs:port.onmessage");
++    if (JS_IsFunction(ctx, on)) {
++        JSValue r = JS_Call(ctx, on, port, 1, (JSValueConst *)&ev);
++        if (JS_IsException(r))
++            js_std_dump_error(ctx);
++        JS_FreeValue(ctx, r);
++    }
++    JS_FreeValue(ctx, on);
++    list = JS_GetPropertyStr(ctx, port, "qjs:port.listeners");
++    if (JS_IsObject(list) && !JS_GetLength(ctx, list, &len)) {
++        for (int64_t i = 0; i < len; i++) {
++            JSValue f = JS_GetPropertyInt64(ctx, list, i), r;
++            r = JS_Call(ctx, f, port, 1, (JSValueConst *)&ev);
++            if (JS_IsException(r))
++                js_std_dump_error(ctx);
++            JS_FreeValue(ctx, r);
++            JS_FreeValue(ctx, f);
++        }
++    }
++    JS_FreeValue(ctx, list);
++    JS_FreeValue(ctx, ev);
++}
++
++/* A started port: dispatches a message that arrived. 1 if it did, 0 if
++   none waits, -1 if the other port has closed (the op ends). */
++static int js_port_run(JSContext *ctx, JSChannelOp *op)
++{
++    JSChannel *ch = op->ch;
++    JSWorkerMessage *msg;
++    JSValue port, data;
++    bool closed;
++    js_mutex_lock(&ch->mutex);
++    msg = js_channel_take(ch);
++    closed = !msg && ch->closed;
++    js_mutex_unlock(&ch->mutex);
++    if (!msg)
++        return closed ? -1 : 0;
++    data = js_message_value(ctx, msg);
++    js_free_message(msg);
++    if (JS_IsException(data)) {
++        js_std_dump_error(ctx);
++        return 1;
++    }
++    port = JS_DupValue(ctx, op->port); /* a listener may close it */
++    js_port_dispatch(ctx, port, data);
++    JS_FreeValue(ctx, port);
++    return 1;
++}
++
++/* Whether the thread waits for anything but MessagePorts */
++static bool js_channel_hard_ops(JSThreadState *ts)
++{
++    struct list_head *el;
++    list_for_each(el, &ts->chan_ops)
++        if (JS_IsUndefined(list_entry(el, JSChannelOp, link)->port))
++            return true;
++    return false;
++}
++
++static JSValue js_port_ctor(JSContext *ctx, JSValueConst new_target,
++                            int argc, JSValueConst *argv)
++{
++    return JS_ThrowTypeError(ctx, "Illegal constructor");
++}
++
++/* new MessageChannel(): { port1, port2 }, each sending to the other */
++static JSValue js_message_channel_ctor(JSContext *ctx, JSValueConst new_target,
++                                       int argc, JSValueConst *argv)
++{
++    JSChannel *a = js_channel_alloc(UINT64_MAX / 2), *b = js_channel_alloc(UINT64_MAX / 2);
++    JSPortEnd *e1 = js_sab_alloc(NULL, sizeof(*e1)), *e2 = js_sab_alloc(NULL, sizeof(*e2));
++    JSValue proto, obj, p1, p2;
++    if (!a || !b || !e1 || !e2) {
++        if (a) js_sab_free(NULL, a);
++        if (b) js_sab_free(NULL, b);
++        if (e1) js_sab_free(NULL, e1);
++        if (e2) js_sab_free(NULL, e2);
++        return JS_ThrowOutOfMemory(ctx);
++    }
++    ((JSSABHeader *)((uint8_t *)e1 - sizeof(JSSABHeader)))->free_func = js_port_end_free;
++    ((JSSABHeader *)((uint8_t *)e2 - sizeof(JSSABHeader)))->free_func = js_port_end_free;
++    e1->in = a; e1->out = b;
++    e2->in = b; e2->out = a;
++    js_sab_dup(NULL, a);
++    js_sab_dup(NULL, b);
++    p1 = js_port_wrap(ctx, e1);
++    p2 = js_port_wrap(ctx, e2);
++    js_sab_free(NULL, e1); /* the port objects hold them */
++    js_sab_free(NULL, e2);
++    proto = JS_GetPropertyStr(ctx, new_target, "prototype");
++    obj = JS_NewObjectProto(ctx, proto);
++    JS_FreeValue(ctx, proto);
++    JS_DefinePropertyValueStr(ctx, obj, "port1", p1, JS_PROP_ENUMERABLE | JS_PROP_CONFIGURABLE);
++    JS_DefinePropertyValueStr(ctx, obj, "port2", p2, JS_PROP_ENUMERABLE | JS_PROP_CONFIGURABLE);
++    return obj;
++}
++
++static const JSCFunctionListEntry js_port_proto_funcs[] = {
++    JS_CFUNC_DEF("postMessage", 1, js_port_post),
++    JS_CFUNC_DEF("start", 0, js_port_start),
++    JS_CFUNC_DEF("close", 0, js_port_close),
++    JS_CFUNC_MAGIC_DEF("addEventListener", 2, js_port_listener, 1),
++    JS_CFUNC_MAGIC_DEF("removeEventListener", 2, js_port_listener, 0),
++    JS_CGETSET_DEF("onmessage", js_port_get_onmessage, js_port_set_onmessage),
++    JS_PROP_STRING_DEF("[Symbol.toStringTag]", "MessagePort", JS_PROP_CONFIGURABLE),
++};
++
++static JSValue js_port_proto(JSContext *ctx)
++{
++    JSThreadState *ts = js_get_thread_state(JS_GetRuntime(ctx));
++    JSValue proto = JS_GetClassProto(ctx, ts->port_class_id);
++    if (!JS_IsObject(proto)) {
++        JS_FreeValue(ctx, proto);
++        proto = JS_NewObject(ctx);
++        if (JS_IsException(proto))
++            return proto;
++        JS_SetPropertyFunctionList(ctx, proto, js_port_proto_funcs, countof(js_port_proto_funcs));
++        JS_SetClassProto(ctx, ts->port_class_id, JS_DupValue(ctx, proto));
++    }
++    return proto;
++}
++
++/* receiveMessage(port): { message } if one waits for the port, else
++   undefined (node:worker_threads' receiveMessageOnPort) */
++static JSValue js_port_receive(JSContext *ctx, JSValueConst this_val,
++                               int argc, JSValueConst *argv)
++{
++    JSPortEnd *e = js_port_get(ctx, argc > 0 ? argv[0] : JS_UNDEFINED);
++    JSWorkerMessage *msg;
++    JSValue v, obj;
++    if (!e)
++        return JS_EXCEPTION;
++    js_mutex_lock(&e->in->mutex);
++    msg = js_channel_take(e->in);
++    js_mutex_unlock(&e->in->mutex);
++    if (!msg)
++        return JS_UNDEFINED;
++    v = js_message_value(ctx, msg);
++    js_free_message(msg);
++    if (JS_IsException(v))
++        return v;
++    obj = JS_NewObject(ctx);
++    JS_DefinePropertyValueStr(ctx, obj, "message", v, JS_PROP_C_W_E);
++    return obj;
++}
++
++static JSValue js_message_channel_init(JSContext *ctx)
++{
++    return JS_NewCFunction2(ctx, js_message_channel_ctor, "MessageChannel", 0,
++                            JS_CFUNC_constructor, 0);
++}
++
++static JSValue js_message_port_init(JSContext *ctx)
++{
++    JSValue mp = JS_NewCFunction2(ctx, js_port_ctor, "MessagePort", 0, JS_CFUNC_constructor, 0);
++    JSValue proto = js_port_proto(ctx);
++    if (JS_IsException(proto)) {
++        JS_FreeValue(ctx, mp);
++        return proto;
++    }
++    JS_SetConstructor(ctx, mp, proto);
++    JS_FreeValue(ctx, proto);
++    return mp;
++}
++
++/* The MessageChannel and MessagePort globals, made when first read */
++static void js_add_message_channel(JSContext *ctx, JSValueConst global)
++{
++    JS_DefineLazyProperty(ctx, global, "MessageChannel", js_message_channel_init,
++                          JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
++    JS_DefineLazyProperty(ctx, global, "MessagePort", js_message_port_init,
++                          JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
++}
++
+ /* Settles the waiting sends and receives that can be. Returns 1 if any was. */
+ static int js_channel_run_ops(JSContext *ctx, JSThreadState *ts)
+ {
+@@ -5913,6 +6535,14 @@ static int js_channel_run_ops(JSContext *ctx, JSThreadState *ts)
+         JSValue v;
+         bool done, failed;
+ 
++        if (!JS_IsUndefined(op->port)) {
++            int r = js_port_run(ctx, op);
++            if (r < 0)
++                js_channel_free_op(rt, op);
++            if (r)
++                ret = 1;
++            continue;
++        }
+         if (op->sel) {
+             v = js_channel_select_try(ctx, op->sel);
+             if (JS_IsUndefined(v))
+@@ -6031,6 +6661,7 @@ static JSValue js_channel_select(JSContext *ctx, JSValueConst this_val,
+     op->w.wakeup = NULL;
+     init_list_head(&op->w.link);
+     op->promise = JS_DupValue(ctx, p);
++    op->port = JS_UNDEFINED;
+     for (int i = 0; i < sel->n; i++) {
+         JSChannelCase *c = &sel->c[i];
+         c->w.sel = sel;
+@@ -6132,7 +6763,8 @@ static int js_channel_module_init(JSContext *ctx, JSModuleDef *m)
+     JS_SetConstructor(ctx, ctor, proto);
+     JS_FreeValue(ctx, proto);
+     if (JS_SetModuleExport(ctx, m, "Channel", ctor) ||
+-        JS_SetModuleExport(ctx, m, "select", JS_NewCFunction(ctx, js_channel_select, "select", 1)))
++        JS_SetModuleExport(ctx, m, "select", JS_NewCFunction(ctx, js_channel_select, "select", 1)) ||
++        JS_SetModuleExport(ctx, m, "receiveMessage", JS_NewCFunction(ctx, js_port_receive, "receiveMessage", 1)))
+         return -1;
+     return JS_SetModuleExport(ctx, m, "trySelect", JS_NewCFunction(ctx, js_channel_try_select, "trySelect", 1));
+ }
+@@ -6145,6 +6777,7 @@ static JSModuleDef *js_init_module_channel(JSContext *ctx, const char *module_na
+     JS_AddModuleExport(ctx, m, "Channel");
+     JS_AddModuleExport(ctx, m, "select");
+     JS_AddModuleExport(ctx, m, "trySelect");
++    JS_AddModuleExport(ctx, m, "receiveMessage");
+     return m;
+ }
+ #endif // __wasi__
+@@ -6525,6 +7158,72 @@ static const JSCFunctionListEntry js_worker_scope_funcs[] = {
+     JS_CGETSET_DEF("onmessage", js_worker_scope_get_onmessage, js_worker_scope_set_onmessage ),
+ };
+ 
++/* structuredClone(value): a copy, as postMessage() makes one (a transfer
++   list is accepted and ignored) */
++static JSValue js_structured_clone(JSContext *ctx, JSValueConst this_val,
++                                   int argc, JSValueConst *argv)
++{
++    size_t len;
++    uint8_t *buf;
++    JSValue v;
++    buf = JS_WriteObject2(ctx, &len, argc > 0 ? argv[0] : JS_UNDEFINED,
++                          JS_WRITE_OBJ_SAB | JS_WRITE_OBJ_REFERENCE, NULL);
++    if (!buf)
++        return JS_EXCEPTION;
++    v = JS_ReadObject(ctx, buf, len, JS_READ_OBJ_SAB | JS_READ_OBJ_REFERENCE);
++    js_free(ctx, buf);
++    return v;
++}
++
++/* importScripts(...paths): runs each script in the global scope, in order.
++   Paths are relative to the worker's module. (A module worker has no
++   importScripts() in the Web standard; workers here are always modules.) */
++static JSValue js_import_scripts(JSContext *ctx, JSValueConst this_val,
++                                 int argc, JSValueConst *argv)
++{
++    JSThreadState *ts = js_get_thread_state(JS_GetRuntime(ctx));
++    for (int i = 0; i < argc; i++) {
++        const char *arg = JS_ToCString(ctx, argv[i]), *path, *slash;
++        char full[JS__PATH_MAX];
++        uint8_t *buf;
++        size_t len;
++        JSValue v;
++        if (!arg)
++            return JS_EXCEPTION;
++        path = strncmp(arg, "file://", 7) ? arg : arg + 7;
++        slash = ts->worker_script ? strrchr(ts->worker_script, '/') : NULL;
++        if (path[0] == '/' || !slash)
++            snprintf(full, sizeof(full), "%s", path);
++        else
++            snprintf(full, sizeof(full), "%.*s/%s",
++                     (int)(slash - ts->worker_script), ts->worker_script, path);
++        JS_FreeCString(ctx, arg);
++        buf = js_load_file(ctx, &len, full);
++        if (!buf)
++            return JS_ThrowReferenceError(ctx, "importScripts(): could not load %s", full);
++        if (js__has_suffix(full, ".ts") || js__has_suffix(full, ".mts") || js__has_suffix(full, ".cts")) {
++            buf = js_strip_types(ctx, full, buf, &len);
++            if (!buf)
++                return JS_EXCEPTION;
++        }
++        v = JS_Eval(ctx, (char *)buf, len, full, JS_EVAL_TYPE_GLOBAL);
++        js_free(ctx, buf);
++        if (JS_IsException(v))
++            return v;
++        JS_FreeValue(ctx, v);
++    }
++    return JS_UNDEFINED;
++}
++
++/* functions in a list are made when first read */
++static const JSCFunctionListEntry js_web_global_funcs[] = {
++    JS_CFUNC_DEF("structuredClone", 1, js_structured_clone),
++};
++
++static const JSCFunctionListEntry js_worker_global_funcs[] = {
++    JS_CFUNC_DEF("importScripts", 1, js_import_scripts),
++};
++
+ static int js_add_web_worker(JSContext *ctx)
+ {
+     JSThreadState *ts = js_get_thread_state(JS_GetRuntime(ctx));
+@@ -6538,9 +7237,15 @@ static int js_add_web_worker(JSContext *ctx)
+                               JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+     JS_DefinePropertyValueStr(ctx, global, "self", JS_DupValue(ctx, global),
+                               JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+-    if (ts->recv_pipe)
++    JS_SetPropertyFunctionList(ctx, global, js_web_global_funcs, countof(js_web_global_funcs));
++#ifdef __wasi__
++    js_add_message_channel(ctx, global);
++#endif
++    if (ts->recv_pipe) {
+         JS_SetPropertyFunctionList(ctx, global, js_worker_scope_funcs,
+                                    countof(js_worker_scope_funcs));
++        JS_SetPropertyFunctionList(ctx, global, js_worker_global_funcs, countof(js_worker_global_funcs));
++    }
+     JS_FreeValue(ctx, global);
+     return 0;
+ }
+@@ -6886,6 +7591,9 @@ void js_std_init_handlers(JSRuntime *rt)
+     JS_NewClassID(rt, &ts->channel_class_id);
+     JS_NewClass(rt, ts->channel_class_id, &js_channel_class);
+     JS_SetSharedObjectClass(rt, ts->channel_class_id, js_channel_make);
++    JS_NewClassID(rt, &ts->port_class_id);
++    JS_NewClass(rt, ts->port_class_id, &js_port_class);
++    JS_SetSharedObjectClass(rt, ts->port_class_id, js_port_make);
+ #endif
+ 
+     js_set_thread_state(rt, ts);
+@@ -6964,6 +7672,8 @@ void js_std_free_handlers(JSRuntime *rt)
+         js_free_port(rt, list_entry(ts->port_list.next, JSWorkerMessageHandler, link));
+     js_free_message_pipe(ts->recv_pipe);
+     js_free_message_pipe(ts->send_pipe);
++    free(ts->worker_script);
++    ts->worker_script = NULL;
+ #ifdef __wasi__
+     while (!list_empty(&ts->chan_ops))
+         js_channel_free_op(rt, list_entry(ts->chan_ops.next, JSChannelOp, link));
+@@ -6975,7 +7685,7 @@ void js_std_free_handlers(JSRuntime *rt)
+         int total = __atomic_sub_fetch(&js_threads_total, 1, __ATOMIC_SEQ_CST);
+         if (total > 0 && __atomic_load_n(&js_threads_idle, __ATOMIC_SEQ_CST) == total &&
+             !__atomic_load_n(&js_deadlock_check_off, __ATOMIC_SEQ_CST))
+-            js_report_deadlock();
++            js_all_asleep();
+     }
+     js_free_wakeup(ts->wakeup);
+ #endif
+diff --git a/quickjs.c b/quickjs.c
+index af96bf4..cdadccd 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -435,8 +435,9 @@ struct JSRuntime {
+     /* used to allocate, free and clone SharedArrayBuffers */
+     JSSharedArrayBufferFunctions sab_funcs;
+     /* objects copied by reference in messages (JS_SetSharedObjectClass) */
+-    JSClassID shared_obj_class_id;
+-    JSSharedObjectMake *shared_obj_make;
++    int shared_obj_count;
++    JSClassID shared_obj_class_id[4];
++    JSSharedObjectMake *shared_obj_make[4];
+ 
+     bool can_block; /* true if Atomics.wait can block */
+     uint32_t dump_flags : 24;
+@@ -569,7 +570,7 @@ typedef enum {
+     JS_AUTOINIT_ID_PROTOTYPE,
+     JS_AUTOINIT_ID_MODULE_NS,
+     JS_AUTOINIT_ID_PROP,
+-    JS_AUTOINIT_ID_BYTECODE,
++    JS_AUTOINIT_ID_BYTECODE, /* also JS_DefineLazyProperty (the id has 2 bits) */
+ } JSAutoInitIDEnum;
+ 
+ enum {
+@@ -2527,11 +2528,16 @@ void JS_SetSharedArrayBufferFunctions(JSRuntime *rt,
+     rt->sab_funcs = *sf;
+ }
+ 
+-void JS_SetSharedObjectClass(JSRuntime *rt, JSClassID class_id,
+-                             JSSharedObjectMake *make)
++/* Up to 4 classes; returns -1 if there is no room */
++int JS_SetSharedObjectClass(JSRuntime *rt, JSClassID class_id,
++                            JSSharedObjectMake *make)
+ {
+-    rt->shared_obj_class_id = class_id;
+-    rt->shared_obj_make = make;
++    if (rt->shared_obj_count >= (int)countof(rt->shared_obj_class_id))
++        return -1;
++    rt->shared_obj_class_id[rt->shared_obj_count] = class_id;
++    rt->shared_obj_make[rt->shared_obj_count] = make;
++    rt->shared_obj_count++;
++    return 0;
+ }
+ 
+ /* return 0 if OK, < 0 if exception */
+@@ -9238,7 +9244,8 @@ static JSValue js_bytecode_autoinit(JSContext *ctx, JSObject *p, JSAtom atom,
+ {
+     switch ((uintptr_t)opaque) {
+     default:
+-        abort();
++        /* JS_DefineLazyProperty: a function, not a JS_BUILTIN_x */
++        return ((JSLazyPropertyInit *)opaque)(ctx);
+     case JS_BUILTIN_ARRAY_FROMASYNC:
+         {
+             JSValue argv[] = {
+@@ -9306,6 +9313,7 @@ static JSValue js_bytecode_autoinit(JSContext *ctx, JSObject *p, JSAtom atom,
+ /* return the value associated to the autoinit property or an exception */
+ typedef JSValue JSAutoInitFunc(JSContext *ctx, JSObject *p, JSAtom atom, void *opaque);
+ 
++
+ static JSAutoInitFunc *const js_autoinit_func_table[] = {
+     js_instantiate_prototype, /* JS_AUTOINIT_ID_PROTOTYPE */
+     js_module_ns_autoinit, /* JS_AUTOINIT_ID_MODULE_NS */
+@@ -11753,6 +11761,19 @@ static int JS_DefineAutoInitProperty(JSContext *ctx, JSValueConst this_obj,
+     return true;
+ }
+ 
++/* A property made by init() the first time it is read */
++int JS_DefineLazyProperty(JSContext *ctx, JSValueConst obj, const char *name,
++                          JSLazyPropertyInit *init, int flags)
++{
++    JSAtom atom = JS_NewAtom(ctx, name);
++    int ret;
++    if (atom == JS_ATOM_NULL)
++        return -1;
++    ret = JS_DefineAutoInitProperty(ctx, obj, atom, JS_AUTOINIT_ID_BYTECODE, (void *)init, flags);
++    JS_FreeAtom(ctx, atom);
++    return ret;
++}
++
+ /* Like JS_DefinePropertyValue but borrows val (does not free it) */
+ static int JS_DefinePropertyValueConst(JSContext *ctx, JSValueConst this_obj,
+                                        JSAtom prop, JSValueConst val, int flags)
+@@ -39355,10 +39376,20 @@ static int JS_WriteSharedArrayBuffer(BCWriterState *s, JSValueConst obj)
+ 
+ /* The object's opaque comes from sab_alloc: like a SharedArrayBuffer, the
+    message holds a reference to it, and the reader makes an object of it. */
++static int js_shared_obj_index(JSRuntime *rt, JSClassID class_id)
++{
++    for (int i = 0; i < rt->shared_obj_count; i++)
++        if (rt->shared_obj_class_id[i] == class_id)
++            return i;
++    return -1;
++}
++
+ static int JS_WriteSharedObject(BCWriterState *s, JSValueConst obj)
+ {
+-    void *ptr = JS_VALUE_GET_OBJ(obj)->u.opaque;
++    JSObject *p = JS_VALUE_GET_OBJ(obj);
++    void *ptr = p->u.opaque;
+     bc_put_u8(s, BC_TAG_SHARED_OBJECT);
++    bc_put_u8(s, js_shared_obj_index(s->ctx->rt, p->class_id));
+     bc_put_u64(s, (uintptr_t)ptr);
+     if (js_resize_array(s->ctx, (void **)&s->sab_tab, sizeof(s->sab_tab[0]),
+                         &s->sab_tab_size, s->sab_tab_len + 1))
+@@ -39506,8 +39537,7 @@ static int JS_WriteObjectRec(BCWriterState *s, JSValueConst obj)
+             default:
+                 if (is_typed_array(p->class_id)) {
+                     ret = JS_WriteTypedArray(s, obj);
+-                } else if (s->allow_sab && p->class_id != 0 &&
+-                           p->class_id == s->ctx->rt->shared_obj_class_id) {
++                } else if (s->allow_sab && js_shared_obj_index(s->ctx->rt, p->class_id) >= 0) {
+                     ret = JS_WriteSharedObject(s, obj);
+                 } else {
+                     JS_ThrowTypeError(s->ctx, "unsupported object class");
+@@ -40561,15 +40591,20 @@ static JSValue JS_ReadSharedObject(BCReaderState *s)
+ {
+     JSContext *ctx = s->ctx;
+     uint64_t u64;
++    uint8_t index;
+     JSValue obj;
+ 
++    if (bc_get_u8(s, &index))
++        return JS_EXCEPTION;
++    if (index >= ctx->rt->shared_obj_count)
++        return JS_ThrowSyntaxError(ctx, "invalid shared object");
+     if (bc_get_u64(s, &u64))
+         return JS_EXCEPTION;
+     if (js_resize_array(s->ctx, (void **)&s->sab_tab, sizeof(s->sab_tab[0]),
+                         &s->sab_tab_size, s->sab_tab_len + 1))
+         return JS_EXCEPTION;
+     s->sab_tab[s->sab_tab_len++] = (uint8_t *)(uintptr_t)u64;
+-    obj = ctx->rt->shared_obj_make(ctx, (void *)(uintptr_t)u64);
++    obj = ctx->rt->shared_obj_make[index](ctx, (void *)(uintptr_t)u64);
+     if (JS_IsException(obj))
+         return obj;
+     if (BC_add_object_ref(s, obj)) {
+@@ -40785,7 +40820,7 @@ static JSValue JS_ReadObjectRec(BCReaderState *s)
+         obj = JS_ReadSharedArrayBuffer(s);
+         break;
+     case BC_TAG_SHARED_OBJECT:
+-        if (!s->allow_sab || !ctx->rt->shared_obj_make)
++        if (!s->allow_sab || !ctx->rt->shared_obj_count)
+             goto invalid_tag;
+         obj = JS_ReadSharedObject(s);
+         break;
+diff --git a/quickjs.h b/quickjs.h
+index 4adf45b..f5dbf44 100644
+--- a/quickjs.h
++++ b/quickjs.h
+@@ -950,6 +950,10 @@ typedef struct JSAtomicsWaitHooks {
+     void (*wait_end)(void *token);
+ } JSAtomicsWaitHooks;
+ JS_EXTERN void JS_SetAtomicsWaitHooks(const JSAtomicsWaitHooks *hooks);
++/* A property whose value init() makes the first time it is read */
++typedef JSValue JSLazyPropertyInit(JSContext *ctx);
++JS_EXTERN int JS_DefineLazyProperty(JSContext *ctx, JSValueConst obj, const char *name,
++                                    JSLazyPropertyInit *init, int flags);
+ JS_EXTERN JSValue JS_NewObjectFrom(JSContext *ctx, int count,
+                                    const JSAtom *props,
+                                    const JSValue *values);
+@@ -1162,7 +1166,8 @@ JS_EXTERN void JS_SetSharedArrayBufferFunctions(JSRuntime *rt, const JSSharedArr
+    holds a reference, and 'make' creates the object for it in the reader
+    (taking its own reference). */
+ typedef JSValue JSSharedObjectMake(JSContext *ctx, void *ptr);
+-JS_EXTERN void JS_SetSharedObjectClass(JSRuntime *rt, JSClassID class_id, JSSharedObjectMake *make);
++/* up to 4 classes per runtime; -1 if there is no room */
++JS_EXTERN int JS_SetSharedObjectClass(JSRuntime *rt, JSClassID class_id, JSSharedObjectMake *make);
+ 
+ typedef enum JSPromiseStateEnum {
+     // argument to JS_PromiseState() was not in fact a promise

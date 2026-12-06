@@ -10,7 +10,7 @@ TypeScript を複数のコアで並列に動かす。題材は QuickJS（quickjs
 - Worker より軽い単位のタスク（`go()`）と、タスク同士のチャネル
 - スレッド 1 本あたりの速さ
 
-コードは `guests/quickjs`（`build.sh` と 13 個のパッチ）と `src/ts.rs`。
+コードは `guests/quickjs`（`build.sh` と 14 個のパッチ）と `src/ts.rs`。
 
 ## Worker を wasm で動かす（`worker-wasi.patch`）
 
@@ -133,7 +133,7 @@ self.onmessage = (e: MessageEvent<number>) => postMessage(e.data * e.data);
 - 最初は JS の薄い層で書いた。Worker ごとにコンパイルするので、1 個あたり +45 KB、作る時間が倍になった。そのうえ層の中の正規表現のリテラルが、後回しにした RegExp を作らせた。そこで C で書き直した。
   - 増える量は 1 個あたり +4 KB、Worker 1,000 個を作る時間 +約 10 ms。
   - メッセージの往復は 0.9 µs から 1.0 µs になる。イベントに `type` と `target` が付く分だ。
-- 次のものは無い: `MessageChannel`、`importScripts`、`name` などのオプション、`structuredClone`。転送リストは受け付けて無視する（コピーで渡す）。
+- 転送リストは受け付けて無視する（コピーで渡す）。`MessageChannel`、`importScripts`、`name`、`structuredClone` は後で足した（下の `web-apis.patch`）。
 
 ## `node:worker_threads`（`node-worker-threads.patch`）
 
@@ -154,9 +154,16 @@ parentPort!.postMessage(workerData.n * workerData.n);
 - `Worker` はイベントを出すオブジェクトで、`message`、`error`（Worker が投げたのと同じクラスの `Error`）、`exit`、`online` がある。`terminate()` は終了コードの Promise を返す。
 - Node.js と同じく、Worker が終わるまでプログラムも終わらない。
 - Worker は小さな起動用のモジュールから始まり、`parentPort` と `workerData` を用意してから指定のファイルを読み込む。
-- 次のものは無い: `MessageChannel`・`MessagePort` のオブジェクト、`SHARE_ENV`、`resourceLimits`、`eval: true`、`stdout`・`stderr` のストリーム、`process`。
 
 AddressSanitizer で、Worker の後片付けで解放済みのメモリを使う不具合が見つかった。Web Worker の API にもあった。ポートのリスナーを解放すると Worker のオブジェクトのファイナライザが走り、同じポートをもう一度解放していた。今は、ポートを外して解放してから、ポートが持っていた値を解放する。
+
+## Web と Node.js の API を足す（`web-apis.patch`）
+
+- `structuredClone`、`new Worker(url, { name })`（`self.name`）、`importScripts`（JS か TS を Worker のグローバルで実行する。Web の標準ではモジュールの Worker には無いが、ここの Worker は必ずモジュールなので用意した）。
+- `MessageChannel` / `MessagePort`。ポートは、容量に上限の無いチャネル 2 本の片方の端で、一方で受け取り、もう一方へ送る。メッセージに入れたポートはチャネルと同じく参照で渡る（QuickJS の「参照で渡すクラス」を 4 クラスまで持てるようにした）。そのため転送リストは無視し、送った側のポートも使える。開始したポートは、閉じるまでそのスレッドのイベントループを生かす。全スレッドが MessagePort だけを待っているときは、デッドロックとして報告せず、終了コード 0 で終わる。
+- これらのグローバルは、初めて読まれたときに作る（QuickJS に足した `JS_DefineLazyProperty`）。先に作ると Worker 1 個あたり約 8.6 KB 増えた（待っている Worker 1,000 個で RSS 175.2 MB → 183.8 MB）。読まれたときに作ると約 0.5 KB。
+- `node:worker_threads`: Node のイベントのメソッドを持つ `MessageChannel` / `MessagePort`、`receiveMessageOnPort`、`SHARE_ENV`、`resourceLimits`（`maxOldGenerationSizeMb` と `stackSizeMb` を Worker の JS のメモリとスタックの上限として効かせる）、`eval: true`、`stdout` / `stderr`（Worker の console の出力を "data" イベントで受け取る）。
+- `node:process`: `argv`、`env`、`platform`、`cwd`、`nextTick`、`hrtime`、`exit`（Worker の中では、その Worker をそのコードで終える）、`exitCode`。
 
 ## タスク: `go()`（`tasks.patch`）
 

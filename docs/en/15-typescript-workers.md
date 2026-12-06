@@ -10,7 +10,7 @@ Run TypeScript on several cores at once. The guest is QuickJS (quickjs-ng v0.18.
 - tasks (`go()`), a unit lighter than a Worker, and channels between them
 - the speed of one thread
 
-The code is in `guests/quickjs` (`build.sh` and thirteen patches) and `src/ts.rs`.
+The code is in `guests/quickjs` (`build.sh` and fourteen patches) and `src/ts.rs`.
 
 ## Workers in wasm (`worker-wasi.patch`)
 
@@ -133,7 +133,7 @@ self.onmessage = (e: MessageEvent<number>) => postMessage(e.data * e.data);
 - The first version was a thin JS layer, compiled in every Worker. It cost 45 KB per Worker and doubled the time to start Workers, and the regexp literal in it created the deferred RegExp. So it was rewritten in C.
   - It adds 4 KB per Worker and about 10 ms to start 1,000 Workers.
   - A message round trip goes from 0.9 µs to 1.0 µs, because events now carry `type` and `target`.
-- Not provided: `MessageChannel`, `importScripts`, `name` and other options, `structuredClone`. A transfer list is accepted and ignored (messages are copied).
+- A transfer list is accepted and ignored (messages are copied). `MessageChannel`, `importScripts`, `name` and `structuredClone` came later (`web-apis.patch`, below).
 
 ## `node:worker_threads` (`node-worker-threads.patch`)
 
@@ -154,9 +154,16 @@ parentPort!.postMessage(workerData.n * workerData.n);
 - `Worker` is an event emitter with `message`, `error` (an `Error` of the class the Worker threw), `exit` and `online`. `terminate()` returns a Promise of the exit code.
 - As in Node.js, the program keeps running until its Workers end.
 - A Worker starts through a small boot module that sets up `parentPort` and `workerData`, then imports the file.
-- Not provided: `MessageChannel`/`MessagePort` objects, `SHARE_ENV`, `resourceLimits`, `eval: true`, `stdout`/`stderr` streams, `process`.
 
 AddressSanitizer found a use after free while a Worker was cleaned up, which the Web Worker API had too. Freeing a port's listeners could run the Worker object's finalizer, which freed the same port again. The port is now unlinked and freed before its values are.
+
+## More of the Web and Node.js APIs (`web-apis.patch`)
+
+- `structuredClone`, `new Worker(url, { name })` (`self.name`), and `importScripts` (JS or TS, run in the worker's global scope; the Web standard has none in module workers, and workers here are always modules).
+- `MessageChannel` / `MessagePort`. A port is an end of two channels with no capacity limit: it receives on one and sends on the other. A port in a message is passed by reference, like a channel (QuickJS's shared object classes now allow up to 4 classes), so the transfer list is ignored and the sender's port stays usable. A started port keeps its thread's event loop running until it is closed; when every thread waits for nothing but MessagePorts, the program ends with status 0 instead of reporting a deadlock.
+- These globals are made the first time they are read, through a new `JS_DefineLazyProperty` in QuickJS. Making them up front cost about 8.6 KB per worker (1,000 idle workers: 175.2 MB → 183.8 MB RSS); made lazily, about 0.5 KB.
+- `node:worker_threads`: `MessageChannel` / `MessagePort` with Node's event emitter methods, `receiveMessageOnPort`, `SHARE_ENV`, `resourceLimits` (`maxOldGenerationSizeMb` and `stackSizeMb` are enforced as the worker's JS memory and stack limits), `eval: true`, and `stdout` / `stderr` (the worker's console output as "data" events).
+- `node:process`: `argv`, `env`, `platform`, `cwd`, `nextTick`, `hrtime`, `exit` (in a worker, ends that worker with the code), `exitCode`.
 
 ## Tasks: `go()` (`tasks.patch`)
 
