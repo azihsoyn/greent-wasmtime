@@ -1,0 +1,688 @@
+diff --git a/quickjs-libc.c b/quickjs-libc.c
+index ac2d5fb..7a94a6c 100644
+--- a/quickjs-libc.c
++++ b/quickjs-libc.c
+@@ -270,6 +270,7 @@ typedef struct JSThreadState {
+     struct list_head chan_ops; /* list of JSChannelOp.link: sends and receives waiting */
+     JSClassID channel_class_id;
+     JSClassID port_class_id;
++    JSClassID broadcast_class_id;
+ #endif
+     JSValue worker_ctor; /* JS_UNDEFINED until the Worker class exists */
+     JSValue parent_worker; /* Worker.parent in a worker, else JS_UNDEFINED */
+@@ -1458,7 +1459,11 @@ static const char js_worker_threads_boot_source[] =
+ "        error: { name: err?.name, message: err?.message ?? String(err), stack: err?.stack } });\n"
+ "    if (d.eval) {\n"
+ "        // { eval: true }: the code itself, as a script in the global scope\n"
+-"        try { (0, eval)(d.file); } catch (err) { fail(err); }\n"
++"        // Node runs it as CommonJS: require gives the built-in modules\n"
++"        import(\"qjs:require\").then(({ requireBuiltin }) => {\n"
++"            globalThis.require = requireBuiltin;\n"
++"            try { (0, eval)(d.file); } catch (err) { fail(err); }\n"
++"        }, fail);\n"
+ "        return;\n"
+ "    }\n"
+ "    // an error while loading reaches the parent's \"error\" listeners\n"
+@@ -1507,6 +1512,68 @@ static const char js_node_process_source[] =
+ "    get exitCode() { return exitCode; }, set exitCode(c) { exitCode = c; } };\n"
+ "export default process;\n";
+ 
++/* require(name) for built-in modules (node:worker_threads, node:process,
++   qjs:...): the namespace of the module import would give, loaded now if it
++   was not (built-in modules have no top-level await, so loading them runs
++   them to the end). */
++static JSValue js_require_builtin(JSContext *ctx, JSValueConst this_val,
++                                  int argc, JSValueConst *argv)
++{
++    const char *arg = JS_ToCString(ctx, argc > 0 ? argv[0] : JS_UNDEFINED), *name;
++    JSModuleDef *m;
++    JSValue ret;
++    if (!arg)
++        return JS_EXCEPTION;
++    name = arg;
++    if (!strcmp(arg, "worker_threads"))
++        name = "node:worker_threads";
++    else if (!strcmp(arg, "process"))
++        name = "node:process";
++    else if (!strcmp(arg, "module"))
++        name = "node:module";
++    if (strcmp(name, "node:worker_threads") && strcmp(name, "node:process") &&
++        strcmp(name, "node:module") && strncmp(name, "qjs:", 4)) {
++        ret = JS_ThrowTypeError(ctx, "require(): only built-in modules (node:worker_threads, "
++                                "node:process, node:module, qjs:...); use import() for %s", arg);
++        JS_FreeCString(ctx, arg);
++        return ret;
++    }
++    m = JS_FindLoadedModule(ctx, name);
++    if (!m) {
++        JSValue p = JS_LoadModule(ctx, "", name, JS_UNDEFINED);
++        if (JS_IsException(p)) {
++            JS_FreeCString(ctx, arg);
++            return p;
++        }
++        if (JS_PromiseState(ctx, p) == JS_PROMISE_REJECTED) {
++            ret = JS_Throw(ctx, JS_PromiseResult(ctx, p));
++            JS_FreeValue(ctx, p);
++            JS_FreeCString(ctx, arg);
++            return ret;
++        }
++        JS_FreeValue(ctx, p);
++        m = JS_FindLoadedModule(ctx, name);
++    }
++    JS_FreeCString(ctx, arg);
++    if (!m)
++        return JS_ThrowReferenceError(ctx, "require(): could not load the module");
++    return JS_GetModuleNamespace(ctx, m);
++}
++
++static int js_require_module_init(JSContext *ctx, JSModuleDef *m)
++{
++    return JS_SetModuleExport(ctx, m, "requireBuiltin",
++                              JS_NewCFunction(ctx, js_require_builtin, "require", 1));
++}
++
++/* node:module: createRequire() gives require for built-in modules */
++static const char js_node_module_source[] =
++"// node:module: createRequire(), whose require loads built-in modules only\n"
++"import { requireBuiltin } from \"qjs:require\";\n"
++"export function createRequire() { return requireBuiltin; }\n"
++"export const builtinModules = [\"worker_threads\", \"process\", \"module\"];\n"
++"export default { createRequire, builtinModules };\n";
++
+ /* The modules written in JS that come with qjs, or NULL. */
+ static JSModuleDef *js_builtin_js_module(JSContext *ctx, const char *module_name)
+ {
+@@ -1519,6 +1586,12 @@ static JSModuleDef *js_builtin_js_module(JSContext *ctx, const char *module_name
+     if (!strcmp(module_name, "qjs:channel"))
+         return js_init_module_channel(ctx, module_name);
+ #endif
++    if (!strcmp(module_name, "qjs:require")) {
++        m = JS_NewCModule(ctx, module_name, js_require_module_init);
++        if (m)
++            JS_AddModuleExport(ctx, m, "requireBuiltin");
++        return m;
++    }
+     if (!strcmp(module_name, "qjs:tasks")) {
+         src = js_tasks_source;
+         len = sizeof(js_tasks_source) - 1;
+@@ -1529,6 +1602,9 @@ static JSModuleDef *js_builtin_js_module(JSContext *ctx, const char *module_name
+                !strcmp(module_name, "worker_threads")) {
+         src = js_worker_threads_source;
+         len = sizeof(js_worker_threads_source) - 1;
++    } else if (!strcmp(module_name, "node:module") || !strcmp(module_name, "module")) {
++        src = js_node_module_source;
++        len = sizeof(js_node_module_source) - 1;
+     } else if (!strcmp(module_name, "node:process") || !strcmp(module_name, "process")) {
+         src = js_node_process_source;
+         len = sizeof(js_node_process_source) - 1;
+@@ -5472,7 +5548,7 @@ typedef struct {
+     uint64_t sent;  /* number of the last message sent */
+     uint64_t taken; /* messages received */
+     uint64_t receivers; /* receives waiting */
+-    int self_refs; /* references to this channel held by values in its own queue (atomic) */
++    int queued_refs; /* references to this channel held by values waiting in channels' queues (atomic) */
+     bool closed;
+     struct list_head queue;   /* list of JSWorkerMessage.link */
+     struct list_head waiters; /* list of JSChannelWaiter.link */
+@@ -5572,34 +5648,121 @@ static int js_message_refs(JSWorkerMessage *msg, void *ptr)
+     return n;
+ }
+ 
++static void js_message_count_queued(JSWorkerMessage *msg, int d);
++
+ /* Appends a message to the channel's queue. Called with the mutex held. */
+ static void js_channel_enqueue(JSChannel *ch, JSWorkerMessage *msg)
+ {
+     list_add_tail(&msg->link, &ch->queue);
+-    __atomic_add_fetch(&ch->self_refs, js_message_refs(msg, ch), __ATOMIC_SEQ_CST);
++    js_message_count_queued(msg, 1);
+ }
+ 
+-/* A channel sent on itself keeps itself alive. When the only references
+-   left are those in its own queue, no thread can reach it: free the queue,
+-   which drops them (the last one frees the channel). */
++static bool js_sab_is_channel(void *ptr)
++{
++    JSSABHeader *sab = (JSSABHeader *)((uint8_t *)ptr - sizeof(JSSABHeader));
++    return sab->free_func == js_channel_free_shared;
++}
++
++static int js_sab_refs(void *ptr)
++{
++    JSSABHeader *sab = (JSSABHeader *)((uint8_t *)ptr - sizeof(JSSABHeader));
++    return __atomic_load_n(&sab->ref_count, __ATOMIC_SEQ_CST);
++}
++
++/* A message goes into (+1) or out of (-1) a queue: the channels it holds
++   count it in queued_refs */
++static void js_message_count_queued(JSWorkerMessage *msg, int d)
++{
++    for (size_t i = 0; i < msg->sab_tab_len; i++)
++        if (js_sab_is_channel(msg->sab_tab[i]))
++            __atomic_add_fetch(&((JSChannel *)msg->sab_tab[i])->queued_refs, d, __ATOMIC_SEQ_CST);
++}
++
++/* Channels held only by values waiting in channels' queues (a channel sent
++   on itself, or channels sent on each other) keep each other alive. When a
++   channel's references are all from queues, look at the channels reachable
++   from its queue: if each one's references all come from the queues of that
++   set, no thread can reach any of them, and their queues are freed (which
++   drops the references; the last one frees each channel). The channels are
++   locked with trylock: if one is busy, it is reachable or will be checked
++   again. */
+ static void js_channel_check_reachable(void *ptr, int refs)
+ {
+-    JSChannel *ch = ptr;
++    JSChannel *set_local[16], **set = set_local;
++    int n = 0, size = countof(set_local), locked = 0;
++    bool garbage = true;
+     struct list_head q;
+-    if (__atomic_load_n(&ch->self_refs, __ATOMIC_SEQ_CST) != refs)
++
++    if (__atomic_load_n(&((JSChannel *)ptr)->queued_refs, __ATOMIC_SEQ_CST) != refs)
+         return;
+-    /* nothing else holds it, so no other thread can be using it */
+-    init_list_head(&q);
+-    while (!list_empty(&ch->queue)) {
+-        struct list_head *el = ch->queue.next;
+-        list_del(el);
+-        list_add_tail(el, &q);
++    set[n++] = ptr;
++    /* the set reachable from the queues, each channel locked */
++    for (int i = 0; i < n && garbage; i++) {
++        struct list_head *el;
++        if (pthread_mutex_trylock(&set[i]->mutex)) {
++            garbage = false;
++            break;
++        }
++        locked = i + 1;
++        list_for_each(el, &set[i]->queue) {
++            JSWorkerMessage *msg = list_entry(el, JSWorkerMessage, link);
++            for (size_t k = 0; k < msg->sab_tab_len && garbage; k++) {
++                JSChannel *c = (JSChannel *)msg->sab_tab[k];
++                int j;
++                if (!js_sab_is_channel(c))
++                    continue;
++                for (j = 0; j < n && set[j] != c; j++)
++                    ;
++                if (j < n)
++                    continue;
++                if (n == size) {
++                    JSChannel **p = malloc(sizeof(*p) * size * 2);
++                    if (!p) {
++                        garbage = false;
++                        break;
++                    }
++                    memcpy(p, set, sizeof(*p) * n);
++                    if (set != set_local)
++                        free(set);
++                    set = p;
++                    size *= 2;
++                }
++                set[n++] = c;
++            }
++        }
+     }
+-    __atomic_store_n(&ch->self_refs, 0, __ATOMIC_SEQ_CST);
++    /* every reference to each must come from the queues of the set */
++    if (garbage) {
++        for (int i = 0; i < n && garbage; i++) {
++            int inside = 0;
++            for (int j = 0; j < n; j++) {
++                struct list_head *el;
++                list_for_each(el, &set[j]->queue)
++                    inside += js_message_refs(list_entry(el, JSWorkerMessage, link), set[i]);
++            }
++            garbage = js_sab_refs(set[i]) == inside;
++        }
++    }
++    init_list_head(&q);
++    if (garbage) {
++        for (int i = 0; i < n; i++) {
++            while (!list_empty(&set[i]->queue)) {
++                struct list_head *el = set[i]->queue.next;
++                list_del(el);
++                list_add_tail(el, &q);
++            }
++            __atomic_store_n(&set[i]->queued_refs, 0, __ATOMIC_SEQ_CST);
++        }
++    }
++    for (int i = 0; i < locked; i++)
++        js_mutex_unlock(&set[i]->mutex);
++    if (set != set_local)
++        free(set);
++    /* no thread can reach these: free them (each may free channels) */
+     while (!list_empty(&q)) {
+         JSWorkerMessage *msg = list_entry(q.next, JSWorkerMessage, link);
+         list_del(&msg->link);
+-        js_free_message(msg); /* may free the channel: not touched after */
++        js_free_message(msg);
+     }
+ }
+ 
+@@ -5650,7 +5813,7 @@ static JSChannel *js_channel_alloc(uint64_t cap)
+     js_mutex_init(&ch->mutex);
+     ch->cap = cap;
+     ch->sent = ch->taken = ch->receivers = 0;
+-    ch->self_refs = 0;
++    ch->queued_refs = 0;
+     ch->closed = false;
+     init_list_head(&ch->queue);
+     init_list_head(&ch->waiters);
+@@ -5700,7 +5863,7 @@ static JSWorkerMessage *js_channel_take(JSChannel *ch)
+         return NULL;
+     msg = list_entry(ch->queue.next, JSWorkerMessage, link);
+     list_del(&msg->link);
+-    __atomic_sub_fetch(&ch->self_refs, js_message_refs(msg, ch), __ATOMIC_SEQ_CST);
++    js_message_count_queued(msg, -1);
+     ch->taken++;
+     js_channel_wake(ch, JS_CHAN_WAKE_SEND); /* a send may be done */
+     return msg;
+@@ -6209,6 +6372,49 @@ static JSPortEnd *js_port_get(JSContext *ctx, JSValueConst this_val)
+     return JS_GetOpaque2(ctx, this_val, ts->port_class_id);
+ }
+ 
++/* A port that was transferred (postMessage's transfer list) stays an object
++   here but no longer has an end: its methods do nothing */
++static bool js_port_detached(JSContext *ctx, JSValueConst this_val)
++{
++    JSThreadState *ts = js_get_thread_state(JS_GetRuntime(ctx));
++    return JS_IsObject(this_val) && JS_GetClassID(this_val) == ts->port_class_id &&
++        !JS_GetOpaque(this_val, ts->port_class_id);
++}
++
++static JSChannelOp *js_port_op(JSThreadState *ts, JSValueConst port);
++static void js_channel_free_op(JSRuntime *rt, JSChannelOp *op);
++
++/* Detaches the MessagePorts in a transfer list (an array, or { transfer })
++   after their message was sent: the receiver now has them */
++static void js_port_detach_transferred(JSContext *ctx, JSValueConst transfer)
++{
++    JSThreadState *ts = js_get_thread_state(JS_GetRuntime(ctx));
++    JSValue list = JS_DupValue(ctx, transfer);
++    int64_t len;
++    if (JS_IsObject(list) && !JS_IsArray(list)) {
++        JSValue t = JS_GetPropertyStr(ctx, list, "transfer");
++        JS_FreeValue(ctx, list);
++        list = t;
++    }
++    if (!JS_IsArray(list) || JS_GetLength(ctx, list, &len)) {
++        JS_FreeValue(ctx, list);
++        return;
++    }
++    for (int64_t i = 0; i < len; i++) {
++        JSValue v = JS_GetPropertyInt64(ctx, list, i);
++        JSPortEnd *e = JS_IsObject(v) ? JS_GetOpaque(v, ts->port_class_id) : NULL;
++        if (e) {
++            JSChannelOp *op = js_port_op(ts, v);
++            if (op)
++                js_channel_free_op(JS_GetRuntime(ctx), op);
++            JS_SetOpaque(v, NULL);
++            js_sab_free(NULL, e);
++        }
++        JS_FreeValue(ctx, v);
++    }
++    JS_FreeValue(ctx, list);
++}
++
+ /* The port's started op on this thread, or NULL */
+ static JSChannelOp *js_port_op(JSThreadState *ts, JSValueConst port)
+ {
+@@ -6225,6 +6431,8 @@ static JSChannelOp *js_port_op(JSThreadState *ts, JSValueConst port)
+ static JSValue js_port_post(JSContext *ctx, JSValueConst this_val,
+                             int argc, JSValueConst *argv)
+ {
++    if (js_port_detached(ctx, this_val))
++        return JS_UNDEFINED;
+     JSPortEnd *e = js_port_get(ctx, this_val);
+     JSWorkerMessage *msg;
+     if (!e)
+@@ -6242,6 +6450,8 @@ static JSValue js_port_post(JSContext *ctx, JSValueConst this_val,
+     js_channel_enqueue(e->out, msg);
+     js_channel_wake(e->out, JS_CHAN_WAKE_RECV);
+     js_mutex_unlock(&e->out->mutex);
++    if (argc > 1)
++        js_port_detach_transferred(ctx, argv[1]);
+     return JS_UNDEFINED;
+ }
+ 
+@@ -6249,6 +6459,8 @@ static JSValue js_port_post(JSContext *ctx, JSValueConst this_val,
+ static JSValue js_port_start(JSContext *ctx, JSValueConst this_val,
+                              int argc, JSValueConst *argv)
+ {
++    if (js_port_detached(ctx, this_val))
++        return JS_UNDEFINED;
+     JSThreadState *ts = js_get_thread_state(JS_GetRuntime(ctx));
+     JSPortEnd *e = js_port_get(ctx, this_val);
+     JSChannelOp *op;
+@@ -6280,6 +6492,8 @@ static JSValue js_port_start(JSContext *ctx, JSValueConst this_val,
+ static JSValue js_port_close(JSContext *ctx, JSValueConst this_val,
+                              int argc, JSValueConst *argv)
+ {
++    if (js_port_detached(ctx, this_val))
++        return JS_UNDEFINED;
+     JSThreadState *ts = js_get_thread_state(JS_GetRuntime(ctx));
+     JSPortEnd *e = js_port_get(ctx, this_val);
+     JSChannelOp *op;
+@@ -6298,22 +6512,233 @@ static JSValue js_port_close(JSContext *ctx, JSValueConst this_val,
+     return JS_UNDEFINED;
+ }
+ 
++/* BroadcastChannel: every object with the same name, in any thread, gets
++   what one of them posts (but not itself). Each has an inbox, a channel
++   with no capacity limit, listed in a registry for all threads. */
++typedef struct JSBroadcastEntry {
++    struct JSBroadcastEntry *next;
++    char *name;
++    JSChannel *inbox; /* a reference */
++} JSBroadcastEntry;
++
++static pthread_mutex_t js_broadcast_lock = PTHREAD_MUTEX_INITIALIZER;
++static JSBroadcastEntry *js_broadcast_list;
++
++static void js_broadcast_unregister(JSBroadcastEntry *e)
++{
++    JSBroadcastEntry **pp;
++    pthread_mutex_lock(&js_broadcast_lock);
++    for (pp = &js_broadcast_list; *pp; pp = &(*pp)->next) {
++        if (*pp == e) {
++            *pp = e->next;
++            break;
++        }
++    }
++    pthread_mutex_unlock(&js_broadcast_lock);
++    js_mutex_lock(&e->inbox->mutex);
++    e->inbox->closed = true;
++    js_mutex_unlock(&e->inbox->mutex);
++    js_sab_free(NULL, e->inbox);
++    free(e->name);
++    free(e);
++}
++
++static void js_broadcast_finalizer(JSRuntime *rt, JSValueConst val)
++{
++    JSThreadState *ts = js_get_thread_state(rt);
++    JSBroadcastEntry *e = JS_GetOpaque(val, ts->broadcast_class_id);
++    if (e)
++        js_broadcast_unregister(e);
++}
++
++static JSClassDef js_broadcast_class = {
++    "BroadcastChannel",
++    .finalizer = js_broadcast_finalizer,
++};
++
++static JSBroadcastEntry *js_broadcast_get(JSContext *ctx, JSValueConst obj)
++{
++    JSThreadState *ts = js_get_thread_state(JS_GetRuntime(ctx));
++    return JS_IsObject(obj) ? JS_GetOpaque(obj, ts->broadcast_class_id) : NULL;
++}
++
++/* A MessagePort (detached or not) or an open BroadcastChannel */
++static bool js_msg_target(JSContext *ctx, JSValueConst obj)
++{
++    JSThreadState *ts = js_get_thread_state(JS_GetRuntime(ctx));
++    if (js_broadcast_get(ctx, obj) || js_port_detached(ctx, obj) ||
++        (JS_IsObject(obj) && JS_GetClassID(obj) == ts->broadcast_class_id))
++        return true;
++    return js_port_get(ctx, obj) != NULL;
++}
++
++/* Starts dispatching the messages for a port or a broadcast channel */
++static JSValue js_msg_target_start(JSContext *ctx, JSValueConst obj)
++{
++    JSThreadState *ts = js_get_thread_state(JS_GetRuntime(ctx));
++    JSBroadcastEntry *e = js_broadcast_get(ctx, obj);
++    JSChannelOp *op;
++    if (!e)
++        return js_port_start(ctx, obj, 0, NULL);
++    if (js_port_op(ts, obj))
++        return JS_UNDEFINED;
++    op = js_mallocz(ctx, sizeof(*op));
++    if (!op)
++        return JS_EXCEPTION;
++    js_sab_dup(NULL, e->inbox);
++    op->ch = e->inbox;
++    op->promise = JS_UNDEFINED;
++    op->port = JS_DupValue(ctx, obj);
++    op->w.wakeup = js_dup_wakeup(ts->wakeup);
++    op->w.role = JS_CHAN_WAKE_RECV;
++    js_mutex_lock(&e->inbox->mutex);
++    list_add_tail(&op->w.link, &e->inbox->waiters);
++    js_mutex_unlock(&e->inbox->mutex);
++    list_add_tail(&op->link, &ts->chan_ops);
++    ts->can_js_os_poll = true;
++    return JS_UNDEFINED;
++}
++
++static JSValue js_broadcast_ctor(JSContext *ctx, JSValueConst new_target,
++                                 int argc, JSValueConst *argv)
++{
++    JSThreadState *ts = js_get_thread_state(JS_GetRuntime(ctx));
++    const char *name = JS_ToCString(ctx, argc > 0 ? argv[0] : JS_UNDEFINED);
++    JSBroadcastEntry *e;
++    JSValue proto, obj;
++    if (!name)
++        return JS_EXCEPTION;
++    e = malloc(sizeof(*e));
++    if (e) {
++        e->name = strdup(name);
++        e->inbox = js_channel_alloc(UINT64_MAX / 2);
++    }
++    JS_FreeCString(ctx, name);
++    if (!e || !e->name || !e->inbox) {
++        if (e) {
++            free(e->name);
++            if (e->inbox)
++                js_sab_free(NULL, e->inbox);
++            free(e);
++        }
++        return JS_ThrowOutOfMemory(ctx);
++    }
++    proto = JS_GetPropertyStr(ctx, new_target, "prototype");
++    obj = JS_NewObjectProtoClass(ctx, proto, ts->broadcast_class_id);
++    JS_FreeValue(ctx, proto);
++    if (JS_IsException(obj)) {
++        js_sab_free(NULL, e->inbox);
++        free(e->name);
++        free(e);
++        return obj;
++    }
++    JS_SetOpaque(obj, e);
++    pthread_mutex_lock(&js_broadcast_lock);
++    e->next = js_broadcast_list;
++    js_broadcast_list = e;
++    pthread_mutex_unlock(&js_broadcast_lock);
++    return obj;
++}
++
++/* postMessage(value): to every other open channel of the same name */
++static JSValue js_broadcast_post(JSContext *ctx, JSValueConst this_val,
++                                 int argc, JSValueConst *argv)
++{
++    JSBroadcastEntry *self = js_broadcast_get(ctx, this_val), *e;
++    JSValue v = argc > 0 ? argv[0] : JS_UNDEFINED;
++    if (!self)
++        return JS_ThrowTypeError(ctx, "BroadcastChannel is closed");
++    pthread_mutex_lock(&js_broadcast_lock);
++    for (e = js_broadcast_list; e; e = e->next) {
++        JSWorkerMessage *msg;
++        if (e == self || strcmp(e->name, self->name))
++            continue;
++        msg = js_new_message(ctx, v, JS_WORKER_MSG_DATA);
++        if (!msg) {
++            pthread_mutex_unlock(&js_broadcast_lock);
++            return JS_EXCEPTION;
++        }
++        js_mutex_lock(&e->inbox->mutex);
++        e->inbox->sent++;
++        js_channel_enqueue(e->inbox, msg);
++        js_channel_wake(e->inbox, JS_CHAN_WAKE_RECV);
++        js_mutex_unlock(&e->inbox->mutex);
++    }
++    pthread_mutex_unlock(&js_broadcast_lock);
++    return JS_UNDEFINED;
++}
++
++/* close(): leaves the group; no more messages either way */
++static JSValue js_broadcast_close(JSContext *ctx, JSValueConst this_val,
++                                  int argc, JSValueConst *argv)
++{
++    JSThreadState *ts = js_get_thread_state(JS_GetRuntime(ctx));
++    JSBroadcastEntry *e = js_broadcast_get(ctx, this_val);
++    JSChannelOp *op;
++    if (!e)
++        return JS_UNDEFINED;
++    op = js_port_op(ts, this_val);
++    if (op)
++        js_channel_free_op(JS_GetRuntime(ctx), op);
++    JS_DefinePropertyValueStr(ctx, this_val, "qjs:broadcast.name", JS_NewString(ctx, e->name),
++                              JS_PROP_CONFIGURABLE);
++    JS_SetOpaque(this_val, NULL);
++    js_broadcast_unregister(e);
++    return JS_UNDEFINED;
++}
++
++static JSValue js_broadcast_get_name(JSContext *ctx, JSValueConst this_val)
++{
++    JSBroadcastEntry *e = js_broadcast_get(ctx, this_val);
++    JSValue n = JS_GetPropertyStr(ctx, this_val, "qjs:broadcast.name");
++    if (e && JS_IsUndefined(n))
++        return JS_NewString(ctx, e->name);
++    return n;
++}
++
++static JSValue js_port_get_onmessage(JSContext *ctx, JSValueConst this_val);
++static JSValue js_port_set_onmessage(JSContext *ctx, JSValueConst this_val, JSValueConst f);
++static JSValue js_port_listener(JSContext *ctx, JSValueConst this_val,
++                                int argc, JSValueConst *argv, int add);
++
++static const JSCFunctionListEntry js_broadcast_proto_funcs[] = {
++    JS_CFUNC_DEF("postMessage", 1, js_broadcast_post),
++    JS_CFUNC_DEF("close", 0, js_broadcast_close),
++    JS_CFUNC_MAGIC_DEF("addEventListener", 2, js_port_listener, 1),
++    JS_CFUNC_MAGIC_DEF("removeEventListener", 2, js_port_listener, 0),
++    JS_CGETSET_DEF("onmessage", js_port_get_onmessage, js_port_set_onmessage),
++    JS_CGETSET_DEF("name", js_broadcast_get_name, NULL),
++    JS_PROP_STRING_DEF("[Symbol.toStringTag]", "BroadcastChannel", JS_PROP_CONFIGURABLE),
++};
++
++static JSValue js_broadcast_init(JSContext *ctx)
++{
++    JSThreadState *ts = js_get_thread_state(JS_GetRuntime(ctx));
++    JSValue ctor = JS_NewCFunction2(ctx, js_broadcast_ctor, "BroadcastChannel", 1,
++                                    JS_CFUNC_constructor, 0);
++    JSValue proto = JS_NewObject(ctx);
++    JS_SetPropertyFunctionList(ctx, proto, js_broadcast_proto_funcs, countof(js_broadcast_proto_funcs));
++    JS_SetConstructor(ctx, ctor, proto);
++    JS_SetClassProto(ctx, ts->broadcast_class_id, proto);
++    return ctor;
++}
++
+ static JSValue js_port_get_onmessage(JSContext *ctx, JSValueConst this_val)
+ {
+-    if (!js_port_get(ctx, this_val))
++    if (!js_msg_target(ctx, this_val))
+         return JS_EXCEPTION;
+     return JS_GetPropertyStr(ctx, this_val, "qjs:port.onmessage");
+ }
+ 
+ static JSValue js_port_set_onmessage(JSContext *ctx, JSValueConst this_val, JSValueConst f)
+ {
+-    if (!js_port_get(ctx, this_val))
++    if (!js_msg_target(ctx, this_val))
+         return JS_EXCEPTION;
+     if (JS_DefinePropertyValueStr(ctx, this_val, "qjs:port.onmessage", JS_DupValue(ctx, f),
+                                   JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) < 0)
+         return JS_EXCEPTION;
+     if (JS_IsFunction(ctx, f))
+-        return js_port_start(ctx, this_val, 0, NULL);
++        return js_msg_target_start(ctx, this_val);
+     return JS_UNDEFINED;
+ }
+ 
+@@ -6324,7 +6749,7 @@ static JSValue js_port_listener(JSContext *ctx, JSValueConst this_val,
+     JSValue list, ret = JS_UNDEFINED;
+     const char *type;
+     int64_t len;
+-    if (!js_port_get(ctx, this_val))
++    if (!js_msg_target(ctx, this_val))
+         return JS_EXCEPTION;
+     type = JS_ToCString(ctx, argc > 0 ? argv[0] : JS_UNDEFINED);
+     if (!type)
+@@ -6544,6 +6969,8 @@ static void js_add_message_channel(JSContext *ctx, JSValueConst global)
+                           JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+     JS_DefineLazyProperty(ctx, global, "MessagePort", js_message_port_init,
+                           JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
++    JS_DefineLazyProperty(ctx, global, "BroadcastChannel", js_broadcast_init,
++                          JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+ }
+ 
+ /* Settles the waiting sends and receives that can be. Returns 1 if any was. */
+@@ -6858,6 +7285,10 @@ static JSValue js_worker_postMessage(JSContext *ctx, JSValueConst this_val,
+         return JS_UNDEFINED;
+     if (js_worker_post(ctx, worker->send_pipe, argv[0], JS_WORKER_MSG_DATA))
+         return JS_EXCEPTION;
++#ifdef __wasi__
++    if (argc > 1)
++        js_port_detach_transferred(ctx, argv[1]);
++#endif
+     return JS_UNDEFINED;
+ }
+ 
+@@ -7138,6 +7569,10 @@ static JSValue js_worker_scope_post(JSContext *ctx, JSValueConst this_val,
+     if (js_worker_post(ctx, ts->send_pipe, argc > 0 ? argv[0] : JS_UNDEFINED,
+                        JS_WORKER_MSG_DATA))
+         return JS_EXCEPTION;
++#ifdef __wasi__
++    if (argc > 1)
++        js_port_detach_transferred(ctx, argv[1]);
++#endif
+     return JS_UNDEFINED;
+ }
+ 
+@@ -7620,6 +8055,8 @@ void js_std_init_handlers(JSRuntime *rt)
+     JS_SetSharedObjectClass(rt, ts->channel_class_id, js_channel_make);
+     JS_NewClassID(rt, &ts->port_class_id);
+     JS_NewClass(rt, ts->port_class_id, &js_port_class);
++    JS_NewClassID(rt, &ts->broadcast_class_id);
++    JS_NewClass(rt, ts->broadcast_class_id, &js_broadcast_class);
+     JS_SetSharedObjectClass(rt, ts->port_class_id, js_port_make);
+ #endif
+ 
+diff --git a/quickjs.c b/quickjs.c
+index cdadccd..36f7e58 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -32143,6 +32143,18 @@ static void JS_LoadModuleInternal(JSContext *ctx, const char *basename,
+     JS_FreeValue(ctx, evaluate_promise);
+ }
+ 
++/* The module loaded under this name in the context, or NULL */
++JSModuleDef *JS_FindLoadedModule(JSContext *ctx, const char *name)
++{
++    JSAtom atom = JS_NewAtom(ctx, name);
++    JSModuleDef *m;
++    if (atom == JS_ATOM_NULL)
++        return NULL;
++    m = js_find_loaded_module_by_name(ctx, atom);
++    JS_FreeAtom(ctx, atom);
++    return m;
++}
++
+ /* Return a promise or an exception in case of memory error. */
+ JSValue JS_LoadModule(JSContext *ctx, const char *basename,
+                       const char *filename, JSValueConst attributes)
+diff --git a/quickjs.h b/quickjs.h
+index f5dbf44..b708ed7 100644
+--- a/quickjs.h
++++ b/quickjs.h
+@@ -1311,6 +1311,8 @@ JS_EXTERN int JS_FinishDynamicImport(JSContext *ctx, JSValue token,
+ JS_EXTERN JSValue JS_GetImportMeta(JSContext *ctx, JSModuleDef *m);
+ JS_EXTERN JSAtom JS_GetModuleName(JSContext *ctx, JSModuleDef *m);
+ JS_EXTERN JSValue JS_GetModuleNamespace(JSContext *ctx, JSModuleDef *m);
++/* the module loaded under this name in the context, or NULL */
++JS_EXTERN JSModuleDef *JS_FindLoadedModule(JSContext *ctx, const char *name);
+ 
+ /* associate a JSValue to a C module */
+ JS_EXTERN int JS_SetModulePrivateValue(JSContext *ctx, JSModuleDef *m, JSValue val);

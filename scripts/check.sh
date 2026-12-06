@@ -132,12 +132,15 @@ fi
 # node:worker_threads extras: ports with Node's listeners, receiveMessageOnPort,
 # close events, eval, stdout capture, process.exit in a worker, resourceLimits
 # (an 8 MB worker running out of memory) and node:process.
+# More APIs: channels holding each other are freed (and a reachable pair is
+# not), BroadcastChannel across workers, a transferred port detached in the
+# sender, require for built-in modules (in eval workers and createRequire).
 # Deadlock detection: the main thread, and two tasks, waiting for channels
 # nobody can send on, and a worker in Atomics.wait nobody notifies, are
 # reported (exit 2); tasks a timer will wake, and a notified worker, are not.
 if [ -f "$QJS" ]; then
   for w in 1 4; do
-    for wl in test_worker atomics deep ts-workers ts-throws ts-enum lazy lazy-bindings lazy-message web web-terminate web-error-top web-error-handler tasks node chan deadlock web-apis node-extras; do
+    for wl in test_worker atomics deep ts-workers ts-throws ts-enum lazy lazy-bindings lazy-message web web-terminate web-error-top web-error-handler tasks node chan deadlock web-apis node-extras api-more; do
       runs=$((runs + 1))
       case $wl in
         test_worker) out=$(cd guests/quickjs/src/tests && run --workers $w --dir . ../../out/qjs.wasm test_worker.js && echo ok); want=ok ;;
@@ -180,9 +183,12 @@ if [ -f "$QJS" ]; then
         node-extras) out=$(cd guests/quickjs/js/node && run --workers $w --dir . ../../out/qjs.wasm extras.ts)
           want=$(printf '%s\n' 'receiveMessageOnPort {"message":{"n":1}} undefined' "once 7" "port1 closed" "eval worker via port 42" \
             'stdout "hello from worker 64\n" exit 3 64' "limit: InternalError out of memory" "main true symbol {} wasi true object bigint") ;;
+        api-more) out=$(cd guests/quickjs/js && (cd chan && run --workers $w --dir . ../../out/qjs.wasm cycle.ts) && (cd web && run --workers $w --dir . ../../out/qjs.wasm broadcast.ts) && (cd node && run --workers $w --dir . ../../out/qjs.wasm req.ts))
+          want=$(printf '%s\n' "reachable ok" "broadcast local saw ping | w1 saw ping | w2 saw ping news" "after close: TypeError" \
+            "transferred port works: hi back, from a worker" "same instance true true function" "fs: TypeError" "eval with require: 42") ;;
       esac
       # these: the whole output; the others: one line of it
-      case $wl in tasks|node|chan|deadlock|web-apis|node-extras) whole=1 ;; *) whole=0 ;; esac
+      case $wl in tasks|node|chan|deadlock|web-apis|node-extras|api-more) whole=1 ;; *) whole=0 ;; esac
       if { [ $whole = 1 ] && [ "$out" != "$want" ]; } ||
         { [ $whole = 0 ] && ! printf '%s\n' "$out" | grep -qxF "$want"; }; then
         fails=$((fails + 1))

@@ -10,7 +10,7 @@ TypeScript を複数のコアで並列に動かす。題材は QuickJS（quickjs
 - Worker より軽い単位のタスク（`go()`）と、タスク同士のチャネル
 - スレッド 1 本あたりの速さ
 
-コードは `guests/quickjs`（`build.sh` と 14 個のパッチ）と `src/ts.rs`。
+コードは `guests/quickjs`（`build.sh` と 16 個のパッチ）と `src/ts.rs`。
 
 ## Worker を wasm で動かす（`worker-wasi.patch`）
 
@@ -183,6 +183,13 @@ AddressSanitizer で、Worker の後片付けで解放済みのメモリを使�
 - これらのグローバルは、初めて読まれたときに作る（QuickJS に足した `JS_DefineLazyProperty`）。先に作ると Worker 1 個あたり約 8.6 KB 増えた（待っている Worker 1,000 個で RSS 175.2 MB → 183.8 MB）。読まれたときに作ると約 0.5 KB。
 - `node:worker_threads`: Node のイベントのメソッドを持つ `MessageChannel` / `MessagePort`、`receiveMessageOnPort`、`SHARE_ENV`、`resourceLimits`（`maxOldGenerationSizeMb` と `stackSizeMb` を Worker の JS のメモリとスタックの上限として効かせる）、`eval: true`、`stdout` / `stderr`（Worker の console の出力を "data" イベントで受け取る）。
 - `node:process`: `argv`、`env`、`platform`、`cwd`、`nextTick`、`hrtime`、`exit`（Worker の中では、その Worker をそのコードで終える）、`exitCode`。
+
+### さらに足したもの（`api-more.patch`）
+
+- 互いをキューに入れたチャネルも解放する。チャネルへの参照が全部キューからのものになったら、そのキューからたどれるチャネルを trylock でロックする（取れないものは使われているか、後でまた確かめる）。それぞれへの参照が全部その集まりのキューからなら、どのスレッドも届かないので、キューを解放する。ペアと 3 つの輪を 10 万〜30 万個捨てても RSS は 25 MB のまま（前は 10 万個で 69 MB）。
+- `BroadcastChannel`: 全スレッド共通の「名前 → 受け箱（容量に上限の無いチャネル）」の表を持ち、送ると同じ名前のほかの受け箱すべてに値をコピーする。
+- 転送リストに入れた MessagePort は、送った後で送り手から切り離す。送り手のほうのメソッドは何もしない。
+- 組み込みモジュールの `require`（QuickJS に `JS_FindLoadedModule` を足した）。`eval: true` の Worker の中と、新しい `node:module` の `createRequire` から使える。`import` と同じ実体を返す（組み込みのモジュールにはトップレベルの await が無いので、読み込むと最後まで実行される）。
 
 ## タスク: `go()`（`tasks.patch`）
 
