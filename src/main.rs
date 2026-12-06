@@ -262,6 +262,9 @@ fn raise_fd_limit() {
     }
 }
 
+/// Address space reserved for a store's GC heap (see `run`).
+const GC_HEAP_RESERVATION: u64 = 1 << 20;
+
 fn main() -> wasmtime::Result<()> {
     let Some(args) = parse_args()? else { return Ok(()) };
     raise_fd_limit();
@@ -284,6 +287,15 @@ fn main() -> wasmtime::Result<()> {
     let epoch = env_flag("GREENT_EPOCH", true)?;
     let mut config = Config::new();
     config.wasm_threads(true).shared_memory(true).wasm_exceptions(true).epoch_interruption(epoch);
+    // Each thread's store of a module with exception tags gets a GC heap at
+    // instantiation. Wasmtime's default reserves 4 GiB of address space for it,
+    // and unmapping that at every thread's exit serializes spawns across
+    // workers (TLB shootdowns). Exceptions need little: 1 MiB that may move.
+    config
+        .gc_heap_reservation(GC_HEAP_RESERVATION)
+        .gc_heap_guard_size(0)
+        .gc_heap_reservation_for_growth(GC_HEAP_RESERVATION)
+        .gc_heap_may_move(true);
     // Stage 1 of docs/09: generated code reads the store context, and the
     // mutable globals kept in it, through the pinned register (x21 / r15).
     // Sharing the instance needs the store context in the pinned register.
