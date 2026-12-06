@@ -99,9 +99,13 @@ wasi-libc's malloc has one lock for all threads. Starting 1,000 workers took 92 
 | | before | after |
 | --- | --- | --- |
 | start 1,000 workers, 18 greent workers | 87 ms | 37-41 ms |
-| 1,000 idle workers, RSS | 175.6 MB | 185.1-185.9 MB (about +10 KB per worker) |
+| 1,000 idle workers, peak RSS | 175.6 MB | 185.1-185.9 MB |
+| an idle Web Worker that imports nothing (RSS of 2,000 minus 1,000, while they wait) | 107.6 KB | 116.9 KB |
 | start and end 200 workers 50 times, RSS | 111.6 MB | 90.9 MB |
 | an allocation-heavy task, alone / 6 at once | 221 / 295 ms | 221 / 245 ms |
+
+Of the 117 KB, the JS runtime's own allocations are about 56 KB (`JS_ComputeMemoryUsage`: atoms 20 KB, shapes 11 KB, properties 6 KB, objects 5 KB); the rest is outside it (the thread's libc data and stack pages, the message pipes, the allocator). Registering `qjs:std` / `qjs:os` / `qjs:bjson` only when imported was tried and saved nothing measurable while workers wait, so it was left out.
+
 
 ### Atoms are not shared
 

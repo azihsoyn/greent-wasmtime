@@ -307,4 +307,4 @@ On an Apple M5 Pro (with a busy machine, so rough), `spawn.js`:
 | start 1,000 workers | about 40 ms | 847 ms |
 | start 5,000 workers | 0.34 s | 113 s |
 | round trip of a message | 0.7 µs (a number; 0.9 µs before `fast-paths.patch`) | 8-28 µs |
-| memory per idle worker (RSS) | about 128 KB (114 KB before the allocator per worker) | about 250 KB |
+| memory per idle worker (RSS) | about 127 KB (118 KB before the allocator per worker) | about 250 KB |
