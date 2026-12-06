@@ -39,4 +39,8 @@ patch -d "$dst" -p1 --quiet < "$PATCHES/wasmtime-fixed-memory.patch"
 # Experimental threaded dispatch for interpreter loops: GREENT_CRANELIFT_THREADED=1 (CLIF pass),
 # =post or =post-shared (copy at emission, after regalloc; aarch64 only).
 patch -d "$dst" -p1 --quiet < "$PATCHES/wasmtime-threaded-dispatch.patch"
+# Cranelift codegen tuning for interpreter loops (on by default, each off with
+# GREENT_CRANELIFT_<NAME>=0): EDGE_SINK, SMALL_BR_TABLE, CMP_CONST and CMN
+# (aarch64), MASK_CMP; and GREENT_CRANELIFT_LICM_MAX_BLOCKS=N (off by default).
+patch -d "$dst" -p1 --quiet < "$PATCHES/wasmtime-cranelift-codegen.patch"
 echo "vendored wasmtime $WASMTIME_REV into $dst"

@@ -315,3 +315,26 @@ Apple M5 Pro, one worker, Cranelift:
 
 - The gain is only the one `b` per bytecode. Unlike LLVM (-3-5%), the copied dispatch keeps Cranelift's extra work: a constant stored to the stack and addresses computed whether the handler needs them or not.
 - Left off by default: about 1% for a 1,000-line patch to Cranelift's emission, on aarch64 only. `scripts/wasmtime-wast.sh` was not run with it on.
+
+## Cranelift code generation fixes (2026-12-06)
+
+`patches/wasmtime-cranelift-codegen.patch`. Each change has an environment variable to turn it off (`=0`) for comparison.
+
+- `GREENT_CRANELIFT_EDGE_SINK`: QuickJS's dispatch materialized JS_UNDEFINED (`0x3_0000_0000`) and stored it to a stack slot on every dispatch, because one of its ~250 targets takes it as a block argument and lowering defines every block-call argument in the predecessor. Constant and single-use integer ALU arguments of a critical edge are now lowered in the edge block.
+- `GREENT_CRANELIFT_SMALL_BR_TABLE`: a `br_table` whose targets form at most 3 runs before the default becomes compares and branches instead of a jump table (indirect branches in qjs: 852 to 457; LLVM: 393). All ISAs.
+- `GREENT_CRANELIFT_CMP_CONST` (aarch64): compare against the neighbouring constant when it is cheaper to materialize (`x >= 0xfffffff700000000` becomes `x > 0xfffffff6ffffffff`, one `movn`).
+- `GREENT_CRANELIFT_MASK_CMP`: `(x & -(1<<s)) cmp k` becomes `(x >> s) cmp (k >> s)` when `k >> s < 4096`.
+- `GREENT_CRANELIFT_CMN` (aarch64): compares against `-n` use `cmn #n`.
+- `GREENT_CRANELIFT_LICM_MAX_BLOCKS=N` (off by default): hoist nothing out of loops with more than N blocks.
+
+Apple M5 Pro, one worker, instructions retired (cycles were noisy; min of 5):
+
+| | raytrace ×40 | typescript ×4 | zstd -12 -T1 |
+| --- | --- | --- | --- |
+| before | 28.23 G | 100.23 G | 12.41 G |
+| defaults | -4.9% (cycles -0.9%) | -7.4% (cycles -1.3%) | -0.8% |
+| + LICM_MAX_BLOCKS=1000 + THREADED=post-shared | -6.1% (cycles -3.5%) | -9.2% (cycles -4.3%) | -0.9% |
+| LLVM | -12.8% (cycles -11.0%) | -16.7% (cycles -12.7%) | -21.2% |
+
+- Turning LICM off altogether made zstd +26% instructions, hence the limit on loop size only.
+- What remains against LLVM is mostly register allocation (about 2.5 times as many stack reloads), block layout (about 12k more unconditional branches) and missing aarch64 fusions (`subs`, `tbz`).
