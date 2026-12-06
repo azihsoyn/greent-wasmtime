@@ -88,6 +88,25 @@ Date、RegExp、Map/Set、TypedArray（ArrayBuffer、DataView、Atomics を含�
 - QuickJS 付属のテストの出力も一致した。
 - Octane の typescript の命令数は変わらなかった（108.1〜108.2G）。
 
+### Worker ごとの割り当て器（`rt-malloc.c`）
+
+wasi-libc の malloc は、全スレッドでロックが 1 本しかない。Worker 1,000 個を作る時間は、greent のワーカー 1 本で 92 ms、4 本で 44 ms、18 本で 88 ms だった。4 本を超えると、スレッドはほとんどそのロックを待っていた。
+
+- Worker の JS ランタイムごとに dlmalloc の mspace（wasi-libc の dlmalloc を `MSPACES` 付きでビルドしたもの）を持たせ、そこからロックなしで確保する。ランタイムは自分のスレッドでしか確保・解放しないからだ。メッセージ、SharedArrayBuffer、チャネルはほかのスレッドが解放するので、今までどおり malloc を使う。
+- mspace は malloc から 8 KB ずつの塊でメモリをもらう（ロックは塊ごとに 1 回）。塊はページの境界にそろえない（そろえると、その余白が malloc の中で無駄になった）。dlmalloc が空いた塊を探して塊を一つずつ見て回る処理は止めた（小さい塊が多いと、忙しい Worker 1 本で 7% 遅くなった）。
+- Worker が終わったら mspace を取っておき、次の Worker に渡す。塊を malloc に返すと散らばって、Worker を作っては終えるたびにメモリが増えた。
+
+| | 前 | 後 |
+| --- | --- | --- |
+| Worker 1,000 個を作る（greent のワーカー 18 本） | 87 ms | 37〜41 ms |
+| 待っている Worker 1,000 個の RSS の最大 | 175.6 MB | 185.1〜185.9 MB |
+| 何も import しない Web Worker 1 個（待っている間の 2,000 個と 1,000 個の RSS の差） | 107.6 KB | 116.9 KB |
+| Worker 200 個を作って終えるのを 50 回の RSS | 111.6 MB | 90.9 MB |
+| 割り当ての多いタスク、1 本 / 6 本同時 | 221 / 295 ms | 221 / 245 ms |
+
+117 KB のうち、JS のランタイム自身が確保しているのは約 56 KB だ（`JS_ComputeMemoryUsage`: atom 20 KB、shape 11 KB、プロパティ 6 KB、オブジェクト 5 KB）。残りはその外にある（スレッドの libc のデータとスタックのページ、メッセージのパイプ、割り当て器）。`qjs:std` / `qjs:os` / `qjs:bjson` を import されたときだけ登録する変更も試したが、待っている間のメモリは測れるほど減らなかったので入れていない。
+
+
 ### atom は共有しなかった
 
 atom（組み込みの名前の表、約 31 KB）は全 Worker で同じ中身だが、共有しなかった。理由は次のとおり。
@@ -344,7 +363,20 @@ arm64 のランナーでのネイティブとの差（どちらも `ENABLE_DUMPS
 
 残りの差は `JS_CallInternal` の中にあり、原因は docs/13 と同じだ。命令を取り出すたびに `pc` をメモリに書いて読み直すことと、アドレスに wasm のメモリの先頭を足すこと。どちらも、1 か所直せば済む箇所は見つからなかった。
 
+Apple M5 Pro（greent のワーカー 1 本、LLVM。ネイティブは同じソースからビルド、3 回ずつ）:
+
+| | ネイティブ（goto） | ネイティブ（switch） | greent LLVM |
+| --- | --- | --- | --- |
+| Octane typescript ×4 | 3.64〜3.93 s | 3.78〜4.07 s | 4.08〜4.20 s（switch より +8%） |
+| raytrace ×40 | 0.74〜0.76 s | 0.77〜0.78 s | 1.02〜1.04 s（+34%） |
+
+差を縮めようと試したが、効かなかったもの:
+
+- NaN boxing をやめる（`-DJS_NAN_BOXING=0`）と、浮動小数点の多い raytrace でも 1.02〜1.03 s が 1.27〜1.29 s になった。typescript も遅くなっていた（docs/13）。
+- QuickJS を `-O2` でなく `-O3` でビルドする: raytrace は同じ、typescript は 1% 遅い。
+- Math の関数はネイティブより 14〜30% 遅い（呼び出し込みで sin が 29 ns 対 26 ns、pow が 51 ns 対 39 ns）。wasm には、ネイティブの libm が使う積和演算（FMA）が無い。greent のホスト関数で計算させると、呼び出しのほうが高くつく。
+
+
 ## 残り
 
 - Worker 1 個あたり約 118 KB の大半は、JS のランタイム 1 つ分だ。内訳は、ランタイムと atom で 20 KB、基本の組み込みで 20 KB、Promise、qjs:std/os、スタックなど。Worker ごとにランタイムを持つ限り、Worker は goroutine には届かない。軽い単位はタスクが受け持つ。
-- wasi-libc の malloc はロックが 1 本で、Worker を一度にたくさん作ると、そこで待つ。

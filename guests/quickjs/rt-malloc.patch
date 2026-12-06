@@ -1,0 +1,50 @@
+diff --git a/quickjs-libc.c b/quickjs-libc.c
+index e7a52f7..8ee6b1c 100644
+--- a/quickjs-libc.c
++++ b/quickjs-libc.c
+@@ -4930,6 +4930,16 @@ typedef struct {
+ } JSSABHeader;
+ 
+ static JSRuntime *(*js_worker_new_runtime_func)(void);
++
++#ifdef QJS_RT_MALLOC
++void *qjs_rt_mspace_new(void);
++void qjs_rt_mspace_destroy(void *ms);
++void *qjs_rt_calloc(void *ms, size_t count, size_t size);
++void *qjs_rt_malloc(void *ms, size_t size);
++void qjs_rt_free(void *ms, void *ptr);
++void *qjs_rt_realloc(void *ms, void *ptr, size_t size);
++size_t qjs_rt_usable_size(const void *ptr);
++#endif
+ static JSContext *(*js_worker_new_context_func)(JSRuntime *rt);
+ 
+ static int atomic_add_int(int *ptr, int v)
+@@ -5096,6 +5106,17 @@ static void worker_func(void *opaque)
+     new_runtime_func = js_worker_new_runtime_func;
+     if (!new_runtime_func)
+         new_runtime_func = JS_NewRuntime;
++#ifdef QJS_RT_MALLOC
++    /* the runtime allocates from its own mspace, with no lock (rt-malloc.c) */
++    void *ms = NULL;
++    if (!js_worker_new_runtime_func) {
++        static const JSMallocFunctions mf = {
++            qjs_rt_calloc, qjs_rt_malloc, qjs_rt_free, qjs_rt_realloc, qjs_rt_usable_size,
++        };
++        ms = qjs_rt_mspace_new();
++        rt = ms ? JS_NewRuntime2(&mf, ms) : NULL;
++    } else
++#endif
+     rt = new_runtime_func();
+     if (rt == NULL) {
+         fprintf(stderr, "JS_NewRuntime failure");
+@@ -5162,6 +5183,10 @@ static void worker_func(void *opaque)
+     js_std_free_handlers(rt);
+     JS_FreeContext(ctx);
+     JS_FreeRuntime(rt);
++#ifdef QJS_RT_MALLOC
++    if (ms)
++        qjs_rt_mspace_destroy(ms);
++#endif
+ }
+ 
+ static JSValue js_worker_ctor_internal(JSContext *ctx, JSValueConst new_target,

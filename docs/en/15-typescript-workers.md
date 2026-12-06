@@ -88,6 +88,25 @@ Checked:
 - QuickJS's own tests give the same output.
 - Octane's typescript runs the same number of instructions (108.1-108.2 G).
 
+### An allocator per worker (`rt-malloc.c`)
+
+wasi-libc's malloc has one lock for all threads. Starting 1,000 workers took 92 ms with one greent worker, 44 ms with four, and 88 ms with eighteen: past four, the threads mostly waited on that lock.
+
+- Each worker's JS runtime now allocates from its own dlmalloc mspace (wasi-libc's dlmalloc, built with `MSPACES`), with no lock: a runtime allocates and frees only on its own thread. Messages, SharedArrayBuffers and channels still use malloc, since other threads free them.
+- An mspace takes memory from malloc in 8 KB segments (one lock per segment). Segments need no page alignment (aligning them wasted the padding in malloc). dlmalloc does not walk its segments to release free ones (with many small segments, that walk made one busy worker 7% slower).
+- When a worker ends, its mspace is kept and given to the next worker. Giving the segments back to malloc scattered them, and starting and ending workers grew memory.
+
+| | before | after |
+| --- | --- | --- |
+| start 1,000 workers, 18 greent workers | 87 ms | 37-41 ms |
+| 1,000 idle workers, peak RSS | 175.6 MB | 185.1-185.9 MB |
+| an idle Web Worker that imports nothing (RSS of 2,000 minus 1,000, while they wait) | 107.6 KB | 116.9 KB |
+| start and end 200 workers 50 times, RSS | 111.6 MB | 90.9 MB |
+| an allocation-heavy task, alone / 6 at once | 221 / 295 ms | 221 / 245 ms |
+
+Of the 117 KB, the JS runtime's own allocations are about 56 KB (`JS_ComputeMemoryUsage`: atoms 20 KB, shapes 11 KB, properties 6 KB, objects 5 KB); the rest is outside it (the thread's libc data and stack pages, the message pipes, the allocator). Registering `qjs:std` / `qjs:os` / `qjs:bjson` only when imported was tried and saved nothing measurable while workers wait, so it was left out.
+
+
 ### Atoms are not shared
 
 The atoms (the table of built-in names, about 31 KB) are the same in every Worker, but they are not shared:
@@ -344,7 +363,20 @@ Gap to native on an arm64 runner, both without dumps:
 
 The rest is in `JS_CallInternal`, from the same causes as in docs/13: `pc` is stored and reloaded at every dispatch, and the linear memory base is added to addresses. No single fix was found for those.
 
+On an Apple M5 Pro (one greent worker, LLVM; native built from the same source, three runs):
+
+| | native (goto) | native (switch) | greent LLVM |
+| --- | --- | --- | --- |
+| Octane typescript ×4 | 3.64-3.93 s | 3.78-4.07 s | 4.08-4.20 s (+8% over switch) |
+| raytrace ×40 | 0.74-0.76 s | 0.77-0.78 s | 1.02-1.04 s (+34%) |
+
+Tried for the gap, with no gain:
+
+- Without NaN boxing (`-DJS_NAN_BOXING=0`), raytrace (float heavy) takes 1.27-1.29 s instead of 1.02-1.03 s, as typescript was slower too (docs/13).
+- QuickJS built with `-O3` instead of `-O2`: raytrace the same, typescript 1% slower.
+- Math functions take 14-30% longer than natively (sin 29 ns against 26 ns, pow 51 against 39, with the call). wasm has no fused multiply-add, which native libm uses. Computing them in greent through a host import would cost more in the call than it saves.
+
+
 ## What is left
 
 - Most of the 118 KB per Worker is one JS runtime: 20 KB for the runtime and atoms, 20 KB for the basic intrinsics, then Promise, qjs:std/os, stacks and more. As long as every Worker has its own runtime, a Worker cannot get near a goroutine. Tasks are the light unit instead.
-- wasi-libc's malloc has one lock, and starting many Workers at once waits on it.
