@@ -1,10 +1,20 @@
 #!/bin/sh
 # Runs Wasmtime's own wast suite (spec, misc and component-model tests) on the
 # patched Wasmtime with the store context in the pinned register (docs/09).
-# usage: scripts/wasmtime-wast.sh   (after scripts/vendor-wasmtime.sh)
+# usage: scripts/wasmtime-wast.sh   (after git submodule update --init vendor/wasmtime-src)
 set -eu
 cd "$(dirname "$0")/../vendor/wasmtime-src"
-git submodule update --init --depth 1 tests/spec_testsuite tests/component-model
+# The test suites at the commits Wasmtime pins (the vendored tree leaves out
+# its submodules).
+suite() {
+  [ -e "$1/.git" ] && return 0
+  mkdir -p "$1"
+  git -C "$1" init --quiet
+  git -C "$1" fetch --quiet --depth 1 "$2" "$3"
+  git -C "$1" -c advice.detachedHead=false checkout --quiet FETCH_HEAD
+}
+suite tests/spec_testsuite https://github.com/WebAssembly/testsuite 92a3d806c7d70f5b63f125e6155b8d76304509f1
+suite tests/component-model https://github.com/WebAssembly/component-model d230073ce81c6634f175b4d0c5ad900b5253f1f4
 cargo test --release --test wast --no-run
 
 # fuel/costs.wast expects lazy table initialisation, which pinned_store_context

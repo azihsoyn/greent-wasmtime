@@ -80,7 +80,7 @@ jobs:
           echo "WASI_SDK=$PWD/${WASI_SDK_TARBALL%.tar.gz}" >> "$GITHUB_ENV"
 
       - name: Vendor patched wasmtime
-        run: scripts/vendor-wasmtime.sh
+        run: git submodule update --init --depth 1 vendor/wasmtime-src
 
       - name: Build greent
         run: cargo build --release --locked

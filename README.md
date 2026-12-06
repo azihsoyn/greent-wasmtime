@@ -83,7 +83,7 @@ Mandelbrot runs at native speed with preemption enabled (on Wasmtime 51 this nee
 
 ## Patches to Wasmtime
 
-`scripts/vendor-wasmtime.sh` fetches Wasmtime at the commit pinned in the script into `vendor/wasmtime-src` and applies `patches/`. `Cargo.toml` depends on that checkout.
+`vendor/wasmtime-src` is a submodule: [greent-wasmtime-vendor](https://github.com/azihsoyn/greent-wasmtime-vendor) holds Wasmtime at a pinned commit of `main` with one commit per patch below, and `Cargo.toml` depends on that checkout, so a project can depend on greent through git. `patches/` stays the source: `scripts/vendor-wasmtime.sh` rebuilds the history from it (`VENDOR_COMMIT=1` gives the same commits every time), and CI checks the submodule against it (`scripts/check-vendor.sh`). After changing a patch, push the rebuilt history to greent-wasmtime-vendor and move the submodule.
 
 | patch | what it does |
 | --- | --- |
@@ -122,7 +122,7 @@ Guests are ordinary `wasm32-wasip1` or `wasm32-wasip1-threads` programs. greent 
 Requires Rust 1.98+ (the MSRV of Wasmtime `main`) with the `wasm32-wasip1-threads` and `wasm32-wasip1` targets.
 
 ```sh
-scripts/vendor-wasmtime.sh            # fetch wasmtime at the pinned commit and patch it into vendor/
+git submodule update --init --depth 1 vendor/wasmtime-src   # patched wasmtime
 cargo build --release
 (cd guests/threads-basic && cargo build --release --target wasm32-wasip1-threads)
 ./target/release/greent --workers 4 guests/threads-basic/target/wasm32-wasip1-threads/release/threads_basic.wasm

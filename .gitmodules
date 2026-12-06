@@ -1,0 +1,4 @@
+[submodule "vendor/wasmtime-src"]
+	path = vendor/wasmtime-src
+	url = https://github.com/azihsoyn/greent-wasmtime-vendor.git
+	shallow = true
