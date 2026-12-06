@@ -13,6 +13,8 @@
 # small blocks from malloc and only then use arenas: an idle worker holds no
 # half-empty arenas (about 117 KB -> 93 KB per worker), a busy one still gets
 # them.
+# channel-handoff.patch completes a send at once when a recv() waits (as Go
+# hands the value over) and gives every such send one shared fulfilled Promise.
 # small-arenas.patch lets QuickJS's small-block arenas start at
 # JS_ARENA_FIRST_SIZE bytes per size class (512 here, instead of 4 KiB) and
 # double up to 4 KiB, so a fresh Worker does not hold a mostly empty 4 KiB
@@ -59,7 +61,7 @@ TAG=v0.18.0
 COMMIT=d7215b0ad3fc2c562e8317fd9bca058fd4863804
 if [ ! -d src ]; then
   git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$TAG" https://github.com/quickjs-ng/quickjs.git src
-  git -C src apply ../worker-wasi.patch ../typescript.patch ../small-arenas.patch ../lazy-intrinsics.patch ../web-worker.patch ../tasks.patch ../node-worker-threads.patch ../channel.patch ../promises.patch ../select.patch ../deadlock.patch ../fast-paths.patch ../channels-2.patch ../web-apis.patch ../rt-malloc.patch ../api-more.patch ../arena-lazy.patch
+  git -C src apply ../worker-wasi.patch ../typescript.patch ../small-arenas.patch ../lazy-intrinsics.patch ../web-worker.patch ../tasks.patch ../node-worker-threads.patch ../channel.patch ../promises.patch ../select.patch ../deadlock.patch ../fast-paths.patch ../channels-2.patch ../web-apis.patch ../rt-malloc.patch ../api-more.patch ../arena-lazy.patch ../channel-handoff.patch
 fi
 [ "$(git -C src rev-parse HEAD)" = "$COMMIT" ] || { echo "src is not quickjs-ng $TAG ($COMMIT)" >&2; exit 1; }
 # wasi-libc's dlmalloc, for an mspace per worker runtime (rt-malloc.c)

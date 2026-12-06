@@ -1,0 +1,66 @@
+diff --git a/quickjs-libc.c b/quickjs-libc.c
+index 7a94a6c..fef4096 100644
+--- a/quickjs-libc.c
++++ b/quickjs-libc.c
+@@ -271,6 +271,7 @@ typedef struct JSThreadState {
+     JSClassID channel_class_id;
+     JSClassID port_class_id;
+     JSClassID broadcast_class_id;
++    JSValue sent_promise; /* a fulfilled Promise of undefined, for sends that are done at once */
+ #endif
+     JSValue worker_ctor; /* JS_UNDEFINED until the Worker class exists */
+     JSValue parent_worker; /* Worker.parent in a worker, else JS_UNDEFINED */
+@@ -5903,6 +5904,21 @@ static JSValue js_channel_settled(JSContext *ctx, JSValue v)
+     return p;
+ }
+ 
++/* A send done at once: every such send gives the same fulfilled Promise of
++   undefined (it cannot change), so none has to be made */
++static JSValue js_channel_sent(JSContext *ctx)
++{
++    JSThreadState *ts = js_get_thread_state(JS_GetRuntime(ctx));
++    if (JS_IsUndefined(ts->sent_promise)) {
++        ts->sent_promise = js_channel_settled(ctx, JS_UNDEFINED);
++        if (JS_IsException(ts->sent_promise)) {
++            ts->sent_promise = JS_UNDEFINED;
++            return JS_EXCEPTION;
++        }
++    }
++    return JS_DupValue(ctx, ts->sent_promise);
++}
++
+ /* Waits: returns the Promise. Called with the mutex held. */
+ static JSValue js_channel_wait(JSContext *ctx, JSChannel *ch, uint64_t seq)
+ {
+@@ -6008,9 +6024,12 @@ static JSValue js_channel_send(JSContext *ctx, JSValueConst this_val,
+     seq = ++ch->sent;
+     js_channel_enqueue(ch, msg);
+     js_channel_wake(ch, JS_CHAN_WAKE_RECV); /* a receive may be done */
+-    if (ch->taken + ch->cap >= seq) {
++    /* Done if it fits in the buffer, or a recv() already waits for it (Go
++       hands the value over and the sender goes on; waiting for the taking
++       would cost the sender's thread a second wakeup) */
++    if (ch->taken + ch->cap + ch->receivers >= seq) {
+         js_mutex_unlock(&ch->mutex);
+-        return js_channel_settled(ctx, JS_UNDEFINED);
++        return js_channel_sent(ctx);
+     }
+     p = js_channel_wait(ctx, ch, seq);
+     js_mutex_unlock(&ch->mutex);
+@@ -8036,6 +8055,7 @@ void js_std_init_handlers(JSRuntime *rt)
+         exit(1);
+     }
+     init_list_head(&ts->chan_ops);
++    ts->sent_promise = JS_UNDEFINED;
+     js_this_thread_wakeup = ts->wakeup;
+     {
+         static const JSAtomicsWaitHooks hooks = {
+@@ -8141,6 +8161,8 @@ void js_std_free_handlers(JSRuntime *rt)
+ #ifdef __wasi__
+     while (!list_empty(&ts->chan_ops))
+         js_channel_free_op(rt, list_entry(ts->chan_ops.next, JSChannelOp, link));
++    JS_FreeValueRT(rt, ts->sent_promise);
++    ts->sent_promise = JS_UNDEFINED;
+     /* the program is ending: workers left waiting are not a deadlock */
+     if (!ts->recv_pipe)
+         __atomic_store_n(&js_deadlock_check_off, 1, __ATOMIC_SEQ_CST);

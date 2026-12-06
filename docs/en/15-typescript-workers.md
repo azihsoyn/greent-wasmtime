@@ -10,7 +10,7 @@ Run TypeScript on several cores at once. The guest is QuickJS (quickjs-ng v0.18.
 - tasks (`go()`), a unit lighter than a Worker, and channels between them
 - the speed of one thread
 
-The code is in `guests/quickjs` (`build.sh` and seventeen patches) and `src/ts.rs`.
+The code is in `guests/quickjs` (`build.sh` and eighteen patches) and `src/ts.rs`.
 
 ## Workers in wasm (`worker-wasi.patch`)
 
@@ -346,6 +346,20 @@ test262 (82,220 tests, run natively) gives the same 40 errors before and after.
 - A channel sent on itself kept itself alive. The channel counts the references to itself held by values in its own queue; when those are all that is left, no thread can reach it, and the queue is freed (500,000 such channels: 104 MB → 24 MB RSS).
 - `length` (values waiting in the buffer, at most the capacity, as Go's `len`) and `capacity`.
 - An `Atomics.wait()` with no time limit counts as waiting in deadlock detection: QuickJS calls hooks (`JS_SetAtomicsWaitHooks`) when it starts waiting, when `Atomics.notify()` wakes it (in the notifying thread), and when it runs again.
+
+### A send that a waiting receive takes (`channel-handoff.patch`)
+
+- An unbuffered `send()` waited until its value was taken, even when a `recv()` was already waiting for it, so the sender's thread was woken a second time just to learn that. Now a send is done at once when it fits in the buffer or a `recv()` waits (`taken + capacity + waiting receives >= its number`), as Go hands the value over and the sender goes on.
+- Every send that is done at once returns the same fulfilled Promise of `undefined` (it cannot change), instead of a new one.
+
+| (Apple M5 Pro, 4 workers) | before | after |
+| --- | --- | --- |
+| round trip between threads | 1.13-1.15 µs | 1.08-1.11 µs |
+| `send` + `recv` on one thread | 0.32-0.33 µs | 0.28-0.29 µs |
+| one sender to 8 tasks (capacity 4) | 1.08-1.10 µs | 0.96-0.99 µs |
+| 8 tasks to one receiver | 1.01-1.12 µs | 1.06-1.08 µs |
+
+The round trip moved little: with each side woken once, what is left is the cost of the four operations themselves (a Promise, an `await` and a `{ value, done }` each), about 0.14 µs per operation as the one-thread number shows.
 
 ### Values that need no copying (`fast-paths.patch`)
 

@@ -171,7 +171,7 @@ if [ -f "$QJS" ]; then
             "select send after close: TypeError" 'select closed {"index":0,"done":true}' "no cases: RangeError" "not a channel: TypeError" \
             "select-select same thread 0 a" "select send, then recv in a task z 0" "trySend to a waiting select true t" \
             'tryRecv from a waiting select {"value":"u","done":false} 0' "select-select between tasks 600 389700" \
-            "len/cap 2 3 0" "strings abc 日本語 😀 0" "web worker 5050 true") ;;
+            "len/cap 2 3 0" "strings abc 日本語 😀 0" "handoff true 1" "web worker 5050 true") ;;
         deadlock) DL="qjs: deadlock: every thread is waiting (for a channel, a message or Atomics.wait), and none of them can wake another"
           out=$(cd guests/quickjs/js/chan && for f in deadlock-main.ts deadlock-tasks.ts deadlock-not.ts deadlock-atomics.ts deadlock-atomics-not.ts; do run --workers $w --dir . ../../out/qjs.wasm $f; echo "exit $?"; done)
           want=$(printf '%s\n' "waiting" "$DL" "exit 2" \
