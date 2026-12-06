@@ -1,5 +1,5 @@
 diff --git a/quickjs.c b/quickjs.c
-index 36f7e58..78d79c9 100644
+index 36f7e58..251f9cb 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -275,6 +275,14 @@ typedef struct JSMallocState {
@@ -51,7 +51,22 @@ index 36f7e58..78d79c9 100644
          int block_size_idx;
          unsigned int block_idx, block_size;
          JSMallocBlockHeader *b;
-@@ -1989,7 +2008,8 @@ static void *js_arena_calloc(JSRuntime *rt, size_t count, size_t size)
+@@ -1908,7 +1927,13 @@ static void js_arena_free(JSRuntime *rt, void *ptr)
+             list_add(&ar->free_link,
+                      &rt->arena_state.free_arena_list[block_size_idx]);
+         ar->n_used_blocks--;
+-        if (unlikely(ar->n_used_blocks == 0)) {
++        /* An empty arena is freed unless it is its size class's only one:
++           a class whose blocks are all short-lived (as with JS_ARENA_LAZY,
++           where the long-lived ones of start-up are not in arenas) would
++           otherwise free and recreate it again and again. */
++        if (unlikely(ar->n_used_blocks == 0) &&
++            !(ar->link.prev == &rt->arena_state.arena_list[block_size_idx] &&
++              ar->link.next == &rt->arena_state.arena_list[block_size_idx])) {
+             list_del(&ar->link);
+             list_del(&ar->free_link);
+             rt->mf.js_free(rt->malloc_state.opaque, ar);
+@@ -1989,7 +2014,8 @@ static void *js_arena_calloc(JSRuntime *rt, size_t count, size_t size)
      size_t n = count * size; /* overflow already checked by js_calloc_rt */
      size_t total_size = ((n + JS_ARENA_ALIGN - 1) & ~(size_t)(JS_ARENA_ALIGN - 1)) +
          sizeof(JSMallocBlockHeader);

@@ -113,6 +113,7 @@ Of an idle worker's 117 KB, its mspace was 98 KB, but the JS runtime counted 61 
 
 - With no arenas, an idle worker takes 92.6 KB, but an allocation-heavy task is 25-35% slower (220 ms → 275-294 ms).
 - `JS_ARENA_LAZY=16384`: a runtime takes its first 16,384 small blocks from malloc (its mspace, for a worker) and uses arenas after that. Freeing tells the two apart by the block header, as it already did for large blocks.
+- An empty arena is now kept when it is its size class's only one. Otherwise the arenas, holding only short-lived blocks once start-up's long-lived ones are elsewhere, were freed and recreated again and again: channel `send` + `recv` went from 0.32 µs to 0.48 µs and `arena_new` took 25% of the cycles, until this was fixed.
 
 | | before | after |
 | --- | --- | --- |
