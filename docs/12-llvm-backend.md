@@ -275,3 +275,22 @@ Apple M5 Pro、ワーカー 1 本、3 回ずつ:
 | Octane typescript ×4 | 4.07〜4.14 s、86.93 G | 4.04〜4.10 s、86.64 G |
 
 LLVM は、どこでも使う定数をやはりレジスタに置くので、`pc` はスタックのままだった。縮んだのは、関数の入口で先頭を読む分と、命令の並びが少し良くなった分だ。先頭のためのレジスタを無くそうと、アドレスを `base | addr`（1 ビットだけの数で、aarch64 では `orr` の即値になる）で作ると、コードが 13% 長くなった。整数から作ったポインタは、どこを指すかが LLVM の別名解析から見えなくなるからだ。既定では無効にしてある。
+
+## 大きい br_table を間接分岐にする（2026-12-06）
+
+CI で QuickJS の raytrace のプロファイルを取ると、LLVM ではバイトコードの振り分けが `JS_CallInternal` のサイクルの約 27% を占めていた（ネイティブは約 10%）。`pc` がスタックの領域にあり（振り分けごとに読んで 1 足して書き戻す）、ジャンプ表のアドレスを毎回作り直し、範囲外のチェックで分岐していた。LLVM の tail duplication の上限を上げても、switch には効かなかった。LLVM は、ジャンプ表の分岐で終わるブロックを複製しない。
+
+- 分岐先が 32 以上ある `br_table` は、clang が computed goto に作るのと同じ形にする。各分岐先の関数の先頭からのオフセットの表（`.text` の中の差なので、再配置の要らない定数）、範囲チェックの代わりの `umin`、`indirectbr`。関数は hidden にして、自分のアドレスを GOT でなく pc 相対で取る。
+- `-tail-dup-pred-size=1000 -tail-dup-succ-size=1000`（LLVM の既定は 16）で、LLVM がその振り分けを各処理に複製する。`JS_CallInternal` の間接分岐は 1 か所から 288 か所になった。
+- 振り分けの中で `pc` がレジスタに残るようになった。
+- `GREENT_LLVM_INDIRECTBR=false` で switch のままにできる。`GREENT_LLVM_ARGS` は LLVM の設定を置き換える（実験用）。
+
+Apple M5 Pro、ワーカー 1 本:
+
+| | switch（前） | 間接分岐を複製 | ネイティブ switch / goto |
+| --- | --- | --- | --- |
+| Octane typescript ×4 | 4.08〜4.12 s、87.0 G 命令 | 3.91 s、83.4 G | 3.78 / 3.64 s |
+| raytrace ×40 | 1.05〜1.06 s、25.0 G | 1.00〜1.03 s、24.5 G | 0.77 / 0.75 s |
+
+- QuickJS のコンパイルは、1 回目が 1.6 s から 4.8 s になる（2 回目からはキャッシュ）。コードは 2% 大きくなる。zstd のコードは変わらない。
+- 試して効かなかったもの: `-regalloc=pbqp` / `basic`（5〜7% 遅い）、`-enable-misched=false`、`-split-spill-mode=speed`、間接分岐と `-tail-dup-indirect-size=40` の組み合わせ（既定より効き目が小さい）。

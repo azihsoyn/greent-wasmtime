@@ -275,3 +275,22 @@ Apple M5 Pro, one worker, three runs:
 | Octane typescript ×4 | 4.07-4.14 s, 86.93 G | 4.04-4.10 s, 86.64 G |
 
 LLVM still keeps the constant in a register (it is used everywhere), so `pc` stays in its stack slot; the gain is the base load at function entry and a little scheduling. Building addresses as `base | addr` (one bit set, an `orr` immediate on aarch64) so that no register holds the base made code 13% longer: a pointer made from an integer hides where it points from LLVM's alias analysis. It stays off by default.
+
+## Large br_tables as an indirect branch (2026-12-06)
+
+A CI profile of QuickJS's raytrace put the bytecode dispatch at about 27% of `JS_CallInternal`'s cycles under LLVM, against about 10% natively: `pc` lived in a stack slot (loaded, incremented and stored back at every dispatch), the jump table's address was rebuilt, and an out-of-range check branched. Raising LLVM's tail-duplication limits did nothing for a switch: LLVM does not copy a block that ends in a jump-table branch.
+
+- A `br_table` with 32 or more targets now becomes, as clang makes a computed goto: a table of each target's offset from the function's start (a difference within `.text`, so a constant with no relocation), a `umin` instead of the range check, and an `indirectbr`. The function has hidden visibility, so its own address is taken pc-relative rather than through the GOT.
+- `-tail-dup-pred-size=1000 -tail-dup-succ-size=1000` (LLVM's defaults are 16) let LLVM copy that dispatch into each handler: `JS_CallInternal` ends up with 288 indirect branches instead of one.
+- `pc` stays in a register in the dispatch now.
+- `GREENT_LLVM_INDIRECTBR=false` keeps the switch; `GREENT_LLVM_ARGS` replaces the LLVM options (for experiments).
+
+Apple M5 Pro, one worker:
+
+| | switch (before) | indirect branch, duplicated | native switch / goto |
+| --- | --- | --- | --- |
+| Octane typescript ×4 | 4.08-4.12 s, 87.0 G instructions | 3.91 s, 83.4 G | 3.78 / 3.64 s |
+| raytrace ×40 | 1.05-1.06 s, 25.0 G | 1.00-1.03 s, 24.5 G | 0.77 / 0.75 s |
+
+- Compiling QuickJS takes 4.8 s instead of 1.6 s on the first run (later runs use the cache), and its code is 2% larger. zstd's code is unchanged.
+- Tried without gain: `-regalloc=pbqp` / `basic` (5-7% slower), `-enable-misched=false`, `-split-spill-mode=speed`, and an indirect branch with `-tail-dup-indirect-size=40` (fewer gains than the default).
