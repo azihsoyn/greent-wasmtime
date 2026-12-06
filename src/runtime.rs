@@ -72,7 +72,15 @@ pub struct Tuning {
     /// Spawned threads call into the main thread's instance from their own
     /// store instead of instantiating the module (docs/09, stage 2).
     pub shared_instance: bool,
+    /// Place the guest's shared memory at this address (0: anywhere). Code
+    /// that LLVM compiled with it as a constant needs the memory there.
+    pub fixed_memory_base: usize,
 }
+
+/// Where `GREENT_FIXED_MEMORY` places the guest memory: 32 TiB, inside the
+/// 47-bit user address space of macOS and Linux and far from where they put
+/// other mappings. `movz x, #0x2000, lsl #32` builds it in one instruction.
+pub const FIXED_MEMORY_BASE: usize = 0x2000_0000_0000;
 
 /// Upper bound on idle instances kept for reuse (each holds a fiber stack).
 const MAX_IDLE_INSTANCES: usize = 16 * 1024;
@@ -535,7 +543,27 @@ pub async fn run(
             _ => None,
         })
         .ok_or_else(|| wasmtime::Error::msg("guest must import env.memory (build for wasm32-wasip1-threads)"))?;
-    let memory = SharedMemory::new(&engine, memory_ty)?;
+    let memory = if tuning.fixed_memory_base != 0 {
+        let want = tuning.fixed_memory_base;
+        let mut memory = SharedMemory::new_with_address_hint(&engine, memory_ty.clone(), want)?;
+        // The reservation starts with a guard region before the memory: ask
+        // again that much lower.
+        let got = memory.data().as_ptr() as usize;
+        if got > want && got - want < 1 << 30 {
+            drop(memory);
+            memory = SharedMemory::new_with_address_hint(&engine, memory_ty, want - (got - want))?;
+        }
+        if memory.data().as_ptr() as usize != tuning.fixed_memory_base {
+            wasmtime::bail!(
+                "could not place the guest memory at {:#x} (got {:p}); run with GREENT_FIXED_MEMORY=false",
+                tuning.fixed_memory_base,
+                memory.data().as_ptr()
+            );
+        }
+        memory
+    } else {
+        SharedMemory::new(&engine, memory_ty)?
+    };
     let guest_memory = GuestMemory(memory.clone());
     if tuning.release_guest_stacks
         && let Backend::Mn(ex) = &backend

@@ -1380,6 +1380,16 @@ impl<'a> T<'a> {
         if memory.memory_may_move(&mt) {
             bail!("memory may move");
         }
+        // The imported shared memory placed at a fixed address (greent's
+        // GREENT_FIXED_MEMORY): its base is a constant, so it takes no
+        // register that must live across calls.
+        let fixed = crate::FIXED_MEMORY_BASE.load(std::sync::atomic::Ordering::Relaxed);
+        if fixed != 0
+            && memory.shared
+            && (mi.as_u32() as usize) < self.translation.module.num_imported_memories
+        {
+            return Ok(Some(unsafe { LLVMConstIntToPtr(self.i64c(fixed as i64), self.ptr) }));
+        }
         unsafe {
             let def = self.memory_definition(mi);
             let off = u32::from(PtrSize::vm_memory_definition(&8u8).base());

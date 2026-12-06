@@ -23,6 +23,11 @@ use wasmtime_environ::{
     ModuleTypesBuilder, Tunables, wasmparser,
 };
 
+/// The address of the imported shared memory when greent places it there
+/// (`GREENT_FIXED_MEMORY`), or 0. Set before compiling; code compiled with it
+/// may only run with the memory at that address.
+pub static FIXED_MEMORY_BASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 #[derive(Debug, Default)]
 pub struct LlvmCompiler {
     /// Print why functions were left to Cranelift.
