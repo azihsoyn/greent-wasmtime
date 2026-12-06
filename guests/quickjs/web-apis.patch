@@ -1,5 +1,5 @@
 diff --git a/quickjs-libc.c b/quickjs-libc.c
-index ac0497f..e7a52f7 100644
+index ac0497f..b4edfb9 100644
 --- a/quickjs-libc.c
 +++ b/quickjs-libc.c
 @@ -200,6 +200,7 @@ typedef struct JSWakeup {
@@ -1032,7 +1032,7 @@ index ac0497f..e7a52f7 100644
      return m;
  }
  #endif // __wasi__
-@@ -6525,6 +7158,72 @@ static const JSCFunctionListEntry js_worker_scope_funcs[] = {
+@@ -6525,6 +7158,74 @@ static const JSCFunctionListEntry js_worker_scope_funcs[] = {
      JS_CGETSET_DEF("onmessage", js_worker_scope_get_onmessage, js_worker_scope_set_onmessage ),
  };
  
@@ -1079,11 +1079,13 @@ index ac0497f..e7a52f7 100644
 +        buf = js_load_file(ctx, &len, full);
 +        if (!buf)
 +            return JS_ThrowReferenceError(ctx, "importScripts(): could not load %s", full);
++#ifdef __wasi__ /* greent strips TypeScript */
 +        if (js__has_suffix(full, ".ts") || js__has_suffix(full, ".mts") || js__has_suffix(full, ".cts")) {
 +            buf = js_strip_types(ctx, full, buf, &len);
 +            if (!buf)
 +                return JS_EXCEPTION;
 +        }
++#endif
 +        v = JS_Eval(ctx, (char *)buf, len, full, JS_EVAL_TYPE_GLOBAL);
 +        js_free(ctx, buf);
 +        if (JS_IsException(v))
@@ -1105,7 +1107,7 @@ index ac0497f..e7a52f7 100644
  static int js_add_web_worker(JSContext *ctx)
  {
      JSThreadState *ts = js_get_thread_state(JS_GetRuntime(ctx));
-@@ -6538,9 +7237,15 @@ static int js_add_web_worker(JSContext *ctx)
+@@ -6538,9 +7239,15 @@ static int js_add_web_worker(JSContext *ctx)
                                JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
      JS_DefinePropertyValueStr(ctx, global, "self", JS_DupValue(ctx, global),
                                JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
@@ -1122,7 +1124,7 @@ index ac0497f..e7a52f7 100644
      JS_FreeValue(ctx, global);
      return 0;
  }
-@@ -6886,6 +7591,9 @@ void js_std_init_handlers(JSRuntime *rt)
+@@ -6886,6 +7593,9 @@ void js_std_init_handlers(JSRuntime *rt)
      JS_NewClassID(rt, &ts->channel_class_id);
      JS_NewClass(rt, ts->channel_class_id, &js_channel_class);
      JS_SetSharedObjectClass(rt, ts->channel_class_id, js_channel_make);
@@ -1132,7 +1134,7 @@ index ac0497f..e7a52f7 100644
  #endif
  
      js_set_thread_state(rt, ts);
-@@ -6964,6 +7672,8 @@ void js_std_free_handlers(JSRuntime *rt)
+@@ -6964,6 +7674,8 @@ void js_std_free_handlers(JSRuntime *rt)
          js_free_port(rt, list_entry(ts->port_list.next, JSWorkerMessageHandler, link));
      js_free_message_pipe(ts->recv_pipe);
      js_free_message_pipe(ts->send_pipe);
@@ -1141,7 +1143,7 @@ index ac0497f..e7a52f7 100644
  #ifdef __wasi__
      while (!list_empty(&ts->chan_ops))
          js_channel_free_op(rt, list_entry(ts->chan_ops.next, JSChannelOp, link));
-@@ -6975,7 +7685,7 @@ void js_std_free_handlers(JSRuntime *rt)
+@@ -6975,7 +7687,7 @@ void js_std_free_handlers(JSRuntime *rt)
          int total = __atomic_sub_fetch(&js_threads_total, 1, __ATOMIC_SEQ_CST);
          if (total > 0 && __atomic_load_n(&js_threads_idle, __ATOMIC_SEQ_CST) == total &&
              !__atomic_load_n(&js_deadlock_check_off, __ATOMIC_SEQ_CST))
