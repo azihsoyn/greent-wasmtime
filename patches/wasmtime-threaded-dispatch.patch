@@ -1,0 +1,1048 @@
+--- a/crates/cranelift/src/lib.rs
++++ b/crates/cranelift/src/lib.rs
+@@ -42,6 +42,7 @@
+ mod bounds_checks;
+ mod builder;
+ mod compiler;
++mod threaded_dispatch;
+ mod debug;
+ mod func_environ;
+ mod translate;
+--- a/crates/cranelift/src/compiler.rs
++++ b/crates/cranelift/src/compiler.rs
+@@ -689,6 +689,21 @@
+             &mut func_env,
+         )?;
+ 
++        // greent patch: experimental threaded dispatch (off by default).
++        if crate::threaded_dispatch::enabled()
++            && crate::threaded_dispatch::run(&mut context.func, symbol) > 0
++            && crate::threaded_dispatch::debug()
++        {
++            if let Err(errors) =
++                cranelift_codegen::verifier::verify_function(&context.func, &*self.isa)
++            {
++                panic!(
++                    "threaded dispatch broke `{symbol}`:\n{}",
++                    pretty_error(&context.func, errors.into())
++                );
++            }
++        }
++
+         let needs_gc_heap = func_env.needs_gc_heap();
+ 
+         if let Some((_, slot_builder)) = func_env.state_slot {
+--- /dev/null
++++ b/crates/cranelift/src/threaded_dispatch.rs
+@@ -0,0 +1,412 @@
++//! greent patch: experimental "threaded dispatch" for interpreter loops.
++//!
++//! An interpreter compiled to wasm dispatches through one `br_table` in a
++//! small block that every handler jumps back to. This pass copies that
++//! dispatch block into each predecessor ending in `jump`, so every handler
++//! gets its own indirect branch (what computed goto does natively), then
++//! repairs SSA for values of the dispatch block used elsewhere.
++//!
++//! Enabled by `GREENT_CRANELIFT_THREADED=1`; off by default.
++
++use cranelift_codegen::flowgraph::ControlFlowGraph;
++use cranelift_codegen::ir::{
++    self, Block, BlockArg, Function, Inst, InstructionData, JumpTableData, Opcode, Type, Value,
++};
++use std::collections::{HashMap, HashSet};
++use std::sync::OnceLock;
++
++/// A `br_table` needs at least this many targets to be treated as a dispatch.
++const MIN_TARGETS: usize = 32;
++/// The dispatch block may hold at most this many non-terminator instructions.
++const MAX_DISPATCH_INSTS: usize = 16;
++/// Copy only when this many predecessors end in `jump` to the dispatch block.
++const MIN_JUMP_PREDS: usize = 4;
++
++pub fn enabled() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_THREADED").is_some_and(|v| v == "1"))
++}
++
++pub fn debug() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        std::env::var_os("GREENT_CRANELIFT_THREADED_DEBUG").is_some_and(|v| v == "1")
++    })
++}
++
++/// Returns the number of dispatch copies made.
++pub fn run(func: &mut Function, symbol: &str) -> usize {
++    // The repair appends arguments to every edge kind; exception edges are
++    // not handled, so leave functions with `try_call` alone.
++    for block in func.layout.blocks() {
++        if let Some(term) = func.layout.last_inst(block) {
++            if matches!(
++                func.dfg.insts[term].opcode(),
++                Opcode::TryCall | Opcode::TryCallIndirect
++            ) {
++                return 0;
++            }
++        }
++    }
++    let dispatches: Vec<Block> = func
++        .layout
++        .blocks()
++        .filter(|&b| is_dispatch(func, b))
++        .collect();
++    if dispatches.is_empty() {
++        return 0;
++    }
++    func.dfg.resolve_all_aliases();
++    unshare_jump_tables(func);
++
++    let mut copies = 0;
++    let mut cfg = ControlFlowGraph::new();
++    for b in dispatches {
++        cfg.compute(func);
++        let preds: Vec<(Block, Inst)> = cfg
++            .pred_iter(b)
++            .filter(|p| p.block != b && func.dfg.insts[p.inst].opcode() == Opcode::Jump)
++            .map(|p| (p.block, p.inst))
++            .collect();
++        if preds.len() < MIN_JUMP_PREDS {
++            continue;
++        }
++        let (defined, clone_defs) = copy_dispatch(func, b, &preds);
++        cfg.compute(func);
++        let phis = repair_ssa(func, &cfg, b, &defined, &clone_defs);
++        copies += preds.len();
++        if debug() {
++            eprintln!(
++                "threaded-dispatch: {symbol}: {b}: {} insts, {} params, {} jump preds, {} defined values, {} phis",
++                func.layout.block_insts(b).count() - 1,
++                func.dfg.block_params(b).len(),
++                preds.len(),
++                defined.len(),
++                phis,
++            );
++        }
++    }
++    copies
++}
++
++fn is_dispatch(func: &Function, b: Block) -> bool {
++    let Some(term) = func.layout.last_inst(b) else {
++        return false;
++    };
++    let InstructionData::BranchTable { table, .. } = func.dfg.insts[term] else {
++        return false;
++    };
++    if func.dfg.jump_tables[table].all_branches().len() < MIN_TARGETS + 1 {
++        return false;
++    }
++    let mut n = 0;
++    for inst in func.layout.block_insts(b) {
++        if inst == term {
++            break;
++        }
++        n += 1;
++        if n > MAX_DISPATCH_INSTS {
++            return false;
++        }
++        let op = func.dfg.insts[inst].opcode();
++        if op.is_call()
++            || op.is_branch()
++            || op.is_terminator()
++            || op.can_store()
++            || op.other_side_effects()
++            || (op.can_trap() && !op.can_load())
++        {
++            return false;
++        }
++    }
++    true
++}
++
++/// Gives every `br_table` its own jump table, so that appending edge
++/// arguments for one branch does not change another.
++fn unshare_jump_tables(func: &mut Function) {
++    let mut seen = HashSet::new();
++    let blocks: Vec<Block> = func.layout.blocks().collect();
++    for block in blocks {
++        let Some(term) = func.layout.last_inst(block) else {
++            continue;
++        };
++        if let InstructionData::BranchTable { table, .. } = func.dfg.insts[term] {
++            if !seen.insert(table) {
++                let copy = copy_jump_table(func, table, |v| v);
++                if let InstructionData::BranchTable { table, .. } = &mut func.dfg.insts[term] {
++                    *table = copy;
++                }
++            }
++        }
++    }
++}
++
++fn copy_jump_table(
++    func: &mut Function,
++    table: ir::JumpTable,
++    mut map: impl FnMut(Value) -> Value,
++) -> ir::JumpTable {
++    let dfg = &mut func.dfg;
++    let old: Vec<ir::BlockCall> = dfg.jump_tables[table].all_branches().to_vec();
++    let mut new = Vec::with_capacity(old.len());
++    for bc in old {
++        let mut bc = bc.deep_clone(&mut dfg.value_lists);
++        bc.update_args(&mut dfg.value_lists, |a| match a {
++            BlockArg::Value(v) => BlockArg::Value(map(v)),
++            other => other,
++        });
++        new.push(bc);
++    }
++    // `all_branches` puts the default first.
++    dfg.jump_tables
++        .push(JumpTableData::new(new[0], &new[1..]))
++}
++
++/// Replaces each predecessor's `jump b(args)` with a copy of `b`. Returns the
++/// values defined in `b` and, for each predecessor, the copies of them.
++fn copy_dispatch(
++    func: &mut Function,
++    b: Block,
++    preds: &[(Block, Inst)],
++) -> (Vec<Value>, Vec<(Block, Vec<Value>)>) {
++    let term = func.layout.last_inst(b).unwrap();
++    let body: Vec<Inst> = func
++        .layout
++        .block_insts(b)
++        .take_while(|&i| i != term)
++        .collect();
++    let params: Vec<Value> = func.dfg.block_params(b).to_vec();
++    let mut defined = params.clone();
++    for &inst in &body {
++        defined.extend_from_slice(func.dfg.inst_results(inst));
++    }
++    let InstructionData::BranchTable { arg: index, table, .. } = func.dfg.insts[term] else {
++        unreachable!()
++    };
++
++    let mut clone_defs = Vec::with_capacity(preds.len());
++    for &(p, jump) in preds {
++        let args: Vec<Value> = func.dfg.insts[jump].branch_destination(
++            &func.dfg.jump_tables,
++            &func.dfg.exception_tables,
++        )[0]
++        .args(&func.dfg.value_lists)
++        .map(|a| a.as_value().unwrap())
++        .collect();
++        let mut map: HashMap<Value, Value> = params.iter().copied().zip(args).collect();
++        for &inst in &body {
++            let new = func.dfg.clone_inst(inst);
++            func.dfg.map_inst_values(new, |v| *map.get(&v).unwrap_or(&v));
++            for (&old, &new) in func
++                .dfg
++                .inst_results(inst)
++                .iter()
++                .zip(func.dfg.inst_results(new))
++            {
++                map.insert(old, new);
++            }
++            func.layout.insert_inst(new, jump);
++            func.srclocs[new] = func.srclocs[inst];
++        }
++        let lookup = |v: Value| *map.get(&v).unwrap_or(&v);
++        let jt = copy_jump_table(func, table, lookup);
++        func.dfg.insts[jump] = InstructionData::BranchTable {
++            opcode: Opcode::BrTable,
++            arg: lookup(index),
++            table: jt,
++        };
++        func.srclocs[jump] = func.srclocs[term];
++        clone_defs.push((p, defined.iter().map(|&v| lookup(v)).collect()));
++    }
++    (defined, clone_defs)
++}
++
++
++/// Where a variable (a value of the dispatch block) is defined in a block.
++#[derive(Clone, Copy)]
++enum Def {
++    Value(Value),
++    /// A copy whose jump passed another dispatch value through: the
++    /// definition is that variable's value on entry to the block.
++    EntryOf(usize),
++}
++
++/// Rewrites uses of `b`'s values outside `b` to the reaching definition
++/// (`b` or one of its copies), adding block parameters where they merge.
++/// Returns the number of block parameters added.
++fn repair_ssa(
++    func: &mut Function,
++    cfg: &ControlFlowGraph,
++    b: Block,
++    defined: &[Value],
++    clone_defs: &[(Block, Vec<Value>)],
++) -> usize {
++    let index: HashMap<Value, usize> = defined.iter().enumerate().map(|(i, &v)| (v, i)).collect();
++    let vars = defined
++        .iter()
++        .enumerate()
++        .map(|(i, &v)| {
++            let mut defs = HashMap::with_capacity(clone_defs.len() + 1);
++            defs.insert(b, Def::Value(v));
++            for (p, vals) in clone_defs {
++                let d = match index.get(&vals[i]) {
++                    Some(&k) => Def::EntryOf(k),
++                    None => Def::Value(vals[i]),
++                };
++                defs.insert(*p, d);
++            }
++            Var {
++                defs,
++                memo: HashMap::new(),
++                ty: func.dfg.value_type(v),
++                orig: v,
++            }
++        })
++        .collect();
++    let mut r = Repair {
++        vars,
++        pending: Vec::new(),
++        created: Vec::new(),
++        incoming: HashMap::new(),
++    };
++
++    let mut uses: Vec<(Block, Inst)> = Vec::new();
++    for block in func.layout.blocks() {
++        if block == b {
++            continue;
++        }
++        for inst in func.layout.block_insts(block) {
++            if func.dfg.inst_values(inst).any(|v| index.contains_key(&v)) {
++                uses.push((block, inst));
++            }
++        }
++    }
++    for (block, inst) in uses {
++        let used: Vec<Value> = func
++            .dfg
++            .inst_values(inst)
++            .filter(|v| index.contains_key(v))
++            .collect();
++        let mut repl: HashMap<Value, Value> = HashMap::new();
++        for v in used {
++            if !repl.contains_key(&v) {
++                let val = r.value_at_entry(func, cfg, index[&v], block);
++                repl.insert(v, val);
++            }
++        }
++        r.finish(func, cfg);
++        func.dfg
++            .map_inst_values(inst, |v| *repl.get(&v).unwrap_or(&v));
++    }
++    r.append_args(func);
++    r.created.len()
++}
++
++struct Var {
++    defs: HashMap<Block, Def>,
++    memo: HashMap<Block, Value>,
++    ty: Type,
++    orig: Value,
++}
++
++struct Repair {
++    vars: Vec<Var>,
++    pending: Vec<(usize, Block, Value)>,
++    created: Vec<(Block, Value)>,
++    incoming: HashMap<Value, Vec<(Inst, Value)>>,
++}
++
++impl Repair {
++    fn value_at_end(
++        &mut self,
++        func: &mut Function,
++        cfg: &ControlFlowGraph,
++        var: usize,
++        b: Block,
++    ) -> Value {
++        match self.vars[var].defs.get(&b) {
++            Some(&d) => self.resolve(func, cfg, d, b),
++            None => self.value_at_entry(func, cfg, var, b),
++        }
++    }
++
++    fn resolve(&mut self, func: &mut Function, cfg: &ControlFlowGraph, d: Def, b: Block) -> Value {
++        match d {
++            Def::Value(v) => v,
++            Def::EntryOf(k) => self.value_at_entry(func, cfg, k, b),
++        }
++    }
++
++    fn value_at_entry(
++        &mut self,
++        func: &mut Function,
++        cfg: &ControlFlowGraph,
++        var: usize,
++        x: Block,
++    ) -> Value {
++        let mut path = Vec::new();
++        let mut on_path = HashSet::new();
++        let mut cur = x;
++        let v = loop {
++            let state = &mut self.vars[var];
++            if let Some(&v) = state.memo.get(&cur) {
++                break v;
++            }
++            if !on_path.insert(cur) {
++                // A single-predecessor cycle is unreachable.
++                break state.orig;
++            }
++            let mut preds = cfg.pred_iter(cur);
++            match (preds.next(), preds.next()) {
++                (None, _) => break state.orig,
++                (Some(p), None) => {
++                    path.push(cur);
++                    if let Some(&d) = state.defs.get(&p.block) {
++                        break self.resolve(func, cfg, d, p.block);
++                    }
++                    cur = p.block;
++                }
++                _ => {
++                    let phi = func.dfg.append_block_param(cur, state.ty);
++                    state.memo.insert(cur, phi);
++                    self.created.push((cur, phi));
++                    self.pending.push((var, cur, phi));
++                    break phi;
++                }
++            }
++        };
++        let state = &mut self.vars[var];
++        for p in path {
++            state.memo.insert(p, v);
++        }
++        v
++    }
++
++    /// Computes the incoming values of every block parameter created.
++    fn finish(&mut self, func: &mut Function, cfg: &ControlFlowGraph) {
++        while let Some((var, x, phi)) = self.pending.pop() {
++            let mut incoming = Vec::new();
++            for p in cfg.pred_iter(x).collect::<Vec<_>>() {
++                incoming.push((p.inst, self.value_at_end(func, cfg, var, p.block)));
++            }
++            self.incoming.insert(phi, incoming);
++        }
++    }
++
++    /// Appends the edge arguments, per block in parameter order.
++    fn append_args(&self, func: &mut Function) {
++        for &(x, phi) in &self.created {
++            for &(inst, val) in &self.incoming[&phi] {
++                let dfg = &mut func.dfg;
++                for bc in dfg.insts[inst]
++                    .branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables)
++                {
++                    if bc.block(&dfg.value_lists) == x {
++                        bc.append_argument(val, &mut dfg.value_lists);
++                    }
++                }
++            }
++        }
++    }
++}
+--- a/cranelift/codegen/src/isa/aarch64/inst/emit.rs
++++ b/cranelift/codegen/src/isa/aarch64/inst/emit.rs
+@@ -797,6 +797,121 @@ impl EmitInfo {
+     }
+ }
+ 
++impl Inst {
++    /// Emits a `JTSequence`. greent patch: with `table = Some((label, true))`
++    /// the sequence uses the table already bound at `label` and emits none;
++    /// with `Some((label, false))` it binds `label` at its inline table and
++    /// returns the table's offset.
++    fn emit_jt_sequence(
++        &self,
++        sink: &mut MachBuffers<Inst>,
++        emit_info: &EmitInfo,
++        state: &mut EmitState,
++        table: Option<(MachLabel, bool)>,
++    ) -> Option<CodeOffset> {
++        let &Inst::JTSequence {
++            ridx,
++            rtmp1,
++            rtmp2,
++            default,
++            ref targets,
++            ..
++        } = self
++        else {
++            unreachable!()
++        };
++        // The default target is stored as the last entry in the
++        // jump table (at index `targets.len()`), and we clamp the
++        // index to that entry when it is out of bounds. This avoids
++        // any conditional branch to the default target: such a
++        // branch would have limited range, and the inline jump
++        // table that follows it can be arbitrarily large.
++        //
++        // The flags are set by a prior comparison of `ridx` against
++        // `targets.len()`; "lo" (unsigned less-than) means in-bounds.
++        let default_index = u64::try_from(targets.len()).unwrap();
++        for inst in Inst::load_constant(rtmp2, default_index) {
++            inst.emit(sink, emit_info, state);
++        }
++        // Clamp the index: in-bounds indices are kept, and
++        // out-of-bounds indices select the default entry. This is
++        // also the Spectre mitigation, since there is no
++        // conditional branch to mispredict.
++        let inst = Inst::CSel {
++            rd: rtmp2,
++            cond: Cond::Lo,
++            rn: ridx,
++            rm: rtmp2.to_reg(),
++        };
++        inst.emit(sink, emit_info, state);
++        // Prevent any data value speculation if spectre mitigations are
++        // enabled.
++        if emit_info.flags.enable_table_access_spectre_mitigation()
++            && emit_info.isa_flags.use_csdb()
++        {
++            Inst::Csdb.emit(sink, emit_info, state);
++        }
++
++        // Load address of jump table: the inline one, four instructions
++        // ahead, or a shared one emitted earlier.
++        match table {
++            Some((label, true)) => {
++                let offset = sink.cur_offset();
++                Inst::Adr { rd: rtmp1, off: 0 }.emit(sink, emit_info, state);
++                sink.use_label_at_offset(offset, label, LabelUse::Adr21);
++            }
++            _ => Inst::Adr { rd: rtmp1, off: 16 }.emit(sink, emit_info, state),
++        }
++        // Load value out of jump table
++        let inst = Inst::SLoad32 {
++            rd: rtmp2,
++            mem: AMode::reg_plus_reg_scaled_extended(
++                rtmp1.to_reg(),
++                rtmp2.to_reg(),
++                ExtendOp::UXTW,
++            ),
++            flags: MemFlagsData::trusted(),
++        };
++        inst.emit(sink, emit_info, state);
++        // Add base of jump table to jump-table-sourced block offset
++        let inst = Inst::AluRRR {
++            alu_op: ALUOp::Add,
++            size: OperandSize::Size64,
++            rd: rtmp1,
++            rn: rtmp1.to_reg(),
++            rm: rtmp2.to_reg(),
++        };
++        inst.emit(sink, emit_info, state);
++        // Branch to computed address. (`targets` here is only used for successor queries
++        // and is not needed for emission.)
++        let inst = Inst::IndirectBr {
++            rn: rtmp1.to_reg(),
++            targets: vec![],
++        };
++        inst.emit(sink, emit_info, state);
++        // Emit jump table (table of 32-bit offsets), with the
++        // default target as the final entry.
++        if let Some((_, true)) = table {
++            return None;
++        }
++        let jt_off = sink.cur_offset();
++        if let Some((label, false)) = table {
++            sink.bind_label(label, state.ctrl_plane_mut());
++        }
++        for &target in targets.iter().chain(core::iter::once(&default)) {
++            let word_off = sink.cur_offset();
++            // off_into_table is an addend here embedded in the label to be later patched
++            // at the end of codegen. The offset is initially relative to this jump table
++            // entry; with the extra addend, it'll be relative to the jump table's start,
++            // after patching.
++            let off_into_table = word_off - jt_off;
++            sink.use_label_at_offset(word_off, target, LabelUse::PCRel32);
++            sink.put4(off_into_table);
++        }
++        table.map(|_| jt_off)
++    }
++}
++
+ impl MachInstEmit for Inst {
+     type State = EmitState;
+     type Info = EmitInfo;
+@@ -3656,93 +3771,11 @@ impl MachInstEmit for Inst {
+             &Inst::Word8 { data } => {
+                 sink.put8(data);
+             }
+-            &Inst::JTSequence {
+-                ridx,
+-                rtmp1,
+-                rtmp2,
+-                default,
+-                ref targets,
+-                ..
+-            } => {
++            &Inst::JTSequence { .. } => {
+                 // This sequence is *one* instruction in the vcode, and is expanded only here at
+                 // emission time, because we cannot allow the regalloc to insert spills/reloads in
+                 // the middle; we depend on hardcoded PC-rel addressing below.
+-
+-                // The default target is stored as the last entry in the
+-                // jump table (at index `targets.len()`), and we clamp the
+-                // index to that entry when it is out of bounds. This avoids
+-                // any conditional branch to the default target: such a
+-                // branch would have limited range, and the inline jump
+-                // table that follows it can be arbitrarily large.
+-                //
+-                // The flags are set by a prior comparison of `ridx` against
+-                // `targets.len()`; "lo" (unsigned less-than) means in-bounds.
+-                let default_index = u64::try_from(targets.len()).unwrap();
+-                for inst in Inst::load_constant(rtmp2, default_index) {
+-                    inst.emit(sink, emit_info, state);
+-                }
+-                // Clamp the index: in-bounds indices are kept, and
+-                // out-of-bounds indices select the default entry. This is
+-                // also the Spectre mitigation, since there is no
+-                // conditional branch to mispredict.
+-                let inst = Inst::CSel {
+-                    rd: rtmp2,
+-                    cond: Cond::Lo,
+-                    rn: ridx,
+-                    rm: rtmp2.to_reg(),
+-                };
+-                inst.emit(sink, emit_info, state);
+-                // Prevent any data value speculation if spectre mitigations are
+-                // enabled.
+-                if emit_info.flags.enable_table_access_spectre_mitigation()
+-                    && emit_info.isa_flags.use_csdb()
+-                {
+-                    Inst::Csdb.emit(sink, emit_info, state);
+-                }
+-
+-                // Load address of jump table
+-                let inst = Inst::Adr { rd: rtmp1, off: 16 };
+-                inst.emit(sink, emit_info, state);
+-                // Load value out of jump table
+-                let inst = Inst::SLoad32 {
+-                    rd: rtmp2,
+-                    mem: AMode::reg_plus_reg_scaled_extended(
+-                        rtmp1.to_reg(),
+-                        rtmp2.to_reg(),
+-                        ExtendOp::UXTW,
+-                    ),
+-                    flags: MemFlagsData::trusted(),
+-                };
+-                inst.emit(sink, emit_info, state);
+-                // Add base of jump table to jump-table-sourced block offset
+-                let inst = Inst::AluRRR {
+-                    alu_op: ALUOp::Add,
+-                    size: OperandSize::Size64,
+-                    rd: rtmp1,
+-                    rn: rtmp1.to_reg(),
+-                    rm: rtmp2.to_reg(),
+-                };
+-                inst.emit(sink, emit_info, state);
+-                // Branch to computed address. (`targets` here is only used for successor queries
+-                // and is not needed for emission.)
+-                let inst = Inst::IndirectBr {
+-                    rn: rtmp1.to_reg(),
+-                    targets: vec![],
+-                };
+-                inst.emit(sink, emit_info, state);
+-                // Emit jump table (table of 32-bit offsets), with the
+-                // default target as the final entry.
+-                let jt_off = sink.cur_offset();
+-                for &target in targets.iter().chain(core::iter::once(&default)) {
+-                    let word_off = sink.cur_offset();
+-                    // off_into_table is an addend here embedded in the label to be later patched
+-                    // at the end of codegen. The offset is initially relative to this jump table
+-                    // entry; with the extra addend, it'll be relative to the jump table's start,
+-                    // after patching.
+-                    let off_into_table = word_off - jt_off;
+-                    sink.use_label_at_offset(word_off, target, LabelUse::PCRel32);
+-                    sink.put4(off_into_table);
+-                }
++                self.emit_jt_sequence(sink, emit_info, state, None);
+ 
+                 // Lowering produces an EmitIsland before using a JTSequence, so we can safely
+                 // disable the worst-case-size check in this case.
+@@ -4207,6 +4240,17 @@ impl MachInstEmit for Inst {
+         );
+     }
+ 
++    fn emit_jump_table_seq(
++        &self,
++        table: MachLabel,
++        share: bool,
++        sink: &mut MachBuffers<Inst>,
++        emit_info: &Self::Info,
++        state: &mut Self::State,
++    ) -> Option<CodeOffset> {
++        self.emit_jt_sequence(sink, emit_info, state, Some((table, share)))
++    }
++
+     fn pretty_print_inst(&self, state: &mut Self::State) -> String {
+         self.print_with_state(state)
+     }
+--- a/cranelift/codegen/src/isa/aarch64/inst/mod.rs
++++ b/cranelift/codegen/src/isa/aarch64/inst/mod.rs
+@@ -1205,6 +1205,19 @@ impl MachInst for Inst {
+         }
+     }
+ 
++    fn is_uncond_jump(&self) -> bool {
++        matches!(
++            self,
++            Inst::Jump {
++                dest: BranchTarget::Label(_)
++            }
++        )
++    }
++
++    fn is_jump_table_seq(&self) -> bool {
++        matches!(self, Inst::JTSequence { .. })
++    }
++
+     fn is_mem_access(&self) -> bool {
+         match self {
+             &Inst::ULoad8 { .. }
+--- a/cranelift/codegen/src/machinst/mod.rs
++++ b/cranelift/codegen/src/machinst/mod.rs
+@@ -434,6 +434,18 @@ pub trait MachInst: Clone + Debug {
+         false
+     }
+ 
++    /// greent patch: is this an unconditional jump to a label? Used to copy
++    /// a jump-table dispatch into the jumping block (threaded dispatch).
++    fn is_uncond_jump(&self) -> bool {
++        false
++    }
++
++    /// greent patch: is this a jump-table dispatch sequence (with its inline
++    /// table), which may be emitted more than once?
++    fn is_jump_table_seq(&self) -> bool {
++        false
++    }
++
+     /// A label-use kind: a type that describes the types of label references that
+     /// can occur in an instruction.
+     type LabelUse: MachInstLabelUse;
+@@ -569,6 +581,24 @@ pub trait MachInstEmit: MachInst {
+     /// Emit the instruction.
+     fn emit(&self, code: &mut MachBuffers<Self>, info: &Self::Info, state: &mut Self::State);
+ 
++    /// greent patch: emit a jump-table sequence (see
++    /// `MachInst::is_jump_table_seq`) whose table can be shared. With
++    /// `share`, use the table bound at `table` and emit none; otherwise emit
++    /// the table inline, bind `table` at its start and return its offset.
++    /// Returns `None` (after a normal emission) when unsupported.
++    fn emit_jump_table_seq(
++        &self,
++        table: MachLabel,
++        share: bool,
++        code: &mut MachBuffers<Self>,
++        info: &Self::Info,
++        state: &mut Self::State,
++    ) -> Option<CodeOffset> {
++        let _ = (table, share);
++        self.emit(code, info, state);
++        None
++    }
++
+     /// Pretty-print the instruction.
+     fn pretty_print_inst(&self, state: &mut Self::State) -> String;
+ }
+--- a/cranelift/codegen/src/machinst/vcode.rs
++++ b/cranelift/codegen/src/machinst/vcode.rs
+@@ -737,6 +737,119 @@ impl<I: VCodeInst> VCode<I> {
+     /// Returns the machine code itself, and optionally metadata
+     /// and/or a disassembly, as an `EmitResult`. The `VCode` itself
+     /// is consumed by the emission process.
++    /// greent patch (threaded dispatch, `GREENT_CRANELIFT_THREADED=post`):
++    /// finds small blocks ending in a jump-table sequence and without
++    /// regalloc edits, and the blocks that jump to them unconditionally, so
++    /// that emission can copy the dispatch into each jumping block.
++    fn threaded_dispatch_copies(
++        &self,
++        regalloc: &regalloc2::Output,
++        ra_edits_per_block: &[u32],
++    ) -> ThreadedDispatch<I> {
++        /// A dispatch block may hold at most this many instructions and
++        /// regalloc edits.
++        const MAX_DISPATCH_INSTS: usize = 24;
++        let mode = threaded_post_mode();
++        let mut out = ThreadedDispatch {
++            dispatches: FxHashMap::default(),
++            jumps: FxHashMap::default(),
++            share_tables: mode == ThreadedPost::Shared,
++            tables: FxHashMap::default(),
++        };
++        if mode == ThreadedPost::Off || !self.debug_value_labels.is_empty() {
++            return out;
++        }
++        for d in 0..self.num_blocks() {
++            let block = BlockIndex::new(d);
++            let range = self.block_ranges.get(d);
++            if block == self.entry
++                || range.is_empty()
++                || range.len() + ra_edits_per_block[d] as usize > MAX_DISPATCH_INSTS
++                || !self.insts[range.end - 1].is_jump_table_seq()
++            {
++                continue;
++            }
++            let simple = range.clone().all(|i| {
++                let inst = &self.insts[i];
++                !inst.is_safepoint()
++                    && !inst.is_args()
++                    && inst.call_type() == CallType::None
++                    && (i + 1 == range.end || inst.is_term() == MachTerminator::None)
++            });
++            if !simple {
++                continue;
++            }
++            // Edits inside the dispatch block are its own (with several
++            // predecessors, regalloc2 puts edge moves on their side), so they
++            // are copied along with the instructions.
++            let mut copies = Vec::with_capacity(range.len() + ra_edits_per_block[d] as usize);
++            let mut srcloc = self.srclocs[range.start];
++            for inst_or_edit in regalloc.block_insts_and_edits(self, block) {
++                let inst = match inst_or_edit {
++                    InstOrEdit::Inst(iix) => {
++                        let i = iix.index();
++                        srcloc = self.srclocs[i];
++                        let mut inst = self.insts[i].clone();
++                        let mut allocs = regalloc.inst_allocs(iix).iter();
++                        inst.get_operands(&mut |reg: &mut Reg, _constraint, _kind, _pos| {
++                            let alloc =
++                                allocs.next().expect("enough allocations for all operands");
++                            if let Some(alloc) = alloc.as_reg() {
++                                *reg = alloc.into();
++                            } else if let Some(alloc) = alloc.as_stack() {
++                                *reg = alloc.into();
++                            }
++                        });
++                        inst
++                    }
++                    InstOrEdit::Edit(Edit::Move { from, to }) => match (from.as_reg(), to.as_reg()) {
++                        (Some(from), Some(to)) => I::gen_move(
++                            Writable::from_reg(Reg::from(to)),
++                            Reg::from(from),
++                            I::canonical_type_for_rc(from.class()),
++                        ),
++                        (Some(from), None) => {
++                            self.abi.gen_spill(to.as_stack().unwrap(), RealReg::from(from))
++                        }
++                        (None, Some(to)) => self.abi.gen_reload(
++                            Writable::from_reg(RealReg::from(to)),
++                            from.as_stack().unwrap(),
++                        ),
++                        (None, None) => {
++                            panic!("regalloc2 should have eliminated stack-to-stack moves!")
++                        }
++                    },
++                };
++                copies.push((inst, srcloc));
++            }
++            out.dispatches.insert(block, copies);
++        }
++        if out.dispatches.is_empty() {
++            return out;
++        }
++        for p in 0..self.num_blocks() {
++            let block = BlockIndex::new(p);
++            let range = self.block_ranges.get(p);
++            if range.is_empty() || !self.insts[range.end - 1].is_uncond_jump() {
++                continue;
++            }
++            if let &[succ] = RegallocFunction::block_succs(self, block) {
++                if succ != block && out.dispatches.contains_key(&succ) {
++                    out.jumps.insert(block, succ);
++                }
++            }
++        }
++        #[cfg(feature = "std")]
++        if threaded_post_debug() {
++            std::eprintln!(
++                "threaded-dispatch(post): {} dispatch blocks, {} copies",
++                out.dispatches.len(),
++                out.jumps.len()
++            );
++        }
++        out
++    }
++
+     pub fn emit(
+         mut self,
+         regalloc: &regalloc2::Output,
+@@ -824,6 +937,7 @@ impl<I: VCodeInst> VCode<I> {
+         }
+ 
+         let is_forward_edge_cfi_enabled = self.abi.is_forward_edge_cfi_enabled();
++        let mut threaded = self.threaded_dispatch_copies(regalloc, &ra_edits_per_block);
+         let mut bb_padding = match flags.bb_padding_log2_minus_one() {
+             0 => Vec::new(),
+             n => vec![0; 1 << (n - 1)],
+@@ -884,6 +998,37 @@ impl<I: VCodeInst> VCode<I> {
+                 emit_island_if_needed(buffer, state);
+             };
+ 
++            // greent patch: emits a dispatch's jump-table sequence, using the
++            // last table emitted for that dispatch when it is behind and
++            // within `adr` range, and otherwise emitting a new table.
++            let emit_shared_jt = |inst: &I,
++                                  dispatch: BlockIndex,
++                                  tables: &mut FxHashMap<BlockIndex, (MachLabel, CodeOffset)>,
++                                  disasm: &mut String,
++                                  buffer: &mut MachBuffers<I>,
++                                  state: &mut I::State| {
++                /// Share a table only this far back (`adr` reaches 1 MiB).
++                const SHARE_RANGE: CodeOffset = (1 << 20) - 4096;
++                if want_disasm {
++                    let mut s = state.clone();
++                    writeln!(disasm, "  {}", inst.pretty_print_inst(&mut s)).unwrap();
++                }
++                let cur = buffer.cur_offset();
++                match tables.get(&dispatch) {
++                    Some(&(label, off)) if cur - off < SHARE_RANGE => {
++                        inst.emit_jump_table_seq(label, true, buffer, &self.emit_info, state);
++                    }
++                    _ => {
++                        let label = buffer.get_label();
++                        if let Some(off) =
++                            inst.emit_jump_table_seq(label, false, buffer, &self.emit_info, state)
++                        {
++                            tables.insert(dispatch, (label, off));
++                        }
++                    }
++                }
++            };
++
+             // Is this the first block? Emit the prologue directly if so.
+             if block == self.entry {
+                 trace!(" -> entry block");
+@@ -1042,7 +1187,36 @@ impl<I: VCodeInst> VCode<I> {
+                         // a return, place an epilogue at this point
+                         // (and don't emit the return; the actual
+                         // epilogue will contain it).
+-                        if self.insts[iix.index()].is_term() == MachTerminator::Ret {
++                        let copy = (iix.index() + 1 == self.block_ranges.get(block.index()).end)
++                            .then(|| threaded.jumps.get(&block))
++                            .flatten();
++                        if let Some(dispatch) = copy {
++                            // greent patch: emit the dispatch block in place
++                            // of the jump to it, with its allocations; the
++                            // edge moves were emitted just before.
++                            for (inst, srcloc) in &threaded.dispatches[dispatch] {
++                                if cur_srcloc != Some(*srcloc) {
++                                    if cur_srcloc.is_some() {
++                                        buffer.end_srcloc();
++                                    }
++                                    buffer.start_srcloc(*srcloc);
++                                    cur_srcloc = Some(*srcloc);
++                                }
++                                if threaded.share_tables && inst.is_jump_table_seq() {
++                                    emit_shared_jt(
++                                        inst,
++                                        *dispatch,
++                                        &mut threaded.tables,
++                                        &mut disasm,
++                                        &mut buffer,
++                                        &mut state,
++                                    );
++                                } else {
++                                    emit_inst(inst, &mut disasm, &mut buffer, &mut state);
++                                }
++                                emit_island_if_needed(&mut buffer, &mut state);
++                            }
++                        } else if self.insts[iix.index()].is_term() == MachTerminator::Ret {
+                             log::trace!("emitting epilogue");
+                             for inst in self.abi.gen_epilogue() {
+                                 do_aux_emit(&inst, &mut disasm, &mut buffer, &mut state);
+@@ -1073,12 +1247,28 @@ impl<I: VCodeInst> VCode<I> {
+                             log::trace!("emitting: {:?}", self.insts[iix.index()]);
+ 
+                             // Emit the instruction!
+-                            emit_inst(
+-                                &self.insts[iix.index()],
+-                                &mut disasm,
+-                                &mut buffer,
+-                                &mut state,
+-                            );
++                            if threaded.share_tables
++                                && threaded.dispatches.contains_key(&block)
++                                && self.insts[iix.index()].is_jump_table_seq()
++                            {
++                                // greent patch: the dispatch block itself
++                                // shares the table with its copies.
++                                emit_shared_jt(
++                                    &self.insts[iix.index()],
++                                    block,
++                                    &mut threaded.tables,
++                                    &mut disasm,
++                                    &mut buffer,
++                                    &mut state,
++                                );
++                            } else {
++                                emit_inst(
++                                    &self.insts[iix.index()],
++                                    &mut disasm,
++                                    &mut buffer,
++                                    &mut state,
++                                );
++                            }
+ 
+                             // Place post-call tags at the call's return
+                             // address, as recorded by the backend while
+@@ -2040,3 +2230,51 @@ mod test {
+         // least 48 bytes, making an empty `VCodeConstants` cost 120 bytes.
+     }
+ }
++
++/// greent patch: dispatch blocks (instructions with their allocations) and
++/// the blocks whose final jump is replaced by a copy of one.
++struct ThreadedDispatch<I> {
++    dispatches: FxHashMap<BlockIndex, Vec<(I, RelSourceLoc)>>,
++    jumps: FxHashMap<BlockIndex, BlockIndex>,
++    /// Whether copies share one jump table (`GREENT_CRANELIFT_THREADED=post-shared`).
++    share_tables: bool,
++    /// The last table emitted for each dispatch block, and its offset.
++    tables: FxHashMap<BlockIndex, (MachLabel, CodeOffset)>,
++}
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum ThreadedPost {
++    Off,
++    /// `GREENT_CRANELIFT_THREADED=post`: each copy has its own table.
++    Copies,
++    /// `GREENT_CRANELIFT_THREADED=post-shared`: copies share a table.
++    Shared,
++}
++
++#[cfg(feature = "std")]
++fn threaded_post_mode() -> ThreadedPost {
++    static MODE: std::sync::OnceLock<ThreadedPost> = std::sync::OnceLock::new();
++    *MODE.get_or_init(|| match std::env::var("GREENT_CRANELIFT_THREADED").as_deref() {
++        Ok("post") => ThreadedPost::Copies,
++        Ok("post-shared") => ThreadedPost::Shared,
++        _ => ThreadedPost::Off,
++    })
++}
++
++#[cfg(not(feature = "std"))]
++fn threaded_post_mode() -> ThreadedPost {
++    ThreadedPost::Off
++}
++
++#[cfg(feature = "std")]
++fn threaded_post_debug() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        std::env::var_os("GREENT_CRANELIFT_THREADED_DEBUG").is_some_and(|v| v == "1")
++    })
++}
++
++#[cfg(not(feature = "std"))]
++fn threaded_post_debug() -> bool {
++    false
++}

@@ -36,4 +36,7 @@ patch -d "$dst" -p1 --quiet < "$PATCHES/wasmtime-greent-prefetch.patch"
 # dependency on crates/greent-llvm that assumes the default DEST_DIR.
 patch -d "$dst" -p1 --quiet < "$PATCHES/wasmtime-wast-llvm.patch"
 patch -d "$dst" -p1 --quiet < "$PATCHES/wasmtime-fixed-memory.patch"
+# Experimental threaded dispatch for interpreter loops: GREENT_CRANELIFT_THREADED=1 (CLIF pass),
+# =post or =post-shared (copy at emission, after regalloc; aarch64 only).
+patch -d "$dst" -p1 --quiet < "$PATCHES/wasmtime-threaded-dispatch.patch"
 echo "vendored wasmtime $WASMTIME_REV into $dst"

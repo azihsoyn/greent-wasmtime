@@ -294,3 +294,24 @@ Apple M5 Pro, one worker:
 
 - Compiling QuickJS takes 4.8 s instead of 1.6 s on the first run (later runs use the cache), and its code is 2% larger. zstd's code is unchanged.
 - Tried without gain: `-regalloc=pbqp` / `basic` (5-7% slower), `-enable-misched=false`, `-split-spill-mode=speed`, and an indirect branch with `-tail-dup-indirect-size=40` (fewer gains than the default).
+
+## Threaded dispatch in Cranelift (experiment, 2026-12-06)
+
+The same idea for greent's default backend, behind `GREENT_CRANELIFT_THREADED` (off by default; `patches/wasmtime-threaded-dispatch.patch`):
+
+- `=1`: copy the dispatch block into each predecessor in CLIF, before register allocation, with SSA repair. Correct, but much slower: QuickJS's dispatch carries 27 values, each handler becomes a merge of about 218 edges, regalloc2 stops coalescing past 200 live ranges, and every edge gets 3-8 moves. Raytrace +16% instructions, typescript +28%, code twice as large. Raising regalloc2's limit still left +9% / +16%.
+- `=post` (aarch64): at emission, after register allocation, emit a copy of the dispatch block (with its allocations) in place of each `b dispatch`. No moves are added; all 397 handlers of `JS_CallInternal` get their own dispatch.
+- `=post-shared` (aarch64): the same, with the copies sharing one jump table (an `adr` to a table already emitted less than 1 MiB back).
+
+Apple M5 Pro, one worker, Cranelift:
+
+| | off | post | post-shared |
+| --- | --- | --- | --- |
+| raytrace ×40, instructions | 28.23 G | 28.03 G (-0.7%) | 28.01 G (-0.8%) |
+| raytrace ×40, time | 1.15-1.17 s | 1.13-1.15 s | 1.13-1.15 s |
+| typescript ×4, instructions | 100.20 G | 98.92 G (-1.3%) | 98.85 G (-1.3%) |
+| typescript ×4, time | 4.43-4.48 s | 4.35-4.42 s | 4.35-4.43 s |
+| code size | 3.02 MB | 3.57 MB (+18%) | 3.11 MB (+2.7%) |
+
+- The gain is only the one `b` per bytecode. Unlike LLVM (-3-5%), the copied dispatch keeps Cranelift's extra work: a constant stored to the stack and addresses computed whether the handler needs them or not.
+- Left off by default: about 1% for a 1,000-line patch to Cranelift's emission, on aarch64 only. `scripts/wasmtime-wast.sh` was not run with it on.
