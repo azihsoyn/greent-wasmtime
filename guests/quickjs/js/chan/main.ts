@@ -128,6 +128,16 @@ import { produce, sum, pong, nested, merge, selectSend, selectRecv, recvOne } fr
     console.log("strings", c.tryRecv()!.value, c.tryRecv()!.value, c.length);
 }
 
+// A send to an unbuffered channel where a recv() waits is done at once.
+{
+    const h = new Channel<number>();
+    const r = h.recv();
+    let done = false;
+    h.send(1).then(() => { done = true; });
+    await Promise.resolve();
+    console.log("handoff", done, (await r).value);
+}
+
 // A channel sent to a Web Worker.
 {
     const { Channel: C } = await import("qjs:channel");

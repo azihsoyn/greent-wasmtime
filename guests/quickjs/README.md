@@ -254,8 +254,8 @@ On an Apple M5 Pro (`js/chan/bench.ts`, 2 greent workers):
 
 | | time |
 | --- | --- |
-| round trip between the main thread and a task (two unbuffered channels) | 1.08 µs (a Worker's `postMessage` round trip: 0.7 µs) |
-| `send` and `recv` on one thread | 0.31 µs |
+| round trip between the main thread and a task (two unbuffered channels) | 1.08-1.11 µs (a Worker's `postMessage` round trip: 0.7 µs) |
+| `send` and `recv` on one thread | 0.28 µs |
 | `trySend` and `tryRecv` on one thread | 0.23 µs |
 | values from a task to the main thread (capacity 1,024) | 0.40 µs each, 0.34 µs with `trySend` / `tryRecv` first |
 | `trySend` and a `select` over two channels on one thread | 0.60 µs |
