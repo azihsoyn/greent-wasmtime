@@ -363,6 +363,20 @@ arm64 のランナーでのネイティブとの差（どちらも `ENABLE_DUMPS
 
 残りの差は `JS_CallInternal` の中にあり、原因は docs/13 と同じだ。命令を取り出すたびに `pc` をメモリに書いて読み直すことと、アドレスに wasm のメモリの先頭を足すこと。どちらも、1 か所直せば済む箇所は見つからなかった。
 
+Apple M5 Pro（greent のワーカー 1 本、LLVM。ネイティブは同じソースからビルド、3 回ずつ）:
+
+| | ネイティブ（goto） | ネイティブ（switch） | greent LLVM |
+| --- | --- | --- | --- |
+| Octane typescript ×4 | 3.64〜3.93 s | 3.78〜4.07 s | 4.08〜4.20 s（switch より +8%） |
+| raytrace ×40 | 0.74〜0.76 s | 0.77〜0.78 s | 1.02〜1.04 s（+34%） |
+
+差を縮めようと試したが、効かなかったもの:
+
+- NaN boxing をやめる（`-DJS_NAN_BOXING=0`）と、浮動小数点の多い raytrace でも 1.02〜1.03 s が 1.27〜1.29 s になった。typescript も遅くなっていた（docs/13）。
+- QuickJS を `-O2` でなく `-O3` でビルドする: raytrace は同じ、typescript は 1% 遅い。
+- Math の関数はネイティブより 14〜30% 遅い（呼び出し込みで sin が 29 ns 対 26 ns、pow が 51 ns 対 39 ns）。wasm には、ネイティブの libm が使う積和演算（FMA）が無い。greent のホスト関数で計算させると、呼び出しのほうが高くつく。
+
+
 ## 残り
 
 - Worker 1 個あたり約 118 KB の大半は、JS のランタイム 1 つ分だ。内訳は、ランタイムと atom で 20 KB、基本の組み込みで 20 KB、Promise、qjs:std/os、スタックなど。Worker ごとにランタイムを持つ限り、Worker は goroutine には届かない。軽い単位はタスクが受け持つ。

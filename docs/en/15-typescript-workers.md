@@ -363,6 +363,20 @@ Gap to native on an arm64 runner, both without dumps:
 
 The rest is in `JS_CallInternal`, from the same causes as in docs/13: `pc` is stored and reloaded at every dispatch, and the linear memory base is added to addresses. No single fix was found for those.
 
+On an Apple M5 Pro (one greent worker, LLVM; native built from the same source, three runs):
+
+| | native (goto) | native (switch) | greent LLVM |
+| --- | --- | --- | --- |
+| Octane typescript ×4 | 3.64-3.93 s | 3.78-4.07 s | 4.08-4.20 s (+8% over switch) |
+| raytrace ×40 | 0.74-0.76 s | 0.77-0.78 s | 1.02-1.04 s (+34%) |
+
+Tried for the gap, with no gain:
+
+- Without NaN boxing (`-DJS_NAN_BOXING=0`), raytrace (float heavy) takes 1.27-1.29 s instead of 1.02-1.03 s, as typescript was slower too (docs/13).
+- QuickJS built with `-O3` instead of `-O2`: raytrace the same, typescript 1% slower.
+- Math functions take 14-30% longer than natively (sin 29 ns against 26 ns, pow 51 against 39, with the call). wasm has no fused multiply-add, which native libm uses. Computing them in greent through a host import would cost more in the call than it saves.
+
+
 ## What is left
 
 - Most of the 118 KB per Worker is one JS runtime: 20 KB for the runtime and atoms, 20 KB for the basic intrinsics, then Promise, qjs:std/os, stacks and more. As long as every Worker has its own runtime, a Worker cannot get near a goroutine. Tasks are the light unit instead.
