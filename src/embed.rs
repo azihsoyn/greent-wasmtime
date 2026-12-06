@@ -1,0 +1,533 @@
+//! Running a wasi-threads module from another program (docs/16).
+//!
+//! [`Program::new`] compiles a module the way the `greent` CLI does;
+//! [`run`] runs one of its exports with the embedder's host functions and a
+//! state per thread ([`Embedder`]).
+
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use greent_wasi::WasiCtxBuilder;
+use wasmtime::{Caller, Config, Engine, Linker, Module, SharedMemory, Val};
+
+use crate::executor::Executor;
+use crate::runtime::{self, Embedding, Ending, ThreadHooks, ThreadState, Tuning};
+
+pub use crate::runtime::{Host, OnTrap, RunHandle, Stopped};
+
+/// The default preemption tick.
+pub const DEFAULT_TICK: Duration = Duration::from_millis(1);
+/// pingpong (200 threads, 16 workers): 256 shards still collide, 1024 and above are on par.
+pub const DEFAULT_PARKER_SHARDS: usize = 1024;
+/// How often parked green threads are checked for stack compaction; one parked
+/// for two checks has its fiber stack copied out and the pages returned to the OS.
+pub const DEFAULT_COMPACT: Duration = Duration::from_millis(100);
+/// Direct fiber-to-fiber switching is implemented for aarch64 and x86_64 unix
+/// (see patches/wasmtime-fiber-main-handoff.patch).
+pub const HANDOFF_SUPPORTED: bool = cfg!(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")));
+/// Spawned threads run the main thread's instance (docs/09). It needs the
+/// store context in the pinned register, which patched Wasmtime implements on
+/// aarch64 and x86_64.
+pub const SHARED_INSTANCE_SUPPORTED: bool = cfg!(any(target_arch = "aarch64", target_arch = "x86_64"));
+/// Address space reserved for a store's GC heap (see `Program::new`).
+const GC_HEAP_RESERVATION: u64 = 1 << 20;
+
+/// Which executor runs the green threads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecutorKind {
+    /// greent's M:N executor (the default).
+    Mn,
+    /// tokio's multi-threaded runtime, for comparison; only the CLI runs it.
+    Tokio,
+}
+
+/// How a [`Program`] is compiled and scheduled. The defaults are the CLI's.
+#[derive(Clone, Debug)]
+pub struct Options {
+    /// OS threads that run the green threads.
+    pub workers: usize,
+    /// The preemption tick.
+    pub tick: Duration,
+    pub executor: ExecutorKind,
+    /// Epoch interruption (preemption) at all (`GREENT_EPOCH`).
+    pub epoch: bool,
+    /// Preempt with a signal instead of epoch checks in the code (docs/10,
+    /// `GREENT_ASYNC_PREEMPTION`); needs `epoch` and the M:N executor.
+    pub async_preemption: bool,
+    /// Cache compiled code on disk like the Wasmtime CLI (`GREENT_CACHE`).
+    pub cache: bool,
+    /// Reuse fiber stacks (`GREENT_STACK_CACHE`).
+    pub stack_cache: bool,
+    /// How often parked threads' stacks are compacted; `None` turns it off (`GREENT_COMPACT_MS`).
+    pub compact: Option<Duration>,
+    /// Compile with LLVM (docs/12, `GREENT_LLVM`); needs the `llvm` feature.
+    pub llvm: bool,
+    pub llvm_verbose: bool,
+    /// With `llvm`: the guest memory at a fixed address (`GREENT_FIXED_MEMORY`).
+    pub fixed_memory: bool,
+    /// Keep the store context in the pinned register even without a shared instance (`GREENT_PINNED_REG`).
+    pub pinned_reg: bool,
+    /// Write a perf map (`GREENT_PERF_MAP`); needs the `perf-map` feature.
+    pub perf_map: bool,
+    pub tuning: Tuning,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Tuning {
+            reset_deadline_on_resume: true,
+            parker_shards: DEFAULT_PARKER_SHARDS,
+            trace_addrs: false,
+            reuse_instances: true,
+            handoff: HANDOFF_SUPPORTED,
+            release_guest_stacks: true,
+            shared_instance: SHARED_INSTANCE_SUPPORTED,
+            fixed_memory_base: 0,
+        }
+    }
+}
+
+/// Whether this build can preempt with signals.
+fn async_preemption_possible(epoch: bool, executor: ExecutorKind) -> bool {
+    #[cfg(unix)]
+    let supported = crate::preempt::SUPPORTED;
+    #[cfg(not(unix))]
+    let supported = false;
+    epoch && executor == ExecutorKind::Mn && supported
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            workers: std::thread::available_parallelism().map_or(1, |n| n.get()),
+            tick: DEFAULT_TICK,
+            executor: ExecutorKind::Mn,
+            epoch: true,
+            async_preemption: async_preemption_possible(true, ExecutorKind::Mn),
+            cache: true,
+            stack_cache: true,
+            compact: Some(DEFAULT_COMPACT),
+            llvm: false,
+            llvm_verbose: false,
+            fixed_memory: false,
+            pinned_reg: false,
+            perf_map: false,
+            tuning: Tuning::default(),
+        }
+    }
+}
+
+fn env_flag<T: std::str::FromStr>(name: &str, default: T) -> wasmtime::Result<T>
+where
+    T::Err: std::error::Error + Send + Sync + 'static,
+{
+    match std::env::var(name) {
+        Ok(v) => Ok(v.parse()?),
+        Err(_) => Ok(default),
+    }
+}
+
+impl Options {
+    /// The defaults, changed by the `GREENT_*` environment variables the CLI
+    /// reads (see the README).
+    pub fn from_env() -> wasmtime::Result<Options> {
+        let d = Options::default();
+        let tuning = Tuning {
+            reset_deadline_on_resume: env_flag("GREENT_RESET_DEADLINE", d.tuning.reset_deadline_on_resume)?,
+            parker_shards: env_flag("GREENT_PARKER_SHARDS", d.tuning.parker_shards)?,
+            trace_addrs: env_flag("GREENT_TRACE_ADDRS", d.tuning.trace_addrs)?,
+            reuse_instances: env_flag("GREENT_REUSE_INSTANCES", d.tuning.reuse_instances)?,
+            handoff: {
+                let on = env_flag("GREENT_HANDOFF", HANDOFF_SUPPORTED)?;
+                if on && !HANDOFF_SUPPORTED {
+                    wasmtime::bail!("GREENT_HANDOFF=true needs aarch64 or x86_64 unix");
+                }
+                on
+            },
+            // Takes effect only with the M:N executor and compaction.
+            release_guest_stacks: env_flag("GREENT_GUEST_STACK_RELEASE", d.tuning.release_guest_stacks)?,
+            shared_instance: env_flag("GREENT_SHARED_INSTANCE", d.tuning.shared_instance)?,
+            fixed_memory_base: 0,
+        };
+        let executor = match std::env::var("GREENT_EXECUTOR").as_deref() {
+            Err(_) | Ok("mn") => ExecutorKind::Mn,
+            Ok("tokio") => ExecutorKind::Tokio,
+            Ok(other) => wasmtime::bail!("GREENT_EXECUTOR must be mn or tokio, got {other}"),
+        };
+        let epoch = env_flag("GREENT_EPOCH", d.epoch)?;
+        let compact_ms: u64 = env_flag("GREENT_COMPACT_MS", DEFAULT_COMPACT.as_millis() as u64)?;
+        Ok(Options {
+            workers: d.workers,
+            tick: Duration::from_micros(env_flag("GREENT_TICK_US", DEFAULT_TICK.as_micros() as u64)?),
+            executor,
+            epoch,
+            async_preemption: env_flag("GREENT_ASYNC_PREEMPTION", async_preemption_possible(epoch, executor))?,
+            cache: env_flag("GREENT_CACHE", d.cache)?,
+            stack_cache: env_flag("GREENT_STACK_CACHE", d.stack_cache)?,
+            compact: (compact_ms > 0).then(|| Duration::from_millis(compact_ms)),
+            // Builds without the feature ignore these variables, as the CLI always did.
+            llvm: cfg!(feature = "llvm") && env_flag("GREENT_LLVM", d.llvm)?,
+            llvm_verbose: cfg!(feature = "llvm") && env_flag("GREENT_LLVM_VERBOSE", d.llvm_verbose)?,
+            fixed_memory: cfg!(feature = "llvm") && env_flag("GREENT_FIXED_MEMORY", d.fixed_memory)?,
+            pinned_reg: env_flag("GREENT_PINNED_REG", d.pinned_reg)?,
+            perf_map: cfg!(feature = "perf-map") && env_flag("GREENT_PERF_MAP", d.perf_map)?,
+            tuning,
+        })
+    }
+}
+
+/// A compiled module with its Engine, ready to [`run`] (several times, also
+/// at once). Holds the threads that tick preemption and, once a run needs
+/// it, the M:N executor; the executor's worker threads are not stopped when
+/// the `Program` is dropped (the ticker is).
+pub struct Program {
+    engine: Engine,
+    module: Module,
+    tuning: Tuning,
+    options: Options,
+    rewritten_atomics: usize,
+    ticking: Arc<AtomicBool>,
+    executor: OnceLock<Arc<Executor>>,
+}
+
+impl Program {
+    /// Rewrites the module's atomics (`rewrite`), configures the Engine as
+    /// the CLI does, compiles the module and installs signal preemption.
+    /// `wasm` may also be WAT text.
+    pub fn new(options: &Options, wasm: &[u8]) -> wasmtime::Result<Program> {
+        let mut tuning = options.tuning;
+        let rewritten = crate::rewrite::rewrite(&wat::parse_bytes(wasm)?)?;
+
+        let mut config = Config::new();
+        config.wasm_threads(true).shared_memory(true).wasm_exceptions(true).epoch_interruption(options.epoch);
+        // Each thread's store of a module with exception tags gets a GC heap at
+        // instantiation. Wasmtime's default reserves 4 GiB of address space for it,
+        // and unmapping that at every thread's exit serializes spawns across
+        // workers (TLB shootdowns). Exceptions need little: 1 MiB that may move.
+        config
+            .gc_heap_reservation(GC_HEAP_RESERVATION)
+            .gc_heap_guard_size(0)
+            .gc_heap_reservation_for_growth(GC_HEAP_RESERVATION)
+            .gc_heap_may_move(true);
+        // Stage 1 of docs/09: generated code reads the store context, and the
+        // mutable globals kept in it, through the pinned register (x21 / r15).
+        // Sharing the instance needs the store context in the pinned register.
+        if tuning.shared_instance || options.pinned_reg {
+            config.pinned_store_context(true);
+        }
+        // docs/10: no epoch checks in compiled code; the ticker signals the
+        // workers instead. Needs the M:N executor.
+        if options.async_preemption {
+            if !async_preemption_possible(options.epoch, options.executor) {
+                wasmtime::bail!(
+                    "GREENT_ASYNC_PREEMPTION needs aarch64 or x86_64 (Linux or macOS), epochs and the mn executor"
+                );
+            }
+            config.async_preemption(true);
+        }
+        // Defined functions compiled by LLVM where possible (docs/12).
+        if options.llvm {
+            #[cfg(feature = "llvm")]
+            {
+                config.external_function_compiler(Arc::new(greent_llvm::LlvmCompiler { verbose: options.llvm_verbose }));
+                // The guest memory at a fixed address, its base a constant in LLVM's
+                // code; the cache keeps that code apart from code without it.
+                if options.fixed_memory {
+                    tuning.fixed_memory_base = runtime::FIXED_MEMORY_BASE;
+                    greent_llvm::FIXED_MEMORY_BASE.store(runtime::FIXED_MEMORY_BASE as u64, Ordering::Relaxed);
+                    config.module_version(wasmtime::ModuleVersionStrategy::Custom(format!(
+                        "greent-fixed-memory-{:#x}",
+                        runtime::FIXED_MEMORY_BASE
+                    )))?;
+                }
+            }
+            #[cfg(not(feature = "llvm"))]
+            wasmtime::bail!("LLVM compilation needs greent built with --features llvm");
+        }
+        // Compiled code is cached on disk the way the Wasmtime CLI does (same
+        // default location), so a second run skips compilation.
+        if options.cache {
+            config.cache(Some(wasmtime::Cache::from_file(None)?));
+        }
+        if options.stack_cache {
+            let cache = Arc::new(crate::stack_cache::StackCache::default());
+            config.with_host_stack(Arc::new(crate::stack_cache::CachedStackCreator(cache)));
+        }
+        if options.perf_map {
+            #[cfg(feature = "perf-map")]
+            config.profiler(wasmtime::ProfilingStrategy::PerfMap);
+            #[cfg(not(feature = "perf-map"))]
+            wasmtime::bail!("a perf map needs greent built with --features perf-map");
+        }
+        let engine = Engine::new(&config)?;
+        let module = Module::new(&engine, &rewritten.wasm)?;
+        #[cfg(unix)]
+        if options.async_preemption {
+            crate::preempt::install(module.function_body_ranges())?;
+            // The signal handler keeps telling wasm code by these addresses.
+            std::mem::forget(module.clone());
+        }
+        // A shared instance resets a reused thread's state (`reset_shared_module`);
+        // an instance per thread cannot, so it is reused only when nothing carries over.
+        let reuse_needs_reset = !rewritten.reusable_instances;
+        // An exception object lives in a store's GC heap, and a shared instance
+        // runs every thread against the main store's.
+        if tuning.shared_instance && rewritten.uses_exceptions {
+            tuning.shared_instance = false;
+        }
+        if tuning.shared_instance
+            && let Err(why) = module.check_shareable_instance()
+        {
+            eprintln!("greent: not sharing the instance between threads: {why}");
+            tuning.shared_instance = false;
+        }
+        if reuse_needs_reset && !tuning.shared_instance {
+            tuning.reuse_instances = false;
+        }
+
+        let ticking = Arc::new(AtomicBool::new(true));
+        {
+            let (engine, ticking, tick) = (engine.clone(), ticking.clone(), options.tick);
+            std::thread::Builder::new().name("greent-epoch".into()).spawn(move || {
+                while ticking.load(Ordering::Relaxed) {
+                    std::thread::sleep(tick);
+                    engine.increment_epoch();
+                }
+            })?;
+        }
+        Ok(Program {
+            engine,
+            module,
+            tuning,
+            options: options.clone(),
+            rewritten_atomics: rewritten.replaced,
+            ticking,
+            executor: OnceLock::new(),
+        })
+    }
+
+    pub fn engine(&self) -> &Engine {
+        &self.engine
+    }
+
+    pub fn module(&self) -> &Module {
+        &self.module
+    }
+
+    pub fn options(&self) -> &Options {
+        &self.options
+    }
+
+    /// The scheduler knobs after `new` adjusted them to the module (no
+    /// shared instance with exception tags, no instance reuse without a reset).
+    pub fn tuning(&self) -> Tuning {
+        self.tuning
+    }
+
+    /// The tuning a run on `executor` uses: releasing guest stacks needs
+    /// the M:N executor with compaction.
+    pub fn run_tuning(&self, executor: ExecutorKind) -> Tuning {
+        let release = executor == ExecutorKind::Mn && self.tuning.release_guest_stacks && self.options.compact.is_some();
+        Tuning { release_guest_stacks: release, ..self.tuning }
+    }
+
+    /// How many atomic instructions `rewrite` replaced with host calls.
+    pub fn rewritten_atomics(&self) -> usize {
+        self.rewritten_atomics
+    }
+
+    /// Starts the thread that preempts green threads running wasm with
+    /// signals, if the program uses that, until the `Program` is dropped.
+    pub fn start_preemption(&self, ex: &Arc<Executor>) {
+        #[cfg(unix)]
+        if self.options.async_preemption {
+            let (ex, ticking, tick) = (ex.clone(), self.ticking.clone(), self.options.tick);
+            let _ = std::thread::Builder::new().name("greent-preempt".into()).spawn(move || {
+                while ticking.load(Ordering::Relaxed) {
+                    std::thread::sleep(tick);
+                    ex.preempt_running();
+                }
+            });
+        }
+        #[cfg(not(unix))]
+        let _ = ex;
+    }
+
+    /// The M:N executor `run` uses, created with the first run.
+    fn executor(&self) -> wasmtime::Result<&Arc<Executor>> {
+        if self.options.executor != ExecutorKind::Mn {
+            wasmtime::bail!("embed::run needs the mn executor");
+        }
+        Ok(self.executor.get_or_init(|| {
+            let ex = Executor::new(self.options.workers, self.options.compact);
+            self.start_preemption(&ex);
+            ex
+        }))
+    }
+}
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        self.ticking.store(false, Ordering::Relaxed);
+    }
+}
+
+/// The embedder's side of a run: host functions and a state per thread.
+pub trait Embedder: Send + Sync + 'static {
+    /// The embedder's state for one guest thread, reached from host
+    /// functions with [`Host::thread`].
+    type Thread: Send + 'static;
+
+    /// Defines the embedder's host functions. Called after greent's own
+    /// (WASI, wasi-threads, `ayu:*`), which these may shadow.
+    fn link(&self, linker: &mut Linker<Host>) -> wasmtime::Result<()>;
+
+    /// Called once the run is set up, before the entry starts: the handle
+    /// stops the run or calls into it from other OS threads.
+    fn started(&self, _run: &RunHandle) {}
+
+    /// Inside `parent`'s `wasi.thread-spawn` call: the new thread's state.
+    /// `None` makes the spawn fail (it returns -1 to the guest).
+    fn spawn(&self, parent: &mut Self::Thread, tid: i32) -> Option<Self::Thread>;
+
+    /// A spawned thread trapped (not on `proc_exit` or a stop). `Exit` ends
+    /// the run with the error, stopping the other threads; `Continue` ends
+    /// only this thread.
+    fn thread_trapped(&self, _thread: &mut Self::Thread, _memory: &SharedMemory, _error: &wasmtime::Error) -> OnTrap {
+        OnTrap::Exit
+    }
+
+    /// A spawned thread has ended (returned, trapped, or stopped).
+    fn thread_done(&self, _thread: Self::Thread) {}
+}
+
+/// `Embedder` with its thread type erased.
+struct Adapter<E>(Arc<E>);
+
+fn state<T: 'static>(t: &mut (dyn std::any::Any + Send)) -> &mut T {
+    t.downcast_mut::<T>().expect("a thread's state has the embedder's thread type")
+}
+
+impl<E: Embedder> ThreadHooks for Adapter<E> {
+    fn link(&self, linker: &mut Linker<Host>) -> wasmtime::Result<()> {
+        self.0.link(linker)
+    }
+
+    fn started(&self, run: RunHandle) {
+        self.0.started(&run);
+    }
+
+    fn spawn(&self, parent: &mut (dyn std::any::Any + Send), tid: i32) -> Option<ThreadState> {
+        let child = self.0.spawn(state::<E::Thread>(parent), tid)?;
+        Some(Box::new(child))
+    }
+
+    fn trapped(&self, thread: &mut (dyn std::any::Any + Send), memory: &SharedMemory, error: &wasmtime::Error) -> OnTrap {
+        self.0.thread_trapped(state::<E::Thread>(thread), memory, error)
+    }
+
+    fn done(&self, thread: ThreadState) {
+        if let Ok(t) = thread.downcast::<E::Thread>() {
+            self.0.thread_done(*t);
+        }
+    }
+}
+
+/// Why a run ended.
+#[derive(Debug)]
+pub enum End {
+    /// The entry returned (other threads may still run; see [`run`]).
+    Returned,
+    /// A thread called `proc_exit` with this status.
+    Exit(i32),
+    /// The main thread trapped, or a spawned thread did and `thread_trapped`
+    /// said `Exit`.
+    Trap(wasmtime::Error),
+    /// [`RunHandle::stop`] was called.
+    Stopped,
+}
+
+pub struct Outcome<T> {
+    /// The entry's results; empty unless it returned.
+    pub results: Vec<Val>,
+    /// The main thread's state, back from the run.
+    pub main: T,
+    pub end: End,
+    /// The run, for stopping threads still running after the entry returned.
+    pub run: RunHandle,
+}
+
+/// Runs the export `entry` with `args` on a new instance, as the main thread
+/// (tid 0) with the state `main`, and returns when:
+/// - the entry returns ([`End::Returned`]); spawned threads that still run go
+///   on until they end or `outcome.run.stop()` is called;
+/// - a thread calls `proc_exit` ([`End::Exit`]) or traps with `Exit`
+///   ([`End::Trap`]): the other threads are stopped;
+/// - the run is stopped ([`End::Stopped`]).
+///
+/// In every case `run` returns only once the main thread has ended. Must not be
+/// called from one of the program's own green threads.
+pub fn run<E: Embedder>(
+    program: &Program,
+    embedder: Arc<E>,
+    main: E::Thread,
+    wasi: WasiCtxBuilder,
+    entry: &str,
+    args: &[Val],
+) -> wasmtime::Result<Outcome<E::Thread>> {
+    match program.module.get_export(entry) {
+        Some(wasmtime::ExternType::Func(_)) => {}
+        _ => wasmtime::bail!("the module exports no function `{entry}`"),
+    }
+    let ex = program.executor()?;
+    let embedding = Embedding {
+        hooks: Arc::new(Adapter(embedder)),
+        main: Box::new(main),
+        entry: entry.to_string(),
+        args: args.to_vec(),
+        async_preemption: program.options.async_preemption,
+        tick: program.options.tick,
+    };
+    let backend = runtime::Backend::Mn(ex.clone());
+    let tuning = program.run_tuning(ExecutorKind::Mn);
+    let end = ex.block_on(runtime::run_embedded(
+        program.engine.clone(),
+        program.module.clone(),
+        &wasi,
+        tuning,
+        backend,
+        embedding,
+    ))?;
+    let main = end
+        .main
+        .expect("the main thread's state comes back")
+        .downcast::<E::Thread>()
+        .map(|b| *b)
+        .unwrap_or_else(|_| panic!("the main thread's state has the embedder's thread type"));
+    let end_reason = match end.ending {
+        Ending::Returned => End::Returned,
+        Ending::Exit(code) => End::Exit(code),
+        Ending::Stopped => End::Stopped,
+        Ending::Trap => End::Trap(end.trap.unwrap_or_else(|| wasmtime::Error::msg("a guest thread trapped"))),
+    };
+    Ok(Outcome { results: end.results, main, end: end_reason, run: end.run })
+}
+
+/// Suspends only the calling green thread until `fut` completes; its worker
+/// runs other green threads meanwhile. Fails with [`Stopped`] if the run is
+/// stopped first.
+pub fn block_on<F: Future + Send>(caller: &mut Caller<'_, Host>, fut: F) -> wasmtime::Result<F::Output> {
+    runtime::block_on_stoppable(caller, fut)
+}
+
+/// Runs `f` on a pool of OS threads and suspends the calling green thread
+/// until it returns. If the run is stopped meanwhile, the green thread traps
+/// with [`Stopped`] at once and `f` runs on to its end, its result dropped.
+pub fn blocking<R: Send + 'static>(
+    caller: &mut Caller<'_, Host>,
+    f: impl FnOnce() -> R + Send + 'static,
+) -> wasmtime::Result<R> {
+    block_on(caller, greent_wasi::blocking::run(f))
+}

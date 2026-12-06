@@ -1,0 +1,114 @@
+# ライブラリとして組み込む（2026-12-06）
+
+## 目的
+
+Ayu の CLI（`ayu run`）が、スレッドを使う Ayu のモジュールを greent で動かせるようにする。そのために、greent をライブラリとして呼べる API（`greent_wasmtime::embed`、`src/embed.rs`）を足した。
+
+Ayu のモジュール（ayu-lang SPEC §8.4）は次のものを使う。
+- 共有メモリの import `env.memory`、`wasi.thread-spawn`、export `wasi_thread_start`
+- スレッドごとの mutable global（そのためスレッドごとにインスタンスを作る）
+- Wasm の例外
+- 組み込む側が定義する host import `ayu:*`
+- 入口の export `main`、引数を取る別の export（テストなど）
+
+CLI（`src/main.rs`）も同じ `Program` / `Options` を使うようにした。Engine を設定する経路は 1 つで、CLI の動きと環境変数は変わらない。
+
+## API
+
+```rust
+use greent_wasmtime::{Embedder, End, Host, OnTrap, Options, Program, RunHandle, run, block_on, blocking};
+use greent_wasmtime::wasmtime;            // パッチを当てた Wasmtime（組み込む側もこれを使う）
+use greent_wasmtime::greent_wasi::WasiCtxBuilder;
+
+let program = Program::new(&Options::default(), &wasm)?;   // wasm は WAT でもよい
+let out = run(&program, Arc::new(MyEmbedder), main_state, WasiCtxBuilder::new(), "main", &[])?;
+```
+
+| 名前 | 内容 |
+| --- | --- |
+| `Options` | ワーカー数、tick、LLVM、キャッシュ、`Tuning` など。`Default` は CLI の既定値（ワーカー数は CPU の数）。`Options::from_env()` は CLI と同じ `GREENT_*` 環境変数を読む |
+| `Program::new(&options, wasm)` | atomic 命令の書き換え（`rewrite`）、CLI と同じ Engine の設定、`Module` のコンパイル、シグナルによるプリエンプションの登録を行う。`engine()` と `module()` で中身を取れる。同じ `Program` で `run` を何度でも（同時にも）呼べる |
+| `trait Embedder` | 組み込む側の host 関数と、スレッドごとの状態（`type Thread`） |
+| `run(&program, embedder, main, wasi, entry, args)` | export `entry` を新しいインスタンスで、メインスレッド（tid 0）として呼ぶ。`Outcome { results, main, end, run }` を返す |
+| `Host::thread::<T>()` / `tid()` / `memory()` / `run_handle()` | host 関数の中から、そのスレッドの状態、tid、共有メモリ、実行のハンドルを取る |
+| `block_on(&mut caller, fut)` | そのグリーンスレッドだけを止めて `fut` を待つ。ワーカーはその間ほかのスレッドを動かす |
+| `blocking(&mut caller, f)` | `f` を OS スレッドのプール（greent-wasi のもの）で動かし、終わるまでそのグリーンスレッドだけを止める |
+| `RunHandle::stop()` | 実行中のすべてのスレッドを止める（後述） |
+| `RunHandle::call_aside(state, entry, args)` | 同じモジュールの新しいインスタンスで、同じ共有メモリに対して export を呼ぶ。`call_aside_async` は Future を返す |
+
+`Embedder` の関数:
+
+| 関数 | 呼ばれる時 |
+| --- | --- |
+| `link(&mut Linker<Host>)` | greent 自身の定義（WASI、wasi-threads、`ayu:*`）の後。`allow_shadowing` を有効にしてあるので、greent の定義を上書きできる |
+| `started(&RunHandle)` | 実行の準備ができて、入口を呼ぶ前。ハンドルを保存しておけば、ほかの OS スレッドから止めたり `call_aside` したりできる |
+| `spawn(&mut parent, tid) -> Option<Thread>` | 親スレッドの `wasi.thread-spawn` の中。子の状態を返す。`None` なら spawn は -1 を返す |
+| `thread_trapped(&mut thread, &SharedMemory, &Error) -> OnTrap` | spawn したスレッドがトラップした時（`proc_exit` と停止は除く）。既定は `OnTrap::Exit` |
+| `thread_done(thread)` | spawn したスレッドが終わった時（戻った、トラップした、止められた、のどれでも） |
+
+## スレッドの状態は型を消して持つ
+
+`Host` は組み込む側の状態を `Box<dyn Any + Send>` で持つ。`Host::thread::<T>()` はそれを `T` にダウンキャストする。型が違えば、型の名前を付けて panic する。`Embedder` の関連型は内部のアダプタ（オブジェクト安全なトレイト）で包む。そのため greent の `Linker<Host>` と greent-wasi はジェネリックにならず、CLI の経路も変わらない。
+
+メインスレッドの状態は `run` の引数で渡し、`Outcome::main` で返ってくる。spawn したスレッドの状態は `spawn` で作られ、`thread_done` に渡される。
+
+## 終わり方
+
+`run` は次のどれかで戻る。どの場合も、メインスレッドが終わるまで待ってから戻る。
+
+| `End` | 条件 | ほかのスレッド |
+| --- | --- | --- |
+| `Returned` | 入口が戻った。`results` に戻り値が入る | 動き続ける。止めるには `outcome.run.stop()` |
+| `Exit(code)` | どれかのスレッドが `proc_exit` を呼んだ | 止める |
+| `Trap(error)` | メインスレッドがトラップした、または spawn したスレッドがトラップして `thread_trapped` が `Exit` を返した | 止める |
+| `Stopped` | `RunHandle::stop()` が呼ばれた | 止める |
+
+最初に起きた理由が勝つ。入口が戻った後に別のスレッドが `proc_exit` を呼ぶかトラップして `Exit` になった場合も、残りのスレッドを止める。CLI は入口が戻るとプロセスを終えるので、この区別は CLI では見えない。CLI の spawn したスレッドのトラップは、これまでどおりプログラムを終える（`thread_trapped` は無い）。
+
+## 停止
+
+`stop()` は止めるフラグを立て、待っているスレッドをすべて起こす。
+
+- `memory.atomic.wait` で待っているスレッドは、parker の全シャードから取り出して起こす（`Parker::wake_all`）。起きたスレッドはフラグを見て `Stopped` でトラップする。待つ側はシャードのロックの中で値を比べる時にフラグも見るので、`stop()` と同時に待ち始めたスレッドも取りこぼさない。
+- `block_on`（WASI の `poll_oneoff` や `fd_read` などを含む）で止まっているスレッドは、`tokio::sync::Notify` で起こす。これは組み込んだ実行だけで、CLI では使わない（I/O を待つたびに Notify のロックを取らないため）。
+- wasm を実行中のスレッドは、次のプリエンプションで止まる。epoch のチェックがあるコード（`async_preemption: false`）では、epoch のコールバックが `Stopped` を返してトラップする。シグナルによるプリエンプション（既定）では、シグナルからトラップを起こせない（Wasmtime がプロセスを abort する）。そこでスレッドを「凍らせる」。コールバックの中でスレッドの終わり（`thread_done`、メインスレッドなら `run` への結果）を報告し、二度と完了しない Future で yield する。そのスレッドの Store とファイバーのスタックは解放されない。
+- 止めた後、greent は wasm を実行中のスレッドが残っている間、tick ごとにすべてのワーカーへシグナルを送る。通常のティッカーは、ほかに待っているタスクがある時しか送らないため。
+- `wasi.thread-spawn`、`sched_yield`、待ちから戻った時も、フラグを見て `Stopped` でトラップする。
+
+`stop()` は何度呼んでもよく、どの OS スレッドからでも、host 関数の中からでも呼べる。
+
+## call_aside
+
+`ayu_ready` のような、`main` の実行中に別に呼ぶ関数のための API。同じモジュールの新しいインスタンスを作り、同じ共有メモリに対して export を呼ぶ。新しいインスタンスの global は初期値になる。
+
+- 専用のグリーンスレッドで動く。`call_aside` は呼んだ OS スレッドを止めて結果を待つ。host 関数の中からは `block_on(&mut caller, run.call_aside_async(...))` を使う（`call_aside` はワーカーを止めてしまう）。
+- 引数の状態は、そのグリーンスレッドの `Host::thread` になり、結果と一緒に返ってくる。
+- トラップは結果のエラーになり、実行は終わらない（`thread_trapped` も呼ばない）。
+- 実行が止められた後は `Stopped` のエラーになる。`run` が戻った後でも、止められていなければ呼べる。
+
+## 制限
+
+- `blocking` の `f` は止められない。`stop()` でグリーンスレッドはすぐにトラップするが、`f` は OS スレッドで最後まで動き、結果は捨てられる。
+- `block_on` を使わずに長く戻らない host 関数の中にいるスレッドは、戻るまで止まらない。メインスレッドがそうなら、`run` も戻らない。
+- シグナルによるプリエンプションで止めたスレッドは、Store、ファイバーのスタック、待ちの Future をプロセスが終わるまで持ち続ける。
+- 例外のタグを持つモジュール（Ayu のモジュール）は、インスタンスを共有しない（docs/09）。スレッドごとの global があるモジュールは、インスタンスも再利用しない。
+- `Val` の参照型（`funcref`、`externref` など）は、引数にも戻り値にも使えない。数値型だけを想定している。
+- 実行ごとに共有の状態（parker の 1,024 シャードなど、約 130 KB と WASI のコンテキスト）をリークする。グリーンスレッドの `Host` がそれを参照カウント無しで借りるため。
+- `Program` は、最初の `run` で M:N のエグゼキュータを作る。そのワーカースレッドは、`Program` を drop しても止まらない（ティッカーは止まる）。シグナルによるプリエンプションを使う `Program` のコードも、シグナルハンドラがアドレスで判定するので解放しない。
+- `run` は M:N のエグゼキュータだけで動く（`ExecutorKind::Tokio` は CLI だけ）。`run` を greent のグリーンスレッドの中から呼んではいけない。
+
+## 性能
+
+CLI の経路で増えたのは、待ちの比較と待ちから戻った時のフラグの読み込み 1 回ずつ、spawn での読み込み 1 回と分岐 1 つ、tick ごとのコールバックでの読み込み 1 回。parker と waiter には手を入れていない（`wake_all` を足しただけ）。
+
+## テスト
+
+`tests/embed.rs`。WAT のモジュールと小さい `Embedder` で次を確かめる。
+- host 関数が `Host::thread` を読む。`spawn` が親から子の名前を付ける（"0.1"、"0.1.1"、"0.2"）。組み込む側の `ayu:clock.monotonic` が greent のものを上書きする
+- `thread_trapped` が `Continue` なら、トラップしたスレッドだけが終わり、メインスレッドは普通に戻る。`Exit` なら `End::Trap` で終わり、待っていたメインスレッドも止まる
+- `atomic.wait` で待つスレッドと、ループで回り続けるスレッド（メインスレッドを含む）がいる状態で、host 関数から `stop()` を呼ぶと、`run` がすぐに `End::Stopped` で戻り、全スレッドの `thread_done` が呼ばれる。シグナルによるプリエンプションと epoch のチェックの両方で
+- メインスレッドが書いたメモリを、host 関数の中の `call_aside_async` と、外の OS スレッドからの `call_aside` で読む
+- ワーカー 1 個で 5 本のスレッドが `blocking` で 300 ms 眠ると、全体が約 300 ms で終わる
+- 引数と複数の戻り値を持つ入口、同じ `Program` での 2 回目の実行、無い入口のエラー
+
+`tests/parker.rs` に `wake_all` のテストも足した。

@@ -1,0 +1,114 @@
+# Embedding greent as a library (2026-12-06)
+
+## Goal
+
+Let the Ayu CLI (`ayu run`) run Ayu's threaded modules on greent. For that, greent got an API that other programs call as a library (`greent_wasmtime::embed`, `src/embed.rs`).
+
+Ayu's modules (ayu-lang SPEC §8.4) use:
+- the shared memory import `env.memory`, `wasi.thread-spawn` and the export `wasi_thread_start`
+- mutable globals per thread (so every thread gets an instance of its own)
+- Wasm exceptions
+- host imports `ayu:*` defined by the embedder
+- the entry export `main`, and other exports that take arguments (tests, for example)
+
+The CLI (`src/main.rs`) now uses the same `Program` / `Options`. There is one path that configures the Engine, and the CLI's behaviour and environment variables are unchanged.
+
+## API
+
+```rust
+use greent_wasmtime::{Embedder, End, Host, OnTrap, Options, Program, RunHandle, run, block_on, blocking};
+use greent_wasmtime::wasmtime;            // the patched Wasmtime (embedders use this one too)
+use greent_wasmtime::greent_wasi::WasiCtxBuilder;
+
+let program = Program::new(&Options::default(), &wasm)?;   // wasm may also be WAT
+let out = run(&program, Arc::new(MyEmbedder), main_state, WasiCtxBuilder::new(), "main", &[])?;
+```
+
+| name | what it does |
+| --- | --- |
+| `Options` | workers, tick, LLVM, cache, `Tuning` and so on. `Default` gives the CLI's defaults (workers = the number of CPUs); `Options::from_env()` reads the same `GREENT_*` environment variables as the CLI |
+| `Program::new(&options, wasm)` | rewrites the atomics (`rewrite`), configures the Engine as the CLI does, compiles the `Module` and registers it for signal preemption. `engine()` and `module()` give access to them. One `Program` can `run` any number of times, also at once |
+| `trait Embedder` | the embedder's host functions and its state per thread (`type Thread`) |
+| `run(&program, embedder, main, wasi, entry, args)` | calls the export `entry` on a new instance as the main thread (tid 0); returns `Outcome { results, main, end, run }` |
+| `Host::thread::<T>()` / `tid()` / `memory()` / `run_handle()` | from a host function: the thread's state, its tid, the shared memory, a handle on the run |
+| `block_on(&mut caller, fut)` | waits for `fut`, suspending only that green thread; its worker runs other threads meanwhile |
+| `blocking(&mut caller, f)` | runs `f` on a pool of OS threads (greent-wasi's) and suspends only that green thread until it returns |
+| `RunHandle::stop()` | stops every thread of the run (below) |
+| `RunHandle::call_aside(state, entry, args)` | calls an export on a new instance of the same module, against the same shared memory; `call_aside_async` returns a future |
+
+The `Embedder` functions:
+
+| function | called |
+| --- | --- |
+| `link(&mut Linker<Host>)` | after greent's own definitions (WASI, wasi-threads, `ayu:*`), with `allow_shadowing` on, so it can replace them |
+| `started(&RunHandle)` | when the run is set up, before the entry is called. Keeping the handle lets other OS threads stop the run or `call_aside` |
+| `spawn(&mut parent, tid) -> Option<Thread>` | inside the parent's `wasi.thread-spawn`: the child's state. `None` makes the spawn return -1 |
+| `thread_trapped(&mut thread, &SharedMemory, &Error) -> OnTrap` | when a spawned thread traps (not on `proc_exit` or a stop). The default is `OnTrap::Exit` |
+| `thread_done(thread)` | when a spawned thread has ended (returned, trapped or stopped) |
+
+## The thread state is type-erased
+
+`Host` keeps the embedder's state as a `Box<dyn Any + Send>`; `Host::thread::<T>()` downcasts it to `T` and panics, naming the type, if it is another one. The `Embedder`'s associated type is wrapped in an internal adapter (an object-safe trait), so greent's `Linker<Host>` and greent-wasi stay non-generic, and the CLI's path is unchanged.
+
+The main thread's state goes in as an argument of `run` and comes back in `Outcome::main`. A spawned thread's state is made by `spawn` and handed to `thread_done`.
+
+## How a run ends
+
+`run` returns on one of these, and in every case only after the main thread has ended.
+
+| `End` | when | other threads |
+| --- | --- | --- |
+| `Returned` | the entry returned; `results` holds its results | keep running; `outcome.run.stop()` stops them |
+| `Exit(code)` | a thread called `proc_exit` | stopped |
+| `Trap(error)` | the main thread trapped, or a spawned thread trapped and `thread_trapped` returned `Exit` | stopped |
+| `Stopped` | `RunHandle::stop()` was called | stopped |
+
+The first reason wins. When another thread calls `proc_exit`, or traps with `Exit`, after the entry has returned, the remaining threads are stopped too. The CLI exits the process when the entry returns, so none of this shows there; a trap in a spawned thread still ends the program as before (the CLI has no `thread_trapped`).
+
+## Stopping
+
+`stop()` sets a flag and wakes every waiting thread.
+
+- Threads in `memory.atomic.wait` are taken out of every parker shard and woken (`Parker::wake_all`); they see the flag and trap with `Stopped`. A waiter checks the flag together with the value, under its shard's lock, so a thread that starts waiting while `stop()` runs is not missed.
+- Threads suspended in `block_on` (including WASI's `poll_oneoff`, `fd_read` and so on) are woken through a `tokio::sync::Notify`. Only embedded runs do this, not the CLI, so waiting for I/O does not take the Notify's lock.
+- A thread running wasm stops at its next preemption. With epoch checks in the code (`async_preemption: false`) the epoch callback returns `Stopped`, which traps. With signal preemption (the default) a trap cannot be raised from the signal (Wasmtime aborts the process), so the thread is frozen instead: the callback reports the thread's end (`thread_done`, or the main thread's result to `run`) and yields on a future that never completes. That thread's Store and fiber stack are not freed.
+- After a stop, greent signals every worker each tick while threads that may run wasm remain, because the normal ticker signals only when other tasks wait.
+- `wasi.thread-spawn`, `sched_yield` and the return from a wait also check the flag and trap with `Stopped`.
+
+`stop()` may be called any number of times, from any OS thread, also inside a host function.
+
+## call_aside
+
+For functions such as `ayu_ready`, called separately while `main` runs. A new instance of the same module is created and the export is called against the same shared memory; the new instance's globals start at their initial values.
+
+- It runs on a green thread of its own. `call_aside` blocks the calling OS thread until the result is there. Inside a host function, use `block_on(&mut caller, run.call_aside_async(...))` (`call_aside` would block the worker).
+- The state passed in is that green thread's `Host::thread`, and comes back with the result.
+- A trap becomes the result's error and does not end the run (`thread_trapped` is not called).
+- Once the run is stopped it fails with `Stopped`. After `run` returned it still works unless the run was stopped.
+
+## Limits
+
+- `blocking`'s `f` cannot be stopped: on `stop()` the green thread traps at once, but `f` runs to its end on its OS thread and its result is dropped.
+- A thread inside a host function that does not return for a long time without using `block_on` does not stop until it returns. If that is the main thread, `run` does not return either.
+- A thread stopped under signal preemption keeps its Store, fiber stack and waiting future until the process exits.
+- A module with exception tags (Ayu's modules) does not share its instance between threads (docs/09), and a module with per-thread globals does not reuse instances either.
+- Reference types in `Val` (`funcref`, `externref`, ...) cannot be arguments or results; only numeric types are expected.
+- Each run leaks its shared state (the parker's 1,024 shards, about 130 KB, and the WASI context), because every green thread's `Host` borrows it without reference counting.
+- A `Program` creates its M:N executor on the first `run`; dropping the `Program` does not stop the executor's worker threads (it stops the ticker). The code of a `Program` that uses signal preemption is never freed either, since the signal handler recognizes wasm by its addresses.
+- `run` needs the M:N executor (`ExecutorKind::Tokio` is for the CLI only), and must not be called from inside one of greent's green threads.
+
+## Performance
+
+What the CLI's path gained: one load of the flag in each wait's comparison and after each wait returns, one load and one branch per spawn, and one load per tick in the epoch callback. The parker and the waiter are unchanged apart from the new `wake_all`.
+
+## Tests
+
+`tests/embed.rs` checks, with WAT modules and a small `Embedder`:
+- a host function reads `Host::thread`; `spawn` names children from their parent ("0.1", "0.1.1", "0.2"); the embedder's `ayu:clock.monotonic` replaces greent's
+- with `Continue` from `thread_trapped` only the trapping thread ends and the main thread returns normally; with `Exit` the run ends with `End::Trap` and the waiting main thread is stopped too
+- with threads waiting in `atomic.wait` and threads spinning in a loop (the main thread among them), `stop()` from a host function makes `run` return promptly with `End::Stopped`, and `thread_done` is called for every thread; with signal preemption and with epoch checks
+- memory written by the main thread is read through `call_aside_async` inside a host function and through `call_aside` from an outside OS thread
+- with one worker, five threads that sleep 300 ms in `blocking` finish in about 300 ms
+- an entry with arguments and several results, a second run of the same `Program`, and the error for a missing entry
+
+`tests/parker.rs` also got a test of `wake_all`.

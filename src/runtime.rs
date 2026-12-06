@@ -3,16 +3,17 @@
 //! `__stack_pointer` / `__tls_base` are per-instance globals that wasi-libc's
 //! `wasi_thread_start` points at the stack and TLS block `pthread_create` allocated.
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
-use wasmtime::{AsContextMut, Caller, Engine, ExternType, InstancePre, Linker, Module, SharedMemory, Store, UpdateDeadline};
+use wasmtime::{AsContextMut, Caller, Engine, ExternType, InstancePre, Linker, Module, SharedMemory, Store, UpdateDeadline, Val};
 
 use greent_wasi::{BoxFuture, GuestMemory, WasiCtx, WasiCtxBuilder, WasiView};
 
@@ -154,6 +155,66 @@ impl std::fmt::Display for ProcExit {
 
 impl std::error::Error for ProcExit {}
 
+/// The error a green thread traps with when its run is stopped
+/// ([`RunHandle::stop`]).
+#[derive(Debug)]
+pub struct Stopped;
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the run was stopped")
+    }
+}
+
+impl std::error::Error for Stopped {}
+
+/// What a trap in a spawned thread does to the run (`Embedder::thread_trapped`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnTrap {
+    /// The run ends, as wasi-threads specifies: every other thread is stopped.
+    Exit,
+    /// Only this thread ends; the others go on.
+    Continue,
+}
+
+/// How a run ended; the first reason wins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ending {
+    /// The entry function returned.
+    Returned,
+    /// `proc_exit` with this status.
+    Exit(i32),
+    /// The main thread trapped, or a spawned thread did and the run ends on
+    /// it; the error is in `Shared::trap`.
+    Trap,
+    /// The run was stopped.
+    Stopped,
+}
+
+/// A thread's embedder state, type-erased so `Host` and the linker stay non-generic.
+pub type ThreadState = Box<dyn Any + Send>;
+
+/// The embedder's hooks with its thread type erased (`embed::Embedder`).
+pub(crate) trait ThreadHooks: Send + Sync {
+    fn link(&self, linker: &mut Linker<Host>) -> wasmtime::Result<()>;
+    fn started(&self, run: RunHandle);
+    fn spawn(&self, parent: &mut (dyn Any + Send), tid: i32) -> Option<ThreadState>;
+    fn trapped(&self, thread: &mut (dyn Any + Send), memory: &SharedMemory, error: &wasmtime::Error) -> OnTrap;
+    fn done(&self, thread: ThreadState);
+}
+
+/// Where a green thread's end is reported.
+enum Role {
+    /// The main thread; in an embedded run, `run` waits for its results and state here.
+    Main(Option<tokio::sync::oneshot::Sender<(Vec<Val>, Option<ThreadState>)>>),
+    Spawned,
+    Aside(Option<tokio::sync::oneshot::Sender<AsideDone>>),
+    /// Stopped while running wasm: its end has been reported.
+    Frozen,
+}
+
+type AsideDone = (wasmtime::Result<Vec<Val>>, ThreadState);
+
 pub struct Shared {
     engine: Engine,
     memory: GuestMemory,
@@ -162,9 +223,26 @@ pub struct Shared {
     shared_start: OnceLock<SharedStart>,
     parker: Parker,
     next_tid: AtomicI32,
-    /// First exit status wins; any thread trapping or calling proc_exit ends the process.
-    exit: OnceLock<i32>,
+    /// First reason wins; any thread trapping or calling proc_exit ends the run.
+    ending: OnceLock<Ending>,
     exit_notify: Notify,
+    /// Set once by `stop`; every green thread traps at its next wait, host
+    /// call into greent or preemption.
+    stopped: AtomicBool,
+    /// Wakes green threads suspended in `block_on` when the run is stopped.
+    stop_notify: Notify,
+    /// The embedder's hooks; `None` for the CLI.
+    hooks: Option<Arc<dyn ThreadHooks>>,
+    /// Compiled code has no epoch checks (docs/10): a stopped thread cannot
+    /// trap from a preemption, it is frozen instead.
+    async_preemption: bool,
+    tick: Duration,
+    /// The main thread has ended (or was frozen).
+    main_done: AtomicBool,
+    /// The error of an `Ending::Trap`.
+    trap: Mutex<Option<wasmtime::Error>>,
+    /// Wakers of frozen threads, never woken (see `Frozen`).
+    frozen: Mutex<Vec<std::task::Waker>>,
     wasi: WasiCtx,
     tuning: Tuning,
     backend: Backend,
@@ -186,6 +264,90 @@ pub struct Host {
     /// so the hot path never writes a cache line shared by all cores.
     local: LocalStats,
     waiter: WaiterHandle,
+    tid: i32,
+    /// The embedder's state for this thread (`embed::Embedder::Thread`).
+    thread: Option<ThreadState>,
+    role: Role,
+}
+
+impl Host {
+    /// The wasi-threads thread id: 0 for the main thread.
+    pub fn tid(&self) -> i32 {
+        self.tid
+    }
+
+    /// The embedder's state for this thread.
+    ///
+    /// # Panics
+    /// If `T` is not the embedder's thread type, or the run has no embedder.
+    pub fn thread<T: 'static>(&mut self) -> &mut T {
+        match self.thread.as_mut().map(|t| t.downcast_mut::<T>()) {
+            Some(Some(t)) => t,
+            Some(None) => panic!("Host::thread::<{}>: the thread state has another type", std::any::type_name::<T>()),
+            None => panic!("Host::thread: this run has no embedder thread state"),
+        }
+    }
+
+    /// The guest's shared memory.
+    pub fn memory(&self) -> &SharedMemory {
+        &self.shared.memory.0
+    }
+
+    /// A handle on this run, for stopping it or calling into it aside.
+    pub fn run_handle(&self) -> RunHandle {
+        RunHandle { shared: self.shared }
+    }
+}
+
+/// A handle on one run: stops it, or calls an export aside. Usable from any
+/// OS thread, also after the run returned.
+#[derive(Clone, Copy)]
+pub struct RunHandle {
+    shared: &'static Shared,
+}
+
+impl RunHandle {
+    /// Stops every thread of the run: a thread parked in a wait or in
+    /// `block_on` traps with [`Stopped`] at once, a running one at its next
+    /// preemption or host call into greent. `run` then returns.
+    pub fn stop(&self) {
+        self.shared.stop();
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.shared.stopped.load(Ordering::Acquire)
+    }
+
+    /// Calls `entry` on a new instance of the module against the run's shared
+    /// memory, in a green thread of its own with the state `thread`. Resolves
+    /// to the call's results (or its error) and the state. Inside a host call,
+    /// await it with `embed::block_on`.
+    pub fn call_aside_async<T: Send + 'static>(
+        &self,
+        thread: T,
+        entry: &str,
+        args: &[Val],
+    ) -> impl Future<Output = (wasmtime::Result<Vec<Val>>, T)> + Send + 'static {
+        let rx = spawn_aside(self.shared, Box::new(thread), entry.to_string(), args.to_vec());
+        async move {
+            let (result, thread) = rx.await.expect("an aside call reports its end");
+            (result, *thread.downcast::<T>().expect("the aside call's state comes back"))
+        }
+    }
+
+    /// [`call_aside_async`](Self::call_aside_async), blocking the calling OS
+    /// thread. Not from inside a host call: that would block a worker.
+    pub fn call_aside<T: Send + 'static>(&self, thread: T, entry: &str, args: &[Val]) -> (wasmtime::Result<Vec<Val>>, T) {
+        let rx = spawn_aside(self.shared, Box::new(thread), entry.to_string(), args.to_vec());
+        // Parks the OS thread without tokio's check against blocking inside a
+        // runtime: the caller may be a thread of the embedder's own runtime.
+        let done = match &self.shared.backend {
+            Backend::Mn(ex) => ex.block_on(rx),
+            Backend::Tokio(_) => rx.blocking_recv(),
+        };
+        let (result, thread) = done.expect("an aside call reports its end");
+        (result, *thread.downcast::<T>().expect("the aside call's state comes back"))
+    }
 }
 
 #[derive(Default)]
@@ -204,6 +366,9 @@ impl WasiView for Host {
     }
 
     fn block_on<F: Future + Send>(caller: &mut Caller<'_, Self>, fut: F) -> wasmtime::Result<F::Output> {
+        if caller.data().shared.hooks.is_some() {
+            return block_on_stoppable(caller, fut);
+        }
         let mut fut = std::pin::pin!(fut);
         let r = suspend(caller, |cx| fut.as_mut().poll(cx))?;
         resumed(caller);
@@ -247,49 +412,194 @@ impl Stats {
 }
 
 impl Shared {
-    fn set_exit(&self, result: wasmtime::Result<()>) {
-        let code = match result {
-            Ok(()) => return,
-            Err(e) => match e.downcast_ref::<ProcExit>() {
-                Some(ProcExit(code)) => *code,
-                None => {
-                    eprintln!("greent: guest thread trapped: {e:?}");
-                    1
-                }
-            },
-        };
-        if self.exit.set(code).is_ok() {
+    /// Records why the run ends (the first reason wins). In an embedded run,
+    /// an exit or a trap also stops every other thread.
+    fn end(&'static self, ending: Ending) {
+        self.end_with(ending, None);
+    }
+
+    fn end_with(&'static self, ending: Ending, trap: Option<wasmtime::Error>) {
+        let stop_rest = self.hooks.is_some() && matches!(ending, Ending::Exit(_) | Ending::Trap);
+        // Under the lock, so `run` finds the error once it sees `Trap`.
+        let mut slot = self.trap.lock().unwrap_or_else(|e| e.into_inner());
+        if self.ending.set(ending).is_ok() {
+            *slot = trap;
+            drop(slot);
             self.exit_notify.notify_one();
+        } else {
+            drop(slot);
+        }
+        if stop_rest {
+            self.stop();
+        }
+    }
+
+    /// The main thread's error, or a spawned thread's in the CLI: ends the run.
+    fn thread_failed(&'static self, e: wasmtime::Error) {
+        if let Some(ProcExit(code)) = e.downcast_ref::<ProcExit>() {
+            return self.end(Ending::Exit(*code));
+        }
+        if e.is::<Stopped>() {
+            return self.end(Ending::Stopped);
+        }
+        if self.hooks.is_none() {
+            eprintln!("greent: guest thread trapped: {e:?}");
+        }
+        self.end_with(Ending::Trap, Some(e));
+    }
+
+    /// A spawned thread's error; the embedder decides whether it ends the run.
+    fn spawned_failed(&'static self, e: wasmtime::Error, thread: Option<&mut (dyn Any + Send)>) {
+        let Some(hooks) = &self.hooks else { return self.thread_failed(e) };
+        if e.is::<ProcExit>() {
+            return self.thread_failed(e);
+        }
+        if e.is::<Stopped>() {
+            return;
+        }
+        let on_trap = match thread {
+            Some(t) => hooks.trapped(t, &self.memory.0, &e),
+            None => OnTrap::Exit,
+        };
+        if on_trap == OnTrap::Exit {
+            self.end_with(Ending::Trap, Some(e));
+        }
+    }
+
+    /// A spawned or aside thread has ended and reported its end.
+    fn thread_ended(&self, state: Option<ThreadState>) {
+        if let (Some(hooks), Some(state)) = (&self.hooks, state) {
+            hooks.done(state);
+        }
+        self.stats.threads_done.fetch_add(1, Ordering::Release);
+    }
+
+    /// Whether any green thread of the run may still run wasm.
+    fn live(&self) -> bool {
+        !self.main_done.load(Ordering::Acquire)
+            || self.stats.threads_spawned.load(Ordering::Relaxed) > self.stats.threads_done.load(Ordering::Acquire)
+    }
+
+    fn stop(&'static self) {
+        if self.stopped.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.stop_notify.notify_waiters();
+        // A waiter enqueues only after checking `stopped` under its shard's
+        // lock, so it is either swept here or sees the flag.
+        self.parker.wake_all();
+        self.end(Ending::Stopped);
+        // Without epoch checks in the code, a thread running wasm only stops
+        // at a preemption; the ticker sends those only when other tasks wait.
+        #[cfg(unix)]
+        if self.async_preemption
+            && let Backend::Mn(ex) = &self.backend
+        {
+            let (ex, tick, shared) = (ex.clone(), self.tick, self);
+            let _ = std::thread::Builder::new().name("greent-stop".into()).spawn(move || {
+                while shared.live() {
+                    ex.preempt_all();
+                    std::thread::sleep(tick);
+                }
+            });
         }
     }
 }
 
-fn new_store(shared: &'static Shared) -> Store<Host> {
-    let host = Host { shared, local: LocalStats::default(), waiter: WaiterHandle::new() };
+fn stopped_error() -> wasmtime::Error {
+    wasmtime::Error::new(Stopped)
+}
+
+/// Reports the end of a thread stopped while it ran wasm, whose call will
+/// never return: its future is never woken again.
+fn freeze(host: &mut Host) {
+    let shared = host.shared;
+    let local = std::mem::take(&mut host.local);
+    shared.stats.merge(&local);
+    let thread = host.thread.take();
+    match std::mem::replace(&mut host.role, Role::Frozen) {
+        Role::Main(tx) => {
+            shared.main_done.store(true, Ordering::Release);
+            if let Some(tx) = tx {
+                let _ = tx.send((Vec::new(), thread));
+            }
+        }
+        Role::Spawned => shared.thread_ended(thread),
+        Role::Aside(tx) => {
+            if let (Some(tx), Some(thread)) = (tx, thread) {
+                let _ = tx.send((Err(stopped_error()), thread));
+            }
+            shared.thread_ended(None);
+        }
+        Role::Frozen => {}
+    }
+}
+
+/// Never completes. Keeps the task's waker, and so the task with its fiber:
+/// dropping a suspended fiber unwinds it with an error, which an
+/// asynchronous preemption turns into an abort.
+struct Frozen(&'static Shared);
+
+impl Future for Frozen {
+    type Output = ();
+    fn poll(self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        self.0.frozen.lock().unwrap_or_else(|e| e.into_inner()).push(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+fn new_store(shared: &'static Shared, tid: i32, thread: Option<ThreadState>, role: Role) -> Store<Host> {
+    let host = Host { shared, local: LocalStats::default(), waiter: WaiterHandle::new(), tid, thread, role };
     let mut store = Store::new(&shared.engine, host);
     store.set_epoch_deadline(1);
     store.epoch_deadline_callback(|mut s| {
-        s.data_mut().local.preemptions += 1;
+        let host = s.data_mut();
+        if host.shared.stopped.load(Ordering::Relaxed) {
+            if !host.shared.async_preemption {
+                return Err(stopped_error());
+            }
+            // An asynchronous preemption cannot trap (Wasmtime aborts).
+            freeze(host);
+            let shared = host.shared;
+            return Ok(UpdateDeadline::YieldCustom(1, Box::pin(Frozen(shared))));
+        }
+        host.local.preemptions += 1;
         Ok(UpdateDeadline::YieldCustom(1, Box::pin(yield_global())))
     });
     store
 }
 
-fn spawn_thread(shared: &'static Shared, start_arg: i32) -> i32 {
+fn spawn_thread(caller: &mut Caller<'_, Host>, start_arg: i32) -> wasmtime::Result<i32> {
+    let shared = caller.data().shared;
+    if shared.stopped.load(Ordering::Relaxed) {
+        return Err(stopped_error());
+    }
     let tid = shared.next_tid.fetch_add(1, Ordering::Relaxed);
     if tid > MAX_TID {
-        return SPAWN_FAILED;
+        return Ok(SPAWN_FAILED);
+    }
+    let mut state = None;
+    if let Some(hooks) = &shared.hooks {
+        let parent = caller.data_mut().thread.as_deref_mut().expect("a thread of an embedded run has its state");
+        match hooks.spawn(parent, tid) {
+            Some(s) => state = Some(s),
+            None => return Ok(SPAWN_FAILED),
+        }
     }
     shared.stats.threads_spawned.fetch_add(1, Ordering::Relaxed);
     shared.backend.spawn(async move {
+        let mut state = state;
+        if shared.stopped.load(Ordering::Relaxed) {
+            return shared.thread_ended(state);
+        }
         let reused = if shared.tuning.reuse_instances { shared.idle_instances.lock().pop() } else { None };
         let mut thread = match reused {
             Some(mut t) => {
                 // A shared instance's per-thread state starts over; a reused
                 // instance of its own needs nothing (see `reusable_instances`).
                 if let Err(e) = reset_thread_state(shared, &mut t) {
-                    shared.stats.threads_done.fetch_add(1, Ordering::Release);
-                    return shared.set_exit(Err(e));
+                    shared.spawned_failed(e, state.as_deref_mut());
+                    return shared.thread_ended(state);
                 }
                 t
             }
@@ -298,11 +608,14 @@ fn spawn_thread(shared: &'static Shared, start_arg: i32) -> i32 {
             None => match Box::pin(new_thread_instance(shared)).await {
                 Ok(t) => t,
                 Err(e) => {
-                    shared.stats.threads_done.fetch_add(1, Ordering::Release);
-                    return shared.set_exit(Err(e));
+                    shared.spawned_failed(e, state.as_deref_mut());
+                    return shared.thread_ended(state);
                 }
             },
         };
+        let host = thread.store.data_mut();
+        host.tid = tid;
+        host.thread = state;
         thread.store.set_epoch_deadline(1);
         if shared.tuning.release_guest_stacks
             && let Some(sp) = thread.stack_pointer
@@ -315,21 +628,78 @@ fn spawn_thread(shared: &'static Shared, start_arg: i32) -> i32 {
         }
         let result = thread.start.call_async(&mut thread.store, (tid, start_arg)).await;
         crate::executor::set_green(None);
-        let local = std::mem::take(&mut thread.store.data_mut().local);
+        let host = thread.store.data_mut();
+        let local = std::mem::take(&mut host.local);
         shared.stats.merge(&local);
-        shared.stats.threads_done.fetch_add(1, Ordering::Release);
+        let mut state = host.thread.take();
         let finished = result.is_ok();
-        shared.set_exit(result);
+        if let Err(e) = result {
+            shared.spawned_failed(e, state.as_deref_mut());
+        }
+        shared.thread_ended(state);
         if finished && shared.tuning.reuse_instances {
             let mut idle = shared.idle_instances.lock();
             // Checked under the lock that `run` clears the pool under, so no
             // instance (and the main store it may keep) outlives the run.
-            if idle.len() < MAX_IDLE_INSTANCES && shared.exit.get().is_none() {
+            if idle.len() < MAX_IDLE_INSTANCES && shared.ending.get().is_none() {
                 idle.push(thread);
             }
         }
     });
-    tid
+    Ok(tid)
+}
+
+/// The green thread of `RunHandle::call_aside`.
+fn spawn_aside(
+    shared: &'static Shared,
+    thread: ThreadState,
+    entry: String,
+    args: Vec<Val>,
+) -> tokio::sync::oneshot::Receiver<AsideDone> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    if shared.stopped.load(Ordering::Acquire) {
+        let _ = tx.send((Err(stopped_error()), thread));
+        return rx;
+    }
+    let tid = shared.next_tid.fetch_add(1, Ordering::Relaxed);
+    shared.stats.threads_spawned.fetch_add(1, Ordering::Relaxed);
+    shared.backend.spawn(async move {
+        let mut store = new_store(shared, tid, Some(thread), Role::Aside(Some(tx)));
+        let result = Box::pin(async {
+            let pre = shared.pre.get().expect("InstancePre is set before any guest runs");
+            let instance = pre.instantiate_async(&mut store).await?;
+            call_entry(&mut store, instance, &entry, &args).await
+        })
+        .await;
+        let host = store.data_mut();
+        let local = std::mem::take(&mut host.local);
+        shared.stats.merge(&local);
+        let thread = host.thread.take().expect("the aside thread's state");
+        if let Role::Aside(Some(tx)) = std::mem::replace(&mut host.role, Role::Frozen) {
+            let _ = tx.send((result, thread));
+        }
+        shared.thread_ended(None);
+    });
+    rx
+}
+
+/// Calls the export `entry` with `args`, untyped.
+async fn call_entry(
+    store: &mut Store<Host>,
+    instance: wasmtime::Instance,
+    entry: &str,
+    args: &[Val],
+) -> wasmtime::Result<Vec<Val>> {
+    let func = instance
+        .get_func(&mut *store, entry)
+        .ok_or_else(|| wasmtime::format_err!("the module exports no function `{entry}`"))?;
+    let mut results = func
+        .ty(&*store)
+        .results()
+        .map(|t| Val::default_for_ty(&t).ok_or_else(|| wasmtime::format_err!("`{entry}` returns a type without a default value")))
+        .collect::<wasmtime::Result<Vec<_>>>()?;
+    func.call_async(&mut *store, args, &mut results).await?;
+    Ok(results)
 }
 
 /// Puts a reused thread store's globals and tables back to a new thread's.
@@ -344,7 +714,7 @@ fn reset_thread_state(shared: &'static Shared, thread: &mut ThreadInstance) -> w
 }
 
 async fn new_thread_instance(shared: &'static Shared) -> wasmtime::Result<ThreadInstance> {
-    let mut store = new_store(shared);
+    let mut store = new_store(shared, 0, None, Role::Spawned);
     let pre = shared.pre.get().expect("InstancePre is set before any guest runs");
     if let Some(start) = shared.shared_start.get() {
         let main = start.main.upgrade().ok_or_else(|| wasmtime::Error::msg("the main store is gone"))?;
@@ -429,8 +799,11 @@ fn add_atomics(linker: &mut Linker<Host>) -> wasmtime::Result<()> {
         WAIT32,
         |mut caller: Caller<'_, Host>, addr: i32, expected: i32, timeout: i64, offset: i32| {
             let addr = effective_addr(addr, offset);
-            let cell = caller.data().shared.memory.atomic_u32(addr)?;
-            wait_on(&mut caller, addr, move || cell.load(Ordering::SeqCst) == expected as u32, timeout)
+            let shared = caller.data().shared;
+            let cell = shared.memory.atomic_u32(addr)?;
+            let stopped = &shared.stopped;
+            let still = move || !stopped.load(Ordering::Relaxed) && cell.load(Ordering::SeqCst) == expected as u32;
+            wait_on(&mut caller, addr, still, timeout)
         },
     )?;
     linker.func_wrap(
@@ -438,8 +811,11 @@ fn add_atomics(linker: &mut Linker<Host>) -> wasmtime::Result<()> {
         WAIT64,
         |mut caller: Caller<'_, Host>, addr: i32, expected: i64, timeout: i64, offset: i32| {
             let addr = effective_addr(addr, offset);
-            let cell = caller.data().shared.memory.atomic_u64(addr)?;
-            wait_on(&mut caller, addr, move || cell.load(Ordering::SeqCst) == expected as u64, timeout)
+            let shared = caller.data().shared;
+            let cell = shared.memory.atomic_u64(addr)?;
+            let stopped = &shared.stopped;
+            let still = move || !stopped.load(Ordering::Relaxed) && cell.load(Ordering::SeqCst) == expected as u64;
+            wait_on(&mut caller, addr, still, timeout)
         },
     )?;
     linker.func_wrap(
@@ -501,7 +877,29 @@ fn wait_on(
     let waiter = caller.data().waiter.get();
     let mut wait = std::pin::pin!(shared.parker.wait(waiter, addr, still_expected, timeout_from_ns(timeout_ns)));
     let r = suspend(caller, |cx| wait.as_mut().poll(cx))?;
+    if shared.stopped.load(Ordering::Relaxed) {
+        return Err(stopped_error());
+    }
     record_wait(caller.data_mut(), addr, r);
+    resumed(caller);
+    Ok(r)
+}
+
+/// `block_on` that also ends, with [`Stopped`], when the run is stopped.
+pub(crate) fn block_on_stoppable<F: Future + Send>(caller: &mut Caller<'_, Host>, fut: F) -> wasmtime::Result<F::Output> {
+    let shared = caller.data().shared;
+    let mut stop = std::pin::pin!(shared.stop_notify.notified());
+    // Registered before the flag is read, so a stop after the read wakes it.
+    stop.as_mut().enable();
+    if shared.stopped.load(Ordering::SeqCst) {
+        return Err(stopped_error());
+    }
+    let mut fut = std::pin::pin!(fut);
+    let r = suspend(caller, |cx| match fut.as_mut().poll(cx) {
+        Poll::Ready(v) => Poll::Ready(Some(v)),
+        Poll::Pending => stop.as_mut().poll(cx).map(|()| None),
+    })?;
+    let r = r.ok_or_else(stopped_error)?;
     resumed(caller);
     Ok(r)
 }
@@ -549,14 +947,36 @@ fn add_wasi(linker: &mut Linker<Host>) -> wasmtime::Result<()> {
     linker.func_wrap_async(WASI, "sched_yield", |mut caller: Caller<'_, Host>, (): ()| {
         Box::new(async move {
             yield_global().await;
+            if caller.data().shared.stopped.load(Ordering::Relaxed) {
+                return Err(stopped_error());
+            }
             resumed(&mut caller);
-            ERRNO_SUCCESS
+            Ok(ERRNO_SUCCESS)
         })
     })?;
-    linker.func_wrap("wasi", "thread-spawn", |caller: Caller<'_, Host>, start_arg: i32| {
-        spawn_thread(&caller.data().shared, start_arg)
+    linker.func_wrap("wasi", "thread-spawn", |mut caller: Caller<'_, Host>, start_arg: i32| {
+        spawn_thread(&mut caller, start_arg)
     })?;
     Ok(())
+}
+
+/// What an embedded run adds to the CLI's (`embed::run`).
+pub(crate) struct Embedding {
+    pub hooks: Arc<dyn ThreadHooks>,
+    pub main: ThreadState,
+    pub entry: String,
+    pub args: Vec<Val>,
+    pub async_preemption: bool,
+    pub tick: Duration,
+}
+
+/// How an embedded run ended, with the main thread's results and state.
+pub(crate) struct EmbeddedEnd {
+    pub ending: Ending,
+    pub trap: Option<wasmtime::Error>,
+    pub results: Vec<Val>,
+    pub main: Option<ThreadState>,
+    pub run: RunHandle,
 }
 
 /// Runs `_start` and returns the process exit code once it returns or any thread exits the process.
@@ -567,6 +987,52 @@ pub async fn run(
     tuning: Tuning,
     backend: Backend,
 ) -> wasmtime::Result<(i32, &'static Shared)> {
+    let (shared, _) = launch(engine, module, wasi, tuning, backend, None)?;
+    shared.exit_notify.notified().await;
+    let code = match shared.ending.get().expect("ending is set before notify") {
+        Ending::Returned => 0,
+        Ending::Exit(code) => *code,
+        Ending::Trap | Ending::Stopped => 1,
+    };
+    // The program is over: drop pooled instances, and with them the main
+    // store once no thread still runs its instance.
+    shared.idle_instances.lock().clear();
+    Ok((code, shared))
+}
+
+/// Runs `embedding.entry` until it returns, or the run exits, traps or is
+/// stopped; then waits for the main thread to end (stopping it if needed).
+pub(crate) async fn run_embedded(
+    engine: Engine,
+    module: Module,
+    wasi: &WasiCtxBuilder,
+    tuning: Tuning,
+    backend: Backend,
+    embedding: Embedding,
+) -> wasmtime::Result<EmbeddedEnd> {
+    let (shared, main_rx) = launch(engine, module, wasi, tuning, backend, Some(embedding))?;
+    shared.exit_notify.notified().await;
+    if !matches!(shared.ending.get(), Some(Ending::Returned)) {
+        shared.stop();
+    }
+    let (results, main) = main_rx.expect("an embedded run has a main receiver").await.expect("the main thread reports its end");
+    shared.idle_instances.lock().clear();
+    let ending = *shared.ending.get().expect("ending is set before notify");
+    let trap = shared.trap.lock().unwrap_or_else(|e| e.into_inner()).take();
+    Ok(EmbeddedEnd { ending, trap, results, main, run: RunHandle { shared } })
+}
+
+type MainRx = tokio::sync::oneshot::Receiver<(Vec<Val>, Option<ThreadState>)>;
+
+/// Sets up the shared state and starts the main thread.
+fn launch(
+    engine: Engine,
+    module: Module,
+    wasi: &WasiCtxBuilder,
+    tuning: Tuning,
+    backend: Backend,
+    embedding: Option<Embedding>,
+) -> wasmtime::Result<(&'static Shared, Option<MainRx>)> {
     let memory_ty = module
         .imports()
         .find_map(|i| match i.ty() {
@@ -609,6 +1075,10 @@ pub async fn run(
         }));
     }
 
+    let (hooks, main_state, entry, async_preemption, tick) = match embedding {
+        Some(e) => (Some(e.hooks), Some(e.main), Some((e.entry, e.args)), e.async_preemption, e.tick),
+        None => (None, None, None, false, Duration::ZERO),
+    };
     let parallelism = i32::try_from(backend.workers()).unwrap_or(i32::MAX);
     let shared: &'static Shared = Box::leak(Box::new(Shared {
         engine: engine.clone(),
@@ -617,8 +1087,16 @@ pub async fn run(
         shared_start: OnceLock::new(),
         parker: Parker::new(tuning.parker_shards),
         next_tid: AtomicI32::new(1),
-        exit: OnceLock::new(),
+        ending: OnceLock::new(),
         exit_notify: Notify::new(),
+        stopped: AtomicBool::new(false),
+        stop_notify: Notify::new(),
+        hooks,
+        async_preemption,
+        tick,
+        main_done: AtomicBool::new(false),
+        trap: Mutex::new(None),
+        frozen: Mutex::new(Vec::new()),
         wasi: wasi.build(guest_memory)?,
         tuning,
         backend,
@@ -629,7 +1107,14 @@ pub async fn run(
         stats: Stats::default(),
     }));
 
-    let mut store = new_store(&shared);
+    let (main_tx, main_rx) = match &shared.hooks {
+        Some(_) => {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            (Some(tx), Some(rx))
+        }
+        None => (None, None),
+    };
+    let mut store = new_store(shared, 0, main_state, Role::Main(main_tx));
     let mut linker = Linker::new(&engine);
     add_wasi(&mut linker)?;
     add_atomics(&mut linker)?;
@@ -641,12 +1126,21 @@ pub async fn run(
     linker.func_wrap(IMPORT_MODULE, "available_parallelism", |c: Caller<'_, Host>| c.data().shared.parallelism)?;
     // SharedMemory is not tied to a store, so defining it once serves every thread's store.
     linker.define(&store, "env", "memory", memory)?;
+    if let Some(hooks) = &shared.hooks {
+        linker.allow_shadowing(true);
+        hooks.link(&mut linker)?;
+        linker.allow_shadowing(false);
+    }
     let pre = linker.instantiate_pre(&module)?;
     let _ = shared.pre.set(pre.clone());
+    if let Some(hooks) = &shared.hooks {
+        hooks.started(RunHandle { shared });
+    }
 
     let main_shared = shared;
     shared.backend.spawn(async move {
         let main_store = Arc::new(MainStore(parking_lot::Mutex::new(None)));
+        let mut results = Vec::new();
         let result = async {
             let instance = pre.instantiate_async(&mut store).await?;
             // Without `wasi_thread_start` the module cannot spawn threads.
@@ -662,30 +1156,42 @@ pub async fn run(
                     Err(why) => eprintln!("greent: not sharing the instance between threads: {why}"),
                 }
             }
-            // Ayu's modules export `main` rather than WASI's `_start`.
-            let entry = if instance.get_func(&mut store, "_start").is_some() { "_start" } else { "main" };
-            let start = instance.get_typed_func::<(), ()>(&mut store, entry)?;
             if main_shared.tuning.handoff {
                 crate::executor::set_green(Some(store.handoff_target()));
             }
-            let r = start.call_async(&mut store, ()).await;
+            let r = match &entry {
+                Some((name, args)) => call_entry(&mut store, instance, name, args).await.map(|r| results = r),
+                None => {
+                    // Ayu's modules export `main` rather than WASI's `_start`.
+                    let entry = if instance.get_func(&mut store, "_start").is_some() { "_start" } else { "main" };
+                    match instance.get_typed_func::<(), ()>(&mut store, entry) {
+                        Ok(start) => start.call_async(&mut store, ()).await,
+                        Err(e) => Err(e),
+                    }
+                }
+            };
             crate::executor::set_green(None);
             r
         }
         .await;
-        main_shared.stats.merge(&store.data().local);
-        main_shared.set_exit(result);
-        // returning from _start exits the process even if other threads still run
-        let _ = main_shared.exit.set(0);
-        main_shared.exit_notify.notify_one();
+        let host = store.data_mut();
+        main_shared.stats.merge(&host.local);
+        let state = host.thread.take();
+        let tx = match std::mem::replace(&mut host.role, Role::Frozen) {
+            Role::Main(tx) => tx,
+            _ => None,
+        };
+        if let Err(e) = result {
+            main_shared.thread_failed(e);
+        }
+        // returning from the entry ends the run even if other threads still run
+        main_shared.end(Ending::Returned);
+        main_shared.main_done.store(true, Ordering::Release);
+        if let Some(tx) = tx {
+            let _ = tx.send((results, state));
+        }
         // Threads may still run this store's instance; the last of them drops it.
         *main_store.0.lock() = Some(store);
     });
-
-    shared.exit_notify.notified().await;
-    let code = *shared.exit.get().expect("exit is set before notify");
-    // The program is over: drop pooled instances, and with them the main
-    // store once no thread still runs its instance.
-    shared.idle_instances.lock().clear();
-    Ok((code, shared))
+    Ok((shared, main_rx))
 }

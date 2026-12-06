@@ -225,6 +225,26 @@ impl Parker {
         WAIT_OK
     }
 
+    /// Wakes every queued waiter, whatever its address (as if each had been
+    /// notified). For stopping a run; not a hot path.
+    pub fn wake_all(&self) -> usize {
+        let mut woken = 0;
+        for shard in &self.shards {
+            let popped: Vec<&'static Waiter> = {
+                let mut q = shard.queue.lock();
+                let head = q.head;
+                let taken: Vec<_> = q.items.drain(head..).map(|(_, w)| w).collect();
+                q.items.clear();
+                q.head = 0;
+                shard.waiters.fetch_sub(taken.len() as u32, Ordering::Relaxed);
+                taken
+            };
+            woken += popped.len();
+            popped.iter().for_each(|w| w.wake());
+        }
+        woken
+    }
+
     pub fn notify(&self, addr: u64, count: u32) -> u32 {
         let shard = self.shard(addr);
         // Pairs with the counting in `wait` (as in the kernel's futex_wake).

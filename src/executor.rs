@@ -563,6 +563,19 @@ impl Executor {
         }
     }
 
+    /// Signals every worker polling a task, whether or not other tasks wait:
+    /// used while a stopped run still has green threads running wasm.
+    #[cfg(unix)]
+    pub fn preempt_all(&self) {
+        let s = &*self.shared;
+        for id in 0..s.threads.len() {
+            let thread = s.threads[id].load(Ordering::Relaxed);
+            if thread != 0 && s.polling[id].load(Ordering::Relaxed) {
+                crate::preempt::signal(thread as libc::pthread_t);
+            }
+        }
+    }
+
     pub fn stats(&self) -> ExecStats {
         let mut t = ExecStats::default();
         for s in &self.shared.stats {

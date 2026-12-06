@@ -128,17 +128,21 @@ cargo build --release
 ./target/release/greent --workers 4 guests/threads-basic/target/wasm32-wasip1-threads/release/threads_basic.wasm
 ```
 
-`greent [OPTIONS] <guest.wasm|guest.wat> [guest args...]`; `greent --help` lists the options. `--dir` and `--env` take the same syntax as the Wasmtime CLI. Like the Wasmtime CLI, greent caches compiled code on disk (in Wasmtime's cache directory), so later runs of the same program start without compiling it; `GREENT_CACHE=false` turns this off. Environment variables named `GREENT_*` (see `src/main.rs`) toggle individual mechanisms for experiments.
+`greent [OPTIONS] <guest.wasm|guest.wat> [guest args...]`; `greent --help` lists the options. `--dir` and `--env` take the same syntax as the Wasmtime CLI. Like the Wasmtime CLI, greent caches compiled code on disk (in Wasmtime's cache directory), so later runs of the same program start without compiling it; `GREENT_CACHE=false` turns this off. Environment variables named `GREENT_*` (see `Options::from_env` in `src/embed.rs`, and `src/main.rs`) toggle individual mechanisms for experiments.
 
 | script | purpose |
 | --- | --- |
-| `cargo test --release` | stress tests for the parker and the executor (`tests/parker.rs`, `tests/executor.rs`): lost wakeups, wait/notify accounting with racing timeouts, cancellation, wakes from outside threads, a task woken by a busy one; and [shuttle](https://github.com/awslabs/shuttle) checks of the lock-free protocols (`tests/shuttle.rs`: `src/idle.rs`, `runnext.rs`, `task_state.rs`, `waiter.rs`) under 40,000 random and PCT schedules each |
+| `cargo test --release` | the embedding API (`tests/embed.rs`); stress tests for the parker and the executor (`tests/parker.rs`, `tests/executor.rs`): lost wakeups, wait/notify accounting with racing timeouts, cancellation, wakes from outside threads, a task woken by a busy one; and [shuttle](https://github.com/awslabs/shuttle) checks of the lock-free protocols (`tests/shuttle.rs`: `src/idle.rs`, `runnext.rs`, `task_state.rs`, `waiter.rs`) under 40,000 random and PCT schedules each |
 | `scripts/check.sh` | correctness battery across worker counts (needs `guests/stress`, `guests/threads-basic`, `guests/wasi-fs`, `guests/net-echo` and `guests/rayon` built for `wasm32-wasip1-threads`, and `guests/wasi-fs` and `guests/net-echo` also for `wasm32-wasip1`; the zstd round trip runs when `guests/zstd/build.sh` has been run, and the QuickJS checks when `guests/quickjs/build.sh` has; CI runs it on Linux x86_64, Linux aarch64 and macOS aarch64) |
 | `guests/zstd/build.sh` | builds zstd 1.5.7 from unmodified source for `wasm32-wasip1-threads` (needs wasi-sdk 34+) |
 | `scripts/c10k.sh` | the thread-per-connection server comparison above (needs `guests/cbench/build.sh` output) |
 | `scripts/wasi-testsuite.sh` | runs the WASI preview 1 tests of wasi-testsuite (pinned commit) against greent; needs `python3` |
 | `scripts/demo-mandelbrot.sh` | renders Mandelbrot natively and on greent, and checks that the images are byte-identical |
 | `guests/cbench/build.sh`, `scripts/compare-coop.py` | the runtime comparison above (needs wasi-sdk 34+) |
+
+## Embedding
+
+Other programs can run wasi-threads modules on greent as a library (`greent_wasmtime::embed`): `Program::new` compiles a module with the same Engine setup as the CLI, and `run` calls an export with the embedder's host functions and a state per thread (`Embedder`, `Host::thread`), with hooks for spawns and traps in spawned threads, `RunHandle::stop` to stop every thread, `call_aside` to call an export on another instance over the same memory, and `block_on` / `blocking` to wait in a host function without blocking the worker. The crate re-exports its patched Wasmtime as `greent_wasmtime::wasmtime` ([docs/en/16](docs/en/16-embedding.md)).
 
 ## License
 

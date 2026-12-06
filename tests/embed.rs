@@ -1,0 +1,363 @@
+//! The embedding API (`greent_wasmtime::embed`, docs/16): host functions
+//! reading a thread's state, the spawn hook, traps in spawned threads,
+//! stopping a run, calls aside, `blocking`, and entries with arguments.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use greent_wasmtime::greent_wasi::WasiCtxBuilder;
+use greent_wasmtime::wasmtime::{Caller, Linker, SharedMemory, Val};
+use greent_wasmtime::{Embedder, End, Host, OnTrap, Options, Program, RunHandle, block_on, blocking, run};
+
+/// Generous bound for "returns promptly" (the machine may be loaded).
+const PROMPT: Duration = Duration::from_secs(3);
+const SLEEP: Duration = Duration::from_millis(300);
+
+struct Thread {
+    name: String,
+    children: u32,
+}
+
+impl Thread {
+    fn main() -> Thread {
+        Thread { name: "0".into(), children: 0 }
+    }
+}
+
+#[derive(Default)]
+struct Log {
+    records: Mutex<Vec<String>>,
+    trapped: Mutex<Vec<String>>,
+    done: Mutex<Vec<String>>,
+    started: Mutex<Option<RunHandle>>,
+}
+
+struct Test {
+    log: Arc<Log>,
+    on_trap: OnTrap,
+}
+
+impl Test {
+    fn new(on_trap: OnTrap) -> (Arc<Test>, Arc<Log>) {
+        let log = Arc::new(Log::default());
+        (Arc::new(Test { log: log.clone(), on_trap }), log)
+    }
+}
+
+impl Embedder for Test {
+    type Thread = Thread;
+
+    fn link(&self, linker: &mut Linker<Host>) -> greent_wasmtime::wasmtime::Result<()> {
+        let log = self.log.clone();
+        linker.func_wrap("test", "record", move |mut caller: Caller<'_, Host>| {
+            let name = caller.data_mut().thread::<Thread>().name.clone();
+            log.records.lock().unwrap().push(name);
+        })?;
+        linker.func_wrap("test", "stop", |caller: Caller<'_, Host>| caller.data().run_handle().stop())?;
+        linker.func_wrap("test", "aside", |mut caller: Caller<'_, Host>| -> greent_wasmtime::wasmtime::Result<i32> {
+            let run = caller.data().run_handle();
+            let (results, thread) = block_on(&mut caller, run.call_aside_async(Thread::main(), "read", &[]))?;
+            assert_eq!(thread.name, "0");
+            Ok(results?[0].unwrap_i32())
+        })?;
+        linker.func_wrap("test", "sleep", |mut caller: Caller<'_, Host>| -> greent_wasmtime::wasmtime::Result<()> {
+            blocking(&mut caller, || std::thread::sleep(SLEEP))
+        })?;
+        // Shadows greent's own `ayu:clock.monotonic`.
+        linker.func_wrap("ayu:clock", "monotonic", |_: Caller<'_, Host>| -> i64 { 7 })?;
+        Ok(())
+    }
+
+    fn started(&self, run: &RunHandle) {
+        *self.log.started.lock().unwrap() = Some(*run);
+    }
+
+    fn spawn(&self, parent: &mut Thread, _tid: i32) -> Option<Thread> {
+        parent.children += 1;
+        Some(Thread { name: format!("{}.{}", parent.name, parent.children), children: 0 })
+    }
+
+    fn thread_trapped(&self, thread: &mut Thread, _memory: &SharedMemory, error: &greent_wasmtime::wasmtime::Error) -> OnTrap {
+        self.log.trapped.lock().unwrap().push(format!("{}: {error:?}", thread.name));
+        self.on_trap
+    }
+
+    fn thread_done(&self, thread: Thread) {
+        self.log.done.lock().unwrap().push(thread.name);
+    }
+}
+
+fn options(workers: usize) -> Options {
+    Options { workers, cache: false, ..Options::default() }
+}
+
+fn sorted(v: &Mutex<Vec<String>>) -> Vec<String> {
+    let mut v = v.lock().unwrap().clone();
+    v.sort();
+    v
+}
+
+/// Waits for spawned threads still reporting their end after `run` returned.
+fn wait_for(v: &Mutex<Vec<String>>, n: usize) -> Vec<String> {
+    let deadline = Instant::now() + PROMPT;
+    while v.lock().unwrap().len() < n && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    sorted(v)
+}
+
+/// The counter at address 0 counts finished threads; `$wait_count` waits
+/// until it reaches `n`.
+const COMMON: &str = r#"
+  (func $wait_count (param $n i32) (local $v i32)
+    (loop $l
+      (local.set $v (i32.atomic.load (i32.const 0)))
+      (if (i32.lt_u (local.get $v) (local.get $n))
+        (then
+          (drop (memory.atomic.wait32 (i32.const 0) (local.get $v) (i64.const -1)))
+          (br $l)))))
+  (func $finished
+    (drop (i32.atomic.rmw.add (i32.const 0) (i32.const 1)))
+    (drop (memory.atomic.notify (i32.const 0) (i32.const -1))))
+"#;
+
+/// `body`'s imports go first, as WAT wants them before any function.
+fn module(body: &str) -> String {
+    let (imports, rest): (Vec<&str>, Vec<&str>) = body.lines().partition(|l| l.trim_start().starts_with("(import"));
+    format!(
+        r#"(module
+  (import "env" "memory" (memory 1 1 shared))
+  (import "wasi" "thread-spawn" (func $spawn (param i32) (result i32)))
+  {}
+  {COMMON}
+  {})"#,
+        imports.join("\n"),
+        rest.join("\n")
+    )
+}
+
+#[test]
+fn host_functions_read_the_thread_state_and_spawns_name_children() {
+    // Arg 1: the thread spawns a child of its own.
+    let wat = module(
+        r#"
+  (import "test" "record" (func $record))
+  (import "ayu:clock" "monotonic" (func $monotonic (result i64)))
+  (func (export "wasi_thread_start") (param $tid i32) (param $arg i32)
+    (call $record)
+    (if (local.get $arg) (then (drop (call $spawn (i32.const 0)))))
+    (call $finished))
+  (func (export "main") (result i64)
+    (call $record)
+    (drop (call $spawn (i32.const 1)))
+    (drop (call $spawn (i32.const 0)))
+    (call $wait_count (i32.const 3))
+    (call $monotonic))
+"#,
+    );
+    let program = Program::new(&options(2), wat.as_bytes()).unwrap();
+    let (test, log) = Test::new(OnTrap::Exit);
+    let out = run(&program, test, Thread::main(), WasiCtxBuilder::new(), "main", &[]).unwrap();
+    assert!(matches!(out.end, End::Returned), "{:?}", out.end);
+    // The embedder's `ayu:clock.monotonic` shadows greent's.
+    assert_eq!(out.results[0].unwrap_i64(), 7);
+    assert_eq!(out.main.name, "0");
+    assert_eq!(out.main.children, 2);
+    assert_eq!(sorted(&log.records), ["0", "0.1", "0.1.1", "0.2"]);
+    assert_eq!(wait_for(&log.done, 3), ["0.1", "0.1.1", "0.2"]);
+    assert!(log.started.lock().unwrap().is_some());
+}
+
+/// Arg 1: the thread traps on `unreachable` instead of finishing.
+const TRAPPING: &str = r#"
+  (func (export "wasi_thread_start") (param $tid i32) (param $arg i32)
+    (if (local.get $arg) (then unreachable))
+    (call $finished))
+"#;
+
+#[test]
+fn a_trap_with_continue_ends_only_its_thread() {
+    let wat = module(&format!(
+        r#"{TRAPPING}
+  (func (export "main") (result i32)
+    (drop (call $spawn (i32.const 1)))
+    (drop (call $spawn (i32.const 0)))
+    (drop (call $spawn (i32.const 0)))
+    (call $wait_count (i32.const 2))
+    (i32.const 42))
+"#
+    ));
+    let program = Program::new(&options(2), wat.as_bytes()).unwrap();
+    let (test, log) = Test::new(OnTrap::Continue);
+    let out = run(&program, test, Thread::main(), WasiCtxBuilder::new(), "main", &[]).unwrap();
+    assert!(matches!(out.end, End::Returned), "{:?}", out.end);
+    assert_eq!(out.results[0].unwrap_i32(), 42);
+    assert_eq!(wait_for(&log.done, 3), ["0.1", "0.2", "0.3"]);
+    let trapped = log.trapped.lock().unwrap().clone();
+    assert_eq!(trapped.len(), 1);
+    assert!(trapped[0].starts_with("0.1: "), "{trapped:?}");
+    assert!(trapped[0].contains("unreachable"), "{trapped:?}");
+}
+
+#[test]
+fn a_trap_with_exit_ends_the_run() {
+    // Main waits for a count that never comes; the trap stops it.
+    let wat = module(&format!(
+        r#"{TRAPPING}
+  (func (export "main")
+    (drop (call $spawn (i32.const 0)))
+    (drop (call $spawn (i32.const 1)))
+    (call $wait_count (i32.const 100)))
+"#
+    ));
+    let program = Program::new(&options(2), wat.as_bytes()).unwrap();
+    let (test, log) = Test::new(OnTrap::Exit);
+    let started = Instant::now();
+    let out = run(&program, test, Thread::main(), WasiCtxBuilder::new(), "main", &[]).unwrap();
+    assert!(started.elapsed() < PROMPT);
+    match &out.end {
+        End::Trap(e) => assert!(format!("{e:?}").contains("unreachable"), "{e:?}"),
+        other => panic!("expected a trap, got {other:?}"),
+    }
+    assert!(out.results.is_empty());
+    assert_eq!(out.main.children, 2);
+    assert_eq!(wait_for(&log.done, 2), ["0.1", "0.2"]);
+    assert_eq!(log.trapped.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn stop_ends_parked_and_spinning_threads() {
+    stop_ends_parked_and_spinning_threads_with(options(2));
+}
+
+/// With epoch checks in the code, a stopped thread traps at its next check
+/// instead of being frozen at a signal.
+#[test]
+fn stop_ends_spinning_threads_without_async_preemption() {
+    stop_ends_parked_and_spinning_threads_with(Options { async_preemption: false, ..options(2) });
+}
+
+fn stop_ends_parked_and_spinning_threads_with(options: Options) {
+    // Arg 1: the thread waits forever at address 64; arg 2: it spins. Each
+    // first counts itself at address 0. Main stops the run once all have
+    // started, then spins itself.
+    const WAITERS: i32 = 4;
+    const SPINNERS: i32 = 3;
+    let wat = module(&format!(
+        r#"
+  (import "test" "stop" (func $stop))
+  (func (export "wasi_thread_start") (param $tid i32) (param $arg i32)
+    (call $finished)
+    (if (i32.eq (local.get $arg) (i32.const 1))
+      (then (loop $w (drop (memory.atomic.wait32 (i32.const 64) (i32.const 0) (i64.const -1))) (br $w))))
+    (loop $s (br $s)))
+  (func (export "main") (local $i i32)
+    (loop $l
+      (drop (call $spawn (i32.const 1)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $l (i32.lt_u (local.get $i) (i32.const {WAITERS}))))
+    (local.set $i (i32.const 0))
+    (loop $l
+      (drop (call $spawn (i32.const 2)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $l (i32.lt_u (local.get $i) (i32.const {SPINNERS}))))
+    (call $wait_count (i32.const {total}))
+    (call $stop)
+    (loop $s (br $s)))
+"#,
+        total = WAITERS + SPINNERS
+    ));
+    let program = Program::new(&options, wat.as_bytes()).unwrap();
+    let (test, log) = Test::new(OnTrap::Exit);
+    let started = Instant::now();
+    let out = run(&program, test, Thread::main(), WasiCtxBuilder::new(), "main", &[]).unwrap();
+    assert!(started.elapsed() < PROMPT, "run took {:?}", started.elapsed());
+    assert!(matches!(out.end, End::Stopped), "{:?}", out.end);
+    assert!(out.run.is_stopped());
+    assert_eq!(out.main.children, (WAITERS + SPINNERS) as u32);
+    // Every thread reports its end, the spinning ones too.
+    assert_eq!(wait_for(&log.done, (WAITERS + SPINNERS) as usize).len(), (WAITERS + SPINNERS) as usize);
+    assert!(log.trapped.lock().unwrap().is_empty());
+}
+
+#[test]
+fn call_aside_reads_memory_written_by_main() {
+    let wat = module(
+        r#"
+  (import "test" "aside" (func $aside (result i32)))
+  (func (export "wasi_thread_start") (param $tid i32) (param $arg i32))
+  (func (export "read") (result i32) (i32.load (i32.const 128)))
+  (func (export "main") (result i32)
+    (i32.store (i32.const 128) (i32.const 1234))
+    (call $aside))
+"#,
+    );
+    let program = Program::new(&options(1), wat.as_bytes()).unwrap();
+    let (test, log) = Test::new(OnTrap::Exit);
+    let out = run(&program, test, Thread::main(), WasiCtxBuilder::new(), "main", &[]).unwrap();
+    assert!(matches!(out.end, End::Returned), "{:?}", out.end);
+    assert_eq!(out.results[0].unwrap_i32(), 1234);
+    // From outside any host call, with the handle `started` was given.
+    let handle = log.started.lock().unwrap().expect("started was called");
+    let (results, thread) = handle.call_aside(Thread { name: "ready".into(), children: 0 }, "read", &[]);
+    assert_eq!(results.unwrap()[0].unwrap_i32(), 1234);
+    assert_eq!(thread.name, "ready");
+    // A missing export is the call's error.
+    let (results, _) = handle.call_aside(Thread::main(), "nope", &[]);
+    assert!(results.is_err());
+    // A stopped run takes no more calls.
+    out.run.stop();
+    let (results, _) = handle.call_aside(Thread::main(), "read", &[]);
+    assert!(results.unwrap_err().is::<greent_wasmtime::Stopped>());
+}
+
+#[test]
+fn blocking_parks_only_the_green_thread() {
+    const SLEEPERS: i32 = 4;
+    let wat = module(&format!(
+        r#"
+  (import "test" "sleep" (func $sleep))
+  (func (export "wasi_thread_start") (param $tid i32) (param $arg i32)
+    (call $sleep)
+    (call $finished))
+  (func (export "main") (local $i i32)
+    (loop $l
+      (drop (call $spawn (i32.const 0)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $l (i32.lt_u (local.get $i) (i32.const {SLEEPERS}))))
+    (call $sleep)
+    (call $wait_count (i32.const {SLEEPERS})))
+"#
+    ));
+    let program = Program::new(&options(1), wat.as_bytes()).unwrap();
+    let (test, _log) = Test::new(OnTrap::Exit);
+    let started = Instant::now();
+    let out = run(&program, test, Thread::main(), WasiCtxBuilder::new(), "main", &[]).unwrap();
+    let elapsed = started.elapsed();
+    assert!(matches!(out.end, End::Returned), "{:?}", out.end);
+    // Five sleeps on one worker: in sequence they would take 5 x SLEEP.
+    assert!(elapsed >= SLEEP && elapsed < SLEEP * 2, "took {elapsed:?}");
+}
+
+#[test]
+fn entries_take_arguments_and_return_results() {
+    let wat = module(
+        r#"
+  (func (export "wasi_thread_start") (param $tid i32) (param $arg i32))
+  (func (export "add") (param i32 i64) (result i64 i32)
+    (i64.add (i64.extend_i32_s (local.get 0)) (local.get 1))
+    (i32.const 9))
+"#,
+    );
+    let program = Program::new(&options(1), wat.as_bytes()).unwrap();
+    let (test, _log) = Test::new(OnTrap::Exit);
+    let out = run(&program, test.clone(), Thread::main(), WasiCtxBuilder::new(), "add", &[Val::I32(2), Val::I64(40)]).unwrap();
+    assert!(matches!(out.end, End::Returned), "{:?}", out.end);
+    assert_eq!(out.results.len(), 2);
+    assert_eq!(out.results[0].unwrap_i64(), 42);
+    assert_eq!(out.results[1].unwrap_i32(), 9);
+    // A program runs more than once.
+    let out = run(&program, test.clone(), Thread::main(), WasiCtxBuilder::new(), "add", &[Val::I32(-1), Val::I64(1)]).unwrap();
+    assert_eq!(out.results[0].unwrap_i64(), 0);
+    assert!(run(&program, test, Thread::main(), WasiCtxBuilder::new(), "missing", &[]).is_err());
+}

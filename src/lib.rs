@@ -1,5 +1,6 @@
 //! M:N green-thread runtime for wasi-threads guests on Wasmtime + tokio.
 
+pub mod embed;
 pub mod executor;
 pub mod guest_stack;
 pub mod idle;
@@ -17,3 +18,11 @@ pub mod task_state;
 pub mod timer;
 pub mod ts;
 pub mod waiter;
+
+/// The patched Wasmtime greent runs on; embedders use this one.
+pub use wasmtime;
+/// greent's WASI preview 1 (`WasiCtxBuilder` for [`embed::run`]).
+pub use greent_wasi;
+pub use embed::{
+    Embedder, End, ExecutorKind, Host, OnTrap, Options, Outcome, Program, RunHandle, Stopped, block_on, blocking, run,
+};
