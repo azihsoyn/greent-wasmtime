@@ -315,3 +315,26 @@ Apple M5 Pro、ワーカー 1 本、Cranelift:
 
 - 減ったのは、バイトコード 1 つごとの `b` 1 個だけ。LLVM（-3〜5%）と違い、複製した振り分けには Cranelift の余分な処理（スタックへの定数の書き込み、処理が使わなくても計算するアドレス）がそのまま残る。
 - 既定では無効のままにする。Cranelift の書き出し部分への 1,000 行のパッチで、aarch64 だけ、約 1% のため。有効にした状態で `scripts/wasmtime-wast.sh` は流していない。
+
+## Cranelift のコード生成の改善（2026-12-06）
+
+`patches/wasmtime-cranelift-codegen.patch`。どの変更も、比較のために環境変数（`=0`）で切れる。
+
+- `GREENT_CRANELIFT_EDGE_SINK`: QuickJS の振り分けは、振り分けのたびに JS_UNDEFINED（`0x3_0000_0000`）を作ってスタックに書いていた。約 250 個の分岐先のうち 1 つがそれをブロック引数として受け取り、Cranelift がブロック引数をすべて分岐元で計算するため。分割した辺の定数と、1 回しか使わない整数演算の引数は、辺のブロックの中で計算するようにした。
+- `GREENT_CRANELIFT_SMALL_BR_TABLE`: 分岐先が default の手前で 3 つ以下の連続した区間になる `br_table` は、ジャンプ表でなく比較と分岐にする（qjs の間接分岐は 852 から 457。LLVM は 393）。全 CPU。
+- `GREENT_CRANELIFT_CMP_CONST`（aarch64）: 隣の定数のほうが安く作れるなら、そちらと比べる（`x >= 0xfffffff700000000` を `x > 0xfffffff6ffffffff` にして `movn` 1 命令に）。
+- `GREENT_CRANELIFT_MASK_CMP`: `(x & -(1<<s)) cmp k` を、`k >> s < 4096` のとき `(x >> s) cmp (k >> s)` にする。
+- `GREENT_CRANELIFT_CMN`（aarch64）: `-n` との比較を `cmn #n` にする。
+- `GREENT_CRANELIFT_LICM_MAX_BLOCKS=N`（既定は無効）: N ブロックより大きいループからは何も外に出さない。
+
+Apple M5 Pro、ワーカー 1 本、実行した命令数（サイクルはぶれが大きい。5 回の最小値）:
+
+| | raytrace ×40 | typescript ×4 | zstd -12 -T1 |
+| --- | --- | --- | --- |
+| 前 | 28.23 G | 100.23 G | 12.41 G |
+| 既定 | -4.9%（サイクル -0.9%） | -7.4%（サイクル -1.3%） | -0.8% |
+| + LICM_MAX_BLOCKS=1000 + THREADED=post-shared | -6.1%（サイクル -3.5%） | -9.2%（サイクル -4.3%） | -0.9% |
+| LLVM | -12.8%（サイクル -11.0%） | -16.7%（サイクル -12.7%） | -21.2% |
+
+- ループの外に出すのを全部やめると、zstd の命令数が 26% 増えた。そのため大きいループに限っている。
+- LLVM との差で残るのは、主にレジスタ割り当て（スタックからの読み戻しが約 2.5 倍）、ブロックの並び（無条件分岐が約 1.2 万個多い）、aarch64 の命令の組み合わせ（`subs`、`tbz`）が足りないこと。
