@@ -1,0 +1,91 @@
+diff --git a/quickjs-libc.c b/quickjs-libc.c
+index 9840206..d337447 100644
+--- a/quickjs-libc.c
++++ b/quickjs-libc.c
+@@ -159,8 +159,20 @@ typedef struct {
+     uint8_t **sab_tab;
+     size_t sab_tab_len;
+     int kind; /* JS_WORKER_MSG_x */
++    /* a number, boolean, null or undefined is kept as is (data NULL): such a
++       value holds no memory of the runtime, so any thread can use it */
++    JSValue imm;
+ } JSWorkerMessage;
+ 
++/* The value of a message (which is not freed) */
++static JSValue js_message_value(JSContext *ctx, JSWorkerMessage *msg)
++{
++    if (!msg->data)
++        return msg->imm;
++    return JS_ReadObject(ctx, msg->data, msg->data_len,
++                         JS_READ_OBJ_SAB | JS_READ_OBJ_REFERENCE);
++}
++
+ enum {
+     JS_WORKER_MSG_DATA,  /* postMessage() */
+     JS_WORKER_MSG_ERROR, /* an error the worker did not catch: { name, message, stack } */
+@@ -3390,8 +3402,7 @@ static int handle_posted_message(JSRuntime *rt, JSContext *ctx,
+ 
+         js_mutex_unlock(&ps->mutex);
+ 
+-        data_obj = JS_ReadObject(ctx, msg->data, msg->data_len,
+-                                 JS_READ_OBJ_SAB | JS_READ_OBJ_REFERENCE);
++        data_obj = js_message_value(ctx, msg);
+ 
+         js_free_message(msg);
+ 
+@@ -5079,6 +5090,20 @@ static JSWorkerMessage *js_new_message(JSContext *ctx, JSValueConst val, int kin
+     JSWorkerMessage *msg;
+     JSSABTab sab_tab;
+ 
++    if (JS_IsNumber(val) || JS_IsBool(val) || JS_IsNull(val) || JS_IsUndefined(val)) {
++        msg = malloc(sizeof(*msg));
++        if (!msg) {
++            JS_ThrowOutOfMemory(ctx);
++            return NULL;
++        }
++        msg->kind = kind;
++        msg->data = NULL;
++        msg->data_len = 0;
++        msg->sab_tab = NULL;
++        msg->sab_tab_len = 0;
++        msg->imm = val;
++        return msg;
++    }
+     data = JS_WriteObject2(ctx, &data_len, val,
+                            JS_WRITE_OBJ_SAB | JS_WRITE_OBJ_REFERENCE,
+                            &sab_tab);
+@@ -5311,8 +5336,7 @@ static JSWorkerMessage *js_channel_take(JSChannel *ch)
+ /* The value of a message, which is freed */
+ static JSValue js_channel_read(JSContext *ctx, JSWorkerMessage *msg)
+ {
+-    JSValue v = JS_ReadObject(ctx, msg->data, msg->data_len,
+-                              JS_READ_OBJ_SAB | JS_READ_OBJ_REFERENCE);
++    JSValue v = js_message_value(ctx, msg);
+     js_free_message(msg);
+     return v;
+ }
+diff --git a/quickjs.c b/quickjs.c
+index 7fc6d4d..20dead9 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -56455,6 +56455,20 @@ static JSValue js_promise_resolve(JSContext *ctx, JSValueConst this_val,
+     if (!is_reject && JS_GetOpaque(argv[0], JS_CLASS_PROMISE)) {
+         JSValue ctor;
+         bool is_same;
++        JSObject *p = JS_VALUE_GET_OBJ(argv[0]);
++        JSProperty *pr;
++        JSShapeProperty *prs;
++        /* a promise with no own properties whose prototype is
++           %Promise.prototype%, and its 'constructor' still %Promise% as a
++           plain value: the lookup below would give this_val (await) */
++        if (p->shape->prop_count == 0 &&
++            JS_VALUE_GET_TAG(ctx->class_proto[JS_CLASS_PROMISE]) == JS_TAG_OBJECT &&
++            p->shape->proto == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_PROMISE]) &&
++            js_same_value(ctx, this_val, ctx->promise_ctor) &&
++            (prs = find_own_property(&pr, p->shape->proto, JS_ATOM_constructor)) &&
++            (prs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL &&
++            js_same_value(ctx, pr->u.value, this_val))
++            return js_dup(argv[0]);
+         ctor = JS_GetProperty(ctx, argv[0], JS_ATOM_constructor);
+         if (JS_IsException(ctor))
+             return ctor;

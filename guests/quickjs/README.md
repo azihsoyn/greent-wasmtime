@@ -193,6 +193,12 @@ function reuses its two resume functions between awaits. `await 1` takes
 instead of 485 ns, and `then` 362 ns instead of 640 ns. test262 gives the same
 results.
 
+`fast-paths.patch` keeps a number, boolean, `null` or `undefined` sent in a
+message (`postMessage`, channels, `go`) as is instead of serializing it: such
+a value holds no memory of the sending runtime. It also lets `await` of a
+promise with no own properties and the original prototype skip looking up
+its `constructor`.
+
 `channel.patch` also fixes `js_std_await`, which
 waited for events after each job even when more jobs were pending, so a
 top-level `await` could wait forever.
@@ -201,10 +207,10 @@ On an Apple M5 Pro (`js/chan/bench.ts`, 2 greent workers):
 
 | | time |
 | --- | --- |
-| round trip between the main thread and a task (two unbuffered channels) | 1.39 µs (a Worker's `postMessage` round trip: 1.0 µs) |
-| `send` and `recv` on one thread | 0.45 µs |
+| round trip between the main thread and a task (two unbuffered channels) | 1.08 µs (a Worker's `postMessage` round trip: 0.7 µs) |
+| `send` and `recv` on one thread | 0.31 µs |
 | `trySend` and `tryRecv` on one thread | 0.23 µs |
-| values from a task to the main thread (capacity 1,024) | 0.48 µs each, 0.34 µs with `trySend` / `tryRecv` first |
+| values from a task to the main thread (capacity 1,024) | 0.40 µs each, 0.34 µs with `trySend` / `tryRecv` first |
 | `trySend` and a `select` over two channels on one thread | 0.60 µs |
 
 ```sh
