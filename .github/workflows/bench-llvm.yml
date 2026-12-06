@@ -14,7 +14,7 @@ on:
       target:
         description: what profile measures
         type: choice
-        options: [zstd, qjs, qjs-raytrace]
+        options: [zstd, qjs, qjs-raytrace, qjs-chan]
         default: zstd
 
 permissions:
