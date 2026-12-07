@@ -40,6 +40,13 @@ impl ThreadSlot {
         self.0.get().expect("thread registered before it parks").unpark();
     }
 
+    /// Unparks the thread if it has registered; one that has not is not parked.
+    pub fn unpark_if_registered(&self) {
+        if let Some(t) = self.0.get() {
+            t.unpark();
+        }
+    }
+
     /// Called by the registered thread itself; may return spuriously.
     pub fn park(&self) {
         std::thread::park();

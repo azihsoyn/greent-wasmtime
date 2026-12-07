@@ -42,6 +42,10 @@ impl ThreadSlot {
         self.cv.notify_one();
     }
 
+    pub fn unpark_if_registered(&self) {
+        self.unpark();
+    }
+
     pub fn park(&self) {
         let mut t = self.token.lock().unwrap();
         while !*t {
