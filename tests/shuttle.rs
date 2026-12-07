@@ -174,6 +174,37 @@ fn worker(id: usize, idle: Arc<idle::Idle>, tokens: Arc<Tokens>, then: impl FnOn
     })
 }
 
+/// `close` while workers look for work or sleep: each ends (`None`), none
+/// sleeps through it, and a token queued before `close` is still taken.
+#[test]
+fn idle_close_ends_every_worker() {
+    check(|| {
+        let idle = Arc::new(idle::Idle::new(2));
+        let tokens = Arc::new(Tokens(Mutex::new(1)));
+        let taken = Arc::new(AtomicUsize::new(0));
+        let handles: Vec<_> = (0..2)
+            .map(|id| {
+                let (idle, tokens, taken) = (idle.clone(), tokens.clone(), taken.clone());
+                thread::spawn(move || {
+                    idle.register(id);
+                    let mut spinning = false;
+                    while idle
+                        .next_task_or_closed(id, &mut spinning, 1, |_| tokens.take(), || tokens.any(), &mut NoEvents)
+                        .is_some()
+                    {
+                        taken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                })
+            })
+            .collect();
+        idle.close();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 1);
+    });
+}
+
 /// One worker, work arriving from outside: the worker never sleeps through it.
 #[test]
 fn idle_one_worker_gets_outside_work() {

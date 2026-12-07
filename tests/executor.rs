@@ -288,3 +288,31 @@ fn pingpong_with_an_outside_thread() {
         ponger.join().unwrap();
     }
 }
+
+/// `shutdown` ends the workers once they find no task; tasks queued before it
+/// still run.
+#[test]
+fn shutdown_ends_the_workers_after_queued_tasks() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+    let ex = greent_wasmtime::executor::Executor::new(3, Some(Duration::from_millis(5)));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while ex.live_workers() < 3 {
+        assert!(Instant::now() < deadline, "workers did not start");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let ran = std::sync::Arc::new(AtomicUsize::new(0));
+    for _ in 0..100 {
+        let ran = ran.clone();
+        ex.spawn(async move {
+            ran.fetch_add(1, Ordering::SeqCst);
+        });
+    }
+    ex.shutdown();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while ex.live_workers() > 0 {
+        assert!(Instant::now() < deadline, "{} workers still running", ex.live_workers());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(ran.load(Ordering::SeqCst), 100);
+}

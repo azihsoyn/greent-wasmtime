@@ -19,6 +19,8 @@ pub struct Idle {
     idle_count: AtomicUsize,
     /// Workers currently searching for work (Go's `nmspinning`).
     spinning: AtomicUsize,
+    /// Set by `close`: workers that find no task end.
+    closed: AtomicBool,
 }
 
 /// Callbacks for the executor's counters.
@@ -36,7 +38,24 @@ impl Idle {
             idle: Mutex::new(Vec::with_capacity(workers)),
             idle_count: AtomicUsize::new(0),
             spinning: AtomicUsize::new(0),
+            closed: AtomicBool::new(false),
         }
+    }
+
+    /// Workers that find no task end (`next_task_or_closed` returns None);
+    /// sleeping ones are woken to find out. Tasks still queued are run first.
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        // Every sleeper, listed as idle or about to be: a worker past its
+        // check of `closed` finds `woken` set and does not park.
+        for s in self.sleepers.iter() {
+            s.woken.store(true, Ordering::Release);
+            s.thread.unpark();
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
     }
 
     /// Called once by worker `id` on its own thread, before `next_task`.
@@ -79,14 +98,35 @@ impl Idle {
         id: usize,
         spinning: &mut bool,
         spin_rounds: u32,
-        mut find: impl FnMut(bool) -> Option<T>,
+        find: impl FnMut(bool) -> Option<T>,
         has_work: impl Fn() -> bool,
         events: &mut impl Events,
     ) -> T {
+        self.next_task_or_closed(id, spinning, spin_rounds, find, has_work, events)
+            .expect("next_task on a closed Idle")
+    }
+
+    /// `next_task`, or `None` once `close` was called and no task is found.
+    pub fn next_task_or_closed<T>(
+        &self,
+        id: usize,
+        spinning: &mut bool,
+        spin_rounds: u32,
+        mut find: impl FnMut(bool) -> Option<T>,
+        has_work: impl Fn() -> bool,
+        events: &mut impl Events,
+    ) -> Option<T> {
         loop {
             if let Some(t) = find(true) {
                 self.stop_spinning(spinning, &has_work, events);
-                return t;
+                return Some(t);
+            }
+            if self.closed.load(Ordering::Acquire) {
+                if *spinning {
+                    *spinning = false;
+                    self.spinning.fetch_sub(1, Ordering::AcqRel);
+                }
+                return None;
             }
             // Go caps spinners at half the busy workers so idle cores don't burn CPU.
             if !*spinning {
@@ -103,7 +143,7 @@ impl Idle {
                 });
                 if let Some(t) = spun {
                     self.stop_spinning(spinning, &has_work, events);
-                    return t;
+                    return Some(t);
                 }
                 self.spinning.fetch_sub(1, Ordering::AcqRel);
             }

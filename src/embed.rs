@@ -512,6 +512,9 @@ impl Program {
 impl Drop for Program {
     fn drop(&mut self) {
         self.ticking.store(false, Ordering::Relaxed);
+        if let Some(ex) = self.executor.get() {
+            ex.shutdown();
+        }
     }
 }
 
