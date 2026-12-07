@@ -6,7 +6,7 @@
 # usage: scripts/publish-vendor.sh
 set -eu
 cd "$(dirname "$0")/.."
-URL=https://github.com/azihsoyn/greent-wasmtime-vendor.git
+URL=${GREENT_VENDOR_URL:-https://github.com/azihsoyn/greent-wasmtime-vendor.git}
 tmp=$(mktemp -d)
 VENDOR_COMMIT=1 scripts/vendor-wasmtime.sh "$tmp" > /dev/null
 repo="$tmp/wasmtime-src"
