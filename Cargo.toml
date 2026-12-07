@@ -56,7 +56,7 @@ swc_common = { version = "28", optional = true }
 [features]
 # The CLI needs everything; an embedder that only runs precompiled modules
 # (`Program::from_precompiled`) can turn the default off.
-default = ["cli"]
+default = ["cli", "mimalloc"]
 cli = ["compiler", "cache", "wat", "typescript", "tokio-executor"]
 # Compiling wasm (Cranelift): `Program::new` and `Program::precompile`.
 compiler = ["wasmtime/cranelift", "wasmtime/parallel-compilation"]
@@ -71,8 +71,10 @@ typescript = ["dep:swc_ts_fast_strip", "dep:swc_common"]
 # The tokio executor (`GREENT_EXECUTOR=tokio`), for comparison with M:N.
 tokio-executor = ["tokio/rt-multi-thread"]
 llvm = ["compiler", "dep:greent-llvm"]
-# The `greent` binary's global allocator, for comparing with the system's
-# (glibc on Linux): .github/workflows/bench-alloc.yml.
+# The `greent` binary's global allocator. mimalloc is the default (2-3 tenths
+# faster than glibc's at spawning many threads, .github/workflows/bench-alloc.yml);
+# `--no-default-features --features cli` builds with the system's, and adding
+# `jemalloc` to that with jemalloc. Embedders choose their own allocator.
 mimalloc = ["dep:mimalloc"]
 jemalloc = ["dep:tikv-jemallocator"]
 # Writes /tmp/perf-<pid>.map for `perf` (GREENT_PERF_MAP=true).
