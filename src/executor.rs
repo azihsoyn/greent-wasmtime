@@ -4,6 +4,8 @@
 //!   current task parks), so a handoff between two green threads stays on one core.
 //!   If the waker keeps running instead, an idle worker steals it after
 //!   `runnext::RUNNEXT_GRACE` (Go's `runqsteal` with `stealRunNextG`).
+//! - Tasks woken alongside it go to the local queue, which thieves also leave
+//!   alone for `LOCAL_QUEUE_GRACE` (Go does not wait there).
 //! - A preempted task goes to the global queue so busy workers even out.
 //! - Every `FAIRNESS_INTERVAL` ticks a worker looks at the global queue first and
 //!   runs its local queue before `runnext`, so a pair of threads handing off
@@ -39,6 +41,7 @@ use crossbeam_deque::{Injector, Steal, Stealer, Worker};
 
 use crate::idle::{self, Idle};
 use crate::runnext::RunNext;
+use crate::sync::spin_for;
 use crate::task_state::{TaskState, Woken};
 use wasmtime::HandoffTarget;
 
@@ -50,6 +53,12 @@ const HANDOFF_LIMIT: u32 = FAIRNESS_INTERVAL;
 /// Rounds of re-checking every queue before a worker sleeps; avoids a sleep/wake
 /// syscall pair when work shows up within a few microseconds.
 const SPIN_ROUNDS: u32 = 64;
+/// How long a thief leaves another worker's non-empty local queue alone. A
+/// notify that wakes several threads (a channel's waiters, say) queues them
+/// there while the waker keeps running: stolen at once, each ran on another
+/// core, found nothing to do and waited again, which made Ayu's pipeline
+/// benchmark 7 times slower on two workers than on one.
+const LOCAL_QUEUE_GRACE: Duration = Duration::from_micros(10);
 
 /// A task parked through this many compactor passes gets its stack compacted
 /// (with the default interval: idle for 100 to 200 ms).
@@ -752,7 +761,13 @@ fn find_task(ctx: &WorkerCtx, tick: u32) -> Option<Arc<Task>> {
     }
     let n = exec.stealers.len();
     let t = (1..n)
-        .find_map(|i| steal_into(ctx, |l| exec.stealers[(ctx.id + i) % n].steal_batch_and_pop(l)))
+        .find_map(|i| {
+            let victim = &exec.stealers[(ctx.id + i) % n];
+            if victim.is_empty() || spin_for(LOCAL_QUEUE_GRACE, || victim.is_empty()) {
+                return None;
+            }
+            steal_into(ctx, |l| victim.steal_batch_and_pop(l))
+        })
         .or_else(|| (1..n).find_map(|i| exec.runnext[(ctx.id + i) % n].steal()));
     if t.is_some() {
         inc(&exec.stats[ctx.id].steals);
