@@ -17,6 +17,13 @@ if [ "$(git -C "$DIR" rev-parse HEAD 2>/dev/null)" != "$SUITE_REV" ]; then
   git -C "$DIR" -c advice.detachedHead=false checkout --quiet --force FETCH_HEAD
 fi
 cd "$DIR/tests/proposals/wasi-threads"
+# The *_wasi_read tests park a thread in a read of stdin while another thread
+# exits or returns, so stdin must block, not end (CI gives /dev/null): a FIFO
+# this script holds open for writing and never writes.
+fifo=$(mktemp -u "${TMPDIR:-/tmp}/greent-stdin.XXXXXX")
+mkfifo "$fifo"
+trap 'rm -f "$fifo"' EXIT
+exec 3<>"$fifo"
 runs=0 fails=0
 for wasm in *.wasm; do
   t=${wasm%.wasm}
@@ -26,7 +33,7 @@ for wasm in *.wasm; do
   fi
   runs=$((runs + 1))
   set +e
-  out=$(timeout 60 "$BIN" "$wasm" 2>&1)
+  out=$(timeout 60 "$BIN" "$wasm" 2>&1 <"$fifo")
   got=$?
   set -e
   if [ "$got" != "$want" ]; then
