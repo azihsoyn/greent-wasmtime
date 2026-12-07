@@ -255,7 +255,7 @@ fn stop_ends_parked_and_spinning_threads() {
 }
 
 /// With epoch checks in the code, a stopped thread traps at its next check
-/// instead of being frozen at a signal.
+/// instead of at a signal.
 #[test]
 fn stop_ends_spinning_threads_without_async_preemption() {
     stop_ends_parked_and_spinning_threads_with(Options { async_preemption: false, ..options(2) });
@@ -302,6 +302,14 @@ fn stop_ends_parked_and_spinning_threads_with(options: Options) {
     // Every thread reports its end, the spinning ones too.
     assert_eq!(wait_for(&log.done, (WAITERS + SPINNERS) as usize).len(), (WAITERS + SPINNERS) as usize);
     assert!(log.trapped.lock().unwrap().is_empty());
+    // And unwinds: every store is dropped, those of the threads (main too)
+    // stopped while spinning in wasm.
+    let deadline = Instant::now() + PROMPT;
+    while out.run.live_stores() != 0 {
+        assert!(Instant::now() < deadline, "{} stores still alive", out.run.live_stores());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(out.run.wait_for_threads(Duration::ZERO), 0);
 }
 
 #[test]

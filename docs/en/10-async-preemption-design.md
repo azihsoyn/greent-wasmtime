@@ -34,6 +34,7 @@ With `Config::async_preemption` (the Wasmtime patch `patches/wasmtime-async-pree
 4. **Return**: once resumed (possibly on another OS thread), `preempted` stores the copy's address in a thread-local and signals its own thread again. The handler writes every saved register back into the signal context and returns. The kernel restores all registers at once, so the wasm continues where it stopped.
    - On aarch64 there is no way to jump to an arbitrary address without clobbering a register (`br` needs one, and Cranelift uses x16 / x17 as scratch between instructions). That is why the return goes through a signal return.
    - The design planned trampolines in assembly; a handler that rewrites the context to call a Rust function was enough.
+   - If the run was stopped (`RunHandle::stop`, docs/16), the callback returns an error. `preempt_running_wasm` records it as a trap, as if the wasm had faulted (an out-of-bounds access, say) where it stopped, and returns the address of the trap handler of the trampoline that entered the wasm. `preempted` writes it into the copy's pc, sp and fp (x0 and x1 / rax and rdx become 0, every other register keeps its interrupted value) and signals itself as before. Returning from the signal skips the wasm frames into the handler, and the call into wasm returns the error (`Stopped`).
 
 The registers copied, per OS and architecture:
 
@@ -60,7 +61,12 @@ It works with and without the shared instance (docs/09). The store is found thro
 4. **Two signals at once end the same way**: if a tick arrives after `preempted` has prepared the restore but before its own signal, the tick restores the copy (both signals do the same). Inside the handler the signal is blocked; it is delivered once the thread is in `preempted` (outside wasm) and is ignored.
 5. **Stack headroom**: wasm may use up to `max_wasm_stack` (512 KiB) of the 2 MiB fiber stack. The register copy (816 bytes on macOS, 800 bytes on Linux aarch64) and the Rust frames of the yield fit in the rest.
 6. **Resuming on another OS thread**: the second half of `preempted` (which reads and writes the thread-local) is a separate function that is never inlined, so a thread-local address computed before the suspension is not reused on another thread.
-7. **Wasmtime's bookkeeping**: while suspended, Wasmtime sees "wasm calling the host". If the wasm stopped in a function prologue or epilogue the frame chain is briefly broken, so no trap or backtrace can be built. If the callback returns an error or panics, the process aborts instead of trapping (greent's callback never returns an error).
+7. **Wasmtime's bookkeeping, and traps**: while suspended, Wasmtime sees "wasm calling the host". If the callback returns an error or panics, it becomes a trap the way Wasmtime's signal handler handles a fault in wasm (greent's callback returns an error only when the run was stopped).
+   - The trap is recorded in the `CallThreadState` (`record_preemption_trap`, like `set_jit_trap` for a fault). Execution resumes at the trap handler of the trampoline that entered the wasm (`last_wasm_entry_*` in the `VMStoreContext`), with the same address and registers as for a fault. Wasm frames need no cleanup, so skipping them is fine, and the trampoline restores the callee-saved registers from its own frame.
+   - Every other register keeps its interrupted value, so the pinned register (x21 / r15, `pinned_store_context`) holds its value in the wasm: that store's `VMStoreContext`. Again as for a fault.
+   - The backtrace starts at the interrupted pc and fp. In a prologue or an epilogue fp still (or already) points at the caller's frame, but the frame chain is intact: the walk only misses the caller, and is safe.
+   - The Rust frames skipped are only `preempted` and `resume`, which own nothing to drop. `preempt_running_wasm` records the trap and returns.
+   - The trap is recorded after the fiber has resumed (perhaps on another OS thread). Wasmtime puts the thread-local chain of `CallThreadState`s back when it resumes a fiber, so the record goes to that store's innermost activation.
 8. **Not under TSan**: TSan calls signal handlers later, at its own synchronisation points, when the stack below the stopped stack pointer is in use again; the copy would overwrite it. `scripts/tsan.sh` runs with `GREENT_ASYNC_PREEMPTION=false`.
 
 ## Out of scope

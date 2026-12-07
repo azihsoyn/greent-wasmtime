@@ -71,7 +71,7 @@ let out = run(&program, Arc::new(MyEmbedder), main_state, WasiCtxBuilder::new(),
 
 - `memory.atomic.wait` で待っているスレッドは、parker の全シャードから取り出して起こす（`Parker::wake_all`）。起きたスレッドはフラグを見て `Stopped` でトラップする。待つ側はシャードのロックの中で値を比べる時にフラグも見るので、`stop()` と同時に待ち始めたスレッドも取りこぼさない。
 - `block_on`（WASI の `poll_oneoff` や `fd_read` などを含む）で止まっているスレッドは、`tokio::sync::Notify` で起こす。これは組み込んだ実行だけで、CLI では使わない（I/O を待つたびに Notify のロックを取らないため）。
-- wasm を実行中のスレッドは、次のプリエンプションで止まる。epoch のチェックがあるコード（`async_preemption: false`）では、epoch のコールバックが `Stopped` を返してトラップする。シグナルによるプリエンプション（既定）では、シグナルからトラップを起こせない（Wasmtime がプロセスを abort する）。そこでスレッドを「凍らせる」。コールバックの中でスレッドの終わり（`thread_done`、メインスレッドなら `run` への結果）を報告し、二度と完了しない Future で yield する。そのスレッドの Store とファイバーのスタックは解放されない。
+- wasm を実行中のスレッドは、次のプリエンプションでトラップする。epoch のコールバックが `Stopped` を返す。epoch のチェックがあるコード（`async_preemption: false`）では、チェックの所でトラップする。シグナルによるプリエンプション（既定）では、greent がスレッドを止まった場所から wasm のトラップとして再開する。Wasmtime が wasm のフォールトを扱うのと同じで、wasm のフレームを飛ばして wasm に入った所に戻る（docs/10）。どちらでも wasm の呼び出しは `Stopped` で戻り、ほかのスレッドと同じ終わり方をする（`thread_done`、Store とファイバーのスタックの解放）。
 - 止めた後、greent は wasm を実行中のスレッドが残っている間、tick ごとにすべてのワーカーへシグナルを送る。通常のティッカーは、ほかに待っているタスクがある時しか送らないため。
 - `wasi.thread-spawn`、`sched_yield`、待ちから戻った時も、フラグを見て `Stopped` でトラップする。
 
@@ -109,7 +109,7 @@ let out = run(&program, Arc::new(MyEmbedder), main_state, WasiCtxBuilder::new(),
 - `Outcome::trap_globals`: `End::Trap` のとき、run を終わらせたトラップのインスタンスのグローバル。
 - `RunHandle::call_aside` は `Aside { result, thread, trap_globals }` を返す。
 - `RunHandle::notify(addr, count)`: ホストから guest の待ちを起こす。greent は待ちを自分の parker で持つので、`SharedMemory::atomic_notify` では起きない。
-- `RunHandle::memory()`、`RunHandle::wait_for_threads(timeout)`（止めた後などに、起動したスレッドの終わりを待つ）、`Host::thread_ref::<T>()`。
+- `RunHandle::memory()`、`RunHandle::wait_for_threads(timeout)`（止めた後などに、起動したスレッドの終わりを待つ）、`RunHandle::live_stores()`（生きている Store の数。テストと診断用）、`Host::thread_ref::<T>()`。
 - `Options::configure`: Engine の `Config` に最後に手を入れる関数（`wasm_backtrace_max_frames` など）。
 - まだ無いもの: `Program` を drop したときの実行器（ワーカー）の停止。実行器に止める仕組みが無い。
 
@@ -133,7 +133,7 @@ CLI の経路で増えたのは、待ちの比較と待ちから戻った時の�
 `tests/embed.rs`。WAT のモジュールと小さい `Embedder` で次を確かめる。
 - host 関数が `Host::thread` を読む。`spawn` が親から子の名前を付ける（"0.1"、"0.1.1"、"0.2"）。組み込む側の `ayu:clock.monotonic` が greent のものを上書きする
 - `thread_trapped` が `Continue` なら、トラップしたスレッドだけが終わり、メインスレッドは普通に戻る。`Exit` なら `End::Trap` で終わり、待っていたメインスレッドも止まる
-- `atomic.wait` で待つスレッドと、ループで回り続けるスレッド（メインスレッドを含む）がいる状態で、host 関数から `stop()` を呼ぶと、`run` がすぐに `End::Stopped` で戻り、全スレッドの `thread_done` が呼ばれる。シグナルによるプリエンプションと epoch のチェックの両方で
+- `atomic.wait` で待つスレッドと、ループで回り続けるスレッド（メインスレッドを含む）がいる状態で、host 関数から `stop()` を呼ぶと、`run` がすぐに `End::Stopped` で戻り、全スレッドの `thread_done` が呼ばれ、全部の Store が解放される（`RunHandle::live_stores` が 0 になる）。シグナルによるプリエンプションと epoch のチェックの両方で
 - メインスレッドが書いたメモリを、host 関数の中の `call_aside_async` と、外の OS スレッドからの `call_aside` で読む
 - ワーカー 1 個で 5 本のスレッドが `blocking` で 300 ms 眠ると、全体が約 300 ms で終わる
 - 引数と複数の戻り値を持つ入口、同じ `Program` での 2 回目の実行、無い入口のエラー

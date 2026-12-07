@@ -71,7 +71,7 @@ The first reason wins. When another thread calls `proc_exit`, or traps with `Exi
 
 - Threads in `memory.atomic.wait` are taken out of every parker shard and woken (`Parker::wake_all`); they see the flag and trap with `Stopped`. A waiter checks the flag together with the value, under its shard's lock, so a thread that starts waiting while `stop()` runs is not missed.
 - Threads suspended in `block_on` (including WASI's `poll_oneoff`, `fd_read` and so on) are woken through a `tokio::sync::Notify`. Only embedded runs do this, not the CLI, so waiting for I/O does not take the Notify's lock.
-- A thread running wasm stops at its next preemption. With epoch checks in the code (`async_preemption: false`) the epoch callback returns `Stopped`, which traps. With signal preemption (the default) a trap cannot be raised from the signal (Wasmtime aborts the process), so the thread is frozen instead: the callback reports the thread's end (`thread_done`, or the main thread's result to `run`) and yields on a future that never completes. That thread's Store and fiber stack are not freed.
+- A thread running wasm traps at its next preemption: the epoch callback returns `Stopped`. With epoch checks in the code (`async_preemption: false`) it traps at the check. With signal preemption (the default) greent resumes the thread into a wasm trap where it stopped, the way Wasmtime handles a fault in wasm: the wasm frames are skipped back to the entry into wasm (docs/10). Either way the call into wasm returns `Stopped` and the thread ends like any other (`thread_done`, its Store and fiber stack freed).
 - After a stop, greent signals every worker each tick while threads that may run wasm remain, because the normal ticker signals only when other tasks wait.
 - `wasi.thread-spawn`, `sched_yield` and the return from a wait also check the flag and trap with `Stopped`.
 
@@ -109,7 +109,7 @@ For functions such as `ayu_ready`, called separately while `main` runs. A new in
 - `Outcome::trap_globals`: with `End::Trap`, the globals of the instance whose trap ended the run.
 - `RunHandle::call_aside` returns `Aside { result, thread, trap_globals }`.
 - `RunHandle::notify(addr, count)` wakes guest waiters from the host; greent parks waiters itself, so `SharedMemory::atomic_notify` does not reach them.
-- `RunHandle::memory()`, `RunHandle::wait_for_threads(timeout)` (wait for spawned threads to end, after a stop for instance), `Host::thread_ref::<T>()`.
+- `RunHandle::memory()`, `RunHandle::wait_for_threads(timeout)` (wait for spawned threads to end, after a stop for instance), `RunHandle::live_stores()` (how many Stores are alive; for tests and diagnostics), `Host::thread_ref::<T>()`.
 - `Options::configure`: a function run last on the Engine's `Config` (`wasm_backtrace_max_frames`, ...).
 - Not yet: stopping the executor's workers when a `Program` is dropped; the executor has no shutdown.
 
@@ -133,7 +133,7 @@ What the CLI's path gained: one load of the flag in each wait's comparison and a
 `tests/embed.rs` checks, with WAT modules and a small `Embedder`:
 - a host function reads `Host::thread`; `spawn` names children from their parent ("0.1", "0.1.1", "0.2"); the embedder's `ayu:clock.monotonic` replaces greent's
 - with `Continue` from `thread_trapped` only the trapping thread ends and the main thread returns normally; with `Exit` the run ends with `End::Trap` and the waiting main thread is stopped too
-- with threads waiting in `atomic.wait` and threads spinning in a loop (the main thread among them), `stop()` from a host function makes `run` return promptly with `End::Stopped`, and `thread_done` is called for every thread; with signal preemption and with epoch checks
+- with threads waiting in `atomic.wait` and threads spinning in a loop (the main thread among them), `stop()` from a host function makes `run` return promptly with `End::Stopped`, `thread_done` is called for every thread, and every Store is dropped (`RunHandle::live_stores` reaches 0); with signal preemption and with epoch checks
 - memory written by the main thread is read through `call_aside_async` inside a host function and through `call_aside` from an outside OS thread
 - with one worker, five threads that sleep 300 ms in `blocking` finish in about 300 ms
 - an entry with arguments and several results, a second run of the same `Program`, and the error for a missing entry
