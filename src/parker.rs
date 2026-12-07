@@ -63,6 +63,11 @@ impl Drop for WaiterHandle {
 /// which made cores working on different shards contend (16 workers: +18%).
 const INLINE_WAITERS: usize = 4;
 
+/// The waiters one notify wakes, on the stack unless there are many: a
+/// channel that wakes all its waiters on every send allocated a vector each
+/// time (about 5% of Ayu's pingpong on one worker).
+type Taken = SmallVec<[&'static Waiter; 8]>;
+
 /// Taken entries pile up at the front of a queue until there are this many,
 /// and at least as many as live ones; then they are dropped in one go.
 const DROP_TAKEN_AT: usize = 64;
@@ -102,10 +107,10 @@ impl Shard {
     }
 
     /// Takes up to `n` entries for `addr`, oldest first.
-    fn take_all(&mut self, addr: u64, n: usize) -> Vec<&'static Waiter> {
+    fn take_all(&mut self, addr: u64, n: usize) -> Taken {
         self.items.drain(..self.head);
         self.head = 0;
-        let mut taken = Vec::new();
+        let mut taken = Taken::new();
         self.items.retain(|&mut (a, w)| {
             let take = a == addr && taken.len() < n;
             if take {
@@ -267,7 +272,7 @@ impl Parker {
                 1
             });
         }
-        let popped: Vec<&'static Waiter> = {
+        let popped: Taken = {
             let mut q = shard.queue.lock();
             let taken = q.take_all(addr, count as usize);
             shard.waiters.fetch_sub(taken.len() as u32, Ordering::Relaxed);
