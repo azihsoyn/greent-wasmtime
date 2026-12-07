@@ -84,6 +84,17 @@ impl Embedder for Test {
             }
             Ok(())
         })?;
+        // Gives the spawned thread time to park, sets the flag at 16, then
+        // wakes every waiter once. Parked, the thread is woken; not yet
+        // parked, its next wait returns at once (the permit). Either way it
+        // sees the flag and ends.
+        linker.func_wrap("test", "flag_and_wake", |mut caller: Caller<'_, Host>| -> greent_wasmtime::wasmtime::Result<()> {
+            block_on(&mut caller, greent_wasmtime::timer::sleep(Duration::from_millis(50)))?;
+            // SAFETY: an aligned atomic store to the guest's shared memory.
+            unsafe { (*(caller.data().memory().data()[16..].as_ptr() as *const std::sync::atomic::AtomicU32)).store(1, std::sync::atomic::Ordering::SeqCst) };
+            caller.data().run_handle().wake_all();
+            Ok(())
+        })?;
         // Shadows greent's own `ayu:clock.monotonic`.
         linker.func_wrap("ayu:clock", "monotonic", |_: Caller<'_, Host>| -> i64 { 7 })?;
         Ok(())
@@ -535,4 +546,44 @@ fn run_handle_notify_memory_and_config_hook() {
     let flag = unsafe { *memory.data()[12].get() };
     assert_eq!(flag, 1);
     assert_eq!(wait_for(&log.done, 1), vec!["0.1".to_string()]);
+}
+
+/// `wake_all` from the host wakes a guest waiting in `memory.atomic.wait`
+/// (its loop re-checks a flag the host set first); from the guest, it gives
+/// threads that are not waiting a permit, so their next wait returns at once.
+#[test]
+fn wake_all_wakes_waiters_and_leaves_a_permit() {
+    let wat = module(
+        r#"
+  (import "greent" "wake_all" (func $wake_all (result i32)))
+  (import "test" "flag_and_wake" (func $flag_and_wake))
+  (func (export "wasi_thread_start") (param $tid i32) (param $arg i32)
+    ;; Waits at 8 (always 0, no timeout) until the flag at 16 is set.
+    (loop $l
+      (if (i32.eqz (i32.atomic.load (i32.const 16)))
+        (then
+          (drop (memory.atomic.wait32 (i32.const 8) (i32.const 0) (i64.const -1)))
+          (br $l))))
+    (call $finished))
+  (func (export "main")
+    (drop (call $spawn (i32.const 0)))
+    (call $flag_and_wake)
+    (call $wait_count (i32.const 1)))
+  (func (export "permit") (result i32)
+    (drop (call $wake_all))
+    ;; Returns 0 at once (the permit), not after the 1 s timeout (2).
+    (memory.atomic.wait32 (i32.const 8) (i32.const 0) (i64.const 1000000000)))
+"#,
+    );
+    let program = Program::new(&options(2), wat.as_bytes()).unwrap();
+    let (test, _log) = Test::new(OnTrap::Exit);
+    let started = Instant::now();
+    let out = run(&program, test.clone(), Thread::main(), WasiCtxBuilder::new(), "main", &[]).unwrap();
+    assert!(matches!(out.end, End::Returned), "{:?}", out.end);
+    assert!(started.elapsed() < PROMPT, "the waiter was not woken");
+    let started = Instant::now();
+    let out = run(&program, test, Thread::main(), WasiCtxBuilder::new(), "permit", &[]).unwrap();
+    assert!(matches!(out.end, End::Returned), "{:?}", out.end);
+    assert_eq!(out.results[0].unwrap_i32(), 0);
+    assert!(started.elapsed() < Duration::from_millis(500), "the wait did not return at once");
 }

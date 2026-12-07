@@ -307,6 +307,9 @@ pub struct Shared {
     /// Set once by `stop`; every green thread traps at its next wait, host
     /// call into greent or preemption.
     stopped: AtomicBool,
+    /// Bumped by `wake_all`: a green thread that has not seen the latest
+    /// value returns from its next wait at once (the permit of `wake_all`).
+    wake_gen: AtomicU64,
     /// Wakes green threads suspended in `block_on` when the run is stopped.
     stop_notify: Notify,
     /// The embedder's hooks; `None` for the CLI.
@@ -349,6 +352,8 @@ pub struct Host {
     /// The embedder's state for this thread (`embed::Embedder::Thread`).
     thread: Option<ThreadState>,
     role: Role,
+    /// The `Shared::wake_gen` this thread has seen.
+    seen_wake: u64,
 }
 
 impl Host {
@@ -406,6 +411,16 @@ impl RunHandle {
 
     pub fn is_stopped(&self) -> bool {
         self.shared.stopped.load(Ordering::Acquire)
+    }
+
+    /// Wakes every green thread waiting in `memory.atomic.wait` (each wait
+    /// returns 0, as if notified), and gives every other thread a permit: its
+    /// next wait returns 0 at once. Nothing is stopped. For a guest whose
+    /// waits re-check a condition another thread changed without knowing
+    /// where they wait (Ayu's cancellation). The guest can call it too, as
+    /// the import `greent.wake_all: () -> i32`. Returns how many waiters woke.
+    pub fn wake_all(&self) -> u32 {
+        self.shared.wake_all()
     }
 
     /// Wakes up to `count` green threads waiting (`memory.atomic.wait`) at
@@ -613,6 +628,13 @@ impl Shared {
         }
     }
 
+    /// `RunHandle::wake_all`: the generation goes up first, then every
+    /// queued waiter is woken (shard by shard, under each shard's lock).
+    fn wake_all(&self) -> u32 {
+        self.wake_gen.fetch_add(1, Ordering::SeqCst);
+        self.parker.wake_all() as u32
+    }
+
     /// A spawned or aside thread has ended and reported its end.
     fn thread_ended(&self, state: Option<ThreadState>) {
         if let (Some(hooks), Some(state)) = (&self.hooks, state) {
@@ -659,7 +681,8 @@ fn stopped_error() -> wasmtime::Error {
 
 fn new_store(shared: &'static Shared, tid: i32, thread: Option<ThreadState>, role: Role) -> Store<Host> {
     shared.live_stores.fetch_add(1, Ordering::Relaxed);
-    let host = Host { shared, local: LocalStats::default(), waiter: WaiterHandle::new(), tid, thread, role };
+    let seen_wake = shared.wake_gen.load(Ordering::SeqCst);
+    let host = Host { shared, local: LocalStats::default(), waiter: WaiterHandle::new(), tid, thread, role, seen_wake };
     let mut store = Store::new(&shared.engine, host);
     store.set_epoch_deadline(1);
     store.epoch_deadline_callback(|mut s| {
@@ -720,6 +743,8 @@ fn spawn_thread(caller: &mut Caller<'_, Host>, start_arg: i32) -> wasmtime::Resu
         };
         let host = thread.store.data_mut();
         host.tid = tid;
+        // A reused instance's store: a wake_all before this thread began is not for it.
+        host.seen_wake = shared.wake_gen.load(Ordering::SeqCst);
         host.thread = state;
         thread.store.set_epoch_deadline(1);
         if shared.tuning.release_guest_stacks
@@ -996,10 +1021,32 @@ fn wait_on(
 ) -> wasmtime::Result<i32> {
     let shared = caller.data().shared;
     let waiter = caller.data().waiter.get();
-    let mut wait = std::pin::pin!(shared.parker.wait(waiter, addr, still_expected, timeout_from_ns(timeout_ns)));
-    let r = suspend(caller, |cx| wait.as_mut().poll(cx))?;
+    let seen = caller.data().seen_wake;
+    let mut permit = false;
+    let r = {
+        let permit = &mut permit;
+        // Checked with the value, under the parker's shard lock, which
+        // `wake_all` takes after bumping the generation: a wait starting
+        // during a `wake_all` either sees the new generation or is queued
+        // before the wake reaches its shard.
+        let check = move || {
+            if shared.wake_gen.load(Ordering::SeqCst) != seen {
+                *permit = true;
+                return false;
+            }
+            still_expected()
+        };
+        let mut wait = std::pin::pin!(shared.parker.wait(waiter, addr, check, timeout_from_ns(timeout_ns)));
+        suspend(caller, |cx| wait.as_mut().poll(cx))?
+    };
     if shared.stopped.load(Ordering::Relaxed) {
         return Err(stopped_error());
+    }
+    // A `wake_all` reaches this thread once: through the permit, or by
+    // waking it (as a notify does).
+    let r = if permit { crate::parker::WAIT_OK } else { r };
+    if r == crate::parker::WAIT_OK {
+        caller.data_mut().seen_wake = shared.wake_gen.load(Ordering::SeqCst);
     }
     record_wait(caller.data_mut(), addr, r);
     resumed(caller);
@@ -1217,6 +1264,7 @@ fn launch(
         ending: OnceLock::new(),
         exit_notify: Notify::new(),
         stopped: AtomicBool::new(false),
+        wake_gen: AtomicU64::new(0),
         stop_notify: Notify::new(),
         hooks,
         async_preemption,
@@ -1254,6 +1302,8 @@ fn launch(
     // guests that size thread pools (navigator.hardwareConcurrency); WASI
     // has no way to ask.
     linker.func_wrap(IMPORT_MODULE, "available_parallelism", |c: Caller<'_, Host>| c.data().shared.parallelism)?;
+    // `() -> i32`: `RunHandle::wake_all` from the guest.
+    linker.func_wrap(IMPORT_MODULE, "wake_all", |c: Caller<'_, Host>| c.data().shared.wake_all() as i32)?;
     // SharedMemory is not tied to a store, so defining it once serves every thread's store.
     linker.define(&store, "env", "memory", memory)?;
     if let Some(hooks) = &shared.hooks {
