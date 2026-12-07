@@ -51,17 +51,15 @@
      funcrefs.fill(modules);
 --- a/crates/wasmtime/src/runtime/module/registry.rs
 +++ b/crates/wasmtime/src/runtime/module/registry.rs
-@@ -270,8 +270,25 @@
-         let (_, code) = self.loaded_code.range_mut(store_code_base..).next()?;
-         assert_eq!(code.code.text_range().start, store_code_base);
+@@ -272,6 +272,23 @@
          Some(&mut code.code)
-+    }
-+
+     }
+ 
 +    /// greent patch: whether nothing was registered yet.
 +    pub(crate) fn is_empty(&self) -> bool {
 +        self.modules.is_empty() && self.loaded_code.is_empty()
-     }
- 
++    }
++
 +    /// greent patch: whether registering each module of this registry again
 +    /// rebuilds it: every piece of code belongs to a registered module (none is
 +    /// only a component's).
@@ -166,7 +164,7 @@
      }
  
      #[cfg(feature = "debug")]
-@@ -1883,18 +1907,48 @@
+@@ -1883,16 +1907,46 @@
          &self.modules
      }
  
@@ -188,8 +186,8 @@
 -        (&mut self.modules, &self.engine, breakpoints)
 +        let modules = Arc::get_mut(&mut self.modules).expect("unshared above");
 +        Ok((modules, &self.engine, breakpoints))
-     }
- 
++    }
++
 +    /// greent patch: replaces a shared registry with one of this store's own,
 +    /// built by registering the same modules (their ids derive from the
 +    /// compiled module, so they do not change). Only registries holding
@@ -212,14 +210,12 @@
 +    /// threads (`ThreadTemplate`); `None` if it holds code of a component.
 +    pub(crate) fn shareable_modules(&self) -> Option<Arc<ModuleRegistry>> {
 +        self.modules.holds_only_modules().then(|| self.modules.clone())
-+    }
-+
-     pub(crate) fn func_refs_and_modules(&mut self) -> (&mut FuncRefs, &ModuleRegistry) {
-         (&mut self.func_refs, &self.modules)
      }
+ 
+     pub(crate) fn func_refs_and_modules(&mut self) -> (&mut FuncRefs, &ModuleRegistry) {
 --- a/crates/wasmtime/src/runtime/vm/instance.rs
 +++ b/crates/wasmtime/src/runtime/vm/instance.rs
-@@ -1093,7 +1093,7 @@
+@@ -1114,7 +1114,7 @@
              ensure!(!seg.needs_gc_rooting, "per-thread element segments hold funcrefs only");
              passive.push(seg.elements.iter().copied().collect());
          }
@@ -228,7 +224,7 @@
      }
  
      /// greent patch: where this instance's `VMTableDefinition`s start.
-@@ -1975,7 +1975,6 @@
+@@ -1996,7 +1996,6 @@
      }
  }
  
@@ -236,7 +232,7 @@
  /// greent patch: an instance's tables (type and funcref addresses) and passive
  /// element segments right after instantiation, from which other stores build
  /// their per-thread copies (`Store::adopt_shared_module`). The funcrefs point
-@@ -1983,6 +1982,19 @@
+@@ -2004,6 +2003,19 @@
  pub struct ThreadTemplate {
      pub(crate) tables: Vec<(wasmtime_environ::Table, Vec<usize>)>,
      pub(crate) passive: Vec<Vec<ValRaw>>,

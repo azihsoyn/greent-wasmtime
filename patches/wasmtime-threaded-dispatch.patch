@@ -1,6 +1,6 @@
 --- a/crates/cranelift/src/lib.rs
 +++ b/crates/cranelift/src/lib.rs
-@@ -42,6 +42,7 @@
+@@ -42,6 +42,7 @@ mod alias_region;
  mod bounds_checks;
  mod builder;
  mod compiler;
@@ -10,7 +10,7 @@
  mod translate;
 --- a/crates/cranelift/src/compiler.rs
 +++ b/crates/cranelift/src/compiler.rs
-@@ -689,6 +689,21 @@
+@@ -689,6 +689,21 @@ impl wasmtime_environ::Compiler for Compiler {
              &mut func_env,
          )?;
  
@@ -687,7 +687,7 @@
      }
 --- a/cranelift/codegen/src/isa/aarch64/inst/mod.rs
 +++ b/cranelift/codegen/src/isa/aarch64/inst/mod.rs
-@@ -1205,6 +1205,19 @@ impl MachInst for Inst {
+@@ -1212,6 +1212,19 @@ impl MachInst for Inst {
          }
      }
  

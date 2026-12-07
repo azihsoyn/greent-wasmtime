@@ -10,8 +10,8 @@
 #   test-suite submodules) and commit each patch.
 set -eu
 cd "$(dirname "$0")/.."
-# wasmtime main, 2026-11-29 ("cranelift: reject big-endian atomic_cas.i128 on x64 (#15464)")
-WASMTIME_REV=88b8d15bf0b2ff02fe31848da1376fa3d0c927fe
+# wasmtime main, 2026-12-05 ("Bump Wasmtime to 53.0.0 (#15585)")
+WASMTIME_REV=26f6ca575e955db17e8fe574fad5ac5be5fcb326
 PATCHES=$(pwd)/patches
 DEST=${1:-vendor}
 dst="$DEST/wasmtime-src"
@@ -39,10 +39,13 @@ git -C "$dst" fetch --quiet --depth 1 https://github.com/bytecodealliance/wasmti
 git -C "$dst" -c advice.detachedHead=false checkout --quiet FETCH_HEAD
 if [ -n "${VENDOR_COMMIT:-}" ]; then
   # A root commit (the fetched one is shallow), without the test suites,
-  # which scripts/wasmtime-wast.sh fetches itself.
+  # which scripts/fetch-wast-suites.sh fetches itself.
   git -C "$dst" checkout --quiet --orphan main
   git -C "$dst" rm --quiet --cached -f tests/spec_testsuite tests/wasi-testsuite tests/component-model
   git -C "$dst" rm --quiet -f .gitmodules
+  # Nor upstream's CI and Dependabot settings, which would run in the
+  # repository that holds this history.
+  git -C "$dst" rm -r --quiet -f .github
   commit "Wasmtime $WASMTIME_REV"
 fi
 for p in "$PATCHES"/wasmtime-main-*.patch; do
@@ -70,4 +73,7 @@ apply . wasmtime-threaded-dispatch.patch
 # GREENT_CRANELIFT_<NAME>=0): EDGE_SINK, SMALL_BR_TABLE, CMP_CONST and CMN
 # (aarch64), MASK_CMP; and GREENT_CRANELIFT_LICM_MAX_BLOCKS=N (off by default).
 apply . wasmtime-cranelift-codegen.patch
+# Winch: zero-extend a GC reference before adding it to the heap base; one
+# returned by gc_alloc_raw may have garbage in its upper 32 bits.
+apply . wasmtime-winch-gc-ref.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
