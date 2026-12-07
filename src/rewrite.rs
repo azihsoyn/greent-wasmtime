@@ -64,6 +64,21 @@ struct Rewriter {
     reset_globals: Vec<u32>,
     /// Index of `__stack_pointer`, to export as `STACK_POINTER_EXPORT`.
     stack_pointer: Option<u32>,
+    /// For each tag that a `throw` raises, the function added to throw it.
+    throw_helpers: std::collections::BTreeMap<u32, ThrowHelper>,
+}
+
+/// A function added to throw one tag, so that functions throwing it only call
+/// it. Cranelift saves every callee-saved register in the prologue of a
+/// function containing `throw` (exception edges clobber all registers), even
+/// when the throw is never reached: about 5x on Ayu's fib with a checked add.
+#[derive(Clone, Copy)]
+struct ThrowHelper {
+    /// The tag's function type, also the helper's.
+    ty: u32,
+    params: u32,
+    /// The helper's index in the rewritten module.
+    func: u32,
 }
 
 impl Rewriter {
@@ -84,6 +99,37 @@ impl Rewriter {
 
 impl Reencode for Rewriter {
     type Error = RewriteError;
+
+    fn parse_function_section(
+        &mut self,
+        functions: &mut wasm_encoder::FunctionSection,
+        section: wasmparser::FunctionSectionReader<'_>,
+    ) -> Result<(), Error<RewriteError>> {
+        wasm_encoder::reencode::utils::parse_function_section(self, functions, section)?;
+        for h in self.throw_helpers.values() {
+            functions.function(h.ty);
+        }
+        Ok(())
+    }
+
+    fn parse_code_section(
+        &mut self,
+        code: &mut wasm_encoder::CodeSection,
+        section: wasmparser::CodeSectionReader<'_>,
+    ) -> Result<(), Error<RewriteError>> {
+        wasm_encoder::reencode::utils::parse_code_section(self, code, section)?;
+        // The helpers' bodies: pass the arguments on and throw.
+        for (&tag, h) in &self.throw_helpers {
+            let mut f = Function::new([]);
+            for i in 0..h.params {
+                f.instruction(&Instruction::LocalGet(i));
+            }
+            f.instruction(&Instruction::Throw(tag));
+            f.instruction(&Instruction::End);
+            code.function(&f);
+        }
+        Ok(())
+    }
 
     fn function_index(&mut self, func: u32) -> Result<u32, Error<RewriteError>> {
         Ok(if func < self.imported_funcs { func } else { func + ADDED })
@@ -155,6 +201,10 @@ impl Reencode for Rewriter {
                 Operator::MemoryAtomicWait32 { memarg } => self.host_call(&mut f, 0, &memarg)?,
                 Operator::MemoryAtomicWait64 { memarg } => self.host_call(&mut f, 1, &memarg)?,
                 Operator::MemoryAtomicNotify { memarg } => self.host_call(&mut f, 2, &memarg)?,
+                Operator::Throw { tag_index } if self.throw_helpers.contains_key(&tag_index) => {
+                    f.instruction(&Instruction::Call(self.throw_helpers[&tag_index].func));
+                    f.instruction(&Instruction::Unreachable);
+                }
                 op => {
                     f.instruction(&self.instruction(op)?);
                 }
@@ -198,12 +248,31 @@ pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<Rewritten> {
     let mut first_defined_global = None;
     let mut named_stack_pointer = None;
     let mut uses_exceptions = false;
+    // Each tag's function type, in index order (imported tags first).
+    let mut tag_types: Vec<u32> = Vec::new();
+    let mut thrown_tags = std::collections::BTreeSet::new();
+    let mut defined_funcs = 0u32;
+    let mut type_params: Vec<Option<u32>> = Vec::new();
     for payload in Parser::new(0).parse_all(wasm) {
         match payload? {
-            Payload::TagSection(_) => uses_exceptions = true,
+            Payload::TagSection(r) => {
+                uses_exceptions = true;
+                for t in r {
+                    tag_types.push(t?.func_type_idx);
+                }
+            }
+            Payload::FunctionSection(r) => {
+                defined_funcs += r.count();
+            }
             Payload::TypeSection(r) => {
                 for group in r {
-                    types += group?.types().len() as u32;
+                    for ty in group?.into_types() {
+                        types += 1;
+                        type_params.push(match &ty.composite_type.inner {
+                            wasmparser::CompositeInnerType::Func(f) => Some(f.params().len() as u32),
+                            _ => None,
+                        });
+                    }
                 }
             }
             Payload::ImportSection(r) => {
@@ -213,7 +282,10 @@ pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<Rewritten> {
                         TypeRef::Func(_) | TypeRef::FuncExact(_) => imported_funcs += 1,
                         TypeRef::Memory(_) => imported_memories += 1,
                         TypeRef::Global(_) => imported_globals += 1,
-                        TypeRef::Tag(_) => uses_exceptions = true,
+                        TypeRef::Tag(t) => {
+                            uses_exceptions = true;
+                            tag_types.push(t.func_type_idx);
+                        }
                         _ => {}
                     }
                 }
@@ -261,6 +333,9 @@ pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<Rewritten> {
                         | Operator::TableCopy { .. }
                         | Operator::TableInit { .. }
                         | Operator::ElemDrop { .. } => writes_tables = true,
+                        Operator::Throw { tag_index } => {
+                            thrown_tags.insert(tag_index);
+                        }
                         _ => {}
                     }
                 }
@@ -309,8 +384,16 @@ pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<Rewritten> {
     let reset_globals: Vec<u32> =
         mutable_globals.iter().copied().filter(|g| !set_by_start(g) && *g >= imported_globals).collect();
     let resets_all = mutable_globals.iter().all(|g| set_by_start(g) || *g >= imported_globals);
+    // Helpers go after every defined function, so no other index moves.
+    let mut throw_helpers = std::collections::BTreeMap::new();
+    for (k, &tag) in thrown_tags.iter().enumerate() {
+        let ty = tag_types[tag as usize];
+        let params = type_params.get(ty as usize).copied().flatten().unwrap_or(0);
+        let func = imported_funcs + ADDED + defined_funcs + k as u32;
+        throw_helpers.insert(tag, ThrowHelper { ty, params, func });
+    }
     let mut module = wasm_encoder::Module::new();
-    Rewriter { imported_funcs, types, convert_memory, reset_globals: reset_globals.clone(), stack_pointer }
+    Rewriter { imported_funcs, types, convert_memory, reset_globals: reset_globals.clone(), stack_pointer, throw_helpers }
         .parse_core_module(&mut module, Parser::new(0), wasm)
         .map_err(|e| wasmtime::Error::msg(format!("rewrite failed: {e:?}")))?;
     let reusable_instances = !writes_tables && resets_all;
