@@ -1029,8 +1029,9 @@ fn wait_on(
         // `wake_all` takes after bumping the generation: a wait starting
         // during a `wake_all` either sees the new generation or is queued
         // before the wake reaches its shard.
+        // Relaxed: the shard lock orders it after `wake_all`'s bump.
         let check = move || {
-            if shared.wake_gen.load(Ordering::SeqCst) != seen {
+            if shared.wake_gen.load(Ordering::Relaxed) != seen {
                 *permit = true;
                 return false;
             }
@@ -1046,7 +1047,10 @@ fn wait_on(
     // waking it (as a notify does).
     let r = if permit { crate::parker::WAIT_OK } else { r };
     if r == crate::parker::WAIT_OK {
-        caller.data_mut().seen_wake = shared.wake_gen.load(Ordering::SeqCst);
+        let wake_gen = shared.wake_gen.load(Ordering::Relaxed);
+        if wake_gen != seen {
+            caller.data_mut().seen_wake = wake_gen;
+        }
     }
     record_wait(caller.data_mut(), addr, r);
     resumed(caller);
