@@ -112,7 +112,7 @@ let out = run(&program, Arc::new(MyEmbedder), main_state, WasiCtxBuilder::new(),
 - `RunHandle::memory()`、`RunHandle::wait_for_threads(timeout)`（止めた後などに、起動したスレッドの終わりを待つ）、`RunHandle::live_stores()`（生きている Store の数。テストと診断用）、`Host::thread_ref::<T>()`。
 - `Options::configure`: Engine の `Config` に最後に手を入れる関数（`wasm_backtrace_max_frames` など）。
 - `RunHandle::wake_all()`（guest からは import `greent.wake_all: () -> i32`）: `memory.atomic.wait` で寝ている green thread を全部起こす（notify と同じく 0 を返す。止めはしない）。寝ていないスレッドには「許可」を残し、次の wait がすぐ 0 を返す。世代のカウンタを上げてから parker の各区画を起こし、wait は値の比較と同じロックの中で世代を見るので、wait に入りかけたスレッドも取りこぼさない。Ayu は、キャンセルのフラグを立ててから呼ぶことで、wait の 10 ms のタイムアウトをやめられる。費用は、普段の wait 1 回あたり十数命令（待ちと起こしだけのベンチで命令数 +1%）。
-- `Program::precompile_for(&options, wasm, target)`: 別のマシン向けに事前コンパイルする（`target` は `x86_64-unknown-linux-gnu` のようなターゲットの三つ組。Cranelift で、LLVM は使えない）。ホストと違うアーキテクチャには `cross` feature（Cranelift の全バックエンド）が要る。読み込む側は、同じ `Options` で `from_precompiled` を使う。
+- `Program::precompile_for(&options, wasm, target)`: 別のマシン向けに事前コンパイルする（`target` は `x86_64-unknown-linux-gnu` のようなターゲットの三つ組。Cranelift で、LLVM は使えない）。ホストと違うアーキテクチャには `cross` feature（Cranelift の全バックエンド）が要る。読み込む側は、同じ `Options` で `from_precompiled` を使う。CPU の機能はホストのものしか調べないので、別のマシン向けは各アーキテクチャの基本の命令だけを使う。例外は Apple Silicon（`aarch64-apple-*`）で、どの CPU も持つ LSE のアトミック命令を使う。
 - `Embedder::instantiated(thread, &mut InstanceGlobals)`: 新しいインスタンスが動き出す前に、export されたグローバルを読み書きする（`get` / `set`）。Ayu は実行時に選ぶモードをこれで設定する。main、call_aside、自分のインスタンスを持つ起動スレッド（使い回したインスタンスでは、グローバルを初期値に戻した後）で呼ぶ。インスタンスを共有するスレッドでは呼ばない。エラーはそのスレッドの失敗になる。
 - `Program` を drop すると、実行器のワーカーは、仕事が見つからなくなった時点で終わる（積まれた仕事は走り切る）。いつまでも待っている green thread は、そのまま残る。
 
