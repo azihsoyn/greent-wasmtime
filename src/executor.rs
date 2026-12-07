@@ -176,6 +176,8 @@ struct Shared {
     /// Returns the dead part of a guest stack to the OS (lo, sp) -> bytes.
     guest_release: OnceLock<GuestRelease>,
     guest_bytes_released: AtomicU64,
+    /// Worker threads that have not ended (`Executor::shutdown`).
+    live_workers: AtomicUsize,
 }
 
 pub type GuestRelease = Box<dyn Fn(u32, u32) -> usize + Send + Sync>;
@@ -510,6 +512,17 @@ impl Executor {
         self.shared.stealers.len()
     }
 
+    /// Ends the worker threads once they find no task (queued tasks run
+    /// first), and the compactor. Tasks parked for good stay where they are.
+    pub fn shutdown(&self) {
+        self.shared.idle.close();
+    }
+
+    /// Worker threads still running.
+    pub fn live_workers(&self) -> usize {
+        self.shared.live_workers.load(Ordering::SeqCst)
+    }
+
     pub fn new(workers: usize, compact_every: Option<Duration>) -> Arc<Self> {
         let locals: Vec<Worker<Arc<Task>>> = (0..workers).map(|_| Worker::new_fifo()).collect();
         let shared = Arc::new(Shared {
@@ -527,14 +540,17 @@ impl Executor {
             restores: AtomicU64::new(0),
             guest_release: OnceLock::new(),
             guest_bytes_released: AtomicU64::new(0),
+            live_workers: AtomicUsize::new(0),
         });
         if let Some(every) = compact_every {
             let exec = shared.clone();
             std::thread::Builder::new()
                 .name("greent-compactor".into())
-                .spawn(move || loop {
-                    std::thread::sleep(every);
-                    compact_idle(&exec);
+                .spawn(move || {
+                    while !exec.idle.is_closed() {
+                        std::thread::sleep(every);
+                        compact_idle(&exec);
+                    }
                 })
                 .expect("spawn compactor");
         }
@@ -765,18 +781,22 @@ fn worker_loop(id: usize, exec: Arc<Shared>, local: Worker<Arc<Task>>) {
     let mut tick: u32 = 0;
     let mut spinning = false;
     let mut events = Counters(&exec.stats[id]);
+    exec.live_workers.fetch_add(1, Ordering::SeqCst);
     loop {
         tick = tick.wrapping_add(1);
-        let t = exec.idle.next_task(
+        let Some(t) = exec.idle.next_task_or_closed(
             id,
             &mut spinning,
             SPIN_ROUNDS,
             |first| find_task(&ctx, if first { tick } else { 1 }),
             || exec.has_visible_work(),
             &mut events,
-        );
+        ) else {
+            break;
+        };
         run_task(&ctx, t);
     }
+    exec.live_workers.fetch_sub(1, Ordering::SeqCst);
 }
 
 /// Counts a worker's sleeps and the wakes it sends.
