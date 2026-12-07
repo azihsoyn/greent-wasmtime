@@ -83,7 +83,7 @@ Mandelbrot runs at native speed with preemption enabled (on Wasmtime 51 this nee
 
 ## Patches to Wasmtime
 
-`vendor/wasmtime-src` is a submodule: [greent-wasmtime-vendor](https://github.com/azihsoyn/greent-wasmtime-vendor) holds Wasmtime at a pinned commit of `main` with one commit per patch below, and `Cargo.toml` depends on that checkout, so a project can depend on greent through git. `patches/` stays the source: `scripts/vendor-wasmtime.sh` rebuilds the history from it (`VENDOR_COMMIT=1` gives the same commits every time), and CI checks the submodule against it (`scripts/check-vendor.sh`). After changing a patch, push the rebuilt history to greent-wasmtime-vendor and move the submodule.
+`vendor/wasmtime-src` is a submodule: [greent-wasmtime-vendor](https://github.com/azihsoyn/greent-wasmtime-vendor) holds Wasmtime at a pinned commit of `main` with one commit per patch below, and `Cargo.toml` depends on that checkout, so a project can depend on greent through git. `patches/` stays the source: `scripts/vendor-wasmtime.sh` rebuilds the history from it (`VENDOR_COMMIT=1` gives the same commits every time), and CI checks the submodule against it (`scripts/check-vendor.sh`). After changing a patch, run `scripts/publish-vendor.sh` (it tags the previous `main` of greent-wasmtime-vendor, which older greent commits point at, before pushing the rebuilt history) and move the submodule.
 
 | patch | what it does |
 | --- | --- |
