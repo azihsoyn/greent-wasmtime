@@ -4,7 +4,10 @@
 //! the handler saves every register below the stack pointer and makes the
 //! thread "call" `preempted`, which yields like an epoch tick would. When the
 //! thread is resumed, `preempted` signals itself again and the handler puts
-//! every register back, so the wasm continues where it stopped.
+//! every register back, so the wasm continues where it stopped. If the run was
+//! stopped meanwhile, that signal instead resumes the thread at Wasmtime's
+//! trap handler, as a fault in the wasm would: the call into wasm returns the
+//! error.
 
 use std::cell::Cell;
 use std::ops::Range;
@@ -133,10 +136,17 @@ extern "C" fn handler(_sig: libc::c_int, _info: *mut libc::siginfo_t, cx: *mut l
 }
 
 /// Runs on the interrupted green thread's stack, as if wasm had called it.
-extern "C" fn preempted(saved: *const Saved) -> ! {
+extern "C" fn preempted(saved: *mut Saved) -> ! {
     // SAFETY: the handler interrupted wasm compiled with `async_preemption`
     // on this fiber and saved every register at `saved`.
-    unsafe { wasmtime::preempt_running_wasm() };
+    unsafe {
+        let (pc, fp) = saved_pc_and_fp(&*saved);
+        // A trap (the run was stopped): resume at Wasmtime's entry handler
+        // instead, as a fault at `pc` would.
+        if let Some(trap) = wasmtime::preempt_running_wasm(pc, fp) {
+            trap_to(&mut *saved, &trap);
+        }
+    }
     resume(saved)
 }
 
@@ -150,7 +160,8 @@ fn resume(saved: *const Saved) -> ! {
     RESTORE.with(|r| r.set(saved));
     // SAFETY: signalling the calling thread.
     unsafe { libc::pthread_kill(libc::pthread_self(), SIGNAL) };
-    // The handler returned into the wasm instead of here.
+    // The handler returned into the wasm (or its entry's trap handler)
+    // instead of here.
     std::process::abort()
 }
 
@@ -188,6 +199,36 @@ unsafe fn redirect(cx: *mut libc::c_void, area: usize) {
     ss.__lr = 0;
     ss.__sp = area as u64;
     ss.__pc = preempted as *const () as usize as u64;
+}
+
+#[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+fn saved_pc_and_fp(saved: &Saved) -> (usize, usize) {
+    (saved.__ss.__pc as usize, saved.__ss.__fp as usize)
+}
+
+/// What Wasmtime's fault handler sets (`store_handler_in_ucontext`); every
+/// other register keeps its interrupted value, the pinned x21 too.
+#[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+fn trap_to(saved: &mut Saved, trap: &wasmtime::PreemptTrap) {
+    saved.__ss.__pc = trap.pc as u64;
+    saved.__ss.__sp = trap.sp as u64;
+    saved.__ss.__fp = trap.fp as u64;
+    saved.__ss.__x[0] = 0;
+    saved.__ss.__x[1] = 0;
+}
+
+#[cfg(all(target_vendor = "apple", target_arch = "x86_64"))]
+fn saved_pc_and_fp(saved: &Saved) -> (usize, usize) {
+    (saved.__ss.__rip as usize, saved.__ss.__rbp as usize)
+}
+
+#[cfg(all(target_vendor = "apple", target_arch = "x86_64"))]
+fn trap_to(saved: &mut Saved, trap: &wasmtime::PreemptTrap) {
+    saved.__ss.__rip = trap.pc as u64;
+    saved.__ss.__rsp = trap.sp as u64;
+    saved.__ss.__rbp = trap.fp as u64;
+    saved.__ss.__rax = 0;
+    saved.__ss.__rdx = 0;
 }
 
 #[cfg(all(target_vendor = "apple", target_arch = "x86_64"))]
@@ -266,6 +307,20 @@ unsafe fn put_back(cx: *mut libc::c_void, saved: &Saved) {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn saved_pc_and_fp(saved: &Saved) -> (usize, usize) {
+    (saved.pc as usize, saved.regs[29] as usize)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn trap_to(saved: &mut Saved, trap: &wasmtime::PreemptTrap) {
+    saved.pc = trap.pc as u64;
+    saved.sp = trap.sp as u64;
+    saved.regs[29] = trap.fp as u64;
+    saved.regs[0] = 0;
+    saved.regs[1] = 0;
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 unsafe fn redirect(cx: *mut libc::c_void, area: usize) {
     let m = unsafe { &mut (*(cx as *mut libc::ucontext_t)).uc_mcontext };
     m.regs[0] = area as u64;
@@ -331,6 +386,22 @@ unsafe fn put_back(cx: *mut libc::c_void, saved: &Saved) {
         let from = (saved as *const Saved).add(1).cast::<u8>();
         std::ptr::copy_nonoverlapping(from, fp, saved.fp_len);
     }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn saved_pc_and_fp(saved: &Saved) -> (usize, usize) {
+    (saved.gregs[libc::REG_RIP as usize] as usize, saved.gregs[libc::REG_RBP as usize] as usize)
+}
+
+/// What Wasmtime's fault handler sets (`store_handler_in_ucontext`); every
+/// other register keeps its interrupted value, the pinned r15 too.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn trap_to(saved: &mut Saved, trap: &wasmtime::PreemptTrap) {
+    saved.gregs[libc::REG_RIP as usize] = trap.pc as libc::greg_t;
+    saved.gregs[libc::REG_RSP as usize] = trap.sp as libc::greg_t;
+    saved.gregs[libc::REG_RBP as usize] = trap.fp as libc::greg_t;
+    saved.gregs[libc::REG_RAX as usize] = 0;
+    saved.gregs[libc::REG_RDX as usize] = 0;
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

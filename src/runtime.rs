@@ -287,8 +287,8 @@ enum Role {
     Main(Option<tokio::sync::oneshot::Sender<(Vec<Val>, Option<ThreadState>)>>),
     Spawned,
     Aside(Option<tokio::sync::oneshot::Sender<AsideDone>>),
-    /// Stopped while running wasm: its end has been reported.
-    Frozen,
+    /// Its end has been reported.
+    Ended,
 }
 
 type AsideDone = (wasmtime::Result<Vec<Val>>, ThreadState, Globals);
@@ -311,18 +311,18 @@ pub struct Shared {
     stop_notify: Notify,
     /// The embedder's hooks; `None` for the CLI.
     hooks: Option<Arc<dyn ThreadHooks>>,
-    /// Compiled code has no epoch checks (docs/10): a stopped thread cannot
-    /// trap from a preemption, it is frozen instead.
+    /// Compiled code has no epoch checks (docs/10): a stopped thread running
+    /// wasm traps only at a preemption, which `stop` keeps sending.
     async_preemption: bool,
     tick: Duration,
-    /// The main thread has ended (or was frozen).
+    /// The main thread has ended.
     main_done: AtomicBool,
+    /// `Host`s (so stores) alive (`RunHandle::live_stores`).
+    live_stores: AtomicU64,
     /// The error of an `Ending::Trap`.
     trap: Mutex<Option<wasmtime::Error>>,
     /// The exported globals of the instance whose trap ended the run.
     trap_globals: Mutex<Globals>,
-    /// Wakers of frozen threads, never woken (see `Frozen`).
-    frozen: Mutex<Vec<std::task::Waker>>,
     wasi: WasiCtx,
     tuning: Tuning,
     backend: Backend,
@@ -427,6 +427,13 @@ impl RunHandle {
         self.shared.stats.wait_for_threads(timeout)
     }
 
+    /// How many of the run's stores are alive: one per running green thread,
+    /// plus idle instances kept for reuse and the main thread's while threads
+    /// may share its instance. For tests and diagnostics.
+    pub fn live_stores(&self) -> u64 {
+        self.shared.live_stores.load(Ordering::Acquire)
+    }
+
     /// Calls `entry` on a new instance of the module against the run's shared
     /// memory, in a green thread of its own with the state `thread`. Resolves
     /// to the call's results (or its error) and the state. Inside a host call,
@@ -480,6 +487,12 @@ struct LocalStats {
     notifies_woken: u64,
     notify_calls: u64,
     addrs: HashMap<u64, AddrCount>,
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.shared.live_stores.fetch_sub(1, Ordering::Release);
+    }
 }
 
 impl WasiView for Host {
@@ -644,58 +657,16 @@ fn stopped_error() -> wasmtime::Error {
     wasmtime::Error::new(Stopped)
 }
 
-/// Reports the end of a thread stopped while it ran wasm, whose call will
-/// never return: its future is never woken again.
-fn freeze(host: &mut Host) {
-    let shared = host.shared;
-    let local = std::mem::take(&mut host.local);
-    shared.stats.merge(&local);
-    let thread = host.thread.take();
-    match std::mem::replace(&mut host.role, Role::Frozen) {
-        Role::Main(tx) => {
-            shared.main_done.store(true, Ordering::Release);
-            if let Some(tx) = tx {
-                let _ = tx.send((Vec::new(), thread));
-            }
-        }
-        Role::Spawned => shared.thread_ended(thread),
-        Role::Aside(tx) => {
-            if let (Some(tx), Some(thread)) = (tx, thread) {
-                let _ = tx.send((Err(stopped_error()), thread, Vec::new()));
-            }
-            shared.thread_ended(None);
-        }
-        Role::Frozen => {}
-    }
-}
-
-/// Never completes. Keeps the task's waker, and so the task with its fiber:
-/// dropping a suspended fiber unwinds it with an error, which an
-/// asynchronous preemption turns into an abort.
-struct Frozen(&'static Shared);
-
-impl Future for Frozen {
-    type Output = ();
-    fn poll(self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        self.0.frozen.lock().unwrap_or_else(|e| e.into_inner()).push(cx.waker().clone());
-        Poll::Pending
-    }
-}
-
 fn new_store(shared: &'static Shared, tid: i32, thread: Option<ThreadState>, role: Role) -> Store<Host> {
+    shared.live_stores.fetch_add(1, Ordering::Relaxed);
     let host = Host { shared, local: LocalStats::default(), waiter: WaiterHandle::new(), tid, thread, role };
     let mut store = Store::new(&shared.engine, host);
     store.set_epoch_deadline(1);
     store.epoch_deadline_callback(|mut s| {
         let host = s.data_mut();
+        // From a signal too: greent resumes the wasm into the trap (preempt.rs).
         if host.shared.stopped.load(Ordering::Relaxed) {
-            if !host.shared.async_preemption {
-                return Err(stopped_error());
-            }
-            // An asynchronous preemption cannot trap (Wasmtime aborts).
-            freeze(host);
-            let shared = host.shared;
-            return Ok(UpdateDeadline::YieldCustom(1, Box::pin(Frozen(shared))));
+            return Err(stopped_error());
         }
         host.local.preemptions += 1;
         Ok(UpdateDeadline::YieldCustom(1, Box::pin(yield_global())))
@@ -813,7 +784,7 @@ fn spawn_aside(
         let local = std::mem::take(&mut host.local);
         shared.stats.merge(&local);
         let thread = host.thread.take().expect("the aside thread's state");
-        if let Role::Aside(Some(tx)) = std::mem::replace(&mut host.role, Role::Frozen) {
+        if let Role::Aside(Some(tx)) = std::mem::replace(&mut host.role, Role::Ended) {
             let _ = tx.send((result, thread, globals));
         }
         shared.thread_ended(None);
@@ -1251,9 +1222,9 @@ fn launch(
         async_preemption,
         tick,
         main_done: AtomicBool::new(false),
+        live_stores: AtomicU64::new(0),
         trap: Mutex::new(None),
         trap_globals: Mutex::new(Vec::new()),
-        frozen: Mutex::new(Vec::new()),
         wasi: wasi.build(guest_memory)?,
         tuning,
         backend,
@@ -1339,7 +1310,7 @@ fn launch(
         let host = store.data_mut();
         main_shared.stats.merge(&host.local);
         let state = host.thread.take();
-        let tx = match std::mem::replace(&mut host.role, Role::Frozen) {
+        let tx = match std::mem::replace(&mut host.role, Role::Ended) {
             Role::Main(tx) => tx,
             _ => None,
         };
