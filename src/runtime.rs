@@ -419,7 +419,8 @@ impl WasiView for Host {
         if caller.data().shared.hooks.is_some() {
             return block_on_stoppable(caller, fut);
         }
-        let mut fut = std::pin::pin!(fut);
+        // On the heap, not the fiber stack (see `block_on_stoppable`).
+        let mut fut = Box::pin(fut);
         let r = suspend(caller, |cx| fut.as_mut().poll(cx))?;
         resumed(caller);
         Ok(r)
@@ -945,13 +946,17 @@ fn wait_on(
 /// `block_on` that also ends, with [`Stopped`], when the run is stopped.
 pub(crate) fn block_on_stoppable<F: Future + Send>(caller: &mut Caller<'_, Host>, fut: F) -> wasmtime::Result<F::Output> {
     let shared = caller.data().shared;
-    let mut stop = std::pin::pin!(shared.stop_notify.notified());
+    // Both on the heap, not the fiber stack: a waiting future may sit in
+    // intrusive lists other threads write to (tokio's `Notify` links its
+    // waiters), and a thread parked for long has its stack compacted, its
+    // pages returned to the OS and later copied back over such writes.
+    let mut stop = Box::pin(shared.stop_notify.notified());
     // Registered before the flag is read, so a stop after the read wakes it.
     stop.as_mut().enable();
     if shared.stopped.load(Ordering::SeqCst) {
         return Err(stopped_error());
     }
-    let mut fut = std::pin::pin!(fut);
+    let mut fut = Box::pin(fut);
     let r = suspend(caller, |cx| match fut.as_mut().poll(cx) {
         Poll::Ready(v) => Poll::Ready(Some(v)),
         Poll::Pending => stop.as_mut().poll(cx).map(|()| None),
