@@ -43,14 +43,12 @@ const ADDED: u32 = HOST_IMPORTS.len() as u32;
 #[derive(Debug)]
 pub enum RewriteError {
     MultiMemory,
-    NoImports,
 }
 
 impl std::fmt::Display for RewriteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::MultiMemory => write!(f, "atomic wait/notify on anything but memory 0 is not supported"),
-            Self::NoImports => write!(f, "a module that defines its memory must import at least one function (any WASI program does)"),
         }
     }
 }
@@ -81,7 +79,54 @@ struct ThrowHelper {
     func: u32,
 }
 
+/// Position of a non-custom section in a module (the tag section sits
+/// between memory and global).
+fn section_rank(id: wasm_encoder::SectionId) -> u8 {
+    use wasm_encoder::SectionId::*;
+    match id {
+        Type => 1,
+        Import => 2,
+        Function => 3,
+        Table => 4,
+        Memory => 5,
+        Tag => 6,
+        Global => 7,
+        Export => 8,
+        Start => 9,
+        Element => 10,
+        DataCount => 11,
+        Code => 12,
+        Data => 13,
+        _ => 0,
+    }
+}
+
 impl Rewriter {
+    fn add_types(&self, types: &mut wasm_encoder::TypeSection) {
+        for (_, params, results) in HOST_IMPORTS {
+            types.ty().function(params.iter().copied(), results.iter().copied());
+        }
+    }
+
+    fn add_imports(&self, imports: &mut wasm_encoder::ImportSection) {
+        // Imported memories come before defined ones, so the converted memory keeps index 0.
+        if let Some(ty) = self.convert_memory {
+            imports.import("env", "memory", EntityType::Memory(ty));
+        }
+        for (i, (name, _, _)) in HOST_IMPORTS.iter().enumerate() {
+            imports.import(IMPORT_MODULE, name, EntityType::Function(self.types + i as u32));
+        }
+    }
+
+    fn add_exports(&self, exports: &mut wasm_encoder::ExportSection) {
+        if let Some(g) = self.stack_pointer {
+            exports.export(STACK_POINTER_EXPORT, wasm_encoder::ExportKind::Global, g);
+        }
+        for &g in &self.reset_globals {
+            exports.export(&format!("{RESET_GLOBAL_PREFIX}{g}"), wasm_encoder::ExportKind::Global, g);
+        }
+    }
+
     fn host_func(&self, i: u32) -> u32 {
         self.imported_funcs + i
     }
@@ -141,9 +186,7 @@ impl Reencode for Rewriter {
         section: wasmparser::TypeSectionReader<'_>,
     ) -> Result<(), Error<RewriteError>> {
         wasm_encoder::reencode::utils::parse_type_section(self, types, section)?;
-        for (_, params, results) in HOST_IMPORTS {
-            types.ty().function(params.iter().copied(), results.iter().copied());
-        }
+        self.add_types(types);
         Ok(())
     }
 
@@ -153,13 +196,7 @@ impl Reencode for Rewriter {
         section: wasmparser::ImportSectionReader<'_>,
     ) -> Result<(), Error<RewriteError>> {
         wasm_encoder::reencode::utils::parse_import_section(self, imports, section)?;
-        // Imported memories come before defined ones, so the converted memory keeps index 0.
-        if let Some(ty) = self.convert_memory {
-            imports.import("env", "memory", EntityType::Memory(ty));
-        }
-        for (i, (name, _, _)) in HOST_IMPORTS.iter().enumerate() {
-            imports.import(IMPORT_MODULE, name, EntityType::Function(self.types + i as u32));
-        }
+        self.add_imports(imports);
         Ok(())
     }
 
@@ -169,11 +206,37 @@ impl Reencode for Rewriter {
         section: wasmparser::ExportSectionReader<'_>,
     ) -> Result<(), Error<RewriteError>> {
         wasm_encoder::reencode::utils::parse_export_section(self, exports, section)?;
-        if let Some(g) = self.stack_pointer {
-            exports.export(STACK_POINTER_EXPORT, wasm_encoder::ExportKind::Global, g);
+        self.add_exports(exports);
+        Ok(())
+    }
+
+    /// Writes the type, import and export sections a module lacks, where they
+    /// belong: the added imports shift every function index, so they must exist.
+    fn intersperse_section_hook(
+        &mut self,
+        module: &mut wasm_encoder::Module,
+        after: Option<wasm_encoder::SectionId>,
+        before: Option<wasm_encoder::SectionId>,
+    ) -> Result<(), Error<RewriteError>> {
+        let lo = after.map_or(0, section_rank);
+        let hi = before.map_or(u8::MAX, section_rank);
+        let missing = |id| (lo + 1..hi).contains(&section_rank(id));
+        if missing(wasm_encoder::SectionId::Type) {
+            let mut types = wasm_encoder::TypeSection::new();
+            self.add_types(&mut types);
+            module.section(&types);
         }
-        for &g in &self.reset_globals {
-            exports.export(&format!("{RESET_GLOBAL_PREFIX}{g}"), wasm_encoder::ExportKind::Global, g);
+        if missing(wasm_encoder::SectionId::Import) {
+            let mut imports = wasm_encoder::ImportSection::new();
+            self.add_imports(&mut imports);
+            module.section(&imports);
+        }
+        if missing(wasm_encoder::SectionId::Export) {
+            let mut exports = wasm_encoder::ExportSection::new();
+            self.add_exports(&mut exports);
+            if !exports.is_empty() {
+                module.section(&exports);
+            }
         }
         Ok(())
     }
@@ -250,7 +313,6 @@ pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<Rewritten> {
     let mut writes_tables = false;
     let mut mutable_globals = Vec::new();
     let mut global_names = std::collections::HashMap::new();
-    let mut has_imports = false;
     let mut imported_memories = 0;
     let mut defined_memories = Vec::new();
     let mut imported_globals = 0;
@@ -286,7 +348,6 @@ pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<Rewritten> {
             }
             Payload::ImportSection(r) => {
                 for imp in r.into_imports() {
-                    has_imports = true;
                     match imp?.ty {
                         TypeRef::Func(_) | TypeRef::FuncExact(_) => imported_funcs += 1,
                         TypeRef::Memory(_) => imported_memories += 1,
@@ -357,9 +418,6 @@ pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<Rewritten> {
         (0, [m]) => {
             if m.memory64 {
                 wasmtime::bail!("64-bit memories are not supported");
-            }
-            if !has_imports {
-                return Err(wasmtime::Error::msg(RewriteError::NoImports.to_string()));
             }
             Some(wasm_encoder::MemoryType {
                 minimum: m.initial,

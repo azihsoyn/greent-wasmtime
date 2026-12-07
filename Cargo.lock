@@ -43,6 +43,9 @@ name = "arbitrary"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
+dependencies = [
+ "derive_arbitrary",
+]
 
 [[package]]
 name = "ascii"
@@ -512,6 +515,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "derive_arbitrary"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1b034bd7d5f032402a2479444dcc6f74e36a03f31854d41680fb240ef682a1ac"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -614,6 +628,12 @@ name = "find-msvc-tools"
 version = "0.1.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
+
+[[package]]
+name = "flagset"
+version = "0.4.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b7ac824320a75a52197e8f2d787f6a38b6718bb6897a35142d749af3c0e8f4fe"
 
 [[package]]
 name = "fnv"
@@ -827,6 +847,7 @@ name = "greent-wasmtime"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arbitrary",
  "crossbeam-deque",
  "futures-task",
  "greent-llvm",
@@ -841,6 +862,7 @@ dependencies = [
  "tikv-jemallocator",
  "tokio",
  "wasm-encoder 0.263.0",
+ "wasm-smith",
  "wasmparser 0.263.0",
  "wasmtime",
  "wat",
@@ -2668,6 +2690,19 @@ checksum = "7835b37c16a0fb026135e368a75fd555c75329e38650fc2fb8f39bd34e2941f3"
 dependencies = [
  "anyhow",
  "indexmap",
+ "wasm-encoder 0.264.0",
+ "wasmparser 0.264.0",
+]
+
+[[package]]
+name = "wasm-smith"
+version = "0.264.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a145f0c9b4ede88d139cac72068aa28415b85f71c1b76148260b012f6d08e047"
+dependencies = [
+ "anyhow",
+ "arbitrary",
+ "flagset",
  "wasm-encoder 0.264.0",
  "wasmparser 0.264.0",
 ]

@@ -1,0 +1,410 @@
+//! Differential fuzzing of the rewrite (`src/rewrite.rs`): random modules
+//! (wasm-smith, with threads and exceptions) run as they are and rewritten,
+//! both on plain Wasmtime, must agree on every exported function's results or
+//! trap, on memory and on exported globals after each call.
+//!
+//! The rewritten module's `greent.wait32/wait64/notify` get single-threaded
+//! versions of the threads proposal's semantics: nobody else can notify, so a
+//! wait whose value matches times out, and one that would block for long ends
+//! the comparison of that module.
+//!
+//! GREENT_FUZZ_ITERS sets the number of modules (default 300);
+//! GREENT_FUZZ_SEED runs the one module of a reported failure.
+
+use arbitrary::Unstructured;
+use greent_wasmtime::rewrite::{IMPORT_MODULE, NOTIFY, WAIT32, WAIT64, rewrite};
+use wasmtime::*;
+
+const DEFAULT_ITERS: u64 = 300;
+const FUEL: u64 = 200_000;
+/// Waits longer than this are treated as blocking for ever.
+const MAX_WAIT_NS: i64 = 1_000_000;
+const INPUT_BYTES: usize = 16 * 1024;
+
+/// The imports a generated module may have: a function the host gives both
+/// sides alike, and a shared memory (atomics need one; without it the module
+/// defines its own, which the rewrite converts).
+const AVAILABLE_IMPORTS: &str = r#"(module
+  (import "host" "f" (func (param i32) (result i32)))
+  (import "env" "memory" (memory 1 4 shared)))"#;
+
+#[derive(Debug, PartialEq, Clone)]
+enum Outcome {
+    Values(Vec<String>),
+    Trap(String),
+}
+
+/// How a call ended, or why the comparison of this module stops.
+enum Ended {
+    Outcome(Outcome),
+    /// Out of fuel, stack overflow or a long wait: the two sides may differ
+    /// (the rewrite adds calls), so nothing after it is compared.
+    Stop,
+}
+
+fn engine() -> Engine {
+    let mut c = Config::new();
+    c.wasm_threads(true).wasm_exceptions(true).shared_memory(true).consume_fuel(true);
+    Engine::new(&c).unwrap()
+}
+
+fn config() -> wasm_smith::Config {
+    let mut c = wasm_smith::Config::default();
+    c.threads_enabled = true;
+    c.exceptions_enabled = true;
+    c.max_memories = 1;
+    c.memory64_enabled = false;
+    c.gc_enabled = false;
+    c.tail_call_enabled = false;
+    c.custom_page_sizes_enabled = false;
+    c.wide_arithmetic_enabled = false;
+    c.export_everything = true;
+    c.allow_start_export = false;
+    c.max_memory32_bytes = 1 << 20;
+    c.compact_imports_enabled = false;
+    c.min_funcs = 2;
+    c.available_imports = Some(wat::parse_str(AVAILABLE_IMPORTS).unwrap());
+    c
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        // xorshift64*
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+}
+
+fn input(seed: u64) -> Vec<u8> {
+    let mut r = Rng(seed | 1);
+    (0..INPUT_BYTES / 8).flat_map(|_| r.next().to_le_bytes()).collect()
+}
+
+fn val_key(v: &Val) -> String {
+    match v {
+        Val::I32(x) => format!("i32:{x}"),
+        Val::I64(x) => format!("i64:{x}"),
+        Val::F32(x) => format!("f32:{x:#x}"),
+        Val::F64(x) => format!("f64:{x:#x}"),
+        Val::V128(x) => format!("v128:{:#x}", x.as_u128()),
+        Val::FuncRef(f) => format!("funcref:{}", f.is_some()),
+        Val::ExternRef(r) => format!("externref:{}", r.is_some()),
+        Val::AnyRef(r) => format!("anyref:{}", r.is_some()),
+        Val::ExnRef(r) => format!("exnref:{}", r.is_some()),
+        Val::ContRef(r) => format!("contref:{}", r.is_some()),
+    }
+}
+
+fn trap_key(e: &Error) -> String {
+    if let Some(t) = e.downcast_ref::<Trap>() {
+        format!("{t:?}")
+    } else if e.is::<ThrownException>() {
+        "uncaught exception".into()
+    } else {
+        format!("error: {e}")
+    }
+}
+
+/// A memory access of a wait or notify: traps as the instruction would,
+/// bounds first (as Wasmtime's compiled code and greent's host both do).
+fn check_access(len: usize, addr: u32, offset: u32, size: u64) -> Result<usize> {
+    let ea = u64::from(addr) + u64::from(offset);
+    if ea + size > len as u64 {
+        return Err(Error::new(Trap::MemoryOutOfBounds));
+    }
+    if ea % size != 0 {
+        return Err(Error::new(Trap::HeapMisaligned));
+    }
+    Ok(ea as usize)
+}
+
+#[derive(Debug)]
+struct WouldBlock;
+impl std::fmt::Display for WouldBlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("wait would block")
+    }
+}
+impl std::error::Error for WouldBlock {}
+
+fn read_shared(m: &SharedMemory, at: usize, size: usize) -> u64 {
+    let data = m.data();
+    let mut v = 0u64;
+    for i in (0..size).rev() {
+        // SAFETY: single-threaded; the bounds were checked.
+        v = (v << 8) | u64::from(unsafe { *data[at + i].get() });
+    }
+    v
+}
+
+fn wait_result(m: &SharedMemory, at: usize, size: usize, expected: u64, timeout: i64) -> Result<i32> {
+    if read_shared(m, at, size) != expected {
+        return Ok(1);
+    }
+    if timeout < 0 || timeout > MAX_WAIT_NS {
+        return Err(Error::new(WouldBlock));
+    }
+    Ok(2)
+}
+
+/// Links every import of `module`: `host.f` returns its argument plus one; a
+/// shared memory import gets a fresh shared memory, which is returned.
+fn link(store: &mut Store<()>, module: &Module) -> Result<(Linker<()>, Option<SharedMemory>)> {
+    let engine = store.engine().clone();
+    let mut linker = Linker::new(&engine);
+    linker.func_wrap("host", "f", |x: i32| x.wrapping_add(1))?;
+    let mut shared = None;
+    for imp in module.imports() {
+        if let ExternType::Memory(ty) = imp.ty() {
+            let m = SharedMemory::new(&engine, ty)?;
+            linker.define(&mut *store, imp.module(), imp.name(), m.clone())?;
+            shared = Some(m);
+        }
+    }
+    let m = match shared.clone() {
+        Some(m) => m,
+        // No memory: the rewrite still adds the imports, which nothing calls.
+        None => SharedMemory::new(&engine, MemoryType::shared(0, 1)?)?,
+    };
+    {
+        let len = move |m: &SharedMemory| m.data().len();
+        let mm = m.clone();
+        linker.func_wrap(IMPORT_MODULE, WAIT32, move |addr: i32, expected: i32, timeout: i64, offset: i32| {
+            let at = check_access(len(&mm), addr as u32, offset as u32, 4)?;
+            wait_result(&mm, at, 4, u64::from(expected as u32), timeout)
+        })?;
+        let mm = m.clone();
+        linker.func_wrap(IMPORT_MODULE, WAIT64, move |addr: i32, expected: i64, timeout: i64, offset: i32| {
+            let at = check_access(len(&mm), addr as u32, offset as u32, 8)?;
+            wait_result(&mm, at, 8, expected as u64, timeout)
+        })?;
+        let mm = m.clone();
+        linker.func_wrap(IMPORT_MODULE, NOTIFY, move |addr: i32, _count: i32, offset: i32| -> Result<i32> {
+            check_access(len(&mm), addr as u32, offset as u32, 4)?;
+            Ok(0)
+        })?;
+    }
+    Ok((linker, shared))
+}
+
+/// Out of fuel, stack overflow or a long wait: the rewrite adds and removes
+/// calls, so the two sides may reach these at different points.
+fn stops(e: &Error) -> bool {
+    e.is::<WouldBlock>() || matches!(e.downcast_ref::<Trap>(), Some(Trap::OutOfFuel | Trap::StackOverflow))
+}
+
+struct Side {
+    store: Store<()>,
+    instance: Option<Instance>,
+}
+
+impl Side {
+    fn new(engine: &Engine, module: &Module) -> Result<(Self, Option<Outcome>)> {
+        let mut store = Store::new(engine, ());
+        store.set_fuel(FUEL)?;
+        let (linker, _) = link(&mut store, module)?;
+        let (instance, outcome) = match linker.instantiate(&mut store, module) {
+            Ok(i) => (Some(i), None),
+            Err(e) if stops(&e) => (None, None),
+            Err(e) => (None, Some(Outcome::Trap(trap_key(&e)))),
+        };
+        Ok((Self { store, instance }, outcome))
+    }
+
+    fn call(&mut self, name: &str) -> Ended {
+        let instance = self.instance.unwrap();
+        let func = instance.get_func(&mut self.store, name).unwrap();
+        let ty = func.ty(&self.store);
+        let Some(params) = ty.params().map(|t| Val::default_for_ty(&t)).collect::<Option<Vec<_>>>() else {
+            return Ended::Outcome(Outcome::Trap("parameters without a default".into()));
+        };
+        let mut results: Vec<Val> = ty.results().map(|_| Val::I32(0)).collect();
+        self.store.set_fuel(FUEL).unwrap();
+        match func.call(&mut self.store, &params, &mut results) {
+            Ok(()) => Ended::Outcome(Outcome::Values(results.iter().map(val_key).collect())),
+            Err(e) if stops(&e) => Ended::Stop,
+            Err(e) => Ended::Outcome(Outcome::Trap(trap_key(&e))),
+        }
+    }
+
+    /// Exported memory contents and exported global values, by export name.
+    fn state(&mut self) -> Vec<(String, String)> {
+        let instance = self.instance.unwrap();
+        let exports: Vec<(String, Extern)> =
+            instance.exports(&mut self.store).map(|e| (e.name().to_string(), e.into_extern())).collect();
+        let mut out = Vec::new();
+        for (name, ext) in exports {
+            match ext {
+                Extern::Memory(m) => out.push((name, digest(m.data(&self.store)))),
+                Extern::SharedMemory(m) => out.push((name, digest_shared(&m))),
+                Extern::Global(g) => out.push((name, val_key(&g.get(&mut self.store)))),
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+fn digest(bytes: &[u8]) -> String {
+    // FNV-1a
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in bytes {
+        h = (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3);
+    }
+    format!("{}:{h:#x}", bytes.len())
+}
+
+fn digest_shared(m: &SharedMemory) -> String {
+    // SAFETY: single-threaded.
+    let bytes: Vec<u8> = m.data().iter().map(|c| unsafe { *c.get() }).collect();
+    digest(&bytes)
+}
+
+/// The original traps on a wait on its own unshared memory, perhaps for a bad
+/// address first; the rewrite turns that wait into `unreachable`.
+fn same_trap(original: &str, rewritten: &str, unshared_memory: bool) -> bool {
+    original == rewritten
+        || (unshared_memory
+            && rewritten == format!("{:?}", Trap::UnreachableCodeReached)
+            && [Trap::AtomicWaitNonSharedMemory, Trap::HeapMisaligned, Trap::MemoryOutOfBounds]
+                .iter()
+                .any(|t| original == format!("{t:?}")))
+}
+
+fn same(original: &Outcome, rewritten: &Outcome, unshared_memory: bool) -> bool {
+    match (original, rewritten) {
+        (Outcome::Trap(a), Outcome::Trap(b)) => same_trap(a, b, unshared_memory),
+        (a, b) => a == b,
+    }
+}
+
+#[derive(Default)]
+struct Tally {
+    compared: u64,
+    calls: u64,
+    /// wasm-smith ran out of input bytes.
+    not_generated: u64,
+    /// Wasmtime rejected the generated module (a feature it lacks).
+    rejected: u64,
+    /// Instantiation stopped (see `stops`) on either side.
+    stopped: u64,
+    waits: u64,
+    throws: u64,
+}
+
+/// Compares one module; Err describes a difference.
+fn check(engine: &Engine, seed: u64, tally: &mut Tally) -> Result<(), String> {
+    let bytes = input(seed);
+    let mut u = Unstructured::new(&bytes);
+    let Ok(m) = wasm_smith::Module::new(config(), &mut u) else {
+        tally.not_generated += 1;
+        return Ok(());
+    };
+    let wasm = m.to_bytes();
+    if let Ok(dir) = std::env::var("GREENT_FUZZ_DUMP") {
+        std::fs::write(format!("{dir}/{seed}.wasm"), &wasm).unwrap();
+        if let Ok(r) = rewrite(&wasm) {
+            std::fs::write(format!("{dir}/{seed}.rewritten.wasm"), &r.wasm).unwrap();
+        }
+    }
+    let original = match Module::new(engine, &wasm) {
+        Ok(m) => m,
+        Err(e) => {
+            if tally.rejected == 0 {
+                eprintln!("first module Wasmtime rejected: {e:?}");
+            }
+            tally.rejected += 1;
+            return Ok(());
+        }
+    };
+    let rewritten = match rewrite(&wasm) {
+        Ok(r) => r,
+        Err(e) => return Err(format!("rewrite failed: {e:?}")),
+    };
+    let rewritten_module =
+        Module::new(engine, &rewritten.wasm).map_err(|e| format!("rewritten module does not compile: {e:?}"))?;
+    tally.compared += 1;
+    tally.waits += u64::from(rewritten.replaced > 0);
+    tally.throws += u64::from(rewritten.uses_exceptions);
+    let unshared_memory = original.imports().all(|i| !matches!(i.ty(), ExternType::Memory(_)))
+        && wasmparser::Parser::new(0).parse_all(&wasm).any(|p| match p {
+            Ok(wasmparser::Payload::MemorySection(r)) => r.into_iter().any(|m| m.is_ok_and(|m| !m.shared)),
+            _ => false,
+        });
+
+    // The rewritten side first: a start function's wait that would block
+    // there would block the original for ever.
+    let (mut b, b_init) = Side::new(engine, &rewritten_module).map_err(|e| format!("{e:?}"))?;
+    if b.instance.is_none() && b_init.is_none() {
+        tally.stopped += 1;
+        return Ok(());
+    }
+    let (mut a, a_init) = Side::new(engine, &original).map_err(|e| format!("{e:?}"))?;
+    if a.instance.is_none() && a_init.is_none() {
+        tally.stopped += 1;
+        return Ok(());
+    }
+    match (&a_init, &b_init) {
+        (None, None) => {}
+        (Some(x), Some(y)) if same(x, y, unshared_memory) => return Ok(()),
+        _ => return Err(format!("instantiation: original {a_init:?}, rewritten {b_init:?}")),
+    }
+    let funcs: Vec<String> = original
+        .exports()
+        .filter(|e| matches!(e.ty(), ExternType::Func(_)))
+        .map(|e| e.name().to_string())
+        .collect();
+    for name in funcs {
+        tally.calls += 1;
+        // The rewritten side first: a wait that would block there would
+        // block the original for ever.
+        let rb = match b.call(&name) {
+            Ended::Stop => return Ok(()),
+            Ended::Outcome(o) => o,
+        };
+        let ra = match a.call(&name) {
+            Ended::Stop => return Ok(()),
+            Ended::Outcome(o) => o,
+        };
+        if !same(&ra, &rb, unshared_memory) {
+            return Err(format!("{name}: original {ra:?}, rewritten {rb:?}"));
+        }
+        let (sa, sb) = (a.state(), b.state());
+        let sb: Vec<_> = sb.into_iter().filter(|(n, _)| sa.iter().any(|(m, _)| m == n)).collect();
+        if sa != sb {
+            return Err(format!("after {name}: original state {sa:?}, rewritten {sb:?}"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn rewritten_modules_behave_like_the_originals() {
+    let engine = engine();
+    let mut tally = Tally::default();
+    let seeds: Vec<u64> = match std::env::var("GREENT_FUZZ_SEED") {
+        Ok(s) => vec![s.parse().expect("GREENT_FUZZ_SEED")],
+        Err(_) => {
+            let iters = std::env::var("GREENT_FUZZ_ITERS").map_or(DEFAULT_ITERS, |s| s.parse().expect("GREENT_FUZZ_ITERS"));
+            let start = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64;
+            let mut r = Rng(start | 1);
+            (0..iters).map(|_| r.next()).collect()
+        }
+    };
+    let mut failures = Vec::new();
+    for seed in seeds {
+        if let Err(e) = check(&engine, seed, &mut tally) {
+            failures.push(format!("GREENT_FUZZ_SEED={seed}: {e}"));
+        }
+    }
+    eprintln!(
+        "rewrite fuzz: {} modules compared ({} with waits, {} with exceptions), {} calls; \
+         skipped: {} not generated, {} rejected by Wasmtime, {} stopped while instantiating",
+        tally.compared, tally.waits, tally.throws, tally.calls, tally.not_generated, tally.rejected, tally.stopped
+    );
+    assert!(failures.is_empty(), "{} differences:\n{}", failures.len(), failures.join("\n"));
+}
