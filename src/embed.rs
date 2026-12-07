@@ -237,6 +237,7 @@ fn engine(options: &Options, tuning: &mut Tuning, target: Option<&str>) -> wasmt
         config.target(target)?;
         // Only the host's features are detected; every Apple Silicon CPU has
         // LSE, so its atomics need not fall back to exclusive loops.
+        #[cfg(feature = "compiler")]
         if target.starts_with("aarch64-apple-") || target.starts_with("arm64-apple-") {
             // SAFETY: a valid aarch64 flag, and every CPU of this target has it.
             unsafe { config.cranelift_flag_enable("has_lse") };
