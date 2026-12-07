@@ -1255,13 +1255,16 @@ fn launch(
     backend: Backend,
     embedding: Option<Embedding>,
 ) -> wasmtime::Result<(&'static Shared, Option<MainRx>)> {
-    let memory_ty = module
+    // wasi-threads leaves the import's name to the module: wasi-libc's
+    // `env.memory`, the wasi-threads tests' `foo.bar`. The rewrite turns a
+    // defined memory into an `env.memory` import.
+    let (memory_module, memory_name, memory_ty) = module
         .imports()
         .find_map(|i| match i.ty() {
-            ExternType::Memory(m) if i.module() == "env" && i.name() == "memory" => Some(m),
+            ExternType::Memory(m) => Some((i.module().to_string(), i.name().to_string(), m)),
             _ => None,
         })
-        .ok_or_else(|| wasmtime::Error::msg("guest must import env.memory (build for wasm32-wasip1-threads)"))?;
+        .ok_or_else(|| wasmtime::Error::msg("guest must import a shared memory (build for wasm32-wasip1-threads)"))?;
     let memory = if tuning.fixed_memory_base != 0 {
         let want = tuning.fixed_memory_base;
         let mut memory = SharedMemory::new_with_address_hint(&engine, memory_ty.clone(), want)?;
@@ -1353,7 +1356,7 @@ fn launch(
     // `() -> i32`: `RunHandle::wake_all` from the guest.
     linker.func_wrap(IMPORT_MODULE, "wake_all", |c: Caller<'_, Host>| c.data().shared.wake_all() as i32)?;
     // SharedMemory is not tied to a store, so defining it once serves every thread's store.
-    linker.define(&store, "env", "memory", memory)?;
+    linker.define(&store, &memory_module, &memory_name, memory)?;
     if let Some(hooks) = &shared.hooks {
         linker.allow_shadowing(true);
         hooks.link(&mut linker)?;
