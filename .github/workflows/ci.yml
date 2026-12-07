@@ -64,6 +64,12 @@ jobs:
       - name: Stress tests
         run: cargo test --release --locked
 
+      # More random modules through the rewrite than the 300 of the step above
+      # (tests/rewrite_fuzz.rs, about 30 s), on both architectures.
+      - name: Rewrite fuzzing
+        if: matrix.os != 'macos-15'
+        run: GREENT_FUZZ_ITERS=5000 cargo test --release --locked --test rewrite_fuzz
+
       # Precompiling for another architecture (all of Cranelift's backends).
       - name: Cross precompile
         if: matrix.os == 'ubuntu-24.04'
@@ -110,6 +116,9 @@ jobs:
 
       - name: WASI test suite (preview 1)
         run: scripts/wasi-testsuite.sh
+
+      - name: wasi-threads tests
+        run: scripts/wasi-threads-testsuite.sh
 
       # The scheduler path that fiber handoff skips, on every platform.
       - name: Correctness battery without fiber handoff
