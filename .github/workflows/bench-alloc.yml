@@ -1,0 +1,74 @@
+name: Bench allocators
+
+# The greent binary with the system allocator (glibc), mimalloc and jemalloc,
+# on the same runner, interleaved. Shared runners: treat the numbers as rough.
+on:
+  workflow_dispatch:
+    inputs:
+      repeat:
+        description: Runs per configuration (the median is reported)
+        default: "9"
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: "1.98.0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  bench:
+    name: allocators (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target wasm32-wasip1-threads
+          rustup default "$RUST_TOOLCHAIN"
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+            guests/stress/target
+          key: bench-alloc-${{ matrix.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'patches/**') }}
+
+      - name: Vendor patched wasmtime
+        run: git submodule update --init --depth 1 vendor/wasmtime-src
+
+      - name: Build greent three ways
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          cargo build --release --locked
+          cp target/release/greent "$RUNNER_TEMP/bin/greent-system"
+          for a in mimalloc jemalloc; do
+            cargo build --release --locked --features "$a"
+            cp target/release/greent "$RUNNER_TEMP/bin/greent-$a"
+          done
+
+      - name: Build the stress guest
+        run: cd guests/stress && cargo build --release --locked --target wasm32-wasip1-threads
+
+      - name: Run benchmark
+        shell: bash
+        env:
+          REPEAT: ${{ inputs.repeat }}
+        run: |
+          cpus=$(getconf _NPROCESSORS_ONLN)
+          b="$RUNNER_TEMP/bin"
+          {
+            echo "### ${{ matrix.os }} ($(uname -sm), $cpus CPUs, $(ldd --version | head -1))"
+            for w in 1 "$cpus"; do
+              echo
+              python3 scripts/bench-alloc.py --repeat "$REPEAT" --workers "$w" \
+                system="$b/greent-system" mimalloc="$b/greent-mimalloc" jemalloc="$b/greent-jemalloc"
+            done
+          } | tee -a "$GITHUB_STEP_SUMMARY"

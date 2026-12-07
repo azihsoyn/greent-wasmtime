@@ -1,3 +1,12 @@
+#[cfg(all(feature = "mimalloc", feature = "jemalloc"))]
+compile_error!("choose one of the mimalloc and jemalloc features");
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+#[cfg(feature = "jemalloc")]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 use greent_wasi::WasiCtxBuilder;
 use greent_wasmtime::embed::{DEFAULT_TICK, ExecutorKind, Options, Program};
 use greent_wasmtime::runtime;
