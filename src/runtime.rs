@@ -260,6 +260,42 @@ pub struct Trapped<'a> {
     pub globals: &'a Globals,
 }
 
+/// A new instance's exported globals, for `Embedder::instantiated`: set
+/// before the instance runs (Ayu chooses its debug mode per run this way).
+pub struct InstanceGlobals<'a> {
+    store: &'a mut Store<Host>,
+    instance: wasmtime::Instance,
+}
+
+impl InstanceGlobals<'_> {
+    pub fn get(&mut self, name: &str) -> Option<Val> {
+        let global = self.instance.get_global(&mut *self.store, name)?;
+        Some(global.get(&mut *self.store))
+    }
+
+    /// Fails if there is no such mutable exported global, or `value` has another type.
+    pub fn set(&mut self, name: &str, value: Val) -> wasmtime::Result<()> {
+        let global = self
+            .instance
+            .get_global(&mut *self.store, name)
+            .ok_or_else(|| wasmtime::format_err!("the module exports no global `{name}`"))?;
+        global.set(&mut *self.store, value)
+    }
+}
+
+/// Runs `Embedder::instantiated` for a new instance whose thread state is in
+/// its store (main and aside threads).
+fn instantiated_in_store(shared: &Shared, store: &mut Store<Host>, instance: wasmtime::Instance) -> wasmtime::Result<()> {
+    let Some(hooks) = &shared.hooks else { return Ok(()) };
+    let mut state = store.data_mut().thread.take();
+    let r = match state.as_deref_mut() {
+        Some(t) => hooks.instantiated(t, &mut InstanceGlobals { store: &mut *store, instance }),
+        None => Ok(()),
+    };
+    store.data_mut().thread = state;
+    r
+}
+
 fn exported_globals(store: &mut Store<Host>, instance: wasmtime::Instance) -> Globals {
     let globals: Vec<(String, wasmtime::Global)> = instance
         .exports(&mut *store)
@@ -278,6 +314,7 @@ pub(crate) trait ThreadHooks: Send + Sync {
     fn started(&self, run: RunHandle);
     fn spawn(&self, parent: &mut (dyn Any + Send), tid: i32, start_arg: i32) -> Option<ThreadState>;
     fn trapped(&self, thread: &mut (dyn Any + Send), trap: &Trapped<'_>) -> OnTrap;
+    fn instantiated(&self, thread: &mut (dyn Any + Send), globals: &mut InstanceGlobals<'_>) -> wasmtime::Result<()>;
     fn done(&self, thread: ThreadState);
 }
 
@@ -741,6 +778,12 @@ fn spawn_thread(caller: &mut Caller<'_, Host>, start_arg: i32) -> wasmtime::Resu
                 }
             },
         };
+        if let (Some(hooks), Some(instance), Some(t)) = (&shared.hooks, thread.instance, state.as_deref_mut())
+            && let Err(e) = hooks.instantiated(t, &mut InstanceGlobals { store: &mut thread.store, instance })
+        {
+            shared.spawned_failed(e, state.as_deref_mut(), start_arg, Vec::new());
+            return shared.thread_ended(state);
+        }
         let host = thread.store.data_mut();
         host.tid = tid;
         // A reused instance's store: a wake_all before this thread began is not for it.
@@ -798,6 +841,7 @@ fn spawn_aside(
         let result = Box::pin(async {
             let pre = shared.pre.get().expect("InstancePre is set before any guest runs");
             let instance = pre.instantiate_async(&mut store).await?;
+            instantiated_in_store(shared, &mut store, instance)?;
             let r = call_entry(&mut store, instance, &entry, &args).await;
             if r.is_err() {
                 globals = exported_globals(&mut store, instance);
@@ -1327,6 +1371,7 @@ fn launch(
         let mut results = Vec::new();
         let result = async {
             let instance = pre.instantiate_async(&mut store).await?;
+            instantiated_in_store(main_shared, &mut store, instance)?;
             // Without `wasi_thread_start` the module cannot spawn threads.
             if main_shared.tuning.shared_instance
                 && let Some(start) = instance.get_func(&mut store, "wasi_thread_start")

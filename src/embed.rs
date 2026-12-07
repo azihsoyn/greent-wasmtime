@@ -15,7 +15,7 @@ use wasmtime::{Caller, Config, Engine, Linker, Module, Val};
 use crate::executor::Executor;
 use crate::runtime::{self, Embedding, Ending, ThreadHooks, ThreadState, Tuning};
 
-pub use crate::runtime::{Aside, Globals, Host, OnTrap, RunHandle, Stopped, Trapped};
+pub use crate::runtime::{Aside, Globals, Host, InstanceGlobals, OnTrap, RunHandle, Stopped, Trapped};
 
 /// The default preemption tick.
 pub const DEFAULT_TICK: Duration = Duration::from_millis(1);
@@ -229,8 +229,16 @@ fn rewrite_input(wasm: &[u8]) -> wasmtime::Result<crate::rewrite::Rewritten> {
 
 /// The Engine for `options`, as the CLI configures it; may adjust `tuning`
 /// (the fixed memory base).
-fn engine(options: &Options, tuning: &mut Tuning) -> wasmtime::Result<Engine> {
+fn engine(options: &Options, tuning: &mut Tuning, target: Option<&str>) -> wasmtime::Result<Engine> {
     let mut config = Config::new();
+    // Compiling for another machine (`Program::precompile_for`): that
+    // machine's `from_precompiled` checks what only it can (preemption).
+    if let Some(target) = target {
+        config.target(target)?;
+        if options.llvm {
+            wasmtime::bail!("greent compiles with LLVM for the host only; precompile for {target} without it");
+        }
+    }
     config.wasm_threads(true).shared_memory(true).wasm_exceptions(true).epoch_interruption(options.epoch);
     // Each thread's store of a module with exception tags gets a GC heap at
     // instantiation. Wasmtime's default reserves 4 GiB of address space for it,
@@ -250,7 +258,7 @@ fn engine(options: &Options, tuning: &mut Tuning) -> wasmtime::Result<Engine> {
     // docs/10: no epoch checks in compiled code; the ticker signals the
     // workers instead. Needs the M:N executor.
     if options.async_preemption {
-        if !async_preemption_possible(options.epoch, options.executor) {
+        if target.is_none() && !async_preemption_possible(options.epoch, options.executor) {
             wasmtime::bail!(
                 "GREENT_ASYNC_PREEMPTION needs aarch64 or x86_64 (Linux or macOS), epochs and the mn executor"
             );
@@ -334,7 +342,7 @@ impl Program {
     pub fn new(options: &Options, wasm: &[u8]) -> wasmtime::Result<Program> {
         let rewritten = rewrite_input(wasm)?;
         let mut tuning = options.tuning;
-        let engine = engine(options, &mut tuning)?;
+        let engine = engine(options, &mut tuning, None)?;
         let module = Module::new(&engine, &rewritten.wasm)?;
         Self::finish(options, tuning, engine, module, Analysis::of(&rewritten))
     }
@@ -344,9 +352,24 @@ impl Program {
     /// for instance in a build step that ships the result.
     #[cfg(feature = "compiler")]
     pub fn precompile(options: &Options, wasm: &[u8]) -> wasmtime::Result<Vec<u8>> {
+        Self::precompile_inner(options, wasm, None)
+    }
+
+    /// [`precompile`](Self::precompile) for another machine: `target` is a
+    /// target triple such as `x86_64-unknown-linux-gnu` or
+    /// `aarch64-apple-darwin` (Cranelift; not with `Options::llvm`). Load the
+    /// result there with the same `options`. Another architecture than the
+    /// host's needs the `cross` feature.
+    #[cfg(feature = "compiler")]
+    pub fn precompile_for(options: &Options, wasm: &[u8], target: &str) -> wasmtime::Result<Vec<u8>> {
+        Self::precompile_inner(options, wasm, Some(target))
+    }
+
+    #[cfg(feature = "compiler")]
+    fn precompile_inner(options: &Options, wasm: &[u8], target: Option<&str>) -> wasmtime::Result<Vec<u8>> {
         let rewritten = rewrite_input(wasm)?;
         let mut tuning = options.tuning;
-        let code = engine(options, &mut tuning)?.precompile_module(&rewritten.wasm)?;
+        let code = engine(options, &mut tuning, target)?.precompile_module(&rewritten.wasm)?;
         let mut out = PRECOMPILED_MAGIC.to_vec();
         Analysis::of(&rewritten).write(&mut out);
         out.extend_from_slice(&code);
@@ -368,7 +391,7 @@ impl Program {
             .ok_or_else(|| wasmtime::format_err!("not a module precompiled by this greent"))?;
         let (analysis, code) = Analysis::read(rest)?;
         let mut tuning = options.tuning;
-        let engine = engine(options, &mut tuning)?;
+        let engine = engine(options, &mut tuning, None)?;
         // SAFETY: per this function's contract.
         let module = unsafe { Module::deserialize(&engine, code)? };
         Self::finish(options, tuning, engine, module, analysis)
@@ -520,6 +543,15 @@ pub trait Embedder: Send + Sync + 'static {
         OnTrap::Exit
     }
 
+    /// A new instance, before it runs anything: set its exported globals
+    /// (for instance a mode chosen when the run starts). Called for the main
+    /// thread, for aside calls, and for spawned threads with an instance of
+    /// their own (also a reused one, after its globals were reset); not for
+    /// threads on a shared instance. An error fails that thread.
+    fn instantiated(&self, _thread: &mut Self::Thread, _globals: &mut InstanceGlobals<'_>) -> wasmtime::Result<()> {
+        Ok(())
+    }
+
     /// A spawned thread has ended (returned, trapped, or stopped).
     fn thread_done(&self, _thread: Self::Thread) {}
 }
@@ -547,6 +579,10 @@ impl<E: Embedder> ThreadHooks for Adapter<E> {
 
     fn trapped(&self, thread: &mut (dyn std::any::Any + Send), trap: &Trapped<'_>) -> OnTrap {
         self.0.thread_trapped(state::<E::Thread>(thread), trap)
+    }
+
+    fn instantiated(&self, thread: &mut (dyn std::any::Any + Send), globals: &mut InstanceGlobals<'_>) -> wasmtime::Result<()> {
+        self.0.instantiated(state::<E::Thread>(thread), globals)
     }
 
     fn done(&self, thread: ThreadState) {
