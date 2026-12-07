@@ -48,6 +48,8 @@ wasmtime = { path = "vendor/wasmtime-src/crates/wasmtime", default-features = fa
     "addr2line",
     "demangle",
 ] }
+mimalloc = { version = "0.1", optional = true, default-features = false }
+tikv-jemallocator = { version = "0.6", optional = true }
 swc_ts_fast_strip = { version = "61", optional = true }
 swc_common = { version = "28", optional = true }
 
@@ -69,6 +71,10 @@ typescript = ["dep:swc_ts_fast_strip", "dep:swc_common"]
 # The tokio executor (`GREENT_EXECUTOR=tokio`), for comparison with M:N.
 tokio-executor = ["tokio/rt-multi-thread"]
 llvm = ["compiler", "dep:greent-llvm"]
+# The `greent` binary's global allocator, for comparing with the system's
+# (glibc on Linux): .github/workflows/bench-alloc.yml.
+mimalloc = ["dep:mimalloc"]
+jemalloc = ["dep:tikv-jemallocator"]
 # Writes /tmp/perf-<pid>.map for `perf` (GREENT_PERF_MAP=true).
 perf-map = ["wasmtime/profiling"]
 

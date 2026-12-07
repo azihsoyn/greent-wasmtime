@@ -114,7 +114,7 @@ For functions such as `ayu_ready`, called separately while `main` runs. A new in
 - `RunHandle::wake_all()` (from the guest, the import `greent.wake_all: () -> i32`) wakes every green thread waiting in `memory.atomic.wait` (each wait returns 0, as if notified; nothing is stopped) and leaves every other thread a permit: its next wait returns 0 at once. The generation goes up before the parker's shards are woken, and a wait checks it under the same lock as the value, so a thread about to wait is not missed. Ayu sets its cancellation flag and calls it, instead of a 10 ms timeout on every wait. Cost: about a dozen instructions per ordinary wait (+1% instructions on a wait/notify-only benchmark).
 - `Program::precompile_for(&options, wasm, target)` precompiles for another machine (`target` is a triple such as `x86_64-unknown-linux-gnu`; Cranelift, not LLVM). Another architecture than the host's needs the `cross` feature (all of Cranelift's backends). The other machine loads it with `from_precompiled` and the same `Options`.
 - `Embedder::instantiated(thread, &mut InstanceGlobals)` reads and writes a new instance's exported globals (`get` / `set`) before it runs anything; Ayu sets a mode chosen at run time this way. It is called for the main thread, aside calls, and spawned threads with an instance of their own (after a reused instance's globals were reset); not for threads on a shared instance. An error fails that thread.
-- Not yet: stopping the executor's workers when a `Program` is dropped; the executor has no shutdown.
+- Dropping a `Program` ends the executor's workers once they find no task (queued tasks still run); green threads waiting for good stay where they are.
 
 ## Limits
 

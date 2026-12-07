@@ -655,3 +655,35 @@ fn precompile_for_another_target() {
     let out = run(&program, test, Thread::main(), WasiCtxBuilder::new(), "seven", &[]).unwrap();
     assert_eq!(out.results[0].unwrap_i32(), 7);
 }
+
+/// greent replaces `throw` with a call to a function that throws (Cranelift
+/// saves every callee-saved register in a function containing `throw`): a
+/// throw in the same function as its `try_table` is still caught with its
+/// payload, and an uncaught one still ends the call with an error.
+#[test]
+fn throws_are_caught_through_the_helper() {
+    let wat = module(
+        r#"
+  (tag $e (param i32 i64))
+  (func (export "wasi_thread_start") (param $tid i32) (param $arg i32))
+  (func (export "caught") (param $x i32) (result i64) (local $y i64)
+    (block $h (result i32 i64)
+      (try_table (catch $e $h)
+        (throw $e (local.get $x) (i64.extend_i32_u (i32.mul (local.get $x) (i32.const 3)))))
+      unreachable)
+    ;; The i32 payload in the high half, the i64 in the low.
+    (local.set $y)
+    (local.set $x)
+    (i64.or (i64.shl (i64.extend_i32_u (local.get $x)) (i64.const 32)) (local.get $y)))
+  (func (export "uncaught")
+    (throw $e (i32.const 1) (i64.const 2)))
+"#,
+    );
+    let program = Program::new(&options(1), wat.as_bytes()).unwrap();
+    let (test, _log) = Test::new(OnTrap::Exit);
+    let out = run(&program, test.clone(), Thread::main(), WasiCtxBuilder::new(), "caught", &[Val::I32(7)]).unwrap();
+    assert!(matches!(out.end, End::Returned), "{:?}", out.end);
+    assert_eq!(out.results[0].unwrap_i64(), (7i64 << 32) | 21);
+    let out = run(&program, test, Thread::main(), WasiCtxBuilder::new(), "uncaught", &[]).unwrap();
+    assert!(matches!(out.end, End::Trap(_)), "{:?}", out.end);
+}
