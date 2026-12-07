@@ -157,7 +157,7 @@
  
 --- a/crates/wasmtime/src/runtime/vm/libcalls.rs
 +++ b/crates/wasmtime/src/runtime/vm/libcalls.rs
-@@ -341,8 +341,57 @@
+@@ -341,6 +341,58 @@
      fn into_abi(self) -> Self::Abi {
          self.0.into_abi()
      }
@@ -169,11 +169,14 @@
 +/// payload registers, x0 and x1 / rax and rdx, to zero) in place of the
 +/// interrupted pc, stack pointer and frame pointer, keeping the others.
 +pub struct PreemptTrap {
++    /// The program counter of the handler.
 +    pub pc: usize,
++    /// The stack pointer the handler runs with.
 +    pub sp: usize,
++    /// The frame pointer the handler runs with.
 +    pub fp: usize,
- }
- 
++}
++
 +/// greent patch: lets the store running wasm on this thread act on an epoch
 +/// tick, as the `new_epoch` builtin would (greent's callback suspends the
 +/// fiber). For `Config::async_preemption`: the caller interrupted that wasm at
@@ -210,11 +213,9 @@
 +    // SAFETY: per this function's contract.
 +    let handler = unsafe { vm::traphandlers::record_preemption_trap(pc, fp, reason) };
 +    Some(PreemptTrap { pc: handler.pc, sp: handler.sp, fp: handler.fp })
-+}
-+
+ }
+ 
  /// greent patch: the id `enter_host_from_wasm` gives another store's
- /// (shared) instance; its per-thread state is the calling store's own.
- fn is_foreign(instance: InstanceId) -> bool {
 --- a/crates/wasmtime/src/runtime/vm/traphandlers.rs
 +++ b/crates/wasmtime/src/runtime/vm/traphandlers.rs
 @@ -1283,6 +1283,34 @@
