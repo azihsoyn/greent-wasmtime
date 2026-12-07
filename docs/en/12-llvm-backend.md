@@ -338,3 +338,18 @@ Apple M5 Pro, one worker, instructions retired (cycles were noisy; min of 5):
 
 - Turning LICM off altogether made zstd +26% instructions, hence the limit on loop size only.
 - What remains against LLVM is mostly register allocation (about 2.5 times as many stack reloads), block layout (about 12k more unconditional branches) and missing aarch64 fusions (`subs`, `tbz`).
+
+## Cranelift inlining (2026-12-07)
+
+`GREENT_INLINING=true` (`Options::inlining`) turns on Wasmtime's `compiler_inlining` (calls within the module are inlined). Off by default: on QuickJS and zstd it changes almost nothing and doubles the code. Apple M5 Pro, one worker:
+
+| | off | on |
+| --- | --- | --- |
+| raytrace ×40, instructions | 26.93 G | 26.80 G (-0.5%) |
+| typescript ×4, instructions | 93.05 G | 92.88 G (-0.2%) |
+| zstd -12 -T1, instructions | 4.97-4.99 G | 4.98 G |
+| time | | 1-3% slower |
+| code size (qjs) | 3.0 MB | 6.0 MB |
+| first run (compile) | 0.12 s | 0.32 s |
+
+QuickJS spends its time inside one large function (`JS_CallInternal`), whose loop inlining does not shorten.
