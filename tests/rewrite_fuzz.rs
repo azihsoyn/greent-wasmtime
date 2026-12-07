@@ -109,15 +109,19 @@ fn trap_key(e: &Error) -> String {
     }
 }
 
-/// A memory access of a wait or notify: traps as the instruction would,
-/// bounds first (as Wasmtime's compiled code and greent's host both do).
+/// A memory access of a wait or notify: traps as Wasmtime's compiled code
+/// does (and greent's host, `GuestMemory::atomic_ptr`): an address past 4 GiB
+/// is out of bounds, then misalignment, then the memory's size.
 fn check_access(len: usize, addr: u32, offset: u32, size: u64) -> Result<usize> {
     let ea = u64::from(addr) + u64::from(offset);
-    if ea + size > len as u64 {
+    if ea > u64::from(u32::MAX) {
         return Err(Error::new(Trap::MemoryOutOfBounds));
     }
     if ea % size != 0 {
         return Err(Error::new(Trap::HeapMisaligned));
+    }
+    if ea + size > len as u64 {
+        return Err(Error::new(Trap::MemoryOutOfBounds));
     }
     Ok(ea as usize)
 }
