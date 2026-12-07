@@ -198,6 +198,15 @@ impl Reencode for Rewriter {
         let mut reader = func.get_operators_reader()?;
         while !reader.eof() {
             match reader.read()? {
+                // A wait on a memory that was not shared traps (threads
+                // proposal); greent made it shared, so trap here instead of
+                // waiting on it, perhaps for ever.
+                Operator::MemoryAtomicWait32 { .. } | Operator::MemoryAtomicWait64 { .. } if self.convert_memory.is_some() => {
+                    for _ in 0..3 {
+                        f.instruction(&Instruction::Drop);
+                    }
+                    f.instruction(&Instruction::Unreachable);
+                }
                 Operator::MemoryAtomicWait32 { memarg } => self.host_call(&mut f, 0, &memarg)?,
                 Operator::MemoryAtomicWait64 { memarg } => self.host_call(&mut f, 1, &memarg)?,
                 Operator::MemoryAtomicNotify { memarg } => self.host_call(&mut f, 2, &memarg)?,

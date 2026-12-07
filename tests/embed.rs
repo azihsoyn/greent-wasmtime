@@ -687,3 +687,75 @@ fn throws_are_caught_through_the_helper() {
     let out = run(&program, test, Thread::main(), WasiCtxBuilder::new(), "uncaught", &[]).unwrap();
     assert!(matches!(out.end, End::Trap(_)), "{:?}", out.end);
 }
+
+/// `memory.atomic.wait32/64` and `notify`, which greent rewrites into host
+/// calls, behave as the threads proposal specifies: results 0 (woken),
+/// 1 (not equal), 2 (timed out); notify returns how many it woke, at most
+/// `count`; the memarg offset counts; misaligned or out-of-bounds addresses trap.
+#[test]
+fn atomic_wait_and_notify_follow_the_spec() {
+    let wat = module(
+        r#"
+  (func (export "wasi_thread_start") (param $tid i32) (param $arg i32)
+    ;; Waits at 64 (value 0) until notified; records the result at 68.
+    (i32.store (i32.const 68) (memory.atomic.wait32 (i32.const 64) (i32.const 0) (i64.const -1)))
+    (call $finished))
+  (func (export "not_equal32") (result i32)
+    (i32.store (i32.const 16) (i32.const 5))
+    (memory.atomic.wait32 (i32.const 16) (i32.const 4) (i64.const -1)))
+  (func (export "not_equal64") (result i32)
+    (i64.store (i32.const 24) (i64.const 5))
+    (memory.atomic.wait64 (i32.const 24) (i64.const 4) (i64.const -1)))
+  (func (export "timeout0") (result i32)
+    (memory.atomic.wait32 (i32.const 16) (i32.load (i32.const 16)) (i64.const 0)))
+  (func (export "timeout1ms") (result i32)
+    (memory.atomic.wait64 (i32.const 24) (i64.load (i32.const 24)) (i64.const 1000000)))
+  (func (export "offset") (result i32)
+    ;; The address is 8 + offset 8 = 16, which holds 5: not equal.
+    (i32.store (i32.const 16) (i32.const 5))
+    (memory.atomic.wait32 offset=8 (i32.const 8) (i32.const 4) (i64.const -1)))
+  (func (export "notify_none") (result i32)
+    (memory.atomic.notify (i32.const 32) (i32.const 10)))
+  (func (export "wake_one") (result i32) (local $woken i32)
+    (drop (call $spawn (i32.const 0)))
+    ;; Retried until the thread waits; then it is woken once.
+    (loop $l
+      (local.set $woken (memory.atomic.notify (i32.const 64) (i32.const 1)))
+      (br_if $l (i32.eqz (local.get $woken))))
+    (call $wait_count (i32.const 1))
+    ;; Woken once (1), and the waiter's wait returned 0: 10 + 0.
+    (i32.add (i32.mul (local.get $woken) (i32.const 10)) (i32.load (i32.const 68))))
+  (func (export "notify_zero_count") (result i32)
+    (memory.atomic.notify (i32.const 64) (i32.const 0)))
+  (func (export "misaligned_wait") (result i32)
+    (memory.atomic.wait32 (i32.const 2) (i32.const 0) (i64.const 0)))
+  (func (export "misaligned_notify") (result i32)
+    (memory.atomic.notify (i32.const 2) (i32.const 1)))
+  (func (export "out_of_bounds_wait") (result i32)
+    (memory.atomic.wait32 (i32.const 65536) (i32.const 0) (i64.const 0)))
+  (func (export "out_of_bounds_notify") (result i32)
+    (memory.atomic.notify (i32.const 65536) (i32.const 1)))
+"#,
+    );
+    let program = Program::new(&options(2), wat.as_bytes()).unwrap();
+    let (test, _log) = Test::new(OnTrap::Exit);
+    let call = |entry: &str| {
+        let out = run(&program, test.clone(), Thread::main(), WasiCtxBuilder::new(), entry, &[]).unwrap();
+        match out.end {
+            End::Returned => Ok(out.results[0].unwrap_i32()),
+            End::Trap(e) => Err(format!("{e:?}")),
+            other => panic!("{entry}: {other:?}"),
+        }
+    };
+    assert_eq!(call("not_equal32"), Ok(1));
+    assert_eq!(call("not_equal64"), Ok(1));
+    assert_eq!(call("timeout0"), Ok(2));
+    assert_eq!(call("timeout1ms"), Ok(2));
+    assert_eq!(call("offset"), Ok(1));
+    assert_eq!(call("notify_none"), Ok(0));
+    assert_eq!(call("notify_zero_count"), Ok(0));
+    assert_eq!(call("wake_one"), Ok(10));
+    for entry in ["misaligned_wait", "misaligned_notify", "out_of_bounds_wait", "out_of_bounds_notify"] {
+        assert!(call(entry).is_err(), "{entry} did not trap");
+    }
+}
