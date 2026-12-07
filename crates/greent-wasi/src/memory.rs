@@ -33,14 +33,27 @@ impl GuestMemory {
         self.0.data().len()
     }
 
+    /// Checks an atomic access in Wasmtime's order, so that a guest traps the
+    /// same way as on Wasmtime: an address past 4 GiB is out of bounds, then
+    /// misalignment, then the memory's size.
+    fn atomic_ptr(&self, addr: u64, size: u64) -> wasmtime::Result<*mut u8> {
+        if addr > u64::from(u32::MAX) {
+            return Err(Trap::MemoryOutOfBounds.into());
+        }
+        if addr % size != 0 {
+            return Err(Trap::HeapMisaligned.into());
+        }
+        self.ptr(addr, size, size)
+    }
+
     pub fn atomic_u32(&self, addr: u64) -> wasmtime::Result<&AtomicU32> {
         // SAFETY: in bounds and 4-byte aligned; shared memory is never unmapped while we hold it.
-        Ok(unsafe { &*self.ptr(addr, 4, 4)?.cast::<AtomicU32>() })
+        Ok(unsafe { &*self.atomic_ptr(addr, 4)?.cast::<AtomicU32>() })
     }
 
     pub fn atomic_u64(&self, addr: u64) -> wasmtime::Result<&AtomicU64> {
         // SAFETY: in bounds and 8-byte aligned; shared memory is never unmapped while we hold it.
-        Ok(unsafe { &*self.ptr(addr, 8, 8)?.cast::<AtomicU64>() })
+        Ok(unsafe { &*self.atomic_ptr(addr, 8)?.cast::<AtomicU64>() })
     }
 
     pub fn read(&self, addr: u32, len: u32) -> wasmtime::Result<Vec<u8>> {
