@@ -70,8 +70,9 @@ apply . wasmtime-fixed-memory.patch
 # =post or =post-shared (copy at emission, after regalloc; aarch64 only).
 apply . wasmtime-threaded-dispatch.patch
 # Cranelift codegen tuning for interpreter loops (on by default, each off with
-# GREENT_CRANELIFT_<NAME>=0): EDGE_SINK, SMALL_BR_TABLE, CMP_CONST and CMN
-# (aarch64), MASK_CMP; and GREENT_CRANELIFT_LICM_MAX_BLOCKS=N (off by default).
+# GREENT_CRANELIFT_<NAME>=0): EDGE_SINK, SMALL_BR_TABLE, CMP_CONST, CMN,
+# ONE_SP and SADD_OVERFLOW (aarch64), MASK_CMP; and
+# GREENT_CRANELIFT_LICM_MAX_BLOCKS=N (off by default).
 apply . wasmtime-cranelift-codegen.patch
 # Winch: zero-extend a GC reference before adding it to the heap base; one
 # returned by gc_alloc_raw may have garbage in its upper 32 bits.

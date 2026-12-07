@@ -339,6 +339,36 @@ Apple M5 Pro、ワーカー 1 本、実行した命令数（サイクルはぶ�
 - ループの外に出すのを全部やめると、zstd の命令数が 26% 増えた。そのため大きいループに限っている。
 - LLVM との差で残るのは、主にレジスタ割り当て（スタックからの読み戻しが約 2.5 倍）、ブロックの並び（無条件分岐が約 1.2 万個多い）、aarch64 の命令の組み合わせ（`subs`、`tbz`）が足りないこと。
 
+## aarch64 の関数の入口と出口、符号付きの桁あふれ検査（2026-12-07）
+
+これも `patches/wasmtime-cranelift-codegen.patch` で、それぞれ `=0` で切れる。
+
+- `GREENT_CRANELIFT_ONE_SP`（aarch64）: プロローグは FP と LR を積んだあと、退避するレジスタを 2 本ずつ事前インデックスの push（`stp ..., [sp, #-16]!`）で積んでいた。エピローグも同じように 1 組ずつ戻していた。push と pop はどれも `sp` を書き換え、次の命令はその書き換えを待つ。呼び出しのたびにこれを通る。プロローグは `sub sp` 1 回で全部の場所を取ってオフセットで書き、エピローグは `add sp` 1 回で終えるようにした。フレームの配置は変えていない。引数領域を広げた末尾呼び出しと `PreserveAll` には使わない。`sub sp` と `add x29` の間の 2 命令は CFI が古い（これまでは 1 命令）。
+- `GREENT_CRANELIFT_SADD_OVERFLOW`（aarch64）: `s = a + b` の符号付きの桁あふれ検査を `((a ^ s) & (b ^ s)) < 0` と書いたもの（wasm には桁あふれのフラグが無いので Ayu はこう書く）を `adds` と `b.vs` にする。`s` も `adds` が作る。
+
+アセンブリで書いた再帰の `fib`（Apple M5 Pro）: Cranelift のコードは 28 ms、同じコードで `sp` の更新を入口と出口で 1 回ずつにすると 19 ms、LLVM のコードは 21 ms だった。
+
+Ayu の `parallel`（`fib(35)` を 8 タスクで）、30 回の中央値:
+
+| | 1 ワーカー | 18 ワーカー |
+| --- | --- | --- |
+| 変更前 | 245.9 ms | 34.4 ms |
+| SADD_OVERFLOW | 236.6 ms | 30.5 ms |
+| 両方 | 179.8 ms | 24.7 ms |
+| LLVM | 173.9 ms | 24.0 ms |
+| Go | 154.9 ms | 20.0 ms |
+
+ほかのゲスト、コンパイルを含む 5 回の中央値（コードのキャッシュは無効）:
+
+| | 変更前 | 変更後 |
+| --- | --- | --- |
+| zstd -12 -T1 | 1281 ms | 1159 ms（-9.5%） |
+| zstd -12 -T8 | 409 ms | 392 ms（-4.3%） |
+| qjs typescript ×4 | 4410 ms | 4318 ms（-2.1%） |
+| qjs raytrace ×20 | 626 ms | 594 ms（-5.2%） |
+| qjs richards ×20 | 128 ms | 122 ms（-4.2%） |
+| qjs deltablue ×20 | 153 ms | 154 ms（+0.8%） |
+
 ## Cranelift のインライン化（2026-12-07）
 
 `GREENT_INLINING=true`（`Options::inlining`）で Wasmtime の `compiler_inlining` を有効にする（module の中の呼び出しを埋め込む）。既定は無効。QuickJS と zstd ではほとんど変わらず、コードが 2 倍になる。Apple M5 Pro、ワーカー 1 本:
