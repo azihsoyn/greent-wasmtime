@@ -1532,9 +1532,9 @@ index d41f91d..9c5697b 100644
              let instance = instance.as_ref();
 -            let store = &mut *instance.store.unwrap().0.as_ptr();
 -            (store, instance.id)
-+            match StoreOpaque::running_pinned_store() {
-+                // greent patch: with `pinned_store_context` an instance may be
-+                // shared by several stores, and the one running this wasm is
++            match if (*instance.store.unwrap().0.as_ptr()).engine().tunables().pinned_store_context { StoreOpaque::running_pinned_store() } else { None } {
++                // greent patch: with `pinned_store_context` (checked on the instance's own store first, so other engines skip the TLS lookup on every libcall)
++                // an instance may be shared by several stores, and the one running this wasm is
 +                // the one this thread's innermost activation entered with.
 +                // Another store's `InstanceId` means nothing here, so it is
 +                // replaced by one that panics if a libcall looks it up.
