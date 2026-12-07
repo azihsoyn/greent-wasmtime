@@ -327,6 +327,8 @@ Apple M5 Pro, one worker, Cranelift:
 - `GREENT_CRANELIFT_CMN` (aarch64): compares against `-n` use `cmn #n`.
 - `GREENT_CRANELIFT_LICM_MAX_BLOCKS=N` (off by default): hoist nothing out of loops with more than N blocks.
 
+The compile cache key includes every `GREENT_CRANELIFT_*` variable (2026-12-07), so a module compiled with other switches is not reused. Code precompiled with `Program::precompile` keeps the switches it was compiled with; they are not read when it is loaded.
+
 Apple M5 Pro, one worker, instructions retired (cycles were noisy; min of 5):
 
 | | raytrace ×40 | typescript ×4 | zstd -12 -T1 |

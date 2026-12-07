@@ -327,6 +327,8 @@ Apple M5 Pro、ワーカー 1 本、Cranelift:
 - `GREENT_CRANELIFT_CMN`（aarch64）: `-n` との比較を `cmn #n` にする。
 - `GREENT_CRANELIFT_LICM_MAX_BLOCKS=N`（既定は無効）: N ブロックより大きいループからは何も外に出さない。
 
+コンパイル結果のキャッシュのキーには、`GREENT_CRANELIFT_*` の環境変数を全部含める（2026-12-07）。違う切り替えでコンパイルしたものは使い回さない。`Program::precompile` で事前にコンパイルしたコードは、コンパイルしたときの切り替えのままで、読み込むときには環境変数を見ない。
+
 Apple M5 Pro、ワーカー 1 本、実行した命令数（サイクルはぶれが大きい。5 回の最小値）:
 
 | | raytrace ×40 | typescript ×4 | zstd -12 -T1 |
