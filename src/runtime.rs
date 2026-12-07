@@ -31,6 +31,7 @@ const SPAWN_FAILED: i32 = -1;
 
 /// Which executor runs the green threads.
 pub enum Backend {
+    #[cfg(feature = "tokio-executor")]
     Tokio(tokio::runtime::Handle),
     Mn(Arc<Executor>),
 }
@@ -39,6 +40,7 @@ impl Backend {
     /// How many OS threads run the green threads.
     fn workers(&self) -> usize {
         match self {
+            #[cfg(feature = "tokio-executor")]
             Backend::Tokio(h) => h.metrics().num_workers(),
             Backend::Mn(e) => e.workers(),
         }
@@ -46,6 +48,7 @@ impl Backend {
 
     fn spawn(&self, fut: impl std::future::Future<Output = ()> + Send + 'static) {
         match self {
+            #[cfg(feature = "tokio-executor")]
             Backend::Tokio(h) => drop(h.spawn(fut)),
             Backend::Mn(e) => e.spawn(fut),
         }
@@ -296,6 +299,7 @@ pub struct Shared {
     /// thread has it at the same offset.
     pthread_offset: AtomicU32,
     /// `greent.strip_types` results (TypeScript).
+    #[cfg(feature = "typescript")]
     ts: crate::ts::Cache,
     /// `greent.available_parallelism`: the number of workers.
     parallelism: i32,
@@ -388,6 +392,7 @@ impl RunHandle {
         // runtime: the caller may be a thread of the embedder's own runtime.
         let done = match &self.shared.backend {
             Backend::Mn(ex) => ex.block_on(rx),
+            #[cfg(feature = "tokio-executor")]
             Backend::Tokio(_) => rx.blocking_recv(),
         };
         let (result, thread) = done.expect("an aside call reports its end");
@@ -895,6 +900,7 @@ fn add_atomics(linker: &mut Linker<Host>) -> wasmtime::Result<()> {
 /// or on an error writes the messages and returns minus their length. Writes
 /// nothing when the result is longer than `cap`, so the guest can call again
 /// with a larger buffer.
+#[cfg(feature = "typescript")]
 fn add_strip_types(linker: &mut Linker<Host>) -> wasmtime::Result<()> {
     linker.func_wrap(
         IMPORT_MODULE,
@@ -1153,6 +1159,7 @@ fn launch(
         backend,
         idle_instances: IdlePool::new(parallelism.max(1) as usize),
         pthread_offset: AtomicU32::new(0),
+        #[cfg(feature = "typescript")]
         ts: crate::ts::Cache::default(),
         parallelism,
         stats: Stats::default(),
@@ -1169,6 +1176,7 @@ fn launch(
     let mut linker = Linker::new(&engine);
     add_wasi(&mut linker)?;
     add_atomics(&mut linker)?;
+    #[cfg(feature = "typescript")]
     add_strip_types(&mut linker)?;
     add_ayu(&mut linker)?;
     // `() -> i32`: how many green threads can run at once (the workers), for

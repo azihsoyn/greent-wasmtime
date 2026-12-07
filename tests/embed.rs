@@ -361,3 +361,26 @@ fn entries_take_arguments_and_return_results() {
     assert_eq!(out.results[0].unwrap_i64(), 0);
     assert!(run(&program, test, Thread::main(), WasiCtxBuilder::new(), "missing", &[]).is_err());
 }
+
+#[test]
+fn precompiled_programs_run_without_compiling() {
+    let wat = module(
+        r#"
+  (func (export "wasi_thread_start") (param $tid i32) (param $arg i32))
+  (func (export "add") (param i32 i64) (result i64 i32)
+    (i64.add (i64.extend_i32_s (local.get 0)) (local.get 1))
+    (i32.const 9))
+"#,
+    );
+    let bytes = Program::precompile(&options(1), wat.as_bytes()).unwrap();
+    // SAFETY: just made by `precompile` with the same options.
+    let program = unsafe { Program::from_precompiled(&options(1), &bytes) }.unwrap();
+    assert_eq!(program.rewritten_atomics(), Program::new(&options(1), wat.as_bytes()).unwrap().rewritten_atomics());
+    let (test, _log) = Test::new(OnTrap::Exit);
+    let out = run(&program, test, Thread::main(), WasiCtxBuilder::new(), "add", &[Val::I32(2), Val::I64(40)]).unwrap();
+    assert!(matches!(out.end, End::Returned), "{:?}", out.end);
+    assert_eq!(out.results[0].unwrap_i64(), 42);
+    // Not greent's format, and a truncated one.
+    assert!(unsafe { Program::from_precompiled(&options(1), b"\0asm") }.is_err());
+    assert!(unsafe { Program::from_precompiled(&options(1), &bytes[..24]) }.is_err());
+}

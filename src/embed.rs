@@ -106,7 +106,7 @@ impl Default for Options {
             executor: ExecutorKind::Mn,
             epoch: true,
             async_preemption: async_preemption_possible(true, ExecutorKind::Mn),
-            cache: true,
+            cache: cfg!(feature = "cache"),
             stack_cache: true,
             compact: Some(DEFAULT_COMPACT),
             llvm: false,
@@ -178,6 +178,113 @@ impl Options {
     }
 }
 
+/// Starts a module that greent precompiled: the magic, then `Analysis`, then
+/// Wasmtime's own serialized module.
+const PRECOMPILED_MAGIC: &[u8] = b"greent-precompiled\0\x01";
+
+/// What `Program` needs to know of the rewrite, kept with precompiled code.
+struct Analysis {
+    replaced: usize,
+    reusable_instances: bool,
+    uses_exceptions: bool,
+}
+
+impl Analysis {
+    #[cfg(feature = "compiler")]
+    fn of(r: &crate::rewrite::Rewritten) -> Analysis {
+        Analysis { replaced: r.replaced, reusable_instances: r.reusable_instances, uses_exceptions: r.uses_exceptions }
+    }
+
+    #[cfg(feature = "compiler")]
+    fn write(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&(self.replaced as u64).to_le_bytes());
+        out.push(u8::from(self.reusable_instances) | u8::from(self.uses_exceptions) << 1);
+    }
+
+    fn read(bytes: &[u8]) -> wasmtime::Result<(Analysis, &[u8])> {
+        let (head, rest) = bytes.split_at_checked(9).ok_or_else(|| wasmtime::format_err!("truncated precompiled module"))?;
+        let replaced = u64::from_le_bytes(head[..8].try_into().expect("8 bytes")) as usize;
+        let flags = head[8];
+        Ok((Analysis { replaced, reusable_instances: flags & 1 != 0, uses_exceptions: flags & 2 != 0 }, rest))
+    }
+}
+
+/// The input as wasm (WAT text too, with the `wat` feature), rewritten.
+#[cfg(feature = "compiler")]
+fn rewrite_input(wasm: &[u8]) -> wasmtime::Result<crate::rewrite::Rewritten> {
+    #[cfg(feature = "wat")]
+    let wasm = wat::parse_bytes(wasm)?;
+    crate::rewrite::rewrite(&wasm)
+}
+
+/// The Engine for `options`, as the CLI configures it; may adjust `tuning`
+/// (the fixed memory base).
+fn engine(options: &Options, tuning: &mut Tuning) -> wasmtime::Result<Engine> {
+    let mut config = Config::new();
+    config.wasm_threads(true).shared_memory(true).wasm_exceptions(true).epoch_interruption(options.epoch);
+    // Each thread's store of a module with exception tags gets a GC heap at
+    // instantiation. Wasmtime's default reserves 4 GiB of address space for it,
+    // and unmapping that at every thread's exit serializes spawns across
+    // workers (TLB shootdowns). Exceptions need little: 1 MiB that may move.
+    config
+        .gc_heap_reservation(GC_HEAP_RESERVATION)
+        .gc_heap_guard_size(0)
+        .gc_heap_reservation_for_growth(GC_HEAP_RESERVATION)
+        .gc_heap_may_move(true);
+    // Stage 1 of docs/09: generated code reads the store context, and the
+    // mutable globals kept in it, through the pinned register (x21 / r15).
+    // Sharing the instance needs the store context in the pinned register.
+    if tuning.shared_instance || options.pinned_reg {
+        config.pinned_store_context(true);
+    }
+    // docs/10: no epoch checks in compiled code; the ticker signals the
+    // workers instead. Needs the M:N executor.
+    if options.async_preemption {
+        if !async_preemption_possible(options.epoch, options.executor) {
+            wasmtime::bail!(
+                "GREENT_ASYNC_PREEMPTION needs aarch64 or x86_64 (Linux or macOS), epochs and the mn executor"
+            );
+        }
+        config.async_preemption(true);
+    }
+    // Defined functions compiled by LLVM where possible (docs/12).
+    if options.llvm {
+        #[cfg(feature = "llvm")]
+        {
+            config.external_function_compiler(Arc::new(greent_llvm::LlvmCompiler { verbose: options.llvm_verbose }));
+            // The guest memory at a fixed address, its base a constant in LLVM's
+            // code; the cache keeps that code apart from code without it.
+            if options.fixed_memory {
+                tuning.fixed_memory_base = runtime::FIXED_MEMORY_BASE;
+                greent_llvm::FIXED_MEMORY_BASE.store(runtime::FIXED_MEMORY_BASE as u64, Ordering::Relaxed);
+                config.module_version(wasmtime::ModuleVersionStrategy::Custom(format!(
+                    "greent-fixed-memory-{:#x}",
+                    runtime::FIXED_MEMORY_BASE
+                )))?;
+            }
+        }
+        #[cfg(not(feature = "llvm"))]
+        wasmtime::bail!("LLVM compilation needs greent built with --features llvm");
+    }
+    // Compiled code is cached on disk the way the Wasmtime CLI does (same
+    // default location), so a second run skips compilation.
+    #[cfg(feature = "cache")]
+    if options.cache {
+        config.cache(Some(wasmtime::Cache::from_file(None)?));
+    }
+    if options.stack_cache {
+        let cache = Arc::new(crate::stack_cache::StackCache::default());
+        config.with_host_stack(Arc::new(crate::stack_cache::CachedStackCreator(cache)));
+    }
+    if options.perf_map {
+        #[cfg(feature = "perf-map")]
+        config.profiler(wasmtime::ProfilingStrategy::PerfMap);
+        #[cfg(not(feature = "perf-map"))]
+        wasmtime::bail!("a perf map needs greent built with --features perf-map");
+    }
+    Engine::new(&config)
+}
+
 /// A compiled module with its Engine, ready to [`run`] (several times, also
 /// at once). Holds the threads that tick preemption and, once a run needs
 /// it, the M:N executor; the executor's worker threads are not stopped when
@@ -196,73 +303,57 @@ impl Program {
     /// Rewrites the module's atomics (`rewrite`), configures the Engine as
     /// the CLI does, compiles the module and installs signal preemption.
     /// `wasm` may also be WAT text.
+    #[cfg(feature = "compiler")]
     pub fn new(options: &Options, wasm: &[u8]) -> wasmtime::Result<Program> {
+        let rewritten = rewrite_input(wasm)?;
         let mut tuning = options.tuning;
-        let rewritten = crate::rewrite::rewrite(&wat::parse_bytes(wasm)?)?;
-
-        let mut config = Config::new();
-        config.wasm_threads(true).shared_memory(true).wasm_exceptions(true).epoch_interruption(options.epoch);
-        // Each thread's store of a module with exception tags gets a GC heap at
-        // instantiation. Wasmtime's default reserves 4 GiB of address space for it,
-        // and unmapping that at every thread's exit serializes spawns across
-        // workers (TLB shootdowns). Exceptions need little: 1 MiB that may move.
-        config
-            .gc_heap_reservation(GC_HEAP_RESERVATION)
-            .gc_heap_guard_size(0)
-            .gc_heap_reservation_for_growth(GC_HEAP_RESERVATION)
-            .gc_heap_may_move(true);
-        // Stage 1 of docs/09: generated code reads the store context, and the
-        // mutable globals kept in it, through the pinned register (x21 / r15).
-        // Sharing the instance needs the store context in the pinned register.
-        if tuning.shared_instance || options.pinned_reg {
-            config.pinned_store_context(true);
-        }
-        // docs/10: no epoch checks in compiled code; the ticker signals the
-        // workers instead. Needs the M:N executor.
-        if options.async_preemption {
-            if !async_preemption_possible(options.epoch, options.executor) {
-                wasmtime::bail!(
-                    "GREENT_ASYNC_PREEMPTION needs aarch64 or x86_64 (Linux or macOS), epochs and the mn executor"
-                );
-            }
-            config.async_preemption(true);
-        }
-        // Defined functions compiled by LLVM where possible (docs/12).
-        if options.llvm {
-            #[cfg(feature = "llvm")]
-            {
-                config.external_function_compiler(Arc::new(greent_llvm::LlvmCompiler { verbose: options.llvm_verbose }));
-                // The guest memory at a fixed address, its base a constant in LLVM's
-                // code; the cache keeps that code apart from code without it.
-                if options.fixed_memory {
-                    tuning.fixed_memory_base = runtime::FIXED_MEMORY_BASE;
-                    greent_llvm::FIXED_MEMORY_BASE.store(runtime::FIXED_MEMORY_BASE as u64, Ordering::Relaxed);
-                    config.module_version(wasmtime::ModuleVersionStrategy::Custom(format!(
-                        "greent-fixed-memory-{:#x}",
-                        runtime::FIXED_MEMORY_BASE
-                    )))?;
-                }
-            }
-            #[cfg(not(feature = "llvm"))]
-            wasmtime::bail!("LLVM compilation needs greent built with --features llvm");
-        }
-        // Compiled code is cached on disk the way the Wasmtime CLI does (same
-        // default location), so a second run skips compilation.
-        if options.cache {
-            config.cache(Some(wasmtime::Cache::from_file(None)?));
-        }
-        if options.stack_cache {
-            let cache = Arc::new(crate::stack_cache::StackCache::default());
-            config.with_host_stack(Arc::new(crate::stack_cache::CachedStackCreator(cache)));
-        }
-        if options.perf_map {
-            #[cfg(feature = "perf-map")]
-            config.profiler(wasmtime::ProfilingStrategy::PerfMap);
-            #[cfg(not(feature = "perf-map"))]
-            wasmtime::bail!("a perf map needs greent built with --features perf-map");
-        }
-        let engine = Engine::new(&config)?;
+        let engine = engine(options, &mut tuning)?;
         let module = Module::new(&engine, &rewritten.wasm)?;
+        Self::finish(options, tuning, engine, module, Analysis::of(&rewritten))
+    }
+
+    /// Compiles `wasm` (rewritten as [`new`](Self::new) does) for
+    /// [`from_precompiled`](Self::from_precompiled) with the same `options`,
+    /// for instance in a build step that ships the result.
+    #[cfg(feature = "compiler")]
+    pub fn precompile(options: &Options, wasm: &[u8]) -> wasmtime::Result<Vec<u8>> {
+        let rewritten = rewrite_input(wasm)?;
+        let mut tuning = options.tuning;
+        let code = engine(options, &mut tuning)?.precompile_module(&rewritten.wasm)?;
+        let mut out = PRECOMPILED_MAGIC.to_vec();
+        Analysis::of(&rewritten).write(&mut out);
+        out.extend_from_slice(&code);
+        Ok(out)
+    }
+
+    /// A program from [`precompile`](Self::precompile)'s output, without
+    /// compiling (no `compiler` feature needed). Wasmtime refuses code built
+    /// with an incompatible configuration.
+    ///
+    /// # Safety
+    ///
+    /// As [`Module::deserialize`]: `bytes` must come from `precompile` (with
+    /// the same greent and options), not from an untrusted source, since the
+    /// machine code in it runs as is.
+    pub unsafe fn from_precompiled(options: &Options, bytes: &[u8]) -> wasmtime::Result<Program> {
+        let rest = bytes
+            .strip_prefix(PRECOMPILED_MAGIC)
+            .ok_or_else(|| wasmtime::format_err!("not a module precompiled by this greent"))?;
+        let (analysis, code) = Analysis::read(rest)?;
+        let mut tuning = options.tuning;
+        let engine = engine(options, &mut tuning)?;
+        // SAFETY: per this function's contract.
+        let module = unsafe { Module::deserialize(&engine, code)? };
+        Self::finish(options, tuning, engine, module, analysis)
+    }
+
+    fn finish(
+        options: &Options,
+        mut tuning: Tuning,
+        engine: Engine,
+        module: Module,
+        rewritten: Analysis,
+    ) -> wasmtime::Result<Program> {
         #[cfg(unix)]
         if options.async_preemption {
             crate::preempt::install(module.function_body_ranges())?;

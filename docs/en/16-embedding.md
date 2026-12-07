@@ -86,6 +86,22 @@ For functions such as `ayu_ready`, called separately while `main` runs. A new in
 - A trap becomes the result's error and does not end the run (`thread_trapped` is not called).
 - Once the run is stopped it fails with `Stopped`. After `run` returned it still works unless the run was stopped.
 
+## Precompiling, and a small embedding (2026-12-07)
+
+- `Program::precompile(&options, wasm)` compiles the rewritten module and returns bytes; `Program::from_precompiled(&options, bytes)` (unsafe) loads them without compiling. The bytes are greent's magic, what the rewrite found (how many atomics it replaced, whether instances can be reused, whether the module uses exceptions), then Wasmtime's serialized module. Wasmtime refuses code built with an incompatible configuration. Never pass untrusted bytes: their machine code runs as is.
+- Features (the default, `cli`, has all of them):
+
+| feature | what |
+| --- | --- |
+| `compiler` | Cranelift: `Program::new` and `Program::precompile` |
+| `cache` | Wasmtime's on-disk cache of compiled code (`Options::cache`) |
+| `wat` | WAT text as well as wasm |
+| `typescript` | `greent.strip_types` (swc) |
+| `tokio-executor` | `GREENT_EXECUTOR=tokio` |
+| `cli` | all of the above; the `greent` command needs it |
+
+- With `default-features = false` an embedding only runs precompiled modules. A minimal one (`from_precompiled` and `run`) is 2.7 MB stripped with thin LTO, against 16.8 MB with all features and `Program::new`.
+
 ## Limits
 
 - `blocking`'s `f` cannot be stopped: on `stop()` the green thread traps at once, but `f` runs to its end on its OS thread and its result is dropped.

@@ -16,6 +16,7 @@ pub mod stack_delta;
 pub mod sync;
 pub mod task_state;
 pub mod timer;
+#[cfg(feature = "typescript")]
 pub mod ts;
 pub mod waiter;
 
