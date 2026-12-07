@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use greent_wasmtime::greent_wasi::WasiCtxBuilder;
-use greent_wasmtime::wasmtime::{Caller, Linker, SharedMemory, Val};
-use greent_wasmtime::{Embedder, End, Host, OnTrap, Options, Program, RunHandle, block_on, blocking, run};
+use greent_wasmtime::wasmtime::{Caller, Linker, Val};
+use greent_wasmtime::{ConfigHook, Embedder, End, Host, OnTrap, Options, Program, RunHandle, Trapped, block_on, blocking, run};
 
 /// Generous bound for "returns promptly" (the machine may be loaded).
 const PROMPT: Duration = Duration::from_secs(3);
@@ -30,6 +30,9 @@ struct Log {
     trapped: Mutex<Vec<String>>,
     done: Mutex<Vec<String>>,
     started: Mutex<Option<RunHandle>>,
+    start_args: Mutex<Vec<i32>>,
+    /// (start_arg, the trapped instance's exported global `site`).
+    trap_sites: Mutex<Vec<(i32, Option<i32>)>>,
 }
 
 struct Test {
@@ -56,9 +59,9 @@ impl Embedder for Test {
         linker.func_wrap("test", "stop", |caller: Caller<'_, Host>| caller.data().run_handle().stop())?;
         linker.func_wrap("test", "aside", |mut caller: Caller<'_, Host>| -> greent_wasmtime::wasmtime::Result<i32> {
             let run = caller.data().run_handle();
-            let (results, thread) = block_on(&mut caller, run.call_aside_async(Thread::main(), "read", &[]))?;
-            assert_eq!(thread.name, "0");
-            Ok(results?[0].unwrap_i32())
+            let aside = block_on(&mut caller, run.call_aside_async(Thread::main(), "read", &[]))?;
+            assert_eq!(aside.thread.name, "0");
+            Ok(aside.result?[0].unwrap_i32())
         })?;
         // Waits in `block_on` long enough for the parked thread's stack to be
         // compacted (with a short `compact` interval).
@@ -67,6 +70,19 @@ impl Embedder for Test {
         })?;
         linker.func_wrap("test", "sleep", |mut caller: Caller<'_, Host>| -> greent_wasmtime::wasmtime::Result<()> {
             blocking(&mut caller, || std::thread::sleep(SLEEP))
+        })?;
+        // Wakes the thread waiting at address 8 from the host, retrying until
+        // it has started waiting.
+        linker.func_wrap("test", "poke", |mut caller: Caller<'_, Host>| -> greent_wasmtime::wasmtime::Result<()> {
+            let run = caller.data().run_handle();
+            let name = caller.data_mut().thread::<Thread>().name.clone();
+            assert_eq!(caller.data().thread_ref::<Thread>().name, name);
+            let deadline = Instant::now() + PROMPT;
+            while run.notify(8, 1) == 0 {
+                assert!(Instant::now() < deadline, "the waiter never parked");
+                block_on(&mut caller, greent_wasmtime::timer::sleep(Duration::from_millis(1)))?;
+            }
+            Ok(())
         })?;
         // Shadows greent's own `ayu:clock.monotonic`.
         linker.func_wrap("ayu:clock", "monotonic", |_: Caller<'_, Host>| -> i64 { 7 })?;
@@ -77,13 +93,16 @@ impl Embedder for Test {
         *self.log.started.lock().unwrap() = Some(*run);
     }
 
-    fn spawn(&self, parent: &mut Thread, _tid: i32) -> Option<Thread> {
+    fn spawn(&self, parent: &mut Thread, _tid: i32, start_arg: i32) -> Option<Thread> {
+        self.log.start_args.lock().unwrap().push(start_arg);
         parent.children += 1;
         Some(Thread { name: format!("{}.{}", parent.name, parent.children), children: 0 })
     }
 
-    fn thread_trapped(&self, thread: &mut Thread, _memory: &SharedMemory, error: &greent_wasmtime::wasmtime::Error) -> OnTrap {
-        self.log.trapped.lock().unwrap().push(format!("{}: {error:?}", thread.name));
+    fn thread_trapped(&self, thread: &mut Thread, trap: &Trapped<'_>) -> OnTrap {
+        self.log.trapped.lock().unwrap().push(format!("{}: {:?}", thread.name, trap.error));
+        let site = trap.globals.iter().find(|(n, _)| n == "site").map(|(_, v)| v.unwrap_i32());
+        self.log.trap_sites.lock().unwrap().push((trap.start_arg, site));
         self.on_trap
     }
 
@@ -304,16 +323,15 @@ fn call_aside_reads_memory_written_by_main() {
     assert_eq!(out.results[0].unwrap_i32(), 1234);
     // From outside any host call, with the handle `started` was given.
     let handle = log.started.lock().unwrap().expect("started was called");
-    let (results, thread) = handle.call_aside(Thread { name: "ready".into(), children: 0 }, "read", &[]);
-    assert_eq!(results.unwrap()[0].unwrap_i32(), 1234);
-    assert_eq!(thread.name, "ready");
+    let aside = handle.call_aside(Thread { name: "ready".into(), children: 0 }, "read", &[]);
+    assert_eq!(aside.result.unwrap()[0].unwrap_i32(), 1234);
+    assert_eq!(aside.thread.name, "ready");
     // A missing export is the call's error.
-    let (results, _) = handle.call_aside(Thread::main(), "nope", &[]);
-    assert!(results.is_err());
+    assert!(handle.call_aside(Thread::main(), "nope", &[]).result.is_err());
     // A stopped run takes no more calls.
     out.run.stop();
-    let (results, _) = handle.call_aside(Thread::main(), "read", &[]);
-    assert!(results.unwrap_err().is::<greent_wasmtime::Stopped>());
+    let aside = handle.call_aside(Thread::main(), "read", &[]);
+    assert!(aside.result.unwrap_err().is::<greent_wasmtime::Stopped>());
 }
 
 #[test]
@@ -418,4 +436,95 @@ fn block_on_survives_stack_compaction() {
         let out = run(&program, test, Thread::main(), WasiCtxBuilder::new(), "main", &[]).unwrap();
         assert!(matches!(out.end, End::Returned), "{:?}", out.end);
     }
+}
+
+/// A trapped thread's `start_arg` and exported globals reach
+/// `thread_trapped`; the main thread's and an aside call's come back too.
+#[test]
+fn traps_report_start_arg_and_exported_globals() {
+    let wat = module(
+        r#"
+  (global $site (export "site") (mut i32) (i32.const 0))
+  (func (export "wasi_thread_start") (param $tid i32) (param $arg i32)
+    (global.set $site (i32.add (local.get $arg) (i32.const 100)))
+    (if (i32.eq (local.get $arg) (i32.const 7)) (then unreachable))
+    (call $finished))
+  (func (export "main")
+    (drop (call $spawn (i32.const 5)))
+    (drop (call $spawn (i32.const 7)))
+    (call $wait_count (i32.const 1)))
+  (func (export "fail_main")
+    (global.set $site (i32.const 42))
+    unreachable)
+"#,
+    );
+    // An instance per thread, as with Ayu's modules (which use exceptions):
+    // a shared instance keeps a thread's globals in its store context, where
+    // they are not exported (`Trapped::globals` is empty then).
+    let mut options = options(2);
+    options.tuning.shared_instance = false;
+    let program = Program::new(&options, wat.as_bytes()).unwrap();
+    let (test, log) = Test::new(OnTrap::Continue);
+    let out = run(&program, test.clone(), Thread::main(), WasiCtxBuilder::new(), "main", &[]).unwrap();
+    assert!(matches!(out.end, End::Returned), "{:?}", out.end);
+    assert_eq!(sorted_i32(&log.start_args), vec![5, 7]);
+    let deadline = Instant::now() + PROMPT;
+    while log.trap_sites.lock().unwrap().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(*log.trap_sites.lock().unwrap(), vec![(7, Some(107))]);
+
+    // An aside call's trap (on the run above, which returned and so takes calls).
+    let aside = out.run.call_aside(Thread::main(), "fail_main", &[]);
+    assert!(aside.result.is_err());
+    assert!(aside.trap_globals.iter().any(|(n, v)| n == "site" && v.unwrap_i32() == 42));
+
+    // The main thread's trap.
+    let out = run(&program, test.clone(), Thread::main(), WasiCtxBuilder::new(), "fail_main", &[]).unwrap();
+    assert!(matches!(out.end, End::Trap(_)), "{:?}", out.end);
+    assert!(out.trap_globals.iter().any(|(n, v)| n == "site" && v.unwrap_i32() == 42), "{:?}", out.trap_globals.len());
+}
+
+fn sorted_i32(v: &Mutex<Vec<i32>>) -> Vec<i32> {
+    let mut v = v.lock().unwrap().clone();
+    v.sort();
+    v
+}
+
+/// `RunHandle::notify` wakes a guest waiter; `memory` is the run's memory;
+/// `wait_for_threads` sees spawned threads end; the `configure` hook runs.
+#[test]
+fn run_handle_notify_memory_and_config_hook() {
+    let wat = module(
+        r#"
+  (import "test" "poke" (func $poke))
+  (func (export "wasi_thread_start") (param $tid i32) (param $arg i32)
+    ;; Waits at address 8 until the host's notify (the value stays 0).
+    (drop (memory.atomic.wait32 (i32.const 8) (i32.const 0) (i64.const -1)))
+    (i32.atomic.store (i32.const 12) (i32.const 1))
+    (call $finished))
+  (func (export "main")
+    (drop (call $spawn (i32.const 0)))
+    (call $poke)
+    (call $wait_count (i32.const 1)))
+"#,
+    );
+    let hooked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let h = hooked.clone();
+    let configure = Some(ConfigHook(Arc::new(move |c: &mut greent_wasmtime::wasmtime::Config| {
+        c.wasm_backtrace_max_frames(std::num::NonZeroUsize::new(100_000));
+        h.store(true, std::sync::atomic::Ordering::SeqCst);
+    })));
+    let options = Options { configure, ..options(2) };
+    let program = Program::new(&options, wat.as_bytes()).unwrap();
+    assert!(hooked.load(std::sync::atomic::Ordering::SeqCst));
+    let (test, log) = Test::new(OnTrap::Exit);
+    let out = run(&program, test, Thread::main(), WasiCtxBuilder::new(), "main", &[]).unwrap();
+    assert!(matches!(out.end, End::Returned), "{:?}", out.end);
+    assert_eq!(out.run.wait_for_threads(PROMPT), 0);
+    let memory = out.run.memory();
+    // SAFETY: plain reads of the guest's memory after its threads ended.
+    let flag = unsafe { *memory.data()[12].get() };
+    assert_eq!(flag, 1);
+    assert_eq!(wait_for(&log.done, 1), vec!["0.1".to_string()]);
 }

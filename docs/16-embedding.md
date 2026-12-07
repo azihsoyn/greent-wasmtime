@@ -102,6 +102,17 @@ let out = run(&program, Arc::new(MyEmbedder), main_state, WasiCtxBuilder::new(),
 
 - `default-features = false` で、事前コンパイルしたものを動かすだけの組み込みにできる。最小の埋め込み（`from_precompiled` と `run`）の実行ファイルは、strip と thin LTO で 2.7 MB（全部入りで `Program::new` を使うと 16.8 MB）。
 
+## Ayu の要望で足したもの（2026-12-07）
+
+- `Embedder::spawn(parent, tid, start_arg)`: `thread-spawn` に渡された引数も受け取る。
+- `Embedder::thread_trapped(thread, &Trapped)`: `Trapped` に、メモリ、エラー、`start_arg`、トラップしたインスタンスの export されたグローバル（名前と値、greent が足した `__greent*` は除く）が入る。Ayu は失敗した場所をグローバルに持つ。インスタンスを共有しているスレッドでは、スレッドごとのグローバルは Store の中にあって export として読めないので、空になる（例外を使うモジュールは共有しない）。
+- `Outcome::trap_globals`: `End::Trap` のとき、run を終わらせたトラップのインスタンスのグローバル。
+- `RunHandle::call_aside` は `Aside { result, thread, trap_globals }` を返す。
+- `RunHandle::notify(addr, count)`: ホストから guest の待ちを起こす。greent は待ちを自分の parker で持つので、`SharedMemory::atomic_notify` では起きない。
+- `RunHandle::memory()`、`RunHandle::wait_for_threads(timeout)`（止めた後などに、起動したスレッドの終わりを待つ）、`Host::thread_ref::<T>()`。
+- `Options::configure`: Engine の `Config` に最後に手を入れる関数（`wasm_backtrace_max_frames` など）。
+- まだ無いもの: `Program` を drop したときの実行器（ワーカー）の停止。実行器に止める仕組みが無い。
+
 ## 制限
 
 - `blocking` の `f` は止められない。`stop()` でグリーンスレッドはすぐにトラップするが、`f` は OS スレッドで最後まで動き、結果は捨てられる。

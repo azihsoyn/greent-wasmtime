@@ -102,6 +102,17 @@ For functions such as `ayu_ready`, called separately while `main` runs. A new in
 
 - With `default-features = false` an embedding only runs precompiled modules. A minimal one (`from_precompiled` and `run`) is 2.7 MB stripped with thin LTO, against 16.8 MB with all features and `Program::new`.
 
+## Added for Ayu (2026-12-07)
+
+- `Embedder::spawn(parent, tid, start_arg)` also gets the argument given to `thread-spawn`.
+- `Embedder::thread_trapped(thread, &Trapped)`: `Trapped` has the memory, the error, `start_arg`, and the trapped instance's exported globals (names and values, greent's own `__greent*` left out). Ayu keeps the site of a failure in globals. A thread on a shared instance keeps its globals in its store, where they are not exports, so the list is empty then (modules with exceptions never share).
+- `Outcome::trap_globals`: with `End::Trap`, the globals of the instance whose trap ended the run.
+- `RunHandle::call_aside` returns `Aside { result, thread, trap_globals }`.
+- `RunHandle::notify(addr, count)` wakes guest waiters from the host; greent parks waiters itself, so `SharedMemory::atomic_notify` does not reach them.
+- `RunHandle::memory()`, `RunHandle::wait_for_threads(timeout)` (wait for spawned threads to end, after a stop for instance), `Host::thread_ref::<T>()`.
+- `Options::configure`: a function run last on the Engine's `Config` (`wasm_backtrace_max_frames`, ...).
+- Not yet: stopping the executor's workers when a `Program` is dropped; the executor has no shutdown.
+
 ## Limits
 
 - `blocking`'s `f` cannot be stopped: on `stop()` the green thread traps at once, but `f` runs to its end on its OS thread and its result is dropped.
