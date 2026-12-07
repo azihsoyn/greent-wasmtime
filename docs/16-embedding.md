@@ -111,6 +111,7 @@ let out = run(&program, Arc::new(MyEmbedder), main_state, WasiCtxBuilder::new(),
 - `RunHandle::notify(addr, count)`: ホストから guest の待ちを起こす。greent は待ちを自分の parker で持つので、`SharedMemory::atomic_notify` では起きない。
 - `RunHandle::memory()`、`RunHandle::wait_for_threads(timeout)`（止めた後などに、起動したスレッドの終わりを待つ）、`RunHandle::live_stores()`（生きている Store の数。テストと診断用）、`Host::thread_ref::<T>()`。
 - `Options::configure`: Engine の `Config` に最後に手を入れる関数（`wasm_backtrace_max_frames` など）。
+- `RunHandle::wake_all()`（guest からは import `greent.wake_all: () -> i32`）: `memory.atomic.wait` で寝ている green thread を全部起こす（notify と同じく 0 を返す。止めはしない）。寝ていないスレッドには「許可」を残し、次の wait がすぐ 0 を返す。世代のカウンタを上げてから parker の各区画を起こし、wait は値の比較と同じロックの中で世代を見るので、wait に入りかけたスレッドも取りこぼさない。Ayu は、キャンセルのフラグを立ててから呼ぶことで、wait の 10 ms のタイムアウトをやめられる。費用は、普段の wait 1 回あたり十数命令（待ちと起こしだけのベンチで命令数 +1%）。
 - まだ無いもの: `Program` を drop したときの実行器（ワーカー）の停止。実行器に止める仕組みが無い。
 
 ## 制限

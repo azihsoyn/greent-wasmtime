@@ -111,6 +111,7 @@ For functions such as `ayu_ready`, called separately while `main` runs. A new in
 - `RunHandle::notify(addr, count)` wakes guest waiters from the host; greent parks waiters itself, so `SharedMemory::atomic_notify` does not reach them.
 - `RunHandle::memory()`, `RunHandle::wait_for_threads(timeout)` (wait for spawned threads to end, after a stop for instance), `RunHandle::live_stores()` (how many Stores are alive; for tests and diagnostics), `Host::thread_ref::<T>()`.
 - `Options::configure`: a function run last on the Engine's `Config` (`wasm_backtrace_max_frames`, ...).
+- `RunHandle::wake_all()` (from the guest, the import `greent.wake_all: () -> i32`) wakes every green thread waiting in `memory.atomic.wait` (each wait returns 0, as if notified; nothing is stopped) and leaves every other thread a permit: its next wait returns 0 at once. The generation goes up before the parker's shards are woken, and a wait checks it under the same lock as the value, so a thread about to wait is not missed. Ayu sets its cancellation flag and calls it, instead of a 10 ms timeout on every wait. Cost: about a dozen instructions per ordinary wait (+1% instructions on a wait/notify-only benchmark).
 - Not yet: stopping the executor's workers when a `Program` is dropped; the executor has no shutdown.
 
 ## Limits
