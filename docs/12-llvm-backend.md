@@ -382,6 +382,25 @@ Ayu の `arrays`（`push`・`map`・`x % 2 == 0` での絞り込み・逆順の�
 
 `map` で変わったのはクロージャだけで、`mul; madd; eor; eor; and; cmp; b.lt` が `mul; adds; b.vs` になり、命令は 4 個減った。それでもサイクル数は約 2 倍になり、同じ機械語でも実行ごとに 6〜14 ms とばらつく。原因の CPU の仕組みはまだ分かっていない。関数の配置（64 バイト境界）では変わらず、`cmn` で検査しても、葉関数のエピローグで LR を読み戻さないようにしても直らなかった。WAT で同じ形を書いたもの（共有メモリを含む）では再現しなかった。
 
+## aarch64 のアトミック交換を `swpal` にする（2026-12-08）
+
+`GREENT_CRANELIFT_LSE_SWP`（aarch64、既定で有効、`=0` で切れる）。Cranelift は LSE がある CPU で加算などを `ldaddal` にするが、交換（`atomic.rmw.xchg`）だけは `ldaxr` と `stlxr` のループのままだった。LLVM は `swpal` にする。wasi-libc と Rust のロックは、取るときと放すときに交換を使う。
+
+Ayu の `pipeline` を 1 ワーカーで動かすと、LLVM（4.7 ms）より 15% 遅かった。プロファイルでは、wasm の関数の時間はほぼ同じで、差はホスト関数（notify）の入口に出ていた。直前のループの完了を待っていたためで、`swpal` にすると LLVM より速くなった。
+
+Apple M5 Pro。Ayu の `tasks` は 6 回の中央値、C のゲスト（`guests/stress`）は 4 回のうちの値:
+
+| | 無効 | 有効 |
+| --- | --- | --- |
+| Ayu `pipeline`、1 ワーカー | 7.07 ms | 5.29 ms（-25%） |
+| Ayu `pingpong`、1 ワーカー | 19.92 ms | 18.97 ms（-5%） |
+| Ayu `spawn`、18 ワーカー | 9.12 ms | 7.41 ms（-19%） |
+| C `pingpong 50 2000`、18 ワーカー | 2.6〜3.0 ms | 2.4〜2.7 ms |
+| C `spawnloop 100 200`、18 ワーカー | 33.3〜34.0 ms | 30.8〜32.3 ms |
+| zstd -12 -T8 | 0.39 s | 0.38〜0.42 s |
+
+ほかの Ayu のタスクは ±2% 以内（`parallel` は交換を使わない）。
+
 ## Cranelift のインライン化（2026-12-07）
 
 `GREENT_INLINING=true`（`Options::inlining`）で Wasmtime の `compiler_inlining` を有効にする（module の中の呼び出しを埋め込む）。既定は無効。QuickJS と zstd ではほとんど変わらず、コードが 2 倍になる。Apple M5 Pro、ワーカー 1 本:

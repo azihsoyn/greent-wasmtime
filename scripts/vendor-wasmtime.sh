@@ -71,7 +71,7 @@ apply . wasmtime-fixed-memory.patch
 apply . wasmtime-threaded-dispatch.patch
 # Cranelift codegen tuning for interpreter loops (on by default, each off with
 # GREENT_CRANELIFT_<NAME>=0): EDGE_SINK, SMALL_BR_TABLE, CMP_CONST, CMN,
-# ONE_SP (aarch64), MASK_CMP; and, off by default,
+# ONE_SP and LSE_SWP (aarch64), MASK_CMP; and, off by default,
 # GREENT_CRANELIFT_SADD_OVERFLOW=1 (aarch64) and GREENT_CRANELIFT_LICM_MAX_BLOCKS=N.
 apply . wasmtime-cranelift-codegen.patch
 # Winch: zero-extend a GC reference before adding it to the heap base; one

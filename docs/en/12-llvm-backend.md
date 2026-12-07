@@ -382,6 +382,25 @@ Ayu's `arrays` (`push`, `map`, a filter on `x % 2 == 0`, a sum in reverse order)
 
 Only the closure changed in `map`: `mul; madd; eor; eor; and; cmp; b.lt` became `mul; adds; b.vs`, four instructions fewer. Cycles still roughly doubled, and the same machine code takes anywhere from 6 to 14 ms from run to run. Which part of the CPU causes it is not known yet. Function alignment (64-byte) does not change it, and neither checking with `cmn` nor leaving LR unreloaded in leaf-function epilogues fixes it. The same shape written in WAT (shared memory included) does not reproduce it.
 
+## Atomic exchange as `swpal` on aarch64 (2026-12-08)
+
+`GREENT_CRANELIFT_LSE_SWP` (aarch64, on by default, off with `=0`). With LSE, Cranelift turns add and the other read-modify-write operations into single instructions such as `ldaddal`, but left exchange (`atomic.rmw.xchg`) as an `ldaxr`/`stlxr` loop. LLVM uses `swpal`. wasi-libc's and Rust's locks use exchange to take and release a lock.
+
+Ayu's `pipeline` on 1 worker was 15% slower than with LLVM (4.7 ms). In the profile the Wasm functions took about the same time; the difference was at the entry of the host function (notify), which waited for the loop just before it to complete. With `swpal` it is faster than LLVM.
+
+Apple M5 Pro. Ayu's `tasks`: median of 6 runs; the C guest (`guests/stress`): values from 4 runs:
+
+| | Off | On |
+| --- | --- | --- |
+| Ayu `pipeline`, 1 worker | 7.07 ms | 5.29 ms (-25%) |
+| Ayu `pingpong`, 1 worker | 19.92 ms | 18.97 ms (-5%) |
+| Ayu `spawn`, 18 workers | 9.12 ms | 7.41 ms (-19%) |
+| C `pingpong 50 2000`, 18 workers | 2.6 to 3.0 ms | 2.4 to 2.7 ms |
+| C `spawnloop 100 200`, 18 workers | 33.3 to 34.0 ms | 30.8 to 32.3 ms |
+| zstd -12 -T8 | 0.39 s | 0.38 to 0.42 s |
+
+The other Ayu tasks are within ±2% (`parallel` does not exchange).
+
 ## Cranelift inlining (2026-12-07)
 
 `GREENT_INLINING=true` (`Options::inlining`) turns on Wasmtime's `compiler_inlining` (calls within the module are inlined). Off by default: on QuickJS and zstd it changes almost nothing and doubles the code. Apple M5 Pro, one worker:
