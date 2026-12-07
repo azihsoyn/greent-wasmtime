@@ -225,6 +225,14 @@ for shared in false true; do
     done
   done
 done
+# A wait on a memory the module did not declare shared traps (not blocks).
+runs=$((runs + 1))
+out=$(run guests/wat/unshared-wait.wat)
+code=$?
+if [ $code -eq 0 ] || ! printf '%s\n' "$out" | grep -q "unreachable"; then
+  fails=$((fails + 1))
+  echo "FAIL unshared-wait:"; show "$out"
+fi
 # greent.prefetch neither traps nor disturbs the values around it, at any address.
 runs=$((runs + 1))
 out=$(run guests/wat/prefetch.wat)
