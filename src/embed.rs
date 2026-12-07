@@ -72,6 +72,8 @@ pub struct Options {
     /// Write a perf map (`GREENT_PERF_MAP`); needs the `perf-map` feature.
     pub perf_map: bool,
     pub tuning: Tuning,
+    /// Let Cranelift inline calls within the module (`GREENT_INLINING`).
+    pub inlining: bool,
     /// Called last on the Engine's `Config`, for settings greent does not
     /// expose (`wasm_backtrace_max_frames`, ...). It may override greent's;
     /// keep what greent relies on (shared memory, threads, exceptions).
@@ -119,6 +121,7 @@ impl Default for Options {
             pinned_reg: false,
             perf_map: false,
             tuning: Tuning::default(),
+            inlining: false,
             configure: None,
         }
     }
@@ -179,6 +182,7 @@ impl Options {
             pinned_reg: env_flag("GREENT_PINNED_REG", d.pinned_reg)?,
             perf_map: cfg!(feature = "perf-map") && env_flag("GREENT_PERF_MAP", d.perf_map)?,
             tuning,
+            inlining: env_flag("GREENT_INLINING", d.inlining)?,
             configure: None,
         })
     }
@@ -287,6 +291,10 @@ fn engine(options: &Options, tuning: &mut Tuning) -> wasmtime::Result<Engine> {
         config.profiler(wasmtime::ProfilingStrategy::PerfMap);
         #[cfg(not(feature = "perf-map"))]
         wasmtime::bail!("a perf map needs greent built with --features perf-map");
+    }
+    #[cfg(feature = "compiler")]
+    if options.inlining {
+        config.compiler_inlining(wasmtime::Inlining::Yes);
     }
     if let Some(hook) = &options.configure {
         (hook.0)(&mut config);
