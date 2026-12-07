@@ -316,3 +316,12 @@ fn shutdown_ends_the_workers_after_queued_tasks() {
     }
     assert_eq!(ran.load(Ordering::SeqCst), 100);
 }
+
+/// Shutting down right after creating, before the workers have started.
+#[test]
+fn shutdown_before_the_workers_start() {
+    for _ in 0..200 {
+        let ex = Executor::new(4, None);
+        ex.shutdown();
+    }
+}
