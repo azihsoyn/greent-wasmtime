@@ -117,6 +117,9 @@ jobs:
       - name: WASI test suite (preview 1)
         run: scripts/wasi-testsuite.sh
 
+      - name: wasi-threads tests
+        run: scripts/wasi-threads-testsuite.sh
+
       # The scheduler path that fiber handoff skips, on every platform.
       - name: Correctness battery without fiber handoff
         run: GREENT_HANDOFF=false scripts/check.sh 1
