@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use greent_wasmtime::greent_wasi::WasiCtxBuilder;
 use greent_wasmtime::wasmtime::{Caller, Linker, Val};
-use greent_wasmtime::{ConfigHook, Embedder, End, Host, OnTrap, Options, Program, RunHandle, Trapped, block_on, blocking, run};
+use greent_wasmtime::{ConfigHook, Embedder, End, Host, InstanceGlobals, OnTrap, Options, Program, RunHandle, Trapped, block_on, blocking, run};
 
 /// Generous bound for "returns promptly" (the machine may be loaded).
 const PROMPT: Duration = Duration::from_secs(3);
@@ -115,6 +115,14 @@ impl Embedder for Test {
         let site = trap.globals.iter().find(|(n, _)| n == "site").map(|(_, v)| v.unwrap_i32());
         self.log.trap_sites.lock().unwrap().push((trap.start_arg, site));
         self.on_trap
+    }
+
+    /// Sets the exported global `mode`, where a module has one, to 5.
+    fn instantiated(&self, _thread: &mut Thread, globals: &mut InstanceGlobals<'_>) -> greent_wasmtime::wasmtime::Result<()> {
+        if globals.get("mode").is_some() {
+            globals.set("mode", Val::I32(5))?;
+        }
+        Ok(())
     }
 
     fn thread_done(&self, thread: Thread) {
@@ -586,4 +594,64 @@ fn wake_all_wakes_waiters_and_leaves_a_permit() {
     assert!(matches!(out.end, End::Returned), "{:?}", out.end);
     assert_eq!(out.results[0].unwrap_i32(), 0);
     assert!(started.elapsed() < Duration::from_millis(500), "the wait did not return at once");
+}
+
+/// `Embedder::instantiated` sets an exported global before each instance
+/// runs: the main thread's, a spawned thread's own instance, an aside call's.
+#[test]
+fn instantiated_sets_globals_before_start() {
+    let wat = module(
+        r#"
+  (global $mode (export "mode") (mut i32) (i32.const 0))
+  (func (export "wasi_thread_start") (param $tid i32) (param $arg i32)
+    (i32.store (i32.const 32) (global.get $mode))
+    (call $finished))
+  (func (export "main") (result i32)
+    (drop (call $spawn (i32.const 0)))
+    (call $wait_count (i32.const 1))
+    ;; This thread's mode, times 10, plus the spawned thread's.
+    (i32.add (i32.mul (global.get $mode) (i32.const 10)) (i32.load (i32.const 32))))
+  (func (export "get_mode") (result i32) (global.get $mode))
+"#,
+    );
+    let mut options = options(2);
+    options.tuning.shared_instance = false;
+    let program = Program::new(&options, wat.as_bytes()).unwrap();
+    let (test, _log) = Test::new(OnTrap::Exit);
+    let out = run(&program, test, Thread::main(), WasiCtxBuilder::new(), "main", &[]).unwrap();
+    assert!(matches!(out.end, End::Returned), "{:?}", out.end);
+    assert_eq!(out.results[0].unwrap_i32(), 55);
+    let aside = out.run.call_aside(Thread::main(), "get_mode", &[]);
+    assert_eq!(aside.result.unwrap()[0].unwrap_i32(), 5);
+}
+
+/// `precompile_for` compiles for another target: this machine refuses that
+/// code, and runs code precompiled for its own triple.
+#[test]
+fn precompile_for_another_target() {
+    let wat = module(
+        r#"
+  (func (export "wasi_thread_start") (param $tid i32) (param $arg i32))
+  (func (export "seven") (result i32) (i32.const 7))
+"#,
+    );
+    let (other, host) = if cfg!(target_arch = "aarch64") {
+        ("x86_64-unknown-linux-gnu", if cfg!(target_os = "macos") { "aarch64-apple-darwin" } else { "aarch64-unknown-linux-gnu" })
+    } else {
+        ("aarch64-unknown-linux-gnu", if cfg!(target_os = "macos") { "x86_64-apple-darwin" } else { "x86_64-unknown-linux-gnu" })
+    };
+    // Another architecture needs the `cross` feature (all of Cranelift's backends).
+    let foreign = Program::precompile_for(&options(1), wat.as_bytes(), other);
+    if cfg!(feature = "cross") {
+        // SAFETY: made by `precompile_for`; it must be refused, not run.
+        assert!(unsafe { Program::from_precompiled(&options(1), &foreign.unwrap()) }.is_err());
+    } else {
+        assert!(foreign.is_err());
+    }
+    let native = Program::precompile_for(&options(1), wat.as_bytes(), host).unwrap();
+    // SAFETY: made by `precompile_for` for this machine with the same options.
+    let program = unsafe { Program::from_precompiled(&options(1), &native) }.unwrap();
+    let (test, _log) = Test::new(OnTrap::Exit);
+    let out = run(&program, test, Thread::main(), WasiCtxBuilder::new(), "seven", &[]).unwrap();
+    assert_eq!(out.results[0].unwrap_i32(), 7);
 }

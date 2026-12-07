@@ -25,6 +25,6 @@ pub use wasmtime;
 /// greent's WASI preview 1 (`WasiCtxBuilder` for [`embed::run`]).
 pub use greent_wasi;
 pub use embed::{
-    Aside, ConfigHook, Embedder, End, ExecutorKind, Globals, Host, OnTrap, Options, Outcome, Program, RunHandle, Stopped,
+    Aside, ConfigHook, Embedder, End, ExecutorKind, Globals, Host, InstanceGlobals, OnTrap, Options, Outcome, Program, RunHandle, Stopped,
     Trapped, block_on, blocking, run,
 };

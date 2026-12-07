@@ -64,6 +64,11 @@ jobs:
       - name: Stress tests
         run: cargo test --release --locked
 
+      # Precompiling for another architecture (all of Cranelift's backends).
+      - name: Cross precompile
+        if: matrix.os == 'ubuntu-24.04'
+        run: cargo test --release --locked --features cross --test embed precompile_for
+
       # Debug assertions (Wasmtime's and tokio's) catch what release builds
       # let through, such as an invalid id or a corrupted waiter list.
       - name: Embedding tests in a debug build

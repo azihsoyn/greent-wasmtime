@@ -58,6 +58,8 @@ default = ["cli"]
 cli = ["compiler", "cache", "wat", "typescript", "tokio-executor"]
 # Compiling wasm (Cranelift): `Program::new` and `Program::precompile`.
 compiler = ["wasmtime/cranelift", "wasmtime/parallel-compilation"]
+# `Program::precompile_for` targets of other architectures (all of Cranelift's backends).
+cross = ["compiler", "wasmtime/all-arch"]
 # Wasmtime's on-disk cache of compiled code (`Options::cache`).
 cache = ["compiler", "wasmtime/cache"]
 # WAT text as well as wasm binaries.
