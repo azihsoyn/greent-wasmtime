@@ -71,7 +71,7 @@ Mandelbrot runs at native speed with preemption enabled (on Wasmtime 51 this nee
 
 ## How it works
 
-- **Rewrite**: `memory.atomic.wait32/wait64/notify` are rewritten into host imports, so a wait becomes a fiber suspension (`src/rewrite.rs`).
+- **Rewrite**: `memory.atomic.wait32/wait64/notify` are rewritten into host imports, so a wait becomes a fiber suspension (`src/rewrite.rs`). Each `throw` becomes a call to a small function that throws the same tag: Cranelift saves every callee-saved register in the prologue of any function containing `throw`, even when it never throws, which made Ayu's recursive `fib` with a checked add 5x slower (157 ms to 30 ms with the rewrite). Random modules from [wasm-smith](https://github.com/bytecodealliance/wasm-tools/tree/main/crates/wasm-smith) run as they are and rewritten must agree on every result, trap, memory and global (`tests/rewrite_fuzz.rs`; 300 modules per `cargo test`, 5,000 more in CI).
 - **Parker**: waiters live in a sharded table keyed by address. The value comparison and the enqueue happen under the same shard lock, so no wakeup is lost (`src/parker.rs`).
 - **Executor**: a work-stealing scheduler modeled on Go's (runnext slot, FIFO local queues, a global injector, spinning-worker rules) (`src/executor.rs`).
 - **Fiber handoff**: when a thread blocks and another is ready on the same worker, greent switches directly from one fiber to the next instead of going back through the scheduler (`patches/*handoff*`).
@@ -124,7 +124,7 @@ Requires Rust 1.98+ (the MSRV of Wasmtime `main`) with the `wasm32-wasip1-thread
 
 ```sh
 git submodule update --init --depth 1 vendor/wasmtime-src   # patched wasmtime
-cargo build --release
+cargo build --release   # the binary uses mimalloc; --no-default-features --features cli for the system allocator
 (cd guests/threads-basic && cargo build --release --target wasm32-wasip1-threads)
 ./target/release/greent --workers 4 guests/threads-basic/target/wasm32-wasip1-threads/release/threads_basic.wasm
 ```
@@ -133,7 +133,7 @@ cargo build --release
 
 | script | purpose |
 | --- | --- |
-| `cargo test --release` | the embedding API (`tests/embed.rs`); stress tests for the parker and the executor (`tests/parker.rs`, `tests/executor.rs`): lost wakeups, wait/notify accounting with racing timeouts, cancellation, wakes from outside threads, a task woken by a busy one; and [shuttle](https://github.com/awslabs/shuttle) checks of the lock-free protocols (`tests/shuttle.rs`: `src/idle.rs`, `runnext.rs`, `task_state.rs`, `waiter.rs`) under 40,000 random and PCT schedules each |
+| `cargo test --release` | the embedding API (`tests/embed.rs`, including the threads proposal's results and traps for the rewritten `wait` / `notify`); differential fuzzing of the rewrite (`tests/rewrite_fuzz.rs`; `GREENT_FUZZ_ITERS` sets the number of modules, `GREENT_FUZZ_SEED` reruns a failure); stress tests for the parker and the executor (`tests/parker.rs`, `tests/executor.rs`): lost wakeups, wait/notify accounting with racing timeouts, cancellation, wakes from outside threads, a task woken by a busy one; and [shuttle](https://github.com/awslabs/shuttle) checks of the lock-free protocols (`tests/shuttle.rs`: `src/idle.rs`, `runnext.rs`, `task_state.rs`, `waiter.rs`) under 40,000 random and PCT schedules each |
 | `scripts/check.sh` | correctness battery across worker counts (needs `guests/stress`, `guests/threads-basic`, `guests/wasi-fs`, `guests/net-echo` and `guests/rayon` built for `wasm32-wasip1-threads`, and `guests/wasi-fs` and `guests/net-echo` also for `wasm32-wasip1`; the zstd round trip runs when `guests/zstd/build.sh` has been run, and the QuickJS checks when `guests/quickjs/build.sh` has; CI runs it on Linux x86_64, Linux aarch64 and macOS aarch64) |
 | `guests/zstd/build.sh` | builds zstd 1.5.7 from unmodified source for `wasm32-wasip1-threads` (needs wasi-sdk 34+) |
 | `scripts/c10k.sh` | the thread-per-connection server comparison above (needs `guests/cbench/build.sh` output) |
@@ -143,7 +143,7 @@ cargo build --release
 
 ## Embedding
 
-Other programs can run wasi-threads modules on greent as a library (`greent_wasmtime::embed`): `Program::new` compiles a module with the same Engine setup as the CLI, and `run` calls an export with the embedder's host functions and a state per thread (`Embedder`, `Host::thread`), with hooks for spawns and traps in spawned threads, `RunHandle::stop` to stop every thread, `call_aside` to call an export on another instance over the same memory, and `block_on` / `blocking` to wait in a host function without blocking the worker. The crate re-exports its patched Wasmtime as `greent_wasmtime::wasmtime` ([docs/en/16](docs/en/16-embedding.md)).
+Other programs can run wasi-threads modules on greent as a library (`greent_wasmtime::embed`): `Program::new` compiles a module with the same Engine setup as the CLI (`Program::precompile` / `precompile_for` and `from_precompiled` compile ahead of time, for this or another architecture), and `run` calls an export with the embedder's host functions and a state per thread (`Embedder`, `Host::thread`), with hooks for spawns, new instances (`Embedder::instantiated`, to set globals before a thread starts) and traps in spawned threads. `RunHandle` stops every thread (`stop`), notifies an address or wakes every waiter (`notify`, `wake_all`) and calls an export on another instance over the same memory (`call_aside`); `block_on` / `blocking` wait in a host function without blocking the worker. Dropping a `Program` ends its worker threads. The library sets no global allocator. The crate re-exports its patched Wasmtime as `greent_wasmtime::wasmtime` ([docs/en/16](docs/en/16-embedding.md)).
 
 ## License
 
