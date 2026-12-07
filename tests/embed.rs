@@ -60,6 +60,11 @@ impl Embedder for Test {
             assert_eq!(thread.name, "0");
             Ok(results?[0].unwrap_i32())
         })?;
+        // Waits in `block_on` long enough for the parked thread's stack to be
+        // compacted (with a short `compact` interval).
+        linker.func_wrap("test", "nap", |mut caller: Caller<'_, Host>| -> greent_wasmtime::wasmtime::Result<()> {
+            block_on(&mut caller, greent_wasmtime::timer::sleep(Duration::from_millis(150)))
+        })?;
         linker.func_wrap("test", "sleep", |mut caller: Caller<'_, Host>| -> greent_wasmtime::wasmtime::Result<()> {
             blocking(&mut caller, || std::thread::sleep(SLEEP))
         })?;
@@ -383,4 +388,34 @@ fn precompiled_programs_run_without_compiling() {
     // Not greent's format, and a truncated one.
     assert!(unsafe { Program::from_precompiled(&options(1), b"\0asm") }.is_err());
     assert!(unsafe { Program::from_precompiled(&options(1), &bytes[..24]) }.is_err());
+}
+
+/// Threads waiting in `block_on` while their stacks are compacted: the
+/// wait's bookkeeping (a waker list node of the stop notification) must not
+/// live on the fiber stack, whose pages go back to the OS while it waits.
+#[test]
+fn block_on_survives_stack_compaction() {
+    const NAPPERS: i32 = 8;
+    let wat = module(&format!(
+        r#"
+  (import "test" "nap" (func $nap))
+  (func (export "wasi_thread_start") (param $tid i32) (param $arg i32)
+    (call $nap)
+    (call $finished))
+  (func (export "main") (local $i i32)
+    (loop $l
+      (drop (call $spawn (i32.const 0)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $l (i32.lt_u (local.get $i) (i32.const {NAPPERS}))))
+    (call $nap)
+    (call $wait_count (i32.const {NAPPERS})))
+"#
+    ));
+    for _ in 0..3 {
+        let options = Options { compact: Some(Duration::from_millis(5)), ..options(2) };
+        let program = Program::new(&options, wat.as_bytes()).unwrap();
+        let (test, _log) = Test::new(OnTrap::Exit);
+        let out = run(&program, test, Thread::main(), WasiCtxBuilder::new(), "main", &[]).unwrap();
+        assert!(matches!(out.end, End::Returned), "{:?}", out.end);
+    }
 }

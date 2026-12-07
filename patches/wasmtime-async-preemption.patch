@@ -182,7 +182,7 @@
 +    let store = unsafe { &mut *opaque.as_ref().traitobj().as_ptr() };
 +    store.on_wasm_to_host_transition();
 +    let result = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
-+        new_epoch(store, InstanceId::from_u32(u32::MAX))
++        new_epoch(store, InstanceId::from_u32(u32::MAX - 1))
 +    }));
 +    if !matches!(result, Ok(Ok(_))) {
 +        eprintln!("wasmtime: an asynchronous epoch interruption failed; aborting");

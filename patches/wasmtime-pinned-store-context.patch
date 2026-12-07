@@ -1544,7 +1544,7 @@ index d41f91d..9c5697b 100644
 +                    let id = if core::ptr::addr_eq(owner.as_ptr(), running.as_ptr()) {
 +                        instance.id
 +                    } else {
-+                        InstanceId::from_u32(u32::MAX)
++                        InstanceId::from_u32(u32::MAX - 1)
 +                    };
 +                    store.pinned_host_vmctx = Some(SendSyncPtr::new(vmctx));
 +                    (store, id)
@@ -1716,7 +1716,7 @@ index cd82473..6cb38e4 100644
 +/// greent patch: the id `enter_host_from_wasm` gives another store's
 +/// (shared) instance; its per-thread state is the calling store's own.
 +fn is_foreign(instance: InstanceId) -> bool {
-+    instance == InstanceId::from_u32(u32::MAX)
++    instance == InstanceId::from_u32(u32::MAX - 1)
 +}
 +
  /// Implementation of `table.grow`.
