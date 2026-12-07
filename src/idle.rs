@@ -47,10 +47,11 @@ impl Idle {
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
         // Every sleeper, listed as idle or about to be: a worker past its
-        // check of `closed` finds `woken` set and does not park.
+        // check of `closed` finds `woken` set and does not park. A worker
+        // that has not started yet (a Program dropped at once) is not parked.
         for s in self.sleepers.iter() {
             s.woken.store(true, Ordering::Release);
-            s.thread.unpark();
+            s.thread.unpark_if_registered();
         }
     }
 
