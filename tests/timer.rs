@@ -74,3 +74,32 @@ fn dropped_sleeps_wake_nobody() {
     std::thread::sleep(Duration::from_millis(60));
     assert_eq!(count.0.load(Ordering::SeqCst), 0, "a dropped sleep woke its task");
 }
+
+/// Bursts of sleeps from several threads while the timer thread is busy
+/// waking the previous burst: a new entry must not be missed while the timer
+/// thread is between looking at its queues and going to sleep.
+#[test]
+fn bursts_while_the_timer_thread_is_awake() {
+    let threads: Vec<_> = (0..8)
+        .map(|i| {
+            std::thread::spawn(move || {
+                let count = Arc::new(Count(AtomicUsize::new(0), std::thread::current()));
+                let waker = Waker::from(count.clone());
+                for round in 0..150u64 {
+                    // Short and long timeouts, so both the heap and `incoming` see traffic.
+                    let d = Duration::from_micros(if (round + i) % 3 == 0 { 300 } else { 3000 + 100 * (round % 7) });
+                    let start = Instant::now();
+                    let mut sleep = timer::sleep(d);
+                    while poll_once(&mut sleep, &waker).is_pending() {
+                        std::thread::park_timeout(Duration::from_millis(500));
+                    }
+                    let took = start.elapsed();
+                    assert!(took < d + LATE, "round {round}: {d:?} sleep ended after {took:?}");
+                }
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
+}
