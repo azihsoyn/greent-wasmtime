@@ -86,6 +86,22 @@ let out = run(&program, Arc::new(MyEmbedder), main_state, WasiCtxBuilder::new(),
 - トラップは結果のエラーになり、実行は終わらない（`thread_trapped` も呼ばない）。
 - 実行が止められた後は `Stopped` のエラーになる。`run` が戻った後でも、止められていなければ呼べる。
 
+## 事前コンパイルと小さい組み込み（2026-12-07）
+
+- `Program::precompile(&options, wasm)` は、書き換えた module をコンパイルして、バイト列を返す。`Program::from_precompiled(&options, bytes)`（unsafe）は、それをコンパイルせずに読み込む。バイト列は、greent の目印、書き換えの結果（置き換えた atomics の数、インスタンスを使い回せるか、例外を使うか）、Wasmtime の serialize の結果の順に並ぶ。Wasmtime は、互換のない設定で作ったコードを拒む。信頼できない入力を渡してはいけない（中の機械語がそのまま動く）。
+- feature（既定は `cli`、全部入り）:
+
+| feature | 中身 |
+| --- | --- |
+| `compiler` | Cranelift。`Program::new` と `Program::precompile` |
+| `cache` | Wasmtime のコンパイル結果のディスクキャッシュ（`Options::cache`） |
+| `wat` | WAT のテキストも受け付ける |
+| `typescript` | `greent.strip_types`（swc） |
+| `tokio-executor` | `GREENT_EXECUTOR=tokio` |
+| `cli` | 上のすべて。`greent` コマンドに要る |
+
+- `default-features = false` で、事前コンパイルしたものを動かすだけの組み込みにできる。最小の埋め込み（`from_precompiled` と `run`）の実行ファイルは、strip と thin LTO で 2.7 MB（全部入りで `Program::new` を使うと 16.8 MB）。
+
 ## 制限
 
 - `blocking` の `f` は止められない。`stop()` でグリーンスレッドはすぐにトラップするが、`f` は OS スレッドで最後まで動き、結果は捨てられる。

@@ -15,6 +15,7 @@ exclude = ["guests", "vendor"]
 [[bin]]
 name = "greent"
 path = "src/main.rs"
+required-features = ["cli"]
 
 [dependencies]
 greent-wasi = { path = "crates/greent-wasi" }
@@ -26,36 +27,46 @@ futures-task = "0.3.34"
 libc = "0.2.191"
 parking_lot = "0.13.0"
 smallvec = { version = "1.16.6", features = ["union"] }
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", default-features = false, features = ["sync"] }
 wasm-encoder = { version = "0.263", features = ["wasmparser"] }
 wasmparser = "0.263"
 # Lets the CLI take .wat as well as .wasm (already a wasmtime dependency).
-wat = "1.263.0"
+wat = { version = "1.263.0", optional = true }
 # Only what greent uses: component-model(-async) in particular adds per-call
 # task bookkeeping to call_async (wasmtime#11209).
 # Wasmtime main at a pinned commit with patches/ applied; run scripts/vendor-wasmtime.sh first.
 wasmtime = { path = "vendor/wasmtime-src/crates/wasmtime", default-features = false, features = [
     "anyhow",
     "async",
-    "cache",
-    "cranelift",
     "runtime",
     "std",
     "threads",
-    "wat",
     # Wasm exceptions keep their objects in the GC heap (Ayu fails tasks with them).
     "gc",
     "gc-drc",
-    "parallel-compilation",
     "backtrace",
     "addr2line",
     "demangle",
 ] }
-swc_ts_fast_strip = "61"
-swc_common = "28"
+swc_ts_fast_strip = { version = "61", optional = true }
+swc_common = { version = "28", optional = true }
 
 [features]
-llvm = ["dep:greent-llvm"]
+# The CLI needs everything; an embedder that only runs precompiled modules
+# (`Program::from_precompiled`) can turn the default off.
+default = ["cli"]
+cli = ["compiler", "cache", "wat", "typescript", "tokio-executor"]
+# Compiling wasm (Cranelift): `Program::new` and `Program::precompile`.
+compiler = ["wasmtime/cranelift", "wasmtime/parallel-compilation"]
+# Wasmtime's on-disk cache of compiled code (`Options::cache`).
+cache = ["compiler", "wasmtime/cache"]
+# WAT text as well as wasm binaries.
+wat = ["dep:wat", "wasmtime/wat"]
+# `greent.strip_types` (TypeScript to JavaScript for QuickJS).
+typescript = ["dep:swc_ts_fast_strip", "dep:swc_common"]
+# The tokio executor (`GREENT_EXECUTOR=tokio`), for comparison with M:N.
+tokio-executor = ["tokio/rt-multi-thread"]
+llvm = ["compiler", "dep:greent-llvm"]
 # Writes /tmp/perf-<pid>.map for `perf` (GREENT_PERF_MAP=true).
 perf-map = ["wasmtime/profiling"]
 
@@ -64,4 +75,5 @@ perf-map = ["wasmtime/profiling"]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(tokio_unstable)"] }
 
 [dev-dependencies]
+tokio = { version = "1", features = ["full"] }
 shuttle = "0.9.11"

@@ -56,6 +56,10 @@ jobs:
       - name: Build greent
         run: cargo build --release --locked
 
+      # An embedding that only runs precompiled modules (no Cranelift).
+      - name: Library without default features
+        run: cargo check --release --locked --lib --no-default-features
+
       # Parker and executor stress tests (tests/), without Wasm.
       - name: Stress tests
         run: cargo test --release --locked
