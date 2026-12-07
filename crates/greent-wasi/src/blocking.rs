@@ -40,9 +40,13 @@ impl Pool {
     fn submit(&'static self, job: Job) {
         let mut st = self.state.lock();
         st.queue.push_back(job);
+        // A notified thread counts as idle until it wakes and takes a job, so
+        // compare the jobs waiting with the idle threads, not just "any idle":
+        // two jobs submitted before one idle thread wakes need a second thread.
         if st.idle > 0 {
             self.work.notify_one();
-        } else if st.threads < MAX_THREADS {
+        }
+        if st.queue.len() > st.idle && st.threads < MAX_THREADS {
             st.threads += 1;
             std::thread::Builder::new()
                 .name("greent-wasi-blocking".into())
@@ -86,5 +90,60 @@ impl<R> Future for Recv<R> {
     type Output = R;
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<R> {
         Pin::new(&mut self.0).poll(cx).map(|r| r.expect("blocking job finished"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    /// A job queued right behind a long one, while one pool thread is idle,
+    /// does not wait for the long one (it used to: the second notify found
+    /// no waiter and no thread was started).
+    #[test]
+    fn a_job_behind_a_long_one_gets_its_own_thread() {
+        for _ in 0..50 {
+            // Leave a thread idle in the pool.
+            futures_block_on(super::run(|| ()));
+            std::thread::sleep(Duration::from_millis(5));
+            let (release, held) = mpsc::channel::<()>();
+            let long = super::run(move || held.recv().ok());
+            let short = super::run(|| ());
+            let done = futures_block_on_for(short, Duration::from_secs(2)).is_some();
+            // Released either way, so a failure does not leave the test stuck.
+            release.send(()).unwrap();
+            futures_block_on(long);
+            assert!(done, "the short job waited for the long one");
+        }
+    }
+
+    fn futures_block_on<F: std::future::Future>(f: F) -> F::Output {
+        futures_block_on_for(f, Duration::MAX).expect("no time limit")
+    }
+
+    /// Polls a future on this thread until it completes or `limit` passes.
+    fn futures_block_on_for<F: std::future::Future>(f: F, limit: Duration) -> Option<F::Output> {
+        use std::sync::Arc;
+        use std::task::{Context, Poll, Wake, Waker};
+        struct Unpark(std::thread::Thread);
+        impl Wake for Unpark {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+        let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
+        let mut cx = Context::from_waker(&waker);
+        let mut f = std::pin::pin!(f);
+        let start = Instant::now();
+        loop {
+            if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                return Some(v);
+            }
+            if start.elapsed() >= limit {
+                return None;
+            }
+            std::thread::park_timeout(Duration::from_millis(100));
+        }
     }
 }
