@@ -339,6 +339,36 @@ Apple M5 Pro, one worker, instructions retired (cycles were noisy; min of 5):
 - Turning LICM off altogether made zstd +26% instructions, hence the limit on loop size only.
 - What remains against LLVM is mostly register allocation (about 2.5 times as many stack reloads), block layout (about 12k more unconditional branches) and missing aarch64 fusions (`subs`, `tbz`).
 
+## Function entry and exit on aarch64, and signed overflow checks (2026-12-07)
+
+Also in `patches/wasmtime-cranelift-codegen.patch`, each off with `=0`:
+
+- `GREENT_CRANELIFT_ONE_SP` (aarch64): the prologue stored the frame record (FP, LR) and then each pair of callee-saved registers with a pre-indexed push (`stp ..., [sp, #-16]!`), and the epilogue popped them the same way. Each push or pop writes `sp`, the next one waits for it, and every call goes through them. The prologue now makes room for all of them with one `sub sp` and stores them at offsets, and the epilogue ends with one `add sp`; the frame layout is unchanged. Not with a tail call that resized the argument area, nor with `PreserveAll`. The CFI is stale for the two instructions between `sub sp` and `add x29` (before, for one).
+- `GREENT_CRANELIFT_SADD_OVERFLOW` (aarch64): the signed overflow check of `s = a + b` written as `((a ^ s) & (b ^ s)) < 0` (how Ayu writes it in wasm, which has no overflow flag) becomes `adds` and `b.vs`; the `adds` also gives `s`.
+
+A recursive `fib` in assembly on an Apple M5 Pro: Cranelift's code took 28 ms, the same code with one `sp` update each way 19 ms, and LLVM's 21 ms.
+
+Ayu's `parallel` (`fib(35)` in 8 tasks), medians of 30 runs:
+
+| | 1 worker | 18 workers |
+| --- | --- | --- |
+| before | 245.9 ms | 34.4 ms |
+| SADD_OVERFLOW | 236.6 ms | 30.5 ms |
+| both | 179.8 ms | 24.7 ms |
+| LLVM | 173.9 ms | 24.0 ms |
+| Go | 154.9 ms | 20.0 ms |
+
+Other guests, medians of 5 runs including compilation (code cache off):
+
+| | before | after |
+| --- | --- | --- |
+| zstd -12 -T1 | 1281 ms | 1159 ms (-9.5%) |
+| zstd -12 -T8 | 409 ms | 392 ms (-4.3%) |
+| qjs typescript ×4 | 4410 ms | 4318 ms (-2.1%) |
+| qjs raytrace ×20 | 626 ms | 594 ms (-5.2%) |
+| qjs richards ×20 | 128 ms | 122 ms (-4.2%) |
+| qjs deltablue ×20 | 153 ms | 154 ms (+0.8%) |
+
 ## Cranelift inlining (2026-12-07)
 
 `GREENT_INLINING=true` (`Options::inlining`) turns on Wasmtime's `compiler_inlining` (calls within the module are inlined). Off by default: on QuickJS and zstd it changes almost nothing and doubles the code. Apple M5 Pro, one worker:
