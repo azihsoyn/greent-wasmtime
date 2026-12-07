@@ -343,7 +343,7 @@ Apple M5 Pro, one worker, instructions retired (cycles were noisy; min of 5):
 
 ## Function entry and exit on aarch64, and signed overflow checks (2026-12-07)
 
-Also in `patches/wasmtime-cranelift-codegen.patch`, each off with `=0`:
+Also in `patches/wasmtime-cranelift-codegen.patch`. `ONE_SP` is on by default and off with `=0`; `SADD_OVERFLOW` is off by default and on with `=1` (see "Why SADD_OVERFLOW is off by default" below).
 
 - `GREENT_CRANELIFT_ONE_SP` (aarch64): the prologue stored the frame record (FP, LR) and then each pair of callee-saved registers with a pre-indexed push (`stp ..., [sp, #-16]!`), and the epilogue popped them the same way. Each push or pop writes `sp`, the next one waits for it, and every call goes through them. The prologue now makes room for all of them with one `sub sp` and stores them at offsets, and the epilogue ends with one `add sp`; the frame layout is unchanged. Not with a tail call that resized the argument area, nor with `PreserveAll`. The CFI is stale for the two instructions between `sub sp` and `add x29` (before, for one).
 - `GREENT_CRANELIFT_SADD_OVERFLOW` (aarch64): the signed overflow check of `s = a + b` written as `((a ^ s) & (b ^ s)) < 0` (how Ayu writes it in wasm, which has no overflow flag) becomes `adds` and `b.vs`; the `adds` also gives `s`.
@@ -370,6 +370,17 @@ Other guests, medians of 5 runs including compilation (code cache off):
 | qjs raytrace ×20 | 626 ms | 594 ms (-5.2%) |
 | qjs richards ×20 | 128 ms | 122 ms (-4.2%) |
 | qjs deltablue ×20 | 153 ms | 154 ms (+0.8%) |
+
+### Why SADD_OVERFLOW is off by default
+
+Ayu's `arrays` (`push`, `map`, a filter on `x % 2 == 0`, a sum in reverse order) became about 2x slower. Measured part by part, the best of 9 runs (Apple M5 Pro, 1 worker):
+
+| | Off | On |
+| --- | --- | --- |
+| `map` (closure `x * 3 + r`) | 4.0 ms (IPC 6.1) | 8.0 to 13.8 ms (IPC 2.4) |
+| Sum in reverse order | 1.81 ms | 1.54 ms |
+
+Only the closure changed in `map`: `mul; madd; eor; eor; and; cmp; b.lt` became `mul; adds; b.vs`, four instructions fewer. Cycles still roughly doubled, and the same machine code takes anywhere from 6 to 14 ms from run to run. Which part of the CPU causes it is not known yet. Function alignment (64-byte) does not change it, and neither checking with `cmn` nor leaving LR unreloaded in leaf-function epilogues fixes it. The same shape written in WAT (shared memory included) does not reproduce it.
 
 ## Cranelift inlining (2026-12-07)
 
