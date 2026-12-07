@@ -10,12 +10,12 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use greent_wasi::WasiCtxBuilder;
-use wasmtime::{Caller, Config, Engine, Linker, Module, SharedMemory, Val};
+use wasmtime::{Caller, Config, Engine, Linker, Module, Val};
 
 use crate::executor::Executor;
 use crate::runtime::{self, Embedding, Ending, ThreadHooks, ThreadState, Tuning};
 
-pub use crate::runtime::{Host, OnTrap, RunHandle, Stopped};
+pub use crate::runtime::{Aside, Globals, Host, OnTrap, RunHandle, Stopped, Trapped};
 
 /// The default preemption tick.
 pub const DEFAULT_TICK: Duration = Duration::from_millis(1);
@@ -72,6 +72,10 @@ pub struct Options {
     /// Write a perf map (`GREENT_PERF_MAP`); needs the `perf-map` feature.
     pub perf_map: bool,
     pub tuning: Tuning,
+    /// Called last on the Engine's `Config`, for settings greent does not
+    /// expose (`wasm_backtrace_max_frames`, ...). It may override greent's;
+    /// keep what greent relies on (shared memory, threads, exceptions).
+    pub configure: Option<ConfigHook>,
 }
 
 impl Default for Tuning {
@@ -115,6 +119,7 @@ impl Default for Options {
             pinned_reg: false,
             perf_map: false,
             tuning: Tuning::default(),
+            configure: None,
         }
     }
 }
@@ -174,6 +179,7 @@ impl Options {
             pinned_reg: env_flag("GREENT_PINNED_REG", d.pinned_reg)?,
             perf_map: cfg!(feature = "perf-map") && env_flag("GREENT_PERF_MAP", d.perf_map)?,
             tuning,
+            configure: None,
         })
     }
 }
@@ -282,7 +288,20 @@ fn engine(options: &Options, tuning: &mut Tuning) -> wasmtime::Result<Engine> {
         #[cfg(not(feature = "perf-map"))]
         wasmtime::bail!("a perf map needs greent built with --features perf-map");
     }
+    if let Some(hook) = &options.configure {
+        (hook.0)(&mut config);
+    }
     Engine::new(&config)
+}
+
+/// [`Options::configure`]: a function of the Engine's `Config`.
+#[derive(Clone)]
+pub struct ConfigHook(pub Arc<dyn Fn(&mut Config) + Send + Sync>);
+
+impl std::fmt::Debug for ConfigHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ConfigHook(..)")
+    }
 }
 
 /// A compiled module with its Engine, ready to [`run`] (several times, also
@@ -480,13 +499,16 @@ pub trait Embedder: Send + Sync + 'static {
     fn started(&self, _run: &RunHandle) {}
 
     /// Inside `parent`'s `wasi.thread-spawn` call: the new thread's state.
-    /// `None` makes the spawn fail (it returns -1 to the guest).
-    fn spawn(&self, parent: &mut Self::Thread, tid: i32) -> Option<Self::Thread>;
+    /// `start_arg` is the guest's argument to `thread-spawn` (what
+    /// `wasi_thread_start` gets). `None` makes the spawn fail (it returns -1
+    /// to the guest).
+    fn spawn(&self, parent: &mut Self::Thread, tid: i32, start_arg: i32) -> Option<Self::Thread>;
 
-    /// A spawned thread trapped (not on `proc_exit` or a stop). `Exit` ends
-    /// the run with the error, stopping the other threads; `Continue` ends
-    /// only this thread.
-    fn thread_trapped(&self, _thread: &mut Self::Thread, _memory: &SharedMemory, _error: &wasmtime::Error) -> OnTrap {
+    /// A spawned thread trapped (not on `proc_exit` or a stop); `trap` has
+    /// the error, the thread's `start_arg` and its instance's exported
+    /// globals. `Exit` ends the run with the error, stopping the other
+    /// threads; `Continue` ends only this thread.
+    fn thread_trapped(&self, _thread: &mut Self::Thread, _trap: &Trapped<'_>) -> OnTrap {
         OnTrap::Exit
     }
 
@@ -510,13 +532,13 @@ impl<E: Embedder> ThreadHooks for Adapter<E> {
         self.0.started(&run);
     }
 
-    fn spawn(&self, parent: &mut (dyn std::any::Any + Send), tid: i32) -> Option<ThreadState> {
-        let child = self.0.spawn(state::<E::Thread>(parent), tid)?;
+    fn spawn(&self, parent: &mut (dyn std::any::Any + Send), tid: i32, start_arg: i32) -> Option<ThreadState> {
+        let child = self.0.spawn(state::<E::Thread>(parent), tid, start_arg)?;
         Some(Box::new(child))
     }
 
-    fn trapped(&self, thread: &mut (dyn std::any::Any + Send), memory: &SharedMemory, error: &wasmtime::Error) -> OnTrap {
-        self.0.thread_trapped(state::<E::Thread>(thread), memory, error)
+    fn trapped(&self, thread: &mut (dyn std::any::Any + Send), trap: &Trapped<'_>) -> OnTrap {
+        self.0.thread_trapped(state::<E::Thread>(thread), trap)
     }
 
     fn done(&self, thread: ThreadState) {
@@ -546,6 +568,9 @@ pub struct Outcome<T> {
     /// The main thread's state, back from the run.
     pub main: T,
     pub end: End,
+    /// With [`End::Trap`]: the exported globals of the instance that trapped
+    /// (the main thread's, or the spawned thread's that ended the run).
+    pub trap_globals: Globals,
     /// The run, for stopping threads still running after the entry returned.
     pub run: RunHandle,
 }
@@ -603,7 +628,7 @@ pub fn run<E: Embedder>(
         Ending::Stopped => End::Stopped,
         Ending::Trap => End::Trap(end.trap.unwrap_or_else(|| wasmtime::Error::msg("a guest thread trapped"))),
     };
-    Ok(Outcome { results: end.results, main, end: end_reason, run: end.run })
+    Ok(Outcome { results: end.results, main, end: end_reason, trap_globals: end.trap_globals, run: end.run })
 }
 
 /// Suspends only the calling green thread until `fut` completes; its worker

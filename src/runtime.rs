@@ -97,6 +97,8 @@ struct ThreadInstance {
     /// An instance of its own: its per-thread globals and their values in a
     /// new instance, put back before the instance runs another thread.
     initial_globals: Vec<(wasmtime::Global, Val)>,
+    /// An instance of its own (not with a shared instance).
+    instance: Option<wasmtime::Instance>,
     /// With `shared_instance`, keeps the main store, whose instance `start`
     /// belongs to, alive. Declared after `store`, so it is dropped after it.
     _main: Option<Arc<MainStore>>,
@@ -242,12 +244,40 @@ pub(crate) enum Ending {
 /// A thread's embedder state, type-erased so `Host` and the linker stay non-generic.
 pub type ThreadState = Box<dyn Any + Send>;
 
+/// The exported globals of an instance with their values (greent's own
+/// exports left out), read when a thread traps: Ayu keeps the site of a
+/// failed check in globals.
+pub type Globals = Vec<(String, Val)>;
+
+/// What `Embedder::thread_trapped` learns about a trap.
+pub struct Trapped<'a> {
+    pub memory: &'a SharedMemory,
+    pub error: &'a wasmtime::Error,
+    /// The argument the thread was spawned with (`wasi.thread-spawn`).
+    pub start_arg: i32,
+    /// The trapped instance's exported globals; empty for a thread that runs
+    /// the main thread's shared instance, or that trapped before it started.
+    pub globals: &'a Globals,
+}
+
+fn exported_globals(store: &mut Store<Host>, instance: wasmtime::Instance) -> Globals {
+    let globals: Vec<(String, wasmtime::Global)> = instance
+        .exports(&mut *store)
+        .filter(|e| !e.name().starts_with("__greent"))
+        .filter_map(|e| {
+            let name = e.name().to_string();
+            e.into_global().map(|g| (name, g))
+        })
+        .collect();
+    globals.into_iter().map(|(n, g)| (n, g.get(&mut *store))).collect()
+}
+
 /// The embedder's hooks with its thread type erased (`embed::Embedder`).
 pub(crate) trait ThreadHooks: Send + Sync {
     fn link(&self, linker: &mut Linker<Host>) -> wasmtime::Result<()>;
     fn started(&self, run: RunHandle);
-    fn spawn(&self, parent: &mut (dyn Any + Send), tid: i32) -> Option<ThreadState>;
-    fn trapped(&self, thread: &mut (dyn Any + Send), memory: &SharedMemory, error: &wasmtime::Error) -> OnTrap;
+    fn spawn(&self, parent: &mut (dyn Any + Send), tid: i32, start_arg: i32) -> Option<ThreadState>;
+    fn trapped(&self, thread: &mut (dyn Any + Send), trap: &Trapped<'_>) -> OnTrap;
     fn done(&self, thread: ThreadState);
 }
 
@@ -261,7 +291,7 @@ enum Role {
     Frozen,
 }
 
-type AsideDone = (wasmtime::Result<Vec<Val>>, ThreadState);
+type AsideDone = (wasmtime::Result<Vec<Val>>, ThreadState, Globals);
 
 pub struct Shared {
     engine: Engine,
@@ -289,6 +319,8 @@ pub struct Shared {
     main_done: AtomicBool,
     /// The error of an `Ending::Trap`.
     trap: Mutex<Option<wasmtime::Error>>,
+    /// The exported globals of the instance whose trap ended the run.
+    trap_globals: Mutex<Globals>,
     /// Wakers of frozen threads, never woken (see `Frozen`).
     frozen: Mutex<Vec<std::task::Waker>>,
     wasi: WasiCtx,
@@ -337,6 +369,15 @@ impl Host {
         }
     }
 
+    /// [`thread`](Self::thread) through `&self`.
+    pub fn thread_ref<T: 'static>(&self) -> &T {
+        match self.thread.as_ref().map(|t| t.downcast_ref::<T>()) {
+            Some(Some(t)) => t,
+            Some(None) => panic!("Host::thread_ref::<{}>: the thread state has another type", std::any::type_name::<T>()),
+            None => panic!("Host::thread_ref: this run has no embedder thread state"),
+        }
+    }
+
     /// The guest's shared memory.
     pub fn memory(&self) -> &SharedMemory {
         &self.shared.memory.0
@@ -367,6 +408,25 @@ impl RunHandle {
         self.shared.stopped.load(Ordering::Acquire)
     }
 
+    /// Wakes up to `count` green threads waiting (`memory.atomic.wait`) at
+    /// byte address `addr` of the shared memory, as the guest's
+    /// `memory.atomic.notify` would; returns how many woke. greent parks
+    /// waiters itself, so `SharedMemory::atomic_notify` does not reach them.
+    pub fn notify(&self, addr: u64, count: u32) -> u32 {
+        self.shared.parker.notify(addr, count)
+    }
+
+    /// The run's shared memory.
+    pub fn memory(&self) -> SharedMemory {
+        self.shared.memory.0.clone()
+    }
+
+    /// Waits up to `timeout` for every spawned (and aside) thread to end, for
+    /// instance after [`stop`](Self::stop); returns how many still run.
+    pub fn wait_for_threads(&self, timeout: Duration) -> u64 {
+        self.shared.stats.wait_for_threads(timeout)
+    }
+
     /// Calls `entry` on a new instance of the module against the run's shared
     /// memory, in a green thread of its own with the state `thread`. Resolves
     /// to the call's results (or its error) and the state. Inside a host call,
@@ -376,17 +436,14 @@ impl RunHandle {
         thread: T,
         entry: &str,
         args: &[Val],
-    ) -> impl Future<Output = (wasmtime::Result<Vec<Val>>, T)> + Send + 'static {
+    ) -> impl Future<Output = Aside<T>> + Send + 'static {
         let rx = spawn_aside(self.shared, Box::new(thread), entry.to_string(), args.to_vec());
-        async move {
-            let (result, thread) = rx.await.expect("an aside call reports its end");
-            (result, *thread.downcast::<T>().expect("the aside call's state comes back"))
-        }
+        async move { Aside::from(rx.await.expect("an aside call reports its end")) }
     }
 
     /// [`call_aside_async`](Self::call_aside_async), blocking the calling OS
     /// thread. Not from inside a host call: that would block a worker.
-    pub fn call_aside<T: Send + 'static>(&self, thread: T, entry: &str, args: &[Val]) -> (wasmtime::Result<Vec<Val>>, T) {
+    pub fn call_aside<T: Send + 'static>(&self, thread: T, entry: &str, args: &[Val]) -> Aside<T> {
         let rx = spawn_aside(self.shared, Box::new(thread), entry.to_string(), args.to_vec());
         // Parks the OS thread without tokio's check against blocking inside a
         // runtime: the caller may be a thread of the embedder's own runtime.
@@ -395,8 +452,23 @@ impl RunHandle {
             #[cfg(feature = "tokio-executor")]
             Backend::Tokio(_) => rx.blocking_recv(),
         };
-        let (result, thread) = done.expect("an aside call reports its end");
-        (result, *thread.downcast::<T>().expect("the aside call's state comes back"))
+        Aside::from(done.expect("an aside call reports its end"))
+    }
+}
+
+/// How a `RunHandle::call_aside` call ended.
+pub struct Aside<T> {
+    /// The export's results, or its error.
+    pub result: wasmtime::Result<Vec<Val>>,
+    /// The state the call was given, back.
+    pub thread: T,
+    /// The instance's exported globals if the call failed (else empty).
+    pub trap_globals: Globals,
+}
+
+impl<T: 'static> From<AsideDone> for Aside<T> {
+    fn from((result, thread, trap_globals): AsideDone) -> Aside<T> {
+        Aside { result, thread: *thread.downcast::<T>().expect("the aside call's state comes back"), trap_globals }
     }
 }
 
@@ -500,7 +572,7 @@ impl Shared {
     }
 
     /// A spawned thread's error; the embedder decides whether it ends the run.
-    fn spawned_failed(&'static self, e: wasmtime::Error, thread: Option<&mut (dyn Any + Send)>) {
+    fn spawned_failed(&'static self, e: wasmtime::Error, thread: Option<&mut (dyn Any + Send)>, start_arg: i32, globals: Globals) {
         let Some(hooks) = &self.hooks else { return self.thread_failed(e) };
         if e.is::<ProcExit>() {
             return self.thread_failed(e);
@@ -509,11 +581,22 @@ impl Shared {
             return;
         }
         let on_trap = match thread {
-            Some(t) => hooks.trapped(t, &self.memory.0, &e),
+            Some(t) => hooks.trapped(t, &Trapped { memory: &self.memory.0, error: &e, start_arg, globals: &globals }),
             None => OnTrap::Exit,
         };
         if on_trap == OnTrap::Exit {
+            self.set_trap_globals(globals);
             self.end_with(Ending::Trap, Some(e));
+        }
+    }
+
+    /// Records the globals of the trap that ends the run, unless one already did.
+    fn set_trap_globals(&self, globals: Globals) {
+        if self.ending.get().is_none() {
+            let mut slot = self.trap_globals.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_empty() {
+                *slot = globals;
+            }
         }
     }
 
@@ -578,7 +661,7 @@ fn freeze(host: &mut Host) {
         Role::Spawned => shared.thread_ended(thread),
         Role::Aside(tx) => {
             if let (Some(tx), Some(thread)) = (tx, thread) {
-                let _ = tx.send((Err(stopped_error()), thread));
+                let _ = tx.send((Err(stopped_error()), thread, Vec::new()));
             }
             shared.thread_ended(None);
         }
@@ -632,7 +715,7 @@ fn spawn_thread(caller: &mut Caller<'_, Host>, start_arg: i32) -> wasmtime::Resu
     let mut state = None;
     if let Some(hooks) = &shared.hooks {
         let parent = caller.data_mut().thread.as_deref_mut().expect("a thread of an embedded run has its state");
-        match hooks.spawn(parent, tid) {
+        match hooks.spawn(parent, tid, start_arg) {
             Some(s) => state = Some(s),
             None => return Ok(SPAWN_FAILED),
         }
@@ -649,7 +732,7 @@ fn spawn_thread(caller: &mut Caller<'_, Host>, start_arg: i32) -> wasmtime::Resu
                 // A shared instance's per-thread state starts over; a reused
                 // instance of its own needs nothing (see `reusable_instances`).
                 if let Err(e) = reset_thread_state(shared, &mut t) {
-                    shared.spawned_failed(e, state.as_deref_mut());
+                    shared.spawned_failed(e, state.as_deref_mut(), start_arg, Vec::new());
                     return shared.thread_ended(state);
                 }
                 t
@@ -659,7 +742,7 @@ fn spawn_thread(caller: &mut Caller<'_, Host>, start_arg: i32) -> wasmtime::Resu
             None => match Box::pin(new_thread_instance(shared)).await {
                 Ok(t) => t,
                 Err(e) => {
-                    shared.spawned_failed(e, state.as_deref_mut());
+                    shared.spawned_failed(e, state.as_deref_mut(), start_arg, Vec::new());
                     return shared.thread_ended(state);
                 }
             },
@@ -685,7 +768,11 @@ fn spawn_thread(caller: &mut Caller<'_, Host>, start_arg: i32) -> wasmtime::Resu
         let mut state = host.thread.take();
         let finished = result.is_ok();
         if let Err(e) = result {
-            shared.spawned_failed(e, state.as_deref_mut());
+            let globals = match (shared.hooks.is_some(), thread.instance) {
+                (true, Some(instance)) => exported_globals(&mut thread.store, instance),
+                _ => Vec::new(),
+            };
+            shared.spawned_failed(e, state.as_deref_mut(), start_arg, globals);
         }
         shared.thread_ended(state);
         if finished && shared.tuning.reuse_instances {
@@ -704,17 +791,22 @@ fn spawn_aside(
 ) -> tokio::sync::oneshot::Receiver<AsideDone> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     if shared.stopped.load(Ordering::Acquire) {
-        let _ = tx.send((Err(stopped_error()), thread));
+        let _ = tx.send((Err(stopped_error()), thread, Vec::new()));
         return rx;
     }
     let tid = shared.next_tid.fetch_add(1, Ordering::Relaxed);
     shared.stats.threads_spawned.fetch_add(1, Ordering::Relaxed);
     shared.backend.spawn(async move {
         let mut store = new_store(shared, tid, Some(thread), Role::Aside(Some(tx)));
+        let mut globals = Vec::new();
         let result = Box::pin(async {
             let pre = shared.pre.get().expect("InstancePre is set before any guest runs");
             let instance = pre.instantiate_async(&mut store).await?;
-            call_entry(&mut store, instance, &entry, &args).await
+            let r = call_entry(&mut store, instance, &entry, &args).await;
+            if r.is_err() {
+                globals = exported_globals(&mut store, instance);
+            }
+            r
         })
         .await;
         let host = store.data_mut();
@@ -722,7 +814,7 @@ fn spawn_aside(
         shared.stats.merge(&local);
         let thread = host.thread.take().expect("the aside thread's state");
         if let Role::Aside(Some(tx)) = std::mem::replace(&mut host.role, Role::Frozen) {
-            let _ = tx.send((result, thread));
+            let _ = tx.send((result, thread, globals));
         }
         shared.thread_ended(None);
     });
@@ -779,7 +871,7 @@ async fn new_thread_instance(shared: &'static Shared) -> wasmtime::Result<Thread
         let stack_pointer = module
             .thread_global_slot(STACK_POINTER_EXPORT)
             .map(|slot| GlobalPtr(store.thread_global_ptr(slot).as_ptr().cast_const().cast()));
-        return Ok(ThreadInstance { store, start, stack_pointer, initial_globals: Vec::new(), _main: Some(main) });
+        return Ok(ThreadInstance { store, start, stack_pointer, initial_globals: Vec::new(), instance: None, _main: Some(main) });
     }
     let instance = pre.instantiate_async(&mut store).await?;
     let start = instance.get_typed_func::<(i32, i32), ()>(&mut store, "wasi_thread_start")?;
@@ -793,7 +885,7 @@ async fn new_thread_instance(shared: &'static Shared) -> wasmtime::Result<Thread
         .filter_map(|e| e.into_global())
         .collect();
     let initial_globals = globals.into_iter().map(|g| { let v = g.get(&mut store); (g, v) }).collect();
-    Ok(ThreadInstance { store, start, stack_pointer, initial_globals, _main: None })
+    Ok(ThreadInstance { store, start, stack_pointer, initial_globals, instance: Some(instance), _main: None })
 }
 
 /// The new thread's guest stack, trying the `struct pthread` offset that
@@ -1036,6 +1128,7 @@ pub(crate) struct Embedding {
 pub(crate) struct EmbeddedEnd {
     pub ending: Ending,
     pub trap: Option<wasmtime::Error>,
+    pub trap_globals: Globals,
     pub results: Vec<Val>,
     pub main: Option<ThreadState>,
     pub run: RunHandle,
@@ -1081,7 +1174,8 @@ pub(crate) async fn run_embedded(
     shared.idle_instances.clear();
     let ending = *shared.ending.get().expect("ending is set before notify");
     let trap = shared.trap.lock().unwrap_or_else(|e| e.into_inner()).take();
-    Ok(EmbeddedEnd { ending, trap, results, main, run: RunHandle { shared } })
+    let trap_globals = std::mem::take(&mut *shared.trap_globals.lock().unwrap_or_else(|e| e.into_inner()));
+    Ok(EmbeddedEnd { ending, trap, trap_globals, results, main, run: RunHandle { shared } })
 }
 
 type MainRx = tokio::sync::oneshot::Receiver<(Vec<Val>, Option<ThreadState>)>;
@@ -1158,6 +1252,7 @@ fn launch(
         tick,
         main_done: AtomicBool::new(false),
         trap: Mutex::new(None),
+        trap_globals: Mutex::new(Vec::new()),
         frozen: Mutex::new(Vec::new()),
         wasi: wasi.build(guest_memory)?,
         tuning,
@@ -1235,6 +1330,9 @@ fn launch(
                 }
             };
             crate::executor::set_green(None);
+            if r.is_err() && main_shared.hooks.is_some() {
+                main_shared.set_trap_globals(exported_globals(&mut store, instance));
+            }
             r
         }
         .await;
