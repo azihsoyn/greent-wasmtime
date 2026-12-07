@@ -151,22 +151,32 @@ impl Future for Sleep {
             // Due well after the timer thread's next pass: leave it in
             // `incoming`, which that pass moves to the heap.
             let deferred = self.deadline.saturating_duration_since(now) > 2 * MAX_SLACK;
-            let check = if deferred {
-                let mut incoming = t.incoming.lock().unwrap();
-                incoming.push(entry);
-                // The thread must come round within MAX_SLACK of the first entry.
-                (incoming.len() == 1).then_some(now + MAX_SLACK)
+            let (heap, check) = if deferred {
+                let first = {
+                    let mut incoming = t.incoming.lock().unwrap();
+                    incoming.push(entry);
+                    incoming.len() == 1
+                };
+                // Only the first entry needs the thread to come round (within
+                // MAX_SLACK); the later ones ride on that pass.
+                if !first {
+                    return Poll::Pending;
+                }
+                (t.heap.lock().unwrap(), now + MAX_SLACK)
             } else {
-                t.heap.lock().unwrap().push(Reverse(entry));
-                Some(latest)
+                let mut heap = t.heap.lock().unwrap();
+                heap.push(Reverse(entry));
+                (heap, latest)
             };
-            // The timer thread needs a wake (a syscall) only if it would
-            // otherwise sleep past `check`.
-            if let Some(check) = check
-                && ((check - t.epoch).as_nanos() as u64) < t.wakes_at.load(Ordering::Relaxed)
-            {
+            // Decided under the heap lock, which the timer thread holds from
+            // its look at `incoming` until it sleeps (and sets `wakes_at` under):
+            // either it has not looked yet and will see this entry, or it
+            // sleeps until `wakes_at` and this notify reaches it. It needs a
+            // wake (a syscall) only if it would otherwise sleep past `check`.
+            if ((check - t.epoch).as_nanos() as u64) < t.wakes_at.load(Ordering::Relaxed) {
                 t.changed.notify_one();
             }
+            drop(heap);
         }
         Poll::Pending
     }

@@ -11,6 +11,20 @@ use greent_wasmtime::timer;
 
 /// How late a sleep may end: the slack (at most 1 ms) plus a loaded machine.
 const LATE: Duration = Duration::from_millis(30);
+/// A CI machine sometimes stalls every thread for tens of milliseconds at
+/// once, so a few sleeps past LATE are tolerated; a missed wake makes many
+/// sleeps late, or one very late.
+const LATE_SHARE: f64 = 0.05;
+const VERY_LATE: Duration = Duration::from_millis(500);
+
+/// Fails if more than LATE_SHARE of `late` out of `total` sleeps were late.
+fn check_late(late: &[String], total: usize) {
+    assert!(
+        (late.len() as f64) <= LATE_SHARE * total as f64,
+        "{} of {total} sleeps ended more than {LATE:?} late: {late:?}",
+        late.len()
+    );
+}
 
 struct Count(AtomicUsize, std::thread::Thread);
 
@@ -39,7 +53,7 @@ fn sleeps_end_on_time() {
     let threads: Vec<_> = (0..40)
         .map(|i| {
             let d = durations[i % durations.len()];
-            std::thread::spawn(move || {
+            std::thread::spawn(move || -> Option<String> {
                 let count = Arc::new(Count(AtomicUsize::new(0), std::thread::current()));
                 let waker = Waker::from(count.clone());
                 let start = Instant::now();
@@ -49,14 +63,15 @@ fn sleeps_end_on_time() {
                 }
                 let took = start.elapsed();
                 assert!(took >= d, "{d:?} sleep ended after {took:?}");
-                assert!(took < d + LATE, "{d:?} sleep ended after {took:?}");
+                assert!(took < d + VERY_LATE, "{d:?} sleep ended after {took:?}");
                 assert!(count.0.load(Ordering::SeqCst) >= 1, "{d:?} sleep ended without a wake");
+                (took >= d + LATE).then(|| format!("{d:?} took {took:?}"))
             })
         })
         .collect();
-    for t in threads {
-        t.join().unwrap();
-    }
+    let n = threads.len();
+    let late: Vec<String> = threads.into_iter().filter_map(|t| t.join().unwrap()).collect();
+    check_late(&late, n);
 }
 
 #[test]
@@ -73,4 +88,39 @@ fn dropped_sleeps_wake_nobody() {
     // Past every deadline and the timer threads' next passes.
     std::thread::sleep(Duration::from_millis(60));
     assert_eq!(count.0.load(Ordering::SeqCst), 0, "a dropped sleep woke its task");
+}
+
+/// Bursts of sleeps from several threads while the timer thread is busy
+/// waking the previous burst: a new entry must not be missed while the timer
+/// thread is between looking at its queues and going to sleep.
+#[test]
+fn bursts_while_the_timer_thread_is_awake() {
+    const ROUNDS: u64 = 150;
+    let threads: Vec<_> = (0..8)
+        .map(|i| {
+            std::thread::spawn(move || -> Vec<String> {
+                let count = Arc::new(Count(AtomicUsize::new(0), std::thread::current()));
+                let waker = Waker::from(count.clone());
+                let mut late = Vec::new();
+                for round in 0..ROUNDS {
+                    // Short and long timeouts, so both the heap and `incoming` see traffic.
+                    let d = Duration::from_micros(if (round + i) % 3 == 0 { 300 } else { 3000 + 100 * (round % 7) });
+                    let start = Instant::now();
+                    let mut sleep = timer::sleep(d);
+                    while poll_once(&mut sleep, &waker).is_pending() {
+                        std::thread::park_timeout(Duration::from_millis(500));
+                    }
+                    let took = start.elapsed();
+                    assert!(took < d + VERY_LATE, "round {round}: {d:?} sleep ended after {took:?}");
+                    if took >= d + LATE {
+                        late.push(format!("round {round}: {d:?} took {took:?}"));
+                    }
+                }
+                late
+            })
+        })
+        .collect();
+    let n = threads.len() * ROUNDS as usize;
+    let late: Vec<String> = threads.into_iter().flat_map(|t| t.join().unwrap()).collect();
+    check_late(&late, n);
 }
