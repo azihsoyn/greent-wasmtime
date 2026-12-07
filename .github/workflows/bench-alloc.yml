@@ -47,10 +47,10 @@ jobs:
       - name: Build greent three ways
         run: |
           mkdir -p "$RUNNER_TEMP/bin"
-          cargo build --release --locked
+          cargo build --release --locked --no-default-features --features cli
           cp target/release/greent "$RUNNER_TEMP/bin/greent-system"
           for a in mimalloc jemalloc; do
-            cargo build --release --locked --features "$a"
+            cargo build --release --locked --no-default-features --features "cli,$a"
             cp target/release/greent "$RUNNER_TEMP/bin/greent-$a"
           done
 
