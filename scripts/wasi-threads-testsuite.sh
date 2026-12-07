@@ -33,7 +33,8 @@ for wasm in *.wasm; do
   fi
   runs=$((runs + 1))
   set +e
-  out=$(timeout 60 "$BIN" "$wasm" 2>&1 <"$fifo")
+  # perl's alarm: macOS has no timeout(1).
+  out=$(perl -e 'alarm 60; exec @ARGV' "$BIN" "$wasm" 2>&1 <"$fifo")
   got=$?
   set -e
   if [ "$got" != "$want" ]; then
