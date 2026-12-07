@@ -235,6 +235,12 @@ fn engine(options: &Options, tuning: &mut Tuning, target: Option<&str>) -> wasmt
     // machine's `from_precompiled` checks what only it can (preemption).
     if let Some(target) = target {
         config.target(target)?;
+        // Only the host's features are detected; every Apple Silicon CPU has
+        // LSE, so its atomics need not fall back to exclusive loops.
+        if target.starts_with("aarch64-apple-") || target.starts_with("arm64-apple-") {
+            // SAFETY: a valid aarch64 flag, and every CPU of this target has it.
+            unsafe { config.cranelift_flag_enable("has_lse") };
+        }
         if options.llvm {
             wasmtime::bail!("greent compiles with LLVM for the host only; precompile for {target} without it");
         }
@@ -359,7 +365,8 @@ impl Program {
     /// target triple such as `x86_64-unknown-linux-gnu` or
     /// `aarch64-apple-darwin` (Cranelift; not with `Options::llvm`). Load the
     /// result there with the same `options`. Another architecture than the
-    /// host's needs the `cross` feature.
+    /// host's needs the `cross` feature. Only Apple Silicon targets assume a
+    /// CPU feature (LSE atomics); others get the architecture's baseline.
     #[cfg(feature = "compiler")]
     pub fn precompile_for(options: &Options, wasm: &[u8], target: &str) -> wasmtime::Result<Vec<u8>> {
         Self::precompile_inner(options, wasm, Some(target))
