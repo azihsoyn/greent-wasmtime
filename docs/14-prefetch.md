@@ -38,11 +38,13 @@ Neoverse N2 で、zstd `-T1`（1 回ずつ）:
 
 ゲストがインポートできる先読みのヒント `greent.prefetch`（`(i32) -> ()`）を足した。
 
+このインポートは greent 独自の拡張で、WebAssembly にも WASI にも無い。WebAssembly には先読みの命令が無い。[WebAssembly/design#1364](https://github.com/WebAssembly/design/issues/1364) で 2020 年に求められたが、今も open のままで提案になっていない。`greent.prefetch` をインポートするゲストは、ほかのランタイムでは、埋め込む側がこのインポートを定義したときだけインスタンス化できる。
+
 - ゲスト: `guests/include/greent-prefetch.h` を `-include` で読ませると、`__builtin_prefetch` がこのインポートの呼び出しになる。ゲストのソースは変えなくてよい。zstd は `guests/zstd/build.sh` が `out/zstd-prefetch.wasm` も作る。
 - LLVM（`crates/greent-llvm`）: 直接の呼び出しを、線形メモリの基底 + アドレスへの `llvm.prefetch`（読み込み、最も高い局所性）1 個にする。arm64 では `prfm pldl1keep, [x19, w2, uxtw]` の 1 命令になる。
 - Cranelift: 直接の呼び出しを、LLVM と同じ先読みの `prefetch` 命令にする（下の「Cranelift での先読み」。2026-12-08 までは何も出していなかった）。インポートが `greent.prefetch` かどうかは `Module::is_greent_prefetch`（`patches/wasmtime-greent-prefetch.patch`）で見る。
 - ホスト: 何もしない関数を定義する。`call_indirect` や `ref.func` から呼ばれたときだけ使われる。
-- ほかのランタイムでは、何もしない関数をこのインポートに渡せば動く。
+- ほかのランタイム: 埋め込む側が、何もしない関数としてこのインポートを定義する必要がある。`wasmtime run` などの CLI は、そのままではモジュールを受け付けない。
 
 ### なぜ安全か
 
@@ -103,6 +105,8 @@ zstd のレベル 12 で Wasmtime の Rust ソース（約 120 MB）を圧縮。
 | LLVM で先読みあり | 1.18 倍 | 1.19 倍 |
 
 先読みありの Cranelift の `-T8` は、先読みなしの LLVM より速い。
+
+Cranelift の命令そのものは greent に依存しない。[bytecodealliance/wasmtime#13075](https://github.com/bytecodealliance/wasmtime/issues/13075) で Cranelift への先読みの命令が求められていて、メンテナが PR を歓迎すると答えている。greent に固有なのは、`greent.prefetch` をこの命令に変える部分だけ。
 
 ## 残り
 

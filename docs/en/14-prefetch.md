@@ -38,11 +38,13 @@ zstd `-T1` on a Neoverse N2 (one run each):
 
 Guests can now import a prefetch hint, `greent.prefetch` (`(i32) -> ()`).
 
+This import is greent's own extension, not part of WebAssembly or WASI. WebAssembly has no prefetch instruction: [WebAssembly/design#1364](https://github.com/WebAssembly/design/issues/1364) asked for one in 2020 and is still open, without a proposal. A guest that imports `greent.prefetch` instantiates on another runtime only if the embedder defines the import.
+
 - Guest: `-include guests/include/greent-prefetch.h` turns `__builtin_prefetch` into a call to this import, without changing the guest's source. `guests/zstd/build.sh` also builds `out/zstd-prefetch.wasm`.
 - LLVM (`crates/greent-llvm`): a direct call becomes one `llvm.prefetch` (read, highest locality) of the linear memory base plus the address. On arm64 that is the single instruction `prfm pldl1keep, [x19, w2, uxtw]`.
 - Cranelift: a direct call becomes a `prefetch` instruction, the same as LLVM's (see "Prefetching with Cranelift" below; until 2026-12-08 it compiled to nothing). `Module::is_greent_prefetch` (`patches/wasmtime-greent-prefetch.patch`) tells whether an import is `greent.prefetch`.
 - Host: a function that does nothing, used only when the import is reached through `call_indirect` or `ref.func`.
-- Other runtimes can satisfy the import with a function that does nothing.
+- Other runtimes: the embedder has to define the import, as a function that does nothing; `wasmtime run` and other CLIs refuse the module otherwise.
 
 ### Why it is safe
 
@@ -103,6 +105,8 @@ zstd at level 12 on Wasmtime's Rust sources (about 120 MB), Apple M5 Pro, median
 | LLVM with prefetching | 1.18× | 1.19× |
 
 With prefetching, Cranelift's `-T8` is faster than LLVM's without it.
+
+The Cranelift instruction does not depend on greent: [bytecodealliance/wasmtime#13075](https://github.com/bytecodealliance/wasmtime/issues/13075) asks for a prefetch instruction in Cranelift, and a maintainer said a PR would be welcome. Only the translation of `greent.prefetch` into it is specific to greent.
 
 ## What is left
 
