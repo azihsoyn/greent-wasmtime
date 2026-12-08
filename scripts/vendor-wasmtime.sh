@@ -86,4 +86,9 @@ apply . wasmtime-shareable-thread-globals.patch
 # RSP adjustment that `mov %rbp, %rsp` makes redundant
 # (GREENT_CRANELIFT_EPILOGUE_ADD=1 keeps it).
 apply . wasmtime-cranelift-returns.patch
+# Cranelift: on aarch64, a frame of at most 4 KiB checks the stack limit without
+# adding its size (GREENT_CRANELIFT_STACK_SLACK=0 turns it off), and `icmp (band a b), 0`
+# becomes `test a, b` on x64 and, for signed conditions, `tst a, b` on aarch64
+# (GREENT_CRANELIFT_TEST_BAND=0 turns it off).
+apply . wasmtime-cranelift-stack-check-test.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"

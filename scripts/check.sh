@@ -248,6 +248,14 @@ if [ $? -ne 0 ]; then
   fails=$((fails + 1))
   echo "FAIL prefetch:"; show "$out"
 fi
+# Comparing `a & b` with 0 (lowered to `test`/`tst`) agrees with the plain
+# comparison for every condition.
+runs=$((runs + 1))
+out=$(run guests/wat/band-compare.wat)
+if [ $? -ne 0 ]; then
+  fails=$((fails + 1))
+  echo "FAIL band-compare:"; show "$out"
+fi
 # Every register survives being stopped by preemption (by a signal anywhere
 # in the code, or at an epoch check): more threads than workers keep yielding.
 runs=$((runs + 1))

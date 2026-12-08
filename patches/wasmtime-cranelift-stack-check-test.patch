@@ -1,0 +1,183 @@
+diff --git a/cranelift/codegen/src/isa/aarch64/abi.rs b/cranelift/codegen/src/isa/aarch64/abi.rs
+index 58054c3..12bcbfb 100644
+--- a/cranelift/codegen/src/isa/aarch64/abi.rs
++++ b/cranelift/codegen/src/isa/aarch64/abi.rs
+@@ -132,6 +132,8 @@ impl IsaFlags for aarch64_settings::Flags {
+ }
+ 
+ impl ABIMachineSpec for AArch64MachineDeps {
++    const STACK_SLACK_CHECK: bool = true;
++
+     type I = Inst;
+ 
+     type F = aarch64_settings::Flags;
+diff --git a/cranelift/codegen/src/isa/aarch64/inst.isle b/cranelift/codegen/src/isa/aarch64/inst.isle
+index 24c306e..ea873c8 100644
+--- a/cranelift/codegen/src/isa/aarch64/inst.isle
++++ b/cranelift/codegen/src/isa/aarch64/inst.isle
+@@ -5432,6 +5432,21 @@
+       (if-let true (sadd_overflow_enabled))
+   (sadd_overflow_cond ty a b s))
+ 
++;; greent patch (on unless `GREENT_CRANELIFT_TEST_BAND=0`): compare `a & b`
++;; with 0 as `tst a, b` (`ands xzr, a, b`). `ands` sets N and Z from `a & b`
++;; and clears C and V. `cmp (a & b), #0` also leaves V clear, so the signed
++;; conditions read the same, but it sets C, so the unsigned ones do not.
++;; Below the `adds` rules (10, 11), which take this pattern when enabled.
++(decl pure test_band_enabled () bool)
++(extern constructor test_band_enabled test_band_enabled)
++(rule 8 (emit_icmp cc (band _ a @ (value_type (ty_32_or_64 ty)) b) (u64_from_iconst 0))
++      (if (signed_cond_code cc))
++      (if-let true (test_band_enabled))
++  (CondResult.Cond
++    (ProducesFlags.ProducesFlagsSideEffect
++      (MInst.AluRRR (ALUOp.AndS) (operand_size ty) (writable_zero_reg) a b))
++    (cond_code cc)))
++
+ ;; greent patch (on unless `GREENT_CRANELIFT_CMN=0`): compare with a small negative
+ ;; constant as `cmn` with its negation (the same flags) instead of
+ ;; materializing it.
+diff --git a/cranelift/codegen/src/isa/aarch64/lower/isle.rs b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
+index a719687..ab8c381 100644
+--- a/cranelift/codegen/src/isa/aarch64/lower/isle.rs
++++ b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
+@@ -284,6 +284,10 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
+         sadd_overflow_enabled()
+     }
+ 
++    fn test_band_enabled(&mut self) -> bool {
++        test_band_enabled()
++    }
++
+     /// greent patch: `-c` as an `Imm12`, for `cmn`.
+     fn imm12_from_negated(&mut self, ty: Type, c: u64) -> Option<Imm12> {
+         if !cmn_enabled() {
+@@ -1043,3 +1047,15 @@ fn sadd_overflow_enabled() -> bool {
+ fn sadd_overflow_enabled() -> bool {
+     false
+ }
++
++/// greent patch: whether `icmp cc (band a b), 0` lowers to `tst a, b` for signed `cc`.
++#[cfg(feature = "std")]
++fn test_band_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_TEST_BAND").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn test_band_enabled() -> bool {
++    true
++}
+diff --git a/cranelift/codegen/src/isa/x64/inst.isle b/cranelift/codegen/src/isa/x64/inst.isle
+index 99e810e..7cd3f5d 100644
+--- a/cranelift/codegen/src/isa/x64/inst.isle
++++ b/cranelift/codegen/src/isa/x64/inst.isle
+@@ -4121,6 +4121,16 @@
+       (let ((b Gpr (put_in_reg b)))
+         (CondResult.CC (x64_test ty b b) (intcc_swap_args cc))))
+ 
++;; greent patch (on unless `GREENT_CRANELIFT_TEST_BAND=0`): compare `a & b`
++;; with 0 as `test a, b`. `test` sets SF and ZF from `a & b` and clears CF and
++;; OF, the same flags as `cmp (a & b), 0`, so every condition holds; the
++;; `and` is no longer needed when nothing else uses its result.
++(decl pure test_band_enabled () bool)
++(extern constructor test_band_enabled test_band_enabled)
++(rule 7 (emit_cmp cc (band _ a @ (value_type (ty_int (fits_in_64 ty))) b) (u64_from_iconst 0))
++      (if-let true (test_band_enabled))
++      (CondResult.CC (x64_test ty a b) cc))
++
+ ;; For I128 values (held in two GPRs), the instruction sequences depend on what
+ ;; kind of condition is tested.
+ (rule 4 (emit_cmp cc a @ (value_type $I128) b)
+diff --git a/cranelift/codegen/src/isa/x64/lower/isle.rs b/cranelift/codegen/src/isa/x64/lower/isle.rs
+index cf6310b..0df4299 100644
+--- a/cranelift/codegen/src/isa/x64/lower/isle.rs
++++ b/cranelift/codegen/src/isa/x64/lower/isle.rs
+@@ -286,6 +286,10 @@ pub(crate) fn lower_branch(
+ }
+ 
+ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
++    fn test_band_enabled(&mut self) -> bool {
++        test_band_enabled()
++    }
++
+     isle_lower_prelude_methods!();
+     isle_assembler_methods!();
+ 
+@@ -2113,3 +2117,15 @@ const I8X16_USHR_MASKS: [u8; 128] = [
+     0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
+     0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+ ];
++
++/// greent patch: whether `icmp cc (band a b), 0` lowers to `test a, b`.
++#[cfg(feature = "std")]
++fn test_band_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_TEST_BAND").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn test_band_enabled() -> bool {
++    true
++}
+diff --git a/cranelift/codegen/src/machinst/abi.rs b/cranelift/codegen/src/machinst/abi.rs
+index 743b9b9..e677369 100644
+--- a/cranelift/codegen/src/machinst/abi.rs
++++ b/cranelift/codegen/src/machinst/abi.rs
+@@ -373,6 +373,11 @@ pub trait ABIMachineSpec {
+     /// with 32-bit arithmetic.
+     const STACK_ARG_RET_SIZE_LIMIT: u32;
+ 
++    /// greent patch: whether a frame of at most `STACK_SLACK` bytes checks the
++    /// stack limit without adding its size. Only aarch64 measured faster; on
++    /// x64 the check without the add made a recursive fib 13% slower.
++    const STACK_SLACK_CHECK: bool = false;
++
+     /// Returns the number of bits in a word, that is 32/64 for 32/64-bit architecture.
+     fn word_bits() -> u32;
+ 
+@@ -1468,6 +1473,23 @@ impl<M: ABIMachineSpec> Callee<M> {
+             return;
+         }
+ 
++        // greent patch (on unless `GREENT_CRANELIFT_STACK_SLACK=0`): a frame of
++        // at most `STACK_SLACK` bytes checks the stack pointer against the
++        // limit without adding its size. Such a frame may then end up to
++        // `STACK_SLACK` bytes below the limit, which is safe because the stack
++        // continues past the limit (Wasmtime leaves `async_stack_size -
++        // max_wasm_stack` bytes, 1.5 MiB by default, for host calls), and
++        // every function it calls checks again and traps.
++        // A handler may grow the stack, so it must see every overflow.
++        if M::STACK_SLACK_CHECK
++            && self.stack_limit_handler.is_none()
++            && stack_size <= STACK_SLACK
++            && stack_slack_enabled()
++        {
++            check(insts, stack_limit);
++            return;
++        }
++
+         // Note that the 32k stack size here is pretty special. See the
+         // documentation in x86/abi.rs for why this is here. The general idea is
+         // that we're protecting against overflow in the addition that happens
+@@ -1494,6 +1516,20 @@ impl<M: ABIMachineSpec> Callee<M> {
+     }
+ }
+ 
++/// greent patch: the most bytes a frame may extend past the stack limit.
++const STACK_SLACK: u32 = 4096;
++
++#[cfg(feature = "std")]
++fn stack_slack_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_STACK_SLACK").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn stack_slack_enabled() -> bool {
++    false
++}
++
+ /// Generates the instructions necessary for the `gv` to be materialized into a
+ /// register.
+ ///
