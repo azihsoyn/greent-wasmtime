@@ -1,0 +1,170 @@
+//! Wasmtime's wast suites (spec and misc tests) with every core module passed
+//! through greent's rewrite first, as `greent` runs a guest: a defined memory
+//! becomes an imported shared `env.memory`, and atomic wait/notify become
+//! `greent.*` host calls. `scripts/wasmtime-wast.sh` runs the same suites
+//! without the rewrite.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use libtest_mimic::{Arguments, FormatSetting, Trial};
+use wasmtime::{Caller, Engine, Extern, ExternType, Linker, MemoryType, Module, SharedMemory, Store, WaitResult, bail};
+use wasmtime::error::Context as _;
+use wasmtime_test_util::wast::{Compiler, WastConfig, WastTest};
+use wasmtime_wast::{Async, CoreModuleHooks, SpectestConfig, WastContext};
+
+use greent_wasmtime::rewrite::{IMPORT_MODULE, NOTIFY, PREFETCH, WAIT32, WAIT64, rewrite};
+
+struct Rewrite;
+
+impl CoreModuleHooks for Rewrite {
+    fn transform(&self, engine: &Engine, wasm: &[u8]) -> wasmtime::Result<Vec<u8>> {
+        // Invalid input: let Wasmtime reject it with its own message; the
+        // rewrite could make it valid (a wait with no memory becomes a call).
+        if Module::validate(engine, wasm).is_err() {
+            return Ok(wasm.to_vec());
+        }
+        Ok(rewrite(wasm)?.wasm)
+    }
+
+    fn before_instantiate(
+        &self,
+        store: &mut Store<()>,
+        linker: &mut Linker<()>,
+        module: &Module,
+    ) -> wasmtime::Result<()> {
+        // greent shares every memory, the spectest one too (1 to 2 pages).
+        if let Ok(Extern::Memory(_)) = linker.get(&mut *store, "spectest", "memory") {
+            let m = SharedMemory::new(store.engine(), MemoryType::shared(1, 2)?)?;
+            linker.define(&mut *store, "spectest", "memory", m)?;
+        }
+        let mut memory = None;
+        for import in module.imports() {
+            let ExternType::Memory(ty) = import.ty() else { continue };
+            if (import.module(), import.name()) == ("env", "memory") && ty.is_shared() {
+                // The module's own memory, which the rewrite made an import.
+                let m = SharedMemory::new(store.engine(), ty)?;
+                linker.define(&mut *store, "env", "memory", m.clone())?;
+                memory = Some(m);
+            } else if let Ok(Extern::SharedMemory(m)) = linker.get(&mut *store, import.module(), import.name()) {
+                memory = Some(m);
+            }
+        }
+        define_atomics(linker, memory)
+    }
+}
+
+fn effective_addr(addr: i32, offset: i32) -> u64 {
+    u64::from(addr as u32) + u64::from(offset as u32)
+}
+
+fn timeout(ns: i64) -> Option<Duration> {
+    u64::try_from(ns).ok().map(Duration::from_nanos)
+}
+
+fn wait_code(r: WaitResult) -> i32 {
+    match r {
+        WaitResult::Ok => 0,
+        WaitResult::Mismatch => 1,
+        WaitResult::TimedOut => 2,
+    }
+}
+
+/// `greent.*` as the runtime defines them, over `memory`, for one instance.
+fn define_atomics(linker: &mut Linker<()>, memory: Option<SharedMemory>) -> wasmtime::Result<()> {
+    let m = move || memory.clone().ok_or_else(|| wasmtime::format_err!("no shared memory to wait on"));
+    let m32 = m.clone();
+    linker.func_wrap(IMPORT_MODULE, WAIT32, move |_: Caller<'_, ()>, addr: i32, expected: i32, ns: i64, offset: i32| {
+        Ok(wait_code(m32()?.atomic_wait32(effective_addr(addr, offset), expected as u32, timeout(ns))?))
+    })?;
+    let m64 = m.clone();
+    linker.func_wrap(IMPORT_MODULE, WAIT64, move |_: Caller<'_, ()>, addr: i32, expected: i64, ns: i64, offset: i32| {
+        Ok(wait_code(m64()?.atomic_wait64(effective_addr(addr, offset), expected as u64, timeout(ns))?))
+    })?;
+    linker.func_wrap(IMPORT_MODULE, NOTIFY, move |_: Caller<'_, ()>, addr: i32, count: i32, offset: i32| {
+        Ok(m()?.atomic_notify(effective_addr(addr, offset), count as u32)? as i32)
+    })?;
+    linker.func_wrap(IMPORT_MODULE, PREFETCH, |_: Caller<'_, ()>, _: i32| {})?;
+    Ok(())
+}
+
+fn main() {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendor/wasmtime-src");
+    let tests = wasmtime_test_util::wast::find_tests(root.as_ref()).unwrap();
+    let mut trials = Vec::new();
+    for test in tests {
+        let name = test.path.strip_prefix(root).unwrap_or(&test.path).to_str().unwrap().to_string();
+        // Components are not rewritten, and stack switching needs x86_64 Linux.
+        if name.contains("component-model") || test.config.stack_switching() {
+            continue;
+        }
+        let config = WastConfig { compiler: Compiler::CraneliftNative, pooling: false };
+        trials.push(Trial::test(name, move || run(&test, config).map_err(|e| format!("{e:?}").into())));
+    }
+    let mut args = Arguments::from_args();
+    if args.format.is_none() {
+        args.format = Some(FormatSetting::Terse);
+    }
+    libtest_mimic::run(&args, trials).exit()
+}
+
+fn run(test: &WastTest, config: WastConfig) -> wasmtime::Result<()> {
+    let should_fail = test.should_fail(&config);
+    let result = (|| {
+        let mut opts = config.compiler.common_options();
+        opts.wasm.shared_memory = Some(true);
+        test.config.apply(&mut opts)?;
+        let mut cfg = opts.config(None)?;
+        // greent's own configuration: every memory is shared.
+        cfg.wasm_threads(true).shared_memory(true);
+        let engine = Engine::new(&cfg)?;
+        let opts = opts.clone();
+        let mut cx = WastContext::new(&engine, Async::Yes, move |store| opts.configure_store(store).unwrap());
+        cx.core_module_hooks(Arc::new(Rewrite));
+        cx.register_spectest(&SpectestConfig { use_shared_memory: true, suppress_prints: true })?;
+        if test.config.spec_test.unwrap_or(false) {
+            cx.ignore_error_messages(true);
+        }
+        if test.path.to_str().is_some_and(|s| s.contains("misc_testsuite")) {
+            cx.register_wasmtime()?;
+        }
+        cx.run_wast(test.path.to_str().unwrap(), test.contents.as_bytes())
+    })()
+    .context("through greent's rewrite");
+    let known = KNOWN_FAILURES.iter().find(|(path, _)| test.path.ends_with(path));
+    match (should_fail, result) {
+        (true, Ok(())) => bail!("this test is flagged as should-fail but it succeeded"),
+        (true, Err(_)) => Ok(()),
+        (false, Ok(())) => match known {
+            Some((_, why)) => bail!("passes now; remove it from KNOWN_FAILURES ({why})"),
+            None => Ok(()),
+        },
+        (false, Err(e)) => {
+            let message = format!("{e:?}");
+            if known.is_some() || UNSUPPORTED.iter().any(|m| message.contains(m)) { Ok(()) } else { Err(e) }
+        }
+    }
+}
+
+/// What the rewrite rejects for now; a test failing only with these passes.
+const UNSUPPORTED: [&str; 2] = ["modules with more than one memory are not supported", "64-bit memories are not supported"];
+
+/// Tests that fail through the rewrite for other reasons, and why.
+const KNOWN_FAILURES: [(&str, &str); 9] = [
+    // The rewrite changes the code, so the fuel it uses; greent does not use fuel.
+    ("misc_testsuite/fuel/costs.wast", "fuel counts"),
+    ("misc_testsuite/fuel/costs-gc.wast", "fuel counts"),
+    ("misc_testsuite/fuel/execution.wast", "fuel counts"),
+    // Needs Wasmtime's `debug` feature, which greent does not build.
+    ("misc_testsuite/gc/guest-debug-if-params.wast", "debug feature"),
+    ("misc_testsuite/gc/guest-debug-no-program-points.wast", "debug feature"),
+    // Every memory is shared, so an import declared shared links to a memory
+    // defined without it (and the reverse).
+    ("spec_testsuite/proposals/threads/imports.wast", "all memories shared"),
+    ("misc_testsuite/memory64/linking-errors.wast", "all memories shared"),
+    // Same trap, other message: the maximum the rewrite gives a shared memory
+    // shows in a link error, and a wait on an unshared memory traps as
+    // `unreachable` rather than "atomic wait on non-shared memory".
+    ("misc_testsuite/linking-errors.wast", "error message"),
+    ("misc_testsuite/threads/atomics_wait_address.wast", "error message"),
+];

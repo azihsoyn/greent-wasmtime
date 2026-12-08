@@ -180,6 +180,10 @@ jobs:
       - name: wast suite with the pinned store context
         run: CARGO_TARGET_DIR="$PWD/target-wast" scripts/wasmtime-wast.sh
 
+      # The same suites with every module through greent's rewrite first.
+      - name: wast suite through greent's rewrite
+        run: CARGO_TARGET_DIR="$PWD/target-wast" cargo test --release --locked -p greent-spec-wast
+
   # Wasm functions compiled by LLVM (docs/12): the correctness battery and
   # Wasmtime's wast suite. The arm64 runners have SVE2, which LLVM must not use.
   llvm:

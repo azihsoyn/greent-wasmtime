@@ -1,0 +1,23 @@
+[package]
+name = "greent-spec-wast"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98.0"
+description = "Wasmtime's wast suites with every module through greent's rewrite"
+license = "Apache-2.0 WITH LLVM-exception"
+repository = "https://github.com/azihsoyn/greent-wasmtime"
+publish = false
+
+# A crate of its own: the harness turns on Wasmtime features (components,
+# Winch, ...) that greent's own tests must run without.
+[dev-dependencies]
+greent-wasmtime = { path = "../..", default-features = false, features = ["compiler"] }
+wasmtime = { path = "../../vendor/wasmtime-src/crates/wasmtime" }
+wasmtime-wast = { path = "../../vendor/wasmtime-src/crates/wast", features = ["component-model"] }
+wasmtime-test-util = { path = "../../vendor/wasmtime-src/crates/test-util", features = ["wasmtime-wast"] }
+libtest-mimic = "0.8.1"
+
+# Needs the suites: scripts/fetch-wast-suites.sh.
+[[test]]
+name = "spec_wast"
+harness = false
