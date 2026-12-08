@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Where zstd -T1 or QuickJS (Octane's typescript or raytrace) spends its cycles, natively
-and on greent (Cranelift / LLVM), for CI runners. qjs-chan profiles QuickJS's channels
+and on greent (Cranelift / LLVM), for CI runners. fib profiles guests/wat/fib.wat (shaped
+like Ayu's recursive fib) on Cranelift and LLVM, to compare their code per instruction. qjs-chan profiles QuickJS's channels
 (guests/quickjs, greent with LLVM only: native qjs has none): round trips between two
 threads, and sends and receives on one thread. Prints, per variant, counts of a few hardware events
 (`perf stat`), then per function the share of cycles and instructions and the
 cycles per instruction (`perf record`; greent's functions are named through
 its perf map). Leaves the profiles, perf maps and compiled code in
 bench/profile/ for a closer look, with the wasm it ran.
-usage: WASI_SDK=... scripts/profile-ci.py [zstd|qjs|qjs-raytrace|qjs-chan] [TOP]   (greent built with --features llvm,perf-map)"""
+usage: WASI_SDK=... scripts/profile-ci.py [zstd|qjs|qjs-raytrace|qjs-chan|fib] [TOP]   (greent built with --features llvm,perf-map)"""
 import glob, importlib.util, os, re, shutil, subprocess, sys
 
 spec = importlib.util.spec_from_file_location("bench_ci", os.path.join(os.path.dirname(os.path.abspath(__file__)), "bench-ci.py"))
@@ -19,7 +20,7 @@ TARGET = sys.argv[1] if len(sys.argv) > 1 else "zstd"
 TOP = int(sys.argv[2]) if len(sys.argv) > 2 else 25
 # The function whose instructions are annotated.
 HOT = {"zstd": "ZSTD_RowFindBestMatch_noDict_5_6", "qjs": "JS_CallInternal",
-       "qjs-raytrace": "JS_CallInternal", "qjs-chan": "JS_CallInternal"}[TARGET]
+       "qjs-raytrace": "JS_CallInternal", "qjs-chan": "JS_CallInternal", "fib": "fib"}[TARGET]
 STAT_EVENTS = ["cycles:u", "instructions:u", "branches:u", "branch-misses:u", "L1-dcache-loads:u",
                "L1-dcache-load-misses:u", "LLC-load-misses:u", "dTLB-load-misses:u", "iTLB-load-misses:u",
                "L1-icache-load-misses:u"]
@@ -43,6 +44,14 @@ def build_native():
 
 
 def variants():
+    if TARGET == "fib":
+        # cranelift-before: without wasmtime-cranelift-returns.patch's changes.
+        before = {"GREENT_CRANELIFT_DUP_RETURN": "0", "GREENT_CRANELIFT_EPILOGUE_ADD": "1"}
+        for v in ("cranelift-before", "cranelift", "llvm"):
+            yield v, [G, "--workers", "1", f"{ROOT}/guests/wat/fib.wat"], {
+                **(before if v == "cranelift-before" else {}), "GREENT_LLVM": str(v == "llvm").lower(),
+                "GREENT_PERF_MAP": "true", "GREENT_SAVE_CODE": f"{P}/{v}.cwasm"}
+        return
     if TARGET == "qjs-chan":
         chan = f"{ROOT}/guests/quickjs/js/chan"
         for mode, n in (("roundtrip", "300000"), ("local", "1000000")):
@@ -168,7 +177,7 @@ def main():
     # The guest that was profiled, to compile and look at elsewhere.
     for _, cmd, _ in variants():
         if cmd[0] == G:
-            shutil.copy(next(a for a in cmd if a.endswith(".wasm")), P)
+            shutil.copy(next(a for a in cmd if a.endswith((".wasm", ".wat"))), P)
     events = usable_events()
     if "cycles:u" not in events:
         raise SystemExit(f"this runner's CPU cannot count cycles (usable events: {events})")
