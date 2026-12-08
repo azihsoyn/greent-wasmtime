@@ -45,8 +45,9 @@ def build_native():
 
 def variants():
     if TARGET == "fib":
-        # cranelift-before: without wasmtime-cranelift-returns.patch's changes.
-        before = {"GREENT_CRANELIFT_DUP_RETURN": "0", "GREENT_CRANELIFT_EPILOGUE_ADD": "1"}
+        # cranelift-before: with the switches of the change being measured
+        # turned off (now the stack-check slack and `test`/`tst` of `band`).
+        before = {"GREENT_CRANELIFT_STACK_SLACK": "0", "GREENT_CRANELIFT_TEST_BAND": "0"}
         for v in ("cranelift-before", "cranelift", "llvm"):
             yield v, [G, "--workers", "1", f"{ROOT}/guests/wat/fib.wat"], {
                 **(before if v == "cranelift-before" else {}), "GREENT_LLVM": str(v == "llvm").lower(),
