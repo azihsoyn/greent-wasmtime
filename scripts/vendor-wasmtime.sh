@@ -80,4 +80,5 @@ apply . wasmtime-winch-gc-ref.patch
 apply . wasmtime-wast-hooks.patch
 apply . wasmtime-bugpoint-pinned-reg.patch
 apply . wasmtime-cranelift-prefetch.patch
+apply . wasmtime-shareable-thread-globals.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
