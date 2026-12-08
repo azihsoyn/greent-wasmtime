@@ -122,7 +122,7 @@ Each archive has prebuilt example programs in `examples/` (thread stress tests, 
 
 The macOS binary is not signed. If macOS refuses to run it after a browser download, remove the quarantine attribute with `xattr -d com.apple.quarantine greent`.
 
-Guests are ordinary `wasm32-wasip1` or `wasm32-wasip1-threads` programs. greent turns the memory of a program without threads into a shared memory when it loads it, so both kinds run the same way. To build your own: `cargo build --target wasm32-wasip1-threads` for Rust or wasi-sdk's `--target=wasm32-wasip1-threads -pthread` for C (C needs `-Wl,--import-memory,--export-memory,--max-memory=<bytes>`).
+Guests are ordinary `wasm32-wasip1` or `wasm32-wasip1-threads` programs. greent turns the memory of a program without threads into a shared memory when it loads it, so both kinds run the same way. A module may have several memories (multi-memory): memory 0 is the one greent shares between threads, and each thread's instance has its own copy of the other memories it defines, as in wasi-threads. 64-bit memories (memory64) are not supported yet. To build your own: `cargo build --target wasm32-wasip1-threads` for Rust or wasi-sdk's `--target=wasm32-wasip1-threads -pthread` for C (C needs `-Wl,--import-memory,--export-memory,--max-memory=<bytes>`).
 
 ## Build from source
 

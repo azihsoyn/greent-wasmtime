@@ -9,6 +9,13 @@
 //! machinery as a threads module. Plain loads and stores compile the same way
 //! for shared and unshared memories.
 //!
+//! With multi-memory, greent links its shared memory to memory 0 only. The
+//! other 32-bit memories are made shared too, so modules that pass memories to
+//! each other still link (one module's memory 0 may be another's memory 1).
+//! Their wait and notify stay Wasmtime's own instructions: a memory the module
+//! defines belongs to one instance, as in wasi-threads, so no other thread can
+//! wake a wait on it. A wait on any memory declared without `shared` traps.
+//!
 //! The guest's `__stack_pointer` global is exported as `STACK_POINTER_EXPORT`
 //! so the host can tell how much of a waiting thread's stack is in use.
 
@@ -45,26 +52,22 @@ const HOST_IMPORTS: [(&str, &[ValType], &[ValType]); 3] = [
 const ADDED: u32 = HOST_IMPORTS.len() as u32;
 
 #[derive(Debug)]
-pub enum RewriteError {
-    MultiMemory,
-}
+pub enum RewriteError {}
 
 impl std::fmt::Display for RewriteError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::MultiMemory => write!(f, "atomic wait/notify on anything but memory 0 is not supported"),
-        }
+    fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {}
     }
 }
 
 struct Rewriter {
     imported_funcs: u32,
     types: u32,
-    /// The module's own memory, to be imported as shared `env.memory` instead.
+    /// The module's own memory 0, to be imported as shared `env.memory` instead.
     convert_memory: Option<wasm_encoder::MemoryType>,
-    /// Whether the module's memory, defined or imported, was declared without
-    /// `shared`: waits on it trap.
-    unshared: bool,
+    /// For each memory index, whether it was declared without `shared` and
+    /// made shared: waits on it trap.
+    unshared: Vec<bool>,
     /// Mutable globals to export as `RESET_GLOBAL_PREFIX` + index.
     reset_globals: Vec<u32>,
     /// Index of `__stack_pointer`, to export as `STACK_POINTER_EXPORT`.
@@ -161,14 +164,18 @@ impl Rewriter {
         Ok(())
     }
 
+    /// Whether `memarg`'s memory was declared without `shared` and greent made
+    /// it shared.
+    fn made_shared(&self, memarg: &wasmparser::MemArg) -> bool {
+        let wasmparser::MemArgTarget::Memory(m) = memarg.target else { return false };
+        self.unshared.get(m as usize).copied().unwrap_or(false)
+    }
+
     fn host_func(&self, i: u32) -> u32 {
         self.imported_funcs + i
     }
 
     fn host_call(&self, f: &mut Function, i: u32, memarg: &wasmparser::MemArg) -> Result<(), Error<RewriteError>> {
-        if memarg.target != wasmparser::MemArgTarget::Memory(0) {
-            return Err(Error::UserError(RewriteError::MultiMemory));
-        }
         // memory32 offsets fit in u32; the host reinterprets the i32 bits as u32.
         f.instruction(&Instruction::I32Const(memarg.offset as u32 as i32));
         f.instruction(&Instruction::Call(self.host_func(i)));
@@ -179,8 +186,7 @@ impl Rewriter {
 impl Reencode for Rewriter {
     type Error = RewriteError;
 
-    // Only an imported memory gets here (a defined one is converted): greent
-    // links a shared memory to it.
+    // Every 32-bit memory becomes shared (see the module docs).
     fn memory_type(&mut self, ty: wasmparser::MemoryType) -> Result<wasm_encoder::MemoryType, Error<RewriteError>> {
         let mut ty = wasm_encoder::reencode::utils::memory_type(self, ty);
         if !ty.memory64 {
@@ -291,8 +297,11 @@ impl Reencode for Rewriter {
         memories: &mut wasm_encoder::MemorySection,
         section: wasmparser::MemorySectionReader<'_>,
     ) -> Result<(), Error<RewriteError>> {
-        if self.convert_memory.is_none() {
-            wasm_encoder::reencode::utils::parse_memory_section(self, memories, section)?;
+        // A converted memory 0 is an import now; the others stay defined.
+        let skip = usize::from(self.convert_memory.is_some());
+        for memory in section.into_iter().skip(skip) {
+            let ty = self.memory_type(memory?)?;
+            memories.memory(ty);
         }
         Ok(())
     }
@@ -321,15 +330,23 @@ impl Reencode for Rewriter {
                 // waiting on it, perhaps for ever. A bad address traps first,
                 // in Wasmtime's order: past 4 GiB, then misaligned (as an
                 // atomic load checks), then past the memory's end.
-                Operator::MemoryAtomicWait32 { memarg } if self.unshared => {
+                Operator::MemoryAtomicWait32 { memarg } if self.made_shared(&memarg) => {
                     self.unshared_wait(&mut f, scratch, &memarg)?;
                     f.instruction(&Instruction::I32AtomicLoad(self.mem_arg(memarg)?));
                     f.instruction(&Instruction::Unreachable);
                 }
-                Operator::MemoryAtomicWait64 { memarg } if self.unshared => {
+                Operator::MemoryAtomicWait64 { memarg } if self.made_shared(&memarg) => {
                     self.unshared_wait(&mut f, scratch, &memarg)?;
                     f.instruction(&Instruction::I64AtomicLoad(self.mem_arg(memarg)?));
                     f.instruction(&Instruction::Unreachable);
+                }
+                // Atomics on the other memories stay Wasmtime's.
+                op @ (Operator::MemoryAtomicWait32 { memarg }
+                | Operator::MemoryAtomicWait64 { memarg }
+                | Operator::MemoryAtomicNotify { memarg })
+                    if !is_memory_0(&memarg) =>
+                {
+                    f.instruction(&self.instruction(op)?);
                 }
                 Operator::MemoryAtomicWait32 { memarg } => self.host_call(&mut f, 0, &memarg)?,
                 Operator::MemoryAtomicWait64 { memarg } => self.host_call(&mut f, 1, &memarg)?,
@@ -348,6 +365,10 @@ impl Reencode for Rewriter {
     }
 }
 
+fn is_memory_0(memarg: &wasmparser::MemArg) -> bool {
+    memarg.target == wasmparser::MemArgTarget::Memory(0)
+}
+
 /// What `rewrite` found besides the rewritten module.
 pub struct Rewritten {
     pub wasm: Vec<u8>,
@@ -355,8 +376,8 @@ pub struct Rewritten {
     pub replaced: usize,
     /// Whether a finished thread's instance may run the next thread: true when
     /// its only per-thread state is `__stack_pointer` / `__tls_base`, which
-    /// `wasi_thread_start` sets again. Tables written by the code, or other
-    /// mutable globals, would carry over.
+    /// `wasi_thread_start` sets again. Tables written by the code, other
+    /// mutable globals, or memories it defines would carry over.
     pub reusable_instances: bool,
     /// Exports (`RESET_GLOBAL_PREFIX` + index) of the mutable globals other
     /// than `__stack_pointer` / `__tls_base`, which a reused instance puts
@@ -364,6 +385,9 @@ pub struct Rewritten {
     pub reset_globals: Vec<String>,
     /// Whether the module defines or imports exception tags.
     pub uses_exceptions: bool,
+    /// Whether the rewritten module still defines a memory (multi-memory):
+    /// each thread's instance has its own, so instances are not shared.
+    pub defines_memories: bool,
 }
 
 /// Rewrites the module (see the module docs).
@@ -375,7 +399,8 @@ pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<Rewritten> {
     let mut mutable_globals = Vec::new();
     let mut global_names = std::collections::HashMap::new();
     let mut imported_memories = 0;
-    let mut imported_unshared = false;
+    // Each imported memory's type, in index order.
+    let mut imported_memory_types = Vec::new();
     let mut defined_memories = Vec::new();
     let mut imported_globals = 0;
     let mut first_defined_global = None;
@@ -418,7 +443,7 @@ pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<Rewritten> {
                         TypeRef::Func(_) | TypeRef::FuncExact(_) => imported_funcs += 1,
                         TypeRef::Memory(m) => {
                             imported_memories += 1;
-                            imported_unshared |= !m.shared;
+                            imported_memory_types.push(m);
                         }
                         TypeRef::Global(_) => imported_globals += 1,
                         TypeRef::Tag(t) => {
@@ -483,9 +508,11 @@ pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<Rewritten> {
         }
     }
 
-    let unshared = imported_unshared || matches!(defined_memories.as_slice(), [m] if !m.shared);
-    let convert_memory = match (imported_memories, defined_memories.as_slice()) {
-        (0, [m]) => {
+    // Memory indices: the imports, then the definitions.
+    let unshared: Vec<bool> =
+        imported_memory_types.iter().chain(&defined_memories).map(|m| !m.shared && !m.memory64).collect();
+    let convert_memory = match defined_memories.first() {
+        Some(m) if imported_memories == 0 => {
             if m.memory64 {
                 wasmtime::bail!("64-bit memories are not supported");
             }
@@ -497,9 +524,10 @@ pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<Rewritten> {
                 page_size_log2: m.page_size_log2,
             })
         }
-        (0, []) | (1, []) => None,
-        _ => wasmtime::bail!("modules with more than one memory are not supported"),
+        _ => None,
     };
+    // Memories the rewritten module still defines: each instance has its own.
+    let defines_memories = defined_memories.len() > usize::from(convert_memory.is_some());
 
     // wasm-ld makes `__stack_pointer` the first global; trust that without a
     // name section only when the first global is a defined, mutable i32.
@@ -543,7 +571,8 @@ pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<Rewritten> {
     }
         .parse_core_module(&mut module, Parser::new(0), wasm)
         .map_err(|e| wasmtime::Error::msg(format!("rewrite failed: {e:?}")))?;
-    let reusable_instances = !writes_tables && resets_all;
+    // A reused instance would keep what the last thread wrote to its memories.
+    let reusable_instances = !writes_tables && resets_all && !defines_memories;
     let reset_globals = reset_globals.iter().map(|g| format!("{RESET_GLOBAL_PREFIX}{g}")).collect();
-    Ok(Rewritten { wasm: module.finish(), replaced, reusable_instances, reset_globals, uses_exceptions })
+    Ok(Rewritten { wasm: module.finish(), replaced, reusable_instances, reset_globals, uses_exceptions, defines_memories })
 }

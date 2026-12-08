@@ -197,25 +197,39 @@ struct Analysis {
     replaced: usize,
     reusable_instances: bool,
     uses_exceptions: bool,
+    defines_memories: bool,
 }
 
 impl Analysis {
     #[cfg(feature = "compiler")]
     fn of(r: &crate::rewrite::Rewritten) -> Analysis {
-        Analysis { replaced: r.replaced, reusable_instances: r.reusable_instances, uses_exceptions: r.uses_exceptions }
+        Analysis {
+            replaced: r.replaced,
+            reusable_instances: r.reusable_instances,
+            uses_exceptions: r.uses_exceptions,
+            defines_memories: r.defines_memories,
+        }
     }
 
     #[cfg(feature = "compiler")]
     fn write(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&(self.replaced as u64).to_le_bytes());
-        out.push(u8::from(self.reusable_instances) | u8::from(self.uses_exceptions) << 1);
+        out.push(
+            u8::from(self.reusable_instances) | u8::from(self.uses_exceptions) << 1 | u8::from(self.defines_memories) << 2,
+        );
     }
 
     fn read(bytes: &[u8]) -> wasmtime::Result<(Analysis, &[u8])> {
         let (head, rest) = bytes.split_at_checked(9).ok_or_else(|| wasmtime::format_err!("truncated precompiled module"))?;
         let replaced = u64::from_le_bytes(head[..8].try_into().expect("8 bytes")) as usize;
         let flags = head[8];
-        Ok((Analysis { replaced, reusable_instances: flags & 1 != 0, uses_exceptions: flags & 2 != 0 }, rest))
+        let analysis = Analysis {
+            replaced,
+            reusable_instances: flags & 1 != 0,
+            uses_exceptions: flags & 2 != 0,
+            defines_memories: flags & 4 != 0,
+        };
+        Ok((analysis, rest))
     }
 }
 
@@ -424,6 +438,11 @@ impl Program {
         // An exception object lives in a store's GC heap, and a shared instance
         // runs every thread against the main store's.
         if tuning.shared_instance && rewritten.uses_exceptions {
+            tuning.shared_instance = false;
+        }
+        // A memory the module defines is each instance's own (wasi-threads);
+        // with one instance shared by every thread, the threads would share it.
+        if tuning.shared_instance && rewritten.defines_memories {
             tuning.shared_instance = false;
         }
         if tuning.shared_instance
