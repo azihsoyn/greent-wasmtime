@@ -45,9 +45,12 @@ def build_native():
 
 def variants():
     if TARGET == "fib":
-        for v in ("cranelift", "llvm"):
+        # cranelift-before: without wasmtime-cranelift-returns.patch's changes.
+        before = {"GREENT_CRANELIFT_DUP_RETURN": "0", "GREENT_CRANELIFT_EPILOGUE_ADD": "1"}
+        for v in ("cranelift-before", "cranelift", "llvm"):
             yield v, [G, "--workers", "1", f"{ROOT}/guests/wat/fib.wat"], {
-                "GREENT_LLVM": str(v == "llvm").lower(), "GREENT_PERF_MAP": "true", "GREENT_SAVE_CODE": f"{P}/{v}.cwasm"}
+                **(before if v == "cranelift-before" else {}), "GREENT_LLVM": str(v == "llvm").lower(),
+                "GREENT_PERF_MAP": "true", "GREENT_SAVE_CODE": f"{P}/{v}.cwasm"}
         return
     if TARGET == "qjs-chan":
         chan = f"{ROOT}/guests/quickjs/js/chan"

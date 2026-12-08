@@ -81,4 +81,9 @@ apply . wasmtime-wast-hooks.patch
 apply . wasmtime-bugpoint-pinned-reg.patch
 apply . wasmtime-cranelift-prefetch.patch
 apply . wasmtime-shareable-thread-globals.patch
+# Cranelift: a jump to a block that only returns becomes the return
+# (GREENT_CRANELIFT_DUP_RETURN=0 turns it off), and x64's epilogue drops the
+# RSP adjustment that `mov %rbp, %rsp` makes redundant
+# (GREENT_CRANELIFT_EPILOGUE_ADD=1 keeps it).
+apply . wasmtime-cranelift-returns.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
