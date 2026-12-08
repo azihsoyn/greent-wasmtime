@@ -1,6 +1,6 @@
 /* Turns __builtin_prefetch, which clang drops for wasm, into a call to the
  * import greent.prefetch. greent compiles a direct call to it as a prefetch
- * instruction (LLVM) or as nothing (Cranelift). Other runtimes can satisfy the
+ * instruction, with Cranelift and with LLVM. Other runtimes can satisfy the
  * import with a function that does nothing.
  * usage: clang ... -include guests/include/greent-prefetch.h */
 #ifndef GREENT_PREFETCH_H
