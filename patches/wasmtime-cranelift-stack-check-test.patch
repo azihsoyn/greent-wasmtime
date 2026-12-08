@@ -1,3 +1,16 @@
+diff --git a/cranelift/codegen/src/isa/aarch64/abi.rs b/cranelift/codegen/src/isa/aarch64/abi.rs
+index 58054c3..12bcbfb 100644
+--- a/cranelift/codegen/src/isa/aarch64/abi.rs
++++ b/cranelift/codegen/src/isa/aarch64/abi.rs
+@@ -132,6 +132,8 @@ impl IsaFlags for aarch64_settings::Flags {
+ }
+ 
+ impl ABIMachineSpec for AArch64MachineDeps {
++    const STACK_SLACK_CHECK: bool = true;
++
+     type I = Inst;
+ 
+     type F = aarch64_settings::Flags;
 diff --git a/cranelift/codegen/src/isa/aarch64/inst.isle b/cranelift/codegen/src/isa/aarch64/inst.isle
 index 24c306e..ea873c8 100644
 --- a/cranelift/codegen/src/isa/aarch64/inst.isle
@@ -108,10 +121,22 @@ index cf6310b..0df4299 100644
 +    true
 +}
 diff --git a/cranelift/codegen/src/machinst/abi.rs b/cranelift/codegen/src/machinst/abi.rs
-index 743b9b9..13644f6 100644
+index 743b9b9..e677369 100644
 --- a/cranelift/codegen/src/machinst/abi.rs
 +++ b/cranelift/codegen/src/machinst/abi.rs
-@@ -1468,6 +1468,19 @@ impl<M: ABIMachineSpec> Callee<M> {
+@@ -373,6 +373,11 @@ pub trait ABIMachineSpec {
+     /// with 32-bit arithmetic.
+     const STACK_ARG_RET_SIZE_LIMIT: u32;
+ 
++    /// greent patch: whether a frame of at most `STACK_SLACK` bytes checks the
++    /// stack limit without adding its size. Only aarch64 measured faster; on
++    /// x64 the check without the add made a recursive fib 13% slower.
++    const STACK_SLACK_CHECK: bool = false;
++
+     /// Returns the number of bits in a word, that is 32/64 for 32/64-bit architecture.
+     fn word_bits() -> u32;
+ 
+@@ -1468,6 +1473,23 @@ impl<M: ABIMachineSpec> Callee<M> {
              return;
          }
  
@@ -123,7 +148,11 @@ index 743b9b9..13644f6 100644
 +        // max_wasm_stack` bytes, 1.5 MiB by default, for host calls), and
 +        // every function it calls checks again and traps.
 +        // A handler may grow the stack, so it must see every overflow.
-+        if self.stack_limit_handler.is_none() && stack_size <= STACK_SLACK && stack_slack_enabled() {
++        if M::STACK_SLACK_CHECK
++            && self.stack_limit_handler.is_none()
++            && stack_size <= STACK_SLACK
++            && stack_slack_enabled()
++        {
 +            check(insts, stack_limit);
 +            return;
 +        }
@@ -131,7 +160,7 @@ index 743b9b9..13644f6 100644
          // Note that the 32k stack size here is pretty special. See the
          // documentation in x86/abi.rs for why this is here. The general idea is
          // that we're protecting against overflow in the addition that happens
-@@ -1494,6 +1507,20 @@ impl<M: ABIMachineSpec> Callee<M> {
+@@ -1494,6 +1516,20 @@ impl<M: ABIMachineSpec> Callee<M> {
      }
  }
  
