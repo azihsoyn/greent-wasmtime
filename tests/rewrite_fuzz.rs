@@ -315,7 +315,12 @@ fn check(engine: &Engine, seed: u64, tally: &mut Tally) -> Result<(), String> {
             std::fs::write(format!("{dir}/{seed}.rewritten.wasm"), &r.wasm).unwrap();
         }
     }
-    let original = match Module::new(engine, &wasm) {
+    compare(engine, &wasm, tally)
+}
+
+/// Runs a module as it is and rewritten; Err describes a difference.
+fn compare(engine: &Engine, wasm: &[u8], tally: &mut Tally) -> Result<(), String> {
+    let original = match Module::new(engine, wasm) {
         Ok(m) => m,
         Err(e) => {
             if tally.rejected == 0 {
@@ -325,7 +330,7 @@ fn check(engine: &Engine, seed: u64, tally: &mut Tally) -> Result<(), String> {
             return Ok(());
         }
     };
-    let rewritten = match rewrite(&wasm) {
+    let rewritten = match rewrite(wasm) {
         Ok(r) => r,
         Err(e) => return Err(format!("rewrite failed: {e:?}")),
     };
@@ -335,7 +340,7 @@ fn check(engine: &Engine, seed: u64, tally: &mut Tally) -> Result<(), String> {
     tally.waits += u64::from(rewritten.replaced > 0);
     tally.throws += u64::from(rewritten.uses_exceptions);
     let unshared_memory = original.imports().all(|i| !matches!(i.ty(), ExternType::Memory(_)))
-        && wasmparser::Parser::new(0).parse_all(&wasm).any(|p| match p {
+        && wasmparser::Parser::new(0).parse_all(wasm).any(|p| match p {
             Ok(wasmparser::Payload::MemorySection(r)) => r.into_iter().any(|m| m.is_ok_and(|m| !m.shared)),
             _ => false,
         });
@@ -411,4 +416,27 @@ fn rewritten_modules_behave_like_the_originals() {
         tally.compared, tally.waits, tally.throws, tally.calls, tally.not_generated, tally.rejected, tally.stopped
     );
     assert!(failures.is_empty(), "{} differences:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// A wait on an unshared memory traps for its address in Wasmtime's order:
+/// past 4 GiB with the offset, then misaligned, then past the memory's end,
+/// and the rewrite keeps that order (an atomic load alone checks alignment
+/// first, even past 4 GiB).
+#[test]
+fn unshared_waits_trap_like_the_originals() {
+    let engine = engine();
+    let mut funcs = String::new();
+    let mut n = 0;
+    for (addr, offset) in [(-1, 471869), (-1, 1), (3, 0), (65533, 0), (65536, 0), (0, 0)] {
+        for (op, value) in [("memory.atomic.wait32", "i32.const 1"), ("memory.atomic.wait64", "i64.const 1")] {
+            funcs.push_str(&format!(
+                "(func (export \"f{n}\") (result i32) ({op} offset={offset} (i32.const {addr}) ({value}) (i64.const 0)))\n"
+            ));
+            n += 1;
+        }
+    }
+    let wasm = wat::parse_str(format!("(module (memory 1)\n{funcs})")).unwrap();
+    let mut tally = Tally::default();
+    compare(&engine, &wasm, &mut tally).unwrap();
+    assert_eq!(tally.calls, n);
 }
