@@ -52,7 +52,7 @@ fn config() -> wasm_smith::Config {
     let mut c = wasm_smith::Config::default();
     c.threads_enabled = true;
     c.exceptions_enabled = true;
-    c.max_memories = 1;
+    c.max_memories = 3;
     c.memory64_enabled = false;
     c.gc_enabled = false;
     c.tail_call_enabled = false;
@@ -339,11 +339,12 @@ fn compare(engine: &Engine, wasm: &[u8], tally: &mut Tally) -> Result<(), String
     tally.compared += 1;
     tally.waits += u64::from(rewritten.replaced > 0);
     tally.throws += u64::from(rewritten.uses_exceptions);
-    let unshared_memory = original.imports().all(|i| !matches!(i.ty(), ExternType::Memory(_)))
-        && wasmparser::Parser::new(0).parse_all(wasm).any(|p| match p {
-            Ok(wasmparser::Payload::MemorySection(r)) => r.into_iter().any(|m| m.is_ok_and(|m| !m.shared)),
-            _ => false,
-        });
+    // A defined memory declared without `shared` (the only importable one is
+    // shared): the rewrite makes it shared and traps its waits itself.
+    let unshared_memory = wasmparser::Parser::new(0).parse_all(wasm).any(|p| match p {
+        Ok(wasmparser::Payload::MemorySection(r)) => r.into_iter().any(|m| m.is_ok_and(|m| !m.shared)),
+        _ => false,
+    });
 
     // The rewritten side first: a start function's wait that would block
     // there would block the original for ever.
@@ -436,6 +437,33 @@ fn unshared_waits_trap_like_the_originals() {
         }
     }
     let wasm = wat::parse_str(format!("(module (memory 1)\n{funcs})")).unwrap();
+    let mut tally = Tally::default();
+    compare(&engine, &wasm, &mut tally).unwrap();
+    assert_eq!(tally.calls, n);
+}
+
+#[test]
+fn waits_on_other_memories_behave_like_the_originals() {
+    // Memory 1 unshared (the rewrite makes it shared and traps its waits),
+    // memory 2 shared (a wait there stays Wasmtime's, and times out).
+    let engine = engine();
+    let mut funcs = String::new();
+    let mut n = 0;
+    for mem in [1, 2] {
+        for (addr, offset) in [(-1, 471869), (-1, 1), (3, 0), (65533, 0), (65536, 0), (0, 0)] {
+            for (op, value) in [("memory.atomic.wait32", "i32.const 0"), ("memory.atomic.wait64", "i64.const 0")] {
+                funcs.push_str(&format!(
+                    "(func (export \"f{n}\") (result i32) ({op} {mem} offset={offset} (i32.const {addr}) ({value}) (i64.const 0)))\n"
+                ));
+                n += 1;
+            }
+            funcs.push_str(&format!(
+                "(func (export \"f{n}\") (result i32) (memory.atomic.notify {mem} offset={offset} (i32.const {addr}) (i32.const 1)))\n"
+            ));
+            n += 1;
+        }
+    }
+    let wasm = wat::parse_str(format!("(module (memory 1) (memory 1) (memory 1 1 shared)\n{funcs})")).unwrap();
     let mut tally = Tally::default();
     compare(&engine, &wasm, &mut tally).unwrap();
     assert_eq!(tally.calls, n);

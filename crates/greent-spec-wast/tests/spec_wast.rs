@@ -1,6 +1,6 @@
 //! Wasmtime's wast suites (spec and misc tests) with every core module passed
-//! through greent's rewrite first, as `greent` runs a guest: a defined memory
-//! becomes an imported shared `env.memory`, and atomic wait/notify become
+//! through greent's rewrite first, as `greent` runs a guest: a defined memory 0
+//! becomes an imported shared `env.memory`, and atomic wait/notify on it become
 //! `greent.*` host calls. `scripts/wasmtime-wast.sh` runs the same suites
 //! without the rewrite.
 
@@ -38,15 +38,19 @@ impl CoreModuleHooks for Rewrite {
             let m = SharedMemory::new(store.engine(), MemoryType::shared(1, 2)?)?;
             linker.define(&mut *store, "spectest", "memory", m)?;
         }
+        // The `greent.*` calls wait on memory 0, the first memory import.
+        let mut memories = module.imports().filter_map(|i| match i.ty() {
+            ExternType::Memory(ty) => Some((i.module().to_string(), i.name().to_string(), ty)),
+            _ => None,
+        });
         let mut memory = None;
-        for import in module.imports() {
-            let ExternType::Memory(ty) = import.ty() else { continue };
-            if (import.module(), import.name()) == ("env", "memory") && ty.is_shared() {
+        if let Some((module_name, name, ty)) = memories.next() {
+            if (module_name.as_str(), name.as_str()) == ("env", "memory") && ty.is_shared() {
                 // The module's own memory, which the rewrite made an import.
                 let m = SharedMemory::new(store.engine(), ty)?;
                 linker.define(&mut *store, "env", "memory", m.clone())?;
                 memory = Some(m);
-            } else if let Ok(Extern::SharedMemory(m)) = linker.get(&mut *store, import.module(), import.name()) {
+            } else if let Ok(Extern::SharedMemory(m)) = linker.get(&mut *store, &module_name, &name) {
                 memory = Some(m);
             }
         }
@@ -147,7 +151,7 @@ fn run(test: &WastTest, config: WastConfig) -> wasmtime::Result<()> {
 }
 
 /// What the rewrite rejects for now; a test failing only with these passes.
-const UNSUPPORTED: [&str; 2] = ["modules with more than one memory are not supported", "64-bit memories are not supported"];
+const UNSUPPORTED: [&str; 1] = ["64-bit memories are not supported"];
 
 /// Tests that fail through the rewrite for other reasons, and why.
 const KNOWN_FAILURES: [(&str, &str); 9] = [
