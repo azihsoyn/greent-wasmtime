@@ -96,7 +96,7 @@ struct ThreadInstance {
     stack_pointer: Option<GlobalPtr>,
     /// An instance of its own: its per-thread globals and their values in a
     /// new instance, put back before the instance runs another thread.
-    initial_globals: Vec<(wasmtime::Global, Val)>,
+    initial_globals: Vec<InitialGlobal>,
     /// An instance of its own (not with a shared instance).
     instance: Option<wasmtime::Instance>,
     /// With `shared_instance`, keeps the main store, whose instance `start`
@@ -166,6 +166,56 @@ struct SharedStart {
 // store that owns it alive.
 unsafe impl Send for SharedStart {}
 unsafe impl Sync for SharedStart {}
+
+/// A per-thread global's value in a new instance. Numbers are copied back
+/// through the global's address: `Global::set` checked the value's type on
+/// every reset, a fifth of Ayu's `spawn` on one worker.
+enum InitialGlobal {
+    Bits32 { at: *mut u32, bits: u32 },
+    Bits64 { at: *mut u64, bits: u64 },
+    Bits128 { at: *mut u128, bits: u128 },
+    Other(wasmtime::Global, Val),
+}
+
+// SAFETY: `at` points into the instance of the store it is kept with, and is
+// only written by whoever owns that store.
+unsafe impl Send for InitialGlobal {}
+
+impl InitialGlobal {
+    fn new(store: &mut Store<Host>, global: wasmtime::Global) -> Self {
+        let at = global.as_ptr(&*store);
+        // SAFETY: the global's definition holds a value of its type, and
+        // nothing runs in the store now.
+        unsafe {
+            match global.ty(&*store).content() {
+                wasmtime::ValType::I32 | wasmtime::ValType::F32 => {
+                    Self::Bits32 { at: at.cast(), bits: at.cast::<u32>().read_unaligned() }
+                }
+                wasmtime::ValType::I64 | wasmtime::ValType::F64 => {
+                    Self::Bits64 { at: at.cast(), bits: at.cast::<u64>().read_unaligned() }
+                }
+                wasmtime::ValType::V128 => Self::Bits128 { at: at.cast(), bits: at.cast::<u128>().read_unaligned() },
+                wasmtime::ValType::Ref(_) => {
+                    let value = global.get(&mut *store);
+                    Self::Other(global, value)
+                }
+            }
+        }
+    }
+
+    fn reset(&self, store: &mut Store<Host>) -> wasmtime::Result<()> {
+        // SAFETY: as in `new`; the store is not running.
+        unsafe {
+            match *self {
+                Self::Bits32 { at, bits } => at.write_unaligned(bits),
+                Self::Bits64 { at, bits } => at.write_unaligned(bits),
+                Self::Bits128 { at, bits } => at.write_unaligned(bits),
+                Self::Other(ref global, ref value) => global.set(store, value.clone())?,
+            }
+        }
+        Ok(())
+    }
+}
 
 /// The address of a guest global's value, kept with the instance that owns it.
 #[derive(Clone, Copy)]
@@ -883,8 +933,8 @@ async fn call_entry(
 /// Puts a reused thread store's globals and tables back to a new thread's.
 fn reset_thread_state(shared: &'static Shared, thread: &mut ThreadInstance) -> wasmtime::Result<()> {
     let Some(start) = shared.shared_start.get() else {
-        for (global, value) in &thread.initial_globals {
-            global.set(&mut thread.store, value.clone())?;
+        for global in &thread.initial_globals {
+            global.reset(&mut thread.store)?;
         }
         return Ok(());
     };
@@ -924,7 +974,7 @@ async fn new_thread_instance(shared: &'static Shared) -> wasmtime::Result<Thread
         .filter(|e| e.name().starts_with(RESET_GLOBAL_PREFIX))
         .filter_map(|e| e.into_global())
         .collect();
-    let initial_globals = globals.into_iter().map(|g| { let v = g.get(&mut store); (g, v) }).collect();
+    let initial_globals = globals.into_iter().map(|g| InitialGlobal::new(&mut store, g)).collect();
     Ok(ThreadInstance { store, start, stack_pointer, initial_globals, instance: Some(instance), _main: None })
 }
 
