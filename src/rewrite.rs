@@ -71,6 +71,9 @@ struct Rewriter {
     stack_pointer: Option<u32>,
     /// For each tag that a `throw` raises, the function added to throw it.
     throw_helpers: std::collections::BTreeMap<u32, ThrowHelper>,
+    /// Parameter count of each defined function, and the next body's index.
+    func_params: Vec<u32>,
+    next_body: usize,
 }
 
 /// A function added to throw one tag, so that functions throwing it only call
@@ -132,6 +135,30 @@ impl Rewriter {
         for &g in &self.reset_globals {
             exports.export(&format!("{RESET_GLOBAL_PREFIX}{g}"), wasm_encoder::ExportKind::Global, g);
         }
+    }
+
+    /// Before an unshared wait's atomic load: drops the value and timeout,
+    /// keeps the address, and traps out of bounds if it is past 4 GiB with
+    /// the offset (a wait checks that before alignment; the load does not).
+    fn unshared_wait(&mut self, f: &mut Function, scratch: u32, memarg: &wasmparser::MemArg) -> Result<(), Error<RewriteError>> {
+        f.instruction(&Instruction::Drop).instruction(&Instruction::Drop);
+        f.instruction(&Instruction::LocalTee(scratch));
+        f.instruction(&Instruction::I64ExtendI32U);
+        f.instruction(&Instruction::I64Const(memarg.offset as i64));
+        f.instruction(&Instruction::I64Add);
+        f.instruction(&Instruction::I64Const(u32::MAX.into()));
+        f.instruction(&Instruction::I64GtU);
+        f.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
+        // Address and offset both u32::MAX: past the end of any 32-bit memory.
+        f.instruction(&Instruction::I32Const(-1));
+        let mut end = *memarg;
+        end.offset = u32::MAX.into();
+        end.align = 0;
+        f.instruction(&Instruction::I32Load8U(self.mem_arg(end)?));
+        f.instruction(&Instruction::Drop);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::LocalGet(scratch));
+        Ok(())
     }
 
     fn host_func(&self, i: u32) -> u32 {
@@ -275,21 +302,32 @@ impl Reencode for Rewriter {
         code: &mut wasm_encoder::CodeSection,
         func: wasmparser::FunctionBody<'_>,
     ) -> Result<(), Error<RewriteError>> {
-        let mut f = self.new_function_with_parsed_locals(&func)?;
+        // The parsed locals and, last, an i32 scratch local.
+        let mut locals = Vec::new();
+        let mut scratch = self.func_params[self.next_body];
+        self.next_body += 1;
+        for pair in func.get_locals_reader()? {
+            let (count, ty) = pair?;
+            scratch += count;
+            locals.push((count, self.val_type(ty)?));
+        }
+        locals.push((1, wasm_encoder::ValType::I32));
+        let mut f = Function::new(locals);
         let mut reader = func.get_operators_reader()?;
         while !reader.eof() {
             match reader.read()? {
                 // A wait on a memory that was not shared traps (threads
                 // proposal); greent made it shared, so trap here instead of
-                // waiting on it, perhaps for ever. An out-of-bounds or
-                // misaligned address traps first, as an atomic load checks.
+                // waiting on it, perhaps for ever. A bad address traps first,
+                // in Wasmtime's order: past 4 GiB, then misaligned (as an
+                // atomic load checks), then past the memory's end.
                 Operator::MemoryAtomicWait32 { memarg } if self.unshared => {
-                    f.instruction(&Instruction::Drop).instruction(&Instruction::Drop);
+                    self.unshared_wait(&mut f, scratch, &memarg)?;
                     f.instruction(&Instruction::I32AtomicLoad(self.mem_arg(memarg)?));
                     f.instruction(&Instruction::Unreachable);
                 }
                 Operator::MemoryAtomicWait64 { memarg } if self.unshared => {
-                    f.instruction(&Instruction::Drop).instruction(&Instruction::Drop);
+                    self.unshared_wait(&mut f, scratch, &memarg)?;
                     f.instruction(&Instruction::I64AtomicLoad(self.mem_arg(memarg)?));
                     f.instruction(&Instruction::Unreachable);
                 }
@@ -348,6 +386,7 @@ pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<Rewritten> {
     let mut thrown_tags = std::collections::BTreeSet::new();
     let mut defined_funcs = 0u32;
     let mut type_params: Vec<Option<u32>> = Vec::new();
+    let mut func_params: Vec<u32> = Vec::new();
     for payload in Parser::new(0).parse_all(wasm) {
         match payload? {
             Payload::TagSection(r) => {
@@ -358,6 +397,9 @@ pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<Rewritten> {
             }
             Payload::FunctionSection(r) => {
                 defined_funcs += r.count();
+                for ty in r {
+                    func_params.push(type_params.get(ty? as usize).copied().flatten().unwrap_or(0));
+                }
             }
             Payload::TypeSection(r) => {
                 for group in r {
@@ -488,7 +530,17 @@ pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<Rewritten> {
         throw_helpers.insert(tag, ThrowHelper { ty, params, func });
     }
     let mut module = wasm_encoder::Module::new();
-    Rewriter { imported_funcs, types, convert_memory, unshared, reset_globals: reset_globals.clone(), stack_pointer, throw_helpers }
+    Rewriter {
+        imported_funcs,
+        types,
+        convert_memory,
+        unshared,
+        reset_globals: reset_globals.clone(),
+        stack_pointer,
+        throw_helpers,
+        func_params,
+        next_body: 0,
+    }
         .parse_core_module(&mut module, Parser::new(0), wasm)
         .map_err(|e| wasmtime::Error::msg(format!("rewrite failed: {e:?}")))?;
     let reusable_instances = !writes_tables && resets_all;
