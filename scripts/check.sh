@@ -213,6 +213,14 @@ if [ $? -ne 0 ] || printf '%s\n' "$out" | grep -q "not sharing the instance"; th
   fails=$((fails + 1))
   echo "FAIL shared-instance five-mutable-globals:"; show "$out"
 fi
+# A mutable reference global keeps the instance per thread, instead of trapping
+# when a thread starts.
+runs=$((runs + 1))
+out=$(GREENT_SHARED_INSTANCE=true run --workers 8 guests/wat/ref-globals.wat)
+if [ $? -ne 0 ] || ! printf '%s\n' "$out" | grep -q "a mutable global holds references"; then
+  fails=$((fails + 1))
+  echo "FAIL ref-globals:"; show "$out"
+fi
 for shared in false true; do
   for w in 1 8; do
     for m in thread-globals thread-tables reset-globals; do
