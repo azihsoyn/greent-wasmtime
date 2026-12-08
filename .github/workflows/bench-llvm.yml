@@ -1,7 +1,8 @@
 name: bench-llvm
 
 # zstd and QuickJS natively and on greent (Cranelift / LLVM), on CI runners
-# (scripts/bench-ci.py), or a profile of zstd -T1 or QuickJS (scripts/profile-ci.py).
+# (scripts/bench-ci.py), or a profile of zstd -T1, QuickJS or an Ayu-shaped fib
+# (scripts/profile-ci.py).
 # Run by hand.
 on:
   workflow_dispatch:
@@ -14,7 +15,7 @@ on:
       target:
         description: what profile measures
         type: choice
-        options: [zstd, qjs, qjs-raytrace, qjs-chan]
+        options: [zstd, qjs, qjs-raytrace, qjs-chan, fib]
         default: zstd
 
 permissions:
