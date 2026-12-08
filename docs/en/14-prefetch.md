@@ -93,7 +93,7 @@ Most of what remains on x86_64 comes from how wasm32 addresses work, and little 
 - Wasmtime turns a direct call to `greent.prefetch` into `prefetch` of memory 0's base plus the zero-extended address, as LLVM does, without a bounds check: the base plus a 32-bit address stays within 4 GiB of it, and a prefetch faults at no address.
 - Filetests (`isa/{aarch64,x64,riscv64,s390x}/prefetch.clif`, `runtests/prefetch.clif`) check the encodings with Capstone and run prefetches at 0, -1 and an unmapped address.
 
-zstd at level 12 on Wasmtime's Rust sources (about 140 MB), Apple M5 Pro, medians of 9 interleaved runs, time relative to native:
+zstd at level 12 on Wasmtime's Rust sources (about 120 MB), Apple M5 Pro, medians of 9 interleaved runs, time relative to native:
 
 | | `-T1` | `-T8` |
 | --- | --- | --- |

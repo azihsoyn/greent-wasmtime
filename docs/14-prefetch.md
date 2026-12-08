@@ -93,7 +93,7 @@ x86_64 に残る差の大半は wasm32 のアドレスの決まりから来て�
 - Wasmtime は `greent.prefetch` の直接の呼び出しを、メモリ 0 の先頭にゼロ拡張したアドレスを足した位置の `prefetch` にする。LLVM と同じく範囲の検査はしない。先頭に 32 ビットのアドレスを足しても先頭から 4 GiB 以内に収まり、先読みはどのアドレスでも例外を起こさないため。
 - filetest（`isa/{aarch64,x64,riscv64,s390x}/prefetch.clif`、`runtests/prefetch.clif`）で、符号化を Capstone で確かめ、0、-1、割り当てのないアドレスで先読みを実行する。
 
-zstd のレベル 12 で Wasmtime の Rust ソース（約 140 MB）を圧縮。Apple M5 Pro、交互に 9 回の中央値、ネイティブに対する時間の比:
+zstd のレベル 12 で Wasmtime の Rust ソース（約 120 MB）を圧縮。Apple M5 Pro、交互に 9 回の中央値、ネイティブに対する時間の比:
 
 | | `-T1` | `-T8` |
 | --- | --- | --- |
