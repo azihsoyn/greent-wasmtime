@@ -45,12 +45,15 @@ def build_native():
 
 def variants():
     if TARGET == "fib":
-        # cranelift-before: with the switches of the change being measured
-        # turned off (now the stack-check slack and `test`/`tst` of `band`).
-        before = {"GREENT_CRANELIFT_STACK_SLACK": "0", "GREENT_CRANELIFT_TEST_BAND": "0"}
-        for v in ("cranelift-before", "cranelift", "llvm"):
+        # The switches of the change being measured (now the stack-check slack
+        # and `test`/`tst` of `band`), all off, each alone, and all on.
+        # cranelift-before runs again last to show the run-to-run noise.
+        slack, test = {"GREENT_CRANELIFT_STACK_SLACK": "0"}, {"GREENT_CRANELIFT_TEST_BAND": "0"}
+        for v, env in (("cranelift-before", {**slack, **test}), ("cranelift-slack-only", test),
+                       ("cranelift-test-only", slack), ("cranelift", {}), ("llvm", {}),
+                       ("cranelift-before-again", {**slack, **test})):
             yield v, [G, "--workers", "1", f"{ROOT}/guests/wat/fib.wat"], {
-                **(before if v == "cranelift-before" else {}), "GREENT_LLVM": str(v == "llvm").lower(),
+                **env, "GREENT_LLVM": str(v == "llvm").lower(),
                 "GREENT_PERF_MAP": "true", "GREENT_SAVE_CODE": f"{P}/{v}.cwasm"}
         return
     if TARGET == "qjs-chan":
