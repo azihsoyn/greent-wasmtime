@@ -78,4 +78,6 @@ apply . wasmtime-cranelift-codegen.patch
 # returned by gc_alloc_raw may have garbage in its upper 32 bits.
 apply . wasmtime-winch-gc-ref.patch
 apply . wasmtime-wast-hooks.patch
+apply . wasmtime-bugpoint-pinned-reg.patch
+apply . wasmtime-cranelift-prefetch.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"

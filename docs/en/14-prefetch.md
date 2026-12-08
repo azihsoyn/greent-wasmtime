@@ -38,11 +38,13 @@ zstd `-T1` on a Neoverse N2 (one run each):
 
 Guests can now import a prefetch hint, `greent.prefetch` (`(i32) -> ()`).
 
+This import is greent's own extension, not part of WebAssembly or WASI. WebAssembly has no prefetch instruction: [WebAssembly/design#1364](https://github.com/WebAssembly/design/issues/1364) asked for one in 2020 and is still open, without a proposal. A guest that imports `greent.prefetch` instantiates on another runtime only if the embedder defines the import.
+
 - Guest: `-include guests/include/greent-prefetch.h` turns `__builtin_prefetch` into a call to this import, without changing the guest's source. `guests/zstd/build.sh` also builds `out/zstd-prefetch.wasm`.
 - LLVM (`crates/greent-llvm`): a direct call becomes one `llvm.prefetch` (read, highest locality) of the linear memory base plus the address. On arm64 that is the single instruction `prfm pldl1keep, [x19, w2, uxtw]`.
-- Cranelift (`patches/wasmtime-greent-prefetch.patch`): Cranelift has no prefetch instruction, so a direct call compiles to nothing. `Module::is_greent_prefetch` tells whether an import is `greent.prefetch`.
+- Cranelift: a direct call becomes a `prefetch` instruction, the same as LLVM's (see "Prefetching with Cranelift" below; until 2026-12-08 it compiled to nothing). `Module::is_greent_prefetch` (`patches/wasmtime-greent-prefetch.patch`) tells whether an import is `greent.prefetch`.
 - Host: a function that does nothing, used only when the import is reached through `call_indirect` or `ref.func`.
-- Other runtimes can satisfy the import with a function that does nothing.
+- Other runtimes: the embedder has to define the import, as a function that does nothing; `wasmtime run` and other CLIs refuse the module otherwise.
 
 ### Why it is safe
 
@@ -81,6 +83,30 @@ With prefetching, x86_64 still runs 1.40 times native's instructions (1.25 on ar
 - Folding 32-bit sums into 64-bit addressing modes changes the result of correct programs that subtract from pointers (an add that wraps, in wasm). Only adding a negative constant is safe, and that saves about one instruction in the hot loop.
 
 Most of what remains on x86_64 comes from how wasm32 addresses work, and little of it can be removed safely in the compiler.
+
+## Prefetching with Cranelift (2026-12-08)
+
+`patches/wasmtime-cranelift-prefetch.patch` adds a `prefetch` instruction to Cranelift's IR: `prefetch flags, p, offset`, a hint that never traps.
+
+- aarch64: `prfm pldl1keep` (the encodings of a 64-bit `ldr`/`ldur` with opc = 0b10), with every addressing mode a load has, such as `[x1, w0, uxtw]`.
+- x86_64: `prefetcht0` (`0F 18 /1`), added to the assembler with a lone memory operand.
+- riscv64, s390x and Pulley: nothing.
+- The interpreter skips it, and analyses that look for a load's address skip it as well (it has the load format but no result).
+- Wasmtime turns a direct call to `greent.prefetch` into `prefetch` of memory 0's base plus the zero-extended address, as LLVM does, without a bounds check: the base plus a 32-bit address stays within 4 GiB of it, and a prefetch faults at no address.
+- Filetests (`isa/{aarch64,x64,riscv64,s390x}/prefetch.clif`, `runtests/prefetch.clif`) check the encodings with Capstone and run prefetches at 0, -1 and an unmapped address.
+
+zstd at level 12 on Wasmtime's Rust sources (about 120 MB), Apple M5 Pro, medians of 9 interleaved runs, time relative to native:
+
+| | `-T1` | `-T8` |
+| --- | --- | --- |
+| Cranelift | 1.42× | 1.54× |
+| Cranelift with prefetching | 1.30× | 1.29× |
+| LLVM | 1.26× | 1.39× |
+| LLVM with prefetching | 1.18× | 1.19× |
+
+With prefetching, Cranelift's `-T8` is faster than LLVM's without it.
+
+The Cranelift instruction does not depend on greent: [bytecodealliance/wasmtime#13075](https://github.com/bytecodealliance/wasmtime/issues/13075) asks for a prefetch instruction in Cranelift, and a maintainer said a PR would be welcome. Only the translation of `greent.prefetch` into it is specific to greent.
 
 ## What is left
 

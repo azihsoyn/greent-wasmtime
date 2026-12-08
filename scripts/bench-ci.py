@@ -96,10 +96,10 @@ def variants():
     zargs = ["-q", "-f", "-12", "-c"]
     for t in ("1", "8"):
         yield f"zstd -T{t}", "native", [f"{B}/zstd-native", *zargs, f"-T{t}", f"{B}/zstd-in"], {}
-        for v in ("cranelift", "llvm", "llvm (prefetch)"):
+        for v in ("cranelift", "cranelift (prefetch)", "llvm", "llvm (prefetch)"):
             wasm = "zstd-prefetch.wasm" if "prefetch" in v else "zstd.wasm"
             yield f"zstd -T{t}", v, [G, "--dir", f"{B}::/b", f"{ROOT}/guests/zstd/out/{wasm}", *zargs, f"-T{t}",
-                                    "/b/zstd-in"], {"GREENT_LLVM": str(v != "cranelift").lower()}
+                                    "/b/zstd-in"], {"GREENT_LLVM": str(v.startswith("llvm")).lower()}
     ts = ["--script", "ts-fixed.js", "4"]
     yield "qjs typescript", "native (goto)", [f"{B}/qjs-native", *ts], {}
     yield "qjs typescript", "native (switch)", [f"{B}/qjs-native-switch", *ts], {}

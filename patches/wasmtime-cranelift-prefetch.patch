@@ -1,0 +1,617 @@
+diff --git a/cranelift/assembler-x64/meta/src/generate/format.rs b/cranelift/assembler-x64/meta/src/generate/format.rs
+index 6cb6c1c..312f0ee 100644
+--- a/cranelift/assembler-x64/meta/src/generate/format.rs
++++ b/cranelift/assembler-x64/meta/src/generate/format.rs
+@@ -212,6 +212,7 @@ impl dsl::Format {
+             | [Mem(mem), Imm(_)]
+             | [RegMem(mem), Imm(_)]
+             | [RegMem(mem)]
++            | [Mem(mem)]
+             | [FixedReg(_), FixedReg(_), FixedReg(_), FixedReg(_), Mem(mem)] => {
+                 let digit = rex.unwrap_digit().unwrap();
+                 fmtln!(f, "let digit = 0x{digit:x};");
+diff --git a/cranelift/assembler-x64/meta/src/instructions/misc.rs b/cranelift/assembler-x64/meta/src/instructions/misc.rs
+index 18c8f6d..276eb53 100644
+--- a/cranelift/assembler-x64/meta/src/instructions/misc.rs
++++ b/cranelift/assembler-x64/meta/src/instructions/misc.rs
+@@ -7,6 +7,7 @@ pub fn list() -> Vec<Inst> {
+         inst("mfence", fmt("ZO", []), rex([0x0f, 0xae, 0xf0]), (_64b | compat) & sse2),
+         inst("sfence", fmt("ZO", []), rex([0x0f, 0xae, 0xf8]), _64b | compat),
+         inst("lfence", fmt("ZO", []), rex([0x0f, 0xae, 0xe8]), (_64b | compat) & sse2),
++        inst("prefetcht0", fmt("M", [r(m8)]), rex([0x0f, 0x18]).digit(1), _64b | compat),
+ 
+         inst("hlt", fmt("ZO", []), rex([0xf4]), _64b | compat),
+         inst("ud2", fmt("ZO", []), rex([0x0f, 0x0b]), _64b | compat).has_trap(),
+diff --git a/cranelift/codegen/meta/src/shared/instructions.rs b/cranelift/codegen/meta/src/shared/instructions.rs
+index 1fcac42..5039e29 100644
+--- a/cranelift/codegen/meta/src/shared/instructions.rs
++++ b/cranelift/codegen/meta/src/shared/instructions.rs
+@@ -3472,6 +3472,25 @@ pub(crate) fn define(
+         .other_side_effects(),
+     );
+ 
++    ig.push(
++        Inst::new(
++            "prefetch",
++            r#"
++        A hint that the memory at ``p + Offset`` will be read soon.
++
++        It loads nothing into a register and never traps, whatever the address:
++        a backend may emit a prefetch instruction or nothing at all.
++        "#,
++            &formats.load,
++        )
++        .operands_in(&[
++            Operand::new("MemFlags", &imm.memflags),
++            Operand::new("p", iAddr),
++            Operand::new("Offset", &imm.offset32).with_doc("Byte offset from base address"),
++        ])
++        .other_side_effects(),
++    );
++
+     ig.push(
+         Inst::new(
+             "fence",
+diff --git a/cranelift/codegen/src/inst_predicates.rs b/cranelift/codegen/src/inst_predicates.rs
+index c18a908..36226b3 100644
+--- a/cranelift/codegen/src/inst_predicates.rs
++++ b/cranelift/codegen/src/inst_predicates.rs
+@@ -172,9 +172,12 @@ pub fn is_constant_64bit(func: &Function, inst: Inst) -> Option<u64> {
+ /// Get the address, offset, and access type from the given instruction, if any.
+ pub fn inst_addr_offset_type(func: &Function, inst: Inst) -> Option<(Value, Offset32, Type)> {
+     match &func.dfg.insts[inst] {
++        // `prefetch` has this format but accesses nothing.
+         InstructionData::Load { arg, offset, .. } => {
+-            let ty = func.dfg.value_type(func.dfg.inst_results(inst)[0]);
+-            Some((*arg, *offset, ty))
++            let &[result] = func.dfg.inst_results(inst) else {
++                return None;
++            };
++            Some((*arg, *offset, func.dfg.value_type(result)))
+         }
+         InstructionData::LoadNoOffset { arg, .. } => {
+             let ty = func.dfg.value_type(func.dfg.inst_results(inst)[0]);
+diff --git a/cranelift/codegen/src/isa/aarch64/inst.isle b/cranelift/codegen/src/isa/aarch64/inst.isle
+index 033f187..24c306e 100644
+--- a/cranelift/codegen/src/isa/aarch64/inst.isle
++++ b/cranelift/codegen/src/isa/aarch64/inst.isle
+@@ -126,6 +126,11 @@
+         (mem AMode)
+         (flags MemFlagsData))
+ 
++       ;; A prefetch of the memory at `mem` for reading (`prfm pldl1keep`).
++       ;; It never faults.
++       (Prfm
++        (mem AMode))
++
+        ;; An 8-bit store.
+        (Store8
+         (rd Reg)
+@@ -5902,6 +5907,10 @@
+         dst))
+ 
+ ;; Helper for creating a `SequencePoint` instruction.
++(decl aarch64_prfm (AMode) SideEffectNoResult)
++(rule (aarch64_prfm amode)
++      (SideEffectNoResult.Inst (MInst.Prfm amode)))
++
+ (decl a64_sequence_point () SideEffectNoResult)
+ (rule (a64_sequence_point)
+       (SideEffectNoResult.Inst (MInst.SequencePoint)))
+diff --git a/cranelift/codegen/src/isa/aarch64/inst/emit.rs b/cranelift/codegen/src/isa/aarch64/inst/emit.rs
+index 0440a9f..7c9e97b 100644
+--- a/cranelift/codegen/src/isa/aarch64/inst/emit.rs
++++ b/cranelift/codegen/src/isa/aarch64/inst/emit.rs
+@@ -4101,6 +4101,38 @@ impl MachInstEmit for Inst {
+                 // Nothing.
+             }
+ 
++            &Inst::Prfm { ref mem } => {
++                let (mem_insts, mem) = mem_finalize(Some(sink), mem, I64, state);
++                for inst in mem_insts.into_iter() {
++                    inst.emit(sink, emit_info, state);
++                }
++                // The encodings of `ldr`/`ldur` of 64 bits with opc = 0b10,
++                // and the prefetch operation PLDL1KEEP (0) in the Rt field.
++                let op = 0b1111100010;
++                let rt = xreg(0);
++                match mem {
++                    AMode::Unscaled { rn, simm9 } => {
++                        sink.put4(enc_ldst_simm9(op, simm9, 0b00, rn, rt));
++                    }
++                    AMode::UnsignedOffset { rn, uimm12 } => {
++                        sink.put4(enc_ldst_uimm12(op, uimm12, rn, rt));
++                    }
++                    AMode::RegReg { rn, rm } => {
++                        sink.put4(enc_ldst_reg(op, rn, rm, false, None, rt));
++                    }
++                    AMode::RegScaled { rn, rm } => {
++                        sink.put4(enc_ldst_reg(op, rn, rm, true, None, rt));
++                    }
++                    AMode::RegScaledExtended { rn, rm, extendop } => {
++                        sink.put4(enc_ldst_reg(op, rn, rm, true, Some(extendop), rt));
++                    }
++                    AMode::RegExtended { rn, rm, extendop } => {
++                        sink.put4(enc_ldst_reg(op, rn, rm, false, Some(extendop), rt));
++                    }
++                    _ => panic!("unexpected amode for prfm: {mem:?}"),
++                }
++            }
++
+             &Inst::StackLimitJump { limit, ref handler } => {
+                 // Generate the following code:
+                 //         subs  xzr, sp, limit, uxtx
+diff --git a/cranelift/codegen/src/isa/aarch64/inst/mod.rs b/cranelift/codegen/src/isa/aarch64/inst/mod.rs
+index b4cc536..8bc921a 100644
+--- a/cranelift/codegen/src/isa/aarch64/inst/mod.rs
++++ b/cranelift/codegen/src/isa/aarch64/inst/mod.rs
+@@ -343,6 +343,7 @@ impl Inst {
+             Inst::ULoad32 { .. } => Some(I32),
+             Inst::SLoad32 { .. } => Some(I32),
+             Inst::ULoad64 { .. } => Some(I64),
++            Inst::Prfm { .. } => Some(I64),
+             Inst::FpuLoad16 { .. } => Some(F16),
+             Inst::FpuLoad32 { .. } => Some(F32),
+             Inst::FpuLoad64 { .. } => Some(F64),
+@@ -1069,6 +1070,7 @@ fn aarch64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
+             collector.reg_def(dst);
+         }
+         Inst::SequencePoint { .. } => {}
++        Inst::Prfm { mem } => memarg_operands(mem, collector),
+         Inst::StackProbeLoop { start, end, .. } => {
+             collector.reg_early_def(start);
+             collector.reg_use(end);
+@@ -1234,6 +1236,7 @@ impl MachInst for Inst {
+             | &Inst::ULoad32 { .. }
+             | &Inst::SLoad32 { .. }
+             | &Inst::ULoad64 { .. }
++            | &Inst::Prfm { .. }
+             | &Inst::LoadP64 { .. }
+             | &Inst::FpuLoad16 { .. }
+             | &Inst::FpuLoad32 { .. }
+@@ -3208,6 +3211,14 @@ impl Inst {
+             &Inst::SequencePoint {} => {
+                 format!("sequence_point")
+             }
++            &Inst::Prfm { ref mem } => {
++                let op = match mem {
++                    AMode::Unscaled { .. } => "prfum",
++                    _ => "prfm",
++                };
++                let (mem_str, mem) = mem_finalize_for_show(mem, I64, state);
++                format!("{mem_str}{op} pldl1keep, {mem}")
++            }
+             &Inst::StackLimitJump { limit, ref handler } => {
+                 let limit = pretty_print_reg(limit);
+                 format!("subs xzr, sp, {limit}, UXTX ; b.hs $ok ; b {handler:?} ; $ok:")
+diff --git a/cranelift/codegen/src/isa/aarch64/lower.isle b/cranelift/codegen/src/isa/aarch64/lower.isle
+index 96eabd3..e1e2068 100644
+--- a/cranelift/codegen/src/isa/aarch64/lower.isle
++++ b/cranelift/codegen/src/isa/aarch64/lower.isle
+@@ -2780,6 +2780,11 @@
+        (load $I64 (little_or_native_endian flags) address offset))
+       (aarch64_uload64 (amode $I64 address offset) flags))
+ 
++;;;; Rules for `prefetch` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
++
++(rule (lower (prefetch _flags address offset))
++      (side_effect (aarch64_prfm (amode $I64 address offset))))
++
+ (attr rule load_i128 (tag i128))
+ (attr rule load_i128 (tag vector))
+ (rule load_i128 (lower
+diff --git a/cranelift/codegen/src/isa/pulley_shared/lower.isle b/cranelift/codegen/src/isa/pulley_shared/lower.isle
+index a007f18..e9d75a2 100644
+--- a/cranelift/codegen/src/isa/pulley_shared/lower.isle
++++ b/cranelift/codegen/src/isa/pulley_shared/lower.isle
+@@ -1977,3 +1977,9 @@
+ (rule (lower (sequence_point))
+       (side_effect
+        (pulley_sequence_point)))
++
++;;;; Rules for `prefetch` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
++
++;; Only a hint: nothing to emit.
++(rule (lower (prefetch _flags _address _offset))
++      (output_none))
+diff --git a/cranelift/codegen/src/isa/riscv64/lower.isle b/cranelift/codegen/src/isa/riscv64/lower.isle
+index 1bdc9ca..9ca357e 100644
+--- a/cranelift/codegen/src/isa/riscv64/lower.isle
++++ b/cranelift/codegen/src/isa/riscv64/lower.isle
+@@ -3264,3 +3264,9 @@
+ (rule (lower (sequence_point))
+       (side_effect
+        (rv64_sequence_point)))
++
++;;;; Rules for `prefetch` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
++
++;; Only a hint: nothing to emit.
++(rule (lower (prefetch _flags _address _offset))
++      (output_none))
+diff --git a/cranelift/codegen/src/isa/s390x/lower.isle b/cranelift/codegen/src/isa/s390x/lower.isle
+index ebef3b3..8e80d6c 100644
+--- a/cranelift/codegen/src/isa/s390x/lower.isle
++++ b/cranelift/codegen/src/isa/s390x/lower.isle
+@@ -4802,3 +4802,9 @@
+ (rule (lower (sequence_point))
+       (side_effect
+        (s390x_sequence_point)))
++
++;;;; Rules for `prefetch` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
++
++;; Only a hint: nothing to emit.
++(rule (lower (prefetch _flags _address _offset))
++      (output_none))
+diff --git a/cranelift/codegen/src/isa/x64/lower.isle b/cranelift/codegen/src/isa/x64/lower.isle
+index 5dc9b89..259c564 100644
+--- a/cranelift/codegen/src/isa/x64/lower.isle
++++ b/cranelift/codegen/src/isa/x64/lower.isle
+@@ -3588,6 +3588,11 @@
+         (side_effect
+          (x64_xor_mem ty (to_amode flags addr offset) src2))))
+ 
++;; Rules for `prefetch` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
++
++(rule (lower (prefetch (mem_flags_data flags) address offset))
++      (side_effect (x64_prefetcht0_m (to_amode flags address offset))))
++
+ ;; Rules for `fence` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+ 
+ (rule (lower (fence))
+diff --git a/cranelift/interpreter/src/step.rs b/cranelift/interpreter/src/step.rs
+index 1a33da7..0d25437 100644
+--- a/cranelift/interpreter/src/step.rs
++++ b/cranelift/interpreter/src/step.rs
+@@ -1274,6 +1274,8 @@ where
+                 Address::try_from(addr).and_then(|addr| state.checked_store(addr, val, mem_flags)),
+             )
+         }
++        // Only a hint, which never traps.
++        Opcode::Prefetch => ControlFlow::Continue,
+         Opcode::Fence => {
+             // The interpreter always runs in a single threaded context, so we don't
+             // actually need to emit a fence here.
+diff --git a/crates/cranelift/src/func_environ.rs b/crates/cranelift/src/func_environ.rs
+index 5084d5b..e8e19a5 100644
+--- a/crates/cranelift/src/func_environ.rs
++++ b/crates/cranelift/src/func_environ.rs
+@@ -2348,13 +2348,32 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
+             .special_param(ArgumentPurpose::VMContext)
+             .unwrap();
+ 
+-        // greent patch: Cranelift has no prefetch instruction, so the hint
+-        // compiles to nothing (see `Module::is_greent_prefetch`).
++        // greent patch: the hint becomes a prefetch of memory 0 at the address
++        // (see `Module::is_greent_prefetch`). A prefetch never faults, and the
++        // base plus a 32-bit address stays within 4 GiB of the base, so there
++        // is no bounds check.
+         if self.env.module.is_greent_prefetch(callee_index)
+             && self.builder.func.dfg.signatures[sig_ref].returns.is_empty()
+             && wasm_call_args.len() == 1
+             && self.builder.func.dfg.value_type(wasm_call_args[0]) == ir::types::I32
+         {
++            let memory = MemoryIndex::from_u32(0);
++            if self
++                .env
++                .module
++                .memories
++                .get(memory)
++                .is_some_and(|m| m.idx_type == IndexType::I32)
++            {
++                let heap = self.env.get_or_create_heap(self.builder.func, memory);
++                let base_chain = self.env.heaps()[heap].base.clone();
++                let pointer_type = self.env.pointer_type();
++                let mut pos = self.builder.cursor();
++                let base = base_chain.emit(&mut pos, caller_vmctx);
++                let index = pos.ins().uextend(pointer_type, wasm_call_args[0]);
++                let addr = pos.ins().iadd(base, index);
++                pos.ins().prefetch(ir::MemFlagsData::trusted(), addr, 0);
++            }
+             return Ok(Reachability::Reachable(SmallVec::new()));
+         }
+ 
+diff --git a/cranelift/filetests/filetests/isa/aarch64/prefetch.clif b/cranelift/filetests/filetests/isa/aarch64/prefetch.clif
+new file mode 100644
+index 0000000..81391f0
+--- /dev/null
++++ b/cranelift/filetests/filetests/isa/aarch64/prefetch.clif
+@@ -0,0 +1,65 @@
++test compile precise-output
++set unwind_info=false
++target aarch64
++
++function %prefetch_reg(i64) {
++block0(v0: i64):
++  prefetch notrap v0
++  return
++}
++
++; VCode:
++; block0:
++;   prfm pldl1keep, [x0]
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   prfm pldl1keep, [x0]
++;   ret
++
++function %prefetch_offsets(i64) {
++block0(v0: i64):
++  prefetch notrap v0+8
++  prefetch notrap v0-8
++  prefetch notrap v0+3
++  prefetch notrap v0+65536
++  return
++}
++
++; VCode:
++; block0:
++;   prfm pldl1keep, [x0, #8]
++;   prfum pldl1keep, [x0, #-8]
++;   prfum pldl1keep, [x0, #3]
++;   movz x5, #1, LSL #16
++;   prfm pldl1keep, [x0, x5]
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   prfm pldl1keep, [x0, #8]
++;   prfum pldl1keep, [x0, #-8]
++;   prfum pldl1keep, [x0, #3]
++;   mov x5, #0x10000
++;   prfm pldl1keep, [x0, x5]
++;   ret
++
++function %prefetch_uextend(i64, i32) {
++block0(v0: i64, v1: i32):
++  v2 = uextend.i64 v1
++  v3 = iadd v0, v2
++  prefetch notrap v3
++  return
++}
++
++; VCode:
++; block0:
++;   prfm pldl1keep, [x0, w1, UXTW]
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   prfm pldl1keep, [x0, w1, uxtw]
++;   ret
++
+diff --git a/cranelift/filetests/filetests/isa/riscv64/prefetch.clif b/cranelift/filetests/filetests/isa/riscv64/prefetch.clif
+new file mode 100644
+index 0000000..a7e182f
+--- /dev/null
++++ b/cranelift/filetests/filetests/isa/riscv64/prefetch.clif
+@@ -0,0 +1,51 @@
++test compile precise-output
++set unwind_info=false
++target riscv64
++
++function %prefetch_reg(i64) {
++block0(v0: i64):
++  prefetch notrap v0
++  return
++}
++
++; VCode:
++; block0:
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   ret
++
++function %prefetch_offsets(i64) {
++block0(v0: i64):
++  prefetch notrap v0+8
++  prefetch notrap v0-8
++  prefetch notrap v0+3
++  prefetch notrap v0+65536
++  return
++}
++
++; VCode:
++; block0:
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   ret
++
++function %prefetch_uextend(i64, i32) {
++block0(v0: i64, v1: i32):
++  v2 = uextend.i64 v1
++  v3 = iadd v0, v2
++  prefetch notrap v3
++  return
++}
++
++; VCode:
++; block0:
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   ret
++
+diff --git a/cranelift/filetests/filetests/isa/s390x/prefetch.clif b/cranelift/filetests/filetests/isa/s390x/prefetch.clif
+new file mode 100644
+index 0000000..7550031
+--- /dev/null
++++ b/cranelift/filetests/filetests/isa/s390x/prefetch.clif
+@@ -0,0 +1,51 @@
++test compile precise-output
++set unwind_info=false
++target s390x
++
++function %prefetch_reg(i64) {
++block0(v0: i64):
++  prefetch notrap v0
++  return
++}
++
++; VCode:
++; block0:
++;   br %r14
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   br %r14
++
++function %prefetch_offsets(i64) {
++block0(v0: i64):
++  prefetch notrap v0+8
++  prefetch notrap v0-8
++  prefetch notrap v0+3
++  prefetch notrap v0+65536
++  return
++}
++
++; VCode:
++; block0:
++;   br %r14
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   br %r14
++
++function %prefetch_uextend(i64, i32) {
++block0(v0: i64, v1: i32):
++  v2 = uextend.i64 v1
++  v3 = iadd v0, v2
++  prefetch notrap v3
++  return
++}
++
++; VCode:
++; block0:
++;   br %r14
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   br %r14
++
+diff --git a/cranelift/filetests/filetests/isa/x64/prefetch.clif b/cranelift/filetests/filetests/isa/x64/prefetch.clif
+new file mode 100644
+index 0000000..838eb52
+--- /dev/null
++++ b/cranelift/filetests/filetests/isa/x64/prefetch.clif
+@@ -0,0 +1,92 @@
++test compile precise-output
++set unwind_info=false
++target x86_64
++
++function %prefetch_reg(i64) {
++block0(v0: i64):
++  prefetch notrap v0
++  return
++}
++
++; VCode:
++;   pushq %rbp
++;   movq %rsp, %rbp
++; block0:
++;   prefetcht0 (%rdi)
++;   movq %rbp, %rsp
++;   popq %rbp
++;   retq
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   pushq %rbp
++;   movq %rsp, %rbp
++; block1: ; offset 0x4
++;   prefetcht0 (%rdi)
++;   movq %rbp, %rsp
++;   popq %rbp
++;   retq
++
++function %prefetch_offsets(i64) {
++block0(v0: i64):
++  prefetch notrap v0+8
++  prefetch notrap v0-8
++  prefetch notrap v0+3
++  prefetch notrap v0+65536
++  return
++}
++
++; VCode:
++;   pushq %rbp
++;   movq %rsp, %rbp
++; block0:
++;   prefetcht0 8(%rdi)
++;   prefetcht0 -8(%rdi)
++;   prefetcht0 3(%rdi)
++;   prefetcht0 0x10000(%rdi)
++;   movq %rbp, %rsp
++;   popq %rbp
++;   retq
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   pushq %rbp
++;   movq %rsp, %rbp
++; block1: ; offset 0x4
++;   prefetcht0 8(%rdi)
++;   prefetcht0 -8(%rdi)
++;   prefetcht0 3(%rdi)
++;   prefetcht0 0x10000(%rdi)
++;   movq %rbp, %rsp
++;   popq %rbp
++;   retq
++
++function %prefetch_uextend(i64, i32) {
++block0(v0: i64, v1: i32):
++  v2 = uextend.i64 v1
++  v3 = iadd v0, v2
++  prefetch notrap v3
++  return
++}
++
++; VCode:
++;   pushq %rbp
++;   movq %rsp, %rbp
++; block0:
++;   movl %esi, %esi
++;   prefetcht0 (%rdi, %rsi)
++;   movq %rbp, %rsp
++;   popq %rbp
++;   retq
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   pushq %rbp
++;   movq %rsp, %rbp
++; block1: ; offset 0x4
++;   movl %esi, %esi
++;   prefetcht0 (%rdi, %rsi)
++;   movq %rbp, %rsp
++;   popq %rbp
++;   retq
++
+diff --git a/cranelift/filetests/filetests/runtests/prefetch.clif b/cranelift/filetests/filetests/runtests/prefetch.clif
+new file mode 100644
+index 0000000..bddbf46
+--- /dev/null
++++ b/cranelift/filetests/filetests/runtests/prefetch.clif
+@@ -0,0 +1,16 @@
++test interpret
++test run
++target aarch64
++target x86_64
++
++;; A prefetch never traps, whatever the address.
++function %prefetch_anywhere(i64) -> i32 {
++block0(v0: i64):
++  prefetch notrap v0
++  prefetch notrap v0+4096
++  v1 = iconst.i32 1
++  return v1
++}
++; run: %prefetch_anywhere(0) == 1
++; run: %prefetch_anywhere(-1) == 1
++; run: %prefetch_anywhere(0x7fff_ffff_0000) == 1

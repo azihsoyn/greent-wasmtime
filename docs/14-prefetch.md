@@ -38,11 +38,13 @@ Neoverse N2 で、zstd `-T1`（1 回ずつ）:
 
 ゲストがインポートできる先読みのヒント `greent.prefetch`（`(i32) -> ()`）を足した。
 
+このインポートは greent 独自の拡張で、WebAssembly にも WASI にも無い。WebAssembly には先読みの命令が無い。[WebAssembly/design#1364](https://github.com/WebAssembly/design/issues/1364) で 2020 年に求められたが、今も open のままで提案になっていない。`greent.prefetch` をインポートするゲストは、ほかのランタイムでは、埋め込む側がこのインポートを定義したときだけインスタンス化できる。
+
 - ゲスト: `guests/include/greent-prefetch.h` を `-include` で読ませると、`__builtin_prefetch` がこのインポートの呼び出しになる。ゲストのソースは変えなくてよい。zstd は `guests/zstd/build.sh` が `out/zstd-prefetch.wasm` も作る。
 - LLVM（`crates/greent-llvm`）: 直接の呼び出しを、線形メモリの基底 + アドレスへの `llvm.prefetch`（読み込み、最も高い局所性）1 個にする。arm64 では `prfm pldl1keep, [x19, w2, uxtw]` の 1 命令になる。
-- Cranelift（`patches/wasmtime-greent-prefetch.patch`）: Cranelift には先読みの命令がないので、直接の呼び出しを何も出さないようにする。インポートが `greent.prefetch` かどうかは `Module::is_greent_prefetch` で見る。
+- Cranelift: 直接の呼び出しを、LLVM と同じ先読みの `prefetch` 命令にする（下の「Cranelift での先読み」。2026-12-08 までは何も出していなかった）。インポートが `greent.prefetch` かどうかは `Module::is_greent_prefetch`（`patches/wasmtime-greent-prefetch.patch`）で見る。
 - ホスト: 何もしない関数を定義する。`call_indirect` や `ref.func` から呼ばれたときだけ使われる。
-- ほかのランタイムでは、何もしない関数をこのインポートに渡せば動く。
+- ほかのランタイム: 埋め込む側が、何もしない関数としてこのインポートを定義する必要がある。`wasmtime run` などの CLI は、そのままではモジュールを受け付けない。
 
 ### なぜ安全か
 
@@ -81,6 +83,30 @@ x86_64 では、prefetch を入れても命令数がネイティブの 1.40 倍�
 - 32 ビットの足し算を 64 ビットのアドレス指定にまとめると、ポインタから引く計算（wasm では一周する足し算になる）を含む正しいプログラムの結果が変わる。結果が変わらないと言えるのは負の定数を足す場合だけで、ホットなループで 1 命令ほどしか減らない。
 
 x86_64 に残る差の大半は wasm32 のアドレスの決まりから来ていて、コンパイラ側で安全に縮められる部分は小さい。
+
+## Cranelift での先読み（2026-12-08）
+
+`patches/wasmtime-cranelift-prefetch.patch` で、Cranelift の IR に `prefetch` 命令を足した。`prefetch flags, p, offset` は、トラップしないヒント。
+
+- aarch64: `prfm pldl1keep`（64 ビットの `ldr`/`ldur` の符号化で opc = 0b10）。`[x1, w0, uxtw]` などロードと同じアドレス指定がすべて使える。
+- x86_64: `prefetcht0`（`0F 18 /1`）。アセンブラに、メモリのオペランドだけを取る形を足した。
+- riscv64、s390x、Pulley: 何も出さない。
+- インタプリタは読み飛ばす。ロードのアドレスを探す解析も読み飛ばす（ロードと同じ形式だが結果がない）。
+- Wasmtime は `greent.prefetch` の直接の呼び出しを、メモリ 0 の先頭にゼロ拡張したアドレスを足した位置の `prefetch` にする。LLVM と同じく範囲の検査はしない。先頭に 32 ビットのアドレスを足しても先頭から 4 GiB 以内に収まり、先読みはどのアドレスでも例外を起こさないため。
+- filetest（`isa/{aarch64,x64,riscv64,s390x}/prefetch.clif`、`runtests/prefetch.clif`）で、符号化を Capstone で確かめ、0、-1、割り当てのないアドレスで先読みを実行する。
+
+zstd のレベル 12 で Wasmtime の Rust ソース（約 120 MB）を圧縮。Apple M5 Pro、交互に 9 回の中央値、ネイティブに対する時間の比:
+
+| | `-T1` | `-T8` |
+| --- | --- | --- |
+| Cranelift | 1.42 倍 | 1.54 倍 |
+| Cranelift で先読みあり | 1.30 倍 | 1.29 倍 |
+| LLVM | 1.26 倍 | 1.39 倍 |
+| LLVM で先読みあり | 1.18 倍 | 1.19 倍 |
+
+先読みありの Cranelift の `-T8` は、先読みなしの LLVM より速い。
+
+Cranelift の命令そのものは greent に依存しない。[bytecodealliance/wasmtime#13075](https://github.com/bytecodealliance/wasmtime/issues/13075) で Cranelift への先読みの命令が求められていて、メンテナが PR を歓迎すると答えている。greent に固有なのは、`greent.prefetch` をこの命令に変える部分だけ。
 
 ## 残り
 
