@@ -104,6 +104,8 @@ Mandelbrot runs at native speed with preemption enabled (on Wasmtime 51 this nee
 | `wasmtime-wast-llvm.patch` | `GREENT_WAST_LLVM` runs Wasmtime's wast suite with functions compiled by LLVM (`scripts/wasmtime-wast-llvm.sh`, needs LLVM 23; the `llvm` CI job) |
 | `wasmtime-greent-prefetch.patch` | `Module::is_greent_prefetch`: whether an import is `greent.prefetch`, whose direct calls the compilers turn into a prefetch ([docs/en/14](docs/en/14-prefetch.md)) |
 | `wasmtime-winch-gc-ref.patch` | Winch zero-extends a GC reference before adding it to the GC heap's base: one returned by `gc_alloc_raw` may have garbage in its upper 32 bits, which crashed Winch's exception tests on aarch64 macOS |
+| `wasmtime-lazy-component-store.patch` | A Store of an engine with the component model turned off does not allocate the component bookkeeping (about 400 bytes); greent turns it off for modules |
+| `wasmtime-shared-memory64-reservation.patch` | A 64-bit shared memory reserves address space up to its maximum (at most 1 TiB), so it can grow past 4 GiB: a shared memory cannot move |
 
 ## Install
 
@@ -122,7 +124,7 @@ Each archive has prebuilt example programs in `examples/` (thread stress tests, 
 
 The macOS binary is not signed. If macOS refuses to run it after a browser download, remove the quarantine attribute with `xattr -d com.apple.quarantine greent`.
 
-Guests are ordinary `wasm32-wasip1` or `wasm32-wasip1-threads` programs. greent turns the memory of a program without threads into a shared memory when it loads it, so both kinds run the same way. A module may have several memories (multi-memory): memory 0 is the one greent shares between threads, and each thread's instance has its own copy of the other memories it defines, as in wasi-threads. 64-bit memories (memory64) are not supported yet. Components (WASI 0.2, for example `cargo build --target wasm32-wasip2`) also run: on one thread, with Wasmtime's own WASI implementation, since components cannot share memory between threads; greent passes the 39 of Wasmtime's WASI 0.2 test programs (and CLI checks) that need no network (`scripts/wasi-p2-tests.sh`, run in CI). To build your own: `cargo build --target wasm32-wasip1-threads` for Rust or wasi-sdk's `--target=wasm32-wasip1-threads -pthread` for C (C needs `-Wl,--import-memory,--export-memory,--max-memory=<bytes>`).
+Guests are ordinary `wasm32-wasip1` or `wasm32-wasip1-threads` programs. greent turns the memory of a program without threads into a shared memory when it loads it, so both kinds run the same way. A module may have several memories (multi-memory): memory 0 is the one greent shares between threads, and each thread's instance has its own copy of the other memories it defines, as in wasi-threads. Memories may be 64-bit (memory64); a 64-bit memory 0 can grow up to 1 TiB, the address space greent reserves for it, since a shared memory cannot move. WASI 0.1 has no 64-bit version, so a module with a 64-bit memory 0 cannot call WASI. Components (WASI 0.2, for example `cargo build --target wasm32-wasip2`) also run: on one thread, with Wasmtime's own WASI implementation, since components cannot share memory between threads; greent passes the 39 of Wasmtime's WASI 0.2 test programs (and CLI checks) that need no network (`scripts/wasi-p2-tests.sh`, run in CI). To build your own: `cargo build --target wasm32-wasip1-threads` for Rust or wasi-sdk's `--target=wasm32-wasip1-threads -pthread` for C (C needs `-Wl,--import-memory,--export-memory,--max-memory=<bytes>`).
 
 ## Build from source
 

@@ -10,11 +10,14 @@
 //! for shared and unshared memories.
 //!
 //! With multi-memory, greent links its shared memory to memory 0 only. The
-//! other 32-bit memories are made shared too, so modules that pass memories to
+//! other memories are made shared too, so modules that pass memories to
 //! each other still link (one module's memory 0 may be another's memory 1).
 //! Their wait and notify stay Wasmtime's own instructions: a memory the module
 //! defines belongs to one instance, as in wasi-threads, so no other thread can
 //! wake a wait on it. A wait on any memory declared without `shared` traps.
+//!
+//! A 64-bit memory 0 calls the `*_m64` imports, which take i64 addresses and
+//! offsets.
 //!
 //! The guest's `__stack_pointer` global is exported as `STACK_POINTER_EXPORT`
 //! so the host can tell how much of a waiting thread's stack is in use.
@@ -27,6 +30,10 @@ pub const IMPORT_MODULE: &str = "greent";
 pub const WAIT32: &str = "wait32";
 pub const WAIT64: &str = "wait64";
 pub const NOTIFY: &str = "notify";
+/// The same for a 64-bit memory 0: addresses and offsets are i64.
+pub const WAIT32_M64: &str = "wait32_m64";
+pub const WAIT64_M64: &str = "wait64_m64";
+pub const NOTIFY_M64: &str = "notify_m64";
 /// A cache hint the guest may import, `(i32) -> ()`: LLVM compiles a direct
 /// call to it as a prefetch, Cranelift as nothing (`Module::is_greent_prefetch`).
 pub const PREFETCH: &str = "prefetch";
@@ -34,20 +41,31 @@ pub const STACK_POINTER_EXPORT: &str = "__greent_stack_pointer";
 /// Prefix of the exports of other mutable globals (`Rewritten::reset_globals`).
 pub const RESET_GLOBAL_PREFIX: &str = "__greent_global_";
 
-/// Maximum for a converted memory that declares none (shared memories need
+/// Maximum for a memory made shared that declares none (shared memories need
 /// one): the most a 32-bit memory may declare, 4 GiB in its page size and at
-/// most `u32::MAX` pages (1-byte pages).
-fn max_pages_32(page_size_log2: Option<u32>) -> u64 {
-    ((1 << 32) >> page_size_log2.unwrap_or(16)).min(u64::from(u32::MAX))
+/// most `u32::MAX` pages (1-byte pages), and likewise 2^64 bytes for a 64-bit
+/// memory. Wasmtime reserves address space by its own settings, not by this.
+fn max_pages(memory64: bool, page_size_log2: Option<u32>) -> u64 {
+    let bits = if memory64 { 64 } else { 32 };
+    let cap = if memory64 { u64::MAX } else { u64::from(u32::MAX) };
+    u64::try_from((1u128 << bits) >> page_size_log2.unwrap_or(16)).unwrap_or(u64::MAX).min(cap)
 }
 
+type HostImports = [(&'static str, &'static [ValType], &'static [ValType]); 3];
+
 /// (name, params, results) in the order the imports are appended.
-const HOST_IMPORTS: [(&str, &[ValType], &[ValType]); 3] = [
+const HOST_IMPORTS: HostImports = [
     // addr, expected, timeout_ns, offset -> 0 ok | 1 not-equal | 2 timed-out
     (WAIT32, &[ValType::I32, ValType::I32, ValType::I64, ValType::I32], &[ValType::I32]),
     (WAIT64, &[ValType::I32, ValType::I64, ValType::I64, ValType::I32], &[ValType::I32]),
     // addr, count, offset -> woken
     (NOTIFY, &[ValType::I32, ValType::I32, ValType::I32], &[ValType::I32]),
+];
+/// The imports for a 64-bit memory 0, in the same order.
+const HOST_IMPORTS_M64: HostImports = [
+    (WAIT32_M64, &[ValType::I64, ValType::I32, ValType::I64, ValType::I64], &[ValType::I32]),
+    (WAIT64_M64, &[ValType::I64, ValType::I64, ValType::I64, ValType::I64], &[ValType::I32]),
+    (NOTIFY_M64, &[ValType::I64, ValType::I32, ValType::I64], &[ValType::I32]),
 ];
 const ADDED: u32 = HOST_IMPORTS.len() as u32;
 
@@ -68,6 +86,8 @@ struct Rewriter {
     /// For each memory index, whether it was declared without `shared` and
     /// made shared: waits on it trap.
     unshared: Vec<bool>,
+    /// For each memory index, whether it is 64-bit.
+    memory64: Vec<bool>,
     /// Mutable globals to export as `RESET_GLOBAL_PREFIX` + index.
     reset_globals: Vec<u32>,
     /// Index of `__stack_pointer`, to export as `STACK_POINTER_EXPORT`.
@@ -115,8 +135,13 @@ fn section_rank(id: wasm_encoder::SectionId) -> u8 {
 }
 
 impl Rewriter {
+    /// The `greent.*` imports for memory 0's address type.
+    fn host_imports(&self) -> &'static HostImports {
+        if self.memory64.first() == Some(&true) { &HOST_IMPORTS_M64 } else { &HOST_IMPORTS }
+    }
+
     fn add_types(&self, types: &mut wasm_encoder::TypeSection) {
-        for (_, params, results) in HOST_IMPORTS {
+        for (_, params, results) in self.host_imports() {
             types.ty().function(params.iter().copied(), results.iter().copied());
         }
     }
@@ -126,7 +151,7 @@ impl Rewriter {
         if let Some(ty) = self.convert_memory {
             imports.import("env", "memory", EntityType::Memory(ty));
         }
-        for (i, (name, _, _)) in HOST_IMPORTS.iter().enumerate() {
+        for (i, (name, _, _)) in self.host_imports().iter().enumerate() {
             imports.import(IMPORT_MODULE, name, EntityType::Function(self.types + i as u32));
         }
     }
@@ -145,6 +170,11 @@ impl Rewriter {
     /// the offset (a wait checks that before alignment; the load does not).
     fn unshared_wait(&mut self, f: &mut Function, scratch: u32, memarg: &wasmparser::MemArg) -> Result<(), Error<RewriteError>> {
         f.instruction(&Instruction::Drop).instruction(&Instruction::Drop);
+        // A 64-bit address cannot pass the end of the address space with
+        // the offset without the load trapping the same way.
+        if self.is_memory64(memarg) {
+            return Ok(());
+        }
         f.instruction(&Instruction::LocalTee(scratch));
         f.instruction(&Instruction::I64ExtendI32U);
         f.instruction(&Instruction::I64Const(memarg.offset as i64));
@@ -171,13 +201,22 @@ impl Rewriter {
         self.unshared.get(m as usize).copied().unwrap_or(false)
     }
 
+    fn is_memory64(&self, memarg: &wasmparser::MemArg) -> bool {
+        let wasmparser::MemArgTarget::Memory(m) = memarg.target else { return false };
+        self.memory64.get(m as usize).copied().unwrap_or(false)
+    }
+
     fn host_func(&self, i: u32) -> u32 {
         self.imported_funcs + i
     }
 
     fn host_call(&self, f: &mut Function, i: u32, memarg: &wasmparser::MemArg) -> Result<(), Error<RewriteError>> {
-        // memory32 offsets fit in u32; the host reinterprets the i32 bits as u32.
-        f.instruction(&Instruction::I32Const(memarg.offset as u32 as i32));
+        if self.is_memory64(memarg) {
+            f.instruction(&Instruction::I64Const(memarg.offset as i64));
+        } else {
+            // memory32 offsets fit in u32; the host reinterprets the i32 bits as u32.
+            f.instruction(&Instruction::I32Const(memarg.offset as u32 as i32));
+        }
         f.instruction(&Instruction::Call(self.host_func(i)));
         Ok(())
     }
@@ -186,14 +225,9 @@ impl Rewriter {
 impl Reencode for Rewriter {
     type Error = RewriteError;
 
-    // Every 32-bit memory becomes shared (see the module docs).
+    // Every memory becomes shared (see the module docs).
     fn memory_type(&mut self, ty: wasmparser::MemoryType) -> Result<wasm_encoder::MemoryType, Error<RewriteError>> {
-        let mut ty = wasm_encoder::reencode::utils::memory_type(self, ty);
-        if !ty.memory64 {
-            ty.maximum = ty.maximum.or(Some(max_pages_32(ty.page_size_log2)));
-            ty.shared = true;
-        }
-        Ok(ty)
+        Ok(shared_memory_type(ty))
     }
 
     fn parse_function_section(
@@ -365,6 +399,16 @@ impl Reencode for Rewriter {
     }
 }
 
+fn shared_memory_type(ty: wasmparser::MemoryType) -> wasm_encoder::MemoryType {
+    wasm_encoder::MemoryType {
+        minimum: ty.initial,
+        maximum: Some(ty.maximum.unwrap_or(max_pages(ty.memory64, ty.page_size_log2))),
+        memory64: ty.memory64,
+        shared: true,
+        page_size_log2: ty.page_size_log2,
+    }
+}
+
 fn is_memory_0(memarg: &wasmparser::MemArg) -> bool {
     memarg.target == wasmparser::MemArgTarget::Memory(0)
 }
@@ -509,21 +553,10 @@ pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<Rewritten> {
     }
 
     // Memory indices: the imports, then the definitions.
-    let unshared: Vec<bool> =
-        imported_memory_types.iter().chain(&defined_memories).map(|m| !m.shared && !m.memory64).collect();
+    let unshared: Vec<bool> = imported_memory_types.iter().chain(&defined_memories).map(|m| !m.shared).collect();
+    let memory64: Vec<bool> = imported_memory_types.iter().chain(&defined_memories).map(|m| m.memory64).collect();
     let convert_memory = match defined_memories.first() {
-        Some(m) if imported_memories == 0 => {
-            if m.memory64 {
-                wasmtime::bail!("64-bit memories are not supported");
-            }
-            Some(wasm_encoder::MemoryType {
-                minimum: m.initial,
-                maximum: Some(m.maximum.unwrap_or(max_pages_32(m.page_size_log2))),
-                memory64: false,
-                shared: true,
-                page_size_log2: m.page_size_log2,
-            })
-        }
+        Some(&m) if imported_memories == 0 => Some(shared_memory_type(m)),
         _ => None,
     };
     // Memories the rewritten module still defines: each instance has its own.
@@ -531,10 +564,14 @@ pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<Rewritten> {
 
     // wasm-ld makes `__stack_pointer` the first global; trust that without a
     // name section only when the first global is a defined, mutable i32.
-    let stack_pointer = named_stack_pointer.or_else(|| {
-        let g = first_defined_global?;
-        (imported_globals == 0 && g.mutable && g.content_type == wasmparser::ValType::I32).then_some(0)
-    });
+    // The host reads it as a 32-bit address (guest stacks in a 64-bit memory
+    // are not released).
+    let stack_pointer = named_stack_pointer
+        .or_else(|| {
+            let g = first_defined_global?;
+            (imported_globals == 0 && g.mutable && g.content_type == wasmparser::ValType::I32).then_some(0)
+        })
+        .filter(|_| memory64.first() != Some(&true));
 
     // The globals `wasi_thread_start` sets again: wasm-ld's stack pointer and
     // TLS base (without a name section, trust that the usual two are those).
@@ -563,6 +600,7 @@ pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<Rewritten> {
         types,
         convert_memory,
         unshared,
+        memory64,
         reset_globals: reset_globals.clone(),
         stack_pointer,
         throw_helpers,

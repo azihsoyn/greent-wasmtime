@@ -94,4 +94,7 @@ apply . wasmtime-cranelift-stack-check-test.patch
 # A Store of an engine with the component model turned off does not allocate
 # the component bookkeeping (about 400 bytes); greent turns it off for modules.
 apply . wasmtime-lazy-component-store.patch
+# A 64-bit shared memory reserves address space up to its maximum (at most
+# 1 TiB), so it can grow past 4 GiB: a shared memory cannot move.
+apply . wasmtime-shared-memory64-reservation.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
