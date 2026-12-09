@@ -43,10 +43,13 @@ jobs:
         id: vendor
         run: echo "rev=$(git rev-parse HEAD:vendor/wasmtime-src)" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore the build cache
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.cargo/registry
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
             target
             guests/*/target
           key: ${{ matrix.os }}-${{ env.RUST_TOOLCHAIN }}-${{ steps.vendor.outputs.rev }}-${{ hashFiles('Cargo.lock', 'guests/*/Cargo.lock') }}
@@ -100,6 +103,19 @@ jobs:
           for g in wasi-fs net-echo; do
             (cd "guests/$g" && cargo build --release --locked --target wasm32-wasip1)
           done
+
+      # Only main saves caches: a PR's cache is visible to that PR alone, and
+      # the repository keeps 10 GB of caches in all.
+      - name: Save the build cache
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+            guests/*/target
+          key: ${{ matrix.os }}-${{ env.RUST_TOOLCHAIN }}-${{ steps.vendor.outputs.rev }}-${{ hashFiles('Cargo.lock', 'guests/*/Cargo.lock') }}
 
       - name: Download wasi-sdk
         env:
@@ -171,10 +187,13 @@ jobs:
         id: vendor
         run: echo "rev=$(git rev-parse HEAD:vendor/wasmtime-src)" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore the build cache
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.cargo/registry
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
             target-tsan
             guests/stress/target
           key: tsan-${{ steps.vendor.outputs.rev }}-${{ hashFiles('Cargo.lock', 'guests/stress/Cargo.lock') }}
@@ -199,6 +218,19 @@ jobs:
             --target x86_64-unknown-linux-gnu --release --target-dir target-tsan
           scripts/tsan.sh
 
+      # Only main saves caches: a PR's cache is visible to that PR alone, and
+      # the repository keeps 10 GB of caches in all.
+      - name: Save the build cache
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target-tsan
+            guests/stress/target
+          key: tsan-${{ steps.vendor.outputs.rev }}-${{ hashFiles('Cargo.lock', 'guests/stress/Cargo.lock') }}
+
   # Wasmtime's own wast suite on the patched Wasmtime, with the store context in
   # the pinned register (docs/09).
   wast:
@@ -222,10 +254,13 @@ jobs:
         run: echo "rev=$(git rev-parse HEAD:vendor/wasmtime-src)" >> "$GITHUB_OUTPUT"
 
       # Outside vendor/, which is the submodule's checkout.
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore the build cache
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.cargo/registry
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
             target-wast
           key: wast-${{ matrix.os }}-${{ env.RUST_TOOLCHAIN }}-${{ steps.vendor.outputs.rev }}-${{ hashFiles('Cargo.lock') }}
 
@@ -245,6 +280,25 @@ jobs:
       # The same suites with every module through greent's rewrite first.
       - name: wast suite through greent's rewrite
         run: CARGO_TARGET_DIR="$PWD/target-wast" cargo test --release --locked -p greent-spec-wast
+
+      # Only main saves caches: a PR's cache is visible to that PR alone, and
+      # the repository keeps 10 GB of caches in all.
+      # The WASI test programs' intermediate files (about 2.5 GB); the
+      # programs themselves stay.
+      - name: Prune the build cache
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
+        run: |
+          p='*/test-programs-artifacts/*/out/wasm32-wasip1/*'
+          find target-wast -type d \( -path "$p/deps" -o -path "$p/build" -o -path "$p/incremental" -o -path "$p/.fingerprint" \) -prune -exec rm -rf {} +
+      - name: Save the build cache
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target-wast
+          key: wast-${{ matrix.os }}-${{ env.RUST_TOOLCHAIN }}-${{ steps.vendor.outputs.rev }}-${{ hashFiles('Cargo.lock') }}
 
   # Wasm functions compiled by LLVM (docs/12): the correctness battery and
   # Wasmtime's wast suite. The arm64 runners have SVE2, which LLVM must not use.
@@ -279,10 +333,13 @@ jobs:
         id: vendor
         run: echo "rev=$(git rev-parse HEAD:vendor/wasmtime-src)" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore the build cache
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.cargo/registry
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
             target
             target-wast-llvm
             guests/*/target
@@ -318,3 +375,24 @@ jobs:
 
       - name: wast suite with LLVM
         run: CARGO_TARGET_DIR="$PWD/target-wast-llvm" scripts/wasmtime-wast-llvm.sh
+
+      # Only main saves caches: a PR's cache is visible to that PR alone, and
+      # the repository keeps 10 GB of caches in all.
+      # The WASI test programs' intermediate files (about 2.5 GB); the
+      # programs themselves stay.
+      - name: Prune the build cache
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
+        run: |
+          p='*/test-programs-artifacts/*/out/wasm32-wasip1/*'
+          find target-wast-llvm -type d \( -path "$p/deps" -o -path "$p/build" -o -path "$p/incremental" -o -path "$p/.fingerprint" \) -prune -exec rm -rf {} +
+      - name: Save the build cache
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+            target-wast-llvm
+            guests/*/target
+          key: llvm-${{ matrix.os }}-${{ env.RUST_TOOLCHAIN }}-${{ steps.vendor.outputs.rev }}-${{ hashFiles('Cargo.lock', 'guests/*/Cargo.lock') }}
