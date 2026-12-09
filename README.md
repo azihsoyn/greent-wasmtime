@@ -105,6 +105,21 @@ Mandelbrot runs at native speed with preemption enabled (on Wasmtime 51 this nee
 | `wasmtime-greent-prefetch.patch` | `Module::is_greent_prefetch`: whether an import is `greent.prefetch`, whose direct calls the compilers turn into a prefetch ([docs/en/14](docs/en/14-prefetch.md)) |
 | `wasmtime-lazy-component-store.patch` | A Store of an engine with the component model turned off does not allocate the component bookkeeping (about 400 bytes); greent turns it off for modules |
 | `wasmtime-shared-memory64-reservation.patch` | A 64-bit shared memory reserves address space up to its maximum (at most 1 TiB), so it can grow past 4 GiB: a shared memory cannot move |
+| `wasmtime-wasi-http-spawn.patch` | wasi-http's `ProxyHandler` starts each worker (a component instance and the requests it takes) through `HandlerState::spawn_worker`, so `greent serve` runs them on greent's executor; the default is still `tokio::spawn` |
+
+## HTTP: `greent serve`
+
+`greent serve [--addr ADDR] [--dir ...] [--env ...] <component>` serves a wasi:http component on `ADDR` (default `0.0.0.0:8080`). Components cannot share memory between threads, so it runs instances in parallel instead, with the defaults of `wasmtime serve`: a WASI 0.2 instance handles one request, a WASI 0.3 instance up to 128 (16 at a time), from the pooling allocator. All of WASI is given, as `wasmtime serve -Scli` does, since a guest built with Rust's std imports more than the `proxy` world.
+
+The difference is the scheduling. Every instance yields every 1 ms (an epoch deadline), and the connections and instances run on greent's executor, which runs tasks that I/O woke before tasks that used up their time slice. Under `wasmtime serve`, a request that computes for a while keeps its thread until it finishes (it yields only with a timeout, and then it traps), and short requests queued behind it wait. `guests/http-spin` answers `GET /spin/20` after about 20 ms of computing and any other path at once. 36 connections sending `/spin/20` fill the 18 cores, and short requests at 1,000 per second were measured with oha (medians of 3 runs, the `wasmtime serve` built from the same vendored source):
+
+| Short requests | `wasmtime serve` | `greent serve` |
+| --- | --- | --- |
+| alone: p50 / p99 | 0.12 ms / 0.28 ms | 0.11 ms / 0.23 ms |
+| with the long ones: p50 / p99 | 14.7 ms / 50.5 ms | 1.5 ms / 5.9 ms |
+| long requests per second | 754 | 847 |
+
+`GREENT_SERVE_EXECUTOR=tokio` runs them on tokio instead (with the 1 ms yields: 7.5 ms / 22 ms), and `GREENT_SERVE_PREEMPT=false` turns the yields off. With short requests only, the two serve the same: about 23,000 WASI 0.2 requests per second (an instance per request) and 90,000 WASI 0.3 ones with keep-alive on 64 connections. The epoch checks cost compute: they are in the compiled code, unlike greent's signal preemption of modules, which does not cover components yet.
 
 ## Install
 
@@ -123,7 +138,7 @@ Each archive has prebuilt example programs in `examples/` (thread stress tests, 
 
 The macOS binary is not signed. If macOS refuses to run it after a browser download, remove the quarantine attribute with `xattr -d com.apple.quarantine greent`.
 
-Guests are ordinary `wasm32-wasip1` or `wasm32-wasip1-threads` programs. greent turns the memory of a program without threads into a shared memory when it loads it, so both kinds run the same way. A module may have several memories (multi-memory): memory 0 is the one greent shares between threads, and each thread's instance has its own copy of the other memories it defines, as in wasi-threads. Memories may be 64-bit (memory64); a 64-bit memory 0 can grow up to 1 TiB, the address space greent reserves for it, since a shared memory cannot move. WASI 0.1 has no 64-bit version, so a module with a 64-bit memory 0 cannot call WASI. Components (WASI 0.2 and 0.3, for example `cargo build --target wasm32-wasip2`) also run: on one thread, with Wasmtime's own WASI implementation, since components cannot share memory between threads. A component that exports WASI 0.3's `wasi:cli/run` runs through it, as on the Wasmtime CLI, and otherwise through WASI 0.2's. greent passes the 39 of Wasmtime's WASI 0.2 test programs (and CLI checks) and the 16 of its WASI 0.3 ones that need no network and no setup beyond the command line (`scripts/wasi-component-tests.sh`, run in CI). To build your own: `cargo build --target wasm32-wasip1-threads` for Rust or wasi-sdk's `--target=wasm32-wasip1-threads -pthread` for C (C needs `-Wl,--import-memory,--export-memory,--max-memory=<bytes>`).
+Guests are ordinary `wasm32-wasip1` or `wasm32-wasip1-threads` programs. greent turns the memory of a program without threads into a shared memory when it loads it, so both kinds run the same way. A module may have several memories (multi-memory): memory 0 is the one greent shares between threads, and each thread's instance has its own copy of the other memories it defines, as in wasi-threads. Memories may be 64-bit (memory64); a 64-bit memory 0 can grow up to 1 TiB, the address space greent reserves for it, since a shared memory cannot move. WASI 0.1 has no 64-bit version, so a module with a 64-bit memory 0 cannot call WASI. Components (WASI 0.2 and 0.3, for example `cargo build --target wasm32-wasip2`) also run: on one thread, with Wasmtime's own WASI implementation, since components cannot share memory between threads. A component that exports WASI 0.3's `wasi:cli/run` runs through it, as on the Wasmtime CLI, and otherwise through WASI 0.2's. greent passes the 39 of Wasmtime's WASI 0.2 test programs (and CLI checks) and the 16 of its WASI 0.3 ones that need no network and no setup beyond the command line (`scripts/wasi-component-tests.sh`, run in CI). `greent serve` serves a wasi:http component (a WASI 0.2 `proxy` or a WASI 0.3 `service`) over HTTP, as `wasmtime serve` does (see below). To build your own: `cargo build --target wasm32-wasip1-threads` for Rust or wasi-sdk's `--target=wasm32-wasip1-threads -pthread` for C (C needs `-Wl,--import-memory,--export-memory,--max-memory=<bytes>`).
 
 ## Build from source
 

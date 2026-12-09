@@ -9,6 +9,8 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 #[cfg(feature = "components")]
 mod component;
+#[cfg(feature = "components")]
+mod serve;
 
 use greent_wasi::WasiCtxBuilder;
 use greent_wasmtime::embed::{DEFAULT_TICK, ExecutorKind, Options, Program};
@@ -36,6 +38,7 @@ Runs a WebAssembly program with WASI preview 1, scheduling its threads
 thread with Wasmtime's WASI; --dir, --env and the guest arguments apply to it.
 
 usage: greent [OPTIONS] <guest.wasm|guest.wat> [guest args...]
+       greent serve [OPTIONS] <component>   (a wasi:http server; greent serve --help)
 
 Options:
   --dir HOST[::GUEST]   Give the guest the host directory HOST, named GUEST
@@ -281,6 +284,11 @@ fn raise_fd_limit() {
 }
 
 fn main() -> wasmtime::Result<()> {
+    #[cfg(feature = "components")]
+    if std::env::args().nth(1).as_deref() == Some("serve") {
+        raise_fd_limit();
+        return serve::main(std::env::args().skip(2));
+    }
     let Some(args) = parse_args()? else { return Ok(()) };
     raise_fd_limit();
     let mut options = Options::from_env()?;

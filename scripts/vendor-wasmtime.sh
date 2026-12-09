@@ -94,4 +94,8 @@ apply . wasmtime-lazy-component-store.patch
 # A 64-bit shared memory reserves address space up to its maximum (at most
 # 1 TiB), so it can grow past 4 GiB: a shared memory cannot move.
 apply . wasmtime-shared-memory64-reservation.patch
+# wasi-http's ProxyHandler starts each worker (an instance and its requests)
+# through HandlerState::spawn_worker, so `greent serve` runs them on greent's
+# executor; the default stays tokio::spawn.
+apply . wasmtime-wasi-http-spawn.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
