@@ -290,13 +290,6 @@ jobs:
         if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
         run: find target-wast -type d -path '*/test-programs-artifacts/*/out/wasm32-wasip1' -prune -exec rm -rf {} +
 
-      # TEMPORARY: after the prune, the wast tests must not build anything again.
-      - name: Check the pruned cache
-        run: |
-          find target-wast -type d -path '*/test-programs-artifacts/*/out/wasm32-wasip1' -prune -exec rm -rf {} +
-          cd vendor/wasmtime-src
-          CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target-wast" cargo test --release --test wast --no-run 2>&1 | tee "$RUNNER_TEMP/rebuild.log"
-          ! grep -q Compiling "$RUNNER_TEMP/rebuild.log"
       - name: Save the build cache
         if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
