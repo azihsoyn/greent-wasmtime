@@ -62,6 +62,11 @@ fn config() -> wasm_smith::Config {
     c.allow_start_export = false;
     c.max_memory32_bytes = 1 << 20;
     c.max_memory64_bytes = 1 << 20;
+    // Without maxima, a module may grow a memory or table by gigabytes (an
+    // unshared 64-bit memory copies itself to a new place to grow).
+    c.memory_max_size_required = true;
+    c.table_max_size_required = true;
+    c.max_table_elements = 1 << 16;
     c.compact_imports_enabled = false;
     c.min_funcs = 2;
     c.available_imports = Some(wat::parse_str(AVAILABLE_IMPORTS).unwrap());
