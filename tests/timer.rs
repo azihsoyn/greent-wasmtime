@@ -78,16 +78,25 @@ fn sleeps_end_on_time() {
 fn dropped_sleeps_wake_nobody() {
     let count = Arc::new(Count(AtomicUsize::new(0), std::thread::current()));
     let waker = Waker::from(count.clone());
+    // Sleeps dropped at or after their deadline: the thread may have been
+    // descheduled between the poll and the drop, and the timer rightly woke
+    // the task of a sleep that was still there.
+    let mut late = 0;
     for d in [Duration::from_micros(500), Duration::from_millis(5), Duration::from_millis(15)] {
         for _ in 0..1000 {
+            let start = Instant::now();
             let mut sleep = timer::sleep(d);
             assert!(poll_once(&mut sleep, &waker).is_pending());
             drop(sleep);
+            if start.elapsed() >= d {
+                late += 1;
+            }
         }
     }
     // Past every deadline and the timer threads' next passes.
     std::thread::sleep(Duration::from_millis(60));
-    assert_eq!(count.0.load(Ordering::SeqCst), 0, "a dropped sleep woke its task");
+    let woken = count.0.load(Ordering::SeqCst);
+    assert!(woken <= late, "{woken} dropped sleeps woke their task ({late} dropped at or past their deadline)");
 }
 
 /// Bursts of sleeps from several threads while the timer thread is busy
