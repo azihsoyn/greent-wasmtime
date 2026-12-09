@@ -1,8 +1,9 @@
 diff --git a/Cargo.lock b/Cargo.lock
+index f137b56..53ba2e0 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -1737,6 +1737,15 @@
-  "smallvec 1.15.1",
+@@ -1651,6 +1651,15 @@ dependencies = [
+  "smallvec",
  ]
  
 +[[package]]
@@ -17,7 +18,7 @@ diff --git a/Cargo.lock b/Cargo.lock
  [[package]]
  name = "gzip-header"
  version = "1.0.0"
-@@ -2323,6 +2332,20 @@
+@@ -2209,6 +2218,20 @@ version = "0.7.4"
  source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "4ee93343901ab17bd981295f2cf0026d4ad018c7c31ba84549a4ddbb47a45104"
  
@@ -38,7 +39,7 @@ diff --git a/Cargo.lock b/Cargo.lock
  [[package]]
  name = "log"
  version = "0.4.35"
-@@ -3209,6 +3232,12 @@
+@@ -2958,6 +2981,12 @@ dependencies = [
   "regex",
  ]
  
@@ -51,7 +52,7 @@ diff --git a/Cargo.lock b/Cargo.lock
  [[package]]
  name = "regex-syntax"
  version = "0.8.12"
-@@ -4735,6 +4764,7 @@
+@@ -4335,6 +4364,7 @@ dependencies = [
   "filecheck",
   "futures",
   "gimli 0.33.0",
@@ -60,9 +61,10 @@ diff --git a/Cargo.lock b/Cargo.lock
   "http-body-util",
   "hyper",
 diff --git a/Cargo.toml b/Cargo.toml
+index e74cb21..ef841c7 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -62,6 +62,8 @@
+@@ -62,6 +62,8 @@ wasmtime-cache = { workspace = true, optional = true }
  wasmtime-cli-flags = { workspace = true, optional = true, features = ['clap', 'toml'] }
  wasmtime-cranelift = { workspace = true, optional = true }
  wasmtime-environ = { workspace = true }
@@ -71,7 +73,7 @@ diff --git a/Cargo.toml b/Cargo.toml
  wasmtime-explorer = { workspace = true, optional = true }
  wasmtime-wast = { workspace = true, optional = true }
  wasmtime-wasi = { workspace = true, default-features = true, optional = true }
-@@ -496,6 +498,8 @@
+@@ -494,6 +496,8 @@ v8 = "139.0.0"
  # When adding or removing a feature, make sure to keep the C API in sync by
  # modifying locations marked WASMTIME_FEATURE_LIST
  [features]
@@ -81,9 +83,10 @@ diff --git a/Cargo.toml b/Cargo.toml
    # All subcommands are included by default.
    "run",
 diff --git a/tests/wast.rs b/tests/wast.rs
+index 82be42c..7fa957c 100644
 --- a/tests/wast.rs
 +++ b/tests/wast.rs
-@@ -92,7 +92,8 @@
+@@ -92,7 +92,8 @@ fn run_wast(test: &WastTest, config: WastConfig) -> wasmtime::Result<()> {
      //
      // Updates to whether a test should pass or fail should be done in the
      // `crates/test-util/src/wast.rs` file.
@@ -93,7 +96,7 @@ diff --git a/tests/wast.rs b/tests/wast.rs
  
      let multi_memory = test_config.multi_memory();
      let test_hogs_memory = test_config.hogs_memory();
-@@ -218,6 +219,24 @@
+@@ -218,6 +219,24 @@ fn run_wast(test: &WastTest, config: WastConfig) -> wasmtime::Result<()> {
      if std::env::var_os("GREENT_WAST_NO_LAZY").is_some() {
          cfg.table_lazy_init(false);
      }

@@ -90,7 +90,7 @@ Mandelbrot runs at native speed with preemption enabled (on Wasmtime 51 this nee
 | --- | --- |
 | `wasmtime-main-block-on-poll.patch` | `Caller::block_on_poll`: suspend the current fiber from a sync host function until a future is ready |
 | `wasmtime-main-fiber-handoff.patch`, `wasmtime-fiber-main-handoff.patch` | Switch directly from one fiber to another (aarch64 and x86_64 assembly) |
-| `wasmtime-store-memory.patch` | Less memory per Store: a shared memory's import module is built once instead of in every store, and small internal tables no longer reserve 16 entries up front |
+| `wasmtime-store-memory.patch` | Less memory per Store: small internal tables (Cranelift's bforest node pools and Wasmtime's slabs) no longer reserve space for many entries up front. The rest of this patch is upstream now (bytecodealliance/wasmtime#15632) |
 | `wasmtime-global-ptr.patch` | `Global::as_ptr`: where a global's value lives, so the compactor can read a waiting thread's stack pointer without its Store |
 | `wasmtime-pinned-store-context.patch`, `wasmtime-main-pinned-reg.patch` | `Config::pinned_store_context`: generated code keeps the store context in the pinned register and the first four mutable globals in it; `Store::adopt_shared_module` lets a Store call into another Store's Instance, with its own copies of the tables and element segments of a module that writes them (`Instance::thread_template`); `GcStore` is boxed |
 | `wasmtime-pinned-resume.patch` | The parts of the pinned store context in files the handoff patch also changes: resuming into a wasm exception handler sets the pinned register again, since the skipped Rust frames may have used it, and `ThreadTemplate` is exported |
@@ -103,7 +103,6 @@ Mandelbrot runs at native speed with preemption enabled (on Wasmtime 51 this nee
 | `wasmtime-bugpoint-pinned-reg.patch` | `clif-util` builds again: its `bugpoint` command handles the pinned-register global value of `wasmtime-pinned-store-context.patch` |
 | `wasmtime-wast-llvm.patch` | `GREENT_WAST_LLVM` runs Wasmtime's wast suite with functions compiled by LLVM (`scripts/wasmtime-wast-llvm.sh`, needs LLVM 23; the `llvm` CI job) |
 | `wasmtime-greent-prefetch.patch` | `Module::is_greent_prefetch`: whether an import is `greent.prefetch`, whose direct calls the compilers turn into a prefetch ([docs/en/14](docs/en/14-prefetch.md)) |
-| `wasmtime-winch-gc-ref.patch` | Winch zero-extends a GC reference before adding it to the GC heap's base: one returned by `gc_alloc_raw` may have garbage in its upper 32 bits, which crashed Winch's exception tests on aarch64 macOS |
 | `wasmtime-lazy-component-store.patch` | A Store of an engine with the component model turned off does not allocate the component bookkeeping (about 400 bytes); greent turns it off for modules |
 | `wasmtime-shared-memory64-reservation.patch` | A 64-bit shared memory reserves address space up to its maximum (at most 1 TiB), so it can grow past 4 GiB: a shared memory cannot move |
 

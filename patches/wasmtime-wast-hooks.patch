@@ -1,23 +1,23 @@
 diff --git a/crates/wast/src/lib.rs b/crates/wast/src/lib.rs
-index ca7a362..f18d493 100644
+index c0c2db8..9302a01 100644
 --- a/crates/wast/src/lib.rs
 +++ b/crates/wast/src/lib.rs
 @@ -9,7 +9,7 @@ mod spectest;
  mod wast;
  
  pub use crate::spectest::{SpectestConfig, link_spectest};
--pub use crate::wast::{Async, WastContext};
-+pub use crate::wast::{Async, CoreModuleHooks, WastContext};
+-pub use crate::wast::{Async, WastContext, WastStore};
++pub use crate::wast::{Async, CoreModuleHooks, WastContext, WastStore};
  
  /// Version number of this crate.
  pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 diff --git a/crates/wast/src/wast.rs b/crates/wast/src/wast.rs
-index 638fcc6..8a1f6b2 100644
+index 89573a7..3e7634f 100644
 --- a/crates/wast/src/wast.rs
 +++ b/crates/wast/src/wast.rs
-@@ -38,6 +38,22 @@ pub struct WastContext {
+@@ -69,6 +69,22 @@ pub struct WastContext {
      modules_by_filename: Arc<HashMap<String, Vec<u8>>>,
-     configure_store: Arc<dyn Fn(&mut Store<()>) + Send + Sync>,
+     configure_store: Arc<dyn Fn(&mut Store<WastStore>) + Send + Sync>,
      ignore_error_messages: bool,
 +    core_module_hooks: Option<Arc<dyn CoreModuleHooks>>,
 +}
@@ -31,14 +31,14 @@ index 638fcc6..8a1f6b2 100644
 +    /// Called before `module` is instantiated with `linker`.
 +    fn before_instantiate(
 +        &self,
-+        store: &mut Store<()>,
-+        linker: &mut Linker<()>,
++        store: &mut Store<WastStore>,
++        linker: &mut Linker<WastStore>,
 +        module: &Module,
 +    ) -> Result<()>;
  }
  
  enum Outcome<T = Results> {
-@@ -149,9 +165,16 @@ impl WastContext {
+@@ -184,9 +200,16 @@ impl WastContext {
              modules_by_filename: Arc::default(),
              configure_store: Arc::new(configure),
              ignore_error_messages: false,
@@ -55,7 +55,7 @@ index 638fcc6..8a1f6b2 100644
      fn engine(&self) -> &Engine {
          self.core_linker.engine()
      }
-@@ -206,6 +229,12 @@ impl WastContext {
+@@ -241,6 +264,12 @@ impl WastContext {
      }
  
      fn instantiate_module(&mut self, module: &Module) -> Result<Outcome<Instance>> {
@@ -68,7 +68,7 @@ index 638fcc6..8a1f6b2 100644
          let instance = match &self.async_runtime {
              Some(rt) => rt.block_on(
                  self.core_linker
-@@ -482,7 +511,10 @@ impl WastContext {
+@@ -516,7 +545,10 @@ impl WastContext {
                  let bytes = &self.modules_by_filename[&name[..]];
  
                  if wasmparser::Parser::is_core_wasm(&bytes) {
@@ -80,7 +80,7 @@ index 638fcc6..8a1f6b2 100644
                      Ok(ModuleKind::Core(module))
                  } else {
                      #[cfg(feature = "component-model")]
-@@ -858,6 +890,7 @@ impl WastContext {
+@@ -888,6 +920,7 @@ impl WastContext {
                      precompile_save: self.precompile_save.clone(),
                      configure_store: self.configure_store.clone(),
                      ignore_error_messages: self.ignore_error_messages,

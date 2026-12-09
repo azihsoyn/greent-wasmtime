@@ -1,5 +1,5 @@
 diff --git a/crates/wasmtime/src/runtime/module.rs b/crates/wasmtime/src/runtime/module.rs
-index 66cfd84..c9e8759 100644
+index 210f1c9..fd8bbfd 100644
 --- a/crates/wasmtime/src/runtime/module.rs
 +++ b/crates/wasmtime/src/runtime/module.rs
 @@ -691,6 +691,20 @@ impl Module {

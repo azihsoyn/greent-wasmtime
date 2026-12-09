@@ -1,8 +1,8 @@
 diff --git a/src/runtime.rs b/src/runtime.rs
-index 8064b50..5fdda06 100644
+index d0b6edc..262f772 100644
 --- a/src/runtime.rs
 +++ b/src/runtime.rs
-@@ -99,6 +99,8 @@ pub use debug::*;
+@@ -98,6 +98,8 @@ pub use debug::*;
  pub use exception::*;
  pub use externals::*;
  pub use func::*;
@@ -462,10 +462,10 @@ index 3f8676d..ef64a75 100644
  }
  
 diff --git a/src/runtime/func.rs b/src/runtime/func.rs
-index a90fd61..3488251 100644
+index 19840f9..2f2aa98 100644
 --- a/src/runtime/func.rs
 +++ b/src/runtime/func.rs
-@@ -2060,6 +2060,28 @@ impl<T> Caller<'_, T> {
+@@ -2126,6 +2126,28 @@ impl<T> Caller<'_, T> {
              .with_blocking(|_store, cx| cx.block_on(core::future::poll_fn(poll)))
      }
  
@@ -495,10 +495,10 @@ index a90fd61..3488251 100644
          Caller {
              store: self.store.as_context_mut(),
 diff --git a/src/runtime/vm/traphandlers.rs b/src/runtime/vm/traphandlers.rs
-index 0b1e7f7..698f10e 100644
+index 14d5a88..89f41d3 100644
 --- a/src/runtime/vm/traphandlers.rs
 +++ b/src/runtime/vm/traphandlers.rs
-@@ -1429,6 +1429,15 @@ pub(crate) mod tls {
+@@ -1459,6 +1459,15 @@ pub(crate) mod tls {
          pub fn get() -> Ptr {
              tls_get().0
          }
@@ -514,7 +514,7 @@ index 0b1e7f7..698f10e 100644
      }
  
      pub use raw::initialize as tls_eager_initialize;
-@@ -1529,6 +1538,49 @@ pub(crate) mod tls {
+@@ -1559,6 +1568,49 @@ pub(crate) mod tls {
              assert!(self.state.is_null());
          }
  

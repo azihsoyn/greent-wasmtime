@@ -11,5 +11,5 @@ suite() {
   git -C "$1" fetch --quiet --depth 1 "$2" "$3"
   git -C "$1" -c advice.detachedHead=false checkout --quiet FETCH_HEAD
 }
-suite tests/spec_testsuite https://github.com/WebAssembly/testsuite 92a3d806c7d70f5b63f125e6155b8d76304509f1
-suite tests/component-model https://github.com/WebAssembly/component-model d230073ce81c6634f175b4d0c5ad900b5253f1f4
+suite tests/spec_testsuite https://github.com/WebAssembly/testsuite 9caf65f18b7769027564a44649a3c54ed7488d40
+suite tests/component-model https://github.com/WebAssembly/component-model 79e3205ce5226dbe7dcd0ab9e6279624b9785c8c

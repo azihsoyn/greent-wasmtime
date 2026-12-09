@@ -201,10 +201,10 @@ index 96eabd3..e1e2068 100644
  (attr rule load_i128 (tag vector))
  (rule load_i128 (lower
 diff --git a/cranelift/codegen/src/isa/pulley_shared/lower.isle b/cranelift/codegen/src/isa/pulley_shared/lower.isle
-index a007f18..e9d75a2 100644
+index 8c8f057..74d544d 100644
 --- a/cranelift/codegen/src/isa/pulley_shared/lower.isle
 +++ b/cranelift/codegen/src/isa/pulley_shared/lower.isle
-@@ -1977,3 +1977,9 @@
+@@ -1983,3 +1983,9 @@
  (rule (lower (sequence_point))
        (side_effect
         (pulley_sequence_point)))
@@ -243,10 +243,10 @@ index ebef3b3..8e80d6c 100644
 +(rule (lower (prefetch _flags _address _offset))
 +      (output_none))
 diff --git a/cranelift/codegen/src/isa/x64/lower.isle b/cranelift/codegen/src/isa/x64/lower.isle
-index 5dc9b89..259c564 100644
+index e4ce460..043f375 100644
 --- a/cranelift/codegen/src/isa/x64/lower.isle
 +++ b/cranelift/codegen/src/isa/x64/lower.isle
-@@ -3588,6 +3588,11 @@
+@@ -3608,6 +3608,11 @@
          (side_effect
           (x64_xor_mem ty (to_amode flags addr offset) src2))))
  
@@ -258,58 +258,6 @@ index 5dc9b89..259c564 100644
  ;; Rules for `fence` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
  
  (rule (lower (fence))
-diff --git a/cranelift/interpreter/src/step.rs b/cranelift/interpreter/src/step.rs
-index 1a33da7..0d25437 100644
---- a/cranelift/interpreter/src/step.rs
-+++ b/cranelift/interpreter/src/step.rs
-@@ -1274,6 +1274,8 @@ where
-                 Address::try_from(addr).and_then(|addr| state.checked_store(addr, val, mem_flags)),
-             )
-         }
-+        // Only a hint, which never traps.
-+        Opcode::Prefetch => ControlFlow::Continue,
-         Opcode::Fence => {
-             // The interpreter always runs in a single threaded context, so we don't
-             // actually need to emit a fence here.
-diff --git a/crates/cranelift/src/func_environ.rs b/crates/cranelift/src/func_environ.rs
-index 5084d5b..e8e19a5 100644
---- a/crates/cranelift/src/func_environ.rs
-+++ b/crates/cranelift/src/func_environ.rs
-@@ -2348,13 +2348,32 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
-             .special_param(ArgumentPurpose::VMContext)
-             .unwrap();
- 
--        // greent patch: Cranelift has no prefetch instruction, so the hint
--        // compiles to nothing (see `Module::is_greent_prefetch`).
-+        // greent patch: the hint becomes a prefetch of memory 0 at the address
-+        // (see `Module::is_greent_prefetch`). A prefetch never faults, and the
-+        // base plus a 32-bit address stays within 4 GiB of the base, so there
-+        // is no bounds check.
-         if self.env.module.is_greent_prefetch(callee_index)
-             && self.builder.func.dfg.signatures[sig_ref].returns.is_empty()
-             && wasm_call_args.len() == 1
-             && self.builder.func.dfg.value_type(wasm_call_args[0]) == ir::types::I32
-         {
-+            let memory = MemoryIndex::from_u32(0);
-+            if self
-+                .env
-+                .module
-+                .memories
-+                .get(memory)
-+                .is_some_and(|m| m.idx_type == IndexType::I32)
-+            {
-+                let heap = self.env.get_or_create_heap(self.builder.func, memory);
-+                let base_chain = self.env.heaps()[heap].base.clone();
-+                let pointer_type = self.env.pointer_type();
-+                let mut pos = self.builder.cursor();
-+                let base = base_chain.emit(&mut pos, caller_vmctx);
-+                let index = pos.ins().uextend(pointer_type, wasm_call_args[0]);
-+                let addr = pos.ins().iadd(base, index);
-+                pos.ins().prefetch(ir::MemFlagsData::trusted(), addr, 0);
-+            }
-             return Ok(Reachability::Reachable(SmallVec::new()));
-         }
- 
 diff --git a/cranelift/filetests/filetests/isa/aarch64/prefetch.clif b/cranelift/filetests/filetests/isa/aarch64/prefetch.clif
 new file mode 100644
 index 0000000..81391f0
@@ -615,3 +563,55 @@ index 0000000..bddbf46
 +; run: %prefetch_anywhere(0) == 1
 +; run: %prefetch_anywhere(-1) == 1
 +; run: %prefetch_anywhere(0x7fff_ffff_0000) == 1
+diff --git a/cranelift/interpreter/src/step.rs b/cranelift/interpreter/src/step.rs
+index 1a33da7..0d25437 100644
+--- a/cranelift/interpreter/src/step.rs
++++ b/cranelift/interpreter/src/step.rs
+@@ -1274,6 +1274,8 @@ where
+                 Address::try_from(addr).and_then(|addr| state.checked_store(addr, val, mem_flags)),
+             )
+         }
++        // Only a hint, which never traps.
++        Opcode::Prefetch => ControlFlow::Continue,
+         Opcode::Fence => {
+             // The interpreter always runs in a single threaded context, so we don't
+             // actually need to emit a fence here.
+diff --git a/crates/cranelift/src/func_environ.rs b/crates/cranelift/src/func_environ.rs
+index 8f12815..fc33690 100644
+--- a/crates/cranelift/src/func_environ.rs
++++ b/crates/cranelift/src/func_environ.rs
+@@ -2349,13 +2349,32 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
+             .special_param(ArgumentPurpose::VMContext)
+             .unwrap();
+ 
+-        // greent patch: Cranelift has no prefetch instruction, so the hint
+-        // compiles to nothing (see `Module::is_greent_prefetch`).
++        // greent patch: the hint becomes a prefetch of memory 0 at the address
++        // (see `Module::is_greent_prefetch`). A prefetch never faults, and the
++        // base plus a 32-bit address stays within 4 GiB of the base, so there
++        // is no bounds check.
+         if self.env.module.is_greent_prefetch(callee_index)
+             && self.builder.func.dfg.signatures[sig_ref].returns.is_empty()
+             && wasm_call_args.len() == 1
+             && self.builder.func.dfg.value_type(wasm_call_args[0]) == ir::types::I32
+         {
++            let memory = MemoryIndex::from_u32(0);
++            if self
++                .env
++                .module
++                .memories
++                .get(memory)
++                .is_some_and(|m| m.idx_type == IndexType::I32)
++            {
++                let heap = self.env.get_or_create_heap(self.builder.func, memory);
++                let base_chain = self.env.heaps()[heap].base.clone();
++                let pointer_type = self.env.pointer_type();
++                let mut pos = self.builder.cursor();
++                let base = base_chain.emit(&mut pos, caller_vmctx);
++                let index = pos.ins().uextend(pointer_type, wasm_call_args[0]);
++                let addr = pos.ins().iadd(base, index);
++                pos.ins().prefetch(ir::MemFlagsData::trusted(), addr, 0);
++            }
+             return Ok(Reachability::Reachable(SmallVec::new()));
+         }
+ 
