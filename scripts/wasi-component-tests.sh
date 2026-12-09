@@ -40,7 +40,8 @@ CLI="p2_cli_args p2_cli_env p2_cli_exit_with_code p2_cli_exit_failure
 p3_cli p3_large_stdio_write p3_path_rename_trailing_slashes
 p3_cli_hello_stdout p3_cli_hello_stdout_post_return p3_cli_much_stdout
 p3_cli_random_limits p3_cli_read_stdin
-p2_api_proxy p3_api_proxy"
+p2_api_proxy p3_api_proxy
+p2_cli_serve_echo_env p2_cli_serve_sleep p3_cli_serve_sleep p3_cli_serve_post_return_spin"
 bins=""
 for t in $TESTS $CLI; do bins="$bins --bin $t"; done
 # shellcheck disable=SC2086
@@ -127,5 +128,40 @@ for t in p2_api_proxy p3_api_proxy; do
     check $? "serve $t ($executor)"
   done
 done
+# serve_check NAME EXPECTED_STATUS STDERR_PATTERN SERVE_ARGS...: one request
+# (with the header $REQUEST_HEADER if set); checks the status and, if the
+# pattern is not empty, that the server printed it.
+serve_check() {
+  name=$1 want=$2 pattern=$3
+  shift 3
+  log="$OUT/serve-$name.log"
+  "$BIN" serve --addr "127.0.0.1:$PORT" "$@" >/dev/null 2>"$log" &
+  server=$!
+  for _ in $(seq 100); do
+    grep -q "Serving HTTP" "$log" && break
+    perl -e 'select(undef, undef, undef, 0.1)'
+  done
+  status=$(curl -s -o "$OUT/serve-$name.body" -D "$OUT/serve-$name.headers" -w '%{http_code}' -m 30 ${REQUEST_HEADER:+-H "$REQUEST_HEADER"} "http://127.0.0.1:$PORT/")
+  perl -e 'select(undef, undef, undef, 0.3)'
+  kill "$server"
+  wait "$server" 2>/dev/null
+  [ "$status" = "$want" ] && { [ -z "$pattern" ] || grep -q "$pattern" "$log"; }
+  check $? "serve $name"
+}
+# Headers from the command line replace the request's of the same name.
+REQUEST_HEADER="env: BAR"
+serve_check header 200 "" --env FOO=bar --env BAR=baz \
+  -H "env: FOO" -H "env: BAR" -H "expect-env-count: 2" "$w/p2_cli_serve_echo_env.wasm"
+REQUEST_HEADER=""
+grep -qi '^env: bar' "$OUT/serve-header.headers"
+check $? "serve header (response)"
+# A request that never answers gets a 500 after --timeout, on both WASI versions.
+serve_check timeout-p2 500 "guest timed out" --timeout 100ms "$w/p2_cli_serve_sleep.wasm"
+serve_check timeout-p3 500 "guest timed out" --timeout 100ms "$w/p3_cli_serve_sleep.wasm"
+# An instance spinning without yielding after its response is dropped.
+serve_check post-return 200 "guest timed out" --post-return-timeout 1s "$w/p3_cli_serve_post_return_spin.wasm"
+# An instance needing more memory than --max-memory-size is not created.
+serve_check memory 500 "" --max-memory-size 64K "$w/p2_api_proxy.wasm"
+serve_check memory-enough 200 "" --max-memory-size 64M "$w/p2_api_proxy.wasm"
 echo "wasi component tests: passed=$pass failed=$fails"
 [ $fails -eq 0 ]

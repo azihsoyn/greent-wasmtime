@@ -15,7 +15,9 @@ use greent_wasmtime::executor::Executor;
 use hyper_util::rt::TokioIo;
 use hyper_util::server::conn::auto;
 use wasmtime::component::{Component, Linker, ResourceTable, TaskGroupId};
-use wasmtime::{Config, Engine, Store, StoreContextMut};
+use hyper::header::{HeaderName, HeaderValue};
+use tokio::sync::Semaphore;
+use wasmtime::{Config, Engine, Store, StoreContextMut, StoreLimits, StoreLimitsBuilder};
 use wasmtime_wasi::{FsPerms, WasiCtx, WasiCtxView, WasiView};
 use wasmtime_wasi_http::handler::{
     HandlerState, Instance, ProxyHandler, ProxyPre, ShouldAccept, WorkerExpiration, WorkerState, WorkerStatus,
@@ -29,10 +31,16 @@ const P3_MAX_INSTANCE_REUSE: usize = 128;
 const P3_MAX_INSTANCE_CONCURRENT_REUSE: usize = 16;
 /// An idle instance is dropped after this long (Wasmtime serve's default).
 const IDLE_INSTANCE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Wasmtime serve's default limits on connections and requests at a time.
+const MAX_CONCURRENT_CONNECTIONS: usize = 1000;
+const MAX_CONCURRENT_REQUESTS: usize = 1000;
 const LISTEN_BACKLOG: u32 = 4096;
 /// Every instance yields to the other requests on its thread this often
 /// (greent's preemption tick).
 const YIELD_EVERY: Duration = greent_wasmtime::embed::DEFAULT_TICK;
+/// With timeouts, a guest running alone yields this often (or at its
+/// smallest timeout) so they are checked (Wasmtime serve's epoch period).
+const TIMEOUT_CHECK_EVERY: Duration = Duration::from_millis(50);
 
 const DEFAULT_ADDR: &str = "0.0.0.0:8080";
 const SERVE_USAGE: &str = "\
@@ -44,12 +52,50 @@ Options:
   --addr ADDR           Listen on ADDR (default: 0.0.0.0:8080)
   --dir HOST[::GUEST]   Give each instance the host directory HOST. Repeatable.
   --env KEY=VALUE       Set an environment variable. Repeatable.
-  -h, --help            Print this help";
+  -H, --header 'NAME: VALUE'
+                        Replace or add a request header before the component
+                        sees it. Repeatable; @FILE reads one header per line.
+  --timeout DUR         Answer 500 and drop the instance when a request has no
+                        response after DUR (default: no limit)
+  --post-return-timeout DUR
+                        Drop an instance that keeps running DUR after its last
+                        response, e.g. streaming a body (default: --timeout)
+  --idle-instance-timeout DUR
+                        Drop an instance idle for DUR (default: 1s)
+  --max-instance-reuse-count N
+                        Requests one instance handles (default: 1 for WASI 0.2,
+                        128 for WASI 0.3)
+  --max-instance-concurrent-reuse-count N
+                        Requests one WASI 0.3 instance handles at a time
+                        (default: 16)
+  --max-concurrent-requests N
+                        Requests handled at a time (default: 1000)
+  --max-concurrent-connections N
+                        Connections open at a time (default: 1000)
+  --max-memory-size BYTES
+                        Memory each instance may use, in bytes or with a K, M
+                        or G suffix (default: no limit)
+  -h, --help            Print this help
+
+DUR is a number with an s (the default), ms, us or ns suffix.";
 
 /// `greent serve`'s command line (after `serve`).
 pub fn main(mut it: impl Iterator<Item = String>) -> wasmtime::Result<()> {
     let usage = |msg: String| wasmtime::Error::msg(format!("{msg}\n{SERVE_USAGE}"));
-    let mut args = ServeArgs { addr: DEFAULT_ADDR.parse()?, dirs: Vec::new(), env: Vec::new() };
+    let mut args = ServeArgs {
+        addr: DEFAULT_ADDR.parse()?,
+        dirs: Vec::new(),
+        env: Vec::new(),
+        headers: Vec::new(),
+        timeout: None,
+        post_return_timeout: None,
+        idle_instance_timeout: IDLE_INSTANCE_TIMEOUT,
+        max_instance_reuse: None,
+        max_instance_concurrent_reuse: None,
+        max_concurrent_requests: MAX_CONCURRENT_REQUESTS,
+        max_concurrent_connections: MAX_CONCURRENT_CONNECTIONS,
+        max_memory_size: None,
+    };
     let path = loop {
         let Some(a) = it.next() else { return Err(usage("missing the component".into())) };
         if !a.starts_with('-') {
@@ -78,6 +124,47 @@ pub fn main(mut it: impl Iterator<Item = String>) -> wasmtime::Result<()> {
                 let v = value()?;
                 let (k, val) = v.split_once('=').ok_or_else(|| usage("--env takes KEY=VALUE".into()))?;
                 args.env.push((k.to_string(), val.to_string()));
+            }
+            "-H" | "--header" => {
+                let v = value()?;
+                match v.strip_prefix('@') {
+                    Some(file) => {
+                        let text = std::fs::read_to_string(file).map_err(|e| usage(format!("{name} {v}: {e}")))?;
+                        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                            args.headers.push(parse_header(line).map_err(|e| usage(format!("{name} {v}: {e}")))?);
+                        }
+                    }
+                    None => args.headers.push(parse_header(&v).map_err(|e| usage(format!("{name} {v}: {e}")))?),
+                }
+            }
+            "--timeout" | "--post-return-timeout" | "--idle-instance-timeout" => {
+                let v = value()?;
+                let d = parse_duration(&v).map_err(|e| usage(format!("{name} {v}: {e}")))?;
+                match name.as_str() {
+                    "--timeout" => args.timeout = Some(d),
+                    "--post-return-timeout" => args.post_return_timeout = Some(d),
+                    _ => args.idle_instance_timeout = d,
+                }
+            }
+            "--max-instance-reuse-count"
+            | "--max-instance-concurrent-reuse-count"
+            | "--max-concurrent-requests"
+            | "--max-concurrent-connections" => {
+                let v = value()?;
+                let n = match v.parse::<usize>() {
+                    Ok(n) if n > 0 && n <= Semaphore::MAX_PERMITS => n,
+                    _ => return Err(usage(format!("{name} {v}: needs a number from 1 to {}", Semaphore::MAX_PERMITS))),
+                };
+                match name.as_str() {
+                    "--max-instance-reuse-count" => args.max_instance_reuse = Some(n),
+                    "--max-instance-concurrent-reuse-count" => args.max_instance_concurrent_reuse = Some(n),
+                    "--max-concurrent-requests" => args.max_concurrent_requests = n,
+                    _ => args.max_concurrent_connections = n,
+                }
+            }
+            "--max-memory-size" => {
+                let v = value()?;
+                args.max_memory_size = Some(parse_size(&v).map_err(|e| usage(format!("{name} {v}: {e}")))?);
             }
             _ => return Err(usage(format!("unknown option {name}"))),
         }
@@ -131,17 +218,69 @@ impl Future for InTokio {
     }
 }
 
+/// `5`, `5s`, `250ms`, `100us`, `10ns`.
+fn parse_duration(s: &str) -> Result<Duration, String> {
+    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let (n, unit) = s.split_at(split);
+    let n: u64 = n.parse().map_err(|_| "needs a number".to_string())?;
+    match unit {
+        "" | "s" => Ok(Duration::from_secs(n)),
+        "ms" => Ok(Duration::from_millis(n)),
+        "us" | "μs" => Ok(Duration::from_micros(n)),
+        "ns" => Ok(Duration::from_nanos(n)),
+        _ => Err(format!("unknown unit {unit}")),
+    }
+}
+
+/// Bytes, or with a K, M or G suffix (powers of 1024).
+fn parse_size(s: &str) -> Result<usize, String> {
+    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let (n, unit) = s.split_at(split);
+    let n: usize = n.parse().map_err(|_| "needs a number".to_string())?;
+    let shift = match unit {
+        "" => 0,
+        "K" | "KiB" => 10,
+        "M" | "MiB" => 20,
+        "G" | "GiB" => 30,
+        _ => return Err(format!("unknown unit {unit}")),
+    };
+    n.checked_mul(1 << shift).ok_or_else(|| "too large".to_string())
+}
+
+/// `name: value`.
+fn parse_header(s: &str) -> Result<(HeaderName, HeaderValue), String> {
+    let (name, value) = s.split_once(':').ok_or("needs `name: value`")?;
+    let name = HeaderName::try_from(name.trim()).map_err(|e| e.to_string())?;
+    let value = HeaderValue::try_from(value.trim_start()).map_err(|e| e.to_string())?;
+    Ok((name, value))
+}
+
 /// What the command line gives `greent serve`.
 pub struct ServeArgs {
     pub addr: SocketAddr,
     pub dirs: Vec<(String, String)>,
     pub env: Vec<(String, String)>,
+    /// Set on every request, replacing the request's headers of these names.
+    pub headers: Vec<(HeaderName, HeaderValue)>,
+    /// How long a request may go without a response.
+    pub timeout: Option<Duration>,
+    /// How long an instance may run after its last response (default: `timeout`).
+    pub post_return_timeout: Option<Duration>,
+    pub idle_instance_timeout: Duration,
+    /// Defaults depend on the component's WASI version.
+    pub max_instance_reuse: Option<usize>,
+    pub max_instance_concurrent_reuse: Option<usize>,
+    pub max_concurrent_requests: usize,
+    pub max_concurrent_connections: usize,
+    /// Bytes of memory each instance may use.
+    pub max_memory_size: Option<usize>,
 }
 
 struct Host {
     table: ResourceTable,
     ctx: WasiCtx,
     http: WasiHttpCtx,
+    limits: StoreLimits,
 }
 
 impl WasiView for Host {
@@ -160,6 +299,11 @@ struct Server {
     spawner: Spawner,
     /// Instances yield every `YIELD_EVERY`.
     preempt: bool,
+    /// Instances yield every `YIELD_EVERY` (to tokio) only so that timeouts
+    /// can drop them, when `preempt` is off.
+    yield_for_timeouts: bool,
+    /// Requests handled at a time.
+    requests: Semaphore,
     engine: Engine,
     pre: ProxyPre<Host>,
     args: ServeArgs,
@@ -175,8 +319,15 @@ impl Server {
         for (host, guest) in &self.args.dirs {
             wasi.preopened_dir(host, guest, FsPerms::ReadWrite)?;
         }
-        let host = Host { table: ResourceTable::new(), ctx: wasi.build(), http: WasiHttpCtx::new() };
+        let mut limits = StoreLimitsBuilder::new();
+        if let Some(bytes) = self.args.max_memory_size {
+            limits = limits.memory_size(bytes);
+        }
+        let host = Host { table: ResourceTable::new(), ctx: wasi.build(), http: WasiHttpCtx::new(), limits: limits.build() };
         let mut store = Store::new(&self.engine, host);
+        if self.args.max_memory_size.is_some() {
+            store.limiter(|host| &mut host.limits);
+        }
         if self.preempt {
             if matches!(self.spawner, Spawner::Greent { .. }) {
                 // A yield from a used-up time slice goes to the global queue,
@@ -189,6 +340,8 @@ impl Server {
             } else {
                 store.epoch_deadline_async_yield_and_update(1);
             }
+        } else if self.yield_for_timeouts {
+            store.epoch_deadline_async_yield_and_update(1);
         }
         Ok(store)
     }
@@ -203,12 +356,22 @@ impl HandlerState for Server {
         let instance_id = self.next_instance.fetch_add(1, Ordering::Relaxed);
         let mut store = self.new_store(instance_id)?;
         let proxy = self.pre.instantiate_async(&mut store).await?;
+        let request = self.args.timeout.unwrap_or(Duration::MAX);
         Ok(Instance {
             store,
             proxy,
             view: WasiHttpView::http,
-            expiration: Expiration { sleep: Box::pin(tokio::time::sleep(Duration::MAX)) },
-            state: Worker { max_reuse: self.max_reuse, max_concurrent_reuse: self.max_concurrent_reuse },
+            expiration: Expiration {
+                idle: self.args.idle_instance_timeout,
+                request,
+                post_return: self.args.post_return_timeout.unwrap_or(request),
+                sleep: Box::pin(tokio::time::sleep(Duration::MAX)),
+            },
+            state: Worker {
+                max_reuse: self.max_reuse,
+                max_concurrent_reuse: self.max_concurrent_reuse,
+                request_timeout: request,
+            },
         })
     }
 
@@ -217,16 +380,26 @@ impl HandlerState for Server {
     }
 }
 
-/// Drops an instance once it has been idle for `IDLE_INSTANCE_TIMEOUT`;
-/// requests have no time limit.
+/// Drops an instance idle for `idle`, with a request outstanding for
+/// `request`, or running for `post_return` after its last response
+/// (`Duration::MAX`: no limit). Polled outside the instance's event loop, so
+/// it applies to a guest that never yields too (it is preempted).
 struct Expiration {
+    idle: Duration,
+    request: Duration,
+    post_return: Duration,
     sleep: Pin<Box<tokio::time::Sleep>>,
 }
 
 impl WorkerExpiration for Expiration {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>, status: WorkerStatus, start: Instant) -> Poll<()> {
-        let WorkerStatus::Idle = status else { return Poll::Pending };
-        let deadline = tokio::time::Instant::from_std(start + IDLE_INSTANCE_TIMEOUT);
+        let timeout = match status {
+            WorkerStatus::Idle => self.idle,
+            WorkerStatus::Requests => self.request,
+            WorkerStatus::PostReturn => self.post_return,
+        };
+        let Some(deadline) = start.checked_add(timeout) else { return Poll::Pending };
+        let deadline = tokio::time::Instant::from_std(deadline);
         if self.sleep.deadline() != deadline {
             self.sleep.as_mut().reset(deadline);
         }
@@ -237,6 +410,7 @@ impl WorkerExpiration for Expiration {
 struct Worker {
     max_reuse: usize,
     max_concurrent_reuse: usize,
+    request_timeout: Duration,
 }
 
 impl WorkerState for Worker {
@@ -259,7 +433,8 @@ impl WorkerState for Worker {
         _request: (),
         _task_group: TaskGroupId,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + Sync>> {
-        Box::pin(std::future::pending())
+        // `Expiration` enforces the same limit when this cannot be polled.
+        Box::pin(tokio::time::sleep(self.request_timeout))
     }
 
     fn drop(&self, store: Store<Host>, result: wasmtime::Result<()>) {
@@ -302,7 +477,11 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
     // A long request would otherwise keep its thread until it finishes, and
     // the requests queued behind it wait (Wasmtime serve does this only with
     // a timeout, and then traps instead of yielding).
-    config.epoch_interruption(preempt).async_preemption(async_preemption);
+    // Timeouts are checked when the guest yields, at least this often.
+    let timeout_check =
+        [args.timeout, args.post_return_timeout].into_iter().flatten().min().map(|t| t.min(TIMEOUT_CHECK_EVERY));
+    let yield_for_timeouts = !preempt && timeout_check.is_some();
+    config.epoch_interruption(preempt || yield_for_timeouts).async_preemption(async_preemption);
     let engine = Engine::new(&config)?;
     let component = Component::new(&engine, bytes)?;
     #[cfg(unix)]
@@ -321,10 +500,18 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
     wasmtime_wasi_http::p3::add_to_linker(&mut linker)?;
     let pre = linker.instantiate_pre(&component)?;
     let (pre, max_reuse, max_concurrent_reuse) = match wasmtime_wasi_http::p3::bindings::ServicePre::new(pre.clone()) {
-        Ok(p3) => (ProxyPre::P3(p3), P3_MAX_INSTANCE_REUSE, P3_MAX_INSTANCE_CONCURRENT_REUSE),
-        Err(_) => (ProxyPre::P2(wasmtime_wasi_http::p2::bindings::ProxyPre::new(pre)?), P2_MAX_INSTANCE_REUSE, 1),
+        Ok(p3) => (
+            ProxyPre::P3(p3),
+            args.max_instance_reuse.unwrap_or(P3_MAX_INSTANCE_REUSE),
+            args.max_instance_concurrent_reuse.unwrap_or(P3_MAX_INSTANCE_CONCURRENT_REUSE),
+        ),
+        Err(_) => (
+            ProxyPre::P2(wasmtime_wasi_http::p2::bindings::ProxyPre::new(pre)?),
+            args.max_instance_reuse.unwrap_or(P2_MAX_INSTANCE_REUSE),
+            1,
+        ),
     };
-    if preempt {
+    if preempt || yield_for_timeouts {
         let engine = engine.clone();
         std::thread::Builder::new().name("greent-epoch".into()).spawn(move || {
             loop {
@@ -334,17 +521,26 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
         })?;
     }
     let addr = args.addr;
+    let connections = Arc::new(Semaphore::new(args.max_concurrent_connections));
     let (runtime, spawner) = if greent_executor {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         let io = runtime.handle().clone();
         let exec = Executor::new(std::thread::available_parallelism()?.get(), None);
         if async_preemption {
-            // Signals only workers running a task while others wait.
+            // Signals only workers running a task while others wait, and with
+            // timeouts every worker running one now and then: the timeouts
+            // are checked when the guest yields.
+            let check_every = timeout_check.map(|d| (d.as_nanos() / YIELD_EVERY.as_nanos()).max(1));
             let exec = exec.clone();
             std::thread::Builder::new().name("greent-preempt".into()).spawn(move || {
+                let mut ticks: u128 = 0;
                 loop {
                     std::thread::sleep(YIELD_EVERY);
-                    exec.preempt_running();
+                    ticks += 1;
+                    match check_every {
+                        Some(n) if ticks % n == 0 => exec.preempt_all(),
+                        _ => exec.preempt_running(),
+                    }
                 }
             })?;
         }
@@ -355,6 +551,8 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
     let handler = ProxyHandler::new(Server {
         spawner: spawner.clone(),
         preempt,
+        yield_for_timeouts,
+        requests: Semaphore::new(args.max_concurrent_requests),
         engine,
         pre,
         args,
@@ -363,18 +561,23 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
         next_instance: AtomicU64::new(0),
     });
     match &spawner {
-        Spawner::Tokio => runtime.block_on(serve(addr, handler, spawner)),
+        Spawner::Tokio => runtime.block_on(serve(addr, handler, spawner, connections)),
         Spawner::Greent { exec, io } => {
             // The current-thread runtime drives sockets and timers while it
             // blocks; the accept loop itself runs on this thread.
             std::thread::Builder::new().name("greent-io".into()).spawn(move || runtime.block_on(std::future::pending::<()>()))?;
             let _in_tokio = io.enter();
-            exec.block_on(serve(addr, handler, spawner.clone()))
+            exec.block_on(serve(addr, handler, spawner.clone(), connections))
         }
     }
 }
 
-async fn serve(addr: SocketAddr, handler: ProxyHandler<Server>, spawner: Spawner) -> wasmtime::Result<()> {
+async fn serve(
+    addr: SocketAddr,
+    handler: ProxyHandler<Server>,
+    spawner: Spawner,
+    connections: Arc<Semaphore>,
+) -> wasmtime::Result<()> {
     let socket = match addr {
         SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
         SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
@@ -385,6 +588,7 @@ async fn serve(addr: SocketAddr, handler: ProxyHandler<Server>, spawner: Spawner
     eprintln!("Serving HTTP on http://{}/", listener.local_addr()?);
     let handler = Arc::new(handler);
     loop {
+        let permit = connections.clone().acquire_owned().await?;
         let (stream, _) = listener.accept().await?;
         // hyper writes a response's head and body as separate buffers; with
         // Nagle's algorithm the second write waits for the first one's ACK.
@@ -395,7 +599,16 @@ async fn serve(addr: SocketAddr, handler: ProxyHandler<Server>, spawner: Spawner
             let service = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
                 let handler = handler.clone();
                 async move {
-                    let req = req.map(|body| body.map_err(Into::into).boxed_unsync());
+                    let server = handler.state();
+                    let _request = server.requests.acquire().await.expect("never closed");
+                    let mut req = req.map(|body| body.map_err(Into::into).boxed_unsync());
+                    // Repeating a name on the command line gives several values.
+                    for (name, _) in &server.args.headers {
+                        req.headers_mut().remove(name);
+                    }
+                    for (name, value) in &server.args.headers {
+                        req.headers_mut().append(name.clone(), value.clone());
+                    }
                     Ok::<_, std::convert::Infallible>(match handler.handle((), req).await {
                         Ok(response) => response,
                         Err(e) => error_response(e),
@@ -405,6 +618,7 @@ async fn serve(addr: SocketAddr, handler: ProxyHandler<Server>, spawner: Spawner
             if let Err(e) = auto::Builder::new(executor).serve_connection(TokioIo::new(stream), service).await {
                 eprintln!("greent serve: connection: {e}");
             }
+            drop(permit);
         });
     }
 }
@@ -418,4 +632,36 @@ fn error_response(e: wasmtime::Error) -> hyper::Response<wasmtime_wasi_http::Was
         .status(status)
         .body(Full::new(bytes::Bytes::from(status.to_string())).map_err(|e| match e {}).boxed_unsync())
         .expect("a valid response")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations_take_a_unit_or_seconds() {
+        assert_eq!(parse_duration("5"), Ok(Duration::from_secs(5)));
+        assert_eq!(parse_duration("250ms"), Ok(Duration::from_millis(250)));
+        assert_eq!(parse_duration("100us"), Ok(Duration::from_micros(100)));
+        assert_eq!(parse_duration("10ns"), Ok(Duration::from_nanos(10)));
+        assert!(parse_duration("1m").is_err());
+        assert!(parse_duration("ms").is_err());
+    }
+
+    #[test]
+    fn sizes_take_bytes_or_a_binary_suffix() {
+        assert_eq!(parse_size("65536"), Ok(65536));
+        assert_eq!(parse_size("64K"), Ok(64 << 10));
+        assert_eq!(parse_size("2MiB"), Ok(2 << 20));
+        assert_eq!(parse_size("1G"), Ok(1 << 30));
+        assert!(parse_size("1T").is_err());
+        assert!(parse_size(&format!("{}G", usize::MAX)).is_err());
+    }
+
+    #[test]
+    fn headers_split_at_the_first_colon() {
+        let (name, value) = parse_header("x-a: b: c").unwrap();
+        assert_eq!((name.as_str(), value.to_str().unwrap()), ("x-a", "b: c"));
+        assert!(parse_header("no colon").is_err());
+    }
 }
