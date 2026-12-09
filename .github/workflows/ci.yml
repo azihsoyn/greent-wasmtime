@@ -283,13 +283,20 @@ jobs:
 
       # Only main saves caches: a PR's cache is visible to that PR alone, and
       # the repository keeps 10 GB of caches in all.
-      # The WASI test programs' intermediate files (about 2.5 GB); the
-      # programs themselves stay.
+      # The WASI test programs Wasmtime's tests build (about 6 GB, with debug
+      # info): the wast tests do not run them, and Cargo does not look at
+      # them again while their sources are unchanged.
       - name: Prune the build cache
         if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
+        run: find target-wast -type d -path '*/test-programs-artifacts/*/out/wasm32-wasip1' -prune -exec rm -rf {} +
+
+      # TEMPORARY: after the prune, the wast tests must not build anything again.
+      - name: Check the pruned cache
         run: |
-          p='*/test-programs-artifacts/*/out/wasm32-wasip1/*'
-          find target-wast -type d \( -path "$p/deps" -o -path "$p/build" -o -path "$p/incremental" -o -path "$p/.fingerprint" \) -prune -exec rm -rf {} +
+          find target-wast -type d -path '*/test-programs-artifacts/*/out/wasm32-wasip1' -prune -exec rm -rf {} +
+          cd vendor/wasmtime-src
+          CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target-wast" cargo test --release --test wast --no-run 2>&1 | tee "$RUNNER_TEMP/rebuild.log"
+          ! grep -q Compiling "$RUNNER_TEMP/rebuild.log"
       - name: Save the build cache
         if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -378,13 +385,12 @@ jobs:
 
       # Only main saves caches: a PR's cache is visible to that PR alone, and
       # the repository keeps 10 GB of caches in all.
-      # The WASI test programs' intermediate files (about 2.5 GB); the
-      # programs themselves stay.
+      # The WASI test programs Wasmtime's tests build (about 6 GB, with debug
+      # info): the wast tests do not run them, and Cargo does not look at
+      # them again while their sources are unchanged.
       - name: Prune the build cache
         if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
-        run: |
-          p='*/test-programs-artifacts/*/out/wasm32-wasip1/*'
-          find target-wast-llvm -type d \( -path "$p/deps" -o -path "$p/build" -o -path "$p/incremental" -o -path "$p/.fingerprint" \) -prune -exec rm -rf {} +
+        run: find target-wast-llvm -type d -path '*/test-programs-artifacts/*/out/wasm32-wasip1' -prune -exec rm -rf {} +
       - name: Save the build cache
         if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
