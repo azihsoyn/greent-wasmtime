@@ -48,8 +48,8 @@ wasmtime = { path = "vendor/wasmtime-src/crates/wasmtime", default-features = fa
     "addr2line",
     "demangle",
 ] }
-# Components (WASI 0.2) in the CLI.
-wasmtime-wasi = { path = "vendor/wasmtime-src/crates/wasi", default-features = false, features = ["p2"], optional = true }
+# Components (WASI 0.2 and 0.3) in the CLI.
+wasmtime-wasi = { path = "vendor/wasmtime-src/crates/wasi", default-features = false, features = ["p2", "p3"], optional = true }
 mimalloc = { version = "0.1", optional = true, default-features = false }
 tikv-jemallocator = { version = "0.6", optional = true }
 swc_ts_fast_strip = { version = "61", optional = true }
@@ -66,8 +66,8 @@ compiler = ["wasmtime/cranelift", "wasmtime/parallel-compilation"]
 cross = ["compiler", "wasmtime/all-arch"]
 # Wasmtime's on-disk cache of compiled code (`Options::cache`).
 cache = ["compiler", "wasmtime/cache"]
-# The CLI runs components (WASI 0.2) on one thread with wasmtime-wasi.
-components = ["compiler", "wat", "dep:wasmtime-wasi", "wasmtime/component-model"]
+# The CLI runs components (WASI 0.2 and 0.3) on one thread with wasmtime-wasi.
+components = ["compiler", "wat", "dep:wasmtime-wasi", "wasmtime/component-model", "wasmtime/component-model-async"]
 # WAT text as well as wasm binaries.
 wat = ["dep:wat", "wasmtime/wat"]
 # `greent.strip_types` (TypeScript to JavaScript for QuickJS).
