@@ -1,6 +1,8 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index e4670ed..e74cb21 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -250,6 +250,8 @@
+@@ -249,6 +249,8 @@ check-cfg = [
    'cfg(pulley_assume_llvm_makes_tail_calls)',
    'cfg(pulley_disable_interp_simd)',
    'cfg(arc_try_new)',
@@ -9,9 +11,11 @@
  
    # Activated by `cargo fuzz` when building for fuzzing.
    'cfg(fuzzing)',
+diff --git a/crates/fiber/src/unix.rs b/crates/fiber/src/unix.rs
+index 1403def..9521575 100644
 --- a/crates/fiber/src/unix.rs
 +++ b/crates/fiber/src/unix.rs
-@@ -243,6 +243,8 @@
+@@ -244,6 +244,8 @@ where
          let initial = inner.take_resume::<A, B, C>();
          let mut inner =
              super::Suspend::<A, B, C>::execute(inner, initial, Box::from_raw(arg0.cast::<F>()));
@@ -20,7 +24,7 @@
          asan::fiber_exit(&mut inner.previous);
          inner.top_of_stack
      }
-@@ -275,7 +277,18 @@
+@@ -276,7 +278,18 @@ impl Fiber {
              let addr = stack.top().unwrap().cast::<usize>().offset(-1);
              addr.write(result as *const _ as usize);
  
@@ -39,7 +43,7 @@
  
              // null this out to help catch use-after-free
              addr.write(0);
-@@ -299,6 +312,8 @@
+@@ -300,6 +313,8 @@ impl Suspend {
              // Calculate 0xAff8 and then write to it
              (*self.result_location::<A, B, C>()).set(result);
  
@@ -48,7 +52,7 @@
              asan::fiber_switch(self.top_of_stack, &mut self.previous);
  
              self.take_resume::<A, B, C>()
-@@ -320,6 +335,8 @@
+@@ -321,6 +336,8 @@ impl Suspend {
              (*(cell as *const Cell<RunResult<A, B, C>>)).set(RunResult::Resuming(val));
              to_slot.write(cell);
              my_slot.write(0);
@@ -57,7 +61,7 @@
              wasmtime_fiber_handoff(self.top_of_stack, to_top);
              self.take_resume::<A, B, C>()
          }
-@@ -565,3 +582,70 @@
+@@ -566,3 +583,70 @@ mod asan_disabled {
  
  #[cfg(not(asan))]
  use asan_disabled as asan;

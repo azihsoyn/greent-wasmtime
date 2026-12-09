@@ -1,6 +1,20 @@
+diff --git a/crates/wasmtime/src/runtime.rs b/crates/wasmtime/src/runtime.rs
+index 262f772..1304546 100644
+--- a/crates/wasmtime/src/runtime.rs
++++ b/crates/wasmtime/src/runtime.rs
+@@ -113,6 +113,7 @@ pub use store::{
+     AsContext, AsContextMut, CallHook, Store, StoreContext, StoreContextMut, StoreHookState,
+     UpdateDeadline,
+ };
++pub use vm::ThreadTemplate;
+ pub use trap::*;
+ pub use types::*;
+ pub use v128::V128;
+diff --git a/crates/wasmtime/src/runtime/vm/traphandlers.rs b/crates/wasmtime/src/runtime/vm/traphandlers.rs
+index 89f41d3..d876ee0 100644
 --- a/crates/wasmtime/src/runtime/vm/traphandlers.rs
 +++ b/crates/wasmtime/src/runtime/vm/traphandlers.rs
-@@ -1106,8 +1106,15 @@
+@@ -1136,8 +1136,15 @@ impl CallThreadState {
              break 'done; // be sure `'done` is considered used
          }
  
@@ -17,7 +31,7 @@
          }
      }
  
-@@ -1121,14 +1128,20 @@
+@@ -1151,14 +1158,20 @@ impl CallThreadState {
          handler: &Handler,
          payload1: usize,
          payload2: usize,
@@ -39,13 +53,3 @@
              }
          }
      }
---- a/crates/wasmtime/src/runtime.rs
-+++ b/crates/wasmtime/src/runtime.rs
-@@ -115,6 +115,7 @@
-     AsContext, AsContextMut, CallHook, Store, StoreContext, StoreContextMut, StoreHookState,
-     UpdateDeadline,
- };
-+pub use vm::ThreadTemplate;
- pub use trap::*;
- pub use types::*;
- pub use v128::V128;

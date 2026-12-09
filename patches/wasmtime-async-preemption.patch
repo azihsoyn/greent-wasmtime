@@ -1,6 +1,8 @@
+diff --git a/crates/cranelift/src/func_environ.rs b/crates/cranelift/src/func_environ.rs
+index 574c11b..c59d815 100644
 --- a/crates/cranelift/src/func_environ.rs
 +++ b/crates/cranelift/src/func_environ.rs
-@@ -857,6 +857,10 @@
+@@ -858,6 +858,10 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
      }
  
      fn epoch_function_entry(&mut self, builder: &mut FunctionBuilder<'_>) {
@@ -11,7 +13,7 @@
          debug_assert!(self.epoch_deadline_var.is_reserved_value());
          self.epoch_deadline_var = builder.declare_var(ir::types::I64);
          // Let epoch_check_full load the current deadline and call def_var
-@@ -944,6 +948,9 @@
+@@ -945,6 +949,9 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
      }
  
      fn epoch_check(&mut self, builder: &mut FunctionBuilder<'_>) {
@@ -21,9 +23,11 @@
          let continuation_block = builder.create_block();
  
          // Load new epoch and check against the cached deadline.
+diff --git a/crates/environ/src/tunables.rs b/crates/environ/src/tunables.rs
+index 7286420..b68adf9 100644
 --- a/crates/environ/src/tunables.rs
 +++ b/crates/environ/src/tunables.rs
-@@ -90,6 +90,11 @@
+@@ -90,6 +90,11 @@ define_tunables! {
          /// the pinned register and the module's `thread_globals` in it.
          pub pinned_store_context: bool,
  
@@ -35,7 +39,7 @@
          /// Whether or not to retain DWARF sections in compiled modules.
          pub parse_wasm_debuginfo: bool,
  
-@@ -312,6 +317,7 @@
+@@ -312,6 +317,7 @@ impl Tunables {
              branch_hinting: false,
              debug_symbols: true,
              pinned_store_context: false,
@@ -43,9 +47,11 @@
          }
      }
  
+diff --git a/crates/wasmtime/src/config.rs b/crates/wasmtime/src/config.rs
+index f7d8ebf..ddab284 100644
 --- a/crates/wasmtime/src/config.rs
 +++ b/crates/wasmtime/src/config.rs
-@@ -809,6 +809,14 @@
+@@ -809,6 +809,14 @@ impl Config {
          self
      }
  
@@ -60,7 +66,7 @@
      /// greent patch: keep the `VMStoreContext` pointer in the pinned register
      /// (x21 / r15) and the module's first mutable globals in the
      /// `VMStoreContext`. Only one instance per store may use them.
-@@ -2924,6 +2932,10 @@
+@@ -2952,6 +2960,10 @@ impl Config {
          if tunables.pinned_store_context {
              tunables.table_lazy_init = false;
          }
@@ -71,9 +77,11 @@
  
          // Debuggers set watchpoints through linear memories' shadows.
          tunables.memory_watchpoints = tunables.debug_guest;
+diff --git a/crates/wasmtime/src/engine/serialization.rs b/crates/wasmtime/src/engine/serialization.rs
+index b150e34..bf2d73c 100644
 --- a/crates/wasmtime/src/engine/serialization.rs
 +++ b/crates/wasmtime/src/engine/serialization.rs
-@@ -352,6 +352,7 @@
+@@ -352,6 +352,7 @@ impl Metadata<'_> {
              // engine configured either way.
              branch_hinting: _,
              pinned_store_context,
@@ -81,7 +89,7 @@
          } = self.tunables;
  
          Self::check_collector(collector, other.collector)?;
-@@ -391,6 +392,7 @@
+@@ -391,6 +392,7 @@ impl Metadata<'_> {
              other.pinned_store_context,
              "pinned store context",
          )?;
@@ -89,9 +97,24 @@
          Self::check_bool(memory_may_move, other.memory_may_move, "memory may move")?;
          Self::check_bool(
              guard_before_linear_memory,
+diff --git a/crates/wasmtime/src/runtime.rs b/crates/wasmtime/src/runtime.rs
+index 1304546..1f9c2f1 100644
+--- a/crates/wasmtime/src/runtime.rs
++++ b/crates/wasmtime/src/runtime.rs
+@@ -113,7 +113,7 @@ pub use store::{
+     AsContext, AsContextMut, CallHook, Store, StoreContext, StoreContextMut, StoreHookState,
+     UpdateDeadline,
+ };
+-pub use vm::ThreadTemplate;
++pub use vm::{PreemptTrap, ThreadTemplate, preempt_running_wasm};
+ pub use trap::*;
+ pub use types::*;
+ pub use v128::V128;
+diff --git a/crates/wasmtime/src/runtime/module.rs b/crates/wasmtime/src/runtime/module.rs
+index 7011fe3..210f1c9 100644
 --- a/crates/wasmtime/src/runtime/module.rs
 +++ b/crates/wasmtime/src/runtime/module.rs
-@@ -662,6 +662,19 @@
+@@ -662,6 +662,19 @@ impl Module {
          &self.inner.code
      }
  
@@ -111,9 +134,11 @@
      /// greent patch: whether an instance of this module can be shared by
      /// several stores (`Store::adopt_shared_module`) without changing what
      /// any thread observes. It needs a memory and every memory shared, which
+diff --git a/crates/wasmtime/src/runtime/store.rs b/crates/wasmtime/src/runtime/store.rs
+index f64cdbc..f48c695 100644
 --- a/crates/wasmtime/src/runtime/store.rs
 +++ b/crates/wasmtime/src/runtime/store.rs
-@@ -2396,18 +2396,31 @@
+@@ -2396,18 +2396,31 @@ impl StoreOpaque {
      ///
      /// Only for code called from wasm, which runs on that store's behalf.
      pub(crate) unsafe fn running_pinned_store() -> Option<NonNull<dyn VMStore>> {
@@ -155,14 +180,26 @@
          }
      }
  
+diff --git a/crates/wasmtime/src/runtime/vm.rs b/crates/wasmtime/src/runtime/vm.rs
+index 2c979be..b2c3440 100644
+--- a/crates/wasmtime/src/runtime/vm.rs
++++ b/crates/wasmtime/src/runtime/vm.rs
+@@ -115,6 +115,7 @@ pub use crate::runtime::vm::instance::{
+ };
+ pub use crate::runtime::vm::interpreter::*;
+ pub(crate) use crate::runtime::vm::instance::PassiveElementSegment;
++pub use crate::runtime::vm::libcalls::{PreemptTrap, preempt_running_wasm};
+ #[cfg(feature = "debug")]
+ pub use crate::runtime::vm::memory::WATCH_DEBUG;
+ pub use crate::runtime::vm::memory::{Memory, ShadowMemory, SharedMemory};
+diff --git a/crates/wasmtime/src/runtime/vm/libcalls.rs b/crates/wasmtime/src/runtime/vm/libcalls.rs
+index 3e28372..511b143 100644
 --- a/crates/wasmtime/src/runtime/vm/libcalls.rs
 +++ b/crates/wasmtime/src/runtime/vm/libcalls.rs
-@@ -341,6 +341,58 @@
-     fn into_abi(self) -> Self::Abi {
-         self.0.into_abi()
+@@ -373,6 +373,58 @@ unsafe impl HostResultHasUnwindSentinel for TableGrowResult {
      }
-+}
-+
+ }
+ 
 +/// greent patch: where wasm interrupted by `preempt_running_wasm` resumes
 +/// when it traps: the trap handler of the host's entry into that wasm, as
 +/// for a fault in wasm code. The caller sets these registers (and the
@@ -213,17 +250,19 @@
 +    // SAFETY: per this function's contract.
 +    let handler = unsafe { vm::traphandlers::record_preemption_trap(pc, fp, reason) };
 +    Some(PreemptTrap { pc: handler.pc, sp: handler.sp, fp: handler.fp })
- }
- 
- /// greent patch: the id `enter_host_from_wasm` gives another store's
---- a/crates/wasmtime/src/runtime/vm/traphandlers.rs
-+++ b/crates/wasmtime/src/runtime/vm/traphandlers.rs
-@@ -1283,6 +1283,34 @@
-         let pc = *vm_store_context.last_wasm_entry_trap_handler.get();
-         Handler { pc, sp, fp }
-     }
 +}
 +
+ /// greent patch: the id `enter_host_from_wasm` gives another store's
+ /// (shared) instance; its per-thread state is the calling store's own.
+ fn is_foreign(instance: InstanceId) -> bool {
+diff --git a/crates/wasmtime/src/runtime/vm/traphandlers.rs b/crates/wasmtime/src/runtime/vm/traphandlers.rs
+index d876ee0..8b612c7 100644
+--- a/crates/wasmtime/src/runtime/vm/traphandlers.rs
++++ b/crates/wasmtime/src/runtime/vm/traphandlers.rs
+@@ -1315,6 +1315,33 @@ fn entry_trap_handler(vm_store_context: &VMStoreContext) -> Handler {
+     }
+ }
+ 
 +/// greent patch: records `reason` as the trap of wasm interrupted by a signal
 +/// at `pc` with frame pointer `fp` (`preempt_running_wasm`), with a backtrace
 +/// from there as for a fault, and returns the entry trampoline's trap handler,
@@ -245,32 +284,12 @@
 +            let ctx = state.vm_store_context.get().as_ptr();
 +            trap.backtrace = state.capture_backtrace(ctx, Some((pc, fp)));
 +            trap.coredumpstack = state.capture_coredump(ctx, Some((pc, fp)));
-+            state.uncaught_exception.apply(&mut trap.reason);
 +        }
 +        state.record_unwind(unwind);
 +        state.entry_trap_handler()
 +    })
- }
- 
++}
++
  /// A private inner module managing the state of Wasmtime's thread-local storage
---- a/crates/wasmtime/src/runtime/vm.rs
-+++ b/crates/wasmtime/src/runtime/vm.rs
-@@ -115,6 +115,7 @@
- };
- pub use crate::runtime::vm::interpreter::*;
- pub(crate) use crate::runtime::vm::instance::PassiveElementSegment;
-+pub use crate::runtime::vm::libcalls::{PreemptTrap, preempt_running_wasm};
- #[cfg(feature = "debug")]
- pub use crate::runtime::vm::memory::WATCH_DEBUG;
- pub use crate::runtime::vm::memory::{Memory, ShadowMemory, SharedMemory};
---- a/crates/wasmtime/src/runtime.rs
-+++ b/crates/wasmtime/src/runtime.rs
-@@ -115,7 +115,7 @@
-     AsContext, AsContextMut, CallHook, Store, StoreContext, StoreContextMut, StoreHookState,
-     UpdateDeadline,
- };
--pub use vm::ThreadTemplate;
-+pub use vm::{PreemptTrap, ThreadTemplate, preempt_running_wasm};
- pub use trap::*;
- pub use types::*;
- pub use v128::V128;
+ /// (TLS) state.
+ ///

@@ -10,8 +10,8 @@
 #   test-suite submodules) and commit each patch.
 set -eu
 cd "$(dirname "$0")/.."
-# wasmtime main, 2026-12-05 ("Bump Wasmtime to 53.0.0 (#15585)")
-WASMTIME_REV=26f6ca575e955db17e8fe574fad5ac5be5fcb326
+# wasmtime main, 2026-12-09 ("Refactor some GC compiler internal details (#15637)")
+WASMTIME_REV=03f524e4af2dbef7315d03b09c00793787318bd2
 PATCHES=$(pwd)/patches
 DEST=${1:-vendor}
 dst="$DEST/wasmtime-src"
@@ -74,9 +74,6 @@ apply . wasmtime-threaded-dispatch.patch
 # ONE_SP and LSE_SWP (aarch64), MASK_CMP; and, off by default,
 # GREENT_CRANELIFT_SADD_OVERFLOW=1 (aarch64) and GREENT_CRANELIFT_LICM_MAX_BLOCKS=N.
 apply . wasmtime-cranelift-codegen.patch
-# Winch: zero-extend a GC reference before adding it to the heap base; one
-# returned by gc_alloc_raw may have garbage in its upper 32 bits.
-apply . wasmtime-winch-gc-ref.patch
 apply . wasmtime-wast-hooks.patch
 apply . wasmtime-bugpoint-pinned-reg.patch
 apply . wasmtime-cranelift-prefetch.patch

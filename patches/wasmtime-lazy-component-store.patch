@@ -1,8 +1,8 @@
 diff --git a/crates/wasmtime/src/runtime/component/concurrent.rs b/crates/wasmtime/src/runtime/component/concurrent.rs
-index bf8d084..d4d08e5 100644
+index b104239..d033f0b 100644
 --- a/crates/wasmtime/src/runtime/component/concurrent.rs
 +++ b/crates/wasmtime/src/runtime/component/concurrent.rs
-@@ -1193,8 +1193,7 @@ impl<T> StoreContextMut<'_, T> {
+@@ -1204,8 +1204,7 @@ impl<T> StoreContextMut<'_, T> {
      pub fn assert_concurrent_state_empty(self) {
          let store = self.0;
          store
@@ -13,7 +13,7 @@ index bf8d084..d4d08e5 100644
          let state = store.concurrent_state_mut().unwrap();
          assert!(
 diff --git a/crates/wasmtime/src/runtime/component/instance.rs b/crates/wasmtime/src/runtime/component/instance.rs
-index c2b9011..5e7a7b8 100644
+index f1991de..fb52a70 100644
 --- a/crates/wasmtime/src/runtime/component/instance.rs
 +++ b/crates/wasmtime/src/runtime/component/instance.rs
 @@ -722,7 +722,7 @@ impl<'a> Instantiator<'a> {

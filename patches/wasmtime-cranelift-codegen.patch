@@ -1,143 +1,8 @@
---- a/cranelift/codegen/src/machinst/lower.rs
-+++ b/cranelift/codegen/src/machinst/lower.rs
-@@ -204,6 +204,11 @@
-     /// Actual uses of each SSA value so far, incremented while lowering.
-     value_lowered_uses: SecondaryMap<Value, u32>,
- 
-+    /// greent patch (on unless `GREENT_CRANELIFT_EDGE_SINK=0`): block-call arguments of the
-+    /// critical-edge block being lowered whose definitions were lowered into
-+    /// that edge block instead of the predecessor.
-+    edge_sunk: FxHashMap<Value, ValueRegs<Reg>>,
-+
-     /// "Opportunistic defs" of values: when lowering an instruction that
-     /// incidentally computes another value (e.g., a branch that directly
-     /// consumes the flags of an `uadd_overflow` also computes the sum), we
-@@ -506,6 +511,7 @@
-             side_effect_inst_entry_colors,
-             value_ir_uses,
-             value_lowered_uses: SecondaryMap::default(),
-+            edge_sunk: FxHashMap::default(),
-             opportunistic_defs: FxHashMap::default(),
-             inst_sunk: FxHashSet::default(),
-             cur_scan_entry_color: None,
-@@ -1163,6 +1169,75 @@
-         }
-     }
- 
-+    /// greent patch (on unless `GREENT_CRANELIFT_EDGE_SINK=0`): lower the definitions of
-+    /// this critical-edge block's arguments here, when only this edge needs
-+    /// them: constants (cheap to rematerialize), and single-use integer ALU
-+    /// ops of the predecessor. Otherwise a `br_table` computes, and when the
-+    /// target's parameter is spilled stores, every edge's arguments before
-+    /// branching (e.g. an interpreter's dispatch for one opcode's target).
-+    fn sink_into_edge<B: LowerBackend<MInst = I>>(
-+        &mut self,
-+        backend: &B,
-+        bindex: BlockIndex,
-+    ) -> CodegenResult<()> {
-+        let LoweredBlock::CriticalEdge { pred, succ_idx, .. } =
-+            self.vcode.block_order().lowered_order()[bindex.index()]
-+        else {
-+            return Ok(());
-+        };
-+        let branch_inst = self.f.layout.last_inst(pred).unwrap();
-+        let block_call = self.f.dfg.insts[branch_inst]
-+            .branch_destination(&self.f.dfg.jump_tables, &self.f.dfg.exception_tables)
-+            [succ_idx as usize];
-+        let args: SmallVec<[Value; 8]> = block_call
-+            .args(&self.f.dfg.value_lists)
-+            .filter_map(|arg| match arg {
-+                BlockArg::Value(v) => Some(v),
-+                _ => None,
-+            })
-+            .collect();
-+        for arg in args {
-+            if self.edge_sunk.contains_key(&arg) {
-+                continue;
-+            }
-+            let ValueDef::Result(inst, 0) = self.f.dfg.value_def(arg) else {
-+                continue;
-+            };
-+            if self.f.dfg.inst_results(inst).len() != 1
-+                || has_lowering_side_effect(self.f, inst)
-+                || self.inst_sunk.contains(&inst)
-+            {
-+                continue;
-+            }
-+            use crate::ir::Opcode::*;
-+            let sink = match self.f.dfg.insts[inst].opcode() {
-+                Iconst | F32const | F64const => true,
-+                Iadd | Isub | Band | Bor | Bxor | Bnot | Ineg | Ishl | Ushr | Sshr | Uextend
-+                | Sextend | Ireduce => {
-+                    self.value_ir_uses[arg] == ValueUseState::Once
-+                        && self.f.layout.inst_block(inst) == Some(pred)
-+                }
-+                _ => false,
-+            };
-+            if !sink {
-+                continue;
-+            }
-+            // No current instruction: nothing may be recorded as an
-+            // opportunistic def of the predecessor's values.
-+            self.cur_inst = None;
-+            let Some(out) = backend.lower(self, inst) else {
-+                return Err(CodegenError::Unsupported(format!(
-+                    "should be implemented in ISLE: inst = `{}`",
-+                    self.f.dfg.display_inst(inst),
-+                )));
-+            };
-+            self.edge_sunk.insert(arg, out[0]);
-+            let loc = self.srcloc(inst);
-+            self.finish_ir_inst(loc);
-+        }
-+        Ok(())
-+    }
-+
-     fn collect_branch_and_targets(
-         &self,
-         bindex: BlockIndex,
-@@ -1220,7 +1295,10 @@
-             match arg {
-                 BlockArg::Value(arg) => {
-                     debug_assert!(self.f.dfg.value_is_real(arg));
--                    let regs = self.put_value_in_regs(arg);
-+                    let regs = match self.edge_sunk.get(&arg) {
-+                        Some(&regs) => regs,
-+                        None => self.put_value_in_regs(arg),
-+                    };
-                     buffer.extend_from_slice(regs.regs());
-                 }
-                 BlockArg::TryCallRet(i) => {
-@@ -1326,7 +1404,11 @@
-                 let succ = self.vcode.block_order().succ_indices(bindex).1[0];
-                 self.emit(I::gen_jump(MachLabel::from_block(succ)));
-                 self.finish_ir_inst(Default::default());
-+                if edge_sink_enabled() {
-+                    self.sink_into_edge(backend, bindex)?;
-+                }
-                 self.lower_branch_blockparam_args(bindex);
-+                self.edge_sunk.clear();
-             }
- 
-             // Original block body.
-@@ -1857,3 +1939,14 @@
-         assert_eq!(uses[v6], ValueUseState::Once);
-     }
- }
-+
-+#[cfg(feature = "std")]
-+fn edge_sink_enabled() -> bool {
-+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-+    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_EDGE_SINK").is_none_or(|v| v != "0"))
-+}
-+
-+#[cfg(not(feature = "std"))]
-+fn edge_sink_enabled() -> bool {
-+    true
-+}
+diff --git a/cranelift/codegen/src/egraph/elaborate.rs b/cranelift/codegen/src/egraph/elaborate.rs
+index 17efd46..83326dc 100644
 --- a/cranelift/codegen/src/egraph/elaborate.rs
 +++ b/cranelift/codegen/src/egraph/elaborate.rs
-@@ -96,6 +96,9 @@
+@@ -96,6 +96,9 @@ pub(crate) struct Elaborator<'a> {
      ctrl_plane: &'a mut ControlPlane,
      /// Whether loop-invariant code motion is enabled.
      enable_licm: bool,
@@ -147,7 +12,7 @@
  }
  
  /// Sentinel for `Elaborator::loop_stack_index`: this loop is not currently on
-@@ -207,7 +210,40 @@
+@@ -207,7 +210,40 @@ impl<'a> Elaborator<'a> {
              stats,
              ctrl_plane,
              enable_licm,
@@ -188,7 +53,7 @@
      }
  
      fn start_block(&mut self, idom: Option<Block>, block: Block) {
-@@ -664,6 +700,21 @@
+@@ -664,6 +700,21 @@ impl<'a> Elaborator<'a> {
                          })
                          .max()
                          .unwrap_or(active_loop_depth.saturating_sub(1));
@@ -210,7 +75,7 @@
                      trace!(
                          " -> loop hoist level: {:?}; cur loop depth: {:?}, loop_stack: {:?}",
                          loop_hoist_level, active_loop_depth, self.loop_stack,
-@@ -958,3 +1009,19 @@
+@@ -958,3 +1009,19 @@ impl<'a> Elaborator<'a> {
          self.stats.elaborate_func_post_insts += self.func.dfg.num_insts() as u64;
      }
  }
@@ -230,356 +95,8 @@
 +fn licm_max_blocks() -> u32 {
 +    0
 +}
---- a/crates/cranelift/src/translate/code_translator.rs
-+++ b/crates/cranelift/src/translate/code_translator.rs
-@@ -580,7 +580,7 @@
-                         frame.set_branched_to_exit();
-                         frame.br_destination()
-                     };
--                    data.push(builder.func.dfg.block_call(block, &[]));
-+                    data.push(block);
-                 }
-                 let block = {
-                     let i = environ.stacks.control_stack.len() - 1 - (default as usize);
-@@ -588,9 +588,7 @@
-                     frame.set_branched_to_exit();
-                     frame.br_destination()
-                 };
--                let block = builder.func.dfg.block_call(block, &[]);
--                let jt = builder.create_jump_table(JumpTableData::new(block, &data));
--                builder.ins().br_table(val, jt);
-+                emit_br_table(builder, val, &data, block);
-             } else {
-                 // Here we have jump arguments, but Cranelift's br_table doesn't support them
-                 // We then proceed to split the edges going out of the br_table
-@@ -607,7 +605,7 @@
-                             *entry.insert(block)
-                         }
-                     };
--                    data.push(builder.func.dfg.block_call(branch_block, &[]));
-+                    data.push(branch_block);
-                 }
-                 let default_branch_block = match dest_block_map.entry(default as usize) {
-                     hash_map::Entry::Occupied(entry) => *entry.get(),
-@@ -617,9 +615,7 @@
-                         *entry.insert(block)
-                     }
-                 };
--                let default_branch_block = builder.func.dfg.block_call(default_branch_block, &[]);
--                let jt = builder.create_jump_table(JumpTableData::new(default_branch_block, &data));
--                builder.ins().br_table(val, jt);
-+                emit_br_table(builder, val, &data, default_branch_block);
-                 for (depth, dest_block) in dest_block_sequence {
-                     builder.switch_to_block(dest_block);
-                     builder.seal_block(dest_block);
-@@ -4764,3 +4760,60 @@
- 
-     Ok(block)
- }
-+
-+/// greent patch (on unless `GREENT_CRANELIFT_SMALL_BR_TABLE=0`): the most compares a
-+/// `br_table` becomes instead of a jump table.
-+const SMALL_BR_TABLE_MAX_COMPARES: usize = 3;
-+
-+fn small_br_table_enabled() -> bool {
-+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-+    *ON.get_or_init(|| {
-+        std::env::var_os("GREENT_CRANELIFT_SMALL_BR_TABLE").is_none_or(|v| v != "0")
-+    })
-+}
-+
-+/// Emits `br_table val, default, targets`, or, when the targets form at most
-+/// `SMALL_BR_TABLE_MAX_COMPARES` runs of equal blocks before the default's,
-+/// one unsigned compare and conditional branch per run (greent patch): a
-+/// jump table's indirect branch predicts worse than a few conditional
-+/// branches (a `switch` over a state variable in a loop).
-+fn emit_br_table(builder: &mut FunctionBuilder, val: Value, targets: &[ir::Block], default: ir::Block) {
-+    if small_br_table_enabled() {
-+        // (end, block): indices below `end` and at or above the previous end
-+        // go to `block`.
-+        let mut runs: SmallVec<[(usize, ir::Block); 4]> = SmallVec::new();
-+        for (i, &block) in targets.iter().enumerate() {
-+            match runs.last_mut() {
-+                Some((end, last)) if *last == block => *end = i + 1,
-+                _ => runs.push((i + 1, block)),
-+            }
-+            // Too many already: popping the default's run below (adjacent
-+            // runs differ, so at most one) still leaves too many.
-+            if runs.len() > SMALL_BR_TABLE_MAX_COMPARES + 1 {
-+                break;
-+            }
-+        }
-+        while runs.last().is_some_and(|&(_, block)| block == default) {
-+            runs.pop();
-+        }
-+        if runs.len() <= SMALL_BR_TABLE_MAX_COMPARES {
-+            for (end, block) in runs {
-+                let end = i64::try_from(end).unwrap();
-+                let below = builder.ins().icmp_imm_u(IntCC::UnsignedLessThan, val, end);
-+                let next = builder.create_block();
-+                builder.ins().brif(below, block, &[], next, &[]);
-+                builder.seal_block(next);
-+                builder.switch_to_block(next);
-+            }
-+            builder.ins().jump(default, &[]);
-+            return;
-+        }
-+    }
-+    let data: Vec<_> = targets
-+        .iter()
-+        .map(|&block| builder.func.dfg.block_call(block, &[]))
-+        .collect();
-+    let default = builder.func.dfg.block_call(default, &[]);
-+    let jt = builder.create_jump_table(JumpTableData::new(default, &data));
-+    builder.ins().br_table(val, jt);
-+}
---- a/cranelift/codegen/src/isa/aarch64/inst.isle
-+++ b/cranelift/codegen/src/isa/aarch64/inst.isle
-@@ -5406,6 +5406,76 @@
- (rule 6 (emit_icmp cond rn @ (value_type (ty_32_or_64 ty)) (u64_from_iconst (imm12_from_u64 c)))
-   (CondResult.Cond (cmp_imm (operand_size ty) rn c) (cond_code cond)))
- 
-+;; greent patch (on unless `GREENT_CRANELIFT_CMN=0`): compare with a small negative
-+;; constant as `cmn` with its negation (the same flags) instead of
-+;; materializing it.
-+(decl pure partial imm12_from_negated (Type u64) Imm12)
-+(extern constructor imm12_from_negated imm12_from_negated)
-+(decl cmn_imm (OperandSize Reg Imm12) ProducesFlags)
-+(rule (cmn_imm size src1 src2)
-+      (ProducesFlags.ProducesFlagsSideEffect
-+       (MInst.AluRRImm12 (ALUOp.AddS) size (writable_zero_reg)
-+        src1 src2)))
-+(rule 9 (emit_icmp cond rn @ (value_type (ty_32_or_64 ty)) (u64_from_iconst c))
-+      (if-let imm (imm12_from_negated ty c))
-+  (CondResult.Cond (cmn_imm (operand_size ty) rn imm) (cond_code cond)))
-+
-+;; greent patch (on unless `GREENT_CRANELIFT_CMP_CONST=0`): compare with the neighbouring
-+;; constant when that one takes fewer instructions to materialize, e.g.
-+;; `x >= 0xfffffff7_00000000` (a `mov` and a `movk`) as
-+;; `x > 0xfffffff6_ffffffff` (one `movn`). A rule per type: `ty_32_or_64`
-+;; would overlap the i128 rule's priority.
-+(decl pure partial cheaper_cmp_const (Type u64 bool bool) u64)
-+(extern constructor cheaper_cmp_const cheaper_cmp_const)
-+(rule 4 (emit_icmp (IntCC.UnsignedGreaterThanOrEqual) a @ (value_type $I32) (u64_from_iconst b))
-+      (if-let c (cheaper_cmp_const $I32 b false false))
-+  (CondResult.Cond (cmp (operand_size $I32) a (imm $I32 (ImmExtend.Zero) c)) (Cond.Hi)))
-+(rule 4 (emit_icmp (IntCC.UnsignedLessThan) a @ (value_type $I32) (u64_from_iconst b))
-+      (if-let c (cheaper_cmp_const $I32 b false false))
-+  (CondResult.Cond (cmp (operand_size $I32) a (imm $I32 (ImmExtend.Zero) c)) (Cond.Ls)))
-+(rule 4 (emit_icmp (IntCC.UnsignedGreaterThan) a @ (value_type $I32) (u64_from_iconst b))
-+      (if-let c (cheaper_cmp_const $I32 b false true))
-+  (CondResult.Cond (cmp (operand_size $I32) a (imm $I32 (ImmExtend.Zero) c)) (Cond.Hs)))
-+(rule 4 (emit_icmp (IntCC.UnsignedLessThanOrEqual) a @ (value_type $I32) (u64_from_iconst b))
-+      (if-let c (cheaper_cmp_const $I32 b false true))
-+  (CondResult.Cond (cmp (operand_size $I32) a (imm $I32 (ImmExtend.Zero) c)) (Cond.Lo)))
-+(rule 4 (emit_icmp (IntCC.SignedGreaterThanOrEqual) a @ (value_type $I32) (u64_from_iconst b))
-+      (if-let c (cheaper_cmp_const $I32 b true false))
-+  (CondResult.Cond (cmp (operand_size $I32) a (imm $I32 (ImmExtend.Zero) c)) (Cond.Gt)))
-+(rule 4 (emit_icmp (IntCC.SignedLessThan) a @ (value_type $I32) (u64_from_iconst b))
-+      (if-let c (cheaper_cmp_const $I32 b true false))
-+  (CondResult.Cond (cmp (operand_size $I32) a (imm $I32 (ImmExtend.Zero) c)) (Cond.Le)))
-+(rule 4 (emit_icmp (IntCC.SignedGreaterThan) a @ (value_type $I32) (u64_from_iconst b))
-+      (if-let c (cheaper_cmp_const $I32 b true true))
-+  (CondResult.Cond (cmp (operand_size $I32) a (imm $I32 (ImmExtend.Zero) c)) (Cond.Ge)))
-+(rule 4 (emit_icmp (IntCC.SignedLessThanOrEqual) a @ (value_type $I32) (u64_from_iconst b))
-+      (if-let c (cheaper_cmp_const $I32 b true true))
-+  (CondResult.Cond (cmp (operand_size $I32) a (imm $I32 (ImmExtend.Zero) c)) (Cond.Lt)))
-+(rule 4 (emit_icmp (IntCC.UnsignedGreaterThanOrEqual) a @ (value_type $I64) (u64_from_iconst b))
-+      (if-let c (cheaper_cmp_const $I64 b false false))
-+  (CondResult.Cond (cmp (operand_size $I64) a (imm $I64 (ImmExtend.Zero) c)) (Cond.Hi)))
-+(rule 4 (emit_icmp (IntCC.UnsignedLessThan) a @ (value_type $I64) (u64_from_iconst b))
-+      (if-let c (cheaper_cmp_const $I64 b false false))
-+  (CondResult.Cond (cmp (operand_size $I64) a (imm $I64 (ImmExtend.Zero) c)) (Cond.Ls)))
-+(rule 4 (emit_icmp (IntCC.UnsignedGreaterThan) a @ (value_type $I64) (u64_from_iconst b))
-+      (if-let c (cheaper_cmp_const $I64 b false true))
-+  (CondResult.Cond (cmp (operand_size $I64) a (imm $I64 (ImmExtend.Zero) c)) (Cond.Hs)))
-+(rule 4 (emit_icmp (IntCC.UnsignedLessThanOrEqual) a @ (value_type $I64) (u64_from_iconst b))
-+      (if-let c (cheaper_cmp_const $I64 b false true))
-+  (CondResult.Cond (cmp (operand_size $I64) a (imm $I64 (ImmExtend.Zero) c)) (Cond.Lo)))
-+(rule 4 (emit_icmp (IntCC.SignedGreaterThanOrEqual) a @ (value_type $I64) (u64_from_iconst b))
-+      (if-let c (cheaper_cmp_const $I64 b true false))
-+  (CondResult.Cond (cmp (operand_size $I64) a (imm $I64 (ImmExtend.Zero) c)) (Cond.Gt)))
-+(rule 4 (emit_icmp (IntCC.SignedLessThan) a @ (value_type $I64) (u64_from_iconst b))
-+      (if-let c (cheaper_cmp_const $I64 b true false))
-+  (CondResult.Cond (cmp (operand_size $I64) a (imm $I64 (ImmExtend.Zero) c)) (Cond.Le)))
-+(rule 4 (emit_icmp (IntCC.SignedGreaterThan) a @ (value_type $I64) (u64_from_iconst b))
-+      (if-let c (cheaper_cmp_const $I64 b true true))
-+  (CondResult.Cond (cmp (operand_size $I64) a (imm $I64 (ImmExtend.Zero) c)) (Cond.Ge)))
-+(rule 4 (emit_icmp (IntCC.SignedLessThanOrEqual) a @ (value_type $I64) (u64_from_iconst b))
-+      (if-let c (cheaper_cmp_const $I64 b true true))
-+  (CondResult.Cond (cmp (operand_size $I64) a (imm $I64 (ImmExtend.Zero) c)) (Cond.Lt)))
-+
- ;; For direct equality comparisons to zero transform the other operand into a
- ;; nonzero comparison and then invert the whole conditional to test for zero.
- (rule 7 (emit_icmp (IntCC.Equal) a (u64_from_iconst 0)) (cond_result_invert (is_nonzero a)))
---- a/cranelift/codegen/src/isa/aarch64/lower/isle.rs
-+++ b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
-@@ -276,6 +276,39 @@
-         Imm12::maybe_from_u64(n)
-     }
- 
-+    /// greent patch: `-c` as an `Imm12`, for `cmn`.
-+    fn imm12_from_negated(&mut self, ty: Type, c: u64) -> Option<Imm12> {
-+        if !cmn_enabled() {
-+            return None;
-+        }
-+        let ones = if ty.bits() >= 64 { u64::MAX } else { (1u64 << ty.bits()) - 1 };
-+        let n = c.wrapping_neg() & ones;
-+        if n == 0 { None } else { Imm12::maybe_from_u64(n) }
-+    }
-+
-+    /// greent patch: `c - 1` (`inc` false) or `c + 1` (`inc` true), when it
-+    /// takes fewer instructions to materialize than `c` and does not wrap
-+    /// around in `ty` (signed or unsigned).
-+    fn cheaper_cmp_const(&mut self, ty: Type, c: u64, signed: bool, inc: bool) -> Option<u64> {
-+        if !cmp_const_enabled() {
-+            return None;
-+        }
-+        let bits = ty.bits();
-+        let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
-+        let c = c & mask;
-+        let (min, max) = if signed {
-+            (1u64 << (bits - 1), (1u64 << (bits - 1)) - 1)
-+        } else {
-+            (0, mask)
-+        };
-+        let n = match inc {
-+            false if c != min => c.wrapping_sub(1) & mask,
-+            true if c != max => c.wrapping_add(1) & mask,
-+            _ => return None,
-+        };
-+        (materialize_cost(ty, n) < materialize_cost(ty, c)).then_some(n)
-+    }
-+
-     fn imm_shift_from_u8(&mut self, n: u8) -> ImmShift {
-         ImmShift::maybe_from_u64(n.into()).unwrap()
-     }
-@@ -942,3 +975,41 @@
-         self.backend.flags.is_pic()
-     }
- }
-+
-+/// greent patch: instructions to get `v` (masked to `ty`) into a register for a
-+/// compare: none for an `imm12`, one for a logical immediate, otherwise the
-+/// `movz`/`movn` and `movk`s `load_constant_full` emits.
-+fn materialize_cost(ty: Type, v: u64) -> usize {
-+    if Imm12::maybe_from_u64(v).is_some() {
-+        return 0;
-+    }
-+    if ImmLogic::maybe_from_u64(v, ty).is_some() {
-+        return 1;
-+    }
-+    let halves = if v >> 32 == 0 { 2 } else { 4 };
-+    let ones = if halves == 2 { u64::from(u32::MAX) } else { u64::MAX };
-+    let differing = |base: u64| (0..halves).filter(|i| ((v ^ base) >> (i * 16)) & 0xffff != 0).count();
-+    differing(0).min(differing(ones)).max(1)
-+}
-+
-+#[cfg(feature = "std")]
-+fn cmp_const_enabled() -> bool {
-+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-+    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_CMP_CONST").is_none_or(|v| v != "0"))
-+}
-+
-+#[cfg(not(feature = "std"))]
-+fn cmp_const_enabled() -> bool {
-+    true
-+}
-+
-+#[cfg(feature = "std")]
-+fn cmn_enabled() -> bool {
-+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-+    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_CMN").is_none_or(|v| v != "0"))
-+}
-+
-+#[cfg(not(feature = "std"))]
-+fn cmn_enabled() -> bool {
-+    true
-+}
---- a/cranelift/codegen/src/opts/icmp.isle
-+++ b/cranelift/codegen/src/opts/icmp.isle
-@@ -715,3 +715,31 @@
-       (simplify (ne (fits_in_64 (ty_int ty)) (band ty x (iconst_u ty mask)) (all_zero ty)))
-       (if-let true (u64_eq mask (ty_smin ty)))
-       (slt ty x (all_zero ty)))
-+
-+;; greent patch (on unless `GREENT_CRANELIFT_MASK_CMP=0`): compare high bits by shifting
-+;; them down instead of masking the low ones away, e.g.
-+;; `x & 0xffffffff00000000 == 0x600000000` as `x >> 32 == 6` (a small
-+;; immediate instead of two 64-bit constants). Holds for equality and the
-+;; unsigned orders when the constant has no bits below the mask.
-+(decl pure partial high_mask_shift (Type u64 u64) u64)
-+(extern constructor high_mask_shift high_mask_shift)
-+(decl pure u64_shr_greent (Type u64 u64) u64)
-+(extern constructor u64_shr_greent u64_shr_greent)
-+(rule (simplify (eq ty (band bty x (iconst_u bty mask)) (iconst_u bty k)))
-+      (if-let s (high_mask_shift bty mask k))
-+      (eq ty (ushr bty x (iconst_u bty s)) (iconst_u bty (u64_shr_greent bty k s))))
-+(rule (simplify (ne ty (band bty x (iconst_u bty mask)) (iconst_u bty k)))
-+      (if-let s (high_mask_shift bty mask k))
-+      (ne ty (ushr bty x (iconst_u bty s)) (iconst_u bty (u64_shr_greent bty k s))))
-+(rule (simplify (ult ty (band bty x (iconst_u bty mask)) (iconst_u bty k)))
-+      (if-let s (high_mask_shift bty mask k))
-+      (ult ty (ushr bty x (iconst_u bty s)) (iconst_u bty (u64_shr_greent bty k s))))
-+(rule (simplify (ule ty (band bty x (iconst_u bty mask)) (iconst_u bty k)))
-+      (if-let s (high_mask_shift bty mask k))
-+      (ule ty (ushr bty x (iconst_u bty s)) (iconst_u bty (u64_shr_greent bty k s))))
-+(rule (simplify (ugt ty (band bty x (iconst_u bty mask)) (iconst_u bty k)))
-+      (if-let s (high_mask_shift bty mask k))
-+      (ugt ty (ushr bty x (iconst_u bty s)) (iconst_u bty (u64_shr_greent bty k s))))
-+(rule (simplify (uge ty (band bty x (iconst_u bty mask)) (iconst_u bty k)))
-+      (if-let s (high_mask_shift bty mask k))
-+      (uge ty (ushr bty x (iconst_u bty s)) (iconst_u bty (u64_shr_greent bty k s))))
---- a/cranelift/codegen/src/opts.rs
-+++ b/cranelift/codegen/src/opts.rs
-@@ -345,6 +345,29 @@
-         is_all_zero.then_some(ty)
-     }
- 
-+    fn high_mask_shift(&mut self, ty: Type, mask: u64, k: u64) -> Option<u64> {
-+        if !mask_cmp_enabled() || !ty.is_int() || ty.bits() > 64 {
-+            return None;
-+        }
-+        let bits = ty.bits();
-+        let ones = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
-+        let (mask, k) = (mask & ones, k & ones);
-+        let s = mask.trailing_zeros();
-+        // Only when the shifted constant is small (an immediate on most
-+        // targets); a large one can cost more than the mask did.
-+        (s > 0
-+            && s < bits
-+            && mask == (ones << s) & ones
-+            && k & ((1u64 << s) - 1) == 0
-+            && k >> s < MASK_CMP_MAX_SHIFTED)
-+            .then_some(u64::from(s))
-+    }
-+
-+    fn u64_shr_greent(&mut self, ty: Type, k: u64, s: u64) -> u64 {
-+        let ones = if ty.bits() >= 64 { u64::MAX } else { (1u64 << ty.bits()) - 1 };
-+        (k & ones) >> s
-+    }
-+
-     fn remat(&mut self, value: Value) -> Value {
-         trace!("remat: {}", value);
-         self.ctx.remat_values.insert(value);
-@@ -462,3 +485,17 @@
-         }
-     }
- }
-+
-+/// greent patch: the shifted constant must be below this (`imm12` on aarch64).
-+const MASK_CMP_MAX_SHIFTED: u64 = 4096;
-+
-+#[cfg(feature = "std")]
-+fn mask_cmp_enabled() -> bool {
-+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-+    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_MASK_CMP").is_none_or(|v| v != "0"))
-+}
-+
-+#[cfg(not(feature = "std"))]
-+fn mask_cmp_enabled() -> bool {
-+    true
-+}
+diff --git a/cranelift/codegen/src/isa/aarch64/abi.rs b/cranelift/codegen/src/isa/aarch64/abi.rs
+index ea6033b..58054c3 100644
 --- a/cranelift/codegen/src/isa/aarch64/abi.rs
 +++ b/cranelift/codegen/src/isa/aarch64/abi.rs
 @@ -706,7 +706,39 @@ impl ABIMachineSpec for AArch64MachineDeps {
@@ -823,9 +340,11 @@
 +        simm7: SImm7Scaled::maybe_from_i64(i64::from(off), ty).unwrap(),
 +    }
 +}
+diff --git a/cranelift/codegen/src/isa/aarch64/inst.isle b/cranelift/codegen/src/isa/aarch64/inst.isle
+index 8c79e21..033f187 100644
 --- a/cranelift/codegen/src/isa/aarch64/inst.isle
 +++ b/cranelift/codegen/src/isa/aarch64/inst.isle
-@@ -5406,6 +5406,27 @@
+@@ -5406,6 +5406,97 @@
  (rule 6 (emit_icmp cond rn @ (value_type (ty_32_or_64 ty)) (u64_from_iconst (imm12_from_u64 c)))
    (CondResult.Cond (cmp_imm (operand_size ty) rn c) (cond_code cond)))
  
@@ -850,9 +369,81 @@
 +      (if-let true (sadd_overflow_enabled))
 +  (sadd_overflow_cond ty a b s))
 +
- ;; greent patch (on unless `GREENT_CRANELIFT_CMN=0`): compare with a small negative
- ;; constant as `cmn` with its negation (the same flags) instead of
- ;; materializing it.
++;; greent patch (on unless `GREENT_CRANELIFT_CMN=0`): compare with a small negative
++;; constant as `cmn` with its negation (the same flags) instead of
++;; materializing it.
++(decl pure partial imm12_from_negated (Type u64) Imm12)
++(extern constructor imm12_from_negated imm12_from_negated)
++(decl cmn_imm (OperandSize Reg Imm12) ProducesFlags)
++(rule (cmn_imm size src1 src2)
++      (ProducesFlags.ProducesFlagsSideEffect
++       (MInst.AluRRImm12 (ALUOp.AddS) size (writable_zero_reg)
++        src1 src2)))
++(rule 9 (emit_icmp cond rn @ (value_type (ty_32_or_64 ty)) (u64_from_iconst c))
++      (if-let imm (imm12_from_negated ty c))
++  (CondResult.Cond (cmn_imm (operand_size ty) rn imm) (cond_code cond)))
++
++;; greent patch (on unless `GREENT_CRANELIFT_CMP_CONST=0`): compare with the neighbouring
++;; constant when that one takes fewer instructions to materialize, e.g.
++;; `x >= 0xfffffff7_00000000` (a `mov` and a `movk`) as
++;; `x > 0xfffffff6_ffffffff` (one `movn`). A rule per type: `ty_32_or_64`
++;; would overlap the i128 rule's priority.
++(decl pure partial cheaper_cmp_const (Type u64 bool bool) u64)
++(extern constructor cheaper_cmp_const cheaper_cmp_const)
++(rule 4 (emit_icmp (IntCC.UnsignedGreaterThanOrEqual) a @ (value_type $I32) (u64_from_iconst b))
++      (if-let c (cheaper_cmp_const $I32 b false false))
++  (CondResult.Cond (cmp (operand_size $I32) a (imm $I32 (ImmExtend.Zero) c)) (Cond.Hi)))
++(rule 4 (emit_icmp (IntCC.UnsignedLessThan) a @ (value_type $I32) (u64_from_iconst b))
++      (if-let c (cheaper_cmp_const $I32 b false false))
++  (CondResult.Cond (cmp (operand_size $I32) a (imm $I32 (ImmExtend.Zero) c)) (Cond.Ls)))
++(rule 4 (emit_icmp (IntCC.UnsignedGreaterThan) a @ (value_type $I32) (u64_from_iconst b))
++      (if-let c (cheaper_cmp_const $I32 b false true))
++  (CondResult.Cond (cmp (operand_size $I32) a (imm $I32 (ImmExtend.Zero) c)) (Cond.Hs)))
++(rule 4 (emit_icmp (IntCC.UnsignedLessThanOrEqual) a @ (value_type $I32) (u64_from_iconst b))
++      (if-let c (cheaper_cmp_const $I32 b false true))
++  (CondResult.Cond (cmp (operand_size $I32) a (imm $I32 (ImmExtend.Zero) c)) (Cond.Lo)))
++(rule 4 (emit_icmp (IntCC.SignedGreaterThanOrEqual) a @ (value_type $I32) (u64_from_iconst b))
++      (if-let c (cheaper_cmp_const $I32 b true false))
++  (CondResult.Cond (cmp (operand_size $I32) a (imm $I32 (ImmExtend.Zero) c)) (Cond.Gt)))
++(rule 4 (emit_icmp (IntCC.SignedLessThan) a @ (value_type $I32) (u64_from_iconst b))
++      (if-let c (cheaper_cmp_const $I32 b true false))
++  (CondResult.Cond (cmp (operand_size $I32) a (imm $I32 (ImmExtend.Zero) c)) (Cond.Le)))
++(rule 4 (emit_icmp (IntCC.SignedGreaterThan) a @ (value_type $I32) (u64_from_iconst b))
++      (if-let c (cheaper_cmp_const $I32 b true true))
++  (CondResult.Cond (cmp (operand_size $I32) a (imm $I32 (ImmExtend.Zero) c)) (Cond.Ge)))
++(rule 4 (emit_icmp (IntCC.SignedLessThanOrEqual) a @ (value_type $I32) (u64_from_iconst b))
++      (if-let c (cheaper_cmp_const $I32 b true true))
++  (CondResult.Cond (cmp (operand_size $I32) a (imm $I32 (ImmExtend.Zero) c)) (Cond.Lt)))
++(rule 4 (emit_icmp (IntCC.UnsignedGreaterThanOrEqual) a @ (value_type $I64) (u64_from_iconst b))
++      (if-let c (cheaper_cmp_const $I64 b false false))
++  (CondResult.Cond (cmp (operand_size $I64) a (imm $I64 (ImmExtend.Zero) c)) (Cond.Hi)))
++(rule 4 (emit_icmp (IntCC.UnsignedLessThan) a @ (value_type $I64) (u64_from_iconst b))
++      (if-let c (cheaper_cmp_const $I64 b false false))
++  (CondResult.Cond (cmp (operand_size $I64) a (imm $I64 (ImmExtend.Zero) c)) (Cond.Ls)))
++(rule 4 (emit_icmp (IntCC.UnsignedGreaterThan) a @ (value_type $I64) (u64_from_iconst b))
++      (if-let c (cheaper_cmp_const $I64 b false true))
++  (CondResult.Cond (cmp (operand_size $I64) a (imm $I64 (ImmExtend.Zero) c)) (Cond.Hs)))
++(rule 4 (emit_icmp (IntCC.UnsignedLessThanOrEqual) a @ (value_type $I64) (u64_from_iconst b))
++      (if-let c (cheaper_cmp_const $I64 b false true))
++  (CondResult.Cond (cmp (operand_size $I64) a (imm $I64 (ImmExtend.Zero) c)) (Cond.Lo)))
++(rule 4 (emit_icmp (IntCC.SignedGreaterThanOrEqual) a @ (value_type $I64) (u64_from_iconst b))
++      (if-let c (cheaper_cmp_const $I64 b true false))
++  (CondResult.Cond (cmp (operand_size $I64) a (imm $I64 (ImmExtend.Zero) c)) (Cond.Gt)))
++(rule 4 (emit_icmp (IntCC.SignedLessThan) a @ (value_type $I64) (u64_from_iconst b))
++      (if-let c (cheaper_cmp_const $I64 b true false))
++  (CondResult.Cond (cmp (operand_size $I64) a (imm $I64 (ImmExtend.Zero) c)) (Cond.Le)))
++(rule 4 (emit_icmp (IntCC.SignedGreaterThan) a @ (value_type $I64) (u64_from_iconst b))
++      (if-let c (cheaper_cmp_const $I64 b true true))
++  (CondResult.Cond (cmp (operand_size $I64) a (imm $I64 (ImmExtend.Zero) c)) (Cond.Ge)))
++(rule 4 (emit_icmp (IntCC.SignedLessThanOrEqual) a @ (value_type $I64) (u64_from_iconst b))
++      (if-let c (cheaper_cmp_const $I64 b true true))
++  (CondResult.Cond (cmp (operand_size $I64) a (imm $I64 (ImmExtend.Zero) c)) (Cond.Lt)))
++
+ ;; For direct equality comparisons to zero transform the other operand into a
+ ;; nonzero comparison and then invert the whole conditional to test for zero.
+ (rule 7 (emit_icmp (IntCC.Equal) a (u64_from_iconst 0)) (cond_result_invert (is_nonzero a)))
+diff --git a/cranelift/codegen/src/isa/aarch64/inst/emit.rs b/cranelift/codegen/src/isa/aarch64/inst/emit.rs
+index fe623be..0440a9f 100644
 --- a/cranelift/codegen/src/isa/aarch64/inst/emit.rs
 +++ b/cranelift/codegen/src/isa/aarch64/inst/emit.rs
 @@ -4271,7 +4271,10 @@ fn emit_return_call_common_sequence<T>(
@@ -867,62 +458,8 @@
          // N.B.: sp is already adjusted to the appropriate place by the
          // clobber-restore code (which also frees the fixed frame). Hence, there
          // is no need for the usual `mov sp, fp` here.
---- a/cranelift/codegen/src/isa/aarch64/lower/isle.rs
-+++ b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
-@@ -276,6 +276,10 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
-         Imm12::maybe_from_u64(n)
-     }
- 
-+    fn sadd_overflow_enabled(&mut self) -> bool {
-+        sadd_overflow_enabled()
-+    }
-+
-     /// greent patch: `-c` as an `Imm12`, for `cmn`.
-     fn imm12_from_negated(&mut self, ty: Type, c: u64) -> Option<Imm12> {
-         if !cmn_enabled() {
-@@ -1013,3 +1017,14 @@ fn cmn_enabled() -> bool {
- fn cmn_enabled() -> bool {
-     true
- }
-+
-+#[cfg(feature = "std")]
-+fn sadd_overflow_enabled() -> bool {
-+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-+    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_SADD_OVERFLOW").is_some_and(|v| v == "1"))
-+}
-+
-+#[cfg(not(feature = "std"))]
-+fn sadd_overflow_enabled() -> bool {
-+    false
-+}
---- a/cranelift/codegen/src/isa/aarch64/mod.rs
-+++ b/cranelift/codegen/src/isa/aarch64/mod.rs
-@@ -21,7 +21,7 @@ use cranelift_control::ControlPlane;
- use target_lexicon::{Aarch64Architecture, Architecture, Triple};
- 
- // New backend:
--mod abi;
-+pub(crate) mod abi;
- pub mod inst;
- mod lower;
- pub mod settings;
---- a/crates/wasmtime/src/compile/code_builder.rs
-+++ b/crates/wasmtime/src/compile/code_builder.rs
-@@ -860,6 +860,14 @@ impl std::hash::Hash for HashedEngineCompileEnv<'_> {
-         self.0.features().hash(hasher);
-         config.wmemcheck.hash(hasher);
-         config.external_cache_key().hash(hasher);
-+        // greent patch: Cranelift's `GREENT_CRANELIFT_*` switches change the
-+        // code it generates, so a cached module compiled under others is not
-+        // reused.
-+        let mut switches: Vec<_> = std::env::vars_os()
-+            .filter(|(k, _)| k.as_encoded_bytes().starts_with(b"GREENT_CRANELIFT_"))
-+            .collect();
-+        switches.sort();
-+        switches.hash(hasher);
- 
-         // Catch accidental bugs of reusing across crate versions.
-         config.module_version.hash(hasher);
+diff --git a/cranelift/codegen/src/isa/aarch64/lower.isle b/cranelift/codegen/src/isa/aarch64/lower.isle
+index 6099d0f..96eabd3 100644
 --- a/cranelift/codegen/src/isa/aarch64/lower.isle
 +++ b/cranelift/codegen/src/isa/aarch64/lower.isle
 @@ -2469,6 +2469,15 @@
@@ -941,9 +478,11 @@
  
  (rule (lower (atomic_rmw (valid_atomic_transaction ty) (little_or_native_endian flags) (AtomicRmwOp.Add) addr src))
        (atomic_rmw_loop (AtomicRMWLoopOp.Add) addr src ty flags))
+diff --git a/cranelift/codegen/src/isa/aarch64/lower/isle.rs b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
+index 28ae490..a719687 100644
 --- a/cranelift/codegen/src/isa/aarch64/lower/isle.rs
 +++ b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
-@@ -276,6 +276,10 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
+@@ -276,6 +276,47 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
          Imm12::maybe_from_u64(n)
      }
  
@@ -951,13 +490,89 @@
 +        lse_swp_enabled()
 +    }
 +
-     fn sadd_overflow_enabled(&mut self) -> bool {
-         sadd_overflow_enabled()
++    fn sadd_overflow_enabled(&mut self) -> bool {
++        sadd_overflow_enabled()
++    }
++
++    /// greent patch: `-c` as an `Imm12`, for `cmn`.
++    fn imm12_from_negated(&mut self, ty: Type, c: u64) -> Option<Imm12> {
++        if !cmn_enabled() {
++            return None;
++        }
++        let ones = if ty.bits() >= 64 { u64::MAX } else { (1u64 << ty.bits()) - 1 };
++        let n = c.wrapping_neg() & ones;
++        if n == 0 { None } else { Imm12::maybe_from_u64(n) }
++    }
++
++    /// greent patch: `c - 1` (`inc` false) or `c + 1` (`inc` true), when it
++    /// takes fewer instructions to materialize than `c` and does not wrap
++    /// around in `ty` (signed or unsigned).
++    fn cheaper_cmp_const(&mut self, ty: Type, c: u64, signed: bool, inc: bool) -> Option<u64> {
++        if !cmp_const_enabled() {
++            return None;
++        }
++        let bits = ty.bits();
++        let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
++        let c = c & mask;
++        let (min, max) = if signed {
++            (1u64 << (bits - 1), (1u64 << (bits - 1)) - 1)
++        } else {
++            (0, mask)
++        };
++        let n = match inc {
++            false if c != min => c.wrapping_sub(1) & mask,
++            true if c != max => c.wrapping_add(1) & mask,
++            _ => return None,
++        };
++        (materialize_cost(ty, n) < materialize_cost(ty, c)).then_some(n)
++    }
++
+     fn imm_shift_from_u8(&mut self, n: u8) -> ImmShift {
+         ImmShift::maybe_from_u64(n.into()).unwrap()
      }
-@@ -1018,6 +1022,17 @@ fn cmn_enabled() -> bool {
-     true
+@@ -942,3 +983,63 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
+         self.backend.flags.is_pic()
+     }
  }
- 
++
++/// greent patch: instructions to get `v` (masked to `ty`) into a register for a
++/// compare: none for an `imm12`, one for a logical immediate, otherwise the
++/// `movz`/`movn` and `movk`s `load_constant_full` emits.
++fn materialize_cost(ty: Type, v: u64) -> usize {
++    if Imm12::maybe_from_u64(v).is_some() {
++        return 0;
++    }
++    if ImmLogic::maybe_from_u64(v, ty).is_some() {
++        return 1;
++    }
++    let halves = if v >> 32 == 0 { 2 } else { 4 };
++    let ones = if halves == 2 { u64::from(u32::MAX) } else { u64::MAX };
++    let differing = |base: u64| (0..halves).filter(|i| ((v ^ base) >> (i * 16)) & 0xffff != 0).count();
++    differing(0).min(differing(ones)).max(1)
++}
++
++#[cfg(feature = "std")]
++fn cmp_const_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_CMP_CONST").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn cmp_const_enabled() -> bool {
++    true
++}
++
++#[cfg(feature = "std")]
++fn cmn_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_CMN").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn cmn_enabled() -> bool {
++    true
++}
++
 +#[cfg(feature = "std")]
 +fn lse_swp_enabled() -> bool {
 +    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -969,6 +584,377 @@
 +    true
 +}
 +
- #[cfg(feature = "std")]
- fn sadd_overflow_enabled() -> bool {
-     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++#[cfg(feature = "std")]
++fn sadd_overflow_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_SADD_OVERFLOW").is_some_and(|v| v == "1"))
++}
++
++#[cfg(not(feature = "std"))]
++fn sadd_overflow_enabled() -> bool {
++    false
++}
+diff --git a/cranelift/codegen/src/isa/aarch64/mod.rs b/cranelift/codegen/src/isa/aarch64/mod.rs
+index 0147eb2..3f35a8c 100644
+--- a/cranelift/codegen/src/isa/aarch64/mod.rs
++++ b/cranelift/codegen/src/isa/aarch64/mod.rs
+@@ -21,7 +21,7 @@ use cranelift_control::ControlPlane;
+ use target_lexicon::{Aarch64Architecture, Architecture, Triple};
+ 
+ // New backend:
+-mod abi;
++pub(crate) mod abi;
+ pub mod inst;
+ mod lower;
+ pub mod settings;
+diff --git a/cranelift/codegen/src/machinst/lower.rs b/cranelift/codegen/src/machinst/lower.rs
+index e152cdc..1c94b8d 100644
+--- a/cranelift/codegen/src/machinst/lower.rs
++++ b/cranelift/codegen/src/machinst/lower.rs
+@@ -204,6 +204,11 @@ pub struct Lower<'func, I: VCodeInst> {
+     /// Actual uses of each SSA value so far, incremented while lowering.
+     value_lowered_uses: SecondaryMap<Value, u32>,
+ 
++    /// greent patch (on unless `GREENT_CRANELIFT_EDGE_SINK=0`): block-call arguments of the
++    /// critical-edge block being lowered whose definitions were lowered into
++    /// that edge block instead of the predecessor.
++    edge_sunk: FxHashMap<Value, ValueRegs<Reg>>,
++
+     /// "Opportunistic defs" of values: when lowering an instruction that
+     /// incidentally computes another value (e.g., a branch that directly
+     /// consumes the flags of an `uadd_overflow` also computes the sum), we
+@@ -506,6 +511,7 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
+             side_effect_inst_entry_colors,
+             value_ir_uses,
+             value_lowered_uses: SecondaryMap::default(),
++            edge_sunk: FxHashMap::default(),
+             opportunistic_defs: FxHashMap::default(),
+             inst_sunk: FxHashSet::default(),
+             cur_scan_entry_color: None,
+@@ -1163,6 +1169,75 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
+         }
+     }
+ 
++    /// greent patch (on unless `GREENT_CRANELIFT_EDGE_SINK=0`): lower the definitions of
++    /// this critical-edge block's arguments here, when only this edge needs
++    /// them: constants (cheap to rematerialize), and single-use integer ALU
++    /// ops of the predecessor. Otherwise a `br_table` computes, and when the
++    /// target's parameter is spilled stores, every edge's arguments before
++    /// branching (e.g. an interpreter's dispatch for one opcode's target).
++    fn sink_into_edge<B: LowerBackend<MInst = I>>(
++        &mut self,
++        backend: &B,
++        bindex: BlockIndex,
++    ) -> CodegenResult<()> {
++        let LoweredBlock::CriticalEdge { pred, succ_idx, .. } =
++            self.vcode.block_order().lowered_order()[bindex.index()]
++        else {
++            return Ok(());
++        };
++        let branch_inst = self.f.layout.last_inst(pred).unwrap();
++        let block_call = self.f.dfg.insts[branch_inst]
++            .branch_destination(&self.f.dfg.jump_tables, &self.f.dfg.exception_tables)
++            [succ_idx as usize];
++        let args: SmallVec<[Value; 8]> = block_call
++            .args(&self.f.dfg.value_lists)
++            .filter_map(|arg| match arg {
++                BlockArg::Value(v) => Some(v),
++                _ => None,
++            })
++            .collect();
++        for arg in args {
++            if self.edge_sunk.contains_key(&arg) {
++                continue;
++            }
++            let ValueDef::Result(inst, 0) = self.f.dfg.value_def(arg) else {
++                continue;
++            };
++            if self.f.dfg.inst_results(inst).len() != 1
++                || has_lowering_side_effect(self.f, inst)
++                || self.inst_sunk.contains(&inst)
++            {
++                continue;
++            }
++            use crate::ir::Opcode::*;
++            let sink = match self.f.dfg.insts[inst].opcode() {
++                Iconst | F32const | F64const => true,
++                Iadd | Isub | Band | Bor | Bxor | Bnot | Ineg | Ishl | Ushr | Sshr | Uextend
++                | Sextend | Ireduce => {
++                    self.value_ir_uses[arg] == ValueUseState::Once
++                        && self.f.layout.inst_block(inst) == Some(pred)
++                }
++                _ => false,
++            };
++            if !sink {
++                continue;
++            }
++            // No current instruction: nothing may be recorded as an
++            // opportunistic def of the predecessor's values.
++            self.cur_inst = None;
++            let Some(out) = backend.lower(self, inst) else {
++                return Err(CodegenError::Unsupported(format!(
++                    "should be implemented in ISLE: inst = `{}`",
++                    self.f.dfg.display_inst(inst),
++                )));
++            };
++            self.edge_sunk.insert(arg, out[0]);
++            let loc = self.srcloc(inst);
++            self.finish_ir_inst(loc);
++        }
++        Ok(())
++    }
++
+     fn collect_branch_and_targets(
+         &self,
+         bindex: BlockIndex,
+@@ -1220,7 +1295,10 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
+             match arg {
+                 BlockArg::Value(arg) => {
+                     debug_assert!(self.f.dfg.value_is_real(arg));
+-                    let regs = self.put_value_in_regs(arg);
++                    let regs = match self.edge_sunk.get(&arg) {
++                        Some(&regs) => regs,
++                        None => self.put_value_in_regs(arg),
++                    };
+                     buffer.extend_from_slice(regs.regs());
+                 }
+                 BlockArg::TryCallRet(i) => {
+@@ -1326,7 +1404,11 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
+                 let succ = self.vcode.block_order().succ_indices(bindex).1[0];
+                 self.emit(I::gen_jump(MachLabel::from_block(succ)));
+                 self.finish_ir_inst(Default::default());
++                if edge_sink_enabled() {
++                    self.sink_into_edge(backend, bindex)?;
++                }
+                 self.lower_branch_blockparam_args(bindex);
++                self.edge_sunk.clear();
+             }
+ 
+             // Original block body.
+@@ -1857,3 +1939,14 @@ mod tests {
+         assert_eq!(uses[v6], ValueUseState::Once);
+     }
+ }
++
++#[cfg(feature = "std")]
++fn edge_sink_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_EDGE_SINK").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn edge_sink_enabled() -> bool {
++    true
++}
+diff --git a/cranelift/codegen/src/opts.rs b/cranelift/codegen/src/opts.rs
+index 43c3eab..63a7650 100644
+--- a/cranelift/codegen/src/opts.rs
++++ b/cranelift/codegen/src/opts.rs
+@@ -345,6 +345,29 @@ impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
+         is_all_zero.then_some(ty)
+     }
+ 
++    fn high_mask_shift(&mut self, ty: Type, mask: u64, k: u64) -> Option<u64> {
++        if !mask_cmp_enabled() || !ty.is_int() || ty.bits() > 64 {
++            return None;
++        }
++        let bits = ty.bits();
++        let ones = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
++        let (mask, k) = (mask & ones, k & ones);
++        let s = mask.trailing_zeros();
++        // Only when the shifted constant is small (an immediate on most
++        // targets); a large one can cost more than the mask did.
++        (s > 0
++            && s < bits
++            && mask == (ones << s) & ones
++            && k & ((1u64 << s) - 1) == 0
++            && k >> s < MASK_CMP_MAX_SHIFTED)
++            .then_some(u64::from(s))
++    }
++
++    fn u64_shr_greent(&mut self, ty: Type, k: u64, s: u64) -> u64 {
++        let ones = if ty.bits() >= 64 { u64::MAX } else { (1u64 << ty.bits()) - 1 };
++        (k & ones) >> s
++    }
++
+     fn remat(&mut self, value: Value) -> Value {
+         trace!("remat: {}", value);
+         self.ctx.remat_values.insert(value);
+@@ -462,3 +485,17 @@ impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
+         }
+     }
+ }
++
++/// greent patch: the shifted constant must be below this (`imm12` on aarch64).
++const MASK_CMP_MAX_SHIFTED: u64 = 4096;
++
++#[cfg(feature = "std")]
++fn mask_cmp_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_MASK_CMP").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn mask_cmp_enabled() -> bool {
++    true
++}
+diff --git a/cranelift/codegen/src/opts/icmp.isle b/cranelift/codegen/src/opts/icmp.isle
+index a08e3d9..f0320ca 100644
+--- a/cranelift/codegen/src/opts/icmp.isle
++++ b/cranelift/codegen/src/opts/icmp.isle
+@@ -715,3 +715,31 @@
+       (simplify (ne (fits_in_64 (ty_int ty)) (band ty x (iconst_u ty mask)) (all_zero ty)))
+       (if-let true (u64_eq mask (ty_smin ty)))
+       (slt ty x (all_zero ty)))
++
++;; greent patch (on unless `GREENT_CRANELIFT_MASK_CMP=0`): compare high bits by shifting
++;; them down instead of masking the low ones away, e.g.
++;; `x & 0xffffffff00000000 == 0x600000000` as `x >> 32 == 6` (a small
++;; immediate instead of two 64-bit constants). Holds for equality and the
++;; unsigned orders when the constant has no bits below the mask.
++(decl pure partial high_mask_shift (Type u64 u64) u64)
++(extern constructor high_mask_shift high_mask_shift)
++(decl pure u64_shr_greent (Type u64 u64) u64)
++(extern constructor u64_shr_greent u64_shr_greent)
++(rule (simplify (eq ty (band bty x (iconst_u bty mask)) (iconst_u bty k)))
++      (if-let s (high_mask_shift bty mask k))
++      (eq ty (ushr bty x (iconst_u bty s)) (iconst_u bty (u64_shr_greent bty k s))))
++(rule (simplify (ne ty (band bty x (iconst_u bty mask)) (iconst_u bty k)))
++      (if-let s (high_mask_shift bty mask k))
++      (ne ty (ushr bty x (iconst_u bty s)) (iconst_u bty (u64_shr_greent bty k s))))
++(rule (simplify (ult ty (band bty x (iconst_u bty mask)) (iconst_u bty k)))
++      (if-let s (high_mask_shift bty mask k))
++      (ult ty (ushr bty x (iconst_u bty s)) (iconst_u bty (u64_shr_greent bty k s))))
++(rule (simplify (ule ty (band bty x (iconst_u bty mask)) (iconst_u bty k)))
++      (if-let s (high_mask_shift bty mask k))
++      (ule ty (ushr bty x (iconst_u bty s)) (iconst_u bty (u64_shr_greent bty k s))))
++(rule (simplify (ugt ty (band bty x (iconst_u bty mask)) (iconst_u bty k)))
++      (if-let s (high_mask_shift bty mask k))
++      (ugt ty (ushr bty x (iconst_u bty s)) (iconst_u bty (u64_shr_greent bty k s))))
++(rule (simplify (uge ty (band bty x (iconst_u bty mask)) (iconst_u bty k)))
++      (if-let s (high_mask_shift bty mask k))
++      (uge ty (ushr bty x (iconst_u bty s)) (iconst_u bty (u64_shr_greent bty k s))))
+diff --git a/crates/cranelift/src/translate/code_translator.rs b/crates/cranelift/src/translate/code_translator.rs
+index 2ed7b84..31f1c3c 100644
+--- a/crates/cranelift/src/translate/code_translator.rs
++++ b/crates/cranelift/src/translate/code_translator.rs
+@@ -580,7 +580,7 @@ pub fn translate_operator(
+                         frame.set_branched_to_exit();
+                         frame.br_destination()
+                     };
+-                    data.push(builder.func.dfg.block_call(block, &[]));
++                    data.push(block);
+                 }
+                 let block = {
+                     let i = environ.stacks.control_stack.len() - 1 - (default as usize);
+@@ -588,9 +588,7 @@ pub fn translate_operator(
+                     frame.set_branched_to_exit();
+                     frame.br_destination()
+                 };
+-                let block = builder.func.dfg.block_call(block, &[]);
+-                let jt = builder.create_jump_table(JumpTableData::new(block, &data));
+-                builder.ins().br_table(val, jt);
++                emit_br_table(builder, val, &data, block);
+             } else {
+                 // Here we have jump arguments, but Cranelift's br_table doesn't support them
+                 // We then proceed to split the edges going out of the br_table
+@@ -607,7 +605,7 @@ pub fn translate_operator(
+                             *entry.insert(block)
+                         }
+                     };
+-                    data.push(builder.func.dfg.block_call(branch_block, &[]));
++                    data.push(branch_block);
+                 }
+                 let default_branch_block = match dest_block_map.entry(default as usize) {
+                     hash_map::Entry::Occupied(entry) => *entry.get(),
+@@ -617,9 +615,7 @@ pub fn translate_operator(
+                         *entry.insert(block)
+                     }
+                 };
+-                let default_branch_block = builder.func.dfg.block_call(default_branch_block, &[]);
+-                let jt = builder.create_jump_table(JumpTableData::new(default_branch_block, &data));
+-                builder.ins().br_table(val, jt);
++                emit_br_table(builder, val, &data, default_branch_block);
+                 for (depth, dest_block) in dest_block_sequence {
+                     builder.switch_to_block(dest_block);
+                     builder.seal_block(dest_block);
+@@ -4764,3 +4760,60 @@ fn create_catch_block(
+ 
+     Ok(block)
+ }
++
++/// greent patch (on unless `GREENT_CRANELIFT_SMALL_BR_TABLE=0`): the most compares a
++/// `br_table` becomes instead of a jump table.
++const SMALL_BR_TABLE_MAX_COMPARES: usize = 3;
++
++fn small_br_table_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        std::env::var_os("GREENT_CRANELIFT_SMALL_BR_TABLE").is_none_or(|v| v != "0")
++    })
++}
++
++/// Emits `br_table val, default, targets`, or, when the targets form at most
++/// `SMALL_BR_TABLE_MAX_COMPARES` runs of equal blocks before the default's,
++/// one unsigned compare and conditional branch per run (greent patch): a
++/// jump table's indirect branch predicts worse than a few conditional
++/// branches (a `switch` over a state variable in a loop).
++fn emit_br_table(builder: &mut FunctionBuilder, val: Value, targets: &[ir::Block], default: ir::Block) {
++    if small_br_table_enabled() {
++        // (end, block): indices below `end` and at or above the previous end
++        // go to `block`.
++        let mut runs: SmallVec<[(usize, ir::Block); 4]> = SmallVec::new();
++        for (i, &block) in targets.iter().enumerate() {
++            match runs.last_mut() {
++                Some((end, last)) if *last == block => *end = i + 1,
++                _ => runs.push((i + 1, block)),
++            }
++            // Too many already: popping the default's run below (adjacent
++            // runs differ, so at most one) still leaves too many.
++            if runs.len() > SMALL_BR_TABLE_MAX_COMPARES + 1 {
++                break;
++            }
++        }
++        while runs.last().is_some_and(|&(_, block)| block == default) {
++            runs.pop();
++        }
++        if runs.len() <= SMALL_BR_TABLE_MAX_COMPARES {
++            for (end, block) in runs {
++                let end = i64::try_from(end).unwrap();
++                let below = builder.ins().icmp_imm_u(IntCC::UnsignedLessThan, val, end);
++                let next = builder.create_block();
++                builder.ins().brif(below, block, &[], next, &[]);
++                builder.seal_block(next);
++                builder.switch_to_block(next);
++            }
++            builder.ins().jump(default, &[]);
++            return;
++        }
++    }
++    let data: Vec<_> = targets
++        .iter()
++        .map(|&block| builder.func.dfg.block_call(block, &[]))
++        .collect();
++    let default = builder.func.dfg.block_call(default, &[]);
++    let jt = builder.create_jump_table(JumpTableData::new(default, &data));
++    builder.ins().br_table(val, jt);
++}
+diff --git a/crates/wasmtime/src/compile/code_builder.rs b/crates/wasmtime/src/compile/code_builder.rs
+index 0762e6a..301e9b9 100644
+--- a/crates/wasmtime/src/compile/code_builder.rs
++++ b/crates/wasmtime/src/compile/code_builder.rs
+@@ -860,6 +860,14 @@ impl std::hash::Hash for HashedEngineCompileEnv<'_> {
+         self.0.features().hash(hasher);
+         config.wmemcheck.hash(hasher);
+         config.external_cache_key().hash(hasher);
++        // greent patch: Cranelift's `GREENT_CRANELIFT_*` switches change the
++        // code it generates, so a cached module compiled under others is not
++        // reused.
++        let mut switches: Vec<_> = std::env::vars_os()
++            .filter(|(k, _)| k.as_encoded_bytes().starts_with(b"GREENT_CRANELIFT_"))
++            .collect();
++        switches.sort();
++        switches.hash(hasher);
+ 
+         // Catch accidental bugs of reusing across crate versions.
+         config.module_version.hash(hasher);

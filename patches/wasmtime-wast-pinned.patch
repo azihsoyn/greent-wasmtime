@@ -1,5 +1,5 @@
 diff --git a/tests/wast.rs b/tests/wast.rs
-index a0e07e8..8d1d255 100644
+index 1fa193b..82be42c 100644
 --- a/tests/wast.rs
 +++ b/tests/wast.rs
 @@ -209,6 +209,15 @@ fn run_wast(test: &WastTest, config: WastConfig) -> wasmtime::Result<()> {

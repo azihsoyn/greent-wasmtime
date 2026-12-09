@@ -173,10 +173,10 @@ index d5247c7..7ea60a3 100644
      top_of_stack: *mut u8,
      entry_point: extern "C" fn(*mut u8, *mut u8) -> *mut u8,
 diff --git a/src/unix.rs b/src/unix.rs
-index 4064960..12cfb35 100644
+index adb49ea..1403def 100644
 --- a/src/unix.rs
 +++ b/src/unix.rs
-@@ -283,6 +283,14 @@ impl Fiber {
+@@ -284,6 +284,14 @@ impl Fiber {
      }
  
      pub(crate) unsafe fn drop<A, B, C>(&mut self) {}
@@ -191,7 +191,7 @@ index 4064960..12cfb35 100644
  }
  
  impl Suspend {
-@@ -297,6 +305,26 @@ impl Suspend {
+@@ -298,6 +306,26 @@ impl Suspend {
          }
      }
  

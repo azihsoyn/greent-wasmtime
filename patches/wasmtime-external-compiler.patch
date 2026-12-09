@@ -1,7 +1,36 @@
+diff --git a/cranelift/codegen/src/isa/aarch64/abi.rs b/cranelift/codegen/src/isa/aarch64/abi.rs
+index 7bc6207..ea6033b 100644
+--- a/cranelift/codegen/src/isa/aarch64/abi.rs
++++ b/cranelift/codegen/src/isa/aarch64/abi.rs
+@@ -1261,6 +1261,9 @@ impl ABIMachineSpec for AArch64MachineDeps {
+             // register restores" for this ABI (so as to work with
+             // Wasmtime).
+             (isa::CallConv::PreserveAll, true) => ALL_CLOBBERS,
++            // greent patch: Wasmtime's unwinder restores no registers, and
++            // wasm functions use System V with an external compiler.
++            (isa::CallConv::SystemV, true) => ALL_CLOBBERS,
+             (isa::CallConv::SystemV, _) => DEFAULT_AAPCS_CLOBBERS,
+             // On Mach-O, the compact unwind info properly describes how are callee-save
+             // registers restored during unwinding.
+diff --git a/cranelift/codegen/src/isa/x64/abi.rs b/cranelift/codegen/src/isa/x64/abi.rs
+index 50755dc..d01fab4 100644
+--- a/cranelift/codegen/src/isa/x64/abi.rs
++++ b/cranelift/codegen/src/isa/x64/abi.rs
+@@ -960,6 +960,9 @@ impl ABIMachineSpec for X64ABIMachineSpec {
+             // Wasmtime).
+             (isa::CallConv::PreserveAll, true) => ALL_CLOBBERS,
+             (isa::CallConv::Winch, _) => ALL_CLOBBERS,
++            // greent patch: Wasmtime's unwinder restores no registers, and
++            // wasm functions use System V with an external compiler.
++            (isa::CallConv::SystemV, true) => ALL_CLOBBERS,
+             (isa::CallConv::SystemV, _) => SYSV_CLOBBERS,
+             (isa::CallConv::WindowsFastcall, false) => WINDOWS_CLOBBERS,
+             (isa::CallConv::PreserveAll, _) => NO_CLOBBERS,
 diff --git a/cranelift/codegen/src/machinst/buffer.rs b/cranelift/codegen/src/machinst/buffer.rs
+index 364471f..7af51c9 100644
 --- a/cranelift/codegen/src/machinst/buffer.rs
 +++ b/cranelift/codegen/src/machinst/buffer.rs
-@@ -465,6 +465,34 @@
+@@ -465,6 +465,34 @@ impl DerefMut for MachBufferFinalized {
  }
  
  impl MachBufferFinalized {
@@ -36,150 +65,11 @@ diff --git a/cranelift/codegen/src/machinst/buffer.rs b/cranelift/codegen/src/ma
      /// Get a finalized machine buffer by applying the function's base source location.
      pub fn apply_base_srcloc(&mut self, base_srcloc: SourceLoc) {
          for loc in &mut self.inner.srclocs {
-diff --git a/cranelift/codegen/src/isa/aarch64/abi.rs b/cranelift/codegen/src/isa/aarch64/abi.rs
---- a/cranelift/codegen/src/isa/aarch64/abi.rs
-+++ b/cranelift/codegen/src/isa/aarch64/abi.rs
-@@ -1261,6 +1261,9 @@
-             // register restores" for this ABI (so as to work with
-             // Wasmtime).
-             (isa::CallConv::PreserveAll, true) => ALL_CLOBBERS,
-+            // greent patch: Wasmtime's unwinder restores no registers, and
-+            // wasm functions use System V with an external compiler.
-+            (isa::CallConv::SystemV, true) => ALL_CLOBBERS,
-             (isa::CallConv::SystemV, _) => DEFAULT_AAPCS_CLOBBERS,
-             // On Mach-O, the compact unwind info properly describes how are callee-save
-             // registers restored during unwinding.
-diff --git a/cranelift/codegen/src/isa/x64/abi.rs b/cranelift/codegen/src/isa/x64/abi.rs
---- a/cranelift/codegen/src/isa/x64/abi.rs
-+++ b/cranelift/codegen/src/isa/x64/abi.rs
-@@ -960,6 +960,9 @@
-             // Wasmtime).
-             (isa::CallConv::PreserveAll, true) => ALL_CLOBBERS,
-             (isa::CallConv::Winch, _) => ALL_CLOBBERS,
-+            // greent patch: Wasmtime's unwinder restores no registers, and
-+            // wasm functions use System V with an external compiler.
-+            (isa::CallConv::SystemV, true) => ALL_CLOBBERS,
-             (isa::CallConv::SystemV, _) => SYSV_CLOBBERS,
-             (isa::CallConv::WindowsFastcall, false) => WINDOWS_CLOBBERS,
-             (isa::CallConv::PreserveAll, _) => NO_CLOBBERS,
-diff --git a/crates/environ/src/compile/mod.rs b/crates/environ/src/compile/mod.rs
---- a/crates/environ/src/compile/mod.rs
-+++ b/crates/environ/src/compile/mod.rs
-@@ -31,6 +31,42 @@
- pub use self::stack_maps::*;
- pub use self::trap_encoding::*;
- 
-+/// greent patch: compiles the bodies of defined wasm functions outside
-+/// Cranelift (to compare code generators). Functions it declines are compiled
-+/// by Cranelift; both use the platform's C calling convention
-+/// (`Tunables::external_wasm_abi`), with the callee's and the caller's
-+/// `VMContext` as the first two arguments.
-+pub trait ExternalFunctionCompiler: Send + Sync + fmt::Debug {
-+    /// Compiles function `index` of `translation`, or returns `None` to leave
-+    /// it to Cranelift.
-+    fn compile(
-+        &self,
-+        translation: &ModuleTranslation<'_>,
-+        types: &ModuleTypesBuilder,
-+        tunables: &Tunables,
-+        index: DefinedFuncIndex,
-+        body: wasmparser::FunctionBody<'_>,
-+    ) -> Option<ExternalCode>;
-+
-+    /// What the generated code depends on besides Wasmtime's configuration
-+    /// (the compiler's version, the target CPU), for the cache key.
-+    fn cache_key(&self) -> String;
-+}
-+
-+/// greent patch: machine code from an [`ExternalFunctionCompiler`].
-+#[derive(Debug, Default)]
-+pub struct ExternalCode {
-+    /// The function's code, then any read-only data it uses.
-+    pub code: Vec<u8>,
-+    /// How the code must be aligned, in bytes.
-+    pub alignment: u32,
-+    /// The offsets of direct calls (aarch64 `bl`, x86_64 `call rel32`) and
-+    /// what they call.
-+    pub calls: Vec<(u32, FuncKey)>,
-+    /// The instructions that may trap, and the trap each raises.
-+    pub traps: Vec<(u32, crate::Trap)>,
-+}
-+
- /// An error while compiling WebAssembly to machine code.
- #[derive(Debug)]
- pub enum CompileError {
-@@ -155,6 +191,12 @@
- 
-     /// Enables or disables wmemcheck during runtime according to the wmemcheck CLI flag.
-     fn wmemcheck(&mut self, _enable: bool) {}
-+
-+    /// greent patch: compiles defined wasm functions with `compiler` where it
-+    /// can.
-+    fn external_function_compiler(&mut self, _compiler: Arc<dyn ExternalFunctionCompiler>) -> Result<()> {
-+        crate::error::bail!("this compiler cannot use an external function compiler")
-+    }
- }
- 
- /// Description of compiler settings returned by [`CompilerBuilder::settings`].
-diff --git a/crates/environ/src/tunables.rs b/crates/environ/src/tunables.rs
---- a/crates/environ/src/tunables.rs
-+++ b/crates/environ/src/tunables.rs
-@@ -95,6 +95,11 @@
-         /// no epoch checks.
-         pub async_preemption: bool,
- 
-+        /// greent patch: wasm functions use the platform's C calling
-+        /// convention (System V / AAPCS) so that code from an
-+        /// `ExternalFunctionCompiler` and Cranelift's can call each other.
-+        pub external_wasm_abi: bool,
-+
-         /// Whether or not to retain DWARF sections in compiled modules.
-         pub parse_wasm_debuginfo: bool,
- 
-@@ -318,6 +323,7 @@
-             debug_symbols: true,
-             pinned_store_context: false,
-             async_preemption: false,
-+            external_wasm_abi: false,
-         }
-     }
- 
-diff --git a/crates/cranelift/src/lib.rs b/crates/cranelift/src/lib.rs
---- a/crates/cranelift/src/lib.rs
-+++ b/crates/cranelift/src/lib.rs
-@@ -237,11 +237,28 @@
-             "The Winch calling convention is only implemented for x86_64 and aarch64"
-         );
-         CallConv::Winch
-+    } else if tunables.external_wasm_abi {
-+        // greent patch: the platform's C convention, which other compilers
-+        // can generate too.
-+        CallConv::SystemV
-     } else {
-         CallConv::Tail
-     }
- }
- 
-+/// greent patch: the Cranelift trap code that `clif_trap_to_env_trap` maps
-+/// back to `trap`.
-+fn env_trap_to_clif(trap: Trap) -> ir::TrapCode {
-+    match trap {
-+        Trap::StackOverflow => ir::TrapCode::STACK_OVERFLOW,
-+        Trap::MemoryOutOfBounds => ir::TrapCode::HEAP_OUT_OF_BOUNDS,
-+        Trap::IntegerOverflow => ir::TrapCode::INTEGER_OVERFLOW,
-+        Trap::IntegerDivisionByZero => ir::TrapCode::INTEGER_DIVISION_BY_ZERO,
-+        Trap::BadConversionToInteger => ir::TrapCode::BAD_CONVERSION_TO_INTEGER,
-+        other => ir::TrapCode::unwrap_user(other as u8 + TRAP_OFFSET),
-+    }
-+}
-+
- /// Get the internal Wasm calling convention signature for the given type.
- fn wasm_call_signature(
-     isa: &dyn TargetIsa,
 diff --git a/crates/cranelift/src/builder.rs b/crates/cranelift/src/builder.rs
+index 06f5bf3..f0d3ac4 100644
 --- a/crates/cranelift/src/builder.rs
 +++ b/crates/cranelift/src/builder.rs
-@@ -23,6 +23,7 @@
+@@ -23,6 +23,7 @@ struct Builder {
      cache_store: Option<Arc<dyn CacheStore>>,
      clif_dir: Option<path::PathBuf>,
      wmemcheck: bool,
@@ -187,7 +77,7 @@ diff --git a/crates/cranelift/src/builder.rs b/crates/cranelift/src/builder.rs
  }
  
  #[derive(Clone, Default)]
-@@ -47,6 +48,7 @@
+@@ -47,6 +48,7 @@ pub fn builder(triple: Option<Triple>) -> Result<Box<dyn CompilerBuilder>> {
          clif_dir: None,
          wmemcheck: false,
          emit_debug_checks: false,
@@ -195,7 +85,7 @@ diff --git a/crates/cranelift/src/builder.rs b/crates/cranelift/src/builder.rs
      };
  
      builder.set("enable_verifier", "false").unwrap();
-@@ -154,6 +156,7 @@
+@@ -154,6 +156,7 @@ impl CompilerBuilder for Builder {
              self.linkopts.clone(),
              self.clif_dir.clone(),
              self.wmemcheck,
@@ -203,7 +93,7 @@ diff --git a/crates/cranelift/src/builder.rs b/crates/cranelift/src/builder.rs
          )))
      }
  
-@@ -172,6 +175,14 @@
+@@ -172,6 +175,14 @@ impl CompilerBuilder for Builder {
      fn wmemcheck(&mut self, enable: bool) {
          self.wmemcheck = enable;
      }
@@ -219,9 +109,10 @@ diff --git a/crates/cranelift/src/builder.rs b/crates/cranelift/src/builder.rs
  
  impl fmt::Debug for Builder {
 diff --git a/crates/cranelift/src/compiler.rs b/crates/cranelift/src/compiler.rs
+index f545762..cec76ff 100644
 --- a/crates/cranelift/src/compiler.rs
 +++ b/crates/cranelift/src/compiler.rs
-@@ -90,6 +90,8 @@
+@@ -90,6 +90,8 @@ pub struct Compiler {
      cache_store: Option<Arc<dyn CacheStore>>,
      clif_dir: Option<path::PathBuf>,
      pub(crate) wmemcheck: bool,
@@ -230,7 +121,7 @@ diff --git a/crates/cranelift/src/compiler.rs b/crates/cranelift/src/compiler.rs
  }
  
  impl Drop for Compiler {
-@@ -136,6 +138,7 @@
+@@ -136,6 +138,7 @@ impl Compiler {
          linkopts: LinkOptions,
          clif_dir: Option<path::PathBuf>,
          wmemcheck: bool,
@@ -238,7 +129,7 @@ diff --git a/crates/cranelift/src/compiler.rs b/crates/cranelift/src/compiler.rs
      ) -> Compiler {
          let _ = wmemcheck;
          Compiler {
-@@ -147,6 +150,7 @@
+@@ -147,6 +150,7 @@ impl Compiler {
              cache_store,
              clif_dir,
              wmemcheck,
@@ -246,7 +137,7 @@ diff --git a/crates/cranelift/src/compiler.rs b/crates/cranelift/src/compiler.rs
          }
      }
  
-@@ -550,6 +554,40 @@
+@@ -828,6 +832,40 @@ impl wasmtime_environ::Compiler for Compiler {
              .unwrap_module_type_index();
          let wasm_func_ty = types[sig].unwrap_func();
  
@@ -287,7 +178,7 @@ diff --git a/crates/cranelift/src/compiler.rs b/crates/cranelift/src/compiler.rs
          let mut compiler = self.function_compiler();
  
          let context = &mut compiler.cx.codegen_context;
-@@ -1064,7 +1102,10 @@
+@@ -1345,7 +1383,10 @@ impl wasmtime_environ::Compiler for Compiler {
  
  impl InliningCompiler for Compiler {
      fn calls(&self, func_body: &CompiledFunctionBody, calls: &mut IndexSet<FuncKey>) -> Result<()> {
@@ -299,7 +190,7 @@ diff --git a/crates/cranelift/src/compiler.rs b/crates/cranelift/src/compiler.rs
          debug_assert!(func_body.code.is::<Option<Box<CompilerContext>>>());
          let cx = func_body
              .code
-@@ -1088,7 +1129,9 @@
+@@ -1369,7 +1410,9 @@ impl InliningCompiler for Compiler {
      }
  
      fn size(&self, func_body: &CompiledFunctionBody) -> u32 {
@@ -310,7 +201,7 @@ diff --git a/crates/cranelift/src/compiler.rs b/crates/cranelift/src/compiler.rs
          debug_assert!(func_body.code.is::<Option<Box<CompilerContext>>>());
          let cx = func_body
              .code
-@@ -1106,7 +1149,9 @@
+@@ -1387,7 +1430,9 @@ impl InliningCompiler for Compiler {
          func_body: &mut CompiledFunctionBody,
          get_callee: &'a mut dyn FnMut(FuncKey, CallSite) -> Option<&'a CompiledFunctionBody>,
      ) -> Result<()> {
@@ -321,7 +212,7 @@ diff --git a/crates/cranelift/src/compiler.rs b/crates/cranelift/src/compiler.rs
          debug_assert!(func_body.code.is::<Option<Box<CompilerContext>>>());
          let code = func_body
              .code
-@@ -1150,8 +1195,10 @@
+@@ -1431,8 +1476,10 @@ impl InliningCompiler for Compiler {
                      .is_some_and(|block| caller.layout.is_cold(block));
                  match (self.0)(callee, CallSite { is_cold }) {
                      None => InlineCommand::KeepCall,
@@ -333,7 +224,7 @@ diff --git a/crates/cranelift/src/compiler.rs b/crates/cranelift/src/compiler.rs
                          debug_assert!(func_body.code.is::<Option<Box<CompilerContext>>>());
                          let cx = func_body
                              .code
-@@ -1177,7 +1224,9 @@
+@@ -1458,7 +1505,9 @@ impl InliningCompiler for Compiler {
          symbol: &str,
      ) -> Result<()> {
          log::trace!("finish compiling {symbol:?}");
@@ -344,7 +235,7 @@ diff --git a/crates/cranelift/src/compiler.rs b/crates/cranelift/src/compiler.rs
          debug_assert!(func_body.code.is::<Option<Box<CompilerContext>>>());
          let cx = func_body
              .code
-@@ -1402,6 +1451,47 @@
+@@ -1683,6 +1732,47 @@ impl Compiler {
          results
      }
  
@@ -392,10 +283,140 @@ diff --git a/crates/cranelift/src/compiler.rs b/crates/cranelift/src/compiler.rs
      fn function_compiler(&self) -> FunctionCompiler<'_> {
          let saved_context = self.contexts.lock().unwrap().pop();
          FunctionCompiler {
+diff --git a/crates/cranelift/src/lib.rs b/crates/cranelift/src/lib.rs
+index 837c9cb..20ff7e2 100644
+--- a/crates/cranelift/src/lib.rs
++++ b/crates/cranelift/src/lib.rs
+@@ -237,11 +237,28 @@ fn wasm_call_conv(isa: &dyn TargetIsa, tunables: &Tunables) -> CallConv {
+             "The Winch calling convention is only implemented for x86_64 and aarch64"
+         );
+         CallConv::Winch
++    } else if tunables.external_wasm_abi {
++        // greent patch: the platform's C convention, which other compilers
++        // can generate too.
++        CallConv::SystemV
+     } else {
+         CallConv::Tail
+     }
+ }
+ 
++/// greent patch: the Cranelift trap code that `clif_trap_to_env_trap` maps
++/// back to `trap`.
++fn env_trap_to_clif(trap: Trap) -> ir::TrapCode {
++    match trap {
++        Trap::StackOverflow => ir::TrapCode::STACK_OVERFLOW,
++        Trap::MemoryOutOfBounds => ir::TrapCode::HEAP_OUT_OF_BOUNDS,
++        Trap::IntegerOverflow => ir::TrapCode::INTEGER_OVERFLOW,
++        Trap::IntegerDivisionByZero => ir::TrapCode::INTEGER_DIVISION_BY_ZERO,
++        Trap::BadConversionToInteger => ir::TrapCode::BAD_CONVERSION_TO_INTEGER,
++        other => ir::TrapCode::unwrap_user(other as u8 + TRAP_OFFSET),
++    }
++}
++
+ /// Get the internal Wasm calling convention signature for the given type.
+ fn wasm_call_signature(
+     isa: &dyn TargetIsa,
+diff --git a/crates/environ/src/compile/mod.rs b/crates/environ/src/compile/mod.rs
+index 0c57a0a..c51b492 100644
+--- a/crates/environ/src/compile/mod.rs
++++ b/crates/environ/src/compile/mod.rs
+@@ -31,6 +31,42 @@ pub use self::module_types::*;
+ pub use self::stack_maps::*;
+ pub use self::trap_encoding::*;
+ 
++/// greent patch: compiles the bodies of defined wasm functions outside
++/// Cranelift (to compare code generators). Functions it declines are compiled
++/// by Cranelift; both use the platform's C calling convention
++/// (`Tunables::external_wasm_abi`), with the callee's and the caller's
++/// `VMContext` as the first two arguments.
++pub trait ExternalFunctionCompiler: Send + Sync + fmt::Debug {
++    /// Compiles function `index` of `translation`, or returns `None` to leave
++    /// it to Cranelift.
++    fn compile(
++        &self,
++        translation: &ModuleTranslation<'_>,
++        types: &ModuleTypesBuilder,
++        tunables: &Tunables,
++        index: DefinedFuncIndex,
++        body: wasmparser::FunctionBody<'_>,
++    ) -> Option<ExternalCode>;
++
++    /// What the generated code depends on besides Wasmtime's configuration
++    /// (the compiler's version, the target CPU), for the cache key.
++    fn cache_key(&self) -> String;
++}
++
++/// greent patch: machine code from an [`ExternalFunctionCompiler`].
++#[derive(Debug, Default)]
++pub struct ExternalCode {
++    /// The function's code, then any read-only data it uses.
++    pub code: Vec<u8>,
++    /// How the code must be aligned, in bytes.
++    pub alignment: u32,
++    /// The offsets of direct calls (aarch64 `bl`, x86_64 `call rel32`) and
++    /// what they call.
++    pub calls: Vec<(u32, FuncKey)>,
++    /// The instructions that may trap, and the trap each raises.
++    pub traps: Vec<(u32, crate::Trap)>,
++}
++
+ /// An error while compiling WebAssembly to machine code.
+ #[derive(Debug)]
+ pub enum CompileError {
+@@ -155,6 +191,12 @@ pub trait CompilerBuilder: Send + Sync + fmt::Debug {
+ 
+     /// Enables or disables wmemcheck during runtime according to the wmemcheck CLI flag.
+     fn wmemcheck(&mut self, _enable: bool) {}
++
++    /// greent patch: compiles defined wasm functions with `compiler` where it
++    /// can.
++    fn external_function_compiler(&mut self, _compiler: Arc<dyn ExternalFunctionCompiler>) -> Result<()> {
++        crate::error::bail!("this compiler cannot use an external function compiler")
++    }
+ }
+ 
+ /// Description of compiler settings returned by [`CompilerBuilder::settings`].
+diff --git a/crates/environ/src/tunables.rs b/crates/environ/src/tunables.rs
+index b68adf9..681d7d1 100644
+--- a/crates/environ/src/tunables.rs
++++ b/crates/environ/src/tunables.rs
+@@ -95,6 +95,11 @@ define_tunables! {
+         /// no epoch checks.
+         pub async_preemption: bool,
+ 
++        /// greent patch: wasm functions use the platform's C calling
++        /// convention (System V / AAPCS) so that code from an
++        /// `ExternalFunctionCompiler` and Cranelift's can call each other.
++        pub external_wasm_abi: bool,
++
+         /// Whether or not to retain DWARF sections in compiled modules.
+         pub parse_wasm_debuginfo: bool,
+ 
+@@ -318,6 +323,7 @@ impl Tunables {
+             debug_symbols: true,
+             pinned_store_context: false,
+             async_preemption: false,
++            external_wasm_abi: false,
+         }
+     }
+ 
+diff --git a/crates/wasmtime/src/compile/code_builder.rs b/crates/wasmtime/src/compile/code_builder.rs
+index 6915e9f..0762e6a 100644
+--- a/crates/wasmtime/src/compile/code_builder.rs
++++ b/crates/wasmtime/src/compile/code_builder.rs
+@@ -859,6 +859,7 @@ impl std::hash::Hash for HashedEngineCompileEnv<'_> {
+         self.0.tunables().hash(hasher);
+         self.0.features().hash(hasher);
+         config.wmemcheck.hash(hasher);
++        config.external_cache_key().hash(hasher);
+ 
+         // Catch accidental bugs of reusing across crate versions.
+         config.module_version.hash(hasher);
 diff --git a/crates/wasmtime/src/config.rs b/crates/wasmtime/src/config.rs
+index ddab284..5d82120 100644
 --- a/crates/wasmtime/src/config.rs
 +++ b/crates/wasmtime/src/config.rs
-@@ -200,6 +200,8 @@
+@@ -200,6 +200,8 @@ struct CompilerConfig {
      cache_store: Option<Arc<dyn CacheStore>>,
      clif_dir: Option<std::path::PathBuf>,
      wmemcheck: bool,
@@ -404,7 +425,7 @@ diff --git a/crates/wasmtime/src/config.rs b/crates/wasmtime/src/config.rs
  }
  
  #[cfg(any(feature = "cranelift", feature = "winch"))]
-@@ -220,6 +222,7 @@
+@@ -220,6 +222,7 @@ impl CompilerConfig {
              cache_store: None,
              clif_dir: None,
              wmemcheck: false,
@@ -412,7 +433,7 @@ diff --git a/crates/wasmtime/src/config.rs b/crates/wasmtime/src/config.rs
          }
      }
  
-@@ -316,6 +319,13 @@
+@@ -316,6 +319,13 @@ impl Config {
          self.compiler_config.is_some()
      }
  
@@ -426,7 +447,7 @@ diff --git a/crates/wasmtime/src/config.rs b/crates/wasmtime/src/config.rs
      #[track_caller]
      #[cfg(any(feature = "cranelift", feature = "winch"))]
      fn compiler_config_mut(&mut self) -> &mut CompilerConfig {
-@@ -825,6 +835,26 @@
+@@ -825,6 +835,26 @@ impl Config {
          self
      }
  
@@ -453,7 +474,7 @@ diff --git a/crates/wasmtime/src/config.rs b/crates/wasmtime/src/config.rs
      /// XXX: MMU interruption is not yet fully landed; this config flag, not yet
      /// plumbed through to the CLI, serves as a feature flag that keeps its
      /// landed portions from kicking in.
-@@ -2927,6 +2957,20 @@
+@@ -2955,6 +2985,20 @@ impl Config {
  
          self.tunables.configure(&mut tunables);
  
@@ -474,7 +495,7 @@ diff --git a/crates/wasmtime/src/config.rs b/crates/wasmtime/src/config.rs
          // greent patch: an instance shared by several stores must not be
          // written while running, and lazy table init writes its tables.
          if tunables.pinned_store_context {
-@@ -3381,6 +3425,9 @@
+@@ -3412,6 +3456,9 @@ impl Config {
          }
  
          compiler.wmemcheck(self.compiler_config_mut().wmemcheck);
@@ -484,21 +505,11 @@ diff --git a/crates/wasmtime/src/config.rs b/crates/wasmtime/src/config.rs
  
          let compiler = compiler.build()?;
  
-diff --git a/crates/wasmtime/src/compile/code_builder.rs b/crates/wasmtime/src/compile/code_builder.rs
---- a/crates/wasmtime/src/compile/code_builder.rs
-+++ b/crates/wasmtime/src/compile/code_builder.rs
-@@ -859,6 +859,7 @@
-         self.0.tunables().hash(hasher);
-         self.0.features().hash(hasher);
-         config.wmemcheck.hash(hasher);
-+        config.external_cache_key().hash(hasher);
- 
-         // Catch accidental bugs of reusing across crate versions.
-         config.module_version.hash(hasher);
 diff --git a/crates/wasmtime/src/engine/serialization.rs b/crates/wasmtime/src/engine/serialization.rs
+index bf2d73c..61ee591 100644
 --- a/crates/wasmtime/src/engine/serialization.rs
 +++ b/crates/wasmtime/src/engine/serialization.rs
-@@ -353,6 +353,7 @@
+@@ -353,6 +353,7 @@ impl Metadata<'_> {
              branch_hinting: _,
              pinned_store_context,
              async_preemption,
@@ -506,7 +517,7 @@ diff --git a/crates/wasmtime/src/engine/serialization.rs b/crates/wasmtime/src/e
          } = self.tunables;
  
          Self::check_collector(collector, other.collector)?;
-@@ -393,6 +394,7 @@
+@@ -393,6 +394,7 @@ impl Metadata<'_> {
              "pinned store context",
          )?;
          Self::check_bool(async_preemption, other.async_preemption, "async preemption")?;

@@ -19,6 +19,26 @@ index da78f48..d34e100 100644
      /// Construct a [`SharedMemory`] by providing both the `minimum` and
      /// `maximum` number of 64K-sized pages. This call allocates the necessary
      /// pages on the system.
+diff --git a/crates/wasmtime/src/runtime/vm.rs b/crates/wasmtime/src/runtime/vm.rs
+index b2c3440..5479de9 100644
+--- a/crates/wasmtime/src/runtime/vm.rs
++++ b/crates/wasmtime/src/runtime/vm.rs
+@@ -71,6 +71,15 @@ mod send_sync_ptr;
+ mod stack_switching;
+ mod store_box;
+ mod sys;
++
++/// greent patch: the next memory reservation on this thread asks the kernel
++/// for `addr` (see `SharedMemory::new_with_address_hint`). Unix only.
++pub fn set_reserve_hint(addr: usize) {
++    #[cfg(all(unix, not(miri)))]
++    sys::mmap::set_reserve_hint(addr);
++    #[cfg(not(all(unix, not(miri))))]
++    let _ = addr;
++}
+ mod table;
+ #[cfg(feature = "gc")]
+ mod throw;
 diff --git a/crates/wasmtime/src/runtime/vm/sys/unix/mmap.rs b/crates/wasmtime/src/runtime/vm/sys/unix/mmap.rs
 index 5220af7..972b025 100644
 --- a/crates/wasmtime/src/runtime/vm/sys/unix/mmap.rs
@@ -64,23 +84,3 @@ index 5220af7..972b025 100644
                  size.byte_count(),
                  rustix::mm::ProtFlags::empty(),
                  // Astute readers might be wondering why a function called "reserve" passes in a
-diff --git a/crates/wasmtime/src/runtime/vm.rs b/crates/wasmtime/src/runtime/vm.rs
-index 161e342..3234b48 100644
---- a/crates/wasmtime/src/runtime/vm.rs
-+++ b/crates/wasmtime/src/runtime/vm.rs
-@@ -71,6 +71,15 @@ mod send_sync_ptr;
- mod stack_switching;
- mod store_box;
- mod sys;
-+
-+/// greent patch: the next memory reservation on this thread asks the kernel
-+/// for `addr` (see `SharedMemory::new_with_address_hint`). Unix only.
-+pub fn set_reserve_hint(addr: usize) {
-+    #[cfg(all(unix, not(miri)))]
-+    sys::mmap::set_reserve_hint(addr);
-+    #[cfg(not(all(unix, not(miri))))]
-+    let _ = addr;
-+}
- mod table;
- #[cfg(feature = "gc")]
- mod throw;
