@@ -39,16 +39,30 @@ jobs:
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target wasm32-wasip1-threads --target wasm32-wasip1 --target wasm32-wasip2
           rustup default "$RUST_TOOLCHAIN"
 
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Vendored wasmtime commit
+        id: vendor
+        run: echo "rev=$(git rev-parse HEAD:vendor/wasmtime-src)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the build cache
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.cargo/registry
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
             target
             guests/*/target
-          key: ${{ matrix.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'guests/*/Cargo.lock', 'patches/**') }}
+          key: ${{ matrix.os }}-${{ env.RUST_TOOLCHAIN }}-${{ steps.vendor.outputs.rev }}-${{ hashFiles('Cargo.lock', 'guests/*/Cargo.lock') }}
 
       - name: Vendor patched wasmtime
         run: git submodule update --init --depth 1 vendor/wasmtime-src
+
+      # Cargo rebuilds a path dependency whose files are newer than its cached
+      # build, and a checkout makes every file new: without this, every run
+      # compiled all of Wasmtime again. The cache key names the submodule's
+      # commit, so a cached build always matches these files.
+      - name: Pin vendored file times
+        run: find vendor/wasmtime-src -exec touch -h -t 200001010000 {} +
 
       - name: Submodule matches patches/
         run: scripts/check-vendor.sh
@@ -89,6 +103,19 @@ jobs:
           for g in wasi-fs net-echo; do
             (cd "guests/$g" && cargo build --release --locked --target wasm32-wasip1)
           done
+
+      # Only main saves caches: a PR's cache is visible to that PR alone, and
+      # the repository keeps 10 GB of caches in all.
+      - name: Save the build cache
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+            guests/*/target
+          key: ${{ matrix.os }}-${{ env.RUST_TOOLCHAIN }}-${{ steps.vendor.outputs.rev }}-${{ hashFiles('Cargo.lock', 'guests/*/Cargo.lock') }}
 
       - name: Download wasi-sdk
         env:
@@ -139,17 +166,70 @@ jobs:
       - name: Correctness battery with a 100 µs preemption tick
         run: GREENT_TICK_US=100 scripts/check.sh 1
 
-      # Host-side races, with and without a shared instance. TSan needs Linux
-      # x86_64 here (docs/09). Not yet blocking: TSan builds still crash in
-      # every mode, which this step is collecting evidence on.
+  # Host-side races, with and without a shared instance. TSan needs Linux
+  # x86_64 here (docs/09). Its own job, so the other jobs do not wait for it.
+  # Not yet blocking: TSan builds still crash in every mode, which this job
+  # is collecting evidence on.
+  tsan:
+    name: ThreadSanitizer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target wasm32-wasip1-threads
+          rustup default "$RUST_TOOLCHAIN"
+          rustup toolchain install nightly --profile minimal --component rust-src
+
+      - name: Vendored wasmtime commit
+        id: vendor
+        run: echo "rev=$(git rev-parse HEAD:vendor/wasmtime-src)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the build cache
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target-tsan
+            guests/stress/target
+          key: tsan-${{ steps.vendor.outputs.rev }}-${{ hashFiles('Cargo.lock', 'guests/stress/Cargo.lock') }}
+
+      - name: Vendor patched wasmtime
+        run: git submodule update --init --depth 1 vendor/wasmtime-src
+
+      # Cargo rebuilds a path dependency whose files are newer than its cached
+      # build, and a checkout makes every file new: without this, every run
+      # compiled all of Wasmtime again. The cache key names the submodule's
+      # commit, so a cached build always matches these files.
+      - name: Pin vendored file times
+        run: find vendor/wasmtime-src -exec touch -h -t 200001010000 {} +
+
+      - name: Build the stress guest
+        run: cd guests/stress && cargo build --release --locked --target wasm32-wasip1-threads
+
       - name: ThreadSanitizer
-        if: matrix.os == 'ubuntu-24.04'
         continue-on-error: true
         run: |
-          rustup toolchain install nightly --profile minimal --component rust-src
           RUSTFLAGS="-Zsanitizer=thread --cfg greent_tsan" cargo +nightly build -Zbuild-std \
             --target x86_64-unknown-linux-gnu --release --target-dir target-tsan
           scripts/tsan.sh
+
+      # Only main saves caches: a PR's cache is visible to that PR alone, and
+      # the repository keeps 10 GB of caches in all.
+      - name: Save the build cache
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target-tsan
+            guests/stress/target
+          key: tsan-${{ steps.vendor.outputs.rev }}-${{ hashFiles('Cargo.lock', 'guests/stress/Cargo.lock') }}
 
   # Wasmtime's own wast suite on the patched Wasmtime, with the store context in
   # the pinned register (docs/09).
@@ -169,16 +249,30 @@ jobs:
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown --target wasm32-wasip1 --target wasm32-wasip1-threads
           rustup default "$RUST_TOOLCHAIN"
 
+      - name: Vendored wasmtime commit
+        id: vendor
+        run: echo "rev=$(git rev-parse HEAD:vendor/wasmtime-src)" >> "$GITHUB_OUTPUT"
+
       # Outside vendor/, which is the submodule's checkout.
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore the build cache
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.cargo/registry
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
             target-wast
-          key: wast-${{ matrix.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('patches/**', 'scripts/vendor-wasmtime.sh') }}
+          key: wast-${{ matrix.os }}-${{ env.RUST_TOOLCHAIN }}-${{ steps.vendor.outputs.rev }}-${{ hashFiles('Cargo.lock') }}
 
       - name: Vendor patched wasmtime
         run: git submodule update --init --depth 1 vendor/wasmtime-src
+
+      # Cargo rebuilds a path dependency whose files are newer than its cached
+      # build, and a checkout makes every file new: without this, every run
+      # compiled all of Wasmtime again. The cache key names the submodule's
+      # commit, so a cached build always matches these files.
+      - name: Pin vendored file times
+        run: find vendor/wasmtime-src -exec touch -h -t 200001010000 {} +
 
       - name: wast suite with the pinned store context
         run: CARGO_TARGET_DIR="$PWD/target-wast" scripts/wasmtime-wast.sh
@@ -186,6 +280,25 @@ jobs:
       # The same suites with every module through greent's rewrite first.
       - name: wast suite through greent's rewrite
         run: CARGO_TARGET_DIR="$PWD/target-wast" cargo test --release --locked -p greent-spec-wast
+
+      # Only main saves caches: a PR's cache is visible to that PR alone, and
+      # the repository keeps 10 GB of caches in all.
+      # The WASI test programs' intermediate files (about 2.5 GB); the
+      # programs themselves stay.
+      - name: Prune the build cache
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
+        run: |
+          p='*/test-programs-artifacts/*/out/wasm32-wasip1/*'
+          find target-wast -type d \( -path "$p/deps" -o -path "$p/build" -o -path "$p/incremental" -o -path "$p/.fingerprint" \) -prune -exec rm -rf {} +
+      - name: Save the build cache
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target-wast
+          key: wast-${{ matrix.os }}-${{ env.RUST_TOOLCHAIN }}-${{ steps.vendor.outputs.rev }}-${{ hashFiles('Cargo.lock') }}
 
   # Wasm functions compiled by LLVM (docs/12): the correctness battery and
   # Wasmtime's wast suite. The arm64 runners have SVE2, which LLVM must not use.
@@ -216,17 +329,31 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends llvm-23-dev libpolly-23-dev
 
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Vendored wasmtime commit
+        id: vendor
+        run: echo "rev=$(git rev-parse HEAD:vendor/wasmtime-src)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the build cache
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.cargo/registry
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
             target
             target-wast-llvm
             guests/*/target
-          key: llvm-${{ matrix.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'guests/*/Cargo.lock', 'patches/**', 'scripts/vendor-wasmtime.sh') }}
+          key: llvm-${{ matrix.os }}-${{ env.RUST_TOOLCHAIN }}-${{ steps.vendor.outputs.rev }}-${{ hashFiles('Cargo.lock', 'guests/*/Cargo.lock') }}
 
       - name: Vendor patched wasmtime
         run: git submodule update --init --depth 1 vendor/wasmtime-src
+
+      # Cargo rebuilds a path dependency whose files are newer than its cached
+      # build, and a checkout makes every file new: without this, every run
+      # compiled all of Wasmtime again. The cache key names the submodule's
+      # commit, so a cached build always matches these files.
+      - name: Pin vendored file times
+        run: find vendor/wasmtime-src -exec touch -h -t 200001010000 {} +
 
       - name: Build greent with LLVM
         run: cargo build --release --locked --features llvm
@@ -248,3 +375,24 @@ jobs:
 
       - name: wast suite with LLVM
         run: CARGO_TARGET_DIR="$PWD/target-wast-llvm" scripts/wasmtime-wast-llvm.sh
+
+      # Only main saves caches: a PR's cache is visible to that PR alone, and
+      # the repository keeps 10 GB of caches in all.
+      # The WASI test programs' intermediate files (about 2.5 GB); the
+      # programs themselves stay.
+      - name: Prune the build cache
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
+        run: |
+          p='*/test-programs-artifacts/*/out/wasm32-wasip1/*'
+          find target-wast-llvm -type d \( -path "$p/deps" -o -path "$p/build" -o -path "$p/incremental" -o -path "$p/.fingerprint" \) -prune -exec rm -rf {} +
+      - name: Save the build cache
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+            target-wast-llvm
+            guests/*/target
+          key: llvm-${{ matrix.os }}-${{ env.RUST_TOOLCHAIN }}-${{ steps.vendor.outputs.rev }}-${{ hashFiles('Cargo.lock', 'guests/*/Cargo.lock') }}
