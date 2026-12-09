@@ -32,7 +32,8 @@ const LISTEN_BACKLOG: i32 = 4096;
 const USAGE: &str = "usage: greent [OPTIONS] <guest.wasm|guest.wat> [guest args...]";
 const HELP: &str = "\
 Runs a WebAssembly program with WASI preview 1, scheduling its threads
-(wasi-threads) as M:N green threads.
+(wasi-threads) as M:N green threads. A component (WASI 0.2) runs on one
+thread with Wasmtime's WASI; --dir, --env and the guest arguments apply to it.
 
 usage: greent [OPTIONS] <guest.wasm|guest.wat> [guest args...]
 

@@ -91,4 +91,7 @@ apply . wasmtime-cranelift-returns.patch
 # becomes `test a, b` on x64 and, for signed conditions, `tst a, b` on aarch64
 # (GREENT_CRANELIFT_TEST_BAND=0 turns it off).
 apply . wasmtime-cranelift-stack-check-test.patch
+# A Store of an engine with the component model turned off does not allocate
+# the component bookkeeping (about 400 bytes); greent turns it off for modules.
+apply . wasmtime-lazy-component-store.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"

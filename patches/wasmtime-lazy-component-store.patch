@@ -1,0 +1,201 @@
+diff --git a/crates/wasmtime/src/runtime/component/concurrent.rs b/crates/wasmtime/src/runtime/component/concurrent.rs
+index bf8d084..d4d08e5 100644
+--- a/crates/wasmtime/src/runtime/component/concurrent.rs
++++ b/crates/wasmtime/src/runtime/component/concurrent.rs
+@@ -1193,8 +1193,7 @@ impl<T> StoreContextMut<'_, T> {
+     pub fn assert_concurrent_state_empty(self) {
+         let store = self.0;
+         store
+-            .store_data_mut()
+-            .components
++            .component_data_mut()
+             .assert_instance_states_empty();
+         let state = store.concurrent_state_mut().unwrap();
+         assert!(
+diff --git a/crates/wasmtime/src/runtime/component/instance.rs b/crates/wasmtime/src/runtime/component/instance.rs
+index c2b9011..5e7a7b8 100644
+--- a/crates/wasmtime/src/runtime/component/instance.rs
++++ b/crates/wasmtime/src/runtime/component/instance.rs
+@@ -722,7 +722,7 @@ impl<'a> Instantiator<'a> {
+             TryPrimaryMap::with_capacity(env_component.imported_resources.len())?;
+ 
+         let instance = ComponentInstance::new(
+-            store.store_data().components.next_component_instance_id(),
++            store.store_data().next_component_instance_id(),
+             component,
+             try_new::<Arc<_>>(imported_resources)?,
+             imports,
+diff --git a/crates/wasmtime/src/runtime/component/store.rs b/crates/wasmtime/src/runtime/component/store.rs
+index c8e1db7..fce6783 100644
+--- a/crates/wasmtime/src/runtime/component/store.rs
++++ b/crates/wasmtime/src/runtime/component/store.rs
+@@ -194,7 +194,7 @@ impl ComponentStoreData {
+         // in their `Drop::drop` implementations, in which case they'll need to
+         // be called from with in the context of a `tls::set` closure.
+         #[cfg(feature = "component-model-async")]
+-        if store.0.component_data().task_state.is_concurrent() {
++        if store.0.store_data().components.as_ref().is_some_and(|c| c.task_state.is_concurrent()) {
+             ComponentStoreData::drop_fibers_and_futures(store.0);
+             store.0.clean_up_task_groups();
+         }
+@@ -352,26 +352,41 @@ impl StoreComponentInstanceId {
+ }
+ 
+ impl StoreData {
++    /// Panics if the engine has the component model turned off; no component
++    /// can be created then.
++    fn components(&self) -> &ComponentStoreData {
++        self.components.as_deref().expect("the engine has the component model turned off")
++    }
++
++    fn components_mut(&mut self) -> &mut ComponentStoreData {
++        self.components.as_deref_mut().expect("the engine has the component model turned off")
++    }
++
++    pub(crate) fn next_component_instance_id(&self) -> ComponentInstanceId {
++        self.components().next_component_instance_id()
++    }
++
+     pub(crate) fn push_component_instance(
+         &mut self,
+         data: OwnedComponentInstance,
+     ) -> Result<ComponentInstanceId, OutOfMemory> {
+         let expected = data.get().id();
+-        let ret = self.components.instances.push(Some(data))?;
++        let components = self.components_mut();
++        let ret = components.instances.push(Some(data))?;
+         assert_eq!(expected, ret);
+-        self.components.has_components = true;
++        components.has_components = true;
+         Ok(ret)
+     }
+ 
+     pub(crate) fn component_instance(&self, id: ComponentInstanceId) -> &ComponentInstance {
+-        self.components.instances[id].as_ref().unwrap().get()
++        self.components().instances[id].as_ref().unwrap().get()
+     }
+ 
+     pub(crate) fn component_instance_mut(
+         &mut self,
+         id: ComponentInstanceId,
+     ) -> Pin<&mut ComponentInstance> {
+-        self.components.instances[id].as_mut().unwrap().get_mut()
++        self.components_mut().instances[id].as_mut().unwrap().get_mut()
+     }
+ 
+     #[cfg(feature = "component-model-async")]
+@@ -379,7 +394,7 @@ impl StoreData {
+         &mut self,
+         id: ComponentInstanceId,
+     ) -> (Pin<&mut ComponentInstance>, &mut HandleCounter) {
+-        let data = &mut self.components;
++        let data = self.components_mut();
+         (
+             data.instances[id].as_mut().unwrap().get_mut(),
+             &mut data.handle_counter,
+@@ -390,12 +405,13 @@ impl StoreData {
+ impl StoreOpaque {
+     #[inline]
+     pub(crate) fn component_trapped(&self) -> bool {
+-        self.store_data().components.task_state.trapped()
++        self.store_data().components.as_ref().is_some_and(|c| c.task_state.trapped())
+     }
+ 
+     pub(crate) fn set_trapped(&mut self) {
+-        let component_data = &mut self.store_data_mut().components;
+-        if component_data.has_components {
++        if let Some(component_data) = &mut self.store_data_mut().components
++            && component_data.has_components
++        {
+             component_data.task_state.set_trapped();
+         }
+     }
+@@ -409,11 +425,11 @@ impl StoreOpaque {
+     }
+ 
+     pub(crate) fn component_data(&self) -> &ComponentStoreData {
+-        &self.store_data().components
++        self.store_data().components()
+     }
+ 
+     pub(crate) fn component_data_mut(&mut self) -> &mut ComponentStoreData {
+-        &mut self.store_data_mut().components
++        self.store_data_mut().components_mut()
+     }
+ 
+     pub(crate) fn push_component_instance(&mut self, instance: Instance) {
+@@ -544,7 +560,7 @@ impl StoreOpaque {
+             let (vm_store_context, store_data) = self.vm_store_context_and_store_data_mut();
+             let (mut tables, _, lazy_lenders) =
+                 store_data
+-                    .components
++                    .components_mut()
+                     .resource_tables(store_id, Some(instance), None);
+             match tables.resource_lift_borrow_lazy(index, lazy_lenders, vm_store_context)? {
+                 Some(rep) => return Ok(rep),
+diff --git a/crates/wasmtime/src/runtime/store/data.rs b/crates/wasmtime/src/runtime/store/data.rs
+index c0b28c8..1287688 100644
+--- a/crates/wasmtime/src/runtime/store/data.rs
++++ b/crates/wasmtime/src/runtime/store/data.rs
+@@ -17,8 +17,10 @@ wasmtime_environ::entity_impl!(InstanceId);
+ 
+ pub struct StoreData {
+     id: StoreId,
++    /// `None` when the engine has the component model turned off (greent):
++    /// a Store that never holds a component saves the memory.
+     #[cfg(feature = "component-model")]
+-    pub(crate) components: crate::component::ComponentStoreData,
++    pub(crate) components: Option<Box<crate::component::ComponentStoreData>>,
+ }
+ 
+ impl StoreData {
+@@ -28,7 +30,11 @@ impl StoreData {
+         Ok(StoreData {
+             id: StoreId::allocate(),
+             #[cfg(feature = "component-model")]
+-            components: crate::component::ComponentStoreData::new(engine)?,
++            components: if engine.features().contains(wasmparser::WasmFeatures::COMPONENT_MODEL) {
++                Some(try_new::<Box<_>>(crate::component::ComponentStoreData::new(engine)?)?)
++            } else {
++                None
++            },
+         })
+     }
+ 
+@@ -45,7 +51,9 @@ impl StoreData {
+ 
+     pub fn decrement_allocator_resources(&mut self, allocator: &dyn vm::InstanceAllocator) {
+         #[cfg(feature = "component-model")]
+-        self.components.decrement_allocator_resources(allocator);
++        if let Some(c) = &mut self.components {
++            c.decrement_allocator_resources(allocator);
++        }
+         #[cfg(not(feature = "component-model"))]
+         let _ = allocator;
+     }
+@@ -63,8 +71,10 @@ impl StoreData {
+     ) {
+         // SAFETY: forwarded from this function's own contract.
+         #[cfg(feature = "component-model")]
+-        unsafe {
+-            self.components.publish_lazy_lenders(vm_store_context);
++        if let Some(c) = &mut self.components {
++            unsafe {
++                c.publish_lazy_lenders(vm_store_context);
++            }
+         }
+         #[cfg(not(feature = "component-model"))]
+         let _ = vm_store_context;
+diff --git a/crates/wasmtime/src/runtime/store/gc.rs b/crates/wasmtime/src/runtime/store/gc.rs
+index eba4261..03ec06c 100644
+--- a/crates/wasmtime/src/runtime/store/gc.rs
++++ b/crates/wasmtime/src/runtime/store/gc.rs
+@@ -820,6 +820,8 @@ impl StoreOpaque {
+             } = self;
+             store_data
+                 .components
++                .as_deref_mut()
++                .expect("concurrent state needs the component model")
+                 .task_state_mut()
+                 .concurrent_state_mut()
+                 .trace_fiber_roots(modules, unwind, gc_roots_list);
