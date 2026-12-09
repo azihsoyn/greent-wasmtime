@@ -173,7 +173,7 @@ fn run(test: &WastTest, config: WastConfig) -> wasmtime::Result<()> {
 const UNSUPPORTED: [&str; 0] = [];
 
 /// Tests that fail through the rewrite for other reasons, and why.
-const KNOWN_FAILURES: [(&str, &str); 9] = [
+const KNOWN_FAILURES: [(&str, &str); 8] = [
     // The rewrite changes the code, so the fuel it uses; greent does not use fuel.
     ("misc_testsuite/fuel/costs.wast", "fuel counts"),
     ("misc_testsuite/fuel/costs-gc.wast", "fuel counts"),
@@ -184,9 +184,6 @@ const KNOWN_FAILURES: [(&str, &str); 9] = [
     // Every memory is shared, so an import declared shared links to a memory
     // defined without it (and the reverse).
     ("spec_testsuite/proposals/threads/imports.wast", "all memories shared"),
-    // Wasmtime grows a shared memory without asking the store's limiter, so the
-    // `-W max-memory-size` limit does not apply to it.
-    ("misc_testsuite/store-limits.wast", "all memories shared"),
     // Same trap, other message: the maximum the rewrite gives a shared memory
     // shows in a link error, and a wait on an unshared memory traps as
     // `unreachable` rather than "atomic wait on non-shared memory".

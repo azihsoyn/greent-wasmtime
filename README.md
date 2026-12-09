@@ -105,6 +105,7 @@ Mandelbrot runs at native speed with preemption enabled (on Wasmtime 51 this nee
 | `wasmtime-greent-prefetch.patch` | `Module::is_greent_prefetch`: whether an import is `greent.prefetch`, whose direct calls the compilers turn into a prefetch ([docs/en/14](docs/en/14-prefetch.md)) |
 | `wasmtime-lazy-component-store.patch` | A Store of an engine with the component model turned off does not allocate the component bookkeeping (about 400 bytes); greent turns it off for modules |
 | `wasmtime-shared-memory64-reservation.patch` | A 64-bit shared memory reserves address space up to its maximum (at most 1 TiB), so it can grow past 4 GiB: a shared memory cannot move |
+| `wasmtime-shared-memory-limits.patch` | `memory.grow` on a shared memory asks the growing store's limiter (`Store::limiter`, `Store::limiter_async`) first, as for a memory the store owns, since greent shares every memory. A synchronous limiter decides under the memory's lock; an async one decides from the size before it, so growths racing with it can exceed its limit |
 | `wasmtime-wasi-http-spawn.patch` | wasi-http's `ProxyHandler` starts each worker (a component instance and the requests it takes) through `HandlerState::spawn_worker`, so `greent serve` runs them on greent's executor; the default is still `tokio::spawn` |
 
 ## HTTP: `greent serve`
