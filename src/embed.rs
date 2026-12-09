@@ -247,8 +247,10 @@ fn engine(options: &Options, tuning: &mut Tuning, target: Option<&str>) -> wasmt
     let mut config = Config::new();
     // Modules only: with the component model off, a Store does not carry the
     // component bookkeeping (about 400 bytes per thread).
+    // Nor the bookkeeping of component concurrency (WASI 0.3), which the
+    // `components` feature would otherwise turn on.
     #[cfg(feature = "components")]
-    config.wasm_component_model(false);
+    config.wasm_component_model(false).concurrency_support(false);
     // Compiling for another machine (`Program::precompile_for`): that
     // machine's `from_precompiled` checks what only it can (preemption).
     if let Some(target) = target {
