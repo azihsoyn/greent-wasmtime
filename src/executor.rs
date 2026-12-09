@@ -6,7 +6,10 @@
 //!   `runnext::RUNNEXT_GRACE` (Go's `runqsteal` with `stealRunNextG`).
 //! - Tasks woken alongside it go to the local queue, which thieves also leave
 //!   alone for `LOCAL_QUEUE_GRACE` (Go does not wait there).
-//! - A preempted task goes to the global queue so busy workers even out.
+//! - A preempted task goes to its own global queue, which workers look at
+//!   after their own queues and the global one (and first every
+//!   `FAIRNESS_INTERVAL` ticks), so a task that I/O or another task woke runs
+//!   before ones that used up their time slice, and busy workers still even out.
 //! - Every `FAIRNESS_INTERVAL` ticks a worker looks at the global queue first and
 //!   runs its local queue before `runnext`, so a pair of threads handing off
 //!   through `runnext` cannot starve the rest.
@@ -164,6 +167,8 @@ pub struct ExecStats {
 
 struct Shared {
     injector: Injector<Arc<Task>>,
+    /// Tasks that used up their time slice (`yield_to_global`).
+    preempted: Injector<Arc<Task>>,
     stealers: Vec<Stealer<Arc<Task>>>,
     runnext: Vec<RunNext<Task>>,
     stats: Vec<WorkerStats>,
@@ -221,6 +226,7 @@ impl Shared {
 
     fn has_visible_work(&self) -> bool {
         !self.injector.is_empty()
+            || !self.preempted.is_empty()
             || self.stealers.iter().any(|s| !s.is_empty())
             || self.runnext.iter().any(|r| !r.is_empty())
     }
@@ -498,13 +504,13 @@ fn release_chain(ctx: &WorkerCtx) {
             t.state.reschedule();
         }
         if ctx.requeue_global.get() == Arc::as_ptr(&t) {
-            ctx.exec.injector.push(t);
+            ctx.exec.preempted.push(t);
         } else {
             ctx.local.push(t);
         }
     }
     drop(chain);
-    if !ctx.local.is_empty() || !ctx.exec.injector.is_empty() {
+    if !ctx.local.is_empty() || !ctx.exec.injector.is_empty() || !ctx.exec.preempted.is_empty() {
         ctx.exec.wake_one();
     }
 }
@@ -536,6 +542,7 @@ impl Executor {
         let locals: Vec<Worker<Arc<Task>>> = (0..workers).map(|_| Worker::new_fifo()).collect();
         let shared = Arc::new(Shared {
             injector: Injector::new(),
+            preempted: Injector::new(),
             stealers: locals.iter().map(Worker::stealer).collect(),
             runnext: (0..workers).map(|_| RunNext::default()).collect(),
             stats: (0..workers).map(|_| WorkerStats::default()).collect(),
@@ -719,7 +726,7 @@ fn run_task(ctx: &WorkerCtx, task: Arc<Task>) {
     }
     // Woken while running: a self-wake from a yield, or a notify that raced the park.
     if ctx.requeue_global.get() == me {
-        ctx.exec.injector.push(task);
+        ctx.exec.preempted.push(task);
         ctx.exec.wake_one();
     } else {
         ctx.local.push(task);
@@ -740,6 +747,9 @@ fn find_task(ctx: &WorkerCtx, tick: u32) -> Option<Arc<Task>> {
     let exec = &ctx.exec;
     let runnext = &exec.runnext[ctx.id];
     if tick % FAIRNESS_INTERVAL == 0 {
+        if let Some(t) = steal_preempted(exec) {
+            return Some(t);
+        }
         if let Some(t) = steal_into(ctx, |l| exec.injector.steal_batch_and_pop(l)) {
             return Some(t);
         }
@@ -759,6 +769,11 @@ fn find_task(ctx: &WorkerCtx, tick: u32) -> Option<Arc<Task>> {
     if let Some(t) = steal_into(ctx, |l| exec.injector.steal_batch_and_pop(l)) {
         return Some(t);
     }
+    // Before stealing: a steal can wait `LOCAL_QUEUE_GRACE` per victim, and a
+    // preempted green thread is often the one another thread waits for.
+    if let Some(t) = steal_preempted(exec) {
+        return Some(t);
+    }
     let n = exec.stealers.len();
     let t = (1..n)
         .find_map(|i| {
@@ -773,6 +788,17 @@ fn find_task(ctx: &WorkerCtx, tick: u32) -> Option<Arc<Task>> {
         inc(&exec.stats[ctx.id].steals);
     }
     t
+}
+
+/// One at a time: a batch would land in the local queue, ahead of woken tasks.
+fn steal_preempted(exec: &Shared) -> Option<Arc<Task>> {
+    loop {
+        match exec.preempted.steal() {
+            Steal::Success(t) => return Some(t),
+            Steal::Empty => return None,
+            Steal::Retry => {}
+        }
+    }
 }
 
 fn worker_loop(id: usize, exec: Arc<Shared>, local: Worker<Arc<Task>>) {

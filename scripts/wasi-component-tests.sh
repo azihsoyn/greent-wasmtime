@@ -39,7 +39,8 @@ p3_readdir
 CLI="p2_cli_args p2_cli_env p2_cli_exit_with_code p2_cli_exit_failure
 p3_cli p3_large_stdio_write p3_path_rename_trailing_slashes
 p3_cli_hello_stdout p3_cli_hello_stdout_post_return p3_cli_much_stdout
-p3_cli_random_limits p3_cli_read_stdin"
+p3_cli_random_limits p3_cli_read_stdin
+p2_api_proxy p3_api_proxy"
 bins=""
 for t in $TESTS $CLI; do bins="$bins --bin $t"; done
 # shellcheck disable=SC2086
@@ -108,5 +109,23 @@ check $? p3_cli_much_stdout
 check $? p3_cli_random_limits
 printf 'hello!' | "$BIN" "$w/p3_cli_read_stdin.wasm" >/dev/null 2>&1
 check $? p3_cli_read_stdin
+# `greent serve` with the WASI 0.2 proxy and the WASI 0.3 service, on greent's
+# executor and on tokio's: GET / answers "hello, world!".
+PORT=${GREENT_SERVE_TEST_PORT:-18187}
+for t in p2_api_proxy p3_api_proxy; do
+  for executor in greent tokio; do
+    GREENT_SERVE_EXECUTOR=$executor "$BIN" serve --addr "127.0.0.1:$PORT" "$w/$t.wasm" >/dev/null 2>&1 &
+    server=$!
+    body=""
+    for _ in $(seq 100); do
+      body=$(curl -s "http://127.0.0.1:$PORT/") && break
+      perl -e 'select(undef, undef, undef, 0.1)'
+    done
+    kill "$server"
+    wait "$server" 2>/dev/null
+    [ "$body" = "hello, world!" ]
+    check $? "serve $t ($executor)"
+  done
+done
 echo "wasi component tests: passed=$pass failed=$fails"
 [ $fails -eq 0 ]

@@ -38,6 +38,7 @@ Runs a WebAssembly program with WASI preview 1, scheduling its threads
 thread with Wasmtime's WASI; --dir, --env and the guest arguments apply to it.
 
 usage: greent [OPTIONS] <guest.wasm|guest.wat> [guest args...]
+       greent serve [OPTIONS] <component>   (a wasi:http server; greent serve --help)
 
 Options:
   --dir HOST[::GUEST]   Give the guest the host directory HOST, named GUEST

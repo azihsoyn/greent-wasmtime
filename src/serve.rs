@@ -11,7 +11,8 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use http_body_util::{BodyExt, Full};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use greent_wasmtime::executor::Executor;
+use hyper_util::rt::TokioIo;
 use hyper_util::server::conn::auto;
 use wasmtime::component::{Component, Linker, ResourceTable, TaskGroupId};
 use wasmtime::{Config, Engine, Store, StoreContextMut};
@@ -29,6 +30,9 @@ const P3_MAX_INSTANCE_CONCURRENT_REUSE: usize = 16;
 /// An idle instance is dropped after this long (Wasmtime serve's default).
 const IDLE_INSTANCE_TIMEOUT: Duration = Duration::from_secs(1);
 const LISTEN_BACKLOG: u32 = 4096;
+/// Every instance yields to the other requests on its thread this often
+/// (greent's preemption tick).
+const YIELD_EVERY: Duration = greent_wasmtime::embed::DEFAULT_TICK;
 
 const DEFAULT_ADDR: &str = "0.0.0.0:8080";
 const SERVE_USAGE: &str = "\
@@ -85,6 +89,48 @@ pub fn main(mut it: impl Iterator<Item = String>) -> wasmtime::Result<()> {
     run(&wat::parse_bytes(&source)?, args)
 }
 
+/// Where connections and instances run. tokio's scheduler runs a woken task
+/// and a task that used up its time slice alike; greent's runs the woken one
+/// first (a preempted task goes to the global queue), so short requests do
+/// not wait behind long ones.
+#[derive(Clone)]
+enum Spawner {
+    Tokio,
+    /// greent's workers; tokio (one thread) only drives I/O and timers.
+    Greent { exec: Arc<Executor>, io: tokio::runtime::Handle },
+}
+
+impl Spawner {
+    fn spawn(&self, fut: impl Future<Output = ()> + Send + 'static) {
+        match self {
+            Spawner::Tokio => drop(tokio::spawn(fut)),
+            Spawner::Greent { exec, io } => exec.spawn(InTokio { io: io.clone(), fut: Box::pin(fut) }),
+        }
+    }
+}
+
+impl<F: Future + Send + 'static> hyper::rt::Executor<F> for Spawner {
+    fn execute(&self, fut: F) {
+        self.spawn(async move {
+            fut.await;
+        });
+    }
+}
+
+/// Polls `fut` inside the tokio runtime that owns the sockets and timers.
+struct InTokio {
+    io: tokio::runtime::Handle,
+    fut: Pin<Box<dyn Future<Output = ()> + Send>>,
+}
+
+impl Future for InTokio {
+    type Output = ();
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let _in_tokio = self.io.enter();
+        self.fut.as_mut().poll(cx)
+    }
+}
+
 /// What the command line gives `greent serve`.
 pub struct ServeArgs {
     pub addr: SocketAddr,
@@ -111,6 +157,9 @@ impl WasiHttpView for Host {
 }
 
 struct Server {
+    spawner: Spawner,
+    /// Instances yield every `YIELD_EVERY`.
+    preempt: bool,
     engine: Engine,
     pre: ProxyPre<Host>,
     args: ServeArgs,
@@ -127,7 +176,21 @@ impl Server {
             wasi.preopened_dir(host, guest, FsPerms::ReadWrite)?;
         }
         let host = Host { table: ResourceTable::new(), ctx: wasi.build(), http: WasiHttpCtx::new() };
-        Ok(Store::new(&self.engine, host))
+        let mut store = Store::new(&self.engine, host);
+        if self.preempt {
+            if matches!(self.spawner, Spawner::Greent { .. }) {
+                // A yield from a used-up time slice goes to the global queue,
+                // behind requests that I/O woke; a plain self-wake would go to
+                // this worker's local queue, ahead of them.
+                store.epoch_deadline_callback(|_| {
+                    greent_wasmtime::executor::yield_to_global();
+                    Ok(wasmtime::UpdateDeadline::Yield(1))
+                });
+            } else {
+                store.epoch_deadline_async_yield_and_update(1);
+            }
+        }
+        Ok(store)
     }
 }
 
@@ -147,6 +210,10 @@ impl HandlerState for Server {
             expiration: Expiration { sleep: Box::pin(tokio::time::sleep(Duration::MAX)) },
             state: Worker { max_reuse: self.max_reuse, max_concurrent_reuse: self.max_concurrent_reuse },
         })
+    }
+
+    fn spawn_worker(&self, worker: impl Future<Output = ()> + Send + 'static) {
+        self.spawner.spawn(worker);
     }
 }
 
@@ -204,12 +271,19 @@ impl WorkerState for Worker {
 }
 
 /// Serves `bytes` (a wasi:http component) on `args.addr` until killed.
+/// GREENT_SERVE_PREEMPT=false turns the yields off and
+/// GREENT_SERVE_EXECUTOR=tokio runs everything on tokio, for comparison.
 pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
+    let preempt = std::env::var("GREENT_SERVE_PREEMPT").map_or(true, |v| v != "false");
     let mut config = Config::new();
     config.wasm_component_model(true).wasm_component_model_async(true);
     // Wasmtime serve's default where the address space allows it: instances
     // come from preallocated slots instead of mmap per request.
     config.allocation_strategy(wasmtime::PoolingAllocationConfig::default());
+    // A long request would otherwise keep its thread until it finishes, and
+    // the requests queued behind it wait (Wasmtime serve does this only with
+    // a timeout, and then traps instead of yielding).
+    config.epoch_interruption(preempt);
     let engine = Engine::new(&config)?;
     let component = Component::new(&engine, bytes)?;
     let mut linker = Linker::new(&engine);
@@ -224,8 +298,28 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
         Ok(p3) => (ProxyPre::P3(p3), P3_MAX_INSTANCE_REUSE, P3_MAX_INSTANCE_CONCURRENT_REUSE),
         Err(_) => (ProxyPre::P2(wasmtime_wasi_http::p2::bindings::ProxyPre::new(pre)?), P2_MAX_INSTANCE_REUSE, 1),
     };
+    if preempt {
+        let engine = engine.clone();
+        std::thread::Builder::new().name("greent-epoch".into()).spawn(move || {
+            loop {
+                std::thread::sleep(YIELD_EVERY);
+                engine.increment_epoch();
+            }
+        })?;
+    }
     let addr = args.addr;
+    let greent_executor = std::env::var("GREENT_SERVE_EXECUTOR").map_or(true, |v| v != "tokio");
+    let (runtime, spawner) = if greent_executor {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        let io = runtime.handle().clone();
+        let exec = Executor::new(std::thread::available_parallelism()?.get(), None);
+        (runtime, Spawner::Greent { exec, io })
+    } else {
+        (tokio::runtime::Builder::new_multi_thread().enable_all().build()?, Spawner::Tokio)
+    };
     let handler = ProxyHandler::new(Server {
+        spawner: spawner.clone(),
+        preempt,
         engine,
         pre,
         args,
@@ -233,10 +327,19 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
         max_concurrent_reuse,
         next_instance: AtomicU64::new(0),
     });
-    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(serve(addr, handler))
+    match &spawner {
+        Spawner::Tokio => runtime.block_on(serve(addr, handler, spawner)),
+        Spawner::Greent { exec, io } => {
+            // The current-thread runtime drives sockets and timers while it
+            // blocks; the accept loop itself runs on this thread.
+            std::thread::Builder::new().name("greent-io".into()).spawn(move || runtime.block_on(std::future::pending::<()>()))?;
+            let _in_tokio = io.enter();
+            exec.block_on(serve(addr, handler, spawner.clone()))
+        }
+    }
 }
 
-async fn serve(addr: SocketAddr, handler: ProxyHandler<Server>) -> wasmtime::Result<()> {
+async fn serve(addr: SocketAddr, handler: ProxyHandler<Server>, spawner: Spawner) -> wasmtime::Result<()> {
     let socket = match addr {
         SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
         SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
@@ -252,7 +355,8 @@ async fn serve(addr: SocketAddr, handler: ProxyHandler<Server>) -> wasmtime::Res
         // Nagle's algorithm the second write waits for the first one's ACK.
         stream.set_nodelay(true)?;
         let handler = handler.clone();
-        tokio::spawn(async move {
+        let executor = spawner.clone();
+        spawner.spawn(async move {
             let service = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
                 let handler = handler.clone();
                 async move {
@@ -263,7 +367,7 @@ async fn serve(addr: SocketAddr, handler: ProxyHandler<Server>) -> wasmtime::Res
                     })
                 }
             });
-            if let Err(e) = auto::Builder::new(TokioExecutor::new()).serve_connection(TokioIo::new(stream), service).await {
+            if let Err(e) = auto::Builder::new(executor).serve_connection(TokioIo::new(stream), service).await {
                 eprintln!("greent serve: connection: {e}");
             }
         });
