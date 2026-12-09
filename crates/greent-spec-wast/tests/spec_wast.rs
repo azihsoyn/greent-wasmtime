@@ -13,7 +13,7 @@ use wasmtime::error::Context as _;
 use wasmtime_test_util::wast::{Compiler, WastConfig, WastTest};
 use wasmtime_wast::{Async, CoreModuleHooks, SpectestConfig, WastContext};
 
-use greent_wasmtime::rewrite::{IMPORT_MODULE, NOTIFY, PREFETCH, WAIT32, WAIT64, rewrite};
+use greent_wasmtime::rewrite::{IMPORT_MODULE, NOTIFY, NOTIFY_M64, PREFETCH, WAIT32, WAIT32_M64, WAIT64, WAIT64_M64, rewrite};
 
 struct Rewrite;
 
@@ -62,6 +62,10 @@ fn effective_addr(addr: i32, offset: i32) -> u64 {
     u64::from(addr as u32) + u64::from(offset as u32)
 }
 
+fn effective_addr64(addr: i64, offset: i64) -> wasmtime::Result<u64> {
+    (addr as u64).checked_add(offset as u64).ok_or_else(|| wasmtime::Trap::MemoryOutOfBounds.into())
+}
+
 fn timeout(ns: i64) -> Option<Duration> {
     u64::try_from(ns).ok().map(Duration::from_nanos)
 }
@@ -85,8 +89,20 @@ fn define_atomics(linker: &mut Linker<()>, memory: Option<SharedMemory>) -> wasm
     linker.func_wrap(IMPORT_MODULE, WAIT64, move |_: Caller<'_, ()>, addr: i32, expected: i64, ns: i64, offset: i32| {
         Ok(wait_code(m64()?.atomic_wait64(effective_addr(addr, offset), expected as u64, timeout(ns))?))
     })?;
+    let n = m.clone();
     linker.func_wrap(IMPORT_MODULE, NOTIFY, move |_: Caller<'_, ()>, addr: i32, count: i32, offset: i32| {
-        Ok(m()?.atomic_notify(effective_addr(addr, offset), count as u32)? as i32)
+        Ok(n()?.atomic_notify(effective_addr(addr, offset), count as u32)? as i32)
+    })?;
+    let m32 = m.clone();
+    linker.func_wrap(IMPORT_MODULE, WAIT32_M64, move |_: Caller<'_, ()>, addr: i64, expected: i32, ns: i64, offset: i64| {
+        Ok(wait_code(m32()?.atomic_wait32(effective_addr64(addr, offset)?, expected as u32, timeout(ns))?))
+    })?;
+    let m64 = m.clone();
+    linker.func_wrap(IMPORT_MODULE, WAIT64_M64, move |_: Caller<'_, ()>, addr: i64, expected: i64, ns: i64, offset: i64| {
+        Ok(wait_code(m64()?.atomic_wait64(effective_addr64(addr, offset)?, expected as u64, timeout(ns))?))
+    })?;
+    linker.func_wrap(IMPORT_MODULE, NOTIFY_M64, move |_: Caller<'_, ()>, addr: i64, count: i32, offset: i64| {
+        Ok(m()?.atomic_notify(effective_addr64(addr, offset)?, count as u32)? as i32)
     })?;
     linker.func_wrap(IMPORT_MODULE, PREFETCH, |_: Caller<'_, ()>, _: i32| {})?;
     Ok(())
@@ -151,10 +167,10 @@ fn run(test: &WastTest, config: WastConfig) -> wasmtime::Result<()> {
 }
 
 /// What the rewrite rejects for now; a test failing only with these passes.
-const UNSUPPORTED: [&str; 1] = ["64-bit memories are not supported"];
+const UNSUPPORTED: [&str; 0] = [];
 
 /// Tests that fail through the rewrite for other reasons, and why.
-const KNOWN_FAILURES: [(&str, &str); 9] = [
+const KNOWN_FAILURES: [(&str, &str); 8] = [
     // The rewrite changes the code, so the fuel it uses; greent does not use fuel.
     ("misc_testsuite/fuel/costs.wast", "fuel counts"),
     ("misc_testsuite/fuel/costs-gc.wast", "fuel counts"),
@@ -165,7 +181,6 @@ const KNOWN_FAILURES: [(&str, &str); 9] = [
     // Every memory is shared, so an import declared shared links to a memory
     // defined without it (and the reverse).
     ("spec_testsuite/proposals/threads/imports.wast", "all memories shared"),
-    ("misc_testsuite/memory64/linking-errors.wast", "all memories shared"),
     // Same trap, other message: the maximum the rewrite gives a shared memory
     // shows in a link error, and a wait on an unshared memory traps as
     // `unreachable` rather than "atomic wait on non-shared memory".

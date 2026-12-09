@@ -12,7 +12,7 @@
 //! GREENT_FUZZ_SEED runs the one module of a reported failure.
 
 use arbitrary::Unstructured;
-use greent_wasmtime::rewrite::{IMPORT_MODULE, NOTIFY, WAIT32, WAIT64, rewrite};
+use greent_wasmtime::rewrite::{IMPORT_MODULE, NOTIFY, NOTIFY_M64, WAIT32, WAIT32_M64, WAIT64, WAIT64_M64, rewrite};
 use wasmtime::*;
 
 const DEFAULT_ITERS: u64 = 300;
@@ -53,7 +53,7 @@ fn config() -> wasm_smith::Config {
     c.threads_enabled = true;
     c.exceptions_enabled = true;
     c.max_memories = 3;
-    c.memory64_enabled = false;
+    c.memory64_enabled = true;
     c.gc_enabled = false;
     c.tail_call_enabled = false;
     c.custom_page_sizes_enabled = false;
@@ -61,6 +61,7 @@ fn config() -> wasm_smith::Config {
     c.export_everything = true;
     c.allow_start_export = false;
     c.max_memory32_bytes = 1 << 20;
+    c.max_memory64_bytes = 1 << 20;
     c.compact_imports_enabled = false;
     c.min_funcs = 2;
     c.available_imports = Some(wat::parse_str(AVAILABLE_IMPORTS).unwrap());
@@ -117,10 +118,21 @@ fn check_access(len: usize, addr: u32, offset: u32, size: u64) -> Result<usize> 
     if ea > u64::from(u32::MAX) {
         return Err(Error::new(Trap::MemoryOutOfBounds));
     }
+    check_access_ea(len, ea, size)
+}
+
+/// The same for a 64-bit memory: only an address past 2^64 is out of bounds
+/// before the alignment check.
+fn check_access64(len: usize, addr: i64, offset: i64, size: u64) -> Result<usize> {
+    let ea = (addr as u64).checked_add(offset as u64).ok_or_else(|| Error::new(Trap::MemoryOutOfBounds))?;
+    check_access_ea(len, ea, size)
+}
+
+fn check_access_ea(len: usize, ea: u64, size: u64) -> Result<usize> {
     if ea % size != 0 {
         return Err(Error::new(Trap::HeapMisaligned));
     }
-    if ea + size > len as u64 {
+    if ea.checked_add(size).is_none_or(|end| end > len as u64) {
         return Err(Error::new(Trap::MemoryOutOfBounds));
     }
     Ok(ea as usize)
@@ -189,6 +201,21 @@ fn link(store: &mut Store<()>, module: &Module) -> Result<(Linker<()>, Option<Sh
         let mm = m.clone();
         linker.func_wrap(IMPORT_MODULE, NOTIFY, move |addr: i32, _count: i32, offset: i32| -> Result<i32> {
             check_access(len(&mm), addr as u32, offset as u32, 4)?;
+            Ok(0)
+        })?;
+        let mm = m.clone();
+        linker.func_wrap(IMPORT_MODULE, WAIT32_M64, move |addr: i64, expected: i32, timeout: i64, offset: i64| {
+            let at = check_access64(len(&mm), addr, offset, 4)?;
+            wait_result(&mm, at, 4, u64::from(expected as u32), timeout)
+        })?;
+        let mm = m.clone();
+        linker.func_wrap(IMPORT_MODULE, WAIT64_M64, move |addr: i64, expected: i64, timeout: i64, offset: i64| {
+            let at = check_access64(len(&mm), addr, offset, 8)?;
+            wait_result(&mm, at, 8, expected as u64, timeout)
+        })?;
+        let mm = m.clone();
+        linker.func_wrap(IMPORT_MODULE, NOTIFY_M64, move |addr: i64, _count: i32, offset: i64| -> Result<i32> {
+            check_access64(len(&mm), addr, offset, 4)?;
             Ok(0)
         })?;
     }

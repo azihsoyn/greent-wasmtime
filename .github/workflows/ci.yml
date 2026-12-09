@@ -79,7 +79,7 @@ jobs:
         run: cargo test --release --locked
 
       # More random modules through the rewrite than the 300 of the step above
-      # (tests/rewrite_fuzz.rs, about 30 s), on both architectures.
+      # (tests/rewrite_fuzz.rs, about a minute), on both architectures.
       - name: Rewrite fuzzing
         if: matrix.os != 'macos-15'
         run: GREENT_FUZZ_ITERS=5000 cargo test --release --locked --test rewrite_fuzz

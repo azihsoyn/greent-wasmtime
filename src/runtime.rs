@@ -20,7 +20,9 @@ use greent_wasi::{BoxFuture, GuestMemory, WasiCtx, WasiCtxBuilder, WasiView};
 use crate::executor::Executor;
 use crate::parker::{Parker, WaiterHandle};
 use crate::guest_stack;
-use crate::rewrite::{IMPORT_MODULE, NOTIFY, PREFETCH, RESET_GLOBAL_PREFIX, STACK_POINTER_EXPORT, WAIT32, WAIT64};
+use crate::rewrite::{
+    IMPORT_MODULE, NOTIFY, NOTIFY_M64, PREFETCH, RESET_GLOBAL_PREFIX, STACK_POINTER_EXPORT, WAIT32, WAIT32_M64, WAIT64, WAIT64_M64,
+};
 use crate::sched::yield_global;
 
 const WASI: &str = "wasi_snapshot_preview1";
@@ -996,6 +998,44 @@ fn effective_addr(addr: i32, offset: i32) -> u64 {
     u64::from(addr as u32) + u64::from(offset as u32)
 }
 
+/// A 64-bit memory's address with the offset; past the address space traps.
+fn effective_addr64(addr: i64, offset: i64) -> wasmtime::Result<u64> {
+    (addr as u64).checked_add(offset as u64).ok_or_else(|| wasmtime::Trap::MemoryOutOfBounds.into())
+}
+
+#[inline]
+fn wait32(caller: &mut Caller<'_, Host>, addr: u64, expected: i32, timeout: i64) -> wasmtime::Result<i32> {
+    let shared = caller.data().shared;
+    let cell = shared.memory.atomic_u32(addr)?;
+    let stopped = &shared.stopped;
+    let still = move || !stopped.load(Ordering::Relaxed) && cell.load(Ordering::SeqCst) == expected as u32;
+    wait_on(caller, addr, still, timeout)
+}
+
+#[inline]
+fn wait64(caller: &mut Caller<'_, Host>, addr: u64, expected: i64, timeout: i64) -> wasmtime::Result<i32> {
+    let shared = caller.data().shared;
+    let cell = shared.memory.atomic_u64(addr)?;
+    let stopped = &shared.stopped;
+    let still = move || !stopped.load(Ordering::Relaxed) && cell.load(Ordering::SeqCst) == expected as u64;
+    wait_on(caller, addr, still, timeout)
+}
+
+#[inline]
+fn notify(caller: &mut Caller<'_, Host>, addr: u64, count: i32) -> wasmtime::Result<i32> {
+    let shared = &caller.data().shared;
+    // the instruction traps on out-of-bounds / misaligned addresses even with no waiters
+    shared.memory.atomic_u32(addr)?;
+    let woken = shared.parker.notify(addr, count as u32);
+    let host = caller.data_mut();
+    host.local.notifies_woken += u64::from(woken);
+    host.local.notify_calls += 1;
+    if host.shared.tuning.trace_addrs {
+        host.local.addrs.entry(addr).or_default().notifies += 1;
+    }
+    Ok(woken as i32)
+}
+
 /// The host functions of Ayu's modules (ayu-lang SPEC §10) that greent has so far.
 fn add_ayu(linker: &mut Linker<Host>) -> wasmtime::Result<()> {
     // An Ayu string: its length (u32) at `ptr`, its UTF-8 bytes after it.
@@ -1033,48 +1073,24 @@ fn add_atomics(linker: &mut Linker<Host>) -> wasmtime::Result<()> {
     linker.func_wrap(IMPORT_MODULE, PREFETCH, |_: Caller<'_, Host>, _addr: i32| {})?;
     // Sync host functions that suspend through the patched `Caller::block_on_poll`:
     // no boxed futures and none of the async host-function wrapping per wait.
-    linker.func_wrap(
-        IMPORT_MODULE,
-        WAIT32,
-        |mut caller: Caller<'_, Host>, addr: i32, expected: i32, timeout: i64, offset: i32| {
-            let addr = effective_addr(addr, offset);
-            let shared = caller.data().shared;
-            let cell = shared.memory.atomic_u32(addr)?;
-            let stopped = &shared.stopped;
-            let still = move || !stopped.load(Ordering::Relaxed) && cell.load(Ordering::SeqCst) == expected as u32;
-            wait_on(&mut caller, addr, still, timeout)
-        },
-    )?;
-    linker.func_wrap(
-        IMPORT_MODULE,
-        WAIT64,
-        |mut caller: Caller<'_, Host>, addr: i32, expected: i64, timeout: i64, offset: i32| {
-            let addr = effective_addr(addr, offset);
-            let shared = caller.data().shared;
-            let cell = shared.memory.atomic_u64(addr)?;
-            let stopped = &shared.stopped;
-            let still = move || !stopped.load(Ordering::Relaxed) && cell.load(Ordering::SeqCst) == expected as u64;
-            wait_on(&mut caller, addr, still, timeout)
-        },
-    )?;
-    linker.func_wrap(
-        IMPORT_MODULE,
-        NOTIFY,
-        |mut caller: Caller<'_, Host>, addr: i32, count: i32, offset: i32| -> wasmtime::Result<i32> {
-            let shared = &caller.data().shared;
-            let addr = effective_addr(addr, offset);
-            // the instruction traps on out-of-bounds / misaligned addresses even with no waiters
-            shared.memory.atomic_u32(addr)?;
-            let woken = shared.parker.notify(addr, count as u32);
-            let host = caller.data_mut();
-            host.local.notifies_woken += u64::from(woken);
-            host.local.notify_calls += 1;
-            if host.shared.tuning.trace_addrs {
-                host.local.addrs.entry(addr).or_default().notifies += 1;
-            }
-            Ok(woken as i32)
-        },
-    )?;
+    linker.func_wrap(IMPORT_MODULE, WAIT32, |mut c: Caller<'_, Host>, addr: i32, expected: i32, timeout: i64, offset: i32| {
+        wait32(&mut c, effective_addr(addr, offset), expected, timeout)
+    })?;
+    linker.func_wrap(IMPORT_MODULE, WAIT64, |mut c: Caller<'_, Host>, addr: i32, expected: i64, timeout: i64, offset: i32| {
+        wait64(&mut c, effective_addr(addr, offset), expected, timeout)
+    })?;
+    linker.func_wrap(IMPORT_MODULE, NOTIFY, |mut c: Caller<'_, Host>, addr: i32, count: i32, offset: i32| {
+        notify(&mut c, effective_addr(addr, offset), count)
+    })?;
+    linker.func_wrap(IMPORT_MODULE, WAIT32_M64, |mut c: Caller<'_, Host>, addr: i64, expected: i32, timeout: i64, offset: i64| {
+        wait32(&mut c, effective_addr64(addr, offset)?, expected, timeout)
+    })?;
+    linker.func_wrap(IMPORT_MODULE, WAIT64_M64, |mut c: Caller<'_, Host>, addr: i64, expected: i64, timeout: i64, offset: i64| {
+        wait64(&mut c, effective_addr64(addr, offset)?, expected, timeout)
+    })?;
+    linker.func_wrap(IMPORT_MODULE, NOTIFY_M64, |mut c: Caller<'_, Host>, addr: i64, count: i32, offset: i64| {
+        notify(&mut c, effective_addr64(addr, offset)?, count)
+    })?;
     Ok(())
 }
 
