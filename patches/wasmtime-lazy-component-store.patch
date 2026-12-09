@@ -26,7 +26,7 @@ index f1991de..fb52a70 100644
              try_new::<Arc<_>>(imported_resources)?,
              imports,
 diff --git a/crates/wasmtime/src/runtime/component/store.rs b/crates/wasmtime/src/runtime/component/store.rs
-index c8e1db7..fce6783 100644
+index c8e1db7..c1ab3b7 100644
 --- a/crates/wasmtime/src/runtime/component/store.rs
 +++ b/crates/wasmtime/src/runtime/component/store.rs
 @@ -194,7 +194,7 @@ impl ComponentStoreData {
@@ -124,7 +124,20 @@ index c8e1db7..fce6783 100644
      }
  
      pub(crate) fn push_component_instance(&mut self, instance: Instance) {
-@@ -544,7 +560,7 @@ impl StoreOpaque {
+@@ -469,7 +485,11 @@ impl StoreOpaque {
+     #[inline]
+     #[cfg(feature = "component-model-async")]
+     pub(crate) fn concurrency_support(&self) -> bool {
+-        let support = self.component_data().task_state.is_concurrent();
++        // greent patch: a store without component data has no concurrency.
++        let Some(components) = self.store_data().components.as_deref() else {
++            return false;
++        };
++        let support = components.task_state.is_concurrent();
+         debug_assert_eq!(support, self.engine().tunables().concurrency_support);
+         support
+     }
+@@ -544,7 +564,7 @@ impl StoreOpaque {
              let (vm_store_context, store_data) = self.vm_store_context_and_store_data_mut();
              let (mut tables, _, lazy_lenders) =
                  store_data
