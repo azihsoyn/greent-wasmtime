@@ -7,6 +7,9 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
+#[cfg(feature = "components")]
+mod component;
+
 use greent_wasi::WasiCtxBuilder;
 use greent_wasmtime::embed::{DEFAULT_TICK, ExecutorKind, Options, Program};
 use greent_wasmtime::runtime;
@@ -29,7 +32,8 @@ const LISTEN_BACKLOG: i32 = 4096;
 const USAGE: &str = "usage: greent [OPTIONS] <guest.wasm|guest.wat> [guest args...]";
 const HELP: &str = "\
 Runs a WebAssembly program with WASI preview 1, scheduling its threads
-(wasi-threads) as M:N green threads.
+(wasi-threads) as M:N green threads. A component (WASI 0.2) runs on one
+thread with Wasmtime's WASI; --dir, --env and the guest arguments apply to it.
 
 usage: greent [OPTIONS] <guest.wasm|guest.wat> [guest args...]
 
@@ -64,6 +68,11 @@ struct Args {
     metrics: bool,
     path: String,
     wasi: WasiCtxBuilder,
+    /// The same options for a component.
+    #[cfg(feature = "components")]
+    component: component::ComponentArgs,
+    #[cfg_attr(not(feature = "components"), allow(dead_code))]
+    tcplisten: bool,
 }
 
 fn usage_error(msg: impl std::fmt::Display) -> wasmtime::Error {
@@ -82,6 +91,9 @@ fn parse_args() -> wasmtime::Result<Option<Args>> {
     let mut stats = false;
     let mut metrics = false;
     let mut wasi = WasiCtxBuilder::new();
+    #[cfg(feature = "components")]
+    let mut component = component::ComponentArgs::default();
+    let mut tcplisten = false;
     let mut it = std::env::args().skip(1);
     let path = loop {
         let Some(a) = it.next() else { return Err(usage_error("missing the guest program")) };
@@ -110,11 +122,15 @@ fn parse_args() -> wasmtime::Result<Option<Args>> {
                 let v = value()?;
                 let (host, guest) = v.split_once("::").unwrap_or((&v, &v));
                 wasi.preopen_dir(host, guest);
+                #[cfg(feature = "components")]
+                component.dirs.push((host.to_string(), guest.to_string()));
             }
             "--env" => {
                 let v = value()?;
                 let (k, val) = v.split_once('=').ok_or_else(|| usage_error("--env takes KEY=VALUE"))?;
                 wasi.env(k, val);
+                #[cfg(feature = "components")]
+                component.env.push((k.to_string(), val.to_string()));
             }
             "--tcplisten" => {
                 let v = value()?;
@@ -125,6 +141,7 @@ fn parse_args() -> wasmtime::Result<Option<Args>> {
                 // SAFETY: plain syscall on a socket we own.
                 unsafe { libc::listen(std::os::fd::AsRawFd::as_raw_fd(&l), LISTEN_BACKLOG) };
                 wasi.preopen_tcp_listener(l);
+                tcplisten = true;
             }
             "--workers" => {
                 workers = parse_number("--workers", &value()?)?;
@@ -141,8 +158,23 @@ fn parse_args() -> wasmtime::Result<Option<Args>> {
             _ => return Err(usage_error(format!("unknown option `{a}`"))),
         }
     };
-    wasi.args([path.clone()]).args(it);
-    Ok(Some(Args { workers, tick, stats, metrics, path, wasi }))
+    let rest: Vec<String> = it.collect();
+    wasi.args([path.clone()]).args(rest.iter().cloned());
+    #[cfg(feature = "components")]
+    {
+        component.args = std::iter::once(path.clone()).chain(rest).collect();
+    }
+    Ok(Some(Args {
+        workers,
+        tick,
+        stats,
+        metrics,
+        path,
+        wasi,
+        #[cfg(feature = "components")]
+        component,
+        tcplisten,
+    }))
 }
 
 fn env_flag<T: std::str::FromStr>(name: &str, default: T) -> wasmtime::Result<T>
@@ -255,6 +287,21 @@ fn main() -> wasmtime::Result<()> {
     options.workers = args.workers;
     options.tick = args.tick;
     let source = std::fs::read(&args.path).map_err(|e| wasmtime::Error::msg(format!("cannot read {}: {e}", args.path)))?;
+    #[cfg(feature = "components")]
+    {
+        // A binary is returned as it is; only text is parsed here.
+        let binary = wat::parse_bytes(&source)?;
+        if wasmparser::Parser::is_component(&binary) {
+            if args.tcplisten {
+                return Err(usage_error("--tcplisten is not supported for components"));
+            }
+            std::process::exit(component::run(&binary, &args.component)?);
+        }
+    }
+    #[cfg(not(feature = "components"))]
+    if wasmparser::Parser::is_component(&source) {
+        return Err(wasmtime::Error::msg("this greent was built without the `components` feature"));
+    }
     let program = Program::new(&options, &source)?;
     let tuning = program.tuning();
     let replaced = program.rewritten_atomics();

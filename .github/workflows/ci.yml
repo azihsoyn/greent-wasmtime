@@ -36,7 +36,7 @@ jobs:
 
       - name: Install Rust
         run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target wasm32-wasip1-threads --target wasm32-wasip1
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target wasm32-wasip1-threads --target wasm32-wasip1 --target wasm32-wasip2
           rustup default "$RUST_TOOLCHAIN"
 
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -116,6 +116,9 @@ jobs:
 
       - name: WASI test suite (preview 1)
         run: scripts/wasi-testsuite.sh
+
+      - name: WASI 0.2 tests (components)
+        run: scripts/wasi-p2-tests.sh
 
       - name: wasi-threads tests
         run: scripts/wasi-threads-testsuite.sh

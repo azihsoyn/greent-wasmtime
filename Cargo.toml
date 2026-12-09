@@ -48,6 +48,8 @@ wasmtime = { path = "vendor/wasmtime-src/crates/wasmtime", default-features = fa
     "addr2line",
     "demangle",
 ] }
+# Components (WASI 0.2) in the CLI.
+wasmtime-wasi = { path = "vendor/wasmtime-src/crates/wasi", default-features = false, features = ["p2"], optional = true }
 mimalloc = { version = "0.1", optional = true, default-features = false }
 tikv-jemallocator = { version = "0.6", optional = true }
 swc_ts_fast_strip = { version = "61", optional = true }
@@ -56,7 +58,7 @@ swc_common = { version = "28", optional = true }
 [features]
 # The CLI needs everything; an embedder that only runs precompiled modules
 # (`Program::from_precompiled`) can turn the default off.
-default = ["cli", "mimalloc"]
+default = ["cli", "components", "mimalloc"]
 cli = ["compiler", "cache", "wat", "typescript", "tokio-executor"]
 # Compiling wasm (Cranelift): `Program::new` and `Program::precompile`.
 compiler = ["wasmtime/cranelift", "wasmtime/parallel-compilation"]
@@ -64,6 +66,8 @@ compiler = ["wasmtime/cranelift", "wasmtime/parallel-compilation"]
 cross = ["compiler", "wasmtime/all-arch"]
 # Wasmtime's on-disk cache of compiled code (`Options::cache`).
 cache = ["compiler", "wasmtime/cache"]
+# The CLI runs components (WASI 0.2) on one thread with wasmtime-wasi.
+components = ["compiler", "wat", "dep:wasmtime-wasi", "wasmtime/component-model"]
 # WAT text as well as wasm binaries.
 wat = ["dep:wat", "wasmtime/wat"]
 # `greent.strip_types` (TypeScript to JavaScript for QuickJS).

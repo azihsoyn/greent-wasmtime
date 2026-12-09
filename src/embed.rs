@@ -245,6 +245,10 @@ fn rewrite_input(wasm: &[u8]) -> wasmtime::Result<crate::rewrite::Rewritten> {
 /// (the fixed memory base).
 fn engine(options: &Options, tuning: &mut Tuning, target: Option<&str>) -> wasmtime::Result<Engine> {
     let mut config = Config::new();
+    // Modules only: with the component model off, a Store does not carry the
+    // component bookkeeping (about 400 bytes per thread).
+    #[cfg(feature = "components")]
+    config.wasm_component_model(false);
     // Compiling for another machine (`Program::precompile_for`): that
     // machine's `from_precompiled` checks what only it can (preemption).
     if let Some(target) = target {
