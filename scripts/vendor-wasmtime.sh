@@ -98,4 +98,7 @@ apply . wasmtime-shared-memory64-reservation.patch
 # through HandlerState::spawn_worker, so `greent serve` runs them on greent's
 # executor; the default stays tokio::spawn.
 apply . wasmtime-wasi-http-spawn.patch
+# memory.grow on a shared memory asks the growing store's limiter first, as
+# for a memory the store owns: greent shares every memory.
+apply . wasmtime-shared-memory-limits.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"

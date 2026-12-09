@@ -111,6 +111,8 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(tokio_unstable)"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }
+# Implements wasmtime::ResourceLimiterAsync in tests/shared_memory_limits.rs.
+async-trait = "0.1"
 shuttle = "0.9.11"
 # Differential fuzzing of the rewrite (tests/rewrite_fuzz.rs).
 wasm-smith = { version = "0.264", features = ["wasmparser"] }
