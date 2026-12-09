@@ -111,15 +111,15 @@ Mandelbrot runs at native speed with preemption enabled (on Wasmtime 51 this nee
 
 `greent serve [--addr ADDR] [--dir ...] [--env ...] <component>` serves a wasi:http component on `ADDR` (default `0.0.0.0:8080`). Components cannot share memory between threads, so it runs instances in parallel instead, with the defaults of `wasmtime serve`: a WASI 0.2 instance handles one request, a WASI 0.3 instance up to 128 (16 at a time), from the pooling allocator. All of WASI is given, as `wasmtime serve -Scli` does, since a guest built with Rust's std imports more than the `proxy` world.
 
-The difference is the scheduling. Every instance yields every 1 ms (an epoch deadline), and the connections and instances run on greent's executor, which runs tasks that I/O woke before tasks that used up their time slice. Under `wasmtime serve`, a request that computes for a while keeps its thread until it finishes (it yields only with a timeout, and then it traps), and short requests queued behind it wait. `guests/http-spin` answers `GET /spin/20` after about 20 ms of computing and any other path at once. 36 connections sending `/spin/20` fill the 18 cores, and short requests at 1,000 per second were measured with oha (medians of 3 runs, the `wasmtime serve` built from the same vendored source):
+The difference is the scheduling. The connections and instances run on greent's executor, which runs tasks that I/O woke before tasks that used up their time slice, and every 1 ms the workers running wasm while other tasks wait get a signal that makes the wasm yield, as for modules ([docs/en/10](docs/en/10-async-preemption-design.md)): the compiled code has no epoch checks. Under `wasmtime serve`, a request that computes for a while keeps its thread until it finishes (it yields only with a timeout, and then it traps), and short requests queued behind it wait. `guests/http-spin` answers `GET /fib/34` after about 25 ms of computing (a recursive Fibonacci number) and any other path at once. 36 connections sending `/fib/34` fill the 18 cores, and short requests at 1,000 per second were measured with oha (medians of 3 runs, the `wasmtime serve` built from the same vendored source):
 
 | Short requests | `wasmtime serve` | `greent serve` |
 | --- | --- | --- |
-| alone: p50 / p99 | 0.12 ms / 0.28 ms | 0.11 ms / 0.23 ms |
-| with the long ones: p50 / p99 | 14.7 ms / 50.5 ms | 1.5 ms / 5.9 ms |
-| long requests per second | 754 | 847 |
+| alone: p50 / p99 | 0.14 ms / 0.58 ms | 0.11 ms / 0.33 ms |
+| with the long ones: p50 / p99 | 0.87 ms / 67 ms | 0.41 ms / 4.3 ms |
+| long requests per second | 588 | 610 |
 
-`GREENT_SERVE_EXECUTOR=tokio` runs them on tokio instead (with the 1 ms yields: 7.5 ms / 22 ms), and `GREENT_SERVE_PREEMPT=false` turns the yields off. With short requests only, the two serve the same: about 23,000 WASI 0.2 requests per second (an instance per request) and 90,000 WASI 0.3 ones with keep-alive on 64 connections. The epoch checks cost compute: they are in the compiled code, unlike greent's signal preemption of modules, which does not cover components yet.
+`GREENT_SERVE_ASYNC_PREEMPTION=false` yields through epoch checks compiled into the wasm instead (2.1 ms / 10 ms, and 542 long requests per second), `GREENT_SERVE_EXECUTOR=tokio` runs everything on tokio (with epoch checks), and `GREENT_SERVE_PREEMPT=false` turns the yields off. With short requests only, `greent serve` and `wasmtime serve` serve the same: about 23,000 WASI 0.2 requests per second (an instance per request) and 90,000 WASI 0.3 ones with keep-alive on 64 connections.
 
 ## Install
 

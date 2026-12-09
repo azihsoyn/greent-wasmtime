@@ -270,11 +270,30 @@ impl WorkerState for Worker {
     }
 }
 
+#[cfg(unix)]
+fn async_preemption_supported() -> bool {
+    greent_wasmtime::preempt::SUPPORTED
+}
+#[cfg(not(unix))]
+fn async_preemption_supported() -> bool {
+    false
+}
+
 /// Serves `bytes` (a wasi:http component) on `args.addr` until killed.
-/// GREENT_SERVE_PREEMPT=false turns the yields off and
-/// GREENT_SERVE_EXECUTOR=tokio runs everything on tokio, for comparison.
+/// GREENT_SERVE_PREEMPT=false turns the yields off,
+/// GREENT_SERVE_ASYNC_PREEMPTION=false yields through epoch checks compiled
+/// into the wasm instead of signals, and GREENT_SERVE_EXECUTOR=tokio runs
+/// everything on tokio (with epoch checks), for comparison.
 pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
     let preempt = std::env::var("GREENT_SERVE_PREEMPT").map_or(true, |v| v != "false");
+    let greent_executor = std::env::var("GREENT_SERVE_EXECUTOR").map_or(true, |v| v != "tokio");
+    // As for modules (docs/10): a signal stops the wasm instead of epoch
+    // checks compiled into it; needs greent's executor, which sends it.
+    let async_preemption = preempt
+        && greent_executor
+        && cfg!(unix)
+        && async_preemption_supported()
+        && std::env::var("GREENT_SERVE_ASYNC_PREEMPTION").map_or(true, |v| v != "false");
     let mut config = Config::new();
     config.wasm_component_model(true).wasm_component_model_async(true);
     // Wasmtime serve's default where the address space allows it: instances
@@ -283,9 +302,16 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
     // A long request would otherwise keep its thread until it finishes, and
     // the requests queued behind it wait (Wasmtime serve does this only with
     // a timeout, and then traps instead of yielding).
-    config.epoch_interruption(preempt);
+    config.epoch_interruption(preempt).async_preemption(async_preemption);
     let engine = Engine::new(&config)?;
     let component = Component::new(&engine, bytes)?;
+    #[cfg(unix)]
+    if async_preemption {
+        let text = component.text().as_ptr() as usize;
+        greent_wasmtime::preempt::install(component.functions().map(|f| text + f.offset..text + f.offset + f.len).collect())?;
+        // The signal handler keeps telling wasm code by these addresses.
+        std::mem::forget(component.clone());
+    }
     let mut linker = Linker::new(&engine);
     // All of WASI plus HTTP, as Wasmtime serve gives with `-Scli`: a guest
     // built with Rust's std for wasm32-wasip2 imports more than the `proxy` world.
@@ -308,11 +334,20 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
         })?;
     }
     let addr = args.addr;
-    let greent_executor = std::env::var("GREENT_SERVE_EXECUTOR").map_or(true, |v| v != "tokio");
     let (runtime, spawner) = if greent_executor {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         let io = runtime.handle().clone();
         let exec = Executor::new(std::thread::available_parallelism()?.get(), None);
+        if async_preemption {
+            // Signals only workers running a task while others wait.
+            let exec = exec.clone();
+            std::thread::Builder::new().name("greent-preempt".into()).spawn(move || {
+                loop {
+                    std::thread::sleep(YIELD_EVERY);
+                    exec.preempt_running();
+                }
+            })?;
+        }
         (runtime, Spawner::Greent { exec, io })
     } else {
         (tokio::runtime::Builder::new_multi_thread().enable_all().build()?, Spawner::Tokio)
