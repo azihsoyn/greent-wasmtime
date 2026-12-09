@@ -100,9 +100,11 @@ struct Rewriter {
 }
 
 /// A function added to throw one tag, so that functions throwing it only call
-/// it. Cranelift saves every callee-saved register in the prologue of a
-/// function containing `throw` (exception edges clobber all registers), even
-/// when the throw is never reached: about 5x on Ayu's fib with a checked add.
+/// it. An inline `throw` allocates the exception in the function, and that
+/// cold path keeps a value in a callee-saved register, which the prologue then
+/// saves on every call: 19% on Ayu's fib with a checked add (since
+/// bytecodealliance/wasmtime#15615; before it, every callee-saved register and
+/// about 5x).
 #[derive(Clone, Copy)]
 struct ThrowHelper {
     /// The tag's function type, also the helper's.
