@@ -9,6 +9,8 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 #[cfg(feature = "components")]
 mod component;
+#[cfg(feature = "components")]
+mod serve;
 
 use greent_wasi::WasiCtxBuilder;
 use greent_wasmtime::embed::{DEFAULT_TICK, ExecutorKind, Options, Program};
@@ -281,6 +283,11 @@ fn raise_fd_limit() {
 }
 
 fn main() -> wasmtime::Result<()> {
+    #[cfg(feature = "components")]
+    if std::env::args().nth(1).as_deref() == Some("serve") {
+        raise_fd_limit();
+        return serve::main(std::env::args().skip(2));
+    }
     let Some(args) = parse_args()? else { return Ok(()) };
     raise_fd_limit();
     let mut options = Options::from_env()?;
