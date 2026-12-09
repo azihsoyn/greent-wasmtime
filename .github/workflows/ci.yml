@@ -158,7 +158,6 @@ jobs:
     name: ThreadSanitizer
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    continue-on-error: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -194,6 +193,7 @@ jobs:
         run: cd guests/stress && cargo build --release --locked --target wasm32-wasip1-threads
 
       - name: ThreadSanitizer
+        continue-on-error: true
         run: |
           RUSTFLAGS="-Zsanitizer=thread --cfg greent_tsan" cargo +nightly build -Zbuild-std \
             --target x86_64-unknown-linux-gnu --release --target-dir target-tsan
