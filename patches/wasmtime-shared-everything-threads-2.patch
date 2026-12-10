@@ -1,0 +1,2089 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 53ba2e0..a71a4c0 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2120,8 +2120,6 @@ dependencies = [
+ [[package]]
+ name = "json-from-wast"
+ version = "0.264.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "e44446f2558e40fa13adfe74db1b38fbc44b98116e18151de68fd0f378e61761"
+ dependencies = [
+  "anyhow",
+  "serde",
+@@ -4072,8 +4070,6 @@ dependencies = [
+ [[package]]
+ name = "wasm-encoder"
+ version = "0.264.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "574848c680febb315739f766586b322da8ef271572c495ff5504c780d5de40ad"
+ dependencies = [
+  "leb128fmt",
+  "wasmparser 0.264.0",
+@@ -4106,8 +4102,6 @@ dependencies = [
+ [[package]]
+ name = "wasm-mutate"
+ version = "0.264.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "1931d4562f52bd2744719b9c23c737381471437ac67f17dd94d19f343cc79f51"
+ dependencies = [
+  "egg",
+  "log",
+@@ -4120,8 +4114,6 @@ dependencies = [
+ [[package]]
+ name = "wasm-smith"
+ version = "0.264.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "a145f0c9b4ede88d139cac72068aa28415b85f71c1b76148260b012f6d08e047"
+ dependencies = [
+  "anyhow",
+  "arbitrary",
+@@ -4209,8 +4201,6 @@ dependencies = [
+ [[package]]
+ name = "wasmparser"
+ version = "0.264.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "fef67d509e777f18cd3854c71b8ed194dec928860e306f620077d9b7c9b32224"
+ dependencies = [
+  "bitflags 2.11.1",
+  "hashbrown 0.17.0",
+@@ -4222,8 +4212,6 @@ dependencies = [
+ [[package]]
+ name = "wasmprinter"
+ version = "0.264.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "919b0b7c9ec22fd71b2691218d445b736c2d3a583ed7cb388403768c0159f7bd"
+ dependencies = [
+  "anyhow",
+  "termcolor",
+@@ -4977,8 +4965,6 @@ dependencies = [
+ [[package]]
+ name = "wast"
+ version = "264.0.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "398d8ec24feb170a7225c6111ed41b3a25ed592c1fdd12671669036570352ef5"
+ dependencies = [
+  "bumpalo",
+  "gimli 0.34.0",
+@@ -5365,8 +5351,6 @@ dependencies = [
+ [[package]]
+ name = "wit-component"
+ version = "0.264.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "098639bb161401c9ad8b97ba20203cbb016a4b11af5fdaa10c30c6801baf16e7"
+ dependencies = [
+  "anyhow",
+  "bitflags 2.11.1",
+diff --git a/Cargo.toml b/Cargo.toml
+index ef841c7..ecaed12 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -224,6 +224,7 @@ members = [
+ ]
+ exclude = [
+   'docs/rust_wasi_markdown_parser',
++  'wasm-tools',
+ ]
+ 
+ [workspace.package]
+@@ -817,3 +818,15 @@ fpr = "fpr"
+ 
+ [workspace.metadata.typos.files]
+ extend-exclude = [ "docs/js/mermaid*.js", "*.isle" ]
++
++# greent: wasm-tools with the rest of shared-everything-threads (waitqueue,
++# thread_local globals, shared segments); see wasm-tools/.
++[patch.crates-io]
++json-from-wast = { path = "wasm-tools/json-from-wast" }
++wasm-encoder = { path = "wasm-tools/wasm-encoder" }
++wasm-mutate = { path = "wasm-tools/wasm-mutate" }
++wasm-smith = { path = "wasm-tools/wasm-smith" }
++wasmparser = { path = "wasm-tools/wasmparser" }
++wasmprinter = { path = "wasm-tools/wasmprinter" }
++wast = { path = "wasm-tools/wast" }
++wit-component = { path = "wasm-tools/wit-component" }
+diff --git a/crates/cranelift/src/func_environ.rs b/crates/cranelift/src/func_environ.rs
+index 819758b..a0249ee 100644
+--- a/crates/cranelift/src/func_environ.rs
++++ b/crates/cranelift/src/func_environ.rs
+@@ -2757,6 +2757,9 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
+         // there's no need to perform a typecheck.
+         match table.ref_type.heap_type.unshared() {
+             WasmHeapType::Shared(_) => unreachable!("unshared() is never Shared"),
++            WasmHeapType::Waitqueue | WasmHeapType::NoWaitqueue => {
++                unreachable!("validation rejects call_indirect through a waitqueue table")
++            }
+             // Functions do not have a statically known type in the table, a
+             // typecheck is required. Fall through to below to perform the
+             // actual typecheck.
+@@ -3277,6 +3280,12 @@ impl FuncEnvironment<'_> {
+             // Function types.
+             WasmHeapTopType::Func => Ok(self.table_get_funcref(builder, table_index, index, false)),
+ 
++            // An i31-tagged key with no object behind it: no barriers.
++            WasmHeapTopType::Waitqueue => {
++                let (src, flags) = table_data.prepare_table_addr(self, builder, index, table_index);
++                Ok(builder.ins().load(ir::types::I32, flags, src, 0))
++            }
++
+             // Continuation types.
+             WasmHeapTopType::Cont => {
+                 let (elem_addr, flags) =
+@@ -3337,8 +3346,8 @@ impl FuncEnvironment<'_> {
+                 Ok(())
+             }
+ 
+-            // Continuation types.
+-            WasmHeapTopType::Cont => {
++            // Continuation types, and waitqueues (i31-tagged keys).
++            WasmHeapTopType::Cont | WasmHeapTopType::Waitqueue => {
+                 builder.ins().store(flags, value, addr, 0);
+                 Ok(())
+             }
+@@ -3811,9 +3820,10 @@ impl FuncEnvironment<'_> {
+         Ok(match ht.top() {
+             WasmHeapTopType::Func => pos.ins().iconst(self.pointer_type(), 0),
+             // NB: null GC references don't need to be in stack maps.
+-            WasmHeapTopType::Any | WasmHeapTopType::Extern | WasmHeapTopType::Exn => {
+-                pos.ins().iconst(types::I32, 0)
+-            }
++            WasmHeapTopType::Any
++            | WasmHeapTopType::Extern
++            | WasmHeapTopType::Exn
++            | WasmHeapTopType::Waitqueue => pos.ins().iconst(types::I32, 0),
+             WasmHeapTopType::Cont => {
+                 let zero = pos.ins().iconst(self.pointer_type(), 0);
+                 stack_switching::fatpointer::construct(self, &mut pos, zero, zero)
+@@ -5271,7 +5281,8 @@ impl FuncEnvironment<'_> {
+                 WasmHeapTopType::Extern
+                 | WasmHeapTopType::Any
+                 | WasmHeapTopType::Exn
+-                | WasmHeapTopType::Cont => ty.heap_type.is_vmgcref_type_and_not_i31(),
++                | WasmHeapTopType::Cont
++                | WasmHeapTopType::Waitqueue => ty.heap_type.is_vmgcref_type_and_not_i31(),
+ 
+                 // `funcref` is stored differently in tables and the GC heap, so
+                 // futher inspection is necessary of where the copy is
+@@ -5374,6 +5385,9 @@ impl FuncEnvironment<'_> {
+                             WasmHeapTopType::Func => {
+                                 builder.ins().load(this.pointer_type(), flags, src, 0)
+                             }
++                            WasmHeapTopType::Waitqueue => {
++                                builder.ins().load(ir::types::I32, flags, src, 0)
++                            }
+                             WasmHeapTopType::Extern
+                             | WasmHeapTopType::Any
+                             | WasmHeapTopType::Exn => gc::gc_compiler(this)?
+@@ -5839,6 +5853,112 @@ impl FuncEnvironment<'_> {
+         Ok(builder.ins().ireduce(ir::types::I32, ret))
+     }
+ 
++    /// `waitqueue.new`: a fresh queue, as its i31-tagged reference.
++    pub fn translate_waitqueue_new(&mut self, builder: &mut FunctionBuilder<'_>) -> ir::Value {
++        let mut pos = builder.cursor();
++        let f = self.builtin_functions.waitqueue_new(&mut pos.func);
++        let vmctx = self.vmctx_val(&mut pos);
++        let call = self.call_builtin(&mut pos, f, &[vmctx]);
++        let ret = pos.func.dfg.inst_results(call)[0];
++        builder.ins().ireduce(ir::types::I32, ret)
++    }
++
++    /// `waitqueue.notify`: wakes up to `count` waiters of `queue`.
++    pub fn translate_waitqueue_notify(
++        &mut self,
++        builder: &mut FunctionBuilder<'_>,
++        queue: ir::Value,
++        count: ir::Value,
++    ) -> ir::Value {
++        let mut pos = builder.cursor();
++        let f = self.builtin_functions.waitqueue_notify(&mut pos.func);
++        let vmctx = self.vmctx_val(&mut pos);
++        let call = self.call_builtin(&mut pos, f, &[vmctx, queue, count]);
++        let ret = pos.func.dfg.inst_results(call)[0];
++        builder.ins().ireduce(ir::types::I32, ret)
++    }
++
++    /// Waits on `queue` while the shared location at the native address
++    /// `addr` holds `expected` (an `i32`, an `i64`, or a raw `eqref`).
++    pub fn translate_waitqueue_wait(
++        &mut self,
++        builder: &mut FunctionBuilder<'_>,
++        queue: ir::Value,
++        addr: ir::Value,
++        expected: ir::Value,
++        timeout: ir::Value,
++    ) -> ir::Value {
++        let mut pos = builder.cursor();
++        let f = match pos.func.dfg.value_type(expected) {
++            I32 => self.builtin_functions.waitqueue_wait32(&mut pos.func),
++            I64 => self.builtin_functions.waitqueue_wait64(&mut pos.func),
++            x => panic!("waitqueue wait on unsupported type {x:?}"),
++        };
++        let vmctx = self.vmctx_val(&mut pos);
++        let call = self.call_builtin(&mut pos, f, &[vmctx, queue, addr, expected, timeout]);
++        let ret = pos.func.dfg.inst_results(call)[0];
++        builder.ins().ireduce(ir::types::I32, ret)
++    }
++
++    /// Rejects an access from a shared function to an unshared data segment
++    /// (shared-everything-threads). The validator cannot check this, since
++    /// the data section comes after the code.
++    pub fn check_data_segment_access(&self, data_index: u32) -> WasmResult<()> {
++        let FuncKey::DefinedWasmFunction(_, def_index) = self.key else {
++            return Ok(());
++        };
++        let func_index = self.module.func_index(def_index);
++        let sig = self.module.functions[func_index]
++            .signature
++            .unwrap_module_type_index();
++        if self.types[sig].composite_type.shared
++            && !self
++                .module
++                .shared_data
++                .contains(&DataIndex::from_u32(data_index))
++        {
++            return Err(wasmtime_environ::WasmError::InvalidWebAssembly {
++                message: format!(
++                    "shared functions cannot access unshared data segment {data_index}"
++                ),
++                offset: self.func_body_offset,
++            });
++        }
++        Ok(())
++    }
++
++    /// Whether the type at `index` is declared `shared`.
++    pub fn is_shared_type(&self, index: TypeIndex) -> bool {
++        let index = self.module.types[index].unwrap_module_type_index();
++        self.types[index].composite_type.shared
++    }
++
++    /// The native address of a global, for `global.wait`.
++    pub fn global_addr(
++        &mut self,
++        builder: &mut FunctionBuilder<'_>,
++        index: GlobalIndex,
++    ) -> ir::Value {
++        let (base, offset) = self.get_global_location(&mut builder.cursor(), index);
++        builder.ins().iadd_imm_s(base, i64::from(offset))
++    }
++
++    /// The bounds-checked native address of a table element, for `table.wait`.
++    pub fn table_elem_addr(
++        &mut self,
++        builder: &mut FunctionBuilder<'_>,
++        table_index: TableIndex,
++        index: ir::Value,
++    ) -> ir::Value {
++        let table_data = self.get_or_create_table(builder.func, table_index);
++        let (addr, flags) = table_data.prepare_table_addr(self, builder, index, table_index);
++        // An out-of-bounds index yields an address that faults (the Spectre
++        // guard) instead of trapping; the runtime must not be the one to
++        // touch it, so probe it here, where the fault is a wasm trap.
++        builder.ins().load(ir::types::I32, flags, addr, 0);
++        addr
++    }
++
+     pub fn translate_atomic_notify(
+         &mut self,
+         builder: &mut FunctionBuilder<'_>,
+@@ -6850,7 +6970,9 @@ impl FuncEnvironment<'_> {
+                                 Initialized::No,
+                             )?;
+                         }
+-                        WasmHeapTopType::Func | WasmHeapTopType::Cont => {
++                        WasmHeapTopType::Func
++                        | WasmHeapTopType::Cont
++                        | WasmHeapTopType::Waitqueue => {
+                             builder.ins().store(
+                                 flags,
+                                 val,
+@@ -7191,6 +7313,7 @@ impl FuncEnvironment<'_> {
+                 }
+                 ConstOp::ExternConvertAny => {}
+                 ConstOp::AnyConvertExtern => {}
++                ConstOp::WaitqueueNew => stack.push(self.translate_waitqueue_new(builder)),
+             }
+         }
+         let ret = stack.pop().unwrap();
+diff --git a/crates/cranelift/src/func_environ/gc.rs b/crates/cranelift/src/func_environ/gc.rs
+index cf58d13..c39a0b5 100644
+--- a/crates/cranelift/src/func_environ/gc.rs
++++ b/crates/cranelift/src/func_environ/gc.rs
+@@ -190,7 +190,7 @@ fn unbarriered_load_gc_ref(
+ ) -> WasmResult<ir::Value> {
+     debug_assert!(ty.is_vmgcref_type());
+     let gc_ref = builder.ins().load(ir::types::I32, flags, ptr_to_gc_ref, 0);
+-    if ty.unshared() != WasmHeapType::I31 {
++    if ty.is_vmgcref_type_and_not_i31() {
+         builder.declare_value_needs_stack_map(gc_ref);
+     }
+     Ok(gc_ref)
+@@ -324,6 +324,8 @@ pub fn read_field_at_addr(
+                     gc_compiler(func_env)?
+                         .translate_read_gc_reference(func_env, builder, r, addr, flags)?
+                 }
++                // An i31-tagged key with no object behind it: no barriers.
++                WasmHeapTopType::Waitqueue => builder.ins().load(ir::types::I32, flags, addr, 0),
+                 WasmHeapTopType::Func => {
+                     let expected_ty = match r.heap_type {
+                         WasmHeapType::Func => ModuleInternedTypeIndex::reserved_value(),
+@@ -515,6 +517,9 @@ pub fn write_field_at_addr(
+             builder.ins().istore16(flags, new_val, field_addr, 0);
+         }
+         WasmStorageType::Val(WasmValType::Ref(r)) => match r.heap_type.top() {
++            WasmHeapTopType::Waitqueue => {
++                builder.ins().store(flags, new_val, field_addr, 0);
++            }
+             WasmHeapTopType::Func => {
+                 // Convert the raw `funcref` into a `FuncRefTableId` for use in
+                 // the GC heap and store the id in the field.
+@@ -603,6 +608,9 @@ pub enum AtomicFieldOp {
+     Set(ir::Value),
+     Rmw(ir::AtomicRmwOp, ir::Value),
+     Cmpxchg(ir::Value, ir::Value),
++    /// `struct.wait` / `array.wait`: the queue, the expected value, and the
++    /// timeout.
++    Wait(ir::Value, ir::Value, ir::Value),
+ }
+ 
+ /// greent patch: `struct.atomic.*`.
+@@ -684,6 +692,22 @@ fn atomic_field_op(
+     access: GcAccess,
+     op: AtomicFieldOp,
+ ) -> WasmResult<Option<ir::Value>> {
++    // The value check happens in the runtime under the queue's lock; an
++    // `eqref` field compares as its raw 32-bit reference.
++    if let AtomicFieldOp::Wait(queue, expected, timeout) = op {
++        debug_assert!(matches!(
++            ty,
++            WasmStorageType::Val(WasmValType::I32 | WasmValType::I64 | WasmValType::Ref(_))
++        ));
++        // Probe the field where a fault is a wasm trap, as GC heap bounds
++        // checks may rely on faulting.
++        let flags = func_env.gc_memflags(&mut builder.func, access);
++        let expected_ty = builder.func.dfg.value_type(expected);
++        builder.ins().load(expected_ty, flags, addr, 0);
++        return Ok(Some(
++            func_env.translate_waitqueue_wait(builder, queue, addr, expected, timeout),
++        ));
++    }
+     let access_ty = match ty {
+         WasmStorageType::I8 => Some(ir::types::I8),
+         WasmStorageType::I16 => Some(ir::types::I16),
+@@ -733,6 +757,7 @@ fn atomic_field_op(
+                 let old = builder.ins().atomic_cas(flags, addr, expected, replacement);
+                 Some(widen(builder, old))
+             }
++            AtomicFieldOp::Wait(..) => unreachable!("handled above"),
+         });
+     }
+ 
+@@ -751,6 +776,7 @@ fn atomic_field_op(
+             write_field_at_addr(func_env, builder, ty, addr, access, v, Initialized::Yes)?;
+             Some(old)
+         }
++        AtomicFieldOp::Wait(..) => unreachable!("handled above"),
+         // An `eqref` field: compared by identity, which is the raw reference.
+         AtomicFieldOp::Cmpxchg(expected, replacement) => {
+             let old = read_field_at_addr(func_env, builder, ty, addr, access, None)?;
+@@ -1544,6 +1570,8 @@ pub fn translate_ref_test(
+         | WasmHeapType::NoCont
+         | WasmHeapType::Exn
+         | WasmHeapType::NoExn
++        | WasmHeapType::Waitqueue
++        | WasmHeapType::NoWaitqueue
+         | WasmHeapType::I31 => unreachable!("handled top, bottom, and i31 types above"),
+ 
+         // For these abstract but non-top and non-bottom types, we check the
+@@ -1999,7 +2027,9 @@ impl FuncEnvironment<'_> {
+             // emitting dynamic checks for it, and the caller shouldn't call
+             // this function. Should have been caught by the assertion at the
+             // start of the function.
+-            WasmHeapType::I31 => unreachable!(),
++            WasmHeapType::I31 | WasmHeapType::Waitqueue | WasmHeapType::NoWaitqueue => {
++                unreachable!()
++            }
+ 
+             // Could potentially be an i31.
+             WasmHeapType::Any | WasmHeapType::Eq => true,
+diff --git a/crates/cranelift/src/func_environ/gc/drc.rs b/crates/cranelift/src/func_environ/gc/drc.rs
+index 3138a62..80970f3 100644
+--- a/crates/cranelift/src/func_environ/gc/drc.rs
++++ b/crates/cranelift/src/func_environ/gc/drc.rs
+@@ -502,8 +502,9 @@ impl GcCompiler for DrcCompiler {
+             return Ok(null);
+         };
+ 
+-        // Special case for `i31` references: they don't need barriers.
+-        if let WasmHeapType::I31 = ty.heap_type.unshared() {
++        // Special case for `i31` references and waitqueues (i31-tagged
++        // keys): they don't need barriers.
++        if !ty.heap_type.is_vmgcref_type_and_not_i31() {
+             return unbarriered_load_gc_ref(builder, ty.heap_type, src, flags);
+         }
+ 
+@@ -619,6 +620,10 @@ impl GcCompiler for DrcCompiler {
+         flags: ir::MemFlagsData,
+         initialized: Initialized,
+     ) -> WasmResult<()> {
++        // Waitqueues are i31-tagged keys, which have no ref count.
++        if ty.heap_type.top() == WasmHeapTopType::Waitqueue {
++            return unbarriered_store_gc_ref(builder, ty.heap_type, dst, new_val, flags);
++        }
+         match initialized {
+             Initialized::Yes => {
+                 self.write_initialized_gc_reference(func_env, builder, ty, dst, new_val, flags)
+@@ -669,8 +674,9 @@ impl DrcCompiler {
+             return Ok(());
+         };
+ 
+-        // Special case for `i31` references: they don't need barriers.
+-        if let WasmHeapType::I31 = ty.heap_type.unshared() {
++        // Special case for `i31` references and waitqueues (i31-tagged
++        // keys): they don't need barriers.
++        if !ty.heap_type.is_vmgcref_type_and_not_i31() {
+             return unbarriered_store_gc_ref(builder, ty.heap_type, dst, new_val, flags);
+         }
+ 
+diff --git a/crates/cranelift/src/lib.rs b/crates/cranelift/src/lib.rs
+index e196f50..dcf463d 100644
+--- a/crates/cranelift/src/lib.rs
++++ b/crates/cranelift/src/lib.rs
+@@ -93,6 +93,8 @@ pub const TRAP_CAST_FAILURE: TrapCode =
+     TrapCode::unwrap_user(Trap::CastFailure as u8 + TRAP_OFFSET);
+ pub const TRAP_UNCAUGHT_EXCEPTION: TrapCode =
+     TrapCode::unwrap_user(Trap::UncaughtException as u8 + TRAP_OFFSET);
++pub const TRAP_ATOMIC_WAIT_NON_SHARED: TrapCode =
++    TrapCode::unwrap_user(Trap::AtomicWaitNonSharedMemory as u8 + TRAP_OFFSET);
+ 
+ /// The CLIF trap code for a Wasmtime trap code.
+ ///
+@@ -278,7 +280,10 @@ fn wasm_call_signature(
+ fn reference_type(wasm_ht: WasmHeapType, pointer_type: ir::Type) -> ir::Type {
+     match wasm_ht.top() {
+         WasmHeapTopType::Func => pointer_type,
+-        WasmHeapTopType::Any | WasmHeapTopType::Extern | WasmHeapTopType::Exn => ir::types::I32,
++        WasmHeapTopType::Any
++        | WasmHeapTopType::Extern
++        | WasmHeapTopType::Exn
++        | WasmHeapTopType::Waitqueue => ir::types::I32,
+         WasmHeapTopType::Cont => {
+             // VMContObj is 2 * pointer_size (pointer + usize revision)
+             ir::Type::int((2 * pointer_type.bits()).try_into().unwrap()).unwrap()
+diff --git a/crates/cranelift/src/translate/code_translator.rs b/crates/cranelift/src/translate/code_translator.rs
+index 36319dc..5a99fd3 100644
+--- a/crates/cranelift/src/translate/code_translator.rs
++++ b/crates/cranelift/src/translate/code_translator.rs
+@@ -1702,6 +1702,7 @@ pub fn translate_operator(
+             environ.translate_memory_fill(builder, mem, dest, val, len)?;
+         }
+         Operator::MemoryInit { data_index, mem } => {
++            environ.check_data_segment_access(*data_index)?;
+             let mem = MemoryIndex::from_u32(*mem);
+             let _heap = environ.get_or_create_heap(builder.func, mem);
+             let len = environ.stacks.pop1();
+@@ -1710,6 +1711,7 @@ pub fn translate_operator(
+             environ.translate_memory_init(builder, mem, *data_index, dest, src, len)?;
+         }
+         Operator::DataDrop { data_index } => {
++            environ.check_data_segment_access(*data_index)?;
+             environ.translate_data_drop(builder.cursor(), *data_index)?;
+         }
+         Operator::TableSize { table: index } => {
+@@ -2879,6 +2881,7 @@ pub fn translate_operator(
+             array_type_index,
+             array_data_index,
+         } => {
++            environ.check_data_segment_access(*array_data_index)?;
+             let array_type_index = TypeIndex::from_u32(*array_type_index);
+             let array_data_index = DataIndex::from_u32(*array_data_index);
+             let (data_offset, len) = environ.stacks.pop2();
+@@ -2934,6 +2937,7 @@ pub fn translate_operator(
+             array_type_index,
+             array_data_index,
+         } => {
++            environ.check_data_segment_access(*array_data_index)?;
+             let array_type_index = TypeIndex::from_u32(*array_type_index);
+             let array_data_index = DataIndex::from_u32(*array_data_index);
+             let (array, dst_index, src_index, len) = environ.stacks.pop4();
+@@ -3491,6 +3495,113 @@ pub fn translate_operator(
+         }
+         // A spin-wait hint; doing nothing is a valid implementation.
+         Operator::Pause => {}
++
++        Operator::WaitqueueNew => {
++            let queue = environ.translate_waitqueue_new(builder);
++            environ.stacks.push1(queue);
++        }
++        Operator::WaitqueueNotify => {
++            let (queue, count) = environ.stacks.pop2();
++            let woken = environ.translate_waitqueue_notify(builder, queue, count);
++            environ.stacks.push1(woken);
++        }
++        // A wait on an unshared location always traps, which is known here.
++        Operator::StructWait {
++            struct_type_index,
++            field_index,
++        } => {
++            let type_index = TypeIndex::from_u32(*struct_type_index);
++            let (struct_ref, queue, expected, timeout) = environ.stacks.pop4();
++            if !environ.is_shared_type(type_index) {
++                environ.trap(builder, crate::TRAP_ATOMIC_WAIT_NON_SHARED);
++                environ.stacks.reachable = false;
++                return Ok(());
++            }
++            let result = environ.translate_struct_atomic(
++                builder,
++                type_index,
++                *field_index,
++                struct_ref,
++                AtomicFieldOp::Wait(queue, expected, timeout),
++            )?;
++            environ.stacks.pushn(result.as_slice());
++        }
++        Operator::ArrayWait { array_type_index } => {
++            let type_index = TypeIndex::from_u32(*array_type_index);
++            let (queue, index, expected, timeout) = environ.stacks.pop4();
++            let array_ref = environ.stacks.pop1();
++            if !environ.is_shared_type(type_index) {
++                environ.trap(builder, crate::TRAP_ATOMIC_WAIT_NON_SHARED);
++                environ.stacks.reachable = false;
++                return Ok(());
++            }
++            let result = environ.translate_array_atomic(
++                builder,
++                type_index,
++                array_ref,
++                index,
++                AtomicFieldOp::Wait(queue, expected, timeout),
++            )?;
++            environ.stacks.pushn(result.as_slice());
++        }
++        Operator::GlobalWait { global_index } => {
++            let index = GlobalIndex::from_u32(*global_index);
++            let (queue, expected, timeout) = environ.stacks.pop3();
++            if !environ.module.globals[index].shared {
++                environ.trap(builder, crate::TRAP_ATOMIC_WAIT_NON_SHARED);
++                environ.stacks.reachable = false;
++                return Ok(());
++            }
++            let addr = environ.global_addr(builder, index);
++            let result = environ.translate_waitqueue_wait(builder, queue, addr, expected, timeout);
++            environ.stacks.push1(result);
++        }
++        Operator::TableWait { table_index } => {
++            let table_index = TableIndex::from_u32(*table_index);
++            let (queue, index, expected, timeout) = environ.stacks.pop4();
++            if !environ.module.tables[table_index].shared {
++                environ.trap(builder, crate::TRAP_ATOMIC_WAIT_NON_SHARED);
++                environ.stacks.reachable = false;
++                return Ok(());
++            }
++            let addr = environ.table_elem_addr(builder, table_index, index);
++            let result = environ.translate_waitqueue_wait(builder, queue, addr, expected, timeout);
++            environ.stacks.push1(result);
++        }
++        Operator::MemoryWait32 { mem } | Operator::MemoryWait64 { mem } => {
++            let bytes: u8 = match op {
++                Operator::MemoryWait32 { .. } => 4,
++                _ => 8,
++            };
++            let memory_index = MemoryIndex::from_u32(*mem);
++            let (timeout, expected) = (environ.stacks.pop1(), environ.stacks.pop1());
++            if !environ.module.memories[memory_index].shared {
++                environ.stacks.popn(2);
++                environ.trap(builder, crate::TRAP_ATOMIC_WAIT_NON_SHARED);
++                environ.stacks.reachable = false;
++                return Ok(());
++            }
++            let align = bytes.trailing_zeros() as u8;
++            let memarg = MemArg {
++                align,
++                max_align: align,
++                offset: 0,
++                target: MemArgTarget::Memory(*mem),
++                ordering: None,
++            };
++            // Pops the address, which sits above the queue.
++            let (flags, _, addr) = unwrap_or_return_unreachable_state!(
++                environ,
++                prepare_atomic_addr(&memarg, bytes, None, builder, environ)?
++            );
++            // Probe the address where a fault is a wasm trap: bounds checks
++            // may rely on it faulting (guard pages, the Spectre guard).
++            let ty = builder.func.dfg.value_type(expected);
++            builder.ins().load(ty, flags, addr, 0);
++            let queue = environ.stacks.pop1();
++            let result = environ.translate_waitqueue_wait(builder, queue, addr, expected, timeout);
++            environ.stacks.push1(result);
++        }
+         Operator::RefI31Shared => {
+             let val = environ.stacks.pop1();
+             let i31ref = environ.translate_ref_i31(builder.cursor(), val)?;
+diff --git a/crates/environ/src/builtin.rs b/crates/environ/src/builtin.rs
+index c2c9418..b1ee614 100644
+--- a/crates/environ/src/builtin.rs
++++ b/crates/environ/src/builtin.rs
+@@ -29,6 +29,16 @@ macro_rules! foreach_builtin_function {
+             // Returns an index for wasm's `memory.atomic.wait64` instruction.
+             #[cfg(feature = "threads")]
+             memory_atomic_wait64(vmctx: vmctx, memory: u32, addr: u64, expected: u64, timeout: u64) -> u64;
++            // Waiter queues (shared-everything-threads). A queue is passed as
++            // its raw i31-tagged reference, a location as a checked address.
++            #[cfg(feature = "threads")]
++            waitqueue_new(vmctx: vmctx) -> u64;
++            #[cfg(feature = "threads")]
++            waitqueue_notify(vmctx: vmctx, queue: u32, count: u32) -> u64;
++            #[cfg(feature = "threads")]
++            waitqueue_wait32(vmctx: vmctx, queue: u32, addr: pointer, expected: u32, timeout: u64) -> u64;
++            #[cfg(feature = "threads")]
++            waitqueue_wait64(vmctx: vmctx, queue: u32, addr: pointer, expected: u64, timeout: u64) -> u64;
+             // Invoked when fuel has run out while executing a function.
+             out_of_gas(vmctx: vmctx) -> bool;
+             // Invoked when we reach a new epoch.
+@@ -426,6 +436,10 @@ impl BuiltinFunctionIndex {
+             (@get memory_atomic_notify u64) => (TrapSentinel::Negative);
+             (@get memory_atomic_wait32 u64) => (TrapSentinel::Negative);
+             (@get memory_atomic_wait64 u64) => (TrapSentinel::Negative);
++            (@get waitqueue_new u64) => (TrapSentinel::Negative);
++            (@get waitqueue_notify u64) => (TrapSentinel::Negative);
++            (@get waitqueue_wait32 u64) => (TrapSentinel::Negative);
++            (@get waitqueue_wait64 u64) => (TrapSentinel::Negative);
+ 
+             // GC allocation functions return a u32 which is zero to indicate a
+             // trap.
+diff --git a/crates/environ/src/compile/frame_table.rs b/crates/environ/src/compile/frame_table.rs
+index fbd6842..c4647d5 100644
+--- a/crates/environ/src/compile/frame_table.rs
++++ b/crates/environ/src/compile/frame_table.rs
+@@ -52,7 +52,8 @@ impl From<WasmValType> for FrameValType {
+             WasmValType::F64 => FrameValType::F64,
+             WasmValType::V128 => FrameValType::V128,
+             WasmValType::Ref(r) => match r.heap_type.top() {
+-                WasmHeapTopType::Any => FrameValType::AnyRef,
++                // A waitqueue is an i31-tagged reference, so it reads as one.
++                WasmHeapTopType::Any | WasmHeapTopType::Waitqueue => FrameValType::AnyRef,
+                 WasmHeapTopType::Extern => FrameValType::ExternRef,
+                 WasmHeapTopType::Func => FrameValType::FuncRef,
+                 WasmHeapTopType::Exn => FrameValType::ExnRef,
+diff --git a/crates/environ/src/compile/module_environ.rs b/crates/environ/src/compile/module_environ.rs
+index 211309f..1cbbdef 100644
+--- a/crates/environ/src/compile/module_environ.rs
++++ b/crates/environ/src/compile/module_environ.rs
+@@ -778,6 +778,8 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
+ 
+                 for (index, entry) in elements.into_iter().enumerate() {
+                     let wasmparser::Element {
++                        // Checked by the validator, and only matters to it.
++                        shared: _,
+                         kind,
+                         items,
+                         range: _,
+@@ -980,11 +982,18 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
+ 
+                 for (index, entry) in data.into_iter().enumerate() {
+                     let wasmparser::Data {
++                        shared,
+                         kind,
+                         data,
+                         range: _,
+                     } = entry?;
+                     let data_index = DataIndex::from_u32(index.try_into().unwrap());
++                    // The validator cannot check that shared functions only
++                    // refer to shared data segments, since the data section
++                    // comes after the code; the translation does.
++                    if shared {
++                        self.result.module.shared_data.insert(data_index);
++                    }
+                     match kind {
+                         DataKind::Active {
+                             memory_index,
+@@ -1804,7 +1813,8 @@ impl ModuleTranslation<'_> {
+                 WasmHeapTopType::Any
+                 | WasmHeapTopType::Extern
+                 | WasmHeapTopType::Cont
+-                | WasmHeapTopType::Exn => break,
++                | WasmHeapTopType::Exn
++                | WasmHeapTopType::Waitqueue => break,
+             }
+ 
+             // Function indices can be optimized here, but fully general
+diff --git a/crates/environ/src/fact.rs b/crates/environ/src/fact.rs
+index 06fb74d..0f51aae 100644
+--- a/crates/environ/src/fact.rs
++++ b/crates/environ/src/fact.rs
+@@ -386,6 +386,7 @@ impl<'a> Module<'a> {
+                 val_type: ValType::I32,
+                 mutable: true,
+                 shared: false,
++                thread_local: false,
+             },
+             CoreDef::InstanceFlags(*instance),
+         );
+@@ -915,6 +916,7 @@ impl<'a> Module<'a> {
+                     val_type: ValType::I64,
+                     mutable: true,
+                     shared: false,
++                    thread_local: false,
+                 },
+                 &ConstExpr::i64_const(0),
+             );
+diff --git a/crates/environ/src/module.rs b/crates/environ/src/module.rs
+index 541e8b5..9553342 100644
+--- a/crates/environ/src/module.rs
++++ b/crates/environ/src/module.rs
+@@ -257,6 +257,10 @@ pub struct Module {
+     /// [`ModuleTranslation::finalize_memory_init`] into the form used here.
+     pub runtime_data: TryPrimaryMap<RuntimeDataIndex, Range<u32>>,
+ 
++    /// The data segments marked `shared` (shared-everything-threads), which
++    /// are the only ones shared functions may refer to.
++    pub shared_data: alloc::collections::BTreeSet<DataIndex>,
++
+     /// Types declared in the wasm module.
+     pub types: TryPrimaryMap<TypeIndex, EngineOrModuleTypeIndex>,
+ 
+@@ -398,6 +402,7 @@ impl Module {
+             memory_initialization: Default::default(),
+             passive_elements: Default::default(),
+             runtime_data: Default::default(),
++            shared_data: Default::default(),
+             types: Default::default(),
+             num_imported_funcs: Default::default(),
+             num_imported_tables: Default::default(),
+@@ -771,6 +776,7 @@ impl TypeTrace for Module {
+             memory_initialization: _,
+             passive_elements: _,
+             runtime_data: _,
++            shared_data: _,
+             types,
+             num_imported_funcs: _,
+             num_imported_tables: _,
+@@ -827,6 +833,7 @@ impl TypeTrace for Module {
+             memory_initialization: _,
+             passive_elements: _,
+             runtime_data: _,
++            shared_data: _,
+             types,
+             num_imported_funcs: _,
+             num_imported_tables: _,
+diff --git a/crates/environ/src/types.rs b/crates/environ/src/types.rs
+index f336637..b61cf50 100644
+--- a/crates/environ/src/types.rs
++++ b/crates/environ/src/types.rs
+@@ -491,6 +491,12 @@ pub enum WasmHeapType {
+     ConcreteStruct(EngineOrModuleTypeIndex),
+     None,
+ 
++    // Waiter queues (shared-everything-threads). Only `(shared waitqueue)` is
++    // inhabited; a waitqueue is represented as an i31-tagged `VMGcRef` holding
++    // a process-wide key, never as an object in a GC heap.
++    Waitqueue,
++    NoWaitqueue,
++
+     /// The shared counterpart of an abstract type (the shared-everything-threads
+     /// proposal). Shared and unshared types are separate hierarchies, but a
+     /// shared reference is represented exactly as its unshared counterpart, so
+@@ -517,6 +523,8 @@ pub enum WasmAbstractHeapType {
+     Array,
+     Struct,
+     None,
++    Waitqueue,
++    NoWaitqueue,
+ }
+ 
+ impl WasmAbstractHeapType {
+@@ -538,6 +546,8 @@ impl WasmAbstractHeapType {
+             Self::Array => WasmHeapType::Array,
+             Self::Struct => WasmHeapType::Struct,
+             Self::None => WasmHeapType::None,
++            Self::Waitqueue => WasmHeapType::Waitqueue,
++            Self::NoWaitqueue => WasmHeapType::NoWaitqueue,
+         }
+     }
+ 
+@@ -559,6 +569,8 @@ impl WasmAbstractHeapType {
+             WasmHeapType::Array => Self::Array,
+             WasmHeapType::Struct => Self::Struct,
+             WasmHeapType::None => Self::None,
++            WasmHeapType::Waitqueue => Self::Waitqueue,
++            WasmHeapType::NoWaitqueue => Self::NoWaitqueue,
+             _ => return None,
+         })
+     }
+@@ -573,6 +585,7 @@ impl From<WasmHeapTopType> for WasmHeapType {
+             WasmHeapTopType::Func => Self::Func,
+             WasmHeapTopType::Cont => Self::Cont,
+             WasmHeapTopType::Exn => Self::Exn,
++            WasmHeapTopType::Waitqueue => Self::Waitqueue,
+         }
+     }
+ }
+@@ -586,6 +599,7 @@ impl From<WasmHeapBottomType> for WasmHeapType {
+             WasmHeapBottomType::NoFunc => Self::NoFunc,
+             WasmHeapBottomType::NoCont => Self::NoCont,
+             WasmHeapBottomType::NoExn => Self::NoExn,
++            WasmHeapBottomType::NoWaitqueue => Self::NoWaitqueue,
+         }
+     }
+ }
+@@ -612,6 +626,8 @@ impl fmt::Display for WasmHeapType {
+             Self::ConcreteExn(i) => write!(f, "exn {i}"),
+             Self::NoExn => write!(f, "noexn"),
+             Self::None => write!(f, "none"),
++            Self::Waitqueue => write!(f, "waitqueue"),
++            Self::NoWaitqueue => write!(f, "nowaitqueue"),
+             Self::Shared(t) => write!(f, "(shared {})", t.unshared()),
+         }
+     }
+@@ -644,6 +660,8 @@ impl TypeTrace for WasmHeapType {
+             | Self::Exn
+             | Self::NoExn
+             | Self::None
++            | Self::Waitqueue
++            | Self::NoWaitqueue
+             | Self::Shared(_) => Ok(()),
+         }
+     }
+@@ -674,6 +692,8 @@ impl TypeTrace for WasmHeapType {
+             | Self::Exn
+             | Self::NoExn
+             | Self::None
++            | Self::Waitqueue
++            | Self::NoWaitqueue
+             | Self::Shared(_) => Ok(()),
+         }
+     }
+@@ -699,6 +719,9 @@ impl WasmHeapType {
+             // `VMGcRef`s.
+             WasmHeapTopType::Any | WasmHeapTopType::Extern | WasmHeapTopType::Exn => true,
+ 
++            // Waitqueues are i31-tagged `VMGcRef`s.
++            WasmHeapTopType::Waitqueue => true,
++
+             // All `t <: (ref null func)` are not.
+             WasmHeapTopType::Func => false,
+             WasmHeapTopType::Cont => false,
+@@ -712,7 +735,9 @@ impl WasmHeapType {
+     /// GC heap?
+     #[inline]
+     pub fn is_vmgcref_type_and_not_i31(&self) -> bool {
+-        self.is_vmgcref_type() && self.unshared() != Self::I31
++        self.is_vmgcref_type()
++            && self.unshared() != Self::I31
++            && self.top() != WasmHeapTopType::Waitqueue
+     }
+ 
+     /// Is this heap type the top of its type hierarchy?
+@@ -749,6 +774,8 @@ impl WasmHeapType {
+             | WasmHeapType::Struct
+             | WasmHeapType::ConcreteStruct(_)
+             | WasmHeapType::None => WasmHeapTopType::Any,
++
++            WasmHeapType::Waitqueue | WasmHeapType::NoWaitqueue => WasmHeapTopType::Waitqueue,
+         }
+     }
+ 
+@@ -786,6 +813,10 @@ impl WasmHeapType {
+             | WasmHeapType::Struct
+             | WasmHeapType::ConcreteStruct(_)
+             | WasmHeapType::None => WasmHeapBottomType::None,
++
++            WasmHeapType::Waitqueue | WasmHeapType::NoWaitqueue => {
++                WasmHeapBottomType::NoWaitqueue
++            }
+         }
+     }
+ }
+@@ -803,6 +834,8 @@ pub enum WasmHeapTopType {
+     Exn,
+     /// The common supertype of all continuation references.
+     Cont,
++    /// The common supertype of all waiter queues (shared-everything-threads).
++    Waitqueue,
+ }
+ 
+ /// A bottom heap type.
+@@ -818,6 +851,8 @@ pub enum WasmHeapBottomType {
+     NoExn,
+     /// The common subtype of all continuation references.
+     NoCont,
++    /// The common subtype of all waiter queues (shared-everything-threads).
++    NoWaitqueue,
+ }
+ 
+ /// WebAssembly function type -- equivalent of `wasmparser`'s FuncType.
+@@ -1994,6 +2029,9 @@ pub struct Global {
+     /// Whether threads share the global (shared-everything-threads); an
+     /// unshared global is per thread where threads run one instance.
+     pub shared: bool,
++    /// Whether every thread has its own value (a `thread_local` global of
++    /// shared-everything-threads); never set together with `shared`.
++    pub thread_local: bool,
+ }
+ 
+ impl TypeTrace for Global {
+@@ -2005,6 +2043,7 @@ impl TypeTrace for Global {
+             wasm_ty,
+             mutability: _,
+             shared: _,
++            thread_local: _,
+         } = self;
+         wasm_ty.trace(func)
+     }
+@@ -2017,6 +2056,7 @@ impl TypeTrace for Global {
+             wasm_ty,
+             mutability: _,
+             shared: _,
++            thread_local: _,
+         } = self;
+         wasm_ty.trace_mut(func)
+     }
+@@ -2166,6 +2206,7 @@ pub enum ConstOp {
+     },
+     ExternConvertAny,
+     AnyConvertExtern,
++    WaitqueueNew,
+ }
+ 
+ impl ConstOp {
+@@ -2215,6 +2256,7 @@ impl ConstOp {
+             },
+             O::ExternConvertAny => Self::ExternConvertAny,
+             O::AnyConvertExtern => Self::AnyConvertExtern,
++            O::WaitqueueNew => Self::WaitqueueNew,
+             op => {
+                 return Err(wasm_unsupported!(
+                     "unsupported opcode in const expression at offset {offset:#x}: {op:?}",
+@@ -2281,6 +2323,7 @@ impl ConstOp {
+             },
+             ConstOp::ExternConvertAny => Operator::ExternConvertAny,
+             ConstOp::AnyConvertExtern => Operator::AnyConvertExtern,
++            ConstOp::WaitqueueNew => Operator::WaitqueueNew,
+         }
+     }
+ 
+@@ -2312,6 +2355,9 @@ impl ConstOp {
+             | ConstOp::ArrayNew { .. }
+             | ConstOp::ArrayNewDefault { .. }
+             | ConstOp::ArrayNewFixed { .. } => true,
++
++            // Traps once every key has been handed out.
++            ConstOp::WaitqueueNew => true,
+         }
+     }
+ }
+@@ -2664,6 +2710,7 @@ pub trait TypeConvert {
+             wasm_ty: self.convert_valtype(ty.content_type)?,
+             mutability: ty.mutable,
+             shared: ty.shared,
++            thread_local: ty.thread_local,
+         })
+     }
+ 
+@@ -2816,6 +2863,8 @@ pub trait TypeConvert {
+                 wasmparser::AbstractHeapType::NoCont => WasmHeapType::NoCont,
+                 wasmparser::AbstractHeapType::Exn => WasmHeapType::Exn,
+                 wasmparser::AbstractHeapType::NoExn => WasmHeapType::NoExn,
++                wasmparser::AbstractHeapType::Waitqueue => WasmHeapType::Waitqueue,
++                wasmparser::AbstractHeapType::NoWaitqueue => WasmHeapType::NoWaitqueue,
+             },
+             wasmparser::HeapType::Abstract { ty, shared: true } => {
+                 let unshared = self.convert_heap_type(wasmparser::HeapType::Abstract { ty, shared: false })?;
+diff --git a/crates/fuzzing/src/generators/gc_access.rs b/crates/fuzzing/src/generators/gc_access.rs
+index bf078dc..e4cd283 100644
+--- a/crates/fuzzing/src/generators/gc_access.rs
++++ b/crates/fuzzing/src/generators/gc_access.rs
+@@ -526,6 +526,7 @@ impl<'a> Emitter<'a> {
+                     val_type: self.obj_ref_type_non_null(),
+                     mutable: false,
+                     shared: false,
++                    thread_local: false,
+                 },
+                 &self.obj_const_expr(self.cfg.creation_value),
+             );
+@@ -543,6 +544,7 @@ impl<'a> Emitter<'a> {
+                         }),
+                         mutable: true,
+                         shared: false,
++                        thread_local: false,
+                     },
+                     &ConstExpr::ref_null(wasm_encoder::HeapType::Concrete(fi)),
+                 );
+@@ -558,6 +560,7 @@ impl<'a> Emitter<'a> {
+                         }),
+                         mutable: true,
+                         shared: false,
++                        thread_local: false,
+                     },
+                     &ConstExpr::ref_null(wasm_encoder::HeapType::Concrete(fi)),
+                 );
+diff --git a/crates/fuzzing/src/generators/gc_ops/ops.rs b/crates/fuzzing/src/generators/gc_ops/ops.rs
+index 11a1269..d1a3ff8 100644
+--- a/crates/fuzzing/src/generators/gc_ops/ops.rs
++++ b/crates/fuzzing/src/generators/gc_ops/ops.rs
+@@ -109,6 +109,7 @@ fn null_ref_global(globals: &mut GlobalSection, heap_type: HeapType) -> u32 {
+             }),
+             mutable: true,
+             shared: false,
++            thread_local: false,
+         },
+         &ConstExpr::ref_null(heap_type),
+     );
+diff --git a/crates/fuzzing/src/generators/stacks.rs b/crates/fuzzing/src/generators/stacks.rs
+index 48071cd..bc3e27d 100644
+--- a/crates/fuzzing/src/generators/stacks.rs
++++ b/crates/fuzzing/src/generators/stacks.rs
+@@ -204,6 +204,7 @@ impl Stacks {
+                 val_type: wasm_encoder::ValType::I32,
+                 mutable: true,
+                 shared: false,
++                thread_local: false,
+             },
+             &wasm_encoder::ConstExpr::i32_const(0),
+         );
+@@ -213,6 +214,7 @@ impl Stacks {
+                 val_type: wasm_encoder::ValType::I32,
+                 mutable: true,
+                 shared: false,
++                thread_local: false,
+             },
+             &wasm_encoder::ConstExpr::i32_const(0),
+         );
+diff --git a/crates/wasi-preview1-component-adapter/build.rs b/crates/wasi-preview1-component-adapter/build.rs
+index 38de08f..e7bf09b 100644
+--- a/crates/wasi-preview1-component-adapter/build.rs
++++ b/crates/wasi-preview1-component-adapter/build.rs
+@@ -94,6 +94,7 @@ fn build_raw_intrinsics() -> Vec<u8> {
+             val_type: ValType::I32,
+             mutable: true,
+             shared: false,
++            thread_local: false,
+         },
+         &ConstExpr::i32_const(0),
+     );
+@@ -103,6 +104,7 @@ fn build_raw_intrinsics() -> Vec<u8> {
+             val_type: ValType::I32,
+             mutable: true,
+             shared: false,
++            thread_local: false,
+         },
+         &ConstExpr::i32_const(0),
+     );
+diff --git a/crates/wasmtime/src/config.rs b/crates/wasmtime/src/config.rs
+index 394e276..09a36a5 100644
+--- a/crates/wasmtime/src/config.rs
++++ b/crates/wasmtime/src/config.rs
+@@ -5582,3 +5582,23 @@ impl Engine {
+         Vec::new().into_iter()
+     }
+ }
++
++/// Waits and notifies on waiter queues (shared-everything-threads) on behalf
++/// of a store; see [`Store::set_waitqueue_parker`](crate::Store::set_waitqueue_parker).
++#[cfg(all(feature = "runtime", feature = "threads"))]
++pub trait WaitqueueParker: Send + Sync + 'static {
++    /// Waits on the queue `key`. `still_expected` must run under the lock
++    /// that [`notify`](Self::notify) takes, before the waiter is enqueued; if
++    /// it returns false this resolves to 1 at once. Otherwise it resolves to 0
++    /// when notified, or to 2 once `timeout` (if any) has passed. An error
++    /// (such as the embedder stopping the program) traps the waiting wasm.
++    fn wait<'a>(
++        &'a self,
++        key: u64,
++        still_expected: Box<dyn FnOnce() -> bool + Send + 'a>,
++        timeout: Option<core::time::Duration>,
++    ) -> core::pin::Pin<Box<dyn core::future::Future<Output = Result<u32>> + Send + 'a>>;
++
++    /// Wakes up to `count` waiters of the queue `key`, returning how many.
++    fn notify(&self, key: u64, count: u32) -> u32;
++}
+diff --git a/crates/wasmtime/src/runtime/coredump.rs b/crates/wasmtime/src/runtime/coredump.rs
+index 8f76624..b4dfc20 100644
+--- a/crates/wasmtime/src/runtime/coredump.rs
++++ b/crates/wasmtime/src/runtime/coredump.rs
+@@ -191,6 +191,13 @@ impl WasmCoreDump {
+                         HeapTopType::Any => {
+                             wasm_encoder::ValType::Ref(wasm_encoder::RefType::ANYREF)
+                         }
++                        HeapTopType::Waitqueue => {
++                            wasm_encoder::ValType::Ref(wasm_encoder::RefType::new_abstract(
++                                wasm_encoder::AbstractHeapType::Waitqueue,
++                                true,
++                                true,
++                            ))
++                        }
+                         HeapTopType::Exn => {
+                             wasm_encoder::ValType::Ref(wasm_encoder::RefType::EXNREF)
+                         }
+@@ -236,6 +243,7 @@ impl WasmCoreDump {
+                         val_type,
+                         mutable,
+                         shared: false,
++                        thread_local: false,
+                     },
+                     &init,
+                 );
+diff --git a/crates/wasmtime/src/runtime/externals/global.rs b/crates/wasmtime/src/runtime/externals/global.rs
+index 61b3d9c..c39fc97 100644
+--- a/crates/wasmtime/src/runtime/externals/global.rs
++++ b/crates/wasmtime/src/runtime/externals/global.rs
+@@ -252,7 +252,13 @@ impl Global {
+ 
+                         HeapType::NoExn => Ref::Exn(None),
+ 
+-                        HeapType::None => Ref::Any(None),
++                        HeapType::None | HeapType::NoWaitqueue => Ref::Any(None),
++
++                        // The host sees a waitqueue as the i31 key it is.
++                        HeapType::Waitqueue => definition
++                            .as_gc_ref()
++                            .map(|r| Unrooted::<AnyRef>::new(store, r))
++                            .into(),
+                     };
+                     debug_assert!(
+                         ref_ty.is_nullable() || !reference.is_null(),
+@@ -417,6 +423,7 @@ impl Global {
+                     mutability: true,
+                     wasm_ty: wasmtime_environ::WasmValType::I32,
+                     shared: false,
++                    thread_local: false,
+                 };
+                 &TY
+             }
+diff --git a/crates/wasmtime/src/runtime/externals/table.rs b/crates/wasmtime/src/runtime/externals/table.rs
+index 0fdcad9..ef833a8 100644
+--- a/crates/wasmtime/src/runtime/externals/table.rs
++++ b/crates/wasmtime/src/runtime/externals/table.rs
+@@ -264,7 +264,8 @@ impl Table {
+                     HeapTopType::Extern => {
+                         Ref::from(gc_ref.map(|r| Unrooted::<ExternRef>::new(store, r)))
+                     }
+-                    HeapTopType::Any => {
++                    // The host sees a waitqueue as the i31 key it is.
++                    HeapTopType::Any | HeapTopType::Waitqueue => {
+                         Ref::from(gc_ref.map(|r| Unrooted::<AnyRef>::new(store, r)))
+                     }
+                     HeapTopType::Exn => {
+@@ -634,7 +635,9 @@ impl Table {
+ fn element_type(ty: &TableType) -> TableElementType {
+     match ty.element().heap_type().top() {
+         HeapTopType::Func => TableElementType::Func,
+-        HeapTopType::Exn | HeapTopType::Extern | HeapTopType::Any => TableElementType::GcRef,
++        HeapTopType::Exn | HeapTopType::Extern | HeapTopType::Any | HeapTopType::Waitqueue => {
++            TableElementType::GcRef
++        }
+         HeapTopType::Cont => TableElementType::Cont,
+     }
+ }
+diff --git a/crates/wasmtime/src/runtime/gc/enabled/arrayref.rs b/crates/wasmtime/src/runtime/gc/enabled/arrayref.rs
+index 5076441..f608b12 100644
+--- a/crates/wasmtime/src/runtime/gc/enabled/arrayref.rs
++++ b/crates/wasmtime/src/runtime/gc/enabled/arrayref.rs
+@@ -1104,6 +1104,11 @@ unsafe impl WasmTy for Rooted<ArrayRef> {
+     ) -> Result<()> {
+         match &ty.unshared() {
+             HeapType::Shared(_) => unreachable!("unshared() is never Shared"),
++            HeapType::Waitqueue | HeapType::NoWaitqueue => bail!(
++                "type mismatch: expected {}, found an {}ref",
++                ty,
++                if true { "array" } else { "struct" }
++            ),
+             HeapType::Any | HeapType::Eq | HeapType::Array => Ok(()),
+             HeapType::ConcreteArray(ty) => self.ensure_matches_ty(store, ty),
+ 
+@@ -1204,6 +1209,11 @@ unsafe impl WasmTy for OwnedRooted<ArrayRef> {
+     ) -> Result<()> {
+         match &ty.unshared() {
+             HeapType::Shared(_) => unreachable!("unshared() is never Shared"),
++            HeapType::Waitqueue | HeapType::NoWaitqueue => bail!(
++                "type mismatch: expected {}, found an {}ref",
++                ty,
++                if true { "array" } else { "struct" }
++            ),
+             HeapType::Any | HeapType::Eq | HeapType::Array => Ok(()),
+             HeapType::ConcreteArray(ty) => self.ensure_matches_ty(store, ty),
+ 
+diff --git a/crates/wasmtime/src/runtime/gc/enabled/structref.rs b/crates/wasmtime/src/runtime/gc/enabled/structref.rs
+index 841551b..f2448d8 100644
+--- a/crates/wasmtime/src/runtime/gc/enabled/structref.rs
++++ b/crates/wasmtime/src/runtime/gc/enabled/structref.rs
+@@ -688,6 +688,11 @@ unsafe impl WasmTy for Rooted<StructRef> {
+     ) -> Result<()> {
+         match &ty.unshared() {
+             HeapType::Shared(_) => unreachable!("unshared() is never Shared"),
++            HeapType::Waitqueue | HeapType::NoWaitqueue => bail!(
++                "type mismatch: expected {}, found an {}ref",
++                ty,
++                if false { "array" } else { "struct" }
++            ),
+             HeapType::Any | HeapType::Eq | HeapType::Struct => Ok(()),
+             HeapType::ConcreteStruct(ty) => self.ensure_matches_ty(store, ty),
+ 
+@@ -788,6 +793,11 @@ unsafe impl WasmTy for OwnedRooted<StructRef> {
+     ) -> Result<()> {
+         match &ty.unshared() {
+             HeapType::Shared(_) => unreachable!("unshared() is never Shared"),
++            HeapType::Waitqueue | HeapType::NoWaitqueue => bail!(
++                "type mismatch: expected {}, found an {}ref",
++                ty,
++                if false { "array" } else { "struct" }
++            ),
+             HeapType::Any | HeapType::Eq | HeapType::Struct => Ok(()),
+             HeapType::ConcreteStruct(ty) => self.ensure_matches_ty(store, ty),
+ 
+diff --git a/crates/wasmtime/src/runtime/store.rs b/crates/wasmtime/src/runtime/store.rs
+index 519c8a8..df20e71 100644
+--- a/crates/wasmtime/src/runtime/store.rs
++++ b/crates/wasmtime/src/runtime/store.rs
+@@ -574,6 +574,9 @@ pub struct StoreOpaque {
+     // until the reserve is empty.
+     fuel_reserve: u64,
+     pub(crate) fuel_yield_interval: Option<NonZeroU64>,
++    /// Parks waits on waiter queues instead of blocking the OS thread.
++    #[cfg(feature = "threads")]
++    pub(crate) waitqueue_parker: Option<Arc<dyn crate::WaitqueueParker>>,
+     /// Indexed data within this `Store`, used to store information about
+     /// globals, functions, memories, etc.
+     store_data: StoreData,
+@@ -981,6 +984,8 @@ impl<T> Store<T> {
+             async_state: Default::default(),
+             fuel_reserve: 0,
+             fuel_yield_interval: None,
++            #[cfg(feature = "threads")]
++            waitqueue_parker: None,
+             store_data,
+             traitobj: StorePtr(None),
+             default_caller_vmctx: SendSyncPtr::new(NonNull::dangling()),
+@@ -1374,6 +1379,18 @@ impl<T> Store<T> {
+         self.inner.epoch_deadline_trap();
+     }
+ 
++    /// Parks this store's waits on waiter queues (shared-everything-threads)
++    /// with `parker` instead of blocking the OS thread.
++    ///
++    /// A runtime that runs many wasm threads on few OS threads uses this to
++    /// park a waiting thread as a future, which needs an async entry point.
++    /// Every store whose wasm shares queues must use the same parker, so that
++    /// a notify reaches every waiter.
++    #[cfg(feature = "threads")]
++    pub fn set_waitqueue_parker(&mut self, parker: Arc<dyn crate::WaitqueueParker>) {
++        self.inner.waitqueue_parker = Some(parker);
++    }
++
+     /// Configures epoch-deadline expiration to invoke a custom callback
+     /// function.
+     ///
+diff --git a/crates/wasmtime/src/runtime/trampoline/global.rs b/crates/wasmtime/src/runtime/trampoline/global.rs
+index 9bd4035..4788938 100644
+--- a/crates/wasmtime/src/runtime/trampoline/global.rs
++++ b/crates/wasmtime/src/runtime/trampoline/global.rs
+@@ -24,6 +24,7 @@ pub fn generate_global_export(
+             Mutability::Var => true,
+         },
+         shared: ty.is_shared(),
++        thread_local: ty.is_thread_local(),
+     };
+     let ctx = StoreBox::new(VMHostGlobalContext {
+         ty: global,
+diff --git a/crates/wasmtime/src/runtime/types.rs b/crates/wasmtime/src/runtime/types.rs
+index 1082da6..c987b53 100644
+--- a/crates/wasmtime/src/runtime/types.rs
++++ b/crates/wasmtime/src/runtime/types.rs
+@@ -829,6 +829,13 @@ pub enum HeapType {
+     /// This is the bottom type for the exception objects type hierarchy.
+     NoExn,
+ 
++    /// The `waitqueue` heap type (shared-everything-threads): a queue that
++    /// threads wait on and notify. Only `(shared waitqueue)` is inhabited.
++    Waitqueue,
++
++    /// The `nowaitqueue` heap type, the bottom of the waitqueue hierarchy.
++    NoWaitqueue,
++
+     /// The shared counterpart of an abstract heap type (the
+     /// shared-everything-threads proposal). Shared types form hierarchies of
+     /// their own, parallel to the unshared ones.
+@@ -848,6 +855,8 @@ pub enum HeapTopType {
+     Exn,
+     /// The common supertype of all continuation references.
+     Cont,
++    /// The common supertype of all waiter queues.
++    Waitqueue,
+ }
+ 
+ /// A bottom heap type.
+@@ -863,6 +872,8 @@ pub enum HeapBottomType {
+     NoExn,
+     /// The common subtype of all continuation references.
+     NoCont,
++    /// The common subtype of all waiter queues.
++    NoWaitqueue,
+ }
+ 
+ impl From<HeapTopType> for HeapType {
+@@ -873,6 +884,7 @@ impl From<HeapTopType> for HeapType {
+             HeapTopType::Func => Self::Func,
+             HeapTopType::Exn => Self::Exn,
+             HeapTopType::Cont => Self::Cont,
++            HeapTopType::Waitqueue => Self::Waitqueue,
+         }
+     }
+ }
+@@ -885,6 +897,7 @@ impl From<HeapBottomType> for HeapType {
+             HeapBottomType::NoFunc => Self::NoFunc,
+             HeapBottomType::NoExn => Self::NoExn,
+             HeapBottomType::NoCont => Self::NoCont,
++            HeapBottomType::NoWaitqueue => Self::NoWaitqueue,
+         }
+     }
+ }
+@@ -911,6 +924,8 @@ impl Display for HeapType {
+             HeapType::NoCont => write!(f, "nocont"),
+             HeapType::Exn => write!(f, "exn"),
+             HeapType::NoExn => write!(f, "noexn"),
++            HeapType::Waitqueue => write!(f, "waitqueue"),
++            HeapType::NoWaitqueue => write!(f, "nowaitqueue"),
+         }
+     }
+ }
+@@ -1118,6 +1133,8 @@ impl HeapType {
+             HeapType::Cont | HeapType::ConcreteCont(_) | HeapType::NoCont => HeapTopType::Cont,
+ 
+             HeapType::Exn | HeapType::NoExn => HeapTopType::Exn,
++
++            HeapType::Waitqueue | HeapType::NoWaitqueue => HeapTopType::Waitqueue,
+         }
+     }
+ 
+@@ -1125,9 +1142,13 @@ impl HeapType {
+     #[inline]
+     pub fn is_top(&self) -> bool {
+         match self {
+-            HeapType::Any | HeapType::Extern | HeapType::Func | HeapType::Cont | HeapType::Exn => {
+-                true
+-            }
++            HeapType::Any
++            | HeapType::Extern
++            | HeapType::Func
++            | HeapType::Cont
++            | HeapType::Exn
++            | HeapType::Waitqueue => true,
++            HeapType::Shared(_) => self.unshared().is_top(),
+             _ => false,
+         }
+     }
+@@ -1156,6 +1177,8 @@ impl HeapType {
+             HeapType::Cont | HeapType::ConcreteCont(_) | HeapType::NoCont => HeapBottomType::NoCont,
+ 
+             HeapType::Exn | HeapType::NoExn => HeapBottomType::NoExn,
++
++            HeapType::Waitqueue | HeapType::NoWaitqueue => HeapBottomType::NoWaitqueue,
+         }
+     }
+ 
+@@ -1167,7 +1190,9 @@ impl HeapType {
+             | HeapType::NoExtern
+             | HeapType::NoFunc
+             | HeapType::NoCont
+-            | HeapType::NoExn => true,
++            | HeapType::NoExn
++            | HeapType::NoWaitqueue => true,
++            HeapType::Shared(_) => self.unshared().is_bottom(),
+             _ => false,
+         }
+     }
+@@ -1275,6 +1300,12 @@ impl HeapType {
+ 
+             (HeapType::Exn, HeapType::Exn) => true,
+             (HeapType::Exn, _) => false,
++
++            (HeapType::NoWaitqueue, HeapType::NoWaitqueue | HeapType::Waitqueue) => true,
++            (HeapType::NoWaitqueue, _) => false,
++
++            (HeapType::Waitqueue, HeapType::Waitqueue) => true,
++            (HeapType::Waitqueue, _) => false,
+         }
+     }
+ 
+@@ -1318,6 +1349,8 @@ impl HeapType {
+             | HeapType::Exn
+             | HeapType::NoExn
+             | HeapType::None
++            | HeapType::Waitqueue
++            | HeapType::NoWaitqueue
+             | HeapType::Shared(_) => true,
+             HeapType::ConcreteFunc(ty) => ty.comes_from_same_engine(engine),
+             HeapType::ConcreteArray(ty) => ty.comes_from_same_engine(engine),
+@@ -1354,6 +1387,8 @@ impl HeapType {
+             }
+             HeapType::Exn => WasmHeapType::Exn,
+             HeapType::NoExn => WasmHeapType::NoExn,
++            HeapType::Waitqueue => WasmHeapType::Waitqueue,
++            HeapType::NoWaitqueue => WasmHeapType::NoWaitqueue,
+             HeapType::Shared(t) => WasmHeapType::Shared(*t),
+         }
+     }
+@@ -1404,6 +1439,8 @@ impl HeapType {
+                 HeapType::Exn
+             }
+             WasmHeapType::NoExn => HeapType::NoExn,
++            WasmHeapType::Waitqueue => HeapType::Waitqueue,
++            WasmHeapType::NoWaitqueue => HeapType::NoWaitqueue,
+         }
+     }
+ 
+@@ -1438,6 +1475,8 @@ impl HeapType {
+                 A::Array => HeapType::Array,
+                 A::Struct => HeapType::Struct,
+                 A::None => HeapType::None,
++                A::Waitqueue => HeapType::Waitqueue,
++                A::NoWaitqueue => HeapType::NoWaitqueue,
+             },
+             t => t.clone(),
+         }
+@@ -1464,7 +1503,9 @@ impl HeapType {
+             | HeapType::NoCont
+             | HeapType::Exn
+             | HeapType::NoExn
+-            | HeapType::None => None,
++            | HeapType::None
++            | HeapType::Waitqueue
++            | HeapType::NoWaitqueue => None,
+         }
+     }
+ 
+@@ -1472,6 +1513,8 @@ impl HeapType {
+     pub(crate) fn is_vmgcref_type(&self) -> bool {
+         match self.top() {
+             HeapTopType::Any | HeapTopType::Extern | HeapTopType::Exn => true,
++            // An i31-tagged key, never an object.
++            HeapTopType::Waitqueue => true,
+             HeapTopType::Func | HeapTopType::Cont => false,
+         }
+     }
+@@ -1483,7 +1526,12 @@ impl HeapType {
+         self.is_vmgcref_type()
+             && !matches!(
+                 self.unshared(),
+-                HeapType::I31 | HeapType::NoExtern | HeapType::NoFunc | HeapType::None
++                HeapType::I31
++                    | HeapType::NoExtern
++                    | HeapType::NoFunc
++                    | HeapType::None
++                    | HeapType::Waitqueue
++                    | HeapType::NoWaitqueue
+             )
+     }
+ 
+@@ -1496,7 +1544,7 @@ impl HeapType {
+             ConcreteStruct(ty) => Some(ty.registered_type),
+             ConcreteCont(ty) => Some(ty.registered_type),
+             Extern | NoExtern | Func | NoFunc | Any | Eq | I31 | Array | Struct | Cont | NoCont
+-            | Exn | NoExn | None => Option::None,
++            | Exn | NoExn | None | Waitqueue | NoWaitqueue => Option::None,
+         }
+     }
+ }
+@@ -3086,6 +3134,7 @@ pub struct GlobalType {
+     content: ValType,
+     mutability: Mutability,
+     shared: bool,
++    thread_local: bool,
+ }
+ 
+ impl GlobalType {
+@@ -3096,6 +3145,7 @@ impl GlobalType {
+             content,
+             mutability,
+             shared: false,
++            thread_local: false,
+         }
+     }
+ 
+@@ -3111,6 +3161,18 @@ impl GlobalType {
+         self.shared
+     }
+ 
++    /// The same type, with a value per thread or not (a `thread_local` global
++    /// of the shared-everything-threads proposal).
++    pub fn with_thread_local(mut self, thread_local: bool) -> GlobalType {
++        self.thread_local = thread_local;
++        self
++    }
++
++    /// Returns whether every thread has its own value of this global.
++    pub fn is_thread_local(&self) -> bool {
++        self.thread_local
++    }
++
+     /// Returns the value type of this global descriptor.
+     pub fn content(&self) -> &ValType {
+         &self.content
+@@ -3130,7 +3192,9 @@ impl GlobalType {
+         } else {
+             Mutability::Const
+         };
+-        GlobalType::new(ty, mutability).with_shared(global.shared)
++        GlobalType::new(ty, mutability)
++            .with_shared(global.shared)
++            .with_thread_local(global.thread_local)
+     }
+     /// Construct a new global import with this type’s default value.
+     ///
+diff --git a/crates/wasmtime/src/runtime/types/matching.rs b/crates/wasmtime/src/runtime/types/matching.rs
+index e365aad..7eb981f 100644
+--- a/crates/wasmtime/src/runtime/types/matching.rs
++++ b/crates/wasmtime/src/runtime/types/matching.rs
+@@ -120,6 +120,14 @@ fn global_ty(engine: &Engine, expected: &Global, actual: &Global) -> Result<()>
+         "mutable",
+         "immutable",
+     )?;
++    match_bool(expected.shared, actual.shared, "global", "shared", "unshared")?;
++    match_bool(
++        expected.thread_local,
++        actual.thread_local,
++        "global",
++        "thread_local",
++        "not thread_local",
++    )?;
+     Ok(())
+ }
+ 
+@@ -284,6 +292,11 @@ fn match_heap(
+ 
+         (H::None, H::None) => true,
+         (_, H::None) => false,
++
++        (H::Waitqueue | H::NoWaitqueue, H::Waitqueue) => true,
++        (_, H::Waitqueue) => false,
++        (H::NoWaitqueue, H::NoWaitqueue) => true,
++        (_, H::NoWaitqueue) => false,
+     };
+     if result {
+         Ok(())
+diff --git a/crates/wasmtime/src/runtime/values.rs b/crates/wasmtime/src/runtime/values.rs
+index 1f2d2b5..2f2e253 100644
+--- a/crates/wasmtime/src/runtime/values.rs
++++ b/crates/wasmtime/src/runtime/values.rs
+@@ -366,7 +366,10 @@ impl Val {
+                     HeapType::Exn => ExnRef::_from_raw(store, raw.get_exnref()).into(),
+                     HeapType::NoExn => Ref::Exn(None),
+ 
+-                    HeapType::None => Ref::Any(None),
++                    HeapType::None | HeapType::NoWaitqueue => Ref::Any(None),
++
++                    // The host sees a waitqueue as the i31 key it is.
++                    HeapType::Waitqueue => AnyRef::_from_raw(store, raw.get_anyref()).into(),
+                 };
+                 if !ref_ty.is_nullable() && ref_.is_null() {
+                     bail_bug!("a value of non-nullable type {ref_ty} is null");
+@@ -403,7 +406,7 @@ impl Val {
+                 store,
+                 raw.get_externref(),
+             )),
+-            HeapTopType::Any => {
++            HeapTopType::Any | HeapTopType::Waitqueue => {
+                 Ref::from(Unrooted::<AnyRef>::from_raw_u32(store, raw.get_anyref()))
+             }
+             HeapTopType::Exn => {
+@@ -1483,7 +1486,7 @@ impl Ref {
+     #[inline]
+     pub fn null(heap_type: &HeapType) -> Self {
+         match heap_type.top() {
+-            HeapTopType::Any => Ref::Any(None),
++            HeapTopType::Any | HeapTopType::Waitqueue => Ref::Any(None),
+             HeapTopType::Extern => Ref::Extern(None),
+             HeapTopType::Func => Ref::Func(None),
+             HeapTopType::Exn => Ref::Exn(None),
+@@ -1701,6 +1704,19 @@ impl Ref {
+         if self.is_null() && !ty.is_nullable() {
+             return Ok(false);
+         }
++        // The host sees a waitqueue as the i31 key it is, and only shared
++        // waitqueues have values.
++        if ty.heap_type().top() == HeapTopType::Waitqueue {
++            return Ok(match self {
++                Ref::Any(None) => true,
++                Ref::Any(Some(a)) => {
++                    matches!(ty.heap_type().unshared(), HeapType::Waitqueue)
++                        && ty.heap_type().is_shared()
++                        && a.try_gc_ref(store)?.is_i31()
++                }
++                _ => false,
++            });
++        }
+         // A null is the same in the shared and unshared hierarchies. A
+         // non-null value is shared only if its (concrete) type is.
+         if let Ref::Any(Some(a)) = self {
+diff --git a/crates/wasmtime/src/runtime/vm.rs b/crates/wasmtime/src/runtime/vm.rs
+index 5479de9..7f30888 100644
+--- a/crates/wasmtime/src/runtime/vm.rs
++++ b/crates/wasmtime/src/runtime/vm.rs
+@@ -88,6 +88,8 @@ mod vmcontext;
+ 
+ #[cfg(feature = "threads")]
+ mod parking_spot;
++#[cfg(feature = "threads")]
++pub mod waitqueue;
+ 
+ // Note that `debug_builtins` here is disabled with a feature or a lack of a
+ // native compilation backend because it's only here to assist in debugging
+diff --git a/crates/wasmtime/src/runtime/vm/gc/gc_ref.rs b/crates/wasmtime/src/runtime/vm/gc/gc_ref.rs
+index 1602248..aa172df 100644
+--- a/crates/wasmtime/src/runtime/vm/gc/gc_ref.rs
++++ b/crates/wasmtime/src/runtime/vm/gc/gc_ref.rs
+@@ -446,7 +446,9 @@ impl VMGcRef {
+                     HeapTopType::Extern => {
+                         Val::from(Unrooted::<ExternRef>::from_raw_u32(store, raw))
+                     }
+-                    HeapTopType::Any => Val::from(Unrooted::<AnyRef>::from_raw_u32(store, raw)),
++                    HeapTopType::Any | HeapTopType::Waitqueue => {
++                        Val::from(Unrooted::<AnyRef>::from_raw_u32(store, raw))
++                    }
+                     HeapTopType::Exn => Val::from(Unrooted::<ExnRef>::from_raw_u32(store, raw)),
+                     HeapTopType::Func => {
+                         let func_ref_id = match FuncRefTableId::from_raw(raw) {
+diff --git a/crates/wasmtime/src/runtime/vm/libcalls.rs b/crates/wasmtime/src/runtime/vm/libcalls.rs
+index 96641a0..d30e39d 100644
+--- a/crates/wasmtime/src/runtime/vm/libcalls.rs
++++ b/crates/wasmtime/src/runtime/vm/libcalls.rs
+@@ -70,6 +70,8 @@ use crate::vm::vmcontext::VMRawContObj;
+ use core::convert::Infallible;
+ #[cfg(feature = "threads")]
+ use core::time::Duration;
++#[cfg(feature = "threads")]
++use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
+ use wasmtime_core::math::WasmFloat;
+ use wasmtime_environ::{
+     CompiledTrap, DefinedMemoryIndex, DefinedTableIndex, PassiveElemIndex, RrCallKind, TableIndex,
+@@ -941,6 +943,76 @@ fn memory_atomic_wait64(
+         .atomic_wait64(addr_index, expected, timeout)? as u32)
+ }
+ 
++// `waitqueue.new` (shared-everything-threads).
++#[cfg(feature = "threads")]
++fn waitqueue_new(_store: &mut dyn VMStore, _instance: InstanceId) -> Result<u32, Trap> {
++    crate::runtime::vm::waitqueue::new_raw()
++}
++
++// `waitqueue.notify`.
++#[cfg(feature = "threads")]
++fn waitqueue_notify(
++    store: &mut dyn VMStore,
++    _instance: InstanceId,
++    queue: u32,
++    count: u32,
++) -> Result<u32, Trap> {
++    let key = crate::runtime::vm::waitqueue::key(queue)?;
++    Ok(match &store.waitqueue_parker {
++        Some(parker) => parker.notify(key, count),
++        None => crate::runtime::vm::waitqueue::notify_blocking(key, count),
++    })
++}
++
++// The waits on a waiter queue: `addr` is a shared location the compiled code
++// has already bounds- and alignment-checked.
++#[cfg(feature = "threads")]
++unsafe fn waitqueue_wait32(
++    store: &mut dyn VMStore,
++    _instance: InstanceId,
++    queue: u32,
++    addr: *mut u8,
++    expected: u32,
++    timeout: u64,
++) -> Result<u32> {
++    // SAFETY: see above; the location outlives the wait, which reads it only
++    // before parking.
++    let atomic: &'static AtomicU32 = unsafe { AtomicU32::from_ptr(addr.cast()) };
++    waitqueue_wait(store, queue, move || atomic.load(SeqCst) == expected, timeout)
++}
++
++#[cfg(feature = "threads")]
++unsafe fn waitqueue_wait64(
++    store: &mut dyn VMStore,
++    _instance: InstanceId,
++    queue: u32,
++    addr: *mut u8,
++    expected: u64,
++    timeout: u64,
++) -> Result<u32> {
++    // SAFETY: as in `waitqueue_wait32`.
++    let atomic: &'static AtomicU64 = unsafe { AtomicU64::from_ptr(addr.cast()) };
++    waitqueue_wait(store, queue, move || atomic.load(SeqCst) == expected, timeout)
++}
++
++#[cfg(feature = "threads")]
++fn waitqueue_wait(
++    store: &mut dyn VMStore,
++    queue: u32,
++    still_expected: impl FnOnce() -> bool + Send + 'static,
++    timeout: u64,
++) -> Result<u32> {
++    use crate::runtime::vm::waitqueue;
++    let key = waitqueue::key(queue)?;
++    let timeout = (timeout as i64 >= 0).then(|| Duration::from_nanos(timeout));
++    let Some(parker) = store.waitqueue_parker.clone() else {
++        return Ok(waitqueue::wait_blocking(key, still_expected, timeout));
++    };
++    block_on!(store, async move |_store, _asyncness| {
++        parker.wait(key, Box::new(still_expected), timeout).await
++    })?
++}
++
+ // Hook for when an instance runs out of fuel.
+ fn out_of_gas(store: &mut dyn VMStore, _instance: InstanceId) -> Result<()> {
+     let result = block_on!(store, async |store, _| {
+diff --git a/crates/wasmtime/src/runtime/vm/parking_spot.rs b/crates/wasmtime/src/runtime/vm/parking_spot.rs
+index 7d4a655..2e4ecff 100644
+--- a/crates/wasmtime/src/runtime/vm/parking_spot.rs
++++ b/crates/wasmtime/src/runtime/vm/parking_spot.rs
+@@ -194,6 +194,23 @@ impl ParkingSpot {
+     ///
+     /// Returns the number of threads that were actually unparked.
+     pub fn notify<T>(&self, addr: &T, n: u32) -> u32 {
++        self.notify_key(addr as *const _ as u64, n)
++    }
++
++    /// Same as `wait32`/`wait64`, for a caller-chosen key and check (a waiter
++    /// queue of shared-everything-threads, keyed by the queue).
++    pub fn wait_key(
++        &self,
++        key: u64,
++        validate: impl FnOnce() -> bool,
++        deadline: Option<Instant>,
++        waiter: &mut Waiter,
++    ) -> WaitResult {
++        self.wait(key, validate, deadline, waiter)
++    }
++
++    /// Same as `notify`, for a key given to `wait_key`.
++    pub fn notify_key(&self, key: u64, n: u32) -> u32 {
+         if n == 0 {
+             return 0;
+         }
+@@ -202,7 +219,7 @@ impl ParkingSpot {
+         // It's known here that `n > 0` so dequeue items until `unparked`
+         // equals `n` or the queue runs out. Each thread dequeued is signaled
+         // that it's been notified and then woken up.
+-        self.with_lot(addr, |spot| unsafe {
++        self.with_lot(key, |spot| unsafe {
+             while let Some(mut head) = spot.pop() {
+                 let head = head.as_mut();
+                 assert!(head.next.is_none());
+@@ -218,8 +235,7 @@ impl ParkingSpot {
+         unparked
+     }
+ 
+-    fn with_lot<T, F: FnMut(&mut Spot)>(&self, addr: &T, mut f: F) {
+-        let key = addr as *const _ as u64;
++    fn with_lot<F: FnMut(&mut Spot)>(&self, key: u64, mut f: F) {
+         let mut inner = self
+             .inner
+             .lock()
+diff --git a/crates/wasmtime/src/runtime/vm/table.rs b/crates/wasmtime/src/runtime/vm/table.rs
+index 6be49e5..40fddce 100644
+--- a/crates/wasmtime/src/runtime/vm/table.rs
++++ b/crates/wasmtime/src/runtime/vm/table.rs
+@@ -275,7 +275,10 @@ impl From<DynamicContTable> for Table {
+ pub(crate) fn wasm_to_table_type(ty: WasmRefType) -> TableElementType {
+     match ty.heap_type.top() {
+         WasmHeapTopType::Func => TableElementType::Func,
+-        WasmHeapTopType::Any | WasmHeapTopType::Extern => TableElementType::GcRef,
++        // Waitqueues are i31-tagged references.
++        WasmHeapTopType::Any | WasmHeapTopType::Extern | WasmHeapTopType::Waitqueue => {
++            TableElementType::GcRef
++        }
+         WasmHeapTopType::Cont => TableElementType::Cont,
+         WasmHeapTopType::Exn => TableElementType::GcRef,
+     }
+diff --git a/crates/wasmtime/src/runtime/vm/waitqueue.rs b/crates/wasmtime/src/runtime/vm/waitqueue.rs
+new file mode 100644
+index 0000000..2e1afb8
+--- /dev/null
++++ b/crates/wasmtime/src/runtime/vm/waitqueue.rs
+@@ -0,0 +1,61 @@
++//! Waiter queues of the shared-everything-threads proposal.
++//!
++//! A queue is an i31-tagged reference to a process-wide key, so it is valid in
++//! every store and thread without a shared GC heap. Without a
++//! [`WaitqueueParker`](crate::WaitqueueParker) a wait blocks the OS thread on
++//! a process-wide `ParkingSpot`.
++
++use crate::prelude::*;
++use crate::runtime::vm::parking_spot::{ParkingSpot, Waiter};
++use crate::runtime::vm::{I31, VMGcRef, WaitResult};
++use crate::Trap;
++use std::cell::RefCell;
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicU32, Ordering};
++use std::time::{Duration, Instant};
++
++/// The next key to hand out. Key 0 is never used, so a queue is never the
++/// same i31 as `ref.i31 0`'s reference; keys must fit in an i31.
++static NEXT_KEY: AtomicU32 = AtomicU32::new(1);
++const MAX_KEY: u32 = (1 << 31) - 1;
++
++thread_local! {
++    static WAITER: RefCell<Waiter> = const { RefCell::new(Waiter::new()) };
++}
++
++fn spot() -> &'static ParkingSpot {
++    static SPOT: OnceLock<ParkingSpot> = OnceLock::new();
++    SPOT.get_or_init(ParkingSpot::default)
++}
++
++/// A fresh queue, as its raw i31-tagged reference.
++pub fn new_raw() -> Result<u32, Trap> {
++    let key = NEXT_KEY
++        .try_update(Ordering::Relaxed, Ordering::Relaxed, |k| {
++            (k <= MAX_KEY).then_some(k + 1)
++        })
++        .map_err(|_| Trap::AllocationTooLarge)?;
++    Ok(VMGcRef::from_i31(I31::wrapping_u32(key)).as_raw_u32())
++}
++
++/// The key of the queue `raw`, trapping on null.
++pub fn key(raw: u32) -> Result<u64, Trap> {
++    let r = VMGcRef::from_raw_u32(raw).ok_or(Trap::NullReference)?;
++    Ok(u64::from(r.as_i31().unwrap().get_u32()))
++}
++
++/// Blocks the OS thread on `key` while `validate` holds.
++pub fn wait_blocking(key: u64, validate: impl FnOnce() -> bool, timeout: Option<Duration>) -> u32 {
++    let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
++    let result = WAITER.with(|w| spot().wait_key(key, validate, deadline, &mut w.borrow_mut()));
++    match result {
++        WaitResult::Ok => 0,
++        WaitResult::Mismatch => 1,
++        WaitResult::TimedOut => 2,
++    }
++}
++
++/// Wakes up to `count` threads blocked on `key` by `wait_blocking`.
++pub fn notify_blocking(key: u64, count: u32) -> u32 {
++    spot().notify_key(key, count)
++}
+diff --git a/tests/misc_testsuite/shared-everything-threads/atomic-values.wast b/tests/misc_testsuite/shared-everything-threads/atomic-values.wast
+index 3b342df..6253905 100644
+--- a/tests/misc_testsuite/shared-everything-threads/atomic-values.wast
++++ b/tests/misc_testsuite/shared-everything-threads/atomic-values.wast
+@@ -27,8 +27,15 @@
+     (global.atomic.rmw.cmpxchg acqrel $g64 (i64.const 0x1_0000_0001) (i64.const -1))
+     (global.atomic.get acqrel $g64))
+ 
+-  ;; TODO(greent): an eqref global's xchg and cmpxchg once wasmparser accepts
+-  ;; shared reference types in the global atomics.
++  (global $gref (shared mut (ref null (shared eq))) (ref.null (shared eq)))
++  (func (export "gref") (result i32 i32 i32 i32)
++    (ref.is_null
++      (global.atomic.rmw.xchg seqcst $gref (ref.i31_shared (i32.const 1))))
++    (i31.get_s (ref.cast (ref (shared i31))
++      (global.atomic.rmw.cmpxchg seqcst $gref (ref.i31_shared (i32.const 1)) (ref.i31_shared (i32.const 2)))))
++    (i31.get_s (ref.cast (ref (shared i31))
++      (global.atomic.rmw.cmpxchg seqcst $gref (ref.i31_shared (i32.const 7)) (ref.i31_shared (i32.const 3)))))
++    (i31.get_s (ref.cast (ref (shared i31)) (global.atomic.get seqcst $gref))))
+ )
+ 
+ (assert_return (invoke "g32-rmw")
+@@ -36,6 +43,7 @@
+   (i32.const 7) (i32.const 2) (i32.const 9) (i32.const 9))
+ (assert_return (invoke "g32") (i32.const 8))
+ (assert_return (invoke "g64-rmw") (i64.const 0x1_0000_0000) (i64.const 0x1_0000_0001) (i64.const -1))
++(assert_return (invoke "gref") (i32.const 1) (i32.const 1) (i32.const 2) (i32.const 2))
+ 
+ (module
+   (table $t shared 2 (ref null (shared eq)))
+diff --git a/tests/misc_testsuite/shared-everything-threads/thread-local.wast b/tests/misc_testsuite/shared-everything-threads/thread-local.wast
+new file mode 100644
+index 0000000..32a36c5
+--- /dev/null
++++ b/tests/misc_testsuite/shared-everything-threads/thread-local.wast
+@@ -0,0 +1,30 @@
++;;! shared_everything_threads = true
++;;! gc = true
++;;! threads = true
++;;! reference_types = true
++
++;; greent: `thread_local` globals. With one thread per instance they behave as
++;; ordinary globals, readable and writable from shared functions.
++
++(module
++  (type $f (shared (func (result i32))))
++  (global $tl (thread_local mut i32) (i32.const 0))
++  (global $tr (thread_local mut (ref null (shared any))) (ref.null (shared any)))
++  (func (export "bump") (type $f)
++    (global.set $tl (i32.add (global.get $tl) (i32.const 1)))
++    (global.get $tl))
++  (func (export "ref") (type $f)
++    (global.set $tr (ref.i31_shared (i32.const 9)))
++    (i31.get_s (ref.cast (ref (shared i31)) (global.get $tr))))
++  (export "tl" (global $tl))
++)
++(assert_return (invoke "bump") (i32.const 1))
++(assert_return (invoke "bump") (i32.const 2))
++(assert_return (invoke "ref") (i32.const 9))
++
++;; An import must agree on `thread_local`.
++(register "m")
++(module (import "m" "tl" (global (thread_local mut i32))))
++(assert_unlinkable
++  (module (import "m" "tl" (global (mut i32))))
++  "incompatible import type")
+diff --git a/tests/misc_testsuite/shared-everything-threads/waitqueue.wast b/tests/misc_testsuite/shared-everything-threads/waitqueue.wast
+new file mode 100644
+index 0000000..a310439
+--- /dev/null
++++ b/tests/misc_testsuite/shared-everything-threads/waitqueue.wast
+@@ -0,0 +1,150 @@
++;;! shared_everything_threads = true
++;;! gc = true
++;;! threads = true
++;;! reference_types = true
++;;! multi_memory = true
++;;! bulk_memory = true
++
++;; greent: waiter queues within one thread. A wait whose value matches only
++;; returns by timing out; cross-thread wakeups are tested by greent's embed
++;; tests.
++
++(module
++  (type $s (shared (struct (field $i (mut i32)) (field $l (mut i64)) (field $r (mut (ref null (shared eq)))))))
++  (type $a (shared (array (mut i32))))
++  (type $u (struct (field (mut i32))))
++
++  (global $q (shared (ref (shared waitqueue))) (waitqueue.new))
++  (global $g32 (shared mut i32) (i32.const 5))
++  (global $g64 (shared mut i64) (i64.const 5))
++  (global $gref (shared mut (ref null (shared eq))) (ref.null (shared eq)))
++  (global $unshared (mut i32) (i32.const 0))
++  (table $t shared 1 (ref null (shared eq)))
++  (memory $m 1 1 shared)
++  (memory $um 1 1)
++
++  (func (export "notify-none") (result i32)
++    (waitqueue.notify (global.get $q) (i32.const 10)))
++  (func (export "notify-null") (result i32)
++    (waitqueue.notify (ref.null (shared waitqueue)) (i32.const 1)))
++  (func (export "wait-null") (result i32)
++    (global.wait $g32 (ref.null (shared waitqueue)) (i32.const 5) (i64.const 0)))
++
++  (func (export "global32") (param i32 i64) (result i32)
++    (global.wait $g32 (global.get $q) (local.get 0) (local.get 1)))
++  (func (export "global64") (param i64 i64) (result i32)
++    (global.wait $g64 (global.get $q) (local.get 0) (local.get 1)))
++  (func (export "global-ref-null") (param i64) (result i32)
++    (global.wait $gref (global.get $q) (ref.null (shared eq)) (local.get 0)))
++  (func (export "global-ref-i31") (param i32 i64) (result i32)
++    (global.atomic.set seqcst $gref (ref.i31_shared (i32.const 7)))
++    (global.wait $gref (global.get $q) (ref.i31_shared (local.get 0)) (local.get 1)))
++  (func (export "global-unshared") (result i32)
++    (global.wait $unshared (global.get $q) (i32.const 0) (i64.const 0)))
++
++  (func (export "table") (param i64) (result i32)
++    (table.wait $t (global.get $q) (i32.const 0) (ref.null (shared eq)) (local.get 0)))
++  (func (export "table-oob") (result i32)
++    (table.wait $t (global.get $q) (i32.const 1) (ref.null (shared eq)) (i64.const 0)))
++
++  (func (export "memory32") (param i32 i32 i64) (result i32)
++    (i32.store $m (i32.const 8) (i32.const 3))
++    (memory.wait32 $m (global.get $q) (local.get 0) (local.get 1) (local.get 2)))
++  (func (export "memory64") (param i32 i64 i64) (result i32)
++    (i64.store $m (i32.const 16) (i64.const 3))
++    (memory.wait64 $m (global.get $q) (local.get 0) (local.get 1) (local.get 2)))
++  (func (export "memory-unshared") (result i32)
++    (memory.wait32 $um (global.get $q) (i32.const 0) (i32.const 0) (i64.const 0)))
++
++  (func (export "struct") (param i32 i64 i64) (result i32 i32 i32)
++    (local $s (ref $s))
++    (local.set $s (struct.new $s (i32.const 1) (i64.const 2) (ref.null (shared eq))))
++    (struct.wait $s $i (local.get $s) (global.get $q) (local.get 0) (local.get 2))
++    (struct.wait $s $l (local.get $s) (global.get $q) (local.get 1) (local.get 2))
++    (struct.wait $s $r (local.get $s) (global.get $q) (ref.i31_shared (i32.const 0)) (local.get 2)))
++  (func (export "struct-null") (result i32)
++    (struct.wait $s $i (ref.null $s) (global.get $q) (i32.const 0) (i64.const 0)))
++
++  (func (export "array") (param i32 i32 i64) (result i32)
++    (array.wait $a (array.new $a (i32.const 2) (i32.const 4)) (global.get $q)
++      (local.get 0) (local.get 1) (local.get 2)))
++)
++
++(assert_return (invoke "notify-none") (i32.const 0))
++(assert_trap (invoke "notify-null") "null reference")
++(assert_trap (invoke "wait-null") "null reference")
++
++;; 1: the value differs; 2: it matches and the timeout passes.
++(assert_return (invoke "global32" (i32.const 4) (i64.const -1)) (i32.const 1))
++(assert_return (invoke "global32" (i32.const 5) (i64.const 0)) (i32.const 2))
++(assert_return (invoke "global32" (i32.const 5) (i64.const 1000)) (i32.const 2))
++(assert_return (invoke "global64" (i64.const 6) (i64.const -1)) (i32.const 1))
++(assert_return (invoke "global64" (i64.const 5) (i64.const 0)) (i32.const 2))
++(assert_return (invoke "global-ref-null" (i64.const 0)) (i32.const 2))
++(assert_return (invoke "global-ref-i31" (i32.const 6) (i64.const -1)) (i32.const 1))
++(assert_return (invoke "global-ref-i31" (i32.const 7) (i64.const 0)) (i32.const 2))
++(assert_trap (invoke "global-unshared") "atomic wait on non-shared memory")
++
++(assert_return (invoke "table" (i64.const 0)) (i32.const 2))
++(assert_trap (invoke "table-oob") "out of bounds table access")
++
++(assert_return (invoke "memory32" (i32.const 8) (i32.const 2) (i64.const -1)) (i32.const 1))
++(assert_return (invoke "memory32" (i32.const 8) (i32.const 3) (i64.const 0)) (i32.const 2))
++(assert_trap (invoke "memory32" (i32.const 9) (i32.const 3) (i64.const 0)) "unaligned atomic")
++(assert_trap (invoke "memory32" (i32.const 65536) (i32.const 3) (i64.const 0)) "out of bounds memory access")
++(assert_return (invoke "memory64" (i32.const 16) (i64.const 2) (i64.const -1)) (i32.const 1))
++(assert_return (invoke "memory64" (i32.const 16) (i64.const 3) (i64.const 0)) (i32.const 2))
++(assert_trap (invoke "memory64" (i32.const 12) (i64.const 3) (i64.const 0)) "unaligned atomic")
++(assert_trap (invoke "memory-unshared") "atomic wait on non-shared memory")
++
++(assert_return (invoke "struct" (i32.const 0) (i64.const 0) (i64.const 0)) (i32.const 1) (i32.const 1) (i32.const 1))
++(assert_return (invoke "struct" (i32.const 1) (i64.const 2) (i64.const 0)) (i32.const 2) (i32.const 2) (i32.const 1))
++(assert_trap (invoke "struct-null") "null reference")
++
++(assert_return (invoke "array" (i32.const 3) (i32.const 1) (i64.const -1)) (i32.const 1))
++(assert_return (invoke "array" (i32.const 3) (i32.const 2) (i64.const 0)) (i32.const 2))
++(assert_trap (invoke "array" (i32.const 4) (i32.const 2) (i64.const 0)) "out of bounds array access")
++
++;; A wait on an unshared struct traps; validation only needs the field to be
++;; a waitable type.
++(module
++  (type $u (struct (field (mut i32))))
++  (global $q (shared (ref (shared waitqueue))) (waitqueue.new))
++  (func (export "unshared-struct") (result i32)
++    (struct.wait $u 0 (struct.new $u (i32.const 0)) (global.get $q) (i32.const 0) (i64.const 0)))
++)
++(assert_trap (invoke "unshared-struct") "atomic wait on non-shared memory")
++
++;; Waiter queues in tables and element segments.
++(module
++  (table $qs shared 2 (ref null (shared waitqueue)))
++  (elem $e shared (ref null (shared waitqueue)) (item (waitqueue.new)) (item (ref.null (shared waitqueue))))
++  (func (export "init") (result i32 i32)
++    (table.init $qs $e (i32.const 0) (i32.const 0) (i32.const 2))
++    (ref.is_null (table.get $qs (i32.const 0)))
++    (ref.is_null (table.get $qs (i32.const 1))))
++  (func (export "notify") (result i32)
++    (waitqueue.notify (table.get $qs (i32.const 0)) (i32.const 1)))
++)
++(assert_return (invoke "init") (i32.const 0) (i32.const 1))
++(assert_return (invoke "notify") (i32.const 0))
++
++;; Shared functions may only refer to shared data segments; the check happens
++;; at compilation, after the data section.
++(module
++  (memory $m 1 1 shared)
++  (data $d shared "\2a")
++  (func (export "load") (type $f) (result i32)
++    (memory.init $m $d (i32.const 0) (i32.const 0) (i32.const 1))
++    (i32.load8_u $m (i32.const 0)))
++  (type $f (shared (func (result i32))))
++)
++(assert_return (invoke "load") (i32.const 42))
++
++(assert_invalid
++  (module
++    (type $f (shared (func)))
++    (memory $m 1 1 shared)
++    (func (type $f) (data.drop $d))
++    (data $d "x"))
++  "shared functions cannot access unshared data segment")

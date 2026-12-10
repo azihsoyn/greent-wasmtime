@@ -453,6 +453,11 @@ pub struct Shared {
     /// With `shared_instance`: the main instance's `wasi_thread_start`.
     shared_start: OnceLock<SharedStart>,
     parker: Parker,
+    /// The run's waiter queues (shared-everything-threads), apart from
+    /// `parker`: queue keys and guest addresses are separate key spaces.
+    waitqueues: Parker,
+    /// Handed to every store of the run; made on the first store.
+    waitqueue_parker: OnceLock<Arc<RunWaitqueues>>,
     next_tid: Padded<AtomicI32>,
     /// First reason wins; any thread trapping or calling proc_exit ends the run.
     ending: OnceLock<Ending>,
@@ -825,6 +830,7 @@ impl Shared {
         // A waiter enqueues only after checking `stopped` under its shard's
         // lock, so it is either swept here or sees the flag.
         self.parker.wake_all();
+        self.waitqueues.wake_all();
         self.end(Ending::Stopped);
         // Without epoch checks in the code, a thread running wasm only stops
         // at a preemption; the ticker sends those only when other tasks wait.
@@ -843,6 +849,35 @@ impl Shared {
     }
 }
 
+/// Waits on waiter queues (shared-everything-threads) as futures on the run's
+/// own parker, so a waiting green thread frees its worker and `stop` wakes it.
+struct RunWaitqueues(&'static Shared);
+
+impl wasmtime::WaitqueueParker for RunWaitqueues {
+    fn wait<'a>(
+        &'a self,
+        key: u64,
+        still_expected: Box<dyn FnOnce() -> bool + Send + 'a>,
+        timeout: Option<Duration>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = wasmtime::Result<u32>> + Send + 'a>> {
+        let shared = self.0;
+        Box::pin(async move {
+            let waiter = WaiterHandle::new();
+            // Under the shard lock, which `stop` takes after setting the flag.
+            let check = move || !shared.stopped.load(Ordering::Relaxed) && still_expected();
+            let r = shared.waitqueues.wait(waiter.get(), key, check, timeout).await;
+            if shared.stopped.load(Ordering::Relaxed) {
+                return Err(stopped_error());
+            }
+            Ok(r as u32)
+        })
+    }
+
+    fn notify(&self, key: u64, count: u32) -> u32 {
+        self.0.waitqueues.notify(key, count)
+    }
+}
+
 fn stopped_error() -> wasmtime::Error {
     wasmtime::Error::new(Stopped)
 }
@@ -856,6 +891,7 @@ fn new_store(shared: &'static Shared, tid: i32, thread: Option<ThreadState>, rol
     };
     let host = Host { shared, local: LocalStats::default(), waiter: WaiterHandle::new(), tid, thread, role, seen_wake, limits };
     let mut store = Store::new(&shared.engine, host);
+    store.set_waitqueue_parker(shared.waitqueue_parker.get_or_init(|| Arc::new(RunWaitqueues(shared))).clone());
     if shared.max_memory_size.is_some() {
         // The memory is shared: each store sees its whole size.
         store.limiter(|host| &mut host.limits);
@@ -1496,6 +1532,8 @@ fn launch(
         pre: OnceLock::new(),
         shared_start: OnceLock::new(),
         parker: Parker::new(tuning.parker_shards),
+        waitqueues: Parker::new(tuning.parker_shards),
+        waitqueue_parker: OnceLock::new(),
         next_tid: Padded(AtomicI32::new(1)),
         ending: OnceLock::new(),
         exit_notify: Notify::new(),

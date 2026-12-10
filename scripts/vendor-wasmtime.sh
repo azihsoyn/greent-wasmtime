@@ -48,6 +48,30 @@ if [ -n "${VENDOR_COMMIT:-}" ]; then
   git -C "$dst" rm -r --quiet -f .github
   commit "Wasmtime $WASMTIME_REV"
 fi
+# The wasm-tools crates greent patches (the shared-everything-threads binary
+# and text formats, docs/17), at the versions Wasmtime's Cargo.lock pins.
+# `cargo vendor` downloads them and checks them against the crates.io index.
+# [patch.crates-io] in both workspaces points at wasm-tools/.
+WASM_TOOLS_CRATES="json-from-wast-0.264.0 wasm-encoder-0.264.0 wasm-mutate-0.264.0
+  wasm-smith-0.264.0 wasmparser-0.264.0 wasmprinter-0.264.0 wast-264.0.0
+  wit-component-0.264.0"
+fetch=$(mktemp -d)
+mkdir "$fetch/src"
+: > "$fetch/src/lib.rs"
+{
+  printf '[package]\nname = "fetch"\nversion = "0.0.0"\nedition = "2021"\n[dependencies]\n'
+  for c in $WASM_TOOLS_CRATES; do
+    printf '%s = "=%s"\n' "${c%-*}" "${c##*-}"
+  done
+} > "$fetch/Cargo.toml"
+cargo vendor --quiet --versioned-dirs --manifest-path "$fetch/Cargo.toml" "$fetch/out" > /dev/null
+mkdir "$dst/wasm-tools"
+for c in $WASM_TOOLS_CRATES; do
+  mv "$fetch/out/$c" "$dst/wasm-tools/${c%-*}"
+  rm "$dst/wasm-tools/${c%-*}/.cargo-checksum.json"
+done
+rm -r "$fetch"
+commit "wasm-tools 0.264.0 crates"
 for p in "$PATCHES"/wasmtime-main-*.patch; do
   apply crates/wasmtime "$(basename "$p")"
 done
@@ -105,4 +129,10 @@ apply . wasmtime-shared-memory-limits.patch
 # again, shared types, globals and tables, the global, table, struct and array
 # atomics, `pause` and `ref.i31_shared` in Cranelift, and the proposal's tests.
 apply . wasmtime-shared-everything-threads.patch
+# shared-everything-threads, the rest (docs/17): waitqueue, thread_local
+# globals, shared element and data segments and the rest of the shared-function
+# checks in wasm-tools; and in Wasmtime the waits, waitqueue.new/notify and
+# thread_local globals.
+apply wasm-tools wasm-tools-shared-everything-threads.patch
+apply . wasmtime-shared-everything-threads-2.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"

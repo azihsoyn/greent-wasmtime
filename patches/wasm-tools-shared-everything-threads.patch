@@ -1,0 +1,2050 @@
+diff --git a/json-from-wast/src/build.rs b/json-from-wast/src/build.rs
+index 50fb8cc..7831036 100644
+--- a/json-from-wast/src/build.rs
++++ b/json-from-wast/src/build.rs
+@@ -552,6 +552,9 @@ fn null_heap_ty(ty: HeapType<'_>) -> Result<crate::CoreConst> {
+                     value: Some(ContRef::Null),
+                 },
+                 NoCont => crate::CoreConst::NullContRef,
++                Waitqueue | NoWaitqueue => {
++                    bail!("waitqueue types are not supported in `ref.null`")
++                }
+             }
+         }
+         _ => bail!("unsupported heap type found in `ref.null`"),
+diff --git a/wasm-encoder/src/core/code.rs b/wasm-encoder/src/core/code.rs
+index eb76df2..61bad3a 100644
+--- a/wasm-encoder/src/core/code.rs
++++ b/wasm-encoder/src/core/code.rs
+@@ -1346,6 +1346,17 @@ pub enum Instruction<'a> {
+         array_type_index: u32,
+     },
+     RefI31Shared,
++    StructWait {
++        struct_type_index: u32,
++        field_index: u32,
++    },
++    WaitqueueNotify,
++    WaitqueueNew,
++    ArrayWait(u32),
++    GlobalWait(u32),
++    TableWait(u32),
++    MemoryWait32(u32),
++    MemoryWait64(u32),
+     // Stack switching
+     ContNew(u32),
+     ContBind {
+@@ -2202,6 +2213,17 @@ impl Encode for Instruction<'_> {
+                 array_type_index,
+             } => sink.array_atomic_rmw_cmpxchg(ordering, array_type_index),
+             Instruction::RefI31Shared => sink.ref_i31_shared(),
++            Instruction::StructWait {
++                struct_type_index,
++                field_index,
++            } => sink.struct_wait(struct_type_index, field_index),
++            Instruction::WaitqueueNotify => sink.waitqueue_notify(),
++            Instruction::WaitqueueNew => sink.waitqueue_new(),
++            Instruction::ArrayWait(i) => sink.array_wait(i),
++            Instruction::GlobalWait(i) => sink.global_wait(i),
++            Instruction::TableWait(i) => sink.table_wait(i),
++            Instruction::MemoryWait32(i) => sink.memory_wait32(i),
++            Instruction::MemoryWait64(i) => sink.memory_wait64(i),
+             Instruction::ContNew(type_index) => sink.cont_new(type_index),
+             Instruction::ContBind {
+                 argument_index,
+diff --git a/wasm-encoder/src/core/data.rs b/wasm-encoder/src/core/data.rs
+index c57678f..41c2a10 100644
+--- a/wasm-encoder/src/core/data.rs
++++ b/wasm-encoder/src/core/data.rs
+@@ -84,26 +84,43 @@ impl DataSection {
+ 
+     /// Define a data segment.
+     pub fn segment<D>(&mut self, segment: DataSegment<D>) -> &mut Self
++    where
++        D: IntoIterator<Item = u8>,
++        D::IntoIter: ExactSizeIterator,
++    {
++        self.segment_with_flags(segment, 0)
++    }
++
++    /// Define a shared data segment (shared-everything-threads).
++    pub fn shared_segment<D>(&mut self, segment: DataSegment<D>) -> &mut Self
++    where
++        D: IntoIterator<Item = u8>,
++        D::IntoIter: ExactSizeIterator,
++    {
++        self.segment_with_flags(segment, 0b1000)
++    }
++
++    fn segment_with_flags<D>(&mut self, segment: DataSegment<D>, shared: u8) -> &mut Self
+     where
+         D: IntoIterator<Item = u8>,
+         D::IntoIter: ExactSizeIterator,
+     {
+         match segment.mode {
+             DataSegmentMode::Passive => {
+-                self.bytes.push(0x01);
++                self.bytes.push(0x01 | shared);
+             }
+             DataSegmentMode::Active {
+                 memory_index: 0,
+                 offset,
+             } => {
+-                self.bytes.push(0x00);
++                self.bytes.push(0x00 | shared);
+                 offset.encode(&mut self.bytes);
+             }
+             DataSegmentMode::Active {
+                 memory_index,
+                 offset,
+             } => {
+-                self.bytes.push(0x02);
++                self.bytes.push(0x02 | shared);
+                 memory_index.encode(&mut self.bytes);
+                 offset.encode(&mut self.bytes);
+             }
+diff --git a/wasm-encoder/src/core/elements.rs b/wasm-encoder/src/core/elements.rs
+index 4138d64..e60face 100644
+--- a/wasm-encoder/src/core/elements.rs
++++ b/wasm-encoder/src/core/elements.rs
+@@ -105,9 +105,18 @@ impl ElementSection {
+ 
+     /// Define an element segment.
+     pub fn segment<'a>(&mut self, segment: ElementSegment<'a>) -> &mut Self {
++        self.segment_with_flags(segment, 0)
++    }
++
++    /// Define a shared element segment (shared-everything-threads).
++    pub fn shared_segment<'a>(&mut self, segment: ElementSegment<'a>) -> &mut Self {
++        self.segment_with_flags(segment, 0b1000)
++    }
++
++    fn segment_with_flags<'a>(&mut self, segment: ElementSegment<'a>, shared: u32) -> &mut Self {
+         let expr_bit = match segment.elements {
+-            Elements::Expressions(..) => 0b100u32,
+-            Elements::Functions(_) => 0b000u32,
++            Elements::Expressions(..) => 0b100u32 | shared,
++            Elements::Functions(_) => 0b000u32 | shared,
+         };
+         let mut encode_type = false;
+         match &segment.mode {
+diff --git a/wasm-encoder/src/core/globals.rs b/wasm-encoder/src/core/globals.rs
+index 5e3873f..2d63505 100644
+--- a/wasm-encoder/src/core/globals.rs
++++ b/wasm-encoder/src/core/globals.rs
+@@ -16,6 +16,7 @@ use alloc::vec::Vec;
+ ///         val_type: ValType::I32,
+ ///         mutable: false,
+ ///         shared: false,
++///         thread_local: false,
+ ///     },
+ ///     &ConstExpr::i32_const(42),
+ /// );
+@@ -84,6 +85,8 @@ pub struct GlobalType {
+     pub mutable: bool,
+     /// Whether this global is shared or not.
+     pub shared: bool,
++    /// Whether this global is thread-local (shared-everything-threads).
++    pub thread_local: bool,
+ }
+ 
+ impl Encode for GlobalType {
+@@ -96,6 +99,9 @@ impl Encode for GlobalType {
+         if self.shared {
+             flag |= 0b10;
+         }
++        if self.thread_local {
++            flag |= 0b100;
++        }
+         sink.push(flag);
+     }
+ }
+diff --git a/wasm-encoder/src/core/instructions.rs b/wasm-encoder/src/core/instructions.rs
+index d81d49c..3a345aa 100644
+--- a/wasm-encoder/src/core/instructions.rs
++++ b/wasm-encoder/src/core/instructions.rs
+@@ -3633,6 +3633,69 @@ impl<'a> InstructionSink<'a> {
+         self
+     }
+ 
++    /// Encode [`Instruction::StructWait`].
++    pub fn struct_wait(&mut self, struct_type_index: u32, field_index: u32) -> &mut Self {
++        self.sink.push(0xFE);
++        self.sink.push(0x05);
++        struct_type_index.encode(self.sink);
++        field_index.encode(self.sink);
++        self
++    }
++
++    /// Encode [`Instruction::WaitqueueNotify`].
++    pub fn waitqueue_notify(&mut self) -> &mut Self {
++        self.sink.push(0xFE);
++        self.sink.push(0x06);
++        self
++    }
++
++    /// Encode [`Instruction::WaitqueueNew`].
++    pub fn waitqueue_new(&mut self) -> &mut Self {
++        self.sink.push(0xFE);
++        self.sink.push(0x07);
++        self
++    }
++
++    /// Encode [`Instruction::ArrayWait`].
++    pub fn array_wait(&mut self, array_type_index: u32) -> &mut Self {
++        self.sink.push(0xFE);
++        self.sink.push(0x08);
++        array_type_index.encode(self.sink);
++        self
++    }
++
++    /// Encode [`Instruction::GlobalWait`].
++    pub fn global_wait(&mut self, global_index: u32) -> &mut Self {
++        self.sink.push(0xFE);
++        self.sink.push(0x09);
++        global_index.encode(self.sink);
++        self
++    }
++
++    /// Encode [`Instruction::TableWait`].
++    pub fn table_wait(&mut self, table_index: u32) -> &mut Self {
++        self.sink.push(0xFE);
++        self.sink.push(0x0A);
++        table_index.encode(self.sink);
++        self
++    }
++
++    /// Encode [`Instruction::MemoryWait32`].
++    pub fn memory_wait32(&mut self, memory_index: u32) -> &mut Self {
++        self.sink.push(0xFE);
++        self.sink.push(0x0B);
++        memory_index.encode(self.sink);
++        self
++    }
++
++    /// Encode [`Instruction::MemoryWait64`].
++    pub fn memory_wait64(&mut self, memory_index: u32) -> &mut Self {
++        self.sink.push(0xFE);
++        self.sink.push(0x0C);
++        memory_index.encode(self.sink);
++        self
++    }
++
+     /// Encode [`Instruction::I32AtomicLoad`].
+     pub fn i32_atomic_load(&mut self, memarg: MemArg) -> &mut Self {
+         self.sink.push(0xFE);
+diff --git a/wasm-encoder/src/core/types.rs b/wasm-encoder/src/core/types.rs
+index 4a18e4b..9b83da6 100644
+--- a/wasm-encoder/src/core/types.rs
++++ b/wasm-encoder/src/core/types.rs
+@@ -476,6 +476,12 @@ pub enum AbstractHeapType {
+ 
+     /// The abstract `nocont` heap type.
+     NoCont,
++
++    /// The abstract `waitqueue` heap type (shared-everything-threads).
++    Waitqueue,
++
++    /// The abstract `nowaitqueue` heap type (shared-everything-threads).
++    NoWaitqueue,
+ }
+ 
+ impl Encode for AbstractHeapType {
+@@ -496,6 +502,8 @@ impl Encode for AbstractHeapType {
+             NoExn => sink.push(0x74),
+             Cont => sink.push(0x68),
+             NoCont => sink.push(0x75),
++            Waitqueue => sink.push(0x5C),
++            NoWaitqueue => sink.push(0x5B),
+         }
+     }
+ }
+diff --git a/wasm-encoder/src/reencode.rs b/wasm-encoder/src/reencode.rs
+index 143d7eb..81fb071 100644
+--- a/wasm-encoder/src/reencode.rs
++++ b/wasm-encoder/src/reencode.rs
+@@ -1126,6 +1126,8 @@ pub mod utils {
+             NoExn => crate::AbstractHeapType::NoExn,
+             Cont => crate::AbstractHeapType::Cont,
+             NoCont => crate::AbstractHeapType::NoCont,
++            Waitqueue => crate::AbstractHeapType::Waitqueue,
++            NoWaitqueue => crate::AbstractHeapType::NoWaitqueue,
+         }
+     }
+ 
+@@ -1435,6 +1437,7 @@ pub mod utils {
+             val_type: reencoder.val_type(global_ty.content_type)?,
+             mutable: global_ty.mutable,
+             shared: global_ty.shared,
++            thread_local: global_ty.thread_local,
+         })
+     }
+ 
+@@ -1564,6 +1567,27 @@ pub mod utils {
+         data: &mut crate::DataSection,
+         datum: wasmparser::Data<'_>,
+     ) -> Result<(), Error<T::Error>> {
++        if datum.shared {
++            let offset;
++            let mode = match datum.kind {
++                wasmparser::DataKind::Active {
++                    memory_index,
++                    offset_expr,
++                } => {
++                    offset = reencoder.const_expr(offset_expr)?;
++                    crate::DataSegmentMode::Active {
++                        memory_index: reencoder.memory_index(memory_index)?,
++                        offset: &offset,
++                    }
++                }
++                wasmparser::DataKind::Passive => crate::DataSegmentMode::Passive,
++            };
++            data.shared_segment(crate::DataSegment {
++                mode,
++                data: datum.data.iter().copied(),
++            });
++            return Ok(());
++        }
+         match datum.kind {
+             wasmparser::DataKind::Active {
+                 memory_index,
+@@ -1599,6 +1623,34 @@ pub mod utils {
+         element: wasmparser::Element<'_>,
+     ) -> Result<(), Error<T::Error>> {
+         let elems = reencoder.element_items(element.items)?;
++        if element.shared {
++            let offset;
++            let mode = match element.kind {
++                wasmparser::ElementKind::Active {
++                    table_index,
++                    offset_expr,
++                } => {
++                    offset = reencoder.const_expr(offset_expr)?;
++                    crate::ElementMode::Active {
++                        table: match (
++                            table_index,
++                            reencoder.table_index(table_index.unwrap_or(0))?,
++                        ) {
++                            (None, 0) => None,
++                            (_, n) => Some(n),
++                        },
++                        offset: &offset,
++                    }
++                }
++                wasmparser::ElementKind::Passive => crate::ElementMode::Passive,
++                wasmparser::ElementKind::Declared => crate::ElementMode::Declared,
++            };
++            elements.shared_segment(crate::ElementSegment {
++                mode,
++                elements: elems,
++            });
++            return Ok(());
++        }
+         match element.kind {
+             wasmparser::ElementKind::Active {
+                 table_index,
+diff --git a/wasm-mutate/src/mutators/add_global.rs b/wasm-mutate/src/mutators/add_global.rs
+index 9142cdb..857f87f 100644
+--- a/wasm-mutate/src/mutators/add_global.rs
++++ b/wasm-mutate/src/mutators/add_global.rs
+@@ -27,6 +27,7 @@ impl Mutator for AddGlobalMutator {
+             val_type,
+             mutable: config.rng().random(),
+             shared: false,
++            thread_local: false,
+         };
+ 
+         let mut globals = GlobalSection::new();
+diff --git a/wasm-mutate/src/mutators/peephole.rs b/wasm-mutate/src/mutators/peephole.rs
+index 8b813c7..c2f8419 100644
+--- a/wasm-mutate/src/mutators/peephole.rs
++++ b/wasm-mutate/src/mutators/peephole.rs
+@@ -327,6 +327,7 @@ impl PeepholeMutator {
+                                         val_type: ty,
+                                         mutable: *mutable,
+                                         shared: *shared,
++                                        thread_local: false,
+                                     };
+                                     // Add to globals
+                                     new_global_section.global(ty, &init);
+diff --git a/wasm-smith/src/core.rs b/wasm-smith/src/core.rs
+index b14d262..a336435 100644
+--- a/wasm-smith/src/core.rs
++++ b/wasm-smith/src/core.rs
+@@ -906,7 +906,10 @@ impl Module {
+                     Extern => {
+                         add_abstract(&mut choices, &[NoExtern]);
+                     }
+-                    Exn | NoExn | None | NoExtern | NoFunc | Cont | NoCont => {}
++                    Waitqueue => {
++                        add_abstract(&mut choices, &[NoWaitqueue]);
++                    }
++                    Exn | NoExn | None | NoExtern | NoFunc | Cont | NoCont | NoWaitqueue => {}
+                 }
+             }
+             HT::Concrete(idx) => {
+@@ -1048,7 +1051,10 @@ impl Module {
+                     NoCont => {
+                         add_abstract(&mut choices, &[Cont]);
+                     }
+-                    Exn | Any | Func | Extern | Cont => {}
++                    NoWaitqueue => {
++                        add_abstract(&mut choices, &[Waitqueue]);
++                    }
++                    Exn | Any | Func | Extern | Cont | Waitqueue => {}
+                 }
+             }
+             HT::Concrete(mut idx) => {
+@@ -2119,6 +2125,7 @@ impl Module {
+             val_type,
+             mutable: u.arbitrary()?,
+             shared,
++            thread_local: false,
+         })
+     }
+ 
+diff --git a/wasm-smith/src/core/code_builder.rs b/wasm-smith/src/core/code_builder.rs
+index 68c922f..8ebe223 100644
+--- a/wasm-smith/src/core/code_builder.rs
++++ b/wasm-smith/src/core/code_builder.rs
+@@ -1011,6 +1011,7 @@ impl CodeBuilderAllocations {
+                 val_type: ty,
+                 mutable: true,
+                 shared: false,
++                thread_local: false,
+             });
+             module.defined_globals.push((global_idx, init));
+ 
+diff --git a/wasm-smith/src/core/terminate.rs b/wasm-smith/src/core/terminate.rs
+index ac1fd8e..413b850 100644
+--- a/wasm-smith/src/core/terminate.rs
++++ b/wasm-smith/src/core/terminate.rs
+@@ -24,6 +24,7 @@ impl Module {
+             val_type: ValType::I32,
+             mutable: true,
+             shared: false,
++            thread_local: false,
+         });
+         self.defined_globals
+             .push((fuel_global, ConstExpr::i32_const(default_fuel as i32)));
+diff --git a/wasmparser/src/binary_reader.rs b/wasmparser/src/binary_reader.rs
+index 6bb3e45..ee45a90 100644
+--- a/wasmparser/src/binary_reader.rs
++++ b/wasmparser/src/binary_reader.rs
+@@ -1776,6 +1776,14 @@ impl<'a> BinaryReader<'a> {
+                 visitor.visit_atomic_fence(ordering)
+             }
+             0x04 => visitor.visit_pause(),
++            0x05 => visitor.visit_struct_wait(self.read_var_u32()?, self.read_var_u32()?),
++            0x06 => visitor.visit_waitqueue_notify(),
++            0x07 => visitor.visit_waitqueue_new(),
++            0x08 => visitor.visit_array_wait(self.read_var_u32()?),
++            0x09 => visitor.visit_global_wait(self.read_var_u32()?),
++            0x0a => visitor.visit_table_wait(self.read_var_u32()?),
++            0x0b => visitor.visit_memory_wait32(self.read_var_u32()?),
++            0x0c => visitor.visit_memory_wait64(self.read_var_u32()?),
+             0x10 => visitor.visit_i32_atomic_load(self.read_atomic_memarg(2)?),
+             0x11 => visitor.visit_i64_atomic_load(self.read_atomic_memarg(3)?),
+             0x12 => visitor.visit_i32_atomic_load8_u(self.read_atomic_memarg(0)?),
+diff --git a/wasmparser/src/lib.rs b/wasmparser/src/lib.rs
+index 2c365d1..360be37 100644
+--- a/wasmparser/src/lib.rs
++++ b/wasmparser/src/lib.rs
+@@ -769,6 +769,16 @@ macro_rules! _for_each_operator_group {
+                 ArrayAtomicRmwXchg { ordering: $crate::Ordering, array_type_index: u32 } => visit_array_atomic_rmw_xchg (arity 3 -> 1)
+                 ArrayAtomicRmwCmpxchg { ordering: $crate::Ordering, array_type_index: u32 } => visit_array_atomic_rmw_cmpxchg (arity 4 -> 1)
+                 RefI31Shared => visit_ref_i31_shared (arity 1 -> 1)
++                // greent: managed waiter queues. V8's prototype opcodes
++                // (0xfe05-0xfe08); greent's own for the rest (0xfe09-0xfe0c).
++                StructWait { struct_type_index: u32, field_index: u32 } => visit_struct_wait (arity 4 -> 1)
++                WaitqueueNotify => visit_waitqueue_notify (arity 2 -> 1)
++                WaitqueueNew => visit_waitqueue_new (arity 0 -> 1)
++                ArrayWait { array_type_index: u32 } => visit_array_wait (arity 5 -> 1)
++                GlobalWait { global_index: u32 } => visit_global_wait (arity 3 -> 1)
++                TableWait { table_index: u32 } => visit_table_wait (arity 4 -> 1)
++                MemoryWait32 { mem: u32 } => visit_memory_wait32 (arity 4 -> 1)
++                MemoryWait64 { mem: u32 } => visit_memory_wait64 (arity 4 -> 1)
+             }
+ 
+             // Typed Function references
+diff --git a/wasmparser/src/readers/core/data.rs b/wasmparser/src/readers/core/data.rs
+index 85c0b46..9909812 100644
+--- a/wasmparser/src/readers/core/data.rs
++++ b/wasmparser/src/readers/core/data.rs
+@@ -19,6 +19,8 @@ use core::ops::Range;
+ /// Represents a data segment in a core WebAssembly module.
+ #[derive(Debug, Clone)]
+ pub struct Data<'a> {
++    /// Whether the segment is shared (shared-everything-threads, flag bit 3).
++    pub shared: bool,
+     /// The kind of data segment.
+     pub kind: DataKind<'a>,
+     /// The data of the data segment.
+@@ -62,6 +64,8 @@ impl<'a> FromReader<'a> for Data<'a> {
+         //
+         // See also https://github.com/WebAssembly/spec/issues/1439
+         let flags = reader.read_var_u32()?;
++        let shared = flags & 0b1000 != 0;
++        let flags = flags & !0b1000;
+         let kind = match flags {
+             1 => DataKind::Passive,
+             0 | 2 => {
+@@ -86,6 +90,7 @@ impl<'a> FromReader<'a> for Data<'a> {
+ 
+         let data = reader.read_reader()?;
+         Ok(Data {
++            shared,
+             kind,
+             data: data.remaining_buffer(),
+             range: segment_start..data.range().end,
+diff --git a/wasmparser/src/readers/core/elements.rs b/wasmparser/src/readers/core/elements.rs
+index 4d6ac29..60a55df 100644
+--- a/wasmparser/src/readers/core/elements.rs
++++ b/wasmparser/src/readers/core/elements.rs
+@@ -22,6 +22,8 @@ use core::ops::Range;
+ /// Represents a core WebAssembly element segment.
+ #[derive(Clone)]
+ pub struct Element<'a> {
++    /// Whether the segment is shared (shared-everything-threads, flag bit 3).
++    pub shared: bool,
+     /// The kind of the element segment.
+     pub kind: ElementKind<'a>,
+     /// The initial elements of the element segment.
+@@ -75,6 +77,8 @@ impl<'a> FromReader<'a> for Element<'a> {
+         //
+         // See also https://github.com/WebAssembly/spec/issues/1439
+         let flags = reader.read_var_u32()?;
++        let shared = flags & 0b1000 != 0;
++        let flags = flags & !0b1000;
+         if (flags & !0b111) != 0 {
+             return Err(Error::new(
+                 "invalid flags byte in element segment",
+@@ -148,6 +152,11 @@ impl<'a> FromReader<'a> for Element<'a> {
+         let elem_end = reader.original_position();
+         let range = elem_start..elem_end;
+ 
+-        Ok(Element { kind, items, range })
++        Ok(Element {
++            shared,
++            kind,
++            items,
++            range,
++        })
+     }
+ }
+diff --git a/wasmparser/src/readers/core/globals.rs b/wasmparser/src/readers/core/globals.rs
+index 6413db8..d54edfb 100644
+--- a/wasmparser/src/readers/core/globals.rs
++++ b/wasmparser/src/readers/core/globals.rs
+@@ -39,13 +39,16 @@ impl<'a> FromReader<'a> for GlobalType {
+     fn from_reader(reader: &mut BinaryReader<'a>) -> Result<Self> {
+         let content_type = reader.read()?;
+         let flags = reader.read_u8()?;
+-        if flags > 0b11 {
++        // greent: bit 2 marks a `thread_local` global, which the
++        // shared-everything-threads overview leaves without an encoding.
++        if flags > 0b111 || flags & 0b110 == 0b110 {
+             bail!(reader.original_position() - 1, "malformed global flags")
+         }
+         Ok(GlobalType {
+             content_type,
+-            mutable: (flags & 0b01) > 0,
+-            shared: (flags & 0b10) > 0,
++            mutable: (flags & 0b001) > 0,
++            shared: (flags & 0b010) > 0,
++            thread_local: (flags & 0b100) > 0,
+         })
+     }
+ }
+diff --git a/wasmparser/src/readers/core/types.rs b/wasmparser/src/readers/core/types.rs
+index 2e13629..6de688e 100644
+--- a/wasmparser/src/readers/core/types.rs
++++ b/wasmparser/src/readers/core/types.rs
+@@ -1107,6 +1107,8 @@ impl RefType {
+     const NONE_ABSTYPE: u32 = 0b0000 << 17;
+     const CONT_ABSTYPE: u32 = 0b0111 << 17;
+     const NOCONT_ABSTYPE: u32 = 0b0110 << 17;
++    const WAITQUEUE_ABSTYPE: u32 = 0b1010 << 17;
++    const NOWAITQUEUE_ABSTYPE: u32 = 0b1011 << 17;
+ 
+     // The `index` is valid only when `concrete == 1`.
+     const INDEX_MASK: u32 = (1 << 22) - 1;
+@@ -1204,6 +1206,12 @@ impl RefType {
+     /// A non-nullable reference to a nocont object aka `(ref nocont)`.
+     pub const NOCONT: Self = RefType::from_u32(Self::NOCONT_ABSTYPE);
+ 
++    /// A non-nullable reference to a waitqueue aka `(ref waitqueue)`.
++    pub const WAITQUEUE: Self = RefType::from_u32(Self::WAITQUEUE_ABSTYPE);
++
++    /// A non-nullable reference to a nowaitqueue aka `(ref nowaitqueue)`.
++    pub const NOWAITQUEUE: Self = RefType::from_u32(Self::NOWAITQUEUE_ABSTYPE);
++
+     const fn can_represent_type_index(index: u32) -> bool {
+         index & Self::INDEX_MASK == index
+     }
+@@ -1236,6 +1244,8 @@ impl RefType {
+                         | Self::NOEXN_ABSTYPE
+                         | Self::CONT_ABSTYPE
+                         | Self::NOCONT_ABSTYPE
++                        | Self::WAITQUEUE_ABSTYPE
++                        | Self::NOWAITQUEUE_ABSTYPE
+                 )
+         );
+ 
+@@ -1289,6 +1299,8 @@ impl RefType {
+                     NoExn => Some(Self::from_u32(base32 | Self::NOEXN_ABSTYPE)),
+                     Cont => Some(Self::from_u32(base32 | Self::CONT_ABSTYPE)),
+                     NoCont => Some(Self::from_u32(base32 | Self::NOCONT_ABSTYPE)),
++                    Waitqueue => Some(Self::from_u32(base32 | Self::WAITQUEUE_ABSTYPE)),
++                    NoWaitqueue => Some(Self::from_u32(base32 | Self::NOWAITQUEUE_ABSTYPE)),
+                 }
+             }
+         }
+@@ -1421,6 +1433,8 @@ impl RefType {
+                 Self::NOEXN_ABSTYPE => NoExn,
+                 Self::CONT_ABSTYPE => Cont,
+                 Self::NOCONT_ABSTYPE => NoCont,
++                Self::WAITQUEUE_ABSTYPE => Waitqueue,
++                Self::NOWAITQUEUE_ABSTYPE => NoWaitqueue,
+                 _ => unreachable!(),
+             };
+             HeapType::Abstract { shared, ty }
+@@ -1451,6 +1465,8 @@ impl RefType {
+                     (true, true, NoExn) => "(shared nullexnref)",
+                     (true, true, Cont) => "(shared contref)",
+                     (true, true, NoCont) => "(shared nullcontref)",
++                    (true, true, Waitqueue) => "(ref null (shared waitqueue))",
++                    (true, true, NoWaitqueue) => "(ref null (shared nowaitqueue))",
+                     // Unshared but nullable.
+                     (false, true, Func) => "funcref",
+                     (false, true, Extern) => "externref",
+@@ -1466,6 +1482,8 @@ impl RefType {
+                     (false, true, NoExn) => "nullexnref",
+                     (false, true, Cont) => "contref",
+                     (false, true, NoCont) => "nullcontref",
++                    (false, true, Waitqueue) => "(ref null waitqueue)",
++                    (false, true, NoWaitqueue) => "(ref null nowaitqueue)",
+                     // Shared but not nullable.
+                     (true, false, Func) => "(ref (shared func))",
+                     (true, false, Extern) => "(ref (shared extern))",
+@@ -1481,6 +1499,8 @@ impl RefType {
+                     (true, false, NoExn) => "(ref (shared noexn))",
+                     (true, false, Cont) => "(ref (shared cont))",
+                     (true, false, NoCont) => "(ref (shared nocont))",
++                    (true, false, Waitqueue) => "(ref (shared waitqueue))",
++                    (true, false, NoWaitqueue) => "(ref (shared nowaitqueue))",
+                     // Neither shared nor nullable.
+                     (false, false, Func) => "(ref func)",
+                     (false, false, Extern) => "(ref extern)",
+@@ -1496,6 +1516,8 @@ impl RefType {
+                     (false, false, NoExn) => "(ref noexn)",
+                     (false, false, Cont) => "(ref cont)",
+                     (false, false, NoCont) => "(ref nocont)",
++                    (false, false, Waitqueue) => "(ref waitqueue)",
++                    (false, false, NoWaitqueue) => "(ref nowaitqueue)",
+                 }
+             }
+             HeapType::Concrete(_) => {
+@@ -1647,6 +1669,19 @@ pub enum AbstractHeapType {
+     ///
+     /// Introduced in the stack-switching proposal.
+     NoCont,
++
++    /// The abstract `waitqueue` heap type.
++    ///
++    /// Introduced in the shared-everything-threads proposal; only the
++    /// shared form is inhabited.
++    Waitqueue,
++
++    /// The abstract `nowaitqueue` heap type.
++    ///
++    /// The common subtype (a.k.a. bottom) of all waitqueue types.
++    ///
++    /// Introduced in the shared-everything-threads proposal.
++    NoWaitqueue,
+ }
+ 
+ impl AbstractHeapType {
+@@ -1672,6 +1707,8 @@ impl AbstractHeapType {
+             (_, Cont) => "cont",
+             (true, NoCont) => "nullcont",
+             (false, NoCont) => "nocont",
++            (_, Waitqueue) => "waitqueue",
++            (_, NoWaitqueue) => "nowaitqueue",
+         }
+     }
+ 
+@@ -1688,12 +1725,13 @@ impl AbstractHeapType {
+             (None, I31 | Array | Struct) => true,
+             (NoExn, Exn) => true,
+             (NoCont, Cont) => true,
++            (NoWaitqueue, Waitqueue) => true,
+             // Nothing else matches. (Avoid full wildcard matches so
+             // that adding/modifying variants is easier in the
+             // future.)
+             (
+                 Func | Extern | Exn | Any | Eq | Array | I31 | Struct | Cont | None | NoFunc
+-                | NoExtern | NoExn | NoCont,
++                | NoExtern | NoExn | NoCont | Waitqueue | NoWaitqueue,
+                 _,
+             ) => false,
+         }
+@@ -1915,6 +1953,9 @@ impl<'a> FromReader<'a> for AbstractHeapType {
+             0x74 => Ok(NoExn),
+             0x68 => Ok(Cont),
+             0x75 => Ok(NoCont),
++            // V8's prototype codes; the overview's 0x68 is already `cont`.
++            0x5c => Ok(Waitqueue),
++            0x5b => Ok(NoWaitqueue),
+             _ => {
+                 return Err(Error::invalid_heap_type(
+                     "invalid abstract heap type",
+@@ -2036,6 +2077,9 @@ pub struct GlobalType {
+     pub mutable: bool,
+     /// Whether or not the global is shared.
+     pub shared: bool,
++    /// Whether or not the global is thread-local (shared-everything-threads):
++    /// every thread sees its own value. Never set together with `shared`.
++    pub thread_local: bool,
+ }
+ 
+ /// Represents a tag kind.
+diff --git a/wasmparser/src/resources.rs b/wasmparser/src/resources.rs
+index 0100551..4257f51 100644
+--- a/wasmparser/src/resources.rs
++++ b/wasmparser/src/resources.rs
+@@ -67,6 +67,18 @@ pub trait WasmModuleResources {
+     /// Is `a` a subtype of `b`?
+     fn is_subtype(&self, a: ValType, b: ValType) -> bool;
+ 
++    /// Is the element segment at the given index `shared`?
++    fn element_is_shared(&self, at: u32) -> bool {
++        let _ = at;
++        false
++    }
++
++    /// Is the tag at the given index `shared` (its function type is shared)?
++    fn tag_is_shared(&self, at: u32) -> bool {
++        let _ = at;
++        false
++    }
++
+     /// Is the given reference type `shared`?
+     ///
+     /// While abstract heap types do carry along a `shared` flag, concrete heap
+@@ -161,6 +173,12 @@ where
+     fn element_type_at(&self, at: u32) -> Option<RefType> {
+         T::element_type_at(self, at)
+     }
++    fn element_is_shared(&self, at: u32) -> bool {
++        T::element_is_shared(self, at)
++    }
++    fn tag_is_shared(&self, at: u32) -> bool {
++        T::tag_is_shared(self, at)
++    }
+     fn is_subtype(&self, a: ValType, b: ValType) -> bool {
+         T::is_subtype(self, a, b)
+     }
+@@ -228,6 +246,12 @@ where
+     fn element_type_at(&self, at: u32) -> Option<RefType> {
+         T::element_type_at(self, at)
+     }
++    fn element_is_shared(&self, at: u32) -> bool {
++        T::element_is_shared(self, at)
++    }
++    fn tag_is_shared(&self, at: u32) -> bool {
++        T::tag_is_shared(self, at)
++    }
+ 
+     fn is_subtype(&self, a: ValType, b: ValType) -> bool {
+         T::is_subtype(self, a, b)
+diff --git a/wasmparser/src/validator.rs b/wasmparser/src/validator.rs
+index 1ee7ed9..bec7ad0 100644
+--- a/wasmparser/src/validator.rs
++++ b/wasmparser/src/validator.rs
+@@ -338,6 +338,12 @@ impl WasmFeatures {
+                         "continuation refs not supported without the stack switching feature",
+                         offset,
+                     ),
++
++                    (Waitqueue | NoWaitqueue, _) => require_feature::shared_everything_threads(
++                        *self,
++                        "waitqueue refs not supported without the shared-everything-threads feature",
++                        offset,
++                    ),
+                 }
+             }
+         }
+@@ -1559,7 +1565,8 @@ mod tests {
+             GlobalType {
+                 content_type: ValType::I32,
+                 mutable: true,
+-                shared: false
++                shared: false,
++                thread_local: false,
+             }
+         );
+ 
+diff --git a/wasmparser/src/validator/component_types.rs b/wasmparser/src/validator/component_types.rs
+index 4dc02b7..0d76405 100644
+--- a/wasmparser/src/validator/component_types.rs
++++ b/wasmparser/src/validator/component_types.rs
+@@ -4223,7 +4223,11 @@ impl<'a> SubtypeCx<'a> {
+             content_type,
+             mutable,
+             shared,
++            thread_local,
+         } = *a;
++        if thread_local != b.thread_local {
++            bail!(offset, "mismatch in the thread_local flag for globals")
++        }
+         if mutable != b.mutable {
+             bail!(offset, "global types differ in mutability")
+         }
+diff --git a/wasmparser/src/validator/core.rs b/wasmparser/src/validator/core.rs
+index 01410f0..406cf1f 100644
+--- a/wasmparser/src/validator/core.rs
++++ b/wasmparser/src/validator/core.rs
+@@ -61,7 +61,14 @@ impl ModuleState {
+     pub fn add_global(&mut self, mut global: Global, types: &TypeList, offset: u64) -> Result<()> {
+         self.module
+             .check_global_type(&mut global.ty, types, offset)?;
+-        self.check_const_expr(&global.init_expr, global.ty.content_type, types)?;
++        if global.ty.thread_local && !is_default_value(&global.init_expr, global.ty.content_type)? {
++            bail!(
++                offset,
++                "thread-local globals must be initialized to the default value of their type"
++            );
++        }
++        let shared = global.ty.shared;
++        self.check_const_expr_shared(&global.init_expr, global.ty.content_type, types, shared)?;
+         self.module.assert_mut().globals.push(global.ty);
+         Ok(())
+     }
+@@ -82,7 +89,8 @@ impl ModuleState {
+                      the function-references proposal",
+                     offset,
+                 )?;
+-                self.check_const_expr(expr, table.ty.element_type.into(), types)?;
++                let shared = table.ty.shared;
++                self.check_const_expr_shared(expr, table.ty.element_type.into(), types, shared)?;
+             }
+         }
+         self.module.assert_mut().tables.push(table.ty);
+@@ -90,6 +98,13 @@ impl ModuleState {
+     }
+ 
+     pub fn add_data_segment(&mut self, data: Data, types: &TypeList, offset: u64) -> Result<()> {
++        if data.shared {
++            require_feature::shared_everything_threads(
++                self.module.features,
++                "shared data segments require the shared-everything-threads proposal",
++                offset,
++            )?;
++        }
+         match data.kind {
+             DataKind::Passive => {
+                 require_feature::bulk_memory(
+@@ -118,12 +133,23 @@ impl ModuleState {
+         // the `funcref` value type is allowed all the way back to the MVP, so
+         // don't check it here
+         let element_ty = match &mut e.items {
++            crate::ElementItems::Functions(_) if e.shared => RefType::FUNC.shared().unwrap(),
+             crate::ElementItems::Functions(_) => RefType::FUNC,
+             crate::ElementItems::Expressions(ty, _) => {
+                 self.module.check_ref_type(ty, offset)?;
+                 *ty
+             }
+         };
++        if e.shared {
++            require_feature::shared_everything_threads(
++                self.module.features,
++                "shared element segments require the shared-everything-threads proposal",
++                offset,
++            )?;
++            if !types.valtype_is_shared(element_ty.into()) {
++                bail!(offset, "shared element segments must have a shared element type");
++            }
++        }
+ 
+         match e.kind {
+             ElementKind::Active {
+@@ -142,7 +168,8 @@ impl ModuleState {
+                     ));
+                 }
+ 
+-                self.check_const_expr(&offset_expr, table.index_type(), types)?;
++                let shared = table.shared;
++                self.check_const_expr_shared(&offset_expr, table.index_type(), types, shared)?;
+             }
+             ElementKind::Passive | ElementKind::Declared => {
+                 require_feature::bulk_memory(
+@@ -167,17 +194,24 @@ impl ModuleState {
+                 for f in reader.into_iter_with_offsets() {
+                     let (offset, f) = f?;
+                     self.module.get_func_type(f, types, offset)?;
++                    if e.shared {
++                        let id = self.module.types[self.module.functions[f as usize] as usize];
++                        if !types[id].composite_type.shared {
++                            bail!(offset, "shared element segments cannot hold unshared functions");
++                        }
++                    }
+                     self.module.assert_mut().function_references.insert(f);
+                 }
+             }
+             crate::ElementItems::Expressions(ty, reader) => {
+                 validate_count(reader.count())?;
+                 for expr in reader {
+-                    self.check_const_expr(&expr?, ValType::Ref(ty), types)?;
++                    self.check_const_expr_shared(&expr?, ValType::Ref(ty), types, e.shared)?;
+                 }
+             }
+         }
+         self.module.assert_mut().element_types.push(element_ty);
++        self.module.assert_mut().element_shared.push(e.shared);
+         Ok(())
+     }
+ 
+@@ -186,6 +220,18 @@ impl ModuleState {
+         expr: &ConstExpr<'_>,
+         expected_ty: ValType,
+         types: &TypeList,
++    ) -> Result<()> {
++        self.check_const_expr_shared(expr, expected_ty, types, false)
++    }
++
++    /// Like `check_const_expr`, for the initializer of a shared global, table
++    /// or element segment, which may only refer to shared items.
++    fn check_const_expr_shared(
++        &mut self,
++        expr: &ConstExpr<'_>,
++        expected_ty: ValType,
++        types: &TypeList,
++        shared: bool,
+     ) -> Result<()> {
+         let mut validator = VisitConstOperator {
+             offset: 0,
+@@ -193,6 +239,7 @@ impl ModuleState {
+             ops: OperatorValidator::new_const_expr(
+                 &self.module.features,
+                 expected_ty,
++                shared,
+                 mem::take(&mut self.const_expr_allocs),
+             ),
+             resources: OperatorValidatorResources {
+@@ -414,6 +461,10 @@ impl ModuleState {
+                 $self.validate_shared_everything_threads("ref.i31_shared")?;
+                 $self.validator().visit_ref_i31_shared()
+             }};
++            (@visit $self:ident visit_waitqueue_new) => {{
++                $self.validate_shared_everything_threads("waitqueue.new")?;
++                $self.validator().visit_waitqueue_new()
++            }};
+ 
+             // `global.get` is a valid const expression for imported, immutable
+             // globals.
+@@ -471,6 +522,7 @@ pub(crate) struct Module {
+     pub memories: Vec<MemoryType>,
+     pub globals: Vec<GlobalType>,
+     pub element_types: Vec<RefType>,
++    pub element_shared: Vec<bool>,
+     pub data_count: Option<u32>,
+     // Stores indexes into `types`.
+     pub functions: Vec<u32>,
+@@ -494,6 +546,7 @@ impl Module {
+             memories: Default::default(),
+             globals: Default::default(),
+             element_types: Default::default(),
++            element_shared: Default::default(),
+             data_count: Default::default(),
+             functions: Default::default(),
+             tags: Default::default(),
+@@ -906,6 +959,19 @@ impl Module {
+                 offset,
+             ));
+         }
++        if ty.thread_local {
++            require_feature::shared_everything_threads(
++                self.features,
++                "thread-local globals require the shared-everything-threads proposal",
++                offset,
++            )?;
++            if !types.valtype_is_shared(ty.content_type) {
++                bail!(offset, "thread-local globals must have a shared value type");
++            }
++            if !ty.content_type.is_defaultable() {
++                bail!(offset, "thread-local globals must have a defaultable value type");
++            }
++        }
+         Ok(())
+     }
+ 
+@@ -1101,6 +1167,17 @@ impl WasmModuleResources for OperatorValidatorResources<'_> {
+         self.module.element_types.get(at as usize).cloned()
+     }
+ 
++    fn element_is_shared(&self, at: u32) -> bool {
++        self.module.element_shared.get(at as usize).copied().unwrap_or(false)
++    }
++
++    fn tag_is_shared(&self, at: u32) -> bool {
++        match self.module.tags.get(at as usize) {
++            Some(id) => self.types[*id].composite_type.shared,
++            None => false,
++        }
++    }
++
+     fn is_subtype(&self, a: ValType, b: ValType) -> bool {
+         self.types.valtype_is_subtype(a, b)
+     }
+@@ -1185,6 +1262,17 @@ impl WasmModuleResources for ValidatorResources {
+         self.0.element_types.get(at as usize).cloned()
+     }
+ 
++    fn element_is_shared(&self, at: u32) -> bool {
++        self.0.element_shared.get(at as usize).copied().unwrap_or(false)
++    }
++
++    fn tag_is_shared(&self, at: u32) -> bool {
++        match self.0.tags.get(at as usize) {
++            Some(id) => self.0.snapshot.as_ref().unwrap()[*id].composite_type.shared,
++            None => false,
++        }
++    }
++
+     fn is_subtype(&self, a: ValType, b: ValType) -> bool {
+         self.0.snapshot.as_ref().unwrap().valtype_is_subtype(a, b)
+     }
+@@ -1302,3 +1390,19 @@ mod arc {
+         }
+     }
+ }
++
++/// Whether `expr` is the single instruction that produces the default value of
++/// `ty`, the only initializer a declared thread-local global may have.
++fn is_default_value(expr: &crate::ConstExpr<'_>, ty: ValType) -> Result<bool> {
++    let mut ops = expr.get_operators_reader();
++    let is_default = match (ops.read()?, ty) {
++        (crate::Operator::I32Const { value: 0 }, ValType::I32) => true,
++        (crate::Operator::I64Const { value: 0 }, ValType::I64) => true,
++        (crate::Operator::F32Const { value }, ValType::F32) => value.bits() == 0,
++        (crate::Operator::F64Const { value }, ValType::F64) => value.bits() == 0,
++        (crate::Operator::V128Const { value }, ValType::V128) => value.i128() == 0,
++        (crate::Operator::RefNull { .. }, ValType::Ref(_)) => true,
++        _ => false,
++    };
++    Ok(is_default && matches!(ops.read()?, crate::Operator::End) && ops.eof())
++}
+diff --git a/wasmparser/src/validator/operators.rs b/wasmparser/src/validator/operators.rs
+index 1569963..84e3f42 100644
+--- a/wasmparser/src/validator/operators.rs
++++ b/wasmparser/src/validator/operators.rs
+@@ -74,6 +74,9 @@ pub(crate) struct OperatorValidator {
+     /// Whether validation is happening in a shared context.
+     shared: bool,
+ 
++    /// Whether this validates a constant expression rather than a function.
++    const_expr: bool,
++
+     /// A count of operands popped from or pushed to the operand stack.
+     #[cfg(debug_assertions)]
+     pub(crate) pop_push_count: (u64, u64),
+@@ -376,6 +379,7 @@ impl OperatorValidator {
+             operands,
+             control,
+             shared: false,
++            const_expr: false,
+             #[cfg(debug_assertions)]
+             pop_push_count: (0, 0),
+             transaction: Transaction::new(rollback_log),
+@@ -439,9 +443,12 @@ impl OperatorValidator {
+     pub fn new_const_expr(
+         features: &WasmFeatures,
+         ty: ValType,
++        shared: bool,
+         allocs: OperatorValidatorAllocations,
+     ) -> Self {
+         let mut ret = OperatorValidator::new(features, allocs);
++        ret.shared = shared;
++        ret.const_expr = true;
+         ret.control.push(Frame {
+             kind: FrameKind::Block,
+             block_type: BlockType::Type(ty),
+@@ -465,6 +472,11 @@ impl OperatorValidator {
+         // matches them. See WebAssembly/spec#2258 for some more discussion, but
+         // in general it seems good to validate bytes present...
+         resources.check_value_type(&mut ty, &self.features, offset)?;
++        if let ValType::Ref(r) = ty {
++            if self.shared && !resources.is_shared(r) {
++                bail!(offset, "shared functions cannot have locals of unshared types");
++            }
++        }
+         if count == 0 {
+             return Ok(());
+         }
+@@ -703,6 +715,36 @@ where
+             }
+         }
+ 
++        // An unshared abstract value can only be a `ref.null`, which gives no
++        // access to unshared state; consumers type-check it like any value.
++        if let MaybeType::Known(ValType::Ref(r)) = maybe_ty {
++            if self.inner.shared && r.is_concrete_type_ref() && !self.resources.is_shared(r) {
++                let what = match r.heap_type() {
++                    HeapType::Concrete(i) => match i {
++                        UnpackedIndex::Module(i) => self.resources.sub_type_at(i),
++                        UnpackedIndex::Id(id) => Some(self.resources.sub_type_at_id(id)),
++                        UnpackedIndex::RecGroup(_) => None,
++                    }
++                    .map(|t| match t.composite_type.inner {
++                            CompositeInnerType::Array(_) => "arrays",
++                            CompositeInnerType::Struct(_) => "structs",
++                            CompositeInnerType::Func(_) => "functions",
++                            _ => "types",
++                        }),
++                    _ => None,
++                };
++                match what {
++                    Some(what) => bail!(
++                        self.offset,
++                        "shared functions cannot access unshared {what}"
++                    ),
++                    None => bail!(
++                        self.offset,
++                        "shared functions cannot produce values of unshared types"
++                    ),
++                }
++            }
++        }
+         self.operands.push(maybe_ty);
+         self.record_push();
+         Ok(())
+@@ -1138,6 +1180,10 @@ where
+     /// type of address used to index the memory specified.
+     fn check_memory_index(&self, memory_index: u32) -> Result<ValType> {
+         match self.resources.memory_at(memory_index) {
++            Some(mem) if self.inner.shared && !mem.shared => bail!(
++                self.offset,
++                "shared functions cannot access unshared memories",
++            ),
+             Some(mem) => Ok(mem.index_type()),
+             None => bail!(self.offset, "unknown memory {}", memory_index),
+         }
+@@ -1657,6 +1703,53 @@ where
+         Ok(ty)
+     }
+ 
++    /// `(ref null (shared waitqueue))`, the queue operand of every wait and of
++    /// `waitqueue.notify`.
++    fn waitqueue_operand() -> ValType {
++        RefType::new(
++            true,
++            HeapType::Abstract {
++                shared: true,
++                ty: AbstractHeapType::Waitqueue,
++            },
++        )
++        .unwrap()
++        .into()
++    }
++
++    /// The expected-value operand of a wait on a location of type `ty`.
++    fn wait_expected(&self, op: &str, ty: StorageType) -> Result<ValType> {
++        let shared_eqref = ValType::from(RefType::EQREF.shared().unwrap());
++        match ty {
++            StorageType::Val(ValType::I32) => Ok(ValType::I32),
++            StorageType::Val(ValType::I64) => Ok(ValType::I64),
++            StorageType::Val(v) if self.resources.is_subtype(v, shared_eqref) => Ok(shared_eqref),
++            _ => bail!(
++                self.offset,
++                "invalid type: `{op}` only allows `i32`, `i64` and subtypes of `(ref null (shared eq))`"
++            ),
++        }
++    }
++
++    /// The `anyref` (or `eqref` when `eq`) that `ty` is a subtype of, shared
++    /// or unshared: atomic accesses allow both hierarchies.
++    fn atomic_ref_top(&self, ty: ValType, eq: bool) -> Option<ValType> {
++        let top = if eq { RefType::EQREF } else { RefType::ANYREF };
++        [top, top.shared().unwrap()]
++            .into_iter()
++            .map(ValType::from)
++            .find(|top| self.resources.is_subtype(ty, *top))
++    }
++
++    /// The type of a cmpxchg's expected operand for a location of type `ty`:
++    /// `ty` itself for integers, `eqref` of the same sharedness for references.
++    fn atomic_cmpxchg_expected(&self, ty: ValType) -> Option<ValType> {
++        match ty {
++            ValType::I32 | ValType::I64 => Some(ty),
++            _ => self.atomic_ref_top(ty, true),
++        }
++    }
++
+     /// Common helper for checking the types of structs accessed with atomic RMW
+     /// instructions, which only allow `i32` and `i64` types.
+     fn check_struct_atomic_rmw(
+@@ -1702,6 +1795,12 @@ where
+     }
+ 
+     fn element_type_at(&self, elem_index: u32) -> Result<RefType> {
++        if self.inner.shared && !self.resources.element_is_shared(elem_index) {
++            bail!(
++                self.offset,
++                "shared functions cannot access unshared element segments"
++            );
++        }
+         match self.resources.element_type_at(elem_index) {
+             Some(ty) => Ok(ty),
+             None => bail!(
+@@ -1829,6 +1928,9 @@ where
+     }
+ 
+     fn tag_at(&self, at: u32) -> Result<&'resources FuncType> {
++        if self.inner.shared && !self.resources.tag_is_shared(at) {
++            bail!(self.offset, "shared functions cannot use unshared tags");
++        }
+         self.resources
+             .tag_at(at)
+             .ok_or_else(|| format_err!(self.offset, "unknown tag {}: tag index out of bounds", at))
+@@ -1850,7 +1952,13 @@ where
+ 
+     fn global_type_at(&self, at: u32) -> Result<GlobalType> {
+         if let Some(ty) = self.resources.global_at(at) {
+-            if self.inner.shared && !ty.shared {
++            if self.inner.shared && !ty.shared && !ty.thread_local {
++                if self.inner.const_expr {
++                    bail!(
++                        self.offset,
++                        "invalid type: shared constant expressions cannot access unshared globals",
++                    );
++                }
+                 bail!(
+                     self.offset,
+                     "shared functions cannot access unshared globals",
+@@ -2472,8 +2580,7 @@ where
+         // be used on both shared and unshared globals. But we do need to limit
+         // which types can be used with this instruction.
+         let ty = self.global_type_at(global_index)?.content_type;
+-        let supertype = RefType::ANYREF.into();
+-        if !(ty == ValType::I32 || ty == ValType::I64 || self.resources.is_subtype(ty, supertype)) {
++        if !(ty == ValType::I32 || ty == ValType::I64 || self.atomic_ref_top(ty, false).is_some()) {
+             bail!(
+                 self.offset,
+                 "invalid type: `global.atomic.get` only allows `i32`, `i64` and subtypes of `anyref`"
+@@ -2497,8 +2604,7 @@ where
+         // No validation of `ordering` is needed because `global.atomic.get` can
+         // be used on both shared and unshared globals.
+         let ty = self.global_type_at(global_index)?.content_type;
+-        let supertype = RefType::ANYREF.into();
+-        if !(ty == ValType::I32 || ty == ValType::I64 || self.resources.is_subtype(ty, supertype)) {
++        if !(ty == ValType::I32 || ty == ValType::I64 || self.atomic_ref_top(ty, false).is_some()) {
+             bail!(
+                 self.offset,
+                 "invalid type: `global.atomic.set` only allows `i32`, `i64` and subtypes of `anyref`"
+@@ -2561,7 +2667,7 @@ where
+         let ty = global.content_type;
+         if !(ty == ValType::I32
+             || ty == ValType::I64
+-            || self.resources.is_subtype(ty, RefType::ANYREF.into()))
++            || self.atomic_ref_top(ty, false).is_some())
+         {
+             bail!(
+                 self.offset,
+@@ -2583,16 +2689,16 @@ where
+             );
+         }
+         let ty = global.content_type;
+-        if !(ty == ValType::I32
+-            || ty == ValType::I64
+-            || self.resources.is_subtype(ty, RefType::EQREF.into()))
+-        {
++        let Some(expected) = self.atomic_cmpxchg_expected(ty) else {
+             bail!(
+                 self.offset,
+                 "invalid type: `global.atomic.rmw.cmpxchg` only allows `i32`, `i64` and subtypes of `eqref`"
+             );
+-        }
+-        self.check_binary_op(ty)
++        };
++        self.pop_operand(Some(ty))?;
++        self.pop_operand(Some(expected))?;
++        self.push_operand(ty)?;
++        Ok(())
+     }
+ 
+     fn visit_i32_load(&mut self, memarg: MemArg) -> Self::Output {
+@@ -3357,6 +3463,75 @@ where
+     fn visit_pause(&mut self) -> Self::Output {
+         Ok(())
+     }
++    fn visit_waitqueue_new(&mut self) -> Self::Output {
++        let ty = RefType::new(
++            false,
++            HeapType::Abstract {
++                shared: true,
++                ty: AbstractHeapType::Waitqueue,
++            },
++        )
++        .unwrap();
++        self.push_operand(ty)
++    }
++    fn visit_waitqueue_notify(&mut self) -> Self::Output {
++        self.pop_operand(Some(ValType::I32))?;
++        self.pop_operand(Some(Self::waitqueue_operand()))?;
++        self.push_operand(ValType::I32)
++    }
++    fn visit_struct_wait(&mut self, struct_type_index: u32, field_index: u32) -> Self::Output {
++        let field = self.struct_field_at(struct_type_index, field_index)?;
++        let expected = self.wait_expected("struct.wait", field.element_type)?;
++        self.pop_operand(Some(ValType::I64))?;
++        self.pop_operand(Some(expected))?;
++        self.pop_operand(Some(Self::waitqueue_operand()))?;
++        self.pop_concrete_ref(true, struct_type_index)?;
++        self.push_operand(ValType::I32)
++    }
++    fn visit_array_wait(&mut self, array_type_index: u32) -> Self::Output {
++        let field = self.array_type_at(array_type_index)?;
++        let expected = self.wait_expected("array.wait", field.element_type)?;
++        self.pop_operand(Some(ValType::I64))?;
++        self.pop_operand(Some(expected))?;
++        self.pop_operand(Some(ValType::I32))?;
++        self.pop_operand(Some(Self::waitqueue_operand()))?;
++        self.pop_concrete_ref(true, array_type_index)?;
++        self.push_operand(ValType::I32)
++    }
++    fn visit_global_wait(&mut self, global_index: u32) -> Self::Output {
++        let ty = self.global_type_at(global_index)?.content_type;
++        let expected = self.wait_expected("global.wait", StorageType::Val(ty))?;
++        self.pop_operand(Some(ValType::I64))?;
++        self.pop_operand(Some(expected))?;
++        self.pop_operand(Some(Self::waitqueue_operand()))?;
++        self.push_operand(ValType::I32)
++    }
++    fn visit_table_wait(&mut self, table_index: u32) -> Self::Output {
++        let table = self.table_type_at(table_index)?;
++        let expected =
++            self.wait_expected("table.wait", StorageType::Val(table.element_type.into()))?;
++        self.pop_operand(Some(ValType::I64))?;
++        self.pop_operand(Some(expected))?;
++        self.pop_operand(Some(table.index_type()))?;
++        self.pop_operand(Some(Self::waitqueue_operand()))?;
++        self.push_operand(ValType::I32)
++    }
++    fn visit_memory_wait32(&mut self, memory: u32) -> Self::Output {
++        let index_ty = self.check_memory_index(memory)?;
++        self.pop_operand(Some(ValType::I64))?;
++        self.pop_operand(Some(ValType::I32))?;
++        self.pop_operand(Some(index_ty))?;
++        self.pop_operand(Some(Self::waitqueue_operand()))?;
++        self.push_operand(ValType::I32)
++    }
++    fn visit_memory_wait64(&mut self, memory: u32) -> Self::Output {
++        let index_ty = self.check_memory_index(memory)?;
++        self.pop_operand(Some(ValType::I64))?;
++        self.pop_operand(Some(ValType::I64))?;
++        self.pop_operand(Some(index_ty))?;
++        self.pop_operand(Some(Self::waitqueue_operand()))?;
++        self.push_operand(ValType::I32)
++    }
+     fn visit_ref_null(&mut self, mut heap_type: HeapType) -> Self::Output {
+         if let Some(ty) = RefType::new(true, heap_type) {
+             self.features.check_ref_type(ty, self.offset)?;
+@@ -3562,8 +3737,7 @@ where
+         // be used on both shared and unshared tables. But we do need to limit
+         // which types can be used with this instruction.
+         let ty = self.table_type_at(table)?.element_type;
+-        let supertype = RefType::ANYREF.shared().unwrap();
+-        if !self.resources.is_subtype(ty.into(), supertype.into()) {
++        if self.atomic_ref_top(ty.into(), false).is_none() {
+             bail!(
+                 self.offset,
+                 "invalid type: `table.atomic.get` only allows subtypes of `anyref`"
+@@ -3584,8 +3758,7 @@ where
+         // be used on both shared and unshared tables. But we do need to limit
+         // which types can be used with this instruction.
+         let ty = self.table_type_at(table)?.element_type;
+-        let supertype = RefType::ANYREF.shared().unwrap();
+-        if !self.resources.is_subtype(ty.into(), supertype.into()) {
++        if self.atomic_ref_top(ty.into(), false).is_none() {
+             bail!(
+                 self.offset,
+                 "invalid type: `table.atomic.set` only allows subtypes of `anyref`"
+@@ -3618,8 +3791,7 @@ where
+         let table = self.table_type_at(table)?;
+         let elem_ty = table.element_type.into();
+         debug_assert_type_indices_are_ids(elem_ty);
+-        let supertype = RefType::ANYREF.shared().unwrap();
+-        if !self.resources.is_subtype(elem_ty, supertype.into()) {
++        if self.atomic_ref_top(elem_ty, false).is_none() {
+             bail!(
+                 self.offset,
+                 "invalid type: `table.atomic.rmw.xchg` only allows subtypes of `anyref`"
+@@ -3634,15 +3806,14 @@ where
+         let table = self.table_type_at(table)?;
+         let elem_ty = table.element_type.into();
+         debug_assert_type_indices_are_ids(elem_ty);
+-        let supertype = RefType::EQREF.shared().unwrap();
+-        if !self.resources.is_subtype(elem_ty, supertype.into()) {
++        let Some(expected) = self.atomic_ref_top(elem_ty, true) else {
+             bail!(
+                 self.offset,
+                 "invalid type: `table.atomic.rmw.cmpxchg` only allows subtypes of `eqref`"
+             );
+-        }
+-        self.pop_operand(Some(elem_ty))?;
++        };
+         self.pop_operand(Some(elem_ty))?;
++        self.pop_operand(Some(expected))?;
+         self.pop_operand(Some(table.index_type()))?;
+         self.push_operand(elem_ty)?;
+         Ok(())
+@@ -3755,9 +3926,7 @@ where
+             .element_type;
+         let is_valid_type = match ty {
+             StorageType::Val(ValType::I32) | StorageType::Val(ValType::I64) => true,
+-            StorageType::Val(v) => self
+-                .resources
+-                .is_subtype(v, RefType::ANYREF.shared().unwrap().into()),
++            StorageType::Val(v) => self.atomic_ref_top(v, false).is_some(),
+             _ => false,
+         };
+         if !is_valid_type {
+@@ -3840,9 +4009,7 @@ where
+         let is_valid_type = match ty {
+             StorageType::I8 | StorageType::I16 => true,
+             StorageType::Val(ValType::I32) | StorageType::Val(ValType::I64) => true,
+-            StorageType::Val(v) => self
+-                .resources
+-                .is_subtype(v, RefType::ANYREF.shared().unwrap().into()),
++            StorageType::Val(v) => self.atomic_ref_top(v, false).is_some(),
+         };
+         if !is_valid_type {
+             bail!(
+@@ -3901,9 +4068,7 @@ where
+         let field = self.mutable_struct_field_at(struct_type_index, field_index)?;
+         let is_valid_type = match field.element_type {
+             StorageType::Val(ValType::I32) | StorageType::Val(ValType::I64) => true,
+-            StorageType::Val(v) => self
+-                .resources
+-                .is_subtype(v, RefType::ANYREF.shared().unwrap().into()),
++            StorageType::Val(v) => self.atomic_ref_top(v, false).is_some(),
+             _ => false,
+         };
+         if !is_valid_type {
+@@ -3927,9 +4092,7 @@ where
+         let field = self.mutable_struct_field_at(struct_type_index, field_index)?;
+         let is_valid_type = match field.element_type {
+             StorageType::Val(ValType::I32) | StorageType::Val(ValType::I64) => true,
+-            StorageType::Val(v) => self
+-                .resources
+-                .is_subtype(v, RefType::EQREF.shared().unwrap().into()),
++            StorageType::Val(v) => self.atomic_ref_top(v, true).is_some(),
+             _ => false,
+         };
+         if !is_valid_type {
+@@ -3939,8 +4102,9 @@ where
+             );
+         }
+         let field_ty = field.element_type.unpack();
++        let expected = self.atomic_cmpxchg_expected(field_ty).unwrap();
+         self.pop_operand(Some(field_ty))?;
+-        self.pop_operand(Some(field_ty))?;
++        self.pop_operand(Some(expected))?;
+         self.pop_concrete_ref(true, struct_type_index)?;
+         self.push_operand(field_ty)?;
+         Ok(())
+@@ -4047,9 +4211,7 @@ where
+         let elem_ty = self.array_type_at(type_index)?.element_type;
+         let is_valid_type = match elem_ty {
+             StorageType::Val(ValType::I32) | StorageType::Val(ValType::I64) => true,
+-            StorageType::Val(v) => self
+-                .resources
+-                .is_subtype(v, RefType::ANYREF.shared().unwrap().into()),
++            StorageType::Val(v) => self.atomic_ref_top(v, false).is_some(),
+             _ => false,
+         };
+         if !is_valid_type {
+@@ -4118,9 +4280,7 @@ where
+         let is_valid_type = match elem_ty {
+             StorageType::I8 | StorageType::I16 => true,
+             StorageType::Val(ValType::I32) | StorageType::Val(ValType::I64) => true,
+-            StorageType::Val(v) => self
+-                .resources
+-                .is_subtype(v, RefType::ANYREF.shared().unwrap().into()),
++            StorageType::Val(v) => self.atomic_ref_top(v, false).is_some(),
+         };
+         if !is_valid_type {
+             bail!(
+@@ -4248,9 +4408,7 @@ where
+         let field = self.mutable_array_type_at(type_index)?;
+         let is_valid_type = match field.element_type {
+             StorageType::Val(ValType::I32) | StorageType::Val(ValType::I64) => true,
+-            StorageType::Val(v) => self
+-                .resources
+-                .is_subtype(v, RefType::ANYREF.shared().unwrap().into()),
++            StorageType::Val(v) => self.atomic_ref_top(v, false).is_some(),
+             _ => false,
+         };
+         if !is_valid_type {
+@@ -4274,9 +4432,7 @@ where
+         let field = self.mutable_array_type_at(type_index)?;
+         let is_valid_type = match field.element_type {
+             StorageType::Val(ValType::I32) | StorageType::Val(ValType::I64) => true,
+-            StorageType::Val(v) => self
+-                .resources
+-                .is_subtype(v, RefType::EQREF.shared().unwrap().into()),
++            StorageType::Val(v) => self.atomic_ref_top(v, true).is_some(),
+             _ => false,
+         };
+         if !is_valid_type {
+@@ -4286,8 +4442,9 @@ where
+             );
+         }
+         let elem_ty = field.element_type.unpack();
++        let expected = self.atomic_cmpxchg_expected(elem_ty).unwrap();
+         self.pop_operand(Some(elem_ty))?;
+-        self.pop_operand(Some(elem_ty))?;
++        self.pop_operand(Some(expected))?;
+         self.pop_operand(Some(ValType::I32))?;
+         self.pop_concrete_ref(true, type_index)?;
+         self.push_operand(elem_ty)?;
+diff --git a/wasmparser/src/validator/types.rs b/wasmparser/src/validator/types.rs
+index 55f099f..322625c 100644
+--- a/wasmparser/src/validator/types.rs
++++ b/wasmparser/src/validator/types.rs
+@@ -1187,7 +1187,8 @@ impl TypeList {
+                     Cont => matches!(a_ty.inner, CT::Cont(_)),
+                     // Nothing else matches. (Avoid full wildcard matches so
+                     // that adding/modifying variants is easier in the future.)
+-                    Extern | Exn | I31 | None | NoFunc | NoExtern | NoExn | NoCont => false,
++                    Extern | Exn | I31 | None | NoFunc | NoExtern | NoExn | NoCont | Waitqueue
++                    | NoWaitqueue => false,
+                 }
+             }
+ 
+@@ -1204,7 +1205,7 @@ impl TypeList {
+                     // Nothing else matches. (Avoid full wildcard matches so
+                     // that adding/modifying variants is easier in the future.)
+                     Cont | Func | Extern | Exn | Any | Eq | Array | I31 | Struct | NoExtern
+-                    | NoExn => false,
++                    | NoExn | Waitqueue | NoWaitqueue => false,
+                 }
+             }
+ 
+@@ -1280,6 +1281,7 @@ impl TypeList {
+                     Any | Eq | Struct | Array | I31 | None => Any,
+                     Exn | NoExn => Exn,
+                     Cont | NoCont => Cont,
++                    Waitqueue | NoWaitqueue => Waitqueue,
+                 };
+                 HeapType::Abstract { shared, ty }
+             }
+diff --git a/wasmprinter/src/lib.rs b/wasmprinter/src/lib.rs
+index 024dcd7..7a591f4 100644
+--- a/wasmprinter/src/lib.rs
++++ b/wasmprinter/src/lib.rs
+@@ -1238,6 +1238,8 @@ impl Printer<'_, '_> {
+                     NoExn => self.print_type_keyword("noexn")?,
+                     Cont => self.print_type_keyword("cont")?,
+                     NoCont => self.print_type_keyword("nocont")?,
++                    Waitqueue => self.print_type_keyword("waitqueue")?,
++                    NoWaitqueue => self.print_type_keyword("nowaitqueue")?,
+                 }
+                 if shared {
+                     self.end_group()?;
+@@ -1435,11 +1437,14 @@ impl Printer<'_, '_> {
+             self.print_name(&state.core.global_names, state.core.globals)?;
+             self.result.write_str(" ")?;
+         }
+-        if ty.shared || ty.mutable {
++        if ty.shared || ty.thread_local || ty.mutable {
+             self.result.write_str("(")?;
+             if ty.shared {
+                 self.print_type_keyword("shared ")?;
+             }
++            if ty.thread_local {
++                self.print_type_keyword("thread_local ")?;
++            }
+             if ty.mutable {
+                 self.print_type_keyword("mut ")?;
+             }
+@@ -1876,6 +1881,9 @@ impl Printer<'_, '_> {
+                 }
+             }
+             self.result.write_str(" ")?;
++            if elem.shared {
++                self.result.write_str("shared ")?;
++            }
+ 
+             if self.config.print_skeleton {
+                 self.result.write_str("...")?;
+@@ -1925,6 +1933,9 @@ impl Printer<'_, '_> {
+                     self.result.write_str(" ")?;
+                 }
+             }
++            if data.shared {
++                self.result.write_str("shared ")?;
++            }
+             if self.config.print_skeleton {
+                 self.result.write_str("...")?;
+             } else {
+diff --git a/wasmprinter/src/operator.rs b/wasmprinter/src/operator.rs
+index 9442f12..8e333ff 100644
+--- a/wasmprinter/src/operator.rs
++++ b/wasmprinter/src/operator.rs
+@@ -709,6 +709,17 @@ macro_rules! define_visit {
+             .ok_or_else(|| anyhow!("implementation limit: type index too large"))?;
+         $self.printer.print_reftype($self.state, rty)?;
+     );
++    (payload $self:ident StructWait $ty:ident $field:ident) => (
++        $self.struct_type_index($ty)?;
++        $self.push_str(" ")?;
++        $self.printer.print_field_idx($self.state, $ty, $field)?;
++    );
++    (payload $self:ident MemoryWait32 $mem:ident) => (
++        $self.memory_index($mem)?;
++    );
++    (payload $self:ident MemoryWait64 $mem:ident) => (
++        $self.memory_index($mem)?;
++    );
+     (payload $self:ident StructGet $ty:ident $field:ident) => (
+         $self.struct_type_index($ty)?;
+         $self.push_str(" ")?;
+@@ -1428,6 +1439,14 @@ macro_rules! define_visit {
+     (name ArrayAtomicRmwXchg) => ("array.atomic.rmw.xchg");
+     (name ArrayAtomicRmwCmpxchg) => ("array.atomic.rmw.cmpxchg");
+     (name RefI31Shared) => ("ref.i31_shared");
++    (name StructWait) => ("struct.wait");
++    (name WaitqueueNotify) => ("waitqueue.notify");
++    (name WaitqueueNew) => ("waitqueue.new");
++    (name ArrayWait) => ("array.wait");
++    (name GlobalWait) => ("global.wait");
++    (name TableWait) => ("table.wait");
++    (name MemoryWait32) => ("memory.wait32");
++    (name MemoryWait64) => ("memory.wait64");
+     (name ContNew) => ("cont.new");
+     (name ContBind) => ("cont.bind");
+     (name Suspend) => ("suspend");
+diff --git a/wast/src/core/binary.rs b/wast/src/core/binary.rs
+index abff4b4..f04f18b 100644
+--- a/wast/src/core/binary.rs
++++ b/wast/src/core/binary.rs
+@@ -455,6 +455,8 @@ impl From<HeapType<'_>> for wasm_encoder::HeapType {
+                     AbstractHeapType::I31 => I31,
+                     AbstractHeapType::Cont => Cont,
+                     AbstractHeapType::NoCont => NoCont,
++                    AbstractHeapType::Waitqueue => Waitqueue,
++                    AbstractHeapType::NoWaitqueue => NoWaitqueue,
+                 };
+                 Self::Abstract { shared, ty }
+             }
+@@ -557,6 +559,7 @@ impl GlobalType<'_> {
+             val_type: self.ty.into(),
+             mutable: self.mutable,
+             shared: self.shared,
++            thread_local: self.thread_local,
+         }
+     }
+ }
+@@ -700,6 +703,22 @@ impl SectionItem for Elem<'_> {
+                 Cow::Owned(exprs.iter().map(|e| e.to_const_expr()).collect()),
+             ),
+         };
++        if self.shared {
++            let offset;
++            let mode = match &self.kind {
++                ElemKind::Active { table, offset: o } => {
++                    offset = o.to_const_expr();
++                    wasm_encoder::ElementMode::Active {
++                        table: table.map(|t| t.unwrap_u32()),
++                        offset: &offset,
++                    }
++                }
++                ElemKind::Passive => wasm_encoder::ElementMode::Passive,
++                ElemKind::Declared => wasm_encoder::ElementMode::Declared,
++            };
++            section.shared_segment(wasm_encoder::ElementSegment { mode, elements });
++            return;
++        }
+         match &self.kind {
+             ElemKind::Active { table, offset } => {
+                 section.active(
+@@ -727,6 +746,21 @@ impl SectionItem for Data<'_> {
+         for val in self.data.iter() {
+             val.push_onto(&mut data);
+         }
++        if self.shared {
++            let offset;
++            let mode = match &self.kind {
++                DataKind::Passive => wasm_encoder::DataSegmentMode::Passive,
++                DataKind::Active { memory, offset: o } => {
++                    offset = o.to_const_expr();
++                    wasm_encoder::DataSegmentMode::Active {
++                        memory_index: memory.unwrap_u32(),
++                        offset: &offset,
++                    }
++                }
++            };
++            section.shared_segment(wasm_encoder::DataSegment { mode, data });
++            return;
++        }
+         match &self.kind {
+             DataKind::Passive => {
+                 section.passive(data);
+@@ -1175,6 +1209,30 @@ pub(crate) mod custom_encoders {
+         );
+     }
+ 
++    pub(crate) fn struct_wait(sink: &mut InstructionSink<'_>, s: &StructAccess<'_>) {
++        sink.struct_wait(s.r#struct.unwrap_u32(), s.field.unwrap_u32());
++    }
++
++    pub(crate) fn array_wait(sink: &mut InstructionSink<'_>, i: &Index<'_>) {
++        sink.array_wait(i.unwrap_u32());
++    }
++
++    pub(crate) fn global_wait(sink: &mut InstructionSink<'_>, i: &Index<'_>) {
++        sink.global_wait(i.unwrap_u32());
++    }
++
++    pub(crate) fn table_wait(sink: &mut InstructionSink<'_>, i: &Index<'_>) {
++        sink.table_wait(i.unwrap_u32());
++    }
++
++    pub(crate) fn memory_wait32(sink: &mut InstructionSink<'_>, m: &MemoryArg<'_>) {
++        sink.memory_wait32(m.mem.unwrap_u32());
++    }
++
++    pub(crate) fn memory_wait64(sink: &mut InstructionSink<'_>, m: &MemoryArg<'_>) {
++        sink.memory_wait64(m.mem.unwrap_u32());
++    }
++
+     pub(crate) fn array_atomic_get(sink: &mut InstructionSink<'_>, i: &Ordered<Index<'_>>) {
+         sink.array_atomic_get((&i.ordering).into(), i.inner.unwrap_u32());
+     }
+diff --git a/wast/src/core/expr.rs b/wast/src/core/expr.rs
+index 20b80a2..ed93732 100644
+--- a/wast/src/core/expr.rs
++++ b/wast/src/core/expr.rs
+@@ -1044,6 +1044,20 @@ instructions! {
+         #[custom_encode]
+         array_atomic_rmw_cmpxchg(Ordered<Index<'a>>) : "array.atomic.rmw.cmpxchg",
+         ref_i31_shared : "ref.i31_shared",
++        #[custom_encode]
++        struct_wait(StructAccess<'a>) : "struct.wait",
++        waitqueue_notify : "waitqueue.notify",
++        waitqueue_new : "waitqueue.new",
++        #[custom_encode]
++        array_wait(Index<'a>) : "array.wait",
++        #[custom_encode]
++        global_wait(Index<'a>) : "global.wait",
++        #[custom_encode]
++        table_wait(Index<'a>) : "table.wait",
++        #[custom_encode]
++        memory_wait32(MemoryArg<'a>) : "memory.wait32",
++        #[custom_encode]
++        memory_wait64(MemoryArg<'a>) : "memory.wait64",
+ 
+         // proposal: simd
+         //
+diff --git a/wast/src/core/memory.rs b/wast/src/core/memory.rs
+index 94f484d..5c6b732 100644
+--- a/wast/src/core/memory.rs
++++ b/wast/src/core/memory.rs
+@@ -117,6 +117,9 @@ pub struct Data<'a> {
+     /// Bytes for this `Data` segment, viewed as the concatenation of all the
+     /// contained slices.
+     pub data: Vec<DataVal<'a>>,
++
++    /// Whether the segment is shared (shared-everything-threads).
++    pub shared: bool,
+ }
+ 
+ /// Different kinds of data segments, either passive or active.
+@@ -143,7 +146,10 @@ impl<'a> Parse<'a> for Data<'a> {
+         let id = parser.parse()?;
+         let name = parser.parse()?;
+ 
+-        let kind = if parser.peek::<&[u8]>()? || parser.peek::<RParen>()? {
++        let kind = if parser.peek::<&[u8]>()?
++            || parser.peek::<RParen>()?
++            || parser.peek::<kw::shared>()?
++        {
+             DataKind::Passive
+ 
+         // ... and otherwise we must be attached to a particular memory as well
+@@ -196,6 +202,7 @@ impl<'a> Parse<'a> for Data<'a> {
+             })?;
+             DataKind::Active { memory, offset }
+         };
++        let shared = parser.parse::<Option<kw::shared>>()?.is_some();
+ 
+         let mut data = Vec::new();
+         while !parser.is_empty() {
+@@ -207,6 +214,7 @@ impl<'a> Parse<'a> for Data<'a> {
+             name,
+             kind,
+             data,
++            shared,
+         })
+     }
+ }
+diff --git a/wast/src/core/resolve/deinline_import_export.rs b/wast/src/core/resolve/deinline_import_export.rs
+index cf8426f..6504b75 100644
+--- a/wast/src/core/resolve/deinline_import_export.rs
++++ b/wast/src/core/resolve/deinline_import_export.rs
+@@ -92,6 +92,7 @@ pub fn run(fields: &mut Vec<ModuleField>) {
+                                 }),
+                             },
+                             data,
++                            shared: false,
+                         }));
+                     }
+ 
+@@ -161,6 +162,7 @@ pub fn run(fields: &mut Vec<ModuleField>) {
+                                 }),
+                             },
+                             payload,
++                            shared: false,
+                         }));
+                     }
+ 
+diff --git a/wast/src/core/resolve/names.rs b/wast/src/core/resolve/names.rs
+index be3a488..2b41c38 100644
+--- a/wast/src/core/resolve/names.rs
++++ b/wast/src/core/resolve/names.rs
+@@ -409,6 +409,21 @@ impl<'a, 'b> ExprResolver<'a, 'b> {
+         }
+ 
+         match instr {
++            I::memory_wait32(i) | I::memory_wait64(i) => {
++                self.resolver.resolve(&mut i.mem, Ns::Memory)?;
++            }
++            I::struct_wait(s) => {
++                self.resolve_field(s)?;
++            }
++            I::array_wait(i) => {
++                self.resolver.resolve(i, Ns::Type)?;
++            }
++            I::global_wait(i) => {
++                self.resolver.resolve(i, Ns::Global)?;
++            }
++            I::table_wait(i) => {
++                self.resolver.resolve(i, Ns::Table)?;
++            }
+             I::memory_size(i) | I::memory_grow(i) | I::memory_fill(i) | I::memory_discard(i) => {
+                 self.resolver.resolve(&mut i.mem, Ns::Memory)?;
+             }
+diff --git a/wast/src/core/table.rs b/wast/src/core/table.rs
+index dfdd80b..e825fd3 100644
+--- a/wast/src/core/table.rs
++++ b/wast/src/core/table.rs
+@@ -133,6 +133,9 @@ pub struct Elem<'a> {
+     pub kind: ElemKind<'a>,
+     /// The payload of this element segment, typically a list of functions.
+     pub payload: ElemPayload<'a>,
++    /// Whether the segment is shared (shared-everything-threads), written as
++    /// a `shared` keyword in front of the element list.
++    pub shared: bool,
+ }
+ 
+ /// Different ways to define an element segment in an mdoule.
+@@ -185,7 +188,9 @@ impl<'a> Parse<'a> for Elem<'a> {
+         // * `(elem (offset ...`
+         // * `(elem (<instr> ...` (omitted `offset`)
+         let mut table_omitted = false;
+-        let kind = if parser.peek::<kw::declare>()? {
++        let kind = if parser.peek::<kw::shared>()? {
++            ElemKind::Passive
++        } else if parser.peek::<kw::declare>()? {
+             parser.parse::<kw::declare>()?;
+             ElemKind::Declared
+         } else if parser.peek::<u32>()?
+@@ -221,6 +226,7 @@ impl<'a> Parse<'a> for Elem<'a> {
+         // * `<reftype> (ref.null func) ...` - list of expressions
+         // * `0 1 ...` - list of indices, only if the table was omitted for the
+         //   legacy way tables were printed.
++        let shared = parser.parse::<Option<kw::shared>>()?.is_some();
+         let indices = if parser.peek::<kw::func>()? {
+             parser.parse::<kw::func>()?;
+             true
+@@ -244,6 +250,7 @@ impl<'a> Parse<'a> for Elem<'a> {
+             name,
+             kind,
+             payload,
++            shared,
+         })
+     }
+ }
+diff --git a/wast/src/core/types.rs b/wast/src/core/types.rs
+index 274fbfb..c82ba6a 100644
+--- a/wast/src/core/types.rs
++++ b/wast/src/core/types.rs
+@@ -194,6 +194,12 @@ pub enum AbstractHeapType {
+     NoExn,
+     /// The bottom type of the contref hierarchy. Part of the stack switching proposal.
+     NoCont,
++    /// The top type of the waitqueue hierarchy. Part of the
++    /// shared-everything-threads proposal.
++    Waitqueue,
++    /// The bottom type of the waitqueue hierarchy. Part of the
++    /// shared-everything-threads proposal.
++    NoWaitqueue,
+ }
+ 
+ impl<'a> Parse<'a> for AbstractHeapType {
+@@ -241,6 +247,12 @@ impl<'a> Parse<'a> for AbstractHeapType {
+         } else if l.peek::<kw::none>()? {
+             parser.parse::<kw::none>()?;
+             Ok(AbstractHeapType::None)
++        } else if l.peek::<kw::waitqueue>()? {
++            parser.parse::<kw::waitqueue>()?;
++            Ok(AbstractHeapType::Waitqueue)
++        } else if l.peek::<kw::nowaitqueue>()? {
++            parser.parse::<kw::nowaitqueue>()?;
++            Ok(AbstractHeapType::NoWaitqueue)
+         } else {
+             Err(l.error())
+         }
+@@ -262,7 +274,9 @@ impl Peek for AbstractHeapType {
+             || kw::noextern::peek(cursor)?
+             || kw::noexn::peek(cursor)?
+             || kw::nocont::peek(cursor)?
+-            || kw::none::peek(cursor)?)
++            || kw::none::peek(cursor)?
++            || kw::waitqueue::peek(cursor)?
++            || kw::nowaitqueue::peek(cursor)?)
+     }
+     fn display() -> &'static str {
+         "absheaptype"
+@@ -559,17 +573,26 @@ pub struct GlobalType<'a> {
+     pub mutable: bool,
+     /// Whether or not the global is shared.
+     pub shared: bool,
++    /// Whether or not the global is thread-local (shared-everything-threads).
++    pub thread_local: bool,
+ }
+ 
+ impl<'a> Parse<'a> for GlobalType<'a> {
+     fn parse(parser: Parser<'a>) -> Result<Self> {
+-        if parser.peek2::<kw::shared>()? || parser.peek2::<kw::r#mut>()? {
++        if parser.peek2::<kw::shared>()?
++            || parser.peek2::<kw::thread_local>()?
++            || parser.peek2::<kw::r#mut>()?
++        {
+             parser.parens(|p| {
+                 let mut shared = false;
++                let mut thread_local = false;
+                 let mut mutable = false;
+                 if p.peek::<kw::shared>()? {
+                     p.parse::<kw::shared>()?;
+                     shared = true;
++                } else if p.peek::<kw::thread_local>()? {
++                    p.parse::<kw::thread_local>()?;
++                    thread_local = true;
+                 }
+                 if p.peek::<kw::r#mut>()? {
+                     p.parse::<kw::r#mut>()?;
+@@ -579,6 +602,7 @@ impl<'a> Parse<'a> for GlobalType<'a> {
+                     ty: p.parse()?,
+                     mutable,
+                     shared,
++                    thread_local,
+                 })
+             })
+         } else {
+@@ -586,6 +610,7 @@ impl<'a> Parse<'a> for GlobalType<'a> {
+                 ty: parser.parse()?,
+                 mutable: false,
+                 shared: false,
++                thread_local: false,
+             })
+         }
+     }
+diff --git a/wast/src/lib.rs b/wast/src/lib.rs
+index 12018f4..20c7ca9 100644
+--- a/wast/src/lib.rs
++++ b/wast/src/lib.rs
+@@ -469,6 +469,9 @@ pub mod kw {
+     custom_keyword!(nan_arithmetic = "nan:arithmetic");
+     custom_keyword!(nan_canonical = "nan:canonical");
+     custom_keyword!(nocont);
++    custom_keyword!(waitqueue);
++    custom_keyword!(nowaitqueue);
++    custom_keyword!(thread_local);
+     custom_keyword!(nofunc);
+     custom_keyword!(noextern);
+     custom_keyword!(noexn);
+diff --git a/wit-component/src/encoding.rs b/wit-component/src/encoding.rs
+index 8665e55..ea9b1e5 100644
+--- a/wit-component/src/encoding.rs
++++ b/wit-component/src/encoding.rs
+@@ -1309,6 +1309,7 @@ impl<'a> EncodingState<'a> {
+                     .into(),
+                     mutable: true,
+                     shared: false,
++                    thread_local: false,
+                 };
+                 let global_name = format!("g{}", shim.name);
+                 shim_globals.global(ty, &ConstExpr::ref_func(trapping_stub.unwrap()));
+@@ -1361,6 +1362,7 @@ impl<'a> EncodingState<'a> {
+                     val_type: ty,
+                     mutable: true,
+                     shared: false,
++                    thread_local: false,
+                 },
+                 &match ty {
+                     ValType::I64 => ConstExpr::i64_const(0),
+diff --git a/wit-component/src/encoding/fixup.rs b/wit-component/src/encoding/fixup.rs
+index d74e6bc..cf6939d 100644
+--- a/wit-component/src/encoding/fixup.rs
++++ b/wit-component/src/encoding/fixup.rs
+@@ -340,6 +340,7 @@ impl FixupModule {
+                     .into(),
+                     mutable: true,
+                     shared: false,
++                    thread_local: false,
+                 },
+             )?;
+ 
+diff --git a/wit-component/src/linking.rs b/wit-component/src/linking.rs
+index 0291cbf..5139003 100644
+--- a/wit-component/src/linking.rs
++++ b/wit-component/src/linking.rs
+@@ -495,6 +495,7 @@ fn make_env_module<'a>(
+                                 val_type: ty.ty.into(),
+                                 mutable: ty.mutable,
+                                 shared: ty.shared,
++                                thread_local: false,
+                             })
+                         }
+                         Type::Tag(_) => continue,
+@@ -560,6 +561,7 @@ fn make_env_module<'a>(
+                 val_type: ty.encoder_ptr(),
+                 mutable,
+                 shared: false,
++                thread_local: false,
+             },
+             &ty.const_expr(value),
+         );
+@@ -965,6 +967,7 @@ fn make_init_module(
+                             val_type: index_type.encoder_ptr(),
+                             mutable,
+                             shared: false,
++                            thread_local: false,
+                         },
+                     )
+                     .unwrap()
+diff --git a/wit-component/src/linking/metadata.rs b/wit-component/src/linking/metadata.rs
+index f23fa21..cb25e81 100644
+--- a/wit-component/src/linking/metadata.rs
++++ b/wit-component/src/linking/metadata.rs
+@@ -647,6 +647,7 @@ impl<'a> Metadata<'a> {
+                                         content_type,
+                                         mutable,
+                                         shared,
++                                        thread_local: _,
+                                     }) => Type::Global(GlobalType {
+                                         ty: content_type.try_into()?,
+                                         mutable,
