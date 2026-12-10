@@ -15,6 +15,11 @@ pub struct ComponentArgs {
     pub args: Vec<String>,
     /// Bytes each memory may grow to.
     pub max_memory_size: Option<usize>,
+    /// TCP and UDP sockets on the host's network.
+    pub inherit_network: bool,
+    pub allow_ip_name_lookup: bool,
+    /// Resources the guest may hold at once (WASI's and the async ABI's).
+    pub max_resources: Option<usize>,
 }
 
 struct Host {
@@ -42,6 +47,11 @@ pub fn run(bytes: &[u8], args: &ComponentArgs) -> wasmtime::Result<i32> {
     wasmtime_wasi::p3::add_to_linker(&mut linker)?;
     let mut wasi = WasiCtx::builder();
     wasi.inherit_stdio().args(&args.args).envs(&args.env);
+    if args.inherit_network {
+        // TCP and UDP are off by default; the Wasmtime CLI turns both on too.
+        wasi.inherit_network().allow_tcp(true).allow_udp(true);
+    }
+    wasi.allow_ip_name_lookup(args.allow_ip_name_lookup);
     for (host, guest) in &args.dirs {
         wasi.preopened_dir(host, guest, FsPerms::ReadWrite)?;
     }
@@ -52,6 +62,12 @@ pub fn run(bytes: &[u8], args: &ComponentArgs) -> wasmtime::Result<i32> {
     let mut store = Store::new(&engine, Host { ctx: wasi.build(), table: ResourceTable::new(), limits: limits.build() });
     if args.max_memory_size.is_some() {
         store.limiter(|host| &mut host.limits);
+    }
+    if let Some(max) = args.max_resources {
+        store.data_mut().table.set_max_capacity(max);
+        if let Some(table) = store.concurrent_resource_table() {
+            table.set_max_capacity(max);
+        }
     }
     // wasmtime-wasi's host functions run on tokio.
     let result = wasmtime_wasi::runtime::in_tokio(async {

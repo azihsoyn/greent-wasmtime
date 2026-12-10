@@ -34,8 +34,9 @@ const LISTEN_BACKLOG: i32 = 4096;
 const USAGE: &str = "usage: greent [OPTIONS] <guest.wasm|guest.wat> [guest args...]";
 const HELP: &str = "\
 Runs a WebAssembly program with WASI preview 1, scheduling its threads
-(wasi-threads) as M:N green threads. A component (WASI 0.2) runs on one
-thread with Wasmtime's WASI; --dir, --env and the guest arguments apply to it.
+(wasi-threads) as M:N green threads. A component (WASI 0.2 or 0.3) runs on one
+thread with Wasmtime's WASI; --dir, --env, the network options and the guest
+arguments apply to it.
 
 usage: greent [OPTIONS] <guest.wasm|guest.wat> [guest args...]
        greent serve [OPTIONS] <component>   (a wasi:http server; greent serve --help)
@@ -47,6 +48,12 @@ Options:
   --tcplisten ADDR      Listen on ADDR (for example 127.0.0.1:8080) and give
                         the guest the socket. Sockets get the fds after the
                         directories (fd 3 if there are none). Repeatable.
+  --inherit-network     Let a component open TCP and UDP sockets on the
+                        host's network (components only)
+  --allow-ip-name-lookup
+                        Let a component resolve host names (components only)
+  --max-resources N     Resources a component may hold at once (components
+                        only; default: Wasmtime's limit)
   --file-io-pool        Run file reads, writes and syncs on a pool of OS
                         threads, so a slow disk or network file system
                         stalls only the calling green thread (each call
@@ -83,6 +90,8 @@ struct Args {
     component: component::ComponentArgs,
     #[cfg_attr(not(feature = "components"), allow(dead_code))]
     tcplisten: bool,
+    /// An option that only a component can use was given.
+    component_only: Option<&'static str>,
 }
 
 fn usage_error(msg: impl std::fmt::Display) -> wasmtime::Error {
@@ -121,6 +130,7 @@ fn parse_args() -> wasmtime::Result<Option<Args>> {
     #[cfg(feature = "components")]
     let mut component = component::ComponentArgs::default();
     let mut tcplisten = false;
+    let mut component_only = None;
     let mut it = std::env::args().skip(1);
     let path = loop {
         let Some(a) = it.next() else { return Err(usage_error("missing the guest program")) };
@@ -185,6 +195,28 @@ fn parse_args() -> wasmtime::Result<Option<Args>> {
             "--file-io-pool" => {
                 wasi.file_io_pool(true);
             }
+            "--inherit-network" => {
+                component_only = Some("--inherit-network");
+                #[cfg(feature = "components")]
+                {
+                    component.inherit_network = true;
+                }
+            }
+            "--allow-ip-name-lookup" => {
+                component_only = Some("--allow-ip-name-lookup");
+                #[cfg(feature = "components")]
+                {
+                    component.allow_ip_name_lookup = true;
+                }
+            }
+            "--max-resources" => {
+                component_only = Some("--max-resources");
+                let _n: usize = parse_number("--max-resources", &value()?)?;
+                #[cfg(feature = "components")]
+                {
+                    component.max_resources = Some(_n);
+                }
+            }
             "--stats" => stats = true,
             "--metrics" => metrics = true,
             _ => return Err(usage_error(format!("unknown option `{a}`"))),
@@ -212,6 +244,7 @@ fn parse_args() -> wasmtime::Result<Option<Args>> {
         #[cfg(feature = "components")]
         component,
         tcplisten,
+        component_only,
     }))
 }
 
@@ -348,6 +381,9 @@ fn main() -> wasmtime::Result<()> {
     #[cfg(not(feature = "components"))]
     if wasmparser::Parser::is_component(&source) {
         return Err(wasmtime::Error::msg("this greent was built without the `components` feature"));
+    }
+    if let Some(option) = args.component_only {
+        return Err(usage_error(format!("{option} is supported only for components")));
     }
     let program = Program::new(&options, &source)?;
     let tuning = program.tuning();
