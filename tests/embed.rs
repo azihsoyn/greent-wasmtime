@@ -892,3 +892,60 @@ fn guest_stack_release_stays_in_its_own_run() {
     assert_eq!(first.join().unwrap(), 0x12345678, "the first run's memory was released");
     assert_eq!(out.results[0].unwrap_i32(), 0, "the second run's thread stack was not released");
 }
+
+/// docs/17 (shared-everything-threads): a `shared` mutable global is one value
+/// for every thread, and `global.atomic.rmw.add` from several threads loses no
+/// increment. An unshared mutable global stays each thread's own.
+#[test]
+fn a_shared_global_is_one_value_for_every_thread() {
+    let wat = module(
+        r#"
+  (global $count (shared mut i32) (i32.const 0))
+  (global $mine (mut i32) (i32.const 0))
+  (func $add (local $i i32)
+    (loop $l
+      (drop (global.atomic.rmw.add seqcst $count (i32.const 1)))
+      (global.set $mine (i32.add (global.get $mine) (i32.const 1)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $l (i32.lt_u (local.get $i) (i32.const 10000)))))
+  (func (export "wasi_thread_start") (param $tid i32) (param $arg i32)
+    (call $add)
+    (i32.atomic.store (i32.add (i32.const 32) (i32.shl (local.get $arg) (i32.const 2))) (global.get $mine))
+    (call $finished))
+  (func (export "main") (result i32) (local $t i32)
+    (loop $l
+      (drop (call $spawn (local.get $t)))
+      (local.set $t (i32.add (local.get $t) (i32.const 1)))
+      (br_if $l (i32.lt_u (local.get $t) (i32.const 8))))
+    (call $wait_count (i32.const 8))
+    (global.atomic.get seqcst $count))
+"#,
+    );
+    let program = Program::new(&options(4), wat.as_bytes()).unwrap();
+    let (test, _log) = Test::new(OnTrap::Exit);
+    let out = run(&program, test, Thread::main(), WasiCtxBuilder::new(), "main", &[]).unwrap();
+    assert!(matches!(out.end, End::Returned), "{:?}", out.end);
+    assert_eq!(out.results[0].unwrap_i32(), 80000);
+    let memory = out.run.memory();
+    for t in 0..8 {
+        // SAFETY: plain reads of the guest's memory after its threads ended.
+        let mine = i32::from_le_bytes(std::array::from_fn(|i| unsafe { *memory.data()[32 + 4 * t + i].get() }));
+        assert_eq!(mine, 10000, "thread {t}");
+    }
+}
+
+/// A module that defines a shared global cannot run with an instance per
+/// thread, which would give each thread its own copy.
+#[test]
+fn a_shared_global_needs_the_shared_instance() {
+    let wat = module(
+        r#"
+  (global $count (shared mut i32) (i32.const 0))
+  (tag $e)
+  (func (export "wasi_thread_start") (param $tid i32) (param $arg i32))
+  (func (export "main"))
+"#,
+    );
+    let err = Program::new(&options(1), wat.as_bytes()).err().expect("an instance per thread");
+    assert!(format!("{err:#}").contains("shared globals or tables"), "{err:#}");
+}

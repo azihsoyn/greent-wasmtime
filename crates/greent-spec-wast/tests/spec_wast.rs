@@ -150,6 +150,7 @@ fn run(test: &WastTest, config: WastConfig) -> wasmtime::Result<()> {
         });
         cx.core_module_hooks(Arc::new(Rewrite));
         cx.register_spectest(&SpectestConfig { use_shared_memory: true, suppress_prints: true })?;
+        cx.default_spectest_imports(test.config.shared_everything_threads.unwrap_or(false));
         if test.config.spec_test.unwrap_or(false) {
             cx.ignore_error_messages(true);
         }

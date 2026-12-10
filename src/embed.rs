@@ -207,6 +207,7 @@ struct Analysis {
     reusable_instances: bool,
     uses_exceptions: bool,
     defines_memories: bool,
+    defines_shared_state: bool,
 }
 
 impl Analysis {
@@ -217,6 +218,7 @@ impl Analysis {
             reusable_instances: r.reusable_instances,
             uses_exceptions: r.uses_exceptions,
             defines_memories: r.defines_memories,
+            defines_shared_state: r.defines_shared_state,
         }
     }
 
@@ -224,7 +226,10 @@ impl Analysis {
     fn write(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&(self.replaced as u64).to_le_bytes());
         out.push(
-            u8::from(self.reusable_instances) | u8::from(self.uses_exceptions) << 1 | u8::from(self.defines_memories) << 2,
+            u8::from(self.reusable_instances)
+                | u8::from(self.uses_exceptions) << 1
+                | u8::from(self.defines_memories) << 2
+                | u8::from(self.defines_shared_state) << 3,
         );
     }
 
@@ -237,6 +242,7 @@ impl Analysis {
             reusable_instances: flags & 1 != 0,
             uses_exceptions: flags & 2 != 0,
             defines_memories: flags & 4 != 0,
+            defines_shared_state: flags & 8 != 0,
         };
         Ok((analysis, rest))
     }
@@ -275,7 +281,12 @@ fn engine(options: &Options, tuning: &mut Tuning, target: Option<&str>) -> wasmt
             wasmtime::bail!("greent compiles with LLVM for the host only; precompile for {target} without it");
         }
     }
-    config.wasm_threads(true).shared_memory(true).wasm_exceptions(true).epoch_interruption(options.epoch);
+    config
+        .wasm_threads(true)
+        .shared_memory(true)
+        .wasm_shared_everything_threads(true)
+        .wasm_exceptions(true)
+        .epoch_interruption(options.epoch);
     // Each thread's store of a module with exception tags gets a GC heap at
     // instantiation. Wasmtime's default reserves 4 GiB of address space for it,
     // and unmapping that at every thread's exit serializes spawns across
@@ -301,6 +312,11 @@ fn engine(options: &Options, tuning: &mut Tuning, target: Option<&str>) -> wasmt
         }
         config.async_preemption(true);
     }
+    // Wasmtime's version does not change with greent's patches, which can
+    // change how a module is serialized; code compiled by another greent is
+    // then refused (or recompiled from the cache) instead of misread.
+    #[allow(unused_mut, reason = "the LLVM build appends to it")]
+    let mut module_version = format!("greent-{}", env!("GREENT_PATCHES_HASH"));
     // Defined functions compiled by LLVM where possible (docs/12).
     if options.llvm {
         #[cfg(feature = "llvm")]
@@ -311,15 +327,13 @@ fn engine(options: &Options, tuning: &mut Tuning, target: Option<&str>) -> wasmt
             if options.fixed_memory {
                 tuning.fixed_memory_base = runtime::FIXED_MEMORY_BASE;
                 greent_llvm::FIXED_MEMORY_BASE.store(runtime::FIXED_MEMORY_BASE as u64, Ordering::Relaxed);
-                config.module_version(wasmtime::ModuleVersionStrategy::Custom(format!(
-                    "greent-fixed-memory-{:#x}",
-                    runtime::FIXED_MEMORY_BASE
-                )))?;
+                module_version.push_str(&format!("-fixed-memory-{:#x}", runtime::FIXED_MEMORY_BASE));
             }
         }
         #[cfg(not(feature = "llvm"))]
         wasmtime::bail!("LLVM compilation needs greent built with --features llvm");
     }
+    config.module_version(wasmtime::ModuleVersionStrategy::Custom(module_version))?;
     // Compiled code is cached on disk the way the Wasmtime CLI does (same
     // default location), so a second run skips compilation.
     #[cfg(feature = "cache")]
@@ -469,6 +483,15 @@ impl Program {
         {
             eprintln!("greent: not sharing the instance between threads: {why}");
             tuning.shared_instance = false;
+        }
+        // docs/17: a shared global or table is one for every thread, which an
+        // instance per thread would copy.
+        if rewritten.defines_shared_state && !tuning.shared_instance {
+            wasmtime::bail!(
+                "the module defines shared globals or tables, which need one instance shared by every thread, \
+                 and this module cannot share its instance (it uses exceptions, defines a memory, \
+                 or the shared instance is turned off)"
+            );
         }
         if reuse_needs_reset && !tuning.shared_instance {
             tuning.reuse_instances = false;
