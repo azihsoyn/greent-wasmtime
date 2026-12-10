@@ -13,7 +13,9 @@ use wasmtime::error::Context as _;
 use wasmtime_test_util::wast::{Compiler, WastConfig, WastTest};
 use wasmtime_wast::{Async, CoreModuleHooks, SpectestConfig, WastContext, WastStore};
 
-use greent_wasmtime::rewrite::{IMPORT_MODULE, NOTIFY, NOTIFY_M64, PREFETCH, WAIT32, WAIT32_M64, WAIT64, WAIT64_M64, rewrite};
+use greent_wasmtime::rewrite::{
+    IMPORT_MODULE, NOTIFY, NOTIFY_M64, PREFETCH, WAIT_UNSHARED, WAIT32, WAIT32_M64, WAIT64, WAIT64_M64, rewrite,
+};
 
 struct Rewrite;
 
@@ -105,6 +107,9 @@ fn define_atomics(linker: &mut Linker<WastStore>, memory: Option<SharedMemory>) 
         Ok(m()?.atomic_notify(effective_addr64(addr, offset)?, count as u32)? as i32)
     })?;
     linker.func_wrap(IMPORT_MODULE, PREFETCH, |_: Caller<'_, WastStore>, _: i32| {})?;
+    linker.func_wrap(IMPORT_MODULE, WAIT_UNSHARED, |_: Caller<'_, WastStore>| -> wasmtime::Result<()> {
+        Err(wasmtime::Trap::AtomicWaitNonSharedMemory.into())
+    })?;
     Ok(())
 }
 
@@ -173,8 +178,9 @@ fn run(test: &WastTest, config: WastConfig) -> wasmtime::Result<()> {
 const UNSUPPORTED: [&str; 0] = [];
 
 /// Tests that fail through the rewrite for other reasons, and why.
-const KNOWN_FAILURES: [(&str, &str); 8] = [
-    // The rewrite changes the code, so the fuel it uses; greent does not use fuel.
+const KNOWN_FAILURES: [(&str, &str); 7] = [
+    // The rewrite turns `throw` into a call to a function that throws (see
+    // `ThrowHelper`), which uses more fuel; greent does not use fuel.
     ("misc_testsuite/fuel/costs.wast", "fuel counts"),
     ("misc_testsuite/fuel/costs-gc.wast", "fuel counts"),
     ("misc_testsuite/fuel/execution.wast", "fuel counts"),
@@ -184,9 +190,7 @@ const KNOWN_FAILURES: [(&str, &str); 8] = [
     // Every memory is shared, so an import declared shared links to a memory
     // defined without it (and the reverse).
     ("spec_testsuite/proposals/threads/imports.wast", "all memories shared"),
-    // Same trap, other message: the maximum the rewrite gives a shared memory
-    // shows in a link error, and a wait on an unshared memory traps as
-    // `unreachable` rather than "atomic wait on non-shared memory".
+    // Same error, other message: the maximum the rewrite gives a shared
+    // memory (it needs one) shows in a link error.
     ("misc_testsuite/linking-errors.wast", "error message"),
-    ("misc_testsuite/threads/atomics_wait_address.wast", "error message"),
 ];

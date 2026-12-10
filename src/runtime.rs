@@ -24,7 +24,8 @@ use crate::executor::Executor;
 use crate::parker::{Parker, WaiterHandle};
 use crate::guest_stack;
 use crate::rewrite::{
-    IMPORT_MODULE, NOTIFY, NOTIFY_M64, PREFETCH, RESET_GLOBAL_PREFIX, STACK_POINTER_EXPORT, WAIT32, WAIT32_M64, WAIT64, WAIT64_M64,
+    IMPORT_MODULE, NOTIFY, NOTIFY_M64, PREFETCH, RESET_GLOBAL_PREFIX, STACK_POINTER_EXPORT, WAIT_UNSHARED, WAIT32, WAIT32_M64, WAIT64,
+    WAIT64_M64,
 };
 use crate::sched::yield_global;
 
@@ -1086,6 +1087,9 @@ fn add_atomics(linker: &mut Linker<Host>) -> wasmtime::Result<()> {
     // Only reached through call_indirect or a ref.func; direct calls compile
     // to a prefetch or to nothing.
     linker.func_wrap(IMPORT_MODULE, PREFETCH, |_: Caller<'_, Host>, _addr: i32| {})?;
+    linker.func_wrap(IMPORT_MODULE, WAIT_UNSHARED, |_: Caller<'_, Host>| -> wasmtime::Result<()> {
+        Err(wasmtime::Trap::AtomicWaitNonSharedMemory.into())
+    })?;
     // Sync host functions that suspend through the patched `Caller::block_on_poll`:
     // no boxed futures and none of the async host-function wrapping per wait.
     linker.func_wrap(IMPORT_MODULE, WAIT32, |mut c: Caller<'_, Host>, addr: i32, expected: i32, timeout: i64, offset: i32| {

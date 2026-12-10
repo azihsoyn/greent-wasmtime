@@ -12,7 +12,9 @@
 //! GREENT_FUZZ_SEED runs the one module of a reported failure.
 
 use arbitrary::Unstructured;
-use greent_wasmtime::rewrite::{IMPORT_MODULE, NOTIFY, NOTIFY_M64, WAIT32, WAIT32_M64, WAIT64, WAIT64_M64, rewrite};
+use greent_wasmtime::rewrite::{
+    IMPORT_MODULE, NOTIFY, NOTIFY_M64, WAIT_UNSHARED, WAIT32, WAIT32_M64, WAIT64, WAIT64_M64, rewrite,
+};
 use wasmtime::*;
 
 const DEFAULT_ITERS: u64 = 300;
@@ -191,6 +193,7 @@ fn link(store: &mut Store<()>, module: &Module) -> Result<(Linker<()>, Option<Sh
         // No memory: the rewrite still adds the imports, which nothing calls.
         None => SharedMemory::new(&engine, MemoryType::shared(0, 1)?)?,
     };
+    linker.func_wrap(IMPORT_MODULE, WAIT_UNSHARED, || -> Result<()> { Err(Error::new(Trap::AtomicWaitNonSharedMemory)) })?;
     {
         let len = move |m: &SharedMemory| m.data().len();
         let mm = m.clone();
@@ -300,24 +303,6 @@ fn digest_shared(m: &SharedMemory) -> String {
     digest(&bytes)
 }
 
-/// The original traps on a wait on its own unshared memory, perhaps for a bad
-/// address first; the rewrite turns that wait into `unreachable`.
-fn same_trap(original: &str, rewritten: &str, unshared_memory: bool) -> bool {
-    original == rewritten
-        || (unshared_memory
-            && rewritten == format!("{:?}", Trap::UnreachableCodeReached)
-            && [Trap::AtomicWaitNonSharedMemory, Trap::HeapMisaligned, Trap::MemoryOutOfBounds]
-                .iter()
-                .any(|t| original == format!("{t:?}")))
-}
-
-fn same(original: &Outcome, rewritten: &Outcome, unshared_memory: bool) -> bool {
-    match (original, rewritten) {
-        (Outcome::Trap(a), Outcome::Trap(b)) => same_trap(a, b, unshared_memory),
-        (a, b) => a == b,
-    }
-}
-
 #[derive(Default)]
 struct Tally {
     compared: u64,
@@ -371,13 +356,6 @@ fn compare(engine: &Engine, wasm: &[u8], tally: &mut Tally) -> Result<(), String
     tally.compared += 1;
     tally.waits += u64::from(rewritten.replaced > 0);
     tally.throws += u64::from(rewritten.uses_exceptions);
-    // A defined memory declared without `shared` (the only importable one is
-    // shared): the rewrite makes it shared and traps its waits itself.
-    let unshared_memory = wasmparser::Parser::new(0).parse_all(wasm).any(|p| match p {
-        Ok(wasmparser::Payload::MemorySection(r)) => r.into_iter().any(|m| m.is_ok_and(|m| !m.shared)),
-        _ => false,
-    });
-
     // The rewritten side first: a start function's wait that would block
     // there would block the original for ever.
     let (mut b, b_init) = Side::new(engine, &rewritten_module).map_err(|e| format!("{e:?}"))?;
@@ -392,7 +370,9 @@ fn compare(engine: &Engine, wasm: &[u8], tally: &mut Tally) -> Result<(), String
     }
     match (&a_init, &b_init) {
         (None, None) => {}
-        (Some(x), Some(y)) if same(x, y, unshared_memory) => return Ok(()),
+        // A wait on an unshared memory traps with the same trap, through
+        // `greent.wait_unshared`.
+        (Some(x), Some(y)) if x == y => return Ok(()),
         _ => return Err(format!("instantiation: original {a_init:?}, rewritten {b_init:?}")),
     }
     let funcs: Vec<String> = original
@@ -412,7 +392,7 @@ fn compare(engine: &Engine, wasm: &[u8], tally: &mut Tally) -> Result<(), String
             Ended::Stop => return Ok(()),
             Ended::Outcome(o) => o,
         };
-        if !same(&ra, &rb, unshared_memory) {
+        if ra != rb {
             return Err(format!("{name}: original {ra:?}, rewritten {rb:?}"));
         }
         let (sa, sb) = (a.state(), b.state());
