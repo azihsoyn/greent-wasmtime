@@ -116,6 +116,10 @@ For functions such as `ayu_ready`, called separately while `main` runs. A new in
 - `Embedder::instantiated(thread, &mut InstanceGlobals)` reads and writes a new instance's exported globals (`get` / `set`) before it runs anything; Ayu sets a mode chosen at run time this way. It is called for the main thread, aside calls, and spawned threads with an instance of their own (after a reused instance's globals were reset); not for threads on a shared instance. An error fails that thread.
 - Dropping a `Program` ends the executor's workers once they find no task (queued tasks still run); green threads waiting for good stay where they are.
 
+## Memory limit (2026-12-10)
+
+`Options::max_memory_size` (the CLI's `--max-memory-size`) caps the bytes the guest's memory may grow to: `memory.grow` past it returns -1, from any thread. Every green thread's store gets a `StoreLimits` with that size, and since the memory is shared, each store sees its whole size, so the cap applies to the memory, not to each thread (`patches/wasmtime-shared-memory-limits.patch` makes a shared memory's growth ask the store's limiter). The memory is created before any store, so a module whose memory starts above the cap fails in `run` instead. `None` (the default) installs no limiter.
+
 ## Limits
 
 - `blocking`'s `f` cannot be stopped: on `stop()` the green thread traps at once, but `f` runs to its end on its OS thread and its result is dropped.

@@ -13,7 +13,10 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
-use wasmtime::{AsContextMut, Caller, Engine, ExternType, InstancePre, Linker, Module, SharedMemory, Store, UpdateDeadline, Val};
+use wasmtime::{
+    AsContextMut, Caller, Engine, ExternType, InstancePre, Linker, Module, SharedMemory, Store, StoreLimits, StoreLimitsBuilder,
+    UpdateDeadline, Val,
+};
 
 use greent_wasi::{BoxFuture, GuestMemory, WasiCtx, WasiCtxBuilder, WasiView};
 
@@ -407,6 +410,8 @@ pub struct Shared {
     /// wasm traps only at a preemption, which `stop` keeps sending.
     async_preemption: bool,
     tick: Duration,
+    /// Every store's limit on the memory (`Options::max_memory_size`).
+    max_memory_size: Option<usize>,
     /// The main thread has ended.
     main_done: AtomicBool,
     /// `Host`s (so stores) alive (`RunHandle::live_stores`).
@@ -443,6 +448,8 @@ pub struct Host {
     role: Role,
     /// The `Shared::wake_gen` this thread has seen.
     seen_wake: u64,
+    /// Applied when `Shared::max_memory_size` is set.
+    limits: StoreLimits,
 }
 
 impl Host {
@@ -771,8 +778,16 @@ fn stopped_error() -> wasmtime::Error {
 fn new_store(shared: &'static Shared, tid: i32, thread: Option<ThreadState>, role: Role) -> Store<Host> {
     shared.live_stores.fetch_add(1, Ordering::Relaxed);
     let seen_wake = shared.wake_gen.load(Ordering::SeqCst);
-    let host = Host { shared, local: LocalStats::default(), waiter: WaiterHandle::new(), tid, thread, role, seen_wake };
+    let limits = match shared.max_memory_size {
+        Some(bytes) => StoreLimitsBuilder::new().memory_size(bytes).build(),
+        None => StoreLimits::default(),
+    };
+    let host = Host { shared, local: LocalStats::default(), waiter: WaiterHandle::new(), tid, thread, role, seen_wake, limits };
     let mut store = Store::new(&shared.engine, host);
+    if shared.max_memory_size.is_some() {
+        // The memory is shared: each store sees its whole size.
+        store.limiter(|host| &mut host.limits);
+    }
     store.set_epoch_deadline(1);
     store.epoch_deadline_callback(|mut s| {
         let host = s.data_mut();
@@ -1272,9 +1287,10 @@ pub async fn run(
     module: Module,
     wasi: &WasiCtxBuilder,
     tuning: Tuning,
+    max_memory_size: Option<usize>,
     backend: Backend,
 ) -> wasmtime::Result<(i32, &'static Shared)> {
-    let (shared, _) = launch(engine, module, wasi, tuning, backend, None)?;
+    let (shared, _) = launch(engine, module, wasi, tuning, max_memory_size, backend, None)?;
     shared.exit_notify.notified().await;
     let code = match shared.ending.get().expect("ending is set before notify") {
         Ending::Returned => 0,
@@ -1294,10 +1310,11 @@ pub(crate) async fn run_embedded(
     module: Module,
     wasi: &WasiCtxBuilder,
     tuning: Tuning,
+    max_memory_size: Option<usize>,
     backend: Backend,
     embedding: Embedding,
 ) -> wasmtime::Result<EmbeddedEnd> {
-    let (shared, main_rx) = launch(engine, module, wasi, tuning, backend, Some(embedding))?;
+    let (shared, main_rx) = launch(engine, module, wasi, tuning, max_memory_size, backend, Some(embedding))?;
     shared.exit_notify.notified().await;
     if !matches!(shared.ending.get(), Some(Ending::Returned)) {
         shared.stop();
@@ -1318,6 +1335,7 @@ fn launch(
     module: Module,
     wasi: &WasiCtxBuilder,
     tuning: Tuning,
+    max_memory_size: Option<usize>,
     backend: Backend,
     embedding: Option<Embedding>,
 ) -> wasmtime::Result<(&'static Shared, Option<MainRx>)> {
@@ -1331,6 +1349,13 @@ fn launch(
             _ => None,
         })
         .ok_or_else(|| wasmtime::Error::msg("guest must import a shared memory (build for wasm32-wasip1-threads)"))?;
+    // The memory is created here, outside any store, so its limiter cannot refuse it.
+    if let Some(limit) = max_memory_size {
+        let initial = memory_ty.minimum().saturating_mul(memory_ty.page_size());
+        if initial > limit as u64 {
+            wasmtime::bail!("the guest's memory starts at {initial} bytes, more than the limit of {limit}");
+        }
+    }
     let memory = if tuning.fixed_memory_base != 0 {
         let want = tuning.fixed_memory_base;
         let mut memory = SharedMemory::new_with_address_hint(&engine, memory_ty.clone(), want)?;
@@ -1386,6 +1411,7 @@ fn launch(
         hooks,
         async_preemption,
         tick,
+        max_memory_size,
         main_done: AtomicBool::new(false),
         live_stores: AtomicU64::new(0),
         trap: Mutex::new(None),

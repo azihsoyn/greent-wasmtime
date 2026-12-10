@@ -18,6 +18,8 @@ use wasmtime::component::{Component, Linker, ResourceTable, TaskGroupId};
 use hyper::header::{HeaderName, HeaderValue};
 use tokio::sync::{Semaphore, mpsc, watch};
 use wasmtime::{Config, Engine, Store, StoreContextMut, StoreLimits, StoreLimitsBuilder};
+
+use crate::parse_size;
 use wasmtime_wasi::{FsPerms, WasiCtx, WasiCtxView, WasiView};
 use wasmtime_wasi_http::handler::{
     HandlerState, Instance, ProxyHandler, ProxyPre, ShouldAccept, WorkerExpiration, WorkerState, WorkerStatus,
@@ -239,21 +241,6 @@ fn parse_duration(s: &str) -> Result<Duration, String> {
         "ns" => Ok(Duration::from_nanos(n)),
         _ => Err(format!("unknown unit {unit}")),
     }
-}
-
-/// Bytes, or with a K, M or G suffix (powers of 1024).
-fn parse_size(s: &str) -> Result<usize, String> {
-    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
-    let (n, unit) = s.split_at(split);
-    let n: usize = n.parse().map_err(|_| "needs a number".to_string())?;
-    let shift = match unit {
-        "" => 0,
-        "K" | "KiB" => 10,
-        "M" | "MiB" => 20,
-        "G" | "GiB" => 30,
-        _ => return Err(format!("unknown unit {unit}")),
-    };
-    n.checked_mul(1 << shift).ok_or_else(|| "too large".to_string())
 }
 
 /// `name: value`.

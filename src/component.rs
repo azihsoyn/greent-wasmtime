@@ -13,11 +13,14 @@ pub struct ComponentArgs {
     pub env: Vec<(String, String)>,
     /// The program name first, as for a module.
     pub args: Vec<String>,
+    /// Bytes each memory may grow to.
+    pub max_memory_size: Option<usize>,
 }
 
 struct Host {
     ctx: WasiCtx,
     table: ResourceTable,
+    limits: wasmtime::StoreLimits,
 }
 
 impl WasiView for Host {
@@ -42,7 +45,14 @@ pub fn run(bytes: &[u8], args: &ComponentArgs) -> wasmtime::Result<i32> {
     for (host, guest) in &args.dirs {
         wasi.preopened_dir(host, guest, FsPerms::ReadWrite)?;
     }
-    let mut store = Store::new(&engine, Host { ctx: wasi.build(), table: ResourceTable::new() });
+    let mut limits = wasmtime::StoreLimitsBuilder::new();
+    if let Some(bytes) = args.max_memory_size {
+        limits = limits.memory_size(bytes);
+    }
+    let mut store = Store::new(&engine, Host { ctx: wasi.build(), table: ResourceTable::new(), limits: limits.build() });
+    if args.max_memory_size.is_some() {
+        store.limiter(|host| &mut host.limits);
+    }
     // wasmtime-wasi's host functions run on tokio.
     let result = wasmtime_wasi::runtime::in_tokio(async {
         let instance = linker.instantiate_async(&mut store, &component).await?;

@@ -51,6 +51,9 @@ Options:
                         threads, so a slow disk or network file system
                         stalls only the calling green thread (each call
                         costs a few microseconds more)
+  --max-memory-size BYTES
+                        Bytes the guest's memory may grow to, or with a K, M
+                        or G suffix (default: the module's maximum)
   --workers N           OS threads that run the green threads
                         (default: the number of CPUs)
   --tick-us N           Preemption tick in microseconds (default: 1000, or GREENT_TICK_US)
@@ -66,6 +69,7 @@ individual scheduler mechanisms for experiments (see the README).";
 
 struct Args {
     workers: usize,
+    max_memory_size: Option<usize>,
     tick: Duration,
     stats: bool,
     metrics: bool,
@@ -86,9 +90,25 @@ fn parse_number<T: std::str::FromStr>(name: &str, v: &str) -> wasmtime::Result<T
     v.parse().map_err(|_| usage_error(format!("{name} takes a number, got `{v}`")))
 }
 
+/// Bytes, or with a K, M or G suffix (powers of 1024).
+fn parse_size(s: &str) -> Result<usize, String> {
+    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let (n, unit) = s.split_at(split);
+    let n: usize = n.parse().map_err(|_| "needs a number".to_string())?;
+    let shift = match unit {
+        "" => 0,
+        "K" | "KiB" => 10,
+        "M" | "MiB" => 20,
+        "G" | "GiB" => 30,
+        _ => return Err(format!("unknown unit {unit}")),
+    };
+    n.checked_mul(1 << shift).ok_or_else(|| "too large".to_string())
+}
+
 /// `None` when --help or --version was handled.
 fn parse_args() -> wasmtime::Result<Option<Args>> {
     let mut workers = std::thread::available_parallelism()?.get();
+    let mut max_memory_size = None;
     // The environment variable lets a test battery run with a finer tick.
     let mut tick = Duration::from_micros(env_flag("GREENT_TICK_US", DEFAULT_TICK.as_micros() as u64)?);
     let mut stats = false;
@@ -152,6 +172,10 @@ fn parse_args() -> wasmtime::Result<Option<Args>> {
                     return Err(usage_error("--workers must be at least 1"));
                 }
             }
+            "--max-memory-size" => {
+                let v = value()?;
+                max_memory_size = Some(parse_size(&v).map_err(|e| usage_error(format!("--max-memory-size {v}: {e}")))?);
+            }
             "--tick-us" => tick = Duration::from_micros(parse_number("--tick-us", &value()?)?),
             "--file-io-pool" => {
                 wasi.file_io_pool(true);
@@ -167,8 +191,13 @@ fn parse_args() -> wasmtime::Result<Option<Args>> {
     {
         component.args = std::iter::once(path.clone()).chain(rest).collect();
     }
+    #[cfg(feature = "components")]
+    {
+        component.max_memory_size = max_memory_size;
+    }
     Ok(Some(Args {
         workers,
+        max_memory_size,
         tick,
         stats,
         metrics,
@@ -245,7 +274,7 @@ fn run_on_tokio(
     }
     let rt = builder.build()?;
     let backend = runtime::Backend::Tokio(rt.handle().clone());
-    let result = rt.block_on(runtime::run(engine, module, &args.wasi, tuning, backend))?;
+    let result = rt.block_on(runtime::run(engine, module, &args.wasi, tuning, args.max_memory_size, backend))?;
     if args.metrics {
         #[cfg(tokio_unstable)]
         print_scheduler_metrics(&rt.metrics(), started.elapsed());
@@ -294,6 +323,7 @@ fn main() -> wasmtime::Result<()> {
     let mut options = Options::from_env()?;
     options.workers = args.workers;
     options.tick = args.tick;
+    options.max_memory_size = args.max_memory_size;
     let source = std::fs::read(&args.path).map_err(|e| wasmtime::Error::msg(format!("cannot read {}: {e}", args.path)))?;
     #[cfg(feature = "components")]
     {
@@ -326,7 +356,8 @@ fn main() -> wasmtime::Result<()> {
             let ex = greent_wasmtime::executor::Executor::new(args.workers, options.compact);
             program.start_preemption(&ex);
             let backend = runtime::Backend::Mn(ex.clone());
-            let r = ex.block_on(runtime::run(engine, module, &args.wasi, program.run_tuning(ExecutorKind::Mn), backend))?;
+            let tuning = program.run_tuning(ExecutorKind::Mn);
+            let r = ex.block_on(runtime::run(engine, module, &args.wasi, tuning, options.max_memory_size, backend))?;
             if args.stats {
                 eprintln!("greent: executor {:?}", ex.stats());
             }
