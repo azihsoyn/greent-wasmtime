@@ -805,3 +805,64 @@ fn a_memory_starting_above_max_memory_size_does_not_run() {
     let error = run(&program, test, Thread::main(), WasiCtxBuilder::new(), "main", &[]).err().expect("an error");
     assert!(format!("{error:?}").contains("more than the limit of 1024"), "{error:?}");
 }
+
+/// Two runs of one `Program` at once, each with its own memory: compacting a
+/// waiting thread of the second run returns pages of the second run's memory,
+/// never of the first's. The thread's stack bounds are laid out the way
+/// wasi-libc's `pthread_create` leaves them (`guest_stack::find`).
+#[test]
+fn guest_stack_release_stays_in_its_own_run() {
+    // Each run writes a marker at 0x20000, waits, and returns what is there
+    // then. Run 1 writes it from a thread whose stack is [0x10000, 0x80000)
+    // with its stack pointer at 0x70000, which waits while it is compacted.
+    let wat = r#"(module
+  (import "env" "memory" (memory 16 16 shared))
+  (import "wasi" "thread-spawn" (func $spawn (param i32) (result i32)))
+  (global $__stack_pointer (mut i32) (i32.const 0x8000))
+  (func (export "wasi_thread_start") (param $tid i32) (param $arg i32)
+    (i32.store (i32.const 0x20000) (i32.const 0x12345678))
+    (global.set $__stack_pointer (i32.const 0x70000))
+    (drop (memory.atomic.wait32 (i32.const 8) (i32.const 0) (i64.const 300000000)))
+    ;; Below its stack pointer: zero once released.
+    (i32.store (i32.const 16) (i32.load (i32.const 0x20000)))
+    (drop (i32.atomic.rmw.add (i32.const 0) (i32.const 1)))
+    (drop (memory.atomic.notify (i32.const 0) (i32.const 1))))
+  (func (export "main") (param $run i32) (result i32)
+    (if (i32.eqz (local.get $run))
+      (then
+        (i32.store (i32.const 0x20000) (i32.const 0x12345678))
+        (drop (memory.atomic.wait32 (i32.const 8) (i32.const 0) (i64.const 600000000)))
+        (return (i32.load (i32.const 0x20000)))))
+    ;; start_args at 0x7fff0: stack top, TLS block.
+    (i32.store (i32.const 0x7fff0) (i32.const 0x7ffe0))
+    (i32.store (i32.const 0x7fff4) (i32.const 0x90000))
+    ;; struct pthread at the TLS block: self, ..., map_base, map_size, stack, stack_size.
+    (i32.store (i32.const 0x90000) (i32.const 0x90000))
+    (i32.store (i32.const 0x90008) (i32.const 0x10000))
+    (i32.store (i32.const 0x9000c) (i32.const 0x70000))
+    (i32.store (i32.const 0x90010) (i32.const 0x7ffe0))
+    (i32.store (i32.const 0x90014) (i32.const 0x6fff0))
+    (drop (call $spawn (i32.const 0x7fff0)))
+    (loop $l
+      (if (i32.eqz (i32.atomic.load (i32.const 0)))
+        (then
+          (drop (memory.atomic.wait32 (i32.const 0) (i32.const 0) (i64.const -1)))
+          (br $l))))
+    (i32.load (i32.const 16))))"#;
+    let options = Options { compact: Some(Duration::from_millis(2)), ..options(2) };
+    let program = Arc::new(Program::new(&options, wat.as_bytes()).unwrap());
+    let first = {
+        let program = program.clone();
+        std::thread::spawn(move || {
+            let (test, _log) = Test::new(OnTrap::Exit);
+            let out = run(&program, test, Thread::main(), WasiCtxBuilder::new(), "main", &[Val::I32(0)]).unwrap();
+            out.results[0].unwrap_i32()
+        })
+    };
+    std::thread::sleep(Duration::from_millis(100));
+    let (test, _log) = Test::new(OnTrap::Exit);
+    let out = run(&program, test, Thread::main(), WasiCtxBuilder::new(), "main", &[Val::I32(1)]).unwrap();
+    assert!(matches!(out.end, End::Returned), "{:?}", out.end);
+    assert_eq!(first.join().unwrap(), 0x12345678, "the first run's memory was released");
+    assert_eq!(out.results[0].unwrap_i32(), 0, "the second run's thread stack was not released");
+}

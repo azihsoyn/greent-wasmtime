@@ -20,7 +20,9 @@ impl GuestMemory {
         if addr % align != 0 {
             return Err(Trap::HeapMisaligned.into());
         }
-        Ok(data[addr as usize].get())
+        // Not `data[addr]`: an empty range may start at the very end.
+        // SAFETY: `addr <= data.len()`, so the pointer is in or one past `data`.
+        Ok(std::cell::UnsafeCell::raw_get(unsafe { data.as_ptr().add(addr as usize) }))
     }
 
     /// Host address of guest address 0. Shared memories never move.

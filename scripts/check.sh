@@ -242,6 +242,34 @@ if [ $code -eq 0 ] || ! printf '%s\n' "$out" | grep -q "atomic wait on non-share
   fails=$((fails + 1))
   echo "FAIL unshared-wait:"; show "$out"
 fi
+# Guests that try to break the host: each must end on its own (exit status 0,
+# or 1 for a refused module), never panic or abort the host.
+for g in empty-buffer-at-end deep-typescript; do
+  runs=$((runs + 1))
+  out=$(run guests/wat/$g.wat)
+  if [ $? -ne 0 ]; then
+    fails=$((fails + 1))
+    echo "FAIL $g:"; show "$out"
+  fi
+done
+runs=$((runs + 1))
+out=$(run guests/wat/invalid-tag.wat)
+if [ $? -ne 1 ] || ! printf '%s\n' "$out" | grep -q "unknown tag"; then
+  fails=$((fails + 1))
+  echo "FAIL invalid-tag:"; show "$out"
+fi
+# 2^26 iovecs in one call: the host reads only the first 1024. Copying them
+# all took 1.5 GB.
+runs=$((runs + 1))
+rss_mb=$(python3 -c '
+import resource, subprocess, sys
+code = subprocess.run(sys.argv[1:], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60).returncode
+rss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+print(-1 if code else rss // (1 << 20 if sys.platform == "darwin" else 1 << 10))' "$BIN" guests/wat/many-iovecs.wat)
+if [ "$rss_mb" -lt 0 ] || [ "$rss_mb" -gt 200 ]; then
+  fails=$((fails + 1))
+  echo "FAIL many-iovecs: exit status or peak memory (MB): $rss_mb"
+fi
 # greent.prefetch neither traps nor disturbs the values around it, at any address.
 runs=$((runs + 1))
 out=$(run guests/wat/prefetch.wat)

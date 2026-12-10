@@ -59,10 +59,12 @@ pub fn find(mem: &GuestMemory, start_arg: u32, hint: u32) -> Option<(Range, u32)
 fn stack_fields(mem: &GuestMemory, p: u32, top: u32, start_arg: u32) -> Option<u32> {
     let mut off = 8;
     while off <= STACK_FIELD_MAX_OFFSET {
-        if mem.read_u32(p + off).ok()? == top {
-            let size = mem.read_u32(p + off + 4).ok()?;
-            let map_base = mem.read_u32(p + off - 8).ok()?;
-            let map_size = mem.read_u32(p + off - 4).ok()?;
+        // `p` comes from guest memory: past 4 GiB is no struct.
+        let at = p.checked_add(off)?;
+        if mem.read_u32(at).ok()? == top {
+            let size = mem.read_u32(at.checked_add(4)?).ok()?;
+            let map_base = mem.read_u32(at - 8).ok()?;
+            let map_size = mem.read_u32(at - 4).ok()?;
             // wasi-libc computes the size from the unaligned top (where
             // `start_args` sit); starting from there never goes below the
             // real limit, whichever top a version uses.
