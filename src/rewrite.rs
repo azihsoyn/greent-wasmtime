@@ -14,7 +14,8 @@
 //! each other still link (one module's memory 0 may be another's memory 1).
 //! Their wait and notify stay Wasmtime's own instructions: a memory the module
 //! defines belongs to one instance, as in wasi-threads, so no other thread can
-//! wake a wait on it. A wait on any memory declared without `shared` traps.
+//! wake a wait on it. A wait on any memory declared without `shared` traps,
+//! through `greent.wait_unshared`, with Wasmtime's trap for it.
 //!
 //! A 64-bit memory 0 calls the `*_m64` imports, which take i64 addresses and
 //! offsets.
@@ -34,6 +35,9 @@ pub const NOTIFY: &str = "notify";
 pub const WAIT32_M64: &str = "wait32_m64";
 pub const WAIT64_M64: &str = "wait64_m64";
 pub const NOTIFY_M64: &str = "notify_m64";
+/// `() -> ()`: traps as a wait on an unshared memory does
+/// (`Trap::AtomicWaitNonSharedMemory`); greent made that memory shared.
+pub const WAIT_UNSHARED: &str = "wait_unshared";
 /// A cache hint the guest may import, `(i32) -> ()`: LLVM compiles a direct
 /// call to it as a prefetch, Cranelift as nothing (`Module::is_greent_prefetch`).
 pub const PREFETCH: &str = "prefetch";
@@ -51,7 +55,7 @@ fn max_pages(memory64: bool, page_size_log2: Option<u32>) -> u64 {
     u64::try_from((1u128 << bits) >> page_size_log2.unwrap_or(16)).unwrap_or(u64::MAX).min(cap)
 }
 
-type HostImports = [(&'static str, &'static [ValType], &'static [ValType]); 3];
+type HostImports = [(&'static str, &'static [ValType], &'static [ValType]); 4];
 
 /// (name, params, results) in the order the imports are appended.
 const HOST_IMPORTS: HostImports = [
@@ -60,12 +64,14 @@ const HOST_IMPORTS: HostImports = [
     (WAIT64, &[ValType::I32, ValType::I64, ValType::I64, ValType::I32], &[ValType::I32]),
     // addr, count, offset -> woken
     (NOTIFY, &[ValType::I32, ValType::I32, ValType::I32], &[ValType::I32]),
+    (WAIT_UNSHARED, &[], &[]),
 ];
 /// The imports for a 64-bit memory 0, in the same order.
 const HOST_IMPORTS_M64: HostImports = [
     (WAIT32_M64, &[ValType::I64, ValType::I32, ValType::I64, ValType::I64], &[ValType::I32]),
     (WAIT64_M64, &[ValType::I64, ValType::I64, ValType::I64, ValType::I64], &[ValType::I32]),
     (NOTIFY_M64, &[ValType::I64, ValType::I32, ValType::I64], &[ValType::I32]),
+    (WAIT_UNSHARED, &[], &[]),
 ];
 const ADDED: u32 = HOST_IMPORTS.len() as u32;
 
@@ -194,6 +200,13 @@ impl Rewriter {
         f.instruction(&Instruction::End);
         f.instruction(&Instruction::LocalGet(scratch));
         Ok(())
+    }
+
+    /// After an unshared wait's atomic load: traps with Wasmtime's trap for it.
+    fn trap_unshared_wait(&self, f: &mut Function) {
+        f.instruction(&Instruction::Drop);
+        f.instruction(&Instruction::Call(self.host_func(3)));
+        f.instruction(&Instruction::Unreachable);
     }
 
     /// Whether `memarg`'s memory was declared without `shared` and greent made
@@ -369,12 +382,12 @@ impl Reencode for Rewriter {
                 Operator::MemoryAtomicWait32 { memarg } if self.made_shared(&memarg) => {
                     self.unshared_wait(&mut f, scratch, &memarg)?;
                     f.instruction(&Instruction::I32AtomicLoad(self.mem_arg(memarg)?));
-                    f.instruction(&Instruction::Unreachable);
+                    self.trap_unshared_wait(&mut f);
                 }
                 Operator::MemoryAtomicWait64 { memarg } if self.made_shared(&memarg) => {
                     self.unshared_wait(&mut f, scratch, &memarg)?;
                     f.instruction(&Instruction::I64AtomicLoad(self.mem_arg(memarg)?));
-                    f.instruction(&Instruction::Unreachable);
+                    self.trap_unshared_wait(&mut f);
                 }
                 // Atomics on the other memories stay Wasmtime's.
                 op @ (Operator::MemoryAtomicWait32 { memarg }
