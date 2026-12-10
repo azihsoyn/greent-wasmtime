@@ -100,6 +100,9 @@ struct Task {
     stack_hint: AtomicUsize,
     /// Compactor pass during which the task last went IDLE.
     idle_pass: AtomicU32,
+    /// In `Shared::tasks`. A task is listed when it first parks: one that
+    /// never parks has no stack to compact, and spawns skip the list's lock.
+    listed: AtomicBool,
     /// The green thread's guest stack, low end << 32 | top (`set_guest_stack`).
     guest_stack: AtomicU64,
     /// Where the green thread's guest `__stack_pointer` is stored; 0 if unknown.
@@ -396,7 +399,19 @@ pub fn note_stack(addr: usize) {
         let t = ctx.current.get();
         if !t.is_null() {
             // SAFETY: the current task is owned by this worker and alive.
-            unsafe { (*t).stack_hint.store(addr, Ordering::Relaxed) };
+            let task = unsafe { &*t };
+            task.stack_hint.store(addr, Ordering::Relaxed);
+            if let Some(tasks) = &ctx.exec.tasks
+                && !task.listed.swap(true, Ordering::Relaxed)
+            {
+                // SAFETY: `current` comes from `Arc::as_ptr` of a live task;
+                // the count taken here is the `Arc` dropped below.
+                let arc = unsafe {
+                    Arc::increment_strong_count(t);
+                    Arc::from_raw(t)
+                };
+                tasks.lock().unwrap().push(Arc::downgrade(&arc));
+            }
         }
     }
 }
@@ -651,13 +666,11 @@ impl Executor {
             chain_worker: AtomicUsize::new(NO_WORKER),
             stack_hint: AtomicUsize::new(0),
             idle_pass: AtomicU32::new(0),
+            listed: AtomicBool::new(false),
             guest_stack: AtomicU64::new(0),
             guest_sp: AtomicUsize::new(0),
             saved: UnsafeCell::new(None),
         });
-        if let Some(tasks) = &self.shared.tasks {
-            tasks.lock().unwrap().push(Arc::downgrade(&task));
-        }
         self.shared.schedule_woken(task);
     }
 
