@@ -1,5 +1,5 @@
 diff --git a/crates/cranelift/src/func_environ.rs b/crates/cranelift/src/func_environ.rs
-index a0249ee..cdb28f0 100644
+index a0249ee..7c879a3 100644
 --- a/crates/cranelift/src/func_environ.rs
 +++ b/crates/cranelift/src/func_environ.rs
 @@ -624,6 +624,17 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
@@ -72,6 +72,25 @@ index a0249ee..cdb28f0 100644
 +    }
 +
      pub fn global_addr(
+         &mut self,
+         builder: &mut FunctionBuilder<'_>,
+@@ -5959,6 +6010,18 @@ impl FuncEnvironment<'_> {
+         addr
+     }
+ 
++    /// greent patch: the bounds-checked address of a table element and the
++    /// flags to access it with, for machine atomics on it.
++    pub(crate) fn table_elem_addr_and_flags(
++        &mut self,
++        builder: &mut FunctionBuilder<'_>,
++        table_index: TableIndex,
++        index: ir::Value,
++    ) -> (ir::Value, ir::MemFlagsData) {
++        let table_data = self.get_or_create_table(builder.func, table_index);
++        table_data.prepare_table_addr(self, builder, index, table_index)
++    }
++
+     pub fn translate_atomic_notify(
          &mut self,
          builder: &mut FunctionBuilder<'_>,
 diff --git a/crates/cranelift/src/func_environ/gc.rs b/crates/cranelift/src/func_environ/gc.rs
@@ -184,7 +203,7 @@ index 1c64901..fda6524 100644
              .alias_regions
              .vm_null_heap_data()
 diff --git a/crates/cranelift/src/translate/code_translator.rs b/crates/cranelift/src/translate/code_translator.rs
-index 5a99fd3..53b8fb6 100644
+index 5a99fd3..2a9f878 100644
 --- a/crates/cranelift/src/translate/code_translator.rs
 +++ b/crates/cranelift/src/translate/code_translator.rs
 @@ -3381,7 +3381,11 @@ pub fn translate_operator(
@@ -211,7 +230,7 @@ index 5a99fd3..53b8fb6 100644
                  }
                  // An `eqref` global: compared by identity, which is the raw
                  // reference.
-@@ -3451,6 +3457,42 @@ pub fn translate_operator(
+@@ -3451,6 +3457,56 @@ pub fn translate_operator(
              };
              environ.stacks.push1(old);
          }
@@ -219,8 +238,12 @@ index 5a99fd3..53b8fb6 100644
 +            if let Some(ty) = environ.direct_table_atomics(TableIndex::from_u32(*table_index)) =>
 +        {
 +            let index = environ.stacks.pop1();
-+            let addr = environ.table_elem_addr(builder, TableIndex::from_u32(*table_index), index);
-+            let v = builder.ins().atomic_load(I32, ir::MemFlagsData::trusted(), addr);
++            let (addr, flags) = environ.table_elem_addr_and_flags(
++                builder,
++                TableIndex::from_u32(*table_index),
++                index,
++            );
++            let v = builder.ins().atomic_load(I32, flags, addr);
 +            environ.note_atomic_ref(builder, WasmValType::Ref(ty), v);
 +            environ.stacks.push1(v);
 +        }
@@ -228,15 +251,22 @@ index 5a99fd3..53b8fb6 100644
 +            if environ.direct_table_atomics(TableIndex::from_u32(*table_index)).is_some() =>
 +        {
 +            let (index, value) = environ.stacks.pop2();
-+            let addr = environ.table_elem_addr(builder, TableIndex::from_u32(*table_index), index);
-+            builder.ins().atomic_store(ir::MemFlagsData::trusted(), value, addr);
++            let (addr, flags) = environ.table_elem_addr_and_flags(
++                builder,
++                TableIndex::from_u32(*table_index),
++                index,
++            );
++            builder.ins().atomic_store(flags, value, addr);
 +        }
 +        Operator::TableAtomicRmwXchg { table_index, .. }
 +            if let Some(ty) = environ.direct_table_atomics(TableIndex::from_u32(*table_index)) =>
 +        {
 +            let (index, value) = environ.stacks.pop2();
-+            let addr = environ.table_elem_addr(builder, TableIndex::from_u32(*table_index), index);
-+            let flags = ir::MemFlagsData::trusted();
++            let (addr, flags) = environ.table_elem_addr_and_flags(
++                builder,
++                TableIndex::from_u32(*table_index),
++                index,
++            );
 +            let v = builder.ins().atomic_rmw(I32, flags, AtomicRmwOp::Xchg, addr, value);
 +            environ.note_atomic_ref(builder, WasmValType::Ref(ty), v);
 +            environ.stacks.push1(v);
@@ -245,8 +275,11 @@ index 5a99fd3..53b8fb6 100644
 +            if let Some(ty) = environ.direct_table_atomics(TableIndex::from_u32(*table_index)) =>
 +        {
 +            let (index, expected, replacement) = environ.stacks.pop3();
-+            let addr = environ.table_elem_addr(builder, TableIndex::from_u32(*table_index), index);
-+            let flags = ir::MemFlagsData::trusted();
++            let (addr, flags) = environ.table_elem_addr_and_flags(
++                builder,
++                TableIndex::from_u32(*table_index),
++                index,
++            );
 +            let v = builder.ins().atomic_cas(flags, addr, expected, replacement);
 +            environ.note_atomic_ref(builder, WasmValType::Ref(ty), v);
 +            environ.stacks.push1(v);
@@ -254,7 +287,7 @@ index 5a99fd3..53b8fb6 100644
          Operator::TableAtomicGet { table_index, .. } => {
              let table_index = TableIndex::from_u32(*table_index);
              let index = environ.stacks.pop1();
-@@ -4529,7 +4571,11 @@ fn translate_global_atomic_rmw(
+@@ -4529,7 +4585,11 @@ fn translate_global_atomic_rmw(
      let index = GlobalIndex::from_u32(global_index);
      let arg = environ.stacks.pop1();
      let old = match environ.global_atomic_addr(builder, index) {
