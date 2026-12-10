@@ -360,6 +360,10 @@ impl std::fmt::Debug for ConfigHook {
 /// at once). Holds the threads that tick preemption and, once a run needs
 /// it, the M:N executor; the executor's worker threads are not stopped when
 /// the `Program` is dropped (the ticker is).
+///
+/// Each run leaks its shared state, including the guest's memory and the
+/// instances kept for reuse: run many times in one process, the memory the
+/// guest touched adds up (docs/16, limitations).
 pub struct Program {
     engine: Engine,
     module: Module,
