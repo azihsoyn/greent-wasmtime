@@ -120,6 +120,8 @@ let out = run(&program, Arc::new(MyEmbedder), main_state, WasiCtxBuilder::new(),
 
 `Options::max_memory_size`（CLI の `--max-memory-size`）は、ゲストのメモリが伸びられるバイト数の上限である。どのスレッドからでも、超える `memory.grow` は -1 を返す。すべてのグリーンスレッドのストアにその大きさの `StoreLimits` を付ける。メモリは共有なので、どのストアもメモリ全体の大きさを見る。そのため、上限はスレッドごとではなくメモリ全体に効く（共有メモリを伸ばす時にストアの limiter に聞くのは `patches/wasmtime-shared-memory-limits.patch`）。メモリはストアより先に作るため、最初から上限を超えるモジュールは `run` がエラーを返す。`None`（既定）では limiter を付けない。
 
+`Tuning::max_threads`（CLI の `--max-threads`、`GREENT_MAX_THREADS`）は、ゲストが同時に生かしておけるグリーンスレッドの数の上限である。超える `thread-spawn` は失敗を返す。待っているスレッドは 1 本あたり約 18 KiB のホストのメモリを使い、これは `max_memory_size` に数えない。既定の 0 は上限なしで、Wasmtime と同じである。動き出す前のスレッドもこの数に入るので、100 万本を一気に作るプログラムは上限を付けると途中で失敗する。同時に生成したスレッドが同じ時に検査を通ることがあり、上限を超える数はワーカー数までである。
+
 ## 制限
 
 - `blocking` の `f` は止められない。`stop()` でグリーンスレッドはすぐにトラップするが、`f` は OS スレッドで最後まで動き、結果は捨てられる。

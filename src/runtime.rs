@@ -85,6 +85,10 @@ pub struct Tuning {
     /// Place the guest's shared memory at this address (0: anywhere). Code
     /// that LLVM compiled with it as a constant needs the memory there.
     pub fixed_memory_base: usize,
+    /// Green threads alive at once that the guest may spawn (0, the default:
+    /// no limit); past it `thread-spawn` fails. Each parked one costs about
+    /// 18 KiB of host memory, which `max_memory_size` does not count.
+    pub max_threads: usize,
 }
 
 /// Where `GREENT_FIXED_MEMORY` places the guest memory: 32 TiB, inside the
@@ -855,6 +859,16 @@ fn spawn_thread(caller: &mut Caller<'_, Host>, start_arg: i32) -> wasmtime::Resu
     let shared = caller.data().shared;
     if shared.stopped.load(Ordering::Relaxed) {
         return Err(stopped_error());
+    }
+    // Spawners at once may each pass the check, so the limit can be
+    // exceeded by up to the number of workers.
+    let max = shared.tuning.max_threads as u64;
+    if max != 0 {
+        let live = shared.stats.threads_spawned.load(Ordering::Relaxed)
+            - shared.stats.threads_done.load(Ordering::Relaxed);
+        if live >= max {
+            return Ok(SPAWN_FAILED);
+        }
     }
     let tid = shared.next_tid.fetch_add(1, Ordering::Relaxed);
     if tid > MAX_TID {

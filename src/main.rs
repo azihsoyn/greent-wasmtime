@@ -54,6 +54,8 @@ Options:
   --max-memory-size BYTES
                         Bytes the guest's memory may grow to, or with a K, M
                         or G suffix (default: the module's maximum)
+  --max-threads N       Green threads the guest may have alive at once; past
+                        it thread-spawn fails (default: no limit)
   --workers N           OS threads that run the green threads
                         (default: the number of CPUs)
   --tick-us N           Preemption tick in microseconds (default: 1000, or GREENT_TICK_US)
@@ -70,6 +72,7 @@ individual scheduler mechanisms for experiments (see the README).";
 struct Args {
     workers: usize,
     max_memory_size: Option<usize>,
+    max_threads: Option<usize>,
     tick: Duration,
     stats: bool,
     metrics: bool,
@@ -109,6 +112,7 @@ fn parse_size(s: &str) -> Result<usize, String> {
 fn parse_args() -> wasmtime::Result<Option<Args>> {
     let mut workers = std::thread::available_parallelism()?.get();
     let mut max_memory_size = None;
+    let mut max_threads = None;
     // The environment variable lets a test battery run with a finer tick.
     let mut tick = Duration::from_micros(env_flag("GREENT_TICK_US", DEFAULT_TICK.as_micros() as u64)?);
     let mut stats = false;
@@ -176,6 +180,7 @@ fn parse_args() -> wasmtime::Result<Option<Args>> {
                 let v = value()?;
                 max_memory_size = Some(parse_size(&v).map_err(|e| usage_error(format!("--max-memory-size {v}: {e}")))?);
             }
+            "--max-threads" => max_threads = Some(parse_number("--max-threads", &value()?)?),
             "--tick-us" => tick = Duration::from_micros(parse_number("--tick-us", &value()?)?),
             "--file-io-pool" => {
                 wasi.file_io_pool(true);
@@ -198,6 +203,7 @@ fn parse_args() -> wasmtime::Result<Option<Args>> {
     Ok(Some(Args {
         workers,
         max_memory_size,
+        max_threads,
         tick,
         stats,
         metrics,
@@ -324,6 +330,9 @@ fn main() -> wasmtime::Result<()> {
     options.workers = args.workers;
     options.tick = args.tick;
     options.max_memory_size = args.max_memory_size;
+    if let Some(n) = args.max_threads {
+        options.tuning.max_threads = n;
+    }
     let source = std::fs::read(&args.path).map_err(|e| wasmtime::Error::msg(format!("cannot read {}: {e}", args.path)))?;
     #[cfg(feature = "components")]
     {

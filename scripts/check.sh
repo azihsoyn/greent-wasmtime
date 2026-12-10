@@ -258,6 +258,12 @@ if [ $? -ne 1 ] || ! printf '%s\n' "$out" | grep -q "unknown tag"; then
   fails=$((fails + 1))
   echo "FAIL invalid-tag:"; show "$out"
 fi
+runs=$((runs + 1))
+out=$(run --max-threads 100 guests/wat/max-threads.wat)
+if [ $? -ne 0 ]; then
+  fails=$((fails + 1))
+  echo "FAIL max-threads:"; show "$out"
+fi
 # 2^26 iovecs in one call: the host reads only the first 1024. Copying them
 # all took 1.5 GB.
 runs=$((runs + 1))
