@@ -72,6 +72,8 @@ A module that uses exceptions cannot share its instance, since exception objects
   - 10 of them pass, with and without the pinned register.
   - `shared-builtins.wast` uses the old component syntax (`canon thread.spawn`) that the current wast cannot parse, so it is left out.
 - The tests import globals, tables and functions (some shared) that the spectest module lacks. wasmtime-wast gains `default_spectest_imports`, which for SET tests defines each import as a fresh item of exactly the imported type holding its default value. A module importing a type with no default (a non-null reference) is only validated.
+- `tests/misc_testsuite/shared-everything-threads/atomic-values.wast` (added by greent): the values the global, table, struct and array atomics return and leave, sign and zero extension of `i8` and `i16`, and the out-of-bounds and null traps. The proposal's tests only check that modules compile.
+  - wasmparser 0.264 accepts only subtypes of unshared `anyref` in the global atomics on references (and only shared ones for tables). A shared global can only have a shared type, so no atomic works on a shared reference global. The test leaves reference globals out until wasmparser is fixed.
 - greent's `tests/embed.rs`:
   - Eight threads each add 1 to a shared global 10,000 times with `global.atomic.rmw.add`; the result is 80,000, while an unshared global stays at 10,000 in each thread.
   - `Program::new` refuses a module that uses exceptions and defines a shared global.

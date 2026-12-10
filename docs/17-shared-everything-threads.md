@@ -72,6 +72,8 @@ greent は既定で 1 つのインスタンスをすべてのスレッドで共�
   - 10 件が通る（pinned register ありとなしの両方）
   - `shared-builtins.wast` は component の古い書き方（`canon thread.spawn`）で、今の wast では読めないので入れていない
 - テストは spectest に無い global・table・関数（shared なものを含む）を import する。wasmtime-wast に `default_spectest_imports` を足し、SET のテストでは import された型そのものの既定値の項目を定義する。既定値の無い型（null でない参照）を import するモジュールは、検証だけする
+- `tests/misc_testsuite/shared-everything-threads/atomic-values.wast`（greent が足した）：global・table・struct・array の atomic 命令が返す値と残す値、`i8`・`i16` の符号拡張とゼロ拡張、範囲外と null の trap。提案のテストはコンパイルが通るかまでしか見ていない
+  - wasmparser 0.264 は、参照型の global の atomic 命令に shared でない `anyref` の部分型しか受け付けない（table は逆に shared なものだけ）。shared な global は shared な型しか持てないので、参照型の shared な global には atomic 命令が使えない。wasmparser を直すまで、このテストから参照型の global を外している
 - greent の `tests/embed.rs`
   - 8 スレッドが shared な global に `global.atomic.rmw.add` で 1 万回ずつ足すと 8 万になり、shared でない global は各スレッドで 1 万のまま
   - 例外を使うモジュールが shared な global を定義すると、`Program::new` が断る
