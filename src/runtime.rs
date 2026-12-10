@@ -7,7 +7,7 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -121,11 +121,17 @@ struct IdlePool {
 }
 
 #[repr(align(128))]
-struct IdleShard(parking_lot::Mutex<Vec<ThreadInstance>>);
+struct IdleShard {
+    instances: parking_lot::Mutex<Vec<ThreadInstance>>,
+    /// `instances.len()`, written under the lock: `pop` skips an empty shard
+    /// without taking it, so a spawn with no idle instance takes no lock.
+    len: AtomicUsize,
+}
 
 impl IdlePool {
     fn new(workers: usize) -> IdlePool {
-        IdlePool { shards: (0..workers).map(|_| IdleShard(parking_lot::Mutex::new(Vec::new()))).collect() }
+        let shard = || IdleShard { instances: parking_lot::Mutex::new(Vec::new()), len: AtomicUsize::new(0) };
+        IdlePool { shards: (0..workers).map(|_| shard()).collect() }
     }
 
     fn home(&self) -> usize {
@@ -134,24 +140,35 @@ impl IdlePool {
 
     /// This worker's shard first, then the others.
     fn pop(&self) -> Option<ThreadInstance> {
-        let n = self.shards.len();
-        let home = self.home();
-        (0..n).find_map(|i| self.shards[(home + i) % n].0.lock().pop())
+        let (before, after) = self.shards.split_at(self.home());
+        after.iter().chain(before).find_map(|shard| {
+            if shard.len.load(Ordering::Relaxed) == 0 {
+                return None;
+            }
+            let mut instances = shard.instances.lock();
+            let thread = instances.pop();
+            shard.len.store(instances.len(), Ordering::Relaxed);
+            thread
+        })
     }
 
     /// Keeps `thread` if `keep()` still holds under the shard's lock, which
     /// `clear` takes after the run's end is set, so no instance (and the main
     /// store it may keep) outlives the run.
     fn push(&self, thread: ThreadInstance, keep: impl FnOnce() -> bool) {
-        let mut shard = self.shards[self.home()].0.lock();
-        if shard.len() < MAX_IDLE_INSTANCES / self.shards.len() && keep() {
-            shard.push(thread);
+        let shard = &self.shards[self.home()];
+        let mut instances = shard.instances.lock();
+        if instances.len() < MAX_IDLE_INSTANCES / self.shards.len() && keep() {
+            instances.push(thread);
+            shard.len.store(instances.len(), Ordering::Relaxed);
         }
     }
 
     fn clear(&self) {
         for shard in &self.shards {
-            shard.0.lock().clear();
+            let mut instances = shard.instances.lock();
+            instances.clear();
+            shard.len.store(0, Ordering::Relaxed);
         }
     }
 }
