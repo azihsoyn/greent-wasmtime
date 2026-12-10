@@ -25,9 +25,25 @@ p3_big_random_buf p3_clocks_sleep p3_file_settime_overflow p3_file_write
 p3_file_write_chunked p3_filesystem_file_read_write p3_random_imports
 p3_readdir
 "
+# Run with --inherit-network --allow-ip-name-lookup, as Wasmtime's tests give
+# them the network. The name lookups resolve public names (example.com and
+# others), so they need DNS.
+NET="
+p2_ip_name_lookup p2_tcp_bind p2_tcp_busy_poll p2_tcp_connect p2_tcp_listen
+p2_tcp_sample_application p2_tcp_sockopts p2_tcp_states p2_tcp_streams
+p2_udp_bind p2_udp_connect p2_udp_sample_application
+p2_udp_send_to_closed_receiver p2_udp_sockopts p2_udp_states p2_udp_stream
+p3_sockets_ip_name_lookup p3_sockets_tcp_bind p3_sockets_tcp_busy_poll
+p3_sockets_tcp_connect p3_sockets_tcp_listen p3_sockets_tcp_sample_application
+p3_sockets_tcp_sockopts p3_sockets_tcp_states p3_sockets_tcp_streams
+p3_sockets_udp_bind p3_sockets_udp_connect p3_sockets_udp_receive
+p3_sockets_udp_sample_application p3_sockets_udp_send p3_sockets_udp_sockopts
+p3_sockets_udp_states
+"
 # Not run:
-# - The network tests (tcp, udp, ip_name_lookup): greent gives a component no
-#   network.
+# - p3_sockets_udp_send_race and p3_cli_deny_listen need a check on socket
+#   addresses that the command line cannot express (allow TCP but no address,
+#   or one forbidden address).
 # - The p1_* programs: built for wasm32-wasip2, they run through the p1 adapter
 #   that the Rust toolchain's linker brings, so they test that adapter, and
 #   their results change with the Rust version (some fail on the wasmtime CLI
@@ -39,18 +55,22 @@ p3_readdir
 CLI="p2_cli_args p2_cli_env p2_cli_exit_with_code p2_cli_exit_failure
 p3_cli p3_large_stdio_write p3_path_rename_trailing_slashes
 p3_cli_hello_stdout p3_cli_hello_stdout_post_return p3_cli_much_stdout
-p3_cli_random_limits p3_cli_read_stdin
+p3_cli_random_limits p3_cli_read_stdin p2_udp_send_too_much
+p3_cli_many_tasks p3_cli_many_stream
 p2_api_proxy p3_api_proxy
 p2_cli_serve_echo_env p2_cli_serve_sleep p3_cli_serve_sleep p3_cli_serve_post_return_spin"
 bins=""
-for t in $TESTS $CLI; do bins="$bins --bin $t"; done
+for t in $TESTS $NET $CLI; do bins="$bins --bin $t"; done
 # shellcheck disable=SC2086
 (cd vendor/wasmtime-src && CARGO_TARGET_DIR="$OUT" cargo build --quiet --release -p test-programs --target wasm32-wasip2 $bins) || exit 1
 pass=0
 fails=0
-for t in $TESTS; do
+net=""
+for t in $TESTS - $NET; do
+  [ "$t" = - ] && { net="--inherit-network --allow-ip-name-lookup"; continue; }
   dir=$(mktemp -d)
-  out=$(cd "$dir" && "$BIN" --dir .::. "$OUT/wasm32-wasip2/release/$t.wasm" . </dev/null 2>&1)
+  # shellcheck disable=SC2086
+  out=$(cd "$dir" && "$BIN" $net --dir .::. "$OUT/wasm32-wasip2/release/$t.wasm" . </dev/null 2>&1)
   rc=$?
   rm -rf "$dir"
   if [ $rc -eq 0 ]; then
@@ -110,6 +130,14 @@ check $? p3_cli_much_stdout
 check $? p3_cli_random_limits
 printf 'hello!' | "$BIN" "$w/p3_cli_read_stdin.wasm" >/dev/null 2>&1
 check $? p3_cli_read_stdin
+# A datagram over the size WASI permits traps, as in Wasmtime's test.
+"$BIN" --inherit-network "$w/p2_udp_send_too_much.wasm" </dev/null 2>&1 | grep -q "unpermitted: argument exceeds permitted size"
+check $? p2_udp_send_too_much
+# --max-resources caps both WASI's resources and the async ABI's tasks.
+"$BIN" --max-resources 100 "$w/p3_cli_many_tasks.wasm" </dev/null 2>&1 | grep -q "resource table has no free keys"
+check $? p3_cli_many_tasks
+"$BIN" --max-resources 100 "$w/p3_cli_many_stream.wasm" </dev/null >/dev/null 2>&1
+check $? p3_cli_many_stream
 # `greent serve` with the WASI 0.2 proxy and the WASI 0.3 service, on greent's
 # executor and on tokio's: GET / answers "hello, world!".
 PORT=${GREENT_SERVE_TEST_PORT:-18187}

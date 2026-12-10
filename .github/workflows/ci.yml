@@ -144,7 +144,7 @@ jobs:
       - name: WASI test suite (preview 1)
         run: scripts/wasi-testsuite.sh
 
-      - name: WASI 0.2 tests (components)
+      - name: WASI 0.2 and 0.3 tests (components)
         run: scripts/wasi-component-tests.sh
 
       - name: wasi-threads tests
