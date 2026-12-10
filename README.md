@@ -124,8 +124,11 @@ The options follow `wasmtime serve` (`greent serve --help` lists them):
 | `--max-instance-reuse-count N`, `--max-instance-concurrent-reuse-count N` | 1 (WASI 0.2) or 128 and 16 (WASI 0.3) | same |
 | `--max-concurrent-requests N`, `--max-concurrent-connections N` | 1000 each | same |
 | `--max-memory-size BYTES` (or with K, M, G) per instance | no limit | `-W max-memory-size=BYTES` |
+| `--shutdown-addr ADDR`: a connection to ADDR shuts down gracefully | none | same |
 
-Timeouts are checked when the guest yields. With signal preemption, a guest running while no other task waits gets no signal, so with a timeout set every worker running wasm also gets one every 50 ms (or at the smallest timeout if shorter). Not supported yet: `--shutdown-addr` and graceful shutdown on ctrl-c, `--idle-process-timeout`, inherited sockets (systemd), `--profile`, core dumps, the debugger, and the wasi-config and wasi-keyvalue interfaces.
+ctrl-c or SIGTERM (and `--shutdown-addr`) shut down gracefully, as in `wasmtime serve`: no new connections are taken, idle keep-alive connections are closed, and the server exits once the requests in flight have been answered and their instances have finished. A second ctrl-c or SIGTERM quits at once.
+
+Timeouts are checked when the guest yields. With signal preemption, a guest running while no other task waits gets no signal, so with a timeout set every worker running wasm also gets one every 50 ms (or at the smallest timeout if shorter). Not supported yet: `--idle-process-timeout`, inherited sockets (systemd), `--profile`, core dumps, the debugger, and the wasi-config and wasi-keyvalue interfaces.
 
 The difference is the scheduling. The connections and instances run on greent's executor, which runs tasks that I/O woke before tasks that used up their time slice, and every 1 ms the workers running wasm while other tasks wait get a signal that makes the wasm yield, as for modules ([docs/en/10](docs/en/10-async-preemption-design.md)): the compiled code has no epoch checks. Under `wasmtime serve`, a request that computes for a while keeps its thread until it finishes (it yields only with a timeout, and then it traps), and short requests queued behind it wait. `guests/http-spin` answers `GET /fib/34` after about 25 ms of computing (a recursive Fibonacci number) and any other path at once. 36 connections sending `/fib/34` fill the 18 cores, and short requests at 1,000 per second were measured with oha (medians of 3 runs, the `wasmtime serve` built from the same vendored source):
 

@@ -88,6 +88,8 @@ components = [
     "tokio/rt-multi-thread",
     "tokio/net",
     "tokio/time",
+    "tokio/macros",
+    "tokio/signal",
 ]
 # WAT text as well as wasm binaries.
 wat = ["dep:wat", "wasmtime/wat"]

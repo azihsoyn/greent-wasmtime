@@ -16,7 +16,7 @@ use hyper_util::rt::TokioIo;
 use hyper_util::server::conn::auto;
 use wasmtime::component::{Component, Linker, ResourceTable, TaskGroupId};
 use hyper::header::{HeaderName, HeaderValue};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, mpsc, watch};
 use wasmtime::{Config, Engine, Store, StoreContextMut, StoreLimits, StoreLimitsBuilder};
 use wasmtime_wasi::{FsPerms, WasiCtx, WasiCtxView, WasiView};
 use wasmtime_wasi_http::handler::{
@@ -50,6 +50,7 @@ Serves a wasi:http component (WASI 0.2 proxy or WASI 0.3 service).
 
 Options:
   --addr ADDR           Listen on ADDR (default: 0.0.0.0:8080)
+  --shutdown-addr ADDR  Shut down gracefully when a connection comes to ADDR
   --dir HOST[::GUEST]   Give each instance the host directory HOST. Repeatable.
   --env KEY=VALUE       Set an environment variable. Repeatable.
   -H, --header 'NAME: VALUE'
@@ -77,13 +78,17 @@ Options:
                         or G suffix (default: no limit)
   -h, --help            Print this help
 
-DUR is a number with an s (the default), ms, us or ns suffix.";
+DUR is a number with an s (the default), ms, us or ns suffix.
+
+ctrl-c or SIGTERM stops taking connections and waits for the open ones and
+their instances to finish; a second one quits at once.";
 
 /// `greent serve`'s command line (after `serve`).
 pub fn main(mut it: impl Iterator<Item = String>) -> wasmtime::Result<()> {
     let usage = |msg: String| wasmtime::Error::msg(format!("{msg}\n{SERVE_USAGE}"));
     let mut args = ServeArgs {
         addr: DEFAULT_ADDR.parse()?,
+        shutdown_addr: None,
         dirs: Vec::new(),
         env: Vec::new(),
         headers: Vec::new(),
@@ -114,6 +119,10 @@ pub fn main(mut it: impl Iterator<Item = String>) -> wasmtime::Result<()> {
             "--addr" => {
                 let v = value()?;
                 args.addr = v.parse().map_err(|e| usage(format!("--addr {v}: {e}")))?;
+            }
+            "--shutdown-addr" => {
+                let v = value()?;
+                args.shutdown_addr = Some(v.parse().map_err(|e| usage(format!("--shutdown-addr {v}: {e}")))?);
             }
             "--dir" => {
                 let v = value()?;
@@ -258,6 +267,8 @@ fn parse_header(s: &str) -> Result<(HeaderName, HeaderValue), String> {
 /// What the command line gives `greent serve`.
 pub struct ServeArgs {
     pub addr: SocketAddr,
+    /// A connection here shuts the server down gracefully.
+    pub shutdown_addr: Option<SocketAddr>,
     pub dirs: Vec<(String, String)>,
     pub env: Vec<(String, String)>,
     /// Set on every request, replacing the request's headers of these names.
@@ -304,6 +315,8 @@ struct Server {
     yield_for_timeouts: bool,
     /// Requests handled at a time.
     requests: Semaphore,
+    /// Kept until the last instance is gone (workers hold the handler).
+    _active: mpsc::Sender<()>,
     engine: Engine,
     pre: ProxyPre<Host>,
     args: ServeArgs,
@@ -521,7 +534,11 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
         })?;
     }
     let addr = args.addr;
+    let shutdown_addr = args.shutdown_addr;
     let connections = Arc::new(Semaphore::new(args.max_concurrent_connections));
+    // Every connection and the handler hold a sender; `recv` returns `None`
+    // once all are dropped.
+    let (active, drained) = mpsc::channel(1);
     let (runtime, spawner) = if greent_executor {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         let io = runtime.handle().clone();
@@ -553,6 +570,7 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
         preempt,
         yield_for_timeouts,
         requests: Semaphore::new(args.max_concurrent_requests),
+        _active: active.clone(),
         engine,
         pre,
         args,
@@ -561,22 +579,25 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
         next_instance: AtomicU64::new(0),
     });
     match &spawner {
-        Spawner::Tokio => runtime.block_on(serve(addr, handler, spawner, connections)),
+        Spawner::Tokio => runtime.block_on(serve(addr, shutdown_addr, handler, spawner, connections, active, drained)),
         Spawner::Greent { exec, io } => {
             // The current-thread runtime drives sockets and timers while it
             // blocks; the accept loop itself runs on this thread.
             std::thread::Builder::new().name("greent-io".into()).spawn(move || runtime.block_on(std::future::pending::<()>()))?;
             let _in_tokio = io.enter();
-            exec.block_on(serve(addr, handler, spawner.clone(), connections))
+            exec.block_on(serve(addr, shutdown_addr, handler, spawner.clone(), connections, active, drained))
         }
     }
 }
 
 async fn serve(
     addr: SocketAddr,
+    shutdown_addr: Option<SocketAddr>,
     handler: ProxyHandler<Server>,
     spawner: Spawner,
     connections: Arc<Semaphore>,
+    active: mpsc::Sender<()>,
+    mut drained: mpsc::Receiver<()>,
 ) -> wasmtime::Result<()> {
     let socket = match addr {
         SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
@@ -586,15 +607,42 @@ async fn serve(
     socket.bind(addr)?;
     let listener = socket.listen(LISTEN_BACKLOG)?;
     eprintln!("Serving HTTP on http://{}/", listener.local_addr()?);
+    let (stop, stopped) = watch::channel(false);
+    let stop = Arc::new(stop);
+    {
+        let stop = stop.clone();
+        spawner.spawn(async move {
+            shutdown_signal().await;
+            stop.send_replace(true);
+        });
+    }
+    if let Some(shutdown_addr) = shutdown_addr {
+        let listener = tokio::net::TcpListener::bind(shutdown_addr).await?;
+        eprintln!("Listening for shutdown on tcp://{}/", listener.local_addr()?);
+        let stop = stop.clone();
+        spawner.spawn(async move {
+            let _ = listener.accept().await;
+            stop.send_replace(true);
+        });
+    }
     let handler = Arc::new(handler);
     loop {
-        let permit = connections.clone().acquire_owned().await?;
-        let (stream, _) = listener.accept().await?;
+        let mut shutdown = stopped.clone();
+        let (permit, stream) = tokio::select! {
+            _ = stop_requested(&mut shutdown) => break,
+            accepted = async {
+                let permit = connections.clone().acquire_owned().await?;
+                let (stream, _) = listener.accept().await?;
+                wasmtime::Result::<_>::Ok((permit, stream))
+            } => accepted?,
+        };
         // hyper writes a response's head and body as separate buffers; with
         // Nagle's algorithm the second write waits for the first one's ACK.
         stream.set_nodelay(true)?;
         let handler = handler.clone();
         let executor = spawner.clone();
+        let active = active.clone();
+        let mut shutdown = stopped.clone();
         spawner.spawn(async move {
             let service = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
                 let handler = handler.clone();
@@ -615,12 +663,49 @@ async fn serve(
                     })
                 }
             });
-            if let Err(e) = auto::Builder::new(executor).serve_connection(TokioIo::new(stream), service).await {
+            let builder = auto::Builder::new(executor);
+            let mut conn = std::pin::pin!(builder.serve_connection(TokioIo::new(stream), service));
+            // On shutdown, finish the requests in flight and close.
+            let result = tokio::select! {
+                result = conn.as_mut() => result,
+                _ = stop_requested(&mut shutdown) => {
+                    conn.as_mut().graceful_shutdown();
+                    conn.await
+                }
+            };
+            if let Err(e) = result {
                 eprintln!("greent serve: connection: {e}");
             }
-            drop(permit);
+            drop((permit, active));
         });
     }
+    drop((handler, active, listener));
+    eprintln!("Waiting for connections and instances to finish, ctrl-c again to quit sooner...");
+    tokio::select! {
+        _ = shutdown_signal() => {}
+        _ = drained.recv() => {}
+    }
+    Ok(())
+}
+
+/// Resolves once a shutdown is requested (the guard `wait_for` returns is not `Send`).
+async fn stop_requested(stopped: &mut watch::Receiver<bool>) {
+    let _ = stopped.wait_for(|stop| *stop).await;
+}
+
+/// ctrl-c or, on Unix, SIGTERM (as systemd and docker send).
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("a SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 fn error_response(e: wasmtime::Error) -> hyper::Response<wasmtime_wasi_http::WasiBody> {
