@@ -13,9 +13,13 @@
 //! - Every `FAIRNESS_INTERVAL` ticks a worker looks at the global queue first and
 //!   runs its local queue before `runnext`, so a pair of threads handing off
 //!   through `runnext` cannot starve the rest.
-//! - Idle workers steal, spin briefly, then sleep. As in Go (`wakep`), a sleeper is
-//!   woken only when no worker is already spinning, and a spinner that finds work
-//!   hands the searching role to a newly woken worker.
+//! - An idle worker looks at its own queues and the global ones; only a
+//!   spinner (at most half the busy workers) steals from other workers, then
+//!   sleeps. As in Go (`findrunnable`, `wakep`), a sleeper is woken only when
+//!   no worker is already spinning, and a spinner that finds work hands the
+//!   searching role to a newly woken worker. Without the cap every idle worker
+//!   polled the spawning worker's queue: on 18 workers Ayu's spawn loop took
+//!   five times the CPU and ran 1.5 times longer.
 //! - Fiber handoff (patched wasmtime): when a green thread blocks, its fiber can
 //!   switch straight to another green thread's parked fiber (`pick_handoff`)
 //!   instead of returning to this worker. Every task resumed that way joins the
@@ -743,7 +747,7 @@ fn steal_into(ctx: &WorkerCtx, src: impl Fn(&Worker<Arc<Task>>) -> Steal<Arc<Tas
     }
 }
 
-fn find_task(ctx: &WorkerCtx, tick: u32) -> Option<Arc<Task>> {
+fn find_task(ctx: &WorkerCtx, tick: u32, steal: bool) -> Option<Arc<Task>> {
     let exec = &ctx.exec;
     let runnext = &exec.runnext[ctx.id];
     if tick % FAIRNESS_INTERVAL == 0 {
@@ -773,6 +777,9 @@ fn find_task(ctx: &WorkerCtx, tick: u32) -> Option<Arc<Task>> {
     // preempted green thread is often the one another thread waits for.
     if let Some(t) = steal_preempted(exec) {
         return Some(t);
+    }
+    if !steal {
+        return None;
     }
     let n = exec.stealers.len();
     let t = (1..n)
@@ -829,7 +836,7 @@ fn worker_loop(id: usize, exec: Arc<Shared>, local: Worker<Arc<Task>>) {
             id,
             &mut spinning,
             SPIN_ROUNDS,
-            |first| find_task(&ctx, if first { tick } else { 1 }),
+            |first, steal| find_task(&ctx, if first { tick } else { 1 }, steal),
             || exec.has_visible_work(),
             &mut events,
         ) else {

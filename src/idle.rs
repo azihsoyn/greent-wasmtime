@@ -90,8 +90,9 @@ impl Idle {
         true
     }
 
-    /// Worker `id`'s loop between tasks: `find(first)` looks for a task
-    /// (`first` is false while spinning), `has_work` says whether any queue
+    /// Worker `id`'s loop between tasks: `find(first, steal)` looks for a
+    /// task (`first` is false while spinning; only a spinner steals, as in
+    /// Go's `findrunnable`), `has_work` says whether any queue
     /// holds a task. Spins up to `spin_rounds` times when allowed, then sleeps
     /// until woken. `spinning` carries over between calls.
     pub fn next_task<T>(
@@ -99,7 +100,7 @@ impl Idle {
         id: usize,
         spinning: &mut bool,
         spin_rounds: u32,
-        find: impl FnMut(bool) -> Option<T>,
+        find: impl FnMut(bool, bool) -> Option<T>,
         has_work: impl Fn() -> bool,
         events: &mut impl Events,
     ) -> T {
@@ -113,12 +114,12 @@ impl Idle {
         id: usize,
         spinning: &mut bool,
         spin_rounds: u32,
-        mut find: impl FnMut(bool) -> Option<T>,
+        mut find: impl FnMut(bool, bool) -> Option<T>,
         has_work: impl Fn() -> bool,
         events: &mut impl Events,
     ) -> Option<T> {
         loop {
-            if let Some(t) = find(true) {
+            if let Some(t) = find(true, *spinning) {
                 self.stop_spinning(spinning, &has_work, events);
                 return Some(t);
             }
@@ -140,7 +141,7 @@ impl Idle {
             if *spinning {
                 let spun = (0..spin_rounds).find_map(|_| {
                     spin_loop();
-                    find(false)
+                    find(false, true)
                 });
                 if let Some(t) = spun {
                     self.stop_spinning(spinning, &has_work, events);
@@ -173,7 +174,9 @@ impl Idle {
         }
         // Pairs with the fence in `wake_one`.
         fence(Ordering::SeqCst);
-        if has_work() {
+        // Work in another worker's queue is a spinner's to steal: one is
+        // searching, and the last to stop wakes a sleeper if work is left.
+        if self.spinning.load(Ordering::SeqCst) == 0 && has_work() {
             let mut idle = self.idle.lock().unwrap();
             if let Some(pos) = idle.iter().position(|&i| i == id) {
                 idle.swap_remove(pos);

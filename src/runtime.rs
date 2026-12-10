@@ -230,12 +230,26 @@ struct GlobalPtr(*const i32);
 // SAFETY: only read by the compactor while the owning thread cannot run.
 unsafe impl Send for GlobalPtr {}
 
+/// A value on cache lines of its own: one written by the spawning thread or
+/// by every ending thread would otherwise stall the threads that use its
+/// neighbours.
+#[derive(Default)]
+#[repr(align(128))]
+pub struct Padded<T>(pub T);
+
+impl<T> std::ops::Deref for Padded<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
 #[derive(Default)]
 pub struct Stats {
-    pub threads_spawned: AtomicU64,
+    pub threads_spawned: Padded<AtomicU64>,
     /// Spawned threads that have finished and merged their counters (or
     /// failed to start); the main thread may return before the last ones do.
-    pub threads_done: AtomicU64,
+    pub threads_done: Padded<AtomicU64>,
     pub preemptions: AtomicU64,
     pub parks: AtomicU64,
     pub wait_not_equal: AtomicU64,
@@ -393,7 +407,7 @@ pub struct Shared {
     /// With `shared_instance`: the main instance's `wasi_thread_start`.
     shared_start: OnceLock<SharedStart>,
     parker: Parker,
-    next_tid: AtomicI32,
+    next_tid: Padded<AtomicI32>,
     /// First reason wins; any thread trapping or calling proc_exit ends the run.
     ending: OnceLock<Ending>,
     exit_notify: Notify,
@@ -416,7 +430,7 @@ pub struct Shared {
     /// The main thread has ended.
     main_done: AtomicBool,
     /// `Host`s (so stores) alive (`RunHandle::live_stores`).
-    live_stores: AtomicU64,
+    live_stores: Padded<AtomicU64>,
     /// The error of an `Ending::Trap`.
     trap: Mutex<Option<wasmtime::Error>>,
     /// The exported globals of the instance whose trap ended the run.
@@ -643,7 +657,14 @@ impl Stats {
     }
 
     fn merge(&self, l: &LocalStats) {
-        self.notify_calls.fetch_add(l.notify_calls, Ordering::Relaxed);
+        // Only what changed: every ending thread merges, and a write takes the
+        // line from the spawning thread.
+        let add = |c: &AtomicU64, v: u64| {
+            if v != 0 {
+                c.fetch_add(v, Ordering::Relaxed);
+            }
+        };
+        add(&self.notify_calls, l.notify_calls);
         if !l.addrs.is_empty() {
             let mut all = self.addrs.lock().unwrap();
             for (addr, c) in &l.addrs {
@@ -652,10 +673,10 @@ impl Stats {
                 e.notifies += c.notifies;
             }
         }
-        self.preemptions.fetch_add(l.preemptions, Ordering::Relaxed);
-        self.parks.fetch_add(l.parks, Ordering::Relaxed);
-        self.wait_not_equal.fetch_add(l.wait_not_equal, Ordering::Relaxed);
-        self.notifies_woken.fetch_add(l.notifies_woken, Ordering::Relaxed);
+        add(&self.preemptions, l.preemptions);
+        add(&self.parks, l.parks);
+        add(&self.wait_not_equal, l.wait_not_equal);
+        add(&self.notifies_woken, l.notifies_woken);
     }
 }
 
@@ -1406,7 +1427,7 @@ fn launch(
         pre: OnceLock::new(),
         shared_start: OnceLock::new(),
         parker: Parker::new(tuning.parker_shards),
-        next_tid: AtomicI32::new(1),
+        next_tid: Padded(AtomicI32::new(1)),
         ending: OnceLock::new(),
         exit_notify: Notify::new(),
         stopped: AtomicBool::new(false),
@@ -1417,7 +1438,7 @@ fn launch(
         tick,
         max_memory_size,
         main_done: AtomicBool::new(false),
-        live_stores: AtomicU64::new(0),
+        live_stores: Padded(AtomicU64::new(0)),
         trap: Mutex::new(None),
         trap_globals: Mutex::new(Vec::new()),
         wasi: wasi.build(guest_memory)?,

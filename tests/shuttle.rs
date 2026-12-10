@@ -164,12 +164,21 @@ impl Tokens {
 struct NoEvents;
 impl idle::Events for NoEvents {}
 
-/// Worker `id` runs the real worker loop until it takes one token, then calls `then`.
-fn worker(id: usize, idle: Arc<idle::Idle>, tokens: Arc<Tokens>, then: impl FnOnce() + Send + 'static) -> thread::JoinHandle<()> {
+/// Worker `id` runs the real worker loop until it takes one token, then calls
+/// `then`. With `stolen`, the tokens sit in another worker's queue: only a
+/// spinner takes one.
+fn worker(
+    id: usize,
+    idle: Arc<idle::Idle>,
+    tokens: Arc<Tokens>,
+    stolen: bool,
+    then: impl FnOnce() + Send + 'static,
+) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         idle.register(id);
         let mut spinning = false;
-        idle.next_task(id, &mut spinning, 1, |_| tokens.take(), || tokens.any(), &mut NoEvents);
+        let find = |_: bool, steal: bool| if stolen && !steal { None } else { tokens.take() };
+        idle.next_task(id, &mut spinning, 1, find, || tokens.any(), &mut NoEvents);
         then();
     })
 }
@@ -189,7 +198,7 @@ fn idle_close_ends_every_worker() {
                     idle.register(id);
                     let mut spinning = false;
                     while idle
-                        .next_task_or_closed(id, &mut spinning, 1, |_| tokens.take(), || tokens.any(), &mut NoEvents)
+                        .next_task_or_closed(id, &mut spinning, 1, |_, _| tokens.take(), || tokens.any(), &mut NoEvents)
                         .is_some()
                     {
                         taken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -211,7 +220,7 @@ fn idle_one_worker_gets_outside_work() {
     check(|| {
         let idle = Arc::new(idle::Idle::new(1));
         let tokens = Arc::new(Tokens(Mutex::new(0)));
-        let w = worker(0, idle.clone(), tokens.clone(), || {});
+        let w = worker(0, idle.clone(), tokens.clone(), false, || {});
         tokens.push();
         idle.wake_one();
         w.join().unwrap();
@@ -221,7 +230,7 @@ fn idle_one_worker_gets_outside_work() {
 /// `workers` workers and one token from outside. Each worker that takes a
 /// token pushes another one for the next worker, as a running task wakes
 /// another task, until every worker has had one.
-fn hand_work_on(workers: usize) {
+fn hand_work_on(workers: usize, stolen: bool) {
     check(move || {
         let idle = Arc::new(idle::Idle::new(workers));
         let tokens = Arc::new(Tokens(Mutex::new(0)));
@@ -229,7 +238,7 @@ fn hand_work_on(workers: usize) {
         let handles: Vec<_> = (0..workers)
             .map(|id| {
                 let (i, t, s) = (idle.clone(), tokens.clone(), served.clone());
-                worker(id, idle.clone(), tokens.clone(), move || {
+                worker(id, idle.clone(), tokens.clone(), stolen, move || {
                     if s.fetch_add(1, Ordering::SeqCst) + 1 < workers {
                         t.push();
                         i.wake_one();
@@ -245,12 +254,24 @@ fn hand_work_on(workers: usize) {
 
 #[test]
 fn idle_two_workers_hand_work_on() {
-    hand_work_on(2);
+    hand_work_on(2, false);
 }
 
 #[test]
 fn idle_three_workers_hand_work_on() {
-    hand_work_on(3);
+    hand_work_on(3, false);
+}
+
+/// Work only a spinner may take: a worker that does not spin can sleep while
+/// it is queued, and the spinners must still take every token.
+#[test]
+fn idle_two_workers_hand_stolen_work_on() {
+    hand_work_on(2, true);
+}
+
+#[test]
+fn idle_three_workers_hand_stolen_work_on() {
+    hand_work_on(3, true);
 }
 
 // ---- task state ----
