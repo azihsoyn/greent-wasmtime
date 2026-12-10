@@ -163,5 +163,25 @@ serve_check post-return 200 "guest timed out" --post-return-timeout 1s "$w/p3_cl
 # An instance needing more memory than --max-memory-size is not created.
 serve_check memory 500 "" --max-memory-size 64K "$w/p2_api_proxy.wasm"
 serve_check memory-enough 200 "" --max-memory-size 64M "$w/p2_api_proxy.wasm"
+# SIGTERM after a request, and a connection to --shutdown-addr, shut the
+# server down: it exits with 0 and stops listening.
+for executor in greent tokio; do
+  for how in sigterm shutdown-addr; do
+    log="$OUT/serve-shutdown.log"
+    GREENT_SERVE_EXECUTOR=$executor "$BIN" serve --addr "127.0.0.1:$PORT" --shutdown-addr "127.0.0.1:$((PORT + 1))" \
+      "$w/p2_api_proxy.wasm" >/dev/null 2>"$log" &
+    server=$!
+    for _ in $(seq 100); do
+      grep -q "Listening for shutdown" "$log" && break
+      perl -e 'select(undef, undef, undef, 0.1)'
+    done
+    body=$(curl -s -m 10 "http://127.0.0.1:$PORT/")
+    if [ $how = sigterm ]; then kill -TERM "$server"; else curl -s -m 1 "http://127.0.0.1:$((PORT + 1))/" >/dev/null 2>&1; fi
+    wait "$server"
+    code=$?
+    [ "$body" = "hello, world!" ] && [ $code -eq 0 ] && ! curl -s -m 1 "http://127.0.0.1:$PORT/" >/dev/null 2>&1
+    check $? "serve shutdown by $how ($executor)"
+  done
+done
 echo "wasi component tests: passed=$pass failed=$fails"
 [ $fails -eq 0 ]
