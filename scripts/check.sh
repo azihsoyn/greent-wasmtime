@@ -242,6 +242,14 @@ if [ $code -eq 0 ] || ! printf '%s\n' "$out" | grep -q "atomic wait on non-share
   fails=$((fails + 1))
   echo "FAIL unshared-wait:"; show "$out"
 fi
+# A component spawns threads with shared-everything-threads' thread.spawn-ref
+# and thread.spawn-indirect; it exits 0 when all of them ran.
+runs=$((runs + 1))
+out=$(run guests/wat/component-spawn.wat)
+if [ $? -ne 0 ]; then
+  fails=$((fails + 1))
+  echo "FAIL component-spawn:"; show "$out"
+fi
 # Guests that try to break the host: each must end on its own (exit status 0,
 # or 1 for a refused module), never panic or abort the host.
 for g in empty-buffer-at-end deep-typescript; do

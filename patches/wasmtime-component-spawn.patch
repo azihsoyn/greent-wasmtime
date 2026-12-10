@@ -1,0 +1,542 @@
+diff --git a/crates/cranelift/src/compiler/component.rs b/crates/cranelift/src/compiler/component.rs
+index 51a84f5..ce2d90c 100644
+--- a/crates/cranelift/src/compiler/component.rs
++++ b/crates/cranelift/src/compiler/component.rs
+@@ -726,15 +726,38 @@ impl<'a> TrampolineCompiler<'a> {
+                     |_, _| {},
+                 );
+             }
++            Trampoline::ThreadSpawnRef { instance } => {
++                self.translate_libcall(
++                    host::thread_spawn_ref,
++                    TrapSentinel::NegativeOne,
++                    WasmArgs::InRegisters,
++                    |me, params| {
++                        params.push(me.index_value(*instance));
++                    },
++                );
++            }
++            Trampoline::ThreadAvailableParallelism { .. } => {
++                self.translate_libcall(
++                    host::thread_available_parallelism,
++                    TrapSentinel::NegativeOne,
++                    WasmArgs::InRegisters,
++                    |_, _| {},
++                );
++            }
+             Trampoline::ThreadNewIndirect {
+                 instance,
+                 start_func_table_idx,
+                 start_func_ty_idx,
++                spawn,
+             } => {
+                 // FIXME(#4311): the wasm arguments are `i64` for a 64-bit
+                 // table or an `i64` closure, but the libcall takes `u32`s
+                 self.translate_libcall(
+-                    host::thread_new_indirect,
++                    if *spawn {
++                        host::thread_spawn_indirect
++                    } else {
++                        host::thread_new_indirect
++                    },
+                     TrapSentinel::NegativeOne,
+                     WasmArgs::InRegisters,
+                     |me, params| {
+@@ -1476,6 +1499,8 @@ impl<'a> TrampolineCompiler<'a> {
+             | Trampoline::WaitableJoin { instance }
+             | Trampoline::ThreadIndex { instance }
+             | Trampoline::ThreadNewIndirect { instance, .. }
++            | Trampoline::ThreadSpawnRef { instance }
++            | Trampoline::ThreadAvailableParallelism { instance }
+             | Trampoline::ThreadResumeLater { instance, .. }
+             | Trampoline::ThreadSuspend { instance, .. }
+             | Trampoline::ThreadYield { instance, .. }
+diff --git a/crates/environ/src/component.rs b/crates/environ/src/component.rs
+index bdc963e..6276cce 100644
+--- a/crates/environ/src/component.rs
++++ b/crates/environ/src/component.rs
+@@ -218,6 +218,13 @@ macro_rules! foreach_builtin_component_function {
+             // 64-bit tables and `i64` closures
+             #[cfg(feature = "component-model-async")]
+             thread_new_indirect(vmctx: vmctx, caller_instance: u32, func_ty_id: u32, func_table_idx: u32, func_idx: u32, context: u32) -> u64;
++            // greent patch: shared-everything-threads' spawns and parallelism.
++            #[cfg(feature = "component-model-async")]
++            thread_spawn_indirect(vmctx: vmctx, caller_instance: u32, func_ty_id: u32, func_table_idx: u32, func_idx: u32, context: u32) -> u64;
++            #[cfg(feature = "component-model-async")]
++            thread_spawn_ref(vmctx: vmctx, caller_instance: u32, func_ref: ptr_u8, context: u32) -> u64;
++            #[cfg(feature = "component-model-async")]
++            thread_available_parallelism(vmctx: vmctx) -> u64;
+             #[cfg(feature = "component-model-async")]
+             thread_resume_later(vmctx: vmctx, caller_instance: u32, thread_idx: u32) -> bool;
+             #[cfg(feature = "component-model-async")]
+diff --git a/crates/environ/src/component/dfg.rs b/crates/environ/src/component/dfg.rs
+index 27222f0..1df6ec3 100644
+--- a/crates/environ/src/component/dfg.rs
++++ b/crates/environ/src/component/dfg.rs
+@@ -494,6 +494,13 @@ pub enum Trampoline {
+         instance: RuntimeComponentInstanceIndex,
+         start_func_ty_idx: ModuleInternedTypeIndex,
+         start_func_table_id: TableId,
++        spawn: bool,
++    },
++    ThreadSpawnRef {
++        instance: RuntimeComponentInstanceIndex,
++    },
++    ThreadAvailableParallelism {
++        instance: RuntimeComponentInstanceIndex,
+     },
+     ThreadResumeLater {
+         instance: RuntimeComponentInstanceIndex,
+@@ -1217,11 +1224,21 @@ impl LinearizeDfg<'_> {
+                 instance,
+                 start_func_ty_idx,
+                 start_func_table_id,
++                spawn,
+             } => info::Trampoline::ThreadNewIndirect {
+                 instance: *instance,
+                 start_func_ty_idx: *start_func_ty_idx,
+                 start_func_table_idx: self.runtime_table(*start_func_table_id),
++                spawn: *spawn,
+             },
++            Trampoline::ThreadSpawnRef { instance } => info::Trampoline::ThreadSpawnRef {
++                instance: *instance,
++            },
++            Trampoline::ThreadAvailableParallelism { instance } => {
++                info::Trampoline::ThreadAvailableParallelism {
++                    instance: *instance,
++                }
++            }
+             Trampoline::ThreadResumeLater { instance } => info::Trampoline::ThreadResumeLater {
+                 instance: *instance,
+             },
+diff --git a/crates/environ/src/component/info.rs b/crates/environ/src/component/info.rs
+index 179fd80..cc52a32 100644
+--- a/crates/environ/src/component/info.rs
++++ b/crates/environ/src/component/info.rs
+@@ -1168,6 +1168,23 @@ pub enum Trampoline {
+         start_func_ty_idx: ModuleInternedTypeIndex,
+         /// The index of the table that stores the start function.
+         start_func_table_idx: RuntimeTableIndex,
++        /// greent patch: `thread.spawn-indirect`, which also makes the new
++        /// thread ready.
++        spawn: bool,
++    },
++
++    /// greent patch: the `thread.spawn-ref` builtin of
++    /// shared-everything-threads.
++    ThreadSpawnRef {
++        /// The specific component instance which is calling the intrinsic.
++        instance: RuntimeComponentInstanceIndex,
++    },
++
++    /// greent patch: the `thread.available-parallelism` builtin of
++    /// shared-everything-threads.
++    ThreadAvailableParallelism {
++        /// The specific component instance which is calling the intrinsic.
++        instance: RuntimeComponentInstanceIndex,
+     },
+ 
+     /// Intrinsic used to implement the `thread.resume-later` component model
+@@ -1285,7 +1302,10 @@ impl Trampoline {
+             EnterSyncCall => format!("enter-sync-call"),
+             ExitSyncCall => format!("exit-sync-call"),
+             ThreadIndex { .. } => format!("thread-index"),
+-            ThreadNewIndirect { .. } => format!("thread-new-indirect"),
++            ThreadNewIndirect { spawn: false, .. } => format!("thread-new-indirect"),
++            ThreadNewIndirect { spawn: true, .. } => format!("thread-spawn-indirect"),
++            ThreadSpawnRef { .. } => format!("thread-spawn-ref"),
++            ThreadAvailableParallelism { .. } => format!("thread-available-parallelism"),
+             ThreadResumeLater { .. } => format!("thread-resume-later"),
+             ThreadSuspend { .. } => format!("thread-suspend"),
+             ThreadYield { .. } => format!("thread-yield"),
+diff --git a/crates/environ/src/component/thread_transparency.rs b/crates/environ/src/component/thread_transparency.rs
+index 6d47163..05e02a4 100644
+--- a/crates/environ/src/component/thread_transparency.rs
++++ b/crates/environ/src/component/thread_transparency.rs
+@@ -290,6 +290,8 @@ fn trampoline_callable(
+         | ErrorContextDrop { instance, .. }
+         | ThreadIndex { instance }
+         | ThreadNewIndirect { instance, .. }
++        | ThreadSpawnRef { instance }
++        | ThreadAvailableParallelism { instance }
+         | ThreadResumeLater { instance }
+         | ThreadSuspend { instance, .. }
+         | ThreadYield { instance, .. }
+diff --git a/crates/environ/src/component/translate.rs b/crates/environ/src/component/translate.rs
+index d6a8eec..5234422 100644
+--- a/crates/environ/src/component/translate.rs
++++ b/crates/environ/src/component/translate.rs
+@@ -314,6 +314,17 @@ enum LocalInitializer<'data> {
+         func: ModuleInternedTypeIndex,
+         start_func_ty: ModuleInternedTypeIndex,
+         start_func_table_index: TableIndex,
++        /// greent patch: `thread.spawn-indirect`, which also makes the new
++        /// thread ready.
++        spawn: bool,
++    },
++    /// greent patch: `thread.spawn-ref`.
++    ThreadSpawnRef {
++        func: ModuleInternedTypeIndex,
++    },
++    /// greent patch: `thread.available-parallelism`.
++    ThreadAvailableParallelism {
++        func: ModuleInternedTypeIndex,
+     },
+     ThreadResumeLater {
+         func: ModuleInternedTypeIndex,
+@@ -1069,10 +1080,37 @@ impl<'a, 'data> Translator<'a, 'data> {
+                             core_func_index += 1;
+                             LocalInitializer::ResourceRep(resource, ty)
+                         }
+-                        wasmparser::CanonicalFunction::ThreadSpawnRef { .. }
+-                        | wasmparser::CanonicalFunction::ThreadSpawnIndirect { .. }
+-                        | wasmparser::CanonicalFunction::ThreadAvailableParallelism => {
+-                            bail!("unsupported intrinsic")
++                        // greent patch: shared-everything-threads' spawns run
++                        // as cooperative threads of the caller's store.
++                        wasmparser::CanonicalFunction::ThreadSpawnRef { .. } => {
++                            let func = self.core_func_signature(core_func_index)?;
++                            core_func_index += 1;
++                            LocalInitializer::ThreadSpawnRef { func }
++                        }
++                        wasmparser::CanonicalFunction::ThreadSpawnIndirect {
++                            func_ty_index,
++                            table_index,
++                        } => {
++                            let func = self.core_func_signature(core_func_index)?;
++                            core_func_index += 1;
++                            let types = self.validator.types(0).unwrap();
++                            let start_func_ty =
++                                types.core_type_at_in_component(func_ty_index).unwrap_sub();
++                            let start_func_ty = self
++                                .types
++                                .module_types_builder()
++                                .intern_type(types, start_func_ty)?;
++                            LocalInitializer::ThreadNewIndirect {
++                                func,
++                                start_func_ty,
++                                start_func_table_index: TableIndex::from_u32(table_index),
++                                spawn: true,
++                            }
++                        }
++                        wasmparser::CanonicalFunction::ThreadAvailableParallelism => {
++                            let func = self.core_func_signature(core_func_index)?;
++                            core_func_index += 1;
++                            LocalInitializer::ThreadAvailableParallelism { func }
+                         }
+                         wasmparser::CanonicalFunction::BackpressureInc => {
+                             let core_type = self.core_func_signature(core_func_index)?;
+@@ -1358,6 +1396,7 @@ impl<'a, 'data> Translator<'a, 'data> {
+                                 func,
+                                 start_func_ty,
+                                 start_func_table_index: TableIndex::from_u32(table_index),
++                                spawn: false,
+                             }
+                         }
+                         wasmparser::CanonicalFunction::ThreadResumeLater => {
+diff --git a/crates/environ/src/component/translate/inline.rs b/crates/environ/src/component/translate/inline.rs
+index 98147ea..8aa82dd 100644
+--- a/crates/environ/src/component/translate/inline.rs
++++ b/crates/environ/src/component/translate/inline.rs
+@@ -1133,6 +1133,7 @@ impl<'a> Inliner<'a> {
+                 func,
+                 start_func_table_index,
+                 start_func_ty,
++                spawn,
+             } => {
+                 let table_export = frame.tables[*start_func_table_index]
+                     .clone()
+@@ -1148,6 +1149,25 @@ impl<'a> Inliner<'a> {
+                         instance: frame.instance,
+                         start_func_ty_idx: *start_func_ty,
+                         start_func_table_id: table_id,
++                        spawn: *spawn,
++                    },
++                ));
++                frame.funcs.push((*func, dfg::CoreDef::Trampoline(index)));
++            }
++            ThreadSpawnRef { func } => {
++                let index = self.result.trampolines.push((
++                    *func,
++                    dfg::Trampoline::ThreadSpawnRef {
++                        instance: frame.instance,
++                    },
++                ));
++                frame.funcs.push((*func, dfg::CoreDef::Trampoline(index)));
++            }
++            ThreadAvailableParallelism { func } => {
++                let index = self.result.trampolines.push((
++                    *func,
++                    dfg::Trampoline::ThreadAvailableParallelism {
++                        instance: frame.instance,
+                     },
+                 ));
+                 frame.funcs.push((*func, dfg::CoreDef::Trampoline(index)));
+diff --git a/crates/wasmtime/src/runtime/component/concurrent.rs b/crates/wasmtime/src/runtime/component/concurrent.rs
+index d033f0b..17064b1 100644
+--- a/crates/wasmtime/src/runtime/component/concurrent.rs
++++ b/crates/wasmtime/src/runtime/component/concurrent.rs
+@@ -4487,7 +4487,7 @@ impl Instance {
+     /// Implements the `thread.new-indirect` intrinsic.
+     pub(crate) fn thread_new_indirect<T: 'static>(
+         self,
+-        mut store: StoreContextMut<T>,
++        store: StoreContextMut<T>,
+         runtime_instance: RuntimeComponentInstanceIndex,
+         start_func_ty: ModuleInternedTypeIndex,
+         start_func_table_idx: RuntimeTableIndex,
+@@ -4507,7 +4507,30 @@ impl Instance {
+         if callee.type_index(store.0) != start_func_ty {
+             bail!(Trap::ThreadNewIndirectInvalidType);
+         }
++        self.thread_new(store, runtime_instance, callee, context)
++    }
+ 
++    /// greent patch: creates a suspended thread running `func_ref`, as
++    /// `thread.new-indirect` does with a table entry; `thread.spawn-ref` uses it.
++    pub(crate) fn thread_new_ref<T: 'static>(
++        self,
++        store: StoreContextMut<T>,
++        runtime_instance: RuntimeComponentInstanceIndex,
++        func_ref: NonNull<crate::vm::VMFuncRef>,
++        context: i32,
++    ) -> Result<u32> {
++        // SAFETY: the reference came from wasm running in this store.
++        let callee = unsafe { crate::Func::from_vm_func_ref(store.0.id(), func_ref) };
++        self.thread_new(store, runtime_instance, callee, context)
++    }
++
++    fn thread_new<T: 'static>(
++        self,
++        mut store: StoreContextMut<T>,
++        runtime_instance: RuntimeComponentInstanceIndex,
++        callee: crate::Func,
++        context: i32,
++    ) -> Result<u32> {
+         let token = StoreToken::new(store.as_context_mut());
+         let start_func = Box::new(
+             move |store: &mut dyn VMStore, guest_thread: QualifiedThreadId| -> Result<()> {
+@@ -5253,6 +5276,15 @@ pub trait VMComponentAsyncStore {
+         start_func_idx: u32,
+         context: i32,
+     ) -> Result<u32>;
++
++    /// greent patch: the thread creation of `thread.spawn-ref`.
++    fn thread_new_ref(
++        &mut self,
++        instance: Instance,
++        caller: RuntimeComponentInstanceIndex,
++        func_ref: NonNull<crate::vm::VMFuncRef>,
++        context: i32,
++    ) -> Result<u32>;
+ }
+ 
+ /// SAFETY: See trait docs.
+@@ -5540,6 +5572,16 @@ impl<T: 'static> VMComponentAsyncStore for StoreInner<T> {
+             context,
+         )
+     }
++
++    fn thread_new_ref(
++        &mut self,
++        instance: Instance,
++        caller: RuntimeComponentInstanceIndex,
++        func_ref: NonNull<crate::vm::VMFuncRef>,
++        context: i32,
++    ) -> Result<u32> {
++        instance.thread_new_ref(StoreContextMut(self), caller, func_ref, context)
++    }
+ }
+ 
+ type HostTaskFuture = Pin<Box<dyn Future<Output = Result<()>> + Send + 'static>>;
+diff --git a/crates/wasmtime/src/runtime/vm/component/libcalls.rs b/crates/wasmtime/src/runtime/vm/component/libcalls.rs
+index 0021a78..4a39b20 100644
+--- a/crates/wasmtime/src/runtime/vm/component/libcalls.rs
++++ b/crates/wasmtime/src/runtime/vm/component/libcalls.rs
+@@ -1317,6 +1317,60 @@ fn thread_new_indirect(
+     )
+ }
+ 
++/// greent patch: `thread.spawn-indirect` is `thread.new-indirect` followed by
++/// `thread.resume-later`.
++#[cfg(feature = "component-model-async")]
++fn thread_spawn_indirect(
++    store: &mut dyn VMStore,
++    instance: Instance,
++    caller: u32,
++    func_ty_id: u32,
++    func_table_idx: u32,
++    func_idx: u32,
++    context: u32,
++) -> Result<u32> {
++    let thread = thread_new_indirect(
++        store,
++        instance,
++        caller,
++        func_ty_id,
++        func_table_idx,
++        func_idx,
++        context,
++    )?;
++    thread_resume_later(store, instance, caller, thread)?;
++    Ok(thread)
++}
++
++/// greent patch: `thread.spawn-ref`, as `thread_spawn_indirect` with the start
++/// function given as a reference (whose type validation checked).
++#[cfg(feature = "component-model-async")]
++unsafe fn thread_spawn_ref(
++    store: &mut dyn VMStore,
++    instance: Instance,
++    caller: u32,
++    func_ref: *mut u8,
++    context: u32,
++) -> Result<u32> {
++    let func_ref = NonNull::new(func_ref.cast::<crate::runtime::vm::VMFuncRef>())
++        .ok_or(crate::Trap::ThreadNewIndirectUninitialized)?;
++    let thread = store.component_async_store().thread_new_ref(
++        instance,
++        RuntimeComponentInstanceIndex::from_u32(caller),
++        func_ref,
++        context as i32,
++    )?;
++    thread_resume_later(store, instance, caller, thread)?;
++    Ok(thread)
++}
++
++/// greent patch: spawned threads share their caller's store and run one at a
++/// time, so one of them runs in parallel.
++#[cfg(feature = "component-model-async")]
++fn thread_available_parallelism(_store: &mut dyn VMStore, _instance: Instance) -> Result<u32> {
++    Ok(1)
++}
++
+ #[cfg(feature = "component-model-async")]
+ fn thread_resume_later(
+     store: &mut dyn VMStore,
+diff --git a/tests/misc_testsuite/component-model-threading/spawn.wast b/tests/misc_testsuite/component-model-threading/spawn.wast
+new file mode 100644
+index 0000000..ebb8241
+--- /dev/null
++++ b/tests/misc_testsuite/component-model-threading/spawn.wast
+@@ -0,0 +1,79 @@
++;;! component_model_async = true
++;;! component_model_threading = true
++;;! shared_everything_threads = true
++;;! threads = true
++;;! function_references = true
++;;! gc = true
++
++;; greent: shared-everything-threads' `thread.spawn-indirect` and
++;; `thread.spawn-ref` make the new thread ready (no `thread.resume-later`), and
++;; `thread.available-parallelism` is 1 while spawned threads share their
++;; caller's store. `run` spawns 3 threads each way; each adds its context to a
++;; shared global, and `run` yields until all 6 have. Spawning a null
++;; reference traps.
++(component
++  (core module $Table
++    (table (export "t") shared 1 (ref null (shared func))))
++  (core instance $table (instantiate $Table))
++  (core module $Core
++    (type $start (shared (func (param i32))))
++    ;; wasmparser gives the builtins shared types.
++    (type $spawn-indirect-ty (shared (func (param i32 i32) (result i32))))
++    (type $spawn-ref-ty (shared (func (param (ref null $start)) (param i32) (result i32))))
++    (type $available-parallelism-ty (shared (func (result i32))))
++    (import "" "spawn-indirect" (func $spawn-indirect (type $spawn-indirect-ty)))
++    (import "" "spawn-ref" (func $spawn-ref (type $spawn-ref-ty)))
++    (import "" "available-parallelism" (func $available-parallelism (type $available-parallelism-ty)))
++    (import "" "yield" (func $yield (result i32)))
++    (import "" "t" (table $t shared 1 (ref null (shared func))))
++
++    (global $sum (shared mut i32) (i32.const 0))
++    (global $done (shared mut i32) (i32.const 0))
++
++    (func $worker (type $start)
++      (drop (i32.atomic.rmw.add (i32.const 0) (local.get 0)))
++      (drop (global.atomic.rmw.add seqcst $sum (local.get 0)))
++      (drop (global.atomic.rmw.add seqcst $done (i32.const 1))))
++    (elem (table $t) (i32.const 0) (ref null (shared func)) (ref.func $worker))
++    (memory 1 1 shared)
++
++    (func (export "spawn-null") (result i32)
++      (call $spawn-ref (ref.null $start) (i32.const 0)))
++
++    (func (export "run") (result i32)
++      (local $i i32)
++      (if (i32.ne (call $available-parallelism) (i32.const 1)) (then unreachable))
++      (loop $spawn
++        (local.set $i (i32.add (local.get $i) (i32.const 1)))
++        (if (i32.le_s (call $spawn-indirect (i32.const 0) (local.get $i)) (i32.const 0))
++          (then unreachable))
++        (if (i32.le_s (call $spawn-ref (ref.func $worker) (i32.mul (local.get $i) (i32.const 10)))
++              (i32.const 0))
++          (then unreachable))
++        (br_if $spawn (i32.lt_u (local.get $i) (i32.const 3))))
++      (loop $wait
++        (if (i32.lt_u (global.atomic.get seqcst $done) (i32.const 6))
++          (then (drop (call $yield)) (br $wait))))
++      (if (i32.ne (i32.load (i32.const 0)) (i32.const 66)) (then unreachable))
++      (global.atomic.get seqcst $sum))
++  )
++  (core type $start-ty (shared (func (param i32))))
++  (alias core export $table "t" (core table $t))
++  (core func $spawn-indirect (canon thread.spawn-indirect $start-ty (core table $t)))
++  (core func $spawn-ref (canon thread.spawn-ref $start-ty))
++  (core func $available-parallelism (canon thread.available-parallelism))
++  (core func $yield (canon thread.yield))
++  (core instance $core (instantiate $Core (with "" (instance
++    (export "spawn-indirect" (func $spawn-indirect))
++    (export "spawn-ref" (func $spawn-ref))
++    (export "available-parallelism" (func $available-parallelism))
++    (export "yield" (func $yield))
++    (export "t" (table $t))
++  ))))
++  (func (export "run") (result u32)
++    (canon lift (core func $core "run")))
++  (func (export "spawn-null") (result u32)
++    (canon lift (core func $core "spawn-null")))
++)
++(assert_return (invoke "run") (u32.const 66))
++(assert_trap (invoke "spawn-null") "uninitialized")
+diff --git a/wasm-tools/wast/src/component/func.rs b/wasm-tools/wast/src/component/func.rs
+index 6c3103c..77a3352 100644
+--- a/wasm-tools/wast/src/component/func.rs
++++ b/wasm-tools/wast/src/component/func.rs
+@@ -127,7 +127,9 @@ impl<'a> CoreFuncKind<'a> {
+             Ok(CoreFuncKind::ThreadSpawnRef(parser.parse()?))
+         } else if l.peek::<kw::thread_spawn_indirect>()? {
+             Ok(CoreFuncKind::ThreadSpawnIndirect(parser.parse()?))
+-        } else if l.peek::<kw::thread_available_parallelism>()? {
++        } else if l.peek::<kw::thread_available_parallelism>()?
++            || l.peek::<kw::thread_available_parallelism_hyphen>()?
++        {
+             Ok(CoreFuncKind::ThreadAvailableParallelism(parser.parse()?))
+         } else if l.peek::<kw::backpressure_inc>()? {
+             parser.parse::<kw::backpressure_inc>()?;
+@@ -569,7 +571,11 @@ pub struct CanonThreadAvailableParallelism;
+ 
+ impl<'a> Parse<'a> for CanonThreadAvailableParallelism {
+     fn parse(parser: Parser<'a>) -> Result<Self> {
+-        parser.parse::<kw::thread_available_parallelism>()?;
++        if parser.peek::<kw::thread_available_parallelism_hyphen>()? {
++            parser.parse::<kw::thread_available_parallelism_hyphen>()?;
++        } else {
++            parser.parse::<kw::thread_available_parallelism>()?;
++        }
+         Ok(Self)
+     }
+ }
+diff --git a/wasm-tools/wast/src/lib.rs b/wasm-tools/wast/src/lib.rs
+index 20c7ca9..e917352 100644
+--- a/wasm-tools/wast/src/lib.rs
++++ b/wasm-tools/wast/src/lib.rs
+@@ -571,6 +571,8 @@ pub mod kw {
+     custom_keyword!(thread_spawn_ref = "thread.spawn-ref");
+     custom_keyword!(thread_spawn_indirect = "thread.spawn-indirect");
+     custom_keyword!(thread_available_parallelism = "thread.available_parallelism");
++    // greent patch: the component model's spelling.
++    custom_keyword!(thread_available_parallelism_hyphen = "thread.available-parallelism");
+     custom_keyword!(backpressure_inc = "backpressure.inc");
+     custom_keyword!(backpressure_dec = "backpressure.dec");
+     custom_keyword!(task_return = "task.return");

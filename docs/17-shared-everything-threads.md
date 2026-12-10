@@ -14,7 +14,8 @@ Wasmtime は 2026-11-13 の PR #15265 で SET のフラグを外していて、�
 | 1 | struct と array の atomic 命令（ストアごとの GC ヒープの上で） | この文書 |
 | 2a | 共有インスタンスの全ストアで 1 つの GC ヒープを共有する（回収なし） | この文書 |
 | 2b | 全スレッドを止めて共有ヒープを回収する | この文書 |
-| 3 | 新しい仕様（`thread_local` な global、`waitqueue`）に追いつく。wasmparser と wast へのパッチが要る | この文書（component の組み込み関数は未着手） |
+| 3 | 新しい仕様（`thread_local` な global、`waitqueue`）に追いつく。wasmparser と wast へのパッチが要る | この文書 |
+| 4 | component の組み込み関数（`thread.spawn-ref`・`thread.spawn-indirect`・`thread.available-parallelism`） | この文書（協調スレッドとして） |
 
 ## 型
 
@@ -158,6 +159,31 @@ greent はランごとに `Parker` をもう 1 つ持ち（メモリの wait と
 - shared な関数は、shared でないデータセグメントを `memory.init`・`data.drop`・`array.new_data`・`array.init_data` で使えない（Wasmtime のコード生成で拒否する）
 - 参照型の shared な global に `global.atomic.*` を使えるようにした（wasmparser 0.264 は shared でない `anyref` の部分型しか受け付けなかった）
 
+## 段階 4：component の組み込み関数
+
+component model は、SET のスレッドを作る組み込み関数を 3 つ決めている（CanonicalABI.md の 🧵②）。
+
+- `thread.spawn-ref $ft`：shared な関数 `(ref null $ft)` と i32 を受け取り、その関数を新しいスレッドで呼ぶ。新しいスレッドの番号を返す
+- `thread.spawn-indirect $ft $tbl`：関数を shared な table の番号で渡す。ほかは `spawn-ref` と同じ
+- `thread.available-parallelism`：並列に動くと期待できるスレッドの数を返す。component のインスタンスが生きているあいだ変わらない
+
+仕様では、spawn は `thread.new`（止まった状態のスレッドを作る）と `thread.resume-later`（動ける状態にする）を 1 回で行うものと書かれている。`shared` を付けない spawn は協調スレッド（決まった場所でだけ切り替わる）で、付けるとプリエンプティブで並列に動く。
+
+### 実装（`wasmtime-component-spawn.patch`）
+
+Wasmtime は component の協調スレッド（`thread.new-indirect` など、WASI 0.3 の一部）を実装済みで、SET の 3 つは「unsupported intrinsic」で断っていた。spawn をこの協調スレッドの上に作った。
+
+- `thread.spawn-indirect`：`thread.new-indirect` の trampoline に `spawn` のフラグを足した。libcall は `thread_new_indirect` のあとに `thread_resume_later` を呼ぶ
+- `thread.spawn-ref`：新しい libcall が関数の参照（`VMFuncRef` のポインタ）を受け取る。型は検証で決まっているので、`thread.new-indirect` がする型の確認は要らない。null なら `thread.new-indirect` の空の要素と同じ trap にする
+- `thread.available-parallelism`：1 を返す。spawn したスレッドは呼んだストアの中で 1 本ずつ動くので、並列に動くのは 1 本
+- wast は `thread.available_parallelism`（下線）しか読めなかった。component model の文面の書き方（`thread.available-parallelism`）も読めるようにした
+- wasmparser は、3 つの組み込み関数の型を必ず shared な関数型にする（仕様の `shared?` を読まない）。core モジュールは shared な型で import する
+
+### greent での扱い
+
+- component の実行（`src/component.rs`）で、component のスレッドと SET（と、それが要る threads・function references・GC）を有効にした
+- spawn したスレッドは、親が `thread.yield` などで止まったときに動く。親が止まらずに待ち続けると進まない
+
 ## 検証
 
 wasmparser 0.264 は、shared な状態を初期化する定数式が shared でない global を読むことを検査しない。Wasmtime のモジュール変換（`module_environ.rs` の `check_shared_const_expr`）で次を拒否するようにした。
@@ -193,13 +219,16 @@ greent は既定で 1 つのインスタンスをすべてのスレッドで共�
   - 例外を使うモジュールが shared な global を定義すると、`Program::new` が断る
   - 3 つの green thread が shared な global の waitqueue で待ち、main が `waitqueue.notify` するとすべて 0（notify された）で起きる（ワーカー 1 つ）
   - 誰も notify しなくても、main が返ればランが終わり、待っている green thread が残らない（ワーカー 1 つと 2 つ）
-- Wasmtime の wast 全体（1,674 件）と greent の spec_wast（592 件）が通る
+- `tests/misc_testsuite/component-model-threading/spawn.wast`：`spawn-indirect` と `spawn-ref` で 3 本ずつ作ったスレッドが、親の `thread.yield` のあいだにすべて動く。`available-parallelism` は 1。null の参照を spawn すると trap する
+- `guests/wat/component-spawn.wat`（`scripts/check.sh`）：greent の CLI で、`wasi:cli/run` が 8 本のスレッドを spawn して合計を確かめる
+- Wasmtime の wast 全体（1,678 件）と greent の spec_wast（592 件）が通る
 
 ## 残り
 
 - 共有ヒープを回収するモジュールは epoch チェックで動くので、非同期プリエンプションより遅い（docs/10 の差）。回収は 1 本のスレッドで、そのあいだ全スレッドが止まる
 - 止まっているストアが入れ子の activation（ホスト → wasm → ホスト → wasm）の途中で、fiber が中断していない（別のワーカーで待っている）ときは、いちばん新しい activation しか辿らない。greent のスレッドは入れ子にならない
 - ホストが作った `externref` の中身の表はストアごとのまま。ホストから渡した `externref` を別のスレッドで読むと別のものになる（greent はホストから `externref` を渡さない）
-- component の組み込み関数（`thread.spawn-ref`・`thread.spawn-indirect`・`thread.available-parallelism`）
+- component の spawn は協調スレッドで、`shared` の spawn でも並列に動かない。component のインスタンスはストアに属していて、別のストア（別の OS スレッド）から呼ぶ仕組みが無い。並列にするには、core モジュールの共有インスタンス（docs/09）と同じことを component のインスタンスでする必要がある
+- 仕様の `shared?`（spawn を協調にするかプリエンプティブにするか）は wasmparser が読まない。どちらも協調スレッドになる
 - waitqueue のキーはプロセス全体で 2³¹−1 個までで、使い回さない（GC オブジェクトにすれば、段階 2b の回収で使い回せる）
 - 要素セグメントの `shared` はテキスト形式では裸のキーワード（`(elem shared ...)`）にした。提案の文面はまだ書き方を決めていない
