@@ -312,6 +312,11 @@ fn engine(options: &Options, tuning: &mut Tuning, target: Option<&str>) -> wasmt
         }
         config.async_preemption(true);
     }
+    // Wasmtime's version does not change with greent's patches, which can
+    // change how a module is serialized; code compiled by another greent is
+    // then refused (or recompiled from the cache) instead of misread.
+    #[allow(unused_mut, reason = "the LLVM build appends to it")]
+    let mut module_version = format!("greent-{}", env!("GREENT_PATCHES_HASH"));
     // Defined functions compiled by LLVM where possible (docs/12).
     if options.llvm {
         #[cfg(feature = "llvm")]
@@ -322,15 +327,13 @@ fn engine(options: &Options, tuning: &mut Tuning, target: Option<&str>) -> wasmt
             if options.fixed_memory {
                 tuning.fixed_memory_base = runtime::FIXED_MEMORY_BASE;
                 greent_llvm::FIXED_MEMORY_BASE.store(runtime::FIXED_MEMORY_BASE as u64, Ordering::Relaxed);
-                config.module_version(wasmtime::ModuleVersionStrategy::Custom(format!(
-                    "greent-fixed-memory-{:#x}",
-                    runtime::FIXED_MEMORY_BASE
-                )))?;
+                module_version.push_str(&format!("-fixed-memory-{:#x}", runtime::FIXED_MEMORY_BASE));
             }
         }
         #[cfg(not(feature = "llvm"))]
         wasmtime::bail!("LLVM compilation needs greent built with --features llvm");
     }
+    config.module_version(wasmtime::ModuleVersionStrategy::Custom(module_version))?;
     // Compiled code is cached on disk the way the Wasmtime CLI does (same
     // default location), so a second run skips compilation.
     #[cfg(feature = "cache")]

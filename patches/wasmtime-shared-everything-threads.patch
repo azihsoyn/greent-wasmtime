@@ -34,7 +34,7 @@ index 703d4d2..dfeafeb 100644
                  stack_switching: Some(features.contains(WasmFeatures::STACK_SWITCHING)),
                  tail_call: Some(features.contains(WasmFeatures::TAIL_CALL)),
 diff --git a/crates/cranelift/src/func_environ.rs b/crates/cranelift/src/func_environ.rs
-index fc33690..67e692d 100644
+index fc33690..819758b 100644
 --- a/crates/cranelift/src/func_environ.rs
 +++ b/crates/cranelift/src/func_environ.rs
 @@ -1,5 +1,6 @@
@@ -85,18 +85,18 @@ index fc33690..67e692d 100644
      pub fn translate_struct_get(
          &mut self,
          builder: &mut FunctionBuilder,
-@@ -3980,6 +4006,27 @@ impl FuncEnvironment<'_> {
+@@ -3980,6 +4006,29 @@ impl FuncEnvironment<'_> {
          self.emit_global_set(builder, global_index, val, Initialized::Yes)
      }
  
-+    /// greent patch: the address and type of a mutable `i32` or `i64` global,
-+    /// for the shared-everything-threads `global.atomic.*` instructions to use
-+    /// machine atomics on. `None` for other globals.
++    /// greent patch: the address, type and memory flags of a mutable `i32` or
++    /// `i64` global, for the shared-everything-threads `global.atomic.*`
++    /// instructions to use machine atomics on. `None` for other globals.
 +    pub(crate) fn global_atomic_addr(
 +        &mut self,
 +        builder: &mut FunctionBuilder<'_>,
 +        index: GlobalIndex,
-+    ) -> Option<(ir::Value, ir::Type)> {
++    ) -> Option<(ir::Value, ir::Type, ir::MemFlagsData)> {
 +        let global = self.module.globals[index];
 +        let ty = match global.wasm_ty {
 +            WasmValType::I32 => ir::types::I32,
@@ -107,7 +107,9 @@ index fc33690..67e692d 100644
 +            return None;
 +        }
 +        let (base, offset) = self.get_global_location(&mut builder.cursor(), index);
-+        Some((builder.ins().iadd_imm_s(base, i64::from(offset)), ty))
++        let region = self.global_alias_region(builder.func, index);
++        let flags = ir::MemFlagsData::trusted().with_alias_region(Some(region));
++        Some((builder.ins().iadd_imm_s(base, i64::from(offset)), ty, flags))
 +    }
 +
      /// Helper to translate the `global.set` instruction.
@@ -461,7 +463,7 @@ index 63741fe..3138a62 100644
          }
  
 diff --git a/crates/cranelift/src/translate/code_translator.rs b/crates/cranelift/src/translate/code_translator.rs
-index 31f1c3c..1d36b1b 100644
+index 31f1c3c..36319dc 100644
 --- a/crates/cranelift/src/translate/code_translator.rs
 +++ b/crates/cranelift/src/translate/code_translator.rs
 @@ -72,7 +72,7 @@
@@ -473,7 +475,7 @@ index 31f1c3c..1d36b1b 100644
  use crate::translate::environ::StructFieldsVec;
  use crate::translate::stack::{ControlStackFrame, ElseData};
  use crate::translate::translation_utils::{
-@@ -3374,45 +3374,438 @@ pub fn translate_operator(
+@@ -3374,45 +3374,436 @@ pub fn translate_operator(
              environ.stacks.pushn(&switch_return_values)
          }
  
@@ -519,7 +521,7 @@ index 31f1c3c..1d36b1b 100644
 +        Operator::GlobalAtomicGet { global_index, .. } => {
 +            let index = GlobalIndex::from_u32(*global_index);
 +            let val = match environ.global_atomic_addr(builder, index) {
-+                Some((addr, ty)) => builder.ins().atomic_load(ty, MemFlagsData::trusted(), addr),
++                Some((addr, ty, flags)) => builder.ins().atomic_load(ty, flags, addr),
 +                None => {
 +                    builder.ins().fence();
 +                    let val = environ.translate_global_get(builder, index)?;
@@ -533,8 +535,8 @@ index 31f1c3c..1d36b1b 100644
 +            let index = GlobalIndex::from_u32(*global_index);
 +            let val = environ.stacks.pop1();
 +            match environ.global_atomic_addr(builder, index) {
-+                Some((addr, _)) => {
-+                    builder.ins().atomic_store(MemFlagsData::trusted(), val, addr);
++                Some((addr, _, flags)) => {
++                    builder.ins().atomic_store(flags, val, addr);
 +                }
 +                None => {
 +                    builder.ins().fence();
@@ -565,10 +567,8 @@ index 31f1c3c..1d36b1b 100644
 +            let index = GlobalIndex::from_u32(*global_index);
 +            let (expected, replacement) = environ.stacks.pop2();
 +            let old = match environ.global_atomic_addr(builder, index) {
-+                Some((addr, _)) => {
-+                    builder
-+                        .ins()
-+                        .atomic_cas(MemFlagsData::trusted(), addr, expected, replacement)
++                Some((addr, _, flags)) => {
++                    builder.ins().atomic_cas(flags, addr, expected, replacement)
 +                }
 +                // An `eqref` global: compared by identity, which is the raw
 +                // reference.
@@ -951,7 +951,7 @@ index 31f1c3c..1d36b1b 100644
          }
  
          Operator::I64MulWideS => {
-@@ -4016,6 +4409,32 @@ fn translate_atomic_rmw(
+@@ -4016,6 +4407,30 @@ fn translate_atomic_rmw(
      Ok(())
  }
  
@@ -966,9 +966,7 @@ index 31f1c3c..1d36b1b 100644
 +    let index = GlobalIndex::from_u32(global_index);
 +    let arg = environ.stacks.pop1();
 +    let old = match environ.global_atomic_addr(builder, index) {
-+        Some((addr, ty)) => builder
-+            .ins()
-+            .atomic_rmw(ty, MemFlagsData::trusted(), op, addr, arg),
++        Some((addr, ty, flags)) => builder.ins().atomic_rmw(ty, flags, op, addr, arg),
 +        None => {
 +            builder.ins().fence();
 +            let old = environ.translate_global_get(builder, index)?;

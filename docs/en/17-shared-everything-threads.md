@@ -62,6 +62,7 @@ greent shares one instance between every thread by default (docs/09); each threa
 - The analysis (`src/rewrite.rs`) does not count shared globals as per-thread state either, so a reused instance does not reset them.
 - A module that defines a shared global or table does not run when its instance cannot be shared (it uses exceptions, defines a memory, or sharing is turned off): with an instance per thread, each thread would have its own value.
 - The engine always has `wasm_shared_everything_threads(true)`.
+- The patch changes how Wasmtime serializes a module (the fields of `Global` and `Table`). The version Wasmtime checks (`53.0.0-dev`) does not change with patches, so loading a module precompiled by the previous greent panicked. greent now stamps compiled code with a version made from the contents of `patches/` (`GREENT_PATCHES_HASH` from `build.rs`); code from a greent with other patches is refused with an error instead of read (the disk cache recompiles).
 
 A module that uses exceptions cannot share its instance, since exception objects live in a store's GC heap. Ayu uses exceptions, so shared globals in Ayu's modules need stage 2.
 
