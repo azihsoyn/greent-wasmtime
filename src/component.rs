@@ -39,6 +39,14 @@ impl WasiView for Host {
 pub fn run(bytes: &[u8], args: &ComponentArgs) -> wasmtime::Result<i32> {
     let mut config = Config::new();
     config.wasm_component_model(true).wasm_component_model_async(true);
+    // shared-everything-threads' thread.spawn-ref / spawn-indirect run as
+    // cooperative threads of the component's store (docs/17).
+    config
+        .wasm_component_model_threading(true)
+        .wasm_shared_everything_threads(true)
+        .wasm_threads(true)
+        .wasm_function_references(true)
+        .wasm_gc(true);
     let engine = Engine::new(&config)?;
     let component = Component::new(&engine, bytes)?;
     let mut linker = Linker::new(&engine);

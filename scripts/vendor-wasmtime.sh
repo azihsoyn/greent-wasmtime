@@ -141,4 +141,8 @@ apply . wasmtime-shared-everything-threads-2.patch
 # tags on an instance shared by stores, and collection through an embedder's
 # stop-the-world.
 apply . wasmtime-shared-gc-heap.patch
+# The component model's shared-everything-threads builtins (docs/17 stage 4):
+# thread.spawn-ref and thread.spawn-indirect as cooperative threads, and
+# thread.available-parallelism; wast also reads thread.available-parallelism.
+apply . wasmtime-component-spawn.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
