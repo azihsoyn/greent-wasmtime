@@ -36,8 +36,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::ptr::NonNull;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use std::task::{Context, Poll, Wake, Waker};
 
@@ -107,6 +107,9 @@ struct Task {
     guest_stack: AtomicU64,
     /// Where the green thread's guest `__stack_pointer` is stored; 0 if unknown.
     guest_sp: AtomicUsize,
+    /// Releases pages of the memory that guest stack is in: its own run's,
+    /// as runs of one `Program` share the executor. Null if unknown.
+    guest_release: AtomicPtr<GuestRelease>,
     /// The fiber stack's contents while compacted. Written by the compactor
     /// (COMPACTING) and taken by the worker that next runs the task.
     saved: UnsafeCell<Option<crate::stack_cache::Saved>>,
@@ -194,13 +197,12 @@ struct Shared {
     pass: AtomicU32,
     compactions: AtomicU64,
     restores: AtomicU64,
-    /// Returns the dead part of a guest stack to the OS (lo, sp) -> bytes.
-    guest_release: OnceLock<GuestRelease>,
     guest_bytes_released: AtomicU64,
     /// Worker threads that have not ended (`Executor::shutdown`).
     live_workers: AtomicUsize,
 }
 
+/// Returns the dead part of a guest stack to the OS: (lo, sp) -> bytes.
 pub type GuestRelease = Box<dyn Fn(u32, u32) -> usize + Send + Sync>;
 
 impl Shared {
@@ -419,9 +421,10 @@ pub fn note_stack(addr: usize) {
 /// Called by a green thread's task as the thread starts: its guest stack is
 /// [lo, top), and `sp` is where its `__stack_pointer` is stored (it must stay
 /// valid for the task's life). When the thread has waited long enough to be
-/// compacted, the pages of [lo, stack pointer) go back to the OS through the
-/// `set_guest_release` hook. `sp` null clears it. No-op off greent workers.
-pub fn set_guest_stack(lo: u32, top: u32, sp: *const i32) {
+/// compacted, the pages of [lo, stack pointer) go back to the OS through
+/// `release`, which must work on the memory that stack is in. `sp` null
+/// clears it. No-op off greent workers.
+pub fn set_guest_stack(lo: u32, top: u32, sp: *const i32, release: &'static GuestRelease) {
     if let Some(ctx) = current_ctx() {
         let t = ctx.owner.get();
         if !t.is_null() {
@@ -429,6 +432,7 @@ pub fn set_guest_stack(lo: u32, top: u32, sp: *const i32) {
             unsafe {
                 (*t).guest_stack.store((u64::from(lo) << 32) | u64::from(top), Ordering::Relaxed);
                 (*t).guest_sp.store(sp as usize, Ordering::Relaxed);
+                (*t).guest_release.store(std::ptr::from_ref(release).cast_mut(), Ordering::Relaxed);
             }
         }
     }
@@ -475,9 +479,10 @@ fn compact_idle(exec: &Arc<Shared>) {
             exec.compactions.fetch_add(1, Ordering::Relaxed);
         }
         let sp = t.guest_sp.load(Ordering::Relaxed);
-        if sp != 0
-            && let Some(release) = exec.guest_release.get()
-        {
+        let release = t.guest_release.load(Ordering::Relaxed);
+        if sp != 0 && !release.is_null() {
+            // SAFETY: `set_guest_stack` stored a `&'static GuestRelease`.
+            let release = unsafe { &*release };
             let range = t.guest_stack.load(Ordering::Relaxed);
             let (lo, top) = ((range >> 32) as u32, range as u32);
             // SAFETY: `sp` points at the guest `__stack_pointer` of the task's
@@ -573,7 +578,6 @@ impl Executor {
             pass: AtomicU32::new(0),
             compactions: AtomicU64::new(0),
             restores: AtomicU64::new(0),
-            guest_release: OnceLock::new(),
             guest_bytes_released: AtomicU64::new(0),
             live_workers: AtomicUsize::new(0),
         });
@@ -648,12 +652,6 @@ impl Executor {
         t
     }
 
-    /// Lets the compactor also return the dead part of waiting threads' guest
-    /// stacks (see `note_stack`). Only takes effect with compaction on.
-    pub fn set_guest_release(&self, release: GuestRelease) {
-        let _ = self.shared.guest_release.set(release);
-    }
-
     pub fn spawn(&self, fut: impl Future<Output = ()> + Send + 'static) {
         let task = Arc::new(Task {
             state: TaskState::scheduled(),
@@ -669,6 +667,7 @@ impl Executor {
             listed: AtomicBool::new(false),
             guest_stack: AtomicU64::new(0),
             guest_sp: AtomicUsize::new(0),
+            guest_release: AtomicPtr::new(std::ptr::null_mut()),
             saved: UnsafeCell::new(None),
         });
         self.shared.schedule_woken(task);

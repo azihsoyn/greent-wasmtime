@@ -451,6 +451,10 @@ pub struct Rewritten {
 
 /// Rewrites the module (see the module docs).
 pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<Rewritten> {
+    // The rewrite indexes by what the module declares, and could turn an
+    // invalid module into a valid one (a wait with no memory into a call):
+    // only valid input goes on. Wasmtime then checks its own feature set.
+    wasmparser::Validator::new_with_features(wasmparser::WasmFeatures::all()).validate_all(wasm)?;
     let mut imported_funcs = 0;
     let mut types = 0;
     let mut replaced = 0;

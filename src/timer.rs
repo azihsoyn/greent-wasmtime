@@ -55,7 +55,14 @@ struct Timers {
     /// until then needs no wake.
     wakes_at: std::sync::atomic::AtomicU64,
     epoch: Instant,
+    /// Sleeps dropped before their deadline since the heap was last swept.
+    /// Their entries stay in the heap until due; with long timeouts a guest
+    /// that keeps cancelling waits would grow it without bound.
+    cancelled: std::sync::atomic::AtomicUsize,
 }
+
+/// A heap this small is not worth sweeping.
+const SWEEP_MIN: usize = 1024;
 
 /// Timer shards, each with its own heap and thread, so that workers adding
 /// timeouts at once do not contend for one lock.
@@ -74,6 +81,7 @@ fn timers() -> &'static Timers {
                     changed: Condvar::new(),
                     wakes_at: std::sync::atomic::AtomicU64::new(u64::MAX),
                     epoch,
+                    cancelled: std::sync::atomic::AtomicUsize::new(0),
                 })
                 .collect(),
         );
@@ -91,6 +99,12 @@ fn run(t: &Timers) {
     loop {
         std::mem::swap(&mut batch, &mut *t.incoming.lock().unwrap());
         heap.extend(batch.drain(..).filter(|e| e.waker.lock().unwrap().is_some()).map(Reverse));
+        // Half the heap may be cancelled: drop those. At least that many
+        // cancels paid for this pass, so each costs O(1) on average.
+        if heap.len() >= SWEEP_MIN && t.cancelled.load(Ordering::Relaxed) >= heap.len() / 2 {
+            t.cancelled.store(0, Ordering::Relaxed);
+            heap.retain(|Reverse(e)| e.waker.lock().unwrap().is_some());
+        }
         let now = Instant::now();
         while heap.peek().is_some_and(|Reverse(e)| e.deadline <= now) {
             let Reverse(e) = heap.pop().unwrap();
@@ -121,13 +135,15 @@ fn run(t: &Timers) {
 
 pub struct Sleep {
     deadline: Instant,
-    registered: Option<Arc<Mutex<Option<Waker>>>>,
+    registered: Option<(Arc<Mutex<Option<Waker>>>, &'static Timers)>,
 }
 
 impl Drop for Sleep {
     fn drop(&mut self) {
-        if let Some(waker) = &self.registered {
-            waker.lock().unwrap().take();
+        if let Some((waker, t)) = &self.registered
+            && waker.lock().unwrap().take().is_some()
+        {
+            t.cancelled.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -142,8 +158,8 @@ impl Future for Sleep {
         // and a stale extra wake from the heap is harmless.
         if self.registered.is_none() {
             let waker = Arc::new(Mutex::new(Some(cx.waker().clone())));
-            self.registered = Some(waker.clone());
             let t = timers();
+            self.registered = Some((waker.clone(), t));
             let now = Instant::now();
             let slack = (self.deadline.saturating_duration_since(now) / 8).min(MAX_SLACK);
             let latest = self.deadline + slack;

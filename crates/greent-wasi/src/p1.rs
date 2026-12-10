@@ -221,9 +221,10 @@ fn ctx<T: WasiView>(c: &Caller<'_, T>) -> &'static WasiCtx {
 fn write_strings(ctx: &WasiCtx, strings: &[Vec<u8>], ptrs: i32, buf: i32) -> R {
     let mut at = buf as u32;
     for (i, s) in strings.iter().enumerate() {
-        ctx.memory.write_u32(ptrs as u32 + i as u32 * 4, at)?;
+        ctx.memory.write_u32(guest_offset(ptrs, i as u32, 4)?, at)?;
         ctx.memory.write(at, s)?;
-        at += s.len() as u32;
+        // Only the next string's write uses it, which checks its bounds.
+        at = at.wrapping_add(s.len() as u32);
     }
     Ok(())
 }
@@ -558,13 +559,22 @@ fn fd_filestat_set_times<T: WasiView>(c: &mut Caller<'_, T>, fd: i32, atim: i64,
 
 // ---- read / write ----
 
+/// The first `MAX_IOVS` iovecs, as the OS takes them: a read or write may do
+/// less than asked, and the guest calls again for the rest.
 fn iovecs(ctx: &WasiCtx, iovs: i32, len: i32) -> R<Vec<(u32, u32)>> {
-    (0..len as u32)
+    (0..(len as u32).min(MAX_IOVS as u32))
         .map(|i| {
-            let at = iovs as u32 + i * IOVEC_SIZE;
-            Ok((ctx.memory.read_u32(at)?, ctx.memory.read_u32(at + 4)?))
+            let at = guest_offset(iovs, i, IOVEC_SIZE)?;
+            Ok((ctx.memory.read_u32(at)?, ctx.memory.read_u32(guest_offset(at as i32, 1, 4)?)?))
         })
         .collect()
+}
+
+/// `base + i * size` in guest memory; past 4 GiB is out of bounds.
+fn guest_offset(base: i32, i: u32, size: u32) -> R<u32> {
+    i.checked_mul(size)
+        .and_then(|off| (base as u32).checked_add(off))
+        .ok_or_else(|| wasmtime::Error::from(wasmtime::Trap::MemoryOutOfBounds).into())
 }
 
 fn total_len(iovs: &[(u32, u32)]) -> usize {
@@ -1149,9 +1159,11 @@ fn poll_oneoff<T: WasiView>(c: &mut Caller<'_, T>, subs: i32, events: i32, nsubs
         return Err(INVAL.into());
     }
     let now = Instant::now();
-    let mut parsed = Vec::with_capacity(nsubs as usize);
+    // Each one is read before it is kept: a bad count faults on the guest's
+    // memory, not on the host's.
+    let mut parsed = Vec::new();
     for i in 0..nsubs as u32 {
-        let at = subs as u32 + i * SUBSCRIPTION_SIZE;
+        let at = guest_offset(subs, i, SUBSCRIPTION_SIZE)?;
         let raw = ctx.memory.read(at, SUBSCRIPTION_SIZE)?;
         let userdata = u64::from_le_bytes(raw[0..8].try_into().unwrap());
         let sub = match raw[8] {
@@ -1237,7 +1249,7 @@ fn poll_oneoff<T: WasiView>(c: &mut Caller<'_, T>, subs: i32, events: i32, nsubs
         T::block_on(c, AnyOf(waits))?;
     };
     for (i, e) in ready.iter().enumerate() {
-        ctx.memory.write(events as u32 + (i * EVENT_SIZE) as u32, e)?;
+        ctx.memory.write(guest_offset(events, i as u32, EVENT_SIZE as u32)?, e)?;
     }
     ctx.memory.write_u32(out as u32, ready.len() as u32)?;
     Ok(())

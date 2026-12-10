@@ -446,6 +446,9 @@ pub struct Shared {
     /// The embedder's hooks; `None` for the CLI.
     hooks: Option<Arc<dyn ThreadHooks>>,
     exported_globals: ExportedGlobals,
+    /// Returns the dead part of a waiting thread's guest stack in this run's
+    /// memory to the OS (`executor::set_guest_stack`).
+    guest_release: Option<crate::executor::GuestRelease>,
     /// Compiled code has no epoch checks (docs/10): a stopped thread running
     /// wasm traps only at a preemption, which `stop` keeps sending.
     async_preemption: bool,
@@ -905,11 +908,11 @@ fn spawn_thread(caller: &mut Caller<'_, Host>, start_arg: i32) -> wasmtime::Resu
         host.seen_wake = shared.wake_gen.load(Ordering::SeqCst);
         host.thread = state;
         thread.store.set_epoch_deadline(1);
-        if shared.tuning.release_guest_stacks
+        if let Some(release) = &shared.guest_release
             && let Some(sp) = thread.stack_pointer
             && let Some(r) = find_guest_stack(shared, start_arg as u32)
         {
-            crate::executor::set_guest_stack(r.lo, r.top, sp.0);
+            crate::executor::set_guest_stack(r.lo, r.top, sp.0, release);
         }
         if shared.tuning.handoff {
             crate::executor::set_green(Some(thread.store.handoff_target()));
@@ -1429,18 +1432,18 @@ fn launch(
         SharedMemory::new(&engine, memory_ty)?
     };
     let guest_memory = GuestMemory(memory.clone());
-    if tuning.release_guest_stacks
-        && let Backend::Mn(ex) = &backend
-    {
-        let (mem, page) = (guest_memory.clone(), crate::stack_cache::page_size());
-        ex.set_guest_release(Box::new(move |lo, sp| match guest_stack::dead_pages(&mem, lo, sp, page) {
-            Some((start, len)) => {
-                crate::stack_cache::release(start, len);
-                len
-            }
-            None => 0,
-        }));
-    }
+    // This run's memory: runs of one `Program` share its executor.
+    let guest_release: Option<crate::executor::GuestRelease> =
+        (tuning.release_guest_stacks && matches!(backend, Backend::Mn(_))).then(|| {
+            let (mem, page) = (guest_memory.clone(), crate::stack_cache::page_size());
+            Box::new(move |lo, sp| match guest_stack::dead_pages(&mem, lo, sp, page) {
+                Some((start, len)) => {
+                    crate::stack_cache::release(start, len);
+                    len
+                }
+                None => 0,
+            }) as crate::executor::GuestRelease
+        });
 
     let (hooks, main_state, entry, async_preemption, tick) = match embedding {
         Some(e) => (Some(e.hooks), Some(e.main), Some((e.entry, e.args)), e.async_preemption, e.tick),
@@ -1461,6 +1464,7 @@ fn launch(
         stop_notify: Notify::new(),
         hooks,
         exported_globals: ExportedGlobals::new(&module),
+        guest_release,
         async_preemption,
         tick,
         max_memory_size,
