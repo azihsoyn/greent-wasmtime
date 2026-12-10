@@ -116,6 +116,10 @@ let out = run(&program, Arc::new(MyEmbedder), main_state, WasiCtxBuilder::new(),
 - `Embedder::instantiated(thread, &mut InstanceGlobals)`: 新しいインスタンスが動き出す前に、export されたグローバルを読み書きする（`get` / `set`）。Ayu は実行時に選ぶモードをこれで設定する。main、call_aside、自分のインスタンスを持つ起動スレッド（使い回したインスタンスでは、グローバルを初期値に戻した後）で呼ぶ。インスタンスを共有するスレッドでは呼ばない。エラーはそのスレッドの失敗になる。
 - `Program` を drop すると、実行器のワーカーは、仕事が見つからなくなった時点で終わる（積まれた仕事は走り切る）。いつまでも待っている green thread は、そのまま残る。
 
+## メモリの上限（2026-12-10）
+
+`Options::max_memory_size`（CLI の `--max-memory-size`）は、ゲストのメモリが伸びられるバイト数の上限である。どのスレッドからでも、超える `memory.grow` は -1 を返す。すべてのグリーンスレッドのストアにその大きさの `StoreLimits` を付ける。メモリは共有なので、どのストアもメモリ全体の大きさを見る。そのため、上限はスレッドごとではなくメモリ全体に効く（共有メモリを伸ばす時にストアの limiter に聞くのは `patches/wasmtime-shared-memory-limits.patch`）。メモリはストアより先に作るため、最初から上限を超えるモジュールは `run` がエラーを返す。`None`（既定）では limiter を付けない。
+
 ## 制限
 
 - `blocking` の `f` は止められない。`stop()` でグリーンスレッドはすぐにトラップするが、`f` は OS スレッドで最後まで動き、結果は捨てられる。

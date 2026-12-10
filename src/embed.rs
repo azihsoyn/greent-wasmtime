@@ -74,6 +74,9 @@ pub struct Options {
     pub tuning: Tuning,
     /// Let Cranelift inline calls within the module (`GREENT_INLINING`).
     pub inlining: bool,
+    /// Bytes the guest's memory may grow to; `memory.grow` past it returns
+    /// -1. `None`: up to the module's maximum.
+    pub max_memory_size: Option<usize>,
     /// Called last on the Engine's `Config`, for settings greent does not
     /// expose (`wasm_backtrace_max_frames`, ...). It may override greent's;
     /// keep what greent relies on (shared memory, threads, exceptions).
@@ -122,6 +125,7 @@ impl Default for Options {
             perf_map: false,
             tuning: Tuning::default(),
             inlining: false,
+            max_memory_size: None,
             configure: None,
         }
     }
@@ -183,6 +187,7 @@ impl Options {
             perf_map: cfg!(feature = "perf-map") && env_flag("GREENT_PERF_MAP", d.perf_map)?,
             tuning,
             inlining: env_flag("GREENT_INLINING", d.inlining)?,
+            max_memory_size: d.max_memory_size,
             configure: None,
         })
     }
@@ -693,6 +698,7 @@ pub fn run<E: Embedder>(
         program.module.clone(),
         &wasi,
         tuning,
+        program.options.max_memory_size,
         backend,
         embedding,
     ))?;

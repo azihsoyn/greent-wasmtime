@@ -759,3 +759,49 @@ fn atomic_wait_and_notify_follow_the_spec() {
         assert!(call(entry).is_err(), "{entry} did not trap");
     }
 }
+
+/// A memory of 1 page that may grow to 16, `main` growing it by 1, 1 and 0
+/// pages; a spawned thread grows it by 1 first and stores the result at 4.
+fn growing() -> String {
+    format!(
+        r#"(module
+  (import "env" "memory" (memory 1 16 shared))
+  (import "wasi" "thread-spawn" (func $spawn (param i32) (result i32)))
+  {COMMON}
+  (func (export "wasi_thread_start") (param $tid i32) (param $arg i32)
+    (i32.atomic.store (i32.const 4) (memory.grow (i32.const 1)))
+    (call $finished))
+  (func (export "main") (result i32 i32 i32 i32)
+    (drop (call $spawn (i32.const 0)))
+    (call $wait_count (i32.const 1))
+    (i32.atomic.load (i32.const 4))
+    (memory.grow (i32.const 1))
+    (memory.grow (i32.const 1))
+    (memory.grow (i32.const 0))))"#
+    )
+}
+
+#[test]
+fn max_memory_size_limits_every_threads_growth() {
+    let results = |max_memory_size| {
+        let options = Options { max_memory_size, ..options(2) };
+        let program = Program::new(&options, growing().as_bytes()).unwrap();
+        let (test, _log) = Test::new(OnTrap::Exit);
+        let out = run(&program, test, Thread::main(), WasiCtxBuilder::new(), "main", &[]).unwrap();
+        assert!(matches!(out.end, End::Returned), "{:?}", out.end);
+        out.results.iter().map(Val::unwrap_i32).collect::<Vec<_>>()
+    };
+    // The thread's page counts for main too: the memory is shared.
+    assert_eq!(results(None), [1, 2, 3, 4]);
+    assert_eq!(results(Some(3 * 64 * 1024)), [1, 2, -1, 3]);
+    assert_eq!(results(Some(64 * 1024)), [-1, -1, -1, 1]);
+}
+
+#[test]
+fn a_memory_starting_above_max_memory_size_does_not_run() {
+    let options = Options { max_memory_size: Some(1024), ..options(1) };
+    let program = Program::new(&options, growing().as_bytes()).unwrap();
+    let (test, _log) = Test::new(OnTrap::Exit);
+    let error = run(&program, test, Thread::main(), WasiCtxBuilder::new(), "main", &[]).err().expect("an error");
+    assert!(format!("{error:?}").contains("more than the limit of 1024"), "{error:?}");
+}
