@@ -389,6 +389,17 @@ impl Reencode for Rewriter {
                     f.instruction(&Instruction::I64AtomicLoad(self.mem_arg(memarg)?));
                     self.trap_unshared_wait(&mut f);
                 }
+                // The same for shared-everything-threads' waits, which trap
+                // on an unshared memory whatever the address.
+                Operator::MemoryWait32 { mem } | Operator::MemoryWait64 { mem }
+                    if self.unshared.get(mem as usize).copied().unwrap_or(false) =>
+                {
+                    for _ in 0..4 {
+                        f.instruction(&Instruction::Drop);
+                    }
+                    f.instruction(&Instruction::Call(self.host_func(3)));
+                    f.instruction(&Instruction::Unreachable);
+                }
                 // Atomics on the other memories stay Wasmtime's.
                 op @ (Operator::MemoryAtomicWait32 { memarg }
                 | Operator::MemoryAtomicWait64 { memarg }

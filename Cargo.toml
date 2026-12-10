@@ -28,10 +28,10 @@ libc = "0.2.191"
 parking_lot = "0.13.0"
 smallvec = { version = "1.16.6", features = ["union"] }
 tokio = { version = "1", default-features = false, features = ["sync"] }
-wasm-encoder = { version = "0.263", features = ["wasmparser"] }
-wasmparser = "0.263"
+wasm-encoder = { version = "0.264", features = ["wasmparser"] }
+wasmparser = "0.264"
 # Lets the CLI take .wat as well as .wasm (already a wasmtime dependency).
-wat = { version = "1.263.0", optional = true }
+wat = { version = "1.264.0", optional = true }
 # Only what greent uses: component-model(-async) in particular adds per-call
 # task bookkeeping to call_async (wasmtime#11209).
 # Wasmtime main at a pinned commit with patches/ applied; run scripts/vendor-wasmtime.sh first.
@@ -119,4 +119,15 @@ shuttle = "0.9.11"
 # Differential fuzzing of the rewrite (tests/rewrite_fuzz.rs).
 wasm-smith = { version = "0.264", features = ["wasmparser"] }
 arbitrary = "1"
-wat = "1.263.0"
+wat = "1.264.0"
+
+# The wasm-tools crates with the rest of shared-everything-threads (waiter
+# queues, thread_local globals, shared segments), as Wasmtime uses them.
+[patch.crates-io]
+json-from-wast = { path = "vendor/wasmtime-src/wasm-tools/json-from-wast" }
+wasm-encoder = { path = "vendor/wasmtime-src/wasm-tools/wasm-encoder" }
+wasm-smith = { path = "vendor/wasmtime-src/wasm-tools/wasm-smith" }
+wasmparser = { path = "vendor/wasmtime-src/wasm-tools/wasmparser" }
+wasmprinter = { path = "vendor/wasmtime-src/wasm-tools/wasmprinter" }
+wast = { path = "vendor/wasmtime-src/wasm-tools/wast" }
+wit-component = { path = "vendor/wasmtime-src/wasm-tools/wit-component" }

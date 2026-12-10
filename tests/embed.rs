@@ -211,6 +211,74 @@ fn host_functions_read_the_thread_state_and_spawns_name_children() {
     assert!(log.started.lock().unwrap().is_some());
 }
 
+/// Waiter queues (shared-everything-threads): spawned threads wait on a queue
+/// in a shared global while a shared flag is 0. Address 4 counts the threads
+/// that are about to wait, address 8 sums what their waits returned.
+const WAITQUEUE: &str = r#"
+  (global $q (shared (ref (shared waitqueue))) (waitqueue.new))
+  (global $flag (shared mut i32) (i32.const 0))
+  (func $wait_arrived (param $n i32) (local $v i32)
+    (loop $l
+      (local.set $v (i32.atomic.load (i32.const 4)))
+      (if (i32.lt_u (local.get $v) (local.get $n))
+        (then
+          (drop (memory.atomic.wait32 (i32.const 4) (local.get $v) (i64.const -1)))
+          (br $l)))))
+  (func (export "wasi_thread_start") (param $tid i32) (param $arg i32)
+    (drop (i32.atomic.rmw.add (i32.const 4) (i32.const 1)))
+    (drop (memory.atomic.notify (i32.const 4) (i32.const -1)))
+    (drop (i32.atomic.rmw.add (i32.const 8)
+      (global.wait $flag (global.get $q) (i32.const 0) (i64.const -1))))
+    (call $finished))
+"#;
+
+#[test]
+fn waitqueue_notify_wakes_threads_waiting_on_a_global() {
+    // One worker: each spawned thread parks on the queue before main runs
+    // again, so every wait returns 0 (notified) and the notify wakes all.
+    let wat = module(&format!(
+        r#"{WAITQUEUE}
+  (func (export "main") (result i32 i32)
+    (drop (call $spawn (i32.const 0)))
+    (drop (call $spawn (i32.const 0)))
+    (drop (call $spawn (i32.const 0)))
+    (call $wait_arrived (i32.const 3))
+    (global.atomic.set seqcst $flag (i32.const 1))
+    (waitqueue.notify (global.get $q) (i32.const -1))
+    (call $wait_count (i32.const 3))
+    (i32.atomic.load (i32.const 8)))
+"#
+    ));
+    let program = Program::new(&options(1), wat.as_bytes()).unwrap();
+    let (test, _log) = Test::new(OnTrap::Exit);
+    let out = run(&program, test, Thread::main(), WasiCtxBuilder::new(), "main", &[]).unwrap();
+    assert!(matches!(out.end, End::Returned), "{:?}", out.end);
+    assert_eq!(out.results[0].unwrap_i32(), 3, "threads woken");
+    assert_eq!(out.results[1].unwrap_i32(), 0, "every wait was notified");
+}
+
+#[test]
+fn waitqueue_waits_end_when_the_run_ends() {
+    // Nothing notifies the threads; main returning ends the run, which must
+    // wake them instead of leaving their workers or the run hanging.
+    let wat = module(&format!(
+        r#"{WAITQUEUE}
+  (func (export "main") (result i32)
+    (drop (call $spawn (i32.const 0)))
+    (drop (call $spawn (i32.const 0)))
+    (call $wait_arrived (i32.const 2))
+    (i32.const 42))
+"#
+    ));
+    for workers in [1, 2] {
+        let program = Program::new(&options(workers), wat.as_bytes()).unwrap();
+        let (test, _log) = Test::new(OnTrap::Exit);
+        let out = run(&program, test, Thread::main(), WasiCtxBuilder::new(), "main", &[]).unwrap();
+        assert!(matches!(out.end, End::Returned), "{:?}", out.end);
+        assert_eq!(out.results[0].unwrap_i32(), 42);
+    }
+}
+
 /// Arg 1: the thread traps on `unreachable` instead of finishing.
 const TRAPPING: &str = r#"
   (func (export "wasi_thread_start") (param $tid i32) (param $arg i32)
