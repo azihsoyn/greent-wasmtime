@@ -97,6 +97,7 @@ impl Default for Tuning {
             // No limit, as Wasmtime: programs that spawn a burst of a
             // million threads before they run are fine, and those cost little.
             max_threads: 0,
+            collect_shared_gc_heap: false,
         }
     }
 }
@@ -166,6 +167,7 @@ impl Options {
             shared_instance: env_flag("GREENT_SHARED_INSTANCE", d.tuning.shared_instance)?,
             fixed_memory_base: 0,
             max_threads: env_flag("GREENT_MAX_THREADS", d.tuning.max_threads)?,
+            collect_shared_gc_heap: false,
         };
         let executor = match std::env::var("GREENT_EXECUTOR").as_deref() {
             Err(_) | Ok("mn") => ExecutorKind::Mn,
@@ -208,9 +210,31 @@ struct Analysis {
     uses_exceptions: bool,
     defines_memories: bool,
     defines_shared_state: bool,
+    uses_gc_types: bool,
 }
 
 impl Analysis {
+    /// Whether a run shares one GC heap among its threads (docs/17): a shared
+    /// instance with GC objects that threads may pass around. The same test as
+    /// `finish` makes, without the module.
+    fn shares_gc_heap(&self, tuning: &Tuning) -> bool {
+        let exceptions_alone = self.uses_exceptions && !self.defines_shared_state;
+        tuning.shared_instance
+            && !self.defines_memories
+            && !exceptions_alone
+            && (self.uses_gc_types || self.uses_exceptions)
+    }
+
+    /// `options` for compiling this module: collecting a shared GC heap stops
+    /// threads at epoch checks, so its code keeps them (no async preemption).
+    fn options(&self, options: &Options) -> Options {
+        let mut options = options.clone();
+        if self.shares_gc_heap(&options.tuning) && options.epoch && !options.llvm {
+            options.async_preemption = false;
+        }
+        options
+    }
+
     #[cfg(feature = "compiler")]
     fn of(r: &crate::rewrite::Rewritten) -> Analysis {
         Analysis {
@@ -219,6 +243,7 @@ impl Analysis {
             uses_exceptions: r.uses_exceptions,
             defines_memories: r.defines_memories,
             defines_shared_state: r.defines_shared_state,
+            uses_gc_types: r.uses_gc_types,
         }
     }
 
@@ -229,7 +254,8 @@ impl Analysis {
             u8::from(self.reusable_instances)
                 | u8::from(self.uses_exceptions) << 1
                 | u8::from(self.defines_memories) << 2
-                | u8::from(self.defines_shared_state) << 3,
+                | u8::from(self.defines_shared_state) << 3
+                | u8::from(self.uses_gc_types) << 4,
         );
     }
 
@@ -243,6 +269,7 @@ impl Analysis {
             uses_exceptions: flags & 2 != 0,
             defines_memories: flags & 4 != 0,
             defines_shared_state: flags & 8 != 0,
+            uses_gc_types: flags & 16 != 0,
         };
         Ok((analysis, rest))
     }
@@ -396,10 +423,12 @@ impl Program {
     #[cfg(feature = "compiler")]
     pub fn new(options: &Options, wasm: &[u8]) -> wasmtime::Result<Program> {
         let rewritten = rewrite_input(wasm)?;
+        let analysis = Analysis::of(&rewritten);
+        let options = &analysis.options(options);
         let mut tuning = options.tuning;
         let engine = engine(options, &mut tuning, None)?;
         let module = Module::new(&engine, &rewritten.wasm)?;
-        Self::finish(options, tuning, engine, module, Analysis::of(&rewritten))
+        Self::finish(options, tuning, engine, module, analysis)
     }
 
     /// Compiles `wasm` (rewritten as [`new`](Self::new) does) for
@@ -424,10 +453,12 @@ impl Program {
     #[cfg(feature = "compiler")]
     fn precompile_inner(options: &Options, wasm: &[u8], target: Option<&str>) -> wasmtime::Result<Vec<u8>> {
         let rewritten = rewrite_input(wasm)?;
+        let analysis = Analysis::of(&rewritten);
+        let options = &analysis.options(options);
         let mut tuning = options.tuning;
         let code = engine(options, &mut tuning, target)?.precompile_module(&rewritten.wasm)?;
         let mut out = PRECOMPILED_MAGIC.to_vec();
-        Analysis::of(&rewritten).write(&mut out);
+        analysis.write(&mut out);
         out.extend_from_slice(&code);
         Ok(out)
     }
@@ -446,6 +477,7 @@ impl Program {
             .strip_prefix(PRECOMPILED_MAGIC)
             .ok_or_else(|| wasmtime::format_err!("not a module precompiled by this greent"))?;
         let (analysis, code) = Analysis::read(rest)?;
+        let options = &analysis.options(options);
         let mut tuning = options.tuning;
         let engine = engine(options, &mut tuning, None)?;
         // SAFETY: per this function's contract.
@@ -470,8 +502,9 @@ impl Program {
         // an instance per thread cannot, so it is reused only when nothing carries over.
         let reuse_needs_reset = !rewritten.reusable_instances;
         // An exception object lives in a store's GC heap. With a shared
-        // instance, every store of a run then shares one GC heap, which is not
-        // collected yet (docs/17); only a module with shared state needs that.
+        // instance, every store of a run then shares one GC heap, collected by
+        // stopping every thread at epoch checks instead of async preemption
+        // (docs/17); only a module with shared state needs that.
         if tuning.shared_instance && rewritten.uses_exceptions && !rewritten.defines_shared_state {
             tuning.shared_instance = false;
         }
@@ -491,10 +524,17 @@ impl Program {
         if rewritten.defines_shared_state && !tuning.shared_instance {
             wasmtime::bail!(
                 "the module defines shared globals or tables, which need one instance shared by every thread, \
-                 and this module cannot share its instance (it uses exceptions, defines a memory, \
+                 and this module cannot share its instance (it defines a memory, \
                  or the shared instance is turned off)"
             );
         }
+        // docs/17, stage 2b: collected by stopping every thread at an epoch
+        // check (or a call out of wasm), where frames have stack maps.
+        tuning.collect_shared_gc_heap = tuning.shared_instance
+            && module.needs_gc_heap()
+            && options.epoch
+            && !options.async_preemption
+            && !options.llvm;
         if reuse_needs_reset && !tuning.shared_instance {
             tuning.reuse_instances = false;
         }

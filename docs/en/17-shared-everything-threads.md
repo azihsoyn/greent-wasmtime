@@ -13,7 +13,7 @@ Wasmtime removed its SET flags on 2026-11-13 (PR #15265), and none of the instru
 | 1 | The parts without GC: shared types, globals and tables, the global and table atomics, `pause`, `ref.i31_shared` | This note |
 | 1 | The struct and array atomics (on each store's own GC heap) | This note |
 | 2a | One GC heap shared by every store of a shared instance (no collection) | This note |
-| 2b | Collecting the shared heap by stopping every thread through greent's scheduler | Not started |
+| 2b | Collecting the shared heap by stopping every thread | This note |
 | 3 | The newer spec (`thread_local` globals, `waitqueue`), which needs patches to wasmparser and wast | This note (component builtins not started) |
 
 ## Types
@@ -63,7 +63,7 @@ Ayu's modules manage their linear memory with their own reference counts and kee
 - `Store::set_shared_gc_heap` makes it the store's GC heap. Each store takes 64 KiB chunks of it and bump-allocates inside them; taking a chunk is one atomic compare-and-swap.
 - The allocation state that Cranelift's inline allocation reads (`gc_heap_data`) was in the instance's vmctx, which a shared instance has one of for every thread. It moved to `VMStoreContext` (read through the pinned register), in the place of an 8-byte pad (`thread_globals_pad`), so `VMStoreContext` keeps its size.
 - GC objects hold function references as indices into a table of their store (`FuncRefTable`); a shared heap has one table.
-- The shared heap is not collected. Once it is full, allocation traps as when a GC heap runs out.
+- The space is split into two semi-spaces; chunks come from the active one.
 - With the copying or null collector (no barriers), atomics on GC references in globals, tables, structs and arrays are machine atomics on the raw 32-bit value instead of fences around plain accesses. References they read go in stack maps. Function references (`funcref`) are pointers and stay as they were.
 
 ### In greent
@@ -72,6 +72,42 @@ Ayu's modules manage their linear memory with their own reference counts and kee
 - A module that uses exceptions shares its instance only when it has shared state (globals or tables). One without (Ayu today) keeps an instance per thread, with a heap per store that is collected.
 - When a thread's store threw on a shared instance, the exception's tag got the stand-in instance id builtins see (`u32::MAX - 1`), while `catch` resolves the real id from the frame's vmctx, so the exception escaped. `get_instance_id` now returns the real id from the running vmctx for the stand-in, and the tag of a pending exception is validated against the running instance.
 - When the per-thread table template cannot be made for a module with shared globals or tables, the run fails instead of quietly falling back to an instance per thread. The template is only made for modules that write tables.
+
+## Stage 2b: collecting the shared heap
+
+A store that cannot take a chunk from the active semi-space stops every thread and copies the live objects into the other semi-space.
+
+### In Wasmtime (`wasmtime-shared-gc-heap.patch`)
+
+- `SharedGcHeap::set_stop_the_world(f)`: the embedder passes a function that stops every other store, runs the collection it is given, and lets them go on. Without it the heap is not collected, as in stage 2a.
+- The shared heap keeps a list of the stores attached to it (removed when a `Store` is dropped); a collection gathers the roots of all of them:
+  - Wasm stacks. A suspended green thread's store keeps its activations (one per entry into wasm) and the position where it last left wasm on its fiber's stack. `Backtrace::trace` does not look there, so a collection also walks what a parked fiber (`parked_fiber`) saved.
+  - Per-thread mutable globals. They live in `VMStoreContext`, where no instance's globals point, so their slots holding GC references are added as roots. Per-store heaps had the same gap, but there a per-thread global could not hold a reference.
+  - Instance globals and tables (shared ones included) are traced by the main store, which owns the instance.
+- The collection reuses the copying heap of the requesting store: it runs `gc` with the whole active semi-space as from-space and the other as to-space, then drops every store's chunk (the next allocation takes a new one).
+- Two stores may hold the same reference as a root, so roots already in to-space are skipped.
+- `externref`s the host creates are not allowed in a shared heap: their host data table is per store, and the collecting store cannot sweep another's.
+- Per-thread mutable globals may now hold GC references (function references are still refused); a `ref.null` initializer counts as the constant null (0).
+
+### In greent: stopping every thread
+
+Threads must stop where frames have stack maps (tables of the slots holding GC references). greent's async preemption (docs/10) interrupts wasm functions anywhere with a signal, where there is none.
+
+- A module whose shared heap is collected is compiled with epoch checks instead of async preemption. Epoch checks sit at loop headers and function entries and call a libcall when the deadline passes, which is a safepoint with stack maps. Code from LLVM (docs/12), or runs without epochs, are not collected.
+- `GcGate` counts the stores running wasm:
+  - Host calls (Wasmtime's call hooks), epoch yields and waitqueue waits count as leaving and entering wasm.
+  - Wasmtime runs an async store's GC libcalls as host calls too (call hooks fire), so the requesting store has already left the count.
+  - Epoch callbacks also run inside host calls, so a per-store flag makes each store leave and enter once.
+- The requesting store sets `pending`, moves the epoch on so that every thread stops at its next epoch check, and collects once the count is 0. Stores going back into wasm meanwhile wait. If two stores ask at once, the second waits for the first's collection and retries its allocation.
+
+### Checked
+
+Four threads each allocate and drop 20 million structs (several times a 512 MiB semi-space). Meanwhile each keeps:
+- a list of 1,000 nodes in a local,
+- one node in a per-thread global,
+- one node in a shared table.
+
+At the end the test sums them all. With 1 and 4 workers, each run collects 4 times and the sums are right. About 128 KB survives each collection, the size of the lists.
 
 ## Stage 3: waitqueue and thread_local globals
 
@@ -161,8 +197,9 @@ A module that uses exceptions runs on a shared instance with a shared GC heap wh
 
 ## What is left
 
-- Stage 2b: collecting the shared heap: stop every thread through greent's scheduler and copy from the stacks of every store as roots. Until then, a shared-instance module that keeps throwing stops at 1 GiB.
+- A module whose shared heap is collected runs with epoch checks, slower than with async preemption (the difference in docs/10). One thread collects while every thread waits.
+- A stopped store in the middle of nested activations (host → wasm → host → wasm) whose fiber is not suspended (it waits on another worker) has only its youngest activation traced. greent's threads do not nest.
 - The table of host data behind `externref`s stays per store, so an `externref` the host created reads as something else on another thread (greent gives the guest no `externref`s).
 - Component builtins (`thread.spawn-ref`, `thread.spawn-indirect`, `thread.available-parallelism`).
-- Waitqueue keys are limited to 2³¹−1 per process and never reused (making them GC objects would let them be collected, but needs the collection of stage 2b).
+- Waitqueue keys are limited to 2³¹−1 per process and never reused (as GC objects, stage 2b's collection could reuse them).
 - The text form of a shared element segment is a bare keyword (`(elem shared ...)`); the proposal has not settled the syntax yet.

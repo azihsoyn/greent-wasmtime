@@ -46,6 +46,8 @@ wasmtime = { path = "vendor/wasmtime-src/crates/wasmtime", default-features = fa
     # a GC heap shared between threads works with (docs/17).
     "gc",
     "gc-copying",
+    # Where a collection of the shared GC heap finds a thread stopped (docs/17).
+    "call-hook",
     "backtrace",
     "addr2line",
     "demangle",

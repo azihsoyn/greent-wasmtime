@@ -300,6 +300,27 @@ index 5a99fd3..2a9f878 100644
          None => {
              builder.ins().fence();
              let old = environ.translate_global_get(builder, index)?;
+diff --git a/crates/environ/src/compile/module_environ.rs b/crates/environ/src/compile/module_environ.rs
+index 1cbbdef..74148a5 100644
+--- a/crates/environ/src/compile/module_environ.rs
++++ b/crates/environ/src/compile/module_environ.rs
+@@ -713,7 +713,15 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
+                     if ty.mutability && !ty.shared && per_thread_globals {
+                         self.result.module.thread_globals.push(defined_index)?;
+                     }
+-                    match initializer.const_eval() {
++                    // greent patch: a null GC reference is the raw value 0,
++                    // a constant a spawned thread's per-thread copy starts
++                    // from (`init_thread_state`).
++                    let null_gc_ref = matches!(ty.wasm_ty, WasmValType::Ref(r) if r.is_vmgcref_type())
++                        && matches!(initializer.ops(), [ConstOp::RefNull(_)]);
++                    match initializer
++                        .const_eval()
++                        .or(null_gc_ref.then_some(crate::GlobalConstValue::I32(0)))
++                    {
+                         Some(val) => {
+                             self.result
+                                 .module
 diff --git a/crates/environ/src/vmtypes.rs b/crates/environ/src/vmtypes.rs
 index 044e9a9..d5cd813 100644
 --- a/crates/environ/src/vmtypes.rs
@@ -335,11 +356,61 @@ index 1f9c2f1..ad1b010 100644
  pub use vm::{PreemptTrap, ThreadTemplate, preempt_running_wasm};
  pub use trap::*;
  pub use types::*;
+diff --git a/crates/wasmtime/src/runtime/fiber.rs b/crates/wasmtime/src/runtime/fiber.rs
+index ef64a75..f53af30 100644
+--- a/crates/wasmtime/src/runtime/fiber.rs
++++ b/crates/wasmtime/src/runtime/fiber.rs
+@@ -623,6 +623,31 @@ unsafe fn handoff_swap(
+     }
+ }
+ 
++/// greent patch: trace the GC roots in the wasm frames of `store`'s parked
++/// fiber. While it is suspended its activations, and the store context's
++/// last-exit fields that describe the youngest one, are saved on its stack.
++///
++/// # Safety
++///
++/// The parked fiber must stay suspended while the roots are used.
++#[cfg(feature = "gc")]
++pub(crate) unsafe fn trace_parked_fiber_roots(
++    store: &mut StoreOpaque,
++    gc_roots_list: &mut crate::vm::GcRootsList,
++) {
++    let Some(fiber) = store.fiber_async_state_mut().parked_fiber else {
++        return;
++    };
++    // SAFETY: a parked fiber lives until it is resumed or dropped, and the
++    // caller keeps it suspended.
++    let fiber = unsafe { &mut *fiber.as_ptr() };
++    let Some(state) = fiber.state.as_mut() else {
++        return;
++    };
++    let unwind = store.unwinder();
++    state.get_mut().tls.trace_gc_roots(store.modules(), unwind, gc_roots_list);
++}
++
+ /// greent patch: undo `install` for the fiber that just returned to a
+ /// resumer, and park it (or release its stack if it finished).
+ unsafe fn uninstall(back: Installed, finished: bool) {
 diff --git a/crates/wasmtime/src/runtime/module.rs b/crates/wasmtime/src/runtime/module.rs
-index fd8bbfd..728e2d3 100644
+index fd8bbfd..0c0023c 100644
 --- a/crates/wasmtime/src/runtime/module.rs
 +++ b/crates/wasmtime/src/runtime/module.rs
-@@ -708,6 +708,19 @@ impl Module {
+@@ -695,9 +695,11 @@ impl Module {
+         // values (`init_thread_state`), without running the module's start code.
+         for &index in env.thread_globals.iter() {
+             let global = &env.globals[env.global_index(index)];
++            // GC references are roots the store traces in its per-thread
++            // copy; function references are pointers into an instance.
+             ensure!(
+-                !matches!(global.wasm_ty, wasmtime_environ::WasmValType::Ref(_)),
+-                "a mutable global holds references"
++                !matches!(global.wasm_ty, wasmtime_environ::WasmValType::Ref(r) if !r.is_vmgcref_type()),
++                "a mutable global holds function references"
+             );
+             ensure!(
+                 // In definition order, so sorted by index.
+@@ -708,6 +710,19 @@ impl Module {
          Ok(())
      }
  
@@ -360,7 +431,7 @@ index fd8bbfd..728e2d3 100644
      /// exported global `name`, when compiled with `pinned_store_context`.
      pub fn thread_global_slot(&self, name: &str) -> Option<u32> {
 diff --git a/crates/wasmtime/src/runtime/store.rs b/crates/wasmtime/src/runtime/store.rs
-index df20e71..eda5023 100644
+index df20e71..0c95ac4 100644
 --- a/crates/wasmtime/src/runtime/store.rs
 +++ b/crates/wasmtime/src/runtime/store.rs
 @@ -132,6 +132,8 @@ pub use self::async_::CallHookHandler;
@@ -372,7 +443,70 @@ index df20e71..eda5023 100644
  #[cfg(not(feature = "gc"))]
  mod gc_disabled;
  
-@@ -3049,10 +3051,14 @@ impl Drop for StoreOpaque {
+@@ -493,6 +495,9 @@ pub struct StoreOpaque {
+     /// greent patch: thread globals past the inline ones; the store context's
+     /// `thread_globals_overflow` points here.
+     thread_globals_overflow: Option<Box<[crate::runtime::vm::ThreadGlobalSlot]>>,
++    /// greent patch: the thread global slots holding GC references, which
++    /// are roots.
++    pub(crate) thread_gc_ref_slots: Vec<u32>,
+     /// greent patch: this store's copies of an adopted `per_thread_tables`
+     /// module's tables, their definitions (the store context's
+     /// `thread_tables` points at them) and its passive element segments.
+@@ -894,6 +899,7 @@ impl<T> Store<T> {
+             initialized == env.thread_globals.len(),
+             "a mutable global's initializer is not a constant"
+         );
++        self.inner.thread_gc_ref_slots = thread_gc_ref_slots(env);
+         if env.per_thread_tables {
+             let template = template.ok_or_else(|| {
+                 format_err!("this module keeps its tables per thread and needs a ThreadTemplate")
+@@ -957,6 +963,7 @@ impl<T> Store<T> {
+             vm_store_context: Default::default(),
+             thread_globals_taken: false,
+             thread_globals_overflow: None,
++            thread_gc_ref_slots: Vec::new(),
+             thread_tables: Vec::new(),
+             thread_table_defs: Box::new([]),
+             thread_passive: Vec::new(),
+@@ -2781,6 +2788,9 @@ at https://bytecodealliance.org/security.
+         };
+ 
+         self.thread_globals_taken |= takes_thread_globals;
++        if takes_thread_globals {
++            self.thread_gc_ref_slots = thread_gc_ref_slots(runtime_info.env_module());
++        }
+ 
+         let actual = match kind {
+             AllocateInstanceKind::Module(module_id) => {
+@@ -3022,8 +3032,26 @@ impl<T: fmt::Debug> fmt::Debug for Store<T> {
+     }
+ }
+ 
++/// greent patch: the thread global slots of `module` that hold GC references.
++fn thread_gc_ref_slots(module: &wasmtime_environ::Module) -> Vec<u32> {
++    module
++        .thread_globals
++        .iter()
++        .enumerate()
++        .filter(|(_, def)| {
++            let ty = module.globals[module.global_index(**def)].wasm_ty;
++            matches!(ty, wasmtime_environ::WasmValType::Ref(r) if r.is_vmgcref_type_and_not_i31())
++        })
++        .map(|(slot, _)| u32::try_from(slot).unwrap())
++        .collect()
++}
++
+ impl<T> Drop for Store<T> {
+     fn drop(&mut self) {
++        // greent patch: before anything a collection of the heap would trace
++        // goes away.
++        #[cfg(feature = "gc-copying")]
++        self.inner.leave_shared_gc_heap();
+         self.run_manual_drop_routines();
+ 
+         // For documentation on this `unsafe`, see `into_data`.
+@@ -3049,10 +3077,14 @@ impl Drop for StoreOpaque {
                  let gc_alloc_index = gc_store.allocation_index;
                  log::trace!("store {store_id:?} is deallocating GC heap {gc_alloc_index:?}");
                  debug_assert!(self.engine.features().gc_types());
@@ -391,10 +525,10 @@ index df20e71..eda5023 100644
  
              for (id, instance) in self.instances.iter_mut() {
 diff --git a/crates/wasmtime/src/runtime/store/gc.rs b/crates/wasmtime/src/runtime/store/gc.rs
-index 03ec06c..be3e04e 100644
+index 03ec06c..1343271 100644
 --- a/crates/wasmtime/src/runtime/store/gc.rs
 +++ b/crates/wasmtime/src/runtime/store/gc.rs
-@@ -45,7 +45,47 @@ pub(crate) struct StoreGcData {
+@@ -45,7 +45,62 @@ pub(crate) struct StoreGcData {
      pending_exception: Option<VMGcRef>,
  }
  
@@ -428,6 +562,21 @@ index 03ec06c..be3e04e 100644
 +    pub fn size(&self) -> usize {
 +        self.inner.len()
 +    }
++
++    /// Collect the heap, when an allocation finds its active half full, by
++    /// calling `f` with the collection: `f` must run it while no other store
++    /// attached to the heap runs wasm, each stopped at a safepoint (outside
++    /// wasm, or in a host call or libcall such as an epoch callback; never
++    /// stopped by a signal inside a wasm function). Without it, allocation
++    /// fails once half the heap is used.
++    pub fn set_stop_the_world(&self, f: alloc::sync::Arc<vm::StopTheWorld>) {
++        self.inner.set_stop_the_world(f);
++    }
++
++    /// How many collections the heap has had.
++    pub fn collections(&self) -> u64 {
++        self.inner.collections()
++    }
 +}
 +
  impl<T> Store<T> {
@@ -442,7 +591,7 @@ index 03ec06c..be3e04e 100644
      /// Perform garbage collection.
      ///
      /// Note that it is not required to actively call this function. GC will
-@@ -303,6 +343,13 @@ impl StoreOpaque {
+@@ -303,6 +358,13 @@ impl StoreOpaque {
          if bytes_needed == 0 {
              return Ok(());
          }
@@ -456,7 +605,7 @@ index 03ec06c..be3e04e 100644
  
          // If the GC heap needs a collection before growth (e.g. the copying
          // collector's active space is the second half), do a GC first.
-@@ -577,7 +624,17 @@ impl StoreOpaque {
+@@ -577,7 +639,17 @@ impl StoreOpaque {
          // Validate the heap-derived indices: handler lookup only compares them
          // against live tags, so an unvalidated pair can match the wrong
          // handler, which then decodes the payload at the wrong types.
@@ -475,7 +624,7 @@ index 03ec06c..be3e04e 100644
      }
  
      /// Get an owned rooted reference to the pending exception,
-@@ -643,11 +700,53 @@ impl StoreOpaque {
+@@ -643,11 +715,161 @@ impl StoreOpaque {
          }
      }
  
@@ -513,6 +662,112 @@ index 03ec06c..be3e04e 100644
 +        self.vm_store_context.gc_heap_data =
 +            unsafe { gc_store.gc_heap.get().vmctx_gc_heap_data() }.as_ptr() as usize;
 +        self.gc_store = Some(alloc::boxed::Box::new(gc_store));
++        // The store stays at this address: `Store` boxes it.
++        heap.inner.register(NonNull::from(&mut *self));
++        Ok(())
++    }
++
++    /// greent patch: stop being a store whose roots a collection of the shared
++    /// GC heap traces, before the store is torn down.
++    #[cfg(feature = "gc-copying")]
++    pub(crate) fn leave_shared_gc_heap(&mut self) {
++        let shared = self
++            .gc_store
++            .as_deref()
++            .and_then(|gc| gc.gc_heap.get().shared_heap().cloned());
++        if let Some(shared) = shared {
++            shared.unregister(NonNull::from(&mut *self));
++        }
++    }
++
++    /// greent patch: collect the shared GC heap through the embedder's
++    /// stop-the-world, if it set one; else leave it to fill up.
++    #[cfg(feature = "gc-copying")]
++    fn collect_shared_gc_heap(&mut self) -> Result<()> {
++        let Some(shared) = self
++            .gc_store
++            .as_deref()
++            .and_then(|gc| gc.gc_heap.get().shared_heap().cloned())
++        else {
++            return Ok(());
++        };
++        let Some(stop_the_world) = shared.stop_the_world() else {
++            log::trace!("not collecting a shared GC heap without a stop-the-world");
++            return Ok(());
++        };
++        let requester = SendSyncPtr::new(NonNull::from(&mut *self));
++        let mut result = Ok(());
++        stop_the_world(&mut || {
++            // SAFETY: the stop-the-world keeps every other store of the heap
++            // at a safepoint, and this one is in this call.
++            result = unsafe { Self::collect_shared(&shared, requester) };
++        });
++        result
++    }
++
++    /// greent patch: copy what the roots of every store attached to `shared`
++    /// reach from the active semi-space into the other one, with `requester`'s
++    /// heap doing the copying.
++    ///
++    /// # Safety
++    ///
++    /// No store attached to `shared` may run wasm or touch its GC objects
++    /// meanwhile, and each must be at a safepoint (see `StopTheWorld`).
++    #[cfg(feature = "gc-copying")]
++    unsafe fn collect_shared(
++        shared: &vm::SharedGcHeapInner,
++        requester: SendSyncPtr<StoreOpaque>,
++    ) -> Result<()> {
++        let stores = shared.stores.lock();
++        let (from, to) = shared.spaces();
++        log::trace!("collecting a shared GC heap: {} stores, {from:#x?} -> {to:#x?}", stores.len());
++        let mut roots = alloc::vec::Vec::with_capacity(stores.len());
++        for store in stores.iter() {
++            // SAFETY: per this function's contract.
++            let store = unsafe { &mut *store.as_ptr() };
++            let mut list = GcRootsList::default();
++            vm::assert_ready(store.trace_roots(&mut list, Asyncness::No));
++            // A store whose green thread is suspended keeps its wasm frames'
++            // activations on its fiber, which `trace_roots` does not see.
++            #[cfg(feature = "async")]
++            if !core::ptr::eq(store, requester.as_ptr()) {
++                // SAFETY: per this function's contract, the store stays stopped.
++                unsafe { crate::runtime::fiber::trace_parked_fiber_roots(store, &mut list) };
++            }
++            roots.push(list);
++        }
++        let mut all = GcRootsList::default();
++        for list in &mut roots {
++            all.append(list);
++        }
++        // SAFETY: per this function's contract.
++        let requester = unsafe { &mut *requester.as_ptr() };
++        let gc_store = requester.gc_store.as_deref_mut().unwrap();
++        gc_store.gc_heap.get_mut().begin_shared_collection(from, to);
++        vm::assert_ready(gc_store.gc(
++            Asyncness::No,
++            // SAFETY: the roots stay valid while every store is stopped.
++            unsafe { all.iter() },
++            &requester.modules,
++            &requester.gc_data.gc_host_alloc_types,
++            yield_now,
++        ))?;
++        let gc_store = requester.gc_store.as_deref_mut().unwrap();
++        let (active, next) = gc_store.gc_heap.get_mut().end_shared_collection();
++        // What survived belongs to every store, not to this one's (now empty)
++        // chunk, which the growth heuristics compare it with.
++        gc_store.last_post_gc_allocated_bytes = None;
++        for store in stores.iter() {
++            // SAFETY: per this function's contract.
++            let store = unsafe { &mut *store.as_ptr() };
++            if let Some(gc) = store.gc_store.as_deref_mut()
++                && gc.gc_heap.get().is_shared()
++            {
++                gc.gc_heap.get_mut().drop_shared_chunk();
++            }
++        }
++        log::trace!("shared GC heap now allocates from {next:#x} in {active:#x?}");
++        shared.activate(active, next);
 +        Ok(())
 +    }
 +
@@ -523,13 +778,35 @@ index 03ec06c..be3e04e 100644
          }
 +        // greent patch: other stores' roots point into a shared heap too.
 +        if self.gc_store.as_deref().unwrap().gc_heap.get().is_shared() {
-+            log::trace!("not collecting a shared GC heap");
++            #[cfg(feature = "gc-copying")]
++            return self.collect_shared_gc_heap();
++            #[cfg(not(feature = "gc-copying"))]
 +            return Ok(());
 +        }
  
          if log::log_enabled!(log::Level::Trace) {
              let gc_store = self.gc_store.as_deref().unwrap();
-@@ -1039,6 +1138,10 @@ impl StoreOpaque {
+@@ -895,6 +1117,19 @@ impl StoreOpaque {
+ 
+     fn trace_vmctx_roots(&mut self, gc_roots_list: &mut GcRootsList) {
+         log::trace!("Begin trace GC roots :: vmctx");
++        // greent patch: the mutable globals each thread keeps in its store
++        // context, which no instance's globals point at.
++        for i in 0..self.thread_gc_ref_slots.len() {
++            let slot = self.thread_gc_ref_slots[i];
++            let ctx = NonNull::from(&mut self.vm_store_context);
++            // SAFETY: the slot is one this store reserved for its module.
++            let def = unsafe { vm::VMStoreContext::thread_global_ptr(ctx, slot).as_mut() };
++            // SAFETY: the slot holds a GC reference (`thread_gc_ref_slots`).
++            if let Some(gc_ref) = unsafe { def.as_gc_ref_mut() } {
++                // SAFETY: the store context outlives the collection.
++                unsafe { gc_roots_list.add_vmgcref_root(gc_ref.into(), "Thread global") };
++            }
++        }
+         self.for_each_global(|store, global| global.trace_root(store, gc_roots_list));
+         self.for_each_table(|store, table| table.trace_roots(store, gc_roots_list));
+         log::trace!("End trace GC roots :: vmctx");
+@@ -1039,6 +1274,10 @@ impl StoreOpaque {
              engine.tunables().gc_zeal_alloc_counter,
          );
          *self.vm_store_context.gc_heap.get_mut() = gc_store.vmmemory_definition();
@@ -569,7 +846,7 @@ index 0090e1f..2709eab 100644
  /// Returns whether every byte in `bytes` is [`wasmtime_environ::POISON`].
  #[cfg(any(feature = "gc-drc", feature = "gc-copying"))]
 diff --git a/crates/wasmtime/src/runtime/vm/gc/enabled/copying.rs b/crates/wasmtime/src/runtime/vm/gc/enabled/copying.rs
-index c4b9cea..531ae22 100644
+index c4b9cea..e61d1e9 100644
 --- a/crates/wasmtime/src/runtime/vm/gc/enabled/copying.rs
 +++ b/crates/wasmtime/src/runtime/vm/gc/enabled/copying.rs
 @@ -19,6 +19,7 @@ use crate::runtime::vm::{
@@ -580,18 +857,19 @@ index c4b9cea..531ae22 100644
  use core::{
      alloc::Layout, any::Any, mem, num::NonZeroU32, ptr::NonNull, sync::atomic::AtomicUsize,
  };
-@@ -286,6 +287,10 @@ struct CopyingHeap {
+@@ -286,6 +287,11 @@ struct CopyingHeap {
  
      /// Like `active_extern_ref_set_head` but for the idle semi-space.
      idle_extern_ref_set_head: Option<VMExternRef>,
 +
 +    /// greent patch: the heap this one shares with other stores. Its "active
-+    /// space" is then the chunk it bump-allocates in, and it never collects.
++    /// space" is then the chunk it bump-allocates in; it collects only the
++    /// whole shared heap (`begin_shared_collection`).
 +    shared: Option<Arc<super::SharedGcHeapInner>>,
  }
  
  impl CopyingHeap {
-@@ -303,9 +308,22 @@ impl CopyingHeap {
+@@ -303,9 +309,22 @@ impl CopyingHeap {
              worklist_ptr: 0,
              active_extern_ref_set_head: None,
              idle_extern_ref_set_head: None,
@@ -614,7 +892,7 @@ index c4b9cea..531ae22 100644
      fn bump_ptr(&self) -> u32 {
          self.vmctx_data.bump_ptr()
      }
-@@ -680,6 +698,23 @@ unsafe impl GcHeap for CopyingHeap {
+@@ -680,6 +699,52 @@ unsafe impl GcHeap for CopyingHeap {
          self.memory.is_some()
      }
  
@@ -635,10 +913,39 @@ index c4b9cea..531ae22 100644
 +        self.shared.is_some()
 +    }
 +
++    fn shared_heap(&self) -> Option<&Arc<super::SharedGcHeapInner>> {
++        self.shared.as_ref()
++    }
++
++    fn begin_shared_collection(&mut self, from: core::ops::Range<u32>, to: core::ops::Range<u32>) {
++        debug_assert!(self.shared.is_some());
++        debug_assert!(self.active_extern_ref_set_head.is_none());
++        self.active_space_start = from.start;
++        self.set_active_space_end(from.end);
++        self.set_bump_ptr(from.end);
++        self.idle_space_start = to.start;
++        self.idle_space_end = to.end;
++    }
++
++    fn end_shared_collection(&mut self) -> (core::ops::Range<u32>, u32) {
++        let result = (self.active_space_start..self.active_space_end(), self.bump_ptr());
++        self.drop_shared_chunk();
++        result
++    }
++
++    fn drop_shared_chunk(&mut self) {
++        debug_assert!(self.shared.is_some());
++        self.active_space_start = 0;
++        self.set_active_space_end(0);
++        self.set_bump_ptr(0);
++        self.idle_space_start = 0;
++        self.idle_space_end = 0;
++    }
++
      fn attach(&mut self, memory: crate::vm::Memory) {
          assert!(!self.is_attached());
          assert!(!memory.is_shared_memory());
-@@ -710,7 +745,9 @@ unsafe impl GcHeap for CopyingHeap {
+@@ -710,7 +775,9 @@ unsafe impl GcHeap for CopyingHeap {
              active_extern_ref_set_head,
              idle_extern_ref_set_head,
              trace_infos,
@@ -648,7 +955,19 @@ index c4b9cea..531ae22 100644
  
          *no_gc_count = 0;
          *vmmemory = None;
-@@ -846,7 +883,11 @@ unsafe impl GcHeap for CopyingHeap {
+@@ -768,6 +835,11 @@ unsafe impl GcHeap for CopyingHeap {
+         &mut self,
+         host_data: ExternRefHostDataId,
+     ) -> Result<Result<VMExternRef, u64>> {
++        // greent patch: the host data table is the store's own, which a
++        // collection of a shared heap (by another store) cannot sweep.
++        if self.shared.is_some() {
++            bail!("a shared GC heap cannot hold `externref`s the host creates");
++        }
+         let align = usize::try_from(ALIGN).unwrap();
+         let size = core::mem::size_of::<VMCopyingExternRef>();
+         let size = (size + align - 1) & !(align - 1);
+@@ -846,7 +918,11 @@ unsafe impl GcHeap for CopyingHeap {
              .checked_next_multiple_of(ALIGN)
              .ok_or_else(|| crate::Trap::AllocationTooLarge)?;
  
@@ -661,7 +980,7 @@ index c4b9cea..531ae22 100644
              None => {
                  // Multiply by two because we need capacity in both semi-spaces.
                  let bytes_needed = (u64::from(size) + u64::from(ALIGN)).saturating_mul(2);
-@@ -976,6 +1017,9 @@ unsafe impl GcHeap for CopyingHeap {
+@@ -976,6 +1052,9 @@ unsafe impl GcHeap for CopyingHeap {
      }
  
      fn needs_gc_before_next_growth(&self) -> bool {
@@ -671,18 +990,45 @@ index c4b9cea..531ae22 100644
          // We need a GC before growth when the active space is the second half
          // of the GC heap, because we cannot safely extend the active space in
          // that configuration without making it larger than the idle space.
+@@ -1046,6 +1125,11 @@ impl CopyingCollection<'_, '_> {
+                 continue;
+             }
+             let old_index = gc_ref.heap_index()?.get();
++            // greent patch: a shared heap's roots come from several stores,
++            // which may name one slot twice; it is forwarded already.
++            if self.heap.shared.is_some() && self.heap.is_in_active_space(old_index) {
++                continue;
++            }
+             debug_assert!(self.heap.is_in_idle_space(old_index));
+             let new_ref = self.heap.forward(&gc_ref)?;
+             root.set(new_ref);
+@@ -1160,7 +1244,10 @@ impl CopyingCollection<'_, '_> {
+         );
+ 
+         self.sweep_extern_refs()?;
+-        self.heap.resize_semi_spaces();
++        // greent patch: a shared heap's semi-spaces are fixed.
++        if self.heap.shared.is_none() {
++            self.heap.resize_semi_spaces();
++        }
+ 
+         debug_assert_eq!(
+             self.heap.active_space_end() - self.heap.active_space_start,
 diff --git a/crates/wasmtime/src/runtime/vm/gc/enabled/shared_heap.rs b/crates/wasmtime/src/runtime/vm/gc/enabled/shared_heap.rs
 new file mode 100644
-index 0000000..a7b3e4e
+index 0000000..8207f09
 --- /dev/null
 +++ b/crates/wasmtime/src/runtime/vm/gc/enabled/shared_heap.rs
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,177 @@
 +//! greent patch: one copying-collector GC heap shared by several stores, so
 +//! that GC objects can pass between threads (shared-everything-threads).
 +//!
 +//! Each store bump-allocates in a chunk it takes from the shared heap, so
-+//! compiled code allocates as for a heap of its own. The heap never moves
-+//! or grows, and is not collected while shared.
++//! compiled code allocates as for a heap of its own. The heap never moves or
++//! grows. It is split in two semi-spaces; chunks come from the active one.
++//! With a stop-the-world hook (`set_stop_the_world`), a full active space is
++//! collected by copying every store's live objects into the other one while
++//! the embedder keeps every other store's wasm stopped.
 +
 +use crate::prelude::*;
 +use crate::LinearMemory;
@@ -690,6 +1036,7 @@ index 0000000..a7b3e4e
 +use crate::sync::Mutex;
 +use alloc::sync::Arc;
 +use core::ops::Range;
++use core::ptr::NonNull;
 +use core::sync::atomic::{AtomicU64, Ordering};
 +use wasmtime_environ::copying::ALIGN;
 +
@@ -704,8 +1051,16 @@ index 0000000..a7b3e4e
 +pub struct SharedGcHeapInner {
 +    mmap: Mmap<AlignedLength>,
 +    len: u64,
-+    /// The start of the part no store has taken yet.
++    /// The start of the part of the active semi-space no store has taken yet.
 +    next: AtomicU64,
++    /// The end of the active semi-space.
++    end: AtomicU64,
++    /// The stores allocating in this heap, whose roots a collection traces.
++    pub(crate) stores: Mutex<Vec<crate::vm::SendSyncPtr<crate::store::StoreOpaque>>>,
++    /// Runs a collection with every other store's wasm stopped.
++    stop_the_world: Mutex<Option<Arc<StopTheWorld>>>,
++    /// Completed collections.
++    collections: AtomicU64,
 +    /// GC objects hold function references as ids in this table, which every
 +    /// store must resolve the same way.
 +    pub(crate) func_refs: Arc<Mutex<FuncRefTable>>,
@@ -715,11 +1070,17 @@ index 0000000..a7b3e4e
 +    /// Map `size` bytes (rounded up to pages, at most 4 GiB) for the heap.
 +    pub fn new(size: usize) -> Result<Arc<Self>> {
 +        let mmap = Mmap::with_at_least(size)?;
-+        let len = u64::try_from(mmap.len())?.min(MAX_LEN);
++        // Two equal semi-spaces, as the copying collector lays out a heap of
++        // its own (`round_down_heap_capacity`).
++        let len = u64::try_from(mmap.len())?.min(MAX_LEN) & !(2 * u64::from(ALIGN) - 1);
 +        Ok(Arc::new(Self {
 +            mmap,
 +            len,
 +            next: AtomicU64::new(ALIGN.into()),
++            end: AtomicU64::new(len / 2),
++            stores: Default::default(),
++            stop_the_world: Default::default(),
++            collections: AtomicU64::new(0),
 +            func_refs: Default::default(),
 +        }))
 +    }
@@ -735,8 +1096,10 @@ index 0000000..a7b3e4e
 +        debug_assert!(size.is_multiple_of(ALIGN));
 +        let want = u64::from(size.max(CHUNK));
 +        let mut start = self.next.load(Ordering::Relaxed);
++        // Moves only in a collection, while no store allocates.
++        let end_of_space = self.end.load(Ordering::Relaxed);
 +        loop {
-+            let left = self.len.saturating_sub(start);
++            let left = end_of_space.saturating_sub(start);
 +            if left < u64::from(size) {
 +                return None;
 +            }
@@ -753,12 +1116,65 @@ index 0000000..a7b3e4e
 +        }
 +    }
 +
++    /// The two semi-spaces, the active one first.
++    pub(crate) fn spaces(&self) -> (Range<u32>, Range<u32>) {
++        let half = u32::try_from(self.len / 2).unwrap();
++        let lower = 0..half;
++        let upper = half..u32::try_from(self.len).unwrap();
++        if self.end.load(Ordering::Relaxed) == u64::from(half) {
++            (lower, upper)
++        } else {
++            (upper, lower)
++        }
++    }
++
++    /// After a collection: chunks now come from `active`, past what the
++    /// collection copied into it (`next`).
++    pub(crate) fn activate(&self, active: Range<u32>, next: u32) {
++        self.next.store(next.into(), Ordering::Relaxed);
++        self.end.store(active.end.into(), Ordering::Relaxed);
++        self.collections.fetch_add(1, Ordering::Relaxed);
++    }
++
++    /// Completed collections.
++    pub fn collections(&self) -> u64 {
++        self.collections.load(Ordering::Relaxed)
++    }
++
++    /// Set what runs a collection: it must stop every other store's wasm at a
++    /// safepoint, call its argument, and let them go on.
++    pub fn set_stop_the_world(&self, f: Arc<StopTheWorld>) {
++        *self.stop_the_world.lock() = Some(f);
++    }
++
++    pub(crate) fn stop_the_world(&self) -> Option<Arc<StopTheWorld>> {
++        self.stop_the_world.lock().clone()
++    }
++
++    pub(crate) fn register(&self, store: NonNull<crate::store::StoreOpaque>) {
++        self.stores.lock().push(crate::vm::SendSyncPtr::new(store));
++    }
++
++    pub(crate) fn unregister(&self, store: NonNull<crate::store::StoreOpaque>) {
++        let mut stores = self.stores.lock();
++        if let Some(i) = stores.iter().position(|s| s.as_non_null() == store) {
++            stores.swap_remove(i);
++        }
++    }
++
 +    /// The memory a store attaches as its GC heap's storage: the shared bytes,
 +    /// which it cannot grow.
 +    pub fn view(self: &Arc<Self>) -> Box<dyn LinearMemory> {
 +        Box::new(SharedGcHeapView(self.clone()))
 +    }
 +}
++
++/// The embedder's stop-the-world for a shared heap: given a collection, runs it
++/// while no other store attached to the heap runs wasm, then returns. Every
++/// stopped store must be at a safepoint: outside wasm, or in a call out of wasm
++/// (a host function or libcall, including an epoch callback), never stopped by
++/// a signal in a wasm function body, which has no stack map.
++pub type StopTheWorld = dyn Fn(&mut dyn FnMut()) + Send + Sync;
 +
 +struct SharedGcHeapView(Arc<SharedGcHeapInner>);
 +
@@ -832,10 +1248,10 @@ index 7a605b2..2f06cba 100644
              Some(f) => Ok(f),
              None => bail_bug!("bad FuncRefTableId"),
 diff --git a/crates/wasmtime/src/runtime/vm/gc/gc_runtime.rs b/crates/wasmtime/src/runtime/vm/gc/gc_runtime.rs
-index dee7c0c..7ce8f76 100644
+index dee7c0c..3c8d518 100644
 --- a/crates/wasmtime/src/runtime/vm/gc/gc_runtime.rs
 +++ b/crates/wasmtime/src/runtime/vm/gc/gc_runtime.rs
-@@ -110,6 +110,24 @@ pub unsafe trait GcHeap: 'static + Send + Sync {
+@@ -110,6 +110,54 @@ pub unsafe trait GcHeap: 'static + Send + Sync {
      /// any virtual memory mappings.
      fn detach(&mut self) -> crate::vm::Memory;
  
@@ -857,9 +1273,51 @@ index dee7c0c..7ce8f76 100644
 +        false
 +    }
 +
++    /// greent patch: the heap this one shares with other stores.
++    #[cfg(feature = "gc-copying")]
++    fn shared_heap(&self) -> Option<&alloc::sync::Arc<crate::vm::SharedGcHeapInner>> {
++        None
++    }
++
++    /// greent patch: make this shared heap collect the whole semi-space
++    /// `from` into `to`: its `gc` then copies what the roots it is given
++    /// reach, from every store's allocations.
++    #[cfg(feature = "gc-copying")]
++    fn begin_shared_collection(&mut self, from: core::ops::Range<u32>, to: core::ops::Range<u32>) {
++        let _ = (from, to);
++        unreachable!("not a shared heap")
++    }
++
++    /// greent patch: after `begin_shared_collection` and `gc`: the semi-space
++    /// the objects were copied to and where its free part starts. The heap
++    /// then has no chunk.
++    #[cfg(feature = "gc-copying")]
++    fn end_shared_collection(&mut self) -> (core::ops::Range<u32>, u32) {
++        unreachable!("not a shared heap")
++    }
++
++    /// greent patch: drop this shared heap's chunk, which a collection
++    /// emptied; the next allocation takes a new one.
++    #[cfg(feature = "gc-copying")]
++    fn drop_shared_chunk(&mut self) {
++        unreachable!("not a shared heap")
++    }
++
      ////////////////////////////////////////////////////////////////////////////
      // `Any` methods
  
+@@ -669,6 +717,11 @@ impl GcRootsList {
+         self.0.push(RawGcRoot::ValRaw(ptr_to_root))
+     }
+ 
++    /// greent patch: move every root of `other` into this list.
++    pub fn append(&mut self, other: &mut GcRootsList) {
++        self.0.append(&mut other.0);
++    }
++
+     /// Get an iterator over all roots in this list.
+     ///
+     /// # Safety
 diff --git a/crates/wasmtime/src/runtime/vm/instance.rs b/crates/wasmtime/src/runtime/vm/instance.rs
 index 6d64f8d..fef6591 100644
 --- a/crates/wasmtime/src/runtime/vm/instance.rs
@@ -916,6 +1374,40 @@ index d30e39d..6e95b15 100644
      instance.as_u32()
  }
  
+diff --git a/crates/wasmtime/src/runtime/vm/traphandlers.rs b/crates/wasmtime/src/runtime/vm/traphandlers.rs
+index 8b612c7..c1b708a 100644
+--- a/crates/wasmtime/src/runtime/vm/traphandlers.rs
++++ b/crates/wasmtime/src/runtime/vm/traphandlers.rs
+@@ -1421,9 +1421,9 @@ pub(super) unsafe fn record_preemption_trap(pc: usize, fp: usize, reason: Unwind
+ /// thread's current list pointed to by TLS is youngest-to-oldest links, while a
+ /// suspended fiber stores oldest-to-youngest links.
+ pub(crate) mod tls {
+-    #[cfg(all(feature = "component-model-async", feature = "gc"))]
++    #[cfg(all(feature = "async", feature = "gc"))]
+     use crate::module::ModuleRegistry;
+-    #[cfg(all(feature = "component-model-async", feature = "gc"))]
++    #[cfg(all(feature = "async", feature = "gc"))]
+     use crate::store::StoreOpaque;
+ 
+     use super::CallThreadState;
+@@ -1511,7 +1511,7 @@ pub(crate) mod tls {
+     }
+ 
+     pub use raw::initialize as tls_eager_initialize;
+-    #[cfg(all(feature = "component-model-async", feature = "gc"))]
++    #[cfg(all(feature = "async", feature = "gc"))]
+     use wasmtime_unwinder::Unwind;
+ 
+     /// Opaque state used to persist the state of the `CallThreadState`
+@@ -1662,7 +1662,7 @@ pub(crate) mod tls {
+             assert!(!range.contains(&p));
+         }
+ 
+-        #[cfg(all(feature = "component-model-async", feature = "gc"))]
++        #[cfg(feature = "gc")]
+         pub(crate) fn trace_gc_roots(
+             &mut self,
+             modules: &ModuleRegistry,
 diff --git a/crates/wasmtime/src/runtime/vm/vmcontext.rs b/crates/wasmtime/src/runtime/vm/vmcontext.rs
 index 3487fda..47efdc7 100644
 --- a/crates/wasmtime/src/runtime/vm/vmcontext.rs

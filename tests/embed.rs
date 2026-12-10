@@ -327,6 +327,67 @@ fn shared_gc_objects_pass_between_threads() {
 }
 
 #[test]
+fn the_shared_gc_heap_is_collected() {
+    // Four threads allocate far more garbage than half the shared GC heap
+    // (512 MiB) holds, while each keeps a list of 1,000 nodes in a local, a node
+    // in a per-thread global and a node in the shared table; collections must
+    // copy all of those from every thread's store and update them (docs/17,
+    // stage 2b).
+    let wat = module(
+        r#"
+  (type $node (shared (struct (field i32) (field (ref null $node)))))
+  (table $t shared 4 (ref null $node))
+  (global $mine (mut (ref null $node)) (ref.null $node))
+  (func $sum (param $n (ref null $node)) (result i32) (local $sum i32)
+    (block $end
+      (loop $walk
+        (br_if $end (ref.is_null (local.get $n)))
+        (local.set $sum (i32.add (local.get $sum) (struct.get $node 0 (local.get $n))))
+        (local.set $n (struct.get $node 1 (local.get $n)))
+        (br $walk)))
+    (local.get $sum))
+  (func $work (param $k i32) (result i32)
+    (local $head (ref null $node)) (local $i i32)
+    (loop $build
+      (local.set $head (struct.new $node (local.get $k) (local.get $head)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $build (i32.lt_u (local.get $i) (i32.const 1000))))
+    (global.set $mine (struct.new $node (i32.const 7) (ref.null $node)))
+    (table.atomic.set seqcst $t (local.get $k) (struct.new $node (local.get $k) (ref.null $node)))
+    (local.set $i (i32.const 0))
+    (loop $garbage
+      (drop (struct.new $node (local.get $i) (local.get $head)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $garbage (i32.lt_u (local.get $i) (i32.const 20000000))))
+    (i32.add
+      (call $sum (local.get $head))
+      (i32.add
+        (struct.get $node 0 (ref.as_non_null (global.get $mine)))
+        (struct.get $node 0 (ref.as_non_null (table.atomic.get seqcst $t (local.get $k)))))))
+  (global $total (shared mut i32) (i32.const 0))
+  (func (export "wasi_thread_start") (param $tid i32) (param $arg i32)
+    (drop (global.atomic.rmw.add seqcst $total (call $work (local.get $arg))))
+    (call $finished))
+  (func (export "main") (result i32)
+    (drop (call $spawn (i32.const 1)))
+    (drop (call $spawn (i32.const 2)))
+    (drop (call $spawn (i32.const 3)))
+    (drop (global.atomic.rmw.add seqcst $total (call $work (i32.const 0))))
+    (call $wait_count (i32.const 3))
+    (global.atomic.get seqcst $total))
+"#,
+    );
+    for workers in [1, 4] {
+        let program = Program::new(&options(workers), wat.as_bytes()).unwrap();
+        let (test, _log) = Test::new(OnTrap::Exit);
+        let out = run(&program, test, Thread::main(), WasiCtxBuilder::new(), "main", &[]).unwrap();
+        assert!(matches!(out.end, End::Returned), "{:?}", out.end);
+        // Thread k: a list of 1,000 k's, 7 and k.
+        assert_eq!(out.results[0].unwrap_i32(), (0..4).map(|k| 1000 * k + 7 + k).sum::<i32>());
+    }
+}
+
+#[test]
 fn exceptions_with_shared_state_share_the_instance() {
     // A module with exception tags used to get an instance per thread, which a
     // shared global rules out; with one GC heap for the run it shares the
