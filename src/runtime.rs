@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use wasmtime::{
     AsContextMut, Caller, Engine, ExternType, InstancePre, Linker, Module, SharedMemory, Store, StoreLimits, StoreLimitsBuilder,
-    UpdateDeadline, Val,
+    CallHook, UpdateDeadline, Val,
 };
 
 use greent_wasi::{BoxFuture, GuestMemory, WasiCtx, WasiCtxBuilder, WasiView};
@@ -89,6 +89,10 @@ pub struct Tuning {
     /// no limit); past it `thread-spawn` fails. Each parked one costs about
     /// 18 KiB of host memory, which `max_memory_size` does not count.
     pub max_threads: usize,
+    /// Collect the run's shared GC heap (docs/17, stage 2b) by stopping every
+    /// thread at an epoch check. Set by `Program`: compiled code must have
+    /// epoch checks (no async preemption) and stack maps (no LLVM).
+    pub collect_shared_gc_heap: bool,
 }
 
 /// Where `GREENT_FIXED_MEMORY` places the guest memory: 32 TiB, inside the
@@ -96,8 +100,9 @@ pub struct Tuning {
 /// other mappings. `movz x, #0x2000, lsl #32` builds it in one instruction.
 pub const FIXED_MEMORY_BASE: usize = 0x2000_0000_0000;
 
-/// The address space of a run's shared GC heap: untouched pages cost nothing,
-/// and it is not collected yet, so allocation fails past it.
+/// The address space of a run's shared GC heap: untouched pages cost nothing.
+/// Each half is a semi-space; without collection, allocation fails past the
+/// first.
 const SHARED_GC_HEAP_SIZE: usize = 1 << 30;
 
 /// Upper bound on idle instances kept for reuse (each holds a fiber stack).
@@ -466,6 +471,8 @@ pub struct Shared {
     /// that GC objects (exceptions, shared structs and arrays) are the same
     /// for every thread (docs/17).
     gc_heap: Option<wasmtime::SharedGcHeap>,
+    /// With a collected `gc_heap`: which stores run wasm, for stopping them.
+    gc_gate: Option<GcGate>,
     next_tid: Padded<AtomicI32>,
     /// First reason wins; any thread trapping or calling proc_exit ends the run.
     ending: OnceLock<Ending>,
@@ -528,6 +535,8 @@ pub struct Host {
     seen_wake: u64,
     /// Applied when `Shared::max_memory_size` is set.
     limits: StoreLimits,
+    /// Counted in `Shared::gc_gate` as running wasm.
+    in_wasm: bool,
 }
 
 impl Host {
@@ -857,6 +866,76 @@ impl Shared {
     }
 }
 
+/// docs/17, stage 2b: lets one store collect the run's shared GC heap while
+/// every other store is outside wasm or stopped in a call out of it (a host
+/// call, an epoch yield, a waitqueue wait), where its frames have stack maps.
+#[derive(Default)]
+struct GcGate {
+    /// Stores running wasm, libcalls included.
+    in_wasm: AtomicUsize,
+    /// A collection is waiting for the other stores to stop, or running.
+    pending: AtomicBool,
+    lock: Mutex<()>,
+    changed: std::sync::Condvar,
+}
+
+impl GcGate {
+    /// The store goes into wasm, after any collection.
+    fn enter(&self) {
+        loop {
+            self.in_wasm.fetch_add(1, Ordering::SeqCst);
+            if !self.pending.load(Ordering::SeqCst) {
+                return;
+            }
+            self.leave();
+            self.wait_for_collection();
+        }
+    }
+
+    /// The store stops running wasm (until `enter`).
+    fn leave(&self) {
+        if self.in_wasm.fetch_sub(1, Ordering::SeqCst) == 1 && self.pending.load(Ordering::SeqCst) {
+            let _held = self.lock.lock().unwrap();
+            self.changed.notify_all();
+        }
+    }
+
+    fn wait_for_collection(&self) {
+        let mut held = self.lock.lock().unwrap();
+        while self.pending.load(Ordering::SeqCst) {
+            held = self.changed.wait(held).unwrap();
+        }
+    }
+
+    /// From an allocation that found the heap full: run `collect` once every
+    /// other store has stopped. If another store is collecting, wait for it
+    /// instead; the allocation is retried either way. The allocating store
+    /// has left the gate: Wasmtime runs the allocation's libcall as a host
+    /// call (`CallHook::CallingHost`) in an async store.
+    fn stop_the_world(&self, engine: &wasmtime::Engine, collect: &mut dyn FnMut()) {
+        if self.pending.swap(true, Ordering::SeqCst) {
+            self.wait_for_collection();
+            return;
+        }
+        {
+            let mut held = self.lock.lock().unwrap();
+            while self.in_wasm.load(Ordering::SeqCst) != 0 {
+                // Each store checks the epoch against its own deadline, which
+                // a yield may have just moved one tick on.
+                engine.increment_epoch();
+                held = self.changed.wait_timeout(held, GC_STOP_POLL).unwrap().0;
+            }
+        }
+        collect();
+        let _held = self.lock.lock().unwrap();
+        self.pending.store(false, Ordering::SeqCst);
+        self.changed.notify_all();
+    }
+}
+
+/// How often a collection that waits for the stores to stop moves the epoch on.
+const GC_STOP_POLL: Duration = Duration::from_micros(100);
+
 /// Waits on waiter queues (shared-everything-threads) as futures on the run's
 /// own parker, so a waiting green thread frees its worker and `stop` wakes it.
 struct RunWaitqueues(&'static Shared);
@@ -871,9 +950,17 @@ impl wasmtime::WaitqueueParker for RunWaitqueues {
         let shared = self.0;
         Box::pin(async move {
             let waiter = WaiterHandle::new();
+            let gate = shared.gc_gate.as_ref();
             // Under the shard lock, which `stop` takes after setting the flag.
-            let check = move || !shared.stopped.load(Ordering::Relaxed) && still_expected();
+            // Called once; past it, the wait no longer reads the guest's data
+            // and is a safepoint for a collection.
+            let check = move || {
+                let r = !shared.stopped.load(Ordering::Relaxed) && still_expected();
+                gate.inspect(|g| g.leave());
+                r
+            };
             let r = shared.waitqueues.wait(waiter.get(), key, check, timeout).await;
+            gate.inspect(|g| g.enter());
             if shared.stopped.load(Ordering::Relaxed) {
                 return Err(stopped_error());
             }
@@ -897,7 +984,17 @@ fn new_store(shared: &'static Shared, tid: i32, thread: Option<ThreadState>, rol
         Some(bytes) => StoreLimitsBuilder::new().memory_size(bytes).build(),
         None => StoreLimits::default(),
     };
-    let host = Host { shared, local: LocalStats::default(), waiter: WaiterHandle::new(), tid, thread, role, seen_wake, limits };
+    let host = Host {
+        shared,
+        local: LocalStats::default(),
+        waiter: WaiterHandle::new(),
+        tid,
+        thread,
+        role,
+        seen_wake,
+        limits,
+        in_wasm: false,
+    };
     let mut store = Store::new(&shared.engine, host);
     if let Some(heap) = &shared.gc_heap {
         // A new store has no GC heap, and the heap is of this engine.
@@ -908,6 +1005,19 @@ fn new_store(shared: &'static Shared, tid: i32, thread: Option<ThreadState>, rol
         // The memory is shared: each store sees its whole size.
         store.limiter(|host| &mut host.limits);
     }
+    if shared.gc_gate.is_some() {
+        // Host calls are where a collection may find this store stopped.
+        store.call_hook(|mut s, hook| {
+            let host = s.data_mut();
+            let gate = host.shared.gc_gate.as_ref().expect("set with the hook");
+            let in_wasm = matches!(hook, CallHook::CallingWasm | CallHook::ReturningFromHost);
+            if in_wasm != host.in_wasm {
+                host.in_wasm = in_wasm;
+                if in_wasm { gate.enter() } else { gate.leave() }
+            }
+            Ok(())
+        });
+    }
     store.set_epoch_deadline(1);
     store.epoch_deadline_callback(|mut s| {
         let host = s.data_mut();
@@ -916,6 +1026,18 @@ fn new_store(shared: &'static Shared, tid: i32, thread: Option<ThreadState>, rol
             return Err(stopped_error());
         }
         host.local.preemptions += 1;
+        // Epoch callbacks also come in host calls, which have left the gate.
+        if let Some(gate) = host.shared.gc_gate.as_ref().filter(|_| host.in_wasm) {
+            // A yield at an epoch check is a safepoint for a collection.
+            return Ok(UpdateDeadline::YieldCustom(
+                1,
+                Box::pin(async move {
+                    gate.leave();
+                    yield_global().await;
+                    gate.enter();
+                }),
+            ));
+        }
         Ok(UpdateDeadline::YieldCustom(1, Box::pin(yield_global())))
     });
     store
@@ -1549,6 +1671,7 @@ fn launch(
         parker: Parker::new(tuning.parker_shards),
         waitqueues: Parker::new(tuning.parker_shards),
         waitqueue_parker: OnceLock::new(),
+        gc_gate: gc_heap.as_ref().filter(|_| tuning.collect_shared_gc_heap).map(|_| GcGate::default()),
         gc_heap,
         next_tid: Padded(AtomicI32::new(1)),
         ending: OnceLock::new(),
@@ -1577,6 +1700,11 @@ fn launch(
         stats: Stats::default(),
     }));
 
+    if let (Some(heap), Some(gate)) = (&shared.gc_heap, &shared.gc_gate) {
+        heap.set_stop_the_world(Arc::new(move |collect: &mut dyn FnMut()| {
+            gate.stop_the_world(&shared.engine, collect);
+        }));
+    }
     let (main_tx, main_rx) = match &shared.hooks {
         Some(_) => {
             let (tx, rx) = tokio::sync::oneshot::channel();
