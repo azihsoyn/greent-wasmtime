@@ -1,6 +1,6 @@
-;; A module with a mutable reference global runs its threads, each on an
+;; A module with a mutable funcref global runs its threads, each on an
 ;; instance of its own: a shared instance starts a spawned thread's globals
-;; from constant numbers, and has none for a reference. Each of THREADS
+;; from constants, and a function reference points into an instance. Each of THREADS
 ;; threads checks that $r starts null, then sets it. Any leftover value
 ;; traps (nonzero exit).
 ;; Layout: [0] finished-thread counter.
