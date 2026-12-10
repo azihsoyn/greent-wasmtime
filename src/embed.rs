@@ -286,6 +286,7 @@ fn engine(options: &Options, tuning: &mut Tuning, target: Option<&str>) -> wasmt
         .shared_memory(true)
         .wasm_shared_everything_threads(true)
         .wasm_exceptions(true)
+        .collector(wasmtime::Collector::Copying)
         .epoch_interruption(options.epoch);
     // Each thread's store of a module with exception tags gets a GC heap at
     // instantiation. Wasmtime's default reserves 4 GiB of address space for it,
@@ -468,9 +469,10 @@ impl Program {
         // A shared instance resets a reused thread's state (`reset_shared_module`);
         // an instance per thread cannot, so it is reused only when nothing carries over.
         let reuse_needs_reset = !rewritten.reusable_instances;
-        // An exception object lives in a store's GC heap, and a shared instance
-        // runs every thread against the main store's.
-        if tuning.shared_instance && rewritten.uses_exceptions {
+        // An exception object lives in a store's GC heap. With a shared
+        // instance, every store of a run then shares one GC heap, which is not
+        // collected yet (docs/17); only a module with shared state needs that.
+        if tuning.shared_instance && rewritten.uses_exceptions && !rewritten.defines_shared_state {
             tuning.shared_instance = false;
         }
         // A memory the module defines is each instance's own (wasi-threads);

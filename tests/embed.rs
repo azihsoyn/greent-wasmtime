@@ -279,6 +279,97 @@ fn waitqueue_waits_end_when_the_run_ends() {
     }
 }
 
+#[test]
+fn shared_gc_objects_pass_between_threads() {
+    // Each spawned thread builds a linked list of shared structs, more than one
+    // allocation chunk of the shared GC heap, and publishes its head in a shared
+    // table; main walks every list (docs/17, stage 2).
+    let wat = module(
+        r#"
+  (type $node (shared (struct (field i32) (field (ref null $node)))))
+  (table $t shared 4 (ref null $node))
+  (func (export "wasi_thread_start") (param $tid i32) (param $arg i32)
+    (local $head (ref null $node)) (local $i i32)
+    (loop $l
+      (local.set $head (struct.new $node (local.get $arg) (local.get $head)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $l (i32.lt_u (local.get $i) (i32.const 10000))))
+    (table.atomic.set seqcst $t (local.get $arg) (local.get $head))
+    (call $finished))
+  (func (export "main") (result i32)
+    (local $i i32) (local $n (ref null $node)) (local $sum i32)
+    (drop (call $spawn (i32.const 0)))
+    (drop (call $spawn (i32.const 1)))
+    (drop (call $spawn (i32.const 2)))
+    (drop (call $spawn (i32.const 3)))
+    (call $wait_count (i32.const 4))
+    (loop $tables
+      (local.set $n (table.atomic.get seqcst $t (local.get $i)))
+      (block $end
+        (loop $walk
+          (br_if $end (ref.is_null (local.get $n)))
+          (local.set $sum (i32.add (local.get $sum) (i32.add (struct.get $node 0 (local.get $n)) (i32.const 1))))
+          (local.set $n (struct.get $node 1 (local.get $n)))
+          (br $walk)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $tables (i32.lt_u (local.get $i) (i32.const 4))))
+    (local.get $sum))
+"#,
+    );
+    for workers in [1, 4] {
+        let program = Program::new(&options(workers), wat.as_bytes()).unwrap();
+        let (test, _log) = Test::new(OnTrap::Exit);
+        let out = run(&program, test, Thread::main(), WasiCtxBuilder::new(), "main", &[]).unwrap();
+        assert!(matches!(out.end, End::Returned), "{:?}", out.end);
+        // Thread k's 10,000 nodes each add k + 1.
+        assert_eq!(out.results[0].unwrap_i32(), 10_000 * (1 + 2 + 3 + 4));
+    }
+}
+
+#[test]
+fn exceptions_with_shared_state_share_the_instance() {
+    // A module with exception tags used to get an instance per thread, which a
+    // shared global rules out; with one GC heap for the run it shares the
+    // instance. Each thread throws and catches 1,000 times and adds what it
+    // caught to the shared global.
+    let wat = module(
+        r#"
+  (tag $e (param i32))
+  (global $total (shared mut i32) (i32.const 0))
+  (func $throw_odd (param i32) (result i32)
+    (if (i32.and (local.get 0) (i32.const 1)) (then (throw $e (local.get 0))))
+    (i32.const 0))
+  (func $count (local $i i32) (local $sum i32)
+    (loop $l
+      (block $caught (result i32)
+        (try_table (catch $e $caught) (drop (call $throw_odd (local.get $i))))
+        (i32.const 0))
+      (local.set $sum (i32.add (local.get $sum)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $l (i32.lt_u (local.get $i) (i32.const 1000))))
+    (drop (global.atomic.rmw.add seqcst $total (local.get $sum))))
+  (func (export "wasi_thread_start") (param $tid i32) (param $arg i32)
+    (call $count)
+    (call $finished))
+  (func (export "main") (result i32)
+    (drop (call $spawn (i32.const 0)))
+    (drop (call $spawn (i32.const 0)))
+    (drop (call $spawn (i32.const 0)))
+    (call $count)
+    (call $wait_count (i32.const 3))
+    (global.atomic.get seqcst $total))
+"#,
+    );
+    for workers in [1, 4] {
+        let program = Program::new(&options(workers), wat.as_bytes()).unwrap();
+        let (test, _log) = Test::new(OnTrap::Exit);
+        let out = run(&program, test, Thread::main(), WasiCtxBuilder::new(), "main", &[]).unwrap();
+        assert!(matches!(out.end, End::Returned), "{:?}", out.end);
+        // The odd numbers below 1,000 sum to 250,000, on each of four threads.
+        assert_eq!(out.results[0].unwrap_i32(), 4 * 250_000);
+    }
+}
+
 /// Arg 1: the thread traps on `unreachable` instead of finishing.
 const TRAPPING: &str = r#"
   (func (export "wasi_thread_start") (param $tid i32) (param $arg i32)
@@ -1009,11 +1100,12 @@ fn a_shared_global_needs_the_shared_instance() {
     let wat = module(
         r#"
   (global $count (shared mut i32) (i32.const 0))
-  (tag $e)
   (func (export "wasi_thread_start") (param $tid i32) (param $arg i32))
   (func (export "main"))
 "#,
     );
-    let err = Program::new(&options(1), wat.as_bytes()).err().expect("an instance per thread");
+    let mut options = options(1);
+    options.tuning.shared_instance = false;
+    let err = Program::new(&options, wat.as_bytes()).err().expect("an instance per thread");
     assert!(format!("{err:#}").contains("shared globals or tables"), "{err:#}");
 }

@@ -42,8 +42,10 @@ wasmtime = { path = "vendor/wasmtime-src/crates/wasmtime", default-features = fa
     "std",
     "threads",
     # Wasm exceptions keep their objects in the GC heap (Ayu fails tasks with them).
+    # The copying collector: bump allocation without barriers, and the only one
+    # a GC heap shared between threads works with (docs/17).
     "gc",
-    "gc-drc",
+    "gc-copying",
     "backtrace",
     "addr2line",
     "demangle",

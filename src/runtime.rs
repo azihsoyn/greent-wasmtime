@@ -96,6 +96,10 @@ pub struct Tuning {
 /// other mappings. `movz x, #0x2000, lsl #32` builds it in one instruction.
 pub const FIXED_MEMORY_BASE: usize = 0x2000_0000_0000;
 
+/// The address space of a run's shared GC heap: untouched pages cost nothing,
+/// and it is not collected yet, so allocation fails past it.
+const SHARED_GC_HEAP_SIZE: usize = 1 << 30;
+
 /// Upper bound on idle instances kept for reuse (each holds a fiber stack).
 const MAX_IDLE_INSTANCES: usize = 16 * 1024;
 
@@ -458,6 +462,10 @@ pub struct Shared {
     waitqueues: Parker,
     /// Handed to every store of the run; made on the first store.
     waitqueue_parker: OnceLock<Arc<RunWaitqueues>>,
+    /// With a shared instance, the GC heap every store of the run uses, so
+    /// that GC objects (exceptions, shared structs and arrays) are the same
+    /// for every thread (docs/17).
+    gc_heap: Option<wasmtime::SharedGcHeap>,
     next_tid: Padded<AtomicI32>,
     /// First reason wins; any thread trapping or calling proc_exit ends the run.
     ending: OnceLock<Ending>,
@@ -891,6 +899,10 @@ fn new_store(shared: &'static Shared, tid: i32, thread: Option<ThreadState>, rol
     };
     let host = Host { shared, local: LocalStats::default(), waiter: WaiterHandle::new(), tid, thread, role, seen_wake, limits };
     let mut store = Store::new(&shared.engine, host);
+    if let Some(heap) = &shared.gc_heap {
+        // A new store has no GC heap, and the heap is of this engine.
+        store.set_shared_gc_heap(heap).unwrap();
+    }
     store.set_waitqueue_parker(shared.waitqueue_parker.get_or_init(|| Arc::new(RunWaitqueues(shared))).clone());
     if shared.max_memory_size.is_some() {
         // The memory is shared: each store sees its whole size.
@@ -1526,6 +1538,9 @@ fn launch(
         None => (None, None, None, false, Duration::ZERO),
     };
     let parallelism = i32::try_from(backend.workers()).unwrap_or(i32::MAX);
+    let gc_heap = (tuning.shared_instance && module.needs_gc_heap())
+        .then(|| wasmtime::SharedGcHeap::new(&engine, SHARED_GC_HEAP_SIZE))
+        .transpose()?;
     let shared: &'static Shared = Box::leak(Box::new(Shared {
         engine: engine.clone(),
         memory: guest_memory.clone(),
@@ -1534,6 +1549,7 @@ fn launch(
         parker: Parker::new(tuning.parker_shards),
         waitqueues: Parker::new(tuning.parker_shards),
         waitqueue_parker: OnceLock::new(),
+        gc_heap,
         next_tid: Padded(AtomicI32::new(1)),
         ending: OnceLock::new(),
         exit_notify: Notify::new(),
@@ -1610,6 +1626,9 @@ fn launch(
                         let func = start.to_raw(&mut store);
                         let main = Arc::downgrade(&main_store);
                         let _ = main_shared.shared_start.set(SharedStart { func, template, main });
+                    }
+                    Err(why) if instance.module(&store).has_shared_state() => {
+                        return Err(why.context("the module's shared globals and tables need one instance for every thread"));
                     }
                     Err(why) => eprintln!("greent: not sharing the instance between threads: {why}"),
                 }

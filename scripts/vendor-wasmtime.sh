@@ -135,4 +135,9 @@ apply . wasmtime-shared-everything-threads.patch
 # thread_local globals.
 apply wasm-tools wasm-tools-shared-everything-threads.patch
 apply . wasmtime-shared-everything-threads-2.patch
+# A GC heap shared by stores (docs/17 stage 2a): SharedGcHeap and
+# Store::set_shared_gc_heap for the copying collector, the allocator state in
+# VMStoreContext, machine atomics on references without barriers, and exception
+# tags on an instance shared by stores.
+apply . wasmtime-shared-gc-heap.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
