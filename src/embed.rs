@@ -94,6 +94,9 @@ impl Default for Tuning {
             release_guest_stacks: true,
             shared_instance: SHARED_INSTANCE_SUPPORTED,
             fixed_memory_base: 0,
+            // No limit, as Wasmtime: programs that spawn a burst of a
+            // million threads before they run are fine, and those cost little.
+            max_threads: 0,
         }
     }
 }
@@ -162,6 +165,7 @@ impl Options {
             release_guest_stacks: env_flag("GREENT_GUEST_STACK_RELEASE", d.tuning.release_guest_stacks)?,
             shared_instance: env_flag("GREENT_SHARED_INSTANCE", d.tuning.shared_instance)?,
             fixed_memory_base: 0,
+            max_threads: env_flag("GREENT_MAX_THREADS", d.tuning.max_threads)?,
         };
         let executor = match std::env::var("GREENT_EXECUTOR").as_deref() {
             Err(_) | Ok("mn") => ExecutorKind::Mn,
