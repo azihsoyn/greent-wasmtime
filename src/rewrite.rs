@@ -447,6 +447,10 @@ pub struct Rewritten {
     /// Whether the rewritten module still defines a memory (multi-memory):
     /// each thread's instance has its own, so instances are not shared.
     pub defines_memories: bool,
+    /// Whether the module defines a `shared` global or table
+    /// (shared-everything-threads, docs/17): one value for every thread, so
+    /// only a shared instance runs it.
+    pub defines_shared_state: bool,
 }
 
 /// Rewrites the module (see the module docs).
@@ -469,6 +473,7 @@ pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<Rewritten> {
     let mut first_defined_global = None;
     let mut named_stack_pointer = None;
     let mut uses_exceptions = false;
+    let mut defines_shared_state = false;
     // Each tag's function type, in index order (imported tags first).
     let mut tag_types: Vec<u32> = Vec::new();
     let mut thrown_tags = std::collections::BTreeSet::new();
@@ -528,9 +533,16 @@ pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<Rewritten> {
                     if i == 0 {
                         first_defined_global = Some(ty);
                     }
-                    if ty.mutable {
+                    // A shared global is not per-thread state.
+                    if ty.mutable && !ty.shared {
                         mutable_globals.push(imported_globals + i as u32);
                     }
+                    defines_shared_state |= ty.shared;
+                }
+            }
+            Payload::TableSection(r) => {
+                for t in r {
+                    defines_shared_state |= t?.ty.shared;
                 }
             }
             Payload::CustomSection(c) => {
@@ -631,5 +643,5 @@ pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<Rewritten> {
     // A reused instance would keep what the last thread wrote to its memories.
     let reusable_instances = !writes_tables && resets_all && !defines_memories;
     let reset_globals = reset_globals.iter().map(|g| format!("{RESET_GLOBAL_PREFIX}{g}")).collect();
-    Ok(Rewritten { wasm: module.finish(), replaced, reusable_instances, reset_globals, uses_exceptions, defines_memories })
+    Ok(Rewritten { wasm: module.finish(), replaced, reusable_instances, reset_globals, uses_exceptions, defines_memories, defines_shared_state })
 }

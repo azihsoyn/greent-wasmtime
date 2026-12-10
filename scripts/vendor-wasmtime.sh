@@ -101,4 +101,8 @@ apply . wasmtime-wasi-http-spawn.patch
 # memory.grow on a shared memory asks the growing store's limiter first, as
 # for a memory the store owns: greent shares every memory.
 apply . wasmtime-shared-memory-limits.patch
+# shared-everything-threads (docs/17): Config::wasm_shared_everything_threads
+# again, shared types, globals and tables, the global, table, struct and array
+# atomics, `pause` and `ref.i31_shared` in Cranelift, and the proposal's tests.
+apply . wasmtime-shared-everything-threads.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
