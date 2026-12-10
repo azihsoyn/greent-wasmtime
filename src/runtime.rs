@@ -335,21 +335,45 @@ pub struct Trapped<'a> {
 pub struct InstanceGlobals<'a> {
     store: &'a mut Store<Host>,
     instance: wasmtime::Instance,
+    exports: &'a ExportedGlobals,
 }
 
 impl InstanceGlobals<'_> {
+    fn global(&mut self, name: &str) -> Option<wasmtime::Global> {
+        let export = self.exports.find(name)?;
+        self.instance.get_module_export(&mut *self.store, export)?.into_global()
+    }
+
     pub fn get(&mut self, name: &str) -> Option<Val> {
-        let global = self.instance.get_global(&mut *self.store, name)?;
+        let global = self.global(name)?;
         Some(global.get(&mut *self.store))
     }
 
     /// Fails if there is no such mutable exported global, or `value` has another type.
     pub fn set(&mut self, name: &str, value: Val) -> wasmtime::Result<()> {
-        let global = self
-            .instance
-            .get_global(&mut *self.store, name)
-            .ok_or_else(|| wasmtime::format_err!("the module exports no global `{name}`"))?;
+        let global = self.global(name).ok_or_else(|| wasmtime::format_err!("the module exports no global `{name}`"))?;
         global.set(&mut *self.store, value)
+    }
+}
+
+/// The module's exported globals, sorted by name: `InstanceGlobals` runs on
+/// every spawn, and a name lookup in the instance hashes the name each time.
+struct ExportedGlobals(Box<[(Box<str>, wasmtime::ModuleExport)]>);
+
+impl ExportedGlobals {
+    fn new(module: &Module) -> Self {
+        let mut globals: Vec<(Box<str>, wasmtime::ModuleExport)> = module
+            .exports()
+            .filter(|e| matches!(e.ty(), ExternType::Global(_)))
+            .filter_map(|e| Some((Box::from(e.name()), module.get_export_index(e.name())?)))
+            .collect();
+        globals.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        Self(globals.into())
+    }
+
+    fn find(&self, name: &str) -> Option<&wasmtime::ModuleExport> {
+        let i = self.0.binary_search_by(|(n, _)| (**n).cmp(name)).ok()?;
+        Some(&self.0[i].1)
     }
 }
 
@@ -359,7 +383,7 @@ fn instantiated_in_store(shared: &Shared, store: &mut Store<Host>, instance: was
     let Some(hooks) = &shared.hooks else { return Ok(()) };
     let mut state = store.data_mut().thread.take();
     let r = match state.as_deref_mut() {
-        Some(t) => hooks.instantiated(t, &mut InstanceGlobals { store: &mut *store, instance }),
+        Some(t) => hooks.instantiated(t, &mut InstanceGlobals { store: &mut *store, instance, exports: &shared.exported_globals }),
         None => Ok(()),
     };
     store.data_mut().thread = state;
@@ -421,6 +445,7 @@ pub struct Shared {
     stop_notify: Notify,
     /// The embedder's hooks; `None` for the CLI.
     hooks: Option<Arc<dyn ThreadHooks>>,
+    exported_globals: ExportedGlobals,
     /// Compiled code has no epoch checks (docs/10): a stopped thread running
     /// wasm traps only at a preemption, which `stop` keeps sending.
     async_preemption: bool,
@@ -868,7 +893,8 @@ fn spawn_thread(caller: &mut Caller<'_, Host>, start_arg: i32) -> wasmtime::Resu
             },
         };
         if let (Some(hooks), Some(instance), Some(t)) = (&shared.hooks, thread.instance, state.as_deref_mut())
-            && let Err(e) = hooks.instantiated(t, &mut InstanceGlobals { store: &mut thread.store, instance })
+            && let Err(e) =
+                hooks.instantiated(t, &mut InstanceGlobals { store: &mut thread.store, instance, exports: &shared.exported_globals })
         {
             shared.spawned_failed(e, state.as_deref_mut(), start_arg, Vec::new());
             return shared.thread_ended(state);
@@ -1434,6 +1460,7 @@ fn launch(
         wake_gen: AtomicU64::new(0),
         stop_notify: Notify::new(),
         hooks,
+        exported_globals: ExportedGlobals::new(&module),
         async_preemption,
         tick,
         max_memory_size,
