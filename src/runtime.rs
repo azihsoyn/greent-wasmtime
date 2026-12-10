@@ -168,7 +168,8 @@ struct SharedStart {
     /// keep tables per thread.
     template: wasmtime::ThreadTemplate,
     /// Only weak: `Shared` lives until the process exits. Every spawn comes
-    /// from a running thread, which keeps the main store alive.
+    /// from a running thread, which keeps the main store alive; `spawn_thread`
+    /// takes a strong one for the new thread then.
     main: std::sync::Weak<MainStore>,
 }
 
@@ -883,12 +884,19 @@ fn spawn_thread(caller: &mut Caller<'_, Host>, start_arg: i32) -> wasmtime::Resu
         }
     }
     shared.stats.threads_spawned.fetch_add(1, Ordering::Relaxed);
+    // Taken now, while this (spawning) thread keeps the main store alive: the
+    // new thread may start only after every other thread, `main` included,
+    // has finished, and then the main store would be gone.
+    let reused = if shared.tuning.reuse_instances { shared.idle_instances.pop() } else { None };
+    let main = match (&reused, shared.shared_start.get()) {
+        (None, Some(start)) => start.main.upgrade(),
+        _ => None,
+    };
     shared.backend.spawn(async move {
         let mut state = state;
         if shared.stopped.load(Ordering::Relaxed) {
             return shared.thread_ended(state);
         }
-        let reused = if shared.tuning.reuse_instances { shared.idle_instances.pop() } else { None };
         let mut thread = match reused {
             Some(mut t) => {
                 // A shared instance's per-thread state starts over; a reused
@@ -901,7 +909,7 @@ fn spawn_thread(caller: &mut Caller<'_, Host>, start_arg: i32) -> wasmtime::Resu
             }
             // Boxed: the instantiation future is large, and inline it would stay in
             // every parked thread's task for the thread's whole life.
-            None => match Box::pin(new_thread_instance(shared)).await {
+            None => match Box::pin(new_thread_instance(shared, main)).await {
                 Ok(t) => t,
                 Err(e) => {
                     shared.spawned_failed(e, state.as_deref_mut(), start_arg, Vec::new());
@@ -1028,11 +1036,12 @@ fn reset_thread_state(shared: &'static Shared, thread: &mut ThreadInstance) -> w
     Ok(())
 }
 
-async fn new_thread_instance(shared: &'static Shared) -> wasmtime::Result<ThreadInstance> {
+/// `main`: with a shared instance, the main store, taken when the thread was spawned.
+async fn new_thread_instance(shared: &'static Shared, main: Option<Arc<MainStore>>) -> wasmtime::Result<ThreadInstance> {
     let mut store = new_store(shared, 0, None, Role::Spawned);
     let pre = shared.pre.get().expect("InstancePre is set before any guest runs");
     if let Some(start) = shared.shared_start.get() {
-        let main = start.main.upgrade().ok_or_else(|| wasmtime::Error::msg("the main store is gone"))?;
+        let main = main.ok_or_else(|| wasmtime::Error::msg("the main store is gone"))?;
         let module = pre.module();
         store.adopt_shared_module(module, Some(&start.template))?;
         // SAFETY: the funcref is the main instance's, whose store `main`
