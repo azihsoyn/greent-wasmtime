@@ -10,6 +10,8 @@ It runs unmodified WASI preview 1 programs. For `wasm32-wasip1-threads` programs
 
 ## Results
 
+The current numbers, natively against greent, are in [docs/benchmarks.md](docs/benchmarks.md) (`scripts/standing.py`). The tables below were measured at different times, some against Wasmtime 46.
+
 All numbers below are guest-measured medians on an 18-core Apple Silicon machine. Every runtime runs the same C pthread program (`guests/cbench`). "wasmtime coop" is Wasmtime main running component-model cooperative threads (WASIp3), which run on one core.
 
 | workload | native | wasmtime 46 (1:1 threads) | greent, 8 workers | wasmtime coop |
