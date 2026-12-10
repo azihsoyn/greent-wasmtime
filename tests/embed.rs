@@ -243,6 +243,31 @@ fn a_trap_with_continue_ends_only_its_thread() {
 }
 
 #[test]
+fn a_thread_spawned_just_before_main_returns_still_runs() {
+    // With one worker, main returns before the spawned thread first runs, so
+    // nothing but the spawn keeps the main store (with a shared instance) alive.
+    let wat = module(&format!(
+        r#"{TRAPPING}
+  (func (export "main") (result i32)
+    (drop (call $spawn (i32.const 0)))
+    (i32.const 42))
+"#
+    ));
+    for _ in 0..20 {
+        let program = Program::new(&options(1), wat.as_bytes()).unwrap();
+        let (test, log) = Test::new(OnTrap::Exit);
+        let out = run(&program, test, Thread::main(), WasiCtxBuilder::new(), "main", &[]).unwrap();
+        assert!(matches!(out.end, End::Returned), "{:?}", out.end);
+        assert_eq!(wait_for(&log.done, 1), ["0.1"]);
+        let trapped = log.trapped.lock().unwrap().clone();
+        assert!(trapped.is_empty(), "{trapped:?}");
+        // It ran: `$finished` counted it.
+        // SAFETY: every thread of the run has ended.
+        assert_eq!(unsafe { *out.run.memory().data()[0].get() }, 1);
+    }
+}
+
+#[test]
 fn a_trap_with_exit_ends_the_run() {
     // Main waits for a count that never comes; the trap stops it.
     let wat = module(&format!(
@@ -265,7 +290,8 @@ fn a_trap_with_exit_ends_the_run() {
     assert!(out.results.is_empty());
     assert_eq!(out.main.children, 2);
     assert_eq!(wait_for(&log.done, 2), ["0.1", "0.2"]);
-    assert_eq!(log.trapped.lock().unwrap().len(), 1);
+    let trapped = log.trapped.lock().unwrap().clone();
+    assert_eq!(trapped.len(), 1, "{trapped:?}");
 }
 
 #[test]
