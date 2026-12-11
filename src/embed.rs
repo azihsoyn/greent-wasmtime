@@ -535,6 +535,11 @@ impl Program {
             && options.epoch
             && !options.async_preemption
             && !options.llvm;
+        // A handoff resumes other stores' fibers inside one poll, where the
+        // collection's gate counts a thread's task (runtime.rs, `GcGate`).
+        if tuning.collect_shared_gc_heap {
+            tuning.handoff = false;
+        }
         if reuse_needs_reset && !tuning.shared_instance {
             tuning.reuse_instances = false;
         }

@@ -388,6 +388,38 @@ fn the_shared_gc_heap_is_collected() {
 }
 
 #[test]
+fn the_shared_gc_heap_is_collected_while_a_thread_waits_on_a_waitqueue() {
+    // A thread parked on a waitqueue is stopped for the collections main's
+    // garbage needs (more than half the shared GC heap); main notifies it
+    // only after them, so a collection that waited for it would never end.
+    let wat = module(&format!(
+        r#"{WAITQUEUE}
+  (type $node (shared (struct (field i32) (field (ref null $node)))))
+  (func (export "main") (result i32)
+    (local $keep (ref null $node)) (local $i i32)
+    (drop (call $spawn (i32.const 0)))
+    (call $wait_arrived (i32.const 1))
+    (local.set $keep (struct.new $node (i32.const 5) (ref.null $node)))
+    (loop $garbage
+      (drop (struct.new $node (local.get $i) (local.get $keep)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $garbage (i32.lt_u (local.get $i) (i32.const 40000000))))
+    (global.atomic.set seqcst $flag (i32.const 1))
+    (drop (waitqueue.notify (global.get $q) (i32.const -1)))
+    (call $wait_count (i32.const 1))
+    (struct.get $node 0 (ref.as_non_null (local.get $keep))))
+"#
+    ));
+    for workers in [1, 4] {
+        let program = Program::new(&options(workers), wat.as_bytes()).unwrap();
+        let (test, _log) = Test::new(OnTrap::Exit);
+        let out = run(&program, test, Thread::main(), WasiCtxBuilder::new(), "main", &[]).unwrap();
+        assert!(matches!(out.end, End::Returned), "{:?}", out.end);
+        assert_eq!(out.results[0].unwrap_i32(), 5);
+    }
+}
+
+#[test]
 fn exceptions_with_shared_state_share_the_instance() {
     // A module with exception tags used to get an instance per thread, which a
     // shared global rules out; with one GC heap for the run it shares the

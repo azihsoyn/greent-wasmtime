@@ -95,10 +95,14 @@ A store that cannot take a chunk from the active semi-space stops every thread a
 Threads must stop where frames have stack maps (tables of the slots holding GC references). greent's async preemption (docs/10) interrupts wasm functions anywhere with a signal, where there is none.
 
 - A module whose shared heap is collected is compiled with epoch checks instead of async preemption. Epoch checks sit at loop headers and function entries and call a libcall when the deadline passes, which is a safepoint with stack maps. Code from LLVM (docs/12), or runs without epochs, are not collected.
-- `GcGate` counts the stores running wasm:
-  - Host calls (Wasmtime's call hooks), epoch yields and waitqueue waits count as leaving and entering wasm.
-  - Wasmtime runs an async store's GC libcalls as host calls too (call hooks fire), so the requesting store has already left the count.
-  - Epoch callbacks also run inside host calls, so a per-store flag makes each store leave and enter once.
+- `GcGate` counts the stores that are not stopped. Only two states count as stopped:
+  - The thread's task is not being polled. Its fiber has finished suspending, and its wasm activations are saved on the fiber (`trace_parked_fiber_roots` walks them).
+  - It is waiting, inside an allocation's libcall, for another store's collection. Its newest activation is in its store context (`last_wasm_exit_*`), and the store does not move.
+  - The requesting store also leaves the count while it waits.
+- While a fiber suspends or resumes, Wasmtime moves the activation between the store context and the fiber, so a store doing either counts as not stopped.
+  - The previous design left the count at the entry to host calls (call hooks), before the suspension, so a collection could read the move halfway. Under load this lost reference updates (wrong sums) and tripped an assert on a frame with fp 0.
+  - A waitqueue wait left the count both in the call hook and at the wait's entry, so each waiter made the count one too low. A collection needed before waking the waiter never ended.
+- Fiber handoff (docs/06) runs other stores' fibers inside one poll, so runs that collect the shared heap turn handoff off.
 - The requesting store sets `pending`, moves the epoch on so that every thread stops at its next epoch check, and collects once the count is 0. Stores going back into wasm meanwhile wait. If two stores ask at once, the second waits for the first's collection and retries its allocation.
 
 ### Checked
@@ -109,6 +113,9 @@ Four threads each allocate and drop 20 million structs (several times a 512 MiB 
 - one node in a shared table.
 
 At the end the test sums them all. With 1 and 4 workers, each run collects 4 times and the sums are right. About 128 KB survives each collection, the size of the lists.
+
+- Running the same test 6 at a time in a loop (competing for CPUs), the previous design failed in 4 of the 6 loops within 25 runs; the current one passes all 150.
+- A new test has main allocate enough to need collections while a thread waits on a waitqueue, and wakes it afterwards. The previous design never finished it.
 
 ## Stage 3: waitqueue and thread_local globals
 
