@@ -258,6 +258,14 @@ if [ $? -ne 0 ]; then
   fails=$((fails + 1))
   echo "FAIL component-spawn-parallel:"; show "$out"
 fi
+# Threads of `shared` spawns allocate in one shared GC heap, enough for
+# several collections, and check that what they keep survived.
+runs=$((runs + 1))
+out=$(run guests/wat/component-spawn-gc.wat)
+if [ $? -ne 0 ]; then
+  fails=$((fails + 1))
+  echo "FAIL component-spawn-gc:"; show "$out"
+fi
 # The pinned store context refuses this component; it runs with cooperative
 # threads instead.
 runs=$((runs + 1))

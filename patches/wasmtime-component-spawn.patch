@@ -427,6 +427,27 @@ index 9553342..8dbf9f3 100644
          } = self;
  
          for t in types.values_mut() {
+diff --git a/crates/wasmtime/src/config.rs b/crates/wasmtime/src/config.rs
+index 09a36a5..e7f7e09 100644
+--- a/crates/wasmtime/src/config.rs
++++ b/crates/wasmtime/src/config.rs
+@@ -5583,6 +5583,16 @@ impl Engine {
+     }
+ }
+ 
++/// greent patch: told when a store's wasm blocks its OS thread in a wait; see
++/// [`Store::set_blocking_hook`](crate::Store::set_blocking_hook).
++#[cfg(all(feature = "runtime", feature = "threads"))]
++pub trait BlockingHook: Send + Sync + 'static {
++    /// The wasm is about to block.
++    fn blocking(&self);
++    /// The wait is over, and the wasm is about to go on.
++    fn unblocked(&self);
++}
++
+ /// Waits and notifies on waiter queues (shared-everything-threads) on behalf
+ /// of a store; see [`Store::set_waitqueue_parker`](crate::Store::set_waitqueue_parker).
+ #[cfg(all(feature = "runtime", feature = "threads"))]
 diff --git a/crates/wasmtime/src/runtime/component/concurrent.rs b/crates/wasmtime/src/runtime/component/concurrent.rs
 index d033f0b..17064b1 100644
 --- a/crates/wasmtime/src/runtime/component/concurrent.rs
@@ -550,10 +571,10 @@ index f554d57..a7c16bc 100644
  
 diff --git a/crates/wasmtime/src/runtime/component/shared_thread.rs b/crates/wasmtime/src/runtime/component/shared_thread.rs
 new file mode 100644
-index 0000000..f3ba600
+index 0000000..a82e50d
 --- /dev/null
 +++ b/crates/wasmtime/src/runtime/component/shared_thread.rs
-@@ -0,0 +1,121 @@
+@@ -0,0 +1,133 @@
 +//! greent patch: threads of shared-everything-threads' `shared` spawns
 +//! (`thread.spawn-ref shared`, `thread.spawn-indirect shared`) that run in
 +//! parallel, each in a store of its own.
@@ -652,6 +673,18 @@ index 0000000..f3ba600
 +    }
 +}
 +
++/// Whether other stores can see this store's GC objects: a GC heap per store
++/// cannot be shared.
++fn has_shared_gc_heap(store: &StoreOpaque) -> bool {
++    #[cfg(feature = "gc-copying")]
++    return store.has_shared_gc_heap();
++    #[cfg(not(feature = "gc-copying"))]
++    {
++        let _ = store;
++        false
++    }
++}
++
 +/// After instantiating `instance` (of `module`) for a component: keep what
 +/// other stores need to run it, if the engine shares instances
 +/// (`Config::pinned_store_context`) and this one can be shared.
@@ -662,7 +695,7 @@ index 0000000..f3ba600
 +    module: &Module,
 +) -> Result<()> {
 +    if !store.engine().tunables().pinned_store_context
-+        || module.needs_gc_heap()
++        || (module.needs_gc_heap() && !has_shared_gc_heap(store))
 +        || module.check_shareable_instance().is_err()
 +    {
 +        return Ok(());
@@ -708,7 +741,7 @@ index 0c0023c..5d24640 100644
          );
          // A spawned thread's store starts its per-thread globals from these
 diff --git a/crates/wasmtime/src/runtime/store.rs b/crates/wasmtime/src/runtime/store.rs
-index 0c95ac4..e60a77d 100644
+index 0c95ac4..e1405e7 100644
 --- a/crates/wasmtime/src/runtime/store.rs
 +++ b/crates/wasmtime/src/runtime/store.rs
 @@ -507,6 +507,9 @@ pub struct StoreOpaque {
@@ -721,7 +754,17 @@ index 0c95ac4..e60a77d 100644
  
      /// A stand-in for all state that Wasm execution can mutate in this
      /// store (e.g. its stack frames); see `WasmState`.
-@@ -968,6 +971,8 @@ impl<T> Store<T> {
+@@ -582,6 +585,9 @@ pub struct StoreOpaque {
+     /// Parks waits on waiter queues instead of blocking the OS thread.
+     #[cfg(feature = "threads")]
+     pub(crate) waitqueue_parker: Option<Arc<dyn crate::WaitqueueParker>>,
++    /// greent patch: see `Store::set_blocking_hook`.
++    #[cfg(feature = "threads")]
++    pub(crate) blocking_hook: Option<Arc<dyn crate::BlockingHook>>,
+     /// Indexed data within this `Store`, used to store information about
+     /// globals, functions, memories, etc.
+     store_data: StoreData,
+@@ -968,6 +974,8 @@ impl<T> Store<T> {
              thread_table_defs: Box::new([]),
              thread_passive: Vec::new(),
              pinned_host_vmctx: None,
@@ -730,10 +773,29 @@ index 0c95ac4..e60a77d 100644
              wasm_state,
              rr: Default::default(),
              #[cfg(feature = "stack-switching")]
-@@ -1398,6 +1403,21 @@ impl<T> Store<T> {
+@@ -993,6 +1001,8 @@ impl<T> Store<T> {
+             fuel_yield_interval: None,
+             #[cfg(feature = "threads")]
+             waitqueue_parker: None,
++            #[cfg(feature = "threads")]
++            blocking_hook: None,
+             store_data,
+             traitobj: StorePtr(None),
+             default_caller_vmctx: SendSyncPtr::new(NonNull::dangling()),
+@@ -1398,6 +1408,31 @@ impl<T> Store<T> {
          self.inner.waitqueue_parker = Some(parker);
      }
  
++    /// greent patch: tells `hook` when wasm running in this store blocks its
++    /// OS thread in a wait (`memory.atomic.wait*`, or a waitqueue wait without
++    /// a `WaitqueueParker`), and when it goes on. Meanwhile the store does not
++    /// run wasm and its wasm frames do not change, so a collection of a
++    /// shared GC heap may trace them.
++    #[cfg(feature = "threads")]
++    pub fn set_blocking_hook(&mut self, hook: Arc<dyn crate::BlockingHook>) {
++        self.inner.blocking_hook = Some(hook);
++    }
++
 +    /// greent patch: runs the threads of shared-everything-threads' `shared`
 +    /// spawns (`thread.spawn-ref shared`, `thread.spawn-indirect shared`)
 +    /// that wasm running in this store makes, in parallel, through `spawner`
@@ -752,6 +814,24 @@ index 0c95ac4..e60a77d 100644
      /// Configures epoch-deadline expiration to invoke a custom callback
      /// function.
      ///
+diff --git a/crates/wasmtime/src/runtime/store/gc.rs b/crates/wasmtime/src/runtime/store/gc.rs
+index 1343271..8fe8a6c 100644
+--- a/crates/wasmtime/src/runtime/store/gc.rs
++++ b/crates/wasmtime/src/runtime/store/gc.rs
+@@ -754,6 +754,13 @@ impl StoreOpaque {
+         Ok(())
+     }
+ 
++    /// greent patch: whether this store's GC heap is shared with other stores
++    /// (`Store::set_shared_gc_heap`).
++    #[cfg(feature = "gc-copying")]
++    pub(crate) fn has_shared_gc_heap(&self) -> bool {
++        self.gc_store.as_deref().is_some_and(|gc| gc.gc_heap.get().is_shared())
++    }
++
+     /// greent patch: stop being a store whose roots a collection of the shared
+     /// GC heap traces, before the store is torn down.
+     #[cfg(feature = "gc-copying")]
 diff --git a/crates/wasmtime/src/runtime/vm/component.rs b/crates/wasmtime/src/runtime/vm/component.rs
 index d360679..fe50bfb 100644
 --- a/crates/wasmtime/src/runtime/vm/component.rs
@@ -1100,6 +1180,63 @@ index fef6591..321b534 100644
              vmctx: OwnedVMContext::new(),
          })?;
  
+diff --git a/crates/wasmtime/src/runtime/vm/libcalls.rs b/crates/wasmtime/src/runtime/vm/libcalls.rs
+index 6e95b15..7565abf 100644
+--- a/crates/wasmtime/src/runtime/vm/libcalls.rs
++++ b/crates/wasmtime/src/runtime/vm/libcalls.rs
+@@ -919,6 +919,8 @@ fn memory_atomic_wait32(
+ ) -> Result<u32, Trap> {
+     let timeout = (timeout as i64 >= 0).then(|| Duration::from_nanos(timeout));
+     let memory = DefinedMemoryIndex::from_u32(memory_index);
++    let hook = store.blocking_hook.clone();
++    let _blocking = hook.as_deref().map(Blocking::new);
+     Ok(store
+         .instance_mut(instance)
+         .get_defined_memory_mut(memory)
+@@ -937,12 +939,34 @@ fn memory_atomic_wait64(
+ ) -> Result<u32, Trap> {
+     let timeout = (timeout as i64 >= 0).then(|| Duration::from_nanos(timeout));
+     let memory = DefinedMemoryIndex::from_u32(memory_index);
++    let hook = store.blocking_hook.clone();
++    let _blocking = hook.as_deref().map(Blocking::new);
+     Ok(store
+         .instance_mut(instance)
+         .get_defined_memory_mut(memory)
+         .atomic_wait64(addr_index, expected, timeout)? as u32)
+ }
+ 
++/// greent patch: tells a `BlockingHook` that a wait blocks, and on drop
++/// (also when the wait traps) that it is over.
++#[cfg(feature = "threads")]
++struct Blocking<'a>(&'a dyn crate::BlockingHook);
++
++#[cfg(feature = "threads")]
++impl<'a> Blocking<'a> {
++    fn new(hook: &'a dyn crate::BlockingHook) -> Self {
++        hook.blocking();
++        Blocking(hook)
++    }
++}
++
++#[cfg(feature = "threads")]
++impl Drop for Blocking<'_> {
++    fn drop(&mut self) {
++        self.0.unblocked();
++    }
++}
++
+ // `waitqueue.new` (shared-everything-threads).
+ #[cfg(feature = "threads")]
+ fn waitqueue_new(_store: &mut dyn VMStore, _instance: InstanceId) -> Result<u32, Trap> {
+@@ -1006,6 +1030,8 @@ fn waitqueue_wait(
+     let key = waitqueue::key(queue)?;
+     let timeout = (timeout as i64 >= 0).then(|| Duration::from_nanos(timeout));
+     let Some(parker) = store.waitqueue_parker.clone() else {
++        let hook = store.blocking_hook.clone();
++        let _blocking = hook.as_deref().map(Blocking::new);
+         return Ok(waitqueue::wait_blocking(key, still_expected, timeout));
+     };
+     block_on!(store, async move |_store, _asyncness| {
 diff --git a/crates/wasmtime/src/sync_nostd.rs b/crates/wasmtime/src/sync_nostd.rs
 index 5c94a7e..96f6a6b 100644
 --- a/crates/wasmtime/src/sync_nostd.rs

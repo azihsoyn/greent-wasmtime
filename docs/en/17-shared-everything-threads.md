@@ -197,12 +197,13 @@ The function a `shared` spawn runs is shared, so it can reach only shared state:
 - `thread.spawn-indirect shared` only reads its table (with the pinned store context, tables are not lazily initialized, so reading is enough). The type check is the one `thread.new-indirect` does.
 - A component's core modules keep only `thread_local` globals per thread (`Module::component_core`). Only shared functions run on other threads, and validation keeps shared functions off unshared functions, globals, memories and tables, so unshared mutable globals and tables are used only by the component store's thread and need no per-thread copies. An instance can be shared whatever its memories.
   - Core modules run on their own are unchanged: with wasi-threads, unshared functions run on every thread, so mutable globals of a module with a shared memory are per thread.
-- When a component's instantiation creates a core instance, and the pinned store context is on and the instance can be shared (`Module::check_shareable_instance`, no GC heap), what other stores need to run it (the module and a `ThreadTemplate`) is kept on the core instance.
+- When a component's instantiation creates a core instance, and the pinned store context is on and the instance can be shared (`Module::check_shareable_instance`; one that needs a GC heap only when the store's GC heap is shared), what other stores need to run it (the module and a `ThreadTemplate`) is kept on the core instance.
 - Public API:
   - `component::SharedThreadSpawner`, which the embedder implements: `spawn(SharedThread)` runs the thread in parallel and returns its index; `available_parallelism()` is what `thread.available-parallelism shared` returns.
   - `Store::set_shared_thread_spawner` runs the `shared` spawns of wasm running in that store through the spawner.
   - `SharedThread::prepare(store)` makes a new store adopt the core instance (`Store::adopt_shared_module`) and returns the function to call (`TypedFunc<i32, ()>`) and its argument.
 - Without a spawner, or when the core instance cannot be shared, the spawn makes a cooperative thread of the component's store as before. Such a spawn from another store's thread traps.
+- `Store::set_blocking_hook` (`BlockingHook`) is called before the store's wasm blocks its OS thread in a wait (`memory.atomic.wait*`, or a waitqueue wait without a `WaitqueueParker`) and before it goes on. Meanwhile the store runs no wasm and its wasm frames do not change, so a collection of the shared heap may trace them.
 
 ### In greent
 
@@ -213,6 +214,13 @@ The function a `shared` spawn runs is shared, so it can reach only shared state:
   - When the pinned store context refuses the component (a target without the pinned register, or two or more core instances with `thread_local` globals, which one store cannot hold), greent builds it again without the pinned store context and runs it with cooperative threads. The refusal comes before `wasi:cli/run` (creating the engine and the component, and instantiating), but when it comes partway through instantiation, the start functions of core instances created before it run again.
   - A parallel thread's trap stops the whole component instance, as the spec says: greent prints the error and ends the process with exit status 1, as for a trap of the main thread.
   - Threads still running when `wasi:cli/run` returns end with the process, as native threads do when main returns, so the component's store is not freed.
+- A component whose core modules use GC (struct or array types, or exception tags) gets one shared GC heap per run (stage 2a), given to the component's store and to every parallel thread's store, with the copying collector and epoch checks.
+  - A collection (stage 2b) stops every store. `GcGate` counts the stores that may run wasm: the component's store while its future is polled, a parallel thread's store while its thread runs.
+  - A store counts as stopped when it is in one of these states. In each, its wasm frames are in its store context, which the collection traces:
+    - waiting for the collection in an epoch check's callback (the requesting store moves the epoch on)
+    - blocking its OS thread in a wait (`BlockingHook`)
+    - waiting in an allocation for another store's collection
+  - While the component's store is not polled, its cooperative threads' frames are on suspended fibers, which Wasmtime's collection traces too.
 - Cooperative threads (spawns without `shared`, or of a core instance that cannot be shared) run when their parent stops, for example in `thread.yield`. A parent that waits without stopping makes no progress.
 
 ## Validation
@@ -253,6 +261,8 @@ A module that uses exceptions runs on a shared instance with a shared GC heap wh
 - `tests/misc_testsuite/component-model-threading/spawn.wast`: three threads each from `spawn-indirect` and `spawn-ref` all run while the parent calls `thread.yield`; `available-parallelism` is 1; spawning a null reference traps.
 - `guests/wat/component-spawn.wat` (`scripts/check.sh`): through greent's CLI, `wasi:cli/run` spawns 8 threads and checks their sum. Its spawns are `shared`, but the parent calls `thread.yield` while it waits, so it ends with parallel or cooperative threads.
 - `guests/wat/component-spawn-parallel.wat` (`scripts/check.sh`): 8 threads of `shared` spawns wait, without calling `thread.yield`, until all 8 have started. Cooperative threads never get past that, so it ends only if they run in parallel. Thread 1 spawns one more from its own thread. Each thread keeps its context in a `thread_local` global across the wait and adds it afterwards (without per-thread copies the sum is wrong; planting that bug makes it fail). The core instance has no memory, and another core instance and `run` have mutable globals.
+- `guests/wat/component-spawn-gc.wat` (`scripts/check.sh`): 4 threads of `shared` spawns each allocate and drop 20 million structs (6 collections of the shared heap). Meanwhile each keeps a list of 1,000 nodes in a local and one node in a `thread_local` global, thread 1 puts one in a shared global, and `run` allocates while it waits. At the end everything is summed and checked.
+  - Run 4 at a time, 25 times each, with no failure. Not counting the parallel threads' stores in `GcGate` makes 10 of 10 runs fail.
 - `guests/wat/component-spawn-fallback.wat` (`scripts/check.sh`): two core instances with `thread_local` globals. The pinned store context refuses it, so it runs with cooperative threads, and the two globals stay apart.
 - `guests/wat/component-spawn-trap.wat` (`scripts/check.sh`): a thread of a `shared` spawn traps while `wasi:cli/run` waits forever. The run ends at once with exit status 1.
 - Wasmtime's whole wast suite (1,678 tests) and greent's spec_wast (592) pass.
@@ -263,6 +273,6 @@ A module that uses exceptions runs on a shared instance with a shared GC heap wh
 - A stopped store in the middle of nested activations (host → wasm → host → wasm) whose fiber is not suspended (it waits on another worker) has only its youngest activation traced. greent's threads do not nest.
 - The table of host data behind `externref`s stays per store, so an `externref` the host created reads as something else on another thread (greent gives the guest no `externref`s).
 - The pinned store context holds only one core instance with `thread_local` globals in a store. A component with two or more gets cooperative threads for its `shared` spawns.
-- `shared` spawns of functions of a core instance that needs a GC heap make cooperative threads.
+- A store that asks for a collection of the shared heap waits until every other store reaches an epoch check. While wasm stays long in a host function (WASI and the like), the collection waits.
 - Waitqueue keys are limited to 2³¹−1 per process and never reused (as GC objects, stage 2b's collection could reuse them).
 - The text form of a shared element segment is a bare keyword (`(elem shared ...)`); the proposal has not settled the syntax yet.
