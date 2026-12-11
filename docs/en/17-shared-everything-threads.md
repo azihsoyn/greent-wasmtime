@@ -15,7 +15,7 @@ Wasmtime removed its SET flags on 2026-11-13 (PR #15265), and none of the instru
 | 2a | One GC heap shared by every store of a shared instance (no collection) | This note |
 | 2b | Collecting the shared heap by stopping every thread | This note |
 | 3 | The newer spec (`thread_local` globals, `waitqueue`), which needs patches to wasmparser and wast | This note |
-| 4 | Component builtins (`thread.spawn-ref`, `thread.spawn-indirect`, `thread.available-parallelism`) | This note (as cooperative threads) |
+| 4 | Component builtins (`thread.spawn-ref`, `thread.spawn-indirect`, `thread.available-parallelism`) | This note (`shared` spawns run in parallel) |
 
 ## Types
 
@@ -187,12 +187,29 @@ Wasmtime implements the component model's cooperative threads (`thread.new-indir
 - The spec's `shared?` is now read. The binary format has one byte (0x00 or 0x01) right after the opcode; wasmparser 0.264 did not read it and always made the types shared, so it misread binaries that follow the spec.
   - Only with `shared` are the builtin's type and the spawned function `$ft` shared; without it neither is.
   - The table of `thread.spawn-indirect` follows `shared` too. The spec's text says the table is always shared, but a shared table cannot hold functions that are not shared.
-  - Both kinds of spawn make cooperative threads.
+
+### Running `shared` spawns in parallel (`wasmtime-component-spawn.patch`)
+
+The function a `shared` spawn runs is shared, so it can reach only shared state: shared memories, globals and tables, `thread_local` globals, and the `shared` builtins. Handing its core instance to another store as a shared instance (docs/09, `Config::pinned_store_context`) therefore lets it run on another OS thread without touching the component instance's store.
+
+- The trampolines carry `shared`, and the three `shared` builtins have libcalls of their own (`thread_spawn_ref_shared`, `thread_spawn_indirect_shared`, `thread_available_parallelism_shared`).
+- These three may be called from another store's thread. The other libcalls enter through `enter_host_from_wasm`, which takes the component instance's store as `&mut`, so they have their own entry, `enter_host_shared`. It uses the running store (found through the pinned register) and takes the component instance only when that store is the component's.
+- `thread.spawn-indirect shared` only reads its table (with the pinned store context, tables are not lazily initialized, so reading is enough). The type check is the one `thread.new-indirect` does.
+- When a component's instantiation creates a core instance, and the pinned store context is on and the instance can be shared (`Module::check_shareable_instance`, no GC heap), what other stores need to run it (the module and a `ThreadTemplate`) is kept on the core instance.
+- Public API:
+  - `component::SharedThreadSpawner`, which the embedder implements: `spawn(SharedThread)` runs the thread in parallel and returns its index; `available_parallelism()` is what `thread.available-parallelism shared` returns.
+  - `Store::set_shared_thread_spawner` runs the `shared` spawns of wasm running in that store through the spawner.
+  - `SharedThread::prepare(store)` makes a new store adopt the core instance (`Store::adopt_shared_module`) and returns the function to call (`TypedFunc<i32, ()>`) and its argument.
+- Without a spawner, or when the core instance cannot be shared, the spawn makes a cooperative thread of the component's store as before. Such a spawn from another store's thread traps.
 
 ### In greent
 
-- Running a component (`src/component.rs`) enables component threading and SET (and the threads, function references and GC features it needs).
-- Spawned threads run when their parent stops, for example in `thread.yield`. A parent that waits without stopping makes no progress.
+- Running a component (`src/component.rs`) enables component threading and SET (and the threads, shared memory, function references and GC features it needs).
+- Only when the component has a `shared` spawn does greent turn on the pinned store context and give the store a spawner. The spawner runs each thread on an OS thread of its own, in a new store, and gives that store the spawner too (for spawns from spawned threads).
+  - Thread indices start at 2^30, so they do not collide with the indices of the component store's cooperative threads.
+  - `thread.available-parallelism shared` returns the number of CPUs.
+  - Threads still running when `wasi:cli/run` returns end with the process, as native threads do when main returns, so the component's store is not freed.
+- Cooperative threads (spawns without `shared`, or of a core instance that cannot be shared) run when their parent stops, for example in `thread.yield`. A parent that waits without stopping makes no progress.
 
 ## Validation
 
@@ -230,7 +247,8 @@ A module that uses exceptions runs on a shared instance with a shared GC heap wh
   - Three green threads wait on a waitqueue in a shared global; when main calls `waitqueue.notify`, all wake with 0 (notified), on one worker.
   - With nobody notifying, main returning ends the run and leaves no green thread waiting, on one worker and on two.
 - `tests/misc_testsuite/component-model-threading/spawn.wast`: three threads each from `spawn-indirect` and `spawn-ref` all run while the parent calls `thread.yield`; `available-parallelism` is 1; spawning a null reference traps.
-- `guests/wat/component-spawn.wat` (`scripts/check.sh`): through greent's CLI, `wasi:cli/run` spawns 8 threads and checks their sum.
+- `guests/wat/component-spawn.wat` (`scripts/check.sh`): through greent's CLI, `wasi:cli/run` spawns 8 threads and checks their sum. Its core instance has no memory, so it cannot be shared and the threads are cooperative.
+- `guests/wat/component-spawn-parallel.wat` (`scripts/check.sh`): 8 threads of `shared` spawns wait, without calling `thread.yield`, until all 8 have started. Cooperative threads never get past that, so it ends only if they run in parallel. Thread 1 spawns one more from its own thread.
 - Wasmtime's whole wast suite (1,678 tests) and greent's spec_wast (592) pass.
 
 ## What is left
@@ -238,7 +256,7 @@ A module that uses exceptions runs on a shared instance with a shared GC heap wh
 - A module whose shared heap is collected runs with epoch checks, slower than with async preemption (the difference in docs/10). One thread collects while every thread waits.
 - A stopped store in the middle of nested activations (host → wasm → host → wasm) whose fiber is not suspended (it waits on another worker) has only its youngest activation traced. greent's threads do not nest.
 - The table of host data behind `externref`s stays per store, so an `externref` the host created reads as something else on another thread (greent gives the guest no `externref`s).
-- Component spawns make cooperative threads, which do not run in parallel even for a `shared` spawn. A component instance belongs to one store, with no way to call it from another store (another OS thread). Running them in parallel needs for component instances what the shared instance (docs/09) does for core modules.
-- A spawn with `shared` is not preemptive either, for the reason in the item above.
+- A `shared` spawn runs in parallel only when the function's core instance can be shared. Functions of a core instance without a memory, or that needs a GC heap, run as cooperative threads.
+- A parallel thread's trap fails the run once `wasi:cli/run` returns. The spec stops the whole component instance at that point; greent does not stop the other threads.
 - Waitqueue keys are limited to 2³¹−1 per process and never reused (as GC objects, stage 2b's collection could reuse them).
 - The text form of a shared element segment is a bare keyword (`(elem shared ...)`); the proposal has not settled the syntax yet.

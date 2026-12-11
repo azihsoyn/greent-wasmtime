@@ -15,7 +15,7 @@ Wasmtime は 2026-11-13 の PR #15265 で SET のフラグを外していて、�
 | 2a | 共有インスタンスの全ストアで 1 つの GC ヒープを共有する（回収なし） | この文書 |
 | 2b | 全スレッドを止めて共有ヒープを回収する | この文書 |
 | 3 | 新しい仕様（`thread_local` な global、`waitqueue`）に追いつく。wasmparser と wast へのパッチが要る | この文書 |
-| 4 | component の組み込み関数（`thread.spawn-ref`・`thread.spawn-indirect`・`thread.available-parallelism`） | この文書（協調スレッドとして） |
+| 4 | component の組み込み関数（`thread.spawn-ref`・`thread.spawn-indirect`・`thread.available-parallelism`） | この文書（`shared` の spawn は並列に） |
 
 ## 型
 
@@ -187,12 +187,29 @@ Wasmtime は component の協調スレッド（`thread.new-indirect` など、WA
 - 仕様の `shared?` を読むようにした。バイナリ形式では opcode の直後に 1 バイト（0x00 か 0x01）が入るが、wasmparser 0.264 はこのバイトを読まず、型を必ず shared にしていた（仕様どおりのバイナリを読み間違える）
   - `shared` があるときだけ、組み込み関数の型と spawn する関数 `$ft` を shared にする。無いときはどちらも shared でない
   - `thread.spawn-indirect` の table も `shared` に合わせる。仕様の文面は table を常に shared としているが、shared な table には shared でない関数を入れられない
-  - どちらの spawn も協調スレッドになる
+
+### `shared` の spawn を並列に動かす（`wasmtime-component-spawn.patch`）
+
+`shared` の spawn で作るスレッドの関数は shared なので、触れるのは shared なもの（shared な memory・global・table、`thread_local` な global、`shared` の組み込み関数）だけ。そこで、関数のある core インスタンスを共有インスタンス（docs/09、`Config::pinned_store_context`）として別のストアに渡せば、component のインスタンスのストアに触れずに別の OS スレッドで動かせる。
+
+- trampoline に `shared` を持たせ、`shared` の 3 つは別の libcall（`thread_spawn_ref_shared`・`thread_spawn_indirect_shared`・`thread_available_parallelism_shared`）にした
+- この 3 つは別のストアのスレッドからも呼ばれる。ほかの libcall の入口（`enter_host_from_wasm`）は component のインスタンスのストアを `&mut` で取るので、別の入口 `enter_host_shared` を作った。動いているストア（pinned register から分かる）を使い、component のインスタンスを取るのは、それが component のストアのときだけ
+- `thread.spawn-indirect shared` の table は読むだけにした（pinned store context では table を遅延初期化しないので、読むだけで済む）。型の確認は `thread.new-indirect` と同じ
+- component のインスタンス化で core インスタンスを作るたびに、pinned store context が有効で、インスタンスを共有できる（`Module::check_shareable_instance`、GC ヒープが要らない）なら、ほかのストアがそのインスタンスを動かすのに要るもの（モジュールと `ThreadTemplate`）を core インスタンスに置く
+- 公開 API：
+  - `component::SharedThreadSpawner`：embedder が実装する。`spawn(SharedThread)` はスレッドを並列に動かして番号を返す。`available_parallelism()` は `thread.available-parallelism shared` の値
+  - `Store::set_shared_thread_spawner`：そのストアで動く wasm の `shared` の spawn を、渡した spawner で動かす
+  - `SharedThread::prepare(store)`：新しいストアに core インスタンスを adopt させ（`Store::adopt_shared_module`）、呼ぶ関数（`TypedFunc<i32, ()>`）と引数を返す
+- spawner が無いとき、または core インスタンスを共有できないときは、今までどおり component のストアの協調スレッドにする。別のストアのスレッドからこの形になる spawn をすると trap する
 
 ### greent での扱い
 
-- component の実行（`src/component.rs`）で、component のスレッドと SET（と、それが要る threads・function references・GC）を有効にした
-- spawn したスレッドは、親が `thread.yield` などで止まったときに動く。親が止まらずに待ち続けると進まない
+- component の実行（`src/component.rs`）で、component のスレッドと SET（と、それが要る threads・shared memory・function references・GC）を有効にした
+- component に `shared` の spawn があるときだけ pinned store context を有効にし、spawner を渡す。spawner は、スレッド 1 本ごとに OS スレッドと新しいストアを作り、そのストアにも spawner を渡す（spawn したスレッドからの spawn のため）
+  - スレッドの番号は 2^30 から数える。component のストアの協調スレッドの番号と重ならないようにするため
+  - `thread.available-parallelism shared` は CPU の数を返す
+  - `wasi:cli/run` が返ったときにまだ動いているスレッドは、ネイティブのプログラムで main が返ったときと同じく、プロセスの終了で止まる。そのため component のストアは解放しない
+- 協調スレッド（`shared` の無い spawn、または共有できない core インスタンス）は、親が `thread.yield` などで止まったときに動く。親が止まらずに待ち続けると進まない
 
 ## 検証
 
@@ -230,7 +247,8 @@ greent は既定で 1 つのインスタンスをすべてのスレッドで共�
   - 3 つの green thread が shared な global の waitqueue で待ち、main が `waitqueue.notify` するとすべて 0（notify された）で起きる（ワーカー 1 つ）
   - 誰も notify しなくても、main が返ればランが終わり、待っている green thread が残らない（ワーカー 1 つと 2 つ）
 - `tests/misc_testsuite/component-model-threading/spawn.wast`：`spawn-indirect` と `spawn-ref` で 3 本ずつ作ったスレッドが、親の `thread.yield` のあいだにすべて動く。`available-parallelism` は 1。null の参照を spawn すると trap する
-- `guests/wat/component-spawn.wat`（`scripts/check.sh`）：greent の CLI で、`wasi:cli/run` が 8 本のスレッドを spawn して合計を確かめる
+- `guests/wat/component-spawn.wat`（`scripts/check.sh`）：greent の CLI で、`wasi:cli/run` が 8 本のスレッドを spawn して合計を確かめる。core インスタンスに memory が無いので共有できず、協調スレッドになる
+- `guests/wat/component-spawn-parallel.wat`（`scripts/check.sh`）：`shared` の spawn で作った 8 本が、`thread.yield` を呼ばずに 8 本そろうまで待つ。協調スレッドではここを抜けられないので、並列に動いたときだけ終わる。1 本目は自分のスレッドからもう 1 本 spawn する
 - Wasmtime の wast 全体（1,678 件）と greent の spec_wast（592 件）が通る
 
 ## 残り
@@ -238,7 +256,7 @@ greent は既定で 1 つのインスタンスをすべてのスレッドで共�
 - 共有ヒープを回収するモジュールは epoch チェックで動くので、非同期プリエンプションより遅い（docs/10 の差）。回収は 1 本のスレッドで、そのあいだ全スレッドが止まる
 - 止まっているストアが入れ子の activation（ホスト → wasm → ホスト → wasm）の途中で、fiber が中断していない（別のワーカーで待っている）ときは、いちばん新しい activation しか辿らない。greent のスレッドは入れ子にならない
 - ホストが作った `externref` の中身の表はストアごとのまま。ホストから渡した `externref` を別のスレッドで読むと別のものになる（greent はホストから `externref` を渡さない）
-- component の spawn は協調スレッドで、`shared` の spawn でも並列に動かない。component のインスタンスはストアに属していて、別のストア（別の OS スレッド）から呼ぶ仕組みが無い。並列にするには、core モジュールの共有インスタンス（docs/09）と同じことを component のインスタンスでする必要がある
-- `shared` を付けた spawn もプリエンプティブにならない（ひとつ上の項目と同じ理由）
+- `shared` の spawn を並列に動かせるのは、関数のある core インスタンスを共有できるときだけ。memory を持たない、または GC ヒープが要る core インスタンスの関数は、協調スレッドになる
+- 並列のスレッドの trap は、`wasi:cli/run` が返ったあとでランの失敗にする。仕様ではその時点で component のインスタンス全体が止まるが、ほかのスレッドを止めていない
 - waitqueue のキーはプロセス全体で 2³¹−1 個までで、使い回さない（GC オブジェクトにすれば、段階 2b の回収で使い回せる）
 - 要素セグメントの `shared` はテキスト形式では裸のキーワード（`(elem shared ...)`）にした。提案の文面はまだ書き方を決めていない
