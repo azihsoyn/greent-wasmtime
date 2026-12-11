@@ -284,8 +284,16 @@ for g in component-spawn-preempt component-spawn-park; do
     echo "FAIL $g:"; show "$out"
   fi
 done
-# The pinned store context refuses this component; it runs with cooperative
-# threads instead.
+# Core instances of two modules with thread_local globals share a store
+# context, each in its own slots, and the threads run in parallel.
+runs=$((runs + 1))
+out=$(run guests/wat/component-spawn-instances.wat)
+if [ $? -ne 0 ]; then
+  fails=$((fails + 1))
+  echo "FAIL component-spawn-instances:"; show "$out"
+fi
+# The pinned store context refuses this component (one module instantiated
+# twice); it runs with cooperative threads instead.
 runs=$((runs + 1))
 out=$(run guests/wat/component-spawn-fallback.wat)
 if [ $? -ne 0 ]; then
