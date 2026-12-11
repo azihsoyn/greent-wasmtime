@@ -469,6 +469,9 @@ pub struct Shared {
     engine: Engine,
     memory: GuestMemory,
     pre: OnceLock<InstancePre<Host>>,
+    /// Where `pre`'s module exports what a thread instance needs, looked up
+    /// by name once rather than for every new instance.
+    thread_exports: OnceLock<ThreadExports>,
     /// With `shared_instance`: the main instance's `wasi_thread_start`.
     shared_start: OnceLock<SharedStart>,
     parker: Parker,
@@ -1280,19 +1283,52 @@ async fn new_thread_instance(shared: &'static Shared, main: Option<Arc<MainStore
             .map(|slot| GlobalPtr(store.thread_global_ptr(slot).as_ptr().cast_const().cast()));
         return Ok(ThreadInstance { store, start, stack_pointer, initial_globals: Vec::new(), instance: None, _main: Some(main) });
     }
+    let exports = shared.thread_exports.get_or_init(|| ThreadExports::new(pre.module()));
     let instance = pre.instantiate_async(&mut store).await?;
-    let start = instance.get_typed_func::<(i32, i32), ()>(&mut store, "wasi_thread_start")?;
-    let stack_pointer = instance
-        .get_global(&mut store, STACK_POINTER_EXPORT)
+    let start = exports
+        .start
+        .as_ref()
+        .and_then(|e| instance.get_module_export(&mut store, e))
+        .and_then(wasmtime::Extern::into_func)
+        .ok_or_else(|| wasmtime::Error::msg("failed to find function export `wasi_thread_start`"))?
+        .typed::<(i32, i32), ()>(&store)?;
+    let stack_pointer = exports
+        .stack_pointer
+        .as_ref()
+        .and_then(|e| instance.get_module_export(&mut store, e))
+        .and_then(wasmtime::Extern::into_global)
         .filter(|g| matches!(g.ty(&store).content(), wasmtime::ValType::I32))
         .map(|g| GlobalPtr(g.as_ptr(&store).cast()));
-    let globals: Vec<wasmtime::Global> = instance
-        .exports(&mut store)
-        .filter(|e| e.name().starts_with(RESET_GLOBAL_PREFIX))
-        .filter_map(|e| e.into_global())
+    let globals: Vec<wasmtime::Global> = exports
+        .reset_globals
+        .iter()
+        .filter_map(|e| instance.get_module_export(&mut store, e)?.into_global())
         .collect();
     let initial_globals = globals.into_iter().map(|g| InitialGlobal::new(&mut store, g)).collect();
     Ok(ThreadInstance { store, start, stack_pointer, initial_globals, instance: Some(instance), _main: None })
+}
+
+/// See `Shared::thread_exports`.
+struct ThreadExports {
+    start: Option<wasmtime::ModuleExport>,
+    stack_pointer: Option<wasmtime::ModuleExport>,
+    /// The globals exported with `RESET_GLOBAL_PREFIX`, in export order.
+    reset_globals: Vec<wasmtime::ModuleExport>,
+}
+
+impl ThreadExports {
+    fn new(module: &wasmtime::Module) -> Self {
+        let reset_globals = module
+            .exports()
+            .filter(|e| e.name().starts_with(RESET_GLOBAL_PREFIX) && e.ty().global().is_some())
+            .filter_map(|e| module.get_export_index(e.name()))
+            .collect();
+        ThreadExports {
+            start: module.get_export_index("wasi_thread_start"),
+            stack_pointer: module.get_export_index(STACK_POINTER_EXPORT),
+            reset_globals,
+        }
+    }
 }
 
 /// The new thread's guest stack, trying the `struct pthread` offset that
@@ -1706,6 +1742,7 @@ fn launch(
         engine: engine.clone(),
         memory: guest_memory.clone(),
         pre: OnceLock::new(),
+        thread_exports: OnceLock::new(),
         shared_start: OnceLock::new(),
         parker: Parker::new(tuning.parker_shards),
         waitqueues: Parker::new(tuning.parker_shards),
