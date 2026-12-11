@@ -258,6 +258,15 @@ if [ $? -ne 0 ]; then
   fails=$((fails + 1))
   echo "FAIL component-spawn-parallel:"; show "$out"
 fi
+# A thread of a `shared` spawn traps while run waits forever: the run must
+# fail at once, with the trap.
+runs=$((runs + 1))
+out=$(run guests/wat/component-spawn-trap.wat)
+code=$?
+if [ $code -ne 1 ] || ! printf '%s\n' "$out" | grep -q "unreachable"; then
+  fails=$((fails + 1))
+  echo "FAIL component-spawn-trap (exit $code):"; show "$out"
+fi
 # Guests that try to break the host: each must end on its own (exit status 0,
 # or 1 for a refused module), never panic or abort the host.
 for g in empty-buffer-at-end deep-typescript; do
