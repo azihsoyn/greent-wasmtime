@@ -292,13 +292,13 @@ if [ $? -ne 0 ]; then
   fails=$((fails + 1))
   echo "FAIL component-spawn-instances:"; show "$out"
 fi
-# The pinned store context refuses this component (one module instantiated
-# twice); it runs with cooperative threads instead.
+# Three core instances of one module with thread_local globals share a
+# store context, each in its own run of slots, and the threads run in parallel.
 runs=$((runs + 1))
-out=$(run guests/wat/component-spawn-fallback.wat)
+out=$(run guests/wat/component-spawn-copies.wat)
 if [ $? -ne 0 ]; then
   fails=$((fails + 1))
-  echo "FAIL component-spawn-fallback:"; show "$out"
+  echo "FAIL component-spawn-copies:"; show "$out"
 fi
 # A thread of a `shared` spawn traps while run waits forever: the run must
 # fail at once, with the trap.
