@@ -300,6 +300,14 @@ if [ $? -ne 0 ]; then
   fails=$((fails + 1))
   echo "FAIL component-spawn-copies:"; show "$out"
 fi
+# Threads grow one shared table at once while reading its newest elements:
+# each element is filled in before other threads can see it.
+runs=$((runs + 1))
+out=$(run guests/wat/component-spawn-table-grow.wat)
+if [ $? -ne 0 ]; then
+  fails=$((fails + 1))
+  echo "FAIL component-spawn-table-grow:"; show "$out"
+fi
 # A thread of a `shared` spawn traps while run waits forever: the run must
 # fail at once, with the trap.
 runs=$((runs + 1))
