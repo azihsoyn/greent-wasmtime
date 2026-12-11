@@ -250,6 +250,14 @@ if [ $? -ne 0 ]; then
   fails=$((fails + 1))
   echo "FAIL component-spawn:"; show "$out"
 fi
+# The threads of its `shared` spawns wait for each other without yielding, so
+# it ends only if they run in parallel.
+runs=$((runs + 1))
+out=$(run guests/wat/component-spawn-parallel.wat)
+if [ $? -ne 0 ]; then
+  fails=$((fails + 1))
+  echo "FAIL component-spawn-parallel:"; show "$out"
+fi
 # Guests that try to break the host: each must end on its own (exit status 0,
 # or 1 for a refused module), never panic or abort the host.
 for g in empty-buffer-at-end deep-typescript; do

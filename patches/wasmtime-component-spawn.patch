@@ -1,14 +1,18 @@
 diff --git a/crates/cranelift/src/compiler/component.rs b/crates/cranelift/src/compiler/component.rs
-index 51a84f5..ce2d90c 100644
+index 51a84f5..65abda6 100644
 --- a/crates/cranelift/src/compiler/component.rs
 +++ b/crates/cranelift/src/compiler/component.rs
-@@ -726,15 +726,38 @@ impl<'a> TrampolineCompiler<'a> {
+@@ -726,15 +726,49 @@ impl<'a> TrampolineCompiler<'a> {
                      |_, _| {},
                  );
              }
-+            Trampoline::ThreadSpawnRef { instance } => {
++            Trampoline::ThreadSpawnRef { instance, shared } => {
 +                self.translate_libcall(
-+                    host::thread_spawn_ref,
++                    if *shared {
++                        host::thread_spawn_ref_shared
++                    } else {
++                        host::thread_spawn_ref
++                    },
 +                    TrapSentinel::NegativeOne,
 +                    WasmArgs::InRegisters,
 +                    |me, params| {
@@ -16,9 +20,13 @@ index 51a84f5..ce2d90c 100644
 +                    },
 +                );
 +            }
-+            Trampoline::ThreadAvailableParallelism { .. } => {
++            Trampoline::ThreadAvailableParallelism { shared, .. } => {
 +                self.translate_libcall(
-+                    host::thread_available_parallelism,
++                    if *shared {
++                        host::thread_available_parallelism_shared
++                    } else {
++                        host::thread_available_parallelism
++                    },
 +                    TrapSentinel::NegativeOne,
 +                    WasmArgs::InRegisters,
 +                    |_, _| {},
@@ -29,12 +37,15 @@ index 51a84f5..ce2d90c 100644
                  start_func_table_idx,
                  start_func_ty_idx,
 +                spawn,
++                shared,
              } => {
                  // FIXME(#4311): the wasm arguments are `i64` for a 64-bit
                  // table or an `i64` closure, but the libcall takes `u32`s
                  self.translate_libcall(
 -                    host::thread_new_indirect,
-+                    if *spawn {
++                    if *spawn && *shared {
++                        host::thread_spawn_indirect_shared
++                    } else if *spawn {
 +                        host::thread_spawn_indirect
 +                    } else {
 +                        host::thread_new_indirect
@@ -42,20 +53,20 @@ index 51a84f5..ce2d90c 100644
                      TrapSentinel::NegativeOne,
                      WasmArgs::InRegisters,
                      |me, params| {
-@@ -1476,6 +1499,8 @@ impl<'a> TrampolineCompiler<'a> {
+@@ -1476,6 +1510,8 @@ impl<'a> TrampolineCompiler<'a> {
              | Trampoline::WaitableJoin { instance }
              | Trampoline::ThreadIndex { instance }
              | Trampoline::ThreadNewIndirect { instance, .. }
-+            | Trampoline::ThreadSpawnRef { instance }
-+            | Trampoline::ThreadAvailableParallelism { instance }
++            | Trampoline::ThreadSpawnRef { instance, .. }
++            | Trampoline::ThreadAvailableParallelism { instance, .. }
              | Trampoline::ThreadResumeLater { instance, .. }
              | Trampoline::ThreadSuspend { instance, .. }
              | Trampoline::ThreadYield { instance, .. }
 diff --git a/crates/environ/src/component.rs b/crates/environ/src/component.rs
-index bdc963e..6276cce 100644
+index bdc963e..4de9dfb 100644
 --- a/crates/environ/src/component.rs
 +++ b/crates/environ/src/component.rs
-@@ -218,6 +218,13 @@ macro_rules! foreach_builtin_component_function {
+@@ -218,6 +218,22 @@ macro_rules! foreach_builtin_component_function {
              // 64-bit tables and `i64` closures
              #[cfg(feature = "component-model-async")]
              thread_new_indirect(vmctx: vmctx, caller_instance: u32, func_ty_id: u32, func_table_idx: u32, func_idx: u32, context: u32) -> u64;
@@ -66,60 +77,79 @@ index bdc963e..6276cce 100644
 +            thread_spawn_ref(vmctx: vmctx, caller_instance: u32, func_ref: ptr_u8, context: u32) -> u64;
 +            #[cfg(feature = "component-model-async")]
 +            thread_available_parallelism(vmctx: vmctx) -> u64;
++            // greent patch: the same with `shared`, which another store's
++            // thread may call (an instance shared through
++            // `Config::pinned_store_context`).
++            #[cfg(feature = "component-model-async")]
++            thread_spawn_indirect_shared(vmctx: vmctx, caller_instance: u32, func_ty_id: u32, func_table_idx: u32, func_idx: u32, context: u32) -> u64;
++            #[cfg(feature = "component-model-async")]
++            thread_spawn_ref_shared(vmctx: vmctx, caller_instance: u32, func_ref: ptr_u8, context: u32) -> u64;
++            #[cfg(feature = "component-model-async")]
++            thread_available_parallelism_shared(vmctx: vmctx) -> u64;
              #[cfg(feature = "component-model-async")]
              thread_resume_later(vmctx: vmctx, caller_instance: u32, thread_idx: u32) -> bool;
              #[cfg(feature = "component-model-async")]
 diff --git a/crates/environ/src/component/dfg.rs b/crates/environ/src/component/dfg.rs
-index 27222f0..1df6ec3 100644
+index 27222f0..70a68af 100644
 --- a/crates/environ/src/component/dfg.rs
 +++ b/crates/environ/src/component/dfg.rs
-@@ -494,6 +494,13 @@ pub enum Trampoline {
+@@ -494,6 +494,16 @@ pub enum Trampoline {
          instance: RuntimeComponentInstanceIndex,
          start_func_ty_idx: ModuleInternedTypeIndex,
          start_func_table_id: TableId,
 +        spawn: bool,
++        shared: bool,
 +    },
 +    ThreadSpawnRef {
 +        instance: RuntimeComponentInstanceIndex,
++        shared: bool,
 +    },
 +    ThreadAvailableParallelism {
 +        instance: RuntimeComponentInstanceIndex,
++        shared: bool,
      },
      ThreadResumeLater {
          instance: RuntimeComponentInstanceIndex,
-@@ -1217,11 +1224,21 @@ impl LinearizeDfg<'_> {
+@@ -1217,11 +1227,25 @@ impl LinearizeDfg<'_> {
                  instance,
                  start_func_ty_idx,
                  start_func_table_id,
 +                spawn,
++                shared,
              } => info::Trampoline::ThreadNewIndirect {
                  instance: *instance,
                  start_func_ty_idx: *start_func_ty_idx,
                  start_func_table_idx: self.runtime_table(*start_func_table_id),
 +                spawn: *spawn,
++                shared: *shared,
              },
-+            Trampoline::ThreadSpawnRef { instance } => info::Trampoline::ThreadSpawnRef {
++            Trampoline::ThreadSpawnRef { instance, shared } => info::Trampoline::ThreadSpawnRef {
 +                instance: *instance,
++                shared: *shared,
 +            },
-+            Trampoline::ThreadAvailableParallelism { instance } => {
++            Trampoline::ThreadAvailableParallelism { instance, shared } => {
 +                info::Trampoline::ThreadAvailableParallelism {
 +                    instance: *instance,
++                    shared: *shared,
 +                }
 +            }
              Trampoline::ThreadResumeLater { instance } => info::Trampoline::ThreadResumeLater {
                  instance: *instance,
              },
 diff --git a/crates/environ/src/component/info.rs b/crates/environ/src/component/info.rs
-index 179fd80..cc52a32 100644
+index 179fd80..d8494e6 100644
 --- a/crates/environ/src/component/info.rs
 +++ b/crates/environ/src/component/info.rs
-@@ -1168,6 +1168,23 @@ pub enum Trampoline {
+@@ -1168,6 +1168,30 @@ pub enum Trampoline {
          start_func_ty_idx: ModuleInternedTypeIndex,
          /// The index of the table that stores the start function.
          start_func_table_idx: RuntimeTableIndex,
 +        /// greent patch: `thread.spawn-indirect`, which also makes the new
 +        /// thread ready.
 +        spawn: bool,
++        /// greent patch: the spawn's `shared` immediate: the thread may run in
++        /// parallel, in another store (`SharedThreadSpawner`).
++        shared: bool,
 +    },
 +
 +    /// greent patch: the `thread.spawn-ref` builtin of
@@ -127,6 +157,8 @@ index 179fd80..cc52a32 100644
 +    ThreadSpawnRef {
 +        /// The specific component instance which is calling the intrinsic.
 +        instance: RuntimeComponentInstanceIndex,
++        /// The `shared` immediate, as for `ThreadNewIndirect`.
++        shared: bool,
 +    },
 +
 +    /// greent patch: the `thread.available-parallelism` builtin of
@@ -134,10 +166,12 @@ index 179fd80..cc52a32 100644
 +    ThreadAvailableParallelism {
 +        /// The specific component instance which is calling the intrinsic.
 +        instance: RuntimeComponentInstanceIndex,
++        /// The `shared` immediate: callable from another store's thread.
++        shared: bool,
      },
  
      /// Intrinsic used to implement the `thread.resume-later` component model
-@@ -1285,7 +1302,10 @@ impl Trampoline {
+@@ -1285,7 +1309,10 @@ impl Trampoline {
              EnterSyncCall => format!("enter-sync-call"),
              ExitSyncCall => format!("exit-sync-call"),
              ThreadIndex { .. } => format!("thread-index"),
@@ -150,41 +184,45 @@ index 179fd80..cc52a32 100644
              ThreadSuspend { .. } => format!("thread-suspend"),
              ThreadYield { .. } => format!("thread-yield"),
 diff --git a/crates/environ/src/component/thread_transparency.rs b/crates/environ/src/component/thread_transparency.rs
-index 6d47163..05e02a4 100644
+index 6d47163..ed11b2b 100644
 --- a/crates/environ/src/component/thread_transparency.rs
 +++ b/crates/environ/src/component/thread_transparency.rs
 @@ -290,6 +290,8 @@ fn trampoline_callable(
          | ErrorContextDrop { instance, .. }
          | ThreadIndex { instance }
          | ThreadNewIndirect { instance, .. }
-+        | ThreadSpawnRef { instance }
-+        | ThreadAvailableParallelism { instance }
++        | ThreadSpawnRef { instance, .. }
++        | ThreadAvailableParallelism { instance, .. }
          | ThreadResumeLater { instance }
          | ThreadSuspend { instance, .. }
          | ThreadYield { instance, .. }
 diff --git a/crates/environ/src/component/translate.rs b/crates/environ/src/component/translate.rs
-index d6a8eec..2e3db1f 100644
+index d6a8eec..2b5d85a 100644
 --- a/crates/environ/src/component/translate.rs
 +++ b/crates/environ/src/component/translate.rs
-@@ -314,6 +314,17 @@ enum LocalInitializer<'data> {
+@@ -314,6 +314,21 @@ enum LocalInitializer<'data> {
          func: ModuleInternedTypeIndex,
          start_func_ty: ModuleInternedTypeIndex,
          start_func_table_index: TableIndex,
 +        /// greent patch: `thread.spawn-indirect`, which also makes the new
 +        /// thread ready.
 +        spawn: bool,
++        /// greent patch: the spawn's `shared` immediate.
++        shared: bool,
 +    },
 +    /// greent patch: `thread.spawn-ref`.
 +    ThreadSpawnRef {
 +        func: ModuleInternedTypeIndex,
++        shared: bool,
 +    },
 +    /// greent patch: `thread.available-parallelism`.
 +    ThreadAvailableParallelism {
 +        func: ModuleInternedTypeIndex,
++        shared: bool,
      },
      ThreadResumeLater {
          func: ModuleInternedTypeIndex,
-@@ -1069,10 +1080,38 @@ impl<'a, 'data> Translator<'a, 'data> {
+@@ -1069,10 +1084,39 @@ impl<'a, 'data> Translator<'a, 'data> {
                              core_func_index += 1;
                              LocalInitializer::ResourceRep(resource, ty)
                          }
@@ -194,15 +232,15 @@ index d6a8eec..2e3db1f 100644
 -                            bail!("unsupported intrinsic")
 +                        // greent patch: shared-everything-threads' spawns run
 +                        // as cooperative threads of the caller's store.
-+                        wasmparser::CanonicalFunction::ThreadSpawnRef { .. } => {
++                        wasmparser::CanonicalFunction::ThreadSpawnRef { shared, .. } => {
 +                            let func = self.core_func_signature(core_func_index)?;
 +                            core_func_index += 1;
-+                            LocalInitializer::ThreadSpawnRef { func }
++                            LocalInitializer::ThreadSpawnRef { func, shared }
 +                        }
 +                        wasmparser::CanonicalFunction::ThreadSpawnIndirect {
 +                            func_ty_index,
 +                            table_index,
-+                            ..
++                            shared,
 +                        } => {
 +                            let func = self.core_func_signature(core_func_index)?;
 +                            core_func_index += 1;
@@ -218,58 +256,64 @@ index d6a8eec..2e3db1f 100644
 +                                start_func_ty,
 +                                start_func_table_index: TableIndex::from_u32(table_index),
 +                                spawn: true,
++                                shared,
 +                            }
 +                        }
-+                        wasmparser::CanonicalFunction::ThreadAvailableParallelism { .. } => {
++                        wasmparser::CanonicalFunction::ThreadAvailableParallelism { shared } => {
 +                            let func = self.core_func_signature(core_func_index)?;
 +                            core_func_index += 1;
-+                            LocalInitializer::ThreadAvailableParallelism { func }
++                            LocalInitializer::ThreadAvailableParallelism { func, shared }
                          }
                          wasmparser::CanonicalFunction::BackpressureInc => {
                              let core_type = self.core_func_signature(core_func_index)?;
-@@ -1358,6 +1397,7 @@ impl<'a, 'data> Translator<'a, 'data> {
+@@ -1358,6 +1402,8 @@ impl<'a, 'data> Translator<'a, 'data> {
                                  func,
                                  start_func_ty,
                                  start_func_table_index: TableIndex::from_u32(table_index),
 +                                spawn: false,
++                                shared: false,
                              }
                          }
                          wasmparser::CanonicalFunction::ThreadResumeLater => {
 diff --git a/crates/environ/src/component/translate/inline.rs b/crates/environ/src/component/translate/inline.rs
-index 98147ea..8aa82dd 100644
+index 98147ea..243c681 100644
 --- a/crates/environ/src/component/translate/inline.rs
 +++ b/crates/environ/src/component/translate/inline.rs
-@@ -1133,6 +1133,7 @@ impl<'a> Inliner<'a> {
+@@ -1133,6 +1133,8 @@ impl<'a> Inliner<'a> {
                  func,
                  start_func_table_index,
                  start_func_ty,
 +                spawn,
++                shared,
              } => {
                  let table_export = frame.tables[*start_func_table_index]
                      .clone()
-@@ -1148,6 +1149,25 @@ impl<'a> Inliner<'a> {
+@@ -1148,6 +1150,28 @@ impl<'a> Inliner<'a> {
                          instance: frame.instance,
                          start_func_ty_idx: *start_func_ty,
                          start_func_table_id: table_id,
 +                        spawn: *spawn,
++                        shared: *shared,
 +                    },
 +                ));
 +                frame.funcs.push((*func, dfg::CoreDef::Trampoline(index)));
 +            }
-+            ThreadSpawnRef { func } => {
++            ThreadSpawnRef { func, shared } => {
 +                let index = self.result.trampolines.push((
 +                    *func,
 +                    dfg::Trampoline::ThreadSpawnRef {
 +                        instance: frame.instance,
++                        shared: *shared,
 +                    },
 +                ));
 +                frame.funcs.push((*func, dfg::CoreDef::Trampoline(index)));
 +            }
-+            ThreadAvailableParallelism { func } => {
++            ThreadAvailableParallelism { func, shared } => {
 +                let index = self.result.trampolines.push((
 +                    *func,
 +                    dfg::Trampoline::ThreadAvailableParallelism {
 +                        instance: frame.instance,
++                        shared: *shared,
                      },
                  ));
                  frame.funcs.push((*func, dfg::CoreDef::Trampoline(index)));
@@ -350,11 +394,397 @@ index d033f0b..17064b1 100644
  }
  
  type HostTaskFuture = Pin<Box<dyn Future<Output = Result<()>> + Send + 'static>>;
+diff --git a/crates/wasmtime/src/runtime/component/instance.rs b/crates/wasmtime/src/runtime/component/instance.rs
+index fb52a70..8a281a9 100644
+--- a/crates/wasmtime/src/runtime/component/instance.rs
++++ b/crates/wasmtime/src/runtime/component/instance.rs
+@@ -900,6 +900,15 @@ impl<'a> Instantiator<'a> {
+                         }
+                     }
+ 
++                    // greent patch: for threads of `shared` spawns in other stores.
++                    #[cfg(feature = "component-model-async")]
++                    crate::component::capture_shared_thread_start(
++                        store.0,
++                        &self.component,
++                        instance,
++                        module,
++                    )?;
++
+                     self.instance_mut(store.0).push_instance_id(instance.id())?;
+                 }
+ 
+diff --git a/crates/wasmtime/src/runtime/component/mod.rs b/crates/wasmtime/src/runtime/component/mod.rs
+index f554d57..a7c16bc 100644
+--- a/crates/wasmtime/src/runtime/component/mod.rs
++++ b/crates/wasmtime/src/runtime/component/mod.rs
+@@ -112,6 +112,8 @@ mod linker;
+ mod matching;
+ mod resource_table;
+ mod resources;
++#[cfg(feature = "component-model-async")]
++mod shared_thread;
+ mod storage;
+ pub(crate) mod store;
+ pub mod types;
+@@ -138,6 +140,10 @@ pub use self::resource_table::{
+     ResourceTable, ResourceTableEntry, ResourceTableEntryMut, ResourceTableError,
+ };
+ pub use self::resources::{Resource, ResourceAny, ResourceDynamic};
++#[cfg(feature = "component-model-async")]
++pub use self::shared_thread::{SharedThread, SharedThreadSpawner};
++#[cfg(feature = "component-model-async")]
++pub(crate) use self::shared_thread::{SharedInstanceStart, capture as capture_shared_thread_start};
+ pub use self::types::{ResourceType, Type};
+ pub use self::values::Val;
+ 
+diff --git a/crates/wasmtime/src/runtime/component/shared_thread.rs b/crates/wasmtime/src/runtime/component/shared_thread.rs
+new file mode 100644
+index 0000000..f3ba600
+--- /dev/null
++++ b/crates/wasmtime/src/runtime/component/shared_thread.rs
+@@ -0,0 +1,121 @@
++//! greent patch: threads of shared-everything-threads' `shared` spawns
++//! (`thread.spawn-ref shared`, `thread.spawn-indirect shared`) that run in
++//! parallel, each in a store of its own.
++//!
++//! A shared function can only reach shared state: shared memories, globals
++//! and tables of its core instance, `thread_local` globals, and the `shared`
++//! builtins. So another store can run it on another OS thread by sharing the
++//! core instance (`Config::pinned_store_context`, `Store::adopt_shared_module`),
++//! without touching the component instance's store. The embedder provides
++//! the threads with a [`SharedThreadSpawner`]; without one, or for a core
++//! instance that cannot be shared, a `shared` spawn makes a cooperative
++//! thread of the caller's store as one without `shared` does.
++
++use crate::prelude::*;
++use crate::runtime::vm::{SendSyncPtr, VMFuncRef};
++use crate::store::StoreOpaque;
++use crate::{Module, Store, ThreadTemplate, TypedFunc};
++use alloc::sync::Arc;
++use core::ptr::NonNull;
++
++/// Starts the threads of `shared` spawns; see [`Store::set_shared_thread_spawner`].
++pub trait SharedThreadSpawner: Send + Sync + 'static {
++    /// Runs `thread` in parallel with its spawner, in a new store of the same
++    /// engine (see [`SharedThread::prepare`]), and returns its thread index,
++    /// which must be positive.
++    ///
++    /// Called from wasm, by the spawning thread's store, which may itself be
++    /// one of these threads' stores.
++    fn spawn(&self, thread: SharedThread) -> Result<u32>;
++
++    /// What `thread.available-parallelism shared` returns: how many threads
++    /// can run in parallel. It must not change during a component instance's
++    /// life.
++    fn available_parallelism(&self) -> u32;
++}
++
++/// A core instance that other stores may run (see the module docs), as it
++/// was right after its instantiation.
++pub(crate) struct SharedInstanceStart {
++    module: Module,
++    template: ThreadTemplate,
++}
++
++/// The thread of a `shared` spawn: a shared function of a component's core
++/// instance and the `i32` to call it with.
++pub struct SharedThread {
++    func_ref: SendSyncPtr<VMFuncRef>,
++    context: i32,
++    start: Arc<SharedInstanceStart>,
++}
++
++impl SharedThread {
++    /// The thread of calling `func_ref` with `context`, if the core instance
++    /// that defines the function can be shared.
++    ///
++    /// # Safety
++    ///
++    /// `func_ref` must be a valid function reference of a store of this
++    /// engine.
++    pub(crate) unsafe fn new(func_ref: NonNull<VMFuncRef>, context: i32) -> Option<SharedThread> {
++        // SAFETY: per this function's contract.
++        let vmctx = unsafe { func_ref.as_ref().vmctx.as_non_null() };
++        // Only wasm functions have a core instance; host functions have
++        // another kind of context.
++        // SAFETY: every context starts with its magic.
++        if unsafe { vmctx.as_ref().magic } != wasmtime_environ::VMCONTEXT_MAGIC {
++            return None;
++        }
++        // SAFETY: a core context belongs to a live instance.
++        let instance = unsafe {
++            crate::runtime::vm::Instance::from_vmctx(vmctx.cast()).as_ref()
++        };
++        let start = instance.shared_thread_start()?.clone();
++        Some(SharedThread {
++            func_ref: SendSyncPtr::new(func_ref),
++            context,
++            start,
++        })
++    }
++
++    /// Makes `store` (new, of the same engine, with no instance) able to run
++    /// this thread, and returns the function and the argument to call it with
++    /// (`TypedFunc::call`; the function cannot call the host).
++    ///
++    /// # Safety
++    ///
++    /// The store of the component instance that spawned the thread must
++    /// outlive every call into the function.
++    pub unsafe fn prepare<T>(self, store: &mut Store<T>) -> Result<(TypedFunc<i32, ()>, i32)> {
++        store.adopt_shared_module(&self.start.module, Some(&self.start.template))?;
++        // SAFETY: the reference is a function of the instance this store
++        // adopted, which outlives it per this function's contract.
++        let func = unsafe { crate::Func::from_raw(&mut *store, self.func_ref.as_ptr().cast()) }
++            .ok_or_else(|| format_err!("a shared thread's function is null"))?;
++        Ok((func.typed::<i32, ()>(&*store)?, self.context))
++    }
++}
++
++/// After instantiating `instance` (of `module`) for a component: keep what
++/// other stores need to run it, if the engine shares instances
++/// (`Config::pinned_store_context`) and this one can be shared.
++pub(crate) fn capture(
++    store: &mut StoreOpaque,
++    _component: &crate::component::Component,
++    instance: crate::Instance,
++    module: &Module,
++) -> Result<()> {
++    if !store.engine().tunables().pinned_store_context
++        || module.needs_gc_heap()
++        || module.check_shareable_instance().is_err()
++    {
++        return Ok(());
++    }
++    let template = instance.thread_template_opaque(store)?;
++    let start = Arc::new(SharedInstanceStart {
++        module: module.clone(),
++        template,
++    });
++    instance.id.get(store).set_shared_thread_start(start);
++    Ok(())
++}
+diff --git a/crates/wasmtime/src/runtime/instance.rs b/crates/wasmtime/src/runtime/instance.rs
+index e04a783..a874e76 100644
+--- a/crates/wasmtime/src/runtime/instance.rs
++++ b/crates/wasmtime/src/runtime/instance.rs
+@@ -397,7 +397,13 @@ impl Instance {
+     /// they are now, for other stores to start their per-thread copies from
+     /// (`Store::adopt_shared_module`). Take it right after instantiating.
+     pub fn thread_template(&self, mut store: impl AsContextMut) -> Result<crate::ThreadTemplate> {
+-        let store = store.as_context_mut().0;
++        self.thread_template_opaque(store.as_context_mut().0)
++    }
++
++    pub(crate) fn thread_template_opaque(
++        &self,
++        store: &mut StoreOpaque,
++    ) -> Result<crate::ThreadTemplate> {
+         let mut template = self.id.get_mut(store).thread_template()?;
+         template.modules = store.shareable_modules();
+         Ok(template)
+diff --git a/crates/wasmtime/src/runtime/store.rs b/crates/wasmtime/src/runtime/store.rs
+index 0c95ac4..e60a77d 100644
+--- a/crates/wasmtime/src/runtime/store.rs
++++ b/crates/wasmtime/src/runtime/store.rs
+@@ -507,6 +507,9 @@ pub struct StoreOpaque {
+     /// greent patch: the vmctx of the libcall or host call in progress, for
+     /// libcalls on instances shared with other stores.
+     pub(crate) pinned_host_vmctx: Option<SendSyncPtr<VMContext>>,
++    /// greent patch: see `Store::set_shared_thread_spawner`.
++    #[cfg(feature = "component-model-async")]
++    pub(crate) shared_thread_spawner: Option<Arc<dyn crate::component::SharedThreadSpawner>>,
+ 
+     /// A stand-in for all state that Wasm execution can mutate in this
+     /// store (e.g. its stack frames); see `WasmState`.
+@@ -968,6 +971,8 @@ impl<T> Store<T> {
+             thread_table_defs: Box::new([]),
+             thread_passive: Vec::new(),
+             pinned_host_vmctx: None,
++            #[cfg(feature = "component-model-async")]
++            shared_thread_spawner: None,
+             wasm_state,
+             rr: Default::default(),
+             #[cfg(feature = "stack-switching")]
+@@ -1398,6 +1403,21 @@ impl<T> Store<T> {
+         self.inner.waitqueue_parker = Some(parker);
+     }
+ 
++    /// greent patch: runs the threads of shared-everything-threads' `shared`
++    /// spawns (`thread.spawn-ref shared`, `thread.spawn-indirect shared`)
++    /// that wasm running in this store makes, in parallel, through `spawner`
++    /// (`component::SharedThreadSpawner`). Needs
++    /// `Config::pinned_store_context`; without it, or without a spawner, such
++    /// a spawn makes a cooperative thread of the component's store. Give the
++    /// spawned threads' stores the spawner too, for the threads they spawn.
++    #[cfg(feature = "component-model-async")]
++    pub fn set_shared_thread_spawner(
++        &mut self,
++        spawner: Arc<dyn crate::component::SharedThreadSpawner>,
++    ) {
++        self.inner.shared_thread_spawner = Some(spawner);
++    }
++
+     /// Configures epoch-deadline expiration to invoke a custom callback
+     /// function.
+     ///
+diff --git a/crates/wasmtime/src/runtime/vm/component.rs b/crates/wasmtime/src/runtime/vm/component.rs
+index d360679..fe50bfb 100644
+--- a/crates/wasmtime/src/runtime/vm/component.rs
++++ b/crates/wasmtime/src/runtime/vm/component.rs
+@@ -359,6 +359,15 @@ impl InstanceState {
+     }
+ }
+ 
++/// greent patch: who called a `shared` builtin (`enter_host_shared`).
++#[cfg(feature = "component-model-async")]
++pub struct SharedCaller {
++    /// The component instance's context.
++    pub vmctx: NonNull<VMComponentContext>,
++    /// The component instance, if the running store is the component's own.
++    pub instance: Option<Instance>,
++}
++
+ /// Runtime representation of a component instance and all state necessary for
+ /// the instance itself.
+ ///
+@@ -553,6 +562,83 @@ impl ComponentInstance {
+         }
+     }
+ 
++    /// greent patch: as `enter_host_from_wasm`, for the `shared` builtins
++    /// of shared-everything-threads, which wasm running in another store may
++    /// call (an instance shared through `Config::pinned_store_context`). The
++    /// store is the one running the wasm, and nothing takes the component
++    /// instance mutably unless that store is the component's
++    /// (`SharedCaller::instance`).
++    ///
++    /// # Safety
++    ///
++    /// As for `enter_host_from_wasm`.
++    #[cfg(feature = "component-model-async")]
++    pub unsafe fn enter_host_shared<R>(
++        vmctx: NonNull<VMComponentContext>,
++        f: impl FnOnce(&mut dyn VMStore, SharedCaller) -> R,
++    ) -> R::Abi
++    where
++        R: HostResult,
++    {
++        // SAFETY: per this function's contract; the store pointer and the id
++        // never change after instantiation.
++        let (owner, id) = unsafe {
++            let ptr = Self::from_vmctx(vmctx);
++            (ptr.as_ref().store.0, ptr.as_ref().id)
++        };
++        // SAFETY: called from wasm, which runs on behalf of this store.
++        let running = unsafe { crate::store::StoreOpaque::running_pinned_store() }.unwrap_or(owner);
++        // SAFETY: the running store is this thread's to use.
++        let store = unsafe { &mut *running.as_ptr() };
++        let instance = core::ptr::addr_eq(running.as_ptr(), owner.as_ptr())
++            .then(|| Instance::from_wasmtime(store, id));
++        let caller = SharedCaller { vmctx, instance };
++        // SAFETY: as in `enter_host_from_wasm`.
++        unsafe {
++            catch_unwind_and_record_trap(store, CallKind::Component, |store| f(store, caller))
++        }
++    }
++
++    /// greent patch: the function at `func_idx` in the funcref table
++    /// `table_idx` of the component instance at `vmctx`, checked against the
++    /// start function type `func_ty`, for `thread.spawn-indirect shared` from
++    /// any store. Reads only what instantiation wrote, and the table, which a
++    /// shared spawn's validation made shared.
++    ///
++    /// # Safety
++    ///
++    /// `vmctx` must be a live component instance's.
++    #[cfg(feature = "component-model-async")]
++    pub unsafe fn shared_spawn_target(
++        vmctx: NonNull<VMComponentContext>,
++        table_idx: RuntimeTableIndex,
++        func_idx: u32,
++        func_ty: wasmtime_environ::ModuleInternedTypeIndex,
++    ) -> Result<NonNull<crate::runtime::vm::VMFuncRef>> {
++        // SAFETY: per this function's contract.
++        let component = unsafe { Self::from_vmctx(vmctx).as_ref() };
++        let Some(expected) = component.component().signatures().shared_type(func_ty) else {
++            crate::bail_bug!("thread.spawn-indirect start function type should be registered");
++        };
++        let import = component.runtime_table(table_idx);
++        // SAFETY: the table's instance lives as long as the component's, and
++        // with `pinned_store_context` its tables are not lazily initialized.
++        let table = unsafe {
++            vm::Instance::from_vmctx(import.vmctx.as_non_null())
++                .as_ref()
++                .get_defined_table(import.index)
++        };
++        let callee = table
++            .get_func(u64::from(func_idx))?
++            .flatten()
++            .ok_or(crate::Trap::ThreadNewIndirectUninitialized)?;
++        // SAFETY: a table's funcrefs are valid.
++        if unsafe { callee.as_ref().type_index } != expected {
++            bail!(crate::Trap::ThreadNewIndirectInvalidType);
++        }
++        Ok(callee)
++    }
++
+     /// Returns the `InstanceId` associated with the `vmctx` provided.
+     ///
+     /// # Safety
 diff --git a/crates/wasmtime/src/runtime/vm/component/libcalls.rs b/crates/wasmtime/src/runtime/vm/component/libcalls.rs
-index 0021a78..4a39b20 100644
+index 0021a78..148adbd 100644
 --- a/crates/wasmtime/src/runtime/vm/component/libcalls.rs
 +++ b/crates/wasmtime/src/runtime/vm/component/libcalls.rs
-@@ -1317,6 +1317,60 @@ fn thread_new_indirect(
+@@ -8,6 +8,8 @@ use crate::component::concurrent::WaitResult;
+ use crate::prelude::*;
+ #[cfg(feature = "component-model-async")]
+ use crate::runtime::component::concurrent::{ResourcePair, ResumeThread, SuspensionTarget};
++#[cfg(feature = "component-model-async")]
++use crate::runtime::vm::component::SharedCaller;
+ use crate::runtime::vm::component::{ComponentInstance, VMComponentContext};
+ use crate::runtime::vm::{HostResultHasUnwindSentinel, VMStore, VmSafe};
+ use core::cell::Cell;
+@@ -87,6 +89,7 @@ mod trampolines {
+     use super::{ComponentInstance, VMComponentContext};
+     use core::ptr::NonNull;
+ 
++    #[allow(unused_macro_rules, reason = "the shared builtins need component-model-async")]
+     macro_rules! shims {
+         (
+             $(
+@@ -105,7 +108,7 @@ mod trampolines {
+                         $(shims!(@validate_param $pname $param);)*
+ 
+                         let ret = unsafe {
+-                            ComponentInstance::enter_host_from_wasm(vmctx, |store, instance| {
++                            shims!(@enter $name vmctx |store, instance| {
+                                 shims!(@invoke $name(store, instance,) $($pname)*)
+                             })
+                         };
+@@ -122,6 +125,20 @@ mod trampolines {
+             )*
+         );
+ 
++        // greent patch: the `shared` builtins may run in another store.
++        (@enter thread_spawn_indirect_shared $vmctx:ident $f:expr) => (
++            ComponentInstance::enter_host_shared($vmctx, $f)
++        );
++        (@enter thread_spawn_ref_shared $vmctx:ident $f:expr) => (
++            ComponentInstance::enter_host_shared($vmctx, $f)
++        );
++        (@enter thread_available_parallelism_shared $vmctx:ident $f:expr) => (
++            ComponentInstance::enter_host_shared($vmctx, $f)
++        );
++        (@enter $name:ident $vmctx:ident $f:expr) => (
++            ComponentInstance::enter_host_from_wasm($vmctx, $f)
++        );
++
+         // Helper macro to convert a 2-tuple automatically when the last
+         // parameter is a `ptr_size` argument.
+         (@convert_ret $ret:ident) => ($ret);
+@@ -1317,6 +1334,147 @@ fn thread_new_indirect(
      )
  }
  
@@ -412,9 +842,171 @@ index 0021a78..4a39b20 100644
 +    Ok(1)
 +}
 +
++/// greent patch: `thread.available-parallelism shared`.
++#[cfg(feature = "component-model-async")]
++fn thread_available_parallelism_shared(
++    store: &mut dyn VMStore,
++    _caller: SharedCaller,
++) -> Result<u32> {
++    Ok(store
++        .shared_thread_spawner
++        .as_ref()
++        .map_or(1, |s| s.available_parallelism()))
++}
++
++/// greent patch: `thread.spawn-ref shared`.
++#[cfg(feature = "component-model-async")]
++unsafe fn thread_spawn_ref_shared(
++    store: &mut dyn VMStore,
++    caller: SharedCaller,
++    caller_instance: u32,
++    func_ref: *mut u8,
++    context: u32,
++) -> Result<u32> {
++    let func_ref = NonNull::new(func_ref.cast::<crate::runtime::vm::VMFuncRef>())
++        .ok_or(crate::Trap::ThreadNewIndirectUninitialized)?;
++    // SAFETY: the reference came from wasm running in this store.
++    unsafe { spawn_shared(store, caller, caller_instance, func_ref, context) }
++}
++
++/// greent patch: `thread.spawn-indirect shared`.
++#[cfg(feature = "component-model-async")]
++fn thread_spawn_indirect_shared(
++    store: &mut dyn VMStore,
++    caller: SharedCaller,
++    caller_instance: u32,
++    func_ty_id: u32,
++    func_table_idx: u32,
++    func_idx: u32,
++    context: u32,
++) -> Result<u32> {
++    // SAFETY: the context is of the component instance whose builtin this is.
++    let func_ref = unsafe {
++        ComponentInstance::shared_spawn_target(
++            caller.vmctx,
++            RuntimeTableIndex::from_u32(func_table_idx),
++            func_idx,
++            wasmtime_environ::ModuleInternedTypeIndex::from_u32(func_ty_id),
++        )?
++    };
++    // SAFETY: a table entry of this component's.
++    unsafe { spawn_shared(store, caller, caller_instance, func_ref, context) }
++}
++
++/// greent patch: a thread in parallel through the store's spawner if it has
++/// one and the function's core instance can be shared; else a cooperative
++/// thread of the component's store, if this is it.
++///
++/// # Safety
++///
++/// `func_ref` must be a valid function reference of this engine.
++#[cfg(feature = "component-model-async")]
++unsafe fn spawn_shared(
++    store: &mut dyn VMStore,
++    caller: SharedCaller,
++    caller_instance: u32,
++    func_ref: NonNull<crate::runtime::vm::VMFuncRef>,
++    context: u32,
++) -> Result<u32> {
++    if let Some(spawner) = store.shared_thread_spawner.clone()
++        // SAFETY: per this function's contract.
++        && let Some(thread) = unsafe { crate::component::SharedThread::new(func_ref, context as i32) }
++    {
++        let index = spawner.spawn(thread)?;
++        ensure!(index > 0, "a shared thread's index must be positive");
++        return Ok(index);
++    }
++    let Some(instance) = caller.instance else {
++        bail!("a thread in another store cannot spawn a thread that is not shared")
++    };
++    let thread = store.component_async_store().thread_new_ref(
++        instance,
++        RuntimeComponentInstanceIndex::from_u32(caller_instance),
++        func_ref,
++        context as i32,
++    )?;
++    thread_resume_later(store, instance, caller_instance, thread)?;
++    Ok(thread)
++}
++
  #[cfg(feature = "component-model-async")]
  fn thread_resume_later(
      store: &mut dyn VMStore,
+diff --git a/crates/wasmtime/src/runtime/vm/instance.rs b/crates/wasmtime/src/runtime/vm/instance.rs
+index fef6591..321b534 100644
+--- a/crates/wasmtime/src/runtime/vm/instance.rs
++++ b/crates/wasmtime/src/runtime/vm/instance.rs
+@@ -144,6 +144,12 @@ pub struct Instance {
+     /// cross-thread stuff used in `InstancePre`)
+     store: Option<VMStoreRawPtr>,
+ 
++    /// greent patch: what other stores need to run this instance's shared
++    /// functions in parallel (`component::SharedThread`), set once after a
++    /// component instantiated it.
++    #[cfg(feature = "component-model-async")]
++    shared_thread_start: crate::sync::OnceLock<Arc<crate::component::SharedInstanceStart>>,
++
+     /// Additional context used by compiled wasm code. This field is last, and
+     /// represents a dynamically-sized array that extends beyond the nominal
+     /// end of the struct (similar to a flexible array member).
+@@ -151,6 +157,18 @@ pub struct Instance {
+ }
+ 
+ impl Instance {
++    /// greent patch: see the `shared_thread_start` field.
++    #[cfg(feature = "component-model-async")]
++    pub(crate) fn shared_thread_start(&self) -> Option<&Arc<crate::component::SharedInstanceStart>> {
++        self.shared_thread_start.get()
++    }
++
++    /// greent patch: see the `shared_thread_start` field.
++    #[cfg(feature = "component-model-async")]
++    pub(crate) fn set_shared_thread_start(&self, start: Arc<crate::component::SharedInstanceStart>) {
++        self.shared_thread_start.get_or_init(|| start);
++    }
++
+     /// Creates a new owned instance handle from `req`.
+     ///
+     /// The runtime memory/table data structures must have been previously
+@@ -209,6 +227,8 @@ impl Instance {
+             #[cfg(feature = "wmemcheck")]
+             wmemcheck_state,
+             store: None,
++            #[cfg(feature = "component-model-async")]
++            shared_thread_start: crate::sync::OnceLock::new(),
+             vmctx: OwnedVMContext::new(),
+         })?;
+ 
+diff --git a/crates/wasmtime/src/sync_nostd.rs b/crates/wasmtime/src/sync_nostd.rs
+index 5c94a7e..96f6a6b 100644
+--- a/crates/wasmtime/src/sync_nostd.rs
++++ b/crates/wasmtime/src/sync_nostd.rs
+@@ -60,7 +60,7 @@ impl<T> OnceLock<T> {
+         self.try_init(f)
+     }
+ 
+-    fn get(&self) -> Option<&T> {
++    pub fn get(&self) -> Option<&T> {
+         if self.state.load(Ordering::Acquire) == INITIALIZED {
+             // SAFETY: State is INITIALIZED, so val has been written
+             Some(unsafe { (*self.val.get()).assume_init_ref() })
+diff --git a/crates/wasmtime/src/sync_std.rs b/crates/wasmtime/src/sync_std.rs
+index 71ee534..ed9d728 100644
+--- a/crates/wasmtime/src/sync_std.rs
++++ b/crates/wasmtime/src/sync_std.rs
+@@ -24,6 +24,12 @@ impl<T> OnceLock<T> {
+         self.0.get_or_init(f)
+     }
+ 
++    #[inline]
++    #[allow(dead_code, reason = "used by some features only")]
++    pub fn get(&self) -> Option<&T> {
++        self.0.get()
++    }
++
+     #[inline]
+     pub fn get_or_try_init<E>(&self, f: impl FnOnce() -> Result<T, E>) -> Result<&T, E> {
+         self.0.get_or_try_init(f)
 diff --git a/tests/misc_testsuite/component-model-threading/spawn.wast b/tests/misc_testsuite/component-model-threading/spawn.wast
 new file mode 100644
 index 0000000..bb5d479
