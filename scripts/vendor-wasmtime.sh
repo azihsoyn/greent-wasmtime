@@ -143,6 +143,7 @@ apply . wasmtime-shared-everything-threads-2.patch
 apply . wasmtime-shared-gc-heap.patch
 # The component model's shared-everything-threads builtins (docs/17 stage 4):
 # thread.spawn-ref and thread.spawn-indirect as cooperative threads, and
-# thread.available-parallelism; wast also reads thread.available-parallelism.
+# thread.available-parallelism; wasm-tools reads their `shared` immediate and
+# wast also reads thread.available-parallelism.
 apply . wasmtime-component-spawn.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"

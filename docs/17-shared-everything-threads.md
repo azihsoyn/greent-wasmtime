@@ -184,7 +184,10 @@ Wasmtime は component の協調スレッド（`thread.new-indirect` など、WA
 - `thread.spawn-ref`：新しい libcall が関数の参照（`VMFuncRef` のポインタ）を受け取る。型は検証で決まっているので、`thread.new-indirect` がする型の確認は要らない。null なら `thread.new-indirect` の空の要素と同じ trap にする
 - `thread.available-parallelism`：1 を返す。spawn したスレッドは呼んだストアの中で 1 本ずつ動くので、並列に動くのは 1 本
 - wast は `thread.available_parallelism`（下線）しか読めなかった。component model の文面の書き方（`thread.available-parallelism`）も読めるようにした
-- wasmparser は、3 つの組み込み関数の型を必ず shared な関数型にする（仕様の `shared?` を読まない）。core モジュールは shared な型で import する
+- 仕様の `shared?` を読むようにした。バイナリ形式では opcode の直後に 1 バイト（0x00 か 0x01）が入るが、wasmparser 0.264 はこのバイトを読まず、型を必ず shared にしていた（仕様どおりのバイナリを読み間違える）
+  - `shared` があるときだけ、組み込み関数の型と spawn する関数 `$ft` を shared にする。無いときはどちらも shared でない
+  - `thread.spawn-indirect` の table も `shared` に合わせる。仕様の文面は table を常に shared としているが、shared な table には shared でない関数を入れられない
+  - どちらの spawn も協調スレッドになる
 
 ### greent での扱い
 
@@ -236,6 +239,6 @@ greent は既定で 1 つのインスタンスをすべてのスレッドで共�
 - 止まっているストアが入れ子の activation（ホスト → wasm → ホスト → wasm）の途中で、fiber が中断していない（別のワーカーで待っている）ときは、いちばん新しい activation しか辿らない。greent のスレッドは入れ子にならない
 - ホストが作った `externref` の中身の表はストアごとのまま。ホストから渡した `externref` を別のスレッドで読むと別のものになる（greent はホストから `externref` を渡さない）
 - component の spawn は協調スレッドで、`shared` の spawn でも並列に動かない。component のインスタンスはストアに属していて、別のストア（別の OS スレッド）から呼ぶ仕組みが無い。並列にするには、core モジュールの共有インスタンス（docs/09）と同じことを component のインスタンスでする必要がある
-- 仕様の `shared?`（spawn を協調にするかプリエンプティブにするか）は wasmparser が読まない。どちらも協調スレッドになる
+- `shared` を付けた spawn もプリエンプティブにならない（ひとつ上の項目と同じ理由）
 - waitqueue のキーはプロセス全体で 2³¹−1 個までで、使い回さない（GC オブジェクトにすれば、段階 2b の回収で使い回せる）
 - 要素セグメントの `shared` はテキスト形式では裸のキーワード（`(elem shared ...)`）にした。提案の文面はまだ書き方を決めていない
