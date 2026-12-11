@@ -41,6 +41,25 @@ impl WasiView for Host {
 /// Runs the component's `wasi:cli/run` and returns the exit code: the WASI 0.3
 /// one if the component exports it, else the WASI 0.2 one.
 pub fn run(bytes: &[u8], args: &ComponentArgs) -> wasmtime::Result<i32> {
+    if has_shared_spawns(bytes)
+        && let Some(code) = run_with(bytes, args, true)?
+    {
+        return Ok(code);
+    }
+    Ok(run_with(bytes, args, false)?.expect("only the pinned store context is refused"))
+}
+
+/// Whether the error is the pinned store context's refusal (of this target,
+/// or of a component whose instances it cannot hold in one store).
+fn pinned_refusal(e: &wasmtime::Error) -> bool {
+    format!("{e:?}").contains("pinned_store_context")
+}
+
+/// As `run`, with `shared` spawns in parallel if `parallel`. `None` if the
+/// pinned store context, which that needs, refused the component before it
+/// ran: it then runs with cooperative threads.
+fn run_with(bytes: &[u8], args: &ComponentArgs, parallel: bool) -> wasmtime::Result<Option<i32>> {
+    let refused = |e: wasmtime::Error| if parallel && pinned_refusal(&e) { Ok(None) } else { Err(e) };
     let mut config = Config::new();
     config.wasm_component_model(true).wasm_component_model_async(true);
     // shared-everything-threads' thread.spawn-ref / spawn-indirect run as
@@ -54,12 +73,17 @@ pub fn run(bytes: &[u8], args: &ComponentArgs) -> wasmtime::Result<i32> {
         .shared_memory(true)
         .wasm_function_references(true)
         .wasm_gc(true);
-    let parallel = has_shared_spawns(bytes);
     if parallel {
         config.pinned_store_context(true);
     }
-    let engine = Engine::new(&config)?;
-    let component = Component::new(&engine, bytes)?;
+    let engine = match Engine::new(&config) {
+        Ok(engine) => engine,
+        Err(e) => return refused(e),
+    };
+    let component = match Component::new(&engine, bytes) {
+        Ok(component) => component,
+        Err(e) => return refused(e),
+    };
     let mut linker = Linker::new(&engine);
     // A 0.3 program built by Rust's wasm32-wasip2 target imports 0.2 too.
     wasmtime_wasi::p2::add_to_linker_async(&mut linker)?;
@@ -98,15 +122,18 @@ pub fn run(bytes: &[u8], args: &ComponentArgs) -> wasmtime::Result<i32> {
     }
     // wasmtime-wasi's host functions run on tokio.
     let result = wasmtime_wasi::runtime::in_tokio(async {
-        let instance = linker.instantiate_async(&mut store, &component).await?;
-        if let Ok(command) = wasmtime_wasi::p3::bindings::Command::new(&mut store, &instance) {
-            store.run_concurrent(async |store| command.wasi_cli_run().call_run(store).await).await?
+        let instance = match linker.instantiate_async(&mut store, &component).await {
+            Ok(instance) => instance,
+            Err(e) => return refused(e).map(|_| None),
+        };
+        Ok(Some(if let Ok(command) = wasmtime_wasi::p3::bindings::Command::new(&mut store, &instance) {
+            store.run_concurrent(async |store| command.wasi_cli_run().call_run(store).await).await??
         } else {
             wasmtime_wasi::p2::bindings::Command::new(&mut store, &instance)?
                 .wasi_cli_run()
                 .call_run(&mut store)
-                .await
-        }
+                .await?
+        }))
     });
     // Threads still running end with the process, as native threads do when
     // main returns; their instance must outlive them.
@@ -114,10 +141,11 @@ pub fn run(bytes: &[u8], args: &ComponentArgs) -> wasmtime::Result<i32> {
         std::mem::forget(store);
     }
     match result {
-        Ok(Ok(())) => Ok(0),
-        Ok(Err(())) => Ok(1),
+        Ok(None) => Ok(None),
+        Ok(Some(Ok(()))) => Ok(Some(0)),
+        Ok(Some(Err(()))) => Ok(Some(1)),
         Err(e) => match e.downcast_ref::<I32Exit>() {
-            Some(exit) => Ok(exit.0),
+            Some(exit) => Ok(Some(exit.0)),
             None => Err(e),
         },
     }
