@@ -63,7 +63,7 @@ index 51a84f5..65abda6 100644
              | Trampoline::ThreadSuspend { instance, .. }
              | Trampoline::ThreadYield { instance, .. }
 diff --git a/crates/cranelift/src/func_environ.rs b/crates/cranelift/src/func_environ.rs
-index 7c879a3..c1f9e5f 100644
+index 7c879a3..e98a24a 100644
 --- a/crates/cranelift/src/func_environ.rs
 +++ b/crates/cranelift/src/func_environ.rs
 @@ -596,6 +596,24 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
@@ -91,6 +91,150 @@ index 7c879a3..c1f9e5f 100644
          let inline = u32::try_from(wasmtime_environ::NUM_THREAD_GLOBALS).unwrap();
          if slot < inline {
              let offset = u32::from(wasmtime_environ::PtrSize::vm_store_context(&self.offsets.ptr).thread_globals())
+@@ -1041,6 +1059,24 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
+         self.module.tables[index]
+     }
+ 
++    /// greent patch: whether reading an element of `index` after its bounds
++    /// check needs a fence. Other threads grow a shared table under the
++    /// pinned store context: they write the new elements, then the size with
++    /// release ordering. Without the Spectre guard, which makes the element's
++    /// address depend on the size, a weakly ordered CPU may read the element
++    /// before the size, and see it as it was before the growth. x86 keeps
++    /// loads in order.
++    pub(crate) fn shared_table_read_needs_fence(&self, index: TableIndex) -> bool {
++        let table = self.module.tables[index];
++        self.tunables.pinned_store_context
++            && table.shared
++            && Some(table.limits.min) != table.limits.max
++            && !matches!(
++                self.isa.triple().architecture,
++                target_lexicon::Architecture::X86_64 | target_lexicon::Architecture::X86_64h
++            )
++    }
++
+     /// Cast the value to I64 and sign extend if necessary.
+     ///
+     /// Returns the value casted to I64.
+@@ -3213,12 +3249,31 @@ impl FuncEnvironment<'_> {
+         // entries. Given that this table isn't shared, however, this is fine
+         // because no other wasm instructions (or embedder code) can execute in
+         // this window.
+-        let table_grow = self.builtin_functions.table_grow(pos.func);
+-        let call_inst = self.call_builtin(
+-            &mut pos,
+-            table_grow,
+-            &[table_vmctx, defined_table_index, delta64],
+-        );
++        // greent patch: threads of other stores may read a shared table
++        // between the growth and the fill, so the host fills it in
++        // (`table_grow_shared`) before the new size is published.
++        let shared = self.tunables.pinned_store_context
++            && table.shared
++            && table.ref_type.heap_type.top() != WasmHeapTopType::Cont;
++        let call_inst = if shared {
++            let init64 = match pos.func.dfg.value_type(init_value) {
++                ir::types::I64 => init_value,
++                _ => pos.ins().uextend(ir::types::I64, init_value),
++            };
++            let table_grow = self.builtin_functions.table_grow_shared(pos.func);
++            self.call_builtin(
++                &mut pos,
++                table_grow,
++                &[table_vmctx, defined_table_index, delta64, init64],
++            )
++        } else {
++            let table_grow = self.builtin_functions.table_grow(pos.func);
++            self.call_builtin(
++                &mut pos,
++                table_grow,
++                &[table_vmctx, defined_table_index, delta64],
++            )
++        };
+         let result = builder.func.dfg.first_result(call_inst);
+         let result_idx =
+             self.convert_pointer_to_index_type(builder.cursor(), result, index_type, false);
+@@ -3244,16 +3299,18 @@ impl FuncEnvironment<'_> {
+         builder.ins().brif(failed, done_block, &[], fill_block, &[]);
+ 
+         builder.switch_to_block(fill_block);
+-        self.translate_entity_fill(
+-            builder,
+-            CheckedEntity::Table {
+-                table: table_index,
+-                initialized: Initialized::No,
+-            },
+-            result_idx,
+-            init_value,
+-            delta,
+-        )?;
++        if !shared {
++            self.translate_entity_fill(
++                builder,
++                CheckedEntity::Table {
++                    table: table_index,
++                    initialized: Initialized::No,
++                },
++                result_idx,
++                init_value,
++                delta,
++            )?;
++        }
+         self.post_translate_bulk_op(builder, fuel)?;
+ 
+         builder.ins().jump(done_block, &[]);
+@@ -5081,6 +5138,12 @@ impl FuncEnvironment<'_> {
+         // speculatively wrapped around past its overflow trap, in which case
+         // `end64` may look in-bounds. That's detected by the wrapped sum being
+         // less than one of its operands.
++        if let CheckedEntity::Table { table, .. } = entity
++            && !entity.spectre_mitigations_enabled(self)
++            && self.shared_table_read_needs_fence(table)
++        {
++            builder.ins().fence();
++        }
+         let spectre_oob = if entity.spectre_mitigations_enabled(self) {
+             Some(match idx_type {
+                 IndexType::I32 => oob,
+diff --git a/crates/cranelift/src/translate/table.rs b/crates/cranelift/src/translate/table.rs
+index 9555709..2adbe31 100644
+--- a/crates/cranelift/src/translate/table.rs
++++ b/crates/cranelift/src/translate/table.rs
+@@ -82,6 +82,10 @@ impl TableData {
+ 
+         if !spectre_mitigations_enabled {
+             env.trapnz(pos, oob, crate::TRAP_TABLE_OUT_OF_BOUNDS);
++            // greent patch: see `shared_table_read_needs_fence`.
++            if env.shared_table_read_needs_fence(table_index) {
++                pos.ins().fence();
++            }
+         }
+ 
+         // Convert `index` to `addr_ty`.
+diff --git a/crates/environ/src/builtin.rs b/crates/environ/src/builtin.rs
+index b1ee614..4f28832 100644
+--- a/crates/environ/src/builtin.rs
++++ b/crates/environ/src/builtin.rs
+@@ -20,6 +20,11 @@ macro_rules! foreach_builtin_function {
+             // Grows `table` by `delta` elements, returning the destination
+             // address that new elements should be written at.
+             table_grow(vmctx: vmctx, table: u32, delta: u64) -> pointer;
++            // greent patch: grows the shared `table` by `delta` elements set
++            // to `init` (a function reference's address or a GC reference,
++            // zero-extended) before other threads can see them, returning the
++            // old size; for the pinned store context.
++            table_grow_shared(vmctx: vmctx, table: u32, delta: u64, init: u64) -> pointer;
+             // Returns an index for wasm's `memory.atomic.notify` instruction.
+             #[cfg(feature = "threads")]
+             memory_atomic_notify(vmctx: vmctx, memory: u32, addr: u64, count: u32) -> u64;
+@@ -431,6 +436,7 @@ impl BuiltinFunctionIndex {
+             // Growth-related functions return -2 as a sentinel.
+             (@get memory_grow pointer) => (TrapSentinel::NegativeTwo);
+             (@get table_grow pointer) => (TrapSentinel::NegativeTwo);
++            (@get table_grow_shared pointer) => (TrapSentinel::NegativeTwo);
+ 
+             // Atomics-related functions return a negative value to indicate a trap.
+             (@get memory_atomic_notify u64) => (TrapSentinel::Negative);
 diff --git a/crates/environ/src/compile/module_environ.rs b/crates/environ/src/compile/module_environ.rs
 index 74148a5..0c08438 100644
 --- a/crates/environ/src/compile/module_environ.rs
@@ -1511,16 +1655,17 @@ index fef6591..7187844 100644
                  let index = DefinedGlobalIndex::new(i);
                  instance.global_ptr(index).write(VMGlobalDefinition::new());
 diff --git a/crates/wasmtime/src/runtime/vm/libcalls.rs b/crates/wasmtime/src/runtime/vm/libcalls.rs
-index 6e95b15..766cbcc 100644
+index 6e95b15..d094ea7 100644
 --- a/crates/wasmtime/src/runtime/vm/libcalls.rs
 +++ b/crates/wasmtime/src/runtime/vm/libcalls.rs
-@@ -443,6 +443,19 @@ unsafe fn table_grow(
+@@ -443,6 +443,20 @@ unsafe fn table_grow(
      delta: u64,
  ) -> Result<TableGrowResult> {
      let defined_table_index = DefinedTableIndex::from_u32(defined_table_index);
-+    // greent patch: threads of other stores may be reading a shared table
-+    // while it grows, and growing moves its elements. With the pinned store
-+    // context its growth fails instead, which `table.grow` may.
++    // greent patch: with the pinned store context, wasm grows shared tables
++    // with `table_grow_shared`, except tables of continuations, which have no
++    // room taken up front: growing would move their elements while threads of
++    // other stores read them, so it fails instead, which `table.grow` may.
 +    if store.engine().tunables().pinned_store_context
 +        && let Some(vmctx) = store.pinned_host_vmctx
 +    {
@@ -1534,7 +1679,80 @@ index 6e95b15..766cbcc 100644
      let object = Growable::Table(instance, defined_table_index);
      let growth = match store.rr_growth_begin(object, delta)? {
          // Replay fails the growth without attempting it, as it failed when
-@@ -901,12 +914,45 @@ fn memory_atomic_notify(
+@@ -526,6 +540,72 @@ unsafe fn table_grow(
+     Ok(TableGrowResult(result.map(AllocationSize)))
+ }
+ 
++/// greent patch: one shared table grows at a time, in any store.
++static SHARED_TABLE_GROWTH: crate::sync::Mutex<()> = crate::sync::Mutex::new(());
++
++/// greent patch: implementation of `table.grow` on a shared table with the
++/// pinned store context. Threads of other stores may read the table at any
++/// time, so the new elements get `init` before the table's size in its
++/// `VMTableDefinition` covers them, and the size is stored with release
++/// ordering. The table took its room when it was created
++/// (`SHARED_TABLE_ROOM`), so its elements do not move.
++unsafe fn table_grow_shared(
++    store: &mut dyn VMStore,
++    _instance: InstanceId,
++    defined_table_index: u32,
++    delta: u64,
++    init: u64,
++) -> Result<TableGrowResult> {
++    use crate::runtime::vm::{TableElementType, VMFuncRef};
++    use core::pin::Pin;
++    use core::ptr::NonNull;
++    let index = DefinedTableIndex::from_u32(defined_table_index);
++    let vmctx = store
++        .pinned_host_vmctx
++        .expect("set by enter_host_from_wasm with the pinned store context");
++    let _growth = SHARED_TABLE_GROWTH.lock();
++    // SAFETY: the vmctx is of the instance defining the table, which
++    // outlives this call. Every store reaches its shared tables through
++    // `table_grow_shared`, under the lock, to change them; the instance's
++    // other state is not touched.
++    let mut instance = unsafe {
++        Pin::new_unchecked(vm::Instance::from_vmctx(vmctx.as_non_null()).as_mut())
++    };
++    // As for shared memories, the store's resource limiter is not asked: it
++    // could suspend this thread while it holds the lock.
++    let table = instance.as_mut().get_defined_table_mut(index);
++    let Some(new_size) = vm::assert_ready(table.grow_check(None, delta))? else {
++        return Ok(TableGrowResult(None));
++    };
++    // SAFETY: the new elements are filled in below, before they are published.
++    let Some(old_size) = (unsafe { table.grow_unchecked(None, new_size)? }) else {
++        return Ok(TableGrowResult(None));
++    };
++    let start = u64::try_from(old_size).unwrap();
++    match table.element_type() {
++        TableElementType::Func => {
++            let init = NonNull::new(usize::try_from(init).unwrap() as *mut VMFuncRef);
++            table.fill_func(start, init, delta)?;
++        }
++        TableElementType::GcRef => {
++            let init = VMGcRef::from_raw_u32(u32::try_from(init).unwrap());
++            table.fill_gc_ref(store.optional_gc_store_mut(), start, init.as_ref(), delta)?;
++        }
++        TableElementType::Cont => unreachable!("continuation tables take no room up front"),
++    }
++    let def = table.vmtable();
++    let ptr = instance.table_ptr(index);
++    // SAFETY: the instance's `VMTableDefinition`; the base did not move, and
++    // other threads read the size without the lock.
++    unsafe {
++        debug_assert_eq!(ptr.as_ref().base, def.base);
++        let current = &raw mut (*ptr.as_ptr()).current_elements;
++        core::sync::atomic::AtomicUsize::from_ptr(current)
++            .store(def.current_elements, core::sync::atomic::Ordering::Release);
++    }
++    Ok(TableGrowResult(Some(AllocationSize(old_size))))
++}
++
+ fn passive_elem_segment_len(
+     store: &mut dyn VMStore,
+     instance: InstanceId,
+@@ -901,12 +981,45 @@ fn memory_atomic_notify(
      count: u32,
  ) -> Result<u32, Trap> {
      let memory = DefinedMemoryIndex::from_u32(memory_index);
@@ -1580,7 +1798,7 @@ index 6e95b15..766cbcc 100644
  // Implementation of `memory.atomic.wait32` for locally defined memories.
  #[cfg(feature = "threads")]
  fn memory_atomic_wait32(
-@@ -916,9 +962,30 @@ fn memory_atomic_wait32(
+@@ -916,9 +1029,30 @@ fn memory_atomic_wait32(
      addr_index: u64,
      expected: u32,
      timeout: u64,
@@ -1612,7 +1830,7 @@ index 6e95b15..766cbcc 100644
      Ok(store
          .instance_mut(instance)
          .get_defined_memory_mut(memory)
-@@ -934,15 +1001,56 @@ fn memory_atomic_wait64(
+@@ -934,15 +1068,56 @@ fn memory_atomic_wait64(
      addr_index: u64,
      expected: u64,
      timeout: u64,
@@ -1670,7 +1888,7 @@ index 6e95b15..766cbcc 100644
  // `waitqueue.new` (shared-everything-threads).
  #[cfg(feature = "threads")]
  fn waitqueue_new(_store: &mut dyn VMStore, _instance: InstanceId) -> Result<u32, Trap> {
-@@ -1006,6 +1114,8 @@ fn waitqueue_wait(
+@@ -1006,6 +1181,8 @@ fn waitqueue_wait(
      let key = waitqueue::key(queue)?;
      let timeout = (timeout as i64 >= 0).then(|| Duration::from_nanos(timeout));
      let Some(parker) = store.waitqueue_parker.clone() else {
@@ -1696,6 +1914,82 @@ index c732529..8cebeb4 100644
      /// Implementation of `memory.atomic.notify` for this shared memory.
      pub fn atomic_notify(&self, addr_index: u64, count: u32) -> Result<u32, Trap> {
          let ptr = validate_atomic_addr(&self.0.def.0, addr_index, 4, 4)?;
+diff --git a/crates/wasmtime/src/runtime/vm/table.rs b/crates/wasmtime/src/runtime/vm/table.rs
+index 40fddce..2def45e 100644
+--- a/crates/wasmtime/src/runtime/vm/table.rs
++++ b/crates/wasmtime/src/runtime/vm/table.rs
+@@ -284,7 +284,15 @@ pub(crate) fn wasm_to_table_type(ty: WasmRefType) -> TableElementType {
+     }
+ }
+ 
+-/// Allocate dynamic table elements of the given length.
++/// greent patch: the most elements a shared table of an engine with
++/// `pinned_store_context` makes room for when it is created, so that growing
++/// it never moves its elements: threads of other stores read them without
++/// the table's owner knowing. The room is zeroed memory from the global
++/// allocator, which the OS maps as it is touched.
++pub(crate) const SHARED_TABLE_ROOM: usize = 1 << 24;
++
++/// Allocate dynamic table elements of the given length (greent patch: with
++/// room for `capacity` of them).
+ ///
+ /// Relies on the fact that our tables' elements are initialized to `None`,
+ /// which is represented by zero, to allocate pre-zeroed memory from the global
+@@ -294,7 +302,13 @@ pub(crate) fn wasm_to_table_type(ty: WasmRefType) -> TableElementType {
+ ///
+ /// Should only ever be called with a `T` that is a table element type and where
+ /// `Option<T>`'s `None` variant is represented with zero.
+-unsafe fn alloc_dynamic_table_elements<T>(len: usize) -> Result<TryVec<Option<T>>> {
++unsafe fn alloc_dynamic_table_elements<T>(
++    len: usize,
++    capacity: usize,
++) -> Result<TryVec<Option<T>>> {
++    debug_assert!(len <= capacity);
++    let len_wanted = len;
++    let len = capacity;
+     debug_assert!(
+         unsafe {
+             core::mem::MaybeUninit::<Option<T>>::zeroed()
+@@ -323,7 +337,7 @@ unsafe fn alloc_dynamic_table_elements<T>(len: usize) -> Result<TryVec<Option<T>
+         return Err(OutOfMemory::new(size).into());
+     }
+ 
+-    let elems = unsafe { TryVec::<Option<T>>::from_raw_parts(ptr.cast(), len, len) };
++    let elems = unsafe { TryVec::<Option<T>>::from_raw_parts(ptr.cast(), len_wanted, len) };
+     debug_assert!(elems.iter().all(|e| e.is_none()));
+ 
+     Ok(elems)
+@@ -336,15 +350,27 @@ impl Table {
+         tunables: &Tunables,
+         limiter: Option<&mut StoreResourceLimiter<'_>>,
+     ) -> Result<Self> {
+-        let (minimum, maximum) = Self::limit_new(ty, limiter).await?;
++        let (minimum, mut maximum) = Self::limit_new(ty, limiter).await?;
++        // greent patch: a shared table takes its room up front, and that room
++        // is as far as it grows (`SHARED_TABLE_ROOM`).
++        let capacity = if ty.shared
++            && tunables.pinned_store_context
++            && wasm_to_table_type(ty.ref_type) != TableElementType::Cont
++        {
++            let room = maximum.unwrap_or(usize::MAX).min(SHARED_TABLE_ROOM).max(minimum);
++            maximum = Some(room);
++            room
++        } else {
++            minimum
++        };
+         match wasm_to_table_type(ty.ref_type) {
+             TableElementType::Func => Ok(Self::from(DynamicFuncTable {
+-                elements: unsafe { alloc_dynamic_table_elements(minimum)? },
++                elements: unsafe { alloc_dynamic_table_elements(minimum, capacity)? },
+                 maximum,
+                 lazy_init: tunables.table_lazy_init,
+             })),
+             TableElementType::GcRef => Ok(Self::from(DynamicGcRefTable {
+-                elements: unsafe { alloc_dynamic_table_elements(minimum)? },
++                elements: unsafe { alloc_dynamic_table_elements(minimum, capacity)? },
+                 maximum,
+             })),
+             TableElementType::Cont => {
 diff --git a/crates/wasmtime/src/sync_nostd.rs b/crates/wasmtime/src/sync_nostd.rs
 index 5c94a7e..96f6a6b 100644
 --- a/crates/wasmtime/src/sync_nostd.rs

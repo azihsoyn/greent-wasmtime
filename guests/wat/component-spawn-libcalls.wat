@@ -2,8 +2,8 @@
 ;; libcalls of its core instance, which the component's store owns: it waits on
 ;; (until notified, with a value not expected, until a timeout) and notifies
 ;; shared memory, fills, copies, initializes and grows it, and
-;; uses a shared table. Growing a shared table fails (-1): threads of other
-;; stores may be reading it. run exits 0 when every result is as expected.
+;; uses and grows a shared table. run exits 0 when every result is as
+;; expected.
 (component
   (core module $Core
     (type $start (shared (func (param i32))))
@@ -36,7 +36,9 @@
       (table.copy $t $t (i32.const 0) (i32.const 1) (i32.const 1))
       (call $check (i32.eqz (ref.is_null (table.get $t (i32.const 0)))))
       (call $check (i32.eq (table.size $t) (i32.const 4)))
-      (call $check (i32.eq (table.grow $t (ref.null (shared func)) (i32.const 1)) (i32.const -1)))
+      (call $check (i32.eq (table.grow $t (ref.func $check) (i32.const 1)) (i32.const 4)))
+      (call $check (i32.eq (table.size $t) (i32.const 5)))
+      (call $check (i32.eqz (ref.is_null (table.get $t (i32.const 4)))))
       ;; Word 4: run waits for it.
       (i32.atomic.store (i32.const 4) (i32.const 1))
       (drop (memory.atomic.notify (i32.const 4) (i32.const 1))))
