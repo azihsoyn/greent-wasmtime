@@ -208,6 +208,7 @@ The function a `shared` spawn runs is shared, so it can reach only shared state:
 - Only when the component has a `shared` spawn does greent turn on the pinned store context and give the store a spawner. The spawner runs each thread on an OS thread of its own, in a new store, and gives that store the spawner too (for spawns from spawned threads).
   - Thread indices start at 2^30, so they do not collide with the indices of the component store's cooperative threads.
   - `thread.available-parallelism shared` returns the number of CPUs.
+  - When the pinned store context refuses the component (a target without the pinned register, or two or more core instances with a shared memory and mutable globals, which one store cannot hold), greent builds it again without the pinned store context and runs it with cooperative threads. The refusal comes before `wasi:cli/run` (creating the engine and the component, and instantiating), but when it comes partway through instantiation, the start functions of core instances created before it run again.
   - A parallel thread's trap stops the whole component instance, as the spec says: greent prints the error and ends the process with exit status 1, as for a trap of the main thread.
   - Threads still running when `wasi:cli/run` returns end with the process, as native threads do when main returns, so the component's store is not freed.
 - Cooperative threads (spawns without `shared`, or of a core instance that cannot be shared) run when their parent stops, for example in `thread.yield`. A parent that waits without stopping makes no progress.
@@ -250,6 +251,7 @@ A module that uses exceptions runs on a shared instance with a shared GC heap wh
 - `tests/misc_testsuite/component-model-threading/spawn.wast`: three threads each from `spawn-indirect` and `spawn-ref` all run while the parent calls `thread.yield`; `available-parallelism` is 1; spawning a null reference traps.
 - `guests/wat/component-spawn.wat` (`scripts/check.sh`): through greent's CLI, `wasi:cli/run` spawns 8 threads and checks their sum. Its core instance has no memory, so it cannot be shared and the threads are cooperative.
 - `guests/wat/component-spawn-parallel.wat` (`scripts/check.sh`): 8 threads of `shared` spawns wait, without calling `thread.yield`, until all 8 have started. Cooperative threads never get past that, so it ends only if they run in parallel. Thread 1 spawns one more from its own thread.
+- `guests/wat/component-spawn-fallback.wat` (`scripts/check.sh`): two core instances with a shared memory and a mutable global. The pinned store context refuses it, so it runs with cooperative threads, and the two globals stay apart.
 - `guests/wat/component-spawn-trap.wat` (`scripts/check.sh`): a thread of a `shared` spawn traps while `wasi:cli/run` waits forever. The run ends at once with exit status 1.
 - Wasmtime's whole wast suite (1,678 tests) and greent's spec_wast (592) pass.
 
@@ -258,6 +260,7 @@ A module that uses exceptions runs on a shared instance with a shared GC heap wh
 - A module whose shared heap is collected runs with epoch checks, slower than with async preemption (the difference in docs/10). One thread collects while every thread waits.
 - A stopped store in the middle of nested activations (host → wasm → host → wasm) whose fiber is not suspended (it waits on another worker) has only its youngest activation traced. greent's threads do not nest.
 - The table of host data behind `externref`s stays per store, so an `externref` the host created reads as something else on another thread (greent gives the guest no `externref`s).
+- The pinned store context holds only one core instance with per-thread mutable globals in a store. A component with two or more gets cooperative threads for its `shared` spawns.
 - A `shared` spawn runs in parallel only when the function's core instance can be shared. Functions of a core instance without a memory, or that needs a GC heap, run as cooperative threads.
 - Waitqueue keys are limited to 2³¹−1 per process and never reused (as GC objects, stage 2b's collection could reuse them).
 - The text form of a shared element segment is a bare keyword (`(elem shared ...)`); the proposal has not settled the syntax yet.

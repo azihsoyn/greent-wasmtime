@@ -258,6 +258,14 @@ if [ $? -ne 0 ]; then
   fails=$((fails + 1))
   echo "FAIL component-spawn-parallel:"; show "$out"
 fi
+# The pinned store context refuses this component; it runs with cooperative
+# threads instead.
+runs=$((runs + 1))
+out=$(run guests/wat/component-spawn-fallback.wat)
+if [ $? -ne 0 ]; then
+  fails=$((fails + 1))
+  echo "FAIL component-spawn-fallback:"; show "$out"
+fi
 # A thread of a `shared` spawn traps while run waits forever: the run must
 # fail at once, with the trap.
 runs=$((runs + 1))
