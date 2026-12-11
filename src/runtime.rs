@@ -1290,8 +1290,11 @@ async fn new_thread_instance(shared: &'static Shared, main: Option<Arc<MainStore
         .as_ref()
         .and_then(|e| instance.get_module_export(&mut store, e))
         .and_then(wasmtime::Extern::into_func)
-        .ok_or_else(|| wasmtime::Error::msg("failed to find function export `wasi_thread_start`"))?
-        .typed::<(i32, i32), ()>(&store)?;
+        .ok_or_else(|| wasmtime::Error::msg("no function export `wasi_thread_start` of type (i32, i32) -> ()"))?;
+    // SAFETY: `ThreadExports::new` checked the export's type in the module
+    // this instance was made from. `typed` would check it again for every
+    // instance, raising and dropping a reference count all workers share.
+    let start = unsafe { wasmtime::TypedFunc::new_unchecked(&store, start) };
     let stack_pointer = exports
         .stack_pointer
         .as_ref()
@@ -1310,6 +1313,7 @@ async fn new_thread_instance(shared: &'static Shared, main: Option<Arc<MainStore
 
 /// See `Shared::thread_exports`.
 struct ThreadExports {
+    /// `wasi_thread_start`, if it has type `(i32, i32) -> ()`.
     start: Option<wasmtime::ModuleExport>,
     stack_pointer: Option<wasmtime::ModuleExport>,
     /// The globals exported with `RESET_GLOBAL_PREFIX`, in export order.
@@ -1324,7 +1328,14 @@ impl ThreadExports {
             .filter_map(|e| module.get_export_index(e.name()))
             .collect();
         ThreadExports {
-            start: module.get_export_index("wasi_thread_start"),
+            start: module
+                .get_export("wasi_thread_start")
+                .and_then(|ty| ty.func().cloned())
+                .filter(|ty| {
+                    ty.params().map(|p| p.matches(&wasmtime::ValType::I32)).eq([true, true])
+                        && ty.results().len() == 0
+                })
+                .and_then(|_| module.get_export_index("wasi_thread_start")),
             stack_pointer: module.get_export_index(STACK_POINTER_EXPORT),
             reset_globals,
         }
