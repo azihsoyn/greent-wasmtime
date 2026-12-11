@@ -1,12 +1,11 @@
-;; A component with a `shared` spawn whose two core instances both have a
-;; shared memory and a mutable global. The pinned store context, which
-;; parallel threads need, holds one such instance per store and refuses it,
-;; so greent runs it with cooperative threads instead. Exits 0 when the two
+;; A component with a `shared` spawn whose two core instances both have
+;; `thread_local` globals. The pinned store context, which parallel threads
+;; need, holds per-thread globals of one instance per store and refuses it, so
+;; greent runs it with cooperative threads instead. Exits 0 when the two
 ;; globals stay apart.
 (component
   (core module $A
-    (memory 1 1 shared)
-    (global $g (mut i32) (i32.const 1))
+    (global $g (thread_local mut i32) (i32.const 0))
     (func (export "set") (global.set $g (i32.const 7)))
     (func (export "get") (result i32) (global.get $g)))
   (core instance $a (instantiate $A))
@@ -16,15 +15,12 @@
     (import "" "spawn-ref" (func $spawn-ref (type $spawn-ref-ty)))
     (import "a" "set" (func $aset))
     (import "a" "get" (func $aget (result i32)))
-    (memory 1 1 shared)
-    (global $h (mut i32) (i32.const 100))
+    (global $h (thread_local mut i32) (i32.const 0))
     (func $worker (type $start))
     (elem declare func $worker)
-    ;; 0 ok: A's global and B's global stay apart.
     (func (export "run") (result i32)
       (call $aset)
-      (if (i32.ne (global.get $h) (i32.const 100)) (then (return (i32.const 1))))
-      (if (i32.ne (call $aget) (i32.const 7)) (then (return (i32.const 1))))
+      (if (i32.ne (global.get $h) (i32.const 0)) (then (return (i32.const 1))))
       (global.set $h (i32.const 5))
       (if (i32.ne (call $aget) (i32.const 7)) (then (return (i32.const 1))))
       (i32.const 0)))

@@ -62,6 +62,54 @@ index 51a84f5..65abda6 100644
              | Trampoline::ThreadResumeLater { instance, .. }
              | Trampoline::ThreadSuspend { instance, .. }
              | Trampoline::ThreadYield { instance, .. }
+diff --git a/crates/environ/src/compile/module_environ.rs b/crates/environ/src/compile/module_environ.rs
+index 74148a5..0c08438 100644
+--- a/crates/environ/src/compile/module_environ.rs
++++ b/crates/environ/src/compile/module_environ.rs
+@@ -451,6 +451,13 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
+         }
+     }
+ 
++    /// greent patch: translates a core module of a component (see
++    /// `Module::component_core`).
++    pub fn in_component(mut self) -> Self {
++        self.result.module.component_core = true;
++        self
++    }
++
+     /// Translate a wasm module using this environment.
+     ///
+     /// This function will translate the `data` provided with `parser`,
+@@ -692,9 +699,11 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
+                 // greent patch: only modules that can run on several threads
+                 // (some memory, all of it shared) keep per-thread globals.
+                 // Memories, imported or defined, precede the global section.
++                // In a component only `thread_local` ones are.
+                 let memories = &self.result.module.memories;
++                let component_core = self.result.module.component_core;
+                 let per_thread_globals =
+-                    !memories.is_empty() && memories.values().all(|m| m.shared);
++                    !component_core && !memories.is_empty() && memories.values().all(|m| m.shared);
+ 
+                 for entry in globals {
+                     let wasmparser::Global { ty, init_expr } = entry?;
+@@ -710,7 +719,7 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
+                     let index = self.result.module.globals.push(ty)?;
+                     let defined_index = self.result.module.defined_global_index(index).unwrap();
+                     // A shared global is one value for every thread.
+-                    if ty.mutability && !ty.shared && per_thread_globals {
++                    if ty.mutability && !ty.shared && (per_thread_globals || (component_core && ty.thread_local)) {
+                         self.result.module.thread_globals.push(defined_index)?;
+                     }
+                     // greent patch: a null GC reference is the raw value 0,
+@@ -928,6 +937,7 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
+                 // writes its tables keeps them per thread.
+                 if self.tunables.pinned_store_context
+                     && !self.result.module.per_thread_tables
++                    && !self.result.module.component_core
+                     && !self.result.module.memories.is_empty()
+                     && self.result.module.memories.values().all(|m| m.shared)
+                 {
 diff --git a/crates/environ/src/component.rs b/crates/environ/src/component.rs
 index bdc963e..4de9dfb 100644
 --- a/crates/environ/src/component.rs
@@ -197,7 +245,7 @@ index 6d47163..ed11b2b 100644
          | ThreadSuspend { instance, .. }
          | ThreadYield { instance, .. }
 diff --git a/crates/environ/src/component/translate.rs b/crates/environ/src/component/translate.rs
-index d6a8eec..2b5d85a 100644
+index d6a8eec..9352bbd 100644
 --- a/crates/environ/src/component/translate.rs
 +++ b/crates/environ/src/component/translate.rs
 @@ -314,6 +314,21 @@ enum LocalInitializer<'data> {
@@ -275,6 +323,26 @@ index d6a8eec..2b5d85a 100644
                              }
                          }
                          wasmparser::CanonicalFunction::ThreadResumeLater => {
+@@ -1427,6 +1473,7 @@ impl<'a, 'data> Translator<'a, 'data> {
+                     self.types.module_types_builder(),
+                     static_module_index,
+                 )
++                .in_component()
+                 .translate(
+                     parser,
+                     component
+diff --git a/crates/environ/src/component/translate/adapt.rs b/crates/environ/src/component/translate/adapt.rs
+index 2cf386b..828e4b1 100644
+--- a/crates/environ/src/component/translate/adapt.rs
++++ b/crates/environ/src/component/translate/adapt.rs
+@@ -240,6 +240,7 @@ impl<'data> Translator<'_, 'data> {
+                 self.types.module_types_builder(),
+                 static_module_index,
+             )
++            .in_component()
+             .translate(Parser::new(0), wasm)
+             .context("failed to validate a fused adapter module")?;
+ 
 diff --git a/crates/environ/src/component/translate/inline.rs b/crates/environ/src/component/translate/inline.rs
 index 98147ea..243c681 100644
 --- a/crates/environ/src/component/translate/inline.rs
@@ -317,6 +385,48 @@ index 98147ea..243c681 100644
                      },
                  ));
                  frame.funcs.push((*func, dfg::CoreDef::Trampoline(index)));
+diff --git a/crates/environ/src/module.rs b/crates/environ/src/module.rs
+index 9553342..8dbf9f3 100644
+--- a/crates/environ/src/module.rs
++++ b/crates/environ/src/module.rs
+@@ -341,6 +341,13 @@ pub struct Module {
+     /// are per store: the `VMStoreContext`'s `thread_tables` points at their
+     /// `VMTableDefinition`s.
+     pub per_thread_tables: bool,
++
++    /// greent patch: a core module of a component. Only shared functions run
++    /// on other threads (shared-everything-threads' `shared` spawns), and
++    /// validation keeps them off unshared state, so only `thread_local`
++    /// globals are per thread, tables never are, and an instance can be
++    /// shared whatever its memories.
++    pub component_core: bool,
+ }
+ 
+ /// Initialization routines for creating an instance, encompassing imports,
+@@ -421,6 +428,7 @@ impl Module {
+             tags: Default::default(),
+             thread_globals: Default::default(),
+             per_thread_tables: false,
++            component_core: false,
+         }
+     }
+ 
+@@ -795,6 +803,7 @@ impl TypeTrace for Module {
+             tags,
+             thread_globals: _,
+             per_thread_tables: _,
++            component_core: _,
+         } = self;
+ 
+         for t in types.values().copied() {
+@@ -852,6 +861,7 @@ impl TypeTrace for Module {
+             tags,
+             thread_globals: _,
+             per_thread_tables: _,
++            component_core: _,
+         } = self;
+ 
+         for t in types.values_mut() {
 diff --git a/crates/wasmtime/src/runtime/component/concurrent.rs b/crates/wasmtime/src/runtime/component/concurrent.rs
 index d033f0b..17064b1 100644
 --- a/crates/wasmtime/src/runtime/component/concurrent.rs
@@ -584,6 +694,19 @@ index e04a783..a874e76 100644
          let mut template = self.id.get_mut(store).thread_template()?;
          template.modules = store.shareable_modules();
          Ok(template)
+diff --git a/crates/wasmtime/src/runtime/module.rs b/crates/wasmtime/src/runtime/module.rs
+index 0c0023c..5d24640 100644
+--- a/crates/wasmtime/src/runtime/module.rs
++++ b/crates/wasmtime/src/runtime/module.rs
+@@ -688,7 +688,7 @@ impl Module {
+         );
+         let env = self.env_module();
+         ensure!(
+-            !env.memories.is_empty() && env.memories.values().all(|m| m.shared),
++            env.component_core || (!env.memories.is_empty() && env.memories.values().all(|m| m.shared)),
+             "a shared instance needs a memory, and every memory must be shared"
+         );
+         // A spawned thread's store starts its per-thread globals from these
 diff --git a/crates/wasmtime/src/runtime/store.rs b/crates/wasmtime/src/runtime/store.rs
 index 0c95ac4..e60a77d 100644
 --- a/crates/wasmtime/src/runtime/store.rs
