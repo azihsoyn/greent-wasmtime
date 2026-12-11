@@ -3,12 +3,14 @@
 //! shared-everything-threads' `shared` spawns, which run in parallel, one OS
 //! thread each (docs/17).
 
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Weak};
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::time::Duration;
 use wasmtime::component::{Component, Linker, ResourceTable, SharedThread, SharedThreadSpawner};
 use wasmtime::{Config, Engine, Store};
 use wasmtime_wasi::{FsPerms, I32Exit, WasiCtx, WasiCtxView, WasiView};
-use wasmparser::{CanonicalFunction, Parser, Payload};
+use wasmparser::{CanonicalFunction, CompositeInnerType, Parser, Payload};
 
 /// What the command line gives a component.
 #[derive(Default)]
@@ -73,8 +75,15 @@ fn run_with(bytes: &[u8], args: &ComponentArgs, parallel: bool) -> wasmtime::Res
         .shared_memory(true)
         .wasm_function_references(true)
         .wasm_gc(true);
+    // Parallel threads see each other's GC objects through one heap, which
+    // only the copying collector can share; a collection stops every store at
+    // an epoch check.
+    let shared_gc = parallel && uses_gc(bytes);
     if parallel {
         config.pinned_store_context(true);
+    }
+    if shared_gc {
+        config.collector(wasmtime::Collector::Copying).epoch_interruption(true);
     }
     let engine = match Engine::new(&config) {
         Ok(engine) => engine,
@@ -112,16 +121,30 @@ fn run_with(bytes: &[u8], args: &ComponentArgs, parallel: bool) -> wasmtime::Res
             table.set_max_capacity(max);
         }
     }
+    let gc = if shared_gc {
+        let heap = wasmtime::SharedGcHeap::new(&engine, SHARED_GC_HEAP_SIZE)?;
+        let gate = Arc::new(GcGate::default());
+        let (stopper, stop_engine) = (gate.clone(), engine.clone());
+        heap.set_stop_the_world(Arc::new(move |collect: &mut dyn FnMut()| {
+            stopper.stop_the_world(&stop_engine, collect);
+        }));
+        gate.attach(&mut store, &heap)?;
+        Some((heap, gate))
+    } else {
+        None
+    };
     let spawner = Arc::new_cyclic(|me| Spawner {
         engine: engine.clone(),
         me: me.clone(),
         next: AtomicU32::new(0),
+        gc: gc.clone(),
     });
     if parallel {
         store.set_shared_thread_spawner(spawner.clone());
     }
     // wasmtime-wasi's host functions run on tokio.
-    let result = wasmtime_wasi::runtime::in_tokio(async {
+    let gate = gc.as_ref().map(|(_, gate)| gate.clone());
+    let result = wasmtime_wasi::runtime::in_tokio(gated(gate, async {
         let instance = match linker.instantiate_async(&mut store, &component).await {
             Ok(instance) => instance,
             Err(e) => return refused(e).map(|_| None),
@@ -134,7 +157,7 @@ fn run_with(bytes: &[u8], args: &ComponentArgs, parallel: bool) -> wasmtime::Res
                 .call_run(&mut store)
                 .await?
         }))
-    });
+    }));
     // Threads still running end with the process, as native threads do when
     // main returns; their instance must outlive them.
     if Arc::strong_count(&spawner) > 1 {
@@ -175,6 +198,9 @@ struct Spawner {
     engine: Engine,
     me: Weak<Spawner>,
     next: AtomicU32,
+    /// The run's shared GC heap and the gate that stops the stores for its
+    /// collections, if a core module uses GC.
+    gc: Option<(wasmtime::SharedGcHeap, Arc<GcGate>)>,
 }
 
 impl SharedThreadSpawner for Spawner {
@@ -184,8 +210,25 @@ impl SharedThreadSpawner for Spawner {
         std::thread::Builder::new().name(format!("wasm-thread-{index}")).spawn(move || {
             let mut store = Store::new(&me.engine, ());
             store.set_shared_thread_spawner(me.clone());
+            let gate = match &me.gc {
+                Some((heap, gate)) => match gate.attach(&mut store, heap) {
+                    Ok(()) => Some(gate),
+                    Err(e) => {
+                        eprintln!("Error: {e:?}");
+                        std::process::exit(1);
+                    }
+                },
+                None => None,
+            };
+            // Counted as running wasm from here, but for its waits.
+            if let Some(gate) = gate {
+                gate.enter();
+            }
             // SAFETY: `run` keeps the component's store while threads run.
             let result = unsafe { thread.prepare(&mut store) }.and_then(|(func, arg)| func.call(&mut store, arg));
+            if let Some(gate) = gate {
+                gate.leave();
+            }
             // A trap ends the component instance, and with it every thread
             // and the run, as a trap of the main thread does.
             if let Err(e) = result {
@@ -199,4 +242,133 @@ impl SharedThreadSpawner for Spawner {
     fn available_parallelism(&self) -> u32 {
         std::thread::available_parallelism().map_or(1, |n| n.get() as u32)
     }
+}
+
+/// Whether a core module of the component uses GC objects (struct or array
+/// types, or exception tags), which need a GC heap.
+fn uses_gc(bytes: &[u8]) -> bool {
+    Parser::new(0).parse_all(bytes).any(|payload| match payload {
+        Ok(Payload::TypeSection(types)) => types.into_iter().any(|group| {
+            group.is_ok_and(|group| {
+                group.types().any(|t| matches!(t.composite_type.inner, CompositeInnerType::Struct(_) | CompositeInnerType::Array(_)))
+            })
+        }),
+        Ok(Payload::TagSection(_)) => true,
+        _ => false,
+    })
+}
+
+/// Bytes the run's shared GC heap maps (its two semi-spaces).
+const SHARED_GC_HEAP_SIZE: usize = 1 << 30;
+
+/// How often a collection that waits for stores to stop moves the epoch on.
+const GC_STOP_POLL: Duration = Duration::from_micros(100);
+
+/// Stops every store of a run for a collection of its shared GC heap. A store
+/// counts as running while it may run wasm: the component's store while its
+/// future is polled, a parallel thread's store while its thread runs. It stops
+/// at an epoch check, in a wait, or waiting in an allocation for another
+/// store's collection; in each its wasm frames are in its store context, which
+/// the collection traces. The component's store between polls has its frames
+/// on suspended fibers, which the collection traces too.
+#[derive(Default)]
+struct GcGate {
+    running: AtomicUsize,
+    /// A collection is waiting for the stores to stop, or running.
+    pending: AtomicBool,
+    lock: Mutex<()>,
+    changed: Condvar,
+}
+
+impl GcGate {
+    /// Gives `store` the shared heap, and stops it for collections at its
+    /// epoch checks and in its waits.
+    fn attach<T: 'static>(self: &Arc<Self>, store: &mut Store<T>, heap: &wasmtime::SharedGcHeap) -> wasmtime::Result<()> {
+        store.set_shared_gc_heap(heap)?;
+        store.set_blocking_hook(Arc::new(GateBlocking(self.clone())));
+        // Only a collection moves the epoch on.
+        store.set_epoch_deadline(1);
+        let gate = self.clone();
+        store.epoch_deadline_callback(move |_| {
+            if gate.pending.load(Ordering::SeqCst) {
+                gate.leave();
+                gate.enter();
+            }
+            Ok(wasmtime::UpdateDeadline::Continue(1))
+        });
+        Ok(())
+    }
+
+    /// The store may run wasm again, after any collection.
+    fn enter(&self) {
+        loop {
+            self.running.fetch_add(1, Ordering::SeqCst);
+            if !self.pending.load(Ordering::SeqCst) {
+                return;
+            }
+            self.leave();
+            self.wait_for_collection();
+        }
+    }
+
+    fn leave(&self) {
+        if self.running.fetch_sub(1, Ordering::SeqCst) == 1 && self.pending.load(Ordering::SeqCst) {
+            let _held = self.lock.lock().unwrap();
+            self.changed.notify_all();
+        }
+    }
+
+    fn wait_for_collection(&self) {
+        let mut held = self.lock.lock().unwrap();
+        while self.pending.load(Ordering::SeqCst) {
+            held = self.changed.wait(held).unwrap();
+        }
+    }
+
+    /// Called from an allocation of a running store.
+    fn stop_the_world(&self, engine: &Engine, collect: &mut dyn FnMut()) {
+        self.leave();
+        if self.pending.swap(true, Ordering::SeqCst) {
+            // Another store's collection; the allocation is tried again.
+            self.wait_for_collection();
+        } else {
+            {
+                let mut held = self.lock.lock().unwrap();
+                while self.running.load(Ordering::SeqCst) != 0 {
+                    engine.increment_epoch();
+                    held = self.changed.wait_timeout(held, GC_STOP_POLL).unwrap().0;
+                }
+            }
+            collect();
+            let _held = self.lock.lock().unwrap();
+            self.pending.store(false, Ordering::SeqCst);
+            self.changed.notify_all();
+        }
+        self.enter();
+    }
+}
+
+struct GateBlocking(Arc<GcGate>);
+
+impl wasmtime::BlockingHook for GateBlocking {
+    fn blocking(&self) {
+        self.0.leave();
+    }
+
+    fn unblocked(&self) {
+        self.0.enter();
+    }
+}
+
+/// `future`, counted in `gate` as a running store while it is polled.
+async fn gated<F: Future>(gate: Option<Arc<GcGate>>, future: F) -> F::Output {
+    let Some(gate) = gate else { return future.await };
+    let mut future = std::pin::pin!(future);
+    std::future::poll_fn(|cx| {
+        gate.enter();
+        let poll = future.as_mut().poll(cx);
+        gate.leave();
+        poll
+    })
+    .await
 }
