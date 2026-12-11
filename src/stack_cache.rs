@@ -11,6 +11,7 @@ use std::ops::Range;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
+use crossbeam_deque::{Injector, Steal};
 use parking_lot::Mutex;
 use wasmtime::{StackCreator, StackMemory};
 
@@ -53,9 +54,37 @@ impl RawStack {
     }
 }
 
+/// Free stacks, in a queue without a lock: threads are spawned and end on
+/// every worker at once, and a lock here serialized them.
 #[derive(Default)]
 pub struct StackCache {
-    free: Mutex<Vec<RawStack>>,
+    free: Injector<RawStack>,
+}
+
+/// Free stacks of another size looked at before mapping a new one.
+const MAX_MISMATCHED: usize = 4;
+
+impl StackCache {
+    fn take(&self, usable: usize) -> Option<RawStack> {
+        let mut other = Vec::new();
+        let found = loop {
+            match self.free.steal() {
+                Steal::Success(s) if s.total - s.guard == usable => break Some(s),
+                Steal::Success(s) => {
+                    other.push(s);
+                    if other.len() == MAX_MISMATCHED {
+                        break None;
+                    }
+                }
+                Steal::Empty => break None,
+                Steal::Retry => {}
+            }
+        };
+        for s in other {
+            self.free.push(s);
+        }
+        found
+    }
 }
 
 pub struct CachedStackCreator(pub Arc<StackCache>);
@@ -71,11 +100,7 @@ unsafe impl StackCreator for CachedStackCreator {
     fn new_stack(&self, size: usize, zeroed: bool) -> wasmtime::Result<Box<dyn StackMemory>> {
         let page = page_size();
         let usable = size.div_ceil(page) * page;
-        let reused = {
-            let mut free = self.0.free.lock();
-            free.iter().rposition(|s| s.total - s.guard == usable).map(|i| free.swap_remove(i))
-        };
-        let raw = match reused {
+        let raw = match self.0.take(usable) {
             Some(raw) => {
                 if zeroed {
                     let (p, len) = raw.usable();
@@ -84,10 +109,13 @@ unsafe impl StackCreator for CachedStackCreator {
                 }
                 raw
             }
-            None => RawStack::map(usable, page)?,
+            None => {
+                let raw = RawStack::map(usable, page)?;
+                let (p, len) = raw.usable();
+                LIVE.lock().insert(p as usize + len, p as usize);
+                raw
+            }
         };
-        let (p, len) = raw.usable();
-        LIVE.lock().insert(p as usize + len, p as usize);
         Ok(Box::new(CachedStack { raw: Some(raw), cache: self.0.clone() }))
     }
 }
@@ -124,14 +152,13 @@ unsafe impl StackMemory for CachedStack {
 impl Drop for CachedStack {
     fn drop(&mut self) {
         if let Some(raw) = self.raw.take() {
-            let (p, len) = raw.usable();
-            LIVE.lock().remove(&(p as usize + len));
-            self.cache.free.lock().push(raw);
+            self.cache.free.push(raw);
         }
     }
 }
 
-/// Usable range of every stack handed out and not yet dropped, keyed by its top.
+/// Usable range of every stack ever mapped, keyed by its top. Stacks stay
+/// mapped, and a free one holds no parked fiber, so none is ever removed.
 static LIVE: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
 
 /// wasmtime-fiber keeps a suspended fiber's stack pointer in the word 16 bytes
