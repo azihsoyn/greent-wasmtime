@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use wasmtime::{
     AsContextMut, Caller, Engine, ExternType, InstancePre, Linker, Module, SharedMemory, Store, StoreLimits, StoreLimitsBuilder,
-    CallHook, UpdateDeadline, Val,
+    UpdateDeadline, Val,
 };
 
 use greent_wasi::{BoxFuture, GuestMemory, WasiCtx, WasiCtxBuilder, WasiView};
@@ -535,8 +535,6 @@ pub struct Host {
     seen_wake: u64,
     /// Applied when `Shared::max_memory_size` is set.
     limits: StoreLimits,
-    /// Counted in `Shared::gc_gate` as running wasm.
-    in_wasm: bool,
 }
 
 impl Host {
@@ -867,11 +865,19 @@ impl Shared {
 }
 
 /// docs/17, stage 2b: lets one store collect the run's shared GC heap while
-/// every other store is outside wasm or stopped in a call out of it (a host
-/// call, an epoch yield, a waitqueue wait), where its frames have stack maps.
+/// every other store is stopped where a collection can trace its frames:
+/// - parked: its thread's task is not being polled, so its fiber is suspended
+///   and its activations are saved on the fiber, or
+/// - waiting in `stop_the_world` for another store's collection, inside an
+///   allocation's libcall, with its newest activation in its store context.
+///
+/// A store between the two (its fiber suspending or resuming) is counted as
+/// running: Wasmtime moves the activation between the store context and the
+/// fiber then. Fiber handoff, which resumes other stores' fibers inside one
+/// poll, is off in such runs.
 #[derive(Default)]
 struct GcGate {
-    /// Stores running wasm, libcalls included.
+    /// Thread tasks being polled, less those waiting in `stop_the_world`.
     in_wasm: AtomicUsize,
     /// A collection is waiting for the other stores to stop, or running.
     pending: AtomicBool,
@@ -909,14 +915,25 @@ impl GcGate {
 
     /// From an allocation that found the heap full: run `collect` once every
     /// other store has stopped. If another store is collecting, wait for it
-    /// instead; the allocation is retried either way. The allocating store
-    /// has left the gate: Wasmtime runs the allocation's libcall as a host
-    /// call (`CallHook::CallingHost`) in an async store.
+    /// instead; the allocation is retried either way.
     fn stop_the_world(&self, engine: &wasmtime::Engine, collect: &mut dyn FnMut()) {
+        // Outside a thread's task (no other store can run yet then) the store
+        // was not counted.
+        let counted = POLLING_THREAD_TASK.get();
+        if counted {
+            self.leave();
+        }
         if self.pending.swap(true, Ordering::SeqCst) {
             self.wait_for_collection();
-            return;
+        } else {
+            self.collect(engine, collect);
         }
+        if counted {
+            self.enter();
+        }
+    }
+
+    fn collect(&self, engine: &wasmtime::Engine, collect: &mut dyn FnMut()) {
         {
             let mut held = self.lock.lock().unwrap();
             while self.in_wasm.load(Ordering::SeqCst) != 0 {
@@ -930,6 +947,51 @@ impl GcGate {
         let _held = self.lock.lock().unwrap();
         self.pending.store(false, Ordering::SeqCst);
         self.changed.notify_all();
+    }
+}
+
+thread_local! {
+    /// This OS thread is polling a thread's task, counted in `GcGate::in_wasm`.
+    static POLLING_THREAD_TASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Counts a thread's task as running while it is polled (see `GcGate`).
+struct PollingThreadTask<'a>(&'a GcGate);
+
+impl<'a> PollingThreadTask<'a> {
+    fn new(gate: &'a GcGate) -> Self {
+        gate.enter();
+        POLLING_THREAD_TASK.set(true);
+        PollingThreadTask(gate)
+    }
+}
+
+impl Drop for PollingThreadTask<'_> {
+    fn drop(&mut self) {
+        POLLING_THREAD_TASK.set(false);
+        self.0.leave();
+    }
+}
+
+/// A thread's task (its store's whole life on the executor), counted by `gate`
+/// while it is polled.
+async fn gated<F: Future>(gate: &GcGate, task: F) -> F::Output {
+    let mut task = std::pin::pin!(task);
+    std::future::poll_fn(|cx| {
+        let _polling = PollingThreadTask::new(gate);
+        task.as_mut().poll(cx)
+    })
+    .await
+}
+
+impl Shared {
+    /// Spawns the task of a thread (a store), gated if the run collects the
+    /// shared GC heap.
+    fn spawn_thread_task(&'static self, task: impl Future<Output = ()> + Send + 'static) {
+        match &self.gc_gate {
+            Some(gate) => self.backend.spawn(gated(gate, task)),
+            None => self.backend.spawn(task),
+        }
     }
 }
 
@@ -950,17 +1012,9 @@ impl wasmtime::WaitqueueParker for RunWaitqueues {
         let shared = self.0;
         Box::pin(async move {
             let waiter = WaiterHandle::new();
-            let gate = shared.gc_gate.as_ref();
             // Under the shard lock, which `stop` takes after setting the flag.
-            // Called once; past it, the wait no longer reads the guest's data
-            // and is a safepoint for a collection.
-            let check = move || {
-                let r = !shared.stopped.load(Ordering::Relaxed) && still_expected();
-                gate.inspect(|g| g.leave());
-                r
-            };
+            let check = move || !shared.stopped.load(Ordering::Relaxed) && still_expected();
             let r = shared.waitqueues.wait(waiter.get(), key, check, timeout).await;
-            gate.inspect(|g| g.enter());
             if shared.stopped.load(Ordering::Relaxed) {
                 return Err(stopped_error());
             }
@@ -993,7 +1047,6 @@ fn new_store(shared: &'static Shared, tid: i32, thread: Option<ThreadState>, rol
         role,
         seen_wake,
         limits,
-        in_wasm: false,
     };
     let mut store = Store::new(&shared.engine, host);
     if let Some(heap) = &shared.gc_heap {
@@ -1005,19 +1058,6 @@ fn new_store(shared: &'static Shared, tid: i32, thread: Option<ThreadState>, rol
         // The memory is shared: each store sees its whole size.
         store.limiter(|host| &mut host.limits);
     }
-    if shared.gc_gate.is_some() {
-        // Host calls are where a collection may find this store stopped.
-        store.call_hook(|mut s, hook| {
-            let host = s.data_mut();
-            let gate = host.shared.gc_gate.as_ref().expect("set with the hook");
-            let in_wasm = matches!(hook, CallHook::CallingWasm | CallHook::ReturningFromHost);
-            if in_wasm != host.in_wasm {
-                host.in_wasm = in_wasm;
-                if in_wasm { gate.enter() } else { gate.leave() }
-            }
-            Ok(())
-        });
-    }
     store.set_epoch_deadline(1);
     store.epoch_deadline_callback(|mut s| {
         let host = s.data_mut();
@@ -1026,18 +1066,6 @@ fn new_store(shared: &'static Shared, tid: i32, thread: Option<ThreadState>, rol
             return Err(stopped_error());
         }
         host.local.preemptions += 1;
-        // Epoch callbacks also come in host calls, which have left the gate.
-        if let Some(gate) = host.shared.gc_gate.as_ref().filter(|_| host.in_wasm) {
-            // A yield at an epoch check is a safepoint for a collection.
-            return Ok(UpdateDeadline::YieldCustom(
-                1,
-                Box::pin(async move {
-                    gate.leave();
-                    yield_global().await;
-                    gate.enter();
-                }),
-            ));
-        }
         Ok(UpdateDeadline::YieldCustom(1, Box::pin(yield_global())))
     });
     store
@@ -1079,7 +1107,7 @@ fn spawn_thread(caller: &mut Caller<'_, Host>, start_arg: i32) -> wasmtime::Resu
         (None, Some(start)) => start.main.upgrade(),
         _ => None,
     };
-    shared.backend.spawn(async move {
+    shared.spawn_thread_task(async move {
         let mut state = state;
         if shared.stopped.load(Ordering::Relaxed) {
             return shared.thread_ended(state);
@@ -1162,7 +1190,7 @@ fn spawn_aside(
     }
     let tid = shared.next_tid.fetch_add(1, Ordering::Relaxed);
     shared.stats.threads_spawned.fetch_add(1, Ordering::Relaxed);
-    shared.backend.spawn(async move {
+    shared.spawn_thread_task(async move {
         let mut store = new_store(shared, tid, Some(thread), Role::Aside(Some(tx)));
         let mut globals = Vec::new();
         let result = Box::pin(async {
@@ -1739,7 +1767,7 @@ fn launch(
     }
 
     let main_shared = shared;
-    shared.backend.spawn(async move {
+    shared.spawn_thread_task(async move {
         let main_store = Arc::new(MainStore(parking_lot::Mutex::new(None)));
         let mut results = Vec::new();
         let result = async {
