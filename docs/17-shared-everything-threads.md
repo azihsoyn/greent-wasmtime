@@ -212,6 +212,7 @@ Wasmtime は component の協調スレッド（`thread.new-indirect` など、WA
   - 読む側は大きさを読んでから要素を読む。table のアクセスにかかる Spectre のガード（既定で有効）が要素のアドレスを大きさに依存させるので、順番が入れ替わる CPU でもこの順に読む。ガードが無い設定では、伸びる shared な table の範囲チェックのあとに fence を入れる（x86 を除く）
   - continuation の table は場所を取らないので、今までどおり伸ばせない
   - これより前は、pinned store context では shared な table の `table.grow` は失敗していた。さらに前は、別のストアのスレッドから伸ばすと panic し、持ち主のストアから伸ばすと読んでいるスレッドが古い場所を読みえた
+- 検証は、shared な関数の table を通す `call_indirect`・`return_call_indirect` を通す。table の要素の型を、同じく shared な `funcref` と比べる（upstream の wasm-tools と同じ）。前は shared でない `funcref` と比べたので通さず、`table.get`・`ref.cast`・`call_ref` で呼ぶしかなかった。型の確認と範囲の確認は shared でない table と同じで、`tests/misc_testsuite/shared-everything-threads/call-indirect.wast` が shared な関数とそうでない関数から確かめる
 - `WaitqueueParker` を持つストアでは、shared memory の `memory.atomic.wait32`・`wait64` も parker で待つ（`block_on!`）。キーは atomic のホストのアドレスの最上位ビットを立てたもので、waitqueue のキー（i31）と重ならない。`notify` も parker に回す。同じ memory を使うストアがすべて同じ parker を持つ必要がある
 - `Store::set_blocking_hook`（`BlockingHook`）：ストアの wasm が wait（`memory.atomic.wait*`、`WaitqueueParker` の無い waitqueue の wait）で OS スレッドを止める前と、続ける前に呼ばれる。そのあいだストアは wasm を動かさず、wasm のフレームも変わらないので、共有ヒープの回収がそれを辿ってよい
 
@@ -282,7 +283,7 @@ greent は既定で 1 つのインスタンスをすべてのスレッドで共�
 - `guests/wat/component-spawn-park.wat`（`scripts/check.sh`）：CPU の数の 4 倍のスレッドが shared memory で待ち、run がまとめて起こす。待つスレッドがワーカーを止めると、残りのスレッドが動けず終わらない
 - `guests/wat/component-spawn-instances.wat`（`scripts/check.sh`）：`thread_local` な global を持つ別のモジュールの core インスタンスが 2 つある。8 本のスレッドが並列に動き（番号が 2^30 以上）、それぞれ両方の global が 0 から始まり、自分の値を見る。`run` の値も変わらない。slot の開始位置を足さないようにすると失敗するのを確かめた
 - `guests/wat/component-spawn-copies.wat`（`scripts/check.sh`）：`thread_local` な global を 2 つ持つ 1 つのモジュールを 3 回インスタンス化する。8 本のスレッドが並列に動き（番号が 2^30 以上）、それぞれ全部の global が 0 から始まり、インスタンスごとに自分の値を見る。`run` の値も変わらない。全部のインスタンスに最初の slot の並びを使わせると失敗し、コードが開始位置を足さないようにしても失敗するのを確かめた
-- `guests/wat/component-spawn-table-grow.wat`（`scripts/check.sh`）：8 本のスレッドが、null を持たない関数参照の shared な table 1 つを同時に 1 要素ずつ 500 回伸ばし、いちばん新しい要素と自分が足した要素を呼ぶ。どの `table.grow` もほかと違う元の大きさを返し、table は最後に 4,000 要素増えている。大きさを埋める前に公開すると 5 回中 5 回失敗し（スレッドが null を読んで segfault）、先に場所を取らないようにしても 5 回中 5 回失敗する（要素の場所が動く）のを確かめた
+- `guests/wat/component-spawn-table-grow.wat`（`scripts/check.sh`）：8 本のスレッドが、null を持たない関数参照の shared な table 1 つを同時に 1 要素ずつ 500 回伸ばし、いちばん新しい要素と自分が足した要素を呼ぶ。どの `table.grow` もほかと違う元の大きさを返し、table は最後に 4,000 要素増えている。`call_indirect` でも呼ぶ。大きさを埋める前に公開すると 5 回中 5 回失敗し（スレッドが null を読んで segfault。`call_ref` の呼び出しを外して `call_indirect` だけにしても 5 回中 5 回 `uninitialized element` で trap する）、先に場所を取らないようにしても 5 回中 5 回失敗する（要素の場所が動く）のを確かめた
 - `guests/wat/component-spawn-trap.wat`（`scripts/check.sh`）：`shared` の spawn で作ったスレッドが trap し、`wasi:cli/run` は止まらずに待ち続ける。ランはすぐ終了コード 1 で終わる
 - Wasmtime の wast 全体（1,678 件）と greent の spec_wast（592 件）が通る
 
@@ -292,7 +293,6 @@ greent は既定で 1 つのインスタンスをすべてのスレッドで共�
 - 止まっているストアが入れ子の activation（ホスト → wasm → ホスト → wasm）の途中で、fiber が中断していない（別のワーカーで待っている）ときは、いちばん新しい activation しか辿らない。greent のスレッドは入れ子にならない
 - ホストが作った `externref` の中身の表はストアごとのまま。ホストから渡した `externref` を別のスレッドで読むと別のものになる（greent はホストから `externref` を渡さない）
 - pinned store context では、shared な table は 2^24 要素までしか伸びない。continuation の shared な table は伸ばせない
-- 検証は shared な関数の table を通す `call_indirect` を通さない（要素の型が `funcref` の部分型でない）。通すべきかは proposal に書かれていない。`table.get`・`ref.cast`・`call_ref` は動く
 - 共有ヒープの回収を求めるストアは、ほかのストアが epoch のチェックに来るまで待つ。wasm が長くホストの関数（WASI など）の中にいると、そのあいだ回収が進まない
 - waitqueue のキーはプロセス全体で 2³¹−1 個までで、使い回さない（GC オブジェクトにすれば、段階 2b の回収で使い回せる）
 - 要素セグメントの `shared` はテキスト形式では裸のキーワード（`(elem shared ...)`）にした。提案の文面はまだ書き方を決めていない

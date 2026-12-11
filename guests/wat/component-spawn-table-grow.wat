@@ -2,9 +2,10 @@
 ;; shared table of non-nullable function references at the same time, by one
 ;; element each time, while reading the newest elements. Each growth returns
 ;; an old size no other growth returned, and every element a thread can see
-;; (below `table.size`) is already the growth's initial value: calling it
-;; returns 1. run exits 0 when all of that holds and the table ends with one
-;; element per growth more than it started with.
+;; (below `table.size`) is already the growth's initial value: calling it,
+;; through `table.get` and `call_ref` or through `call_indirect`, returns 1.
+;; run exits 0 when all of that holds and the table ends with one element per
+;; growth more than it started with.
 (component
   (core module $Core
     (type $start (shared (func (param i32))))
@@ -40,6 +41,9 @@
         ;; The newest element any thread has published is filled in.
         (call $check (i32.eq (call $call-at (i32.sub (table.size $t) (i32.const 1))) (i32.const 1)))
         (call $check (i32.eq (call $call-at (local.get $old)) (i32.const 1)))
+        (call $check (i32.eq
+          (call_indirect $t (type $one-ty) (i32.sub (table.size $t) (i32.const 1)))
+          (i32.const 1)))
         (local.set $i (i32.add (local.get $i) (i32.const 1)))
         (br_if $grow (i32.lt_u (local.get $i) (i32.const 500))))
       (drop (global.atomic.rmw.add seqcst $done (i32.const 1))))
