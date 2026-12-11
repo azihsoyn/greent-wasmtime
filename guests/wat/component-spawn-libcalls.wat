@@ -1,6 +1,7 @@
 ;; A thread of a `shared` spawn (docs/17), in a store of its own, uses the
 ;; libcalls of its core instance, which the component's store owns: it waits on
-;; and notifies shared memory, fills, copies, initializes and grows it, and
+;; (until notified, with a value not expected, until a timeout) and notifies
+;; shared memory, fills, copies, initializes and grows it, and
 ;; uses a shared table. Growing a shared table fails (-1): threads of other
 ;; stores may be reading it. run exits 0 when every result is as expected.
 (component
@@ -21,6 +22,9 @@
     (func $worker (type $start)
       ;; Word 0: run stores 1 and notifies.
       (drop (memory.atomic.wait32 (i32.const 0) (i32.const 0) (i64.const -1)))
+      ;; Not equal (1), and timed out after 1 ms (2).
+      (call $check (i32.eq (memory.atomic.wait32 (i32.const 0) (i32.const 0) (i64.const -1)) (i32.const 1)))
+      (call $check (i32.eq (memory.atomic.wait64 (i32.const 8) (i64.const 0) (i64.const 1000000)) (i32.const 2)))
       (memory.fill (i32.const 100) (i32.const 7) (i32.const 8))
       (memory.copy (i32.const 200) (i32.const 100) (i32.const 8))
       (memory.init $d (i32.const 300) (i32.const 0) (i32.const 4))

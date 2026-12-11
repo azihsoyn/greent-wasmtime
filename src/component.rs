@@ -1,14 +1,16 @@
 //! Components (WASI 0.2 and 0.3): run with Wasmtime's own WASI
 //! (`wasmtime-wasi`) on one thread, except the threads of
-//! shared-everything-threads' `shared` spawns, which run in parallel, one OS
-//! thread each (docs/17).
+//! shared-everything-threads' `shared` spawns, which run in parallel as green
+//! threads on greent's M:N executor (docs/17).
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use wasmtime::component::{Component, Linker, ResourceTable, SharedThread, SharedThreadSpawner};
-use wasmtime::{Config, Engine, Store};
+use greent_wasmtime::executor::Executor;
+use greent_wasmtime::parker::{Parker, WaiterHandle};
+use wasmtime::{Config, Engine, Store, UpdateDeadline};
 use wasmtime_wasi::{FsPerms, I32Exit, WasiCtx, WasiCtxView, WasiView};
 use wasmparser::{CanonicalFunction, CompositeInnerType, Parser, Payload};
 
@@ -80,10 +82,14 @@ fn run_with(bytes: &[u8], args: &ComponentArgs, parallel: bool) -> wasmtime::Res
     // an epoch check.
     let shared_gc = parallel && uses_gc(bytes);
     if parallel {
-        config.pinned_store_context(true);
+        // Green threads give up their worker at epoch checks.
+        config.pinned_store_context(true).epoch_interruption(true);
+        // Each thread's store would map a fiber stack and unmap it after.
+        let stacks = Arc::new(greent_wasmtime::stack_cache::StackCache::default());
+        config.with_host_stack(Arc::new(greent_wasmtime::stack_cache::CachedStackCreator(stacks)));
     }
     if shared_gc {
-        config.collector(wasmtime::Collector::Copying).epoch_interruption(true);
+        config.collector(wasmtime::Collector::Copying);
     }
     let engine = match Engine::new(&config) {
         Ok(engine) => engine,
@@ -138,9 +144,18 @@ fn run_with(bytes: &[u8], args: &ComponentArgs, parallel: bool) -> wasmtime::Res
         me: me.clone(),
         next: AtomicU32::new(0),
         gc: gc.clone(),
+        executor: OnceLock::new(),
+        parker: Arc::new(MemoryParker(Parker::new(PARKER_SHARDS))),
     });
     if parallel {
         store.set_shared_thread_spawner(spawner.clone());
+        // Waits of every store park in one parker, so a notify from any store
+        // wakes them.
+        store.set_waitqueue_parker(spawner.parker.clone());
+        if gc.is_none() {
+            store.set_epoch_deadline(1);
+            store.epoch_deadline_callback(|_| Ok(UpdateDeadline::Continue(1)));
+        }
     }
     // wasmtime-wasi's host functions run on tokio.
     let gate = gc.as_ref().map(|(_, gate)| gate.clone());
@@ -192,8 +207,8 @@ fn has_shared_spawns(bytes: &[u8]) -> bool {
 /// store gives its cooperative threads.
 const FIRST_SHARED_THREAD_INDEX: u32 = 1 << 30;
 
-/// Runs each `shared` spawn's thread on an OS thread of its own, in a store
-/// of its own. Each running thread holds a reference.
+/// Runs each `shared` spawn's thread as a green thread on greent's M:N
+/// executor, in a store of its own. Each running thread holds a reference.
 struct Spawner {
     engine: Engine,
     me: Weak<Spawner>,
@@ -201,41 +216,78 @@ struct Spawner {
     /// The run's shared GC heap and the gate that stops the stores for its
     /// collections, if a core module uses GC.
     gc: Option<(wasmtime::SharedGcHeap, Arc<GcGate>)>,
+    /// Started with the first thread, with the ticker that moves the epoch on.
+    executor: OnceLock<Arc<Executor>>,
+    parker: Arc<MemoryParker>,
+}
+
+impl Spawner {
+    fn executor(&self) -> &Arc<Executor> {
+        self.executor.get_or_init(|| {
+            let engine = self.engine.clone();
+            // Threads still running end with the process (see `run_with`).
+            std::thread::Builder::new()
+                .name("greent-epoch".into())
+                .spawn(move || {
+                    loop {
+                        std::thread::sleep(greent_wasmtime::embed::DEFAULT_TICK);
+                        engine.increment_epoch();
+                    }
+                })
+                .expect("spawn the epoch ticker");
+            Executor::new(self.available_parallelism() as usize, None)
+        })
+    }
+}
+
+/// A store for a thread of `spawner`'s run.
+fn new_thread_store(spawner: &Arc<Spawner>) -> wasmtime::Result<Store<()>> {
+    let mut store = Store::new(&spawner.engine, ());
+    store.set_shared_thread_spawner(spawner.clone());
+    store.set_waitqueue_parker(spawner.parker.clone());
+    let gate = match &spawner.gc {
+        Some((heap, gate)) => {
+            gate.attach(&mut store, heap)?;
+            Some(gate.clone())
+        }
+        None => None,
+    };
+    // Gives up the worker at each epoch tick, after any collection.
+    store.set_epoch_deadline(1);
+    store.epoch_deadline_callback(move |_| {
+        if let Some(gate) = &gate {
+            gate.stop_if_pending();
+        }
+        Ok(UpdateDeadline::YieldCustom(1, Box::pin(greent_wasmtime::sched::yield_global())))
+    });
+    Ok(store)
 }
 
 impl SharedThreadSpawner for Spawner {
     fn spawn(&self, thread: SharedThread) -> wasmtime::Result<u32> {
         let index = FIRST_SHARED_THREAD_INDEX + self.next.fetch_add(1, Ordering::Relaxed);
         let me = self.me.upgrade().expect("a spawner outlives its stores");
-        std::thread::Builder::new().name(format!("wasm-thread-{index}")).spawn(move || {
-            let mut store = Store::new(&me.engine, ());
-            store.set_shared_thread_spawner(me.clone());
-            let gate = match &me.gc {
-                Some((heap, gate)) => match gate.attach(&mut store, heap) {
-                    Ok(()) => Some(gate),
-                    Err(e) => {
-                        eprintln!("Error: {e:?}");
-                        std::process::exit(1);
-                    }
+        // The store is made when the thread first runs: threads waiting for a
+        // worker hold only their start.
+        let gate = me.gc.as_ref().map(|(_, gate)| gate.clone());
+        self.executor().spawn(gated(gate, async move {
+            let result = match new_thread_store(&me) {
+                // SAFETY: `run` keeps the component's store while threads run.
+                Ok(mut store) => match unsafe { thread.prepare(&mut store) } {
+                    // Boxed: inline, the call's large future would be in the
+                    // task of every thread still waiting for a worker.
+                    Ok((func, arg)) => Box::pin(func.call_async(&mut store, arg)).await,
+                    Err(e) => Err(e),
                 },
-                None => None,
+                Err(e) => Err(e),
             };
-            // Counted as running wasm from here, but for its waits.
-            if let Some(gate) = gate {
-                gate.enter();
-            }
-            // SAFETY: `run` keeps the component's store while threads run.
-            let result = unsafe { thread.prepare(&mut store) }.and_then(|(func, arg)| func.call(&mut store, arg));
-            if let Some(gate) = gate {
-                gate.leave();
-            }
             // A trap ends the component instance, and with it every thread
             // and the run, as a trap of the main thread does.
             if let Err(e) = result {
                 eprintln!("Error: {e:?}");
                 std::process::exit(1);
             }
-        })?;
+        }));
         Ok(index)
     }
 
@@ -243,6 +295,30 @@ impl SharedThreadSpawner for Spawner {
         std::thread::available_parallelism().map_or(1, |n| n.get() as u32)
     }
 }
+
+/// Queues of the run's parked waits: `memory.atomic.wait` (keyed by the
+/// atomic's host address) and waitqueue waits, of every store.
+struct MemoryParker(Parker);
+
+impl wasmtime::WaitqueueParker for MemoryParker {
+    fn wait<'a>(
+        &'a self,
+        key: u64,
+        still_expected: Box<dyn FnOnce() -> bool + Send + 'a>,
+        timeout: Option<Duration>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = wasmtime::Result<u32>> + Send + 'a>> {
+        Box::pin(async move {
+            let waiter = WaiterHandle::new();
+            Ok(self.0.wait(waiter.get(), key, still_expected, timeout).await as u32)
+        })
+    }
+
+    fn notify(&self, key: u64, count: u32) -> u32 {
+        self.0.notify(key, count)
+    }
+}
+
+const PARKER_SHARDS: usize = greent_wasmtime::embed::DEFAULT_PARKER_SHARDS;
 
 /// Whether a core module of the component uses GC objects (struct or array
 /// types, or exception tags), which need a GC heap.
@@ -266,7 +342,8 @@ const GC_STOP_POLL: Duration = Duration::from_micros(100);
 
 /// Stops every store of a run for a collection of its shared GC heap. A store
 /// counts as running while it may run wasm: the component's store while its
-/// future is polled, a parallel thread's store while its thread runs. It stops
+/// future is polled, a parallel thread's store while its green thread's task
+/// is polled. It stops
 /// at an epoch check, in a wait, or waiting in an allocation for another
 /// store's collection; in each its wasm frames are in its store context, which
 /// the collection traces. The component's store between polls has its frames
@@ -290,13 +367,18 @@ impl GcGate {
         store.set_epoch_deadline(1);
         let gate = self.clone();
         store.epoch_deadline_callback(move |_| {
-            if gate.pending.load(Ordering::SeqCst) {
-                gate.leave();
-                gate.enter();
-            }
-            Ok(wasmtime::UpdateDeadline::Continue(1))
+            gate.stop_if_pending();
+            Ok(UpdateDeadline::Continue(1))
         });
         Ok(())
+    }
+
+    /// At an epoch check: stops the store for a pending collection.
+    fn stop_if_pending(&self) {
+        if self.pending.load(Ordering::SeqCst) {
+            self.leave();
+            self.enter();
+        }
     }
 
     /// The store may run wasm again, after any collection.
