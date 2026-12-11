@@ -58,6 +58,17 @@ greent had only Wasmtime's `gc-drc` (reference counting) enabled. DRC rewrites r
 
 Ayu's modules manage their linear memory with their own reference counts and keep only exception objects in the GC heap. On a benchmark that throws and catches 10 million times (M5 Pro, five alternating runs each), DRC took 1.29 s and copying 1.04 s.
 
+### The GC heap of an exceptions-only module is allocated by its first allocation
+
+Wasmtime allocates the GC heap (an mmap'd reservation) when it instantiates a module, and unmaps it when the store is dropped. Ayu uses exceptions, but its threads rarely throw, so every new thread instance mapped and unmapped a GC heap it never used. That was about 60% of instantiation and most of dropping the store.
+
+- `Module::gc_heap_allocated_lazily`: for a module that defines no struct or array types (`defines_gc_aggregates` is false, so it allocates only exception objects), with the copying collector and a GC heap whose base may move (`memory_may_move`), instantiation does not allocate the GC heap. The first allocation (`retry_after_gc_async`) does.
+- Until then, `VMStoreContext::gc_heap_data` points at a static, zero-filled placeholder. Inline allocation's check (bump + size <= end, which is 0) always fails, so it falls back to the libcall, which allocates the heap.
+- Such a module's code reloads `gc_heap_data` before each allocation (without `readonly` and `can_move`), so a function that began before the heap existed goes back to inline allocation once it does.
+- Other modules are unchanged. With a heap whose base cannot move, code keeps the base it loaded at the function's entry, so the heap must exist first (`ghsa-43j2-gcp4-m22g-dangling-gc-heap-base-pointer.wast` and `active-space-end-readonly.wast` fail without the condition).
+- Ayu's `spawn_join(10000)` without instance reuse went from about 16.5 ms to 12.7 ms a round (median of 200 rounds, three alternating runs each). With reuse it is unchanged, and so is the 10-million-throw benchmark (about 1.0 s).
+- With `gc_heap_data` left at 0, `exceptions-threads.wat` segfaults in 6 of 6 runs.
+
 ### How the shared heap works
 
 - `wasmtime::SharedGcHeap::new(&engine, size)` maps the space once (1 GiB in greent). It never moves or grows; pages nobody touched take no memory.

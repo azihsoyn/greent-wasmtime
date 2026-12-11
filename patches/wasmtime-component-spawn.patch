@@ -1,3 +1,22 @@
+diff --git a/crates/cranelift/src/alias_region.rs b/crates/cranelift/src/alias_region.rs
+index ae0bb14..5d8254e 100644
+--- a/crates/cranelift/src/alias_region.rs
++++ b/crates/cranelift/src/alias_region.rs
+@@ -559,6 +559,14 @@ impl<'a, Offsets> Field<'a, Offsets> {
+         self
+     }
+ 
++    /// greent patch: load this field again after any store or call, even if
++    /// it is declared `readonly` and `can_move`.
++    pub fn reloaded(mut self) -> Self {
++        self.flags.set_readonly(false);
++        self.flags.set_can_move(false);
++        self
++    }
++
+     /// Get-or-create this field's alias region.
+     pub fn region(&mut self, func: &mut ir::Function) -> ir::AliasRegion {
+         self.regions.region(func, self.key)
 diff --git a/crates/cranelift/src/compiler/component.rs b/crates/cranelift/src/compiler/component.rs
 index 51a84f5..65abda6 100644
 --- a/crates/cranelift/src/compiler/component.rs
@@ -63,7 +82,7 @@ index 51a84f5..65abda6 100644
              | Trampoline::ThreadSuspend { instance, .. }
              | Trampoline::ThreadYield { instance, .. }
 diff --git a/crates/cranelift/src/func_environ.rs b/crates/cranelift/src/func_environ.rs
-index 7c879a3..e98a24a 100644
+index 7c879a3..0c49f26 100644
 --- a/crates/cranelift/src/func_environ.rs
 +++ b/crates/cranelift/src/func_environ.rs
 @@ -596,6 +596,24 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
@@ -91,7 +110,24 @@ index 7c879a3..e98a24a 100644
          let inline = u32::try_from(wasmtime_environ::NUM_THREAD_GLOBALS).unwrap();
          if slot < inline {
              let offset = u32::from(wasmtime_environ::PtrSize::vm_store_context(&self.offsets.ptr).thread_globals())
-@@ -1041,6 +1059,24 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
+@@ -629,10 +647,12 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
+     /// allocate from their own buffer.
+     fn get_gc_heap_data_ptr(&mut self, builder: &mut FunctionBuilder) -> ir::Value {
+         let ctx = self.get_vmstore_context_ptr(builder);
+-        self.alias_regions
+-            .vm_store_context()
+-            .gc_heap_data()
+-            .load(&mut builder.cursor(), ctx)
++        // greent patch: a lazily allocated GC heap changes it while this
++        // function runs.
++        let lazy = self.module.gc_heap_allocated_lazily(self.tunables);
++        let field = self.alias_regions.vm_store_context().gc_heap_data();
++        let mut field = if lazy { field.reloaded() } else { field };
++        field.load(&mut builder.cursor(), ctx)
+     }
+ 
+     fn fuel_function_entry(&mut self, builder: &mut FunctionBuilder<'_>) {
+@@ -1041,6 +1061,24 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
          self.module.tables[index]
      }
  
@@ -116,7 +152,7 @@ index 7c879a3..e98a24a 100644
      /// Cast the value to I64 and sign extend if necessary.
      ///
      /// Returns the value casted to I64.
-@@ -3213,12 +3249,31 @@ impl FuncEnvironment<'_> {
+@@ -3213,12 +3251,31 @@ impl FuncEnvironment<'_> {
          // entries. Given that this table isn't shared, however, this is fine
          // because no other wasm instructions (or embedder code) can execute in
          // this window.
@@ -154,7 +190,7 @@ index 7c879a3..e98a24a 100644
          let result = builder.func.dfg.first_result(call_inst);
          let result_idx =
              self.convert_pointer_to_index_type(builder.cursor(), result, index_type, false);
-@@ -3244,16 +3299,18 @@ impl FuncEnvironment<'_> {
+@@ -3244,16 +3301,18 @@ impl FuncEnvironment<'_> {
          builder.ins().brif(failed, done_block, &[], fill_block, &[]);
  
          builder.switch_to_block(fill_block);
@@ -183,7 +219,7 @@ index 7c879a3..e98a24a 100644
          self.post_translate_bulk_op(builder, fuel)?;
  
          builder.ins().jump(done_block, &[]);
-@@ -5081,6 +5138,12 @@ impl FuncEnvironment<'_> {
+@@ -5081,6 +5140,12 @@ impl FuncEnvironment<'_> {
          // speculatively wrapped around past its overflow trap, in which case
          // `end64` may look in-bounds. That's detected by the wrapped sum being
          // less than one of its operands.
@@ -236,7 +272,7 @@ index b1ee614..4f28832 100644
              // Atomics-related functions return a negative value to indicate a trap.
              (@get memory_atomic_notify u64) => (TrapSentinel::Negative);
 diff --git a/crates/environ/src/compile/module_environ.rs b/crates/environ/src/compile/module_environ.rs
-index 74148a5..0c08438 100644
+index 74148a5..9bc0de8 100644
 --- a/crates/environ/src/compile/module_environ.rs
 +++ b/crates/environ/src/compile/module_environ.rs
 @@ -451,6 +451,13 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
@@ -253,7 +289,23 @@ index 74148a5..0c08438 100644
      /// Translate a wasm module using this environment.
      ///
      /// This function will translate the `data` provided with `parser`,
-@@ -692,9 +699,11 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
+@@ -545,6 +552,15 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
+                         validator_types[core_type_id],
+                     );
+                     let rec_group_id = validator_types.rec_group_id_of(core_type_id);
++                    self.result.module.defines_gc_aggregates |= validator_types
++                        .rec_group_elements(rec_group_id)
++                        .any(|id| {
++                            matches!(
++                                validator_types[id].composite_type.inner,
++                                wasmparser::CompositeInnerType::Array(_)
++                                    | wasmparser::CompositeInnerType::Struct(_)
++                            )
++                        });
+                     debug_assert_eq!(
+                         validator_types
+                             .rec_group_elements(rec_group_id)
+@@ -692,9 +708,11 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
                  // greent patch: only modules that can run on several threads
                  // (some memory, all of it shared) keep per-thread globals.
                  // Memories, imported or defined, precede the global section.
@@ -266,7 +318,7 @@ index 74148a5..0c08438 100644
  
                  for entry in globals {
                      let wasmparser::Global { ty, init_expr } = entry?;
-@@ -710,7 +719,7 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
+@@ -710,7 +728,7 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
                      let index = self.result.module.globals.push(ty)?;
                      let defined_index = self.result.module.defined_global_index(index).unwrap();
                      // A shared global is one value for every thread.
@@ -275,7 +327,7 @@ index 74148a5..0c08438 100644
                          self.result.module.thread_globals.push(defined_index)?;
                      }
                      // greent patch: a null GC reference is the raw value 0,
-@@ -928,6 +937,7 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
+@@ -928,6 +946,7 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
                  // writes its tables keeps them per thread.
                  if self.tunables.pinned_store_context
                      && !self.result.module.per_thread_tables
@@ -624,10 +676,21 @@ index 98147ea..243c681 100644
                  ));
                  frame.funcs.push((*func, dfg::CoreDef::Trampoline(index)));
 diff --git a/crates/environ/src/module.rs b/crates/environ/src/module.rs
-index 9553342..f5183a3 100644
+index 9553342..b8ef4b7 100644
 --- a/crates/environ/src/module.rs
 +++ b/crates/environ/src/module.rs
-@@ -335,12 +335,35 @@ pub struct Module {
+@@ -282,6 +282,10 @@ pub struct Module {
+     /// Does this module need a GC heap to run?
+     pub needs_gc_heap: bool,
+ 
++    /// greent patch: does this module define struct or array types? Without
++    /// them, its compiled code allocates in the GC heap only exception objects.
++    pub defines_gc_aggregates: bool,
++
+     /// Does this module's compiled code check its memories' shadows for
+     /// watchpoints (`Tunables::memory_watchpoints`), and so need a pointer to
+     /// each memory's shadow `VMMemoryDefinition` in its `VMContext`?
+@@ -335,12 +339,35 @@ pub struct Module {
      /// in `thread_globals_overflow`). Empty for other modules.
      pub thread_globals: TryVec<DefinedGlobalIndex>,
  
@@ -663,7 +726,15 @@ index 9553342..f5183a3 100644
  }
  
  /// Initialization routines for creating an instance, encompassing imports,
-@@ -420,7 +443,11 @@ impl Module {
+@@ -410,6 +437,7 @@ impl Module {
+             num_imported_globals: Default::default(),
+             num_imported_tags: Default::default(),
+             needs_gc_heap: Default::default(),
++            defines_gc_aggregates: Default::default(),
+             has_shadow_memories: Default::default(),
+             component_internal: Default::default(),
+             num_escaped_funcs: Default::default(),
+@@ -420,7 +448,11 @@ impl Module {
              global_initializers: Default::default(),
              tags: Default::default(),
              thread_globals: Default::default(),
@@ -675,12 +746,27 @@ index 9553342..f5183a3 100644
          }
      }
  
-@@ -543,7 +570,35 @@ impl Module {
+@@ -543,7 +575,50 @@ impl Module {
      pub fn thread_global_slot(&self, index: DefinedGlobalIndex) -> Option<u32> {
          // Pushed in index order while translating the global section.
          let slot = self.thread_globals.binary_search(&index).ok()?;
 -        Some(u32::try_from(slot).unwrap())
 +        Some(self.thread_global_base + u32::try_from(slot).unwrap())
++    }
++
++    /// greent patch: whether a store allocates its GC heap when something is
++    /// first allocated in it, instead of when this module is instantiated.
++    /// Only for a module whose code allocates nothing but exception objects,
++    /// with the copying collector and a heap whose base may move: its code
++    /// reloads the base after calls, and reloads `VMStoreContext::gc_heap_data`
++    /// before each inline allocation, which falls back to the libcall (that
++    /// allocates the heap) while it points at the empty placeholder.
++    pub fn gc_heap_allocated_lazily(&self, tunables: &Tunables) -> bool {
++        !self.defines_gc_aggregates
++            && tunables.collector == Some(Collector::Copying)
++            && tunables
++                .gc_heap_memory_type()
++                .memory_may_move(&MemoryTunables::new(tunables, MemoryKind::GcHeap))
 +    }
 +
 +    /// greent patch: whether instances of this module take different slots
@@ -712,7 +798,15 @@ index 9553342..f5183a3 100644
      }
  
      /// Convert a `GlobalIndex` into a `DefinedGlobalIndex`. Returns None if the
-@@ -794,7 +849,11 @@ impl TypeTrace for Module {
+@@ -785,6 +860,7 @@ impl TypeTrace for Module {
+             num_imported_tags: _,
+             num_escaped_funcs: _,
+             needs_gc_heap: _,
++            defines_gc_aggregates: _,
+             has_shadow_memories: _,
+             component_internal: _,
+             functions,
+@@ -794,7 +870,11 @@ impl TypeTrace for Module {
              global_initializers: _,
              tags,
              thread_globals: _,
@@ -724,7 +818,15 @@ index 9553342..f5183a3 100644
          } = self;
  
          for t in types.values().copied() {
-@@ -851,7 +910,11 @@ impl TypeTrace for Module {
+@@ -842,6 +922,7 @@ impl TypeTrace for Module {
+             num_imported_tags: _,
+             num_escaped_funcs: _,
+             needs_gc_heap: _,
++            defines_gc_aggregates: _,
+             has_shadow_memories: _,
+             component_internal: _,
+             functions,
+@@ -851,7 +932,11 @@ impl TypeTrace for Module {
              global_initializers: _,
              tags,
              thread_globals: _,
@@ -1018,10 +1120,27 @@ index 0000000..a82e50d
 +    Ok(())
 +}
 diff --git a/crates/wasmtime/src/runtime/instance.rs b/crates/wasmtime/src/runtime/instance.rs
-index e04a783..a874e76 100644
+index e04a783..38dc01a 100644
 --- a/crates/wasmtime/src/runtime/instance.rs
 +++ b/crates/wasmtime/src/runtime/instance.rs
-@@ -397,7 +397,13 @@ impl Instance {
+@@ -341,8 +341,14 @@ impl Instance {
+         }
+         store.bump_resource_counts(module)?;
+ 
+-        // Allocate the GC heap, if necessary.
+-        if module.env_module().needs_gc_heap {
++        // Allocate the GC heap, if necessary. greent patch: unless the first
++        // allocation in it does (`Module::gc_heap_allocated_lazily`), so that a
++        // thread that never throws never maps one.
++        if module.env_module().needs_gc_heap
++            && !module
++                .env_module()
++                .gc_heap_allocated_lazily(store.engine().tunables())
++        {
+             store.ensure_gc_store(limiter.as_deref_mut()).await?;
+         }
+ 
+@@ -397,7 +403,13 @@ impl Instance {
      /// they are now, for other stores to start their per-thread copies from
      /// (`Store::adopt_shared_module`). Take it right after instantiating.
      pub fn thread_template(&self, mut store: impl AsContextMut) -> Result<crate::ThreadTemplate> {
@@ -1555,7 +1674,7 @@ index 0021a78..148adbd 100644
  fn thread_resume_later(
      store: &mut dyn VMStore,
 diff --git a/crates/wasmtime/src/runtime/vm/instance.rs b/crates/wasmtime/src/runtime/vm/instance.rs
-index fef6591..7187844 100644
+index fef6591..8078b05 100644
 --- a/crates/wasmtime/src/runtime/vm/instance.rs
 +++ b/crates/wasmtime/src/runtime/vm/instance.rs
 @@ -144,6 +144,12 @@ pub struct Instance {
@@ -1640,6 +1759,15 @@ index fef6591..7187844 100644
      }
  
      /// Get all globals within this instance.
+@@ -616,7 +668,7 @@ impl Instance {
+             }
+ 
+             if self.env_module().needs_gc_heap {
+-                self.as_mut().set_gc_heap(Some(store.unwrap_gc_store()));
++                self.as_mut().set_gc_heap(store.optional_gc_store());
+             } else {
+                 self.as_mut().set_gc_heap(None);
+             }
 @@ -1472,6 +1524,13 @@ impl Instance {
          // after this, but if it's read then it'd hopefully crash faster than
          // leaving this undefined.
@@ -1990,6 +2118,34 @@ index 40fddce..2def45e 100644
                  maximum,
              })),
              TableElementType::Cont => {
+diff --git a/crates/wasmtime/src/runtime/vm/vmcontext.rs b/crates/wasmtime/src/runtime/vm/vmcontext.rs
+index 47efdc7..458d29c 100644
+--- a/crates/wasmtime/src/runtime/vm/vmcontext.rs
++++ b/crates/wasmtime/src/runtime/vm/vmcontext.rs
+@@ -1088,6 +1088,14 @@ unsafe impl Sync for VMStoreContext {}
+ // SAFETY: the above structure is repr(C) and only contains `VmSafe` fields.
+ unsafe impl VmSafe for VMStoreContext {}
+ 
++/// What `VMStoreContext::gc_heap_data` points at before the store has a GC
++/// heap (greent patch): zero bump and free-list state, so that compiled code's
++/// inline allocation always falls back to its libcall, which allocates the GC
++/// heap. Compiled code writes the heap data only after allocating in it.
++#[repr(C, align(16))]
++struct EmptyGcHeapData([u64; 2]);
++static EMPTY_GC_HEAP_DATA: EmptyGcHeapData = EmptyGcHeapData([0; 2]);
++
+ impl Default for VMStoreContext {
+     fn default() -> VMStoreContext {
+         VMStoreContext {
+@@ -1112,7 +1120,7 @@ impl Default for VMStoreContext {
+             lazy_lenders_len: UnsafeCell::new(0),
+             replay_control: None,
+             recording: 0,
+-            gc_heap_data: 0,
++            gc_heap_data: ptr::from_ref(&EMPTY_GC_HEAP_DATA) as usize,
+             thread_globals: UnsafeCell::new([0; THREAD_GLOBAL_WORDS]),
+             thread_globals_overflow: 0,
+             thread_tables: 0,
 diff --git a/crates/wasmtime/src/sync_nostd.rs b/crates/wasmtime/src/sync_nostd.rs
 index 5c94a7e..96f6a6b 100644
 --- a/crates/wasmtime/src/sync_nostd.rs

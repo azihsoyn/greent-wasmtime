@@ -58,6 +58,17 @@ greent は Wasmtime の `gc-drc`（参照カウント）だけを有効にして
 
 Ayu のモジュールは線形メモリを自分の参照カウントで管理していて、GC ヒープに置くのは例外オブジェクトだけである。throw を 1,000 万回投げて捕まえるベンチ（M5 Pro、交互に 5 回ずつ）で、DRC の 1.29 秒が copying では 1.04 秒になった。
 
+### 例外だけのモジュールの GC ヒープは最初の割り当てで作る
+
+Wasmtime はインスタンスを作るときに GC ヒープを作る（予約の mmap）。ストアを捨てるときに munmap する。例外を使うがスレッドが一度も throw しない Ayu では、スレッドのインスタンスを新しく作るたびに、使わない GC ヒープの mmap と munmap が走っていた。インスタンスを作る時間の約 6 割と、ストアを捨てる時間のほとんどがこれだった。
+
+- `Module::gc_heap_allocated_lazily`：struct と array の型を定義せず（`defines_gc_aggregates` が偽。割り当てるのは例外オブジェクトだけ）、copying collector で、GC ヒープの先頭が動きうる（`memory_may_move`）モジュールでは、インスタンスを作るときに GC ヒープを作らない。最初の割り当て（`retry_after_gc_async`）が作る
+- ヒープが無いあいだ、`VMStoreContext::gc_heap_data` は 0 で埋まった静的な領域を指す。インライン割り当ては「bump + 大きさ ≤ 終わり（0）」が成り立たないので必ず libcall に落ち、libcall がヒープを作る
+- この形のモジュールのコードは、割り当てのたびに `gc_heap_data` を読み直す（`readonly` と `can_move` を外す）。ヒープが無いうちに始まった関数も、ヒープができたあとはインライン割り当てに戻る
+- 条件を満たさないモジュールは今までどおり。先頭が動かないヒープでは、コードが関数の入口で読んだ先頭を使い続けるので、先に作る必要がある（`ghsa-43j2-gcp4-m22g-dangling-gc-heap-base-pointer.wast`、`active-space-end-readonly.wast`。条件を外すとこの 2 つが落ちる）
+- Ayu の `spawn_join(10000)` をインスタンスの使い回し無しで動かすと、1 ラウンドが約 16.5ms から 12.7ms になった（200 ラウンドの中央値、交互に 3 回ずつ）。使い回すときは変わらない。throw を 1,000 万回投げるベンチは 1.0 秒前後で変わらない
+- `gc_heap_data` を 0 のままにすると、`exceptions-threads.wat` が 6 回中 6 回 segfault することを確かめた
+
 ### 共有ヒープの作り
 
 - `wasmtime::SharedGcHeap::new(&engine, size)` が領域（greent では 1 GiB）を 1 回だけ確保する。場所は動かさず、大きくもしない。触っていないページはメモリを使わない
