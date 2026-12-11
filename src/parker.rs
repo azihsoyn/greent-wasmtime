@@ -10,8 +10,8 @@
 //! `&'static` references (no refcount traffic between the waiting and the
 //! notifying core) and a notifier can never touch freed memory.
 
-use std::sync::atomic::{AtomicU32, Ordering, fence};
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU32, Ordering, fence};
 use std::time::Duration;
 
 use crossbeam_deque::{Injector, Steal};
