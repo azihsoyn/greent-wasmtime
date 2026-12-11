@@ -41,9 +41,9 @@
   )
   (core type $start-ty (shared (func (param i32))))
   (alias core export $table "t" (core table $t))
-  (core func $spawn-indirect (canon thread.spawn-indirect $start-ty (core table $t)))
-  (core func $spawn-ref (canon thread.spawn-ref $start-ty))
-  (core func $available-parallelism (canon thread.available-parallelism))
+  (core func $spawn-indirect (canon thread.spawn-indirect shared $start-ty (core table $t)))
+  (core func $spawn-ref (canon thread.spawn-ref shared $start-ty))
+  (core func $available-parallelism (canon thread.available-parallelism shared))
   (core func $yield (canon thread.yield))
   (core instance $core (instantiate $Core (with "" (instance
     (export "spawn-indirect" (func $spawn-indirect))

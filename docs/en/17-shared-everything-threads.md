@@ -184,7 +184,10 @@ Wasmtime implements the component model's cooperative threads (`thread.new-indir
 - `thread.spawn-ref`: a new libcall takes the function reference (a `VMFuncRef` pointer). Validation fixed its type, so the type check `thread.new-indirect` does is not needed. A null reference traps as an empty `thread.new-indirect` entry does.
 - `thread.available-parallelism` returns 1: spawned threads run one at a time in the caller's store.
 - wast only parsed `thread.available_parallelism` (underscore); it now also parses the component model's spelling, `thread.available-parallelism`.
-- wasmparser always gives the three builtins shared function types (it does not read the spec's `shared?`), so core modules import them with shared types.
+- The spec's `shared?` is now read. The binary format has one byte (0x00 or 0x01) right after the opcode; wasmparser 0.264 did not read it and always made the types shared, so it misread binaries that follow the spec.
+  - Only with `shared` are the builtin's type and the spawned function `$ft` shared; without it neither is.
+  - The table of `thread.spawn-indirect` follows `shared` too. The spec's text says the table is always shared, but a shared table cannot hold functions that are not shared.
+  - Both kinds of spawn make cooperative threads.
 
 ### In greent
 
@@ -236,6 +239,6 @@ A module that uses exceptions runs on a shared instance with a shared GC heap wh
 - A stopped store in the middle of nested activations (host → wasm → host → wasm) whose fiber is not suspended (it waits on another worker) has only its youngest activation traced. greent's threads do not nest.
 - The table of host data behind `externref`s stays per store, so an `externref` the host created reads as something else on another thread (greent gives the guest no `externref`s).
 - Component spawns make cooperative threads, which do not run in parallel even for a `shared` spawn. A component instance belongs to one store, with no way to call it from another store (another OS thread). Running them in parallel needs for component instances what the shared instance (docs/09) does for core modules.
-- wasmparser does not read the spec's `shared?` (cooperative or preemptive spawn); both make cooperative threads.
+- A spawn with `shared` is not preemptive either, for the reason in the item above.
 - Waitqueue keys are limited to 2³¹−1 per process and never reused (as GC objects, stage 2b's collection could reuse them).
 - The text form of a shared element segment is a bare keyword (`(elem shared ...)`); the proposal has not settled the syntax yet.

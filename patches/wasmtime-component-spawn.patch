@@ -163,7 +163,7 @@ index 6d47163..05e02a4 100644
          | ThreadSuspend { instance, .. }
          | ThreadYield { instance, .. }
 diff --git a/crates/environ/src/component/translate.rs b/crates/environ/src/component/translate.rs
-index d6a8eec..5234422 100644
+index d6a8eec..2e3db1f 100644
 --- a/crates/environ/src/component/translate.rs
 +++ b/crates/environ/src/component/translate.rs
 @@ -314,6 +314,17 @@ enum LocalInitializer<'data> {
@@ -184,7 +184,7 @@ index d6a8eec..5234422 100644
      },
      ThreadResumeLater {
          func: ModuleInternedTypeIndex,
-@@ -1069,10 +1080,37 @@ impl<'a, 'data> Translator<'a, 'data> {
+@@ -1069,10 +1080,38 @@ impl<'a, 'data> Translator<'a, 'data> {
                              core_func_index += 1;
                              LocalInitializer::ResourceRep(resource, ty)
                          }
@@ -202,6 +202,7 @@ index d6a8eec..5234422 100644
 +                        wasmparser::CanonicalFunction::ThreadSpawnIndirect {
 +                            func_ty_index,
 +                            table_index,
++                            ..
 +                        } => {
 +                            let func = self.core_func_signature(core_func_index)?;
 +                            core_func_index += 1;
@@ -219,14 +220,14 @@ index d6a8eec..5234422 100644
 +                                spawn: true,
 +                            }
 +                        }
-+                        wasmparser::CanonicalFunction::ThreadAvailableParallelism => {
++                        wasmparser::CanonicalFunction::ThreadAvailableParallelism { .. } => {
 +                            let func = self.core_func_signature(core_func_index)?;
 +                            core_func_index += 1;
 +                            LocalInitializer::ThreadAvailableParallelism { func }
                          }
                          wasmparser::CanonicalFunction::BackpressureInc => {
                              let core_type = self.core_func_signature(core_func_index)?;
-@@ -1358,6 +1396,7 @@ impl<'a, 'data> Translator<'a, 'data> {
+@@ -1358,6 +1397,7 @@ impl<'a, 'data> Translator<'a, 'data> {
                                  func,
                                  start_func_ty,
                                  start_func_table_index: TableIndex::from_u32(table_index),
@@ -416,10 +417,10 @@ index 0021a78..4a39b20 100644
      store: &mut dyn VMStore,
 diff --git a/tests/misc_testsuite/component-model-threading/spawn.wast b/tests/misc_testsuite/component-model-threading/spawn.wast
 new file mode 100644
-index 0000000..ebb8241
+index 0000000..bb5d479
 --- /dev/null
 +++ b/tests/misc_testsuite/component-model-threading/spawn.wast
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,166 @@
 +;;! component_model_async = true
 +;;! component_model_threading = true
 +;;! shared_everything_threads = true
@@ -432,14 +433,17 @@ index 0000000..ebb8241
 +;; `thread.available-parallelism` is 1 while spawned threads share their
 +;; caller's store. `run` spawns 3 threads each way; each adds its context to a
 +;; shared global, and `run` yields until all 6 have. Spawning a null
-+;; reference traps.
++;; reference traps. With `shared` the builtins and the spawned function are
++;; shared; without it (the second component) they are not, and the table of
++;; `thread.spawn-indirect` is not shared either. Both run as cooperative
++;; threads of the caller's store.
 +(component
 +  (core module $Table
 +    (table (export "t") shared 1 (ref null (shared func))))
 +  (core instance $table (instantiate $Table))
 +  (core module $Core
 +    (type $start (shared (func (param i32))))
-+    ;; wasmparser gives the builtins shared types.
++    ;; `shared` builtins have shared types.
 +    (type $spawn-indirect-ty (shared (func (param i32 i32) (result i32))))
 +    (type $spawn-ref-ty (shared (func (param (ref null $start)) (param i32) (result i32))))
 +    (type $available-parallelism-ty (shared (func (result i32))))
@@ -481,9 +485,9 @@ index 0000000..ebb8241
 +  )
 +  (core type $start-ty (shared (func (param i32))))
 +  (alias core export $table "t" (core table $t))
-+  (core func $spawn-indirect (canon thread.spawn-indirect $start-ty (core table $t)))
-+  (core func $spawn-ref (canon thread.spawn-ref $start-ty))
-+  (core func $available-parallelism (canon thread.available-parallelism))
++  (core func $spawn-indirect (canon thread.spawn-indirect shared $start-ty (core table $t)))
++  (core func $spawn-ref (canon thread.spawn-ref shared $start-ty))
++  (core func $available-parallelism (canon thread.available-parallelism shared))
 +  (core func $yield (canon thread.yield))
 +  (core instance $core (instantiate $Core (with "" (instance
 +    (export "spawn-indirect" (func $spawn-indirect))
@@ -499,8 +503,507 @@ index 0000000..ebb8241
 +)
 +(assert_return (invoke "run") (u32.const 66))
 +(assert_trap (invoke "spawn-null") "uninitialized")
++
++(component
++  (core module $Table
++    (table (export "t") 1 funcref))
++  (core instance $table (instantiate $Table))
++  (core module $Core
++    (type $start (func (param i32)))
++    (import "" "spawn-indirect" (func $spawn-indirect (param i32 i32) (result i32)))
++    (import "" "spawn-ref" (func $spawn-ref (param (ref null $start)) (param i32) (result i32)))
++    (import "" "available-parallelism" (func $available-parallelism (result i32)))
++    (import "" "yield" (func $yield (result i32)))
++    (import "" "t" (table $t 1 funcref))
++
++    (global $sum (mut i32) (i32.const 0))
++    (global $done (mut i32) (i32.const 0))
++
++    (func $worker (type $start)
++      (global.set $sum (i32.add (global.get $sum) (local.get 0)))
++      (global.set $done (i32.add (global.get $done) (i32.const 1))))
++    (elem (table $t) (i32.const 0) func $worker)
++
++    (func (export "run") (result i32)
++      (local $i i32)
++      (if (i32.ne (call $available-parallelism) (i32.const 1)) (then unreachable))
++      (loop $spawn
++        (local.set $i (i32.add (local.get $i) (i32.const 1)))
++        (if (i32.le_s (call $spawn-indirect (i32.const 0) (local.get $i)) (i32.const 0))
++          (then unreachable))
++        (if (i32.le_s (call $spawn-ref (ref.func $worker) (i32.mul (local.get $i) (i32.const 10)))
++              (i32.const 0))
++          (then unreachable))
++        (br_if $spawn (i32.lt_u (local.get $i) (i32.const 3))))
++      (loop $wait
++        (if (i32.lt_u (global.get $done) (i32.const 6))
++          (then (drop (call $yield)) (br $wait))))
++      (global.get $sum))
++  )
++  (core type $start-ty (func (param i32)))
++  (alias core export $table "t" (core table $t))
++  (core func $spawn-indirect (canon thread.spawn-indirect $start-ty (core table $t)))
++  (core func $spawn-ref (canon thread.spawn-ref $start-ty))
++  (core func $available-parallelism (canon thread.available-parallelism))
++  (core func $yield (canon thread.yield))
++  (core instance $core (instantiate $Core (with "" (instance
++    (export "spawn-indirect" (func $spawn-indirect))
++    (export "spawn-ref" (func $spawn-ref))
++    (export "available-parallelism" (func $available-parallelism))
++    (export "yield" (func $yield))
++    (export "t" (table $t))
++  ))))
++  (func (export "run") (result u32)
++    (canon lift (core func $core "run")))
++)
++(assert_return (invoke "run") (u32.const 66))
++
++;; The spawned function's type is shared exactly when the spawn is.
++(assert_invalid
++  (component
++    (core type $start-ty (func (param i32)))
++    (core func (canon thread.spawn-ref shared $start-ty)))
++  "spawn type must be shared")
++(assert_invalid
++  (component
++    (core type $start-ty (shared (func (param i32))))
++    (core func (canon thread.spawn-ref $start-ty)))
++  "spawn type must not be shared")
++;; A shared spawn-indirect needs a shared table, and a cooperative one a table
++;; that is not shared.
++(assert_invalid
++  (component
++    (core module $Table (table (export "t") 1 funcref))
++    (core instance $table (instantiate $Table))
++    (alias core export $table "t" (core table $t))
++    (core type $start-ty (shared (func (param i32))))
++    (core func (canon thread.spawn-indirect shared $start-ty (core table $t))))
++  "shared table")
++(assert_invalid
++  (component
++    (core module $Table (table (export "t") shared 1 (ref null (shared func))))
++    (core instance $table (instantiate $Table))
++    (alias core export $table "t" (core table $t))
++    (core type $start-ty (func (param i32)))
++    (core func (canon thread.spawn-indirect $start-ty (core table $t))))
++  "table of (ref null func)")
+diff --git a/wasm-tools/wasm-encoder/src/component/builder.rs b/wasm-tools/wasm-encoder/src/component/builder.rs
+index a51c62f..5a37753 100644
+--- a/wasm-tools/wasm-encoder/src/component/builder.rs
++++ b/wasm-tools/wasm-encoder/src/component/builder.rs
+@@ -514,14 +514,14 @@ impl ComponentBuilder {
+     }
+ 
+     /// Declares a new `thread.spawn_ref` intrinsic.
+-    pub fn thread_spawn_ref(&mut self, ty: u32) -> u32 {
+-        self.canonical_functions().thread_spawn_ref(ty);
++    pub fn thread_spawn_ref(&mut self, shared: bool, ty: u32) -> u32 {
++        self.canonical_functions().thread_spawn_ref(shared, ty);
+         self.core_funcs.add(Some("thread.spawn-ref"))
+     }
+ 
+     /// Declares a new `thread.available_parallelism` intrinsic.
+-    pub fn thread_available_parallelism(&mut self) -> u32 {
+-        self.canonical_functions().thread_available_parallelism();
++    pub fn thread_available_parallelism(&mut self, shared: bool) -> u32 {
++        self.canonical_functions().thread_available_parallelism(shared);
+         self.core_funcs.add(Some("thread.available-parallelism"))
+     }
+ 
+diff --git a/wasm-tools/wasm-encoder/src/component/canonicals.rs b/wasm-tools/wasm-encoder/src/component/canonicals.rs
+index fac44ad..c62511d 100644
+--- a/wasm-tools/wasm-encoder/src/component/canonicals.rs
++++ b/wasm-tools/wasm-encoder/src/component/canonicals.rs
+@@ -164,18 +164,26 @@ impl CanonicalFunctionSection {
+     }
+ 
+     /// Defines a function which will spawn a new thread by invoking a shared
+-    /// function of type `ty_index`.
+-    pub fn thread_spawn_ref(&mut self, ty_index: u32) -> &mut Self {
++    /// function of type `ty_index`; `shared` makes the thread preemptive.
++    pub fn thread_spawn_ref(&mut self, shared: bool, ty_index: u32) -> &mut Self {
+         self.bytes.push(0x40);
++        self.bytes.push(u8::from(shared));
+         ty_index.encode(&mut self.bytes);
+         self.num_added += 1;
+         self
+     }
+ 
+     /// Defines a function which will spawn a new thread by invoking a shared
+-    /// function indirectly through a `funcref` table.
+-    pub fn thread_spawn_indirect(&mut self, ty_index: u32, table_index: u32) -> &mut Self {
++    /// function indirectly through a `funcref` table; `shared` makes the
++    /// thread preemptive.
++    pub fn thread_spawn_indirect(
++        &mut self,
++        shared: bool,
++        ty_index: u32,
++        table_index: u32,
++    ) -> &mut Self {
+         self.bytes.push(0x41);
++        self.bytes.push(u8::from(shared));
+         ty_index.encode(&mut self.bytes);
+         table_index.encode(&mut self.bytes);
+         self.num_added += 1;
+@@ -184,8 +192,9 @@ impl CanonicalFunctionSection {
+ 
+     /// Defines a function which will return the number of threads that can be
+     /// expected to execute concurrently.
+-    pub fn thread_available_parallelism(&mut self) -> &mut Self {
++    pub fn thread_available_parallelism(&mut self, shared: bool) -> &mut Self {
+         self.bytes.push(0x42);
++        self.bytes.push(u8::from(shared));
+         self.num_added += 1;
+         self
+     }
+diff --git a/wasm-tools/wasm-encoder/src/reencode/component.rs b/wasm-tools/wasm-encoder/src/reencode/component.rs
+index ac10529..37144ca 100644
+--- a/wasm-tools/wasm-encoder/src/reencode/component.rs
++++ b/wasm-tools/wasm-encoder/src/reencode/component.rs
+@@ -970,20 +970,24 @@ pub mod component_utils {
+                 let resource = reencoder.component_type_index(resource);
+                 section.resource_rep(resource);
+             }
+-            wasmparser::CanonicalFunction::ThreadSpawnRef { func_ty_index } => {
++            wasmparser::CanonicalFunction::ThreadSpawnRef {
++                shared,
++                func_ty_index,
++            } => {
+                 let func_ty = reencoder.type_index(func_ty_index)?;
+-                section.thread_spawn_ref(func_ty);
++                section.thread_spawn_ref(shared, func_ty);
+             }
+             wasmparser::CanonicalFunction::ThreadSpawnIndirect {
++                shared,
+                 func_ty_index,
+                 table_index,
+             } => {
+                 let func_ty = reencoder.type_index(func_ty_index)?;
+                 let table_index = reencoder.table_index(table_index)?;
+-                section.thread_spawn_indirect(func_ty, table_index);
++                section.thread_spawn_indirect(shared, func_ty, table_index);
+             }
+-            wasmparser::CanonicalFunction::ThreadAvailableParallelism => {
+-                section.thread_available_parallelism();
++            wasmparser::CanonicalFunction::ThreadAvailableParallelism { shared } => {
++                section.thread_available_parallelism(shared);
+             }
+             wasmparser::CanonicalFunction::BackpressureInc => {
+                 section.backpressure_inc();
+diff --git a/wasm-tools/wasmparser/src/readers/component/canonicals.rs b/wasm-tools/wasmparser/src/readers/component/canonicals.rs
+index 8eb8542..954caaa 100644
+--- a/wasm-tools/wasmparser/src/readers/component/canonicals.rs
++++ b/wasm-tools/wasmparser/src/readers/component/canonicals.rs
+@@ -72,12 +72,16 @@ pub enum CanonicalFunction {
+     },
+     /// A function which spawns a new thread by invoking the shared function.
+     ThreadSpawnRef {
++        /// Whether the spawned thread is preemptive (`shared`) or cooperative.
++        shared: bool,
+         /// The index of the function type to spawn.
+         func_ty_index: u32,
+     },
+     /// A function which spawns a new thread by invoking the shared function
+     /// passed as an index into a `funcref` table.
+     ThreadSpawnIndirect {
++        /// Whether the spawned thread is preemptive (`shared`) or cooperative.
++        shared: bool,
+         /// The index of the function type to spawn.
+         func_ty_index: u32,
+         /// The index of the table to use for the indirect spawn.
+@@ -85,7 +89,10 @@ pub enum CanonicalFunction {
+     },
+     /// A function which returns the number of threads that can be expected to
+     /// execute concurrently
+-    ThreadAvailableParallelism,
++    ThreadAvailableParallelism {
++        /// Whether the function is `shared`.
++        shared: bool,
++    },
+     /// A function which tells the host to enable backpressure by incrementing
+     /// the component's counter by 1.
+     BackpressureInc,
+@@ -446,18 +453,31 @@ impl<'a> FromReader<'a> for CanonicalFunction {
+                 CanonicalFunction::ThreadYieldThenPromote
+             }
+             0x40 => CanonicalFunction::ThreadSpawnRef {
++                shared: read_shared_byte(reader)?,
+                 func_ty_index: reader.read()?,
+             },
+             0x41 => CanonicalFunction::ThreadSpawnIndirect {
++                shared: read_shared_byte(reader)?,
+                 func_ty_index: reader.read()?,
+                 table_index: reader.read()?,
+             },
+-            0x42 => CanonicalFunction::ThreadAvailableParallelism,
++            0x42 => CanonicalFunction::ThreadAvailableParallelism {
++                shared: read_shared_byte(reader)?,
++            },
+             x => return reader.invalid_leading_byte(x, "canonical function"),
+         })
+     }
+ }
+ 
++/// Reads the `sh?` immediate of the shared-everything-threads builtins.
++fn read_shared_byte(reader: &mut BinaryReader<'_>) -> Result<bool> {
++    match reader.read_u8()? {
++        0x00 => Ok(false),
++        0x01 => Ok(true),
++        x => reader.invalid_leading_byte(x, "shared flag"),
++    }
++}
++
+ fn read_opts(reader: &mut BinaryReader<'_>) -> Result<Box<[CanonicalOption]>> {
+     reader
+         .read_iter(MAX_WASM_CANONICAL_OPTIONS, "canonical options")?
+diff --git a/wasm-tools/wasmparser/src/validator/component.rs b/wasm-tools/wasmparser/src/validator/component.rs
+index 3c3d095..a435eb3 100644
+--- a/wasm-tools/wasmparser/src/validator/component.rs
++++ b/wasm-tools/wasmparser/src/validator/component.rs
+@@ -1247,15 +1247,17 @@ impl ComponentState {
+             CanonicalFunction::ResourceRep { resource } => {
+                 self.resource_rep(resource, types, offset)
+             }
+-            CanonicalFunction::ThreadSpawnRef { func_ty_index } => {
+-                self.thread_spawn_ref(func_ty_index, types, offset)
+-            }
++            CanonicalFunction::ThreadSpawnRef {
++                shared,
++                func_ty_index,
++            } => self.thread_spawn_ref(shared, func_ty_index, types, offset),
+             CanonicalFunction::ThreadSpawnIndirect {
++                shared,
+                 func_ty_index,
+                 table_index,
+-            } => self.thread_spawn_indirect(func_ty_index, table_index, types, offset),
+-            CanonicalFunction::ThreadAvailableParallelism => {
+-                self.thread_available_parallelism(types, offset)
++            } => self.thread_spawn_indirect(shared, func_ty_index, table_index, types, offset),
++            CanonicalFunction::ThreadAvailableParallelism { shared } => {
++                self.thread_available_parallelism(shared, types, offset)
+             }
+             CanonicalFunction::BackpressureInc => self.backpressure_inc(types, offset),
+             CanonicalFunction::BackpressureDec => self.backpressure_dec(types, offset),
+@@ -2404,6 +2406,7 @@ impl ComponentState {
+ 
+     fn thread_spawn_ref(
+         &mut self,
++        shared: bool,
+         func_ty_index: u32,
+         types: &mut TypeAlloc,
+         offset: u64,
+@@ -2413,7 +2416,7 @@ impl ComponentState {
+             "`thread.spawn-ref` requires the shared-everything-threads proposal",
+             offset,
+         )?;
+-        let core_type_id = self.validate_spawn_type(func_ty_index, types, offset)?;
++        let core_type_id = self.validate_spawn_type(shared, func_ty_index, types, offset)?;
+ 
+         // Insert the core function.
+         let packed_index = PackedIndex::from_id(core_type_id).ok_or_else(|| {
+@@ -2421,7 +2424,7 @@ impl ComponentState {
+         })?;
+         let start_func_ref = RefType::concrete(true, packed_index);
+         let func_ty = FuncType::new([ValType::Ref(start_func_ref), ValType::I32], [ValType::I32]);
+-        let core_ty = SubType::func(func_ty, true);
++        let core_ty = SubType::func(func_ty, shared);
+         let id = types.intern_sub_type(core_ty, offset)?;
+         self.core_funcs.push(id);
+ 
+@@ -2430,6 +2433,7 @@ impl ComponentState {
+ 
+     fn thread_spawn_indirect(
+         &mut self,
++        shared: bool,
+         func_ty_index: u32,
+         table_index: u32,
+         types: &mut TypeAlloc,
+@@ -2440,36 +2444,48 @@ impl ComponentState {
+             "`thread.spawn-indirect` requires the shared-everything-threads proposal",
+             offset,
+         )?;
+-        let _ = self.validate_spawn_type(func_ty_index, types, offset)?;
++        let _ = self.validate_spawn_type(shared, func_ty_index, types, offset)?;
+ 
+         // Check this much like `call_indirect` (see
+         // `OperatorValidatorTemp::check_call_indirect_ty`), but loosen the
+         // table type restrictions to just a `funcref`. See the component model
+         // for more details:
+         // https://github.com/WebAssembly/component-model/blob/main/design/mvp/CanonicalABI.md#-canon-threadspawn-indirect.
++        //
++        // The table's sharedness follows the `shared` immediate: a shared
++        // table cannot hold the non-shared functions a cooperative spawn takes.
+         let table = self.table_at(table_index, offset)?;
+ 
++        let element_type = if shared {
++            RefType::FUNCREF
++                .shared()
++                .expect("a funcref can always be shared")
++        } else {
++            RefType::FUNCREF
++        };
+         SubtypeCx::table_type(
+             table,
+             &TableType {
+                 initial: 0,
+                 maximum: None,
+                 table64: false,
+-                shared: true,
+-                element_type: RefType::FUNCREF
+-                    .shared()
+-                    .expect("a funcref can always be shared"),
++                shared,
++                element_type,
+             },
+             offset,
+         )
+         .map_err(|mut e| {
+-            e.add_context("table is not a 32-bit shared table of (ref null (shared func))".into());
++            e.add_context(if shared {
++                "table is not a 32-bit shared table of (ref null (shared func))".into()
++            } else {
++                "table is not a 32-bit table of (ref null func)".into()
++            });
+             e
+         })?;
+ 
+         // Insert the core function.
+         let func_ty = FuncType::new([ValType::I32, ValType::I32], [ValType::I32]);
+-        let core_ty = SubType::func(func_ty, true);
++        let core_ty = SubType::func(func_ty, shared);
+         let id = types.intern_sub_type(core_ty, offset)?;
+         self.core_funcs.push(id);
+ 
+@@ -2478,12 +2494,14 @@ impl ComponentState {
+ 
+     /// Validates the type of a `thread.spawn*` instruction.
+     ///
+-    /// This is currently limited to shared functions with the signature `[i32]
+-    /// -> []`. See component model [explanation] for more details.
++    /// This is currently limited to functions with the signature `[i32] -> []`,
++    /// shared exactly when the spawn is. See component model [explanation]
++    /// for more details.
+     ///
+     /// [explanation]: https://github.com/WebAssembly/component-model/blob/main/design/mvp/CanonicalABI.md#-canon-threadspawn-ref
+     fn validate_spawn_type(
+         &self,
++        shared: bool,
+         func_ty_index: u32,
+         types: &TypeAlloc,
+         offset: u64,
+@@ -2493,8 +2511,11 @@ impl ComponentState {
+             ComponentCoreTypeId::Module(_) => bail!(offset, "expected a core function type"),
+         };
+         let sub_ty = &types[core_type_id];
+-        if !sub_ty.composite_type.shared {
+-            bail!(offset, "spawn type must be shared");
++        if sub_ty.composite_type.shared != shared {
++            if shared {
++                bail!(offset, "spawn type must be shared");
++            }
++            bail!(offset, "spawn type must not be shared without `shared`");
+         }
+         match &sub_ty.composite_type.inner {
+             CompositeInnerType::Func(func_ty) => {
+@@ -2513,7 +2534,12 @@ impl ComponentState {
+         Ok(core_type_id)
+     }
+ 
+-    fn thread_available_parallelism(&mut self, types: &mut TypeAlloc, offset: u64) -> Result<()> {
++    fn thread_available_parallelism(
++        &mut self,
++        shared: bool,
++        types: &mut TypeAlloc,
++        offset: u64,
++    ) -> Result<()> {
+         require_feature::shared_everything_threads(
+             self.features,
+             "`thread.available_parallelism` requires the shared-everything-threads proposal",
+@@ -2521,7 +2547,7 @@ impl ComponentState {
+         )?;
+ 
+         let func_ty = FuncType::new([], [ValType::I32]);
+-        let core_ty = SubType::func(func_ty, true);
++        let core_ty = SubType::func(func_ty, shared);
+         let id = types.intern_sub_type(core_ty, offset)?;
+         self.core_funcs.push(id);
+ 
+diff --git a/wasm-tools/wasmprinter/src/component.rs b/wasm-tools/wasmprinter/src/component.rs
+index 517e4d0..811245f 100644
+--- a/wasm-tools/wasmprinter/src/component.rs
++++ b/wasm-tools/wasmprinter/src/component.rs
+@@ -969,23 +969,37 @@ impl Printer<'_, '_> {
+                         me.print_idx(&state.component.type_names, resource)
+                     })?;
+                 }
+-                CanonicalFunction::ThreadSpawnRef { func_ty_index } => {
++                CanonicalFunction::ThreadSpawnRef {
++                    shared,
++                    func_ty_index,
++                } => {
+                     self.print_intrinsic(state, "canon thread.spawn-ref ", &|me, state| {
++                        if shared {
++                            me.print_type_keyword("shared ")?;
++                        }
+                         me.print_idx(&state.core.type_names, func_ty_index)
+                     })?;
+                 }
+                 CanonicalFunction::ThreadSpawnIndirect {
++                    shared,
+                     func_ty_index,
+                     table_index,
+                 } => {
+                     self.print_intrinsic(state, "canon thread.spawn-indirect ", &|me, state| {
++                        if shared {
++                            me.print_type_keyword("shared ")?;
++                        }
+                         me.print_idx(&state.core.type_names, func_ty_index)?;
+                         me.result.write_str(" ")?;
+                         me.print_idx(&state.core.table_names, table_index)
+                     })?;
+                 }
+-                CanonicalFunction::ThreadAvailableParallelism => {
+-                    self.print_intrinsic(state, "canon thread.available_parallelism", &|_, _| {
++                CanonicalFunction::ThreadAvailableParallelism { shared } => {
++                    self.print_intrinsic(state, "canon thread.available-parallelism", &|me, _| {
++                        if shared {
++                            me.result.write_str(" ")?;
++                            me.print_type_keyword("shared")?;
++                        }
+                         Ok(())
+                     })?;
+                 }
+diff --git a/wasm-tools/wast/src/component/binary.rs b/wasm-tools/wast/src/component/binary.rs
+index 706d7b2..59d3f76 100644
+--- a/wasm-tools/wast/src/component/binary.rs
++++ b/wasm-tools/wast/src/component/binary.rs
+@@ -356,16 +356,19 @@ impl<'a> Encoder<'a> {
+                 }
+                 CoreFuncKind::ThreadSpawnRef(info) => {
+                     self.core_func_names.push(name);
+-                    self.funcs.thread_spawn_ref(info.ty.idx.into());
++                    self.funcs.thread_spawn_ref(info.shared, info.ty.idx.into());
+                 }
+                 CoreFuncKind::ThreadSpawnIndirect(info) => {
+                     self.core_func_names.push(name);
+-                    self.funcs
+-                        .thread_spawn_indirect(info.ty.idx.into(), info.table.idx.into());
++                    self.funcs.thread_spawn_indirect(
++                        info.shared,
++                        info.ty.idx.into(),
++                        info.table.idx.into(),
++                    );
+                 }
+-                CoreFuncKind::ThreadAvailableParallelism(_info) => {
++                CoreFuncKind::ThreadAvailableParallelism(info) => {
+                     self.core_func_names.push(name);
+-                    self.funcs.thread_available_parallelism();
++                    self.funcs.thread_available_parallelism(info.shared);
+                 }
+                 CoreFuncKind::BackpressureInc => {
+                     self.core_func_names.push(name);
 diff --git a/wasm-tools/wast/src/component/func.rs b/wasm-tools/wast/src/component/func.rs
-index 6c3103c..77a3352 100644
+index 6c3103c..9eacc43 100644
 --- a/wasm-tools/wast/src/component/func.rs
 +++ b/wasm-tools/wast/src/component/func.rs
 @@ -127,7 +127,9 @@ impl<'a> CoreFuncKind<'a> {
@@ -514,19 +1017,68 @@ index 6c3103c..77a3352 100644
              Ok(CoreFuncKind::ThreadAvailableParallelism(parser.parse()?))
          } else if l.peek::<kw::backpressure_inc>()? {
              parser.parse::<kw::backpressure_inc>()?;
-@@ -569,7 +571,11 @@ pub struct CanonThreadAvailableParallelism;
+@@ -529,6 +531,8 @@ impl<'a> Parse<'a> for CanonResourceRep<'a> {
+ /// Information relating to the `thread.spawn-ref` intrinsic.
+ #[derive(Debug)]
+ pub struct CanonThreadSpawnRef<'a> {
++    /// Whether the spawned thread is preemptive (`shared`) or cooperative.
++    pub shared: bool,
+     /// The function type that is being spawned.
+     pub ty: CoreItemRef<'a, kw::r#type>,
+ }
+@@ -538,6 +542,7 @@ impl<'a> Parse<'a> for CanonThreadSpawnRef<'a> {
+         parser.parse::<kw::thread_spawn_ref>()?;
+ 
+         Ok(Self {
++            shared: parser.parse::<Option<kw::shared>>()?.is_some(),
+             ty: parser.parse::<CorePrefixedRef<'_, _, false>>()?.0,
+         })
+     }
+@@ -548,6 +553,8 @@ impl<'a> Parse<'a> for CanonThreadSpawnRef<'a> {
+ /// This should look quite similar to parsing of `CallIndirect`.
+ #[derive(Debug)]
+ pub struct CanonThreadSpawnIndirect<'a> {
++    /// Whether the spawned thread is preemptive (`shared`) or cooperative.
++    pub shared: bool,
+     /// The function type that is being spawned.
+     pub ty: CoreItemRef<'a, kw::r#type>,
+     /// The table that this spawn is going to be indexing.
+@@ -557,20 +564,30 @@ pub struct CanonThreadSpawnIndirect<'a> {
+ impl<'a> Parse<'a> for CanonThreadSpawnIndirect<'a> {
+     fn parse(parser: Parser<'a>) -> Result<Self> {
+         parser.parse::<kw::thread_spawn_indirect>()?;
++        let shared = parser.parse::<Option<kw::shared>>()?.is_some();
+         let ty = parser.parse::<CorePrefixedRef<'_, _, false>>()?.0;
+         let table = parser.parse::<CorePrefixedRef<'_, _, true>>()?.0;
+-        Ok(Self { ty, table })
++        Ok(Self { shared, ty, table })
+     }
+ }
+ 
+-/// Information relating to the `thread.spawn` intrinsic.
++/// Information relating to the `thread.available-parallelism` intrinsic.
+ #[derive(Debug)]
+-pub struct CanonThreadAvailableParallelism;
++pub struct CanonThreadAvailableParallelism {
++    /// Whether the function is `shared`.
++    pub shared: bool,
++}
  
  impl<'a> Parse<'a> for CanonThreadAvailableParallelism {
      fn parse(parser: Parser<'a>) -> Result<Self> {
 -        parser.parse::<kw::thread_available_parallelism>()?;
+-        Ok(Self)
 +        if parser.peek::<kw::thread_available_parallelism_hyphen>()? {
 +            parser.parse::<kw::thread_available_parallelism_hyphen>()?;
 +        } else {
 +            parser.parse::<kw::thread_available_parallelism>()?;
 +        }
-         Ok(Self)
++        Ok(Self {
++            shared: parser.parse::<Option<kw::shared>>()?.is_some(),
++        })
      }
  }
+ 
 diff --git a/wasm-tools/wast/src/lib.rs b/wasm-tools/wast/src/lib.rs
 index 20c7ca9..e917352 100644
 --- a/wasm-tools/wast/src/lib.rs
