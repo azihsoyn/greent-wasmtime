@@ -274,6 +274,16 @@ if [ $? -ne 0 ]; then
   fails=$((fails + 1))
   echo "FAIL component-spawn-libcalls:"; show "$out"
 fi
+# More parallel threads than workers: spinning threads give up their worker
+# at epoch checks, and waiting threads park.
+for g in component-spawn-preempt component-spawn-park; do
+  runs=$((runs + 1))
+  out=$(run guests/wat/$g.wat)
+  if [ $? -ne 0 ]; then
+    fails=$((fails + 1))
+    echo "FAIL $g:"; show "$out"
+  fi
+done
 # The pinned store context refuses this component; it runs with cooperative
 # threads instead.
 runs=$((runs + 1))

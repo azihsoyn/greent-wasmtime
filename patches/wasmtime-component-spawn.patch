@@ -1181,7 +1181,7 @@ index fef6591..321b534 100644
          })?;
  
 diff --git a/crates/wasmtime/src/runtime/vm/libcalls.rs b/crates/wasmtime/src/runtime/vm/libcalls.rs
-index 6e95b15..0c4971d 100644
+index 6e95b15..766cbcc 100644
 --- a/crates/wasmtime/src/runtime/vm/libcalls.rs
 +++ b/crates/wasmtime/src/runtime/vm/libcalls.rs
 @@ -443,6 +443,19 @@ unsafe fn table_grow(
@@ -1204,11 +1204,16 @@ index 6e95b15..0c4971d 100644
      let object = Growable::Table(instance, defined_table_index);
      let growth = match store.rr_growth_begin(object, delta)? {
          // Replay fails the growth without attempting it, as it failed when
-@@ -901,12 +914,33 @@ fn memory_atomic_notify(
+@@ -901,12 +914,45 @@ fn memory_atomic_notify(
      count: u32,
  ) -> Result<u32, Trap> {
      let memory = DefinedMemoryIndex::from_u32(memory_index);
 +    if let Some(shared) = callers_shared_memory(store, memory) {
++        // greent patch: waiters of a store with a parker are parked there.
++        if let Some(parker) = &store.waitqueue_parker {
++            let key = memory_wait_key(shared.atomic_addr(addr_index, 4)?);
++            return Ok(parker.notify(key, count));
++        }
 +        return shared.atomic_notify(addr_index, count);
 +    }
      store
@@ -1217,6 +1222,13 @@ index 6e95b15..0c4971d 100644
          .atomic_notify(addr_index, count)
  }
  
++/// greent patch: a parker's key for a wait on the shared memory atomic at
++/// `addr`: its host address with the top bit set, which no waitqueue key
++/// (an i31) has.
++fn memory_wait_key(addr: *mut u8) -> u64 {
++    addr as u64 | 1 << 63
++}
++
 +/// greent patch: the calling instance's memory `memory` if it is shared, with
 +/// `pinned_store_context`. The instance may be another store's, so it is only
 +/// reached through `&`, which is enough for a shared memory (as in
@@ -1238,25 +1250,65 @@ index 6e95b15..0c4971d 100644
  // Implementation of `memory.atomic.wait32` for locally defined memories.
  #[cfg(feature = "threads")]
  fn memory_atomic_wait32(
-@@ -919,6 +953,11 @@ fn memory_atomic_wait32(
- ) -> Result<u32, Trap> {
+@@ -916,9 +962,30 @@ fn memory_atomic_wait32(
+     addr_index: u64,
+     expected: u32,
+     timeout: u64,
+-) -> Result<u32, Trap> {
++) -> Result<u32> {
      let timeout = (timeout as i64 >= 0).then(|| Duration::from_nanos(timeout));
      let memory = DefinedMemoryIndex::from_u32(memory_index);
 +    let hook = store.blocking_hook.clone();
 +    let _blocking = hook.as_deref().map(Blocking::new);
 +    if let Some(shared) = callers_shared_memory(store, memory) {
++        // greent patch: a store with a parker parks the wait there (keyed by
++        // the address) instead of blocking its OS thread.
++        if let Some(parker) = store.waitqueue_parker.clone() {
++            let addr = shared.atomic_addr(addr_index, 4)?;
++            // SAFETY: checked above; the memory outlives the wait, which reads
++            // it only before parking.
++            let atomic: &'static AtomicU32 = unsafe { AtomicU32::from_ptr(addr.cast()) };
++            let expected = expected.to_le();
++            let still_expected = move || atomic.load(SeqCst) == expected;
++            let key = memory_wait_key(addr);
++            drop(_blocking);
++            return block_on!(store, async move |_store, _asyncness| {
++                parker.wait(key, Box::new(still_expected), timeout).await
++            })
++            .and_then(|r| r);
++        }
 +        return Ok(shared.atomic_wait32(addr_index, expected, timeout)? as u32);
 +    }
      Ok(store
          .instance_mut(instance)
          .get_defined_memory_mut(memory)
-@@ -937,12 +976,37 @@ fn memory_atomic_wait64(
- ) -> Result<u32, Trap> {
+@@ -934,15 +1001,56 @@ fn memory_atomic_wait64(
+     addr_index: u64,
+     expected: u64,
+     timeout: u64,
+-) -> Result<u32, Trap> {
++) -> Result<u32> {
      let timeout = (timeout as i64 >= 0).then(|| Duration::from_nanos(timeout));
      let memory = DefinedMemoryIndex::from_u32(memory_index);
 +    let hook = store.blocking_hook.clone();
 +    let _blocking = hook.as_deref().map(Blocking::new);
 +    if let Some(shared) = callers_shared_memory(store, memory) {
++        // greent patch: a store with a parker parks the wait there (keyed by
++        // the address) instead of blocking its OS thread.
++        if let Some(parker) = store.waitqueue_parker.clone() {
++            let addr = shared.atomic_addr(addr_index, 8)?;
++            // SAFETY: checked above; the memory outlives the wait, which reads
++            // it only before parking.
++            let atomic: &'static AtomicU64 = unsafe { AtomicU64::from_ptr(addr.cast()) };
++            let expected = expected.to_le();
++            let still_expected = move || atomic.load(SeqCst) == expected;
++            let key = memory_wait_key(addr);
++            drop(_blocking);
++            return block_on!(store, async move |_store, _asyncness| {
++                parker.wait(key, Box::new(still_expected), timeout).await
++            })
++            .and_then(|r| r);
++        }
 +        return Ok(shared.atomic_wait64(addr_index, expected, timeout)? as u32);
 +    }
      Ok(store
@@ -1288,7 +1340,7 @@ index 6e95b15..0c4971d 100644
  // `waitqueue.new` (shared-everything-threads).
  #[cfg(feature = "threads")]
  fn waitqueue_new(_store: &mut dyn VMStore, _instance: InstanceId) -> Result<u32, Trap> {
-@@ -1006,6 +1070,8 @@ fn waitqueue_wait(
+@@ -1006,6 +1114,8 @@ fn waitqueue_wait(
      let key = waitqueue::key(queue)?;
      let timeout = (timeout as i64 >= 0).then(|| Duration::from_nanos(timeout));
      let Some(parker) = store.waitqueue_parker.clone() else {
@@ -1297,6 +1349,23 @@ index 6e95b15..0c4971d 100644
          return Ok(waitqueue::wait_blocking(key, still_expected, timeout));
      };
      block_on!(store, async move |_store, _asyncness| {
+diff --git a/crates/wasmtime/src/runtime/vm/memory/shared_memory.rs b/crates/wasmtime/src/runtime/vm/memory/shared_memory.rs
+index c732529..8cebeb4 100644
+--- a/crates/wasmtime/src/runtime/vm/memory/shared_memory.rs
++++ b/crates/wasmtime/src/runtime/vm/memory/shared_memory.rs
+@@ -190,6 +190,12 @@ impl SharedMemory {
+         Ok(result)
+     }
+ 
++    /// greent patch: the host address of the `size`-byte atomic at
++    /// `addr_index`, checked as `memory.atomic.wait*` and `notify` check it.
++    pub fn atomic_addr(&self, addr_index: u64, size: u64) -> Result<*mut u8, Trap> {
++        validate_atomic_addr(&self.0.def.0, addr_index, size, size)
++    }
++
+     /// Implementation of `memory.atomic.notify` for this shared memory.
+     pub fn atomic_notify(&self, addr_index: u64, count: u32) -> Result<u32, Trap> {
+         let ptr = validate_atomic_addr(&self.0.def.0, addr_index, 4, 4)?;
 diff --git a/crates/wasmtime/src/sync_nostd.rs b/crates/wasmtime/src/sync_nostd.rs
 index 5c94a7e..96f6a6b 100644
 --- a/crates/wasmtime/src/sync_nostd.rs

@@ -205,22 +205,27 @@ Wasmtime は component の協調スレッド（`thread.new-indirect` など、WA
 - spawner が無いとき、または core インスタンスを共有できないときは、今までどおり component のストアの協調スレッドにする。別のストアのスレッドからこの形になる spawn をすると trap する
 - 別のストアのスレッドから呼ばれた `memory.atomic.wait32`・`wait64`・`notify` は、ストアのインスタンスの一覧ではなく、呼んだインスタンスの vmctx から shared memory を引く（`memory.grow` と同じ）。前は一覧を代わりの id で引いて panic していた
 - pinned store context では、shared な table の `table.grow` は失敗する（-1 を返す。`table.grow` は失敗してよい）。table を伸ばすと要素の場所が変わるが、ほかのストアのスレッドがその table を読んでいるかもしれない。前は別のストアのスレッドから伸ばすと panic し、持ち主のストアから伸ばすと読んでいるスレッドが古い場所を読みうる
+- `WaitqueueParker` を持つストアでは、shared memory の `memory.atomic.wait32`・`wait64` も parker で待つ（`block_on!`）。キーは atomic のホストのアドレスの最上位ビットを立てたもので、waitqueue のキー（i31）と重ならない。`notify` も parker に回す。同じ memory を使うストアがすべて同じ parker を持つ必要がある
 - `Store::set_blocking_hook`（`BlockingHook`）：ストアの wasm が wait（`memory.atomic.wait*`、`WaitqueueParker` の無い waitqueue の wait）で OS スレッドを止める前と、続ける前に呼ばれる。そのあいだストアは wasm を動かさず、wasm のフレームも変わらないので、共有ヒープの回収がそれを辿ってよい
 
 ### greent での扱い
 
 - component の実行（`src/component.rs`）で、component のスレッドと SET（と、それが要る threads・shared memory・function references・GC）を有効にした
-- component に `shared` の spawn があるときだけ pinned store context を有効にし、spawner を渡す。spawner は、スレッド 1 本ごとに OS スレッドと新しいストアを作り、そのストアにも spawner を渡す（spawn したスレッドからの spawn のため）
+- component に `shared` の spawn があるときだけ pinned store context を有効にし、spawner を渡す。spawner は、スレッド 1 本ごとに greent の M:N executor（ワーカーは CPU の数）の green thread を作る。スレッドが初めて動くときに新しいストアを作り、そのストアにも spawner を渡す（spawn したスレッドからの spawn のため）
+  - 待ち（`memory.atomic.wait*` と waitqueue の wait）はワーカーを手放す。component のストアとスレッドのストアすべてが 1 つの `Parker` を `WaitqueueParker` として持つので、どのストアの `notify` もほかのストアの待ちを起こす。タイムアウトは greent のタイマーで待つ
+  - プリエンプションは epoch で行う。最初の spawn でティッカーのスレッドを起こし、1 ms ごとに epoch を進める。スレッドのストアは epoch のチェックでワーカーを手放す（`yield_global`）。component のストアは手放さない（tokio のスレッドで動く）
+  - ファイバーのスタックは core と同じキャッシュ（`stack_cache`）から取る。ストアがスレッドごとなので、Wasmtime のストア内の再利用は効かない
+  - 10,000 本の spawn と join は約 9 ms（起動を除く。OS スレッド 1 本ずつのときは約 140 ms）
   - スレッドの番号は 2^30 から数える。component のストアの協調スレッドの番号と重ならないようにするため
   - `thread.available-parallelism shared` は CPU の数を返す
   - pinned store context が component を断ったとき（pinned register の無いターゲット、または `thread_local` な global を持つ core インスタンスが 2 つ以上あってストアに収まらないとき）は、pinned store context 無しで作り直し、協調スレッドで動かす。断られるのは `wasi:cli/run` の前（Engine・Component の作成とインスタンス化）。ただしインスタンス化の途中で断られると、それより前に作った core インスタンスの start 関数はもう一度動く
   - 並列のスレッドが trap すると、仕様どおり component のインスタンス全体が止まる。greent はメインのスレッドの trap と同じくエラーを表示し、終了コード 1 でプロセスを終える
   - `wasi:cli/run` が返ったときにまだ動いているスレッドは、ネイティブのプログラムで main が返ったときと同じく、プロセスの終了で止まる。そのため component のストアは解放しない
 - core モジュールが GC を使う（struct・array の型か例外の tag がある）component では、ランに 1 つの共有 GC ヒープ（段階 2a）を作り、component のストアと並列のスレッドのストアすべてに渡す。copying collector と epoch のチェックを有効にする
-  - 回収（段階 2b）では、ストアを全部止める。`GcGate` が、wasm を動かしうるストアを数える。component のストアは future が poll されているあいだ、並列のスレッドのストアはスレッドが動いているあいだ数える
+  - 回収（段階 2b）では、ストアを全部止める。`GcGate` が、wasm を動かしうるストアを数える。component のストアも並列のスレッドのストアも、future（スレッドなら green thread のタスク）が poll されているあいだ数える。poll されていないストアのフレームは止まったファイバーにあり、回収はそれも辿る
   - 止まっているとみなすのは次のとき。どれもストアの wasm のフレームが store context にあり、回収がそれを辿る
     - epoch のチェックの callback の中で回収を待っている（回収を求めるストアが epoch を進める）
-    - wait で OS スレッドを止めている（`BlockingHook`）
+    - wait で OS スレッドを止めている（`BlockingHook`）。parker で待つスレッドは poll されていないので、そもそも数えない
     - 割り当ての中で、ほかのストアの回収を待っている
   - component のストアが poll されていないあいだは、協調スレッドのフレームは止まったファイバーにあり、Wasmtime の回収はそれも辿る
 - 協調スレッド（`shared` の無い spawn、または共有できない core インスタンス）は、親が `thread.yield` などで止まったときに動く。親が止まらずに待ち続けると進まない
@@ -266,6 +271,8 @@ greent は既定で 1 つのインスタンスをすべてのスレッドで共�
 - `guests/wat/component-spawn-gc.wat`（`scripts/check.sh`）：`shared` の spawn で作った 4 本が、それぞれ構造体を 2,000 万個割り当てて捨てる（共有ヒープの回収が 6 回起きる）。そのあいだ、ローカル変数に 1,000 個のリスト、`thread_local` な global に 1 個を持ち、1 本目は shared な global にも 1 個置く。`run` も待つあいだ割り当てる。最後に全部の値を足して確かめる
   - 4 本ずつ並べて 25 回ずつ流して、失敗は 0 回。並列のスレッドのストアを `GcGate` で数えないようにすると 10 回中 10 回失敗する
 - `guests/wat/component-spawn-libcalls.wat`（`scripts/check.sh`）：並列のスレッドが、component のストアが持つインスタンスの libcall を使う。shared memory の wait と notify（両方向）、`memory.fill`・`copy`・`init`・`grow`、shared な table の `set`・`get`・`fill`・`copy`・`size`、失敗する `table.grow`
+- `guests/wat/component-spawn-preempt.wat`（`scripts/check.sh`）：CPU の数の 4 倍のスレッドが、全員そろうまで yield せずにスピンする。スピンするスレッドがワーカーを手放さないと終わらない
+- `guests/wat/component-spawn-park.wat`（`scripts/check.sh`）：CPU の数の 4 倍のスレッドが shared memory で待ち、run がまとめて起こす。待つスレッドがワーカーを止めると、残りのスレッドが動けず終わらない
 - `guests/wat/component-spawn-fallback.wat`（`scripts/check.sh`）：`thread_local` な global を持つ core インスタンスが 2 つある。pinned store context が断るので協調スレッドで動き、2 つの global が混ざらないことを確かめる
 - `guests/wat/component-spawn-trap.wat`（`scripts/check.sh`）：`shared` の spawn で作ったスレッドが trap し、`wasi:cli/run` は止まらずに待ち続ける。ランはすぐ終了コード 1 で終わる
 - Wasmtime の wast 全体（1,678 件）と greent の spec_wast（592 件）が通る
