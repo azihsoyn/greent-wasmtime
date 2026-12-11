@@ -4,8 +4,13 @@
 ;; global; thread 1 also puts a node in a shared global, and run allocates
 ;; while it waits. run exits 0 when every kept node survived: each thread adds
 ;; its list's sum (1,000 times its context) and its global's node (its
-;; context), and the shared global's node holds 42.
+;; context), and the shared global's node holds 42. Another core instance's
+;; `thread_local` global comes first in the store context.
 (component
+  ;; Takes the first thread global slot, so the `thread_local` node global
+  ;; of $Core is in another slot than 0.
+  (core module $Pad (global (export "g") (thread_local mut i32) (i32.const 0)))
+  (core instance $pad (instantiate $Pad))
   (core module $Core
     (rec (type $node (shared (struct (field i32) (field (ref null $node))))))
     (type $start (shared (func (param i32))))

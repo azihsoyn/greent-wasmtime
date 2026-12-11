@@ -245,7 +245,7 @@ index 6d47163..ed11b2b 100644
          | ThreadSuspend { instance, .. }
          | ThreadYield { instance, .. }
 diff --git a/crates/environ/src/component/translate.rs b/crates/environ/src/component/translate.rs
-index d6a8eec..9352bbd 100644
+index d6a8eec..184f94a 100644
 --- a/crates/environ/src/component/translate.rs
 +++ b/crates/environ/src/component/translate.rs
 @@ -314,6 +314,21 @@ enum LocalInitializer<'data> {
@@ -270,7 +270,15 @@ index d6a8eec..9352bbd 100644
      },
      ThreadResumeLater {
          func: ModuleInternedTypeIndex,
-@@ -1069,10 +1084,39 @@ impl<'a, 'data> Translator<'a, 'data> {
+@@ -548,6 +563,7 @@ impl<'a, 'data> Translator<'a, 'data> {
+ 
+         self.analyze_imports(&translation);
+         self.mark_component_internal_modules(&translation);
++        assign_thread_global_slots(&mut self.static_modules)?;
+ 
+         Ok((translation, self.static_modules))
+     }
+@@ -1069,10 +1085,39 @@ impl<'a, 'data> Translator<'a, 'data> {
                              core_func_index += 1;
                              LocalInitializer::ResourceRep(resource, ty)
                          }
@@ -314,7 +322,7 @@ index d6a8eec..9352bbd 100644
                          }
                          wasmparser::CanonicalFunction::BackpressureInc => {
                              let core_type = self.core_func_signature(core_func_index)?;
-@@ -1358,6 +1402,8 @@ impl<'a, 'data> Translator<'a, 'data> {
+@@ -1358,6 +1403,8 @@ impl<'a, 'data> Translator<'a, 'data> {
                                  func,
                                  start_func_ty,
                                  start_func_table_index: TableIndex::from_u32(table_index),
@@ -323,7 +331,7 @@ index d6a8eec..9352bbd 100644
                              }
                          }
                          wasmparser::CanonicalFunction::ThreadResumeLater => {
-@@ -1427,6 +1473,7 @@ impl<'a, 'data> Translator<'a, 'data> {
+@@ -1427,6 +1474,7 @@ impl<'a, 'data> Translator<'a, 'data> {
                      self.types.module_types_builder(),
                      static_module_index,
                  )
@@ -331,6 +339,41 @@ index d6a8eec..9352bbd 100644
                  .translate(
                      parser,
                      component
+@@ -2239,3 +2287,34 @@ fn ambiguous_entities(
+ 
+     ambiguous
+ }
++
++/// greent patch: gives the `thread_globals` of each core module its own slots
++/// (`Module::thread_global_base`), so that instances of different modules can
++/// share a store context (`pinned_store_context`).
++fn assign_thread_global_slots(
++    modules: &mut PrimaryMap<StaticModuleIndex, ModuleTranslation<'_>>,
++) -> Result<()> {
++    let mut room = 0u32;
++    let mut gc_refs = TryVec::new();
++    for translation in modules.values_mut() {
++        let module = &mut translation.module;
++        if !module.component_core || module.thread_globals.is_empty() {
++            continue;
++        }
++        module.thread_global_base = room;
++        for (i, index) in module.thread_globals.iter().enumerate() {
++            let ty = module.globals[module.global_index(*index)].wasm_ty;
++            if matches!(ty, WasmValType::Ref(r) if r.is_vmgcref_type_and_not_i31()) {
++                gc_refs.push(room + u32::try_from(i).unwrap())?;
++            }
++        }
++        room += u32::try_from(module.thread_globals.len()).unwrap();
++    }
++    for translation in modules.values_mut() {
++        let module = &mut translation.module;
++        if module.component_core && !module.thread_globals.is_empty() {
++            module.component_thread_globals = Some((room, gc_refs.try_clone()?));
++        }
++    }
++    Ok(())
++}
 diff --git a/crates/environ/src/component/translate/adapt.rs b/crates/environ/src/component/translate/adapt.rs
 index 2cf386b..828e4b1 100644
 --- a/crates/environ/src/component/translate/adapt.rs
@@ -386,10 +429,26 @@ index 98147ea..243c681 100644
                  ));
                  frame.funcs.push((*func, dfg::CoreDef::Trampoline(index)));
 diff --git a/crates/environ/src/module.rs b/crates/environ/src/module.rs
-index 9553342..8dbf9f3 100644
+index 9553342..ca9f9c6 100644
 --- a/crates/environ/src/module.rs
 +++ b/crates/environ/src/module.rs
-@@ -341,6 +341,13 @@ pub struct Module {
+@@ -335,12 +335,29 @@ pub struct Module {
+     /// in `thread_globals_overflow`). Empty for other modules.
+     pub thread_globals: TryVec<DefinedGlobalIndex>,
+ 
++    /// greent patch: the slot of the first of `thread_globals`. Core modules
++    /// of one component take slots after each other, so that their instances
++    /// can share a store context (0 for other modules).
++    pub thread_global_base: u32,
++
++    /// greent patch: for a core module of a component, the slots every core
++    /// module of the component takes, and those that hold GC references: a
++    /// thread running this module's function may call into the others.
++    pub component_thread_globals: Option<(u32, TryVec<u32>)>,
++
+     /// greent patch: set for a module whose memories are all shared and whose
+     /// code writes tables (or drops element segments). With
+     /// `pinned_store_context` its defined tables and passive element segments
      /// are per store: the `VMStoreContext`'s `thread_tables` points at their
      /// `VMTableDefinition`s.
      pub per_thread_tables: bool,
@@ -403,25 +462,52 @@ index 9553342..8dbf9f3 100644
  }
  
  /// Initialization routines for creating an instance, encompassing imports,
-@@ -421,6 +428,7 @@ impl Module {
+@@ -420,7 +437,10 @@ impl Module {
+             global_initializers: Default::default(),
              tags: Default::default(),
              thread_globals: Default::default(),
++            thread_global_base: 0,
++            component_thread_globals: None,
              per_thread_tables: false,
 +            component_core: false,
          }
      }
  
-@@ -795,6 +803,7 @@ impl TypeTrace for Module {
+@@ -543,7 +563,16 @@ impl Module {
+     pub fn thread_global_slot(&self, index: DefinedGlobalIndex) -> Option<u32> {
+         // Pushed in index order while translating the global section.
+         let slot = self.thread_globals.binary_search(&index).ok()?;
+-        Some(u32::try_from(slot).unwrap())
++        Some(self.thread_global_base + u32::try_from(slot).unwrap())
++    }
++
++    /// greent patch: how many thread global slots a store context running
++    /// this module needs.
++    pub fn thread_global_room(&self) -> usize {
++        match &self.component_thread_globals {
++            Some((room, _)) => *room as usize,
++            None => self.thread_global_base as usize + self.thread_globals.len(),
++        }
+     }
+ 
+     /// Convert a `GlobalIndex` into a `DefinedGlobalIndex`. Returns None if the
+@@ -794,7 +823,10 @@ impl TypeTrace for Module {
+             global_initializers: _,
              tags,
              thread_globals: _,
++            thread_global_base: _,
++            component_thread_globals: _,
              per_thread_tables: _,
 +            component_core: _,
          } = self;
  
          for t in types.values().copied() {
-@@ -852,6 +861,7 @@ impl TypeTrace for Module {
+@@ -851,7 +883,10 @@ impl TypeTrace for Module {
+             global_initializers: _,
              tags,
              thread_globals: _,
++            thread_global_base: _,
++            component_thread_globals: _,
              per_thread_tables: _,
 +            component_core: _,
          } = self;
@@ -741,10 +827,20 @@ index 0c0023c..5d24640 100644
          );
          // A spawned thread's store starts its per-thread globals from these
 diff --git a/crates/wasmtime/src/runtime/store.rs b/crates/wasmtime/src/runtime/store.rs
-index 0c95ac4..e1405e7 100644
+index 0c95ac4..9f18010 100644
 --- a/crates/wasmtime/src/runtime/store.rs
 +++ b/crates/wasmtime/src/runtime/store.rs
-@@ -507,6 +507,9 @@ pub struct StoreOpaque {
+@@ -492,6 +492,9 @@ pub struct StoreOpaque {
+     /// greent patch: an instance keeps its mutable globals in
+     /// `vm_store_context.thread_globals`.
+     thread_globals_taken: bool,
++    /// greent patch: the `thread_global_base` of each component core module
++    /// whose instance keeps its globals here (see `allocate_instance`).
++    component_thread_global_bases: Vec<u32>,
+     /// greent patch: thread globals past the inline ones; the store context's
+     /// `thread_globals_overflow` points here.
+     thread_globals_overflow: Option<Box<[crate::runtime::vm::ThreadGlobalSlot]>>,
+@@ -507,6 +510,9 @@ pub struct StoreOpaque {
      /// greent patch: the vmctx of the libcall or host call in progress, for
      /// libcalls on instances shared with other stores.
      pub(crate) pinned_host_vmctx: Option<SendSyncPtr<VMContext>>,
@@ -754,7 +850,7 @@ index 0c95ac4..e1405e7 100644
  
      /// A stand-in for all state that Wasm execution can mutate in this
      /// store (e.g. its stack frames); see `WasmState`.
-@@ -582,6 +585,9 @@ pub struct StoreOpaque {
+@@ -582,6 +588,9 @@ pub struct StoreOpaque {
      /// Parks waits on waiter queues instead of blocking the OS thread.
      #[cfg(feature = "threads")]
      pub(crate) waitqueue_parker: Option<Arc<dyn crate::WaitqueueParker>>,
@@ -764,7 +860,23 @@ index 0c95ac4..e1405e7 100644
      /// Indexed data within this `Store`, used to store information about
      /// globals, functions, memories, etc.
      store_data: StoreData,
-@@ -968,6 +974,8 @@ impl<T> Store<T> {
+@@ -875,7 +884,7 @@ impl<T> Store<T> {
+         use crate::runtime::vm::VMGlobalDefinition;
+         use wasmtime_environ::GlobalConstValue;
+         let env = module.env_module();
+-        self.inner.reserve_thread_globals(env.thread_globals.len());
++        self.inner.reserve_thread_globals(env.thread_global_room());
+         let mut initialized = 0;
+         for (index, val) in env.global_initializers.iter() {
+             let Some(slot) = env.thread_global_slot(*index) else { continue };
+@@ -962,12 +971,15 @@ impl<T> Store<T> {
+             engine: engine.clone(),
+             vm_store_context: Default::default(),
+             thread_globals_taken: false,
++            component_thread_global_bases: Vec::new(),
+             thread_globals_overflow: None,
+             thread_gc_ref_slots: Vec::new(),
+             thread_tables: Vec::new(),
              thread_table_defs: Box::new([]),
              thread_passive: Vec::new(),
              pinned_host_vmctx: None,
@@ -773,7 +885,7 @@ index 0c95ac4..e1405e7 100644
              wasm_state,
              rr: Default::default(),
              #[cfg(feature = "stack-switching")]
-@@ -993,6 +1001,8 @@ impl<T> Store<T> {
+@@ -993,6 +1005,8 @@ impl<T> Store<T> {
              fuel_yield_interval: None,
              #[cfg(feature = "threads")]
              waitqueue_parker: None,
@@ -782,7 +894,7 @@ index 0c95ac4..e1405e7 100644
              store_data,
              traitobj: StorePtr(None),
              default_caller_vmctx: SendSyncPtr::new(NonNull::dangling()),
-@@ -1398,6 +1408,31 @@ impl<T> Store<T> {
+@@ -1398,6 +1412,31 @@ impl<T> Store<T> {
          self.inner.waitqueue_parker = Some(parker);
      }
  
@@ -814,6 +926,75 @@ index 0c95ac4..e1405e7 100644
      /// Configures epoch-deadline expiration to invoke a custom callback
      /// function.
      ///
+@@ -2751,20 +2790,27 @@ at https://bytecodealliance.org/security.
+     ) -> Result<InstanceId> {
+         self.instances.reserve(1)?;
+ 
+-        // greent patch: thread globals have one home per store context.
+-        let takes_thread_globals = runtime_info
+-            .env_module()
++        // greent patch: thread globals have one home per store context, but
++        // core modules of one component take different slots in it.
++        let env = runtime_info.env_module();
++        let takes_thread_globals = env
+             .thread_globals
+             .first()
+             .is_some_and(|g| runtime_info.thread_global_slot(*g).is_some())
+-            || (self.engine().tunables().pinned_store_context
+-                && runtime_info.env_module().per_thread_tables);
+-        if takes_thread_globals && self.thread_globals_taken {
++            || (self.engine().tunables().pinned_store_context && env.per_thread_tables);
++        let component_slots = takes_thread_globals && env.component_thread_globals.is_some();
++        if takes_thread_globals
++            && self.thread_globals_taken
++            && !(component_slots
++                && !self.component_thread_global_bases.is_empty()
++                && !self.component_thread_global_bases.contains(&env.thread_global_base))
++        {
+             bail!("pinned_store_context: only one instance per store may have mutable globals");
+         }
+-        if takes_thread_globals {
+-            // Instantiation initialises the globals, so room must exist first.
+-            self.reserve_thread_globals(runtime_info.env_module().thread_globals.len());
++        // Instantiation initialises the globals, so room must exist first. A
++        // component's first core instance makes room for every one.
++        if takes_thread_globals && !self.thread_globals_taken {
++            self.reserve_thread_globals(env.thread_global_room());
+         }
+ 
+         let id = self.instances.next_key();
+@@ -2788,8 +2834,11 @@ at https://bytecodealliance.org/security.
+         };
+ 
+         self.thread_globals_taken |= takes_thread_globals;
++        if component_slots {
++            self.component_thread_global_bases.push(env.thread_global_base);
++        }
+         if takes_thread_globals {
+-            self.thread_gc_ref_slots = thread_gc_ref_slots(runtime_info.env_module());
++            self.thread_gc_ref_slots = thread_gc_ref_slots(env);
+         }
+ 
+         let actual = match kind {
+@@ -3034,6 +3083,9 @@ impl<T: fmt::Debug> fmt::Debug for Store<T> {
+ 
+ /// greent patch: the thread global slots of `module` that hold GC references.
+ fn thread_gc_ref_slots(module: &wasmtime_environ::Module) -> Vec<u32> {
++    if let Some((_, slots)) = &module.component_thread_globals {
++        return slots.iter().copied().collect();
++    }
+     module
+         .thread_globals
+         .iter()
+@@ -3042,7 +3094,7 @@ fn thread_gc_ref_slots(module: &wasmtime_environ::Module) -> Vec<u32> {
+             let ty = module.globals[module.global_index(**def)].wasm_ty;
+             matches!(ty, wasmtime_environ::WasmValType::Ref(r) if r.is_vmgcref_type_and_not_i31())
+         })
+-        .map(|(slot, _)| u32::try_from(slot).unwrap())
++        .map(|(slot, _)| module.thread_global_base + u32::try_from(slot).unwrap())
+         .collect()
+ }
+ 
 diff --git a/crates/wasmtime/src/runtime/store/gc.rs b/crates/wasmtime/src/runtime/store/gc.rs
 index 1343271..8fe8a6c 100644
 --- a/crates/wasmtime/src/runtime/store/gc.rs
