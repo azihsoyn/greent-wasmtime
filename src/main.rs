@@ -428,7 +428,11 @@ fn main() -> wasmtime::Result<()> {
             s.wait_not_equal.load(Ordering::Relaxed),
             s.notifies_woken.load(Ordering::Relaxed),
         );
-        eprintln!("greent: notify_calls={}", s.notify_calls.load(Ordering::Relaxed));
+        eprintln!(
+            "greent: notify_calls={} thread_instances_created={}",
+            s.notify_calls.load(Ordering::Relaxed),
+            s.thread_instances_created.load(Ordering::Relaxed),
+        );
         let addrs = s.addrs.lock().unwrap();
         let mut top: Vec<_> = addrs.iter().collect();
         top.sort_by_key(|(_, c)| std::cmp::Reverse(c.waits + c.notifies));
