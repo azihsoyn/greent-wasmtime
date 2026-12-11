@@ -208,6 +208,7 @@ Wasmtime は component の協調スレッド（`thread.new-indirect` など、WA
 - component に `shared` の spawn があるときだけ pinned store context を有効にし、spawner を渡す。spawner は、スレッド 1 本ごとに OS スレッドと新しいストアを作り、そのストアにも spawner を渡す（spawn したスレッドからの spawn のため）
   - スレッドの番号は 2^30 から数える。component のストアの協調スレッドの番号と重ならないようにするため
   - `thread.available-parallelism shared` は CPU の数を返す
+  - 並列のスレッドが trap すると、仕様どおり component のインスタンス全体が止まる。greent はメインのスレッドの trap と同じくエラーを表示し、終了コード 1 でプロセスを終える
   - `wasi:cli/run` が返ったときにまだ動いているスレッドは、ネイティブのプログラムで main が返ったときと同じく、プロセスの終了で止まる。そのため component のストアは解放しない
 - 協調スレッド（`shared` の無い spawn、または共有できない core インスタンス）は、親が `thread.yield` などで止まったときに動く。親が止まらずに待ち続けると進まない
 
@@ -249,6 +250,7 @@ greent は既定で 1 つのインスタンスをすべてのスレッドで共�
 - `tests/misc_testsuite/component-model-threading/spawn.wast`：`spawn-indirect` と `spawn-ref` で 3 本ずつ作ったスレッドが、親の `thread.yield` のあいだにすべて動く。`available-parallelism` は 1。null の参照を spawn すると trap する
 - `guests/wat/component-spawn.wat`（`scripts/check.sh`）：greent の CLI で、`wasi:cli/run` が 8 本のスレッドを spawn して合計を確かめる。core インスタンスに memory が無いので共有できず、協調スレッドになる
 - `guests/wat/component-spawn-parallel.wat`（`scripts/check.sh`）：`shared` の spawn で作った 8 本が、`thread.yield` を呼ばずに 8 本そろうまで待つ。協調スレッドではここを抜けられないので、並列に動いたときだけ終わる。1 本目は自分のスレッドからもう 1 本 spawn する
+- `guests/wat/component-spawn-trap.wat`（`scripts/check.sh`）：`shared` の spawn で作ったスレッドが trap し、`wasi:cli/run` は止まらずに待ち続ける。ランはすぐ終了コード 1 で終わる
 - Wasmtime の wast 全体（1,678 件）と greent の spec_wast（592 件）が通る
 
 ## 残り
@@ -257,6 +259,5 @@ greent は既定で 1 つのインスタンスをすべてのスレッドで共�
 - 止まっているストアが入れ子の activation（ホスト → wasm → ホスト → wasm）の途中で、fiber が中断していない（別のワーカーで待っている）ときは、いちばん新しい activation しか辿らない。greent のスレッドは入れ子にならない
 - ホストが作った `externref` の中身の表はストアごとのまま。ホストから渡した `externref` を別のスレッドで読むと別のものになる（greent はホストから `externref` を渡さない）
 - `shared` の spawn を並列に動かせるのは、関数のある core インスタンスを共有できるときだけ。memory を持たない、または GC ヒープが要る core インスタンスの関数は、協調スレッドになる
-- 並列のスレッドの trap は、`wasi:cli/run` が返ったあとでランの失敗にする。仕様ではその時点で component のインスタンス全体が止まるが、ほかのスレッドを止めていない
 - waitqueue のキーはプロセス全体で 2³¹−1 個までで、使い回さない（GC オブジェクトにすれば、段階 2b の回収で使い回せる）
 - 要素セグメントの `shared` はテキスト形式では裸のキーワード（`(elem shared ...)`）にした。提案の文面はまだ書き方を決めていない

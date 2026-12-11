@@ -4,7 +4,7 @@
 //! thread each (docs/17).
 
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 use wasmtime::component::{Component, Linker, ResourceTable, SharedThread, SharedThreadSpawner};
 use wasmtime::{Config, Engine, Store};
 use wasmtime_wasi::{FsPerms, I32Exit, WasiCtx, WasiCtxView, WasiView};
@@ -92,7 +92,6 @@ pub fn run(bytes: &[u8], args: &ComponentArgs) -> wasmtime::Result<i32> {
         engine: engine.clone(),
         me: me.clone(),
         next: AtomicU32::new(0),
-        trap: Mutex::new(None),
     });
     if parallel {
         store.set_shared_thread_spawner(spawner.clone());
@@ -113,9 +112,6 @@ pub fn run(bytes: &[u8], args: &ComponentArgs) -> wasmtime::Result<i32> {
     // main returns; their instance must outlive them.
     if Arc::strong_count(&spawner) > 1 {
         std::mem::forget(store);
-    }
-    if let Some(trap) = spawner.trap.lock().unwrap().take() {
-        return Err(trap);
     }
     match result {
         Ok(Ok(())) => Ok(0),
@@ -151,8 +147,6 @@ struct Spawner {
     engine: Engine,
     me: Weak<Spawner>,
     next: AtomicU32,
-    /// The first thread's trap, which fails the run.
-    trap: Mutex<Option<wasmtime::Error>>,
 }
 
 impl SharedThreadSpawner for Spawner {
@@ -164,8 +158,11 @@ impl SharedThreadSpawner for Spawner {
             store.set_shared_thread_spawner(me.clone());
             // SAFETY: `run` keeps the component's store while threads run.
             let result = unsafe { thread.prepare(&mut store) }.and_then(|(func, arg)| func.call(&mut store, arg));
+            // A trap ends the component instance, and with it every thread
+            // and the run, as a trap of the main thread does.
             if let Err(e) = result {
-                me.trap.lock().unwrap().get_or_insert(e);
+                eprintln!("Error: {e:?}");
+                std::process::exit(1);
             }
         })?;
         Ok(index)
