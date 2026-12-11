@@ -164,10 +164,18 @@ impl IdlePool {
     /// Keeps `thread` if `keep()` still holds under the shard's lock, which
     /// `clear` takes after the run's end is set, so no instance (and the main
     /// store it may keep) outlives the run.
+    ///
+    /// This worker's shard first, then the next with room: threads often end
+    /// on fewer workers than spawn them, and a full home shard would drop
+    /// instances the next burst of spawns instantiates again.
     fn push(&self, thread: ThreadInstance, keep: impl FnOnce() -> bool) {
-        let shard = &self.shards[self.home()];
+        let cap = MAX_IDLE_INSTANCES / self.shards.len();
+        let (before, after) = self.shards.split_at(self.home());
+        let Some(shard) = after.iter().chain(before).find(|shard| shard.len.load(Ordering::Relaxed) < cap) else {
+            return;
+        };
         let mut instances = shard.instances.lock();
-        if instances.len() < MAX_IDLE_INSTANCES / self.shards.len() && keep() {
+        if instances.len() < cap && keep() {
             instances.push(thread);
             shard.len.store(instances.len(), Ordering::Relaxed);
         }
@@ -286,6 +294,8 @@ pub struct Stats {
     pub wait_not_equal: AtomicU64,
     pub notifies_woken: AtomicU64,
     pub notify_calls: AtomicU64,
+    /// Spawned threads that got a new instance, not an idle one.
+    pub thread_instances_created: AtomicU64,
     pub addrs: Mutex<HashMap<u64, AddrCount>>,
 }
 
@@ -1253,6 +1263,7 @@ fn reset_thread_state(shared: &'static Shared, thread: &mut ThreadInstance) -> w
 
 /// `main`: with a shared instance, the main store, taken when the thread was spawned.
 async fn new_thread_instance(shared: &'static Shared, main: Option<Arc<MainStore>>) -> wasmtime::Result<ThreadInstance> {
+    shared.stats.thread_instances_created.fetch_add(1, Ordering::Relaxed);
     let mut store = new_store(shared, 0, None, Role::Spawned);
     let pre = shared.pre.get().expect("InstancePre is set before any guest runs");
     if let Some(start) = shared.shared_start.get() {
