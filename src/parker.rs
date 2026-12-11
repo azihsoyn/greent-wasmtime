@@ -11,8 +11,10 @@
 //! notifying core) and a notifier can never touch freed memory.
 
 use std::sync::atomic::{AtomicU32, Ordering, fence};
+use std::sync::LazyLock;
 use std::time::Duration;
 
+use crossbeam_deque::{Injector, Steal};
 use parking_lot::Mutex;
 use smallvec::SmallVec;
 
@@ -28,15 +30,19 @@ const FIB_MULTIPLIER: u64 = 0x9E37_79B9_7F4A_7C15;
 
 /// Waiters are recycled, never freed. A late wake from a notifier that popped
 /// a waiter just before its previous owner returned is a spurious wake for the
-/// next owner, which re-checks `notified`.
-static WAITER_POOL: Mutex<Vec<&'static Waiter>> = Mutex::new(Vec::new());
+/// next owner, which re-checks `notified`. A queue without a lock: every new
+/// store takes one and every dropped store returns one, on all workers at once.
+static WAITER_POOL: LazyLock<Injector<&'static Waiter>> = LazyLock::new(Injector::new);
 
 /// A pooled waiter, returned to the pool on drop.
 pub struct WaiterHandle(&'static Waiter);
 
 impl WaiterHandle {
     pub fn new() -> Self {
-        let w = WAITER_POOL.lock().pop().unwrap_or_else(|| Box::leak(Box::new(Waiter::new())));
+        let w = std::iter::repeat_with(|| WAITER_POOL.steal())
+            .find(|s| !s.is_retry())
+            .and_then(Steal::success)
+            .unwrap_or_else(|| Box::leak(Box::new(Waiter::new())));
         Self(w)
     }
 
@@ -53,7 +59,7 @@ impl Default for WaiterHandle {
 
 impl Drop for WaiterHandle {
     fn drop(&mut self) {
-        WAITER_POOL.lock().push(self.0);
+        WAITER_POOL.push(self.0);
     }
 }
 
