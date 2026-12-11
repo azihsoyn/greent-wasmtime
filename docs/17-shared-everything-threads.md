@@ -197,7 +197,7 @@ Wasmtime は component の協調スレッド（`thread.new-indirect` など、WA
 - `thread.spawn-indirect shared` の table は読むだけにした（pinned store context では table を遅延初期化しないので、読むだけで済む）。型の確認は `thread.new-indirect` と同じ
 - component の core モジュールは、スレッドごとに持つものを `thread_local` な global だけにした（`Module::component_core`）。別のスレッドで動くのは shared な関数だけで、shared な関数は検証で shared でない関数・global・memory・table に触れられない。そのため shared でない mutable な global と table は component のストアのスレッドだけが使い、スレッドごとに持たなくてよい。memory の種類も問わず共有できる
   - core モジュールだけを動かすときは今までどおり。wasi-threads では shared でない関数もすべてのスレッドで動くので、shared memory を持つモジュールの mutable な global はスレッドごとに持つ
-- component の core モジュールの `thread_local` な global は、component のなかで重ならない slot を取る（`Module::thread_global_base`。component の変換の最後に、モジュールの順に割り当てる）。そのため、別のモジュールの core インスタンスどうしは 1 つの store context に収まる。ストアは最初のインスタンスで component 全体のぶんの場所を取り、GC の参照を持つ slot も component 全体のものを根として辿る（`Module::component_thread_globals`）。並列のスレッドのストアも全体のぶんを取る。スレッドの関数がほかの core インスタンスの shared な関数を呼ぶことがあるため。同じモジュールの 2 つ目のインスタンスは同じ slot を取るので、pinned store context は断る
+- component の core モジュールの `thread_local` な global は、component のなかで重ならない slot を取る（`Module::thread_global_base`。component の変換の最後に、モジュールの順に割り当てる）。そのため、別のモジュールの core インスタンスどうしは 1 つの store context に収まる。ストアは最初のインスタンスで component 全体のぶんの場所を取り、GC の参照を持つ slot も component 全体のものを根として辿る（`Module::component_thread_globals`）。並列のスレッドのストアも全体のぶんを取る。スレッドの関数がほかの core インスタンスの shared な関数を呼ぶことがあるため。component が 2 回以上インスタンス化するモジュール（`Module::thread_global_copies`）は、インスタンスごとに slot の並びを 1 つずつ取る。場所はインラインの slot の後ろなので、全部 `thread_globals_overflow` に入る。インスタンスを作るとき、ストアはその並びの開始位置（overflow の先頭からのバイト数）を、そのインスタンス自身の最初の `thread_local` な global の `VMGlobalDefinition` に書く。値はストアの context にあるので、ここはほかに使っていない（`Module::thread_global_copy_offset`）。モジュールのコードは読み書きのたびにこの値を overflow のポインタに足す。1 回だけインスタンス化するモジュールはコードが slot の場所を直接持っているので、それより load が 1 回多い
 - component のインスタンス化で core インスタンスを作るたびに、pinned store context が有効で、インスタンスを共有できる（`Module::check_shareable_instance`。GC ヒープが要るインスタンスは、ストアの GC ヒープが共有ヒープのときだけ）なら、ほかのストアがそのインスタンスを動かすのに要るもの（モジュールと `ThreadTemplate`）を core インスタンスに置く
 - 公開 API：
   - `component::SharedThreadSpawner`：embedder が実装する。`spawn(SharedThread)` はスレッドを並列に動かして番号を返す。`available_parallelism()` は `thread.available-parallelism shared` の値
@@ -219,7 +219,7 @@ Wasmtime は component の協調スレッド（`thread.new-indirect` など、WA
   - 10,000 本の spawn と join は約 9 ms（起動を除く。OS スレッド 1 本ずつのときは約 140 ms）
   - スレッドの番号は 2^30 から数える。component のストアの協調スレッドの番号と重ならないようにするため
   - `thread.available-parallelism shared` は CPU の数を返す
-  - pinned store context が component を断ったとき（pinned register の無いターゲット、または `thread_local` な global を持つ同じ core モジュールを 2 回インスタンス化していて、ストアに収まらないとき）は、pinned store context 無しで作り直し、協調スレッドで動かす。断られるのは `wasi:cli/run` の前（Engine・Component の作成とインスタンス化）。ただしインスタンス化の途中で断られると、それより前に作った core インスタンスの start 関数はもう一度動く
+  - pinned store context が component を断ったとき（pinned register の無いターゲット）は、pinned store context 無しで作り直し、協調スレッドで動かす。断られるのは `wasi:cli/run` の前（Engine・Component の作成とインスタンス化）。ただしインスタンス化の途中で断られると、それより前に作った core インスタンスの start 関数はもう一度動く
   - 並列のスレッドが trap すると、仕様どおり component のインスタンス全体が止まる。greent はメインのスレッドの trap と同じくエラーを表示し、終了コード 1 でプロセスを終える
   - `wasi:cli/run` が返ったときにまだ動いているスレッドは、ネイティブのプログラムで main が返ったときと同じく、プロセスの終了で止まる。そのため component のストアは解放しない
 - core モジュールが GC を使う（struct・array の型か例外の tag がある）component では、ランに 1 つの共有 GC ヒープ（段階 2a）を作り、component のストアと並列のスレッドのストアすべてに渡す。copying collector と epoch のチェックを有効にする
@@ -275,7 +275,7 @@ greent は既定で 1 つのインスタンスをすべてのスレッドで共�
 - `guests/wat/component-spawn-preempt.wat`（`scripts/check.sh`）：CPU の数の 4 倍のスレッドが、全員そろうまで yield せずにスピンする。スピンするスレッドがワーカーを手放さないと終わらない
 - `guests/wat/component-spawn-park.wat`（`scripts/check.sh`）：CPU の数の 4 倍のスレッドが shared memory で待ち、run がまとめて起こす。待つスレッドがワーカーを止めると、残りのスレッドが動けず終わらない
 - `guests/wat/component-spawn-instances.wat`（`scripts/check.sh`）：`thread_local` な global を持つ別のモジュールの core インスタンスが 2 つある。8 本のスレッドが並列に動き（番号が 2^30 以上）、それぞれ両方の global が 0 から始まり、自分の値を見る。`run` の値も変わらない。slot の開始位置を足さないようにすると失敗するのを確かめた
-- `guests/wat/component-spawn-fallback.wat`（`scripts/check.sh`）：`thread_local` な global を持つ 1 つのモジュールを 2 回インスタンス化する。pinned store context が断るので協調スレッドで動き（番号が 2^30 未満）、2 つの global が混ざらないことを確かめる
+- `guests/wat/component-spawn-copies.wat`（`scripts/check.sh`）：`thread_local` な global を 2 つ持つ 1 つのモジュールを 3 回インスタンス化する。8 本のスレッドが並列に動き（番号が 2^30 以上）、それぞれ全部の global が 0 から始まり、インスタンスごとに自分の値を見る。`run` の値も変わらない。全部のインスタンスに最初の slot の並びを使わせると失敗し、コードが開始位置を足さないようにしても失敗するのを確かめた
 - `guests/wat/component-spawn-trap.wat`（`scripts/check.sh`）：`shared` の spawn で作ったスレッドが trap し、`wasi:cli/run` は止まらずに待ち続ける。ランはすぐ終了コード 1 で終わる
 - Wasmtime の wast 全体（1,678 件）と greent の spec_wast（592 件）が通る
 
@@ -284,7 +284,6 @@ greent は既定で 1 つのインスタンスをすべてのスレッドで共�
 - 共有ヒープを回収するモジュールは epoch チェックで動くので、非同期プリエンプションより遅い（docs/10 の差）。回収は 1 本のスレッドで、そのあいだ全スレッドが止まる
 - 止まっているストアが入れ子の activation（ホスト → wasm → ホスト → wasm）の途中で、fiber が中断していない（別のワーカーで待っている）ときは、いちばん新しい activation しか辿らない。greent のスレッドは入れ子にならない
 - ホストが作った `externref` の中身の表はストアごとのまま。ホストから渡した `externref` を別のスレッドで読むと別のものになる（greent はホストから `externref` を渡さない）
-- pinned store context は、`thread_local` な global を持つ 1 つの core モジュールのインスタンスを、1 つのストアに 1 つしか置けない。同じモジュールを 2 回インスタンス化する component の `shared` の spawn は協調スレッドになる
 - pinned store context では shared な table を伸ばせない（core モジュールの共有インスタンスでも）。伸ばせるようにするには、shared memory のように最大の大きさまで先に場所を取る必要がある
 - 共有ヒープの回収を求めるストアは、ほかのストアが epoch のチェックに来るまで待つ。wasm が長くホストの関数（WASI など）の中にいると、そのあいだ回収が進まない
 - waitqueue のキーはプロセス全体で 2³¹−1 個までで、使い回さない（GC オブジェクトにすれば、段階 2b の回収で使い回せる）
