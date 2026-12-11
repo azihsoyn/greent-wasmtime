@@ -266,6 +266,14 @@ if [ $? -ne 0 ]; then
   fails=$((fails + 1))
   echo "FAIL component-spawn-gc:"; show "$out"
 fi
+# A parallel thread uses the libcalls of the instance the component's store
+# owns: memory waits and notifies, bulk memory, and a shared table.
+runs=$((runs + 1))
+out=$(run guests/wat/component-spawn-libcalls.wat)
+if [ $? -ne 0 ]; then
+  fails=$((fails + 1))
+  echo "FAIL component-spawn-libcalls:"; show "$out"
+fi
 # The pinned store context refuses this component; it runs with cooperative
 # threads instead.
 runs=$((runs + 1))
