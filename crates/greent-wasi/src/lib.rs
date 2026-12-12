@@ -20,7 +20,7 @@ mod errno;
 mod fd;
 mod memory;
 mod p1;
-mod reactor;
+pub mod reactor;
 
 use std::future::Future;
 use std::io;

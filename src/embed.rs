@@ -7,7 +7,9 @@
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use greent_wasi::WasiCtxBuilder;
 use wasmtime::{Caller, Config, Engine, Linker, Module, Val};
@@ -814,6 +816,47 @@ pub fn block_on<F: Future + Send>(caller: &mut Caller<'_, Host>, fut: F) -> wasm
 /// GC objects; it may [`block_on`] and [`blocking`].
 pub fn outside_wasm<R>(caller: &mut Caller<'_, Host>, f: impl FnOnce(&mut Caller<'_, Host>) -> R) -> R {
     runtime::outside_wasm(caller, f)
+}
+
+/// Suspends the calling green thread until `fd` may be ready to read (or,
+/// with `write`, to write): true. False once `timeout` has passed. Make `fd`
+/// non-blocking, try the operation first, and wait only on `WouldBlock`: true
+/// can still be followed by `WouldBlock` (wait again). Call [`forget`] before
+/// closing a descriptor that was waited on. If the run is stopped meanwhile,
+/// the green thread traps with [`Stopped`].
+pub fn wait_ready(
+    caller: &mut Caller<'_, Host>,
+    fd: std::os::fd::RawFd,
+    write: bool,
+    timeout: Option<Duration>,
+) -> wasmtime::Result<bool> {
+    let sleep = timeout.map(|d| crate::timer::sleep_until(Instant::now() + d));
+    block_on(caller, WaitReady { ready: greent_wasi::reactor::ready(fd, write), sleep })
+}
+
+/// Drops the readiness registration of `fd`; call it before closing a
+/// descriptor passed to [`wait_ready`].
+pub fn forget(fd: std::os::fd::RawFd) {
+    greent_wasi::reactor::forget(fd)
+}
+
+struct WaitReady {
+    ready: greent_wasi::reactor::Ready,
+    sleep: Option<crate::timer::Sleep>,
+}
+
+impl Future for WaitReady {
+    type Output = bool;
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<bool> {
+        // The deadline first: `Ready` completes on any poll after it
+        // registered, so a wake by the timer would otherwise read as ready.
+        if let Some(sleep) = &mut self.sleep
+            && Pin::new(sleep).poll(cx).is_ready()
+        {
+            return Poll::Ready(false);
+        }
+        Pin::new(&mut self.ready).poll(cx).map(|()| true)
+    }
 }
 
 /// Runs `f` on a pool of OS threads and suspends the calling green thread
