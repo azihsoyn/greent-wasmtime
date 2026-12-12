@@ -273,6 +273,71 @@ struct GlobalPtr(*const i32);
 // SAFETY: only read by the compactor while the owning thread cannot run.
 unsafe impl Send for GlobalPtr {}
 
+/// The global the executor writes the index of the worker about to run the
+/// thread to (`executor::set_worker_slot`). For allocators with per-worker
+/// caches (Ayu); a `mut i32`.
+const WORKER_EXPORT: &str = "greent:worker";
+/// The global that, while not 0, keeps the thread from being made to yield
+/// (by a signal or an epoch check), so it stays on its worker; a `mut i32`.
+const NO_PREEMPT_EXPORT: &str = "greent:no_preempt";
+
+/// Where a store of the module keeps a `mut i32` global it exports.
+#[derive(Clone)]
+enum GlobalAt {
+    /// In the store context (pinned store context).
+    Slot(u32),
+    /// In the instance.
+    Export(wasmtime::ModuleExport),
+}
+
+impl GlobalAt {
+    fn find(module: &Module, name: &str) -> Option<GlobalAt> {
+        let ty = module.get_export(name)?.global().cloned()?;
+        if !matches!(ty.content(), wasmtime::ValType::I32) || ty.mutability() != wasmtime::Mutability::Var {
+            return None;
+        }
+        match module.thread_global_slot(name) {
+            Some(slot) => Some(GlobalAt::Slot(slot)),
+            None => module.get_export_index(name).map(GlobalAt::Export),
+        }
+    }
+
+    fn ptr(&self, store: &mut Store<Host>, instance: Option<wasmtime::Instance>) -> Option<GlobalPtr> {
+        match self {
+            GlobalAt::Slot(slot) => Some(GlobalPtr(store.thread_global_ptr(*slot).as_ptr().cast_const().cast())),
+            GlobalAt::Export(e) => {
+                let g = instance?.get_module_export(&mut *store, e)?.into_global()?;
+                Some(GlobalPtr(g.as_ptr(&*store).cast()))
+            }
+        }
+    }
+}
+
+/// `greent:worker` and `greent:no_preempt`, if the module exports them.
+struct SchedGlobals {
+    worker: Option<GlobalAt>,
+    no_preempt: Option<GlobalAt>,
+}
+
+impl SchedGlobals {
+    /// Points the running task's executor at the store's `greent:worker`, and
+    /// the store at its `greent:no_preempt`.
+    fn attach(shared: &Shared, store: &mut Store<Host>, instance: Option<wasmtime::Instance>) {
+        let pre = shared.pre.get().expect("InstancePre is set before any guest runs");
+        let globals = shared.sched_globals.get_or_init(|| SchedGlobals {
+            worker: GlobalAt::find(pre.module(), WORKER_EXPORT),
+            no_preempt: GlobalAt::find(pre.module(), NO_PREEMPT_EXPORT),
+        });
+        if let Some(at) = &globals.worker
+            && let Some(p) = at.ptr(store, instance)
+        {
+            crate::executor::set_worker_slot(p.0.cast_mut());
+        }
+        let no_preempt = globals.no_preempt.as_ref().and_then(|at| at.ptr(store, instance));
+        store.data_mut().no_preempt = no_preempt;
+    }
+}
+
 /// A value on cache lines of its own: one written by the spawning thread or
 /// by every ending thread would otherwise stall the threads that use its
 /// neighbours.
@@ -425,6 +490,7 @@ impl ExportedGlobals {
 /// Runs `Embedder::instantiated` for a new instance whose thread state is in
 /// its store (main and aside threads).
 fn instantiated_in_store(shared: &Shared, store: &mut Store<Host>, instance: wasmtime::Instance) -> wasmtime::Result<()> {
+    SchedGlobals::attach(shared, store, Some(instance));
     let Some(hooks) = &shared.hooks else { return Ok(()) };
     let mut state = store.data_mut().thread.take();
     let r = match state.as_deref_mut() {
@@ -476,6 +542,8 @@ pub struct Shared {
     /// Where `pre`'s module exports what a thread instance needs, looked up
     /// by name once rather than for every new instance.
     thread_exports: OnceLock<ThreadExports>,
+    /// Where stores of the module keep `greent:worker` and `greent:no_preempt`.
+    sched_globals: OnceLock<SchedGlobals>,
     /// With `shared_instance`: the main instance's `wasi_thread_start`.
     shared_start: OnceLock<SharedStart>,
     parker: Parker,
@@ -552,6 +620,9 @@ pub struct Host {
     seen_wake: u64,
     /// Applied when `Shared::max_memory_size` is set.
     limits: StoreLimits,
+    /// The guest's `greent:no_preempt` global in this store: while it is not
+    /// 0, the thread is not made to yield.
+    no_preempt: Option<GlobalPtr>,
 }
 
 impl Host {
@@ -1339,6 +1410,7 @@ fn new_store(shared: &'static Shared, tid: i32, thread: Option<ThreadState>, rol
         role,
         seen_wake,
         limits,
+        no_preempt: None,
     };
     let mut store = Store::new(&shared.engine, host);
     if let Some(heap) = &shared.gc_heap {
@@ -1358,6 +1430,14 @@ fn new_store(shared: &'static Shared, tid: i32, thread: Option<ThreadState>, rol
         // From a signal too: greent resumes the wasm into the trap (preempt.rs).
         if host.shared.stopped.load(Ordering::Relaxed) {
             return Err(stopped_error());
+        }
+        // SAFETY: the store's own slot, read while its wasm is stopped here.
+        if let Some(p) = host.no_preempt
+            && unsafe { p.0.read() } != 0
+        {
+            // The guest asked not to move to another worker (Ayu's
+            // per-worker allocation caches); it yields at a later tick.
+            return Ok(UpdateDeadline::Continue(1));
         }
         #[cfg(unix)]
         if from_signal
@@ -1446,6 +1526,7 @@ fn spawn_thread(caller: &mut Caller<'_, Host>, start_arg: i32) -> wasmtime::Resu
         host.seen_wake = shared.wake_gen.load(Ordering::SeqCst);
         host.thread = state;
         thread.store.set_epoch_deadline(1);
+        SchedGlobals::attach(shared, &mut thread.store, thread.instance);
         if let Some(release) = &shared.guest_release
             && let Some(sp) = thread.stack_pointer
             && let Some(r) = find_guest_stack(shared, start_arg as u32)
@@ -2049,6 +2130,7 @@ fn launch(
         memory: guest_memory.clone(),
         pre: OnceLock::new(),
         thread_exports: OnceLock::new(),
+        sched_globals: OnceLock::new(),
         shared_start: OnceLock::new(),
         parker: Parker::new(tuning.parker_shards),
         waitqueues: Parker::new(tuning.parker_shards),
