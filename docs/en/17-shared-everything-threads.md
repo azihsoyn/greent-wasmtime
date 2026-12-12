@@ -338,6 +338,7 @@ A module that uses exceptions runs on a shared instance with a shared GC heap wh
 - `guests/wat/component-spawn-parallel.wat` (`scripts/check.sh`): 8 threads of `shared` spawns wait, without calling `thread.yield`, until all 8 have started. Cooperative threads never get past that, so it ends only if they run in parallel. Thread 1 spawns one more from its own thread. Each thread keeps its context in a `thread_local` global across the wait and adds it afterwards (without per-thread copies the sum is wrong; planting that bug makes it fail). The core instance has no memory, and another core instance and `run` have mutable globals.
 - `guests/wat/component-spawn-gc.wat` (`scripts/check.sh`): 4 threads of `shared` spawns each allocate and drop 20 million structs (6 collections of the shared heap). Meanwhile each keeps a list of 1,000 nodes in a local and one node in a `thread_local` global, thread 1 puts one in a shared global, and `run` allocates while it waits. At the end everything is summed and checked. Another core instance with a `thread_local` global comes first, so the node global is not in slot 0 (it fails when GC reference slots leave out the base).
 - `guests/wat/component-spawn-gc-many.wat` (`scripts/check.sh`): the same with 40 threads, with async preemption and with epoch checks. There are more threads than CPUs, so collections wait while signals have threads stopped inside wasm functions.
+- `guests/wat/component-spawn-gc-live.wat` (`scripts/check.sh`): 40 threads keep 50,000 objects each (2 million in all) while making garbage, so every collection copies them all; run with `GREENT_GC_THREADS` 1 and 4 and `GREENT_GC_ALONE=0` (helpers from the start). gc-many runs with `GREENT_GC_ALONE=0` too. Wasmtime's GC, waitqueue and shared tests and the wast suite also pass with `GREENT_GC_ALONE=0`.
   - With signal-stopped tasks not kept counted during collections, it fails 20 times out of 20 (an assert where the collection walks frames).
   - At first both modes failed about once in 20 runs with "GC heap out of memory": a thread woken after another store's collection found the semi-space filled again by the other 39 before it retried, and Wasmtime retries an allocation only once after a collection. Now a store that only waited for another store's collection (`GcStore::waited_for_shared_collection`) asks for a collection again before retrying (modules benefit too); only when its own collection leaves too little does it report running out. After the fix, 40 runs of each pass.
   - Run 4 at a time, 25 times each, with no failure. Not counting the parallel threads' stores in `GcGate` makes 10 of 10 runs fail.
@@ -350,9 +351,34 @@ A module that uses exceptions runs on a shared instance with a shared GC heap wh
 - `guests/wat/component-spawn-trap.wat` (`scripts/check.sh`): a thread of a `shared` spawn traps while `wasi:cli/run` waits forever. The run ends at once with exit status 1.
 - Wasmtime's whole wast suite (1,678 tests) and greent's spec_wast (592) pass.
 
+## Collecting in parallel (2026-12-13, `wasmtime-parallel-gc.patch`)
+
+A collection's time was split into patching in the safepoint sites, waiting for every thread to stop, copying, and patching them out. With many live objects, copying is nearly all of it (40 threads keeping 50,000 objects each: 17–32 ms of copying per collection, under 1 ms for the rest). So a shared heap is now copied by several threads.
+
+- The thread that collects copies the roots and scans 4,096 objects (`GREENT_GC_ALONE`) alone. If that finishes the work, no thread is started; otherwise helpers start in a `std::thread::scope`: `GREENT_GC_THREADS` of them, or the number of CPUs (at most 8).
+- Each thread copies into 64 KiB blocks of the new semi-space it takes (a big object takes just its size) and scans what it copied from a stack of its own. With a thread waiting and two or more objects on its stack, it hands half over. A linked list only advances one object at a time, so the threshold is low (at 64, 40 lists were never split).
+- Two threads never copy one object: they race to set the low bit of its size atomically (sizes are multiples of `ALIGN`); the header's 26 reserved bits are taken by the copied bit and trace info. The winner copies, writes the forwarding reference, then sets the copied bit, which losers wait for.
+- Taking 64 KiB at a time leaves gaps in the new semi-space. Nothing walks a shared heap's semi-space linearly after a collection, so that is fine; but live objects that nearly fill a semi-space may not fit with the gaps (up to threads × 64 KiB), and the collection then fails with an error.
+- Each thread collects its externrefs and waitqueue keys; one thread links them at the end.
+- A heap that is not shared (a module without threads) still uses Wasmtime's single-threaded copying.
+
+Measured on a guest shaped like `guests/wat/component-spawn-gc-live.wat` with 8 million live objects (M5, total over 20-some collections):
+
+| | copying, total |
+| --- | ---: |
+| Wasmtime's single-threaded copying | 2,498 ms |
+| this patch, 1 thread | 1,218 ms |
+| 2 threads | 764 ms |
+| 4 threads | 381 ms |
+| 6 threads | 301 ms |
+| 8 threads | 273 ms |
+
+One thread is faster too: headers and sizes are read through raw pointers, with fewer `Result`s and bounds checks per object. gc-many, with few live objects, still takes 0.1–1 ms per collection.
+
 ## What is left
 
-- One thread collects while every thread waits. Patching the safepoint sites changes the protection of the whole code and flushes the instruction cache, so a collection costs more the larger the code.
+- Patching the safepoint sites changes the protection of the whole code and flushes the instruction cache, so a collection costs more the larger the code.
+- One large array is scanned entirely by one thread.
 - The component's store stays counted while its host functions (wasmtime-wasi) run; while one runs long, collections wait.
 - A stopped store in the middle of nested activations (host → wasm → host → wasm) whose fiber is not suspended (it waits on another worker) has only its youngest activation traced. greent's threads do not nest.
 - The table of host data behind `externref`s stays per store, so an `externref` the host created reads as something else on another thread (greent gives the guest no `externref`s).

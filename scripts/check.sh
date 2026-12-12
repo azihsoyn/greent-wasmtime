@@ -276,6 +276,24 @@ for ap in true false; do
     echo "FAIL component-spawn-gc-many async_preemption=$ap:"; show "$out"
   fi
 done
+# Collections of the shared heap copy with helper threads from the first
+# object (GREENT_GC_ALONE=0), and with 1 and 4 threads a large live set.
+for ap in true false; do
+  runs=$((runs + 1))
+  out=$(GREENT_GC_ALONE=0 GREENT_ASYNC_PREEMPTION=$ap run guests/wat/component-spawn-gc-many.wat)
+  if [ $? -ne 0 ]; then
+    fails=$((fails + 1))
+    echo "FAIL component-spawn-gc-many GREENT_GC_ALONE=0 async_preemption=$ap:"; show "$out"
+  fi
+done
+for t in 1 4; do
+  runs=$((runs + 1))
+  out=$(GREENT_GC_ALONE=0 GREENT_GC_THREADS=$t run guests/wat/component-spawn-gc-live.wat)
+  if [ $? -ne 0 ]; then
+    fails=$((fails + 1))
+    echo "FAIL component-spawn-gc-live GREENT_GC_THREADS=$t:"; show "$out"
+  fi
+done
 # A parallel thread uses the libcalls of the instance the component's store
 # owns: memory waits and notifies, bulk memory, and a shared table.
 runs=$((runs + 1))

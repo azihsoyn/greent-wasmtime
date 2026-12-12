@@ -146,4 +146,6 @@ apply . wasmtime-shared-gc-heap.patch
 # thread.available-parallelism; wasm-tools reads their `shared` immediate and
 # wast also reads thread.available-parallelism.
 apply . wasmtime-component-spawn.patch
+# A shared GC heap's collection copies with several threads (docs/17).
+apply . wasmtime-parallel-gc.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
