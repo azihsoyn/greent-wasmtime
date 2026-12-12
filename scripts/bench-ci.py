@@ -3,7 +3,10 @@
 runners. Builds what it needs under bench/, then runs every variant in turn for
 ROUNDS rounds and prints medians of time, and of instructions and cycles when
 `perf` can count them.
-usage: WASI_SDK=... scripts/bench-ci.py [ROUNDS]   (greent built with --features llvm)"""
+usage: WASI_SDK=... scripts/bench-ci.py [ROUNDS]   (greent built with --features llvm)
+       WASI_SDK=... scripts/bench-ci.py ROUNDS --switches
+  --switches: zstd and QuickJS on greent (Cranelift) with every
+  GREENT_CRANELIFT_* change on and with each one off in turn, against all on."""
 import os, re, shutil, statistics, subprocess, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -107,6 +110,31 @@ def variants():
         yield "qjs typescript", v, [G, "--dir", ".", f"{B}/qjs-switch.wasm", *ts], {"GREENT_LLVM": str(v == "llvm").lower()}
 
 
+# greent's Cranelift changes that are on by default, with the value that turns
+# each off, per architecture (the others do not touch its code).
+SWITCHES = {
+    "x86_64": ["EDGE_SINK", "SMALL_BR_TABLE", "MASK_CMP", "DUP_RETURN", "TEST_BAND", "EPILOGUE_ADD"],
+    "aarch64": ["EDGE_SINK", "SMALL_BR_TABLE", "MASK_CMP", "DUP_RETURN", "TEST_BAND", "CMP_CONST", "CMN",
+                "ONE_SP", "LSE_SWP", "STACK_SLACK"],
+}
+
+
+def switch_variants():
+    import platform
+    zargs = ["-q", "-f", "-12", "-c"]
+    work = [(f"zstd -T{t}", [G, "--dir", f"{B}::/b", f"{ROOT}/guests/zstd/out/zstd.wasm", *zargs, f"-T{t}",
+                             "/b/zstd-in"]) for t in ("1", "8")]
+    work += [(f"qjs {n}", [G, "--dir", ".", f"{B}/qjs-switch.wasm", "--script", js, i])
+             for n, js, i in (("typescript", "ts-fixed.js", "4"), ("raytrace", "rt-fixed.js", "40"))]
+    names = ["default"] + SWITCHES[platform.machine().replace("arm64", "aarch64")]
+    for bench, cmd in work:
+        for n in names:
+            env = {"GREENT_LLVM": "false"}
+            if n != "default":
+                env[f"GREENT_CRANELIFT_{n}"] = "1" if n == "EPILOGUE_ADD" else "0"
+            yield bench, n, cmd, env
+
+
 def run(cmd, env, perf):
     full = (["perf", "stat", "-x,", "-e", "instructions:u,cycles:u"] if perf else []) + cmd
     p = subprocess.run(["/usr/bin/time", "-f", "real %e", *full], cwd=B, env={**os.environ, **env},
@@ -127,7 +155,8 @@ def main():
     perf = perf_works()
     cpu = subprocess.run("lscpu | grep -E '^(Model name|Vendor ID)'", shell=True, capture_output=True, text=True).stdout
     print(f"perf counters: {perf}\n{cpu}", flush=True)
-    vs = list(variants())
+    switches = "--switches" in sys.argv
+    vs = list(switch_variants() if switches else variants())
     for _, _, cmd, env in vs:  # fills the compile cache
         if cmd[0] == G:
             run(cmd, env, False)
@@ -137,6 +166,20 @@ def main():
             res.setdefault((bench, name), []).append(run(cmd, env, perf))
         print(f"round {r + 1}/{rounds} done, load {os.getloadavg()[0]:.1f}", flush=True)
     keys = ["time", "instructions", "cycles"] if perf else ["time"]
+    if switches:
+        # With a change off, against everything on: + means the change saves.
+        print("\nWith each change off, against all on (+ = the change saves; medians of", rounds, "rounds)\n")
+        print("| benchmark | off | " + " | ".join(keys) + " |")
+        print("| --- | --- | " + " | ".join("---:" for _ in keys) + " |")
+        for (bench, name), rs in res.items():
+            if name == "default":
+                base = {k: statistics.median(x[k] for x in rs) for k in keys}
+                print(f"| {bench} | (all on) | " + " | ".join(
+                    f"{base[k]:.3f} s" if k == "time" else f"{base[k] / 1e9:.3f} G" for k in keys) + " |")
+                continue
+            cells = [f"{(statistics.median(x[k] for x in rs) / base[k] - 1) * 100:+.2f}%" for k in keys]
+            print(f"| {bench} | {name} | " + " | ".join(cells) + " |")
+        return
     print("\n| benchmark | variant | " + " | ".join(keys) + " |")
     print("| --- | --- | " + " | ".join("---" for _ in keys) + " |")
     for (bench, name), rs in res.items():

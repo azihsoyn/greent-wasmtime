@@ -5,8 +5,17 @@ name: Bench Sightglass
 # callgrind (deterministic instruction counts; the x86_64 runners have no
 # hardware counters) with every change on, with all of them off, and with
 # each one off in turn (they are switched by GREENT_CRANELIFT_* variables).
+# The switches job runs zstd and QuickJS on greent the same way
+# (scripts/bench-ci.py --switches): time everywhere, instructions and cycles
+# where the runner counts them (arm64).
 on:
   workflow_dispatch:
+    inputs:
+      what:
+        description: sightglass, switches, or both
+        type: choice
+        options: [both, sightglass, switches]
+        default: both
   push:
     branches: [bench-sightglass]
 
@@ -26,6 +35,7 @@ env:
 jobs:
   build:
     name: build (${{ matrix.os }})
+    if: ${{ inputs.what != 'switches' }}
     strategy:
       fail-fast: false
       matrix:
@@ -141,7 +151,7 @@ jobs:
 
   summary:
     needs: measure
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && inputs.what != 'switches' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -153,3 +163,54 @@ jobs:
 
       - name: Compare every variant with the default
         run: python3 scripts/sightglass-summary.py "$RUNNER_TEMP/results" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  switches:
+    name: switches (${{ matrix.os }})
+    if: ${{ inputs.what != 'sightglass' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            wasi_sdk: x86_64-linux
+            wasi_sdk_sha256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4
+          - os: ubuntu-24.04-arm
+            wasi_sdk: arm64-linux
+            wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
+    env:
+      WASI_SDK_VERSION: "34.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust and perf
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" linux-tools-common || true
+          sudo sysctl -w kernel.perf_event_paranoid=1 || true
+
+      - name: Build greent
+        run: |
+          git submodule update --init --depth 1 vendor/wasmtime-src
+          cargo build --release --locked
+
+      - name: Download wasi-sdk
+        env:
+          WASI_SDK_TARBALL: wasi-sdk-${{ env.WASI_SDK_VERSION }}-${{ matrix.wasi_sdk }}.tar.gz
+          WASI_SDK_SHA256: ${{ matrix.wasi_sdk_sha256 }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/tools"
+          cd "$RUNNER_TEMP/tools"
+          curl -fsSL -o "$WASI_SDK_TARBALL" \
+            "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${WASI_SDK_VERSION%.*}/$WASI_SDK_TARBALL"
+          printf '%s  %s\n' "$WASI_SDK_SHA256" "$WASI_SDK_TARBALL" | shasum -a 256 -c -
+          tar -xf "$WASI_SDK_TARBALL"
+          echo "WASI_SDK=$PWD/${WASI_SDK_TARBALL%.tar.gz}" >> "$GITHUB_ENV"
+
+      - name: zstd and QuickJS with each change off
+        run: |
+          echo "### ${{ matrix.os }}" >> "$GITHUB_STEP_SUMMARY"
+          scripts/bench-ci.py 7 --switches | tee -a "$GITHUB_STEP_SUMMARY"
