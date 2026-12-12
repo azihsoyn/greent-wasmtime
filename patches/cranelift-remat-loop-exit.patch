@@ -1,8 +1,60 @@
 diff --git a/cranelift/codegen/src/egraph/elaborate.rs b/cranelift/codegen/src/egraph/elaborate.rs
-index 83326dc..5f11f74 100644
+index 83326dc..0cc3754 100644
 --- a/cranelift/codegen/src/egraph/elaborate.rs
 +++ b/cranelift/codegen/src/egraph/elaborate.rs
-@@ -516,6 +516,27 @@ impl<'a> Elaborator<'a> {
+@@ -99,6 +99,9 @@ pub(crate) struct Elaborator<'a> {
+     /// greent patch (off unless `GREENT_CRANELIFT_LICM_MAX_BLOCKS=N`): loops
+     /// with more than N blocks, which nothing is hoisted out of.
+     licm_blocked: Option<SecondaryMap<Loop, bool>>,
++    /// greent patch: loops small enough that a loop variable's next value is
++    /// kept rather than recomputed at the exit (`None`: never).
++    remat_loop_exit: Option<SecondaryMap<Loop, bool>>,
+ }
+ 
+ /// Sentinel for `Elaborator::loop_stack_index`: this loop is not currently on
+@@ -211,8 +214,10 @@ impl<'a> Elaborator<'a> {
+             ctrl_plane,
+             enable_licm,
+             licm_blocked: None,
++            remat_loop_exit: None,
+         }
+         .with_licm_limit()
++        .with_remat_loop_exit()
+     }
+ 
+     /// greent patch: an invariant hoisted out of a loop is live, and in a
+@@ -246,6 +251,30 @@ impl<'a> Elaborator<'a> {
+         self
+     }
+ 
++    /// greent patch: in a large loop (an interpreter's), keeping the next
++    /// value live to the exit costs spills that the moves it saves do not
++    /// pay for.
++    fn with_remat_loop_exit(mut self) -> Self {
++        if !remat_loop_exit_enabled() || self.loop_analysis.loops().next().is_none() {
++            return self;
++        }
++        let mut counts: SecondaryMap<Loop, u32> = SecondaryMap::with_default(0);
++        for block in self.func.layout.blocks() {
++            let mut lp = self.loop_analysis.innermost_loop(block);
++            while let Some(l) = lp {
++                counts[l] += 1;
++                lp = self.loop_analysis.loop_parent(l);
++            }
++        }
++        let limit = remat_loop_exit_max_blocks();
++        let mut small = SecondaryMap::with_default(false);
++        for l in self.loop_analysis.loops() {
++            small[l] = counts[l] <= limit;
++        }
++        self.remat_loop_exit = Some(small);
++        self
++    }
++
+     fn start_block(&mut self, idom: Option<Block>, block: Block) {
+         trace!(
+             "start_block: block {:?} with idom {:?} at loop depth {:?} scope depth {}",
+@@ -516,6 +545,27 @@ impl<'a> Elaborator<'a> {
          self.elab_result_stack.pop().unwrap()
      }
  
@@ -30,12 +82,13 @@ index 83326dc..5f11f74 100644
      /// Possibly rematerialize the instruction producing the value in
      /// `arg` and rewrite `arg` to refer to it, if needed. Returns
      /// `true` if a rewrite occurred.
-@@ -524,11 +545,34 @@ impl<'a> Elaborator<'a> {
+@@ -524,11 +574,36 @@ impl<'a> Elaborator<'a> {
          value_to_best_value: &SecondaryMap<Value, BestEntry>,
          func: &mut Function,
          remat_copies: &mut FxHashMap<(Block, Value), Value>,
 +        loop_analysis: &LoopAnalysis,
 +        domtree: &DominatorTree,
++        remat_loop_exit: Option<&SecondaryMap<Loop, bool>>,
          insert_block: Block,
          before: Inst,
          arg: &mut ElaboratedValue,
@@ -46,8 +99,9 @@ index 83326dc..5f11f74 100644
 +        // the loop keeps the variable's old value live alongside the new one
 +        // across the back edge, which costs moves in the loop. Further from
 +        // the loop, keeping the new value live instead may cost a spill.
-+        if remat_loop_exit_enabled()
++        if let Some(small) = remat_loop_exit
 +            && let Some(lp) = loop_analysis.innermost_loop(arg.in_block)
++            && small[lp]
 +        {
 +            if !loop_analysis.is_in_loop(insert_block, lp)
 +                && Self::is_loop_exit(func, loop_analysis, domtree, lp, insert_block)
@@ -65,25 +119,27 @@ index 83326dc..5f11f74 100644
          // TODO (#7313): we may want to consider recursive
          // rematerialization as well. We could process the arguments of
          // the rematerialized instruction up to a certain depth. This
-@@ -771,6 +815,8 @@ impl<'a> Elaborator<'a> {
+@@ -771,6 +846,9 @@ impl<'a> Elaborator<'a> {
                              &self.value_to_best_value,
                              &mut self.func,
                              &mut self.remat_copies,
 +                            &self.loop_analysis,
 +                            &self.domtree,
++                            self.remat_loop_exit.as_ref(),
                              insert_block,
                              before,
                              arg_value,
-@@ -923,6 +969,8 @@ impl<'a> Elaborator<'a> {
+@@ -923,6 +1001,9 @@ impl<'a> Elaborator<'a> {
                      &self.value_to_best_value,
                      &mut self.func,
                      &mut self.remat_copies,
 +                    &self.loop_analysis,
 +                    &self.domtree,
++                    self.remat_loop_exit.as_ref(),
                      block,
                      inst,
                      &mut new_arg,
-@@ -1025,3 +1073,16 @@ fn licm_max_blocks() -> u32 {
+@@ -1025,3 +1106,32 @@ fn licm_max_blocks() -> u32 {
  fn licm_max_blocks() -> u32 {
      0
  }
@@ -99,4 +155,20 @@ index 83326dc..5f11f74 100644
 +#[cfg(not(feature = "std"))]
 +fn remat_loop_exit_enabled() -> bool {
 +    true
++}
++
++#[cfg(feature = "std")]
++fn remat_loop_exit_max_blocks() -> u32 {
++    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
++    *N.get_or_init(|| {
++        std::env::var("GREENT_CRANELIFT_REMAT_LOOP_EXIT_MAX_BLOCKS")
++            .ok()
++            .and_then(|v| v.parse().ok())
++            .unwrap_or(16)
++    })
++}
++
++#[cfg(not(feature = "std"))]
++fn remat_loop_exit_max_blocks() -> u32 {
++    16
 +}
