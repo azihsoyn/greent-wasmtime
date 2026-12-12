@@ -48,8 +48,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/out"
           cp "$RUNNER_TEMP/target/release/libwasmtime_bench_api.so" "$RUNNER_TEMP/out/"
 
+      # Sightglass's callgrind measure is built from valgrind's headers.
       - name: Build Sightglass
         run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends valgrind
           git clone -q https://github.com/bytecodealliance/sightglass.git "$RUNNER_TEMP/sightglass"
           cd "$RUNNER_TEMP/sightglass"
           git checkout -q "$SIGHTGLASS_REV"
