@@ -39,6 +39,16 @@ for shared in false true; do
     fi
   done
 done
+# A shared GC heap's collections, copied by helper threads from the first
+# object (docs/17).
+for args in guests/wat/component-spawn-gc-many.wat guests/wat/component-spawn-gc-live.wat; do
+  runs=$((runs + 1))
+  if ! GREENT_GC_ALONE=0 GREENT_GC_THREADS=4 GREENT_CACHE=false timeout 600 "$T" --workers 4 $args > "$OUT" 2>&1; then
+    fails=$((fails + 1))
+    echo "FAIL parallel gc: $args"
+    grep -m 1 -A 40 "WARNING: ThreadSanitizer" "$OUT" || tail -20 "$OUT"
+  fi
+done
 rm -f "$OUT"
 echo "tsan runs=$runs failures=$fails"
 [ "$fails" -eq 0 ]
