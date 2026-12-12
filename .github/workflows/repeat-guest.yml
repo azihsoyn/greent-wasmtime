@@ -1,0 +1,85 @@
+# Runs one guest many times on one runner, to tell how often a rare failure
+# happens on a given commit. Started by hand: compare two refs with the same
+# inputs.
+name: repeat guest
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch or commit to build
+        required: true
+      guest:
+        description: Guest and arguments, e.g. guests/wat/component-spawn-gc-many.wat
+        required: true
+      runs:
+        description: How many times to run it
+        default: "300"
+      os:
+        description: Runner
+        default: macos-15
+        type: choice
+        options: [macos-15, ubuntu-24.04, ubuntu-24.04-arm]
+      env:
+        description: Environment for each run, e.g. GREENT_ASYNC_PREEMPTION=true
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: "1.98.0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  repeat:
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+
+      - name: Vendored wasmtime commit
+        id: vendor
+        run: echo "rev=$(git rev-parse HEAD:vendor/wasmtime-src)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the build cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: ${{ inputs.os }}-${{ env.RUST_TOOLCHAIN }}-${{ steps.vendor.outputs.rev }}-${{ hashFiles('Cargo.lock', 'guests/*/Cargo.lock') }}
+          restore-keys: ${{ inputs.os }}-${{ env.RUST_TOOLCHAIN }}-
+
+      - name: Vendor patched wasmtime
+        run: git submodule update --init --depth 1 vendor/wasmtime-src
+
+      - name: Pin vendored file times
+        run: find vendor/wasmtime-src -exec touch -h -t 200001010000 {} +
+
+      - name: Build greent
+        run: cargo build --release --locked
+
+      - name: Repeat
+        env:
+          GUEST: ${{ inputs.guest }}
+          RUNS: ${{ inputs.runs }}
+          RUN_ENV: ${{ inputs.env }}
+        run: |
+          fails=0
+          for i in $(seq 1 "$RUNS"); do
+            # shellcheck disable=SC2086
+            if ! out=$(env $RUN_ENV perl -e 'alarm 300; exec @ARGV' target/release/greent $GUEST 2>&1); then
+              fails=$((fails + 1))
+              echo "run $i failed:"; echo "$out" | tail -8
+            fi
+          done
+          echo "runs=$RUNS failures=$fails" | tee -a "$GITHUB_STEP_SUMMARY"
