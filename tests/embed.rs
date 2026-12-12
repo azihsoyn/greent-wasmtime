@@ -57,6 +57,7 @@ impl Embedder for Test {
             log.records.lock().unwrap().push(name);
         })?;
         linker.func_wrap("test", "stop", |caller: Caller<'_, Host>| caller.data().run_handle().stop())?;
+        linker.func_wrap("test", "worker", || greent_wasmtime::executor::current_worker().map_or(-2, |w| w as i32))?;
         linker.func_wrap("test", "aside", |mut caller: Caller<'_, Host>| -> greent_wasmtime::wasmtime::Result<i32> {
             let run = caller.data().run_handle();
             let aside = block_on(&mut caller, run.call_aside_async(Thread::main(), "read", &[]))?;
@@ -549,6 +550,71 @@ fn the_shared_gc_heap_is_collected_while_threads_sleep_in_wasi_calls() {
         assert!(matches!(out.end, End::Returned), "{:?}", out.end);
         // Each thread's k plus 1 for having slept, and main's 100.
         assert_eq!(out.results[0].unwrap_i32(), (1..4).map(|k| k + 1).sum::<i32>() + 100);
+    }
+}
+
+#[test]
+fn greent_worker_holds_the_running_worker_while_greent_no_preempt_is_set() {
+    // Nine threads on two workers spin, and between spins set
+    // `greent:no_preempt`, read `greent:worker` and ask the host which worker
+    // runs them. The two must agree: the thread never moves to another worker
+    // between them. They count mismatches (address 32) and how often the
+    // worker they see changes (36), which shows the threads do move.
+    let wat = module(
+        r#"
+  (import "test" "worker" (func $worker (result i32)))
+  (global $w (export "greent:worker") (mut i32) (i32.const -1))
+  (global $np (export "greent:no_preempt") (mut i32) (i32.const 0))
+  (func $check (local $i i32) (local $a i32) (local $last i32) (local $j i32)
+    (local.set $last (i32.const -1))
+    (loop $l
+      ;; Outside the section, where signals make the thread yield.
+      (local.set $j (i32.const 0))
+      (loop $spin
+        (local.set $j (i32.add (local.get $j) (i32.const 1)))
+        (br_if $spin (i32.lt_u (local.get $j) (i32.const 2000))))
+      (global.set $np (i32.const 1))
+      (local.set $a (global.get $w))
+      ;; Inside the section, where signals must not make it yield.
+      (local.set $j (i32.const 0))
+      (loop $work
+        (local.set $j (i32.add (local.get $j) (i32.const 1)))
+        (br_if $work (i32.lt_u (local.get $j) (i32.const 2000))))
+      (if (i32.ne (local.get $a) (call $worker))
+        (then (drop (i32.atomic.rmw.add (i32.const 32) (i32.const 1)))))
+      (global.set $np (i32.const 0))
+      (if (i32.ne (local.get $a) (local.get $last))
+        (then
+          (drop (i32.atomic.rmw.add (i32.const 36) (i32.const 1)))
+          (local.set $last (local.get $a))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $l (i32.lt_u (local.get $i) (i32.const 20000)))))
+  (func (export "wasi_thread_start") (param $tid i32) (param $arg i32)
+    (call $check)
+    (call $finished))
+  (func (export "main") (result i32 i32)
+    (local $i i32)
+    (loop $spawn
+      (drop (call $spawn (i32.const 0)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $spawn (i32.lt_u (local.get $i) (i32.const 8))))
+    (call $check)
+    (call $wait_count (i32.const 8))
+    (i32.atomic.load (i32.const 32))
+    (i32.atomic.load (i32.const 36)))
+"#,
+    );
+    for async_preemption in [true, false] {
+        let options = Options { async_preemption: async_preemption && options(1).async_preemption, ..options(2) };
+        let program = Program::new(&options, wat.as_bytes()).unwrap();
+        let (test, _log) = Test::new(OnTrap::Exit);
+        let out = run(&program, test, Thread::main(), WasiCtxBuilder::new(), "main", &[]).unwrap();
+        assert!(matches!(out.end, End::Returned), "{:?}", out.end);
+        let mismatches = out.results[0].unwrap_i32();
+        let changes = out.results[1].unwrap_i32();
+        assert_eq!(mismatches, 0, "async_preemption={async_preemption}");
+        // Each thread's first value counts once; more means they moved.
+        assert!(changes > 9, "the threads never moved between workers ({changes})");
     }
 }
 

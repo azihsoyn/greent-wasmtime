@@ -107,6 +107,9 @@ struct Task {
     guest_stack: AtomicU64,
     /// Where the green thread's guest `__stack_pointer` is stored; 0 if unknown.
     guest_sp: AtomicUsize,
+    /// The guest's `greent:worker` global: the worker about to run the task
+    /// is written there (`set_worker_slot`). Null if none.
+    worker_slot: AtomicPtr<i32>,
     /// Releases pages of the memory that guest stack is in: its own run's,
     /// as runs of one `Program` share the executor. Null if unknown.
     guest_release: AtomicPtr<GuestRelease>,
@@ -359,6 +362,7 @@ fn claim_runnext(ctx: &WorkerCtx) -> Option<(HandoffTarget, NonNull<Context<'sta
         NonNull::from((*t.handoff_cx.get()).insert(Context::from_waker(w)))
     };
     ctx.current.set(Arc::as_ptr(&t));
+    write_worker(t.worker_slot.load(Ordering::Relaxed), ctx.id);
     t.chain_worker.store(ctx.id, Ordering::Relaxed);
     ctx.chain.borrow_mut().push(t);
     ctx.exec.chained[ctx.id].store(true, Ordering::Relaxed);
@@ -383,6 +387,7 @@ fn claim_notified(ctx: &WorkerCtx) -> Option<(HandoffTarget, NonNull<Context<'st
             continue;
         }
         ctx.current.set(t);
+        write_worker(task.worker_slot.load(Ordering::Relaxed), ctx.id);
         let cx = if t == owner {
             ctx.owner_cx.get().expect("owner context set while polling")
         } else {
@@ -435,6 +440,30 @@ pub fn set_guest_stack(lo: u32, top: u32, sp: *const i32, release: &'static Gues
                 (*t).guest_release.store(std::ptr::from_ref(release).cast_mut(), Ordering::Relaxed);
             }
         }
+    }
+}
+
+/// From inside a task: before each time a worker runs it, write that worker's
+/// index to `slot` (the guest's `greent:worker` global), and now. Null stops.
+/// The slot must stay valid while the task runs.
+pub fn set_worker_slot(slot: *mut i32) {
+    if let Some(ctx) = current_ctx() {
+        let t = ctx.current.get();
+        if !t.is_null() {
+            // SAFETY: the task running right now is owned by this worker.
+            unsafe { (*t).worker_slot.store(slot, Ordering::Relaxed) };
+            write_worker(slot, ctx.id);
+        }
+    }
+}
+
+/// Writes `worker` to a task's `greent:worker` slot, if it has one.
+fn write_worker(slot: *mut i32, worker: usize) {
+    if !slot.is_null() {
+        // SAFETY: `set_worker_slot`'s caller keeps it valid while the task
+        // runs; its wasm is not running while the worker that is about to run
+        // it writes.
+        unsafe { slot.write(worker as i32) };
     }
 }
 
@@ -667,6 +696,7 @@ impl Executor {
             listed: AtomicBool::new(false),
             guest_stack: AtomicU64::new(0),
             guest_sp: AtomicUsize::new(0),
+            worker_slot: AtomicPtr::new(std::ptr::null_mut()),
             guest_release: AtomicPtr::new(std::ptr::null_mut()),
             saved: UnsafeCell::new(None),
         });
@@ -721,6 +751,7 @@ fn run_task(ctx: &WorkerCtx, task: Arc<Task>) {
     ctx.owner.set(me);
     ctx.owner_cx.set(Some(NonNull::from(&mut cx).cast()));
     ctx.current.set(me);
+    write_worker(task.worker_slot.load(Ordering::Relaxed), ctx.id);
     ctx.handoffs.set(0);
     task.chain_worker.store(ctx.id, Ordering::Relaxed);
     ctx.exec.polling[ctx.id].store(true, Ordering::Relaxed);

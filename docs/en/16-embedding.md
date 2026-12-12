@@ -116,6 +116,17 @@ For functions such as `ayu_ready`, called separately while `main` runs. A new in
 - `Embedder::instantiated(thread, &mut InstanceGlobals)` reads and writes a new instance's exported globals (`get` / `set`) before it runs anything; Ayu sets a mode chosen at run time this way. It is called for the main thread, aside calls, and spawned threads with an instance of their own (after a reused instance's globals were reset); not for threads on a shared instance. An error fails that thread.
 - Dropping a `Program` ends the executor's workers once they find no task (queued tasks still run); green threads waiting for good stay where they are.
 
+## Globals for per-worker caches (2026-12-12)
+
+Ayu keeps its allocation caches per worker (OS thread): kept per task, the memory they hold grows with the number of tasks. For that, greent handles two globals, both `mut i32`, when a module exports them:
+
+- `greent:worker`: the M:N executor writes the index (from 0) of the worker about to run the task there, at every poll and when a fiber handoff (docs/06) takes the task. Wasm reads it with one `global.get`. With a shared instance it is the store context's slot, otherwise the instance's global. Where to write is registered with `executor::set_worker_slot` when the thread starts (for main and aside calls, after instantiation). Outside greent (the tokio executor, plain Wasmtime) nothing writes it, so Ayu starts it at -1 and uses per-task caches while it is -1.
+- `greent:no_preempt`: while it is not 0, neither a signal nor an epoch check makes the thread yield (the epoch callback returns `Continue`). The yield waits for the next tick after it is back to 0. Ayu sets it to 1 on entering allocation and freeing and to 0 on leaving; those neither block nor yield nor call the host. So the thread stays on its worker meanwhile, and the cache of the worker it read can be used without a lock. It does not yield for a pending shared GC heap collection either, so the collection waits for it to leave the section and stop at its next safepoint.
+
+A new test sets `greent:no_preempt`, reads `greent:worker` and compares it with the worker the host reports (`tests/embed.rs`, 9 threads on 2 workers, with async preemption and with epoch checks).
+- With the thread made to yield inside the section anyway, they differ 71 times.
+- Without the write at every poll, they differ 95,802 times.
+
 ## Memory limit (2026-12-10)
 
 `Options::max_memory_size` (the CLI's `--max-memory-size`) caps the bytes the guest's memory may grow to: `memory.grow` past it returns -1, from any thread. Every green thread's store gets a `StoreLimits` with that size, and since the memory is shared, each store sees its whole size, so the cap applies to the memory, not to each thread (`patches/wasmtime-shared-memory-limits.patch` makes a shared memory's growth ask the store's limiter). The memory is created before any store, so a module whose memory starts above the cap fails in `run` instead. `None` (the default) installs no limiter.
