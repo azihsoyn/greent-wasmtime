@@ -16,8 +16,6 @@ on:
         type: choice
         options: [both, sightglass, switches]
         default: both
-  push:
-    branches: [bench-sightglass]
 
 permissions:
   contents: read
