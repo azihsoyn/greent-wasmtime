@@ -444,3 +444,18 @@ QuickJS は 1 つの大きな関数（`JS_CallInternal`）の中で時間を使�
 - 外した変更は無い。DUP_RETURN は Sightglass では効かないが、Ayu のベンチのような小さい関数の再帰で効くので残した。TEST_BAND と LSE_SWP は、効く箇所で命令を減らすだけで、増やす箇所は無い。
 - arm64 のサイクル数は、命令数がほぼ同じでも数 % 動く。CMN を切ると zstd のサイクル数が −3.5% になったが、M5 で交互に走らせると切ったほうが速くはならなかった（zstd +5.8%、QuickJS +1.2%、負荷 8 前後）。コードの並びが変わった影響と見て、サイクル数は命令数が動かない変更（ONE_SP）にだけ使った。
 - x86_64 のランナーはカウンタが無く、時間のばらつきが大きい（zstd -T1 はどの変更を切っても +3〜9%）ので、判断に使っていない。
+
+## ループの変数の次の値をループの出口で作り直さない（2026-12-13）
+
+Cranelift の elaboration は、`x + 4`（定数との足し算などの安い値）を、定義された block と違う block で使うとき、使う block ごとに作り直す。`x` がループの変数で `x + 4` がその次の値だと、ループを抜けた直後で作り直すために `x` と `x + 4` の両方が戻り辺をまたいで生き続け、ループの中にレジスタ間の mov が増える。`cranelift-remat-loop-exit.patch` は、この場合だけ作り直さずに次の値をそのまま使う。条件は、使う block がループに直接支配されていること（jump だけの block を挟んでもよい）と、値がループの先頭 block の引数から作られていること。Cranelift の return 経路の作業（上流の Zulip で相談中）で作った試作 `remat3` である。
+
+大きいループでは、値を生かしておくとスタックに追い出される。QuickJS のインタプリタのループでは、実行命令数が typescript で 2.6%、raytrace で 1.5% 増えた。そこで、block が 16 個以下のループだけに効かせる（`GREENT_CRANELIFT_REMAT_LOOP_EXIT_MAX_BLOCKS`。`GREENT_CRANELIFT_REMAT_LOOP_EXIT=0` で切る）。
+
+上の節と同じ方法で測った（切ったときの増加。+ は効いている）。
+
+| | Sightglass x86_64 | Sightglass arm64 | QuickJS typescript / raytrace（arm64） | zstd（arm64） |
+| --- | ---: | ---: | ---: | ---: |
+| すべてのループ | +0.33% | +0.44% | −2.59% / −1.46% | +0.23% |
+| block 16 個以下のループ | +0.34% | +0.48% | +0.00% / −0.01% | +0.23% |
+
+効いたもの: libsodium-hash3 +5.0%、hex-simd +4.8%（arm64）、keygen +2.2〜2.5%、rust-protobuf +1.8〜2.0%。悪くなったもの: shootout-switch −0.3%。

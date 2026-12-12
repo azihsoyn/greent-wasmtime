@@ -444,3 +444,18 @@ With all of them off, Sightglass executes +1.32% instructions on x86_64 and +0.8
 - Nothing was removed. DUP_RETURN does nothing for Sightglass but helps recursion through small functions, the shape of Ayu's benchmarks. TEST_BAND and LSE_SWP only remove instructions where they apply and add none.
 - arm64 cycles move by a few percent even when instructions barely do: with CMN off, zstd took 3.5% fewer cycles, but on the M5, interleaved, turning it off was not faster (zstd +5.8%, QuickJS +1.2%, load around 8). That looks like a change in code layout, so cycles were used only for the change that does not save instructions (ONE_SP).
 - The x86_64 runners have no counters and their times vary a lot (zstd -T1 was 3–9% slower with any change off), so they were not used for the verdicts.
+
+## Keeping a loop variable's next value at the loop exit (2026-12-13)
+
+Cranelift's elaboration recomputes `x + 4` (an add of a constant, and other cheap values) in each block that uses it, when that block is not where it was defined. When `x` is a loop variable and `x + 4` its next value, recomputing it right after the loop keeps both `x` and `x + 4` live across the back edge, which costs register moves inside the loop. `cranelift-remat-loop-exit.patch` keeps the next value instead in that one case: the use is in a block immediately dominated by the loop (through blocks that only jump), and the value is computed from the loop header's parameters. It is the prototype `remat3` from the Cranelift return-path work (discussed on upstream's Zulip).
+
+In a large loop, keeping the value live costs a spill: QuickJS's interpreter loop executed 2.6% more instructions (typescript) and 1.5% more (raytrace). So it applies only to loops of at most 16 blocks (`GREENT_CRANELIFT_REMAT_LOOP_EXIT_MAX_BLOCKS`; `GREENT_CRANELIFT_REMAT_LOOP_EXIT=0` turns it off).
+
+Measured as in the section above (increase with the change off; + means it saves):
+
+| | Sightglass x86_64 | Sightglass arm64 | QuickJS typescript / raytrace (arm64) | zstd (arm64) |
+| --- | ---: | ---: | ---: | ---: |
+| any loop | +0.33% | +0.44% | −2.59% / −1.46% | +0.23% |
+| loops of at most 16 blocks | +0.34% | +0.48% | +0.00% / −0.01% | +0.23% |
+
+Largest gains: libsodium-hash3 +5.0%, hex-simd +4.8% (arm64), keygen +2.2–2.5%, rust-protobuf +1.8–2.0%. Largest loss: shootout-switch −0.3%.

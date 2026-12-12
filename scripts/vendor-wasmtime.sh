@@ -148,4 +148,7 @@ apply . wasmtime-shared-gc-heap.patch
 apply . wasmtime-component-spawn.patch
 # A shared GC heap's collection copies with several threads (docs/17).
 apply . wasmtime-parallel-gc.patch
+# Cranelift keeps the next value of a loop variable instead of recomputing it
+# right after the loop (docs/12).
+apply . cranelift-remat-loop-exit.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
