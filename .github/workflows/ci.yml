@@ -78,6 +78,10 @@ jobs:
       - name: Stress tests
         run: cargo test --release --locked
 
+      # greent-wasi's own tests (the reactor on epoll and kqueue).
+      - name: greent-wasi tests
+        run: cargo test --release --locked -p greent-wasi --lib
+
       # More random modules through the rewrite than the 300 of the step above
       # (tests/rewrite_fuzz.rs, about 30 s), on both architectures.
       - name: Rewrite fuzzing
