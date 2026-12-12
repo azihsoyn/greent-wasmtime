@@ -266,6 +266,16 @@ if [ $? -ne 0 ]; then
   fails=$((fails + 1))
   echo "FAIL component-spawn-gc:"; show "$out"
 fi
+# The same with 40 threads, with async preemption (GC safepoint sites) and
+# with epoch checks.
+for ap in true false; do
+  runs=$((runs + 1))
+  out=$(GREENT_ASYNC_PREEMPTION=$ap run guests/wat/component-spawn-gc-many.wat)
+  if [ $? -ne 0 ]; then
+    fails=$((fails + 1))
+    echo "FAIL component-spawn-gc-many async_preemption=$ap:"; show "$out"
+  fi
+done
 # A parallel thread uses the libcalls of the instance the component's store
 # owns: memory waits and notifies, bulk memory, and a shared table.
 runs=$((runs + 1))

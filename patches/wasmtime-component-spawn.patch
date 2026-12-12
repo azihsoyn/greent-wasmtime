@@ -1751,6 +1751,35 @@ index 85ebf5e..228cd8e 100644
      /// Return a mutable borrow to the code, suitable for editing.
      ///
      /// Must not be published.
+diff --git a/crates/wasmtime/src/runtime/component/component.rs b/crates/wasmtime/src/runtime/component/component.rs
+index b7ead4c..9cd1037 100644
+--- a/crates/wasmtime/src/runtime/component/component.rs
++++ b/crates/wasmtime/src/runtime/component/component.rs
+@@ -595,6 +595,24 @@ impl Component {
+         self.engine_code().text()
+     }
+ 
++    /// greent patch: whether this component's code has GC safepoint sites
++    /// (`Config::gc_safepoint_sites`).
++    pub fn has_gc_safepoints(&self) -> bool {
++        self.engine_code().original_code_memory().has_gc_safepoints()
++    }
++
++    /// greent patch: as `Module::set_gc_safepoints`, for the core modules of
++    /// this component.
++    #[cfg(all(feature = "std", has_virtual_memory))]
++    pub fn set_gc_safepoints(&self, enable: bool) -> Result<()> {
++        // SAFETY: the component keeps its published code alive.
++        unsafe {
++            self.engine_code()
++                .original_code_memory()
++                .set_gc_safepoints(enable)
++        }
++    }
++
+     /// Get information about functions in this component's `.text` section:
+     /// their module index, function index, name, and offset+length.
+     pub fn functions(&self) -> impl Iterator<Item = crate::ModuleFunction> + '_ {
 diff --git a/crates/wasmtime/src/runtime/component/concurrent.rs b/crates/wasmtime/src/runtime/component/concurrent.rs
 index d033f0b..17064b1 100644
 --- a/crates/wasmtime/src/runtime/component/concurrent.rs
@@ -2334,7 +2363,7 @@ index 0c95ac4..5b89f25 100644
  }
  
 diff --git a/crates/wasmtime/src/runtime/store/gc.rs b/crates/wasmtime/src/runtime/store/gc.rs
-index 1343271..7758bb3 100644
+index 1343271..f004305 100644
 --- a/crates/wasmtime/src/runtime/store/gc.rs
 +++ b/crates/wasmtime/src/runtime/store/gc.rs
 @@ -45,6 +45,30 @@ pub(crate) struct StoreGcData {
@@ -2387,7 +2416,87 @@ index 1343271..7758bb3 100644
          self.inner.set_stop_the_world(f);
      }
  
-@@ -754,6 +776,13 @@ impl StoreOpaque {
+@@ -542,28 +564,34 @@ impl StoreOpaque {
+                             "Collecting first, then retrying; growing GC heap if collecting didn't \
+                              free up enough space, then retrying again"
+                         );
+-                        store
+-                            .gc(limiter.as_deref_mut(), None, None, asyncness)
+-                            .await?;
+-
+-                        match alloc_func(&mut store, value) {
+-                            Ok(x) => Ok(x),
+-                            Err(e) => match e.downcast::<crate::GcHeapOutOfMemory<T>>() {
+-                                Ok(oom2) => {
+-                                    // Collection wasn't enough; grow and try
+-                                    // one final time.
+-                                    let (value, _) = oom2.take_inner();
+-                                    // Ignore error; we'll get one from
+-                                    // `alloc_func` below if growth failed and
+-                                    // failure to grow was fatal.
+-                                    let _ =
+-                                        store.grow_gc_heap(limiter, bytes_needed, asyncness).await;
+-
+-                                    alloc_func(&mut store, value)
+-                                }
+-                                Err(e) => Err(e),
+-                            },
++                        let mut value = value;
++                        loop {
++                            store
++                                .gc(limiter.as_deref_mut(), None, None, asyncness)
++                                .await?;
++                            match alloc_func(&mut store, value) {
++                                Ok(x) => return Ok(x),
++                                Err(e) => match e.downcast::<crate::GcHeapOutOfMemory<T>>() {
++                                    // greent patch: another store collected the
++                                    // shared heap, and others filled it again
++                                    // before this one retried: collect again.
++                                    Ok(oom2) if store.waited_for_shared_collection() => {
++                                        value = oom2.take_inner().0;
++                                    }
++                                    Ok(oom2) => {
++                                        value = oom2.take_inner().0;
++                                        break;
++                                    }
++                                    Err(e) => return Err(e),
++                                },
++                            }
+                         }
++
++                        // Collection wasn't enough; grow and try one final
++                        // time. Ignore error; we'll get one from `alloc_func`
++                        // below if growth failed and failure to grow was fatal.
++                        let _ = store.grow_gc_heap(limiter, bytes_needed, asyncness).await;
++                        alloc_func(&mut store, value)
+                     } else {
+                         log::trace!(
+                             "Grow GC heap first, collecting if growth failed, then retrying"
+@@ -574,7 +602,22 @@ impl StoreOpaque {
+                             .await
+                         {
+                             log::trace!("growing GC heap failed: {e}");
+-                            store.gc(limiter, None, None, asyncness).await?;
++                            let mut value = value;
++                            loop {
++                                store
++                                    .gc(limiter.as_deref_mut(), None, None, asyncness)
++                                    .await?;
++                                match alloc_func(&mut store, value) {
++                                    // greent patch: as above.
++                                    Err(e) if store.waited_for_shared_collection() => {
++                                        match e.downcast::<crate::GcHeapOutOfMemory<T>>() {
++                                            Ok(oom2) => value = oom2.take_inner().0,
++                                            Err(e) => return Err(e),
++                                        }
++                                    }
++                                    r => return r,
++                                }
++                            }
+                         }
+ 
+                         alloc_func(&mut store, value)
+@@ -754,6 +797,13 @@ impl StoreOpaque {
          Ok(())
      }
  
@@ -2401,7 +2510,18 @@ index 1343271..7758bb3 100644
      /// greent patch: stop being a store whose roots a collection of the shared
      /// GC heap traces, before the store is torn down.
      #[cfg(feature = "gc-copying")]
-@@ -770,7 +799,7 @@ impl StoreOpaque {
+@@ -767,10 +817,18 @@ impl StoreOpaque {
+         }
+     }
+ 
++    /// greent patch: whether the last collection this store asked for of its
++    /// shared heap was another store's (it only waited for it); clears it.
++    fn waited_for_shared_collection(&mut self) -> bool {
++        self.gc_store
++            .as_deref_mut()
++            .is_some_and(|gc| core::mem::take(&mut gc.waited_for_shared_collection))
++    }
++
      /// greent patch: collect the shared GC heap through the embedder's
      /// stop-the-world, if it set one; else leave it to fill up.
      #[cfg(feature = "gc-copying")]
@@ -2410,12 +2530,14 @@ index 1343271..7758bb3 100644
          let Some(shared) = self
              .gc_store
              .as_deref()
-@@ -782,13 +811,15 @@ impl StoreOpaque {
+@@ -782,13 +840,17 @@ impl StoreOpaque {
              log::trace!("not collecting a shared GC heap without a stop-the-world");
              return Ok(());
          };
 +        let blocking = asyncness == Asyncness::No;
-+        if !stop_the_world.stop(blocking).await {
++        let collects = stop_the_world.stop(blocking).await;
++        self.gc_store.as_deref_mut().unwrap().waited_for_shared_collection = !collects;
++        if !collects {
 +            return Ok(());
 +        }
          let requester = SendSyncPtr::new(NonNull::from(&mut *self));
@@ -2432,7 +2554,7 @@ index 1343271..7758bb3 100644
          result
      }
  
-@@ -866,7 +897,7 @@ impl StoreOpaque {
+@@ -866,7 +928,7 @@ impl StoreOpaque {
          // greent patch: other stores' roots point into a shared heap too.
          if self.gc_store.as_deref().unwrap().gc_heap.get().is_shared() {
              #[cfg(feature = "gc-copying")]
@@ -2797,6 +2919,30 @@ index 0021a78..148adbd 100644
  #[cfg(feature = "component-model-async")]
  fn thread_resume_later(
      store: &mut dyn VMStore,
+diff --git a/crates/wasmtime/src/runtime/vm/gc.rs b/crates/wasmtime/src/runtime/vm/gc.rs
+index 7ecad6e..29714f3 100644
+--- a/crates/wasmtime/src/runtime/vm/gc.rs
++++ b/crates/wasmtime/src/runtime/vm/gc.rs
+@@ -78,6 +78,11 @@ pub struct GcStore {
+     /// grow-or-collect heuristic.
+     pub last_post_gc_allocated_bytes: Option<usize>,
+ 
++    /// greent patch: the last collection this store asked for of its shared
++    /// heap was another store's, which it only waited for: others may have
++    /// filled the heap again before this store retried its allocation.
++    pub waited_for_shared_collection: bool,
++
+     /// An allocation counter that triggers GC when it reaches zero.
+     ///
+     /// Decremented on every allocation and when it hits zero, a GC is
+@@ -129,6 +134,7 @@ impl GcStore {
+             #[cfg(feature = "stack-switching")]
+             cont_ref_table,
+             last_post_gc_allocated_bytes: None,
++            waited_for_shared_collection: false,
+             #[cfg(gc_zeal)]
+             gc_zeal_alloc_counter,
+             #[cfg(gc_zeal)]
 diff --git a/crates/wasmtime/src/runtime/vm/gc/enabled.rs b/crates/wasmtime/src/runtime/vm/gc/enabled.rs
 index 2709eab..0b7e696 100644
 --- a/crates/wasmtime/src/runtime/vm/gc/enabled.rs

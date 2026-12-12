@@ -902,7 +902,12 @@ impl Shared {
 /// running: Wasmtime moves the activation between the store context and the
 /// fiber then. Fiber handoff, which resumes other stores' fibers inside one
 /// poll, is off in such runs.
-struct GcGate {
+///
+/// A store polled on a thread that is not one of the executor's workers (the
+/// component's own store, on tokio) may instead block its OS thread for a
+/// collection (`gated_blocking`): its future may run other fibers of the same
+/// store, so it must not suspend for one.
+pub struct GcGate {
     /// Polls of thread tasks counted as running wasm (`COUNTED`), and tasks
     /// parked by a signal.
     in_wasm: AtomicUsize,
@@ -912,11 +917,14 @@ struct GcGate {
     /// Signalled when a collection ends.
     collected: std::sync::Condvar,
     engine: Engine,
-    /// The module whose GC safepoint sites a collection patches in: its code
+    /// Patches the GC safepoint sites of the code in (true) or out: the code
     /// has no epoch checks (async preemption). Without it, epoch checks stop
     /// the threads.
-    safepoints: Option<Module>,
+    safepoints: Option<SafepointPatcher>,
 }
+
+/// `Module::set_gc_safepoints` or `Component::set_gc_safepoints`.
+pub type SafepointPatcher = Box<dyn Fn(bool) -> wasmtime::Result<()> + Send + Sync>;
 
 #[derive(Default)]
 struct GateWakers {
@@ -952,17 +960,31 @@ thread_local! {
     static PARK: std::cell::Cell<Park> = const { std::cell::Cell::new(Park::Safe) };
     /// The gate of the task being polled on this OS thread.
     static CURRENT_GATE: std::cell::Cell<*const GcGate> = const { std::cell::Cell::new(std::ptr::null()) };
+    /// The store polled on this OS thread blocks it for collections (`gated_blocking`).
+    static BLOCKING_POLL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The store polled on this OS thread collects, blocking it, and is
+    /// counted again after the collection.
+    static RECOUNT_AFTER_RESUME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl GcGate {
     fn new(engine: Engine, module: &Module) -> Self {
+        let module = module.clone();
+        let patch: Option<SafepointPatcher> =
+            module.has_gc_safepoints().then(|| Box::new(move |on| module.set_gc_safepoints(on)) as SafepointPatcher);
+        GcGate::with_safepoints(engine, patch)
+    }
+
+    /// A gate for stores of `engine`, whose collections patch GC safepoint
+    /// sites in with `safepoints`, or without it move the epoch on.
+    pub fn with_safepoints(engine: Engine, safepoints: Option<SafepointPatcher>) -> Self {
         GcGate {
             in_wasm: AtomicUsize::new(0),
             pending: AtomicBool::new(false),
             wakers: Mutex::default(),
             collected: std::sync::Condvar::new(),
             engine,
-            safepoints: module.has_gc_safepoints().then(|| module.clone()),
+            safepoints,
         }
     }
 
@@ -1038,7 +1060,7 @@ impl GcGate {
         match &self.safepoints {
             // Threads running wasm stop at their next GC safepoint site; a
             // signal no longer parks them where frames have no stack maps.
-            Some(module) => module.set_gc_safepoints(true).expect("patching in GC safepoints"),
+            Some(patch) => patch(true).expect("patching in GC safepoints"),
             // Each store stops at its next epoch check; the ticker moves the
             // epoch on too.
             None => self.engine.increment_epoch(),
@@ -1062,8 +1084,8 @@ impl GcGate {
     /// After this store's collection: lets the others run, then counts this
     /// one as running again.
     async fn resume(&self) {
-        if let Some(module) = &self.safepoints {
-            module.set_gc_safepoints(false).expect("patching out GC safepoints");
+        if let Some(patch) = &self.safepoints {
+            patch(false).expect("patching out GC safepoints");
         }
         let after = {
             let mut wakers = self.wakers.lock().unwrap();
@@ -1081,7 +1103,7 @@ impl GcGate {
     /// From the epoch callback, run by a signal that stopped the thread inside
     /// a wasm function: whether it may yield there. During a collection it
     /// goes on to its next GC safepoint instead.
-    fn may_park_unsafely(&self) -> bool {
+    pub fn may_park_unsafely(&self) -> bool {
         if self.pending.load(Ordering::SeqCst) {
             return false;
         }
@@ -1094,36 +1116,58 @@ impl GcGate {
 
 impl wasmtime::StopTheWorld for GcGate {
     fn stop(&self, blocking: bool) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + '_>> {
-        if blocking {
-            return Box::pin(std::future::ready(uncounted(|| block_here(GcGate::stop(self)))));
+        if blocking || BLOCKING_POLL.get() {
+            let counted = uncount();
+            let polling = POLLING_THREAD_TASK.replace(false);
+            let collects = block_here(GcGate::stop(self));
+            POLLING_THREAD_TASK.set(polling);
+            if collects {
+                // Counted again after the collection (`resume`).
+                RECOUNT_AFTER_RESUME.set(counted);
+            } else if counted {
+                self.count_here();
+            }
+            return Box::pin(std::future::ready(collects));
         }
         Box::pin(GcGate::stop(self))
     }
 
     fn resume(&self, blocking: bool) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>> {
-        if blocking {
-            uncounted(|| block_here(GcGate::resume(self)));
+        if blocking || BLOCKING_POLL.get() {
+            let polling = POLLING_THREAD_TASK.replace(false);
+            block_here(GcGate::resume(self));
+            POLLING_THREAD_TASK.set(polling);
+            if RECOUNT_AFTER_RESUME.replace(false) {
+                self.count_here();
+            }
             return Box::pin(std::future::ready(()));
         }
         Box::pin(GcGate::resume(self))
     }
 }
 
+/// Stops counting the store polled on this OS thread as running; whether it
+/// was counted.
+fn uncount() -> bool {
+    let counted = COUNTED.replace(false);
+    if counted {
+        // SAFETY: `gated` and `gated_blocking` set it to their gate, which
+        // outlives the poll.
+        unsafe { (*CURRENT_GATE.get()).leave() };
+    }
+    counted
+}
+
 /// Runs `f`, which blocks the OS thread, with the store not counted as running
 /// (a blocked thread moves no activations), and counts it again after.
 fn uncounted<R>(f: impl FnOnce() -> R) -> R {
-    let gate = CURRENT_GATE.get();
-    let counted = COUNTED.replace(false);
-    if counted {
-        // SAFETY: `gated` sets it to its gate, which outlives the poll.
-        unsafe { (*gate).leave() };
-    }
+    let counted = uncount();
     let polling = POLLING_THREAD_TASK.replace(false);
     let r = f();
     POLLING_THREAD_TASK.set(polling);
     if counted {
-        // SAFETY: as above.
-        unsafe { (*gate).count_here() };
+        // SAFETY: as in `uncount`.
+        unsafe { (*CURRENT_GATE.get()).count_here() };
     }
     r
 }
@@ -1194,6 +1238,45 @@ async fn gated<F: Future>(gate: &GcGate, task: F) -> F::Output {
         poll
     })
     .await
+}
+
+/// `task`, a thread's store on the executor's workers, gated by `gate`: it
+/// waits for collections without blocking its worker, and a signal may park
+/// it inside wasm (`GcGate::may_park_unsafely`).
+pub async fn gated_task<F: Future>(gate: Arc<GcGate>, task: F) -> F::Output {
+    gated(&gate, task).await
+}
+
+/// `future`, a store polled outside the executor's workers, gated by `gate`:
+/// counted while polled, it blocks its OS thread for collections, at its GC
+/// safepoints (`GcGate::stop_here_blocking`) and in its allocations.
+pub async fn gated_blocking<F: Future>(gate: Arc<GcGate>, future: F) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    std::future::poll_fn(|cx| {
+        // Waits out a pending collection; one that starts after the count
+        // waits for this store to reach a safepoint.
+        block_here(std::future::poll_fn(|cx| gate.enter_here(cx)));
+        gate.count_here();
+        CURRENT_GATE.set(&*gate);
+        BLOCKING_POLL.set(true);
+        let poll = future.as_mut().poll(cx);
+        BLOCKING_POLL.set(false);
+        if COUNTED.replace(false) {
+            gate.leave();
+        }
+        poll
+    })
+    .await
+}
+
+impl GcGate {
+    /// From the epoch callback of a store in `gated_blocking`: blocks the OS
+    /// thread for a pending collection, uncounted meanwhile.
+    pub fn stop_here_blocking(&self) {
+        if self.pending.load(Ordering::SeqCst) {
+            uncounted(|| block_here(std::future::poll_fn(|cx| self.enter_here(cx))));
+        }
+    }
 }
 
 impl Shared {
