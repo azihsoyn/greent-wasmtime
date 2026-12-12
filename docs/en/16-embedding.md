@@ -127,6 +127,14 @@ A new test sets `greent:no_preempt`, reads `greent:worker` and compares it with 
 - With the thread made to yield inside the section anyway, they differ 71 times.
 - Without the write at every poll, they differ 95,802 times.
 
+## Waiting for a socket (2026-12-13)
+
+`embed::wait_ready(caller, fd, write, timeout)` suspends only the calling green thread until `fd` can be read (written, with `write`) and returns true, or returns false once `timeout` has passed; the worker runs other threads meanwhile. greent-wasi's reactor (one thread waiting in epoll / kqueue) does the waiting, as for WASI sockets. Make `fd` non-blocking, try the operation first and wait only on `WouldBlock`; true can still be followed by `WouldBlock`, which means wait again. Call `embed::forget(fd)` before closing a descriptor that was waited on. A stopped run traps with `Stopped`.
+
+Ayu's `ayu:net` handed every read and write to the pool with `blocking`: two thread handoffs per I/O, and under the same load as Go, 112 µs of CPU per request against Go's 23 µs.
+
+The timeout's timer is looked at before readiness: a reactor wait completes on any poll after it registered, so a wake by the timer would read as ready. New tests in `tests/embed.rs`: on one worker, five threads that each wait for a byte another OS thread sends 300 ms later end in about 300 ms, and a socket nothing is sent to gives false. Checking readiness first makes the latter true.
+
 ## Memory limit (2026-12-10)
 
 `Options::max_memory_size` (the CLI's `--max-memory-size`) caps the bytes the guest's memory may grow to: `memory.grow` past it returns -1, from any thread. Every green thread's store gets a `StoreLimits` with that size, and since the memory is shared, each store sees its whole size, so the cap applies to the memory, not to each thread (`patches/wasmtime-shared-memory-limits.patch` makes a shared memory's growth ask the store's limiter). The memory is created before any store, so a module whose memory starts above the cap fails in `run` instead. `None` (the default) installs no limiter.

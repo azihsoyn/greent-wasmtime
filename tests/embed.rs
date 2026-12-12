@@ -69,6 +69,42 @@ impl Embedder for Test {
         linker.func_wrap("test", "nap", |mut caller: Caller<'_, Host>| -> greent_wasmtime::wasmtime::Result<()> {
             block_on(&mut caller, greent_wasmtime::timer::sleep(Duration::from_millis(150)))
         })?;
+        // Reads a byte another OS thread writes to a non-blocking socket after
+        // SLEEP, waiting with `wait_ready`; returns the byte.
+        linker.func_wrap("test", "read_ready", |mut caller: Caller<'_, Host>| -> greent_wasmtime::wasmtime::Result<i32> {
+            use std::io::{Read, Write};
+            use std::os::fd::AsRawFd;
+            let (mut a, mut b) = std::os::unix::net::UnixStream::pair()?;
+            a.set_nonblocking(true)?;
+            std::thread::spawn(move || {
+                std::thread::sleep(SLEEP);
+                b.write_all(&[7]).unwrap();
+            });
+            let mut buf = [0u8];
+            let byte = loop {
+                match a.read(&mut buf) {
+                    Ok(_) => break buf[0],
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(greent_wasmtime::embed::wait_ready(&mut caller, a.as_raw_fd(), false, None)?);
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            };
+            greent_wasmtime::embed::forget(a.as_raw_fd());
+            Ok(byte.into())
+        })?;
+        // Waits 50 ms for a socket nothing writes to; returns `wait_ready`'s
+        // result, which must be false.
+        linker.func_wrap("test", "ready_times_out", |mut caller: Caller<'_, Host>| -> greent_wasmtime::wasmtime::Result<i32> {
+            use std::os::fd::AsRawFd;
+            let (a, _b) = std::os::unix::net::UnixStream::pair()?;
+            a.set_nonblocking(true)?;
+            let started = Instant::now();
+            let ready = greent_wasmtime::embed::wait_ready(&mut caller, a.as_raw_fd(), false, Some(Duration::from_millis(50)))?;
+            assert!(started.elapsed() >= Duration::from_millis(50));
+            greent_wasmtime::embed::forget(a.as_raw_fd());
+            Ok(ready.into())
+        })?;
         linker.func_wrap("test", "sleep", |mut caller: Caller<'_, Host>| -> greent_wasmtime::wasmtime::Result<()> {
             blocking(&mut caller, || std::thread::sleep(SLEEP))
         })?;
@@ -906,6 +942,41 @@ fn blocking_parks_only_the_green_thread() {
     assert!(matches!(out.end, End::Returned), "{:?}", out.end);
     // Five sleeps on one worker: in sequence they would take 5 x SLEEP.
     assert!(elapsed >= SLEEP && elapsed < SLEEP * 2, "took {elapsed:?}");
+}
+
+#[test]
+fn wait_ready_parks_only_the_green_thread() {
+    // Five reads that each wait SLEEP for their data, on one worker.
+    const READERS: i32 = 4;
+    let wat = module(&format!(
+        r#"
+  (import "test" "read_ready" (func $read_ready (result i32)))
+  (import "test" "ready_times_out" (func $ready_times_out (result i32)))
+  (func $read
+    (if (i32.ne (call $read_ready) (i32.const 7)) (then unreachable)))
+  (func (export "wasi_thread_start") (param $tid i32) (param $arg i32)
+    (call $read)
+    (call $finished))
+  (func (export "main") (result i32) (local $i i32)
+    (loop $l
+      (drop (call $spawn (i32.const 0)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $l (i32.lt_u (local.get $i) (i32.const {READERS}))))
+    (call $read)
+    (call $wait_count (i32.const {READERS}))
+    (call $ready_times_out))
+"#
+    ));
+    let program = Program::new(&options(1), wat.as_bytes()).unwrap();
+    let (test, _log) = Test::new(OnTrap::Exit);
+    let started = Instant::now();
+    let out = run(&program, test, Thread::main(), WasiCtxBuilder::new(), "main", &[]).unwrap();
+    let elapsed = started.elapsed();
+    assert!(matches!(out.end, End::Returned), "{:?}", out.end);
+    assert_eq!(out.results[0].unwrap_i32(), 0, "wait_ready reported a silent socket ready");
+    // In sequence the reads would take 5 x SLEEP; the rest is the 50 ms wait
+    // and slow runners.
+    assert!(elapsed >= SLEEP && elapsed < SLEEP * 3, "took {elapsed:?}");
 }
 
 #[test]
