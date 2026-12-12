@@ -159,6 +159,21 @@ Ayu's `ayu:net` handed every read and write to the pool with `blocking`: two thr
 
 The timeout's timer is looked at before readiness: a reactor wait completes on any poll after it registered, so a wake by the timer would read as ready. New tests in `tests/embed.rs`: on one worker, five threads that each wait for a byte another OS thread sends 300 ms later end in about 300 ms, and a socket nothing is sent to gives false. Checking readiness first makes the latter true.
 
+## The reactor without system calls per wait (2026-12-13)
+
+Ayu's profile of `GET /health` (4 workers, 64 connections) had 8.5% of the workers' time spinning on the reactor's one lock. Every wait registered the descriptor with the poller (`kevent` / `epoll_ctl`) while holding that lock, and the reactor thread deleted it after the wake: two system calls per wait. Sharding the lock alone made it worse: with the workers and the reactor thread calling `kevent` on one kqueue at once, system time per round trip went from 17 µs to 25 µs.
+
+Now a descriptor is registered edge-triggered on its first wait and stays registered until `forget`; writability is added the first time a writer waits. Waiting makes no system call. An edge that comes while nobody waits sets a flag, which the next wait takes and returns at once. An edge that wakes waiters is used up by them, so after a wake the caller retries until `WouldBlock`. With several green threads on one descriptor (accept loops), one that got `WouldBlock` but had not started waiting when the edge came is not woken by it; the woken one accepts until `WouldBlock`. A wait that gives up (its timeout won) takes its waker off the list, so it does not use up a later edge. The waiters are in 64 shards by descriptor.
+
+`guests/net-echo` with 64 connections doing 16-byte round trips (a C client, 4 workers, M5, 3 interleaved rounds of 1.28 million round trips):
+
+| | CPU per round trip | user | system | round trips/s |
+| --- | ---: | ---: | ---: | ---: |
+| Before | 20.1 µs | 4.0 s | 21.8 s | 171,000 |
+| After | 15.6 µs | 4.4 s | 15.6 s | 186,000–195,000 |
+
+`forget` before closing matters more now: a registration stays until then, and a new descriptor with the same number would inherit it. Unit tests in `crates/greent-wasi/src/reactor.rs` cover data before the first wait, an edge while nobody waits, a wake, a reused descriptor number, adding writability, and a waiter that gave up.
+
 ## Memory limit (2026-12-10)
 
 `Options::max_memory_size` (the CLI's `--max-memory-size`) caps the bytes the guest's memory may grow to: `memory.grow` past it returns -1, from any thread. Every green thread's store gets a `StoreLimits` with that size, and since the memory is shared, each store sees its whole size, so the cap applies to the memory, not to each thread (`patches/wasmtime-shared-memory-limits.patch` makes a shared memory's growth ask the store's limiter). The memory is created before any store, so a module whose memory starts above the cap fails in `run` instead. `None` (the default) installs no limiter.
