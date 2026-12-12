@@ -46,6 +46,30 @@ The `Embedder` functions:
 | `thread_trapped(&mut thread, &SharedMemory, &Error) -> OnTrap` | when a spawned thread traps (not on `proc_exit` or a stop). The default is `OnTrap::Exit` |
 | `thread_done(thread)` | when a spawned thread has ended (returned, trapped or stopped) |
 
+## Depending on greent from git (2026-12-13)
+
+greent relies on wasm-tools as Wasmtime patched it (wasmparser's `WaitqueueNew`, `GlobalType.thread_local` and more). greent's `Cargo.toml` swaps them in with `[patch.crates-io]`, but `[patch]` does not apply to crates that depend on greent: an embedder writes the same patch in its own `Cargo.toml`.
+
+Point it at the vendor repository (greent-wasmtime-vendor), not at greent's. Looking for packages in a git dependency, cargo does not enter submodules (`vendor/wasmtime-src`), so pointing at greent's repository fails with "no package named wasm-encoder".
+
+`<G>` is the greent commit to use and `<V>` the vendor commit it pins (the third column of `git ls-tree <G> vendor/wasmtime-src`). Move the two together.
+
+```toml
+[dependencies]
+greent-wasmtime = { git = "https://github.com/azihsoyn/greent-wasmtime", rev = "<G>", default-features = false }
+
+[patch.crates-io]
+json-from-wast = { git = "https://github.com/azihsoyn/greent-wasmtime-vendor", rev = "<V>" }
+wasm-encoder = { git = "https://github.com/azihsoyn/greent-wasmtime-vendor", rev = "<V>" }
+wasm-smith = { git = "https://github.com/azihsoyn/greent-wasmtime-vendor", rev = "<V>" }
+wasmparser = { git = "https://github.com/azihsoyn/greent-wasmtime-vendor", rev = "<V>" }
+wasmprinter = { git = "https://github.com/azihsoyn/greent-wasmtime-vendor", rev = "<V>" }
+wast = { git = "https://github.com/azihsoyn/greent-wasmtime-vendor", rev = "<V>" }
+wit-component = { git = "https://github.com/azihsoyn/greent-wasmtime-vendor", rev = "<V>" }
+```
+
+Crates the embedder does not use get a "patch was not used in the crate graph" warning, which is harmless. Checked with greent 4733192 and vendor 998c072: `cargo check` passes with `default-features = false` and with `features = ["compiler", "perf-map"]`.
+
 ## The thread state is type-erased
 
 `Host` keeps the embedder's state as a `Box<dyn Any + Send>`; `Host::thread::<T>()` downcasts it to `T` and panics, naming the type, if it is another one. The `Embedder`'s associated type is wrapped in an internal adapter (an object-safe trait), so greent's `Linker<Host>` and greent-wasi stay non-generic, and the CLI's path is unchanged.
