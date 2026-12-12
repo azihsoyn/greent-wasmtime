@@ -134,12 +134,18 @@ wasm-tools 0.264 cannot read the newer spec, so the wasm-tools crates are vendor
 
 ### How a waitqueue is represented
 
-A waitqueue has no GC object. `waitqueue.new` returns a process-wide unique key (1 to 2³¹−1) as an i31-shaped reference (`VMGcRef::from_i31`).
+A waitqueue is an object in the GC heap (`VMGcKind::WaitqueueRef`) that holds one process-wide unique key (1 to 2³¹−1). `waitqueue.new` takes a key and allocates the object in a libcall (collecting first if there is no room). Waits and notifies read the key from the object.
 
-- Reads and writes need no barriers: a field, global or table holding one is a plain `i32` load and store.
+- It is handled like any other GC reference: reads and writes of fields, globals and tables get the collector's barriers, and it goes in stack maps.
 - It is a separate type hierarchy (top `waitqueue`, bottom `nowaitqueue`). It is not a subtype of `eq`, so `ref.eq` does not apply.
-- The host sees it as an i31 `anyref` (`Ref::Any`).
-- `waitqueue.new` traps once the keys run out.
+- The host sees it as an `anyref` (`Ref::Any`) of type `(shared waitqueue)`.
+- Keys are reused. The heap holding the object records its key in `WaitqueueKeys` and returns it to the process-wide free keys:
+  - copying: after a collection, the keys of the waitqueues it did not copy (every store's, for the shared heap)
+  - DRC: when the reference count drops to 0 and the object is freed
+  - null: never
+  - with every collector, all of them when the heap is detached (the store is dropped). The shared heap's keys stay until the shared heap itself goes.
+- During a wait, the waiting frame does not keep the queue alive. If a collection finds it dead meanwhile, its key is not reused until the wait ends (`waitqueue::Waiting`). Reusing it would let a `notify` on a new queue wake a thread waiting on the old one.
+- `waitqueue.new` traps when more than 2³¹−1 queues are alive at once.
 
 ### wait and notify
 
@@ -227,7 +233,7 @@ The function a `shared` spawn runs is shared, so it can reach only shared state:
   - Tables of continuations take no room and still fail to grow.
   - Before this, `table.grow` on a shared table failed with the pinned store context. Before that, growing it from another store's thread panicked, and growing it from the owning store could leave readers on the old elements.
 - Validation allows `call_indirect` and `return_call_indirect` through a shared table of functions: the table's element type is compared with the shared `funcref` (as upstream wasm-tools does). Before, it was compared with the unshared `funcref` and refused, so such a table could only be called through `table.get`, `ref.cast` and `call_ref`. The type and bounds checks are those of unshared tables; `tests/misc_testsuite/shared-everything-threads/call-indirect.wast` checks them from shared and unshared functions.
-- In a store with a `WaitqueueParker`, `memory.atomic.wait32` and `wait64` on a shared memory wait on the parker too (`block_on!`), keyed by the atomic's host address with the top bit set, which no waitqueue key (an i31) has; `notify` goes to the parker as well. Every store using the memory must have the same parker.
+- In a store with a `WaitqueueParker`, `memory.atomic.wait32` and `wait64` on a shared memory wait on the parker too (`block_on!`), keyed by the atomic's host address with the top bit set, which no waitqueue key (31 bits) has; `notify` goes to the parker as well. Every store using the memory must have the same parker.
 - `Store::set_blocking_hook` (`BlockingHook`) is called before the store's wasm blocks its OS thread in a wait (`memory.atomic.wait*`, or a waitqueue wait without a `WaitqueueParker`) and before it goes on. Meanwhile the store runs no wasm and its wasm frames do not change, so a collection of the shared heap may trace them.
 
 ### In greent
@@ -287,6 +293,8 @@ A module that uses exceptions runs on a shared instance with a shared GC heap wh
   - `Program::new` refuses a module that uses exceptions and defines a shared global.
   - Three green threads wait on a waitqueue in a shared global; when main calls `waitqueue.notify`, all wake with 0 (notified), on one worker.
   - With nobody notifying, main returning ends the run and leaves no green thread waiting, on one worker and on two.
+  - A thread waits (10 s at most) on a queue nothing else refers to. Meanwhile main causes a collection of the shared heap, then makes 1,000 queues and notifies them. The thread's wait ends by timing out (2). Without keeping the key during the wait, a notify on the reused key wakes it with 0 and the test fails.
+- `tests/all/waitqueue.rs` (in the vendored Wasmtime, added by greent): with the copying, DRC and null collectors, making and dropping 10,000 waitqueues and collecting leaves only the one kept in a global with a key in use (the null collector gives none back until the store is dropped). The kept queue can still be notified after a collection moved it. Dropping the store gives every key back.
 - `tests/misc_testsuite/component-model-threading/spawn.wast`: three threads each from `spawn-indirect` and `spawn-ref` all run while the parent calls `thread.yield`; `available-parallelism` is 1; spawning a null reference traps.
 - `guests/wat/component-spawn.wat` (`scripts/check.sh`): through greent's CLI, `wasi:cli/run` spawns 8 threads and checks their sum. Its spawns are `shared`, but the parent calls `thread.yield` while it waits, so it ends with parallel or cooperative threads.
 - `guests/wat/component-spawn-parallel.wat` (`scripts/check.sh`): 8 threads of `shared` spawns wait, without calling `thread.yield`, until all 8 have started. Cooperative threads never get past that, so it ends only if they run in parallel. Thread 1 spawns one more from its own thread. Each thread keeps its context in a `thread_local` global across the wait and adds it afterwards (without per-thread copies the sum is wrong; planting that bug makes it fail). The core instance has no memory, and another core instance and `run` have mutable globals.
@@ -308,5 +316,5 @@ A module that uses exceptions runs on a shared instance with a shared GC heap wh
 - The table of host data behind `externref`s stays per store, so an `externref` the host created reads as something else on another thread (greent gives the guest no `externref`s).
 - With the pinned store context a shared table grows no further than 2^24 elements, and a shared table of continuations does not grow.
 - A store that asks for a collection of the shared heap waits until every other store reaches an epoch check. While wasm stays long in a host function (WASI and the like), the collection waits.
-- Waitqueue keys are limited to 2³¹−1 per process and never reused (as GC objects, stage 2b's collection could reuse them).
+- At most 2³¹−1 waitqueues can be alive at once per process (keys are reused).
 - The text form of a shared element segment is a bare keyword (`(elem shared ...)`); the proposal has not settled the syntax yet.
