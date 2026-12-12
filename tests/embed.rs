@@ -377,8 +377,14 @@ fn the_shared_gc_heap_is_collected() {
     (global.atomic.get seqcst $total))
 "#,
     );
-    for workers in [1, 4] {
-        let program = Program::new(&options(workers), wat.as_bytes()).unwrap();
+    // With async preemption, collections stop the threads at GC safepoint
+    // sites they patch in; with 1 worker, signals also park the threads inside
+    // wasm functions, which collections must wait out. Without it, they stop
+    // the threads at epoch checks.
+    for (workers, async_preemption) in [(1, true), (4, true), (1, false), (4, false)] {
+        let options = Options { async_preemption: async_preemption && options(1).async_preemption, ..options(workers) };
+        let program = Program::new(&options, wat.as_bytes()).unwrap();
+        assert_eq!(program.module().has_gc_safepoints(), options.async_preemption);
         let (test, _log) = Test::new(OnTrap::Exit);
         let out = run(&program, test, Thread::main(), WasiCtxBuilder::new(), "main", &[]).unwrap();
         assert!(matches!(out.end, End::Returned), "{:?}", out.end);
