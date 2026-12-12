@@ -974,8 +974,9 @@ fn wait_ready_parks_only_the_green_thread() {
     let elapsed = started.elapsed();
     assert!(matches!(out.end, End::Returned), "{:?}", out.end);
     assert_eq!(out.results[0].unwrap_i32(), 0, "wait_ready reported a silent socket ready");
-    // In sequence the reads would take 5 x SLEEP.
-    assert!(elapsed >= SLEEP && elapsed < SLEEP * 2, "took {elapsed:?}");
+    // In sequence the reads would take 5 x SLEEP; the rest is the 50 ms wait
+    // and slow runners.
+    assert!(elapsed >= SLEEP && elapsed < SLEEP * 3, "took {elapsed:?}");
 }
 
 #[test]
