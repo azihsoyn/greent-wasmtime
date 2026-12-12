@@ -134,12 +134,18 @@ wasm-tools 0.264 は新しい仕様を読めないので、wasm-tools の crate 
 
 ### waitqueue の表現
 
-waitqueue は GC オブジェクトを持たない。`waitqueue.new` はプロセス全体で一意なキー（1 から 2³¹−1）を i31 の形の参照（`VMGcRef::from_i31`）にして返す。
+waitqueue は GC ヒープのオブジェクト（`VMGcKind::WaitqueueRef`）で、プロセス全体で一意なキー（1 から 2³¹−1）を 1 つ持つ。`waitqueue.new` は libcall でキーを取り、オブジェクトを確保する（足りなければ回収してから）。wait と notify はオブジェクトからキーを読む。
 
-- 読み書きにバリアが要らない。フィールド・global・table の値はただの `i32` の load / store
+- ほかの GC 参照と同じに扱う。フィールド・global・table の読み書きにはコレクタのバリアが付き、スタックマップにも載る
 - 別の型の階層（top は `waitqueue`、bottom は `nowaitqueue`）。`eq` の部分型ではないので `ref.eq` は使えない
-- ホストからは i31 の `anyref`（`Ref::Any`）に見える
-- キーを使い切ると `waitqueue.new` は trap する
+- ホストからは `anyref`（`Ref::Any`）に見え、型は `(shared waitqueue)`
+- 使い終わったキーは使い回す。オブジェクトを持つヒープが、キーを `WaitqueueKeys` に記録しておき、次のときにプロセス全体の空きに返す
+  - copying：回収のあと、コピーしなかった waitqueue のキー（共有ヒープでは全ストアの分）
+  - DRC：参照数が 0 になって解放したとき
+  - null：返さない
+  - どのコレクタでも、ヒープを外すとき（ストアを捨てるとき）は全部。共有ヒープのキーは、共有ヒープ自身が消えるまで残る
+- wait のあいだ、待っているフレームは queue を生かしておかない。その間に回収で死んだと分かっても、wait が終わるまでそのキーは使い回さない（`waitqueue::Waiting`）。使い回すと、新しい queue への `notify` が前の queue で待つスレッドを起こしてしまう
+- 同時に生きている queue が 2³¹−1 個を超えると、`waitqueue.new` は trap する
 
 ### wait と notify
 
@@ -224,7 +230,7 @@ Wasmtime は component の協調スレッド（`thread.new-indirect` など、WA
   - continuation の table は場所を取らないので、今までどおり伸ばせない
   - これより前は、pinned store context では shared な table の `table.grow` は失敗していた。さらに前は、別のストアのスレッドから伸ばすと panic し、持ち主のストアから伸ばすと読んでいるスレッドが古い場所を読みえた
 - 検証は、shared な関数の table を通す `call_indirect`・`return_call_indirect` を通す。table の要素の型を、同じく shared な `funcref` と比べる（upstream の wasm-tools と同じ）。前は shared でない `funcref` と比べたので通さず、`table.get`・`ref.cast`・`call_ref` で呼ぶしかなかった。型の確認と範囲の確認は shared でない table と同じで、`tests/misc_testsuite/shared-everything-threads/call-indirect.wast` が shared な関数とそうでない関数から確かめる
-- `WaitqueueParker` を持つストアでは、shared memory の `memory.atomic.wait32`・`wait64` も parker で待つ（`block_on!`）。キーは atomic のホストのアドレスの最上位ビットを立てたもので、waitqueue のキー（i31）と重ならない。`notify` も parker に回す。同じ memory を使うストアがすべて同じ parker を持つ必要がある
+- `WaitqueueParker` を持つストアでは、shared memory の `memory.atomic.wait32`・`wait64` も parker で待つ（`block_on!`）。キーは atomic のホストのアドレスの最上位ビットを立てたもので、waitqueue のキー（31 ビット）と重ならない。`notify` も parker に回す。同じ memory を使うストアがすべて同じ parker を持つ必要がある
 - `Store::set_blocking_hook`（`BlockingHook`）：ストアの wasm が wait（`memory.atomic.wait*`、`WaitqueueParker` の無い waitqueue の wait）で OS スレッドを止める前と、続ける前に呼ばれる。そのあいだストアは wasm を動かさず、wasm のフレームも変わらないので、共有ヒープの回収がそれを辿ってよい
 
 ### greent での扱い
@@ -284,6 +290,8 @@ greent は既定で 1 つのインスタンスをすべてのスレッドで共�
   - 例外を使うモジュールが shared な global を定義すると、`Program::new` が断る
   - 3 つの green thread が shared な global の waitqueue で待ち、main が `waitqueue.notify` するとすべて 0（notify された）で起きる（ワーカー 1 つ）
   - 誰も notify しなくても、main が返ればランが終わり、待っている green thread が残らない（ワーカー 1 つと 2 つ）
+  - スレッドが、ほかから参照されない queue で待つ（最大 10 秒）。そのあいだに main が共有ヒープの回収を起こし、queue を 1,000 個作って notify する。スレッドの wait は時間切れ（2）で終わる。待ちのあいだキーを守らないようにすると、使い回したキーへの notify で起こされて 0 になり失敗するのを確かめた
+- `tests/all/waitqueue.rs`（vendor の Wasmtime。greent が足した）：copying・DRC・null のそれぞれで、waitqueue を 1 万個作って捨てて回収すると、使っているキーは global に置いた 1 個だけに戻る（null はストアを捨てるまで返さない）。回収で動いたあとの queue も notify できる。ストアを捨てると全部返る
 - `tests/misc_testsuite/component-model-threading/spawn.wast`：`spawn-indirect` と `spawn-ref` で 3 本ずつ作ったスレッドが、親の `thread.yield` のあいだにすべて動く。`available-parallelism` は 1。null の参照を spawn すると trap する
 - `guests/wat/component-spawn.wat`（`scripts/check.sh`）：greent の CLI で、`wasi:cli/run` が 8 本のスレッドを spawn して合計を確かめる。`shared` の spawn だが、親が待つあいだ `thread.yield` を呼ぶので、並列でも協調スレッドでも終わる
 - `guests/wat/component-spawn-parallel.wat`（`scripts/check.sh`）：`shared` の spawn で作った 8 本が、`thread.yield` を呼ばずに 8 本そろうまで待つ。協調スレッドではここを抜けられないので、並列に動いたときだけ終わる。1 本目は自分のスレッドからもう 1 本 spawn する。各スレッドは自分の番号を `thread_local` な global に入れて待ち、待ったあとでその値を足す（スレッドごとに持たないと合計が合わない。わざと持たないようにすると失敗するのを確かめた）。core インスタンスは memory を持たず、ほかの core インスタンスと `run` は mutable な global を持つ
@@ -305,5 +313,5 @@ greent は既定で 1 つのインスタンスをすべてのスレッドで共�
 - ホストが作った `externref` の中身の表はストアごとのまま。ホストから渡した `externref` を別のスレッドで読むと別のものになる（greent はホストから `externref` を渡さない）
 - pinned store context では、shared な table は 2^24 要素までしか伸びない。continuation の shared な table は伸ばせない
 - 共有ヒープの回収を求めるストアは、ほかのストアが epoch のチェックに来るまで待つ。wasm が長くホストの関数（WASI など）の中にいると、そのあいだ回収が進まない
-- waitqueue のキーはプロセス全体で 2³¹−1 個までで、使い回さない（GC オブジェクトにすれば、段階 2b の回収で使い回せる）
+- 同時に生きている waitqueue はプロセス全体で 2³¹−1 個まで（キーは使い回す）
 - 要素セグメントの `shared` はテキスト形式では裸のキーワード（`(elem shared ...)`）にした。提案の文面はまだ書き方を決めていない

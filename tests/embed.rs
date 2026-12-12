@@ -420,6 +420,48 @@ fn the_shared_gc_heap_is_collected_while_a_thread_waits_on_a_waitqueue() {
 }
 
 #[test]
+fn a_waitqueue_key_is_not_reused_while_a_thread_waits_on_it() {
+    // The thread waits (10 s at most) on a queue nothing else refers to, so
+    // main's collections find it dead. Main then makes and notifies queues;
+    // one that took the waiting queue's key would wake the thread, whose wait
+    // must instead time out (2).
+    let wat = module(&format!(
+        r#"{WAITQUEUE}
+  (type $node (shared (struct (field i32) (field (ref null $node)))))
+  (global $flag2 (shared mut i32) (i32.const 0))
+  (func $wait_on_a_fresh_queue
+    (i32.atomic.store (i32.const 8)
+      (global.wait $flag2 (waitqueue.new) (i32.const 0) (i64.const 10000000000))))
+  (func (export "main") (result i32)
+    (local $i i32)
+    (drop (call $spawn (i32.const 0)))
+    (call $wait_arrived (i32.const 1))
+    (loop $garbage
+      (drop (struct.new $node (local.get $i) (ref.null $node)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $garbage (i32.lt_u (local.get $i) (i32.const 40000000))))
+    (local.set $i (i32.const 0))
+    (loop $queues
+      (drop (waitqueue.notify (waitqueue.new) (i32.const -1)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $queues (i32.lt_u (local.get $i) (i32.const 1000))))
+    (call $wait_count (i32.const 1))
+    (i32.atomic.load (i32.const 8)))
+"#
+    ))
+    .replace(
+        "(drop (i32.atomic.rmw.add (i32.const 8)\n      (global.wait $flag (global.get $q) (i32.const 0) (i64.const -1))))",
+        "(call $wait_on_a_fresh_queue)",
+    );
+    assert!(wat.contains("(call $wait_on_a_fresh_queue)"));
+    let program = Program::new(&options(2), wat.as_bytes()).unwrap();
+    let (test, _log) = Test::new(OnTrap::Exit);
+    let out = run(&program, test, Thread::main(), WasiCtxBuilder::new(), "main", &[]).unwrap();
+    assert!(matches!(out.end, End::Returned), "{:?}", out.end);
+    assert_eq!(out.results[0].unwrap_i32(), 2, "the wait timed out");
+}
+
+#[test]
 fn exceptions_with_shared_state_share_the_instance() {
     // A module with exception tags used to get an instance per thread, which a
     // shared global rules out; with one GC heap for the run it shares the
