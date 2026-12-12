@@ -808,6 +808,14 @@ pub fn block_on<F: Future + Send>(caller: &mut Caller<'_, Host>, fut: F) -> wasm
     runtime::block_on_stoppable(caller, fut)
 }
 
+/// Runs `f`, part of a host function, with the calling green thread counted
+/// as stopped for collections of the shared GC heap, which then need not wait
+/// for it (WASI calls already run so). `f` must not call into wasm or touch
+/// GC objects; it may [`block_on`] and [`blocking`].
+pub fn outside_wasm<R>(caller: &mut Caller<'_, Host>, f: impl FnOnce(&mut Caller<'_, Host>) -> R) -> R {
+    runtime::outside_wasm(caller, f)
+}
+
 /// Runs `f` on a pool of OS threads and suspends the calling green thread
 /// until it returns. If the run is stopped meanwhile, the green thread traps
 /// with [`Stopped`] at once and `f` runs on to its end, its result dropped.

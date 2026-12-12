@@ -160,7 +160,9 @@ fn finish(r: R) -> wasmtime::Result<i32> {
 /// Registers `$f(caller, args...)` under its own name.
 macro_rules! wrap {
     ($linker:ident, $f:ident ( $($a:ident : $t:ty),* )) => {
-        $linker.func_wrap(WASI, stringify!($f), |mut c: Caller<'_, T>, $($a: $t),*| finish($f(&mut c, $($a),*)))?;
+        $linker.func_wrap(WASI, stringify!($f), |mut c: Caller<'_, T>, $($a: $t),*| {
+            finish(T::host_call(&mut c, |c| $f(c, $($a),*)))
+        })?;
     };
 }
 

@@ -426,6 +426,133 @@ fn the_shared_gc_heap_is_collected_while_a_thread_waits_on_a_waitqueue() {
 }
 
 #[test]
+fn the_shared_gc_heap_is_collected_while_a_thread_blocks_in_a_wasi_call() {
+    // The thread blocks in `path_open` on a FIFO, which returns once a writer
+    // opens it: the test opens it only after main has made the garbage (more
+    // than half the shared GC heap) and created `done`. A collection that
+    // waited for the thread would wait until the test gives up.
+    let wat = module(
+        r#"
+  (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+  (type $node (shared (struct (field i32) (field (ref null $node)))))
+  (data (memory 0) (i32.const 64) "fifo")
+  (data (memory 0) (i32.const 80) "done")
+  (func (export "wasi_thread_start") (param $tid i32) (param $arg i32)
+    (drop (i32.atomic.rmw.add (i32.const 4) (i32.const 1)))
+    ;; Read rights.
+    (i32.atomic.store (i32.const 8)
+      (call $open (i32.const 3) (i32.const 0) (i32.const 64) (i32.const 4) (i32.const 0) (i64.const 2) (i64.const 0) (i32.const 0) (i32.const 96)))
+    (call $finished))
+  (func (export "main") (result i32 i32 i32)
+    (local $keep (ref null $node)) (local $i i32)
+    (drop (call $spawn (i32.const 0)))
+    (loop $arrived
+      (br_if $arrived (i32.eqz (i32.atomic.load (i32.const 4)))))
+    (local.set $keep (struct.new $node (i32.const 5) (ref.null $node)))
+    (loop $garbage
+      (drop (struct.new $node (local.get $i) (local.get $keep)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $garbage (i32.lt_u (local.get $i) (i32.const 40000000))))
+    (struct.get $node 0 (ref.as_non_null (local.get $keep)))
+    ;; Create, with write rights.
+    (call $open (i32.const 3) (i32.const 0) (i32.const 80) (i32.const 4) (i32.const 1) (i64.const 64) (i64.const 0) (i32.const 0) (i32.const 100))
+    (call $wait_count (i32.const 1))
+    (i32.atomic.load (i32.const 8)))
+"#,
+    );
+    for async_preemption in [true, false] {
+        let dir = std::env::temp_dir().join(format!("greent-gc-fifo-{}-{async_preemption}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("fifo");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        let writer = {
+            let dir = dir.clone();
+            std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while !dir.join("done").exists() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let made_in_time = dir.join("done").exists();
+                drop(std::fs::OpenOptions::new().write(true).open(dir.join("fifo")).unwrap());
+                made_in_time
+            })
+        };
+        let options = Options { async_preemption: async_preemption && options(1).async_preemption, ..options(4) };
+        let program = Program::new(&options, wat.as_bytes()).unwrap();
+        let (test, _log) = Test::new(OnTrap::Exit);
+        let mut wasi = WasiCtxBuilder::new();
+        wasi.preopen_dir(&dir, "/");
+        let out = run(&program, test, Thread::main(), wasi, "main", &[]).unwrap();
+        let made_in_time = writer.join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(matches!(out.end, End::Returned), "{:?}", out.end);
+        assert!(made_in_time, "the collections waited for the thread in path_open");
+        let results: Vec<i32> = out.results.iter().map(|v| v.unwrap_i32()).collect();
+        // The kept node, and both opens succeeded.
+        assert_eq!(results, [5, 0, 0]);
+    }
+}
+
+#[test]
+fn the_shared_gc_heap_is_collected_while_threads_sleep_in_wasi_calls() {
+    // Three threads sleep 1 µs in `poll_oneoff` over and over, each keeping a
+    // node, while main makes garbage for several collections, each copying
+    // main's list of 2 million nodes: the threads' fibers suspend and resume
+    // inside WASI calls while collections run.
+    let wat = module(
+        r#"
+  (import "wasi_snapshot_preview1" "poll_oneoff" (func $poll (param i32 i32 i32 i32) (result i32)))
+  (type $node (shared (struct (field i32) (field (ref null $node)))))
+  (global $total (shared mut i32) (i32.const 0))
+  (func (export "wasi_thread_start") (param $tid i32) (param $arg i32)
+    (local $keep (ref null $node)) (local $sub i32) (local $n i32)
+    (local.set $sub (i32.add (i32.const 256) (i32.mul (local.get $arg) (i32.const 128))))
+    ;; A clock subscription (tag 0) on the monotonic clock: 1 µs.
+    (i32.store (i32.add (local.get $sub) (i32.const 16)) (i32.const 1))
+    (i64.store (i32.add (local.get $sub) (i32.const 24)) (i64.const 1000))
+    (local.set $keep (struct.new $node (local.get $arg) (ref.null $node)))
+    (loop $sleep
+      (drop (call $poll (local.get $sub) (i32.add (local.get $sub) (i32.const 48))
+        (i32.const 1) (i32.add (local.get $sub) (i32.const 80))))
+      (drop (struct.new $node (local.get $n) (local.get $keep)))
+      (local.set $n (i32.add (local.get $n) (i32.const 1)))
+      (br_if $sleep (i32.eqz (i32.atomic.load (i32.const 12)))))
+    (drop (global.atomic.rmw.add seqcst $total
+      (i32.add (struct.get $node 0 (ref.as_non_null (local.get $keep)))
+        (i32.ne (local.get $n) (i32.const 0)))))
+    (call $finished))
+  (func (export "main") (result i32)
+    (local $keep (ref null $node)) (local $i i32)
+    (drop (call $spawn (i32.const 1)))
+    (drop (call $spawn (i32.const 2)))
+    (drop (call $spawn (i32.const 3)))
+    (loop $list
+      (local.set $keep (struct.new $node (i32.const 0) (local.get $keep)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $list (i32.lt_u (local.get $i) (i32.const 2000000))))
+    (local.set $keep (struct.new $node (i32.const 100) (local.get $keep)))
+    (local.set $i (i32.const 0))
+    (loop $garbage
+      (drop (struct.new $node (local.get $i) (local.get $keep)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $garbage (i32.lt_u (local.get $i) (i32.const 100000000))))
+    (i32.atomic.store (i32.const 12) (i32.const 1))
+    (call $wait_count (i32.const 3))
+    (i32.add (global.atomic.get seqcst $total) (struct.get $node 0 (ref.as_non_null (local.get $keep)))))
+"#,
+    );
+    for (workers, async_preemption) in [(1, true), (4, true), (4, false)] {
+        let options = Options { async_preemption: async_preemption && options(1).async_preemption, ..options(workers) };
+        let program = Program::new(&options, wat.as_bytes()).unwrap();
+        let (test, _log) = Test::new(OnTrap::Exit);
+        let out = run(&program, test, Thread::main(), WasiCtxBuilder::new(), "main", &[]).unwrap();
+        assert!(matches!(out.end, End::Returned), "{:?}", out.end);
+        // Each thread's k plus 1 for having slept, and main's 100.
+        assert_eq!(out.results[0].unwrap_i32(), (1..4).map(|k| k + 1).sum::<i32>() + 100);
+    }
+}
+
+#[test]
 fn a_waitqueue_key_is_not_reused_while_a_thread_waits_on_it() {
     // The thread waits (10 s at most) on a queue nothing else refers to, so
     // main's collections find it dead. Main then makes and notifies queues;
