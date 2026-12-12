@@ -415,3 +415,32 @@ The other Ayu tasks are within ±2% (`parallel` does not exchange).
 | first run (compile) | 0.12 s | 0.32 s |
 
 QuickJS spends its time inside one large function (`JS_CallInternal`), whose loop inlining does not shorten.
+
+## Measuring the Cranelift changes again, one at a time (2026-12-13)
+
+Most of the changes above were made looking at QuickJS or microbenchmarks. To see whether they help more broadly, each one that is on by default was turned off in turn. `.github/workflows/bench-sightglass.yml` measures two things:
+
+- The execution phase of Sightglass's 29-benchmark default suite, with Wasmtime's bench API built from the vendored Wasmtime, counting instructions with callgrind. greent's own settings (the store context in a pinned register and so on) are not included.
+- zstd (`-T1`, `-T8`) and QuickJS (Octane's typescript and raytrace) on greent, 7 interleaved rounds (`scripts/bench-ci.py 7 --switches`): instructions and cycles on arm64 (Neoverse-N2), time only on x86_64.
+
+Numbers are the increase with the change off (+ means the change saves).
+
+| change | Sightglass x86_64 | Sightglass arm64 | QuickJS instructions, 2 runs (arm64) | verdict |
+| --- | ---: | ---: | ---: | --- |
+| EDGE_SINK | +0.85% | +0.91% | +4.83%, +3.15% | helps broadly |
+| EPILOGUE_ADD (x64) | +0.32% | — | — | helps broadly (same as upstream #15674) |
+| STACK_SLACK (aarch64) | — | +0.34% | +0.32%, +0.64% | helps broadly |
+| CMP_CONST (aarch64) | — | −0.00% | +1.76%, +1.30% | helps QuickJS |
+| SMALL_BR_TABLE | +0.09% | +0.02% | +1.07%, +0.70% | helps QuickJS |
+| MASK_CMP | +0.03% | −0.01% | +0.47%, +0.43% | helps QuickJS |
+| CMN (aarch64) | — | +0.08% | +0.12%, +0.17% | small (hashset +2.27%) |
+| ONE_SP (aarch64) | — | −0.51% | −0.63%, −1.28% | more instructions, but cycles −0.91% and −1.90% on QuickJS, −3.23% on zstd -T1 |
+| DUP_RETURN | +0.07% | +0.02% | 0, 0 | only call-heavy code (fib −14.5% in upstream's measurement) |
+| TEST_BAND | +0.03% | +0.00% | 0, 0 | too small to measure (shootout-switch only) |
+| LSE_SWP (aarch64) | — | +0.03% | 0, 0 | not measurable here (it matters under lock contention) |
+
+With all of them off, Sightglass executes +1.32% instructions on x86_64 and +0.87% on arm64.
+
+- Nothing was removed. DUP_RETURN does nothing for Sightglass but helps recursion through small functions, the shape of Ayu's benchmarks. TEST_BAND and LSE_SWP only remove instructions where they apply and add none.
+- arm64 cycles move by a few percent even when instructions barely do: with CMN off, zstd took 3.5% fewer cycles, but on the M5, interleaved, turning it off was not faster (zstd +5.8%, QuickJS +1.2%, load around 8). That looks like a change in code layout, so cycles were used only for the change that does not save instructions (ONE_SP).
+- The x86_64 runners have no counters and their times vary a lot (zstd -T1 was 3–9% slower with any change off), so they were not used for the verdicts.

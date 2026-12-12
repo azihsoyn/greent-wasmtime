@@ -1,0 +1,214 @@
+name: Bench Sightglass
+
+# What each of greent's Cranelift changes does to Sightglass's default suite:
+# Wasmtime's bench API built from vendor/wasmtime-src runs the suite under
+# callgrind (deterministic instruction counts; the x86_64 runners have no
+# hardware counters) with every change on, with all of them off, and with
+# each one off in turn (they are switched by GREENT_CRANELIFT_* variables).
+# The switches job runs zstd and QuickJS on greent the same way
+# (scripts/bench-ci.py --switches): time everywhere, instructions and cycles
+# where the runner counts them (arm64).
+on:
+  workflow_dispatch:
+    inputs:
+      what:
+        description: sightglass, switches, or both
+        type: choice
+        options: [both, sightglass, switches]
+        default: both
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  RUST_TOOLCHAIN: "1.98.0"
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  SIGHTGLASS_REV: f0d2040f4b1c521be5b763241f5c3b1146efff97
+
+jobs:
+  build:
+    name: build (${{ matrix.os }})
+    if: ${{ inputs.what != 'switches' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+
+      - name: Build the bench API from the vendored Wasmtime
+        run: |
+          git submodule update --init --depth 1 vendor/wasmtime-src
+          cd vendor/wasmtime-src
+          CARGO_TARGET_DIR="$RUNNER_TEMP/target" cargo build --release --locked -p wasmtime-bench-api
+          mkdir -p "$RUNNER_TEMP/out"
+          cp "$RUNNER_TEMP/target/release/libwasmtime_bench_api.so" "$RUNNER_TEMP/out/"
+
+      # Sightglass's callgrind measure is built from valgrind's headers.
+      - name: Build Sightglass
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends valgrind
+          git clone -q https://github.com/bytecodealliance/sightglass.git "$RUNNER_TEMP/sightglass"
+          cd "$RUNNER_TEMP/sightglass"
+          git checkout -q "$SIGHTGLASS_REV"
+          cargo build -q --release -p sightglass-cli
+          cp target/release/sightglass-cli "$RUNNER_TEMP/out/"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engine-${{ matrix.os }}
+          path: ${{ runner.temp }}/out
+
+  measure:
+    name: ${{ matrix.variant }} (${{ matrix.os }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        variant:
+          - default
+          - all-off
+          - EDGE_SINK
+          - SMALL_BR_TABLE
+          - MASK_CMP
+          - DUP_RETURN
+          - TEST_BAND
+          - EPILOGUE_ADD
+          - CMP_CONST
+          - CMN
+          - ONE_SP
+          - LSE_SWP
+          - STACK_SLACK
+        # Changes to the other architecture's backend only.
+        exclude:
+          - { os: ubuntu-24.04-arm, variant: EPILOGUE_ADD }
+          - { os: ubuntu-24.04, variant: CMP_CONST }
+          - { os: ubuntu-24.04, variant: CMN }
+          - { os: ubuntu-24.04, variant: ONE_SP }
+          - { os: ubuntu-24.04, variant: LSE_SWP }
+          - { os: ubuntu-24.04, variant: STACK_SLACK }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install valgrind
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends valgrind
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: engine-${{ matrix.os }}
+          path: ${{ runner.temp }}/engine
+
+      - name: Sightglass default suite, execution, callgrind
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          chmod +x "$RUNNER_TEMP/engine/sightglass-cli"
+          # Every switch's "off": EPILOGUE_ADD=1 keeps the add, the others are =0.
+          off() { if [ "$1" = EPILOGUE_ADD ]; then echo 1; else echo 0; fi; }
+          case "$VARIANT" in
+            default) ;;
+            all-off)
+              for f in EDGE_SINK SMALL_BR_TABLE MASK_CMP DUP_RETURN TEST_BAND EPILOGUE_ADD CMP_CONST CMN ONE_SP LSE_SWP STACK_SLACK; do
+                export "GREENT_CRANELIFT_$f=$(off "$f")"
+              done ;;
+            *) export "GREENT_CRANELIFT_$VARIANT=$(off "$VARIANT")" ;;
+          esac
+          env | grep '^GREENT_' || true
+          git clone -q https://github.com/bytecodealliance/sightglass.git "$RUNNER_TEMP/sightglass"
+          cd "$RUNNER_TEMP/sightglass"
+          git checkout -q "$SIGHTGLASS_REV"
+          mkdir -p "$RUNNER_TEMP/results"
+          "$RUNNER_TEMP/engine/sightglass-cli" benchmark \
+            --benchmark-phase execution -m callgrind -i 1 \
+            -e "$RUNNER_TEMP/engine/libwasmtime_bench_api.so" --name "$VARIANT" \
+            --raw -f json -o "$RUNNER_TEMP/results/$VARIANT.json" \
+            -- benchmarks/default.suite
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: result-${{ matrix.os }}-${{ matrix.variant }}
+          path: ${{ runner.temp }}/results
+
+  summary:
+    needs: measure
+    if: ${{ !cancelled() && inputs.what != 'switches' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: result-*
+          path: ${{ runner.temp }}/results
+
+      - name: Compare every variant with the default
+        run: python3 scripts/sightglass-summary.py "$RUNNER_TEMP/results" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  switches:
+    name: switches (${{ matrix.os }})
+    if: ${{ inputs.what != 'sightglass' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            wasi_sdk: x86_64-linux
+            wasi_sdk_sha256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4
+          - os: ubuntu-24.04-arm
+            wasi_sdk: arm64-linux
+            wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
+    env:
+      WASI_SDK_VERSION: "34.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust and perf
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" linux-tools-common || true
+          sudo sysctl -w kernel.perf_event_paranoid=1 || true
+
+      - name: Build greent
+        run: |
+          git submodule update --init --depth 1 vendor/wasmtime-src
+          cargo build --release --locked
+
+      - name: Download wasi-sdk
+        env:
+          WASI_SDK_TARBALL: wasi-sdk-${{ env.WASI_SDK_VERSION }}-${{ matrix.wasi_sdk }}.tar.gz
+          WASI_SDK_SHA256: ${{ matrix.wasi_sdk_sha256 }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/tools"
+          cd "$RUNNER_TEMP/tools"
+          curl -fsSL -o "$WASI_SDK_TARBALL" \
+            "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${WASI_SDK_VERSION%.*}/$WASI_SDK_TARBALL"
+          printf '%s  %s\n' "$WASI_SDK_SHA256" "$WASI_SDK_TARBALL" | shasum -a 256 -c -
+          tar -xf "$WASI_SDK_TARBALL"
+          echo "WASI_SDK=$PWD/${WASI_SDK_TARBALL%.tar.gz}" >> "$GITHUB_ENV"
+
+      - name: zstd and QuickJS with each change off
+        run: |
+          echo "### ${{ matrix.os }}" >> "$GITHUB_STEP_SUMMARY"
+          scripts/bench-ci.py 7 --switches | tee -a "$GITHUB_STEP_SUMMARY"

@@ -415,3 +415,32 @@ Apple M5 Pro。Ayu の `tasks` は 6 回の中央値、C のゲスト（`guests/
 | 1 回目（コンパイル） | 0.12 s | 0.32 s |
 
 QuickJS は 1 つの大きな関数（`JS_CallInternal`）の中で時間を使っていて、そのループはインライン化では短くならない。
+
+## Cranelift の変更を 1 個ずつ測り直す（2026-12-13）
+
+上の変更の多くは QuickJS やマイクロベンチを見て入れた。全体に効くかを確かめるため、既定で有効な変更を 1 個ずつ切って比べた。`.github/workflows/bench-sightglass.yml` で次の 2 つを測る。
+
+- Sightglass の標準スイート 29 本の実行部分。Wasmtime の bench API を vendor から作り、callgrind の命令数を数える。greent の設定（store context を専用レジスタに置くなど）は入らない。
+- zstd（`-T1`、`-T8`）と QuickJS（Octane の typescript と raytrace）を greent で 7 回ずつ交互に走らせる（`scripts/bench-ci.py 7 --switches`）。arm64（Neoverse-N2）は命令数とサイクル数、x86_64 は時間だけ。
+
+数字は、その変更を切ったときの増え方（+ はその変更が減らしている）。
+
+| 変更 | Sightglass x86_64 | Sightglass arm64 | QuickJS 2 本の命令数（arm64） | 見立て |
+| --- | ---: | ---: | ---: | --- |
+| EDGE_SINK | +0.85% | +0.91% | +4.83%、+3.15% | 全体に効く |
+| EPILOGUE_ADD（x64） | +0.32% | — | — | 全体に効く（upstream の #15674 と同じ） |
+| STACK_SLACK（aarch64） | — | +0.34% | +0.32%、+0.64% | 全体に効く |
+| CMP_CONST（aarch64） | — | −0.00% | +1.76%、+1.30% | QuickJS に効く |
+| SMALL_BR_TABLE | +0.09% | +0.02% | +1.07%、+0.70% | QuickJS に効く |
+| MASK_CMP | +0.03% | −0.01% | +0.47%、+0.43% | QuickJS に効く |
+| CMN（aarch64） | — | +0.08% | +0.12%、+0.17% | 小さく効く（hashset +2.27%） |
+| ONE_SP（aarch64） | — | −0.51% | −0.63%、−1.28% | 命令は増えるが、サイクル数は QuickJS で −0.91%、−1.90%、zstd -T1 で −3.23% |
+| DUP_RETURN | +0.07% | +0.02% | 0、0 | 関数呼び出しの多いコードだけ（upstream の計測で fib −14.5%） |
+| TEST_BAND | +0.03% | +0.00% | 0、0 | 測れるほど効かない（shootout-switch だけ） |
+| LSE_SWP（aarch64） | — | +0.03% | 0、0 | ここでは測れない（ロックの取り合いで効く） |
+
+全部切ると、Sightglass の命令数は x86_64 で +1.32%、arm64 で +0.87% になる。
+
+- 外した変更は無い。DUP_RETURN は Sightglass では効かないが、Ayu のベンチのような小さい関数の再帰で効くので残した。TEST_BAND と LSE_SWP は、効く箇所で命令を減らすだけで、増やす箇所は無い。
+- arm64 のサイクル数は、命令数がほぼ同じでも数 % 動く。CMN を切ると zstd のサイクル数が −3.5% になったが、M5 で交互に走らせると切ったほうが速くはならなかった（zstd +5.8%、QuickJS +1.2%、負荷 8 前後）。コードの並びが変わった影響と見て、サイクル数は命令数が動かない変更（ONE_SP）にだけ使った。
+- x86_64 のランナーはカウンタが無く、時間のばらつきが大きい（zstd -T1 はどの変更を切っても +3〜9%）ので、判断に使っていない。
