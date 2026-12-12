@@ -278,7 +278,8 @@ The function a `shared` spawn runs is shared, so it can reach only shared state:
 - Running a component (`src/component.rs`) enables component threading and SET (and the threads, shared memory, function references and GC features it needs).
 - Only when the component has a `shared` spawn does greent turn on the pinned store context and give the store a spawner. The spawner runs each thread as a green thread on greent's M:N executor (one worker per CPU). When the thread first runs it gets a new store, and that store gets the spawner too (for spawns from spawned threads).
   - Waits (`memory.atomic.wait*` and waitqueue waits) give up the worker. The component's store and every thread's store have one `Parker` as their `WaitqueueParker`, so a `notify` from any store wakes waits of the others. Timeouts wait on greent's timers.
-  - Preemption is by epoch: the first spawn starts a ticker thread that moves the epoch on every 1 ms, and a thread's store gives up its worker at epoch checks (`yield_global`). The component's store does not (it runs on a tokio thread).
+  - Preemption is asynchronous, as for modules (docs/10): the first spawn starts a ticker thread that every 1 ms signals the workers while tasks wait for one, and a thread's store gives up its worker there (`yield_global`). The component's store does not (it runs on a tokio thread, which gets no signals).
+  - With `GREENT_ASYNC_PREEMPTION=false`, or on a target without async preemption, it is by epoch as before: the ticker moves the epoch on every 1 ms, and a thread's store gives up its worker at epoch checks.
   - Fiber stacks come from the same cache as core's (`stack_cache`): with a store per thread, Wasmtime's reuse within a store never applies.
   - 10,000 spawns and joins take about 9 ms (startup excluded; about 140 ms with an OS thread each).
   - Thread indices start at 2^30, so they do not collide with the indices of the component store's cooperative threads.
@@ -286,13 +287,13 @@ The function a `shared` spawn runs is shared, so it can reach only shared state:
   - When the pinned store context refuses the component (a target without the pinned register), greent builds it again without the pinned store context and runs it with cooperative threads. The refusal comes before `wasi:cli/run` (creating the engine and the component, and instantiating), but when it comes partway through instantiation, the start functions of core instances created before it run again.
   - A parallel thread's trap stops the whole component instance, as the spec says: greent prints the error and ends the process with exit status 1, as for a trap of the main thread.
   - Threads still running when `wasi:cli/run` returns end with the process, as native threads do when main returns, so the component's store is not freed.
-- A component whose core modules use GC (struct or array types, or exception tags) gets one shared GC heap per run (stage 2a), given to the component's store and to every parallel thread's store, with the copying collector and epoch checks.
-  - A collection (stage 2b) stops every store. `GcGate` counts the stores that may run wasm: the component's store and each parallel thread's store while its future (for a thread, its green thread's task) is polled. A store not polled has its frames on suspended fibers, which the collection traces too.
-  - A store counts as stopped when it is in one of these states. In each, its wasm frames are in its store context, which the collection traces:
-    - waiting for the collection in an epoch check's callback (the requesting store moves the epoch on)
-    - blocking its OS thread in a wait (`BlockingHook`). A thread waiting on the parker is not polled, so it is not counted at all.
-    - waiting in an allocation for another store's collection
+- A component whose core modules use GC (struct or array types, or exception tags) gets one shared GC heap per run (stage 2a), given to the component's store and to every parallel thread's store, with the copying collector and GC safepoint sites (stage 2b; with async preemption).
+  - A collection (stage 2b) stops every store with the same `GcGate` as modules (`src/runtime.rs`). `Component::set_gc_safepoints` patches the safepoint sites of the component's core modules.
+  - A parallel thread's store is counted as a green thread's task (`gated_task`). As for a module's threads, waiting for a collection blocks no worker, and a task a signal stopped inside a wasm function stays counted until it reaches a safepoint site.
+  - The component's store runs on a tokio thread and blocks it for collections (`gated_blocking`). Its future runs other fibers of the same store (cooperative threads), so it must not suspend for a collection. In the callback of a safepoint site (or epoch check) and in allocations, it leaves the count and blocks its OS thread.
   - While the component's store is not polled, its cooperative threads' frames are on suspended fibers, which Wasmtime's collection traces too.
+  - The previous design had every store block its OS thread for collections. With async preemption, workers blocked waiting would leave no worker to run signal-stopped threads to a safepoint site, so components stopped at epoch checks.
+  - A store that blocks its OS thread and turns out to be the collector is counted again after its collection. Counting again before it, it waited for its own collection to end and hung.
 - Cooperative threads (spawns without `shared`, or of a core instance that cannot be shared) run when their parent stops, for example in `thread.yield`. A parent that waits without stopping makes no progress.
 
 ## Validation
@@ -336,6 +337,9 @@ A module that uses exceptions runs on a shared instance with a shared GC heap wh
 - `guests/wat/component-spawn.wat` (`scripts/check.sh`): through greent's CLI, `wasi:cli/run` spawns 8 threads and checks their sum. Its spawns are `shared`, but the parent calls `thread.yield` while it waits, so it ends with parallel or cooperative threads.
 - `guests/wat/component-spawn-parallel.wat` (`scripts/check.sh`): 8 threads of `shared` spawns wait, without calling `thread.yield`, until all 8 have started. Cooperative threads never get past that, so it ends only if they run in parallel. Thread 1 spawns one more from its own thread. Each thread keeps its context in a `thread_local` global across the wait and adds it afterwards (without per-thread copies the sum is wrong; planting that bug makes it fail). The core instance has no memory, and another core instance and `run` have mutable globals.
 - `guests/wat/component-spawn-gc.wat` (`scripts/check.sh`): 4 threads of `shared` spawns each allocate and drop 20 million structs (6 collections of the shared heap). Meanwhile each keeps a list of 1,000 nodes in a local and one node in a `thread_local` global, thread 1 puts one in a shared global, and `run` allocates while it waits. At the end everything is summed and checked. Another core instance with a `thread_local` global comes first, so the node global is not in slot 0 (it fails when GC reference slots leave out the base).
+- `guests/wat/component-spawn-gc-many.wat` (`scripts/check.sh`): the same with 40 threads, with async preemption and with epoch checks. There are more threads than CPUs, so collections wait while signals have threads stopped inside wasm functions.
+  - With signal-stopped tasks not kept counted during collections, it fails 20 times out of 20 (an assert where the collection walks frames).
+  - At first both modes failed about once in 20 runs with "GC heap out of memory": a thread woken after another store's collection found the semi-space filled again by the other 39 before it retried, and Wasmtime retries an allocation only once after a collection. Now a store that only waited for another store's collection (`GcStore::waited_for_shared_collection`) asks for a collection again before retrying (modules benefit too); only when its own collection leaves too little does it report running out. After the fix, 40 runs of each pass.
   - Run 4 at a time, 25 times each, with no failure. Not counting the parallel threads' stores in `GcGate` makes 10 of 10 runs fail.
 - `guests/wat/component-spawn-libcalls.wat` (`scripts/check.sh`): a parallel thread uses the libcalls of the instance the component's store owns: shared memory waits and notifies (both ways), `memory.fill`, `copy`, `init` and `grow`, `set`, `get`, `fill`, `copy`, `size` and `grow` on a shared table.
 - `guests/wat/component-spawn-preempt.wat` (`scripts/check.sh`): four times as many threads as CPUs spin, never yielding, until all have arrived. They finish only if spinning threads give up their worker.
@@ -349,7 +353,7 @@ A module that uses exceptions runs on a shared instance with a shared GC heap wh
 ## What is left
 
 - One thread collects while every thread waits. Patching the safepoint sites changes the protection of the whole code and flushes the instruction cache, so a collection costs more the larger the code.
-- The parallel threads of a component (stage 4) still stop at epoch checks.
+- The component's store stays counted while its host functions (wasmtime-wasi) run; while one runs long, collections wait.
 - A stopped store in the middle of nested activations (host → wasm → host → wasm) whose fiber is not suspended (it waits on another worker) has only its youngest activation traced. greent's threads do not nest.
 - The table of host data behind `externref`s stays per store, so an `externref` the host created reads as something else on another thread (greent gives the guest no `externref`s).
 - With the pinned store context a shared table grows no further than 2^24 elements, and a shared table of continuations does not grow.

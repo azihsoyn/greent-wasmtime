@@ -275,7 +275,8 @@ Wasmtime は component の協調スレッド（`thread.new-indirect` など、WA
 - component の実行（`src/component.rs`）で、component のスレッドと SET（と、それが要る threads・shared memory・function references・GC）を有効にした
 - component に `shared` の spawn があるときだけ pinned store context を有効にし、spawner を渡す。spawner は、スレッド 1 本ごとに greent の M:N executor（ワーカーは CPU の数）の green thread を作る。スレッドが初めて動くときに新しいストアを作り、そのストアにも spawner を渡す（spawn したスレッドからの spawn のため）
   - 待ち（`memory.atomic.wait*` と waitqueue の wait）はワーカーを手放す。component のストアとスレッドのストアすべてが 1 つの `Parker` を `WaitqueueParker` として持つので、どのストアの `notify` もほかのストアの待ちを起こす。タイムアウトは greent のタイマーで待つ
-  - プリエンプションは epoch で行う。最初の spawn でティッカーのスレッドを起こし、1 ms ごとに epoch を進める。スレッドのストアは epoch のチェックでワーカーを手放す（`yield_global`）。component のストアは手放さない（tokio のスレッドで動く）
+  - プリエンプションは module と同じく非同期プリエンプション（docs/10）で行う。最初の spawn でティッカーのスレッドを起こし、1 ms ごとに、タスクが待っているときだけワーカーにシグナルを送る。スレッドのストアはそこでワーカーを手放す（`yield_global`）。component のストアは手放さない（tokio のスレッドで動き、シグナルも届かない）
+  - `GREENT_ASYNC_PREEMPTION=false` か、非同期プリエンプションの無いターゲットでは、今までどおり epoch で行う。ティッカーは 1 ms ごとに epoch を進め、スレッドのストアは epoch のチェックでワーカーを手放す
   - ファイバーのスタックは core と同じキャッシュ（`stack_cache`）から取る。ストアがスレッドごとなので、Wasmtime のストア内の再利用は効かない
   - 10,000 本の spawn と join は約 9 ms（起動を除く。OS スレッド 1 本ずつのときは約 140 ms）
   - スレッドの番号は 2^30 から数える。component のストアの協調スレッドの番号と重ならないようにするため
@@ -283,13 +284,13 @@ Wasmtime は component の協調スレッド（`thread.new-indirect` など、WA
   - pinned store context が component を断ったとき（pinned register の無いターゲット）は、pinned store context 無しで作り直し、協調スレッドで動かす。断られるのは `wasi:cli/run` の前（Engine・Component の作成とインスタンス化）。ただしインスタンス化の途中で断られると、それより前に作った core インスタンスの start 関数はもう一度動く
   - 並列のスレッドが trap すると、仕様どおり component のインスタンス全体が止まる。greent はメインのスレッドの trap と同じくエラーを表示し、終了コード 1 でプロセスを終える
   - `wasi:cli/run` が返ったときにまだ動いているスレッドは、ネイティブのプログラムで main が返ったときと同じく、プロセスの終了で止まる。そのため component のストアは解放しない
-- core モジュールが GC を使う（struct・array の型か例外の tag がある）component では、ランに 1 つの共有 GC ヒープ（段階 2a）を作り、component のストアと並列のスレッドのストアすべてに渡す。copying collector と epoch のチェックを有効にする
-  - 回収（段階 2b）では、ストアを全部止める。`GcGate` が、wasm を動かしうるストアを数える。component のストアも並列のスレッドのストアも、future（スレッドなら green thread のタスク）が poll されているあいだ数える。poll されていないストアのフレームは止まったファイバーにあり、回収はそれも辿る
-  - 止まっているとみなすのは次のとき。どれもストアの wasm のフレームが store context にあり、回収がそれを辿る
-    - epoch のチェックの callback の中で回収を待っている（回収を求めるストアが epoch を進める）
-    - wait で OS スレッドを止めている（`BlockingHook`）。parker で待つスレッドは poll されていないので、そもそも数えない
-    - 割り当ての中で、ほかのストアの回収を待っている
+- core モジュールが GC を使う（struct・array の型か例外の tag がある）component では、ランに 1 つの共有 GC ヒープ（段階 2a）を作り、component のストアと並列のスレッドのストアすべてに渡す。copying collector と、GC の止まり場所（段階 2b。非同期プリエンプションのとき）を有効にする
+  - 回収（段階 2b）では、module と同じ `GcGate`（`src/runtime.rs`）でストアを全部止める。`Component::set_gc_safepoints` が component の core モジュールの止まり場所を書き換える
+  - 並列のスレッドのストアは green thread のタスクとして数える（`gated_task`）。module のスレッドと同じく、回収を待つあいだワーカーを止めず、シグナルが wasm 関数の途中で止めたタスクは止まり場所に来るまで数え続ける
+  - component のストアは tokio のスレッドで動き、OS スレッドを止めて回収を待つ（`gated_blocking`）。その future は同じストアのほかのファイバー（協調スレッド）を動かすので、回収のためにファイバーを中断させない。止まり場所（または epoch のチェック）の callback と割り当ての中で、数から外れて OS スレッドを止める
   - component のストアが poll されていないあいだは、協調スレッドのフレームは止まったファイバーにあり、Wasmtime の回収はそれも辿る
+  - 前の作りは、どのストアも OS スレッドを止めて回収を待った。非同期プリエンプションにすると、ワーカーが回収待ちでふさがり、シグナルで止まったスレッドが止まり場所まで進めなくなる。そのため component でも epoch のチェックで止めていた
+  - OS スレッドを止める側で回収する番になったストアは、回収の後で数え直す。回収の前に数え直そうとすると、自分の回収が終わるのを待ち続けて止まった
 - 協調スレッド（`shared` の無い spawn、または共有できない core インスタンス）は、親が `thread.yield` などで止まったときに動く。親が止まらずに待ち続けると進まない
 
 ## 検証
@@ -333,6 +334,9 @@ greent は既定で 1 つのインスタンスをすべてのスレッドで共�
 - `guests/wat/component-spawn.wat`（`scripts/check.sh`）：greent の CLI で、`wasi:cli/run` が 8 本のスレッドを spawn して合計を確かめる。`shared` の spawn だが、親が待つあいだ `thread.yield` を呼ぶので、並列でも協調スレッドでも終わる
 - `guests/wat/component-spawn-parallel.wat`（`scripts/check.sh`）：`shared` の spawn で作った 8 本が、`thread.yield` を呼ばずに 8 本そろうまで待つ。協調スレッドではここを抜けられないので、並列に動いたときだけ終わる。1 本目は自分のスレッドからもう 1 本 spawn する。各スレッドは自分の番号を `thread_local` な global に入れて待ち、待ったあとでその値を足す（スレッドごとに持たないと合計が合わない。わざと持たないようにすると失敗するのを確かめた）。core インスタンスは memory を持たず、ほかの core インスタンスと `run` は mutable な global を持つ
 - `guests/wat/component-spawn-gc.wat`（`scripts/check.sh`）：`shared` の spawn で作った 4 本が、それぞれ構造体を 2,000 万個割り当てて捨てる（共有ヒープの回収が 6 回起きる）。そのあいだ、ローカル変数に 1,000 個のリスト、`thread_local` な global に 1 個を持ち、1 本目は shared な global にも 1 個置く。`run` も待つあいだ割り当てる。最後に全部の値を足して確かめる。先にある別の core インスタンスが `thread_local` な global を持つので、node を持つ global は slot 0 ではない（GC の参照の slot に開始位置を足さないようにすると失敗するのを確かめた）
+- `guests/wat/component-spawn-gc-many.wat`（`scripts/check.sh`）：同じことを 40 本で、非同期プリエンプションと epoch の両方で行う。CPU の数より多いので、シグナルが wasm 関数の途中でスレッドを止めているあいだに回収が待つ
+  - シグナルで止まったタスクを回収のあいだも数え続けないようにすると、20 回とも落ちる（回収がフレームを辿るところの assert）のを確かめた
+  - 最初は、両方とも 20 回に 1 回ほど「GC heap out of memory」で落ちた。ほかのストアの回収を待って起きたスレッドが割り当てをやり直す前に、ほかの 39 本が半空間を埋め戻していた。Wasmtime は回収の後に割り当てを 1 回しかやり直さない。そこで、ほかのストアの回収を待っただけのとき（`GcStore::waited_for_shared_collection`）は、回収を頼み直してからやり直すようにした（module の経路にも効く）。自分で回収してもまだ足りないときだけ、メモリ不足を返す。直したあとは 40 回ずつ通る
   - 4 本ずつ並べて 25 回ずつ流して、失敗は 0 回。並列のスレッドのストアを `GcGate` で数えないようにすると 10 回中 10 回失敗する
 - `guests/wat/component-spawn-libcalls.wat`（`scripts/check.sh`）：並列のスレッドが、component のストアが持つインスタンスの libcall を使う。shared memory の wait と notify（両方向）、`memory.fill`・`copy`・`init`・`grow`、shared な table の `set`・`get`・`fill`・`copy`・`size`・`grow`
 - `guests/wat/component-spawn-preempt.wat`（`scripts/check.sh`）：CPU の数の 4 倍のスレッドが、全員そろうまで yield せずにスピンする。スピンするスレッドがワーカーを手放さないと終わらない
@@ -346,7 +350,7 @@ greent は既定で 1 つのインスタンスをすべてのスレッドで共�
 ## 残り
 
 - 回収は 1 本のスレッドで、そのあいだ全スレッドが止まる。止まり場所の書き換えはコード全体の保護を切り替えて命令キャッシュを消すので、コードが大きいほど回収 1 回のコストが増える
-- component の並列スレッド（段階 4）は、今も epoch チェックで止める
+- component のストアのホスト関数（wasmtime-wasi）は、動いているあいだ数えたまま。長くいると、そのあいだ回収が進まない
 - 止まっているストアが入れ子の activation（ホスト → wasm → ホスト → wasm）の途中で、fiber が中断していない（別のワーカーで待っている）ときは、いちばん新しい activation しか辿らない。greent のスレッドは入れ子にならない
 - ホストが作った `externref` の中身の表はストアごとのまま。ホストから渡した `externref` を別のスレッドで読むと別のものになる（greent はホストから `externref` を渡さない）
 - pinned store context では、shared な table は 2^24 要素までしか伸びない。continuation の shared な table は伸ばせない

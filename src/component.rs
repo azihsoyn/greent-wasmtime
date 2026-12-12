@@ -4,9 +4,10 @@
 //! threads on greent's M:N executor (docs/17).
 
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
+use greent_wasmtime::runtime::{GcGate, SafepointPatcher, gated_blocking, gated_task};
 use wasmtime::component::{Component, Linker, ResourceTable, SharedThread, SharedThreadSpawner};
 use greent_wasmtime::executor::Executor;
 use greent_wasmtime::parker::{Parker, WaiterHandle};
@@ -79,11 +80,21 @@ fn run_with(bytes: &[u8], args: &ComponentArgs, parallel: bool) -> wasmtime::Res
         .wasm_gc(true);
     // Parallel threads see each other's GC objects through one heap, which
     // only the copying collector can share; a collection stops every store at
-    // an epoch check.
+    // a GC safepoint site, or at an epoch check.
     let shared_gc = parallel && uses_gc(bytes);
+    // As for modules (docs/10): a signal makes a green thread give up its
+    // worker, instead of epoch checks compiled into the wasm.
+    let async_preemption = parallel
+        && async_preemption_supported()
+        && std::env::var("GREENT_ASYNC_PREEMPTION").map_or(true, |v| v != "false");
     if parallel {
-        // Green threads give up their worker at epoch checks.
-        config.pinned_store_context(true).epoch_interruption(true);
+        // Green threads give up their worker at epoch checks, or where a
+        // signal stops them.
+        config
+            .pinned_store_context(true)
+            .epoch_interruption(true)
+            .async_preemption(async_preemption)
+            .gc_safepoint_sites(shared_gc && async_preemption);
         // Each thread's store would map a fiber stack and unmap it after.
         let stacks = Arc::new(greent_wasmtime::stack_cache::StackCache::default());
         config.with_host_stack(Arc::new(greent_wasmtime::stack_cache::CachedStackCreator(stacks)));
@@ -99,6 +110,13 @@ fn run_with(bytes: &[u8], args: &ComponentArgs, parallel: bool) -> wasmtime::Res
         Ok(component) => component,
         Err(e) => return refused(e),
     };
+    #[cfg(unix)]
+    if async_preemption {
+        let text = component.text().as_ptr() as usize;
+        greent_wasmtime::preempt::install(component.functions().map(|f| text + f.offset..text + f.offset + f.len).collect())?;
+        // The signal handler keeps telling wasm code by these addresses.
+        std::mem::forget(component.clone());
+    }
     let mut linker = Linker::new(&engine);
     // A 0.3 program built by Rust's wasm32-wasip2 target imports 0.2 too.
     wasmtime_wasi::p2::add_to_linker_async(&mut linker)?;
@@ -129,9 +147,21 @@ fn run_with(bytes: &[u8], args: &ComponentArgs, parallel: bool) -> wasmtime::Res
     }
     let gc = if shared_gc {
         let heap = wasmtime::SharedGcHeap::new(&engine, SHARED_GC_HEAP_SIZE)?;
-        let gate = Arc::new(GcGate::default());
-        heap.set_stop_the_world(Arc::new(GateStopper(gate.clone(), engine.clone())));
-        gate.attach(&mut store, &heap)?;
+        let patch: Option<SafepointPatcher> = component.has_gc_safepoints().then(|| {
+            let component = component.clone();
+            Box::new(move |on| component.set_gc_safepoints(on)) as SafepointPatcher
+        });
+        let gate = Arc::new(GcGate::with_safepoints(engine.clone(), patch));
+        heap.set_stop_the_world(gate.clone());
+        store.set_shared_gc_heap(&heap)?;
+        // The component's store runs on tokio and blocks its thread for a
+        // collection, at its safepoints and epoch checks.
+        store.set_epoch_deadline(1);
+        let blocking = gate.clone();
+        store.epoch_deadline_callback(move |_| {
+            blocking.stop_here_blocking();
+            Ok(UpdateDeadline::Continue(1))
+        });
         Some((heap, gate))
     } else {
         None
@@ -141,6 +171,7 @@ fn run_with(bytes: &[u8], args: &ComponentArgs, parallel: bool) -> wasmtime::Res
         me: me.clone(),
         next: AtomicU32::new(0),
         gc: gc.clone(),
+        async_preemption,
         executor: OnceLock::new(),
         parker: Arc::new(MemoryParker(Parker::new(PARKER_SHARDS))),
     });
@@ -156,7 +187,7 @@ fn run_with(bytes: &[u8], args: &ComponentArgs, parallel: bool) -> wasmtime::Res
     }
     // wasmtime-wasi's host functions run on tokio.
     let gate = gc.as_ref().map(|(_, gate)| gate.clone());
-    let result = wasmtime_wasi::runtime::in_tokio(gated(gate, async {
+    let result = wasmtime_wasi::runtime::in_tokio(gated_main(gate, async {
         let instance = match linker.instantiate_async(&mut store, &component).await {
             Ok(instance) => instance,
             Err(e) => return refused(e).map(|_| None),
@@ -213,7 +244,10 @@ struct Spawner {
     /// The run's shared GC heap and the gate that stops the stores for its
     /// collections, if a core module uses GC.
     gc: Option<(wasmtime::SharedGcHeap, Arc<GcGate>)>,
-    /// Started with the first thread, with the ticker that moves the epoch on.
+    /// Signals, not epoch checks, make the green threads yield.
+    async_preemption: bool,
+    /// Started with the first thread, with the ticker that moves the epoch on
+    /// or signals the workers.
     executor: OnceLock<Arc<Executor>>,
     parker: Arc<MemoryParker>,
 }
@@ -221,8 +255,23 @@ struct Spawner {
 impl Spawner {
     fn executor(&self) -> &Arc<Executor> {
         self.executor.get_or_init(|| {
-            let engine = self.engine.clone();
+            let executor = Executor::new(self.available_parallelism() as usize, None);
             // Threads still running end with the process (see `run_with`).
+            #[cfg(unix)]
+            if self.async_preemption {
+                let signaller = executor.clone();
+                std::thread::Builder::new()
+                    .name("greent-preempt".into())
+                    .spawn(move || {
+                        loop {
+                            std::thread::sleep(greent_wasmtime::embed::DEFAULT_TICK);
+                            signaller.preempt_running();
+                        }
+                    })
+                    .expect("spawn the preemption ticker");
+                return executor;
+            }
+            let engine = self.engine.clone();
             std::thread::Builder::new()
                 .name("greent-epoch".into())
                 .spawn(move || {
@@ -232,7 +281,7 @@ impl Spawner {
                     }
                 })
                 .expect("spawn the epoch ticker");
-            Executor::new(self.available_parallelism() as usize, None)
+            executor
         })
     }
 }
@@ -244,17 +293,26 @@ fn new_thread_store(spawner: &Arc<Spawner>) -> wasmtime::Result<Store<()>> {
     store.set_waitqueue_parker(spawner.parker.clone());
     let gate = match &spawner.gc {
         Some((heap, gate)) => {
-            gate.attach(&mut store, heap)?;
+            store.set_shared_gc_heap(heap)?;
             Some(gate.clone())
         }
         None => None,
     };
-    // Gives up the worker at each epoch tick, after any collection.
+    // Gives up the worker at each epoch tick or signal; a pending collection
+    // keeps it from running again until the collection is over.
     store.set_epoch_deadline(1);
     store.epoch_deadline_callback(move |_| {
-        if let Some(gate) = &gate {
-            gate.stop_if_pending();
+        #[cfg(unix)]
+        if greent_wasmtime::preempt::from_signal()
+            && let Some(gate) = &gate
+            && !gate.may_park_unsafely()
+        {
+            // Inside a wasm function, where frames have no stack maps: on to
+            // the next safepoint, where the collection stops it.
+            return Ok(UpdateDeadline::Continue(1));
         }
+        #[cfg(not(unix))]
+        let _ = &gate;
         Ok(UpdateDeadline::YieldCustom(1, Box::pin(greent_wasmtime::sched::yield_global())))
     });
     Ok(store)
@@ -267,7 +325,7 @@ impl SharedThreadSpawner for Spawner {
         // The store is made when the thread first runs: threads waiting for a
         // worker hold only their start.
         let gate = me.gc.as_ref().map(|(_, gate)| gate.clone());
-        self.executor().spawn(gated(gate, async move {
+        self.executor().spawn(gated_thread(gate, async move {
             let result = match new_thread_store(&me) {
                 // SAFETY: `run` keeps the component's store while threads run.
                 Ok(mut store) => match unsafe { thread.prepare(&mut store) } {
@@ -334,141 +392,27 @@ fn uses_gc(bytes: &[u8]) -> bool {
 /// Bytes the run's shared GC heap maps (its two semi-spaces).
 const SHARED_GC_HEAP_SIZE: usize = 1 << 30;
 
-/// How often a collection that waits for stores to stop moves the epoch on.
-const GC_STOP_POLL: Duration = Duration::from_micros(100);
-
-/// Stops every store of a run for a collection of its shared GC heap. A store
-/// counts as running while it may run wasm: the component's store while its
-/// future is polled, a parallel thread's store while its green thread's task
-/// is polled. It stops
-/// at an epoch check, in a wait, or waiting in an allocation for another
-/// store's collection; in each its wasm frames are in its store context, which
-/// the collection traces. The component's store between polls has its frames
-/// on suspended fibers, which the collection traces too.
-#[derive(Default)]
-struct GcGate {
-    running: AtomicUsize,
-    /// A collection is waiting for the stores to stop, or running.
-    pending: AtomicBool,
-    lock: Mutex<()>,
-    changed: Condvar,
-}
-
-impl GcGate {
-    /// Gives `store` the shared heap, and stops it for collections at its
-    /// epoch checks and in its waits.
-    fn attach<T: 'static>(self: &Arc<Self>, store: &mut Store<T>, heap: &wasmtime::SharedGcHeap) -> wasmtime::Result<()> {
-        store.set_shared_gc_heap(heap)?;
-        store.set_blocking_hook(Arc::new(GateBlocking(self.clone())));
-        // Only a collection moves the epoch on.
-        store.set_epoch_deadline(1);
-        let gate = self.clone();
-        store.epoch_deadline_callback(move |_| {
-            gate.stop_if_pending();
-            Ok(UpdateDeadline::Continue(1))
-        });
-        Ok(())
-    }
-
-    /// At an epoch check: stops the store for a pending collection.
-    fn stop_if_pending(&self) {
-        if self.pending.load(Ordering::SeqCst) {
-            self.leave();
-            self.enter();
-        }
-    }
-
-    /// The store may run wasm again, after any collection.
-    fn enter(&self) {
-        loop {
-            self.running.fetch_add(1, Ordering::SeqCst);
-            if !self.pending.load(Ordering::SeqCst) {
-                return;
-            }
-            self.leave();
-            self.wait_for_collection();
-        }
-    }
-
-    fn leave(&self) {
-        if self.running.fetch_sub(1, Ordering::SeqCst) == 1 && self.pending.load(Ordering::SeqCst) {
-            let _held = self.lock.lock().unwrap();
-            self.changed.notify_all();
-        }
-    }
-
-    fn wait_for_collection(&self) {
-        let mut held = self.lock.lock().unwrap();
-        while self.pending.load(Ordering::SeqCst) {
-            held = self.changed.wait(held).unwrap();
-        }
-    }
-
-    /// Called from an allocation of a running store: true once every other
-    /// store has stopped (this one collects), false once another store's
-    /// collection is over (the allocation is tried again).
-    fn stop(&self, engine: &Engine) -> bool {
-        self.leave();
-        if self.pending.swap(true, Ordering::SeqCst) {
-            self.wait_for_collection();
-            self.enter();
-            return false;
-        }
-        let mut held = self.lock.lock().unwrap();
-        while self.running.load(Ordering::SeqCst) != 0 {
-            engine.increment_epoch();
-            held = self.changed.wait_timeout(held, GC_STOP_POLL).unwrap().0;
-        }
-        true
-    }
-
-    /// After this store's collection.
-    fn resume(&self) {
-        {
-            let _held = self.lock.lock().unwrap();
-            self.pending.store(false, Ordering::SeqCst);
-            self.changed.notify_all();
-        }
-        self.enter();
+/// A thread's task, gated if the run collects a shared GC heap.
+async fn gated_thread<F: Future>(gate: Option<Arc<GcGate>>, future: F) -> F::Output {
+    match gate {
+        Some(gate) => gated_task(gate, future).await,
+        None => future.await,
     }
 }
 
-/// Stops the stores of a run by blocking their threads: the component's store
-/// runs on tokio's threads, and does not suspend for a collection.
-struct GateStopper(Arc<GcGate>, Engine);
-
-impl wasmtime::StopTheWorld for GateStopper {
-    fn stop(&self, _blocking: bool) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + '_>> {
-        Box::pin(std::future::ready(self.0.stop(&self.1)))
-    }
-
-    fn resume(&self, _blocking: bool) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>> {
-        self.0.resume();
-        Box::pin(std::future::ready(()))
+/// The component's own future, gated if the run collects a shared GC heap.
+async fn gated_main<F: Future>(gate: Option<Arc<GcGate>>, future: F) -> F::Output {
+    match gate {
+        Some(gate) => gated_blocking(gate, future).await,
+        None => future.await,
     }
 }
 
-struct GateBlocking(Arc<GcGate>);
-
-impl wasmtime::BlockingHook for GateBlocking {
-    fn blocking(&self) {
-        self.0.leave();
-    }
-
-    fn unblocked(&self) {
-        self.0.enter();
-    }
+#[cfg(unix)]
+fn async_preemption_supported() -> bool {
+    greent_wasmtime::preempt::SUPPORTED
 }
-
-/// `future`, counted in `gate` as a running store while it is polled.
-async fn gated<F: Future>(gate: Option<Arc<GcGate>>, future: F) -> F::Output {
-    let Some(gate) = gate else { return future.await };
-    let mut future = std::pin::pin!(future);
-    std::future::poll_fn(|cx| {
-        gate.enter();
-        let poll = future.as_mut().poll(cx);
-        gate.leave();
-        poll
-    })
-    .await
+#[cfg(not(unix))]
+fn async_preemption_supported() -> bool {
+    false
 }
