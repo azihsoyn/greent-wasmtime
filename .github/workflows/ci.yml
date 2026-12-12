@@ -212,7 +212,6 @@ jobs:
         run: cd guests/stress && cargo build --release --locked --target wasm32-wasip1-threads
 
       - name: ThreadSanitizer
-        continue-on-error: true
         run: |
           RUSTFLAGS="-Zsanitizer=thread --cfg greent_tsan" cargo +nightly build -Zbuild-std \
             --target x86_64-unknown-linux-gnu --release --target-dir target-tsan

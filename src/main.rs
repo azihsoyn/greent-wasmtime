@@ -1,9 +1,12 @@
 #[cfg(all(feature = "mimalloc", feature = "jemalloc"))]
 compile_error!("choose one of the mimalloc and jemalloc features");
-#[cfg(feature = "mimalloc")]
+// ThreadSanitizer builds use the system allocator: TSan does not see the
+// synchronization inside mimalloc's and jemalloc's C code and reports races
+// in them.
+#[cfg(all(feature = "mimalloc", not(greent_tsan)))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
-#[cfg(feature = "jemalloc")]
+#[cfg(all(feature = "jemalloc", not(greent_tsan)))]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
