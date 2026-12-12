@@ -16,6 +16,9 @@ on:
         type: choice
         options: [both, sightglass, switches]
         default: both
+      variants:
+        description: Sightglass variants as a JSON list (empty runs them all; include default)
+        default: ""
 
 permissions:
   contents: read
@@ -79,20 +82,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
-        variant:
-          - default
-          - all-off
-          - EDGE_SINK
-          - SMALL_BR_TABLE
-          - MASK_CMP
-          - DUP_RETURN
-          - TEST_BAND
-          - EPILOGUE_ADD
-          - CMP_CONST
-          - CMN
-          - ONE_SP
-          - LSE_SWP
-          - STACK_SLACK
+        variant: ${{ fromJSON(inputs.variants != '' && inputs.variants || '["default","all-off","EDGE_SINK","SMALL_BR_TABLE","MASK_CMP","DUP_RETURN","TEST_BAND","EPILOGUE_ADD","CMP_CONST","CMN","ONE_SP","LSE_SWP","STACK_SLACK","REMAT_LOOP_EXIT"]') }}
         # Changes to the other architecture's backend only.
         exclude:
           - { os: ubuntu-24.04-arm, variant: EPILOGUE_ADD }
@@ -126,7 +116,7 @@ jobs:
           case "$VARIANT" in
             default) ;;
             all-off)
-              for f in EDGE_SINK SMALL_BR_TABLE MASK_CMP DUP_RETURN TEST_BAND EPILOGUE_ADD CMP_CONST CMN ONE_SP LSE_SWP STACK_SLACK; do
+              for f in EDGE_SINK SMALL_BR_TABLE MASK_CMP DUP_RETURN TEST_BAND EPILOGUE_ADD CMP_CONST CMN ONE_SP LSE_SWP STACK_SLACK REMAT_LOOP_EXIT; do
                 export "GREENT_CRANELIFT_$f=$(off "$f")"
               done ;;
             *) export "GREENT_CRANELIFT_$VARIANT=$(off "$VARIANT")" ;;
