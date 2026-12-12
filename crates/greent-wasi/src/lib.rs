@@ -152,6 +152,13 @@ pub trait WasiView: Sized + Send + 'static {
 
     /// A timer that works on the embedder's executor.
     fn sleep_until(&self, deadline: Instant) -> BoxFuture;
+
+    /// Runs a WASI call. `f` runs no wasm, touches no GC objects and suspends
+    /// only through `block_on`, so an embedder may count the thread as
+    /// stopped meanwhile (greent lets shared GC heap collections go on).
+    fn host_call<R>(caller: &mut Caller<'_, Self>, f: impl FnOnce(&mut Caller<'_, Self>) -> R) -> R {
+        f(caller)
+    }
 }
 
 /// Defines every `wasi_snapshot_preview1` function except `proc_exit` and

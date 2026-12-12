@@ -121,6 +121,11 @@ Threads must stop where frames have stack maps (tables of the slots holding GC r
 - While a fiber suspends or resumes, Wasmtime moves the activation between the store context and the fiber, so a store doing either counts as not stopped.
   - The previous design left the count at the entry to host calls (call hooks), before the suspension, so a collection could read the move halfway. Under load this lost reference updates (wrong sums) and tripped an assert on a frame with fp 0.
   - A waitqueue wait left the count both in the call hook and at the wait's entry, so each waiter made the count one too low. A collection needed before waking the waiter never ended.
+- A store inside a host function counts as stopped too: WASI functions, and the parts an embedder wraps in `embed::outside_wasm`. The trampoline out of wasm writes the last frame to the store context, so a collection walks the frames from there.
+  - Before a host function suspends its fiber (`block_on` and the like), the store counts itself again, before the move. If a collection is running, the OS thread blocks until it ends. A running collection waits for no other thread, so it ends even when every worker is blocked.
+  - Going back from a host function into wasm, the store counts itself again too. If a collection is running, it waits for its end. If one is only waiting for other threads, the store goes back into wasm and stops at its next safepoint site.
+  - A wrapped part runs no wasm and touches no GC objects. WASI functions use only linear memory and host files.
+  - Unlike the previous design (call hooks), the store counts itself again before its fiber suspends, so a collection never reads a move halfway.
 - Fiber handoff (docs/06) runs other stores' fibers inside one poll, so runs that collect the shared heap turn handoff off.
 - The requesting store:
   1. sets `pending`,
@@ -141,6 +146,8 @@ At the end the test sums them all. With 1 and 4 workers, each run collects 4 tim
 
 - Running the same test 6 at a time in a loop (competing for CPUs), the previous design failed in 4 of the 6 loops within 25 runs; the current one passes all 150.
 - A new test has main allocate enough to need collections while a thread waits on a waitqueue, and wakes it afterwards. The previous design never finished it.
+- A new test has main allocate enough to need collections while a thread is stuck opening a FIFO in WASI's `path_open`. `open` returns only once a writer opens the FIFO, which the test does after main's collections. With WASI functions not wrapped, the collections wait for the thread and the test fails after 30 seconds.
+- Another has 3 threads sleep 1 µs at a time in `poll_oneoff` (suspending and resuming fibers inside WASI functions) while main, keeping a list of 2 million nodes, collects again and again. With the recount before the suspension removed, it still passed 12 times out of 12. A move is unsafe only during the first few µs of a collection, while it reads the roots; a resume after that is held by `try_enter` until the collection ends. The window is too narrow to hit.
 - The test runs with async preemption (safepoint sites) and with epoch checks, on 1 and 4 workers. On 1 worker, signals stop threads inside wasm functions, and the collections wait for those threads to reach a safepoint site. Without that wait, the test failed 3 times out of 3 (an assert where the collection walks frames).
 - The vendor test `tests/all/gc_safepoints.rs`:
   - Safepoint sites are not called until patched. Once patched, the callback runs at each function entry and loop iteration; patched back to NOPs, it no longer runs.
@@ -346,6 +353,6 @@ A module that uses exceptions runs on a shared instance with a shared GC heap wh
 - A stopped store in the middle of nested activations (host → wasm → host → wasm) whose fiber is not suspended (it waits on another worker) has only its youngest activation traced. greent's threads do not nest.
 - The table of host data behind `externref`s stays per store, so an `externref` the host created reads as something else on another thread (greent gives the guest no `externref`s).
 - With the pinned store context a shared table grows no further than 2^24 elements, and a shared table of continuations does not grow.
-- A store that asks for a collection of the shared heap waits until every other store reaches an epoch check. While wasm stays long in a host function (WASI and the like), the collection waits.
+- Of an embedder's host functions, only the parts wrapped in `embed::outside_wasm` count as stopped. While a thread stays long in an unwrapped host function, collections wait.
 - At most 2³¹−1 waitqueues can be alive at once per process (keys are reused).
 - The text form of a shared element segment is a bare keyword (`(elem shared ...)`); the proposal has not settled the syntax yet.
