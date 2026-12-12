@@ -46,6 +46,30 @@ let out = run(&program, Arc::new(MyEmbedder), main_state, WasiCtxBuilder::new(),
 | `thread_trapped(&mut thread, &SharedMemory, &Error) -> OnTrap` | spawn したスレッドがトラップした時（`proc_exit` と停止は除く）。既定は `OnTrap::Exit` |
 | `thread_done(thread)` | spawn したスレッドが終わった時（戻った、トラップした、止められた、のどれでも） |
 
+## git の依存として使う（2026-12-13）
+
+greent は Wasmtime が手を入れた wasm-tools（wasmparser の `WaitqueueNew`、`GlobalType.thread_local` など）を前提にしている。greent の `Cargo.toml` はそれを `[patch.crates-io]` で差し替えているが、`[patch]` は依存する側のクレートには効かない。組み込む側は同じ差し替えを自分の `Cargo.toml` に書く。
+
+向け先は greent のリポジトリではなく、vendor のリポジトリ（greent-wasmtime-vendor）にする。cargo は git の依存の中でパッケージを探すとき、サブモジュール（`vendor/wasmtime-src`）の中に入らないので、greent のリポジトリを指すと「wasm-encoder というパッケージは無い」になる。
+
+`<G>` は使う greent のコミット、`<V>` はそのコミットが指す vendor のコミット（`git ls-tree <G> vendor/wasmtime-src` の 3 列目）。2 つは必ず組で上げる。
+
+```toml
+[dependencies]
+greent-wasmtime = { git = "https://github.com/azihsoyn/greent-wasmtime", rev = "<G>", default-features = false }
+
+[patch.crates-io]
+json-from-wast = { git = "https://github.com/azihsoyn/greent-wasmtime-vendor", rev = "<V>" }
+wasm-encoder = { git = "https://github.com/azihsoyn/greent-wasmtime-vendor", rev = "<V>" }
+wasm-smith = { git = "https://github.com/azihsoyn/greent-wasmtime-vendor", rev = "<V>" }
+wasmparser = { git = "https://github.com/azihsoyn/greent-wasmtime-vendor", rev = "<V>" }
+wasmprinter = { git = "https://github.com/azihsoyn/greent-wasmtime-vendor", rev = "<V>" }
+wast = { git = "https://github.com/azihsoyn/greent-wasmtime-vendor", rev = "<V>" }
+wit-component = { git = "https://github.com/azihsoyn/greent-wasmtime-vendor", rev = "<V>" }
+```
+
+使わないクレートについて「patch was not used in the crate graph」と警告が出るが、害は無い。greent 4733192 と vendor 998c072 の組で、`default-features = false` と `features = ["compiler", "perf-map"]` の両方の `cargo check` が通ることを確かめた。
+
 ## スレッドの状態は型を消して持つ
 
 `Host` は組み込む側の状態を `Box<dyn Any + Send>` で持つ。`Host::thread::<T>()` はそれを `T` にダウンキャストする。型が違えば、型の名前を付けて panic する。`Embedder` の関連型は内部のアダプタ（オブジェクト安全なトレイト）で包む。そのため greent の `Linker<Host>` と greent-wasi はジェネリックにならず、CLI の経路も変わらない。
