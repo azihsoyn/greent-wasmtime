@@ -28,6 +28,15 @@ static INSTALL: Mutex<()> = Mutex::new(());
 thread_local! {
     /// Registers `preempted` asks the next signal on this thread to restore.
     static RESTORE: Cell<*const Saved> = const { Cell::new(std::ptr::null()) };
+    /// `preempted` is running the epoch callback.
+    static FROM_SIGNAL: Cell<bool> = const { Cell::new(false) };
+}
+
+/// From the epoch callback: whether a signal stopped the wasm, inside a
+/// function whose frames have no stack maps there (else it is an epoch check
+/// or a GC safepoint site).
+pub fn from_signal() -> bool {
+    FROM_SIGNAL.replace(false)
 }
 
 /// Every register the kernel saves for a signal, as this platform lays it out.
@@ -141,6 +150,8 @@ extern "C" fn preempted(saved: *mut Saved) -> ! {
     // on this fiber and saved every register at `saved`.
     unsafe {
         let (pc, fp) = saved_pc_and_fp(&*saved);
+        // Read by the callback before it yields, on this OS thread.
+        FROM_SIGNAL.set(true);
         // A trap (the run was stopped): resume at Wasmtime's entry handler
         // instead, as a fault at `pc` would.
         if let Some(trap) = wasmtime::preempt_running_wasm(pc, fp) {

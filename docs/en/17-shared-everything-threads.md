@@ -105,16 +105,30 @@ A store that cannot take a chunk from the active semi-space stops every thread a
 
 Threads must stop where frames have stack maps (tables of the slots holding GC references). greent's async preemption (docs/10) interrupts wasm functions anywhere with a signal, where there is none.
 
-- A module whose shared heap is collected is compiled with epoch checks instead of async preemption. Epoch checks sit at loop headers and function entries and call a libcall when the deadline passes, which is a safepoint with stack maps. Code from LLVM (docs/12), or runs without epochs, are not collected.
-- `GcGate` counts the stores that are not stopped. Only two states count as stopped:
-  - The thread's task is not being polled. Its fiber has finished suspending, and its wasm activations are saved on the fiber (`trace_parked_fiber_roots` walks them).
-  - It is waiting, inside an allocation's libcall, for another store's collection. Its newest activation is in its store context (`last_wasm_exit_*`), and the store does not move.
-  - The requesting store also leaves the count while it waits.
+- With async preemption (the default), a GC safepoint site goes where an epoch check would be (function entries and loop headers). A site is normally NOPs (4 bytes on aarch64, 5 on x86_64). Only during a collection is it patched into a call to the libcall `gc_safepoint`, whose return address has a stack map.
+  - It uses Cranelift's instruction for breakpoints (`patchable_call`). The callee saves every register, so register allocation is the same while the site is NOPs.
+  - The patched call and the NOPs are kept in a `.wasmtime.gcsafepoints` section. `Module::set_gc_safepoints` patches the code while other threads run it.
+  - While it patches, the code is writable and not executable. A thread that runs it faults. Wasmtime's trap handler (signal or Mach exception) waits for the patch to end and makes the thread retry the instruction, so no thread runs a half-written instruction.
+  - The handler may run after the patch has ended. So it asks whether the code has ever been patched, not whether a patch is in progress.
+  - `gc_safepoint` runs the epoch callback. greent's callback yields there, so the thread stops where its frames have stack maps.
+- With `GREENT_ASYNC_PREEMPTION=false`, epoch checks stop the threads, as before. Code from LLVM (docs/12), or runs without epochs, are not collected.
+- `GcGate` counts the stores that are not stopped. A store counts as stopped when:
+  - The thread's task is not being polled. Its fiber has finished suspending, and its wasm activations are saved on the fiber (`trace_parked_fiber_roots` walks them). It suspended outside wasm (a host call, a libcall, an epoch check or a safepoint site), so its frames have stack maps.
+  - A task that a signal stopped inside a wasm function (`Park::Unsafe`) counts as not stopped, though. Even while a collection waits, that task is polled and runs until it stops at a safepoint site.
+  - While a collection waits, other tasks are not polled (`try_enter` wakes them after it).
+- No OS thread blocks while waiting for a collection. The store that collects, and stores waiting for another store's collection, suspend their fibers inside Wasmtime (`StopTheWorld` returns futures).
+  - If every worker were blocked waiting, no worker would be left to run the tasks that signals stopped, and the collection would never end. So the workers stay free.
 - While a fiber suspends or resumes, Wasmtime moves the activation between the store context and the fiber, so a store doing either counts as not stopped.
   - The previous design left the count at the entry to host calls (call hooks), before the suspension, so a collection could read the move halfway. Under load this lost reference updates (wrong sums) and tripped an assert on a frame with fp 0.
   - A waitqueue wait left the count both in the call hook and at the wait's entry, so each waiter made the count one too low. A collection needed before waking the waiter never ended.
 - Fiber handoff (docs/06) runs other stores' fibers inside one poll, so runs that collect the shared heap turn handoff off.
-- The requesting store sets `pending`, moves the epoch on so that every thread stops at its next epoch check, and collects once the count is 0. Stores going back into wasm meanwhile wait. If two stores ask at once, the second waits for the first's collection and retries its allocation.
+- The requesting store:
+  1. sets `pending`,
+  2. patches the safepoint sites in (or, with epoch checks, moves the epoch on),
+  3. collects once the count is 0,
+  4. patches the sites back to NOPs.
+- A thread that a signal reaches while a collection waits does not yield there; it goes on to its next safepoint site.
+- If two stores ask at once, the second waits for the first's collection and retries its allocation.
 
 ### Checked
 
@@ -127,6 +141,22 @@ At the end the test sums them all. With 1 and 4 workers, each run collects 4 tim
 
 - Running the same test 6 at a time in a loop (competing for CPUs), the previous design failed in 4 of the 6 loops within 25 runs; the current one passes all 150.
 - A new test has main allocate enough to need collections while a thread waits on a waitqueue, and wakes it afterwards. The previous design never finished it.
+- The test runs with async preemption (safepoint sites) and with epoch checks, on 1 and 4 workers. On 1 worker, signals stop threads inside wasm functions, and the collections wait for those threads to reach a safepoint site. Without that wait, the test failed 3 times out of 3 (an assert where the collection walks frames).
+- The vendor test `tests/all/gc_safepoints.rs`:
+  - Safepoint sites are not called until patched. Once patched, the callback runs at each function entry and loop iteration; patched back to NOPs, it no longer runs.
+  - Patching 400 times while 3 threads run the same code leaves their results right.
+  - The first version had the trap handler ask whether a patch was in progress. When the patch ended before the handler ran, the handler treated the fault as an ordinary one and the process died of SIGBUS.
+
+Stopping at safepoint sites against stopping at epoch checks (Apple M5 Pro, 4 threads, medians of alternating runs):
+
+| Workload | Epoch checks | Safepoint sites |
+| --- | --- | --- |
+| Sum a shared GC array of 1M elements 300 times (a short loop, 9 runs) | 304.3ms | 284.0ms |
+| Collatz, reading and writing a shared struct (9 runs) | 577.8ms | 567.3ms |
+| Allocate and drop 20 million structs (with collections, 7 runs) | 74.4ms | 77.2ms |
+
+- The shorter the loop, the larger the difference. The collatz loop's time is set by its dependency chain, so the difference is small.
+- With many collections, the difference is within the noise. Each collection changes the code's protection twice and flushes the instruction cache.
 
 ## Stage 3: waitqueue and thread_local globals
 
@@ -311,7 +341,8 @@ A module that uses exceptions runs on a shared instance with a shared GC heap wh
 
 ## What is left
 
-- A module whose shared heap is collected runs with epoch checks, slower than with async preemption (the difference in docs/10). One thread collects while every thread waits.
+- One thread collects while every thread waits. Patching the safepoint sites changes the protection of the whole code and flushes the instruction cache, so a collection costs more the larger the code.
+- The parallel threads of a component (stage 4) still stop at epoch checks.
 - A stopped store in the middle of nested activations (host → wasm → host → wasm) whose fiber is not suspended (it waits on another worker) has only its youngest activation traced. greent's threads do not nest.
 - The table of host data behind `externref`s stays per store, so an `externref` the host created reads as something else on another thread (greent gives the guest no `externref`s).
 - With the pinned store context a shared table grows no further than 2^24 elements, and a shared table of continuations does not grow.

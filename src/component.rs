@@ -130,10 +130,7 @@ fn run_with(bytes: &[u8], args: &ComponentArgs, parallel: bool) -> wasmtime::Res
     let gc = if shared_gc {
         let heap = wasmtime::SharedGcHeap::new(&engine, SHARED_GC_HEAP_SIZE)?;
         let gate = Arc::new(GcGate::default());
-        let (stopper, stop_engine) = (gate.clone(), engine.clone());
-        heap.set_stop_the_world(Arc::new(move |collect: &mut dyn FnMut()| {
-            stopper.stop_the_world(&stop_engine, collect);
-        }));
+        heap.set_stop_the_world(Arc::new(GateStopper(gate.clone(), engine.clone())));
         gate.attach(&mut store, &heap)?;
         Some((heap, gate))
     } else {
@@ -407,26 +404,47 @@ impl GcGate {
         }
     }
 
-    /// Called from an allocation of a running store.
-    fn stop_the_world(&self, engine: &Engine, collect: &mut dyn FnMut()) {
+    /// Called from an allocation of a running store: true once every other
+    /// store has stopped (this one collects), false once another store's
+    /// collection is over (the allocation is tried again).
+    fn stop(&self, engine: &Engine) -> bool {
         self.leave();
         if self.pending.swap(true, Ordering::SeqCst) {
-            // Another store's collection; the allocation is tried again.
             self.wait_for_collection();
-        } else {
-            {
-                let mut held = self.lock.lock().unwrap();
-                while self.running.load(Ordering::SeqCst) != 0 {
-                    engine.increment_epoch();
-                    held = self.changed.wait_timeout(held, GC_STOP_POLL).unwrap().0;
-                }
-            }
-            collect();
+            self.enter();
+            return false;
+        }
+        let mut held = self.lock.lock().unwrap();
+        while self.running.load(Ordering::SeqCst) != 0 {
+            engine.increment_epoch();
+            held = self.changed.wait_timeout(held, GC_STOP_POLL).unwrap().0;
+        }
+        true
+    }
+
+    /// After this store's collection.
+    fn resume(&self) {
+        {
             let _held = self.lock.lock().unwrap();
             self.pending.store(false, Ordering::SeqCst);
             self.changed.notify_all();
         }
         self.enter();
+    }
+}
+
+/// Stops the stores of a run by blocking their threads: the component's store
+/// runs on tokio's threads, and does not suspend for a collection.
+struct GateStopper(Arc<GcGate>, Engine);
+
+impl wasmtime::StopTheWorld for GateStopper {
+    fn stop(&self, _blocking: bool) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(std::future::ready(self.0.stop(&self.1)))
+    }
+
+    fn resume(&self, _blocking: bool) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        self.0.resume();
+        Box::pin(std::future::ready(()))
     }
 }
 

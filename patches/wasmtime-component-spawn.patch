@@ -17,6 +17,195 @@ index ae0bb14..5d8254e 100644
      /// Get-or-create this field's alias region.
      pub fn region(&mut self, func: &mut ir::Function) -> ir::AliasRegion {
          self.regions.region(func, self.key)
+diff --git a/crates/cranelift/src/compiled_function.rs b/crates/cranelift/src/compiled_function.rs
+index 87299ca..3c7632c 100644
+--- a/crates/cranelift/src/compiled_function.rs
++++ b/crates/cranelift/src/compiled_function.rs
+@@ -75,6 +75,10 @@ pub struct CompiledFunction {
+     /// differs from this function's own module if inlined from
+     /// another), module-relative Wasm PC, offset range in buffer.
+     pub breakpoint_patch_points: Vec<(StaticModuleIndex, ModulePC, Range<u32>)>,
++    /// greent patch: offset ranges in the buffer of the patchable calls of
++    /// GC safepoint sites (`Tunables::gc_safepoint_sites`), which have no
++    /// debug tags.
++    pub gc_safepoint_sites: Vec<Range<u32>>,
+ }
+ 
+ impl CompiledFunction {
+@@ -94,6 +98,7 @@ impl CompiledFunction {
+             metadata: Default::default(),
+             debug_slot_descriptor: None,
+             breakpoint_patch_points: vec![],
++            gc_safepoint_sites: vec![],
+         };
+         this.finalize_breakpoints();
+ 
+@@ -104,23 +109,28 @@ impl CompiledFunction {
+     /// default, and place patch data in the debug breakpoint data
+     /// tables.
+     fn finalize_breakpoints(&mut self) {
+-        // Traverse debug tags and patchable callsites together. All
+-        // patchable callsites should have debug tags. Given both, we
+-        // can know the Wasm PC and we can emit a breakpoint record.
++        // Traverse debug tags and patchable callsites together. A
++        // breakpoint's patchable callsite has debug tags at its return
++        // address; given both, we can know the Wasm PC and we can emit
++        // a breakpoint record.
+         let mut tags = self.buffer.debug_tags().peekable();
+-        let mut patchable_callsites = self.buffer.patchable_call_sites().peekable();
+-
+-        while let (Some(tag), Some(patchable_callsite)) = (tags.peek(), patchable_callsites.peek())
+-        {
+-            if tag.offset > patchable_callsite.ret_addr {
+-                patchable_callsites.next();
+-                continue;
+-            }
+-            if patchable_callsite.ret_addr > tag.offset {
++        for patchable_callsite in self.buffer.patchable_call_sites() {
++            while tags
++                .peek()
++                .is_some_and(|tag| tag.offset < patchable_callsite.ret_addr)
++            {
+                 tags.next();
+-                continue;
+             }
+-            assert_eq!(tag.offset, patchable_callsite.ret_addr);
++            let patchable_start = patchable_callsite.ret_addr - patchable_callsite.len;
++            let patchable_end = patchable_callsite.ret_addr;
++            let Some(tag) = tags
++                .next_if(|tag| tag.offset == patchable_callsite.ret_addr)
++            else {
++                // greent patch: only GC safepoint sites have no debug tags.
++                self.gc_safepoint_sites
++                    .push(patchable_start..patchable_end);
++                continue;
++            };
+ 
+             // Tag format used by our Wasm-to-CLIF format is
+             // (stackslot, wasm_pc, stack_shape). Taking the last
+@@ -146,25 +156,12 @@ impl CompiledFunction {
+                 .bits();
+             let (module, _) = FuncKey::from_raw_u64(func_key).unwrap_defined_wasm_function();
+ 
+-            let patchable_start = patchable_callsite.ret_addr - patchable_callsite.len;
+-            let patchable_end = patchable_callsite.ret_addr;
+-
+             self.breakpoint_patch_points.push((
+                 module,
+                 ModulePC::new(wasm_pc_raw),
+                 patchable_start..patchable_end,
+             ));
+-
+-            tags.next();
+-            patchable_callsites.next();
+         }
+-        // A patchable call site without debug tags at its return address
+-        // would never be NOPed out, and so would always call its callee.
+-        debug_assert_eq!(
+-            self.breakpoint_patch_points.len(),
+-            self.buffer.patchable_call_sites().count(),
+-            "patchable call site without debug tags"
+-        );
+     }
+ 
+     /// Returns an iterator to the function's relocation information.
+@@ -277,6 +274,11 @@ impl CompiledFunction {
+     /// Returns an iterator over breakpoint patches for this function.
+     ///
+     /// Each tuple is (module, wasm PC, buffer offset range).
++    /// greent patch: see `gc_safepoint_sites`.
++    pub fn gc_safepoint_sites(&self) -> impl Iterator<Item = Range<u32>> + '_ {
++        self.gc_safepoint_sites.iter().cloned()
++    }
++
+     pub fn breakpoint_patches(
+         &self,
+     ) -> impl Iterator<Item = (StaticModuleIndex, ModulePC, Range<u32>)> + '_ {
+diff --git a/crates/cranelift/src/compiler.rs b/crates/cranelift/src/compiler.rs
+index d96630e..8080df7 100644
+--- a/crates/cranelift/src/compiler.rs
++++ b/crates/cranelift/src/compiler.rs
+@@ -36,7 +36,9 @@ use std::path;
+ use std::sync::{Arc, Mutex};
+ use wasmparser::{FuncValidatorAllocations, FunctionBody};
+ use wasmtime_environ::error::{Context as _, Result};
+-use wasmtime_environ::obj::{ELF_WASMTIME_EXCEPTIONS, ELF_WASMTIME_FRAMES};
++use wasmtime_environ::obj::{
++    ELF_WASMTIME_EXCEPTIONS, ELF_WASMTIME_FRAMES, ELF_WASMTIME_GC_SAFEPOINTS,
++};
+ use wasmtime_environ::{
+     Abi, AddressMapSection, BuiltinFunctionIndex, CacheStore, CallSite, CompileError,
+     CompiledFunctionBody, DefinedFuncIndex, FlagValue, FrameInstPos, FrameStackShape,
+@@ -1159,6 +1161,8 @@ impl wasmtime_environ::Compiler for Compiler {
+ 
+         let mut breakpoint_table: Vec<(StaticModuleIndex, ModulePC, Range<u32>)> = Vec::new();
+         let mut nop_units = None;
++        // greent patch: text ranges of the GC safepoint sites.
++        let mut gc_safepoint_table: Vec<Range<u32>> = Vec::new();
+ 
+         let mut ret = Vec::with_capacity(funcs.len());
+         for (i, (sym, _key, func)) in funcs.iter().enumerate() {
+@@ -1207,6 +1211,14 @@ impl wasmtime_environ::Compiler for Compiler {
+                 )?;
+                 nop_units.get_or_insert_with(|| func.buffer.nop_units.clone());
+             }
++            if !func.gc_safepoint_sites.is_empty() {
++                let start = u32::try_from(range.start).unwrap();
++                gc_safepoint_table.extend(
++                    func.gc_safepoint_sites()
++                        .map(|site| site.start + start..site.end + start),
++                );
++                nop_units.get_or_insert_with(|| func.buffer.nop_units.clone());
++            }
+             builder.append_padding(self.linkopts.padding_between_functions);
+ 
+             let info = FunctionLoc {
+@@ -1223,8 +1235,9 @@ impl wasmtime_environ::Compiler for Compiler {
+         // for breakpoint metadata indexed by that module and PC.
+         breakpoint_table.sort_by_key(|(module, wasm_pc, _text_range)| (*module, *wasm_pc));
+ 
++        let mut gc_safepoint_data = Vec::new();
+         builder.finish(|text| {
+-            if !breakpoint_table.is_empty() {
++            if !breakpoint_table.is_empty() || !gc_safepoint_table.is_empty() {
+                 let nop_units = nop_units.as_ref().unwrap();
+                 let fill_with_nops = |mut slice: &mut [u8]| {
+                     while !slice.is_empty() {
+@@ -1246,6 +1259,18 @@ impl wasmtime_environ::Compiler for Compiler {
+                     frame_tables.add_breakpoint_patch(*module, *wasm_pc, text_range.start, text);
+                     fill_with_nops(text);
+                 }
++
++                // greent patch: keep each site's linked call and its NOPs.
++                for text_range in &gc_safepoint_table {
++                    let start = usize::try_from(text_range.start).unwrap();
++                    let end = usize::try_from(text_range.end).unwrap();
++                    let text = &mut text[start..end];
++                    gc_safepoint_data.extend_from_slice(&text_range.start.to_le_bytes());
++                    gc_safepoint_data.push(u8::try_from(text.len()).unwrap());
++                    gc_safepoint_data.extend_from_slice(text);
++                    fill_with_nops(text);
++                    gc_safepoint_data.extend_from_slice(text);
++                }
+             }
+         });
+ 
+@@ -1264,6 +1289,15 @@ impl wasmtime_environ::Compiler for Compiler {
+             obj.append_section_data(exception_section, bytes, 1);
+         });
+ 
++        if !gc_safepoint_data.is_empty() {
++            let section = obj.add_section(
++                obj.segment_name(StandardSegment::Data).to_vec(),
++                ELF_WASMTIME_GC_SAFEPOINTS.as_bytes().to_vec(),
++                SectionKind::ReadOnlyData,
++            );
++            obj.append_section_data(section, &gc_safepoint_data, 1);
++        }
++
+         if self.tunables.debug_guest {
+             let frame_table_section = obj.add_section(
+                 obj.segment_name(StandardSegment::Data).to_vec(),
 diff --git a/crates/cranelift/src/compiler/component.rs b/crates/cranelift/src/compiler/component.rs
 index 51a84f5..65abda6 100644
 --- a/crates/cranelift/src/compiler/component.rs
@@ -82,10 +271,85 @@ index 51a84f5..65abda6 100644
              | Trampoline::ThreadSuspend { instance, .. }
              | Trampoline::ThreadYield { instance, .. }
 diff --git a/crates/cranelift/src/func_environ.rs b/crates/cranelift/src/func_environ.rs
-index 7c879a3..b1a3124 100644
+index 7c879a3..7d54224 100644
 --- a/crates/cranelift/src/func_environ.rs
 +++ b/crates/cranelift/src/func_environ.rs
-@@ -596,6 +596,24 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
+@@ -93,6 +93,8 @@ pub(crate) struct BuiltinFunctions {
+ 
+     builtins: [Option<ir::FuncRef>; BuiltinFunctionIndex::len() as usize],
+     breakpoint_trampoline: Option<ir::FuncRef>,
++    /// greent patch: the patchable call of a GC safepoint site.
++    gc_safepoint_trampoline: Option<ir::FuncRef>,
+ }
+ 
+ impl BuiltinFunctions {
+@@ -101,6 +103,7 @@ impl BuiltinFunctions {
+             types: BuiltinFunctionSignatures::new(compiler),
+             builtins: [None; BuiltinFunctionIndex::len() as usize],
+             breakpoint_trampoline: None,
++            gc_safepoint_trampoline: None,
+         }
+     }
+ 
+@@ -130,23 +133,40 @@ impl BuiltinFunctions {
+     }
+ 
+     pub(crate) fn patchable_breakpoint(&mut self, func: &mut Function) -> ir::FuncRef {
+-        *self.breakpoint_trampoline.get_or_insert_with(|| {
+-            let mut signature = ir::Signature::new(CallConv::PreserveAll);
+-            signature
+-                .params
+-                .push(ir::AbiParam::new(self.types.pointer_type));
+-            let signature = func.import_signature(signature);
+-            let key = FuncKey::PatchableToBuiltinTrampoline(BuiltinFunctionIndex::breakpoint());
+-            let (namespace, index) = key.into_raw_parts();
+-            let name = ir::ExternalName::User(
+-                func.declare_imported_user_function(ir::UserExternalName { namespace, index }),
+-            );
+-            func.import_function(ir::ExtFuncData {
+-                name,
+-                signature,
+-                colocated: true,
+-                patchable: true,
+-            })
++        let types = &self.types;
++        *self
++            .breakpoint_trampoline
++            .get_or_insert_with(|| Self::patchable(types, func, BuiltinFunctionIndex::breakpoint()))
++    }
++
++    /// greent patch: see `Tunables::gc_safepoint_sites`.
++    pub(crate) fn patchable_gc_safepoint(&mut self, func: &mut Function) -> ir::FuncRef {
++        let types = &self.types;
++        *self
++            .gc_safepoint_trampoline
++            .get_or_insert_with(|| Self::patchable(types, func, BuiltinFunctionIndex::gc_safepoint()))
++    }
++
++    fn patchable(
++        types: &BuiltinFunctionSignatures,
++        func: &mut Function,
++        builtin: BuiltinFunctionIndex,
++    ) -> ir::FuncRef {
++        let mut signature = ir::Signature::new(CallConv::PreserveAll);
++        signature
++            .params
++            .push(ir::AbiParam::new(types.pointer_type));
++        let signature = func.import_signature(signature);
++        let key = FuncKey::PatchableToBuiltinTrampoline(builtin);
++        let (namespace, index) = key.into_raw_parts();
++        let name = ir::ExternalName::User(
++            func.declare_imported_user_function(ir::UserExternalName { namespace, index }),
++        );
++        func.import_function(ir::ExtFuncData {
++            name,
++            signature,
++            colocated: true,
++            patchable: true,
+         })
+     }
+ }
+@@ -596,6 +616,24 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
          }
          let slot = self.module.thread_global_slot(index)?;
          let ctx = pos.ins().get_pinned_reg(self.pointer_type());
@@ -110,7 +374,7 @@ index 7c879a3..b1a3124 100644
          let inline = u32::try_from(wasmtime_environ::NUM_THREAD_GLOBALS).unwrap();
          if slot < inline {
              let offset = u32::from(wasmtime_environ::PtrSize::vm_store_context(&self.offsets.ptr).thread_globals())
-@@ -629,10 +647,12 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
+@@ -629,10 +667,12 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
      /// allocate from their own buffer.
      fn get_gc_heap_data_ptr(&mut self, builder: &mut FunctionBuilder) -> ir::Value {
          let ctx = self.get_vmstore_context_ptr(builder);
@@ -127,7 +391,43 @@ index 7c879a3..b1a3124 100644
      }
  
      fn fuel_function_entry(&mut self, builder: &mut FunctionBuilder<'_>) {
-@@ -1041,6 +1061,24 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
+@@ -872,6 +912,7 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
+     fn epoch_function_entry(&mut self, builder: &mut FunctionBuilder<'_>) {
+         // greent patch: a signal stops the wasm instead (`async_preemption`).
+         if self.tunables.async_preemption {
++            self.gc_safepoint_site(builder);
+             return;
+         }
+         debug_assert!(self.epoch_deadline_var.is_reserved_value());
+@@ -944,6 +985,19 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
+         self.call_builtin(builder, check_free, &[vmctx, ptr]);
+     }
+ 
++    /// greent patch: where an epoch check would be, a call that stays NOPs
++    /// until a collection of a shared GC heap patches it in
++    /// (`Tunables::gc_safepoint_sites`). Its return address has a stack map,
++    /// unlike the places a signal stops wasm.
++    fn gc_safepoint_site(&mut self, builder: &mut FunctionBuilder<'_>) {
++        if !self.tunables.gc_safepoint_sites {
++            return;
++        }
++        let builtin = self.builtin_functions.patchable_gc_safepoint(builder.func);
++        let vmctx = self.vmctx_val(&mut builder.cursor());
++        self.call_builtin(builder, builtin, &[vmctx]);
++    }
++
+     fn epoch_ptr(&mut self, builder: &mut FunctionBuilder<'_>) -> ir::Value {
+         let vmctx = self.vmctx_val(&mut builder.cursor());
+         self.alias_regions
+@@ -962,6 +1016,7 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
+ 
+     fn epoch_check(&mut self, builder: &mut FunctionBuilder<'_>) {
+         if self.tunables.async_preemption {
++            self.gc_safepoint_site(builder);
+             return;
+         }
+         let continuation_block = builder.create_block();
+@@ -1041,6 +1096,24 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
          self.module.tables[index]
      }
  
@@ -152,7 +452,7 @@ index 7c879a3..b1a3124 100644
      /// Cast the value to I64 and sign extend if necessary.
      ///
      /// Returns the value casted to I64.
-@@ -3213,12 +3251,31 @@ impl FuncEnvironment<'_> {
+@@ -3213,12 +3286,31 @@ impl FuncEnvironment<'_> {
          // entries. Given that this table isn't shared, however, this is fine
          // because no other wasm instructions (or embedder code) can execute in
          // this window.
@@ -190,7 +490,7 @@ index 7c879a3..b1a3124 100644
          let result = builder.func.dfg.first_result(call_inst);
          let result_idx =
              self.convert_pointer_to_index_type(builder.cursor(), result, index_type, false);
-@@ -3244,16 +3301,18 @@ impl FuncEnvironment<'_> {
+@@ -3244,16 +3336,18 @@ impl FuncEnvironment<'_> {
          builder.ins().brif(failed, done_block, &[], fill_block, &[]);
  
          builder.switch_to_block(fill_block);
@@ -219,7 +519,7 @@ index 7c879a3..b1a3124 100644
          self.post_translate_bulk_op(builder, fuel)?;
  
          builder.ins().jump(done_block, &[]);
-@@ -3277,7 +3336,10 @@ impl FuncEnvironment<'_> {
+@@ -3277,7 +3371,10 @@ impl FuncEnvironment<'_> {
          let heap_ty = table.ref_type.heap_type;
          match heap_ty.top() {
              // GC-managed types.
@@ -231,7 +531,7 @@ index 7c879a3..b1a3124 100644
                  let (src, flags) = table_data.prepare_table_addr(self, builder, index, table_index);
                  gc::gc_compiler(self)?.translate_read_gc_reference(
                      self,
-@@ -3291,12 +3353,6 @@ impl FuncEnvironment<'_> {
+@@ -3291,12 +3388,6 @@ impl FuncEnvironment<'_> {
              // Function types.
              WasmHeapTopType::Func => Ok(self.table_get_funcref(builder, table_index, index, false)),
  
@@ -244,7 +544,7 @@ index 7c879a3..b1a3124 100644
              // Continuation types.
              WasmHeapTopType::Cont => {
                  let (elem_addr, flags) =
-@@ -3339,7 +3395,10 @@ impl FuncEnvironment<'_> {
+@@ -3339,7 +3430,10 @@ impl FuncEnvironment<'_> {
          let table = self.module.tables[table_index];
          match table.ref_type.heap_type.top() {
              // GC-managed types.
@@ -256,7 +556,7 @@ index 7c879a3..b1a3124 100644
                  gc::gc_compiler(self)?.translate_write_gc_reference(
                      self,
                      builder,
-@@ -3357,8 +3416,8 @@ impl FuncEnvironment<'_> {
+@@ -3357,8 +3451,8 @@ impl FuncEnvironment<'_> {
                  Ok(())
              }
  
@@ -267,7 +567,7 @@ index 7c879a3..b1a3124 100644
                  builder.ins().store(flags, value, addr, 0);
                  Ok(())
              }
-@@ -5081,6 +5140,12 @@ impl FuncEnvironment<'_> {
+@@ -5081,6 +5175,12 @@ impl FuncEnvironment<'_> {
          // speculatively wrapped around past its overflow trap, in which case
          // `end64` may look in-bounds. That's detected by the wrapped sum being
          // less than one of its operands.
@@ -280,7 +580,7 @@ index 7c879a3..b1a3124 100644
          let spectre_oob = if entity.spectre_mitigations_enabled(self) {
              Some(match idx_type {
                  IndexType::I32 => oob,
-@@ -5397,12 +5462,10 @@ impl FuncEnvironment<'_> {
+@@ -5397,12 +5497,10 @@ impl FuncEnvironment<'_> {
                              WasmHeapTopType::Func => {
                                  builder.ins().load(this.pointer_type(), flags, src, 0)
                              }
@@ -295,7 +595,7 @@ index 7c879a3..b1a3124 100644
                                  .translate_read_gc_reference(this, builder, ty, src, flags)?,
                              WasmHeapTopType::Cont => {
                                  return Err(wasmtime_environ::WasmError::Unsupported(
-@@ -7022,7 +7085,10 @@ impl FuncEnvironment<'_> {
+@@ -7022,7 +7120,10 @@ impl FuncEnvironment<'_> {
                          .iadd_imm_s(base, i64::try_from(i.checked_mul(16).unwrap()).unwrap());
                      let flags = self.element_segment_memflags(builder.func);
                      match ty.heap_type.top() {
@@ -307,7 +607,7 @@ index 7c879a3..b1a3124 100644
                              gc::gc_compiler(self)?.translate_write_gc_reference(
                                  self,
                                  builder,
-@@ -7033,9 +7099,7 @@ impl FuncEnvironment<'_> {
+@@ -7033,9 +7134,7 @@ impl FuncEnvironment<'_> {
                                  Initialized::No,
                              )?;
                          }
@@ -426,7 +726,7 @@ index 9555709..2adbe31 100644
  
          // Convert `index` to `addr_ty`.
 diff --git a/crates/environ/src/builtin.rs b/crates/environ/src/builtin.rs
-index b1ee614..0a3ad50 100644
+index b1ee614..83a70c5 100644
 --- a/crates/environ/src/builtin.rs
 +++ b/crates/environ/src/builtin.rs
 @@ -20,6 +20,11 @@ macro_rules! foreach_builtin_function {
@@ -450,7 +750,18 @@ index b1ee614..0a3ad50 100644
              #[cfg(feature = "threads")]
              waitqueue_new(vmctx: vmctx) -> u64;
              #[cfg(feature = "threads")]
-@@ -431,6 +436,7 @@ impl BuiltinFunctionIndex {
+@@ -192,6 +197,10 @@ macro_rules! foreach_builtin_function {
+             // Process a debug breakpoint.
+             breakpoint(vmctx: vmctx) -> bool;
+ 
++            // greent patch: a patched GC safepoint site
++            // (`Tunables::gc_safepoint_sites`) runs the epoch callback.
++            gc_safepoint(vmctx: vmctx) -> bool;
++
+             // Intern a continuation reference into the GC heap's side table.
+             #[cfg(all(feature = "gc", feature = "stack-switching"))]
+             intern_contref_for_gc_heap(
+@@ -431,6 +440,7 @@ impl BuiltinFunctionIndex {
              // Growth-related functions return -2 as a sentinel.
              (@get memory_grow pointer) => (TrapSentinel::NegativeTwo);
              (@get table_grow pointer) => (TrapSentinel::NegativeTwo);
@@ -1086,6 +1397,48 @@ index 9553342..b8ef4b7 100644
          } = self;
  
          for t in types.values_mut() {
+diff --git a/crates/environ/src/obj.rs b/crates/environ/src/obj.rs
+index 6e8c646..d4bb4f6 100644
+--- a/crates/environ/src/obj.rs
++++ b/crates/environ/src/obj.rs
+@@ -75,6 +75,12 @@ pub const ELF_WASMTIME_TRAPS: &str = ".wasmtime.traps";
+ /// structure. Its code offsets are relative to the start of the text segment.
+ pub const ELF_WASMTIME_EXCEPTIONS: &str = ".wasmtime.exceptions";
+ 
++/// greent patch: the GC safepoint sites (`Tunables::gc_safepoint_sites`). For
++/// each: its offset from the start of the text segment (`u32`, little endian),
++/// the length of its call instruction (`u8`), the call's bytes, and as many
++/// bytes of NOPs, which the text has there.
++pub const ELF_WASMTIME_GC_SAFEPOINTS: &str = ".wasmtime.gcsafepoints";
++
+ /// A custom binary-encoded section of the wasmtime compilation
+ /// artifacts which encodes frame tables.
+ ///
+diff --git a/crates/environ/src/tunables.rs b/crates/environ/src/tunables.rs
+index 681d7d1..e5c0309 100644
+--- a/crates/environ/src/tunables.rs
++++ b/crates/environ/src/tunables.rs
+@@ -95,6 +95,12 @@ define_tunables! {
+         /// no epoch checks.
+         pub async_preemption: bool,
+ 
++        /// greent patch: with `async_preemption`, wasm functions have a
++        /// patchable call (NOPs until `Module::set_gc_safepoints`) where epoch
++        /// checks would be, so that a collection of a shared GC heap can stop
++        /// every thread where its frames have stack maps.
++        pub gc_safepoint_sites: bool,
++
+         /// greent patch: wasm functions use the platform's C calling
+         /// convention (System V / AAPCS) so that code from an
+         /// `ExternalFunctionCompiler` and Cranelift's can call each other.
+@@ -323,6 +329,7 @@ impl Tunables {
+             debug_symbols: true,
+             pinned_store_context: false,
+             async_preemption: false,
++            gc_safepoint_sites: false,
+             external_wasm_abi: false,
+         }
+     }
 diff --git a/crates/environ/src/types.rs b/crates/environ/src/types.rs
 index b61cf50..3057e9b 100644
 --- a/crates/environ/src/types.rs
@@ -1123,10 +1476,38 @@ index b61cf50..3057e9b 100644
  
      /// Is this heap type the top of its type hierarchy?
 diff --git a/crates/wasmtime/src/config.rs b/crates/wasmtime/src/config.rs
-index 09a36a5..fcccf21 100644
+index 09a36a5..7ee3bbc 100644
 --- a/crates/wasmtime/src/config.rs
 +++ b/crates/wasmtime/src/config.rs
-@@ -5583,6 +5583,25 @@ impl Engine {
+@@ -827,6 +827,17 @@ impl Config {
+         self
+     }
+ 
++    /// greent patch: with `async_preemption`, put a patchable call where each
++    /// epoch check would be (function entries and loop headers). They are NOPs
++    /// until [`Module::set_gc_safepoints`](crate::Module::set_gc_safepoints)
++    /// makes them call the epoch callback, which is where a collection of a
++    /// shared GC heap can stop a thread: a signal stops wasm where its frames
++    /// have no stack maps.
++    pub fn gc_safepoint_sites(&mut self, enable: bool) -> &mut Self {
++        self.tunables.gc_safepoint_sites = Some(enable);
++        self
++    }
++
+     /// greent patch: keep the `VMStoreContext` pointer in the pinned register
+     /// (x21 / r15) and the module's first mutable globals in the
+     /// `VMStoreContext`. Only one instance per store may use them.
+@@ -3024,6 +3035,9 @@ impl Config {
+             ensure!(tunables.epoch_interruption, "async_preemption needs epoch_interruption");
+             ensure!(!tunables.debug_guest, "async_preemption runs the engine's code, not copies");
+         }
++        if tunables.gc_safepoint_sites {
++            ensure!(tunables.async_preemption, "gc_safepoint_sites needs async_preemption");
++        }
+ 
+         // Debuggers set watchpoints through linear memories' shadows.
+         tunables.memory_watchpoints = tunables.debug_guest;
+@@ -5583,6 +5597,25 @@ impl Engine {
      }
  }
  
@@ -1152,6 +1533,224 @@ index 09a36a5..fcccf21 100644
  /// Waits and notifies on waiter queues (shared-everything-threads) on behalf
  /// of a store; see [`Store::set_waitqueue_parker`](crate::Store::set_waitqueue_parker).
  #[cfg(all(feature = "runtime", feature = "threads"))]
+diff --git a/crates/wasmtime/src/engine/serialization.rs b/crates/wasmtime/src/engine/serialization.rs
+index 61ee591..5ce82e2 100644
+--- a/crates/wasmtime/src/engine/serialization.rs
++++ b/crates/wasmtime/src/engine/serialization.rs
+@@ -353,6 +353,7 @@ impl Metadata<'_> {
+             branch_hinting: _,
+             pinned_store_context,
+             async_preemption,
++            gc_safepoint_sites,
+             external_wasm_abi,
+         } = self.tunables;
+ 
+@@ -394,6 +395,7 @@ impl Metadata<'_> {
+             "pinned store context",
+         )?;
+         Self::check_bool(async_preemption, other.async_preemption, "async preemption")?;
++        Self::check_bool(gc_safepoint_sites, other.gc_safepoint_sites, "GC safepoint sites")?;
+         Self::check_bool(external_wasm_abi, other.external_wasm_abi, "external wasm ABI")?;
+         Self::check_bool(memory_may_move, other.memory_may_move, "memory may move")?;
+         Self::check_bool(
+diff --git a/crates/wasmtime/src/runtime.rs b/crates/wasmtime/src/runtime.rs
+index ad1b010..7ed3799 100644
+--- a/crates/wasmtime/src/runtime.rs
++++ b/crates/wasmtime/src/runtime.rs
+@@ -114,7 +114,7 @@ pub use store::{
+     UpdateDeadline,
+ };
+ #[cfg(feature = "gc-copying")]
+-pub use store::SharedGcHeap;
++pub use store::{SharedGcHeap, StopTheWorld};
+ pub use vm::{PreemptTrap, ThreadTemplate, preempt_running_wasm};
+ pub use trap::*;
+ pub use types::*;
+diff --git a/crates/wasmtime/src/runtime/code.rs b/crates/wasmtime/src/runtime/code.rs
+index da18cc4..14e3ba7 100644
+--- a/crates/wasmtime/src/runtime/code.rs
++++ b/crates/wasmtime/src/runtime/code.rs
+@@ -249,6 +249,11 @@ impl EngineCode {
+         &self.original_code.text()
+     }
+ 
++    /// greent patch: the code that every store runs (`Module::set_gc_safepoints`).
++    pub fn original_code_memory(&self) -> &CodeMemory {
++        &self.original_code
++    }
++
+     /// Returns the concatenated list of all data associated with this wasm
+     /// module.
+     ///
+diff --git a/crates/wasmtime/src/runtime/code_memory.rs b/crates/wasmtime/src/runtime/code_memory.rs
+index 85ebf5e..228cd8e 100644
+--- a/crates/wasmtime/src/runtime/code_memory.rs
++++ b/crates/wasmtime/src/runtime/code_memory.rs
+@@ -5,6 +5,7 @@ use crate::prelude::*;
+ use crate::runtime::vm::MmapVec;
+ use alloc::sync::Arc;
+ use core::ops::Range;
++use core::sync::atomic::{AtomicUsize, Ordering};
+ use object::read::elf::SectionTable;
+ use object::{LittleEndian, SectionIndex, U32};
+ use object::{
+@@ -48,6 +49,41 @@ pub struct CodeMemory {
+     wasm_dwarf: Range<usize>,
+     wasm_bytecode: Range<usize>,
+     wasm_bytecode_ends: Range<usize>,
++    /// greent patch: the `ELF_WASMTIME_GC_SAFEPOINTS` section.
++    gc_safepoints: Range<usize>,
++    /// greent patch: the text is in `PATCHED_TEXTS`.
++    gc_patch_registered: core::sync::atomic::AtomicBool,
++}
++
++/// greent patch: serializes `CodeMemory::set_gc_safepoints`.
++#[cfg(all(feature = "std", has_virtual_memory))]
++static CODE_PATCH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
++/// greent patch: how many `set_gc_safepoints` calls are patching.
++static CODE_PATCHES: AtomicUsize = AtomicUsize::new(0);
++/// greent patch: the text of each live `CodeMemory` that `set_gc_safepoints`
++/// has patched (start and end; start 0: a free slot), for the trap handlers.
++static PATCHED_TEXTS: [(AtomicUsize, AtomicUsize); MAX_PATCHED_TEXTS] =
++    [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; MAX_PATCHED_TEXTS];
++const MAX_PATCHED_TEXTS: usize = 64;
++
++/// greent patch: from a trap handler, for a fault at `addr`: if that is in the
++/// text of code `set_gc_safepoints` has patched, it was an instruction fetch
++/// while that text was writable. Waits until no text is being patched and
++/// returns true: the handler returns, and the thread retries the instruction.
++/// The handler may run after the patch has ended, so this does not ask
++/// whether one is in progress.
++pub(crate) fn wait_for_code_patch(addr: usize) -> bool {
++    let patched = PATCHED_TEXTS.iter().any(|(start, end)| {
++        let start = start.load(Ordering::SeqCst);
++        start != 0 && start <= addr && addr < end.load(Ordering::SeqCst)
++    });
++    if !patched {
++        return false;
++    }
++    while CODE_PATCHES.load(Ordering::SeqCst) != 0 {
++        core::hint::spin_loop();
++    }
++    true
+ }
+ 
+ impl Drop for CodeMemory {
+@@ -66,6 +102,14 @@ impl Drop for CodeMemory {
+             }
+         }
+ 
++        // greent patch: the text is about to be unmapped.
++        if *self.gc_patch_registered.get_mut() {
++            let start = self.text().as_ptr().addr();
++            for (slot, _) in &PATCHED_TEXTS {
++                let _ = slot.compare_exchange(start, 0, Ordering::SeqCst, Ordering::SeqCst);
++            }
++        }
++
+         // Drop the registrations before `self.mmap` since they (implicitly) refer to it.
+         #[cfg(has_host_compiler_backend)]
+         let _ = self.unwind_registration.take();
+@@ -159,6 +203,7 @@ impl CodeMemory {
+         let mut constants = 0..0;
+         let mut wasm_bytecode = 0..0;
+         let mut wasm_bytecode_ends = 0..0;
++        let mut gc_safepoints = 0..0;
+         for section_header in sections.iter() {
+             let data = section_header
+                 .data(endian, mmap_data)
+@@ -224,6 +269,7 @@ impl CodeMemory {
+                 obj::ELF_WASMTIME_CONSTANTS => constants = range,
+                 obj::ELF_WASMTIME_WASM_BYTECODE => wasm_bytecode = range,
+                 obj::ELF_WASMTIME_WASM_BYTECODE_ENDS => wasm_bytecode_ends = range,
++                obj::ELF_WASMTIME_GC_SAFEPOINTS => gc_safepoints = range,
+ 
+                 #[cfg(feature = "debug-builtins")]
+                 ".debug_info" => has_native_debug_info = true,
+@@ -290,6 +336,8 @@ impl CodeMemory {
+             wasm_data,
+             wasm_bytecode,
+             wasm_bytecode_ends,
++            gc_safepoints,
++            gc_patch_registered: Default::default(),
+         })
+     }
+ 
+@@ -576,6 +624,74 @@ impl CodeMemory {
+         }
+     }
+ 
++    /// greent patch: whether the code has GC safepoint sites
++    /// (`Config::gc_safepoint_sites`).
++    pub fn has_gc_safepoints(&self) -> bool {
++        !self.gc_safepoints.is_empty()
++    }
++
++    /// greent patch: make every GC safepoint site call its builtin (`enable`)
++    /// or be NOPs again, while other threads may be running this code.
++    ///
++    /// The text is made writable meanwhile. A thread that fetches an
++    /// instruction from it then faults, and the trap handlers make it wait
++    /// until the text is executable again and retry (`wait_for_code_patch`).
++    /// So a thread never runs a half-written instruction, and the fault and
++    /// the return from it order its instruction fetches after the patch.
++    ///
++    /// # Safety
++    ///
++    /// The code must be published and stay alive during the call.
++    #[cfg(all(feature = "std", has_virtual_memory))]
++    pub unsafe fn set_gc_safepoints(&self, enable: bool) -> Result<()> {
++        if self.gc_safepoints.is_empty() {
++            return Ok(());
++        }
++        ensure!(self.published, "code is not published");
++        let base = match self.mmap.mapped_ptr() {
++            Some(base) if self.custom_code_memory.is_none() => base,
++            _ => bail!("GC safepoint sites need code memory that Wasmtime maps itself"),
++        };
++        let _one_at_a_time = CODE_PATCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
++        if !self.gc_patch_registered.load(Ordering::SeqCst) {
++            let text = self.text();
++            let start = text.as_ptr().addr();
++            let slot = PATCHED_TEXTS
++                .iter()
++                .find(|(start, _)| start.load(Ordering::SeqCst) == 0)
++                .ok_or_else(|| format_err!("too many modules with patched GC safepoint sites"))?;
++            slot.1.store(start + text.len(), Ordering::SeqCst);
++            slot.0.store(start, Ordering::SeqCst);
++            self.gc_patch_registered.store(true, Ordering::SeqCst);
++        }
++        CODE_PATCHES.fetch_add(1, Ordering::SeqCst);
++        let result = (|| {
++            // SAFETY: the text is this code's, and stays mapped; threads that
++            // run it meanwhile wait in the trap handlers.
++            unsafe {
++                self.mmap.make_readwrite(self.text.clone())?;
++                let mut data = &self.mmap[self.gc_safepoints.clone()];
++                while let [a, b, c, d, len, rest @ ..] = data {
++                    let offset = u32::from_le_bytes([*a, *b, *c, *d]) as usize;
++                    let len = usize::from(*len);
++                    let (call, rest) = rest.split_at(len);
++                    let (nops, rest) = rest.split_at(len);
++                    let bytes = if enable { call } else { nops };
++                    core::ptr::copy_nonoverlapping(
++                        bytes.as_ptr(),
++                        base.add(self.text.start + offset),
++                        len,
++                    );
++                    data = rest;
++                }
++                self.mmap
++                    .make_executable(self.text.clone(), self.enable_branch_protection)
++            }
++        })();
++        CODE_PATCHES.fetch_sub(1, Ordering::SeqCst);
++        result
++    }
++
+     /// Return a mutable borrow to the code, suitable for editing.
+     ///
+     /// Must not be published.
 diff --git a/crates/wasmtime/src/runtime/component/concurrent.rs b/crates/wasmtime/src/runtime/component/concurrent.rs
 index d033f0b..17064b1 100644
 --- a/crates/wasmtime/src/runtime/component/concurrent.rs
@@ -1493,10 +2092,38 @@ index e04a783..38dc01a 100644
          template.modules = store.shareable_modules();
          Ok(template)
 diff --git a/crates/wasmtime/src/runtime/module.rs b/crates/wasmtime/src/runtime/module.rs
-index 0c0023c..5d24640 100644
+index 0c0023c..72f88a1 100644
 --- a/crates/wasmtime/src/runtime/module.rs
 +++ b/crates/wasmtime/src/runtime/module.rs
-@@ -688,7 +688,7 @@ impl Module {
+@@ -675,6 +675,27 @@ impl Module {
+         ranges
+     }
+ 
++    /// greent patch: whether this module's code has GC safepoint sites
++    /// (`Config::gc_safepoint_sites`).
++    pub fn has_gc_safepoints(&self) -> bool {
++        self.engine_code().original_code_memory().has_gc_safepoints()
++    }
++
++    /// greent patch: make this module's GC safepoint sites call the epoch
++    /// callback (`enable`), or be NOPs again (`Config::gc_safepoint_sites`).
++    /// Other threads may be running the code meanwhile; one that runs it while
++    /// it is being patched waits in Wasmtime's trap handler, so the embedder
++    /// must not handle `SIGSEGV`/`SIGBUS` for it first.
++    #[cfg(all(feature = "std", has_virtual_memory))]
++    pub fn set_gc_safepoints(&self, enable: bool) -> Result<()> {
++        // SAFETY: the module keeps its published code alive.
++        unsafe {
++            self.engine_code()
++                .original_code_memory()
++                .set_gc_safepoints(enable)
++        }
++    }
++
+     /// greent patch: whether an instance of this module can be shared by
+     /// several stores (`Store::adopt_shared_module`) without changing what
+     /// any thread observes. It needs a memory and every memory shared, which
+@@ -688,7 +709,7 @@ impl Module {
          );
          let env = self.env_module();
          ensure!(
@@ -1506,9 +2133,18 @@ index 0c0023c..5d24640 100644
          );
          // A spawned thread's store starts its per-thread globals from these
 diff --git a/crates/wasmtime/src/runtime/store.rs b/crates/wasmtime/src/runtime/store.rs
-index 0c95ac4..ccfa8f8 100644
+index 0c95ac4..5b89f25 100644
 --- a/crates/wasmtime/src/runtime/store.rs
 +++ b/crates/wasmtime/src/runtime/store.rs
+@@ -133,7 +133,7 @@ pub use self::async_::CallHookHandler;
+ #[cfg(feature = "gc")]
+ mod gc;
+ #[cfg(feature = "gc-copying")]
+-pub use gc::SharedGcHeap;
++pub use gc::{SharedGcHeap, StopTheWorld};
+ #[cfg(not(feature = "gc"))]
+ mod gc_disabled;
+ 
 @@ -492,6 +492,9 @@ pub struct StoreOpaque {
      /// greent patch: an instance keeps its mutable globals in
      /// `vm_store_context.thread_globals`.
@@ -1698,10 +2334,60 @@ index 0c95ac4..ccfa8f8 100644
  }
  
 diff --git a/crates/wasmtime/src/runtime/store/gc.rs b/crates/wasmtime/src/runtime/store/gc.rs
-index 1343271..8fe8a6c 100644
+index 1343271..7758bb3 100644
 --- a/crates/wasmtime/src/runtime/store/gc.rs
 +++ b/crates/wasmtime/src/runtime/store/gc.rs
-@@ -754,6 +754,13 @@ impl StoreOpaque {
+@@ -45,6 +45,30 @@ pub(crate) struct StoreGcData {
+     pending_exception: Option<VMGcRef>,
+ }
+ 
++/// greent patch: the embedder's stop-the-world for a [`SharedGcHeap`]. A store
++/// whose allocation finds the heap full awaits [`stop`](Self::stop); if it is
++/// to collect, it does, then awaits [`resume`](Self::resume).
++///
++/// Every store the collection stops must be at a safepoint: outside wasm, or
++/// in a call out of wasm (a host function or libcall, including an epoch
++/// callback), never stopped by a signal in a wasm function body, which has no
++/// stack map. The awaiting store is at one too: a store whose fiber suspends
++/// in these futures may count as stopped.
++///
++/// `blocking`: the store cannot suspend (it is not running on a fiber), so the
++/// future must be ready when first polled, blocking the thread as needed.
++#[cfg(feature = "gc-copying")]
++pub trait StopTheWorld: Send + Sync {
++    /// Resolves to true once no other store attached to the heap runs wasm
++    /// and this one is to collect, or to false once another store's
++    /// collection has ended (the allocation is then tried again).
++    fn stop(&self, blocking: bool) -> core::pin::Pin<alloc::boxed::Box<dyn Future<Output = bool> + Send + '_>>;
++
++    /// After this store's collection: lets the other stores run again, and
++    /// resolves once this one may run wasm again.
++    fn resume(&self, blocking: bool) -> core::pin::Pin<alloc::boxed::Box<dyn Future<Output = ()> + Send + '_>>;
++}
++
+ /// greent patch: a GC heap that several stores of one engine share, so that GC
+ /// objects (shared structs and arrays) can pass between the threads running
+ /// them. It needs the copying collector, never moves or grows, and is not
+@@ -76,13 +100,11 @@ impl SharedGcHeap {
+         self.inner.len()
+     }
+ 
+-    /// Collect the heap, when an allocation finds its active half full, by
+-    /// calling `f` with the collection: `f` must run it while no other store
+-    /// attached to the heap runs wasm, each stopped at a safepoint (outside
+-    /// wasm, or in a host call or libcall such as an epoch callback; never
+-    /// stopped by a signal inside a wasm function). Without it, allocation
+-    /// fails once half the heap is used.
+-    pub fn set_stop_the_world(&self, f: alloc::sync::Arc<vm::StopTheWorld>) {
++    /// Collect the heap, when an allocation finds its active half full, once
++    /// `f` has stopped every other store attached to it (see
++    /// [`StopTheWorld`]). Without it, allocation fails once half the heap is
++    /// used.
++    pub fn set_stop_the_world(&self, f: alloc::sync::Arc<dyn StopTheWorld>) {
+         self.inner.set_stop_the_world(f);
+     }
+ 
+@@ -754,6 +776,13 @@ impl StoreOpaque {
          Ok(())
      }
  
@@ -1715,6 +2401,46 @@ index 1343271..8fe8a6c 100644
      /// greent patch: stop being a store whose roots a collection of the shared
      /// GC heap traces, before the store is torn down.
      #[cfg(feature = "gc-copying")]
+@@ -770,7 +799,7 @@ impl StoreOpaque {
+     /// greent patch: collect the shared GC heap through the embedder's
+     /// stop-the-world, if it set one; else leave it to fill up.
+     #[cfg(feature = "gc-copying")]
+-    fn collect_shared_gc_heap(&mut self) -> Result<()> {
++    async fn collect_shared_gc_heap(&mut self, asyncness: Asyncness) -> Result<()> {
+         let Some(shared) = self
+             .gc_store
+             .as_deref()
+@@ -782,13 +811,15 @@ impl StoreOpaque {
+             log::trace!("not collecting a shared GC heap without a stop-the-world");
+             return Ok(());
+         };
++        let blocking = asyncness == Asyncness::No;
++        if !stop_the_world.stop(blocking).await {
++            return Ok(());
++        }
+         let requester = SendSyncPtr::new(NonNull::from(&mut *self));
+-        let mut result = Ok(());
+-        stop_the_world(&mut || {
+-            // SAFETY: the stop-the-world keeps every other store of the heap
+-            // at a safepoint, and this one is in this call.
+-            result = unsafe { Self::collect_shared(&shared, requester) };
+-        });
++        // SAFETY: the stop-the-world keeps every other store of the heap at a
++        // safepoint, and this one is in this call.
++        let result = unsafe { Self::collect_shared(&shared, requester) };
++        stop_the_world.resume(blocking).await;
+         result
+     }
+ 
+@@ -866,7 +897,7 @@ impl StoreOpaque {
+         // greent patch: other stores' roots point into a shared heap too.
+         if self.gc_store.as_deref().unwrap().gc_heap.get().is_shared() {
+             #[cfg(feature = "gc-copying")]
+-            return self.collect_shared_gc_heap();
++            return self.collect_shared_gc_heap(asyncness).await;
+             #[cfg(not(feature = "gc-copying"))]
+             return Ok(());
+         }
 diff --git a/crates/wasmtime/src/runtime/types.rs b/crates/wasmtime/src/runtime/types.rs
 index c987b53..5deed8a 100644
 --- a/crates/wasmtime/src/runtime/types.rs
@@ -2433,10 +3159,17 @@ index 25516f1..d850dbc 100644
          let size = self.header(gc_ref)?.reserved_u26();
          Ok(usize::try_from(size)?)
 diff --git a/crates/wasmtime/src/runtime/vm/gc/enabled/shared_heap.rs b/crates/wasmtime/src/runtime/vm/gc/enabled/shared_heap.rs
-index 8207f09..891de43 100644
+index 8207f09..f465d2c 100644
 --- a/crates/wasmtime/src/runtime/vm/gc/enabled/shared_heap.rs
 +++ b/crates/wasmtime/src/runtime/vm/gc/enabled/shared_heap.rs
-@@ -42,6 +42,8 @@ pub struct SharedGcHeapInner {
+@@ -36,12 +36,14 @@ pub struct SharedGcHeapInner {
+     /// The stores allocating in this heap, whose roots a collection traces.
+     pub(crate) stores: Mutex<Vec<crate::vm::SendSyncPtr<crate::store::StoreOpaque>>>,
+     /// Runs a collection with every other store's wasm stopped.
+-    stop_the_world: Mutex<Option<Arc<StopTheWorld>>>,
++    stop_the_world: Mutex<Option<Arc<dyn crate::StopTheWorld>>>,
+     /// Completed collections.
+     collections: AtomicU64,
      /// GC objects hold function references as ids in this table, which every
      /// store must resolve the same way.
      pub(crate) func_refs: Arc<Mutex<FuncRefTable>>,
@@ -2452,6 +3185,37 @@ index 8207f09..891de43 100644
 +            waitqueues: Default::default(),
          }))
      }
+ 
+@@ -119,13 +122,13 @@ impl SharedGcHeapInner {
+         self.collections.load(Ordering::Relaxed)
+     }
+ 
+-    /// Set what runs a collection: it must stop every other store's wasm at a
+-    /// safepoint, call its argument, and let them go on.
+-    pub fn set_stop_the_world(&self, f: Arc<StopTheWorld>) {
++    /// Set what stops every other store's wasm at a safepoint for a
++    /// collection, and lets them go on after it.
++    pub fn set_stop_the_world(&self, f: Arc<dyn crate::StopTheWorld>) {
+         *self.stop_the_world.lock() = Some(f);
+     }
+ 
+-    pub(crate) fn stop_the_world(&self) -> Option<Arc<StopTheWorld>> {
++    pub(crate) fn stop_the_world(&self) -> Option<Arc<dyn crate::StopTheWorld>> {
+         self.stop_the_world.lock().clone()
+     }
+ 
+@@ -147,12 +150,6 @@ impl SharedGcHeapInner {
+     }
+ }
+ 
+-/// The embedder's stop-the-world for a shared heap: given a collection, runs it
+-/// while no other store attached to the heap runs wasm, then returns. Every
+-/// stopped store must be at a safepoint: outside wasm, or in a call out of wasm
+-/// (a host function or libcall, including an epoch callback), never stopped by
+-/// a signal in a wasm function body, which has no stack map.
+-pub type StopTheWorld = dyn Fn(&mut dyn FnMut()) + Send + Sync;
+ 
+ struct SharedGcHeapView(Arc<SharedGcHeapInner>);
  
 diff --git a/crates/wasmtime/src/runtime/vm/gc/enabled/waitqueue_keys.rs b/crates/wasmtime/src/runtime/vm/gc/enabled/waitqueue_keys.rs
 new file mode 100644
@@ -2687,7 +3451,7 @@ index fef6591..8078b05 100644
                  let index = DefinedGlobalIndex::new(i);
                  instance.global_ptr(index).write(VMGlobalDefinition::new());
 diff --git a/crates/wasmtime/src/runtime/vm/libcalls.rs b/crates/wasmtime/src/runtime/vm/libcalls.rs
-index 6e95b15..a0a8f3f 100644
+index 6e95b15..f55433f 100644
 --- a/crates/wasmtime/src/runtime/vm/libcalls.rs
 +++ b/crates/wasmtime/src/runtime/vm/libcalls.rs
 @@ -58,7 +58,6 @@ use crate::bail_bug;
@@ -3024,6 +3788,26 @@ index 6e95b15..a0a8f3f 100644
          return Ok(waitqueue::wait_blocking(key, still_expected, timeout));
      };
      block_on!(store, async move |_store, _asyncness| {
+@@ -1651,6 +1892,19 @@ fn rr_leave(
+     unsafe { store.rr_leave(call, values.cast(), kind, succeeded != 0) }
+ }
+ 
++/// greent patch: a GC safepoint site that `Module::set_gc_safepoints` made a
++/// call: the epoch callback runs as at an epoch check, but here the wasm
++/// frames have stack maps, so the callback may stop for a collection.
++fn gc_safepoint(store: &mut dyn VMStore, instance: InstanceId) -> Result<()> {
++    #[cfg(target_has_atomic = "64")]
++    return new_epoch(store, instance).map(drop);
++    #[cfg(not(target_has_atomic = "64"))]
++    {
++        let _ = (store, instance);
++        Ok(())
++    }
++}
++
+ fn breakpoint(store: &mut dyn VMStore, _instance: InstanceId) -> Result<()> {
+     #[cfg(feature = "debug")]
+     {
 diff --git a/crates/wasmtime/src/runtime/vm/memory/shared_memory.rs b/crates/wasmtime/src/runtime/vm/memory/shared_memory.rs
 index c732529..8cebeb4 100644
 --- a/crates/wasmtime/src/runtime/vm/memory/shared_memory.rs
@@ -3041,6 +3825,66 @@ index c732529..8cebeb4 100644
      /// Implementation of `memory.atomic.notify` for this shared memory.
      pub fn atomic_notify(&self, addr_index: u64, count: u32) -> Result<u32, Trap> {
          let ptr = validate_atomic_addr(&self.0.def.0, addr_index, 4, 4)?;
+diff --git a/crates/wasmtime/src/runtime/vm/mmap_vec.rs b/crates/wasmtime/src/runtime/vm/mmap_vec.rs
+index 361f9c9..fd8754f 100644
+--- a/crates/wasmtime/src/runtime/vm/mmap_vec.rs
++++ b/crates/wasmtime/src/runtime/vm/mmap_vec.rs
+@@ -245,6 +245,16 @@ impl MmapVec {
+         unsafe { mmap.make_readwrite(range.start..range.end) }
+     }
+ 
++    /// greent patch: the start of this memory, for writes once `range` was
++    /// made read-write with `make_readwrite`, if Wasmtime maps it itself.
++    #[cfg(has_virtual_memory)]
++    pub fn mapped_ptr(&self) -> Option<*mut u8> {
++        match self {
++            MmapVec::Mmap { mmap, .. } => Some(mmap.as_mut_ptr()),
++            MmapVec::ExternallyOwned { .. } => None,
++        }
++    }
++
+     /// Returns the underlying file that this mmap is mapping, if present.
+     #[cfg(feature = "std")]
+     pub fn original_file(&self) -> Option<&Arc<File>> {
+diff --git a/crates/wasmtime/src/runtime/vm/sys/unix/machports.rs b/crates/wasmtime/src/runtime/vm/sys/unix/machports.rs
+index ccb2a08..9e769af 100644
+--- a/crates/wasmtime/src/runtime/vm/sys/unix/machports.rs
++++ b/crates/wasmtime/src/runtime/vm/sys/unix/machports.rs
+@@ -294,6 +294,14 @@ unsafe fn handle_exception(request: &mut ExceptionRequest) -> bool {
+         None
+     };
+ 
++    // greent patch: an instruction fetch from code whose GC safepoint sites
++    // are being patched; the thread retries it once the code is executable.
++    if let Some(addr) = faulting_addr
++        && crate::runtime::code_memory::wait_for_code_patch(addr)
++    {
++        return true;
++    }
++
+     // Depending on the current architecture various bits and pieces of this
+     // will change. This is expected to get filled out for other macos
+     // platforms as necessary.
+diff --git a/crates/wasmtime/src/runtime/vm/sys/unix/signals.rs b/crates/wasmtime/src/runtime/vm/sys/unix/signals.rs
+index 1631c6e..0bf19bf 100644
+--- a/crates/wasmtime/src/runtime/vm/sys/unix/signals.rs
++++ b/crates/wasmtime/src/runtime/vm/sys/unix/signals.rs
+@@ -140,6 +140,15 @@ unsafe extern "C" fn trap_handler(
+         libc::SIGILL => &raw const PREV_SIGILL,
+         _ => panic!("unknown signal: {signum}"),
+     };
++    // greent patch: an instruction fetch from code whose GC safepoint sites
++    // are being patched; returning retries it once the code is executable.
++    if matches!(signum, libc::SIGSEGV | libc::SIGBUS)
++        && crate::runtime::code_memory::wait_for_code_patch(unsafe {
++            (*siginfo).si_addr() as usize
++        })
++    {
++        return;
++    }
+     let handled = tls::with(|info| {
+         // If no wasm code is executing, we don't handle this as a wasm
+         // trap.
 diff --git a/crates/wasmtime/src/runtime/vm/table.rs b/crates/wasmtime/src/runtime/vm/table.rs
 index 40fddce..5a8063a 100644
 --- a/crates/wasmtime/src/runtime/vm/table.rs
@@ -3341,15 +4185,133 @@ index 71ee534..ed9d728 100644
      #[inline]
      pub fn get_or_try_init<E>(&self, f: impl FnOnce() -> Result<T, E>) -> Result<&T, E> {
          self.0.get_or_try_init(f)
+diff --git a/tests/all/gc_safepoints.rs b/tests/all/gc_safepoints.rs
+new file mode 100644
+index 0000000..7fbc551
+--- /dev/null
++++ b/tests/all/gc_safepoints.rs
+@@ -0,0 +1,111 @@
++//! greent patch: GC safepoint sites (`Config::gc_safepoint_sites`) are NOPs
++//! until `Module::set_gc_safepoints` patches them in, which it may do while
++//! other threads run the code.
++
++use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use wasmtime::*;
++
++const WAT: &str = r#"
++(module
++  (type $box (struct (field i64)))
++  (func $add (param $s (ref $box)) (param $i i64) (result i64)
++    (i64.add (struct.get $box 0 (local.get $s)) (local.get $i)))
++  (func (export "sum") (param $n i64) (result i64)
++    (local $s (ref $box)) (local $i i64) (local $acc i64)
++    (local.set $s (struct.new $box (i64.const 3)))
++    (loop $l
++      ;; The struct stays live across the loop header's safepoint site.
++      (local.set $acc (i64.add (local.get $acc) (call $add (local.get $s) (local.get $i))))
++      (local.set $i (i64.add (local.get $i) (i64.const 1)))
++      (br_if $l (i64.lt_u (local.get $i) (local.get $n))))
++    (local.get $acc)))
++"#;
++
++fn new_engine(sites: bool) -> Result<Engine> {
++    let mut config = Config::new();
++    config
++        .wasm_gc(true)
++        .collector(Collector::Copying)
++        .epoch_interruption(true)
++        .async_preemption(true)
++        .gc_safepoint_sites(sites);
++    Engine::new(&config)
++}
++
++fn run(engine: &Engine, module: &Module, n: u64, calls: Arc<AtomicU64>) -> Result<u64> {
++    let mut store = Store::new(engine, ());
++    store.set_epoch_deadline(1);
++    store.epoch_deadline_callback(move |_| {
++        calls.fetch_add(1, Ordering::Relaxed);
++        Ok(UpdateDeadline::Continue(1))
++    });
++    let instance = Instance::new(&mut store, module, &[])?;
++    let sum = instance.get_typed_func::<u64, u64>(&mut store, "sum")?;
++    sum.call(&mut store, n)
++}
++
++fn expected(n: u64) -> u64 {
++    (0..n).map(|i| i + 3).sum()
++}
++
++#[test]
++fn sites_are_nops_until_patched() -> Result<()> {
++    let engine = new_engine(true)?;
++    let module = Module::new(&engine, WAT)?;
++    assert!(module.has_gc_safepoints());
++    let calls = Arc::new(AtomicU64::new(0));
++    assert_eq!(run(&engine, &module, 1000, calls.clone())?, expected(1000));
++    assert_eq!(calls.load(Ordering::Relaxed), 0);
++
++    module.set_gc_safepoints(true)?;
++    assert_eq!(run(&engine, &module, 1000, calls.clone())?, expected(1000));
++    // Each call's entry and each loop iteration.
++    assert!(calls.load(Ordering::Relaxed) >= 1000);
++
++    module.set_gc_safepoints(false)?;
++    let before = calls.load(Ordering::Relaxed);
++    assert_eq!(run(&engine, &module, 1000, calls.clone())?, expected(1000));
++    assert_eq!(calls.load(Ordering::Relaxed), before);
++
++    assert!(!Module::new(&new_engine(false)?, WAT)?.has_gc_safepoints());
++    Ok(())
++}
++
++// A thread that runs the code while it is writable faults, and the trap handler
++// makes it retry.
++#[test]
++fn patching_while_other_threads_run_the_code() -> Result<()> {
++    let engine = new_engine(true)?;
++    let module = Module::new(&engine, WAT)?;
++    let calls = Arc::new(AtomicU64::new(0));
++    let done = Arc::new(AtomicBool::new(false));
++    let n = 20_000_000;
++    let threads: Vec<_> = (0..3)
++        .map(|_| {
++            let (engine, module, calls, done) =
++                (engine.clone(), module.clone(), calls.clone(), done.clone());
++            std::thread::spawn(move || {
++                let mut sums = 0;
++                while !done.load(Ordering::Relaxed) {
++                    assert_eq!(run(&engine, &module, n, calls.clone()).unwrap(), expected(n));
++                    sums += 1;
++                }
++                sums
++            })
++        })
++        .collect();
++    let mut patches = 0;
++    while calls.load(Ordering::Relaxed) == 0 || patches < 400 {
++        module.set_gc_safepoints(patches % 2 == 0)?;
++        patches += 1;
++        std::thread::sleep(std::time::Duration::from_micros(500));
++    }
++    module.set_gc_safepoints(false)?;
++    done.store(true, Ordering::Relaxed);
++    for thread in threads {
++        assert!(thread.join().unwrap() > 0);
++    }
++    assert!(calls.load(Ordering::Relaxed) > 0);
++    Ok(())
++}
 diff --git a/tests/all/main.rs b/tests/all/main.rs
-index 92d326e..50f2ea1 100644
+index 92d326e..1acc1dd 100644
 --- a/tests/all/main.rs
 +++ b/tests/all/main.rs
-@@ -84,6 +84,7 @@ mod traps;
+@@ -84,6 +84,8 @@ mod traps;
  mod types;
  mod unrooted;
  mod wait_notify;
 +mod waitqueue;
++mod gc_safepoints;
  mod winch_engine_features;
  mod winch_tail_calls;
  

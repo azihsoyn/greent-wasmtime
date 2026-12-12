@@ -98,6 +98,7 @@ impl Default for Tuning {
             // million threads before they run are fine, and those cost little.
             max_threads: 0,
             collect_shared_gc_heap: false,
+            gc_safepoint_sites: false,
         }
     }
 }
@@ -168,6 +169,7 @@ impl Options {
             fixed_memory_base: 0,
             max_threads: env_flag("GREENT_MAX_THREADS", d.tuning.max_threads)?,
             collect_shared_gc_heap: false,
+            gc_safepoint_sites: false,
         };
         let executor = match std::env::var("GREENT_EXECUTOR").as_deref() {
             Err(_) | Ok("mn") => ExecutorKind::Mn,
@@ -226,11 +228,13 @@ impl Analysis {
     }
 
     /// `options` for compiling this module: collecting a shared GC heap stops
-    /// threads at epoch checks, so its code keeps them (no async preemption).
+    /// threads where frames have stack maps, which a signal does not. With
+    /// async preemption the code gets GC safepoint sites that a collection
+    /// patches in; else it keeps its epoch checks.
     fn options(&self, options: &Options) -> Options {
         let mut options = options.clone();
-        if self.shares_gc_heap(&options.tuning) && options.epoch && !options.llvm {
-            options.async_preemption = false;
+        if self.shares_gc_heap(&options.tuning) && options.epoch && !options.llvm && options.async_preemption {
+            options.tuning.gc_safepoint_sites = true;
         }
         options
     }
@@ -339,6 +343,7 @@ fn engine(options: &Options, tuning: &mut Tuning, target: Option<&str>) -> wasmt
             );
         }
         config.async_preemption(true);
+        config.gc_safepoint_sites(tuning.gc_safepoint_sites);
     }
     // Wasmtime's version does not change with greent's patches, which can
     // change how a module is serialized; code compiled by another greent is
@@ -529,11 +534,12 @@ impl Program {
             );
         }
         // docs/17, stage 2b: collected by stopping every thread at an epoch
-        // check (or a call out of wasm), where frames have stack maps.
+        // check or a GC safepoint site (or a call out of wasm), where frames
+        // have stack maps.
         tuning.collect_shared_gc_heap = tuning.shared_instance
             && module.needs_gc_heap()
             && options.epoch
-            && !options.async_preemption
+            && (!options.async_preemption || module.has_gc_safepoints())
             && !options.llvm;
         // A handoff resumes other stores' fibers inside one poll, where the
         // collection's gate counts a thread's task (runtime.rs, `GcGate`).
