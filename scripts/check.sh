@@ -140,7 +140,7 @@ fi
 # reported (exit 2); tasks a timer will wake, and a notified worker, are not.
 if [ -f "$QJS" ]; then
   for w in 1 4; do
-    for wl in test_worker atomics deep ts-workers ts-throws ts-enum lazy lazy-bindings lazy-message web web-terminate web-error-top web-error-handler tasks node chan deadlock web-apis node-extras api-more shared-struct shared-struct-atomics; do
+    for wl in test_worker atomics deep ts-workers ts-throws ts-enum lazy lazy-bindings lazy-message web web-terminate web-error-top web-error-handler tasks node chan deadlock web-apis node-extras api-more shared-struct shared-struct-atomics shared-struct-handoff; do
       runs=$((runs + 1))
       case $wl in
         test_worker) out=$(cd guests/quickjs/src/tests && run --workers $w --dir . ../../out/qjs.wasm test_worker.js && echo ok); want=ok ;;
@@ -150,6 +150,7 @@ if [ -f "$QJS" ]; then
         # SharedStructType: 8 workers write one root struct while the shared
         # GC heap is collected (with stack compaction pausing for it).
         shared-struct) out=$(cd guests/quickjs/js && GREENT_SHARED_INSTANCE=true GREENT_SHARED_STRUCTS=true run --workers $w --dir . ../out/qjs.wasm shared-struct.js 8 1000000); want="ok 8 workers" ;;
+        shared-struct-handoff) out=$(cd guests/quickjs/js/chan && GREENT_SHARED_INSTANCE=true GREENT_SHARED_STRUCTS=true run --workers $w --dir . ../../out/qjs.wasm shared-struct-handoff.ts 200000 8 3000000); want="ok 200000 round trips" ;;
         shared-struct-atomics) out=$(cd guests/quickjs/js && GREENT_SHARED_INSTANCE=true GREENT_SHARED_STRUCTS=true run --workers $w --dir . ../out/qjs.wasm shared-struct-atomics.js 8 50000 30); want="ok 8 workers" ;;
         ts-throws) out=$(cd guests/quickjs/js && run --workers $w --dir . ../out/qjs.wasm throws.ts); want="    at f (throws.ts:3:71)" ;;
         ts-enum) out=$(cd guests/quickjs/js && run --workers $w --dir . ../out/qjs.wasm enum.ts); want=" --> enum.ts:1:1" ;;

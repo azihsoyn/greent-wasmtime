@@ -106,6 +106,8 @@ Wasmtime はインスタンスを作るときに GC ヒープを作る（予約�
 止める場所は、スタックマップ（どのスロットに GC の参照があるかの表）がある所でないといけない。greent の非同期プリエンプション（docs/10）はシグナルで wasm 関数の途中に割り込むので、そこにはスタックマップが無い。
 
 - 非同期プリエンプションで動くとき（既定）は、epoch チェックがあるはずの場所（関数の入口とループの先頭）に GC の止まり場所（GC safepoint site）を置く。止まり場所は普段は nop の並び（aarch64 で 4 バイト、x86_64 で 5 バイト）で、回収のあいだだけ libcall `gc_safepoint` の呼び出しに書き換える。その呼び出しの戻り番地にはスタックマップがある
+  - 止まり場所は引数を渡さない。トランポリンが、pinned レジスタのストアの文脈（`VMStoreContext::safepoint_vmctx`）から vmctx を読む。前は vmctx を渡していて、止まり場所ごとに vmctx を引数のレジスタに置くため、QuickJS の fib(32) で命令数が 7.7% 増えていた
+  - 何も呼ばない関数の入口には置かない。そういう関数はループの周回ごとに各命令を高々 1 回しか実行しないので、ループの先頭の止まり場所だけで止まるまでの時間が抑えられる。入口に置くと、フレームを作らない葉の関数が作るようになり、fib(32) でサイクルが 9% 増えていた
   - Cranelift のブレークポイント用の命令（`patchable_call`）を使う。呼び出し先が全部のレジスタを保存するので、nop のあいだもレジスタの割り当ては変わらない
   - 書き換え後の呼び出しと書き換え前の nop は `.wasmtime.gcsafepoints` セクションに入れておく。`Module::set_gc_safepoints` は、ほかのスレッドが同じコードを走らせているあいだに書き換える
   - 書き換えのあいだ、コードは書き込めて実行できない状態になる。そこを走ったスレッドはフォールトする。Wasmtime のトラップハンドラー（シグナルでも Mach 例外でも）は、書き換えが終わるまで待ってから同じ命令をやり直させる。だから書きかけの命令は実行されない
@@ -126,7 +128,10 @@ Wasmtime はインスタンスを作るときに GC ヒープを作る（予約�
   - ホスト関数から wasm に戻るときも数え直す。回収が走っている最中なら終わるまで待つ。回収がまだ始まっていない（ほかのスレッドを待っている）なら、数え直して wasm に戻り、次の止まり場所で止まる
   - 包む部分は wasm を呼ばず、GC のオブジェクトにも触らない。WASI の関数は線形メモリとホストのファイルだけを扱う
   - 前の作り（call hook で外す）と違い、ファイバーを中断する前に数え直すので、回収が入れ替えの途中を読まない
-- ファイバーの受け渡し（docs/06）は、1 回の poll の中でほかのストアのファイバーを動かす。共有ヒープを回収するときは受け渡しを切る
+- ファイバーの受け渡し（docs/06）は、1 回の poll の中でほかのストアのファイバーを動かす。受け渡された側は、その poll の数（OS スレッドごとに 1 つ）の中で動く
+  - どう止まったか（外で止まった・シグナルで wasm の途中・回収中）は、ストアごとの記録に書く（`park_as`）。前は OS スレッドに 1 つだけで、受け渡しのあと最後に止まったストアの状態を、poll したタスクのものとして扱っていた。シグナルで止まったストアのフレームを辿って落ちたり、数が戻らず回収が終わらなかったりした
+  - 受け渡すのは、wasm の外で止まったストアにだけ。回収が待っているあいだは受け渡さない
+  - 前は回収するときに受け渡しを切っていた。QuickJS を GC を使うモジュールにすると、チャネルの往復が 0.93 µs から 1.4 µs になった。いまは差が無い（どちらも 1.0 µs）
 - 回収を頼んだストアは次の順に進める
   1. `pending` を立てる
   2. 止まり場所を書き換える（epoch チェックで止めるときは epoch を進める）
@@ -382,9 +387,26 @@ C のプログラム（QuickJS）は線形メモリに GC の参照を置けな�
 
 ## C のプログラムから使う shared struct（`greent.ss_*`、2026-12-13）
 
-C のプログラムは GC の命令を書けない。そこで、`GREENT_SHARED_STRUCTS=true` のとき、モジュールが `greent.ss_*` を import していれば、書き換え（`src/rewrite.rs`）が `src/shared_struct.wat` の関数と型と shared な table をモジュールに足し、その import への呼び出しを足した関数への呼び出しに替える。import は残し、greent が trap する関数で埋める。関数の番号は 1 つも動かない。
+C のプログラムは GC の命令を書けない。そこで、モジュールが `greent.ss_*` を import していれば、書き換え（`src/rewrite.rs`）が `src/shared_struct.wat` の関数と型と shared な table をモジュールに足し、その import への呼び出しを足した関数への呼び出しに替える。import は残し、greent が trap する関数で埋める。関数の番号は 1 つも動かない。
 
-既定ではオフにしてある。足すとモジュールが GC を使うモジュールになり、shared struct を使わない実行でもスレッドの実行が重くなるからだ（QuickJS のチャネルの往復が 0.96 µs から 1.46 µs）。オフのとき `ss_available` は 0 を返し、ほかの `ss_*` は trap する。
+既定でオンにしてある。`GREENT_SHARED_STRUCTS=false` で切れる。共有インスタンスが無いとき・epoch が無いとき・`GREENT_LLVM=true` のときは、共有 GC ヒープを回収できないので既定でオフになる（共有インスタンスが無いときは、指定しても足さない）。オフのとき `ss_available` は 0 を返し、ほかの `ss_*` は trap する。
+
+足すとモジュールが GC を使うモジュールになり、関数の入口とループの先頭に止まり場所が入る。shared struct を使わない実行でも、止まり場所の nop のぶん命令が増える。前は重かったので既定でオフにしていた。次の 4 つを直して、差がほとんど無くなった（Apple M5 Pro、QuickJS）。
+
+| 測ったもの | オフ | 前のオン | いまのオン |
+| --- | --- | --- | --- |
+| fib(32) の命令数 | 40.3 億 | 43.5 億（+7.7%） | 41.4 億（+2.7%） |
+| fib(32) のサイクル | 6.3 億 | — | 6.3 億（差 1% 未満） |
+| チャネルの往復 | 1.0 µs | 1.4 µs | 1.0 µs |
+| Worker 1,000 個の起動の命令数 | 29.2 億 | 34.4 億（+17%） | 30.0 億（+3%） |
+| Worker 1,000 個の起動の最大 RSS | 173 MB | 191 MB | 175 MB |
+| 型付き配列の `Atomics.load` | 28 ns | 40 ns | 29 ns |
+
+- 止まり場所の呼び出しに vmctx を渡さない、何も呼ばない関数の入口に止まり場所を置かない（「greent 側：全スレッドを止める」）
+- 回収するときもファイバーの受け渡しを切らない（同じ節）
+- Worker ごとに `Atomics` を作らない。`Atomics` を作ると型付き配列もまとめて作るので、読まれたときに `Mutex` と `Condition` を足す（`JS_GetLazyAtomics`）
+- `Atomics` の関数を包まない。QuickJS の `Atomics` が、第 1 引数が型付き配列でないオブジェクトのときだけ呼ぶフック（`JS_SetAtomicsHook`）で shared struct を扱う
+
 
 `GREENT_LLVM=true` でも、共有 GC ヒープを回収するモジュールは Cranelift でコンパイルする。LLVM のコードには止まり場所もスタックマップも無く、回収できないまま共有ヒープを使い切るからだ。
 
@@ -451,7 +473,7 @@ Atomics.Mutex.lock(m, () => { while (!ready) Atomics.Condition.wait(c, m); });
 Atomics.Condition.notify(c);
 ```
 
-- `Atomics.load`・`store`・`exchange`・`compareExchange` は、第 1 引数が shared struct ならそのフィールドに働く。ほかの引数は元の関数に渡す。`GREENT_SHARED_STRUCTS` が無いときは `Atomics` を変えない
+- `Atomics.load`・`store`・`exchange`・`compareExchange` は、第 1 引数が shared struct ならそのフィールドに働く。ほかの引数は QuickJS がそのまま扱う。shared struct がオフのときは `Atomics` を変えない
 - `compareExchange` は JS の `===` で比べる。数と文字列は値で、ほかは同じものかどうかで比べる。比べてから書くまでに他のスレッドが書いたら、読み直す（`ss_cas`）
 - `Atomics.Mutex` の静的関数は `lock(m, f)`・`tryLock(m, f)`・`lockWithTimeout(m, f, ms)`・`isMutex(x)`
   - `tryLock` と `lockWithTimeout` は `{ value, success }` を返す
@@ -470,10 +492,10 @@ Atomics.Condition.notify(c);
 
 | 操作 | 時間 |
 | --- | --- |
-| `Atomics.load(p, "x")`・`Atomics.store` | 69 ns |
-| `Atomics.compareExchange(p, "x", ...)` | 86 ns |
-| `Atomics.Mutex.lock(m, f)`（空いているとき） | 46 ns |
-| 型付き配列の `Atomics.load` | 25 ns（`GREENT_SHARED_STRUCTS=true` のときは 38 ns） |
+| `Atomics.load(p, "x")`・`Atomics.store` | 71 ns |
+| `Atomics.compareExchange(p, "x", ...)` | 85 ns |
+| `Atomics.Mutex.lock(m, f)`（空いているとき） | 42 ns |
+| 型付き配列の `Atomics.load` | 29 ns（shared struct がオフのときは 28 ns） |
 
 `guests/quickjs/js/shared-struct-atomics.js`（`scripts/check.sh`）では、8 個の Worker が 5 万回ずつ、次のことを繰り返す。
 

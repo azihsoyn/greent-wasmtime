@@ -106,6 +106,8 @@ A store that cannot take a chunk from the active semi-space stops every thread a
 Threads must stop where frames have stack maps (tables of the slots holding GC references). greent's async preemption (docs/10) interrupts wasm functions anywhere with a signal, where there is none.
 
 - With async preemption (the default), a GC safepoint site goes where an epoch check would be (function entries and loop headers). A site is normally NOPs (4 bytes on aarch64, 5 on x86_64). Only during a collection is it patched into a call to the libcall `gc_safepoint`, whose return address has a stack map.
+  - A site passes no argument: its trampoline reads the vmctx from the store context in the pinned register (`VMStoreContext::safepoint_vmctx`). Sites used to pass vmctx, putting it in the argument register at each one, which cost 7.7% more instructions in QuickJS's fib(32).
+  - A function that calls nothing has no site at its entry. Such a function runs each instruction at most once per pass of its loops, so the sites at its loop headers alone bound the time until it stops. A site at the entry made leaf functions, which have no frame, build one, which cost 9% more cycles in fib(32).
   - It uses Cranelift's instruction for breakpoints (`patchable_call`). The callee saves every register, so register allocation is the same while the site is NOPs.
   - The patched call and the NOPs are kept in a `.wasmtime.gcsafepoints` section. `Module::set_gc_safepoints` patches the code while other threads run it.
   - While it patches, the code is writable and not executable. A thread that runs it faults. Wasmtime's trap handler (signal or Mach exception) waits for the patch to end and makes the thread retry the instruction, so no thread runs a half-written instruction.
@@ -126,7 +128,10 @@ Threads must stop where frames have stack maps (tables of the slots holding GC r
   - Going back from a host function into wasm, the store counts itself again too. If a collection is running, it waits for its end. If one is only waiting for other threads, the store goes back into wasm and stops at its next safepoint site.
   - A wrapped part runs no wasm and touches no GC objects. WASI functions use only linear memory and host files.
   - Unlike the previous design (call hooks), the store counts itself again before its fiber suspends, so a collection never reads a move halfway.
-- Fiber handoff (docs/06) runs other stores' fibers inside one poll, so runs that collect the shared heap turn handoff off.
+- Fiber handoff (docs/06) runs other stores' fibers inside one poll. Those stores run within that poll's count (one per OS thread).
+  - How each store parked (out of wasm, inside wasm by a signal, collecting) goes in that store's own record (`park_as`). There used to be one per OS thread, so after handoffs the state of the store that parked last was taken for the polled task's. A collection then walked the frames of a store a signal had stopped and crashed, or the count never went back and the collection never ended.
+  - A handoff goes only to a store parked out of wasm, and none happens while a collection is waiting.
+  - Runs that collect used to turn handoff off. Making QuickJS a GC module took a channel round trip from 0.93 µs to 1.4 µs; now there is no difference (1.0 µs either way).
 - The requesting store:
   1. sets `pending`,
   2. patches the safepoint sites in (or, with epoch checks, moves the epoch on),
@@ -385,9 +390,26 @@ On the shared instance, a module that writes its tables keeps them per thread (d
 
 ## Shared structs from C programs (`greent.ss_*`, 2026-12-13)
 
-A C program cannot write GC instructions. With `GREENT_SHARED_STRUCTS=true`, when a module imports `greent.ss_*`, the rewrite (`src/rewrite.rs`) adds the functions, types and shared table of `src/shared_struct.wat` to it, and its calls to those imports call the added functions instead. The imports stay, defined by greent as functions that trap, so no function index moves.
+A C program cannot write GC instructions. When a module imports `greent.ss_*`, the rewrite (`src/rewrite.rs`) adds the functions, types and shared table of `src/shared_struct.wat` to it, and its calls to those imports call the added functions instead. The imports stay, defined by greent as functions that trap, so no function index moves.
 
-It is off by default. The added code makes the module a GC module, whose threads cost more to run even when no shared struct is used (a QuickJS channel round trip goes from 0.96 µs to 1.46 µs). Off, `ss_available` returns 0 and the other `ss_*` trap.
+It is on by default; `GREENT_SHARED_STRUCTS=false` turns it off. Without the shared instance, without epochs or with `GREENT_LLVM=true`, the shared GC heap cannot be collected, so it is off by default (and without the shared instance it is not added even when asked for). Off, `ss_available` returns 0 and the other `ss_*` trap.
+
+The added code makes the module a GC module, which gets safepoint sites at function entries and loop heads, so it runs the sites' NOPs even when no shared struct is used. It used to cost more, so it was off by default. With the four changes below, there is little difference left (Apple M5 Pro, QuickJS).
+
+| Measured | Off | On, before | On, now |
+| --- | --- | --- | --- |
+| fib(32) instructions | 4.03 G | 4.35 G (+7.7%) | 4.14 G (+2.7%) |
+| fib(32) cycles | 0.63 G | — | 0.63 G (under 1% apart) |
+| Channel round trip | 1.0 µs | 1.4 µs | 1.0 µs |
+| Starting 1,000 Workers, instructions | 2.92 G | 3.44 G (+17%) | 3.00 G (+3%) |
+| Starting 1,000 Workers, max RSS | 173 MB | 191 MB | 175 MB |
+| `Atomics.load` on a typed array | 28 ns | 40 ns | 29 ns |
+
+- Safepoint sites pass no vmctx, and a function that calls nothing has none at its entry ("In greent: stopping every thread").
+- Collections no longer turn fiber handoff off (the same section).
+- A Worker does not create `Atomics` at start: creating it creates every typed array too. `Mutex` and `Condition` are added when it is first read (`JS_GetLazyAtomics`).
+- `Atomics`' functions are not wrapped. QuickJS's `Atomics` calls a hook (`JS_SetAtomicsHook`) only when the first argument is an object but not a typed array, and the hook handles shared structs.
+
 
 Even with `GREENT_LLVM=true`, a module whose shared GC heap is collected is compiled with Cranelift: LLVM's code has neither safepoint sites nor stack maps, so the heap would fill up uncollected.
 
@@ -454,7 +476,7 @@ Atomics.Mutex.lock(m, () => { while (!ready) Atomics.Condition.wait(c, m); });
 Atomics.Condition.notify(c);
 ```
 
-- `Atomics.load`, `store`, `exchange` and `compareExchange` work on a field when their first argument is a shared struct. Other arguments go to the original functions. Without `GREENT_SHARED_STRUCTS`, `Atomics` is left as it is.
+- `Atomics.load`, `store`, `exchange` and `compareExchange` work on a field when their first argument is a shared struct. QuickJS handles other arguments as usual. With shared structs off, `Atomics` is left as it is.
 - `compareExchange` compares as JS `===` does: numbers and strings by value, the rest by identity. If another thread writes between the comparison and the write, it reads again (`ss_cas`).
 - `Atomics.Mutex` has the static functions `lock(m, f)`, `tryLock(m, f)`, `lockWithTimeout(m, f, ms)` and `isMutex(x)`.
   - `tryLock` and `lockWithTimeout` return `{ value, success }`.
@@ -473,10 +495,10 @@ Speed (one thread, mean of 1 million):
 
 | Operation | Time |
 | --- | --- |
-| `Atomics.load(p, "x")`, `Atomics.store` | 69 ns |
-| `Atomics.compareExchange(p, "x", ...)` | 86 ns |
-| `Atomics.Mutex.lock(m, f)` (free) | 46 ns |
-| `Atomics.load` on a typed array | 25 ns (38 ns with `GREENT_SHARED_STRUCTS=true`) |
+| `Atomics.load(p, "x")`, `Atomics.store` | 71 ns |
+| `Atomics.compareExchange(p, "x", ...)` | 85 ns |
+| `Atomics.Mutex.lock(m, f)` (free) | 42 ns |
+| `Atomics.load` on a typed array | 29 ns (28 ns with shared structs off) |
 
 In `guests/quickjs/js/shared-struct-atomics.js` (`scripts/check.sh`), 8 Workers repeat 50,000 times:
 

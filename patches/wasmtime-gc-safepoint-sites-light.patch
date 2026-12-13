@@ -1,0 +1,335 @@
+diff --git a/crates/cranelift/src/compiler.rs b/crates/cranelift/src/compiler.rs
+index 8080df7..4b19048 100644
+--- a/crates/cranelift/src/compiler.rs
++++ b/crates/cranelift/src/compiler.rs
+@@ -649,6 +649,10 @@ impl Compiler {
+                 // raise any errors that occur below so this is fine.
+                 sig.returns.clear();
+                 sig.call_conv = CallConv::PreserveAll;
++                // greent patch: a GC safepoint site passes no vmctx.
++                if builtin == BuiltinFunctionIndex::gc_safepoint() {
++                    sig.params.clear();
++                }
+                 (builtin, sig)
+             }
+             _ => unreachable!(),
+@@ -658,7 +662,17 @@ impl Compiler {
+         let mut compiler = self.function_compiler();
+         let func = ir::Function::with_name_signature(key_to_name(key), wasm_sig.clone());
+         let (mut builder, block0) = compiler.builder(func);
+-        let vmctx = builder.block_params(block0)[0];
++        // greent patch: a GC safepoint site's vmctx is in the pinned store
++        // context (`Config::gc_safepoint_sites` needs it).
++        let vmctx = if builder.func.signature.params.is_empty() {
++            let ctx = builder.ins().get_pinned_reg(pointer_type);
++            alias_regions
++                .vm_store_context()
++                .safepoint_vmctx()
++                .load(&mut builder.cursor(), ctx)
++        } else {
++            builder.block_params(block0)[0]
++        };
+ 
+         // Debug-assert that this is the right kind of vmctx, and then
+         // additionally perform the "routine of the exit trampoline" of saving
+@@ -687,7 +701,11 @@ impl Compiler {
+ 
+         // Now it's time to delegate to the actual builtin. Forward all our own
+         // arguments to the libcall itself.
+-        let args = builder.block_params(block0).to_vec();
++        let args = if builder.block_params(block0).is_empty() {
++            vec![vmctx]
++        } else {
++            builder.block_params(block0).to_vec()
++        };
+         let call = self.call_builtin(
+             &mut builder,
+             &mut alias_regions,
+diff --git a/crates/cranelift/src/func_environ.rs b/crates/cranelift/src/func_environ.rs
+index 7d54224..e9fb83f 100644
+--- a/crates/cranelift/src/func_environ.rs
++++ b/crates/cranelift/src/func_environ.rs
+@@ -136,7 +136,7 @@ impl BuiltinFunctions {
+         let types = &self.types;
+         *self
+             .breakpoint_trampoline
+-            .get_or_insert_with(|| Self::patchable(types, func, BuiltinFunctionIndex::breakpoint()))
++            .get_or_insert_with(|| Self::patchable(types, func, BuiltinFunctionIndex::breakpoint(), true))
+     }
+ 
+     /// greent patch: see `Tunables::gc_safepoint_sites`.
+@@ -144,18 +144,21 @@ impl BuiltinFunctions {
+         let types = &self.types;
+         *self
+             .gc_safepoint_trampoline
+-            .get_or_insert_with(|| Self::patchable(types, func, BuiltinFunctionIndex::gc_safepoint()))
++            .get_or_insert_with(|| Self::patchable(types, func, BuiltinFunctionIndex::gc_safepoint(), false))
+     }
+ 
+     fn patchable(
+         types: &BuiltinFunctionSignatures,
+         func: &mut Function,
+         builtin: BuiltinFunctionIndex,
++        with_vmctx: bool,
+     ) -> ir::FuncRef {
+         let mut signature = ir::Signature::new(CallConv::PreserveAll);
+-        signature
+-            .params
+-            .push(ir::AbiParam::new(types.pointer_type));
++        if with_vmctx {
++            signature
++                .params
++                .push(ir::AbiParam::new(types.pointer_type));
++        }
+         let signature = func.import_signature(signature);
+         let key = FuncKey::PatchableToBuiltinTrampoline(builtin);
+         let (namespace, index) = key.into_raw_parts();
+@@ -254,6 +257,10 @@ pub struct FuncEnvironment<'module_environment> {
+     /// spill, and this isn't any worse than reloading each time.
+     epoch_ptr_var: cranelift_frontend::Variable,
+ 
++    /// greent patch: the GC safepoint site at the function's entry, which
++    /// `after_translate_function` removes if the function calls nothing.
++    entry_safepoint: Option<ir::Inst>,
++
+     fuel_consumed: i64,
+ 
+     /// Function-local support for translating stack-switching operations.
+@@ -342,6 +349,7 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
+             fuel_var: Variable::reserved_value(),
+             epoch_deadline_var: Variable::reserved_value(),
+             epoch_ptr_var: Variable::reserved_value(),
++            entry_safepoint: None,
+ 
+             // Start with at least one fuel being consumed because even empty
+             // functions should consume at least some fuel.
+@@ -912,7 +920,7 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
+     fn epoch_function_entry(&mut self, builder: &mut FunctionBuilder<'_>) {
+         // greent patch: a signal stops the wasm instead (`async_preemption`).
+         if self.tunables.async_preemption {
+-            self.gc_safepoint_site(builder);
++            self.entry_safepoint = self.gc_safepoint_site(builder);
+             return;
+         }
+         debug_assert!(self.epoch_deadline_var.is_reserved_value());
+@@ -989,13 +997,35 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
+     /// until a collection of a shared GC heap patches it in
+     /// (`Tunables::gc_safepoint_sites`). Its return address has a stack map,
+     /// unlike the places a signal stops wasm.
+-    fn gc_safepoint_site(&mut self, builder: &mut FunctionBuilder<'_>) {
++    fn gc_safepoint_site(&mut self, builder: &mut FunctionBuilder<'_>) -> Option<ir::Inst> {
+         if !self.tunables.gc_safepoint_sites {
+-            return;
++            return None;
+         }
++        // The trampoline finds vmctx through the pinned store context
++        // (`VMStoreContext::safepoint_vmctx`), so the site passes nothing.
+         let builtin = self.builtin_functions.patchable_gc_safepoint(builder.func);
+-        let vmctx = self.vmctx_val(&mut builder.cursor());
+-        self.call_builtin(builder, builtin, &[vmctx]);
++        Some(self.call_builtin(builder, builtin, &[]))
++    }
++
++    /// greent patch: a function that calls nothing ends after running each
++    /// instruction at most once per pass of its loops, whose headers have
++    /// sites, so it needs no site at its entry. Without one it may keep its
++    /// frame out (a leaf function).
++    fn drop_needless_entry_safepoint(&mut self, builder: &mut FunctionBuilder<'_>) {
++        let Some(entry) = self.entry_safepoint.take() else { return };
++        let site = self.builtin_functions.gc_safepoint_trampoline;
++        let func = &*builder.func;
++        let calls = func.layout.blocks().any(|block| {
++            func.layout.block_insts(block).any(|inst| {
++                let data = &func.dfg.insts[inst];
++                data.opcode() == ir::Opcode::StackSwitch
++                    || data.opcode().is_call()
++                    && !matches!(data, ir::InstructionData::Call { func_ref, .. } if Some(*func_ref) == site)
++            })
++        });
++        if !calls {
++            builder.func.layout.remove_inst(entry);
++        }
+     }
+ 
+     fn epoch_ptr(&mut self, builder: &mut FunctionBuilder<'_>) -> ir::Value {
+@@ -6367,6 +6397,7 @@ impl FuncEnvironment<'_> {
+         if self.tunables.consume_fuel && self.is_reachable() {
+             self.fuel_function_exit(builder);
+         }
++        self.drop_needless_entry_safepoint(builder);
+         self.finish_debug_metadata(builder);
+         Ok(())
+     }
+diff --git a/crates/cranelift/src/func_environ/gc.rs b/crates/cranelift/src/func_environ/gc.rs
+index fdc8683..90dd6fc 100644
+--- a/crates/cranelift/src/func_environ/gc.rs
++++ b/crates/cranelift/src/func_environ/gc.rs
+@@ -472,10 +472,10 @@ fn read_cont_ref_at_addr(
+     let flags = ir::MemFlagsData::trusted().with_alias_region(Some(region));
+     let contref = builder
+         .ins()
+-        .load(pointer_type, flags, out_result, contref_offset);
++        .load(pointer_type, flags, out_result, i32::from(contref_offset));
+     let revision = builder
+         .ins()
+-        .load(pointer_type, flags, out_result, revision_offset);
++        .load(pointer_type, flags, out_result, i32::from(revision_offset));
+     Ok(fatpointer::construct(
+         func_env,
+         &mut builder.cursor(),
+diff --git a/crates/environ/src/vmoffsets.rs b/crates/environ/src/vmoffsets.rs
+index d1a922d..aa29119 100644
+--- a/crates/environ/src/vmoffsets.rs
++++ b/crates/environ/src/vmoffsets.rs
+@@ -207,13 +207,13 @@ macro_rules! define_vm_type_offsets {
+             "` field of `", stringify!($Name), "`."
+         )]
+         #[inline]
+-        pub fn $fname(&self) -> u8 {
++        pub fn $fname(&self) -> u16 {
+             let $p = self.0.size();
+             let $o: u32 = 0;
+             $($prefix)*
+             let $o = align($o, define_vm_type_offsets!(@align ($p) $($fty)*));
+             let _ = $p;
+-            u8::try_from($o).unwrap()
++            u16::try_from($o).unwrap()
+         }
+         define_vm_type_offsets!(@fields $Name ($p, $o)
+             prefix(
+@@ -673,7 +673,7 @@ pub mod offsets {
+ /// its fields, and so are not generated by `for_each_vm_type!`.
+ impl<P: PtrSize> offsets::VMStoreContext<P> {
+     /// The offset of the `gc_heap.base` field within a `VMStoreContext`.
+-    pub fn gc_heap_base(&self) -> u8 {
++    pub fn gc_heap_base(&self) -> u16 {
+         let offset = self.gc_heap() + self.0.vm_memory_definition().base();
+         debug_assert!(offset < self.last_wasm_exit_trampoline_fp());
+         offset
+@@ -681,7 +681,7 @@ impl<P: PtrSize> offsets::VMStoreContext<P> {
+ 
+     /// The offset of the `gc_heap.current_length` field within a
+     /// `VMStoreContext`.
+-    pub fn gc_heap_current_length(&self) -> u8 {
++    pub fn gc_heap_current_length(&self) -> u16 {
+         let offset = self.gc_heap() + self.0.vm_memory_definition().current_length();
+         debug_assert!(offset < self.last_wasm_exit_trampoline_fp());
+         offset
+diff --git a/crates/environ/src/vmtypes.rs b/crates/environ/src/vmtypes.rs
+index d5cd813..89a25b2 100644
+--- a/crates/environ/src/vmtypes.rs
++++ b/crates/environ/src/vmtypes.rs
+@@ -534,6 +534,14 @@ macro_rules! for_each_vm_type {
+                 #[readonly]
+                 #[can_move]
+                 pub thread_tables: usize,
++
++                /// greent patch: the `VMContext` of the instance this store
++                /// runs (one instance shared by every store), which the
++                /// trampoline of a GC safepoint site passes to the builtin, so
++                /// that the site itself needs no argument; 0 until set.
++                #[readonly]
++                #[can_move]
++                pub safepoint_vmctx: usize,
+             }
+ 
+             /// The fixed-layout state shared between a record/replay guest
+diff --git a/crates/wasmtime/src/config.rs b/crates/wasmtime/src/config.rs
+index 7ee3bbc..edecb7d 100644
+--- a/crates/wasmtime/src/config.rs
++++ b/crates/wasmtime/src/config.rs
+@@ -3037,6 +3037,10 @@ impl Config {
+         }
+         if tunables.gc_safepoint_sites {
+             ensure!(tunables.async_preemption, "gc_safepoint_sites needs async_preemption");
++            ensure!(
++                tunables.pinned_store_context,
++                "gc_safepoint_sites needs pinned_store_context"
++            );
+         }
+ 
+         // Debuggers set watchpoints through linear memories' shadows.
+diff --git a/crates/wasmtime/src/runtime/instance.rs b/crates/wasmtime/src/runtime/instance.rs
+index 38dc01a..4d385bc 100644
+--- a/crates/wasmtime/src/runtime/instance.rs
++++ b/crates/wasmtime/src/runtime/instance.rs
+@@ -386,6 +386,10 @@ impl Instance {
+                 let defs = instance.id.get_mut(store).defined_table_definitions();
+                 store.set_thread_tables(defs.as_ptr() as usize);
+             }
++            if store.engine().tunables().gc_safepoint_sites {
++                let vmctx = instance.id.get_mut(store).vmctx();
++                store.set_safepoint_vmctx(vmctx.as_ptr() as usize);
++            }
+         }
+ 
+         let needs_startup = instance.id.get_mut(store).needs_startup();
+diff --git a/crates/wasmtime/src/runtime/store.rs b/crates/wasmtime/src/runtime/store.rs
+index 5b89f25..8c45392 100644
+--- a/crates/wasmtime/src/runtime/store.rs
++++ b/crates/wasmtime/src/runtime/store.rs
+@@ -860,6 +860,9 @@ impl<T> Store<T> {
+             }
+         }
+         self.init_thread_state(module, template)?;
++        if let Some(template) = template {
++            self.inner.set_safepoint_vmctx(template.vmctx);
++        }
+         self.inner.thread_globals_taken = true;
+         Ok(())
+     }
+@@ -2469,6 +2472,11 @@ impl StoreOpaque {
+         self.vm_store_context.thread_tables = defs;
+     }
+ 
++    /// greent patch: the vmctx that GC safepoint sites run the builtin with.
++    pub(crate) fn set_safepoint_vmctx(&mut self, vmctx: usize) {
++        self.vm_store_context.safepoint_vmctx = vmctx;
++    }
++
+     /// greent patch: one of this store's per-thread tables, for builtins
+     /// called from a shared instance; its definition must be refreshed
+     /// (`refresh_thread_table`) after the table changes size.
+diff --git a/crates/wasmtime/src/runtime/vm/instance.rs b/crates/wasmtime/src/runtime/vm/instance.rs
+index 8078b05..adaec0d 100644
+--- a/crates/wasmtime/src/runtime/vm/instance.rs
++++ b/crates/wasmtime/src/runtime/vm/instance.rs
+@@ -1149,7 +1149,7 @@ impl Instance {
+         let mut passive = Vec::new();
+         // Only a module that writes its tables keeps them per thread.
+         if !module.per_thread_tables {
+-            return Ok(ThreadTemplate { tables, passive, modules: None });
++            return Ok(ThreadTemplate { tables, passive, modules: None, vmctx: self.vmctx().as_ptr() as usize });
+         }
+         for (def, (_, table)) in self.tables.iter() {
+             let ty = module.tables[module.table_index(def)].clone();
+@@ -1173,7 +1173,7 @@ impl Instance {
+             ensure!(!seg.needs_gc_rooting, "per-thread element segments hold funcrefs only");
+             passive.push(seg.elements.iter().copied().collect());
+         }
+-        Ok(ThreadTemplate { tables, passive, modules: None })
++        Ok(ThreadTemplate { tables, passive, modules: None, vmctx: self.vmctx().as_ptr() as usize })
+     }
+ 
+     /// greent patch: where this instance's `VMTableDefinition`s start.
+@@ -2080,6 +2080,8 @@ pub struct ThreadTemplate {
+     /// The module registry of the instance's store, shared with the stores
+     /// that adopt the module; `None` if it cannot be shared.
+     pub(crate) modules: Option<alloc::sync::Arc<crate::module::ModuleRegistry>>,
++    /// The instance's `VMContext`, for `VMStoreContext::safepoint_vmctx`.
++    pub(crate) vmctx: usize,
+ }
+ 
+ impl core::fmt::Debug for ThreadTemplate {
+diff --git a/crates/wasmtime/src/runtime/vm/vmcontext.rs b/crates/wasmtime/src/runtime/vm/vmcontext.rs
+index 458d29c..e385b6d 100644
+--- a/crates/wasmtime/src/runtime/vm/vmcontext.rs
++++ b/crates/wasmtime/src/runtime/vm/vmcontext.rs
+@@ -1124,6 +1124,7 @@ impl Default for VMStoreContext {
+             thread_globals: UnsafeCell::new([0; THREAD_GLOBAL_WORDS]),
+             thread_globals_overflow: 0,
+             thread_tables: 0,
++            safepoint_vmctx: 0,
+         }
+     }
+ }

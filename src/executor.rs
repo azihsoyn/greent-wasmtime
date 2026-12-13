@@ -88,6 +88,10 @@ struct Task {
     /// The green thread's store while its fiber may be a handoff target. Written
     /// by the task's own poll (`set_green`), read by the worker that owns it.
     green: UnsafeCell<Option<HandoffTarget>>,
+    /// The runtime's word about the green thread, checked before a handoff to
+    /// it (`pick_handoff_if`): where its collection gate records how it
+    /// parked. Written by the task's own poll (`set_green_tag`).
+    green_tag: UnsafeCell<usize>,
     /// Context to resume this task's fiber with by handoff. Set while the task is
     /// in a chain; its waker holds an `Arc<Task>` (a cycle), dropped on release.
     handoff_waker: UnsafeCell<Option<Waker>>,
@@ -331,27 +335,49 @@ pub fn set_green(target: Option<HandoffTarget>) {
     }
 }
 
+/// Called by a green thread's task future (outside its fiber): the word
+/// `pick_handoff_if` passes to its check. No-op off greent workers.
+pub fn set_green_tag(tag: usize) {
+    if let Some(ctx) = current_ctx() {
+        let owner = ctx.owner.get();
+        if !owner.is_null() {
+            // SAFETY: as in `set_green`.
+            unsafe { *(*owner).green_tag.get() = tag };
+        }
+    }
+}
+
 /// Called from a blocking fiber: picks a green thread whose fiber is parked
 /// and that this worker may run, claims it, and returns its store and the
 /// Context to resume it with. `None` means: suspend normally.
 pub fn pick_handoff() -> Option<(HandoffTarget, NonNull<Context<'static>>)> {
+    pick_handoff_if(|_| true).map(|(target, cx, _)| (target, cx))
+}
+
+/// `pick_handoff`, among green threads whose tag (`set_green_tag`) `accept`
+/// takes; also returns the tag.
+pub fn pick_handoff_if(accept: impl Fn(usize) -> bool) -> Option<(HandoffTarget, NonNull<Context<'static>>, usize)> {
     let ctx = current_ctx()?;
     let owner = ctx.owner.get();
     if owner.is_null() || ctx.handoffs.get() >= HANDOFF_LIMIT {
         return None;
     }
-    let picked = claim_runnext(ctx).or_else(|| claim_notified(ctx))?;
+    let picked = claim_runnext(ctx, &accept).or_else(|| claim_notified(ctx, &accept))?;
     ctx.handoffs.set(ctx.handoffs.get() + 1);
     inc(&ctx.exec.stats[ctx.id].handoffs);
     Some(picked)
 }
 
 /// The runnext task, if it is a green thread with a parked fiber.
-fn claim_runnext(ctx: &WorkerCtx) -> Option<(HandoffTarget, NonNull<Context<'static>>)> {
+fn claim_runnext(
+    ctx: &WorkerCtx,
+    accept: &impl Fn(usize) -> bool,
+) -> Option<(HandoffTarget, NonNull<Context<'static>>, usize)> {
     let slot = &ctx.exec.runnext[ctx.id];
     let t = slot.take()?;
     // SAFETY: a task taken out of runnext is SCHEDULED and owned by the taker.
-    let target = unsafe { *t.green.get() }.filter(|g| unsafe { g.is_parked() });
+    let tag = unsafe { *t.green_tag.get() };
+    let target = unsafe { *t.green.get() }.filter(|g| unsafe { g.is_parked() } && accept(tag));
     let Some(target) = target else {
         // Only this worker puts tasks in its slot, so it is still empty.
         slot.put(t);
@@ -373,12 +399,15 @@ fn claim_runnext(ctx: &WorkerCtx) -> Option<(HandoffTarget, NonNull<Context<'sta
     t.chain_worker.store(ctx.id, Ordering::Relaxed);
     ctx.chain.borrow_mut().push(t);
     ctx.exec.chained[ctx.id].store(true, Ordering::Relaxed);
-    Some((target, cx))
+    Some((target, cx, tag))
 }
 
 /// A task in the chain (or its owner) notified on this worker while its fiber
 /// was parked, in notification order.
-fn claim_notified(ctx: &WorkerCtx) -> Option<(HandoffTarget, NonNull<Context<'static>>)> {
+fn claim_notified(
+    ctx: &WorkerCtx,
+    accept: &impl Fn(usize) -> bool,
+) -> Option<(HandoffTarget, NonNull<Context<'static>>, usize)> {
     let current = ctx.current.get();
     let owner = ctx.owner.get();
     let mut ready = ctx.chain_ready.borrow_mut();
@@ -390,7 +419,8 @@ fn claim_notified(ctx: &WorkerCtx) -> Option<(HandoffTarget, NonNull<Context<'st
         // until release, which also clears `chain_ready`.
         let task = unsafe { &*t };
         let Some(target) = (unsafe { *task.green.get() }) else { continue };
-        if !task.state.claim_notified() {
+        let tag = unsafe { *task.green_tag.get() };
+        if !accept(tag) || !task.state.claim_notified() {
             continue;
         }
         ctx.current.set(t);
@@ -401,7 +431,7 @@ fn claim_notified(ctx: &WorkerCtx) -> Option<(HandoffTarget, NonNull<Context<'st
             // SAFETY: set when the task joined the chain; valid until release.
             unsafe { (*task.handoff_cx.get()).as_mut().map(NonNull::from).expect("chain member has a context") }
         };
-        return Some((target, cx));
+        return Some((target, cx, tag));
     }
     None
 }
@@ -735,6 +765,7 @@ impl Executor {
             future: UnsafeCell::new(Some(Box::pin(fut))),
             exec: self.shared.clone(),
             green: UnsafeCell::new(None),
+            green_tag: UnsafeCell::new(0),
             handoff_waker: UnsafeCell::new(None),
             handoff_cx: UnsafeCell::new(None),
             chain_worker: AtomicUsize::new(NO_WORKER),

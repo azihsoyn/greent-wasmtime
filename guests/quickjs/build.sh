@@ -53,7 +53,9 @@
 # built-in modules.
 # shared-struct.patch adds SharedStructType: structs in greent's shared GC
 # heap that every Worker reads and writes, through the greent.ss_* imports
-# (README.md), so the wasm needs greent.
+# (README.md), so the wasm needs greent. In quickjs.c it adds a hook that
+# Atomics calls for an object that is not a typed array, and a way to get
+# Atomics without creating it through its global binding.
 # Without NDEBUG, QuickJS defines ENABLE_DUMPS, which checks a debug flag
 # (JS_DUMP_BYTECODE_STEP) before every bytecode instruction; the build turns
 # that off (asserts stay): Octane's typescript runs 9.5% fewer instructions
