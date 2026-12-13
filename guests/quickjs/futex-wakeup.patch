@@ -1,0 +1,164 @@
+--- a/quickjs-libc.c
++++ b/quickjs-libc.c
+@@ -196,13 +196,17 @@
+    its own, and every pipe it reads from signals it. */
+ typedef struct JSWakeup {
+     int ref_count;
+-    js_mutex_t mutex;
+-    js_cond_t cond;
+-    bool pending;
+-    bool idle; /* counted in js_threads_idle; under the mutex */
+-    bool idle_hard; /* and in js_threads_idle_hard: it waits for more than MessagePorts */
++    /* JS_WAKEUP_x: the waiting thread sleeps on it with memory.atomic.wait32,
++       so a signal is one atomic exchange, and a notify only when it sleeps. */
++    int state;
++    /* JS_IDLE_x: counted in js_threads_idle (and js_threads_idle_hard: it
++       waits for more than MessagePorts); taken with an atomic exchange. */
++    int idle;
+ } JSWakeup;
+ 
++enum { JS_WAKEUP_NONE, JS_WAKEUP_PENDING, JS_WAKEUP_SLEEPING };
++enum { JS_IDLE = 1, JS_IDLE_HARD = 2 };
++
+ /* Deadlock detection, as Go's "all goroutines are asleep": the threads that
+    run JS (counted when they are created), and those of them waiting with
+    no limit and nothing outside the program to wake them (no timer, no file
+@@ -3326,11 +3330,8 @@
+     if (!u)
+         return NULL;
+     u->ref_count = 1;
+-    js_mutex_init(&u->mutex);
+-    js_cond_init(&u->cond);
+-    u->pending = false;
+-    u->idle = false;
+-    u->idle_hard = false;
++    u->state = JS_WAKEUP_NONE;
++    u->idle = 0;
+     return u;
+ }
+ 
+@@ -3342,11 +3343,8 @@
+ 
+ static void js_free_wakeup(JSWakeup *u)
+ {
+-    if (u && __atomic_sub_fetch(&u->ref_count, 1, __ATOMIC_SEQ_CST) == 0) {
+-        js_cond_destroy(&u->cond);
+-        js_mutex_destroy(&u->mutex);
++    if (u && __atomic_sub_fetch(&u->ref_count, 1, __ATOMIC_SEQ_CST) == 0)
+         free(u);
+-    }
+ }
+ 
+ static void js_report_deadlock(void);
+@@ -3363,27 +3361,34 @@
+     js_report_deadlock();
+ }
+ 
+-/* Takes a thread off the counts. Called with its wakeup's mutex held. */
++/* Takes a thread off the counts, once: the waker and the thread itself may
++   both try. */
+ static void js_wakeup_unidle(JSWakeup *u)
+ {
+-    if (u->idle) {
+-        u->idle = false;
++    int idle = __atomic_exchange_n(&u->idle, 0, __ATOMIC_SEQ_CST);
++    if (idle & JS_IDLE) {
+         __atomic_sub_fetch(&js_threads_idle, 1, __ATOMIC_SEQ_CST);
+-        if (u->idle_hard) {
+-            u->idle_hard = false;
++        if (idle & JS_IDLE_HARD)
+             __atomic_sub_fetch(&js_threads_idle_hard, 1, __ATOMIC_SEQ_CST);
+-        }
+     }
+ }
+ 
+-/* Puts a thread on the counts. Called with its wakeup's mutex held. */
++/* Puts the calling thread on the counts. A waker taking it off before the
++   counts are raised leaves them as they were, as if it never waited. */
+ static void js_wakeup_idle(JSWakeup *u, bool hard)
+ {
+-    u->idle = true;
+-    u->idle_hard = hard;
++    __atomic_store_n(&u->idle, JS_IDLE | (hard ? JS_IDLE_HARD : 0), __ATOMIC_SEQ_CST);
+     if (hard)
+         __atomic_add_fetch(&js_threads_idle_hard, 1, __ATOMIC_SEQ_CST);
+-    if (__atomic_add_fetch(&js_threads_idle, 1, __ATOMIC_SEQ_CST) ==
++    __atomic_add_fetch(&js_threads_idle, 1, __ATOMIC_SEQ_CST);
++}
++
++/* After js_wakeup_idle, once nothing pending can wake the thread: a signal
++   from now on takes it off the counts first. */
++static void js_wakeup_check(JSWakeup *u)
++{
++    if (__atomic_load_n(&u->idle, __ATOMIC_SEQ_CST) &&
++        __atomic_load_n(&js_threads_idle, __ATOMIC_SEQ_CST) ==
+         __atomic_load_n(&js_threads_total, __ATOMIC_SEQ_CST) &&
+         !__atomic_load_n(&js_deadlock_check_off, __ATOMIC_SEQ_CST))
+         js_all_asleep();
+@@ -3402,19 +3407,21 @@
+    waits for is MessagePorts. */
+ static void js_wakeup_wait(JSWakeup *u, int timeout_ms, bool alone, bool ports_only)
+ {
+-    js_mutex_lock(&u->mutex);
+-    if (!u->pending) {
+-        if (timeout_ms < 0) {
+-            if (alone)
+-                js_wakeup_idle(u, !ports_only);
+-            js_cond_wait(&u->cond, &u->mutex);
+-        } else {
+-            js_cond_timedwait(&u->cond, &u->mutex, (uint64_t)timeout_ms * 1000000);
+-        }
++    int none = JS_WAKEUP_NONE;
++    if (__atomic_exchange_n(&u->state, JS_WAKEUP_NONE, __ATOMIC_SEQ_CST) == JS_WAKEUP_PENDING)
++        return;
++    bool counted = timeout_ms < 0 && alone;
++    if (counted)
++        js_wakeup_idle(u, !ports_only);
++    if (__atomic_compare_exchange_n(&u->state, &none, JS_WAKEUP_SLEEPING, false,
++                                    __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
++        if (counted)
++            js_wakeup_check(u);
++        __builtin_wasm_memory_atomic_wait32(&u->state, JS_WAKEUP_SLEEPING,
++                                            timeout_ms < 0 ? -1 : (int64_t)timeout_ms * 1000000);
+     }
+     js_wakeup_unidle(u); /* woken without a signal */
+-    u->pending = false;
+-    js_mutex_unlock(&u->mutex);
++    __atomic_store_n(&u->state, JS_WAKEUP_NONE, __ATOMIC_SEQ_CST);
+ }
+ 
+ /* An Atomics.wait() with no time limit counts as waiting like a thread
+@@ -3424,27 +3431,23 @@
+     JSWakeup *u = js_this_thread_wakeup;
+     if (!u)
+         return NULL;
+-    js_mutex_lock(&u->mutex);
+     js_wakeup_idle(u, true);
+-    js_mutex_unlock(&u->mutex);
++    js_wakeup_check(u);
+     return u;
+ }
+ 
+ static void js_atomics_woken(void *token)
+ {
+-    JSWakeup *u = token;
+-    js_mutex_lock(&u->mutex);
+-    js_wakeup_unidle(u);
+-    js_mutex_unlock(&u->mutex);
++    js_wakeup_unidle(token);
+ }
+ 
+ static void js_wakeup_signal(JSWakeup *u)
+ {
+-    js_mutex_lock(&u->mutex);
++    /* Off the counts before it can run, so a thread woken but not yet
++       running is not counted. */
+     js_wakeup_unidle(u);
+-    u->pending = true;
+-    js_cond_signal(&u->cond);
+-    js_mutex_unlock(&u->mutex);
++    if (__atomic_exchange_n(&u->state, JS_WAKEUP_PENDING, __ATOMIC_SEQ_CST) == JS_WAKEUP_SLEEPING)
++        __builtin_wasm_memory_atomic_notify(&u->state, 1);
+ }
+ 
+ static int js_waker_init(JSWaker *w)

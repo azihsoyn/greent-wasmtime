@@ -377,6 +377,26 @@ A profile after these changes (arm64) put the round trip at about 9,100 cycles, 
 | Worker `postMessage` round trip | 1.0 µs | 0.7 µs |
 | `await` a settled promise | 76 ns | 72 ns |
 
+### Waking a thread without a lock (`futex-wakeup.patch`, 2026-12-13)
+
+A round trip took the same time on 1 greent worker as on 4 (0.93-0.97 µs against 0.97-1.0 µs), so it is work on one core, not traffic between cores. In a profile on 1 worker, wasi-libc's mutex and condition variable took 16% of the busy time: every message, send and receive that could wake a thread locked that thread's mutex, set a flag and signalled its condition variable, and the waiting thread locked it again.
+
+Each thread now waits on one 32-bit word with `memory.atomic.wait32`. The word is "nothing", "pending" or "sleeping". A wake swaps in "pending" and calls `memory.atomic.notify` only if the old value was "sleeping". A thread about to wait takes a pending wake without sleeping, and otherwise changes "nothing" to "sleeping" with a compare-and-swap before it waits. greent already turns both instructions into its own park and wake.
+
+The deadlock counts left the mutex too. A thread's "idle" flags are taken with an atomic exchange, so the waker and the thread itself can both try. A thread checks whether every thread is idle only once it has changed the word to "sleeping": from then on, any wake takes it off the counts first, so a wake that already came cannot be missed and reported as a deadlock.
+
+Apple M5 Pro, 4 workers, before and after built from the same source, 3 interleaved runs:
+
+| | before | after |
+| --- | --- | --- |
+| round trip between threads | 1.01-1.07 µs | 0.94-1.00 µs |
+| 8 tasks to one receiver (capacity 4) | 0.52-0.55 µs | 0.49 µs |
+| one sender to 8 tasks (capacity 4) | 0.50-0.52 µs | 0.47-0.49 µs |
+| `send` + `recv` on one thread | 0.26-0.27 µs | 0.26-0.27 µs |
+| values from a task to the main thread | 0.41-0.42 µs | 0.41-0.42 µs |
+
+The last two wake no other thread and do not change. The deadlock tests ran 100 times each: the three with a deadlock reported it every time, the three without never did.
+
 ## The speed of one thread
 
 The profile of Octane's raytrace on an arm64 runner showed two loads before every bytecode instruction in LLVM's `JS_CallInternal`. Without `NDEBUG`, quickjs-ng defines `ENABLE_DUMPS`, and the interpreter checks the `JS_DUMP_BYTECODE_STEP` flag before each instruction. Native builds had the same check. `build.sh` (and the CI benchmark, for native too) now removes `ENABLE_DUMPS`; asserts stay.
