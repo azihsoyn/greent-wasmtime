@@ -148,7 +148,8 @@ On an Apple M5 Pro: six `fib(27)` take 80 ms one after another and 16 ms with
 
 `SharedStructType` (`shared-struct.patch`, greent docs/17) makes structs that
 live in greent's shared GC heap: every Worker that gets one reads and writes
-the same object. Run greent with `GREENT_SHARED_STRUCTS=true`; without it
+the same object. It is on by default; with `GREENT_SHARED_STRUCTS=false` (or
+without greent's shared instance, or with `GREENT_LLVM=true`)
 `new SharedStructType` throws a TypeError.
 
 ```js

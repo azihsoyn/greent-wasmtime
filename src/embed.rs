@@ -77,9 +77,10 @@ pub struct Options {
     /// Let Cranelift inline calls within the module (`GREENT_INLINING`).
     pub inlining: bool,
     /// Defines the `greent.ss_*` imports (shared structs for C programs,
-    /// docs/17) with code added to the module (`GREENT_SHARED_STRUCTS`).
-    /// Off, they trap and `ss_available` returns 0: a module with them is a
-    /// GC module, whose threads cost more to run.
+    /// docs/17) with code added to the module (`GREENT_SHARED_STRUCTS`),
+    /// which makes it a GC module. Off, or without the shared instance, they
+    /// trap and `ss_available` returns 0. On by default where the shared GC
+    /// heap can be collected: with the shared instance and epochs, without LLVM.
     pub shared_structs: bool,
     /// Bytes the guest's memory may grow to; `memory.grow` past it returns
     /// -1. `None`: up to the module's maximum.
@@ -137,7 +138,7 @@ impl Default for Options {
             perf_map: false,
             tuning: Tuning::default(),
             inlining: false,
-            shared_structs: false,
+            shared_structs: SHARED_INSTANCE_SUPPORTED,
             max_memory_size: None,
             configure: None,
         }
@@ -203,7 +204,10 @@ impl Options {
             perf_map: cfg!(feature = "perf-map") && env_flag("GREENT_PERF_MAP", d.perf_map)?,
             tuning,
             inlining: env_flag("GREENT_INLINING", d.inlining)?,
-            shared_structs: env_flag("GREENT_SHARED_STRUCTS", d.shared_structs)?,
+            shared_structs: env_flag(
+                "GREENT_SHARED_STRUCTS",
+                tuning.shared_instance && epoch && !(cfg!(feature = "llvm") && env_flag("GREENT_LLVM", d.llvm)?),
+            )?,
             max_memory_size: d.max_memory_size,
             configure: None,
         })
@@ -453,7 +457,7 @@ impl Program {
     /// `wasm` may also be WAT text.
     #[cfg(feature = "compiler")]
     pub fn new(options: &Options, wasm: &[u8]) -> wasmtime::Result<Program> {
-        let rewritten = rewrite_input(wasm, options.shared_structs)?;
+        let rewritten = rewrite_input(wasm, options.shared_structs && options.tuning.shared_instance)?;
         let analysis = Analysis::of(&rewritten);
         let options = &analysis.options(options);
         let mut tuning = options.tuning;
@@ -483,7 +487,7 @@ impl Program {
 
     #[cfg(feature = "compiler")]
     fn precompile_inner(options: &Options, wasm: &[u8], target: Option<&str>) -> wasmtime::Result<Vec<u8>> {
-        let rewritten = rewrite_input(wasm, options.shared_structs)?;
+        let rewritten = rewrite_input(wasm, options.shared_structs && options.tuning.shared_instance)?;
         let analysis = Analysis::of(&rewritten);
         let options = &analysis.options(options);
         let mut tuning = options.tuning;
@@ -567,11 +571,6 @@ impl Program {
             && options.epoch
             && (!options.async_preemption || module.has_gc_safepoints())
             && !options.llvm;
-        // A handoff resumes other stores' fibers inside one poll, where the
-        // collection's gate counts a thread's task (runtime.rs, `GcGate`).
-        if tuning.collect_shared_gc_heap {
-            tuning.handoff = false;
-        }
         if reuse_needs_reset && !tuning.shared_instance {
             tuning.reuse_instances = false;
         }

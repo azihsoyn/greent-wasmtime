@@ -154,4 +154,9 @@ apply . cranelift-remat-loop-exit.patch
 # Writing a shared table keeps the module's tables shared by its threads
 # (docs/17): only writes to unshared tables make them per thread.
 apply . wasmtime-shared-table-writes.patch
+# A GC safepoint site passes no argument: its trampoline reads the vmctx from
+# the pinned store context (VMStoreContext::safepoint_vmctx, past the 255 bytes
+# that u8 field offsets reached, so they are u16). A function that calls
+# nothing has no site at its entry (docs/17).
+apply . wasmtime-gc-safepoint-sites-light.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"

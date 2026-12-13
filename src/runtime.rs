@@ -971,8 +971,10 @@ impl Shared {
 ///
 /// A store between the two (its fiber suspending or resuming) is counted as
 /// running: Wasmtime moves the activation between the store context and the
-/// fiber then. Fiber handoff, which resumes other stores' fibers inside one
-/// poll, is off in such runs.
+/// fiber then. A fiber handoff resumes other stores' fibers inside one poll:
+/// they run within that poll's count, each records how it parks in its own
+/// task's cell (`park_as`), and a handoff goes only to a store parked out of
+/// wasm and never while a collection is pending.
 ///
 /// A store polled on a thread that is not one of the executor's workers (the
 /// component's own store, on tokio) may instead block its OS thread for a
@@ -1019,6 +1021,7 @@ struct GateWakers {
 
 /// How a thread's task last stopped being polled.
 #[derive(Clone, Copy, PartialEq, Default)]
+#[repr(u8)]
 enum Park {
     /// Out of wasm, at a place with stack maps, or done.
     #[default]
@@ -1032,13 +1035,42 @@ enum Park {
     Collecting,
 }
 
+impl Park {
+    fn from_u8(v: u8) -> Park {
+        match v {
+            1 => Park::Unsafe,
+            2 => Park::Collecting,
+            _ => Park::Safe,
+        }
+    }
+}
+
+/// Where a thread's task records how its store last parked. A fiber handoff
+/// runs other stores inside one poll, so each store has its own.
+type ParkCell = std::sync::atomic::AtomicU8;
+
+/// Records how the store running on this OS thread is about to park: for the
+/// poll that ends with it (`PARK`) and for its own task (`CURRENT_PARK`).
+fn park_as(park: Park) {
+    PARK.set(park);
+    let cell = CURRENT_PARK.get();
+    if !cell.is_null() {
+        // SAFETY: `gated` and the handoff pick set it to a task's cell, which
+        // lives as long as the task; cleared when the poll ends.
+        unsafe { (*cell).store(park as u8, Ordering::Relaxed) };
+    }
+}
+
 thread_local! {
     /// This OS thread is polling a thread's task.
     static POLLING_THREAD_TASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The poll of a thread's task on this OS thread is counted in `GcGate::in_wasm`.
     static COUNTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// How the task being polled on this OS thread suspends, if it does.
+    /// How the store whose suspension ends this OS thread's poll suspends, if
+    /// it does (after fiber handoffs, not always the polled task's).
     static PARK: std::cell::Cell<Park> = const { std::cell::Cell::new(Park::Safe) };
+    /// The park cell of the store running on this OS thread.
+    static CURRENT_PARK: std::cell::Cell<*const ParkCell> = const { std::cell::Cell::new(std::ptr::null()) };
     /// The gate of the task being polled on this OS thread.
     static CURRENT_GATE: std::cell::Cell<*const GcGate> = const { std::cell::Cell::new(std::ptr::null()) };
     /// The store polled on this OS thread blocks it for collections (`gated_blocking`).
@@ -1166,7 +1198,7 @@ impl GcGate {
                 return Poll::Ready(());
             }
             wakers.collector = Some(cx.waker().clone());
-            PARK.set(Park::Collecting);
+            park_as(Park::Collecting);
             Poll::Pending
         })
         .await;
@@ -1213,7 +1245,7 @@ impl GcGate {
         }
         // Stays counted while parked; a collection that starts meanwhile
         // waits for it to reach a safepoint.
-        PARK.set(Park::Unsafe);
+        park_as(Park::Unsafe);
         true
     }
 }
@@ -1317,9 +1349,10 @@ fn block_here<F: Future>(future: F) -> F::Output {
 /// while it is polled.
 async fn gated<F: Future>(gate: &GcGate, task: F) -> F::Output {
     let mut task = std::pin::pin!(task);
-    let mut parked = Park::Safe;
+    let cell = ParkCell::new(Park::Safe as u8);
+    let cell = &cell;
     std::future::poll_fn(|cx| {
-        match parked {
+        match Park::from_u8(cell.load(Ordering::Relaxed)) {
             Park::Safe => {
                 if !gate.try_enter(cx.waker()) {
                     return Poll::Pending;
@@ -1333,10 +1366,17 @@ async fn gated<F: Future>(gate: &GcGate, task: F) -> F::Output {
         POLLING_THREAD_TASK.set(true);
         CURRENT_GATE.set(gate);
         PARK.set(Park::Safe);
+        cell.store(Park::Safe as u8, Ordering::Relaxed);
+        CURRENT_PARK.set(cell);
+        crate::executor::set_green_tag(cell as *const ParkCell as usize);
         let poll = task.as_mut().poll(cx);
         POLLING_THREAD_TASK.set(false);
-        parked = if poll.is_pending() { PARK.get() } else { Park::Safe };
-        if COUNTED.replace(false) && parked != Park::Unsafe {
+        CURRENT_PARK.set(std::ptr::null());
+        // The store that suspended last (this task's or, after handoffs,
+        // another's, which keeps its own record) holds the count if a signal
+        // parked it inside wasm.
+        let last = if poll.is_pending() { PARK.get() } else { Park::Safe };
+        if COUNTED.replace(false) && last != Park::Unsafe {
             gate.leave();
         }
         poll
@@ -1972,10 +2012,31 @@ fn suspend<R>(
         gate.count_here();
     }
     if caller.data().shared.tuning.handoff {
-        // SAFETY: `pick_handoff` only returns parked green threads that this
-        // worker owns until the current poll returns, with a Context that
-        // stays valid while they run.
-        unsafe { caller.block_on_poll_handoff(poll, crate::executor::pick_handoff) }
+        let Some(gate) = caller.data().shared.gc_gate.as_deref() else {
+            // SAFETY: `pick_handoff` only returns parked green threads that
+            // this worker owns until the current poll returns, with a Context
+            // that stays valid while they run.
+            return unsafe { caller.block_on_poll_handoff(poll, crate::executor::pick_handoff) };
+        };
+        // With collections, only to a store parked out of wasm, and not while
+        // one is pending; the target runs within this poll's count and keeps
+        // its own park record.
+        let gate = gate as *const GcGate as usize;
+        let pick = move || {
+            // SAFETY: the gate lives in the run's `Shared`, which outlives it.
+            let gate = unsafe { &*(gate as *const GcGate) };
+            if gate.pending.load(Ordering::SeqCst) {
+                return None;
+            }
+            let (target, cx, tag) = crate::executor::pick_handoff_if(|tag| {
+                // SAFETY: a nonzero tag is the cell of a live task (`gated`).
+                tag != 0 && Park::from_u8(unsafe { (*(tag as *const ParkCell)).load(Ordering::Relaxed) }) == Park::Safe
+            })?;
+            CURRENT_PARK.set(tag as *const ParkCell);
+            Some((target, cx))
+        };
+        // SAFETY: as above.
+        unsafe { caller.block_on_poll_handoff(poll, pick) }
     } else {
         caller.block_on_poll(poll)
     }

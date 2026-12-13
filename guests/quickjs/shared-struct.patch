@@ -35,7 +35,7 @@
          free(sab);
      }
  #if defined(USE_WORKER) && defined(__wasi__)
-@@ -6982,11 +6996,1013 @@
+@@ -6982,11 +6996,1025 @@
      JS_SetConstructor(ctx, mp, proto);
      JS_FreeValue(ctx, proto);
      return mp;
@@ -44,7 +44,7 @@
 +/* Shared structs: objects in greent's shared GC heap (greent docs/17), which
 +   every thread reads and writes. The program holds one by a handle, an
 +   element of a shared table, through the greent.ss_* imports; greent adds
-+   their code to the module when it runs with GREENT_SHARED_STRUCTS=true. A
++   their code to the module unless GREENT_SHARED_STRUCTS=false. A
 +   field holds undefined, null, a boolean, a number, a string or a shared
 +   struct.
 +
@@ -120,8 +120,8 @@
 +        js_ss_id = js_ss_id_end - SS_IDS;
 +    }
 +    return js_ss_id++;
- }
- 
++}
++
 +/* Freed JSSSRef blocks, for this thread's next ones: malloc's lock, which
 +   every thread shares, made creating structs in several threads at once
 +   about 40 times slower. A block may come back to another thread than the
@@ -157,8 +157,8 @@
 +            return -1;
 +    }
 +    return js_ss_local[--js_ss_local_len];
-+}
-+
+ }
+ 
 +/* Every handle is in js_ss_free's capacity, so this never allocates. */
 +static void js_ss_unhandle(int32_t h)
 +{
@@ -665,7 +665,7 @@
 +    if (JS_IsUndefined(new_target))
 +        return JS_ThrowTypeError(ctx, "SharedStructType must be called with new");
 +    if (!ss_available())
-+        return JS_ThrowTypeError(ctx, "SharedStructType needs greent's shared GC heap: run greent with GREENT_SHARED_STRUCTS=true");
++        return JS_ThrowTypeError(ctx, "SharedStructType needs greent's shared GC heap, which is off with GREENT_SHARED_STRUCTS=false, GREENT_SHARED_INSTANCE=false or GREENT_LLVM=true");
 +    if (JS_GetLength(ctx, names, &n) < 0)
 +        return JS_EXCEPTION;
 +    if (n > 0x7fff)
@@ -729,9 +729,7 @@
 +}
 +
 +/* Atomics.load, store, exchange and compareExchange on a shared struct's
-+   field: Atomics(struct, fieldName, ...). Anything else goes to the
-+   original function (data[0]). */
-+enum { SS_ATOMICS_LOAD, SS_ATOMICS_STORE, SS_ATOMICS_EXCHANGE, SS_ATOMICS_CAS };
++   field: Atomics(struct, fieldName, ...), through JS_SetAtomicsHook. */
 +
 +static int32_t js_ss_val(JSContext *ctx, JSThreadState *ts, int i)
 +{
@@ -762,8 +760,7 @@
 +    return i;
 +}
 +
-+static JSValue js_ss_atomics(JSContext *ctx, JSValueConst this_val, int argc,
-+                             JSValueConst *argv, int magic, JSValueConst *data)
++static JSValue js_ss_atomics(JSContext *ctx, int argc, JSValueConst *argv, int magic)
 +{
 +    JSThreadState *ts = js_get_thread_state(JS_GetRuntime(ctx));
 +    JSSSRef *ref = argc > 0 ? JS_GetOpaque(argv[0], ts->ss_class_id) : NULL;
@@ -772,23 +769,23 @@
 +    int32_t dst, vh, eh;
 +    int i, kind;
 +    if (!ref)
-+        return JS_Call(ctx, data[0], this_val, argc, argv);
++        return JS_UNINITIALIZED;
 +    if (ref->layout < 0)
 +        return JS_ThrowTypeError(ctx, "Atomics: not a shared struct");
 +    i = js_ss_field_index(ctx, ref, argc > 1 ? argv[1] : JS_UNDEFINED);
 +    if (i < 0)
 +        return JS_EXCEPTION;
-+    if (magic == SS_ATOMICS_STORE) {
++    if (magic == JS_ATOMICS_HOOK_STORE) {
 +        JSValue r = js_ss_set(ctx, ts, ref, i, v);
 +        return JS_IsException(r) ? r : JS_DupValue(ctx, v);
 +    }
 +    if ((dst = js_ss_scratch(ctx, ts)) < 0)
 +        return JS_EXCEPTION;
 +    switch (magic) {
-+    case SS_ATOMICS_LOAD:
++    case JS_ATOMICS_HOOK_LOAD:
 +        kind = ss_get(ref->handle, i, &out, dst);
 +        break;
-+    case SS_ATOMICS_EXCHANGE:
++    case JS_ATOMICS_HOOK_EXCHANGE:
 +        if ((vh = js_ss_val(ctx, ts, 0)) < 0 || js_ss_value(ctx, ts, v, vh) < 0)
 +            return JS_EXCEPTION;
 +        kind = ss_xchg(ref->handle, i, vh, &out, dst);
@@ -1015,28 +1012,43 @@
 +
 +/* With greent's shared GC heap: Atomics on shared structs, Atomics.Mutex
 +   and Atomics.Condition. Without it Atomics stays as it is. */
-+static void js_ss_add_atomics(JSContext *ctx, JSValueConst global)
++/* Adds Mutex and Condition to Atomics. */
++static void js_ss_lock_classes(JSContext *ctx, JSValueConst atomics)
 +{
-+    static const char *const names[] = { "load", "store", "exchange", "compareExchange" };
-+    static const int lengths[] = { 2, 3, 3, 4 };
-+    JSValue atomics;
-+    if (!ss_available())
-+        return;
-+    atomics = JS_GetPropertyStr(ctx, global, "Atomics");
-+    if (!JS_IsObject(atomics)) {
-+        JS_FreeValue(ctx, atomics);
-+        return;
-+    }
-+    for (int i = 0; i < 4; i++) {
-+        JSValue orig = JS_GetPropertyStr(ctx, atomics, names[i]);
-+        JSValue f = JS_NewCFunctionData2(ctx, js_ss_atomics, names[i], lengths[i], i, 1, &orig);
-+        JS_FreeValue(ctx, orig);
-+        JS_DefinePropertyValueStr(ctx, atomics, names[i], f, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
-+    }
 +    JS_DefineLazyProperty(ctx, atomics, "Mutex", js_ss_mutex_init,
 +                          JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
 +    JS_DefineLazyProperty(ctx, atomics, "Condition", js_ss_cond_init,
 +                          JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
++}
++
++static JSValue js_ss_atomics_init(JSContext *ctx)
++{
++    JSValue atomics = JS_GetLazyAtomics(ctx);
++    if (JS_IsObject(atomics))
++        js_ss_lock_classes(ctx, atomics);
++    return atomics;
++}
++
++/* Creating Atomics creates every typed array too, so a context that does not
++   read it does not pay for it. */
++static void js_ss_add_atomics(JSContext *ctx, JSValueConst global)
++{
++    JSValue atomics;
++    if (!ss_available())
++        return;
++    JS_SetAtomicsHook(JS_GetRuntime(ctx), js_ss_atomics);
++    if (JS_AtomicsPending(ctx)) {
++        /* deleting the lazy binding does not create Atomics */
++        JSAtom name = JS_NewAtom(ctx, "Atomics");
++        JS_DeleteProperty(ctx, global, name, 0);
++        JS_FreeAtom(ctx, name);
++        JS_DefineLazyProperty(ctx, global, "Atomics", js_ss_atomics_init,
++                              JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
++        return;
++    }
++    atomics = JS_GetPropertyStr(ctx, global, "Atomics");
++    if (JS_IsObject(atomics))
++        js_ss_lock_classes(ctx, atomics);
 +    JS_FreeValue(ctx, atomics);
 +}
 +
@@ -1049,7 +1061,7 @@
      JS_DefineLazyProperty(ctx, global, "MessageChannel", js_message_channel_init,
                            JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
      JS_DefineLazyProperty(ctx, global, "MessagePort", js_message_port_init,
-@@ -8026,6 +9042,16 @@
+@@ -8026,6 +9054,16 @@
  static void js_std_finalize(JSRuntime *rt, void *arg)
  {
      JSThreadState *ts = arg;
@@ -1066,7 +1078,7 @@
      js_set_thread_state(rt, NULL);
      js_free_rt(rt, ts);
  }
-@@ -8081,6 +9107,11 @@
+@@ -8081,6 +9119,11 @@
      JS_NewClassID(rt, &ts->broadcast_class_id);
      JS_NewClass(rt, ts->broadcast_class_id, &js_broadcast_class);
      JS_SetSharedObjectClass(rt, ts->port_class_id, js_port_make);
@@ -1078,3 +1090,94 @@
  #endif
  
      js_set_thread_state(rt, ts);
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -366,6 +366,7 @@
+ } JSClass;
+ 
+ struct JSRuntime {
++    JSAtomicsHook *atomics_hook; /* greent: JS_SetAtomicsHook */
+     JSMallocFunctions mf;
+     JSMallocState malloc_state;
+     JSArenaState arena_state;
+@@ -3111,6 +3112,26 @@
+     }
+     ctx->global_obj = global_obj;
+     return ret;
++}
++
++void JS_SetAtomicsHook(JSRuntime *rt, JSAtomicsHook *hook)
++{
++    rt->atomics_hook = hook;
++}
++
++/* greent: whether Atomics (with the typed arrays) is still to be created */
++int JS_AtomicsPending(JSContext *ctx)
++{
++    return (ctx->lazy_pending >> JS_LAZY_TYPED_ARRAYS) & 1;
++}
++
++/* greent: the Atomics object, created now if pending, without reading the
++   global binding (which a JS_DefineLazyProperty may have replaced) */
++JSValue JS_GetLazyAtomics(JSContext *ctx)
++{
++    if (js_lazy_intrinsics_init(ctx, JS_LAZY_TYPED_ARRAYS))
++        return JS_EXCEPTION;
++    return JS_GetPropertyStr(ctx, ctx->lazy_globals, "Atomics");
+ }
+ 
+ /* Creates the intrinsics that class_id belongs to if they are pending. */
+@@ -62981,6 +63002,17 @@
+     JSObject *p;
+     JSValue ret;
+ 
++    if (JS_VALUE_GET_TAG(argv[0]) == JS_TAG_OBJECT && ctx->rt->atomics_hook &&
++        !is_typed_array(JS_VALUE_GET_OBJ(argv[0])->class_id) &&
++        (op == ATOMICS_OP_LOAD || op == ATOMICS_OP_EXCHANGE ||
++         op == ATOMICS_OP_COMPARE_EXCHANGE)) {
++        ret = ctx->rt->atomics_hook(ctx, argc, argv,
++                                    op == ATOMICS_OP_LOAD ? JS_ATOMICS_HOOK_LOAD :
++                                    op == ATOMICS_OP_EXCHANGE ? JS_ATOMICS_HOOK_EXCHANGE :
++                                    JS_ATOMICS_HOOK_COMPARE_EXCHANGE);
++        if (!JS_IsUninitialized(ret))
++            return ret;
++    }
+     p = js_atomics_get_buf(ctx, argv[0], argv[1], NULL, &idx, 0);
+     if (!p)
+         return JS_EXCEPTION;
+@@ -63127,6 +63159,12 @@
+     JSObject *p;
+     JSValue ret;
+ 
++    if (JS_VALUE_GET_TAG(argv[0]) == JS_TAG_OBJECT && ctx->rt->atomics_hook &&
++        !is_typed_array(JS_VALUE_GET_OBJ(argv[0])->class_id)) {
++        ret = ctx->rt->atomics_hook(ctx, argc, argv, JS_ATOMICS_HOOK_STORE);
++        if (!JS_IsUninitialized(ret))
++            return ret;
++    }
+     p = js_atomics_get_buf(ctx, argv[0], argv[1], NULL, &idx, 0);
+     if (!p)
+         return JS_EXCEPTION;
+--- a/quickjs.h
++++ b/quickjs.h
+@@ -954,6 +954,20 @@
+ typedef JSValue JSLazyPropertyInit(JSContext *ctx);
+ JS_EXTERN int JS_DefineLazyProperty(JSContext *ctx, JSValueConst obj, const char *name,
+                                     JSLazyPropertyInit *init, int flags);
++/* greent: Atomics.load, store, exchange and compareExchange call the hook
++   when their first argument is an object but not a typed array; a result of
++   JS_UNINITIALIZED goes on as without the hook. */
++enum {
++    JS_ATOMICS_HOOK_LOAD,
++    JS_ATOMICS_HOOK_STORE,
++    JS_ATOMICS_HOOK_EXCHANGE,
++    JS_ATOMICS_HOOK_COMPARE_EXCHANGE,
++};
++typedef JSValue JSAtomicsHook(JSContext *ctx, int argc, JSValueConst *argv, int op);
++JS_EXTERN void JS_SetAtomicsHook(JSRuntime *rt, JSAtomicsHook *hook);
++/* greent: see quickjs.c */
++JS_EXTERN int JS_AtomicsPending(JSContext *ctx);
++JS_EXTERN JSValue JS_GetLazyAtomics(JSContext *ctx);
+ JS_EXTERN JSValue JS_NewObjectFrom(JSContext *ctx, int count,
+                                    const JSAtom *props,
+                                    const JSValue *values);
