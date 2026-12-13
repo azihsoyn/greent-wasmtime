@@ -433,6 +433,15 @@ fn main() -> wasmtime::Result<()> {
             s.notify_calls.load(Ordering::Relaxed),
             s.thread_instances_created.load(Ordering::Relaxed),
         );
+        if let Some(gate) = &shared.gc_gate {
+            let ms = |ns: &std::sync::atomic::AtomicU64| ns.load(Ordering::Relaxed) as f64 / 1e6;
+            eprintln!(
+                "greent: gc collections={} stopping={:.1}ms collecting={:.1}ms",
+                gate.collections.load(Ordering::Relaxed),
+                ms(&gate.stopping_ns),
+                ms(&gate.collecting_ns),
+            );
+        }
         let addrs = s.addrs.lock().unwrap();
         let mut top: Vec<_> = addrs.iter().collect();
         top.sort_by_key(|(_, c)| std::cmp::Reverse(c.waits + c.notifies));

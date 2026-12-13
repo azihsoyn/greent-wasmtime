@@ -422,6 +422,23 @@ worker.postMessage(p);   // the worker reads and writes the same p
 - A JS object holds a handle, kept in a reference-counted block like a channel's, and messages carry the block the way they carry channels. When its last reference goes, the handle is emptied and goes back to a free list that all threads share.
 - Layouts (lists of field names) are registered in a table all threads share. A thread makes a layout's prototype the first time it needs it.
 
+Speed (Apple M5 Pro, one thread, mean of 1 million):
+
+| Operation | Time |
+| --- | --- |
+| writing a field (`p.x = i`) | 33 ns |
+| reading a field | 35 ns |
+| `new P()` | 65 ns |
+| writing a plain object's property (for comparison) | 9 ns |
+
+8 Workers doing 1 million `new P()` each take 82–104 ms (one takes 66 ms). The first version took 4,406 ms, because threads fought over three shared things in the guest:
+
+1. It took a global lock on every `new` to read the field count. The count and the prototype are now kept by the constructor.
+2. It allocated the reference blocks with wasi-libc's `malloc`, whose lock all threads share. Freed blocks are now reused by each thread.
+3. It took handles and ids one at a time from a shared place. Each thread now takes them 64 and 1,024 at a time.
+
+Waking threads that had stopped on those locks kept the scheduler busy (59 s of CPU with 8 threads). After the fixes `shared-struct.js 8 1000000` takes 0.28 s instead of 5.3 s.
+
 In `guests/quickjs/js/shared-struct.js` (`scripts/check.sh`), 8 Workers each write a node of their own into one root struct, with a link back to the root. Each then allocates 1 million garbage structs. Finally the main thread checks every value they wrote (a string, 2^40, 0.5, -0, null, true) and the identities.
 
 ### Collections and stack compaction

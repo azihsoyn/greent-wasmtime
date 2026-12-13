@@ -557,7 +557,7 @@ pub struct Shared {
     /// for every thread (docs/17).
     gc_heap: Option<wasmtime::SharedGcHeap>,
     /// With a collected `gc_heap`: which stores run wasm, for stopping them.
-    gc_gate: Option<Arc<GcGate>>,
+    pub gc_gate: Option<Arc<GcGate>>,
     next_tid: Padded<AtomicI32>,
     /// First reason wins; any thread trapping or calling proc_exit ends the run.
     ending: OnceLock<Ending>,
@@ -995,6 +995,13 @@ pub struct GcGate {
     /// The executor whose compactor must leave the fiber stacks alone while
     /// a collection reads them (`Executor::pause_compaction`).
     executor: std::sync::OnceLock<Arc<Executor>>,
+    /// Collections so far, and nanoseconds spent waiting for the other
+    /// stores to stop and from then to the end of the collection (`--stats`).
+    pub collections: AtomicU64,
+    pub stopping_ns: AtomicU64,
+    pub collecting_ns: AtomicU64,
+    /// When the running collection asked the stores to stop, and when they had.
+    started: Mutex<Option<(std::time::Instant, std::time::Instant)>>,
 }
 
 /// `Module::set_gc_safepoints` or `Component::set_gc_safepoints`.
@@ -1060,6 +1067,10 @@ impl GcGate {
             engine,
             safepoints,
             executor: std::sync::OnceLock::new(),
+            collections: AtomicU64::new(0),
+            stopping_ns: AtomicU64::new(0),
+            collecting_ns: AtomicU64::new(0),
+            started: Mutex::new(None),
         }
     }
 
@@ -1137,6 +1148,7 @@ impl GcGate {
             std::future::poll_fn(|cx| self.enter_here(cx)).await;
             return false;
         }
+        let asked = std::time::Instant::now();
         match &self.safepoints {
             // Threads running wasm stop at their next GC safepoint site; a
             // signal no longer parks them where frames have no stack maps.
@@ -1161,12 +1173,18 @@ impl GcGate {
         if let Some(executor) = self.executor.get() {
             executor.pause_compaction();
         }
+        *self.started.lock().unwrap() = Some((asked, std::time::Instant::now()));
         true
     }
 
     /// After this store's collection: lets the others run, then counts this
     /// one as running again.
     async fn resume(&self) {
+        if let Some((asked, stopped)) = self.started.lock().unwrap().take() {
+            self.collections.fetch_add(1, Ordering::Relaxed);
+            self.stopping_ns.fetch_add((stopped - asked).as_nanos() as u64, Ordering::Relaxed);
+            self.collecting_ns.fetch_add(stopped.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         if let Some(executor) = self.executor.get() {
             executor.resume_compaction();
         }

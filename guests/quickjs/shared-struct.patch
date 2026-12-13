@@ -13,7 +13,27 @@
      JSValue sent_promise; /* a fulfilled Promise of undefined, for sends that are done at once */
  #endif
      JSValue worker_ctor; /* JS_UNDEFINED until the Worker class exists */
-@@ -6982,11 +6988,520 @@
+@@ -5042,6 +5048,8 @@
+ #if defined(USE_WORKER) && defined(__wasi__)
+ static void js_channel_free_shared(void *ptr);
+ static void js_channel_check_reachable(void *ptr, int refs);
++static void js_ss_ref_free(void *ptr);
++static int js_ss_recycle(JSSABHeader *sab);
+ #endif
+ 
+ static void js_sab_free(void *opaque, void *ptr)
+@@ -5054,6 +5062,10 @@
+     if (ref_count == 0) {
+         if (sab->free_func)
+             sab->free_func(sab->buf);
++#if defined(USE_WORKER) && defined(__wasi__)
++        if (sab->free_func == js_ss_ref_free && js_ss_recycle(sab))
++            return;
++#endif
+         free(sab);
+     }
+ #if defined(USE_WORKER) && defined(__wasi__)
+@@ -6982,11 +6994,585 @@
      JS_SetConstructor(ctx, mp, proto);
      JS_FreeValue(ctx, proto);
      return mp;
@@ -72,34 +92,78 @@
 +static int32_t *js_ss_free;
 +static int js_ss_free_len, js_ss_free_size;
 +static int32_t js_ss_next_id;
++/* ids this thread may give, taken SS_IDS at a time */
++#define SS_IDS 1024
++static _Thread_local int32_t js_ss_id, js_ss_id_end;
++
++static int32_t js_ss_new_id(void)
++{
++    if (js_ss_id == js_ss_id_end) {
++        js_ss_id_end = __atomic_add_fetch(&js_ss_next_id, SS_IDS, __ATOMIC_RELAXED) + 1;
++        js_ss_id = js_ss_id_end - SS_IDS;
++    }
++    return js_ss_id++;
++}
++
++/* Freed JSSSRef blocks, for this thread's next ones: malloc's lock, which
++   every thread shares, made creating structs in several threads at once
++   about 40 times slower. A block may come back to another thread than the
++   one that made it; all are the same size. */
++#define SS_POOL 1024
++static _Thread_local JSSABHeader *js_ss_pool[SS_POOL];
++static _Thread_local int js_ss_pool_len;
++
++/* Each thread takes and gives back free handles SS_BATCH at a time, so that
++   threads rarely meet at js_ss_lock. */
++#define SS_BATCH 64
++static _Thread_local int32_t js_ss_local[2 * SS_BATCH];
++static _Thread_local int js_ss_local_len;
 +
 +static int32_t js_ss_handle(void)
 +{
-+    int32_t h = -1;
-+    pthread_mutex_lock(&js_ss_lock);
-+    if (js_ss_free_len == 0) {
-+        int32_t first = ss_grow(SS_GROW);
-+        int32_t *a = first < 0 ? NULL : realloc(js_ss_free, sizeof(*a) * (js_ss_free_size + SS_GROW));
-+        if (a) {
-+            js_ss_free = a;
-+            js_ss_free_size += SS_GROW;
-+            for (int i = SS_GROW - 1; i >= 0; i--)
-+                js_ss_free[js_ss_free_len++] = first + i;
++    if (js_ss_local_len == 0) {
++        pthread_mutex_lock(&js_ss_lock);
++        if (js_ss_free_len < SS_BATCH) {
++            int32_t first = ss_grow(SS_GROW);
++            int32_t *a = first < 0 ? NULL : realloc(js_ss_free, sizeof(*a) * (js_ss_free_size + SS_GROW));
++            if (a) {
++                js_ss_free = a;
++                js_ss_free_size += SS_GROW;
++                for (int i = SS_GROW - 1; i >= 0; i--)
++                    js_ss_free[js_ss_free_len++] = first + i;
++            }
 +        }
++        while (js_ss_local_len < SS_BATCH && js_ss_free_len > 0)
++            js_ss_local[js_ss_local_len++] = js_ss_free[--js_ss_free_len];
++        pthread_mutex_unlock(&js_ss_lock);
++        if (js_ss_local_len == 0)
++            return -1;
 +    }
-+    if (js_ss_free_len > 0)
-+        h = js_ss_free[--js_ss_free_len];
-+    pthread_mutex_unlock(&js_ss_lock);
-+    return h;
++    return js_ss_local[--js_ss_local_len];
 +}
 +
 +/* Every handle is in js_ss_free's capacity, so this never allocates. */
 +static void js_ss_unhandle(int32_t h)
 +{
 +    ss_clear(h);
++    if (js_ss_local_len == 2 * SS_BATCH) {
++        pthread_mutex_lock(&js_ss_lock);
++        while (js_ss_local_len > SS_BATCH)
++            js_ss_free[js_ss_free_len++] = js_ss_local[--js_ss_local_len];
++        pthread_mutex_unlock(&js_ss_lock);
++    }
++    js_ss_local[js_ss_local_len++] = h;
++}
++
++/* At the end of a thread: its spare handles and blocks go back. */
++static void js_ss_thread_end(void)
++{
 +    pthread_mutex_lock(&js_ss_lock);
-+    js_ss_free[js_ss_free_len++] = h;
++    while (js_ss_local_len > 0)
++        js_ss_free[js_ss_free_len++] = js_ss_local[--js_ss_local_len];
 +    pthread_mutex_unlock(&js_ss_lock);
++    while (js_ss_pool_len > 0)
++        free(js_ss_pool[--js_ss_pool_len]);
 +}
 +
 +static void js_ss_ref_free(void *ptr)
@@ -122,8 +186,8 @@
 +        if (ts->ss_map[i].id == 0)
 +            return NULL;
 +    }
-+}
-+
+ }
+ 
 +static int js_ss_insert(JSThreadState *ts, int32_t id, JSObject *obj)
 +{
 +    if ((ts->ss_map_len + 1) * 4 > ts->ss_map_cap * 3) {
@@ -150,8 +214,8 @@
 +    ts->ss_map[i].obj = obj;
 +    ts->ss_map_len++;
 +    return 0;
- }
- 
++}
++
 +/* Removes id, moving back the entries after it (linear probing). */
 +static void js_ss_remove(JSThreadState *ts, int32_t id)
 +{
@@ -238,8 +302,9 @@
 +    return proto;
 +}
 +
-+/* This thread's object for ref, taking ref's reference. */
-+static JSValue js_ss_wrap(JSContext *ctx, JSSSRef *ref)
++/* This thread's object for ref, taking ref's reference. `proto` is the
++   layout's prototype, or undefined to look it up. */
++static JSValue js_ss_wrap(JSContext *ctx, JSSSRef *ref, JSValueConst known_proto)
 +{
 +    JSThreadState *ts = js_get_thread_state(JS_GetRuntime(ctx));
 +    JSObject *found = js_ss_find(ts, ref->id);
@@ -248,7 +313,7 @@
 +        js_sab_free(NULL, ref);
 +        return JS_DupValue(ctx, JS_MKPTR(JS_TAG_OBJECT, found));
 +    }
-+    proto = js_ss_proto(ctx, ref->layout);
++    proto = JS_IsUndefined(known_proto) ? js_ss_proto(ctx, ref->layout) : JS_DupValue(ctx, known_proto);
 +    if (JS_IsException(proto)) {
 +        js_sab_free(NULL, ref);
 +        return proto;
@@ -265,15 +330,32 @@
 +    return obj;
 +}
 +
++static int js_ss_recycle(JSSABHeader *sab)
++{
++    if (js_ss_pool_len == SS_POOL)
++        return 0;
++    js_ss_pool[js_ss_pool_len++] = sab;
++    return 1;
++}
++
 +static JSSSRef *js_ss_new_ref(int32_t handle, int32_t id, int32_t layout)
 +{
-+    JSSSRef *ref = js_sab_alloc(NULL, sizeof(*ref));
-+    if (!ref)
-+        return NULL;
++    JSSABHeader *sab;
++    JSSSRef *ref;
++    if (js_ss_pool_len > 0) {
++        sab = js_ss_pool[--js_ss_pool_len];
++        sab->ref_count = 1;
++        ref = (JSSSRef *)sab->buf;
++    } else {
++        ref = js_sab_alloc(NULL, sizeof(*ref));
++        if (!ref)
++            return NULL;
++        sab = (JSSABHeader *)((uint8_t *)ref - sizeof(JSSABHeader));
++    }
 +    ref->handle = handle;
 +    ref->id = id;
 +    ref->layout = layout;
-+    ((JSSABHeader *)((uint8_t *)ref - sizeof(JSSABHeader)))->free_func = js_ss_ref_free;
++    sab->free_func = js_ss_ref_free;
 +    return ref;
 +}
 +
@@ -281,7 +363,7 @@
 +static JSValue js_ss_make(JSContext *ctx, void *ptr)
 +{
 +    js_sab_dup(NULL, ptr);
-+    return js_ss_wrap(ctx, ptr);
++    return js_ss_wrap(ctx, ptr, JS_UNDEFINED);
 +}
 +
 +static JSSSRef *js_ss_this(JSContext *ctx, JSValueConst this_val, JSValueConst *data)
@@ -347,7 +429,7 @@
 +            return JS_ThrowOutOfMemory(ctx);
 +        }
 +        ts->ss_scratch = -1;
-+        return js_ss_wrap(ctx, child);
++        return js_ss_wrap(ctx, child, JS_UNDEFINED);
 +    }
 +    }
 +}
@@ -432,7 +514,8 @@
 +    return JS_UNDEFINED;
 +}
 +
-+/* new T(): a struct of T's layout, its fields undefined */
++/* new T(): a struct of T's layout, its fields undefined.
++   data: the layout, its field count and its prototype. */
 +static JSValue js_ss_construct(JSContext *ctx, JSValueConst new_target, int argc,
 +                               JSValueConst *argv, int magic, JSValueConst *data)
 +{
@@ -441,26 +524,24 @@
 +    if (JS_IsUndefined(new_target))
 +        return JS_ThrowTypeError(ctx, "a shared struct type must be called with new");
 +    JS_ToInt32(ctx, &layout, data[0]);
-+    pthread_mutex_lock(&js_ss_lock);
-+    n = js_ss_layouts[layout].n;
-+    pthread_mutex_unlock(&js_ss_lock);
++    JS_ToInt32(ctx, &n, data[1]);
 +    h = js_ss_handle();
 +    if (h < 0)
 +        return JS_ThrowOutOfMemory(ctx);
-+    ref = js_ss_new_ref(h, __atomic_add_fetch(&js_ss_next_id, 1, __ATOMIC_RELAXED), layout);
++    ref = js_ss_new_ref(h, js_ss_new_id(), layout);
 +    if (!ref) {
 +        js_ss_unhandle(h);
 +        return JS_ThrowOutOfMemory(ctx);
 +    }
 +    ss_new(ref->id, layout, n, h);
-+    return js_ss_wrap(ctx, ref);
++    return js_ss_wrap(ctx, ref, data[2]);
 +}
 +
 +/* new SharedStructType(fieldNames): a constructor */
 +static JSValue js_ss_type_ctor(JSContext *ctx, JSValueConst new_target, int argc,
 +                               JSValueConst *argv)
 +{
-+    JSValue names = argv[0], ctor, proto, lay;
++    JSValue names = argv[0], ctor, proto;
 +    int64_t n;
 +    char **list;
 +    int32_t layout;
@@ -507,12 +588,16 @@
 +    layout = js_ss_layout_count++;
 +    js_ss_layouts[layout] = (JSSSLayout){ (int)n, list };
 +    pthread_mutex_unlock(&js_ss_lock);
-+    lay = JS_NewInt32(ctx, layout);
-+    ctor = JS_NewCFunctionData2(ctx, js_ss_construct, "SharedStruct", 0, 0, 1, &lay);
 +    proto = js_ss_proto(ctx, layout);
-+    if (JS_IsException(proto)) {
-+        JS_FreeValue(ctx, ctor);
++    if (JS_IsException(proto))
 +        return proto;
++    {
++        JSValueConst data[3] = { JS_NewInt32(ctx, layout), JS_NewInt32(ctx, (int32_t)n), proto };
++        ctor = JS_NewCFunctionData2(ctx, js_ss_construct, "SharedStruct", 0, 0, 3, data);
++    }
++    if (JS_IsException(ctor)) {
++        JS_FreeValue(ctx, proto);
++        return ctor;
 +    }
 +    JS_SetConstructorBit(ctx, ctor, true);
 +    JS_SetConstructor(ctx, ctor, proto);
@@ -534,7 +619,7 @@
      JS_DefineLazyProperty(ctx, global, "MessageChannel", js_message_channel_init,
                            JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
      JS_DefineLazyProperty(ctx, global, "MessagePort", js_message_port_init,
-@@ -8026,6 +8541,12 @@
+@@ -8026,6 +8612,13 @@
  static void js_std_finalize(JSRuntime *rt, void *arg)
  {
      JSThreadState *ts = arg;
@@ -543,11 +628,12 @@
 +    free(ts->ss_map);
 +    if (ts->ss_scratch >= 0)
 +        js_ss_unhandle(ts->ss_scratch);
++    js_ss_thread_end();
 +#endif
      js_set_thread_state(rt, NULL);
      js_free_rt(rt, ts);
  }
-@@ -8081,6 +8602,10 @@
+@@ -8081,6 +8674,10 @@
      JS_NewClassID(rt, &ts->broadcast_class_id);
      JS_NewClass(rt, ts->broadcast_class_id, &js_broadcast_class);
      JS_SetSharedObjectClass(rt, ts->port_class_id, js_port_make);
