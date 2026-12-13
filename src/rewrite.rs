@@ -23,10 +23,11 @@
 //! The guest's `__stack_pointer` global is exported as `STACK_POINTER_EXPORT`
 //! so the host can tell how much of a waiting thread's stack is in use.
 //!
-//! A module that imports `greent.ss_*` (shared structs for C guests, docs/17)
-//! gets the functions of `src/shared_struct.wat` with their types and shared
-//! table, and its calls to those imports call them instead. The imports stay
-//! (the host defines them as traps), so no index moves.
+//! With `shared_structs`, a module that imports `greent.ss_*` (shared structs
+//! for C guests, docs/17) gets the functions of `src/shared_struct.wat` with
+//! their types and shared table, and its calls to those imports call them
+//! instead. The imports stay (the host defines them as traps), so no index
+//! moves.
 
 use wasm_encoder::reencode::{Error, Reencode};
 use wasm_encoder::{EntityType, Function, Instruction, ValType};
@@ -628,7 +629,10 @@ pub struct Rewritten {
 }
 
 /// Rewrites the module (see the module docs).
-pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<Rewritten> {
+/// With `shared_structs`, a module that imports `greent.ss_*` gets
+/// `src/shared_struct.wat` (see the module docs); without it, the imports
+/// stay plain imports.
+pub fn rewrite(wasm: &[u8], shared_structs: bool) -> wasmtime::Result<Rewritten> {
     // The rewrite indexes by what the module declares, and could turn an
     // invalid module into a valid one (a wait with no memory into a call):
     // only valid input goes on. Wasmtime then checks its own feature set.
@@ -820,7 +824,7 @@ pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<Rewritten> {
     }
     // The library's functions go after the throw helpers, its types after
     // the host imports' and its table after the module's.
-    let (library, library_calls) = if ss_imports.is_empty() {
+    let (library, library_calls) = if ss_imports.is_empty() || !shared_structs {
         (None, std::collections::HashMap::new())
     } else {
         if memory64.first() == Some(&true) {

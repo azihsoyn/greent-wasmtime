@@ -385,7 +385,9 @@ On the shared instance, a module that writes its tables keeps them per thread (d
 
 ## Shared structs from C programs (`greent.ss_*`, 2026-12-13)
 
-A C program cannot write GC instructions. When a module imports `greent.ss_*`, the rewrite (`src/rewrite.rs`) adds the functions, types and shared table of `src/shared_struct.wat` to it, and its calls to those imports call the added functions instead. The imports stay, defined by greent as functions that trap, so no function index moves.
+A C program cannot write GC instructions. With `GREENT_SHARED_STRUCTS=true`, when a module imports `greent.ss_*`, the rewrite (`src/rewrite.rs`) adds the functions, types and shared table of `src/shared_struct.wat` to it, and its calls to those imports call the added functions instead. The imports stay, defined by greent as functions that trap, so no function index moves.
+
+It is off by default. The added code makes the module a GC module, whose threads cost more to run even when no shared struct is used (a QuickJS channel round trip goes from 0.96 µs to 1.46 µs). Off, `ss_available` returns 0 and the other `ss_*` trap.
 
 - The program holds a struct by a handle, an element of the shared table. It gets handles with `ss_grow` and empties one with `ss_clear` when done.
 - `ss_new(id, layout, field count, handle)` makes a struct. `id` and `layout` are numbers the program chooses; `ss_id`, `ss_layout` and `ss_len` read them.
@@ -405,6 +407,28 @@ A C program cannot write GC instructions. When a module imports `greent.ss_*`, t
 4. reads the child again through the root.
 
 The main thread then checks a string. With 5 times the garbage the peak RSS stays at 1.1 GB.
+
+### QuickJS's `SharedStructType` (`guests/quickjs/shared-struct.patch`)
+
+```js
+const Point = new SharedStructType(["x", "y"]);
+const p = new Point();   // fields are undefined
+p.x = 1;
+worker.postMessage(p);   // the worker reads and writes the same p
+```
+
+- The fields are accessors on the prototype, and a struct is not extensible. Storing a symbol, a BigInt or a plain object throws a TypeError.
+- Each thread keeps one JS object per struct (a table by the struct's id), so the same struct is `===` whether it was read from a field or received in a message.
+- A JS object holds a handle, kept in a reference-counted block like a channel's, and messages carry the block the way they carry channels. When its last reference goes, the handle is emptied and goes back to a free list that all threads share.
+- Layouts (lists of field names) are registered in a table all threads share. A thread makes a layout's prototype the first time it needs it.
+
+In `guests/quickjs/js/shared-struct.js` (`scripts/check.sh`), 8 Workers each write a node of their own into one root struct, with a link back to the root. Each then allocates 1 million garbage structs. Finally the main thread checks every value they wrote (a string, 2^40, 0.5, -0, null, true) and the identities.
+
+### Collections and stack compaction
+
+greent compacts the fiber stack of a thread that has been parked for a while: it copies the live part to the heap and returns the pages to the OS (`GREENT_COMPACT_MS`). A collection reads the frames on parked threads' stacks and updates their references. On a compacted stack it read the returned pages (zeros) and crashed: every time a collection ran while QuickJS Workers waited.
+
+Now, once a collection has stopped every thread, it first copies every compacted stack back, then traces the roots (`Executor::pause_compaction`). Nothing is compacted until the collection ends. A lock per stack keeps the compactor, a worker restoring a stack before running it, and the collection apart.
 
 ## What is left
 

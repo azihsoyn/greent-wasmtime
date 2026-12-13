@@ -992,6 +992,9 @@ pub struct GcGate {
     /// has no epoch checks (async preemption). Without it, epoch checks stop
     /// the threads.
     safepoints: Option<SafepointPatcher>,
+    /// The executor whose compactor must leave the fiber stacks alone while
+    /// a collection reads them (`Executor::pause_compaction`).
+    executor: std::sync::OnceLock<Arc<Executor>>,
 }
 
 /// `Module::set_gc_safepoints` or `Component::set_gc_safepoints`.
@@ -1056,7 +1059,13 @@ impl GcGate {
             collected: std::sync::Condvar::new(),
             engine,
             safepoints,
+            executor: std::sync::OnceLock::new(),
         }
+    }
+
+    /// The executor that runs the gated stores, if it compacts stacks.
+    pub fn set_executor(&self, executor: Arc<Executor>) {
+        let _ = self.executor.set(executor);
     }
 
     /// Counts a poll as running wasm, unless a collection is pending: then
@@ -1149,12 +1158,18 @@ impl GcGate {
             Poll::Pending
         })
         .await;
+        if let Some(executor) = self.executor.get() {
+            executor.pause_compaction();
+        }
         true
     }
 
     /// After this store's collection: lets the others run, then counts this
     /// one as running again.
     async fn resume(&self) {
+        if let Some(executor) = self.executor.get() {
+            executor.resume_compaction();
+        }
         if let Some(patch) = &self.safepoints {
             patch(false).expect("patching out GC safepoints");
         }
@@ -2169,6 +2184,9 @@ fn launch(
 
     if let (Some(heap), Some(gate)) = (&shared.gc_heap, &shared.gc_gate) {
         heap.set_stop_the_world(gate.clone());
+        if let Backend::Mn(executor) = &shared.backend {
+            gate.set_executor(executor.clone());
+        }
     }
     let (main_tx, main_rx) = match &shared.hooks {
         Some(_) => {
@@ -2186,15 +2204,21 @@ fn launch(
     add_ayu(&mut linker)?;
     #[cfg(feature = "night")]
     crate::night::add_to_linker(&mut linker)?;
-    // The rewrite calls src/shared_struct.wat's functions instead of these.
+    // With GREENT_SHARED_STRUCTS the rewrite calls src/shared_struct.wat's
+    // functions instead of these.
     for import in module.imports() {
         if import.module() == IMPORT_MODULE
             && import.name().starts_with(SHARED_STRUCT_PREFIX)
             && let wasmtime::ExternType::Func(ty) = import.ty()
         {
             let name = import.name().to_string();
-            linker.func_new(IMPORT_MODULE, import.name(), ty, move |_, _, _| {
-                wasmtime::bail!("`{IMPORT_MODULE}.{name}` is called only by the module's own calls")
+            linker.func_new(IMPORT_MODULE, import.name(), ty, move |_, _, results| {
+                // Without the added code (GREENT_SHARED_STRUCTS off).
+                if name == "ss_available" {
+                    results[0] = wasmtime::Val::I32(0);
+                    return Ok(());
+                }
+                wasmtime::bail!("`{IMPORT_MODULE}.{name}` needs GREENT_SHARED_STRUCTS=true")
             })?;
         }
     }

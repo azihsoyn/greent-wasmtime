@@ -114,8 +114,12 @@ struct Task {
     /// as runs of one `Program` share the executor. Null if unknown.
     guest_release: AtomicPtr<GuestRelease>,
     /// The fiber stack's contents while compacted. Written by the compactor
-    /// (COMPACTING) and taken by the worker that next runs the task.
+    /// (COMPACTING) and taken by the worker that next runs the task, or by a
+    /// collection of a shared GC heap (`pause_compaction`), with `saving` held.
     saved: UnsafeCell<Option<crate::stack_cache::Saved>>,
+    /// Whether `saved` holds a stack; read without `saving` first.
+    has_saved: AtomicBool,
+    saving: Mutex<()>,
 }
 
 impl Drop for Task {
@@ -201,6 +205,9 @@ struct Shared {
     compactions: AtomicU64,
     restores: AtomicU64,
     guest_bytes_released: AtomicU64,
+    /// Collections of a shared GC heap running (`pause_compaction`): they
+    /// read and update the frames on parked fibers' stacks.
+    gc_pauses: AtomicU32,
     /// Worker threads that have not ended (`Executor::shutdown`).
     live_workers: AtomicUsize,
 }
@@ -470,8 +477,20 @@ fn write_worker(slot: *mut i32, worker: usize) {
 /// Copies a compacted task's stack back; the caller has just made the task
 /// RUNNING and is about to resume its fiber.
 fn restore_stack(exec: &Shared, task: &Task) {
-    // SAFETY: the RUNNING task is owned by the calling worker.
+    // Set while the task was not running, before it became RUNNING.
+    if task.has_saved.load(Ordering::Acquire) {
+        take_saved(exec, task);
+    }
+}
+
+/// Copies the task's compacted stack back, if it still has one. Its fiber is
+/// suspended: the task is RUNNING but not yet resumed, or a collection keeps
+/// every fiber suspended.
+fn take_saved(exec: &Shared, task: &Task) {
+    let _saving = task.saving.lock().unwrap();
+    // SAFETY: `saving` is held.
     if let Some(saved) = unsafe { (*task.saved.get()).take() } {
+        task.has_saved.store(false, Ordering::Relaxed);
         // SAFETY: the task's future, and so its fiber stack, is alive.
         unsafe { saved.restore() };
         exec.restores.fetch_add(1, Ordering::Relaxed);
@@ -498,15 +517,22 @@ fn compact_idle(exec: &Arc<Shared>) {
         if !t.state.begin_compact() {
             continue;
         }
-        // Cleared so the task is not picked again until it parks anew.
-        let hint = t.stack_hint.swap(0, Ordering::Relaxed);
-        // SAFETY: COMPACTING keeps every worker away from the task, so its fiber
-        // stays suspended, and the hint was recorded by that fiber.
-        if let Some(saved) = unsafe { crate::stack_cache::compact(hint) } {
-            // SAFETY: the compactor owns the task while COMPACTING.
-            unsafe { *t.saved.get() = Some(saved) };
-            exec.compactions.fetch_add(1, Ordering::Relaxed);
+        let saving = t.saving.lock().unwrap();
+        // A collection reads and updates the frames on the stack; it took no
+        // compacted stack only if none is made while it runs.
+        if exec.gc_pauses.load(Ordering::SeqCst) == 0 {
+            // Cleared so the task is not picked again until it parks anew.
+            let hint = t.stack_hint.swap(0, Ordering::Relaxed);
+            // SAFETY: COMPACTING keeps every worker away from the task, so its
+            // fiber stays suspended, and the hint was recorded by that fiber.
+            if let Some(saved) = unsafe { crate::stack_cache::compact(hint) } {
+                // SAFETY: `saving` is held.
+                unsafe { *t.saved.get() = Some(saved) };
+                t.has_saved.store(true, Ordering::Release);
+                exec.compactions.fetch_add(1, Ordering::Relaxed);
+            }
         }
+        drop(saving);
         let sp = t.guest_sp.load(Ordering::Relaxed);
         let release = t.guest_release.load(Ordering::Relaxed);
         if sp != 0 && !release.is_null() {
@@ -608,6 +634,7 @@ impl Executor {
             compactions: AtomicU64::new(0),
             restores: AtomicU64::new(0),
             guest_bytes_released: AtomicU64::new(0),
+            gc_pauses: AtomicU32::new(0),
             live_workers: AtomicUsize::new(0),
         });
         if let Some(every) = compact_every {
@@ -665,6 +692,26 @@ impl Executor {
         }
     }
 
+    /// Before a collection of a shared GC heap, with every green thread that
+    /// uses it stopped: copies back every compacted fiber stack, whose frames
+    /// the collection reads and updates, and compacts none until
+    /// `resume_compaction`.
+    pub fn pause_compaction(&self) {
+        let s = &*self.shared;
+        s.gc_pauses.fetch_add(1, Ordering::SeqCst);
+        let Some(tasks) = &s.tasks else { return };
+        let tasks: Vec<_> = tasks.lock().unwrap().iter().filter_map(Weak::upgrade).collect();
+        for t in tasks {
+            if t.has_saved.load(Ordering::Acquire) {
+                take_saved(s, &t);
+            }
+        }
+    }
+
+    pub fn resume_compaction(&self) {
+        self.shared.gc_pauses.fetch_sub(1, Ordering::SeqCst);
+    }
+
     pub fn stats(&self) -> ExecStats {
         let mut t = ExecStats::default();
         for s in &self.shared.stats {
@@ -699,6 +746,8 @@ impl Executor {
             worker_slot: AtomicPtr::new(std::ptr::null_mut()),
             guest_release: AtomicPtr::new(std::ptr::null_mut()),
             saved: UnsafeCell::new(None),
+            has_saved: AtomicBool::new(false),
+            saving: Mutex::new(()),
         });
         self.shared.schedule_woken(task);
     }

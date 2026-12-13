@@ -328,7 +328,7 @@ fn check(engine: &Engine, seed: u64, tally: &mut Tally) -> Result<(), String> {
     let wasm = m.to_bytes();
     if let Ok(dir) = std::env::var("GREENT_FUZZ_DUMP") {
         std::fs::write(format!("{dir}/{seed}.wasm"), &wasm).unwrap();
-        if let Ok(r) = rewrite(&wasm) {
+        if let Ok(r) = rewrite(&wasm, false) {
             std::fs::write(format!("{dir}/{seed}.rewritten.wasm"), &r.wasm).unwrap();
         }
     }

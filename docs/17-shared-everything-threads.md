@@ -382,7 +382,9 @@ C のプログラム（QuickJS）は線形メモリに GC の参照を置けな�
 
 ## C のプログラムから使う shared struct（`greent.ss_*`、2026-12-13）
 
-C のプログラムは GC の命令を書けない。そこで、モジュールが `greent.ss_*` を import すると、書き換え（`src/rewrite.rs`）が `src/shared_struct.wat` の関数と型と shared な table をモジュールに足し、その import への呼び出しを足した関数への呼び出しに替える。import は残し、greent が trap する関数で埋める。関数の番号は 1 つも動かない。
+C のプログラムは GC の命令を書けない。そこで、`GREENT_SHARED_STRUCTS=true` のとき、モジュールが `greent.ss_*` を import していれば、書き換え（`src/rewrite.rs`）が `src/shared_struct.wat` の関数と型と shared な table をモジュールに足し、その import への呼び出しを足した関数への呼び出しに替える。import は残し、greent が trap する関数で埋める。関数の番号は 1 つも動かない。
+
+既定ではオフにしてある。足すとモジュールが GC を使うモジュールになり、shared struct を使わない実行でもスレッドの実行が重くなるからだ（QuickJS のチャネルの往復が 0.96 µs から 1.46 µs）。オフのとき `ss_available` は 0 を返し、ほかの `ss_*` は trap する。
 
 - プログラムは struct をハンドル（shared な table の要素の番号）で持つ。ハンドルは `ss_grow` で確保し、使い終わったら `ss_clear` で空ける。
 - struct は `ss_new(id, layout, フィールド数, ハンドル)` で作る。`id` と `layout` はプログラムが決める番号で、`ss_id`・`ss_layout`・`ss_len` で読める。
@@ -402,6 +404,28 @@ C のプログラムは GC の命令を書けない。そこで、モジュー�
 4. 子を根から読み直す。
 
 最後にメインスレッドが文字列を確かめる。ごみを 5 倍にしても、最大の RSS は 1.1 GB で止まる。
+
+### QuickJS の `SharedStructType`（`guests/quickjs/shared-struct.patch`）
+
+```js
+const Point = new SharedStructType(["x", "y"]);
+const p = new Point();   // フィールドは undefined
+p.x = 1;
+worker.postMessage(p);   // Worker も同じ p を読み書きする
+```
+
+- フィールドはプロトタイプのアクセサで、struct は拡張できない。シンボル、BigInt、ふつうのオブジェクトを入れると TypeError になる。
+- 各スレッドは struct 1 つにつき JS のオブジェクトを 1 つだけ持つ（struct の id からの表）。そのため、フィールドから読んでもメッセージで受け取っても、同じ struct なら `===` で等しい。
+- JS のオブジェクトはハンドルを持つ。そのハンドルは、チャネルと同じ参照数つきのブロックに入っている。メッセージはチャネルと同じ仕組みでブロックを運ぶ。最後の参照が消えるとハンドルを空けて、全スレッドで共有する空きリストに返す。
+- フィールド名の並び（layout）は全スレッドで共有する表に登録する。受け取ったスレッドは、その layout のプロトタイプを初めて使うときに作る。
+
+`guests/quickjs/js/shared-struct.js`（`scripts/check.sh`）では、8 個の Worker が 1 つの根の struct にそれぞれのノードを書き、根へのリンクも張る。そのあとごみを 100 万個ずつ作る。最後にメインスレッドが、全員の書いた値（文字列、2^40、0.5、-0、null、true）と同一性を確かめる。
+
+### 回収とスタックの圧縮
+
+greent は、しばらく止まっているスレッドのファイバーのスタックを、生きている部分だけヒープへ写してページを OS に返す（圧縮、`GREENT_COMPACT_MS`）。回収は止まっているスレッドのスタックの上のフレームを読み、参照を書き換える。そのため、圧縮されたスタックを辿ると、返したページ（中身は 0）を読んで落ちていた。QuickJS の Worker が待っている間に回収が起きると、毎回落ちた。
+
+いまは、回収が全スレッドを止めたあとで、圧縮されたスタックを全部元に戻してから根を辿る（`Executor::pause_compaction`）。回収が終わるまで新しい圧縮もしない。スタックごとのロックで、圧縮する側、走る前に戻すワーカー、回収の 3 者がぶつからないようにした。
 
 ## 残り
 

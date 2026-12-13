@@ -30,6 +30,9 @@
     (type $str (shared (array (mut i16)))))
   (table $handles shared 0 (ref null (shared eq)))
 
+;; 1: these functions are here (greent defines the import as 0 without them).
+  (func (export "ss_available") (result i32) (i32.const 1))
+
   ;; Adds n null handles; returns the first, or -1.
   (func (export "ss_grow") (param $n i32) (result i32)
     (table.grow $handles (ref.null (shared eq)) (local.get $n)))

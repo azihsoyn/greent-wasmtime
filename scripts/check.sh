@@ -140,13 +140,16 @@ fi
 # reported (exit 2); tasks a timer will wake, and a notified worker, are not.
 if [ -f "$QJS" ]; then
   for w in 1 4; do
-    for wl in test_worker atomics deep ts-workers ts-throws ts-enum lazy lazy-bindings lazy-message web web-terminate web-error-top web-error-handler tasks node chan deadlock web-apis node-extras api-more; do
+    for wl in test_worker atomics deep ts-workers ts-throws ts-enum lazy lazy-bindings lazy-message web web-terminate web-error-top web-error-handler tasks node chan deadlock web-apis node-extras api-more shared-struct; do
       runs=$((runs + 1))
       case $wl in
         test_worker) out=$(cd guests/quickjs/src/tests && run --workers $w --dir . ../../out/qjs.wasm test_worker.js && echo ok); want=ok ;;
         atomics) out=$(cd guests/quickjs/js && run --workers $w --dir . ../out/qjs.wasm atomics.js 16 1000); want="counter 16000 (expected 16000)" ;;
         deep) out=$(cd guests/quickjs/js && run --workers $w --dir . ../out/qjs.wasm deep.js); want="RangeError: Maximum call stack size exceeded" ;;
         ts-workers) out=$(cd guests/quickjs/js && run --workers $w --dir . ../out/qjs.wasm workers.ts 16); want="sum 1496 (expected 1496)" ;;
+        # SharedStructType: 8 workers write one root struct while the shared
+        # GC heap is collected (with stack compaction pausing for it).
+        shared-struct) out=$(cd guests/quickjs/js && GREENT_SHARED_INSTANCE=true GREENT_SHARED_STRUCTS=true run --workers $w --dir . ../out/qjs.wasm shared-struct.js 8 1000000); want="ok 8 workers" ;;
         ts-throws) out=$(cd guests/quickjs/js && run --workers $w --dir . ../out/qjs.wasm throws.ts); want="    at f (throws.ts:3:71)" ;;
         ts-enum) out=$(cd guests/quickjs/js && run --workers $w --dir . ../out/qjs.wasm enum.ts); want=" --> enum.ts:1:1" ;;
         lazy) out=$(cd guests/quickjs/js && run --workers $w --dir . ../out/qjs.wasm lazy.js); want="true b 2 {\"0\":[2],\"1\":[1,3]} true true 2 true 1,2 6 4 function 1970-01-01T00:00:00.000Z function [object Float64Array] true" ;;
@@ -234,18 +237,19 @@ for shared in false true; do
   done
 done
 # Shared structs through handles in a shared table, which the module writes
-# (table.grow), while the shared GC heap is collected (needs the shared instance).
+# (table.grow), while the shared GC heap is collected (needs the shared
+# instance, so it is on even in the battery without it).
 for w in 1 8; do
   for alone in 0 4096; do
     runs=$((runs + 1))
-    out=$(GREENT_GC_ALONE=$alone run --workers $w guests/wat/shared-struct-handles.wat)
+    out=$(GREENT_SHARED_INSTANCE=true GREENT_GC_ALONE=$alone run --workers $w guests/wat/shared-struct-handles.wat)
     if [ $? -ne 0 ]; then
       fails=$((fails + 1))
       echo "FAIL shared-struct-handles workers=$w GREENT_GC_ALONE=$alone:"; show "$out"
     fi
     # The same through the greent.ss_* imports (src/shared_struct.wat).
     runs=$((runs + 1))
-    out=$(GREENT_GC_ALONE=$alone run --workers $w guests/wat/shared-struct-imports.wat)
+    out=$(GREENT_SHARED_INSTANCE=true GREENT_SHARED_STRUCTS=true GREENT_GC_ALONE=$alone run --workers $w guests/wat/shared-struct-imports.wat)
     if [ $? -ne 0 ]; then
       fails=$((fails + 1))
       echo "FAIL shared-struct-imports workers=$w GREENT_GC_ALONE=$alone:"; show "$out"
