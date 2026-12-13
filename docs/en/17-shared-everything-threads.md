@@ -375,6 +375,14 @@ Measured on a guest shaped like `guests/wat/component-spawn-gc-live.wat` with 8 
 
 One thread is faster too: headers and sizes are read through raw pointers, with fewer `Result`s and bounds checks per object. gc-many, with few live objects, still takes 0.1–1 ms per collection.
 
+## Modules that write shared tables (2026-12-13, `wasmtime-shared-table-writes.patch`)
+
+A C program (QuickJS) cannot keep a GC reference in linear memory, so it holds a shared struct by the index of a shared table's element (a handle). Making a handle writes the table with `table.grow` or `table.set`.
+
+On the shared instance, a module that writes its tables keeps them per thread (docs/09, `per_thread_tables`). That decision did not look at which table was written, so a module writing only a shared table got per-thread tables, and since a shared table cannot be one, greent refused to run it. Now only writes to an unshared table the module defines make its tables per thread. Every thread reads and writes the same shared table.
+
+`guests/wat/shared-struct-handles.wat` (`scripts/check.sh`): the main thread makes a counter struct and puts its handle in memory. 8 threads add to the counter 100,000 times each through the handle, push a node of their own onto the counter's list with a compare-and-swap, and take a handle for the node. Each then allocates 8 million garbage structs so that the shared heap is collected. Finally the counter, the list's length and contents, and that every thread's handle still finds its node are checked. Without the patch greent refuses to run it. With more garbage the peak RSS stays at 1.1 GB (about 7.6 GB without collection).
+
 ## What is left
 
 - Patching the safepoint sites changes the protection of the whole code and flushes the instruction cache, so a collection costs more the larger the code.

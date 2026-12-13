@@ -233,6 +233,18 @@ for shared in false true; do
     done
   done
 done
+# Shared structs through handles in a shared table, which the module writes
+# (table.grow), while the shared GC heap is collected (needs the shared instance).
+for w in 1 8; do
+  for alone in 0 4096; do
+    runs=$((runs + 1))
+    out=$(GREENT_GC_ALONE=$alone run --workers $w guests/wat/shared-struct-handles.wat)
+    if [ $? -ne 0 ]; then
+      fails=$((fails + 1))
+      echo "FAIL shared-struct-handles workers=$w GREENT_GC_ALONE=$alone:"; show "$out"
+    fi
+  done
+done
 # A wait on a memory the module did not declare shared traps (not blocks),
 # with Wasmtime's trap for it.
 runs=$((runs + 1))

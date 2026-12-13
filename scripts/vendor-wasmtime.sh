@@ -151,4 +151,7 @@ apply . wasmtime-parallel-gc.patch
 # Cranelift keeps the next value of a loop variable instead of recomputing it
 # right after the loop (docs/12).
 apply . cranelift-remat-loop-exit.patch
+# Writing a shared table keeps the module's tables shared by its threads
+# (docs/17): only writes to unshared tables make them per thread.
+apply . wasmtime-shared-table-writes.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
