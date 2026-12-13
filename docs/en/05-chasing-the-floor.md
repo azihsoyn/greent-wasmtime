@@ -62,7 +62,7 @@ One park always involves 2 fiber switches (waiting thread → worker stack → w
 
 A task that is woken or spawned goes to the current worker's `runnext` slot, and a sleeping worker was woken as well (as Go's `ready` and `newproc` call `wakep`), so that an idle worker could steal it. But when the spawner joins the new thread at once (Ayu's HTTP server does this for every request), or a thread notifies and then ends, the current thread blocks right away and the same worker runs the task in `runnext`. The woken worker finds nothing and sleeps again.
 
-A task that goes to an empty `runnext` no longer wakes anyone. If more work comes to the same worker (`runnext` is taken), it wakes as before. If the current thread keeps running for more than 5 µs (a parent that spawns one child, computes, and then joins), the worker wakes at once for its next 64 such tasks. A task still waiting is handed to a sleeping worker that the ticker wakes at the next tick (`Executor::defer_wakes` and `tick`; without a ticker nothing is deferred). `GREENT_LAZY_WAKE=false` wakes every time, as before.
+A task that goes to an empty `runnext` no longer wakes anyone, when a worker is asleep and none is searching (with every worker busy there is no one to wake, and it goes as before). If more work comes to the same worker (`runnext` is taken), it wakes as before. If the current thread keeps running for more than 5 µs (a parent that spawns one child, computes, and then joins), the worker wakes at once for its next 64 such tasks. A task still waiting is handed to a sleeping worker that the ticker wakes at the next tick (`Executor::defer_wakes` and `tick`; without a ticker nothing is deferred). `GREENT_LAZY_WAKE=false` wakes every time, as before.
 
 Apple M5 Pro, 4 workers:
 

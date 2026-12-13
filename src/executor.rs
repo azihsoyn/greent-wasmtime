@@ -232,7 +232,13 @@ impl Shared {
                 if let Some(prev) = prev {
                     ctx.local.push(prev);
                 }
-                if self.lazy_wake.load(Ordering::Relaxed) && !had_prev && !ctx.deferred_wake.get() {
+                // Only a wake that would happen is worth deferring: with every
+                // worker busy, or one spinning, the old path costs nothing.
+                if self.lazy_wake.load(Ordering::Relaxed)
+                    && !had_prev
+                    && !ctx.deferred_wake.get()
+                    && self.idle.would_wake()
+                {
                     let eager = ctx.eager_wakes.get();
                     if eager == 0 {
                         // This worker runs the task once the current one parks;
