@@ -380,6 +380,29 @@ C のプログラム（QuickJS）は線形メモリに GC の参照を置けな�
 
 `guests/wat/shared-struct-handles.wat`（`scripts/check.sh`）：メインスレッドがカウンタの struct を作り、ハンドルをメモリに置く。8 本のスレッドがそのハンドルからカウンタに 10 万回ずつ足し、自分のノードを compare-and-swap でカウンタのリストに積み、ノードにも自分のハンドルを取る。そのあとで 800 万個ずつごみを割り当て、共有ヒープを回収させる。最後にカウンタの値、リストの長さと中身、各スレッドのハンドルが自分のノードを指すことを確かめる。パッチなしでは実行を断る。ごみを増やしても最大の RSS は 1.1 GB で止まる（回収しなければ約 7.6 GB）。
 
+## C のプログラムから使う shared struct（`greent.ss_*`、2026-12-13）
+
+C のプログラムは GC の命令を書けない。そこで、モジュールが `greent.ss_*` を import すると、書き換え（`src/rewrite.rs`）が `src/shared_struct.wat` の関数と型と shared な table をモジュールに足し、その import への呼び出しを足した関数への呼び出しに替える。import は残し、greent が trap する関数で埋める。関数の番号は 1 つも動かない。
+
+- プログラムは struct をハンドル（shared な table の要素の番号）で持つ。ハンドルは `ss_grow` で確保し、使い終わったら `ss_clear` で空ける。
+- struct は `ss_new(id, layout, フィールド数, ハンドル)` で作る。`id` と `layout` はプログラムが決める番号で、`ss_id`・`ss_layout`・`ss_len` で読める。
+- フィールドは 1 つの参照で、他のスレッドは書かれた値を丸ごと読む。
+  - undefined は null。
+  - 30 ビットの整数は `i31`。ほかの数は f64 を入れた struct。
+  - null・false・true は奇数の `i31`。
+  - 文字列は UTF-16 の配列で、作った後は変えない（`ss_str_new`・`ss_str_len`・`ss_str_read`）。
+  - struct はそのまま参照する。
+- `ss_get` は種類（undefined・null・false・true・数・文字列・struct）を返す。数は `out` に f64 で書く。文字列と struct はハンドル `dst` に入れ、長さか id を `out` に書く。
+
+`guests/wat/shared-struct-imports.wat`（`scripts/check.sh`）は i32 と f64 だけで使う。8 本のスレッドがそれぞれ次のことをする。
+
+1. 根の struct の自分のフィールドに、数（`i31` の境目、-0、NaN を含む）と特別な値を書いて読み戻す。
+2. 子の struct を作ってそのフィールドに入れ、自分のハンドルを空ける。子を持つのは根だけになる。
+3. 100 万個のごみを作り、共有ヒープを回収させる。
+4. 子を根から読み直す。
+
+最後にメインスレッドが文字列を確かめる。ごみを 5 倍にしても、最大の RSS は 1.1 GB で止まる。
+
 ## 残り
 
 - 止まり場所の書き換えはコード全体の保護を切り替えて命令キャッシュを消すので、コードが大きいほど回収 1 回のコストが増える

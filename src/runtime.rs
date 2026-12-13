@@ -24,7 +24,7 @@ use crate::executor::Executor;
 use crate::parker::{Parker, WaiterHandle};
 use crate::guest_stack;
 use crate::rewrite::{
-    IMPORT_MODULE, NOTIFY, NOTIFY_M64, PREFETCH, RESET_GLOBAL_PREFIX, STACK_POINTER_EXPORT, WAIT_UNSHARED, WAIT32, WAIT32_M64, WAIT64,
+    IMPORT_MODULE, NOTIFY, NOTIFY_M64, PREFETCH, RESET_GLOBAL_PREFIX, SHARED_STRUCT_PREFIX, STACK_POINTER_EXPORT, WAIT_UNSHARED, WAIT32, WAIT32_M64, WAIT64,
     WAIT64_M64,
 };
 use crate::sched::yield_global;
@@ -2186,6 +2186,18 @@ fn launch(
     add_ayu(&mut linker)?;
     #[cfg(feature = "night")]
     crate::night::add_to_linker(&mut linker)?;
+    // The rewrite calls src/shared_struct.wat's functions instead of these.
+    for import in module.imports() {
+        if import.module() == IMPORT_MODULE
+            && import.name().starts_with(SHARED_STRUCT_PREFIX)
+            && let wasmtime::ExternType::Func(ty) = import.ty()
+        {
+            let name = import.name().to_string();
+            linker.func_new(IMPORT_MODULE, import.name(), ty, move |_, _, _| {
+                wasmtime::bail!("`{IMPORT_MODULE}.{name}` is called only by the module's own calls")
+            })?;
+        }
+    }
     // `() -> i32`: how many green threads can run at once (the workers), for
     // guests that size thread pools (navigator.hardwareConcurrency); WASI
     // has no way to ask.

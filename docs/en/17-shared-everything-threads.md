@@ -383,6 +383,29 @@ On the shared instance, a module that writes its tables keeps them per thread (d
 
 `guests/wat/shared-struct-handles.wat` (`scripts/check.sh`): the main thread makes a counter struct and puts its handle in memory. 8 threads add to the counter 100,000 times each through the handle, push a node of their own onto the counter's list with a compare-and-swap, and take a handle for the node. Each then allocates 8 million garbage structs so that the shared heap is collected. Finally the counter, the list's length and contents, and that every thread's handle still finds its node are checked. Without the patch greent refuses to run it. With more garbage the peak RSS stays at 1.1 GB (about 7.6 GB without collection).
 
+## Shared structs from C programs (`greent.ss_*`, 2026-12-13)
+
+A C program cannot write GC instructions. When a module imports `greent.ss_*`, the rewrite (`src/rewrite.rs`) adds the functions, types and shared table of `src/shared_struct.wat` to it, and its calls to those imports call the added functions instead. The imports stay, defined by greent as functions that trap, so no function index moves.
+
+- The program holds a struct by a handle, an element of the shared table. It gets handles with `ss_grow` and empties one with `ss_clear` when done.
+- `ss_new(id, layout, field count, handle)` makes a struct. `id` and `layout` are numbers the program chooses; `ss_id`, `ss_layout` and `ss_len` read them.
+- A field is one reference, so another thread reads a written value whole.
+  - undefined is null.
+  - An integer of 30 bits is an `i31`; any other number is a struct holding the f64.
+  - null, false and true are odd `i31`s.
+  - A string is a UTF-16 array that is never changed after it is made (`ss_str_new`, `ss_str_len`, `ss_str_read`).
+  - A struct is referenced as it is.
+- `ss_get` returns the kind (undefined, null, false, true, number, string, struct). It writes a number to `out` as an f64. It puts a string or struct in handle `dst` and writes its length or id to `out`.
+
+`guests/wat/shared-struct-imports.wat` (`scripts/check.sh`) uses only i32 and f64. Each of 8 threads:
+
+1. writes numbers (the edges of the `i31` form, -0 and NaN among them) and the special values to its field of a root struct, and reads them back;
+2. makes a child struct, puts it in that field, and empties its own handle, so only the root keeps the child;
+3. allocates 1 million garbage structs so that the shared heap is collected;
+4. reads the child again through the root.
+
+The main thread then checks a string. With 5 times the garbage the peak RSS stays at 1.1 GB.
+
 ## What is left
 
 - Patching the safepoint sites changes the protection of the whole code and flushes the instruction cache, so a collection costs more the larger the code.

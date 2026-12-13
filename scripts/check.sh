@@ -243,6 +243,13 @@ for w in 1 8; do
       fails=$((fails + 1))
       echo "FAIL shared-struct-handles workers=$w GREENT_GC_ALONE=$alone:"; show "$out"
     fi
+    # The same through the greent.ss_* imports (src/shared_struct.wat).
+    runs=$((runs + 1))
+    out=$(GREENT_GC_ALONE=$alone run --workers $w guests/wat/shared-struct-imports.wat)
+    if [ $? -ne 0 ]; then
+      fails=$((fails + 1))
+      echo "FAIL shared-struct-imports workers=$w GREENT_GC_ALONE=$alone:"; show "$out"
+    fi
   done
 done
 # A wait on a memory the module did not declare shared traps (not blocks),
