@@ -162,8 +162,16 @@ worker.postMessage(p);          // passed by reference
 - A field holds undefined, null, a boolean, a number, a string or another
   shared struct; anything else throws a TypeError. Structs are not extensible.
 - The same struct is the same object in a thread (`===`), however it arrived.
-- Fields are plain reads and writes; there are no atomic operations on them
-  or locks yet.
+- `Atomics.load`, `store`, `exchange` and `compareExchange` take a struct and
+  a field name (`compareExchange` compares as `===`).
+- `Atomics.Mutex` (`lock`, `tryLock`, `lockWithTimeout`) and
+  `Atomics.Condition` (`wait`, `notify`) follow V8's API. They are shared too:
+  fields can hold them and messages carry them.
+
+```js
+const m = new Atomics.Mutex(), c = new Atomics.Condition();
+Atomics.Mutex.lock(m, () => { while (!done) Atomics.Condition.wait(c, m); });
+```
 
 ## Channels
 

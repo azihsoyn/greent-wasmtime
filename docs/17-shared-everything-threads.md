@@ -438,6 +438,49 @@ worker.postMessage(p);   // Worker も同じ p を読み書きする
 
 `guests/quickjs/js/shared-struct.js`（`scripts/check.sh`）では、8 個の Worker が 1 つの根の struct にそれぞれのノードを書き、根へのリンクも張る。そのあとごみを 100 万個ずつ作る。最後にメインスレッドが、全員の書いた値（文字列、2^40、0.5、-0、null、true）と同一性を確かめる。
 
+### `Atomics` と `Atomics.Mutex`・`Atomics.Condition`
+
+V8 の試験実装（TC39 の shared structs 提案）と同じ API にした。
+
+```js
+Atomics.compareExchange(p, "x", 1, 2);   // フィールド名で指す
+const m = new Atomics.Mutex(), c = new Atomics.Condition();
+Atomics.Mutex.lock(m, () => { while (!ready) Atomics.Condition.wait(c, m); });
+Atomics.Condition.notify(c);
+```
+
+- `Atomics.load`・`store`・`exchange`・`compareExchange` は、第 1 引数が shared struct ならそのフィールドに働く。ほかの引数は元の関数に渡す。`GREENT_SHARED_STRUCTS` が無いときは `Atomics` を変えない
+- `compareExchange` は JS の `===` で比べる。数と文字列は値で、ほかは同じものかどうかで比べる。比べてから書くまでに他のスレッドが書いたら、読み直す（`ss_cas`）
+- `Atomics.Mutex` の静的関数は `lock(m, f)`・`tryLock(m, f)`・`lockWithTimeout(m, f, ms)`・`isMutex(x)`
+  - `tryLock` と `lockWithTimeout` は `{ value, success }` を返す
+  - 同じスレッドが持っているのに `lock` すると TypeError になる。`tryLock` と `lockWithTimeout` は取れなかったことにする
+  - `f` が例外を投げても、ロックは外す
+- `Atomics.Condition` の静的関数は `wait(c, m, ms)`・`notify(c, count)`・`isCondition(x)`
+  - `wait` は時間切れなら false を返す。mutex を持っていなければ TypeError になる
+  - `notify` は起こした数を返す
+- Mutex と Condition も shared struct と同じく共有 GC ヒープに置く。フィールドに入れられ、メッセージで渡せる
+- Mutex は futex と同じ作り。状態は 0（空き）、1（使用中）、2（待っている人がいるかもしれない）の 3 つで、待つのは `struct.wait`、起こすのは `waitqueue.notify`
+  - 一度待ったスレッドは 2 でしか取らない。こうしないと、外したときに次の待ち手を起こさない
+  - 待っている green thread はワーカーを手放すので、OS スレッドが 1 本でも他の Worker が進む
+- `Condition.wait` は通知の数を読んでから mutex を外し、その数のままなら待つ。外してから待つまでの間に来た通知も取りこぼさない
+
+速さ（1 本のスレッドで 100 万回の平均）：
+
+| 操作 | 時間 |
+| --- | --- |
+| `Atomics.load(p, "x")`・`Atomics.store` | 69 ns |
+| `Atomics.compareExchange(p, "x", ...)` | 86 ns |
+| `Atomics.Mutex.lock(m, f)`（空いているとき） | 46 ns |
+| 型付き配列の `Atomics.load` | 25 ns（`GREENT_SHARED_STRUCTS=true` のときは 38 ns） |
+
+`guests/quickjs/js/shared-struct-atomics.js`（`scripts/check.sh`）では、8 個の Worker が 5 万回ずつ、次のことを繰り返す。
+
+- mutex の中で 1 つ目の数を 1 増やし、1,000 回ごとに文字列を伸ばす
+- `compareExchange` で 2 つ目の数を 1 増やす
+- ごみを作り、回収を起こさせる
+
+メインスレッドは condition で全員を待ち、取りこぼしが無いことを確かめる。ロックを外した版では 40 万回のうち 25 万回を取りこぼした。
+
 ### 回収とスタックの圧縮
 
 greent は、しばらく止まっているスレッドのファイバーのスタックを、生きている部分だけヒープへ写してページを OS に返す（圧縮、`GREENT_COMPACT_MS`）。回収は止まっているスレッドのスタックの上のフレームを読み、参照を書き換える。そのため、圧縮されたスタックを辿ると、返したページ（中身は 0）を読んで落ちていた。QuickJS の Worker が待っている間に回収が起きると、毎回落ちた。

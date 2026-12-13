@@ -441,6 +441,49 @@ Waking threads that had stopped on those locks kept the scheduler busy (59 s of 
 
 In `guests/quickjs/js/shared-struct.js` (`scripts/check.sh`), 8 Workers each write a node of their own into one root struct, with a link back to the root. Each then allocates 1 million garbage structs. Finally the main thread checks every value they wrote (a string, 2^40, 0.5, -0, null, true) and the identities.
 
+### `Atomics`, `Atomics.Mutex` and `Atomics.Condition`
+
+The API is V8's experimental one (the TC39 shared structs proposal).
+
+```js
+Atomics.compareExchange(p, "x", 1, 2);   // a field, by name
+const m = new Atomics.Mutex(), c = new Atomics.Condition();
+Atomics.Mutex.lock(m, () => { while (!ready) Atomics.Condition.wait(c, m); });
+Atomics.Condition.notify(c);
+```
+
+- `Atomics.load`, `store`, `exchange` and `compareExchange` work on a field when their first argument is a shared struct. Other arguments go to the original functions. Without `GREENT_SHARED_STRUCTS`, `Atomics` is left as it is.
+- `compareExchange` compares as JS `===` does: numbers and strings by value, the rest by identity. If another thread writes between the comparison and the write, it reads again (`ss_cas`).
+- `Atomics.Mutex` has the static functions `lock(m, f)`, `tryLock(m, f)`, `lockWithTimeout(m, f, ms)` and `isMutex(x)`.
+  - `tryLock` and `lockWithTimeout` return `{ value, success }`.
+  - `lock` throws a TypeError in the thread that holds the mutex. `tryLock` and `lockWithTimeout` fail instead.
+  - The mutex is unlocked even when `f` throws.
+- `Atomics.Condition` has the static functions `wait(c, m, ms)`, `notify(c, count)` and `isCondition(x)`.
+  - `wait` returns false if it timed out, and throws a TypeError if the thread does not hold the mutex.
+  - `notify` returns how many it woke.
+- Mutexes and conditions live in the shared GC heap as structs do. Fields can hold them, and messages carry them.
+- A mutex works as a futex does. Its state is 0 (free), 1 (locked) or 2 (locked, maybe waited for). It waits with `struct.wait` and wakes with `waitqueue.notify`.
+  - A thread that has waited takes the mutex only as 2. Otherwise its unlock would not wake the next waiter.
+  - A waiting green thread gives up its worker, so other Workers go on even on one OS thread.
+- `Condition.wait` reads the notification count, unlocks the mutex and waits only while the count is unchanged. A notification between the unlock and the wait is not lost.
+
+Speed (one thread, mean of 1 million):
+
+| Operation | Time |
+| --- | --- |
+| `Atomics.load(p, "x")`, `Atomics.store` | 69 ns |
+| `Atomics.compareExchange(p, "x", ...)` | 86 ns |
+| `Atomics.Mutex.lock(m, f)` (free) | 46 ns |
+| `Atomics.load` on a typed array | 25 ns (38 ns with `GREENT_SHARED_STRUCTS=true`) |
+
+In `guests/quickjs/js/shared-struct-atomics.js` (`scripts/check.sh`), 8 Workers repeat 50,000 times:
+
+- adding 1 to one number in the mutex, and every 1,000 times lengthening a string;
+- adding 1 to another number with `compareExchange`;
+- making garbage, so that the heap is collected.
+
+The main thread waits for all of them on a condition and checks that no update was lost. Without the locks, 250,000 of 400,000 updates were lost.
+
 ### Collections and stack compaction
 
 greent compacts the fiber stack of a thread that has been parked for a while: it copies the live part to the heap and returns the pages to the OS (`GREENT_COMPACT_MS`). A collection reads the frames on parked threads' stacks and updates their references. On a compacted stack it read the returned pages (zeros) and crashed: every time a collection ran while QuickJS Workers waited.

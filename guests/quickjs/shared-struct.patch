@@ -1,6 +1,6 @@
 --- a/quickjs-libc.c
 +++ b/quickjs-libc.c
-@@ -275,6 +275,12 @@
+@@ -275,6 +275,14 @@
      JSClassID channel_class_id;
      JSClassID port_class_id;
      JSClassID broadcast_class_id;
@@ -10,10 +10,12 @@
 +    struct JSSSEntry *ss_map;
 +    uint32_t ss_map_cap, ss_map_len;
 +    int32_t ss_scratch;
++    /* two more, for the values Atomics.exchange and compareExchange write */
++    int32_t ss_vals[2];
      JSValue sent_promise; /* a fulfilled Promise of undefined, for sends that are done at once */
  #endif
      JSValue worker_ctor; /* JS_UNDEFINED until the Worker class exists */
-@@ -5042,6 +5048,8 @@
+@@ -5042,6 +5050,8 @@
  #if defined(USE_WORKER) && defined(__wasi__)
  static void js_channel_free_shared(void *ptr);
  static void js_channel_check_reachable(void *ptr, int refs);
@@ -22,7 +24,7 @@
  #endif
  
  static void js_sab_free(void *opaque, void *ptr)
-@@ -5054,6 +5062,10 @@
+@@ -5054,6 +5064,10 @@
      if (ref_count == 0) {
          if (sab->free_func)
              sab->free_func(sab->buf);
@@ -33,7 +35,7 @@
          free(sab);
      }
  #if defined(USE_WORKER) && defined(__wasi__)
-@@ -6982,11 +6994,585 @@
+@@ -6982,11 +6996,1013 @@
      JS_SetConstructor(ctx, mp, proto);
      JS_FreeValue(ctx, proto);
      return mp;
@@ -66,8 +68,23 @@
 +SS_IMPORT(ss_get) int32_t ss_get(int32_t h, int32_t i, void *out, int32_t dst);
 +SS_IMPORT(ss_str_new) void ss_str_new(const uint16_t *s, int32_t len, int32_t h);
 +SS_IMPORT(ss_str_read) void ss_str_read(int32_t h, uint16_t *s);
++SS_IMPORT(ss_copy) void ss_copy(int32_t dst, int32_t src);
++SS_IMPORT(ss_put_special) void ss_put_special(int32_t h, int32_t code);
++SS_IMPORT(ss_put_num) void ss_put_num(int32_t h, double x);
++SS_IMPORT(ss_xchg) int32_t ss_xchg(int32_t h, int32_t i, int32_t vh, void *out, int32_t dst);
++SS_IMPORT(ss_cas) int32_t ss_cas(int32_t h, int32_t i, int32_t eh, int32_t vh, void *out, int32_t dst);
++SS_IMPORT(ss_mutex_new) void ss_mutex_new(int32_t id, int32_t h);
++SS_IMPORT(ss_cond_new) void ss_cond_new(int32_t id, int32_t h);
++SS_IMPORT(ss_lock) int32_t ss_lock(int32_t h, int32_t tid, int64_t timeout, int32_t again);
++SS_IMPORT(ss_unlock) int32_t ss_unlock(int32_t h, int32_t tid);
++SS_IMPORT(ss_cond_wait) int32_t ss_cond_wait(int32_t c, int32_t m, int32_t tid, int64_t timeout);
++SS_IMPORT(ss_cond_notify) int32_t ss_cond_notify(int32_t c, int32_t count);
 +
-+enum { SS_UNDEFINED, SS_NULL, SS_FALSE, SS_TRUE, SS_NUMBER, SS_STRING, SS_STRUCT };
++enum { SS_UNDEFINED, SS_NULL, SS_FALSE, SS_TRUE, SS_NUMBER, SS_STRING, SS_STRUCT,
++       SS_MUTEX, SS_CONDITION };
++/* the layout of an Atomics.Mutex and an Atomics.Condition */
++#define SS_LAYOUT_MUTEX (-1)
++#define SS_LAYOUT_CONDITION (-2)
 +/* handles added to the table at a time */
 +#define SS_GROW 256
 +
@@ -103,8 +120,8 @@
 +        js_ss_id = js_ss_id_end - SS_IDS;
 +    }
 +    return js_ss_id++;
-+}
-+
+ }
+ 
 +/* Freed JSSSRef blocks, for this thread's next ones: malloc's lock, which
 +   every thread shares, made creating structs in several threads at once
 +   about 40 times slower. A block may come back to another thread than the
@@ -186,8 +203,8 @@
 +        if (ts->ss_map[i].id == 0)
 +            return NULL;
 +    }
- }
- 
++}
++
 +static int js_ss_insert(JSThreadState *ts, int32_t id, JSObject *obj)
 +{
 +    if ((ts->ss_map_len + 1) * 4 > ts->ss_map_cap * 3) {
@@ -256,23 +273,67 @@
 +static JSValue js_ss_field_set(JSContext *ctx, JSValueConst this_val, int argc,
 +                               JSValueConst *argv, int magic, JSValueConst *data);
 +
-+static JSValue js_ss_proto(JSContext *ctx, int32_t layout)
++/* The global's hidden property `name`, made (as an empty array) if missing. */
++static JSValue js_ss_hidden(JSContext *ctx, JSValueConst global, const char *name)
++{
++    JSValue v = JS_GetPropertyStr(ctx, global, name);
++    if (JS_IsObject(v) || JS_IsException(v))
++        return v;
++    v = JS_NewArray(ctx);
++    if (JS_IsException(v) || JS_DefinePropertyValueStr(ctx, global, name, JS_DupValue(ctx, v), 0) < 0) {
++        JS_FreeValue(ctx, v);
++        return JS_EXCEPTION;
++    }
++    return v;
++}
++
++/* The prototype of Atomics.Mutex or Atomics.Condition */
++static JSValue js_ss_lock_proto(JSContext *ctx, int32_t layout)
 +{
 +    JSValue global = JS_GetGlobalObject(ctx);
-+    JSValue protos = JS_GetPropertyStr(ctx, global, "qjs:ss.protos");
-+    JSValue proto = JS_UNDEFINED;
++    const char *name = layout == SS_LAYOUT_MUTEX ? "qjs:ss.Mutex" : "qjs:ss.Condition";
++    JSValue proto = JS_GetPropertyStr(ctx, global, name);
++    if (!JS_IsObject(proto) && !JS_IsException(proto)) {
++        proto = JS_NewObject(ctx);
++        if (!JS_IsException(proto) &&
++            JS_DefinePropertyValueStr(ctx, global, name, JS_DupValue(ctx, proto), 0) < 0) {
++            JS_FreeValue(ctx, proto);
++            proto = JS_EXCEPTION;
++        }
++    }
++    JS_FreeValue(ctx, global);
++    return proto;
++}
++
++static JSValue js_ss_proto(JSContext *ctx, int32_t layout)
++{
++    JSValue global, protos, index = JS_UNDEFINED, proto = JS_UNDEFINED;
 +    JSSSLayout l;
++    if (layout < 0)
++        return js_ss_lock_proto(ctx, layout);
++    global = JS_GetGlobalObject(ctx);
++    protos = js_ss_hidden(ctx, global, "qjs:ss.protos");
 +    if (JS_IsException(protos))
 +        goto done;
-+    if (!JS_IsObject(protos)) {
-+        protos = JS_NewArray(ctx);
-+        if (JS_IsException(protos) ||
-+            JS_DefinePropertyValueStr(ctx, global, "qjs:ss.protos", JS_DupValue(ctx, protos), 0) < 0)
-+            goto done;
-+    }
 +    proto = JS_GetPropertyUint32(ctx, protos, layout);
 +    if (JS_IsObject(proto) || JS_IsException(proto))
 +        goto done;
++    /* field name -> index, for Atomics */
++    {
++        JSValue indexes = js_ss_hidden(ctx, global, "qjs:ss.index");
++        if (JS_IsException(indexes)) {
++            proto = JS_EXCEPTION;
++            goto done;
++        }
++        index = JS_NewObjectProto(ctx, JS_NULL);
++        if (JS_IsException(index) ||
++            JS_SetPropertyUint32(ctx, indexes, layout, JS_DupValue(ctx, index)) < 0) {
++            JS_FreeValue(ctx, indexes);
++            proto = JS_EXCEPTION;
++            goto done;
++        }
++        JS_FreeValue(ctx, indexes);
++    }
 +    pthread_mutex_lock(&js_ss_lock);
 +    l = js_ss_layouts[layout];
 +    pthread_mutex_unlock(&js_ss_lock);
@@ -285,6 +346,8 @@
 +        JSValue set = JS_NewCFunctionData2(ctx, js_ss_field_set, l.names[i], 1, i, 1, &lay);
 +        JSAtom atom = JS_NewAtom(ctx, l.names[i]);
 +        int r = JS_DefinePropertyGetSet(ctx, proto, atom, get, set, JS_PROP_ENUMERABLE);
++        if (r >= 0)
++            r = JS_DefinePropertyValue(ctx, index, atom, JS_NewInt32(ctx, i), JS_PROP_C_W_E);
 +        JS_FreeAtom(ctx, atom);
 +        if (r < 0) {
 +            JS_FreeValue(ctx, proto);
@@ -297,6 +360,7 @@
 +        proto = JS_EXCEPTION;
 +    }
 +done:
++    JS_FreeValue(ctx, index);
 +    JS_FreeValue(ctx, protos);
 +    JS_FreeValue(ctx, global);
 +    return proto;
@@ -388,16 +452,13 @@
 +    return ts->ss_scratch;
 +}
 +
-+static JSValue js_ss_field_get(JSContext *ctx, JSValueConst this_val, int argc,
-+                               JSValueConst *argv, int magic, JSValueConst *data)
++typedef union { double d; int32_t i; } JSSSOut;
++
++/* The JS value for what ss_get (or ss_xchg, ss_cas) returned */
++static JSValue js_ss_result(JSContext *ctx, JSThreadState *ts, int kind, JSSSOut out, int32_t dst)
 +{
-+    JSThreadState *ts = js_get_thread_state(JS_GetRuntime(ctx));
-+    JSSSRef *ref = js_ss_this(ctx, this_val, data), *child;
-+    union { double d; int32_t i; } out;
-+    int32_t dst;
-+    if (!ref || (dst = js_ss_scratch(ctx, ts)) < 0)
-+        return JS_EXCEPTION;
-+    switch (ss_get(ref->handle, magic, &out, dst)) {
++    JSSSRef *child;
++    switch (kind) {
 +    case SS_UNDEFINED: return JS_UNDEFINED;
 +    case SS_NULL: return JS_NULL;
 +    case SS_FALSE: return JS_FALSE;
@@ -434,6 +495,18 @@
 +    }
 +}
 +
++static JSValue js_ss_field_get(JSContext *ctx, JSValueConst this_val, int argc,
++                               JSValueConst *argv, int magic, JSValueConst *data)
++{
++    JSThreadState *ts = js_get_thread_state(JS_GetRuntime(ctx));
++    JSSSRef *ref = js_ss_this(ctx, this_val, data);
++    JSSSOut out;
++    int32_t dst;
++    if (!ref || (dst = js_ss_scratch(ctx, ts)) < 0)
++        return JS_EXCEPTION;
++    return js_ss_result(ctx, ts, ss_get(ref->handle, magic, &out, dst), out, dst);
++}
++
 +/* A string's UTF-16 units from its CESU-8 (which keeps lone surrogates and
 +   has no 4-byte sequences). Returns the count, or -1. */
 +static int js_ss_utf16(const uint8_t *s, size_t len, uint16_t *out)
@@ -457,14 +530,60 @@
 +    return n;
 +}
 +
-+static JSValue js_ss_field_set(JSContext *ctx, JSValueConst this_val, int argc,
-+                               JSValueConst *argv, int magic, JSValueConst *data)
++/* Puts the string v in handle h. Returns 0, or -1 with an exception. */
++static int js_ss_string(JSContext *ctx, JSValueConst v, int32_t h)
 +{
-+    JSThreadState *ts = js_get_thread_state(JS_GetRuntime(ctx));
-+    JSSSRef *ref = js_ss_this(ctx, this_val, data), *src;
-+    JSValueConst v = argv[0];
-+    if (!ref)
-+        return JS_EXCEPTION;
++    size_t len;
++    const char *s = JS_ToCStringLen2(ctx, &len, v, true);
++    uint16_t *buf;
++    int n;
++    if (!s)
++        return -1;
++    buf = malloc(sizeof(*buf) * (len ? len : 1));
++    n = buf ? js_ss_utf16((const uint8_t *)s, len, buf) : -1;
++    JS_FreeCString(ctx, s);
++    if (n < 0) {
++        free(buf);
++        JS_ThrowOutOfMemory(ctx);
++        return -1;
++    }
++    ss_str_new(buf, n, h);
++    free(buf);
++    return 0;
++}
++
++static JSValue js_ss_bad_value(JSContext *ctx)
++{
++    return JS_ThrowTypeError(ctx, "a shared struct field holds only primitives (not symbols or bigints), shared structs, mutexes and conditions");
++}
++
++/* Puts v in handle h, for ss_xchg and ss_cas. Returns 0, or -1. */
++static int js_ss_value(JSContext *ctx, JSThreadState *ts, JSValueConst v, int32_t h)
++{
++    JSSSRef *src;
++    switch (JS_VALUE_GET_NORM_TAG(v)) {
++    case JS_TAG_UNDEFINED: ss_put_special(h, SS_UNDEFINED); return 0;
++    case JS_TAG_NULL: ss_put_special(h, SS_NULL); return 0;
++    case JS_TAG_BOOL: ss_put_special(h, JS_VALUE_GET_BOOL(v) ? SS_TRUE : SS_FALSE); return 0;
++    case JS_TAG_INT: ss_put_num(h, JS_VALUE_GET_INT(v)); return 0;
++    case JS_TAG_FLOAT64: ss_put_num(h, JS_VALUE_GET_FLOAT64(v)); return 0;
++    case JS_TAG_STRING: return js_ss_string(ctx, v, h);
++    case JS_TAG_OBJECT:
++        src = JS_GetOpaque(v, ts->ss_class_id);
++        if (src) {
++            ss_copy(h, src->handle);
++            return 0;
++        }
++        /* fall through */
++    default:
++        js_ss_bad_value(ctx);
++        return -1;
++    }
++}
++
++static JSValue js_ss_set(JSContext *ctx, JSThreadState *ts, JSSSRef *ref, int magic, JSValueConst v)
++{
++    JSSSRef *src;
 +    switch (JS_VALUE_GET_NORM_TAG(v)) {
 +    case JS_TAG_UNDEFINED:
 +        ss_set_special(ref->handle, magic, SS_UNDEFINED);
@@ -482,21 +601,9 @@
 +        ss_set_num(ref->handle, magic, JS_VALUE_GET_FLOAT64(v));
 +        break;
 +    case JS_TAG_STRING: {
-+        size_t len;
-+        const char *s = JS_ToCStringLen2(ctx, &len, v, true);
-+        uint16_t *buf;
-+        int32_t dst, n;
-+        if (!s)
++        int32_t dst = js_ss_scratch(ctx, ts);
++        if (dst < 0 || js_ss_string(ctx, v, dst) < 0)
 +            return JS_EXCEPTION;
-+        buf = malloc(sizeof(*buf) * (len ? len : 1));
-+        n = buf ? js_ss_utf16((const uint8_t *)s, len, buf) : -1;
-+        JS_FreeCString(ctx, s);
-+        if (n < 0 || (dst = js_ss_scratch(ctx, ts)) < 0) {
-+            free(buf);
-+            return n < 0 ? JS_ThrowOutOfMemory(ctx) : JS_EXCEPTION;
-+        }
-+        ss_str_new(buf, n, dst);
-+        free(buf);
 +        ss_set_ref(ref->handle, magic, dst);
 +        ss_clear(dst);
 +        break;
@@ -509,9 +616,19 @@
 +        }
 +        /* fall through */
 +    default:
-+        return JS_ThrowTypeError(ctx, "a shared struct field holds only primitives (not symbols or bigints) and shared structs");
++        return js_ss_bad_value(ctx);
 +    }
 +    return JS_UNDEFINED;
++}
++
++static JSValue js_ss_field_set(JSContext *ctx, JSValueConst this_val, int argc,
++                               JSValueConst *argv, int magic, JSValueConst *data)
++{
++    JSThreadState *ts = js_get_thread_state(JS_GetRuntime(ctx));
++    JSSSRef *ref = js_ss_this(ctx, this_val, data);
++    if (!ref)
++        return JS_EXCEPTION;
++    return js_ss_set(ctx, ts, ref, magic, argv[0]);
 +}
 +
 +/* new T(): a struct of T's layout, its fields undefined.
@@ -611,15 +728,328 @@
 +                            JS_CFUNC_constructor, 0);
 +}
 +
++/* Atomics.load, store, exchange and compareExchange on a shared struct's
++   field: Atomics(struct, fieldName, ...). Anything else goes to the
++   original function (data[0]). */
++enum { SS_ATOMICS_LOAD, SS_ATOMICS_STORE, SS_ATOMICS_EXCHANGE, SS_ATOMICS_CAS };
++
++static int32_t js_ss_val(JSContext *ctx, JSThreadState *ts, int i)
++{
++    if (ts->ss_vals[i] < 0)
++        ts->ss_vals[i] = js_ss_handle();
++    if (ts->ss_vals[i] < 0)
++        JS_ThrowOutOfMemory(ctx);
++    return ts->ss_vals[i];
++}
++
++static int js_ss_field_index(JSContext *ctx, JSSSRef *ref, JSValueConst key)
++{
++    JSValue global = JS_GetGlobalObject(ctx);
++    JSValue indexes = JS_GetPropertyStr(ctx, global, "qjs:ss.index");
++    JSValue index = JS_GetPropertyUint32(ctx, indexes, ref->layout);
++    JSAtom atom = JS_ValueToAtom(ctx, key);
++    JSValue v = atom == JS_ATOM_NULL ? JS_EXCEPTION : JS_GetProperty(ctx, index, atom);
++    int i = -1;
++    if (JS_VALUE_GET_TAG(v) == JS_TAG_INT)
++        i = JS_VALUE_GET_INT(v);
++    else if (!JS_IsException(v))
++        JS_ThrowTypeError(ctx, "the shared struct has no such field");
++    JS_FreeAtom(ctx, atom);
++    JS_FreeValue(ctx, v);
++    JS_FreeValue(ctx, index);
++    JS_FreeValue(ctx, indexes);
++    JS_FreeValue(ctx, global);
++    return i;
++}
++
++static JSValue js_ss_atomics(JSContext *ctx, JSValueConst this_val, int argc,
++                             JSValueConst *argv, int magic, JSValueConst *data)
++{
++    JSThreadState *ts = js_get_thread_state(JS_GetRuntime(ctx));
++    JSSSRef *ref = argc > 0 ? JS_GetOpaque(argv[0], ts->ss_class_id) : NULL;
++    JSValueConst v = argc > 2 ? argv[2] : JS_UNDEFINED;
++    JSSSOut out;
++    int32_t dst, vh, eh;
++    int i, kind;
++    if (!ref)
++        return JS_Call(ctx, data[0], this_val, argc, argv);
++    if (ref->layout < 0)
++        return JS_ThrowTypeError(ctx, "Atomics: not a shared struct");
++    i = js_ss_field_index(ctx, ref, argc > 1 ? argv[1] : JS_UNDEFINED);
++    if (i < 0)
++        return JS_EXCEPTION;
++    if (magic == SS_ATOMICS_STORE) {
++        JSValue r = js_ss_set(ctx, ts, ref, i, v);
++        return JS_IsException(r) ? r : JS_DupValue(ctx, v);
++    }
++    if ((dst = js_ss_scratch(ctx, ts)) < 0)
++        return JS_EXCEPTION;
++    switch (magic) {
++    case SS_ATOMICS_LOAD:
++        kind = ss_get(ref->handle, i, &out, dst);
++        break;
++    case SS_ATOMICS_EXCHANGE:
++        if ((vh = js_ss_val(ctx, ts, 0)) < 0 || js_ss_value(ctx, ts, v, vh) < 0)
++            return JS_EXCEPTION;
++        kind = ss_xchg(ref->handle, i, vh, &out, dst);
++        ss_clear(vh);
++        break;
++    default:
++        if ((eh = js_ss_val(ctx, ts, 0)) < 0 || (vh = js_ss_val(ctx, ts, 1)) < 0 ||
++            js_ss_value(ctx, ts, v, eh) < 0 ||
++            js_ss_value(ctx, ts, argc > 3 ? argv[3] : JS_UNDEFINED, vh) < 0) {
++            if (eh >= 0)
++                ss_clear(eh);
++            return JS_EXCEPTION;
++        }
++        kind = ss_cas(ref->handle, i, eh, vh, &out, dst);
++        ss_clear(eh);
++        ss_clear(vh);
++        break;
++    }
++    return js_ss_result(ctx, ts, kind, out, dst);
++}
++
++/* Atomics.Mutex and Atomics.Condition (V8's API, from the TC39 shared structs
++   proposal). A mutex is not reentrant: locking it again in the thread that
++   holds it throws. */
++static _Thread_local int32_t js_ss_tid;
++static int32_t js_ss_tids;
++
++static int32_t js_ss_thread_id(void)
++{
++    if (!js_ss_tid)
++        js_ss_tid = __atomic_add_fetch(&js_ss_tids, 1, __ATOMIC_RELAXED);
++    return js_ss_tid;
++}
++
++static JSSSRef *js_ss_lock_arg(JSContext *ctx, JSValueConst v, int32_t layout)
++{
++    JSThreadState *ts = js_get_thread_state(JS_GetRuntime(ctx));
++    JSSSRef *ref = JS_GetOpaque(v, ts->ss_class_id);
++    if (!ref || ref->layout != layout) {
++        JS_ThrowTypeError(ctx, layout == SS_LAYOUT_MUTEX ? "not an Atomics.Mutex" : "not an Atomics.Condition");
++        return NULL;
++    }
++    return ref;
++}
++
++static int64_t js_ss_now_ns(void)
++{
++    struct timespec t;
++    clock_gettime(CLOCK_MONOTONIC, &t);
++    return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
++}
++
++/* A timeout in milliseconds to nanoseconds, -1 for none (undefined, NaN,
++   +Infinity). Returns 0, or -1 with an exception. */
++static int js_ss_timeout(JSContext *ctx, JSValueConst v, int64_t *ns)
++{
++    double ms;
++    if (JS_IsUndefined(v)) {
++        *ns = -1;
++        return 0;
++    }
++    if (JS_ToFloat64(ctx, &ms, v))
++        return -1;
++    if (isnan(ms) || ms >= 9e12)
++        *ns = -1;
++    else
++        *ns = ms <= 0 ? 0 : (int64_t)(ms * 1e6);
++    return 0;
++}
++
++/* Returns 1 locked, 0 timed out, or -1 with an exception. */
++static int js_ss_mutex_take(JSContext *ctx, JSSSRef *m, int64_t timeout)
++{
++    int32_t tid = js_ss_thread_id();
++    int64_t deadline = timeout > 0 ? js_ss_now_ns() + timeout : 0;
++    int again = 0, r;
++    while ((r = ss_lock(m->handle, tid, timeout, again)) == 3) {
++        again = 1;
++        timeout = deadline - js_ss_now_ns();
++        if (timeout < 0)
++            timeout = 0;
++    }
++    if (r != 2)
++        return r;
++    /* holding it, this thread would wait for ever, or until the timeout */
++    if (timeout >= 0)
++        return 0;
++    JS_ThrowTypeError(ctx, "Atomics.Mutex is already locked by this thread");
++    return -1;
++}
++
++/* Runs callback holding the mutex. With `timeout` (magic 1, tryLock: 2)
++   returns { value, success }, else the callback's value. */
++static JSValue js_ss_mutex_lock(JSContext *ctx, JSValueConst this_val, int argc,
++                                JSValueConst *argv, int magic)
++{
++    JSSSRef *m = js_ss_lock_arg(ctx, argv[0], SS_LAYOUT_MUTEX);
++    JSValueConst cb = argv[1];
++    JSValue ret = JS_UNDEFINED, obj;
++    int64_t timeout = magic == 2 ? 0 : -1;
++    int r;
++    if (!m)
++        return JS_EXCEPTION;
++    if (!JS_IsFunction(ctx, cb))
++        return JS_ThrowTypeError(ctx, "the callback is not a function");
++    if (magic == 1 && js_ss_timeout(ctx, argv[2], &timeout))
++        return JS_EXCEPTION;
++    r = js_ss_mutex_take(ctx, m, timeout);
++    if (r < 0)
++        return JS_EXCEPTION;
++    if (r) {
++        ret = JS_Call(ctx, cb, JS_UNDEFINED, 0, NULL);
++        ss_unlock(m->handle, js_ss_thread_id());
++        if (JS_IsException(ret) || !magic)
++            return ret;
++    }
++    obj = JS_NewObject(ctx);
++    if (JS_IsException(obj)) {
++        JS_FreeValue(ctx, ret);
++        return obj;
++    }
++    JS_DefinePropertyValueStr(ctx, obj, "value", ret, JS_PROP_C_W_E);
++    JS_DefinePropertyValueStr(ctx, obj, "success", JS_NewBool(ctx, r), JS_PROP_C_W_E);
++    return obj;
++}
++
++/* Atomics.Condition.wait(condition, mutex, timeout): false if it timed out */
++static JSValue js_ss_cond_wait(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
++{
++    JSSSRef *c = js_ss_lock_arg(ctx, argv[0], SS_LAYOUT_CONDITION), *m;
++    int64_t timeout;
++    int r;
++    if (!c || !(m = js_ss_lock_arg(ctx, argv[1], SS_LAYOUT_MUTEX)) || js_ss_timeout(ctx, argv[2], &timeout))
++        return JS_EXCEPTION;
++    r = ss_cond_wait(c->handle, m->handle, js_ss_thread_id(), timeout);
++    if (r == 3)
++        return JS_ThrowTypeError(ctx, "Atomics.Condition.wait: this thread does not hold the mutex");
++    return JS_NewBool(ctx, r != 2);
++}
++
++/* Atomics.Condition.notify(condition, count = Infinity): how many it woke */
++static JSValue js_ss_cond_notify(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
++{
++    JSSSRef *c = js_ss_lock_arg(ctx, argv[0], SS_LAYOUT_CONDITION);
++    double n = INT32_MAX;
++    if (!c || (!JS_IsUndefined(argv[1]) && JS_ToFloat64(ctx, &n, argv[1])))
++        return JS_EXCEPTION;
++    n = isnan(n) || n < 0 ? 0 : n > INT32_MAX ? INT32_MAX : n;
++    return JS_NewInt32(ctx, ss_cond_notify(c->handle, (int32_t)n));
++}
++
++static JSValue js_ss_is(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic)
++{
++    JSThreadState *ts = js_get_thread_state(JS_GetRuntime(ctx));
++    JSSSRef *ref = JS_GetOpaque(argv[0], ts->ss_class_id);
++    return JS_NewBool(ctx, ref && ref->layout == magic);
++}
++
++/* new Atomics.Mutex() (magic SS_LAYOUT_MUTEX), new Atomics.Condition() */
++static JSValue js_ss_lock_new(JSContext *ctx, JSValueConst new_target, int argc,
++                              JSValueConst *argv, int magic)
++{
++    JSSSRef *ref;
++    int32_t h;
++    if (JS_IsUndefined(new_target))
++        return JS_ThrowTypeError(ctx, "must be called with new");
++    h = js_ss_handle();
++    if (h < 0)
++        return JS_ThrowOutOfMemory(ctx);
++    ref = js_ss_new_ref(h, js_ss_new_id(), magic);
++    if (!ref) {
++        js_ss_unhandle(h);
++        return JS_ThrowOutOfMemory(ctx);
++    }
++    if (magic == SS_LAYOUT_MUTEX)
++        ss_mutex_new(ref->id, h);
++    else
++        ss_cond_new(ref->id, h);
++    return js_ss_wrap(ctx, ref, JS_UNDEFINED);
++}
++
++static const JSCFunctionListEntry js_ss_mutex_funcs[] = {
++    JS_CFUNC_MAGIC_DEF("lock", 2, js_ss_mutex_lock, 0),
++    JS_CFUNC_MAGIC_DEF("lockWithTimeout", 3, js_ss_mutex_lock, 1),
++    JS_CFUNC_MAGIC_DEF("tryLock", 2, js_ss_mutex_lock, 2),
++    JS_CFUNC_MAGIC_DEF("isMutex", 1, js_ss_is, SS_LAYOUT_MUTEX),
++};
++
++static const JSCFunctionListEntry js_ss_cond_funcs[] = {
++    JS_CFUNC_DEF("wait", 3, js_ss_cond_wait),
++    JS_CFUNC_DEF("notify", 2, js_ss_cond_notify),
++    JS_CFUNC_MAGIC_DEF("isCondition", 1, js_ss_is, SS_LAYOUT_CONDITION),
++};
++
++static JSValue js_ss_lock_ctor(JSContext *ctx, int32_t layout)
++{
++    const char *name = layout == SS_LAYOUT_MUTEX ? "Mutex" : "Condition";
++    JSValue proto = js_ss_lock_proto(ctx, layout), ctor;
++    if (JS_IsException(proto))
++        return proto;
++    ctor = JS_NewCFunctionMagic(ctx, js_ss_lock_new, name, 0, JS_CFUNC_constructor_magic, layout);
++    if (JS_IsException(ctor)) {
++        JS_FreeValue(ctx, proto);
++        return ctor;
++    }
++    JS_SetConstructor(ctx, ctor, proto);
++    if (layout == SS_LAYOUT_MUTEX)
++        JS_SetPropertyFunctionList(ctx, ctor, js_ss_mutex_funcs, countof(js_ss_mutex_funcs));
++    else
++        JS_SetPropertyFunctionList(ctx, ctor, js_ss_cond_funcs, countof(js_ss_cond_funcs));
++    JS_FreeValue(ctx, proto);
++    return ctor;
++}
++
++static JSValue js_ss_mutex_init(JSContext *ctx)
++{
++    return js_ss_lock_ctor(ctx, SS_LAYOUT_MUTEX);
++}
++
++static JSValue js_ss_cond_init(JSContext *ctx)
++{
++    return js_ss_lock_ctor(ctx, SS_LAYOUT_CONDITION);
++}
++
++/* With greent's shared GC heap: Atomics on shared structs, Atomics.Mutex
++   and Atomics.Condition. Without it Atomics stays as it is. */
++static void js_ss_add_atomics(JSContext *ctx, JSValueConst global)
++{
++    static const char *const names[] = { "load", "store", "exchange", "compareExchange" };
++    static const int lengths[] = { 2, 3, 3, 4 };
++    JSValue atomics;
++    if (!ss_available())
++        return;
++    atomics = JS_GetPropertyStr(ctx, global, "Atomics");
++    if (!JS_IsObject(atomics)) {
++        JS_FreeValue(ctx, atomics);
++        return;
++    }
++    for (int i = 0; i < 4; i++) {
++        JSValue orig = JS_GetPropertyStr(ctx, atomics, names[i]);
++        JSValue f = JS_NewCFunctionData2(ctx, js_ss_atomics, names[i], lengths[i], i, 1, &orig);
++        JS_FreeValue(ctx, orig);
++        JS_DefinePropertyValueStr(ctx, atomics, names[i], f, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
++    }
++    JS_DefineLazyProperty(ctx, atomics, "Mutex", js_ss_mutex_init,
++                          JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
++    JS_DefineLazyProperty(ctx, atomics, "Condition", js_ss_cond_init,
++                          JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
++    JS_FreeValue(ctx, atomics);
++}
++
  /* The MessageChannel and MessagePort globals, made when first read */
  static void js_add_message_channel(JSContext *ctx, JSValueConst global)
  {
++    js_ss_add_atomics(ctx, global);
 +    JS_DefineLazyProperty(ctx, global, "SharedStructType", js_ss_init,
 +                          JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
      JS_DefineLazyProperty(ctx, global, "MessageChannel", js_message_channel_init,
                            JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
      JS_DefineLazyProperty(ctx, global, "MessagePort", js_message_port_init,
-@@ -8026,6 +8612,13 @@
+@@ -8026,6 +9042,16 @@
  static void js_std_finalize(JSRuntime *rt, void *arg)
  {
      JSThreadState *ts = arg;
@@ -628,12 +1058,15 @@
 +    free(ts->ss_map);
 +    if (ts->ss_scratch >= 0)
 +        js_ss_unhandle(ts->ss_scratch);
++    for (int i = 0; i < 2; i++)
++        if (ts->ss_vals[i] >= 0)
++            js_ss_unhandle(ts->ss_vals[i]);
 +    js_ss_thread_end();
 +#endif
      js_set_thread_state(rt, NULL);
      js_free_rt(rt, ts);
  }
-@@ -8081,6 +8674,10 @@
+@@ -8081,6 +9107,11 @@
      JS_NewClassID(rt, &ts->broadcast_class_id);
      JS_NewClass(rt, ts->broadcast_class_id, &js_broadcast_class);
      JS_SetSharedObjectClass(rt, ts->port_class_id, js_port_make);
@@ -641,6 +1074,7 @@
 +    JS_NewClass(rt, ts->ss_class_id, &js_ss_class);
 +    JS_SetSharedObjectClass(rt, ts->ss_class_id, js_ss_make);
 +    ts->ss_scratch = -1;
++    ts->ss_vals[0] = ts->ss_vals[1] = -1;
  #endif
  
      js_set_thread_state(rt, ts);
