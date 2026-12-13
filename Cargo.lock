@@ -220,6 +220,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "byteorder"
+version = "1.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816"
+
+[[package]]
 name = "bytes"
 version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -893,6 +899,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fxhash"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c31b6d751ae2c7f11320402d34e41349dd1016f8d5d45e48c4312bc8625af50c"
+dependencies = [
+ "byteorder",
+]
+
+[[package]]
 name = "fxprof-processed-profile"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1028,16 +1043,19 @@ dependencies = [
  "hyper-util",
  "libc",
  "mimalloc",
+ "night-compiler",
+ "night-snapshot",
  "parking_lot 0.13.0",
+ "rayon",
  "shuttle",
  "smallvec",
  "swc_common",
  "swc_ts_fast_strip",
  "tikv-jemallocator",
  "tokio",
- "wasm-encoder",
+ "wasm-encoder 0.264.0",
  "wasm-smith",
- "wasmparser",
+ "wasmparser 0.264.0",
  "wasmtime",
  "wasmtime-wasi",
  "wasmtime-wasi-http",
@@ -1610,6 +1628,28 @@ name = "new_debug_unreachable"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
+
+[[package]]
+name = "night-compiler"
+version = "0.1.0"
+source = "git+https://github.com/bytecodealliance/nightmonkey.git?rev=c8ced515870d4f0470f6cf5a8ce7639846ec5e33#c8ced515870d4f0470f6cf5a8ce7639846ec5e33"
+dependencies = [
+ "log",
+ "rayon",
+ "rustc-hash",
+ "waffle",
+ "wasmparser 0.248.0",
+]
+
+[[package]]
+name = "night-snapshot"
+version = "0.1.0"
+source = "git+https://github.com/bytecodealliance/nightmonkey.git?rev=c8ced515870d4f0470f6cf5a8ce7639846ec5e33#c8ced515870d4f0470f6cf5a8ce7639846ec5e33"
+dependencies = [
+ "anyhow",
+ "night-compiler",
+ "rustc-hash",
+]
 
 [[package]]
 name = "num-bigint"
@@ -3056,6 +3096,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64"
 
 [[package]]
+name = "waffle"
+version = "0.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1b083d7d2b68bd1da2ac0491d68e56096ccc3c8bac7bc998fe015744825c54f3"
+dependencies = [
+ "anyhow",
+ "fxhash",
+ "log",
+ "smallvec",
+ "wasm-encoder 0.248.0",
+ "wasmparser 0.248.0",
+]
+
+[[package]]
 name = "want"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3134,9 +3188,18 @@ dependencies = [
  "log",
  "petgraph",
  "smallvec",
- "wasm-encoder",
- "wasmparser",
+ "wasm-encoder 0.264.0",
+ "wasmparser 0.264.0",
  "wat",
+]
+
+[[package]]
+name = "wasm-encoder"
+version = "0.248.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac92cf547bc18d27ecc521015c08c353b4f18b84ab388bb6d1b6b682c620d9b6"
+dependencies = [
+ "leb128fmt",
 ]
 
 [[package]]
@@ -3144,7 +3207,7 @@ name = "wasm-encoder"
 version = "0.264.0"
 dependencies = [
  "leb128fmt",
- "wasmparser",
+ "wasmparser 0.264.0",
 ]
 
 [[package]]
@@ -3155,8 +3218,8 @@ checksum = "7835b37c16a0fb026135e368a75fd555c75329e38650fc2fb8f39bd34e2941f3"
 dependencies = [
  "anyhow",
  "indexmap",
- "wasm-encoder",
- "wasmparser",
+ "wasm-encoder 0.264.0",
+ "wasmparser 0.264.0",
 ]
 
 [[package]]
@@ -3166,8 +3229,18 @@ dependencies = [
  "anyhow",
  "arbitrary",
  "flagset",
- "wasm-encoder",
- "wasmparser",
+ "wasm-encoder 0.264.0",
+ "wasmparser 0.264.0",
+]
+
+[[package]]
+name = "wasmparser"
+version = "0.248.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa4439c5eee9df71ee0c6efb37f63b1fcb1fec38f85f5142c54e7ed05d33091a"
+dependencies = [
+ "bitflags",
+ "indexmap",
 ]
 
 [[package]]
@@ -3187,7 +3260,7 @@ version = "0.264.0"
 dependencies = [
  "anyhow",
  "termcolor",
- "wasmparser",
+ "wasmparser 0.264.0",
 ]
 
 [[package]]
@@ -3224,8 +3297,8 @@ dependencies = [
  "smallvec",
  "target-lexicon",
  "wasm-compose",
- "wasm-encoder",
- "wasmparser",
+ "wasm-encoder 0.264.0",
+ "wasmparser 0.264.0",
  "wasmtime-environ",
  "wasmtime-internal-cache",
  "wasmtime-internal-component-macro",
@@ -3272,8 +3345,8 @@ dependencies = [
  "serde_derive",
  "smallvec",
  "target-lexicon",
- "wasm-encoder",
- "wasmparser",
+ "wasm-encoder 0.264.0",
+ "wasmparser 0.264.0",
  "wasmprinter",
  "wasmtime-internal-component-util",
  "wasmtime-internal-core",
@@ -3341,7 +3414,7 @@ dependencies = [
  "pulley-interpreter",
  "smallvec",
  "target-lexicon",
- "wasmparser",
+ "wasmparser 0.264.0",
  "wasmtime-environ",
  "wasmtime-internal-core",
  "wasmtime-internal-unwinder",
@@ -3407,7 +3480,7 @@ dependencies = [
  "log",
  "object",
  "target-lexicon",
- "wasmparser",
+ "wasmparser 0.264.0",
  "wasmtime-environ",
  "wasmtime-internal-cranelift",
  "winch-codegen",
@@ -3501,7 +3574,7 @@ dependencies = [
  "log",
  "serde_json",
  "tokio",
- "wasmparser",
+ "wasmparser 0.264.0",
  "wasmtime",
  "wast",
 ]
@@ -3515,7 +3588,7 @@ dependencies = [
  "leb128fmt",
  "memchr",
  "unicode-width",
- "wasm-encoder",
+ "wasm-encoder 0.264.0",
 ]
 
 [[package]]
@@ -3556,7 +3629,7 @@ dependencies = [
  "smallvec",
  "target-lexicon",
  "thiserror",
- "wasmparser",
+ "wasmparser 0.264.0",
  "wasmtime-environ",
  "wasmtime-internal-core",
  "wasmtime-internal-cranelift",
@@ -3766,9 +3839,9 @@ dependencies = [
  "serde",
  "serde_derive",
  "serde_json",
- "wasm-encoder",
+ "wasm-encoder 0.264.0",
  "wasm-metadata",
- "wasmparser",
+ "wasmparser 0.264.0",
  "wit-parser",
 ]
 
@@ -3788,7 +3861,7 @@ dependencies = [
  "serde_derive",
  "serde_json",
  "unicode-ident",
- "wasmparser",
+ "wasmparser 0.264.0",
 ]
 
 [[package]]

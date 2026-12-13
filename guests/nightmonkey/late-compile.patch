@@ -1,0 +1,133 @@
+diff --git a/runtime/Night.h b/runtime/Night.h
+index 26a5bb9..e015562 100644
+--- a/runtime/Night.h
++++ b/runtime/Night.h
+@@ -107,6 +107,10 @@ static constexpr size_t kWizenThisSlots = 8;
+ // process; later calls are no-ops. Failures degrade to the interpreter
+ // (returning true); false means a real error (pending exception).
+ bool CompileInProcess(JSContext* cx, JS::Handle<JSScript*> script);
++// The same after the top level ran: the root was registered with
++// executedAtInit and NightSnapshotCaptureHeap recorded the live heap, so the
++// analysis sees the objects the top level built (greent experiment).
++bool CompileInProcessLate(JSContext* cx);
+ 
+ // Compiler options for the in-process batch: the nightmonkey CLI's
+ // compiler flags, space-separated (e.g. "--pipeline baseline
+diff --git a/runtime/NightInproc.cpp b/runtime/NightInproc.cpp
+index 2c615e3..bb0ba0d 100644
+--- a/runtime/NightInproc.cpp
++++ b/runtime/NightInproc.cpp
+@@ -193,6 +193,36 @@ static bool CompileInHost(JSContext* cx, JS::Handle<JSScript*> script) {
+   return true;
+ }
+ 
++extern "C" void night_runtime_arm_gname_fuses_from_live(JSContext* cx);
++
++bool js::CompileInProcessLate(JSContext* cx) {
++  if (night::gNightActivated || night::gNightRegistration.numRoots == 0) {
++    return true;
++  }
++  uint32_t req[night::kNightCompileRequestWords] = {
++      night::kNightCompileRequestVersion,
++      Addr(&night::gNightRegistration),
++      Addr(night::kNightHelpers),
++      static_cast<uint32_t>(night::kNightHelperCount),
++      Addr(gInprocOptions),
++  };
++  uint32_t resp[night::kNightCompileResponseWords] = {};
++  if (night::InprocHostCompile(req, sizeof(req), resp) != 0) {
++    return InprocFail("night_compile hostcall failed");
++  }
++  const uint8_t* desc =
++      reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(resp[0]));
++  const uint32_t* scriptMap =
++      reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(resp[2]));
++  if (!InstallAndArm(cx, desc, resp[1], scriptMap, resp[3])) {
++    return false;
++  }
++  // As snapshot activation: the top level ran before the write hooks existed.
++  night_runtime_arm_gname_fuses_from_live(cx);
++  night::gNightActivated = true;
++  return true;
++}
++
+ bool js::CompileInProcess(JSContext* cx, JS::Handle<JSScript*> script) {
+   // Single batch: only the first registered tree compiles; everything else
+   // (eval, -f prologues, other realms) stays interpreted.
+diff --git a/shell/nightshell.cpp b/shell/nightshell.cpp
+index 97a6769..015510f 100644
+--- a/shell/nightshell.cpp
++++ b/shell/nightshell.cpp
+@@ -46,6 +46,7 @@ using js::cli::OptionParser;
+ static bool enableNightSnapshot = false;
+ #ifdef ENABLE_JS_NIGHTMONKEY_INPROCESS
+ static bool enableNightInprocess = false;
++static bool enableNightLate = false;
+ #endif
+ 
+ static bool AddOptions(OptionParser& op) {
+@@ -62,6 +63,11 @@ static bool AddOptions(OptionParser& op) {
+                         "bodies (requires the wasm-jit-runner hostcalls)")) {
+     return false;
+   }
++  if (!op.addBoolOption('\0', "night-late",
++                        "Run the top level, capture its heap, compile "
++                        "in-process, then call main() (greent experiment)")) {
++    return false;
++  }
+   if (!op.addStringOption('\0', "night-options", "FLAGS",
+                           "Compiler flags for --night-inprocess, as the "
+                           "nightmonkey CLI takes them, space-separated "
+@@ -77,6 +83,10 @@ static bool OptionsParsed(OptionParser& op) {
+   night::NightSetWizening(enableNightSnapshot);
+ #ifdef ENABLE_JS_NIGHTMONKEY_INPROCESS
+   enableNightInprocess = op.getBoolOption("night-inprocess");
++  enableNightLate = op.getBoolOption("night-late");
++  if (enableNightLate) {
++    night::NightSetWizening(true);
++  }
+   // The option parser owns the string for the life of the process.
+   SetInprocOptions(op.getStringOption("night-options"));
+ #endif
+@@ -107,7 +117,7 @@ static bool WantsFullParse(bool primary) {
+     return true;
+   }
+ #ifdef ENABLE_JS_NIGHTMONKEY_INPROCESS
+-  if (enableNightInprocess && primary) {
++  if ((enableNightInprocess || enableNightLate) && primary) {
+     return true;
+   }
+ #endif
+@@ -130,6 +140,12 @@ static bool ScriptCompiled(JSContext* cx, JS::HandleScript script,
+       return false;
+     }
+   }
++  if (enableNightLate && primary) {
++    if (!JS::NightRegisterRoot(cx, script, /* executedAtInit = */ true) ||
++        !NightSnapshotCaptureExtras(cx, script)) {
++      return false;
++    }
++  }
+ #endif
+   return true;
+ }
+@@ -141,6 +157,19 @@ static bool ScriptExecuted(JSContext* cx, JS::HandleScript script,
+   if (enableNightSnapshot && !NightSnapshotCaptureHeap(cx)) {
+     return false;
+   }
++#ifdef ENABLE_JS_NIGHTMONKEY_INPROCESS
++  if (enableNightLate && primary) {
++    if (!NightSnapshotCaptureHeap(cx) || !CompileInProcessLate(cx)) {
++      return false;
++    }
++    JS::Rooted<JSObject*> glob(cx, JS::CurrentGlobalOrNull(cx));
++    JS::Rooted<JS::Value> ret(cx);
++    if (!JS_CallFunctionName(cx, glob, "main",
++                             JS::HandleValueArray::empty(), &ret)) {
++      return false;
++    }
++  }
++#endif
+   return true;
+ }
+ 

@@ -286,7 +286,15 @@ impl Analysis {
 fn rewrite_input(wasm: &[u8]) -> wasmtime::Result<crate::rewrite::Rewritten> {
     #[cfg(feature = "wat")]
     let wasm = wat::parse_bytes(wasm)?;
-    crate::rewrite::rewrite(&wasm)
+    #[allow(unused_mut)]
+    let mut rewritten = crate::rewrite::rewrite(&wasm)?;
+    #[cfg(feature = "night")]
+    if crate::night::wanted(&rewritten.wasm) {
+        rewritten.wasm = crate::night::edit(&rewritten.wasm).map_err(|e| wasmtime::Error::msg(format!("{e:#}")))?;
+        // Added functions stay in a thread's table.
+        rewritten.reusable_instances = false;
+    }
+    Ok(rewritten)
 }
 
 /// The Engine for `options`, as the CLI configures it; may adjust `tuning`
