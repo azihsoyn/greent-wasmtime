@@ -9,7 +9,7 @@ repository = "https://github.com/azihsoyn/greent-wasmtime"
 publish = false
 
 [workspace]
-members = ["crates/greent-wasi", "crates/greent-llvm", "crates/greent-spec-wast"]
+members = ["crates/greent-wasi", "crates/greent-llvm", "crates/greent-spec-wast", "crates/greent-tsc"]
 exclude = ["guests", "vendor"]
 
 [[bin]]
