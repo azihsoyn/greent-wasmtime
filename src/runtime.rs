@@ -2184,6 +2184,8 @@ fn launch(
     #[cfg(feature = "typescript")]
     add_strip_types(&mut linker)?;
     add_ayu(&mut linker)?;
+    #[cfg(feature = "night")]
+    crate::night::add_to_linker(&mut linker)?;
     // `() -> i32`: how many green threads can run at once (the workers), for
     // guests that size thread pools (navigator.hardwareConcurrency); WASI
     // has no way to ask.

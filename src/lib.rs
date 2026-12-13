@@ -4,6 +4,8 @@ pub mod embed;
 pub mod executor;
 pub mod guest_stack;
 pub mod idle;
+#[cfg(feature = "night")]
+pub mod night;
 pub mod parker;
 #[cfg(unix)]
 pub mod preempt;
