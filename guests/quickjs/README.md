@@ -144,6 +144,35 @@ On an Apple M5 Pro: six `fib(27)` take 80 ms one after another and 16 ms with
 `go`; 100,000 tasks waiting at once take about 3.2 KB each (RSS 339 MB), and
 10,000 small tasks about 8-9 µs each.
 
+## Shared structs
+
+`SharedStructType` (`shared-struct.patch`, greent docs/17) makes structs that
+live in greent's shared GC heap: every Worker that gets one reads and writes
+the same object. Run greent with `GREENT_SHARED_STRUCTS=true`; without it
+`new SharedStructType` throws a TypeError.
+
+```js
+const Point = new SharedStructType(["x", "y"]);
+const p = new Point();          // fields start undefined
+p.x = 1; p.y = "a string";
+worker.postMessage(p);          // passed by reference
+// in the worker: e.data.x === 1, and writes are seen by every thread
+```
+
+- A field holds undefined, null, a boolean, a number, a string or another
+  shared struct; anything else throws a TypeError. Structs are not extensible.
+- The same struct is the same object in a thread (`===`), however it arrived.
+- `Atomics.load`, `store`, `exchange` and `compareExchange` take a struct and
+  a field name (`compareExchange` compares as `===`).
+- `Atomics.Mutex` (`lock`, `tryLock`, `lockWithTimeout`) and
+  `Atomics.Condition` (`wait`, `notify`) follow V8's API. They are shared too:
+  fields can hold them and messages carry them.
+
+```js
+const m = new Atomics.Mutex(), c = new Atomics.Condition();
+Atomics.Mutex.lock(m, () => { while (!done) Atomics.Condition.wait(c, m); });
+```
+
 ## Channels
 
 `qjs:channel` (`channel.patch`; `Channel` is also exported by `qjs:tasks`)

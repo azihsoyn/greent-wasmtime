@@ -325,6 +325,9 @@ impl SharedThreadSpawner for Spawner {
         // The store is made when the thread first runs: threads waiting for a
         // worker hold only their start.
         let gate = me.gc.as_ref().map(|(_, gate)| gate.clone());
+        if let Some(gate) = &gate {
+            gate.set_executor(self.executor().clone());
+        }
         self.executor().spawn(gated_thread(gate, async move {
             let result = match new_thread_store(&me) {
                 // SAFETY: `run` keeps the component's store while threads run.

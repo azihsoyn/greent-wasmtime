@@ -24,7 +24,7 @@ use crate::executor::Executor;
 use crate::parker::{Parker, WaiterHandle};
 use crate::guest_stack;
 use crate::rewrite::{
-    IMPORT_MODULE, NOTIFY, NOTIFY_M64, PREFETCH, RESET_GLOBAL_PREFIX, STACK_POINTER_EXPORT, WAIT_UNSHARED, WAIT32, WAIT32_M64, WAIT64,
+    IMPORT_MODULE, NOTIFY, NOTIFY_M64, PREFETCH, RESET_GLOBAL_PREFIX, SHARED_STRUCT_PREFIX, STACK_POINTER_EXPORT, WAIT_UNSHARED, WAIT32, WAIT32_M64, WAIT64,
     WAIT64_M64,
 };
 use crate::sched::yield_global;
@@ -557,7 +557,7 @@ pub struct Shared {
     /// for every thread (docs/17).
     gc_heap: Option<wasmtime::SharedGcHeap>,
     /// With a collected `gc_heap`: which stores run wasm, for stopping them.
-    gc_gate: Option<Arc<GcGate>>,
+    pub gc_gate: Option<Arc<GcGate>>,
     next_tid: Padded<AtomicI32>,
     /// First reason wins; any thread trapping or calling proc_exit ends the run.
     ending: OnceLock<Ending>,
@@ -992,6 +992,16 @@ pub struct GcGate {
     /// has no epoch checks (async preemption). Without it, epoch checks stop
     /// the threads.
     safepoints: Option<SafepointPatcher>,
+    /// The executor whose compactor must leave the fiber stacks alone while
+    /// a collection reads them (`Executor::pause_compaction`).
+    executor: std::sync::OnceLock<Arc<Executor>>,
+    /// Collections so far, and nanoseconds spent waiting for the other
+    /// stores to stop and from then to the end of the collection (`--stats`).
+    pub collections: AtomicU64,
+    pub stopping_ns: AtomicU64,
+    pub collecting_ns: AtomicU64,
+    /// When the running collection asked the stores to stop, and when they had.
+    started: Mutex<Option<(std::time::Instant, std::time::Instant)>>,
 }
 
 /// `Module::set_gc_safepoints` or `Component::set_gc_safepoints`.
@@ -1056,7 +1066,17 @@ impl GcGate {
             collected: std::sync::Condvar::new(),
             engine,
             safepoints,
+            executor: std::sync::OnceLock::new(),
+            collections: AtomicU64::new(0),
+            stopping_ns: AtomicU64::new(0),
+            collecting_ns: AtomicU64::new(0),
+            started: Mutex::new(None),
         }
+    }
+
+    /// The executor that runs the gated stores, if it compacts stacks.
+    pub fn set_executor(&self, executor: Arc<Executor>) {
+        let _ = self.executor.set(executor);
     }
 
     /// Counts a poll as running wasm, unless a collection is pending: then
@@ -1128,6 +1148,7 @@ impl GcGate {
             std::future::poll_fn(|cx| self.enter_here(cx)).await;
             return false;
         }
+        let asked = std::time::Instant::now();
         match &self.safepoints {
             // Threads running wasm stop at their next GC safepoint site; a
             // signal no longer parks them where frames have no stack maps.
@@ -1149,12 +1170,24 @@ impl GcGate {
             Poll::Pending
         })
         .await;
+        if let Some(executor) = self.executor.get() {
+            executor.pause_compaction();
+        }
+        *self.started.lock().unwrap() = Some((asked, std::time::Instant::now()));
         true
     }
 
     /// After this store's collection: lets the others run, then counts this
     /// one as running again.
     async fn resume(&self) {
+        if let Some((asked, stopped)) = self.started.lock().unwrap().take() {
+            self.collections.fetch_add(1, Ordering::Relaxed);
+            self.stopping_ns.fetch_add((stopped - asked).as_nanos() as u64, Ordering::Relaxed);
+            self.collecting_ns.fetch_add(stopped.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        if let Some(executor) = self.executor.get() {
+            executor.resume_compaction();
+        }
         if let Some(patch) = &self.safepoints {
             patch(false).expect("patching out GC safepoints");
         }
@@ -2169,6 +2202,11 @@ fn launch(
 
     if let (Some(heap), Some(gate)) = (&shared.gc_heap, &shared.gc_gate) {
         heap.set_stop_the_world(gate.clone());
+        // Without the `tokio-executor` feature, Mn is the only backend.
+        #[allow(irrefutable_let_patterns)]
+        if let Backend::Mn(executor) = &shared.backend {
+            gate.set_executor(executor.clone());
+        }
     }
     let (main_tx, main_rx) = match &shared.hooks {
         Some(_) => {
@@ -2186,6 +2224,24 @@ fn launch(
     add_ayu(&mut linker)?;
     #[cfg(feature = "night")]
     crate::night::add_to_linker(&mut linker)?;
+    // With GREENT_SHARED_STRUCTS the rewrite calls src/shared_struct.wat's
+    // functions instead of these.
+    for import in module.imports() {
+        if import.module() == IMPORT_MODULE
+            && import.name().starts_with(SHARED_STRUCT_PREFIX)
+            && let wasmtime::ExternType::Func(ty) = import.ty()
+        {
+            let name = import.name().to_string();
+            linker.func_new(IMPORT_MODULE, import.name(), ty, move |_, _, results| {
+                // Without the added code (GREENT_SHARED_STRUCTS off).
+                if name == "ss_available" {
+                    results[0] = wasmtime::Val::I32(0);
+                    return Ok(());
+                }
+                wasmtime::bail!("`{IMPORT_MODULE}.{name}` needs GREENT_SHARED_STRUCTS=true")
+            })?;
+        }
+    }
     // `() -> i32`: how many green threads can run at once (the workers), for
     // guests that size thread pools (navigator.hardwareConcurrency); WASI
     // has no way to ask.

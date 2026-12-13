@@ -22,6 +22,12 @@
 //!
 //! The guest's `__stack_pointer` global is exported as `STACK_POINTER_EXPORT`
 //! so the host can tell how much of a waiting thread's stack is in use.
+//!
+//! With `shared_structs`, a module that imports `greent.ss_*` (shared structs
+//! for C guests, docs/17) gets the functions of `src/shared_struct.wat` with
+//! their types and shared table, and its calls to those imports call them
+//! instead. The imports stay (the host defines them as traps), so no index
+//! moves.
 
 use wasm_encoder::reencode::{Error, Reencode};
 use wasm_encoder::{EntityType, Function, Instruction, ValType};
@@ -44,6 +50,10 @@ pub const PREFETCH: &str = "prefetch";
 pub const STACK_POINTER_EXPORT: &str = "__greent_stack_pointer";
 /// Prefix of the exports of other mutable globals (`Rewritten::reset_globals`).
 pub const RESET_GLOBAL_PREFIX: &str = "__greent_global_";
+/// Prefix of the `greent` imports that `src/shared_struct.wat` defines.
+pub const SHARED_STRUCT_PREFIX: &str = "ss_";
+/// `src/shared_struct.wat`, compiled by build.rs.
+const SHARED_STRUCT_LIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shared_struct.wasm"));
 
 /// Maximum for a memory made shared that declares none (shared memories need
 /// one): the most a 32-bit memory may declare, 4 GiB in its page size and at
@@ -103,6 +113,11 @@ struct Rewriter {
     /// Parameter count of each defined function, and the next body's index.
     func_params: Vec<u32>,
     next_body: usize,
+    /// `src/shared_struct.wat`, for a module that imports `greent.ss_*`.
+    library: Option<Library>,
+    /// Each `greent.ss_*` import's function index, and the library function
+    /// that replaces it.
+    library_calls: std::collections::HashMap<u32, u32>,
 }
 
 /// A function added to throw one tag, so that functions throwing it only call
@@ -118,6 +133,108 @@ struct ThrowHelper {
     params: u32,
     /// The helper's index in the rewritten module.
     func: u32,
+}
+
+/// The parts of `src/shared_struct.wat` the rewrite adds to a module.
+struct Library {
+    types: wasmparser::TypeSectionReader<'static>,
+    /// Each function's type, in the library's indices.
+    funcs: Vec<u32>,
+    table: wasmparser::Table<'static>,
+    bodies: Vec<wasmparser::FunctionBody<'static>>,
+    /// Where the library's types, table and functions go in the module.
+    at: LibraryIndices,
+}
+
+/// Moves the library's indices to where it sits in the module. Its memory 0
+/// is the module's.
+#[derive(Clone, Copy)]
+struct LibraryIndices {
+    types: u32,
+    table: u32,
+    funcs: u32,
+}
+
+impl Reencode for LibraryIndices {
+    type Error = RewriteError;
+    fn type_index(&mut self, ty: u32) -> Result<u32, Error<RewriteError>> {
+        Ok(self.types + ty)
+    }
+    fn function_index(&mut self, func: u32) -> Result<u32, Error<RewriteError>> {
+        Ok(self.funcs + func)
+    }
+    fn table_index(&mut self, _table: u32) -> Result<u32, Error<RewriteError>> {
+        Ok(self.table)
+    }
+}
+
+impl Library {
+    /// Parses the library, to sit at `at`, and maps each `greent.ss_*` import
+    /// (its function index and type) to the library function that replaces it.
+    fn new(
+        at: LibraryIndices,
+        imports: &[(u32, &str, u32)],
+        func_types: &[Option<wasmparser::FuncType>],
+    ) -> wasmtime::Result<(Self, std::collections::HashMap<u32, u32>)> {
+        let mut types = None;
+        let mut lib_types = Vec::new();
+        let mut funcs = Vec::new();
+        let mut table = None;
+        let mut bodies = Vec::new();
+        let mut exports = std::collections::HashMap::new();
+        for payload in Parser::new(0).parse_all(SHARED_STRUCT_LIB) {
+            match payload? {
+                Payload::TypeSection(r) => {
+                    types = Some(r.clone());
+                    for group in r {
+                        for ty in group?.into_types() {
+                            lib_types.push(match ty.composite_type.inner {
+                                wasmparser::CompositeInnerType::Func(f) => Some(f),
+                                _ => None,
+                            });
+                        }
+                    }
+                }
+                Payload::FunctionSection(r) => {
+                    for ty in r {
+                        funcs.push(ty?);
+                    }
+                }
+                Payload::TableSection(r) => {
+                    for t in r {
+                        table = Some(t?);
+                    }
+                }
+                Payload::ExportSection(r) => {
+                    for e in r {
+                        let e = e?;
+                        exports.insert(e.name, e.index);
+                    }
+                }
+                Payload::CodeSectionEntry(body) => bodies.push(body),
+                _ => {}
+            }
+        }
+        let mut calls = std::collections::HashMap::new();
+        for &(import, name, ty) in imports {
+            let Some(&func) = exports.get(name) else {
+                wasmtime::bail!("greent has no shared-struct function `{IMPORT_MODULE}.{name}`");
+            };
+            let want = lib_types[funcs[func as usize] as usize].as_ref();
+            if func_types.get(ty as usize).and_then(Option::as_ref) != want {
+                wasmtime::bail!("`{IMPORT_MODULE}.{name}` is imported with the wrong type");
+            }
+            calls.insert(import, at.funcs + func);
+        }
+        let lib = Library {
+            types: types.expect("the library has types"),
+            funcs,
+            table: table.expect("the library has a table"),
+            bodies,
+            at,
+        };
+        Ok((lib, calls))
+    }
 }
 
 /// Position of a non-custom section in a module (the tag section sits
@@ -152,6 +269,19 @@ impl Rewriter {
         for (_, params, results) in self.host_imports() {
             types.ty().function(params.iter().copied(), results.iter().copied());
         }
+        if let Some(lib) = &self.library {
+            let mut at = lib.at;
+            wasm_encoder::reencode::utils::parse_type_section(&mut at, types, lib.types.clone())
+                .expect("the library's types re-encode");
+        }
+    }
+
+    fn add_table(&self, tables: &mut wasm_encoder::TableSection) -> Result<(), Error<RewriteError>> {
+        if let Some(lib) = &self.library {
+            let mut at = lib.at;
+            at.parse_table(tables, lib.table.clone())?;
+        }
+        Ok(())
     }
 
     fn add_imports(&self, imports: &mut wasm_encoder::ImportSection) {
@@ -254,6 +384,11 @@ impl Reencode for Rewriter {
         for h in self.throw_helpers.values() {
             functions.function(h.ty);
         }
+        if let Some(lib) = &self.library {
+            for &ty in &lib.funcs {
+                functions.function(lib.at.types + ty);
+            }
+        }
         Ok(())
     }
 
@@ -272,6 +407,12 @@ impl Reencode for Rewriter {
             f.instruction(&Instruction::Throw(tag));
             f.instruction(&Instruction::End);
             code.function(&f);
+        }
+        if let Some(lib) = &self.library {
+            let mut at = lib.at;
+            for body in &lib.bodies {
+                wasm_encoder::reencode::utils::parse_function_body(&mut at, code, body.clone())?;
+            }
         }
         Ok(())
     }
@@ -331,6 +472,11 @@ impl Reencode for Rewriter {
             self.add_imports(&mut imports);
             module.section(&imports);
         }
+        if missing(wasm_encoder::SectionId::Table) && self.library.is_some() {
+            let mut tables = wasm_encoder::TableSection::new();
+            self.add_table(&mut tables)?;
+            module.section(&tables);
+        }
         if missing(wasm_encoder::SectionId::Export) {
             let mut exports = wasm_encoder::ExportSection::new();
             self.add_exports(&mut exports);
@@ -339,6 +485,15 @@ impl Reencode for Rewriter {
             }
         }
         Ok(())
+    }
+
+    fn parse_table_section(
+        &mut self,
+        tables: &mut wasm_encoder::TableSection,
+        section: wasmparser::TableSectionReader<'_>,
+    ) -> Result<(), Error<RewriteError>> {
+        wasm_encoder::reencode::utils::parse_table_section(self, tables, section)?;
+        self.add_table(tables)
     }
 
     fn parse_memory_section(
@@ -411,6 +566,12 @@ impl Reencode for Rewriter {
                 Operator::MemoryAtomicWait32 { memarg } => self.host_call(&mut f, 0, &memarg)?,
                 Operator::MemoryAtomicWait64 { memarg } => self.host_call(&mut f, 1, &memarg)?,
                 Operator::MemoryAtomicNotify { memarg } => self.host_call(&mut f, 2, &memarg)?,
+                Operator::Call { function_index } if self.library_calls.contains_key(&function_index) => {
+                    f.instruction(&Instruction::Call(self.library_calls[&function_index]));
+                }
+                Operator::ReturnCall { function_index } if self.library_calls.contains_key(&function_index) => {
+                    f.instruction(&Instruction::ReturnCall(self.library_calls[&function_index]));
+                }
                 Operator::Throw { tag_index } if self.throw_helpers.contains_key(&tag_index) => {
                     f.instruction(&Instruction::Call(self.throw_helpers[&tag_index].func));
                     f.instruction(&Instruction::Unreachable);
@@ -468,7 +629,10 @@ pub struct Rewritten {
 }
 
 /// Rewrites the module (see the module docs).
-pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<Rewritten> {
+/// With `shared_structs`, a module that imports `greent.ss_*` gets
+/// `src/shared_struct.wat` (see the module docs); without it, the imports
+/// stay plain imports.
+pub fn rewrite(wasm: &[u8], shared_structs: bool) -> wasmtime::Result<Rewritten> {
     // The rewrite indexes by what the module declares, and could turn an
     // invalid module into a valid one (a wait with no memory into a call):
     // only valid input goes on. Wasmtime then checks its own feature set.
@@ -495,6 +659,10 @@ pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<Rewritten> {
     let mut defined_funcs = 0u32;
     let mut type_params: Vec<Option<u32>> = Vec::new();
     let mut func_params: Vec<u32> = Vec::new();
+    let mut func_types: Vec<Option<wasmparser::FuncType>> = Vec::new();
+    // Each `greent.ss_*` import: function index, name, type.
+    let mut ss_imports: Vec<(u32, &str, u32)> = Vec::new();
+    let mut tables = 0u32;
     for payload in Parser::new(0).parse_all(wasm) {
         match payload? {
             Payload::TagSection(r) => {
@@ -520,13 +688,24 @@ pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<Rewritten> {
                                 None
                             }
                         });
+                        func_types.push(match ty.composite_type.inner {
+                            wasmparser::CompositeInnerType::Func(f) => Some(f),
+                            _ => None,
+                        });
                     }
                 }
             }
             Payload::ImportSection(r) => {
                 for imp in r.into_imports() {
-                    match imp?.ty {
-                        TypeRef::Func(_) | TypeRef::FuncExact(_) => imported_funcs += 1,
+                    let imp = imp?;
+                    match imp.ty {
+                        TypeRef::Func(ty) | TypeRef::FuncExact(ty) => {
+                            if imp.module == IMPORT_MODULE && imp.name.starts_with(SHARED_STRUCT_PREFIX) {
+                                ss_imports.push((imported_funcs, imp.name, ty));
+                            }
+                            imported_funcs += 1;
+                        }
+                        TypeRef::Table(_) => tables += 1,
                         TypeRef::Memory(m) => {
                             imported_memories += 1;
                             imported_memory_types.push(m);
@@ -536,7 +715,6 @@ pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<Rewritten> {
                             uses_exceptions = true;
                             tag_types.push(t.func_type_idx);
                         }
-                        _ => {}
                     }
                 }
             }
@@ -560,6 +738,7 @@ pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<Rewritten> {
             }
             Payload::TableSection(r) => {
                 for t in r {
+                    tables += 1;
                     defines_shared_state |= t?.ty.shared;
                 }
             }
@@ -643,6 +822,25 @@ pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<Rewritten> {
         let func = imported_funcs + ADDED + defined_funcs + k as u32;
         throw_helpers.insert(tag, ThrowHelper { ty, params, func });
     }
+    // The library's functions go after the throw helpers, its types after
+    // the host imports' and its table after the module's.
+    let (library, library_calls) = if ss_imports.is_empty() || !shared_structs {
+        (None, std::collections::HashMap::new())
+    } else {
+        if memory64.first() == Some(&true) {
+            wasmtime::bail!("shared structs (`{IMPORT_MODULE}.ss_*`) need a 32-bit memory 0");
+        }
+        let at = LibraryIndices {
+            types: types + ADDED,
+            table: tables,
+            funcs: imported_funcs + ADDED + defined_funcs + thrown_tags.len() as u32,
+        };
+        // Its table is shared, and its objects live in a GC heap.
+        defines_shared_state = true;
+        uses_gc_types = true;
+        let (lib, calls) = Library::new(at, &ss_imports, &func_types)?;
+        (Some(lib), calls)
+    };
     let mut module = wasm_encoder::Module::new();
     Rewriter {
         imported_funcs,
@@ -655,6 +853,8 @@ pub fn rewrite(wasm: &[u8]) -> wasmtime::Result<Rewritten> {
         throw_helpers,
         func_params,
         next_body: 0,
+        library,
+        library_calls,
     }
         .parse_core_module(&mut module, Parser::new(0), wasm)
         .map_err(|e| wasmtime::Error::msg(format!("rewrite failed: {e:?}")))?;

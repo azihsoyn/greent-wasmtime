@@ -26,7 +26,7 @@ impl CoreModuleHooks for Rewrite {
         if Module::validate(engine, wasm).is_err() {
             return Ok(wasm.to_vec());
         }
-        Ok(rewrite(wasm)?.wasm)
+        Ok(rewrite(wasm, false)?.wasm)
     }
 
     fn before_instantiate(
