@@ -389,6 +389,8 @@ A C program cannot write GC instructions. With `GREENT_SHARED_STRUCTS=true`, whe
 
 It is off by default. The added code makes the module a GC module, whose threads cost more to run even when no shared struct is used (a QuickJS channel round trip goes from 0.96 µs to 1.46 µs). Off, `ss_available` returns 0 and the other `ss_*` trap.
 
+Even with `GREENT_LLVM=true`, a module whose shared GC heap is collected is compiled with Cranelift: LLVM's code has neither safepoint sites nor stack maps, so the heap would fill up uncollected.
+
 - The program holds a struct by a handle, an element of the shared table. It gets handles with `ss_grow` and empties one with `ss_clear` when done.
 - `ss_new(id, layout, field count, handle)` makes a struct. `id` and `layout` are numbers the program chooses; `ss_id`, `ss_layout` and `ss_len` read them.
 - A field is one reference, so another thread reads a written value whole.

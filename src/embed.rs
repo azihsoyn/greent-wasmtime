@@ -240,8 +240,17 @@ impl Analysis {
     /// threads where frames have stack maps, which a signal does not. With
     /// async preemption the code gets GC safepoint sites that a collection
     /// patches in; else it keeps its epoch checks.
+    /// Such a module is compiled without LLVM.
     fn options(&self, options: &Options) -> Options {
         let mut options = options.clone();
+        // LLVM's code has neither safepoint sites nor stack maps, so the
+        // shared heap could never be collected: compile with Cranelift.
+        if self.shares_gc_heap(&options.tuning) && options.llvm {
+            if options.llvm_verbose {
+                eprintln!("greent: compiling with Cranelift: the module shares a collected GC heap");
+            }
+            options.llvm = false;
+        }
         if self.shares_gc_heap(&options.tuning) && options.epoch && !options.llvm && options.async_preemption {
             options.tuning.gc_safepoint_sites = true;
         }
