@@ -76,6 +76,9 @@ pub struct Options {
     pub tuning: Tuning,
     /// Let Cranelift inline calls within the module (`GREENT_INLINING`).
     pub inlining: bool,
+    /// A task woken or spawned into an empty runnext does not wake a sleeping
+    /// worker; the ticker bounds the wait (`GREENT_LAZY_WAKE`, docs/05).
+    pub lazy_wake: bool,
     /// Defines the `greent.ss_*` imports (shared structs for C programs,
     /// docs/17) with code added to the module (`GREENT_SHARED_STRUCTS`),
     /// which makes it a GC module. Off, or without the shared instance, they
@@ -138,6 +141,7 @@ impl Default for Options {
             perf_map: false,
             tuning: Tuning::default(),
             inlining: false,
+            lazy_wake: true,
             shared_structs: SHARED_INSTANCE_SUPPORTED,
             max_memory_size: None,
             configure: None,
@@ -204,6 +208,7 @@ impl Options {
             perf_map: cfg!(feature = "perf-map") && env_flag("GREENT_PERF_MAP", d.perf_map)?,
             tuning,
             inlining: env_flag("GREENT_INLINING", d.inlining)?,
+            lazy_wake: env_flag("GREENT_LAZY_WAKE", d.lazy_wake)?,
             shared_structs: env_flag(
                 "GREENT_SHARED_STRUCTS",
                 tuning.shared_instance && epoch && !(cfg!(feature = "llvm") && env_flag("GREENT_LLVM", d.llvm)?),
@@ -629,18 +634,24 @@ impl Program {
     /// Starts the thread that preempts green threads running wasm with
     /// signals, if the program uses that, until the `Program` is dropped.
     pub fn start_preemption(&self, ex: &Arc<Executor>) {
-        #[cfg(unix)]
-        if self.options.async_preemption {
-            let (ex, ticking, tick) = (ex.clone(), self.ticking.clone(), self.options.tick);
-            let _ = std::thread::Builder::new().name("greent-preempt".into()).spawn(move || {
-                while ticking.load(Ordering::Relaxed) {
-                    std::thread::sleep(tick);
+        let preempt = cfg!(unix) && self.options.async_preemption;
+        if !preempt && !self.options.lazy_wake {
+            return;
+        }
+        if self.options.lazy_wake {
+            ex.defer_wakes();
+        }
+        let (ex, ticking, tick) = (ex.clone(), self.ticking.clone(), self.options.tick);
+        let _ = std::thread::Builder::new().name("greent-preempt".into()).spawn(move || {
+            while ticking.load(Ordering::Relaxed) {
+                std::thread::sleep(tick);
+                #[cfg(unix)]
+                if preempt {
                     ex.preempt_running();
                 }
-            });
-        }
-        #[cfg(not(unix))]
-        let _ = ex;
+                ex.tick();
+            }
+        });
     }
 
     /// The M:N executor `run` uses, created with the first run.

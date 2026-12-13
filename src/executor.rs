@@ -38,7 +38,7 @@ use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::task::{Context, Poll, Wake, Waker};
 
 use futures_task::{ArcWake, waker_ref};
@@ -214,6 +214,10 @@ struct Shared {
     gc_pauses: AtomicU32,
     /// Worker threads that have not ended (`Executor::shutdown`).
     live_workers: AtomicUsize,
+    /// Whether a task put in an empty runnext may skip waking a sleeper
+    /// (`Executor::defer_wakes`), and whether one did since the last tick.
+    lazy_wake: AtomicBool,
+    deferred: AtomicBool,
 }
 
 /// Returns the dead part of a guest stack to the OS: (lo, sp) -> bytes.
@@ -223,9 +227,24 @@ impl Shared {
     fn schedule_woken(self: &Arc<Self>, task: Arc<Task>) {
         let local = match current_ctx().filter(|ctx| Arc::ptr_eq(&ctx.exec, self)) {
             Some(ctx) => {
-                if let Some(prev) = self.runnext[ctx.id].put(task) {
+                let prev = self.runnext[ctx.id].put(task);
+                let had_prev = prev.is_some();
+                if let Some(prev) = prev {
                     ctx.local.push(prev);
                 }
+                if self.lazy_wake.load(Ordering::Relaxed) && !had_prev && !ctx.deferred_wake.get() {
+                    let eager = ctx.eager_wakes.get();
+                    if eager == 0 {
+                        // This worker runs the task once the current one parks;
+                        // wake a sleeper only if more work queues up meanwhile.
+                        ctx.deferred_wake.set(true);
+                        ctx.deferred_at.set(Some(Instant::now()));
+                        self.deferred.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    ctx.eager_wakes.set(eager - 1);
+                }
+                ctx.deferred_wake.set(false);
                 None
             }
             None => Some(task),
@@ -276,7 +295,19 @@ struct WorkerCtx {
     /// Owner / chain members notified on this worker since they parked.
     chain_ready: RefCell<std::collections::VecDeque<*const Task>>,
     handoffs: Cell<u32>,
+    /// A task went to this worker's empty runnext without waking a sleeper.
+    deferred_wake: Cell<bool>,
+    deferred_at: Cell<Option<Instant>>,
+    /// Wakes to send at once before deferring again: the last deferred task
+    /// waited too long (`DEFER_LIMIT`) for the running one to park.
+    eager_wakes: Cell<u32>,
 }
+
+/// How long a deferred wake may leave a task waiting in runnext before this
+/// worker stops deferring for `EAGER_WAKES` wakes (a parent that spawns a child
+/// and keeps computing would otherwise run in series with it).
+const DEFER_LIMIT: Duration = Duration::from_micros(5);
+const EAGER_WAKES: u32 = 64;
 
 thread_local! {
     /// This worker's context; set once when the worker starts and never freed
@@ -666,6 +697,8 @@ impl Executor {
             guest_bytes_released: AtomicU64::new(0),
             gc_pauses: AtomicU32::new(0),
             live_workers: AtomicUsize::new(0),
+            lazy_wake: AtomicBool::new(false),
+            deferred: AtomicBool::new(false),
         });
         if let Some(every) = compact_every {
             let exec = shared.clone();
@@ -695,6 +728,23 @@ impl Executor {
     /// task waits for it: a yield would only resume the same thread, and costs
     /// two signals.
     #[cfg(unix)]
+    /// Lets a task that goes to an empty runnext skip waking a sleeping
+    /// worker: the running thread usually blocks soon and this worker runs it.
+    /// The caller must call `tick` periodically, which wakes one if the task
+    /// still waits (a thread that runs on without blocking or preemption).
+    pub fn defer_wakes(&self) {
+        self.shared.lazy_wake.store(true, Ordering::Relaxed);
+    }
+
+    /// For a ticker: wakes a sleeper if a wake was deferred since the last
+    /// tick and work is still visible.
+    pub fn tick(&self) {
+        let s = &*self.shared;
+        if s.deferred.load(Ordering::Relaxed) && s.deferred.swap(false, Ordering::Relaxed) && s.has_visible_work() {
+            s.wake_one();
+        }
+    }
+
     pub fn preempt_running(&self) {
         let s = &*self.shared;
         let queued = s.has_visible_work();
@@ -809,6 +859,7 @@ impl Executor {
 
 fn run_task(ctx: &WorkerCtx, task: Arc<Task>) {
     task.state.run();
+    ctx.deferred_wake.set(false);
     let st = &ctx.exec.stats[ctx.id];
     inc(&st.runs);
     // Only the worker running the task writes `last_worker`, so no read-modify-write is needed.
@@ -842,6 +893,12 @@ fn run_task(ctx: &WorkerCtx, task: Arc<Task>) {
     ctx.owner_cx.set(None);
     ctx.current.set(std::ptr::null());
     release_chain(ctx);
+    if ctx.deferred_wake.get()
+        && let Some(at) = ctx.deferred_at.take()
+        && at.elapsed() > DEFER_LIMIT
+    {
+        ctx.eager_wakes.set(EAGER_WAKES);
+    }
     if ready {
         *slot = None;
         task.state.finish();
@@ -947,6 +1004,9 @@ fn worker_loop(id: usize, exec: Arc<Shared>, local: Worker<Arc<Task>>) {
         chain: RefCell::new(Vec::with_capacity(HANDOFF_LIMIT as usize)),
         chain_ready: RefCell::new(std::collections::VecDeque::with_capacity(HANDOFF_LIMIT as usize)),
         handoffs: Cell::new(0),
+        deferred_wake: Cell::new(false),
+        deferred_at: Cell::new(None),
+        eager_wakes: Cell::new(0),
     });
     CURRENT.with(|c| c.set(Rc::as_ptr(&ctx)));
     let mut tick: u32 = 0;

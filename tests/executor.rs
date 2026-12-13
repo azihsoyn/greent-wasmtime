@@ -194,6 +194,53 @@ fn task_woken_by_a_busy_task_runs() {
     }
 }
 
+/// With deferred wakes, a task spawned by one that then runs on without
+/// yielding still runs on another worker: `tick` wakes a sleeper for it.
+/// Each round lets the workers fall asleep first, so no spinner steals it.
+#[test]
+fn deferred_wake_is_sent_by_tick() {
+    for workers in [2, 4] {
+        let exec = Executor::new(workers, None);
+        exec.defer_wakes();
+        let ticking = Arc::new(AtomicBool::new(true));
+        let ticker = {
+            let (exec, ticking) = (exec.clone(), ticking.clone());
+            std::thread::spawn(move || {
+                while ticking.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(1));
+                    exec.tick();
+                }
+            })
+        };
+        let parker = Arc::new(Parker::new(SHARDS));
+        for round in 0..20u64 {
+            std::thread::sleep(Duration::from_millis(5));
+            let ran = Arc::new(AtomicBool::new(false));
+            let timed_out = Arc::new(AtomicBool::new(false));
+            let done = Arc::new(Counter::new(0x5000 + round * 8));
+            let (spawner, r, t, d, p) = (exec.clone(), ran.clone(), timed_out.clone(), done.clone(), parker.clone());
+            exec.spawn(async move {
+                let child = r.clone();
+                spawner.spawn(async move { child.store(true, Ordering::Release) });
+                // Never yields: only another worker can run the child.
+                let deadline = Instant::now() + BUSY_LIMIT;
+                while !r.load(Ordering::Acquire) {
+                    if Instant::now() > deadline {
+                        t.store(true, Ordering::Release);
+                        break;
+                    }
+                    std::hint::spin_loop();
+                }
+                d.add(&p, 1);
+            });
+            block_on_with_watchdog(&exec, "deferred wake", done.wait_for(&parker, 1));
+            assert!(!timed_out.load(Ordering::Acquire), "workers={workers} round={round}: the spawned task never ran");
+        }
+        ticking.store(false, Ordering::Relaxed);
+        ticker.join().unwrap();
+    }
+}
+
 /// Many tasks spawned from inside tasks (as `thread-spawn` does) spread over
 /// the workers and all finish.
 #[test]
