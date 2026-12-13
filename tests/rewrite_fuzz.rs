@@ -347,7 +347,7 @@ fn compare(engine: &Engine, wasm: &[u8], tally: &mut Tally) -> Result<(), String
             return Ok(());
         }
     };
-    let rewritten = match rewrite(wasm) {
+    let rewritten = match rewrite(wasm, false) {
         Ok(r) => r,
         Err(e) => return Err(format!("rewrite failed: {e:?}")),
     };

@@ -2202,6 +2202,8 @@ fn launch(
 
     if let (Some(heap), Some(gate)) = (&shared.gc_heap, &shared.gc_gate) {
         heap.set_stop_the_world(gate.clone());
+        // Without the `tokio-executor` feature, Mn is the only backend.
+        #[allow(irrefutable_let_patterns)]
         if let Backend::Mn(executor) = &shared.backend {
             gate.set_executor(executor.clone());
         }
