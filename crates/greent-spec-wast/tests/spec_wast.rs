@@ -14,7 +14,7 @@ use wasmtime_test_util::wast::{Compiler, WastConfig, WastTest};
 use wasmtime_wast::{Async, CoreModuleHooks, SpectestConfig, WastContext, WastStore};
 
 use greent_wasmtime::rewrite::{
-    IMPORT_MODULE, NOTIFY, NOTIFY_M64, PREFETCH, WAIT_UNSHARED, WAIT32, WAIT32_M64, WAIT64, WAIT64_M64, rewrite,
+    IMPORT_MODULE, NEXT_JOB, NOTIFY, NOTIFY_M64, PREFETCH, WAIT_UNSHARED, WAIT32, WAIT32_M64, WAIT64, WAIT64_M64, rewrite,
 };
 
 struct Rewrite;
@@ -110,6 +110,8 @@ fn define_atomics(linker: &mut Linker<WastStore>, memory: Option<SharedMemory>) 
     linker.func_wrap(IMPORT_MODULE, WAIT_UNSHARED, |_: Caller<'_, WastStore>| -> wasmtime::Result<()> {
         Err(wasmtime::Trap::AtomicWaitNonSharedMemory.into())
     })?;
+    // The spec tests start no threads, so the thread loop never runs.
+    linker.func_wrap(IMPORT_MODULE, NEXT_JOB, |_: Caller<'_, WastStore>| -1i64)?;
     Ok(())
 }
 
