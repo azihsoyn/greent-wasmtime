@@ -570,7 +570,8 @@ pub fn note_stack(addr: usize) {
 /// clears it. No-op off greent workers.
 pub fn set_guest_stack(lo: u32, top: u32, sp: *const i32, release: &'static GuestRelease) {
     if let Some(ctx) = current_ctx() {
-        let t = ctx.owner.get();
+        // The running task: a fiber switched to by handoff is not the owner.
+        let t = ctx.current.get();
         if !t.is_null() {
             // SAFETY: the task being polled is owned by this worker and alive.
             unsafe {

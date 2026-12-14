@@ -48,6 +48,13 @@ pub const WAIT_UNSHARED: &str = "wait_unshared";
 /// call to it as a prefetch, Cranelift as nothing (`Module::is_greent_prefetch`).
 pub const PREFETCH: &str = "prefetch";
 pub const STACK_POINTER_EXPORT: &str = "__greent_stack_pointer";
+/// `() -> i64`: the next thread for this store to run, as `tid << 32 | arg`,
+/// or -1 to return; the host may park the calling fiber until there is one.
+pub const NEXT_JOB: &str = "next_job";
+/// `() -> ()`, added to a module that exports `wasi_thread_start`: runs it
+/// for each job `greent.next_job` gives, so a finished thread's fiber can run
+/// the next thread instead of ending.
+pub const THREAD_LOOP_EXPORT: &str = "__greent_thread_loop";
 /// Prefix of the exports of other mutable globals (`Rewritten::reset_globals`).
 pub const RESET_GLOBAL_PREFIX: &str = "__greent_global_";
 /// Prefix of the `greent` imports that `src/shared_struct.wat` defines.
@@ -66,7 +73,7 @@ fn max_pages(memory64: bool, page_size_log2: Option<u32>) -> u64 {
     u64::try_from((1u128 << bits) >> page_size_log2.unwrap_or(16)).unwrap_or(u64::MAX).min(cap)
 }
 
-type HostImports = [(&'static str, &'static [ValType], &'static [ValType]); 4];
+type HostImports = [(&'static str, &'static [ValType], &'static [ValType]); 5];
 
 /// (name, params, results) in the order the imports are appended.
 const HOST_IMPORTS: HostImports = [
@@ -76,6 +83,7 @@ const HOST_IMPORTS: HostImports = [
     // addr, count, offset -> woken
     (NOTIFY, &[ValType::I32, ValType::I32, ValType::I32], &[ValType::I32]),
     (WAIT_UNSHARED, &[], &[]),
+    (NEXT_JOB, &[], &[ValType::I64]),
 ];
 /// The imports for a 64-bit memory 0, in the same order.
 const HOST_IMPORTS_M64: HostImports = [
@@ -83,7 +91,11 @@ const HOST_IMPORTS_M64: HostImports = [
     (WAIT64_M64, &[ValType::I64, ValType::I64, ValType::I64, ValType::I64], &[ValType::I32]),
     (NOTIFY_M64, &[ValType::I64, ValType::I32, ValType::I64], &[ValType::I32]),
     (WAIT_UNSHARED, &[], &[]),
+    (NEXT_JOB, &[], &[ValType::I64]),
 ];
+/// Where `WAIT_UNSHARED` and `NEXT_JOB` are among the host imports.
+const WAIT_UNSHARED_AT: u32 = 3;
+const NEXT_JOB_AT: u32 = 4;
 const ADDED: u32 = HOST_IMPORTS.len() as u32;
 
 #[derive(Debug)]
@@ -119,6 +131,9 @@ struct Rewriter {
     /// Each `greent.ss_*` import's function index, and the library function
     /// that replaces it.
     library_calls: std::collections::HashMap<u32, u32>,
+    /// `wasi_thread_start`'s index in the rewritten module, for the thread
+    /// loop added after every other function.
+    thread_start: Option<u32>,
 }
 
 /// A function added to throw one tag, so that functions throwing it only call
@@ -302,6 +317,16 @@ impl Rewriter {
         for &g in &self.reset_globals {
             exports.export(&format!("{RESET_GLOBAL_PREFIX}{g}"), wasm_encoder::ExportKind::Global, g);
         }
+        if self.thread_start.is_some() {
+            exports.export(THREAD_LOOP_EXPORT, wasm_encoder::ExportKind::Func, self.thread_loop_index());
+        }
+    }
+
+    /// The thread loop's index: after the module's functions, the throw
+    /// helpers and the library.
+    fn thread_loop_index(&self) -> u32 {
+        let lib = self.library.as_ref().map_or(0, |l| l.funcs.len() as u32);
+        self.imported_funcs + ADDED + self.func_params.len() as u32 + self.throw_helpers.len() as u32 + lib
     }
 
     /// Before an unshared wait's atomic load: drops the value and timeout,
@@ -390,6 +415,10 @@ impl Reencode for Rewriter {
                 functions.function(lib.at.types + ty);
             }
         }
+        if self.thread_start.is_some() {
+            // `() -> ()`, the type of `WAIT_UNSHARED`.
+            functions.function(self.types + WAIT_UNSHARED_AT);
+        }
         Ok(())
     }
 
@@ -414,6 +443,9 @@ impl Reencode for Rewriter {
             for body in &lib.bodies {
                 wasm_encoder::reencode::utils::parse_function_body(&mut at, code, body.clone())?;
             }
+        }
+        if let Some(start) = self.thread_start {
+            code.function(&thread_loop(self.imported_funcs + NEXT_JOB_AT, start));
         }
         Ok(())
     }
@@ -660,6 +692,9 @@ pub fn rewrite(wasm: &[u8], shared_structs: bool) -> wasmtime::Result<Rewritten>
     let mut defined_funcs = 0u32;
     let mut type_params: Vec<Option<u32>> = Vec::new();
     let mut func_params: Vec<u32> = Vec::new();
+    // Each defined function's type index.
+    let mut defined_func_types: Vec<u32> = Vec::new();
+    let mut thread_start_export = None;
     let mut func_types: Vec<Option<wasmparser::FuncType>> = Vec::new();
     // Each `greent.ss_*` import: function index, name, type.
     let mut ss_imports: Vec<(u32, &str, u32)> = Vec::new();
@@ -675,7 +710,9 @@ pub fn rewrite(wasm: &[u8], shared_structs: bool) -> wasmtime::Result<Rewritten>
             Payload::FunctionSection(r) => {
                 defined_funcs += r.count();
                 for ty in r {
-                    func_params.push(type_params.get(ty? as usize).copied().flatten().unwrap_or(0));
+                    let ty = ty?;
+                    defined_func_types.push(ty);
+                    func_params.push(type_params.get(ty as usize).copied().flatten().unwrap_or(0));
                 }
             }
             Payload::TypeSection(r) => {
@@ -716,6 +753,14 @@ pub fn rewrite(wasm: &[u8], shared_structs: bool) -> wasmtime::Result<Rewritten>
                             uses_exceptions = true;
                             tag_types.push(t.func_type_idx);
                         }
+                    }
+                }
+            }
+            Payload::ExportSection(r) => {
+                for e in r {
+                    let e = e?;
+                    if e.name == "wasi_thread_start" && e.kind == wasmparser::ExternalKind::Func {
+                        thread_start_export = Some(e.index);
                     }
                 }
             }
@@ -842,6 +887,11 @@ pub fn rewrite(wasm: &[u8], shared_structs: bool) -> wasmtime::Result<Rewritten>
         let (lib, calls) = Library::new(at, &ss_imports, &func_types)?;
         (Some(lib), calls)
     };
+    // A defined `wasi_thread_start` of type (i32, i32) -> () gets the loop.
+    let thread_start = thread_start_export.filter(|&f| {
+        let Some(&ty) = f.checked_sub(imported_funcs).and_then(|i| defined_func_types.get(i as usize)) else { return false };
+        matches!(func_types.get(ty as usize), Some(Some(t)) if t.params() == [wasmparser::ValType::I32; 2] && t.results().is_empty())
+    }).map(|f| f + ADDED);
     let mut module = wasm_encoder::Module::new();
     Rewriter {
         imported_funcs,
@@ -856,6 +906,7 @@ pub fn rewrite(wasm: &[u8], shared_structs: bool) -> wasmtime::Result<Rewritten>
         next_body: 0,
         library,
         library_calls,
+        thread_start,
     }
         .parse_core_module(&mut module, Parser::new(0), wasm)
         .map_err(|e| wasmtime::Error::msg(format!("rewrite failed: {e:?}")))?;
@@ -863,4 +914,26 @@ pub fn rewrite(wasm: &[u8], shared_structs: bool) -> wasmtime::Result<Rewritten>
     let reusable_instances = !writes_tables && resets_all && !defines_memories;
     let reset_globals = reset_globals.iter().map(|g| format!("{RESET_GLOBAL_PREFIX}{g}")).collect();
     Ok(Rewritten { wasm: module.finish(), replaced, reusable_instances, reset_globals, uses_exceptions, defines_memories, defines_shared_state, uses_gc_types })
+}
+
+/// `loop { j = next_job(); if j < 0 return; wasi_thread_start(j >> 32, j) }`
+fn thread_loop(next_job: u32, start: u32) -> Function {
+    let mut f = Function::new([(1, ValType::I64)]);
+    f.instruction(&Instruction::Loop(wasm_encoder::BlockType::Empty))
+        .instruction(&Instruction::Call(next_job))
+        .instruction(&Instruction::LocalTee(0))
+        .instruction(&Instruction::I64Const(0))
+        .instruction(&Instruction::I64LtS)
+        .instruction(&Instruction::BrIf(1))
+        .instruction(&Instruction::LocalGet(0))
+        .instruction(&Instruction::I64Const(32))
+        .instruction(&Instruction::I64ShrU)
+        .instruction(&Instruction::I32WrapI64)
+        .instruction(&Instruction::LocalGet(0))
+        .instruction(&Instruction::I32WrapI64)
+        .instruction(&Instruction::Call(start))
+        .instruction(&Instruction::Br(0))
+        .instruction(&Instruction::End)
+        .instruction(&Instruction::End);
+    f
 }

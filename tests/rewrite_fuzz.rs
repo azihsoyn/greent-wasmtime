@@ -13,7 +13,7 @@
 
 use arbitrary::Unstructured;
 use greent_wasmtime::rewrite::{
-    IMPORT_MODULE, NOTIFY, NOTIFY_M64, WAIT_UNSHARED, WAIT32, WAIT32_M64, WAIT64, WAIT64_M64, rewrite,
+    IMPORT_MODULE, NEXT_JOB, NOTIFY, NOTIFY_M64, WAIT_UNSHARED, WAIT32, WAIT32_M64, WAIT64, WAIT64_M64, rewrite,
 };
 use wasmtime::*;
 
@@ -194,6 +194,7 @@ fn link(store: &mut Store<()>, module: &Module) -> Result<(Linker<()>, Option<Sh
         None => SharedMemory::new(&engine, MemoryType::shared(0, 1)?)?,
     };
     linker.func_wrap(IMPORT_MODULE, WAIT_UNSHARED, || -> Result<()> { Err(Error::new(Trap::AtomicWaitNonSharedMemory)) })?;
+    linker.func_wrap(IMPORT_MODULE, NEXT_JOB, || -1i64)?;
     {
         let len = move |m: &SharedMemory| m.data().len();
         let mm = m.clone();

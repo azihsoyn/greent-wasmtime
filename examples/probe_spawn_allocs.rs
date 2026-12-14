@@ -2,7 +2,8 @@
 //!
 //! `probe_spawn_allocs [shared]`: `shared` runs threads in the shared
 //! instance. `N` sets the number of spawns (default 21000), `W` the workers
-//! (default 1). Allocations are listed by size in 8-byte steps.
+//! (default 1), `GREENT_PARK_THREADS` whether finished threads' fibers
+//! wait for the next spawn (default true). Allocations are listed by size in 8-byte steps.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::Arc;
@@ -77,6 +78,9 @@ fn main() {
         ..Options::default()
     };
     options.tuning.shared_instance = shared;
+    if let Ok(v) = std::env::var("GREENT_PARK_THREADS") {
+        options.tuning.park_threads = v == "true";
+    }
     let program = Program::new(&options, WAT.as_bytes()).unwrap();
     let embedder = Arc::new(Probe);
     // Two runs that differ only in the number of spawns: the difference is per spawn.
@@ -114,8 +118,9 @@ fn main() {
         } else {
             "own instance"
         },
-        (a2 - a1) as f64 / n,
-        (b2 - b1) as f64 / n,
+        // Signed: the smaller run may allocate more (the first fibers).
+        (a2 as f64 - a1 as f64) / n,
+        (b2 as f64 - b1 as f64) / n,
         t2.as_nanos() as f64 / total as f64
     );
     for (i, c) in SIZES.iter().enumerate() {

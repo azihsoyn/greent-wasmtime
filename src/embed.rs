@@ -101,6 +101,7 @@ impl Default for Tuning {
             parker_shards: DEFAULT_PARKER_SHARDS,
             trace_addrs: false,
             reuse_instances: true,
+            park_threads: true,
             handoff: HANDOFF_SUPPORTED,
             release_guest_stacks: true,
             shared_instance: SHARED_INSTANCE_SUPPORTED,
@@ -169,6 +170,7 @@ impl Options {
             parker_shards: env_flag("GREENT_PARKER_SHARDS", d.tuning.parker_shards)?,
             trace_addrs: env_flag("GREENT_TRACE_ADDRS", d.tuning.trace_addrs)?,
             reuse_instances: env_flag("GREENT_REUSE_INSTANCES", d.tuning.reuse_instances)?,
+            park_threads: env_flag("GREENT_PARK_THREADS", d.tuning.park_threads)?,
             handoff: {
                 let on = env_flag("GREENT_HANDOFF", HANDOFF_SUPPORTED)?;
                 if on && !HANDOFF_SUPPORTED {
@@ -578,6 +580,10 @@ impl Program {
             && !options.llvm;
         if reuse_needs_reset && !tuning.shared_instance {
             tuning.reuse_instances = false;
+        }
+        // A parked fiber runs the next thread without a reset.
+        if reuse_needs_reset || !tuning.reuse_instances {
+            tuning.park_threads = false;
         }
 
         let ticking = Arc::new(AtomicBool::new(true));
