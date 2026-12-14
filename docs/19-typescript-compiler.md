@@ -47,7 +47,7 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 | --- | --- | --- |
 | 1 | 数と真偽値 | 済（#178）。fib(30) × 4 は 10.8 ms |
 | 2 | 整数版 | 済（#178）。fib(30) × 4 は 6.5 ms |
-| 3 | クラス | #181。Richards は 57.6〜61.5 µs（`GREENT_INLINING=true`）、93〜109 µs（既定） |
+| 3 | クラス | 済（#181）。Richards は 57.6〜61.5 µs（`GREENT_INLINING=true`）、93〜109 µs（既定） |
 | 4 | 配列と rope 文字列 | |
 | 5 | クロージャ・union・ジェネリクス・例外・import | |
 | 6 | 型の無い部分を QuickJS と混ぜる | |

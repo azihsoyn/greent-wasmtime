@@ -47,7 +47,7 @@ greent-tsc is written in Rust and parses with swc, so it can be built into green
 | --- | --- | --- |
 | 1 | Numbers and booleans | Done (#178). fib(30) × 4 takes 10.8 ms |
 | 2 | Integer versions | Done (#178). fib(30) × 4 takes 6.5 ms |
-| 3 | Classes | #181. Richards takes 57.6–61.5 µs with `GREENT_INLINING=true`, 93–109 µs by default |
+| 3 | Classes | Done (#181). Richards takes 57.6–61.5 µs with `GREENT_INLINING=true`, 93–109 µs by default |
 | 4 | Arrays and rope strings | |
 | 5 | Closures, unions, generics, exceptions, imports | |
 | 6 | Mixing the untyped parts with QuickJS | |
