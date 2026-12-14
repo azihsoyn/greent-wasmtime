@@ -1,0 +1,64 @@
+# 型付き TypeScript を前もって wasm にする（2026-12-14）
+
+## 目的
+
+TypeScript を複数コアで並列に動かすのが greent の最終目標で、その速さは各スレッドの中の速さで決まる。QuickJS はインタプリタなので、1 スレッドで Node.js や Bun の数十分の一にとどまる（[13](13-quickjs.md)）。NightMonkey で実行中に wasm にしても、Octane で QuickJS の 2.3〜16 倍、Richards で Node の 1/3.8 まで（[18](18-javascript-compiled-at-run-time.md)）。
+
+TypeScript には型が書いてある。型の通りに動く部分は、JIT と同じ推測をしなくても前もって wasm にできる。`crates/greent-tsc` は、型付きの TypeScript を WasmGC を使う wasm に前もってコンパイルする。
+
+## 作る前の確認
+
+コンパイラが出すはずの wasm を手で書き、greent で測った（Apple M5 Pro、5 回の最速）。
+
+| | 手書きの wasm | Node 26 | Bun 1.3 | QuickJS（greent） |
+| --- | ---: | ---: | ---: | ---: |
+| fib(30) × 4 | f64 11.2 ms / i32 6.7 ms | 16.4 ms | 10.8 ms | 約 190 ms |
+| Richards 1 回 | 47 µs | 44 µs | 40 µs | 2,274 µs |
+| Splay 1 回 | 69〜71 µs（rope 文字列） | 85 µs | 84 µs | 1,164 µs |
+
+Richards は、GC オブジェクトから読んだ funcref を `call_ref` で呼ぶと 146 µs だった。クラス番号の i32 と `call_indirect` で 74 µs、`GREENT_INLINING=true` で 55 µs、クラス番号の `br_table` と直接呼び出しで 47〜49 µs になった。Node・Bun に届く上限があることを確かめてから作り始めた。
+
+## 既存のツール
+
+| ツール | 出力 | 使わなかった理由 |
+| --- | --- | --- |
+| js2 | JS/TS → WasmGC | TypeScript で書かれていて Node が要り、greent の 1 つの実行ファイルに組み込めない。`number` は常に f64 |
+| Wasmnizer-ts | TS → WasmGC | 2024 年 4 月から更新が止まっている |
+| Static Hermes | 型付き JS → ネイティブ | wasm を出さない |
+| Porffor | JS → wasm | WasmGC を使わず線形メモリにオブジェクトを置く |
+| AssemblyScript | TS 風の言語 → wasm | TypeScript そのものではない |
+
+greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み込める。ほかのツールとの違いは次の 4 つ。
+
+- 整数版: 整数しか入らない `number` を i32 にした版を作る
+- greent と Cranelift に合わせた出力
+- shared struct によるマルチスレッド（[17](17-shared-everything-threads.md)）
+- greent への組み込み（`greent app.ts` で動く）
+
+## 仕組み
+
+- `number` は f64。副作用の無い関数には整数版も作る。整数版は、整数しか入らない `number` を i32 にする。足し算・引き算・掛け算があふれるか -0 になると整数版は例外を投げ、呼び出し側が f64 版を最初からやり直す。副作用が無いので、やり直しても答えは同じ
+- クラスは WasmGC の struct。先頭のフィールドがクラス番号の i32。メソッドの実装が 1 つなら直接呼び、複数ならクラス番号を比べて `ref.cast` してから呼ぶ
+- 扱えない構文はその場所を示すエラーにする。プログラムは全部コンパイルできるか、QuickJS で動くかのどちらか
+
+## マイルストーン
+
+| # | 内容 | 状態（2026-12-14） |
+| --- | --- | --- |
+| 1 | 数と真偽値 | 済（#178）。fib(30) × 4 は 10.8 ms |
+| 2 | 整数版 | 済（#178）。fib(30) × 4 は 6.5 ms |
+| 3 | クラス | #181。Richards は 57.6〜61.5 µs（`GREENT_INLINING=true`）、93〜109 µs（既定） |
+| 4 | 配列と rope 文字列 | |
+| 5 | クロージャ・union・ジェネリクス・例外・import | |
+| 6 | 型の無い部分を QuickJS と混ぜる | |
+| 7 | `greent app.ts` で動かす | |
+| 8 | マルチスレッド（shared struct・Worker・Atomics） | |
+| 9 | 型の無い JS: プログラム全体で型を推論する | |
+| 10 | 推論が外れる所にガードと戻り道を置く（整数版と同じ形） | |
+| 11 | greent の中で実行時にコンパイルする（JIT）。9 と 10 で届かない分を測ってから | |
+
+9〜11 は型の書いていない JS のため。型を推論できれば、型付きの TypeScript と同じ経路でコンパイルできる。推論が外れる所は、整数版と同じく確かめてから戻る。
+
+## 残り
+
+Richards の Node との差は、数のフィールドとメソッドの中の変数が f64 のままであること。次はこれらを整数にする。
