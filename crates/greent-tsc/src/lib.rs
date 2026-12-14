@@ -149,8 +149,7 @@ const I32: (i64, i64) = (i32::MIN as i64, i32::MAX as i64);
 /// The WebAssembly binary for `source`.
 pub fn compile(filename: &str, source: &str) -> Result<Vec<u8>, String> {
     let text = compile_to_wat(filename, source)?;
-    let wasm = wat::parse_str(&text)
-        .map_err(|e| format!("{filename}: the generated module is invalid: {e}"))?;
+    let wasm = wat::parse_str(&text).map_err(|e| format!("{filename}: the generated module is invalid: {e}"))?;
     wasmparser::Validator::new()
         .validate_all(&wasm)
         .map_err(|e| format!("{filename}: the generated module is invalid: {e}"))?;
@@ -351,11 +350,7 @@ impl<'a> Compiler<'a> {
         for s in &stmts {
             if let ast::Stmt::Decl(ast::Decl::Fn(f)) = s {
                 let name = &*f.ident.sym;
-                let kind = if self.pure(name) {
-                    Kind::Fallback
-                } else {
-                    Kind::Plain
-                };
+                let kind = if self.pure(name) { Kind::Fallback } else { Kind::Plain };
                 out.push_str(&self.function(name, &f.function, kind)?);
                 if self.int_version(name) {
                     let int = self.function(name, &f.function, Kind::Int)?;
@@ -376,11 +371,7 @@ impl<'a> Compiler<'a> {
         if STRING_BASE as usize + self.strings.len() > STRING_LIMIT as usize {
             return Err("the string literals do not fit in memory".into());
         }
-        let _ = writeln!(
-            out,
-            "(data (i32.const {STRING_BASE}) \"{}\")",
-            escape(&self.strings)
-        );
+        let _ = writeln!(out, "(data (i32.const {STRING_BASE}) \"{}\")", escape(&self.strings));
         out.push_str(")\n");
         Ok(out)
     }
@@ -428,31 +419,19 @@ impl<'a> Compiler<'a> {
     }
 
     fn int_param(&self, name: &str, i: usize, ty: Ty) -> Ty {
-        if ty == Ty::Num && !self.spec.num_params.contains(&(name.to_string(), i)) {
-            Ty::Int
-        } else {
-            ty
-        }
+        if ty == Ty::Num && !self.spec.num_params.contains(&(name.to_string(), i)) { Ty::Int } else { ty }
     }
 
     fn int_ret(&self, name: &str) -> Ty {
         let ret = self.fns[name].ret;
-        if ret == Ty::Num && !self.spec.num_returns.contains(name) {
-            Ty::Int
-        } else {
-            ret
-        }
+        if ret == Ty::Num && !self.spec.num_returns.contains(name) { Ty::Int } else { ret }
     }
 
     /// The type a new local gets: an integer only in an integer version, and
     /// only until a later compile learned it holds other numbers too.
     fn local_ty(&self, func: &Func, ty: Ty) -> Ty {
         let key = (func.name.clone(), func.locals.len());
-        if ty == Ty::Int && (func.kind != Kind::Int || self.spec.num_locals.contains(&key)) {
-            Ty::Num
-        } else {
-            ty
-        }
+        if ty == Ty::Int && (func.kind != Kind::Int || self.spec.num_locals.contains(&key)) { Ty::Num } else { ty }
     }
 
     /// Records that a variable holds a non-integer, for the next compile.
@@ -469,20 +448,12 @@ impl<'a> Compiler<'a> {
     }
 
     fn function(&mut self, name: &str, f: &ast::Function, kind: Kind) -> R<String> {
-        let ret = if kind == Kind::Int {
-            self.int_ret(name)
-        } else {
-            self.fns[name].ret
-        };
+        let ret = if kind == Kind::Int { self.int_ret(name) } else { self.fns[name].ret };
         let mut func = Func::new(name, kind, ret);
         let mut params = Vec::new();
         for (i, p) in f.params.iter().enumerate() {
             let (pname, ty) = self.binding(&p.pat)?;
-            let ty = if kind == Kind::Int {
-                self.int_param(name, i, ty.unwrap())
-            } else {
-                ty.unwrap()
-            };
+            let ty = if kind == Kind::Int { self.int_param(name, i, ty.unwrap()) } else { ty.unwrap() };
             let wasm = format!("$p_{pname}");
             func.scopes[0].insert(pname, (wasm.clone(), ty, Slot::Param(i)));
             params.push((wasm, ty));
@@ -499,11 +470,7 @@ impl<'a> Compiler<'a> {
             func.emit("unreachable");
         }
         if kind == Kind::Int {
-            let any_int = ret == Ty::Int
-                || params
-                    .iter()
-                    .chain(&func.locals)
-                    .any(|(_, t)| *t == Ty::Int);
+            let any_int = ret == Ty::Int || params.iter().chain(&func.locals).any(|(_, t)| *t == Ty::Int);
             if !any_int {
                 self.spec.no_int.insert(name.to_string());
             }
@@ -526,9 +493,8 @@ impl<'a> Compiler<'a> {
             let _ = write!(out, " (result {})", self.wt(sig.ret));
         }
         out.push('\n');
-        let ints: Vec<usize> = (0..sig.params.len())
-            .filter(|&i| self.int_param(name, i, sig.params[i]) == Ty::Int)
-            .collect();
+        let ints: Vec<usize> =
+            (0..sig.params.len()).filter(|&i| self.int_param(name, i, sig.params[i]) == Ty::Int).collect();
         for i in &ints {
             let _ = writeln!(out, "(local $c{i} i32)");
         }
@@ -553,11 +519,7 @@ impl<'a> Compiler<'a> {
             }
         }
         for i in 0..sig.params.len() {
-            let _ = writeln!(
-                out,
-                "local.get ${}{i}",
-                if ints.contains(&i) { "c" } else { "a" }
-            );
+            let _ = writeln!(out, "local.get ${}{i}", if ints.contains(&i) { "c" } else { "a" });
         }
         let _ = writeln!(out, "call $i_{name}");
         if ret == Ty::Int {
@@ -629,12 +591,7 @@ impl<'a> Compiler<'a> {
 
     /// A number literal: an i32 in an integer version when it is one.
     fn number(func: &mut Func, v: f64) -> Ty {
-        if func.kind == Kind::Int
-            && v.fract() == 0.0
-            && v >= i32::MIN as f64
-            && v <= i32::MAX as f64
-            && !(v == 0.0 && v.is_sign_negative())
-        {
+        if func.kind == Kind::Int && v.fract() == 0.0 && v >= i32::MIN as f64 && v <= i32::MAX as f64 && !(v == 0.0 && v.is_sign_negative()) {
             func.emit(&format!("i32.const {}", v as i32));
             Ty::Int
         } else {
@@ -966,10 +923,7 @@ impl<'a> Compiler<'a> {
     fn fixed(&self, func: &Func, e: &ast::Expr) -> Option<String> {
         let ast::Expr::Ident(i) = e else { return None };
         let (wasm, ty, _) = func.local(&i.sym)?;
-        let assigned = self
-            .spec
-            .assigned
-            .contains(&(func.name.clone(), wasm.clone()));
+        let assigned = self.spec.assigned.contains(&(func.name.clone(), wasm.clone()));
         (ty == Ty::Int && !assigned).then_some(wasm)
     }
 
@@ -1020,11 +974,7 @@ impl<'a> Compiler<'a> {
             return (c, c);
         }
         if let Some(x) = self.fixed(func, e) {
-            return func
-                .bounds
-                .iter()
-                .filter(|b| b.0 == x)
-                .fold(I32, |(lo, hi), b| (lo.max(b.1), hi.min(b.2)));
+            return func.bounds.iter().filter(|b| b.0 == x).fold(I32, |(lo, hi), b| (lo.max(b.1), hi.min(b.2)));
         }
         if let ast::Expr::Bin(b) = e {
             let (a, c) = (self.range(func, &b.left), self.range(func, &b.right));
@@ -1080,11 +1030,7 @@ impl<'a> Compiler<'a> {
         match e {
             E::Lit(ast::Lit::Num(n)) => Ok(Self::number(func, n.value)),
             E::Lit(ast::Lit::Bool(b)) => {
-                func.emit(if b.value {
-                    "i32.const 1"
-                } else {
-                    "i32.const 0"
-                });
+                func.emit(if b.value { "i32.const 1" } else { "i32.const 0" });
                 Ok(Ty::Bool)
             }
             E::Ident(i) if &*i.sym == "Infinity" && func.local("Infinity").is_none() => {
@@ -1656,11 +1602,7 @@ fn int_literal(e: &ast::Expr) -> Option<i64> {
         },
         _ => return None,
     };
-    (v.fract() == 0.0
-        && v >= I32.0 as f64
-        && v <= I32.1 as f64
-        && !(v == 0.0 && v.is_sign_negative()))
-    .then_some(v as i64)
+    (v.fract() == 0.0 && v >= I32.0 as f64 && v <= I32.1 as f64 && !(v == 0.0 && v.is_sign_negative())).then_some(v as i64)
 }
 
 /// Whether control never reaches the end of `s`.
@@ -1769,10 +1711,7 @@ mod tests {
         let wat = super::compile_to_wat("t.ts", fib).unwrap();
         let int = &wat[wat.find("(func $i_fib").expect("no integer version")..];
         let int = &int[..int.find("\n)\n").unwrap()];
-        assert!(
-            int.starts_with("(func $i_fib  (param $p_k i32) (result i32)"),
-            "{int}"
-        );
+        assert!(int.starts_with("(func $i_fib  (param $p_k i32) (result i32)"), "{int}");
         // `k - 1` and `k - 2` cannot overflow when `k >= 2`; only the sum is checked.
         assert_eq!(int.matches("throw $int_overflow").count(), 1, "{int}");
         assert!(wat.contains("call $w_fib"));
