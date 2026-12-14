@@ -82,6 +82,11 @@ pub struct Options {
     /// inlined what pays already. (Wasmtime's `InterModuleAndIntraGc` decides
     /// by a flag it sets only after compiling, so it does not do this.)
     pub inlining_gc: bool,
+    /// For a module that defines struct or array types itself, keep
+    /// Wasmtime's GC heap (4 GiB reserved, a guard, never moving) instead of
+    /// greent's small one (`GREENT_LARGE_GC_HEAP`): then a field access needs
+    /// no bounds check and no reload of the heap's base.
+    pub large_gc_heap: bool,
     /// A task woken or spawned into an empty runnext does not wake a sleeping
     /// worker; the ticker bounds the wait (`GREENT_LAZY_WAKE`, docs/05).
     pub lazy_wake: bool,
@@ -149,6 +154,7 @@ impl Default for Options {
             tuning: Tuning::default(),
             inlining: false,
             inlining_gc: true,
+            large_gc_heap: true,
             lazy_wake: true,
             shared_structs: SHARED_INSTANCE_SUPPORTED,
             max_memory_size: None,
@@ -218,6 +224,7 @@ impl Options {
             tuning,
             inlining: env_flag("GREENT_INLINING", d.inlining)?,
             inlining_gc: env_flag("GREENT_INLINING_GC", d.inlining_gc)?,
+            large_gc_heap: env_flag("GREENT_LARGE_GC_HEAP", d.large_gc_heap)?,
             lazy_wake: env_flag("GREENT_LAZY_WAKE", d.lazy_wake)?,
             shared_structs: env_flag(
                 "GREENT_SHARED_STRUCTS",
@@ -267,6 +274,7 @@ impl Analysis {
         if options.inlining_gc && self.defines_gc_types {
             options.inlining = true;
         }
+        options.large_gc_heap &= self.defines_gc_types;
         // LLVM's code has neither safepoint sites nor stack maps, so the
         // shared heap could never be collected: compile with Cranelift.
         if self.shares_gc_heap(&options.tuning) && options.llvm {
@@ -380,11 +388,13 @@ fn engine(options: &Options, tuning: &mut Tuning, target: Option<&str>) -> wasmt
     // instantiation. Wasmtime's default reserves 4 GiB of address space for it,
     // and unmapping that at every thread's exit serializes spawns across
     // workers (TLB shootdowns). Exceptions need little: 1 MiB that may move.
-    config
-        .gc_heap_reservation(GC_HEAP_RESERVATION)
-        .gc_heap_guard_size(0)
-        .gc_heap_reservation_for_growth(GC_HEAP_RESERVATION)
-        .gc_heap_may_move(true);
+    if !options.large_gc_heap {
+        config
+            .gc_heap_reservation(GC_HEAP_RESERVATION)
+            .gc_heap_guard_size(0)
+            .gc_heap_reservation_for_growth(GC_HEAP_RESERVATION)
+            .gc_heap_may_move(true);
+    }
     // Stage 1 of docs/09: generated code reads the store context, and the
     // mutable globals kept in it, through the pinned register (x21 / r15).
     // Sharing the instance needs the store context in the pinned register.
