@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use greent_wasmtime::greent_wasi::WasiCtxBuilder;
 use greent_wasmtime::wasmtime::{Caller, Linker, Val};
-use greent_wasmtime::{ConfigHook, Embedder, End, Host, InstanceGlobals, OnTrap, Options, Program, RunHandle, Trapped, block_on, blocking, run};
+use greent_wasmtime::{ConfigHook, Embedder, End, GlobalIndex, Host, InstanceGlobals, OnTrap, Options, Program, RunHandle, Trapped, block_on, blocking, run};
 
 /// Generous bound for "returns promptly" (the machine may be loaded).
 const PROMPT: Duration = Duration::from_secs(3);
@@ -1184,6 +1184,73 @@ fn wake_all_wakes_waiters_and_leaves_a_permit() {
     assert!(matches!(out.end, End::Returned), "{:?}", out.end);
     assert_eq!(out.results[0].unwrap_i32(), 0);
     assert!(started.elapsed() < Duration::from_millis(500), "the wait did not return at once");
+}
+
+/// Sets `mode` to 5 by a `GlobalIndex` looked up once, falling back to the
+/// name when the index is refused.
+#[derive(Default)]
+struct Indexed {
+    index: Mutex<Option<GlobalIndex>>,
+    refused: std::sync::atomic::AtomicUsize,
+}
+
+impl Embedder for Indexed {
+    type Thread = ();
+
+    fn link(&self, _linker: &mut Linker<Host>) -> greent_wasmtime::wasmtime::Result<()> {
+        Ok(())
+    }
+
+    fn spawn(&self, _parent: &mut (), _tid: i32, _start_arg: i32) -> Option<()> {
+        Some(())
+    }
+
+    fn instantiated(&self, _thread: &mut (), globals: &mut InstanceGlobals<'_>) -> greent_wasmtime::wasmtime::Result<()> {
+        let index = *self.index.lock().unwrap().get_or_insert_with(|| globals.index("mode").unwrap());
+        if globals.get_at(index).is_some() {
+            return globals.set_at(index, Val::I32(5));
+        }
+        assert!(globals.set_at(index, Val::I32(5)).is_err());
+        self.refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        globals.set("mode", Val::I32(5))
+    }
+}
+
+/// A `GlobalIndex` holds for every instance and run of a program, and is
+/// refused by a module with other exported globals.
+#[test]
+fn global_index_holds_across_runs() {
+    let body = |extra: &str| {
+        module(&format!(
+            r#"
+  {extra}
+  (global $mode (export "mode") (mut i32) (i32.const 0))
+  (global $seed (export "seed") (mut i32) (i32.const 0))
+  (func (export "wasi_thread_start") (param $tid i32) (param $arg i32)
+    (i32.store (i32.const 32) (global.get $mode))
+    (call $finished))
+  (func (export "main") (result i32)
+    (drop (call $spawn (i32.const 0)))
+    (call $wait_count (i32.const 1))
+    (i32.add (i32.mul (global.get $mode) (i32.const 10)) (i32.load (i32.const 32))))
+"#
+        ))
+    };
+    let mut options = options(2);
+    options.tuning.shared_instance = false;
+    let embedder = Arc::new(Indexed::default());
+    let program = Program::new(&options, body("").as_bytes()).unwrap();
+    for _ in 0..2 {
+        let out = run(&program, embedder.clone(), (), WasiCtxBuilder::new(), "main", &[]).unwrap();
+        assert!(matches!(out.end, End::Returned), "{:?}", out.end);
+        assert_eq!(out.results[0].unwrap_i32(), 55);
+    }
+    assert_eq!(embedder.refused.load(std::sync::atomic::Ordering::Relaxed), 0);
+    // `mode` is at another place among this module's exported globals.
+    let other = Program::new(&options, body(r#"(global (export "a") i32 (i32.const 0))"#).as_bytes()).unwrap();
+    let out = run(&other, embedder.clone(), (), WasiCtxBuilder::new(), "main", &[]).unwrap();
+    assert_eq!(out.results[0].unwrap_i32(), 55);
+    assert_eq!(embedder.refused.load(std::sync::atomic::Ordering::Relaxed), 2);
 }
 
 /// `Embedder::instantiated` sets an exported global before each instance

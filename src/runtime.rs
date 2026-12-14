@@ -448,10 +448,49 @@ pub struct InstanceGlobals<'a> {
     exports: &'a ExportedGlobals,
 }
 
+/// An exported global, from [`InstanceGlobals::index`]: the same for every
+/// instance and every run of a program, so an embedder can look the name up
+/// once and use the index on every spawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GlobalIndex {
+    /// The hash of the module's exported global names, which the index is a
+    /// position in.
+    names: u64,
+    i: u32,
+}
+
 impl InstanceGlobals<'_> {
     fn global(&mut self, name: &str) -> Option<wasmtime::Global> {
         let export = self.exports.find(name)?;
         self.instance.get_module_export(&mut *self.store, export)?.into_global()
+    }
+
+    /// The global exported as `name`, if the module exports one.
+    pub fn index(&self, name: &str) -> Option<GlobalIndex> {
+        let i = self.exports.position(name)?;
+        Some(GlobalIndex { names: self.exports.names, i: i as u32 })
+    }
+
+    fn global_at(&mut self, index: GlobalIndex) -> Option<wasmtime::Global> {
+        if index.names != self.exports.names {
+            return None;
+        }
+        let export = &self.exports.globals.get(index.i as usize)?.1;
+        self.instance.get_module_export(&mut *self.store, export)?.into_global()
+    }
+
+    /// Like [`get`](Self::get), by an index from [`index`](Self::index).
+    /// `None` for an index from a module with other exported globals.
+    pub fn get_at(&mut self, index: GlobalIndex) -> Option<Val> {
+        let global = self.global_at(index)?;
+        Some(global.get(&mut *self.store))
+    }
+
+    /// Like [`set`](Self::set), by an index from [`index`](Self::index).
+    /// Fails for an index from a module with other exported globals.
+    pub fn set_at(&mut self, index: GlobalIndex, value: Val) -> wasmtime::Result<()> {
+        let global = self.global_at(index).ok_or_else(|| wasmtime::format_err!("the global index is from a module with other exported globals"))?;
+        global.set(&mut *self.store, value)
     }
 
     pub fn get(&mut self, name: &str) -> Option<Val> {
@@ -468,7 +507,12 @@ impl InstanceGlobals<'_> {
 
 /// The module's exported globals, sorted by name: `InstanceGlobals` runs on
 /// every spawn, and a name lookup in the instance hashes the name each time.
-struct ExportedGlobals(Box<[(Box<str>, wasmtime::ModuleExport)]>);
+struct ExportedGlobals {
+    globals: Box<[(Box<str>, wasmtime::ModuleExport)]>,
+    /// The hash of the names: a `GlobalIndex` from a module with other
+    /// exported globals is refused.
+    names: u64,
+}
 
 impl ExportedGlobals {
     fn new(module: &Module) -> Self {
@@ -478,12 +522,19 @@ impl ExportedGlobals {
             .filter_map(|e| Some((Box::from(e.name()), module.get_export_index(e.name())?)))
             .collect();
         globals.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        Self(globals.into())
+        let mut hasher = std::hash::DefaultHasher::new();
+        for (name, _) in &globals {
+            std::hash::Hash::hash(name, &mut hasher);
+        }
+        Self { names: std::hash::Hasher::finish(&hasher), globals: globals.into() }
+    }
+
+    fn position(&self, name: &str) -> Option<usize> {
+        self.globals.binary_search_by(|(n, _)| (**n).cmp(name)).ok()
     }
 
     fn find(&self, name: &str) -> Option<&wasmtime::ModuleExport> {
-        let i = self.0.binary_search_by(|(n, _)| (**n).cmp(name)).ok()?;
-        Some(&self.0[i].1)
+        Some(&self.globals[self.position(name)?].1)
     }
 }
 
