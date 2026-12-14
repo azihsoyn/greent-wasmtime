@@ -1,0 +1,64 @@
+# Compiling typed TypeScript to wasm ahead of time (2026-12-14)
+
+## Goal
+
+greent's end goal is TypeScript running in parallel on several cores, and how fast that is depends on how fast each thread is. QuickJS is an interpreter, so one thread runs at a few hundredths of Node.js or Bun ([13](13-quickjs.md)). Compiling to wasm while running with NightMonkey reaches 2.3 to 16 times QuickJS on Octane, and 1/3.8 of Node on Richards ([18](18-javascript-compiled-at-run-time.md)).
+
+TypeScript states its types. Code that follows them can be compiled to wasm ahead of time, without the guesses a JIT makes. `crates/greent-tsc` compiles typed TypeScript ahead of time to wasm that uses WasmGC.
+
+## Checks before building it
+
+The wasm the compiler would emit was written by hand and measured on greent (Apple M5 Pro, best of 5).
+
+| | Hand-written wasm | Node 26 | Bun 1.3 | QuickJS (greent) |
+| --- | ---: | ---: | ---: | ---: |
+| fib(30) × 4 | f64 11.2 ms / i32 6.7 ms | 16.4 ms | 10.8 ms | about 190 ms |
+| One Richards run | 47 µs | 44 µs | 40 µs | 2,274 µs |
+| One Splay run | 69–71 µs (rope strings) | 85 µs | 84 µs | 1,164 µs |
+
+Richards took 146 µs when it called funcrefs read from GC objects with `call_ref`. With an i32 class index and `call_indirect` it took 74 µs, with `GREENT_INLINING=true` 55 µs, and with a `br_table` on the class index and direct calls 47–49 µs. The work started once this showed that Node and Bun are within reach.
+
+## Existing tools
+
+| Tool | Output | Why it was not used |
+| --- | --- | --- |
+| js2 | JS/TS → WasmGC | Written in TypeScript and needs Node, so it cannot be built into greent's single executable. `number` is always an f64 |
+| Wasmnizer-ts | TS → WasmGC | No updates since April 2024 |
+| Static Hermes | Typed JS → native code | Does not emit wasm |
+| Porffor | JS → wasm | Keeps objects in linear memory instead of using WasmGC |
+| AssemblyScript | A TypeScript-like language → wasm | Not TypeScript itself |
+
+greent-tsc is written in Rust and parses with swc, so it can be built into greent. It differs from the other tools in four ways:
+
+- Integer versions: a version in which a `number` that only ever holds integers is an i32
+- Output shaped for greent and Cranelift
+- Multithreading through shared structs ([17](17-shared-everything-threads.md))
+- Being part of greent (`greent app.ts`)
+
+## How it works
+
+- A `number` is an f64. A function without side effects also gets an integer version, in which a `number` that only ever holds integers is an i32. When an addition, subtraction or multiplication overflows or gives -0, the integer version throws and the caller runs the f64 version from the start. Without side effects, running it again gives the same answer.
+- A class is a WasmGC struct whose first field is an i32 class index. A method with one implementation is called directly; with several, the call compares the class index, does `ref.cast` and calls.
+- A construct it cannot compile is an error that names its place. A program either compiles whole or runs on QuickJS.
+
+## Milestones
+
+| # | What | State (2026-12-14) |
+| --- | --- | --- |
+| 1 | Numbers and booleans | Done (#178). fib(30) × 4 takes 10.8 ms |
+| 2 | Integer versions | Done (#178). fib(30) × 4 takes 6.5 ms |
+| 3 | Classes | Done (#181). Richards takes 57.6–61.5 µs with `GREENT_INLINING=true`, 93–109 µs by default |
+| 4 | Arrays and rope strings | |
+| 5 | Closures, unions, generics, exceptions, imports | |
+| 6 | Mixing the untyped parts with QuickJS | |
+| 7 | Running with `greent app.ts` | |
+| 8 | Multithreading (shared structs, Workers, Atomics) | |
+| 9 | Untyped JS: inferring types over the whole program | |
+| 10 | Guards and a way back where inference is wrong (the same shape as integer versions) | |
+| 11 | Compiling at run time inside greent (a JIT), after measuring what 9 and 10 leave | |
+
+Milestones 9 to 11 are for JS without type annotations. Once its types are inferred, it compiles the same way as typed TypeScript. Where an inference can be wrong, the code checks it and falls back, as the integer versions do.
+
+## What is left
+
+Most of the gap to Node on Richards is number fields and method locals that are still f64. Making them integers is next.

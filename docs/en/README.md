@@ -22,3 +22,6 @@ English translations of the notes in `docs/` (the Japanese originals). They are 
 | [16 Embedding greent as a library](16-embedding.md) | The `embed` API for Ayu's CLI: `Program` / `Options` shared with the CLI, an `Embedder` with type-erased state per thread, traps in spawned threads, stopping a run (waking parked threads, freezing threads under signal preemption), `call_aside`, `blocking`, and the limits |
 | [17 shared-everything-threads](17-shared-everything-threads.md) | A reference implementation of the proposal: shared types, globals and tables, the global, table, struct and array atomics in Cranelift, validation wasmparser lacks, and shared globals on greent's shared instance |
 | [18 javascript-compiled-at-run-time](18-javascript-compiled-at-run-time.md) | NightMonkey's in-process compile as greent host calls (`--features night`): SpiderMonkey in wasm asks greent to compile its scripts after the top level ran, 2.3 to 16 times QuickJS on Octane |
+| [19 Compiling typed TypeScript ahead of time](19-typescript-compiler.md) | `crates/greent-tsc`: why a compiler of our own (hand-written wasm reaching Node on Richards, the existing tools), integer versions with a fall back to f64, classes as WasmGC structs, and the milestones |
+
+The decisions about greent's direction, with their reasons, are in [decisions.md](decisions.md).
