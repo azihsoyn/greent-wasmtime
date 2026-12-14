@@ -307,6 +307,71 @@ struct WorkerCtx {
     /// Wakes to send at once before deferring again: the last deferred task
     /// waited too long (`DEFER_LIMIT`) for the running one to park.
     eager_wakes: Cell<u32>,
+    /// Finished tasks nobody else holds, and the blocks of finished futures,
+    /// for the next spawns on this worker.
+    spare_tasks: RefCell<Vec<Arc<Task>>>,
+    spare_futures: RefCell<SpareBlocks>,
+}
+
+/// Spare tasks and future blocks kept per worker.
+const SPARES: usize = 64;
+/// Larger future blocks are freed, so spares stay under about 300 KB a worker.
+const SPARE_BLOCK_MAX: usize = 4096;
+
+/// Heap blocks that held a finished future, by layout: a spawn of a future
+/// with the same layout moves into one instead of allocating.
+#[derive(Default)]
+struct SpareBlocks(Vec<(std::alloc::Layout, NonNull<u8>)>);
+
+impl SpareBlocks {
+    fn take(&mut self, layout: std::alloc::Layout) -> Option<NonNull<u8>> {
+        let i = self.0.iter().rposition(|(l, _)| *l == layout)?;
+        Some(self.0.swap_remove(i).1)
+    }
+}
+
+impl Drop for SpareBlocks {
+    fn drop(&mut self) {
+        for (layout, p) in self.0.drain(..) {
+            // SAFETY: each block came from a Box of a future with this layout.
+            unsafe { std::alloc::dealloc(p.as_ptr(), layout) };
+        }
+    }
+}
+
+/// `Box::pin(fut)`, in a spare block of this worker when one fits.
+fn boxed<F: Future<Output = ()> + Send + 'static>(exec: &Arc<Shared>, fut: F) -> BoxFuture {
+    let layout = std::alloc::Layout::new::<F>();
+    if layout.size() != 0
+        && let Some(ctx) = current_ctx()
+        && Arc::ptr_eq(&ctx.exec, exec)
+        && let Some(p) = ctx.spare_futures.borrow_mut().take(layout)
+    {
+        let p = p.as_ptr().cast::<F>();
+        // SAFETY: the block was allocated by the global allocator with F's
+        // layout, and nothing else points to it.
+        unsafe {
+            p.write(fut);
+            return Pin::from(Box::from_raw(p));
+        }
+    }
+    Box::pin(fut)
+}
+
+/// Drops a finished future and keeps its block for `boxed`.
+fn recycle_future(ctx: &WorkerCtx, fut: BoxFuture) {
+    let layout = std::alloc::Layout::for_value(&*fut);
+    if layout.size() == 0 || layout.size() > SPARE_BLOCK_MAX || ctx.spare_futures.borrow().0.len() >= SPARES {
+        drop(fut);
+        return;
+    }
+    // SAFETY: the future is dropped in place and its block is never used as a
+    // Box again; `boxed` or `SpareBlocks::drop` takes it from here.
+    unsafe {
+        let raw = Box::into_raw(Pin::into_inner_unchecked(fut));
+        std::ptr::drop_in_place(raw);
+        ctx.spare_futures.borrow_mut().0.push((layout, NonNull::new_unchecked(raw.cast::<u8>())));
+    }
 }
 
 /// How long a deferred wake may leave a task waiting in runnext before this
@@ -815,10 +880,14 @@ impl Executor {
     }
 
     pub fn spawn(&self, fut: impl Future<Output = ()> + Send + 'static) {
-        let task = Arc::new(Task {
+        let fut = boxed(&self.shared, fut);
+        let spare = current_ctx()
+            .filter(|ctx| Arc::ptr_eq(&ctx.exec, &self.shared))
+            .and_then(|ctx| ctx.spare_tasks.borrow_mut().pop());
+        let fresh = |fut| Task {
             state: TaskState::scheduled(),
             last_worker: AtomicUsize::new(usize::MAX),
-            future: UnsafeCell::new(Some(Box::pin(fut))),
+            future: UnsafeCell::new(Some(fut)),
             exec: self.shared.clone(),
             green: UnsafeCell::new(None),
             green_tag: UnsafeCell::new(0),
@@ -835,7 +904,14 @@ impl Executor {
             saved: UnsafeCell::new(None),
             has_saved: AtomicBool::new(false),
             saving: Mutex::new(()),
-        });
+        };
+        let task = match spare {
+            Some(mut t) => {
+                *Arc::get_mut(&mut t).expect("a spare task has no other holder") = fresh(fut);
+                t
+            }
+            None => Arc::new(fresh(fut)),
+        };
         self.shared.schedule_woken(task);
     }
 
@@ -906,8 +982,14 @@ fn run_task(ctx: &WorkerCtx, task: Arc<Task>) {
         ctx.eager_wakes.set(EAGER_WAKES);
     }
     if ready {
-        *slot = None;
+        let fut = slot.take().expect("a finished task had its future");
+        recycle_future(ctx, fut);
         task.state.finish();
+        let mut task = task;
+        // Nobody else holds it (no waker, no list): it can be the next spawn.
+        if Arc::get_mut(&mut task).is_some() && ctx.spare_tasks.borrow().len() < SPARES {
+            ctx.spare_tasks.borrow_mut().push(task);
+        }
         return;
     }
     task.idle_pass.store(ctx.exec.pass.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -1013,6 +1095,8 @@ fn worker_loop(id: usize, exec: Arc<Shared>, local: Worker<Arc<Task>>) {
         deferred_wake: Cell::new(false),
         deferred_at: Cell::new(None),
         eager_wakes: Cell::new(0),
+        spare_tasks: RefCell::new(Vec::new()),
+        spare_futures: RefCell::new(SpareBlocks::default()),
     });
     CURRENT.with(|c| c.set(Rc::as_ptr(&ctx)));
     let mut tick: u32 = 0;
