@@ -1,0 +1,823 @@
+//! Classes, `null` and arrays: WasmGC structs and arrays.
+
+use std::fmt::Write as _;
+
+use swc_common::{Span, Spanned};
+use swc_ecma_ast as ast;
+
+use super::{Class, Compiler, Func, Kind, R, Slot, Ty, Var};
+
+/// Where an assignment stores: the code that pushes the object (and index)
+/// is kept so it can go before the value.
+pub(super) enum Place {
+    Var(Var),
+    Field {
+        obj: String,
+        ty: String,
+        idx: usize,
+    },
+    Elem {
+        arr: String,
+        ty: String,
+        index: String,
+    },
+}
+
+impl<'a> Compiler<'a> {
+    pub(super) fn wt(&self, ty: Ty) -> String {
+        match ty {
+            Ty::Int | Ty::Bool => "i32".into(),
+            Ty::Num => "f64".into(),
+            Ty::Void => String::new(),
+            Ty::Null => "nullref".into(),
+            Ty::Obj(c) => format!("(ref null $C_{})", self.classes[c].name),
+            Ty::Arr(a) => format!("(ref null $A{a})"),
+        }
+    }
+
+    pub(super) fn zero(&self, ty: Ty) -> &'static str {
+        match ty {
+            Ty::Int | Ty::Bool => "i32.const 0",
+            Ty::Num => "f64.const 0",
+            _ => "ref.null none",
+        }
+    }
+
+    /// A type as TypeScript writes it, for errors.
+    pub(super) fn tn(&self, ty: Ty) -> String {
+        match ty {
+            Ty::Int | Ty::Num => "number".into(),
+            Ty::Bool => "boolean".into(),
+            Ty::Void => "void".into(),
+            Ty::Null => "null".into(),
+            Ty::Obj(c) => self.classes[c].name.clone(),
+            Ty::Arr(a) => format!("{}[]", self.tn(self.elem(a))),
+        }
+    }
+
+    fn subclass(&self, mut c: usize, of: usize) -> bool {
+        loop {
+            if c == of {
+                return true;
+            }
+            match self.classes[c].parent {
+                Some(p) => c = p,
+                None => return false,
+            }
+        }
+    }
+
+    pub(super) fn assignable(&self, want: Ty, got: Ty) -> bool {
+        want == got
+            || (want.numeric() && got.numeric())
+            || match (want, got) {
+                (Ty::Obj(_) | Ty::Arr(_), Ty::Null) => true,
+                (Ty::Obj(a), Ty::Obj(b)) => self.subclass(b, a),
+                _ => false,
+            }
+    }
+
+    fn array(&self, elem: Ty) -> Ty {
+        let mut arrays = self.arrays.borrow_mut();
+        let i = match arrays.iter().position(|t| *t == elem) {
+            Some(i) => i,
+            None => {
+                arrays.push(elem);
+                arrays.len() - 1
+            }
+        };
+        Ty::Arr(i)
+    }
+
+    fn elem(&self, a: usize) -> Ty {
+        self.arrays.borrow()[a]
+    }
+
+    pub(super) fn ty(&self, t: &ast::TsType) -> R<Ty> {
+        use ast::TsKeywordTypeKind as K;
+        let unsupported =
+            "only `number`, `boolean`, `void`, classes, arrays and `T | null` are supported yet";
+        match t {
+            ast::TsType::TsKeywordType(k) => match k.kind {
+                K::TsNumberKeyword => Ok(Ty::Num),
+                K::TsBooleanKeyword => Ok(Ty::Bool),
+                K::TsVoidKeyword => Ok(Ty::Void),
+                K::TsNullKeyword => Ok(Ty::Null),
+                _ => self.err(k.span, unsupported),
+            },
+            ast::TsType::TsTypeRef(r) => match &r.type_name {
+                ast::TsEntityName::Ident(i) if r.type_params.is_none() => {
+                    match self.class_ids.get(&*i.sym) {
+                        Some(&c) => Ok(Ty::Obj(c)),
+                        None => self.err(i.span, format!("`{}` is not a class", i.sym)),
+                    }
+                }
+                _ => self.err(r.span, unsupported),
+            },
+            ast::TsType::TsArrayType(a) => match self.ty(&a.elem_type)? {
+                Ty::Void | Ty::Null => self.err(a.span, unsupported),
+                e => Ok(self.array(e)),
+            },
+            ast::TsType::TsParenthesizedType(p) => self.ty(&p.type_ann),
+            ast::TsType::TsUnionOrIntersectionType(
+                ast::TsUnionOrIntersectionType::TsUnionType(u),
+            ) => {
+                let mut out = None;
+                for t in &u.types {
+                    match self.ty(t)? {
+                        Ty::Null => {}
+                        ty if ty.is_ref() && out.is_none() => out = Some(ty),
+                        _ => return self.err(u.span, unsupported),
+                    }
+                }
+                match out {
+                    Some(ty) => Ok(ty),
+                    None => self.err(u.span, unsupported),
+                }
+            }
+            t => self.err(t.span(), unsupported),
+        }
+    }
+
+    pub(super) fn declare_classes(&mut self, stmts: &[&'a ast::Stmt]) -> R<()> {
+        let decls: Vec<&'a ast::ClassDecl> = stmts
+            .iter()
+            .filter_map(|s| match s {
+                ast::Stmt::Decl(ast::Decl::Class(c)) => Some(c),
+                _ => None,
+            })
+            .collect();
+        for d in &decls {
+            let name = d.ident.sym.to_string();
+            if self
+                .class_ids
+                .insert(name.clone(), self.classes.len())
+                .is_some()
+            {
+                return self.err(d.ident.span, format!("`{name}` is declared twice"));
+            }
+            self.classes.push(Class {
+                name,
+                decl: &d.class,
+                parent: None,
+                fields: Vec::new(),
+                methods: Default::default(),
+                ctor: Vec::new(),
+            });
+        }
+        for (id, d) in decls.iter().enumerate() {
+            if d.class.type_params.is_some() || !d.class.implements.is_empty() {
+                return self.err(
+                    d.class.span,
+                    "generic classes and `implements` are not supported yet",
+                );
+            }
+            if let Some(sc) = &d.class.super_class {
+                let ast::Expr::Ident(p) = &**sc else {
+                    return self.err(sc.span(), "only a class name can be extended");
+                };
+                let Some(&pid) = self.class_ids.get(&*p.sym) else {
+                    return self.err(p.span, format!("`{}` is not a class", p.sym));
+                };
+                self.classes[id].parent = Some(pid);
+            }
+        }
+        // Parents before children.
+        let n = self.classes.len();
+        let (mut state, mut order) = (vec![0u8; n], Vec::new());
+        for id in 0..n {
+            let (mut chain, mut c) = (Vec::new(), id);
+            loop {
+                match state[c] {
+                    2 => break,
+                    1 => return self.err(self.classes[c].decl.span, "a class extends itself"),
+                    _ => {}
+                }
+                state[c] = 1;
+                chain.push(c);
+                match self.classes[c].parent {
+                    Some(p) => c = p,
+                    None => break,
+                }
+            }
+            for c in chain.into_iter().rev() {
+                state[c] = 2;
+                order.push(c);
+            }
+        }
+        for id in order {
+            let class = self.classes[id].decl;
+            let (mut fields, mut methods, mut ctor) = match self.classes[id].parent {
+                Some(p) => {
+                    let p = &self.classes[p];
+                    (p.fields.clone(), p.methods.clone(), p.ctor.clone())
+                }
+                None => (Vec::new(), Default::default(), Vec::new()),
+            };
+            for m in &class.body {
+                match m {
+                    ast::ClassMember::ClassProp(p) => {
+                        let ast::PropName::Ident(key) = &p.key else {
+                            return self.err(p.span, "a field needs a plain name");
+                        };
+                        if p.is_static {
+                            return self.err(p.span, "static fields are not supported yet");
+                        }
+                        let Some(t) = &p.type_ann else {
+                            return self.err(p.span, "a field needs a type");
+                        };
+                        let ty = self.ty(&t.type_ann)?;
+                        if matches!(ty, Ty::Void | Ty::Null)
+                            || fields.iter().any(|(f, _)| *f == *key.sym)
+                        {
+                            return self.err(
+                                p.span,
+                                format!("the field `{}` cannot be declared here", key.sym),
+                            );
+                        }
+                        fields.push((key.sym.to_string(), ty));
+                    }
+                    ast::ClassMember::Method(m) => {
+                        let ast::PropName::Ident(key) = &m.key else {
+                            return self.err(m.span, "a method needs a plain name");
+                        };
+                        if m.is_static || m.kind != ast::MethodKind::Method {
+                            return self.err(
+                                m.span,
+                                "static methods, getters and setters are not supported yet",
+                            );
+                        }
+                        let sig = self.signature(&m.function)?;
+                        let name = key.sym.to_string();
+                        if let Some((old, def)) = methods.get(&name) {
+                            if *def == id {
+                                return self.err(m.span, format!("`{name}` is declared twice"));
+                            }
+                            if old.params != sig.params || old.ret != sig.ret {
+                                return self.err(
+                                    m.span,
+                                    format!("`{name}` overrides a method with another signature"),
+                                );
+                            }
+                        }
+                        if fields.iter().any(|(f, _)| *f == name) {
+                            return self.err(m.span, format!("`{name}` is a field"));
+                        }
+                        methods.insert(name, (sig, id));
+                    }
+                    ast::ClassMember::Constructor(c) => {
+                        ctor.clear();
+                        for p in &c.params {
+                            let ast::ParamOrTsParamProp::Param(p) = p else {
+                                return self
+                                    .err(c.span, "parameter properties are not supported yet");
+                            };
+                            match self.binding(&p.pat)? {
+                                (_, Some(ty)) if !matches!(ty, Ty::Void | Ty::Null) => {
+                                    ctor.push(ty)
+                                }
+                                _ => return self.err(p.span, "a parameter needs a type"),
+                            }
+                        }
+                    }
+                    ast::ClassMember::Empty(_) => {}
+                    m => return self.err(m.span(), "this class member is not supported yet"),
+                }
+            }
+            let c = &mut self.classes[id];
+            (c.fields, c.methods, c.ctor) = (fields, methods, ctor);
+        }
+        Ok(())
+    }
+
+    /// The struct and array types, in one recursive group.
+    pub(super) fn types(&self) -> String {
+        let mut out = String::from("(rec\n");
+        for (i, e) in self.arrays.borrow().iter().enumerate() {
+            let _ = writeln!(out, "(type $A{i} (array (mut {})))", self.wt(*e));
+        }
+        for (id, c) in self.classes.iter().enumerate() {
+            let has_sub = self.classes.iter().any(|k| k.parent == Some(id));
+            let sub = match (c.parent, has_sub) {
+                (Some(p), true) => format!("sub ${}", self.cname(p)),
+                (Some(p), false) => format!("sub final ${}", self.cname(p)),
+                (None, true) => "sub".into(),
+                (None, false) => "sub final".into(),
+            };
+            let _ = write!(out, "(type $C_{} ({sub} (struct (field i32)", c.name);
+            for (_, t) in &c.fields {
+                let _ = write!(out, " (field (mut {}))", self.wt(*t));
+            }
+            out.push_str(")))\n");
+        }
+        out.push_str(")\n");
+        out
+    }
+
+    fn cname(&self, c: usize) -> String {
+        format!("C_{}", self.classes[c].name)
+    }
+
+    fn method_decl(&self, c: usize, name: &str) -> Option<&'a ast::Function> {
+        self.classes[c].decl.body.iter().find_map(|m| match m {
+            ast::ClassMember::Method(m) if matches!(&m.key, ast::PropName::Ident(k) if *k.sym == *name) => Some(&*m.function),
+            _ => None,
+        })
+    }
+
+    fn field(&self, c: usize, name: &str) -> Option<(usize, Ty)> {
+        self.classes[c]
+            .fields
+            .iter()
+            .position(|(f, _)| f == name)
+            .map(|i| (i + 1, self.classes[c].fields[i].1))
+    }
+
+    /// `$new_<C>`, `$ctor_<C>` and the methods the class defines.
+    pub(super) fn class_funcs(&mut self, id: usize) -> R<String> {
+        let class = self.classes[id].decl;
+        let name = self.classes[id].name.clone();
+        let mut out = String::new();
+        let ctor: Vec<Ty> = self.classes[id].ctor.clone();
+        if !class.is_abstract {
+            let mut methods: Vec<_> = self.classes[id]
+                .methods
+                .iter()
+                .map(|(m, (_, d))| (m.clone(), *d))
+                .collect();
+            methods.sort();
+            for (m, d) in methods {
+                if self.method_decl(d, &m).is_none_or(|f| f.body.is_none()) {
+                    return self.err(class.span, format!("`{name}` does not implement `{m}`"));
+                }
+            }
+            let _ = write!(out, "(func $new_{name}");
+            for (i, t) in ctor.iter().enumerate() {
+                let _ = write!(out, " (param $a{i} {})", self.wt(*t));
+            }
+            let _ = writeln!(
+                out,
+                " (result (ref null $C_{name}))\n(local $o (ref null $C_{name}))\ni32.const {id}"
+            );
+            for (_, t) in &self.classes[id].fields {
+                let _ = writeln!(out, "{}", self.zero(*t));
+            }
+            let _ = writeln!(out, "struct.new $C_{name}\nlocal.tee $o");
+            for i in 0..ctor.len() {
+                let _ = writeln!(out, "local.get $a{i}");
+            }
+            let _ = writeln!(out, "call $ctor_{name}\nlocal.get $o)");
+        }
+        // The constructor.
+        let mut func = Func::new(&format!("{name}.constructor"), Kind::Plain, Ty::Void);
+        func.this = Some(id);
+        let mut params = vec![("$this".to_string(), Ty::Obj(id))];
+        let own = class.body.iter().find_map(|m| match m {
+            ast::ClassMember::Constructor(c) => Some(c),
+            _ => None,
+        });
+        match own {
+            Some(c) => {
+                for (i, p) in c.params.iter().enumerate() {
+                    let ast::ParamOrTsParamProp::Param(p) = p else {
+                        unreachable!()
+                    };
+                    let (pname, _) = self.binding(&p.pat)?;
+                    let wasm = format!("$p_{pname}");
+                    func.scopes[0].insert(pname, (wasm.clone(), ctor[i], Slot::Param(i)));
+                    params.push((wasm, ctor[i]));
+                }
+                if self.classes[id].parent.is_none() {
+                    self.field_inits(&mut func, id)?;
+                    func.inits_done = true;
+                }
+                let Some(body) = &c.body else {
+                    return self.err(c.span, "a constructor needs a body");
+                };
+                func.scopes.push(Default::default());
+                for s in &body.stmts {
+                    self.stmt(&mut func, s)?;
+                }
+                if !func.inits_done {
+                    return self.err(
+                        c.span,
+                        "the constructor of a subclass must call `super(...)`",
+                    );
+                }
+            }
+            None => {
+                for (i, t) in ctor.iter().enumerate() {
+                    params.push((format!("$a{i}"), *t));
+                }
+                if let Some(p) = self.classes[id].parent {
+                    func.emit("local.get $this");
+                    for i in 0..ctor.len() {
+                        func.emit(&format!("local.get $a{i}"));
+                    }
+                    func.emit(&format!("call $ctor_{}", self.classes[p].name));
+                }
+                self.field_inits(&mut func, id)?;
+            }
+        }
+        out.push_str(&self.render("", &format!("ctor_{name}"), &params, &func));
+        // The methods.
+        for m in &class.body {
+            let ast::ClassMember::Method(m) = m else {
+                continue;
+            };
+            let Some(body) = &m.function.body else {
+                continue;
+            };
+            let ast::PropName::Ident(key) = &m.key else {
+                unreachable!()
+            };
+            let sig = self.classes[id].methods[&*key.sym].0.clone();
+            let mut func = Func::new(&format!("{name}.{}", key.sym), Kind::Plain, sig.ret);
+            func.this = Some(id);
+            let mut params = vec![("$this".to_string(), Ty::Obj(id))];
+            for (i, p) in m.function.params.iter().enumerate() {
+                let (pname, _) = self.binding(&p.pat)?;
+                let wasm = format!("$p_{pname}");
+                func.scopes[0].insert(pname, (wasm.clone(), sig.params[i], Slot::Param(i)));
+                params.push((wasm, sig.params[i]));
+            }
+            func.scopes.push(Default::default());
+            for s in &body.stmts {
+                self.stmt(&mut func, s)?;
+            }
+            if sig.ret != Ty::Void {
+                func.emit("unreachable");
+            }
+            out.push_str(&self.render("", &format!("m_{name}_{}", key.sym), &params, &func));
+        }
+        Ok(out)
+    }
+
+    /// The initializers of the fields the class declares.
+    fn field_inits(&mut self, func: &mut Func, id: usize) -> R<()> {
+        let class = self.classes[id].decl;
+        for m in &class.body {
+            let ast::ClassMember::ClassProp(p) = m else {
+                continue;
+            };
+            let Some(value) = &p.value else { continue };
+            let ast::PropName::Ident(key) = &p.key else {
+                unreachable!()
+            };
+            let (idx, ty) = self.field(id, &key.sym).unwrap();
+            func.emit("local.get $this");
+            let got = self.expr_hint(func, value, Some(ty))?;
+            self.coerce(func, value.span(), ty, got)?;
+            func.emit(&format!("struct.set $C_{} {idx}", self.classes[id].name));
+        }
+        Ok(())
+    }
+
+    pub(super) fn super_call(&mut self, func: &mut Func, c: &ast::CallExpr) -> R<()> {
+        let parent = func.this.and_then(|id| self.classes[id].parent);
+        let (Some(id), Some(p)) = (func.this, parent) else {
+            return self.err(c.span, "`super(...)` outside the constructor of a subclass");
+        };
+        if !func.name.ends_with(".constructor") || func.inits_done {
+            return self.err(
+                c.span,
+                "`super(...)` must be called once, in the constructor",
+            );
+        }
+        func.emit("local.get $this");
+        self.args(func, c.span, &c.args, &self.classes[p].ctor.clone())?;
+        func.emit(&format!("call $ctor_{}", self.classes[p].name));
+        self.field_inits(func, id)?;
+        func.inits_done = true;
+        Ok(())
+    }
+
+    fn args(
+        &mut self,
+        func: &mut Func,
+        span: Span,
+        args: &[ast::ExprOrSpread],
+        params: &[Ty],
+    ) -> R<()> {
+        if args.len() != params.len() {
+            return self.err(span, format!("{} arguments are expected", params.len()));
+        }
+        for (a, want) in args.iter().zip(params) {
+            if a.spread.is_some() {
+                return self.err(a.span(), "spread arguments are not supported yet");
+            }
+            let got = self.expr_hint(func, &a.expr, Some(*want))?;
+            self.coerce(func, a.span(), *want, got)?;
+        }
+        Ok(())
+    }
+
+    /// An expression whose type may come from where it goes: `null` and
+    /// array literals.
+    pub(super) fn expr_hint(&mut self, func: &mut Func, e: &ast::Expr, hint: Option<Ty>) -> R<Ty> {
+        let ast::Expr::Array(a) = super::strip(e) else {
+            return self.expr(func, e);
+        };
+        let ty = match hint {
+            Some(t @ Ty::Arr(_)) => t,
+            _ => self.array(Ty::Num),
+        };
+        let Ty::Arr(k) = ty else { unreachable!() };
+        let elem = self.elem(k);
+        for el in &a.elems {
+            let Some(el) = el.as_ref().filter(|el| el.spread.is_none()) else {
+                return self.err(
+                    a.span,
+                    "holes and spreads in array literals are not supported yet",
+                );
+            };
+            let got = self.expr_hint(func, &el.expr, Some(elem))?;
+            self.coerce(func, el.span(), elem, got)?;
+        }
+        func.emit(&format!("array.new_fixed $A{k} {}", a.elems.len()));
+        Ok(ty)
+    }
+
+    pub(super) fn new_expr(&mut self, func: &mut Func, n: &ast::NewExpr) -> R<Ty> {
+        let ast::Expr::Ident(c) = &*n.callee else {
+            return self.err(n.span, "only classes can be constructed");
+        };
+        let Some(&id) = self.class_ids.get(&*c.sym) else {
+            return self.err(c.span, format!("`{}` is not a class", c.sym));
+        };
+        if self.classes[id].decl.is_abstract {
+            return self.err(n.span, format!("`{}` is abstract", c.sym));
+        }
+        self.impure(func);
+        let params = self.classes[id].ctor.clone();
+        self.args(func, n.span, n.args.as_deref().unwrap_or(&[]), &params)?;
+        func.emit(&format!("call $new_{}", c.sym));
+        Ok(Ty::Obj(id))
+    }
+
+    pub(super) fn this(&self, func: &mut Func, span: Span) -> R<Ty> {
+        let Some(id) = func.this else {
+            return self.err(span, "`this` outside a class");
+        };
+        func.emit("local.get $this");
+        Ok(Ty::Obj(id))
+    }
+
+    /// An array index as an i32; a number that is not an index traps.
+    fn index(&mut self, func: &mut Func, e: &ast::Expr) -> R<()> {
+        match self.expr(func, e)? {
+            Ty::Int => {}
+            Ty::Num => {
+                // Out of range traps in array.get/array.set; a fraction traps here.
+                let (x, i) = (func.temp(Ty::Num), func.temp(Ty::Int));
+                func.emit(&format!(
+                    "local.tee {x}\ni32.trunc_sat_f64_u\nlocal.tee {i}\nf64.convert_i32_u\nlocal.get {x}\nf64.ne\nif\nunreachable\nend\nlocal.get {i}"
+                ));
+            }
+            t => {
+                return self.err(
+                    e.span(),
+                    format!("an index must be a number, not {}", self.tn(t)),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn member(&mut self, func: &mut Func, m: &ast::MemberExpr) -> R<Ty> {
+        let obj = self.expr(func, &m.obj)?;
+        match (obj, &m.prop) {
+            (Ty::Obj(c), ast::MemberProp::Ident(p)) => match self.field(c, &p.sym) {
+                Some((idx, ty)) => {
+                    func.emit(&format!("struct.get ${} {idx}", self.cname(c)));
+                    Ok(ty)
+                }
+                None => self.err(
+                    p.span,
+                    format!("`{}` has no field `{}`", self.classes[c].name, p.sym),
+                ),
+            },
+            (Ty::Arr(_), ast::MemberProp::Ident(p)) if &*p.sym == "length" => {
+                func.emit("array.len");
+                if func.kind == Kind::Int {
+                    return Ok(Ty::Int);
+                }
+                func.emit("f64.convert_i32_s");
+                Ok(Ty::Num)
+            }
+            (Ty::Arr(k), ast::MemberProp::Computed(c)) => {
+                self.index(func, &c.expr)?;
+                func.emit(&format!("array.get $A{k}"));
+                Ok(self.elem(k))
+            }
+            (t, _) => self.err(
+                m.span,
+                format!("this property of {} is not supported yet", self.tn(t)),
+            ),
+        }
+    }
+
+    /// `obj.method(args)`.
+    pub(super) fn method_call(
+        &mut self,
+        func: &mut Func,
+        c: &ast::CallExpr,
+        m: &ast::MemberExpr,
+    ) -> R<Ty> {
+        let ast::MemberProp::Ident(p) = &m.prop else {
+            return self.err(m.span, "only named methods can be called");
+        };
+        let obj = self.expr(func, &m.obj)?;
+        let Ty::Obj(cid) = obj else {
+            return self.err(m.span, format!("{} has no methods", self.tn(obj)));
+        };
+        let Some((sig, _)) = self.classes[cid].methods.get(&*p.sym).cloned() else {
+            return self.err(
+                p.span,
+                format!("`{}` has no method `{}`", self.classes[cid].name, p.sym),
+            );
+        };
+        self.impure(func);
+        let defs = self.defs(cid, &p.sym);
+        let target = match defs.as_slice() {
+            [d] => {
+                if !self.subclass(cid, *d) {
+                    func.emit(&format!("ref.cast (ref null ${})", self.cname(*d)));
+                }
+                format!("m_{}_{}", self.classes[*d].name, p.sym)
+            }
+            _ => {
+                self.dispatch.insert((cid, p.sym.to_string()));
+                format!("d_{}_{}", self.classes[cid].name, p.sym)
+            }
+        };
+        self.args(func, c.span, &c.args, &sig.params)?;
+        func.emit(&format!("call ${target}"));
+        Ok(sig.ret)
+    }
+
+    /// The classes that define `name` for the instances of `c`: groups of
+    /// class indexes by the defining class, in index order.
+    fn impls(&self, c: usize, name: &str) -> Vec<(usize, Vec<usize>)> {
+        let mut out: Vec<(usize, Vec<usize>)> = Vec::new();
+        for k in 0..self.classes.len() {
+            if self.classes[k].decl.is_abstract || !self.subclass(k, c) {
+                continue;
+            }
+            let d = self.classes[k].methods[name].1;
+            match out.iter_mut().find(|(e, _)| *e == d) {
+                Some((_, ks)) => ks.push(k),
+                None => out.push((d, vec![k])),
+            }
+        }
+        out
+    }
+
+    fn defs(&self, c: usize, name: &str) -> Vec<usize> {
+        self.impls(c, name).into_iter().map(|(d, _)| d).collect()
+    }
+
+    /// `$d_<C>_<method>`: calls the method of the instance's class.
+    pub(super) fn dispatcher(&self, c: usize, name: &str) -> String {
+        let (sig, _) = &self.classes[c].methods[name];
+        let cn = &self.classes[c].name;
+        let mut out = format!("(func $d_{cn}_{name} (param $this {})", self.wt(Ty::Obj(c)));
+        for (i, t) in sig.params.iter().enumerate() {
+            let _ = write!(out, " (param $a{i} {})", self.wt(*t));
+        }
+        if sig.ret != Ty::Void {
+            let _ = write!(out, " (result {})", self.wt(sig.ret));
+        }
+        out.push_str("\n(local $id i32)\nlocal.get $this\n");
+        let _ = writeln!(out, "struct.get $C_{cn} 0\nlocal.set $id");
+        let impls = self.impls(c, name);
+        let call = |d: usize| {
+            let mut s = String::from("local.get $this\n");
+            if !self.subclass(c, d) {
+                let _ = writeln!(s, "ref.cast (ref null ${})", self.cname(d));
+            }
+            for i in 0..sig.params.len() {
+                let _ = writeln!(s, "local.get $a{i}");
+            }
+            let _ = writeln!(s, "call $m_{}_{name}\nreturn", self.classes[d].name);
+            s
+        };
+        for (i, (d, ks)) in impls.iter().enumerate() {
+            if i + 1 == impls.len() {
+                out.push_str(&call(*d));
+                break;
+            }
+            for (j, k) in ks.iter().enumerate() {
+                let _ = writeln!(out, "local.get $id\ni32.const {k}\ni32.eq");
+                if j > 0 {
+                    out.push_str("i32.or\n");
+                }
+            }
+            let _ = write!(out, "if\n{}end\n", call(*d));
+        }
+        out.push_str("unreachable)\n");
+        out
+    }
+
+    /// Evaluates the object (and index) of an assignment target into locals.
+    pub(super) fn place(&mut self, func: &mut Func, e: &ast::Expr) -> R<(Place, Ty)> {
+        match super::strip(e) {
+            ast::Expr::Ident(i) => {
+                let (v, t) = self.var(func, i.span, &i.sym)?;
+                Ok((Place::Var(v), t))
+            }
+            ast::Expr::Member(m) => self.place_member(func, m),
+            e => self.err(
+                e.span(),
+                "only variables, fields and array elements can be assigned",
+            ),
+        }
+    }
+
+    pub(super) fn place_member(&mut self, func: &mut Func, m: &ast::MemberExpr) -> R<(Place, Ty)> {
+        let ty = if matches!(&*m.obj, ast::Expr::This(_)) {
+            self.this(func, m.span)?
+        } else {
+            self.expr(func, &m.obj)?
+        };
+        let obj = if matches!(&*m.obj, ast::Expr::This(_)) {
+            func.code
+                .truncate(func.code.len() - "local.get $this\n".len());
+            "local.get $this".to_string()
+        } else {
+            let t = func.temp(ty);
+            func.emit(&format!("local.set {t}"));
+            format!("local.get {t}")
+        };
+        match (ty, &m.prop) {
+            (Ty::Obj(c), ast::MemberProp::Ident(p)) => match self.field(c, &p.sym) {
+                Some((idx, fty)) => Ok((
+                    Place::Field {
+                        obj,
+                        ty: self.cname(c),
+                        idx,
+                    },
+                    fty,
+                )),
+                None => self.err(
+                    p.span,
+                    format!("`{}` has no field `{}`", self.classes[c].name, p.sym),
+                ),
+            },
+            (Ty::Arr(k), ast::MemberProp::Computed(c)) => {
+                self.index(func, &c.expr)?;
+                let t = func.temp(Ty::Int);
+                func.emit(&format!("local.set {t}"));
+                Ok((
+                    Place::Elem {
+                        arr: obj,
+                        ty: format!("A{k}"),
+                        index: format!("local.get {t}"),
+                    },
+                    self.elem(k),
+                ))
+            }
+            (t, _) => self.err(
+                m.span,
+                format!("this property of {} cannot be assigned", self.tn(t)),
+            ),
+        }
+    }
+
+    pub(super) fn place_prefix(func: &mut Func, p: &Place) {
+        match p {
+            Place::Var(_) => {}
+            Place::Field { obj, .. } => func.emit(obj),
+            Place::Elem { arr, index, .. } => {
+                func.emit(arr);
+                func.emit(index);
+            }
+        }
+    }
+
+    pub(super) fn place_get(func: &mut Func, p: &Place) {
+        match p {
+            Place::Var(v) => Self::get(func, v),
+            Place::Field { obj, ty, idx } => func.emit(&format!("{obj}\nstruct.get ${ty} {idx}")),
+            Place::Elem { arr, ty, index } => {
+                func.emit(&format!("{arr}\n{index}\narray.get ${ty}"))
+            }
+        }
+    }
+
+    pub(super) fn place_set(&mut self, func: &mut Func, p: &Place, ty: Ty, keep: bool) {
+        let (op, var) = match p {
+            Place::Var(v) => return self.set(func, v, keep),
+            Place::Field { ty, idx, .. } => (format!("struct.set ${ty} {idx}"), None::<()>),
+            Place::Elem { ty, .. } => (format!("array.set ${ty}"), None),
+        };
+        let _ = var;
+        self.impure(func);
+        if keep {
+            let t = func.temp(ty);
+            func.emit(&format!("local.tee {t}\n{op}\nlocal.get {t}"));
+        } else {
+            func.emit(&op);
+        }
+    }
+}

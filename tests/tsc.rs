@@ -27,3 +27,9 @@ fn numbers_match_node() {
 fn integers_match_node() {
     run("integers");
 }
+
+/// Classes with inheritance and overriding, null, arrays and bitwise operators.
+#[test]
+fn classes_match_node() {
+    run("classes");
+}

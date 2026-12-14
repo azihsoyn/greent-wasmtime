@@ -1,0 +1,14 @@
+shape 2009 4
+shape 3010 0
+shape 1000 0
+shape 3008 0
+box 7 1 1
+total 100 0
+null false true false
+identity true false
+w 12 12 13 14 14 13
+xs 1 42 3 3 3 4
+bits 5 4294967295 15 -2147483648 3 -3
+bits2 -5 33 -1 0 -2147483648 0 0 2147483647
+state 6 true 2 26631
+round 3 -2 0 true

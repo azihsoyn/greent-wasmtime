@@ -123,3 +123,16 @@
     (f64.copysign (local.get $r) (local.get $x)))
 
   (data (i32.const 8192) "Infinitye+15truefalse")
+  ;; JS ToInt32: the integer part modulo 2^32, as a signed i32; NaN and infinities are 0.
+  (func $rt_toint32 (param $x f64) (result i32) (local $m f64)
+    (if (i32.and (f64.ge (local.get $x) (f64.const -2147483648)) (f64.lt (local.get $x) (f64.const 2147483648)))
+      (then (return (i32.trunc_f64_s (local.get $x)))))
+    (if (f64.ne (f64.sub (local.get $x) (local.get $x)) (f64.const 0)) (then (return (i32.const 0))))
+    (local.set $m (f64.trunc (local.get $x)))
+    (local.set $m (f64.sub (local.get $m) (f64.mul (f64.floor (f64.div (local.get $m) (f64.const 4294967296))) (f64.const 4294967296))))
+    (i32.wrap_i64 (i64.trunc_f64_u (local.get $m))))
+  ;; Math.round: the nearest integer, halves up; keeps the sign for -0 and (-0.5, 0).
+  (func $rt_round (param $x f64) (result f64) (local $r f64)
+    (local.set $r (f64.floor (local.get $x)))
+    (if (f64.ge (f64.sub (local.get $x) (local.get $r)) (f64.const 0.5)) (then (local.set $r (f64.add (local.get $r) (f64.const 1)))))
+    (f64.copysign (local.get $r) (local.get $x)))
