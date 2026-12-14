@@ -136,6 +136,8 @@ shuttle = "0.9.11"
 wasm-smith = { version = "0.264", features = ["wasmparser"] }
 arbitrary = "1"
 wat = "1.264.0"
+# Runs compiled TypeScript in tests/tsc.rs.
+greent-tsc = { path = "crates/greent-tsc" }
 
 # The wasm-tools crates with the rest of shared-everything-threads (waiter
 # queues, thread_local globals, shared segments), as Wasmtime uses them.

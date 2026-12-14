@@ -78,8 +78,48 @@
       (then (call $rt_str (i32.const 8204) (i32.const 4)))
       (else (call $rt_str (i32.const 8208) (i32.const 5)))))
 
-  ;; JS `%` on numbers: the remainder with the dividend's sign.
+  ;; JS `%`: the exact remainder, with the sign of $x.
   (func $rt_rem (param $x f64) (param $y f64) (result f64)
-    (f64.sub (local.get $x) (f64.mul (f64.trunc (f64.div (local.get $x) (local.get $y))) (local.get $y))))
+    (local $r f64) (local $d f64) (local $t f64) (local $k i32)
+    ;; Integers below 2^53: one i64 remainder.
+    (if (i32.and
+          (i32.and (f64.eq (local.get $x) (f64.trunc (local.get $x))) (f64.eq (local.get $y) (f64.trunc (local.get $y))))
+          (i32.and (f64.lt (f64.abs (local.get $x)) (f64.const 0x1p53))
+                   (i32.and (f64.lt (f64.abs (local.get $y)) (f64.const 0x1p53)) (f64.ne (local.get $y) (f64.const 0)))))
+      (then (return (f64.copysign
+        (f64.convert_i64_s (i64.rem_s (i64.trunc_f64_s (local.get $x)) (i64.trunc_f64_s (local.get $y))))
+        (local.get $x)))))
+    (if (i32.or (i32.or (f64.ne (local.get $x) (local.get $x)) (f64.ne (local.get $y) (local.get $y)))
+                (i32.or (f64.eq (f64.abs (local.get $x)) (f64.const inf)) (f64.eq (local.get $y) (f64.const 0))))
+      (then (return (f64.const nan))))
+    (local.set $r (f64.abs (local.get $x)))
+    (local.set $d (f64.abs (local.get $y)))
+    ;; Subtract $d times a power of two, in ($r/2, $r]; each step is exact.
+    (block $done (loop $step
+      (br_if $done (f64.lt (local.get $r) (local.get $d)))
+      (local.set $k (i32.sub
+        (i32.wrap_i64 (i64.shr_u (i64.reinterpret_f64 (local.get $r)) (i64.const 52)))
+        (i32.wrap_i64 (i64.shr_u (i64.reinterpret_f64 (local.get $d)) (i64.const 52)))))
+      (local.set $t (local.get $d))
+      (block $scaled (loop $scale
+        (br_if $scaled (i32.le_s (local.get $k) (i32.const 0)))
+        (if (i32.gt_s (local.get $k) (i32.const 1000))
+          (then (local.set $t (f64.mul (local.get $t) (f64.const 0x1p1000)))
+                (local.set $k (i32.sub (local.get $k) (i32.const 1000))))
+          (else (local.set $t (f64.mul (local.get $t)
+                  (f64.reinterpret_i64 (i64.shl (i64.extend_i32_s (i32.add (local.get $k) (i32.const 1023))) (i64.const 52)))))
+                (local.set $k (i32.const 0))))
+        (br $scale)))
+      (block $low (loop $down
+        (br_if $low (f64.le (local.get $t) (local.get $r)))
+        (local.set $t (f64.mul (local.get $t) (f64.const 0.5)))
+        (br $down)))
+      (block $high (loop $up
+        (br_if $high (f64.gt (f64.mul (local.get $t) (f64.const 2)) (local.get $r)))
+        (local.set $t (f64.mul (local.get $t) (f64.const 2)))
+        (br $up)))
+      (local.set $r (f64.sub (local.get $r) (local.get $t)))
+      (br $step)))
+    (f64.copysign (local.get $r) (local.get $x)))
 
   (data (i32.const 8192) "Infinitye+15truefalse")
