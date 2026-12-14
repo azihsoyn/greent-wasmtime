@@ -18,6 +18,8 @@ use greent_wasmtime::rewrite::{
 use wasmtime::*;
 
 const DEFAULT_ITERS: u64 = 300;
+/// How long one module may take before the test names its seed and aborts.
+const SEED_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
 const FUEL: u64 = 200_000;
 /// Waits longer than this are treated as blocking for ever.
 const MAX_WAIT_NS: i64 = 1_000_000;
@@ -418,7 +420,25 @@ fn rewritten_modules_behave_like_the_originals() {
         }
     };
     let mut failures = Vec::new();
-    for seed in seeds {
+    // A module that hangs (a wait no fuel limits) would otherwise end in a CI
+    // timeout without its seed: name the seed and abort instead.
+    let current = std::sync::Arc::new((std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)));
+    let watched = current.clone();
+    std::thread::spawn(move || {
+        let mut last = (0, 0);
+        loop {
+            std::thread::sleep(SEED_LIMIT);
+            let now = (watched.0.load(std::sync::atomic::Ordering::Relaxed), watched.1.load(std::sync::atomic::Ordering::Relaxed));
+            if now == last && now.1 != 0 {
+                eprintln!("GREENT_FUZZ_SEED={} has run for over {SEED_LIMIT:?}", now.0);
+                std::process::abort();
+            }
+            last = now;
+        }
+    });
+    for (i, seed) in seeds.into_iter().enumerate() {
+        current.0.store(seed, std::sync::atomic::Ordering::Relaxed);
+        current.1.store(i as u64 + 1, std::sync::atomic::Ordering::Relaxed);
         if let Err(e) = check(&engine, seed, &mut tally) {
             failures.push(format!("GREENT_FUZZ_SEED={seed}: {e}"));
         }
