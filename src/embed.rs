@@ -76,6 +76,12 @@ pub struct Options {
     pub tuning: Tuning,
     /// Let Cranelift inline calls within the module (`GREENT_INLINING`).
     pub inlining: bool,
+    /// Turn `inlining` on for a module that defines struct or array types
+    /// itself, not only through shared structs (`GREENT_INLINING_GC`): compilers to WasmGC, such as greent-tsc, leave
+    /// small methods to the engine, while toolchains for linear memory have
+    /// inlined what pays already. (Wasmtime's `InterModuleAndIntraGc` decides
+    /// by a flag it sets only after compiling, so it does not do this.)
+    pub inlining_gc: bool,
     /// A task woken or spawned into an empty runnext does not wake a sleeping
     /// worker; the ticker bounds the wait (`GREENT_LAZY_WAKE`, docs/05).
     pub lazy_wake: bool,
@@ -142,6 +148,7 @@ impl Default for Options {
             perf_map: false,
             tuning: Tuning::default(),
             inlining: false,
+            inlining_gc: true,
             lazy_wake: true,
             shared_structs: SHARED_INSTANCE_SUPPORTED,
             max_memory_size: None,
@@ -210,6 +217,7 @@ impl Options {
             perf_map: cfg!(feature = "perf-map") && env_flag("GREENT_PERF_MAP", d.perf_map)?,
             tuning,
             inlining: env_flag("GREENT_INLINING", d.inlining)?,
+            inlining_gc: env_flag("GREENT_INLINING_GC", d.inlining_gc)?,
             lazy_wake: env_flag("GREENT_LAZY_WAKE", d.lazy_wake)?,
             shared_structs: env_flag(
                 "GREENT_SHARED_STRUCTS",
@@ -234,6 +242,7 @@ struct Analysis {
     defines_shared_state: bool,
     uses_gc_types: bool,
     parks: bool,
+    defines_gc_types: bool,
 }
 
 impl Analysis {
@@ -255,6 +264,9 @@ impl Analysis {
     /// Such a module is compiled without LLVM.
     fn options(&self, options: &Options) -> Options {
         let mut options = options.clone();
+        if options.inlining_gc && self.defines_gc_types {
+            options.inlining = true;
+        }
         // LLVM's code has neither safepoint sites nor stack maps, so the
         // shared heap could never be collected: compile with Cranelift.
         if self.shares_gc_heap(&options.tuning) && options.llvm {
@@ -279,6 +291,7 @@ impl Analysis {
             defines_shared_state: r.defines_shared_state,
             uses_gc_types: r.uses_gc_types,
             parks: r.parks,
+            defines_gc_types: r.defines_gc_types,
         }
     }
 
@@ -291,7 +304,8 @@ impl Analysis {
                 | u8::from(self.defines_memories) << 2
                 | u8::from(self.defines_shared_state) << 3
                 | u8::from(self.uses_gc_types) << 4
-                | u8::from(self.parks) << 5,
+                | u8::from(self.parks) << 5
+                | u8::from(self.defines_gc_types) << 6,
         );
     }
 
@@ -307,6 +321,7 @@ impl Analysis {
             defines_shared_state: flags & 8 != 0,
             uses_gc_types: flags & 16 != 0,
             parks: flags & 32 != 0,
+            defines_gc_types: flags & 64 != 0,
         };
         Ok((analysis, rest))
     }
