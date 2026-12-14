@@ -101,6 +101,7 @@ impl Default for Tuning {
             parker_shards: DEFAULT_PARKER_SHARDS,
             trace_addrs: false,
             reuse_instances: true,
+            park_threads: true,
             handoff: HANDOFF_SUPPORTED,
             release_guest_stacks: true,
             shared_instance: SHARED_INSTANCE_SUPPORTED,
@@ -169,6 +170,7 @@ impl Options {
             parker_shards: env_flag("GREENT_PARKER_SHARDS", d.tuning.parker_shards)?,
             trace_addrs: env_flag("GREENT_TRACE_ADDRS", d.tuning.trace_addrs)?,
             reuse_instances: env_flag("GREENT_REUSE_INSTANCES", d.tuning.reuse_instances)?,
+            park_threads: env_flag("GREENT_PARK_THREADS", d.tuning.park_threads)?,
             handoff: {
                 let on = env_flag("GREENT_HANDOFF", HANDOFF_SUPPORTED)?;
                 if on && !HANDOFF_SUPPORTED {
@@ -231,6 +233,7 @@ struct Analysis {
     defines_memories: bool,
     defines_shared_state: bool,
     uses_gc_types: bool,
+    parks: bool,
 }
 
 impl Analysis {
@@ -275,6 +278,7 @@ impl Analysis {
             defines_memories: r.defines_memories,
             defines_shared_state: r.defines_shared_state,
             uses_gc_types: r.uses_gc_types,
+            parks: r.parks,
         }
     }
 
@@ -286,7 +290,8 @@ impl Analysis {
                 | u8::from(self.uses_exceptions) << 1
                 | u8::from(self.defines_memories) << 2
                 | u8::from(self.defines_shared_state) << 3
-                | u8::from(self.uses_gc_types) << 4,
+                | u8::from(self.uses_gc_types) << 4
+                | u8::from(self.parks) << 5,
         );
     }
 
@@ -301,6 +306,7 @@ impl Analysis {
             defines_memories: flags & 4 != 0,
             defines_shared_state: flags & 8 != 0,
             uses_gc_types: flags & 16 != 0,
+            parks: flags & 32 != 0,
         };
         Ok((analysis, rest))
     }
@@ -318,6 +324,7 @@ fn rewrite_input(wasm: &[u8], shared_structs: bool) -> wasmtime::Result<crate::r
         rewritten.wasm = crate::night::edit(&rewritten.wasm).map_err(|e| wasmtime::Error::msg(format!("{e:#}")))?;
         // Added functions stay in a thread's table.
         rewritten.reusable_instances = false;
+        rewritten.parks = false;
     }
     Ok(rewritten)
 }
@@ -578,6 +585,10 @@ impl Program {
             && !options.llvm;
         if reuse_needs_reset && !tuning.shared_instance {
             tuning.reuse_instances = false;
+        }
+        // The thread loop puts the per-thread globals back itself (`parks`).
+        if !rewritten.parks || !tuning.reuse_instances {
+            tuning.park_threads = false;
         }
 
         let ticking = Arc::new(AtomicBool::new(true));

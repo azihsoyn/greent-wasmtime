@@ -1565,6 +1565,46 @@ fn a_shared_global_is_one_value_for_every_thread() {
     }
 }
 
+/// A thread that runs on the fiber of one that finished (`park_threads`)
+/// starts with the module's initial values in its per-thread globals, with a
+/// shared instance and with an instance of its own.
+#[test]
+fn a_thread_on_a_parked_fiber_starts_with_fresh_globals() {
+    let wat = module(
+        r#"
+  (global $mine (mut i32) (i32.const 5))
+  (global $wide (mut i64) (i64.const 7))
+  (func (export "wasi_thread_start") (param $tid i32) (param $arg i32)
+    (global.set $mine (i32.add (global.get $mine) (i32.const 1)))
+    (global.set $wide (i64.add (global.get $wide) (i64.const 1)))
+    (i32.atomic.store (i32.add (i32.const 32) (i32.shl (local.get $arg) (i32.const 3))) (global.get $mine))
+    (i32.atomic.store (i32.add (i32.const 36) (i32.shl (local.get $arg) (i32.const 3))) (i32.wrap_i64 (global.get $wide)))
+    (call $finished))
+  (func (export "main") (local $t i32)
+    (loop $l
+      (drop (call $spawn (local.get $t)))
+      (local.set $t (i32.add (local.get $t) (i32.const 1)))
+      (call $wait_count (local.get $t))
+      (br_if $l (i32.lt_u (local.get $t) (i32.const 4)))))
+"#,
+    );
+    for shared in [true, false] {
+        // One worker: each thread ends before the next spawn, which takes its fiber.
+        let mut options = options(1);
+        options.tuning.shared_instance = shared;
+        let program = Program::new(&options, wat.as_bytes()).unwrap();
+        let (test, _log) = Test::new(OnTrap::Exit);
+        let out = run(&program, test, Thread::main(), WasiCtxBuilder::new(), "main", &[]).unwrap();
+        assert!(matches!(out.end, End::Returned), "{:?}", out.end);
+        let memory = out.run.memory();
+        for t in 0..4 {
+            // SAFETY: plain reads of the guest's memory after its threads ended.
+            let at = |o: usize| i32::from_le_bytes(std::array::from_fn(|i| unsafe { *memory.data()[o + 8 * t + i].get() }));
+            assert_eq!((at(32), at(36)), (6, 8), "thread {t}, shared instance {shared}");
+        }
+    }
+}
+
 /// A module that defines a shared global cannot run with an instance per
 /// thread, which would give each thread its own copy.
 #[test]

@@ -24,7 +24,7 @@ use crate::executor::Executor;
 use crate::parker::{Parker, WaiterHandle};
 use crate::guest_stack;
 use crate::rewrite::{
-    IMPORT_MODULE, NOTIFY, NOTIFY_M64, PREFETCH, RESET_GLOBAL_PREFIX, SHARED_STRUCT_PREFIX, STACK_POINTER_EXPORT, WAIT_UNSHARED, WAIT32, WAIT32_M64, WAIT64,
+    IMPORT_MODULE, NOTIFY, NOTIFY_M64, PREFETCH, RESET_GLOBAL_PREFIX, SHARED_STRUCT_PREFIX, STACK_POINTER_EXPORT, THREAD_LOOP_EXPORT, WAIT_UNSHARED, NEXT_JOB, WAIT32, WAIT32_M64, WAIT64,
     WAIT64_M64,
 };
 use crate::sched::yield_global;
@@ -73,6 +73,10 @@ pub struct Tuning {
     /// wasi-threads modules, whose only per-thread instance state is
     /// `__stack_pointer` / `__tls_base`, both reset by `wasi_thread_start`.
     pub reuse_instances: bool,
+    /// Keep a finished thread's fiber parked in `greent.next_job` and give it
+    /// the next spawn, so a spawn creates no fiber and a join switches
+    /// straight to it. Only where `reuse_instances` needs no reset.
+    pub park_threads: bool,
     /// Let a blocking green thread switch straight to another one's fiber
     /// (patched wasmtime) instead of returning to the worker in between.
     pub handoff: bool,
@@ -115,6 +119,8 @@ const MAX_IDLE_INSTANCES: usize = 16 * 1024;
 struct ThreadInstance {
     store: Store<Host>,
     start: wasmtime::TypedFunc<(i32, i32), ()>,
+    /// The module's `THREAD_LOOP_EXPORT`, if it has one.
+    thread_loop: Option<wasmtime::TypedFunc<(), ()>>,
     /// Where the instance's guest `__stack_pointer` is stored.
     stack_pointer: Option<GlobalPtr>,
     /// An instance of its own: its per-thread globals and their values in a
@@ -129,20 +135,20 @@ struct ThreadInstance {
 
 /// Finished threads' instances, one shard per worker so that spawns on
 /// different workers do not contend for one lock.
-struct IdlePool {
-    shards: Box<[IdleShard]>,
+struct IdlePool<T = ThreadInstance> {
+    shards: Box<[IdleShard<T>]>,
 }
 
 #[repr(align(128))]
-struct IdleShard {
-    instances: parking_lot::Mutex<Vec<ThreadInstance>>,
+struct IdleShard<T> {
+    instances: parking_lot::Mutex<Vec<T>>,
     /// `instances.len()`, written under the lock: `pop` skips an empty shard
     /// without taking it, so a spawn with no idle instance takes no lock.
     len: AtomicUsize,
 }
 
-impl IdlePool {
-    fn new(workers: usize) -> IdlePool {
+impl<T> IdlePool<T> {
+    fn new(workers: usize) -> IdlePool<T> {
         let shard = || IdleShard { instances: parking_lot::Mutex::new(Vec::new()), len: AtomicUsize::new(0) };
         IdlePool { shards: (0..workers).map(|_| shard()).collect() }
     }
@@ -152,7 +158,7 @@ impl IdlePool {
     }
 
     /// This worker's shard first, then the others.
-    fn pop(&self) -> Option<ThreadInstance> {
+    fn pop(&self) -> Option<T> {
         let (before, after) = self.shards.split_at(self.home());
         after.iter().chain(before).find_map(|shard| {
             if shard.len.load(Ordering::Relaxed) == 0 {
@@ -172,24 +178,67 @@ impl IdlePool {
     /// This worker's shard first, then the next with room: threads often end
     /// on fewer workers than spawn them, and a full home shard would drop
     /// instances the next burst of spawns instantiates again.
-    fn push(&self, thread: ThreadInstance, keep: impl FnOnce() -> bool) {
+    /// Whether it kept `thread`.
+    fn push(&self, thread: T, keep: impl FnOnce() -> bool) -> bool {
         let cap = MAX_IDLE_INSTANCES / self.shards.len();
         let (before, after) = self.shards.split_at(self.home());
         let Some(shard) = after.iter().chain(before).find(|shard| shard.len.load(Ordering::Relaxed) < cap) else {
-            return;
+            return false;
         };
         let mut instances = shard.instances.lock();
         if instances.len() < cap && keep() {
             instances.push(thread);
             shard.len.store(instances.len(), Ordering::Relaxed);
+            return true;
         }
+        false
+    }
+
+    fn drain(&self) -> Vec<T> {
+        let mut all = Vec::new();
+        for shard in &self.shards {
+            let mut instances = shard.instances.lock();
+            all.append(&mut instances);
+            shard.len.store(0, Ordering::Relaxed);
+        }
+        all
     }
 
     fn clear(&self) {
-        for shard in &self.shards {
-            let mut instances = shard.instances.lock();
-            instances.clear();
-            shard.len.store(0, Ordering::Relaxed);
+        drop(self.drain());
+    }
+}
+
+/// Where a finished thread's fiber, parked in `greent.next_job`, waits for
+/// the next thread to run.
+#[derive(Default)]
+struct JobSlot(parking_lot::Mutex<(Option<Job>, Option<std::task::Waker>)>);
+
+enum Job {
+    Run { tid: i32, arg: i32, state: Option<ThreadState> },
+    End,
+}
+
+impl JobSlot {
+    fn give(&self, job: Job) {
+        let waker = {
+            let mut slot = self.0.lock();
+            slot.0 = Some(job);
+            slot.1.take()
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+
+    fn poll_job(&self, cx: &mut Context<'_>) -> Poll<Job> {
+        let mut slot = self.0.lock();
+        match slot.0.take() {
+            Some(job) => Poll::Ready(job),
+            None => {
+                slot.1 = Some(cx.waker().clone());
+                Poll::Pending
+            }
         }
     }
 }
@@ -202,6 +251,8 @@ struct MainStore(parking_lot::Mutex<Option<Store<Host>>>);
 /// once it has adopted the module.
 struct SharedStart {
     func: *mut std::ffi::c_void,
+    /// The main instance's `THREAD_LOOP_EXPORT`, if it has one.
+    thread_loop: Option<*mut std::ffi::c_void>,
     /// The main instance's tables right after instantiation, for modules that
     /// keep tables per thread.
     template: wasmtime::ThreadTemplate,
@@ -645,6 +696,8 @@ pub struct Shared {
     tuning: Tuning,
     backend: Backend,
     idle_instances: IdlePool,
+    /// Finished threads' fibers waiting for the next spawn (`park_threads`).
+    parked: IdlePool<Arc<JobSlot>>,
     /// Where `struct pthread` sits in a thread's TLS block, once found; every
     /// thread has it at the same offset.
     pthread_offset: AtomicU32,
@@ -674,6 +727,16 @@ pub struct Host {
     /// The guest's `greent:no_preempt` global in this store: while it is not
     /// 0, the thread is not made to yield.
     no_preempt: Option<GlobalPtr>,
+    /// The thread `greent.next_job` returns first (`park_threads`).
+    first_job: Option<(i32, i32)>,
+    /// Whether this store runs a thread that has not ended yet.
+    in_job: bool,
+    /// The running thread's `wasi_thread_start` argument.
+    start_arg: i32,
+    /// Where a parked thread fiber of this store waits, once it has parked.
+    job_slot: Option<Arc<JobSlot>>,
+    /// The guest's `__stack_pointer` in this store, for each thread it runs.
+    stack_pointer: Option<GlobalPtr>,
 }
 
 impl Host {
@@ -1475,6 +1538,13 @@ impl GcGate {
 }
 
 impl Shared {
+    /// Lets every parked thread fiber return, dropping its store.
+    fn end_parked(&self) {
+        for slot in self.parked.drain() {
+            slot.give(Job::End);
+        }
+    }
+
     /// Spawns the task of a thread (a store), gated if the run collects the
     /// shared GC heap.
     fn spawn_thread_task(&'static self, task: impl Future<Output = ()> + Send + 'static) {
@@ -1535,6 +1605,11 @@ fn new_store(shared: &'static Shared, tid: i32, thread: Option<ThreadState>, rol
         seen_wake,
         limits,
         no_preempt: None,
+        first_job: None,
+        in_job: false,
+        start_arg: 0,
+        job_slot: None,
+        stack_pointer: None,
     };
     let mut store = Store::new(&shared.engine, host);
     if let Some(heap) = &shared.gc_heap {
@@ -1604,6 +1679,12 @@ fn spawn_thread(caller: &mut Caller<'_, Host>, start_arg: i32) -> wasmtime::Resu
         }
     }
     shared.stats.threads_spawned.fetch_add(1, Ordering::Relaxed);
+    if shared.tuning.park_threads
+        && let Some(slot) = shared.parked.pop()
+    {
+        slot.give(Job::Run { tid, arg: start_arg, state });
+        return Ok(tid);
+    }
     // Taken now, while this (spawning) thread keeps the main store alive: the
     // new thread may start only after every other thread, `main` included,
     // has finished, and then the main store would be gone.
@@ -1645,27 +1726,29 @@ fn spawn_thread(caller: &mut Caller<'_, Host>, start_arg: i32) -> wasmtime::Resu
             return shared.thread_ended(state);
         }
         let host = thread.store.data_mut();
-        host.tid = tid;
-        // A reused instance's store: a wake_all before this thread began is not for it.
-        host.seen_wake = shared.wake_gen.load(Ordering::SeqCst);
-        host.thread = state;
-        thread.store.set_epoch_deadline(1);
+        host.stack_pointer = thread.stack_pointer;
+        begin_thread(&mut thread.store.as_context_mut(), tid, start_arg, state);
         SchedGlobals::attach(shared, &mut thread.store, thread.instance);
-        if let Some(release) = &shared.guest_release
-            && let Some(sp) = thread.stack_pointer
-            && let Some(r) = find_guest_stack(shared, start_arg as u32)
-        {
-            crate::executor::set_guest_stack(r.lo, r.top, sp.0, release);
-        }
         if shared.tuning.handoff {
             crate::executor::set_green(Some(thread.store.handoff_target()));
         }
-        let result = thread.start.call_async(&mut thread.store, (tid, start_arg)).await;
+        let thread_loop = thread.thread_loop.clone().filter(|_| shared.tuning.park_threads);
+        let result = match thread_loop {
+            Some(run) => {
+                thread.store.data_mut().first_job = Some((tid, start_arg));
+                run.call_async(&mut thread.store, ()).await
+            }
+            None => thread.start.call_async(&mut thread.store, (tid, start_arg)).await,
+        };
         crate::executor::set_green(None);
         let host = thread.store.data_mut();
-        let local = std::mem::take(&mut host.local);
-        shared.stats.merge(&local);
-        let mut state = host.thread.take();
+        // The loop returns, or fails outside a thread, only after `next_job`
+        // ended the last thread.
+        if !host.in_job {
+            return;
+        }
+        let start_arg = host.start_arg;
+        let mut state = end_thread(host);
         let finished = result.is_ok();
         if let Err(e) = result {
             let globals = match (shared.hooks.is_some(), thread.instance) {
@@ -1680,6 +1763,69 @@ fn spawn_thread(caller: &mut Caller<'_, Host>, start_arg: i32) -> wasmtime::Resu
         }
     });
     Ok(tid)
+}
+
+/// Sets a store up to run thread `tid`.
+fn begin_thread(store: &mut wasmtime::StoreContextMut<'_, Host>, tid: i32, start_arg: i32, state: Option<ThreadState>) {
+    let host = store.data_mut();
+    let shared = host.shared;
+    host.tid = tid;
+    host.start_arg = start_arg;
+    host.in_job = true;
+    // A reused store: a wake_all before this thread began is not for it.
+    host.seen_wake = shared.wake_gen.load(Ordering::SeqCst);
+    host.thread = state;
+    if let Some(release) = &shared.guest_release
+        && let Some(sp) = host.stack_pointer
+        && let Some(r) = find_guest_stack(shared, start_arg as u32)
+    {
+        crate::executor::set_guest_stack(r.lo, r.top, sp.0, release);
+    }
+    store.set_epoch_deadline(1);
+}
+
+/// Merges a finished thread's counters and returns its embedder state.
+fn end_thread(host: &mut Host) -> Option<ThreadState> {
+    let local = std::mem::take(&mut host.local);
+    host.shared.stats.merge(&local);
+    host.in_job = false;
+    host.thread.take()
+}
+
+/// `greent.next_job` (`THREAD_LOOP_EXPORT`): ends the thread that returned
+/// and parks this fiber until a spawn gives it the next one.
+fn next_job(caller: &mut Caller<'_, Host>) -> wasmtime::Result<i64> {
+    let pack = |tid: i32, arg: i32| (i64::from(tid) << 32) | i64::from(arg as u32);
+    let host = caller.data_mut();
+    if let Some((tid, arg)) = host.first_job.take() {
+        return Ok(pack(tid, arg));
+    }
+    let shared = host.shared;
+    let state = end_thread(host);
+    shared.thread_ended(state);
+    if shared.stopped.load(Ordering::Relaxed) {
+        return Ok(-1);
+    }
+    // The guest may free the thread's stack once it returned: a parked
+    // fiber must not have it released.
+    if let Some(release) = &shared.guest_release {
+        crate::executor::set_guest_stack(0, 0, std::ptr::null(), release);
+    }
+    let slot = host.job_slot.get_or_insert_with(Default::default).clone();
+    if !shared.parked.push(slot.clone(), || shared.ending.get().is_none()) {
+        return Ok(-1);
+    }
+    // No stop future: a stop ends the run, and the run's end gives every
+    // parked fiber `Job::End` (`Shared::end_parked`).
+    let job = suspend(caller, |cx| slot.poll_job(cx))?;
+    resumed(caller);
+    match job {
+        Job::End => Ok(-1),
+        Job::Run { tid, arg, state } => {
+            begin_thread(&mut caller.as_context_mut(), tid, arg, state);
+            Ok(pack(tid, arg))
+        }
+    }
 }
 
 /// The green thread of `RunHandle::call_aside`.
@@ -1771,10 +1917,15 @@ async fn new_thread_instance(shared: &'static Shared, main: Option<Arc<MainStore
         let start = unsafe { wasmtime::Func::from_raw(&mut store, start.func) }
             .expect("wasi_thread_start is not null")
             .typed::<(i32, i32), ()>(&store)?;
+        let thread_loop = match shared.shared_start.get().and_then(|s| s.thread_loop) {
+            // SAFETY: as `start` above.
+            Some(f) => Some(unsafe { wasmtime::Func::from_raw(&mut store, f) }.expect("the loop is not null").typed::<(), ()>(&store)?),
+            None => None,
+        };
         let stack_pointer = module
             .thread_global_slot(STACK_POINTER_EXPORT)
             .map(|slot| GlobalPtr(store.thread_global_ptr(slot).as_ptr().cast_const().cast()));
-        return Ok(ThreadInstance { store, start, stack_pointer, initial_globals: Vec::new(), instance: None, _main: Some(main) });
+        return Ok(ThreadInstance { store, start, thread_loop, stack_pointer, initial_globals: Vec::new(), instance: None, _main: Some(main) });
     }
     let exports = shared.thread_exports.get_or_init(|| ThreadExports::new(pre.module()));
     let instance = pre.instantiate_async(&mut store).await?;
@@ -1788,6 +1939,13 @@ async fn new_thread_instance(shared: &'static Shared, main: Option<Arc<MainStore
     // this instance was made from. `typed` would check it again for every
     // instance, raising and dropping a reference count all workers share.
     let start = unsafe { wasmtime::TypedFunc::new_unchecked(&store, start) };
+    let thread_loop = exports
+        .thread_loop
+        .as_ref()
+        .and_then(|e| instance.get_module_export(&mut store, e))
+        .and_then(wasmtime::Extern::into_func)
+        .map(|f| f.typed::<(), ()>(&store))
+        .transpose()?;
     let stack_pointer = exports
         .stack_pointer
         .as_ref()
@@ -1801,7 +1959,7 @@ async fn new_thread_instance(shared: &'static Shared, main: Option<Arc<MainStore
         .filter_map(|e| instance.get_module_export(&mut store, e)?.into_global())
         .collect();
     let initial_globals = globals.into_iter().map(|g| InitialGlobal::new(&mut store, g)).collect();
-    Ok(ThreadInstance { store, start, stack_pointer, initial_globals, instance: Some(instance), _main: None })
+    Ok(ThreadInstance { store, start, thread_loop, stack_pointer, initial_globals, instance: Some(instance), _main: None })
 }
 
 /// See `Shared::thread_exports`.
@@ -1809,6 +1967,7 @@ struct ThreadExports {
     /// `wasi_thread_start`, if it has type `(i32, i32) -> ()`.
     start: Option<wasmtime::ModuleExport>,
     stack_pointer: Option<wasmtime::ModuleExport>,
+    thread_loop: Option<wasmtime::ModuleExport>,
     /// The globals exported with `RESET_GLOBAL_PREFIX`, in export order.
     reset_globals: Vec<wasmtime::ModuleExport>,
 }
@@ -1830,6 +1989,7 @@ impl ThreadExports {
                 })
                 .and_then(|_| module.get_export_index("wasi_thread_start")),
             stack_pointer: module.get_export_index(STACK_POINTER_EXPORT),
+            thread_loop: module.get_export_index(THREAD_LOOP_EXPORT),
             reset_globals,
         }
     }
@@ -1926,6 +2086,7 @@ fn add_atomics(linker: &mut Linker<Host>) -> wasmtime::Result<()> {
     // Only reached through call_indirect or a ref.func; direct calls compile
     // to a prefetch or to nothing.
     linker.func_wrap(IMPORT_MODULE, PREFETCH, |_: Caller<'_, Host>, _addr: i32| {})?;
+    linker.func_wrap(IMPORT_MODULE, NEXT_JOB, |mut c: Caller<'_, Host>| next_job(&mut c))?;
     linker.func_wrap(IMPORT_MODULE, WAIT_UNSHARED, |_: Caller<'_, Host>| -> wasmtime::Result<()> {
         Err(wasmtime::Trap::AtomicWaitNonSharedMemory.into())
     })?;
@@ -2171,6 +2332,7 @@ pub async fn run(
     // The program is over: drop pooled instances, and with them the main
     // store once no thread still runs its instance.
     shared.idle_instances.clear();
+    shared.end_parked();
     Ok((code, shared))
 }
 
@@ -2192,6 +2354,7 @@ pub(crate) async fn run_embedded(
     }
     let (results, main) = main_rx.expect("an embedded run has a main receiver").await.expect("the main thread reports its end");
     shared.idle_instances.clear();
+    shared.end_parked();
     let ending = *shared.ending.get().expect("ending is set before notify");
     let trap = shared.trap.lock().unwrap_or_else(|e| e.into_inner()).take();
     let trap_globals = std::mem::take(&mut *shared.trap_globals.lock().unwrap_or_else(|e| e.into_inner()));
@@ -2305,6 +2468,7 @@ fn launch(
         tuning,
         backend,
         idle_instances: IdlePool::new(parallelism.max(1) as usize),
+        parked: IdlePool::new(parallelism.max(1) as usize),
         pthread_offset: AtomicU32::new(0),
         #[cfg(feature = "typescript")]
         ts: crate::ts::Cache::default(),
@@ -2387,8 +2551,9 @@ fn launch(
                 match instance.thread_template(&mut store) {
                     Ok(template) => {
                         let func = start.to_raw(&mut store);
+                        let thread_loop = instance.get_func(&mut store, THREAD_LOOP_EXPORT).map(|f| f.to_raw(&mut store));
                         let main = Arc::downgrade(&main_store);
-                        let _ = main_shared.shared_start.set(SharedStart { func, template, main });
+                        let _ = main_shared.shared_start.set(SharedStart { func, thread_loop, template, main });
                     }
                     Err(why) if instance.module(&store).has_shared_state() => {
                         return Err(why.context("the module's shared globals and tables need one instance for every thread"));
