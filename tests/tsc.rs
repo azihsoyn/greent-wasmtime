@@ -1,0 +1,29 @@
+//! Compiles the TypeScript programs in tests/tsc with greent-tsc, runs them
+//! with `greent`, and compares the output with Node's, kept in `<name>.out`.
+
+use std::path::Path;
+use std::process::Command;
+
+fn run(name: &str) {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tsc");
+    let source = std::fs::read_to_string(dir.join(format!("{name}.ts"))).unwrap();
+    let wasm = greent_tsc::compile(&format!("{name}.ts"), &source).unwrap_or_else(|e| panic!("{e}"));
+    let path = std::env::temp_dir().join(format!("greent-tsc-{name}-{}.wasm", std::process::id()));
+    std::fs::write(&path, wasm).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_greent")).arg("--workers").arg("1").arg(&path).output().unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let want = std::fs::read_to_string(dir.join(format!("{name}.out"))).unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), want);
+}
+
+#[test]
+fn numbers_match_node() {
+    run("numbers");
+}
+
+/// Integer versions: overflow and -0 fall back to the f64 version.
+#[test]
+fn integers_match_node() {
+    run("integers");
+}
