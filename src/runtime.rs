@@ -1806,6 +1806,11 @@ fn next_job(caller: &mut Caller<'_, Host>) -> wasmtime::Result<i64> {
     if shared.stopped.load(Ordering::Relaxed) {
         return Ok(-1);
     }
+    // The guest may free the thread's stack once it returned: a parked
+    // fiber must not have it released.
+    if let Some(release) = &shared.guest_release {
+        crate::executor::set_guest_stack(0, 0, std::ptr::null(), release);
+    }
     let slot = host.job_slot.get_or_insert_with(Default::default).clone();
     if !shared.parked.push(slot.clone(), || shared.ending.get().is_none()) {
         return Ok(-1);

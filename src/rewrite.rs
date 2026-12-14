@@ -134,6 +134,9 @@ struct Rewriter {
     /// `wasi_thread_start`'s index in the rewritten module, for the thread
     /// loop added after every other function.
     thread_start: Option<u32>,
+    /// Each per-thread global and its initial value, which the thread loop
+    /// sets before each thread.
+    thread_globals: Vec<(u32, Instruction<'static>)>,
 }
 
 /// A function added to throw one tag, so that functions throwing it only call
@@ -445,7 +448,7 @@ impl Reencode for Rewriter {
             }
         }
         if let Some(start) = self.thread_start {
-            code.function(&thread_loop(self.imported_funcs + NEXT_JOB_AT, start));
+            code.function(&thread_loop(self.imported_funcs + NEXT_JOB_AT, start, &self.thread_globals));
         }
         Ok(())
     }
@@ -643,6 +646,9 @@ pub struct Rewritten {
     /// `wasi_thread_start` sets again. Tables written by the code, other
     /// mutable globals, or memories it defines would carry over.
     pub reusable_instances: bool,
+    /// Whether the module has `THREAD_LOOP_EXPORT`, so a finished thread's
+    /// fiber may run the next thread.
+    pub parks: bool,
     /// Exports (`RESET_GLOBAL_PREFIX` + index) of the mutable globals other
     /// than `__stack_pointer` / `__tls_base`, which a reused instance puts
     /// back to their values in a new instance (Ayu keeps per-task state in them).
@@ -695,6 +701,10 @@ pub fn rewrite(wasm: &[u8], shared_structs: bool) -> wasmtime::Result<Rewritten>
     // Each defined function's type index.
     let mut defined_func_types: Vec<u32> = Vec::new();
     let mut thread_start_export = None;
+    let mut exported_globals = std::collections::HashSet::new();
+    // Each defined mutable, unshared global and its constant initial value
+    // (`None`: not a single constant).
+    let mut thread_globals: Vec<(u32, Option<Instruction<'static>>)> = Vec::new();
     let mut func_types: Vec<Option<wasmparser::FuncType>> = Vec::new();
     // Each `greent.ss_*` import: function index, name, type.
     let mut ss_imports: Vec<(u32, &str, u32)> = Vec::new();
@@ -762,6 +772,9 @@ pub fn rewrite(wasm: &[u8], shared_structs: bool) -> wasmtime::Result<Rewritten>
                     if e.name == "wasi_thread_start" && e.kind == wasmparser::ExternalKind::Func {
                         thread_start_export = Some(e.index);
                     }
+                    if e.kind == wasmparser::ExternalKind::Global {
+                        exported_globals.insert(e.index);
+                    }
                 }
             }
             Payload::MemorySection(r) => {
@@ -771,7 +784,11 @@ pub fn rewrite(wasm: &[u8], shared_structs: bool) -> wasmtime::Result<Rewritten>
             }
             Payload::GlobalSection(r) => {
                 for (i, g) in r.into_iter().enumerate() {
-                    let ty = g?.ty;
+                    let g = g?;
+                    let ty = g.ty;
+                    if ty.mutable && !ty.shared {
+                        thread_globals.push((imported_globals + i as u32, constant(&g.init_expr)));
+                    }
                     if i == 0 {
                         first_defined_global = Some(ty);
                     }
@@ -887,8 +904,20 @@ pub fn rewrite(wasm: &[u8], shared_structs: bool) -> wasmtime::Result<Rewritten>
         let (lib, calls) = Library::new(at, &ss_imports, &func_types)?;
         (Some(lib), calls)
     };
-    // A defined `wasi_thread_start` of type (i32, i32) -> () gets the loop.
-    let thread_start = thread_start_export.filter(|&f| {
+    // A defined `wasi_thread_start` of type (i32, i32) -> () gets the loop,
+    // when a thread can start where the last one ended: the loop puts the
+    // per-thread globals back, and nothing else carries over.
+    // Exported globals keep their values, as in a reused instance of its own:
+    // the host and the embedder write them (`greent:worker`,
+    // `Embedder::instantiated`).
+    let thread_globals: Option<Vec<(u32, Instruction<'static>)>> = thread_globals
+        .into_iter()
+        .filter(|(g, _)| !exported_globals.contains(g))
+        .map(|(g, init)| Some((g, init?)))
+        .collect();
+    let loop_resets = thread_globals.is_some() && !writes_tables && !defines_memories;
+    let thread_globals = thread_globals.unwrap_or_default();
+    let thread_start = thread_start_export.filter(|_| loop_resets).filter(|&f| {
         let Some(&ty) = f.checked_sub(imported_funcs).and_then(|i| defined_func_types.get(i as usize)) else { return false };
         matches!(func_types.get(ty as usize), Some(Some(t)) if t.params() == [wasmparser::ValType::I32; 2] && t.results().is_empty())
     }).map(|f| f + ADDED);
@@ -907,25 +936,30 @@ pub fn rewrite(wasm: &[u8], shared_structs: bool) -> wasmtime::Result<Rewritten>
         library,
         library_calls,
         thread_start,
+        thread_globals,
     }
         .parse_core_module(&mut module, Parser::new(0), wasm)
         .map_err(|e| wasmtime::Error::msg(format!("rewrite failed: {e:?}")))?;
     // A reused instance would keep what the last thread wrote to its memories.
     let reusable_instances = !writes_tables && resets_all && !defines_memories;
     let reset_globals = reset_globals.iter().map(|g| format!("{RESET_GLOBAL_PREFIX}{g}")).collect();
-    Ok(Rewritten { wasm: module.finish(), replaced, reusable_instances, reset_globals, uses_exceptions, defines_memories, defines_shared_state, uses_gc_types })
+    let parks = thread_start.is_some();
+    Ok(Rewritten { wasm: module.finish(), replaced, reusable_instances, reset_globals, uses_exceptions, defines_memories, defines_shared_state, uses_gc_types, parks })
 }
 
-/// `loop { j = next_job(); if j < 0 return; wasi_thread_start(j >> 32, j) }`
-fn thread_loop(next_job: u32, start: u32) -> Function {
+/// `loop { j = next_job(); if j < 0 return; reset globals; wasi_thread_start(j >> 32, j) }`
+fn thread_loop(next_job: u32, start: u32, globals: &[(u32, Instruction<'static>)]) -> Function {
     let mut f = Function::new([(1, ValType::I64)]);
     f.instruction(&Instruction::Loop(wasm_encoder::BlockType::Empty))
         .instruction(&Instruction::Call(next_job))
         .instruction(&Instruction::LocalTee(0))
         .instruction(&Instruction::I64Const(0))
         .instruction(&Instruction::I64LtS)
-        .instruction(&Instruction::BrIf(1))
-        .instruction(&Instruction::LocalGet(0))
+        .instruction(&Instruction::BrIf(1));
+    for (g, init) in globals {
+        f.instruction(init).instruction(&Instruction::GlobalSet(*g));
+    }
+    f.instruction(&Instruction::LocalGet(0))
         .instruction(&Instruction::I64Const(32))
         .instruction(&Instruction::I64ShrU)
         .instruction(&Instruction::I32WrapI64)
@@ -936,4 +970,18 @@ fn thread_loop(next_job: u32, start: u32) -> Function {
         .instruction(&Instruction::End)
         .instruction(&Instruction::End);
     f
+}
+
+/// A global's initial value if it is a single constant.
+fn constant(init: &wasmparser::ConstExpr<'_>) -> Option<Instruction<'static>> {
+    let mut ops = init.get_operators_reader();
+    let op = match ops.read().ok()? {
+        Operator::I32Const { value } => Instruction::I32Const(value),
+        Operator::I64Const { value } => Instruction::I64Const(value),
+        Operator::F32Const { value } => Instruction::F32Const(f32::from_bits(value.bits()).into()),
+        Operator::F64Const { value } => Instruction::F64Const(f64::from_bits(value.bits()).into()),
+        Operator::V128Const { value } => Instruction::V128Const(i128::from_le_bytes(*value.bytes())),
+        _ => return None,
+    };
+    matches!(ops.read().ok()?, Operator::End).then_some(op)
 }

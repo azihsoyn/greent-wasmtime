@@ -233,6 +233,7 @@ struct Analysis {
     defines_memories: bool,
     defines_shared_state: bool,
     uses_gc_types: bool,
+    parks: bool,
 }
 
 impl Analysis {
@@ -277,6 +278,7 @@ impl Analysis {
             defines_memories: r.defines_memories,
             defines_shared_state: r.defines_shared_state,
             uses_gc_types: r.uses_gc_types,
+            parks: r.parks,
         }
     }
 
@@ -288,7 +290,8 @@ impl Analysis {
                 | u8::from(self.uses_exceptions) << 1
                 | u8::from(self.defines_memories) << 2
                 | u8::from(self.defines_shared_state) << 3
-                | u8::from(self.uses_gc_types) << 4,
+                | u8::from(self.uses_gc_types) << 4
+                | u8::from(self.parks) << 5,
         );
     }
 
@@ -303,6 +306,7 @@ impl Analysis {
             defines_memories: flags & 4 != 0,
             defines_shared_state: flags & 8 != 0,
             uses_gc_types: flags & 16 != 0,
+            parks: flags & 32 != 0,
         };
         Ok((analysis, rest))
     }
@@ -320,6 +324,7 @@ fn rewrite_input(wasm: &[u8], shared_structs: bool) -> wasmtime::Result<crate::r
         rewritten.wasm = crate::night::edit(&rewritten.wasm).map_err(|e| wasmtime::Error::msg(format!("{e:#}")))?;
         // Added functions stay in a thread's table.
         rewritten.reusable_instances = false;
+        rewritten.parks = false;
     }
     Ok(rewritten)
 }
@@ -581,8 +586,8 @@ impl Program {
         if reuse_needs_reset && !tuning.shared_instance {
             tuning.reuse_instances = false;
         }
-        // A parked fiber runs the next thread without a reset.
-        if reuse_needs_reset || !tuning.reuse_instances {
+        // The thread loop puts the per-thread globals back itself (`parks`).
+        if !rewritten.parks || !tuning.reuse_instances {
             tuning.park_threads = false;
         }
 
