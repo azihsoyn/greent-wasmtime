@@ -21,8 +21,4 @@ fn main() {
     }
     println!("cargo:rustc-env=GREENT_PATCHES_HASH={hash:016x}");
 
-    println!("cargo:rerun-if-changed=src/shared_struct.wat");
-    let wasm = wat::parse_file("src/shared_struct.wat").expect("src/shared_struct.wat");
-    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
-    std::fs::write(out.join("shared_struct.wasm"), wasm).expect("a writable OUT_DIR");
 }
