@@ -2,9 +2,15 @@
 //!
 //! This first step covers `number` and `boolean`: top-level functions with
 //! annotated parameters and return types, top-level variables, `if`, loops,
-//! arithmetic and comparisons, `console.log` and `performance.now()`.
-//! `number` is an f64. Anything else is an error that names the construct, so
-//! a program either compiles whole or runs on QuickJS.
+//! arithmetic, comparisons and bitwise operators, `console.log` and
+//! `performance.now()`. `number` is an f64. Anything else is an error that
+//! names the construct, so a program either compiles whole or runs on QuickJS.
+//!
+//! Classes are WasmGC structs whose first field is the class's index. A
+//! method call goes straight to the method when only one class can define it
+//! for the receiver's type, and otherwise through a function that picks the
+//! method by that index. `T | null` and `T[]` (fixed-size WasmGC arrays) are
+//! supported for classes and arrays; using null traps.
 //!
 //! A function without side effects also gets an integer version, where a
 //! `number` that only ever holds integers is an i32. When an integer result
@@ -12,12 +18,17 @@
 //! the f64 version from the start instead; without side effects, running it
 //! again gives the same answer.
 
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
 use swc_common::{FileName, SourceMap, Span, Spanned, sync::Lrc};
 use swc_ecma_ast as ast;
 use swc_ecma_parser::{Parser, StringInput, Syntax, TsSyntax};
+
+mod classes;
+
+use classes::Place;
 
 const RUNTIME: &str = include_str!("runtime.wat");
 /// Where string literals start in memory (after the runtime's own data).
@@ -32,29 +43,36 @@ enum Ty {
     Num,
     Bool,
     Void,
+    /// The type of `null`, which every class and array type takes.
+    Null,
+    /// An instance of a class (an index into `Compiler::classes`), or null.
+    Obj(usize),
+    /// An array (an index into `Compiler::arrays`, its element type), or null.
+    Arr(usize),
 }
 
 impl Ty {
-    fn wasm(self) -> &'static str {
-        match self {
-            Ty::Int => "i32",
-            Ty::Num => "f64",
-            Ty::Bool => "i32",
-            Ty::Void => "",
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Ty::Int | Ty::Num => "number",
-            Ty::Bool => "boolean",
-            Ty::Void => "void",
-        }
-    }
-
     fn numeric(self) -> bool {
         matches!(self, Ty::Int | Ty::Num)
     }
+
+    fn is_ref(self) -> bool {
+        matches!(self, Ty::Null | Ty::Obj(_) | Ty::Arr(_))
+    }
+}
+
+/// A class: a WasmGC struct whose first field is the class's index, for
+/// calls of methods that subclasses override.
+struct Class<'m> {
+    name: String,
+    decl: &'m ast::Class,
+    parent: Option<usize>,
+    /// Inherited fields first; field `i` is struct field `i + 1`.
+    fields: Vec<(String, Ty)>,
+    /// Inherited too: a method's signature and the class that defines it.
+    methods: HashMap<String, (Sig, usize)>,
+    /// The constructor's parameters (inherited when there is no constructor).
+    ctor: Vec<Ty>,
 }
 
 #[derive(Clone)]
@@ -66,7 +84,10 @@ struct Sig {
 /// The WebAssembly text for `source`.
 pub fn compile_to_wat(filename: &str, source: &str) -> Result<String, String> {
     let cm: Lrc<SourceMap> = Default::default();
-    let fm = cm.new_source_file(Lrc::new(FileName::Custom(filename.into())), source.to_string());
+    let fm = cm.new_source_file(
+        Lrc::new(FileName::Custom(filename.into())),
+        source.to_string(),
+    );
     let syntax = Syntax::Typescript(TsSyntax::default());
     let mut parser = Parser::new(syntax, StringInput::from(&*fm), None);
     let module = parser.parse_module();
@@ -89,6 +110,11 @@ pub fn compile_to_wat(filename: &str, source: &str) -> Result<String, String> {
             globals: HashMap::new(),
             strings: Vec::new(),
             spec: spec.clone(),
+            classes: Vec::new(),
+            class_ids: HashMap::new(),
+            arrays: RefCell::new(Vec::new()),
+            dispatch: BTreeSet::new(),
+            consts: HashMap::new(),
         };
         let out = c.module(&module)?;
         if c.spec == spec {
@@ -123,7 +149,8 @@ const I32: (i64, i64) = (i32::MIN as i64, i32::MAX as i64);
 /// The WebAssembly binary for `source`.
 pub fn compile(filename: &str, source: &str) -> Result<Vec<u8>, String> {
     let text = compile_to_wat(filename, source)?;
-    let wasm = wat::parse_str(&text).map_err(|e| format!("{filename}: the generated module is invalid: {e}"))?;
+    let wasm = wat::parse_str(&text)
+        .map_err(|e| format!("{filename}: the generated module is invalid: {e}"))?;
     wasmparser::Validator::new()
         .validate_all(&wasm)
         .map_err(|e| format!("{filename}: the generated module is invalid: {e}"))?;
@@ -132,6 +159,15 @@ pub fn compile(filename: &str, source: &str) -> Result<Vec<u8>, String> {
 
 struct Compiler<'a> {
     at: &'a dyn Fn(Span) -> String,
+    classes: Vec<Class<'a>>,
+    class_ids: HashMap<String, usize>,
+    /// Element types of the array types in use; `Ty::Arr(i)` is `$A<i>`.
+    arrays: RefCell<Vec<Ty>>,
+    /// (class, method) calls that need `$d_<class>_<method>`, which picks
+    /// the method by the instance's class.
+    dispatch: BTreeSet<(usize, String)>,
+    /// Top-level `const`s whose value is known when compiling.
+    consts: HashMap<String, f64>,
     fns: HashMap<String, Sig>,
     globals: HashMap<String, Ty>,
     strings: Vec<u8>,
@@ -167,6 +203,11 @@ enum Label {
 struct Func {
     name: String,
     kind: Kind,
+    /// The class of `this`, in methods and constructors.
+    this: Option<usize>,
+    /// In a constructor: whether the fields' initializers have run (they
+    /// run first, or right after `super(...)`).
+    inits_done: bool,
     ret: Ty,
     locals: Vec<(String, Ty)>,
     scopes: Vec<HashMap<String, (String, Ty, Slot)>>,
@@ -180,6 +221,8 @@ impl Func {
         Func {
             name: name.to_string(),
             kind,
+            this: None,
+            inits_done: false,
             ret,
             locals: Vec::new(),
             scopes: vec![HashMap::new()],
@@ -198,7 +241,17 @@ impl Func {
         let idx = self.locals.len();
         let wasm = format!("$v{idx}_{name}");
         self.locals.push((wasm.clone(), ty));
-        self.scopes.last_mut().unwrap().insert(name.to_string(), (wasm.clone(), ty, Slot::Local(idx)));
+        self.scopes
+            .last_mut()
+            .unwrap()
+            .insert(name.to_string(), (wasm.clone(), ty, Slot::Local(idx)));
+        wasm
+    }
+
+    /// A local for the compiler's own use, outside every scope.
+    fn temp(&mut self, ty: Ty) -> String {
+        let wasm = format!("$tmp{}", self.locals.len());
+        self.locals.push((wasm.clone(), ty));
         wasm
     }
 
@@ -218,19 +271,22 @@ enum Var {
 
 type R<T> = Result<T, String>;
 
-impl Compiler<'_> {
+impl<'a> Compiler<'a> {
     fn err<T>(&self, span: Span, msg: impl std::fmt::Display) -> R<T> {
         Err(format!("{}: {msg}", (self.at)(span)))
     }
 
-    fn module(&mut self, module: &ast::Module) -> R<String> {
+    fn module(&mut self, module: &'a ast::Module) -> R<String> {
         let mut stmts = Vec::new();
         for item in &module.body {
             match item {
                 ast::ModuleItem::Stmt(s) => stmts.push(s),
-                ast::ModuleItem::ModuleDecl(d) => return self.err(d.span(), "imports and exports are not supported yet"),
+                ast::ModuleItem::ModuleDecl(d) => {
+                    return self.err(d.span(), "imports and exports are not supported yet");
+                }
             }
         }
+        self.declare_classes(&stmts)?;
         // Signatures first, so calls may come before the declaration.
         for s in &stmts {
             if let ast::Stmt::Decl(ast::Decl::Fn(f)) = s {
@@ -246,7 +302,7 @@ impl Compiler<'_> {
         let mut globals = String::new();
         for s in &stmts {
             match s {
-                ast::Stmt::Decl(ast::Decl::Fn(_)) => {}
+                ast::Stmt::Decl(ast::Decl::Fn(_) | ast::Decl::Class(_)) => {}
                 ast::Stmt::Decl(ast::Decl::Var(v)) => {
                     for d in &v.decls {
                         let (name, ann) = self.binding(&d.name)?;
@@ -255,14 +311,29 @@ impl Compiler<'_> {
                         }
                         let ty = match &d.init {
                             Some(init) => {
-                                let got = self.expr(&mut start, init)?;
+                                let got = self.expr_hint(&mut start, init, ann)?;
                                 let ty = ann.unwrap_or(got);
                                 self.coerce(&mut start, init.span(), ty, got)?;
                                 ty
                             }
                             None => self.default_value(&mut start, d.span, ann, false)?,
                         };
-                        let _ = writeln!(globals, "(global $g_{name} (mut {0}) ({0}.const 0))", ty.wasm());
+                        if ty == Ty::Null || ty == Ty::Void {
+                            return self.err(d.span, format!("`{name}` needs a type"));
+                        }
+                        let _ = writeln!(
+                            globals,
+                            "(global $g_{name} (mut {}) ({}))",
+                            self.wt(ty),
+                            self.zero(ty)
+                        );
+                        if v.kind == ast::VarDeclKind::Const && ty.numeric() {
+                            if let Some(value) =
+                                d.init.as_deref().and_then(|e| self.const_value(&start, e))
+                            {
+                                self.consts.insert(name.clone(), value);
+                            }
+                        }
                         start.emit(&format!("global.set $g_{name}"));
                         self.globals.insert(name, ty);
                     }
@@ -270,14 +341,21 @@ impl Compiler<'_> {
                 s => self.stmt(&mut start, s)?,
             }
         }
-        let mut out = String::from("(module\n");
+        let mut out = String::new();
         out.push_str(RUNTIME);
         out.push_str("(tag $int_overflow)\n");
         out.push_str(&globals);
+        for id in 0..self.classes.len() {
+            out.push_str(&self.class_funcs(id)?);
+        }
         for s in &stmts {
             if let ast::Stmt::Decl(ast::Decl::Fn(f)) = s {
                 let name = &*f.ident.sym;
-                let kind = if self.pure(name) { Kind::Fallback } else { Kind::Plain };
+                let kind = if self.pure(name) {
+                    Kind::Fallback
+                } else {
+                    Kind::Plain
+                };
                 out.push_str(&self.function(name, &f.function, kind)?);
                 if self.int_version(name) {
                     let int = self.function(name, &f.function, Kind::Int)?;
@@ -289,11 +367,20 @@ impl Compiler<'_> {
             }
         }
         start.emit("call $rt_flush");
-        out.push_str(&render("(export \"_start\")", "_start", &[], &start));
+        out.push_str(&self.render("(export \"_start\")", "_start", &[], &start));
+        for (c, m) in std::mem::take(&mut self.dispatch) {
+            out.push_str(&self.dispatcher(c, &m));
+        }
+        // Types last: arrays are added as they are met.
+        let mut out = format!("(module\n{}{out}", self.types());
         if STRING_BASE as usize + self.strings.len() > STRING_LIMIT as usize {
             return Err("the string literals do not fit in memory".into());
         }
-        let _ = writeln!(out, "(data (i32.const {STRING_BASE}) \"{}\")", escape(&self.strings));
+        let _ = writeln!(
+            out,
+            "(data (i32.const {STRING_BASE}) \"{}\")",
+            escape(&self.strings)
+        );
         out.push_str(")\n");
         Ok(out)
     }
@@ -311,22 +398,12 @@ impl Compiler<'_> {
         }
     }
 
-    fn ty(&self, t: &ast::TsType) -> R<Ty> {
-        use ast::TsKeywordTypeKind as K;
-        match t {
-            ast::TsType::TsKeywordType(k) => match k.kind {
-                K::TsNumberKeyword => Ok(Ty::Num),
-                K::TsBooleanKeyword => Ok(Ty::Bool),
-                K::TsVoidKeyword => Ok(Ty::Void),
-                _ => self.err(k.span, "only `number`, `boolean` and `void` are supported yet"),
-            },
-            t => self.err(t.span(), "only `number`, `boolean` and `void` are supported yet"),
-        }
-    }
-
     fn signature(&self, f: &ast::Function) -> R<Sig> {
         if f.is_async || f.is_generator {
-            return self.err(f.span, "async functions and generators are not supported yet");
+            return self.err(
+                f.span,
+                "async functions and generators are not supported yet",
+            );
         }
         let mut params = Vec::new();
         for p in &f.params {
@@ -351,19 +428,31 @@ impl Compiler<'_> {
     }
 
     fn int_param(&self, name: &str, i: usize, ty: Ty) -> Ty {
-        if ty == Ty::Num && !self.spec.num_params.contains(&(name.to_string(), i)) { Ty::Int } else { ty }
+        if ty == Ty::Num && !self.spec.num_params.contains(&(name.to_string(), i)) {
+            Ty::Int
+        } else {
+            ty
+        }
     }
 
     fn int_ret(&self, name: &str) -> Ty {
         let ret = self.fns[name].ret;
-        if ret == Ty::Num && !self.spec.num_returns.contains(name) { Ty::Int } else { ret }
+        if ret == Ty::Num && !self.spec.num_returns.contains(name) {
+            Ty::Int
+        } else {
+            ret
+        }
     }
 
     /// The type a new local gets: an integer only in an integer version, and
     /// only until a later compile learned it holds other numbers too.
     fn local_ty(&self, func: &Func, ty: Ty) -> Ty {
         let key = (func.name.clone(), func.locals.len());
-        if ty == Ty::Int && (func.kind != Kind::Int || self.spec.num_locals.contains(&key)) { Ty::Num } else { ty }
+        if ty == Ty::Int && (func.kind != Kind::Int || self.spec.num_locals.contains(&key)) {
+            Ty::Num
+        } else {
+            ty
+        }
     }
 
     /// Records that a variable holds a non-integer, for the next compile.
@@ -380,12 +469,20 @@ impl Compiler<'_> {
     }
 
     fn function(&mut self, name: &str, f: &ast::Function, kind: Kind) -> R<String> {
-        let ret = if kind == Kind::Int { self.int_ret(name) } else { self.fns[name].ret };
+        let ret = if kind == Kind::Int {
+            self.int_ret(name)
+        } else {
+            self.fns[name].ret
+        };
         let mut func = Func::new(name, kind, ret);
         let mut params = Vec::new();
         for (i, p) in f.params.iter().enumerate() {
             let (pname, ty) = self.binding(&p.pat)?;
-            let ty = if kind == Kind::Int { self.int_param(name, i, ty.unwrap()) } else { ty.unwrap() };
+            let ty = if kind == Kind::Int {
+                self.int_param(name, i, ty.unwrap())
+            } else {
+                ty.unwrap()
+            };
             let wasm = format!("$p_{pname}");
             func.scopes[0].insert(pname, (wasm.clone(), ty, Slot::Param(i)));
             params.push((wasm, ty));
@@ -402,13 +499,17 @@ impl Compiler<'_> {
             func.emit("unreachable");
         }
         if kind == Kind::Int {
-            let any_int = ret == Ty::Int || params.iter().chain(&func.locals).any(|(_, t)| *t == Ty::Int);
+            let any_int = ret == Ty::Int
+                || params
+                    .iter()
+                    .chain(&func.locals)
+                    .any(|(_, t)| *t == Ty::Int);
             if !any_int {
                 self.spec.no_int.insert(name.to_string());
             }
-            return Ok(render("", &format!("i_{name}"), &params, &func));
+            return Ok(self.render("", &format!("i_{name}"), &params, &func));
         }
-        Ok(render("", &format!("f_{name}"), &params, &func))
+        Ok(self.render("", &format!("f_{name}"), &params, &func))
     }
 
     /// `$w_<name>` takes f64 arguments like `$f_<name>` and runs the integer
@@ -419,14 +520,15 @@ impl Compiler<'_> {
         let ret = self.int_ret(name);
         let mut out = format!("(func $w_{name}");
         for (i, t) in sig.params.iter().enumerate() {
-            let _ = write!(out, " (param $a{i} {})", t.wasm());
+            let _ = write!(out, " (param $a{i} {})", self.wt(*t));
         }
         if sig.ret != Ty::Void {
-            let _ = write!(out, " (result {})", sig.ret.wasm());
+            let _ = write!(out, " (result {})", self.wt(sig.ret));
         }
         out.push('\n');
-        let ints: Vec<usize> =
-            (0..sig.params.len()).filter(|&i| self.int_param(name, i, sig.params[i]) == Ty::Int).collect();
+        let ints: Vec<usize> = (0..sig.params.len())
+            .filter(|&i| self.int_param(name, i, sig.params[i]) == Ty::Int)
+            .collect();
         for i in &ints {
             let _ = writeln!(out, "(local $c{i} i32)");
         }
@@ -443,11 +545,19 @@ impl Compiler<'_> {
         match sig.ret {
             Ty::Void => out.push_str("try_table (catch $int_overflow $fail)\n"),
             r => {
-                let _ = writeln!(out, "try_table (result {}) (catch $int_overflow $fail)", r.wasm());
+                let _ = writeln!(
+                    out,
+                    "try_table (result {}) (catch $int_overflow $fail)",
+                    self.wt(r)
+                );
             }
         }
         for i in 0..sig.params.len() {
-            let _ = writeln!(out, "local.get ${}{i}", if ints.contains(&i) { "c" } else { "a" });
+            let _ = writeln!(
+                out,
+                "local.get ${}{i}",
+                if ints.contains(&i) { "c" } else { "a" }
+            );
         }
         let _ = writeln!(out, "call $i_{name}");
         if ret == Ty::Int {
@@ -477,15 +587,22 @@ impl Compiler<'_> {
                 func.emit("i32.const 0");
                 Ok(Ty::Bool)
             }
-            _ => self.err(span, "a variable without a value needs a `number` or `boolean` type"),
+            Some(t @ (Ty::Obj(_) | Ty::Arr(_))) => {
+                func.emit("ref.null none");
+                Ok(t)
+            }
+            _ => self.err(span, "a variable without a value needs a type"),
         }
     }
 
     fn check(&self, span: Span, want: Ty, got: Ty) -> R<()> {
-        if want == got || (want.numeric() && got.numeric()) {
+        if self.assignable(want, got) {
             Ok(())
         } else {
-            self.err(span, format!("expected {}, found {}", want.name(), got.name()))
+            self.err(
+                span,
+                format!("expected {}, found {}", self.tn(want), self.tn(got)),
+            )
         }
     }
 
@@ -512,7 +629,12 @@ impl Compiler<'_> {
 
     /// A number literal: an i32 in an integer version when it is one.
     fn number(func: &mut Func, v: f64) -> Ty {
-        if func.kind == Kind::Int && v.fract() == 0.0 && v >= i32::MIN as f64 && v <= i32::MAX as f64 && !(v == 0.0 && v.is_sign_negative()) {
+        if func.kind == Kind::Int
+            && v.fract() == 0.0
+            && v >= i32::MIN as f64
+            && v <= i32::MAX as f64
+            && !(v == 0.0 && v.is_sign_negative())
+        {
             func.emit(&format!("i32.const {}", v as i32));
             Ty::Int
         } else {
@@ -524,7 +646,9 @@ impl Compiler<'_> {
     /// Integer `+`, `-` or `*` on the two i32s on the stack; throws when the
     /// result is not an i32 or is -0.
     fn int_op(func: &mut Func, op: &str) {
-        func.emit("local.set $tb\nlocal.tee $ta\ni64.extend_i32_s\nlocal.get $tb\ni64.extend_i32_s");
+        func.emit(
+            "local.set $tb\nlocal.tee $ta\ni64.extend_i32_s\nlocal.get $tb\ni64.extend_i32_s",
+        );
         func.emit(op);
         func.emit("local.tee $t64\nlocal.get $t64\ni32.wrap_i64\ni64.extend_i32_s\ni64.ne");
         if op == "i64.mul" {
@@ -552,7 +676,10 @@ impl Compiler<'_> {
                     let (name, ann) = self.binding(&d.name)?;
                     let ty = match &d.init {
                         Some(init) => {
-                            let got = self.expr(func, init)?;
+                            let got = self.expr_hint(func, init, ann)?;
+                            if got == Ty::Null && ann.is_none() {
+                                return self.err(d.span, format!("`{name}` needs a type"));
+                            }
                             let mut ty = ann.unwrap_or(got);
                             if ty.numeric() && got.numeric() {
                                 ty = self.local_ty(func, got);
@@ -571,18 +698,26 @@ impl Compiler<'_> {
                 match (&r.arg, func.ret) {
                     (None, Ty::Void) => {}
                     (Some(e), ret) if ret != Ty::Void => {
-                        let ty = self.expr(func, e)?;
+                        let ty = self.expr_hint(func, e, Some(ret))?;
                         if ret == Ty::Int && ty == Ty::Num {
                             self.spec.num_returns.insert(func.name.clone());
                         }
                         self.coerce(func, e.span(), ret, ty)?;
                     }
-                    _ => return self.err(r.span, format!("this function returns {}", func.ret.name())),
+                    _ => {
+                        return self.err(
+                            r.span,
+                            format!("this function returns {}", self.tn(func.ret)),
+                        );
+                    }
                 }
                 func.emit("return");
             }
             S::If(i) => {
-                let (yes, no) = (self.facts(func, &i.test, false), self.facts(func, &i.test, true));
+                let (yes, no) = (
+                    self.facts(func, &i.test, false),
+                    self.facts(func, &i.test, true),
+                );
                 self.cond(func, &i.test)?;
                 func.emit("if");
                 func.labels.push(Label::Other);
@@ -607,7 +742,9 @@ impl Compiler<'_> {
             S::For(f) => {
                 func.scopes.push(HashMap::new());
                 match &f.init {
-                    Some(ast::VarDeclOrExpr::VarDecl(v)) => self.stmt(func, &S::Decl(ast::Decl::Var(v.clone())))?,
+                    Some(ast::VarDeclOrExpr::VarDecl(v)) => {
+                        self.stmt(func, &S::Decl(ast::Decl::Var(v.clone())))?
+                    }
                     Some(ast::VarDeclOrExpr::Expr(e)) => self.effect(func, e)?,
                     None => {}
                 }
@@ -619,7 +756,9 @@ impl Compiler<'_> {
                 if b.label.is_some() {
                     return self.err(b.span, "labels are not supported yet");
                 }
-                let Some(depth) = func.br_depth(Label::Break) else { return self.err(b.span, "`break` outside a loop") };
+                let Some(depth) = func.br_depth(Label::Break) else {
+                    return self.err(b.span, "`break` outside a loop");
+                };
                 func.emit(&format!("br {depth}"));
             }
             S::Continue(c) => {
@@ -683,7 +822,12 @@ impl Compiler<'_> {
         match e {
             ast::Expr::Assign(a) => self.assign(func, a, false).map(drop),
             ast::Expr::Update(u) => self.update(func, u, false).map(drop),
-            ast::Expr::Call(c) if is_member(&c.callee, "console", "log") => self.console_log(func, c),
+            ast::Expr::Call(c) if is_member(&c.callee, "console", "log") => {
+                self.console_log(func, c)
+            }
+            ast::Expr::Call(c) if matches!(c.callee, ast::Callee::Super(_)) => {
+                self.super_call(func, c)
+            }
             ast::Expr::Paren(p) => self.effect(func, &p.expr),
             ast::Expr::Seq(s) => s.exprs.iter().try_for_each(|e| self.effect(func, e)),
             e => {
@@ -700,6 +844,7 @@ impl Compiler<'_> {
         match self.expr(func, e)? {
             // A non-zero i32 is true.
             Ty::Bool | Ty::Int => {}
+            Ty::Null | Ty::Obj(_) | Ty::Arr(_) => func.emit("ref.is_null\ni32.eqz"),
             Ty::Num => {
                 func.emit("f64.abs");
                 func.emit("f64.const 0");
@@ -748,10 +893,21 @@ impl Compiler<'_> {
 
     fn assign(&mut self, func: &mut Func, a: &ast::AssignExpr, keep: bool) -> R<Ty> {
         use ast::AssignOp as A;
-        let Some(ident) = a.left.as_ident() else {
-            return self.err(a.left.span(), "only variables can be assigned yet");
+        let (place, ty) = match &a.left {
+            ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i)) => {
+                let (v, t) = self.var(func, i.span, &i.sym)?;
+                (Place::Var(v), t)
+            }
+            ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) => {
+                self.place_member(func, m)?
+            }
+            t => {
+                return self.err(
+                    t.span(),
+                    "only variables, fields and array elements can be assigned",
+                );
+            }
         };
-        let (var, ty) = self.var(func, ident.span, &ident.sym)?;
         let op = match a.op {
             A::Assign => None,
             A::AddAssign => Some(ast::BinaryOp::Add),
@@ -761,32 +917,31 @@ impl Compiler<'_> {
             A::ModAssign => Some(ast::BinaryOp::Mod),
             _ => return self.err(a.span, "this assignment operator is not supported yet"),
         };
+        Self::place_prefix(func, &place);
         let got = match op {
-            None => self.expr(func, &a.right)?,
+            None => self.expr_hint(func, &a.right, Some(ty))?,
             Some(op) => {
-                self.check(ident.span, Ty::Num, ty)?;
-                Self::get(func, &var);
+                self.check(a.left.span(), Ty::Num, ty)?;
+                Self::place_get(func, &place);
                 self.arith(func, a.span, op, ty, None, &a.right)?
             }
         };
-        if ty == Ty::Int && got == Ty::Num {
-            self.demote(func, &var);
+        if let (Ty::Int, Ty::Num, Place::Var(v)) = (ty, got, &place) {
+            self.demote(func, v);
         }
         self.coerce(func, a.right.span(), ty, got)?;
-        self.set(func, &var, keep);
+        self.place_set(func, &place, ty, keep);
         Ok(ty)
     }
 
     fn update(&mut self, func: &mut Func, u: &ast::UpdateExpr, keep: bool) -> R<Ty> {
-        let ast::Expr::Ident(ident) = &*u.arg else {
-            return self.err(u.span, "only variables can be incremented yet");
-        };
-        let (var, ty) = self.var(func, ident.span, &ident.sym)?;
-        self.check(ident.span, Ty::Num, ty)?;
-        Self::get(func, &var);
-        if keep && !u.prefix {
-            // The old value stays below the new one.
-            Self::get(func, &var);
+        let (place, ty) = self.place(func, &u.arg)?;
+        self.check(u.arg.span(), Ty::Num, ty)?;
+        Self::place_prefix(func, &place);
+        Self::place_get(func, &place);
+        let old = (keep && !u.prefix).then(|| func.temp(ty));
+        if let Some(t) = &old {
+            func.emit(&format!("local.tee {t}"));
         }
         match (ty, u.op) {
             (Ty::Int, ast::UpdateOp::PlusPlus) => {
@@ -800,7 +955,10 @@ impl Compiler<'_> {
             (_, ast::UpdateOp::PlusPlus) => func.emit("f64.const 1\nf64.add"),
             _ => func.emit("f64.const 1\nf64.sub"),
         }
-        self.set(func, &var, keep && u.prefix);
+        self.place_set(func, &place, ty, keep && u.prefix);
+        if let Some(t) = old {
+            func.emit(&format!("local.get {t}"));
+        }
         Ok(ty)
     }
 
@@ -808,14 +966,19 @@ impl Compiler<'_> {
     fn fixed(&self, func: &Func, e: &ast::Expr) -> Option<String> {
         let ast::Expr::Ident(i) = e else { return None };
         let (wasm, ty, _) = func.local(&i.sym)?;
-        let assigned = self.spec.assigned.contains(&(func.name.clone(), wasm.clone()));
+        let assigned = self
+            .spec
+            .assigned
+            .contains(&(func.name.clone(), wasm.clone()));
         (ty == Ty::Int && !assigned).then_some(wasm)
     }
 
     /// The bounds `test` proves when it is true (or, with `negate`, false).
     fn facts(&self, func: &Func, test: &ast::Expr, negate: bool) -> Vec<Bound> {
         use ast::BinaryOp as B;
-        let ast::Expr::Bin(b) = strip(test) else { return Vec::new() };
+        let ast::Expr::Bin(b) = strip(test) else {
+            return Vec::new();
+        };
         if b.op == B::LogicalAnd && !negate {
             let mut v = self.facts(func, &b.left, false);
             v.extend(self.facts(func, &b.right, false));
@@ -857,7 +1020,11 @@ impl Compiler<'_> {
             return (c, c);
         }
         if let Some(x) = self.fixed(func, e) {
-            return func.bounds.iter().filter(|b| b.0 == x).fold(I32, |(lo, hi), b| (lo.max(b.1), hi.min(b.2)));
+            return func
+                .bounds
+                .iter()
+                .filter(|b| b.0 == x)
+                .fold(I32, |(lo, hi), b| (lo.max(b.1), hi.min(b.2)));
         }
         if let ast::Expr::Bin(b) = e {
             let (a, c) = (self.range(func, &b.left), self.range(func, &b.right));
@@ -894,7 +1061,12 @@ impl Compiler<'_> {
                 Ty::Int => func.emit("f64.convert_i32_s\ncall $rt_num"),
                 Ty::Num => func.emit("call $rt_num"),
                 Ty::Bool => func.emit("call $rt_bool"),
-                Ty::Void => return self.err(arg.span(), "a void value cannot be printed"),
+                _ => {
+                    return self.err(
+                        arg.span(),
+                        "only numbers, booleans and string literals can be printed yet",
+                    );
+                }
             }
         }
         func.emit("i32.const 10");
@@ -908,7 +1080,11 @@ impl Compiler<'_> {
         match e {
             E::Lit(ast::Lit::Num(n)) => Ok(Self::number(func, n.value)),
             E::Lit(ast::Lit::Bool(b)) => {
-                func.emit(if b.value { "i32.const 1" } else { "i32.const 0" });
+                func.emit(if b.value {
+                    "i32.const 1"
+                } else {
+                    "i32.const 0"
+                });
                 Ok(Ty::Bool)
             }
             E::Ident(i) if &*i.sym == "Infinity" && func.local("Infinity").is_none() => {
@@ -919,18 +1095,32 @@ impl Compiler<'_> {
                 func.emit("f64.const nan");
                 Ok(Ty::Num)
             }
+            E::Ident(i) if func.local(&i.sym).is_none() && self.consts.contains_key(&*i.sym) => {
+                Ok(Self::number(func, self.consts[&*i.sym]))
+            }
             E::Ident(i) => {
                 let (var, ty) = self.var(func, i.span, &i.sym)?;
                 Self::get(func, &var);
                 Ok(ty)
             }
             E::Paren(p) => self.expr(func, &p.expr),
+            E::Lit(ast::Lit::Null(_)) => {
+                func.emit("ref.null none");
+                Ok(Ty::Null)
+            }
+            E::This(t) => self.this(func, t.span),
+            E::New(n) => self.new_expr(func, n),
+            E::Member(m) => self.member(func, m),
+            E::Array(_) => self.expr_hint(func, e, None),
             E::Assign(a) => self.assign(func, a, true),
             E::Update(u) => self.update(func, u, true),
             E::Unary(u) => self.unary(func, u),
             E::Bin(b) => self.binary(func, b),
             E::Cond(c) => {
-                let (yes, no) = (self.facts(func, &c.test, false), self.facts(func, &c.test, true));
+                let (yes, no) = (
+                    self.facts(func, &c.test, false),
+                    self.facts(func, &c.test, true),
+                );
                 self.cond(func, &c.test)?;
                 // The result type is known once both arms are compiled.
                 let bounds = func.bounds.len();
@@ -944,14 +1134,23 @@ impl Compiler<'_> {
                 if cons_ty == Ty::Void {
                     return self.err(c.cons.span(), "a void value has no result");
                 }
-                self.check(c.alt.span(), cons_ty, alt_ty)?;
-                let ty = if cons_ty == alt_ty { cons_ty } else { Ty::Num };
+                let ty = if cons_ty.numeric() && alt_ty.numeric() {
+                    if cons_ty == alt_ty { cons_ty } else { Ty::Num }
+                } else if self.assignable(cons_ty, alt_ty) {
+                    cons_ty
+                } else {
+                    self.check(c.alt.span(), alt_ty, cons_ty)?;
+                    alt_ty
+                };
+                if ty == Ty::Null {
+                    return self.err(c.span, "both arms are null");
+                }
                 for (t, code) in [(cons_ty, &mut cons), (alt_ty, &mut alt)] {
-                    if t != ty {
+                    if t != ty && t.numeric() {
                         code.push_str("f64.convert_i32_s\n");
                     }
                 }
-                func.emit(&format!("if (result {})", ty.wasm()));
+                func.emit(&format!("if (result {})", self.wt(ty)));
                 func.code.push_str(&cons);
                 func.emit("else");
                 func.code.push_str(&alt);
@@ -1005,6 +1204,11 @@ impl Compiler<'_> {
                 func.emit("i32.eqz");
                 Ok(Ty::Bool)
             }
+            U::Tilde => {
+                self.operand32(func, &u.arg)?;
+                func.emit("i32.const -1\ni32.xor");
+                Ok(self.from_int32(func, false))
+            }
             _ => self.err(u.span, "this operator is not supported yet"),
         }
     }
@@ -1023,7 +1227,10 @@ impl Compiler<'_> {
         use ast::BinaryOp as B;
         let (r, code) = self.aside(func, right)?;
         if !(l.numeric() && r.numeric()) {
-            return self.err(span, format!("`{}` on {} and {}", op.as_str(), l.name(), r.name()));
+            return self.err(
+                span,
+                format!("`{}` on {} and {}", op.as_str(), self.tn(l), self.tn(r)),
+            );
         }
         let int = match op {
             B::Add => Some("i64.add"),
@@ -1033,7 +1240,10 @@ impl Compiler<'_> {
         };
         if let (Some(int), Ty::Int, Ty::Int) = (int, l, r) {
             func.code.push_str(&code);
-            let (a, b) = (left.map_or(I32, |e| self.range(func, e)), self.range(func, right));
+            let (a, b) = (
+                left.map_or(I32, |e| self.range(func, e)),
+                self.range(func, right),
+            );
             let sum = match op {
                 B::Add => Some((a.0 + b.0, a.1 + b.1)),
                 B::Sub => Some((a.0 - b.1, a.1 - b.0)),
@@ -1070,6 +1280,121 @@ impl Compiler<'_> {
         }
     }
 
+    /// A compile-time value: number literals, known `const`s and
+    /// arithmetic and bitwise operators on them.
+    fn const_value(&self, func: &Func, e: &ast::Expr) -> Option<f64> {
+        use ast::BinaryOp as B;
+        match strip(e) {
+            ast::Expr::Lit(ast::Lit::Num(n)) => Some(n.value),
+            ast::Expr::Ident(i) if func.local(&i.sym).is_none() => {
+                self.consts.get(&*i.sym).copied()
+            }
+            ast::Expr::Unary(u) => {
+                let v = self.const_value(func, &u.arg)?;
+                match u.op {
+                    ast::UnaryOp::Minus => Some(-v),
+                    ast::UnaryOp::Plus => Some(v),
+                    ast::UnaryOp::Tilde => Some(!to_int32(v) as f64),
+                    _ => None,
+                }
+            }
+            ast::Expr::Bin(b) => {
+                let (l, r) = (
+                    self.const_value(func, &b.left)?,
+                    self.const_value(func, &b.right)?,
+                );
+                let (a, c) = (to_int32(l), to_int32(r) as u32 & 31);
+                Some(match b.op {
+                    B::Add => l + r,
+                    B::Sub => l - r,
+                    B::Mul => l * r,
+                    B::Div => l / r,
+                    B::BitAnd => (a & to_int32(r)) as f64,
+                    B::BitOr => (a | to_int32(r)) as f64,
+                    B::BitXor => (a ^ to_int32(r)) as f64,
+                    B::LShift => a.wrapping_shl(c) as f64,
+                    B::RShift => (a >> c) as f64,
+                    B::ZeroFillRShift => ((a as u32) >> c) as f64,
+                    _ => return None,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `e` is an int32 by construction: a bitwise operator or an
+    /// int32 constant.
+    fn is_int32(&self, func: &Func, e: &ast::Expr) -> bool {
+        match strip(e) {
+            ast::Expr::Bin(b) => bitwise(b.op) && b.op != ast::BinaryOp::ZeroFillRShift,
+            ast::Expr::Unary(u) if u.op == ast::UnaryOp::Tilde => true,
+            e => self
+                .const_value(func, e)
+                .is_some_and(|v| to_int32(v) as f64 == v && !(v == 0.0 && v.is_sign_negative())),
+        }
+    }
+
+    /// `e` converted with ToInt32, as an i32 on the stack.
+    fn operand32(&mut self, func: &mut Func, e: &ast::Expr) -> R<()> {
+        if let Some(v) = self.const_value(func, e) {
+            func.emit(&format!("i32.const {}", to_int32(v)));
+            return Ok(());
+        }
+        match strip(e) {
+            ast::Expr::Bin(b) if bitwise(b.op) => {
+                self.operand32(func, &b.left)?;
+                self.operand32(func, &b.right)?;
+                func.emit(bit_op(b.op));
+                Ok(())
+            }
+            ast::Expr::Unary(u) if u.op == ast::UnaryOp::Tilde => {
+                self.operand32(func, &u.arg)?;
+                func.emit("i32.const -1\ni32.xor");
+                Ok(())
+            }
+            e => {
+                let ty = self.expr(func, e)?;
+                self.int32(func, e.span(), ty)
+            }
+        }
+    }
+
+    /// Converts a number on the stack to an i32 the way JS's ToInt32 does;
+    /// an f64 that is already an int32 converts inline.
+    fn int32(&self, func: &mut Func, span: Span, ty: Ty) -> R<()> {
+        match ty {
+            Ty::Int => Ok(()),
+            Ty::Num => {
+                let (x, i) = (func.temp(Ty::Num), func.temp(Ty::Int));
+                func.emit(&format!(
+                    "local.tee {x}\ni32.trunc_sat_f64_s\nlocal.tee {i}\nf64.convert_i32_s\nlocal.get {x}\nf64.eq\n\
+                     if (result i32)\nlocal.get {i}\nelse\nlocal.get {x}\ncall $rt_toint32\nend"
+                ));
+                Ok(())
+            }
+            t => self.err(
+                span,
+                format!("bitwise operators take numbers, not {}", self.tn(t)),
+            ),
+        }
+    }
+
+    /// The i32 result of a bitwise operator as a number; `unsigned` for `>>>`.
+    fn from_int32(&self, func: &mut Func, unsigned: bool) -> Ty {
+        if func.kind == Kind::Int {
+            if unsigned {
+                func.emit("local.tee $ta\ni32.const 0\ni32.lt_s\nif\nthrow $int_overflow\nend\nlocal.get $ta");
+            }
+            return Ty::Int;
+        }
+        func.emit(if unsigned {
+            "f64.convert_i32_u"
+        } else {
+            "f64.convert_i32_s"
+        });
+        Ty::Num
+    }
+
     fn binary(&mut self, func: &mut Func, b: &ast::BinExpr) -> R<Ty> {
         use ast::BinaryOp as B;
         if matches!(b.op, B::LogicalAnd | B::LogicalOr) {
@@ -1091,11 +1416,57 @@ impl Compiler<'_> {
             func.emit("end");
             return Ok(Ty::Bool);
         }
+        if let Some(op) = cmp32(b.op) {
+            if self.is_int32(func, &b.left) && self.is_int32(func, &b.right) {
+                self.operand32(func, &b.left)?;
+                self.operand32(func, &b.right)?;
+                func.emit(op);
+                return Ok(Ty::Bool);
+            }
+        }
+        if bitwise(b.op) && self.is_int32(func, &b.left) {
+            self.operand32(func, &b.left)?;
+            self.operand32(func, &b.right)?;
+            func.emit(bit_op(b.op));
+            return Ok(self.from_int32(func, b.op == B::ZeroFillRShift));
+        }
         let l = self.expr(func, &b.left)?;
         if matches!(b.op, B::Add | B::Sub | B::Mul | B::Div | B::Mod) {
             return self.arith(func, b.span, b.op, l, Some(&b.left), &b.right);
         }
+        if bitwise(b.op) {
+            self.int32(func, b.left.span(), l)?;
+            self.operand32(func, &b.right)?;
+            func.emit(bit_op(b.op));
+            return Ok(self.from_int32(func, b.op == B::ZeroFillRShift));
+        }
         let (r, code) = self.aside(func, &b.right)?;
+        if l.is_ref() || r.is_ref() {
+            let (eq, ne) = (
+                matches!(b.op, B::EqEqEq | B::EqEq),
+                matches!(b.op, B::NotEqEq | B::NotEq),
+            );
+            if !(eq || ne) || !(self.assignable(l, r) || self.assignable(r, l)) {
+                return self.err(
+                    b.span,
+                    format!("`{}` on {} and {}", b.op.as_str(), self.tn(l), self.tn(r)),
+                );
+            }
+            if r == Ty::Null {
+                func.emit("ref.is_null");
+            } else if l == Ty::Null {
+                func.emit("drop");
+                func.code.push_str(&code);
+                func.emit("ref.is_null");
+            } else {
+                func.code.push_str(&code);
+                func.emit("ref.eq");
+            }
+            if ne {
+                func.emit("i32.eqz");
+            }
+            return Ok(Ty::Bool);
+        }
         if l.numeric() && r.numeric() {
             let int = l == Ty::Int && r == Ty::Int;
             if !int {
@@ -1116,19 +1487,32 @@ impl Compiler<'_> {
                 (B::GtEq, false) => "f64.ge",
                 (B::EqEqEq | B::EqEq, false) => "f64.eq",
                 (B::NotEqEq | B::NotEq, false) => "f64.ne",
-                _ => return self.err(b.span, format!("`{}` on number is not supported yet", b.op.as_str())),
+                _ => {
+                    return self.err(
+                        b.span,
+                        format!("`{}` on number is not supported yet", b.op.as_str()),
+                    );
+                }
             };
             func.emit(op);
             return Ok(Ty::Bool);
         }
         if l != r {
-            return self.err(b.span, format!("`{}` on {} and {}", b.op.as_str(), l.name(), r.name()));
+            return self.err(
+                b.span,
+                format!("`{}` on {} and {}", b.op.as_str(), self.tn(l), self.tn(r)),
+            );
         }
         func.code.push_str(&code);
         let op = match b.op {
             B::EqEqEq | B::EqEq => "i32.eq",
             B::NotEqEq | B::NotEq => "i32.ne",
-            _ => return self.err(b.span, format!("`{}` on {} is not supported yet", b.op.as_str(), l.name())),
+            _ => {
+                return self.err(
+                    b.span,
+                    format!("`{}` on {} is not supported yet", b.op.as_str(), self.tn(l)),
+                );
+            }
         };
         func.emit(op);
         Ok(Ty::Bool)
@@ -1153,6 +1537,7 @@ impl Compiler<'_> {
                 "abs" => (1, "f64.abs"),
                 "min" => (2, "f64.min"),
                 "max" => (2, "f64.max"),
+                "round" => (1, "call $rt_round"),
                 _ => return self.err(c.span, format!("`Math.{m}` is not supported yet")),
             };
             if c.args.len() != arity {
@@ -1165,8 +1550,14 @@ impl Compiler<'_> {
             func.emit(op);
             return Ok(Ty::Num);
         }
+        if let ast::Expr::Member(m) = &**callee {
+            return self.method_call(func, c, m);
+        }
         let ast::Expr::Ident(name) = &**callee else {
-            return self.err(c.span, "only calls to top-level functions are supported yet");
+            return self.err(
+                c.span,
+                "only calls to functions and methods are supported yet",
+            );
         };
         let callee = name.sym.to_string();
         let Some(sig) = self.fns.get(&callee) else {
@@ -1174,7 +1565,10 @@ impl Compiler<'_> {
         };
         let (params, ret) = (sig.params.clone(), sig.ret);
         if params.len() != c.args.len() {
-            return self.err(c.span, format!("`{}` takes {} arguments", name.sym, params.len()));
+            return self.err(
+                c.span,
+                format!("`{}` takes {} arguments", name.sym, params.len()),
+            );
         }
         if !self.pure(&callee) {
             self.impure(func);
@@ -1183,8 +1577,12 @@ impl Compiler<'_> {
         // f64 versions; anything else goes through the wrapper.
         let int = func.kind == Kind::Int && self.int_version(&callee);
         for (i, (a, want)) in c.args.iter().zip(params).enumerate() {
-            let got = self.expr(func, &a.expr)?;
-            let want = if int { self.int_param(&callee, i, want) } else { want };
+            let got = self.expr_hint(func, &a.expr, Some(want))?;
+            let want = if int {
+                self.int_param(&callee, i, want)
+            } else {
+                want
+            };
             if want == Ty::Int && got == Ty::Num {
                 self.spec.num_params.insert((callee.clone(), i));
             }
@@ -1198,6 +1596,47 @@ impl Compiler<'_> {
         func.emit(&format!("call ${}_{callee}", if wrap { "w" } else { "f" }));
         Ok(ret)
     }
+}
+
+fn to_int32(v: f64) -> i32 {
+    if !v.is_finite() {
+        return 0;
+    }
+    (v.trunc().rem_euclid(4294967296.0) as u32) as i32
+}
+
+fn bitwise(op: ast::BinaryOp) -> bool {
+    use ast::BinaryOp as B;
+    matches!(
+        op,
+        B::BitAnd | B::BitOr | B::BitXor | B::LShift | B::RShift | B::ZeroFillRShift
+    )
+}
+
+fn bit_op(op: ast::BinaryOp) -> &'static str {
+    use ast::BinaryOp as B;
+    match op {
+        B::BitAnd => "i32.and",
+        B::BitOr => "i32.or",
+        B::BitXor => "i32.xor",
+        B::LShift => "i32.shl",
+        B::RShift => "i32.shr_s",
+        _ => "i32.shr_u",
+    }
+}
+
+/// The i32 comparison for `op`, when it has one.
+fn cmp32(op: ast::BinaryOp) -> Option<&'static str> {
+    use ast::BinaryOp as B;
+    Some(match op {
+        B::Lt => "i32.lt_s",
+        B::LtEq => "i32.le_s",
+        B::Gt => "i32.gt_s",
+        B::GtEq => "i32.ge_s",
+        B::EqEqEq | B::EqEq => "i32.eq",
+        B::NotEqEq | B::NotEq => "i32.ne",
+        _ => return None,
+    })
 }
 
 fn strip(e: &ast::Expr) -> &ast::Expr {
@@ -1217,7 +1656,11 @@ fn int_literal(e: &ast::Expr) -> Option<i64> {
         },
         _ => return None,
     };
-    (v.fract() == 0.0 && v >= I32.0 as f64 && v <= I32.1 as f64 && !(v == 0.0 && v.is_sign_negative())).then_some(v as i64)
+    (v.fract() == 0.0
+        && v >= I32.0 as f64
+        && v <= I32.1 as f64
+        && !(v == 0.0 && v.is_sign_negative()))
+    .then_some(v as i64)
 }
 
 /// Whether control never reaches the end of `s`.
@@ -1231,15 +1674,21 @@ fn leaves(s: &ast::Stmt) -> bool {
 }
 
 fn is_member(callee: &ast::Callee, object: &str, prop: &str) -> bool {
-    let ast::Callee::Expr(e) = callee else { return false };
-    let ast::Expr::Member(m) = &**e else { return false };
+    let ast::Callee::Expr(e) = callee else {
+        return false;
+    };
+    let ast::Expr::Member(m) = &**e else {
+        return false;
+    };
     matches!(&*m.obj, ast::Expr::Ident(o) if &*o.sym == object)
         && matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == prop)
 }
 
 fn math_member(e: &ast::Expr) -> Option<&str> {
     let ast::Expr::Member(m) = e else { return None };
-    let ast::Expr::Ident(o) = &*m.obj else { return None };
+    let ast::Expr::Ident(o) = &*m.obj else {
+        return None;
+    };
     match (&*o.sym, &m.prop) {
         ("Math", ast::MemberProp::Ident(p)) => Some(&p.sym),
         _ => None,
@@ -1260,24 +1709,26 @@ fn escape(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("\\{b:02x}")).collect()
 }
 
-fn render(export: &str, name: &str, params: &[(String, Ty)], func: &Func) -> String {
-    let mut out = format!("(func ${name} {export}");
-    for (p, ty) in params {
-        let _ = write!(out, " (param {p} {})", ty.wasm());
+impl Compiler<'_> {
+    fn render(&self, export: &str, name: &str, params: &[(String, Ty)], func: &Func) -> String {
+        let mut out = format!("(func ${name} {export}");
+        for (p, ty) in params {
+            let _ = write!(out, " (param {p} {})", self.wt(*ty));
+        }
+        if func.ret != Ty::Void {
+            let _ = write!(out, " (result {})", self.wt(func.ret));
+        }
+        out.push('\n');
+        for (l, ty) in &func.locals {
+            let _ = writeln!(out, "(local {l} {})", self.wt(*ty));
+        }
+        if func.kind == Kind::Int {
+            out.push_str("(local $t64 i64) (local $ta i32) (local $tb i32)\n");
+        }
+        out.push_str(&func.code);
+        out.push_str(")\n");
+        out
     }
-    if func.ret != Ty::Void {
-        let _ = write!(out, " (result {})", func.ret.wasm());
-    }
-    out.push('\n');
-    for (l, ty) in &func.locals {
-        let _ = writeln!(out, "(local {l} {})", ty.wasm());
-    }
-    if func.kind == Kind::Int {
-        out.push_str("(local $t64 i64) (local $ta i32) (local $tb i32)\n");
-    }
-    out.push_str(&func.code);
-    out.push_str(")\n");
-    out
 }
 
 #[cfg(test)]
@@ -1299,10 +1750,16 @@ mod tests {
 
     #[test]
     fn numbers_booleans_and_control_flow() {
-        ok("function f(a: number, b: boolean): number { if (b && a > 1) return a % 3; return -a; }");
-        ok("let s = 0; for (let i = 0; i < 10; i++) { if (i === 3) continue; if (i > 7) break; s += i; } console.log('s', s, s > 1);");
+        ok(
+            "function f(a: number, b: boolean): number { if (b && a > 1) return a % 3; return -a; }",
+        );
+        ok(
+            "let s = 0; for (let i = 0; i < 10; i++) { if (i === 3) continue; if (i > 7) break; s += i; } console.log('s', s, s > 1);",
+        );
         ok("let n = 3; do { n--; } while (n > 0); while (true) { break; }");
-        ok("function g(): void { return; } g(); let x: number; x = Math.max(1, Math.floor(2.5)); const y = x ? 1 : 2;");
+        ok(
+            "function g(): void { return; } g(); let x: number; x = Math.max(1, Math.floor(2.5)); const y = x ? 1 : 2;",
+        );
         ok("console.log(h(1)); function h(x: number): number { return x; }");
     }
 
@@ -1312,26 +1769,67 @@ mod tests {
         let wat = super::compile_to_wat("t.ts", fib).unwrap();
         let int = &wat[wat.find("(func $i_fib").expect("no integer version")..];
         let int = &int[..int.find("\n)\n").unwrap()];
-        assert!(int.starts_with("(func $i_fib  (param $p_k i32) (result i32)"), "{int}");
+        assert!(
+            int.starts_with("(func $i_fib  (param $p_k i32) (result i32)"),
+            "{int}"
+        );
         // `k - 1` and `k - 2` cannot overflow when `k >= 2`; only the sum is checked.
         assert_eq!(int.matches("throw $int_overflow").count(), 1, "{int}");
         assert!(wat.contains("call $w_fib"));
         ok(fib);
         // Side effects: no integer version, and callers call it directly.
-        let wat = super::compile_to_wat("t.ts", "let n = 0; function f(x: number): number { n = x; return x + 1; } f(1);").unwrap();
+        let wat = super::compile_to_wat(
+            "t.ts",
+            "let n = 0; function f(x: number): number { n = x; return x + 1; } f(1);",
+        )
+        .unwrap();
         assert!(!wat.contains("$i_f") && wat.contains("call $f_f"));
         // A variable that is assigned may break what the test proved.
-        let wat = super::compile_to_wat("t.ts", "function g(k: number): number { if (k < 5) { k = 9; return k + 1; } return k; } g(1);").unwrap();
+        let wat = super::compile_to_wat(
+            "t.ts",
+            "function g(k: number): number { if (k < 5) { k = 9; return k + 1; } return k; } g(1);",
+        )
+        .unwrap();
         let int = &wat[wat.find("(func $i_g").unwrap()..];
         assert!(int.contains("throw $int_overflow"));
     }
 
     #[test]
+    fn class_mistakes_are_errors() {
+        fails(
+            "abstract class A { abstract f(): number; }\nconst a = new A();",
+            "t.ts:2:11: `A` is abstract",
+        );
+        fails(
+            "class A { constructor(x: number) {} }\nclass B extends A { constructor() {} }",
+            "must call `super(...)`",
+        );
+        fails(
+            "class A { f(): number { return 1; } }\nclass B extends A { f(): boolean { return true; } }",
+            "another signature",
+        );
+        fails(
+            "class A { x: number = 0; }\nconst a = new A();\nconsole.log(a.y);",
+            "`A` has no field `y`",
+        );
+        fails(
+            "class A { x: number = 0; }\nlet a: A = null;\nlet n: number = a;",
+            "expected number, found A",
+        );
+    }
+
+    #[test]
     fn unsupported_code_is_an_error_with_its_place() {
         fails("function f(x: any): number { return 1; }", "t.ts:1:15");
-        fails("function f(x) { return 1; }", "needs a `number` or `boolean` type");
+        fails(
+            "function f(x) { return 1; }",
+            "needs a `number` or `boolean` type",
+        );
         fails("function f(x: number) { return 1; }", "needs a return type");
-        fails("let a = 1; let b = true; a = b;", "expected number, found boolean");
+        fails(
+            "let a = 1; let b = true; a = b;",
+            "expected number, found boolean",
+        );
         fails("const o = { a: 1 };", "not supported yet");
         fails("let s = 'x';", "not supported yet");
         fails("missing();", "`missing` is not a function");
