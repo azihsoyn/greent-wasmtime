@@ -272,6 +272,72 @@ fn spawns_from_tasks_finish() {
     }
 }
 
+/// Counts drops, to check that finished futures are dropped exactly once when
+/// their tasks and blocks are reused.
+struct Dropped(Arc<AtomicU64>);
+
+impl Drop for Dropped {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Spawns from tasks with futures of three sizes, so spare blocks of one size
+/// are not handed to another, and spare tasks are reused across them.
+#[test]
+fn reused_tasks_and_future_blocks_run_and_drop_each_future_once() {
+    const PARENTS: u32 = 20;
+    const CHILDREN: u32 = 300;
+    for workers in WORKER_COUNTS {
+        let exec = Executor::new(workers, None);
+        let parker = Arc::new(Parker::new(SHARDS));
+        let done = Arc::new(Counter::new(0x4001));
+        let sum = Arc::new(AtomicU64::new(0));
+        let drops = Arc::new(AtomicU64::new(0));
+        let spawner = exec.clone();
+        run_all(&exec, &parker, PARENTS, "parents", |i| {
+            let (exec, parker, done, sum, drops) = (spawner.clone(), parker.clone(), done.clone(), sum.clone(), drops.clone());
+            exclusive(async move {
+                for k in 0..CHILDREN {
+                    let (parker, done, sum) = (parker.clone(), done.clone(), sum.clone());
+                    let guard = Dropped(drops.clone());
+                    let v = u64::from(i * CHILDREN + k);
+                    match k % 3 {
+                        0 => exec.spawn(async move {
+                            let _guard = guard;
+                            sum.fetch_add(v, Ordering::Relaxed);
+                            done.add(&parker, 1);
+                        }),
+                        1 => exec.spawn(async move {
+                            let _guard = guard;
+                            let pad = [v; 16];
+                            Bounce { left: 2 }.await;
+                            sum.fetch_add(pad.iter().sum::<u64>() / 16, Ordering::Relaxed);
+                            done.add(&parker, 1);
+                        }),
+                        _ => exec.spawn(async move {
+                            let _guard = guard;
+                            let pad = [v; 64];
+                            Bounce { left: 1 }.await;
+                            sum.fetch_add(pad[63], Ordering::Relaxed);
+                            done.add(&parker, 1);
+                        }),
+                    }
+                }
+            })
+        });
+        block_on_with_watchdog(&exec, "children", done.wait_for(&parker, PARENTS * CHILDREN));
+        let n = u64::from(PARENTS * CHILDREN);
+        assert_eq!(sum.load(Ordering::Relaxed), n * (n - 1) / 2, "workers={workers}");
+        // A child counts itself done before its future is dropped.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while drops.load(Ordering::Relaxed) < n && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(drops.load(Ordering::Relaxed), n, "workers={workers}");
+    }
+}
+
 /// Sleeps through the timer thread: wakes that come from outside every worker
 /// while all of them may be asleep.
 #[test]
