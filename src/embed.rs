@@ -17,7 +17,7 @@ use wasmtime::{Caller, Config, Engine, Linker, Module, Val};
 use crate::executor::Executor;
 use crate::runtime::{self, Embedding, Ending, ThreadHooks, ThreadState, Tuning};
 
-pub use crate::runtime::{Aside, Globals, Host, InstanceGlobals, OnTrap, RunHandle, Stopped, Trapped};
+pub use crate::runtime::{Aside, GlobalIndex, Globals, Host, InstanceGlobals, OnTrap, RunHandle, Stopped, Trapped};
 
 /// The default preemption tick.
 pub const DEFAULT_TICK: Duration = Duration::from_millis(1);
