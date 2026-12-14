@@ -58,7 +58,8 @@ pub struct Options {
     /// Preempt with a signal instead of epoch checks in the code (docs/10,
     /// `GREENT_ASYNC_PREEMPTION`); needs `epoch` and the M:N executor.
     pub async_preemption: bool,
-    /// Cache compiled code on disk like the Wasmtime CLI (`GREENT_CACHE`).
+    /// Cache compiled code on disk (`GREENT_CACHE`), in a directory of the
+    /// Wasmtime CLI's cache, keyed by the module as given.
     pub cache: bool,
     /// Reuse fiber stacks (`GREENT_STACK_CACHE`).
     pub stack_cache: bool,
@@ -434,12 +435,6 @@ fn engine(options: &Options, tuning: &mut Tuning, target: Option<&str>) -> wasmt
         wasmtime::bail!("LLVM compilation needs greent built with --features llvm");
     }
     config.module_version(wasmtime::ModuleVersionStrategy::Custom(module_version))?;
-    // Compiled code is cached on disk the way the Wasmtime CLI does (same
-    // default location), so a second run skips compilation.
-    #[cfg(feature = "cache")]
-    if options.cache {
-        config.cache(Some(wasmtime::Cache::from_file(None)?));
-    }
     if options.stack_cache {
         let cache = Arc::new(crate::stack_cache::StackCache::default());
         config.with_host_stack(Arc::new(crate::stack_cache::CachedStackCreator(cache)));
@@ -470,6 +465,74 @@ impl std::fmt::Debug for ConfigHook {
     }
 }
 
+/// A module in greent's cache of compiled code (`Options::cache`). It is
+/// keyed by the module as given, so a hit skips the rewrite too, and its code
+/// is mapped from the file instead of read and decompressed (Wasmtime's
+/// cache took 15-27 ms, and the rewrite 27 ms, for a 2.7 MB Go module).
+#[cfg(feature = "cache")]
+struct CachedModule {
+    dir: std::path::PathBuf,
+    /// The key's hex digits.
+    name: String,
+}
+
+#[cfg(feature = "cache")]
+impl CachedModule {
+    fn find(wasm: &[u8], shared_structs: bool) -> Option<CachedModule> {
+        use sha2::Digest;
+        let dir = wasmtime::Cache::from_file(None).ok()?.directory().join("greent-modules");
+        let mut key = sha2::Sha256::new();
+        key.update(env!("GREENT_SOURCE_HASH"));
+        key.update([u8::from(shared_structs)]);
+        key.update(wasm);
+        let name: String = key.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        Some(CachedModule { dir, name })
+    }
+
+    /// The module's `Analysis`, which decides the engine's configuration.
+    fn analysis(&self) -> std::path::PathBuf {
+        self.dir.join(format!("{}.analysis", self.name))
+    }
+
+    /// The code compiled for `engine`'s configuration, as
+    /// `Module::serialize` writes it: one file for each configuration.
+    fn code(&self, engine: &Engine) -> std::path::PathBuf {
+        use std::hash::{Hash, Hasher};
+        let mut config = std::hash::DefaultHasher::new();
+        engine.precompile_compatibility_hash().hash(&mut config);
+        self.dir.join(format!("{}-{:016x}.cwasm", self.name, config.finish()))
+    }
+
+    /// The program, if the cache has it for an engine of these options
+    /// (Wasmtime refuses code compiled with another configuration).
+    fn load(&self, options: &Options) -> Option<Program> {
+        let bytes = std::fs::read(self.analysis()).ok()?;
+        let (analysis, _) = Analysis::read(&bytes).ok()?;
+        let options = &analysis.options(options);
+        let mut tuning = options.tuning;
+        let engine = engine(options, &mut tuning, None).ok()?;
+        // SAFETY: greent wrote this file from `Module::serialize`, in the
+        // user's own cache directory, as Wasmtime's cache does.
+        let module = unsafe { Module::deserialize_file(&engine, self.code(&engine)) }.ok()?;
+        Program::finish(options, tuning, engine, module, analysis).ok()
+    }
+
+    /// Best effort: a run goes on without the cache.
+    fn store(&self, analysis: &Analysis, module: &Module) {
+        let Ok(code) = module.serialize() else { return };
+        let mut meta = Vec::new();
+        analysis.write(&mut meta);
+        let write = |path: &std::path::Path, bytes: &[u8]| {
+            // Another process may read the file meanwhile: rename a whole one in.
+            let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+            std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path))
+        };
+        let _ = std::fs::create_dir_all(&self.dir)
+            .and_then(|()| write(&self.analysis(), &meta))
+            .and_then(|()| write(&self.code(module.engine()), &code));
+    }
+}
+
 /// A compiled module with its Engine, ready to [`run`] (several times, also
 /// at once). Holds the threads that tick preemption and, once a run needs
 /// it, the M:N executor; the executor's worker threads are not stopped when
@@ -494,12 +557,23 @@ impl Program {
     /// `wasm` may also be WAT text.
     #[cfg(feature = "compiler")]
     pub fn new(options: &Options, wasm: &[u8]) -> wasmtime::Result<Program> {
-        let rewritten = rewrite_input(wasm, options.shared_structs && options.tuning.shared_instance)?;
+        let shared_structs = options.shared_structs && options.tuning.shared_instance;
+        #[cfg(feature = "cache")]
+        let cached = if options.cache { CachedModule::find(wasm, shared_structs) } else { None };
+        #[cfg(feature = "cache")]
+        if let Some(program) = cached.as_ref().and_then(|c| c.load(options)) {
+            return Ok(program);
+        }
+        let rewritten = rewrite_input(wasm, shared_structs)?;
         let analysis = Analysis::of(&rewritten);
         let options = &analysis.options(options);
         let mut tuning = options.tuning;
         let engine = engine(options, &mut tuning, None)?;
         let module = Module::new(&engine, &rewritten.wasm)?;
+        #[cfg(feature = "cache")]
+        if let Some(c) = &cached {
+            c.store(&analysis, &module);
+        }
         Self::finish(options, tuning, engine, module, analysis)
     }
 
