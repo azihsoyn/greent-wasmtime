@@ -64,6 +64,11 @@ impl Idle {
         self.sleepers[id].thread.register_current();
     }
 
+    /// Whether `wake_one` would wake a sleeper now (none spinning, one asleep).
+    pub fn would_wake(&self) -> bool {
+        self.spinning.load(Ordering::Relaxed) == 0 && self.idle_count.load(Ordering::Relaxed) != 0
+    }
+
     /// Wakes a sleeper as the new spinner, unless someone is already spinning.
     /// Call after making work visible. True if a sleeper was woken.
     pub fn wake_one(&self) -> bool {

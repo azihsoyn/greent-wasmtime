@@ -56,3 +56,23 @@ One park always involves 2 fiber switches (waiting thread → worker stack → w
 1. Fork wasmtime deeply and build direct fiber-to-fiber switching (targets 30–40% of a park. The scope of rework is large, and it is fragile)
 2. Drop wasmtime and use a custom execution engine (park can get down to tens of ns, but computation gets slower unless we write a JIT)
 3. Measure on Linux (macOS-specific costs: pthread mutex, mmap behavior, malloc. We can compare on Linux in Docker)
+
+
+## Deferring the wake of an idle worker (2026-12-13)
+
+A task that is woken or spawned goes to the current worker's `runnext` slot, and a sleeping worker was woken as well (as Go's `ready` and `newproc` call `wakep`), so that an idle worker could steal it. But when the spawner joins the new thread at once (Ayu's HTTP server does this for every request), or a thread notifies and then ends, the current thread blocks right away and the same worker runs the task in `runnext`. The woken worker finds nothing and sleeps again.
+
+A task that goes to an empty `runnext` no longer wakes anyone, when a worker is asleep and none is searching (with every worker busy there is no one to wake, and it goes as before). If more work comes to the same worker (`runnext` is taken), it wakes as before. If the current thread keeps running for more than 5 µs (a parent that spawns one child, computes, and then joins), the worker wakes at once for its next 64 such tasks. A task still waiting is handed to a sleeping worker that the ticker wakes at the next tick (`Executor::defer_wakes` and `tick`; without a ticker nothing is deferred). `GREENT_LAZY_WAKE=false` wakes every time, as before.
+
+Apple M5 Pro, 4 workers:
+
+| Measured | Before | After |
+| --- | --- | --- |
+| Spawn and join at once (one round) | 590-605 ns | 402-409 ns |
+| Sleep 50 µs, then spawn and join, 50,000 times: wakes sent | about 50,000 | 260-520 |
+| The same: CPU time | 0.81-1.15 s | 0.61-0.72 s |
+| Spawn a child, compute, then join (one round) | 11.2-11.7 µs | 11.4-11.7 µs |
+| cbench pingpong 100 1000 / mandel with 8 threads | 4.0-4.6 / 50-51 ms | 3.6-4.3 / 50-52 ms |
+| Starting 1,000 QuickJS workers | 35.6-47.2 ms | 33.5-35.6 ms |
+
+Without the 5 µs check, a child spawned while the parent computed ran in series with it: 11.6 to 20.8 µs.
