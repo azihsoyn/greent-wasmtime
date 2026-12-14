@@ -52,8 +52,9 @@ pub const STACK_POINTER_EXPORT: &str = "__greent_stack_pointer";
 pub const RESET_GLOBAL_PREFIX: &str = "__greent_global_";
 /// Prefix of the `greent` imports that `src/shared_struct.wat` defines.
 pub const SHARED_STRUCT_PREFIX: &str = "ss_";
-/// `src/shared_struct.wat`, compiled by build.rs.
-const SHARED_STRUCT_LIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shared_struct.wasm"));
+/// `shared_struct.wat` compiled, checked in so embedders need no WAT parser
+/// at build time (`shared_struct_wasm_matches_its_wat` keeps them the same).
+const SHARED_STRUCT_LIB: &[u8] = include_bytes!("shared_struct.wasm");
 
 /// Maximum for a memory made shared that declares none (shared memories need
 /// one): the most a 32-bit memory may declare, 4 GiB in its page size and at
