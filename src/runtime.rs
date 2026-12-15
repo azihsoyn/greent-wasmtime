@@ -2327,6 +2327,11 @@ pub async fn run(
     let code = match shared.ending.get().expect("ending is set before notify") {
         Ending::Returned => 0,
         Ending::Exit(code) => *code,
+        // As the Wasmtime CLI: a trap exits as an abort would (128 + SIGABRT
+        // on Unix, 3 on Windows), any other error with 1.
+        Ending::Trap if shared.trap.lock().unwrap().as_ref().is_some_and(|e| e.is::<wasmtime::Trap>()) => {
+            if cfg!(windows) { 3 } else { 134 }
+        }
         Ending::Trap | Ending::Stopped => 1,
     };
     // The program is over: drop pooled instances, and with them the main
