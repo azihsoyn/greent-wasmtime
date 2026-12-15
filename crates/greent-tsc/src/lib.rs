@@ -211,6 +211,9 @@ struct Func {
     /// run first, or right after `super(...)`).
     inits_done: bool,
     ret: Ty,
+    /// The name its parameters are recorded under in `Spec::num_params`, if
+    /// not its own: a method's that of the class that first declares it.
+    params_key: Option<String>,
     locals: Vec<(String, Ty)>,
     scopes: Vec<HashMap<String, (String, Ty, Slot)>>,
     labels: Vec<Label>,
@@ -226,6 +229,7 @@ impl Func {
             this: None,
             inits_done: false,
             ret,
+            params_key: None,
             locals: Vec::new(),
             scopes: vec![HashMap::new()],
             labels: Vec::new(),
@@ -441,7 +445,10 @@ impl<'a> Compiler<'a> {
     fn demote(&mut self, func: &Func, var: &Var) {
         match var {
             Var::Local(_, Slot::Local(i)) => self.spec.num_locals.insert((func.name.clone(), *i)),
-            Var::Local(_, Slot::Param(i)) => self.spec.num_params.insert((func.name.clone(), *i)),
+            Var::Local(_, Slot::Param(i)) => {
+                let name = func.params_key.clone().unwrap_or_else(|| func.name.clone());
+                self.spec.num_params.insert((name, *i))
+            }
             Var::Global(_) => false,
         };
     }
@@ -909,10 +916,12 @@ impl<'a> Compiler<'a> {
         if let Some(t) = &old {
             func.emit(&format!("local.tee {t}"));
         }
-        if let (Ty::Int, Place::Field { class, idx, .. }) = (ty, &place) {
-            if func.kind != Kind::Int {
-                // `++` can leave int32; this compile's output is thrown away.
-                self.demote_field(*class, *idx);
+        if ty == Ty::Int && func.kind != Kind::Int {
+            // `++` can leave int32; this compile's output is thrown away.
+            match &place {
+                Place::Field { class, idx, .. } => self.demote_field(*class, *idx),
+                Place::Var(v) => self.demote(func, v),
+                Place::Elem { .. } => {}
             }
         }
         match (ty, u.op) {
@@ -1383,11 +1392,23 @@ impl<'a> Compiler<'a> {
             return Ok(Ty::Bool);
         }
         if let Some(op) = cmp32(b.op) {
-            if self.is_int32(func, &b.left) && self.is_int32(func, &b.right) {
+            let (li, ri) = (self.is_int32(func, &b.left), self.is_int32(func, &b.right));
+            if li && ri {
                 self.operand32(func, &b.left)?;
                 self.operand32(func, &b.right)?;
                 func.emit(op);
                 return Ok(Ty::Bool);
+            }
+            // An int32 constant or bitwise result next to an i32 (a field's)
+            // compares as an i32.
+            if li || ri {
+                let (l, left) = self.side(func, &b.left, li)?;
+                let (r, right) = self.side(func, &b.right, ri)?;
+                if l.numeric() && r.numeric() {
+                    func.code.push_str(&left);
+                    return self.num_cmp(func, b, l, r, right);
+                }
+                return self.err(b.span, format!("`{}` on {} and {}", b.op.as_str(), self.tn(l), self.tn(r)));
             }
         }
         if bitwise(b.op) && self.is_int32(func, &b.left) {
@@ -1434,34 +1455,7 @@ impl<'a> Compiler<'a> {
             return Ok(Ty::Bool);
         }
         if l.numeric() && r.numeric() {
-            let int = l == Ty::Int && r == Ty::Int;
-            if !int {
-                self.to_f64(func, l, r, code);
-            } else {
-                func.code.push_str(&code);
-            }
-            let op = match (b.op, int) {
-                (B::Lt, true) => "i32.lt_s",
-                (B::LtEq, true) => "i32.le_s",
-                (B::Gt, true) => "i32.gt_s",
-                (B::GtEq, true) => "i32.ge_s",
-                (B::EqEqEq | B::EqEq, true) => "i32.eq",
-                (B::NotEqEq | B::NotEq, true) => "i32.ne",
-                (B::Lt, false) => "f64.lt",
-                (B::LtEq, false) => "f64.le",
-                (B::Gt, false) => "f64.gt",
-                (B::GtEq, false) => "f64.ge",
-                (B::EqEqEq | B::EqEq, false) => "f64.eq",
-                (B::NotEqEq | B::NotEq, false) => "f64.ne",
-                _ => {
-                    return self.err(
-                        b.span,
-                        format!("`{}` on number is not supported yet", b.op.as_str()),
-                    );
-                }
-            };
-            func.emit(op);
-            return Ok(Ty::Bool);
+            return self.num_cmp(func, b, l, r, code);
         }
         if l != r {
             return self.err(
@@ -1482,6 +1476,51 @@ impl<'a> Compiler<'a> {
         };
         func.emit(op);
         Ok(Ty::Bool)
+    }
+
+    /// Compares the number on the stack (of type `l`) with `right`, compiled
+    /// aside: as i32s when both are, else as f64s.
+    fn num_cmp(&self, func: &mut Func, b: &ast::BinExpr, l: Ty, r: Ty, code: String) -> R<Ty> {
+        use ast::BinaryOp as B;
+        let int = l == Ty::Int && r == Ty::Int;
+        if !int {
+            self.to_f64(func, l, r, code);
+        } else {
+            func.code.push_str(&code);
+        }
+        let op = match (b.op, int) {
+            (B::Lt, true) => "i32.lt_s",
+            (B::LtEq, true) => "i32.le_s",
+            (B::Gt, true) => "i32.gt_s",
+            (B::GtEq, true) => "i32.ge_s",
+            (B::EqEqEq | B::EqEq, true) => "i32.eq",
+            (B::NotEqEq | B::NotEq, true) => "i32.ne",
+            (B::Lt, false) => "f64.lt",
+            (B::LtEq, false) => "f64.le",
+            (B::Gt, false) => "f64.gt",
+            (B::GtEq, false) => "f64.ge",
+            (B::EqEqEq | B::EqEq, false) => "f64.eq",
+            (B::NotEqEq | B::NotEq, false) => "f64.ne",
+            _ => {
+                return self.err(
+                    b.span,
+                    format!("`{}` on number is not supported yet", b.op.as_str()),
+                );
+            }
+        };
+        func.emit(op);
+        Ok(Ty::Bool)
+    }
+
+    /// `e` compiled aside; as an i32 when it is an int32 by construction.
+    fn side(&mut self, func: &mut Func, e: &ast::Expr, int32: bool) -> R<(Ty, String)> {
+        if !int32 {
+            return self.aside(func, e);
+        }
+        let before = std::mem::take(&mut func.code);
+        let done = self.operand32(func, e);
+        let code = std::mem::replace(&mut func.code, before);
+        done.map(|()| (Ty::Int, code))
     }
 
     fn call(&mut self, func: &mut Func, c: &ast::CallExpr) -> R<Ty> {

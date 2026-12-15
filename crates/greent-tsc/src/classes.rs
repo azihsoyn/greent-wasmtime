@@ -251,8 +251,13 @@ impl<'a> Compiler<'a> {
                                 "static methods, getters and setters are not supported yet",
                             );
                         }
-                        let sig = self.signature(&m.function)?;
+                        let mut sig = self.signature(&m.function)?;
                         let name = key.sym.to_string();
+                        let root = match self.classes[id].parent {
+                            Some(p) if methods.contains_key(&name) => self.method_root(p, &name),
+                            _ => id,
+                        };
+                        self.int_params(&format!("{}.{name}", self.classes[root].name), &mut sig.params);
                         if let Some((old, def)) = methods.get(&name) {
                             if *def == id {
                                 return self.err(m.span, format!("`{name}` is declared twice"));
@@ -283,6 +288,7 @@ impl<'a> Compiler<'a> {
                                 _ => return self.err(p.span, "a parameter needs a type"),
                             }
                         }
+                        self.int_params(&format!("{}.constructor", self.classes[id].name), &mut ctor);
                     }
                     ast::ClassMember::Empty(_) => {}
                     m => return self.err(m.span(), "this class member is not supported yet"),
@@ -327,6 +333,35 @@ impl<'a> Compiler<'a> {
             ast::ClassMember::Method(m) if matches!(&m.key, ast::PropName::Ident(k) if *k.sym == *name) => Some(&*m.function),
             _ => None,
         })
+    }
+
+    /// Makes `number` parameters of a method or constructor i32s, but those
+    /// a call or an assignment has shown hold other numbers (`Spec::num_params`).
+    fn int_params(&self, key: &str, params: &mut [Ty]) {
+        for (i, t) in params.iter_mut().enumerate() {
+            if *t == Ty::Num && !self.spec.num_params.contains(&(key.to_string(), i)) {
+                *t = Ty::Int;
+            }
+        }
+    }
+
+    /// The class that first declares the method `name` that `c` has.
+    fn method_root(&self, mut c: usize, name: &str) -> usize {
+        while let Some(p) = self.classes[c].parent.filter(|&p| self.classes[p].methods.contains_key(name)) {
+            c = p;
+        }
+        c
+    }
+
+    /// The class whose constructor `new C(...)` runs with the arguments.
+    fn ctor_owner(&self, mut c: usize) -> usize {
+        loop {
+            let own = self.classes[c].decl.body.iter().any(|m| matches!(m, ast::ClassMember::Constructor(_)));
+            match self.classes[c].parent {
+                Some(p) if !own => c = p,
+                _ => return c,
+            }
+        }
     }
 
     /// Records that the field at struct index `idx` of class `c` holds
@@ -385,6 +420,7 @@ impl<'a> Compiler<'a> {
         // The constructor.
         let mut func = Func::new(&format!("{name}.constructor"), Kind::Plain, Ty::Void);
         func.this = Some(id);
+        func.params_key = Some(format!("{}.constructor", self.classes[self.ctor_owner(id)].name));
         let mut params = vec![("$this".to_string(), Ty::Obj(id))];
         let own = class.body.iter().find_map(|m| match m {
             ast::ClassMember::Constructor(c) => Some(c),
@@ -448,6 +484,7 @@ impl<'a> Compiler<'a> {
             let sig = self.classes[id].methods[&*key.sym].0.clone();
             let mut func = Func::new(&format!("{name}.{}", key.sym), Kind::Plain, sig.ret);
             func.this = Some(id);
+            func.params_key = Some(format!("{}.{}", self.classes[self.method_root(id, &key.sym)].name, key.sym));
             let mut params = vec![("$this".to_string(), Ty::Obj(id))];
             for (i, p) in m.function.params.iter().enumerate() {
                 let (pname, _) = self.binding(&p.pat)?;
@@ -507,7 +544,8 @@ impl<'a> Compiler<'a> {
             );
         }
         func.emit("local.get $this");
-        self.args(func, c.span, &c.args, &self.classes[p].ctor.clone())?;
+        let key = format!("{}.constructor", self.classes[self.ctor_owner(p)].name);
+        self.args(func, c.span, &c.args, &self.classes[p].ctor.clone(), key)?;
         func.emit(&format!("call $ctor_{}", self.classes[p].name));
         self.field_inits(func, id)?;
         func.inits_done = true;
@@ -520,15 +558,24 @@ impl<'a> Compiler<'a> {
         span: Span,
         args: &[ast::ExprOrSpread],
         params: &[Ty],
+        key: String,
     ) -> R<()> {
         if args.len() != params.len() {
             return self.err(span, format!("{} arguments are expected", params.len()));
         }
-        for (a, want) in args.iter().zip(params) {
+        for (i, (a, want)) in args.iter().zip(params).enumerate() {
             if a.spread.is_some() {
                 return self.err(a.span(), "spread arguments are not supported yet");
             }
-            let got = self.expr_hint(func, &a.expr, Some(*want))?;
+            let got = if *want == Ty::Int && self.is_int32(func, &a.expr) {
+                self.operand32(func, &a.expr)?;
+                Ty::Int
+            } else {
+                self.expr_hint(func, &a.expr, Some(*want))?
+            };
+            if (*want, got) == (Ty::Int, Ty::Num) {
+                self.spec.num_params.insert((key.clone(), i));
+            }
             self.coerce(func, a.span(), *want, got)?;
         }
         Ok(())
@@ -572,7 +619,8 @@ impl<'a> Compiler<'a> {
         }
         self.impure(func);
         let params = self.classes[id].ctor.clone();
-        self.args(func, n.span, n.args.as_deref().unwrap_or(&[]), &params)?;
+        let key = format!("{}.constructor", self.classes[self.ctor_owner(id)].name);
+        self.args(func, n.span, n.args.as_deref().unwrap_or(&[]), &params, key)?;
         func.emit(&format!("call $new_{}", c.sym));
         Ok(Ty::Obj(id))
     }
@@ -673,7 +721,8 @@ impl<'a> Compiler<'a> {
                 format!("d_{}_{}", self.classes[cid].name, p.sym)
             }
         };
-        self.args(func, c.span, &c.args, &sig.params)?;
+        let key = format!("{}.{}", self.classes[self.method_root(cid, &p.sym)].name, p.sym);
+        self.args(func, c.span, &c.args, &sig.params, key)?;
         func.emit(&format!("call ${target}"));
         Ok(sig.ret)
     }

@@ -40,3 +40,10 @@ fn classes_match_node() {
 fn fields_match_node() {
     run("fields");
 }
+
+/// Number parameters of methods and constructors that only get int32s are
+/// i32s; overrides share their parameters' types.
+#[test]
+fn params_match_node() {
+    run("params");
+}
