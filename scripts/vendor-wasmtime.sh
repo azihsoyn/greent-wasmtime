@@ -159,4 +159,10 @@ apply . wasmtime-shared-table-writes.patch
 # that u8 field offsets reached, so they are u16). A function that calls
 # nothing has no site at its entry (docs/17).
 apply . wasmtime-gc-safepoint-sites-light.patch
+# Cranelift threads a jump through a block that only branches on constants
+# and on the jump's arguments, as Wasm's `if (result i32)` makes for `&&` and
+# `||`: the branch moves into the jumping block, so a constant picks the target
+# there and a compare is lowered with its branch
+# (GREENT_CRANELIFT_JUMP_THREADING=0 turns it off).
+apply . cranelift-jump-threading.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
