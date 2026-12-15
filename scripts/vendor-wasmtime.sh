@@ -165,4 +165,8 @@ apply . wasmtime-gc-safepoint-sites-light.patch
 # there and a compare is lowered with its branch
 # (GREENT_CRANELIFT_JUMP_THREADING=0 turns it off).
 apply . cranelift-jump-threading.patch
+# A memory.copy whose length is known only at run time and is at most 16
+# bytes is done inline, as two loads and then two stores, instead of through
+# the memory_copy libcall (GREENT_CRANELIFT_INLINE_COPY=0 turns it off).
+apply . wasmtime-cranelift-inline-copy.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
