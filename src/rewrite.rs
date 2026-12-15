@@ -665,6 +665,9 @@ pub struct Rewritten {
     /// Whether the module defines struct or array types, whose objects live
     /// in a GC heap.
     pub uses_gc_types: bool,
+    /// Whether the module itself defines struct or array types (not only the
+    /// shared struct library the rewrite adds).
+    pub defines_gc_types: bool,
 }
 
 /// Rewrites the module (see the module docs).
@@ -885,6 +888,7 @@ pub fn rewrite(wasm: &[u8], shared_structs: bool) -> wasmtime::Result<Rewritten>
         let func = imported_funcs + ADDED + defined_funcs + k as u32;
         throw_helpers.insert(tag, ThrowHelper { ty, params, func });
     }
+    let defines_gc_types = uses_gc_types;
     // The library's functions go after the throw helpers, its types after
     // the host imports' and its table after the module's.
     let (library, library_calls) = if ss_imports.is_empty() || !shared_structs {
@@ -944,7 +948,7 @@ pub fn rewrite(wasm: &[u8], shared_structs: bool) -> wasmtime::Result<Rewritten>
     let reusable_instances = !writes_tables && resets_all && !defines_memories;
     let reset_globals = reset_globals.iter().map(|g| format!("{RESET_GLOBAL_PREFIX}{g}")).collect();
     let parks = thread_start.is_some();
-    Ok(Rewritten { wasm: module.finish(), replaced, reusable_instances, reset_globals, uses_exceptions, defines_memories, defines_shared_state, uses_gc_types, parks })
+    Ok(Rewritten { wasm: module.finish(), replaced, reusable_instances, reset_globals, uses_exceptions, defines_memories, defines_shared_state, uses_gc_types, parks, defines_gc_types })
 }
 
 /// `loop { j = next_job(); if j < 0 return; reset globals; wasi_thread_start(j >> 32, j) }`

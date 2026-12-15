@@ -76,6 +76,17 @@ pub struct Options {
     pub tuning: Tuning,
     /// Let Cranelift inline calls within the module (`GREENT_INLINING`).
     pub inlining: bool,
+    /// Turn `inlining` on for a module that defines struct or array types
+    /// itself, not only through shared structs (`GREENT_INLINING_GC`): compilers to WasmGC, such as greent-tsc, leave
+    /// small methods to the engine, while toolchains for linear memory have
+    /// inlined what pays already. (Wasmtime's `InterModuleAndIntraGc` decides
+    /// by a flag it sets only after compiling, so it does not do this.)
+    pub inlining_gc: bool,
+    /// For a module that defines struct or array types itself, keep
+    /// Wasmtime's GC heap (4 GiB reserved, a guard, never moving) instead of
+    /// greent's small one (`GREENT_LARGE_GC_HEAP`): then a field access needs
+    /// no bounds check and no reload of the heap's base.
+    pub large_gc_heap: bool,
     /// A task woken or spawned into an empty runnext does not wake a sleeping
     /// worker; the ticker bounds the wait (`GREENT_LAZY_WAKE`, docs/05).
     pub lazy_wake: bool,
@@ -142,6 +153,8 @@ impl Default for Options {
             perf_map: false,
             tuning: Tuning::default(),
             inlining: false,
+            inlining_gc: true,
+            large_gc_heap: true,
             lazy_wake: true,
             shared_structs: SHARED_INSTANCE_SUPPORTED,
             max_memory_size: None,
@@ -210,6 +223,8 @@ impl Options {
             perf_map: cfg!(feature = "perf-map") && env_flag("GREENT_PERF_MAP", d.perf_map)?,
             tuning,
             inlining: env_flag("GREENT_INLINING", d.inlining)?,
+            inlining_gc: env_flag("GREENT_INLINING_GC", d.inlining_gc)?,
+            large_gc_heap: env_flag("GREENT_LARGE_GC_HEAP", d.large_gc_heap)?,
             lazy_wake: env_flag("GREENT_LAZY_WAKE", d.lazy_wake)?,
             shared_structs: env_flag(
                 "GREENT_SHARED_STRUCTS",
@@ -234,6 +249,7 @@ struct Analysis {
     defines_shared_state: bool,
     uses_gc_types: bool,
     parks: bool,
+    defines_gc_types: bool,
 }
 
 impl Analysis {
@@ -255,6 +271,10 @@ impl Analysis {
     /// Such a module is compiled without LLVM.
     fn options(&self, options: &Options) -> Options {
         let mut options = options.clone();
+        if options.inlining_gc && self.defines_gc_types {
+            options.inlining = true;
+        }
+        options.large_gc_heap &= self.defines_gc_types;
         // LLVM's code has neither safepoint sites nor stack maps, so the
         // shared heap could never be collected: compile with Cranelift.
         if self.shares_gc_heap(&options.tuning) && options.llvm {
@@ -279,6 +299,7 @@ impl Analysis {
             defines_shared_state: r.defines_shared_state,
             uses_gc_types: r.uses_gc_types,
             parks: r.parks,
+            defines_gc_types: r.defines_gc_types,
         }
     }
 
@@ -291,7 +312,8 @@ impl Analysis {
                 | u8::from(self.defines_memories) << 2
                 | u8::from(self.defines_shared_state) << 3
                 | u8::from(self.uses_gc_types) << 4
-                | u8::from(self.parks) << 5,
+                | u8::from(self.parks) << 5
+                | u8::from(self.defines_gc_types) << 6,
         );
     }
 
@@ -307,6 +329,7 @@ impl Analysis {
             defines_shared_state: flags & 8 != 0,
             uses_gc_types: flags & 16 != 0,
             parks: flags & 32 != 0,
+            defines_gc_types: flags & 64 != 0,
         };
         Ok((analysis, rest))
     }
@@ -365,11 +388,13 @@ fn engine(options: &Options, tuning: &mut Tuning, target: Option<&str>) -> wasmt
     // instantiation. Wasmtime's default reserves 4 GiB of address space for it,
     // and unmapping that at every thread's exit serializes spawns across
     // workers (TLB shootdowns). Exceptions need little: 1 MiB that may move.
-    config
-        .gc_heap_reservation(GC_HEAP_RESERVATION)
-        .gc_heap_guard_size(0)
-        .gc_heap_reservation_for_growth(GC_HEAP_RESERVATION)
-        .gc_heap_may_move(true);
+    if !options.large_gc_heap {
+        config
+            .gc_heap_reservation(GC_HEAP_RESERVATION)
+            .gc_heap_guard_size(0)
+            .gc_heap_reservation_for_growth(GC_HEAP_RESERVATION)
+            .gc_heap_may_move(true);
+    }
     // Stage 1 of docs/09: generated code reads the store context, and the
     // mutable globals kept in it, through the pinned register (x21 / r15).
     // Sharing the instance needs the store context in the pinned register.
