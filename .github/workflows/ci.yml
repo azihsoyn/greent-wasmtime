@@ -85,6 +85,10 @@ jobs:
       - name: greent-wasi tests
         run: cargo test --release --locked -p greent-wasi --lib
 
+      # greent-tsc's own tests (what it compiles to); tests/tsc.rs runs the output.
+      - name: greent-tsc tests
+        run: cargo test --release --locked -p greent-tsc --lib
+
       # More random modules through the rewrite than the 300 of the step above
       # (tests/rewrite_fuzz.rs, about 30 s), on both architectures.
       - name: Rewrite fuzzing

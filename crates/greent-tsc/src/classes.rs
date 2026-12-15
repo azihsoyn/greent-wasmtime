@@ -14,6 +14,7 @@ pub(super) enum Place {
     Field {
         obj: String,
         ty: String,
+        class: usize,
         idx: usize,
     },
     Elem {
@@ -235,7 +236,10 @@ impl<'a> Compiler<'a> {
                                 format!("the field `{}` cannot be declared here", key.sym),
                             );
                         }
-                        fields.push((key.sym.to_string(), ty));
+                        // An int32 until a store shows otherwise (`Spec::num_fields`).
+                        let key = (self.classes[id].name.clone(), key.sym.to_string());
+                        let ty = if ty == Ty::Num && !self.spec.num_fields.contains(&key) { Ty::Int } else { ty };
+                        fields.push((key.1, ty));
                     }
                     ast::ClassMember::Method(m) => {
                         let ast::PropName::Ident(key) = &m.key else {
@@ -323,6 +327,16 @@ impl<'a> Compiler<'a> {
             ast::ClassMember::Method(m) if matches!(&m.key, ast::PropName::Ident(k) if *k.sym == *name) => Some(&*m.function),
             _ => None,
         })
+    }
+
+    /// Records that the field at struct index `idx` of class `c` holds
+    /// non-int32s, for the next compile.
+    pub(super) fn demote_field(&mut self, mut c: usize, idx: usize) {
+        while let Some(p) = self.classes[c].parent.filter(|&p| self.classes[p].fields.len() >= idx) {
+            c = p;
+        }
+        let key = (self.classes[c].name.clone(), self.classes[c].fields[idx - 1].0.clone());
+        self.spec.num_fields.insert(key);
     }
 
     fn field(&self, c: usize, name: &str) -> Option<(usize, Ty)> {
@@ -466,7 +480,15 @@ impl<'a> Compiler<'a> {
             };
             let (idx, ty) = self.field(id, &key.sym).unwrap();
             func.emit("local.get $this");
-            let got = self.expr_hint(func, value, Some(ty))?;
+            let got = if ty == Ty::Int && self.is_int32(func, value) {
+                self.operand32(func, value)?;
+                Ty::Int
+            } else {
+                self.expr_hint(func, value, Some(ty))?
+            };
+            if (ty, got) == (Ty::Int, Ty::Num) {
+                self.demote_field(id, idx);
+            }
             self.coerce(func, value.span(), ty, got)?;
             func.emit(&format!("struct.set $C_{} {idx}", self.classes[id].name));
         }
@@ -755,6 +777,7 @@ impl<'a> Compiler<'a> {
                     Place::Field {
                         obj,
                         ty: self.cname(c),
+                        class: c,
                         idx,
                     },
                     fty,
@@ -798,7 +821,7 @@ impl<'a> Compiler<'a> {
     pub(super) fn place_get(func: &mut Func, p: &Place) {
         match p {
             Place::Var(v) => Self::get(func, v),
-            Place::Field { obj, ty, idx } => func.emit(&format!("{obj}\nstruct.get ${ty} {idx}")),
+            Place::Field { obj, ty, idx, .. } => func.emit(&format!("{obj}\nstruct.get ${ty} {idx}")),
             Place::Elem { arr, ty, index } => {
                 func.emit(&format!("{arr}\n{index}\narray.get ${ty}"))
             }

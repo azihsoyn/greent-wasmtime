@@ -33,3 +33,10 @@ fn integers_match_node() {
 fn classes_match_node() {
     run("classes");
 }
+
+/// Number fields that only hold int32s are i32s; overflow, -0 and stores of
+/// other numbers keep JS's results.
+#[test]
+fn fields_match_node() {
+    run("fields");
+}

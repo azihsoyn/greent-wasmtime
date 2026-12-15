@@ -47,7 +47,7 @@ greent-tsc is written in Rust and parses with swc, so it can be built into green
 | --- | --- | --- |
 | 1 | Numbers and booleans | Done (#178). fib(30) × 4 takes 10.8 ms |
 | 2 | Integer versions | Done (#178). fib(30) × 4 takes 6.5 ms |
-| 3 | Classes | Done (#181). Richards takes 41.6–42.5 µs by default (since #186; 84–109 µs before) |
+| 3 | Classes | Done (#181). Richards takes 34.4–35.7 µs by default (since integer fields; 41.6–42.5 µs after #186, 84–109 µs before) |
 | 4 | Arrays and rope strings | |
 | 5 | Closures, unions, generics, exceptions, imports | |
 | 6 | Mixing the untyped parts with QuickJS | |
@@ -63,4 +63,6 @@ Milestones 9 to 11 are for JS without type annotations. Once its types are infer
 
 Richards takes 42 µs, level with Node (43.3 µs), since #186. Most of the gap was not the number type. A profile showed that every read of a field of a GC object checked the GC heap's bounds and reloaded the heap's base. greent had made the GC heap 1 MiB and movable, for modules that use exceptions. Now only a module that defines GC types itself gets Wasmtime's default heap (4 GiB reserved, a 32 MiB guard, never moving), and it is compiled with inlining.
 
-Making number fields and method locals integers would help only part of the field reads in Richards. Next is whatever the profile shows as the next largest cost. When a module that defines GC types starts threads, each thread reserves and releases 4 GiB, so this needs another look when the work moves to multiple threads.
+The next profile showed about a fifth of `TaskControlBlock.run` converting the `state` field from f64 to i32 and checking its range. `state` is only used in bitwise operators. So a `number` field is now an i32 when it only ever receives constants, results of bitwise operators and i32 fields. If one store puts any other value in it, the next compile makes it an f64 again, with the same recompiling as integer versions of functions. `+` and the like on i32 fields compute in f64 outside integer versions of functions, so results past int32 are the same as in JS. Richards went from 42 µs to 34.6 µs, faster than Bun (40 µs).
+
+Next is whatever the profile shows as the next largest cost. When a module that defines GC types starts threads, each thread reserves and releases 4 GiB, so this needs another look when the work moves to multiple threads.

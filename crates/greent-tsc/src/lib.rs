@@ -137,6 +137,9 @@ struct Spec {
     num_params: HashSet<(String, usize)>,
     /// Functions whose integer version returns an f64.
     num_returns: HashSet<String>,
+    /// `number` fields (declaring class, name) stored as f64: some store
+    /// puts a value in them that is not an int32 by construction.
+    num_fields: HashSet<(String, String)>,
     /// Variables (function, wasm name) assigned after their declaration;
     /// what a test proves about the others holds until the scope ends.
     assigned: HashSet<(String, String)>,
@@ -876,6 +879,10 @@ impl<'a> Compiler<'a> {
         };
         Self::place_prefix(func, &place);
         let got = match op {
+            None if ty == Ty::Int && self.is_int32(func, &a.right) => {
+                self.operand32(func, &a.right)?;
+                Ty::Int
+            }
             None => self.expr_hint(func, &a.right, Some(ty))?,
             Some(op) => {
                 self.check(a.left.span(), Ty::Num, ty)?;
@@ -883,8 +890,10 @@ impl<'a> Compiler<'a> {
                 self.arith(func, a.span, op, ty, None, &a.right)?
             }
         };
-        if let (Ty::Int, Ty::Num, Place::Var(v)) = (ty, got, &place) {
-            self.demote(func, v);
+        match (ty, got, &place) {
+            (Ty::Int, Ty::Num, Place::Var(v)) => self.demote(func, v),
+            (Ty::Int, Ty::Num, Place::Field { class, idx, .. }) => self.demote_field(*class, *idx),
+            _ => {}
         }
         self.coerce(func, a.right.span(), ty, got)?;
         self.place_set(func, &place, ty, keep);
@@ -899,6 +908,12 @@ impl<'a> Compiler<'a> {
         let old = (keep && !u.prefix).then(|| func.temp(ty));
         if let Some(t) = &old {
             func.emit(&format!("local.tee {t}"));
+        }
+        if let (Ty::Int, Place::Field { class, idx, .. }) = (ty, &place) {
+            if func.kind != Kind::Int {
+                // `++` can leave int32; this compile's output is thrown away.
+                self.demote_field(*class, *idx);
+            }
         }
         match (ty, u.op) {
             (Ty::Int, ast::UpdateOp::PlusPlus) => {
@@ -1131,6 +1146,10 @@ impl<'a> Compiler<'a> {
                 }
                 let ty = self.expr(func, &u.arg)?;
                 self.check(u.arg.span(), Ty::Num, ty)?;
+                if ty == Ty::Int && func.kind != Kind::Int {
+                    func.emit("f64.convert_i32_s\nf64.neg");
+                    return Ok(Ty::Num);
+                }
                 if ty == Ty::Int {
                     // -0 and -(-2^31) are not i32s.
                     func.emit("local.tee $ta\ni32.eqz\nlocal.get $ta\ni32.const 0x80000000\ni32.eq\ni32.or");
@@ -1184,7 +1203,8 @@ impl<'a> Compiler<'a> {
             B::Mul => Some("i64.mul"),
             _ => None,
         };
-        if let (Some(int), Ty::Int, Ty::Int) = (int, l, r) {
+        // Elsewhere an i32 (a field's) can overflow with no fallback to catch it.
+        if let (Some(int), Ty::Int, Ty::Int, Kind::Int) = (int, l, r, func.kind) {
             func.code.push_str(&code);
             let (a, b) = (
                 left.map_or(I32, |e| self.range(func, e)),
@@ -1703,6 +1723,16 @@ mod tests {
             "function g(): void { return; } g(); let x: number; x = Math.max(1, Math.floor(2.5)); const y = x ? 1 : 2;",
         );
         ok("console.log(h(1)); function h(x: number): number { return x; }");
+    }
+
+    #[test]
+    fn fields_holding_only_int32s_are_i32s() {
+        let wat = super::compile_to_wat(
+            "t.ts",
+            "class T { s: number = 0; n: number = 0; v: number = 1; f(): void { this.s = this.s | 4; this.n++; this.v = this.v / 2; } } new T().f();",
+        )
+        .unwrap();
+        assert!(wat.contains("(type $C_T (sub final (struct (field i32) (field (mut i32)) (field (mut f64)) (field (mut f64)))))"), "{wat}");
     }
 
     #[test]
