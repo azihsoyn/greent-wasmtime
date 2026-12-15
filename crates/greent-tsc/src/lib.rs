@@ -9,8 +9,10 @@
 //! Classes are WasmGC structs whose first field is the class's index. A
 //! method call goes straight to the method when only one class can define it
 //! for the receiver's type, and otherwise through a function that picks the
-//! method by that index. `T | null` and `T[]` (fixed-size WasmGC arrays) are
-//! supported for classes and arrays; using null traps.
+//! method by that index. `T | null` and `T[]` are supported for classes and
+//! arrays; using null traps. `T[]` is a WasmGC array, or, if the program uses
+//! `push` or `pop` on that type, a struct of a backing array and a length.
+//! Reading past the end and popping an empty array trap.
 //!
 //! A function without side effects also gets an integer version, where a
 //! `number` that only ever holds integers is an i32. When an integer result
@@ -143,6 +145,9 @@ struct Spec {
     /// Variables (function, wasm name) assigned after their declaration;
     /// what a test proves about the others holds until the scope ends.
     assigned: HashSet<(String, String)>,
+    /// Array types (as TypeScript writes them) that `push` or `pop` is used
+    /// on: a struct of a backing array and a length. Others are plain arrays.
+    grow: HashSet<String>,
 }
 
 /// What a test proved about an integer variable: its value is in lo..=hi.
@@ -373,6 +378,7 @@ impl<'a> Compiler<'a> {
         for (c, m) in std::mem::take(&mut self.dispatch) {
             out.push_str(&self.dispatcher(c, &m));
         }
+        out.push_str(&self.array_helpers());
         // Types last: arrays are added as they are met.
         let mut out = format!("(module\n{}{out}", self.types());
         if STRING_BASE as usize + self.strings.len() > STRING_LIMIT as usize {

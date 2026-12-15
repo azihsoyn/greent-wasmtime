@@ -47,3 +47,10 @@ fn fields_match_node() {
 fn params_match_node() {
     run("params");
 }
+
+/// Arrays grow with `push` and shrink with `pop`; arrays of a type that
+/// neither touches stay plain WasmGC arrays.
+#[test]
+fn arrays_match_node() {
+    run("arrays");
+}
