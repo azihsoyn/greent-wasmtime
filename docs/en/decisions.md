@@ -2,6 +2,18 @@
 
 Decisions about greent's direction, newest first, with their reasons and where the details are.
 
+## 2026-12-15 greent caches compiled code itself
+
+- **Decision**: Stop using Wasmtime's cache, and use greent's own cache, keyed by the module before the rewrite. A hit skips the rewrite and the compile, and maps the code from the file. Past 512 MiB, the modules used longest ago are removed.
+- **Why**: Wasmtime's cache is keyed by the rewritten module, so every start ran the rewrite, and reading from the cache spent time decompressing. A 2.7 MB Go module started in 56 ms on greent and 21 ms on the Wasmtime CLI. It now starts in 16.5 ms.
+- **Details**: #187
+
+## 2026-12-15 Modules that define GC types get Wasmtime's GC heap and inlining
+
+- **Decision**: A module that defines struct or array types itself gets Wasmtime's default GC heap (4 GiB reserved, a guard, never moving) and is compiled with Cranelift's inlining. Other modules are unchanged.
+- **Why**: In greent-tsc's Richards, every field read checked the GC heap's bounds. With the change it went from 84–91 µs to 42 µs, level with Node (43.3 µs). The small GC heap keeps modules that use exceptions (Ayu) from reserving 4 GiB for every thread, so they keep it.
+- **Details**: [19](19-typescript-compiler.md), #186
+
 ## 2026-12-14 Make untyped JS fast with the same compiler
 
 - **Decision**: greent-tsc's milestones gain three steps for JS without type annotations: inferring types over the whole program, guards and a way back where an inference is wrong, and, after measuring what those leave, compiling at run time inside greent (a JIT).
