@@ -21,4 +21,33 @@ fn main() {
     }
     println!("cargo:rustc-env=GREENT_PATCHES_HASH={hash:016x}");
 
+    // What the rewrite and the analysis are made of, for greent's cache of
+    // compiled modules: it is keyed by the module before the rewrite.
+    println!("cargo:rerun-if-changed=src");
+    println!("cargo:rerun-if-changed=Cargo.lock");
+    let mut sources = Vec::new();
+    let mut dirs = vec![std::path::PathBuf::from("src")];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).expect("a readable source directory") {
+            let path = entry.expect("an entry of src/").path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                sources.push(path);
+            }
+        }
+    }
+    sources.sort();
+    sources.push("Cargo.lock".into());
+    for file in sources {
+        let name = file.as_os_str().as_encoded_bytes().to_vec();
+        // Cargo.lock is missing where greent is not built from its repository.
+        let Ok(contents) = std::fs::read(&file) else { continue };
+        for byte in name.into_iter().chain(contents) {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    println!("cargo:rustc-env=GREENT_SOURCE_HASH={hash:016x}");
+
 }

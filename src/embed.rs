@@ -58,7 +58,8 @@ pub struct Options {
     /// Preempt with a signal instead of epoch checks in the code (docs/10,
     /// `GREENT_ASYNC_PREEMPTION`); needs `epoch` and the M:N executor.
     pub async_preemption: bool,
-    /// Cache compiled code on disk like the Wasmtime CLI (`GREENT_CACHE`).
+    /// Cache compiled code on disk (`GREENT_CACHE`), in a directory of the
+    /// Wasmtime CLI's cache, keyed by the module as given.
     pub cache: bool,
     /// Reuse fiber stacks (`GREENT_STACK_CACHE`).
     pub stack_cache: bool,
@@ -434,12 +435,6 @@ fn engine(options: &Options, tuning: &mut Tuning, target: Option<&str>) -> wasmt
         wasmtime::bail!("LLVM compilation needs greent built with --features llvm");
     }
     config.module_version(wasmtime::ModuleVersionStrategy::Custom(module_version))?;
-    // Compiled code is cached on disk the way the Wasmtime CLI does (same
-    // default location), so a second run skips compilation.
-    #[cfg(feature = "cache")]
-    if options.cache {
-        config.cache(Some(wasmtime::Cache::from_file(None)?));
-    }
     if options.stack_cache {
         let cache = Arc::new(crate::stack_cache::StackCache::default());
         config.with_host_stack(Arc::new(crate::stack_cache::CachedStackCreator(cache)));
@@ -470,6 +465,155 @@ impl std::fmt::Debug for ConfigHook {
     }
 }
 
+/// A module in greent's cache of compiled code (`Options::cache`). It is
+/// keyed by the module as given, so a hit skips the rewrite too, and its code
+/// is mapped from the file instead of read and decompressed (Wasmtime's
+/// cache took 15-27 ms, and the rewrite 27 ms, for a 2.7 MB Go module).
+/// As Wasmtime's cache (`files_total_size_soft_limit`).
+#[cfg(feature = "cache")]
+const CACHE_SIZE_LIMIT: u64 = 512 << 20;
+
+#[cfg(feature = "cache")]
+struct CachedModule {
+    dir: std::path::PathBuf,
+    /// The key's hex digits.
+    name: String,
+}
+
+#[cfg(feature = "cache")]
+impl CachedModule {
+    fn find(wasm: &[u8], shared_structs: bool) -> Option<CachedModule> {
+        use sha2::Digest;
+        let dir = wasmtime::Cache::from_file(None).ok()?.directory().join("greent-modules");
+        let mut key = sha2::Sha256::new();
+        key.update(env!("GREENT_SOURCE_HASH"));
+        key.update([u8::from(shared_structs)]);
+        key.update(wasm);
+        let name: String = key.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        Some(CachedModule { dir, name })
+    }
+
+    /// The module's `Analysis`, which decides the engine's configuration.
+    fn analysis(&self) -> std::path::PathBuf {
+        self.dir.join(format!("{}.analysis", self.name))
+    }
+
+    /// The code compiled for `engine`'s configuration, as
+    /// `Module::serialize` writes it: one file for each configuration.
+    fn code(&self, engine: &Engine) -> std::path::PathBuf {
+        use std::hash::{Hash, Hasher};
+        let mut config = std::hash::DefaultHasher::new();
+        engine.precompile_compatibility_hash().hash(&mut config);
+        self.dir.join(format!("{}-{:016x}.cwasm", self.name, config.finish()))
+    }
+
+    /// The program, if the cache has it for an engine of these options
+    /// (Wasmtime refuses code compiled with another configuration).
+    fn load(&self, options: &Options) -> Option<Program> {
+        let path = self.analysis();
+        let bytes = std::fs::read(&path).ok()?;
+        let (analysis, _) = Analysis::read(&bytes).ok()?;
+        let options = &analysis.options(options);
+        let mut tuning = options.tuning;
+        let engine = engine(options, &mut tuning, None).ok()?;
+        // SAFETY: greent wrote this file from `Module::serialize`, in the
+        // user's own cache directory, as Wasmtime's cache does.
+        let code = self.code(&engine);
+        let module = unsafe { Module::deserialize_file(&engine, &code) }.ok()?;
+        // The time of the last use, by which `trim` removes the oldest. On
+        // the analysis: setting it on the mapped code doubled the start.
+        let _ = std::fs::File::options().write(true).open(&path).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+        Program::finish(options, tuning, engine, module, analysis).ok()
+    }
+
+    /// Best effort: a run goes on without the cache.
+    fn store(&self, analysis: &Analysis, module: &Module) {
+        let Ok(code) = module.serialize() else { return };
+        let mut meta = Vec::new();
+        analysis.write(&mut meta);
+        let write = |path: &std::path::Path, bytes: &[u8]| {
+            // Another process may read the file meanwhile: rename a whole one in.
+            let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+            std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path))
+        };
+        let _ = std::fs::create_dir_all(&self.dir)
+            .and_then(|()| write(&self.analysis(), &meta))
+            .and_then(|()| write(&self.code(module.engine()), &code));
+        self.trim();
+    }
+
+    /// Past `CACHE_SIZE_LIMIT`, removes the modules used longest ago (by
+    /// their analysis's time, which `load` sets) down to three quarters of it.
+    fn trim(&self) {
+        trim_cache(&self.dir, CACHE_SIZE_LIMIT);
+    }
+}
+
+#[cfg(feature = "cache")]
+fn trim_cache(dir: &std::path::Path, limit: u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    // A module's key: its analysis is `<key>.analysis`, and its code for
+    // each configuration `<key>-<configuration>.cwasm`.
+    let mut modules: std::collections::HashMap<String, (std::time::SystemTime, u64, Vec<std::path::PathBuf>)> =
+        std::collections::HashMap::new();
+    let mut total = 0;
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else { continue };
+        let path = entry.path();
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+        let key = stem.split('-').next().unwrap_or(stem).to_string();
+        let module = modules.entry(key).or_insert((std::time::UNIX_EPOCH, 0, Vec::new()));
+        match path.extension().and_then(|e| e.to_str()) {
+            Some("analysis") => module.0 = meta.modified().unwrap_or(std::time::UNIX_EPOCH),
+            Some("cwasm") => {}
+            _ => continue,
+        }
+        total += meta.len();
+        module.1 += meta.len();
+        module.2.push(path);
+    }
+    if total <= limit {
+        return;
+    }
+    let mut modules: Vec<_> = modules.into_values().collect();
+    modules.sort_by_key(|m| m.0);
+    for (_, len, paths) in modules {
+        if total <= limit / 4 * 3 {
+            break;
+        }
+        for path in paths {
+            let _ = std::fs::remove_file(path);
+        }
+        total -= len;
+    }
+}
+
+#[cfg(all(test, feature = "cache"))]
+mod cache_tests {
+    #[test]
+    fn trimming_removes_the_code_used_longest_ago_and_its_analysis() {
+        let dir = std::env::temp_dir().join(format!("greent-cache-trim-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let day = std::time::Duration::from_secs(86400);
+        let now = std::time::SystemTime::now();
+        // a: oldest, b: newer, c: newest; 400 bytes each against a limit of 1000.
+        for (i, key) in ["a", "b", "c"].iter().enumerate() {
+            std::fs::write(dir.join(format!("{key}-0.cwasm")), [0u8; 400]).unwrap();
+            let analysis = dir.join(format!("{key}.analysis"));
+            std::fs::write(&analysis, [0u8; 9]).unwrap();
+            let f = std::fs::File::options().write(true).open(&analysis).unwrap();
+            f.set_modified(now - day * (3 - i as u32)).unwrap();
+        }
+        super::trim_cache(&dir, 1000);
+        let mut left: Vec<String> =
+            std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        std::fs::remove_dir_all(&dir).unwrap();
+        // 1227 > 1000: down to 750, so a and b go.
+        assert_eq!(left, ["c-0.cwasm", "c.analysis"]);
+    }
+}
+
 /// A compiled module with its Engine, ready to [`run`] (several times, also
 /// at once). Holds the threads that tick preemption and, once a run needs
 /// it, the M:N executor; the executor's worker threads are not stopped when
@@ -494,12 +638,23 @@ impl Program {
     /// `wasm` may also be WAT text.
     #[cfg(feature = "compiler")]
     pub fn new(options: &Options, wasm: &[u8]) -> wasmtime::Result<Program> {
-        let rewritten = rewrite_input(wasm, options.shared_structs && options.tuning.shared_instance)?;
+        let shared_structs = options.shared_structs && options.tuning.shared_instance;
+        #[cfg(feature = "cache")]
+        let cached = if options.cache { CachedModule::find(wasm, shared_structs) } else { None };
+        #[cfg(feature = "cache")]
+        if let Some(program) = cached.as_ref().and_then(|c| c.load(options)) {
+            return Ok(program);
+        }
+        let rewritten = rewrite_input(wasm, shared_structs)?;
         let analysis = Analysis::of(&rewritten);
         let options = &analysis.options(options);
         let mut tuning = options.tuning;
         let engine = engine(options, &mut tuning, None)?;
         let module = Module::new(&engine, &rewritten.wasm)?;
+        #[cfg(feature = "cache")]
+        if let Some(c) = &cached {
+            c.store(&analysis, &module);
+        }
         Self::finish(options, tuning, engine, module, analysis)
     }
 
