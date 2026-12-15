@@ -7,6 +7,9 @@ use swc_ecma_ast as ast;
 
 use super::{Class, Compiler, Func, Kind, R, Slot, Ty, Var};
 
+/// The backing array a growable array gets on its first `push` when full.
+const MIN_CAPACITY: u32 = 4;
+
 /// Where an assignment stores: the code that pushes the object (and index)
 /// is kept so it can go before the value.
 pub(super) enum Place {
@@ -32,8 +35,14 @@ impl<'a> Compiler<'a> {
             Ty::Void => String::new(),
             Ty::Null => "nullref".into(),
             Ty::Obj(c) => format!("(ref null $C_{})", self.classes[c].name),
+            Ty::Arr(a) if self.grows(a) => format!("(ref null $V{a})"),
             Ty::Arr(a) => format!("(ref null $A{a})"),
         }
+    }
+
+    /// Whether arrays of type `Ty::Arr(a)` can grow (see `Spec::grow`).
+    pub(super) fn grows(&self, a: usize) -> bool {
+        self.spec.grow.contains(&self.tn(Ty::Arr(a)))
     }
 
     pub(super) fn zero(&self, ty: Ty) -> &'static str {
@@ -305,6 +314,12 @@ impl<'a> Compiler<'a> {
         let mut out = String::from("(rec\n");
         for (i, e) in self.arrays.borrow().iter().enumerate() {
             let _ = writeln!(out, "(type $A{i} (array (mut {})))", self.wt(*e));
+            if self.grows(i) {
+                let _ = writeln!(
+                    out,
+                    "(type $V{i} (struct (field (mut (ref $A{i}))) (field (mut i32))))"
+                );
+            }
         }
         for (id, c) in self.classes.iter().enumerate() {
             let has_sub = self.classes.iter().any(|k| k.parent == Some(id));
@@ -604,6 +619,9 @@ impl<'a> Compiler<'a> {
             self.coerce(func, el.span(), elem, got)?;
         }
         func.emit(&format!("array.new_fixed $A{k} {}", a.elems.len()));
+        if self.grows(k) {
+            func.emit(&format!("i32.const {}\nstruct.new $V{k}", a.elems.len()));
+        }
         Ok(ty)
     }
 
@@ -667,13 +685,29 @@ impl<'a> Compiler<'a> {
                     format!("`{}` has no field `{}`", self.classes[c].name, p.sym),
                 ),
             },
-            (Ty::Arr(_), ast::MemberProp::Ident(p)) if &*p.sym == "length" => {
-                func.emit("array.len");
+            (Ty::Arr(k), ast::MemberProp::Ident(p)) if &*p.sym == "length" => {
+                if self.grows(k) {
+                    func.emit(&format!("struct.get $V{k} 1"));
+                } else {
+                    func.emit("array.len");
+                }
                 if func.kind == Kind::Int {
                     return Ok(Ty::Int);
                 }
                 func.emit("f64.convert_i32_s");
                 Ok(Ty::Num)
+            }
+            (Ty::Arr(k), ast::MemberProp::Computed(c)) if self.grows(k) => {
+                let v = func.temp(obj);
+                func.emit(&format!("local.set {v}"));
+                self.index(func, &c.expr)?;
+                let i = func.temp(Ty::Int);
+                func.emit(&format!("local.set {i}"));
+                Self::check_index(func, k, &format!("local.get {v}"), &i);
+                func.emit(&format!(
+                    "local.get {v}\nstruct.get $V{k} 0\nlocal.get {i}\narray.get $A{k}"
+                ));
+                Ok(self.elem(k))
             }
             (Ty::Arr(k), ast::MemberProp::Computed(c)) => {
                 self.index(func, &c.expr)?;
@@ -687,6 +721,144 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// Traps unless index local `i` is below the length of the growable
+    /// array that `arr` pushes; its backing array may be longer.
+    fn check_index(func: &mut Func, k: usize, arr: &str, i: &str) {
+        func.emit(&format!(
+            "local.get {i}\n{arr}\nstruct.get $V{k} 1\ni32.ge_u\nif\nunreachable\nend"
+        ));
+    }
+
+    /// `arr.push(x)` and `arr.pop()`. The first use makes the array type
+    /// growable, which takes effect in the next compile.
+    fn array_method(
+        &mut self,
+        func: &mut Func,
+        c: &ast::CallExpr,
+        k: usize,
+        name: &ast::IdentName,
+    ) -> R<Ty> {
+        let elem = self.elem(k);
+        let (arity, ret) = match &*name.sym {
+            "push" => (1, if func.kind == Kind::Int { Ty::Int } else { Ty::Num }),
+            "pop" => (0, elem),
+            m => {
+                return self.err(
+                    name.span,
+                    format!("{} has no method `{m}` yet", self.tn(Ty::Arr(k))),
+                );
+            }
+        };
+        if c.args.len() != arity || c.args.iter().any(|a| a.spread.is_some()) {
+            return self.err(c.span, format!("`{}` takes {arity} argument(s)", name.sym));
+        }
+        self.impure(func);
+        if !self.grows(k) {
+            self.spec.grow.insert(self.tn(Ty::Arr(k)));
+            // Discarded: the next compile uses the growable type.
+            func.emit("unreachable");
+            return Ok(ret);
+        }
+        if let Some(a) = c.args.first() {
+            let got = self.expr_hint(func, &a.expr, Some(elem))?;
+            self.coerce(func, a.span(), elem, got)?;
+        }
+        func.emit(&format!("call ${}_A{k}", name.sym));
+        if &*name.sym == "push" && ret == Ty::Num {
+            func.emit("f64.convert_i32_s");
+        }
+        Ok(ret)
+    }
+
+    /// `$push_A<k>` and `$pop_A<k>` for each growable array type. A full
+    /// backing array is replaced by one twice as long (at least 4).
+    pub(super) fn array_helpers(&self) -> String {
+        let mut out = String::new();
+        for (k, e) in self.arrays.borrow().iter().enumerate() {
+            if !self.grows(k) {
+                continue;
+            }
+            let t = self.wt(*e);
+            let clear = if e.is_ref() {
+                format!("local.get $d\nlocal.get $n\n{}\narray.set $A{k}\n", self.zero(*e))
+            } else {
+                String::new()
+            };
+            let _ = write!(
+                out,
+                "(func $push_A{k} (param $v (ref null $V{k})) (param $x {t}) (result i32)
+(local $n i32) (local $d (ref $A{k})) (local $nd (ref $A{k}))
+local.get $v
+struct.get $V{k} 1
+local.set $n
+local.get $v
+struct.get $V{k} 0
+local.tee $d
+array.len
+local.get $n
+i32.eq
+if
+local.get $n
+i32.const 1
+i32.shl
+i32.const {MIN_CAPACITY}
+local.get $n
+i32.const {half}
+i32.ge_u
+select
+array.new_default $A{k}
+local.tee $nd
+i32.const 0
+local.get $d
+i32.const 0
+local.get $n
+array.copy $A{k} $A{k}
+local.get $v
+local.get $nd
+struct.set $V{k} 0
+local.get $nd
+local.set $d
+end
+local.get $d
+local.get $n
+local.get $x
+array.set $A{k}
+local.get $v
+local.get $n
+i32.const 1
+i32.add
+local.tee $n
+struct.set $V{k} 1
+local.get $n)
+(func $pop_A{k} (param $v (ref null $V{k})) (result {t})
+(local $n i32) (local $d (ref $A{k})) (local $x {t})
+local.get $v
+struct.get $V{k} 1
+local.tee $n
+i32.eqz
+if
+unreachable
+end
+local.get $v
+local.get $n
+i32.const 1
+i32.sub
+local.tee $n
+struct.set $V{k} 1
+local.get $v
+struct.get $V{k} 0
+local.tee $d
+local.get $n
+array.get $A{k}
+local.set $x
+{clear}local.get $x)
+",
+                half = MIN_CAPACITY / 2,
+            );
+        }
+        out
+    }
+
     /// `obj.method(args)`.
     pub(super) fn method_call(
         &mut self,
@@ -698,6 +870,9 @@ impl<'a> Compiler<'a> {
             return self.err(m.span, "only named methods can be called");
         };
         let obj = self.expr(func, &m.obj)?;
+        if let Ty::Arr(k) = obj {
+            return self.array_method(func, c, k, p);
+        }
         let Ty::Obj(cid) = obj else {
             return self.err(m.span, format!("{} has no methods", self.tn(obj)));
         };
@@ -840,6 +1015,12 @@ impl<'a> Compiler<'a> {
                 self.index(func, &c.expr)?;
                 let t = func.temp(Ty::Int);
                 func.emit(&format!("local.set {t}"));
+                let obj = if self.grows(k) {
+                    Self::check_index(func, k, &obj, &t);
+                    format!("{obj}\nstruct.get $V{k} 0")
+                } else {
+                    obj
+                };
                 Ok((
                     Place::Elem {
                         arr: obj,
