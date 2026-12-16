@@ -169,4 +169,7 @@ apply . cranelift-jump-threading.patch
 # bytes is done inline, as two loads and then two stores, instead of through
 # the memory_copy libcall (GREENT_CRANELIFT_INLINE_COPY=0 turns it off).
 apply . wasmtime-cranelift-inline-copy.patch
+# A collection traces a thread global's slot in the store context once,
+# not again as the instance's global, which would copy its object twice.
+apply . wasmtime-thread-global-roots.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
