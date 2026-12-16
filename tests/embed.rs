@@ -431,6 +431,42 @@ fn the_shared_gc_heap_is_collected() {
 }
 
 #[test]
+fn a_gc_reference_in_a_thread_global_survives_collections() {
+    // An exception tag and no shared state: each thread has its own instance
+    // and GC heap, and `$keep`, a mutable global, lives in the store context
+    // under the pinned store context. Collections must copy its node once,
+    // and the list built in a local must survive them too.
+    let wat = module(
+        r#"
+  (tag $t)
+  (type $node (struct (field i32) (field (ref null $node))))
+  (global $keep (mut (ref null $node)) (ref.null $node))
+  (func (export "wasi_thread_start") (param i32 i32))
+  (func (export "main") (result i32)
+    (local $head (ref null $node)) (local $i i32)
+    (global.set $keep (struct.new $node (i32.const 7) (ref.null $node)))
+    (loop $build
+      (local.set $head (struct.new $node (i32.const 1) (local.get $head)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $build (i32.lt_u (local.get $i) (i32.const 200000))))
+    (local.set $i (i32.const 0))
+    (block $end
+      (loop $walk
+        (br_if $end (ref.is_null (local.get $head)))
+        (local.set $i (i32.add (local.get $i) (struct.get $node 0 (local.get $head))))
+        (local.set $head (struct.get $node 1 (local.get $head)))
+        (br $walk)))
+    (i32.add (local.get $i) (struct.get $node 0 (ref.as_non_null (global.get $keep)))))
+"#,
+    );
+    let program = Program::new(&options(1), wat.as_bytes()).unwrap();
+    let (test, _log) = Test::new(OnTrap::Exit);
+    let out = run(&program, test, Thread::main(), WasiCtxBuilder::new(), "main", &[]).unwrap();
+    assert!(matches!(out.end, End::Returned), "{:?}", out.end);
+    assert_eq!(out.results[0].unwrap_i32(), 200_007);
+}
+
+#[test]
 fn the_shared_gc_heap_is_collected_while_a_thread_waits_on_a_waitqueue() {
     // A thread parked on a waitqueue is stopped for the collections main's
     // garbage needs (more than half the shared GC heap); main notifies it
