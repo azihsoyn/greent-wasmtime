@@ -876,6 +876,9 @@ local.set $x
         let ast::MemberProp::Ident(p) = &m.prop else {
             return self.err(m.span, "only named methods can be called");
         };
+        if let Some(ty) = self.loop_char_code(func, c, m, p)? {
+            return Ok(ty);
+        }
         let obj = self.expr(func, &m.obj)?;
         if let Ty::Arr(k) = obj {
             return self.array_method(func, c, k, p);

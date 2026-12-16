@@ -13,6 +13,43 @@ use super::{Compiler, Func, Kind, R, Ty};
 const FLAT_CONCAT_MAX: u32 = 16;
 /// The longest string, as in V8; a longer concatenation traps.
 const MAX_LENGTH: u32 = (1 << 30) - 25;
+/// Marks a `charCodeAt` in a loop until the loop's end (`loop_char_code`).
+const READ_MARK: char = '\u{1}';
+/// Marks the test of a loop that may have a `Counter` until the loop's end.
+pub(super) const TEST_MARK: &str = "\u{2}";
+/// The local holding the index of such a `charCodeAt`.
+const READ_INDEX: &str = "$read_index";
+
+/// The `charCodeAt`s on string locals in a loop being compiled: where the
+/// loop's code starts, and each mark with its local.
+pub(super) struct LoopReads {
+    pub(super) at: usize,
+    /// Each mark, its string local, and its index's local if the index is one.
+    pub(super) reads: Vec<(usize, String, Option<String>)>,
+    /// The loop's counter, once its body is known not to assign it.
+    pub(super) counter: Option<Counter>,
+    /// The test's code, in place of `TEST_MARK`, when the loop may have a counter.
+    pub(super) test: Option<String>,
+}
+
+/// The counter of `for (let i = c; i < s.length; i++)`, with `c` a
+/// non-negative literal and `s` a string local, in an integer version:
+/// `0 <= i < s.length` in the body, as long as the body assigns neither.
+pub(super) struct Counter {
+    pub(super) var: String,
+    pub(super) string: String,
+}
+
+/// Whether `code` sets the local `name`.
+pub(super) fn assigns(code: &str, name: &str) -> bool {
+    let mut words = code.split_whitespace();
+    while let Some(w) = words.next() {
+        if (w == "local.set" || w == "local.tee") && words.clone().next() == Some(name) {
+            return true;
+        }
+    }
+    false
+}
 
 impl Compiler<'_> {
     /// The string types, inside the module's recursive group.
@@ -82,6 +119,13 @@ impl Compiler<'_> {
         if &*name.sym != "charCodeAt" {
             return self.err(name.span, format!("string has no method `{}` yet", name.sym));
         }
+        self.char_code_index(func, c)?;
+        func.emit("call $str_code");
+        Ok(Ty::Num)
+    }
+
+    /// The index argument of `charCodeAt`, as an i32.
+    fn char_code_index(&mut self, func: &mut Func, c: &ast::CallExpr) -> R<()> {
         let [arg] = c.args.as_slice() else {
             return self.err(c.span, "`charCodeAt` takes 1 argument");
         };
@@ -92,8 +136,131 @@ impl Compiler<'_> {
             Ty::Num => func.emit("i32.trunc_sat_f64_s"),
             t => return self.err(arg.expr_span(), format!("an index must be a number, not {}", self.tn(t))),
         }
-        func.emit("call $str_code");
-        Ok(Ty::Num)
+        Ok(())
+    }
+
+    /// The counter of a `for` loop of the form `Counter` describes. Its init
+    /// has been compiled, so the counter is in scope.
+    pub(super) fn string_counter(&self, func: &Func, f: &ast::ForStmt) -> Option<Counter> {
+        use ast::{BinaryOp, Expr, UpdateOp};
+        if func.kind != Kind::Int {
+            return None;
+        }
+        let Some(ast::VarDeclOrExpr::VarDecl(v)) = &f.init else { return None };
+        let [d] = v.decls.as_slice() else { return None };
+        let ast::Pat::Ident(name) = &d.name else { return None };
+        if !super::int_literal(d.init.as_deref()?).is_some_and(|c| c >= 0) {
+            return None;
+        }
+        let (var, Ty::Int, _) = func.local(&name.id.sym)? else { return None };
+        let Expr::Bin(t) = super::strip(f.test.as_deref()?) else { return None };
+        let Expr::Ident(i) = super::strip(&t.left) else { return None };
+        let Expr::Member(m) = super::strip(&t.right) else { return None };
+        let (Expr::Ident(s), ast::MemberProp::Ident(p)) = (&*m.obj, &m.prop) else { return None };
+        let (string, Ty::Str, _) = func.local(&s.sym)? else { return None };
+        let Expr::Update(u) = super::strip(f.update.as_deref()?) else { return None };
+        let Expr::Ident(ui) = &*u.arg else { return None };
+        let same = i.sym == name.id.sym && ui.sym == name.id.sym;
+        (same && t.op == BinaryOp::Lt && &*p.sym == "length" && u.op == UpdateOp::PlusPlus)
+            .then_some(Counter { var, string })
+    }
+
+    /// `s.charCodeAt(i)` on a string local inside a loop: a mark, which the
+    /// loop's end replaces (`hoist_string_reads`), as it is only then known
+    /// whether the loop assigns `s`.
+    pub(super) fn loop_char_code(
+        &mut self,
+        func: &mut Func,
+        c: &ast::CallExpr,
+        m: &ast::MemberExpr,
+        name: &ast::IdentName,
+    ) -> R<Option<Ty>> {
+        if &*name.sym != "charCodeAt" || func.loops.is_empty() {
+            return Ok(None);
+        }
+        let ast::Expr::Ident(id) = &*m.obj else { return Ok(None) };
+        let Some((local, Ty::Str, _)) = func.local(&id.sym) else { return Ok(None) };
+        let index = match c.args.as_slice() {
+            [a] if a.spread.is_none() => match &*a.expr {
+                ast::Expr::Ident(i) => func.local(&i.sym).filter(|l| l.1 == Ty::Int).map(|l| l.0),
+                _ => None,
+            },
+            _ => None,
+        };
+        let before = std::mem::take(&mut func.code);
+        let done = self.char_code_index(func, c);
+        let index_code = std::mem::replace(&mut func.code, before);
+        done?;
+        if assigns(&index_code, &local) {
+            // The receiver is read before the index assigns it.
+            func.emit(&format!("local.get {local}"));
+            func.code.push_str(&index_code);
+            func.emit("call $str_code");
+            return Ok(Some(Ty::Num));
+        }
+        // Otherwise reading the receiver after the index changes nothing.
+        func.code.push_str(&index_code);
+        if !func.raw_locals.iter().any(|(l, _)| l == READ_INDEX) {
+            func.raw_locals.push((READ_INDEX.into(), "i32".into()));
+        }
+        func.emit(&format!("local.set {READ_INDEX}"));
+        let n = func.string_reads;
+        func.string_reads += 1;
+        func.emit(&format!("{READ_MARK}{n}{READ_MARK}"));
+        func.loops.last_mut().expect("checked above").reads.push((n, local, index));
+        Ok(Some(Ty::Num))
+    }
+
+    /// At the end of a loop: a string local the loop does not assign is
+    /// flattened once before it, and its `charCodeAt`s read the code units
+    /// directly; the others call `$str_code`.
+    pub(super) fn hoist_string_reads(&self, func: &mut Func, reads: LoopReads) {
+        if reads.reads.is_empty() && reads.test.is_none() {
+            return;
+        }
+        let mut code = func.code.split_off(reads.at);
+        let mut flats: Vec<(String, String)> = Vec::new();
+        let mut hoist = String::new();
+        if let Some(test) = &reads.test {
+            let test = match &reads.counter {
+                // The string is not assigned in the loop: its length is read once.
+                Some(c) => {
+                    let len = format!("$len{}", func.raw_locals.len());
+                    func.raw_locals.push((len.clone(), "i32".into()));
+                    let _ = writeln!(hoist, "local.get {}\nstruct.get $S 0\nlocal.set {len}", c.string);
+                    format!("local.get {}\nlocal.get {len}\ni32.lt_s", c.var)
+                }
+                None => test.trim_end().to_string(),
+            };
+            code = code.replacen(TEST_MARK, &test, 1);
+        }
+        for (n, local, index) in reads.reads {
+            let counted = reads.counter.as_ref().is_some_and(|c| c.string == local && Some(&c.var) == index.as_ref());
+            let units = if assigns(&code, &local) {
+                None
+            } else if let Some((_, u)) = flats.iter().find(|(s, _)| *s == local) {
+                Some(u.clone())
+            } else {
+                let u = format!("$flat{}", func.raw_locals.len());
+                func.raw_locals.push((u.clone(), "(ref null $U)".into()));
+                let _ = writeln!(hoist, "local.get {local}\ncall $str_flat\nlocal.set {u}");
+                flats.push((local.clone(), u.clone()));
+                Some(u)
+            };
+            let read = match units {
+                // In bounds: the counter is below the length of the same string.
+                Some(u) if counted => format!(
+                    "local.get {u}\nlocal.get {READ_INDEX}\narray.get_u $U\nf64.convert_i32_u"
+                ),
+                Some(u) => format!(
+                    "local.get {READ_INDEX}\nlocal.get {u}\narray.len\ni32.lt_u\nif (result f64)\nlocal.get {u}\nlocal.get {READ_INDEX}\narray.get_u $U\nf64.convert_i32_u\nelse\nf64.const nan\nend"
+                ),
+                None => format!("local.get {local}\nlocal.get {READ_INDEX}\ncall $str_code"),
+            };
+            code = code.replacen(&format!("{READ_MARK}{n}{READ_MARK}"), &read, 1);
+        }
+        func.code.push_str(&hoist);
+        func.code.push_str(&code);
     }
 
     /// The literals' data and getters, and the string runtime.

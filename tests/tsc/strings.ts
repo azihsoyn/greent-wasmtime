@@ -70,3 +70,68 @@ for (let i = 0; i < both.length; i += 997) {
   checksum += both.charCodeAt(i) * (i % 7);
 }
 console.log(checksum, both === (left + right) + (right + left), both === left + right + right + left + "x");
+
+// Reading strings in loops: counted loops, reads out of bounds, and loops
+// that assign the string or the counter.
+function sumCodes(s: string): number {
+  let t = 0;
+  for (let i = 0; i < s.length; i++) {
+    t += s.charCodeAt(i);
+  }
+  return t;
+}
+function pairs(s: string): number {
+  let t = 0;
+  for (let i = 0; i < s.length; i++) {
+    const next = s.charCodeAt(i + 1);
+    if (next === next) {
+      t += next - s.charCodeAt(i);
+    } else {
+      t += 1000;
+    }
+    if (s.charCodeAt(-1) === s.charCodeAt(-1)) {
+      t += 1;
+    }
+  }
+  return t;
+}
+function grows(s: string): number {
+  let t = 0;
+  for (let i = 0; i < 5; i++) {
+    s = s + "z";
+    t += s.charCodeAt(s.length - 1) + s.charCodeAt(i);
+  }
+  return t;
+}
+function skips(s: string): number {
+  let t = 0;
+  for (let i = 0; i < s.length; i++) {
+    if (s.charCodeAt(i) === 98) {
+      i += 2;
+    }
+    t += s.charCodeAt(i);
+  }
+  return t;
+}
+function nested(a: string, b: string): number {
+  let t = 0;
+  let i = 0;
+  while (i < a.length) {
+    for (let j = 0; j < b.length; j++) {
+      t += a.charCodeAt(i) * b.charCodeAt(j);
+    }
+    i++;
+  }
+  return t;
+}
+console.log(sumCodes(both), sumCodes(""), sumCodes(kana), pairs("abcab"), pairs(""));
+console.log(grows("ab"), skips("abcabcab"), nested(repeat("xy", 30), "pq"), nested("", "pq"));
+// The receiver is read before an index that assigns it.
+function order(s: string, t: string): number {
+  let sum = 0;
+  for (let i = 0; i < 3; i++) {
+    sum += s.charCodeAt((s = t, 0));
+  }
+  return sum;
+}
+console.log(order("a", "b"));
