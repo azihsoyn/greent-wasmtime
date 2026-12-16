@@ -61,3 +61,10 @@ fn arrays_match_node() {
 fn strings_match_node() {
     run("strings");
 }
+
+/// String methods (slice, indexOf, trim, repeat, ...), String.fromCharCode
+/// and comparison, with JavaScript's handling of odd arguments.
+#[test]
+fn string_methods_match_node() {
+    run("string-methods");
+}
