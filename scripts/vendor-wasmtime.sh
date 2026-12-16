@@ -172,4 +172,8 @@ apply . wasmtime-cranelift-inline-copy.patch
 # A collection traces a thread global's slot in the store context once,
 # not again as the instance's global, which would copy its object twice.
 apply . wasmtime-thread-global-roots.patch
+# Once collections keep finding the GC heap at one size, grow it first from
+# a third full instead of a half, so a large live set is not copied again at
+# every collection.
+apply . wasmtime-gc-steady-growth.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
