@@ -48,7 +48,7 @@ greent-tsc is written in Rust and parses with swc, so it can be built into green
 | 1 | Numbers and booleans | Done (#178). fib(30) × 4 takes 10.8 ms |
 | 2 | Integer versions | Done (#178). fib(30) × 4 takes 6.5 ms |
 | 3 | Classes | Done (#181). Richards takes 30.0–31.6 µs by default (since integer parameters; 34.4–35.7 µs with integer fields, 41.6–42.5 µs after #186, 84–109 µs before) |
-| 4 | Arrays and rope strings | In progress. Arrays have `push` and `pop`. Pushing, summing and popping 1M numbers, 20 times, takes 135 ms including startup (Bun 129 ms, Node 290 ms). Strings have concatenation, `length`, `charCodeAt` and `===`. Building a 1M-code-unit string by appending, reading it with `charCodeAt`, and concatenating and comparing short strings 200,000 times, 10 times over, takes 84 ms (Bun 51 ms, Node 225 ms). Reading a rope one code unit at a time is 1.6 times Bun |
+| 4 | Arrays and rope strings | In progress. Arrays have `push` and `pop`. Pushing, summing and popping 1M numbers, 20 times, takes 135 ms including startup (Bun 129 ms, Node 290 ms). Strings have concatenation, `length`, `charCodeAt` and `===`. Building a 1M-code-unit string by appending, reading it with `charCodeAt`, and concatenating and comparing short strings 200,000 times, 10 times over, takes 73 ms (Bun 52 ms, Node 234 ms). Building a 1M-code-unit rope and flattening it, 100 times, takes 197 ms (Bun 186 ms) |
 | 5 | Closures, unions, generics, exceptions, imports | |
 | 6 | Mixing the untyped parts with QuickJS | |
 | 7 | Running with `greent app.ts` | |
