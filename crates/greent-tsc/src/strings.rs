@@ -68,15 +68,19 @@ impl Compiler<'_> {
 
     /// The literal of these code units.
     pub(super) fn string_units(&mut self, func: &mut Func, units: Vec<u16>) -> Ty {
-        let i = match self.lits.iter().position(|u| *u == units) {
+        let i = self.lit_index(units);
+        func.emit(&format!("call $lit{i}"));
+        Ty::Str
+    }
+
+    fn lit_index(&mut self, units: Vec<u16>) -> usize {
+        match self.lits.iter().position(|u| *u == units) {
             Some(i) => i,
             None => {
                 self.lits.push(units);
                 self.lits.len() - 1
             }
-        };
-        func.emit(&format!("call $lit{i}"));
-        Ty::Str
+        }
     }
 
     /// The code units of `e` if it adds only string literals, as
@@ -94,13 +98,57 @@ impl Compiler<'_> {
         }
     }
 
-    /// `a + b` with string `a`; `b` must be a string too.
-    pub(super) fn string_add(&mut self, func: &mut Func, span: Span, r: Ty, code: String) -> R<Ty> {
-        if r != Ty::Str {
-            return self.err(span, format!("only strings can be added to strings yet, not {}", self.tn(r)));
-        }
+    /// `a + b` with string `a` or `b`; the other is turned into a string.
+    pub(super) fn string_add(&mut self, func: &mut Func, span: Span, l: Ty, r: Ty, code: String) -> R<Ty> {
+        self.to_string(func, span, l)?;
         func.code.push_str(&code);
+        self.to_string(func, span, r)?;
         func.emit("call $str_cat");
+        Ok(Ty::Str)
+    }
+
+    /// Turns the value of type `ty` on the stack into a string, as `String(v)`.
+    pub(super) fn to_string(&mut self, func: &mut Func, span: Span, ty: Ty) -> R<()> {
+        match ty {
+            Ty::Str => {}
+            Ty::Int => {
+                func.emit("f64.convert_i32_s");
+                self.call_str_fn(func, "$num_str");
+            }
+            Ty::Num => self.call_str_fn(func, "$num_str"),
+            Ty::Bool => {
+                let (yes, no) = (self.lit_index("true".encode_utf16().collect()), self.lit_index("false".encode_utf16().collect()));
+                func.emit(&format!("if (result (ref null $S))\ncall $lit{yes}\nelse\ncall $lit{no}\nend"));
+            }
+            t => return self.err(span, format!("{} cannot be turned into a string yet", self.tn(t))),
+        }
+        Ok(())
+    }
+
+    /// `` `a${b}c` ``: each part turned into a string and joined.
+    pub(super) fn template(&mut self, func: &mut Func, t: &ast::Tpl) -> R<Ty> {
+        let mut first = true;
+        for (i, q) in t.quasis.iter().enumerate() {
+            let units: Vec<u16> = match &q.cooked {
+                Some(c) => c.to_string_lossy().encode_utf16().collect(),
+                None => return self.err(q.span, "an invalid escape in a template"),
+            };
+            if !units.is_empty() || (first && t.exprs.is_empty()) {
+                self.string_units(func, units);
+                if !first {
+                    func.emit("call $str_cat");
+                }
+                first = false;
+            }
+            if let Some(e) = t.exprs.get(i) {
+                let ty = self.expr(func, e)?;
+                self.to_string(func, swc_common::Spanned::span(&**e), ty)?;
+                if !first {
+                    func.emit("call $str_cat");
+                }
+                first = false;
+            }
+        }
         Ok(Ty::Str)
     }
 
@@ -432,6 +480,10 @@ global.get $lit{i})
             if self.str_fns.contains(name) {
                 runtime.push_str(code);
             }
+        }
+        if self.str_fns.contains("$num_str") {
+            runtime.push_str(&super::numstr::code());
+            out.push_str(&super::numstr::pow10_data());
         }
         out.push_str(&runtime.replace("{FLAT_CONCAT_MAX}", &FLAT_CONCAT_MAX.to_string()).replace("{MAX_LENGTH}", &MAX_LENGTH.to_string()));
         out
@@ -854,6 +906,19 @@ const RUNTIME: &str = r#"
 /// String functions emitted only when used: name, the `EXTRA` functions it
 /// calls, and its code.
 const EXTRA: &[(&str, &[&str], &str)] = &[
+    // In numstr.rs.
+    ("$num_str", &[], ""),
+    ("$num_print", &["$num_str"], r#"
+;; console.log of a number: integers below 2^53 straight to the output, and
+;; -0 as "-0" (String(-0) is "0").
+(func $num_print (param $x f64)
+  (if (i32.and (f64.lt (f64.abs (local.get $x)) (f64.const 0x1p53)) (f64.eq (f64.trunc (local.get $x)) (local.get $x)))
+    (then
+      (if (i64.lt_s (i64.reinterpret_f64 (local.get $x)) (i64.const 0)) (then (call $rt_ch (i32.const 45))))
+      (call $rt_u64 (i64.trunc_f64_u (f64.abs (local.get $x))))
+      (return)))
+  (call $str_print (call $num_str (local.get $x))))
+"#),
     ("$str_sub", &[], r#"
 ;; A string of the code units [$a, $b) of $s; 0 <= $a <= $b <= its length.
 (func $str_sub (param $s (ref null $S)) (param $a i32) (param $b i32) (result (ref null $S))

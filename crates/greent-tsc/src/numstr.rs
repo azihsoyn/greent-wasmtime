@@ -1,0 +1,199 @@
+//! Number to string, as JavaScript's Number::toString: the shortest digits
+//! that read back as the same number (Schubfach, by Raffaello Giulietti),
+//! laid out as JavaScript does.
+
+use super::pow10::{K_MIN, POW10};
+
+/// The table of powers of ten as a passive data segment.
+pub(super) fn pow10_data() -> String {
+    let mut bytes = Vec::with_capacity(POW10.len() * 8);
+    for g in POW10 {
+        bytes.extend_from_slice(&g.to_le_bytes());
+    }
+    format!("(data $pow10 \"{}\")\n", super::escape(&bytes))
+}
+
+pub(super) fn code() -> String {
+    CODE.replace("{POW10_LEN}", &POW10.len().to_string()).replace("{K_MIN}", &K_MIN.to_string())
+}
+
+const CODE: &str = r#"
+(type $G (array i64))
+(global $pow10 (mut (ref null $G)) (ref.null none))
+
+;; The high 64 bits of the unsigned product of $a and $b.
+(func $mulhi (param $a i64) (param $b i64) (result i64)
+  (local $a0 i64) (local $a1 i64) (local $b0 i64) (local $b1 i64) (local $t i64) (local $w i64)
+  (local.set $a0 (i64.and (local.get $a) (i64.const 0xffffffff)))
+  (local.set $a1 (i64.shr_u (local.get $a) (i64.const 32)))
+  (local.set $b0 (i64.and (local.get $b) (i64.const 0xffffffff)))
+  (local.set $b1 (i64.shr_u (local.get $b) (i64.const 32)))
+  (local.set $t (i64.add (i64.mul (local.get $a1) (local.get $b0))
+                         (i64.shr_u (i64.mul (local.get $a0) (local.get $b0)) (i64.const 32))))
+  (local.set $w (i64.add (i64.and (local.get $t) (i64.const 0xffffffff))
+                         (i64.mul (local.get $a0) (local.get $b1))))
+  (i64.add (i64.add (i64.mul (local.get $a1) (local.get $b1)) (i64.shr_u (local.get $t) (i64.const 32)))
+           (i64.shr_u (local.get $w) (i64.const 32))))
+
+;; g * cp / 2^127 (g = $g1 * 2^63 + $g0), rounded to odd.
+(func $rop (param $g1 i64) (param $g0 i64) (param $cp i64) (result i64)
+  (local $z i64) (local $y1 i64)
+  (local.set $y1 (call $mulhi (local.get $g1) (local.get $cp)))
+  (local.set $z (i64.add (i64.shr_u (i64.mul (local.get $g1) (local.get $cp)) (i64.const 1))
+                         (call $mulhi (local.get $g0) (local.get $cp))))
+  (i64.or (i64.add (local.get $y1) (i64.shr_u (local.get $z) (i64.const 63)))
+          (i64.shr_u (i64.add (i64.and (local.get $z) (i64.const 0x7fffffffffffffff))
+                              (i64.const 0x7fffffffffffffff))
+                     (i64.const 63))))
+
+;; "-" if $neg, then $f * 10^$e (0 < $f < 10^17) as JavaScript writes it.
+(func $dec_str (param $f i64) (param $e i32) (param $neg i32) (result (ref null $S))
+  (local $k i32) (local $n i32) (local $len i32) (local $at i32) (local $dot i32) (local $x i64)
+  (local $u (ref null $U)) (local $i i32) (local $p i32) (local $ex i32)
+  ;; Drop trailing zeros, then count the digits.
+  (block $done (loop $strip
+    (br_if $done (i64.ne (i64.rem_u (local.get $f) (i64.const 10)) (i64.const 0)))
+    (local.set $f (i64.div_u (local.get $f) (i64.const 10)))
+    (local.set $e (i32.add (local.get $e) (i32.const 1)))
+    (br $strip)))
+  (local.set $x (local.get $f))
+  (loop $count
+    (local.set $k (i32.add (local.get $k) (i32.const 1)))
+    (local.set $x (i64.div_u (local.get $x) (i64.const 10)))
+    (br_if $count (i64.ne (local.get $x) (i64.const 0))))
+  ;; The decimal point is $n digits in.
+  (local.set $n (i32.add (local.get $e) (local.get $k)))
+  (local.set $dot (local.get $k))
+  (local.set $at (local.get $neg))
+  (if (i32.and (i32.le_s (local.get $k) (local.get $n)) (i32.le_s (local.get $n) (i32.const 21)))
+    (then (local.set $len (i32.add (local.get $neg) (local.get $n))))
+    (else (if (i32.and (i32.gt_s (local.get $n) (i32.const 0)) (i32.le_s (local.get $n) (i32.const 21)))
+      (then
+        (local.set $len (i32.add (i32.add (local.get $neg) (local.get $k)) (i32.const 1)))
+        (local.set $dot (local.get $n)))
+      (else (if (i32.and (i32.gt_s (local.get $n) (i32.const -6)) (i32.le_s (local.get $n) (i32.const 0)))
+        (then
+          (local.set $len (i32.add (i32.add (local.get $neg) (i32.const 2))
+                                   (i32.sub (local.get $k) (local.get $n))))
+          (local.set $at (i32.sub (i32.add (local.get $neg) (i32.const 2)) (local.get $n))))
+        (else
+          ;; d.ddde+x
+          (local.set $ex (i32.sub (local.get $n) (i32.const 1)))
+          (if (i32.lt_s (local.get $ex) (i32.const 0)) (then (local.set $ex (i32.sub (i32.const 0) (local.get $ex)))))
+          (local.set $len (i32.add (i32.add (local.get $neg) (local.get $k))
+                                   (i32.add (i32.gt_u (local.get $k) (i32.const 1)) (i32.const 3))))
+          (if (i32.ge_u (local.get $ex) (i32.const 10)) (then (local.set $len (i32.add (local.get $len) (i32.const 1)))))
+          (if (i32.ge_u (local.get $ex) (i32.const 100)) (then (local.set $len (i32.add (local.get $len) (i32.const 1)))))
+          (local.set $dot (i32.const 1))))))))
+  (local.set $u (array.new $U (i32.const 48) (local.get $len)))
+  (if (local.get $neg) (then (array.set $U (local.get $u) (i32.const 0) (i32.const 45))))
+  ;; "0." before a number below 1.
+  (if (i32.gt_s (local.get $at) (local.get $neg))
+    (then (array.set $U (local.get $u) (i32.add (local.get $neg) (i32.const 1)) (i32.const 46))))
+  (if (i32.lt_s (local.get $dot) (local.get $k))
+    (then (array.set $U (local.get $u) (i32.add (local.get $at) (local.get $dot)) (i32.const 46))))
+  ;; The digits, last first, one place on past the point.
+  (local.set $i (local.get $k))
+  (loop $digit
+    (local.set $i (i32.sub (local.get $i) (i32.const 1)))
+    (local.set $p (i32.add (local.get $at) (local.get $i)))
+    (if (i32.ge_s (local.get $i) (local.get $dot)) (then (local.set $p (i32.add (local.get $p) (i32.const 1)))))
+    (array.set $U (local.get $u) (local.get $p)
+      (i32.add (i32.const 48) (i32.wrap_i64 (i64.rem_u (local.get $f) (i64.const 10)))))
+    (local.set $f (i64.div_u (local.get $f) (i64.const 10)))
+    (br_if $digit (local.get $i)))
+  (if (i32.eq (local.get $dot) (i32.const 1)) (then (if (i32.or (i32.gt_s (local.get $n) (i32.const 21)) (i32.le_s (local.get $n) (i32.const -6)))
+    (then
+      ;; The exponent, from the end.
+      (local.set $p (i32.sub (local.get $len) (i32.const 1)))
+      (loop $exp
+        (array.set $U (local.get $u) (local.get $p) (i32.add (i32.const 48) (i32.rem_u (local.get $ex) (i32.const 10))))
+        (local.set $ex (i32.div_u (local.get $ex) (i32.const 10)))
+        (local.set $p (i32.sub (local.get $p) (i32.const 1)))
+        (br_if $exp (local.get $ex)))
+      (array.set $U (local.get $u) (local.get $p)
+        (select (i32.const 43) (i32.const 45) (i32.gt_s (local.get $n) (i32.const 0))))
+      (array.set $U (local.get $u) (i32.sub (local.get $p) (i32.const 1)) (i32.const 101))))))
+  (struct.new $S (local.get $len) (local.get $u) (ref.null none) (ref.null none)))
+
+;; String(v) for a number v.
+(func $num_str (param $v f64) (result (ref null $S))
+  (local $a f64) (local $neg i32) (local $bits i64) (local $t i64) (local $bq i32) (local $q i32)
+  (local $c i64) (local $out i64) (local $cb i64) (local $cbl i64) (local $cbr i64)
+  (local $k i32) (local $h i32) (local $g1 i64) (local $g0 i64) (local $vb i64) (local $vbl i64) (local $vbr i64)
+  (local $s i64) (local $sp10 i64) (local $tp10 i64) (local $s1 i64) (local $up i32) (local $wp i32) (local $cmp i64)
+  (if (f64.ne (local.get $v) (local.get $v))
+    (then (return (struct.new $S (i32.const 3) (array.new_fixed $U 3 (i32.const 78) (i32.const 97) (i32.const 78))
+                                 (ref.null none) (ref.null none)))))
+  (local.set $neg (f64.lt (local.get $v) (f64.const 0)))
+  (local.set $a (f64.abs (local.get $v)))
+  (if (f64.eq (local.get $a) (f64.const inf))
+    (then (return (struct.new $S (i32.add (i32.const 8) (local.get $neg))
+      (if (result (ref null $U)) (local.get $neg)
+        (then (array.new_fixed $U 9 (i32.const 45) (i32.const 73) (i32.const 110) (i32.const 102) (i32.const 105)
+                                    (i32.const 110) (i32.const 105) (i32.const 116) (i32.const 121)))
+        (else (array.new_fixed $U 8 (i32.const 73) (i32.const 110) (i32.const 102) (i32.const 105)
+                                    (i32.const 110) (i32.const 105) (i32.const 116) (i32.const 121))))
+      (ref.null none) (ref.null none)))))
+  (if (f64.eq (local.get $a) (f64.const 0))
+    (then (return (struct.new $S (i32.const 1) (array.new_fixed $U 1 (i32.const 48)) (ref.null none) (ref.null none)))))
+  ;; Integers below 2^53 are exact as they are.
+  (if (i32.and (f64.lt (local.get $a) (f64.const 0x1p53)) (f64.eq (f64.trunc (local.get $a)) (local.get $a)))
+    (then (return (call $dec_str (i64.trunc_f64_u (local.get $a)) (i32.const 0) (local.get $neg)))))
+  (local.set $bits (i64.reinterpret_f64 (local.get $a)))
+  (local.set $t (i64.and (local.get $bits) (i64.const 0xfffffffffffff)))
+  (local.set $bq (i32.wrap_i64 (i64.shr_u (local.get $bits) (i64.const 52))))
+  (if (local.get $bq)
+    (then
+      (local.set $q (i32.sub (local.get $bq) (i32.const 1075)))
+      (local.set $c (i64.or (i64.const 0x10000000000000) (local.get $t))))
+    (else
+      (local.set $q (i32.const -1074))
+      (local.set $c (local.get $t))))
+  (local.set $out (i64.and (local.get $c) (i64.const 1)))
+  (local.set $cb (i64.shl (local.get $c) (i64.const 2)))
+  (local.set $cbr (i64.add (local.get $cb) (i64.const 2)))
+  (if (i32.or (i64.ne (local.get $c) (i64.const 0x10000000000000)) (i32.eq (local.get $q) (i32.const -1074)))
+    (then
+      (local.set $cbl (i64.sub (local.get $cb) (i64.const 2)))
+      (local.set $k (i32.wrap_i64 (i64.shr_s (i64.mul (i64.extend_i32_s (local.get $q)) (i64.const 661971961083))
+                                             (i64.const 41)))))
+    (else
+      (local.set $cbl (i64.sub (local.get $cb) (i64.const 1)))
+      (local.set $k (i32.wrap_i64 (i64.shr_s (i64.add (i64.mul (i64.extend_i32_s (local.get $q)) (i64.const 661971961083))
+                                                      (i64.const -274743187321))
+                                             (i64.const 41))))))
+  (local.set $h (i32.add (i32.add (local.get $q)
+    (i32.wrap_i64 (i64.shr_s (i64.mul (i64.extend_i32_s (i32.sub (i32.const 0) (local.get $k))) (i64.const 913124641741))
+                             (i64.const 38))))
+    (i32.const 2)))
+  (if (ref.is_null (global.get $pow10))
+    (then (global.set $pow10 (array.new_data $G $pow10 (i32.const 0) (i32.const {POW10_LEN})))))
+  (local.set $g1 (array.get $G (global.get $pow10) (i32.shl (i32.sub (local.get $k) (i32.const {K_MIN})) (i32.const 1))))
+  (local.set $g0 (array.get $G (global.get $pow10)
+    (i32.add (i32.shl (i32.sub (local.get $k) (i32.const {K_MIN})) (i32.const 1)) (i32.const 1))))
+  (local.set $vb (call $rop (local.get $g1) (local.get $g0) (i64.shl (local.get $cb) (i64.extend_i32_u (local.get $h)))))
+  (local.set $vbl (call $rop (local.get $g1) (local.get $g0) (i64.shl (local.get $cbl) (i64.extend_i32_u (local.get $h)))))
+  (local.set $vbr (call $rop (local.get $g1) (local.get $g0) (i64.shl (local.get $cbr) (i64.extend_i32_u (local.get $h)))))
+  (local.set $s (i64.shr_s (local.get $vb) (i64.const 2)))
+  (if (i64.ge_s (local.get $s) (i64.const 10))
+    (then
+      (local.set $sp10 (i64.mul (i64.const 10) (call $mulhi (local.get $s) (i64.const 1844674407370955168))))
+      (local.set $tp10 (i64.add (local.get $sp10) (i64.const 10)))
+      (local.set $up (i64.le_s (i64.add (local.get $vbl) (local.get $out)) (i64.shl (local.get $sp10) (i64.const 2))))
+      (local.set $wp (i64.le_s (i64.add (i64.shl (local.get $tp10) (i64.const 2)) (local.get $out)) (local.get $vbr)))
+      (if (i32.ne (local.get $up) (local.get $wp))
+        (then (return (call $dec_str (select (local.get $sp10) (local.get $tp10) (local.get $up))
+                                     (local.get $k) (local.get $neg)))))))
+  (local.set $s1 (i64.add (local.get $s) (i64.const 1)))
+  (local.set $up (i64.le_s (i64.add (local.get $vbl) (local.get $out)) (i64.shl (local.get $s) (i64.const 2))))
+  (local.set $wp (i64.le_s (i64.add (i64.shl (local.get $s1) (i64.const 2)) (local.get $out)) (local.get $vbr)))
+  (if (i32.ne (local.get $up) (local.get $wp))
+    (then (return (call $dec_str (select (local.get $s) (local.get $s1) (local.get $up)) (local.get $k) (local.get $neg)))))
+  (local.set $cmp (i64.sub (local.get $vb) (i64.shl (i64.add (local.get $s) (local.get $s1)) (i64.const 1))))
+  (call $dec_str
+    (select (local.get $s) (local.get $s1)
+      (i32.or (i64.lt_s (local.get $cmp) (i64.const 0))
+              (i32.and (i64.eqz (local.get $cmp)) (i64.eqz (i64.and (local.get $s) (i64.const 1))))))
+    (local.get $k) (local.get $neg)))
+"#;

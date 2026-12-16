@@ -34,6 +34,8 @@ use swc_ecma_ast as ast;
 use swc_ecma_parser::{Parser, StringInput, Syntax, TsSyntax};
 
 mod classes;
+mod numstr;
+mod pow10;
 mod strings;
 
 use classes::Place;
@@ -1093,8 +1095,11 @@ impl<'a> Compiler<'a> {
                 continue;
             }
             match self.expr(func, &arg.expr)? {
-                Ty::Int => func.emit("f64.convert_i32_s\ncall $rt_num"),
-                Ty::Num => func.emit("call $rt_num"),
+                Ty::Int => func.emit("call $rt_int"),
+                Ty::Num => {
+                    self.use_str_fn("$num_print");
+                    func.emit("call $num_print");
+                }
                 Ty::Bool => func.emit("call $rt_bool"),
                 Ty::Str => func.emit("call $str_print"),
                 _ => {
@@ -1116,6 +1121,7 @@ impl<'a> Compiler<'a> {
         match e {
             E::Lit(ast::Lit::Num(n)) => Ok(Self::number(func, n.value)),
             E::Lit(ast::Lit::Str(s)) => Ok(self.string_lit(func, s)),
+            E::Tpl(t) => self.template(func, t),
             E::Lit(ast::Lit::Bool(b)) => {
                 func.emit(if b.value { "i32.const 1" } else { "i32.const 0" });
                 Ok(Ty::Bool)
@@ -1266,8 +1272,8 @@ impl<'a> Compiler<'a> {
     ) -> R<Ty> {
         use ast::BinaryOp as B;
         let (r, code) = self.aside(func, right)?;
-        if op == B::Add && l == Ty::Str {
-            return self.string_add(func, span, r, code);
+        if op == B::Add && (l == Ty::Str || r == Ty::Str) {
+            return self.string_add(func, span, l, r, code);
         }
         if !(l.numeric() && r.numeric()) {
             return self.err(
@@ -1935,7 +1941,7 @@ mod tests {
         );
         fails("const o = { a: 1 };", "not supported yet");
         fails("let s = 'x'.split(',');", "string has no method `split` yet");
-        fails("let s = 'x' + 1;", "only strings can be added to strings yet, not number");
+        fails("let s = 'x' + null;", "cannot be turned into a string yet");
         fails("missing();", "`missing` is not a function");
     }
 }

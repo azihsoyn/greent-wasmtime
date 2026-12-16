@@ -68,3 +68,10 @@ fn strings_match_node() {
 fn string_methods_match_node() {
     run("string-methods");
 }
+
+/// Numbers to strings: template literals, + with a string and console.log,
+/// with the shortest digits that read back, as JavaScript writes them.
+#[test]
+fn number_strings_match_node() {
+    run("number-strings");
+}
