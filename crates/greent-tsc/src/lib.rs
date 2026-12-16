@@ -1940,7 +1940,7 @@ mod tests {
             "expected number, found boolean",
         );
         fails("const o = { a: 1 };", "not supported yet");
-        fails("let s = 'x'.split(',');", "string has no method `split` yet");
+        fails("let s = 'x'.padStart(3);", "string has no method `padStart` yet");
         fails("let s = 'x' + null;", "cannot be turned into a string yet");
         fails("missing();", "`missing` is not a function");
     }

@@ -48,7 +48,7 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 | 1 | 数と真偽値 | 済（#178）。fib(30) × 4 は 10.8 ms |
 | 2 | 整数版 | 済（#178）。fib(30) × 4 は 6.5 ms |
 | 3 | クラス | 済（#181）。Richards は既定で 30.0〜31.6 µs（整数の引数以降。整数のフィールドで 34.4〜35.7 µs、#186 で 41.6〜42.5 µs、それまでは 84〜109 µs） |
-| 4 | 配列と rope 文字列 | 途中。配列の `push`・`pop` は済。100 万個の `push`・合計・`pop` × 20 は起動込みで 135 ms（Bun 129 ms、Node 290 ms）。文字列は連結・`length`・`charCodeAt`・`===`・大小比較、メソッドの `slice`・`substring`・`charAt`・`indexOf`・`lastIndexOf`・`includes`・`startsWith`・`endsWith`・`repeat`・`trim`・`trimStart`・`trimEnd`・`concat`、`String.fromCharCode`、テンプレート文字列、数値と文字列の `+` まで済。数値は JavaScript と同じ、読み戻して同じ値になる最短の桁で書く（`console.log` も同じ）。100 万文字の連結と `charCodeAt` での読み出し、短い文字列の連結と比較 20 万回を × 10 で 73 ms（Bun 52 ms、Node 234 ms）。100 万文字の rope を作って平坦化する × 100 は 197 ms（Bun 186 ms） |
+| 4 | 配列と rope 文字列 | 途中。配列の `push`・`pop` は済。100 万個の `push`・合計・`pop` × 20 は起動込みで 135 ms（Bun 129 ms、Node 290 ms）。文字列は連結・`length`・`charCodeAt`・`===`・大小比較、メソッドの `slice`・`substring`・`charAt`・`indexOf`・`lastIndexOf`・`includes`・`startsWith`・`endsWith`・`repeat`・`trim`・`trimStart`・`trimEnd`・`concat`・`split`、`String.fromCharCode`、テンプレート文字列、数値と文字列の `+` まで済。数値は JavaScript と同じ、読み戻して同じ値になる最短の桁で書く（`console.log` も同じ）。100 万文字の連結と `charCodeAt` での読み出し、短い文字列の連結と比較 20 万回を × 10 で 73 ms（Bun 52 ms、Node 234 ms）。100 万文字の rope を作って平坦化する × 100 は 197 ms（Bun 186 ms） |
 | 5 | クロージャ・union・ジェネリクス・例外・import | |
 | 6 | 型の無い部分を QuickJS と混ぜる | |
 | 7 | `greent app.ts` で動かす | |

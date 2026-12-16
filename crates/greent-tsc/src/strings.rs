@@ -176,6 +176,7 @@ impl Compiler<'_> {
             "slice" | "substring" => (0, 2),
             "indexOf" | "lastIndexOf" | "includes" | "startsWith" | "endsWith" => (1, 2),
             "trim" | "trimStart" | "trimEnd" => (0, 0),
+            "split" => (0, 2),
             "concat" => (0, usize::MAX),
             _ => return self.err(name.span, format!("string has no method `{method}` yet")),
         };
@@ -228,6 +229,22 @@ impl Compiler<'_> {
                     }
                     _ => Ty::Bool,
                 })
+            }
+            "split" => {
+                let ty = self.array(Ty::Str);
+                let Ty::Arr(k) = ty else { unreachable!() };
+                let Some(sep) = args.first() else {
+                    // No separator: the whole string, alone.
+                    func.emit(&format!("array.new_fixed $A{k} 1"));
+                    if self.grows(k) {
+                        func.emit(&format!("i32.const 1\nstruct.new $V{k}"));
+                    }
+                    return Ok(ty);
+                };
+                self.str_arg(func, sep)?;
+                num(self, func, 1, "4294967295")?;
+                self.call_str_fn(func, "$str_split");
+                Ok(ty)
             }
             "repeat" => {
                 num(self, func, 0, "0")?;
@@ -292,6 +309,60 @@ impl Compiler<'_> {
     fn call_str_fn(&mut self, func: &mut Func, name: &'static str) {
         self.use_str_fn(name);
         func.emit(&format!("call {name}"));
+    }
+
+    /// `s.split(sep, limit)` for a string `sep`, into an array of strings
+    /// (a growable one if string arrays grow).
+    fn split_fn(&self) -> String {
+        let Ty::Arr(k) = self.array(Ty::Str) else { unreachable!() };
+        let (result, wrap) = if self.grows(k) {
+            (format!("(ref null $V{k})"), format!("(struct.new $V{k} (local.get $a) (array.len (local.get $a)))"))
+        } else {
+            (format!("(ref null $A{k})"), "(local.get $a)".to_string())
+        };
+        format!(
+            r#"
+(func $str_split (param $s (ref null $S)) (param $sep (ref null $S)) (param $lim f64) (result {result})
+  (local $max i32) (local $len i32) (local $m i32) (local $count i32) (local $at i32) (local $i i32) (local $next i32)
+  (local $a (ref $A{k}))
+  (local.set $max (call $rt_toint32 (local.get $lim)))
+  (local.set $len (struct.get $S 0 (local.get $s)))
+  (local.set $m (struct.get $S 0 (local.get $sep)))
+  (if (i32.eqz (local.get $m))
+    (then
+      ;; Each code unit alone.
+      (local.set $count (select (local.get $len) (local.get $max) (i32.lt_u (local.get $len) (local.get $max))))
+      (local.set $a (array.new_default $A{k} (local.get $count)))
+      (block $done (loop $l
+        (br_if $done (i32.ge_u (local.get $i) (local.get $count)))
+        (array.set $A{k} (local.get $a) (local.get $i)
+          (call $str_sub (local.get $s) (local.get $i) (i32.add (local.get $i) (i32.const 1))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $l)))
+      (return {wrap})))
+  ;; Count the pieces, then cut them.
+  (if (local.get $max) (then
+    (local.set $count (i32.const 1))
+    (block $done (loop $l
+      (br_if $done (i32.ge_u (local.get $count) (local.get $max)))
+      (local.set $next (call $str_index (local.get $s) (local.get $sep) (f64.convert_i32_u (local.get $at))))
+      (br_if $done (i32.lt_s (local.get $next) (i32.const 0)))
+      (local.set $count (i32.add (local.get $count) (i32.const 1)))
+      (local.set $at (i32.add (local.get $next) (local.get $m)))
+      (br $l)))))
+  (local.set $a (array.new_default $A{k} (local.get $count)))
+  (local.set $at (i32.const 0))
+  (block $done (loop $l
+    (br_if $done (i32.ge_u (local.get $i) (local.get $count)))
+    (local.set $next (call $str_index (local.get $s) (local.get $sep) (f64.convert_i32_u (local.get $at))))
+    (if (i32.lt_s (local.get $next) (i32.const 0)) (then (local.set $next (local.get $len))))
+    (array.set $A{k} (local.get $a) (local.get $i) (call $str_sub (local.get $s) (local.get $at) (local.get $next)))
+    (local.set $at (i32.add (local.get $next) (local.get $m)))
+    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+    (br $l)))
+  {wrap})
+"#
+        )
     }
 
     /// Emits `name` of `EXTRA`, and what it calls, with the runtime.
@@ -480,6 +551,9 @@ global.get $lit{i})
             if self.str_fns.contains(name) {
                 runtime.push_str(code);
             }
+        }
+        if self.str_fns.contains("$str_split") {
+            runtime.push_str(&self.split_fn());
         }
         if self.str_fns.contains("$num_str") {
             runtime.push_str(&super::numstr::code());
@@ -908,6 +982,8 @@ const RUNTIME: &str = r#"
 const EXTRA: &[(&str, &[&str], &str)] = &[
     // In numstr.rs.
     ("$num_str", &[], ""),
+    // Made by split_fn, for the type of string arrays.
+    ("$str_split", &["$str_index", "$str_sub"], ""),
     ("$num_print", &["$num_str"], r#"
 ;; console.log of a number: integers below 2^53 straight to the output, and
 ;; -0 as "-0" (String(-0) is "0").

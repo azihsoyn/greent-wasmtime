@@ -75,3 +75,10 @@ fn string_methods_match_node() {
 fn number_strings_match_node() {
     run("number-strings");
 }
+
+/// split: by a string separator, an empty one, with a limit, and into an
+/// array of strings that grows afterwards.
+#[test]
+fn string_split_matches_node() {
+    run("string-split");
+}
