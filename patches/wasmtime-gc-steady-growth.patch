@@ -1,22 +1,24 @@
 diff --git a/crates/wasmtime/src/runtime/store/gc.rs b/crates/wasmtime/src/runtime/store/gc.rs
-index f004305..1b562fa 100644
+index f004305..1c6de61 100644
 --- a/crates/wasmtime/src/runtime/store/gc.rs
 +++ b/crates/wasmtime/src/runtime/store/gc.rs
-@@ -558,8 +558,12 @@ impl StoreOpaque {
+@@ -558,8 +558,14 @@ impl StoreOpaque {
                      let last_gc_heap_usage = store.gc_store.as_deref().map_or(0, |gc_store| {
                          gc_store.last_post_gc_allocated_bytes.unwrap_or(0)
                      });
-+                    let steady = store
-+                        .gc_store
-+                        .as_deref()
-+                        .is_some_and(|gc_store| gc_store.collections_at_capacity >= STEADY_COLLECTIONS);
++                    // A shared heap cannot grow: keep collecting first, as
++                    // upstream does, and retry after a failed growth.
++                    let steady = store.gc_store.as_deref().is_some_and(|gc_store| {
++                        gc_store.collections_at_capacity >= STEADY_COLLECTIONS
++                            && !gc_store.gc_heap.get().is_shared()
++                    });
  
 -                    if should_collect_first(bytes_needed, allocatable_bytes, last_gc_heap_usage) {
 +                    if should_collect_first(bytes_needed, allocatable_bytes, last_gc_heap_usage, steady) {
                          log::trace!(
                              "Collecting first, then retrying; growing GC heap if collecting didn't \
                               free up enough space, then retrying again"
-@@ -1404,6 +1408,13 @@ impl<'a> WithoutGcZealAllocCounter<'a> {
+@@ -1404,6 +1410,13 @@ impl<'a> WithoutGcZealAllocCounter<'a> {
      }
  }
  
@@ -30,7 +32,7 @@ index f004305..1b562fa 100644
  /// Given that we've hit a `GcHeapOutOfMemory` error, should we try freeing up
  /// space by collecting first or by growing the GC heap first?
  ///
-@@ -1418,6 +1429,7 @@ fn should_collect_first(
+@@ -1418,6 +1431,7 @@ fn should_collect_first(
      bytes_needed: u64,
      allocatable_bytes: usize,
      last_gc_heap_usage: usize,
@@ -38,7 +40,7 @@ index f004305..1b562fa 100644
  ) -> bool {
      debug_assert!(last_gc_heap_usage <= allocatable_bytes);
  
-@@ -1461,7 +1473,13 @@ fn should_collect_first(
+@@ -1461,7 +1475,13 @@ fn should_collect_first(
      // GC heap growth (and its space overhead), only prefer growing first if the
      // predicted GC heap utilization is greater than half of the bytes that can
      // be allocated into the heap before a collection is required.
@@ -53,7 +55,7 @@ index f004305..1b562fa 100644
  }
  
  #[cfg(test)]
-@@ -1473,13 +1491,13 @@ mod tests {
+@@ -1473,13 +1493,13 @@ mod tests {
      fn test_should_collect_first() {
          // No GC heap yet special case.
          for bytes_needed in 0..256 {
@@ -69,7 +71,7 @@ index f004305..1b562fa 100644
              }
          }
  
-@@ -1489,21 +1507,27 @@ mod tests {
+@@ -1489,21 +1509,27 @@ mod tests {
          // Allocation size larger than `isize::MAX` --> will never succeed, do
          // not bother collecting.
          assert_eq!(
