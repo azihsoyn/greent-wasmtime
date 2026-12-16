@@ -37,6 +37,7 @@ mod classes;
 mod strings;
 
 use classes::Place;
+use strings::{Counter, LoopReads};
 
 const RUNTIME: &str = include_str!("runtime.wat");
 /// Where string literals start in memory (after the runtime's own data).
@@ -234,6 +235,12 @@ struct Func {
     scopes: Vec<HashMap<String, (String, Ty, Slot)>>,
     labels: Vec<Label>,
     bounds: Vec<Bound>,
+    /// The loops being compiled, innermost last (`strings.rs`).
+    loops: Vec<LoopReads>,
+    /// Locals whose types `Ty` has no name for: `(name, wasm type)`.
+    raw_locals: Vec<(String, String)>,
+    /// How many `charCodeAt`s in loops have been compiled.
+    string_reads: usize,
     code: String,
 }
 
@@ -250,6 +257,9 @@ impl Func {
             scopes: vec![HashMap::new()],
             labels: Vec::new(),
             bounds: Vec::new(),
+            loops: Vec::new(),
+            raw_locals: Vec::new(),
+            string_reads: 0,
             code: String::new(),
         }
     }
@@ -723,7 +733,7 @@ impl<'a> Compiler<'a> {
                     func.bounds.extend(no);
                 }
             }
-            S::While(w) => self.lp(func, None, Some(&w.test), None, &w.body)?,
+            S::While(w) => self.lp(func, None, Some(&w.test), None, &w.body, None)?,
             S::For(f) => {
                 func.scopes.push(HashMap::new());
                 match &f.init {
@@ -733,10 +743,11 @@ impl<'a> Compiler<'a> {
                     Some(ast::VarDeclOrExpr::Expr(e)) => self.effect(func, e)?,
                     None => {}
                 }
-                self.lp(func, None, f.test.as_deref(), f.update.as_deref(), &f.body)?;
+                let counter = self.string_counter(func, f);
+                self.lp(func, None, f.test.as_deref(), f.update.as_deref(), &f.body, counter)?;
                 func.scopes.pop();
             }
-            S::DoWhile(d) => self.lp(func, Some(&d.test), None, None, &d.body)?,
+            S::DoWhile(d) => self.lp(func, Some(&d.test), None, None, &d.body, None)?,
             S::Break(b) => {
                 if b.label.is_some() {
                     return self.err(b.span, "labels are not supported yet");
@@ -770,24 +781,47 @@ impl<'a> Compiler<'a> {
         test: Option<&ast::Expr>,
         update: Option<&ast::Expr>,
         body: &ast::Stmt,
+        counter: Option<Counter>,
     ) -> R<()> {
+        let at = func.code.len();
+        func.loops.push(LoopReads { at, reads: Vec::new(), counter: None, test: None });
         func.emit("block");
         func.labels.push(Label::Break);
         func.emit("loop");
         func.labels.push(Label::Other);
         if let Some(t) = test {
-            self.cond(func, t)?;
+            if counter.is_some() {
+                // A mark, until the body shows whether the length can be read once.
+                let before = std::mem::take(&mut func.code);
+                let done = self.cond(func, t);
+                let code = std::mem::replace(&mut func.code, before);
+                done?;
+                func.emit(strings::TEST_MARK);
+                func.loops.last_mut().expect("pushed above").test = Some(code);
+            } else {
+                self.cond(func, t)?;
+            }
             func.emit("i32.eqz");
             func.emit("br_if 1");
         }
         func.emit("block");
         func.labels.push(Label::Continue);
+        let body_at = func.code.len();
         self.stmt(func, body)?;
         func.labels.pop();
         func.emit("end");
-        if let Some(u) = update {
-            self.effect(func, u)?;
+        // The counter holds only while the body assigns neither it nor the string.
+        let counter = counter.filter(|c| {
+            let body = &func.code[body_at..];
+            !strings::assigns(body, &c.var) && !strings::assigns(body, &c.string)
+        });
+        match (update, &counter) {
+            // 0 <= i < s.length <= MAX_LENGTH, so `i + 1` fits an i32.
+            (Some(_), Some(c)) => func.emit(&format!("local.get {v}\ni32.const 1\ni32.add\nlocal.set {v}", v = c.var)),
+            (Some(u), None) => self.effect(func, u)?,
+            (None, _) => {}
         }
+        func.loops.last_mut().expect("pushed above").counter = counter;
         match post_test {
             Some(t) => {
                 self.cond(func, t)?;
@@ -799,6 +833,8 @@ impl<'a> Compiler<'a> {
         func.emit("end");
         func.labels.pop();
         func.emit("end");
+        let reads = func.loops.pop().expect("pushed above");
+        self.hoist_string_reads(func, reads);
         Ok(())
     }
 
@@ -1760,6 +1796,9 @@ impl Compiler<'_> {
         out.push('\n');
         for (l, ty) in &func.locals {
             let _ = writeln!(out, "(local {l} {})", self.wt(*ty));
+        }
+        for (l, ty) in &func.raw_locals {
+            let _ = writeln!(out, "(local {l} {ty})");
         }
         if func.kind == Kind::Int {
             out.push_str("(local $t64 i64) (local $ta i32) (local $tb i32)\n");
