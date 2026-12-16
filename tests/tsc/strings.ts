@@ -59,3 +59,14 @@ for (let i = 0; i < names.length; i++) {
   joined = joined + new Named(names[i]).name;
 }
 console.log(joined, names.length);
+
+// Ropes joined to ropes: flattening walks right children that are ropes too.
+const left = repeat("ab", 20000);
+const right = repeat("cd", 20000);
+const both = (left + right) + (right + left);
+console.log(both.length, both.charCodeAt(39999), both.charCodeAt(40000), both.charCodeAt(80000), both.charCodeAt(159999));
+let checksum = 0;
+for (let i = 0; i < both.length; i += 997) {
+  checksum += both.charCodeAt(i) * (i % 7);
+}
+console.log(checksum, both === (left + right) + (right + left), both === left + right + right + left + "x");

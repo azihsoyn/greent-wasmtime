@@ -144,95 +144,115 @@ impl ExprSpan for ast::ExprOrSpread {
 
 const RUNTIME: &str = r#"
 ;; The code units of $s, flattening it first: a walk with a stack of its own,
-;; so ropes of any depth flatten.
+;; so ropes of any depth flatten, filling from the end.
 (func $str_flat (param $s (ref null $S)) (result (ref $U))
   (local $out (ref null $U)) (local $f (ref null $U)) (local $stack (ref null $SS))
   (local $big (ref null $SS)) (local $sp i32) (local $pos i32) (local $t (ref null $S))
+  (local $r (ref null $S)) (local $n i32)
   block $done (result (ref $U))
     local.get $s
     struct.get $S 1
     br_on_non_null $done
     local.get $s
     struct.get $S 0
+    local.tee $pos
     array.new_default $U
     local.set $out
-    i32.const 8
-    array.new_default $SS
-    local.tee $stack
-    i32.const 0
     local.get $s
-    array.set $SS
-    i32.const 1
-    local.set $sp
-    block $empty
-      loop $next
+    local.set $t
+    ;; Appending makes ropes deep on the left; filling from the end walks
+    ;; them without the stack, which holds only left children whose right
+    ;; sibling is a node too.
+    block $finished
+      loop $walk
+        local.get $t
+        struct.get $S 1
+        local.tee $f
+        ref.is_null
+        if
+          local.get $t
+          struct.get $S 3
+          local.tee $r
+          struct.get $S 1
+          local.tee $f
+          ref.is_null
+          if
+            local.get $stack
+            ref.is_null
+            if
+              i32.const 8
+              array.new_default $SS
+              local.set $stack
+            end
+            local.get $sp
+            local.get $stack
+            array.len
+            i32.eq
+            if
+              local.get $sp
+              i32.const 1
+              i32.shl
+              array.new_default $SS
+              local.tee $big
+              i32.const 0
+              local.get $stack
+              i32.const 0
+              local.get $sp
+              array.copy $SS $SS
+              local.get $big
+              local.set $stack
+            end
+            local.get $stack
+            local.get $sp
+            local.get $t
+            struct.get $S 2
+            array.set $SS
+            local.get $sp
+            i32.const 1
+            i32.add
+            local.set $sp
+            local.get $r
+            local.set $t
+            br $walk
+          end
+          local.get $out
+          local.get $pos
+          local.get $r
+          struct.get $S 0
+          local.tee $n
+          i32.sub
+          local.tee $pos
+          local.get $f
+          i32.const 0
+          local.get $n
+          array.copy $U $U
+          local.get $t
+          struct.get $S 2
+          local.set $t
+          br $walk
+        end
+        local.get $out
+        local.get $pos
+        local.get $t
+        struct.get $S 0
+        local.tee $n
+        i32.sub
+        local.tee $pos
+        local.get $f
+        i32.const 0
+        local.get $n
+        array.copy $U $U
         local.get $sp
         i32.eqz
-        br_if $empty
+        br_if $finished
         local.get $stack
         local.get $sp
         i32.const 1
         i32.sub
         local.tee $sp
         array.get $SS
-        local.tee $t
-        struct.get $S 1
-        local.tee $f
-        ref.is_null
-        if
-          local.get $sp
-          i32.const 2
-          i32.add
-          local.get $stack
-          array.len
-          i32.gt_u
-          if
-            local.get $stack
-            array.len
-            i32.const 1
-            i32.shl
-            array.new_default $SS
-            local.tee $big
-            i32.const 0
-            local.get $stack
-            i32.const 0
-            local.get $sp
-            array.copy $SS $SS
-            local.get $big
-            local.set $stack
-          end
-          ;; Right below left, so the left one is copied first.
-          local.get $stack
-          local.get $sp
-          local.get $t
-          struct.get $S 3
-          array.set $SS
-          local.get $stack
-          local.get $sp
-          i32.const 1
-          i32.add
-          local.get $t
-          struct.get $S 2
-          array.set $SS
-          local.get $sp
-          i32.const 2
-          i32.add
-          local.set $sp
-        else
-          local.get $out
-          local.get $pos
-          local.get $f
-          i32.const 0
-          local.get $t
-          struct.get $S 0
-          array.copy $U $U
-          local.get $pos
-          local.get $t
-          struct.get $S 0
-          i32.add
-          local.set $pos
-        end
-        br $next
+        local.set $t
+        br $walk
       end
     end
     local.get $s
