@@ -54,3 +54,10 @@ fn params_match_node() {
 fn arrays_match_node() {
     run("arrays");
 }
+
+/// Strings: concatenation builds a rope once the result is longer than 16
+/// code units; length, charCodeAt, equality, truthiness and printing read it.
+#[test]
+fn strings_match_node() {
+    run("strings");
+}

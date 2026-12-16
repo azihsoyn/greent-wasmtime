@@ -14,6 +14,11 @@
 //! `push` or `pop` on that type, a struct of a backing array and a length.
 //! Reading past the end and popping an empty array trap.
 //!
+//! A `string` is a UTF-16 rope: `+` copies results of up to 16 code units
+//! and otherwise makes a node, flattened in place when its code units are
+//! first needed. Strings have `length`, `charCodeAt`, `===` and `+=`; adding
+//! only string literals makes one literal at compile time.
+//!
 //! A function without side effects also gets an integer version, where a
 //! `number` that only ever holds integers is an i32. When an integer result
 //! would overflow or be -0, the integer version throws, and the caller runs
@@ -29,6 +34,7 @@ use swc_ecma_ast as ast;
 use swc_ecma_parser::{Parser, StringInput, Syntax, TsSyntax};
 
 mod classes;
+mod strings;
 
 use classes::Place;
 
@@ -51,6 +57,8 @@ enum Ty {
     Obj(usize),
     /// An array (an index into `Compiler::arrays`, its element type), or null.
     Arr(usize),
+    /// A string (`strings.rs`); never null.
+    Str,
 }
 
 impl Ty {
@@ -59,7 +67,7 @@ impl Ty {
     }
 
     fn is_ref(self) -> bool {
-        matches!(self, Ty::Null | Ty::Obj(_) | Ty::Arr(_))
+        matches!(self, Ty::Null | Ty::Obj(_) | Ty::Arr(_) | Ty::Str)
     }
 }
 
@@ -116,6 +124,7 @@ pub fn compile_to_wat(filename: &str, source: &str) -> Result<String, String> {
             class_ids: HashMap::new(),
             arrays: RefCell::new(Vec::new()),
             dispatch: BTreeSet::new(),
+            lits: Vec::new(),
             consts: HashMap::new(),
         };
         let out = c.module(&module)?;
@@ -178,6 +187,8 @@ struct Compiler<'a> {
     fns: HashMap<String, Sig>,
     globals: HashMap<String, Ty>,
     strings: Vec<u8>,
+    /// String values' literals, as UTF-16 (`strings.rs`).
+    lits: Vec<Vec<u16>>,
     spec: Spec,
 }
 
@@ -379,6 +390,7 @@ impl<'a> Compiler<'a> {
             out.push_str(&self.dispatcher(c, &m));
         }
         out.push_str(&self.array_helpers());
+        out.push_str(&self.string_runtime());
         // Types last: arrays are added as they are met.
         let mut out = format!("(module\n{}{out}", self.types());
         if STRING_BASE as usize + self.strings.len() > STRING_LIMIT as usize {
@@ -818,6 +830,8 @@ impl<'a> Compiler<'a> {
             // A non-zero i32 is true.
             Ty::Bool | Ty::Int => {}
             Ty::Null | Ty::Obj(_) | Ty::Arr(_) => func.emit("ref.is_null\ni32.eqz"),
+            // A string is true unless it is empty.
+            Ty::Str => func.emit("struct.get $S 0\ni32.const 0\ni32.ne"),
             Ty::Num => {
                 func.emit("f64.abs");
                 func.emit("f64.const 0");
@@ -898,7 +912,9 @@ impl<'a> Compiler<'a> {
             }
             None => self.expr_hint(func, &a.right, Some(ty))?,
             Some(op) => {
-                self.check(a.left.span(), Ty::Num, ty)?;
+                if !(ty == Ty::Str && op == ast::BinaryOp::Add) {
+                    self.check(a.left.span(), Ty::Num, ty)?;
+                }
                 Self::place_get(func, &place);
                 self.arith(func, a.span, op, ty, None, &a.right)?
             }
@@ -1041,6 +1057,7 @@ impl<'a> Compiler<'a> {
                 Ty::Int => func.emit("f64.convert_i32_s\ncall $rt_num"),
                 Ty::Num => func.emit("call $rt_num"),
                 Ty::Bool => func.emit("call $rt_bool"),
+                Ty::Str => func.emit("call $str_print"),
                 _ => {
                     return self.err(
                         arg.span(),
@@ -1059,6 +1076,7 @@ impl<'a> Compiler<'a> {
         use ast::Expr as E;
         match e {
             E::Lit(ast::Lit::Num(n)) => Ok(Self::number(func, n.value)),
+            E::Lit(ast::Lit::Str(s)) => Ok(self.string_lit(func, s)),
             E::Lit(ast::Lit::Bool(b)) => {
                 func.emit(if b.value { "i32.const 1" } else { "i32.const 0" });
                 Ok(Ty::Bool)
@@ -1091,7 +1109,10 @@ impl<'a> Compiler<'a> {
             E::Assign(a) => self.assign(func, a, true),
             E::Update(u) => self.update(func, u, true),
             E::Unary(u) => self.unary(func, u),
-            E::Bin(b) => self.binary(func, b),
+            E::Bin(b) => match Self::const_string(e) {
+                Some(units) => Ok(self.string_units(func, units)),
+                None => self.binary(func, b),
+            },
             E::Cond(c) => {
                 let (yes, no) = (
                     self.facts(func, &c.test, false),
@@ -1206,6 +1227,9 @@ impl<'a> Compiler<'a> {
     ) -> R<Ty> {
         use ast::BinaryOp as B;
         let (r, code) = self.aside(func, right)?;
+        if op == B::Add && l == Ty::Str {
+            return self.string_add(func, span, r, code);
+        }
         if !(l.numeric() && r.numeric()) {
             return self.err(
                 span,
@@ -1434,6 +1458,14 @@ impl<'a> Compiler<'a> {
             return Ok(self.from_int32(func, b.op == B::ZeroFillRShift));
         }
         let (r, code) = self.aside(func, &b.right)?;
+        if (l, r) == (Ty::Str, Ty::Str) && matches!(b.op, B::EqEqEq | B::EqEq | B::NotEqEq | B::NotEq) {
+            func.code.push_str(&code);
+            func.emit("call $str_eq");
+            if matches!(b.op, B::NotEqEq | B::NotEq) {
+                func.emit("i32.eqz");
+            }
+            return Ok(Ty::Bool);
+        }
         if l.is_ref() || r.is_ref() {
             let (eq, ne) = (
                 matches!(b.op, B::EqEqEq | B::EqEq),
@@ -1845,7 +1877,8 @@ mod tests {
             "expected number, found boolean",
         );
         fails("const o = { a: 1 };", "not supported yet");
-        fails("let s = 'x';", "not supported yet");
+        fails("let s = 'x'.slice(1);", "string has no method `slice` yet");
+        fails("let s = 'x' + 1;", "only strings can be added to strings yet, not number");
         fails("missing();", "`missing` is not a function");
     }
 }

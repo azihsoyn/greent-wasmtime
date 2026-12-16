@@ -35,6 +35,7 @@ impl<'a> Compiler<'a> {
             Ty::Void => String::new(),
             Ty::Null => "nullref".into(),
             Ty::Obj(c) => format!("(ref null $C_{})", self.classes[c].name),
+            Ty::Str => "(ref null $S)".into(),
             Ty::Arr(a) if self.grows(a) => format!("(ref null $V{a})"),
             Ty::Arr(a) => format!("(ref null $A{a})"),
         }
@@ -62,6 +63,7 @@ impl<'a> Compiler<'a> {
             Ty::Null => "null".into(),
             Ty::Obj(c) => self.classes[c].name.clone(),
             Ty::Arr(a) => format!("{}[]", self.tn(self.elem(a))),
+            Ty::Str => "string".into(),
         }
     }
 
@@ -111,6 +113,7 @@ impl<'a> Compiler<'a> {
             ast::TsType::TsKeywordType(k) => match k.kind {
                 K::TsNumberKeyword => Ok(Ty::Num),
                 K::TsBooleanKeyword => Ok(Ty::Bool),
+                K::TsStringKeyword => Ok(Ty::Str),
                 K::TsVoidKeyword => Ok(Ty::Void),
                 K::TsNullKeyword => Ok(Ty::Null),
                 _ => self.err(k.span, unsupported),
@@ -312,6 +315,7 @@ impl<'a> Compiler<'a> {
     /// The struct and array types, in one recursive group.
     pub(super) fn types(&self) -> String {
         let mut out = String::from("(rec\n");
+        out.push_str(Self::string_types());
         for (i, e) in self.arrays.borrow().iter().enumerate() {
             let _ = writeln!(out, "(type $A{i} (array (mut {})))", self.wt(*e));
             if self.grows(i) {
@@ -685,6 +689,9 @@ impl<'a> Compiler<'a> {
                     format!("`{}` has no field `{}`", self.classes[c].name, p.sym),
                 ),
             },
+            (Ty::Str, ast::MemberProp::Ident(p)) if &*p.sym == "length" => {
+                Ok(Self::string_length(func))
+            }
             (Ty::Arr(k), ast::MemberProp::Ident(p)) if &*p.sym == "length" => {
                 if self.grows(k) {
                     func.emit(&format!("struct.get $V{k} 1"));
@@ -872,6 +879,9 @@ local.set $x
         let obj = self.expr(func, &m.obj)?;
         if let Ty::Arr(k) = obj {
             return self.array_method(func, c, k, p);
+        }
+        if obj == Ty::Str {
+            return self.string_method(func, c, p);
         }
         let Ty::Obj(cid) = obj else {
             return self.err(m.span, format!("{} has no methods", self.tn(obj)));
