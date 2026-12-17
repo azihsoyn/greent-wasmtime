@@ -39,6 +39,7 @@ impl<'a> Compiler<'a> {
             Ty::Arr(a) if self.grows(a) => format!("(ref null $V{a})"),
             Ty::Arr(a) => format!("(ref null $A{a})"),
             Ty::Fn(f) => format!("(ref null $FN{f})"),
+            Ty::Union(_) => "anyref".into(),
         }
     }
 
@@ -66,10 +67,11 @@ impl<'a> Compiler<'a> {
             Ty::Arr(a) => format!("{}[]", self.tn(self.elem(a))),
             Ty::Str => "string".into(),
             Ty::Fn(f) => self.fn_type_name(f),
+            Ty::Union(u) => self.members(u).iter().map(|m| self.tn(*m)).collect::<Vec<_>>().join(" | "),
         }
     }
 
-    fn subclass(&self, mut c: usize, of: usize) -> bool {
+    pub(super) fn subclass(&self, mut c: usize, of: usize) -> bool {
         loop {
             if c == of {
                 return true;
@@ -87,6 +89,7 @@ impl<'a> Compiler<'a> {
             || match (want, got) {
                 (Ty::Obj(_) | Ty::Arr(_), Ty::Null) => true,
                 (Ty::Obj(a), Ty::Obj(b)) => self.subclass(b, a),
+                (Ty::Union(u), g) => self.in_union(u, g),
                 _ => false,
             }
     }
@@ -138,18 +141,14 @@ impl<'a> Compiler<'a> {
             ast::TsType::TsUnionOrIntersectionType(
                 ast::TsUnionOrIntersectionType::TsUnionType(u),
             ) => {
-                let mut out = None;
+                let mut members = Vec::new();
                 for t in &u.types {
                     match self.ty(t)? {
-                        Ty::Null => {}
-                        ty if ty.is_ref() && out.is_none() => out = Some(ty),
-                        _ => return self.err(u.span, unsupported),
+                        Ty::Void => return self.err(u.span, unsupported),
+                        ty => members.push(ty),
                     }
                 }
-                match out {
-                    Some(ty) => Ok(ty),
-                    None => self.err(u.span, unsupported),
-                }
+                Ok(self.union_of(members))
             }
             t => self.err(t.span(), unsupported),
         }
@@ -320,6 +319,7 @@ impl<'a> Compiler<'a> {
         let mut out = String::from("(rec\n");
         out.push_str(Self::string_types());
         out.push_str(&self.closure_type_defs());
+        out.push_str(self.union_type_defs());
         for (i, e) in self.arrays.borrow().iter().enumerate() {
             let _ = writeln!(out, "(type $A{i} (array (mut {})))", self.wt(*e));
             if self.grows(i) {
@@ -347,7 +347,7 @@ impl<'a> Compiler<'a> {
         out
     }
 
-    fn cname(&self, c: usize) -> String {
+    pub(super) fn cname(&self, c: usize) -> String {
         format!("C_{}", self.classes[c].name)
     }
 

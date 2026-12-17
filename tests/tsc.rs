@@ -90,3 +90,10 @@ fn string_split_matches_node() {
 fn closures_match_node() {
     run("closures");
 }
+
+/// Unions: `typeof`, `instanceof` and `null` tests narrow them in `if`,
+/// `?:`, `&&` and after an `if` that returns; numbers are boxed.
+#[test]
+fn unions_match_node() {
+    run("unions");
+}

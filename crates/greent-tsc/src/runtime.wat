@@ -103,7 +103,7 @@
       (br $step)))
     (f64.copysign (local.get $r) (local.get $x)))
 
-  (data (i32.const 8192) "truefalse")
+  (data (i32.const 8192) "truefalsenull")
   ;; JS ToInt32: the integer part modulo 2^32, as a signed i32; NaN and infinities are 0.
   (func $rt_toint32 (param $x f64) (result i32) (local $m f64)
     (if (i32.and (f64.ge (local.get $x) (f64.const -2147483648)) (f64.lt (local.get $x) (f64.const 2147483648)))
