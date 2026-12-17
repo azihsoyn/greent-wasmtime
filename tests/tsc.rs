@@ -104,3 +104,10 @@ fn unions_match_node() {
 fn exceptions_match_node() {
     run("exceptions");
 }
+
+/// Generic functions, made once per list of type arguments, with type
+/// arguments given or inferred (closure arguments last).
+#[test]
+fn generics_match_node() {
+    run("generics");
+}

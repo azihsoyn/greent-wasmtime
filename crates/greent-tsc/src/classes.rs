@@ -106,7 +106,7 @@ impl<'a> Compiler<'a> {
         Ty::Arr(i)
     }
 
-    fn elem(&self, a: usize) -> Ty {
+    pub(super) fn elem(&self, a: usize) -> Ty {
         self.arrays.borrow()[a]
     }
 
@@ -125,6 +125,9 @@ impl<'a> Compiler<'a> {
             },
             ast::TsType::TsTypeRef(r) => match &r.type_name {
                 ast::TsEntityName::Ident(i) if r.type_params.is_none() => {
+                    if let Some(t) = self.type_env.borrow().last().and_then(|env| env.get(&*i.sym).copied()) {
+                        return Ok(t);
+                    }
                     match self.class_ids.get(&*i.sym) {
                         Some(&c) => Ok(Ty::Obj(c)),
                         None => self.err(i.span, format!("`{}` is not a class", i.sym)),
@@ -630,7 +633,17 @@ impl<'a> Compiler<'a> {
         };
         let ty = match hint {
             Some(t @ Ty::Arr(_)) => t,
-            _ => self.array(Ty::Num),
+            // Without a hint, the first element says what the array holds.
+            _ => {
+                let first = match a.elems.first() {
+                    Some(Some(el)) if el.spread.is_none() => self.aside(func, &el.expr)?.0,
+                    _ => Ty::Num,
+                };
+                match first {
+                    Ty::Int | Ty::Null | Ty::Void => self.array(Ty::Num),
+                    t => self.array(t),
+                }
+            }
         };
         let Ty::Arr(k) = ty else { unreachable!() };
         let elem = self.elem(k);
