@@ -35,6 +35,7 @@ use swc_ecma_parser::{Parser, StringInput, Syntax, TsSyntax};
 
 mod classes;
 mod closures;
+mod exceptions;
 mod numstr;
 mod pow10;
 mod strings;
@@ -105,10 +106,12 @@ struct Sig {
 /// The WebAssembly text for `source`.
 pub fn compile_to_wat(filename: &str, source: &str) -> Result<String, String> {
     let cm: Lrc<SourceMap> = Default::default();
-    let fm = cm.new_source_file(
-        Lrc::new(FileName::Custom(filename.into())),
-        source.to_string(),
-    );
+    // `Error` is a class like any other, added after the program.
+    let mut text = source.to_string();
+    if source.contains("Error") && !source.contains("class Error ") {
+        text.push_str(exceptions::ERROR_CLASS);
+    }
+    let fm = cm.new_source_file(Lrc::new(FileName::Custom(filename.into())), text);
     let syntax = Syntax::Typescript(TsSyntax::default());
     let mut parser = Parser::new(syntax, StringInput::from(&*fm), None);
     let module = parser.parse_module();
@@ -429,7 +432,7 @@ impl<'a> Compiler<'a> {
         }
         let mut out = String::new();
         out.push_str(RUNTIME);
-        out.push_str("(tag $int_overflow)\n");
+        out.push_str("(tag $int_overflow)\n(tag $exc (param anyref))\n");
         out.push_str(&globals);
         for id in 0..self.classes.len() {
             out.push_str(&self.class_funcs(id)?);
@@ -859,6 +862,8 @@ impl<'a> Compiler<'a> {
                 func.emit(&format!("br {depth}"));
             }
             S::Expr(e) => self.effect(func, &e.expr)?,
+            S::Throw(t) => self.throw(func, t)?,
+            S::Try(t) => self.try_stmt(func, t)?,
             s => return self.err(s.span(), "this statement is not supported yet"),
         }
         Ok(())
@@ -2086,6 +2091,10 @@ mod tests {
         fails("let s = 'x'.padStart(3);", "string has no method `padStart` yet");
         fails("let s = 'x' + null;", "cannot be turned into a string yet");
         fails("missing();", "`missing` is not a function");
+        fails(
+            "function f(): number { try { return 1; } finally { console.log(2); } }",
+            "inside a `try` with `finally` is not supported yet",
+        );
         fails("let u: number | string = 1; let b = u === \"a\";", "a union can be compared with `null` only");
         fails(
             "function f(u: number | string): void { if (typeof u === \"number\") { u = \"s\"; } }",

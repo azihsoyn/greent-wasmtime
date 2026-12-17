@@ -329,7 +329,18 @@ impl<'a> Compiler<'a> {
                 );
             }
         }
-        for (id, c) in self.classes.iter().enumerate() {
+        // Supertypes first (`Error` comes after the program that extends it).
+        let depth = |mut c: usize| {
+            let mut d = 0;
+            while let Some(p) = self.classes[c].parent {
+                c = p;
+                d += 1;
+            }
+            d
+        };
+        let mut order: Vec<usize> = (0..self.classes.len()).collect();
+        order.sort_by_key(|&c| depth(c));
+        for (id, c) in order.into_iter().map(|id| (id, &self.classes[id])) {
             let has_sub = self.classes.iter().any(|k| k.parent == Some(id));
             let sub = match (c.parent, has_sub) {
                 (Some(p), true) => format!("sub ${}", self.cname(p)),
