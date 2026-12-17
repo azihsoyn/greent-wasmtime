@@ -12,5 +12,6 @@ publish = false
 swc_common = "28"
 swc_ecma_ast = "31"
 swc_ecma_parser = "48"
+swc_ecma_visit = "31"
 wasmparser = "0.264"
 wat = "1.264.0"

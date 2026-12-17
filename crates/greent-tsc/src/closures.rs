@@ -1,0 +1,449 @@
+//! Closures: arrow functions and function expressions as values.
+//!
+//! A function type `(a: A) => R` is a struct `$FN{i}` holding a `(ref
+//! $FT{i})`, whose first parameter is the closure itself. A closure made at
+//! one place is a subtype `$C{n}` with one more field per variable it
+//! captures, and `this` last if it uses it. A captured variable lives in a
+//! cell, a `$B{b}` struct of one mutable field, in the function that declares
+//! it and in every closure that captures it, so all of them see its writes.
+
+use std::collections::HashSet;
+use std::fmt::Write as _;
+
+use swc_common::{Span, Spanned};
+use swc_ecma_ast as ast;
+use swc_ecma_visit::{Visit, VisitWith};
+
+use super::{Compiler, Func, Kind, R, Sig, Slot, Ty};
+
+/// The names used inside the functions nested in what it visits.
+#[derive(Default)]
+pub(super) struct Nested {
+    depth: usize,
+    names: HashSet<String>,
+    this: bool,
+}
+
+impl Visit for Nested {
+    fn visit_arrow_expr(&mut self, a: &ast::ArrowExpr) {
+        self.depth += 1;
+        a.visit_children_with(self);
+        self.depth -= 1;
+    }
+
+    fn visit_function(&mut self, f: &ast::Function) {
+        self.depth += 1;
+        f.visit_children_with(self);
+        self.depth -= 1;
+    }
+
+    fn visit_ident(&mut self, i: &ast::Ident) {
+        if self.depth > 0 {
+            self.names.insert(i.sym.to_string());
+        }
+    }
+
+    fn visit_this_expr(&mut self, _: &ast::ThisExpr) {
+        if self.depth > 0 {
+            self.this = true;
+        }
+    }
+}
+
+/// Everything a closure body uses, at any depth.
+#[derive(Default)]
+struct Used {
+    names: HashSet<String>,
+    this: bool,
+}
+
+impl Visit for Used {
+    fn visit_ident(&mut self, i: &ast::Ident) {
+        self.names.insert(i.sym.to_string());
+    }
+
+    fn visit_this_expr(&mut self, _: &ast::ThisExpr) {
+        self.this = true;
+    }
+
+    fn visit_function(&mut self, f: &ast::Function) {
+        // A `function` has its own `this`.
+        let this = self.this;
+        f.visit_children_with(self);
+        self.this = this;
+    }
+}
+
+/// A closure's parameters and body.
+enum Body<'a> {
+    Expr(&'a ast::Expr),
+    Block(&'a ast::FunctionBody),
+}
+
+impl<'a> Compiler<'a> {
+    /// The type of functions with this signature.
+    pub(super) fn fn_type(&self, sig: Sig) -> Ty {
+        let mut types = self.fn_types.borrow_mut();
+        let i = match types.iter().position(|s| *s == sig) {
+            Some(i) => i,
+            None => {
+                types.push(sig);
+                types.len() - 1
+            }
+        };
+        Ty::Fn(i)
+    }
+
+    pub(super) fn sig_of(&self, i: usize) -> Sig {
+        self.fn_types.borrow()[i].clone()
+    }
+
+    /// `(a: A) => R` as a type.
+    pub(super) fn ts_fn_type(&self, f: &ast::TsFnType) -> R<Ty> {
+        let mut params = Vec::new();
+        for p in &f.params {
+            let ast::TsFnParam::Ident(b) = p else {
+                return self.err(p.span(), "only plain parameters are supported yet");
+            };
+            match &b.type_ann {
+                Some(t) => params.push(self.ty(&t.type_ann)?),
+                None => return self.err(b.span(), "a parameter needs a type"),
+            }
+        }
+        let ret = self.ty(&f.type_ann.type_ann)?;
+        Ok(self.fn_type(Sig { params, ret }))
+    }
+
+    pub(super) fn fn_type_name(&self, i: usize) -> String {
+        let sig = self.sig_of(i);
+        let params: Vec<String> = sig.params.iter().enumerate().map(|(k, t)| format!("p{k}: {}", self.tn(*t))).collect();
+        format!("({}) => {}", params.join(", "), self.tn(sig.ret))
+    }
+
+    /// The cell type for variables of type `ty`.
+    fn box_type(&self, ty: Ty) -> usize {
+        let mut boxes = self.boxes.borrow_mut();
+        match boxes.iter().position(|t| *t == ty) {
+            Some(b) => b,
+            None => {
+                boxes.push(ty);
+                boxes.len() - 1
+            }
+        }
+    }
+
+    /// Before compiling a body: records which of its variables closures in it
+    /// capture, and moves those of the parameters into cells.
+    pub(super) fn begin_body<N: VisitWith<Nested> + ?Sized>(&self, func: &mut Func, body: &N) {
+        let mut nested = Nested::default();
+        body.visit_with(&mut nested);
+        func.captured = nested.names;
+        let params: Vec<(String, String, Ty)> = func.scopes[0]
+            .iter()
+            .filter(|(n, (_, _, slot))| matches!(slot, Slot::Param(_)) && func.captured.contains(*n))
+            .map(|(n, (w, t, _))| (n.clone(), w.clone(), *t))
+            .collect();
+        for (name, wasm, ty) in params {
+            func.emit(&format!("local.get {wasm}"));
+            self.bind_local(func, &name, ty);
+            // Back in the parameters' scope, which the body's scope sits on.
+            let entry = func.scopes.last_mut().unwrap().remove(&name).unwrap();
+            func.scopes[0].insert(name, entry);
+        }
+    }
+
+    /// Declares a local and stores the value on the stack in it: in a cell
+    /// if a closure captures it.
+    pub(super) fn bind_local(&self, func: &mut Func, name: &str, ty: Ty) {
+        if !func.captured.contains(name) {
+            let wasm = func.declare(name, ty);
+            func.emit(&format!("local.set {wasm}"));
+            return;
+        }
+        let b = self.box_type(ty);
+        let wasm = format!("$x{}_{name}", func.raw_locals.len());
+        func.raw_locals.push((wasm.clone(), format!("(ref null $B{b})")));
+        func.emit(&format!("struct.new $B{b}\nlocal.set {wasm}"));
+        func.scopes.last_mut().unwrap().insert(name.to_string(), (wasm, ty, Slot::Boxed(b)));
+    }
+
+    /// Stores the value on the stack in the cell in local `cell`.
+    pub(super) fn set_boxed(&self, func: &mut Func, cell: &str, b: usize, keep: bool) {
+        let ty = self.boxes.borrow()[b];
+        let t = format!("$bx{b}");
+        if !func.raw_locals.iter().any(|(n, _)| *n == t) {
+            func.raw_locals.push((t.clone(), self.wt(ty)));
+        }
+        func.emit(&format!("local.set {t}\nlocal.get {cell}\nlocal.get {t}\nstruct.set $B{b} 0"));
+        if keep {
+            func.emit(&format!("local.get {t}"));
+        }
+    }
+
+    /// An arrow function or function expression, typed by its annotations
+    /// or, where they are left out, by `hint`.
+    pub(super) fn closure(&mut self, func: &mut Func, e: &ast::Expr, hint: Option<Ty>) -> R<Ty> {
+        let (span, pats, body, ret_ann): (Span, Vec<&ast::Pat>, Body, _) = match e {
+            ast::Expr::Arrow(a) => {
+                if a.is_async || a.is_generator {
+                    return self.err(a.span, "async functions and generators are not supported yet");
+                }
+                let body = match &*a.body {
+                    ast::ArrowFunctionBody::FunctionBody(b) => Body::Block(b),
+                    ast::ArrowFunctionBody::Expr(e) => Body::Expr(e),
+                };
+                (a.span, a.params.iter().collect(), body, a.return_type.as_deref())
+            }
+            ast::Expr::Fn(f) => {
+                let f = &f.function;
+                if f.is_async || f.is_generator {
+                    return self.err(f.span, "async functions and generators are not supported yet");
+                }
+                let Some(b) = &f.body else { return self.err(f.span, "a function needs a body") };
+                (f.span, f.params.iter().map(|p| &p.pat).collect(), Body::Block(b), f.return_type.as_deref())
+            }
+            _ => unreachable!(),
+        };
+        if let ast::Expr::Fn(f) = e {
+            if f.ident.is_some() {
+                return self.err(span, "named function expressions are not supported yet");
+            }
+        }
+        let hint = match hint {
+            Some(Ty::Fn(i)) => Some(self.sig_of(i)),
+            _ => None,
+        };
+        let mut params = Vec::new();
+        for (k, p) in pats.iter().enumerate() {
+            let (name, ann) = self.binding(p)?;
+            let ty = match (ann, &hint) {
+                (Some(t), _) => t,
+                (None, Some(h)) if k < h.params.len() => h.params[k],
+                _ => return self.err(p.span(), format!("`{name}` needs a type")),
+            };
+            params.push((name, ty));
+        }
+        let ret = match (ret_ann, &hint, &body) {
+            (Some(t), _, _) => Some(self.ty(&t.type_ann)?),
+            (None, Some(h), _) => Some(h.ret),
+            (None, None, Body::Expr(_)) => None,
+            (None, None, Body::Block(_)) => None,
+        };
+
+        // What it captures: the variables of `func` its body names.
+        let mut used = Used::default();
+        match &body {
+            Body::Expr(e) => e.visit_with(&mut used),
+            Body::Block(b) => b.visit_with(&mut used),
+        }
+        let mut caps = Vec::new();
+        for name in &used.names {
+            if params.iter().any(|(p, _)| p == name) {
+                continue;
+            }
+            if let Some((wasm, ty, slot)) = func.binding(name) {
+                let Slot::Boxed(b) = slot else {
+                    return self.err(span, format!("`{name}` cannot be captured here"));
+                };
+                caps.push((name.clone(), wasm, ty, b));
+            }
+        }
+        caps.sort_by(|a, b| a.0.cmp(&b.0));
+        let this = match (used.this, matches!(e, ast::Expr::Arrow(_)), func.this) {
+            (true, true, Some(c)) => Some(c),
+            (true, true, None) => return self.err(span, "`this` outside a class"),
+            _ => None,
+        };
+
+        let n = self.closure_types.len();
+        self.closure_types.push(String::new());
+        let name = format!("cl{n}");
+        let build = |this_: &Self, ret: Ty| {
+            let mut inner = Func::new(&name, Kind::Plain, ret);
+            inner.this = this;
+            let mut wasm_params = vec![("$env".to_string(), Ty::Void)];
+            for (k, (pname, ty)) in params.iter().enumerate() {
+                let wasm = format!("$p_{pname}");
+                inner.scopes[0].insert(pname.clone(), (wasm.clone(), *ty, Slot::Param(k)));
+                wasm_params.push((wasm, *ty));
+            }
+            inner.raw_locals.push(("$envc".to_string(), format!("(ref $C{n})")));
+            for (k, (cname, _, ty, b)) in caps.iter().enumerate() {
+                let cell = format!("$x{}_{cname}", inner.raw_locals.len());
+                inner.raw_locals.push((cell.clone(), format!("(ref null $B{b})")));
+                inner.code.push_str(&format!("local.get $envc\nstruct.get $C{n} {}\nlocal.set {cell}\n", k + 1));
+                inner.scopes[0].insert(cname.clone(), (cell, *ty, Slot::Boxed(*b)));
+            }
+            if let Some(c) = this {
+                inner.raw_locals.push(("$this".into(), this_.wt(Ty::Obj(c))));
+                inner.code.push_str(&format!("local.get $envc\nstruct.get $C{n} {}\nlocal.set $this\n", caps.len() + 1));
+            }
+            inner.inits_done = true;
+            (inner, wasm_params)
+        };
+        // A block without a return type: the type of its first `return`,
+        // from compiling it once to see.
+        let ret = match (ret, &body) {
+            (None, Body::Block(b)) => {
+                let (mut probe, _) = build(self, Ty::Void);
+                probe.infer_ret = Some(None);
+                self.begin_body(&mut probe, &b.stmts[..]);
+                probe.scopes.push(Default::default());
+                for st in &b.stmts {
+                    self.stmt(&mut probe, st)?;
+                }
+                Some(probe.infer_ret.flatten().unwrap_or(Ty::Void))
+            }
+            (ret, _) => ret,
+        };
+        let (mut inner, mut wasm_params) = build(self, ret.unwrap_or(Ty::Void));
+        let ret = match &body {
+            Body::Block(b) => {
+                self.begin_body(&mut inner, &b.stmts[..]);
+                inner.scopes.push(Default::default());
+                for s in &b.stmts {
+                    self.stmt(&mut inner, s)?;
+                }
+                if inner.ret != Ty::Void {
+                    inner.emit("unreachable");
+                }
+                inner.ret
+            }
+            Body::Expr(x) => {
+                self.begin_body(&mut inner, *x);
+                inner.scopes.push(Default::default());
+                let got = self.expr_hint(&mut inner, x, ret)?;
+                let ret = match ret {
+                    Some(r) => {
+                        if r == Ty::Void {
+                            if got != Ty::Void {
+                                inner.emit("drop");
+                            }
+                        } else {
+                            self.coerce(&mut inner, x.span(), r, got)?;
+                        }
+                        r
+                    }
+                    None if got == Ty::Int => {
+                        inner.emit("f64.convert_i32_s");
+                        Ty::Num
+                    }
+                    None if got == Ty::Null => return self.err(x.span(), "the function needs a return type"),
+                    None => got,
+                };
+                inner.ret = ret;
+                ret
+            }
+        };
+        let sig = Sig { params: params.iter().map(|(_, t)| *t).collect(), ret };
+        let Ty::Fn(f) = self.fn_type(sig) else { unreachable!() };
+        // The environment, once the closure's type is known.
+        inner.code.insert_str(0, &format!("local.get $env\nref.cast (ref $C{n})\nlocal.set $envc\n"));
+        wasm_params[0].1 = Ty::Fn(f);
+        self.lifted.push(self.render(&format!("(type $FT{f})"), &name, &wasm_params, &inner));
+
+        let mut fields = format!("(type $C{n} (sub final $FN{f} (struct (field (ref $FT{f}))");
+        for (_, _, _, b) in &caps {
+            let _ = write!(fields, " (field (ref null $B{b}))");
+        }
+        if let Some(c) = this {
+            let _ = write!(fields, " (field {})", self.wt(Ty::Obj(c)));
+        }
+        fields.push_str(")))\n");
+        self.closure_types[n] = fields;
+
+        self.impure(func);
+        func.emit(&format!("ref.func ${name}"));
+        for (_, cell, _, _) in &caps {
+            func.emit(&format!("local.get {cell}"));
+        }
+        if this.is_some() {
+            func.emit("local.get $this");
+        }
+        func.emit(&format!("struct.new $C{n}"));
+        Ok(Ty::Fn(f))
+    }
+
+    /// A top-level function used as a value.
+    pub(super) fn fn_value(&mut self, func: &mut Func, name: &str) -> Ty {
+        let sig = self.fns[name].clone();
+        let Ty::Fn(f) = self.fn_type(sig.clone()) else { unreachable!() };
+        if self.fn_values.insert(name.to_string()) {
+            let mut out = format!("(func $fv_{name} (type $FT{f}) (param $env (ref null $FN{f}))");
+            for (k, t) in sig.params.iter().enumerate() {
+                let _ = write!(out, " (param $a{k} {})", self.wt(*t));
+            }
+            if sig.ret != Ty::Void {
+                let _ = write!(out, " (result {})", self.wt(sig.ret));
+            }
+            out.push('\n');
+            for k in 0..sig.params.len() {
+                let _ = writeln!(out, "local.get $a{k}");
+            }
+            let target = if self.int_version(name) { "w" } else { "f" };
+            let _ = writeln!(out, "call ${target}_{name})");
+            self.lifted.push(out);
+        }
+        self.impure(func);
+        func.emit(&format!("ref.func $fv_{name}\nstruct.new $FN{f}"));
+        Ty::Fn(f)
+    }
+
+    /// Calls the closure of type `$FN{f}` whose code (pushing it) is `callee`.
+    pub(super) fn call_closure(&mut self, func: &mut Func, span: Span, f: usize, callee: &str, args: &[ast::ExprOrSpread]) -> R<Ty> {
+        let sig = self.sig_of(f);
+        if args.len() != sig.params.len() {
+            return self.err(span, format!("the function takes {} arguments", sig.params.len()));
+        }
+        let t = format!("$fn{}", func.raw_locals.len());
+        func.raw_locals.push((t.clone(), format!("(ref null $FN{f})")));
+        func.code.push_str(callee);
+        func.emit(&format!("local.tee {t}"));
+        for (a, want) in args.iter().zip(&sig.params) {
+            if a.spread.is_some() {
+                return self.err(a.span(), "spread arguments are not supported yet");
+            }
+            let got = self.expr_hint(func, &a.expr, Some(*want))?;
+            self.coerce(func, a.span(), *want, got)?;
+        }
+        func.emit(&format!("local.get {t}\nstruct.get $FN{f} 0\ncall_ref $FT{f}"));
+        self.impure(func);
+        Ok(sig.ret)
+    }
+
+    /// The function, cell and closure types, for the recursive group.
+    pub(super) fn closure_type_defs(&self) -> String {
+        let mut out = String::new();
+        for (i, sig) in self.fn_types.borrow().iter().enumerate() {
+            let _ = writeln!(out, "(type $FN{i} (sub (struct (field (ref $FT{i})))))");
+            let _ = write!(out, "(type $FT{i} (func (param (ref null $FN{i}))");
+            for p in &sig.params {
+                let _ = write!(out, " (param {})", self.wt(*p));
+            }
+            if sig.ret != Ty::Void {
+                let _ = write!(out, " (result {})", self.wt(sig.ret));
+            }
+            out.push_str("))\n");
+        }
+        for (b, ty) in self.boxes.borrow().iter().enumerate() {
+            let _ = writeln!(out, "(type $B{b} (struct (field (mut {}))))", self.wt(*ty));
+        }
+        for t in &self.closure_types {
+            out.push_str(t);
+        }
+        out
+    }
+
+    /// The closures' functions, and their `ref.func` declaration.
+    pub(super) fn closure_funcs(&self) -> String {
+        let mut out = self.lifted.concat();
+        let names: Vec<String> = (0..self.closure_types.len())
+            .map(|n| format!("$cl{n}"))
+            .chain(self.fn_values.iter().map(|f| format!("$fv_{f}")))
+            .collect();
+        if !names.is_empty() {
+            let _ = writeln!(out, "(elem declare func {})", names.join(" "));
+        }
+        out
+    }
+}

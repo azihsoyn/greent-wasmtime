@@ -82,3 +82,11 @@ fn number_strings_match_node() {
 fn string_split_matches_node() {
     run("string-split");
 }
+
+/// Closures: arrow functions and function expressions as values, function
+/// types, top-level functions as values, captured variables shared with the
+/// function that declares them, and `this` in arrows.
+#[test]
+fn closures_match_node() {
+    run("closures");
+}

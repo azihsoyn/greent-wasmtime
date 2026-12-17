@@ -38,6 +38,7 @@ impl<'a> Compiler<'a> {
             Ty::Str => "(ref null $S)".into(),
             Ty::Arr(a) if self.grows(a) => format!("(ref null $V{a})"),
             Ty::Arr(a) => format!("(ref null $A{a})"),
+            Ty::Fn(f) => format!("(ref null $FN{f})"),
         }
     }
 
@@ -64,6 +65,7 @@ impl<'a> Compiler<'a> {
             Ty::Obj(c) => self.classes[c].name.clone(),
             Ty::Arr(a) => format!("{}[]", self.tn(self.elem(a))),
             Ty::Str => "string".into(),
+            Ty::Fn(f) => self.fn_type_name(f),
         }
     }
 
@@ -132,6 +134,7 @@ impl<'a> Compiler<'a> {
                 e => Ok(self.array(e)),
             },
             ast::TsType::TsParenthesizedType(p) => self.ty(&p.type_ann),
+            ast::TsType::TsFnOrConstructorType(ast::TsFnOrConstructorType::TsFnType(f)) => self.ts_fn_type(f),
             ast::TsType::TsUnionOrIntersectionType(
                 ast::TsUnionOrIntersectionType::TsUnionType(u),
             ) => {
@@ -316,6 +319,7 @@ impl<'a> Compiler<'a> {
     pub(super) fn types(&self) -> String {
         let mut out = String::from("(rec\n");
         out.push_str(Self::string_types());
+        out.push_str(&self.closure_type_defs());
         for (i, e) in self.arrays.borrow().iter().enumerate() {
             let _ = writeln!(out, "(type $A{i} (array (mut {})))", self.wt(*e));
             if self.grows(i) {
@@ -456,6 +460,9 @@ impl<'a> Compiler<'a> {
                     func.scopes[0].insert(pname, (wasm.clone(), ctor[i], Slot::Param(i)));
                     params.push((wasm, ctor[i]));
                 }
+                if let Some(body) = &c.body {
+                    self.begin_body(&mut func, &body.stmts);
+                }
                 if self.classes[id].parent.is_none() {
                     self.field_inits(&mut func, id)?;
                     func.inits_done = true;
@@ -511,6 +518,7 @@ impl<'a> Compiler<'a> {
                 func.scopes[0].insert(pname, (wasm.clone(), sig.params[i], Slot::Param(i)));
                 params.push((wasm, sig.params[i]));
             }
+            self.begin_body(&mut func, &body.stmts);
             func.scopes.push(Default::default());
             for s in &body.stmts {
                 self.stmt(&mut func, s)?;
@@ -603,6 +611,9 @@ impl<'a> Compiler<'a> {
     /// An expression whose type may come from where it goes: `null` and
     /// array literals.
     pub(super) fn expr_hint(&mut self, func: &mut Func, e: &ast::Expr, hint: Option<Ty>) -> R<Ty> {
+        if let x @ (ast::Expr::Arrow(_) | ast::Expr::Fn(_)) = super::strip(e) {
+            return self.closure(func, x, hint);
+        }
         let ast::Expr::Array(a) = super::strip(e) else {
             return self.expr(func, e);
         };
@@ -889,6 +900,10 @@ local.set $x
         let Ty::Obj(cid) = obj else {
             return self.err(m.span, format!("{} has no methods", self.tn(obj)));
         };
+        if let (None, Some((idx, Ty::Fn(f)))) = (self.classes[cid].methods.get(&*p.sym), self.field(cid, &p.sym)) {
+            let code = format!("struct.get ${} {idx}\n", self.cname(cid));
+            return self.call_closure(func, c.span, f, &code, &c.args);
+        }
         let Some((sig, _)) = self.classes[cid].methods.get(&*p.sym).cloned() else {
             return self.err(
                 p.span,
