@@ -34,6 +34,7 @@ use swc_ecma_ast as ast;
 use swc_ecma_parser::{Parser, StringInput, Syntax, TsSyntax};
 
 mod classes;
+mod closures;
 mod numstr;
 mod pow10;
 mod strings;
@@ -62,6 +63,9 @@ enum Ty {
     Arr(usize),
     /// A string (`strings.rs`); never null.
     Str,
+    /// A function (an index into `Compiler::fn_types`, its signature;
+    /// `closures.rs`).
+    Fn(usize),
 }
 
 impl Ty {
@@ -70,7 +74,7 @@ impl Ty {
     }
 
     fn is_ref(self) -> bool {
-        matches!(self, Ty::Null | Ty::Obj(_) | Ty::Arr(_) | Ty::Str)
+        matches!(self, Ty::Null | Ty::Obj(_) | Ty::Arr(_) | Ty::Str | Ty::Fn(_))
     }
 }
 
@@ -88,7 +92,7 @@ struct Class<'m> {
     ctor: Vec<Ty>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Sig {
     params: Vec<Ty>,
     ret: Ty,
@@ -129,6 +133,11 @@ pub fn compile_to_wat(filename: &str, source: &str) -> Result<String, String> {
             dispatch: BTreeSet::new(),
             lits: Vec::new(),
             str_fns: BTreeSet::new(),
+            fn_types: RefCell::new(Vec::new()),
+            boxes: RefCell::new(Vec::new()),
+            closure_types: Vec::new(),
+            lifted: Vec::new(),
+            fn_values: BTreeSet::new(),
             consts: HashMap::new(),
         };
         let out = c.module(&module)?;
@@ -195,6 +204,15 @@ struct Compiler<'a> {
     lits: Vec<Vec<u16>>,
     /// The string runtime's functions that are emitted only when used.
     str_fns: BTreeSet<&'static str>,
+    /// Function types' signatures, and the types of the cells of captured
+    /// variables (`closures.rs`).
+    fn_types: RefCell<Vec<Sig>>,
+    boxes: RefCell<Vec<Ty>>,
+    /// Each closure's struct type, its function, and the top-level
+    /// functions used as values.
+    closure_types: Vec<String>,
+    lifted: Vec<String>,
+    fn_values: BTreeSet<String>,
     spec: Spec,
 }
 
@@ -214,6 +232,8 @@ enum Kind {
 enum Slot {
     Local(usize),
     Param(usize),
+    /// A local holding the cell (of type `$B{n}`) of a captured variable.
+    Boxed(usize),
 }
 
 /// What a `br` can target.
@@ -246,6 +266,12 @@ struct Func {
     raw_locals: Vec<(String, String)>,
     /// How many `charCodeAt`s in loops have been compiled.
     string_reads: usize,
+    /// The names that closures in the body use: its variables of these
+    /// names live in cells.
+    captured: HashSet<String>,
+    /// While a closure's body is compiled only to learn its return type:
+    /// the type of its first `return`, once seen.
+    infer_ret: Option<Option<Ty>>,
     code: String,
 }
 
@@ -265,6 +291,8 @@ impl Func {
             loops: Vec::new(),
             raw_locals: Vec::new(),
             string_reads: 0,
+            captured: HashSet::new(),
+            infer_ret: None,
             code: String::new(),
         }
     }
@@ -292,7 +320,12 @@ impl Func {
         wasm
     }
 
+    /// A variable held in a local itself (not in a cell).
     fn local(&self, name: &str) -> Option<(String, Ty, Slot)> {
+        self.binding(name).filter(|(_, _, slot)| !matches!(slot, Slot::Boxed(_)))
+    }
+
+    fn binding(&self, name: &str) -> Option<(String, Ty, Slot)> {
         self.scopes.iter().rev().find_map(|s| s.get(name).cloned())
     }
 
@@ -336,6 +369,12 @@ impl<'a> Compiler<'a> {
         // Top-level variables are globals; their types come from annotations
         // or from compiling the initializer, in order.
         let mut start = Func::new("_start", Kind::Plain, Ty::Void);
+        let top: Vec<ast::Stmt> = stmts
+            .iter()
+            .filter(|s| !matches!(s, ast::Stmt::Decl(ast::Decl::Fn(_) | ast::Decl::Class(_))))
+            .map(|s| (*s).clone())
+            .collect();
+        self.begin_body(&mut start, &top);
         let mut globals = String::new();
         for s in &stmts {
             match s {
@@ -406,6 +445,7 @@ impl<'a> Compiler<'a> {
         }
         out.push_str(&self.array_helpers());
         out.push_str(&self.string_runtime());
+        out.push_str(&self.closure_funcs());
         // Types last: arrays are added as they are met.
         let mut out = format!("(module\n{}{out}", self.types());
         if STRING_BASE as usize + self.strings.len() > STRING_LIMIT as usize {
@@ -482,7 +522,7 @@ impl<'a> Compiler<'a> {
                 let name = func.params_key.clone().unwrap_or_else(|| func.name.clone());
                 self.spec.num_params.insert((name, *i))
             }
-            Var::Global(_) => false,
+            Var::Local(_, Slot::Boxed(_)) | Var::Global(_) => false,
         };
     }
 
@@ -504,6 +544,7 @@ impl<'a> Compiler<'a> {
         let Some(body) = &f.body else {
             return self.err(f.span, "a function needs a body");
         };
+        self.begin_body(&mut func, &body.stmts);
         func.scopes.push(HashMap::new());
         for s in &body.stmts {
             self.stmt(&mut func, s)?;
@@ -592,7 +633,7 @@ impl<'a> Compiler<'a> {
                 func.emit("i32.const 0");
                 Ok(Ty::Bool)
             }
-            Some(t @ (Ty::Obj(_) | Ty::Arr(_))) => {
+            Some(t @ (Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_))) => {
                 func.emit("ref.null none");
                 Ok(t)
             }
@@ -689,11 +730,24 @@ impl<'a> Compiler<'a> {
                         }
                         None => self.default_value(func, d.span, ann, true)?,
                     };
-                    let wasm = func.declare(&name, ty);
-                    func.emit(&format!("local.set {wasm}"));
+                    self.bind_local(func, &name, ty);
                 }
             }
             S::Decl(d) => return self.err(d.span(), "only top-level functions are supported yet"),
+            S::Return(r) if func.infer_ret.is_some() => {
+                let ty = match &r.arg {
+                    Some(e) => match self.expr(func, e)? {
+                        Ty::Int => Ty::Num,
+                        Ty::Null => return self.err(r.span, "the function needs a return type"),
+                        t => t,
+                    },
+                    None => Ty::Void,
+                };
+                if func.infer_ret == Some(None) {
+                    func.infer_ret = Some(Some(ty));
+                }
+                func.emit("unreachable");
+            }
             S::Return(r) => {
                 match (&r.arg, func.ret) {
                     (None, Ty::Void) => {}
@@ -743,6 +797,16 @@ impl<'a> Compiler<'a> {
                 func.scopes.push(HashMap::new());
                 match &f.init {
                     Some(ast::VarDeclOrExpr::VarDecl(v)) => {
+                        for d in &v.decls {
+                            if let ast::Pat::Ident(b) = &d.name {
+                                if func.captured.contains(&*b.id.sym) {
+                                    return self.err(
+                                        b.span(),
+                                        format!("a closure captures the loop variable `{}`; copy it into a `const` in the body", b.id.sym),
+                                    );
+                                }
+                            }
+                        }
                         self.stmt(func, &S::Decl(ast::Decl::Var(v.clone())))?
                     }
                     Some(ast::VarDeclOrExpr::Expr(e)) => self.effect(func, e)?,
@@ -870,7 +934,7 @@ impl<'a> Compiler<'a> {
         match self.expr(func, e)? {
             // A non-zero i32 is true.
             Ty::Bool | Ty::Int => {}
-            Ty::Null | Ty::Obj(_) | Ty::Arr(_) => func.emit("ref.is_null\ni32.eqz"),
+            Ty::Null | Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_) => func.emit("ref.is_null\ni32.eqz"),
             // A string is true unless it is empty.
             Ty::Str => func.emit("struct.get $S 0\ni32.const 0\ni32.ne"),
             Ty::Num => {
@@ -884,7 +948,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn var(&self, func: &Func, span: Span, name: &str) -> R<(Var, Ty)> {
-        if let Some((wasm, ty, slot)) = func.local(name) {
+        if let Some((wasm, ty, slot)) = func.binding(name) {
             return Ok((Var::Local(wasm, slot), ty));
         }
         if let Some(&ty) = self.globals.get(name) {
@@ -895,6 +959,7 @@ impl<'a> Compiler<'a> {
 
     fn get(func: &mut Func, v: &Var) {
         match v {
+            Var::Local(n, Slot::Boxed(b)) => func.emit(&format!("local.get {n}\nstruct.get $B{b} 0")),
             Var::Local(n, _) => func.emit(&format!("local.get {n}")),
             Var::Global(n) => func.emit(&format!("global.get {n}")),
         }
@@ -909,6 +974,7 @@ impl<'a> Compiler<'a> {
             }
         }
         match (v, keep) {
+            (Var::Local(n, Slot::Boxed(b)), keep) => self.set_boxed(func, n, *b, keep),
             (Var::Local(n, _), false) => func.emit(&format!("local.set {n}")),
             (Var::Local(n, _), true) => func.emit(&format!("local.tee {n}")),
             (Var::Global(n), false) => func.emit(&format!("global.set {n}")),
@@ -1126,17 +1192,25 @@ impl<'a> Compiler<'a> {
                 func.emit(if b.value { "i32.const 1" } else { "i32.const 0" });
                 Ok(Ty::Bool)
             }
-            E::Ident(i) if &*i.sym == "Infinity" && func.local("Infinity").is_none() => {
+            E::Ident(i) if &*i.sym == "Infinity" && func.binding("Infinity").is_none() => {
                 func.emit("f64.const inf");
                 Ok(Ty::Num)
             }
-            E::Ident(i) if &*i.sym == "NaN" && func.local("NaN").is_none() => {
+            E::Ident(i) if &*i.sym == "NaN" && func.binding("NaN").is_none() => {
                 func.emit("f64.const nan");
                 Ok(Ty::Num)
             }
-            E::Ident(i) if func.local(&i.sym).is_none() && self.consts.contains_key(&*i.sym) => {
+            E::Ident(i) if func.binding(&i.sym).is_none() && self.consts.contains_key(&*i.sym) => {
                 Ok(Self::number(func, self.consts[&*i.sym]))
             }
+            E::Ident(i)
+                if func.binding(&i.sym).is_none()
+                    && !self.globals.contains_key(&*i.sym)
+                    && self.fns.contains_key(&*i.sym) =>
+            {
+                Ok(self.fn_value(func, &i.sym))
+            }
+            E::Arrow(_) | E::Fn(_) => self.closure(func, e, None),
             E::Ident(i) => {
                 let (var, ty) = self.var(func, i.span, &i.sym)?;
                 Self::get(func, &var);
@@ -1336,7 +1410,7 @@ impl<'a> Compiler<'a> {
         use ast::BinaryOp as B;
         match strip(e) {
             ast::Expr::Lit(ast::Lit::Num(n)) => Some(n.value),
-            ast::Expr::Ident(i) if func.local(&i.sym).is_none() => {
+            ast::Expr::Ident(i) if func.binding(&i.sym).is_none() => {
                 self.consts.get(&*i.sym).copied()
             }
             ast::Expr::Unary(u) => {
@@ -1653,15 +1727,26 @@ impl<'a> Compiler<'a> {
             func.emit(op);
             return Ok(Ty::Num);
         }
-        if let ast::Expr::Member(m) = &**callee {
+        if let ast::Expr::Member(m @ ast::MemberExpr { prop: ast::MemberProp::Ident(_), .. }) = &**callee {
             return self.method_call(func, c, m);
         }
-        let ast::Expr::Ident(name) = &**callee else {
-            return self.err(
-                c.span,
-                "only calls to functions and methods are supported yet",
-            );
+        let named = match &**callee {
+            ast::Expr::Ident(i) => func.binding(&i.sym).is_none() && !self.globals.contains_key(&*i.sym) && self.fns.contains_key(&*i.sym),
+            _ => false,
         };
+        if let ast::Expr::Ident(i) = &**callee {
+            if !named && func.binding(&i.sym).is_none() && !self.globals.contains_key(&*i.sym) {
+                return self.err(i.span, format!("`{}` is not a function", i.sym));
+            }
+        }
+        if !named {
+            let (ty, code) = self.aside(func, callee)?;
+            let Ty::Fn(f) = ty else {
+                return self.err(c.span, format!("{} cannot be called", self.tn(ty)));
+            };
+            return self.call_closure(func, c.span, f, &code, &c.args);
+        }
+        let ast::Expr::Ident(name) = &**callee else { unreachable!() };
         let callee = name.sym.to_string();
         let Some(sig) = self.fns.get(&callee) else {
             return self.err(name.span, format!("`{}` is not a function", name.sym));
@@ -1943,5 +2028,9 @@ mod tests {
         fails("let s = 'x'.padStart(3);", "string has no method `padStart` yet");
         fails("let s = 'x' + null;", "cannot be turned into a string yet");
         fails("missing();", "`missing` is not a function");
+        fails(
+            "function f(): number { const fs: (() => number)[] = []; for (let i = 0; i < 3; i++) fs.push(() => i); return 0; }",
+            "a closure captures the loop variable `i`",
+        );
     }
 }
