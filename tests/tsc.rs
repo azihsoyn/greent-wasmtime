@@ -61,3 +61,24 @@ fn arrays_match_node() {
 fn strings_match_node() {
     run("strings");
 }
+
+/// String methods (slice, indexOf, trim, repeat, ...), String.fromCharCode
+/// and comparison, with JavaScript's handling of odd arguments.
+#[test]
+fn string_methods_match_node() {
+    run("string-methods");
+}
+
+/// Numbers to strings: template literals, + with a string and console.log,
+/// with the shortest digits that read back, as JavaScript writes them.
+#[test]
+fn number_strings_match_node() {
+    run("number-strings");
+}
+
+/// split: by a string separator, an empty one, with a limit, and into an
+/// array of strings that grows afterwards.
+#[test]
+fn string_split_matches_node() {
+    run("string-split");
+}

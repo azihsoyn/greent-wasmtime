@@ -68,15 +68,19 @@ impl Compiler<'_> {
 
     /// The literal of these code units.
     pub(super) fn string_units(&mut self, func: &mut Func, units: Vec<u16>) -> Ty {
-        let i = match self.lits.iter().position(|u| *u == units) {
+        let i = self.lit_index(units);
+        func.emit(&format!("call $lit{i}"));
+        Ty::Str
+    }
+
+    fn lit_index(&mut self, units: Vec<u16>) -> usize {
+        match self.lits.iter().position(|u| *u == units) {
             Some(i) => i,
             None => {
                 self.lits.push(units);
                 self.lits.len() - 1
             }
-        };
-        func.emit(&format!("call $lit{i}"));
-        Ty::Str
+        }
     }
 
     /// The code units of `e` if it adds only string literals, as
@@ -94,13 +98,57 @@ impl Compiler<'_> {
         }
     }
 
-    /// `a + b` with string `a`; `b` must be a string too.
-    pub(super) fn string_add(&mut self, func: &mut Func, span: Span, r: Ty, code: String) -> R<Ty> {
-        if r != Ty::Str {
-            return self.err(span, format!("only strings can be added to strings yet, not {}", self.tn(r)));
-        }
+    /// `a + b` with string `a` or `b`; the other is turned into a string.
+    pub(super) fn string_add(&mut self, func: &mut Func, span: Span, l: Ty, r: Ty, code: String) -> R<Ty> {
+        self.to_string(func, span, l)?;
         func.code.push_str(&code);
+        self.to_string(func, span, r)?;
         func.emit("call $str_cat");
+        Ok(Ty::Str)
+    }
+
+    /// Turns the value of type `ty` on the stack into a string, as `String(v)`.
+    pub(super) fn to_string(&mut self, func: &mut Func, span: Span, ty: Ty) -> R<()> {
+        match ty {
+            Ty::Str => {}
+            Ty::Int => {
+                func.emit("f64.convert_i32_s");
+                self.call_str_fn(func, "$num_str");
+            }
+            Ty::Num => self.call_str_fn(func, "$num_str"),
+            Ty::Bool => {
+                let (yes, no) = (self.lit_index("true".encode_utf16().collect()), self.lit_index("false".encode_utf16().collect()));
+                func.emit(&format!("if (result (ref null $S))\ncall $lit{yes}\nelse\ncall $lit{no}\nend"));
+            }
+            t => return self.err(span, format!("{} cannot be turned into a string yet", self.tn(t))),
+        }
+        Ok(())
+    }
+
+    /// `` `a${b}c` ``: each part turned into a string and joined.
+    pub(super) fn template(&mut self, func: &mut Func, t: &ast::Tpl) -> R<Ty> {
+        let mut first = true;
+        for (i, q) in t.quasis.iter().enumerate() {
+            let units: Vec<u16> = match &q.cooked {
+                Some(c) => c.to_string_lossy().encode_utf16().collect(),
+                None => return self.err(q.span, "an invalid escape in a template"),
+            };
+            if !units.is_empty() || (first && t.exprs.is_empty()) {
+                self.string_units(func, units);
+                if !first {
+                    func.emit("call $str_cat");
+                }
+                first = false;
+            }
+            if let Some(e) = t.exprs.get(i) {
+                let ty = self.expr(func, e)?;
+                self.to_string(func, swc_common::Spanned::span(&**e), ty)?;
+                if !first {
+                    func.emit("call $str_cat");
+                }
+                first = false;
+            }
+        }
         Ok(Ty::Str)
     }
 
@@ -114,14 +162,218 @@ impl Compiler<'_> {
         Ty::Num
     }
 
-    /// `s.charCodeAt(i)`: NaN past either end, as in JavaScript.
+    /// A method of the string on the stack, with JavaScript's handling of
+    /// the arguments (`charCodeAt` gives NaN past either end, and so on).
     pub(super) fn string_method(&mut self, func: &mut Func, c: &ast::CallExpr, name: &ast::IdentName) -> R<Ty> {
-        if &*name.sym != "charCodeAt" {
-            return self.err(name.span, format!("string has no method `{}` yet", name.sym));
+        let method = &*name.sym;
+        if &*name.sym == "charCodeAt" {
+            self.char_code_index(func, c)?;
+            func.emit("call $str_code");
+            return Ok(Ty::Num);
         }
-        self.char_code_index(func, c)?;
-        func.emit("call $str_code");
-        Ok(Ty::Num)
+        let (min, max) = match method {
+            "charAt" | "repeat" => (1, 1),
+            "slice" | "substring" => (0, 2),
+            "indexOf" | "lastIndexOf" | "includes" | "startsWith" | "endsWith" => (1, 2),
+            "trim" | "trimStart" | "trimEnd" => (0, 0),
+            "split" => (0, 2),
+            "concat" => (0, usize::MAX),
+            _ => return self.err(name.span, format!("string has no method `{method}` yet")),
+        };
+        let args = c.args.as_slice();
+        if let Some(a) = args.iter().find(|a| a.spread.is_some()) {
+            return self.err(a.expr_span(), "spread arguments are not supported yet");
+        }
+        if args.len() < min || args.len() > max {
+            return self.err(c.span, format!("`{method}` takes {min} to {max} arguments here"));
+        }
+        // An argument left out, as the number the method uses for it.
+        let num = |this: &mut Self, func: &mut Func, i: usize, absent: &str| match args.get(i) {
+            Some(a) => this.num_arg(func, a),
+            None => {
+                func.emit(&format!("f64.const {absent}"));
+                Ok(())
+            }
+        };
+        match method {
+            "charAt" => {
+                num(self, func, 0, "0")?;
+                self.call_str_fn(func, "$str_char_at");
+                Ok(Ty::Str)
+            }
+            "slice" | "substring" => {
+                num(self, func, 0, "0")?;
+                num(self, func, 1, "inf")?;
+                self.call_str_fn(func, if method == "slice" { "$str_slice" } else { "$str_substring" });
+                Ok(Ty::Str)
+            }
+            "indexOf" | "lastIndexOf" | "includes" | "startsWith" | "endsWith" => {
+                self.str_arg(func, &args[0])?;
+                let absent = if matches!(method, "lastIndexOf" | "endsWith") { "inf" } else { "0" };
+                num(self, func, 1, absent)?;
+                let f = match method {
+                    "indexOf" | "includes" => "$str_index",
+                    "lastIndexOf" => "$str_last_index",
+                    "startsWith" => "$str_starts",
+                    _ => "$str_ends",
+                };
+                self.call_str_fn(func, f);
+                if method == "includes" {
+                    func.emit("i32.const 0\ni32.ge_s");
+                }
+                Ok(match method {
+                    "indexOf" | "lastIndexOf" if func.kind == Kind::Int => Ty::Int,
+                    "indexOf" | "lastIndexOf" => {
+                        func.emit("f64.convert_i32_s");
+                        Ty::Num
+                    }
+                    _ => Ty::Bool,
+                })
+            }
+            "split" => {
+                let ty = self.array(Ty::Str);
+                let Ty::Arr(k) = ty else { unreachable!() };
+                let Some(sep) = args.first() else {
+                    // No separator: the whole string, alone.
+                    func.emit(&format!("array.new_fixed $A{k} 1"));
+                    if self.grows(k) {
+                        func.emit(&format!("i32.const 1\nstruct.new $V{k}"));
+                    }
+                    return Ok(ty);
+                };
+                self.str_arg(func, sep)?;
+                num(self, func, 1, "4294967295")?;
+                self.call_str_fn(func, "$str_split");
+                Ok(ty)
+            }
+            "repeat" => {
+                num(self, func, 0, "0")?;
+                self.call_str_fn(func, "$str_repeat");
+                Ok(Ty::Str)
+            }
+            "trim" | "trimStart" | "trimEnd" => {
+                let mode = match method {
+                    "trim" => 3,
+                    "trimStart" => 1,
+                    _ => 2,
+                };
+                func.emit(&format!("i32.const {mode}"));
+                self.call_str_fn(func, "$str_trim");
+                Ok(Ty::Str)
+            }
+            _ => {
+                for a in args {
+                    self.str_arg(func, a)?;
+                    func.emit("call $str_cat");
+                }
+                Ok(Ty::Str)
+            }
+        }
+    }
+
+    /// `String.fromCharCode(...)`: each argument's ToUint16 as a code unit.
+    pub(super) fn from_char_code(&mut self, func: &mut Func, c: &ast::CallExpr) -> R<Ty> {
+        let n = c.args.len();
+        func.emit(&format!("i32.const {n}"));
+        for a in &c.args {
+            if a.spread.is_some() {
+                return self.err(a.expr_span(), "spread arguments are not supported yet");
+            }
+            match self.expr(func, &a.expr)? {
+                Ty::Int => {}
+                Ty::Num => func.emit("call $rt_toint32"),
+                t => return self.err(a.expr_span(), format!("a code unit must be a number, not {}", self.tn(t))),
+            }
+            func.emit("i32.const 65535\ni32.and");
+        }
+        func.emit(&format!("array.new_fixed $U {n}\nref.null none\nref.null none\nstruct.new $S"));
+        Ok(Ty::Str)
+    }
+
+    fn num_arg(&mut self, func: &mut Func, a: &ast::ExprOrSpread) -> R<()> {
+        match self.expr(func, &a.expr)? {
+            Ty::Int => func.emit("f64.convert_i32_s"),
+            Ty::Num => {}
+            t => return self.err(a.expr_span(), format!("expected a number, not {}", self.tn(t))),
+        }
+        Ok(())
+    }
+
+    fn str_arg(&mut self, func: &mut Func, a: &ast::ExprOrSpread) -> R<()> {
+        match self.expr(func, &a.expr)? {
+            Ty::Str => Ok(()),
+            t => self.err(a.expr_span(), format!("expected a string, not {} (no conversion to string yet)", self.tn(t))),
+        }
+    }
+
+    fn call_str_fn(&mut self, func: &mut Func, name: &'static str) {
+        self.use_str_fn(name);
+        func.emit(&format!("call {name}"));
+    }
+
+    /// `s.split(sep, limit)` for a string `sep`, into an array of strings
+    /// (a growable one if string arrays grow).
+    fn split_fn(&self) -> String {
+        let Ty::Arr(k) = self.array(Ty::Str) else { unreachable!() };
+        let (result, wrap) = if self.grows(k) {
+            (format!("(ref null $V{k})"), format!("(struct.new $V{k} (local.get $a) (array.len (local.get $a)))"))
+        } else {
+            (format!("(ref null $A{k})"), "(local.get $a)".to_string())
+        };
+        format!(
+            r#"
+(func $str_split (param $s (ref null $S)) (param $sep (ref null $S)) (param $lim f64) (result {result})
+  (local $max i32) (local $len i32) (local $m i32) (local $count i32) (local $at i32) (local $i i32) (local $next i32)
+  (local $a (ref $A{k}))
+  (local.set $max (call $rt_toint32 (local.get $lim)))
+  (local.set $len (struct.get $S 0 (local.get $s)))
+  (local.set $m (struct.get $S 0 (local.get $sep)))
+  (if (i32.eqz (local.get $m))
+    (then
+      ;; Each code unit alone.
+      (local.set $count (select (local.get $len) (local.get $max) (i32.lt_u (local.get $len) (local.get $max))))
+      (local.set $a (array.new_default $A{k} (local.get $count)))
+      (block $done (loop $l
+        (br_if $done (i32.ge_u (local.get $i) (local.get $count)))
+        (array.set $A{k} (local.get $a) (local.get $i)
+          (call $str_sub (local.get $s) (local.get $i) (i32.add (local.get $i) (i32.const 1))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $l)))
+      (return {wrap})))
+  ;; Count the pieces, then cut them.
+  (if (local.get $max) (then
+    (local.set $count (i32.const 1))
+    (block $done (loop $l
+      (br_if $done (i32.ge_u (local.get $count) (local.get $max)))
+      (local.set $next (call $str_index (local.get $s) (local.get $sep) (f64.convert_i32_u (local.get $at))))
+      (br_if $done (i32.lt_s (local.get $next) (i32.const 0)))
+      (local.set $count (i32.add (local.get $count) (i32.const 1)))
+      (local.set $at (i32.add (local.get $next) (local.get $m)))
+      (br $l)))))
+  (local.set $a (array.new_default $A{k} (local.get $count)))
+  (local.set $at (i32.const 0))
+  (block $done (loop $l
+    (br_if $done (i32.ge_u (local.get $i) (local.get $count)))
+    (local.set $next (call $str_index (local.get $s) (local.get $sep) (f64.convert_i32_u (local.get $at))))
+    (if (i32.lt_s (local.get $next) (i32.const 0)) (then (local.set $next (local.get $len))))
+    (array.set $A{k} (local.get $a) (local.get $i) (call $str_sub (local.get $s) (local.get $at) (local.get $next)))
+    (local.set $at (i32.add (local.get $next) (local.get $m)))
+    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+    (br $l)))
+  {wrap})
+"#
+        )
+    }
+
+    /// Emits `name` of `EXTRA`, and what it calls, with the runtime.
+    pub(super) fn use_str_fn(&mut self, name: &'static str) {
+        if !self.str_fns.insert(name) {
+            return;
+        }
+        let (_, deps, _) = EXTRA.iter().find(|(n, _, _)| *n == name).expect("in EXTRA");
+        for d in *deps {
+            self.use_str_fn(d);
+        }
     }
 
     /// The index argument of `charCodeAt`, as an i32.
@@ -294,7 +546,20 @@ global.get $lit{i})
             );
         }
         let _ = writeln!(out, "(data $lits \"{}\")", super::escape(&data));
-        out.push_str(&RUNTIME.replace("{FLAT_CONCAT_MAX}", &FLAT_CONCAT_MAX.to_string()).replace("{MAX_LENGTH}", &MAX_LENGTH.to_string()));
+        let mut runtime = RUNTIME.to_string();
+        for (name, _, code) in EXTRA {
+            if self.str_fns.contains(name) {
+                runtime.push_str(code);
+            }
+        }
+        if self.str_fns.contains("$str_split") {
+            runtime.push_str(&self.split_fn());
+        }
+        if self.str_fns.contains("$num_str") {
+            runtime.push_str(&super::numstr::code());
+            out.push_str(&super::numstr::pow10_data());
+        }
+        out.push_str(&runtime.replace("{FLAT_CONCAT_MAX}", &FLAT_CONCAT_MAX.to_string()).replace("{MAX_LENGTH}", &MAX_LENGTH.to_string()));
         out
     }
 }
@@ -711,3 +976,233 @@ const RUNTIME: &str = r#"
   i32.or
   call $rt_ch)
 "#;
+
+/// String functions emitted only when used: name, the `EXTRA` functions it
+/// calls, and its code.
+const EXTRA: &[(&str, &[&str], &str)] = &[
+    // In numstr.rs.
+    ("$num_str", &[], ""),
+    // Made by split_fn, for the type of string arrays.
+    ("$str_split", &["$str_index", "$str_sub"], ""),
+    ("$num_print", &["$num_str"], r#"
+;; console.log of a number: integers below 2^53 straight to the output, and
+;; -0 as "-0" (String(-0) is "0").
+(func $num_print (param $x f64)
+  (if (i32.and (f64.lt (f64.abs (local.get $x)) (f64.const 0x1p53)) (f64.eq (f64.trunc (local.get $x)) (local.get $x)))
+    (then
+      (if (i64.lt_s (i64.reinterpret_f64 (local.get $x)) (i64.const 0)) (then (call $rt_ch (i32.const 45))))
+      (call $rt_u64 (i64.trunc_f64_u (f64.abs (local.get $x))))
+      (return)))
+  (call $str_print (call $num_str (local.get $x))))
+"#),
+    ("$str_sub", &[], r#"
+;; A string of the code units [$a, $b) of $s; 0 <= $a <= $b <= its length.
+(func $str_sub (param $s (ref null $S)) (param $a i32) (param $b i32) (result (ref null $S))
+  (local $n i32) (local $u (ref null $U))
+  (local.set $n (i32.sub (local.get $b) (local.get $a)))
+  (if (i32.eq (local.get $n) (struct.get $S 0 (local.get $s))) (then (return (local.get $s))))
+  (local.set $u (array.new_default $U (local.get $n)))
+  (array.copy $U $U (local.get $u) (i32.const 0) (call $str_flat (local.get $s)) (local.get $a) (local.get $n))
+  (struct.new $S (local.get $n) (local.get $u) (ref.null none) (ref.null none)))
+"#),
+    ("$str_rel", &[], r#"
+;; An index as `slice` takes it: from the end when negative, within [0, $len].
+(func $str_rel (param $x f64) (param $len i32) (result i32)
+  (local $l f64)
+  (local.set $l (f64.convert_i32_u (local.get $len)))
+  (if (f64.ne (local.get $x) (local.get $x)) (then (return (i32.const 0))))
+  (local.set $x (f64.trunc (local.get $x)))
+  (if (f64.lt (local.get $x) (f64.const 0))
+    (then (local.set $x (f64.max (f64.add (local.get $l) (local.get $x)) (f64.const 0)))))
+  (i32.trunc_f64_u (f64.min (local.get $x) (local.get $l))))
+"#),
+    ("$str_clamp", &[], r#"
+;; An index as `substring` takes it: within [0, $len], NaN as 0.
+(func $str_clamp (param $x f64) (param $len i32) (result i32)
+  (if (f64.ne (local.get $x) (local.get $x)) (then (return (i32.const 0))))
+  (i32.trunc_f64_u (f64.min (f64.max (f64.trunc (local.get $x)) (f64.const 0)) (f64.convert_i32_u (local.get $len)))))
+"#),
+    ("$str_slice", &["$str_rel", "$str_sub"], r#"
+(func $str_slice (param $s (ref null $S)) (param $a f64) (param $b f64) (result (ref null $S))
+  (local $from i32) (local $to i32)
+  (local.set $from (call $str_rel (local.get $a) (struct.get $S 0 (local.get $s))))
+  (local.set $to (call $str_rel (local.get $b) (struct.get $S 0 (local.get $s))))
+  (if (i32.lt_u (local.get $to) (local.get $from)) (then (local.set $to (local.get $from))))
+  (call $str_sub (local.get $s) (local.get $from) (local.get $to)))
+"#),
+    ("$str_substring", &["$str_clamp", "$str_sub"], r#"
+(func $str_substring (param $s (ref null $S)) (param $a f64) (param $b f64) (result (ref null $S))
+  (local $x i32) (local $y i32)
+  (local.set $x (call $str_clamp (local.get $a) (struct.get $S 0 (local.get $s))))
+  (local.set $y (call $str_clamp (local.get $b) (struct.get $S 0 (local.get $s))))
+  (if (result (ref null $S)) (i32.le_u (local.get $x) (local.get $y))
+    (then (call $str_sub (local.get $s) (local.get $x) (local.get $y)))
+    (else (call $str_sub (local.get $s) (local.get $y) (local.get $x)))))
+"#),
+    ("$str_char_at", &["$str_sub"], r#"
+;; charAt: "" past either end.
+(func $str_char_at (param $s (ref null $S)) (param $x f64) (result (ref null $S))
+  (local $i i32)
+  (if (f64.ne (local.get $x) (local.get $x)) (then (local.set $x (f64.const 0))))
+  (local.set $x (f64.trunc (local.get $x)))
+  (if (i32.or (f64.lt (local.get $x) (f64.const 0))
+              (f64.ge (local.get $x) (f64.convert_i32_u (struct.get $S 0 (local.get $s)))))
+    (then (return (call $str_sub (local.get $s) (i32.const 0) (i32.const 0)))))
+  (local.set $i (i32.trunc_f64_u (local.get $x)))
+  (call $str_sub (local.get $s) (local.get $i) (i32.add (local.get $i) (i32.const 1))))
+"#),
+    ("$str_at_eq", &[], r#"
+;; Whether $t's code units are at $at in $s; $at + $t's length <= $s's.
+(func $str_at_eq (param $s (ref null $S)) (param $t (ref null $S)) (param $at i32) (result i32)
+  (local $u (ref null $U)) (local $v (ref null $U)) (local $j i32) (local $m i32)
+  (local.set $m (struct.get $S 0 (local.get $t)))
+  (if (i32.eqz (local.get $m)) (then (return (i32.const 1))))
+  (local.set $u (call $str_flat (local.get $s)))
+  (local.set $v (call $str_flat (local.get $t)))
+  (loop $l
+    (if (i32.ne (array.get_u $U (local.get $u) (i32.add (local.get $at) (local.get $j)))
+                (array.get_u $U (local.get $v) (local.get $j)))
+      (then (return (i32.const 0))))
+    (local.set $j (i32.add (local.get $j) (i32.const 1)))
+    (br_if $l (i32.lt_u (local.get $j) (local.get $m))))
+  (i32.const 1))
+"#),
+    ("$str_index", &["$str_clamp"], r#"
+;; indexOf: where $t first is in $s at or after $from, or -1.
+(func $str_index (param $s (ref null $S)) (param $t (ref null $S)) (param $from f64) (result i32)
+  (local $u (ref null $U)) (local $v (ref null $U)) (local $i i32) (local $last i32) (local $m i32)
+  (local $c i32) (local $j i32)
+  (local.set $i (call $str_clamp (local.get $from) (struct.get $S 0 (local.get $s))))
+  (local.set $m (struct.get $S 0 (local.get $t)))
+  (if (i32.eqz (local.get $m)) (then (return (local.get $i))))
+  (local.set $last (i32.sub (struct.get $S 0 (local.get $s)) (local.get $m)))
+  (if (i32.lt_s (local.get $last) (i32.const 0)) (then (return (i32.const -1))))
+  (local.set $u (call $str_flat (local.get $s)))
+  (local.set $v (call $str_flat (local.get $t)))
+  (local.set $c (array.get_u $U (local.get $v) (i32.const 0)))
+  (block $none
+    (loop $scan
+      (br_if $none (i32.gt_s (local.get $i) (local.get $last)))
+      (if (i32.eq (array.get_u $U (local.get $u) (local.get $i)) (local.get $c))
+        (then
+          (local.set $j (i32.const 1))
+          (block $miss
+            (loop $cmp
+              (if (i32.eq (local.get $j) (local.get $m)) (then (return (local.get $i))))
+              (br_if $miss (i32.ne (array.get_u $U (local.get $u) (i32.add (local.get $i) (local.get $j)))
+                                   (array.get_u $U (local.get $v) (local.get $j))))
+              (local.set $j (i32.add (local.get $j) (i32.const 1)))
+              (br $cmp)))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $scan)))
+  (i32.const -1))
+"#),
+    ("$str_last_index", &["$str_clamp", "$str_at_eq"], r#"
+;; lastIndexOf: where $t last is in $s at or before $from (NaN: anywhere), or -1.
+(func $str_last_index (param $s (ref null $S)) (param $t (ref null $S)) (param $from f64) (result i32)
+  (local $i i32) (local $last i32)
+  (if (f64.ne (local.get $from) (local.get $from)) (then (local.set $from (f64.const inf))))
+  (local.set $last (i32.sub (struct.get $S 0 (local.get $s)) (struct.get $S 0 (local.get $t))))
+  (if (i32.lt_s (local.get $last) (i32.const 0)) (then (return (i32.const -1))))
+  (local.set $i (call $str_clamp (local.get $from) (struct.get $S 0 (local.get $s))))
+  (if (i32.gt_s (local.get $i) (local.get $last)) (then (local.set $i (local.get $last))))
+  (loop $scan
+    (if (call $str_at_eq (local.get $s) (local.get $t) (local.get $i)) (then (return (local.get $i))))
+    (local.set $i (i32.sub (local.get $i) (i32.const 1)))
+    (br_if $scan (i32.ge_s (local.get $i) (i32.const 0))))
+  (i32.const -1))
+"#),
+    ("$str_starts", &["$str_clamp", "$str_at_eq"], r#"
+(func $str_starts (param $s (ref null $S)) (param $t (ref null $S)) (param $pos f64) (result i32)
+  (local $at i32)
+  (local.set $at (call $str_clamp (local.get $pos) (struct.get $S 0 (local.get $s))))
+  (if (i32.gt_u (i32.add (local.get $at) (struct.get $S 0 (local.get $t))) (struct.get $S 0 (local.get $s)))
+    (then (return (i32.const 0))))
+  (call $str_at_eq (local.get $s) (local.get $t) (local.get $at)))
+"#),
+    ("$str_ends", &["$str_clamp", "$str_at_eq"], r#"
+(func $str_ends (param $s (ref null $S)) (param $t (ref null $S)) (param $end f64) (result i32)
+  (local $at i32)
+  (local.set $at (i32.sub (call $str_clamp (local.get $end) (struct.get $S 0 (local.get $s)))
+                          (struct.get $S 0 (local.get $t))))
+  (if (i32.lt_s (local.get $at) (i32.const 0)) (then (return (i32.const 0))))
+  (call $str_at_eq (local.get $s) (local.get $t) (local.get $at)))
+"#),
+    ("$str_repeat", &["$str_sub"], r#"
+;; repeat: a negative or infinite count, or a result longer than MAX_LENGTH,
+;; is a RangeError in JavaScript, and traps here.
+(func $str_repeat (param $s (ref null $S)) (param $x f64) (result (ref null $S))
+  (local $n i32) (local $out (ref null $S))
+  (if (f64.ne (local.get $x) (local.get $x)) (then (local.set $x (f64.const 0))))
+  (local.set $x (f64.trunc (local.get $x)))
+  (if (i32.or (f64.lt (local.get $x) (f64.const 0)) (f64.eq (local.get $x) (f64.const inf))) (then unreachable))
+  (local.set $out (call $str_sub (local.get $s) (i32.const 0) (i32.const 0)))
+  (if (i32.or (f64.eq (local.get $x) (f64.const 0)) (i32.eqz (struct.get $S 0 (local.get $s))))
+    (then (return (local.get $out))))
+  (if (f64.gt (f64.mul (local.get $x) (f64.convert_i32_u (struct.get $S 0 (local.get $s)))) (f64.const {MAX_LENGTH}))
+    (then unreachable))
+  (local.set $n (i32.trunc_f64_u (local.get $x)))
+  (loop $l
+    (if (i32.and (local.get $n) (i32.const 1)) (then (local.set $out (call $str_cat (local.get $out) (local.get $s)))))
+    (local.set $n (i32.shr_u (local.get $n) (i32.const 1)))
+    (if (local.get $n) (then (local.set $s (call $str_cat (local.get $s) (local.get $s))) (br $l))))
+  (local.get $out))
+"#),
+    ("$str_ws", &[], r#"
+;; Whether $c is WhiteSpace or a LineTerminator, which trim removes.
+(func $str_ws (param $c i32) (result i32)
+  (if (i32.le_u (local.get $c) (i32.const 32))
+    (then (return (i32.or (i32.eq (local.get $c) (i32.const 32))
+                          (i32.le_u (i32.sub (local.get $c) (i32.const 9)) (i32.const 4))))))
+  (if (i32.lt_u (local.get $c) (i32.const 0xa0)) (then (return (i32.const 0))))
+  (i32.or
+    (i32.or
+      (i32.or (i32.eq (local.get $c) (i32.const 0xa0)) (i32.eq (local.get $c) (i32.const 0x1680)))
+      (i32.or (i32.le_u (i32.sub (local.get $c) (i32.const 0x2000)) (i32.const 10))
+              (i32.le_u (i32.sub (local.get $c) (i32.const 0x2028)) (i32.const 1))))
+    (i32.or
+      (i32.or (i32.eq (local.get $c) (i32.const 0x202f)) (i32.eq (local.get $c) (i32.const 0x205f)))
+      (i32.or (i32.eq (local.get $c) (i32.const 0x3000)) (i32.eq (local.get $c) (i32.const 0xfeff))))))
+"#),
+    ("$str_trim", &["$str_ws", "$str_sub"], r#"
+;; trim ($mode 3), trimStart (1) and trimEnd (2).
+(func $str_trim (param $s (ref null $S)) (param $mode i32) (result (ref null $S))
+  (local $u (ref null $U)) (local $a i32) (local $b i32)
+  (local.set $b (struct.get $S 0 (local.get $s)))
+  (if (i32.eqz (local.get $b)) (then (return (local.get $s))))
+  (local.set $u (call $str_flat (local.get $s)))
+  (if (i32.and (local.get $mode) (i32.const 1))
+    (then (block $done (loop $l
+      (br_if $done (i32.ge_u (local.get $a) (local.get $b)))
+      (br_if $done (i32.eqz (call $str_ws (array.get_u $U (local.get $u) (local.get $a)))))
+      (local.set $a (i32.add (local.get $a) (i32.const 1)))
+      (br $l)))))
+  (if (i32.and (local.get $mode) (i32.const 2))
+    (then (block $done (loop $l
+      (br_if $done (i32.le_u (local.get $b) (local.get $a)))
+      (br_if $done (i32.eqz (call $str_ws (array.get_u $U (local.get $u) (i32.sub (local.get $b) (i32.const 1))))))
+      (local.set $b (i32.sub (local.get $b) (i32.const 1)))
+      (br $l)))))
+  (call $str_sub (local.get $s) (local.get $a) (local.get $b)))
+"#),
+    ("$str_cmp", &[], r#"
+;; -1, 0 or 1 as $a sorts before, with or after $b, by code units.
+(func $str_cmp (param $a (ref null $S)) (param $b (ref null $S)) (result i32)
+  (local $u (ref null $U)) (local $v (ref null $U)) (local $n i32) (local $i i32) (local $x i32) (local $y i32)
+  (local $la i32) (local $lb i32)
+  (local.set $la (struct.get $S 0 (local.get $a)))
+  (local.set $lb (struct.get $S 0 (local.get $b)))
+  (local.set $n (select (local.get $la) (local.get $lb) (i32.lt_u (local.get $la) (local.get $lb))))
+  (if (local.get $n) (then
+    (local.set $u (call $str_flat (local.get $a)))
+    (local.set $v (call $str_flat (local.get $b)))
+    (loop $l
+      (local.set $x (array.get_u $U (local.get $u) (local.get $i)))
+      (local.set $y (array.get_u $U (local.get $v) (local.get $i)))
+      (if (i32.ne (local.get $x) (local.get $y))
+        (then (return (select (i32.const -1) (i32.const 1) (i32.lt_u (local.get $x) (local.get $y))))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $l (i32.lt_u (local.get $i) (local.get $n))))))
+  (i32.sub (i32.gt_u (local.get $la) (local.get $lb)) (i32.lt_u (local.get $la) (local.get $lb))))
+"#),
+];

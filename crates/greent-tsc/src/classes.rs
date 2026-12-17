@@ -89,7 +89,7 @@ impl<'a> Compiler<'a> {
             }
     }
 
-    fn array(&self, elem: Ty) -> Ty {
+    pub(super) fn array(&self, elem: Ty) -> Ty {
         let mut arrays = self.arrays.borrow_mut();
         let i = match arrays.iter().position(|t| *t == elem) {
             Some(i) => i,

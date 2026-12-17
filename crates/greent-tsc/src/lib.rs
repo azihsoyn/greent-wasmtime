@@ -34,6 +34,8 @@ use swc_ecma_ast as ast;
 use swc_ecma_parser::{Parser, StringInput, Syntax, TsSyntax};
 
 mod classes;
+mod numstr;
+mod pow10;
 mod strings;
 
 use classes::Place;
@@ -126,6 +128,7 @@ pub fn compile_to_wat(filename: &str, source: &str) -> Result<String, String> {
             arrays: RefCell::new(Vec::new()),
             dispatch: BTreeSet::new(),
             lits: Vec::new(),
+            str_fns: BTreeSet::new(),
             consts: HashMap::new(),
         };
         let out = c.module(&module)?;
@@ -190,6 +193,8 @@ struct Compiler<'a> {
     strings: Vec<u8>,
     /// String values' literals, as UTF-16 (`strings.rs`).
     lits: Vec<Vec<u16>>,
+    /// The string runtime's functions that are emitted only when used.
+    str_fns: BTreeSet<&'static str>,
     spec: Spec,
 }
 
@@ -1090,8 +1095,11 @@ impl<'a> Compiler<'a> {
                 continue;
             }
             match self.expr(func, &arg.expr)? {
-                Ty::Int => func.emit("f64.convert_i32_s\ncall $rt_num"),
-                Ty::Num => func.emit("call $rt_num"),
+                Ty::Int => func.emit("call $rt_int"),
+                Ty::Num => {
+                    self.use_str_fn("$num_print");
+                    func.emit("call $num_print");
+                }
                 Ty::Bool => func.emit("call $rt_bool"),
                 Ty::Str => func.emit("call $str_print"),
                 _ => {
@@ -1113,6 +1121,7 @@ impl<'a> Compiler<'a> {
         match e {
             E::Lit(ast::Lit::Num(n)) => Ok(Self::number(func, n.value)),
             E::Lit(ast::Lit::Str(s)) => Ok(self.string_lit(func, s)),
+            E::Tpl(t) => self.template(func, t),
             E::Lit(ast::Lit::Bool(b)) => {
                 func.emit(if b.value { "i32.const 1" } else { "i32.const 0" });
                 Ok(Ty::Bool)
@@ -1263,8 +1272,8 @@ impl<'a> Compiler<'a> {
     ) -> R<Ty> {
         use ast::BinaryOp as B;
         let (r, code) = self.aside(func, right)?;
-        if op == B::Add && l == Ty::Str {
-            return self.string_add(func, span, r, code);
+        if op == B::Add && (l == Ty::Str || r == Ty::Str) {
+            return self.string_add(func, span, l, r, code);
         }
         if !(l.numeric() && r.numeric()) {
             return self.err(
@@ -1494,6 +1503,18 @@ impl<'a> Compiler<'a> {
             return Ok(self.from_int32(func, b.op == B::ZeroFillRShift));
         }
         let (r, code) = self.aside(func, &b.right)?;
+        if (l, r) == (Ty::Str, Ty::Str) && matches!(b.op, B::Lt | B::LtEq | B::Gt | B::GtEq) {
+            func.code.push_str(&code);
+            self.use_str_fn("$str_cmp");
+            func.emit("call $str_cmp\ni32.const 0");
+            func.emit(match b.op {
+                B::Lt => "i32.lt_s",
+                B::LtEq => "i32.le_s",
+                B::Gt => "i32.gt_s",
+                _ => "i32.ge_s",
+            });
+            return Ok(Ty::Bool);
+        }
         if (l, r) == (Ty::Str, Ty::Str) && matches!(b.op, B::EqEqEq | B::EqEq | B::NotEqEq | B::NotEq) {
             func.code.push_str(&code);
             func.emit("call $str_eq");
@@ -1602,6 +1623,9 @@ impl<'a> Compiler<'a> {
             ast::Callee::Expr(e) => e,
             _ => return self.err(c.span, "this call is not supported yet"),
         };
+        if is_member(&c.callee, "String", "fromCharCode") {
+            return self.from_char_code(func, c);
+        }
         if is_member(&c.callee, "performance", "now") && c.args.is_empty() {
             self.impure(func);
             func.emit("call $rt_now");
@@ -1916,8 +1940,8 @@ mod tests {
             "expected number, found boolean",
         );
         fails("const o = { a: 1 };", "not supported yet");
-        fails("let s = 'x'.slice(1);", "string has no method `slice` yet");
-        fails("let s = 'x' + 1;", "only strings can be added to strings yet, not number");
+        fails("let s = 'x'.padStart(3);", "string has no method `padStart` yet");
+        fails("let s = 'x' + null;", "cannot be turned into a string yet");
         fails("missing();", "`missing` is not a function");
     }
 }

@@ -49,34 +49,15 @@
 
   ;; A number as console.log prints it, for integers below 2^63; other
   ;; values get up to 6 decimals, not the shortest round-trip digits.
-  (func $rt_num (param $x f64) (local $i f64) (local $f f64) (local $d i32) (local $k i32)
-    (if (f64.ne (local.get $x) (local.get $x)) (then (call $rt_str3 (i32.const 78) (i32.const 97) (i32.const 78)) (return)))
-    (if (f64.lt (local.get $x) (f64.const 0)) (then (call $rt_ch (i32.const 45)) (local.set $x (f64.neg (local.get $x)))))
-    (if (f64.eq (local.get $x) (f64.const inf))
-      (then (call $rt_str (i32.const 8192) (i32.const 8)) (return)))
-    (if (f64.ge (local.get $x) (f64.const 9.2e18))
-      (then (call $rt_u64 (i64.trunc_f64_u (f64.div (local.get $x) (f64.const 1e15))))
-            (call $rt_str (i32.const 8200) (i32.const 4)) (return)))
-    (local.set $i (f64.trunc (local.get $x)))
-    (call $rt_u64 (i64.trunc_f64_u (local.get $i)))
-    (local.set $f (f64.nearest (f64.mul (f64.sub (local.get $x) (local.get $i)) (f64.const 1e6))))
-    (if (f64.eq (local.get $f) (f64.const 0)) (then (return)))
-    (call $rt_ch (i32.const 46))
-    (local.set $k (i32.const 100000))
-    (local.set $d (i32.trunc_f64_u (local.get $f)))
-    (block $done (loop $l
-      (br_if $done (i32.eqz (local.get $d)))
-      (call $rt_ch (i32.add (i32.const 48) (i32.div_u (local.get $d) (local.get $k))))
-      (local.set $d (i32.rem_u (local.get $d) (local.get $k)))
-      (local.set $k (i32.div_u (local.get $k) (i32.const 10)))
-      (br $l))))
-
-  (func $rt_str3 (param i32 i32 i32) (call $rt_ch (local.get 0)) (call $rt_ch (local.get 1)) (call $rt_ch (local.get 2)))
+  (func $rt_int (param $x i32)
+    (if (i32.lt_s (local.get $x) (i32.const 0)) (then (call $rt_ch (i32.const 45))))
+    (call $rt_u64 (i64.extend_i32_u (select (i32.sub (i32.const 0) (local.get $x)) (local.get $x)
+                                            (i32.lt_s (local.get $x) (i32.const 0))))))
 
   (func $rt_bool (param $b i32)
     (if (local.get $b)
-      (then (call $rt_str (i32.const 8204) (i32.const 4)))
-      (else (call $rt_str (i32.const 8208) (i32.const 5)))))
+      (then (call $rt_str (i32.const 8192) (i32.const 4)))
+      (else (call $rt_str (i32.const 8196) (i32.const 5)))))
 
   ;; JS `%`: the exact remainder, with the sign of $x.
   (func $rt_rem (param $x f64) (param $y f64) (result f64)
@@ -122,7 +103,7 @@
       (br $step)))
     (f64.copysign (local.get $r) (local.get $x)))
 
-  (data (i32.const 8192) "Infinitye+15truefalse")
+  (data (i32.const 8192) "truefalse")
   ;; JS ToInt32: the integer part modulo 2^32, as a signed i32; NaN and infinities are 0.
   (func $rt_toint32 (param $x f64) (result i32) (local $m f64)
     (if (i32.and (f64.ge (local.get $x) (f64.const -2147483648)) (f64.lt (local.get $x) (f64.const 2147483648)))
