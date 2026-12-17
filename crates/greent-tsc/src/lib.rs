@@ -36,6 +36,7 @@ use swc_ecma_parser::{Parser, StringInput, Syntax, TsSyntax};
 mod classes;
 mod closures;
 mod exceptions;
+mod generics;
 mod numstr;
 mod pow10;
 mod strings;
@@ -146,6 +147,10 @@ pub fn compile_to_wat(filename: &str, source: &str) -> Result<String, String> {
             lifted: Vec::new(),
             fn_values: BTreeSet::new(),
             unions: RefCell::new(Vec::new()),
+            generics: HashMap::new(),
+            instances: Vec::new(),
+            type_env: RefCell::new(Vec::new()),
+            hint_params_only: false,
             consts: HashMap::new(),
         };
         let out = c.module(&module)?;
@@ -223,6 +228,14 @@ struct Compiler<'a> {
     fn_values: BTreeSet<String>,
     /// Each union type's members (`unions.rs`).
     unions: RefCell<Vec<Vec<Ty>>>,
+    /// Generic functions, the instances asked for (name and type
+    /// arguments), and the type parameters in scope (`generics.rs`).
+    generics: HashMap<String, &'a ast::Function>,
+    instances: Vec<(String, Vec<Ty>)>,
+    type_env: RefCell<Vec<HashMap<String, Ty>>>,
+    /// While a closure argument is compiled to infer type arguments: its
+    /// hint gives the parameters only.
+    hint_params_only: bool,
     spec: Spec,
 }
 
@@ -373,6 +386,12 @@ impl<'a> Compiler<'a> {
         // Signatures first, so calls may come before the declaration.
         for s in &stmts {
             if let ast::Stmt::Decl(ast::Decl::Fn(f)) = s {
+                if f.function.type_params.is_some() {
+                    if self.generics.insert(f.ident.sym.to_string(), &f.function).is_some() {
+                        return self.err(f.ident.span, format!("`{}` is declared twice", f.ident.sym));
+                    }
+                    continue;
+                }
                 let sig = self.signature(&f.function)?;
                 if self.fns.insert(f.ident.sym.to_string(), sig).is_some() {
                     return self.err(f.ident.span, format!("`{}` is declared twice", f.ident.sym));
@@ -439,18 +458,12 @@ impl<'a> Compiler<'a> {
         }
         for s in &stmts {
             if let ast::Stmt::Decl(ast::Decl::Fn(f)) = s {
-                let name = &*f.ident.sym;
-                let kind = if self.pure(name) { Kind::Fallback } else { Kind::Plain };
-                out.push_str(&self.function(name, &f.function, kind)?);
-                if self.int_version(name) {
-                    let int = self.function(name, &f.function, Kind::Int)?;
-                    if self.int_version(name) {
-                        out.push_str(&int);
-                        out.push_str(&self.wrapper(name));
-                    }
+                if f.function.type_params.is_none() {
+                    out.push_str(&self.compile_fn(&f.ident.sym, &f.function)?);
                 }
             }
         }
+        self.compile_instances(&mut out)?;
         start.emit("call $rt_flush");
         out.push_str(&self.render("(export \"_start\")", "_start", &[], &start));
         for (c, m) in std::mem::take(&mut self.dispatch) {
@@ -541,6 +554,20 @@ impl<'a> Compiler<'a> {
 
     fn impure(&mut self, func: &Func) {
         self.spec.impure.insert(func.name.clone());
+    }
+
+    /// A function's versions: f64 (or plain), integer, and the wrapper.
+    fn compile_fn(&mut self, name: &str, f: &ast::Function) -> R<String> {
+        let kind = if self.pure(name) { Kind::Fallback } else { Kind::Plain };
+        let mut out = self.function(name, f, kind)?;
+        if self.int_version(name) {
+            let int = self.function(name, f, Kind::Int)?;
+            if self.int_version(name) {
+                out.push_str(&int);
+                out.push_str(&self.wrapper(name));
+            }
+        }
+        Ok(out)
     }
 
     fn function(&mut self, name: &str, f: &ast::Function, kind: Kind) -> R<String> {
@@ -1794,7 +1821,11 @@ impl<'a> Compiler<'a> {
             return self.method_call(func, c, m);
         }
         let named = match &**callee {
-            ast::Expr::Ident(i) => func.binding(&i.sym).is_none() && !self.globals.contains_key(&*i.sym) && self.fns.contains_key(&*i.sym),
+            ast::Expr::Ident(i) => {
+                func.binding(&i.sym).is_none()
+                    && !self.globals.contains_key(&*i.sym)
+                    && (self.fns.contains_key(&*i.sym) || self.generics.contains_key(&*i.sym))
+            }
             _ => false,
         };
         if let ast::Expr::Ident(i) = &**callee {
@@ -1810,7 +1841,11 @@ impl<'a> Compiler<'a> {
             return self.call_closure(func, c.span, f, &code, &c.args);
         }
         let ast::Expr::Ident(name) = &**callee else { unreachable!() };
-        let callee = name.sym.to_string();
+        let callee = if self.is_generic(func, &name.sym) {
+            self.instance(func, c, &name.sym, name.span)?
+        } else {
+            name.sym.to_string()
+        };
         let Some(sig) = self.fns.get(&callee) else {
             return self.err(name.span, format!("`{}` is not a function", name.sym));
         };
@@ -1911,6 +1946,14 @@ fn int_literal(e: &ast::Expr) -> Option<i64> {
 }
 
 /// Whether control never reaches the end of `s`.
+/// `t` without parentheses.
+fn strip_ts(t: &ast::TsType) -> &ast::TsType {
+    match t {
+        ast::TsType::TsParenthesizedType(p) => strip_ts(&p.type_ann),
+        t => t,
+    }
+}
+
 fn leaves(s: &ast::Stmt) -> bool {
     match s {
         ast::Stmt::Return(_) | ast::Stmt::Break(_) | ast::Stmt::Continue(_) => true,
@@ -2091,6 +2134,8 @@ mod tests {
         fails("let s = 'x'.padStart(3);", "string has no method `padStart` yet");
         fails("let s = 'x' + null;", "cannot be turned into a string yet");
         fails("missing();", "`missing` is not a function");
+        fails("function none<T>(): T[] { return []; }\nnone();", "cannot infer `T` of `none`");
+        fails("function id<T>(x: T): T { return x; }\nid<number, string>(1);", "`id` takes 1 type argument");
         fails(
             "function f(): number { try { return 1; } finally { console.log(2); } }",
             "inside a `try` with `finally` is not supported yet",

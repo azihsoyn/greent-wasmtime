@@ -225,6 +225,7 @@ impl<'a> Compiler<'a> {
         }
         let ret = match (ret_ann, &hint, &body) {
             (Some(t), _, _) => Some(self.ty(&t.type_ann)?),
+            (None, Some(_), _) if self.hint_params_only => None,
             (None, Some(h), _) => Some(h.ret),
             (None, None, Body::Expr(_)) => None,
             (None, None, Body::Block(_)) => None,
