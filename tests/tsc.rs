@@ -97,3 +97,10 @@ fn closures_match_node() {
 fn unions_match_node() {
     run("unions");
 }
+
+/// Exceptions: `throw` of any value, `try`/`catch`/`finally`, nesting,
+/// `Error` and its subclasses, and catch variables narrowed by tests.
+#[test]
+fn exceptions_match_node() {
+    run("exceptions");
+}

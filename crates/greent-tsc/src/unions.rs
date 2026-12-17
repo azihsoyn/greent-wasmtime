@@ -229,6 +229,12 @@ impl<'a> Compiler<'a> {
                 if kept.is_empty() {
                     return Vec::new();
                 }
+                // `x instanceof C` makes `x` a `C`, whichever subclass it is.
+                if let (B::InstanceOf, false, ast::Expr::Ident(c)) = (b.op, negate, &*b.right) {
+                    if let Some(&c) = self.class_ids.get(&*c.sym) {
+                        return vec![(key, Ty::Obj(c))];
+                    }
+                }
                 vec![(key, self.union_of(kept))]
             }
             _ => Vec::new(),
