@@ -982,6 +982,30 @@ const RUNTIME: &str = r#"
 const EXTRA: &[(&str, &[&str], &str)] = &[
     // In numstr.rs.
     ("$num_str", &[], ""),
+    // Unions (unions.rs).
+    ("$u_print", &["$num_print"], r#"
+(func $u_print (param $v anyref)
+  (if (ref.is_null (local.get $v)) (then (call $rt_str (i32.const 8201) (i32.const 4)) (return)))
+  (if (ref.test (ref i31) (local.get $v))
+    (then (call $rt_bool (i31.get_s (ref.cast (ref i31) (local.get $v)))) (return)))
+  (if (ref.test (ref $S) (local.get $v))
+    (then (call $str_print (ref.cast (ref $S) (local.get $v))) (return)))
+  (call $num_print (struct.get $Num 0 (ref.cast (ref $Num) (local.get $v)))))
+"#),
+    ("$u_truthy", &[], r#"
+;; JavaScript's truthiness of what a union holds.
+(func $u_truthy (param $v anyref) (result i32)
+  (local $x f64)
+  (if (ref.is_null (local.get $v)) (then (return (i32.const 0))))
+  (if (ref.test (ref i31) (local.get $v)) (then (return (i31.get_s (ref.cast (ref i31) (local.get $v))))))
+  (if (ref.test (ref $S) (local.get $v))
+    (then (return (i32.ne (struct.get $S 0 (ref.cast (ref $S) (local.get $v))) (i32.const 0)))))
+  (if (ref.test (ref $Num) (local.get $v))
+    (then
+      (local.set $x (struct.get $Num 0 (ref.cast (ref $Num) (local.get $v))))
+      (return (f64.gt (f64.abs (local.get $x)) (f64.const 0)))))
+  (i32.const 1))
+"#),
     // Made by split_fn, for the type of string arrays.
     ("$str_split", &["$str_index", "$str_sub"], ""),
     ("$num_print", &["$num_str"], r#"

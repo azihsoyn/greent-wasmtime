@@ -38,6 +38,7 @@ mod closures;
 mod numstr;
 mod pow10;
 mod strings;
+mod unions;
 
 use classes::Place;
 use strings::{Counter, LoopReads};
@@ -66,6 +67,9 @@ enum Ty {
     /// A function (an index into `Compiler::fn_types`, its signature;
     /// `closures.rs`).
     Fn(usize),
+    /// A union of two or more of the above (an index into
+    /// `Compiler::unions`, its members; `unions.rs`).
+    Union(usize),
 }
 
 impl Ty {
@@ -74,7 +78,7 @@ impl Ty {
     }
 
     fn is_ref(self) -> bool {
-        matches!(self, Ty::Null | Ty::Obj(_) | Ty::Arr(_) | Ty::Str | Ty::Fn(_))
+        matches!(self, Ty::Null | Ty::Obj(_) | Ty::Arr(_) | Ty::Str | Ty::Fn(_) | Ty::Union(_))
     }
 }
 
@@ -138,6 +142,7 @@ pub fn compile_to_wat(filename: &str, source: &str) -> Result<String, String> {
             closure_types: Vec::new(),
             lifted: Vec::new(),
             fn_values: BTreeSet::new(),
+            unions: RefCell::new(Vec::new()),
             consts: HashMap::new(),
         };
         let out = c.module(&module)?;
@@ -213,6 +218,8 @@ struct Compiler<'a> {
     closure_types: Vec<String>,
     lifted: Vec<String>,
     fn_values: BTreeSet<String>,
+    /// Each union type's members (`unions.rs`).
+    unions: RefCell<Vec<Vec<Ty>>>,
     spec: Spec,
 }
 
@@ -272,6 +279,8 @@ struct Func {
     /// While a closure's body is compiled only to learn its return type:
     /// the type of its first `return`, once seen.
     infer_ret: Option<Option<Ty>>,
+    /// Union variables narrowed by tests, innermost last: key and type.
+    narrow: Vec<(String, Ty)>,
     code: String,
 }
 
@@ -293,6 +302,7 @@ impl Func {
             string_reads: 0,
             captured: HashSet::new(),
             infer_ret: None,
+            narrow: Vec::new(),
             code: String::new(),
         }
     }
@@ -658,6 +668,7 @@ impl<'a> Compiler<'a> {
     fn coerce(&self, func: &mut Func, span: Span, want: Ty, got: Ty) -> R<()> {
         self.check(span, want, got)?;
         match (want, got) {
+            (Ty::Union(_), g) if !matches!(g, Ty::Union(_)) => self.to_union(func, g),
             (Ty::Num, Ty::Int) => func.emit("f64.convert_i32_s"),
             (Ty::Int, Ty::Num) => func.emit("i32.trunc_sat_f64_s"),
             _ => {}
@@ -706,10 +717,12 @@ impl<'a> Compiler<'a> {
             S::Block(b) => {
                 func.scopes.push(HashMap::new());
                 let bounds = func.bounds.len();
+                let narrow = func.narrow.len();
                 for s in &b.stmts {
                     self.stmt(func, s)?;
                 }
                 func.bounds.truncate(bounds);
+                func.narrow.truncate(narrow);
                 func.scopes.pop();
             }
             S::Decl(ast::Decl::Var(v)) => {
@@ -772,24 +785,34 @@ impl<'a> Compiler<'a> {
                     self.facts(func, &i.test, false),
                     self.facts(func, &i.test, true),
                 );
+                let (narrow_yes, narrow_no) = (
+                    self.narrowings(func, &i.test, false),
+                    self.narrowings(func, &i.test, true),
+                );
                 self.cond(func, &i.test)?;
                 func.emit("if");
                 func.labels.push(Label::Other);
                 let bounds = func.bounds.len();
+                let narrow = func.narrow.len();
                 func.bounds.extend(yes);
+                func.narrow.extend(narrow_yes);
                 self.stmt(func, &i.cons)?;
                 func.bounds.truncate(bounds);
+                func.narrow.truncate(narrow);
                 if let Some(alt) = &i.alt {
                     func.emit("else");
                     func.bounds.extend(no.clone());
+                    func.narrow.extend(narrow_no.clone());
                     self.stmt(func, alt)?;
                     func.bounds.truncate(bounds);
+                    func.narrow.truncate(narrow);
                 }
                 func.labels.pop();
                 func.emit("end");
                 if i.alt.is_none() && leaves(&i.cons) {
                     // The rest of the block runs only when the test failed.
                     func.bounds.extend(no);
+                    func.narrow.extend(narrow_no);
                 }
             }
             S::While(w) => self.lp(func, None, Some(&w.test), None, &w.body, None)?,
@@ -935,6 +958,7 @@ impl<'a> Compiler<'a> {
             // A non-zero i32 is true.
             Ty::Bool | Ty::Int => {}
             Ty::Null | Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_) => func.emit("ref.is_null\ni32.eqz"),
+            Ty::Union(_) => self.union_cond(func),
             // A string is true unless it is empty.
             Ty::Str => func.emit("struct.get $S 0\ni32.const 0\ni32.ne"),
             Ty::Num => {
@@ -1030,6 +1054,9 @@ impl<'a> Compiler<'a> {
             (Ty::Int, Ty::Num, Place::Var(v)) => self.demote(func, v),
             (Ty::Int, Ty::Num, Place::Field { class, idx, .. }) => self.demote_field(*class, *idx),
             _ => {}
+        }
+        if let Place::Var(v) = &place {
+            self.check_narrowed_store(func, a.right.span(), v, got)?;
         }
         self.coerce(func, a.right.span(), ty, got)?;
         self.place_set(func, &place, ty, keep);
@@ -1168,6 +1195,7 @@ impl<'a> Compiler<'a> {
                 }
                 Ty::Bool => func.emit("call $rt_bool"),
                 Ty::Str => func.emit("call $str_print"),
+                Ty::Union(u) => self.print_union(func, arg.span(), u)?,
                 _ => {
                     return self.err(
                         arg.span(),
@@ -1214,7 +1242,7 @@ impl<'a> Compiler<'a> {
             E::Ident(i) => {
                 let (var, ty) = self.var(func, i.span, &i.sym)?;
                 Self::get(func, &var);
-                Ok(ty)
+                Ok(self.narrowed_read(func, &var, ty))
             }
             E::Paren(p) => self.expr(func, &p.expr),
             E::Lit(ast::Lit::Null(_)) => {
@@ -1237,15 +1265,24 @@ impl<'a> Compiler<'a> {
                     self.facts(func, &c.test, false),
                     self.facts(func, &c.test, true),
                 );
+                let (narrow_yes, narrow_no) = (
+                    self.narrowings(func, &c.test, false),
+                    self.narrowings(func, &c.test, true),
+                );
                 self.cond(func, &c.test)?;
                 // The result type is known once both arms are compiled.
                 let bounds = func.bounds.len();
+                let narrow = func.narrow.len();
                 func.bounds.extend(yes);
+                func.narrow.extend(narrow_yes);
                 let cons = self.aside(func, &c.cons);
                 func.bounds.truncate(bounds);
+                func.narrow.truncate(narrow);
                 func.bounds.extend(no);
+                func.narrow.extend(narrow_no);
                 let alt = self.aside(func, &c.alt);
                 func.bounds.truncate(bounds);
+                func.narrow.truncate(narrow);
                 let ((cons_ty, mut cons), (alt_ty, mut alt)) = (cons?, alt?);
                 if cons_ty == Ty::Void {
                     return self.err(c.cons.span(), "a void value has no result");
@@ -1254,15 +1291,20 @@ impl<'a> Compiler<'a> {
                     if cons_ty == alt_ty { cons_ty } else { Ty::Num }
                 } else if self.assignable(cons_ty, alt_ty) {
                     cons_ty
-                } else {
-                    self.check(c.alt.span(), alt_ty, cons_ty)?;
+                } else if self.assignable(alt_ty, cons_ty) {
                     alt_ty
+                } else if alt_ty == Ty::Void {
+                    return self.err(c.alt.span(), "a void value has no result");
+                } else {
+                    self.union_of(vec![cons_ty, alt_ty])
                 };
                 if ty == Ty::Null {
                     return self.err(c.span, "both arms are null");
                 }
                 for (t, code) in [(cons_ty, &mut cons), (alt_ty, &mut alt)] {
-                    if t != ty && t.numeric() {
+                    if let Ty::Union(_) = ty {
+                        code.push_str(unions::to_union_code(t));
+                    } else if t != ty && t.numeric() {
                         code.push_str("f64.convert_i32_s\n");
                     }
                 }
@@ -1324,6 +1366,7 @@ impl<'a> Compiler<'a> {
                 func.emit("i32.eqz");
                 Ok(Ty::Bool)
             }
+            U::TypeOf => self.type_of_expr(func, &u.arg),
             U::Tilde => {
                 self.operand32(func, &u.arg)?;
                 func.emit("i32.const -1\ni32.xor");
@@ -1526,7 +1569,11 @@ impl<'a> Compiler<'a> {
             let l = self.expr(func, &b.left)?;
             self.check(b.left.span(), Ty::Bool, l)?;
             func.emit("if (result i32)");
+            // The right side runs only when the left decided nothing.
+            let narrow = func.narrow.len();
+            let n = self.narrowings(func, &b.left, b.op == B::LogicalOr);
             if b.op == B::LogicalAnd {
+                func.narrow.extend(n);
                 let r = self.expr(func, &b.right)?;
                 self.check(b.right.span(), Ty::Bool, r)?;
                 func.emit("else");
@@ -1534,11 +1581,19 @@ impl<'a> Compiler<'a> {
             } else {
                 func.emit("i32.const 1");
                 func.emit("else");
+                func.narrow.extend(n);
                 let r = self.expr(func, &b.right)?;
                 self.check(b.right.span(), Ty::Bool, r)?;
             }
+            func.narrow.truncate(narrow);
             func.emit("end");
             return Ok(Ty::Bool);
+        }
+        if let Some(ty) = self.typeof_compare(func, b)? {
+            return Ok(ty);
+        }
+        if b.op == B::InstanceOf {
+            return self.instance_of(func, b);
         }
         if let Some(op) = cmp32(b.op) {
             let (li, ri) = (self.is_int32(func, &b.left), self.is_int32(func, &b.right));
@@ -1598,6 +1653,9 @@ impl<'a> Compiler<'a> {
             return Ok(Ty::Bool);
         }
         if l.is_ref() || r.is_ref() {
+            if matches!((l, r), (Ty::Union(_), t) | (t, Ty::Union(_)) if t != Ty::Null) {
+                return self.err(b.span, "a union can be compared with `null` only; narrow it first");
+            }
             let (eq, ne) = (
                 matches!(b.op, B::EqEqEq | B::EqEq),
                 matches!(b.op, B::NotEqEq | B::NotEq),
@@ -2028,6 +2086,12 @@ mod tests {
         fails("let s = 'x'.padStart(3);", "string has no method `padStart` yet");
         fails("let s = 'x' + null;", "cannot be turned into a string yet");
         fails("missing();", "`missing` is not a function");
+        fails("let u: number | string = 1; let b = u === \"a\";", "a union can be compared with `null` only");
+        fails(
+            "function f(u: number | string): void { if (typeof u === \"number\") { u = \"s\"; } }",
+            "assigning string to a variable narrowed to number",
+        );
+        fails("function f(u: number | string): number { return u + 1; }", "`+` on");
         fails(
             "function f(): number { const fs: (() => number)[] = []; for (let i = 0; i < 3; i++) fs.push(() => i); return 0; }",
             "a closure captures the loop variable `i`",
