@@ -499,7 +499,31 @@ Slower when turned off:
 - Those eight plus DUP_RETURN and STACK_SLACK, all ten off together, made no measurable difference either: QuickJS's typescript took +1.26% [−0.64, +3.22] time and raytrace −1.83% [−6.27, +0.79], and Sightglass +0.15% [−0.57, +0.80] cycles, while QuickJS executed 6.23% and 4.92% more instructions.
 - JUMP_THREADING took Ayu's JSON reader from 403.9 ms to 372.8 ms when it was added; the programs here rarely have that shape.
 - With all 14 off, QuickJS takes +10.6% and +12.3% time, and Sightglass +3.94% cycles.
-- Not measured: EPILOGUE_ADD (x64), LSE_SWP (it matters when locks are contended), and any time on x86_64.
+- Not measured: EPILOGUE_ADD (x64), LSE_SWP (it matters when locks are contended), and, until the next section, any time on x86_64.
+
+## Keeping values with many uses in registers (2026-12-18)
+
+With every earlier change on, QuickJS on x86_64 ran 4–8% faster when any one of REGALLOC_FREQ, JUMP_THREADING, MASK_CMP and EDGE_SINK was turned off. The cause is not those four but register allocation. A spill weight is the sum of the weights of a value's uses divided by the length of its live range. The base address of the Wasm memory is used over 1,000 times across the whole function, so its range is long and its weight small: it lost its register and was reloaded from the stack at 1,527 places in the interpreter's function. With any of the four off it happened to keep the register.
+
+`cranelift-regalloc-many-uses.patch` multiplies the weight of a value with more than 50 uses by the square of (uses ÷ 50), at most 1,024. `GREENT_CRANELIFT_REGALLOC_USES=0` turns it off.
+
+Change in time with it (− is faster; CI runners, mean and standard error over eight code positions, made with nops at the start of every function):
+
+| | x86_64 (AMD EPYC 7763) | arm64 (Neoverse-V3) |
+| --- | --- | --- |
+| the same setting twice (typescript, raytrace) | +0.01 ±0.36%, −0.88 ±0.60% | +0.50 ±0.15%, 0.00 ±0.11% |
+| QuickJS typescript | −15.52 ±1.59% | −0.63 ±0.27% |
+| QuickJS raytrace | −10.59 ±1.68% | −1.43 ±0.22% |
+| zstd -T1 | inconclusive (+0.09 ±2.04%) | inconclusive (+1.13 ±1.05%) |
+
+The mean instruction count of Sightglass's 29 programs changes by −0.23% on x86_64 and −0.24% on arm64.
+
+- Fewer: tinygo-regex (−5.79% on x86_64, −7.10% on arm64) and starlingmonkey-markdown on x86_64 (−2.17%).
+- More: at most +0.71%, shootout-xchacha20 on x86_64.
+
+The cost is stack space. More values are spilled, so a call of QuickJS's interpreter function uses 880 bytes of native stack on x86_64 instead of 704, and 1,712 instead of 1,568 with preemption by epoch checks. With epoch checks a deep recursion in JavaScript then hit Wasmtime's limit (512 KiB) before its `RangeError`, so the limit is now 1 MiB. A fiber's stack is still 2 MiB; the remaining 1 MiB is for host functions.
+
+A flat factor of 16 from 300 or 500 uses made QuickJS on x86_64 about as fast. The smooth formula was chosen because it also helps QuickJS on arm64 and tinygo-regex. Raising the limit on splits from 2 to 16 did not remove the reloads.
 
 ## Keeping a loop variable's next value at the loop exit (2026-12-13)
 

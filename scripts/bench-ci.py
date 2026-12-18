@@ -114,9 +114,9 @@ def variants():
 # each off, per architecture (the others do not touch its code).
 SWITCHES = {
     "x86_64": ["EDGE_SINK", "SMALL_BR_TABLE", "MASK_CMP", "DUP_RETURN", "TEST_BAND", "EPILOGUE_ADD", "REMAT_LOOP_EXIT",
-               "REGALLOC_FREQ"],
+               "REGALLOC_FREQ", "REGALLOC_USES"],
     "aarch64": ["EDGE_SINK", "SMALL_BR_TABLE", "MASK_CMP", "DUP_RETURN", "TEST_BAND", "CMP_CONST", "CMN",
-                "ONE_SP", "LSE_SWP", "STACK_SLACK", "REMAT_LOOP_EXIT", "REGALLOC_FREQ", "THREADED"],
+                "ONE_SP", "LSE_SWP", "STACK_SLACK", "REMAT_LOOP_EXIT", "REGALLOC_FREQ", "REGALLOC_USES", "THREADED"],
 }
 
 

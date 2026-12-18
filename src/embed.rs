@@ -19,6 +19,11 @@ use crate::runtime::{self, Embedding, Ending, ThreadHooks, ThreadState, Tuning};
 
 pub use crate::runtime::{Aside, GlobalIndex, Globals, Host, InstanceGlobals, OnTrap, RunHandle, Stopped, Trapped};
 
+/// How much of a fiber's 2 MiB stack wasm may use; the rest is for host
+/// functions. Wasmtime's default is 512 KiB, which an interpreter such as
+/// QuickJS, with up to 1.7 KiB a call, uses up in about 300 nested calls.
+const MAX_WASM_STACK: usize = 1 << 20;
+
 /// The default preemption tick.
 pub const DEFAULT_TICK: Duration = Duration::from_millis(1);
 /// pingpong (200 threads, 16 workers): 256 shards still collide, 1024 and above are on par.
@@ -412,6 +417,7 @@ fn engine(options: &Options, tuning: &mut Tuning, target: Option<&str>) -> wasmt
         .wasm_exceptions(true)
         .collector(wasmtime::Collector::Copying)
         .epoch_interruption(options.epoch);
+    config.max_wasm_stack(MAX_WASM_STACK);
     // Each thread's store of a module with exception tags gets a GC heap at
     // instantiation. Wasmtime's default reserves 4 GiB of address space for it,
     // and unmapping that at every thread's exit serializes spawns across

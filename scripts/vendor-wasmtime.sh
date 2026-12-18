@@ -197,4 +197,8 @@ apply . cranelift-jump-threading-test-values.patch
 vendor_crates . regalloc2-0.15.4
 commit "regalloc2 0.15.4"
 apply . cranelift-regalloc-frequency.patch
+# The register allocator weighs a value with many uses more, by the square of
+# their number, so a large function keeps the memory base in a register
+# (GREENT_CRANELIFT_REGALLOC_USES=0 turns it off).
+apply . cranelift-regalloc-many-uses.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
