@@ -148,6 +148,7 @@ pub fn compile_to_wat(filename: &str, source: &str) -> Result<String, String> {
             fn_values: BTreeSet::new(),
             unions: RefCell::new(Vec::new()),
             generics: HashMap::new(),
+            decls: HashMap::new(),
             instances: Vec::new(),
             type_env: RefCell::new(Vec::new()),
             hint_params_only: false,
@@ -231,6 +232,8 @@ struct Compiler<'a> {
     /// Generic functions, the instances asked for (name and type
     /// arguments), and the type parameters in scope (`generics.rs`).
     generics: HashMap<String, &'a ast::Function>,
+    /// Every top-level function's declaration, for parameter defaults.
+    decls: HashMap<String, &'a ast::Function>,
     instances: Vec<(String, Vec<Ty>)>,
     type_env: RefCell<Vec<HashMap<String, Ty>>>,
     /// While a closure argument is compiled to infer type arguments: its
@@ -386,6 +389,7 @@ impl<'a> Compiler<'a> {
         // Signatures first, so calls may come before the declaration.
         for s in &stmts {
             if let ast::Stmt::Decl(ast::Decl::Fn(f)) = s {
+                self.decls.insert(f.ident.sym.to_string(), &f.function);
                 if f.function.type_params.is_some() {
                     if self.generics.insert(f.ident.sym.to_string(), &f.function).is_some() {
                         return self.err(f.ident.span, format!("`{}` is declared twice", f.ident.sym));
@@ -491,6 +495,8 @@ impl<'a> Compiler<'a> {
                 };
                 Ok((b.id.sym.to_string(), ann))
             }
+            // A parameter's default is used where the call leaves it out.
+            ast::Pat::Assign(a) => self.binding(&a.left),
             p => self.err(p.span(), "only plain names can be declared"),
         }
     }
@@ -504,6 +510,22 @@ impl<'a> Compiler<'a> {
         }
         let mut params = Vec::new();
         for p in &f.params {
+            // A default is compiled where the call is, so it may not name
+            // anything a caller could shadow.
+            if let ast::Pat::Assign(a) = &p.pat {
+                #[derive(Default)]
+                struct Names(Option<Span>);
+                impl swc_ecma_visit::Visit for Names {
+                    fn visit_ident(&mut self, i: &ast::Ident) {
+                        self.0.get_or_insert(i.span);
+                    }
+                }
+                let mut names = Names::default();
+                swc_ecma_visit::VisitWith::visit_with(&*a.right, &mut names);
+                if let Some(span) = names.0 {
+                    return self.err(span, "a parameter default cannot use variables yet");
+                }
+            }
             match self.binding(&p.pat)? {
                 (_, Some(ty)) if ty != Ty::Void => params.push(ty),
                 _ => return self.err(p.span, "a parameter needs a `number` or `boolean` type"),
@@ -1850,11 +1872,24 @@ impl<'a> Compiler<'a> {
             return self.err(name.span, format!("`{}` is not a function", name.sym));
         };
         let (params, ret) = (sig.params.clone(), sig.ret);
-        if params.len() != c.args.len() {
-            return self.err(
-                c.span,
-                format!("`{}` takes {} arguments", name.sym, params.len()),
-            );
+        let defaults: Vec<Option<&'a ast::Expr>> = match self.decls.get(&*name.sym) {
+            Some(f) => f
+                .params
+                .iter()
+                .map(|p| match &p.pat {
+                    ast::Pat::Assign(a) => Some(&*a.right),
+                    _ => None,
+                })
+                .collect(),
+            None => vec![None; params.len()],
+        };
+        let least = defaults.iter().rposition(Option::is_none).map_or(0, |i| i + 1);
+        if c.args.len() < least || c.args.len() > params.len() {
+            let n = if least == params.len() { format!("{least}") } else { format!("{least} to {}", params.len()) };
+            return self.err(c.span, format!("`{}` takes {n} arguments", name.sym));
+        }
+        if let Some(a) = c.args.iter().find(|a| a.spread.is_some()) {
+            return self.err(a.span(), "spread arguments are not supported yet");
         }
         if !self.pure(&callee) {
             self.impure(func);
@@ -1862,8 +1897,12 @@ impl<'a> Compiler<'a> {
         // An integer version calls integer versions; a pure f64 version calls
         // f64 versions; anything else goes through the wrapper.
         let int = func.kind == Kind::Int && self.int_version(&callee);
-        for (i, (a, want)) in c.args.iter().zip(params).enumerate() {
-            let got = self.expr_hint(func, &a.expr, Some(want))?;
+        for (i, want) in params.into_iter().enumerate() {
+            let a: &ast::Expr = match c.args.get(i) {
+                Some(a) => &a.expr,
+                None => defaults[i].expect("checked above"),
+            };
+            let got = self.expr_hint(func, a, Some(want))?;
             let want = if int {
                 self.int_param(&callee, i, want)
             } else {
@@ -2134,6 +2173,8 @@ mod tests {
         fails("let s = 'x'.padStart(3);", "string has no method `padStart` yet");
         fails("let s = 'x' + null;", "cannot be turned into a string yet");
         fails("missing();", "`missing` is not a function");
+        fails("const k = 1;\nfunction f(x: number = k): number { return x; }", "a parameter default cannot use variables yet");
+        fails("function f(a: number, b: number = 1): number { return a + b; }\nf();", "`f` takes 1 to 2 arguments");
         fails("function none<T>(): T[] { return []; }\nnone();", "cannot infer `T` of `none`");
         fails("function id<T>(x: T): T { return x; }\nid<number, string>(1);", "`id` takes 1 type argument");
         fails(
