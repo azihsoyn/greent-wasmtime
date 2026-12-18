@@ -159,22 +159,9 @@ def positions(rounds):
     arch = platform.machine().replace("arm64", "aarch64")
     every = [n for n in SWITCHES[arch] if n != "EPILOGUE_ADD"] + ["JUMP_THREADING", "INLINE_COPY"]
     off = {"default": [], "default again": [], "everything": every}
-    if arch == "x86_64":
-        four = ["EDGE_SINK", "MASK_CMP", "REGALLOC_FREQ", "JUMP_THREADING"]
-        for n in four:
-            off[n] = [n]
-        for i, a in enumerate(four):
-            for b in four[i + 1:]:
-                off[f"{a} {b}"] = [a, b]
-        off["those four"] = four
-        for n in four:
-            off[f"everything but {n}"] = [x for x in every if x != n]
-    else:
-        g = ["TEST_BAND", "REMAT_LOOP_EXIT"]
-        for more in (["LSE_SWP", "DUP_RETURN"], ["SMALL_BR_TABLE"], ["CMN"], ["MASK_CMP"], ["CMP_CONST"]):
-            off[" ".join(g)] = list(g)
-            g += more
-        off[" ".join(g)] = list(g)
+    long = ["1000,4", "300,4", "300,16", "300,256", "100,4", "100,16"]
+    for x in long:
+        off[f"LONG {x}"] = []
     names = list(off)
     work = [(f"qjs {n}", [G, "--dir", ".", f"{B}/qjs-switch.wasm", "--script", js, i])
             for n, js, i in (("typescript", "ts-fixed.js", "2"), ("raytrace", "rt-fixed.js", "40"))]
@@ -184,6 +171,8 @@ def positions(rounds):
         e = {"GREENT_LLVM": "false", "GREENT_TIER": "false", "GREENT_CRANELIFT_SHIFT": str(r)}
         for x in off[n]:
             e[f"GREENT_CRANELIFT_{x}"] = "0"
+        if n.startswith("LONG "):
+            e["GREENT_CRANELIFT_LONG"] = n[5:]
         return e
     res, rnd = {}, random.Random(1)
     for r in range(rounds):
@@ -250,4 +239,4 @@ def main():
 
 
 if __name__ == "__main__":
-    positions(6)
+    positions(8)
