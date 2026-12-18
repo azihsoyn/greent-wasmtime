@@ -521,6 +521,8 @@ The mean instruction count of Sightglass's 29 programs changes by −0.23% on x8
 - Fewer: tinygo-regex (−5.79% on x86_64, −7.10% on arm64) and starlingmonkey-markdown on x86_64 (−2.17%).
 - More: at most +0.71%, shootout-xchacha20 on x86_64.
 
+The cost is stack space. More values are spilled, so a call of QuickJS's interpreter function uses 880 bytes of native stack on x86_64 instead of 704, and 1,712 instead of 1,568 with preemption by epoch checks. With epoch checks a deep recursion in JavaScript then hit Wasmtime's limit (512 KiB) before its `RangeError`, so the limit is now 1 MiB. A fiber's stack is still 2 MiB; the remaining 1 MiB is for host functions.
+
 A flat factor of 16 from 300 or 500 uses made QuickJS on x86_64 about as fast. The smooth formula was chosen because it also helps QuickJS on arm64 and tinygo-regex. Raising the limit on splits from 2 to 16 did not remove the reloads.
 
 ## Keeping a loop variable's next value at the loop exit (2026-12-13)
