@@ -46,7 +46,7 @@ index 7af51c9..561dfd8 100644
              }),
              nop_units: Vec::new(),
 diff --git a/crates/cranelift/src/compiler.rs b/crates/cranelift/src/compiler.rs
-index 4b19048..8566376 100644
+index fc8dc9d..eb8796e 100644
 --- a/crates/cranelift/src/compiler.rs
 +++ b/crates/cranelift/src/compiler.rs
 @@ -880,7 +880,9 @@ impl wasmtime_environ::Compiler for Compiler {
@@ -60,7 +60,7 @@ index 4b19048..8566376 100644
                      needs_gc_heap: false,
                  });
              }
-@@ -1800,7 +1802,11 @@ impl Compiler {
+@@ -1785,7 +1787,11 @@ impl Compiler {
      }
  
      /// greent patch: code from the external compiler as a `CompiledFunction`.
@@ -73,7 +73,7 @@ index 4b19048..8566376 100644
          let call_kind = match self.isa.triple().architecture {
              target_lexicon::Architecture::Aarch64(_) => (cranelift_codegen::binemit::Reloc::Arm64Call, 0),
              _ => (cranelift_codegen::binemit::Reloc::X86CallPCRel4, -4),
-@@ -1828,15 +1834,25 @@ impl Compiler {
+@@ -1813,15 +1819,25 @@ impl Compiler {
                  code: crate::env_trap_to_clif(trap),
              })
              .collect();

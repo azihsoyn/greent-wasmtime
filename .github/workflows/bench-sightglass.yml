@@ -82,7 +82,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
-        variant: ${{ fromJSON(inputs.variants != '' && inputs.variants || '["default","all-off","EDGE_SINK","SMALL_BR_TABLE","MASK_CMP","DUP_RETURN","TEST_BAND","EPILOGUE_ADD","CMP_CONST","CMN","ONE_SP","LSE_SWP","STACK_SLACK","REMAT_LOOP_EXIT","REGALLOC_FREQ"]') }}
+        variant: ${{ fromJSON(inputs.variants != '' && inputs.variants || '["default","all-off","EDGE_SINK","SMALL_BR_TABLE","MASK_CMP","DUP_RETURN","TEST_BAND","EPILOGUE_ADD","CMP_CONST","CMN","ONE_SP","LSE_SWP","STACK_SLACK","REMAT_LOOP_EXIT","REGALLOC_FREQ","THREADED"]') }}
         # Changes to the other architecture's backend only.
         exclude:
           - { os: ubuntu-24.04-arm, variant: EPILOGUE_ADD }
@@ -116,7 +116,7 @@ jobs:
           case "$VARIANT" in
             default) ;;
             all-off)
-              for f in EDGE_SINK SMALL_BR_TABLE MASK_CMP DUP_RETURN TEST_BAND EPILOGUE_ADD CMP_CONST CMN ONE_SP LSE_SWP STACK_SLACK REMAT_LOOP_EXIT REGALLOC_FREQ; do
+              for f in EDGE_SINK SMALL_BR_TABLE MASK_CMP DUP_RETURN TEST_BAND EPILOGUE_ADD CMP_CONST CMN ONE_SP LSE_SWP STACK_SLACK REMAT_LOOP_EXIT REGALLOC_FREQ THREADED; do
                 export "GREENT_CRANELIFT_$f=$(off "$f")"
               done ;;
             *) export "GREENT_CRANELIFT_$VARIANT=$(off "$VARIANT")" ;;

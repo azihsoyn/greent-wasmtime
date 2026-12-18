@@ -97,8 +97,10 @@ apply . wasmtime-greent-prefetch.patch
 # dependency on crates/greent-llvm that assumes the default DEST_DIR.
 apply . wasmtime-wast-llvm.patch
 apply . wasmtime-fixed-memory.patch
-# Experimental threaded dispatch for interpreter loops: GREENT_CRANELIFT_THREADED=1 (CLIF pass),
-# =post or =post-shared (copy at emission, after regalloc; aarch64 only).
+# Threaded dispatch for interpreter loops: a small block that ends in a jump
+# table is copied into the blocks that jump to it as they are emitted, after
+# regalloc, and the copies share its table (aarch64 only;
+# GREENT_CRANELIFT_THREADED=0 turns it off).
 apply . wasmtime-threaded-dispatch.patch
 # Cranelift codegen tuning for interpreter loops (on by default, each off with
 # GREENT_CRANELIFT_<NAME>=0): EDGE_SINK, SMALL_BR_TABLE, CMP_CONST, CMN,

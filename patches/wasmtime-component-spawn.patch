@@ -122,7 +122,7 @@ index 87299ca..3c7632c 100644
          &self,
      ) -> impl Iterator<Item = (StaticModuleIndex, ModulePC, Range<u32>)> + '_ {
 diff --git a/crates/cranelift/src/compiler.rs b/crates/cranelift/src/compiler.rs
-index d96630e..8080df7 100644
+index cec76ff..cad0616 100644
 --- a/crates/cranelift/src/compiler.rs
 +++ b/crates/cranelift/src/compiler.rs
 @@ -36,7 +36,9 @@ use std::path;
@@ -136,7 +136,7 @@ index d96630e..8080df7 100644
  use wasmtime_environ::{
      Abi, AddressMapSection, BuiltinFunctionIndex, CacheStore, CallSite, CompileError,
      CompiledFunctionBody, DefinedFuncIndex, FlagValue, FrameInstPos, FrameStackShape,
-@@ -1159,6 +1161,8 @@ impl wasmtime_environ::Compiler for Compiler {
+@@ -1144,6 +1146,8 @@ impl wasmtime_environ::Compiler for Compiler {
  
          let mut breakpoint_table: Vec<(StaticModuleIndex, ModulePC, Range<u32>)> = Vec::new();
          let mut nop_units = None;
@@ -145,7 +145,7 @@ index d96630e..8080df7 100644
  
          let mut ret = Vec::with_capacity(funcs.len());
          for (i, (sym, _key, func)) in funcs.iter().enumerate() {
-@@ -1207,6 +1211,14 @@ impl wasmtime_environ::Compiler for Compiler {
+@@ -1192,6 +1196,14 @@ impl wasmtime_environ::Compiler for Compiler {
                  )?;
                  nop_units.get_or_insert_with(|| func.buffer.nop_units.clone());
              }
@@ -160,7 +160,7 @@ index d96630e..8080df7 100644
              builder.append_padding(self.linkopts.padding_between_functions);
  
              let info = FunctionLoc {
-@@ -1223,8 +1235,9 @@ impl wasmtime_environ::Compiler for Compiler {
+@@ -1208,8 +1220,9 @@ impl wasmtime_environ::Compiler for Compiler {
          // for breakpoint metadata indexed by that module and PC.
          breakpoint_table.sort_by_key(|(module, wasm_pc, _text_range)| (*module, *wasm_pc));
  
@@ -171,7 +171,7 @@ index d96630e..8080df7 100644
                  let nop_units = nop_units.as_ref().unwrap();
                  let fill_with_nops = |mut slice: &mut [u8]| {
                      while !slice.is_empty() {
-@@ -1246,6 +1259,18 @@ impl wasmtime_environ::Compiler for Compiler {
+@@ -1231,6 +1244,18 @@ impl wasmtime_environ::Compiler for Compiler {
                      frame_tables.add_breakpoint_patch(*module, *wasm_pc, text_range.start, text);
                      fill_with_nops(text);
                  }
@@ -190,7 +190,7 @@ index d96630e..8080df7 100644
              }
          });
  
-@@ -1264,6 +1289,15 @@ impl wasmtime_environ::Compiler for Compiler {
+@@ -1249,6 +1274,15 @@ impl wasmtime_environ::Compiler for Compiler {
              obj.append_section_data(exception_section, bytes, 1);
          });
  
