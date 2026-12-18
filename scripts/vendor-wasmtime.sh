@@ -201,4 +201,7 @@ apply . cranelift-regalloc-frequency.patch
 # their number, so a large function keeps the memory base in a register
 # (GREENT_CRANELIFT_REGALLOC_USES=0 turns it off).
 apply . cranelift-regalloc-many-uses.patch
+# The store that collected a shared GC heap takes its next chunk before the
+# others go on, which could fill the heap before it retries its allocation.
+apply . wasmtime-shared-gc-reserve-chunk.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"

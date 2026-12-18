@@ -343,6 +343,7 @@ greent は既定で 1 つのインスタンスをすべてのスレッドで共�
 - `guests/wat/component-spawn-gc-live.wat`（`scripts/check.sh`）：40 本が 5 万個ずつ持ったまま（合わせて 200 万個）ごみを作る。回収のたびに全部を写す。`GREENT_GC_THREADS` を 1 と 4、`GREENT_GC_ALONE=0`（最初から助けのスレッドを立てる）で流す。gc-many も `GREENT_GC_ALONE=0` で流す。Wasmtime の GC・waitqueue・shared のテストと wast も `GREENT_GC_ALONE=0` で通ることを確かめた
   - シグナルで止まったタスクを回収のあいだも数え続けないようにすると、20 回とも落ちる（回収がフレームを辿るところの assert）のを確かめた
   - 最初は、両方とも 20 回に 1 回ほど「GC heap out of memory」で落ちた。ほかのストアの回収を待って起きたスレッドが割り当てをやり直す前に、ほかの 39 本が半空間を埋め戻していた。Wasmtime は回収の後に割り当てを 1 回しかやり直さない。そこで、ほかのストアの回収を待っただけのとき（`GcStore::waited_for_shared_collection`）は、回収を頼み直してからやり直すようにした（module の経路にも効く）。自分で回収してもまだ足りないときだけ、メモリ不足を返す。直したあとは 40 回ずつ通る
+  - 2026-12-18 に、自分で回収したスレッドでも同じことがまれに起きると分かった（CI の macOS で 1 回、M5 Pro で 930 回に 2 回）。ほかのスレッドを再開させてから割り当てをやり直すまでに、ほかが半空間を埋めていた。回収したストアは、再開させる前に自分のチャンク（64 KiB）を取るようにした（`wasmtime-shared-gc-reserve-chunk.patch`）。再開からやり直しまでを 20 ms 遅らせると、直す前は 30 回とも落ち、直したあとは 30 回とも通る。64 KiB を超えるオブジェクトの割り当てでは、まだ起こりうる
   - 4 本ずつ並べて 25 回ずつ流して、失敗は 0 回。並列のスレッドのストアを `GcGate` で数えないようにすると 10 回中 10 回失敗する
 - `guests/wat/component-spawn-libcalls.wat`（`scripts/check.sh`）：並列のスレッドが、component のストアが持つインスタンスの libcall を使う。shared memory の wait と notify（両方向）、`memory.fill`・`copy`・`init`・`grow`、shared な table の `set`・`get`・`fill`・`copy`・`size`・`grow`
 - `guests/wat/component-spawn-preempt.wat`（`scripts/check.sh`）：CPU の数の 4 倍のスレッドが、全員そろうまで yield せずにスピンする。スピンするスレッドがワーカーを手放さないと終わらない
