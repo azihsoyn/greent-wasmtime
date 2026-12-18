@@ -160,7 +160,9 @@ def positions(rounds):
     every = [n for n in SWITCHES[arch] if n != "EPILOGUE_ADD"] + ["JUMP_THREADING", "INLINE_COPY"]
     dead = ["TEST_BAND", "REMAT_LOOP_EXIT"] + (["CMN"] if arch == "aarch64" else [])
     off = {"default": [], "default again": [], "everything": every}
-    off.update({n: [n] for n in every if n not in ("LSE_SWP", "INLINE_COPY", "DUP_RETURN", "STACK_SLACK")})
+    # "only X": X on and the rest off, compared with everything off.
+    for only in (["REGALLOC_USES"], ["REGALLOC_FREQ"], ["REGALLOC_USES", "REGALLOC_FREQ"]):
+        off["only " + "+".join(only)] = [n for n in every if n not in only]
     off["+".join(dead)] = dead
     names = list(off)
     work = [(f"qjs {n}", [G, "--dir", ".", f"{B}/qjs-switch.wasm", "--script", js, i])
@@ -190,7 +192,7 @@ def positions(rounds):
         for n in names[1:]:
             cells = []
             for k in keys:
-                d = [(min(x[k] for x in res[b, n, r]) / min(x[k] for x in res[b, "default", r]) - 1) * 100 for r in range(rounds)]
+                d = [(min(x[k] for x in res[b, n, r]) / min(x[k] for x in res[b, "everything" if n.startswith("only ") else "default", r]) - 1) * 100 for r in range(rounds)]
                 cells.append(f"{statistics.mean(d):+.2f}% +- {statistics.stdev(d) / rounds ** .5:.2f}")
             print(f"| {b} | {n} | " + " | ".join(cells) + " | " + " ".join(f"{x:+.1f}" for x in d) + " |")
 
@@ -237,4 +239,4 @@ def main():
 
 
 if __name__ == "__main__":
-    positions(8)
+    positions(16)
