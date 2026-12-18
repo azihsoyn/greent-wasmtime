@@ -427,7 +427,7 @@ Numbers are the increase with the change off (+ means the change saves).
 
 | change | Sightglass x86_64 | Sightglass arm64 | QuickJS instructions, 2 runs (arm64) | verdict |
 | --- | ---: | ---: | ---: | --- |
-| EDGE_SINK | +0.85% | +0.91% | +4.83%, +3.15% | helps broadly |
+| EDGE_SINK | +0.85% | +0.91% | +4.83%, +3.15% | fewer instructions broadly, but no measurable difference in time (2026-12-18, below) |
 | EPILOGUE_ADD (x64) | +0.32% | — | — | helps broadly (same as upstream #15674) |
 | STACK_SLACK (aarch64) | — | +0.34% | +0.32%, +0.64% | helps broadly |
 | CMP_CONST (aarch64) | — | −0.00% | +1.76%, +1.30% | helps QuickJS |
@@ -444,6 +444,39 @@ With all of them off, Sightglass executes +1.32% instructions on x86_64 and +0.8
 - Nothing was removed. DUP_RETURN does nothing for Sightglass but helps recursion through small functions, the shape of Ayu's benchmarks. TEST_BAND and LSE_SWP only remove instructions where they apply and add none.
 - arm64 cycles move by a few percent even when instructions barely do: with CMN off, zstd took 3.5% fewer cycles, but on the M5, interleaved, turning it off was not faster (zstd +5.8%, QuickJS +1.2%, load around 8). That looks like a change in code layout, so cycles were used only for the change that does not save instructions (ONE_SP).
 - The x86_64 runners have no counters and their times vary a lot (zstd -T1 was 3–9% slower with any change off), so they were not used for the verdicts.
+
+## Weighing values behind a branch less in register allocation (2026-12-18)
+
+regalloc2 picks what to spill by weight, and the weight goes only by the loop depth of the uses. In an interpreter's loop all ~250 handlers have the same depth, so values used on every dispatch, such as the bytecode position, were spilled in favor of values used in a single handler.
+
+`cranelift-regalloc-frequency.patch` estimates the share of its loop's iterations each block runs in (a branch splits it evenly over the targets that stay in the loop) and scales the original weight by the square root of that share. `GREENT_CRANELIFT_REGALLOC_FREQ=0` turns it off.
+
+Increase with the change off (+ means the change saves; Apple M5 Pro, 20 interleaved rounds, median of the per-round ratios, 99% interval in brackets):
+
+| | time | cycles | instructions |
+| --- | --- | --- | --- |
+| QuickJS typescript | +3.40% [+2.53, +4.22] | +3.59% | +5.22% |
+| QuickJS raytrace | +4.71% [+3.52, +5.59] | +4.69% | +2.97% |
+| zstd -12 -T1 | inconclusive (+2.90% [−0.45, +7.54]) | +2.16% | +0.11% |
+
+On the 29 programs of Sightglass's default suite the mean instruction count hardly changes (x86_64 −0.03%, arm64 −0.17%).
+
+- Fewer: tinygo-regex +5.94% and rust-protobuf +1.00% on x86_64.
+- More: hex-simd −6.05%, wat-bytecode-interp −2.01% and kotlin-richards −1.17% on x86_64; tinygo-regex −3.77% on arm64, all of it in one function.
+
+Formulas tried and not used:
+
+- Scaling whole weights by the share: priorities changed in code without branches too, and shootout-xchacha20 executed 5% more instructions on arm64.
+- The share itself instead of its square root: QuickJS's savings shrank to 1.3% and 0.5% of instructions.
+- A floor of 1/4 on the square root: better for tinygo-regex, but QuickJS's savings shrank to 1.0% and 0.6%.
+
+## Fewer instructions is not always faster (2026-12-18)
+
+This is the time EDGE_SINK makes. Turned off, QuickJS's typescript executes 3.02% more instructions but takes −0.49% [−1.11, +0.33] time; raytrace executes 2.23% more and takes +0.43% [−0.54, +1.13]. Neither difference is measurable. It stays on by default, but it cannot be called a speedup. From now on changes are judged by time as well as instructions.
+
+Moving the code alone changes the time too: with 0 to 3 nops at the start of every function, the cycles of shootout-sieve, shootout-switch and wat-bytecode-interp varied by around 11%. Small differences should be compared over several positions.
+
+Starting loops at a multiple of 16 bytes was also tried and not kept. Averaged over four positions, cycles were −0.52% on Sightglass (mostly hex-simd's −17.2%; the same setting against itself gave +0.15%), +1.03% on QuickJS's typescript, and not measurably different on raytrace.
 
 ## Keeping a loop variable's next value at the loop exit (2026-12-13)
 
