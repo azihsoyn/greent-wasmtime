@@ -117,10 +117,8 @@ apply . wasmtime-shareable-thread-globals.patch
 # (GREENT_CRANELIFT_EPILOGUE_ADD=1 keeps it).
 apply . wasmtime-cranelift-returns.patch
 # Cranelift: on aarch64, a frame of at most 4 KiB checks the stack limit without
-# adding its size (GREENT_CRANELIFT_STACK_SLACK=0 turns it off), and `icmp (band a b), 0`
-# becomes `test a, b` on x64 and, for signed conditions, `tst a, b` on aarch64
-# (GREENT_CRANELIFT_TEST_BAND=0 turns it off).
-apply . wasmtime-cranelift-stack-check-test.patch
+# adding its size (GREENT_CRANELIFT_STACK_SLACK=0 turns it off).
+apply . wasmtime-cranelift-stack-check.patch
 # A Store of an engine with the component model turned off does not allocate
 # the component bookkeeping (about 400 bytes); greent turns it off for modules.
 apply . wasmtime-lazy-component-store.patch
@@ -157,9 +155,6 @@ apply . wasmtime-shared-gc-heap.patch
 apply . wasmtime-component-spawn.patch
 # A shared GC heap's collection copies with several threads (docs/17).
 apply . wasmtime-parallel-gc.patch
-# Cranelift keeps the next value of a loop variable instead of recomputing it
-# right after the loop (docs/12).
-apply . cranelift-remat-loop-exit.patch
 # Writing a shared table keeps the module's tables shared by its threads
 # (docs/17): only writes to unshared tables make them per thread.
 apply . wasmtime-shared-table-writes.patch

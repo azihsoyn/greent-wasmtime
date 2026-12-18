@@ -45,13 +45,11 @@ def build_native():
 
 def variants():
     if TARGET == "fib":
-        # The switches of the change being measured (now the stack-check slack
-        # and `test`/`tst` of `band`), all off, each alone, and all on.
+        # The switch of the change being measured (now the stack-check slack), off and on.
         # cranelift-before runs again last to show the run-to-run noise.
-        slack, test = {"GREENT_CRANELIFT_STACK_SLACK": "0"}, {"GREENT_CRANELIFT_TEST_BAND": "0"}
-        for v, env in (("cranelift-before", {**slack, **test}), ("cranelift-slack-only", test),
-                       ("cranelift-test-only", slack), ("cranelift", {}), ("llvm", {}),
-                       ("cranelift-before-again", {**slack, **test})):
+        before = {"GREENT_CRANELIFT_STACK_SLACK": "0"}
+        for v, env in (("cranelift-before", before), ("cranelift", {}), ("llvm", {}),
+                       ("cranelift-before-again", before)):
             yield v, [G, "--workers", "1", f"{ROOT}/guests/wat/fib.wat"], {
                 **env, "GREENT_LLVM": str(v == "llvm").lower(),
                 "GREENT_PERF_MAP": "true", "GREENT_SAVE_CODE": f"{P}/{v}.cwasm"}
