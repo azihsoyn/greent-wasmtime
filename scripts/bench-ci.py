@@ -159,7 +159,7 @@ def positions(rounds):
     arch = platform.machine().replace("arm64", "aarch64")
     every = [n for n in SWITCHES[arch] if n != "EPILOGUE_ADD"] + ["JUMP_THREADING", "INLINE_COPY"]
     off = {"default": [], "default again": [], "everything": every}
-    long = ["1000,4", "300,4", "300,16", "300,256", "100,4", "100,16"]
+    long = ["300,16 0", "500,16 0", "50,1024 2", "100,1024 2", "20,64 1"]
     for x in long:
         off[f"LONG {x}"] = []
     names = list(off)
@@ -172,7 +172,7 @@ def positions(rounds):
         for x in off[n]:
             e[f"GREENT_CRANELIFT_{x}"] = "0"
         if n.startswith("LONG "):
-            e["GREENT_CRANELIFT_LONG"] = n[5:]
+            e["GREENT_CRANELIFT_LONG"], e["GREENT_CRANELIFT_LONG_SLOPE"] = n[5:].split()
         return e
     res, rnd = {}, random.Random(1)
     for r in range(rounds):

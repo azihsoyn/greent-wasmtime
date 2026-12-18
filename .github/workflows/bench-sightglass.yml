@@ -115,6 +115,9 @@ jobs:
           off() { if [ "$1" = EPILOGUE_ADD ]; then echo 1; else echo 0; fi; }
           case "$VARIANT" in
             default) ;;
+            long-*)  # long-USES-FACTOR-SLOPE
+              IFS=- read -r _ u f p <<< "$VARIANT"
+              export "GREENT_CRANELIFT_LONG=$u,$f" "GREENT_CRANELIFT_LONG_SLOPE=$p" ;;
             all-off)
               for f in EDGE_SINK SMALL_BR_TABLE MASK_CMP DUP_RETURN TEST_BAND EPILOGUE_ADD CMP_CONST CMN ONE_SP LSE_SWP STACK_SLACK REMAT_LOOP_EXIT REGALLOC_FREQ THREADED; do
                 export "GREENT_CRANELIFT_$f=$(off "$f")"
