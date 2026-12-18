@@ -156,19 +156,40 @@ def positions(rounds):
     build()
     perf = perf_works()
     print(subprocess.run("lscpu | grep -E '^(Model name|Vendor ID)'", shell=True, capture_output=True, text=True).stdout)
-    names = ["default", "default again"] + SWITCHES[platform.machine().replace("arm64", "aarch64")]
-    names += ["JUMP_THREADING", "INLINE_COPY"]
+    arch = platform.machine().replace("arm64", "aarch64")
+    every = [n for n in SWITCHES[arch] if n != "EPILOGUE_ADD"] + ["JUMP_THREADING", "INLINE_COPY"]
+    off = {"default": [], "default again": [], "everything": every}
+    if arch == "x86_64":
+        four = ["EDGE_SINK", "MASK_CMP", "REGALLOC_FREQ", "JUMP_THREADING"]
+        for n in four:
+            off[n] = [n]
+        for i, a in enumerate(four):
+            for b in four[i + 1:]:
+                off[f"{a} {b}"] = [a, b]
+        off["those four"] = four
+        for n in four:
+            off[f"everything but {n}"] = [x for x in every if x != n]
+    else:
+        g = ["TEST_BAND", "REMAT_LOOP_EXIT"]
+        for more in (["LSE_SWP", "DUP_RETURN"], ["SMALL_BR_TABLE"], ["CMN"], ["MASK_CMP"], ["CMP_CONST"]):
+            off[" ".join(g)] = list(g)
+            g += more
+        off[" ".join(g)] = list(g)
+    names = list(off)
     work = [(f"qjs {n}", [G, "--dir", ".", f"{B}/qjs-switch.wasm", "--script", js, i])
             for n, js, i in (("typescript", "ts-fixed.js", "2"), ("raytrace", "rt-fixed.js", "40"))]
+    work.append(("zstd -T1", [G, "--dir", f"{B}::/b", f"{ROOT}/guests/zstd/out/zstd.wasm", "-q", "-f", "-12", "-c", "-T1",
+                              "/b/zstd-in"]))
     def env(n, r):
         e = {"GREENT_LLVM": "false", "GREENT_TIER": "false", "GREENT_CRANELIFT_SHIFT": str(r)}
-        if not n.startswith("default"):
-            e[f"GREENT_CRANELIFT_{n}"] = "1" if n == "EPILOGUE_ADD" else "0"
+        for x in off[n]:
+            e[f"GREENT_CRANELIFT_{x}"] = "0"
         return e
     res, rnd = {}, random.Random(1)
     for r in range(rounds):
         for n in names:  # fills the compile cache
             run([*work[0][1][:-1], "1"], env(n, r), False)
+            run(work[2][1], env(n, r), False)
         todo = [(b, n, cmd) for b, cmd in work for n in names] * 2
         rnd.shuffle(todo)
         for b, n, cmd in todo:
@@ -229,4 +250,4 @@ def main():
 
 
 if __name__ == "__main__":
-    positions(8)
+    positions(6)
