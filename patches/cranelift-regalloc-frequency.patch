@@ -12,7 +12,7 @@ index 3013855..16e4519 100644
   "allocator-api2",
   "bumpalo",
 diff --git a/Cargo.toml b/Cargo.toml
-index ecaed12..ebc7cd4 100644
+index ecaed12..adedd1b 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -225,6 +225,7 @@ members = [
@@ -27,13 +27,13 @@ index ecaed12..ebc7cd4 100644
  wasmprinter = { path = "wasm-tools/wasmprinter" }
  wast = { path = "wasm-tools/wast" }
  wit-component = { path = "wasm-tools/wit-component" }
-+# greent: spill weights from block frequencies; see regalloc2/src/cfg.rs.
++# greent: spill weights from estimated block shares; see regalloc2/src/cfg.rs.
 +regalloc2 = { path = "regalloc2" }
 diff --git a/regalloc2/src/cfg.rs b/regalloc2/src/cfg.rs
-index 6cd9062..55b01f5 100644
+index 6cd9062..c67fab7 100644
 --- a/regalloc2/src/cfg.rs
 +++ b/regalloc2/src/cfg.rs
-@@ -7,9 +7,40 @@
+@@ -7,9 +7,27 @@
  
  use crate::alloc::vec::Vec;
  
@@ -44,83 +44,83 @@ index 6cd9062..55b01f5 100644
 +};
  use smallvec::{smallvec, SmallVec};
  
-+/// greent patch: how many times a loop is taken to run per entry, as the
-+/// factor of 4 per loop level in `spill_weight_from_constraint`.
-+const LOOP_FREQUENCY: f32 = 4.0;
 +/// greent patch: how often a cold block is taken to run per run of the block
 +/// before it.
-+const COLD_FREQUENCY: f32 = 0.001;
-+/// greent patch: bounds of a weight scaled by frequency. The sum of two still
-+/// fits the `u32` that split costs are compared in.
-+const MIN_WEIGHT: f32 = 1.0;
-+const MAX_WEIGHT: f32 = 1.0e9;
++const COLD_SHARE: f32 = 0.001;
 +
-+/// Whether spill weights use block frequencies; off with
++/// Whether spill weights use block shares; off with
 +/// `GREENT_CRANELIFT_REGALLOC_FREQ=0`.
-+fn frequency_enabled() -> bool {
-+    #[cfg(feature = "std")]
-+    {
-+        extern crate std;
-+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-+        *ON.get_or_init(|| {
-+            std::env::var_os("GREENT_CRANELIFT_REGALLOC_FREQ").map_or(true, |v| v != "0")
-+        })
-+    }
-+    #[cfg(not(feature = "std"))]
-+    {
-+        true
-+    }
++#[cfg(feature = "std")]
++fn shares_enabled() -> bool {
++    extern crate std;
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        std::env::var_os("GREENT_CRANELIFT_REGALLOC_FREQ").map_or(true, |v| v != "0")
++    })
 +}
 +
  #[derive(Debug, Default)]
  pub struct CFGInfoCtx {
      visited: Vec<bool>,
-@@ -34,6 +65,9 @@ pub struct CFGInfo {
+@@ -34,6 +52,9 @@ pub struct CFGInfo {
      /// indices. Otherwise, it will be approximate, but should still
      /// be usable for heuristic purposes.
      pub approx_loop_depth: Vec<u32>,
-+    /// For each block, an estimate of how often it runs per call. Empty if
-+    /// spill weights go by loop depth only.
-+    frequency: Vec<f32>,
++    /// For each block, the factor its spill weights are scaled by (see
++    /// `weigh_by_share`). Empty if they go by loop depth only.
++    weight_scale: Vec<f32>,
      /// Whether each block is cold.
      pub cold: Vec<bool>,
      /// Is any block cold?
-@@ -124,6 +158,31 @@ impl CFGInfo {
+@@ -145,14 +166,72 @@ impl CFGInfo {
+             }
+         }
  
-         self.any_cold = any_cold;
- 
-+        // One pass in block order: each block's frequency is split evenly over
-+        // its successors that are not cold. An interpreter's handlers, all at
-+        // one loop depth, then weigh far less than its dispatch.
-+        let cold = &self.cold;
-+        let frequency = self.frequency.cleared();
-+        if frequency_enabled() {
-+            frequency.resize(nb, 0.0);
-+            frequency[f.entry_block().index()] = 1.0;
-+            for block in 0..nb {
-+                if backedge_in[block] > 0 {
-+                    frequency[block] *= LOOP_FREQUENCY;
-+                }
-+                let succs = f.block_succs(Block::new(block));
-+                let warm = succs.iter().filter(|s| !cold[s.index()]).count();
-+                for succ in succs.iter().map(|s| s.index()).filter(|&s| s > block) {
-+                    let share = if cold[succ] {
-+                        COLD_FREQUENCY
-+                    } else {
-+                        1.0 / warm as f32
-+                    };
-+                    frequency[succ] += frequency[block] * share;
-+                }
-+            }
++        self.weight_scale.clear();
++        #[cfg(feature = "std")]
++        if shares_enabled() {
++            self.weigh_by_share(f);
 +        }
 +
-         let approx_loop_depth = self.approx_loop_depth.cleared();
-         let mut backedge_stack: SmallVec<[u32; 4]> = smallvec![];
-         let mut cur_depth = 0;
-@@ -148,11 +207,27 @@ impl CFGInfo {
          Ok(())
      }
  
++    /// Estimates each block's share of its loop's iterations (of the calls,
++    /// outside of loops) in one pass in block order, splitting a block's share
++    /// evenly over the successors that stay in the loop. An interpreter's
++    /// handlers, all at one loop depth, then weigh less than its dispatch.
++    ///
++    /// Weights are scaled by the square root of the share: branches are not
++    /// really even, and the full share lost more where the guess is wrong.
++    #[cfg(feature = "std")]
++    fn weigh_by_share<F: Function>(&mut self, f: &F) {
++        let (cold, depth) = (&self.cold, &self.approx_loop_depth);
++        let share = &mut self.weight_scale;
++        share.resize(f.num_blocks(), 0.0);
++        share[f.entry_block().index()] = 1.0;
++        for block in 0..f.num_blocks() {
++            share[block] = share[block].min(1.0);
++            let succs = f.block_succs(Block::new(block));
++            let stays = |s: usize| !cold[s] && depth[s] >= depth[block];
++            let staying = succs.iter().filter(|s| stays(s.index())).count();
++            for succ in succs.iter().map(|s| s.index()).filter(|&s| s > block) {
++                let part = if cold[succ] {
++                    COLD_SHARE
++                } else if stays(succ) {
++                    1.0 / staying as f32
++                } else {
++                    // Leaving the loop happens once however often it runs.
++                    1.0
++                };
++                share[succ] += share[block] * part;
++            }
++        }
++        for (share, &cold) in share.iter_mut().zip(cold) {
++            // Cold blocks already weigh as if outside of every loop.
++            *share = if cold { 1.0 } else { share.sqrt() };
++        }
++    }
++
 +    /// The spill weight of a use or def with `constraint` in `block`.
 +    pub fn spill_weight(
 +        &self,
@@ -128,13 +128,13 @@ index 6cd9062..55b01f5 100644
 +        block: Block,
 +        is_def: bool,
 +    ) -> SpillWeight {
-+        if self.frequency.is_empty() {
-+            let depth = self.spill_weight_loop_depth(block) as usize;
-+            return spill_weight_from_constraint(constraint, depth, is_def);
++        let depth = self.spill_weight_loop_depth(block) as usize;
++        let weight = spill_weight_from_constraint(constraint, depth, is_def);
++        match self.weight_scale.get(block.index()) {
++            // Not 0, which is the weight of a bundle without uses.
++            Some(scale) => SpillWeight::from_f32((weight.to_f32() * scale).max(1.0)),
++            None => weight,
 +        }
-+        let once = spill_weight_from_constraint(constraint, 0, is_def).to_f32();
-+        let weight = once * self.frequency[block.index()];
-+        SpillWeight::from_f32(weight.clamp(MIN_WEIGHT, MAX_WEIGHT))
 +    }
 +
      /// The loop depth to use when weighing spill costs in `block`.

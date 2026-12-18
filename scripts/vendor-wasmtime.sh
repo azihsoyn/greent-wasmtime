@@ -190,8 +190,8 @@ apply . wasmtime-external-srclocs.patch
 # may pass it to its targets (a compiler panic before, issue 209).
 apply . cranelift-jump-threading-test-values.patch
 # The register allocator, at the version Wasmtime's Cargo.lock pins: spill
-# weights come from how often a block is estimated to run, not only from its
-# loop depth (GREENT_CRANELIFT_REGALLOC_FREQ=0 turns it off).
+# weights also come from the share of its loop's iterations a block is
+# estimated to run in, not only from its loop depth (GREENT_CRANELIFT_REGALLOC_FREQ=0 turns it off).
 vendor_crates . regalloc2-0.15.4
 commit "regalloc2 0.15.4"
 apply . cranelift-regalloc-frequency.patch
