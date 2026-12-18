@@ -299,6 +299,8 @@ Apple M5 Pro, one worker:
 
 The same idea for greent's default backend, behind `GREENT_CRANELIFT_THREADED` (off by default; `patches/wasmtime-threaded-dispatch.patch`):
 
+Since 2026-12-18 only `=post-shared` is left, on by default on aarch64 (`GREENT_CRANELIFT_THREADED=0` turns it off). Measured after the register allocation change, turning it off costs 24% more cycles on wat-bytecode-interp and 3.2% on QuickJS's typescript. What follows is the record of the three variants there were.
+
 - `=1`: copy the dispatch block into each predecessor in CLIF, before register allocation, with SSA repair. Correct, but much slower: QuickJS's dispatch carries 27 values, each handler becomes a merge of about 218 edges, regalloc2 stops coalescing past 200 live ranges, and every edge gets 3-8 moves. Raytrace +16% instructions, typescript +28%, code twice as large. Raising regalloc2's limit still left +9% / +16%.
 - `=post` (aarch64): at emission, after register allocation, emit a copy of the dispatch block (with its allocations) in place of each `b dispatch`. No moves are added; all 397 handlers of `JS_CallInternal` get their own dispatch.
 - `=post-shared` (aarch64): the same, with the copies sharing one jump table (an `adr` to a table already emitted less than 1 MiB back).
@@ -477,6 +479,27 @@ This is the time EDGE_SINK makes. Turned off, QuickJS's typescript executes 3.02
 Moving the code alone changes the time too: with 0 to 3 nops at the start of every function, the cycles of shootout-sieve, shootout-switch and wat-bytecode-interp varied by around 11%. Small differences should be compared over several positions.
 
 Starting loops at a multiple of 16 bytes was also tried and not kept. Averaged over four positions, cycles were −0.52% on Sightglass (mostly hex-simd's −17.2%; the same setting against itself gave +0.15%), +1.03% on QuickJS's typescript, and not measurably different on raytrace.
+
+## Timing the Cranelift changes again, one at a time (2026-12-18)
+
+The table of 2026-12-13 counts instructions. Every change that is on by default was turned off in turn again and judged by time and cycles (Apple M5 Pro, Cranelift). Each number averages four code positions (0 to 3 nops at the start of every function), in five rounds with positions and order mixed. + means slower with the change off, that is, the change helps.
+
+Slower when turned off:
+
+| change | time, QuickJS typescript and raytrace | cycles, mean of Sightglass's 28 programs without hex-simd | moved most |
+| --- | --- | --- | --- |
+| REGALLOC_FREQ | +4.87%, +5.90% | no difference | |
+| ONE_SP | no difference, +4.21% | +1.78% | a recursive `fib` takes +34.8% time, rust-wasmprinter +19%, cm-online-stats +15% |
+| INLINE_COPY | no difference | +1.49% | rust-wasmprinter +14%, tinygo-regex +9% |
+| THREADED | +3.20% cycles on typescript, no difference on raytrace | no difference (+1.13% [−0.34, +3.63]) | wat-bytecode-interp +24% |
+| DUP_RETURN | no difference | no difference | `fib` takes +4.1% time |
+| STACK_SLACK | no difference | no difference | `fib` takes +4.4% time |
+
+- No measurable difference alone: EDGE_SINK, SMALL_BR_TABLE, CMP_CONST, MASK_CMP, CMN, TEST_BAND, REMAT_LOOP_EXIT and JUMP_THREADING. QuickJS's time varies by about 1% with the same settings, so smaller effects are invisible here.
+- Those eight plus DUP_RETURN and STACK_SLACK, all ten off together, made no measurable difference either: QuickJS's typescript took +1.26% [−0.64, +3.22] time and raytrace −1.83% [−6.27, +0.79], and Sightglass +0.15% [−0.57, +0.80] cycles, while QuickJS executed 6.23% and 4.92% more instructions.
+- JUMP_THREADING took Ayu's JSON reader from 403.9 ms to 372.8 ms when it was added; the programs here rarely have that shape.
+- With all 14 off, QuickJS takes +10.6% and +12.3% time, and Sightglass +3.94% cycles.
+- Not measured: EPILOGUE_ADD (x64), LSE_SWP (it matters when locks are contended), and any time on x86_64.
 
 ## Keeping a loop variable's next value at the loop exit (2026-12-13)
 
