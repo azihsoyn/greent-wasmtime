@@ -253,3 +253,37 @@ index dafa3ac..880ea68 100644
 +fn many_uses_enabled() -> bool {
 +    true
 +}
+--- a/regalloc2/src/cfg.rs	2026-12-19 08:02:37
++++ b/regalloc2/src/cfg.rs	2026-12-19 08:02:37
+@@ -28,6 +28,15 @@
+     })
+ }
+ 
++/// Experiment: with `GREENT_CRANELIFT_REGALLOC_FREQ=2` only branches with more
++/// than two targets split the share.
++#[cfg(feature = "std")]
++fn switches_only() -> bool {
++    extern crate std;
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_REGALLOC_FREQ").map_or(false, |v| v == "2"))
++}
++
+ #[derive(Debug, Default)]
+ pub struct CFGInfoCtx {
+     visited: Vec<bool>,
+@@ -202,7 +211,14 @@
+                     // Leaving the loop happens once however often it runs.
+                     1.0
+                 };
+-                share[succ] += share[block] * part;
++                if switches_only() {
++                    // An `if` passes its share on whole; where paths meet again the
++                    // larger one counts.
++                    let part = if staying <= 2 && !cold[succ] { 1.0 } else { part };
++                    share[succ] = share[succ].max(share[block] * part);
++                } else {
++                    share[succ] += share[block] * part;
++                }
+             }
+         }
+         for (share, &cold) in share.iter_mut().zip(cold) {

@@ -2,7 +2,7 @@
 import math, os, random, statistics as st, subprocess, sys, time
 G, SG, Q = os.environ["SGBIN"], os.environ["SIGHTGLASS"] + "/benchmarks", os.environ["QJSDIR"]
 o = lambda f, u: {"GREENT_CRANELIFT_REGALLOC_FREQ": f, "GREENT_CRANELIFT_REGALLOC_USES": u}
-V = {"main": o("0", "0"), "main again": o("0", "0"), "#211": o("1", "0"), "#213": o("0", "1"), "both": o("1", "1")}
+V = {"main": o("0", "0"), "main again": o("0", "0"), "#213": o("0", "1"), "both": o("1", "1"), "both, switches only": o("2", "1")}
 N = list(V)[1:]
 P = range(8)
 rnd = random.Random(1)
@@ -11,7 +11,7 @@ if sys.argv[1] == "sightglass":
     W, ROUNDS = {w: f"{SG}/{w}" for w in suite}, 2
 else:
     W, ROUNDS = {"qjs typescript": f"{Q}/qjs.wasm@--script@ts-fixed.js@2", "qjs raytrace": f"{Q}/qjs.wasm@--script@rt-fixed.js@40",
-                 "fib2": f"{SG}/shootout/shootout-fib2.wasm"}, 3
+                 "tinygo-regex": f"{SG}/tinygo/tinygo-regex.wasm", "tinygo-json": f"{SG}/tinygo/tinygo-json.wasm"}, 4
 
 
 def run(w, v, s, **k):
@@ -42,11 +42,11 @@ for name, w in W.items():
     for v in N:
         means[v].append(st.mean(d[v]))
     row(name, d)
-if len(W) > 3:
+if len(W) > 4:
     row(f"mean of {len(W)} (± over programs)", means)
 print(f"\ntook {time.time() - t:.0f} s\n\nCompile time on one thread, best of 3 processes\n" + head, flush=True)
 means = {v: [] for v in N}
-C = W if len(W) > 3 else {"qjs": f"{Q}/qjs.wasm"}
+C = W if len(W) > 4 else {"qjs": f"{Q}/qjs.wasm"}
 for name, w in C.items():
     r = {v: [] for v in V}
     for _ in range(3):

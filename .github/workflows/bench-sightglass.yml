@@ -25,6 +25,8 @@ jobs:
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
         what: [sightglass, quickjs]
+        exclude: # too noisy to tell anything
+          - { os: ubuntu-24.04, what: sightglass }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 340
     steps:
