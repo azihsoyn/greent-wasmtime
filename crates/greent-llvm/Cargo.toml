@@ -7,6 +7,8 @@ license = "Apache-2.0 WITH LLVM-exception"
 publish = false
 
 [dependencies]
+# Reads the line table LLVM writes (which instruction came from where).
+gimli = { version = "0.34.0", default-features = false, features = ["read", "std"] }
 # Needs LLVM 23 (LLVM_SYS_231_PREFIX, for example /opt/homebrew/opt/llvm).
 llvm-sys = "231"
 object = { version = "0.40.0", default-features = false, features = ["read_core", "elf", "std"] }

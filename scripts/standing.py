@@ -3,7 +3,8 @@
 (round-robin, so every variant shares the same background load), medians of
 N rounds. Prints the Markdown tables of docs/benchmarks.md.
 
-Needs, besides target/release/greent:
+Needs, besides target/release/greent (or the binary GREENT names, such as one
+built with --features llvm):
 - guests/cbench/out (guests/cbench/build.sh)
 - bench/ from scripts/bench-ci.py (zstd and QuickJS, native and wasm, the
   zstd input and the Octane drivers)
@@ -16,7 +17,7 @@ import os, platform, re, shutil, statistics, subprocess, sys, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 B = os.path.join(ROOT, "bench")
-G = os.path.join(ROOT, "target/release/greent")
+G = os.environ.get("GREENT", os.path.join(ROOT, "target/release/greent"))
 CB = os.path.join(ROOT, "guests/cbench/out")
 TIMEOUT_S = 600
 
@@ -110,9 +111,13 @@ def main():
         cpu = platform.processor() or platform.machine()
     sections = [("Threads (guest-measured)", list(threads())), ("Compute (wall time, including start-up)", list(compute()))]
     ayu = ayu_rows()
-    for _, vs in sections:  # fills greent's compile cache and warms the files
+    # Fills greent's compile cache (with LLVM's code too, in a build that has
+    # it: Options::tier) and warms the files.
+    os.environ["GREENT_TIER_WAIT"] = "true"
+    for _, vs in sections:
         for _, _, cmd, parse in vs:
             run_one(cmd, parse)
+    del os.environ["GREENT_TIER_WAIT"]
     loads = [os.getloadavg()[0]]
     res = [{} for _ in sections]
     ayu_res = {}

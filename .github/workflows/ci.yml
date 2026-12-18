@@ -378,6 +378,9 @@ jobs:
             (cd "guests/$g" && cargo build --release --locked --target wasm32-wasip1)
           done
 
+      - name: LLVM's code from the second run on
+        run: cargo test --release --locked --features llvm --test cli_tier
+
       - name: Correctness battery with LLVM
         run: GREENT_LLVM=true scripts/check.sh 1
 

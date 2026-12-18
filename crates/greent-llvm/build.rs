@@ -6,6 +6,7 @@ fn main() {
     let mut files: Vec<_> = std::fs::read_dir("src")
         .unwrap()
         .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "rs"))
         .collect();
     files.sort();
     let mut h = DefaultHasher::new();
