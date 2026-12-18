@@ -96,10 +96,10 @@ index 17efd46..83326dc 100644
 +    0
 +}
 diff --git a/cranelift/codegen/src/isa/aarch64/abi.rs b/cranelift/codegen/src/isa/aarch64/abi.rs
-index ea6033b..58054c3 100644
+index ea6033b..c2198e3 100644
 --- a/cranelift/codegen/src/isa/aarch64/abi.rs
 +++ b/cranelift/codegen/src/isa/aarch64/abi.rs
-@@ -706,7 +706,39 @@ impl ABIMachineSpec for AArch64MachineDeps {
+@@ -706,7 +706,47 @@ impl ABIMachineSpec for AArch64MachineDeps {
              }
          }
  
@@ -127,11 +127,19 @@ index ea6033b..58054c3 100644
 +                rn: stack_reg(),
 +                imm12: Imm12::maybe_from_u64(u64::from(clobbers)).unwrap(),
 +            });
-+            // Here, where `DefineNewFrame` follows at once, the CFA comes out
-+            // as FP + 16.
++            // `PushFrameRegs` alone would make the CFA SP + 16, but SP is below
++            // the clobbers already. `DefineNewFrame`, here rather than in
++            // `gen_clobber_save`, makes it FP + 16 before the stack limit is
++            // checked.
 +            if flags.unwind_info() {
 +                insts.push(Inst::Unwind {
 +                    inst: UnwindInst::PushFrameRegs {
++                        offset_upward_to_caller_sp: frame_layout.setup_area_size,
++                    },
++                });
++                insts.push(Inst::Unwind {
++                    inst: UnwindInst::DefineNewFrame {
++                        offset_downward_to_clobbers: clobbers,
 +                        offset_upward_to_caller_sp: frame_layout.setup_area_size,
 +                    },
 +                });
@@ -140,7 +148,7 @@ index ea6033b..58054c3 100644
              // stp fp (x29), lr (x30), [sp, #-16]!
              insts.push(Inst::StoreP64 {
                  rt: fp_reg(),
-@@ -751,7 +783,8 @@ impl ABIMachineSpec for AArch64MachineDeps {
+@@ -751,7 +791,8 @@ impl ABIMachineSpec for AArch64MachineDeps {
          let setup_frame = frame_layout.setup_area_size > 0;
          let mut insts = SmallVec::new();
  
@@ -150,7 +158,16 @@ index ea6033b..58054c3 100644
              // N.B.: sp is already adjusted to the appropriate place by the
              // clobber-restore code (which also frees the fixed frame). Hence, there
              // is no need for the usual `mov sp, fp` here.
-@@ -854,6 +887,72 @@ impl ABIMachineSpec for AArch64MachineDeps {
+@@ -838,7 +879,7 @@ impl ABIMachineSpec for AArch64MachineDeps {
+         let mut insts = SmallVec::new();
+         let setup_frame = frame_layout.setup_area_size > 0;
+ 
+-        if flags.unwind_info() && setup_frame {
++        if flags.unwind_info() && setup_frame && !merged_frame(call_conv, frame_layout) {
+             // The *unwind* frame (but not the actual frame) starts at the
+             // clobbers, just below the saved FP/LR pair.
+             //
+@@ -854,6 +895,72 @@ impl ABIMachineSpec for AArch64MachineDeps {
              });
          }
  
@@ -223,7 +240,7 @@ index ea6033b..58054c3 100644
          // When a return_call within this function required more stack arguments than we have
          // present, resize the incoming argument area of the frame to accommodate those arguments.
          let incoming_args_diff = frame_layout.tail_args_size - frame_layout.incoming_args_size;
-@@ -1095,6 +1194,48 @@ impl ABIMachineSpec for AArch64MachineDeps {
+@@ -1095,6 +1202,48 @@ impl ABIMachineSpec for AArch64MachineDeps {
              insts.extend(Self::gen_sp_reg_adjust(stack_size as i32));
          }
  
@@ -272,7 +289,7 @@ index ea6033b..58054c3 100644
          if call_conv == isa::CallConv::PreserveAll {
              for reg in clobbered_vec.iter() {
                  let inst = Inst::FpuLoad128 {
-@@ -1807,3 +1948,67 @@ const fn create_reg_env(enable_pinned_reg: bool) -> MachineEnv {
+@@ -1807,3 +1956,67 @@ const fn create_reg_env(enable_pinned_reg: bool) -> MachineEnv {
  
      env
  }
