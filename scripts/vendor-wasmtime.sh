@@ -55,22 +55,29 @@ fi
 WASM_TOOLS_CRATES="json-from-wast-0.264.0 wasm-encoder-0.264.0 wasm-mutate-0.264.0
   wasm-smith-0.264.0 wasmparser-0.264.0 wasmprinter-0.264.0 wast-264.0.0
   wit-component-0.264.0"
-fetch=$(mktemp -d)
-mkdir "$fetch/src"
-: > "$fetch/src/lib.rs"
-{
-  printf '[package]\nname = "fetch"\nversion = "0.0.0"\nedition = "2021"\n[dependencies]\n'
-  for c in $WASM_TOOLS_CRATES; do
-    printf '%s = "=%s"\n' "${c%-*}" "${c##*-}"
+# vendor_crates DIR NAME-VERSION...: the crates' sources in DIR of the checkout.
+vendor_crates() {
+  to="$dst/$1"
+  shift
+  fetch=$(mktemp -d "${TMPDIR:-/tmp}/vendor.XXXXXX")
+  mkdir "$fetch/src"
+  : > "$fetch/src/lib.rs"
+  {
+    printf '[package]\nname = "fetch"\nversion = "0.0.0"\nedition = "2021"\n[dependencies]\n'
+    for c in "$@"; do
+      printf '%s = "=%s"\n' "${c%-*}" "${c##*-}"
+    done
+  } > "$fetch/Cargo.toml"
+  cargo vendor --quiet --versioned-dirs --manifest-path "$fetch/Cargo.toml" "$fetch/out" > /dev/null
+  mkdir -p "$to"
+  for c in "$@"; do
+    mv "$fetch/out/$c" "$to/${c%-*}"
+    rm "$to/${c%-*}/.cargo-checksum.json"
   done
-} > "$fetch/Cargo.toml"
-cargo vendor --quiet --versioned-dirs --manifest-path "$fetch/Cargo.toml" "$fetch/out" > /dev/null
-mkdir "$dst/wasm-tools"
-for c in $WASM_TOOLS_CRATES; do
-  mv "$fetch/out/$c" "$dst/wasm-tools/${c%-*}"
-  rm "$dst/wasm-tools/${c%-*}/.cargo-checksum.json"
-done
-rm -r "$fetch"
+  rm -r "$fetch"
+}
+# shellcheck disable=SC2086
+vendor_crates wasm-tools $WASM_TOOLS_CRATES
 commit "wasm-tools 0.264.0 crates"
 for p in "$PATCHES"/wasmtime-main-*.patch; do
   apply crates/wasmtime "$(basename "$p")"
@@ -182,4 +189,10 @@ apply . wasmtime-external-srclocs.patch
 # Jump threading copies what feeds a threaded branch's test too, as the branch
 # may pass it to its targets (a compiler panic before, issue 209).
 apply . cranelift-jump-threading-test-values.patch
+# The register allocator, at the version Wasmtime's Cargo.lock pins: spill
+# weights also come from the share of its loop's iterations a block is
+# estimated to run in, not only from its loop depth (GREENT_CRANELIFT_REGALLOC_FREQ=0 turns it off).
+vendor_crates . regalloc2-0.15.4
+commit "regalloc2 0.15.4"
+apply . cranelift-regalloc-frequency.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"

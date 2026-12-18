@@ -66,7 +66,10 @@ wasmparser = { git = "https://github.com/azihsoyn/greent-wasmtime-vendor", rev =
 wasmprinter = { git = "https://github.com/azihsoyn/greent-wasmtime-vendor", rev = "<V>" }
 wast = { git = "https://github.com/azihsoyn/greent-wasmtime-vendor", rev = "<V>" }
 wit-component = { git = "https://github.com/azihsoyn/greent-wasmtime-vendor", rev = "<V>" }
+regalloc2 = { git = "https://github.com/azihsoyn/greent-wasmtime-vendor", rev = "<V>" }
 ```
+
+`regalloc2` は、コンパイルしたコードの速さだけに関わる。この行が無くても動き、crates.io のレジスタ割り当てが使われる（[12](12-llvm-backend.md)）。
 
 使わないクレートについて「patch was not used in the crate graph」と警告が出るが、害は無い。greent 4733192 と vendor 998c072 の組で、`default-features = false` と `features = ["compiler", "perf-map"]` の両方の `cargo check` が通ることを確かめた。
 

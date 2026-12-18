@@ -66,7 +66,10 @@ wasmparser = { git = "https://github.com/azihsoyn/greent-wasmtime-vendor", rev =
 wasmprinter = { git = "https://github.com/azihsoyn/greent-wasmtime-vendor", rev = "<V>" }
 wast = { git = "https://github.com/azihsoyn/greent-wasmtime-vendor", rev = "<V>" }
 wit-component = { git = "https://github.com/azihsoyn/greent-wasmtime-vendor", rev = "<V>" }
+regalloc2 = { git = "https://github.com/azihsoyn/greent-wasmtime-vendor", rev = "<V>" }
 ```
+
+`regalloc2` only affects how fast the compiled code is: without that line everything works, with the allocator from crates.io ([12](12-llvm-backend.md)).
 
 Crates the embedder does not use get a "patch was not used in the crate graph" warning, which is harmless. Checked with greent 4733192 and vendor 998c072: `cargo check` passes with `default-features = false` and with `features = ["compiler", "perf-map"]`.
 

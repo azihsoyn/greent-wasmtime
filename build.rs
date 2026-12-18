@@ -7,6 +7,7 @@ fn main() {
     let mut files: Vec<_> = std::fs::read_dir("patches")
         .expect("patches/")
         .map(|e| e.expect("an entry of patches/").path())
+        .filter(|p| p.extension().is_some_and(|e| e == "patch"))
         .collect();
     files.sort();
     // FNV-1a, which (unlike std's hasher) gives the same value on every build.
