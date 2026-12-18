@@ -150,6 +150,51 @@ def run(cmd, env, perf):
     return r
 
 
+def positions(rounds):
+    """QuickJS with each change off, over `rounds` code positions (GREENT_CRANELIFT_SHIFT), paired by round."""
+    import platform, random
+    build()
+    perf = perf_works()
+    print(subprocess.run("lscpu | grep -E '^(Model name|Vendor ID)'", shell=True, capture_output=True, text=True).stdout)
+    arch = platform.machine().replace("arm64", "aarch64")
+    every = [n for n in SWITCHES[arch] if n != "EPILOGUE_ADD"] + ["JUMP_THREADING", "INLINE_COPY"]
+    dead = ["TEST_BAND", "REMAT_LOOP_EXIT"] + (["CMN"] if arch == "aarch64" else [])
+    off = {"default": [], "default again": [], "everything": every}
+    off.update({n: [n] for n in every if n not in ("LSE_SWP", "INLINE_COPY", "DUP_RETURN", "STACK_SLACK")})
+    off["+".join(dead)] = dead
+    names = list(off)
+    work = [(f"qjs {n}", [G, "--dir", ".", f"{B}/qjs-switch.wasm", "--script", js, i])
+            for n, js, i in (("typescript", "ts-fixed.js", "2"), ("raytrace", "rt-fixed.js", "40"))]
+    work.append(("zstd -T1", [G, "--dir", f"{B}::/b", f"{ROOT}/guests/zstd/out/zstd.wasm", "-q", "-f", "-12", "-c", "-T1",
+                              "/b/zstd-in"]))
+    def env(n, r):
+        e = {"GREENT_LLVM": "false", "GREENT_TIER": "false", "GREENT_CRANELIFT_SHIFT": str(r)}
+        for x in off[n]:
+            e[f"GREENT_CRANELIFT_{x}"] = "0"
+        return e
+    res, rnd = {}, random.Random(1)
+    for r in range(rounds):
+        for n in names:  # fills the compile cache
+            run([*work[0][1][:-1], "1"], env(n, r), False)
+            run(work[2][1], env(n, r), False)
+        todo = [(b, n, cmd) for b, cmd in work for n in names] * 2
+        rnd.shuffle(todo)
+        for b, n, cmd in todo:
+            res.setdefault((b, n, r), []).append(run(cmd, env(n, r), perf))
+        print(f"position {r + 1}/{rounds} done, load {os.getloadavg()[0]:.1f}", flush=True)
+    keys = ["time", "instructions", "cycles"] if perf else ["time"]
+    print("\nWith each change off, against all on (+ = the change saves; mean over positions +- standard error)\n")
+    print("| benchmark | off | " + " | ".join(keys) + " | by position |")
+    print("| --- | --- | " + " | ".join("---:" for _ in keys) + " | --- |")
+    for b, _ in work:
+        for n in names[1:]:
+            cells = []
+            for k in keys:
+                d = [(min(x[k] for x in res[b, n, r]) / min(x[k] for x in res[b, "default", r]) - 1) * 100 for r in range(rounds)]
+                cells.append(f"{statistics.mean(d):+.2f}% +- {statistics.stdev(d) / rounds ** .5:.2f}")
+            print(f"| {b} | {n} | " + " | ".join(cells) + " | " + " ".join(f"{x:+.1f}" for x in d) + " |")
+
+
 def main():
     rounds = int(sys.argv[1]) if len(sys.argv) > 1 else 5
     build()
@@ -192,4 +237,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    positions(8)
