@@ -9,12 +9,6 @@ on:
       ref:
         description: Branch or commit to build
         required: true
-      guest:
-        description: Guest and arguments, e.g. guests/wat/component-spawn-gc-many.wat
-        required: true
-      runs:
-        description: How many times to run it
-        default: "300"
       os:
         description: Runner
         default: macos-15
@@ -65,38 +59,66 @@ jobs:
       - name: Pin vendored file times
         run: find vendor/wasmtime-src -exec touch -h -t 200001010000 {} +
 
-      - name: Core dumps
-        run: |
-          sudo apt-get update -q > /dev/null
-          sudo apt-get install -y -q gdb > /dev/null
-          mkdir -p "$RUNNER_TEMP/core"
-          echo "$RUNNER_TEMP/core/%p" | sudo tee /proc/sys/kernel/core_pattern
-          nproc
-
       - name: Build greent
         env:
           CARGO_PROFILE_RELEASE_DEBUG: "1"
           CARGO_PROFILE_RELEASE_STRIP: none
         run: cargo build --release --locked
 
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: greent
+          path: |
+            target/release/greent
+            guests/wat
+
+  # The same checks on many runners, which differ in CPU; odd ones are kept busy.
+  shard:
+    needs: repeat
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: greent
+
+      - name: Core dumps
+        run: |
+          sudo apt-get update -q > /dev/null
+          sudo apt-get install -y -q gdb > /dev/null
+          mkdir -p "$RUNNER_TEMP/core"
+          echo "$RUNNER_TEMP/core/%p" | sudo tee /proc/sys/kernel/core_pattern
+          lscpu | grep 'Model name'
+          chmod +x target/release/greent
+
       - name: Repeat
         env:
-          GUEST: ${{ inputs.guest }}
-          RUNS: ${{ inputs.runs }}
+          SHARD: ${{ matrix.shard }}
           RUN_ENV: ${{ inputs.env }}
         run: |
           ulimit -c unlimited
-          fails=0
-          for i in $(seq 1 "$RUNS"); do
-            # shellcheck disable=SC2086
-            if ! out=$(env $RUN_ENV perl -e 'alarm 300; exec @ARGV' target/release/greent $GUEST 2>&1); then
-              fails=$((fails + 1))
-              echo "run $i failed:"; echo "$out" | tail -8
-              c=$(ls -t "$RUNNER_TEMP"/core/* 2>/dev/null | head -1)
-              if [ -n "$c" ] && [ "$fails" -le 4 ]; then
-                gdb -batch -ex 'info threads' -ex bt -ex 'info registers' -ex 'x/12i $pc-24' -ex 'thread apply all bt 25' target/release/greent "$c" 2>&1 | cut -c1-400
+          if [ $((SHARD % 2)) = 1 ]; then for _ in 1 2 3; do (while :; do :; done) & done; fi
+          fails=0; runs=0; end=$((SECONDS + 900))
+          while [ $SECONDS -lt $end ] && [ "$fails" -lt 3 ]; do
+            for w in 1 8; do for alone in 0 4096; do for g in handles imports; do
+              e="GREENT_SHARED_INSTANCE=true GREENT_GC_ALONE=$alone"
+              [ $g = imports ] && e="$e GREENT_SHARED_STRUCTS=true"
+              runs=$((runs + 1))
+              # shellcheck disable=SC2086
+              if ! out=$(env $RUN_ENV $e perl -e 'alarm 60; exec @ARGV' target/release/greent --workers $w guests/wat/shared-struct-$g.wat 2>&1); then
+                fails=$((fails + 1))
+                echo "run $runs failed: $g workers=$w alone=$alone"; echo "$out" | tail -8
+                c=$(ls -t "$RUNNER_TEMP"/core/* 2>/dev/null | head -1)
+                if [ -n "$c" ]; then
+                  gdb -batch -ex 'p $_siginfo.si_signo' -ex 'p $_siginfo._sifields._sigfault.si_addr' -ex bt -ex 'info registers' -ex 'x/16i $pc-32' -ex 'thread apply all bt 25' target/release/greent "$c" 2>&1 | cut -c1-400
+                  rm -f "$RUNNER_TEMP"/core/*
+                fi
               fi
-              rm -f "$RUNNER_TEMP"/core/*
-            fi
+            done; done; done
           done
-          echo "runs=$RUNS failures=$fails" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "shard=$SHARD runs=$runs failures=$fails $(lscpu | grep 'Model name')" | tee -a "$GITHUB_STEP_SUMMARY"
+          kill $(jobs -p) 2>/dev/null || true
