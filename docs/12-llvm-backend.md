@@ -299,6 +299,8 @@ Apple M5 Pro、ワーカー 1 本:
 
 既定の Cranelift にも同じ考えを試した。`GREENT_CRANELIFT_THREADED` で有効にする（既定は無効。`patches/wasmtime-threaded-dispatch.patch`）。
 
+2026-12-18 に `=post-shared` だけを残し、aarch64 で既定で有効にした（`GREENT_CRANELIFT_THREADED=0` で切る）。レジスタ割り当ての変更を入れたあとで測ると、切ったときに wat-bytecode-interp のサイクル数が 24%、QuickJS の typescript が 3.2% 増える。以下はそれまでの 3 つの方式の記録である。
+
 - `=1`: レジスタ割り当ての前に、CLIF の段階で振り分けのブロックを各前ブロックへ複製し、SSA を作り直す。正しく動くが、かなり遅くなる。QuickJS の振り分けは 27 個の値を持ち回るので、各処理が約 218 本の辺の合流になる。regalloc2 は生存区間が 200 を超えるとまとめるのをやめるため、辺ごとに 3〜8 個のコピーが入る。raytrace は命令数 +16%、typescript は +28%、コードは 2 倍。regalloc2 の上限を上げても +9% / +16% だった。
 - `=post`（aarch64）: レジスタ割り当ての後、機械語を書き出すときに、各 `b dispatch` の代わりに振り分けのブロックの複製（割り当て済み）を書く。コピーは増えない。`JS_CallInternal` の 397 個の処理すべてが自分の振り分けを持つ。
 - `=post-shared`（aarch64）: 同じことを、ジャンプ表を 1 つ共有して行う（1 MiB 未満の手前に書いた表を `adr` で指す）。
@@ -477,6 +479,27 @@ EDGE_SINK の時間を測った。QuickJS の typescript は、切ると命令�
 コードの位置がずれるだけでも時間は変わる。関数の先頭に nop を 0〜3 個足すと、shootout-sieve、shootout-switch、wat-bytecode-interp のサイクル数は 11% 前後動いた。小さい差は、位置をずらした平均で比べる。
 
 ループの先頭を 16 バイト境界に揃える変更も試したが、採らなかった。位置を 4 通りずらした平均のサイクル数で、Sightglass は −0.52%（ほとんどが hex-simd の −17.2%。同じ設定どうしの差は +0.15%）、QuickJS の typescript は +1.03%、raytrace は差を確認できなかった。
+
+## Cranelift の変更を 1 個ずつ時間で測り直す（2026-12-18）
+
+2026-12-13 の表は命令数で測っていた。既定で有効な変更を 1 個ずつ切り、時間とサイクル数で測り直した（Apple M5 Pro、`GREENT_LLVM` なし）。関数の先頭に nop を 0〜3 個足した 4 通りの位置の平均を、位置と順番を混ぜて 5 回ずつ比べた。+ は、切ると遅くなる（その変更が効いている）。
+
+切ると遅くなったもの:
+
+| 変更 | QuickJS typescript、raytrace の時間 | Sightglass のサイクル数（hex-simd を除く 28 本の平均） | 大きく動いたもの |
+| --- | --- | --- | --- |
+| REGALLOC_FREQ | +4.87%、+5.90% | 差なし | |
+| ONE_SP | 差なし、+4.21% | +1.78% | 再帰の `fib` の時間 +34.8%、rust-wasmprinter +19%、cm-online-stats +15% |
+| INLINE_COPY | 差なし | +1.49% | rust-wasmprinter +14%、tinygo-regex +9% |
+| THREADED | typescript のサイクル数 +3.20%、raytrace は差なし | 差なし（+1.13% [−0.34, +3.63]） | wat-bytecode-interp +24% |
+| DUP_RETURN | 差なし | 差なし | `fib` の時間 +4.1% |
+| STACK_SLACK | 差なし | 差なし | `fib` の時間 +4.4% |
+
+- 単独では差を確認できなかったもの: EDGE_SINK、SMALL_BR_TABLE、CMP_CONST、MASK_CMP、CMN、TEST_BAND、REMAT_LOOP_EXIT、JUMP_THREADING。QuickJS の時間は同じ設定どうしでも 1% ほどずれるので、それより小さい効果は見えない。
+- この 8 個に DUP_RETURN と STACK_SLACK を加えた 10 個をまとめて切っても、QuickJS の時間は typescript +1.26% [−0.64, +3.22]、raytrace −1.83% [−6.27, +0.79]、Sightglass は +0.15% [−0.57, +0.80] で、差を確認できなかった。命令数は QuickJS で 6.23% と 4.92% 増えた。
+- JUMP_THREADING は、入れたときに Ayu の JSON の読み込みが 403.9 ms から 372.8 ms になっている。ここで測ったプログラムには、その形が少ない。
+- 14 個全部を切ると、QuickJS の時間は +10.6% と +12.3%、Sightglass は +3.94%。
+- 未計測: EPILOGUE_ADD（x64）、LSE_SWP（ロックの取り合いで効く）。x86_64 の時間も測っていない。
 
 ## ループの変数の次の値をループの出口で作り直さない（2026-12-13）
 

@@ -447,10 +447,10 @@ index 3138a62..80970f3 100644
          }
  
 diff --git a/crates/cranelift/src/lib.rs b/crates/cranelift/src/lib.rs
-index e196f50..dcf463d 100644
+index 20ff7e2..81ad4b1 100644
 --- a/crates/cranelift/src/lib.rs
 +++ b/crates/cranelift/src/lib.rs
-@@ -93,6 +93,8 @@ pub const TRAP_CAST_FAILURE: TrapCode =
+@@ -92,6 +92,8 @@ pub const TRAP_CAST_FAILURE: TrapCode =
      TrapCode::unwrap_user(Trap::CastFailure as u8 + TRAP_OFFSET);
  pub const TRAP_UNCAUGHT_EXCEPTION: TrapCode =
      TrapCode::unwrap_user(Trap::UncaughtException as u8 + TRAP_OFFSET);
@@ -459,7 +459,7 @@ index e196f50..dcf463d 100644
  
  /// The CLIF trap code for a Wasmtime trap code.
  ///
-@@ -278,7 +280,10 @@ fn wasm_call_signature(
+@@ -277,7 +279,10 @@ fn wasm_call_signature(
  fn reference_type(wasm_ht: WasmHeapType, pointer_type: ir::Type) -> ir::Type {
      match wasm_ht.top() {
          WasmHeapTopType::Func => pointer_type,
