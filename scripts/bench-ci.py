@@ -250,75 +250,35 @@ def main():
 
 
 def profile():
-    """Where QuickJS's time goes with each change off: CPU-clock samples per function and instruction."""
-    import bisect, collections, glob
+    """CPU-clock samples per instruction of JS_CallInternal (function 231) with each change off, with its code."""
+    import base64, collections, glob, json, zlib
     build()
     sh("cd %s && cargo build --release --locked --features perf-map" % ROOT)
-    js = {"ts": ("ts-fixed.js", "2"), "rt": ("rt-fixed.js", "40")}
-    for b, (f, n) in js.items():
-        funcs, dump = {}, {}
-        variants = ["default", "REGALLOC_FREQ", "JUMP_THREADING", "MASK_CMP", "EDGE_SINK"]
-        for v in variants:
-            total, ips = collections.Counter(), collections.Counter()
-            for shift in range(3):
-                e = {**os.environ, "GREENT_LLVM": "false", "GREENT_TIER": "false", "GREENT_CACHE": "false", "GREENT_PERF_MAP": "true",
-                     "GREENT_CRANELIFT_SHIFT": str(shift), "GREENT_WORKERS": "1"}
-                if shift == 0:
-                    e["GREENT_SAVE_CODE"] = f"/tmp/{b}-{v}.cwasm"
-                if v != "default":
-                    e[f"GREENT_CRANELIFT_{v}"] = "0"
-                p = subprocess.Popen(["perf", "record", "-q", "-F", "2000", "-e", "cpu-clock:u", "-o", "/tmp/perf.data",
-                                      G, "--dir", ".", f"{B}/qjs-switch.wasm", "--script", f, n], cwd=B, env=e, stdout=subprocess.DEVNULL)
-                assert p.wait() == 0
-                m = max(glob.glob("/tmp/perf-*.map"), key=os.path.getmtime)
-                syms = []
-                for l in open(m):
-                    x, size, name = l.rstrip("\n").split(" ", 2)
-                    syms.append((int(x, 16), int(size, 16), name))
-                syms.sort()
-                starts = [x[0] for x in syms]
-                out = subprocess.run(["perf", "script", "-i", "/tmp/perf.data", "-F", "ip"], capture_output=True, text=True).stdout
-                for l in out.split():
-                    ip = int(l, 16)
-                    i = bisect.bisect_right(starts, ip) - 1
-                    if i >= 0 and ip < syms[i][0] + syms[i][1]:
-                        total[syms[i][2]] += 1
-                        if shift == 0:
-                            ips[syms[i][2], ip - syms[i][0]] += 1
-                    else:
-                        total["(elsewhere)"] += 1
-                os.remove(m)
-            funcs[v], dump[v] = total, ips
-        print(f"\n== {b}: samples at 2 kHz over 3 positions")
-        print("function".ljust(40), *[v[:14].rjust(15) for v in variants])
-        print("all".ljust(40), *[str(sum(funcs[v].values())).rjust(15) for v in variants])
-        for name, _ in funcs["default"].most_common(22):
-            print(name[:40].ljust(40), *[str(funcs[v][name]).rjust(15) for v in variants])
-        hot = [k for k, _ in funcs["default"].most_common(6) if k != "(elsewhere)"][:2]
-        for v in variants[:3]:
-            dis, cur, base = collections.defaultdict(list), None, 0
-            for l in subprocess.run(["objdump", "-d", "--no-show-raw-insn", f"/tmp/{b}-{v}.cwasm"], capture_output=True, text=True).stdout.splitlines():
-                if x := re.match(r"([0-9a-f]+) <(.*)>:", l):
-                    cur, base = x[2], int(x[1], 16)
-                elif x := re.match(r"\s+([0-9a-f]+):\s+(.*)", l):
-                    dis[cur].append((int(x[1], 16) - base, x[2].strip()))
-            for h in hot:
-                num = re.search(r"\[(\d+)\]", h.split("::")[-1]) or re.search(r"(\d+)", h)
-                code = dis.get(h) or next((c for k, c in dis.items() if num and k.endswith(f"function[{num[1]}]")), None)
-                print(f"\n-- {b} {v} {h}: hottest code at position 0, samples / offset / instruction", "" if code else "(no code)")
-                if not code:
-                    continue
-                at = {o: i for i, (o, _) in enumerate(code)}
-                show = set()
-                for (k, o), c in ips.items() if False else [x for x in dump[v].most_common() if x[0][0] == h][:45]:
-                    if o in at:
-                        show.update(range(max(0, at[o] - 4), min(len(code), at[o] + 3)))
-                last = None
-                for i in sorted(show):
-                    if last is not None and i != last + 1:
-                        print("   ...")
-                    print(f"{dump[v][h, code[i][0]]:5} {code[i][0]:6x} {code[i][1]}")
-                    last = i
+    res = {}
+    for v in ["default", "REGALLOC_FREQ", "JUMP_THREADING", "MASK_CMP", "EDGE_SINK"]:
+        e = {**os.environ, "GREENT_LLVM": "false", "GREENT_TIER": "false", "GREENT_CACHE": "false", "GREENT_PERF_MAP": "true",
+             "GREENT_WORKERS": "1", "GREENT_SAVE_CODE": f"/tmp/{v}.cwasm"}
+        if v != "default":
+            e[f"GREENT_CRANELIFT_{v}"] = "0"
+        p = subprocess.Popen(["perf", "record", "-q", "-F", "4000", "-e", "cpu-clock:u", "-o", "/tmp/perf.data",
+                              G, "--dir", ".", f"{B}/qjs-switch.wasm", "--script", "ts-fixed.js", "6"], cwd=B, env=e, stdout=subprocess.DEVNULL)
+        assert p.wait() == 0
+        m = max(glob.glob("/tmp/perf-*.map"), key=os.path.getmtime)
+        start, size = next((int(a, 16), int(b, 16)) for a, b, n in (l.rstrip("\n").split(" ", 2) for l in open(m)) if n == "JS_CallInternal")
+        out = subprocess.run(["perf", "script", "-i", "/tmp/perf.data", "-F", "ip"], capture_output=True, text=True).stdout
+        ips = collections.Counter(int(l, 16) - start for l in out.split() if start <= int(l, 16) < start + size)
+        code, on, base = [], False, 0
+        for l in subprocess.run(["objdump", "-d", "--no-show-raw-insn", f"/tmp/{v}.cwasm"], capture_output=True, text=True).stdout.splitlines():
+            if x := re.match(r"([0-9a-f]+) <(.*)>:", l):
+                on, base = x[2].endswith("function[231]"), int(x[1], 16)
+            elif on and (x := re.match(r"\s+([0-9a-f]+):\s+(.*)", l)):
+                code.append((int(x[1], 16) - base, x[2].strip()))
+        print(v, "samples", sum(ips.values()), "size", size, "instructions", len(code), flush=True)
+        res[v] = (sorted(ips.items()), base, code)
+        os.remove(m)
+    t = base64.b64encode(zlib.compress(json.dumps(res).encode(), 9)).decode()
+    for i in range(0, len(t), 4000):
+        print("DATA " + t[i:i + 4000])
 
 
 if __name__ == "__main__":
