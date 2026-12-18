@@ -68,6 +68,11 @@ pub struct Options {
     /// Compile with LLVM (docs/12, `GREENT_LLVM`); needs the `llvm` feature.
     pub llvm: bool,
     pub llvm_verbose: bool,
+    /// Without `llvm`, with `cache` (`GREENT_TIER`): run with Cranelift's
+    /// code while LLVM's is not cached yet, and with LLVM's once it is. The
+    /// CLI compiles it in a background process ([`Program::tier_up`]). On by
+    /// default in builds with the `llvm` feature.
+    pub tier: bool,
     /// With `llvm`: the guest memory at a fixed address (`GREENT_FIXED_MEMORY`).
     pub fixed_memory: bool,
     /// Keep the store context in the pinned register even without a shared instance (`GREENT_PINNED_REG`).
@@ -149,6 +154,7 @@ impl Default for Options {
             compact: Some(DEFAULT_COMPACT),
             llvm: false,
             llvm_verbose: false,
+            tier: cfg!(feature = "llvm"),
             fixed_memory: false,
             pinned_reg: false,
             perf_map: false,
@@ -175,6 +181,17 @@ where
 }
 
 impl Options {
+    /// The options of the code that replaces Cranelift's (`tier`): as
+    /// `from_env` gives them with `GREENT_LLVM=true`.
+    #[cfg(feature = "cache")]
+    fn tiered(&self) -> Options {
+        let mut options = self.clone();
+        options.llvm = true;
+        options.tier = false;
+        options.shared_structs = false;
+        options
+    }
+
     /// The defaults, changed by the `GREENT_*` environment variables the CLI
     /// reads (see the README).
     pub fn from_env() -> wasmtime::Result<Options> {
@@ -219,6 +236,9 @@ impl Options {
             // Builds without the feature ignore these variables, as the CLI always did.
             llvm: cfg!(feature = "llvm") && env_flag("GREENT_LLVM", d.llvm)?,
             llvm_verbose: cfg!(feature = "llvm") && env_flag("GREENT_LLVM_VERBOSE", d.llvm_verbose)?,
+            // `GREENT_LLVM=false` asks for Cranelift's code.
+            tier: cfg!(feature = "llvm")
+                && env_flag("GREENT_TIER", d.tier && std::env::var_os("GREENT_LLVM").is_none())?,
             fixed_memory: cfg!(feature = "llvm") && env_flag("GREENT_FIXED_MEMORY", d.fixed_memory)?,
             pinned_reg: env_flag("GREENT_PINNED_REG", d.pinned_reg)?,
             perf_map: cfg!(feature = "perf-map") && env_flag("GREENT_PERF_MAP", d.perf_map)?,
@@ -263,6 +283,13 @@ impl Analysis {
             && !self.defines_memories
             && !exceptions_alone
             && (self.uses_gc_types || self.uses_exceptions)
+    }
+
+    /// Whether LLVM would compile most of the module: it leaves functions
+    /// with GC types or exceptions to Cranelift (docs/12).
+    #[cfg(feature = "cache")]
+    fn tierable(&self) -> bool {
+        !self.uses_gc_types && !self.defines_gc_types && !self.uses_exceptions
     }
 
     /// `options` for compiling this module: collecting a shared GC heap stops
@@ -473,6 +500,21 @@ impl std::fmt::Debug for ConfigHook {
 #[cfg(feature = "cache")]
 const CACHE_SIZE_LIMIT: u64 = 512 << 20;
 
+/// A lock older than this is taken to be left by a process that died: LLVM
+/// compiles the largest modules greent runs (QuickJS) in seconds of wall time.
+#[cfg(feature = "cache")]
+const TIER_LOCK_STALE: Duration = Duration::from_secs(600);
+
+#[cfg(feature = "cache")]
+struct TierLock(std::path::PathBuf);
+
+#[cfg(feature = "cache")]
+impl Drop for TierLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 #[cfg(feature = "cache")]
 struct CachedModule {
     dir: std::path::PathBuf,
@@ -526,6 +568,45 @@ impl CachedModule {
         Program::finish(options, tuning, engine, module, analysis).ok()
     }
 
+    /// Marks a module that `Program::tier_up` could not compile with LLVM.
+    fn declined(&self) -> std::path::PathBuf {
+        self.dir.join(format!("{}.notier", self.name))
+    }
+
+    /// Held while a process compiles the module with LLVM.
+    fn tier_lock(&self) -> std::path::PathBuf {
+        self.dir.join(format!("{}.tier", self.name))
+    }
+
+    /// Whether LLVM's code is still wanted: not declined, and no process
+    /// compiling it (or one that has held the lock too long to be alive).
+    fn tier_wanted(&self) -> bool {
+        if self.declined().exists() {
+            return false;
+        }
+        match std::fs::metadata(self.tier_lock()).and_then(|m| m.modified()) {
+            Ok(at) => at.elapsed().is_ok_and(|age| age > TIER_LOCK_STALE),
+            Err(_) => true,
+        }
+    }
+
+    /// The lock of `tier_lock`, removed when dropped; `None` if another
+    /// process holds it.
+    fn lock_tier(&self) -> Option<TierLock> {
+        let path = self.tier_lock();
+        std::fs::create_dir_all(&self.dir).ok()?;
+        let create = || std::fs::File::options().write(true).create_new(true).open(&path);
+        match create() {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && self.tier_wanted() => {
+                std::fs::remove_file(&path).ok()?;
+                create().ok()?;
+            }
+            Err(_) => return None,
+        }
+        Some(TierLock(path))
+    }
+
     /// Best effort: a run goes on without the cache.
     fn store(&self, analysis: &Analysis, module: &Module) {
         let Ok(code) = module.serialize() else { return };
@@ -565,7 +646,7 @@ fn trim_cache(dir: &std::path::Path, limit: u64) {
         let module = modules.entry(key).or_insert((std::time::UNIX_EPOCH, 0, Vec::new()));
         match path.extension().and_then(|e| e.to_str()) {
             Some("analysis") => module.0 = meta.modified().unwrap_or(std::time::UNIX_EPOCH),
-            Some("cwasm") => {}
+            Some("cwasm" | "notier") => {}
             _ => continue,
         }
         total += meta.len();
@@ -628,6 +709,11 @@ pub struct Program {
     tuning: Tuning,
     options: Options,
     rewritten_atomics: usize,
+    /// LLVM would compile most of the module (`Analysis::tierable`).
+    #[cfg(feature = "cache")]
+    tierable: bool,
+    /// Running Cranelift's code while LLVM's is not cached (`Options::tier`).
+    tier_pending: bool,
     ticking: Arc<AtomicBool>,
     executor: OnceLock<Arc<Executor>>,
 }
@@ -638,24 +724,88 @@ impl Program {
     /// `wasm` may also be WAT text.
     #[cfg(feature = "compiler")]
     pub fn new(options: &Options, wasm: &[u8]) -> wasmtime::Result<Program> {
+        #[cfg(feature = "cache")]
+        let tiered = if options.tier && options.cache && !options.llvm {
+            let tiered = options.tiered();
+            let cached = CachedModule::find(wasm, tiered.shared_structs);
+            if let Some(program) = cached.as_ref().and_then(|c| c.load(&tiered)) {
+                return Ok(program);
+            }
+            cached
+        } else {
+            None
+        };
         let shared_structs = options.shared_structs && options.tuning.shared_instance;
         #[cfg(feature = "cache")]
         let cached = if options.cache { CachedModule::find(wasm, shared_structs) } else { None };
         #[cfg(feature = "cache")]
-        if let Some(program) = cached.as_ref().and_then(|c| c.load(options)) {
-            return Ok(program);
-        }
-        let rewritten = rewrite_input(wasm, shared_structs)?;
-        let analysis = Analysis::of(&rewritten);
-        let options = &analysis.options(options);
-        let mut tuning = options.tuning;
-        let engine = engine(options, &mut tuning, None)?;
-        let module = Module::new(&engine, &rewritten.wasm)?;
+        let loaded = cached.as_ref().and_then(|c| c.load(options));
+        #[cfg(not(feature = "cache"))]
+        let loaded = None;
+        let mut program = match loaded {
+            Some(program) => program,
+            None => {
+                let rewritten = rewrite_input(wasm, shared_structs)?;
+                let analysis = Analysis::of(&rewritten);
+                let options = &analysis.options(options);
+                let mut tuning = options.tuning;
+                let engine = engine(options, &mut tuning, None)?;
+                let module = Module::new(&engine, &rewritten.wasm)?;
+                #[cfg(feature = "cache")]
+                if let Some(c) = &cached {
+                    c.store(&analysis, &module);
+                }
+                Self::finish(options, tuning, engine, module, analysis)?
+            }
+        };
         #[cfg(feature = "cache")]
-        if let Some(c) = &cached {
-            c.store(&analysis, &module);
+        {
+            program.tier_pending = program.tierable && tiered.is_some_and(|c| c.tier_wanted());
         }
-        Self::finish(options, tuning, engine, module, analysis)
+        Ok(program)
+    }
+
+    /// Compiles `wasm` with LLVM into the cache, where [`new`](Self::new)
+    /// with `Options::tier` finds it; the CLI runs this in a process of its
+    /// own (`greent __tier`) while the program runs on Cranelift's code.
+    /// Does nothing if another process is at it. A module LLVM cannot
+    /// compile is marked, so that it is not tried again.
+    #[cfg(feature = "cache")]
+    pub fn tier_up(options: &Options, wasm: &[u8]) -> wasmtime::Result<()> {
+        let tiered = options.tiered();
+        let cached = CachedModule::find(wasm, tiered.shared_structs)
+            .ok_or_else(|| wasmtime::format_err!("no cache directory"))?;
+        let Some(_lock) = cached.lock_tier() else { return Ok(()) };
+        // Compiled by another run's process since this one was started.
+        if cached.load(&tiered).is_some() {
+            return Ok(());
+        }
+        let compiled = (|| {
+            let rewritten = rewrite_input(wasm, tiered.shared_structs)?;
+            let analysis = Analysis::of(&rewritten);
+            let options = &analysis.options(&tiered);
+            if !options.llvm || !analysis.tierable() {
+                wasmtime::bail!("LLVM would compile little of this module");
+            }
+            let mut tuning = options.tuning;
+            let engine = engine(options, &mut tuning, None)?;
+            let module = Module::new(&engine, &rewritten.wasm)?;
+            Ok((analysis, module))
+        })();
+        match compiled {
+            Ok((analysis, module)) => cached.store(&analysis, &module),
+            Err(e) => {
+                let _ = std::fs::write(cached.declined(), format!("{e:#}\n"));
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// The module runs on Cranelift's code while LLVM's is not in the cache
+    /// yet: start [`tier_up`](Self::tier_up) (`Options::tier`).
+    pub fn tier_pending(&self) -> bool {
+        self.tier_pending
     }
 
     /// Compiles `wasm` (rewritten as [`new`](Self::new) does) for
@@ -787,6 +937,9 @@ impl Program {
             tuning,
             options: options.clone(),
             rewritten_atomics: rewritten.replaced,
+            #[cfg(feature = "cache")]
+            tierable: rewritten.tierable(),
+            tier_pending: false,
             ticking,
             executor: OnceLock::new(),
         })

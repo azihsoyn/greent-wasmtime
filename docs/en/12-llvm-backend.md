@@ -459,3 +459,49 @@ Measured as in the section above (increase with the change off; + means it saves
 | loops of at most 16 blocks | +0.34% | +0.48% | +0.00% / −0.01% | +0.23% |
 
 Largest gains: libsodium-hash3 +5.0%, hex-simd +4.8% (arm64), keygen +2.2–2.5%, rust-protobuf +1.8–2.0%. Largest loss: shootout-switch −0.3%.
+
+## Cranelift for the first run, LLVM for the next ones (`GREENT_TIER`, 2026-12-18)
+
+LLVM's code is faster but slow to compile (about 17 s of CPU for QuickJS). So a greent built with `--features llvm` does this by default:
+
+1. The first run compiles with Cranelift and starts at once.
+2. The CLI starts another process (`greent __tier`). Once the first run ends (or after 10 seconds of a long one), it compiles the module with LLVM at low priority and puts the code in the cache.
+3. Later runs use LLVM's code from the cache.
+
+- `GREENT_TIER=false` turns it off. So does setting `GREENT_LLVM`: `true` uses LLVM from the start, `false` stays on Cranelift.
+- Modules that use GC types or exceptions are left alone, since LLVM takes few of their functions. A module that the LLVM engine refuses, for instance for its tail calls, is marked (`.notier`) and not tried again.
+- However many runs of a module start at once, one process compiles it (the `.tier` lock).
+- An embedder calls `Program::tier_up` on a thread or in a process of its own when `Program::tier_pending` is true.
+- Functions are not replaced while they run: a program that runs only once gets no faster.
+
+Medians of 7 runs interleaved with native ones on an Apple M5 Pro (code cached, load 7–11):
+
+| | native | Cranelift | LLVM |
+| --- | ---: | ---: | ---: |
+| zstd -12 -T1 | 1,020 ms | 1,550 ms (1.52x) | 1,306 ms (1.28x) |
+| zstd -12 -T8 | 286 ms | 463 ms (1.62x) | 430 ms (1.51x) |
+| QuickJS typescript | 3,886 ms | 4,868 ms (1.25x) | 4,055 ms (1.04x) |
+| QuickJS raytrace | 771 ms | 1,110 ms (1.44x) | 1,015 ms (1.32x) |
+
+pingpong, spawn and Mandelbrot do not change.
+
+The process waits for the run to end because compiling at once slowed the first run, even at low priority (QuickJS raytrace, medians of 5):
+
+| | first run | second run |
+| --- | ---: | ---: |
+| off | 1.21–1.26 s | 1.13 s |
+| compiling at once | 1.73 s | 1.04 s |
+| compiling after the run (kept) | 1.28 s | 1.03 s |
+
+### Where a trap happened
+
+LLVM's code had no table of wasm offsets, so a trap's report gave every frame the same wrong offset. With LLVM's code used by default, that had to be fixed:
+
+- Each instruction's offset in the wasm module goes into LLVM's debug information as a "line number". After compiling, it is read back from the object's `.debug_line` and given to Wasmtime in `ExternalCode::srclocs` (`patches/wasmtime-external-srclocs.patch`).
+- Each wasm instruction has its own trap instruction, so the report tells two divisions in one function apart.
+- Code that LLVM merged from several instructions has no line, and its offset is reported as unknown.
+- zstd and QuickJS execute the same number of instructions within 0.1%, and the differences in cycles and compile time were within the noise. The cached file grows from 2.13 to 2.46 MB for QuickJS and from 0.94 to 1.14 MB for zstd.
+
+### Modules you do not trust
+
+The weak points of LLVM's code listed under "Why it is safe" (NaN bit patterns, stores just before a trap, less verification than Cranelift) apply from the second run on. Set `GREENT_TIER=false` to run modules you do not trust.

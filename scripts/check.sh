@@ -15,7 +15,7 @@ ZSTD=guests/zstd/out/zstd.wasm
 # Built by guests/quickjs/build.sh, the same way.
 QJS=guests/quickjs/out/qjs.wasm
 # Preopened as /work for the WASI file system checks; the guest leaves it empty.
-WORK=$(mktemp -d)
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/greent-check.XXXXXX") || exit 1
 BIN=${GREENT_BIN:-./target/release/greent}
 # Absolute, for the checks that run in a guest's directory.
 BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")

@@ -1,13 +1,14 @@
 //! Wasm operators to LLVM IR, and the object code back to an `ExternalCode`.
 
 use llvm_sys::core::*;
+use llvm_sys::debuginfo::*;
 use llvm_sys::prelude::*;
 use llvm_sys::target::*;
 use llvm_sys::target_machine::*;
 use llvm_sys::transforms::pass_builder::*;
 use llvm_sys::{
     LLVMAtomicOrdering, LLVMAtomicRMWBinOp, LLVMInlineAsmDialect, LLVMIntPredicate,
-    LLVMRealPredicate,
+    LLVMModuleFlagBehavior, LLVMRealPredicate,
 };
 use std::ffi::{CStr, CString, c_char};
 use std::ptr;
@@ -145,7 +146,14 @@ struct T<'a> {
     frames: Vec<Frame>,
     /// Ops skipped in unreachable code: nesting of blocks opened there.
     dead_depth: u32,
+    /// The trap blocks of the current operator.
     trap_blocks: Vec<(Trap, LLVMBasicBlockRef)>,
+    /// The function's debug scope. A location's "line" is an offset in the
+    /// wasm module: `link` reads them back from the line table.
+    scope: LLVMMetadataRef,
+    /// The current operator's offset in the module, and its debug location.
+    at: u32,
+    loc: LLVMMetadataRef,
     /// Memory index -> base address, loaded once in the entry block.
     mem_bases: Vec<Option<LLVMValueRef>>,
     i1: LLVMTypeRef,
@@ -246,6 +254,9 @@ impl<'a> T<'a> {
                 frames: Vec::new(),
                 dead_depth: 0,
                 trap_blocks: Vec::new(),
+                scope: ptr::null_mut(),
+                at: 0,
+                loc: ptr::null_mut(),
                 mem_bases: vec![None; translation.module.memories.len()],
                 i1: LLVMInt1TypeInContext(cx),
                 i8: LLVMInt8TypeInContext(cx),
@@ -374,6 +385,7 @@ impl<'a> T<'a> {
     }
 
     /// A block that raises `trap` (an instruction that names it, see `arch`).
+    /// Each operator has its own, so that the trap's location is the operator's.
     unsafe fn trap_block(&mut self, trap: Trap) -> LLVMBasicBlockRef {
         if let Some(&(_, bb)) = self.trap_blocks.iter().find(|(t, _)| *t == trap) {
             return bb;
@@ -382,7 +394,9 @@ impl<'a> T<'a> {
             let here = LLVMGetInsertBlock(self.b);
             let bb = self.new_block();
             LLVMPositionBuilderAtEnd(self.b, bb);
-            let asm = c(&arch::trap_asm(arch::TRAP_BASE + trap as u32));
+            // The comment keeps LLVM from merging the traps of two operators.
+            let code = arch::TRAP_BASE + trap as u32;
+            let asm = c(&format!("{} /* {} */", arch::trap_asm(code), self.at));
             let fty = LLVMFunctionType(self.void, ptr::null_mut(), 0, 0);
             let ia = LLVMGetInlineAsm(
                 fty,
@@ -468,8 +482,11 @@ impl<'a> T<'a> {
             }
             self.vmctx = LLVMGetParam(self.func, 0);
 
+            self.debug_scope();
+            let start = body.get_binary_reader().original_position();
             self.entry = self.new_block();
             LLVMPositionBuilderAtEnd(self.b, self.entry);
+            self.set_location(start);
 
             // Parameters and locals live in allocas; mem2reg makes them SSA.
             for (i, &t) in sig.params.iter().enumerate() {
@@ -517,13 +534,79 @@ impl<'a> T<'a> {
 
             let mut ops = body.get_operators_reader().map_err(|e| e.to_string())?;
             while !ops.eof() {
-                let op = ops.read().map_err(|e| e.to_string())?;
+                let (op, at) = ops.read_with_offset().map_err(|e| e.to_string())?;
+                self.set_location(at);
                 self.op(op)?;
                 if self.frames.is_empty() {
                     break;
                 }
             }
             Ok(())
+        }
+    }
+
+    /// Gives the function a debug scope, for a line table and nothing else.
+    unsafe fn debug_scope(&mut self) {
+        unsafe {
+            let i32_md = |v| LLVMValueAsMetadata(LLVMConstInt(self.i32, v, 0));
+            for (key, v) in [("Debug Info Version", u64::from(LLVMDebugMetadataVersion())), ("Dwarf Version", 4)] {
+                let warn = LLVMModuleFlagBehavior::LLVMModuleFlagBehaviorWarning;
+                LLVMAddModuleFlag(self.m, warn, key.as_ptr().cast(), key.len(), i32_md(v));
+            }
+            let d = LLVMCreateDIBuilder(self.m);
+            let none = c"".as_ptr();
+            let file = LLVMDIBuilderCreateFile(d, c"wasm".as_ptr(), 4, none, 0);
+            LLVMDIBuilderCreateCompileUnit(
+                d,
+                LLVMDWARFSourceLanguage::LLVMDWARFSourceLanguageC,
+                file,
+                none,
+                0,
+                1,
+                none,
+                0,
+                0,
+                none,
+                0,
+                LLVMDWARFEmissionKind::LLVMDWARFEmissionKindLineTablesOnly,
+                0,
+                0,
+                0,
+                none,
+                0,
+                none,
+                0,
+            );
+            let ty = LLVMDIBuilderCreateSubroutineType(d, file, ptr::null_mut(), 0, 0);
+            self.scope = LLVMDIBuilderCreateFunction(
+                d,
+                file,
+                c"wasm_function".as_ptr(),
+                13,
+                none,
+                0,
+                file,
+                0,
+                ty,
+                0,
+                1,
+                0,
+                0,
+                1,
+            );
+            LLVMSetSubprogram(self.func, self.scope);
+            LLVMDIBuilderFinalize(d);
+            LLVMDisposeDIBuilder(d);
+        }
+    }
+
+    /// What is built from now on comes from the operator at `at` in the module.
+    unsafe fn set_location(&mut self, at: u64) {
+        self.at = at as u32;
+        self.trap_blocks.clear();
+        unsafe {
+            self.loc = LLVMDIBuilderCreateDebugLocation(self.cx, self.at, 0, self.scope, ptr::null_mut());
+            LLVMSetCurrentDebugLocation2(self.b, self.loc);
         }
     }
 
@@ -539,7 +622,9 @@ impl<'a> T<'a> {
             if first.is_null() {
                 LLVMPositionBuilderAtEnd(self.b, self.entry);
             } else {
+                // Takes over that instruction's debug location.
                 LLVMPositionBuilderBefore(self.b, first);
+                LLVMSetCurrentDebugLocation2(self.b, self.loc);
             }
             let slots = tys
                 .iter()
@@ -2302,12 +2387,43 @@ fn link(obj: &[u8], module_index: wasmtime_environ::StaticModuleIndex) -> R<Exte
         };
         traps.push((off, trap));
     }
+    let lines = file.section_by_name(".debug_line").ok_or("no line table")?;
+    let srclocs = srclocs(lines.data().map_err(|e| e.to_string())?).map_err(|e| format!("line table: {e}"))?;
     Ok(ExternalCode {
         code,
         alignment: alignment.try_into().map_err(|_| "alignment")?,
         calls,
         traps,
+        srclocs,
     })
+}
+
+/// The line table of one function, whose "lines" are module offsets, as
+/// `ExternalCode::srclocs`. Its one relocation (the function's address) need
+/// not be applied: the function starts at 0.
+fn srclocs(debug_line: &[u8]) -> gimli::Result<Vec<(u32, u32, u32)>> {
+    let table = gimli::DebugLine::new(debug_line, gimli::LittleEndian);
+    let mut rows = table.program(gimli::DebugLineOffset(0), 8, None, None)?.rows();
+    let mut out: Vec<(u32, u32, u32)> = Vec::new();
+    let mut open: Option<(u32, u32)> = None;
+    while let Some((_, row)) = rows.next_row()? {
+        let here = row.address() as u32;
+        if let Some((start, at)) = open.take()
+            && start < here
+        {
+            match out.last_mut() {
+                Some(last) if last.1 == start && last.2 == at => last.1 = here,
+                _ => out.push((start, here, at)),
+            }
+        }
+        // No line: code LLVM made for several operators, or for none.
+        if !row.end_sequence()
+            && let Some(line) = row.line()
+        {
+            open = Some((here, line.get() as u32));
+        }
+    }
+    Ok(out)
 }
 
 /// Relocations: which are calls, and how pc-relative data references are

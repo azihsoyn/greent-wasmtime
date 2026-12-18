@@ -2,6 +2,13 @@
 
 Decisions about greent's direction, newest first, with their reasons and where the details are.
 
+## 2026-12-18 Builds with LLVM use its code from the second run on
+
+- **Decision**: A greent built with `--features llvm` runs a module on Cranelift's code first, then compiles it with LLVM into the cache for the next runs. `GREENT_TIER=false` turns it off. Builds without LLVM stay on Cranelift. For builds with LLVM, this replaces the opt-in of 2026-12-08.
+- **Why**: QuickJS and zstd take 7–17% less time, and no benchmark got slower. Cranelift's gap is spread over many functions, so no single fix to Cranelift closes it.
+- **What is lost**: LLVM's code is less verified than Cranelift's, and its NaN bit patterns can differ from the specification. Turn it off for modules you do not trust.
+- **Details**: [12](12-llvm-backend.md)
+
 ## 2026-12-15 greent caches compiled code itself
 
 - **Decision**: Stop using Wasmtime's cache, and use greent's own cache, keyed by the module before the rewrite. A hit skips the rewrite and the compile, and maps the code from the file. Past 512 MiB, the modules used longest ago are removed.

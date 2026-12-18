@@ -1,0 +1,117 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index a71a4c0..3013855 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1655,6 +1655,7 @@ dependencies = [
+ name = "greent-llvm"
+ version = "0.1.0"
+ dependencies = [
++ "gimli 0.34.0",
+  "llvm-sys",
+  "object 0.40.0",
+  "wasmtime-environ",
+diff --git a/cranelift/codegen/src/machinst/buffer.rs b/cranelift/codegen/src/machinst/buffer.rs
+index 7af51c9..561dfd8 100644
+--- a/cranelift/codegen/src/machinst/buffer.rs
++++ b/cranelift/codegen/src/machinst/buffer.rs
+@@ -466,11 +466,13 @@ impl DerefMut for MachBufferFinalized {
+ 
+ impl MachBufferFinalized {
+     /// greent patch: a finalized buffer holding machine code produced outside
+-    /// Cranelift, with its external relocations and trap sites.
++    /// Cranelift, with its external relocations, trap sites and source
++    /// locations (start, end, location; sorted).
+     pub fn from_external(
+         data: &[u8],
+         relocs: Vec<MachReloc>,
+         traps: Vec<MachTrap>,
++        srclocs: &[(CodeOffset, CodeOffset, SourceLoc)],
+         min_alignment: u32,
+     ) -> Self {
+         MachBufferFinalized {
+@@ -486,7 +488,14 @@ impl MachBufferFinalized {
+                 user_stack_maps: SmallVec::new(),
+                 unwind_info: SmallVec::new(),
+                 frame_layout: None,
+-                srclocs: SmallVec::new(),
++                srclocs: srclocs
++                    .iter()
++                    .map(|&(start, end, loc)| MachSrcLoc {
++                        start,
++                        end,
++                        loc: MaybeRelSourceLoc::abs(loc),
++                    })
++                    .collect(),
+                 min_alignment,
+             }),
+             nop_units: Vec::new(),
+diff --git a/crates/cranelift/src/compiler.rs b/crates/cranelift/src/compiler.rs
+index 4b19048..8566376 100644
+--- a/crates/cranelift/src/compiler.rs
++++ b/crates/cranelift/src/compiler.rs
+@@ -880,7 +880,9 @@ impl wasmtime_environ::Compiler for Compiler {
+                 input.body.clone(),
+             ) {
+                 return Ok(CompiledFunctionBody {
+-                    code: box_dyn_any_compiled_function(self.external_function(code)),
++                    code: box_dyn_any_compiled_function(
++                        self.external_function(code, &input.body),
++                    ),
+                     needs_gc_heap: false,
+                 });
+             }
+@@ -1800,7 +1802,11 @@ impl Compiler {
+     }
+ 
+     /// greent patch: code from the external compiler as a `CompiledFunction`.
+-    fn external_function(&self, code: wasmtime_environ::ExternalCode) -> CompiledFunction {
++    fn external_function(
++        &self,
++        code: wasmtime_environ::ExternalCode,
++        body: &wasmparser::FunctionBody<'_>,
++    ) -> CompiledFunction {
+         let call_kind = match self.isa.triple().architecture {
+             target_lexicon::Architecture::Aarch64(_) => (cranelift_codegen::binemit::Reloc::Arm64Call, 0),
+             _ => (cranelift_codegen::binemit::Reloc::X86CallPCRel4, -4),
+@@ -1828,15 +1834,25 @@ impl Compiler {
+                 code: crate::env_trap_to_clif(trap),
+             })
+             .collect();
++        let srclocs: Vec<_> = code
++            .srclocs
++            .iter()
++            .map(|&(start, end, at)| (start, end, ir::SourceLoc::new(at)))
++            .collect();
+         let buffer = cranelift_codegen::MachBufferFinalized::from_external(
+             &code.code,
+             relocs,
+             traps,
++            &srclocs,
+             code.alignment,
+         );
+         let mut func = CompiledFunction::new(buffer, name_map, code.alignment);
+-        let len = u32::try_from(code.code.len()).unwrap();
+-        func.set_address_map(0, len, false);
++        let reader = body.get_binary_reader();
++        func.set_address_map(
++            reader.original_position().try_into().unwrap(),
++            reader.bytes_remaining().try_into().unwrap(),
++            self.tunables.generate_address_map,
++        );
+         func
+     }
+ 
+diff --git a/crates/environ/src/compile/mod.rs b/crates/environ/src/compile/mod.rs
+index c51b492..66a64b5 100644
+--- a/crates/environ/src/compile/mod.rs
++++ b/crates/environ/src/compile/mod.rs
+@@ -65,6 +65,9 @@ pub struct ExternalCode {
+     pub calls: Vec<(u32, FuncKey)>,
+     /// The instructions that may trap, and the trap each raises.
+     pub traps: Vec<(u32, crate::Trap)>,
++    /// The offset in the wasm module that code came from, as (start, end,
++    /// module offset), sorted. Code in no range has no known origin.
++    pub srclocs: Vec<(u32, u32, u32)>,
+ }
+ 
+ /// An error while compiling WebAssembly to machine code.

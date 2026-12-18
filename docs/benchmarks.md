@@ -29,7 +29,7 @@ Wall time, including start-up. greent's compiled code is cached before the round
 | QuickJS: Octane raytrace x40 | 778 ms | 1,245 ms | 1.60x |
 
 - Native QuickJS dispatches bytecode with computed goto; Wasm has no indirect jumps to labels, so the Wasm build uses switch dispatch. Natively, switch dispatch alone costs about 7% ([docs/en/13](en/13-quickjs.md)).
-- Most of the gap is the generated code, not greent's scheduler: LLVM (`--features llvm`, `GREENT_LLVM=true`) narrows it ([docs/en/12](en/12-llvm-backend.md)).
+- Most of the gap is the generated code, not greent's scheduler: a build with LLVM (`--features llvm`) narrows it from the second run on ([docs/en/12](en/12-llvm-backend.md)).
 
 ## Ayu tasks
 

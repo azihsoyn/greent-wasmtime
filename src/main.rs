@@ -351,11 +351,78 @@ fn raise_fd_limit() {
     }
 }
 
+/// The hidden command of the process that compiles a guest with LLVM.
+const TIER_COMMAND: &str = "__tier";
+
+/// Starts a process that compiles the guest with LLVM into the cache, for
+/// the runs after this one (`Options::tier`). It has a process group of its
+/// own, so that Ctrl-C on this run does not stop it, and outlives this run:
+/// it starts compiling when this run ends (`wait_for_run`). With
+/// `GREENT_TIER_WAIT=true`, compiles first and runs then (to measure LLVM's
+/// code from the next run on). Best effort: this run goes on without it.
+fn tier_up(path: &str) {
+    use std::os::unix::process::CommandExt;
+    let Ok(exe) = std::env::current_exe() else { return };
+    let child = std::process::Command::new(exe)
+        .arg(TIER_COMMAND)
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .spawn();
+    let Ok(mut child) = child else { return };
+    if std::env::var("GREENT_TIER_WAIT").is_ok_and(|v| v == "true") {
+        // Closes the pipe first.
+        let _ = child.wait();
+    } else {
+        // The pipe stays open until this process ends, however it ends.
+        std::mem::forget(child.stdin.take());
+    }
+}
+
+/// How long a run may keep `tier_up`'s process waiting: past this, the time
+/// compiling takes from the guest is small next to the run.
+const TIER_DELAY: Duration = Duration::from_secs(10);
+
+/// In the process `tier_up` starts: waits until that run ends (its end of the
+/// pipe closes) or `TIER_DELAY` passes. Compiling at once, even at the lowest
+/// priority, made the first run of QuickJS 0.5 s longer.
+fn wait_for_run() {
+    let mut pipe = libc::pollfd { fd: libc::STDIN_FILENO, events: libc::POLLIN, revents: 0 };
+    // SAFETY: one valid pollfd.
+    unsafe { libc::poll(&mut pipe, 1, TIER_DELAY.as_millis() as libc::c_int) };
+}
+
+/// Leaves the cores to the guest that runs meanwhile: on macOS the
+/// background band (efficiency cores, throttled I/O), elsewhere the lowest
+/// nice value.
+fn lower_priority() {
+    #[cfg(target_os = "macos")]
+    // SAFETY: changes only this process's own scheduling.
+    unsafe {
+        libc::setpriority(libc::PRIO_DARWIN_PROCESS, 0, libc::PRIO_DARWIN_BG);
+    }
+    #[cfg(not(target_os = "macos"))]
+    // SAFETY: as above.
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+    }
+}
+
 fn main() -> wasmtime::Result<()> {
     #[cfg(feature = "components")]
     if std::env::args().nth(1).as_deref() == Some("serve") {
         raise_fd_limit();
         return serve::main(std::env::args().skip(2));
+    }
+    // The process `tier_up` starts: compiles the guest with LLVM into the cache.
+    if std::env::args().nth(1).as_deref() == Some(TIER_COMMAND) {
+        let path = std::env::args().nth(2).ok_or_else(|| usage_error("__tier needs the guest's path"))?;
+        lower_priority();
+        wait_for_run();
+        let source = std::fs::read(&path)?;
+        return Program::tier_up(&Options::from_env()?, &source);
     }
     let Some(args) = parse_args()? else { return Ok(()) };
     raise_fd_limit();
@@ -386,6 +453,9 @@ fn main() -> wasmtime::Result<()> {
         return Err(usage_error(format!("{option} is supported only for components")));
     }
     let program = Program::new(&options, &source)?;
+    if program.tier_pending() {
+        tier_up(&args.path);
+    }
     let tuning = program.tuning();
     let replaced = program.rewritten_atomics();
     // For reading the generated machine code (it is an ELF: llvm-objdump -d).

@@ -176,4 +176,7 @@ apply . wasmtime-thread-global-roots.patch
 # a third full instead of a half, so a large live set is not copied again at
 # every collection.
 apply . wasmtime-gc-steady-growth.patch
+# Code from the external compiler says which wasm offset each instruction came
+# from, so traps and backtraces in it have the right offsets.
+apply . wasmtime-external-srclocs.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
