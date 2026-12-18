@@ -179,4 +179,7 @@ apply . wasmtime-gc-steady-growth.patch
 # Code from the external compiler says which wasm offset each instruction came
 # from, so traps and backtraces in it have the right offsets.
 apply . wasmtime-external-srclocs.patch
+# Jump threading copies what feeds a threaded branch's test too, as the branch
+# may pass it to its targets (a compiler panic before, issue 209).
+apply . cranelift-jump-threading-test-values.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
