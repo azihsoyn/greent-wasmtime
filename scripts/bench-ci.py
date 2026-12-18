@@ -249,6 +249,25 @@ def main():
         print(f"| {bench} | {name} | " + " | ".join(cells) + " |")
 
 
+def function_bytes(path, size_):
+    """(name, code) of the first symbol of `size_` bytes, from an ELF64 file that may follow a header."""
+    import struct
+    d = open(path, "rb").read()
+    d = d[d.index(b"\x7fELF"):]
+    shoff, = struct.unpack_from("<Q", d, 0x28)
+    size, num = struct.unpack_from("<HH", d, 0x3A)
+    sh = [struct.unpack_from("<IIQQQQIIQQ", d, shoff + i * size) for i in range(num)]
+    for s in sh:
+        if s[1] == 2:
+            names = sh[s[6]][4]
+            for o in range(s[4], s[4] + s[5], 24):
+                n, _, _, sec, val, sz = struct.unpack_from("<IBBHQQ", d, o)
+                name = d[names + n:d.index(b"\0", names + n)].decode()
+                if sz == size_:
+                    return name, d[sh[sec][4] + val - sh[sec][3]:][:sz]
+    raise SystemExit(f"no function of {size_} bytes in {path}")
+
+
 def profile():
     """CPU-clock samples per instruction of JS_CallInternal (function 231) with each change off, with its code."""
     import base64, collections, glob, json, zlib
@@ -267,14 +286,9 @@ def profile():
         start, size = next((int(a, 16), int(b, 16)) for a, b, n in (l.rstrip("\n").split(" ", 2) for l in open(m)) if n == "JS_CallInternal")
         out = subprocess.run(["perf", "script", "-i", "/tmp/perf.data", "-F", "ip"], capture_output=True, text=True).stdout
         ips = collections.Counter(int(l, 16) - start for l in out.split() if start <= int(l, 16) < start + size)
-        code, on, base = [], False, 0
-        for l in subprocess.run(["objdump", "-d", "--no-show-raw-insn", f"/tmp/{v}.cwasm"], capture_output=True, text=True).stdout.splitlines():
-            if x := re.match(r"([0-9a-f]+) <(.*)>:", l):
-                on, base = x[2].endswith("function[231]"), int(x[1], 16)
-            elif on and (x := re.match(r"\s+([0-9a-f]+):\s+(.*)", l)):
-                code.append((int(x[1], 16) - base, x[2].strip()))
-        print(v, "samples", sum(ips.values()), "size", size, "instructions", len(code), flush=True)
-        res[v] = (sorted(ips.items()), base, code)
+        name, code = function_bytes(f"/tmp/{v}.cwasm", size)
+        print(v, "samples", sum(ips.values()), "size", size, name, flush=True)
+        res[v] = (sorted(ips.items()), name, code.hex())
         os.remove(m)
     t = base64.b64encode(zlib.compress(json.dumps(res).encode(), 9)).decode()
     for i in range(0, len(t), 4000):
