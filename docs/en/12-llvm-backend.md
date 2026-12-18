@@ -443,7 +443,7 @@ Numbers are the increase with the change off (+ means the change saves).
 
 With all of them off, Sightglass executes +1.32% instructions on x86_64 and +0.87% on arm64.
 
-- Nothing was removed. DUP_RETURN does nothing for Sightglass but helps recursion through small functions, the shape of Ayu's benchmarks. TEST_BAND and LSE_SWP only remove instructions where they apply and add none.
+- Nothing was removed then (TEST_BAND was, on 2026-12-19). DUP_RETURN does nothing for Sightglass but helps recursion through small functions, the shape of Ayu's benchmarks. TEST_BAND and LSE_SWP only remove instructions where they apply and add none.
 - arm64 cycles move by a few percent even when instructions barely do: with CMN off, zstd took 3.5% fewer cycles, but on the M5, interleaved, turning it off was not faster (zstd +5.8%, QuickJS +1.2%, load around 8). That looks like a change in code layout, so cycles were used only for the change that does not save instructions (ONE_SP).
 - The x86_64 runners have no counters and their times vary a lot (zstd -T1 was 3–9% slower with any change off), so they were not used for the verdicts.
 
@@ -539,6 +539,20 @@ Measured as in the section above (increase with the change off; + means it saves
 | loops of at most 16 blocks | +0.34% | +0.48% | +0.00% / −0.01% | +0.23% |
 
 Largest gains: libsodium-hash3 +5.0%, hex-simd +4.8% (arm64), keygen +2.2–2.5%, rust-protobuf +1.8–2.0%. Largest loss: shootout-switch −0.3%.
+
+### Removed (2026-12-19)
+
+`cranelift-remat-loop-exit.patch` and the change that lowers `icmp (band a b), 0` to `test a, b` or `tst a, b` (`GREENT_CRANELIFT_TEST_BAND`) are gone, as they made no difference in time. Fewer patches also make it less work to move to a newer Wasmtime. Increase with the change off (+ means it helps):
+
+| | both off | the same settings against themselves |
+| --- | ---: | ---: |
+| QuickJS typescript, time, x86_64 (AMD EPYC 9V45, 16 positions) | −0.07% ±0.51 | +0.29% ±0.51 |
+| QuickJS raytrace, time, x86_64 (same) | −0.54% ±0.52 | −0.06% ±0.35 |
+| QuickJS typescript, time, arm64 (Apple M5 Pro, 4 positions) | −0.47% [−1.33, 0.00] | −0.24% [−0.59, +0.25] |
+| QuickJS raytrace, time, arm64 (same) | −0.40% [−0.84, −0.02] | +0.05% [−0.58, +0.56] |
+| Sightglass, cycles, arm64 (same; mean of 28 programs without hex-simd) | −0.26% [−1.16, +0.41] | −0.17% [−0.76, +0.36] |
+
+The instructions they saved (the table above) did not show up in cycles: with `REMAT_LOOP_EXIT` off, libsodium-hash3 executes 5% more instructions and takes +0.4% cycles. hex-simd cannot be judged, as it varies by 5% with the same settings. On x86_64, Sightglass was only measured in instructions.
 
 ## Cranelift for the first run, LLVM for the next ones (`GREENT_TIER`, 2026-12-18)
 
