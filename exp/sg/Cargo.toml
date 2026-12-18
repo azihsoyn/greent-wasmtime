@@ -1,0 +1,11 @@
+[package]
+name = "sgup"
+version = "0.0.0"
+edition = "2024"
+[workspace]
+[dependencies]
+wasmtime = { path = "../wasmtime/crates/wasmtime", default-features = false, features = ["cranelift", "runtime", "std", "threads", "wat", "gc", "gc-copying", "gc-drc", "gc-null", "parallel-compilation", "async", "component-model"] }
+wasmtime-wasi = { path = "../wasmtime/crates/wasi", default-features = false, features = ["p1"] }
+libc = "0.2"
+[patch.crates-io]
+regalloc2 = { path = "../wasmtime/regalloc2" }
