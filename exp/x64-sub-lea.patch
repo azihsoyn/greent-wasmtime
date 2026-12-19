@@ -1,0 +1,53 @@
+diff --git a/cranelift/codegen/src/isa/x64/lower.isle b/cranelift/codegen/src/isa/x64/lower.isle
+index 043f3755..67da5954 100644
+--- a/cranelift/codegen/src/isa/x64/lower.isle
++++ b/cranelift/codegen/src/isa/x64/lower.isle
+@@ -397,6 +397,15 @@
+ (rule -3 (lower (isub (fits_in_64 ty) x y))
+       (x64_sub ty x y))
+ 
++;; greent patch (on unless `GREENT_CRANELIFT_SUB_LEA=0`): subtract a constant
++;; as `iadd` adds one, with `lea` into another register instead of a move and a
++;; `sub`. `emit_lea` still encodes it as an `add` when the registers are equal.
++(decl pure partial sub_lea_offset (i32) i32)
++(extern constructor sub_lea_offset sub_lea_offset)
++(rule -2 (lower (isub (ty_32_or_64 ty) x (i32_from_iconst c)))
++      (if-let offset (sub_lea_offset c))
++      (x64_lea ty (amode_imm_reg (mem_flags_trusted_data) x offset)))
++
+ ;; SSE.
+ 
+ (rule (lower (isub (multi_lane 8 16) x y))
+diff --git a/cranelift/codegen/src/isa/x64/lower/isle.rs b/cranelift/codegen/src/isa/x64/lower/isle.rs
+index cf6310bd..eccdb918 100644
+--- a/cranelift/codegen/src/isa/x64/lower/isle.rs
++++ b/cranelift/codegen/src/isa/x64/lower/isle.rs
+@@ -286,6 +286,10 @@ pub(crate) fn lower_branch(
+ }
+ 
+ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
++    fn sub_lea_offset(&mut self, c: i32) -> Option<i32> {
++        if sub_lea_enabled() { c.checked_neg() } else { None }
++    }
++
+     isle_lower_prelude_methods!();
+     isle_assembler_methods!();
+ 
+@@ -2083,6 +2087,17 @@ impl IsleContext<'_, '_, MInst, X64Backend> {
+     }
+ }
+ 
++#[cfg(feature = "std")]
++fn sub_lea_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_SUB_LEA").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn sub_lea_enabled() -> bool {
++    true
++}
++
+ // Since x64 doesn't have 8x16 shifts and we must use a 16x8 shift instead, we
+ // need to fix up the bits that migrate from one half of the lane to the
+ // other. Each 16-byte mask is indexed by the shift amount: e.g. if we shift
