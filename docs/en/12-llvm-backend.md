@@ -426,6 +426,25 @@ Increase in time with it off (+ means it helps; CI runners, mean over 16 code po
 - No Sightglass program's code grows by more than 0.4%. Compile time was not measured.
 - The wast suite ran without inlining. With `GREENT_WAST_PINNED` it now inlines in every module.
 
+## Folding rotates and right shifts into logical instructions on arm64 (2026-12-20)
+
+`patches/wasmtime-shift-logic.patch`, `GREENT_CRANELIFT_SHIFT_LOGIC` (`=0` turns it off). arm64's `and`, `orr`, `eor`, `bic`, `orn` and `eon` can shift or rotate their second operand. Cranelift only folded left shifts by a constant. Rotates and right shifts by a constant are now folded too when a single operand uses the result. That count ignores how often the using instruction's own result is used (`ValueUseState` counts an operand as used several times when the instruction using it is). siphash's hottest loop goes from 34 to 26 instructions.
+
+Increase in time with it off (+ means it helps; 8 arm64 CI runners, mean over 16 code positions, then mean ± standard error over the runners):
+
+| | arm64 | same settings |
+| --- | ---: | ---: |
+| libsodium siphashx24 | +14.57% ±0.24 | +0.04% |
+| libsodium hash3 | +4.72% ±0.15 | −0.05% |
+| hashset | +2.64% ±0.49 | −0.38% |
+| QuickJS typescript | +0.03% ±0.05 | +0.02% |
+| QuickJS raytrace | −0.05% ±0.02 | +0.02% |
+| zstd -T1 | −0.22% ±0.23 | −0.06% |
+| mean of Sightglass's 29 programs | +0.76% ±0.03 | −0.03% |
+
+- None of the 32 programs gets slower by more than 0.5%.
+- Code size falls by 0.3% for Sightglass's siphash and hash3 and hardly changes for the rest. Register allocation changes with it, and some functions grow, by at most 136 bytes. Compile time was not measured.
+
 ## Cranelift code generation fixes (2026-12-06)
 
 `patches/wasmtime-cranelift-codegen.patch`. Each change has an environment variable to turn it off (`=0`) for comparison.
