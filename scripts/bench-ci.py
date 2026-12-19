@@ -154,6 +154,7 @@ def positions(rounds):
     """QuickJS and zstd with each change off, over `rounds` code positions; raw times go to the log."""
     import json, platform, random
     print(subprocess.run("lscpu | grep 'Model name'", shell=True, capture_output=True, text=True).stdout, flush=True)
+    os.makedirs(B, exist_ok=True)
     shard = int(os.environ["SHARD"])
     rnd = random.Random(shard)
     off = {"main": [], "main again": [], "MASK_CMP": ["MASK_CMP"], "JUMP_THREADING": ["JUMP_THREADING"],
