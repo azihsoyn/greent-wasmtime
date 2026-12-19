@@ -221,4 +221,7 @@ apply . wasmtime-inline-self.patch
 # part of the logical instruction using it (GREENT_CRANELIFT_SHIFT_LOGIC=0 turns
 # it off).
 apply . wasmtime-shift-logic.patch
+# "Not (a < b)" on floats is one compare with the opposite condition, as it
+# already was on integers (GREENT_CRANELIFT_FCMP_NOT=0 turns it off).
+apply . wasmtime-fcmp-not.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
