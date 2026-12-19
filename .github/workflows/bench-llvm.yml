@@ -50,7 +50,7 @@ jobs:
           - { os: ubuntu-24.04-arm, shard: 3, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
           - { os: ubuntu-24.04-arm, shard: 4, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 200
+    timeout-minutes: 340
     env:
       SHARD: ${{ matrix.shard }}
     steps:
@@ -67,26 +67,13 @@ jobs:
           patch -d vendor/wasmtime-src -p1 < exp/shift.patch
           patch -d vendor/wasmtime-src -p1 < exp/x64-threaded.patch
 
-      - name: Build greent
-        run: cargo build --release --locked
+      - name: Build the runner
+        run: cd exp/sg && cargo build --release --locked
 
-      - name: Download wasi-sdk
-        env:
-          WASI_SDK_TARBALL: wasi-sdk-${{ env.WASI_SDK_VERSION }}-${{ matrix.wasi_sdk }}.tar.gz
-          WASI_SDK_SHA256: ${{ matrix.wasi_sdk_sha256 }}
-        run: |
-          mkdir -p "$RUNNER_TEMP/tools"
-          cd "$RUNNER_TEMP/tools"
-          curl -fsSL -o "$WASI_SDK_TARBALL" \
-            "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${WASI_SDK_VERSION%.*}/$WASI_SDK_TARBALL"
-          printf '%s  %s\n' "$WASI_SDK_SHA256" "$WASI_SDK_TARBALL" | shasum -a 256 -c -
-          tar -xf "$WASI_SDK_TARBALL"
-          echo "WASI_SDK=$PWD/${WASI_SDK_TARBALL%.tar.gz}" >> "$GITHUB_ENV"
-
-      - name: Benchmark
-        if: inputs.mode != 'profile'
+      - name: Measure Sightglass
         shell: bash
         run: |
           set -o pipefail
-          echo "### ${{ matrix.os }}" >> "$GITHUB_STEP_SUMMARY"
-          scripts/bench-ci.py
+          git clone -q https://github.com/bytecodealliance/sightglass.git "$RUNNER_TEMP/sightglass"
+          git -C "$RUNNER_TEMP/sightglass" checkout -q f0d2040f4b1c521be5b763241f5c3b1146efff97
+          SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass" python3 exp/measure.py | tee -a "$GITHUB_STEP_SUMMARY"
