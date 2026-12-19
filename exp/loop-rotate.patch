@@ -1,8 +1,8 @@
 diff --git a/cranelift/codegen/src/machinst/vcode.rs b/cranelift/codegen/src/machinst/vcode.rs
-index 7732e534..c5a2f53f 100644
+index 7732e534..311d10eb 100644
 --- a/cranelift/codegen/src/machinst/vcode.rs
 +++ b/cranelift/codegen/src/machinst/vcode.rs
-@@ -833,6 +833,86 @@ impl<I: VCodeInst> VCode<I> {
+@@ -833,6 +833,92 @@ impl<I: VCodeInst> VCode<I> {
          out
      }
  
@@ -23,31 +23,36 @@ index 7732e534..c5a2f53f 100644
 +            return;
 +        }
 +        const NOWHERE: usize = usize::MAX;
++        // Rotating saves one jump back. In a loop with many of them, such as
++        // an interpreter's, that is next to nothing for moving all the blocks.
++        const MAX_JUMPS_BACK: usize = 4;
 +        let mut position = vec![NOWHERE; self.num_blocks()];
 +        for (i, block) in order.iter().enumerate() {
 +            position[block.index()] = i;
 +        }
-+        // Per loop, the positions of its header and of its last jump back.
-+        let mut loops: Vec<(usize, usize)> = vec![];
++        // Per loop, the positions of its header and of its last jump back, and
++        // how many jumps back it has.
++        let mut loops: Vec<(usize, usize, usize)> = vec![];
 +        let mut loop_at: FxHashMap<usize, usize> = FxHashMap::default();
 +        for (i, &block) in order.iter().enumerate() {
 +            for succ in RegallocFunction::block_succs(self, block) {
 +                let header = position[succ.index()];
 +                if header <= i {
 +                    let n = *loop_at.entry(header).or_insert_with(|| {
-+                        loops.push((header, i));
++                        loops.push((header, i, 0));
 +                        loops.len() - 1
 +                    });
 +                    loops[n].1 = i;
++                    loops[n].2 += 1;
 +                }
 +            }
 +        }
 +        // Inner loops first, so that each position's first claim is by the
 +        // innermost loop around it.
-+        loops.sort_unstable_by_key(|&(header, last)| (last - header, header));
++        loops.sort_unstable_by_key(|&(header, last, _)| (last - header, header));
 +        let mut innermost = vec![NOWHERE; order.len()];
 +        let mut rotations: SmallVec<[(usize, usize, usize); 8]> = smallvec![];
-+        for (n, &(header, last)) in loops.iter().enumerate() {
++        for (n, &(header, last, back)) in loops.iter().enumerate() {
 +            for claim in &mut innermost[header..=last] {
 +                if *claim == NOWHERE {
 +                    *claim = n;
@@ -59,6 +64,7 @@ index 7732e534..c5a2f53f 100644
 +            // directly, so there is no jump to save.
 +            let empty = range.len() == 1 && ra_edits_per_block[latch.index()] == 0;
 +            if header == last
++                || back > MAX_JUMPS_BACK
 +                || order[header] == self.entry
 +                || empty
 +                || !self.insts[range.end - 1].is_uncond_jump()
@@ -89,7 +95,7 @@ index 7732e534..c5a2f53f 100644
      /// Emit the instructions to a `MachBuffer`, containing fixed-up
      /// code and external reloc/trap/etc. records ready for use. Takes
      /// the regalloc results as well.
-@@ -928,6 +1008,8 @@ impl<I: VCodeInst> VCode<I> {
+@@ -928,6 +1014,8 @@ impl<I: VCodeInst> VCode<I> {
  
          let is_forward_edge_cfi_enabled = self.abi.is_forward_edge_cfi_enabled();
          let mut threaded = self.threaded_dispatch_copies(regalloc, &ra_edits_per_block);
@@ -98,7 +104,7 @@ index 7732e534..c5a2f53f 100644
          let mut bb_padding = match flags.bb_padding_log2_minus_one() {
              0 => Vec::new(),
              n => vec![0; 1 << (n - 1)],
-@@ -2229,6 +2311,17 @@ struct ThreadedDispatch<I> {
+@@ -2229,6 +2317,17 @@ struct ThreadedDispatch<I> {
      tables: FxHashMap<BlockIndex, (MachLabel, CodeOffset)>,
  }
  
