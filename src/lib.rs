@@ -12,6 +12,7 @@ pub mod preempt;
 pub mod rewrite;
 pub mod runnext;
 pub mod runtime;
+pub mod saved_stack;
 pub mod sched;
 pub mod stack_cache;
 pub mod stack_delta;

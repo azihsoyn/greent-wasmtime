@@ -48,6 +48,7 @@ use crossbeam_deque::{Injector, Steal, Stealer, Worker};
 
 use crate::idle::{self, Idle};
 use crate::runnext::RunNext;
+use crate::saved_stack::SavedStack;
 use crate::sync::spin_for;
 use crate::task_state::{TaskState, Woken};
 use wasmtime::HandoffTarget;
@@ -119,20 +120,15 @@ struct Task {
     guest_release: AtomicPtr<GuestRelease>,
     /// The fiber stack's contents while compacted. Written by the compactor
     /// (COMPACTING) and taken by the worker that next runs the task, or by a
-    /// collection of a shared GC heap (`pause_compaction`), with `saving` held.
-    saved: UnsafeCell<Option<crate::stack_cache::Saved>>,
-    /// Whether `saved` holds a stack; read without `saving` first.
-    has_saved: AtomicBool,
-    saving: Mutex<()>,
+    /// collection of a shared GC heap (`pause_compaction`).
+    saved: SavedStack<crate::stack_cache::Saved>,
 }
 
 impl Drop for Task {
     fn drop(&mut self) {
         // Dropping the future may resume the fiber to unwind it.
-        if let Some(saved) = self.saved.get_mut().take() {
-            // SAFETY: the future, and so the fiber's stack, is still alive.
-            unsafe { saved.restore() };
-        }
+        // SAFETY: the future, and so the fiber's stack, is still alive.
+        self.saved.take(|saved| unsafe { saved.restore() });
     }
 }
 
@@ -211,7 +207,7 @@ struct Shared {
     guest_bytes_released: AtomicU64,
     /// Collections of a shared GC heap running (`pause_compaction`): they
     /// read and update the frames on parked fibers' stacks.
-    gc_pauses: AtomicU32,
+    gc_pauses: AtomicUsize,
     /// Worker threads that have not ended (`Executor::shutdown`).
     live_workers: AtomicUsize,
     /// Whether a task put in an empty runnext may skip waking a sleeper
@@ -610,22 +606,9 @@ fn write_worker(slot: *mut i32, worker: usize) {
 /// Copies a compacted task's stack back; the caller has just made the task
 /// RUNNING and is about to resume its fiber.
 fn restore_stack(exec: &Shared, task: &Task) {
-    // Set while the task was not running, before it became RUNNING.
-    if task.has_saved.load(Ordering::Acquire) {
-        take_saved(exec, task);
-    }
-}
-
-/// Copies the task's compacted stack back, if it still has one. Its fiber is
-/// suspended: the task is RUNNING but not yet resumed, or a collection keeps
-/// every fiber suspended.
-fn take_saved(exec: &Shared, task: &Task) {
-    let _saving = task.saving.lock().unwrap();
-    // SAFETY: `saving` is held.
-    if let Some(saved) = unsafe { (*task.saved.get()).take() } {
-        task.has_saved.store(false, Ordering::Relaxed);
-        // SAFETY: the task's future, and so its fiber stack, is alive.
-        unsafe { saved.restore() };
+    // SAFETY: the task's future, and so its fiber stack, is alive, and the
+    // fiber is suspended.
+    if task.saved.take_settled(|saved| unsafe { saved.restore() }) {
         exec.restores.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -650,22 +633,18 @@ fn compact_idle(exec: &Arc<Shared>) {
         if !t.state.begin_compact() {
             continue;
         }
-        let saving = t.saving.lock().unwrap();
-        // A collection reads and updates the frames on the stack; it took no
-        // compacted stack only if none is made while it runs.
-        if exec.gc_pauses.load(Ordering::SeqCst) == 0 {
+        // A collection reads and updates the frames on the stack: `save`
+        // leaves the stack alone while one runs.
+        let saved = t.saved.save(&exec.gc_pauses, || {
             // Cleared so the task is not picked again until it parks anew.
             let hint = t.stack_hint.swap(0, Ordering::Relaxed);
             // SAFETY: COMPACTING keeps every worker away from the task, so its
             // fiber stays suspended, and the hint was recorded by that fiber.
-            if let Some(saved) = unsafe { crate::stack_cache::compact(hint) } {
-                // SAFETY: `saving` is held.
-                unsafe { *t.saved.get() = Some(saved) };
-                t.has_saved.store(true, Ordering::Release);
-                exec.compactions.fetch_add(1, Ordering::Relaxed);
-            }
+            unsafe { crate::stack_cache::compact(hint) }
+        });
+        if saved {
+            exec.compactions.fetch_add(1, Ordering::Relaxed);
         }
-        drop(saving);
         let sp = t.guest_sp.load(Ordering::Relaxed);
         let release = t.guest_release.load(Ordering::Relaxed);
         if sp != 0 && !release.is_null() {
@@ -767,7 +746,7 @@ impl Executor {
             compactions: AtomicU64::new(0),
             restores: AtomicU64::new(0),
             guest_bytes_released: AtomicU64::new(0),
-            gc_pauses: AtomicU32::new(0),
+            gc_pauses: AtomicUsize::new(0),
             live_workers: AtomicUsize::new(0),
             lazy_wake: AtomicBool::new(false),
             deferred: AtomicBool::new(false),
@@ -854,8 +833,10 @@ impl Executor {
         let Some(tasks) = &s.tasks else { return };
         let tasks: Vec<_> = tasks.lock().unwrap().iter().filter_map(Weak::upgrade).collect();
         for t in tasks {
-            if t.has_saved.load(Ordering::Acquire) {
-                take_saved(s, &t);
+            // SAFETY: the task's future, and so its fiber stack, is alive, and
+            // the collection keeps every fiber suspended.
+            if t.saved.take(|saved| unsafe { saved.restore() }) {
+                s.restores.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -902,9 +883,7 @@ impl Executor {
             guest_sp: AtomicUsize::new(0),
             worker_slot: AtomicPtr::new(std::ptr::null_mut()),
             guest_release: AtomicPtr::new(std::ptr::null_mut()),
-            saved: UnsafeCell::new(None),
-            has_saved: AtomicBool::new(false),
-            saving: Mutex::new(()),
+            saved: SavedStack::new(),
         };
         let task = match spare {
             Some(mut t) => {

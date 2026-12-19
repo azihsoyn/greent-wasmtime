@@ -15,6 +15,9 @@ mod idle;
 #[path = "../src/runnext.rs"]
 mod runnext;
 #[allow(dead_code)]
+#[path = "../src/saved_stack.rs"]
+mod saved_stack;
+#[allow(dead_code)]
 #[path = "../src/task_state.rs"]
 mod task_state;
 #[allow(dead_code)]
@@ -342,5 +345,38 @@ fn task_state_wake_is_never_lost() {
             poll();
         }
         assert_eq!(event.load(Ordering::SeqCst), 0, "the wake was lost: no poll after it");
+    });
+}
+
+// ---- saved stack ----
+
+/// A collection of a shared GC heap starts while the compactor empties a
+/// parked stack: once it has taken the saved stack back, the stack is whole
+/// and stays so until the collection ends.
+#[test]
+fn collection_never_reads_an_emptied_stack() {
+    check(|| {
+        let slot = Arc::new(saved_stack::SavedStack::new());
+        let pauses = Arc::new(AtomicUsize::new(0));
+        let whole = Arc::new(AtomicBool::new(true));
+        let compactor = {
+            let (slot, pauses, whole) = (slot.clone(), pauses.clone(), whole.clone());
+            thread::spawn(move || {
+                slot.save(&pauses, || {
+                    whole.store(false, Ordering::SeqCst);
+                    Some(())
+                });
+            })
+        };
+        pauses.fetch_add(1, Ordering::SeqCst);
+        slot.take(|()| whole.store(true, Ordering::SeqCst));
+        for _ in 0..2 {
+            assert!(whole.load(Ordering::SeqCst), "the collection read an emptied stack");
+        }
+        pauses.fetch_sub(1, Ordering::SeqCst);
+        compactor.join().unwrap();
+        // The worker that runs the thread next finds the stack whole too.
+        slot.take_settled(|()| whole.store(true, Ordering::SeqCst));
+        assert!(whole.load(Ordering::SeqCst), "the thread resumed on an emptied stack");
     });
 }
