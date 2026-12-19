@@ -363,6 +363,27 @@ Increase in time with it off (+ means it helps; CI runners, mean over 16 code po
 - Loops with more than four jumps back are left alone. In an interpreter's loop only one of them would go while all the blocks move, which made QuickJS 0.3–0.4% slower on x86_64. With the limit, typescript is still 0.5–1.0% slower on the four Intel runners.
 - sieve gets 4% slower on arm64, whatever the code position. The reason is not known.
 
+## Keeping and-not (2026-12-19)
+
+`patches/wasmtime-and-not.patch`, `GREENT_CRANELIFT_AND_NOT` (`=0` turns it off). Cranelift has a rule that rewrites `(~x & y) ^ z` to `(x & y) ^ (z ^ y)`. The number of operations stays the same, but `~x & y` is one instruction, `bic` on arm64 and `andn` (BMI1) on x86_64, so the result takes one more, and one more use of `y`. The rewrite is no longer done.
+
+Keccak's χ step has this shape. `keccak_core` goes from 10,028 to 7,334 instructions and from 3,891 to 2,748 stack accesses on x86_64, and from 6,224 to 5,107 and 1,834 to 1,456 on arm64.
+
+Increase in time with it off (+ means it helps; CI runners, mean over 16 code positions, then mean ± standard error over the runners):
+
+| | x86_64 (12 runners) | same settings | arm64 (4 runners) | same settings |
+| --- | ---: | ---: | ---: | ---: |
+| shootout-keccak | +39.66% ±2.28 | +1.37% | +21.20% ±0.41 | −0.07% |
+| libsodium-siphashx24 | −0.07% ±0.64 | −0.30% | +0.01% ±0.04 | +0.10% |
+| rust-json | +0.50% ±0.74 | +0.09% | −0.07% ±0.13 | +0.15% |
+| zstd -T1 | +0.10% ±0.19 | +0.03% | +0.40% ±0.52 | +0.17% |
+| QuickJS typescript | +0.07% ±0.14 | +0.17% | −0.14% ±0.05 | −0.06% |
+| QuickJS raytrace | +0.02% ±0.13 | +0.14% | −0.00% ±0.02 | −0.02% |
+| mean of Sightglass's 29 programs | +1.89% ±0.20 | +0.64% | +0.76% ±0.05 | +0.09% |
+
+- Nearly all of the effect on the mean is keccak's. No other program changes by more than the noise.
+- x86_64 without BMI1 was not measured.
+
 ## Cranelift code generation fixes (2026-12-06)
 
 `patches/wasmtime-cranelift-codegen.patch`. Each change has an environment variable to turn it off (`=0`) for comparison.

@@ -204,4 +204,8 @@ apply . wasmtime-shared-gc-reserve-chunk.patch
 # takes one jump less (GREENT_CRANELIFT_LOOP_ROTATE=0 turns it off). Uses
 # wasmtime-threaded-dispatch.patch.
 apply . wasmtime-loop-rotate.patch
+# `(y & ~x) ^ z` keeps its and-not, one instruction on many targets, instead of
+# being rewritten to `(x & y) ^ (z ^ y)` (GREENT_CRANELIFT_AND_NOT=0 turns it
+# off).
+apply . wasmtime-and-not.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"

@@ -1,0 +1,216 @@
+diff --git a/cranelift/codegen/src/opts.rs b/cranelift/codegen/src/opts.rs
+index 43c3eab1..a07985c3 100644
+--- a/cranelift/codegen/src/opts.rs
++++ b/cranelift/codegen/src/opts.rs
+@@ -454,6 +454,10 @@ impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
+         }
+     }
+ 
++    fn split_and_not(&mut self) -> bool {
++        !and_not_enabled()
++    }
++
+     fn div_const_magic_s64(&mut self, d: i64) -> generated_code::DivConstMagicS64 {
+         let div_const::MS64 { mul_by, shift_by } = div_const::magic_s64(d);
+         generated_code::DivConstMagicS64::S64 {
+@@ -462,3 +466,14 @@ impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
+         }
+     }
+ }
++
++#[cfg(feature = "std")]
++fn and_not_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_AND_NOT").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn and_not_enabled() -> bool {
++    true
++}
+diff --git a/cranelift/codegen/src/opts/bitops.isle b/cranelift/codegen/src/opts/bitops.isle
+index 86c51b35..5937f70d 100644
+--- a/cranelift/codegen/src/opts/bitops.isle
++++ b/cranelift/codegen/src/opts/bitops.isle
+@@ -702,10 +702,14 @@
+ (rule (simplify (band ty (bxor ty x (bxor ty z y)) (bxor ty y x))) (band ty (bxor ty x y) (bnot ty z)))
+ 
+ ;; (~x & y) ^ z --> (x & y) ^ (z ^ y)
+-(rule (simplify (bxor ty (band ty (bnot ty x) y) z)) (bxor ty (band ty x y) (bxor ty z y)))
+-(rule (simplify (bxor ty z (band ty (bnot ty x) y))) (bxor ty (band ty x y) (bxor ty z y)))
+-(rule (simplify (bxor ty (band ty y (bnot ty x)) z)) (bxor ty (band ty x y) (bxor ty z y)))
+-(rule (simplify (bxor ty z (band ty y (bnot ty x)))) (bxor ty (band ty x y) (bxor ty z y)))
++;; greent patch: not done unless `GREENT_CRANELIFT_AND_NOT=0`. It takes as many
++;; operations, but `band(y, bnot(x))` is one instruction on many targets.
++(decl pure split_and_not () bool)
++(extern constructor split_and_not split_and_not)
++(rule (simplify (bxor ty (band ty (bnot ty x) y) z)) (if-let true (split_and_not)) (bxor ty (band ty x y) (bxor ty z y)))
++(rule (simplify (bxor ty z (band ty (bnot ty x) y))) (if-let true (split_and_not)) (bxor ty (band ty x y) (bxor ty z y)))
++(rule (simplify (bxor ty (band ty y (bnot ty x)) z)) (if-let true (split_and_not)) (bxor ty (band ty x y) (bxor ty z y)))
++(rule (simplify (bxor ty z (band ty y (bnot ty x)))) (if-let true (split_and_not)) (bxor ty (band ty x y) (bxor ty z y)))
+ 
+ ;; ~x - ~y --> y - x
+ (rule (simplify (isub ty (bnot ty x) (bnot ty y))) (isub ty y x))
+diff --git a/cranelift/filetests/filetests/egraph/fold-bitops.clif b/cranelift/filetests/filetests/egraph/fold-bitops.clif
+index f4130c0c..399821ba 100644
+--- a/cranelift/filetests/filetests/egraph/fold-bitops.clif
++++ b/cranelift/filetests/filetests/egraph/fold-bitops.clif
+@@ -263,9 +263,9 @@ block0(v0: i32, v1: i32):
+ 
+ ; function %test_bxor_band_bnot_to_bnot_band(i32, i32) -> i32 fast {
+ ; block0(v0: i32, v1: i32):
+-;     v8 = band v1, v0
+-;     v12 = bnot v8
+-;     return v12
++;     v6 = band v0, v1
++;     v7 = bnot v6
++;     return v7
+ ; }
+ 
+ ;; (~x & y) ^ x --> x | y
+@@ -394,7 +394,7 @@ block0(v0: i32, v1: i32, v2: i32):
+ ;     return v8
+ ; }
+ 
+-;; (~x & y) ^ z --> (x & y) ^ (z ^ y)
++;; (~x & y) ^ z stays as it is: many targets have an and-not instruction.
+ function %test_bxor_band_bnot_general(i32, i32, i32) -> i32 fast {
+ block0(v0: i32, v1: i32, v2: i32):
+     v3 = bnot v0
+@@ -405,10 +405,10 @@ block0(v0: i32, v1: i32, v2: i32):
+ 
+ ; function %test_bxor_band_bnot_general(i32, i32, i32) -> i32 fast {
+ ; block0(v0: i32, v1: i32, v2: i32):
+-;     v6 = band v0, v1
+-;     v7 = bxor v2, v1
+-;     v8 = bxor v6, v7
+-;     return v8
++;     v3 = bnot v0
++;     v4 = band v3, v1
++;     v5 = bxor v4, v2
++;     return v5
+ ; }
+ 
+ ;; ~x - ~y --> y - x
+diff --git a/cranelift/filetests/filetests/isa/aarch64/and-not-xor.clif b/cranelift/filetests/filetests/isa/aarch64/and-not-xor.clif
+new file mode 100644
+index 00000000..9b249bb6
+--- /dev/null
++++ b/cranelift/filetests/filetests/isa/aarch64/and-not-xor.clif
+@@ -0,0 +1,45 @@
++test compile precise-output
++set opt_level=speed
++target aarch64
++
++;; `(y & ~x) ^ z` keeps its and-not.
++function %chi(i64, i64, i64) -> i64 {
++block0(v0: i64, v1: i64, v2: i64):
++    v3 = bnot v0
++    v4 = band v1, v3
++    v5 = bxor v4, v2
++    return v5
++}
++
++; VCode:
++; block0:
++;   bic x5, x1, x0
++;   eor x0, x5, x2
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   bic x5, x1, x0
++;   eor x0, x5, x2
++;   ret
++
++function %chi_swapped(i32, i32, i32) -> i32 {
++block0(v0: i32, v1: i32, v2: i32):
++    v3 = bnot v0
++    v4 = band v3, v1
++    v5 = bxor v2, v4
++    return v5
++}
++
++; VCode:
++; block0:
++;   bic w5, w1, w0
++;   eor w0, w2, w5
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   bic w5, w1, w0
++;   eor w0, w2, w5
++;   ret
++
+diff --git a/cranelift/filetests/filetests/isa/x64/and-not-xor.clif b/cranelift/filetests/filetests/isa/x64/and-not-xor.clif
+new file mode 100644
+index 00000000..1ffac440
+--- /dev/null
++++ b/cranelift/filetests/filetests/isa/x64/and-not-xor.clif
+@@ -0,0 +1,65 @@
++test compile precise-output
++set opt_level=speed
++target x86_64 has_bmi1
++
++;; `(y & ~x) ^ z` keeps its and-not.
++function %chi(i64, i64, i64) -> i64 {
++block0(v0: i64, v1: i64, v2: i64):
++    v3 = bnot v0
++    v4 = band v1, v3
++    v5 = bxor v4, v2
++    return v5
++}
++
++; VCode:
++;   pushq %rbp
++;   movq %rsp, %rbp
++; block0:
++;   andnq %rsi, %rdi, %rax
++;   xorq %rdx, %rax
++;   movq %rbp, %rsp
++;   popq %rbp
++;   retq
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   pushq %rbp
++;   movq %rsp, %rbp
++; block1: ; offset 0x4
++;   andnq %rsi, %rdi, %rax
++;   xorq %rdx, %rax
++;   movq %rbp, %rsp
++;   popq %rbp
++;   retq
++
++function %chi_swapped(i32, i32, i32) -> i32 {
++block0(v0: i32, v1: i32, v2: i32):
++    v3 = bnot v0
++    v4 = band v3, v1
++    v5 = bxor v2, v4
++    return v5
++}
++
++; VCode:
++;   pushq %rbp
++;   movq %rsp, %rbp
++; block0:
++;   andnl %esi, %edi, %esi
++;   movq %rdx, %rax
++;   xorl %esi, %eax
++;   movq %rbp, %rsp
++;   popq %rbp
++;   retq
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   pushq %rbp
++;   movq %rsp, %rbp
++; block1: ; offset 0x4
++;   andnl %esi, %edi, %esi
++;   movq %rdx, %rax
++;   xorl %esi, %eax
++;   movq %rbp, %rsp
++;   popq %rbp
++;   retq
++
