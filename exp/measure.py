@@ -1,7 +1,7 @@
-"""Sightglass: time with subtracting with lea off, over 8 code positions."""
+"""Sightglass: time with loop rotation off, over 8 code positions."""
 import json, math, os, random, statistics as st, subprocess, sys, time
 G, SG = os.environ["SGBIN"], os.environ["SIGHTGLASS"] + "/benchmarks"
-V = {"main": {}, "main again": {}, "SUB_LEA": {"GREENT_CRANELIFT_SUB_LEA": "0"}}
+V = {"main": {}, "main again": {}, "LOOP_ROTATE": {"GREENT_CRANELIFT_LOOP_ROTATE": "0"}}
 N = list(V)[1:]
 P = range(8)
 SHARD = int(os.environ.get("SHARD", "1"))

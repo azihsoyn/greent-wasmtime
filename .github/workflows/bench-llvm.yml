@@ -45,6 +45,10 @@ jobs:
           - { os: ubuntu-24.04, shard: 10, wasi_sdk: x86_64-linux, wasi_sdk_sha256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
           - { os: ubuntu-24.04, shard: 11, wasi_sdk: x86_64-linux, wasi_sdk_sha256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
           - { os: ubuntu-24.04, shard: 12, wasi_sdk: x86_64-linux, wasi_sdk_sha256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
+          - { os: ubuntu-24.04-arm, shard: 1, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
+          - { os: ubuntu-24.04-arm, shard: 2, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
+          - { os: ubuntu-24.04-arm, shard: 3, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
+          - { os: ubuntu-24.04-arm, shard: 4, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 340
     env:
@@ -61,7 +65,7 @@ jobs:
         run: |
           git submodule update --init --depth 1 vendor/wasmtime-src
           patch -d vendor/wasmtime-src -p1 < exp/shift.patch
-          patch -d vendor/wasmtime-src -p1 < exp/x64-sub-lea.patch
+          patch -d vendor/wasmtime-src -p1 < exp/loop-rotate.patch
 
       - name: Build greent
         run: cargo build --release --locked

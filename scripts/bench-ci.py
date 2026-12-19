@@ -151,15 +151,16 @@ def run(cmd, env, perf):
 
 
 def positions(rounds):
-    """QuickJS with subtracting with lea off, over `rounds` code positions; raw times go to the log."""
+    """QuickJS and zstd with loop rotation off, over `rounds` code positions; raw times go to the log."""
     import json, platform, random
     build()
     print(subprocess.run("lscpu | grep 'Model name'", shell=True, capture_output=True, text=True).stdout, flush=True)
     shard = int(os.environ["SHARD"])
     rnd = random.Random(shard)
-    off = {"main": [], "main again": [], "SUB_LEA": ["SUB_LEA"]}
+    off = {"main": [], "main again": [], "LOOP_ROTATE": ["LOOP_ROTATE"]}
     work = [(f"qjs {n}", [G, "--dir", ".", f"{B}/qjs-switch.wasm", "--script", js, i])
             for n, js, i in (("typescript", "ts-fixed.js", "2"), ("raytrace", "rt-fixed.js", "40"))]
+    work.append(("zstd -T1", [G, "--dir", f"{B}::/b", f"{ROOT}/guests/zstd/out/zstd.wasm", "-q", "-f", "-12", "-c", "-T1", "/b/zstd-in"]))
 
     def env(n, r):
         return {"GREENT_LLVM": "false", "GREENT_TIER": "false", "GREENT_CRANELIFT_SHIFT": str(r),
