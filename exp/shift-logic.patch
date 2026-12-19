@@ -1,0 +1,408 @@
+diff --git a/cranelift/codegen/src/isa/aarch64/inst.isle b/cranelift/codegen/src/isa/aarch64/inst.isle
+index 24c306e6..b26e527a 100644
+--- a/cranelift/codegen/src/isa/aarch64/inst.isle
++++ b/cranelift/codegen/src/isa/aarch64/inst.isle
+@@ -2444,6 +2444,14 @@
+ (decl pure partial lshl_from_u64 (Type u64) ShiftOpAndAmt)
+ (extern constructor lshl_from_u64 lshl_from_u64)
+ 
++;; greent patch (on unless `GREENT_CRANELIFT_SHIFT_LOGIC=0`): for a 32- or 64-bit
++;; rotate or right shift by a constant whose result is used once, the shift as
++;; the operand of a logical instruction, and the value it shifts.
++(decl pure partial shift_used_once (Type Value) ShiftOpAndAmt)
++(extern constructor shift_used_once shift_used_once)
++(decl pure partial shift_used_once_src (Value) Value)
++(extern constructor shift_used_once_src shift_used_once_src)
++
+ (decl pure partial ashr_from_u64 (Type u64) ShiftOpAndAmt)
+ (extern constructor ashr_from_u64 ashr_from_u64)
+ 
+@@ -4068,9 +4076,19 @@
+ (decl alu_rs_imm_logic_commutative (ALUOp Type Value Value) Reg)
+ 
+ ;; Base case of operating on registers.
+-(rule -1 (alu_rs_imm_logic_commutative op ty x y)
++(rule -3 (alu_rs_imm_logic_commutative op ty x y)
+       (alu_rrr op ty x y))
+ 
++;; greent patch: rotates and right shifts.
++(rule -2 (alu_rs_imm_logic_commutative op ty x y)
++      (if-let amt (shift_used_once ty y))
++      (if-let src (shift_used_once_src y))
++      (alu_rrr_shift op ty x src amt))
++(rule -1 (alu_rs_imm_logic_commutative op ty x y)
++      (if-let amt (shift_used_once ty x))
++      (if-let src (shift_used_once_src x))
++      (alu_rrr_shift op ty y src amt))
++
+ ;; Special cases for when one operand is a constant.
+ (rule (alu_rs_imm_logic_commutative op ty x (iconst _ k))
+       (if-let imm (imm_logic_from_imm64 ty k))
+@@ -4091,8 +4109,13 @@
+ ;; that the operation is commutative.
+ (attr alu_rs_imm_logic (veri chain))
+ (decl alu_rs_imm_logic (ALUOp Type Value Value) Reg)
+-(rule -1 (alu_rs_imm_logic op ty x y)
++(rule -2 (alu_rs_imm_logic op ty x y)
+       (alu_rrr op ty x y))
++;; greent patch: rotates and right shifts.
++(rule -1 (alu_rs_imm_logic op ty x y)
++      (if-let amt (shift_used_once ty y))
++      (if-let src (shift_used_once_src y))
++      (alu_rrr_shift op ty x src amt))
+ (rule (alu_rs_imm_logic op ty x (iconst _ k))
+       (if-let imm (imm_logic_from_imm64 ty k))
+       (alu_rr_imm_logic op ty x imm))
+diff --git a/cranelift/codegen/src/isa/aarch64/lower/isle.rs b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
+index a7196874..85e55628 100644
+--- a/cranelift/codegen/src/isa/aarch64/lower/isle.rs
++++ b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
+@@ -369,6 +369,28 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
+         }
+     }
+ 
++    /// greent patch: see `shift_used_once` in inst.isle.
++    fn shift_used_once(&mut self, ty: Type, val: Value) -> Option<ShiftOpAndAmt> {
++        if !matches!(ty, I32 | I64) || !shift_logic_enabled() {
++            return None;
++        }
++        let (opcode, _, amt) = self.shift_by_const(val)?;
++        let mask = u64::from(ty.bits()) - 1;
++        let (op, amt) = match opcode {
++            Opcode::Rotl => (ShiftOp::ROR, amt.wrapping_neg()),
++            Opcode::Rotr => (ShiftOp::ROR, amt),
++            Opcode::Ushr => (ShiftOp::LSR, amt),
++            Opcode::Sshr => (ShiftOp::ASR, amt),
++            _ => return None,
++        };
++        let amt = ShiftOpShiftImm::maybe_from_shift(amt & mask)?;
++        Some(ShiftOpAndAmt::new(op, amt))
++    }
++
++    fn shift_used_once_src(&mut self, val: Value) -> Option<Value> {
++        Some(self.shift_by_const(val)?.1)
++    }
++
+     fn ashr_from_u64(&mut self, ty: Type, n: u64) -> Option<ShiftOpAndAmt> {
+         let shiftimm = ShiftOpShiftImm::maybe_from_shift(n)?;
+         let shiftee_bits = ty_bits(ty);
+@@ -984,6 +1006,33 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
+     }
+ }
+ 
++impl IsleContext<'_, '_, MInst, AArch64Backend> {
++    /// greent patch: the opcode, the shifted value and the constant amount of
++    /// the instruction that defines `val`, when one operand alone names `val`.
++    fn shift_by_const(&self, val: Value) -> Option<(Opcode, Value, u64)> {
++        if !self.lower_ctx.has_one_direct_use(val) {
++            return None;
++        }
++        let (inst, _) = self.lower_ctx.get_value_as_source_or_const(val).inst.as_inst()?;
++        let InstructionData::Binary { opcode, args } = *self.lower_ctx.data(inst) else {
++            return None;
++        };
++        let amt = self.lower_ctx.get_value_as_source_or_const(args[1]).constant?;
++        Some((opcode, args[0], amt))
++    }
++}
++
++#[cfg(feature = "std")]
++fn shift_logic_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_SHIFT_LOGIC").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn shift_logic_enabled() -> bool {
++    true
++}
++
+ /// greent patch: instructions to get `v` (masked to `ty`) into a register for a
+ /// compare: none for an `imm12`, one for a logical immediate, otherwise the
+ /// `movz`/`movn` and `movk`s `load_constant_full` emits.
+diff --git a/cranelift/codegen/src/machinst/lower.rs b/cranelift/codegen/src/machinst/lower.rs
+index 1c94b8d7..ad631940 100644
+--- a/cranelift/codegen/src/machinst/lower.rs
++++ b/cranelift/codegen/src/machinst/lower.rs
+@@ -5,7 +5,7 @@
+ // TODO: separate the IR-query core of `Lower` from the lowering logic built on
+ // top of it, e.g. the side-effect/coloring analysis and the scan support.
+ 
+-use crate::entity::SecondaryMap;
++use crate::entity::{EntitySet, SecondaryMap};
+ use crate::inst_predicates::{
+     has_lowering_side_effect, is_constant_64bit, must_lower_even_if_unused,
+ };
+@@ -201,6 +201,11 @@ pub struct Lower<'func, I: VCodeInst> {
+     /// See doc comment on `ValueUseState` for more details.
+     value_ir_uses: SecondaryMap<Value, ValueUseState>,
+ 
++    /// greent patch: the values that more than one operand names. Unlike
++    /// `ValueUseState::Multiple` this doesn't spread to the operands of an
++    /// instruction whose result is used more than once.
++    multiple_direct_uses: EntitySet<Value>,
++
+     /// Actual uses of each SSA value so far, incremented while lowering.
+     value_lowered_uses: SecondaryMap<Value, u32>,
+ 
+@@ -499,7 +504,7 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
+             block_end_colors[bb] = InstColor::new(cur_color);
+         }
+ 
+-        let value_ir_uses = compute_use_states(f, sret_param);
++        let (value_ir_uses, multiple_direct_uses) = compute_use_states(f, sret_param);
+ 
+         Ok(Lower {
+             f,
+@@ -510,6 +515,7 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
+             block_end_colors,
+             side_effect_inst_entry_colors,
+             value_ir_uses,
++            multiple_direct_uses,
+             value_lowered_uses: SecondaryMap::default(),
+             edge_sunk: FxHashMap::default(),
+             opportunistic_defs: FxHashMap::default(),
+@@ -1490,7 +1496,7 @@ fn map_to_first_result(f: &Function, val: Value) -> Value {
+ fn compute_use_states(
+     f: &Function,
+     sret_param: Option<Value>,
+-) -> SecondaryMap<Value, ValueUseState> {
++) -> (SecondaryMap<Value, ValueUseState>, EntitySet<Value>) {
+     // We perform the analysis without recursion, so we don't
+     // overflow the stack on long chains of ops in the input.
+     //
+@@ -1556,6 +1562,12 @@ fn compute_use_states(
+         }
+     }
+ 
++    // greent patch: before step 2, these are the values with several direct uses.
++    let mut multiple_direct_uses = EntitySet::new();
++    for &value in &multiple_stack {
++        multiple_direct_uses.insert(value);
++    }
++
+     // Step 2: propagate multiplicity. `Multiple` is
+     // transitive/contagious: if we can lower any value `v` multiple
+     // times, that might involve lowering its uses multiple times, and
+@@ -1567,11 +1579,20 @@ fn compute_use_states(
+         }
+     }
+ 
+-    value_ir_uses
++    (value_ir_uses, multiple_direct_uses)
+ }
+ 
+ /// Function-level queries.
+ impl<'func, I: VCodeInst> Lower<'func, I> {
++    /// greent patch: whether a single operand in the whole function names the
++    /// result of `val`'s instruction, however often that operand's instruction
++    /// is used itself.
++    pub fn has_one_direct_use(&self, val: Value) -> bool {
++        !self
++            .multiple_direct_uses
++            .contains(map_to_first_result(self.f, val))
++    }
++
+     pub fn dfg(&self) -> &DataFlowGraph {
+         &self.f.dfg
+     }
+diff --git a/cranelift/filetests/filetests/isa/aarch64/shift-logic.clif b/cranelift/filetests/filetests/isa/aarch64/shift-logic.clif
+new file mode 100644
+index 00000000..9cf24995
+--- /dev/null
++++ b/cranelift/filetests/filetests/isa/aarch64/shift-logic.clif
+@@ -0,0 +1,194 @@
++test compile precise-output
++set unwind_info=false
++target aarch64
++
++function %xor_rotl_i64(i64, i64) -> i64 {
++block0(v0: i64, v1: i64):
++  v2 = iconst.i64 13
++  v3 = rotl v1, v2
++  v4 = bxor v0, v3
++  return v4
++}
++
++; VCode:
++; block0:
++;   eor x0, x0, x1, ROR 51
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   eor x0, x0, x1, ror #51
++;   ret
++
++function %xor_rotl_left_i32(i32, i32) -> i32 {
++block0(v0: i32, v1: i32):
++  v2 = iconst.i32 13
++  v3 = rotl v1, v2
++  v4 = bxor v3, v0
++  return v4
++}
++
++; VCode:
++; block0:
++;   eor w0, w0, w1, ROR 19
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   eor w0, w0, w1, ror #19
++;   ret
++
++function %or_rotr_i64(i64, i64) -> i64 {
++block0(v0: i64, v1: i64):
++  v2 = iconst.i64 13
++  v3 = rotr v1, v2
++  v4 = bor v0, v3
++  return v4
++}
++
++; VCode:
++; block0:
++;   orr x0, x0, x1, ROR 13
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   orr x0, x0, x1, ror #13
++;   ret
++
++function %and_rotl_zero(i64, i64) -> i64 {
++block0(v0: i64, v1: i64):
++  v2 = iconst.i64 64
++  v3 = rotl v1, v2
++  v4 = band v0, v3
++  return v4
++}
++
++; VCode:
++; block0:
++;   and x0, x0, x1, ROR 0
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   and x0, x0, x1, ror #0
++;   ret
++
++function %xor_ushr_i64(i64) -> i64 {
++block0(v0: i64):
++  v1 = iconst.i64 33
++  v2 = ushr v0, v1
++  v3 = bxor v0, v2
++  return v3
++}
++
++; VCode:
++; block0:
++;   eor x0, x0, x0, LSR 33
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   eor x0, x0, x0, lsr #33
++;   ret
++
++function %xor_ushr_masked_i32(i32, i32) -> i32 {
++block0(v0: i32, v1: i32):
++  v2 = iconst.i32 37
++  v3 = ushr v1, v2
++  v4 = bxor v0, v3
++  return v4
++}
++
++; VCode:
++; block0:
++;   eor w0, w0, w1, LSR 5
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   eor w0, w0, w1, lsr #5
++;   ret
++
++function %and_not_sshr_i32(i32, i32) -> i32 {
++block0(v0: i32, v1: i32):
++  v2 = iconst.i32 31
++  v3 = sshr v1, v2
++  v4 = bnot v3
++  v5 = band v0, v4
++  return v5
++}
++
++; VCode:
++; block0:
++;   bic w0, w0, w1, ASR 31
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   bic w0, w0, w1, asr #31
++;   ret
++
++function %used_twice(i64, i64) -> i64, i64 {
++block0(v0: i64, v1: i64):
++  v2 = iconst.i64 13
++  v3 = rotl v1, v2
++  v4 = bxor v0, v3
++  return v4, v3
++}
++
++; VCode:
++; block0:
++;   extr x1, x1, #51
++;   eor x0, x0, x1
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   ror x1, x1, #0x33
++;   eor x0, x0, x1
++;   ret
++
++function %narrow(i8, i8) -> i8 {
++block0(v0: i8, v1: i8):
++  v2 = iconst.i8 3
++  v3 = ushr v1, v2
++  v4 = bxor v0, v3
++  return v4
++}
++
++; VCode:
++; block0:
++;   uxtb w4, w1
++;   lsr w6, w4, #3
++;   eor w0, w0, w6
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   uxtb w4, w1
++;   lsr w6, w4, #3
++;   eor w0, w0, w6
++;   ret
++
++function %variable(i64, i64, i64) -> i64 {
++block0(v0: i64, v1: i64, v2: i64):
++  v3 = rotl v1, v2
++  v4 = bxor v0, v3
++  return v4
++}
++
++; VCode:
++; block0:
++;   sub x5, xzr, x2
++;   extr x7, x1, x5
++;   eor x0, x0, x7
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   neg x5, x2
++;   ror x7, x1, x5
++;   eor x0, x0, x7
++;   ret
++
