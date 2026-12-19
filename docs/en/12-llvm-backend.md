@@ -339,6 +339,30 @@ Increase in time with it off (+ means it helps; CI runners, mean over eight code
 - No program got clearly slower. The largest loss, ocaml-raytrace (−0.63% ±0.29 on x86_64), is noise: none of its functions changes size.
 - `isa/x64/threaded-dispatch.clif` (in the patch) checks the copies, and `tests/threaded_dispatch.rs` that every opcode reaches its handler.
 
+## Loop rotation (2026-12-19)
+
+`patches/wasmtime-loop-rotate.patch`, `GREENT_CRANELIFT_LOOP_ROTATE` (`=0` turns it off). Cranelift often lays a loop out as a conditional exit, the rest, then an unconditional jump to the header, so every iteration runs one jump too many. As the machine code is emitted, the loop's blocks are rotated so that a block with a conditional exit comes last, and the old last block falls through to the header. Only the emission order changes, after register allocation.
+
+In zstd's hottest function the unconditional jumps backward go from 8 to 0 (from 1,868 to 302 in the whole module).
+
+Increase in time with it off (+ means it helps; CI runners, mean over 16 code positions, then mean ± standard error over the runners):
+
+| | x86_64 (12 runners) | same settings | arm64 (4 runners) | same settings |
+| --- | ---: | ---: | ---: | ---: |
+| libsodium-hash3 | +4.59% ±1.13 | +2.41% | +8.84% ±0.07 | −0.07% |
+| gcc-loops | +5.01% ±0.87 | +0.66% | +1.83% ±0.09 | +0.08% |
+| rust-json | +3.31% ±0.92 | +2.57% | +0.94% ±0.21 | +0.03% |
+| shootout-sieve | +6.14% ±1.90 | +0.57% | −4.08% ±0.58 | +0.33% |
+| hex-simd | +1.25% ±0.41 | +0.16% | −0.77% ±0.07 | +0.10% |
+| zstd -T1 | +0.08% ±0.42 | +0.18% | +0.83% ±0.46 | +0.48% |
+| QuickJS typescript | −0.15% ±0.13 | −0.06% | +0.16% ±0.03 | +0.01% |
+| QuickJS raytrace | +0.05% ±0.14 | −0.06% | −0.01% ±0.02 | +0.02% |
+| mean of Sightglass's 29 programs | +1.36% ±0.22 | +0.96% | +0.33% ±0.04 | −0.01% |
+
+- On x86_64 the same settings against themselves already differ by about 1% on average, so the effect on the mean is about 0.4%.
+- Loops with more than four jumps back are left alone. In an interpreter's loop only one of them would go while all the blocks move, which made QuickJS 0.3–0.4% slower on x86_64. With the limit, typescript is still 0.5–1.0% slower on the four Intel runners.
+- sieve gets 4% slower on arm64, whatever the code position. The reason is not known.
+
 ## Cranelift code generation fixes (2026-12-06)
 
 `patches/wasmtime-cranelift-codegen.patch`. Each change has an environment variable to turn it off (`=0`) for comparison.
