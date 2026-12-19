@@ -1,0 +1,1715 @@
+test compile precise-output
+set opt_level=speed
+target x86_64
+
+; An interpreter loop: every handler loads and stores through the base address v0,
+; and some handlers have an inner loop that keeps all registers busy without it.
+; v0 has far more uses than any other value and should stay in a register outside
+; of the inner loops, rather than be reloaded from the stack in each handler.
+
+function %interpreter(i64, i64, i64) -> i64 {
+block0(v0: i64, v1: i64, v2: i64):
+    jump block1(v1, v2, v2, v2, v2, v2, v2, v2, v2)
+
+block1(v3: i64, v10: i64, v11: i64, v12: i64, v13: i64, v14: i64, v15: i64, v16: i64, v17: i64):
+    v4 = load.i32 v3
+    br_table v4, block2, [block3, block4, block5, block6, block7, block8, block9, block10, block11, block12, block13, block14, block15, block16, block17, block18]
+
+block3:
+    v101 = iadd.i64 v0, v10
+    v102 = load.i64 v101+0
+    v103 = iadd.i64 v0, v102
+    v104 = iadd v102, v11
+    store v104, v103+0
+    v106 = iconst.i64 4
+    v105 = iadd.i64 v3, v106
+    v107 = imul v104, v12
+    v108 = bxor v107, v13
+    v109 = imul v108, v13
+    v110 = bxor v109, v14
+    v111 = iadd.i64 v0, v110
+    v112 = load.i64 v111+0
+    v113 = bxor v112, v14
+    v114 = iadd.i64 v0, v113
+    v115 = load.i64 v114+8
+    v116 = bxor v115, v15
+    v117 = iadd.i64 v0, v116
+    v118 = load.i64 v117+16
+    v119 = bxor v118, v16
+    v120 = iadd.i64 v0, v119
+    v121 = load.i64 v120+24
+    v122 = bxor v121, v17
+    v123 = iadd.i64 v0, v122
+    v124 = load.i64 v123+32
+    v125 = bxor v124, v10
+    v126 = iadd.i64 v0, v125
+    v127 = load.i64 v126+40
+    v128 = bxor v127, v11
+    jump block1000(v105, v128, v11, v12, v13, v14, v15, v16, v17)
+
+block1000(v129: i64, v131: i64, v132: i64, v133: i64, v134: i64, v135: i64, v136: i64, v137: i64, v138: i64):
+    v139 = iadd v131, v132
+    v140 = iadd v132, v133
+    v141 = iadd v133, v134
+    v142 = iadd v134, v135
+    v143 = iadd v135, v136
+    v144 = iadd v136, v137
+    v145 = iadd v137, v138
+    v146 = iadd v138, v131
+    v130 = icmp ult v139, v129
+    brif v130, block1000(v129, v139, v140, v141, v142, v143, v144, v145, v146), block1(v129, v139, v140, v141, v142, v143, v144, v145, v146)
+
+block4:
+    v147 = iadd.i64 v0, v11
+    v148 = load.i64 v147+8
+    v149 = iadd.i64 v0, v148
+    v150 = iadd v148, v12
+    store v150, v149+8
+    v152 = iconst.i64 8
+    v151 = iadd.i64 v3, v152
+    v153 = imul v150, v13
+    v154 = bxor v153, v14
+    v155 = imul v154, v14
+    v156 = bxor v155, v15
+    v157 = iadd.i64 v0, v156
+    v158 = load.i64 v157+0
+    v159 = bxor v158, v15
+    v160 = iadd.i64 v0, v159
+    v161 = load.i64 v160+8
+    v162 = bxor v161, v16
+    v163 = iadd.i64 v0, v162
+    v164 = load.i64 v163+16
+    v165 = bxor v164, v17
+    v166 = iadd.i64 v0, v165
+    v167 = load.i64 v166+24
+    v168 = bxor v167, v10
+    v169 = iadd.i64 v0, v168
+    v170 = load.i64 v169+32
+    v171 = bxor v170, v11
+    v172 = iadd.i64 v0, v171
+    v173 = load.i64 v172+40
+    v174 = bxor v173, v12
+    jump block1001(v151, v10, v174, v12, v13, v14, v15, v16, v17)
+
+block1001(v175: i64, v177: i64, v178: i64, v179: i64, v180: i64, v181: i64, v182: i64, v183: i64, v184: i64):
+    v185 = iadd v177, v178
+    v186 = iadd v178, v179
+    v187 = iadd v179, v180
+    v188 = iadd v180, v181
+    v189 = iadd v181, v182
+    v190 = iadd v182, v183
+    v191 = iadd v183, v184
+    v192 = iadd v184, v177
+    v176 = icmp ult v185, v175
+    brif v176, block1001(v175, v185, v186, v187, v188, v189, v190, v191, v192), block1(v175, v185, v186, v187, v188, v189, v190, v191, v192)
+
+block5:
+    v193 = iadd.i64 v0, v12
+    v194 = load.i64 v193+16
+    v195 = iadd.i64 v0, v194
+    v196 = iadd v194, v13
+    store v196, v195+16
+    v198 = iconst.i64 4
+    v197 = iadd.i64 v3, v198
+    v199 = imul v196, v14
+    v200 = bxor v199, v15
+    v201 = imul v200, v15
+    v202 = bxor v201, v16
+    v203 = iadd.i64 v0, v202
+    v204 = load.i64 v203+0
+    v205 = bxor v204, v16
+    v206 = iadd.i64 v0, v205
+    v207 = load.i64 v206+8
+    v208 = bxor v207, v17
+    v209 = iadd.i64 v0, v208
+    v210 = load.i64 v209+16
+    v211 = bxor v210, v10
+    v212 = iadd.i64 v0, v211
+    v213 = load.i64 v212+24
+    v214 = bxor v213, v11
+    v215 = iadd.i64 v0, v214
+    v216 = load.i64 v215+32
+    v217 = bxor v216, v12
+    v218 = iadd.i64 v0, v217
+    v219 = load.i64 v218+40
+    v220 = bxor v219, v13
+    jump block1002(v197, v10, v11, v220, v13, v14, v15, v16, v17)
+
+block1002(v221: i64, v223: i64, v224: i64, v225: i64, v226: i64, v227: i64, v228: i64, v229: i64, v230: i64):
+    v231 = iadd v223, v224
+    v232 = iadd v224, v225
+    v233 = iadd v225, v226
+    v234 = iadd v226, v227
+    v235 = iadd v227, v228
+    v236 = iadd v228, v229
+    v237 = iadd v229, v230
+    v238 = iadd v230, v223
+    v222 = icmp ult v231, v221
+    brif v222, block1002(v221, v231, v232, v233, v234, v235, v236, v237, v238), block1(v221, v231, v232, v233, v234, v235, v236, v237, v238)
+
+block6:
+    v239 = iadd.i64 v0, v13
+    v240 = load.i64 v239+24
+    v241 = iadd.i64 v0, v240
+    v242 = iadd v240, v14
+    store v242, v241+24
+    v244 = iconst.i64 8
+    v243 = iadd.i64 v3, v244
+    v245 = imul v242, v15
+    v246 = bxor v245, v16
+    v247 = imul v246, v16
+    v248 = bxor v247, v17
+    v249 = iadd.i64 v0, v248
+    v250 = load.i64 v249+0
+    v251 = bxor v250, v17
+    v252 = iadd.i64 v0, v251
+    v253 = load.i64 v252+8
+    v254 = bxor v253, v10
+    v255 = iadd.i64 v0, v254
+    v256 = load.i64 v255+16
+    v257 = bxor v256, v11
+    v258 = iadd.i64 v0, v257
+    v259 = load.i64 v258+24
+    v260 = bxor v259, v12
+    v261 = iadd.i64 v0, v260
+    v262 = load.i64 v261+32
+    v263 = bxor v262, v13
+    v264 = iadd.i64 v0, v263
+    v265 = load.i64 v264+40
+    v266 = bxor v265, v14
+    jump block1003(v243, v10, v11, v12, v266, v14, v15, v16, v17)
+
+block1003(v267: i64, v269: i64, v270: i64, v271: i64, v272: i64, v273: i64, v274: i64, v275: i64, v276: i64):
+    v277 = iadd v269, v270
+    v278 = iadd v270, v271
+    v279 = iadd v271, v272
+    v280 = iadd v272, v273
+    v281 = iadd v273, v274
+    v282 = iadd v274, v275
+    v283 = iadd v275, v276
+    v284 = iadd v276, v269
+    v268 = icmp ult v277, v267
+    brif v268, block1003(v267, v277, v278, v279, v280, v281, v282, v283, v284), block1(v267, v277, v278, v279, v280, v281, v282, v283, v284)
+
+block7:
+    v285 = iadd.i64 v0, v14
+    v286 = load.i64 v285+32
+    v287 = iadd.i64 v0, v286
+    v288 = iadd v286, v15
+    store v288, v287+32
+    v290 = iconst.i64 4
+    v289 = iadd.i64 v3, v290
+    v291 = imul v288, v16
+    v292 = bxor v291, v17
+    v293 = imul v292, v17
+    v294 = bxor v293, v10
+    v295 = iadd.i64 v0, v294
+    v296 = load.i64 v295+0
+    v297 = bxor v296, v10
+    v298 = iadd.i64 v0, v297
+    v299 = load.i64 v298+8
+    v300 = bxor v299, v11
+    v301 = iadd.i64 v0, v300
+    v302 = load.i64 v301+16
+    v303 = bxor v302, v12
+    v304 = iadd.i64 v0, v303
+    v305 = load.i64 v304+24
+    v306 = bxor v305, v13
+    v307 = iadd.i64 v0, v306
+    v308 = load.i64 v307+32
+    v309 = bxor v308, v14
+    v310 = iadd.i64 v0, v309
+    v311 = load.i64 v310+40
+    v312 = bxor v311, v15
+    jump block1004(v289, v10, v11, v12, v13, v312, v15, v16, v17)
+
+block1004(v313: i64, v315: i64, v316: i64, v317: i64, v318: i64, v319: i64, v320: i64, v321: i64, v322: i64):
+    v323 = iadd v315, v316
+    v324 = iadd v316, v317
+    v325 = iadd v317, v318
+    v326 = iadd v318, v319
+    v327 = iadd v319, v320
+    v328 = iadd v320, v321
+    v329 = iadd v321, v322
+    v330 = iadd v322, v315
+    v314 = icmp ult v323, v313
+    brif v314, block1004(v313, v323, v324, v325, v326, v327, v328, v329, v330), block1(v313, v323, v324, v325, v326, v327, v328, v329, v330)
+
+block8:
+    v331 = iadd.i64 v0, v15
+    v332 = load.i64 v331+40
+    v333 = iadd.i64 v0, v332
+    v334 = iadd v332, v16
+    store v334, v333+40
+    v336 = iconst.i64 8
+    v335 = iadd.i64 v3, v336
+    v337 = imul v334, v17
+    v338 = bxor v337, v10
+    v339 = imul v338, v10
+    v340 = bxor v339, v11
+    v341 = iadd.i64 v0, v340
+    v342 = load.i64 v341+0
+    v343 = bxor v342, v11
+    v344 = iadd.i64 v0, v343
+    v345 = load.i64 v344+8
+    v346 = bxor v345, v12
+    v347 = iadd.i64 v0, v346
+    v348 = load.i64 v347+16
+    v349 = bxor v348, v13
+    v350 = iadd.i64 v0, v349
+    v351 = load.i64 v350+24
+    v352 = bxor v351, v14
+    v353 = iadd.i64 v0, v352
+    v354 = load.i64 v353+32
+    v355 = bxor v354, v15
+    v356 = iadd.i64 v0, v355
+    v357 = load.i64 v356+40
+    v358 = bxor v357, v16
+    jump block1005(v335, v10, v11, v12, v13, v14, v358, v16, v17)
+
+block1005(v359: i64, v361: i64, v362: i64, v363: i64, v364: i64, v365: i64, v366: i64, v367: i64, v368: i64):
+    v369 = iadd v361, v362
+    v370 = iadd v362, v363
+    v371 = iadd v363, v364
+    v372 = iadd v364, v365
+    v373 = iadd v365, v366
+    v374 = iadd v366, v367
+    v375 = iadd v367, v368
+    v376 = iadd v368, v361
+    v360 = icmp ult v369, v359
+    brif v360, block1005(v359, v369, v370, v371, v372, v373, v374, v375, v376), block1(v359, v369, v370, v371, v372, v373, v374, v375, v376)
+
+block9:
+    v377 = iadd.i64 v0, v16
+    v378 = load.i64 v377+48
+    v379 = iadd.i64 v0, v378
+    v380 = iadd v378, v17
+    store v380, v379+48
+    v382 = iconst.i64 4
+    v381 = iadd.i64 v3, v382
+    v383 = imul v380, v10
+    v384 = bxor v383, v11
+    v385 = imul v384, v11
+    v386 = bxor v385, v12
+    v387 = iadd.i64 v0, v386
+    v388 = load.i64 v387+0
+    v389 = bxor v388, v12
+    v390 = iadd.i64 v0, v389
+    v391 = load.i64 v390+8
+    v392 = bxor v391, v13
+    v393 = iadd.i64 v0, v392
+    v394 = load.i64 v393+16
+    v395 = bxor v394, v14
+    v396 = iadd.i64 v0, v395
+    v397 = load.i64 v396+24
+    v398 = bxor v397, v15
+    v399 = iadd.i64 v0, v398
+    v400 = load.i64 v399+32
+    v401 = bxor v400, v16
+    v402 = iadd.i64 v0, v401
+    v403 = load.i64 v402+40
+    v404 = bxor v403, v17
+    jump block1006(v381, v10, v11, v12, v13, v14, v15, v404, v17)
+
+block1006(v405: i64, v407: i64, v408: i64, v409: i64, v410: i64, v411: i64, v412: i64, v413: i64, v414: i64):
+    v415 = iadd v407, v408
+    v416 = iadd v408, v409
+    v417 = iadd v409, v410
+    v418 = iadd v410, v411
+    v419 = iadd v411, v412
+    v420 = iadd v412, v413
+    v421 = iadd v413, v414
+    v422 = iadd v414, v407
+    v406 = icmp ult v415, v405
+    brif v406, block1006(v405, v415, v416, v417, v418, v419, v420, v421, v422), block1(v405, v415, v416, v417, v418, v419, v420, v421, v422)
+
+block10:
+    v423 = iadd.i64 v0, v17
+    v424 = load.i64 v423+56
+    v425 = iadd.i64 v0, v424
+    v426 = iadd v424, v10
+    store v426, v425+56
+    v428 = iconst.i64 8
+    v427 = iadd.i64 v3, v428
+    v429 = imul v426, v11
+    v430 = bxor v429, v12
+    v431 = imul v430, v12
+    v432 = bxor v431, v13
+    v433 = iadd.i64 v0, v432
+    v434 = load.i64 v433+0
+    v435 = bxor v434, v13
+    v436 = iadd.i64 v0, v435
+    v437 = load.i64 v436+8
+    v438 = bxor v437, v14
+    v439 = iadd.i64 v0, v438
+    v440 = load.i64 v439+16
+    v441 = bxor v440, v15
+    v442 = iadd.i64 v0, v441
+    v443 = load.i64 v442+24
+    v444 = bxor v443, v16
+    v445 = iadd.i64 v0, v444
+    v446 = load.i64 v445+32
+    v447 = bxor v446, v17
+    v448 = iadd.i64 v0, v447
+    v449 = load.i64 v448+40
+    v450 = bxor v449, v10
+    jump block1007(v427, v10, v11, v12, v13, v14, v15, v16, v450)
+
+block1007(v451: i64, v453: i64, v454: i64, v455: i64, v456: i64, v457: i64, v458: i64, v459: i64, v460: i64):
+    v461 = iadd v453, v454
+    v462 = iadd v454, v455
+    v463 = iadd v455, v456
+    v464 = iadd v456, v457
+    v465 = iadd v457, v458
+    v466 = iadd v458, v459
+    v467 = iadd v459, v460
+    v468 = iadd v460, v453
+    v452 = icmp ult v461, v451
+    brif v452, block1007(v451, v461, v462, v463, v464, v465, v466, v467, v468), block1(v451, v461, v462, v463, v464, v465, v466, v467, v468)
+
+block11:
+    v469 = iadd.i64 v0, v10
+    v470 = load.i64 v469+64
+    v471 = iadd.i64 v0, v470
+    v472 = iadd v470, v11
+    store v472, v471+64
+    v474 = iconst.i64 4
+    v473 = iadd.i64 v3, v474
+    v475 = imul v472, v12
+    v476 = bxor v475, v13
+    v477 = imul v476, v13
+    v478 = bxor v477, v14
+    v479 = iadd.i64 v0, v478
+    v480 = load.i64 v479+0
+    v481 = bxor v480, v14
+    v482 = iadd.i64 v0, v481
+    v483 = load.i64 v482+8
+    v484 = bxor v483, v15
+    v485 = iadd.i64 v0, v484
+    v486 = load.i64 v485+16
+    v487 = bxor v486, v16
+    v488 = iadd.i64 v0, v487
+    v489 = load.i64 v488+24
+    v490 = bxor v489, v17
+    v491 = iadd.i64 v0, v490
+    v492 = load.i64 v491+32
+    v493 = bxor v492, v10
+    v494 = iadd.i64 v0, v493
+    v495 = load.i64 v494+40
+    v496 = bxor v495, v11
+    jump block1(v473, v496, v11, v12, v13, v14, v15, v16, v17)
+
+block12:
+    v497 = iadd.i64 v0, v11
+    v498 = load.i64 v497+72
+    v499 = iadd.i64 v0, v498
+    v500 = iadd v498, v12
+    store v500, v499+72
+    v502 = iconst.i64 8
+    v501 = iadd.i64 v3, v502
+    v503 = imul v500, v13
+    v504 = bxor v503, v14
+    v505 = imul v504, v14
+    v506 = bxor v505, v15
+    v507 = iadd.i64 v0, v506
+    v508 = load.i64 v507+0
+    v509 = bxor v508, v15
+    v510 = iadd.i64 v0, v509
+    v511 = load.i64 v510+8
+    v512 = bxor v511, v16
+    v513 = iadd.i64 v0, v512
+    v514 = load.i64 v513+16
+    v515 = bxor v514, v17
+    v516 = iadd.i64 v0, v515
+    v517 = load.i64 v516+24
+    v518 = bxor v517, v10
+    v519 = iadd.i64 v0, v518
+    v520 = load.i64 v519+32
+    v521 = bxor v520, v11
+    v522 = iadd.i64 v0, v521
+    v523 = load.i64 v522+40
+    v524 = bxor v523, v12
+    jump block1(v501, v10, v524, v12, v13, v14, v15, v16, v17)
+
+block13:
+    v525 = iadd.i64 v0, v12
+    v526 = load.i64 v525+80
+    v527 = iadd.i64 v0, v526
+    v528 = iadd v526, v13
+    store v528, v527+80
+    v530 = iconst.i64 4
+    v529 = iadd.i64 v3, v530
+    v531 = imul v528, v14
+    v532 = bxor v531, v15
+    v533 = imul v532, v15
+    v534 = bxor v533, v16
+    v535 = iadd.i64 v0, v534
+    v536 = load.i64 v535+0
+    v537 = bxor v536, v16
+    v538 = iadd.i64 v0, v537
+    v539 = load.i64 v538+8
+    v540 = bxor v539, v17
+    v541 = iadd.i64 v0, v540
+    v542 = load.i64 v541+16
+    v543 = bxor v542, v10
+    v544 = iadd.i64 v0, v543
+    v545 = load.i64 v544+24
+    v546 = bxor v545, v11
+    v547 = iadd.i64 v0, v546
+    v548 = load.i64 v547+32
+    v549 = bxor v548, v12
+    v550 = iadd.i64 v0, v549
+    v551 = load.i64 v550+40
+    v552 = bxor v551, v13
+    jump block1(v529, v10, v11, v552, v13, v14, v15, v16, v17)
+
+block14:
+    v553 = iadd.i64 v0, v13
+    v554 = load.i64 v553+88
+    v555 = iadd.i64 v0, v554
+    v556 = iadd v554, v14
+    store v556, v555+88
+    v558 = iconst.i64 8
+    v557 = iadd.i64 v3, v558
+    v559 = imul v556, v15
+    v560 = bxor v559, v16
+    v561 = imul v560, v16
+    v562 = bxor v561, v17
+    v563 = iadd.i64 v0, v562
+    v564 = load.i64 v563+0
+    v565 = bxor v564, v17
+    v566 = iadd.i64 v0, v565
+    v567 = load.i64 v566+8
+    v568 = bxor v567, v10
+    v569 = iadd.i64 v0, v568
+    v570 = load.i64 v569+16
+    v571 = bxor v570, v11
+    v572 = iadd.i64 v0, v571
+    v573 = load.i64 v572+24
+    v574 = bxor v573, v12
+    v575 = iadd.i64 v0, v574
+    v576 = load.i64 v575+32
+    v577 = bxor v576, v13
+    v578 = iadd.i64 v0, v577
+    v579 = load.i64 v578+40
+    v580 = bxor v579, v14
+    jump block1(v557, v10, v11, v12, v580, v14, v15, v16, v17)
+
+block15:
+    v581 = iadd.i64 v0, v14
+    v582 = load.i64 v581+96
+    v583 = iadd.i64 v0, v582
+    v584 = iadd v582, v15
+    store v584, v583+96
+    v586 = iconst.i64 4
+    v585 = iadd.i64 v3, v586
+    v587 = imul v584, v16
+    v588 = bxor v587, v17
+    v589 = imul v588, v17
+    v590 = bxor v589, v10
+    v591 = iadd.i64 v0, v590
+    v592 = load.i64 v591+0
+    v593 = bxor v592, v10
+    v594 = iadd.i64 v0, v593
+    v595 = load.i64 v594+8
+    v596 = bxor v595, v11
+    v597 = iadd.i64 v0, v596
+    v598 = load.i64 v597+16
+    v599 = bxor v598, v12
+    v600 = iadd.i64 v0, v599
+    v601 = load.i64 v600+24
+    v602 = bxor v601, v13
+    v603 = iadd.i64 v0, v602
+    v604 = load.i64 v603+32
+    v605 = bxor v604, v14
+    v606 = iadd.i64 v0, v605
+    v607 = load.i64 v606+40
+    v608 = bxor v607, v15
+    jump block1(v585, v10, v11, v12, v13, v608, v15, v16, v17)
+
+block16:
+    v609 = iadd.i64 v0, v15
+    v610 = load.i64 v609+104
+    v611 = iadd.i64 v0, v610
+    v612 = iadd v610, v16
+    store v612, v611+104
+    v614 = iconst.i64 8
+    v613 = iadd.i64 v3, v614
+    v615 = imul v612, v17
+    v616 = bxor v615, v10
+    v617 = imul v616, v10
+    v618 = bxor v617, v11
+    v619 = iadd.i64 v0, v618
+    v620 = load.i64 v619+0
+    v621 = bxor v620, v11
+    v622 = iadd.i64 v0, v621
+    v623 = load.i64 v622+8
+    v624 = bxor v623, v12
+    v625 = iadd.i64 v0, v624
+    v626 = load.i64 v625+16
+    v627 = bxor v626, v13
+    v628 = iadd.i64 v0, v627
+    v629 = load.i64 v628+24
+    v630 = bxor v629, v14
+    v631 = iadd.i64 v0, v630
+    v632 = load.i64 v631+32
+    v633 = bxor v632, v15
+    v634 = iadd.i64 v0, v633
+    v635 = load.i64 v634+40
+    v636 = bxor v635, v16
+    jump block1(v613, v10, v11, v12, v13, v14, v636, v16, v17)
+
+block17:
+    v637 = iadd.i64 v0, v16
+    v638 = load.i64 v637+112
+    v639 = iadd.i64 v0, v638
+    v640 = iadd v638, v17
+    store v640, v639+112
+    v642 = iconst.i64 4
+    v641 = iadd.i64 v3, v642
+    v643 = imul v640, v10
+    v644 = bxor v643, v11
+    v645 = imul v644, v11
+    v646 = bxor v645, v12
+    v647 = iadd.i64 v0, v646
+    v648 = load.i64 v647+0
+    v649 = bxor v648, v12
+    v650 = iadd.i64 v0, v649
+    v651 = load.i64 v650+8
+    v652 = bxor v651, v13
+    v653 = iadd.i64 v0, v652
+    v654 = load.i64 v653+16
+    v655 = bxor v654, v14
+    v656 = iadd.i64 v0, v655
+    v657 = load.i64 v656+24
+    v658 = bxor v657, v15
+    v659 = iadd.i64 v0, v658
+    v660 = load.i64 v659+32
+    v661 = bxor v660, v16
+    v662 = iadd.i64 v0, v661
+    v663 = load.i64 v662+40
+    v664 = bxor v663, v17
+    jump block1(v641, v10, v11, v12, v13, v14, v15, v664, v17)
+
+block18:
+    v665 = iadd.i64 v0, v17
+    v666 = load.i64 v665+120
+    v667 = iadd.i64 v0, v666
+    v668 = iadd v666, v10
+    store v668, v667+120
+    v670 = iconst.i64 8
+    v669 = iadd.i64 v3, v670
+    v671 = imul v668, v11
+    v672 = bxor v671, v12
+    v673 = imul v672, v12
+    v674 = bxor v673, v13
+    v675 = iadd.i64 v0, v674
+    v676 = load.i64 v675+0
+    v677 = bxor v676, v13
+    v678 = iadd.i64 v0, v677
+    v679 = load.i64 v678+8
+    v680 = bxor v679, v14
+    v681 = iadd.i64 v0, v680
+    v682 = load.i64 v681+16
+    v683 = bxor v682, v15
+    v684 = iadd.i64 v0, v683
+    v685 = load.i64 v684+24
+    v686 = bxor v685, v16
+    v687 = iadd.i64 v0, v686
+    v688 = load.i64 v687+32
+    v689 = bxor v688, v17
+    v690 = iadd.i64 v0, v689
+    v691 = load.i64 v690+40
+    v692 = bxor v691, v10
+    jump block1(v669, v10, v11, v12, v13, v14, v15, v16, v692)
+
+block2:
+    v693 = bxor v10, v11
+    v694 = bxor v693, v12
+    v695 = bxor v694, v13
+    v696 = bxor v695, v14
+    v697 = bxor v696, v15
+    v698 = bxor v697, v16
+    v699 = bxor v698, v17
+    return v699
+}
+
+; VCode:
+;   push rbp
+;   mov rbp, rsp
+;   sub rsp, 0x30
+;   mov qword ptr [rsp], rbx
+;   mov qword ptr [rsp+0x8], r12
+;   mov qword ptr [rsp+0x10], r13
+;   mov qword ptr [rsp+0x18], r14
+;   mov qword ptr [rsp+0x20], r15
+; block0:
+;   mov r11, rsi
+;   mov r10, rdx
+;   mov r9, rdx
+;   mov r8, rdx
+;   mov rsi, rdx
+;   mov rbx, rdx
+;   mov rcx, rdx
+;   mov rax, rdx
+;   jmp     label1
+; block1:
+;   mov r13d, dword ptr [r11]
+;   mov r12d, 0x10
+;   mov r13d, r13d
+;   cmp r13d, r12d
+;   cmovb r12d, r13d
+;   br_table r12, r13, r12
+; block2:
+;   mov r13, qword ptr [rdi+rbx*1+0x78]
+;   lea r12, ptr [r13+rax*1]
+;   mov qword ptr [rdi+r13*1+0x78], r12
+;   imul r12, rdx
+;   xor r12, r10
+;   imul r12, r10
+;   xor r12, r8
+;   mov r13, r8
+;   xor r13, qword ptr [rdi+r12*1]
+;   mov r12, rsi
+;   xor r12, qword ptr [rdi+r13*1+0x8]
+;   mov r13, r9
+;   xor r13, qword ptr [rdi+r12*1+0x10]
+;   mov r12, rcx
+;   xor r12, qword ptr [rdi+r13*1+0x18]
+;   xor rbx, qword ptr [rdi+r12*1+0x20]
+;   lea r11, ptr [r11+0x8]
+;   mov r12, rax
+;   xor r12, qword ptr [rdi+rbx*1+0x28]
+;   mov rbx, r12
+;   jmp     label1
+; block3:
+;   mov r13, qword ptr [rdi+rcx*1+0x70]
+;   lea r12, ptr [r13+rbx*1]
+;   mov qword ptr [rdi+r13*1+0x70], r12
+;   imul r12, rax
+;   xor r12, rdx
+;   imul r12, rdx
+;   xor r12, r10
+;   mov r13, r10
+;   xor r13, qword ptr [rdi+r12*1]
+;   mov r12, r8
+;   xor r12, qword ptr [rdi+r13*1+0x8]
+;   mov r13, rsi
+;   xor r13, qword ptr [rdi+r12*1+0x10]
+;   mov r12, r9
+;   xor r12, qword ptr [rdi+r13*1+0x18]
+;   xor rcx, qword ptr [rdi+r12*1+0x20]
+;   lea r11, ptr [r11+0x4]
+;   mov r12, rbx
+;   xor r12, qword ptr [rdi+rcx*1+0x28]
+;   mov rcx, r12
+;   jmp     label1
+; block4:
+;   mov r13, qword ptr [rdi+r9*1+0x68]
+;   lea r12, ptr [r13+rcx*1]
+;   mov qword ptr [rdi+r13*1+0x68], r12
+;   imul r12, rbx
+;   xor r12, rax
+;   imul r12, rax
+;   xor r12, rdx
+;   mov r13, rdx
+;   xor r13, qword ptr [rdi+r12*1]
+;   mov r12, r10
+;   xor r12, qword ptr [rdi+r13*1+0x8]
+;   mov r13, r8
+;   xor r13, qword ptr [rdi+r12*1+0x10]
+;   mov r12, rsi
+;   xor r12, qword ptr [rdi+r13*1+0x18]
+;   xor r9, qword ptr [rdi+r12*1+0x20]
+;   lea r11, ptr [r11+0x8]
+;   mov r12, rcx
+;   xor r12, qword ptr [rdi+r9*1+0x28]
+;   mov r9, r12
+;   jmp     label1
+; block5:
+;   mov r13, qword ptr [rdi+rsi*1+0x60]
+;   lea r12, ptr [r13+r9*1]
+;   mov qword ptr [rdi+r13*1+0x60], r12
+;   imul r12, rcx
+;   xor r12, rbx
+;   imul r12, rbx
+;   xor r12, rax
+;   mov r13, rax
+;   xor r13, qword ptr [rdi+r12*1]
+;   mov r12, rdx
+;   xor r12, qword ptr [rdi+r13*1+0x8]
+;   mov r13, r10
+;   xor r13, qword ptr [rdi+r12*1+0x10]
+;   mov r12, r8
+;   xor r12, qword ptr [rdi+r13*1+0x18]
+;   xor rsi, qword ptr [rdi+r12*1+0x20]
+;   lea r11, ptr [r11+0x4]
+;   mov r12, r9
+;   xor r12, qword ptr [rdi+rsi*1+0x28]
+;   mov rsi, r12
+;   jmp     label1
+; block6:
+;   mov r13, qword ptr [rdi+r8*1+0x58]
+;   lea r12, ptr [r13+rsi*1]
+;   mov qword ptr [rdi+r13*1+0x58], r12
+;   imul r12, r9
+;   xor r12, rcx
+;   imul r12, rcx
+;   xor r12, rbx
+;   mov r13, rbx
+;   xor r13, qword ptr [rdi+r12*1]
+;   mov r12, rax
+;   xor r12, qword ptr [rdi+r13*1+0x8]
+;   mov r13, rdx
+;   xor r13, qword ptr [rdi+r12*1+0x10]
+;   mov r12, r10
+;   xor r12, qword ptr [rdi+r13*1+0x18]
+;   xor r8, qword ptr [rdi+r12*1+0x20]
+;   lea r11, ptr [r11+0x8]
+;   mov r12, rsi
+;   xor r12, qword ptr [rdi+r8*1+0x28]
+;   mov r8, r12
+;   jmp     label1
+; block7:
+;   mov r13, qword ptr [rdi+r10*1+0x50]
+;   lea r12, ptr [r13+r8*1]
+;   mov qword ptr [rdi+r13*1+0x50], r12
+;   imul r12, rsi
+;   xor r12, r9
+;   imul r12, r9
+;   xor r12, rcx
+;   mov r13, rcx
+;   xor r13, qword ptr [rdi+r12*1]
+;   mov r12, rbx
+;   xor r12, qword ptr [rdi+r13*1+0x8]
+;   mov r13, rax
+;   xor r13, qword ptr [rdi+r12*1+0x10]
+;   mov r12, rdx
+;   xor r12, qword ptr [rdi+r13*1+0x18]
+;   xor r10, qword ptr [rdi+r12*1+0x20]
+;   lea r11, ptr [r11+0x4]
+;   mov r12, r8
+;   xor r12, qword ptr [rdi+r10*1+0x28]
+;   mov r10, r12
+;   jmp     label1
+; block8:
+;   mov r13, qword ptr [rdi+rdx*1+0x48]
+;   lea r12, ptr [r13+r10*1]
+;   mov qword ptr [rdi+r13*1+0x48], r12
+;   imul r12, r8
+;   xor r12, rsi
+;   imul r12, rsi
+;   xor r12, r9
+;   mov r13, r9
+;   xor r13, qword ptr [rdi+r12*1]
+;   mov r12, rcx
+;   xor r12, qword ptr [rdi+r13*1+0x8]
+;   mov r13, rbx
+;   xor r13, qword ptr [rdi+r12*1+0x10]
+;   mov r12, rax
+;   xor r12, qword ptr [rdi+r13*1+0x18]
+;   xor rdx, qword ptr [rdi+r12*1+0x20]
+;   lea r11, ptr [r11+0x8]
+;   mov r12, r10
+;   xor r12, qword ptr [rdi+rdx*1+0x28]
+;   mov rdx, r12
+;   jmp     label1
+; block9:
+;   mov r13, qword ptr [rdi+rax*1+0x40]
+;   lea r12, ptr [r13+rdx*1]
+;   mov qword ptr [rdi+r13*1+0x40], r12
+;   imul r12, r10
+;   xor r12, r8
+;   imul r12, r8
+;   xor r12, rsi
+;   mov r13, rsi
+;   xor r13, qword ptr [rdi+r12*1]
+;   mov r12, r9
+;   xor r12, qword ptr [rdi+r13*1+0x8]
+;   mov r13, rcx
+;   xor r13, qword ptr [rdi+r12*1+0x10]
+;   mov r12, rbx
+;   xor r12, qword ptr [rdi+r13*1+0x18]
+;   xor rax, qword ptr [rdi+r12*1+0x20]
+;   lea r11, ptr [r11+0x4]
+;   mov r12, rdx
+;   xor r12, qword ptr [rdi+rax*1+0x28]
+;   mov rax, r12
+;   jmp     label1
+; block10:
+;   mov r13, qword ptr [rdi+rbx*1+0x38]
+;   lea r12, ptr [r13+rax*1]
+;   mov qword ptr [rdi+r13*1+0x38], r12
+;   imul r12, rdx
+;   xor r12, r10
+;   imul r12, r10
+;   xor r12, r8
+;   mov r13, r8
+;   xor r13, qword ptr [rdi+r12*1]
+;   mov r12, rsi
+;   xor r12, qword ptr [rdi+r13*1+0x8]
+;   mov r13, r9
+;   xor r13, qword ptr [rdi+r12*1+0x10]
+;   mov r12, rcx
+;   xor r12, qword ptr [rdi+r13*1+0x18]
+;   xor rbx, qword ptr [rdi+r12*1+0x20]
+;   mov r12, rax
+;   xor r12, qword ptr [rdi+rbx*1+0x28]
+;   mov rbx, r12
+;   jmp     label11
+; block11:
+;   lea r12, ptr [rax+rdx*1]
+;   lea r13, ptr [r11+0x8]
+;   lea rdx, ptr [rdx+r10*1]
+;   lea r10, ptr [r10+r8*1]
+;   lea r8, ptr [r8+rsi*1]
+;   lea rsi, ptr [rsi+r9*1]
+;   lea r9, ptr [r9+rcx*1]
+;   lea rcx, ptr [rcx+rbx*1]
+;   lea rbx, ptr [rbx+rax*1]
+;   cmp r12, r13
+;   jb      label12; j label13
+; block12:
+;   mov rax, r12
+;   jmp     label11
+; block13:
+;   mov rax, r12
+;   mov r11, r13
+;   jmp     label1
+; block14:
+;   mov r13, qword ptr [rdi+rcx*1+0x30]
+;   lea r12, ptr [r13+rbx*1]
+;   mov qword ptr [rdi+r13*1+0x30], r12
+;   imul r12, rax
+;   xor r12, rdx
+;   imul r12, rdx
+;   xor r12, r10
+;   mov r13, r10
+;   xor r13, qword ptr [rdi+r12*1]
+;   mov r12, r8
+;   xor r12, qword ptr [rdi+r13*1+0x8]
+;   mov r13, rsi
+;   xor r13, qword ptr [rdi+r12*1+0x10]
+;   mov r12, r9
+;   xor r12, qword ptr [rdi+r13*1+0x18]
+;   xor rcx, qword ptr [rdi+r12*1+0x20]
+;   mov r12, rbx
+;   xor r12, qword ptr [rdi+rcx*1+0x28]
+;   mov rcx, r12
+;   jmp     label15
+; block15:
+;   lea r12, ptr [rax+rdx*1]
+;   lea r13, ptr [r11+0x4]
+;   lea rdx, ptr [rdx+r10*1]
+;   lea r10, ptr [r10+r8*1]
+;   lea r8, ptr [r8+rsi*1]
+;   lea rsi, ptr [rsi+r9*1]
+;   lea r9, ptr [r9+rcx*1]
+;   lea rcx, ptr [rcx+rbx*1]
+;   lea rbx, ptr [rbx+rax*1]
+;   cmp r12, r13
+;   jb      label16; j label17
+; block16:
+;   mov rax, r12
+;   jmp     label15
+; block17:
+;   mov rax, r12
+;   mov r11, r13
+;   jmp     label1
+; block18:
+;   mov r13, qword ptr [rdi+r9*1+0x28]
+;   lea r12, ptr [r13+rcx*1]
+;   mov qword ptr [rdi+r13*1+0x28], r12
+;   imul r12, rbx
+;   xor r12, rax
+;   imul r12, rax
+;   xor r12, rdx
+;   mov r13, rdx
+;   xor r13, qword ptr [rdi+r12*1]
+;   mov r14, r10
+;   xor r14, qword ptr [rdi+r13*1+0x8]
+;   mov r13, r8
+;   xor r13, qword ptr [rdi+r14*1+0x10]
+;   mov r14, rsi
+;   xor r14, qword ptr [rdi+r13*1+0x18]
+;   xor r9, qword ptr [rdi+r14*1+0x20]
+;   mov r13, rcx
+;   xor r13, qword ptr [rdi+r9*1+0x28]
+;   mov r9, r13
+;   jmp     label19
+; block19:
+;   lea r14, ptr [rax+rdx*1]
+;   lea r15, ptr [r11+0x8]
+;   lea rdx, ptr [rdx+r10*1]
+;   lea r10, ptr [r10+r8*1]
+;   lea r8, ptr [r8+rsi*1]
+;   lea rsi, ptr [rsi+r9*1]
+;   lea r9, ptr [r9+rcx*1]
+;   lea rcx, ptr [rcx+rbx*1]
+;   lea rbx, ptr [rbx+rax*1]
+;   cmp r14, r15
+;   jb      label20; j label21
+; block20:
+;   mov rax, r14
+;   jmp     label19
+; block21:
+;   mov rax, r14
+;   mov r11, r15
+;   jmp     label1
+; block22:
+;   mov r12, qword ptr [rdi+rsi*1+0x20]
+;   lea r14, ptr [r12+r9*1]
+;   mov qword ptr [rdi+r12*1+0x20], r14
+;   imul r14, rcx
+;   xor r14, rbx
+;   imul r14, rbx
+;   xor r14, rax
+;   mov r12, rax
+;   xor r12, qword ptr [rdi+r14*1]
+;   mov r13, rdx
+;   xor r13, qword ptr [rdi+r12*1+0x8]
+;   mov r12, r10
+;   xor r12, qword ptr [rdi+r13*1+0x10]
+;   mov r13, r8
+;   xor r13, qword ptr [rdi+r12*1+0x18]
+;   xor rsi, qword ptr [rdi+r13*1+0x20]
+;   mov r12, r9
+;   xor r12, qword ptr [rdi+rsi*1+0x28]
+;   mov rsi, r12
+;   jmp     label23
+; block23:
+;   lea r12, ptr [rax+rdx*1]
+;   lea r13, ptr [r11+0x4]
+;   lea rdx, ptr [rdx+r10*1]
+;   lea r10, ptr [r10+r8*1]
+;   lea r8, ptr [r8+rsi*1]
+;   lea rsi, ptr [rsi+r9*1]
+;   lea r9, ptr [r9+rcx*1]
+;   lea rcx, ptr [rcx+rbx*1]
+;   lea rbx, ptr [rbx+rax*1]
+;   cmp r12, r13
+;   jb      label24; j label25
+; block24:
+;   mov rax, r12
+;   jmp     label23
+; block25:
+;   mov rax, r12
+;   mov r11, r13
+;   jmp     label1
+; block26:
+;   mov r13, qword ptr [rdi+r8*1+0x18]
+;   lea r12, ptr [r13+rsi*1]
+;   mov qword ptr [rdi+r13*1+0x18], r12
+;   imul r12, r9
+;   xor r12, rcx
+;   imul r12, rcx
+;   xor r12, rbx
+;   mov r13, rbx
+;   xor r13, qword ptr [rdi+r12*1]
+;   mov r12, rax
+;   xor r12, qword ptr [rdi+r13*1+0x8]
+;   mov r13, rdx
+;   xor r13, qword ptr [rdi+r12*1+0x10]
+;   mov r12, r10
+;   xor r12, qword ptr [rdi+r13*1+0x18]
+;   xor r8, qword ptr [rdi+r12*1+0x20]
+;   mov r12, rsi
+;   xor r12, qword ptr [rdi+r8*1+0x28]
+;   mov r8, r12
+;   jmp     label27
+; block27:
+;   lea r12, ptr [rax+rdx*1]
+;   lea r13, ptr [r11+0x8]
+;   lea rdx, ptr [rdx+r10*1]
+;   lea r10, ptr [r10+r8*1]
+;   lea r8, ptr [r8+rsi*1]
+;   lea rsi, ptr [rsi+r9*1]
+;   lea r9, ptr [r9+rcx*1]
+;   lea rcx, ptr [rcx+rbx*1]
+;   lea rbx, ptr [rbx+rax*1]
+;   cmp r12, r13
+;   jb      label28; j label29
+; block28:
+;   mov rax, r12
+;   jmp     label27
+; block29:
+;   mov rax, r12
+;   mov r11, r13
+;   jmp     label1
+; block30:
+;   mov r13, qword ptr [rdi+r10*1+0x10]
+;   lea r12, ptr [r13+r8*1]
+;   mov qword ptr [rdi+r13*1+0x10], r12
+;   imul r12, rsi
+;   xor r12, r9
+;   imul r12, r9
+;   xor r12, rcx
+;   mov r13, rcx
+;   xor r13, qword ptr [rdi+r12*1]
+;   mov r12, rbx
+;   xor r12, qword ptr [rdi+r13*1+0x8]
+;   mov r13, rax
+;   xor r13, qword ptr [rdi+r12*1+0x10]
+;   mov r12, rdx
+;   xor r12, qword ptr [rdi+r13*1+0x18]
+;   xor r10, qword ptr [rdi+r12*1+0x20]
+;   mov r12, r8
+;   xor r12, qword ptr [rdi+r10*1+0x28]
+;   mov r10, r12
+;   jmp     label31
+; block31:
+;   lea r12, ptr [rax+rdx*1]
+;   lea r13, ptr [r11+0x4]
+;   lea rdx, ptr [rdx+r10*1]
+;   lea r10, ptr [r10+r8*1]
+;   lea r8, ptr [r8+rsi*1]
+;   lea rsi, ptr [rsi+r9*1]
+;   lea r9, ptr [r9+rcx*1]
+;   lea rcx, ptr [rcx+rbx*1]
+;   lea rbx, ptr [rbx+rax*1]
+;   cmp r12, r13
+;   jb      label32; j label33
+; block32:
+;   mov rax, r12
+;   jmp     label31
+; block33:
+;   mov rax, r12
+;   mov r11, r13
+;   jmp     label1
+; block34:
+;   mov r13, qword ptr [rdi+rdx*1+0x8]
+;   lea r12, ptr [r13+r10*1]
+;   mov qword ptr [rdi+r13*1+0x8], r12
+;   imul r12, r8
+;   xor r12, rsi
+;   imul r12, rsi
+;   xor r12, r9
+;   mov r13, r9
+;   xor r13, qword ptr [rdi+r12*1]
+;   mov r12, rcx
+;   xor r12, qword ptr [rdi+r13*1+0x8]
+;   mov r13, rbx
+;   xor r13, qword ptr [rdi+r12*1+0x10]
+;   mov r12, rax
+;   xor r12, qword ptr [rdi+r13*1+0x18]
+;   xor rdx, qword ptr [rdi+r12*1+0x20]
+;   mov r12, r10
+;   xor r12, qword ptr [rdi+rdx*1+0x28]
+;   mov rdx, r12
+;   jmp     label35
+; block35:
+;   lea r12, ptr [rax+rdx*1]
+;   lea r13, ptr [r11+0x8]
+;   lea rdx, ptr [rdx+r10*1]
+;   lea r10, ptr [r10+r8*1]
+;   lea r8, ptr [r8+rsi*1]
+;   lea rsi, ptr [rsi+r9*1]
+;   lea r9, ptr [r9+rcx*1]
+;   lea rcx, ptr [rcx+rbx*1]
+;   lea rbx, ptr [rbx+rax*1]
+;   cmp r12, r13
+;   jb      label36; j label37
+; block36:
+;   mov rax, r12
+;   jmp     label35
+; block37:
+;   mov rax, r12
+;   mov r11, r13
+;   jmp     label1
+; block38:
+;   mov r13, qword ptr [rdi+rax*1]
+;   lea r12, ptr [r13+rdx*1]
+;   mov qword ptr [rdi+r13*1], r12
+;   imul r12, r10
+;   xor r12, r8
+;   imul r12, r8
+;   xor r12, rsi
+;   mov r13, rsi
+;   xor r13, qword ptr [rdi+r12*1]
+;   mov r12, r9
+;   xor r12, qword ptr [rdi+r13*1+0x8]
+;   mov r13, rcx
+;   xor r13, qword ptr [rdi+r12*1+0x10]
+;   mov r12, rbx
+;   xor r12, qword ptr [rdi+r13*1+0x18]
+;   xor rax, qword ptr [rdi+r12*1+0x20]
+;   mov r13, rdx
+;   xor r13, qword ptr [rdi+rax*1+0x28]
+;   jmp     label39
+; block39:
+;   lea rax, ptr [r13+rdx*1]
+;   lea r12, ptr [r11+0x4]
+;   lea rdx, ptr [rdx+r10*1]
+;   lea r10, ptr [r10+r8*1]
+;   lea r8, ptr [r8+rsi*1]
+;   lea rsi, ptr [rsi+r9*1]
+;   lea r9, ptr [r9+rcx*1]
+;   lea rcx, ptr [rcx+rbx*1]
+;   lea rbx, ptr [rbx+r13*1]
+;   cmp rax, r12
+;   jb      label40; j label41
+; block40:
+;   mov r13, rax
+;   jmp     label39
+; block41:
+;   mov r11, r12
+;   jmp     label1
+; block42:
+;   xor rax, rdx
+;   xor rax, r10
+;   xor rax, r8
+;   xor rax, rsi
+;   xor rax, r9
+;   xor rax, rcx
+;   xor rax, rbx
+;   mov rbx, qword ptr [rsp]
+;   mov r12, qword ptr [rsp+0x8]
+;   mov r13, qword ptr [rsp+0x10]
+;   mov r14, qword ptr [rsp+0x18]
+;   mov r15, qword ptr [rsp+0x20]
+;   mov rsp, rbp
+;   pop rbp
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   pushq %rbp
+;   movq %rsp, %rbp
+;   subq $0x30, %rsp
+;   movq %rbx, (%rsp)
+;   movq %r12, 8(%rsp)
+;   movq %r13, 0x10(%rsp)
+;   movq %r14, 0x18(%rsp)
+;   movq %r15, 0x20(%rsp)
+; block1: ; offset 0x20
+;   movq %rsi, %r11
+;   movq %rdx, %r10
+;   movq %rdx, %r9
+;   movq %rdx, %r8
+;   movq %rdx, %rsi
+;   movq %rdx, %rbx
+;   movq %rdx, %rcx
+;   movq %rdx, %rax
+; block2: ; offset 0x38
+;   movl (%r11), %r13d ; trap: heap_oob
+;   movl $0x10, %r12d
+;   movl %r13d, %r13d
+;   cmpl %r12d, %r13d
+;   cmovbl %r13d, %r12d
+;   leaq 0xb(%rip), %r13
+;   movslq (%r13, %r12, 4), %r12
+;   addq %r12, %r13
+;   jmpq *%r13
+;   cmpsb (%rdi), (%rsi)
+;   .byte 0x06, 0x00, 0x00, 0x21, 0x06, 0x00, 0x00, 0x9c
+;   .byte 0x05, 0x00, 0x00, 0x17, 0x05, 0x00, 0x00, 0x93
+;   .byte 0x04, 0x00, 0x00, 0x0e, 0x04, 0x00, 0x00, 0x89
+;   .byte 0x03, 0x00, 0x00, 0x04, 0x03, 0x00, 0x00, 0xac
+;   .byte 0x02, 0x00, 0x00, 0x54, 0x02, 0x00, 0x00, 0xfc
+;   .byte 0x01, 0x00, 0x00, 0xa4, 0x01, 0x00, 0x00, 0x4c
+;   .byte 0x01, 0x00, 0x00, 0xf4, 0x00, 0x00, 0x00, 0x9c
+;   .byte 0x00, 0x00, 0x00, 0x44, 0x00, 0x00, 0x00, 0x24
+;   .byte 0x07, 0x00, 0x00
+; block3: ; offset 0xa1
+;   movq 0x78(%rdi, %rbx), %r13 ; trap: heap_oob
+;   leaq (%r13, %rax), %r12
+;   movq %r12, 0x78(%rdi, %r13) ; trap: heap_oob
+;   imulq %rdx, %r12
+;   xorq %r10, %r12
+;   imulq %r10, %r12
+;   xorq %r8, %r12
+;   movq %r8, %r13
+;   xorq (%rdi, %r12), %r13 ; trap: heap_oob
+;   movq %rsi, %r12
+;   xorq 8(%rdi, %r13), %r12 ; trap: heap_oob
+;   movq %r9, %r13
+;   xorq 0x10(%rdi, %r12), %r13 ; trap: heap_oob
+;   movq %rcx, %r12
+;   xorq 0x18(%rdi, %r13), %r12 ; trap: heap_oob
+;   xorq 0x20(%rdi, %r12), %rbx ; trap: heap_oob
+;   addq $8, %r11
+;   movq %rax, %r12
+;   xorq 0x28(%rdi, %rbx), %r12 ; trap: heap_oob
+;   movq %r12, %rbx
+;   jmp 0x38
+; block4: ; offset 0xf9
+;   movq 0x70(%rdi, %rcx), %r13 ; trap: heap_oob
+;   leaq (%r13, %rbx), %r12
+;   movq %r12, 0x70(%rdi, %r13) ; trap: heap_oob
+;   imulq %rax, %r12
+;   xorq %rdx, %r12
+;   imulq %rdx, %r12
+;   xorq %r10, %r12
+;   movq %r10, %r13
+;   xorq (%rdi, %r12), %r13 ; trap: heap_oob
+;   movq %r8, %r12
+;   xorq 8(%rdi, %r13), %r12 ; trap: heap_oob
+;   movq %rsi, %r13
+;   xorq 0x10(%rdi, %r12), %r13 ; trap: heap_oob
+;   movq %r9, %r12
+;   xorq 0x18(%rdi, %r13), %r12 ; trap: heap_oob
+;   xorq 0x20(%rdi, %r12), %rcx ; trap: heap_oob
+;   addq $4, %r11
+;   movq %rbx, %r12
+;   xorq 0x28(%rdi, %rcx), %r12 ; trap: heap_oob
+;   movq %r12, %rcx
+;   jmp 0x38
+; block5: ; offset 0x151
+;   movq 0x68(%rdi, %r9), %r13 ; trap: heap_oob
+;   leaq (%r13, %rcx), %r12
+;   movq %r12, 0x68(%rdi, %r13) ; trap: heap_oob
+;   imulq %rbx, %r12
+;   xorq %rax, %r12
+;   imulq %rax, %r12
+;   xorq %rdx, %r12
+;   movq %rdx, %r13
+;   xorq (%rdi, %r12), %r13 ; trap: heap_oob
+;   movq %r10, %r12
+;   xorq 8(%rdi, %r13), %r12 ; trap: heap_oob
+;   movq %r8, %r13
+;   xorq 0x10(%rdi, %r12), %r13 ; trap: heap_oob
+;   movq %rsi, %r12
+;   xorq 0x18(%rdi, %r13), %r12 ; trap: heap_oob
+;   xorq 0x20(%rdi, %r12), %r9 ; trap: heap_oob
+;   addq $8, %r11
+;   movq %rcx, %r12
+;   xorq 0x28(%rdi, %r9), %r12 ; trap: heap_oob
+;   movq %r12, %r9
+;   jmp 0x38
+; block6: ; offset 0x1a9
+;   movq 0x60(%rdi, %rsi), %r13 ; trap: heap_oob
+;   leaq (%r13, %r9), %r12
+;   movq %r12, 0x60(%rdi, %r13) ; trap: heap_oob
+;   imulq %rcx, %r12
+;   xorq %rbx, %r12
+;   imulq %rbx, %r12
+;   xorq %rax, %r12
+;   movq %rax, %r13
+;   xorq (%rdi, %r12), %r13 ; trap: heap_oob
+;   movq %rdx, %r12
+;   xorq 8(%rdi, %r13), %r12 ; trap: heap_oob
+;   movq %r10, %r13
+;   xorq 0x10(%rdi, %r12), %r13 ; trap: heap_oob
+;   movq %r8, %r12
+;   xorq 0x18(%rdi, %r13), %r12 ; trap: heap_oob
+;   xorq 0x20(%rdi, %r12), %rsi ; trap: heap_oob
+;   addq $4, %r11
+;   movq %r9, %r12
+;   xorq 0x28(%rdi, %rsi), %r12 ; trap: heap_oob
+;   movq %r12, %rsi
+;   jmp 0x38
+; block7: ; offset 0x201
+;   movq 0x58(%rdi, %r8), %r13 ; trap: heap_oob
+;   leaq (%r13, %rsi), %r12
+;   movq %r12, 0x58(%rdi, %r13) ; trap: heap_oob
+;   imulq %r9, %r12
+;   xorq %rcx, %r12
+;   imulq %rcx, %r12
+;   xorq %rbx, %r12
+;   movq %rbx, %r13
+;   xorq (%rdi, %r12), %r13 ; trap: heap_oob
+;   movq %rax, %r12
+;   xorq 8(%rdi, %r13), %r12 ; trap: heap_oob
+;   movq %rdx, %r13
+;   xorq 0x10(%rdi, %r12), %r13 ; trap: heap_oob
+;   movq %r10, %r12
+;   xorq 0x18(%rdi, %r13), %r12 ; trap: heap_oob
+;   xorq 0x20(%rdi, %r12), %r8 ; trap: heap_oob
+;   addq $8, %r11
+;   movq %rsi, %r12
+;   xorq 0x28(%rdi, %r8), %r12 ; trap: heap_oob
+;   movq %r12, %r8
+;   jmp 0x38
+; block8: ; offset 0x259
+;   movq 0x50(%rdi, %r10), %r13 ; trap: heap_oob
+;   leaq (%r13, %r8), %r12
+;   movq %r12, 0x50(%rdi, %r13) ; trap: heap_oob
+;   imulq %rsi, %r12
+;   xorq %r9, %r12
+;   imulq %r9, %r12
+;   xorq %rcx, %r12
+;   movq %rcx, %r13
+;   xorq (%rdi, %r12), %r13 ; trap: heap_oob
+;   movq %rbx, %r12
+;   xorq 8(%rdi, %r13), %r12 ; trap: heap_oob
+;   movq %rax, %r13
+;   xorq 0x10(%rdi, %r12), %r13 ; trap: heap_oob
+;   movq %rdx, %r12
+;   xorq 0x18(%rdi, %r13), %r12 ; trap: heap_oob
+;   xorq 0x20(%rdi, %r12), %r10 ; trap: heap_oob
+;   addq $4, %r11
+;   movq %r8, %r12
+;   xorq 0x28(%rdi, %r10), %r12 ; trap: heap_oob
+;   movq %r12, %r10
+;   jmp 0x38
+; block9: ; offset 0x2b1
+;   movq 0x48(%rdi, %rdx), %r13 ; trap: heap_oob
+;   leaq (%r13, %r10), %r12
+;   movq %r12, 0x48(%rdi, %r13) ; trap: heap_oob
+;   imulq %r8, %r12
+;   xorq %rsi, %r12
+;   imulq %rsi, %r12
+;   xorq %r9, %r12
+;   movq %r9, %r13
+;   xorq (%rdi, %r12), %r13 ; trap: heap_oob
+;   movq %rcx, %r12
+;   xorq 8(%rdi, %r13), %r12 ; trap: heap_oob
+;   movq %rbx, %r13
+;   xorq 0x10(%rdi, %r12), %r13 ; trap: heap_oob
+;   movq %rax, %r12
+;   xorq 0x18(%rdi, %r13), %r12 ; trap: heap_oob
+;   xorq 0x20(%rdi, %r12), %rdx ; trap: heap_oob
+;   addq $8, %r11
+;   movq %r10, %r12
+;   xorq 0x28(%rdi, %rdx), %r12 ; trap: heap_oob
+;   movq %r12, %rdx
+;   jmp 0x38
+; block10: ; offset 0x309
+;   movq 0x40(%rdi, %rax), %r13 ; trap: heap_oob
+;   leaq (%r13, %rdx), %r12
+;   movq %r12, 0x40(%rdi, %r13) ; trap: heap_oob
+;   imulq %r10, %r12
+;   xorq %r8, %r12
+;   imulq %r8, %r12
+;   xorq %rsi, %r12
+;   movq %rsi, %r13
+;   xorq (%rdi, %r12), %r13 ; trap: heap_oob
+;   movq %r9, %r12
+;   xorq 8(%rdi, %r13), %r12 ; trap: heap_oob
+;   movq %rcx, %r13
+;   xorq 0x10(%rdi, %r12), %r13 ; trap: heap_oob
+;   movq %rbx, %r12
+;   xorq 0x18(%rdi, %r13), %r12 ; trap: heap_oob
+;   xorq 0x20(%rdi, %r12), %rax ; trap: heap_oob
+;   addq $4, %r11
+;   movq %rdx, %r12
+;   xorq 0x28(%rdi, %rax), %r12 ; trap: heap_oob
+;   movq %r12, %rax
+;   jmp 0x38
+; block11: ; offset 0x361
+;   movq 0x38(%rdi, %rbx), %r13 ; trap: heap_oob
+;   leaq (%r13, %rax), %r12
+;   movq %r12, 0x38(%rdi, %r13) ; trap: heap_oob
+;   imulq %rdx, %r12
+;   xorq %r10, %r12
+;   imulq %r10, %r12
+;   xorq %r8, %r12
+;   movq %r8, %r13
+;   xorq (%rdi, %r12), %r13 ; trap: heap_oob
+;   movq %rsi, %r12
+;   xorq 8(%rdi, %r13), %r12 ; trap: heap_oob
+;   movq %r9, %r13
+;   xorq 0x10(%rdi, %r12), %r13 ; trap: heap_oob
+;   movq %rcx, %r12
+;   xorq 0x18(%rdi, %r13), %r12 ; trap: heap_oob
+;   xorq 0x20(%rdi, %r12), %rbx ; trap: heap_oob
+;   movq %rax, %r12
+;   xorq 0x28(%rdi, %rbx), %r12 ; trap: heap_oob
+;   movq %r12, %rbx
+; block12: ; offset 0x3ad
+;   leaq (%rax, %rdx), %r12
+;   leaq 8(%r11), %r13
+;   addq %r10, %rdx
+;   addq %r8, %r10
+;   addq %rsi, %r8
+;   addq %r9, %rsi
+;   addq %rcx, %r9
+;   addq %rbx, %rcx
+;   addq %rax, %rbx
+;   cmpq %r13, %r12
+;   jae 0x3db
+; block13: ; offset 0x3d3
+;   movq %r12, %rax
+;   jmp 0x3ad
+; block14: ; offset 0x3db
+;   movq %r12, %rax
+;   movq %r13, %r11
+;   jmp 0x38
+; block15: ; offset 0x3e6
+;   movq 0x30(%rdi, %rcx), %r13 ; trap: heap_oob
+;   leaq (%r13, %rbx), %r12
+;   movq %r12, 0x30(%rdi, %r13) ; trap: heap_oob
+;   imulq %rax, %r12
+;   xorq %rdx, %r12
+;   imulq %rdx, %r12
+;   xorq %r10, %r12
+;   movq %r10, %r13
+;   xorq (%rdi, %r12), %r13 ; trap: heap_oob
+;   movq %r8, %r12
+;   xorq 8(%rdi, %r13), %r12 ; trap: heap_oob
+;   movq %rsi, %r13
+;   xorq 0x10(%rdi, %r12), %r13 ; trap: heap_oob
+;   movq %r9, %r12
+;   xorq 0x18(%rdi, %r13), %r12 ; trap: heap_oob
+;   xorq 0x20(%rdi, %r12), %rcx ; trap: heap_oob
+;   movq %rbx, %r12
+;   xorq 0x28(%rdi, %rcx), %r12 ; trap: heap_oob
+;   movq %r12, %rcx
+; block16: ; offset 0x432
+;   leaq (%rax, %rdx), %r12
+;   leaq 4(%r11), %r13
+;   addq %r10, %rdx
+;   addq %r8, %r10
+;   addq %rsi, %r8
+;   addq %r9, %rsi
+;   addq %rcx, %r9
+;   addq %rbx, %rcx
+;   addq %rax, %rbx
+;   cmpq %r13, %r12
+;   jae 0x460
+; block17: ; offset 0x458
+;   movq %r12, %rax
+;   jmp 0x432
+; block18: ; offset 0x460
+;   movq %r12, %rax
+;   movq %r13, %r11
+;   jmp 0x38
+; block19: ; offset 0x46b
+;   movq 0x28(%rdi, %r9), %r13 ; trap: heap_oob
+;   leaq (%r13, %rcx), %r12
+;   movq %r12, 0x28(%rdi, %r13) ; trap: heap_oob
+;   imulq %rbx, %r12
+;   xorq %rax, %r12
+;   imulq %rax, %r12
+;   xorq %rdx, %r12
+;   movq %rdx, %r13
+;   xorq (%rdi, %r12), %r13 ; trap: heap_oob
+;   movq %r10, %r14
+;   xorq 8(%rdi, %r13), %r14 ; trap: heap_oob
+;   movq %r8, %r13
+;   xorq 0x10(%rdi, %r14), %r13 ; trap: heap_oob
+;   movq %rsi, %r14
+;   xorq 0x18(%rdi, %r13), %r14 ; trap: heap_oob
+;   xorq 0x20(%rdi, %r14), %r9 ; trap: heap_oob
+;   movq %rcx, %r13
+;   xorq 0x28(%rdi, %r9), %r13 ; trap: heap_oob
+;   movq %r13, %r9
+; block20: ; offset 0x4b7
+;   leaq (%rax, %rdx), %r14
+;   leaq 8(%r11), %r15
+;   addq %r10, %rdx
+;   addq %r8, %r10
+;   addq %rsi, %r8
+;   addq %r9, %rsi
+;   addq %rcx, %r9
+;   addq %rbx, %rcx
+;   addq %rax, %rbx
+;   cmpq %r15, %r14
+;   jae 0x4e5
+; block21: ; offset 0x4dd
+;   movq %r14, %rax
+;   jmp 0x4b7
+; block22: ; offset 0x4e5
+;   movq %r14, %rax
+;   movq %r15, %r11
+;   jmp 0x38
+; block23: ; offset 0x4f0
+;   movq 0x20(%rdi, %rsi), %r12 ; trap: heap_oob
+;   leaq (%r12, %r9), %r14
+;   movq %r14, 0x20(%rdi, %r12) ; trap: heap_oob
+;   imulq %rcx, %r14
+;   xorq %rbx, %r14
+;   imulq %rbx, %r14
+;   xorq %rax, %r14
+;   movq %rax, %r12
+;   xorq (%rdi, %r14), %r12 ; trap: heap_oob
+;   movq %rdx, %r13
+;   xorq 8(%rdi, %r12), %r13 ; trap: heap_oob
+;   movq %r10, %r12
+;   xorq 0x10(%rdi, %r13), %r12 ; trap: heap_oob
+;   movq %r8, %r13
+;   xorq 0x18(%rdi, %r12), %r13 ; trap: heap_oob
+;   xorq 0x20(%rdi, %r13), %rsi ; trap: heap_oob
+;   movq %r9, %r12
+;   xorq 0x28(%rdi, %rsi), %r12 ; trap: heap_oob
+;   movq %r12, %rsi
+; block24: ; offset 0x53b
+;   leaq (%rax, %rdx), %r12
+;   leaq 4(%r11), %r13
+;   addq %r10, %rdx
+;   addq %r8, %r10
+;   addq %rsi, %r8
+;   addq %r9, %rsi
+;   addq %rcx, %r9
+;   addq %rbx, %rcx
+;   addq %rax, %rbx
+;   cmpq %r13, %r12
+;   jae 0x569
+; block25: ; offset 0x561
+;   movq %r12, %rax
+;   jmp 0x53b
+; block26: ; offset 0x569
+;   movq %r12, %rax
+;   movq %r13, %r11
+;   jmp 0x38
+; block27: ; offset 0x574
+;   movq 0x18(%rdi, %r8), %r13 ; trap: heap_oob
+;   leaq (%r13, %rsi), %r12
+;   movq %r12, 0x18(%rdi, %r13) ; trap: heap_oob
+;   imulq %r9, %r12
+;   xorq %rcx, %r12
+;   imulq %rcx, %r12
+;   xorq %rbx, %r12
+;   movq %rbx, %r13
+;   xorq (%rdi, %r12), %r13 ; trap: heap_oob
+;   movq %rax, %r12
+;   xorq 8(%rdi, %r13), %r12 ; trap: heap_oob
+;   movq %rdx, %r13
+;   xorq 0x10(%rdi, %r12), %r13 ; trap: heap_oob
+;   movq %r10, %r12
+;   xorq 0x18(%rdi, %r13), %r12 ; trap: heap_oob
+;   xorq 0x20(%rdi, %r12), %r8 ; trap: heap_oob
+;   movq %rsi, %r12
+;   xorq 0x28(%rdi, %r8), %r12 ; trap: heap_oob
+;   movq %r12, %r8
+; block28: ; offset 0x5c0
+;   leaq (%rax, %rdx), %r12
+;   leaq 8(%r11), %r13
+;   addq %r10, %rdx
+;   addq %r8, %r10
+;   addq %rsi, %r8
+;   addq %r9, %rsi
+;   addq %rcx, %r9
+;   addq %rbx, %rcx
+;   addq %rax, %rbx
+;   cmpq %r13, %r12
+;   jae 0x5ee
+; block29: ; offset 0x5e6
+;   movq %r12, %rax
+;   jmp 0x5c0
+; block30: ; offset 0x5ee
+;   movq %r12, %rax
+;   movq %r13, %r11
+;   jmp 0x38
+; block31: ; offset 0x5f9
+;   movq 0x10(%rdi, %r10), %r13 ; trap: heap_oob
+;   leaq (%r13, %r8), %r12
+;   movq %r12, 0x10(%rdi, %r13) ; trap: heap_oob
+;   imulq %rsi, %r12
+;   xorq %r9, %r12
+;   imulq %r9, %r12
+;   xorq %rcx, %r12
+;   movq %rcx, %r13
+;   xorq (%rdi, %r12), %r13 ; trap: heap_oob
+;   movq %rbx, %r12
+;   xorq 8(%rdi, %r13), %r12 ; trap: heap_oob
+;   movq %rax, %r13
+;   xorq 0x10(%rdi, %r12), %r13 ; trap: heap_oob
+;   movq %rdx, %r12
+;   xorq 0x18(%rdi, %r13), %r12 ; trap: heap_oob
+;   xorq 0x20(%rdi, %r12), %r10 ; trap: heap_oob
+;   movq %r8, %r12
+;   xorq 0x28(%rdi, %r10), %r12 ; trap: heap_oob
+;   movq %r12, %r10
+; block32: ; offset 0x645
+;   leaq (%rax, %rdx), %r12
+;   leaq 4(%r11), %r13
+;   addq %r10, %rdx
+;   addq %r8, %r10
+;   addq %rsi, %r8
+;   addq %r9, %rsi
+;   addq %rcx, %r9
+;   addq %rbx, %rcx
+;   addq %rax, %rbx
+;   cmpq %r13, %r12
+;   jae 0x673
+; block33: ; offset 0x66b
+;   movq %r12, %rax
+;   jmp 0x645
+; block34: ; offset 0x673
+;   movq %r12, %rax
+;   movq %r13, %r11
+;   jmp 0x38
+; block35: ; offset 0x67e
+;   movq 8(%rdi, %rdx), %r13 ; trap: heap_oob
+;   leaq (%r13, %r10), %r12
+;   movq %r12, 8(%rdi, %r13) ; trap: heap_oob
+;   imulq %r8, %r12
+;   xorq %rsi, %r12
+;   imulq %rsi, %r12
+;   xorq %r9, %r12
+;   movq %r9, %r13
+;   xorq (%rdi, %r12), %r13 ; trap: heap_oob
+;   movq %rcx, %r12
+;   xorq 8(%rdi, %r13), %r12 ; trap: heap_oob
+;   movq %rbx, %r13
+;   xorq 0x10(%rdi, %r12), %r13 ; trap: heap_oob
+;   movq %rax, %r12
+;   xorq 0x18(%rdi, %r13), %r12 ; trap: heap_oob
+;   xorq 0x20(%rdi, %r12), %rdx ; trap: heap_oob
+;   movq %r10, %r12
+;   xorq 0x28(%rdi, %rdx), %r12 ; trap: heap_oob
+;   movq %r12, %rdx
+; block36: ; offset 0x6ca
+;   leaq (%rax, %rdx), %r12
+;   leaq 8(%r11), %r13
+;   addq %r10, %rdx
+;   addq %r8, %r10
+;   addq %rsi, %r8
+;   addq %r9, %rsi
+;   addq %rcx, %r9
+;   addq %rbx, %rcx
+;   addq %rax, %rbx
+;   cmpq %r13, %r12
+;   jae 0x6f8
+; block37: ; offset 0x6f0
+;   movq %r12, %rax
+;   jmp 0x6ca
+; block38: ; offset 0x6f8
+;   movq %r12, %rax
+;   movq %r13, %r11
+;   jmp 0x38
+; block39: ; offset 0x703
+;   movq (%rdi, %rax), %r13 ; trap: heap_oob
+;   leaq (%r13, %rdx), %r12
+;   movq %r12, (%rdi, %r13) ; trap: heap_oob
+;   imulq %r10, %r12
+;   xorq %r8, %r12
+;   imulq %r8, %r12
+;   xorq %rsi, %r12
+;   movq %rsi, %r13
+;   xorq (%rdi, %r12), %r13 ; trap: heap_oob
+;   movq %r9, %r12
+;   xorq 8(%rdi, %r13), %r12 ; trap: heap_oob
+;   movq %rcx, %r13
+;   xorq 0x10(%rdi, %r12), %r13 ; trap: heap_oob
+;   movq %rbx, %r12
+;   xorq 0x18(%rdi, %r13), %r12 ; trap: heap_oob
+;   xorq 0x20(%rdi, %r12), %rax ; trap: heap_oob
+;   movq %rdx, %r13
+;   xorq 0x28(%rdi, %rax), %r13 ; trap: heap_oob
+; block40: ; offset 0x74a
+;   leaq (%r13, %rdx), %rax
+;   leaq 4(%r11), %r12
+;   addq %r10, %rdx
+;   addq %r8, %r10
+;   addq %rsi, %r8
+;   addq %r9, %rsi
+;   addq %rcx, %r9
+;   addq %rbx, %rcx
+;   addq %r13, %rbx
+;   cmpq %r12, %rax
+;   jae 0x779
+; block41: ; offset 0x771
+;   movq %rax, %r13
+;   jmp 0x74a
+; block42: ; offset 0x779
+;   movq %r12, %r11
+;   jmp 0x38
+; block43: ; offset 0x781
+;   xorq %rdx, %rax
+;   xorq %r10, %rax
+;   xorq %r8, %rax
+;   xorq %rsi, %rax
+;   xorq %r9, %rax
+;   xorq %rcx, %rax
+;   xorq %rbx, %rax
+;   movq (%rsp), %rbx
+;   movq 8(%rsp), %r12
+;   movq 0x10(%rsp), %r13
+;   movq 0x18(%rsp), %r14
+;   movq 0x20(%rsp), %r15
+;   movq %rbp, %rsp
+;   popq %rbp
+;   retq
+
