@@ -1,0 +1,19 @@
+diff --git a/cranelift/codegen/src/machinst/vcode.rs b/cranelift/codegen/src/machinst/vcode.rs
+index 7732e534..16f25454 100644
+--- a/cranelift/codegen/src/machinst/vcode.rs
++++ b/cranelift/codegen/src/machinst/vcode.rs
+@@ -800,7 +800,13 @@ impl<I: VCodeInst> VCode<I> {
+                             I::canonical_type_for_rc(from.class()),
+                         ),
+                         (Some(from), None) => {
+-                            self.abi.gen_spill(to.as_stack().unwrap(), RealReg::from(from))
++                            let spill =
++                                self.abi.gen_spill(to.as_stack().unwrap(), RealReg::from(from));
++                            // Experiment: store twice, to see what one store costs.
++                            if std::env::var_os("GREENT_CRANELIFT_DUP_SPILL").is_some() {
++                                copies.push((spill.clone(), srcloc));
++                            }
++                            spill
+                         }
+                         (None, Some(to)) => self.abi.gen_reload(
+                             Writable::from_reg(RealReg::from(to)),

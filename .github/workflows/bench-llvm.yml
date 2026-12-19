@@ -45,6 +45,10 @@ jobs:
           - { os: ubuntu-24.04, shard: 10, wasi_sdk: x86_64-linux, wasi_sdk_sha256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
           - { os: ubuntu-24.04, shard: 11, wasi_sdk: x86_64-linux, wasi_sdk_sha256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
           - { os: ubuntu-24.04, shard: 12, wasi_sdk: x86_64-linux, wasi_sdk_sha256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
+          - { os: ubuntu-24.04-arm, shard: 1, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
+          - { os: ubuntu-24.04-arm, shard: 2, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
+          - { os: ubuntu-24.04-arm, shard: 3, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
+          - { os: ubuntu-24.04-arm, shard: 4, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 340
     env:
@@ -61,13 +65,10 @@ jobs:
         run: |
           git submodule update --init --depth 1 vendor/wasmtime-src
           patch -d vendor/wasmtime-src -p1 < exp/shift.patch
-          patch -d vendor/wasmtime-src -p1 < exp/x64-sub-lea.patch
+          patch -d vendor/wasmtime-src -p1 < exp/dup-spill.patch
 
       - name: Build greent
         run: cargo build --release --locked
-
-      - name: Build the Sightglass runner
-        run: cd exp/sg && cargo build --release --locked
 
       - name: Download wasi-sdk
         env:
@@ -89,11 +90,3 @@ jobs:
           set -o pipefail
           echo "### ${{ matrix.os }}" >> "$GITHUB_STEP_SUMMARY"
           scripts/bench-ci.py
-
-      - name: Measure Sightglass
-        shell: bash
-        run: |
-          set -o pipefail
-          git clone -q https://github.com/bytecodealliance/sightglass.git "$RUNNER_TEMP/sightglass"
-          git -C "$RUNNER_TEMP/sightglass" checkout -q f0d2040f4b1c521be5b763241f5c3b1146efff97
-          SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass" python3 exp/measure.py | tee -a "$GITHUB_STEP_SUMMARY"
