@@ -1,7 +1,7 @@
-"""Sightglass: time with old array addresses, over 16 code positions."""
+"""Sightglass: time with self-inlining off, over 16 code positions."""
 import json, math, os, random, statistics as st, subprocess, sys, time
 G, SG = os.environ["SGBIN"], os.environ["SIGHTGLASS"] + "/benchmarks"
-V = {"main": {}, "main again": {}, "ARRAY_ADDR": {"GREENT_CRANELIFT_ARRAY_ADDR": "0"}}
+V = {"main": {}, "main again": {}, "INLINE_SELF": {"GREENT_CRANELIFT_INLINE_SELF": "0"}}
 N = list(V)[1:]
 P = range(16)
 SHARD = int(os.environ.get("SHARD", "1"))
