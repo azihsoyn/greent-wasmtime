@@ -325,7 +325,7 @@ Apple M5 Pro, one worker, Cranelift:
 - `GREENT_CRANELIFT_EDGE_SINK`: QuickJS's dispatch materialized JS_UNDEFINED (`0x3_0000_0000`) and stored it to a stack slot on every dispatch, because one of its ~250 targets takes it as a block argument and lowering defines every block-call argument in the predecessor. Constant and single-use integer ALU arguments of a critical edge are now lowered in the edge block.
 - `GREENT_CRANELIFT_SMALL_BR_TABLE`: a `br_table` whose targets form at most 3 runs before the default becomes compares and branches instead of a jump table (indirect branches in qjs: 852 to 457; LLVM: 393). All ISAs.
 - `GREENT_CRANELIFT_CMP_CONST` (aarch64): compare against the neighbouring constant when it is cheaper to materialize (`x >= 0xfffffff700000000` becomes `x > 0xfffffff6ffffffff`, one `movn`).
-- `GREENT_CRANELIFT_MASK_CMP`: `(x & -(1<<s)) cmp k` becomes `(x >> s) cmp (k >> s)` when `k >> s < 4096`.
+- `GREENT_CRANELIFT_MASK_CMP`: `(x & -(1<<s)) cmp k` became `(x >> s) cmp (k >> s)` when `k >> s < 4096` (removed on 2026-12-19, below).
 - `GREENT_CRANELIFT_CMN` (aarch64): compares against `-n` use `cmn #n`.
 - `GREENT_CRANELIFT_LICM_MAX_BLOCKS=N` (off by default): hoist nothing out of loops with more than N blocks.
 
@@ -429,7 +429,7 @@ Numbers are the increase with the change off (+ means the change saves).
 
 | change | Sightglass x86_64 | Sightglass arm64 | QuickJS instructions, 2 runs (arm64) | verdict |
 | --- | ---: | ---: | ---: | --- |
-| EDGE_SINK | +0.85% | +0.91% | +4.83%, +3.15% | fewer instructions broadly, but no measurable difference in time (2026-12-18, below) |
+| EDGE_SINK | +0.85% | +0.91% | +4.83%, +3.15% | fewer instructions broadly; saves 1–2% of QuickJS's time (2026-12-18, below) |
 | EPILOGUE_ADD (x64) | +0.32% | — | — | helps broadly (same as upstream #15674) |
 | STACK_SLACK (aarch64) | — | +0.34% | +0.32%, +0.64% | helps broadly |
 | CMP_CONST (aarch64) | — | −0.00% | +1.76%, +1.30% | helps QuickJS |
@@ -443,7 +443,7 @@ Numbers are the increase with the change off (+ means the change saves).
 
 With all of them off, Sightglass executes +1.32% instructions on x86_64 and +0.87% on arm64.
 
-- Nothing was removed then (TEST_BAND was, on 2026-12-19). DUP_RETURN does nothing for Sightglass but helps recursion through small functions, the shape of Ayu's benchmarks. TEST_BAND and LSE_SWP only remove instructions where they apply and add none.
+- Nothing was removed then (TEST_BAND and MASK_CMP were, on 2026-12-19). DUP_RETURN does nothing for Sightglass but helps recursion through small functions, the shape of Ayu's benchmarks. TEST_BAND and LSE_SWP only remove instructions where they apply and add none.
 - arm64 cycles move by a few percent even when instructions barely do: with CMN off, zstd took 3.5% fewer cycles, but on the M5, interleaved, turning it off was not faster (zstd +5.8%, QuickJS +1.2%, load around 8). That looks like a change in code layout, so cycles were used only for the change that does not save instructions (ONE_SP).
 - The x86_64 runners have no counters and their times vary a lot (zstd -T1 was 3–9% slower with any change off), so they were not used for the verdicts.
 
@@ -474,7 +474,7 @@ Formulas tried and not used:
 
 ## Fewer instructions is not always faster (2026-12-18)
 
-This is the time EDGE_SINK makes. Turned off, QuickJS's typescript executes 3.02% more instructions but takes −0.49% [−1.11, +0.33] time; raytrace executes 2.23% more and takes +0.43% [−0.54, +1.13]. Neither difference is measurable. It stays on by default, but it cannot be called a speedup. From now on changes are judged by time as well as instructions.
+This is the time EDGE_SINK makes. Turned off, QuickJS's typescript executes 3.02% more instructions but takes −0.49% [−1.11, +0.33] time; raytrace executes 2.23% more and takes +0.43% [−0.54, +1.13]. Neither difference is measurable with one code position. Averaged over eight, with REGALLOC_USES on, turning it off costs +1.24% (typescript) and +1.77% (raytrace) time on x86_64, and +2.37% and +1.64% on arm64, so it is a speedup. From now on changes are judged by time as well as instructions.
 
 Moving the code alone changes the time too: with 0 to 3 nops at the start of every function, the cycles of shootout-sieve, shootout-switch and wat-bytecode-interp varied by around 11%. Small differences should be compared over several positions.
 
@@ -553,6 +553,26 @@ Largest gains: libsodium-hash3 +5.0%, hex-simd +4.8% (arm64), keygen +2.2–2.5%
 | Sightglass, cycles, arm64 (same; mean of 28 programs without hex-simd) | −0.26% [−1.16, +0.41] | −0.17% [−0.76, +0.36] |
 
 The instructions they saved (the table above) did not show up in cycles: with `REMAT_LOOP_EXIT` off, libsodium-hash3 executes 5% more instructions and takes +0.4% cycles. hex-simd cannot be judged, as it varies by 5% with the same settings. On x86_64, Sightglass was only measured in instructions.
+
+### MASK_CMP removed (2026-12-19)
+
+`GREENT_CRANELIFT_MASK_CMP` (compare high bits by shifting instead of masking) is gone too: it saved 0.4% of QuickJS's instructions but made it slower on x86_64. Change in time with it off (− means it was slowing the program down; CI runners, mean over eight code positions, then mean ± standard error over the runners):
+
+| | QuickJS typescript | QuickJS raytrace | zstd -T1 |
+| --- | ---: | ---: | ---: |
+| x86_64 (12 runners, 5 CPU models) | −1.25% ±0.17 | −1.40% ±0.16 | −0.35% ±0.43 |
+| the same settings against themselves | −0.19% ±0.11 | +0.27% ±0.18 | −0.39% ±0.33 |
+| arm64 (4 runners) | +0.23% ±0.25 | +0.27% ±0.04 | −0.55% ±0.95 |
+| the same settings against themselves | −0.13% ±0.12 | 0.00% ±0.02 | −0.23% ±1.44 |
+
+On arm64 it saved about 0.25%, which is not worth a patch.
+
+JUMP_THREADING was measured in the same runs and stays. With MASK_CMP on, QuickJS on x86_64 looked about 1% slower with it; without MASK_CMP it is not. Change in time with JUMP_THREADING off, MASK_CMP off on both sides (+ means it helps). The JSON programs read and write an array of 400 structs 30,000 times with Ayu's `std/json`:
+
+| | Ayu JSON read | Ayu JSON write | QuickJS typescript | QuickJS raytrace | zstd -T1 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| x86_64 (12 runners) | +26.73% ±0.81 | +6.44% ±0.15 | +0.03% ±0.26 | +0.77% ±0.16 | +0.06% ±0.40 |
+| arm64 (4 runners) | +13.70% ±0.01 | +4.91% ±0.01 | +3.19% ±0.03 | +3.10% ±0.37 | −0.19% ±0.52 |
 
 ## Cranelift for the first run, LLVM for the next ones (`GREENT_TIER`, 2026-12-18)
 
