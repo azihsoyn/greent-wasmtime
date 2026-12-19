@@ -384,6 +384,29 @@ Increase in time with it off (+ means it helps; CI runners, mean over 16 code po
 - Nearly all of the effect on the mean is keccak's. No other program changes by more than the noise.
 - x86_64 without BMI1 was not measured.
 
+## Addresses of GC array elements (2026-12-20)
+
+`patches/wasmtime-gc-array-addr.patch`, `GREENT_CRANELIFT_ARRAY_ADDR` (`=0` turns it off). For each access to an array's element, Wasmtime compares the index with the length, then computes the size of the whole array (`element size × length + header`), checking for overflow, to find the element. When the GC heap's reservation and guard cover every 32-bit index, no index can leave them. The size and its checks are then dropped, and the element's place is computed with wrapping 32-bit arithmetic. The index is still compared with the length.
+
+Increase in time with it off (+ means it helps; CI runners, mean over 16 code positions, then mean ± standard error over the runners):
+
+| | x86_64 (12 runners) | same settings | arm64 (4 runners) | same settings |
+| --- | ---: | ---: | ---: | ---: |
+| ocaml-raytrace | +48.47% ±1.47 | +2.97% | +36.92% ±1.85 | +0.05% |
+| java-navier-stokes | +23.58% ±1.64 | +0.56% | +14.44% ±0.53 | +0.01% |
+| dart-deltablue | +9.17% ±0.54 | +3.13% | +8.63% ±0.67 | +0.09% |
+| kotlin-richards | +4.00% ±0.58 | +1.30% | +4.44% ±0.33 | +0.02% |
+| splay | +1.00% ±0.32 | +0.40% | +1.16% ±0.43 | +0.57% |
+| hoot-earley-boyer | +0.53% ±0.27 | −0.04% | +0.80% ±0.09 | +0.09% |
+| starlingmonkey-markdown | −1.97% ±1.06 | +0.25% | +0.03% ±0.03 | +0.16% |
+| zstd -T1 | −0.12% ±0.14 | −0.03% | −0.22% ±0.31 | +0.19% |
+| QuickJS typescript | −0.01% ±0.10 | −0.01% | −0.05% ±0.03 | −0.05% |
+| QuickJS raytrace | +0.10% ±0.08 | +0.12% | +0.05% ±0.03 | −0.00% |
+| mean of Sightglass's 29 programs | +3.25% ±0.15 | +1.16% | +2.28% ±0.06 | −0.01% |
+
+- It only helps programs that use GC arrays. Other code does not change.
+- A corrupt array length is no longer detected here. An access that uses one still stays within the GC heap's reservation and guard.
+
 ## Cranelift code generation fixes (2026-12-06)
 
 `patches/wasmtime-cranelift-codegen.patch`. Each change has an environment variable to turn it off (`=0`) for comparison.
