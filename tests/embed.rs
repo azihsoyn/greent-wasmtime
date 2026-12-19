@@ -271,17 +271,24 @@ const WAITQUEUE: &str = r#"
 
 #[test]
 fn waitqueue_notify_wakes_threads_waiting_on_a_global() {
-    // One worker: each spawned thread parks on the queue before main runs
-    // again, so every wait returns 0 (notified) and the notify wakes all.
+    // The flag stays 0, so every wait ends by a notify and returns 0. A thread
+    // can lose its worker between announcing itself and waiting, so main
+    // notifies until it has woken all three.
     let wat = module(&format!(
         r#"{WAITQUEUE}
-  (func (export "main") (result i32 i32)
+  (func (export "main") (result i32 i32) (local $woken i32)
     (drop (call $spawn (i32.const 0)))
     (drop (call $spawn (i32.const 0)))
     (drop (call $spawn (i32.const 0)))
     (call $wait_arrived (i32.const 3))
-    (global.atomic.set seqcst $flag (i32.const 1))
-    (waitqueue.notify (global.get $q) (i32.const -1))
+    (loop $again
+      (local.set $woken (i32.add (local.get $woken)
+        (waitqueue.notify (global.get $q) (i32.const -1))))
+      (if (i32.lt_u (local.get $woken) (i32.const 3))
+        (then
+          (drop (memory.atomic.wait32 (i32.const 12) (i32.const 0) (i64.const 1000000)))
+          (br $again))))
+    (local.get $woken)
     (call $wait_count (i32.const 3))
     (i32.atomic.load (i32.const 8)))
 "#
