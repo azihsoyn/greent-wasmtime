@@ -318,6 +318,27 @@ Apple M5 Pro, one worker, Cranelift:
 - The gain is only the one `b` per bytecode. Unlike LLVM (-3-5%), the copied dispatch keeps Cranelift's extra work: a constant stored to the stack and addresses computed whether the handler needs them or not.
 - Left off by default: about 1% for a 1,000-line patch to Cranelift's emission, on aarch64 only. `scripts/wasmtime-wast.sh` was not run with it on.
 
+### On x86_64 too (2026-12-19)
+
+The same change now works on x86_64, also on by default. QuickJS's interpreter function goes from 9 indirect jumps to 419 and grows by 20% (the whole module by 2%).
+
+Increase in time with it off (+ means it helps; CI runners, mean over eight code positions, then mean ± standard error over the runners):
+
+| | x86_64 (12 runners) | arm64 (4 runners) |
+| --- | ---: | ---: |
+| wat-bytecode-interp | +45.69% ±8.56 | +26.95% ±5.51 |
+| starlingmonkey-markdown | +4.45% ±0.95 | +0.86% ±0.26 |
+| shootout-switch | +3.51% ±0.64 | +0.52% ±0.76 |
+| rust-wasmprinter | +2.24% ±0.73 | −0.02% ±0.04 |
+| QuickJS typescript | +1.12% ±0.44 | +1.21% ±0.03 |
+| QuickJS raytrace | +0.11% ±0.28 | +0.48% ±0.02 |
+| mean of Sightglass's 29 programs | +2.06% ±0.32 | +0.97% ±0.21 |
+| the same settings against themselves | +0.16% ±0.08 | −0.03% ±0.04 |
+
+- It depends on the CPU. wat-bytecode-interp gains 18–21% on an AMD EPYC 9V74, 42–49% on Intel Xeons (6975P-C, 8573C) and 132% on an EPYC 7763 (one runner). QuickJS's typescript gains 2–4% on the two EPYCs and between −0.6% and +0.9% elsewhere.
+- No program got clearly slower. The largest loss, ocaml-raytrace (−0.63% ±0.29 on x86_64), is noise: none of its functions changes size.
+- `isa/x64/threaded-dispatch.clif` (in the patch) checks the copies, and `tests/threaded_dispatch.rs` that every opcode reaches its handler.
+
 ## Cranelift code generation fixes (2026-12-06)
 
 `patches/wasmtime-cranelift-codegen.patch`. Each change has an environment variable to turn it off (`=0`) for comparison.
