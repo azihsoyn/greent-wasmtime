@@ -1,0 +1,42 @@
+diff --git a/src/ion/process.rs b/src/ion/process.rs
+index 251083d..9ac7ec6 100644
+--- a/src/ion/process.rs
++++ b/src/ion/process.rs
+@@ -345,8 +345,10 @@ impl<'a, F: Function> Env<'a, F> {
+             }
+         } else {
+             let mut total = SpillWeight::zero();
++            let mut num_uses = 0;
+             for entry in &self.ctx.bundles[bundle].ranges {
+                 let range_data = &self.ctx.ranges[entry.index];
++                num_uses += range_data.uses.len();
+                 trace!(
+                     "  -> uses spill weight: +{:?}",
+                     range_data.uses_spill_weight()
+@@ -355,7 +357,8 @@ impl<'a, F: Function> Env<'a, F> {
+             }
+ 
+             if self.ctx.bundles[bundle].prio > 0 {
+-                let final_weight = (total.to_f32() as u32) / self.ctx.bundles[bundle].prio;
++                let total = total.to_f32() * many_uses_factor(num_uses);
++                let final_weight = (total as u32) / self.ctx.bundles[bundle].prio;
+                 trace!(
+                     " -> dividing by prio {}; final weight {}",
+                     self.ctx.bundles[bundle].prio,
+@@ -1607,3 +1610,16 @@ fn minimal_range_for_use(u: &Use) -> CodeRange {
+         },
+     }
+ }
++
++/// The factor on the spill weight of a bundle with `num_uses` uses.
++///
++/// Dividing by the bundle's length makes a value that is used all over a large
++/// function lose its register to any short bundle in a loop, and then it is
++/// reloaded at each of its uses. Bundles with few uses keep their weight; above
++/// that, the factor grows with the square of the number of uses.
++fn many_uses_factor(num_uses: usize) -> f32 {
++    const FEW_USES: f32 = 50.0;
++    const MAX_FACTOR: f32 = 1024.0;
++    let x = (num_uses as f32 / FEW_USES).max(1.0);
++    (x * x).min(MAX_FACTOR)
++}

@@ -15,18 +15,36 @@ defaults:
 env:
   RUST_TOOLCHAIN: "1.98.0"
   WASMTIME_REV: f9b3f08fc6fc8ecc536287bbc6797af7f49d5563
+  REGALLOC2_REV: aa0144fa9a0d9a7b469ee9b5684c6fa0689e0fd9
   SIGHTGLASS_REV: f0d2040f4b1c521be5b763241f5c3b1146efff97
 
 jobs:
   upstream:
-    name: ${{ matrix.what }} (${{ matrix.os }})
+    name: ${{ matrix.what }} ${{ matrix.shard }} (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm]
-        what: [sightglass, quickjs]
-        exclude: # too noisy to tell anything
-          - { os: ubuntu-24.04, what: sightglass }
+        include:
+          - { os: ubuntu-24.04, what: sightglass, shard: 1 }
+          - { os: ubuntu-24.04, what: sightglass, shard: 2 }
+          - { os: ubuntu-24.04, what: sightglass, shard: 3 }
+          - { os: ubuntu-24.04, what: sightglass, shard: 4 }
+          - { os: ubuntu-24.04, what: sightglass, shard: 5 }
+          - { os: ubuntu-24.04, what: sightglass, shard: 6 }
+          - { os: ubuntu-24.04, what: sightglass, shard: 7 }
+          - { os: ubuntu-24.04, what: sightglass, shard: 8 }
+          - { os: ubuntu-24.04, what: sightglass, shard: 9 }
+          - { os: ubuntu-24.04, what: sightglass, shard: 10 }
+          - { os: ubuntu-24.04, what: sightglass, shard: 11 }
+          - { os: ubuntu-24.04, what: sightglass, shard: 12 }
+          - { os: ubuntu-24.04-arm, what: sightglass, shard: 1 }
+          - { os: ubuntu-24.04-arm, what: sightglass, shard: 2 }
+          - { os: ubuntu-24.04-arm, what: sightglass, shard: 3 }
+          - { os: ubuntu-24.04-arm, what: sightglass, shard: 4 }
+          - { os: ubuntu-24.04, what: quickjs, shard: 1 }
+          - { os: ubuntu-24.04, what: quickjs, shard: 2 }
+          - { os: ubuntu-24.04-arm, what: quickjs, shard: 1 }
+          - { os: ubuntu-24.04-arm, what: quickjs, shard: 2 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 340
     steps:
@@ -41,10 +59,11 @@ jobs:
           cd wasmtime
           git fetch -q --depth 1 https://github.com/bytecodealliance/wasmtime.git "$WASMTIME_REV"
           git checkout -q FETCH_HEAD
-          curl -fsSL -o ra.tgz https://static.crates.io/crates/regalloc2/regalloc2-0.15.4.crate
-          echo "f96f9aafc8017a29aac9910047746450f7379d9e9bb9c7dae1cf6ff925aac4e0  ra.tgz" | sha256sum -c -
-          tar -xf ra.tgz && mv regalloc2-0.15.4 regalloc2
-          patch -p1 < ../regalloc2.patch
+          git init -q regalloc2
+          git -C regalloc2 fetch -q --depth 1 https://github.com/bytecodealliance/regalloc2.git "$REGALLOC2_REV"
+          git -C regalloc2 checkout -q FETCH_HEAD
+          git -C regalloc2 apply ../../upstream-213.patch
+          python3 ../switch.py
           patch -p1 < ../shift.patch
           cd ../sg
           cargo build --release --locked
@@ -72,6 +91,7 @@ jobs:
       - name: Measure
         env:
           WHAT: ${{ matrix.what }}
+          SHARD: ${{ matrix.shard }}
         run: |
           export SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass" QJSDIR="$RUNNER_TEMP/qjs"
           { echo "### $WHAT, $(uname -m)"; python3 exp/measure.py "$WHAT"; } | tee -a "$GITHUB_STEP_SUMMARY"

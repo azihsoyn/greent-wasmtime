@@ -1,17 +1,18 @@
 """measure.py sightglass|quickjs: time on upstream Wasmtime main with each allocator change, over 8 code positions."""
-import math, os, random, statistics as st, subprocess, sys, time
+import json, math, os, random, statistics as st, subprocess, sys, time
 G, SG, Q = os.environ["SGBIN"], os.environ["SIGHTGLASS"] + "/benchmarks", os.environ["QJSDIR"]
-o = lambda f, u: {"GREENT_CRANELIFT_REGALLOC_FREQ": f, "GREENT_CRANELIFT_REGALLOC_USES": u}
-V = {"main": o("0", "0"), "main again": o("0", "0"), "#213": o("0", "1"), "both": o("1", "1"), "both, switches only": o("2", "1")}
+o = lambda u: {"GREENT_CRANELIFT_REGALLOC_USES": u}
+V = {"main": o("0"), "main again": o("0"), "#213": o("1")}
 N = list(V)[1:]
 P = range(8)
-rnd = random.Random(1)
+SHARD = int(os.environ.get("SHARD", "1"))
+rnd = random.Random(SHARD)
 suite = [l.strip() for l in open(SG + "/default.suite") if l.strip() and l[0] != "#"]
 if sys.argv[1] == "sightglass":
-    W, ROUNDS = {w: f"{SG}/{w}" for w in suite}, 2
+    W, ROUNDS = {w: f"{SG}/{w}" for w in suite}, 4
 else:
     W, ROUNDS = {"qjs typescript": f"{Q}/qjs.wasm@--script@ts-fixed.js@2", "qjs raytrace": f"{Q}/qjs.wasm@--script@rt-fixed.js@40",
-                 "tinygo-regex": f"{SG}/tinygo/tinygo-regex.wasm", "tinygo-json": f"{SG}/tinygo/tinygo-json.wasm"}, 4
+                 "tinygo-regex": f"{SG}/tinygo/tinygo-regex.wasm", "tinygo-json": f"{SG}/tinygo/tinygo-json.wasm"}, 6
 
 
 def run(w, v, s, **k):
@@ -38,6 +39,7 @@ for name, w in W.items():
         rnd.shuffle(ks)
         for k in ks:
             r[k].append(run(w, *k))
+    print("RAW", json.dumps({"shard": SHARD, "arch": os.uname().machine, "p": name, "t": {v: [r[v, s] for s in P] for v in V}}), flush=True)
     d = {v: [(min(r[v, s]) / min(r["main", s]) - 1) * 100 for s in P] for v in N}
     for v in N:
         means[v].append(st.mean(d[v]))
@@ -52,6 +54,7 @@ for name, w in C.items():
     for _ in range(3):
         for v in rnd.sample(list(V), len(V)):
             r[v].append(run(w, v, 0, COMPILE="3"))
+    print("RAWC", json.dumps({"shard": SHARD, "arch": os.uname().machine, "p": name, "t": r}), flush=True)
     x = {v: (min(r[v]) / min(r["main"]) - 1) * 100 for v in N}
     for v in N:
         means[v].append(x[v])
