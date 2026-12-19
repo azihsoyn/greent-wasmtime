@@ -24,8 +24,10 @@ fn reads(n: Int, text: String, acc: Int) -> Int = if n == 0 { acc } else { reads
 
 fn writes(n: Int, xs: Array[Todo], acc: Int) -> Int = if n == 0 { acc } else { writes(n - 1, xs, acc + json.write(xs).len()) }
 
+fn many(n: Int, text: String, acc: Int) -> Int = if n == 0 { acc } else { many(n - 1, text, acc + reads(300, text, 0)) }
+
 pub fn main() with Stdio {
   let xs = items(400, [])
   let text = json.write(xs)
-  print("${text.len()} ${reads(30000, text, 0)}")
+  print("${text.len()} ${many(100, text, 0)}")
 }
