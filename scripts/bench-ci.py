@@ -114,9 +114,9 @@ def variants():
 # each off, per architecture (the others do not touch its code).
 SWITCHES = {
     "x86_64": ["EDGE_SINK", "SMALL_BR_TABLE", "DUP_RETURN", "EPILOGUE_ADD",
-               "REGALLOC_FREQ", "REGALLOC_USES", "THREADED", "LOOP_ROTATE"],
+               "REGALLOC_FREQ", "REGALLOC_USES", "THREADED"],
     "aarch64": ["EDGE_SINK", "SMALL_BR_TABLE", "DUP_RETURN", "CMP_CONST", "CMN",
-                "ONE_SP", "LSE_SWP", "STACK_SLACK", "REGALLOC_FREQ", "REGALLOC_USES", "THREADED", "LOOP_ROTATE"],
+                "ONE_SP", "LSE_SWP", "STACK_SLACK", "REGALLOC_FREQ", "REGALLOC_USES", "THREADED"],
 }
 
 
@@ -148,6 +148,35 @@ def run(cmd, env, perf):
         if len(f) > 2 and f[0].isdigit() and f[2].startswith(("instructions", "cycles")):
             r[f[2].split(":")[0]] = int(f[0])
     return r
+
+
+def positions(rounds):
+    """QuickJS and zstd with and-not splitting back on, over `rounds` code positions; raw times go to the log."""
+    import json, platform, random
+    build()
+    print(subprocess.run("lscpu | grep 'Model name'", shell=True, capture_output=True, text=True).stdout, flush=True)
+    shard = int(os.environ["SHARD"])
+    rnd = random.Random(shard)
+    off = {"main": [], "main again": [], "AND_NOT": ["AND_NOT"]}
+    work = [(f"qjs {n}", [G, "--dir", ".", f"{B}/qjs-switch.wasm", "--script", js, i])
+            for n, js, i in (("typescript", "ts-fixed.js", "2"), ("raytrace", "rt-fixed.js", "40"))]
+    work.append(("zstd -T1", [G, "--dir", f"{B}::/b", f"{ROOT}/guests/zstd/out/zstd.wasm", "-q", "-f", "-12", "-c", "-T1", "/b/zstd-in"]))
+
+    def env(n, r):
+        return {"GREENT_LLVM": "false", "GREENT_TIER": "false", "GREENT_CRANELIFT_SHIFT": str(r),
+                **{f"GREENT_CRANELIFT_{x}": "0" for x in off[n]}}
+    res = {b: {n: [[] for _ in range(rounds)] for n in off} for b, _ in work}
+    for r in range(rounds):
+        for n in off:  # fills the compile cache
+            for _, cmd in work:
+                run(cmd, env(n, r), False)
+        todo = [(b, n, cmd) for b, cmd in work for n in off] * 2
+        rnd.shuffle(todo)
+        for b, n, cmd in todo:
+            res[b][n][r].append(run(cmd, env(n, r), False)["time"])
+        print(f"position {r + 1}/{rounds} done", flush=True)
+    for b in res:
+        print("RAW", json.dumps({"shard": shard, "arch": platform.machine(), "p": b, "t": res[b]}), flush=True)
 
 
 def main():
@@ -192,4 +221,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    positions(16)
