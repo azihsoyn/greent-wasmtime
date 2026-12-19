@@ -1,0 +1,31 @@
+import "std/json"
+
+struct Todo derives Eq, Show, Json {
+  id: Int
+  text: String
+  done: Bool
+  tags: Array[String]
+  note: Option[String]
+}
+
+fn item(i: Int) -> Todo =
+  Todo { id: i, text: "buy \"oat\" milk and item ${i}", done: i > 100, tags: ["shop", "home"], note: if i > 200 { Some("later") } else { None } }
+
+fn items(n: Int, acc: Array[Todo]) -> Array[Todo] = if n == 0 { acc } else { items(n - 1, acc.push(item(n))) }
+
+fn load(text: String) -> Result[Array[Todo], json.Error] = json.read(text)
+
+fn size(r: Result[Array[Todo], json.Error]) -> Int = match r {
+  Ok(todos) => todos.len()
+  Err(_) => 0
+}
+
+fn reads(n: Int, text: String, acc: Int) -> Int = if n == 0 { acc } else { reads(n - 1, text, acc + size(load(text))) }
+
+fn writes(n: Int, xs: Array[Todo], acc: Int) -> Int = if n == 0 { acc } else { writes(n - 1, xs, acc + json.write(xs).len()) }
+
+pub fn main() with Stdio {
+  let xs = items(400, [])
+  let text = json.write(xs)
+  print("${text.len()} ${writes(30000, xs, 0)}")
+}
