@@ -50,6 +50,8 @@ impl Idle {
         // check of `closed` finds `woken` set and does not park. A worker
         // that has not started yet (a Program dropped at once) is not parked.
         for s in self.sleepers.iter() {
+            // A worker woken from `sleep` takes itself as counted spinning.
+            self.spinning.fetch_add(1, Ordering::AcqRel);
             s.woken.store(true, Ordering::Release);
             s.thread.unpark_if_registered();
         }
