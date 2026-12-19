@@ -1,0 +1,19 @@
+[package]
+name = "sgup"
+version = "0.0.0"
+edition = "2024"
+[workspace]
+[dependencies]
+wasmtime = { path = "../../vendor/wasmtime-src/crates/wasmtime", default-features = false, features = ["cranelift", "runtime", "std", "threads", "wat", "gc", "gc-copying", "gc-drc", "gc-null", "parallel-compilation", "async", "component-model"] }
+wasmtime-wasi = { path = "../../vendor/wasmtime-src/crates/wasi", default-features = false, features = ["p1"] }
+libc = "0.2"
+greent-llvm = { path = "../../crates/greent-llvm" }
+[patch.crates-io]
+json-from-wast = { path = "../../vendor/wasmtime-src/wasm-tools/json-from-wast" }
+wasm-encoder = { path = "../../vendor/wasmtime-src/wasm-tools/wasm-encoder" }
+wasm-smith = { path = "../../vendor/wasmtime-src/wasm-tools/wasm-smith" }
+wasmparser = { path = "../../vendor/wasmtime-src/wasm-tools/wasmparser" }
+wasmprinter = { path = "../../vendor/wasmtime-src/wasm-tools/wasmprinter" }
+wast = { path = "../../vendor/wasmtime-src/wasm-tools/wast" }
+wit-component = { path = "../../vendor/wasmtime-src/wasm-tools/wit-component" }
+regalloc2 = { path = "../../vendor/wasmtime-src/regalloc2" }
