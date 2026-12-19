@@ -1,13 +1,13 @@
-"""Sightglass: time with loop rotation off, over 8 code positions."""
+"""Sightglass: time with loop rotation off, over 16 code positions."""
 import json, math, os, random, statistics as st, subprocess, sys, time
 G, SG = os.environ["SGBIN"], os.environ["SIGHTGLASS"] + "/benchmarks"
 V = {"main": {}, "main again": {}, "LOOP_ROTATE": {"GREENT_CRANELIFT_LOOP_ROTATE": "0"}}
 N = list(V)[1:]
-P = range(8)
+P = range(16)
 SHARD = int(os.environ.get("SHARD", "1"))
 rnd = random.Random(SHARD)
 suite = [l.strip() for l in open(SG + "/default.suite") if l.strip() and l[0] != "#"]
-W, ROUNDS = {w: f"{SG}/{w}" for w in suite}, 4
+W, ROUNDS = {w: f"{SG}/{w}" for w in suite}, 2
 
 
 def run(w, v, s, **k):
@@ -25,7 +25,7 @@ def row(name, d):
 print(subprocess.run("lscpu | grep 'Model name'", shell=True, capture_output=True, text=True).stdout)
 t = time.time()
 head = "\n| change against main, % | " + " | ".join(N) + " |\n| --- |" + " ---: |" * len(N)
-print("\nRunning time, mean over 8 code positions ± standard error" + "\n" + head)
+print("\nRunning time, mean over 16 code positions ± standard error" + "\n" + head)
 means = {v: [] for v in N}
 for name, w in W.items():
     r = {(v, s): [] for v in V for s in P}

@@ -1,8 +1,8 @@
 diff --git a/cranelift/codegen/src/machinst/vcode.rs b/cranelift/codegen/src/machinst/vcode.rs
-index 7732e534..7bb8e527 100644
+index 7732e534..c5a2f53f 100644
 --- a/cranelift/codegen/src/machinst/vcode.rs
 +++ b/cranelift/codegen/src/machinst/vcode.rs
-@@ -833,6 +833,94 @@ impl<I: VCodeInst> VCode<I> {
+@@ -833,6 +833,86 @@ impl<I: VCodeInst> VCode<I> {
          out
      }
  
@@ -66,23 +66,15 @@ index 7732e534..7bb8e527 100644
 +            {
 +                continue;
 +            }
-+            // The new last block: one of this loop, not of a loop inside, that
-+            // leaves it or goes on to the next block; best if it leaves to
-+            // what follows the loop.
-+            let mut new_last = None;
-+            for i in header..last {
++            // The new last block: the last one of this loop, not of a loop
++            // inside, that leaves the loop or goes on to the next block.
++            let new_last = (header..last).rev().find(|&i| {
 +                let succs = RegallocFunction::block_succs(self, order[i]);
-+                if innermost[i] != n || succs.len() != 2 || !succs.contains(&order[i + 1]) {
-+                    continue;
-+                }
-+                let exit = succs.iter().map(|s| position[s.index()]).find(|p| !(header..=last).contains(p));
-+                if let Some(exit) = exit {
-+                    new_last = Some(i);
-+                    if exit == last + 1 {
-+                        break;
-+                    }
-+                }
-+            }
++                innermost[i] == n
++                    && succs.len() == 2
++                    && succs.contains(&order[i + 1])
++                    && succs.iter().any(|s| !(header..=last).contains(&position[s.index()]))
++            });
 +            if let Some(i) = new_last {
 +                rotations.push((header, last, i + 1 - header));
 +            }
@@ -97,7 +89,7 @@ index 7732e534..7bb8e527 100644
      /// Emit the instructions to a `MachBuffer`, containing fixed-up
      /// code and external reloc/trap/etc. records ready for use. Takes
      /// the regalloc results as well.
-@@ -928,6 +1016,8 @@ impl<I: VCodeInst> VCode<I> {
+@@ -928,6 +1008,8 @@ impl<I: VCodeInst> VCode<I> {
  
          let is_forward_edge_cfi_enabled = self.abi.is_forward_edge_cfi_enabled();
          let mut threaded = self.threaded_dispatch_copies(regalloc, &ra_edits_per_block);
@@ -106,7 +98,7 @@ index 7732e534..7bb8e527 100644
          let mut bb_padding = match flags.bb_padding_log2_minus_one() {
              0 => Vec::new(),
              n => vec![0; 1 << (n - 1)],
-@@ -2229,6 +2319,17 @@ struct ThreadedDispatch<I> {
+@@ -2229,6 +2311,17 @@ struct ThreadedDispatch<I> {
      tables: FxHashMap<BlockIndex, (MachLabel, CodeOffset)>,
  }
  

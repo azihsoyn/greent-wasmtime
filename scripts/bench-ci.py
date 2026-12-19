@@ -170,7 +170,7 @@ def positions(rounds):
         for n in off:  # fills the compile cache
             for _, cmd in work:
                 run(cmd, env(n, r), False)
-        todo = [(b, n, cmd) for b, cmd in work for n in off] * 3
+        todo = [(b, n, cmd) for b, cmd in work for n in off] * 2
         rnd.shuffle(todo)
         for b, n, cmd in todo:
             res[b][n][r].append(run(cmd, env(n, r), False)["time"])
@@ -221,4 +221,4 @@ def main():
 
 
 if __name__ == "__main__":
-    positions(8)
+    positions(16)
