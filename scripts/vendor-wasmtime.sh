@@ -208,4 +208,8 @@ apply . wasmtime-loop-rotate.patch
 # being rewritten to `(x & y) ^ (z ^ y)` (GREENT_CRANELIFT_AND_NOT=0 turns it
 # off).
 apply . wasmtime-and-not.patch
+# A GC array element's address takes wrapping 32-bit arithmetic, without
+# checking the object's size for overflow, when the GC heap's reservation and
+# guard cover every 32-bit index (GREENT_CRANELIFT_ARRAY_ADDR=0 turns it off).
+apply . wasmtime-gc-array-addr.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
