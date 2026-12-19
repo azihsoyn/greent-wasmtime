@@ -407,6 +407,25 @@ Increase in time with it off (+ means it helps; CI runners, mean over 16 code po
 - It only helps programs that use GC arrays. Other code does not change.
 - A corrupt array length is no longer detected here. An access that uses one still stays within the GC heap's reservation and guard.
 
+## Inlining one level of recursion (2026-12-20)
+
+`patches/wasmtime-inline-self.patch`, `GREENT_CRANELIFT_INLINE_SELF` (`=0` turns it off). Wasmtime's inliner skips recursive calls, and a small recursive function spends much of its time entering and leaving itself. After the normal inlining, a function of at most 100 CLIF instructions with at most four calls of itself now has those calls inlined, one level deep. This only applies where calls within a module are inlined, which greent does for modules that define GC types (`GREENT_INLINING_GC`).
+
+Increase in time with it off (+ means it helps; CI runners, mean over 16 code positions, then mean ± standard error over the runners):
+
+| | x86_64 (12 runners) | same settings | arm64 (4 runners) | same settings |
+| --- | ---: | ---: | ---: | ---: |
+| fib (greent-tsc) | +66.92% ±6.09 | −0.05% | +45.65% ±0.21 | +0.01% |
+| Richards (greent-tsc) | +0.02% ±0.03 | +0.04% | +0.11% ±0.11 | +0.11% |
+| QuickJS typescript | −0.12% ±0.12 | −0.05% | −0.01% ±0.03 | −0.08% |
+| QuickJS raytrace | +0.07% ±0.09 | −0.03% | −0.06% ±0.02 | −0.01% |
+| zstd -T1 | +0.02% ±0.18 | +0.05% | −0.14% ±0.31 | +0.44% |
+| mean of Sightglass's 29 programs | +0.56% ±0.16 | +0.47% | +0.00% ±0.06 | +0.01% |
+
+- Sightglass was measured with inlining on in every module. QuickJS and zstd run with greent's usual settings, which do not inline in them.
+- No Sightglass program's code grows by more than 0.4%. Compile time was not measured.
+- The wast suite ran without inlining. With `GREENT_WAST_PINNED` it now inlines in every module.
+
 ## Cranelift code generation fixes (2026-12-06)
 
 `patches/wasmtime-cranelift-codegen.patch`. Each change has an environment variable to turn it off (`=0`) for comparison.

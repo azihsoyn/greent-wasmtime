@@ -115,10 +115,10 @@ def variants():
 SWITCHES = {
     "x86_64": ["EDGE_SINK", "SMALL_BR_TABLE", "DUP_RETURN", "EPILOGUE_ADD",
                "REGALLOC_FREQ", "REGALLOC_USES", "THREADED", "LOOP_ROTATE", "AND_NOT",
-                "ARRAY_ADDR"],
+                "ARRAY_ADDR", "INLINE_SELF"],
     "aarch64": ["EDGE_SINK", "SMALL_BR_TABLE", "DUP_RETURN", "CMP_CONST", "CMN",
                 "ONE_SP", "LSE_SWP", "STACK_SLACK", "REGALLOC_FREQ", "REGALLOC_USES", "THREADED", "LOOP_ROTATE", "AND_NOT",
-                "ARRAY_ADDR"],
+                "ARRAY_ADDR", "INLINE_SELF"],
 }
 
 

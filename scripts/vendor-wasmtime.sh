@@ -212,4 +212,9 @@ apply . wasmtime-and-not.patch
 # checking the object's size for overflow, when the GC heap's reservation and
 # guard cover every 32-bit index (GREENT_CRANELIFT_ARRAY_ADDR=0 turns it off).
 apply . wasmtime-gc-array-addr.patch
+# A small function's calls of itself are inlined one level deep, where calls
+# within a module are inlined at all (GREENT_CRANELIFT_INLINE_SELF=0 turns it
+# off). The wast suite also inlines in every module when GREENT_WAST_PINNED is
+# set.
+apply . wasmtime-inline-self.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
