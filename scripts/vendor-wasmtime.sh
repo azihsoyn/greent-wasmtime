@@ -199,4 +199,9 @@ apply . cranelift-regalloc-many-uses.patch
 # The store that collected a shared GC heap takes its next chunk before the
 # others go on, which could fill the heap before it retries its allocation.
 apply . wasmtime-shared-gc-reserve-chunk.patch
+# A loop whose last block jumps back to its header is rotated as it is
+# emitted, so that a block with a conditional exit comes last and an iteration
+# takes one jump less (GREENT_CRANELIFT_LOOP_ROTATE=0 turns it off). Uses
+# wasmtime-threaded-dispatch.patch.
+apply . wasmtime-loop-rotate.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
