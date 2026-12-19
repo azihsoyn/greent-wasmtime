@@ -99,7 +99,7 @@ apply . wasmtime-wast-llvm.patch
 apply . wasmtime-fixed-memory.patch
 # Threaded dispatch for interpreter loops: a small block that ends in a jump
 # table is copied into the blocks that jump to it as they are emitted, after
-# regalloc, and the copies share its table (aarch64 only;
+# regalloc, and the copies share its table (aarch64 and x86_64;
 # GREENT_CRANELIFT_THREADED=0 turns it off).
 apply . wasmtime-threaded-dispatch.patch
 # Cranelift codegen tuning for interpreter loops (on by default, each off with
