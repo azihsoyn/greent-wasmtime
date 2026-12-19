@@ -113,9 +113,9 @@ def variants():
 # greent's Cranelift changes that are on by default, with the value that turns
 # each off, per architecture (the others do not touch its code).
 SWITCHES = {
-    "x86_64": ["EDGE_SINK", "SMALL_BR_TABLE", "MASK_CMP", "DUP_RETURN", "EPILOGUE_ADD",
+    "x86_64": ["EDGE_SINK", "SMALL_BR_TABLE", "DUP_RETURN", "EPILOGUE_ADD",
                "REGALLOC_FREQ", "REGALLOC_USES"],
-    "aarch64": ["EDGE_SINK", "SMALL_BR_TABLE", "MASK_CMP", "DUP_RETURN", "CMP_CONST", "CMN",
+    "aarch64": ["EDGE_SINK", "SMALL_BR_TABLE", "DUP_RETURN", "CMP_CONST", "CMN",
                 "ONE_SP", "LSE_SWP", "STACK_SLACK", "REGALLOC_FREQ", "REGALLOC_USES", "THREADED"],
 }
 
