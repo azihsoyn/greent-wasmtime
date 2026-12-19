@@ -1,0 +1,67 @@
+diff --git a/cranelift/codegen/src/isa/aarch64/abi.rs b/cranelift/codegen/src/isa/aarch64/abi.rs
+index d4494f11..9ec8701e 100644
+--- a/cranelift/codegen/src/isa/aarch64/abi.rs
++++ b/cranelift/codegen/src/isa/aarch64/abi.rs
+@@ -1480,7 +1480,11 @@ impl ABIMachineSpec for AArch64MachineDeps {
+         // Compute clobber size.
+         let clobber_size = compute_clobber_size(call_conv, &regs);
+ 
+-        let needs_linkage_frame = flags.preserve_frame_pointers()
++        static LEAF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        let frameless_leaf = *LEAF
++            .get_or_init(|| std::env::var_os("GREENT_CRANELIFT_FRAMELESS").is_some_and(|v| v != "0"))
++            && function_calls == FunctionCalls::None;
++        let needs_linkage_frame = (flags.preserve_frame_pointers() && !frameless_leaf)
+                 // The function arguments that are passed on the stack are addressed
+                 // relative to the Frame Pointer.
+                 || incoming_args_size > 0
+diff --git a/cranelift/codegen/src/isa/x64/abi.rs b/cranelift/codegen/src/isa/x64/abi.rs
+index 8f59f7ee..27626ac1 100644
+--- a/cranelift/codegen/src/isa/x64/abi.rs
++++ b/cranelift/codegen/src/isa/x64/abi.rs
+@@ -597,6 +597,9 @@ impl ABIMachineSpec for X64ABIMachineSpec {
+         let r_rbp = Gpr::RBP;
+         let w_rbp = Writable::from_reg(r_rbp);
+         let mut insts = SmallVec::new();
++        if frame_layout.setup_area_size == 8 {
++            return insts;
++        }
+         // `push %rbp`
+         // RSP before the call will be 0 % 16.  So here, it is 8 % 16.
+         insts.push(Inst::External {
+@@ -624,12 +627,15 @@ impl ABIMachineSpec for X64ABIMachineSpec {
+         _call_conv: isa::CallConv,
+         _flags: &settings::Flags,
+         _isa_flags: &x64_settings::Flags,
+-        _frame_layout: &FrameLayout,
++        frame_layout: &FrameLayout,
+     ) -> SmallInstVec<Self::I> {
+         let rbp = Gpr::RBP;
+         let rsp = Gpr::RSP;
+ 
+         let mut insts = SmallVec::new();
++        if frame_layout.setup_area_size == 8 {
++            return insts;
++        }
+         // `mov %rbp, %rsp`
+         insts.push(Inst::External {
+             inst: asm::inst::movq_mr::new(Writable::from_reg(rsp), rbp).into(),
+@@ -1022,7 +1028,17 @@ impl ABIMachineSpec for X64ABIMachineSpec {
+         let clobber_size = compute_clobber_size(&regs);
+ 
+         // Compute setup area size.
+-        let setup_area_size = 16; // RBP, return address
++        static FRAMELESS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        let frameless = *FRAMELESS
++            .get_or_init(|| std::env::var_os("GREENT_CRANELIFT_FRAMELESS").is_some_and(|v| v != "0"))
++            && function_calls == FunctionCalls::None
++            && incoming_args_size == 0
++            && tail_args_size == 0
++            && clobber_size == 0
++            && fixed_frame_storage_size == 0
++            && outgoing_args_size == 0;
++        // RBP, return address; only the latter without a frame
++        let setup_area_size = if frameless { 8 } else { 16 };
+ 
+         // Return FrameLayout structure.
+         FrameLayout {

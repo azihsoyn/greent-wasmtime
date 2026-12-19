@@ -157,14 +157,14 @@ def positions(rounds):
     print(subprocess.run("lscpu | grep 'Model name'", shell=True, capture_output=True, text=True).stdout, flush=True)
     shard = int(os.environ["SHARD"])
     rnd = random.Random(shard)
-    off = {"main": [], "main again": [], "INLINE_SELF": ["INLINE_SELF"]}
+    off = {"main": [], "main again": [], "FRAMELESS": ["FRAMELESS"]}
     work = [(f"qjs {n}", [G, "--dir", ".", f"{B}/qjs-switch.wasm", "--script", js, i])
             for n, js, i in (("typescript", "ts-fixed.js", "2"), ("raytrace", "rt-fixed.js", "40"))]
     work.append(("zstd -T1", [G, "--dir", f"{B}::/b", f"{ROOT}/guests/zstd/out/zstd.wasm", "-q", "-f", "-12", "-c", "-T1", "/b/zstd-in"]))
 
     def env(n, r):
         return {"GREENT_LLVM": "false", "GREENT_TIER": "false", "GREENT_CRANELIFT_SHIFT": str(r),
-                **{f"GREENT_CRANELIFT_{x}": "0" for x in off[n]}}
+                **{f"GREENT_CRANELIFT_{x}": "1" for x in off[n]}}
     res = {b: {n: [[] for _ in range(rounds)] for n in off} for b, _ in work}
     for r in range(rounds):
         for n in off:  # fills the compile cache

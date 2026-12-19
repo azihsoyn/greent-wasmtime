@@ -28,7 +28,7 @@ fn insns() -> u64 {
     t
 }
 fn main() -> Result<()> {
-    let e = Engine::new(Config::new().wasm_exceptions(true).wasm_gc(true).wasm_function_references(true).compiler_inlining(Inlining::Yes))?;
+    let e = Engine::new(Config::new().wasm_exceptions(true).wasm_gc(true).wasm_function_references(true))?;
     // COMPILE=N: only compile, N times on one thread; the cheapest one's instructions and cycles.
     if let Ok(n) = std::env::var("COMPILE") {
         let e = Engine::new(Config::new().wasm_exceptions(true).wasm_gc(true).wasm_function_references(true).parallel_compilation(false))?;
