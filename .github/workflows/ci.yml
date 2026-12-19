@@ -102,9 +102,9 @@ jobs:
 
       # Debug assertions (Wasmtime's and tokio's) catch what release builds
       # let through, such as an invalid id or a corrupted waiter list.
-      - name: Embedding tests in a debug build
+      - name: Embedding and scheduler tests in a debug build
         if: matrix.os == 'ubuntu-24.04-arm'
-        run: cargo test --locked --test embed
+        run: cargo test --locked --test embed --test shuttle
 
       - name: Build guests
         run: |
