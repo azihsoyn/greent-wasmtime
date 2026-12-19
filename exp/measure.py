@@ -1,7 +1,7 @@
-"""Sightglass: time with shifts not folded into logical instructions, over 16 code positions."""
+"""Sightglass: time with 24-bit constants not added in halves, over 16 code positions."""
 import json, math, os, random, statistics as st, subprocess, sys, time
 G, SG = os.environ["SGBIN"], os.environ["SIGHTGLASS"] + "/benchmarks"
-V = {"main": {}, "main again": {}, "SHIFT_LOGIC": {"GREENT_CRANELIFT_SHIFT_LOGIC": "0"}}
+V = {"main": {}, "main again": {}, "ADD_IMM24": {"GREENT_CRANELIFT_ADD_IMM24": "0"}}
 N = list(V)[1:]
 P = range(16)
 SHARD = int(os.environ.get("SHARD", "1"))
