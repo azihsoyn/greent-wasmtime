@@ -65,7 +65,7 @@ jobs:
         run: |
           git submodule update --init --depth 1 vendor/wasmtime-src
           patch -d vendor/wasmtime-src -p1 < exp/shift.patch
-          patch -d vendor/wasmtime-src -p1 < exp/frameless.patch
+          patch -d vendor/wasmtime-src -p1 < exp/fcmp-not.patch
 
       - name: Build greent
         run: cargo build --release --locked

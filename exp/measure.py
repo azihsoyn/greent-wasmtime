@@ -1,7 +1,7 @@
-"""Sightglass: time with leaf functions without frames, over 16 code positions."""
+"""Sightglass: time with floating-point compares not inverted, over 16 code positions."""
 import json, math, os, random, statistics as st, subprocess, sys, time
 G, SG = os.environ["SGBIN"], os.environ["SIGHTGLASS"] + "/benchmarks"
-V = {"main": {}, "main again": {}, "FRAMELESS": {"GREENT_CRANELIFT_FRAMELESS": "1"}}
+V = {"main": {}, "main again": {}, "FCMP_NOT": {"GREENT_CRANELIFT_FCMP_NOT": "0"}}
 N = list(V)[1:]
 P = range(16)
 SHARD = int(os.environ.get("SHARD", "1"))
