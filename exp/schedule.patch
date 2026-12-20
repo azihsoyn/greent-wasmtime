@@ -1,5 +1,5 @@
 diff --git a/cranelift/codegen/src/context.rs b/cranelift/codegen/src/context.rs
-index 1e1d1ff2..5b649d22 100644
+index 1e1d1ff2..e07de536 100644
 --- a/cranelift/codegen/src/context.rs
 +++ b/cranelift/codegen/src/context.rs
 @@ -210,6 +210,9 @@ impl Context {
@@ -7,7 +7,7 @@ index 1e1d1ff2..5b649d22 100644
                  self.verify_if(isa)?;
              }
 +            // greent patch: the order within blocks (`schedule.rs`).
-+            crate::schedule::do_schedule(&mut self.func);
++            crate::schedule::do_schedule(&mut self.func, &self.loop_analysis);
 +            self.verify_if(isa)?;
          }
  
@@ -26,10 +26,10 @@ index 5c3a47a3..134e345c 100644
  mod nan_canonicalization;
 diff --git a/cranelift/codegen/src/schedule.rs b/cranelift/codegen/src/schedule.rs
 new file mode 100644
-index 00000000..b5633413
+index 00000000..d4549b74
 --- /dev/null
 +++ b/cranelift/codegen/src/schedule.rs
-@@ -0,0 +1,202 @@
+@@ -0,0 +1,228 @@
 +//! greent patch (on unless `GREENT_CRANELIFT_SCHEDULE=0`): within a block,
 +//! puts the instructions that the longest computations wait for first.
 +//!
@@ -40,6 +40,7 @@ index 00000000..b5633413
 +//! instruction waits for the one before it.
 +
 +use crate::inst_predicates::is_pure_for_egraph;
++use crate::loop_analysis::LoopAnalysis;
 +use crate::ir::{Block, Function, Inst, InstructionData, Opcode, Value, ValueDef};
 +use alloc::vec::Vec;
 +use cranelift_entity::SecondaryMap;
@@ -84,8 +85,9 @@ index 00000000..b5633413
 +}
 +
 +/// Runs after the egraph pass, which makes the order.
-+pub(crate) fn do_schedule(func: &mut Function) {
-+    if !enabled() {
++pub(crate) fn do_schedule(func: &mut Function, loops: &LoopAnalysis) {
++    let mode = mode();
++    if mode == 0 || ((2..5).contains(&mode) && loops.loops().len() == 0) {
 +        return;
 +    }
 +    let mut uses: SecondaryMap<Value, u32> = SecondaryMap::new();
@@ -112,8 +114,30 @@ index 00000000..b5633413
 +        let Some((&end, body)) = old.split_last() else {
 +            continue;
 +        };
-+        if body.len() < 3 {
++        if body.len() < 3 || ((2..5).contains(&mode) && loops.innermost_loop(b).is_none()) {
 +            continue;
++        }
++        if mode == 3 && body.len() < 12 {
++            continue;
++        }
++        if mode >= 4 {
++            // How many instructions use the result of the one before them.
++            let chained = body
++                .windows(2)
++                .filter(|w| {
++                    func.dfg
++                        .inst_results(w[0])
++                        .iter()
++                        .any(|&r| !constant(func, r) && func.dfg.inst_values(w[1]).any(|v| v == r))
++                })
++                .count();
++            let real = body
++                .iter()
++                .filter(|&&i| !func.dfg.inst_results(i).iter().any(|&r| constant(func, r)))
++                .count();
++            if real < 8 || chained * 5 < real * 2 {
++                continue;
++            }
 +        }
 +        // Instructions with effects keep their order among themselves: none
 +        // counts for less than the ones after it.
@@ -223,12 +247,14 @@ index 00000000..b5633413
 +}
 +
 +#[cfg(feature = "std")]
-+fn enabled() -> bool {
-+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-+    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_SCHEDULE").is_none_or(|v| v != "0"))
++fn mode() -> u8 {
++    static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        std::env::var("GREENT_CRANELIFT_SCHEDULE").map_or(1, |v| v.parse().unwrap_or(1))
++    })
 +}
 +
 +#[cfg(not(feature = "std"))]
-+fn enabled() -> bool {
-+    true
++fn mode() -> u8 {
++    1
 +}
