@@ -462,6 +462,26 @@ Increase in time with it off (+ means it helps; CI runners, mean over 16 code po
 - On the x86_64 runners the same settings differ by about 2% on some programs. Apart from heapsort, no program clearly changes by more than that.
 - No program's code size changes by more than 0.2%. Register allocation changes with it, and some functions grow, by at most 352 bytes. Compile time was not measured.
 
+## Adding a 24-bit constant in two halves (arm64, 2026-12-20)
+
+`patches/wasmtime-add-imm24.patch`, `GREENT_CRANELIFT_ADD_IMM24` (`=0` turns it off). Indexing a static array in Wasm adds a fairly large constant to the index. An arm64 add can hold a constant of 12 bits, optionally shifted by 12, so Cranelift put the constant in a register with two instructions and then added it. Adding the upper and the lower 12 bits separately is one instruction less and leaves a register free. A constant whose negation fits in 24 bits is subtracted in the same way.
+
+However, two adds instead of one then wait for the other operand. Splitting everywhere made gcc-loops faster but rust-json slower (turning it off changed its time by −1.61% ±0.25); the functions it changed include ones that index a table with a byte just loaded. So the constant is only split when the other operand is a block parameter, such as a loop's index.
+
+Increase in time with it off (+ means it helps; 8 arm64 CI runners, mean over 16 code positions, then mean ± standard error over the runners):
+
+| | arm64 | same settings |
+| --- | ---: | ---: |
+| gcc-loops | +10.94% ±0.13 | −0.07% |
+| rust-json | −0.00% ±0.26 | −0.23% |
+| QuickJS typescript | +0.04% ±0.07 | +0.00% |
+| QuickJS raytrace | −0.08% ±0.01 | +0.00% |
+| zstd -T1 | +0.26% ±0.27 | −0.12% |
+| mean of Sightglass's 29 programs | +0.40% ±0.02 | −0.01% |
+
+- None of the 32 programs gets slower by more than 0.1%.
+- Code size falls by 0.3% for Sightglass's gcc-loops, and no program grows as a whole. Two functions of tinygo-regex grow, by at most 28 bytes. Compile time was not measured.
+
 ## Cranelift code generation fixes (2026-12-06)
 
 `patches/wasmtime-cranelift-codegen.patch`. Each change has an environment variable to turn it off (`=0`) for comparison.

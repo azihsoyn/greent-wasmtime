@@ -224,4 +224,7 @@ apply . wasmtime-shift-logic.patch
 # "Not (a < b)" on floats is one compare with the opposite condition, as it
 # already was on integers (GREENT_CRANELIFT_FCMP_NOT=0 turns it off).
 apply . wasmtime-fcmp-not.patch
+# arm64: a 24-bit constant is added to a block parameter in two halves instead of
+# going through a register (GREENT_CRANELIFT_ADD_IMM24=0 turns it off).
+apply . wasmtime-add-imm24.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
