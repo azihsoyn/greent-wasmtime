@@ -217,4 +217,8 @@ apply . wasmtime-gc-array-addr.patch
 # off). The wast suite also inlines in every module when GREENT_WAST_PINNED is
 # set.
 apply . wasmtime-inline-self.patch
+# On arm64 a rotate or right shift by a constant that one operand uses becomes
+# part of the logical instruction using it (GREENT_CRANELIFT_SHIFT_LOGIC=0 turns
+# it off).
+apply . wasmtime-shift-logic.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
