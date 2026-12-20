@@ -129,13 +129,12 @@ def switch_variants():
                              "/b/zstd-in"]) for t in ("1", "8")]
     work += [(f"qjs {n}", [G, "--dir", ".", f"{B}/qjs-switch.wasm", "--script", js, i])
              for n, js, i in (("typescript", "ts-fixed.js", "4"), ("raytrace", "rt-fixed.js", "40"))]
-    names = ["default"] + SWITCHES[platform.machine().replace("arm64", "aarch64")]
+    args = "-tail-dup-pred-size=1000 -tail-dup-succ-size=1000"
     for bench, cmd in work:
-        for n in names:
-            env = {"GREENT_LLVM": "false"}
-            if n != "default":
-                env[f"GREENT_CRANELIFT_{n}"] = "1" if n == "EPILOGUE_ADD" else "0"
-            yield bench, n, cmd, env
+        for n in ("default", "same again", "interleave"):
+            # The key of the cached code does not cover GREENT_LLVM_ARGS.
+            yield bench, n, cmd, {"GREENT_LLVM": "true", "XDG_CACHE_HOME": f"{B}/cache-{n.replace(' ', '-')}",
+                                  "GREENT_LLVM_ARGS": args + ("" if n == "interleave" else " -force-target-max-scalar-interleave=1")}
 
 
 def run(cmd, env, perf):
