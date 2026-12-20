@@ -76,6 +76,7 @@ fn main() -> Result<()> {
             component(&e, &bytes, b, cwasm.as_deref())
         } else {
             let m = match &cwasm { Some(f) => unsafe { Module::deserialize_file(&e, f)? }, None => Module::new(&e, &bytes)? };
+            if std::env::var_os("SG_BASE").is_some() { let r = m.image_range(); eprintln!("BASE {} {}", r.start as usize, r.end as usize); }
             let mut l: Linker<WasiP1Ctx> = Linker::new(&e);
             p1::add_to_linker_sync(&mut l, |c| c)?;
             l.func_wrap("bench", "start", || T[0].store(insns(), SeqCst))?;
