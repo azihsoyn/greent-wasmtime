@@ -1,12 +1,16 @@
 diff --git a/cranelift/codegen/src/machinst/vcode.rs b/cranelift/codegen/src/machinst/vcode.rs
-index 34ba71b2..d50b8188 100644
+index 34ba71b2..4ad000c8 100644
 --- a/cranelift/codegen/src/machinst/vcode.rs
 +++ b/cranelift/codegen/src/machinst/vcode.rs
-@@ -915,6 +915,16 @@ impl<I: VCodeInst> VCode<I> {
+@@ -915,6 +915,20 @@ impl<I: VCodeInst> VCode<I> {
          let mut moves = 0;
          for l in done {
              let latch = order[l.last];
-+            if l.jumps_back <= MAX_JUMPS_BACK && order[l.header] != self.entry {
++            // A copied dispatch has already replaced the jump to the header.
++            if l.jumps_back <= MAX_JUMPS_BACK
++                && order[l.header] != self.entry
++                && !dispatch_jumps.contains_key(&latch)
++            {
 +                if let Some(tail) = self.shared_tail(order, l.header, l.last, l.new_last) {
 +                    moves += l.last - l.header + 1;
 +                    if moves > MAX_MOVES * order.len() {
@@ -19,7 +23,7 @@ index 34ba71b2..d50b8188 100644
              let Some(new_last) = l.new_last else {
                  continue;
              };
-@@ -940,6 +950,35 @@ impl<I: VCodeInst> VCode<I> {
+@@ -940,6 +954,35 @@ impl<I: VCodeInst> VCode<I> {
          }
      }
  
@@ -55,7 +59,7 @@ index 34ba71b2..d50b8188 100644
      /// Emit the instructions to a `MachBuffer`, containing fixed-up
      /// code and external reloc/trap/etc. records ready for use. Takes
      /// the regalloc results as well.
-@@ -2399,6 +2438,17 @@ fn loop_rotate_enabled() -> bool {
+@@ -2399,6 +2442,17 @@ fn loop_rotate_enabled() -> bool {
      true
  }
  
