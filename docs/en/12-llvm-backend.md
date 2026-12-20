@@ -510,6 +510,36 @@ Increase in time with them off (+ means they help; 12 x86_64 CI runners, mean ov
 - On x86_64 code size falls by 7.0% for keccak, 4.7% for tinygo-regex and 2.4% for gcc-loops, and no program grows as a whole. 381 of 33,030 functions grow, by at most 568 bytes (in starlingmonkey).
 - Compiling takes 0.7 to 5.1% fewer instructions on x86_64 (keccak, tinygo-regex, rust-json, gcc-loops), and the same on arm64.
 
+## Calls through function tables that never change (2026-12-20)
+
+`patches/wasmtime-static-table.patch`. `call_indirect` loads the function's description (`VMFuncRef`) from the table, checks its type, and loads the code's address and the callee's vmctx from it. The callee then loads the memory's base address from its vmctx. So the callee could not touch memory before the table, the description, the vmctx and the base address had been loaded one after another. In a program that calls one small function after another, that wait is a large part of the time (nearly 40% in richards below).
+
+This is skipped for a table that meets all of these conditions (`GREENT_CRANELIFT_STATIC_TABLE=0` turns it off; it applies to the LLVM path too):
+
+- It is defined in the same module and not exported.
+- No function of the module uses `table.set`, `table.grow`, `table.fill`, `table.copy` or `table.init` on it.
+- Its whole contents are known at compile time.
+- It holds no imported function.
+
+Functions in such a table run in the caller's own instance, so the caller passes its own vmctx instead of loading one. If all of them have the same type, the type is not checked either. The checks for the bounds and for null stay.
+
+Sightglass's default suite of 29 programs, on 4 arm64 and 6 x86_64 GitHub runners, over 4 code positions. Change in run time (%, ± is the standard error over the runners):
+
+| | arm64 Cranelift | arm64 LLVM | x86_64 Cranelift | x86_64 LLVM |
+| --- | ---: | ---: | ---: | ---: |
+| richards | −39.7 ± 4.1 | −38.5 ± 3.0 | −36.8 ± 1.9 | −37.6 ± 0.8 |
+| rust-wasmprinter | −12.9 ± 1.9 | −11.9 ± 2.3 | −13.4 ± 0.9 | −14.6 ± 1.6 |
+| dart-deltablue | −4.9 ± 0.8 | −4.9 ± 0.7 | −7.1 ± 0.4 | −6.7 ± 0.5 |
+| libsodium-keygen | −2.0 ± 0.4 | −1.6 ± 0.2 | −5.0 ± 1.7 | −4.3 ± 2.1 |
+| mean of 29 | −2.42 ± 0.22 | −2.46 ± 0.22 | −2.41 ± 0.21 | −2.70 ± 0.29 |
+
+- The LLVM means are over 27 programs, without the two that use tail calls, which the program used for this measurement does not enable with LLVM.
+- Two runs of the same setting differ by −0.04% on arm64 and +0.07% on x86_64 with Cranelift.
+- Cranelift's code size changes by −0.07% on average on x86_64 and −0.03% on arm64. The change in compile time cannot be told from the difference between two runs of the same setting (up to 0.8%).
+- heapsort came out 2.7 ± 0.7% slower with LLVM on x86_64, but 0.2 ± 0.1% in the run before, so this did not reproduce.
+
+Comparing the index and calling directly when at most 4 functions have the type was measured too. richards went from 0.602 to 0.584 of the time on arm64 and from 0.634 to 0.654 on x86_64, and the mean from 0.976 to 0.974 and 0.979, so there was hardly a difference. The code grows by 0.6% to 0.7% on average, so this was left out.
+
 ## Cranelift code generation fixes (2026-12-06)
 
 `patches/wasmtime-cranelift-codegen.patch`. Each change has an environment variable to turn it off (`=0`) for comparison.

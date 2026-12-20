@@ -2039,18 +2039,25 @@ impl<'a> T<'a> {
             self.trap_if(null, Trap::IndirectCallToNull);
             let fref = LLVMBuildIntToPtr(self.b, fref, self.ptr, NO_NAME);
             let fr = PtrSize::vm_func_ref(&8u8);
-            let callee_ty = self.load_vm(self.i32, fref, u32::from(fr.type_index()));
-            let interned = module.types[ty].unwrap_module_type_index();
-            let ids = self.load_vm(
-                self.ptr,
-                self.vmctx,
-                u32::from(PtrSize::vmctx(&8u8).type_ids()),
-            );
-            let want = self.load_vm(self.i32, ids, interned.as_u32() * 4);
-            let bad = self.icmp(LLVMIntNE, callee_ty, want);
-            self.trap_if(bad, Trap::BadSignature);
+            // See `ModuleTranslation::fixed_tables`.
+            let fixed = self.translation.fixed_table(table, ty);
+            if fixed != Some(true) {
+                let callee_ty = self.load_vm(self.i32, fref, u32::from(fr.type_index()));
+                let interned = module.types[ty].unwrap_module_type_index();
+                let ids = self.load_vm(
+                    self.ptr,
+                    self.vmctx,
+                    u32::from(PtrSize::vmctx(&8u8).type_ids()),
+                );
+                let want = self.load_vm(self.i32, ids, interned.as_u32() * 4);
+                let bad = self.icmp(LLVMIntNE, callee_ty, want);
+                self.trap_if(bad, Trap::BadSignature);
+            }
             let code = self.load_vm(self.ptr, fref, u32::from(fr.wasm_call()));
-            let vmctx = self.load_vm(self.ptr, fref, u32::from(fr.vmctx()));
+            let vmctx = match fixed {
+                Some(_) => self.vmctx,
+                None => self.load_vm(self.ptr, fref, u32::from(fr.vmctx())),
+            };
             let fty = self.fn_type(&sig);
             let args = self.call_args(&sig, vmctx);
             self.finish_call(&sig, fty, code, args);
