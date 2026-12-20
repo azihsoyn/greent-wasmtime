@@ -1,0 +1,137 @@
+diff --git a/cranelift/codegen/src/context.rs b/cranelift/codegen/src/context.rs
+index 87dd7217..1e1d1ff2 100644
+--- a/cranelift/codegen/src/context.rs
++++ b/cranelift/codegen/src/context.rs
+@@ -202,6 +202,14 @@ impl Context {
+ 
+         if opt_level != OptLevel::None {
+             self.egraph_pass(isa, ctrl_plane)?;
++            // greent patch: shared addends (`share_addend.rs`).
++            if matches!(
++                isa.triple().architecture,
++                target_lexicon::Architecture::Aarch64(_)
++            ) {
++                crate::share_addend::do_share_addends(&mut self.func);
++                self.verify_if(isa)?;
++            }
+         }
+ 
+         Ok(())
+diff --git a/cranelift/codegen/src/lib.rs b/cranelift/codegen/src/lib.rs
+index 11883a68..5c3a47a3 100644
+--- a/cranelift/codegen/src/lib.rs
++++ b/cranelift/codegen/src/lib.rs
+@@ -89,6 +89,7 @@ mod ctxhash;
+ mod egraph;
+ mod inst_predicates;
+ mod jump_thread;
++mod share_addend;
+ mod isle_prelude;
+ mod nan_canonicalization;
+ mod opts;
+diff --git a/cranelift/codegen/src/share_addend.rs b/cranelift/codegen/src/share_addend.rs
+new file mode 100644
+index 00000000..69b5b091
+--- /dev/null
++++ b/cranelift/codegen/src/share_addend.rs
+@@ -0,0 +1,100 @@
++//! greent patch (on unless `GREENT_CRANELIFT_SHARE_ADDEND=0`): adds a constant
++//! in one instruction when a nearby sum is at hand.
++//!
++//! On aarch64 `x + c` takes two instructions when `c` does not fit in an
++//! immediate. Code that reads several elements of a static array computes
++//! `x + c1`, `x + c2` and so on, with constants close to each other. Once the
++//! first sum is there, the others are one `add` or `sub` away from it.
++
++use crate::FxHashMap;
++use crate::cursor::{Cursor, FuncCursor};
++use smallvec::SmallVec;
++use crate::ir::{Function, InstBuilder, InstructionData, Opcode, Value, types};
++
++/// Enough for a loop over a few arrays. Each may keep a register busy.
++const MAX_SUMS: usize = 4;
++
++fn max_sums() -> usize {
++    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
++    *N.get_or_init(|| match std::env::var("GREENT_CRANELIFT_SHARE_ADDEND").as_deref() {
++        Ok("one") => 1,
++        Ok("eight") => 8,
++        _ => MAX_SUMS,
++    })
++}
++
++/// The constant as the immediate of an `add` or, negated, a `sub`.
++fn fits(c: i32) -> bool {
++    let c = c.unsigned_abs();
++    c < 1 << 12 || (c & 0xfff == 0 && c < 1 << 24)
++}
++
++/// Runs after the egraph pass, which would fold the sums back.
++pub(crate) fn do_share_addends(func: &mut Function) {
++    if !enabled() {
++        return;
++    }
++    // The latest sums for each value added to, oldest first.
++    let mut sums: FxHashMap<Value, SmallVec<[(Value, i32); MAX_SUMS]>> = FxHashMap::default();
++    let mut pos = FuncCursor::new(func);
++    while let Some(_block) = pos.next_block() {
++        // Within a block only, so that no sum stays live across others.
++        sums.clear();
++        while let Some(inst) = pos.next_inst() {
++            let InstructionData::Binary {
++                opcode: Opcode::Iadd,
++                args: [x, y],
++            } = pos.func.dfg.insts[inst]
++            else {
++                continue;
++            };
++            let sum = pos.func.dfg.first_result(inst);
++            if pos.func.dfg.value_type(sum) != types::I32 {
++                continue;
++            }
++            let (x, c) = match (constant(pos.func, x), constant(pos.func, y)) {
++                (None, Some(c)) => (x, c),
++                (Some(c), None) => (y, c),
++                _ => continue,
++            };
++            if fits(c) {
++                continue;
++            }
++            let near = sums.entry(x).or_default();
++            if let Some(&(base, n)) = near.iter().find(|(_, n)| fits(c.wrapping_sub(*n))) {
++                let d = c.wrapping_sub(n) as u32;
++                let d = pos.ins().iconst(types::I32, i64::from(d));
++                pos.func.dfg.insts[inst] = InstructionData::Binary {
++                    opcode: Opcode::Iadd,
++                    args: [base, d],
++                };
++            }
++            if near.len() == max_sums() {
++                near.remove(0);
++            }
++            near.push((sum, c));
++        }
++    }
++}
++
++fn constant(func: &Function, v: Value) -> Option<i32> {
++    let inst = func.dfg.value_def(v).inst()?;
++    match func.dfg.insts[inst] {
++        InstructionData::UnaryImm {
++            opcode: Opcode::Iconst,
++            imm,
++        } => Some(imm.bits() as i32),
++        _ => None,
++    }
++}
++
++#[cfg(feature = "std")]
++fn enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_SHARE_ADDEND").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn enabled() -> bool {
++    true
++}

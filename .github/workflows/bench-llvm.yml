@@ -57,14 +57,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-24.04, shard: 1, wasi_sdk: x86_64-linux, wasi_sdk_sha256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
-          - { os: ubuntu-24.04, shard: 2, wasi_sdk: x86_64-linux, wasi_sdk_sha256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
-          - { os: ubuntu-24.04, shard: 3, wasi_sdk: x86_64-linux, wasi_sdk_sha256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
-          - { os: ubuntu-24.04, shard: 4, wasi_sdk: x86_64-linux, wasi_sdk_sha256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
-          - { os: ubuntu-24.04, shard: 5, wasi_sdk: x86_64-linux, wasi_sdk_sha256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
-          - { os: ubuntu-24.04, shard: 6, wasi_sdk: x86_64-linux, wasi_sdk_sha256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
-          - { os: ubuntu-24.04, shard: 7, wasi_sdk: x86_64-linux, wasi_sdk_sha256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
-          - { os: ubuntu-24.04, shard: 8, wasi_sdk: x86_64-linux, wasi_sdk_sha256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
           - { os: ubuntu-24.04-arm, shard: 1, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
           - { os: ubuntu-24.04-arm, shard: 2, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
           - { os: ubuntu-24.04-arm, shard: 3, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
@@ -97,7 +89,7 @@ jobs:
       - name: Vendor patched wasmtime
         run: |
           git submodule update --init --depth 1 vendor/wasmtime-src
-          git -C vendor/wasmtime-src apply ../../exp/static-table.patch ../../exp/shift.patch ../../exp/store-zero.patch ../../exp/tail-first.patch
+          git -C vendor/wasmtime-src apply ../../exp/static-table.patch ../../exp/shift.patch ../../exp/store-zero.patch ../../exp/tail-first.patch ../../exp/share-addend.patch
 
       - name: Build the runners
         run: |
