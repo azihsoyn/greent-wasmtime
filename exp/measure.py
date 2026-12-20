@@ -7,8 +7,10 @@ NATIVE = {"greent": (E.get("SGBIN"), {}), "greent again": (E.get("SGBIN"), {}), 
 SCRIPT = {"v8": [E.get("NODE"), JS], "v8 turbofan": [E.get("NODE"), "--no-liftoff", "--no-wasm-lazy-compilation", JS], "jsc": [E.get("BUN"), JS]}
 NATIVE = {k: v for k, v in NATIVE.items() if v[0]}
 WASMER = E.get("WASMER")
+# By default Wasmer drops loads and stores whose only effect is a trap, which its documentation says is not fully spec compliant.
+WASMERS = {"wasmer llvm": [], "wasmer llvm spec": ["--disable-non-volatile-memops"]} if WASMER else {}
 SCRIPT = {k: v for k, v in SCRIPT.items() if v[0]}
-V = [*NATIVE, *(["wasmer llvm"] if WASMER else []), *SCRIPT]
+V = [*NATIVE, *WASMERS, *SCRIPT]
 suite = [l.strip() for l in open(SG + "default.suite") if l.strip() and l[0] != "#"]
 suite = [w for w in suite if open(SG + w, "rb").read(8)[6] == 0]
 rnd, tmp, cpu = random.Random(SHARD), tempfile.mkdtemp(), subprocess.run("lscpu | grep 'Model name'", shell=True, capture_output=True, text=True).stdout
@@ -23,7 +25,7 @@ def run(w, v):
     if v in NATIVE:
         p = subprocess.run([NATIVE[v][0], SG + w], env={**E, **NATIVE[v][1], "CWASM": code(w, v)}, capture_output=True, text=True)
         o = p.stdout.split()[1:2]
-    elif v == "wasmer llvm":
+    elif v in WASMERS:
         p = subprocess.run([WASMER + "/run", SG + w, code(w, v)], capture_output=True, text=True)
         o = p.stdout.split()[:1]
     else:
@@ -41,8 +43,9 @@ for w in suite:
         if "again" not in v:
             subprocess.run([b, SG + w], env={**E, **e, "COMPILE_TO": code(w, v)}, check=True)
     can = list(V)
-    if WASMER and subprocess.run([WASMER + "/bin/wasmer", "compile", "--llvm", SG + w, "-o", code(w, "wasmer llvm")], capture_output=True).returncode:
-        can.remove("wasmer llvm")
+    for v, options in WASMERS.items():
+        if subprocess.run([WASMER + "/bin/wasmer", "compile", "--llvm", *options, SG + w, "-o", code(w, v)], capture_output=True).returncode:
+            can.remove(v)
     r = {v: [] for v in can}
     for _ in range(ROUNDS):
         ks = list(can)
