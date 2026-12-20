@@ -1,8 +1,8 @@
-"""Sightglass on arm64: zero stored from wzr, and constants in compares, over 8 code positions."""
+"""Sightglass: a loop's shared tail in front of its header, over 8 code positions."""
 import filecmp, json, math, os, random, statistics as st, subprocess, tempfile, time
 G, SG = os.environ["SGBIN"], os.environ["SIGHTGLASS"] + "/benchmarks/"
-Z, C = "GREENT_CRANELIFT_STORE_ZERO", "GREENT_CRANELIFT_CMP_CONST_IMM"
-V = {"off": {Z: "0", C: "0"}, "off again": {Z: "0", C: "0"}, "store": {C: "0"}, "cmp": {Z: "0"}, "on": {}}
+T = "GREENT_CRANELIFT_TAIL_FIRST"
+V = {"off": {T: "0"}, "off again": {T: "0"}, "on": {}}
 # These use tail calls, which the runner does not enable with LLVM.
 NO_LLVM = ("ocaml", "hoot")
 P, ROUNDS, SHARD = range(8), int(os.environ.get("ROUNDS", "5")), int(os.environ.get("SHARD", "1"))
