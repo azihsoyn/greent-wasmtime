@@ -1,0 +1,234 @@
+diff --git a/cranelift/codegen/src/egraph/elaborate.rs b/cranelift/codegen/src/egraph/elaborate.rs
+index 83326dc3..4a8d69e8 100644
+--- a/cranelift/codegen/src/egraph/elaborate.rs
++++ b/cranelift/codegen/src/egraph/elaborate.rs
+@@ -7,7 +7,7 @@ use crate::ctxhash::NullCtx;
+ use crate::dominator_tree::DominatorTree;
+ use crate::hash_map::Entry as HashEntry;
+ use crate::inst_predicates::is_pure_for_egraph;
+-use crate::ir::{Block, Function, Inst, Value, ValueDef};
++use crate::ir::{Block, Function, Inst, Opcode, Value, ValueDef};
+ use crate::loop_analysis::{Loop, LoopAnalysis};
+ use crate::scoped_hash_map::ScopedHashMap;
+ use crate::trace;
+@@ -551,6 +551,21 @@ impl<'a> Elaborator<'a> {
+                         func.srclocs[new_inst] = srcloc;
+                     }
+                     func.layout.insert_inst(new_inst, before);
++                    // greent patch: an extended compare is computed again as a
++                    // whole, so that the compare can be part of its use.
++                    if func.dfg.insts[new_inst].opcode() == Opcode::Uextend {
++                        let inner = func.dfg.inst_args(new_inst)[0];
++                        if remat_values.contains(&value_to_best_value[inner].1)
++                            && let Some(cmp) = func.dfg.value_def(inner).inst()
++                            && func.layout.inst_block(cmp) != Some(insert_block)
++                        {
++                            let new_cmp = func.dfg.clone_inst(cmp);
++                            func.srclocs[new_cmp] = func.srclocs[cmp];
++                            func.layout.insert_inst(new_cmp, new_inst);
++                            func.dfg.inst_args_mut(new_inst)[0] =
++                                func.dfg.inst_results(new_cmp)[0];
++                        }
++                    }
+                     let new_result = func.dfg.inst_results(new_inst)[0];
+                     *v.insert(new_result)
+                 }
+diff --git a/cranelift/codegen/src/opts.rs b/cranelift/codegen/src/opts.rs
+index 760e4640..34680ab9 100644
+--- a/cranelift/codegen/src/opts.rs
++++ b/cranelift/codegen/src/opts.rs
+@@ -462,6 +462,10 @@ impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
+         fcmp_not_enabled()
+     }
+ 
++    fn remat_cmp(&mut self) -> bool {
++        remat_cmp_enabled()
++    }
++
+     fn div_const_magic_s64(&mut self, d: i64) -> generated_code::DivConstMagicS64 {
+         let div_const::MS64 { mul_by, shift_by } = div_const::magic_s64(d);
+         generated_code::DivConstMagicS64::S64 {
+@@ -482,6 +486,17 @@ fn and_not_enabled() -> bool {
+     true
+ }
+ 
++#[cfg(feature = "std")]
++fn remat_cmp_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_REMAT_CMP").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn remat_cmp_enabled() -> bool {
++    true
++}
++
+ #[cfg(feature = "std")]
+ fn fcmp_not_enabled() -> bool {
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+diff --git a/cranelift/codegen/src/opts/remat.isle b/cranelift/codegen/src/opts/remat.isle
+index c7b7a48d..251c4790 100644
+--- a/cranelift/codegen/src/opts/remat.isle
++++ b/cranelift/codegen/src/opts/remat.isle
+@@ -21,6 +21,18 @@
+       (remat x))
+ (rule (simplify x @ (bxor _ _ (iconst _ _)))
+       (remat x))
++;; greent patch (on unless `GREENT_CRANELIFT_REMAT_CMP=0`): a compare with a
++;; constant. Next to the branch that uses it, it sets the flags the branch
++;; reads. Computed in another block, its result takes a register, or a spill
++;; slot, and has to be tested.
++(rule (simplify x @ (icmp _ _ _ (iconst _ _)))
++      (if-let true (remat_cmp))
++      (remat x))
++(rule (simplify x @ (uextend _ (icmp _ _ _ (iconst _ _))))
++      (if-let true (remat_cmp))
++      (remat x))
++(decl pure remat_cmp () bool)
++(extern constructor remat_cmp remat_cmp)
+ (rule (simplify x @ (bnot _ _))
+       (remat x))
+ (rule (simplify x @ (iconst _ _))
+diff --git a/cranelift/filetests/filetests/egraph/remat-cmp.clif b/cranelift/filetests/filetests/egraph/remat-cmp.clif
+new file mode 100644
+index 00000000..c1be1a2c
+--- /dev/null
++++ b/cranelift/filetests/filetests/egraph/remat-cmp.clif
+@@ -0,0 +1,79 @@
++test optimize precise-output
++set opt_level=speed
++target x86_64
++
++;; greent patch: compares with constants, computed again where they are used.
++
++;; The compares do not depend on the loop, so they are computed in front of it
++;; first, and again where they are used.
++function %in_loop(i32, i32) -> i32 {
++block0(v0: i32, v1: i32):
++    v3 = iconst.i32 0
++    jump block1(v3, v1)
++
++block1(v4: i32, v5: i32):
++    v6 = iconst.i32 3
++    v7 = icmp eq v0, v6
++    brif v7, block2, block3
++
++block2:
++    v8 = iconst.i32 5
++    v9 = iadd v4, v8
++    jump block4(v9)
++
++block3:
++    v10 = iconst.i32 1
++    v11 = icmp ugt v0, v10
++    v12 = uextend.i32 v11
++    v2 = band v5, v10
++    v13 = select v2, v12, v10
++    v14 = iadd v4, v13
++    jump block4(v14)
++
++block4(v15: i32):
++    v16 = iconst.i32 1
++    v17 = isub v5, v16
++    brif v17, block1(v15, v17), block5
++
++block5:
++    return v15
++}
++
++; function %in_loop(i32, i32) -> i32 fast {
++;                                 block0(v0: i32, v1: i32):
++;                                     v3 = iconst.i32 0
++;                                     v6 = iconst.i32 3
++;                                     v7 = icmp eq v0, v6  ; v6 = 3
++;                                     v10 = iconst.i32 1
++;                                     v11 = icmp ugt v0, v10  ; v10 = 1
++;                                     v12 = uextend.i32 v11
++;                                     v8 = iconst.i32 5
++;                                     jump block1(v3, v1)  ; v3 = 0
++;
++;                                 block1(v4: i32, v5: i32):
++;                                     v18 = icmp.i32 eq v0, v6  ; v6 = 3
++;                                     brif v18, block2, block3
++;
++;                                 block2:
++;                                     v24 = iconst.i32 5
++;                                     v25 = iadd.i32 v4, v24  ; v24 = 5
++;                                     jump block4(v25)
++;
++;                                 block3:
++;                                     v19 = iconst.i32 1
++;                                     v20 = band.i32 v5, v19  ; v19 = 1
++;                                     v22 = icmp.i32 ugt v0, v10  ; v10 = 1
++;                                     v21 = uextend.i32 v22
++;                                     v23 = select v20, v21, v19  ; v19 = 1
++;                                     v14 = iadd.i32 v4, v23
++;                                     jump block4(v14)
++;
++;                                 block4(v15: i32):
++;                                     v26 = iconst.i32 1
++;                                     v27 = isub.i32 v5, v26  ; v26 = 1
++;                                     brif v27, block1(v15, v27), block5
++;
++;                                 block5:
++;                                     return v15
++; }
++
+diff --git a/cranelift/filetests/filetests/runtests/remat-cmp.clif b/cranelift/filetests/filetests/runtests/remat-cmp.clif
+new file mode 100644
+index 00000000..e5570f21
+--- /dev/null
++++ b/cranelift/filetests/filetests/runtests/remat-cmp.clif
+@@ -0,0 +1,52 @@
++test interpret
++test run
++set opt_level=speed
++target aarch64
++target x86_64
++
++;; greent patch: compares with constants, computed again where they are used.
++
++;; The compares do not depend on the loop, so they are computed in front of it
++;; first, and again where they are used.
++function %in_loop(i32, i32) -> i32 {
++block0(v0: i32, v1: i32):
++    v3 = iconst.i32 0
++    jump block1(v3, v1)
++
++block1(v4: i32, v5: i32):
++    v6 = iconst.i32 3
++    v7 = icmp eq v0, v6
++    brif v7, block2, block3
++
++block2:
++    v8 = iconst.i32 5
++    v9 = iadd v4, v8
++    jump block4(v9)
++
++block3:
++    v10 = iconst.i32 1
++    v11 = icmp ugt v0, v10
++    v12 = uextend.i32 v11
++    v2 = band v5, v10
++    v13 = select v2, v12, v10
++    v14 = iadd v4, v13
++    jump block4(v14)
++
++block4(v15: i32):
++    v16 = iconst.i32 1
++    v17 = isub v5, v16
++    brif v17, block1(v15, v17), block5
++
++block5:
++    return v15
++}
++; run: %in_loop(0, 1) == 0
++; run: %in_loop(0, 4) == 2
++; run: %in_loop(1, 1) == 0
++; run: %in_loop(1, 4) == 2
++; run: %in_loop(2, 1) == 1
++; run: %in_loop(2, 4) == 4
++; run: %in_loop(3, 1) == 5
++; run: %in_loop(3, 4) == 20
++; run: %in_loop(-1, 1) == 1
++; run: %in_loop(-1, 4) == 4
