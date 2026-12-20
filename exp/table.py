@@ -2,7 +2,9 @@
 import filecmp, json, math, os, random, statistics as st, subprocess, tempfile, time
 G, SG = os.environ["SGBIN"], os.environ["SIGHTGLASS"] + "/benchmarks/"
 S = "GREENT_CRANELIFT_STATIC_TABLE"
-V = {"off": {S: "0"}, "off again": {S: "0"}, "max 4": {S + "_MAX": "4"}, "max 16": {S + "_MAX": "16"}}
+V = {"off": {S: "0"}, "off again": {S: "0"}, **{f"max {n}": {S + "_MAX": str(n)} for n in (0, 4, 16)}, "llvm off": {S: "0", "SG_LLVM": "1"}, "llvm": {"SG_LLVM": "1"}}
+# These use tail calls, which the runner does not enable with LLVM.
+NO_LLVM = ("ocaml", "hoot")
 P, ROUNDS, SHARD = range(4), int(os.environ.get("ROUNDS", "5")), int(os.environ.get("SHARD", "1"))
 rnd, tmp = random.Random(SHARD), tempfile.mkdtemp()
 suite = [l.strip() for l in open(SG + "default.suite") if l.strip() and l[0] != "#"]
@@ -17,18 +19,19 @@ def sg(w, v, s, **k):
 
 
 print(subprocess.run("lscpu | grep 'Model name'", shell=True, capture_output=True, text=True).stdout)
-print("| time / off | off again | max 4 | max 16 |\n| --- | ---: | ---: | ---: |", flush=True)
+print("| time / off | " + " | ".join(list(V)[1:]) + " |\n| --- |" + " ---: |" * (len(V) - 1), flush=True)
 for w in suite:
-    comp = {v: [] for v in V}
+    use = [v for v in V if "llvm" not in v or not w.startswith(NO_LLVM)]
+    comp = {v: [] for v in use}
     for s in P:
-        for v in rnd.sample(list(V), len(V)):
+        for v in rnd.sample(use, len(use)):
             t = time.perf_counter_ns()
             sg(w, v, s, COMPILE_TO=name(v, s))
             comp[v].append(time.perf_counter_ns() - t)
-    same = [v for v in ("max 4", "max 16") if filecmp.cmp(name(v, 0), name("off", 0), False)]
-    use = [v for v in V if v not in same]
+    same = [v for v in use if v.startswith("max") and filecmp.cmp(name(v, 0), name("off", 0), False)]
+    use = [v for v in use if v not in same]
     r = {(v, s): [] for v in use for s in P}
-    if len(same) < 2:
+    if len(same) < 3:
         for _ in range(ROUNDS):
             for v, s in rnd.sample(list(r), len(r)):
                 o = sg(w, v, s, CWASM=name(v, s))
@@ -36,6 +39,6 @@ for w in suite:
                     raise SystemExit(f"{w} {v}: {o}")
                 r[v, s].append(int(o[1]))
     print("RAW", json.dumps({"shard": SHARD, "arch": os.uname().machine, "p": w, "compile": comp, "t": {v: [r[v, s] for s in P] for v in use}}), flush=True)
-    if len(same) < 2:
+    if len(same) < 3:
         m = {v: st.mean(min(r[v, s]) for s in P) for v in use}
-        print(f"| {w} | " + " | ".join(f"{m[v] / m['off']:.3f}" if v in m else "same code" for v in list(V)[1:]) + " |", flush=True)
+        print(f"| {w} | " + " | ".join(f"{m[v] / m['off']:.3f}" if v in m else "-" for v in list(V)[1:]) + " |", flush=True)
