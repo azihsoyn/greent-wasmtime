@@ -28,20 +28,20 @@ env:
 
 jobs:
   bench:
-    name: bench-llvm (${{ matrix.os }})
+    name: cranelift vs llvm ${{ matrix.shard }} (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-24.04
-            wasi_sdk: x86_64-linux
-            wasi_sdk_sha256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4
-          - os: ubuntu-24.04-arm
-            wasi_sdk: arm64-linux
-            wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971
+          - { os: ubuntu-24.04, shard: 1, wasi_sdk: x86_64-linux, wasi_sdk_sha256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
+          - { os: ubuntu-24.04, shard: 2, wasi_sdk: x86_64-linux, wasi_sdk_sha256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
+          - { os: ubuntu-24.04, shard: 3, wasi_sdk: x86_64-linux, wasi_sdk_sha256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
+          - { os: ubuntu-24.04-arm, shard: 1, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
+          - { os: ubuntu-24.04-arm, shard: 2, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+    timeout-minutes: 340
     env:
+      SHARD: ${{ matrix.shard }}
       LLVM_SYS_231_PREFIX: /usr/lib/llvm-23
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -51,62 +51,26 @@ jobs:
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
           rustup default "$RUST_TOOLCHAIN"
 
-      # perf counts instructions and cycles where the runner's VM allows it.
-      - name: Install LLVM 23 and perf
+      - name: Install LLVM 23
         run: |
           wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
           echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
             | sudo tee /etc/apt/sources.list.d/llvm.list
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends llvm-23-dev libpolly-23-dev
-          sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" linux-tools-common || true
-          sudo sysctl -w kernel.perf_event_paranoid=1 || true
-
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            target
-          key: bench-llvm-${{ matrix.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'patches/**', 'scripts/vendor-wasmtime.sh') }}
 
       - name: Vendor patched wasmtime
-        run: git submodule update --init --depth 1 vendor/wasmtime-src
-
-      - name: Build greent with LLVM
-        run: cargo build --release --locked --features llvm,perf-map
-
-      - name: Download wasi-sdk
-        env:
-          WASI_SDK_TARBALL: wasi-sdk-${{ env.WASI_SDK_VERSION }}-${{ matrix.wasi_sdk }}.tar.gz
-          WASI_SDK_SHA256: ${{ matrix.wasi_sdk_sha256 }}
         run: |
-          mkdir -p "$RUNNER_TEMP/tools"
-          cd "$RUNNER_TEMP/tools"
-          curl -fsSL -o "$WASI_SDK_TARBALL" \
-            "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${WASI_SDK_VERSION%.*}/$WASI_SDK_TARBALL"
-          printf '%s  %s\n' "$WASI_SDK_SHA256" "$WASI_SDK_TARBALL" | shasum -a 256 -c -
-          tar -xf "$WASI_SDK_TARBALL"
-          echo "WASI_SDK=$PWD/${WASI_SDK_TARBALL%.tar.gz}" >> "$GITHUB_ENV"
+          git submodule update --init --depth 1 vendor/wasmtime-src
+          patch -d vendor/wasmtime-src -p1 < exp/shift.patch
 
-      - name: Benchmark
-        if: inputs.mode != 'profile'
+      - name: Build the Sightglass runner
+        run: cd exp/sg && cargo build --release --locked
+
+      - name: Measure Sightglass
         shell: bash
         run: |
           set -o pipefail
-          echo "### ${{ matrix.os }}" >> "$GITHUB_STEP_SUMMARY"
-          scripts/bench-ci.py 7 | tee -a "$GITHUB_STEP_SUMMARY"
-
-      - name: Profile
-        if: inputs.mode == 'profile'
-        shell: bash
-        run: |
-          set -o pipefail
-          echo "### ${{ matrix.os }}" >> "$GITHUB_STEP_SUMMARY"
-          scripts/profile-ci.py "${{ inputs.target }}" | tee -a "$GITHUB_STEP_SUMMARY"
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: inputs.mode == 'profile'
-        with:
-          name: profile-${{ inputs.target }}-${{ matrix.os }}
-          path: bench/profile
-          retention-days: 7
+          git clone -q https://github.com/bytecodealliance/sightglass.git "$RUNNER_TEMP/sightglass"
+          git -C "$RUNNER_TEMP/sightglass" checkout -q f0d2040f4b1c521be5b763241f5c3b1146efff97
+          SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass" python3 exp/measure.py | tee -a "$GITHUB_STEP_SUMMARY"
