@@ -600,6 +600,28 @@ Sightglass's default suite of 29 programs, on 8 arm64 GitHub runners, over 8 cod
 - The code is 0.10% smaller on average.
 - x86_64 adds a 32-bit constant in one instruction, so it is left as it is.
 
+## Masks of 32 bits and bit fields in one instruction (2026-12-20)
+
+`patches/wasmtime-mask32.patch`, `GREENT_CRANELIFT_MASK32` (`=0` turns it off). Code that keeps 32-bit values in `i64` takes the low 32 bits with `x & 0xffffffff` again and again.
+
+- x86_64: the constant in an `and` is a sign-extended 32-bit one, so `0xffffffff` was loaded from memory each time. It is now a 32-bit `mov`, which clears the upper half. `(x << k) & mask`, where the result is the low 32 bits of the shifted value, is one 32-bit shift.
+- arm64: the same shift and mask become one 32-bit `lsl`. `(x >> k) & mask`, where the mask is a run of ones from bit 0, becomes one `ubfx`.
+
+The main function of Sightglass's keccak had 535 `and`s with a constant from memory on x86_64, and has none now. It goes from 33,696 bytes to 30,944.
+
+Sightglass's default suite of 29 programs, on 8 x86_64 and 8 arm64 GitHub runners, over 8 code positions. Change in run time (%, ± is the standard error over the runners):
+
+| | x86_64 | arm64 |
+| --- | ---: | ---: |
+| keccak | −18.43 ± 2.60 | −5.63 ± 0.05 |
+| mean of 29 | −0.52 ± 0.16 | −0.21 ± 0.01 |
+| mean of 29, same setting twice | +0.10 ± 0.08 | −0.01 ± 0.01 |
+
+- keccak gained between 8.9% and 24.2% on the x86_64 runners, which have several CPU models.
+- On arm64 the other programs changed by less than 0.3%. The largest loss beyond the error is hoot-earley-boyer, +0.19 ± 0.05%.
+- On x86_64 single programs differ by up to 1.3% between two runs of the same setting, so losses smaller than that cannot be ruled out. The largest increases are libsodium-siphashx24 at +1.45 ± 0.80% (+1.12 ± 0.77% with the same setting twice) and libsodium-hash3 at +1.32 ± 1.12% (+1.33 ± 0.61%).
+- The code is 0.20% smaller on average on x86_64 and 0.14% on arm64.
+
 ## Cranelift code generation fixes (2026-12-06)
 
 `patches/wasmtime-cranelift-codegen.patch`. Each change has an environment variable to turn it off (`=0`) for comparison.
