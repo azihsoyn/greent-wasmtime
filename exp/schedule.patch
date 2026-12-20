@@ -1,0 +1,234 @@
+diff --git a/cranelift/codegen/src/context.rs b/cranelift/codegen/src/context.rs
+index 1e1d1ff2..5b649d22 100644
+--- a/cranelift/codegen/src/context.rs
++++ b/cranelift/codegen/src/context.rs
+@@ -210,6 +210,9 @@ impl Context {
+                 crate::share_addend::do_share_addends(&mut self.func);
+                 self.verify_if(isa)?;
+             }
++            // greent patch: the order within blocks (`schedule.rs`).
++            crate::schedule::do_schedule(&mut self.func);
++            self.verify_if(isa)?;
+         }
+ 
+         Ok(())
+diff --git a/cranelift/codegen/src/lib.rs b/cranelift/codegen/src/lib.rs
+index 5c3a47a3..134e345c 100644
+--- a/cranelift/codegen/src/lib.rs
++++ b/cranelift/codegen/src/lib.rs
+@@ -89,6 +89,7 @@ mod ctxhash;
+ mod egraph;
+ mod inst_predicates;
+ mod jump_thread;
++mod schedule;
+ mod share_addend;
+ mod isle_prelude;
+ mod nan_canonicalization;
+diff --git a/cranelift/codegen/src/schedule.rs b/cranelift/codegen/src/schedule.rs
+new file mode 100644
+index 00000000..b5633413
+--- /dev/null
++++ b/cranelift/codegen/src/schedule.rs
+@@ -0,0 +1,202 @@
++//! greent patch (on unless `GREENT_CRANELIFT_SCHEDULE=0`): within a block,
++//! puts the instructions that the longest computations wait for first.
++//!
++//! The egraph pass leaves a computation next to its first use, one after the
++//! other, and the machine code keeps that order. An out-of-order CPU finds the
++//! instructions that are ready on its own, but some, such as Neoverse N2, give
++//! an instruction a place to run as it comes in, and lose time when each
++//! instruction waits for the one before it.
++
++use crate::inst_predicates::is_pure_for_egraph;
++use crate::ir::{Block, Function, Inst, InstructionData, Opcode, Value, ValueDef};
++use alloc::vec::Vec;
++use cranelift_entity::SecondaryMap;
++
++/// Values of one register class that a block may keep at once in the new
++/// order. Beyond it, the old order stays, as more of them would go to the
++/// stack.
++const MAX_LIVE: usize = 10;
++
++/// Cycles from an instruction to the ones that use its result, roughly.
++fn latency(func: &Function, inst: Inst, uses: &SecondaryMap<Value, u32>) -> u32 {
++    use Opcode::*;
++    let data = &func.dfg.insts[inst];
++    let op = data.opcode();
++    match op {
++        // Often a part of the instruction that uses it.
++        Iconst | F32const | F64const | Vconst | Uextend | Ireduce | Bitcast => 0,
++        Rotl | Rotr | Ishl | Ushr | Sshr => {
++            let by_constant = func.dfg.inst_args(inst).get(1).is_some_and(|&v| constant(func, v));
++            u32::from(!by_constant || uses[func.dfg.first_result(inst)] != 1)
++        }
++        Imul | Umulhi | Smulhi => 3,
++        Udiv | Sdiv | Urem | Srem | Fdiv | Sqrt => 10,
++        _ if op.can_load() => 4,
++        _ => match func.dfg.inst_results(inst).first() {
++            Some(&v) if !func.dfg.value_type(v).is_int() => 2,
++            _ => 1,
++        },
++    }
++}
++
++fn constant(func: &Function, v: Value) -> bool {
++    func.dfg.value_def(v).inst().is_some_and(|i| {
++        matches!(
++            func.dfg.insts[i],
++            InstructionData::UnaryImm {
++                opcode: Opcode::Iconst,
++                ..
++            }
++        )
++    })
++}
++
++/// Runs after the egraph pass, which makes the order.
++pub(crate) fn do_schedule(func: &mut Function) {
++    if !enabled() {
++        return;
++    }
++    let mut uses: SecondaryMap<Value, u32> = SecondaryMap::new();
++    // Whether a block other than the one that makes the value uses it.
++    let mut outside: SecondaryMap<Value, bool> = SecondaryMap::new();
++    for block in func.layout.blocks() {
++        for inst in func.layout.block_insts(block) {
++            for v in func.dfg.inst_values(inst) {
++                uses[v] += 1;
++                outside[v] |= home(func, v) != Some(block);
++            }
++        }
++    }
++    // How long the longest computation is that starts with an instruction.
++    let mut height: SecondaryMap<Inst, u32> = SecondaryMap::new();
++    let mut last_use: SecondaryMap<Value, u32> = SecondaryMap::new();
++    let mut old: Vec<Inst> = Vec::new();
++    let mut new: Vec<Inst> = Vec::new();
++    let mut block = func.layout.entry_block();
++    while let Some(b) = block {
++        block = func.layout.next_block(b);
++        old.clear();
++        old.extend(func.layout.block_insts(b));
++        let Some((&end, body)) = old.split_last() else {
++            continue;
++        };
++        if body.len() < 3 {
++            continue;
++        }
++        // Instructions with effects keep their order among themselves: none
++        // counts for less than the ones after it.
++        let mut effects = 0;
++        for &inst in body.iter().rev() {
++            let op = func.dfg.insts[inst].opcode();
++            if op.is_call() {
++                // Nothing moves over a call, which would put it on the stack.
++                effects = 0;
++            }
++            let mut h = height[inst] + latency(func, inst, &uses);
++            if !is_pure_for_egraph(func, inst) {
++                h = h.max(effects);
++                effects = h;
++            }
++            height[inst] = h;
++            for v in func.dfg.inst_values(inst) {
++                if let Some(def) = func.dfg.value_def(v).inst()
++                    && func.layout.inst_block(def) == Some(b)
++                {
++                    height[def] = height[def].max(h);
++                }
++            }
++        }
++        // What an instruction uses is never less high than itself, and the
++        // sort is stable, so it stays before the instruction.
++        new.clear();
++        for part in body.split_inclusive(|&i| func.dfg.insts[i].opcode().is_call()) {
++            let (call, part) = match part.split_last() {
++                Some((&i, rest)) if func.dfg.insts[i].opcode().is_call() => (Some(i), rest),
++                _ => (None, part),
++            };
++            let start = new.len();
++            new.extend_from_slice(part);
++            new[start..].sort_by_key(|&i| core::cmp::Reverse(height[i]));
++            new.extend(call);
++        }
++        new.push(end);
++        if new == old {
++            continue;
++        }
++        let was = live(func, &old, &outside, &mut last_use);
++        let is = live(func, &new, &outside, &mut last_use);
++        if (0..2).any(|c| is[c] > MAX_LIVE.max(was[c])) {
++            continue;
++        }
++        for &inst in &new[..new.len() - 1] {
++            func.layout.remove_inst(inst);
++            func.layout.insert_inst(inst, end);
++        }
++    }
++}
++
++/// The block that makes a value.
++fn home(func: &Function, v: Value) -> Option<Block> {
++    match func.dfg.value_def(v) {
++        ValueDef::Result(i, _) => func.layout.inst_block(i),
++        ValueDef::Param(b, _) => Some(b),
++        ValueDef::Union(..) => None,
++    }
++}
++
++/// The most values that a block's instructions, in this order, keep at once:
++/// integers, and the others.
++fn live(
++    func: &Function,
++    order: &[Inst],
++    outside: &SecondaryMap<Value, bool>,
++    last_use: &mut SecondaryMap<Value, u32>,
++) -> [usize; 2] {
++    let b = order.first().and_then(|&i| func.layout.inst_block(i));
++    let class = |v| usize::from(!func.dfg.value_type(v).is_int());
++    let mut now = [0usize; 2];
++    let mut most = [0usize; 2];
++    // Backwards: a value starts to count at its last use.
++    for &inst in order {
++        for &v in func.dfg.inst_results(inst) {
++            last_use[v] = 0;
++            if outside[v] {
++                last_use[v] = 1;
++                now[class(v)] += 1;
++            }
++        }
++        for v in func.dfg.inst_values(inst) {
++            if home(func, v) != b {
++                last_use[v] = 0;
++            }
++        }
++    }
++    for &inst in order.iter().rev() {
++        for &v in func.dfg.inst_results(inst) {
++            if last_use[v] == 1 {
++                now[class(v)] -= 1;
++            }
++        }
++        for v in func.dfg.inst_values(inst) {
++            if last_use[v] == 0 && !constant(func, v) {
++                last_use[v] = 1;
++                now[class(v)] += 1;
++            }
++        }
++        for c in 0..2 {
++            most[c] = most[c].max(now[c]);
++        }
++    }
++    most
++}
++
++#[cfg(feature = "std")]
++fn enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_SCHEDULE").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn enabled() -> bool {
++    true
++}

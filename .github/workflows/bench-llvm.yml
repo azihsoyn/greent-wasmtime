@@ -1,24 +1,112 @@
 name: bench-llvm
+
+# zstd and QuickJS natively and on greent (Cranelift / LLVM), on CI runners
+# (scripts/bench-ci.py), or a profile of zstd -T1, QuickJS or an Ayu-shaped fib
+# (scripts/profile-ci.py).
+# Run by hand.
 on:
   workflow_dispatch:
     inputs:
       mode:
-        type: string
-        default: order
+        description: bench (time, instructions, cycles) or profile (per function)
+        type: choice
+        options: [bench, profile]
+        default: bench
+      target:
+        description: what profile measures
+        type: choice
+        options: [zstd, qjs, qjs-raytrace, qjs-chan, fib]
+        default: zstd
+
 permissions:
   contents: read
+
+env:
+  RUST_TOOLCHAIN: "1.98.0"
+  WASI_SDK_VERSION: "34.0"
+  CARGO_TERM_COLOR: always
+
 jobs:
-  order:
+  probe:
+    if: inputs.mode == 'profile'
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Time both instruction orders
+      - run: bash exp/wasmer/setup.sh
+      - run: |
+          "$WASMER/bin/wasmer" -vV
+          "$WASMER/bin/wasmer" compile --help
+          git clone -q https://github.com/bytecodealliance/sightglass.git "$RUNNER_TEMP/sightglass"
+          git -C "$RUNNER_TEMP/sightglass" checkout -q f0d2040f4b1c521be5b763241f5c3b1146efff97
+          SIGHTGLASS="$RUNNER_TEMP/sightglass" python3 exp/wasmer/probe.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: asm-${{ matrix.os }}
+          path: ${{ runner.temp }}/asm.tar
+          retention-days: 7
+
+  bench:
+    if: inputs.mode == 'bench'
+    name: engines ${{ matrix.shard }} (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, shard: 1, wasi_sdk: x86_64-linux, wasi_sdk_sha256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
+          - { os: ubuntu-24.04, shard: 2, wasi_sdk: x86_64-linux, wasi_sdk_sha256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
+          - { os: ubuntu-24.04, shard: 3, wasi_sdk: x86_64-linux, wasi_sdk_sha256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
+          - { os: ubuntu-24.04, shard: 4, wasi_sdk: x86_64-linux, wasi_sdk_sha256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
+          - { os: ubuntu-24.04, shard: 5, wasi_sdk: x86_64-linux, wasi_sdk_sha256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
+          - { os: ubuntu-24.04, shard: 6, wasi_sdk: x86_64-linux, wasi_sdk_sha256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
+          - { os: ubuntu-24.04, shard: 7, wasi_sdk: x86_64-linux, wasi_sdk_sha256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
+          - { os: ubuntu-24.04, shard: 8, wasi_sdk: x86_64-linux, wasi_sdk_sha256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
+          - { os: ubuntu-24.04-arm, shard: 1, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
+          - { os: ubuntu-24.04-arm, shard: 2, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
+          - { os: ubuntu-24.04-arm, shard: 3, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
+          - { os: ubuntu-24.04-arm, shard: 4, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
+          - { os: ubuntu-24.04-arm, shard: 5, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
+          - { os: ubuntu-24.04-arm, shard: 6, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
+          - { os: ubuntu-24.04-arm, shard: 7, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
+          - { os: ubuntu-24.04-arm, shard: 8, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 340
+    env:
+      SHARD: ${{ matrix.shard }}
+      LLVM_SYS_231_PREFIX: /usr/lib/llvm-23
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust
         run: |
-          lscpu | grep 'Model name'
-          gcc -O2 exp/order/main.c exp/order/k.S -o "$RUNNER_TEMP/order"
-          "$RUNNER_TEMP/order"
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+
+      - name: Install LLVM 23
+        run: |
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends llvm-23-dev libpolly-23-dev
+
+      - name: Vendor patched wasmtime
+        run: |
+          git submodule update --init --depth 1 vendor/wasmtime-src
+          git -C vendor/wasmtime-src apply ../../exp/static-table.patch ../../exp/shift.patch ../../exp/store-zero.patch ../../exp/tail-first.patch ../../exp/share-addend.patch ../../exp/mask32.patch ../../exp/remat-cmp.patch ../../exp/schedule.patch
+
+      - name: Build the runners
+        run: |
+          (cd exp/sg && cargo build --release --locked)
+
+      - name: Measure Sightglass
+        shell: bash
+        run: |
+          set -o pipefail
+          git clone -q https://github.com/bytecodealliance/sightglass.git "$RUNNER_TEMP/sightglass"
+          git -C "$RUNNER_TEMP/sightglass" checkout -q f0d2040f4b1c521be5b763241f5c3b1146efff97
+          SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass" python3 exp/table.py | tee -a "$GITHUB_STEP_SUMMARY"

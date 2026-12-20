@@ -1,7 +1,7 @@
-"""Sightglass: compares with constants computed again where they are used, over 8 code positions."""
+"""Sightglass: instructions ordered by the length of the computation behind them, over 8 code positions."""
 import filecmp, json, math, os, random, statistics as st, subprocess, tempfile, time
 G, SG = os.environ["SGBIN"], os.environ["SIGHTGLASS"] + "/benchmarks/"
-T = "GREENT_CRANELIFT_REMAT_CMP"
+T = "GREENT_CRANELIFT_SCHEDULE"
 V = {"off": {T: "0"}, "off again": {T: "0"}, "on": {}}
 # These use tail calls, which the runner does not enable with LLVM.
 NO_LLVM = ("ocaml", "hoot")
