@@ -246,4 +246,7 @@ apply . wasmtime-loop-tail-first.patch
 # arm64 makes a sum whose constant takes two instructions to add from a nearby
 # one in the block (GREENT_CRANELIFT_SHARE_ADDEND=0 turns it off).
 apply . wasmtime-share-addend.patch
+# The low 32 bits of a 64-bit value without a constant from memory on x86_64, and
+# a shift and a mask in one instruction (GREENT_CRANELIFT_MASK32=0 turns it off).
+apply . wasmtime-mask32.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
