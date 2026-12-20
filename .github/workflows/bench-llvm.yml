@@ -27,7 +27,26 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  probe:
+    if: inputs.mode == 'profile'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: bash exp/wasmer/setup.sh
+      - run: |
+          "$WASMER/bin/wasmer" -vV
+          "$WASMER/bin/wasmer" compile --help
+          git clone -q https://github.com/bytecodealliance/sightglass.git "$RUNNER_TEMP/sightglass"
+          git -C "$RUNNER_TEMP/sightglass" checkout -q f0d2040f4b1c521be5b763241f5c3b1146efff97
+          SIGHTGLASS="$RUNNER_TEMP/sightglass" python3 exp/wasmer/probe.py
+
   bench:
+    if: inputs.mode == 'bench'
     name: engines ${{ matrix.shard }} (${{ matrix.os }})
     strategy:
       fail-fast: false
