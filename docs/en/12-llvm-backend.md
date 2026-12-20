@@ -445,6 +445,23 @@ Increase in time with it off (+ means it helps; 8 arm64 CI runners, mean over 16
 - None of the 32 programs gets slower by more than 0.5%.
 - Code size falls by 0.3% for Sightglass's siphash and hash3 and hardly changes for the rest. Register allocation changes with it, and some functions grow, by at most 136 bytes. Compile time was not measured.
 
+## Turning the negation of a floating-point compare into one compare (2026-12-20)
+
+`patches/wasmtime-fcmp-not.patch`, `GREENT_CRANELIFT_FCMP_NOT` (`=0` turns it off). Wasm has no floating-point compare for "not (a < b)", so compilers emit `f64.lt; i32.eqz`. Cranelift put the result of the compare in a register and compared that with 0. It is now one compare with the opposite condition, as integer compares already were. The opposite condition is the one that is true for NaN (`uge` for `lt`), so the answer does not change.
+
+Increase in time with it off (+ means it helps; CI runners, mean over 16 code positions, then mean ± standard error over the runners):
+
+| | x86_64 (12 runners) | same settings | arm64 (4 runners) | same settings |
+| --- | ---: | ---: | ---: | ---: |
+| shootout heapsort | +6.09% ±0.71 | +0.47% | +4.82% ±0.12 | +0.02% |
+| QuickJS typescript | +0.03% ±0.06 | −0.10% | −0.02% ±0.14 | +0.23% |
+| QuickJS raytrace | −0.07% ±0.08 | +0.03% | −0.13% ±0.04 | −0.04% |
+| zstd -T1 | +0.18% ±0.19 | +0.01% | +0.43% ±0.74 | +0.28% |
+| mean of Sightglass's 29 programs | +1.00% ±0.23 | +0.90% | +0.23% ±0.03 | +0.03% |
+
+- On the x86_64 runners the same settings differ by about 2% on some programs. Apart from heapsort, no program clearly changes by more than that.
+- No program's code size changes by more than 0.2%. Register allocation changes with it, and some functions grow, by at most 352 bytes. Compile time was not measured.
+
 ## Cranelift code generation fixes (2026-12-06)
 
 `patches/wasmtime-cranelift-codegen.patch`. Each change has an environment variable to turn it off (`=0`) for comparison.
