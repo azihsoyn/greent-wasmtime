@@ -1,7 +1,7 @@
 """Sightglass: time with spilled operands reloaded first, over 16 code positions."""
 import json, math, os, random, statistics as st, subprocess, sys, time
 G, SG = os.environ["SGBIN"], os.environ["SIGHTGLASS"] + "/benchmarks"
-V = {"main": {}, "main again": {}, "SPILL_OPERANDS": {"GREENT_CRANELIFT_SPILL_OPERANDS": "0"}}
+V = {"main": {}, "main again": {}, "SPILL_OPERANDS": {"GREENT_CRANELIFT_SPILL_OPERANDS": "0"}, "RELOAD_COPY": {"GREENT_CRANELIFT_RELOAD_COPY": "0"}, "BOTH": {"GREENT_CRANELIFT_SPILL_OPERANDS": "0", "GREENT_CRANELIFT_RELOAD_COPY": "0"}}
 N = list(V)[1:]
 P = range(16)
 SHARD = int(os.environ.get("SHARD", "1"))
