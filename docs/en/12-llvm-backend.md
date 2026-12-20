@@ -641,6 +641,30 @@ Sightglass's default suite of 29 programs, on 8 x86_64 and 8 arm64 GitHub runner
 - switch is a short program that ends after 0.3 ms. Why it gets slower is not known.
 - The code is 0.10% larger on average on x86_64 and 0.11% on arm64, and at most 2.4%.
 
+## Not added: ordering instructions within a block (2026-12-21)
+
+On arm64, siphash from Sightglass took 16% longer with Cranelift than with greent's LLVM. The main loop has 26 instructions in both, with dependencies of the same length. Only the order differs. Run on their own on Neoverse N2, one round took 3.31 ns in Cranelift's order and 2.69 ns in LLVM's.
+
+Cranelift places a computation next to its first use and does not reorder it. A prototype sorted each block so that the instructions with the longest computation behind them came first. That took 2.81 ns, less than any of 400 random valid orders. Loads, stores and other instructions with effects kept their order, nothing moved over a call, and blocks that would have kept too many values at once stayed as they were.
+
+Sightglass's default suite of 29 programs, on 8 arm64 GitHub runners, over 8 code positions, with only the blocks reordered in which many instructions use the result of the one before them. Change in run time (%, ± is the standard error over the runners):
+
+| | arm64 |
+| --- | ---: |
+| siphash | −8.78 ± 1.58 |
+| heapsort | −1.35 ± 0.12 |
+| hash3 | −1.15 ± 0.14 |
+| switch | +1.28 ± 0.46 |
+| gcc-loops | +0.49 ± 0.10 |
+| mean of 29 | −0.32 ± 0.06 |
+| mean of the 28 without siphash | −0.02 |
+
+- It depends on the CPU. Seven of the runners were Neoverse N2, where siphash took 10.8% less time. On the one Neoverse V3 it took 1.9% longer, and the mean of all programs was 0.11% higher.
+- Compiling took 3.9% longer.
+- On x86_64, with all blocks reordered, the mean did not differ from the noise (−0.05 ± 0.12%), and xchacha20 took 4.5% longer.
+
+As the gain comes from one program on one CPU, it was not added.
+
 ## Cranelift code generation fixes (2026-12-06)
 
 `patches/wasmtime-cranelift-codegen.patch`. Each change has an environment variable to turn it off (`=0`) for comparison.
