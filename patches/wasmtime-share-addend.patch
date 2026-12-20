@@ -1,0 +1,281 @@
+diff --git a/cranelift/codegen/src/context.rs b/cranelift/codegen/src/context.rs
+index 87dd7217..1e1d1ff2 100644
+--- a/cranelift/codegen/src/context.rs
++++ b/cranelift/codegen/src/context.rs
+@@ -202,6 +202,14 @@ impl Context {
+ 
+         if opt_level != OptLevel::None {
+             self.egraph_pass(isa, ctrl_plane)?;
++            // greent patch: shared addends (`share_addend.rs`).
++            if matches!(
++                isa.triple().architecture,
++                target_lexicon::Architecture::Aarch64(_)
++            ) {
++                crate::share_addend::do_share_addends(&mut self.func);
++                self.verify_if(isa)?;
++            }
+         }
+ 
+         Ok(())
+diff --git a/cranelift/codegen/src/lib.rs b/cranelift/codegen/src/lib.rs
+index 11883a68..5c3a47a3 100644
+--- a/cranelift/codegen/src/lib.rs
++++ b/cranelift/codegen/src/lib.rs
+@@ -89,6 +89,7 @@ mod ctxhash;
+ mod egraph;
+ mod inst_predicates;
+ mod jump_thread;
++mod share_addend;
+ mod isle_prelude;
+ mod nan_canonicalization;
+ mod opts;
+diff --git a/cranelift/codegen/src/share_addend.rs b/cranelift/codegen/src/share_addend.rs
+new file mode 100644
+index 00000000..aa662745
+--- /dev/null
++++ b/cranelift/codegen/src/share_addend.rs
+@@ -0,0 +1,91 @@
++//! greent patch (on unless `GREENT_CRANELIFT_SHARE_ADDEND=0`): adds a constant
++//! in one instruction when a nearby sum is at hand.
++//!
++//! On aarch64 `x + c` takes two instructions when `c` does not fit in an
++//! immediate. Code that reads several elements of a static array computes
++//! `x + c1`, `x + c2` and so on, with constants close to each other. Once the
++//! first sum is there, the others are one `add` or `sub` away from it.
++
++use crate::FxHashMap;
++use crate::cursor::{Cursor, FuncCursor};
++use crate::ir::{Function, InstBuilder, InstructionData, Opcode, Value, types};
++use smallvec::SmallVec;
++
++/// Enough for a loop over a few arrays. Each may keep a register busy.
++const MAX_SUMS: usize = 4;
++
++/// The constant as the immediate of an `add` or, negated, a `sub`.
++fn fits(c: i32) -> bool {
++    let c = c.unsigned_abs();
++    c < 1 << 12 || (c & 0xfff == 0 && c < 1 << 24)
++}
++
++/// Runs after the egraph pass, which would fold the sums back.
++pub(crate) fn do_share_addends(func: &mut Function) {
++    if !enabled() {
++        return;
++    }
++    // The latest sums for each value added to, oldest first.
++    let mut sums: FxHashMap<Value, SmallVec<[(Value, i32); MAX_SUMS]>> = FxHashMap::default();
++    let mut pos = FuncCursor::new(func);
++    while let Some(_block) = pos.next_block() {
++        // Within a block only, so that no sum stays live across others.
++        sums.clear();
++        while let Some(inst) = pos.next_inst() {
++            let InstructionData::Binary {
++                opcode: Opcode::Iadd,
++                args: [x, y],
++            } = pos.func.dfg.insts[inst]
++            else {
++                continue;
++            };
++            let sum = pos.func.dfg.first_result(inst);
++            if pos.func.dfg.value_type(sum) != types::I32 {
++                continue;
++            }
++            let (x, c) = match (constant(pos.func, x), constant(pos.func, y)) {
++                (None, Some(c)) => (x, c),
++                (Some(c), None) => (y, c),
++                _ => continue,
++            };
++            if fits(c) {
++                continue;
++            }
++            let near = sums.entry(x).or_default();
++            if let Some(&(base, n)) = near.iter().find(|(_, n)| fits(c.wrapping_sub(*n))) {
++                let d = c.wrapping_sub(n) as u32;
++                let d = pos.ins().iconst(types::I32, i64::from(d));
++                pos.func.dfg.insts[inst] = InstructionData::Binary {
++                    opcode: Opcode::Iadd,
++                    args: [base, d],
++                };
++            }
++            if near.len() == MAX_SUMS {
++                near.remove(0);
++            }
++            near.push((sum, c));
++        }
++    }
++}
++
++fn constant(func: &Function, v: Value) -> Option<i32> {
++    let inst = func.dfg.value_def(v).inst()?;
++    match func.dfg.insts[inst] {
++        InstructionData::UnaryImm {
++            opcode: Opcode::Iconst,
++            imm,
++        } => Some(imm.bits() as i32),
++        _ => None,
++    }
++}
++
++#[cfg(feature = "std")]
++fn enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_SHARE_ADDEND").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn enabled() -> bool {
++    true
++}
+diff --git a/cranelift/filetests/filetests/isa/aarch64/share-addend.clif b/cranelift/filetests/filetests/isa/aarch64/share-addend.clif
+new file mode 100644
+index 00000000..0bc62fba
+--- /dev/null
++++ b/cranelift/filetests/filetests/isa/aarch64/share-addend.clif
+@@ -0,0 +1,104 @@
++;; greent patch: a sum whose constant takes two instructions to add is made
++;; from a nearby one in one.
++test compile precise-output
++set unwind_info=false
++set opt_level=speed
++target aarch64
++
++;; An element of two arrays, and the next element of both.
++function %arrays(i64, i32) -> i32 {
++block0(v0: i64, v1: i32):
++    v2 = iconst.i32 0x17100
++    v3 = iadd v1, v2
++    v4 = uextend.i64 v3
++    v5 = iadd v0, v4
++    v6 = load.i32 v5
++    v7 = iconst.i32 0x15100
++    v8 = iadd v1, v7
++    v9 = uextend.i64 v8
++    v10 = iadd v0, v9
++    v11 = load.i32 v10
++    v12 = iconst.i32 0x17104
++    v13 = iadd v1, v12
++    v14 = uextend.i64 v13
++    v15 = iadd v0, v14
++    v16 = load.i32 v15
++    v17 = iconst.i32 0x15104
++    v18 = iadd v1, v17
++    v19 = uextend.i64 v18
++    v20 = iadd v0, v19
++    v21 = load.i32 v20
++    v22 = iadd v6, v11
++    v23 = iadd v16, v21
++    v24 = bxor v22, v23
++    return v24
++}
++
++; VCode:
++; block0:
++;   add w13, w1, #94208
++;   add w1, w13, #256
++;   ldr w14, [x0, w1, UXTW]
++;   sub w2, w1, #8192
++;   ldr w15, [x0, w2, UXTW]
++;   add w1, w1, #4
++;   ldr w1, [x0, w1, UXTW]
++;   add w2, w2, #4
++;   ldr w0, [x0, w2, UXTW]
++;   add w14, w14, w15
++;   add w15, w1, w0
++;   eor w0, w14, w15
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   add w13, w1, #0x17, lsl #12
++;   add w1, w13, #0x100
++;   ldr w14, [x0, w1, uxtw] ; trap: heap_oob
++;   sub w2, w1, #2, lsl #12
++;   ldr w15, [x0, w2, uxtw] ; trap: heap_oob
++;   add w1, w1, #4
++;   ldr w1, [x0, w1, uxtw] ; trap: heap_oob
++;   add w2, w2, #4
++;   ldr w0, [x0, w2, uxtw] ; trap: heap_oob
++;   add w14, w14, w15
++;   add w15, w1, w0
++;   eor w0, w14, w15
++;   ret
++
++;; Too far apart, and constants that take one instruction anyway.
++function %apart(i32) -> i32, i32, i32, i32 {
++block0(v0: i32):
++    v1 = iconst.i32 0x17100
++    v2 = iadd v0, v1
++    v3 = iconst.i32 0x15244
++    v4 = iadd v0, v3
++    v5 = iconst.i32 0x100
++    v6 = iadd v0, v5
++    v7 = iconst.i32 0x17000
++    v8 = iadd v0, v7
++    return v2, v4, v6, v8
++}
++
++; VCode:
++; block0:
++;   add w6, w0, #94208
++;   add w8, w6, #256
++;   add w6, w0, #86016
++;   add w1, w6, #580
++;   add w2, w0, #256
++;   add w3, w0, #94208
++;   mov x0, x8
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   add w6, w0, #0x17, lsl #12
++;   add w8, w6, #0x100
++;   add w6, w0, #0x15, lsl #12
++;   add w1, w6, #0x244
++;   add w2, w0, #0x100
++;   add w3, w0, #0x17, lsl #12
++;   mov x0, x8
++;   ret
++
+diff --git a/cranelift/filetests/filetests/runtests/share-addend.clif b/cranelift/filetests/filetests/runtests/share-addend.clif
+new file mode 100644
+index 00000000..9918ce64
+--- /dev/null
++++ b/cranelift/filetests/filetests/runtests/share-addend.clif
+@@ -0,0 +1,37 @@
++test interpret
++test run
++set opt_level=speed
++target aarch64
++target x86_64
++
++;; greent patch: sums of constants made from nearby ones, wrapping around too.
++function %sums(i32) -> i32 {
++block0(v0: i32):
++    v1 = iconst.i32 0x17100
++    v2 = iadd v0, v1
++    v3 = iconst.i32 0x15100
++    v4 = iadd v0, v3
++    v5 = iconst.i32 0x17104
++    v6 = iadd v5, v0
++    v7 = iconst.i32 0x7fff_fffe
++    v8 = iadd v0, v7
++    v9 = iconst.i32 0x8000_0001
++    v10 = iadd v0, v9
++    v11 = iconst.i32 31
++    v12 = imul v2, v11
++    v13 = bxor v12, v4
++    v14 = imul v13, v11
++    v15 = bxor v14, v6
++    v16 = imul v15, v11
++    v17 = bxor v16, v8
++    v18 = imul v17, v11
++    v19 = bxor v18, v10
++    return v19
++}
++; run: %sums(0) == 466615743
++; run: %sums(1) == 466213112
++; run: %sums(-1) == 466218942
++; run: %sums(305419896) == 1776177319
++; run: %sums(-94464) == -246747457
++; run: %sums(-2147483648) == -1680867905
++; run: %sums(2147483647) == -1681264706
