@@ -540,6 +540,27 @@ Sightglass's default suite of 29 programs, on 4 arm64 and 6 x86_64 GitHub runner
 
 Comparing the index and calling directly when at most 4 functions have the type was measured too. richards went from 0.602 to 0.584 of the time on arm64 and from 0.634 to 0.654 on x86_64, and the mean from 0.976 to 0.974 and 0.979, so there was hardly a difference. The code grows by 0.6% to 0.7% on average, so this was left out.
 
+## Storing a constant 0 (arm64, 2026-12-20)
+
+`patches/wasmtime-store-zero.patch`. arm64 has a register that always reads as 0 (`wzr`, `xzr`). Cranelift still put a constant 0 into another register before storing it. It is now stored from `wzr` (`GREENT_CRANELIFT_STORE_ZERO=0` turns this off). The innermost loop of Sightglass's sieve goes from 7 instructions to 6.
+
+Sightglass's default suite of 29 programs, on 8 arm64 GitHub runners, over 8 code positions. Change in run time (%, ± is the standard error over the runners):
+
+| | arm64 |
+| --- | ---: |
+| sieve | −9.91 ± 0.12 |
+| richards | −0.52 ± 0.04 |
+| hashset | −0.40 ± 0.03 |
+| heapsort | −0.22 ± 0.03 |
+| switch | +1.58 ± 0.41 |
+| mean of 29 | −0.38 ± 0.04 |
+
+- Every program not in the table changed by less than 0.6%. Two runs of the same setting differ by +0.01% on average, and by +0.42 ± 0.32% on switch.
+- switch is a short program that ends after 0.3 ms. Why it gets slower was not looked into.
+- The code is 0.31% smaller on average.
+
+Comparing the same loop's `i < 8193` as `i <= 8192`, whose constant fits in the instruction, was measured too. It saves an instruction, but sieve took 1.69 ± 0.16% longer and the mean was 0.11 ± 0.03% higher, so it was left out.
+
 ## Cranelift code generation fixes (2026-12-06)
 
 `patches/wasmtime-cranelift-codegen.patch`. Each change has an environment variable to turn it off (`=0`) for comparison.
