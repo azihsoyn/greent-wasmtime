@@ -1,8 +1,8 @@
-"""Sightglass: direct calls through tables that never change (off / up to 4 / up to 16 targets), over 4 code positions."""
+"""Sightglass: indirect calls through tables that never change, on and off, over 4 code positions."""
 import filecmp, json, math, os, random, statistics as st, subprocess, tempfile, time
 G, SG = os.environ["SGBIN"], os.environ["SIGHTGLASS"] + "/benchmarks/"
 S = "GREENT_CRANELIFT_STATIC_TABLE"
-V = {"off": {S: "0"}, "off again": {S: "0"}, **{f"max {n}": {S + "_MAX": str(n)} for n in (0, 4, 16)}, "llvm off": {S: "0", "SG_LLVM": "1"}, "llvm": {"SG_LLVM": "1"}}
+V = {f"{b}{n}": {S: v, **e} for b, e in (("", {}), ("llvm ", {"SG_LLVM": "1"})) for n, v in (("off", "0"), ("off again", "0"), ("on", "1"))}
 # These use tail calls, which the runner does not enable with LLVM.
 NO_LLVM = ("ocaml", "hoot")
 P, ROUNDS, SHARD = range(4), int(os.environ.get("ROUNDS", "5")), int(os.environ.get("SHARD", "1"))
@@ -28,10 +28,10 @@ for w in suite:
             t = time.perf_counter_ns()
             sg(w, v, s, COMPILE_TO=name(v, s))
             comp[v].append(time.perf_counter_ns() - t)
-    same = [v for v in use if v.startswith("max") and filecmp.cmp(name(v, 0), name("off", 0), False)]
-    use = [v for v in use if v not in same]
+    same = [b for b in ("", "llvm ") if b + "on" in use and filecmp.cmp(name(b + "on", 0), name(b + "off", 0), False)]
+    use = [v for v in use if ("llvm " if "llvm" in v else "") not in same]
     r = {(v, s): [] for v in use for s in P}
-    if len(same) < 3:
+    if use:
         for _ in range(ROUNDS):
             for v, s in rnd.sample(list(r), len(r)):
                 o = sg(w, v, s, CWASM=name(v, s))
@@ -39,6 +39,6 @@ for w in suite:
                     raise SystemExit(f"{w} {v}: {o}")
                 r[v, s].append(int(o[1]))
     print("RAW", json.dumps({"shard": SHARD, "arch": os.uname().machine, "p": w, "compile": comp, "t": {v: [r[v, s] for s in P] for v in use}}), flush=True)
-    if len(same) < 3:
+    if use:
         m = {v: st.mean(min(r[v, s]) for s in P) for v in use}
-        print(f"| {w} | " + " | ".join(f"{m[v] / m['off']:.3f}" if v in m else "-" for v in list(V)[1:]) + " |", flush=True)
+        print(f"| {w} | " + " | ".join(f"{m[v] / m['llvm off' if 'llvm' in v else 'off']:.3f}" if v in m else "-" for v in list(V)[1:]) + " |", flush=True)

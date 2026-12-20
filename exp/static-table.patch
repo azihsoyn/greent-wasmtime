@@ -1,92 +1,13 @@
 diff --git a/crates/cranelift/src/func_environ.rs b/crates/cranelift/src/func_environ.rs
-index f44da473..de5e872c 100644
+index f44da473..11e7f793 100644
 --- a/crates/cranelift/src/func_environ.rs
 +++ b/crates/cranelift/src/func_environ.rs
-@@ -2798,6 +2798,76 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
-         sig_ref: ir::SigRef,
-         callee: ir::Value,
-         call_args: &[ir::Value],
-+    ) -> WasmResult<Option<CallRets>> {
-+        let translation = self.env.translation;
-+        let targets = match translation.fixed_table_call(table_index, ty_index) {
-+            Some((_, targets)) if !self.tail => targets,
-+            _ => &[],
-+        };
-+        if targets.is_empty() {
-+            return self.indirect_call_through_table(
-+                table_index,
-+                ty_index,
-+                sig_ref,
-+                callee,
-+                call_args,
-+            );
-+        }
-+        // greent patch: the table never changes (`FixedTable`), so
-+        // compare the index with the entries of this type and call the function
-+        // directly. Any other index takes the checked path, which traps.
-+        let done = self.builder.create_block();
-+        let types: Vec<_> = self.builder.func.dfg.signatures[sig_ref]
-+            .returns
-+            .iter()
-+            .map(|r| r.value_type)
-+            .collect();
-+        let rets: CallRets = types
-+            .iter()
-+            .map(|ty| self.builder.append_block_param(done, *ty))
-+            .collect();
-+        let finish = |builder: &mut FunctionBuilder, rets: &CallRets| {
-+            let args: Vec<ir::BlockArg> = rets.iter().map(|v| (*v).into()).collect();
-+            builder.ins().jump(done, &args);
-+        };
-+        for &(index, func) in targets {
-+            let hit = self.builder.create_block();
-+            let miss = self.builder.create_block();
-+            let is = self
-+                .builder
-+                .ins()
-+                .icmp_imm_u(IntCC::Equal, callee, i64::from(index));
-+            self.builder.ins().brif(is, hit, &[], miss, &[]);
-+            self.builder.seal_block(hit);
-+            self.builder.seal_block(miss);
-+            self.builder.switch_to_block(hit);
-+            let call = Call::new(self.builder, self.env, self.srcloc);
-+            if let Reachability::Reachable(r) = call.direct_call(func, sig_ref, call_args)? {
-+                finish(self.builder, &r);
-+            }
-+            self.builder.switch_to_block(miss);
-+        }
-+        let last = self.builder.current_block().unwrap();
-+        self.builder.set_cold_block(last);
-+        let call = Call::new(self.builder, self.env, self.srcloc);
-+        if let Some(r) =
-+            call.indirect_call_through_table(table_index, ty_index, sig_ref, callee, call_args)?
-+        {
-+            finish(self.builder, &r);
-+        }
-+        self.builder.seal_block(done);
-+        self.builder.switch_to_block(done);
-+        self.handle_call_result_stackmap(&rets, sig_ref);
-+        Ok(Some(rets))
-+    }
-+
-+    fn indirect_call_through_table(
-+        mut self,
-+        table_index: TableIndex,
-+        ty_index: TypeIndex,
-+        sig_ref: ir::SigRef,
-+        callee: ir::Value,
-+        call_args: &[ir::Value],
-     ) -> WasmResult<Option<CallRets>> {
-         let (code_ptr, callee_vmctx) = match self.check_and_load_code_and_callee_vmctx(
-             table_index,
-@@ -2820,13 +2890,22 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
+@@ -2820,13 +2820,19 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
          callee: ir::Value,
          cold_blocks: bool,
      ) -> WasmResult<Option<(ir::Value, ir::Value)>> {
-+        let fixed = self
-+            .env
-+            .translation
-+            .fixed_table_call(table_index, ty_index);
++        // greent patch: see `ModuleTranslation::fixed_tables`.
++        let fixed = self.env.translation.fixed_table(table_index, ty_index);
          // Get the funcref pointer from the table.
          let funcref_ptr =
              self.env
@@ -94,16 +15,15 @@ index f44da473..de5e872c 100644
  
          // If necessary, check the signature.
 -        let check = self.check_indirect_call_type_signature(table_index, ty_index, funcref_ptr);
-+        let check = match &fixed {
-+            Some((true, _)) => {
-+                CheckIndirectCallTypeSignature::StaticMatch { may_be_null: true }
-+            }
-+            _ => self.check_indirect_call_type_signature(table_index, ty_index, funcref_ptr),
++        let check = if fixed == Some(true) {
++            CheckIndirectCallTypeSignature::StaticMatch { may_be_null: true }
++        } else {
++            self.check_indirect_call_type_signature(table_index, ty_index, funcref_ptr)
 +        };
  
          let trap_code = match check {
              // `funcref_ptr` is checked at runtime that its type matches,
-@@ -2855,7 +2934,10 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
+@@ -2855,7 +2861,10 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
              CheckIndirectCallTypeSignature::StaticTrap => return Ok(None),
          };
  
@@ -116,37 +36,23 @@ index f44da473..de5e872c 100644
  
      fn check_indirect_call_type_signature(
 diff --git a/crates/environ/src/compile/module_environ.rs b/crates/environ/src/compile/module_environ.rs
-index f3b8bc00..d4bc30aa 100644
+index f3b8bc00..4db68303 100644
 --- a/crates/environ/src/compile/module_environ.rs
 +++ b/crates/environ/src/compile/module_environ.rs
-@@ -101,6 +101,16 @@ pub enum KnownGlobal {
-     ComponentInstanceFlags(crate::component::RuntimeComponentInstanceIndex),
- }
- 
-+/// greent patch: a function table that never changes: defined in the module, not
-+/// exported, written by no function and by no segment left for instantiation,
-+/// and without imported functions.
-+#[derive(Default)]
-+pub struct FixedTable {
-+    /// The entries of each type (index in the table, function), or an empty
-+    /// list for a type with more than `fixed_table_targets()` of them.
-+    types: std::collections::HashMap<EngineOrModuleTypeIndex, Vec<(u32, FuncIndex)>>,
-+}
-+
- /// The result of translating via `ModuleEnvironment`.
- ///
- /// Function bodies are not yet translated, and data initializers have not yet
-@@ -122,6 +132,9 @@ pub struct ModuleTranslation<'data> {
+@@ -122,6 +122,12 @@ pub struct ModuleTranslation<'data> {
      /// module-relative source locations.
      pub wasm_module_offset: u64,
  
-+    /// greent patch: the tables that never change.
-+    pub fixed_tables: std::collections::BTreeMap<TableIndex, FixedTable>,
++    /// greent patch: the function tables that never change and hold only
++    /// functions defined in this module: not exported, and written by no
++    /// function and by no segment left for instantiation. With the type of
++    /// their functions, if it is the same for all.
++    pub fixed_tables: std::collections::BTreeMap<TableIndex, Option<EngineOrModuleTypeIndex>>,
 +
      /// References to the function bodies.
      pub function_body_inputs: PrimaryMap<DefinedFuncIndex, FunctionBodyData<'data>>,
  
-@@ -358,6 +371,7 @@ impl<'data> ModuleTranslation<'data> {
+@@ -358,6 +364,7 @@ impl<'data> ModuleTranslation<'data> {
              passive_elem_map: Default::default(),
              branch_hints: HashMap::default(),
              start_func: None,
@@ -154,15 +60,17 @@ index f3b8bc00..d4bc30aa 100644
              global_initializers: Vec::new(),
              passive_elements: Default::default(),
              table_initialization: Default::default(),
-@@ -938,6 +952,29 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
+@@ -938,6 +945,31 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
                  let cnt = usize::try_from(count).unwrap();
                  self.result.function_body_inputs.reserve_exact(cnt);
                  self.result.debuginfo.wasm_file.code_section_offset = unchecked_range.start;
 +
-+                // greent patch: the tables that may turn out never to change
-+                // (`ModuleTranslation::fixed_tables`). Each function body removes those
-+                // it writes.
-+                if static_table_calls() && self.tunables.table_lazy_init && !self.tunables.debug_guest {
++                // greent patch: the tables that may turn out never to change. Each
++                // function body removes those it writes.
++                if static_table_calls()
++                    && self.tunables.table_lazy_init
++                    && !self.tunables.debug_guest
++                {
 +                    let module = &self.result.module;
 +                    let exported: std::collections::BTreeSet<_> = module
 +                        .exports
@@ -177,14 +85,14 @@ index f3b8bc00..d4bc30aa 100644
 +                            && !t.shared
 +                            && !exported.contains(&i)
 +                        {
-+                            self.result.fixed_tables.insert(i, FixedTable::default());
++                            self.result.fixed_tables.insert(i, None);
 +                        }
 +                    }
 +                }
              }
  
              Payload::CodeSectionEntry(body) => {
-@@ -975,6 +1012,23 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
+@@ -975,6 +1007,23 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
                      }
                      self.result.module.per_thread_tables = per_thread;
                  }
@@ -208,7 +116,7 @@ index f3b8bc00..d4bc30aa 100644
                  let func_index =
                      self.result.code_index + self.result.module.num_imported_funcs as u32;
                  let func_index = FuncIndex::from_u32(func_index);
-@@ -1742,7 +1796,42 @@ impl ModuleTranslation<'_> {
+@@ -1742,7 +1791,34 @@ impl ModuleTranslation<'_> {
      pub fn finalize_table_init(&mut self, tunables: &Tunables, types: &mut ModuleTypesBuilder) {
          if tunables.table_lazy_init {
              self.try_func_table_init();
@@ -227,72 +135,48 @@ index f3b8bc00..d4bc30aa 100644
 +            }
 +        }
 +        let module = &self.module;
-+        self.fixed_tables.retain(|&table, fixed| {
++        self.fixed_tables.retain(|&table, one_type| {
 +            let index = module.defined_table_index(table).unwrap();
-+            let image = module.table_initialization[index].iter().enumerate();
-+            for (i, &f) in image.filter(|(_, f)| !f.is_reserved_value()) {
-+                if module.is_imported_function(f) {
-+                    return false;
++            let image = module.table_initialization[index].iter();
++            let mut funcs = image.filter(|f| !f.is_reserved_value()).peekable();
++            let first = funcs.peek().map(|f| module.functions[**f].signature);
++            *one_type = first;
++            funcs.all(|&f| {
++                if first != Some(module.functions[f].signature) {
++                    *one_type = None;
 +                }
-+                let targets = fixed.types.entry(module.functions[f].signature);
-+                let targets = targets.or_insert_with(Vec::new);
-+                // One more than is used marks a type with too many.
-+                if targets.len() <= fixed_table_targets() {
-+                    targets.push((u32::try_from(i).unwrap(), f));
-+                }
-+            }
-+            for targets in fixed.types.values_mut() {
-+                if targets.len() > fixed_table_targets() {
-+                    targets.clear();
-+                }
-+            }
-+            true
++                !module.is_imported_function(f)
++            })
 +        });
  
          // If any table has a non-null initializers, or if there's any active
          // data segments, then a startup function is unconditionally required to
-@@ -1893,6 +1982,22 @@ impl ModuleTranslation<'_> {
+@@ -1893,6 +1969,13 @@ impl ModuleTranslation<'_> {
          self.table_initialization.segments = segments.try_collect().panic_on_oom();
      }
  
-+    /// greent patch: for an indirect call of type `ty` through `table`, when the
-+    /// table never changes: whether every entry that is not null has exactly
-+    /// this type, and the entries that have it if there are few.
-+    pub fn fixed_table_call(
-+        &self,
-+        table: TableIndex,
-+        ty: TypeIndex,
-+    ) -> Option<(bool, &[(u32, FuncIndex)])> {
-+        let types = &self.fixed_tables.get(&table)?.types;
-+        let targets = types.get(&self.module.types[ty]);
-+        Some((
-+            types.len() == usize::from(targets.is_some()),
-+            targets.map_or(&[], |t| t),
-+        ))
++    /// greent patch: whether `table` is one of `fixed_tables`, and then whether
++    /// every function in it has exactly type `ty`.
++    pub fn fixed_table(&self, table: TableIndex, ty: TypeIndex) -> Option<bool> {
++        let one_type = self.fixed_tables.get(&table)?;
++        Some(*one_type == Some(self.module.types[ty]))
 +    }
 +
      /// Helper function to ratchet the `startup` function for this module as
      /// `Always`.
      fn require_startup_func(&mut self, types: &mut ModuleTypesBuilder) {
-@@ -1915,6 +2020,24 @@ impl ModuleTranslation<'_> {
+@@ -1915,6 +1998,17 @@ impl ModuleTranslation<'_> {
      }
  }
  
 +/// greent patch (on unless `GREENT_CRANELIFT_STATIC_TABLE=0`): an indirect call
-+/// through a table that never changes (`FixedTable`) uses what is known about
-+/// its entries.
++/// through a table that never changes passes on the caller's vmctx instead of
++/// loading the callee's, and does not check the type if all functions in the
++/// table have it.
 +fn static_table_calls() -> bool {
 +    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 +    *ON.get_or_init(|| {
 +        std::env::var_os("GREENT_CRANELIFT_STATIC_TABLE").is_none_or(|v| v != "0")
-+    })
-+}
-+
-+/// How many entries of its type an indirect call compares its index with.
-+fn fixed_table_targets() -> usize {
-+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-+    *MAX.get_or_init(|| {
-+        std::env::var("GREENT_CRANELIFT_STATIC_TABLE_MAX").map_or(4, |v| v.parse().unwrap())
 +    })
 +}
 +

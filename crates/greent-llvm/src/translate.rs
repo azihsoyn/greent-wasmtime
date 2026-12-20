@@ -1972,65 +1972,13 @@ impl<'a> T<'a> {
         }
     }
 
-    /// A table that never changes (`FixedTable`): compares the index
-    /// with the few entries of this type and calls the function directly. Any
-    /// other index takes the checked path, which traps.
     unsafe fn call_indirect(&mut self, ty: TypeIndex, table: TableIndex) -> R<()> {
+        use LLVMIntPredicate::*;
         unsafe {
             let sig = type_sig(self.translation, self.types, ty)?;
             if !sig_supported(&sig) {
                 bail!("indirect call returning several values");
             }
-            let fixed = self.translation.fixed_table_call(table, ty);
-            let one_type = fixed.map(|f| f.0);
-            let targets = fixed.map_or(&[][..], |f| f.1);
-            if targets.is_empty() {
-                return self.call_through_table(ty, table, &sig, one_type);
-            }
-            let idx = self.pop();
-            let params = self.popn(sig.params.len());
-            let done = self.new_block();
-            let other = self.new_block();
-            let switch = LLVMBuildSwitch(self.b, idx, other, targets.len() as u32);
-            let (mut vals, mut bbs) = (Vec::new(), Vec::new());
-            for &(i, f) in targets {
-                let bb = self.new_block();
-                LLVMAddCase(switch, self.i32c(i64::from(i)), bb);
-                LLVMPositionBuilderAtEnd(self.b, bb);
-                self.stack.extend_from_slice(&params);
-                self.call(f)?;
-                vals.extend((!sig.results.is_empty()).then(|| self.pop()));
-                bbs.push(LLVMGetInsertBlock(self.b));
-                LLVMBuildBr(self.b, done);
-            }
-            LLVMPositionBuilderAtEnd(self.b, other);
-            self.stack.extend_from_slice(&params);
-            self.stack.push(idx);
-            self.call_through_table(ty, table, &sig, one_type)?;
-            vals.extend((!sig.results.is_empty()).then(|| self.pop()));
-            bbs.push(LLVMGetInsertBlock(self.b));
-            LLVMBuildBr(self.b, done);
-            LLVMPositionBuilderAtEnd(self.b, done);
-            if let Some(&v) = vals.first() {
-                let phi = LLVMBuildPhi(self.b, LLVMTypeOf(v), NO_NAME);
-                LLVMAddIncoming(phi, vals.as_mut_ptr(), bbs.as_mut_ptr(), vals.len() as u32);
-                self.stack.push(phi);
-            }
-            Ok(())
-        }
-    }
-
-    /// `fixed`: the table never changes, and whether all its functions have type
-    /// `ty`.
-    unsafe fn call_through_table(
-        &mut self,
-        ty: TypeIndex,
-        table: TableIndex,
-        sig: &Sig,
-        fixed: Option<bool>,
-    ) -> R<()> {
-        use LLVMIntPredicate::*;
-        unsafe {
             let module = &self.translation.module;
             let t = &module.tables[table];
             if !matches!(t.ref_type.heap_type, WasmHeapType::Func) {
@@ -2091,6 +2039,8 @@ impl<'a> T<'a> {
             self.trap_if(null, Trap::IndirectCallToNull);
             let fref = LLVMBuildIntToPtr(self.b, fref, self.ptr, NO_NAME);
             let fr = PtrSize::vm_func_ref(&8u8);
+            // See `ModuleTranslation::fixed_tables`.
+            let fixed = self.translation.fixed_table(table, ty);
             if fixed != Some(true) {
                 let callee_ty = self.load_vm(self.i32, fref, u32::from(fr.type_index()));
                 let interned = module.types[ty].unwrap_module_type_index();
@@ -2104,14 +2054,13 @@ impl<'a> T<'a> {
                 self.trap_if(bad, Trap::BadSignature);
             }
             let code = self.load_vm(self.ptr, fref, u32::from(fr.wasm_call()));
-            // A function defined here runs with this very vmctx.
             let vmctx = match fixed {
                 Some(_) => self.vmctx,
                 None => self.load_vm(self.ptr, fref, u32::from(fr.vmctx())),
             };
-            let fty = self.fn_type(sig);
-            let args = self.call_args(sig, vmctx);
-            self.finish_call(sig, fty, code, args);
+            let fty = self.fn_type(&sig);
+            let args = self.call_args(&sig, vmctx);
+            self.finish_call(&sig, fty, code, args);
             Ok(())
         }
     }
