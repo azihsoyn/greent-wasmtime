@@ -1,0 +1,246 @@
+diff --git a/crates/cranelift/src/func_environ.rs b/crates/cranelift/src/func_environ.rs
+index f44da473..a96a7fff 100644
+--- a/crates/cranelift/src/func_environ.rs
++++ b/crates/cranelift/src/func_environ.rs
+@@ -2798,6 +2798,106 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
+         sig_ref: ir::SigRef,
+         callee: ir::Value,
+         call_args: &[ir::Value],
++    ) -> WasmResult<Option<CallRets>> {
++        let Some((targets, all)) = self.fixed_table_targets(table_index, ty_index) else {
++            return self.indirect_call_through_table(
++                table_index,
++                ty_index,
++                sig_ref,
++                callee,
++                call_args,
++            );
++        };
++        // greent patch: the table never changes (`Module::fixed_tables`), so
++        // compare the index with the entries of this type and call the function
++        // directly. Any other index takes the checked path, which traps.
++        let done = self.builder.create_block();
++        let types: Vec<_> = self.builder.func.dfg.signatures[sig_ref]
++            .returns
++            .iter()
++            .map(|r| r.value_type)
++            .collect();
++        let rets: CallRets = types
++            .iter()
++            .map(|ty| self.builder.append_block_param(done, *ty))
++            .collect();
++        let finish = |builder: &mut FunctionBuilder, rets: &CallRets| {
++            let args: Vec<ir::BlockArg> = rets.iter().map(|v| (*v).into()).collect();
++            builder.ins().jump(done, &args);
++        };
++        for (index, func) in targets {
++            let hit = self.builder.create_block();
++            let miss = self.builder.create_block();
++            let is = self
++                .builder
++                .ins()
++                .icmp_imm_u(IntCC::Equal, callee, i64::from(index));
++            self.builder.ins().brif(is, hit, &[], miss, &[]);
++            self.builder.seal_block(hit);
++            self.builder.seal_block(miss);
++            self.builder.switch_to_block(hit);
++            let call = Call::new(self.builder, self.env, self.srcloc);
++            if let Reachability::Reachable(r) = call.direct_call(func, sig_ref, call_args)? {
++                finish(self.builder, &r);
++            }
++            self.builder.switch_to_block(miss);
++            if all {
++                self.builder.set_cold_block(miss);
++            }
++        }
++        let call = Call::new(self.builder, self.env, self.srcloc);
++        if let Some(r) =
++            call.indirect_call_through_table(table_index, ty_index, sig_ref, callee, call_args)?
++        {
++            finish(self.builder, &r);
++        }
++        self.builder.seal_block(done);
++        self.builder.switch_to_block(done);
++        self.handle_call_result_stackmap(&rets, sig_ref);
++        Ok(Some(rets))
++    }
++
++    /// greent patch: for a table that never changes, its entries of type
++    /// `ty_index` (index, function), few enough to compare with, and whether
++    /// no other entry can be called with that type.
++    fn fixed_table_targets(
++        &self,
++        table_index: TableIndex,
++        ty_index: TypeIndex,
++    ) -> Option<(Vec<(u32, FuncIndex)>, bool)> {
++        static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
++        let max = *MAX.get_or_init(|| {
++            std::env::var("GREENT_CRANELIFT_STATIC_TABLE_MAX").map_or(4, |v| v.parse().unwrap())
++        });
++        let module = self.env.module;
++        if self.tail || !module.fixed_tables.contains(&table_index) {
++            return None;
++        }
++        let image = &module.table_initialization[module.defined_table_index(table_index)?];
++        let ty = module.types[ty_index];
++        let targets: Vec<_> = image
++            .iter()
++            .enumerate()
++            .filter(|(_, f)| !f.is_reserved_value() && module.functions[**f].signature == ty)
++            .take(max + 1)
++            .map(|(i, f)| (u32::try_from(i).unwrap(), *f))
++            .collect();
++        if targets.is_empty()
++            || targets.len() > max
++            || targets.iter().any(|(_, f)| module.is_imported_function(*f))
++        {
++            return None;
++        }
++        Some((targets, true))
++    }
++
++    fn indirect_call_through_table(
++        mut self,
++        table_index: TableIndex,
++        ty_index: TypeIndex,
++        sig_ref: ir::SigRef,
++        callee: ir::Value,
++        call_args: &[ir::Value],
+     ) -> WasmResult<Option<CallRets>> {
+         let (code_ptr, callee_vmctx) = match self.check_and_load_code_and_callee_vmctx(
+             table_index,
+diff --git a/crates/environ/src/compile/module_environ.rs b/crates/environ/src/compile/module_environ.rs
+index f3b8bc00..e94a1bd9 100644
+--- a/crates/environ/src/compile/module_environ.rs
++++ b/crates/environ/src/compile/module_environ.rs
+@@ -938,6 +938,29 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
+                 let cnt = usize::try_from(count).unwrap();
+                 self.result.function_body_inputs.reserve_exact(cnt);
+                 self.result.debuginfo.wasm_file.code_section_offset = unchecked_range.start;
++
++                // greent patch: the tables that may turn out never to change
++                // (`Module::fixed_tables`). Each function body removes those
++                // it writes.
++                if static_table_calls() && self.tunables.table_lazy_init && !self.tunables.debug_guest {
++                    let module = &mut self.result.module;
++                    let exported: alloc::collections::BTreeSet<_> = module
++                        .exports
++                        .iter()
++                        .filter_map(|(_, e)| match e {
++                            EntityIndex::Table(t) => Some(*t),
++                            _ => None,
++                        })
++                        .collect();
++                    for (i, t) in module.tables.iter().skip(module.num_imported_tables) {
++                        if t.ref_type.heap_type == WasmHeapType::Func
++                            && !t.shared
++                            && !exported.contains(&i)
++                        {
++                            module.fixed_tables.insert(i);
++                        }
++                    }
++                }
+             }
+ 
+             Payload::CodeSectionEntry(body) => {
+@@ -975,6 +998,23 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
+                     }
+                     self.result.module.per_thread_tables = per_thread;
+                 }
++                // greent patch: find the tables no function writes.
++                if !self.result.module.fixed_tables.is_empty() {
++                    let fixed = &mut self.result.module.fixed_tables;
++                    let mut ops = body.get_operators_reader()?;
++                    while !ops.eof() && !fixed.is_empty() {
++                        if let wasmparser::Operator::TableSet { table }
++                        | wasmparser::Operator::TableGrow { table }
++                        | wasmparser::Operator::TableFill { table }
++                        | wasmparser::Operator::TableCopy {
++                            dst_table: table, ..
++                        }
++                        | wasmparser::Operator::TableInit { table, .. } = ops.read()?
++                        {
++                            fixed.remove(&TableIndex::from_u32(table));
++                        }
++                    }
++                }
+                 let func_index =
+                     self.result.code_index + self.result.module.num_imported_funcs as u32;
+                 let func_index = FuncIndex::from_u32(func_index);
+@@ -1742,6 +1782,19 @@ impl ModuleTranslation<'_> {
+     pub fn finalize_table_init(&mut self, tunables: &Tunables, types: &mut ModuleTypesBuilder) {
+         if tunables.table_lazy_init {
+             self.try_func_table_init();
++        } else {
++            self.module.fixed_tables.clear();
++        }
++        // greent patch: a segment left to run at instantiation writes its
++        // table, and an initial value left is not in the image.
++        for segment in self.table_initialization.segments.iter() {
++            self.module.fixed_tables.remove(&segment.table_index);
++        }
++        for (i, value) in self.table_initialization.initial_values.iter() {
++            if !matches!(value, TableInitialValue::Null) {
++                let table = self.module.table_index(i);
++                self.module.fixed_tables.remove(&table);
++            }
+         }
+ 
+         // If any table has a non-null initializers, or if there's any active
+@@ -1915,6 +1968,16 @@ impl ModuleTranslation<'_> {
+     }
+ }
+ 
++/// greent patch (on unless `GREENT_CRANELIFT_STATIC_TABLE=0`): an indirect call
++/// through a table that never changes compares the index with the entries that
++/// have the call's type and calls them directly.
++fn static_table_calls() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        std::env::var_os("GREENT_CRANELIFT_STATIC_TABLE").is_none_or(|v| v != "0")
++    })
++}
++
+ /// Returns whether evaluating any element of `elements` may trap.
+ fn elements_may_trap(elements: &TableSegmentElements) -> bool {
+     match elements {
+diff --git a/crates/environ/src/module.rs b/crates/environ/src/module.rs
+index b8ef4b76..750ab45a 100644
+--- a/crates/environ/src/module.rs
++++ b/crates/environ/src/module.rs
+@@ -227,6 +227,11 @@ pub struct Module {
+     /// Whether or not this module has a start function,
+     pub startup: ModuleStartup,
+ 
++    /// greent patch: the tables whose contents never differ from their image
++    /// in `table_initialization`: defined here, not exported, and written by
++    /// no function and no remaining segment.
++    pub fixed_tables: alloc::collections::BTreeSet<TableIndex>,
++
+     /// Precompute per-table static images, if applicable.
+     ///
+     /// This map tracks, for each defined table in this module, the initial
+@@ -452,6 +457,7 @@ impl Module {
+             thread_global_copies: 1,
+             component_thread_globals: None,
+             per_thread_tables: false,
++            fixed_tables: Default::default(),
+             component_core: false,
+         }
+     }
+@@ -874,6 +880,7 @@ impl TypeTrace for Module {
+             thread_global_copies: _,
+             component_thread_globals: _,
+             per_thread_tables: _,
++            fixed_tables: _,
+             component_core: _,
+         } = self;
+ 
+@@ -936,6 +943,7 @@ impl TypeTrace for Module {
+             thread_global_copies: _,
+             component_thread_globals: _,
+             per_thread_tables: _,
++            fixed_tables: _,
+             component_core: _,
+         } = self;
+ 
