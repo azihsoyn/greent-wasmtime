@@ -1,0 +1,165 @@
+diff --git a/cranelift/codegen/src/isa/x64/inst/emit.rs b/cranelift/codegen/src/isa/x64/inst/emit.rs
+index f4d77444..c1b36f42 100644
+--- a/cranelift/codegen/src/isa/x64/inst/emit.rs
++++ b/cranelift/codegen/src/isa/x64/inst/emit.rs
+@@ -81,6 +81,7 @@ fn emit_jcc_no_offset(sink: &mut MachBuffers<Inst>, cc: CC) {
+         sink,
+         incoming_arg_offset: 0,
+         slot_offset: 0,
++        spill_slot_offset: 0,
+     });
+ }
+ 
+@@ -97,6 +98,7 @@ fn uncond_jmp(sink: &mut MachBuffers<Inst>, label: MachLabel) {
+         sink,
+         incoming_arg_offset: 0,
+         slot_offset: 0,
++        spill_slot_offset: 0,
+     });
+     debug_assert_eq!(sink.cur_offset(), uncond_disp_off + 4);
+     debug_assert_eq!(sink.cur_offset(), uncond_end);
+@@ -1921,6 +1923,10 @@ pub(crate) fn emit(
+                     )
+                     .unwrap(),
+                     slot_offset: i32::try_from(frame.outgoing_args_size).unwrap(),
++                    spill_slot_offset: i32::try_from(
++                        frame.outgoing_args_size + frame.stackslots_size,
++                    )
++                    .unwrap(),
+                 },
+             );
+         }
+diff --git a/cranelift/codegen/src/isa/x64/inst/external.rs b/cranelift/codegen/src/isa/x64/inst/external.rs
+index 486ed735..9ca04aa1 100644
+--- a/cranelift/codegen/src/isa/x64/inst/external.rs
++++ b/cranelift/codegen/src/isa/x64/inst/external.rs
+@@ -261,6 +261,9 @@ where
+     T: OperandVisitorImpl,
+ {
+     pub collector: &'a mut T,
++    /// greent patch: whether an operand that may be memory can stay in its spill
++    /// slot.
++    pub spill_operands: bool,
+ }
+ 
+ impl<'a, T: OperandVisitor> asm::RegisterVisitor<CraneliftRegisters> for RegallocVisitor<'a, T> {
+@@ -268,6 +271,29 @@ impl<'a, T: OperandVisitor> asm::RegisterVisitor<CraneliftRegisters> for Regallo
+         self.collector.reg_use(reg);
+     }
+ 
++    /// greent patch: an operand that may be in memory does not need a register.
++    fn read_gpr_mem(&mut self, op: &mut asm::GprMem<Gpr, Gpr>) {
++        let reg = match op {
++            asm::GprMem::Gpr(reg) => reg,
++            asm::GprMem::Mem(amode) => return self.read_amode(amode),
++        };
++        if !self.spill_operands || reg.to_reg().to_real_reg().is_some() {
++            return self.read_gpr(reg);
++        }
++        self.collector.any_use(reg);
++        // After register allocation the operand may be a spill slot.
++        if let Some(slot) = reg.to_reg().to_spillslot() {
++            *op = asm::GprMem::Mem(asm::Amode::ImmReg {
++                base: Gpr::RSP,
++                simm32: asm::AmodeOffsetPlusKnownOffset {
++                    simm32: i32::try_from(slot.index() * 8).unwrap().into(),
++                    offset: Some(offsets::KEY_SPILL_SLOT),
++                },
++                trap: None,
++            });
++        }
++    }
++
+     fn read_write_gpr(&mut self, reg: &mut PairedGpr) {
+         let PairedGpr { read, write } = reg;
+         self.collector.reg_use(read);
+@@ -329,6 +355,25 @@ impl<'a, T: OperandVisitor> asm::RegisterVisitor<CraneliftRegisters> for Regallo
+     }
+ }
+ 
++/// greent patch: whether `inst` reads the same value when its register-or-memory
++/// operand moves from a register to memory. `bt` with a register for the bit
++/// index does not: in memory the index may go past the operand.
++pub(crate) fn may_read_spill_slot(inst: &AsmInst) -> bool {
++    use asm::inst::Inst::*;
++    spill_operands_enabled() && !matches!(inst, btw_mr(_) | btl_mr(_) | btq_mr(_))
++}
++
++#[cfg(feature = "std")]
++fn spill_operands_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_SPILL_OPERANDS").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn spill_operands_enabled() -> bool {
++    true
++}
++
+ /// A helper for building a fixed register from its hardware encoding.
+ fn fixed_reg(enc: u8, class: RegClass) -> Reg {
+     let preg = PReg::new(usize::from(enc), class);
+@@ -427,6 +472,7 @@ impl<R: asm::AsReg> From<Amode> for asm::GprMem<R, Gpr> {
+ pub mod offsets {
+     pub const KEY_INCOMING_ARG: u8 = 0;
+     pub const KEY_SLOT_OFFSET: u8 = 1;
++    pub const KEY_SPILL_SLOT: u8 = 2;
+ }
+ 
+ /// Implementor of the [`asm::CodeSink`] trait.
+@@ -437,6 +483,8 @@ pub struct AsmCodeSink<'a, 'b> {
+     pub incoming_arg_offset: i32,
+     /// The value of `KEY_SLOT_OFFSET`.
+     pub slot_offset: i32,
++    /// The value of `KEY_SPILL_SLOT`.
++    pub spill_slot_offset: i32,
+ }
+ 
+ impl asm::CodeSink for AsmCodeSink<'_, '_> {
+@@ -479,6 +527,7 @@ impl asm::CodeSink for AsmCodeSink<'_, '_> {
+         match offset {
+             offsets::KEY_INCOMING_ARG => self.incoming_arg_offset,
+             offsets::KEY_SLOT_OFFSET => self.slot_offset,
++            offsets::KEY_SPILL_SLOT => self.spill_slot_offset,
+             other => panic!("unknown \"known\" offset {other}"),
+         }
+     }
+diff --git a/cranelift/codegen/src/isa/x64/inst/mod.rs b/cranelift/codegen/src/isa/x64/inst/mod.rs
+index 07a0d4e6..bf742e92 100644
+--- a/cranelift/codegen/src/isa/x64/inst/mod.rs
++++ b/cranelift/codegen/src/isa/x64/inst/mod.rs
+@@ -1277,7 +1277,11 @@ fn x64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
+         Inst::SequencePoint { .. } => {}
+ 
+         Inst::External { inst } => {
+-            inst.visit(&mut external::RegallocVisitor { collector });
++            let spill_operands = external::may_read_spill_slot(inst);
++            inst.visit(&mut external::RegallocVisitor {
++                collector,
++                spill_operands,
++            });
+         }
+     }
+ }
+diff --git a/cranelift/codegen/src/machinst/reg.rs b/cranelift/codegen/src/machinst/reg.rs
+index 29218857..d6521e5b 100644
+--- a/cranelift/codegen/src/machinst/reg.rs
++++ b/cranelift/codegen/src/machinst/reg.rs
+@@ -531,6 +531,17 @@ pub trait OperandVisitorImpl: OperandVisitor {
+         );
+     }
+ 
++    /// greent patch: add a use that can be allocated to either a register or a
++    /// spillslot, at the start of the instruction (`Before` position).
++    fn any_use(&mut self, reg: &mut impl AsMut<Reg>) {
++        self.add_operand(
++            reg.as_mut(),
++            OperandConstraint::Any,
++            OperandKind::Use,
++            OperandPos::Early,
++        );
++    }
++
+     /// Add a use that can be allocated to either a register or a
+     /// spillslot, at the end of the instruction (`After` position).
+     fn any_late_use(&mut self, reg: &mut impl AsMut<Reg>) {
