@@ -47,7 +47,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: asm-${{ matrix.os }}
-          path: ${{ runner.temp }}/asm
+          path: ${{ runner.temp }}/asm.tar
           retention-days: 7
 
   bench:
@@ -57,16 +57,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-24.04, shard: 1, wasi_sdk: x86_64-linux, wasi_sdk_sha256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
-          - { os: ubuntu-24.04, shard: 2, wasi_sdk: x86_64-linux, wasi_sdk_sha256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
-          - { os: ubuntu-24.04, shard: 3, wasi_sdk: x86_64-linux, wasi_sdk_sha256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
-          - { os: ubuntu-24.04, shard: 4, wasi_sdk: x86_64-linux, wasi_sdk_sha256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
-          - { os: ubuntu-24.04, shard: 5, wasi_sdk: x86_64-linux, wasi_sdk_sha256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
-          - { os: ubuntu-24.04, shard: 6, wasi_sdk: x86_64-linux, wasi_sdk_sha256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
           - { os: ubuntu-24.04-arm, shard: 1, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
           - { os: ubuntu-24.04-arm, shard: 2, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
           - { os: ubuntu-24.04-arm, shard: 3, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
           - { os: ubuntu-24.04-arm, shard: 4, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
+          - { os: ubuntu-24.04-arm, shard: 5, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
+          - { os: ubuntu-24.04-arm, shard: 6, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
+          - { os: ubuntu-24.04-arm, shard: 7, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
+          - { os: ubuntu-24.04-arm, shard: 8, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 340
     env:
@@ -91,36 +89,16 @@ jobs:
       - name: Vendor patched wasmtime
         run: |
           git submodule update --init --depth 1 vendor/wasmtime-src
-          git -C vendor/wasmtime-src apply ../../exp/static-table.patch ../../exp/shift.patch
+          git -C vendor/wasmtime-src apply ../../exp/static-table.patch ../../exp/shift.patch ../../exp/store-zero.patch
 
       - name: Build the runners
         run: |
           (cd exp/sg && cargo build --release --locked)
-          (cd exp/sg51 && cargo build --release --locked)
-
-      - name: Download Node and Bun
-        shell: bash
-        run: |
-          cd "$RUNNER_TEMP"
-          if [ "$(uname -m)" = x86_64 ]; then n=x64 b=x64 h=a88270d43012c3dd0bf41f1977af753851c383b179c889ae1dba822c43533b8e
-          else n=arm64 b=aarch64 h=24f0230bcb70747cf48920197a22ba4e057d67636381a3a764b6a77f7062f159; fi
-          curl -fsSLO "https://nodejs.org/dist/v26.15.1/node-v26.15.1-linux-$n.tar.xz"
-          curl -fsSL https://nodejs.org/dist/v26.15.1/SHASUMS256.txt | grep "node-v26.15.1-linux-$n.tar.xz" | sha256sum -c -
-          tar xf "node-v26.15.1-linux-$n.tar.xz"
-          curl -fsSLO "https://github.com/oven-sh/bun/releases/download/bun-v1.5.0/bun-linux-$b.zip"
-          echo "$h  bun-linux-$b.zip" | sha256sum -c -
-          unzip -q "bun-linux-$b.zip"
-          echo "NODE=$PWD/node-v26.15.1-linux-$n/bin/node" >> "$GITHUB_ENV"
-          echo "BUN=$PWD/bun-linux-$b/bun" >> "$GITHUB_ENV"
-
-      - name: Download Wasmer
-        run: bash exp/wasmer/setup.sh
 
       - name: Measure Sightglass
         shell: bash
         run: |
           set -o pipefail
-          "$NODE" --version; "$NODE" -p process.versions.v8; "$BUN" --version
           git clone -q https://github.com/bytecodealliance/sightglass.git "$RUNNER_TEMP/sightglass"
           git -C "$RUNNER_TEMP/sightglass" checkout -q f0d2040f4b1c521be5b763241f5c3b1146efff97
-          SGBIN="$PWD/exp/sg/target/release/sgup" SG51="$PWD/exp/sg51/target/release/sg51" SIGHTGLASS="$RUNNER_TEMP/sightglass" python3 exp/measure.py | tee -a "$GITHUB_STEP_SUMMARY"
+          SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass" python3 exp/table.py | tee -a "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,192 @@
+diff --git a/cranelift/codegen/src/isa/aarch64/inst.isle b/cranelift/codegen/src/isa/aarch64/inst.isle
+index f4a259f9..37b3d704 100644
+--- a/cranelift/codegen/src/isa/aarch64/inst.isle
++++ b/cranelift/codegen/src/isa/aarch64/inst.isle
+@@ -3829,6 +3829,16 @@
+             (_ Unit (emit (MInst.LoadP64 dst1 dst2 amode flags))))
+         (value_regs dst1 dst2)))
+ 
++;; greent patch (on unless `GREENT_CRANELIFT_STORE_ZERO=0`): a stored value, which
++;; is the zero register for a constant 0.
++(decl store_src (Value) Reg)
++(rule (store_src value) value)
++(rule 1 (store_src (u64_from_iconst 0))
++      (if-let true (store_zero_enabled))
++  (zero_reg))
++(decl pure store_zero_enabled () bool)
++(extern constructor store_zero_enabled store_zero_enabled)
++
+ ;; Helpers for generating various store instructions with varying
+ ;; widths.
+ (attr aarch64_store8 (veri chain))
+@@ -5491,54 +5501,62 @@
+ ;; would overlap the i128 rule's priority.
+ (decl pure partial cheaper_cmp_const (Type u64 bool bool) u64)
+ (extern constructor cheaper_cmp_const cheaper_cmp_const)
++;; The constant goes into the instruction if it fits there.
++(decl cmp_const (Type Reg u64) ProducesFlags)
++(rule (cmp_const ty a c) (cmp (operand_size ty) a (imm ty (ImmExtend.Zero) c)))
++(rule 1 (cmp_const ty a (imm12_from_u64 c))
++      (if-let true (cmp_const_imm_enabled))
++  (cmp_imm (operand_size ty) a c))
++(decl pure cmp_const_imm_enabled () bool)
++(extern constructor cmp_const_imm_enabled cmp_const_imm_enabled)
+ (rule 4 (emit_icmp (IntCC.UnsignedGreaterThanOrEqual) a @ (value_type $I32) (u64_from_iconst b))
+       (if-let c (cheaper_cmp_const $I32 b false false))
+-  (CondResult.Cond (cmp (operand_size $I32) a (imm $I32 (ImmExtend.Zero) c)) (Cond.Hi)))
++  (CondResult.Cond (cmp_const $I32 a c) (Cond.Hi)))
+ (rule 4 (emit_icmp (IntCC.UnsignedLessThan) a @ (value_type $I32) (u64_from_iconst b))
+       (if-let c (cheaper_cmp_const $I32 b false false))
+-  (CondResult.Cond (cmp (operand_size $I32) a (imm $I32 (ImmExtend.Zero) c)) (Cond.Ls)))
++  (CondResult.Cond (cmp_const $I32 a c) (Cond.Ls)))
+ (rule 4 (emit_icmp (IntCC.UnsignedGreaterThan) a @ (value_type $I32) (u64_from_iconst b))
+       (if-let c (cheaper_cmp_const $I32 b false true))
+-  (CondResult.Cond (cmp (operand_size $I32) a (imm $I32 (ImmExtend.Zero) c)) (Cond.Hs)))
++  (CondResult.Cond (cmp_const $I32 a c) (Cond.Hs)))
+ (rule 4 (emit_icmp (IntCC.UnsignedLessThanOrEqual) a @ (value_type $I32) (u64_from_iconst b))
+       (if-let c (cheaper_cmp_const $I32 b false true))
+-  (CondResult.Cond (cmp (operand_size $I32) a (imm $I32 (ImmExtend.Zero) c)) (Cond.Lo)))
++  (CondResult.Cond (cmp_const $I32 a c) (Cond.Lo)))
+ (rule 4 (emit_icmp (IntCC.SignedGreaterThanOrEqual) a @ (value_type $I32) (u64_from_iconst b))
+       (if-let c (cheaper_cmp_const $I32 b true false))
+-  (CondResult.Cond (cmp (operand_size $I32) a (imm $I32 (ImmExtend.Zero) c)) (Cond.Gt)))
++  (CondResult.Cond (cmp_const $I32 a c) (Cond.Gt)))
+ (rule 4 (emit_icmp (IntCC.SignedLessThan) a @ (value_type $I32) (u64_from_iconst b))
+       (if-let c (cheaper_cmp_const $I32 b true false))
+-  (CondResult.Cond (cmp (operand_size $I32) a (imm $I32 (ImmExtend.Zero) c)) (Cond.Le)))
++  (CondResult.Cond (cmp_const $I32 a c) (Cond.Le)))
+ (rule 4 (emit_icmp (IntCC.SignedGreaterThan) a @ (value_type $I32) (u64_from_iconst b))
+       (if-let c (cheaper_cmp_const $I32 b true true))
+-  (CondResult.Cond (cmp (operand_size $I32) a (imm $I32 (ImmExtend.Zero) c)) (Cond.Ge)))
++  (CondResult.Cond (cmp_const $I32 a c) (Cond.Ge)))
+ (rule 4 (emit_icmp (IntCC.SignedLessThanOrEqual) a @ (value_type $I32) (u64_from_iconst b))
+       (if-let c (cheaper_cmp_const $I32 b true true))
+-  (CondResult.Cond (cmp (operand_size $I32) a (imm $I32 (ImmExtend.Zero) c)) (Cond.Lt)))
++  (CondResult.Cond (cmp_const $I32 a c) (Cond.Lt)))
+ (rule 4 (emit_icmp (IntCC.UnsignedGreaterThanOrEqual) a @ (value_type $I64) (u64_from_iconst b))
+       (if-let c (cheaper_cmp_const $I64 b false false))
+-  (CondResult.Cond (cmp (operand_size $I64) a (imm $I64 (ImmExtend.Zero) c)) (Cond.Hi)))
++  (CondResult.Cond (cmp_const $I64 a c) (Cond.Hi)))
+ (rule 4 (emit_icmp (IntCC.UnsignedLessThan) a @ (value_type $I64) (u64_from_iconst b))
+       (if-let c (cheaper_cmp_const $I64 b false false))
+-  (CondResult.Cond (cmp (operand_size $I64) a (imm $I64 (ImmExtend.Zero) c)) (Cond.Ls)))
++  (CondResult.Cond (cmp_const $I64 a c) (Cond.Ls)))
+ (rule 4 (emit_icmp (IntCC.UnsignedGreaterThan) a @ (value_type $I64) (u64_from_iconst b))
+       (if-let c (cheaper_cmp_const $I64 b false true))
+-  (CondResult.Cond (cmp (operand_size $I64) a (imm $I64 (ImmExtend.Zero) c)) (Cond.Hs)))
++  (CondResult.Cond (cmp_const $I64 a c) (Cond.Hs)))
+ (rule 4 (emit_icmp (IntCC.UnsignedLessThanOrEqual) a @ (value_type $I64) (u64_from_iconst b))
+       (if-let c (cheaper_cmp_const $I64 b false true))
+-  (CondResult.Cond (cmp (operand_size $I64) a (imm $I64 (ImmExtend.Zero) c)) (Cond.Lo)))
++  (CondResult.Cond (cmp_const $I64 a c) (Cond.Lo)))
+ (rule 4 (emit_icmp (IntCC.SignedGreaterThanOrEqual) a @ (value_type $I64) (u64_from_iconst b))
+       (if-let c (cheaper_cmp_const $I64 b true false))
+-  (CondResult.Cond (cmp (operand_size $I64) a (imm $I64 (ImmExtend.Zero) c)) (Cond.Gt)))
++  (CondResult.Cond (cmp_const $I64 a c) (Cond.Gt)))
+ (rule 4 (emit_icmp (IntCC.SignedLessThan) a @ (value_type $I64) (u64_from_iconst b))
+       (if-let c (cheaper_cmp_const $I64 b true false))
+-  (CondResult.Cond (cmp (operand_size $I64) a (imm $I64 (ImmExtend.Zero) c)) (Cond.Le)))
++  (CondResult.Cond (cmp_const $I64 a c) (Cond.Le)))
+ (rule 4 (emit_icmp (IntCC.SignedGreaterThan) a @ (value_type $I64) (u64_from_iconst b))
+       (if-let c (cheaper_cmp_const $I64 b true true))
+-  (CondResult.Cond (cmp (operand_size $I64) a (imm $I64 (ImmExtend.Zero) c)) (Cond.Ge)))
++  (CondResult.Cond (cmp_const $I64 a c) (Cond.Ge)))
+ (rule 4 (emit_icmp (IntCC.SignedLessThanOrEqual) a @ (value_type $I64) (u64_from_iconst b))
+       (if-let c (cheaper_cmp_const $I64 b true true))
+-  (CondResult.Cond (cmp (operand_size $I64) a (imm $I64 (ImmExtend.Zero) c)) (Cond.Lt)))
++  (CondResult.Cond (cmp_const $I64 a c) (Cond.Lt)))
+ 
+ ;; For direct equality comparisons to zero transform the other operand into a
+ ;; nonzero comparison and then invert the whole conditional to test for zero.
+diff --git a/cranelift/codegen/src/isa/aarch64/lower.isle b/cranelift/codegen/src/isa/aarch64/lower.isle
+index 2f3399fc..3621dfd4 100644
+--- a/cranelift/codegen/src/isa/aarch64/lower.isle
++++ b/cranelift/codegen/src/isa/aarch64/lower.isle
+@@ -2902,32 +2902,32 @@
+ (rule store_i8_aarch64_store8 (lower
+        (store (little_or_native_endian flags) value @ (value_type $I8) address offset))
+       (side_effect
+-       (aarch64_store8 (amode $I8 address offset) flags value)))
++       (aarch64_store8 (amode $I8 address offset) flags (store_src value))))
+ (rule store_i16_aarch64_store16 (lower
+        (store (little_or_native_endian flags) value @ (value_type $I16) address offset))
+       (side_effect
+-       (aarch64_store16 (amode $I16 address offset) flags value)))
++       (aarch64_store16 (amode $I16 address offset) flags (store_src value))))
+ (rule store_i32_aarch64_store32 (lower
+        (store (little_or_native_endian flags) value @ (value_type $I32) address offset))
+       (side_effect
+-       (aarch64_store32 (amode $I32 address offset) flags value)))
++       (aarch64_store32 (amode $I32 address offset) flags (store_src value))))
+ (rule store_i64_aarch64_store64 (lower
+        (store (little_or_native_endian flags) value @ (value_type $I64) address offset))
+       (side_effect
+-       (aarch64_store64 (amode $I64 address offset) flags value)))
++       (aarch64_store64 (amode $I64 address offset) flags (store_src value))))
+ 
+ (rule (lower
+        (istore8 (little_or_native_endian flags) value address offset))
+       (side_effect
+-       (aarch64_store8 (amode $I8 address offset) flags value)))
++       (aarch64_store8 (amode $I8 address offset) flags (store_src value))))
+ (rule (lower
+        (istore16 (little_or_native_endian flags) value address offset))
+       (side_effect
+-       (aarch64_store16 (amode $I16 address offset) flags value)))
++       (aarch64_store16 (amode $I16 address offset) flags (store_src value))))
+ (rule (lower
+        (istore32 (little_or_native_endian flags) value address offset))
+       (side_effect
+-       (aarch64_store32 (amode $I32 address offset) flags value)))
++       (aarch64_store32 (amode $I32 address offset) flags (store_src value))))
+ 
+ (rule store_i128 (lower
+        (store (little_or_native_endian flags) value @ (value_type $I128) address offset))
+diff --git a/cranelift/codegen/src/isa/aarch64/lower/isle.rs b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
+index ca6058b4..f86ef8ad 100644
+--- a/cranelift/codegen/src/isa/aarch64/lower/isle.rs
++++ b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
+@@ -297,6 +297,14 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
+     /// greent patch: `c - 1` (`inc` false) or `c + 1` (`inc` true), when it
+     /// takes fewer instructions to materialize than `c` and does not wrap
+     /// around in `ty` (signed or unsigned).
++    fn store_zero_enabled(&mut self) -> bool {
++        store_zero_enabled()
++    }
++
++    fn cmp_const_imm_enabled(&mut self) -> bool {
++        cmp_const_imm_enabled()
++    }
++
+     fn cheaper_cmp_const(&mut self, ty: Type, c: u64, signed: bool, inc: bool) -> Option<u64> {
+         if !cmp_const_enabled() {
+             return None;
+@@ -1112,6 +1120,28 @@ fn cmp_const_enabled() -> bool {
+     true
+ }
+ 
++#[cfg(feature = "std")]
++fn store_zero_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_STORE_ZERO").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn store_zero_enabled() -> bool {
++    true
++}
++
++#[cfg(feature = "std")]
++fn cmp_const_imm_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_CMP_CONST_IMM").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn cmp_const_imm_enabled() -> bool {
++    true
++}
++
+ #[cfg(feature = "std")]
+ fn cmn_enabled() -> bool {
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

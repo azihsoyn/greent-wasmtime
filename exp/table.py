@@ -1,11 +1,11 @@
-"""Sightglass: indirect calls through tables that never change, on and off, over 4 code positions."""
+"""Sightglass on arm64: zero stored from wzr, and constants in compares, over 8 code positions."""
 import filecmp, json, math, os, random, statistics as st, subprocess, tempfile, time
 G, SG = os.environ["SGBIN"], os.environ["SIGHTGLASS"] + "/benchmarks/"
-S = "GREENT_CRANELIFT_STATIC_TABLE"
-V = {f"{b}{n}": {S: v, **e} for b, e in (("", {}), ("llvm ", {"SG_LLVM": "1"})) for n, v in (("off", "0"), ("off again", "0"), ("on", "1"))}
+Z, C = "GREENT_CRANELIFT_STORE_ZERO", "GREENT_CRANELIFT_CMP_CONST_IMM"
+V = {"off": {Z: "0", C: "0"}, "off again": {Z: "0", C: "0"}, "store": {C: "0"}, "cmp": {Z: "0"}, "on": {}}
 # These use tail calls, which the runner does not enable with LLVM.
 NO_LLVM = ("ocaml", "hoot")
-P, ROUNDS, SHARD = range(4), int(os.environ.get("ROUNDS", "5")), int(os.environ.get("SHARD", "1"))
+P, ROUNDS, SHARD = range(8), int(os.environ.get("ROUNDS", "5")), int(os.environ.get("SHARD", "1"))
 rnd, tmp = random.Random(SHARD), tempfile.mkdtemp()
 suite = [l.strip() for l in open(SG + "default.suite") if l.strip() and l[0] != "#"]
 name = lambda v, s: f"{tmp}/{v.replace(' again', '').replace(' ', '-')}-{s}.cwasm"
