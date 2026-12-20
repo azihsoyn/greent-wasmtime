@@ -1,13 +1,13 @@
 """Sightglass: time with spilled operands reloaded first, over 16 code positions."""
 import json, math, os, random, statistics as st, subprocess, sys, time
 G, SG = os.environ["SGBIN"], os.environ["SIGHTGLASS"] + "/benchmarks"
-V = {"main": {}, "main again": {}, "SPILL_OPERANDS": {"GREENT_CRANELIFT_SPILL_OPERANDS": "0"}, "RELOAD_COPY": {"GREENT_CRANELIFT_RELOAD_COPY": "0"}, "BOTH": {"GREENT_CRANELIFT_SPILL_OPERANDS": "0", "GREENT_CRANELIFT_RELOAD_COPY": "0"}}
+V = {"main": {}, "main again": {}, "SPILL_OPERANDS": {"GREENT_CRANELIFT_SPILL_OPERANDS": "0"}, "ONLY64": {"GREENT_CRANELIFT_SPILL_OPERANDS": "64"}, "BOTH": {"GREENT_CRANELIFT_SPILL_OPERANDS": "0", "GREENT_CRANELIFT_RELOAD_COPY": "0"}}
 N = list(V)[1:]
 P = range(16)
 SHARD = int(os.environ.get("SHARD", "1"))
 rnd = random.Random(SHARD)
 suite = [l.strip() for l in open(SG + "/default.suite") if l.strip() and l[0] != "#"]
-W, ROUNDS = {w: f"{SG}/{w}" for w in suite}, 2
+W, ROUNDS = {w: f"{SG}/{w}" for w in suite if any(k in w for k in ("xchacha20", "keccak", "hashset", "tinygo-regex"))}, 6
 
 
 def run(w, v, s, **k):

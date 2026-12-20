@@ -30,7 +30,7 @@ index f4d77444..c1b36f42 100644
              );
          }
 diff --git a/cranelift/codegen/src/isa/x64/inst/external.rs b/cranelift/codegen/src/isa/x64/inst/external.rs
-index 486ed735..9ca04aa1 100644
+index 486ed735..ac23765a 100644
 --- a/cranelift/codegen/src/isa/x64/inst/external.rs
 +++ b/cranelift/codegen/src/isa/x64/inst/external.rs
 @@ -261,6 +261,9 @@ where
@@ -73,7 +73,7 @@ index 486ed735..9ca04aa1 100644
      fn read_write_gpr(&mut self, reg: &mut PairedGpr) {
          let PairedGpr { read, write } = reg;
          self.collector.reg_use(read);
-@@ -329,6 +355,25 @@ impl<'a, T: OperandVisitor> asm::RegisterVisitor<CraneliftRegisters> for Regallo
+@@ -329,6 +355,35 @@ impl<'a, T: OperandVisitor> asm::RegisterVisitor<CraneliftRegisters> for Regallo
      }
  }
  
@@ -82,7 +82,17 @@ index 486ed735..9ca04aa1 100644
 +/// index does not: in memory the index may go past the operand.
 +pub(crate) fn may_read_spill_slot(inst: &AsmInst) -> bool {
 +    use asm::inst::Inst::*;
-+    spill_operands_enabled() && !matches!(inst, btw_mr(_) | btl_mr(_) | btq_mr(_))
++    if !spill_operands_enabled() || matches!(inst, btw_mr(_) | btl_mr(_) | btq_mr(_)) {
++        return false;
++    }
++    // Experiment: GREENT_CRANELIFT_SPILL_OPERANDS=64 keeps reloads for narrower reads.
++    static WIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    if !*WIDE.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_SPILL_OPERANDS").is_some_and(|v| v == "64")) {
++        return true;
++    }
++    let name = format!("{inst:?}");
++    let name = name.split(['(', '_']).next().unwrap();
++    name.ends_with('q') && !name.ends_with("lq")
 +}
 +
 +#[cfg(feature = "std")]
@@ -99,7 +109,7 @@ index 486ed735..9ca04aa1 100644
  /// A helper for building a fixed register from its hardware encoding.
  fn fixed_reg(enc: u8, class: RegClass) -> Reg {
      let preg = PReg::new(usize::from(enc), class);
-@@ -427,6 +472,7 @@ impl<R: asm::AsReg> From<Amode> for asm::GprMem<R, Gpr> {
+@@ -427,6 +482,7 @@ impl<R: asm::AsReg> From<Amode> for asm::GprMem<R, Gpr> {
  pub mod offsets {
      pub const KEY_INCOMING_ARG: u8 = 0;
      pub const KEY_SLOT_OFFSET: u8 = 1;
@@ -107,7 +117,7 @@ index 486ed735..9ca04aa1 100644
  }
  
  /// Implementor of the [`asm::CodeSink`] trait.
-@@ -437,6 +483,8 @@ pub struct AsmCodeSink<'a, 'b> {
+@@ -437,6 +493,8 @@ pub struct AsmCodeSink<'a, 'b> {
      pub incoming_arg_offset: i32,
      /// The value of `KEY_SLOT_OFFSET`.
      pub slot_offset: i32,
@@ -116,7 +126,7 @@ index 486ed735..9ca04aa1 100644
  }
  
  impl asm::CodeSink for AsmCodeSink<'_, '_> {
-@@ -479,6 +527,7 @@ impl asm::CodeSink for AsmCodeSink<'_, '_> {
+@@ -479,6 +537,7 @@ impl asm::CodeSink for AsmCodeSink<'_, '_> {
          match offset {
              offsets::KEY_INCOMING_ARG => self.incoming_arg_offset,
              offsets::KEY_SLOT_OFFSET => self.slot_offset,
@@ -141,6 +151,28 @@ index 07a0d4e6..bf742e92 100644
          }
      }
  }
+diff --git a/cranelift/codegen/src/machinst/lower.rs b/cranelift/codegen/src/machinst/lower.rs
+index ad631940..362df3b8 100644
+--- a/cranelift/codegen/src/machinst/lower.rs
++++ b/cranelift/codegen/src/machinst/lower.rs
+@@ -1929,7 +1929,7 @@ mod tests {
+         pos.ins().return_(&[v4, v5]);
+         let func = pos.func;
+ 
+-        let uses = super::compute_use_states(&func, None);
++        let (uses, _) = super::compute_use_states(&func, None);
+         assert_eq!(uses[v1], ValueUseState::Multiple);
+         assert_eq!(uses[v2], ValueUseState::Multiple);
+         assert_eq!(uses[v3], ValueUseState::Multiple);
+@@ -1951,7 +1951,7 @@ mod tests {
+         pos.ins().return_(&[v6]);
+         let func = pos.func;
+ 
+-        let uses = super::compute_use_states(&func, None);
++        let (uses, _) = super::compute_use_states(&func, None);
+         assert_eq!(uses[v1], ValueUseState::Multiple);
+         assert_eq!(uses[v2], ValueUseState::Once);
+         assert_eq!(uses[v3], ValueUseState::Once);
 diff --git a/cranelift/codegen/src/machinst/mod.rs b/cranelift/codegen/src/machinst/mod.rs
 index 6af471dd..1d07c6b6 100644
 --- a/cranelift/codegen/src/machinst/mod.rs
@@ -177,10 +209,10 @@ index 29218857..d6521e5b 100644
      fn any_late_use(&mut self, reg: &mut impl AsMut<Reg>) {
 diff --git a/cranelift/codegen/src/machinst/slot_copies.rs b/cranelift/codegen/src/machinst/slot_copies.rs
 new file mode 100644
-index 00000000..988697c5
+index 00000000..9679a6d9
 --- /dev/null
 +++ b/cranelift/codegen/src/machinst/slot_copies.rs
-@@ -0,0 +1,95 @@
+@@ -0,0 +1,169 @@
 +//! greent patch: which registers hold the same value as a spill slot.
 +//!
 +//! Used while a block is emitted, after register allocation: an instruction
@@ -276,8 +308,82 @@ index 00000000..988697c5
 +pub fn reload_copy_enabled() -> bool {
 +    true
 +}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn int(n: usize) -> PReg {
++        PReg::new(n, RegClass::Int)
++    }
++
++    fn slot(n: usize) -> SpillSlot {
++        SpillSlot::new(n)
++    }
++
++    #[test]
++    fn finds_a_spilled_and_a_reloaded_register() {
++        let mut c = SlotCopies::default();
++        assert_eq!(c.find(slot(0)), None);
++        c.spill(int(1), slot(0), 1);
++        assert_eq!(c.find(slot(0)), Some(int(1)));
++        c.reload(int(2), slot(0));
++        c.kill_reg(int(1));
++        assert_eq!(c.find(slot(0)), Some(int(2)));
++        c.clear();
++        assert_eq!(c.find(slot(0)), None);
++    }
++
++    #[test]
++    fn forgets_a_written_register() {
++        let mut c = SlotCopies::default();
++        c.spill(int(1), slot(0), 1);
++        c.define(int(1).into(), 1);
++        assert_eq!(c.find(slot(0)), None);
++
++        c.spill(int(1), slot(0), 1);
++        c.kill_regs(PRegSet::empty().with(int(1)));
++        assert_eq!(c.find(slot(0)), None);
++
++        c.spill(int(1), slot(0), 1);
++        c.reload(int(1), slot(1));
++        assert_eq!(c.find(slot(0)), None);
++        assert_eq!(c.find(slot(1)), Some(int(1)));
++    }
++
++    #[test]
++    fn forgets_a_written_slot() {
++        let mut c = SlotCopies::default();
++        c.spill(int(1), slot(1), 1);
++        c.spill(int(2), slot(1), 1);
++        c.kill_reg(int(2));
++        assert_eq!(c.find(slot(1)), None);
++
++        // A vector takes two slots, and is not tracked itself.
++        c.spill(int(1), slot(1), 1);
++        c.spill(PReg::new(0, RegClass::Float), slot(0), 2);
++        assert_eq!(c.find(slot(0)), None);
++        assert_eq!(c.find(slot(1)), None);
++
++        c.spill(int(1), slot(1), 1);
++        c.define(slot(0).into(), 2);
++        assert_eq!(c.find(slot(1)), None);
++    }
++
++    #[test]
++    fn follows_copies() {
++        let mut c = SlotCopies::default();
++        c.spill(int(1), slot(0), 1);
++        c.copy(int(1), int(2));
++        c.copy(int(2), int(2));
++        c.kill_reg(int(1));
++        assert_eq!(c.find(slot(0)), Some(int(2)));
++        c.copy(int(3), int(2));
++        assert_eq!(c.find(slot(0)), None);
++    }
++}
 diff --git a/cranelift/codegen/src/machinst/vcode.rs b/cranelift/codegen/src/machinst/vcode.rs
-index c49581f8..4cc1615a 100644
+index c49581f8..34ba71b2 100644
 --- a/cranelift/codegen/src/machinst/vcode.rs
 +++ b/cranelift/codegen/src/machinst/vcode.rs
 @@ -24,10 +24,11 @@ use crate::ranges::Ranges;
@@ -306,9 +412,20 @@ index c49581f8..4cc1615a 100644
  
              // Call the new block hook for state
              state.on_new_block();
-@@ -1323,8 +1328,10 @@ impl<I: VCodeInst> VCode<I> {
+@@ -1322,9 +1327,21 @@ impl<I: VCodeInst> VCode<I> {
+                         } else {
                              // Update the operands for this inst using the
                              // allocations from the regalloc result.
++                            // An early def is written before the uses are read.
++                            for (op, alloc) in
++                                self.inst_operands(iix).iter().zip(regalloc.inst_allocs(iix))
++                            {
++                                if op.kind() == OperandKind::Def && op.pos() == OperandPos::Early {
++                                    if let Some(reg) = alloc.as_reg() {
++                                        slot_copies.kill_reg(reg);
++                                    }
++                                }
++                            }
                              let mut allocs = regalloc.inst_allocs(iix).iter();
 +                            let mut defs: SmallVec<[(Reg, RegClass); 4]> = smallvec![];
                              self.insts[iix.index()].get_operands(
@@ -318,7 +435,7 @@ index c49581f8..4cc1615a 100644
                                      let alloc =
                                          allocs.next().expect("enough allocations for all operands");
  
-@@ -1335,12 +1342,30 @@ impl<I: VCodeInst> VCode<I> {
+@@ -1335,12 +1352,30 @@ impl<I: VCodeInst> VCode<I> {
                                          }
                                          *reg = alloc;
                                      } else if let Some(alloc) = alloc.as_stack() {
@@ -351,7 +468,7 @@ index c49581f8..4cc1615a 100644
  
                              log::trace!("emitting: {:?}", self.insts[iix.index()]);
  
-@@ -1408,10 +1433,13 @@ impl<I: VCodeInst> VCode<I> {
+@@ -1408,10 +1443,13 @@ impl<I: VCodeInst> VCode<I> {
                                  let ty = I::canonical_type_for_rc(from.class());
                                  let mv = I::gen_move(to_rreg, from_rreg, ty);
                                  do_aux_emit(&mv, &mut disasm, &mut buffer, &mut state);
@@ -365,7 +482,7 @@ index c49581f8..4cc1615a 100644
                                  let from_rreg = RealReg::from(from);
                                  let spill = self.abi.gen_spill(to, from_rreg);
                                  do_aux_emit(&spill, &mut disasm, &mut buffer, &mut state);
-@@ -1419,9 +1447,22 @@ impl<I: VCodeInst> VCode<I> {
+@@ -1419,9 +1457,22 @@ impl<I: VCodeInst> VCode<I> {
                              (None, Some(to)) => {
                                  // Load from spillslot to register.
                                  let from = from.as_stack().unwrap();
@@ -391,6 +508,178 @@ index c49581f8..4cc1615a 100644
                              }
                              (None, None) => {
                                  panic!("regalloc2 should have eliminated stack-to-stack moves!");
+diff --git a/cranelift/filetests/filetests/isa/pulley32/exceptions.clif b/cranelift/filetests/filetests/isa/pulley32/exceptions.clif
+index 2d3dfef3..455e2123 100644
+--- a/cranelift/filetests/filetests/isa/pulley32/exceptions.clif
++++ b/cranelift/filetests/filetests/isa/pulley32/exceptions.clif
+@@ -133,7 +133,7 @@ function %f4(i32, i32) -> i32, f32, f64 {
+ ;   xstore64 Slot(0), x1 // flags =  notrap aligned
+ ;   xstore64 Slot(8), x0 // flags =  notrap aligned
+ ;   fconst64 f1, 4607182418800017408
+-;   x2 = xload64 Slot(0) // flags = notrap aligned
++;   xmov x2, x1
+ ;   fstore64 Slot(16), f1 // flags =  notrap aligned
+ ;   call CallInfo { dest: PulleyCall { name: TestCase(%g), args: [XReg(p2i)] }, uses: [], defs: [CallRetPair { vreg: Writable { reg: p0f }, location: Reg(p0f, types::F32) }, CallRetPair { vreg: Writable { reg: p0i }, location: Reg(p0i, types::I32) }, CallRetPair { vreg: Writable { reg: p1i }, location: Reg(p1i, types::I32) }], clobbers: PRegSet { bits: [4294967292, 4294967294, 4294967295, 0] }, callee_conv: Tail, caller_conv: Fast, callee_pop_size: 0, try_call_info: Some(TryCallInfo { continuation: MachLabel(3), exception_handlers: [Context(stack2), Tag(tag0, MachLabel(1)), Tag(tag1, MachLabel(2)), Context(stack0), Tag(tag0, MachLabel(4))] }), patchable: false }; jump MachLabel(3); catch [context stack2, tag0: MachLabel(1), tag1: MachLabel(2), context stack0, tag0: MachLabel(4)]
+ ; block1:
+@@ -164,16 +164,16 @@ function %f4(i32, i32) -> i32, f32, f64 {
+ ; xstore64le_o32 sp, 0, x1
+ ; xstore64le_o32 sp, 8, x0
+ ; fconst64 f1, 4607182418800017408
+-; xload64le_o32 x2, sp, 0
++; xmov x2, x1
+ ; fstore64le_o32 sp, 16, f1
+-; call1 x2, 0x2    // target = 0x31
+-; jump 0x27    // target = 0x5c
++; call1 x2, 0x2    // target = 0x2d
++; jump 0x27    // target = 0x58
+ ; xmov x2, x0
+ ; fload64le_o32 f1, sp, 16
+-; jump 0x37    // target = 0x7d
++; jump 0x37    // target = 0x79
+ ; xmov x2, x0
+ ; fload64le_o32 f1, sp, 16
+-; jump 0x26    // target = 0x7d
++; jump 0x26    // target = 0x79
+ ; xone x0
+ ; fload64le_o32 f1, sp, 16
+ ; pop_frame_restore 160, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, sp, spilltmp0
+diff --git a/cranelift/filetests/filetests/isa/pulley32/patchable-call.clif b/cranelift/filetests/filetests/isa/pulley32/patchable-call.clif
+index b09e4e4b..3f0c9a4a 100644
+--- a/cranelift/filetests/filetests/isa/pulley32/patchable-call.clif
++++ b/cranelift/filetests/filetests/isa/pulley32/patchable-call.clif
+@@ -89,9 +89,9 @@ block2(v1: i32):
+ ;   push_frame_save 144, {x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, sp, spilltmp0}
+ ; block0:
+ ;   xstore64 Slot(0), x0 // flags =  notrap aligned
+-;   x1 = xload64 Slot(0) // flags = notrap aligned
+-;   x2 = xload64 Slot(0) // flags = notrap aligned
+-;   x3 = xload64 Slot(0) // flags = notrap aligned
++;   xmov x1, x0
++;   xmov x2, x1
++;   xmov x3, x2
+ ;   call CallInfo { dest: PulleyCall { name: TestCase(%f), args: [] }, uses: [CallArgPair { vreg: p0i, preg: p0i }, CallArgPair { vreg: p1i, preg: p1i }, CallArgPair { vreg: p2i, preg: p2i }, CallArgPair { vreg: p3i, preg: p3i }], defs: [CallRetPair { vreg: Writable { reg: p0i }, location: Reg(p0i, types::I32) }, CallRetPair { vreg: Writable { reg: p1i }, location: Reg(p1i, types::I32) }], clobbers: PRegSet { bits: [4294967292, 4294967295, 4294967295, 0] }, callee_conv: PreserveAll, caller_conv: SystemV, callee_pop_size: 0, try_call_info: Some(TryCallInfo { continuation: MachLabel(1), exception_handlers: [Default(MachLabel(2))] }), patchable: true }; jump MachLabel(1); catch [default: MachLabel(2)]
+ ; block1:
+ ;   x0 = xload64 Slot(0) // flags = notrap aligned
+@@ -105,10 +105,10 @@ block2(v1: i32):
+ ; Disassembled:
+ ; push_frame_save 144, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, sp, spilltmp0
+ ; xstore64le_o32 sp, 0, x0
+-; xload64le_o32 x1, sp, 0
+-; xload64le_o32 x2, sp, 0
+-; xload64le_o32 x3, sp, 0
+-; call 0x1    // target = 0x22
++; xmov x1, x0
++; xmov x2, x1
++; xmov x3, x2
++; call 0x1    // target = 0x16
+ ; xload64le_o32 x0, sp, 0
+ ; pop_frame_restore 144, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, sp, spilltmp0
+ ; ret
+diff --git a/cranelift/filetests/filetests/isa/pulley64/patchable-call.clif b/cranelift/filetests/filetests/isa/pulley64/patchable-call.clif
+index 4d211a11..487376ef 100644
+--- a/cranelift/filetests/filetests/isa/pulley64/patchable-call.clif
++++ b/cranelift/filetests/filetests/isa/pulley64/patchable-call.clif
+@@ -88,9 +88,9 @@ block2(v1: i64):
+ ;   push_frame_save 144, {x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, sp, spilltmp0}
+ ; block0:
+ ;   xstore64 Slot(0), x0 // flags =  notrap aligned
+-;   x1 = xload64 Slot(0) // flags = notrap aligned
+-;   x2 = xload64 Slot(0) // flags = notrap aligned
+-;   x3 = xload64 Slot(0) // flags = notrap aligned
++;   xmov x1, x0
++;   xmov x2, x1
++;   xmov x3, x2
+ ;   call CallInfo { dest: PulleyCall { name: TestCase(%f), args: [] }, uses: [CallArgPair { vreg: p0i, preg: p0i }, CallArgPair { vreg: p1i, preg: p1i }, CallArgPair { vreg: p2i, preg: p2i }, CallArgPair { vreg: p3i, preg: p3i }], defs: [CallRetPair { vreg: Writable { reg: p0i }, location: Reg(p0i, types::I64) }, CallRetPair { vreg: Writable { reg: p1i }, location: Reg(p1i, types::I64) }], clobbers: PRegSet { bits: [4294967292, 4294967295, 4294967295, 0] }, callee_conv: PreserveAll, caller_conv: SystemV, callee_pop_size: 0, try_call_info: Some(TryCallInfo { continuation: MachLabel(1), exception_handlers: [Default(MachLabel(2))] }), patchable: true }; jump MachLabel(1); catch [default: MachLabel(2)]
+ ; block1:
+ ;   x0 = xload64 Slot(0) // flags = notrap aligned
+@@ -103,10 +103,10 @@ block2(v1: i64):
+ ; Disassembled:
+ ; push_frame_save 144, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, sp, spilltmp0
+ ; xstore64le_o32 sp, 0, x0
+-; xload64le_o32 x1, sp, 0
+-; xload64le_o32 x2, sp, 0
+-; xload64le_o32 x3, sp, 0
+-; call 0x1    // target = 0x22
++; xmov x1, x0
++; xmov x2, x1
++; xmov x3, x2
++; call 0x1    // target = 0x16
+ ; xload64le_o32 x0, sp, 0
+ ; pop_frame_restore 144, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, sp, spilltmp0
+ ; ret
+diff --git a/cranelift/filetests/filetests/isa/riscv64/patchable-call.clif b/cranelift/filetests/filetests/isa/riscv64/patchable-call.clif
+index 77c4b48e..59f98e84 100644
+--- a/cranelift/filetests/filetests/isa/riscv64/patchable-call.clif
++++ b/cranelift/filetests/filetests/isa/riscv64/patchable-call.clif
+@@ -151,9 +151,9 @@ block2(v1: i64):
+ ;   fsd fs11,24(sp)
+ ; block0:
+ ;   sd a0,0(slot)
+-;   ld a1,0(slot)
+-;   ld a2,0(slot)
+-;   ld a3,0(slot)
++;   mv a1,a0
++;   mv a2,a1
++;   mv a3,a2
+ ;   call %f; j MachLabel(1); catch [default: MachLabel(2)]
+ ; block1:
+ ;   ld a0,0(slot)
+@@ -247,9 +247,9 @@ block2(v1: i64):
+ ;   fsd fs11, 0x18(sp)
+ ; block1: ; offset 0x70
+ ;   sd a0, 0(sp)
+-;   ld a1, 0(sp)
+-;   ld a2, 0(sp)
+-;   ld a3, 0(sp)
++;   mv a1, a0
++;   mv a2, a1
++;   mv a3, a2
+ ;   auipc ra, 0 ; reloc_external RiscvCallPlt %f 0
+ ;   jalr ra ; patchable call: NOP out last 8 bytes
+ ; block2: ; offset 0x88
+diff --git a/cranelift/filetests/filetests/isa/s390x/patchable-call.clif b/cranelift/filetests/filetests/isa/s390x/patchable-call.clif
+index 71675793..e2d89ae6 100644
+--- a/cranelift/filetests/filetests/isa/s390x/patchable-call.clif
++++ b/cranelift/filetests/filetests/isa/s390x/patchable-call.clif
+@@ -115,9 +115,9 @@ block2(v1: i64):
+ ;   std %f15, 224(%r15)
+ ; block0:
+ ;   stg %r2, 160(%r15)
+-;   lg %r3, 160(%r15)
+-;   lg %r4, 160(%r15)
+-;   lg %r5, 160(%r15)
++;   lgr %r3, %r2
++;   lgr %r4, %r3
++;   lgr %r5, %r4
+ ;   brasl %r14, %f; jg MachLabel(1); catch [default: MachLabel(2)]
+ ; block1:
+ ;   lg %r2, 160(%r15)
+@@ -158,11 +158,11 @@ block2(v1: i64):
+ ;   std %f15, 0xe0(%r15)
+ ; block1: ; offset 0x2a
+ ;   stg %r2, 0xa0(%r15)
+-;   lg %r3, 0xa0(%r15)
+-;   lg %r4, 0xa0(%r15)
+-;   lg %r5, 0xa0(%r15)
+-;   brasl %r14, 0x42 ; reloc_external PLTRel32Dbl %f 2 ; patchable call: NOP out last 6 bytes
+-; block2: ; offset 0x48
++;   lgr %r3, %r2
++;   lgr %r4, %r3
++;   lgr %r5, %r4
++;   brasl %r14, 0x3c ; reloc_external PLTRel32Dbl %f 2 ; patchable call: NOP out last 6 bytes
++; block2: ; offset 0x42
+ ;   lg %r2, 0xa0(%r15)
+ ;   ld %f8, 0xa8(%r15)
+ ;   ld %f9, 0xb0(%r15)
+@@ -174,7 +174,7 @@ block2(v1: i64):
+ ;   ld %f15, 0xe0(%r15)
+ ;   lmg %r6, %r15, 0x118(%r15)
+ ;   br %r14
+-; block3: ; offset 0x76
++; block3: ; offset 0x70
+ ;   lgr %r2, %r6
+ ;   ld %f8, 0xa8(%r15)
+ ;   ld %f9, 0xb0(%r15)
 diff --git a/cranelift/filetests/filetests/isa/x64/ishl.clif b/cranelift/filetests/filetests/isa/x64/ishl.clif
 index b3f7c614..aff66588 100644
 --- a/cranelift/filetests/filetests/isa/x64/ishl.clif
