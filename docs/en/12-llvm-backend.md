@@ -622,6 +622,25 @@ Sightglass's default suite of 29 programs, on 8 x86_64 and 8 arm64 GitHub runner
 - On x86_64 single programs differ by up to 1.3% between two runs of the same setting, so losses smaller than that cannot be ruled out. The largest increases are libsodium-siphashx24 at +1.45 ± 0.80% (+1.12 ± 0.77% with the same setting twice) and libsodium-hash3 at +1.32 ± 1.12% (+1.33 ± 0.61%).
 - The code is 0.20% smaller on average on x86_64 and 0.14% on arm64.
 
+## Compares with constants, computed where they are used (2026-12-21)
+
+`patches/wasmtime-remat-cmp.patch`, `GREENT_CRANELIFT_REMAT_CMP` (`=0` turns it off). Cranelift moves computations that do not depend on a loop in front of it, and computes cheap ones, such as an addition with a constant, again in each block that uses them. Compares with constants were not among the cheap ones. Each result took a register or a stack slot for the whole loop, and had to be read and tested again at its branch. A compare next to its branch sets the flags the branch reads, so it is now computed again too, together with its extension to 32 bits where there is one.
+
+Sightglass's tinygo-regex spends 57% of its time in one function, `(*regexp.machine).add`. On entry it compared a state with each of 1 to 7, and stored most of the results on the stack. The function goes from 2,868 bytes to 2,692 on arm64, and from 3,705 to 3,623 on x86_64.
+
+Sightglass's default suite of 29 programs, on 8 x86_64 and 8 arm64 GitHub runners, over 8 code positions. Change in run time (%, ± is the standard error over the runners):
+
+| | x86_64 | arm64 |
+| --- | ---: | ---: |
+| tinygo-regex | −6.60 ± 1.29 | −8.22 ± 0.42 |
+| switch | +1.41 ± 0.59 | +0.45 ± 0.19 |
+| mean of 29 | −0.15 ± 0.14 | −0.27 ± 0.04 |
+| mean of 29, same setting twice | +0.18 ± 0.09 | −0.00 ± 0.02 |
+
+- On x86_64 the mean does not differ from the noise. Single programs differ by up to 2.2% between two runs of the same setting there.
+- switch is a short program that ends after 0.3 ms. Why it gets slower is not known.
+- The code is 0.10% larger on average on x86_64 and 0.11% on arm64, and at most 2.4%.
+
 ## Cranelift code generation fixes (2026-12-06)
 
 `patches/wasmtime-cranelift-codegen.patch`. Each change has an environment variable to turn it off (`=0`) for comparison.

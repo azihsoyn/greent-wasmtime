@@ -249,4 +249,7 @@ apply . wasmtime-share-addend.patch
 # The low 32 bits of a 64-bit value without a constant from memory on x86_64, and
 # a shift and a mask in one instruction (GREENT_CRANELIFT_MASK32=0 turns it off).
 apply . wasmtime-mask32.patch
+# Compares with constants, computed again where they are used
+# (GREENT_CRANELIFT_REMAT_CMP=0 turns it off).
+apply . wasmtime-remat-cmp.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
