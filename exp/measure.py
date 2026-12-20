@@ -6,8 +6,9 @@ JS = os.path.dirname(os.path.abspath(__file__)) + "/run.mjs"
 NATIVE = {"greent": (E.get("SGBIN"), {}), "greent again": (E.get("SGBIN"), {}), "greent llvm": (E.get("SGBIN"), {"SG_LLVM": "1"}), "wasmtime 51": (E.get("SG51"), {})}
 SCRIPT = {"v8": [E.get("NODE"), JS], "v8 turbofan": [E.get("NODE"), "--no-liftoff", "--no-wasm-lazy-compilation", JS], "jsc": [E.get("BUN"), JS]}
 NATIVE = {k: v for k, v in NATIVE.items() if v[0]}
+WASMER = E.get("WASMER")
 SCRIPT = {k: v for k, v in SCRIPT.items() if v[0]}
-V = [*NATIVE, *SCRIPT]
+V = [*NATIVE, *(["wasmer llvm"] if WASMER else []), *SCRIPT]
 suite = [l.strip() for l in open(SG + "default.suite") if l.strip() and l[0] != "#"]
 suite = [w for w in suite if open(SG + w, "rb").read(8)[6] == 0]
 rnd, tmp, cpu = random.Random(SHARD), tempfile.mkdtemp(), subprocess.run("lscpu | grep 'Model name'", shell=True, capture_output=True, text=True).stdout
@@ -22,6 +23,9 @@ def run(w, v):
     if v in NATIVE:
         p = subprocess.run([NATIVE[v][0], SG + w], env={**E, **NATIVE[v][1], "CWASM": code(w, v)}, capture_output=True, text=True)
         o = p.stdout.split()[1:2]
+    elif v == "wasmer llvm":
+        p = subprocess.run([WASMER + "/run", SG + w, code(w, v)], capture_output=True, text=True)
+        o = p.stdout.split()[:1]
     else:
         p = subprocess.run([*SCRIPT[v], SG + w], capture_output=True, text=True)
         o = p.stdout.split()[:1]
@@ -36,15 +40,18 @@ for w in suite:
     for v, (b, e) in NATIVE.items():
         if "again" not in v:
             subprocess.run([b, SG + w], env={**E, **e, "COMPILE_TO": code(w, v)}, check=True)
-    r = {v: [] for v in V}
+    can = list(V)
+    if WASMER and subprocess.run([WASMER + "/bin/wasmer", "compile", "--llvm", SG + w, "-o", code(w, "wasmer llvm")], capture_output=True).returncode:
+        can.remove("wasmer llvm")
+    r = {v: [] for v in can}
     for _ in range(ROUNDS):
-        ks = list(V)
+        ks = list(can)
         rnd.shuffle(ks)
         for v in ks:
             r[v].append(run(w, v))
     print("RAW", json.dumps({"shard": SHARD, "arch": os.uname().machine, "cpu": cpu.split(":")[-1].strip(), "p": w, "t": r}), flush=True)
-    x = {v: min(r[v]) / min(r[V[0]]) for v in V[1:]}
+    x = {v: min(r[v]) / min(r[V[0]]) for v in can[1:]}
     for v in x:
         logs[v].append(math.log(x[v]))
-    print(f"| {w} | " + " | ".join(f"{x[v]:.3f}" for v in x) + " |", flush=True)
-print(f"| geometric mean of {len(suite)} | " + " | ".join(f"{math.exp(st.mean(logs[v])):.3f}" for v in logs) + " |")
+    print(f"| {w} | " + " | ".join(f"{x[v]:.3f}" if v in x else "-" for v in V[1:]) + " |", flush=True)
+print(f"| geometric mean | " + " | ".join(f"{math.exp(st.mean(logs[v])):.3f}" for v in logs) + " |")

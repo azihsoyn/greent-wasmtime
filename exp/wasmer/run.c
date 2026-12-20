@@ -47,6 +47,8 @@ int main(int argc, char **argv) {
   *strrchr(dir, '/') = 0;
   const char *alias = getenv("ALIAS");
   wasi_config_t *config = wasi_config_new("prog");
+  wasi_config_capture_stdout(config);
+  wasi_config_capture_stderr(config);
   if (!wasi_config_mapdir(config, alias ? alias : ".", dir)) fail("mapdir");
   wasi_env_t *env = wasi_env_new(store, config);
   if (!env) fail("wasi env");

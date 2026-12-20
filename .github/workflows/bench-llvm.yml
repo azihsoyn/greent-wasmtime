@@ -106,6 +106,9 @@ jobs:
           echo "NODE=$PWD/node-v26.15.1-linux-$n/bin/node" >> "$GITHUB_ENV"
           echo "BUN=$PWD/bun-linux-$b/bun" >> "$GITHUB_ENV"
 
+      - name: Download Wasmer
+        run: bash exp/wasmer/setup.sh
+
       - name: Measure Sightglass
         shell: bash
         run: |
