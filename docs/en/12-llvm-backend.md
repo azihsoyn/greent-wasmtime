@@ -581,6 +581,25 @@ Sightglass's default suite of 29 programs, on 8 arm64 and 8 x86_64 GitHub runner
 - Leaving out loops with calls, taking only loops of up to 16 blocks, and both together were measured too. Neither starlingmonkey nor the mean differed, so there is no such limit.
 - The code is 0.1% larger on average.
 
+## Sums made from nearby ones (arm64, 2026-12-20)
+
+`patches/wasmtime-share-addend.patch`, `GREENT_CRANELIFT_SHARE_ADDEND` (`=0` turns it off). The constant in an arm64 `add` has 12 bits, or 12 bits shifted left by 12, so a sum like `x + 0x17104` takes two instructions. Code that reads or writes several elements of a static array computes sums that are close to each other, such as `x + 0x17100` and `x + 0x17104`. When the difference from a sum computed earlier in the same block can be added in one instruction, the sum is now made from that one. This runs after the egraph pass, so nothing folds it back. It covers 32-bit sums only, and remembers the latest four for each value added to.
+
+In Sightglass's gcc-loops, the main loops go from 22 instructions to 17, from 40 to 33, and so on.
+
+Sightglass's default suite of 29 programs, on 8 arm64 GitHub runners, over 8 code positions, with different numbers of sums remembered. Change in run time (%, ± is the standard error over the runners):
+
+| sums remembered | 1 | 4 | 8 |
+| --- | ---: | ---: | ---: |
+| gcc-loops | −8.52 ± 0.21 | −10.58 ± 0.40 | −10.53 ± 0.35 |
+| libsodium-hash3 | −0.62 ± 0.10 | −0.39 ± 0.19 | +0.26 ± 0.13 |
+| switch | +0.18 ± 0.13 | +0.30 ± 0.15 | +0.24 ± 0.16 |
+| mean of 29 | −0.32 ± 0.04 | −0.36 ± 0.05 | −0.36 ± 0.04 |
+
+- With four, every program not in the table changed by less than 0.3%. Two runs of the same setting differ by +0.04% on average.
+- The code is 0.10% smaller on average.
+- x86_64 adds a 32-bit constant in one instruction, so it is left as it is.
+
 ## Cranelift code generation fixes (2026-12-06)
 
 `patches/wasmtime-cranelift-codegen.patch`. Each change has an environment variable to turn it off (`=0`) for comparison.

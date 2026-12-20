@@ -243,4 +243,7 @@ apply . wasmtime-store-zero.patch
 # A block that ends the loop's iterations and is shared by several paths goes in
 # front of the loop's header (GREENT_CRANELIFT_TAIL_FIRST=0 turns it off).
 apply . wasmtime-loop-tail-first.patch
+# arm64 makes a sum whose constant takes two instructions to add from a nearby
+# one in the block (GREENT_CRANELIFT_SHARE_ADDEND=0 turns it off).
+apply . wasmtime-share-addend.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
