@@ -575,7 +575,7 @@ Sightglass's default suite of 29 programs, on 8 arm64 and 8 x86_64 GitHub runner
 | switch | +1.5 ± 0.5 | +1.0 ± 0.4 | +1.7 ± 0.7 | +2.2 ± 0.4 |
 | mean of 29 | −0.97 ± 0.05 | −0.93 ± 0.05 | −0.58 ± 0.25 | −0.55 ± 0.27 |
 
-- Two runs of the same setting differ by at most 0.1% on average, and by up to 1.3% on single programs on x86_64. No program outside the table changed by 0.5% or more, beyond the error, in the same direction in both runs.
+- Two runs of the same setting differ by at most 0.1% on average, and by up to 1.3% on single programs on x86_64. No program outside the table changed by 0.5% or more, and by more than twice the standard error, in the same direction in both runs.
 - switch is a short program that ends after 0.3 ms, and the code of its inner loop is unchanged on arm64. Why switch, and starlingmonkey on arm64, get slower is not known.
 - A loop whose header's `br_table` was copied to its end has no jump back left, so it stays as it is. Moving its tail made switch 3.1% slower on arm64 and 4.7% on x86_64.
 - Leaving out loops with calls, taking only loops of up to 16 blocks, and both together were measured too. Neither starlingmonkey nor the mean differed, so there is no such limit.
