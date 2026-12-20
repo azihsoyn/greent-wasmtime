@@ -240,4 +240,7 @@ apply . wasmtime-static-table.patch
 # arm64 stores a constant 0 from the zero register instead of putting it into
 # another one first (GREENT_CRANELIFT_STORE_ZERO=0 turns it off).
 apply . wasmtime-store-zero.patch
+# A block that ends the loop's iterations and is shared by several paths goes in
+# front of the loop's header (GREENT_CRANELIFT_TAIL_FIRST=0 turns it off).
+apply . wasmtime-loop-tail-first.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
