@@ -1,8 +1,8 @@
 diff --git a/cranelift/codegen/src/isa/aarch64/inst.isle b/cranelift/codegen/src/isa/aarch64/inst.isle
-index 24c306e6..f43f4cb9 100644
+index 24c306e6..f4a259f9 100644
 --- a/cranelift/codegen/src/isa/aarch64/inst.isle
 +++ b/cranelift/codegen/src/isa/aarch64/inst.isle
-@@ -2444,6 +2444,26 @@
+@@ -2444,6 +2444,29 @@
  (decl pure partial lshl_from_u64 (Type u64) ShiftOpAndAmt)
  (extern constructor lshl_from_u64 lshl_from_u64)
  
@@ -25,11 +25,14 @@ index 24c306e6..f43f4cb9 100644
 +(extern constructor imm24_neg_high imm24_neg_high)
 +(decl pure partial imm24_neg_low (Type Imm64) Imm12)
 +(extern constructor imm24_neg_low imm24_neg_low)
++;; Whether the value such a constant is added to is ready early.
++(decl pure imm24_ready (Value) bool)
++(extern constructor imm24_ready imm24_ready)
 +
  (decl pure partial ashr_from_u64 (Type u64) ShiftOpAndAmt)
  (extern constructor ashr_from_u64 ashr_from_u64)
  
-@@ -4068,9 +4088,19 @@
+@@ -4068,9 +4091,19 @@
  (decl alu_rs_imm_logic_commutative (ALUOp Type Value Value) Reg)
  
  ;; Base case of operating on registers.
@@ -50,7 +53,7 @@ index 24c306e6..f43f4cb9 100644
  ;; Special cases for when one operand is a constant.
  (rule (alu_rs_imm_logic_commutative op ty x (iconst _ k))
        (if-let imm (imm_logic_from_imm64 ty k))
-@@ -4091,8 +4121,13 @@
+@@ -4091,8 +4124,13 @@
  ;; that the operation is commutative.
  (attr alu_rs_imm_logic (veri chain))
  (decl alu_rs_imm_logic (ALUOp Type Value Value) Reg)
@@ -66,10 +69,10 @@ index 24c306e6..f43f4cb9 100644
        (if-let imm (imm_logic_from_imm64 ty k))
        (alu_rr_imm_logic op ty x imm))
 diff --git a/cranelift/codegen/src/isa/aarch64/lower.isle b/cranelift/codegen/src/isa/aarch64/lower.isle
-index e1e20683..0ea9d133 100644
+index e1e20683..2f3399fc 100644
 --- a/cranelift/codegen/src/isa/aarch64/lower.isle
 +++ b/cranelift/codegen/src/isa/aarch64/lower.isle
-@@ -83,9 +83,29 @@
+@@ -83,9 +83,35 @@
  ;; `i64` and smaller
  
  ;; Base case, simply adding things in registers.
@@ -79,20 +82,26 @@ index e1e20683..0ea9d133 100644
  
 +;; greent patch (on unless `GREENT_CRANELIFT_ADD_IMM24=0`): a 24-bit constant, or
 +;; its negation, that takes several instructions to get into a register is added
-+;; in two halves of 12 bits.
++;; in two halves of 12 bits. That is one instruction less but one more that waits
++;; for the other operand, so it is only done when that operand is a block
++;; parameter, such as a loop's index, and not a value just loaded.
 +(rule iadd_imm24_right -7 (lower (iadd (ty_int_ref_scalar_64_extract ty) x (iconst _ c)))
++      (if-let true (imm24_ready x))
 +      (if-let high (imm24_high ty c))
 +      (if-let low (imm24_low ty c))
 +      (add_imm ty (add_imm ty x high) low))
 +(rule iadd_imm24_left -8 (lower (iadd (ty_int_ref_scalar_64_extract ty) (iconst _ c) x))
++      (if-let true (imm24_ready x))
 +      (if-let high (imm24_high ty c))
 +      (if-let low (imm24_low ty c))
 +      (add_imm ty (add_imm ty x high) low))
 +(rule iadd_imm24_neg_right -5 (lower (iadd (ty_int_ref_scalar_64_extract ty) x (iconst _ c)))
++      (if-let true (imm24_ready x))
 +      (if-let high (imm24_neg_high ty c))
 +      (if-let low (imm24_neg_low ty c))
 +      (sub_imm ty (sub_imm ty x high) low))
 +(rule iadd_imm24_neg_left -6 (lower (iadd (ty_int_ref_scalar_64_extract ty) (iconst _ c) x))
++      (if-let true (imm24_ready x))
 +      (if-let high (imm24_neg_high ty c))
 +      (if-let low (imm24_neg_low ty c))
 +      (sub_imm ty (sub_imm ty x high) low))
@@ -101,13 +110,22 @@ index e1e20683..0ea9d133 100644
  (rule iadd_imm12_right 4 (lower (iadd (ty_int_ref_scalar_64_extract ty) x (imm12_from_value y)))
        (add_imm ty x y))
 diff --git a/cranelift/codegen/src/isa/aarch64/lower/isle.rs b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
-index a7196874..aa3ba656 100644
+index a7196874..aee54a6a 100644
 --- a/cranelift/codegen/src/isa/aarch64/lower/isle.rs
 +++ b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
-@@ -369,6 +369,44 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
+@@ -369,6 +369,53 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
          }
      }
  
++    fn imm24_ready(&mut self, x: Value) -> bool {
++        // TODO(experiment): `GREENT_CRANELIFT_ADD_IMM24=all` ignores where `x` comes from.
++        static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        matches!(self.lower_ctx.dfg().value_def(x), crate::ir::ValueDef::Param(..))
++            || *ALL.get_or_init(|| {
++                std::env::var_os("GREENT_CRANELIFT_ADD_IMM24").is_some_and(|v| v == "all")
++            })
++    }
++
 +    fn imm24_high(&mut self, ty: Type, c: Imm64) -> Option<Imm12> {
 +        Some(imm24(ty, c, false)?.0)
 +    }
@@ -149,7 +167,7 @@ index a7196874..aa3ba656 100644
      fn ashr_from_u64(&mut self, ty: Type, n: u64) -> Option<ShiftOpAndAmt> {
          let shiftimm = ShiftOpShiftImm::maybe_from_shift(n)?;
          let shiftee_bits = ty_bits(ty);
-@@ -984,6 +1022,62 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
+@@ -984,6 +1031,62 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
      }
  }
  
@@ -298,6 +316,91 @@ index 1c94b8d7..ad631940 100644
      pub fn dfg(&self) -> &DataFlowGraph {
          &self.f.dfg
      }
+diff --git a/cranelift/codegen/src/opts.rs b/cranelift/codegen/src/opts.rs
+index a07985c3..760e4640 100644
+--- a/cranelift/codegen/src/opts.rs
++++ b/cranelift/codegen/src/opts.rs
+@@ -458,6 +458,10 @@ impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
+         !and_not_enabled()
+     }
+ 
++    fn invert_fcmp(&mut self) -> bool {
++        fcmp_not_enabled()
++    }
++
+     fn div_const_magic_s64(&mut self, d: i64) -> generated_code::DivConstMagicS64 {
+         let div_const::MS64 { mul_by, shift_by } = div_const::magic_s64(d);
+         generated_code::DivConstMagicS64::S64 {
+@@ -477,3 +481,14 @@ fn and_not_enabled() -> bool {
+ fn and_not_enabled() -> bool {
+     true
+ }
++
++#[cfg(feature = "std")]
++fn fcmp_not_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_FCMP_NOT").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn fcmp_not_enabled() -> bool {
++    true
++}
+diff --git a/cranelift/codegen/src/opts/icmp.isle b/cranelift/codegen/src/opts/icmp.isle
+index a08e3d92..fe819f38 100644
+--- a/cranelift/codegen/src/opts/icmp.isle
++++ b/cranelift/codegen/src/opts/icmp.isle
+@@ -65,6 +65,18 @@
+                       (all_zero _)))
+       (subsume (icmp ty (intcc_complement cc) x y)))
+ 
++;; Likewise for icmp-of-fcmp, where the complement also swaps ordered and
++;; unordered, so a NaN operand gives the same answer.
++;; eq(fcmp(ty, cc, x, y), 0) == fcmp(ty, cc_complement, x, y)
++;; greent patch: on unless `GREENT_CRANELIFT_FCMP_NOT=0`.
++(decl pure invert_fcmp () bool)
++(extern constructor invert_fcmp invert_fcmp)
++(rule (simplify (eq _
++                      (uextend_maybe _ (fcmp ty cc x y))
++                      (all_zero _)))
++      (if-let true (invert_fcmp))
++      (subsume (fcmp ty (floatcc_complement cc) x y)))
++
+ ;; ne(icmp(ty, cc, x, y), 1) == icmp(ty, cc_complement, x, y)
+ ;; e.g. ne(ugt(x, y), 1) == ule(x, y)
+ (rule (simplify (ne _
+diff --git a/cranelift/filetests/filetests/egraph/fcmp-not.clif b/cranelift/filetests/filetests/egraph/fcmp-not.clif
+new file mode 100644
+index 00000000..c95b2c86
+--- /dev/null
++++ b/cranelift/filetests/filetests/egraph/fcmp-not.clif
+@@ -0,0 +1,26 @@
++test optimize
++set opt_level=speed
++target aarch64
++target x86_64
++
++function %not_lt(f64, f64) -> i8 {
++block0(v0: f64, v1: f64):
++    v2 = fcmp lt v0, v1
++    v3 = iconst.i8 0
++    v4 = icmp eq v2, v3
++    return v4
++}
++
++; check: v5 = fcmp uge v0, v1
++; check: return v5
++
++function %not_extended(f32, f32) -> i8 {
++block0(v0: f32, v1: f32):
++    v2 = fcmp eq v0, v1
++    v3 = uextend.i32 v2
++    v4 = iconst.i32 0
++    v5 = icmp eq v3, v4
++    return v5
++}
++
++; check: fcmp ne v0, v1
 diff --git a/cranelift/filetests/filetests/isa/aarch64/add-imm24.clif b/cranelift/filetests/filetests/isa/aarch64/add-imm24.clif
 new file mode 100644
 index 00000000..a49baad3
@@ -1268,3 +1371,505 @@ index 00000000..a327a905
 +; run: %add_i64_m1000001(4095) == -16773122
 +; run: %add_i64_m1000001(9223372036854775807) == 9223372036837998590
 +; run: %add_i64_m1000001(-9223372036854775808) == 9223372036837998591
+diff --git a/cranelift/filetests/filetests/runtests/fcmp-not.clif b/cranelift/filetests/filetests/runtests/fcmp-not.clif
+new file mode 100644
+index 00000000..71428497
+--- /dev/null
++++ b/cranelift/filetests/filetests/runtests/fcmp-not.clif
+@@ -0,0 +1,496 @@
++test interpret
++test run
++set opt_level=speed
++target aarch64
++target x86_64
++target x86_64 has_avx
++
++function %not_eq_value(f64, f64) -> i32 {
++block0(v0: f64, v1: f64):
++    v2 = fcmp eq v0, v1
++    v3 = iconst.i8 0
++    v4 = icmp eq v2, v3
++    v5 = uextend.i32 v4
++    return v5
++}
++; run: %not_eq_value(0x1.0, 0x2.0) == 1
++; run: %not_eq_value(0x2.0, 0x1.0) == 1
++; run: %not_eq_value(0x2.0, 0x2.0) == 0
++; run: %not_eq_value(+NaN, 0x1.0) == 1
++; run: %not_eq_value(0x1.0, +NaN) == 1
++
++function %not_eq_branch(f32, f32) -> i32 {
++block0(v0: f32, v1: f32):
++    v2 = fcmp eq v0, v1
++    v3 = iconst.i8 0
++    v4 = icmp eq v2, v3
++    brif v4, block1, block2
++
++block1:
++    v5 = iconst.i32 1
++    return v5
++
++block2:
++    v6 = iconst.i32 0
++    return v6
++}
++; run: %not_eq_branch(0x1.0, 0x2.0) == 1
++; run: %not_eq_branch(0x2.0, 0x1.0) == 1
++; run: %not_eq_branch(0x2.0, 0x2.0) == 0
++; run: %not_eq_branch(+NaN, 0x1.0) == 1
++; run: %not_eq_branch(0x1.0, +NaN) == 1
++
++function %not_ne_value(f64, f64) -> i32 {
++block0(v0: f64, v1: f64):
++    v2 = fcmp ne v0, v1
++    v3 = iconst.i8 0
++    v4 = icmp eq v2, v3
++    v5 = uextend.i32 v4
++    return v5
++}
++; run: %not_ne_value(0x1.0, 0x2.0) == 0
++; run: %not_ne_value(0x2.0, 0x1.0) == 0
++; run: %not_ne_value(0x2.0, 0x2.0) == 1
++; run: %not_ne_value(+NaN, 0x1.0) == 0
++; run: %not_ne_value(0x1.0, +NaN) == 0
++
++function %not_ne_branch(f32, f32) -> i32 {
++block0(v0: f32, v1: f32):
++    v2 = fcmp ne v0, v1
++    v3 = iconst.i8 0
++    v4 = icmp eq v2, v3
++    brif v4, block1, block2
++
++block1:
++    v5 = iconst.i32 1
++    return v5
++
++block2:
++    v6 = iconst.i32 0
++    return v6
++}
++; run: %not_ne_branch(0x1.0, 0x2.0) == 0
++; run: %not_ne_branch(0x2.0, 0x1.0) == 0
++; run: %not_ne_branch(0x2.0, 0x2.0) == 1
++; run: %not_ne_branch(+NaN, 0x1.0) == 0
++; run: %not_ne_branch(0x1.0, +NaN) == 0
++
++function %not_lt_value(f64, f64) -> i32 {
++block0(v0: f64, v1: f64):
++    v2 = fcmp lt v0, v1
++    v3 = iconst.i8 0
++    v4 = icmp eq v2, v3
++    v5 = uextend.i32 v4
++    return v5
++}
++; run: %not_lt_value(0x1.0, 0x2.0) == 0
++; run: %not_lt_value(0x2.0, 0x1.0) == 1
++; run: %not_lt_value(0x2.0, 0x2.0) == 1
++; run: %not_lt_value(+NaN, 0x1.0) == 1
++; run: %not_lt_value(0x1.0, +NaN) == 1
++
++function %not_lt_branch(f32, f32) -> i32 {
++block0(v0: f32, v1: f32):
++    v2 = fcmp lt v0, v1
++    v3 = iconst.i8 0
++    v4 = icmp eq v2, v3
++    brif v4, block1, block2
++
++block1:
++    v5 = iconst.i32 1
++    return v5
++
++block2:
++    v6 = iconst.i32 0
++    return v6
++}
++; run: %not_lt_branch(0x1.0, 0x2.0) == 0
++; run: %not_lt_branch(0x2.0, 0x1.0) == 1
++; run: %not_lt_branch(0x2.0, 0x2.0) == 1
++; run: %not_lt_branch(+NaN, 0x1.0) == 1
++; run: %not_lt_branch(0x1.0, +NaN) == 1
++
++function %not_le_value(f64, f64) -> i32 {
++block0(v0: f64, v1: f64):
++    v2 = fcmp le v0, v1
++    v3 = iconst.i8 0
++    v4 = icmp eq v2, v3
++    v5 = uextend.i32 v4
++    return v5
++}
++; run: %not_le_value(0x1.0, 0x2.0) == 0
++; run: %not_le_value(0x2.0, 0x1.0) == 1
++; run: %not_le_value(0x2.0, 0x2.0) == 0
++; run: %not_le_value(+NaN, 0x1.0) == 1
++; run: %not_le_value(0x1.0, +NaN) == 1
++
++function %not_le_branch(f32, f32) -> i32 {
++block0(v0: f32, v1: f32):
++    v2 = fcmp le v0, v1
++    v3 = iconst.i8 0
++    v4 = icmp eq v2, v3
++    brif v4, block1, block2
++
++block1:
++    v5 = iconst.i32 1
++    return v5
++
++block2:
++    v6 = iconst.i32 0
++    return v6
++}
++; run: %not_le_branch(0x1.0, 0x2.0) == 0
++; run: %not_le_branch(0x2.0, 0x1.0) == 1
++; run: %not_le_branch(0x2.0, 0x2.0) == 0
++; run: %not_le_branch(+NaN, 0x1.0) == 1
++; run: %not_le_branch(0x1.0, +NaN) == 1
++
++function %not_gt_value(f64, f64) -> i32 {
++block0(v0: f64, v1: f64):
++    v2 = fcmp gt v0, v1
++    v3 = iconst.i8 0
++    v4 = icmp eq v2, v3
++    v5 = uextend.i32 v4
++    return v5
++}
++; run: %not_gt_value(0x1.0, 0x2.0) == 1
++; run: %not_gt_value(0x2.0, 0x1.0) == 0
++; run: %not_gt_value(0x2.0, 0x2.0) == 1
++; run: %not_gt_value(+NaN, 0x1.0) == 1
++; run: %not_gt_value(0x1.0, +NaN) == 1
++
++function %not_gt_branch(f32, f32) -> i32 {
++block0(v0: f32, v1: f32):
++    v2 = fcmp gt v0, v1
++    v3 = iconst.i8 0
++    v4 = icmp eq v2, v3
++    brif v4, block1, block2
++
++block1:
++    v5 = iconst.i32 1
++    return v5
++
++block2:
++    v6 = iconst.i32 0
++    return v6
++}
++; run: %not_gt_branch(0x1.0, 0x2.0) == 1
++; run: %not_gt_branch(0x2.0, 0x1.0) == 0
++; run: %not_gt_branch(0x2.0, 0x2.0) == 1
++; run: %not_gt_branch(+NaN, 0x1.0) == 1
++; run: %not_gt_branch(0x1.0, +NaN) == 1
++
++function %not_ge_value(f64, f64) -> i32 {
++block0(v0: f64, v1: f64):
++    v2 = fcmp ge v0, v1
++    v3 = iconst.i8 0
++    v4 = icmp eq v2, v3
++    v5 = uextend.i32 v4
++    return v5
++}
++; run: %not_ge_value(0x1.0, 0x2.0) == 1
++; run: %not_ge_value(0x2.0, 0x1.0) == 0
++; run: %not_ge_value(0x2.0, 0x2.0) == 0
++; run: %not_ge_value(+NaN, 0x1.0) == 1
++; run: %not_ge_value(0x1.0, +NaN) == 1
++
++function %not_ge_branch(f32, f32) -> i32 {
++block0(v0: f32, v1: f32):
++    v2 = fcmp ge v0, v1
++    v3 = iconst.i8 0
++    v4 = icmp eq v2, v3
++    brif v4, block1, block2
++
++block1:
++    v5 = iconst.i32 1
++    return v5
++
++block2:
++    v6 = iconst.i32 0
++    return v6
++}
++; run: %not_ge_branch(0x1.0, 0x2.0) == 1
++; run: %not_ge_branch(0x2.0, 0x1.0) == 0
++; run: %not_ge_branch(0x2.0, 0x2.0) == 0
++; run: %not_ge_branch(+NaN, 0x1.0) == 1
++; run: %not_ge_branch(0x1.0, +NaN) == 1
++
++function %not_ord_value(f64, f64) -> i32 {
++block0(v0: f64, v1: f64):
++    v2 = fcmp ord v0, v1
++    v3 = iconst.i8 0
++    v4 = icmp eq v2, v3
++    v5 = uextend.i32 v4
++    return v5
++}
++; run: %not_ord_value(0x1.0, 0x2.0) == 0
++; run: %not_ord_value(0x2.0, 0x1.0) == 0
++; run: %not_ord_value(0x2.0, 0x2.0) == 0
++; run: %not_ord_value(+NaN, 0x1.0) == 1
++; run: %not_ord_value(0x1.0, +NaN) == 1
++
++function %not_ord_branch(f32, f32) -> i32 {
++block0(v0: f32, v1: f32):
++    v2 = fcmp ord v0, v1
++    v3 = iconst.i8 0
++    v4 = icmp eq v2, v3
++    brif v4, block1, block2
++
++block1:
++    v5 = iconst.i32 1
++    return v5
++
++block2:
++    v6 = iconst.i32 0
++    return v6
++}
++; run: %not_ord_branch(0x1.0, 0x2.0) == 0
++; run: %not_ord_branch(0x2.0, 0x1.0) == 0
++; run: %not_ord_branch(0x2.0, 0x2.0) == 0
++; run: %not_ord_branch(+NaN, 0x1.0) == 1
++; run: %not_ord_branch(0x1.0, +NaN) == 1
++
++function %not_uno_value(f64, f64) -> i32 {
++block0(v0: f64, v1: f64):
++    v2 = fcmp uno v0, v1
++    v3 = iconst.i8 0
++    v4 = icmp eq v2, v3
++    v5 = uextend.i32 v4
++    return v5
++}
++; run: %not_uno_value(0x1.0, 0x2.0) == 1
++; run: %not_uno_value(0x2.0, 0x1.0) == 1
++; run: %not_uno_value(0x2.0, 0x2.0) == 1
++; run: %not_uno_value(+NaN, 0x1.0) == 0
++; run: %not_uno_value(0x1.0, +NaN) == 0
++
++function %not_uno_branch(f32, f32) -> i32 {
++block0(v0: f32, v1: f32):
++    v2 = fcmp uno v0, v1
++    v3 = iconst.i8 0
++    v4 = icmp eq v2, v3
++    brif v4, block1, block2
++
++block1:
++    v5 = iconst.i32 1
++    return v5
++
++block2:
++    v6 = iconst.i32 0
++    return v6
++}
++; run: %not_uno_branch(0x1.0, 0x2.0) == 1
++; run: %not_uno_branch(0x2.0, 0x1.0) == 1
++; run: %not_uno_branch(0x2.0, 0x2.0) == 1
++; run: %not_uno_branch(+NaN, 0x1.0) == 0
++; run: %not_uno_branch(0x1.0, +NaN) == 0
++
++function %not_one_value(f64, f64) -> i32 {
++block0(v0: f64, v1: f64):
++    v2 = fcmp one v0, v1
++    v3 = iconst.i8 0
++    v4 = icmp eq v2, v3
++    v5 = uextend.i32 v4
++    return v5
++}
++; run: %not_one_value(0x1.0, 0x2.0) == 0
++; run: %not_one_value(0x2.0, 0x1.0) == 0
++; run: %not_one_value(0x2.0, 0x2.0) == 1
++; run: %not_one_value(+NaN, 0x1.0) == 1
++; run: %not_one_value(0x1.0, +NaN) == 1
++
++function %not_one_branch(f32, f32) -> i32 {
++block0(v0: f32, v1: f32):
++    v2 = fcmp one v0, v1
++    v3 = iconst.i8 0
++    v4 = icmp eq v2, v3
++    brif v4, block1, block2
++
++block1:
++    v5 = iconst.i32 1
++    return v5
++
++block2:
++    v6 = iconst.i32 0
++    return v6
++}
++; run: %not_one_branch(0x1.0, 0x2.0) == 0
++; run: %not_one_branch(0x2.0, 0x1.0) == 0
++; run: %not_one_branch(0x2.0, 0x2.0) == 1
++; run: %not_one_branch(+NaN, 0x1.0) == 1
++; run: %not_one_branch(0x1.0, +NaN) == 1
++
++function %not_ueq_value(f64, f64) -> i32 {
++block0(v0: f64, v1: f64):
++    v2 = fcmp ueq v0, v1
++    v3 = iconst.i8 0
++    v4 = icmp eq v2, v3
++    v5 = uextend.i32 v4
++    return v5
++}
++; run: %not_ueq_value(0x1.0, 0x2.0) == 1
++; run: %not_ueq_value(0x2.0, 0x1.0) == 1
++; run: %not_ueq_value(0x2.0, 0x2.0) == 0
++; run: %not_ueq_value(+NaN, 0x1.0) == 0
++; run: %not_ueq_value(0x1.0, +NaN) == 0
++
++function %not_ueq_branch(f32, f32) -> i32 {
++block0(v0: f32, v1: f32):
++    v2 = fcmp ueq v0, v1
++    v3 = iconst.i8 0
++    v4 = icmp eq v2, v3
++    brif v4, block1, block2
++
++block1:
++    v5 = iconst.i32 1
++    return v5
++
++block2:
++    v6 = iconst.i32 0
++    return v6
++}
++; run: %not_ueq_branch(0x1.0, 0x2.0) == 1
++; run: %not_ueq_branch(0x2.0, 0x1.0) == 1
++; run: %not_ueq_branch(0x2.0, 0x2.0) == 0
++; run: %not_ueq_branch(+NaN, 0x1.0) == 0
++; run: %not_ueq_branch(0x1.0, +NaN) == 0
++
++function %not_ult_value(f64, f64) -> i32 {
++block0(v0: f64, v1: f64):
++    v2 = fcmp ult v0, v1
++    v3 = iconst.i8 0
++    v4 = icmp eq v2, v3
++    v5 = uextend.i32 v4
++    return v5
++}
++; run: %not_ult_value(0x1.0, 0x2.0) == 0
++; run: %not_ult_value(0x2.0, 0x1.0) == 1
++; run: %not_ult_value(0x2.0, 0x2.0) == 1
++; run: %not_ult_value(+NaN, 0x1.0) == 0
++; run: %not_ult_value(0x1.0, +NaN) == 0
++
++function %not_ult_branch(f32, f32) -> i32 {
++block0(v0: f32, v1: f32):
++    v2 = fcmp ult v0, v1
++    v3 = iconst.i8 0
++    v4 = icmp eq v2, v3
++    brif v4, block1, block2
++
++block1:
++    v5 = iconst.i32 1
++    return v5
++
++block2:
++    v6 = iconst.i32 0
++    return v6
++}
++; run: %not_ult_branch(0x1.0, 0x2.0) == 0
++; run: %not_ult_branch(0x2.0, 0x1.0) == 1
++; run: %not_ult_branch(0x2.0, 0x2.0) == 1
++; run: %not_ult_branch(+NaN, 0x1.0) == 0
++; run: %not_ult_branch(0x1.0, +NaN) == 0
++
++function %not_ule_value(f64, f64) -> i32 {
++block0(v0: f64, v1: f64):
++    v2 = fcmp ule v0, v1
++    v3 = iconst.i8 0
++    v4 = icmp eq v2, v3
++    v5 = uextend.i32 v4
++    return v5
++}
++; run: %not_ule_value(0x1.0, 0x2.0) == 0
++; run: %not_ule_value(0x2.0, 0x1.0) == 1
++; run: %not_ule_value(0x2.0, 0x2.0) == 0
++; run: %not_ule_value(+NaN, 0x1.0) == 0
++; run: %not_ule_value(0x1.0, +NaN) == 0
++
++function %not_ule_branch(f32, f32) -> i32 {
++block0(v0: f32, v1: f32):
++    v2 = fcmp ule v0, v1
++    v3 = iconst.i8 0
++    v4 = icmp eq v2, v3
++    brif v4, block1, block2
++
++block1:
++    v5 = iconst.i32 1
++    return v5
++
++block2:
++    v6 = iconst.i32 0
++    return v6
++}
++; run: %not_ule_branch(0x1.0, 0x2.0) == 0
++; run: %not_ule_branch(0x2.0, 0x1.0) == 1
++; run: %not_ule_branch(0x2.0, 0x2.0) == 0
++; run: %not_ule_branch(+NaN, 0x1.0) == 0
++; run: %not_ule_branch(0x1.0, +NaN) == 0
++
++function %not_ugt_value(f64, f64) -> i32 {
++block0(v0: f64, v1: f64):
++    v2 = fcmp ugt v0, v1
++    v3 = iconst.i8 0
++    v4 = icmp eq v2, v3
++    v5 = uextend.i32 v4
++    return v5
++}
++; run: %not_ugt_value(0x1.0, 0x2.0) == 1
++; run: %not_ugt_value(0x2.0, 0x1.0) == 0
++; run: %not_ugt_value(0x2.0, 0x2.0) == 1
++; run: %not_ugt_value(+NaN, 0x1.0) == 0
++; run: %not_ugt_value(0x1.0, +NaN) == 0
++
++function %not_ugt_branch(f32, f32) -> i32 {
++block0(v0: f32, v1: f32):
++    v2 = fcmp ugt v0, v1
++    v3 = iconst.i8 0
++    v4 = icmp eq v2, v3
++    brif v4, block1, block2
++
++block1:
++    v5 = iconst.i32 1
++    return v5
++
++block2:
++    v6 = iconst.i32 0
++    return v6
++}
++; run: %not_ugt_branch(0x1.0, 0x2.0) == 1
++; run: %not_ugt_branch(0x2.0, 0x1.0) == 0
++; run: %not_ugt_branch(0x2.0, 0x2.0) == 1
++; run: %not_ugt_branch(+NaN, 0x1.0) == 0
++; run: %not_ugt_branch(0x1.0, +NaN) == 0
++
++function %not_uge_value(f64, f64) -> i32 {
++block0(v0: f64, v1: f64):
++    v2 = fcmp uge v0, v1
++    v3 = iconst.i8 0
++    v4 = icmp eq v2, v3
++    v5 = uextend.i32 v4
++    return v5
++}
++; run: %not_uge_value(0x1.0, 0x2.0) == 1
++; run: %not_uge_value(0x2.0, 0x1.0) == 0
++; run: %not_uge_value(0x2.0, 0x2.0) == 0
++; run: %not_uge_value(+NaN, 0x1.0) == 0
++; run: %not_uge_value(0x1.0, +NaN) == 0
++
++function %not_uge_branch(f32, f32) -> i32 {
++block0(v0: f32, v1: f32):
++    v2 = fcmp uge v0, v1
++    v3 = iconst.i8 0
++    v4 = icmp eq v2, v3
++    brif v4, block1, block2
++
++block1:
++    v5 = iconst.i32 1
++    return v5
++
++block2:
++    v6 = iconst.i32 0
++    return v6
++}
++; run: %not_uge_branch(0x1.0, 0x2.0) == 1
++; run: %not_uge_branch(0x2.0, 0x1.0) == 0
++; run: %not_uge_branch(0x2.0, 0x2.0) == 0
++; run: %not_uge_branch(+NaN, 0x1.0) == 0
++; run: %not_uge_branch(0x1.0, +NaN) == 0
