@@ -1,9 +1,9 @@
-"""Sightglass: greent's LLVM without loop strength reduction and without runtime unrolling, over 4 code positions."""
+"""Sightglass: greent's LLVM with loop strength reduction tuned in four ways, over 4 code positions."""
 import filecmp, json, math, os, random, statistics as st, subprocess, tempfile, time
 G, SG = os.environ["SGBIN"], os.environ["SIGHTGLASS"] + "/benchmarks/"
 D = "-tail-dup-pred-size=1000 -tail-dup-succ-size=1000"
 L = lambda a="": {"SG_LLVM": "1", "GREENT_LLVM_ARGS": D + a}
-V = {"llvm off": L(), "llvm off again": L(), "llvm nolsr": L(" -disable-lsr"), "llvm norun": L(" -unroll-runtime=false"), "llvm neither": L(" -disable-lsr -unroll-runtime=false")}
+V = {"llvm off": L(), "llvm off again": L(), "llvm drop": L(" -lsr-drop-solution"), "llvm narrow": L(" -lsr-exp-narrow"), "llvm nomode": L(" -lsr-preferred-addressing-mode=none"), "llvm small": L(" -lsr-complexity-limit=64")}
 # These use tail calls, which the runner does not enable with LLVM.
 # (starlingmonkey takes too long to compile with LLVM for this.)
 NO_LLVM = ("ocaml", "hoot", "starlingmonkey")
