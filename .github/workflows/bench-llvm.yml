@@ -72,7 +72,9 @@ jobs:
           key: bench-llvm-${{ matrix.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'patches/**', 'scripts/vendor-wasmtime.sh') }}
 
       - name: Vendor patched wasmtime
-        run: git submodule update --init --depth 1 vendor/wasmtime-src
+        run: |
+          git submodule update --init --depth 1 vendor/wasmtime-src
+          git -C vendor/wasmtime-src apply ../../exp/static-table.patch ../../exp/shift.patch ../../exp/store-zero.patch ../../exp/tail-first.patch ../../exp/share-addend.patch ../../exp/mask32.patch ../../exp/remat-cmp.patch
 
       - name: Build greent with LLVM
         run: cargo build --release --locked --features llvm,perf-map
