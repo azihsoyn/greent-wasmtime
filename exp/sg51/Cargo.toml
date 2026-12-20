@@ -1,0 +1,9 @@
+[package]
+name = "sg51"
+version = "0.0.0"
+edition = "2024"
+[workspace]
+[dependencies]
+wasmtime = { version = "=51.0.1", default-features = false, features = ["cranelift", "runtime", "std", "threads", "wat", "gc", "gc-copying", "gc-drc", "gc-null", "parallel-compilation", "async", "component-model"] }
+wasmtime-wasi = { version = "=51.0.1", default-features = false, features = ["p1"] }
+libc = "0.2"

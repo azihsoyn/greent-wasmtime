@@ -1,0 +1,93 @@
+// sg WASM...: instructions each Sightglass benchmark executes between bench.start and bench.end.
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use wasmtime::*;
+use wasmtime_wasi::{WasiCtxBuilder, p1, p1::WasiP1Ctx, FsPerms};
+use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxView, WasiView, p2};
+struct Ctx { ctx: WasiCtx, table: ResourceTable }
+impl WasiView for Ctx { fn ctx(&mut self) -> WasiCtxView<'_> { WasiCtxView { ctx: &mut self.ctx, table: &mut self.table } } }
+fn component(e: &Engine, bytes: &[u8], mut b: WasiCtxBuilder, cwasm: Option<&str>) -> Result<()> {
+    let c = match cwasm { Some(f) => unsafe { component::Component::deserialize_file(e, f)? }, None => component::Component::new(e, bytes)? };
+    let mut l = component::Linker::<Ctx>::new(e);
+    p2::add_to_linker_sync(&mut l)?;
+    let mut i = l.instance("bench")?;
+    i.func_wrap("start", |_, ()| Ok(T[0].store(insns(), SeqCst)))?;
+    i.func_wrap("end", |_, ()| Ok(T[1].store(insns(), SeqCst)))?;
+    let mut s = Store::new(e, Ctx { ctx: b.build(), table: ResourceTable::new() });
+    let cmd = p2::bindings::sync::Command::instantiate(&mut s, &c, &l)?;
+    let _ = cmd.wasi_cli_run().call_run(&mut s)?;
+    Ok(())
+}
+static C: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static T: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+// Linux: nanoseconds instead of the instructions and cycles of the macOS version.
+fn insns() -> u64 {
+    static ZERO: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let t = ZERO.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64 + 1;
+    C[N.fetch_add(1, SeqCst).min(1)].store(t, SeqCst);
+    t
+}
+fn main() -> Result<()> {
+    let mut c = Config::new();
+    c.wasm_exceptions(true).wasm_gc(true).wasm_function_references(true);
+    let e = Engine::new(&c)?;
+    // COMPILE_TO=FILE: compile the one program given and write its code there;
+    // CWASM=FILE: run that code instead of compiling.
+    if let Ok(out) = std::env::var("COMPILE_TO") {
+        let bytes = std::fs::read(std::env::args().nth(1).unwrap())?;
+        let code = if bytes[4] != 1 || bytes[6] != 0 { e.precompile_component(&bytes)? } else { e.precompile_module(&bytes)? };
+        std::fs::write(out, code)?;
+        return Ok(());
+    }
+    let cwasm = std::env::var("CWASM").ok();
+    // COMPILE=N: only compile, N times on one thread; the cheapest one's instructions and cycles.
+    if let Ok(n) = std::env::var("COMPILE") {
+        let e = Engine::new(Config::new().wasm_exceptions(true).wasm_gc(true).wasm_function_references(true).parallel_compilation(false))?;
+        for f in std::env::args().skip(1) {
+            let bytes = std::fs::read(&f)?;
+            let (mut bi, mut bc) = (u64::MAX, u64::MAX);
+            for _ in 0..n.parse::<u32>()? {
+                let get = || { let t = insns(); (t, t) };
+                let a = get();
+                if bytes[4] != 1 || bytes[6] != 0 { e.precompile_component(&bytes)?; } else { e.precompile_module(&bytes)?; }
+                let b = get();
+                bi = bi.min(b.0 - a.0); bc = bc.min(b.1 - a.1);
+            }
+            println!("{f} {bi} {bc}");
+        }
+        return Ok(());
+    }
+    for f in std::env::args().skip(1) {
+        let mut words = f.split('@');
+        let f = words.next().unwrap().to_string();
+        let args: Vec<&str> = words.collect();
+        let bytes = std::fs::read(&f)?;
+        let dir = std::path::Path::new(&f).parent().unwrap();
+        let mut b = WasiCtxBuilder::new();
+        b.preopened_dir(dir, ".", FsPerms::ReadOnly)?;
+        if !args.is_empty() {
+            b.arg("prog");
+            b.args(&args);
+        }
+        let r = if bytes[4] != 1 || bytes[6] != 0 {
+            component(&e, &bytes, b, cwasm.as_deref())
+        } else {
+            let m = match &cwasm { Some(f) => unsafe { Module::deserialize_file(&e, f)? }, None => Module::new(&e, &bytes)? };
+            let mut l: Linker<WasiP1Ctx> = Linker::new(&e);
+            p1::add_to_linker_sync(&mut l, |c| c)?;
+            l.func_wrap("bench", "start", || T[0].store(insns(), SeqCst))?;
+            l.func_wrap("bench", "end", || T[1].store(insns(), SeqCst))?;
+            let mut s = Store::new(&e, b.build_p1());
+            l.instantiate(&mut s, &m).and_then(|i| {
+                let start = i.get_typed_func::<(), ()>(&mut s, "_start")?;
+                if !args.is_empty() { T[0].store(insns(), SeqCst); }
+                let r = start.call(&mut s, ());
+                if !args.is_empty() { r?; T[1].store(insns(), SeqCst); return Ok(()); }
+                r
+            })
+        };
+        let n = T[1].swap(0, SeqCst).saturating_sub(T[0].swap(0, SeqCst));
+        if n == 0 { println!("{f} 0 {}", r.err().map_or(String::new(), |x| format!("{x:?}").replace('\n', " "))); } else { println!("{f} {n} {}", C[1].load(SeqCst) - C[0].load(SeqCst)); }
+    }
+    Ok(())
+}
