@@ -1,0 +1,91 @@
+diff --git a/cranelift/codegen/src/egraph/elaborate.rs b/cranelift/codegen/src/egraph/elaborate.rs
+index 83326dc3..4a8d69e8 100644
+--- a/cranelift/codegen/src/egraph/elaborate.rs
++++ b/cranelift/codegen/src/egraph/elaborate.rs
+@@ -7,7 +7,7 @@ use crate::ctxhash::NullCtx;
+ use crate::dominator_tree::DominatorTree;
+ use crate::hash_map::Entry as HashEntry;
+ use crate::inst_predicates::is_pure_for_egraph;
+-use crate::ir::{Block, Function, Inst, Value, ValueDef};
++use crate::ir::{Block, Function, Inst, Opcode, Value, ValueDef};
+ use crate::loop_analysis::{Loop, LoopAnalysis};
+ use crate::scoped_hash_map::ScopedHashMap;
+ use crate::trace;
+@@ -551,6 +551,21 @@ impl<'a> Elaborator<'a> {
+                         func.srclocs[new_inst] = srcloc;
+                     }
+                     func.layout.insert_inst(new_inst, before);
++                    // greent patch: an extended compare is computed again as a
++                    // whole, so that the compare can be part of its use.
++                    if func.dfg.insts[new_inst].opcode() == Opcode::Uextend {
++                        let inner = func.dfg.inst_args(new_inst)[0];
++                        if remat_values.contains(&value_to_best_value[inner].1)
++                            && let Some(cmp) = func.dfg.value_def(inner).inst()
++                            && func.layout.inst_block(cmp) != Some(insert_block)
++                        {
++                            let new_cmp = func.dfg.clone_inst(cmp);
++                            func.srclocs[new_cmp] = func.srclocs[cmp];
++                            func.layout.insert_inst(new_cmp, new_inst);
++                            func.dfg.inst_args_mut(new_inst)[0] =
++                                func.dfg.inst_results(new_cmp)[0];
++                        }
++                    }
+                     let new_result = func.dfg.inst_results(new_inst)[0];
+                     *v.insert(new_result)
+                 }
+diff --git a/cranelift/codegen/src/opts.rs b/cranelift/codegen/src/opts.rs
+index 760e4640..34680ab9 100644
+--- a/cranelift/codegen/src/opts.rs
++++ b/cranelift/codegen/src/opts.rs
+@@ -462,6 +462,10 @@ impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
+         fcmp_not_enabled()
+     }
+ 
++    fn remat_cmp(&mut self) -> bool {
++        remat_cmp_enabled()
++    }
++
+     fn div_const_magic_s64(&mut self, d: i64) -> generated_code::DivConstMagicS64 {
+         let div_const::MS64 { mul_by, shift_by } = div_const::magic_s64(d);
+         generated_code::DivConstMagicS64::S64 {
+@@ -482,6 +486,17 @@ fn and_not_enabled() -> bool {
+     true
+ }
+ 
++#[cfg(feature = "std")]
++fn remat_cmp_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_REMAT_CMP").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn remat_cmp_enabled() -> bool {
++    true
++}
++
+ #[cfg(feature = "std")]
+ fn fcmp_not_enabled() -> bool {
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+diff --git a/cranelift/codegen/src/opts/remat.isle b/cranelift/codegen/src/opts/remat.isle
+index c7b7a48d..251c4790 100644
+--- a/cranelift/codegen/src/opts/remat.isle
++++ b/cranelift/codegen/src/opts/remat.isle
+@@ -21,6 +21,18 @@
+       (remat x))
+ (rule (simplify x @ (bxor _ _ (iconst _ _)))
+       (remat x))
++;; greent patch (on unless `GREENT_CRANELIFT_REMAT_CMP=0`): a compare with a
++;; constant. Next to the branch that uses it, it sets the flags the branch
++;; reads. Computed in another block, its result takes a register, or a spill
++;; slot, and has to be tested.
++(rule (simplify x @ (icmp _ _ _ (iconst _ _)))
++      (if-let true (remat_cmp))
++      (remat x))
++(rule (simplify x @ (uextend _ (icmp _ _ _ (iconst _ _))))
++      (if-let true (remat_cmp))
++      (remat x))
++(decl pure remat_cmp () bool)
++(extern constructor remat_cmp remat_cmp)
+ (rule (simplify x @ (bnot _ _))
+       (remat x))
+ (rule (simplify x @ (iconst _ _))
