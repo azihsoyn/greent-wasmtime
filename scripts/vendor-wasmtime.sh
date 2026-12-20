@@ -233,4 +233,8 @@ apply . wasmtime-add-imm24.patch
 # that still holds a slot's value is used instead of the slot
 # (GREENT_CRANELIFT_RELOAD_COPY=0 keeps the reloads).
 apply . wasmtime-spill-operands.patch
+# An indirect call through a function table that nothing can write does not load
+# the callee's vmctx, nor check the type if the whole table has it
+# (GREENT_CRANELIFT_STATIC_TABLE=0 turns it off, also for greent-llvm).
+apply . wasmtime-static-table.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
