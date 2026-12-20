@@ -1,0 +1,931 @@
+diff --git a/cranelift/codegen/src/isa/aarch64/inst.isle b/cranelift/codegen/src/isa/aarch64/inst.isle
+index b26e527a..f4a259f9 100644
+--- a/cranelift/codegen/src/isa/aarch64/inst.isle
++++ b/cranelift/codegen/src/isa/aarch64/inst.isle
+@@ -2452,6 +2452,21 @@
+ (decl pure partial shift_used_once_src (Value) Value)
+ (extern constructor shift_used_once_src shift_used_once_src)
+ 
++;; greent patch (on unless `GREENT_CRANELIFT_ADD_IMM24=0`): the halves of a
++;; 24-bit constant, or of its negation, that takes several instructions to get
++;; into a register.
++(decl pure partial imm24_high (Type Imm64) Imm12)
++(extern constructor imm24_high imm24_high)
++(decl pure partial imm24_low (Type Imm64) Imm12)
++(extern constructor imm24_low imm24_low)
++(decl pure partial imm24_neg_high (Type Imm64) Imm12)
++(extern constructor imm24_neg_high imm24_neg_high)
++(decl pure partial imm24_neg_low (Type Imm64) Imm12)
++(extern constructor imm24_neg_low imm24_neg_low)
++;; Whether the value such a constant is added to is ready early.
++(decl pure imm24_ready (Value) bool)
++(extern constructor imm24_ready imm24_ready)
++
+ (decl pure partial ashr_from_u64 (Type u64) ShiftOpAndAmt)
+ (extern constructor ashr_from_u64 ashr_from_u64)
+ 
+diff --git a/cranelift/codegen/src/isa/aarch64/lower.isle b/cranelift/codegen/src/isa/aarch64/lower.isle
+index e1e20683..2f3399fc 100644
+--- a/cranelift/codegen/src/isa/aarch64/lower.isle
++++ b/cranelift/codegen/src/isa/aarch64/lower.isle
+@@ -83,9 +83,35 @@
+ ;; `i64` and smaller
+ 
+ ;; Base case, simply adding things in registers.
+-(rule iadd_base_case -1 (lower (iadd (ty_int_ref_scalar_64_extract ty) x y))
++(rule iadd_base_case -9 (lower (iadd (ty_int_ref_scalar_64_extract ty) x y))
+       (add ty  x y))
+ 
++;; greent patch (on unless `GREENT_CRANELIFT_ADD_IMM24=0`): a 24-bit constant, or
++;; its negation, that takes several instructions to get into a register is added
++;; in two halves of 12 bits. That is one instruction less but one more that waits
++;; for the other operand, so it is only done when that operand is a block
++;; parameter, such as a loop's index, and not a value just loaded.
++(rule iadd_imm24_right -7 (lower (iadd (ty_int_ref_scalar_64_extract ty) x (iconst _ c)))
++      (if-let true (imm24_ready x))
++      (if-let high (imm24_high ty c))
++      (if-let low (imm24_low ty c))
++      (add_imm ty (add_imm ty x high) low))
++(rule iadd_imm24_left -8 (lower (iadd (ty_int_ref_scalar_64_extract ty) (iconst _ c) x))
++      (if-let true (imm24_ready x))
++      (if-let high (imm24_high ty c))
++      (if-let low (imm24_low ty c))
++      (add_imm ty (add_imm ty x high) low))
++(rule iadd_imm24_neg_right -5 (lower (iadd (ty_int_ref_scalar_64_extract ty) x (iconst _ c)))
++      (if-let true (imm24_ready x))
++      (if-let high (imm24_neg_high ty c))
++      (if-let low (imm24_neg_low ty c))
++      (sub_imm ty (sub_imm ty x high) low))
++(rule iadd_imm24_neg_left -6 (lower (iadd (ty_int_ref_scalar_64_extract ty) (iconst _ c) x))
++      (if-let true (imm24_ready x))
++      (if-let high (imm24_neg_high ty c))
++      (if-let low (imm24_neg_low ty c))
++      (sub_imm ty (sub_imm ty x high) low))
++
+ ;; Special cases for when one operand is an immediate that fits in 12 bits.
+ (rule iadd_imm12_right 4 (lower (iadd (ty_int_ref_scalar_64_extract ty) x (imm12_from_value y)))
+       (add_imm ty x y))
+diff --git a/cranelift/codegen/src/isa/aarch64/lower/isle.rs b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
+index 85e55628..ca6058b4 100644
+--- a/cranelift/codegen/src/isa/aarch64/lower/isle.rs
++++ b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
+@@ -369,6 +369,29 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
+         }
+     }
+ 
++    fn imm24_ready(&mut self, x: Value) -> bool {
++        matches!(
++            self.lower_ctx.dfg().value_def(x),
++            crate::ir::ValueDef::Param(..)
++        )
++    }
++
++    fn imm24_high(&mut self, ty: Type, c: Imm64) -> Option<Imm12> {
++        Some(imm24(ty, c, false)?.0)
++    }
++
++    fn imm24_low(&mut self, ty: Type, c: Imm64) -> Option<Imm12> {
++        Some(imm24(ty, c, false)?.1)
++    }
++
++    fn imm24_neg_high(&mut self, ty: Type, c: Imm64) -> Option<Imm12> {
++        Some(imm24(ty, c, true)?.0)
++    }
++
++    fn imm24_neg_low(&mut self, ty: Type, c: Imm64) -> Option<Imm12> {
++        Some(imm24(ty, c, true)?.1)
++    }
++
+     /// greent patch: see `shift_used_once` in inst.isle.
+     fn shift_used_once(&mut self, ty: Type, val: Value) -> Option<ShiftOpAndAmt> {
+         if !matches!(ty, I32 | I64) || !shift_logic_enabled() {
+@@ -1022,6 +1045,35 @@ impl IsleContext<'_, '_, MInst, AArch64Backend> {
+     }
+ }
+ 
++/// greent patch: the upper and lower 12 bits of the 24-bit constant `c`, or of
++/// `-c` if `neg`, when `c` itself takes several instructions to materialize.
++fn imm24(ty: Type, c: Imm64, neg: bool) -> Option<(Imm12, Imm12)> {
++    if !matches!(ty, I32 | I64) || !add_imm24_enabled() {
++        return None;
++    }
++    let mask = if ty == I32 { u64::from(u32::MAX) } else { u64::MAX };
++    let c = c.bits() as u64 & mask;
++    if materialize_cost(ty, c) < 2 {
++        return None;
++    }
++    let v = if neg { c.wrapping_neg() & mask } else { c };
++    if v >> 24 != 0 {
++        return None;
++    }
++    Some((Imm12::maybe_from_u64(v & 0xfff000)?, Imm12::maybe_from_u64(v & 0xfff)?))
++}
++
++#[cfg(feature = "std")]
++fn add_imm24_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_ADD_IMM24").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn add_imm24_enabled() -> bool {
++    true
++}
++
+ #[cfg(feature = "std")]
+ fn shift_logic_enabled() -> bool {
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+diff --git a/cranelift/filetests/filetests/isa/aarch64/add-imm24.clif b/cranelift/filetests/filetests/isa/aarch64/add-imm24.clif
+new file mode 100644
+index 00000000..e240ea23
+--- /dev/null
++++ b/cranelift/filetests/filetests/isa/aarch64/add-imm24.clif
+@@ -0,0 +1,361 @@
++test compile precise-output
++set unwind_info=false
++set opt_level=speed
++target aarch64
++
++function %add_i32_17100(i32) -> i32 {
++block0(v0: i32):
++    v1 = iconst.i32 94464
++    v2 = iadd v0, v1
++    return v2
++}
++
++; VCode:
++; block0:
++;   add w2, w0, #94208
++;   add w0, w2, #256
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   add w2, w0, #0x17, lsl #12
++;   add w0, w2, #0x100
++;   ret
++
++function %add_i32_ffffff(i32) -> i32 {
++block0(v0: i32):
++    v1 = iconst.i32 16777215
++    v2 = iadd v0, v1
++    return v2
++}
++
++; VCode:
++; block0:
++;   movn w3, #65280, LSL #16
++;   add w0, w0, w3
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   mov w3, #0xffffff
++;   add w0, w0, w3
++;   ret
++
++function %add_i32_10001(i32) -> i32 {
++block0(v0: i32):
++    v1 = iconst.i32 65537
++    v2 = iadd v0, v1
++    return v2
++}
++
++; VCode:
++; block0:
++;   orr w3, wzr, #65537
++;   add w0, w0, w3
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   mov w3, #0x10001
++;   add w0, w0, w3
++;   ret
++
++function %add_i32_1000(i32) -> i32 {
++block0(v0: i32):
++    v1 = iconst.i32 4096
++    v2 = iadd v0, v1
++    return v2
++}
++
++; VCode:
++; block0:
++;   add w0, w0, #4096
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   add w0, w0, #1, lsl #12
++;   ret
++
++function %add_i32_17000(i32) -> i32 {
++block0(v0: i32):
++    v1 = iconst.i32 94208
++    v2 = iadd v0, v1
++    return v2
++}
++
++; VCode:
++; block0:
++;   add w0, w0, #94208
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   add w0, w0, #0x17, lsl #12
++;   ret
++
++function %add_i32_abc(i32) -> i32 {
++block0(v0: i32):
++    v1 = iconst.i32 2748
++    v2 = iadd v0, v1
++    return v2
++}
++
++; VCode:
++; block0:
++;   add w0, w0, #2748
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   add w0, w0, #0xabc
++;   ret
++
++function %add_i32_5001(i32) -> i32 {
++block0(v0: i32):
++    v1 = iconst.i32 20481
++    v2 = iadd v0, v1
++    return v2
++}
++
++; VCode:
++; block0:
++;   movz w3, #20481
++;   add w0, w0, w3
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   mov w3, #0x5001
++;   add w0, w0, w3
++;   ret
++
++function %add_i32_1000001(i32) -> i32 {
++block0(v0: i32):
++    v1 = iconst.i32 16777217
++    v2 = iadd v0, v1
++    return v2
++}
++
++; VCode:
++; block0:
++;   movz w4, #1
++;   movk w4, w4, #256, LSL #16
++;   add w0, w0, w4
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   mov w4, #1
++;   movk w4, #0x100, lsl #16
++;   add w0, w0, w4
++;   ret
++
++function %add_i32_m17100(i32) -> i32 {
++block0(v0: i32):
++    v1 = iconst.i32 -94464
++    v2 = iadd v0, v1
++    return v2
++}
++
++; VCode:
++; block0:
++;   sub w2, w0, #94208
++;   sub w0, w2, #256
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   sub w2, w0, #0x17, lsl #12
++;   sub w0, w2, #0x100
++;   ret
++
++function %add_i32_mffffff(i32) -> i32 {
++block0(v0: i32):
++    v1 = iconst.i32 -16777215
++    v2 = iadd v0, v1
++    return v2
++}
++
++; VCode:
++; block0:
++;   orr w3, wzr, #4278190081
++;   add w0, w0, w3
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   mov w3, #-0xffffff
++;   add w0, w0, w3
++;   ret
++
++function %add_i32_m10001(i32) -> i32 {
++block0(v0: i32):
++    v1 = iconst.i32 -65537
++    v2 = iadd v0, v1
++    return v2
++}
++
++; VCode:
++; block0:
++;   movn w3, #1, LSL #16
++;   add w0, w0, w3
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   mov w3, #-0x10001
++;   add w0, w0, w3
++;   ret
++
++function %add_i32_m1000(i32) -> i32 {
++block0(v0: i32):
++    v1 = iconst.i32 -4096
++    v2 = iadd v0, v1
++    return v2
++}
++
++; VCode:
++; block0:
++;   sub w0, w0, #4096
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   sub w0, w0, #1, lsl #12
++;   ret
++
++function %add_i32_m17000(i32) -> i32 {
++block0(v0: i32):
++    v1 = iconst.i32 -94208
++    v2 = iadd v0, v1
++    return v2
++}
++
++; VCode:
++; block0:
++;   sub w0, w0, #94208
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   sub w0, w0, #0x17, lsl #12
++;   ret
++
++function %add_i32_mabc(i32) -> i32 {
++block0(v0: i32):
++    v1 = iconst.i32 -2748
++    v2 = iadd v0, v1
++    return v2
++}
++
++; VCode:
++; block0:
++;   sub w0, w0, #2748
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   sub w0, w0, #0xabc
++;   ret
++
++function %add_i32_m5001(i32) -> i32 {
++block0(v0: i32):
++    v1 = iconst.i32 -20481
++    v2 = iadd v0, v1
++    return v2
++}
++
++; VCode:
++; block0:
++;   movn w3, #20480
++;   add w0, w0, w3
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   mov w3, #-0x5001
++;   add w0, w0, w3
++;   ret
++
++function %add_i32_m1000001(i32) -> i32 {
++block0(v0: i32):
++    v1 = iconst.i32 -16777217
++    v2 = iadd v0, v1
++    return v2
++}
++
++; VCode:
++; block0:
++;   movn w3, #256, LSL #16
++;   add w0, w0, w3
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   mov w3, #-0x1000001
++;   add w0, w0, w3
++;   ret
++
++function %add_i64_17100(i64) -> i64 {
++block0(v0: i64):
++    v1 = iconst.i64 94464
++    v2 = iadd v0, v1
++    return v2
++}
++
++; VCode:
++; block0:
++;   add x2, x0, #94208
++;   add x0, x2, #256
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   add x2, x0, #0x17, lsl #12
++;   add x0, x2, #0x100
++;   ret
++
++function %add_i64_m17100(i64) -> i64 {
++block0(v0: i64):
++    v1 = iconst.i64 -94464
++    v2 = iadd v0, v1
++    return v2
++}
++
++; VCode:
++; block0:
++;   sub x2, x0, #94208
++;   sub x0, x2, #256
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   sub x2, x0, #0x17, lsl #12
++;   sub x0, x2, #0x100
++;   ret
++
++;; Not split: the sum would wait for the load twice.
++function %add_loaded_17100(i64) -> i32 {
++block0(v0: i64):
++    v1 = load.i32 v0
++    v2 = iconst.i32 94464
++    v3 = iadd v1, v2
++    return v3
++}
++
++; VCode:
++; block0:
++;   ldr w5, [x0]
++;   movz w6, #28928
++;   movk w6, w6, #1, LSL #16
++;   add w0, w5, w6
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   ldr w5, [x0] ; trap: heap_oob
++;   mov w6, #0x7100
++;   movk w6, #1, lsl #16
++;   add w0, w5, w6
++;   ret
+diff --git a/cranelift/filetests/filetests/runtests/add-imm24.clif b/cranelift/filetests/filetests/runtests/add-imm24.clif
+new file mode 100644
+index 00000000..a327a905
+--- /dev/null
++++ b/cranelift/filetests/filetests/runtests/add-imm24.clif
+@@ -0,0 +1,421 @@
++test interpret
++test run
++set opt_level=speed
++target aarch64
++target x86_64
++
++function %add_i32_17100(i32) -> i32 {
++block0(v0: i32):
++    v1 = iconst.i32 94464
++    v2 = iadd v0, v1
++    return v2
++}
++; run: %add_i32_17100(0) == 94464
++; run: %add_i32_17100(1) == 94465
++; run: %add_i32_17100(-1) == 94463
++; run: %add_i32_17100(4095) == 98559
++; run: %add_i32_17100(2147483647) == -2147389185
++; run: %add_i32_17100(-2147483648) == -2147389184
++
++function %add_i32_ffffff(i32) -> i32 {
++block0(v0: i32):
++    v1 = iconst.i32 16777215
++    v2 = iadd v0, v1
++    return v2
++}
++; run: %add_i32_ffffff(0) == 16777215
++; run: %add_i32_ffffff(1) == 16777216
++; run: %add_i32_ffffff(-1) == 16777214
++; run: %add_i32_ffffff(4095) == 16781310
++; run: %add_i32_ffffff(2147483647) == -2130706434
++; run: %add_i32_ffffff(-2147483648) == -2130706433
++
++function %add_i32_10001(i32) -> i32 {
++block0(v0: i32):
++    v1 = iconst.i32 65537
++    v2 = iadd v0, v1
++    return v2
++}
++; run: %add_i32_10001(0) == 65537
++; run: %add_i32_10001(1) == 65538
++; run: %add_i32_10001(-1) == 65536
++; run: %add_i32_10001(4095) == 69632
++; run: %add_i32_10001(2147483647) == -2147418112
++; run: %add_i32_10001(-2147483648) == -2147418111
++
++function %add_i32_1000(i32) -> i32 {
++block0(v0: i32):
++    v1 = iconst.i32 4096
++    v2 = iadd v0, v1
++    return v2
++}
++; run: %add_i32_1000(0) == 4096
++; run: %add_i32_1000(1) == 4097
++; run: %add_i32_1000(-1) == 4095
++; run: %add_i32_1000(4095) == 8191
++; run: %add_i32_1000(2147483647) == -2147479553
++; run: %add_i32_1000(-2147483648) == -2147479552
++
++function %add_i32_17000(i32) -> i32 {
++block0(v0: i32):
++    v1 = iconst.i32 94208
++    v2 = iadd v0, v1
++    return v2
++}
++; run: %add_i32_17000(0) == 94208
++; run: %add_i32_17000(1) == 94209
++; run: %add_i32_17000(-1) == 94207
++; run: %add_i32_17000(4095) == 98303
++; run: %add_i32_17000(2147483647) == -2147389441
++; run: %add_i32_17000(-2147483648) == -2147389440
++
++function %add_i32_abc(i32) -> i32 {
++block0(v0: i32):
++    v1 = iconst.i32 2748
++    v2 = iadd v0, v1
++    return v2
++}
++; run: %add_i32_abc(0) == 2748
++; run: %add_i32_abc(1) == 2749
++; run: %add_i32_abc(-1) == 2747
++; run: %add_i32_abc(4095) == 6843
++; run: %add_i32_abc(2147483647) == -2147480901
++; run: %add_i32_abc(-2147483648) == -2147480900
++
++function %add_i32_5001(i32) -> i32 {
++block0(v0: i32):
++    v1 = iconst.i32 20481
++    v2 = iadd v0, v1
++    return v2
++}
++; run: %add_i32_5001(0) == 20481
++; run: %add_i32_5001(1) == 20482
++; run: %add_i32_5001(-1) == 20480
++; run: %add_i32_5001(4095) == 24576
++; run: %add_i32_5001(2147483647) == -2147463168
++; run: %add_i32_5001(-2147483648) == -2147463167
++
++function %add_i32_1000001(i32) -> i32 {
++block0(v0: i32):
++    v1 = iconst.i32 16777217
++    v2 = iadd v0, v1
++    return v2
++}
++; run: %add_i32_1000001(0) == 16777217
++; run: %add_i32_1000001(1) == 16777218
++; run: %add_i32_1000001(-1) == 16777216
++; run: %add_i32_1000001(4095) == 16781312
++; run: %add_i32_1000001(2147483647) == -2130706432
++; run: %add_i32_1000001(-2147483648) == -2130706431
++
++function %add_i32_m17100(i32) -> i32 {
++block0(v0: i32):
++    v1 = iconst.i32 -94464
++    v2 = iadd v0, v1
++    return v2
++}
++; run: %add_i32_m17100(0) == -94464
++; run: %add_i32_m17100(1) == -94463
++; run: %add_i32_m17100(-1) == -94465
++; run: %add_i32_m17100(4095) == -90369
++; run: %add_i32_m17100(2147483647) == 2147389183
++; run: %add_i32_m17100(-2147483648) == 2147389184
++
++function %add_i32_mffffff(i32) -> i32 {
++block0(v0: i32):
++    v1 = iconst.i32 -16777215
++    v2 = iadd v0, v1
++    return v2
++}
++; run: %add_i32_mffffff(0) == -16777215
++; run: %add_i32_mffffff(1) == -16777214
++; run: %add_i32_mffffff(-1) == -16777216
++; run: %add_i32_mffffff(4095) == -16773120
++; run: %add_i32_mffffff(2147483647) == 2130706432
++; run: %add_i32_mffffff(-2147483648) == 2130706433
++
++function %add_i32_m10001(i32) -> i32 {
++block0(v0: i32):
++    v1 = iconst.i32 -65537
++    v2 = iadd v0, v1
++    return v2
++}
++; run: %add_i32_m10001(0) == -65537
++; run: %add_i32_m10001(1) == -65536
++; run: %add_i32_m10001(-1) == -65538
++; run: %add_i32_m10001(4095) == -61442
++; run: %add_i32_m10001(2147483647) == 2147418110
++; run: %add_i32_m10001(-2147483648) == 2147418111
++
++function %add_i32_m1000(i32) -> i32 {
++block0(v0: i32):
++    v1 = iconst.i32 -4096
++    v2 = iadd v0, v1
++    return v2
++}
++; run: %add_i32_m1000(0) == -4096
++; run: %add_i32_m1000(1) == -4095
++; run: %add_i32_m1000(-1) == -4097
++; run: %add_i32_m1000(4095) == -1
++; run: %add_i32_m1000(2147483647) == 2147479551
++; run: %add_i32_m1000(-2147483648) == 2147479552
++
++function %add_i32_m17000(i32) -> i32 {
++block0(v0: i32):
++    v1 = iconst.i32 -94208
++    v2 = iadd v0, v1
++    return v2
++}
++; run: %add_i32_m17000(0) == -94208
++; run: %add_i32_m17000(1) == -94207
++; run: %add_i32_m17000(-1) == -94209
++; run: %add_i32_m17000(4095) == -90113
++; run: %add_i32_m17000(2147483647) == 2147389439
++; run: %add_i32_m17000(-2147483648) == 2147389440
++
++function %add_i32_mabc(i32) -> i32 {
++block0(v0: i32):
++    v1 = iconst.i32 -2748
++    v2 = iadd v0, v1
++    return v2
++}
++; run: %add_i32_mabc(0) == -2748
++; run: %add_i32_mabc(1) == -2747
++; run: %add_i32_mabc(-1) == -2749
++; run: %add_i32_mabc(4095) == 1347
++; run: %add_i32_mabc(2147483647) == 2147480899
++; run: %add_i32_mabc(-2147483648) == 2147480900
++
++function %add_i32_m5001(i32) -> i32 {
++block0(v0: i32):
++    v1 = iconst.i32 -20481
++    v2 = iadd v0, v1
++    return v2
++}
++; run: %add_i32_m5001(0) == -20481
++; run: %add_i32_m5001(1) == -20480
++; run: %add_i32_m5001(-1) == -20482
++; run: %add_i32_m5001(4095) == -16386
++; run: %add_i32_m5001(2147483647) == 2147463166
++; run: %add_i32_m5001(-2147483648) == 2147463167
++
++function %add_i32_m1000001(i32) -> i32 {
++block0(v0: i32):
++    v1 = iconst.i32 -16777217
++    v2 = iadd v0, v1
++    return v2
++}
++; run: %add_i32_m1000001(0) == -16777217
++; run: %add_i32_m1000001(1) == -16777216
++; run: %add_i32_m1000001(-1) == -16777218
++; run: %add_i32_m1000001(4095) == -16773122
++; run: %add_i32_m1000001(2147483647) == 2130706430
++; run: %add_i32_m1000001(-2147483648) == 2130706431
++
++function %add_i64_17100(i64) -> i64 {
++block0(v0: i64):
++    v1 = iconst.i64 94464
++    v2 = iadd v0, v1
++    return v2
++}
++; run: %add_i64_17100(0) == 94464
++; run: %add_i64_17100(1) == 94465
++; run: %add_i64_17100(-1) == 94463
++; run: %add_i64_17100(4095) == 98559
++; run: %add_i64_17100(9223372036854775807) == -9223372036854681345
++; run: %add_i64_17100(-9223372036854775808) == -9223372036854681344
++
++function %add_i64_ffffff(i64) -> i64 {
++block0(v0: i64):
++    v1 = iconst.i64 16777215
++    v2 = iadd v0, v1
++    return v2
++}
++; run: %add_i64_ffffff(0) == 16777215
++; run: %add_i64_ffffff(1) == 16777216
++; run: %add_i64_ffffff(-1) == 16777214
++; run: %add_i64_ffffff(4095) == 16781310
++; run: %add_i64_ffffff(9223372036854775807) == -9223372036837998594
++; run: %add_i64_ffffff(-9223372036854775808) == -9223372036837998593
++
++function %add_i64_10001(i64) -> i64 {
++block0(v0: i64):
++    v1 = iconst.i64 65537
++    v2 = iadd v0, v1
++    return v2
++}
++; run: %add_i64_10001(0) == 65537
++; run: %add_i64_10001(1) == 65538
++; run: %add_i64_10001(-1) == 65536
++; run: %add_i64_10001(4095) == 69632
++; run: %add_i64_10001(9223372036854775807) == -9223372036854710272
++; run: %add_i64_10001(-9223372036854775808) == -9223372036854710271
++
++function %add_i64_1000(i64) -> i64 {
++block0(v0: i64):
++    v1 = iconst.i64 4096
++    v2 = iadd v0, v1
++    return v2
++}
++; run: %add_i64_1000(0) == 4096
++; run: %add_i64_1000(1) == 4097
++; run: %add_i64_1000(-1) == 4095
++; run: %add_i64_1000(4095) == 8191
++; run: %add_i64_1000(9223372036854775807) == -9223372036854771713
++; run: %add_i64_1000(-9223372036854775808) == -9223372036854771712
++
++function %add_i64_17000(i64) -> i64 {
++block0(v0: i64):
++    v1 = iconst.i64 94208
++    v2 = iadd v0, v1
++    return v2
++}
++; run: %add_i64_17000(0) == 94208
++; run: %add_i64_17000(1) == 94209
++; run: %add_i64_17000(-1) == 94207
++; run: %add_i64_17000(4095) == 98303
++; run: %add_i64_17000(9223372036854775807) == -9223372036854681601
++; run: %add_i64_17000(-9223372036854775808) == -9223372036854681600
++
++function %add_i64_abc(i64) -> i64 {
++block0(v0: i64):
++    v1 = iconst.i64 2748
++    v2 = iadd v0, v1
++    return v2
++}
++; run: %add_i64_abc(0) == 2748
++; run: %add_i64_abc(1) == 2749
++; run: %add_i64_abc(-1) == 2747
++; run: %add_i64_abc(4095) == 6843
++; run: %add_i64_abc(9223372036854775807) == -9223372036854773061
++; run: %add_i64_abc(-9223372036854775808) == -9223372036854773060
++
++function %add_i64_5001(i64) -> i64 {
++block0(v0: i64):
++    v1 = iconst.i64 20481
++    v2 = iadd v0, v1
++    return v2
++}
++; run: %add_i64_5001(0) == 20481
++; run: %add_i64_5001(1) == 20482
++; run: %add_i64_5001(-1) == 20480
++; run: %add_i64_5001(4095) == 24576
++; run: %add_i64_5001(9223372036854775807) == -9223372036854755328
++; run: %add_i64_5001(-9223372036854775808) == -9223372036854755327
++
++function %add_i64_1000001(i64) -> i64 {
++block0(v0: i64):
++    v1 = iconst.i64 16777217
++    v2 = iadd v0, v1
++    return v2
++}
++; run: %add_i64_1000001(0) == 16777217
++; run: %add_i64_1000001(1) == 16777218
++; run: %add_i64_1000001(-1) == 16777216
++; run: %add_i64_1000001(4095) == 16781312
++; run: %add_i64_1000001(9223372036854775807) == -9223372036837998592
++; run: %add_i64_1000001(-9223372036854775808) == -9223372036837998591
++
++function %add_i64_m17100(i64) -> i64 {
++block0(v0: i64):
++    v1 = iconst.i64 -94464
++    v2 = iadd v0, v1
++    return v2
++}
++; run: %add_i64_m17100(0) == -94464
++; run: %add_i64_m17100(1) == -94463
++; run: %add_i64_m17100(-1) == -94465
++; run: %add_i64_m17100(4095) == -90369
++; run: %add_i64_m17100(9223372036854775807) == 9223372036854681343
++; run: %add_i64_m17100(-9223372036854775808) == 9223372036854681344
++
++function %add_i64_mffffff(i64) -> i64 {
++block0(v0: i64):
++    v1 = iconst.i64 -16777215
++    v2 = iadd v0, v1
++    return v2
++}
++; run: %add_i64_mffffff(0) == -16777215
++; run: %add_i64_mffffff(1) == -16777214
++; run: %add_i64_mffffff(-1) == -16777216
++; run: %add_i64_mffffff(4095) == -16773120
++; run: %add_i64_mffffff(9223372036854775807) == 9223372036837998592
++; run: %add_i64_mffffff(-9223372036854775808) == 9223372036837998593
++
++function %add_i64_m10001(i64) -> i64 {
++block0(v0: i64):
++    v1 = iconst.i64 -65537
++    v2 = iadd v0, v1
++    return v2
++}
++; run: %add_i64_m10001(0) == -65537
++; run: %add_i64_m10001(1) == -65536
++; run: %add_i64_m10001(-1) == -65538
++; run: %add_i64_m10001(4095) == -61442
++; run: %add_i64_m10001(9223372036854775807) == 9223372036854710270
++; run: %add_i64_m10001(-9223372036854775808) == 9223372036854710271
++
++function %add_i64_m1000(i64) -> i64 {
++block0(v0: i64):
++    v1 = iconst.i64 -4096
++    v2 = iadd v0, v1
++    return v2
++}
++; run: %add_i64_m1000(0) == -4096
++; run: %add_i64_m1000(1) == -4095
++; run: %add_i64_m1000(-1) == -4097
++; run: %add_i64_m1000(4095) == -1
++; run: %add_i64_m1000(9223372036854775807) == 9223372036854771711
++; run: %add_i64_m1000(-9223372036854775808) == 9223372036854771712
++
++function %add_i64_m17000(i64) -> i64 {
++block0(v0: i64):
++    v1 = iconst.i64 -94208
++    v2 = iadd v0, v1
++    return v2
++}
++; run: %add_i64_m17000(0) == -94208
++; run: %add_i64_m17000(1) == -94207
++; run: %add_i64_m17000(-1) == -94209
++; run: %add_i64_m17000(4095) == -90113
++; run: %add_i64_m17000(9223372036854775807) == 9223372036854681599
++; run: %add_i64_m17000(-9223372036854775808) == 9223372036854681600
++
++function %add_i64_mabc(i64) -> i64 {
++block0(v0: i64):
++    v1 = iconst.i64 -2748
++    v2 = iadd v0, v1
++    return v2
++}
++; run: %add_i64_mabc(0) == -2748
++; run: %add_i64_mabc(1) == -2747
++; run: %add_i64_mabc(-1) == -2749
++; run: %add_i64_mabc(4095) == 1347
++; run: %add_i64_mabc(9223372036854775807) == 9223372036854773059
++; run: %add_i64_mabc(-9223372036854775808) == 9223372036854773060
++
++function %add_i64_m5001(i64) -> i64 {
++block0(v0: i64):
++    v1 = iconst.i64 -20481
++    v2 = iadd v0, v1
++    return v2
++}
++; run: %add_i64_m5001(0) == -20481
++; run: %add_i64_m5001(1) == -20480
++; run: %add_i64_m5001(-1) == -20482
++; run: %add_i64_m5001(4095) == -16386
++; run: %add_i64_m5001(9223372036854775807) == 9223372036854755326
++; run: %add_i64_m5001(-9223372036854775808) == 9223372036854755327
++
++function %add_i64_m1000001(i64) -> i64 {
++block0(v0: i64):
++    v1 = iconst.i64 -16777217
++    v2 = iadd v0, v1
++    return v2
++}
++; run: %add_i64_m1000001(0) == -16777217
++; run: %add_i64_m1000001(1) == -16777216
++; run: %add_i64_m1000001(-1) == -16777218
++; run: %add_i64_m1000001(4095) == -16773122
++; run: %add_i64_m1000001(9223372036854775807) == 9223372036837998590
++; run: %add_i64_m1000001(-9223372036854775808) == 9223372036837998591
