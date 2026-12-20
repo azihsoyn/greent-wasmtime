@@ -33,26 +33,26 @@ Wall time, including start-up. greent's compiled code is cached before the round
 
 ## Other Wasm runtimes
 
-[Sightglass](https://github.com/bytecodealliance/sightglass)'s default suite, the 19 programs that are core modules (the other 10 are components, which not all of these runtimes run). Time between the programs' own `bench.start` and `bench.end`, so compiling is not included, except for the JavaScript engines, which compile while they run. Minimum of 7 runs, as a multiple of greent with Cranelift; below 1 is faster than greent. Geometric mean over the programs, ± is the standard error over the runners: 6 x86_64 (AMD EPYC and Intel Xeon) and 4 arm64 (Neoverse N2) GitHub runners, 2026-12-20, greent 93f83f6 ([run](https://github.com/azihsoyn/greent-wasmtime/actions/runs/50612131696), [scripts](https://github.com/azihsoyn/greent-wasmtime/tree/4b65060/exp)).
+[Sightglass](https://github.com/bytecodealliance/sightglass)'s default suite, the 19 programs that are core modules (the other 10 are components, which not all of these runtimes run). Time between the programs' own `bench.start` and `bench.end`, so compiling is not included, except for the JavaScript engines, which compile while they run. Minimum of 7 runs, as a multiple of greent with Cranelift; below 1 is faster than greent. Geometric mean over the programs, ± is the standard error over the runners: 6 x86_64 (AMD EPYC and Intel Xeon) and 4 arm64 (Neoverse N2) GitHub runners, 2026-12-21, with greent's Cranelift patches as of 5b227a3 ([run](https://github.com/azihsoyn/greent-wasmtime/actions/runs/50642235989), [scripts](https://github.com/azihsoyn/greent-wasmtime/tree/13f7362/exp)).
 
 | | x86_64, 16 programs | arm64, 16 programs | x86_64, with SIMD (18) | arm64, with SIMD (18) |
 | --- | ---: | ---: | ---: | ---: |
 | greent, Cranelift | 1 | 1 | 1 | 1 |
-| greent, LLVM | 0.932 ± 0.012 | 0.947 ± 0.001 | 0.939 ± 0.010 | 0.953 ± 0.001 |
-| Wasmer 7.6.0, LLVM, default | 0.987 ± 0.007 | 0.919 ± 0.002 | 1.263 ± 0.046 | 1.370 ± 0.002 |
-| Wasmer 7.6.0, LLVM, spec-compliant | 1.055 ± 0.018 | 0.985 ± 0.002 | 1.343 ± 0.060 | 1.458 ± 0.002 |
-| Wasmtime 51, Cranelift | 1.108 ± 0.004 | 1.084 ± 0.001 | 1.096 ± 0.006 | 1.073 ± 0.001 |
-| V8 in Node 26.15.1, TurboFan only | 1.026 ± 0.008 | 1.046 ± 0.002 | 1.066 ± 0.009 | 1.064 ± 0.002 |
-| V8 in Node 26.15.1, default | 2.132 ± 0.048 | 2.006 ± 0.006 | 2.171 ± 0.063 | 2.010 ± 0.006 |
-| JavaScriptCore in Bun 1.5.0 | 1.725 ± 0.032 | 1.578 ± 0.006 | 1.749 ± 0.034 | 1.576 ± 0.004 |
+| greent, LLVM | 0.965 ± 0.013 | 0.990 ± 0.001 | 0.969 ± 0.012 | 0.991 ± 0.001 |
+| Wasmer 7.6.0, LLVM, default | 1.002 ± 0.012 | 0.960 ± 0.002 | 1.287 ± 0.056 | 1.423 ± 0.002 |
+| Wasmer 7.6.0, LLVM, spec-compliant | 1.075 ± 0.013 | 1.033 ± 0.001 | 1.376 ± 0.057 | 1.520 ± 0.001 |
+| Wasmtime 51, Cranelift | 1.131 ± 0.007 | 1.133 ± 0.001 | 1.117 ± 0.006 | 1.117 ± 0.001 |
+| V8 in Node 26.15.1, TurboFan only | 1.046 ± 0.007 | 1.095 ± 0.002 | 1.085 ± 0.005 | 1.108 ± 0.001 |
+| V8 in Node 26.15.1, default | 2.180 ± 0.042 | 2.103 ± 0.004 | 2.227 ± 0.053 | 2.095 ± 0.004 |
+| JavaScriptCore in Bun 1.5.0 | 1.789 ± 0.029 | 1.637 ± 0.000 | 1.820 ± 0.031 | 1.632 ± 0.003 |
 
-- Two runs of greent itself differ by 0.2% to 0.3% on these means.
+- Two runs of greent itself differ by up to 0.2% on these means.
 - **Wasmer's default is not fully spec compliant**, by its own documentation: it may drop a memory access whose only effect would be a trap. The spec-compliant row adds `--disable-non-volatile-memops`. On arm64 Wasmer's default is the fastest of all on the 16 programs.
 - **SIMD.** Wasmer takes 12 to 49 times greent's time on hex-simd and 7 to 23 times on intgemm-simd. The cause is not known; it may lie in how this comparison runs Wasmer. The columns with 16 programs leave these two out.
 - **The JavaScript engines' defaults** start in a baseline compiler and optimize while the program runs, which is included in the time. The TurboFan row compiles everything with the optimizing compiler first.
-- **splay** is left out of all means. It allocates GC objects: Wasmer's LLVM does not compile it, and Wasmtime 51 takes 14 to 15 times greent's time because of how it grows the GC heap, which is fixed in the Wasmtime that greent is based on. JavaScriptCore takes 0.40 (x86_64) and 0.47 (arm64) of greent's time, V8 0.95 and 1.11.
-- **Where greent with Cranelift is behind** by 15% or more: keccak on x86_64 (TurboFan 0.83, Wasmer 0.82), sieve (Wasmer 0.62 on arm64 and 0.83 on x86_64, TurboFan 0.80 on arm64), gcc-loops (Wasmer 0.73 on arm64), rust-protobuf (Wasmer 0.79 on arm64), and switch (Wasmer 0.85 on x86_64).
-- Sieve on arm64 depends on where its loop lands in memory: Wasmtime 51 takes 0.83 of greent's time there with nearly the same code.
+- **splay** is left out of all means. It allocates GC objects: Wasmer's LLVM does not compile it, and Wasmtime 51 takes 14 to 15 times greent's time because of how it grows the GC heap, which is fixed in the Wasmtime that greent is based on. JavaScriptCore takes 0.40 (x86_64) and 0.45 (arm64) of greent's time, V8 0.98 and 1.07.
+- **Where greent with Cranelift is behind** another runtime by 15% or more: switch on x86_64 (Wasmer 0.82), rust-protobuf (Wasmer's default 0.78 on arm64 and 0.81 on x86_64; 1.07 and 1.12 when spec compliant), and gcc-loops on arm64 (Wasmer's default 0.82; 0.95 when spec compliant).
+- greent's own LLVM is 20% faster than its Cranelift on tinygo-regex on x86_64 and 14% on arm64, and 14% faster on siphash on arm64. On sieve on arm64 it takes 1.65 times as long as Cranelift.
 - These programs use one thread. Threads are not compared between runtimes yet.
 
 ## Ayu tasks
