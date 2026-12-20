@@ -227,4 +227,10 @@ apply . wasmtime-fcmp-not.patch
 # arm64: a 24-bit constant is added to a block parameter in two halves instead of
 # going through a register (GREENT_CRANELIFT_ADD_IMM24=0 turns it off).
 apply . wasmtime-add-imm24.patch
+# x86_64: an instruction that can take an operand from memory reads a spilled
+# value from its slot instead of after a reload
+# (GREENT_CRANELIFT_SPILL_OPERANDS=0 turns it off). On every target, a register
+# that still holds a slot's value is used instead of the slot
+# (GREENT_CRANELIFT_RELOAD_COPY=0 keeps the reloads).
+apply . wasmtime-spill-operands.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"

@@ -482,6 +482,34 @@ Increase in time with it off (+ means it helps; 8 arm64 CI runners, mean over 16
 - None of the 32 programs gets slower by more than 0.1%.
 - Code size falls by 0.3% for Sightglass's gcc-loops, and no program grows as a whole. Two functions of tinygo-regex grow, by at most 28 bytes. Compile time was not measured.
 
+## Using spilled values without reloading them (2026-12-20)
+
+`patches/wasmtime-spill-operands.patch`. When registers run out, values are spilled to the stack. Cranelift reloaded a spilled value into a free register for every use. Two things change:
+
+- **x86_64: read it straight from the stack** (`GREENT_CRANELIFT_SPILL_OPERANDS=0` turns it off). Many x86_64 instructions can read one input from memory. The register allocator is told that an integer input that is only read may be in a register or on the stack, and a value that stays spilled is read by the instruction itself, as in `xorq 0x8(%rsp), %rax`. `bt` with its bit index in a register is left out, since it means something else on memory.
+- **Every architecture: use a register that still holds the value** (`GREENT_CRANELIFT_RELOAD_COPY=0` turns it off). A slot is sometimes read right after it was written, so within a block Cranelift tracks which registers hold the same value as which slot.
+
+Increase in time with them off (+ means they help; 12 x86_64 CI runners, mean over 16 code positions, then mean ± standard error over the runners, against the mean of two measurements with them on; QuickJS, zstd and Sightglass's mean are from [a run of everything](https://github.com/azihsoyn/greent-wasmtime/actions/runs/50574094384), the rest from [a run](https://github.com/azihsoyn/greent-wasmtime/actions/runs/50581813588) of four programs with three times the repetitions):
+
+| | both off | same settings |
+| --- | ---: | ---: |
+| keccak, Xeon 8573C (3 runners) | +142.6% ±0.4 | −1.0% |
+| keccak, EPYC 7763 (4 runners) | +13.6% ±0.2 | −0.4% |
+| keccak, other CPUs (5 runners) | +16.3% ±0.7 | −0.2% |
+| tinygo-regex | +3.6% ±0.5 | −0.1% |
+| xchacha20, EPYC 7763 (4 runners) | **−5.0% ±0.5** | +0.8% |
+| xchacha20, other CPUs (8 runners) | −0.0% ±0.4 | −0.2% |
+| hashset | +0.4% ±0.2 | +0.9% |
+| QuickJS typescript | +0.76% ±0.12 | +0.08% |
+| QuickJS raytrace | +0.87% ±0.09 | −0.04% |
+| zstd -T1 | −0.30% ±0.29 | +0.27% |
+| mean of Sightglass's 29 programs | +0.83% ±0.30 | +0.16% |
+
+- **xchacha20 gets about 5% slower on the EPYC 7763 (Zen 3).** Most of that went away when only 8-byte instructions read the stack directly. Spills are written as 8 bytes, and reading 4 of them back seems to be slow on this CPU; what happens inside it was not checked. Limiting the change to 8 bytes costs tinygo-regex about 2%, so the width is not considered.
+- On arm64 reading the stack directly does not apply. Reusing registers changes dotnet-raytracer by 0.8% and the mean of Sightglass's 29 programs by 0.03% ±0.01 (4 runners).
+- On x86_64 code size falls by 7.0% for keccak, 4.7% for tinygo-regex and 2.4% for gcc-loops, and no program grows as a whole. 381 of 33,030 functions grow, by at most 568 bytes (in starlingmonkey).
+- Compiling takes 0.7 to 5.1% fewer instructions on x86_64 (keccak, tinygo-regex, rust-json, gcc-loops), and the same on arm64.
+
 ## Cranelift code generation fixes (2026-12-06)
 
 `patches/wasmtime-cranelift-codegen.patch`. Each change has an environment variable to turn it off (`=0`) for comparison.
