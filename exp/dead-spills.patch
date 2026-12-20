@@ -1,0 +1,207 @@
+diff --git a/cranelift/codegen/src/machinst/compile.rs b/cranelift/codegen/src/machinst/compile.rs
+index 4d1a0a8f..71627a8d 100644
+--- a/cranelift/codegen/src/machinst/compile.rs
++++ b/cranelift/codegen/src/machinst/compile.rs
+@@ -77,6 +77,7 @@ pub fn compile<B: LowerBackend + TargetIsa>(
+                 err
+             })
+             .expect("register allocation");
++        super::dead_spills::remove_dead_spills(&vcode, &mut regalloc_ctx.output);
+     }
+ 
+     // Run the regalloc checker, if requested.
+diff --git a/cranelift/codegen/src/machinst/dead_spills.rs b/cranelift/codegen/src/machinst/dead_spills.rs
+new file mode 100644
+index 00000000..065aa4cd
+--- /dev/null
++++ b/cranelift/codegen/src/machinst/dead_spills.rs
+@@ -0,0 +1,177 @@
++//! greent patch: removes stores to spill slots that nothing reads.
++//!
++//! The register allocator gives a value a spill slot as a whole, and stores it
++//! there where it is defined. It then drops the reloads whose register still
++//! holds the value, but not the store, even when no reload is left.
++
++use alloc::vec;
++use alloc::vec::Vec;
++use regalloc2::{Block, Edit, Function, InstPosition, OperandKind, Output, PReg, SpillSlot};
++
++/// The spill slots that may be read later.
++struct Live<'a>(&'a mut [u64]);
++
++impl Live<'_> {
++    fn read(&mut self, slot: SpillSlot, size: usize) {
++        for i in slot.index()..slot.index() + size {
++            self.0[i / 64] |= 1 << (i % 64);
++        }
++    }
++
++    /// Returns whether any of the slots written may be read.
++    fn write(&mut self, slot: SpillSlot, size: usize) -> bool {
++        let mut read = false;
++        for i in slot.index()..slot.index() + size {
++            read |= self.0[i / 64] & (1 << (i % 64)) != 0;
++            self.0[i / 64] &= !(1 << (i % 64));
++        }
++        read
++    }
++}
++
++/// The store that an edit makes to a spill slot, with the register stored.
++fn store(edit: &Edit) -> Option<(PReg, SpillSlot)> {
++    let Edit::Move { from, to } = edit;
++    Some((from.as_reg()?, to.as_stack()?))
++}
++
++/// Goes backward through `block`, updating `live` from the block's end to its
++/// start, and calls `dead` with the index of each store that nothing reads.
++/// `edits` are the indices of the block's edits.
++fn scan<F: Function>(
++    func: &F,
++    out: &Output,
++    block: Block,
++    edits: core::ops::Range<usize>,
++    live: &mut Live,
++    mut dead: impl FnMut(usize),
++) {
++    let mut next = edits.end;
++    let mut do_edits = |live: &mut Live, inst, pos| {
++        while next > edits.start
++            && out.edits[next - 1].0.inst() == inst
++            && out.edits[next - 1].0.pos() == pos
++        {
++            next -= 1;
++            let edit = &out.edits[next].1;
++            let Edit::Move { from, to } = edit;
++            if let Some((reg, slot)) = store(edit) {
++                if !live.write(slot, func.spillslot_size(reg.class())) {
++                    dead(next);
++                }
++            } else if let Some(slot) = from.as_stack() {
++                let size = to.as_reg().map_or(1, |r| func.spillslot_size(r.class()));
++                live.read(slot, size);
++            }
++        }
++    };
++    for inst in func.block_insns(block).iter().rev() {
++        do_edits(live, inst, InstPosition::After);
++        // A slot written by an instruction stays live: it may write a part.
++        for (op, alloc) in func.inst_operands(inst).iter().zip(out.inst_allocs(inst)) {
++            if let (OperandKind::Use, Some(slot)) = (op.kind(), alloc.as_stack()) {
++                live.read(slot, func.spillslot_size(op.class()));
++            }
++        }
++        do_edits(live, inst, InstPosition::Before);
++    }
++    debug_assert_eq!(next, edits.start);
++}
++
++/// Removes the stores to spill slots that nothing reads.
++pub fn remove_dead_spills<F: Function>(func: &F, out: &mut Output) {
++    let mode = mode();
++    // Debug information may name a slot that the code does not read.
++    if mode == Mode::Off
++        || !out.debug_locations.is_empty()
++        || !out.edits.iter().any(|(_, e)| store(e).is_some())
++    {
++        return;
++    }
++    let blocks = func.num_blocks();
++    let words = out.num_spillslots.div_ceil(64);
++
++    let mut ranges = Vec::with_capacity(blocks);
++    for b in 0..blocks {
++        let insts = func.block_insns(Block::new(b));
++        let at = |inst| out.edits.partition_point(|(p, _)| p.inst() < inst);
++        ranges.push(at(insts.first())..at(insts.last().next()));
++    }
++
++    // The slots live at the start of each block.
++    let mut live_in = vec![0u64; blocks * words];
++    let mut live = vec![0u64; words];
++    let live_out = |block: Block, live_in: &[u64], live: &mut [u64]| {
++        if mode == Mode::Local {
++            live.fill(if func.block_succs(block).is_empty() { 0 } else { !0 });
++            return;
++        }
++        live.fill(0);
++        for s in func.block_succs(block) {
++            let s = s.index() * words;
++            for (l, i) in live.iter_mut().zip(&live_in[s..s + words]) {
++                *l |= i;
++            }
++        }
++    };
++
++    if mode == Mode::Global {
++        let mut preds = vec![Vec::new(); blocks];
++        for b in 0..blocks {
++            for s in func.block_succs(Block::new(b)) {
++                preds[s.index()].push(b);
++            }
++        }
++        let mut queued = vec![true; blocks];
++        let mut queue: Vec<usize> = (0..blocks).collect();
++        while let Some(b) = queue.pop() {
++            queued[b] = false;
++            let block = Block::new(b);
++            live_out(block, &live_in, &mut live);
++            scan(func, out, block, ranges[b].clone(), &mut Live(&mut live), |_| {});
++            let start = &mut live_in[b * words..(b + 1) * words];
++            if start != &live[..] {
++                start.copy_from_slice(&live);
++                for &p in &preds[b] {
++                    if !core::mem::replace(&mut queued[p], true) {
++                        queue.push(p);
++                    }
++                }
++            }
++        }
++    }
++
++    let mut dead = vec![false; out.edits.len()];
++    for b in 0..blocks {
++        let block = Block::new(b);
++        live_out(block, &live_in, &mut live);
++        scan(func, out, block, ranges[b].clone(), &mut Live(&mut live), |i| dead[i] = true);
++    }
++    let mut i = 0;
++    out.edits.retain(|_| {
++        i += 1;
++        !dead[i - 1]
++    });
++}
++
++#[derive(Clone, Copy, PartialEq)]
++enum Mode {
++    Off,
++    Local,
++    Global,
++}
++
++#[cfg(feature = "std")]
++fn mode() -> Mode {
++    static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
++    *MODE.get_or_init(|| match std::env::var("GREENT_CRANELIFT_DEAD_SPILLS").as_deref() {
++        Ok("0") => Mode::Off,
++        Ok("local") => Mode::Local,
++        _ => Mode::Global,
++    })
++}
++
++#[cfg(not(feature = "std"))]
++fn mode() -> Mode {
++    Mode::Global
++}
+diff --git a/cranelift/codegen/src/machinst/mod.rs b/cranelift/codegen/src/machinst/mod.rs
+index 1d07c6b6..e1ffcf2b 100644
+--- a/cranelift/codegen/src/machinst/mod.rs
++++ b/cranelift/codegen/src/machinst/mod.rs
+@@ -274,6 +274,7 @@ pub mod isle;
+ 
+ pub mod lower;
+ pub use lower::*;
++mod dead_spills;
+ mod slot_copies;
+ pub mod vcode;
+ pub use vcode::*;
