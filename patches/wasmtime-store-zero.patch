@@ -1,0 +1,287 @@
+diff --git a/cranelift/codegen/src/isa/aarch64/inst.isle b/cranelift/codegen/src/isa/aarch64/inst.isle
+index f4a259f9..a986fc16 100644
+--- a/cranelift/codegen/src/isa/aarch64/inst.isle
++++ b/cranelift/codegen/src/isa/aarch64/inst.isle
+@@ -3829,6 +3829,16 @@
+             (_ Unit (emit (MInst.LoadP64 dst1 dst2 amode flags))))
+         (value_regs dst1 dst2)))
+ 
++;; greent patch (on unless `GREENT_CRANELIFT_STORE_ZERO=0`): a stored value, which
++;; is the zero register for a constant 0.
++(decl store_src (Value) Reg)
++(rule (store_src value) value)
++(rule 1 (store_src (u64_from_iconst 0))
++      (if-let true (store_zero_enabled))
++  (zero_reg))
++(decl pure store_zero_enabled () bool)
++(extern constructor store_zero_enabled store_zero_enabled)
++
+ ;; Helpers for generating various store instructions with varying
+ ;; widths.
+ (attr aarch64_store8 (veri chain))
+diff --git a/cranelift/codegen/src/isa/aarch64/lower.isle b/cranelift/codegen/src/isa/aarch64/lower.isle
+index 2f3399fc..3621dfd4 100644
+--- a/cranelift/codegen/src/isa/aarch64/lower.isle
++++ b/cranelift/codegen/src/isa/aarch64/lower.isle
+@@ -2902,32 +2902,32 @@
+ (rule store_i8_aarch64_store8 (lower
+        (store (little_or_native_endian flags) value @ (value_type $I8) address offset))
+       (side_effect
+-       (aarch64_store8 (amode $I8 address offset) flags value)))
++       (aarch64_store8 (amode $I8 address offset) flags (store_src value))))
+ (rule store_i16_aarch64_store16 (lower
+        (store (little_or_native_endian flags) value @ (value_type $I16) address offset))
+       (side_effect
+-       (aarch64_store16 (amode $I16 address offset) flags value)))
++       (aarch64_store16 (amode $I16 address offset) flags (store_src value))))
+ (rule store_i32_aarch64_store32 (lower
+        (store (little_or_native_endian flags) value @ (value_type $I32) address offset))
+       (side_effect
+-       (aarch64_store32 (amode $I32 address offset) flags value)))
++       (aarch64_store32 (amode $I32 address offset) flags (store_src value))))
+ (rule store_i64_aarch64_store64 (lower
+        (store (little_or_native_endian flags) value @ (value_type $I64) address offset))
+       (side_effect
+-       (aarch64_store64 (amode $I64 address offset) flags value)))
++       (aarch64_store64 (amode $I64 address offset) flags (store_src value))))
+ 
+ (rule (lower
+        (istore8 (little_or_native_endian flags) value address offset))
+       (side_effect
+-       (aarch64_store8 (amode $I8 address offset) flags value)))
++       (aarch64_store8 (amode $I8 address offset) flags (store_src value))))
+ (rule (lower
+        (istore16 (little_or_native_endian flags) value address offset))
+       (side_effect
+-       (aarch64_store16 (amode $I16 address offset) flags value)))
++       (aarch64_store16 (amode $I16 address offset) flags (store_src value))))
+ (rule (lower
+        (istore32 (little_or_native_endian flags) value address offset))
+       (side_effect
+-       (aarch64_store32 (amode $I32 address offset) flags value)))
++       (aarch64_store32 (amode $I32 address offset) flags (store_src value))))
+ 
+ (rule store_i128 (lower
+        (store (little_or_native_endian flags) value @ (value_type $I128) address offset))
+diff --git a/cranelift/codegen/src/isa/aarch64/lower/isle.rs b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
+index ca6058b4..5cbd887e 100644
+--- a/cranelift/codegen/src/isa/aarch64/lower/isle.rs
++++ b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
+@@ -294,6 +294,10 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
+         if n == 0 { None } else { Imm12::maybe_from_u64(n) }
+     }
+ 
++    fn store_zero_enabled(&mut self) -> bool {
++        store_zero_enabled()
++    }
++
+     /// greent patch: `c - 1` (`inc` false) or `c + 1` (`inc` true), when it
+     /// takes fewer instructions to materialize than `c` and does not wrap
+     /// around in `ty` (signed or unsigned).
+@@ -1112,6 +1116,17 @@ fn cmp_const_enabled() -> bool {
+     true
+ }
+ 
++#[cfg(feature = "std")]
++fn store_zero_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_STORE_ZERO").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn store_zero_enabled() -> bool {
++    true
++}
++
+ #[cfg(feature = "std")]
+ fn cmn_enabled() -> bool {
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+diff --git a/cranelift/filetests/filetests/isa/aarch64/store-zero.clif b/cranelift/filetests/filetests/isa/aarch64/store-zero.clif
+new file mode 100644
+index 00000000..601caeea
+--- /dev/null
++++ b/cranelift/filetests/filetests/isa/aarch64/store-zero.clif
+@@ -0,0 +1,145 @@
++test compile precise-output
++set unwind_info=false
++target aarch64
++
++;; A stored constant 0 comes from the zero register.
++
++function %store_i8(i64) {
++block0(v0: i64):
++  v1 = iconst.i8 0
++  store.i8 v1, v0
++  return
++}
++
++; VCode:
++; block0:
++;   strb wzr, [x0]
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   strb wzr, [x0] ; trap: heap_oob
++;   ret
++
++function %store_i16(i64) {
++block0(v0: i64):
++  v1 = iconst.i16 0
++  store.i16 v1, v0+2
++  return
++}
++
++; VCode:
++; block0:
++;   strh wzr, [x0, #2]
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   strh wzr, [x0, #2] ; trap: heap_oob
++;   ret
++
++function %store_i32(i64, i32) {
++block0(v0: i64, v1: i32):
++  v2 = iconst.i32 0
++  v3 = uextend.i64 v1
++  v4 = iadd v0, v3
++  store.i32 v2, v4
++  return
++}
++
++; VCode:
++; block0:
++;   str wzr, [x0, w1, UXTW]
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   str wzr, [x0, w1, uxtw] ; trap: heap_oob
++;   ret
++
++function %store_i64(i64) {
++block0(v0: i64):
++  v1 = iconst.i64 0
++  store.i64 v1, v0+8
++  return
++}
++
++; VCode:
++; block0:
++;   str xzr, [x0, #8]
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   str xzr, [x0, #8] ; trap: heap_oob
++;   ret
++
++function %istore8(i64) {
++block0(v0: i64):
++  v1 = iconst.i32 0
++  istore8.i32 v1, v0
++  return
++}
++
++; VCode:
++; block0:
++;   strb wzr, [x0]
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   strb wzr, [x0] ; trap: heap_oob
++;   ret
++
++function %istore16(i64) {
++block0(v0: i64):
++  v1 = iconst.i64 0
++  istore16.i64 v1, v0
++  return
++}
++
++; VCode:
++; block0:
++;   strh wzr, [x0]
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   strh wzr, [x0] ; trap: heap_oob
++;   ret
++
++function %istore32(i64) {
++block0(v0: i64):
++  v1 = iconst.i64 0
++  istore32.i64 v1, v0
++  return
++}
++
++; VCode:
++; block0:
++;   str wzr, [x0]
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   str wzr, [x0] ; trap: heap_oob
++;   ret
++
++function %store_one(i64) {
++block0(v0: i64):
++  v1 = iconst.i32 1
++  store.i32 v1, v0
++  return
++}
++
++; VCode:
++; block0:
++;   movz w2, #1
++;   str w2, [x0]
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   mov w2, #1
++;   str w2, [x0] ; trap: heap_oob
++;   ret
+diff --git a/cranelift/filetests/filetests/runtests/store-zero.clif b/cranelift/filetests/filetests/runtests/store-zero.clif
+new file mode 100644
+index 00000000..683bef85
+--- /dev/null
++++ b/cranelift/filetests/filetests/runtests/store-zero.clif
+@@ -0,0 +1,32 @@
++test interpret
++test run
++target aarch64
++target x86_64
++target riscv64
++target pulley64
++
++;; Stores of 0 change only the bytes they write.
++
++function %store8(i64) -> i64 {
++  ss0 = explicit_slot 8
++block0(v0: i64):
++  v1 = stack_addr.i64 ss0
++  store.i64 v0, v1
++  v2 = iconst.i8 0
++  store.i8 v2, v1+3
++  v3 = load.i64 v1
++  return v3
++}
++; run: %store8(-1) == 0xffffffff00ffffff
++
++function %store64(i64) -> i64 {
++  ss0 = explicit_slot 8
++block0(v0: i64):
++  v1 = stack_addr.i64 ss0
++  store.i64 v0, v1
++  v2 = iconst.i64 0
++  store.i64 v2, v1
++  v3 = load.i64 v1
++  return v3
++}
++; run: %store64(-1) == 0

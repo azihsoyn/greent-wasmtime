@@ -237,4 +237,7 @@ apply . wasmtime-spill-operands.patch
 # the callee's vmctx, nor check the type if the whole table has it
 # (GREENT_CRANELIFT_STATIC_TABLE=0 turns it off, also for greent-llvm).
 apply . wasmtime-static-table.patch
+# arm64 stores a constant 0 from the zero register instead of putting it into
+# another one first (GREENT_CRANELIFT_STORE_ZERO=0 turns it off).
+apply . wasmtime-store-zero.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
