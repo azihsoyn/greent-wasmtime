@@ -665,6 +665,30 @@ Sightglass's default suite of 29 programs, on 8 arm64 GitHub runners, over 8 cod
 
 As the gain comes from one program on one CPU, it was not added.
 
+## LLVM: no interleaving of scalar loops (2026-12-21)
+
+Sightglass's sieve took 1.65 times as long on arm64 with greent's LLVM as with Cranelift. Its inner loop clears the multiples of a prime, one byte at a time, and often runs only a few times. LLVM's loop vectorizer could not use SIMD for it, but it interleaved it: four iterations at once, after computing the number of iterations with a division.
+
+`-force-target-max-scalar-interleave=1` turns this off for loops without SIMD. Loops with SIMD are still interleaved. The inner loop becomes five instructions, with no division before it.
+
+26 of the 29 programs of Sightglass's default suite, on 8 GitHub runners per architecture, over 4 code positions. Change in run time (%, ± is the standard error over the runners):
+
+| | arm64 | x86_64 |
+| --- | ---: | ---: |
+| sieve | −36.6 ± 2.7 | −0.1 ± 1.0 |
+| gcc-loops | −0.10 ± 0.08 | −1.6 ± 0.6 |
+| tinygo-regex | −0.8 ± 0.7 | +0.6 ± 0.9 |
+| mean of 26 | −1.75 ± 0.10 | +0.09 ± 0.10 |
+| same setting measured twice, mean | +0.00 ± 0.02 | +0.01 ± 0.19 |
+
+sieve took 38% less time on the seven Neoverse N2 runners and 23% less on the one Neoverse V3. Compile time does not change.
+
+Tried on the same loop and not used:
+
+- Turning off loop strength reduction (`-disable-lsr`): sieve −24.8 on arm64, but wat-bytecode-interp +13.2 and gcc-loops +3.7.
+- `-lsr-drop-solution`, `-lsr-exp-narrow`, `-lsr-preferred-addressing-mode=none`, `-lsr-complexity-limit=64`: no gain on sieve.
+- `-unroll-runtime=false`: no change; that is a different pass.
+
 ## Cranelift code generation fixes (2026-12-06)
 
 `patches/wasmtime-cranelift-codegen.patch`. Each change has an environment variable to turn it off (`=0`) for comparison.
