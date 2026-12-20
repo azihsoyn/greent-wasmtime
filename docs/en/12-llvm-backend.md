@@ -561,6 +561,26 @@ Sightglass's default suite of 29 programs, on 8 arm64 GitHub runners, over 8 cod
 
 Comparing the same loop's `i < 8193` as `i <= 8192`, whose constant fits in the instruction, was measured too. It saves an instruction, but sieve took 1.69 ± 0.16% longer and the mean was 0.11 ± 0.03% higher, so it was left out.
 
+## A loop's shared tail in front of its header (2026-12-20)
+
+`patches/wasmtime-loop-tail-first.patch`, `GREENT_CRANELIFT_TAIL_FIRST` (`=0` turns it off). Several places in a loop can jump to the block that ends an iteration, the one that advances the counter and decides whether to go on. With that block last in the loop, an iteration that jumps to it takes two jumps: one to the tail and one back to the header. In front of the header, the tail falls through to it, so one jump is left. The block that used to fall through to the tail now needs a jump, but the one back to the header is gone, so it takes as many as before. The outer loop of Sightglass's sieve has this shape, and its blocks now come in the same order as in Wasmer with LLVM.
+
+Sightglass's default suite of 29 programs, on 8 arm64 and 8 x86_64 GitHub runners, over 8 code positions, measured twice. Change in run time (%, ± is the standard error over the runners):
+
+| | arm64, run 1 | arm64, run 2 | x86_64, run 1 | x86_64, run 2 |
+| --- | ---: | ---: | ---: | ---: |
+| sieve | −25.1 ± 2.2 | −21.4 ± 2.4 | −16.7 ± 5.9 | −16.0 ± 7.0 |
+| hashset | −1.7 ± 0.9 | −4.2 ± 1.1 | −0.4 ± 0.4 | −0.2 ± 0.8 |
+| starlingmonkey | +0.6 ± 0.2 | +0.3 ± 0.2 | +2.4 ± 1.0 | −0.7 ± 0.4 |
+| switch | +1.5 ± 0.5 | +1.0 ± 0.4 | +1.7 ± 0.7 | +2.2 ± 0.4 |
+| mean of 29 | −0.97 ± 0.05 | −0.93 ± 0.05 | −0.58 ± 0.25 | −0.55 ± 0.27 |
+
+- Two runs of the same setting differ by at most 0.1% on average, and by up to 1.3% on single programs on x86_64. No program outside the table changed by 0.5% or more, and by more than twice the standard error, in the same direction in both runs.
+- switch is a short program that ends after 0.3 ms, and the code of its inner loop is unchanged on arm64. Why switch, and starlingmonkey on arm64, get slower is not known.
+- A loop whose header's `br_table` was copied to its end has no jump back left, so it stays as it is. Moving its tail made switch 3.1% slower on arm64 and 4.7% on x86_64.
+- Leaving out loops with calls, taking only loops of up to 16 blocks, and both together were measured too. Neither starlingmonkey nor the mean differed, so there is no such limit.
+- The code is 0.1% larger on average.
+
 ## Cranelift code generation fixes (2026-12-06)
 
 `patches/wasmtime-cranelift-codegen.patch`. Each change has an environment variable to turn it off (`=0`) for comparison.
