@@ -31,6 +31,30 @@ Wall time, including start-up. greent's compiled code is cached before the round
 - Native QuickJS dispatches bytecode with computed goto; Wasm has no indirect jumps to labels, so the Wasm build uses switch dispatch. Natively, switch dispatch alone costs about 7% ([docs/en/13](en/13-quickjs.md)).
 - Most of the gap is the generated code, not greent's scheduler: a build with LLVM (`--features llvm`) narrows it from the second run on ([docs/en/12](en/12-llvm-backend.md)).
 
+## Other Wasm runtimes
+
+[Sightglass](https://github.com/bytecodealliance/sightglass)'s default suite, the 19 programs that are core modules (the other 10 are components, which not all of these runtimes run). Time between the programs' own `bench.start` and `bench.end`, so compiling is not included, except for the JavaScript engines, which compile while they run. Minimum of 7 runs, as a multiple of greent with Cranelift; below 1 is faster than greent. Geometric mean over the programs, ± is the standard error over the runners: 6 x86_64 (AMD EPYC and Intel Xeon) and 4 arm64 (Neoverse N2) GitHub runners, 2026-12-20, greent 93f83f6 ([run](https://github.com/azihsoyn/greent-wasmtime/actions/runs/50612131696), [scripts](https://github.com/azihsoyn/greent-wasmtime/tree/4b65060/exp)).
+
+| | x86_64, 16 programs | arm64, 16 programs | x86_64, with SIMD (18) | arm64, with SIMD (18) |
+| --- | ---: | ---: | ---: | ---: |
+| greent, Cranelift | 1 | 1 | 1 | 1 |
+| greent, LLVM | 0.932 ± 0.012 | 0.947 ± 0.001 | 0.939 ± 0.010 | 0.953 ± 0.001 |
+| Wasmer 7.6.0, LLVM, default | 0.987 ± 0.007 | 0.919 ± 0.002 | 1.263 ± 0.046 | 1.370 ± 0.002 |
+| Wasmer 7.6.0, LLVM, spec-compliant | 1.055 ± 0.018 | 0.985 ± 0.002 | 1.343 ± 0.060 | 1.458 ± 0.002 |
+| Wasmtime 51, Cranelift | 1.108 ± 0.004 | 1.084 ± 0.001 | 1.096 ± 0.006 | 1.073 ± 0.001 |
+| V8 in Node 26.15.1, TurboFan only | 1.026 ± 0.008 | 1.046 ± 0.002 | 1.066 ± 0.009 | 1.064 ± 0.002 |
+| V8 in Node 26.15.1, default | 2.132 ± 0.048 | 2.006 ± 0.006 | 2.171 ± 0.063 | 2.010 ± 0.006 |
+| JavaScriptCore in Bun 1.5.0 | 1.725 ± 0.032 | 1.578 ± 0.006 | 1.749 ± 0.034 | 1.576 ± 0.004 |
+
+- Two runs of greent itself differ by 0.2% to 0.3% on these means.
+- **Wasmer's default is not fully spec compliant**, by its own documentation: it may drop a memory access whose only effect would be a trap. The spec-compliant row adds `--disable-non-volatile-memops`. On arm64 Wasmer's default is the fastest of all on the 16 programs.
+- **SIMD.** Wasmer takes 12 to 49 times greent's time on hex-simd and 7 to 23 times on intgemm-simd. The cause is not known; it may lie in how this comparison runs Wasmer. The columns with 16 programs leave these two out.
+- **The JavaScript engines' defaults** start in a baseline compiler and optimize while the program runs, which is included in the time. The TurboFan row compiles everything with the optimizing compiler first.
+- **splay** is left out of all means. It allocates GC objects: Wasmer's LLVM does not compile it, and Wasmtime 51 takes 14 to 15 times greent's time because of how it grows the GC heap, which is fixed in the Wasmtime that greent is based on. JavaScriptCore takes 0.40 (x86_64) and 0.47 (arm64) of greent's time, V8 0.95 and 1.11.
+- **Where greent with Cranelift is behind** by 15% or more: keccak on x86_64 (TurboFan 0.83, Wasmer 0.82), sieve (Wasmer 0.62 on arm64 and 0.83 on x86_64, TurboFan 0.80 on arm64), gcc-loops (Wasmer 0.73 on arm64), rust-protobuf (Wasmer 0.79 on arm64), and switch (Wasmer 0.85 on x86_64).
+- Sieve on arm64 depends on where its loop lands in memory: Wasmtime 51 takes 0.83 of greent's time there with nearly the same code.
+- These programs use one thread. Threads are not compared between runtimes yet.
+
 ## Ayu tasks
 
 Ayu's `bench/concurrent` (Ayu 1f9b642, built against this greent), against the same workloads in Go. Each program times itself.
@@ -46,4 +70,4 @@ Ayu's `bench/concurrent` (Ayu 1f9b642, built against this greent), against the s
 
 ## Not compared
 
-- **Wasmtime.** Wasmtime 51 no longer runs wasi-threads modules, so it cannot run these programs. The README's tables compare with Wasmtime 46, measured earlier.
+- **Threads on Wasmtime.** Wasmtime 51 no longer runs wasi-threads modules, so it cannot run the threaded programs. The README's tables compare with Wasmtime 46, measured earlier.
