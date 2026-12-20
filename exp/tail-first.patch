@@ -1,5 +1,5 @@
 diff --git a/cranelift/codegen/src/machinst/vcode.rs b/cranelift/codegen/src/machinst/vcode.rs
-index 34ba71b2..983e0e08 100644
+index 34ba71b2..49db89fb 100644
 --- a/cranelift/codegen/src/machinst/vcode.rs
 +++ b/cranelift/codegen/src/machinst/vcode.rs
 @@ -915,6 +915,36 @@ impl<I: VCodeInst> VCode<I> {
@@ -75,10 +75,23 @@ index 34ba71b2..983e0e08 100644
      /// Emit the instructions to a `MachBuffer`, containing fixed-up
      /// code and external reloc/trap/etc. records ready for use. Takes
      /// the regalloc results as well.
-@@ -2399,6 +2458,17 @@ fn loop_rotate_enabled() -> bool {
+@@ -2399,6 +2458,30 @@ fn loop_rotate_enabled() -> bool {
      true
  }
  
++/// The most blocks, and whether calls are allowed.
++fn tail_first_limit() -> (usize, bool) {
++    static ON: std::sync::OnceLock<(usize, bool)> = std::sync::OnceLock::new();
++    *ON.get_or_init(
++        || match std::env::var("GREENT_CRANELIFT_TAIL_FIRST").as_deref() {
++            Ok("nocall") => (usize::MAX, false),
++            Ok("small") => (16, true),
++            Ok("both") => (16, false),
++            _ => (usize::MAX, true),
++        },
++    )
++}
++
 +#[cfg(feature = "std")]
 +fn tail_first_enabled() -> bool {
 +    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -93,23 +106,6 @@ index 34ba71b2..983e0e08 100644
  #[cfg(feature = "std")]
  fn threaded_dispatch_enabled() -> bool {
      static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-@@ -2409,3 +2479,16 @@ fn threaded_dispatch_enabled() -> bool {
- fn threaded_dispatch_enabled() -> bool {
-     true
- }
-+
-+/// The most blocks, and whether calls are allowed.
-+fn tail_first_limit() -> (usize, bool) {
-+    static ON: std::sync::OnceLock<(usize, bool)> = std::sync::OnceLock::new();
-+    *ON.get_or_init(
-+        || match std::env::var("GREENT_CRANELIFT_TAIL_FIRST").as_deref() {
-+            Ok("nocall") => (usize::MAX, false),
-+            Ok("small") => (16, true),
-+            Ok("both") => (16, false),
-+            _ => (usize::MAX, true),
-+        },
-+    )
-+}
 diff --git a/cranelift/filetests/filetests/isa/x64/loop-tail-first.clif b/cranelift/filetests/filetests/isa/x64/loop-tail-first.clif
 new file mode 100644
 index 00000000..3c90877b
