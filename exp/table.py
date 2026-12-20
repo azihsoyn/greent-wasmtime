@@ -1,8 +1,8 @@
-"""Sightglass on arm64: sums of a constant made from nearby ones, over 8 code positions."""
+"""Sightglass: masks of 32 bits and bit fields in one instruction, over 8 code positions."""
 import filecmp, json, math, os, random, statistics as st, subprocess, tempfile, time
 G, SG = os.environ["SGBIN"], os.environ["SIGHTGLASS"] + "/benchmarks/"
-T = "GREENT_CRANELIFT_SHARE_ADDEND"
-V = {"off": {T: "0"}, "off again": {T: "0"}, "one": {T: "one"}, "four": {}, "eight": {T: "eight"}}
+T = "GREENT_CRANELIFT_MASK32"
+V = {"off": {T: "0"}, "off again": {T: "0"}, "on": {}}
 # These use tail calls, which the runner does not enable with LLVM.
 NO_LLVM = ("ocaml", "hoot")
 P, ROUNDS, SHARD = range(8), int(os.environ.get("ROUNDS", "5")), int(os.environ.get("SHARD", "1"))
