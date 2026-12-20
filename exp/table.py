@@ -1,11 +1,13 @@
-"""Sightglass: instructions ordered by the length of the computation behind them, over 8 code positions."""
+"""Sightglass: greent's LLVM without loop strength reduction and without runtime unrolling, over 4 code positions."""
 import filecmp, json, math, os, random, statistics as st, subprocess, tempfile, time
 G, SG = os.environ["SGBIN"], os.environ["SIGHTGLASS"] + "/benchmarks/"
-T = "GREENT_CRANELIFT_SCHEDULE"
-V = {"off": {T: "0"}, "off again": {T: "0"}, "on": {}}
+D = "-tail-dup-pred-size=1000 -tail-dup-succ-size=1000"
+L = lambda a="": {"SG_LLVM": "1", "GREENT_LLVM_ARGS": D + a}
+V = {"llvm off": L(), "llvm off again": L(), "llvm nolsr": L(" -disable-lsr"), "llvm norun": L(" -unroll-runtime=false"), "llvm neither": L(" -disable-lsr -unroll-runtime=false")}
 # These use tail calls, which the runner does not enable with LLVM.
-NO_LLVM = ("ocaml", "hoot")
-P, ROUNDS, SHARD = range(8), int(os.environ.get("ROUNDS", "5")), int(os.environ.get("SHARD", "1"))
+# (starlingmonkey takes too long to compile with LLVM for this.)
+NO_LLVM = ("ocaml", "hoot", "starlingmonkey")
+P, ROUNDS, SHARD = range(4), int(os.environ.get("ROUNDS", "5")), int(os.environ.get("SHARD", "1"))
 rnd, tmp = random.Random(SHARD), tempfile.mkdtemp()
 suite = [l.strip() for l in open(SG + "default.suite") if l.strip() and l[0] != "#"]
 name = lambda v, s: f"{tmp}/{v.replace(' again', '').replace(' ', '-')}-{s}.cwasm"
