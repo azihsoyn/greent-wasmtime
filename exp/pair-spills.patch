@@ -111,7 +111,7 @@ index 9679a6d9..9f7fe4e5 100644
  mod tests {
      use super::*;
 diff --git a/cranelift/codegen/src/machinst/vcode.rs b/cranelift/codegen/src/machinst/vcode.rs
-index 4ad000c8..e9e1e6bf 100644
+index 4ad000c8..ab31f887 100644
 --- a/cranelift/codegen/src/machinst/vcode.rs
 +++ b/cranelift/codegen/src/machinst/vcode.rs
 @@ -24,11 +24,11 @@ use crate::ranges::Ranges;
@@ -230,7 +230,7 @@ index 4ad000c8..e9e1e6bf 100644
                                      let to_rreg = Writable::from_reg(RealReg::from(to));
                                      let reload = match copy {
                                          Some(copy) => I::gen_move(
-@@ -1660,6 +1724,77 @@ impl<I: VCodeInst> VCode<I> {
+@@ -1660,6 +1724,90 @@ impl<I: VCodeInst> VCode<I> {
          }
      }
  
@@ -253,7 +253,20 @@ index 4ad000c8..e9e1e6bf 100644
 +        taken: &[usize],
 +    ) -> Option<(usize, SpillSlot, PReg)> {
 +        const WINDOW: usize = 8;
-+        if reg.class() != RegClass::Int {
++        // A pair load right after a single store to one of its slots waits
++        // for the store instead of taking its value. Near the start of a
++        // block the store may be in the block before.
++        const STORE_FORWARD: usize = 24;
++        if reg.class() != RegClass::Int || (load && k < STORE_FORWARD) {
++            return None;
++        }
++        let stored_before = |s: SpillSlot| {
++            items[k.saturating_sub(STORE_FORWARD)..k].iter().any(|item| {
++                matches!(item, InstOrEdit::Edit(Edit::Move { from, to })
++                    if from.is_reg() && to.as_stack() == Some(s))
++            })
++        };
++        if load && stored_before(slot) {
 +            return None;
 +        }
 +        let end = items.len().min(k + 1 + WINDOW);
@@ -270,7 +283,7 @@ index 4ad000c8..e9e1e6bf 100644
 +                _ => continue,
 +            };
 +            let adjacent = s2.index() + 1 == slot.index() || slot.index() + 1 == s2.index();
-+            if r2.class() != RegClass::Int || (load && r2 == reg) || !adjacent {
++            if r2.class() != RegClass::Int || (load && (r2 == reg || stored_before(s2))) || !adjacent {
 +                continue;
 +            }
 +            // The register and slot whose access moves.
