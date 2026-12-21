@@ -88,7 +88,10 @@ jobs:
       - name: Vendor patched wasmtime
         run: |
           git submodule update --init --depth 1 vendor/wasmtime-src
-          git -C vendor/wasmtime-src apply ../../exp/static-table.patch ../../exp/shift.patch ../../exp/store-zero.patch ../../exp/tail-first.patch ../../exp/share-addend.patch ../../exp/mask32.patch ../../exp/remat-cmp.patch ../../exp/ccmp.patch ../../exp/jitter.patch
+          # The vendored code on main (with ccmp), then the measurement patches.
+          git -C vendor/wasmtime-src fetch -q --depth 1 origin 917d981e0a6f0eb3bf25b3ff5f98a4efd8060e9b
+          git -C vendor/wasmtime-src checkout -q 917d981e0a6f0eb3bf25b3ff5f98a4efd8060e9b
+          git -C vendor/wasmtime-src apply ../../exp/shift.patch ../../exp/jitter.patch ../../exp/pair-spills.patch
 
       - name: Build the runners
         run: |

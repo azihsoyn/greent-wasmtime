@@ -69,6 +69,8 @@ fn main() -> Result<()> {
         let dir = std::path::Path::new(&f).parent().unwrap();
         let mut b = WasiCtxBuilder::new();
         b.preopened_dir(dir, ".", FsPerms::ReadOnly)?;
+        // SG_STDOUT: the program's output goes to ours, to check it.
+        if std::env::var_os("SG_STDOUT").is_some() { b.inherit_stdout(); }
         if !args.is_empty() {
             b.arg("prog");
             b.args(&args);
