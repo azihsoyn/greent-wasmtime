@@ -689,6 +689,31 @@ Tried on the same loop and not used:
 - `-lsr-drop-solution`, `-lsr-exp-narrow`, `-lsr-preferred-addressing-mode=none`, `-lsr-complexity-limit=64`: no gain on sieve.
 - `-unroll-runtime=false`: no change; that is a different pass.
 
+## Two compares joined by and/or, with ccmp (arm64, 2026-12-21)
+
+`patches/wasmtime-ccmp.patch`, `GREENT_CRANELIFT_CCMP` (`=0` turns it off). `a < b && c < d` and `a < b || c < d` on 32/64-bit integers or 32/64-bit floats became two compares, two `cset`s, an `and` or `orr`, and a test of the result. arm64's `ccmp` and `fccmp` compare only when the flags of the first compare say so, and otherwise set the flags to a given value, so the pair is now a compare, a `ccmp`/`fccmp`, and one `b.cc`, `csel` or `cset`. A compare with 0 that Cranelift already tests as a zero/non-zero register is joined with `cmp #0`. A float condition that needs two tests of the flags, such as `ueq` and `one`, is left as it was. Wasmer (LLVM) makes the same code.
+
+In Sightglass's gcc-loops, the inner loop of `example25` goes from 19 instructions to 16. The code of all 29 programs gets smaller, by 0.09% on average and at most 0.42%.
+
+Sightglass's default suite of 29 programs, on 8 arm64 GitHub runners, over 8 code layouts (all code moved by 0 to 28 bytes, and each function moved by 0 to 60 bytes of its own, from a hash of its size). Change in run time (%, ± is the standard error over the layouts):
+
+| | arm64 |
+| --- | ---: |
+| gcc-loops | −2.64 ± 0.04 |
+| wat-bytecode-interp | −0.97 ± 0.09 |
+| ocaml-raytrace | −0.15 ± 0.06 |
+| tinygo-regex | +0.21 ± 0.47 |
+| starlingmonkey | +0.19 ± 0.15 |
+| rust-wasmprinter | +0.14 ± 0.13 |
+| dotnet-raytracer | +0.12 ± 0.09 |
+| mean of 29 | −0.08 ± 0.03 |
+| mean of 29, same setting twice | +0.00 ± 0.02 |
+
+- gcc-loops and wat-bytecode-interp are faster in all 8 layouts.
+- An earlier run moved all code by the same amount only, and showed rust-wasmprinter at +0.30 ± 0.04% and dotnet-raytracer at +0.25 ± 0.07% (± over the runners). A per-function profile of both on an arm64 runner found that the functions whose time changed most have the same instructions with and without the change, at other addresses. Moving each function by its own amount, the increases are within the spread between layouts, which the spread over the runners does not include.
+- x86_64 code does not change.
+- Compiling takes 0.3% less time.
+
 ## Cranelift code generation fixes (2026-12-06)
 
 `patches/wasmtime-cranelift-codegen.patch`. Each change has an environment variable to turn it off (`=0`) for comparison.

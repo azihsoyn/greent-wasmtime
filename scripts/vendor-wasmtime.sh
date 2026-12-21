@@ -252,4 +252,7 @@ apply . wasmtime-mask32.patch
 # Compares with constants, computed again where they are used
 # (GREENT_CRANELIFT_REMAT_CMP=0 turns it off).
 apply . wasmtime-remat-cmp.patch
+# arm64: two compares joined by and/or as a compare, ccmp/fccmp and one test of
+# the flags (GREENT_CRANELIFT_CCMP=0 turns it off).
+apply . wasmtime-ccmp.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
