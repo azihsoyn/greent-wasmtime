@@ -6,7 +6,7 @@ suite = [l.strip() for l in open(SG + "default.suite") if l.strip() and l[0] != 
 suite = [w for w in suite if not open(SG + w, "rb").read(8)[6] and "splay" not in w]
 code = lambda w, v: f"{T}/{suite.index(w)}-{v.replace(' ', '-')}.wasmu"
 for w in suite:
-    if any(k in w for k in ("richards", "sieve", "switch")):
+    if any(k in w for k in ("gcc-loops", "keccak")):
         d = f"{T}/asm/{w.replace('/', '-')}"
         os.makedirs(d)
         subprocess.run([W + "/bin/wasmer", "compile", "--llvm", "--compiler-debug-dir", d, SG + w, "-o", T + "/x.wasmu"], check=True, capture_output=True)
