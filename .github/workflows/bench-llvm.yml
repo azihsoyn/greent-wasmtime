@@ -34,7 +34,7 @@ jobs:
       fail-fast: false
       matrix:
         # Several runners, so both CPU kinds (Neoverse-N2 and V3) are likely to show up.
-        n: [1, 2, 3, 4, 5, 6, 7, 8]
+        n: [1, 2, 3, 4]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 120
     env:
@@ -58,9 +58,8 @@ jobs:
       - name: Vendor patched wasmtime
         run: |
           git submodule update --init --depth 1 vendor/wasmtime-src
-          git -C vendor/wasmtime-src fetch -q --depth 1 origin 917d981e0a6f0eb3bf25b3ff5f98a4efd8060e9b
-          git -C vendor/wasmtime-src checkout -q 917d981e0a6f0eb3bf25b3ff5f98a4efd8060e9b
-          git -C vendor/wasmtime-src apply ../../exp/shift.patch ../../exp/jitter.patch ../../exp/pair-spills.patch
+          git -C vendor/wasmtime-src fetch -q --depth 1 origin 4d73cbf8d65e69e5615ec238be3c1e1bb46f14ea
+          git -C vendor/wasmtime-src checkout -q 4d73cbf8d65e69e5615ec238be3c1e1bb46f14ea
 
       - name: Build the runners
         run: |
@@ -77,15 +76,8 @@ jobs:
           export SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass"
           mkdir -p "$RUNNER_TEMP/prof"
           lscpu | grep 'Model name' | tee "$RUNNER_TEMP/prof/cpu.txt"
-          # hash3 is slower only in some layouts: profile layout 5 (shift 20, jitter seed 6), where it loses most.
-          L='"GREENT_CRANELIFT_SHIFT": "20", "GREENT_CRANELIFT_JITTER": "6"'
-          OUT="$RUNNER_TEMP/prof/hash3" RUNS=60 VARIANTS="{\"off\": {\"GREENT_CRANELIFT_PAIR_SPILLS\": \"0\", $L}, \"on\": {$L}}" \
-            python3 exp/prof.py libsodium/libsodium-hash3.wasm | tee "$RUNNER_TEMP/prof/hash3.log"
-          # keccak is slower only on Neoverse-V3, in every layout.
-          if grep -q V3 "$RUNNER_TEMP/prof/cpu.txt"; then
-            OUT="$RUNNER_TEMP/prof/keccak" RUNS=60 VARIANTS='{"off": {"GREENT_CRANELIFT_PAIR_SPILLS": "0"}, "on": {}}' \
-              python3 exp/prof.py shootout/shootout-keccak.wasm | tee "$RUNNER_TEMP/prof/keccak.log"
-          fi
+          # Where gcc-loops spends its time with Cranelift and with LLVM, per function.
+          OUT="$RUNNER_TEMP/prof/gcc-loops" RUNS=40 python3 exp/prof.py gcc-loops/benchmark.wasm | tee "$RUNNER_TEMP/prof/gcc-loops.log"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
