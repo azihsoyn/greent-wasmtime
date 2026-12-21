@@ -1,5 +1,5 @@
 diff --git a/cranelift/codegen/src/isa/aarch64/inst.isle b/cranelift/codegen/src/isa/aarch64/inst.isle
-index a986fc16..8ec12989 100644
+index a986fc16..b66aeb19 100644
 --- a/cranelift/codegen/src/isa/aarch64/inst.isle
 +++ b/cranelift/codegen/src/isa/aarch64/inst.isle
 @@ -259,6 +259,14 @@
@@ -17,7 +17,7 @@ index a986fc16..8ec12989 100644
         ;; A conditional comparison with an immediate.
         (CCmpImm
          (size OperandSize)
-@@ -5258,6 +5266,97 @@
+@@ -5258,6 +5266,105 @@
  
  (rule 1 (is_nonzero_cmp (maybe_uextend (fcmp _ cc a b))) (emit_fcmp cc a b))
  (rule 1 (is_nonzero_cmp (maybe_uextend (icmp _ cc a b))) (emit_icmp cc a b))
@@ -104,18 +104,26 @@ index a986fc16..8ec12989 100644
 +
 +(decl cond_and (CondResult Value) CondResult)
 +(rule 1 (cond_and (CondResult.Cond flags c1) y) (ccmp_value flags c1 y false))
++(rule 1 (cond_and (CondResult.Zero reg size) y)
++      (ccmp_value (cmp_imm size reg (u8_into_imm12 0)) (Cond.Eq) y false))
++(rule 1 (cond_and (CondResult.NotZero reg size) y)
++      (ccmp_value (cmp_imm size reg (u8_into_imm12 0)) (Cond.Ne) y false))
 +(rule 0 (cond_and first y)
 +      (CondResult.NotZero (and_reg $I32 (lower_cond_result_bool first) (lower_cond_result_bool (scalar_cmp y))) (OperandSize.Size32)))
 +
 +(decl cond_or (CondResult Value) CondResult)
 +(rule 1 (cond_or (CondResult.Cond flags c1) y) (ccmp_value flags (invert_cond c1) y true))
++(rule 1 (cond_or (CondResult.Zero reg size) y)
++      (ccmp_value (cmp_imm size reg (u8_into_imm12 0)) (Cond.Ne) y true))
++(rule 1 (cond_or (CondResult.NotZero reg size) y)
++      (ccmp_value (cmp_imm size reg (u8_into_imm12 0)) (Cond.Eq) y true))
 +(rule 0 (cond_or first y)
 +      (CondResult.NotZero (orr $I32 (lower_cond_result_bool first) (lower_cond_result_bool (scalar_cmp y))) (OperandSize.Size32)))
 +
  (rule 0 (is_nonzero_cmp val) (is_nonzero val))
  
  ;; Converts a `Value` to a `CondResult` with the condition being tested if
-@@ -6163,6 +6262,7 @@
+@@ -6163,6 +6270,7 @@
  (attr MInst.FpuRRIMod (tag float))
  (attr MInst.FpuRRRR (tag float))
  (attr MInst.FpuCmp (tag float))
