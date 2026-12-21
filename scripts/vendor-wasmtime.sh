@@ -104,8 +104,9 @@ apply . wasmtime-fixed-memory.patch
 apply . wasmtime-threaded-dispatch.patch
 # Cranelift codegen tuning for interpreter loops (on by default, each off with
 # GREENT_CRANELIFT_<NAME>=0): EDGE_SINK, SMALL_BR_TABLE, CMP_CONST, CMN,
-# ONE_SP and LSE_SWP (aarch64); and, off by default,
-# GREENT_CRANELIFT_SADD_OVERFLOW=1 (aarch64) and GREENT_CRANELIFT_LICM_MAX_BLOCKS=N.
+# ONE_SP, LSE_SWP and SADD_OVERFLOW (aarch64; SADD_OVERFLOW is turned on by
+# wasmtime-sadd-overflow-default.patch); and, off by default,
+# GREENT_CRANELIFT_LICM_MAX_BLOCKS=N.
 apply . wasmtime-cranelift-codegen.patch
 apply . wasmtime-wast-hooks.patch
 apply . wasmtime-bugpoint-pinned-reg.patch
@@ -258,4 +259,7 @@ apply . wasmtime-ccmp.patch
 # arm64: two spills to adjacent stack slots as one stp
 # (GREENT_CRANELIFT_PAIR_SPILLS=0 turns it off).
 apply . wasmtime-pair-spills.patch
+# arm64: the signed overflow check ((a ^ s) & (b ^ s)) < 0 of s = a + b as
+# adds and b.vs, on by default (GREENT_CRANELIFT_SADD_OVERFLOW=0 turns it off).
+apply . wasmtime-sadd-overflow-default.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"

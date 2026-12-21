@@ -714,6 +714,21 @@ Sightglass's default suite of 29 programs, on 8 arm64 GitHub runners, over 8 cod
 - x86_64 code does not change.
 - Compiling takes 0.3% less time.
 
+## The signed overflow check as `adds` and `b.vs` by default (arm64, 2026-12-22)
+
+`patches/wasmtime-sadd-overflow-default.patch`. `GREENT_CRANELIFT_SADD_OVERFLOW` (see "Function entry and exit on aarch64, and signed overflow checks" below) is now on by default; `=0` turns it off.
+
+The slowdown of Ayu's `arrays` that turned it off on 2026-12-07 no longer happens with today's greent. Ayu's ayu-bench (Apple M5 Pro, `AYU_NO_CACHE=1`, one run per setting, about ±3% noise):
+
+| | off | on |
+| --- | --- | --- |
+| `arrays` | 4.3 ms | 3.8 ms |
+| `json_twitter` | 14.3 ms | 13.2 ms |
+| `json_github` | 14.1 ms | 13.6 ms |
+| `fib` | 85.0 ms | 86.6 ms |
+
+The other benchmarks did not change. None of the 29 Sightglass programs has a check of this shape, so their machine code is byte-identical with it on (checked on 8 GitHub arm64 runners).
+
 ## Two spills to adjacent stack slots as one stp (arm64, 2026-12-22)
 
 `patches/wasmtime-pair-spills.patch`, `GREENT_CRANELIFT_PAIR_SPILLS` (`=0` turns it off). When a spill that the register allocator inserted (a store of a register to a stack slot) is emitted, it is joined with another spill to the adjacent slot within the next 8 items of the same block into one `stp`: either the earlier spill moves down to the later one, or the later one moves up. They are not joined when a call, a safepoint or the end of the block is in between, or when an instruction in between touches the register or the slot. x86_64 has no such instruction, and its code does not change.
@@ -771,7 +786,7 @@ Apple M5 Pro, one worker, instructions retired (cycles were noisy; min of 5):
 
 ## Function entry and exit on aarch64, and signed overflow checks (2026-12-07)
 
-Also in `patches/wasmtime-cranelift-codegen.patch`. `ONE_SP` is on by default and off with `=0`; `SADD_OVERFLOW` is off by default and on with `=1` (see "Why SADD_OVERFLOW is off by default" below).
+Also in `patches/wasmtime-cranelift-codegen.patch`. `ONE_SP` is on by default and off with `=0`; `SADD_OVERFLOW` is on by default since 2026-12-22 and off with `=0` (see "The signed overflow check as `adds` and `b.vs` by default" above; the history is in "Why SADD_OVERFLOW is off by default" below).
 
 - `GREENT_CRANELIFT_ONE_SP` (aarch64): the prologue stored the frame record (FP, LR) and then each pair of callee-saved registers with a pre-indexed push (`stp ..., [sp, #-16]!`), and the epilogue popped them the same way. Each push or pop writes `sp`, the next one waits for it, and every call goes through them. The prologue now makes room for all of them with one `sub sp` and stores them at offsets, and the epilogue ends with one `add sp`; the frame layout is unchanged. Not with a tail call that resized the argument area, nor with `PreserveAll`. The CFI is stale for the two instructions between `sub sp` and `add x29`. From right after `add x29` the CFA is given by x29 (fixed on 2026-12-19: it was off by the size of the saved registers until the stack limit was checked, so a profiler or debugger that stopped there could not find the caller). Going back to a pre-indexed push for FP and LR alone also gets the CFI right, but a recursive `fib` then takes 33% more cycles, as many as with `ONE_SP` off, so that was not done (QuickJS and Sightglass showed no difference).
 - `GREENT_CRANELIFT_SADD_OVERFLOW` (aarch64): the signed overflow check of `s = a + b` written as `((a ^ s) & (b ^ s)) < 0` (how Ayu writes it in wasm, which has no overflow flag) becomes `adds` and `b.vs`; the `adds` also gives `s`.
