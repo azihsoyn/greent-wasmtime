@@ -262,4 +262,7 @@ apply . wasmtime-pair-spills.patch
 # arm64: the signed overflow check ((a ^ s) & (b ^ s)) < 0 of s = a + b as
 # adds and b.vs, on by default (GREENT_CRANELIFT_SADD_OVERFLOW=0 turns it off).
 apply . wasmtime-sadd-overflow-default.patch
+# `icmp (band a b), 0` as `tst a, b` on arm64 (signed conditions) and
+# `test a, b` on x64 (GREENT_CRANELIFT_TEST_BAND=0 turns it off).
+apply . wasmtime-test-band.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"

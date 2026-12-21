@@ -1,0 +1,109 @@
+diff --git a/cranelift/codegen/src/isa/aarch64/inst.isle b/cranelift/codegen/src/isa/aarch64/inst.isle
+index f4891ed..4346008 100644
+--- a/cranelift/codegen/src/isa/aarch64/inst.isle
++++ b/cranelift/codegen/src/isa/aarch64/inst.isle
+@@ -5587,6 +5587,21 @@
+       (if-let true (sadd_overflow_enabled))
+   (sadd_overflow_cond ty a b s))
+ 
++;; greent patch (on unless `GREENT_CRANELIFT_TEST_BAND=0`): compare `a & b`
++;; with 0 as `tst a, b` (`ands xzr, a, b`). `ands` sets N and Z from `a & b`
++;; and clears C and V. `cmp (a & b), #0` also leaves V clear, so the signed
++;; conditions read the same, but it sets C, so the unsigned ones do not.
++;; Below the `adds` rules (10, 11), which take this pattern when enabled.
++(decl pure test_band_enabled () bool)
++(extern constructor test_band_enabled test_band_enabled)
++(rule 8 (emit_icmp cc (band _ a @ (value_type (ty_32_or_64 ty)) b) (u64_from_iconst 0))
++      (if (signed_cond_code cc))
++      (if-let true (test_band_enabled))
++  (CondResult.Cond
++    (ProducesFlags.ProducesFlagsSideEffect
++      (MInst.AluRRR (ALUOp.AndS) (operand_size ty) (writable_zero_reg) a b))
++    (cond_code cc)))
++
+ ;; greent patch (on unless `GREENT_CRANELIFT_CMN=0`): compare with a small negative
+ ;; constant as `cmn` with its negation (the same flags) instead of
+ ;; materializing it.
+diff --git a/cranelift/codegen/src/isa/aarch64/lower/isle.rs b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
+index 9a5bafe..3490751 100644
+--- a/cranelift/codegen/src/isa/aarch64/lower/isle.rs
++++ b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
+@@ -302,6 +302,10 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
+         UImm5::maybe_from_u8(u8::try_from(x).ok()?)
+     }
+ 
++    fn test_band_enabled(&mut self) -> bool {
++        test_band_enabled()
++    }
++
+     /// greent patch: `-c` as an `Imm12`, for `cmn`.
+     fn imm12_from_negated(&mut self, ty: Type, c: u64) -> Option<Imm12> {
+         if !cmn_enabled() {
+@@ -1226,3 +1230,15 @@ fn sadd_overflow_enabled() -> bool {
+ fn sadd_overflow_enabled() -> bool {
+     true
+ }
++
++/// greent patch: whether `icmp cc (band a b), 0` lowers to `tst a, b` for signed `cc`.
++#[cfg(feature = "std")]
++fn test_band_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_TEST_BAND").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn test_band_enabled() -> bool {
++    true
++}
+diff --git a/cranelift/codegen/src/isa/x64/inst.isle b/cranelift/codegen/src/isa/x64/inst.isle
+index 99e810e..7cd3f5d 100644
+--- a/cranelift/codegen/src/isa/x64/inst.isle
++++ b/cranelift/codegen/src/isa/x64/inst.isle
+@@ -4121,6 +4121,16 @@
+       (let ((b Gpr (put_in_reg b)))
+         (CondResult.CC (x64_test ty b b) (intcc_swap_args cc))))
+ 
++;; greent patch (on unless `GREENT_CRANELIFT_TEST_BAND=0`): compare `a & b`
++;; with 0 as `test a, b`. `test` sets SF and ZF from `a & b` and clears CF and
++;; OF, the same flags as `cmp (a & b), 0`, so every condition holds; the
++;; `and` is no longer needed when nothing else uses its result.
++(decl pure test_band_enabled () bool)
++(extern constructor test_band_enabled test_band_enabled)
++(rule 7 (emit_cmp cc (band _ a @ (value_type (ty_int (fits_in_64 ty))) b) (u64_from_iconst 0))
++      (if-let true (test_band_enabled))
++      (CondResult.CC (x64_test ty a b) cc))
++
+ ;; For I128 values (held in two GPRs), the instruction sequences depend on what
+ ;; kind of condition is tested.
+ (rule 4 (emit_cmp cc a @ (value_type $I128) b)
+diff --git a/cranelift/codegen/src/isa/x64/lower/isle.rs b/cranelift/codegen/src/isa/x64/lower/isle.rs
+index 8dd6798..02ba8e4 100644
+--- a/cranelift/codegen/src/isa/x64/lower/isle.rs
++++ b/cranelift/codegen/src/isa/x64/lower/isle.rs
+@@ -297,6 +297,10 @@ fn mask32_enabled() -> bool {
+ }
+ 
+ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
++    fn test_band_enabled(&mut self) -> bool {
++        test_band_enabled()
++    }
++
+     isle_lower_prelude_methods!();
+     isle_assembler_methods!();
+ 
+@@ -2136,3 +2140,15 @@ const I8X16_USHR_MASKS: [u8; 128] = [
+     0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
+     0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+ ];
++
++/// greent patch: whether `icmp cc (band a b), 0` lowers to `test a, b`.
++#[cfg(feature = "std")]
++fn test_band_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_TEST_BAND").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn test_band_enabled() -> bool {
++    true
++}

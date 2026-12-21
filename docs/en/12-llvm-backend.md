@@ -714,6 +714,20 @@ Sightglass's default suite of 29 programs, on 8 arm64 GitHub runners, over 8 cod
 - x86_64 code does not change.
 - Compiling takes 0.3% less time.
 
+## `icmp (band a b), 0` as one `tst` (brought back, 2026-12-22)
+
+`patches/wasmtime-test-band.patch`, `GREENT_CRANELIFT_TEST_BAND` (`=0` turns it off). The change dropped on 2026-12-19 as "no time difference" (see "Removed (2026-12-19)" below) is back: when `a & b` is compared with 0, arm64 uses `tst a, b` (signed conditions only) and x86_64 `test a, b`, instead of an `and` and a `cmp`.
+
+When it was dropped, it had been measured on QuickJS and Sightglass. Ayu's standard library JSON tests byte classes as bit sets (`found.bit_and(...) != 0`), where it does help. Timing Ayu's JSON over the 31 greent changes between the greent Ayu used (c70033) and main narrowed the loss to the change that dropped it (#215), and its switches split that further. Ayu's ayu-bench (Apple M5 Pro, greent at #214, median of 7, two rounds):
+
+| | on | `TEST_BAND=0` | `REMAT_LOOP_EXIT=0` |
+| --- | --- | --- | --- |
+| `arrays` | 4.0 / 3.9 ms | 4.1 / 4.1 ms | 3.9 / 4.0 ms |
+| `json_twitter` | 13.7 / 13.1 ms | 14.6 / 14.5 ms | 13.2 / 13.5 ms |
+| `json_github` | 13.3 / 13.2 ms | 13.9 / 13.9 ms | 13.0 / 13.1 ms |
+
+`REMAT_LOOP_EXIT`, dropped at the same time, makes no difference for Ayu either and stays out.
+
 ## The signed overflow check as `adds` and `b.vs` by default (arm64, 2026-12-22)
 
 `patches/wasmtime-sadd-overflow-default.patch`. `GREENT_CRANELIFT_SADD_OVERFLOW` (see "Function entry and exit on aarch64, and signed overflow checks" below) is now on by default; `=0` turns it off.
@@ -982,6 +996,8 @@ Measured as in the section above (increase with the change off; + means it saves
 Largest gains: libsodium-hash3 +5.0%, hex-simd +4.8% (arm64), keygen +2.2–2.5%, rust-protobuf +1.8–2.0%. Largest loss: shootout-switch −0.3%.
 
 ### Removed (2026-12-19)
+
+(`TEST_BAND` came back on 2026-12-22; see "`icmp (band a b), 0` as one `tst`" above.)
 
 `cranelift-remat-loop-exit.patch` and the change that lowers `icmp (band a b), 0` to `test a, b` or `tst a, b` (`GREENT_CRANELIFT_TEST_BAND`) are gone, as they made no difference in time. Fewer patches also make it less work to move to a newer Wasmtime. Increase with the change off (+ means it helps):
 

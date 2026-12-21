@@ -714,6 +714,20 @@ Sightglass の標準の一覧にある 29 本を、GitHub の arm64 8 台、コ�
 - x86_64 のコードは変わらない。
 - コンパイルの時間は 0.3% 短くなる。
 
+## `icmp (band a b), 0` を `tst` 1 つに（戻した、2026-12-22）
+
+`patches/wasmtime-test-band.patch`、`GREENT_CRANELIFT_TEST_BAND`（`=0` で切れる）。2026-12-19 に「時間の差が無い」として外した変更（下の「外した（2026-12-19）」）を戻した。`a & b` を 0 と比べるとき、`and` と `cmp` の代わりに arm64 では `tst a, b`（符号付きの条件だけ）、x86_64 では `test a, b` にする。
+
+外したときは QuickJS と Sightglass で測って差が無かった。Ayu の標準ライブラリの JSON は、文字の種類をビットの組で調べる（`found.bit_and(...) != 0`）ので効いていた。Ayu が使っていた greent（c70033）から main までの 31 個の変更のどこで Ayu の JSON が遅くなったかを 1 つずつ測って、外した変更（#215）に絞り、さらにスイッチで分けた。Ayu の ayu-bench（Apple M5 Pro、#214 の greent、7 回の中央値を 2 回）:
+
+| | 有効 | `TEST_BAND=0` | `REMAT_LOOP_EXIT=0` |
+| --- | --- | --- | --- |
+| `arrays` | 4.0 / 3.9 ms | 4.1 / 4.1 ms | 3.9 / 4.0 ms |
+| `json_twitter` | 13.7 / 13.1 ms | 14.6 / 14.5 ms | 13.2 / 13.5 ms |
+| `json_github` | 13.3 / 13.2 ms | 13.9 / 13.9 ms | 13.0 / 13.1 ms |
+
+一緒に外した `REMAT_LOOP_EXIT` は Ayu でも差が無かったので、戻していない。
+
 ## 符号付きの桁あふれ検査を既定で `adds` と `b.vs` に（arm64、2026-12-22）
 
 `patches/wasmtime-sadd-overflow-default.patch`。`GREENT_CRANELIFT_SADD_OVERFLOW`（下の「aarch64 の関数の入口と出口、符号付きの桁あふれ検査」）をデフォルトで有効にした。`=0` で切れる。
@@ -982,6 +996,8 @@ Cranelift の elaboration は、`x + 4`（定数との足し算などの安い�
 効いたもの: libsodium-hash3 +5.0%、hex-simd +4.8%（arm64）、keygen +2.2〜2.5%、rust-protobuf +1.8〜2.0%。悪くなったもの: shootout-switch −0.3%。
 
 ### 外した（2026-12-19）
+
+（`TEST_BAND` は 2026-12-22 に戻した。上の「`icmp (band a b), 0` を `tst` 1 つに」。）
 
 `cranelift-remat-loop-exit.patch` と、`icmp (band a b), 0` を `test a, b` や `tst a, b` にする変更（`GREENT_CRANELIFT_TEST_BAND`）を、時間の差が無いので外した。パッチが減れば、Wasmtime のバージョンを上げるときの手間も減る。下の数字は切ったときの増え方（+ は効いている）。
 
