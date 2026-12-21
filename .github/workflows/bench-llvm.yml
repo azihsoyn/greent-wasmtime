@@ -65,6 +65,9 @@ jobs:
         run: |
           (cd exp/sg && cargo build --release --locked)
 
+      - name: Download Wasmer
+        run: bash exp/wasmer/setup.sh
+
       - name: Profile
         shell: bash
         run: |
@@ -76,8 +79,13 @@ jobs:
           export SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass"
           mkdir -p "$RUNNER_TEMP/prof"
           lscpu | grep 'Model name' | tee "$RUNNER_TEMP/prof/cpu.txt"
-          # Where gcc-loops spends its time with Cranelift and with LLVM, per function.
-          OUT="$RUNNER_TEMP/prof/gcc-loops" RUNS=40 python3 exp/prof.py gcc-loops/benchmark.wasm | tee "$RUNNER_TEMP/prof/gcc-loops.log"
+          # Where siphash spends its time with Cranelift and with LLVM, per function.
+          OUT="$RUNNER_TEMP/prof/siphash" RUNS=40 python3 exp/prof.py libsodium/libsodium-siphashx24.wasm | tee "$RUNNER_TEMP/prof/siphash.log"
+          # The code Wasmer (LLVM) makes for it.
+          mkdir -p "$RUNNER_TEMP/prof/wasmer"
+          "$WASMER/bin/wasmer" compile --llvm --disable-non-volatile-memops --compiler-debug-dir "$RUNNER_TEMP/prof/wasmer" \
+            "$SIGHTGLASS/benchmarks/libsodium/libsodium-siphashx24.wasm" -o "$RUNNER_TEMP/x.wasmu"
+          tar cf "$RUNNER_TEMP/prof/wasmer.tar" -C "$RUNNER_TEMP/prof" wasmer
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -85,6 +93,7 @@ jobs:
           path: |
             ${{ runner.temp }}/prof/*.txt
             ${{ runner.temp }}/prof/*.log
+            ${{ runner.temp }}/prof/*.tar
             ${{ runner.temp }}/prof/**/*.txt
           retention-days: 7
 
