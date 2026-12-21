@@ -19,7 +19,7 @@ for v, env in VARIANTS.items():
                            env={**E, **env, "CWASM": code, "SG_BASE": "1"}, capture_output=True, text=True)
         m = re.search(r"BASE (\d+) (\d+)", p.stderr)
         if p.returncode or not m:
-            raise SystemExit(p.stderr[-2000:])
+            raise SystemExit(f"exit {p.returncode}: {p.stdout[-1000:]} {p.stderr[-2000:]}")
         times.append(int(p.stdout.split()[1]))
         base = int(m[1])
         for x in subprocess.run(["perf", "script", "-i", data, "-F", "ip"], capture_output=True, text=True, check=True).stdout.split():

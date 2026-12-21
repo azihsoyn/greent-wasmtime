@@ -7,6 +7,7 @@ struct Ctx { ctx: WasiCtx, table: ResourceTable }
 impl WasiView for Ctx { fn ctx(&mut self) -> WasiCtxView<'_> { WasiCtxView { ctx: &mut self.ctx, table: &mut self.table } } }
 fn component(e: &Engine, bytes: &[u8], mut b: WasiCtxBuilder, cwasm: Option<&str>) -> Result<()> {
     let c = match cwasm { Some(f) => unsafe { component::Component::deserialize_file(e, f)? }, None => component::Component::new(e, bytes)? };
+    if std::env::var_os("SG_BASE").is_some() { let r = c.image_range(); eprintln!("BASE {} {}", r.start as usize, r.end as usize); }
     let mut l = component::Linker::<Ctx>::new(e);
     p2::add_to_linker_sync(&mut l)?;
     let mut i = l.instance("bench")?;
