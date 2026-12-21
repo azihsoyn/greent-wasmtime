@@ -1,13 +1,12 @@
 diff --git a/cranelift/codegen/src/isa/aarch64/abi.rs b/cranelift/codegen/src/isa/aarch64/abi.rs
-index d4494f11..3ae797c7 100644
+index d4494f11..d9028735 100644
 --- a/cranelift/codegen/src/isa/aarch64/abi.rs
 +++ b/cranelift/codegen/src/isa/aarch64/abi.rs
-@@ -481,6 +481,33 @@ impl ABIMachineSpec for AArch64MachineDeps {
+@@ -481,6 +481,23 @@ impl ABIMachineSpec for AArch64MachineDeps {
          Inst::gen_move(to_reg, from_reg, ty)
      }
  
 +    fn gen_stack_pair(
-+        load: bool,
 +        off: i64,
 +        lo: Reg,
 +        hi: Reg,
@@ -21,34 +20,23 @@ index d4494f11..3ae797c7 100644
 +            simm7,
 +        };
 +        let flags = MemFlagsData::trusted();
-+        if !load {
-+            return Some(Inst::StoreP64 { rt: lo, rt2: hi, mem, flags });
-+        }
-+        // A pair load into one register is unpredictable.
-+        (lo != hi).then(|| Inst::LoadP64 {
-+            rt: Writable::from_reg(lo),
-+            rt2: Writable::from_reg(hi),
-+            mem,
-+            flags,
-+        })
++        Some(Inst::StoreP64 { rt: lo, rt2: hi, mem, flags })
 +    }
 +
      fn gen_extend(
          to_reg: Writable<Reg>,
          from_reg: Reg,
 diff --git a/cranelift/codegen/src/machinst/abi.rs b/cranelift/codegen/src/machinst/abi.rs
-index e677369e..db1de28a 100644
+index e677369e..6d43725d 100644
 --- a/cranelift/codegen/src/machinst/abi.rs
 +++ b/cranelift/codegen/src/machinst/abi.rs
-@@ -426,6 +426,19 @@ pub trait ABIMachineSpec {
+@@ -426,6 +426,17 @@ pub trait ABIMachineSpec {
      /// Generate a load from the stack.
      fn gen_load_stack(mem: StackAMode, into_reg: Writable<Reg>, ty: Type) -> Self::I;
  
-+    /// greent patch: one instruction that loads (or stores) the integer
-+    /// registers `lo` and `hi` from (to) the slots at `off` and `off + 8`, if
-+    /// the target has one.
++    /// greent patch: one instruction that stores the integer registers `lo`
++    /// and `hi` to the slots at `off` and `off + 8`, if the target has one.
 +    fn gen_stack_pair(
-+        _load: bool,
 +        _off: i64,
 +        _lo: Reg,
 +        _hi: Reg,
@@ -60,15 +48,14 @@ index e677369e..db1de28a 100644
      /// Generate a store to the stack.
      fn gen_store_stack(mem: StackAMode, from_reg: Reg, ty: Type) -> Self::I;
  
-@@ -2667,6 +2680,25 @@ impl<M: ABIMachineSpec> Callee<M> {
+@@ -2667,6 +2678,24 @@ impl<M: ABIMachineSpec> Callee<M> {
          <M>::gen_load_stack(from, to_reg.map(Reg::from), ty)
      }
  
-+    /// greent patch: one instruction for two spills (or reloads, `load`) of
-+    /// integer registers in adjacent slots, if the target has one.
-+    pub fn gen_spill_reload_pair(
++    /// greent patch: one instruction for two spills of integer registers in
++    /// adjacent slots, if the target has one.
++    pub fn gen_spill_pair(
 +        &self,
-+        load: bool,
 +        a: (SpillSlot, RealReg),
 +        b: (SpillSlot, RealReg),
 +    ) -> Option<M::I> {
@@ -80,45 +67,38 @@ index e677369e..db1de28a 100644
 +        if self.get_spillslot_offset(hi.0) != off + 8 {
 +            return None;
 +        }
-+        M::gen_stack_pair(load, off, lo.1.into(), hi.1.into(), self.frame_layout())
++        M::gen_stack_pair(off, lo.1.into(), hi.1.into(), self.frame_layout())
 +    }
 +
      /// Provide metadata to be emitted alongside machine code.
      ///
      /// This metadata describes the frame layout sufficiently to find
 diff --git a/cranelift/codegen/src/machinst/slot_copies.rs b/cranelift/codegen/src/machinst/slot_copies.rs
-index 9679a6d9..1428fc4e 100644
+index 9679a6d9..0d2da849 100644
 --- a/cranelift/codegen/src/machinst/slot_copies.rs
 +++ b/cranelift/codegen/src/machinst/slot_copies.rs
-@@ -94,6 +94,26 @@ pub fn reload_copy_enabled() -> bool {
+@@ -94,6 +94,19 @@ pub fn reload_copy_enabled() -> bool {
      true
  }
  
-+/// Which spills and reloads of adjacent slots become one instruction:
-+/// (loads, stores, stores may move down to the later spill).
++/// Whether two spills to adjacent slots become one instruction.
 +#[cfg(feature = "std")]
-+pub fn pair_spills_enabled() -> (bool, bool, bool) {
-+    static ON: std::sync::OnceLock<(bool, bool, bool)> = std::sync::OnceLock::new();
-+    *ON.get_or_init(|| match std::env::var("GREENT_CRANELIFT_PAIR_SPILLS").as_deref() {
-+        Ok("0") => (false, false, false),
-+        Ok("loads") => (true, false, false),
-+        Ok("stores") => (false, true, true),
-+        Ok("nosink") => (true, true, false),
-+        _ => (true, true, true),
-+    })
++pub fn pair_spills_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_PAIR_SPILLS").is_none_or(|v| v != "0"))
 +}
 +
-+/// Which spills and reloads of adjacent slots become one instruction.
++/// Whether two spills to adjacent slots become one instruction.
 +#[cfg(not(feature = "std"))]
-+pub fn pair_spills_enabled() -> (bool, bool, bool) {
-+    (true, true, true)
++pub fn pair_spills_enabled() -> bool {
++    true
 +}
 +
  #[cfg(test)]
  mod tests {
      use super::*;
 diff --git a/cranelift/codegen/src/machinst/vcode.rs b/cranelift/codegen/src/machinst/vcode.rs
-index 4ad000c8..989f59ea 100644
+index 4ad000c8..dbaf3f3b 100644
 --- a/cranelift/codegen/src/machinst/vcode.rs
 +++ b/cranelift/codegen/src/machinst/vcode.rs
 @@ -24,11 +24,11 @@ use crate::ranges::Ranges;
@@ -139,7 +119,7 @@ index 4ad000c8..989f59ea 100644
  
          let mut slot_copies = SlotCopies::default();
          let reload_copy = reload_copy_enabled();
-+        let (pair_loads, pair_stores, pair_sink) = pair_spills_enabled();
++        let pair_spills = pair_spills_enabled();
 +        // Edits already emitted as the second half of a pair.
 +        let mut paired: SmallVec<[usize; 8]> = SmallVec::new();
 +        // Pairs that a later spill emits: its index and the instruction.
@@ -160,7 +140,7 @@ index 4ad000c8..989f59ea 100644
                  match inst_or_edit {
                      InstOrEdit::Inst(iix) => {
                          if !self.debug_value_labels.is_empty() {
-@@ -1493,9 +1502,44 @@ impl<I: VCodeInst> VCode<I> {
+@@ -1493,9 +1502,40 @@ impl<I: VCodeInst> VCode<I> {
                                  let to = to.as_stack().unwrap();
                                  let size = self.abi.get_spillslot_size(from.class()) as usize;
                                  slot_copies.spill(from, to, size);
@@ -172,14 +152,10 @@ index 4ad000c8..989f59ea 100644
 +                                // Either this spill moves down to the later
 +                                // one, or the later one moves up to here.
 +                                let pair_at = |sink: bool| {
-+                                    self.pair_partner(regalloc, &items, k, false, sink, to, from, &paired)
++                                    self.pair_partner(regalloc, &items, k, sink, to, from, &paired)
 +                                        .and_then(|(j, slot, reg)| {
 +                                            self.abi
-+                                                .gen_spill_reload_pair(
-+                                                    false,
-+                                                    (to, from.into()),
-+                                                    (slot, reg.into()),
-+                                                )
++                                                .gen_spill_pair((to, from.into()), (slot, reg.into()))
 +                                                .map(|inst| (j, slot, reg, inst))
 +                                        })
 +                                };
@@ -188,8 +164,8 @@ index 4ad000c8..989f59ea 100644
 +                                    let (_, inst) = sunk.swap_remove(i);
 +                                    do_aux_emit(&inst, &mut disasm, &mut buffer, &mut state);
 +                                    done = true;
-+                                } else if pair_stores && !paired.contains(&k) {
-+                                    if let Some((j, _, _, inst)) = pair_sink.then(|| pair_at(true)).flatten() {
++                                } else if pair_spills && !paired.contains(&k) {
++                                    if let Some((j, _, _, inst)) = pair_at(true) {
 +                                        sunk.push((j, inst));
 +                                        paired.push(j);
 +                                        done = true;
@@ -208,80 +184,33 @@ index 4ad000c8..989f59ea 100644
                              }
                              (None, Some(to)) => {
                                  // Load from spillslot to register.
-@@ -1503,7 +1547,27 @@ impl<I: VCodeInst> VCode<I> {
-                                 // greent patch: copy a register that still
-                                 // holds the slot's value instead.
-                                 let copy = reload_copy.then(|| slot_copies.find(from)).flatten();
--                                if copy != Some(to) {
-+                                // greent patch: load with a later reload of
-+                                // the adjacent slot as one instruction.
-+                                let pair = (pair_loads && copy.is_none() && !paired.contains(&k))
-+                                    .then(|| self.pair_partner(regalloc, &items, k, true, false, from, to, &paired))
-+                                    .flatten()
-+                                    .filter(|&(_, slot, _)| {
-+                                        !reload_copy || slot_copies.find(slot).is_none()
-+                                    })
-+                                    .and_then(|(j, slot, reg)| {
-+                                        self.abi
-+                                            .gen_spill_reload_pair(true, (from, to.into()), (slot, reg.into()))
-+                                            .map(|inst| (j, slot, reg, inst))
-+                                    });
-+                                if let Some((j, slot, reg, inst)) = pair {
-+                                    do_aux_emit(&inst, &mut disasm, &mut buffer, &mut state);
-+                                    slot_copies.reload(to, from);
-+                                    slot_copies.reload(reg, slot);
-+                                    paired.push(j);
-+                                } else if paired.contains(&k) {
-+                                    // Loaded with the earlier reload.
-+                                } else if copy != Some(to) {
-                                     let to_rreg = Writable::from_reg(RealReg::from(to));
-                                     let reload = match copy {
-                                         Some(copy) => I::gen_move(
-@@ -1660,6 +1724,110 @@ impl<I: VCodeInst> VCode<I> {
+@@ -1660,6 +1700,88 @@ impl<I: VCodeInst> VCode<I> {
          }
      }
  
-+    /// greent patch: a later edit in `items` that spills (or reloads, `load`)
-+    /// an integer register at a slot next to `slot`, where edit `k` spills or
-+    /// reloads `reg` at `slot`, and nothing in between is a call or a
-+    /// safepoint. Either the later edit can move up to `k`: nothing in between
-+    /// touches its register or its slot. Or, with `sink`, the spill at `k` can
-+    /// move down to the later edit: nothing in between writes `reg` or touches
-+    /// `slot`. Returns its index, slot and register.
++    /// greent patch: a later edit in `items` that spills an integer register
++    /// to a slot next to `slot`, where edit `k` spills `reg` to `slot`, and
++    /// nothing in between is a call or a safepoint. Either the later spill can
++    /// move up to `k`: nothing in between touches its register or its slot.
++    /// Or, with `sink`, the spill at `k` can move down to the later one:
++    /// nothing in between writes `reg` or touches `slot`. Returns its index,
++    /// slot and register.
 +    fn pair_partner(
 +        &self,
 +        regalloc: &regalloc2::Output,
 +        items: &[InstOrEdit<'_>],
 +        k: usize,
-+        load: bool,
 +        sink: bool,
 +        slot: SpillSlot,
 +        reg: PReg,
 +        taken: &[usize],
 +    ) -> Option<(usize, SpillSlot, PReg)> {
 +        const WINDOW: usize = 8;
-+        // A pair load right after a single store to one of its slots waits
-+        // for the store instead of taking its value. Near the start of a
-+        // block the store may be in the block before.
++        // A single load of one half of a pair store, soon after it, waits for
++        // the store instead of taking its value. Near the end of a block the
++        // load may be in the block after.
 +        const STORE_FORWARD: usize = 24;
-+        if reg.class() != RegClass::Int || (load && k < STORE_FORWARD) {
-+            return None;
-+        }
-+        let stored_before = |s: SpillSlot| {
-+            items[k.saturating_sub(STORE_FORWARD)..k].iter().any(|item| {
-+                matches!(item, InstOrEdit::Edit(Edit::Move { from, to })
-+                    if from.is_reg() && to.as_stack() == Some(s))
-+            })
-+        };
-+        // The same in a loop: a store later in the block runs before the
-+        // next pass's load.
-+        let stored_after = |s: SpillSlot| {
-+            items[k + 1..].iter().any(|item| {
-+                matches!(item, InstOrEdit::Edit(Edit::Move { from, to })
-+                    if from.is_reg() && to.as_stack() == Some(s))
-+            })
-+        };
-+        if load && (stored_before(slot) || stored_after(slot)) {
++        if reg.class() != RegClass::Int {
 +            return None;
 +        }
 +        let end = items.len().min(k + 1 + WINDOW);
@@ -292,16 +221,14 @@ index 4ad000c8..989f59ea 100644
 +            if taken.contains(&j) {
 +                continue;
 +            }
-+            let (r2, s2) = match (load, from.as_reg(), to.as_reg()) {
-+                (true, None, Some(to)) => (to, from.as_stack().unwrap()),
-+                (false, Some(from), None) => (from, to.as_stack().unwrap()),
-+                _ => continue,
++            let (Some(r2), Some(s2)) = (from.as_reg(), to.as_stack()) else {
++                continue;
 +            };
 +            let adjacent = s2.index() + 1 == slot.index() || slot.index() + 1 == s2.index();
-+            if r2.class() != RegClass::Int || (load && (r2 == reg || stored_before(s2) || stored_after(s2))) || !adjacent {
++            if r2.class() != RegClass::Int || !adjacent {
 +                continue;
 +            }
-+            // The register and slot whose access moves.
++            // The register and slot whose store moves.
 +            let (mr, ms) = if sink { (reg, slot) } else { (r2, s2) };
 +            let clear = items[k + 1..j].iter().all(|item| match item {
 +                InstOrEdit::Inst(iix) => {
@@ -326,19 +253,17 @@ index 4ad000c8..989f59ea 100644
 +                        && to.as_stack() != Some(ms)
 +                }
 +            });
-+            // A single load of one half of a pair store, soon after it, waits
-+            // for the store. Near the end of a block the load may be in the
-+            // block after.
 +            let reloaded_soon = |s: SpillSlot| {
 +                items[k + 1..items.len().min(j + 1 + STORE_FORWARD)].iter().any(|item| {
 +                    matches!(item, InstOrEdit::Edit(Edit::Move { from, to })
 +                        if to.is_reg() && from.as_stack() == Some(s))
 +                })
 +            };
-+            if !load && (j + STORE_FORWARD >= items.len() || reloaded_soon(slot) || reloaded_soon(s2)) {
-+                continue;
-+            }
-+            if clear {
++            if clear
++                && j + STORE_FORWARD < items.len()
++                && !reloaded_soon(slot)
++                && !reloaded_soon(s2)
++            {
 +                return Some((j, s2, r2));
 +            }
 +        }
