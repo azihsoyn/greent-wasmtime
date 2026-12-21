@@ -665,6 +665,30 @@ Sightglass の標準の一覧にある 29 本を、GitHub の arm64 8 台、コ�
 
 効果が 1 つの CPU の 1 本のプログラムに偏っているので、入れなかった。
 
+## LLVM: SIMD を使わないループを広げない（2026-12-21）
+
+Sightglass の sieve は、arm64 では greent の LLVM だと Cranelift の 1.65 倍の時間がかかっていた。内側のループは素数の倍数を 1 バイトずつ消すもので、数回しか回らないことも多い。LLVM のループのベクトル化は、このループに SIMD を使えなかったが、代わりに 4 回分ずつに広げていた（インターリーブ）。そのために、回数を割り算で先に計算していた。
+
+`-force-target-max-scalar-interleave=1` で、SIMD を使わないループではこれをしないようにした。SIMD を使うループは今までどおり広げる。内側のループは 5 命令になり、その前の割り算もなくなった。
+
+Sightglass の標準の一覧にある 29 本のうち 26 本を、GitHub の x86_64 と arm64 を 8 台ずつ、コードの位置 4 通りで測った。実行時間の変化（%、± は台の間の標準誤差）:
+
+| | arm64 | x86_64 |
+| --- | ---: | ---: |
+| sieve | −36.6 ± 2.7 | −0.1 ± 1.0 |
+| gcc-loops | −0.10 ± 0.08 | −1.6 ± 0.6 |
+| tinygo-regex | −0.8 ± 0.7 | +0.6 ± 0.9 |
+| 26 本の平均 | −1.75 ± 0.10 | +0.09 ± 0.10 |
+| 同じ設定を 2 回測った差の平均 | +0.00 ± 0.02 | +0.01 ± 0.19 |
+
+sieve の時間は、7 台の Neoverse N2 では 38%、1 台の Neoverse V3 では 23% 減った。コンパイル時間は変わらない。
+
+同じループのために試して、使わなかったもの:
+
+- 数える値を増やす最適化（LSR）を切る（`-disable-lsr`）: arm64 の sieve は −24.8 だが、wat-bytecode-interp が +13.2、gcc-loops が +3.7。
+- `-lsr-drop-solution`、`-lsr-exp-narrow`、`-lsr-preferred-addressing-mode=none`、`-lsr-complexity-limit=64`: sieve は速くならなかった。
+- `-unroll-runtime=false`: 変わらなかった。これは別の処理である。
+
 ## Cranelift のコード生成の改善（2026-12-06）
 
 `patches/wasmtime-cranelift-codegen.patch`。どの変更も、比較のために環境変数（`=0`）で切れる。

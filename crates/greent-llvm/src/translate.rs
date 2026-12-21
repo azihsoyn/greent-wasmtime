@@ -39,8 +39,14 @@ pub fn init_llvm() {
     // these). Tail duplication copies a large br_table's dispatch block
     // (an indirect branch, below) into each of its many predecessors, which
     // the default limits of 16 predecessors and successors prevent.
-    let args = std::env::var("GREENT_LLVM_ARGS")
-        .unwrap_or_else(|_| "-tail-dup-pred-size=1000 -tail-dup-succ-size=1000".into());
+    // Interleaving a scalar loop (several iterations at once, without SIMD)
+    // computes the trip count with a division first, which costs more than it
+    // saves in a short inner loop.
+    let args = std::env::var("GREENT_LLVM_ARGS").unwrap_or_else(|_| {
+        "-tail-dup-pred-size=1000 -tail-dup-succ-size=1000 \
+         -force-target-max-scalar-interleave=1"
+            .into()
+    });
     {
         let owned: Vec<CString> = std::iter::once("greent".to_string())
             .chain(args.split_whitespace().map(str::to_string))
