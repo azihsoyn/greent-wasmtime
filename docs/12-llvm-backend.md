@@ -689,6 +689,31 @@ sieve の時間は、7 台の Neoverse N2 では 38%、1 台の Neoverse V3 で�
 - `-lsr-drop-solution`、`-lsr-exp-narrow`、`-lsr-preferred-addressing-mode=none`、`-lsr-complexity-limit=64`: sieve は速くならなかった。
 - `-unroll-runtime=false`: 変わらなかった。これは別の処理である。
 
+## and/or でつないだ 2 つの比較を ccmp で（arm64、2026-12-21）
+
+`patches/wasmtime-ccmp.patch`、`GREENT_CRANELIFT_CCMP`（`=0` で切れる）。32/64 ビットの整数か 32/64 ビットの浮動小数点数での `a < b && c < d` や `a < b || c < d` は、比較 2 つ、`cset` 2 つ、`and` か `orr`、結果の検査になっていた。arm64 の `ccmp` と `fccmp` は、1 つ目の比較のフラグが条件を満たすときだけ比較し、満たさないときはフラグを決めた値にする。そこで、比較、`ccmp`/`fccmp`、`b.cc`・`csel`・`cset` のどれか 1 つ、で済ませるようにした。Cranelift がレジスタの 0/非 0 として調べる 0 との比較は、`cmp #0` でつなぐ。`ueq` や `one` のように、フラグを 2 回調べる必要がある浮動小数点数の条件は、そのままにする。Wasmer（LLVM）も同じコードを作る。
+
+Sightglass の gcc-loops では、`example25` の内側のループが 19 命令から 16 命令になった。29 本すべてでコードが小さくなり、平均で 0.09%、最大で 0.42% 小さい。
+
+Sightglass の標準の一覧にある 29 本を、GitHub の arm64 8 台、コードの配置 8 通りで測った。配置は、コード全体を 0〜28 バイトずらし、さらに関数ごとに、大きさのハッシュから決まる 0〜60 バイトずつずらしたもの。実行時間の変化（%、± は配置の間の標準誤差）:
+
+| | arm64 |
+| --- | ---: |
+| gcc-loops | −2.64 ± 0.04 |
+| wat-bytecode-interp | −0.97 ± 0.09 |
+| ocaml-raytrace | −0.15 ± 0.06 |
+| tinygo-regex | +0.21 ± 0.47 |
+| starlingmonkey | +0.19 ± 0.15 |
+| rust-wasmprinter | +0.14 ± 0.13 |
+| dotnet-raytracer | +0.12 ± 0.09 |
+| 29 本の平均 | −0.08 ± 0.03 |
+| 29 本の平均（同じ設定どうし） | +0.00 ± 0.02 |
+
+- gcc-loops と wat-bytecode-interp は、8 通りの配置すべてで速い。
+- コード全体を同じだけずらすだけの、前の計測では、rust-wasmprinter が +0.30 ± 0.04%、dotnet-raytracer が +0.25 ± 0.07% だった（± は台の間）。arm64 のランナーで両方の関数ごとのプロファイルを取ると、時間がいちばん変わった関数は、変更の有無で命令が同じで、アドレスだけが違った。関数ごとに別々にずらすと、増え方は配置の間のぶれに収まる。台の間のぶれには、このぶれが入らない。
+- x86_64 のコードは変わらない。
+- コンパイルの時間は 0.3% 短くなる。
+
 ## Cranelift のコード生成の改善（2026-12-06）
 
 `patches/wasmtime-cranelift-codegen.patch`。どの変更も、比較のために環境変数（`=0`）で切れる。
