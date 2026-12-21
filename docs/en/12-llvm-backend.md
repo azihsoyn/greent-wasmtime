@@ -714,6 +714,36 @@ Sightglass's default suite of 29 programs, on 8 arm64 GitHub runners, over 8 cod
 - x86_64 code does not change.
 - Compiling takes 0.3% less time.
 
+## Two spills to adjacent stack slots as one stp (arm64, 2026-12-22)
+
+`patches/wasmtime-pair-spills.patch`, `GREENT_CRANELIFT_PAIR_SPILLS` (`=0` turns it off). When a spill that the register allocator inserted (a store of a register to a stack slot) is emitted, it is joined with another spill to the adjacent slot within the next 8 items of the same block into one `stp`: either the earlier spill moves down to the later one, or the later one moves up. They are not joined when a call, a safepoint or the end of the block is in between, or when an instruction in between touches the register or the slot. x86_64 has no such instruction, and its code does not change.
+
+A `ldr` of one 8-byte half of a `stp` right after it does not take the stored value and waits for the store. A profile on an arm64 runner showed libsodium-hash3 1% to 3% slower from this in some layouts. So two spills are not joined when either slot is reloaded within 24 items after them, or when the block ends within 24 items (the next block may reload it).
+
+In Sightglass's keccak, `keccak_core` goes from 4,811 instructions to 4,720 (Wasmer: 4,588). The code of 24 of the 29 programs changes, and is 0.04% smaller on average and at most 0.9%.
+
+GitHub's arm64 runners are now a mix of Neoverse-N2 and Neoverse-V3. Sightglass's default suite of 29 programs, on 5 N2 and 3 V3 runners, over 8 code layouts. Change in run time (%, the mean over the 8 layouts on each runner; ± is the standard error over the runners):
+
+| | Neoverse-N2 | Neoverse-V3 |
+| --- | ---: | ---: |
+| keccak | −2.00 ± 0.04 | +0.26 ± 0.05 |
+| hashset | −0.13 ± 0.05 | −1.33 ± 0.38 |
+| hex-simd | −0.29 ± 0.17 | −1.14 ± 0.51 |
+| hoot-earley-boyer | −0.32 ± 0.01 | +0.01 ± 0.04 |
+| libsodium-hash3 | +0.03 ± 0.04 | −0.15 ± 0.10 |
+| tinygo-regex | +0.13 ± 0.03 | −0.19 ± 0.11 |
+| rust-json | −0.04 ± 0.05 | +0.13 ± 0.03 |
+| mean of 29 | −0.11 ± 0.01 | −0.05 ± 0.03 |
+
+- keccak is 0.26% slower on V3. A profile on V3 shows less time in the spill and reload instructions, and the added time spread thinly over the other instructions; no single place was found.
+- tinygo-regex (N2) and rust-json (V3) are 0.13% slower.
+- Compile time does not change (−0.04%).
+
+Tried and not used:
+
+- Two reloads from adjacent slots as one `ldp`: a `ldp` of slots written one at a time just before waits for the stores, and in a loop, a slot written at the end of one pass is read at the start of the next. Avoiding both left no reload pairs in keccak, and nothing was faster. Before that, keccak was 2.9% faster on N2 and 1.2% slower on V3.
+- Moving the later spill up only, never the earlier one down: keccak (N2) was only 0.57% faster.
+
 ## Cranelift code generation fixes (2026-12-06)
 
 `patches/wasmtime-cranelift-codegen.patch`. Each change has an environment variable to turn it off (`=0`) for comparison.

@@ -255,4 +255,7 @@ apply . wasmtime-remat-cmp.patch
 # arm64: two compares joined by and/or as a compare, ccmp/fccmp and one test of
 # the flags (GREENT_CRANELIFT_CCMP=0 turns it off).
 apply . wasmtime-ccmp.patch
+# arm64: two spills to adjacent stack slots as one stp
+# (GREENT_CRANELIFT_PAIR_SPILLS=0 turns it off).
+apply . wasmtime-pair-spills.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
