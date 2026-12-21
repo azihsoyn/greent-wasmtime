@@ -1,0 +1,78 @@
+diff --git a/crates/cranelift/src/translate/code_translator.rs b/crates/cranelift/src/translate/code_translator.rs
+index 2a9f878b..8fbc8d16 100644
+--- a/crates/cranelift/src/translate/code_translator.rs
++++ b/crates/cranelift/src/translate/code_translator.rs
+@@ -5358,6 +5358,46 @@ fn small_br_table_enabled() -> bool {
+     })
+ }
+ 
++fn br_tree_max() -> Option<usize> {
++    static MAX: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
++    *MAX.get_or_init(|| {
++        std::env::var("GREENT_CRANELIFT_BR_TREE")
++            .ok()
++            .and_then(|v| v.parse().ok())
++    })
++}
++
++/// Branches on `val` to the block of the segment it falls in, among
++/// `segs[a..b]` (each `(end, block)`: indices below `end` and at or above the
++/// previous segment's end), from the current block.
++fn emit_br_tree(builder: &mut FunctionBuilder, val: Value, segs: &[(usize, ir::Block)], a: usize, b: usize) {
++    if b - a == 1 {
++        builder.ins().jump(segs[a].1, &[]);
++        return;
++    }
++    let mid = (a + b) / 2;
++    let side = |builder: &mut FunctionBuilder, a: usize, b: usize| {
++        if b - a == 1 {
++            (segs[a].1, None)
++        } else {
++            let block = builder.create_block();
++            (block, Some(block))
++        }
++    };
++    let (left, left_new) = side(builder, a, mid);
++    let (right, right_new) = side(builder, mid, b);
++    let bound = i64::try_from(segs[mid - 1].0).unwrap();
++    let below = builder.ins().icmp_imm_u(IntCC::UnsignedLessThan, val, bound);
++    builder.ins().brif(below, left, &[], right, &[]);
++    for (new, a, b) in [(left_new, a, mid), (right_new, mid, b)] {
++        if let Some(block) = new {
++            builder.seal_block(block);
++            builder.switch_to_block(block);
++            emit_br_tree(builder, val, segs, a, b);
++        }
++    }
++}
++
+ /// Emits `br_table val, default, targets`, or, when the targets form at most
+ /// `SMALL_BR_TABLE_MAX_COMPARES` runs of equal blocks before the default's,
+ /// one unsigned compare and conditional branch per run (greent patch): a
+@@ -5395,6 +5435,26 @@ fn emit_br_table(builder: &mut FunctionBuilder, val: Value, targets: &[ir::Block
+             return;
+         }
+     }
++    // greent experiment (`GREENT_CRANELIFT_BR_TREE=N`): at most N runs of
++    // equal targets become a balanced tree of compares, as LLVM makes.
++    if let Some(max) = br_tree_max() {
++        let mut segs: Vec<(usize, ir::Block)> = Vec::new();
++        for (i, &block) in targets.iter().enumerate() {
++            match segs.last_mut() {
++                Some((end, last)) if *last == block => *end = i + 1,
++                _ => segs.push((i + 1, block)),
++            }
++        }
++        while segs.last().is_some_and(|&(_, block)| block == default) {
++            segs.pop();
++        }
++        if segs.len() > SMALL_BR_TABLE_MAX_COMPARES && segs.len() <= max {
++            // Indices at or above the last end go to the default.
++            segs.push((usize::MAX, default));
++            emit_br_tree(builder, val, &segs, 0, segs.len());
++            return;
++        }
++    }
+     let data: Vec<_> = targets
+         .iter()
+         .map(|&block| builder.func.dfg.block_call(block, &[]))
