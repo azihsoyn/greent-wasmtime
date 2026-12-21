@@ -1,0 +1,138 @@
+diff --git a/cranelift/codegen/src/isa/aarch64/inst.isle b/cranelift/codegen/src/isa/aarch64/inst.isle
+index a986fc16..22447fa2 100644
+--- a/cranelift/codegen/src/isa/aarch64/inst.isle
++++ b/cranelift/codegen/src/isa/aarch64/inst.isle
+@@ -5258,6 +5258,48 @@
+ 
+ (rule 1 (is_nonzero_cmp (maybe_uextend (fcmp _ cc a b))) (emit_fcmp cc a b))
+ (rule 1 (is_nonzero_cmp (maybe_uextend (icmp _ cc a b))) (emit_icmp cc a b))
++;; greent patch (off with `GREENT_CRANELIFT_CCMP=0`): `x cc1 y & z cc2 w` and
++;; `x cc1 y | z cc2 w` on 32/64-bit integers as `cmp`, `ccmp` and one test of
++;; the flags, instead of two `cset`s and an `and`/`orr`.
++(rule 2 (is_nonzero_cmp (maybe_uextend (band _ (maybe_uextend (icmp _ cc1 a b @ (value_type (ty_32_or_64 _))))
++                                               (maybe_uextend (icmp _ cc2 c d @ (value_type (ty_32_or_64 _)))))))
++      (if-let true (ccmp_chain_enabled))
++      (cond_and_icmp (emit_icmp cc1 a b) cc2 c d))
++(rule 2 (is_nonzero_cmp (maybe_uextend (bor _ (maybe_uextend (icmp _ cc1 a b @ (value_type (ty_32_or_64 _))))
++                                              (maybe_uextend (icmp _ cc2 c d @ (value_type (ty_32_or_64 _)))))))
++      (if-let true (ccmp_chain_enabled))
++      (cond_or_icmp (emit_icmp cc1 a b) cc2 c d))
++
++(decl pure ccmp_chain_enabled () bool)
++(extern constructor ccmp_chain_enabled ccmp_chain_enabled)
++;; Flags under which the condition holds.
++(decl nzcv_for (Cond) NZCV)
++(extern constructor nzcv_for nzcv_for)
++(decl pure partial uimm5_from_u64 (u64) UImm5)
++(extern constructor uimm5_from_u64 uimm5_from_u64)
++
++;; `z cc w` compared only when `cond` holds on the flags of `flags`; otherwise
++;; the flags become `nzcv`.
++(decl ccmp_icmp (ProducesFlags Cond NZCV IntCC Value Value) ProducesFlags)
++(rule 0 (ccmp_icmp flags cond nzcv cc z @ (value_type ty) w)
++      (ccmp (operand_size ty) z w nzcv cond flags))
++(rule 1 (ccmp_icmp flags cond nzcv cc z @ (value_type ty) (u64_from_iconst n))
++      (if-let imm (uimm5_from_u64 n))
++      (produces_flags_concat flags (ProducesFlags.ProducesFlagsSideEffect (MInst.CCmpImm (operand_size ty) z imm nzcv cond))))
++
++(decl cond_and_icmp (CondResult IntCC Value Value) CondResult)
++(rule 1 (cond_and_icmp (CondResult.Cond flags c1) cc z w)
++      (let ((c2 Cond (cond_code cc)))
++        (CondResult.Cond (ccmp_icmp flags c1 (nzcv_for (invert_cond c2)) cc z w) c2)))
++(rule 0 (cond_and_icmp first cc z w)
++      (CondResult.NotZero (and_reg $I32 (lower_cond_result_bool first) (lower_cond_result_bool (emit_icmp cc z w))) (OperandSize.Size32)))
++
++(decl cond_or_icmp (CondResult IntCC Value Value) CondResult)
++(rule 1 (cond_or_icmp (CondResult.Cond flags c1) cc z w)
++      (let ((c2 Cond (cond_code cc)))
++        (CondResult.Cond (ccmp_icmp flags (invert_cond c1) (nzcv_for c2) cc z w) c2)))
++(rule 0 (cond_or_icmp first cc z w)
++      (CondResult.NotZero (orr $I32 (lower_cond_result_bool first) (lower_cond_result_bool (emit_icmp cc z w))) (OperandSize.Size32)))
+ (rule 0 (is_nonzero_cmp val) (is_nonzero val))
+ 
+ ;; Converts a `Value` to a `CondResult` with the condition being tested if
+diff --git a/cranelift/codegen/src/isa/aarch64/lower.isle b/cranelift/codegen/src/isa/aarch64/lower.isle
+index 5acf5093..0c1e2ec0 100644
+--- a/cranelift/codegen/src/isa/aarch64/lower.isle
++++ b/cranelift/codegen/src/isa/aarch64/lower.isle
+@@ -1495,6 +1495,16 @@
+ 
+ ;;;; Rules for `band` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+ 
++;; greent patch: see `cond_and_icmp`.
++(rule 20 (lower (band (fits_in_64 (ty_int _)) (maybe_uextend (icmp _ cc1 a b @ (value_type (ty_32_or_64 _))))
++                                             (maybe_uextend (icmp _ cc2 c d @ (value_type (ty_32_or_64 _))))))
++      (if-let true (ccmp_chain_enabled))
++      (lower_cond_result_bool (cond_and_icmp (emit_icmp cc1 a b) cc2 c d)))
++(rule 6 (lower (uextend (fits_in_64 _) (band _ (maybe_uextend (icmp _ cc1 a b @ (value_type (ty_32_or_64 _))))
++                                               (maybe_uextend (icmp _ cc2 c d @ (value_type (ty_32_or_64 _)))))))
++      (if-let true (ccmp_chain_enabled))
++      (lower_cond_result_bool (cond_and_icmp (emit_icmp cc1 a b) cc2 c d)))
++
+ (rule band_fits_in_64 -5 (lower (band (fits_in_64 (ty_int ty)) x y))
+       (alu_rs_imm_logic_commutative (ALUOp.And) ty x y))
+ 
+@@ -1553,6 +1563,16 @@
+ 
+ ;;;; Rules for `bor` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+ 
++;; greent patch: see `cond_or_icmp`.
++(rule 20 (lower (bor (fits_in_64 (ty_int _)) (maybe_uextend (icmp _ cc1 a b @ (value_type (ty_32_or_64 _))))
++                                            (maybe_uextend (icmp _ cc2 c d @ (value_type (ty_32_or_64 _))))))
++      (if-let true (ccmp_chain_enabled))
++      (lower_cond_result_bool (cond_or_icmp (emit_icmp cc1 a b) cc2 c d)))
++(rule 6 (lower (uextend (fits_in_64 _) (bor _ (maybe_uextend (icmp _ cc1 a b @ (value_type (ty_32_or_64 _))))
++                                              (maybe_uextend (icmp _ cc2 c d @ (value_type (ty_32_or_64 _)))))))
++      (if-let true (ccmp_chain_enabled))
++      (lower_cond_result_bool (cond_or_icmp (emit_icmp cc1 a b) cc2 c d)))
++
+ (rule bor_fits_in_64 -4 (lower (bor (fits_in_64 (ty_int ty)) x y))
+       (alu_rs_imm_logic_commutative (ALUOp.Orr) ty x y))
+ 
+diff --git a/cranelift/codegen/src/isa/aarch64/lower/isle.rs b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
+index eb818cbf..f5d66960 100644
+--- a/cranelift/codegen/src/isa/aarch64/lower/isle.rs
++++ b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
+@@ -284,6 +284,24 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
+         sadd_overflow_enabled()
+     }
+ 
++    fn ccmp_chain_enabled(&mut self) -> bool {
++        ccmp_chain_enabled()
++    }
++
++    fn nzcv_for(&mut self, cond: &Cond) -> NZCV {
++        match cond {
++            Cond::Eq | Cond::Le => NZCV::new(false, true, false, false),
++            Cond::Hs | Cond::Hi => NZCV::new(false, false, true, false),
++            Cond::Mi | Cond::Lt => NZCV::new(true, false, false, false),
++            Cond::Vs => NZCV::new(false, false, false, true),
++            _ => NZCV::new(false, false, false, false),
++        }
++    }
++
++    fn uimm5_from_u64(&mut self, x: u64) -> Option<UImm5> {
++        UImm5::maybe_from_u8(u8::try_from(x).ok()?)
++    }
++
+     /// greent patch: `-c` as an `Imm12`, for `cmn`.
+     fn imm12_from_negated(&mut self, ty: Type, c: u64) -> Option<Imm12> {
+         if !cmn_enabled() {
+@@ -1187,6 +1205,17 @@ fn lse_swp_enabled() -> bool {
+     true
+ }
+ 
++#[cfg(feature = "std")]
++fn ccmp_chain_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_CCMP").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn ccmp_chain_enabled() -> bool {
++    true
++}
++
+ #[cfg(feature = "std")]
+ fn sadd_overflow_enabled() -> bool {
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

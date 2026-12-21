@@ -1,13 +1,11 @@
-"""Sightglass: greent's LLVM without interleaving scalar loops, over 4 code positions."""
+"""Sightglass: two compares joined by and/or as cmp and ccmp, over 8 code positions."""
 import filecmp, json, math, os, random, statistics as st, subprocess, tempfile, time
 G, SG = os.environ["SGBIN"], os.environ["SIGHTGLASS"] + "/benchmarks/"
-D = "-tail-dup-pred-size=1000 -tail-dup-succ-size=1000"
-L = lambda a="": {"SG_LLVM": "1", "GREENT_LLVM_ARGS": D + a}
-V = {"llvm off": L(), "llvm off again": L(), "llvm nointer": L(" -force-target-max-scalar-interleave=1")}
+T = "GREENT_CRANELIFT_CCMP"
+V = {"off": {T: "0"}, "off again": {T: "0"}, "on": {}}
 # These use tail calls, which the runner does not enable with LLVM.
-# (starlingmonkey takes too long to compile with LLVM for this.)
-NO_LLVM = ("ocaml", "hoot", "starlingmonkey")
-P, ROUNDS, SHARD = range(4), int(os.environ.get("ROUNDS", "5")), int(os.environ.get("SHARD", "1"))
+NO_LLVM = ("ocaml", "hoot")
+P, ROUNDS, SHARD = range(8), int(os.environ.get("ROUNDS", "5")), int(os.environ.get("SHARD", "1"))
 rnd, tmp = random.Random(SHARD), tempfile.mkdtemp()
 suite = [l.strip() for l in open(SG + "default.suite") if l.strip() and l[0] != "#"]
 name = lambda v, s: f"{tmp}/{v.replace(' again', '').replace(' ', '-')}-{s}.cwasm"
