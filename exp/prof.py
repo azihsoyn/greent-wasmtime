@@ -1,11 +1,14 @@
-"""Where one Sightglass core module spends its cycles, per function and per instruction, with Cranelift and LLVM."""
-import collections, os, re, subprocess, sys
+"""Where one Sightglass core module spends its cycles, per function and per instruction, for each variant
+(default: Cranelift and LLVM; VARIANTS is a JSON object of name -> extra environment)."""
+import collections, json, os, re, subprocess, sys
 E = os.environ
 W, OUT, RUNS = E["SIGHTGLASS"] + "/benchmarks/" + sys.argv[1], E["OUT"], int(E.get("RUNS", "300"))
 TOOLS = "/usr/lib/llvm-23/bin/"
 os.makedirs(OUT, exist_ok=True)
 print(subprocess.run("lscpu | grep 'Model name'", shell=True, capture_output=True, text=True).stdout)
-for v, env in (("cranelift", {}), ("llvm", {"SG_LLVM": "1"})):
+VARIANTS = json.loads(E.get("VARIANTS", '{"cranelift": {}, "llvm": {"SG_LLVM": "1"}}'))
+per, allf = {}, {}
+for v, env in VARIANTS.items():
     code, data = f"{OUT}/{v}.cwasm", f"{OUT}/perf.data"
     subprocess.run([E["SGBIN"], W], env={**E, **env, "COMPILE_TO": code}, check=True)
     sec = subprocess.run([TOOLS + "llvm-readelf", "-SW", code], capture_output=True, text=True, check=True).stdout
@@ -34,6 +37,8 @@ for v, env in (("cranelift", {}), ("llvm", {"SG_LLVM": "1"})):
             name = m[1]
         elif m := re.match(r"^\s*([0-9a-f]+):\s*(.*)$", l):
             funcs[name].append((hits.get(int(m[1], 16), 0), m[1], m[2]))
+    allf[v] = funcs
+    per[v] = {f: (sum(h[0] for h in funcs[f]) / RUNS, len(funcs[f])) for f in funcs}
     rank = sorted(funcs, key=lambda f: -sum(h[0] for h in funcs[f]))
     for f in rank[:15]:
         c = sum(h[0] for h in funcs[f])
@@ -41,3 +46,16 @@ for v, env in (("cranelift", {}), ("llvm", {"SG_LLVM": "1"})):
     with open(f"{OUT}/{v}.txt", "w") as o:
         for f in rank[:8]:
             o.write(f"\n<{f}>\n" + "".join(f"{100 * h / n:6.2f} {a:>7} {i}\n" for h, a, i in funcs[f]))
+if len(per) == 2:
+    a, b = per
+    print(f"== samples/run and instructions per function, {b} - {a}, largest changes")
+    fs = set(per[a]) | set(per[b])
+    d = lambda f: per[b].get(f, (0, 0))[0] - per[a].get(f, (0, 0))[0]
+    print(f"total {sum(map(d, fs)):+.2f} samples/run")
+    for f in sorted(fs, key=lambda f: -abs(d(f)))[:25]:
+        (sa, ia), (sb, ib) = per[a].get(f, (0, 0)), per[b].get(f, (0, 0))
+        print(f"{d(f):+8.2f} {sa:9.2f} -> {sb:9.2f}  insts {ia:5} -> {ib:5}  {f}")
+    for v in per:
+        with open(f"{OUT}/{v}-changed.txt", "w") as o:
+            for f in sorted(fs, key=lambda f: -abs(d(f)))[:8]:
+                o.write(f"\n<{f}>\n" + "".join(f"{h / RUNS:7.2f} {x:>7} {i}\n" for h, x, i in allf[v].get(f, [])))
