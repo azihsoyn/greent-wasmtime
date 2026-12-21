@@ -2,7 +2,7 @@
 import filecmp, json, math, os, random, statistics as st, subprocess, tempfile, time
 G, SG = os.environ["SGBIN"], os.environ["SIGHTGLASS"] + "/benchmarks/"
 T = "GREENT_CRANELIFT_CCMP"
-V = {"off": {T: "0"}, "off again": {T: "0"}, "on": {}}
+V = {"off": {T: "0"}, "off again": {T: "0"}, "on": {}, "branch": {T: "branch"}}
 # These use tail calls, which the runner does not enable with LLVM.
 NO_LLVM = ("ocaml", "hoot")
 P, ROUNDS, SHARD = range(8), int(os.environ.get("ROUNDS", "5")), int(os.environ.get("SHARD", "1"))
