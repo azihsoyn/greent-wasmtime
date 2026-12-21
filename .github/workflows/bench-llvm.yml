@@ -139,7 +139,7 @@ jobs:
           # The vendored code on main (with ccmp and spill pairing), then the measurement patches.
           git -C vendor/wasmtime-src fetch -q --depth 1 origin 4d73cbf8d65e69e5615ec238be3c1e1bb46f14ea
           git -C vendor/wasmtime-src checkout -q 4d73cbf8d65e69e5615ec238be3c1e1bb46f14ea
-          git -C vendor/wasmtime-src apply ../../exp/shift.patch ../../exp/jitter.patch ../../exp/br-tree.patch
+          git -C vendor/wasmtime-src apply ../../exp/shift.patch ../../exp/jitter.patch ../../exp/remat-const.patch
 
       - name: Build the runners
         run: |

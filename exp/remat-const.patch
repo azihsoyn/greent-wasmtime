@@ -1,0 +1,87 @@
+diff --git a/cranelift/codegen/src/opts.rs b/cranelift/codegen/src/opts.rs
+index 34680ab9..970157c4 100644
+--- a/cranelift/codegen/src/opts.rs
++++ b/cranelift/codegen/src/opts.rs
+@@ -466,6 +466,18 @@ impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
+         remat_cmp_enabled()
+     }
+ 
++    fn remat_iconst(&mut self, k: u64) -> bool {
++        // One movz, or one movn, on aarch64 (32-bit constants included).
++        remat_const_mode() == 0
++            || k < 0x1_0000
++            || !k < 0x1_0000
++            || (k <= 0xffff_ffff && (!k & 0xffff_ffff) < 0x1_0000)
++    }
++
++    fn remat_alu_imm(&mut self) -> bool {
++        remat_const_mode() < 2
++    }
++
+     fn div_const_magic_s64(&mut self, d: i64) -> generated_code::DivConstMagicS64 {
+         let div_const::MS64 { mul_by, shift_by } = div_const::magic_s64(d);
+         generated_code::DivConstMagicS64::S64 {
+@@ -486,6 +498,23 @@ fn and_not_enabled() -> bool {
+     true
+ }
+ 
++/// greent experiment: 0 by default, 1 with `GREENT_CRANELIFT_REMAT_CONST=big`,
++/// 2 with `=all`.
++#[cfg(feature = "std")]
++fn remat_const_mode() -> u8 {
++    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
++    *MODE.get_or_init(|| match std::env::var("GREENT_CRANELIFT_REMAT_CONST").as_deref() {
++        Ok("big") => 1,
++        Ok("all") => 2,
++        _ => 0,
++    })
++}
++
++#[cfg(not(feature = "std"))]
++fn remat_const_mode() -> u8 {
++    0
++}
++
+ #[cfg(feature = "std")]
+ fn remat_cmp_enabled() -> bool {
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+diff --git a/cranelift/codegen/src/opts/remat.isle b/cranelift/codegen/src/opts/remat.isle
+index 251c4790..b851f64b 100644
+--- a/cranelift/codegen/src/opts/remat.isle
++++ b/cranelift/codegen/src/opts/remat.isle
+@@ -2,12 +2,16 @@
+ ;; used. This is neutral (add-with-imm) or positive (iconst) for
+ ;; register pressure, and these ops are very cheap.
+ (rule (simplify x @ (iadd _ (iconst _ _) _))
++      (if-let true (remat_alu_imm))
+       (remat x))
+ (rule (simplify x @ (iadd _ _ (iconst _ _)))
++      (if-let true (remat_alu_imm))
+       (remat x))
+ (rule (simplify x @ (isub _ (iconst _ _) _))
++      (if-let true (remat_alu_imm))
+       (remat x))
+ (rule (simplify x @ (isub _ _ (iconst _ _)))
++      (if-let true (remat_alu_imm))
+       (remat x))
+ (rule (simplify x @ (band _ (iconst _ _) _))
+       (remat x))
+@@ -35,8 +39,17 @@
+ (extern constructor remat_cmp remat_cmp)
+ (rule (simplify x @ (bnot _ _))
+       (remat x))
+-(rule (simplify x @ (iconst _ _))
++;; greent experiment (`GREENT_CRANELIFT_REMAT_CONST=big`): a constant that
++;; takes more than one instruction to build is computed once, in front of a
++;; loop, and kept in a register. With `=all`, an add or subtract of a constant
++;; is not rematerialized either.
++(rule (simplify x @ (iconst_u _ k))
++      (if-let true (remat_iconst k))
+       (remat x))
++(decl pure remat_iconst (u64) bool)
++(extern constructor remat_iconst remat_iconst)
++(decl pure remat_alu_imm () bool)
++(extern constructor remat_alu_imm remat_alu_imm)
+ (rule (simplify x @ (f32const _ _))
+       (remat x))
+ (rule (simplify x @ (f64const _ _))
