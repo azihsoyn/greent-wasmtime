@@ -1,0 +1,28 @@
+--- a/cranelift/codegen/src/machinst/vcode.rs
++++ b/cranelift/codegen/src/machinst/vcode.rs
+@@ -1108,7 +1108,7 @@
+             // Experiment (`GREENT_CRANELIFT_SHIFT=N`): move all code by N * 4
+             // bytes, to tell luck with the layout from a real difference.
+             if block.index() == 0 {
+-                let end = buffer.cur_offset() + 4 * code_shift();
++                let end = buffer.cur_offset() + 4 * code_shift() + 4 * code_jitter(self.insts.len(), self.num_blocks());
+                 while end > buffer.cur_offset() {
+                     let nop = I::gen_nop((end - buffer.cur_offset()) as usize);
+                     nop.emit(&mut buffer, &self.emit_info, &mut Default::default());
+@@ -2507,3 +2507,16 @@
+         v.and_then(|v| v.parse().ok()).unwrap_or(0)
+     })
+ }
++
++/// `GREENT_CRANELIFT_JITTER=SEED`: move each function by 0 to 15 * 4 bytes, by
++/// a hash of the seed and the function's size, so that functions sit at other
++/// distances from each other for each seed.
++fn code_jitter(insts: usize, blocks: usize) -> u32 {
++    static SEED: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
++    let Some(seed) = *SEED.get_or_init(|| std::env::var("GREENT_CRANELIFT_JITTER").ok().and_then(|v| v.parse().ok())) else {
++        return 0;
++    };
++    let h = (seed ^ ((insts as u64) << 20) ^ (blocks as u64)).wrapping_add(0x9E37_79B9_7F4A_7C15).wrapping_mul(0xBF58_476D_1CE4_E5B9);
++    let h = (h ^ (h >> 31)).wrapping_mul(0x94D0_49BB_1331_11EB);
++    (h >> 60) as u32
++}

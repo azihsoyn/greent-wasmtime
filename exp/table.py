@@ -1,4 +1,5 @@
-"""Sightglass: two compares joined by and/or as cmp and ccmp, over 8 code positions."""
+"""Sightglass: two compares joined by and/or as cmp and ccmp, over 8 code layouts (all code moved, and each
+function moved by its own amount)."""
 import filecmp, json, math, os, random, statistics as st, subprocess, tempfile, time
 G, SG = os.environ["SGBIN"], os.environ["SIGHTGLASS"] + "/benchmarks/"
 T = "GREENT_CRANELIFT_CCMP"
@@ -12,7 +13,7 @@ name = lambda v, s: f"{tmp}/{v.replace(' again', '').replace(' ', '-')}-{s}.cwas
 
 
 def sg(w, v, s, **k):
-    p = subprocess.run([G, SG + w], env={**os.environ, **V[v], "GREENT_CRANELIFT_SHIFT": str(s * 4), **k}, capture_output=True, text=True)
+    p = subprocess.run([G, SG + w], env={**os.environ, **V[v], "GREENT_CRANELIFT_SHIFT": str(s * 4), "GREENT_CRANELIFT_JITTER": str(s + 1), **k}, capture_output=True, text=True)
     if p.returncode:
         raise SystemExit(f"{w} {v}: {p.stdout[-300:]} {p.stderr[-300:]}")
     return p.stdout.split()
