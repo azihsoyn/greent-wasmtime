@@ -34,54 +34,21 @@ jobs:
       matrix:
         os: [ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
-    env:
-      LLVM_SYS_231_PREFIX: /usr/lib/llvm-23
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install Rust
-        run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
-          rustup default "$RUST_TOOLCHAIN"
-
-      - name: Install LLVM 23
-        run: |
-          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
-          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
-            | sudo tee /etc/apt/sources.list.d/llvm.list
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends llvm-23-dev libpolly-23-dev
-
-      - name: Vendor patched wasmtime
-        run: |
-          git submodule update --init --depth 1 vendor/wasmtime-src
-          git -C vendor/wasmtime-src apply ../../exp/static-table.patch ../../exp/shift.patch ../../exp/store-zero.patch ../../exp/tail-first.patch ../../exp/share-addend.patch ../../exp/mask32.patch ../../exp/remat-cmp.patch ../../exp/ccmp.patch ../../exp/jitter.patch
-
-      - name: Build the runners
-        run: |
-          (cd exp/sg && cargo build --release --locked)
-
-      - name: Profile
-        shell: bash
-        run: |
-          set -o pipefail
-          sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" linux-tools-common llvm-23
-          sudo sysctl -w kernel.perf_event_paranoid=1 kernel.perf_event_max_sample_rate=50000
+      - run: bash exp/wasmer/setup.sh
+      # One tar, so file names that differ only in case survive on any system.
+      - run: |
           git clone -q https://github.com/bytecodealliance/sightglass.git "$RUNNER_TEMP/sightglass"
           git -C "$RUNNER_TEMP/sightglass" checkout -q f0d2040f4b1c521be5b763241f5c3b1146efff97
-          export SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass"
-          w=dotnet-raytracer/dotnet-raytracer.wasm
-          echo "#### $w"; OUT="$RUNNER_TEMP/prof/raytracer" RUNS=60 VARIANTS='{"off": {"GREENT_CRANELIFT_CCMP": "0"}, "branch": {"GREENT_CRANELIFT_CCMP": "branch"}}' python3 exp/prof.py "$w"
-          w=rust-wasmprinter/rust-wasmprinter.wasm
-          echo "#### $w"; OUT="$RUNNER_TEMP/prof/wasmprinter" RUNS=60 VARIANTS='{"off": {"GREENT_CRANELIFT_CCMP": "0"}, "on": {}}' python3 exp/prof.py "$w"
-
+          SIGHTGLASS="$RUNNER_TEMP/sightglass" python3 exp/wasmer/probe.py
+          tar tf "$RUNNER_TEMP/asm.tar" | head -50
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: prof-${{ matrix.os }}
-          path: ${{ runner.temp }}/prof/**/*.txt
+          name: asm-${{ matrix.os }}
+          path: ${{ runner.temp }}/asm.tar
           retention-days: 7
-
   bench:
     if: inputs.mode == 'bench'
     name: engines ${{ matrix.shard }} (${{ matrix.os }})
