@@ -31,7 +31,7 @@ index cec4716..1617656 100644
        (madd ty x y (zero_reg)))
  
 diff --git a/cranelift/codegen/src/isa/aarch64/lower/isle.rs b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
-index 9f525fa..049145a 100644
+index 9f525fa..17ea355 100644
 --- a/cranelift/codegen/src/isa/aarch64/lower/isle.rs
 +++ b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
 @@ -316,6 +316,37 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
@@ -49,7 +49,7 @@ index 9f525fa..049145a 100644
 +
 +    /// greent patch: `k`, when `c` is (2^k + 1) * 2^m with m > 0.
 +    fn mul_odd_add_shift(&mut self, ty: Type, c: u64) -> Option<ShiftOpAndAmt> {
-+        if c == 0 || c % 2 == 1 {
++        if mul_add_single() || c == 0 || c % 2 == 1 {
 +            return None;
 +        }
 +        self.mul_add_shift(ty, c >> c.trailing_zeros())
@@ -63,7 +63,7 @@ index 9f525fa..049145a 100644
 +    /// greent patch: `k`, when `c` is 2^k - 1.
 +    fn mul_sub_shift(&mut self, ty: Type, c: u64) -> Option<u8> {
 +        let k = c.trailing_ones();
-+        if !mul_add_enabled() || k < 3 || k >= ty.bits() || c >> k != 0 {
++        if !mul_add_enabled() || mul_add_single() || k < 3 || k >= ty.bits() || c >> k != 0 {
 +            return None;
 +        }
 +        Some(k as u8)
@@ -72,10 +72,16 @@ index 9f525fa..049145a 100644
      fn mask_mov_enabled(&mut self) -> bool {
          mask_mov_enabled()
      }
-@@ -1180,6 +1211,17 @@ fn store_zero_enabled() -> bool {
+@@ -1180,6 +1211,23 @@ fn store_zero_enabled() -> bool {
      true
  }
  
++/// Experiment (`GREENT_CRANELIFT_MUL_ADD=single`): only where one instruction is enough.
++fn mul_add_single() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_MUL_ADD").is_some_and(|v| v == "single"))
++}
++
 +#[cfg(feature = "std")]
 +fn mul_add_enabled() -> bool {
 +    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
