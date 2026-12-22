@@ -124,6 +124,10 @@ jobs:
           - { os: ubuntu-24.04-arm, shard: 14, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
           - { os: ubuntu-24.04-arm, shard: 15, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
           - { os: ubuntu-24.04-arm, shard: 16, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
+          - { os: ubuntu-24.04, shard: 17 }
+          - { os: ubuntu-24.04, shard: 18 }
+          - { os: ubuntu-24.04, shard: 19 }
+          - { os: ubuntu-24.04, shard: 20 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 340
     env:
@@ -158,9 +162,10 @@ jobs:
         run: |
           git submodule update --init --depth 1 vendor/wasmtime-src
           # The vendored code on main, then the measurement patch.
-          git -C vendor/wasmtime-src fetch -q --depth 1 origin 207e2879c9844224e2973972dbba42e45ccdd8dd
-          git -C vendor/wasmtime-src checkout -q 207e2879c9844224e2973972dbba42e45ccdd8dd
-          git -C vendor/wasmtime-src apply ../../exp/gap.patch ../../exp/schedule.patch
+          git -C vendor/wasmtime-src fetch -q --depth 1 origin 5339497a2b24f6712e52018579e33bc0f2406303
+          git -C vendor/wasmtime-src checkout -q 5339497a2b24f6712e52018579e33bc0f2406303
+          if [ "$(uname -m)" = x86_64 ]; then layout="shift jitter"; else layout=gap; fi
+          for p in $layout rename-moves; do git -C vendor/wasmtime-src apply "../../exp/$p.patch"; done
 
       - name: Build the runners
         if: steps.cpu.outputs.v3 == 'true'
