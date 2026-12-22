@@ -1,5 +1,46 @@
+diff --git a/crates/cranelift/src/compiled_function.rs b/crates/cranelift/src/compiled_function.rs
+index 3c7632c..0059c8a 100644
+--- a/crates/cranelift/src/compiled_function.rs
++++ b/crates/cranelift/src/compiled_function.rs
+@@ -66,6 +66,8 @@ pub struct CompiledFunction {
+     name_map: PrimaryMap<ir::UserExternalNameRef, ir::UserExternalName>,
+     /// The alignment for the compiled function.
+     pub alignment: u32,
++    /// Whether the function has a loop, as far as is known.
++    pub has_loop: bool,
+     /// The metadata for the compiled function, including unwind information
+     /// the function address map.
+     metadata: CompiledFunctionMetadata,
+@@ -95,6 +97,7 @@ impl CompiledFunction {
+             constants: None,
+             name_map,
+             alignment,
++            has_loop: true,
+             metadata: Default::default(),
+             debug_slot_descriptor: None,
+             breakpoint_patch_points: vec![],
+diff --git a/crates/cranelift/src/compiler.rs b/crates/cranelift/src/compiler.rs
+index 6c9b31e..2029a0e 100644
+--- a/crates/cranelift/src/compiler.rs
++++ b/crates/cranelift/src/compiler.rs
+@@ -2551,6 +2551,7 @@ impl FunctionCompiler<'_> {
+             write!(output, "{}", context.func.display()).unwrap();
+         }
+ 
++        let has_loop = context.loop_analysis.loops().next().is_some();
+         let compiled_code = compilation_result?;
+ 
+         // Give wasm functions, user defined code, a "preferred" alignment
+@@ -2569,6 +2570,7 @@ impl FunctionCompiler<'_> {
+             alignment,
+         );
+         compiled_function.constants = compiled_code.constants.clone();
++        compiled_function.has_loop = has_loop;
+ 
+         if let Some((body, tunables)) = body_and_tunables {
+             let data = body.get_binary_reader();
 diff --git a/crates/cranelift/src/obj.rs b/crates/cranelift/src/obj.rs
-index b19e2e9..e97a4e3 100644
+index b19e2e9..e0e61bb 100644
 --- a/crates/cranelift/src/obj.rs
 +++ b/crates/cranelift/src/obj.rs
 @@ -83,6 +83,9 @@ pub struct ModuleTextBuilder<'a> {
@@ -20,7 +61,7 @@ index b19e2e9..e97a4e3 100644
          }
      }
  
-@@ -148,9 +152,30 @@ impl<'a> ModuleTextBuilder<'a> {
+@@ -148,9 +152,32 @@ impl<'a> ModuleTextBuilder<'a> {
          let body = compiled_func.buffer.data();
          let alignment = compiled_func.alignment;
          let body_len = body.len() as u64;
@@ -39,7 +80,9 @@ index b19e2e9..e97a4e3 100644
 +        // 2 KiB starts at it.
 +        let start = (self.end + gap as u64).next_multiple_of(alignment.into());
 +        let fit = env("GREENT_CRANELIFT_PAGE_FIT");
-+        let alignment = if body_len <= fit && start / 2048 != (start + body_len - 1) / 2048 {
++        let alignment = if (compiled_func.has_loop || env("GREENT_CRANELIFT_PAGE_LOOPS") == 0)
++            && body_len <= fit
++            && start / 2048 != (start + body_len - 1) / 2048 {
 +            2048
 +        } else {
 +            alignment
@@ -51,7 +94,7 @@ index b19e2e9..e97a4e3 100644
  
          let symbol_id = if self.compiler.tunables().debug_symbols {
              Some(self.obj.add_symbol(Symbol {
-@@ -691,3 +716,33 @@ impl<'a> UnwindInfoBuilder<'a> {
+@@ -691,3 +718,33 @@ impl<'a> UnwindInfoBuilder<'a> {
          }
      }
  }

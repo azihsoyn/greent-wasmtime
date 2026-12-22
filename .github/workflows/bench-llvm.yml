@@ -124,10 +124,10 @@ jobs:
           - { os: ubuntu-24.04-arm, shard: 14, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
           - { os: ubuntu-24.04-arm, shard: 15, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
           - { os: ubuntu-24.04-arm, shard: 16, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
-          - { os: ubuntu-24.04, shard: 17 }
-          - { os: ubuntu-24.04, shard: 18 }
-          - { os: ubuntu-24.04, shard: 19 }
-          - { os: ubuntu-24.04, shard: 20 }
+          - { os: ubuntu-24.04-arm, shard: 17 }
+          - { os: ubuntu-24.04-arm, shard: 18 }
+          - { os: ubuntu-24.04-arm, shard: 19 }
+          - { os: ubuntu-24.04-arm, shard: 20 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 340
     env:
