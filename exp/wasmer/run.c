@@ -2,8 +2,10 @@
 // nanoseconds between bench.start and bench.end, or 0 and why there is none.
 #include <stdio.h>
 #include <stdlib.h>
+#include <fcntl.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 #include "wasm.h"
 #include "wasmer.h"
 
@@ -13,8 +15,16 @@ static uint64_t now(void) {
   clock_gettime(CLOCK_MONOTONIC, &s);
   return s.tv_sec * 1000000000ull + s.tv_nsec;
 }
-static wasm_trap_t *start(const wasm_val_vec_t *a, wasm_val_vec_t *r) { t[0] = now(); return NULL; }
-static wasm_trap_t *end(const wasm_val_vec_t *a, wasm_val_vec_t *r) { t[1] = now(); return NULL; }
+// perf stat --control: count only between bench.start and bench.end.
+static void perf(const char *cmd) {
+  static int ctl = -1, ack;
+  char b[8];
+  if (!getenv("PERF_CTL")) return;
+  if (ctl < 0) ctl = open(getenv("PERF_CTL"), O_WRONLY), ack = open(getenv("PERF_ACK"), O_RDONLY);
+  if (write(ctl, cmd, strlen(cmd)) < 0 || read(ack, b, sizeof b) <= 0) _Exit(3);
+}
+static wasm_trap_t *start(const wasm_val_vec_t *a, wasm_val_vec_t *r) { perf("enable\n"); t[0] = now(); return NULL; }
+static wasm_trap_t *end(const wasm_val_vec_t *a, wasm_val_vec_t *r) { t[1] = now(); perf("disable\n"); return NULL; }
 static void fail(const char *what) {
   int n = wasmer_last_error_length();
   char *m = calloc(n + 1, 1);

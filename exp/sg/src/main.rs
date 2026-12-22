@@ -28,6 +28,19 @@ fn insns() -> u64 {
     C[N.fetch_add(1, SeqCst).min(1)].store(t, SeqCst);
     t
 }
+// perf stat --control: count only between bench.start and bench.end.
+fn perf(cmd: &str) {
+    use std::{fs::File, io::{Read, Write}, sync::OnceLock};
+    static F: OnceLock<Option<(File, File)>> = OnceLock::new();
+    let f = F.get_or_init(|| {
+        let (c, a) = (std::env::var_os("PERF_CTL")?, std::env::var_os("PERF_ACK")?);
+        Some((File::options().write(true).open(c).unwrap(), File::open(a).unwrap()))
+    });
+    if let Some((c, a)) = f {
+        (&*c).write_all(cmd.as_bytes()).unwrap();
+        assert!((&*a).read(&mut [0; 8]).unwrap() > 0);
+    }
+}
 fn main() -> Result<()> {
     let mut c = Config::new();
     c.wasm_exceptions(true).wasm_gc(true).wasm_function_references(true);
@@ -82,8 +95,8 @@ fn main() -> Result<()> {
             if std::env::var_os("SG_BASE").is_some() { let r = m.image_range(); eprintln!("BASE {} {}", r.start as usize, r.end as usize); }
             let mut l: Linker<WasiP1Ctx> = Linker::new(&e);
             p1::add_to_linker_sync(&mut l, |c| c)?;
-            l.func_wrap("bench", "start", || T[0].store(insns(), SeqCst))?;
-            l.func_wrap("bench", "end", || T[1].store(insns(), SeqCst))?;
+            l.func_wrap("bench", "start", || { perf("enable\n"); T[0].store(insns(), SeqCst) })?;
+            l.func_wrap("bench", "end", || { T[1].store(insns(), SeqCst); perf("disable\n") })?;
             let mut s = Store::new(&e, b.build_p1());
             l.instantiate(&mut s, &m).and_then(|i| {
                 let start = i.get_typed_func::<(), ()>(&mut s, "_start")?;

@@ -34,7 +34,7 @@ jobs:
       fail-fast: false
       matrix:
         # Several runners, so both CPU kinds (Neoverse-N2 and V3) are likely to show up.
-        n: [1, 2, 3, 4]
+        n: [1, 2, 3, 4, 5, 6]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 120
     env:
@@ -58,8 +58,9 @@ jobs:
       - name: Vendor patched wasmtime
         run: |
           git submodule update --init --depth 1 vendor/wasmtime-src
-          git -C vendor/wasmtime-src fetch -q --depth 1 origin 4d73cbf8d65e69e5615ec238be3c1e1bb46f14ea
-          git -C vendor/wasmtime-src checkout -q 4d73cbf8d65e69e5615ec238be3c1e1bb46f14ea
+          git -C vendor/wasmtime-src fetch -q --depth 1 origin 5c84aa0cde0c6dcb89fe80f6a4e20c55921055f3
+          git -C vendor/wasmtime-src checkout -q 5c84aa0cde0c6dcb89fe80f6a4e20c55921055f3
+          git -C vendor/wasmtime-src apply ../../exp/shift.patch ../../exp/jitter.patch
 
       - name: Build the runners
         run: |
@@ -79,13 +80,8 @@ jobs:
           export SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass"
           mkdir -p "$RUNNER_TEMP/prof"
           lscpu | grep 'Model name' | tee "$RUNNER_TEMP/prof/cpu.txt"
-          # Where siphash spends its time with Cranelift and with LLVM, per function.
-          OUT="$RUNNER_TEMP/prof/siphash" RUNS=40 python3 exp/prof.py libsodium/libsodium-siphashx24.wasm | tee "$RUNNER_TEMP/prof/siphash.log"
-          # The code Wasmer (LLVM) makes for it.
-          mkdir -p "$RUNNER_TEMP/prof/wasmer"
-          "$WASMER/bin/wasmer" compile --llvm --disable-non-volatile-memops --compiler-debug-dir "$RUNNER_TEMP/prof/wasmer" \
-            "$SIGHTGLASS/benchmarks/libsodium/libsodium-siphashx24.wasm" -o "$RUNNER_TEMP/x.wasmu"
-          tar cf "$RUNNER_TEMP/prof/wasmer.tar" -C "$RUNNER_TEMP/prof" wasmer
+          # Hardware counters of siphash: Cranelift, LLVM and Wasmer.
+          python3 exp/counters.py libsodium/libsodium-siphashx24.wasm | tee "$RUNNER_TEMP/prof/counters.txt" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
