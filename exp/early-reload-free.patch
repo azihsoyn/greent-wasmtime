@@ -1,0 +1,198 @@
+diff --git a/cranelift/codegen/src/machinst/slot_copies.rs b/cranelift/codegen/src/machinst/slot_copies.rs
+index 5524ba4..66d4a22 100644
+--- a/cranelift/codegen/src/machinst/slot_copies.rs
++++ b/cranelift/codegen/src/machinst/slot_copies.rs
+@@ -107,6 +107,24 @@ pub fn early_reload_enabled() -> bool {
+     true
+ }
+ 
++/// How far a spill looks for a reload to give another free register; 0 is off.
++#[cfg(feature = "std")]
++pub fn early_reload_window() -> usize {
++    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
++    *N.get_or_init(|| {
++        std::env::var("GREENT_CRANELIFT_EARLY_RELOAD_FREE")
++            .ok()
++            .and_then(|v| v.parse().ok())
++            .unwrap_or(0)
++    })
++}
++
++/// How far a spill looks for a reload to give another free register; 0 is off.
++#[cfg(not(feature = "std"))]
++pub fn early_reload_window() -> usize {
++    0
++}
++
+ /// Whether two spills to adjacent slots become one instruction.
+ #[cfg(feature = "std")]
+ pub fn pair_spills_enabled() -> bool {
+diff --git a/cranelift/codegen/src/machinst/vcode.rs b/cranelift/codegen/src/machinst/vcode.rs
+index 75c1ef6..e947210 100644
+--- a/cranelift/codegen/src/machinst/vcode.rs
++++ b/cranelift/codegen/src/machinst/vcode.rs
+@@ -25,7 +25,7 @@ use crate::timing;
+ use crate::trace;
+ use crate::{LabelValueLoc, ValueLocRange};
+ use super::slot_copies::{
+-    SlotCopies, early_reload_enabled, pair_spills_enabled, reload_copy_enabled,
++    SlotCopies, early_reload_enabled, early_reload_window, pair_spills_enabled, reload_copy_enabled,
+ };
+ use crate::{machinst::*, trace_log_enabled};
+ use regalloc2::{
+@@ -1096,6 +1096,9 @@ impl<I: VCodeInst> VCode<I> {
+         let mut paired: SmallVec<[usize; 8]> = SmallVec::new();
+         // Pairs that a later spill emits: its index and the instruction.
+         let mut sunk: SmallVec<[(usize, PReg, I); 4]> = SmallVec::new();
++        // Registers that hold a value for an early reload, and until when.
++        let mut reserved: SmallVec<[(usize, PReg); 8]> = SmallVec::new();
++        let free_window = early_reload_window();
+ 
+         for &block in final_order.iter() {
+             trace!("emitting block {:?}", block);
+@@ -1241,6 +1244,7 @@ impl<I: VCodeInst> VCode<I> {
+                 regalloc.block_insts_and_edits(&self, block).collect();
+             paired.clear();
+             debug_assert!(sunk.is_empty());
++            reserved.clear();
+             for (k, inst_or_edit) in items.iter().cloned().enumerate() {
+                 match inst_or_edit {
+                     InstOrEdit::Inst(iix) => {
+@@ -1545,10 +1549,21 @@ impl<I: VCodeInst> VCode<I> {
+                                 // its value there. A spill that moved down
+                                 // still has to read its register.
+                                 if early_reload
+-                                    && let Some(reg) =
+-                                        self.early_reload(regalloc, &items, k, from, to)
+-                                    && sunk.iter().all(|s| s.1 != reg)
++                                    && let Some((end, reg)) = self.early_reload(
++                                        regalloc,
++                                        &items,
++                                        k,
++                                        from,
++                                        to,
++                                        free_window,
++                                        |r| {
++                                            sunk.iter().any(|s| s.1 == r)
++                                                || reserved.iter().any(|&(e, q)| e > k && q == r)
++                                        },
++                                    )
+                                 {
++                                    reserved.retain(|r| r.0 > k);
++                                    reserved.push((end, reg));
+                                     let mv = I::gen_move(
+                                         Writable::from_reg(reg.into()),
+                                         from.into(),
+@@ -1731,12 +1746,16 @@ impl<I: VCodeInst> VCode<I> {
+         k: usize,
+         reg: PReg,
+         slot: SpillSlot,
+-    ) -> Option<PReg> {
++        free_window: usize,
++        taken: impl Fn(PReg) -> bool,
++    ) -> Option<(usize, PReg)> {
+         const WINDOW: usize = 32;
++        const NEXT_DEF: usize = 128;
+         if reg.class() != RegClass::Int {
+             return None;
+         }
+-        let rest = &items[k + 1..items.len().min(k + 1 + WINDOW)];
++        let window = WINDOW.max(free_window);
++        let rest = &items[k + 1..items.len().min(k + 1 + window)];
+         let (len, to) = rest.iter().enumerate().find_map(|(j, item)| match item {
+             InstOrEdit::Edit(Edit::Move { from, to }) if from.as_stack() == Some(slot) => {
+                 Some((j, to.as_reg()?))
+@@ -1744,6 +1763,7 @@ impl<I: VCodeInst> VCode<I> {
+             _ => None,
+         })?;
+         let mut overwritten = false;
++        let mut touched = PRegSet::empty();
+         for item in &rest[..len] {
+             match item {
+                 InstOrEdit::Inst(iix) => {
+@@ -1752,24 +1772,79 @@ impl<I: VCodeInst> VCode<I> {
+                     }
+                     for (op, a) in self.inst_operands(*iix).iter().zip(regalloc.inst_allocs(*iix)) {
+                         let def = op.kind() == OperandKind::Def;
+-                        if a.as_reg() == Some(to) || (def && a.as_stack() == Some(slot)) {
++                        if def && a.as_stack() == Some(slot) {
+                             return None;
+                         }
++                        if let Some(r) = a.as_reg() {
++                            touched.add(r);
++                        }
+                         overwritten |= def && a.as_reg() == Some(reg);
+                     }
+                 }
+                 InstOrEdit::Edit(Edit::Move { from, to: dst }) => {
+-                    if from.as_reg() == Some(to)
+-                        || dst.as_reg() == Some(to)
+-                        || dst.as_stack() == Some(slot)
+-                    {
++                    if dst.as_stack() == Some(slot) {
+                         return None;
+                     }
++                    for r in [from.as_reg(), dst.as_reg()].into_iter().flatten() {
++                        touched.add(r);
++                    }
+                     overwritten |= dst.as_reg() == Some(reg);
+                 }
+             }
+         }
+-        (overwritten && to != reg).then_some(to)
++        if !overwritten || to == reg {
++            return None;
++        }
++        let end = k + 1 + len;
++        if !touched.contains(to) && !taken(to) {
++            return Some((end, to));
++        }
++        if free_window == 0 {
++            return None;
++        }
++        // Another register that nothing uses until the reload, and that is
++        // written before it is read after it.
++        for item in items[end + 1..].iter().take(NEXT_DEF) {
++            match item {
++                InstOrEdit::Inst(iix) => {
++                    if self.clobbers.contains_key(iix) {
++                        return None;
++                    }
++                    let allocs = regalloc.inst_allocs(*iix);
++                    let ops = self.inst_operands(*iix).iter().zip(allocs);
++                    for (op, a) in ops.clone() {
++                        if op.kind() == OperandKind::Use
++                            && let Some(r) = a.as_reg()
++                        {
++                            touched.add(r);
++                        }
++                    }
++                    for (op, a) in ops {
++                        if op.kind() == OperandKind::Def
++                            && let Some(r) = a.as_reg()
++                            && r.class() == RegClass::Int
++                            && !touched.contains(r)
++                            && !taken(r)
++                        {
++                            return Some((end, r));
++                        }
++                    }
++                }
++                InstOrEdit::Edit(Edit::Move { from, to }) => {
++                    if let Some(r) = from.as_reg() {
++                        touched.add(r);
++                    }
++                    if let Some(r) = to.as_reg()
++                        && r.class() == RegClass::Int
++                        && !touched.contains(r)
++                        && !taken(r)
++                    {
++                        return Some((end, r));
++                    }
++                }
++            }
++        }
++        None
+     }
+ 
+     /// greent patch: a later edit in `items` that spills an integer register
