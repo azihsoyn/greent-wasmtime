@@ -1,0 +1,347 @@
+diff --git a/cranelift/codegen/src/jump_thread.rs b/cranelift/codegen/src/jump_thread.rs
+index 67a7066..4292469 100644
+--- a/cranelift/codegen/src/jump_thread.rs
++++ b/cranelift/codegen/src/jump_thread.rs
+@@ -8,6 +8,10 @@
+ //!
+ //! A small block holds only `iconst`s and a `jump` or `brif`. Off with
+ //! `GREENT_CRANELIFT_JUMP_THREADING=0`.
++//!
++//! One that ends in a `jump` may also hold `select`s on its parameters. Jumps
++//! that pass constants for these are threaded, and the `select`s go away. Off
++//! with `GREENT_CRANELIFT_THREAD_SELECT=0`.
+ 
+ use crate::cursor::{Cursor, FuncCursor};
+ use crate::ir::{
+@@ -19,6 +23,8 @@ use crate::{FxHashMap, FxHashSet};
+ 
+ /// At most this many `iconst`s in a block that is threaded through.
+ const MAX_CONSTS: usize = 4;
++/// At most this many `select`s.
++const MAX_SELECTS: usize = 2;
+ /// Rounds over the function; each round threads every jump once.
+ const MAX_ROUNDS: usize = 8;
+ 
+@@ -33,6 +39,17 @@ fn enabled() -> bool {
+     }
+ }
+ 
++#[cfg(feature = "std")]
++fn selects_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_THREAD_SELECT").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn selects_enabled() -> bool {
++    true
++}
++
+ /// Blocks reachable from the entry. Earlier rounds leave unreachable blocks
+ /// behind, and their uses must not keep a block from being threaded.
+ fn reachable(func: &Function) -> FxHashSet<crate::ir::Block> {
+@@ -86,6 +103,8 @@ struct Small {
+     /// to its targets (Wasm's `local.tee` before a `br_if`).
+     chain: Vec<Inst>,
+     test: Option<(Value, bool)>,
++    /// The block's `select`s, and the parameter that each one tests.
++    selects: Vec<(Inst, Value)>,
+ }
+ 
+ fn small_block(
+@@ -141,6 +160,7 @@ fn small_block(
+         test = Some((v, neg));
+     }
+     let mut consts = Vec::new();
++    let mut selects = Vec::new();
+     for inst in func.layout.block_insts(block) {
+         if inst == term {
+             break;
+@@ -157,10 +177,27 @@ fn small_block(
+             {
+                 consts.push(inst)
+             }
++            // `select`s that test a parameter, in a block that ends in a
++            // `jump`: a copy where the parameter is a constant is one of the
++            // two values.
++            InstructionData::Ternary {
++                opcode: Opcode::Select,
++                args: [c, ..],
++            } if test.is_none()
++                && selects.len() < MAX_SELECTS
++                && selects_enabled()
++                && !elsewhere.contains(&func.dfg.first_result(inst)) =>
++            {
++                let c = func.dfg.resolve_aliases(c);
++                if !func.dfg.block_params(block).contains(&c) {
++                    return None;
++                }
++                selects.push((inst, c));
++            }
+             _ => return None,
+         }
+     }
+-    Some(Small { term, consts, chain, test })
++    Some(Small { term, consts, chain, test, selects })
+ }
+ 
+ fn values_of(call: &BlockCall, func: &Function) -> Option<Vec<Value>> {
+@@ -206,7 +243,7 @@ pub fn do_jump_threading(func: &mut Function) -> bool {
+             if target == pred || Some(target) == entry {
+                 continue;
+             }
+-            let Some(Small { term, consts, chain, test }) = small_block(func, target, &elsewhere) else {
++            let Some(Small { term, consts, chain, test, selects }) = small_block(func, target, &elsewhere) else {
+                 continue;
+             };
+             let Some(args) = values_of(&destination, func) else {
+@@ -220,6 +257,9 @@ pub fn do_jump_threading(func: &mut Function) -> bool {
+                 .copied()
+                 .zip(args)
+                 .collect();
++            if selects.iter().any(|(_, c)| constant(func, map[c]).is_none()) {
++                continue;
++            }
+             let mut pos = FuncCursor::new(func).at_inst(jump);
+             for c in &consts {
+                 let InstructionData::UnaryImm { imm, .. } = pos.func.dfg.insts[*c] else {
+@@ -230,7 +270,7 @@ pub fn do_jump_threading(func: &mut Function) -> bool {
+                 let new = pos.ins().iconst(ty, imm);
+                 map.insert(old, new);
+             }
+-            for &i in chain.iter().rev() {
++            for &i in selects.iter().map(|(i, _)| i).chain(chain.iter().rev()) {
+                 let old = pos.func.dfg.first_result(i);
+                 let copy = pos.func.dfg.clone_inst(i);
+                 let args: Vec<_> = pos
+diff --git a/cranelift/filetests/filetests/isa/aarch64/jump-thread-select.clif b/cranelift/filetests/filetests/isa/aarch64/jump-thread-select.clif
+new file mode 100644
+index 0000000..0034063
+--- /dev/null
++++ b/cranelift/filetests/filetests/isa/aarch64/jump-thread-select.clif
+@@ -0,0 +1,134 @@
++test compile precise-output
++set opt_level=speed
++target aarch64
++
++;; greent patch: a block that only passes on a `select` of its parameters.
++;; Where the tested parameter is a constant, the block is skipped.
++function %zero(i32, i32, i32) -> i32 {
++block0(v0: i32, v1: i32, v2: i32):
++    brif v2, block4(v1), block5
++
++block5:
++    brif v0, block1, block2
++
++block1:
++    v3 = iadd v0, v1
++    jump block3(v3, v0)
++
++block2:
++    v4 = iconst.i32 0
++    jump block3(v4, v1)
++
++block3(v5: i32, v6: i32):
++    v7 = select v5, v5, v6
++    jump block4(v7)
++
++block4(v8: i32):
++    v9 = imul v8, v8
++    return v9
++}
++
++; VCode:
++; block0:
++;   cbnz w2, label1 ; b label2
++; block1:
++;   b label6
++; block2:
++;   cbnz w0, label4 ; b label3
++; block3:
++;   b label6
++; block4:
++;   add w8, w0, w1
++;   b label5
++; block5:
++;   subs wzr, w8, wzr
++;   csel x1, x8, x0, ne
++;   b label6
++; block6:
++;   madd w0, w1, w1, wzr
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   cbnz w2, #0x14
++; block1: ; offset 0x4
++;   cbz w0, #0x14
++; block2: ; offset 0x8
++;   add w8, w0, w1
++; block3: ; offset 0xc
++;   cmp w8, wzr
++;   csel x1, x8, x0, ne
++; block4: ; offset 0x14
++;   mul w0, w1, w1
++;   ret
++
++;; The second `select` tests a value that is not a parameter: nothing changes.
++function %other(i32, i32, i32) -> i32 {
++block0(v0: i32, v1: i32, v2: i32):
++    brif v2, block4(v1), block5
++
++block5:
++    brif v0, block1, block2
++
++block1:
++    v3 = iadd v0, v1
++    jump block3(v3, v0)
++
++block2:
++    v4 = iconst.i32 0
++    jump block3(v4, v1)
++
++block3(v5: i32, v6: i32):
++    v7 = select v5, v5, v6
++    v8 = select v1, v7, v5
++    jump block4(v8)
++
++block4(v9: i32):
++    v10 = imul v9, v9
++    return v10
++}
++
++; VCode:
++; block0:
++;   cbnz w2, label1 ; b label2
++; block1:
++;   b label6
++; block2:
++;   cbnz w0, label4 ; b label3
++; block3:
++;   movz w7, #0
++;   mov x0, x1
++;   b label5
++; block4:
++;   add w7, w0, w1
++;   b label5
++; block5:
++;   subs wzr, w7, wzr
++;   csel x0, x7, x0, ne
++;   subs wzr, w1, wzr
++;   csel x1, x0, x7, ne
++;   b label6
++; block6:
++;   madd w0, w1, w1, wzr
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   cbnz w2, #0x28
++; block1: ; offset 0x4
++;   cbnz w0, #0x14
++; block2: ; offset 0x8
++;   mov w7, #0
++;   mov x0, x1
++;   b #0x18
++; block3: ; offset 0x14
++;   add w7, w0, w1
++; block4: ; offset 0x18
++;   cmp w7, wzr
++;   csel x0, x7, x0, ne
++;   cmp w1, wzr
++;   csel x1, x0, x7, ne
++; block5: ; offset 0x28
++;   mul w0, w1, w1
++;   ret
++
+diff --git a/cranelift/filetests/filetests/runtests/jump-thread-select.clif b/cranelift/filetests/filetests/runtests/jump-thread-select.clif
+new file mode 100644
+index 0000000..ed973e0
+--- /dev/null
++++ b/cranelift/filetests/filetests/runtests/jump-thread-select.clif
+@@ -0,0 +1,85 @@
++test interpret
++test run
++set opt_level=speed
++target aarch64
++target x86_64
++target s390x
++target riscv64
++
++;; greent patch: jumps with constants through a block with `select`s.
++
++function %two(i32, i32, i32) -> i32 {
++block0(v0: i32, v1: i32, v2: i32):
++    v3 = iconst.i32 0
++    v4 = iconst.i32 7
++    br_table v0, block5, [block1, block2, block6]
++
++block1:
++    jump block3(v3, v1)
++
++block2:
++    jump block3(v4, v2)
++
++block5:
++    jump block3(v1, v2)
++
++block6:
++    jump block4(v1, v2)
++
++block3(v5: i32, v6: i32):
++    v7 = iconst.i32 100
++    v8 = select v5, v5, v6
++    v9 = select v5, v7, v8
++    jump block4(v8, v9)
++
++block4(v10: i32, v11: i32):
++    v12 = iconst.i32 1000
++    v13 = imul v11, v12
++    v14 = iadd v10, v13
++    return v14
++}
++; run: %two(0, 5, 6) == 5005
++; run: %two(1, 5, 6) == 100007
++; run: %two(2, 5, 6) == 6005
++; run: %two(3, 5, 6) == 100005
++; run: %two(3, 0, 6) == 6006
++
++;; The block's parameters come from its own `select` one iteration before, and
++;; are swapped on the way.
++function %loop(i32, i32) -> i32 {
++block0(v0: i32, v1: i32):
++    v2 = iconst.i32 0
++    v3 = iconst.i32 1
++    brif v1, block1(v2, v0, v2), block2(v0, v2)
++
++block1(v4: i32, v5: i32, v6: i32):
++    v7 = select v4, v5, v4
++    v8 = select v4, v4, v5
++    jump block5(v7, v8, v6)
++
++block5(v20: i32, v21: i32, v22: i32):
++    v23 = iadd v20, v22
++    jump block2(v21, v23)
++
++block2(v9: i32, v10: i32):
++    v11 = iadd v10, v9
++    v12 = isub v9, v3
++    v13 = icmp ugt v12, v3
++    brif v13, block3, block4
++
++block3:
++    v14 = band v12, v3
++    brif v14, block6, block7
++
++block6:
++    jump block1(v2, v12, v11)
++
++block7:
++    jump block1(v12, v2, v11)
++
++block4:
++    return v11
++}
++; run: %loop(5, 0) == 14
++; run: %loop(5, 1) == 14
++; run: %loop(3, 1) == 5
