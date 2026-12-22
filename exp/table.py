@@ -1,9 +1,9 @@
-"""Sightglass: moves between registers that a renaming makes unneeded are removed, over 8 code layouts (all code moved, and each
+"""Sightglass: last uses of loop variables before their next values, and conditional branches back, over 8 code layouts (all code moved, and each
 function moved by its own amount)."""
 import filecmp, json, math, os, random, statistics as st, subprocess, tempfile, time
 G, SG = os.environ["SGBIN"], os.environ["SIGHTGLASS"] + "/benchmarks/"
-T = "GREENT_CRANELIFT_RENAME_MOVES"
-V = {"off": {T: "0"}, "off again": {T: "0"}, "on": {}}
+U, B = "GREENT_CRANELIFT_EARLY_USES", "GREENT_CRANELIFT_BACK_BRANCH"
+V = {"off": {U: "0", B: "0"}, "uses": {B: "0"}, "branch": {U: "0"}, "both": {}}
 # These use tail calls, which the runner does not enable with LLVM.
 NO_LLVM = ("ocaml", "hoot")
 P, ROUNDS, SHARD = range(int(os.environ.get("LAYOUTS", "8"))), int(os.environ.get("ROUNDS", "5")), int(os.environ.get("SHARD", "1"))

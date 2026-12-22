@@ -58,8 +58,8 @@ jobs:
       - name: Vendor patched wasmtime
         run: |
           git submodule update --init --depth 1 vendor/wasmtime-src
-          git -C vendor/wasmtime-src fetch -q --depth 1 origin 5339497a2b24f6712e52018579e33bc0f2406303
-          git -C vendor/wasmtime-src checkout -q 5339497a2b24f6712e52018579e33bc0f2406303
+          git -C vendor/wasmtime-src fetch -q --depth 1 origin 0dc7d4597802b7bfbf827b5f89687986e06f98de
+          git -C vendor/wasmtime-src checkout -q 0dc7d4597802b7bfbf827b5f89687986e06f98de
           git -C vendor/wasmtime-src apply ../../exp/gap.patch
 
       - name: Build the runners
@@ -164,14 +164,13 @@ jobs:
           # The vendored code on main, then the measurement patch.
           git -C vendor/wasmtime-src fetch -q --depth 1 origin 0dc7d4597802b7bfbf827b5f89687986e06f98de
           git -C vendor/wasmtime-src checkout -q 0dc7d4597802b7bfbf827b5f89687986e06f98de
+          if [ "$(uname -m)" = x86_64 ]; then layout="shift jitter"; else layout=gap; fi
+          for p in $layout loop-moves; do git -C vendor/wasmtime-src apply "../../exp/$p.patch"; done
 
       - name: Build the runners
         if: steps.cpu.outputs.v3 == 'true'
         run: |
           (cd exp/sg && cargo build --release --locked)
-
-      - name: Download Wasmer
-        run: bash exp/wasmer/setup.sh
 
       - name: Measure Sightglass
         if: steps.cpu.outputs.v3 == 'true'
@@ -180,4 +179,4 @@ jobs:
           set -o pipefail
           git clone -q https://github.com/bytecodealliance/sightglass.git "$RUNNER_TEMP/sightglass"
           git -C "$RUNNER_TEMP/sightglass" checkout -q f0d2040f4b1c521be5b763241f5c3b1146efff97
-          SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass" python3 exp/measure.py | tee -a "$GITHUB_STEP_SUMMARY"
+          SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass" LAYOUTS=8 ROUNDS=4 python3 exp/table.py | tee -a "$GITHUB_STEP_SUMMARY"
