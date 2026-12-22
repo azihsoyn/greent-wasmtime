@@ -804,6 +804,36 @@ Sightglass を、GitHub の arm64 16 台、コードの位置 8 通りで測っ�
 - コンパイルの時間は +0.88 ± 0.21%（同じ設定どうしで +0.27 ± 0.26%）。
 - 両端が別のブロックにある移動は残る。hashset の重い関数にあるのは、そういう移動だけだった。
 
+## 命令の並び順を CPU に合わせる（arm64、2026-12-23）
+
+`patches/wasmtime-schedule-for.patch` で Cranelift に設定 `schedule_for`（`generic`・`neoverse_n2`・`neoverse_v3`）を足し、greent が動いている CPU に合わせて指定する（`src/cpu.rs`）。siphash と xchacha20 では、greent と Wasmer が実行する命令の数はほぼ同じなのに、siphash は Neoverse-N2 で 9.9%、xchacha20 は V3 で 6.7% 遅かった。一方の CPU で速い並びはもう一方で遅いので、全部の CPU で同じ並びにすると、効果の一部しか得られなかった（上の「計算だけのループで、待たれている命令を先に置く」の節）。
+
+| | 刻み | ループの外 | 同時に持つ値が 10 個を超えるブロック |
+| --- | ---: | --- | --- |
+| `generic` | 2 サイクル | 対象外 | 並びを変えない |
+| `neoverse_n2` | 1 サイクル | 対象（16 命令以上、メモリを使う命令が 8 分の 1 以下） | 並びを変えない |
+| `neoverse_v3` | 2 サイクル | 対象外 | 3 サイクル刻み |
+
+Sightglass を、GitHub の arm64、コードの位置 8 通りで測った。実行時間の変化（%、± は台の間の標準誤差）:
+
+| | N2 で `neoverse_n2`（19 台） | V3 で `neoverse_v3`（1 台） |
+| --- | ---: | ---: |
+| siphash | −7.18 ± 0.04 | +0.05 |
+| xchacha20 | +0.02 ± 0.03 | −6.42 |
+| 29 本の平均 | −0.27 ± 0.02 | −0.27 |
+
+- xchacha20 は、その前に V3 の 5 台で同じ機械語を測ったときも −6.34 ± 0.03% だった。
+- 逆の CPU では遅くなる。`neoverse_n2` を V3 で使うと siphash が 3.6%、`neoverse_v3` を N2 で使うと xchacha20 が 8.1% 遅い。
+- `neoverse_v3` で `generic` と機械語が変わるのは、xchacha20・rust-json・starlingmonkey だけ。この計測では、機械語が同じプログラムでも `generic` と N2 で最大 1.1%、V3 で最大 1.8% の差が出た（hoot-earley-boyer と kotlin-richards。2 つの設定で同じだけ動いた）。この大きさの差からは、並び順の効果は分からない。
+- `neoverse_n2` のコンパイルの時間は +0.61 ± 0.11%（同じ設定どうしで +0.14 ± 0.20%）。
+
+greent の選び方:
+
+- arm64 の Linux では、CPU の識別番号を `/sys/devices/system/cpu/cpu0/regs/identification/midr_el1` から 1 回だけ読む。Neoverse-N2（Azure Cobalt 100 も含む）と V3 なら、それぞれの並びにする。ほかの CPU や OS、ファイルが無い環境では、今までと同じ `generic`。
+- `GREENT_CPU` か `Options::cpu` で、`host`・`generic`・`neoverse-n2`・`neoverse-v3` を指定できる。別のマシンでも同じ機械語を作れるので、不具合を調べるときに使う。
+- `Program::precompile` は、指定が無ければ `generic` にする。別の CPU で動くかもしれないため。
+- どの設定でもコードの動作は同じで、どの CPU でも動く。コンパイル結果のキャッシュは設定ごとに分かれる。
+
 ## 小さい関数が 2 KiB の境目をまたがないようにする（arm64、2026-12-22）
 
 `patches/wasmtime-page-fit.patch`、`GREENT_CRANELIFT_PAGE_FIT`（`=0` で切れる）。Neoverse-V3 では、hashset の時間がコードの置き場所で変わる。64 バイトずつずらした 256 通りで測ると、5 台とも同じ 16 か所が遅く（約 1,200 万サイクルに対して 1,320〜1,380 万）、2 KiB ごとに繰り返していた。遅い場所では、ある関数のよく使う部分が 2 KiB の倍数の境目をまたぎ、分岐の予測の外れが 1 回の実行で約 9 万回から 13〜16 万回に増える。greent が作るコードは、その遅い場所に当たっていた。

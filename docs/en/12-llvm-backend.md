@@ -804,6 +804,36 @@ Sightglass on 16 arm64 GitHub runners, over 8 code positions. Change in run time
 - Compile time: +0.88 ± 0.21% (same setting twice: +0.27 ± 0.26%).
 - Moves whose two ends are in different blocks stay. hashset's hottest functions have only those.
 
+## The order of instructions depends on the CPU (arm64, 2026-12-23)
+
+`patches/wasmtime-schedule-for.patch` adds the Cranelift setting `schedule_for` (`generic`, `neoverse_n2`, `neoverse_v3`), and greent sets it for the CPU it runs on (`src/cpu.rs`). In siphash and xchacha20, greent and Wasmer run about the same number of instructions, but greent was 9.9% slower in siphash on Neoverse-N2 and 6.7% slower in xchacha20 on V3. The order that helps one of them slows the other CPU down, so with one order for all CPUs only a small part of the gain was possible (see "In loops that only compute, what others wait for comes first" above).
+
+| | step | outside loops too | blocks that keep more than 10 values |
+| --- | ---: | --- | --- |
+| `generic` | 2 cycles | no | keep their order |
+| `neoverse_n2` | 1 cycle | yes, from 16 instructions, at most one in 8 using memory | keep their order |
+| `neoverse_v3` | 2 cycles | no | 3 cycles per step |
+
+Sightglass on arm64 GitHub runners, over 8 code positions. Change in run time (%, ± is the standard error between runners):
+
+| | `neoverse_n2` on N2 (19 runners) | `neoverse_v3` on V3 (1 runner) |
+| --- | ---: | ---: |
+| siphash | −7.18 ± 0.04 | +0.05 |
+| xchacha20 | +0.02 ± 0.03 | −6.42 |
+| mean of 29 programs | −0.27 ± 0.02 | −0.27 |
+
+- An earlier run with 5 V3 runners gave −6.34 ± 0.03% for xchacha20 with the same machine code.
+- On the wrong CPU they cost time: siphash takes 3.6% more on V3 with `neoverse_n2`, and xchacha20 8.1% more on N2 with `neoverse_v3`.
+- With `neoverse_v3` only the code of xchacha20, rust-json and starlingmonkey differs from `generic`. Programs with the same code still differed from `generic` by up to 1.1% on N2 and 1.8% on V3 in this run, by the same amount with both settings (hoot-earley-boyer, kotlin-richards), so changes of that size say nothing about the order.
+- Compile time with `neoverse_n2`: +0.61 ± 0.11% (same setting twice: +0.14 ± 0.20%).
+
+How greent chooses:
+
+- On arm64 Linux it reads the CPU's id register from `/sys/devices/system/cpu/cpu0/regs/identification/midr_el1`, once. Neoverse-N2 (also in Azure Cobalt 100) and V3 get their order. Every other CPU and system, or one where the file is missing, gets `generic`, the order from before.
+- `GREENT_CPU` or `Options::cpu` choose by hand: `host`, `generic`, `neoverse-n2` or `neoverse-v3`. This makes the same machine code on another machine, to look into a bug report.
+- `Program::precompile` uses `generic` unless told otherwise, as the code may run on another CPU.
+- The code does the same with every setting and runs on every CPU. The cache of compiled code keeps the settings apart.
+
 ## Small functions do not cross a multiple of 2 KiB (arm64, 2026-12-22)
 
 `patches/wasmtime-page-fit.patch`, `GREENT_CRANELIFT_PAGE_FIT` (`=0` turns it off). On Neoverse-V3, hashset's time depends on where its code is. In 256 positions, 64 bytes apart, the same 16 were slow on all five runners (13.2 to 13.8 million cycles instead of about 12.0 million), and they repeat every 2 KiB. In those positions the hot part of one function crosses a multiple of 2 KiB, and the CPU mispredicts more branches: 130,000 to 160,000 per run instead of about 90,000. The code greent made was in one of them.
