@@ -748,6 +748,26 @@ keccak's computation is one block of 4,710 instructions. Its estimated dependenc
 - It is slower on N2. Looking 20 ahead adds 18 `mov`s and is slower than looking 80 ahead, which adds 36, so the number of instructions alone does not explain it. The reason is not known. The gain on V3 is larger, so it was adopted.
 - At first it was done in every block. starlingmonkey then took +0.55 ± 0.20% on 5 V3 runners (against the mean of the same setting twice), which could not be put down to noise, so it was limited to long blocks. Of the 29 programs in Sightglass's default suite only keccak's machine code changes, and it is the code measured in the table above.
 
+## Moving a value back to a register outside the loop (not kept, 2026-12-22)
+
+When Cranelift's register allocator (regalloc2) splits a value's live range, it cuts the parts after the last use and before the first one off into a range of their own, which may get another register. If the last use is inside a loop and the value is needed again in the next iteration, this puts a `mov`, or a spill and a reload, into every iteration. The inner loop of a sieve compiled by Ayu had 9 instructions, some of them moving values between registers; cutting outside the loop instead leaves 7.
+
+Three forms, on arm64 and x86_64 GitHub runners. Change in run time on N2 (%, 9 runners each, over 8 code positions, ± is the standard error between runners):
+
+| | cut after and before the loop | only if the range covers the whole loop | also cut the start again at every split |
+| --- | ---: | ---: | ---: |
+| hashset | −0.92 ± 0.04 | −0.78 ± 0.03 | −0.92 ± 0.04 |
+| hash3 | +1.44 ± 0.04 | −0.57 ± 0.03 | −0.59 ± 0.04 |
+| java-navier-stokes | +1.24 ± 0.04 | +1.24 ± 0.03 | +1.02 ± 0.02 |
+| tinygo-regex | +0.02 ± 0.03 | +0.85 ± 0.05 | −0.03 ± 0.05 |
+| switch | +0.82 ± 0.24 | +0.65 ± 0.30 | +0.98 ± 0.34 |
+| mean of 26 programs | +0.06 ± 0.02 | +0.06 ± 0.02 | +0.01 ± 0.02 |
+
+- On V3 (one runner each) hash3 is 2.5% faster with the third form, but hashset is 2 to 3% slower with all three. The mean changes by +0.26, −0.04 and +0.12%.
+- On x86_64 (8 runners each) the mean of the third form is −0.06 ± 0.22%.
+- java-navier-stokes is slower with the third form even though none of its innermost loops got longer. Why was not found.
+- No form makes the suite faster and each makes some programs slower, so none was adopted. The prototype is `exp/trim-outside-loops.patch` on the `exp-runtimes` branch.
+
 ## A multiply by 2^k + 1 as one add (arm64, 2026-12-22)
 
 `patches/wasmtime-mul-add.patch`, `GREENT_CRANELIFT_MUL_ADD` (`=0` turns it off). A multiply by 2^k + 1, such as 3, 5, 9 or 17, is now `add w0, w0, w0, lsl #3` instead of `mov w1, #9` and `mul w0, w0, w1`, as LLVM does it. Sightglass's hashset multiplies by 9 in its hash.
