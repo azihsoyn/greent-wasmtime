@@ -136,6 +136,7 @@ jobs:
       - id: cpu
         run: |
           lscpu | grep 'Model name'
+          cat /sys/devices/system/cpu/cpu0/regs/identification/midr_el1
           echo "v3=true" >> "$GITHUB_OUTPUT"
 
       - if: steps.cpu.outputs.v3 == 'true'
@@ -161,9 +162,9 @@ jobs:
         run: |
           git submodule update --init --depth 1 vendor/wasmtime-src
           # The vendored code on main, then the measurement patch.
-          git -C vendor/wasmtime-src fetch -q --depth 1 origin 95db8595fbf1f4f810869d5ddd68609b9f8bd288
-          git -C vendor/wasmtime-src checkout -q 95db8595fbf1f4f810869d5ddd68609b9f8bd288
-          git -C vendor/wasmtime-src apply ../../exp/sched-cpu.patch
+          git -C vendor/wasmtime-src fetch -q --depth 1 origin 91ad7da978f8c34d71a529d5a62612ca244b84b2
+          git -C vendor/wasmtime-src checkout -q 91ad7da978f8c34d71a529d5a62612ca244b84b2
+          git -C vendor/wasmtime-src apply ../../exp/gap-fit.patch
 
       - name: Build the runners
         if: steps.cpu.outputs.v3 == 'true'

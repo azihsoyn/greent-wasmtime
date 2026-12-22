@@ -1,12 +1,8 @@
-"""Sightglass: other orders of the instructions in code that only computes, over 8 code layouts, of which 0 is what
-greent makes (all code moved, and each function moved by its own amount)."""
+"""Sightglass: instructions ordered for Neoverse N2 and V3, over 8 code layouts, of which 0 is what greent makes
+(all code moved, and each function moved by its own amount)."""
 import filecmp, json, math, os, random, statistics as st, subprocess, tempfile, time
 G, SG = os.environ["SGBIN"], os.environ["SIGHTGLASS"] + "/benchmarks/"
-F = "GREENT_CRANELIFT_SCHEDULE_"
-V = {
-    "off": {}, "off again": {}, "loop 1": {F + "STEP": "1"}, "all 1": {F + "STEP": "1", F + "ALL": "1"},
-    "any 1": {F + "STEP": "1", F + "LIVE": "99"}, "any 2": {F + "LIVE": "99"}, "any 3": {F + "STEP": "3", F + "LIVE": "99"},
-}
+V = {"off": {}, "off again": {}, "n2": {"SG_CPU": "neoverse_n2"}, "v3": {"SG_CPU": "neoverse_v3"}}
 # These use tail calls, which the runner does not enable with LLVM.
 NO_LLVM = ("ocaml", "hoot")
 P, ROUNDS, SHARD = range(int(os.environ.get("LAYOUTS", "8"))), int(os.environ.get("ROUNDS", "5")), int(os.environ.get("SHARD", "1"))
