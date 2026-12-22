@@ -34,7 +34,7 @@ jobs:
       fail-fast: false
       matrix:
         # Several runners, so both CPU kinds (Neoverse-N2 and V3) are likely to show up.
-        n: [1, 2, 3, 4, 5, 6, 7, 8]
+        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 120
     env:
@@ -58,8 +58,8 @@ jobs:
       - name: Vendor patched wasmtime
         run: |
           git submodule update --init --depth 1 vendor/wasmtime-src
-          git -C vendor/wasmtime-src fetch -q --depth 1 origin a13575f2fc1ba9c9f5727eb9d2cd89e414d1cdeb
-          git -C vendor/wasmtime-src checkout -q a13575f2fc1ba9c9f5727eb9d2cd89e414d1cdeb
+          git -C vendor/wasmtime-src fetch -q --depth 1 origin 5339497a2b24f6712e52018579e33bc0f2406303
+          git -C vendor/wasmtime-src checkout -q 5339497a2b24f6712e52018579e33bc0f2406303
           git -C vendor/wasmtime-src apply ../../exp/gap.patch
 
       - name: Build the runners
