@@ -1,0 +1,844 @@
+diff --git a/cranelift/codegen/src/context.rs b/cranelift/codegen/src/context.rs
+index 30dde80..a29cfce 100644
+--- a/cranelift/codegen/src/context.rs
++++ b/cranelift/codegen/src/context.rs
+@@ -202,6 +202,8 @@ impl Context {
+ 
+         if opt_level != OptLevel::None {
+             self.egraph_pass(isa, ctrl_plane)?;
++            // greent patch: old values of loop variables before new ones (`early_uses.rs`).
++            crate::early_uses::do_early_uses(&mut self.func, &self.domtree);
+             // greent patch: shared addends (`share_addend.rs`).
+             if matches!(
+                 isa.triple().architecture,
+diff --git a/cranelift/codegen/src/early_uses.rs b/cranelift/codegen/src/early_uses.rs
+new file mode 100644
+index 0000000..f0141a2
+--- /dev/null
++++ b/cranelift/codegen/src/early_uses.rs
+@@ -0,0 +1,187 @@
++//! greent patch (on unless `GREENT_CRANELIFT_EARLY_USES=0`): in a loop, puts
++//! the last uses of a loop variable before the instruction that computes its
++//! next value.
++//!
++//! If the next value is there while the old one is still needed, the two need
++//! different registers, and the end of the loop moves one to the other. Only
++//! instructions without effects move, to just before the next value.
++
++use crate::dominator_tree::DominatorTree;
++use crate::inst_predicates::is_pure_for_egraph;
++use crate::ir::{Block, Function, Inst, Opcode, Value, ValueDef};
++use alloc::vec::Vec;
++use cranelift_entity::SecondaryMap;
++
++/// The most instructions to move for one loop variable.
++const MAX_MOVED: usize = 6;
++
++/// A loop variable whose next value `block` computes, with `next`.
++struct Candidate {
++    block: Block,
++    param: Value,
++    next: Inst,
++}
++
++/// Where the values that matter are used.
++struct Uses {
++    /// An index into `lists` plus one, or 0.
++    index: SecondaryMap<Value, u32>,
++    lists: Vec<Vec<Inst>>,
++}
++
++impl Uses {
++    fn get(&self, v: Value) -> &[Inst] {
++        match self.index[v] {
++            0 => &[],
++            i => &self.lists[i as usize - 1],
++        }
++    }
++
++    fn want(&mut self, v: Value) {
++        if self.index[v] == 0 {
++            self.lists.push(Vec::new());
++            self.index[v] = self.lists.len() as u32;
++        }
++    }
++}
++
++/// Runs after the egraph pass, which makes the order.
++pub(crate) fn do_early_uses(func: &mut Function, domtree: &DominatorTree) {
++    if !enabled() {
++        return;
++    }
++    let mut candidates: Vec<Candidate> = Vec::new();
++    for block in func.layout.blocks() {
++        let Some(end) = func.layout.last_inst(block) else {
++            continue;
++        };
++        let dfg = &func.dfg;
++        for to in dfg.insts[end].branch_destination(&dfg.jump_tables, &dfg.exception_tables) {
++            let header = to.block(&dfg.value_lists);
++            if !domtree.block_dominates(header, block) {
++                continue;
++            }
++            let params = dfg.block_params(header);
++            for (&param, arg) in params.iter().zip(to.args(&dfg.value_lists)) {
++                if let Some(v) = arg.as_value()
++                    && let ValueDef::Result(next, _) = dfg.value_def(v)
++                    && func.layout.inst_block(next) == Some(block)
++                {
++                    candidates.push(Candidate { block, param, next });
++                }
++            }
++        }
++    }
++    if candidates.is_empty() {
++        return;
++    }
++    let mut uses = Uses {
++        index: SecondaryMap::new(),
++        lists: Vec::new(),
++    };
++    for c in &candidates {
++        uses.want(c.param);
++        // What may move with a use.
++        let mut i = Some(c.next);
++        while let Some(inst) = i {
++            if may_merge(func.dfg.insts[inst].opcode()) {
++                uses.want(func.dfg.first_result(inst));
++            }
++            i = func.layout.next_inst(inst);
++        }
++    }
++    for block in func.layout.blocks() {
++        for inst in func.layout.block_insts(block) {
++            for v in func.dfg.inst_values(inst) {
++                if let Some(i) = uses.index[v].checked_sub(1) {
++                    uses.lists[i as usize].push(inst);
++                }
++            }
++        }
++    }
++    let mut moved: Vec<Inst> = Vec::new();
++    for c in &candidates {
++        moved.clear();
++        if collect(func, domtree, &uses, c, c.param, &mut moved) && !moved.is_empty() {
++            moved.sort_by(|&a, &b| func.layout.pp_cmp(a, b));
++            for &inst in &moved {
++                func.layout.remove_inst(inst);
++                func.layout.insert_inst(inst, c.next);
++            }
++        }
++    }
++}
++
++/// Instructions that become part of the one that uses their result, so that
++/// their operands are read there.
++fn may_merge(op: Opcode) -> bool {
++    use Opcode::*;
++    matches!(op, Icmp | Fcmp | Uextend | Sextend | Ireduce | Ishl | Ushr | Rotl)
++}
++
++/// Adds the instructions after the next value that use `v` to `moved`.
++/// Returns whether all of them can move.
++fn collect(
++    func: &Function,
++    domtree: &DominatorTree,
++    uses: &Uses,
++    c: &Candidate,
++    v: Value,
++    moved: &mut Vec<Inst>,
++) -> bool {
++    for &inst in uses.get(v) {
++        let Some(block) = func.layout.inst_block(inst) else {
++            return false;
++        };
++        if block != c.block {
++            // Needed after this block, unless it is only on the way here.
++            if domtree.block_dominates(c.block, block) {
++                return false;
++            }
++            continue;
++        }
++        if func.layout.pp_cmp(inst, c.next).is_lt() || moved.contains(&inst) {
++            continue;
++        }
++        if inst == c.next {
++            continue;
++        }
++        if !add(func, c, inst, moved) {
++            return false;
++        }
++        if may_merge(func.dfg.insts[inst].opcode())
++            && !collect(func, domtree, uses, c, func.dfg.first_result(inst), moved)
++        {
++            return false;
++        }
++    }
++    true
++}
++
++/// Adds an instruction and what it needs that is not before the next value.
++fn add(func: &Function, c: &Candidate, inst: Inst, moved: &mut Vec<Inst>) -> bool {
++    if inst == c.next || moved.len() >= MAX_MOVED || !is_pure_for_egraph(func, inst) {
++        return false;
++    }
++    moved.push(inst);
++    func.dfg.inst_values(inst).all(|v| {
++        let ValueDef::Result(def, _) = func.dfg.value_def(v) else {
++            return true;
++        };
++        func.layout.inst_block(def) != Some(c.block)
++            || func.layout.pp_cmp(def, c.next).is_lt()
++            || moved.contains(&def)
++            || add(func, c, def, moved)
++    })
++}
++
++#[cfg(feature = "std")]
++fn enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_EARLY_USES").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn enabled() -> bool {
++    true
++}
+diff --git a/cranelift/codegen/src/egraph/elaborate.rs b/cranelift/codegen/src/egraph/elaborate.rs
+index 4a8d69e..7ab0958 100644
+--- a/cranelift/codegen/src/egraph/elaborate.rs
++++ b/cranelift/codegen/src/egraph/elaborate.rs
+@@ -99,6 +99,8 @@ pub(crate) struct Elaborator<'a> {
+     /// greent patch (off unless `GREENT_CRANELIFT_LICM_MAX_BLOCKS=N`): loops
+     /// with more than N blocks, which nothing is hoisted out of.
+     licm_blocked: Option<SecondaryMap<Loop, bool>>,
++    /// greent patch: the number of blocks of each loop.
++    loop_sizes: SecondaryMap<Loop, u32>,
+ }
+ 
+ /// Sentinel for `Elaborator::loop_stack_index`: this loop is not currently on
+@@ -211,10 +213,26 @@ impl<'a> Elaborator<'a> {
+             ctrl_plane,
+             enable_licm,
+             licm_blocked: None,
++            loop_sizes: SecondaryMap::with_default(0),
+         }
++        .with_loop_sizes()
+         .with_licm_limit()
+     }
+ 
++    /// greent patch: counts the blocks of each loop.
++    fn with_loop_sizes(mut self) -> Self {
++        if keep_in_loop_enabled() {
++            for block in self.func.layout.blocks() {
++                let mut lp = self.loop_analysis.innermost_loop(block);
++                while let Some(l) = lp {
++                    self.loop_sizes[l] += 1;
++                    lp = self.loop_analysis.loop_parent(l);
++                }
++            }
++        }
++        self
++    }
++
+     /// greent patch: an invariant hoisted out of a loop is live, and in a
+     /// large loop usually spilled, across the whole loop, and computed and
+     /// stored on every entry even when only a rarely taken path uses it (an
+@@ -522,6 +540,7 @@ impl<'a> Elaborator<'a> {
+     fn maybe_remat_arg(
+         remat_values: &FxHashSet<Value>,
+         value_to_best_value: &SecondaryMap<Value, BestEntry>,
++        loops: (&LoopAnalysis, &SecondaryMap<Loop, u32>),
+         func: &mut Function,
+         remat_copies: &mut FxHashMap<(Block, Value), Value>,
+         insert_block: Block,
+@@ -538,7 +557,9 @@ impl<'a> Elaborator<'a> {
+         // Elaboration may have cloned the instruction producing `arg`. The
+         // remat set contains original values, so look up the clone's original
+         // best value before checking whether it should be rematerialized.
+-        if arg.in_block != insert_block && remat_values.contains(&value_to_best_value[arg.value].1)
++        if arg.in_block != insert_block
++            && remat_values.contains(&value_to_best_value[arg.value].1)
++            && !keep_in_loop(func, loops, arg, insert_block)
+         {
+             let new_value = match remat_copies.entry((insert_block, arg.value)) {
+                 HashEntry::Occupied(o) => *o.get(),
+@@ -784,6 +805,7 @@ impl<'a> Elaborator<'a> {
+                         if Self::maybe_remat_arg(
+                             &self.remat_values,
+                             &self.value_to_best_value,
++                            (self.loop_analysis, &self.loop_sizes),
+                             &mut self.func,
+                             &mut self.remat_copies,
+                             insert_block,
+@@ -936,6 +958,7 @@ impl<'a> Elaborator<'a> {
+                 Self::maybe_remat_arg(
+                     &self.remat_values,
+                     &self.value_to_best_value,
++                    (self.loop_analysis, &self.loop_sizes),
+                     &mut self.func,
+                     &mut self.remat_copies,
+                     block,
+@@ -1040,3 +1063,39 @@ fn licm_max_blocks() -> u32 {
+ fn licm_max_blocks() -> u32 {
+     0
+ }
++
++/// greent patch (on unless `GREENT_CRANELIFT_KEEP_IN_LOOP=0`): whether to keep
++/// `arg` in a register instead of computing it again in `block`: a logical
++/// operation with a constant from outside of the small loop that `block` is in.
++/// Computing it again would take an instruction in every iteration.
++fn keep_in_loop(
++    func: &Function,
++    (loops, sizes): (&LoopAnalysis, &SecondaryMap<Loop, u32>),
++    arg: &ElaboratedValue,
++    block: Block,
++) -> bool {
++    /// In larger loops, registers are short.
++    const MAX_BLOCKS: u32 = 16;
++    let Some(l) = loops.innermost_loop(block) else {
++        return false;
++    };
++    (1..=MAX_BLOCKS).contains(&sizes[l])
++        && !loops.is_in_loop(arg.in_block, l)
++        && func.dfg.value_def(arg.value).inst().is_some_and(|i| {
++            matches!(
++                func.dfg.insts[i].opcode(),
++                Opcode::Band | Opcode::Bor | Opcode::Bxor
++            )
++        })
++}
++
++#[cfg(feature = "std")]
++fn keep_in_loop_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_KEEP_IN_LOOP").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn keep_in_loop_enabled() -> bool {
++    true
++}
+diff --git a/cranelift/codegen/src/jump_thread.rs b/cranelift/codegen/src/jump_thread.rs
+index 67a7066..4292469 100644
+--- a/cranelift/codegen/src/jump_thread.rs
++++ b/cranelift/codegen/src/jump_thread.rs
+@@ -8,6 +8,10 @@
+ //!
+ //! A small block holds only `iconst`s and a `jump` or `brif`. Off with
+ //! `GREENT_CRANELIFT_JUMP_THREADING=0`.
++//!
++//! One that ends in a `jump` may also hold `select`s on its parameters. Jumps
++//! that pass constants for these are threaded, and the `select`s go away. Off
++//! with `GREENT_CRANELIFT_THREAD_SELECT=0`.
+ 
+ use crate::cursor::{Cursor, FuncCursor};
+ use crate::ir::{
+@@ -19,6 +23,8 @@ use crate::{FxHashMap, FxHashSet};
+ 
+ /// At most this many `iconst`s in a block that is threaded through.
+ const MAX_CONSTS: usize = 4;
++/// At most this many `select`s.
++const MAX_SELECTS: usize = 2;
+ /// Rounds over the function; each round threads every jump once.
+ const MAX_ROUNDS: usize = 8;
+ 
+@@ -33,6 +39,17 @@ fn enabled() -> bool {
+     }
+ }
+ 
++#[cfg(feature = "std")]
++fn selects_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_THREAD_SELECT").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn selects_enabled() -> bool {
++    true
++}
++
+ /// Blocks reachable from the entry. Earlier rounds leave unreachable blocks
+ /// behind, and their uses must not keep a block from being threaded.
+ fn reachable(func: &Function) -> FxHashSet<crate::ir::Block> {
+@@ -86,6 +103,8 @@ struct Small {
+     /// to its targets (Wasm's `local.tee` before a `br_if`).
+     chain: Vec<Inst>,
+     test: Option<(Value, bool)>,
++    /// The block's `select`s, and the parameter that each one tests.
++    selects: Vec<(Inst, Value)>,
+ }
+ 
+ fn small_block(
+@@ -141,6 +160,7 @@ fn small_block(
+         test = Some((v, neg));
+     }
+     let mut consts = Vec::new();
++    let mut selects = Vec::new();
+     for inst in func.layout.block_insts(block) {
+         if inst == term {
+             break;
+@@ -157,10 +177,27 @@ fn small_block(
+             {
+                 consts.push(inst)
+             }
++            // `select`s that test a parameter, in a block that ends in a
++            // `jump`: a copy where the parameter is a constant is one of the
++            // two values.
++            InstructionData::Ternary {
++                opcode: Opcode::Select,
++                args: [c, ..],
++            } if test.is_none()
++                && selects.len() < MAX_SELECTS
++                && selects_enabled()
++                && !elsewhere.contains(&func.dfg.first_result(inst)) =>
++            {
++                let c = func.dfg.resolve_aliases(c);
++                if !func.dfg.block_params(block).contains(&c) {
++                    return None;
++                }
++                selects.push((inst, c));
++            }
+             _ => return None,
+         }
+     }
+-    Some(Small { term, consts, chain, test })
++    Some(Small { term, consts, chain, test, selects })
+ }
+ 
+ fn values_of(call: &BlockCall, func: &Function) -> Option<Vec<Value>> {
+@@ -206,7 +243,7 @@ pub fn do_jump_threading(func: &mut Function) -> bool {
+             if target == pred || Some(target) == entry {
+                 continue;
+             }
+-            let Some(Small { term, consts, chain, test }) = small_block(func, target, &elsewhere) else {
++            let Some(Small { term, consts, chain, test, selects }) = small_block(func, target, &elsewhere) else {
+                 continue;
+             };
+             let Some(args) = values_of(&destination, func) else {
+@@ -220,6 +257,9 @@ pub fn do_jump_threading(func: &mut Function) -> bool {
+                 .copied()
+                 .zip(args)
+                 .collect();
++            if selects.iter().any(|(_, c)| constant(func, map[c]).is_none()) {
++                continue;
++            }
+             let mut pos = FuncCursor::new(func).at_inst(jump);
+             for c in &consts {
+                 let InstructionData::UnaryImm { imm, .. } = pos.func.dfg.insts[*c] else {
+@@ -230,7 +270,7 @@ pub fn do_jump_threading(func: &mut Function) -> bool {
+                 let new = pos.ins().iconst(ty, imm);
+                 map.insert(old, new);
+             }
+-            for &i in chain.iter().rev() {
++            for &i in selects.iter().map(|(i, _)| i).chain(chain.iter().rev()) {
+                 let old = pos.func.dfg.first_result(i);
+                 let copy = pos.func.dfg.clone_inst(i);
+                 let args: Vec<_> = pos
+diff --git a/cranelift/codegen/src/lib.rs b/cranelift/codegen/src/lib.rs
+index 134e345..e488cda 100644
+--- a/cranelift/codegen/src/lib.rs
++++ b/cranelift/codegen/src/lib.rs
+@@ -89,6 +89,7 @@ mod ctxhash;
+ mod egraph;
+ mod inst_predicates;
+ mod jump_thread;
++mod early_uses;
+ mod schedule;
+ mod share_addend;
+ mod isle_prelude;
+diff --git a/cranelift/codegen/src/machinst/buffer.rs b/cranelift/codegen/src/machinst/buffer.rs
+index 561dfd8..bba20b1 100644
+--- a/cranelift/codegen/src/machinst/buffer.rs
++++ b/cranelift/codegen/src/machinst/buffer.rs
+@@ -1347,6 +1347,29 @@ impl<I: VCodeInst> MachBuffer<I> {
+                         debug_assert_eq!(off_before_edit, self.cur_offset());
+                         continue;
+                     }
++
++                    // greent patch: this uncond goes back, to the start of a
++                    // loop, and the conditional before it goes forward, out of
++                    // it. Let the conditional go back and the uncond forward,
++                    // so that an iteration takes one branch, not two.
++                    if back_branch_enabled()
++                        && prev_b.is_cond()
++                        && prev_b.end == b.start
++                        && b.labels_at_this_branch.is_empty()
++                        && self.resolve_label_offset(prev_b.target) == UNKNOWN_LABEL_OFFSET
++                        && self.resolve_label_offset(b.target) != UNKNOWN_LABEL_OFFSET
++                    {
++                        let (last, rest) = self.latest_branches.split_last_mut().unwrap();
++                        let cond = rest.last_mut().unwrap();
++                        let code = &mut self.inner.data[cond.start as usize..cond.end as usize];
++                        let inverted = cond.inverted.as_mut().unwrap();
++                        debug_assert_eq!(code.len(), inverted.len());
++                        code.swap_with_slice(inverted);
++                        core::mem::swap(&mut cond.target, &mut last.target);
++                        self.pending_fixup_records[cond.fixup].label = cond.target;
++                        self.pending_fixup_records[last.fixup].label = last.target;
++                        continue;
++                    }
+                 }
+             }
+ 
+@@ -2641,6 +2664,18 @@ impl<I: VCodeInst> TextSectionBuilder for MachTextSectionBuilder<I> {
+ }
+ 
+ // We use an actual instruction definition to do tests, so we depend on the `arm64` feature here.
++/// `GREENT_CRANELIFT_BACK_BRANCH=0` turns it off.
++#[cfg(feature = "std")]
++fn back_branch_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_BACK_BRANCH").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn back_branch_enabled() -> bool {
++    true
++}
++
+ #[cfg(all(test, feature = "arm64"))]
+ mod test {
+     use cranelift_entity::EntityRef as _;
+diff --git a/regalloc2/src/ion/process.rs b/regalloc2/src/ion/process.rs
+index 880ea68..f9ce319 100644
+--- a/regalloc2/src/ion/process.rs
++++ b/regalloc2/src/ion/process.rs
+@@ -656,126 +656,12 @@ impl<'a, F: Function> Env<'a, F> {
+             // the spill bundle.  (We are careful to treat the "starts at
+             // def" flag as an implicit first def even if no def-type Use
+             // is present.)
+-            while let Some(entry) = self.ctx.bundles[bundle].ranges.last().cloned() {
+-                let end = entry.range.to;
+-                let vreg = self.ctx.ranges[entry.index].vreg;
+-                let last_use = self.ctx.ranges[entry.index].uses.last().map(|u| u.pos);
+-                if last_use.is_none() {
+-                    let spill = self
+-                        .get_or_create_spill_bundle(bundle, /* create_if_absent = */ true)
+-                        .unwrap();
+-                    trace!(
+-                        " -> bundle {:?} range {:?}: no uses; moving to spill bundle {:?}",
+-                        bundle,
+-                        entry.index,
+-                        spill
+-                    );
+-                    self.ctx.bundles[spill].ranges.push(entry);
+-                    self.ctx.bundles[bundle].ranges.pop();
+-                    self.ctx.ranges[entry.index].bundle = spill;
+-                    continue;
+-                }
+-                let last_use = last_use.unwrap();
+-                let split = ProgPoint::before(last_use.inst().next());
+-                if split < end {
+-                    let spill = self
+-                        .get_or_create_spill_bundle(bundle, /* create_if_absent = */ true)
+-                        .unwrap();
+-                    self.ctx.bundles[bundle].ranges.last_mut().unwrap().range.to = split;
+-                    self.ctx.ranges[self.ctx.bundles[bundle].ranges.last().unwrap().index]
+-                        .range
+-                        .to = split;
+-                    let range = CodeRange {
+-                        from: split,
+-                        to: end,
+-                    };
+-                    let empty_lr = self.ctx.ranges.add(range, self.ctx.scratch_bump.clone());
+-                    self.ctx.bundles[spill].ranges.push(LiveRangeListEntry {
+-                        range,
+-                        index: empty_lr,
+-                    });
+-                    self.ctx.ranges[empty_lr].bundle = spill;
+-                    self.ctx.vregs[vreg].ranges.push(LiveRangeListEntry {
+-                        range,
+-                        index: empty_lr,
+-                    });
+-                    trace!(
+-                        " -> bundle {:?} range {:?}: last use implies split point {:?}",
+-                        bundle,
+-                        entry.index,
+-                        split
+-                    );
+-                    trace!(
+-                        " -> moving trailing empty region to new spill bundle {:?} with new LR {:?}",
+-                        spill, empty_lr
+-                    );
+-                }
+-                break;
+-            }
+-            while let Some(entry) = self.ctx.bundles[new_bundle].ranges.first().cloned() {
+-                if self.ctx.ranges[entry.index].has_flag(LiveRangeFlag::StartsAtDef) {
+-                    break;
+-                }
+-                let start = entry.range.from;
+-                let vreg = self.ctx.ranges[entry.index].vreg;
+-                let first_use = self.ctx.ranges[entry.index].uses.first().map(|u| u.pos);
+-                if first_use.is_none() {
+-                    let spill = self
+-                        .get_or_create_spill_bundle(new_bundle, /* create_if_absent = */ true)
+-                        .unwrap();
+-                    trace!(
+-                        " -> bundle {:?} range {:?}: no uses; moving to spill bundle {:?}",
+-                        new_bundle,
+-                        entry.index,
+-                        spill
+-                    );
+-                    self.ctx.bundles[spill].ranges.push(entry);
+-                    self.ctx.bundles[new_bundle].ranges.drain(..1);
+-                    self.ctx.ranges[entry.index].bundle = spill;
+-                    continue;
+-                }
+-                let first_use = first_use.unwrap();
+-                let split = ProgPoint::before(first_use.inst());
+-                if split > start {
+-                    let spill = self
+-                        .get_or_create_spill_bundle(new_bundle, /* create_if_absent = */ true)
+-                        .unwrap();
+-                    self.ctx.bundles[new_bundle]
+-                        .ranges
+-                        .first_mut()
+-                        .unwrap()
+-                        .range
+-                        .from = split;
+-                    self.ctx.ranges[self.ctx.bundles[new_bundle].ranges.first().unwrap().index]
+-                        .range
+-                        .from = split;
+-                    let range = CodeRange {
+-                        from: start,
+-                        to: split,
+-                    };
+-                    let empty_lr = self.ctx.ranges.add(range, self.ctx.scratch_bump.clone());
+-                    self.ctx.bundles[spill].ranges.push(LiveRangeListEntry {
+-                        range,
+-                        index: empty_lr,
+-                    });
+-                    self.ctx.ranges[empty_lr].bundle = spill;
+-                    self.ctx.vregs[vreg].ranges.push(LiveRangeListEntry {
+-                        range,
+-                        index: empty_lr,
+-                    });
+-                    trace!(
+-                        " -> bundle {:?} range {:?}: first use implies split point {:?}",
+-                        bundle,
+-                        entry.index,
+-                        first_use,
+-                    );
+-                    trace!(
+-                        " -> moving leading empty region to new spill bundle {:?} with new LR {:?}",
+-                        spill,
+-                        empty_lr
+-                    );
+-                }
+-                break;
++            self.trim_end_into_spill_bundle(bundle);
++            self.trim_start_into_spill_bundle(new_bundle);
++            // greent patch: the start of `bundle` may have been kept from the
++            // start of a loop that the range no longer covers.
++            if trim_outside_loops_enabled() {
++                self.trim_start_into_spill_bundle(bundle);
+             }
+         }
+ 
+@@ -795,6 +681,184 @@ impl<'a, F: Function> Env<'a, F> {
+         }
+     }
+ 
++    /// Moves what follows the last use in `bundle` to its spill bundle.
++    fn trim_end_into_spill_bundle(&mut self, bundle: LiveBundleIndex) {
++        while let Some(entry) = self.ctx.bundles[bundle].ranges.last().cloned() {
++            let end = entry.range.to;
++            let vreg = self.ctx.ranges[entry.index].vreg;
++            let last_use = self.ctx.ranges[entry.index].uses.last().map(|u| u.pos);
++            if last_use.is_none() {
++                let spill = self
++                    .get_or_create_spill_bundle(bundle, /* create_if_absent = */ true)
++                    .unwrap();
++                trace!(
++                    " -> bundle {:?} range {:?}: no uses; moving to spill bundle {:?}",
++                    bundle,
++                    entry.index,
++                    spill
++                );
++                self.ctx.bundles[spill].ranges.push(entry);
++                self.ctx.bundles[bundle].ranges.pop();
++                self.ctx.ranges[entry.index].bundle = spill;
++                continue;
++            }
++            let last_use = last_use.unwrap();
++            let split = ProgPoint::before(last_use.inst().next());
++            let split = self.trim_after_loop(entry.range, split);
++            if split < end {
++                let spill = self
++                    .get_or_create_spill_bundle(bundle, /* create_if_absent = */ true)
++                    .unwrap();
++                self.ctx.bundles[bundle].ranges.last_mut().unwrap().range.to = split;
++                self.ctx.ranges[self.ctx.bundles[bundle].ranges.last().unwrap().index]
++                    .range
++                    .to = split;
++                let range = CodeRange {
++                    from: split,
++                    to: end,
++                };
++                let empty_lr = self.ctx.ranges.add(range, self.ctx.scratch_bump.clone());
++                self.ctx.bundles[spill].ranges.push(LiveRangeListEntry {
++                    range,
++                    index: empty_lr,
++                });
++                self.ctx.ranges[empty_lr].bundle = spill;
++                self.ctx.vregs[vreg].ranges.push(LiveRangeListEntry {
++                    range,
++                    index: empty_lr,
++                });
++                trace!(
++                    " -> bundle {:?} range {:?}: last use implies split point {:?}",
++                    bundle,
++                    entry.index,
++                    split
++                );
++                trace!(
++                    " -> moving trailing empty region to new spill bundle {:?} with new LR {:?}",
++                    spill, empty_lr
++                );
++            }
++            break;
++        }
++    }
++
++    /// Moves what precedes the first use in `bundle` to its spill bundle.
++    fn trim_start_into_spill_bundle(&mut self, bundle: LiveBundleIndex) {
++        while let Some(entry) = self.ctx.bundles[bundle].ranges.first().cloned() {
++            if self.ctx.ranges[entry.index].has_flag(LiveRangeFlag::StartsAtDef) {
++                break;
++            }
++            let start = entry.range.from;
++            let vreg = self.ctx.ranges[entry.index].vreg;
++            let first_use = self.ctx.ranges[entry.index].uses.first().map(|u| u.pos);
++            if first_use.is_none() {
++                let spill = self
++                    .get_or_create_spill_bundle(bundle, /* create_if_absent = */ true)
++                    .unwrap();
++                trace!(
++                    " -> bundle {:?} range {:?}: no uses; moving to spill bundle {:?}",
++                    bundle,
++                    entry.index,
++                    spill
++                );
++                self.ctx.bundles[spill].ranges.push(entry);
++                self.ctx.bundles[bundle].ranges.drain(..1);
++                self.ctx.ranges[entry.index].bundle = spill;
++                continue;
++            }
++            let first_use = first_use.unwrap();
++            let split = ProgPoint::before(first_use.inst());
++            let split = self.trim_before_loop(entry.range, split);
++            if split > start {
++                let spill = self
++                    .get_or_create_spill_bundle(bundle, /* create_if_absent = */ true)
++                    .unwrap();
++                self.ctx.bundles[bundle]
++                    .ranges
++                    .first_mut()
++                    .unwrap()
++                    .range
++                    .from = split;
++                self.ctx.ranges[self.ctx.bundles[bundle].ranges.first().unwrap().index]
++                    .range
++                    .from = split;
++                let range = CodeRange {
++                    from: start,
++                    to: split,
++                };
++                let empty_lr = self.ctx.ranges.add(range, self.ctx.scratch_bump.clone());
++                self.ctx.bundles[spill].ranges.push(LiveRangeListEntry {
++                    range,
++                    index: empty_lr,
++                });
++                self.ctx.ranges[empty_lr].bundle = spill;
++                self.ctx.vregs[vreg].ranges.push(LiveRangeListEntry {
++                    range,
++                    index: empty_lr,
++                });
++                trace!(
++                    " -> bundle {:?} range {:?}: first use implies split point {:?}",
++                    bundle,
++                    entry.index,
++                    first_use,
++                );
++                trace!(
++                    " -> moving leading empty region to new spill bundle {:?} with new LR {:?}",
++                    spill,
++                    empty_lr
++                );
++            }
++            break;
++        }
++    }
++
++    /// greent patch: where to trim the end of `range`, whose last use is just
++    /// before `split`. If the range covers a whole loop around that use, the
++    /// value is needed again in the next iteration, and trimming at `split`
++    /// would move it on every iteration: trim after the outermost such loop.
++    fn trim_after_loop(&self, range: CodeRange, split: ProgPoint) -> ProgPoint {
++        self.loops_covered(range, split.prev())
++            .map_or(split, |(_, exit)| exit)
++    }
++
++    /// greent patch: like `trim_after_loop`, for the start of a range whose
++    /// first use is just after `split`: trim before the loop.
++    fn trim_before_loop(&self, range: CodeRange, split: ProgPoint) -> ProgPoint {
++        self.loops_covered(range, split)
++            .map_or(split, |(entry, _)| entry)
++    }
++
++    /// The start and end of the outermost loop around `point` that `range`
++    /// covers and extends beyond on both sides.
++    fn loops_covered(&self, range: CodeRange, point: ProgPoint) -> Option<(ProgPoint, ProgPoint)> {
++        if !trim_outside_loops_enabled() {
++            return None;
++        }
++        let cfg = &self.ctx.cfginfo;
++        let depth = &cfg.approx_loop_depth;
++        let mut first = cfg.insn_block[point.inst().index()].index();
++        let mut last = first;
++        let mut covered = None;
++        for level in (1..=depth[first]).rev() {
++            // Widen to all the blocks around at this depth or deeper.
++            while first > 0 && depth[first - 1] >= level && cfg.block_entry[first] >= range.from {
++                first -= 1;
++            }
++            while last + 1 < depth.len() && depth[last + 1] >= level && cfg.block_entry[last] <= range.to
++            {
++                last += 1;
++            }
++            if last + 1 == depth.len()
++                || cfg.block_entry[first] < range.from
++                || cfg.block_entry[last + 1] > range.to
++            {
++                break;
++            }
++            covered = Some((cfg.block_entry[first], cfg.block_entry[last + 1]));
++        }
++        covered
++    }
++
+     /// Does `bundle` have live ranges in both cold and non-cold blocks?
+     fn bundle_spans_hot_and_cold(&self, bundle: LiveBundleIndex) -> bool {
+         if !self.ctx.cfginfo.any_cold {
+@@ -1621,3 +1685,19 @@ fn many_uses_enabled() -> bool {
+ fn many_uses_enabled() -> bool {
+     true
+ }
++
++/// greent patch: whether splitting a range trims it outside the loops of its
++/// last and first use.
++#[cfg(feature = "std")]
++fn trim_outside_loops_enabled() -> bool {
++    extern crate std;
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        std::env::var_os("GREENT_CRANELIFT_REGALLOC_TRIM").map_or(false, |v| v != "0")
++    })
++}
++
++#[cfg(not(feature = "std"))]
++fn trim_outside_loops_enabled() -> bool {
++    false
++}

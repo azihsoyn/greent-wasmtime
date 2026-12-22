@@ -44,6 +44,8 @@ fn perf(cmd: &str) {
 fn main() -> Result<()> {
     let mut c = Config::new();
     c.wasm_exceptions(true).wasm_gc(true).wasm_function_references(true);
+    // SG_CLIF=DIR: write the optimized CLIF of each function there.
+    if let Ok(d) = std::env::var("SG_CLIF") { c.emit_clif(std::path::Path::new(&d)); }
     // SAFETY: only the order of instructions changes.
     if let Ok(cpu) = std::env::var("SG_CPU") { unsafe { c.cranelift_flag_set("schedule_for", &cpu) }; }
     if std::env::var_os("SG_LLVM").is_some() {

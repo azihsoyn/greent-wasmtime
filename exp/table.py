@@ -1,11 +1,13 @@
-"""Sightglass: LR as an allocatable register, with the order for the CPU, over 8 code layouts, of which 0 is what greent makes
+"""Sightglass: fewer instructions in hashset's loops, five changes, with the order for the CPU, over 8 code layouts, of which 0 is what greent makes
 (all code moved, and each function moved by its own amount)."""
 import filecmp, json, math, os, random, statistics as st, subprocess, tempfile, time
 G, SG = os.environ["SGBIN"], os.environ["SIGHTGLASS"] + "/benchmarks/"
 MODEL = subprocess.run("lscpu | grep 'Model name'", shell=True, capture_output=True, text=True).stdout
 CPU = {"SG_CPU": "neoverse_n2"} if "N2" in MODEL else {"SG_CPU": "neoverse_v3"} if "V3" in MODEL else {}
-OFF = {**CPU, "GREENT_CRANELIFT_LINK_REG": "0"}
-V = {"off": OFF, "off again": OFF, "link": CPU}
+K = ("EARLY_USES", "BACK_BRANCH", "REGALLOC_TRIM", "KEEP_IN_LOOP", "THREAD_SELECT")
+on = lambda *names: {**CPU, **{"GREENT_CRANELIFT_" + k: "1" if k in names else "0" for k in K}}
+V = {"off": on(), "off again": on(), "early": on("EARLY_USES"), "trim": on("REGALLOC_TRIM"), "keep": on("KEEP_IN_LOOP"), "select": on("THREAD_SELECT"),
+     "all": on("EARLY_USES", "REGALLOC_TRIM", "KEEP_IN_LOOP", "THREAD_SELECT"), "all but trim": on("EARLY_USES", "KEEP_IN_LOOP", "THREAD_SELECT"), "all and back": on(*K)}
 # These use tail calls, which the runner does not enable with LLVM.
 NO_LLVM = ("ocaml", "hoot")
 P, ROUNDS, SHARD = range(int(os.environ.get("LAYOUTS", "8"))), int(os.environ.get("ROUNDS", "5")), int(os.environ.get("SHARD", "1"))
