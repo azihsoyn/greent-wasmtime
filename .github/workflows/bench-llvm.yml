@@ -58,8 +58,8 @@ jobs:
       - name: Vendor patched wasmtime
         run: |
           git submodule update --init --depth 1 vendor/wasmtime-src
-          git -C vendor/wasmtime-src fetch -q --depth 1 origin 387c26814df9c77ada300660dfee144ec7b48f46
-          git -C vendor/wasmtime-src checkout -q 387c26814df9c77ada300660dfee144ec7b48f46
+          git -C vendor/wasmtime-src fetch -q --depth 1 origin a13575f2fc1ba9c9f5727eb9d2cd89e414d1cdeb
+          git -C vendor/wasmtime-src checkout -q a13575f2fc1ba9c9f5727eb9d2cd89e414d1cdeb
           git -C vendor/wasmtime-src apply ../../exp/gap.patch
 
       - name: Build the runners
