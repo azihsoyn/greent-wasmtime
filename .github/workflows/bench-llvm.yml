@@ -120,20 +120,33 @@ jobs:
           - { os: ubuntu-24.04-arm, shard: 10, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
           - { os: ubuntu-24.04-arm, shard: 11, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
           - { os: ubuntu-24.04-arm, shard: 12, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
+          - { os: ubuntu-24.04-arm, shard: 13, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
+          - { os: ubuntu-24.04-arm, shard: 14, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
+          - { os: ubuntu-24.04-arm, shard: 15, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
+          - { os: ubuntu-24.04-arm, shard: 16, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 340
     env:
       SHARD: ${{ matrix.shard }}
       LLVM_SYS_231_PREFIX: /usr/lib/llvm-23
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Neoverse-N2 is already measured.
+      - id: cpu
+        run: |
+          lscpu | grep 'Model name'
+          if lscpu | grep -q 'Neoverse-V3'; then echo "v3=true" >> "$GITHUB_OUTPUT"; fi
+
+      - if: steps.cpu.outputs.v3 == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust
+        if: steps.cpu.outputs.v3 == 'true'
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
           rustup default "$RUST_TOOLCHAIN"
 
       - name: Install LLVM 23
+        if: steps.cpu.outputs.v3 == 'true'
         run: |
           wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
           echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
@@ -142,6 +155,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends llvm-23-dev libpolly-23-dev
 
       - name: Vendor patched wasmtime
+        if: steps.cpu.outputs.v3 == 'true'
         run: |
           git submodule update --init --depth 1 vendor/wasmtime-src
           # The vendored code on main (with ccmp and spill pairing), then the measurement patches.
@@ -150,13 +164,15 @@ jobs:
           git -C vendor/wasmtime-src apply ../../exp/gap.patch ../../exp/early-reload-free.patch
 
       - name: Build the runners
+        if: steps.cpu.outputs.v3 == 'true'
         run: |
           (cd exp/sg && cargo build --release --locked)
 
       - name: Measure Sightglass
+        if: steps.cpu.outputs.v3 == 'true'
         shell: bash
         run: |
           set -o pipefail
           git clone -q https://github.com/bytecodealliance/sightglass.git "$RUNNER_TEMP/sightglass"
           git -C "$RUNNER_TEMP/sightglass" checkout -q f0d2040f4b1c521be5b763241f5c3b1146efff97
-          SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass" ROUNDS=6 python3 exp/table.py | tee -a "$GITHUB_STEP_SUMMARY"
+          SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass" ONLY=keccak ROUNDS=20 python3 exp/table.py | tee -a "$GITHUB_STEP_SUMMARY"
