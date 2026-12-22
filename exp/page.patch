@@ -1,0 +1,83 @@
+diff --git a/crates/cranelift/src/obj.rs b/crates/cranelift/src/obj.rs
+index b19e2e9..3bd1a0e 100644
+--- a/crates/cranelift/src/obj.rs
++++ b/crates/cranelift/src/obj.rs
+@@ -83,6 +83,9 @@ pub struct ModuleTextBuilder<'a> {
+     constants: Vec<(u32, &'a [u8])>,
+ 
+     ctrl_plane: ControlPlane,
++
++    /// Where the last function ends in the text section.
++    end: u64,
+ }
+ 
+ impl<'a> ModuleTextBuilder<'a> {
+@@ -126,6 +129,7 @@ impl<'a> ModuleTextBuilder<'a> {
+             num_funcs,
+             constants: Vec::new(),
+             ctrl_plane: ControlPlane::default(),
++            end: 0,
+         }
+     }
+ 
+@@ -148,9 +152,30 @@ impl<'a> ModuleTextBuilder<'a> {
+         let body = compiled_func.buffer.data();
+         let alignment = compiled_func.alignment;
+         let body_len = body.len() as u64;
++        // Experiment: put bytes that never run in front of the function.
++        let first = if self.end == 0 { env("GREENT_CRANELIFT_FIRST_GAP") } else { 0 };
++        let gap = first as usize + 4 * function_gap(body.len());
++        let alignment = if gap > 0 {
++            self.text.append(false, &[], alignment, &mut self.ctrl_plane);
++            self.text
++                .append(false, &vec![0; gap], 1, &mut self.ctrl_plane);
++            4
++        } else {
++            alignment
++        };
++        // Experiment: a function that is not longer than a page, but would cross
++        // the end of one, starts at the next page.
++        let start = (self.end + gap as u64).next_multiple_of(alignment.into());
++        let fit = env("GREENT_CRANELIFT_PAGE_FIT");
++        let alignment = if body_len <= fit && start / 4096 != (start + body_len - 1) / 4096 {
++            4096
++        } else {
++            alignment
++        };
+         let off = self
+             .text
+             .append(true, &body, alignment, &mut self.ctrl_plane);
++        self.end = off + body_len;
+ 
+         let symbol_id = if self.compiler.tunables().debug_symbols {
+             Some(self.obj.add_symbol(Symbol {
+@@ -691,3 +716,29 @@ impl<'a> UnwindInfoBuilder<'a> {
+         }
+     }
+ }
++
++/// Experiment, arm64 only: `GREENT_CRANELIFT_SHIFT=N` moves each function by
++/// N * 4 bytes, and `GREENT_CRANELIFT_JITTER=SEED` by 0 to 15 * 4 bytes more, by
++/// a hash of the seed and the function's size.
++fn function_gap(len: usize) -> usize {
++    static ENV: std::sync::OnceLock<(usize, Option<u64>)> = std::sync::OnceLock::new();
++    let (shift, seed) = *ENV.get_or_init(|| {
++        let var = |name: &str| std::env::var(name).ok()?.parse::<u64>().ok();
++        (
++            var("GREENT_CRANELIFT_SHIFT").unwrap_or(0) as usize,
++            var("GREENT_CRANELIFT_JITTER"),
++        )
++    });
++    let Some(seed) = seed else {
++        return shift;
++    };
++    let h = (seed ^ ((len as u64) << 20))
++        .wrapping_add(0x9E37_79B9_7F4A_7C15)
++        .wrapping_mul(0xBF58_476D_1CE4_E5B9);
++    let h = (h ^ (h >> 31)).wrapping_mul(0x94D0_49BB_1331_11EB);
++    shift + (h >> 60) as usize
++}
++
++fn env(name: &str) -> u64 {
++    std::env::var(name).map_or(0, |v| v.parse().unwrap())
++}

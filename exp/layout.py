@@ -3,7 +3,7 @@ to find what about a layout makes it slow."""
 import json, os, random, struct, subprocess, sys, tempfile
 E = os.environ
 W, SHARD = E["SIGHTGLASS"] + "/benchmarks/" + sys.argv[1], int(E.get("SHARD", "1"))
-LAYOUTS, ROUNDS = int(E.get("LAYOUTS", "200")), int(E.get("ROUNDS", "5"))
+LAYOUTS, ROUNDS = int(E.get("LAYOUTS", "384")), int(E.get("ROUNDS", "3"))
 tmp, rnd = tempfile.mkdtemp(), random.Random(SHARD)
 EV = {"cycles": 0x11, "br_mis_pred_retired": 0x22, "stall_frontend": 0x23, "stall_backend": 0x24, "op_spec": 0x3B, "inst_spec": 0x1B, "l1i_cache": 0x14, "l1i_cache_refill": 0x01, "br_pred": 0x12, "l1d_cache": 0x04}
 rest = [e for e in EV if e != "cycles"]
@@ -34,7 +34,10 @@ got, where = {}, {}
 for s in range(LAYOUTS):
     f = f"{tmp}/c{s}"
     # Layout 0 is what greent makes on its own.
-    env = {"GREENT_CRANELIFT_JITTER": str(SHARD * 1000 + s)} if s else {}
+    if s < 256:  # All code moved by a multiple of 64 bytes.
+        env = {"GREENT_CRANELIFT_FIRST_GAP": str(64 * s)}
+    else:  # As in 0 to 63, but functions of up to a size do not cross the end of a page.
+        env = {"GREENT_CRANELIFT_FIRST_GAP": str(64 * (s % 64)), "GREENT_CRANELIFT_PAGE_FIT": "4096" if s < 320 else "1024"}
     subprocess.run([E["SGBIN"], W], check=True, env={**E, **env, "COMPILE_TO": f})
     where[s] = {n: (a, z) for n, a, z in symbols(f) if "function[" in n}
     got[s] = {e: [] for e in ("ns", *EV)}
