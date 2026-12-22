@@ -714,6 +714,24 @@ Sightglass's default suite of 29 programs, on 8 arm64 GitHub runners, over 8 cod
 - x86_64 code does not change.
 - Compiling takes 0.3% less time.
 
+## A reload soon after its spill as a `mov` (arm64, 2026-12-22)
+
+`patches/wasmtime-early-reload.patch`, `GREENT_CRANELIFT_EARLY_RELOAD` (`=0` turns it off). Cranelift sometimes stores a value to the stack (a spill) and reads it back into another register a few instructions later. The reload waits a few cycles for the stored value. keccak had 47 places that reload within 10 instructions (greent's LLVM and Wasmer have one each). If the register that reloads the value is free until then, the value is now copied there right after the spill, and the reload goes away. The number of instructions stays the same.
+
+Sightglass on 8 arm64 GitHub runners, over 8 code positions. Change in run time (%, ± is the standard error between runners):
+
+| | N2 (7 runners) | same setting twice | V3 (1 runner) | same setting twice |
+| --- | ---: | ---: | ---: | ---: |
+| keccak | −0.15 ± 0.03 | −0.06 ± 0.02 | −2.83 | −0.03 |
+| cm-online-stats | −1.40 ± 0.04 | +0.04 ± 0.03 | +0.26 | +0.03 |
+| starlingmonkey | +0.16 ± 0.16 | +0.00 ± 0.12 | +0.34 | −0.15 |
+| rust-json | +0.02 ± 0.06 | +0.10 ± 0.12 | −0.65 | −0.21 |
+
+- An earlier run of the whole default suite (6 N2 and 2 V3 runners) had a mean of −0.04 ± 0.01% on N2 and −0.05 ± 0.08% on V3, with keccak at −2.82 ± 0.06% on V3.
+- cm-online-stats was slightly slower on V3 both times (+0.39 ± 0.15% and +0.26%).
+- On x86_64 (8 runners with 5 kinds of CPU) no difference could be told from the noise, so it is on for arm64 only.
+- Making one instruction of two spills (`GREENT_CRANELIFT_PAIR_SPILLS`) can move one of them down. The copy never goes to a register that such a spill still has to read. The first prototype missed this, and 1 of 320 random functions computed a wrong result. After the fix 1,280 of them are right. The function that found it is in `runtests/early-reload.clif`.
+
 ## A multiply by 2^k + 1 as one add (arm64, 2026-12-22)
 
 `patches/wasmtime-mul-add.patch`, `GREENT_CRANELIFT_MUL_ADD` (`=0` turns it off). A multiply by 2^k + 1, such as 3, 5, 9 or 17, is now `add w0, w0, w0, lsl #3` instead of `mov w1, #9` and `mul w0, w0, w1`, as LLVM does it. Sightglass's hashset multiplies by 9 in its hash.
