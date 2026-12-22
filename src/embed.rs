@@ -93,6 +93,11 @@ pub struct Options {
     /// inlined what pays already. (Wasmtime's `InterModuleAndIntraGc` decides
     /// by a flag it sets only after compiling, so it does not do this.)
     pub inlining_gc: bool,
+    /// Let Cranelift build integer constants that do not fit in 16 bits once,
+    /// in front of a loop, instead of again in each block that uses them
+    /// (`GREENT_HOIST_LARGE_CONSTANTS`; arm64 only). Each takes a register for
+    /// the whole loop: some programs get faster, others slower.
+    pub hoist_large_constants: bool,
     /// For a module that defines struct or array types itself, keep
     /// Wasmtime's GC heap (4 GiB reserved, a guard, never moving) instead of
     /// greent's small one (`GREENT_LARGE_GC_HEAP`): then a field access needs
@@ -166,6 +171,7 @@ impl Default for Options {
             tuning: Tuning::default(),
             inlining: false,
             inlining_gc: true,
+            hoist_large_constants: false,
             large_gc_heap: true,
             lazy_wake: true,
             shared_structs: SHARED_INSTANCE_SUPPORTED,
@@ -250,6 +256,7 @@ impl Options {
             tuning,
             inlining: env_flag("GREENT_INLINING", d.inlining)?,
             inlining_gc: env_flag("GREENT_INLINING_GC", d.inlining_gc)?,
+            hoist_large_constants: env_flag("GREENT_HOIST_LARGE_CONSTANTS", d.hoist_large_constants)?,
             large_gc_heap: env_flag("GREENT_LARGE_GC_HEAP", d.large_gc_heap)?,
             lazy_wake: env_flag("GREENT_LAZY_WAKE", d.lazy_wake)?,
             shared_structs: env_flag(
@@ -481,6 +488,11 @@ fn engine(options: &Options, tuning: &mut Tuning, target: Option<&str>) -> wasmt
     #[cfg(feature = "compiler")]
     if options.inlining {
         config.compiler_inlining(wasmtime::Inlining::Yes);
+    }
+    #[cfg(feature = "compiler")]
+    if options.hoist_large_constants {
+        // SAFETY: the setting changes where constants are computed, not what the code does.
+        unsafe { config.cranelift_flag_enable("hoist_large_constants") };
     }
     if let Some(hook) = &options.configure {
         (hook.0)(&mut config);
