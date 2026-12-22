@@ -272,4 +272,7 @@ apply . wasmtime-hoist-large-constants.patch
 # arm64: the low 32 bits of a 64-bit value as `mov wd, wn` instead of an `and`
 # (GREENT_CRANELIFT_MASK_MOV=0 turns it off).
 apply . wasmtime-mask-mov.patch
+# arm64: multiplies by 2^k + 1 (3, 5, 9, ...) as one add of a shifted register
+# (GREENT_CRANELIFT_MUL_ADD=0 turns it off).
+apply . wasmtime-mul-add.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
