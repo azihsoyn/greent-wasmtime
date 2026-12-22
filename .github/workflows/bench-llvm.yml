@@ -124,6 +124,10 @@ jobs:
           - { os: ubuntu-24.04-arm, shard: 14, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
           - { os: ubuntu-24.04-arm, shard: 15, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
           - { os: ubuntu-24.04-arm, shard: 16, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
+          - { os: ubuntu-24.04, shard: 17 }
+          - { os: ubuntu-24.04, shard: 18 }
+          - { os: ubuntu-24.04, shard: 19 }
+          - { os: ubuntu-24.04, shard: 20 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 340
     env:
@@ -133,7 +137,7 @@ jobs:
       - id: cpu
         run: |
           lscpu | grep 'Model name'
-          if lscpu | grep -q Neoverse-V3; then echo "v3=true" >> "$GITHUB_OUTPUT"; fi
+          echo "v3=true" >> "$GITHUB_OUTPUT"
 
       - if: steps.cpu.outputs.v3 == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -160,7 +164,7 @@ jobs:
           # The vendored code on main, then the measurement patch.
           git -C vendor/wasmtime-src fetch -q --depth 1 origin 0dc7d4597802b7bfbf827b5f89687986e06f98de
           git -C vendor/wasmtime-src checkout -q 0dc7d4597802b7bfbf827b5f89687986e06f98de
-          if [ "$(uname -m)" = x86_64 ]; then layout="shift jitter"; else layout=page; fi
+          if [ "$(uname -m)" = x86_64 ]; then layout="shift jitter page"; else layout=page; fi
           for p in $layout; do git -C vendor/wasmtime-src apply "../../exp/$p.patch"; done
 
       - name: Build the runners
@@ -175,6 +179,4 @@ jobs:
           set -o pipefail
           git clone -q https://github.com/bytecodealliance/sightglass.git "$RUNNER_TEMP/sightglass"
           git -C "$RUNNER_TEMP/sightglass" checkout -q f0d2040f4b1c521be5b763241f5c3b1146efff97
-          sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" linux-tools-common
-          sudo sysctl -w kernel.perf_event_paranoid=1
-          SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass" python3 exp/layout.py hashset/benchmark.wasm
+          SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass" LAYOUTS=8 ROUNDS=4 python3 exp/table.py | tee -a "$GITHUB_STEP_SUMMARY"

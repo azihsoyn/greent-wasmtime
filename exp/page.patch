@@ -1,5 +1,5 @@
 diff --git a/crates/cranelift/src/obj.rs b/crates/cranelift/src/obj.rs
-index b19e2e9..3bd1a0e 100644
+index b19e2e9..e97a4e3 100644
 --- a/crates/cranelift/src/obj.rs
 +++ b/crates/cranelift/src/obj.rs
 @@ -83,6 +83,9 @@ pub struct ModuleTextBuilder<'a> {
@@ -35,12 +35,12 @@ index b19e2e9..3bd1a0e 100644
 +        } else {
 +            alignment
 +        };
-+        // Experiment: a function that is not longer than a page, but would cross
-+        // the end of one, starts at the next page.
++        // Experiment: a function of up to a size that would cross a multiple of
++        // 2 KiB starts at it.
 +        let start = (self.end + gap as u64).next_multiple_of(alignment.into());
 +        let fit = env("GREENT_CRANELIFT_PAGE_FIT");
-+        let alignment = if body_len <= fit && start / 4096 != (start + body_len - 1) / 4096 {
-+            4096
++        let alignment = if body_len <= fit && start / 2048 != (start + body_len - 1) / 2048 {
++            2048
 +        } else {
 +            alignment
 +        };
@@ -51,7 +51,7 @@ index b19e2e9..3bd1a0e 100644
  
          let symbol_id = if self.compiler.tunables().debug_symbols {
              Some(self.obj.add_symbol(Symbol {
-@@ -691,3 +716,29 @@ impl<'a> UnwindInfoBuilder<'a> {
+@@ -691,3 +716,33 @@ impl<'a> UnwindInfoBuilder<'a> {
          }
      }
  }
@@ -60,6 +60,10 @@ index b19e2e9..3bd1a0e 100644
 +/// N * 4 bytes, and `GREENT_CRANELIFT_JITTER=SEED` by 0 to 15 * 4 bytes more, by
 +/// a hash of the seed and the function's size.
 +fn function_gap(len: usize) -> usize {
++    // There, constants in a function need its alignment; other patches move code.
++    if cfg!(target_arch = "x86_64") {
++        return 0;
++    }
 +    static ENV: std::sync::OnceLock<(usize, Option<u64>)> = std::sync::OnceLock::new();
 +    let (shift, seed) = *ENV.get_or_init(|| {
 +        let var = |name: &str| std::env::var(name).ok()?.parse::<u64>().ok();

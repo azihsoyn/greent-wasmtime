@@ -1,9 +1,9 @@
-"""Sightglass: last uses of loop variables before their next values, and conditional branches back, over 8 code layouts (all code moved, and each
+"""Sightglass: functions of up to 1 or 2 KiB do not cross a multiple of 2 KiB, over 8 code layouts, of which 0 is what greent makes (all code moved, and each
 function moved by its own amount)."""
 import filecmp, json, math, os, random, statistics as st, subprocess, tempfile, time
 G, SG = os.environ["SGBIN"], os.environ["SIGHTGLASS"] + "/benchmarks/"
-U, B = "GREENT_CRANELIFT_EARLY_USES", "GREENT_CRANELIFT_BACK_BRANCH"
-V = {"off": {U: "0", B: "0"}, "uses": {B: "0"}, "branch": {U: "0"}, "both": {}}
+F = "GREENT_CRANELIFT_PAGE_FIT"
+V = {"off": {F: "0"}, "fit 1024": {F: "1024"}, "fit 2048": {F: "2048"}}
 # These use tail calls, which the runner does not enable with LLVM.
 NO_LLVM = ("ocaml", "hoot")
 P, ROUNDS, SHARD = range(int(os.environ.get("LAYOUTS", "8"))), int(os.environ.get("ROUNDS", "5")), int(os.environ.get("SHARD", "1"))
@@ -13,7 +13,7 @@ name = lambda v, s: f"{tmp}/{v.replace(' again', '').replace(' ', '-')}-{s}.cwas
 
 
 def sg(w, v, s, **k):
-    p = subprocess.run([G, SG + w], env={**os.environ, **V[v], "GREENT_CRANELIFT_SHIFT": str(s % 8 * 4), "GREENT_CRANELIFT_JITTER": str(SHARD * 1000 + s + 1), **k}, capture_output=True, text=True)
+    p = subprocess.run([G, SG + w], env={**os.environ, **V[v], **({"GREENT_CRANELIFT_SHIFT": str(s % 8 * 4), "GREENT_CRANELIFT_JITTER": str(SHARD * 1000 + s + 1)} if s else {}), **k}, capture_output=True, text=True)
     if p.returncode:
         raise SystemExit(f"{w} {v}: {p.stdout[-300:]} {p.stderr[-300:]}")
     return p.stdout.split()
