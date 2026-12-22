@@ -6,14 +6,14 @@ T = "GREENT_CRANELIFT_RENAME_MOVES"
 V = {"off": {T: "0"}, "off again": {T: "0"}, "on": {}}
 # These use tail calls, which the runner does not enable with LLVM.
 NO_LLVM = ("ocaml", "hoot")
-P, ROUNDS, SHARD = range(8), int(os.environ.get("ROUNDS", "5")), int(os.environ.get("SHARD", "1"))
+P, ROUNDS, SHARD = range(int(os.environ.get("LAYOUTS", "8"))), int(os.environ.get("ROUNDS", "5")), int(os.environ.get("SHARD", "1"))
 rnd, tmp = random.Random(SHARD), tempfile.mkdtemp()
 suite = [l.strip() for l in open(SG + "default.suite") if l.strip() and l[0] != "#" and any(x in l for x in os.environ.get("ONLY", "").split(","))]
 name = lambda v, s: f"{tmp}/{v.replace(' again', '').replace(' ', '-')}-{s}.cwasm"
 
 
 def sg(w, v, s, **k):
-    p = subprocess.run([G, SG + w], env={**os.environ, **V[v], "GREENT_CRANELIFT_SHIFT": str(s * 4), "GREENT_CRANELIFT_JITTER": str(s + 1), **k}, capture_output=True, text=True)
+    p = subprocess.run([G, SG + w], env={**os.environ, **V[v], "GREENT_CRANELIFT_SHIFT": str(s % 8 * 4), "GREENT_CRANELIFT_JITTER": str(SHARD * 1000 + s + 1), **k}, capture_output=True, text=True)
     if p.returncode:
         raise SystemExit(f"{w} {v}: {p.stdout[-300:]} {p.stderr[-300:]}")
     return p.stdout.split()
