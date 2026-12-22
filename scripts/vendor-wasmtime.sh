@@ -278,4 +278,6 @@ apply . wasmtime-mul-add.patch
 # arm64: a spill also copies the value to the register that soon reloads it, if
 # that one is free until then (GREENT_CRANELIFT_EARLY_RELOAD=0 turns it off).
 apply . wasmtime-early-reload.patch
+# arm64: in a long block, the copy can also go to another free register.
+apply . wasmtime-early-reload-long.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"

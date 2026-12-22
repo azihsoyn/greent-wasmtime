@@ -732,6 +732,22 @@ Sightglass on 8 arm64 GitHub runners, over 8 code positions. Change in run time 
 - On x86_64 (8 runners with 5 kinds of CPU) no difference could be told from the noise, so it is on for arm64 only.
 - Making one instruction of two spills (`GREENT_CRANELIFT_PAIR_SPILLS`) can move one of them down. The copy never goes to a register that such a spill still has to read. The first prototype missed this, and 1 of 320 random functions computed a wrong result. After the fix 1,280 of them are right. The function that found it is in `runtests/early-reload.clif`.
 
+## In long blocks, the value to reload can go to another free register (arm64, 2026-12-22)
+
+`patches/wasmtime-early-reload-long.patch`. The `mov` right after a spill only works when the register that reloads the value is free until the reload. If it is not, look for a register that nothing uses until then and that is next written, not read, and put the value there. The reload becomes a `mov` from that register. This adds one instruction. It is done only in blocks of at least 256 instructions, for reloads up to 80 instructions ahead (short blocks still look 32 ahead, and only at the register that reloads the value).
+
+keccak's computation is one block of 4,710 instructions. Its estimated dependency chain goes from 444 to 404 cycles (greent's LLVM has 340, Wasmer 405), and the instruction count from 10,070 to 10,106. Change in run time (%, over 8 code positions, ± is the standard error between runners):
+
+| keccak, how far it looks | V3 (6 runners) | N2 (10 runners) |
+| --- | ---: | ---: |
+| same setting twice | −0.00 ± 0.02 | −0.01 ± 0.02 |
+| 8 ahead | −0.60 ± 0.00 | +0.26 ± 0.02 |
+| 20 ahead | −1.25 ± 0.01 | +0.54 ± 0.02 |
+| 80 ahead (adopted) | −2.21 ± 0.01 | +0.43 ± 0.02 |
+
+- It is slower on N2. Looking 20 ahead adds 18 `mov`s and is slower than looking 80 ahead, which adds 36, so the number of instructions alone does not explain it. The reason is not known. The gain on V3 is larger, so it was adopted.
+- At first it was done in every block. starlingmonkey then took +0.55 ± 0.20% on 5 V3 runners (against the mean of the same setting twice), which could not be put down to noise, so it was limited to long blocks. Of the 29 programs in Sightglass's default suite only keccak's machine code changes, and it is the code measured in the table above.
+
 ## A multiply by 2^k + 1 as one add (arm64, 2026-12-22)
 
 `patches/wasmtime-mul-add.patch`, `GREENT_CRANELIFT_MUL_ADD` (`=0` turns it off). A multiply by 2^k + 1, such as 3, 5, 9 or 17, is now `add w0, w0, w0, lsl #3` instead of `mov w1, #9` and `mul w0, w0, w1`, as LLVM does it. Sightglass's hashset multiplies by 9 in its hash.
