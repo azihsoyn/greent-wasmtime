@@ -1,0 +1,92 @@
+diff --git a/cranelift/codegen/src/isa/aarch64/lower.isle b/cranelift/codegen/src/isa/aarch64/lower.isle
+index cec4716..1617656 100644
+--- a/cranelift/codegen/src/isa/aarch64/lower.isle
++++ b/cranelift/codegen/src/isa/aarch64/lower.isle
+@@ -950,6 +950,27 @@
+ ;;;; Rules for `imul` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+ 
+ ;; `i64` and smaller.
++;; greent patch (`GREENT_CRANELIFT_MUL_ADD=1`): multiply by 2^k + 1, by
++;; (2^k + 1) * 2^m and by 2^k - 1 with shifts and an add or a subtract, instead of
++;; building the constant and multiplying.
++(rule 12 (lower (imul (ty_32_or_64 ty) x (u64_from_iconst c)))
++      (if-let amt (mul_add_shift ty c))
++      (add_shift ty x x amt))
++(rule 11 (lower (imul (ty_32_or_64 ty) x (u64_from_iconst c)))
++      (if-let amt (mul_odd_add_shift ty c))
++      (lsl_imm ty (add_shift ty x x amt) (mul_even_shift c)))
++(rule 10 (lower (imul (ty_32_or_64 ty) x (u64_from_iconst c)))
++      (if-let amt (mul_sub_shift ty c))
++      (sub ty (lsl_imm ty x (imm_shift_from_u8 amt)) x))
++(decl pure partial mul_add_shift (Type u64) ShiftOpAndAmt)
++(extern constructor mul_add_shift mul_add_shift)
++(decl pure partial mul_odd_add_shift (Type u64) ShiftOpAndAmt)
++(extern constructor mul_odd_add_shift mul_odd_add_shift)
++(decl mul_even_shift (u64) ImmShift)
++(extern constructor mul_even_shift mul_even_shift)
++(decl pure partial mul_sub_shift (Type u64) u8)
++(extern constructor mul_sub_shift mul_sub_shift)
++
+ (rule imul_base_case -3 (lower (imul (ty_int_ref_scalar_64_extract ty) x y))
+       (madd ty x y (zero_reg)))
+ 
+diff --git a/cranelift/codegen/src/isa/aarch64/lower/isle.rs b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
+index 9f525fa..049145a 100644
+--- a/cranelift/codegen/src/isa/aarch64/lower/isle.rs
++++ b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
+@@ -316,6 +316,37 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
+         if n == 0 { None } else { Imm12::maybe_from_u64(n) }
+     }
+ 
++    /// greent patch: `k`, when `c` is 2^k + 1.
++    fn mul_add_shift(&mut self, ty: Type, c: u64) -> Option<ShiftOpAndAmt> {
++        let shifted = c.checked_sub(1)?;
++        if !mul_add_enabled() || shifted < 2 || !shifted.is_power_of_two() {
++            return None;
++        }
++        self.lshl_from_u64(ty, shifted.trailing_zeros().into())
++    }
++
++    /// greent patch: `k`, when `c` is (2^k + 1) * 2^m with m > 0.
++    fn mul_odd_add_shift(&mut self, ty: Type, c: u64) -> Option<ShiftOpAndAmt> {
++        if c == 0 || c % 2 == 1 {
++            return None;
++        }
++        self.mul_add_shift(ty, c >> c.trailing_zeros())
++    }
++
++    /// The `m` of `mul_odd_add_shift`, which is less than 64.
++    fn mul_even_shift(&mut self, c: u64) -> ImmShift {
++        self.imm_shift_from_u8(c.trailing_zeros() as u8)
++    }
++
++    /// greent patch: `k`, when `c` is 2^k - 1.
++    fn mul_sub_shift(&mut self, ty: Type, c: u64) -> Option<u8> {
++        let k = c.trailing_ones();
++        if !mul_add_enabled() || k < 3 || k >= ty.bits() || c >> k != 0 {
++            return None;
++        }
++        Some(k as u8)
++    }
++
+     fn mask_mov_enabled(&mut self) -> bool {
+         mask_mov_enabled()
+     }
+@@ -1180,6 +1211,17 @@ fn store_zero_enabled() -> bool {
+     true
+ }
+ 
++#[cfg(feature = "std")]
++fn mul_add_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_MUL_ADD").is_some_and(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn mul_add_enabled() -> bool {
++    false
++}
++
+ #[cfg(feature = "std")]
+ fn mask_mov_enabled() -> bool {
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

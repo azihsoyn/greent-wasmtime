@@ -141,9 +141,9 @@ jobs:
         run: |
           git submodule update --init --depth 1 vendor/wasmtime-src
           # The vendored code on main (with ccmp and spill pairing), then the measurement patches.
-          git -C vendor/wasmtime-src fetch -q --depth 1 origin 9ca00e1846ad94b3df5c03377b9c78b7b1b84635
-          git -C vendor/wasmtime-src checkout -q 9ca00e1846ad94b3df5c03377b9c78b7b1b84635
-          git -C vendor/wasmtime-src apply ../../exp/shift.patch ../../exp/jitter.patch ../../exp/mask-mov.patch
+          git -C vendor/wasmtime-src fetch -q --depth 1 origin 387c26814df9c77ada300660dfee144ec7b48f46
+          git -C vendor/wasmtime-src checkout -q 387c26814df9c77ada300660dfee144ec7b48f46
+          git -C vendor/wasmtime-src apply ../../exp/gap.patch ../../exp/mul-add.patch
 
       - name: Build the runners
         run: |

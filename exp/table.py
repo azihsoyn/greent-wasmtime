@@ -1,8 +1,8 @@
-"""Sightglass: x & 0xffffffff as mov wd, wn, over 8 code layouts (all code moved, and each
+"""Sightglass: multiplies by constants as shifts and adds, over 8 code layouts (all code moved, and each
 function moved by its own amount)."""
 import filecmp, json, math, os, random, statistics as st, subprocess, tempfile, time
 G, SG = os.environ["SGBIN"], os.environ["SIGHTGLASS"] + "/benchmarks/"
-T = "GREENT_CRANELIFT_MASK_MOV"
+T = "GREENT_CRANELIFT_MUL_ADD"
 V = {"off": {}, "off again": {}, "on": {T: "1"}}
 # These use tail calls, which the runner does not enable with LLVM.
 NO_LLVM = ("ocaml", "hoot")
