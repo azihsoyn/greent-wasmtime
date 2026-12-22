@@ -6,8 +6,7 @@ MODEL = subprocess.run("lscpu | grep 'Model name'", shell=True, capture_output=T
 CPU = {"SG_CPU": "neoverse_n2"} if "N2" in MODEL else {"SG_CPU": "neoverse_v3"} if "V3" in MODEL else {}
 K = ("EARLY_USES", "BACK_BRANCH", "REGALLOC_TRIM", "KEEP_IN_LOOP", "THREAD_SELECT")
 on = lambda *names: {**CPU, **{"GREENT_CRANELIFT_" + k: "1" if k in names else "0" for k in K}}
-V = {"off": on(), "off again": on(), "early": on("EARLY_USES"), "trim": on("REGALLOC_TRIM"), "keep": on("KEEP_IN_LOOP"), "select": on("THREAD_SELECT"),
-     "all": on("EARLY_USES", "REGALLOC_TRIM", "KEEP_IN_LOOP", "THREAD_SELECT"), "all but trim": on("EARLY_USES", "KEEP_IN_LOOP", "THREAD_SELECT"), "all and back": on(*K)}
+V = {"off": on(), "off again": on(), "select": on("THREAD_SELECT"), "trim": on("REGALLOC_TRIM"), "select, trim": on("THREAD_SELECT", "REGALLOC_TRIM"), "all": on("EARLY_USES", "REGALLOC_TRIM", "KEEP_IN_LOOP", "THREAD_SELECT")}
 # These use tail calls, which the runner does not enable with LLVM.
 NO_LLVM = ("ocaml", "hoot")
 P, ROUNDS, SHARD = range(int(os.environ.get("LAYOUTS", "8"))), int(os.environ.get("ROUNDS", "5")), int(os.environ.get("SHARD", "1"))

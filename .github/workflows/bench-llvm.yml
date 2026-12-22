@@ -106,12 +106,17 @@ jobs:
           export SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass"
           mkdir -p "$RUNNER_TEMP/prof"
           lscpu | grep 'Model name' | tee "$RUNNER_TEMP/prof/cpu.txt"
-          # Hardware counters with and without LR as an allocatable register, and where the time goes.
-          export VARIANTS='{"off": {"SG_CPU": "neoverse_v3", "GREENT_CRANELIFT_LINK_REG": "0"}, "link": {"SG_CPU": "neoverse_v3"}}'
-          for w in shootout/shootout-xchacha20 shootout/shootout-switch tinygo/tinygo-regex shootout/shootout-keccak; do
-            n=$(basename "$w")
-            { echo "### $w"; ROUNDS=9 python3 exp/link-counters.py "$w.wasm"; } | tee "$RUNNER_TEMP/prof/counters-$n.txt" | tee -a "$GITHUB_STEP_SUMMARY"
-            OUT="$RUNNER_TEMP/prof/$n" RUNS=40 python3 exp/prof.py "$w.wasm" | tee "$RUNNER_TEMP/prof/$n.log"
+          # hashset: hardware counters with and without a change, and where cycles and mispredictions are.
+          w=hashset/benchmark
+          for c in keep:KEEP_IN_LOOP early:EARLY_USES; do
+            n=${c%%:*}
+            off='"SG_CPU": "neoverse_v3"'
+            for k in EARLY_USES BACK_BRANCH REGALLOC_TRIM KEEP_IN_LOOP THREAD_SELECT; do off="$off, \"GREENT_CRANELIFT_$k\": \"0\""; done
+            export VARIANTS="{\"off\": {$off}, \"$n\": {${off/${c##*:}\": \"0/${c##*:}\": \"1}}}"
+            echo "$VARIANTS"
+            { echo "### $n"; ROUNDS=7 python3 exp/link-counters.py "$w.wasm"; } | tee "$RUNNER_TEMP/prof/counters-$n.txt" | tee -a "$GITHUB_STEP_SUMMARY"
+            OUT="$RUNNER_TEMP/prof/$n-cycles" RUNS=40 python3 exp/prof.py "$w.wasm" | tee "$RUNNER_TEMP/prof/$n-cycles.log"
+            OUT="$RUNNER_TEMP/prof/$n-misses" RUNS=40 PERF_EVENT="-c 101 -e r22:u" python3 exp/prof.py "$w.wasm" | tee "$RUNNER_TEMP/prof/$n-misses.log"
           done
 
       - if: steps.cpu.outputs.v3 == 'true'
@@ -203,4 +208,4 @@ jobs:
           set -o pipefail
           git clone -q https://github.com/bytecodealliance/sightglass.git "$RUNNER_TEMP/sightglass"
           git -C "$RUNNER_TEMP/sightglass" checkout -q f0d2040f4b1c521be5b763241f5c3b1146efff97
-          SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass" ONLY=hashset LAYOUTS=16 ROUNDS=8 python3 exp/table.py | tee -a "$GITHUB_STEP_SUMMARY"
+          SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass" LAYOUTS=8 ROUNDS=4 python3 exp/table.py | tee -a "$GITHUB_STEP_SUMMARY"

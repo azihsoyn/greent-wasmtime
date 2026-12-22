@@ -15,7 +15,7 @@ for v, env in VARIANTS.items():
     addr, off, size = (int(x, 16) for x in re.search(r" \.text\s+PROGBITS\s+(\w+) (\w+) (\w+)", sec).groups())
     hits, total, times = collections.Counter(), 0, []
     for _ in range(RUNS):
-        p = subprocess.run(["perf", "record", "-q", "-F", "20000", "-e", "cycles:u", "-o", data, E["SGBIN"], W],
+        p = subprocess.run(["perf", "record", "-q", *E.get("PERF_EVENT", "-F 20000 -e cycles:u").split(), "-o", data, E["SGBIN"], W],
                            env={**E, **env, "CWASM": code, "SG_BASE": "1"}, capture_output=True, text=True)
         m = re.search(r"BASE (\d+) (\d+)", p.stderr)
         if p.returncode or not m:
