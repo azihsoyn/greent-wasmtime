@@ -25,10 +25,10 @@ index 5c3a47a..134e345 100644
  mod nan_canonicalization;
 diff --git a/cranelift/codegen/src/schedule.rs b/cranelift/codegen/src/schedule.rs
 new file mode 100644
-index 0000000..c6428d1
+index 0000000..864bf68
 --- /dev/null
 +++ b/cranelift/codegen/src/schedule.rs
-@@ -0,0 +1,250 @@
+@@ -0,0 +1,263 @@
 +//! greent patch (on unless `GREENT_CRANELIFT_SCHEDULE=0`): within a block,
 +//! puts the instructions that the longest computations wait for first.
 +//!
@@ -85,21 +85,20 @@ index 0000000..c6428d1
 +    })
 +}
 +
-+/// Whether a block is a whole loop that does little but compute: it jumps back
-+/// to itself, calls nothing, works on integers only, and at most one in 16 of
-+/// its instructions uses memory. In other code the order matters less, and
-+/// stays. SIMD table lookups need given registers, and another order can add
-+/// moves to them.
-+fn compute_loop(func: &Function, block: Block) -> bool {
++/// Whether a block does little but compute: it calls nothing, works on
++/// integers only, and few of its instructions use memory. In other code the
++/// order matters less, and stays. SIMD table lookups need given registers, and
++/// another order can add moves to them.
++fn computes(func: &Function, block: Block) -> bool {
 +    let Some(end) = func.layout.last_inst(block) else {
 +        return false;
 +    };
 +    let dfg = &func.dfg;
-+    if !dfg.insts[end]
++    let is_loop = dfg.insts[end]
 +        .branch_destination(&dfg.jump_tables, &dfg.exception_tables)
 +        .iter()
-+        .any(|to| to.block(&dfg.value_lists) == block)
-+    {
++        .any(|to| to.block(&dfg.value_lists) == block);
++    if !is_loop && !outside_loops() {
 +        return false;
 +    }
 +    let (mut all, mut memory) = (0, 0);
@@ -116,7 +115,11 @@ index 0000000..c6428d1
 +        all += u32::from(op != Opcode::Iconst);
 +        memory += u32::from(op.can_load() || op.can_store());
 +    }
-+    all >= MIN_INSTS && memory * 16 <= all
++    if is_loop {
++        all >= MIN_INSTS && memory * 16 <= all
++    } else {
++        all >= 2 * MIN_INSTS && memory * 8 <= all
++    }
 +}
 +
 +/// Runs after the egraph pass, which makes the order.
@@ -128,7 +131,7 @@ index 0000000..c6428d1
 +    let blocks: Vec<Block> = func
 +        .layout
 +        .blocks()
-+        .filter(|&b| compute_loop(func, b))
++        .filter(|&b| computes(func, b))
 +        .collect();
 +    if blocks.is_empty() {
 +        return;
@@ -195,9 +198,7 @@ index 0000000..c6428d1
 +        if new == old {
 +            continue;
 +        }
-+        let was = live(func, &old, &outside, &mut last_use);
-+        let is = live(func, &new, &outside, &mut last_use);
-+        if (0..2).any(|c| is[c] > MAX_LIVE.max(was[c])) {
++        if live(func, &new, &outside, &mut last_use)[0] > MAX_LIVE {
 +            continue;
 +        }
 +        for &inst in &new[..new.len() - 1] {
@@ -278,4 +279,16 @@ index 0000000..c6428d1
 +#[cfg(not(feature = "std"))]
 +fn step() -> u32 {
 +    0
++}
++
++/// Whether blocks that are not loops are reordered too.
++#[cfg(feature = "std")]
++fn outside_loops() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_SCHEDULE_ALL").is_some())
++}
++
++#[cfg(not(feature = "std"))]
++fn outside_loops() -> bool {
++    false
 +}

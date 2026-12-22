@@ -1,9 +1,9 @@
-"""Sightglass: loops that only compute are reordered, over 8 code layouts (all code moved, and each
+"""Sightglass: code that only computes is reordered, over 8 code layouts (all code moved, and each
 function moved by its own amount)."""
 import filecmp, json, math, os, random, statistics as st, subprocess, tempfile, time
 G, SG = os.environ["SGBIN"], os.environ["SIGHTGLASS"] + "/benchmarks/"
 T = "GREENT_CRANELIFT_SCHEDULE"
-V = {"off": {}, "off again": {}, "on": {T: "1"}, "2": {T: "2"}, "3": {T: "3"}, "4": {T: "4"}}
+V = {"off": {}, "off again": {}, "loop 2": {T: "2"}, "all 1": {T: "1", T + "_ALL": "1"}, "all 2": {T: "2", T + "_ALL": "1"}}
 # These use tail calls, which the runner does not enable with LLVM.
 NO_LLVM = ("ocaml", "hoot")
 P, ROUNDS, SHARD = range(8), int(os.environ.get("ROUNDS", "5")), int(os.environ.get("SHARD", "1"))
@@ -29,8 +29,8 @@ for w in suite:
             t = time.perf_counter_ns()
             sg(w, v, s, COMPILE_TO=name(v, s))
             comp[v].append(time.perf_counter_ns() - t)
-    same = [b for b in ("", "llvm ") if b + "on" in use and filecmp.cmp(name(b + "on", 0), name(b + "off", 0), False)]
-    use = [v for v in use if ("llvm " if "llvm" in v else "") not in same]
+    if all(filecmp.cmp(name(v, 0), name("off", 0), False) for v in use):
+        use = []
     r = {(v, s): [] for v in use for s in P}
     if use:
         for _ in range(ROUNDS):
