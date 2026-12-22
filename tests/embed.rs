@@ -1068,6 +1068,38 @@ fn precompiled_programs_run_without_compiling() {
     assert!(unsafe { Program::from_precompiled(&options(1), &bytes[..24]) }.is_err());
 }
 
+/// `Options::hoist_large_constants` reaches Cranelift: other code on arm64
+/// (the same elsewhere), and the same results.
+#[test]
+fn hoist_large_constants_changes_only_the_code() {
+    let wat = module(
+        r#"
+  (func (export "wasi_thread_start") (param $tid i32) (param $arg i32))
+  (func (export "mix") (param $n i32) (param $x i64) (result i64)
+    (loop $l
+      (local.set $x (i64.xor
+        (i64.mul (local.get $x) (i64.const 0x123456789abcdef1))
+        (i64.shr_u (local.get $x) (i64.const 7))))
+      (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+    (local.get $x))
+"#,
+    );
+    let hoist = Options { hoist_large_constants: true, ..options(1) };
+    let mix = |options: &Options| {
+        let bytes = Program::precompile(options, wat.as_bytes()).unwrap();
+        // SAFETY: just made by `precompile` with the same options.
+        let program = unsafe { Program::from_precompiled(options, &bytes) }.unwrap();
+        let (test, _log) = Test::new(OnTrap::Exit);
+        let out = run(&program, test, Thread::main(), WasiCtxBuilder::new(), "mix", &[Val::I32(100), Val::I64(3)]).unwrap();
+        assert!(matches!(out.end, End::Returned), "{:?}", out.end);
+        (out.results[0].unwrap_i64(), program.module().text().to_vec())
+    };
+    let (x, code) = mix(&options(1));
+    let (y, hoisted) = mix(&hoist);
+    assert_eq!(x, y);
+    assert_eq!(code != hoisted, cfg!(target_arch = "aarch64"));
+}
+
 /// Threads waiting in `block_on` while their stacks are compacted: the
 /// wait's bookkeeping (a waker list node of the stop notification) must not
 /// live on the fiber stack, whose pages go back to the OS while it waits.

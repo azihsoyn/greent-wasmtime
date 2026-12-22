@@ -714,6 +714,27 @@ Sightglass's default suite of 29 programs, on 8 arm64 GitHub runners, over 8 cod
 - x86_64 code does not change.
 - Compiling takes 0.3% less time.
 
+## A setting to build large constants once, in front of a loop (arm64, 2026-12-22, off by default)
+
+`patches/wasmtime-hoist-large-constants.patch` adds the Cranelift setting `hoist_large_constants`; greent turns it on with `Options::hoist_large_constants`, or `GREENT_HOIST_LARGE_CONSTANTS=true` for the CLI. Cranelift builds integer constants again in each block that uses them. With the setting, a constant that does not fit in 16 bits (nor does its complement) is built once in front of a loop, like other computations that do not change in it. On arm64 such a constant often takes 2 to 4 instructions. In exchange it takes a register for the whole loop.
+
+In Ayu's ayu-bench (Apple M5 Pro), `results` went from 2.3 ms to 1.6 ms.
+
+Sightglass's default suite of 29 programs, on 8 arm64 GitHub runners, over 8 code positions. Change in run time (%, ± on N2 is the standard error between runners):
+
+| | Neoverse N2 (7 runners) | Neoverse V3 (1 runner) |
+| --- | ---: | ---: |
+| rust-json | −3.66 ± 0.17 | −1.20 |
+| starlingmonkey | +1.63 ± 0.13 | +2.29 |
+| tinygo-regex | +1.47 ± 0.03 | +1.92 |
+| mean of 29 | −0.03 ± 0.01 | +0.24 |
+| mean of 29 (same setting twice) | +0.01 ± 0.02 | +0.11 |
+
+- Some programs get slower and the mean does not improve, so it is off by default.
+- Compiling takes 0.6% longer.
+- It is a Cranelift setting and not an environment variable, so an embedder can choose it in code, and it is part of the key of the cache of compiled code.
+- Not rebuilding adds and subtracts of constants either was tried too. It made some of Ayu's benchmarks faster and others slower, so it was left out.
+
 ## `icmp (band a b), 0` as one `tst` (brought back, 2026-12-22)
 
 `patches/wasmtime-test-band.patch`, `GREENT_CRANELIFT_TEST_BAND` (`=0` turns it off). The change dropped on 2026-12-19 as "no time difference" (see "Removed (2026-12-19)" below) is back: when `a & b` is compared with 0, arm64 uses `tst a, b` (signed conditions only) and x86_64 `test a, b`, instead of an `and` and a `cmp`.

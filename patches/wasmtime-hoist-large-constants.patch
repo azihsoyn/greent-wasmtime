@@ -1,0 +1,446 @@
+diff --git a/cranelift/codegen/meta/src/shared/settings.rs b/cranelift/codegen/meta/src/shared/settings.rs
+index 1324948..d740e8d 100644
+--- a/cranelift/codegen/meta/src/shared/settings.rs
++++ b/cranelift/codegen/meta/src/shared/settings.rs
+@@ -87,6 +87,22 @@ pub(crate) fn define() -> SettingGroup {
+         true,
+     );
+ 
++    // greent patch.
++    settings.add_bool(
++        "hoist_large_constants",
++        "Build large integer constants once, in front of a loop, instead of in it.",
++        r#"
++            Integer constants are normally built again in each block that uses
++            them. With this setting, on aarch64, one that does not fit in 16
++            bits (nor does its complement) is computed once and hoisted out of
++            loops like any other computation. It then takes a register for the
++            whole loop, so this helps some programs and slows down others.
++
++            Only effective when `opt_level` is `speed` or `speed_and_size`.
++        "#,
++        false,
++    );
++
+     settings.add_bool(
+         "enable_verifier",
+         "Run the Cranelift IR verifier at strategic times during compilation.",
+diff --git a/cranelift/codegen/src/context.rs b/cranelift/codegen/src/context.rs
+index 1e1d1ff..e49aa3d 100644
+--- a/cranelift/codegen/src/context.rs
++++ b/cranelift/codegen/src/context.rs
+@@ -400,6 +400,14 @@ impl Context {
+             ctrl_plane,
+             &mut self.cfg,
+             fisa.flags.enable_licm(),
++            // greent patch.
++            fisa.flags.hoist_large_constants()
++                && fisa.isa.is_some_and(|isa| {
++                    matches!(
++                        isa.triple().architecture,
++                        target_lexicon::Architecture::Aarch64(_)
++                    )
++                }),
+         );
+         pass.run();
+         log::debug!("egraph stats: {:?}", pass.stats);
+diff --git a/cranelift/codegen/src/egraph/mod.rs b/cranelift/codegen/src/egraph/mod.rs
+index ba4c0d9..2b2cbc8 100644
+--- a/cranelift/codegen/src/egraph/mod.rs
++++ b/cranelift/codegen/src/egraph/mod.rs
+@@ -132,6 +132,8 @@ pub struct EgraphPass<'a> {
+     /// Whether to hoist loop-invariant computations out of loops during
+     /// elaboration.
+     enable_licm: bool,
++    /// greent patch: the `hoist_large_constants` setting, on aarch64.
++    hoist_large_constants: bool,
+ }
+ 
+ /// The maximum number of rewrites we will take from a single call into ISLE.
+@@ -161,6 +163,8 @@ where
+     /// The index of each block in `gvn_map_blocks`, set when the block is pushed.
+     gvn_map_depth: &'opt SecondaryMap<Block, u32>,
+     pub(crate) remat_values: &'opt mut FxHashSet<Value>,
++    /// greent patch: see `EgraphPass`.
++    pub(crate) hoist_large_constants: bool,
+     pub(crate) stats: &'opt mut Stats,
+     domtree: &'opt DominatorTree,
+     /// The pre-egraph control-flow graph, used by the alias analysis to lazily
+@@ -831,6 +835,7 @@ impl<'a> EgraphPass<'a> {
+         ctrl_plane: &'a mut ControlPlane,
+         cfg: &'a mut ControlFlowGraph,
+         enable_licm: bool,
++        hoist_large_constants: bool,
+     ) -> Self {
+         Self {
+             func,
+@@ -840,6 +845,7 @@ impl<'a> EgraphPass<'a> {
+             ctrl_plane,
+             cfg,
+             enable_licm,
++            hoist_large_constants,
+             branch_to_trap_analysis: BranchToTrapAnalysis::default(),
+             stats: Stats::default(),
+             remat_values: FxHashSet::default(),
+@@ -1043,6 +1049,7 @@ impl<'a> EgraphPass<'a> {
+                     extractor_fuel: EXTRACTOR_FUEL,
+                     subsume_values: FxHashSet::default(),
+                     remat_values: &mut self.remat_values,
++                    hoist_large_constants: self.hoist_large_constants,
+                     stats: &mut self.stats,
+                     domtree: &self.domtree,
+                     cfg: &*self.cfg,
+diff --git a/cranelift/codegen/src/opts.rs b/cranelift/codegen/src/opts.rs
+index 34680ab..238b749 100644
+--- a/cranelift/codegen/src/opts.rs
++++ b/cranelift/codegen/src/opts.rs
+@@ -466,6 +466,14 @@ impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
+         remat_cmp_enabled()
+     }
+ 
++    fn remat_iconst(&mut self, k: u64) -> bool {
++        // The complement of a 32-bit constant is taken in 32 bits.
++        !self.ctx.hoist_large_constants
++            || k <= 0xffff
++            || !k <= 0xffff
++            || (k <= 0xffff_ffff && (!k & 0xffff_ffff) <= 0xffff)
++    }
++
+     fn div_const_magic_s64(&mut self, d: i64) -> generated_code::DivConstMagicS64 {
+         let div_const::MS64 { mul_by, shift_by } = div_const::magic_s64(d);
+         generated_code::DivConstMagicS64::S64 {
+diff --git a/cranelift/codegen/src/opts/remat.isle b/cranelift/codegen/src/opts/remat.isle
+index 251c479..2957113 100644
+--- a/cranelift/codegen/src/opts/remat.isle
++++ b/cranelift/codegen/src/opts/remat.isle
+@@ -35,8 +35,13 @@
+ (extern constructor remat_cmp remat_cmp)
+ (rule (simplify x @ (bnot _ _))
+       (remat x))
+-(rule (simplify x @ (iconst _ _))
++;; greent patch: all constants, or with the setting `hoist_large_constants` only
++;; those that fit in 16 bits, or whose complement does.
++(rule (simplify x @ (iconst_u _ k))
++      (if-let true (remat_iconst k))
+       (remat x))
++(decl pure remat_iconst (u64) bool)
++(extern constructor remat_iconst remat_iconst)
+ (rule (simplify x @ (f32const _ _))
+       (remat x))
+ (rule (simplify x @ (f64const _ _))
+diff --git a/cranelift/codegen/src/settings.rs b/cranelift/codegen/src/settings.rs
+index 4bdff71..80aeeca 100644
+--- a/cranelift/codegen/src/settings.rs
++++ b/cranelift/codegen/src/settings.rs
+@@ -500,6 +500,7 @@ regalloc_checker = false
+ regalloc_verbose_logs = false
+ enable_alias_analysis = true
+ enable_licm = true
++hoist_large_constants = false
+ enable_verifier = true
+ is_pic = false
+ use_colocated_libcalls = false
+diff --git a/cranelift/filetests/filetests/egraph/hoist-large-constants-off.clif b/cranelift/filetests/filetests/egraph/hoist-large-constants-off.clif
+new file mode 100644
+index 0000000..080de08
+--- /dev/null
++++ b/cranelift/filetests/filetests/egraph/hoist-large-constants-off.clif
+@@ -0,0 +1,91 @@
++test optimize precise-output
++set opt_level=speed
++target aarch64
++
++;; greent patch: without the setting, every constant is computed in the loop.
++
++function %in_loop(i32, i64) -> i64 {
++block0(v0: i32, v1: i64):
++    jump block1(v0, v1)
++
++block1(v2: i32, v3: i64):
++    v4 = iconst.i64 0x1234_5678_9abc
++    v5 = imul v3, v4
++    v6 = iconst.i64 1000
++    v7 = imul v3, v6
++    v8 = iconst.i64 -1000
++    v12 = umulhi v3, v8
++    v13 = bxor v5, v7
++    v9 = bxor v13, v12
++    v10 = iconst.i32 1
++    v11 = isub v2, v10
++    brif v11, block1(v11, v9), block2
++
++block2:
++    return v9
++}
++
++; function %in_loop(i32, i64) -> i64 fast {
++; block0(v0: i32, v1: i64):
++;     v10 = iconst.i32 1
++;     v4 = iconst.i64 0x1234_5678_9abc
++;     v6 = iconst.i64 1000
++;     v8 = iconst.i64 -1000
++;     jump block1(v0, v1)
++;
++; block1(v2: i32, v3: i64):
++;     v14 = iconst.i32 1
++;     v15 = isub v2, v14  ; v14 = 1
++;     v16 = iconst.i64 0x1234_5678_9abc
++;     v17 = imul v3, v16  ; v16 = 0x1234_5678_9abc
++;     v18 = iconst.i64 1000
++;     v19 = imul v3, v18  ; v18 = 1000
++;     v13 = bxor v17, v19
++;     v20 = iconst.i64 -1000
++;     v21 = umulhi v3, v20  ; v20 = -1000
++;     v9 = bxor v13, v21
++;     brif v15, block1(v15, v9), block2
++;
++; block2:
++;     return v9
++; }
++
++function %in_loop_i32(i32, i32) -> i32 {
++block0(v0: i32, v1: i32):
++    jump block1(v0, v1)
++
++block1(v2: i32, v3: i32):
++    v4 = iconst.i32 0x9e37_79b1
++    v5 = imul v3, v4
++    v6 = iconst.i32 -1000
++    v8 = umulhi v3, v6
++    v7 = bxor v5, v8
++    v10 = iconst.i32 1
++    v11 = isub v2, v10
++    brif v11, block1(v11, v7), block2
++
++block2:
++    return v7
++}
++
++; function %in_loop_i32(i32, i32) -> i32 fast {
++; block0(v0: i32, v1: i32):
++;     v10 = iconst.i32 1
++;     v4 = iconst.i32 -1640531535
++;     v6 = iconst.i32 -1000
++;     jump block1(v0, v1)
++;
++; block1(v2: i32, v3: i32):
++;     v12 = iconst.i32 1
++;     v13 = isub v2, v12  ; v12 = 1
++;     v14 = iconst.i32 -1640531535
++;     v15 = imul v3, v14  ; v14 = -1640531535
++;     v16 = iconst.i32 -1000
++;     v17 = umulhi v3, v16  ; v16 = -1000
++;     v7 = bxor v15, v17
++;     brif v13, block1(v13, v7), block2
++;
++; block2:
++;     return v7
++; }
++
+diff --git a/cranelift/filetests/filetests/egraph/hoist-large-constants-x64.clif b/cranelift/filetests/filetests/egraph/hoist-large-constants-x64.clif
+new file mode 100644
+index 0000000..a250b10
+--- /dev/null
++++ b/cranelift/filetests/filetests/egraph/hoist-large-constants-x64.clif
+@@ -0,0 +1,92 @@
++test optimize precise-output
++set opt_level=speed
++set hoist_large_constants=true
++target x86_64
++
++;; greent patch: the setting does nothing on x86_64.
++
++function %in_loop(i32, i64) -> i64 {
++block0(v0: i32, v1: i64):
++    jump block1(v0, v1)
++
++block1(v2: i32, v3: i64):
++    v4 = iconst.i64 0x1234_5678_9abc
++    v5 = imul v3, v4
++    v6 = iconst.i64 1000
++    v7 = imul v3, v6
++    v8 = iconst.i64 -1000
++    v12 = umulhi v3, v8
++    v13 = bxor v5, v7
++    v9 = bxor v13, v12
++    v10 = iconst.i32 1
++    v11 = isub v2, v10
++    brif v11, block1(v11, v9), block2
++
++block2:
++    return v9
++}
++
++; function %in_loop(i32, i64) -> i64 fast {
++; block0(v0: i32, v1: i64):
++;     v10 = iconst.i32 1
++;     v4 = iconst.i64 0x1234_5678_9abc
++;     v6 = iconst.i64 1000
++;     v8 = iconst.i64 -1000
++;     jump block1(v0, v1)
++;
++; block1(v2: i32, v3: i64):
++;     v14 = iconst.i32 1
++;     v15 = isub v2, v14  ; v14 = 1
++;     v16 = iconst.i64 0x1234_5678_9abc
++;     v17 = imul v3, v16  ; v16 = 0x1234_5678_9abc
++;     v18 = iconst.i64 1000
++;     v19 = imul v3, v18  ; v18 = 1000
++;     v13 = bxor v17, v19
++;     v20 = iconst.i64 -1000
++;     v21 = umulhi v3, v20  ; v20 = -1000
++;     v9 = bxor v13, v21
++;     brif v15, block1(v15, v9), block2
++;
++; block2:
++;     return v9
++; }
++
++function %in_loop_i32(i32, i32) -> i32 {
++block0(v0: i32, v1: i32):
++    jump block1(v0, v1)
++
++block1(v2: i32, v3: i32):
++    v4 = iconst.i32 0x9e37_79b1
++    v5 = imul v3, v4
++    v6 = iconst.i32 -1000
++    v8 = umulhi v3, v6
++    v7 = bxor v5, v8
++    v10 = iconst.i32 1
++    v11 = isub v2, v10
++    brif v11, block1(v11, v7), block2
++
++block2:
++    return v7
++}
++
++; function %in_loop_i32(i32, i32) -> i32 fast {
++; block0(v0: i32, v1: i32):
++;     v10 = iconst.i32 1
++;     v4 = iconst.i32 -1640531535
++;     v6 = iconst.i32 -1000
++;     jump block1(v0, v1)
++;
++; block1(v2: i32, v3: i32):
++;     v12 = iconst.i32 1
++;     v13 = isub v2, v12  ; v12 = 1
++;     v14 = iconst.i32 -1640531535
++;     v15 = imul v3, v14  ; v14 = -1640531535
++;     v16 = iconst.i32 -1000
++;     v17 = umulhi v3, v16  ; v16 = -1000
++;     v7 = bxor v15, v17
++;     brif v13, block1(v13, v7), block2
++;
++; block2:
++;     return v7
++; }
++
+diff --git a/cranelift/filetests/filetests/egraph/hoist-large-constants.clif b/cranelift/filetests/filetests/egraph/hoist-large-constants.clif
+new file mode 100644
+index 0000000..4160235
+--- /dev/null
++++ b/cranelift/filetests/filetests/egraph/hoist-large-constants.clif
+@@ -0,0 +1,91 @@
++test optimize precise-output
++set opt_level=speed
++set hoist_large_constants=true
++target aarch64
++
++;; greent patch: the constants that do not fit in 16 bits, nor their complements, are
++;; computed in front of the loop.
++
++function %in_loop(i32, i64) -> i64 {
++block0(v0: i32, v1: i64):
++    jump block1(v0, v1)
++
++block1(v2: i32, v3: i64):
++    v4 = iconst.i64 0x1234_5678_9abc
++    v5 = imul v3, v4
++    v6 = iconst.i64 1000
++    v7 = imul v3, v6
++    v8 = iconst.i64 -1000
++    v12 = umulhi v3, v8
++    v13 = bxor v5, v7
++    v9 = bxor v13, v12
++    v10 = iconst.i32 1
++    v11 = isub v2, v10
++    brif v11, block1(v11, v9), block2
++
++block2:
++    return v9
++}
++
++; function %in_loop(i32, i64) -> i64 fast {
++; block0(v0: i32, v1: i64):
++;     v10 = iconst.i32 1
++;     v4 = iconst.i64 0x1234_5678_9abc
++;     v6 = iconst.i64 1000
++;     v8 = iconst.i64 -1000
++;     jump block1(v0, v1)
++;
++; block1(v2: i32, v3: i64):
++;     v14 = iconst.i32 1
++;     v15 = isub v2, v14  ; v14 = 1
++;     v5 = imul v3, v4  ; v4 = 0x1234_5678_9abc
++;     v16 = iconst.i64 1000
++;     v17 = imul v3, v16  ; v16 = 1000
++;     v13 = bxor v5, v17
++;     v18 = iconst.i64 -1000
++;     v19 = umulhi v3, v18  ; v18 = -1000
++;     v9 = bxor v13, v19
++;     brif v15, block1(v15, v9), block2
++;
++; block2:
++;     return v9
++; }
++
++function %in_loop_i32(i32, i32) -> i32 {
++block0(v0: i32, v1: i32):
++    jump block1(v0, v1)
++
++block1(v2: i32, v3: i32):
++    v4 = iconst.i32 0x9e37_79b1
++    v5 = imul v3, v4
++    v6 = iconst.i32 -1000
++    v8 = umulhi v3, v6
++    v7 = bxor v5, v8
++    v10 = iconst.i32 1
++    v11 = isub v2, v10
++    brif v11, block1(v11, v7), block2
++
++block2:
++    return v7
++}
++
++; function %in_loop_i32(i32, i32) -> i32 fast {
++; block0(v0: i32, v1: i32):
++;     v10 = iconst.i32 1
++;     v4 = iconst.i32 -1640531535
++;     v6 = iconst.i32 -1000
++;     jump block1(v0, v1)
++;
++; block1(v2: i32, v3: i32):
++;     v12 = iconst.i32 1
++;     v13 = isub v2, v12  ; v12 = 1
++;     v5 = imul v3, v4  ; v4 = -1640531535
++;     v14 = iconst.i32 -1000
++;     v15 = umulhi v3, v14  ; v14 = -1000
++;     v7 = bxor v5, v15
++;     brif v13, block1(v13, v7), block2
++;
++; block2:
++;     return v7
++; }
++
+diff --git a/crates/wasmtime/src/engine.rs b/crates/wasmtime/src/engine.rs
+index ca368e0..408cac6 100644
+--- a/crates/wasmtime/src/engine.rs
++++ b/crates/wasmtime/src/engine.rs
+@@ -525,6 +525,7 @@ information about this check\
+             | "opt_level" // opt level doesn't change semantics
+             | "enable_alias_analysis" // alias analysis-based opts don't change semantics
+             | "enable_licm" // LICM doesn't change semantics
++            | "hoist_large_constants" // greent patch: doesn't change semantics
+             | "probestack_size_log2" // probestack above asserted disabled
+             | "regalloc" // shouldn't change semantics
+             | "enable_incremental_compilation_cache_checks" // shouldn't change semantics
