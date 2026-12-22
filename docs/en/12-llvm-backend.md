@@ -714,6 +714,26 @@ Sightglass's default suite of 29 programs, on 8 arm64 GitHub runners, over 8 cod
 - x86_64 code does not change.
 - Compiling takes 0.3% less time.
 
+## A multiply by 2^k + 1 as one add (arm64, 2026-12-22)
+
+`patches/wasmtime-mul-add.patch`, `GREENT_CRANELIFT_MUL_ADD` (`=0` turns it off). A multiply by 2^k + 1, such as 3, 5, 9 or 17, is now `add w0, w0, w0, lsl #3` instead of `mov w1, #9` and `mul w0, w0, w1`, as LLVM does it. Sightglass's hashset multiplies by 9 in its hash.
+
+6 programs, on 8 arm64 GitHub runners, over 8 code positions. Change in run time (%, ± on N2 is the standard error between runners). "Two-instruction forms too" also changes 6 or 24 (an add and a shift) and 7 or 31 (a shift and a subtract):
+
+| | N2 (7 runners): as adopted | N2: two-instruction forms too | N2: same setting twice | V3 (1 runner): as adopted | V3: two-instruction forms too | V3: same setting twice |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| hashset | −0.98 ± 0.02 | −1.03 ± 0.02 | −0.04 ± 0.04 | −8.78 | −9.03 | −1.01 |
+| gcc-loops | −0.52 ± 0.04 | −0.49 ± 0.04 | −0.03 ± 0.04 | −0.45 | −0.46 | +0.11 |
+| starlingmonkey | +0.02 ± 0.12 | +0.26 ± 0.09 | −0.24 ± 0.09 | +0.03 | −0.04 | −0.47 |
+| rust-json | +0.03 ± 0.13 | +0.11 ± 0.15 | +0.13 ± 0.19 | −0.11 | −0.23 | +0.21 |
+| rust-protobuf | +0.12 ± 0.37 | −0.26 ± 0.21 | +0.05 ± 0.44 | −0.11 | −0.42 | −0.15 |
+| rust-wasmprinter | +0.07 ± 0.06 | +0.10 ± 0.05 | −0.08 ± 0.04 | +0.35 | +0.16 | +0.18 |
+
+- All 29 programs were timed with the two-instruction forms too (4 runners each of N2 and V3). The mean is −0.01 ± 0.03% on N2 and −0.26 ± 0.03% on V3; hashset on V3 is −7.13 ± 0.45%.
+- The two-instruction forms do not save an instruction. They made no other program faster, and starlingmonkey a little slower on N2, so they were left out.
+- Where the product is added to something, it is still one `madd`.
+- In these measurements the bytes that move the code sit between functions. Before, they were `nop`s at the start of each function, which run, so hashset, which calls small functions many times, looked slower than it is.
+
 ## The low 32 bits of a value as a `mov` (arm64, 2026-12-22)
 
 `patches/wasmtime-mask-mov.patch`, `GREENT_CRANELIFT_MASK_MOV` (`=0` turns it off). `x & 0xffffffff` is now `mov w0, w1` instead of `and x0, x1, #0xffffffff`, as LLVM does it. The result and the code size are the same, and it is faster on CPUs that do such a `mov` without an execution unit. The rules that make a shift and a mask one instruction (`GREENT_CRANELIFT_MASK32`) still come first.
