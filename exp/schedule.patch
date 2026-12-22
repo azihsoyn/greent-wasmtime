@@ -1,5 +1,5 @@
 diff --git a/cranelift/codegen/src/context.rs b/cranelift/codegen/src/context.rs
-index 1e1d1ff2..5b12703b 100644
+index e49aa3d..2e12d15 100644
 --- a/cranelift/codegen/src/context.rs
 +++ b/cranelift/codegen/src/context.rs
 @@ -208,6 +208,8 @@ impl Context {
@@ -12,7 +12,7 @@ index 1e1d1ff2..5b12703b 100644
              }
          }
 diff --git a/cranelift/codegen/src/lib.rs b/cranelift/codegen/src/lib.rs
-index 5c3a47a3..134e345c 100644
+index 5c3a47a..134e345 100644
 --- a/cranelift/codegen/src/lib.rs
 +++ b/cranelift/codegen/src/lib.rs
 @@ -89,6 +89,7 @@ mod ctxhash;
@@ -25,10 +25,10 @@ index 5c3a47a3..134e345c 100644
  mod nan_canonicalization;
 diff --git a/cranelift/codegen/src/schedule.rs b/cranelift/codegen/src/schedule.rs
 new file mode 100644
-index 00000000..dcee4158
+index 0000000..c6428d1
 --- /dev/null
 +++ b/cranelift/codegen/src/schedule.rs
-@@ -0,0 +1,224 @@
+@@ -0,0 +1,250 @@
 +//! greent patch (on unless `GREENT_CRANELIFT_SCHEDULE=0`): within a block,
 +//! puts the instructions that the longest computations wait for first.
 +//!
@@ -49,7 +49,7 @@ index 00000000..dcee4158
 +const MAX_LIVE: usize = 10;
 +
 +/// A block with fewer instructions has little to reorder.
-+const MIN_INSTS: usize = 8;
++const MIN_INSTS: u32 = 8;
 +
 +/// Cycles from an instruction to the ones that use its result, roughly.
 +fn latency(func: &Function, inst: Inst, uses: &SecondaryMap<Value, u32>) -> u32 {
@@ -85,32 +85,51 @@ index 00000000..dcee4158
 +    })
 +}
 +
-+/// Whether many of a block's instructions use the result of the one before
-+/// them. In the others the order matters less, and stays.
-+fn chained(func: &Function, block: Block) -> bool {
-+    let (mut all, mut chained) = (0, 0);
-+    let mut last = None;
-+    for inst in func.layout.block_insts(block) {
-+        if matches!(func.dfg.insts[inst].opcode(), Opcode::Iconst) {
-+            continue;
-+        }
-+        all += 1;
-+        if let Some(last) = last
-+            && func.dfg.inst_values(inst).any(|v| v == last)
-+        {
-+            chained += 1;
-+        }
-+        last = func.dfg.inst_results(inst).first().copied();
++/// Whether a block is a whole loop that does little but compute: it jumps back
++/// to itself, calls nothing, works on integers only, and at most one in 16 of
++/// its instructions uses memory. In other code the order matters less, and
++/// stays. SIMD table lookups need given registers, and another order can add
++/// moves to them.
++fn compute_loop(func: &Function, block: Block) -> bool {
++    let Some(end) = func.layout.last_inst(block) else {
++        return false;
++    };
++    let dfg = &func.dfg;
++    if !dfg.insts[end]
++        .branch_destination(&dfg.jump_tables, &dfg.exception_tables)
++        .iter()
++        .any(|to| to.block(&dfg.value_lists) == block)
++    {
++        return false;
 +    }
-+    all >= MIN_INSTS && chained * 5 >= all * 2
++    let (mut all, mut memory) = (0, 0);
++    for inst in func.layout.block_insts(block) {
++        let op = dfg.insts[inst].opcode();
++        if op.is_call()
++            || dfg
++                .inst_results(inst)
++                .iter()
++                .any(|&v| !dfg.value_type(v).is_int())
++        {
++            return false;
++        }
++        all += u32::from(op != Opcode::Iconst);
++        memory += u32::from(op.can_load() || op.can_store());
++    }
++    all >= MIN_INSTS && memory * 16 <= all
 +}
 +
 +/// Runs after the egraph pass, which makes the order.
 +pub(crate) fn do_schedule(func: &mut Function) {
-+    if !enabled() {
++    let step = step();
++    if step == 0 {
 +        return;
 +    }
-+    let blocks: Vec<Block> = func.layout.blocks().filter(|&b| chained(func, b)).collect();
++    let blocks: Vec<Block> = func
++        .layout
++        .blocks()
++        .filter(|&b| compute_loop(func, b))
++        .collect();
 +    if blocks.is_empty() {
 +        return;
 +    }
@@ -169,7 +188,7 @@ index 00000000..dcee4158
 +            };
 +            let start = new.len();
 +            new.extend_from_slice(part);
-+            new[start..].sort_by_key(|&i| core::cmp::Reverse(height[i]));
++            new[start..].sort_by_key(|&i| core::cmp::Reverse(height[i] / step));
 +            new.extend(call);
 +        }
 +        new.push(end);
@@ -243,13 +262,20 @@ index 00000000..dcee4158
 +    most
 +}
 +
++/// Instructions whose heights fall in the same `step` cycles keep the old
++/// order. 0 turns the pass off.
 +#[cfg(feature = "std")]
-+fn enabled() -> bool {
-+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-+    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_SCHEDULE").is_none_or(|v| v != "0"))
++fn step() -> u32 {
++    static STEP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
++    *STEP.get_or_init(|| {
++        std::env::var("GREENT_CRANELIFT_SCHEDULE")
++            .ok()
++            .and_then(|v| v.parse().ok())
++            .unwrap_or(0)
++    })
 +}
 +
 +#[cfg(not(feature = "std"))]
-+fn enabled() -> bool {
-+    true
++fn step() -> u32 {
++    0
 +}
