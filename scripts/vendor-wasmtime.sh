@@ -288,4 +288,7 @@ apply . wasmtime-rename-moves.patch
 # arm64: a function of up to 1 KiB does not cross a multiple of 2 KiB
 # (GREENT_CRANELIFT_PAGE_FIT=0 turns it off).
 apply . wasmtime-page-fit.patch
+# arm64: the Cranelift setting schedule_for, the CPU that wasmtime-schedule.patch
+# orders instructions for (generic by default; greent sets it for the CPU it runs on).
+apply . wasmtime-schedule-for.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"

@@ -102,6 +102,7 @@ fn run_with(bytes: &[u8], args: &ComponentArgs, parallel: bool) -> wasmtime::Res
     if shared_gc {
         config.collector(wasmtime::Collector::Copying);
     }
+    greent_wasmtime::cpu::Cpu::from_env()?.configure(&mut config);
     let engine = match Engine::new(&config) {
         Ok(engine) => engine,
         Err(e) => return refused(e),
