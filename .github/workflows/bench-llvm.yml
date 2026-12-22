@@ -130,11 +130,10 @@ jobs:
       SHARD: ${{ matrix.shard }}
       LLVM_SYS_231_PREFIX: /usr/lib/llvm-23
     steps:
-      # Neoverse-N2 is already measured.
       - id: cpu
         run: |
           lscpu | grep 'Model name'
-          if lscpu | grep -q 'Neoverse-V3'; then echo "v3=true" >> "$GITHUB_OUTPUT"; fi
+          if lscpu | grep -q 'Neoverse'; then echo "v3=true" >> "$GITHUB_OUTPUT"; fi
 
       - if: steps.cpu.outputs.v3 == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -175,4 +174,4 @@ jobs:
           set -o pipefail
           git clone -q https://github.com/bytecodealliance/sightglass.git "$RUNNER_TEMP/sightglass"
           git -C "$RUNNER_TEMP/sightglass" checkout -q f0d2040f4b1c521be5b763241f5c3b1146efff97
-          SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass" ONLY=keccak ROUNDS=20 python3 exp/table.py | tee -a "$GITHUB_STEP_SUMMARY"
+          SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass" ONLY=keccak ROUNDS=16 python3 exp/table.py | tee -a "$GITHUB_STEP_SUMMARY"

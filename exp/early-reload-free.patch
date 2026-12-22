@@ -28,7 +28,7 @@ index 5524ba4..66d4a22 100644
  #[cfg(feature = "std")]
  pub fn pair_spills_enabled() -> bool {
 diff --git a/cranelift/codegen/src/machinst/vcode.rs b/cranelift/codegen/src/machinst/vcode.rs
-index 75c1ef6..e947210 100644
+index 75c1ef6..c4fea13 100644
 --- a/cranelift/codegen/src/machinst/vcode.rs
 +++ b/cranelift/codegen/src/machinst/vcode.rs
 @@ -25,7 +25,7 @@ use crate::timing;
@@ -147,7 +147,7 @@ index 75c1ef6..e947210 100644
 +        if !touched.contains(to) && !taken(to) {
 +            return Some((end, to));
 +        }
-+        if free_window == 0 {
++        if len >= free_window {
 +            return None;
 +        }
 +        // Another register that nothing uses until the reload, and that is

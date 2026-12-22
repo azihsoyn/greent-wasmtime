@@ -3,7 +3,7 @@ function moved by its own amount)."""
 import filecmp, json, math, os, random, statistics as st, subprocess, tempfile, time
 G, SG = os.environ["SGBIN"], os.environ["SIGHTGLASS"] + "/benchmarks/"
 T = "GREENT_CRANELIFT_EARLY_RELOAD_FREE"
-V = {"off": {}, "off again": {}, "on": {T: "80"}, "on 40": {T: "40"}}
+V = {"off": {}, "off again": {}, "on": {T: "20"}, "on 8": {T: "8"}, "on 80": {T: "80"}}
 # These use tail calls, which the runner does not enable with LLVM.
 NO_LLVM = ("ocaml", "hoot")
 P, ROUNDS, SHARD = range(8), int(os.environ.get("ROUNDS", "5")), int(os.environ.get("SHARD", "1"))
