@@ -748,6 +748,38 @@ keccak's computation is one block of 4,710 instructions. Its estimated dependenc
 - It is slower on N2. Looking 20 ahead adds 18 `mov`s and is slower than looking 80 ahead, which adds 36, so the number of instructions alone does not explain it. The reason is not known. The gain on V3 is larger, so it was adopted.
 - At first it was done in every block. starlingmonkey then took +0.55 ± 0.20% on 5 V3 runners (against the mean of the same setting twice), which could not be put down to noise, so it was limited to long blocks. Of the 29 programs in Sightglass's default suite only keccak's machine code changes, and it is the code measured in the table above.
 
+## In loops that only compute, what others wait for comes first (arm64, 2026-12-22)
+
+`patches/wasmtime-schedule.patch`, `GREENT_CRANELIFT_SCHEDULE` (`=0` turns it off). Reordering whole programs was tried and not added (see "Not added: ordering instructions within a block" above). Comparing with Wasmer again showed that two of the largest gaps left, siphash on Neoverse N2 (14% slower) and xchacha20 on V3 (7%), are about the order: the main loop of xchacha20 has the same 99 instructions in greent's LLVM and in Cranelift. So the pass came back for a much smaller set of blocks:
+
+- the block is a loop by itself, calls nothing and works on integers only,
+- at most one in 16 of its instructions uses memory,
+- the new order keeps at most 10 values at once.
+
+An instruction's height is the length in cycles of the longest computation that starts with it. The block is sorted by height, highest first; heights that fall in the same 2 cycles count as equal and keep the old order. Instructions with effects keep their order among themselves.
+
+Sightglass on 16 arm64 GitHub runners, over 8 code positions. Change in run time (%, ± is the standard error between runners):
+
+| | N2 (14 runners) | same setting twice | V3 (2 runners) | same setting twice |
+| --- | ---: | ---: | ---: | ---: |
+| siphash | −3.37 ± 0.03 | +0.02 ± 0.02 | −0.55 ± 0.03 | +0.08 ± 0.06 |
+| mean of 26 programs | −0.13 ± 0.02 | −0.01 ± 0.01 | −0.09 ± 0.02 | +0.02 ± 0.03 |
+
+- The machine code of 6 of the 29 programs changes. In the 5 besides siphash (hex-simd, rust-json, rust-protobuf, starlingmonkey, dotnet-raytracer) such loops are few, and no difference could be told from the noise.
+- Compile time changes by +0.14 ± 0.20% (same setting twice: +0.24 ± 0.24%).
+
+What was left out, and why:
+
+| | siphash, N2 | siphash, V3 | rust-json, V3 | xchacha20, N2 | xchacha20, V3 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| loops only, 1 cycle per step, any number of values | −5.4 | +1.8 | −0.4 | +1.4 | −3.7 |
+| loops only, 3 cycles per step, any number of values | −2.0 | −0.2 | −0.0 | +8.1 | −6.4 |
+| other blocks too, 1 cycle per step, at most 10 values | −10.3 | +2.9 | +2.2 | 0.0 | 0.0 |
+| other blocks too, 2 cycles per step, at most 10 values | −3.4 | −0.7 | +2.3 | 0.0 | 0.0 |
+
+- xchacha20 keeps more than 16 values. What makes it faster on V3 makes it slower on N2, so its order stays.
+- In loops of SIMD table lookups (`tbl`, which needs neighbouring registers) another order added about 7 `mov`s to 76 instructions. Loops with values that are not integers are left alone.
+
 ## Moving a value back to a register outside the loop (not kept, 2026-12-22)
 
 When Cranelift's register allocator (regalloc2) splits a value's live range, it cuts the parts after the last use and before the first one off into a range of their own, which may get another register. If the last use is inside a loop and the value is needed again in the next iteration, this puts a `mov`, or a spill and a reload, into every iteration. The inner loop of a sieve compiled by Ayu had 9 instructions, some of them moving values between registers; cutting outside the loop instead leaves 7.

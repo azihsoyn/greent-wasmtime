@@ -280,4 +280,6 @@ apply . wasmtime-mul-add.patch
 apply . wasmtime-early-reload.patch
 # arm64: in a long block, the copy can also go to another free register.
 apply . wasmtime-early-reload-long.patch
+# In loops that only compute, the instructions that others wait for come first.
+apply . wasmtime-schedule.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
