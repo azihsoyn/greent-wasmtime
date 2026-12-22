@@ -714,6 +714,22 @@ Sightglass's default suite of 29 programs, on 8 arm64 GitHub runners, over 8 cod
 - x86_64 code does not change.
 - Compiling takes 0.3% less time.
 
+## The low 32 bits of a value as a `mov` (arm64, 2026-12-22)
+
+`patches/wasmtime-mask-mov.patch`, `GREENT_CRANELIFT_MASK_MOV` (`=0` turns it off). `x & 0xffffffff` is now `mov w0, w1` instead of `and x0, x1, #0xffffffff`, as LLVM does it. The result and the code size are the same, and it is faster on CPUs that do such a `mov` without an execution unit. The rules that make a shift and a mask one instruction (`GREENT_CRANELIFT_MASK32`) still come first.
+
+Sightglass's 29 programs, on 8 arm64 GitHub runners, over 8 code positions. Change in run time (%, ± is the standard error between runners):
+
+| | Neoverse N2 (4 runners) | Neoverse V3 (4 runners) |
+| --- | ---: | ---: |
+| keccak | −0.14 ± 0.04 | −1.99 ± 0.02 |
+| mean of 29 | +0.02 ± 0.04 | −0.00 ± 0.04 |
+| mean of 29 (same setting twice) | −0.01 ± 0.02 | +0.02 ± 0.02 |
+
+- keccak's `keccak_core` has 249 of these masks.
+- switch read +1.03 ± 0.59 (N2) and +2.11 ± 0.90 (V3), but the machine code of the function it times is the same with and without the change. Only `__multi3` differs, which is not called while timing. With the same setting twice, switch still varies by +0.71 ± 0.40 on V3.
+- The difference in compile time (−0.3%) is smaller than between two runs of the same setting (+0.8%).
+
 ## A setting to build large constants once, in front of a loop (arm64, 2026-12-22, off by default)
 
 `patches/wasmtime-hoist-large-constants.patch` adds the Cranelift setting `hoist_large_constants`; greent turns it on with `Options::hoist_large_constants`, or `GREENT_HOIST_LARGE_CONSTANTS=true` for the CLI. Cranelift builds integer constants again in each block that uses them. With the setting, a constant that does not fit in 16 bits (nor does its complement) is built once in front of a loop, like other computations that do not change in it. On arm64 such a constant often takes 2 to 4 instructions. In exchange it takes a register for the whole loop.
