@@ -44,6 +44,8 @@ fn perf(cmd: &str) {
 fn main() -> Result<()> {
     let mut c = Config::new();
     c.wasm_exceptions(true).wasm_gc(true).wasm_function_references(true);
+    // SAFETY: only the order of instructions changes.
+    if let Ok(cpu) = std::env::var("SG_CPU") { unsafe { c.cranelift_flag_set("schedule_for", &cpu) }; }
     if std::env::var_os("SG_LLVM").is_some() {
         c.external_function_compiler(std::sync::Arc::new(greent_llvm::LlvmCompiler { verbose: std::env::var_os("SG_VERBOSE").is_some() }));
     }
