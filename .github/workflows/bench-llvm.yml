@@ -58,9 +58,9 @@ jobs:
       - name: Vendor patched wasmtime
         run: |
           git submodule update --init --depth 1 vendor/wasmtime-src
-          git -C vendor/wasmtime-src fetch -q --depth 1 origin 5c84aa0cde0c6dcb89fe80f6a4e20c55921055f3
-          git -C vendor/wasmtime-src checkout -q 5c84aa0cde0c6dcb89fe80f6a4e20c55921055f3
-          git -C vendor/wasmtime-src apply ../../exp/shift.patch ../../exp/jitter.patch
+          git -C vendor/wasmtime-src fetch -q --depth 1 origin 387c26814df9c77ada300660dfee144ec7b48f46
+          git -C vendor/wasmtime-src checkout -q 387c26814df9c77ada300660dfee144ec7b48f46
+          git -C vendor/wasmtime-src apply ../../exp/gap.patch
 
       - name: Build the runners
         run: |
@@ -81,7 +81,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/prof"
           lscpu | grep 'Model name' | tee "$RUNNER_TEMP/prof/cpu.txt"
           # Hardware counters with Cranelift, LLVM and Wasmer, and where the first two spend their time.
-          for w in shootout/shootout-switch hashset/benchmark shootout/shootout-keccak; do
+          for w in hashset/benchmark shootout/shootout-keccak; do
             n=$(basename "$(dirname "$w")")-$(basename "$w")
             { echo "### $w"; ROUNDS=9 python3 exp/counters.py "$w.wasm"; } | tee "$RUNNER_TEMP/prof/counters-$n.txt" | tee -a "$GITHUB_STEP_SUMMARY"
             OUT="$RUNNER_TEMP/prof/$n" RUNS=40 python3 exp/prof.py "$w.wasm" | tee "$RUNNER_TEMP/prof/$n.log"
