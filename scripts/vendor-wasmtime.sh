@@ -285,4 +285,7 @@ apply . wasmtime-schedule.patch
 # Moves between registers that renaming one of them makes unneeded are removed
 # after register allocation (GREENT_CRANELIFT_RENAME_MOVES=0 turns it off).
 apply . wasmtime-rename-moves.patch
+# arm64: a function of up to 1 KiB does not cross a multiple of 2 KiB
+# (GREENT_CRANELIFT_PAGE_FIT=0 turns it off).
+apply . wasmtime-page-fit.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"

@@ -804,6 +804,28 @@ Sightglass on 16 arm64 GitHub runners, over 8 code positions. Change in run time
 - Compile time: +0.88 ± 0.21% (same setting twice: +0.27 ± 0.26%).
 - Moves whose two ends are in different blocks stay. hashset's hottest functions have only those.
 
+## Small functions do not cross a multiple of 2 KiB (arm64, 2026-12-22)
+
+`patches/wasmtime-page-fit.patch`, `GREENT_CRANELIFT_PAGE_FIT` (`=0` turns it off). On Neoverse-V3, hashset's time depends on where its code is. In 256 positions, 64 bytes apart, the same 16 were slow on all five runners (13.2 to 13.8 million cycles instead of about 12.0 million), and they repeat every 2 KiB. In those positions the hot part of one function crosses a multiple of 2 KiB, and the CPU mispredicts more branches: 130,000 to 160,000 per run instead of about 90,000. The code greent made was in one of them.
+
+A function of up to 1 KiB that would cross a multiple of 2 KiB now starts at that multiple. Only padding is added, and the instructions stay the same.
+
+Sightglass on 20 arm64 GitHub runners. Change in run time where greent really puts the code (%, ± is the standard error between runners):
+
+| | N2 (17 runners) | V3 (3 runners) |
+| --- | ---: | ---: |
+| hashset | +0.80 ± 0.13 | −13.80 ± 0.18 |
+| kotlin-richards | −5.19 ± 0.05 | +0.12 ± 0.15 |
+| dotnet-raytracer | +0.62 ± 0.10 | +1.36 ± 0.11 |
+| mean of 29 programs | −0.11 | −0.33 |
+
+- Over 8 positions the mean does not change: +0.00 ± 0.01% on N2 and −0.06 ± 0.05% on V3. The change avoids slow positions rather than making the code faster everywhere.
+- Code is about 4% larger, at most 8.4%. Compile time did not measurably change.
+- Only functions with a loop: 1.4% more code and the same gain in hashset on V3, but none in kotlin-richards.
+- Functions of up to 2 KiB: 9% more code, and rust-json takes 7.5 ± 0.9% more time on V3 over the 8 positions.
+- On x86_64 (4 runners) there was no clear effect, so it stays as it was.
+- The code from LLVM is placed the same way. That was not measured separately.
+
 ## Moving a value back to a register outside the loop (not kept, 2026-12-22)
 
 When Cranelift's register allocator (regalloc2) splits a value's live range, it cuts the parts after the last use and before the first one off into a range of their own, which may get another register. If the last use is inside a loop and the value is needed again in the next iteration, this puts a `mov`, or a spill and a reload, into every iteration. The inner loop of a sieve compiled by Ayu had 9 instructions, some of them moving values between registers; cutting outside the loop instead leaves 7.
