@@ -718,7 +718,7 @@ Sightglass's default suite of 29 programs, on 8 arm64 GitHub runners, over 8 cod
 
 `patches/wasmtime-hoist-large-constants.patch` adds the Cranelift setting `hoist_large_constants`; greent turns it on with `Options::hoist_large_constants`, or `GREENT_HOIST_LARGE_CONSTANTS=true` for the CLI. Cranelift builds integer constants again in each block that uses them. With the setting, a constant that does not fit in 16 bits (nor does its complement) is built once in front of a loop, like other computations that do not change in it. On arm64 such a constant often takes 2 to 4 instructions. In exchange it takes a register for the whole loop.
 
-In Ayu's ayu-bench (Apple M5 Pro), `results` went from 2.3 ms to 1.6 ms.
+In Ayu's ayu-bench (Apple M5 Pro, median of 7, two alternated rounds), `results` went from 2.2 / 2.1 ms to 1.6 / 1.6 ms (−26%). No other program changed by more than the noise.
 
 Sightglass's default suite of 29 programs, on 8 arm64 GitHub runners, over 8 code positions. Change in run time (%, ± on N2 is the standard error between runners):
 

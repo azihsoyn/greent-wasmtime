@@ -718,7 +718,7 @@ Sightglass の標準の一覧にある 29 本を、GitHub の arm64 8 台、コ�
 
 `patches/wasmtime-hoist-large-constants.patch`。Cranelift の設定 `hoist_large_constants` を足した。greent では `Options::hoist_large_constants`、CLI では `GREENT_HOIST_LARGE_CONSTANTS=true` で有効になる。Cranelift は整数の定数を、使うブロックごとに作り直す。有効にすると、16 ビットに収まらない定数（ビットを反転しても収まらないもの）は、ほかのループの中で変わらない計算と同じように、ループの前で 1 回だけ作る。arm64 では、こうした定数を作るのに 2〜4 命令かかることが多い。代わりに、ループの間ずっとレジスタを 1 つ使う。
 
-Ayu の ayu-bench（Apple M5 Pro）では、`results` が 2.3 ms から 1.6 ms になった。
+Ayu の ayu-bench（Apple M5 Pro、7 回の中央値を交互に 2 回）では、`results` が 2.2 / 2.1 ms から 1.6 / 1.6 ms になった（−26%）。ほかのプログラムに、ぶれを超える変化はなかった。
 
 Sightglass の標準の一覧にある 29 本を、GitHub の arm64 8 台、コードの位置 8 通りで測った。実行時間の変化（%、N2 の ± は台の間の標準誤差）:
 
