@@ -1,9 +1,9 @@
-"""Sightglass: an early reload can use another free register, over 8 code layouts (all code moved, and each
+"""Sightglass: split live ranges are trimmed outside loops, over 8 code layouts (all code moved, and each
 function moved by its own amount)."""
 import filecmp, json, math, os, random, statistics as st, subprocess, tempfile, time
 G, SG = os.environ["SGBIN"], os.environ["SIGHTGLASS"] + "/benchmarks/"
-T = "GREENT_CRANELIFT_EARLY_RELOAD_FREE"
-V = {"off": {}, "off again": {}, "on": {T: "80"}}
+T = "GREENT_CRANELIFT_REGALLOC_TRIM"
+V = {"off": {}, "off again": {}, "on": {T: "1"}}
 # These use tail calls, which the runner does not enable with LLVM.
 NO_LLVM = ("ocaml", "hoot")
 P, ROUNDS, SHARD = range(8), int(os.environ.get("ROUNDS", "5")), int(os.environ.get("SHARD", "1"))

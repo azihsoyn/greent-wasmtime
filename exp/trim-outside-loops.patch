@@ -1,0 +1,85 @@
+diff --git a/regalloc2/src/ion/process.rs b/regalloc2/src/ion/process.rs
+index 880ea68..5196012 100644
+--- a/regalloc2/src/ion/process.rs
++++ b/regalloc2/src/ion/process.rs
+@@ -677,6 +677,7 @@ impl<'a, F: Function> Env<'a, F> {
+                 }
+                 let last_use = last_use.unwrap();
+                 let split = ProgPoint::before(last_use.inst().next());
++                let split = self.trim_after_loop(split, end);
+                 if split < end {
+                     let spill = self
+                         .get_or_create_spill_bundle(bundle, /* create_if_absent = */ true)
+@@ -736,6 +737,7 @@ impl<'a, F: Function> Env<'a, F> {
+                 }
+                 let first_use = first_use.unwrap();
+                 let split = ProgPoint::before(first_use.inst());
++                let split = self.trim_before_loop(start, split);
+                 if split > start {
+                     let spill = self
+                         .get_or_create_spill_bundle(new_bundle, /* create_if_absent = */ true)
+@@ -795,6 +797,44 @@ impl<'a, F: Function> Env<'a, F> {
+         }
+     }
+ 
++    /// greent patch: where to trim the end of a range whose last use is just
++    /// before `split`. If that use is in a loop which the range outlives, the
++    /// value is needed again in the next iteration, and trimming at `split`
++    /// would move it on every iteration: trim after the loop instead.
++    fn trim_after_loop(&self, split: ProgPoint, end: ProgPoint) -> ProgPoint {
++        if split >= end || !trim_outside_loops_enabled() {
++            return split;
++        }
++        let cfg = &self.ctx.cfginfo;
++        let first = cfg.insn_block[split.prev().inst().index()].index();
++        let last = cfg.insn_block[end.prev().inst().index()].index();
++        let depth = &cfg.approx_loop_depth[first..=last];
++        let min = *depth.iter().min().unwrap();
++        if min == depth[0] {
++            return split;
++        }
++        let block = first + depth.iter().position(|&d| d == min).unwrap();
++        cfg.block_entry[block]
++    }
++
++    /// greent patch: like `trim_after_loop`, for the start of a range whose
++    /// first use is just after `split`: trim before the loop.
++    fn trim_before_loop(&self, start: ProgPoint, split: ProgPoint) -> ProgPoint {
++        if split <= start || !trim_outside_loops_enabled() {
++            return split;
++        }
++        let cfg = &self.ctx.cfginfo;
++        let first = cfg.insn_block[start.inst().index()].index();
++        let last = cfg.insn_block[split.inst().index()].index();
++        let depth = &cfg.approx_loop_depth[first..=last];
++        let min = *depth.iter().min().unwrap();
++        if min == depth[last - first] {
++            return split;
++        }
++        let block = first + depth.iter().rposition(|&d| d == min).unwrap();
++        cfg.block_entry[block + 1]
++    }
++
+     /// Does `bundle` have live ranges in both cold and non-cold blocks?
+     fn bundle_spans_hot_and_cold(&self, bundle: LiveBundleIndex) -> bool {
+         if !self.ctx.cfginfo.any_cold {
+@@ -1621,3 +1661,19 @@ fn many_uses_enabled() -> bool {
+ fn many_uses_enabled() -> bool {
+     true
+ }
++
++/// greent patch: whether splitting a range trims it outside the loops of its
++/// last and first use.
++#[cfg(feature = "std")]
++fn trim_outside_loops_enabled() -> bool {
++    extern crate std;
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        std::env::var_os("GREENT_CRANELIFT_REGALLOC_TRIM").map_or(false, |v| v != "0")
++    })
++}
++
++#[cfg(not(feature = "std"))]
++fn trim_outside_loops_enabled() -> bool {
++    false
++}
