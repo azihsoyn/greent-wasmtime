@@ -1,0 +1,165 @@
+diff --git a/cranelift/codegen/src/isa/aarch64/lower.isle b/cranelift/codegen/src/isa/aarch64/lower.isle
+index 80b7216..cec4716 100644
+--- a/cranelift/codegen/src/isa/aarch64/lower.isle
++++ b/cranelift/codegen/src/isa/aarch64/lower.isle
+@@ -1547,6 +1547,14 @@
+ (rule 10 (lower (band (fits_in_64 (ty_scalar_float ty)) (bnot _ y) x))
+       (bic_vec x y (float_vector_size_in_64 ty)))
+ 
++;; greent patch (on unless `GREENT_CRANELIFT_MASK_MOV=0`): the low 32 bits as `mov wd, wn`,
++;; which many cores do by renaming the register, instead of `and`.
++(rule 9 (lower (band $I64 x (u64_from_iconst 0xffff_ffff)))
++      (if-let true (mask_mov_enabled))
++      (extend x false 32 64))
++(decl pure mask_mov_enabled () bool)
++(extern constructor mask_mov_enabled mask_mov_enabled)
++
+ ;; greent patch (on unless `GREENT_CRANELIFT_MASK32=0`): a shift and a mask in
+ ;; one instruction. The low 32 bits of a 64-bit value shifted left are a 32-bit
+ ;; shift, and the low bits of a value shifted right are a bitfield extract.
+diff --git a/cranelift/codegen/src/isa/aarch64/lower/isle.rs b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
+index 3490751..9f525fa 100644
+--- a/cranelift/codegen/src/isa/aarch64/lower/isle.rs
++++ b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
+@@ -316,6 +316,10 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
+         if n == 0 { None } else { Imm12::maybe_from_u64(n) }
+     }
+ 
++    fn mask_mov_enabled(&mut self) -> bool {
++        mask_mov_enabled()
++    }
++
+     /// greent patch: `k`, when `(x << k) & mask` is the low 32 bits of `x << k`.
+     fn shl32_amount(&mut self, k: u64, mask: u64) -> Option<u8> {
+         if !mask32_enabled() || !(1..32).contains(&k) {
+@@ -1176,6 +1180,17 @@ fn store_zero_enabled() -> bool {
+     true
+ }
+ 
++#[cfg(feature = "std")]
++fn mask_mov_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_MASK_MOV").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn mask_mov_enabled() -> bool {
++    true
++}
++
+ #[cfg(feature = "std")]
+ fn mask32_enabled() -> bool {
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+diff --git a/cranelift/filetests/filetests/isa/aarch64/mask-mov.clif b/cranelift/filetests/filetests/isa/aarch64/mask-mov.clif
+new file mode 100644
+index 0000000..da1a45b
+--- /dev/null
++++ b/cranelift/filetests/filetests/isa/aarch64/mask-mov.clif
+@@ -0,0 +1,84 @@
++test compile precise-output
++set unwind_info=false
++target aarch64
++
++;; greent patch: the low 32 bits of a 64-bit value are a 32-bit move.
++
++function %low32(i64, i64) -> i64 {
++block0(v0: i64, v1: i64):
++  v2 = iadd v0, v1
++  v3 = iconst.i64 0xffff_ffff
++  v4 = band v2, v3
++  return v4
++}
++
++; VCode:
++; block0:
++;   add x4, x0, x1
++;   mov w0, w4
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   add x4, x0, x1
++;   mov w0, w4
++;   ret
++
++function %low32_of_rotate(i64) -> i64 {
++block0(v0: i64):
++  v1 = iconst.i64 37
++  v2 = rotr v0, v1
++  v3 = iconst.i64 0xffff_ffff
++  v4 = band v2, v3
++  return v4
++}
++
++; VCode:
++; block0:
++;   extr x3, x0, #37
++;   mov w0, w3
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   ror x3, x0, #0x25
++;   mov w0, w3
++;   ret
++
++;; Other masks stay an `and`, and the low bits of a shift one instruction.
++function %low31(i64) -> i64 {
++block0(v0: i64):
++  v1 = iconst.i64 0x7fff_ffff
++  v2 = band v0, v1
++  return v2
++}
++
++; VCode:
++; block0:
++;   and x0, x0, #2147483647
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   and x0, x0, #0x7fffffff
++;   ret
++
++function %low32_of_shift(i64) -> i64 {
++block0(v0: i64):
++  v1 = iconst.i64 3
++  v2 = ishl v0, v1
++  v3 = iconst.i64 0xffff_ffff
++  v4 = band v2, v3
++  return v4
++}
++
++; VCode:
++; block0:
++;   lsl w0, w0, #3
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   lsl w0, w0, #3
++;   ret
++
+diff --git a/cranelift/filetests/filetests/runtests/mask-low32.clif b/cranelift/filetests/filetests/runtests/mask-low32.clif
+new file mode 100644
+index 0000000..520562b
+--- /dev/null
++++ b/cranelift/filetests/filetests/runtests/mask-low32.clif
+@@ -0,0 +1,17 @@
++test interpret
++test run
++target aarch64
++target x86_64
++
++;; greent patch: the upper 32 bits are cleared.
++function %low32(i64, i64) -> i64 {
++block0(v0: i64, v1: i64):
++  v2 = iadd v0, v1
++  v3 = iconst.i64 0xffff_ffff
++  v4 = band v2, v3
++  return v4
++}
++; run: %low32(0, 0) == 0
++; run: %low32(-1, 0) == 0xffff_ffff
++; run: %low32(0x1234_5678_9abc_def0, 1) == 0x9abc_def1
++; run: %low32(0xffff_ffff, 1) == 0

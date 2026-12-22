@@ -269,4 +269,7 @@ apply . wasmtime-test-band.patch
 # `Options::hoist_large_constants`): on arm64, constants that do not fit in 16
 # bits are built once, in front of a loop.
 apply . wasmtime-hoist-large-constants.patch
+# arm64: the low 32 bits of a 64-bit value as `mov wd, wn` instead of an `and`
+# (GREENT_CRANELIFT_MASK_MOV=0 turns it off).
+apply . wasmtime-mask-mov.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
