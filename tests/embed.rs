@@ -1100,6 +1100,50 @@ fn hoist_large_constants_changes_only_the_code() {
     assert_eq!(code != hoisted, cfg!(target_arch = "aarch64"));
 }
 
+/// `Options::cpu` reaches Cranelift: another order of the instructions on arm64
+/// (the same code elsewhere), the same results, and code for any of the CPUs
+/// loads on this one. Precompiled code is for no particular CPU.
+#[test]
+fn cpu_changes_only_the_order() {
+    use greent_wasmtime::cpu::Cpu;
+    // Two rounds of SipHash, without a loop.
+    let round = r#"
+      (local.set $a (i64.add (local.get $a) (local.get $b)))
+      (local.set $b (i64.xor (i64.rotl (local.get $b) (i64.const 13)) (local.get $a)))
+      (local.set $a (i64.rotl (local.get $a) (i64.const 32)))
+      (local.set $c (i64.add (local.get $c) (local.get $d)))
+      (local.set $d (i64.xor (i64.rotl (local.get $d) (i64.const 16)) (local.get $c)))
+      (local.set $a (i64.add (local.get $a) (local.get $d)))
+      (local.set $d (i64.xor (i64.rotl (local.get $d) (i64.const 21)) (local.get $a)))
+      (local.set $c (i64.add (local.get $c) (local.get $b)))
+      (local.set $b (i64.xor (i64.rotl (local.get $b) (i64.const 17)) (local.get $c)))
+      (local.set $c (i64.rotl (local.get $c) (i64.const 32)))"#;
+    let wat = module(&format!(
+        r#"
+  (func (export "wasi_thread_start") (param $tid i32) (param $arg i32))
+  (func (export "sip") (param $a i64) (param $b i64) (param $c i64) (param $d i64) (result i64)
+    {round}{round}
+    (i64.xor (i64.xor (local.get $a) (local.get $b)) (i64.xor (local.get $c) (local.get $d))))
+"#
+    ));
+    let sip = |cpu: Cpu| {
+        let bytes = Program::precompile(&Options { cpu, ..options(1) }, wat.as_bytes()).unwrap();
+        // SAFETY: just made by `precompile`; only the order of instructions differs.
+        let program = unsafe { Program::from_precompiled(&options(1), &bytes) }.unwrap();
+        let (test, _log) = Test::new(OnTrap::Exit);
+        let args = [1, 2, 3, 4].map(Val::I64);
+        let out = run(&program, test, Thread::main(), WasiCtxBuilder::new(), "sip", &args).unwrap();
+        assert!(matches!(out.end, End::Returned), "{:?}", out.end);
+        assert_eq!(out.results[0].unwrap_i64(), 7334636452840292576);
+        program.module().text().to_vec()
+    };
+    let generic = sip(Cpu::Generic);
+    assert!(sip(Cpu::Host) == generic);
+    assert_eq!(sip(Cpu::NeoverseN2) != generic, cfg!(target_arch = "aarch64"));
+    // V3's order differs in loops only.
+    assert!(sip(Cpu::NeoverseV3) == generic);
+}
+
 /// Threads waiting in `block_on` while their stacks are compacted: the
 /// wait's bookkeeping (a waker list node of the stop notification) must not
 /// live on the fiber stack, whose pages go back to the OS while it waits.

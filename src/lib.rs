@@ -1,5 +1,6 @@
 //! M:N green-thread runtime for wasi-threads guests on Wasmtime + tokio.
 
+pub mod cpu;
 pub mod embed;
 pub mod executor;
 pub mod guest_stack;

@@ -482,6 +482,7 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
         [args.timeout, args.post_return_timeout].into_iter().flatten().min().map(|t| t.min(TIMEOUT_CHECK_EVERY));
     let yield_for_timeouts = !preempt && timeout_check.is_some();
     config.epoch_interruption(preempt || yield_for_timeouts).async_preemption(async_preemption);
+    greent_wasmtime::cpu::Cpu::from_env()?.configure(&mut config);
     let engine = Engine::new(&config)?;
     let component = Component::new(&engine, bytes)?;
     #[cfg(unix)]

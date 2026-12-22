@@ -98,6 +98,9 @@ pub struct Options {
     /// (`GREENT_HOIST_LARGE_CONSTANTS`; arm64 only). Each takes a register for
     /// the whole loop: some programs get faster, others slower.
     pub hoist_large_constants: bool,
+    /// The CPU that Cranelift orders instructions for (`GREENT_CPU`; arm64
+    /// only). The code runs on every CPU all the same.
+    pub cpu: crate::cpu::Cpu,
     /// For a module that defines struct or array types itself, keep
     /// Wasmtime's GC heap (4 GiB reserved, a guard, never moving) instead of
     /// greent's small one (`GREENT_LARGE_GC_HEAP`): then a field access needs
@@ -172,6 +175,7 @@ impl Default for Options {
             inlining: false,
             inlining_gc: true,
             hoist_large_constants: false,
+            cpu: crate::cpu::Cpu::default(),
             large_gc_heap: true,
             lazy_wake: true,
             shared_structs: SHARED_INSTANCE_SUPPORTED,
@@ -257,6 +261,7 @@ impl Options {
             inlining: env_flag("GREENT_INLINING", d.inlining)?,
             inlining_gc: env_flag("GREENT_INLINING_GC", d.inlining_gc)?,
             hoist_large_constants: env_flag("GREENT_HOIST_LARGE_CONSTANTS", d.hoist_large_constants)?,
+            cpu: crate::cpu::Cpu::from_env()?,
             large_gc_heap: env_flag("GREENT_LARGE_GC_HEAP", d.large_gc_heap)?,
             lazy_wake: env_flag("GREENT_LAZY_WAKE", d.lazy_wake)?,
             shared_structs: env_flag(
@@ -494,6 +499,8 @@ fn engine(options: &Options, tuning: &mut Tuning, target: Option<&str>) -> wasmt
         // SAFETY: the setting changes where constants are computed, not what the code does.
         unsafe { config.cranelift_flag_enable("hoist_large_constants") };
     }
+    #[cfg(feature = "compiler")]
+    options.cpu.configure(&mut config);
     if let Some(hook) = &options.configure {
         (hook.0)(&mut config);
     }
@@ -849,7 +856,12 @@ impl Program {
     fn precompile_inner(options: &Options, wasm: &[u8], target: Option<&str>) -> wasmtime::Result<Vec<u8>> {
         let rewritten = rewrite_input(wasm, options.shared_structs && options.tuning.shared_instance)?;
         let analysis = Analysis::of(&rewritten);
-        let options = &analysis.options(options);
+        let mut options = analysis.options(options);
+        // The code may run on another CPU than this one.
+        if options.cpu == crate::cpu::Cpu::Host {
+            options.cpu = crate::cpu::Cpu::Generic;
+        }
+        let options = &options;
         let mut tuning = options.tuning;
         let code = engine(options, &mut tuning, target)?.precompile_module(&rewritten.wasm)?;
         let mut out = PRECOMPILED_MAGIC.to_vec();
