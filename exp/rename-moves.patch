@@ -1,13 +1,14 @@
 diff --git a/cranelift/codegen/src/machinst/compile.rs b/cranelift/codegen/src/machinst/compile.rs
-index 4d1a0a8..b095bd9 100644
+index 4d1a0a8..18b07c7 100644
 --- a/cranelift/codegen/src/machinst/compile.rs
 +++ b/cranelift/codegen/src/machinst/compile.rs
-@@ -77,6 +77,8 @@ pub fn compile<B: LowerBackend + TargetIsa>(
+@@ -77,6 +77,9 @@ pub fn compile<B: LowerBackend + TargetIsa>(
                  err
              })
              .expect("register allocation");
-+        // greent patch: moves that a register's other name makes unneeded.
-+        super::rename_moves::rename_moves(&vcode, &mut regalloc_ctx.output);
++        // greent patch: fewer reloads and moves between registers.
++        let early = <B::MInst as MachInst>::EARLY_RELOAD;
++        super::rename_moves::rename_moves(&vcode, &mut regalloc_ctx.output, early);
      }
  
      // Run the regalloc checker, if requested.
@@ -25,19 +26,24 @@ index 06b727e..f45f4a0 100644
  pub use vcode::*;
 diff --git a/cranelift/codegen/src/machinst/rename_moves.rs b/cranelift/codegen/src/machinst/rename_moves.rs
 new file mode 100644
-index 0000000..4a4a5c6
+index 0000000..47af436
 --- /dev/null
 +++ b/cranelift/codegen/src/machinst/rename_moves.rs
-@@ -0,0 +1,550 @@
-+//! greent patch (on unless `GREENT_CRANELIFT_RENAME_MOVES=0`): removes moves
-+//! between registers that the register allocator put in.
+@@ -0,0 +1,596 @@
++//! greent patch: what the register allocator put in is improved, before the
++//! allocator's checker runs, if it is on.
 +//!
-+//! When the allocator splits the range of a value, the parts can get different
-+//! registers, with a move between them. Often one of the two registers is free
-+//! for as long as the value is in the other, and the move is not needed: what
-+//! computes the value can put it in the second register at once, or what uses
-+//! it can read it from the first. Both are looked for within a block. The
-+//! allocator's checker, if it is on, runs after this.
++//! First, a reload of a slot whose value is still in a register becomes a move
++//! from it, and a spilled value that is reloaded soon is also copied to a
++//! register that is free until then.
++//!
++//! Then (unless `GREENT_CRANELIFT_RENAME_MOVES=0`) moves between registers are
++//! removed. When the allocator splits the range of a value, the parts can get
++//! different registers, with a move between them. Often one of the two
++//! registers is free for as long as the value is in the other, and the move is
++//! not needed: what computes the value can put it in the second register at
++//! once, or what uses it can read it from the first. Both are looked for within
++//! a block.
 +
 +use super::slot_copies::{SlotCopies, early_reload_enabled, reload_copy_enabled};
 +use alloc::vec::Vec;
@@ -60,16 +66,31 @@ index 0000000..4a4a5c6
 +    Edit(usize),
 +}
 +
-+pub(super) fn rename_moves<F: Function>(func: &F, out: &mut Output) {
-+    if !enabled() || !out.debug_locations.is_empty() {
++/// `early` is whether a spill may also copy its value to a register for a
++/// reload that follows soon.
++pub(super) fn rename_moves<F: Function>(func: &F, out: &mut Output, early: bool) {
++    if out.edits.is_empty() {
 +        return;
 +    }
 +    let mut items: Vec<Item> = Vec::new();
-+    let mut removed = reload_copy_enabled() && copy_reloads(func, out, &mut items);
++    let mut removed = reload_copy_enabled() && copy_reloads(func, out, &mut items, early);
++    // Debug info says which register a value is in.
++    if enabled() && out.debug_locations.is_empty() {
++        removed |= rename(func, out, &mut items);
++    }
++    if removed {
++        out.edits.retain(|(_, Edit::Move { from, to })| from != to);
++    }
++}
++
++/// Removes moves by using one of the two registers for both parts of a value.
++/// Returns whether there were any.
++fn rename<F: Function>(func: &F, out: &mut Output, items: &mut Vec<Item>) -> bool {
++    let mut removed = false;
 +    let mut changes = Changes::new();
 +    let mut next = 0;
 +    for block in 0..func.num_blocks() {
-+        if !block_items(func, out, block, &mut next, &mut items) {
++        if !block_items(func, out, block, &mut next, items, |edit| reg_move(edit).is_some()) {
 +            continue;
 +        }
 +        for n in 0..items.len() {
@@ -77,9 +98,9 @@ index 0000000..4a4a5c6
 +            let Some((from, to)) = reg_move(&out.edits[e].1) else {
 +                continue;
 +            };
-+            let new = if backwards(func, out, &items, n, from, to, &mut changes) {
++            let new = if backwards(func, out, items, n, from, to, &mut changes) {
 +                to
-+            } else if forwards(func, out, &items, n, from, to, &mut changes) {
++            } else if forwards(func, out, items, n, from, to, &mut changes) {
 +                from
 +            } else {
 +                continue;
@@ -104,26 +125,24 @@ index 0000000..4a4a5c6
 +            removed = true;
 +        }
 +    }
-+    if removed {
-+        out.edits
-+            .retain(|(_, Edit::Move { from, to })| from != to);
-+    }
++    removed
 +}
 +
-+/// Whether an edit is a reload or a move between registers.
-+fn writes_reg(edit: &Edit) -> bool {
-+    let Edit::Move { to, .. } = edit;
-+    to.is_reg()
++/// Whether an edit is a spill or a reload.
++fn touches_slot(edit: &Edit) -> bool {
++    let Edit::Move { from, to } = edit;
++    from.is_stack() || to.is_stack()
 +}
 +
 +/// Fills `items` with what is in a block, whose edits start at `next`. Returns
-+/// whether any of the edits writes a register.
++/// whether any of the edits is one that is `wanted`; if not, it stops there.
 +fn block_items<F: Function>(
 +    func: &F,
 +    out: &Output,
 +    block: usize,
 +    next: &mut usize,
 +    items: &mut Vec<Item>,
++    wanted: impl Fn(&Edit) -> bool,
 +) -> bool {
 +    items.clear();
 +    let insts = func.block_insns(regalloc2::Block::new(block));
@@ -132,7 +151,7 @@ index 0000000..4a4a5c6
 +    while *next < out.edits.len() && out.edits[*next].0 <= end {
 +        *next += 1;
 +    }
-+    if !(first..*next).any(|e| writes_reg(&out.edits[e].1)) {
++    if !(first..*next).any(|e| wanted(&out.edits[e].1)) {
 +        return false;
 +    }
 +    let mut e = first;
@@ -149,15 +168,20 @@ index 0000000..4a4a5c6
 +/// Makes reloads of a slot whose value is still in a register moves from it,
 +/// and copies a value that is spilled to a register that is free until a
 +/// reload that follows soon. Returns whether some reloads are not needed.
-+fn copy_reloads<F: Function>(func: &F, out: &mut Output, items: &mut Vec<Item>) -> bool {
-+    let early = early_reload_enabled();
++fn copy_reloads<F: Function>(
++    func: &F,
++    out: &mut Output,
++    items: &mut Vec<Item>,
++    early: bool,
++) -> bool {
++    let early = early && early_reload_enabled();
 +    let mut copies = SlotCopies::default();
 +    let mut removed = false;
 +    let mut added: Vec<(usize, Edit)> = Vec::new();
 +    let mut reserved: Vec<(usize, PReg)> = Vec::new();
 +    let mut next = 0;
 +    for block in 0..func.num_blocks() {
-+        if !block_items(func, out, block, &mut next, items) {
++        if !block_items(func, out, block, &mut next, items, touches_slot) {
 +            continue;
 +        }
 +        copies.clear();
@@ -165,12 +189,35 @@ index 0000000..4a4a5c6
 +        for k in 0..items.len() {
 +            match items[k] {
 +                Item::Inst(inst) => {
-+                    for (op, a) in func.inst_operands(inst).iter().zip(out.inst_allocs(inst)) {
-+                        if op.kind() == OperandKind::Def {
-+                            if let Some(reg) = a.as_reg() {
-+                                copies.kill_reg(reg);
-+                            } else if let Some(slot) = a.as_stack() {
-+                                copies.kill_slot(slot, func.spillslot_size(op.class()));
++                    if copies.is_empty() {
++                        continue;
++                    }
++                    let first = out.inst_alloc_offsets[inst.index()] as usize;
++                    let ops = func.inst_operands(inst);
++                    // An early def is written before the uses are read.
++                    for pos in [OperandPos::Early, OperandPos::Late] {
++                        for (i, op) in ops.iter().enumerate() {
++                            let a = out.allocs[first + i];
++                            if op.kind() == OperandKind::Def && op.pos() == pos {
++                                if let Some(reg) = a.as_reg() {
++                                    copies.kill_reg(reg);
++                                } else if let Some(slot) = a.as_stack() {
++                                    copies.kill_slot(slot, func.spillslot_size(op.class()));
++                                }
++                            }
++                        }
++                        if pos == OperandPos::Late {
++                            break;
++                        }
++                        // An instruction that can read a slot can read a
++                        // register that still holds its value.
++                        for (i, op) in ops.iter().enumerate() {
++                            if op.kind() == OperandKind::Use
++                                && op.pos() == OperandPos::Early
++                                && let Some(slot) = out.allocs[first + i].as_stack()
++                                && let Some(reg) = copies.find(slot)
++                            {
++                                out.allocs[first + i] = Allocation::reg(reg);
 +                            }
 +                        }
 +                    }
@@ -579,3 +626,1131 @@ index 0000000..4a4a5c6
 +fn enabled() -> bool {
 +    true
 +}
+diff --git a/cranelift/codegen/src/machinst/slot_copies.rs b/cranelift/codegen/src/machinst/slot_copies.rs
+index 3db85af..60731a2 100644
+--- a/cranelift/codegen/src/machinst/slot_copies.rs
++++ b/cranelift/codegen/src/machinst/slot_copies.rs
+@@ -4,7 +4,6 @@
+ //! that would read a spill slot can read such a register instead, without
+ //! waiting for the store to the slot, and a reload can be a copy.
+ 
+-use super::Reg;
+ use regalloc2::{PReg, PRegSet, RegClass, SpillSlot};
+ use smallvec::SmallVec;
+ 
+@@ -71,13 +70,9 @@ impl SlotCopies {
+         }
+     }
+ 
+-    /// An instruction wrote `reg`, a register or a spill slot of `size` slots.
+-    pub fn define(&mut self, reg: Reg, size: usize) {
+-        if let Some(slot) = reg.to_spillslot() {
+-            self.kill_slot(slot, size);
+-        } else if let Some(reg) = reg.to_real_reg() {
+-            self.kill_reg(reg.into());
+-        }
++    /// Whether no register is known to hold the value of a slot.
++    pub fn is_empty(&self) -> bool {
++        self.copies.is_empty()
+     }
+ }
+ 
+@@ -151,7 +146,7 @@ mod tests {
+     fn forgets_a_written_register() {
+         let mut c = SlotCopies::default();
+         c.spill(int(1), slot(0), 1);
+-        c.define(int(1).into(), 1);
++        c.kill_reg(int(1));
+         assert_eq!(c.find(slot(0)), None);
+ 
+         c.spill(int(1), slot(0), 1);
+@@ -179,7 +174,7 @@ mod tests {
+         assert_eq!(c.find(slot(1)), None);
+ 
+         c.spill(int(1), slot(1), 1);
+-        c.define(slot(0).into(), 2);
++        c.kill_slot(slot(0), 2);
+         assert_eq!(c.find(slot(1)), None);
+     }
+ 
+diff --git a/cranelift/codegen/src/machinst/vcode.rs b/cranelift/codegen/src/machinst/vcode.rs
+index f7e618a..89b585f 100644
+--- a/cranelift/codegen/src/machinst/vcode.rs
++++ b/cranelift/codegen/src/machinst/vcode.rs
+@@ -24,13 +24,11 @@ use crate::ranges::Ranges;
+ use crate::timing;
+ use crate::trace;
+ use crate::{LabelValueLoc, ValueLocRange};
+-use super::slot_copies::{
+-    SlotCopies, early_reload_enabled, pair_spills_enabled, reload_copy_enabled,
+-};
++use super::slot_copies::pair_spills_enabled;
+ use crate::{machinst::*, trace_log_enabled};
+ use regalloc2::{
+     Edit, Function as RegallocFunction, InstOrEdit, InstPosition, InstRange, Operand,
+-    OperandConstraint, OperandKind, OperandPos, PReg, PRegSet, ProgPoint, RegClass,
++    OperandConstraint, OperandKind, PReg, PRegSet, ProgPoint, RegClass,
+ };
+ 
+ use crate::HashMap;
+@@ -1088,20 +1086,14 @@ impl<I: VCodeInst> VCode<I> {
+         };
+         let mut total_bb_padding = 0;
+ 
+-        let mut slot_copies = SlotCopies::default();
+-        let reload_copy = reload_copy_enabled();
+         let pair_spills = pair_spills_enabled();
+-        let early_reload = I::EARLY_RELOAD && reload_copy && early_reload_enabled();
+         // Edits already emitted as the second half of a pair.
+         let mut paired: SmallVec<[usize; 8]> = SmallVec::new();
+         // Pairs that a later spill emits: its index and the instruction.
+         let mut sunk: SmallVec<[(usize, PReg, I); 4]> = SmallVec::new();
+-        // Registers that hold a value for an early reload, and until when.
+-        let mut reserved: SmallVec<[(usize, PReg); 8]> = SmallVec::new();
+ 
+         for &block in final_order.iter() {
+             trace!("emitting block {:?}", block);
+-            slot_copies.clear();
+ 
+             // Call the new block hook for state
+             state.on_new_block();
+@@ -1243,7 +1235,6 @@ impl<I: VCodeInst> VCode<I> {
+                 regalloc.block_insts_and_edits(&self, block).collect();
+             paired.clear();
+             debug_assert!(sunk.is_empty());
+-            reserved.clear();
+             for (k, inst_or_edit) in items.iter().cloned().enumerate() {
+                 match inst_or_edit {
+                     InstOrEdit::Inst(iix) => {
+@@ -1385,21 +1376,9 @@ impl<I: VCodeInst> VCode<I> {
+                         } else {
+                             // Update the operands for this inst using the
+                             // allocations from the regalloc result.
+-                            // An early def is written before the uses are read.
+-                            for (op, alloc) in
+-                                self.inst_operands(iix).iter().zip(regalloc.inst_allocs(iix))
+-                            {
+-                                if op.kind() == OperandKind::Def && op.pos() == OperandPos::Early {
+-                                    if let Some(reg) = alloc.as_reg() {
+-                                        slot_copies.kill_reg(reg);
+-                                    }
+-                                }
+-                            }
+                             let mut allocs = regalloc.inst_allocs(iix).iter();
+-                            let mut defs: SmallVec<[(Reg, RegClass); 4]> = smallvec![];
+                             self.insts[iix.index()].get_operands(
+-                                &mut |reg: &mut Reg, constraint, kind, pos| {
+-                                    let class = reg.class();
++                                &mut |reg: &mut Reg, constraint, _kind, _pos| {
+                                     let alloc =
+                                         allocs.next().expect("enough allocations for all operands");
+ 
+@@ -1410,30 +1389,11 @@ impl<I: VCodeInst> VCode<I> {
+                                         }
+                                         *reg = alloc;
+                                     } else if let Some(alloc) = alloc.as_stack() {
+-                                        // greent patch: prefer a register that
+-                                        // still holds the slot's value.
+-                                        let copy = (kind == OperandKind::Use
+-                                            && pos == OperandPos::Early)
+-                                            .then(|| slot_copies.find(alloc))
+-                                            .flatten();
+-                                        *reg = match copy {
+-                                            Some(copy) => copy.into(),
+-                                            None => alloc.into(),
+-                                        };
+-                                    }
+-                                    if kind == OperandKind::Def {
+-                                        defs.push((*reg, class));
++                                        *reg = alloc.into();
+                                     }
+                                 },
+                             );
+                             debug_assert!(allocs.next().is_none());
+-                            for (reg, class) in defs {
+-                                let size = self.abi.get_spillslot_size(class) as usize;
+-                                slot_copies.define(reg, size);
+-                            }
+-                            if let Some(clobbers) = self.clobbers.get(&iix) {
+-                                slot_copies.kill_regs(*clobbers);
+-                            }
+ 
+                             log::trace!("emitting: {:?}", self.insts[iix.index()]);
+ 
+@@ -1501,13 +1461,10 @@ impl<I: VCodeInst> VCode<I> {
+                                 let ty = I::canonical_type_for_rc(from.class());
+                                 let mv = I::gen_move(to_rreg, from_rreg, ty);
+                                 do_aux_emit(&mv, &mut disasm, &mut buffer, &mut state);
+-                                slot_copies.copy(from, to);
+                             }
+                             (Some(from), None) => {
+                                 // Spill from register to spillslot.
+                                 let to = to.as_stack().unwrap();
+-                                let size = self.abi.get_spillslot_size(from.class()) as usize;
+-                                slot_copies.spill(from, to, size);
+                                 // greent patch: store with a later spill of
+                                 // the adjacent slot as one instruction.
+                                 // Either this spill moves down to the later
+@@ -1530,9 +1487,8 @@ impl<I: VCodeInst> VCode<I> {
+                                         sunk.push((j, from, inst));
+                                         paired.push(j);
+                                         done = true;
+-                                    } else if let Some((j, slot, reg, inst)) = pair_at(false) {
++                                    } else if let Some((j, _, _, inst)) = pair_at(false) {
+                                         do_aux_emit(&inst, &mut disasm, &mut buffer, &mut state);
+-                                        slot_copies.spill(reg, slot, size);
+                                         paired.push(j);
+                                         done = true;
+                                     }
+@@ -1542,53 +1498,13 @@ impl<I: VCodeInst> VCode<I> {
+                                     let spill = self.abi.gen_spill(to, from_rreg);
+                                     do_aux_emit(&spill, &mut disasm, &mut buffer, &mut state);
+                                 }
+-                                // greent patch: copy the value now to a
+-                                // register that is free until the reload,
+-                                // which then finds it there. A spill that
+-                                // moved down still has to read its register.
+-                                if early_reload
+-                                    && let Some((end, reg)) = self.early_reload(
+-                                        regalloc,
+-                                        &items,
+-                                        k,
+-                                        from,
+-                                        to,
+-                                        |r| {
+-                                            sunk.iter().any(|s| s.1 == r)
+-                                                || reserved.iter().any(|&(e, q)| e > k && q == r)
+-                                        },
+-                                    )
+-                                {
+-                                    reserved.retain(|r| r.0 > k);
+-                                    reserved.push((end, reg));
+-                                    let mv = I::gen_move(
+-                                        Writable::from_reg(reg.into()),
+-                                        from.into(),
+-                                        I::canonical_type_for_rc(from.class()),
+-                                    );
+-                                    do_aux_emit(&mv, &mut disasm, &mut buffer, &mut state);
+-                                    slot_copies.copy(from, reg);
+-                                }
+                             }
+                             (None, Some(to)) => {
+                                 // Load from spillslot to register.
+                                 let from = from.as_stack().unwrap();
+-                                // greent patch: copy a register that still
+-                                // holds the slot's value instead.
+-                                let copy = reload_copy.then(|| slot_copies.find(from)).flatten();
+-                                if copy != Some(to) {
+-                                    let to_rreg = Writable::from_reg(RealReg::from(to));
+-                                    let reload = match copy {
+-                                        Some(copy) => I::gen_move(
+-                                            to_rreg.map(Reg::from),
+-                                            copy.into(),
+-                                            I::canonical_type_for_rc(to.class()),
+-                                        ),
+-                                        None => self.abi.gen_reload(to_rreg, from),
+-                                    };
+-                                    do_aux_emit(&reload, &mut disasm, &mut buffer, &mut state);
+-                                }
+-                                slot_copies.reload(to, from);
++                                let to_rreg = Writable::from_reg(RealReg::from(to));
++                                let reload = self.abi.gen_reload(to_rreg, from);
++                                do_aux_emit(&reload, &mut disasm, &mut buffer, &mut state);
+                             }
+                             (None, None) => {
+                                 panic!("regalloc2 should have eliminated stack-to-stack moves!");
+@@ -1733,123 +1649,6 @@ impl<I: VCodeInst> VCode<I> {
+         }
+     }
+ 
+-    /// greent patch: a register that can hold `reg`, which edit `k` spills to
+-    /// `slot`, until a later edit in `items` reloads it, and the index of that
+-    /// edit. Nothing in between writes `slot`, and something writes `reg`. It
+-    /// is the register that is reloaded if nothing uses that one until then,
+-    /// or else, in a long block, one that is written before it is next read.
+-    /// Never one that is `taken`.
+-    fn early_reload(
+-        &self,
+-        regalloc: &regalloc2::Output,
+-        items: &[InstOrEdit<'_>],
+-        k: usize,
+-        reg: PReg,
+-        slot: SpillSlot,
+-        taken: impl Fn(PReg) -> bool,
+-    ) -> Option<(usize, PReg)> {
+-        const WINDOW: usize = 32;
+-        // In a long block a chain of reloads can take longer than the rest of
+-        // the work, so it is worth another instruction.
+-        const LONG_BLOCK: usize = 256;
+-        const LONG_WINDOW: usize = 80;
+-        const NEXT_DEF: usize = 128;
+-        if reg.class() != RegClass::Int {
+-            return None;
+-        }
+-        let long = items.len() >= LONG_BLOCK;
+-        let window = if long { LONG_WINDOW } else { WINDOW };
+-        let rest = &items[k + 1..items.len().min(k + 1 + window)];
+-        let (len, to) = rest.iter().enumerate().find_map(|(j, item)| match item {
+-            InstOrEdit::Edit(Edit::Move { from, to }) if from.as_stack() == Some(slot) => {
+-                Some((j, to.as_reg()?))
+-            }
+-            _ => None,
+-        })?;
+-        let mut overwritten = false;
+-        let mut touched = PRegSet::empty();
+-        for item in &rest[..len] {
+-            match item {
+-                InstOrEdit::Inst(iix) => {
+-                    if self.clobbers.contains_key(iix) {
+-                        return None;
+-                    }
+-                    for (op, a) in self.inst_operands(*iix).iter().zip(regalloc.inst_allocs(*iix)) {
+-                        let def = op.kind() == OperandKind::Def;
+-                        if def && a.as_stack() == Some(slot) {
+-                            return None;
+-                        }
+-                        if let Some(r) = a.as_reg() {
+-                            touched.add(r);
+-                        }
+-                        overwritten |= def && a.as_reg() == Some(reg);
+-                    }
+-                }
+-                InstOrEdit::Edit(Edit::Move { from, to: dst }) => {
+-                    if dst.as_stack() == Some(slot) {
+-                        return None;
+-                    }
+-                    for r in [from.as_reg(), dst.as_reg()].into_iter().flatten() {
+-                        touched.add(r);
+-                    }
+-                    overwritten |= dst.as_reg() == Some(reg);
+-                }
+-            }
+-        }
+-        if !overwritten || to == reg {
+-            return None;
+-        }
+-        let end = k + 1 + len;
+-        let free = |r: PReg, touched: PRegSet| {
+-            r.class() == RegClass::Int && !touched.contains(r) && !taken(r)
+-        };
+-        if free(to, touched) {
+-            return Some((end, to));
+-        }
+-        if !long {
+-            return None;
+-        }
+-        // Another register that nothing uses until the reload, and that is
+-        // written before it is read after it.
+-        for item in items[end + 1..].iter().take(NEXT_DEF) {
+-            match item {
+-                InstOrEdit::Inst(iix) => {
+-                    if self.clobbers.contains_key(iix) {
+-                        return None;
+-                    }
+-                    let allocs = regalloc.inst_allocs(*iix);
+-                    let ops = self.inst_operands(*iix).iter().zip(allocs);
+-                    for (op, a) in ops.clone() {
+-                        if op.kind() == OperandKind::Use
+-                            && let Some(r) = a.as_reg()
+-                        {
+-                            touched.add(r);
+-                        }
+-                    }
+-                    for (op, a) in ops {
+-                        if op.kind() == OperandKind::Def
+-                            && let Some(r) = a.as_reg()
+-                            && free(r, touched)
+-                        {
+-                            return Some((end, r));
+-                        }
+-                    }
+-                }
+-                InstOrEdit::Edit(Edit::Move { from, to }) => {
+-                    if let Some(r) = from.as_reg() {
+-                        touched.add(r);
+-                    }
+-                    if let Some(r) = to.as_reg()
+-                        && free(r, touched)
+-                    {
+-                        return Some((end, r));
+-                    }
+-                }
+-            }
+-        }
+-        None
+-    }
+-
+     /// greent patch: a later edit in `items` that spills an integer register
+     /// to a slot next to `slot`, where edit `k` spills `reg` to `slot`, and
+     /// nothing in between is a call or a safepoint. Either the later spill can
+diff --git a/cranelift/filetests/filetests/isa/aarch64/bti.clif b/cranelift/filetests/filetests/isa/aarch64/bti.clif
+index 6732d06..eb298e0 100644
+--- a/cranelift/filetests/filetests/isa/aarch64/bti.clif
++++ b/cranelift/filetests/filetests/isa/aarch64/bti.clif
+@@ -116,8 +116,7 @@ block2:
+ ;   mov x7, #1 ; csel x7, x0, x7, lo ; csdb ; adr x6, pc+16 ; ldrsw x7, [x6, x7, uxtw #2] ; add x6, x6, x7 ; br x6 ; jt_entries [MachLabel(1)] ; default label2
+ ; block1:
+ ;   bti j
+-;   mov x0, x8
+-;   add x0, x0, #42
++;   add x0, x8, #42
+ ;   ret
+ ; block2:
+ ;   bti j
+@@ -138,13 +137,12 @@ block2:
+ ;   add x6, x6, x7
+ ;   br x6
+ ;   udf #8
+-;   udf #0x18
++;   udf #0x14
+ ; block2: ; offset 0x30
+ ;   bti j
+-;   mov x0, x8
+-;   add x0, x0, #0x2a
++;   add x0, x8, #0x2a
+ ;   ret
+-; block3: ; offset 0x40
++; block3: ; offset 0x3c
+ ;   bti j
+ ;   mov x0, x8
+ ;   ret
+diff --git a/cranelift/filetests/filetests/isa/aarch64/bti_with_csdb.clif b/cranelift/filetests/filetests/isa/aarch64/bti_with_csdb.clif
+index 33c34e4..e4093b2 100644
+--- a/cranelift/filetests/filetests/isa/aarch64/bti_with_csdb.clif
++++ b/cranelift/filetests/filetests/isa/aarch64/bti_with_csdb.clif
+@@ -117,8 +117,7 @@ block2:
+ ;   mov x7, #1 ; csel x7, x0, x7, lo ; csdb ; adr x6, pc+16 ; ldrsw x7, [x6, x7, uxtw #2] ; add x6, x6, x7 ; br x6 ; jt_entries [MachLabel(1)] ; default label2
+ ; block1:
+ ;   bti j
+-;   mov x0, x8
+-;   add x0, x0, #42
++;   add x0, x8, #42
+ ;   ret
+ ; block2:
+ ;   bti j
+@@ -140,13 +139,12 @@ block2:
+ ;   add x6, x6, x7
+ ;   br x6
+ ;   udf #8
+-;   udf #0x18
++;   udf #0x14
+ ; block2: ; offset 0x34
+ ;   bti j
+-;   mov x0, x8
+-;   add x0, x0, #0x2a
++;   add x0, x8, #0x2a
+ ;   ret
+-; block3: ; offset 0x44
++; block3: ; offset 0x40
+ ;   bti j
+ ;   mov x0, x8
+ ;   ret
+diff --git a/cranelift/filetests/filetests/isa/aarch64/rename-moves.clif b/cranelift/filetests/filetests/isa/aarch64/rename-moves.clif
+new file mode 100644
+index 0000000..5e742ed
+--- /dev/null
++++ b/cranelift/filetests/filetests/isa/aarch64/rename-moves.clif
+@@ -0,0 +1,64 @@
++test compile precise-output
++set unwind_info=false
++target aarch64
++
++;; The argument moves to a register that the calls keep. What uses it before a
++;; call reads that register, without a move to another one.
++function %across_calls(i64) -> i64 {
++    fn0 = %g(i64) -> i64
++
++block0(v0: i64):
++    v1 = call fn0(v0)
++    v2 = iadd v1, v0
++    v3 = call fn0(v2)
++    v4 = bxor v3, v0
++    v5 = iadd v4, v1
++    return v5
++}
++
++; VCode:
++;   sub sp, sp, #32
++;   stp fp, lr, [sp, #16]
++;   add fp, sp, #16
++;   stp x19, x20, [sp]
++; block0:
++;   load_ext_name_far x8, TestCase(%g)+0
++;   mov x19, x0
++;   blr x8
++;   mov x20, x0
++;   add x0, x20, x19
++;   load_ext_name_far x8, TestCase(%g)+0
++;   blr x8
++;   eor x8, x0, x19
++;   add x0, x8, x20
++;   ldp x19, x20, [sp]
++;   ldp fp, lr, [sp, #16]
++;   add sp, sp, #32
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   sub sp, sp, #0x20
++;   stp x29, x30, [sp, #0x10]
++;   add x29, sp, #0x10
++;   stp x19, x20, [sp]
++; block1: ; offset 0x10
++;   ldr x8, #0x18
++;   b #0x20
++;   udf #0 ; reloc_external Abs8 %g 0
++;   udf #0
++;   mov x19, x0
++;   blr x8
++;   mov x20, x0
++;   add x0, x20, x19
++;   ldr x8, #0x38
++;   b #0x40
++;   udf #0 ; reloc_external Abs8 %g 0
++;   udf #0
++;   blr x8
++;   eor x8, x0, x19
++;   add x0, x8, x20
++;   ldp x19, x20, [sp]
++;   ldp x29, x30, [sp, #0x10]
++;   add sp, sp, #0x20
++;   ret
+diff --git a/cranelift/filetests/filetests/isa/aarch64/tail-call-grow-frame-unwind.clif b/cranelift/filetests/filetests/isa/aarch64/tail-call-grow-frame-unwind.clif
+index 5bf76e9..1b57181 100644
+--- a/cranelift/filetests/filetests/isa/aarch64/tail-call-grow-frame-unwind.clif
++++ b/cranelift/filetests/filetests/isa/aarch64/tail-call-grow-frame-unwind.clif
+@@ -31,7 +31,7 @@ block0(v0: i64):
+ ; nextln:         length: 0x00000034
+ ; nextln:    CIE_pointer: 0x00000000
+ ; nextln:     start_addr: 0x0000000000000000
+-; nextln:     range_size: 0x00000000000000c8 (end_addr = 0x00000000000000c8)
++; nextln:     range_size: 0x00000000000000c0 (end_addr = 0x00000000000000c0)
+ ; nextln:   Instructions:
+ ; nextln:                 DW_CFA_advance_loc (1)
+ ; nextln:                 DW_CFA_def_cfa_offset (16)
+diff --git a/cranelift/filetests/filetests/isa/aarch64/tail-call-grow-frame.clif b/cranelift/filetests/filetests/isa/aarch64/tail-call-grow-frame.clif
+index a6bee56..af945c7 100644
+--- a/cranelift/filetests/filetests/isa/aarch64/tail-call-grow-frame.clif
++++ b/cranelift/filetests/filetests/isa/aarch64/tail-call-grow-frame.clif
+@@ -44,8 +44,7 @@ block0(v0: i64):
+ ;   load_ext_name_far x11, TestCase(%h)+0
+ ;   blr x11
+ ;   mov x21, x2
+-;   mov x2, x22
+-;   add x20, x19, x2
++;   add x20, x19, x22
+ ;   load_ext_name_far x11, TestCase(%h)+0
+ ;   blr x11
+ ;   mov x0, x21
+@@ -55,12 +54,11 @@ block0(v0: i64):
+ ;   str x12, [sp, #48]
+ ;   str x11, [sp, #56]
+ ;   str x19, [sp, #64]
+-;   mov x2, x22
+-;   str x2, [sp, #72]
++;   str x22, [sp, #72]
+ ;   load_ext_name_far x9, TestCase(%g)+0
+ ;   mov x6, x20
+ ;   mov x5, x0
+-;   mov x4, x2
++;   mov x4, x22
+ ;   mov x3, x19
+ ;   mov x2, x11
+ ;   return_call_ind x9 new_stack_arg_size:32 x2=x2 x3=x3 x4=x4 x5=x5 x6=x6 x7=x7
+@@ -89,10 +87,9 @@ block0(v0: i64):
+ ;   udf #0
+ ;   blr x11
+ ;   mov x21, x2
+-;   mov x2, x22
+-;   add x20, x19, x2
+-;   ldr x11, #0x64
+-;   b #0x6c
++;   add x20, x19, x22
++;   ldr x11, #0x60
++;   b #0x68
+ ;   udf #0 ; reloc_external Abs8 %h 0
+ ;   udf #0
+ ;   blr x11
+@@ -103,15 +100,14 @@ block0(v0: i64):
+ ;   stur x12, [sp, #0x30]
+ ;   stur x11, [sp, #0x38]
+ ;   stur x19, [sp, #0x40]
+-;   mov x2, x22
+-;   stur x2, [sp, #0x48]
+-;   ldr x9, #0x9c
+-;   b #0xa4
++;   stur x22, [sp, #0x48]
++;   ldr x9, #0x94
++;   b #0x9c
+ ;   udf #0 ; reloc_external Abs8 %g 0
+ ;   udf #0
+ ;   mov x6, x20
+ ;   mov x5, x0
+-;   mov x4, x2
++;   mov x4, x22
+ ;   mov x3, x19
+ ;   mov x2, x11
+ ;   ldp x19, x20, [sp], #0x10
+diff --git a/cranelift/filetests/filetests/isa/x64/ishl.clif b/cranelift/filetests/filetests/isa/x64/ishl.clif
+index aff6658..7bc8e0b 100644
+--- a/cranelift/filetests/filetests/isa/x64/ishl.clif
++++ b/cranelift/filetests/filetests/isa/x64/ishl.clif
+@@ -73,7 +73,6 @@ block0(v0: i128, v1: i64):
+ ;   movq %rsp, %rbp
+ ; block0:
+ ;   movq %rdx, %rcx
+-;   movq %rdx, %r8
+ ;   movq %rdi, %rdx
+ ;   shlq %cl, %rdx
+ ;   shlq %cl, %rsi
+@@ -99,7 +98,6 @@ block0(v0: i128, v1: i64):
+ ;   movq %rsp, %rbp
+ ; block1: ; offset 0x4
+ ;   movq %rdx, %rcx
+-;   movq %rdx, %r8
+ ;   movq %rdi, %rdx
+ ;   shlq %cl, %rdx
+ ;   shlq %cl, %rsi
+@@ -129,7 +127,6 @@ block0(v0: i128, v1: i32):
+ ;   movq %rsp, %rbp
+ ; block0:
+ ;   movq %rdx, %rcx
+-;   movq %rdx, %r8
+ ;   movq %rdi, %rdx
+ ;   shlq %cl, %rdx
+ ;   shlq %cl, %rsi
+@@ -155,7 +152,6 @@ block0(v0: i128, v1: i32):
+ ;   movq %rsp, %rbp
+ ; block1: ; offset 0x4
+ ;   movq %rdx, %rcx
+-;   movq %rdx, %r8
+ ;   movq %rdi, %rdx
+ ;   shlq %cl, %rdx
+ ;   shlq %cl, %rsi
+@@ -185,7 +181,6 @@ block0(v0: i128, v1: i16):
+ ;   movq %rsp, %rbp
+ ; block0:
+ ;   movq %rdx, %rcx
+-;   movq %rdx, %r8
+ ;   movq %rdi, %rdx
+ ;   shlq %cl, %rdx
+ ;   shlq %cl, %rsi
+@@ -211,7 +206,6 @@ block0(v0: i128, v1: i16):
+ ;   movq %rsp, %rbp
+ ; block1: ; offset 0x4
+ ;   movq %rdx, %rcx
+-;   movq %rdx, %r8
+ ;   movq %rdi, %rdx
+ ;   shlq %cl, %rdx
+ ;   shlq %cl, %rsi
+@@ -241,7 +235,6 @@ block0(v0: i128, v1: i8):
+ ;   movq %rsp, %rbp
+ ; block0:
+ ;   movq %rdx, %rcx
+-;   movq %rdx, %r8
+ ;   movq %rdi, %rdx
+ ;   shlq %cl, %rdx
+ ;   shlq %cl, %rsi
+@@ -267,7 +260,6 @@ block0(v0: i128, v1: i8):
+ ;   movq %rsp, %rbp
+ ; block1: ; offset 0x4
+ ;   movq %rdx, %rcx
+-;   movq %rdx, %r8
+ ;   movq %rdi, %rdx
+ ;   shlq %cl, %rdx
+ ;   shlq %cl, %rsi
+diff --git a/cranelift/filetests/filetests/isa/x64/mul_overflow_flag_consumers.clif b/cranelift/filetests/filetests/isa/x64/mul_overflow_flag_consumers.clif
+index e245cc4..21d4a3c 100644
+--- a/cranelift/filetests/filetests/isa/x64/mul_overflow_flag_consumers.clif
++++ b/cranelift/filetests/filetests/isa/x64/mul_overflow_flag_consumers.clif
+@@ -333,8 +333,7 @@ block0(v0: i64, v1: i32, v2: i64):
+ ;   movl (%rdi), %r10d
+ ;   movq %rsi, %rax
+ ;   imull %r10d ;; implicit: %eax, %edx
+-;   movl %eax, %eax
+-;   movq %rax, %rdx
++;   movl %eax, %edx
+ ;   movq %rsi, %rax
+ ;   movq %rdx, %rsi
+ ;   imull %r10d ;; implicit: %eax, %edx
+@@ -353,8 +352,7 @@ block0(v0: i64, v1: i32, v2: i64):
+ ;   movl (%rdi), %r10d ; trap: heap_oob
+ ;   movq %rsi, %rax
+ ;   imull %r10d
+-;   movl %eax, %eax
+-;   movq %rax, %rdx
++;   movl %eax, %edx
+ ;   movq %rsi, %rax
+ ;   movq %rdx, %rsi
+ ;   imull %r10d
+diff --git a/cranelift/filetests/filetests/isa/x64/simd-widen-mul.clif b/cranelift/filetests/filetests/isa/x64/simd-widen-mul.clif
+index 1c319e0..8e6b66a 100644
+--- a/cranelift/filetests/filetests/isa/x64/simd-widen-mul.clif
++++ b/cranelift/filetests/filetests/isa/x64/simd-widen-mul.clif
+@@ -741,12 +741,10 @@ block0(v0: i32x4, v1: i64):
+ ;   movdqa %xmm0, %xmm3
+ ;   movq %rdi, %xmm0
+ ;   pshufd $0x44, %xmm0, %xmm1
+-;   movdqa %xmm3, %xmm2
+-;   pshufd $0x50, %xmm2, %xmm0
++;   pshufd $0x50, %xmm3, %xmm0
+ ;   pshufd $0x50, %xmm1, %xmm2
+ ;   pmuludq %xmm2, %xmm0
+-;   movdqa %xmm3, %xmm2
+-;   pshufd $0xfa, %xmm2, %xmm2
++;   pshufd $0xfa, %xmm3, %xmm2
+ ;   pshufd $0xfa, %xmm1, %xmm1
+ ;   pmuludq %xmm1, %xmm2
+ ;   paddq %xmm2, %xmm0
+@@ -762,12 +760,10 @@ block0(v0: i32x4, v1: i64):
+ ;   movdqa %xmm0, %xmm3
+ ;   movq %rdi, %xmm0
+ ;   pshufd $0x44, %xmm0, %xmm1
+-;   movdqa %xmm3, %xmm2
+-;   pshufd $0x50, %xmm2, %xmm0
++;   pshufd $0x50, %xmm3, %xmm0
+ ;   pshufd $0x50, %xmm1, %xmm2
+ ;   pmuludq %xmm2, %xmm0
+-;   movdqa %xmm3, %xmm2
+-;   pshufd $0xfa, %xmm2, %xmm2
++;   pshufd $0xfa, %xmm3, %xmm2
+ ;   pshufd $0xfa, %xmm1, %xmm1
+ ;   pmuludq %xmm1, %xmm2
+ ;   paddq %xmm2, %xmm0
+diff --git a/cranelift/filetests/filetests/isa/x64/sshr.clif b/cranelift/filetests/filetests/isa/x64/sshr.clif
+index 88013ba..decf6ab 100644
+--- a/cranelift/filetests/filetests/isa/x64/sshr.clif
++++ b/cranelift/filetests/filetests/isa/x64/sshr.clif
+@@ -80,7 +80,6 @@ block0(v0: i128, v1: i64):
+ ;   movq %rsp, %rbp
+ ; block0:
+ ;   movq %rdx, %rcx
+-;   movq %rdx, %r9
+ ;   shrq %cl, %rdi
+ ;   movq %rsi, %r8
+ ;   sarq %cl, %r8
+@@ -110,7 +109,6 @@ block0(v0: i128, v1: i64):
+ ;   movq %rsp, %rbp
+ ; block1: ; offset 0x4
+ ;   movq %rdx, %rcx
+-;   movq %rdx, %r9
+ ;   shrq %cl, %rdi
+ ;   movq %rsi, %r8
+ ;   sarq %cl, %r8
+@@ -144,7 +142,6 @@ block0(v0: i128, v1: i32):
+ ;   movq %rsp, %rbp
+ ; block0:
+ ;   movq %rdx, %rcx
+-;   movq %rdx, %r9
+ ;   shrq %cl, %rdi
+ ;   movq %rsi, %r8
+ ;   sarq %cl, %r8
+@@ -174,7 +171,6 @@ block0(v0: i128, v1: i32):
+ ;   movq %rsp, %rbp
+ ; block1: ; offset 0x4
+ ;   movq %rdx, %rcx
+-;   movq %rdx, %r9
+ ;   shrq %cl, %rdi
+ ;   movq %rsi, %r8
+ ;   sarq %cl, %r8
+@@ -208,7 +204,6 @@ block0(v0: i128, v1: i16):
+ ;   movq %rsp, %rbp
+ ; block0:
+ ;   movq %rdx, %rcx
+-;   movq %rdx, %r9
+ ;   shrq %cl, %rdi
+ ;   movq %rsi, %r8
+ ;   sarq %cl, %r8
+@@ -238,7 +233,6 @@ block0(v0: i128, v1: i16):
+ ;   movq %rsp, %rbp
+ ; block1: ; offset 0x4
+ ;   movq %rdx, %rcx
+-;   movq %rdx, %r9
+ ;   shrq %cl, %rdi
+ ;   movq %rsi, %r8
+ ;   sarq %cl, %r8
+@@ -272,7 +266,6 @@ block0(v0: i128, v1: i8):
+ ;   movq %rsp, %rbp
+ ; block0:
+ ;   movq %rdx, %rcx
+-;   movq %rdx, %r9
+ ;   shrq %cl, %rdi
+ ;   movq %rsi, %r8
+ ;   sarq %cl, %r8
+@@ -302,7 +295,6 @@ block0(v0: i128, v1: i8):
+ ;   movq %rsp, %rbp
+ ; block1: ; offset 0x4
+ ;   movq %rdx, %rcx
+-;   movq %rdx, %r9
+ ;   shrq %cl, %rdi
+ ;   movq %rsi, %r8
+ ;   sarq %cl, %r8
+diff --git a/cranelift/filetests/filetests/isa/x64/ushr.clif b/cranelift/filetests/filetests/isa/x64/ushr.clif
+index b7d6b37..bf08ca0 100644
+--- a/cranelift/filetests/filetests/isa/x64/ushr.clif
++++ b/cranelift/filetests/filetests/isa/x64/ushr.clif
+@@ -72,7 +72,6 @@ block0(v0: i128, v1: i64):
+ ;   pushq %rbp
+ ;   movq %rsp, %rbp
+ ; block0:
+-;   movq %rdx, %rax
+ ;   movq %rdx, %rcx
+ ;   shrq %cl, %rdi
+ ;   movq %rsi, %r8
+@@ -99,7 +98,6 @@ block0(v0: i128, v1: i64):
+ ;   pushq %rbp
+ ;   movq %rsp, %rbp
+ ; block1: ; offset 0x4
+-;   movq %rdx, %rax
+ ;   movq %rdx, %rcx
+ ;   shrq %cl, %rdi
+ ;   movq %rsi, %r8
+@@ -130,7 +128,6 @@ block0(v0: i128, v1: i32):
+ ;   pushq %rbp
+ ;   movq %rsp, %rbp
+ ; block0:
+-;   movq %rdx, %rax
+ ;   movq %rdx, %rcx
+ ;   shrq %cl, %rdi
+ ;   movq %rsi, %r8
+@@ -157,7 +154,6 @@ block0(v0: i128, v1: i32):
+ ;   pushq %rbp
+ ;   movq %rsp, %rbp
+ ; block1: ; offset 0x4
+-;   movq %rdx, %rax
+ ;   movq %rdx, %rcx
+ ;   shrq %cl, %rdi
+ ;   movq %rsi, %r8
+@@ -188,7 +184,6 @@ block0(v0: i128, v1: i16):
+ ;   pushq %rbp
+ ;   movq %rsp, %rbp
+ ; block0:
+-;   movq %rdx, %rax
+ ;   movq %rdx, %rcx
+ ;   shrq %cl, %rdi
+ ;   movq %rsi, %r8
+@@ -215,7 +210,6 @@ block0(v0: i128, v1: i16):
+ ;   pushq %rbp
+ ;   movq %rsp, %rbp
+ ; block1: ; offset 0x4
+-;   movq %rdx, %rax
+ ;   movq %rdx, %rcx
+ ;   shrq %cl, %rdi
+ ;   movq %rsi, %r8
+@@ -246,7 +240,6 @@ block0(v0: i128, v1: i8):
+ ;   pushq %rbp
+ ;   movq %rsp, %rbp
+ ; block0:
+-;   movq %rdx, %rax
+ ;   movq %rdx, %rcx
+ ;   shrq %cl, %rdi
+ ;   movq %rsi, %r8
+@@ -273,7 +266,6 @@ block0(v0: i128, v1: i8):
+ ;   pushq %rbp
+ ;   movq %rsp, %rbp
+ ; block1: ; offset 0x4
+-;   movq %rdx, %rax
+ ;   movq %rdx, %rcx
+ ;   shrq %cl, %rdi
+ ;   movq %rsi, %r8
+diff --git a/cranelift/filetests/filetests/runtests/rename-moves.clif b/cranelift/filetests/filetests/runtests/rename-moves.clif
+new file mode 100644
+index 0000000..30a006f
+--- /dev/null
++++ b/cranelift/filetests/filetests/runtests/rename-moves.clif
+@@ -0,0 +1,295 @@
++test interpret
++test run
++set regalloc_checker=true
++target aarch64
++target x86_64
++target s390x
++target riscv64
++
++;; More values are live than there are registers, so the allocator splits ranges
++;; and puts in spills, reloads and moves, which are then improved. The checker
++;; and the results tell whether every value still arrives.
++
++function %a(i64, i64, i64, i64) -> i64 {
++block0(v0: i64, v1: i64, v2: i64, v3: i64):
++    v1000 = iconst.i64 6
++    v4 = rotl v0, v1000
++    v5 = iadd v2, v1
++    v1002 = iconst.i64 55
++    v6 = rotl v5, v1002
++    v1003 = iconst.i64 39
++    v7 = rotl v2, v1003
++    v8 = iadd v3, v0
++    v9 = iadd v2, v6
++    v10 = iadd v6, v8
++    v11 = iadd v5, v8
++    v12 = iadd v7, v8
++    v13 = iadd v4, v0
++    v14 = iadd v13, v0
++    v15 = iadd v5, v7
++    v16 = iadd v10, v12
++    v17 = iadd v13, v16
++    v18 = iadd v5, v17
++    v19 = iadd v5, v7
++    v20 = iadd v7, v0
++    v21 = iadd v5, v10
++    v22 = iadd v5, v4
++    v1019 = iconst.i64 24
++    v23 = rotl v16, v1019
++    v24 = iadd v16, v21
++    v25 = iadd v17, v5
++    v1022 = iconst.i64 48
++    v26 = rotl v14, v1022
++    v27 = band v16, v24
++    v28 = band v25, v18
++    v29 = iadd v11, v26
++    v1026 = iconst.i64 42
++    v30 = rotl v24, v1026
++    v1027 = iconst.i64 18
++    v31 = rotl v27, v1027
++    v1028 = iconst.i64 54
++    v32 = rotl v15, v1028
++    v1029 = iconst.i64 58
++    v33 = rotl v28, v1029
++    v1030 = iconst.i64 47
++    v34 = rotl v26, v1030
++    v1031 = iconst.i64 32
++    v35 = rotl v17, v1031
++    v36 = band v21, v7
++    v1033 = iconst.i64 18
++    v37 = rotl v22, v1033
++    v38 = band v30, v32
++    v1035 = iconst.i64 36
++    v39 = rotl v9, v1035
++    v1036 = iconst.i64 38
++    v40 = rotl v31, v1036
++    v41 = iadd v13, v39
++    v42 = band v32, v40
++    v43 = bxor v36, v19
++    v44 = bxor v33, v10
++    v45 = bxor v6, v23
++    v46 = bxor v1, v18
++    v47 = iadd v8, v18
++    v1044 = iconst.i64 9
++    v48 = rotl v43, v1044
++    v49 = iadd v47, v7
++    v50 = bxor v46, v41
++    v51 = band v50, v29
++    v52 = bxor v5, v7
++    v53 = bxor v2, v3
++    v54 = bxor v0, v51
++    v55 = iadd v29, v49
++    v56 = iadd v52, v23
++    v57 = bxor v40, v37
++    v58 = bxor v12, v18
++    v59 = iadd v44, v7
++    v60 = band v51, v54
++    v61 = bxor v19, v20
++    v1058 = iconst.i64 2
++    v62 = rotl v39, v1058
++    v1059 = iconst.i64 50
++    v63 = rotl v62, v1059
++    v64 = bxor v61, v23
++    v1061 = iconst.i64 56
++    v65 = rotl v49, v1061
++    v66 = iadd v64, v37
++    v67 = bxor v42, v7
++    v68 = band v48, v48
++    v1065 = iconst.i64 51
++    v69 = rotl v3, v1065
++    v1066 = iconst.i64 50
++    v70 = rotl v4, v1066
++    v1067 = iconst.i64 21
++    v71 = rotl v58, v1067
++    v72 = band v70, v10
++    v1069 = iconst.i64 42
++    v73 = rotl v65, v1069
++    v1070 = iconst.i64 62
++    v74 = rotl v54, v1070
++    v75 = bxor v72, v68
++    v76 = iadd v73, v60
++    v77 = bxor v56, v56
++    v78 = iadd v34, v20
++    v79 = bxor v57, v37
++    v1076 = iconst.i64 5
++    v80 = rotl v7, v1076
++    v1077 = iconst.i64 15
++    v81 = rotl v76, v1077
++    v1078 = iconst.i64 46
++    v82 = rotl v66, v1078
++    v1079 = iconst.i64 18
++    v83 = rotl v55, v1079
++    v84 = bxor v79, v38
++    v1081 = iconst.i64 27
++    v85 = rotl v75, v1081
++    v86 = bxor v74, v60
++    v87 = bxor v86, v53
++    v88 = bxor v87, v69
++    v89 = bxor v88, v85
++    v90 = bxor v89, v77
++    v91 = bxor v90, v45
++    v92 = bxor v91, v80
++    v93 = bxor v92, v81
++    v94 = bxor v93, v63
++    v95 = bxor v94, v10
++    v96 = bxor v95, v83
++    v97 = bxor v96, v71
++    v98 = bxor v97, v41
++    v99 = bxor v98, v78
++    v100 = bxor v99, v67
++    v101 = bxor v100, v84
++    v102 = bxor v101, v35
++    v103 = bxor v102, v18
++    v104 = bxor v103, v82
++    v105 = bxor v104, v20
++    v106 = bxor v105, v68
++    v107 = bxor v106, v37
++    v108 = bxor v107, v23
++    v109 = bxor v108, v38
++    v110 = bxor v109, v59
++    return v110
++}
++; run: %a(2050816227051648472, -5095550116898026592, 4443184564767782367, 1840488710493625087) == -5724969866776264731
++; run: %a(3352881634345073387, 4270890373987326462, 4009466887412906748, -8840853728152931078) == 7014785910605732409
++; run: %a(8566725390471769346, 5713437619626444051, -6608384537869633918, 3919006055476485016) == -2692130664036746441
++
++function %b(i64, i64, i64, i64) -> i64 {
++block0(v0: i64, v1: i64, v2: i64, v3: i64):
++    v4 = iadd v2, v1
++    v5 = iadd v3, v0
++    v6 = iadd v0, v4
++    v7 = iadd v0, v2
++    v8 = iadd v0, v3
++    v9 = iadd v0, v1
++    v1006 = iconst.i64 5
++    v10 = rotl v6, v1006
++    v11 = iadd v3, v1
++    v12 = iadd v8, v6
++    v13 = iadd v0, v9
++    v14 = iadd v1, v3
++    v1011 = iconst.i64 38
++    v15 = rotl v10, v1011
++    v16 = iadd v1, v12
++    v17 = iadd v1, v7
++    v18 = iadd v1, v17
++    v19 = iadd v4, v9
++    v20 = iadd v13, v4
++    v21 = iadd v17, v3
++    v22 = iadd v18, v9
++    v23 = iadd v17, v21
++    v24 = iadd v5, v3
++    v1021 = iconst.i64 41
++    v25 = rotl v18, v1021
++    v26 = bxor v6, v11
++    v27 = bxor v17, v22
++    v1024 = iconst.i64 14
++    v28 = rotl v18, v1024
++    v1025 = iconst.i64 28
++    v29 = rotl v15, v1025
++    v1026 = iconst.i64 38
++    v30 = rotl v24, v1026
++    v31 = band v14, v11
++    v32 = iadd v7, v25
++    v33 = iadd v22, v30
++    v34 = band v2, v28
++    v35 = band v16, v29
++    v36 = band v23, v31
++    v37 = bxor v19, v34
++    v38 = iadd v35, v13
++    v39 = iadd v30, v10
++    v40 = bxor v29, v13
++    v1037 = iconst.i64 37
++    v41 = rotl v21, v1037
++    v42 = band v25, v10
++    v1039 = iconst.i64 32
++    v43 = rotl v33, v1039
++    v1040 = iconst.i64 5
++    v44 = rotl v28, v1040
++    v1041 = iconst.i64 45
++    v45 = rotl v34, v1041
++    v46 = bxor v41, v45
++    v47 = band v36, v43
++    v1044 = iconst.i64 19
++    v48 = rotl v20, v1044
++    v49 = band v43, v12
++    v50 = band v0, v31
++    v51 = bxor v5, v37
++    v52 = iadd v40, v1
++    v53 = iadd v39, v9
++    v1050 = iconst.i64 26
++    v54 = rotl v47, v1050
++    v55 = iadd v52, v45
++    v1052 = iconst.i64 18
++    v56 = rotl v31, v1052
++    v1053 = iconst.i64 18
++    v57 = rotl v4, v1053
++    v58 = band v49, v13
++    v59 = iadd v46, v12
++    v60 = iadd v57, v45
++    v61 = iadd v60, v32
++    v1058 = iconst.i64 12
++    v62 = rotl v50, v1058
++    v63 = bxor v8, v9
++    v1060 = iconst.i64 24
++    v64 = rotl v61, v1060
++    v65 = band v37, v44
++    v1062 = iconst.i64 61
++    v66 = rotl v64, v1062
++    v67 = bxor v65, v48
++    v1064 = iconst.i64 26
++    v68 = rotl v56, v1064
++    v1065 = iconst.i64 7
++    v69 = rotl v12, v1065
++    v1066 = iconst.i64 4
++    v70 = rotl v55, v1066
++    v71 = iadd v26, v45
++    v72 = bxor v68, v51
++    v73 = bxor v10, v67
++    v1070 = iconst.i64 10
++    v74 = rotl v3, v1070
++    v75 = band v27, v74
++    v76 = bxor v67, v62
++    v1073 = iconst.i64 10
++    v77 = rotl v71, v1073
++    v78 = band v48, v63
++    v1075 = iconst.i64 8
++    v79 = rotl v76, v1075
++    v1076 = iconst.i64 31
++    v80 = rotl v74, v1076
++    v81 = bxor v70, v9
++    v82 = band v66, v80
++    v1079 = iconst.i64 54
++    v83 = rotl v54, v1079
++    v1080 = iconst.i64 2
++    v84 = rotl v58, v1080
++    v85 = band v77, v38
++    v86 = bxor v62, v1
++    v87 = bxor v86, v45
++    v88 = bxor v87, v80
++    v89 = bxor v88, v82
++    v90 = bxor v89, v51
++    v91 = bxor v90, v85
++    v92 = bxor v91, v32
++    v93 = bxor v92, v63
++    v94 = bxor v93, v9
++    v95 = bxor v94, v73
++    v96 = bxor v95, v11
++    v97 = bxor v96, v69
++    v98 = bxor v97, v13
++    v99 = bxor v98, v72
++    v100 = bxor v99, v81
++    v101 = bxor v100, v38
++    v102 = bxor v101, v75
++    v103 = bxor v102, v44
++    v104 = bxor v103, v79
++    v105 = bxor v104, v78
++    v106 = bxor v105, v59
++    v107 = bxor v106, v84
++    v108 = bxor v107, v83
++    v109 = bxor v108, v53
++    v110 = bxor v109, v42
++    return v110
++}
++; run: %b(-5717243975978992021, -1583730760994694901, -4461474957382368851, 5498784122382986789) == 1549885185716097219
++; run: %b(-6587017331367539029, 1678848302478712466, -2850988610805959737, -8884009867764272632) == -9205955608264640708
++; run: %b(-1692331101481072233, 6561436171770217542, 4109800912608672022, -8456594014293460572) == -16019896666447560
