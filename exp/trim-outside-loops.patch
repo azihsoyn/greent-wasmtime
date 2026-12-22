@@ -1,12 +1,12 @@
 diff --git a/regalloc2/src/ion/process.rs b/regalloc2/src/ion/process.rs
-index 880ea68..5196012 100644
+index 880ea68..7dfaacc 100644
 --- a/regalloc2/src/ion/process.rs
 +++ b/regalloc2/src/ion/process.rs
 @@ -677,6 +677,7 @@ impl<'a, F: Function> Env<'a, F> {
                  }
                  let last_use = last_use.unwrap();
                  let split = ProgPoint::before(last_use.inst().next());
-+                let split = self.trim_after_loop(split, end);
++                let split = self.trim_after_loop(entry.range, split);
                  if split < end {
                      let spill = self
                          .get_or_create_spill_bundle(bundle, /* create_if_absent = */ true)
@@ -14,56 +14,65 @@ index 880ea68..5196012 100644
                  }
                  let first_use = first_use.unwrap();
                  let split = ProgPoint::before(first_use.inst());
-+                let split = self.trim_before_loop(start, split);
++                let split = self.trim_before_loop(entry.range, split);
                  if split > start {
                      let spill = self
                          .get_or_create_spill_bundle(new_bundle, /* create_if_absent = */ true)
-@@ -795,6 +797,44 @@ impl<'a, F: Function> Env<'a, F> {
+@@ -795,6 +797,53 @@ impl<'a, F: Function> Env<'a, F> {
          }
      }
  
-+    /// greent patch: where to trim the end of a range whose last use is just
-+    /// before `split`. If that use is in a loop which the range outlives, the
++    /// greent patch: where to trim the end of `range`, whose last use is just
++    /// before `split`. If the range covers a whole loop around that use, the
 +    /// value is needed again in the next iteration, and trimming at `split`
-+    /// would move it on every iteration: trim after the loop instead.
-+    fn trim_after_loop(&self, split: ProgPoint, end: ProgPoint) -> ProgPoint {
-+        if split >= end || !trim_outside_loops_enabled() {
-+            return split;
-+        }
-+        let cfg = &self.ctx.cfginfo;
-+        let first = cfg.insn_block[split.prev().inst().index()].index();
-+        let last = cfg.insn_block[end.prev().inst().index()].index();
-+        let depth = &cfg.approx_loop_depth[first..=last];
-+        let min = *depth.iter().min().unwrap();
-+        if min == depth[0] {
-+            return split;
-+        }
-+        let block = first + depth.iter().position(|&d| d == min).unwrap();
-+        cfg.block_entry[block]
++    /// would move it on every iteration: trim after the outermost such loop.
++    fn trim_after_loop(&self, range: CodeRange, split: ProgPoint) -> ProgPoint {
++        self.loops_covered(range, split.prev())
++            .map_or(split, |(_, exit)| exit)
 +    }
 +
 +    /// greent patch: like `trim_after_loop`, for the start of a range whose
 +    /// first use is just after `split`: trim before the loop.
-+    fn trim_before_loop(&self, start: ProgPoint, split: ProgPoint) -> ProgPoint {
-+        if split <= start || !trim_outside_loops_enabled() {
-+            return split;
++    fn trim_before_loop(&self, range: CodeRange, split: ProgPoint) -> ProgPoint {
++        self.loops_covered(range, split)
++            .map_or(split, |(entry, _)| entry)
++    }
++
++    /// The start and end of the outermost loop around `point` that `range`
++    /// covers and extends beyond on both sides.
++    fn loops_covered(&self, range: CodeRange, point: ProgPoint) -> Option<(ProgPoint, ProgPoint)> {
++        if !trim_outside_loops_enabled() {
++            return None;
 +        }
 +        let cfg = &self.ctx.cfginfo;
-+        let first = cfg.insn_block[start.inst().index()].index();
-+        let last = cfg.insn_block[split.inst().index()].index();
-+        let depth = &cfg.approx_loop_depth[first..=last];
-+        let min = *depth.iter().min().unwrap();
-+        if min == depth[last - first] {
-+            return split;
++        let depth = &cfg.approx_loop_depth;
++        let mut first = cfg.insn_block[point.inst().index()].index();
++        let mut last = first;
++        let mut covered = None;
++        for level in (1..=depth[first]).rev() {
++            // Widen to all the blocks around at this depth or deeper.
++            while first > 0 && depth[first - 1] >= level && cfg.block_entry[first] >= range.from {
++                first -= 1;
++            }
++            while last + 1 < depth.len() && depth[last + 1] >= level && cfg.block_entry[last] <= range.to
++            {
++                last += 1;
++            }
++            if last + 1 == depth.len()
++                || cfg.block_entry[first] < range.from
++                || cfg.block_entry[last + 1] > range.to
++            {
++                break;
++            }
++            covered = Some((cfg.block_entry[first], cfg.block_entry[last + 1]));
 +        }
-+        let block = first + depth.iter().rposition(|&d| d == min).unwrap();
-+        cfg.block_entry[block + 1]
++        covered
 +    }
 +
      /// Does `bundle` have live ranges in both cold and non-cold blocks?
      fn bundle_spans_hot_and_cold(&self, bundle: LiveBundleIndex) -> bool {
          if !self.ctx.cfginfo.any_cold {
-@@ -1621,3 +1661,19 @@ fn many_uses_enabled() -> bool {
+@@ -1621,3 +1670,19 @@ fn many_uses_enabled() -> bool {
  fn many_uses_enabled() -> bool {
      true
  }
