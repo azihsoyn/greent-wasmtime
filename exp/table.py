@@ -1,8 +1,11 @@
-"""Sightglass: instructions ordered for Neoverse N2 and V3, over 8 code layouts, of which 0 is what greent makes
+"""Sightglass: LR as an allocatable register, with the order for the CPU, over 8 code layouts, of which 0 is what greent makes
 (all code moved, and each function moved by its own amount)."""
 import filecmp, json, math, os, random, statistics as st, subprocess, tempfile, time
 G, SG = os.environ["SGBIN"], os.environ["SIGHTGLASS"] + "/benchmarks/"
-V = {"off": {}, "off again": {}, "n2": {"SG_CPU": "neoverse_n2"}, "v3": {"SG_CPU": "neoverse_v3"}}
+MODEL = subprocess.run("lscpu | grep 'Model name'", shell=True, capture_output=True, text=True).stdout
+CPU = {"SG_CPU": "neoverse_n2"} if "N2" in MODEL else {"SG_CPU": "neoverse_v3"} if "V3" in MODEL else {}
+OFF = {**CPU, "GREENT_CRANELIFT_LINK_REG": "0"}
+V = {"off": OFF, "off again": OFF, "link": CPU}
 # These use tail calls, which the runner does not enable with LLVM.
 NO_LLVM = ("ocaml", "hoot")
 P, ROUNDS, SHARD = range(int(os.environ.get("LAYOUTS", "8"))), int(os.environ.get("ROUNDS", "5")), int(os.environ.get("SHARD", "1"))
@@ -18,7 +21,7 @@ def sg(w, v, s, **k):
     return p.stdout.split()
 
 
-print(subprocess.run("lscpu | grep 'Model name'", shell=True, capture_output=True, text=True).stdout)
+print(MODEL)
 print("| time / off | " + " | ".join(list(V)[1:]) + " |\n| --- |" + " ---: |" * (len(V) - 1), flush=True)
 for w in suite:
     use = [v for v in V if "llvm" not in v or not w.startswith(NO_LLVM)]

@@ -1,0 +1,151 @@
+diff --git a/cranelift/codegen/src/isa/aarch64/abi.rs b/cranelift/codegen/src/isa/aarch64/abi.rs
+index d902873..527c3b3 100644
+--- a/cranelift/codegen/src/isa/aarch64/abi.rs
++++ b/cranelift/codegen/src/isa/aarch64/abi.rs
+@@ -1410,10 +1410,34 @@ impl ABIMachineSpec for AArch64MachineDeps {
+ 
+     fn get_machine_env(flags: &settings::Flags, _call_conv: isa::CallConv) -> &MachineEnv {
+         if flags.enable_pinned_reg() {
+-            static MACHINE_ENV: MachineEnv = create_reg_env(true);
++            static MACHINE_ENV: MachineEnv = create_reg_env(true, false);
+             &MACHINE_ENV
+         } else {
+-            static MACHINE_ENV: MachineEnv = create_reg_env(false);
++            static MACHINE_ENV: MachineEnv = create_reg_env(false, false);
++            &MACHINE_ENV
++        }
++    }
++
++    /// greent patch: with frame pointers, every function saves LR in its frame
++    /// record first and loads it again last, and nothing reads the register in
++    /// between (`aarch64_link` loads it from the frame). With signed return
++    /// addresses `aarch64_link` uses LR as its scratch register.
++    fn get_machine_env_for_isa<'a>(
++        flags: &'a settings::Flags,
++        isa_flags: &aarch64_settings::Flags,
++        call_conv: isa::CallConv,
++    ) -> &'a MachineEnv {
++        if !flags.preserve_frame_pointers()
++            || isa_flags.sign_return_address()
++            || !link_reg_enabled()
++        {
++            return Self::get_machine_env(flags, call_conv);
++        }
++        if flags.enable_pinned_reg() {
++            static MACHINE_ENV: MachineEnv = create_reg_env(true, true);
++            &MACHINE_ENV
++        } else {
++            static MACHINE_ENV: MachineEnv = create_reg_env(false, true);
+             &MACHINE_ENV
+         }
+     }
+@@ -1627,6 +1651,10 @@ fn is_reg_saved_in_prologue(
+     sig: &Signature,
+     r: RealReg,
+ ) -> bool {
++    // greent patch: LR is in the frame record.
++    if r.class() == RegClass::Int && r.hw_enc() == 30 {
++        return false;
++    }
+     if call_conv == isa::CallConv::PreserveAll {
+         return true;
+     }
+@@ -1668,8 +1696,17 @@ fn is_reg_saved_in_prologue(
+     }
+ }
+ 
++/// greent patch (on unless `GREENT_CRANELIFT_LINK_REG=0`): LR holds values like
++/// any other register, except across calls.
++fn link_reg_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_LINK_REG").is_none_or(|v| v != "0"))
++}
++
+ const fn default_aapcs_clobbers() -> PRegSet {
+     PRegSet::empty()
++        // greent patch: a call writes LR.
++        .with(xreg_preg(30))
+         // x0 - x17 inclusive are caller-saves.
+         .with(xreg_preg(0))
+         .with(xreg_preg(1))
+@@ -1740,6 +1777,7 @@ const fn default_aapcs_clobbers() -> PRegSet {
+ 
+ const fn winch_clobbers() -> PRegSet {
+     PRegSet::empty()
++        .with(xreg_preg(30))
+         .with(xreg_preg(0))
+         .with(xreg_preg(1))
+         .with(xreg_preg(2))
+@@ -1810,8 +1848,9 @@ const fn winch_clobbers() -> PRegSet {
+ 
+ const fn all_clobbers() -> PRegSet {
+     PRegSet::empty()
+-        // integer registers: x0 to x28 inclusive. (x29 is FP, x30 is
+-        // LR, x31 is SP/ZR.)
++        // integer registers: x0 to x28 inclusive, and LR (x30). (x29 is FP,
++        // x31 is SP/ZR.)
++        .with(xreg_preg(30))
+         .with(xreg_preg(0))
+         .with(xreg_preg(1))
+         .with(xreg_preg(2))
+@@ -1879,9 +1918,9 @@ const fn all_clobbers() -> PRegSet {
+ const DEFAULT_AAPCS_CLOBBERS: PRegSet = default_aapcs_clobbers();
+ const WINCH_CLOBBERS: PRegSet = winch_clobbers();
+ const ALL_CLOBBERS: PRegSet = all_clobbers();
+-const NO_CLOBBERS: PRegSet = PRegSet::empty();
++const NO_CLOBBERS: PRegSet = PRegSet::empty().with(xreg_preg(30));
+ 
+-const fn create_reg_env(enable_pinned_reg: bool) -> MachineEnv {
++const fn create_reg_env(enable_pinned_reg: bool, link: bool) -> MachineEnv {
+     const fn preg(r: Reg) -> PReg {
+         r.to_real_reg().unwrap().preg()
+     }
+@@ -1910,7 +1949,7 @@ const fn create_reg_env(enable_pinned_reg: bool) -> MachineEnv {
+             // conservatively assume so and make it not allocatable.
+             // x19-28 are callee-saved and so not preferred.
+             // x21 is the pinned register (if enabled) and not allocatable if so.
+-            // x29 is FP, x30 is LR, x31 is SP/ZR.
++            // x29 is FP, x31 is SP/ZR. x30 is LR, added below if allocatable.
+             PRegSet::empty()
+                 .with(preg(vreg(0)))
+                 .with(preg(vreg(1)))
+@@ -1972,6 +2011,9 @@ const fn create_reg_env(enable_pinned_reg: bool) -> MachineEnv {
+         debug_assert!(PINNED_REG == 21);
+         env.non_preferred_regs_by_class[0].add(preg(xreg(PINNED_REG)));
+     }
++    if link {
++        env.preferred_regs_by_class[0].add(preg(xreg(30)));
++    }
+ 
+     env
+ }
+diff --git a/cranelift/codegen/src/machinst/abi.rs b/cranelift/codegen/src/machinst/abi.rs
+index 6d43725..72d06df 100644
+--- a/cranelift/codegen/src/machinst/abi.rs
++++ b/cranelift/codegen/src/machinst/abi.rs
+@@ -643,6 +643,16 @@ pub trait ABIMachineSpec {
+     /// Get the ABI-dependent MachineEnv for managing register allocation.
+     fn get_machine_env(flags: &settings::Flags, call_conv: isa::CallConv) -> &MachineEnv;
+ 
++    /// greent patch: like `get_machine_env`, for a register that is only
++    /// allocatable with some of the ISA's own flags.
++    fn get_machine_env_for_isa<'a>(
++        flags: &'a settings::Flags,
++        _isa_flags: &Self::F,
++        call_conv: isa::CallConv,
++    ) -> &'a MachineEnv {
++        Self::get_machine_env(flags, call_conv)
++    }
++
+     /// Get all caller-save registers, that is, registers that we expect
+     /// not to be saved across a call to a callee with the given ABI.
+     fn get_regs_clobbered_by_call(
+@@ -1693,7 +1703,7 @@ impl<M: ABIMachineSpec> Callee<M> {
+ 
+     /// Get the ABI-dependent MachineEnv for managing register allocation.
+     pub fn machine_env(&self) -> &MachineEnv {
+-        M::get_machine_env(&self.flags, self.call_conv)
++        M::get_machine_env_for_isa(&self.flags, &self.isa_flags, self.call_conv)
+     }
+ 
+     /// The offsets of all sized stack slots (not spill slots) for debuginfo purposes.
