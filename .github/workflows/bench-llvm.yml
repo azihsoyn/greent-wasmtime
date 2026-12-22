@@ -34,7 +34,7 @@ jobs:
       fail-fast: false
       matrix:
         # Several runners, so both CPU kinds (Neoverse-N2 and V3) are likely to show up.
-        n: [1, 2, 3, 4, 5, 6]
+        n: [1, 2, 3, 4, 5, 6, 7, 8]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 120
     env:
@@ -80,8 +80,16 @@ jobs:
           export SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass"
           mkdir -p "$RUNNER_TEMP/prof"
           lscpu | grep 'Model name' | tee "$RUNNER_TEMP/prof/cpu.txt"
-          # Hardware counters of siphash: Cranelift, LLVM and Wasmer.
-          python3 exp/counters.py libsodium/libsodium-siphashx24.wasm | tee "$RUNNER_TEMP/prof/counters.txt" | tee -a "$GITHUB_STEP_SUMMARY"
+          # Hardware counters with Cranelift, LLVM and Wasmer, and where the first two spend their time.
+          for w in shootout/shootout-switch hashset/benchmark shootout/shootout-keccak; do
+            n=$(basename "$(dirname "$w")")-$(basename "$w")
+            { echo "### $w"; ROUNDS=9 python3 exp/counters.py "$w.wasm"; } | tee "$RUNNER_TEMP/prof/counters-$n.txt" | tee -a "$GITHUB_STEP_SUMMARY"
+            OUT="$RUNNER_TEMP/prof/$n" RUNS=40 python3 exp/prof.py "$w.wasm" | tee "$RUNNER_TEMP/prof/$n.log"
+            mkdir -p "$RUNNER_TEMP/prof/wasmer/$n"
+            "$WASMER/bin/wasmer" compile --llvm --disable-non-volatile-memops --compiler-debug-dir "$RUNNER_TEMP/prof/wasmer/$n" \
+              "$SIGHTGLASS/benchmarks/$w.wasm" -o "$RUNNER_TEMP/x.wasmu"
+          done
+          tar cf "$RUNNER_TEMP/prof/wasmer.tar" -C "$RUNNER_TEMP/prof" wasmer
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

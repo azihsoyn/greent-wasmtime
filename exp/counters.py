@@ -5,15 +5,11 @@ E = os.environ
 W, ROUNDS = E["SIGHTGLASS"] + "/benchmarks/" + sys.argv[1], int(E.get("ROUNDS", "7"))
 tmp, rnd = tempfile.mkdtemp(), random.Random(1)
 # Arm's common event numbers, not perf's names, which depend on its version.
+# The GitHub runners count only these; the others, such as the stall slots, stay 0.
 EV = {
     "cycles": 0x11, "inst_retired": 0x08, "inst_spec": 0x1B, "op_retired": 0x3A, "op_spec": 0x3B,
-    "br_retired": 0x21, "br_mis_pred_retired": 0x22, "br_pred": 0x12, "br_mis_pred": 0x10,
-    "br_indirect_spec": 0x7A, "br_return_spec": 0x79, "br_immed_spec": 0x78,
-    "stall_frontend": 0x23, "stall_backend": 0x24, "stall_backend_mem": 0x4005,
-    "stall_slot": 0x3F, "stall_slot_frontend": 0x3E, "stall_slot_backend": 0x3D,
-    "l1i_cache": 0x14, "l1i_cache_refill": 0x01, "l1i_tlb_refill": 0x02,
-    "l1d_cache": 0x04, "l1d_cache_refill": 0x03, "l1d_tlb_refill": 0x05,
-    "ld_spec": 0x70, "st_spec": 0x71, "dp_spec": 0x73, "ase_spec": 0x74, "unaligned_ldst_spec": 0x6A, "mem_access": 0x13,
+    "br_retired": 0x21, "br_mis_pred_retired": 0x22, "stall_frontend": 0x23, "stall_backend": 0x24,
+    "l1d_cache": 0x04, "l1d_cache_refill": 0x03, "l2d_cache_refill": 0x17, "l1i_cache_refill": 0x01,
 }
 rest = [e for e in EV if e not in ("cycles", "inst_retired")]
 GROUPS = [["cycles", "inst_retired", *rest[i:i + 2]] for i in range(0, len(rest), 2)]
