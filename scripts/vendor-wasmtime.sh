@@ -282,4 +282,7 @@ apply . wasmtime-early-reload.patch
 apply . wasmtime-early-reload-long.patch
 # In loops that only compute, the instructions that others wait for come first.
 apply . wasmtime-schedule.patch
+# Moves between registers that renaming one of them makes unneeded are removed
+# after register allocation (GREENT_CRANELIFT_RENAME_MOVES=0 turns it off).
+apply . wasmtime-rename-moves.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"

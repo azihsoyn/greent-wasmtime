@@ -780,6 +780,30 @@ What was left out, and why:
 - xchacha20 keeps more than 16 values. What makes it faster on V3 makes it slower on N2, so its order stays.
 - In loops of SIMD table lookups (`tbl`, which needs neighbouring registers) another order added about 7 `mov`s to 76 instructions. Loops with values that are not integers are left alone.
 
+## Moves between registers removed after register allocation (2026-12-22)
+
+`patches/wasmtime-rename-moves.patch`, `GREENT_CRANELIFT_RENAME_MOVES` (`=0` turns it off). In keccak, Cranelift ran 2.7% more instructions than Wasmer and 10% more than greent's LLVM. The arithmetic was the same: the extra instructions moved values between registers and the stack. When the register allocator splits a value's live range, the parts can get different registers, with a `mov` between them, even when one of the two registers is free the whole time.
+
+A pass after the allocator now looks at each such move within its block:
+
+- If nothing touches the new register between the instruction that computes the value and the move, and the old register is not read afterwards, the value is computed in the new register at once.
+- Otherwise, if the old register keeps the value until its last use, the uses read it from there.
+
+The move is then dropped. The reuse of a register that still holds a spilled value, and the early copy for a reload that follows soon, moved from code emission into the same pass, so that their moves can be removed too. The pass runs before regalloc2's checker, so the checker covers it.
+
+Sightglass on 16 arm64 GitHub runners, over 8 code positions. Change in run time (%, ± is the standard error between runners):
+
+| | N2 (14 runners) | same setting twice | V3 (2 runners) | same setting twice |
+| --- | ---: | ---: | ---: | ---: |
+| keccak | −3.96 ± 0.02 | −0.00 ± 0.03 | −2.88 ± 0.04 | −0.03 ± 0.02 |
+| mean of 29 programs | −0.14 ± 0.02 | +0.01 ± 0.01 | −0.11 ± 0.09 | +0.04 ± 0.08 |
+
+- keccak has 2.6% fewer instructions. The other 28 programs have 0.1% to 1.0% fewer.
+- Changes below 1% in the other programs mostly come from where the code ends up. switch took +0.73 ± 0.26% on N2 and +2.19 ± 0.17% on V3, although the function it spends its time in is the same, instruction for instruction. With 20 other positions on each runner that became +0.22 ± 0.09% and +0.44 ± 0.25%, and hashset's −0.39 ± 0.04% on N2 became −0.01 ± 0.03%.
+- On x86_64 (8 runners, five kinds of CPU, the first four with an earlier form) keccak takes −2.2 ± 0.6% and the mean is +0.03 ± 0.14%.
+- Compile time: +0.88 ± 0.21% (same setting twice: +0.27 ± 0.26%).
+- Moves whose two ends are in different blocks stay. hashset's hottest functions have only those.
+
 ## Moving a value back to a register outside the loop (not kept, 2026-12-22)
 
 When Cranelift's register allocator (regalloc2) splits a value's live range, it cuts the parts after the last use and before the first one off into a range of their own, which may get another register. If the last use is inside a loop and the value is needed again in the next iteration, this puts a `mov`, or a spill and a reload, into every iteration. The inner loop of a sieve compiled by Ayu had 9 instructions, some of them moving values between registers; cutting outside the loop instead leaves 7.
