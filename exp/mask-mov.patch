@@ -1,0 +1,52 @@
+diff --git a/cranelift/codegen/src/isa/aarch64/lower.isle b/cranelift/codegen/src/isa/aarch64/lower.isle
+index 80b7216..a320209 100644
+--- a/cranelift/codegen/src/isa/aarch64/lower.isle
++++ b/cranelift/codegen/src/isa/aarch64/lower.isle
+@@ -1547,6 +1547,14 @@
+ (rule 10 (lower (band (fits_in_64 (ty_scalar_float ty)) (bnot _ y) x))
+       (bic_vec x y (float_vector_size_in_64 ty)))
+ 
++;; greent patch (`GREENT_CRANELIFT_MASK_MOV=1`): the low 32 bits as `mov wd, wn`,
++;; which many cores do by renaming the register, instead of `and`.
++(rule 9 (lower (band $I64 x (u64_from_iconst 0xffff_ffff)))
++      (if-let true (mask_mov_enabled))
++      (extend x false 32 64))
++(decl pure mask_mov_enabled () bool)
++(extern constructor mask_mov_enabled mask_mov_enabled)
++
+ ;; greent patch (on unless `GREENT_CRANELIFT_MASK32=0`): a shift and a mask in
+ ;; one instruction. The low 32 bits of a 64-bit value shifted left are a 32-bit
+ ;; shift, and the low bits of a value shifted right are a bitfield extract.
+diff --git a/cranelift/codegen/src/isa/aarch64/lower/isle.rs b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
+index 3490751..271f658 100644
+--- a/cranelift/codegen/src/isa/aarch64/lower/isle.rs
++++ b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
+@@ -316,6 +316,10 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
+         if n == 0 { None } else { Imm12::maybe_from_u64(n) }
+     }
+ 
++    fn mask_mov_enabled(&mut self) -> bool {
++        mask_mov_enabled()
++    }
++
+     /// greent patch: `k`, when `(x << k) & mask` is the low 32 bits of `x << k`.
+     fn shl32_amount(&mut self, k: u64, mask: u64) -> Option<u8> {
+         if !mask32_enabled() || !(1..32).contains(&k) {
+@@ -1176,6 +1180,17 @@ fn store_zero_enabled() -> bool {
+     true
+ }
+ 
++#[cfg(feature = "std")]
++fn mask_mov_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_MASK_MOV").is_some_and(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn mask_mov_enabled() -> bool {
++    false
++}
++
+ #[cfg(feature = "std")]
+ fn mask32_enabled() -> bool {
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
