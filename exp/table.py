@@ -1,9 +1,12 @@
-"""Sightglass: functions of up to 1 KiB, all or those with a loop, do not cross a multiple of 2 KiB, over 8 code layouts, of which 0 is what greent makes (all code moved, and each
-function moved by its own amount)."""
+"""Sightglass: other orders of the instructions in code that only computes, over 8 code layouts, of which 0 is what
+greent makes (all code moved, and each function moved by its own amount)."""
 import filecmp, json, math, os, random, statistics as st, subprocess, tempfile, time
 G, SG = os.environ["SGBIN"], os.environ["SIGHTGLASS"] + "/benchmarks/"
-F = "GREENT_CRANELIFT_PAGE_FIT"
-V = {"off": {F: "0"}, "fit 1024": {F: "1024"}, "loops 1024": {F: "1024", "GREENT_CRANELIFT_PAGE_LOOPS": "1"}}
+F = "GREENT_CRANELIFT_SCHEDULE_"
+V = {
+    "off": {}, "off again": {}, "loop 1": {F + "STEP": "1"}, "all 1": {F + "STEP": "1", F + "ALL": "1"},
+    "any 1": {F + "STEP": "1", F + "LIVE": "99"}, "any 2": {F + "LIVE": "99"}, "any 3": {F + "STEP": "3", F + "LIVE": "99"},
+}
 # These use tail calls, which the runner does not enable with LLVM.
 NO_LLVM = ("ocaml", "hoot")
 P, ROUNDS, SHARD = range(int(os.environ.get("LAYOUTS", "8"))), int(os.environ.get("ROUNDS", "5")), int(os.environ.get("SHARD", "1"))

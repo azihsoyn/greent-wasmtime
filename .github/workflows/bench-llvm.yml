@@ -161,10 +161,9 @@ jobs:
         run: |
           git submodule update --init --depth 1 vendor/wasmtime-src
           # The vendored code on main, then the measurement patch.
-          git -C vendor/wasmtime-src fetch -q --depth 1 origin 0dc7d4597802b7bfbf827b5f89687986e06f98de
-          git -C vendor/wasmtime-src checkout -q 0dc7d4597802b7bfbf827b5f89687986e06f98de
-          if [ "$(uname -m)" = x86_64 ]; then layout="shift jitter page"; else layout=page; fi
-          for p in $layout; do git -C vendor/wasmtime-src apply "../../exp/$p.patch"; done
+          git -C vendor/wasmtime-src fetch -q --depth 1 origin 95db8595fbf1f4f810869d5ddd68609b9f8bd288
+          git -C vendor/wasmtime-src checkout -q 95db8595fbf1f4f810869d5ddd68609b9f8bd288
+          git -C vendor/wasmtime-src apply ../../exp/sched-cpu.patch
 
       - name: Build the runners
         if: steps.cpu.outputs.v3 == 'true'

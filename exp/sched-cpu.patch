@@ -1,0 +1,132 @@
+diff --git a/cranelift/codegen/src/schedule.rs b/cranelift/codegen/src/schedule.rs
+index fa65fe2..15e4d5d 100644
+--- a/cranelift/codegen/src/schedule.rs
++++ b/cranelift/codegen/src/schedule.rs
+@@ -15,7 +15,12 @@ use cranelift_entity::SecondaryMap;
+ 
+ /// Values that a block may keep at once in the new order. With more of them
+ /// (xchacha20), which order is faster depends on the CPU, and the old one stays.
+-const MAX_LIVE: usize = 10;
++const MAX_LIVE: u32 = 10;
++
++/// Experiment: a number from the environment.
++fn env(name: &str, default: u32) -> u32 {
++    std::env::var(name).map_or(default, |v| v.parse().unwrap())
++}
+ 
+ /// A block with fewer instructions has little to reorder.
+ const MIN_INSTS: u32 = 8;
+@@ -59,16 +64,16 @@ fn constant(func: &Function, v: Value) -> bool {
+ /// to itself, calls nothing, works on integers only, and at most one in 16 of
+ /// its instructions uses memory. SIMD table lookups need given registers, and
+ /// another order can add moves to them.
+-fn compute_loop(func: &Function, block: Block) -> bool {
++fn compute_loop(func: &Function, block: Block, all_blocks: bool) -> bool {
+     let Some(end) = func.layout.last_inst(block) else {
+         return false;
+     };
+     let dfg = &func.dfg;
+-    if !dfg.insts[end]
++    let is_loop = dfg.insts[end]
+         .branch_destination(&dfg.jump_tables, &dfg.exception_tables)
+         .iter()
+-        .any(|to| to.block(&dfg.value_lists) == block)
+-    {
++        .any(|to| to.block(&dfg.value_lists) == block);
++    if !is_loop && !all_blocks {
+         return false;
+     }
+     let (mut all, mut memory) = (0, 0);
+@@ -84,7 +89,11 @@ fn compute_loop(func: &Function, block: Block) -> bool {
+         all += u32::from(op != Opcode::Iconst);
+         memory += u32::from(op.can_load() || op.can_store());
+     }
+-    all >= MIN_INSTS && memory * 16 <= all
++    if is_loop {
++        all >= MIN_INSTS && memory * 16 <= all
++    } else {
++        all >= 2 * MIN_INSTS && memory * 8 <= all
++    }
+ }
+ 
+ /// Runs after the egraph pass, which makes the order.
+@@ -92,10 +101,13 @@ pub(crate) fn do_schedule(func: &mut Function) {
+     if !enabled() {
+         return;
+     }
++    let step = env("GREENT_CRANELIFT_SCHEDULE_STEP", STEP);
++    let max_live = env("GREENT_CRANELIFT_SCHEDULE_LIVE", MAX_LIVE) as usize;
++    let all_blocks = env("GREENT_CRANELIFT_SCHEDULE_ALL", 0) != 0;
+     let blocks: Vec<Block> = func
+         .layout
+         .blocks()
+-        .filter(|&b| compute_loop(func, b))
++        .filter(|&b| compute_loop(func, b, all_blocks))
+         .collect();
+     if blocks.is_empty() {
+         return;
+@@ -144,12 +156,12 @@ pub(crate) fn do_schedule(func: &mut Function) {
+         // sort is stable, so it stays before the instruction.
+         new.clear();
+         new.extend_from_slice(body);
+-        new.sort_by_key(|&i| core::cmp::Reverse(height[i] / STEP));
++        new.sort_by_key(|&i| core::cmp::Reverse(height[i] / step));
+         new.push(end);
+         if new == old {
+             continue;
+         }
+-        if live(func, b, &new, &outside, &mut counted) > MAX_LIVE {
++        if live(func, b, &new, &outside, &mut counted) > max_live {
+             continue;
+         }
+         for &inst in &new[..new.len() - 1] {
+diff --git a/crates/cranelift/src/obj.rs b/crates/cranelift/src/obj.rs
+index a7c151d..28dd45e 100644
+--- a/crates/cranelift/src/obj.rs
++++ b/crates/cranelift/src/obj.rs
+@@ -152,6 +152,16 @@ impl<'a> ModuleTextBuilder<'a> {
+         let body = compiled_func.buffer.data();
+         let body_len = body.len() as u64;
+         let mut alignment = compiled_func.alignment;
++        // Experiment: put bytes that never run in front of the function.
++        let gap = 4 * function_gap(body.len());
++        if gap > 0 {
++            self.text.append(false, &[], alignment, &mut self.ctrl_plane);
++            let off = self
++                .text
++                .append(false, &vec![0; gap], 1, &mut self.ctrl_plane);
++            self.end = off + gap as u64;
++            alignment = 4;
++        }
+         if matches!(
+             self.compiler.triple().architecture,
+             target_lexicon::Architecture::Aarch64(_)
+@@ -735,6 +745,28 @@ fn page_fit_alignment(end: u64, len: u64, alignment: u32) -> u32 {
+     }
+ }
+ 
++/// Experiment, arm64 only: `GREENT_CRANELIFT_SHIFT=N` moves each function by
++/// N * 4 bytes, and `GREENT_CRANELIFT_JITTER=SEED` by 0 to 15 * 4 bytes more, by
++/// a hash of the seed and the function's size.
++fn function_gap(len: usize) -> usize {
++    static ENV: std::sync::OnceLock<(usize, Option<u64>)> = std::sync::OnceLock::new();
++    let (shift, seed) = *ENV.get_or_init(|| {
++        let var = |name: &str| std::env::var(name).ok()?.parse::<u64>().ok();
++        (
++            var("GREENT_CRANELIFT_SHIFT").unwrap_or(0) as usize,
++            var("GREENT_CRANELIFT_JITTER"),
++        )
++    });
++    let Some(seed) = seed else {
++        return shift;
++    };
++    let h = (seed ^ ((len as u64) << 20))
++        .wrapping_add(0x9E37_79B9_7F4A_7C15)
++        .wrapping_mul(0xBF58_476D_1CE4_E5B9);
++    let h = (h ^ (h >> 31)).wrapping_mul(0x94D0_49BB_1331_11EB);
++    shift + (h >> 60) as usize
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::page_fit_alignment;
