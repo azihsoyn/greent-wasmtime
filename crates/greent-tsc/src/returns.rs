@@ -263,7 +263,7 @@ impl<'a> Compiler<'a> {
                     }
                     (n, _) if n == "Array" || self.class_ids.contains_key(n) => {
                         // `Array(n)` and `Error(m)` are as with `new`.
-                        if n != "Array" && !n.ends_with("Error") {
+                        if n != "Array" && n != "RegExp" && !n.ends_with("Error") {
                             return Ok(None);
                         }
                         let new = ast::NewExpr {

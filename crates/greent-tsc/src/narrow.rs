@@ -6,6 +6,7 @@
 
 use std::collections::HashSet;
 
+use swc_common::Spanned;
 use swc_ecma_ast as ast;
 use swc_ecma_visit::{Visit, VisitWith};
 
@@ -309,6 +310,18 @@ impl<'a> Compiler<'a> {
                 }
                 out
             }
+            t if unchained(t, negate).is_some() => {
+                // What holds of `x?.a` where it is not undefined holds of
+                // `x.a`, and `x` is there.
+                let (objects, plain) = unchained(t, negate).expect("just checked");
+                let mut all = so_far.to_vec();
+                for o in objects {
+                    let there = not_null(o);
+                    all.extend(self.narrow_more(func, &there, false, &all));
+                }
+                all.extend(self.narrow_more(func, &plain, negate, &all));
+                all
+            }
             t if self.discriminated(func, t, negate, so_far).is_some() => {
                 self.discriminated(func, t, negate, so_far).into_iter().collect()
             }
@@ -400,6 +413,60 @@ impl<'a> Compiler<'a> {
         let kept: Vec<Ty> = self.members(u).into_iter().filter(|m| keep(*m)).collect();
         (!kept.is_empty()).then_some((key, kept))
     }
+}
+
+fn not_null(e: ast::Expr) -> ast::Expr {
+    let null = Box::new(ast::Expr::Lit(ast::Lit::Null(ast::Null { span: e.span() })));
+    ast::Expr::Bin(ast::BinExpr { span: e.span(), op: ast::BinaryOp::NotEq, left: Box::new(e), right: null })
+}
+
+/// For a test that `a?.b.c` can only pass (or, with `negate`, fail) if it is
+/// not undefined: the objects before `?.`, and the test with `a.b.c`.
+fn unchained(test: &ast::Expr, negate: bool) -> Option<(Vec<ast::Expr>, ast::Expr)> {
+    fn plain(e: &ast::Expr, objects: &mut Vec<ast::Expr>) -> Option<ast::Expr> {
+        Some(match strip(e) {
+            ast::Expr::OptChain(o) => {
+                let ast::OptChainBase::Member(m) = &*o.base else { return None };
+                let obj = plain(&m.obj, objects)?;
+                if o.optional {
+                    objects.push(obj.clone());
+                }
+                ast::Expr::Member(ast::MemberExpr { obj: Box::new(obj), ..m.clone() })
+            }
+            ast::Expr::Member(m) => ast::Expr::Member(ast::MemberExpr { obj: Box::new(plain(&m.obj, objects)?), ..m.clone() }),
+            e => e.clone(),
+        })
+    }
+    let mut objects = Vec::new();
+    let ast::Expr::Bin(b) = strip(test) else {
+        if negate || !matches!(strip(test), ast::Expr::OptChain(_)) {
+            return None;
+        }
+        let e = plain(test, &mut objects)?;
+        return Some((objects, e));
+    };
+    let there = if let Some((_, name, neg)) = typeof_test(b) {
+        (name != "undefined") == (neg == negate)
+    } else if let Some((_, neg, _, undefined)) = super::values::nullish_test(b) {
+        undefined && neg != negate
+    } else {
+        b.op == ast::BinaryOp::InstanceOf && !negate || literal_test(b, negate).is_some()
+    };
+    if !there {
+        return None;
+    }
+    let mut out = b.clone();
+    for side in [&mut out.left, &mut out.right] {
+        match strip(side) {
+            ast::Expr::OptChain(_) => **side = plain(side, &mut objects)?,
+            ast::Expr::Unary(u) if u.op == ast::UnaryOp::TypeOf && matches!(strip(&u.arg), ast::Expr::OptChain(_)) => {
+                let arg = Box::new(plain(&u.arg, &mut objects)?);
+                **side = ast::Expr::Unary(ast::UnaryExpr { arg, ..u.clone() });
+            }
+            _ => {}
+        }
+    }
+    (!objects.is_empty()).then_some((objects, ast::Expr::Bin(out)))
 }
 
 /// What `key` is narrowed to where `so_far` holds on top of what `func` knows.

@@ -743,6 +743,12 @@ impl VisitMut for File {
                 }
             }
         }
+        if let ast::Expr::Lit(ast::Lit::Regex(r)) = e {
+            let text = |s: &str| ast::ExprOrSpread { spread: None, expr: Box::new(ast::Expr::Lit(ast::Lit::Str(s.into()))) };
+            let args = Some(vec![text(&r.exp), text(&r.flags)]);
+            *e = ast::Expr::New(ast::NewExpr { span: r.span, callee: Box::new(ident("RegExp", r.span)), args, ..Default::default() });
+            return;
+        }
         // `console.log` as a value, and not called. It prints all that it is
         // called with (`Compiler::console_value`).
         if let ast::Expr::Call(c) = e {
@@ -837,7 +843,7 @@ impl File {
     }
 }
 
-/// Rewrites the joined program: static members and enums.
+/// Rewrites the joined program: static members, enums and patterns.
 #[derive(Default)]
 pub(super) struct Program {
     /// Classes with static members, and those members.
@@ -846,6 +852,8 @@ pub(super) struct Program {
     enums: HashMap<String, Vec<(String, ast::Expr)>>,
     /// The class whose static members are being visited.
     this: Option<String>,
+    /// How many patterns there are.
+    patterns: usize,
     pub(super) error: Option<(Span, String)>,
 }
 
@@ -873,7 +881,7 @@ impl Program {
             }
         }
         if self.statics.is_empty() && self.enums.is_empty() {
-            return;
+            return m.visit_mut_children_with(self);
         }
         let mut hidden = Hidden { names: self.statics.keys().chain(self.enums.keys()).cloned().collect(), found: None };
         m.visit_with(&mut hidden);
@@ -1037,6 +1045,25 @@ impl Visit for Hidden {
     }
 }
 
+impl Program {
+    /// Gives a pattern that is written out its number, so that it is compiled
+    /// once.
+    fn pattern(&mut self, e: &mut ast::Expr, shared: bool) {
+        let ast::Expr::New(ast::NewExpr { span, callee, args: Some(args), .. }) = e else { return };
+        let plain = |a: &ast::ExprOrSpread| matches!(&*a.expr, ast::Expr::Lit(ast::Lit::Str(_)));
+        if !matches!(&**callee, ast::Expr::Ident(i) if &*i.sym == "RegExp") || !matches!(args.len(), 1 | 2) || !args.iter().all(plain) {
+            return;
+        }
+        let mut all: Vec<ast::Expr> = args.iter().map(|a| (*a.expr).clone()).collect();
+        if all.len() == 1 {
+            all.push(ast::Expr::Lit(ast::Lit::Str("".into())));
+        }
+        all.push(number(self.patterns as f64, *span));
+        self.patterns += 1;
+        *e = call(ident(if shared { super::patterns::SHARED } else { super::patterns::LITERAL }, *span), all, *span);
+    }
+}
+
 impl VisitMut for Program {
     fn visit_mut_class(&mut self, c: &mut ast::Class) {
         let this = self.this.take();
@@ -1059,6 +1086,18 @@ impl VisitMut for Program {
     }
 
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        // In `/a/.test(s)` and `s.replace(/a/, t)` nothing else sees the
+        // pattern, so all calls share one.
+        if let ast::Expr::Call(ast::CallExpr { callee: ast::Callee::Expr(f), args, .. }) = e {
+            if let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) = &mut **f {
+                match (&*p.sym, args.first_mut()) {
+                    ("test" | "exec", _) => self.pattern(obj, true),
+                    ("match" | "matchAll" | "replace" | "replaceAll" | "search" | "split", Some(a)) => self.pattern(&mut a.expr, true),
+                    _ => {}
+                }
+            }
+        }
+        self.pattern(e, false);
         if let ast::Expr::Member(m) = e {
             let class = match (&*m.obj, &self.this) {
                 (ast::Expr::Ident(i), _) => Some(i.sym.to_string()),

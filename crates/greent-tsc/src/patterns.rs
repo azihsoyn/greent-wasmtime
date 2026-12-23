@@ -1,0 +1,200 @@
+//! Regular expressions in the compiler: string methods that take one, and
+//! what a match gives. The engine is `__Pattern` in `library.ts`; a literal
+//! `/a/g` is `new RegExp("a", "g")` (`desugar.rs`).
+
+use std::collections::HashMap;
+
+use swc_common::{Span, Spanned};
+use swc_ecma_ast as ast;
+use swc_ecma_visit::{Visit, VisitWith};
+
+use super::records::arg;
+use super::{strip, Compiler, Func, Ty, R};
+
+/// The library's functions for a pattern that is written out: a new object,
+/// and one that all calls share.
+pub(super) const LITERAL: &str = "__pattern";
+pub(super) const SHARED: &str = "__shared";
+
+/// What is known of a pattern: how many groups it has, and the flag `g`.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct Known {
+    groups: usize,
+    global: bool,
+}
+
+fn known(e: &ast::Expr) -> Option<Known> {
+    let ast::Expr::Call(ast::CallExpr { callee: ast::Callee::Expr(f), args, .. }) = strip(e) else { return None };
+    let text = |a: &ast::ExprOrSpread| match &*a.expr {
+        ast::Expr::Lit(ast::Lit::Str(s)) => Some(s.value.to_string_lossy().into_owned()),
+        _ => None,
+    };
+    if !matches!(&**f, ast::Expr::Ident(i) if matches!(&*i.sym, LITERAL | SHARED)) {
+        return None;
+    }
+    let source = text(args.first()?)?;
+    let flags = args.get(1).map_or(Some(String::new()), text)?;
+    let s: Vec<char> = source.chars().collect();
+    let (mut groups, mut inside, mut i) = (0, false, 0);
+    while i < s.len() {
+        match s[i] {
+            '\\' => i += 1,
+            '[' => inside = true,
+            ']' => inside = false,
+            '(' if !inside && (s.get(i + 1) != Some(&'?') || (s.get(i + 2) == Some(&'<') && !matches!(s.get(i + 3), Some('=' | '!')))) => groups += 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    Some(Known { groups, global: flags.contains('g') })
+}
+
+/// The variables that hold a literal, by name; a name with another meaning
+/// somewhere in the program is `None`.
+#[derive(Default)]
+pub(super) struct Literals(HashMap<String, Option<Known>>);
+
+impl Literals {
+    pub(super) fn of(module: &ast::Module) -> Literals {
+        let mut l = Literals::default();
+        module.visit_with(&mut l);
+        l
+    }
+}
+
+impl Visit for Literals {
+    fn visit_var_decl(&mut self, v: &ast::VarDecl) {
+        for d in &v.decls {
+            let k = d.init.as_deref().and_then(known).filter(|_| v.kind == ast::VarDeclKind::Const);
+            match (&d.name, k) {
+                (ast::Pat::Ident(i), Some(k)) => {
+                    self.0.entry(i.id.sym.to_string()).and_modify(|e| *e = None).or_insert(Some(k));
+                }
+                (name, _) => name.visit_with(self),
+            }
+            d.init.visit_with(self);
+        }
+    }
+
+    fn visit_binding_ident(&mut self, i: &ast::BindingIdent) {
+        self.0.insert(i.id.sym.to_string(), None);
+    }
+}
+
+fn ident(name: &str, span: Span) -> ast::Expr {
+    ast::Expr::Ident(ast::Ident::new_no_ctxt(name.into(), span))
+}
+
+impl<'a> Compiler<'a> {
+    fn library_class(&self, ty: Ty, name: &str) -> Option<usize> {
+        match ty {
+            Ty::Obj(c) if self.classes[c].name == name && self.field(c, if name == "RegExp" { "pattern" } else { "items" }).is_some() => Some(c),
+            _ => None,
+        }
+    }
+
+    pub(super) fn is_match(&self, ty: Ty) -> bool {
+        self.library_class(ty, "RegExpMatchArray").is_some()
+    }
+
+    /// The array of the groups of the match on the stack; other types stay.
+    pub(super) fn match_items(&self, func: &mut Func, ty: Ty) -> Ty {
+        let Some(c) = self.library_class(ty, "RegExpMatchArray") else { return ty };
+        let (i, items) = self.field(c, "items").expect("just checked");
+        func.emit(&self.get_field(c, i));
+        items
+    }
+
+    /// `s.match(re)` and the like, with the string on the stack; `None` if
+    /// the first argument is no pattern.
+    pub(super) fn pattern_method(&mut self, func: &mut Func, c: &ast::CallExpr, name: &ast::IdentName) -> R<Option<Ty>> {
+        let method = &*name.sym;
+        if !matches!(method, "match" | "matchAll" | "search" | "split" | "replace" | "replaceAll") {
+            return Ok(None);
+        }
+        let Some(first) = c.args.first() else { return Ok(None) };
+        let ty = self.aside(func, &first.expr)?.0;
+        let mut args = c.args.clone();
+        if self.library_class(ty, "RegExp").is_none() {
+            if !matches!(method, "match" | "matchAll" | "search") || ty != Ty::Str {
+                return Ok(None);
+            }
+            // A string is a pattern here.
+            let flags = arg(ast::Expr::Lit(ast::Lit::Str("g".into())));
+            let mut given = vec![first.clone()];
+            given.extend((method == "matchAll").then_some(flags));
+            let new = ast::NewExpr { span: c.span, callee: Box::new(ident("RegExp", c.span)), args: Some(given), ..Default::default() };
+            args[0] = arg(ast::Expr::New(new));
+        }
+        let known = match strip(&args[0].expr) {
+            ast::Expr::Ident(i) => self.patterns.0.get(&*i.sym).copied().flatten(),
+            e => known(e),
+        };
+        let f = match method {
+            "match" if known.is_some_and(|k| k.global) => "__re_matches".to_string(),
+            "replace" | "replaceAll" => {
+                let [_, by] = &mut args[..] else {
+                    return self.err(c.span, format!("`{method}` takes 2 arguments here"));
+                };
+                if let Some(f) = self.replacer(func, &by.expr, known)? {
+                    *by.expr = f;
+                }
+                args.insert(1, arg(ast::Expr::Lit(ast::Lit::Bool((method == "replaceAll").into()))));
+                "__re_replace".to_string()
+            }
+            _ => format!("__re_{method}"),
+        };
+        self.library_call(func, c.span, &f, Ty::Str, args, None).map(Some)
+    }
+
+    /// `(m) => f(m[0], m[1], ..., m.index, m.input)` for function `f`; for a
+    /// literal its parameters are variables with these values.
+    fn replacer(&mut self, func: &mut Func, f: &ast::Expr, known: Option<Known>) -> R<Option<ast::Expr>> {
+        const MATCH: &str = "%match";
+        let span = f.span();
+        let of = |i: usize, number: bool| {
+            let m = Box::new(ident(MATCH, span));
+            let group = |i: usize| ast::MemberProp::Computed(ast::ComputedPropName { span, expr: Box::new(ast::Expr::Lit(ast::Lit::Num((i as f64).into()))) });
+            let named = |n: &str| ast::MemberProp::Ident(ast::IdentName::new(n.into(), span));
+            let prop = match known {
+                _ if number => named("index"),
+                Some(k) if i > k.groups => named(["index", "input", "groups"][(i - k.groups - 1).min(2)]),
+                _ => group(i),
+            };
+            ast::Expr::Member(ast::MemberExpr { span, obj: m, prop })
+        };
+        let (params, body): (Vec<ast::Pat>, _) = match strip(f) {
+            ast::Expr::Arrow(a) => (a.params.clone(), (*a.body).clone()),
+            ast::Expr::Fn(f) => {
+                let Some(body) = f.function.body.clone() else { return Ok(None) };
+                (f.function.params.iter().map(|p| p.pat.clone()).collect(), ast::ArrowFunctionBody::FunctionBody(body))
+            }
+            e => {
+                let Ty::Fn(sig) = self.aside(func, e)?.0 else { return Ok(None) };
+                let sig = self.sig_of(sig);
+                let args = sig.params.iter().enumerate().map(|(i, t)| arg(of(i, *t == Ty::Num))).collect();
+                let call = ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(e.clone())), args, ..Default::default() };
+                (Vec::new(), ast::ArrowFunctionBody::Expr(Box::new(ast::Expr::Call(call))))
+            }
+        };
+        let mut stmts = Vec::new();
+        for (i, p) in params.into_iter().enumerate() {
+            let ast::Pat::Ident(p) = p else {
+                return self.err(p.span(), "this parameter is not supported yet in a function that `replace` calls");
+            };
+            let number = matches!(&p.type_ann, Some(t) if matches!(&*t.type_ann, ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsNumberKeyword));
+            let decl = ast::VarDeclarator { span, name: ast::Pat::Ident(p), init: Some(Box::new(of(i, number))), definite: false };
+            stmts.push(ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span, kind: ast::VarDeclKind::Let, decls: vec![decl], ..Default::default() }))));
+        }
+        let mut block = match body {
+            ast::ArrowFunctionBody::Expr(e) => ast::FunctionBody { span, stmts: vec![ast::Stmt::Return(ast::ReturnStmt { span, arg: Some(e) })], ..Default::default() },
+            ast::ArrowFunctionBody::FunctionBody(b) => b,
+        };
+        stmts.append(&mut block.stmts);
+        block.stmts = stmts;
+        let ty = ast::TsType::TsTypeRef(ast::TsTypeRef { span, type_name: ast::TsEntityName::Ident(ast::Ident::new_no_ctxt("RegExpMatchArray".into(), span)), type_params: None });
+        let ann = Some(Box::new(ast::TsTypeAnn { span, type_ann: Box::new(ty) }));
+        let param = ast::Pat::Ident(ast::BindingIdent { id: ast::Ident::new_no_ctxt(MATCH.into(), span), type_ann: ann });
+        Ok(Some(ast::Expr::Arrow(ast::ArrowExpr { span, params: vec![param], body: Box::new(ast::ArrowFunctionBody::FunctionBody(block)), ..Default::default() })))
+    }
+}

@@ -1919,6 +1919,22 @@ class __Inspector {
   object(x: unknown, kind: number, level: number): string {
     const name = __typeName(x), size = __size(x), out: string[] = [];
     let open = "{", close = "}", base = "", isArray = false, numbers = true, more = false;
+    if (name === "RegExp") return __ownText(x) ?? "";
+    if (name === "RegExpMatchArray") {
+      const groups = __valueAt(x, 0), index = __valueAt(x, 1), n = __size(groups);
+      if (level > 2) return "[Array]";
+      this.indent += 2;
+      for (let i = 0; i < n && i < 100; i++) out.push(this.value(__valueAt(groups, i), level + 1));
+      if (n > 100) out.push(this.rest(n - 100));
+      if (typeof index === "number" && index >= 0) {
+        out.push("index: " + index);
+        out.push("input: " + this.value(__valueAt(x, 2), level + 1));
+        const named = __valueAt(x, 3);
+        out.push("groups: " + (named === undefined ? "" : "[Object: null prototype] ") + this.value(named, level + 1));
+      }
+      this.indent -= 2;
+      return this.joined(out, out.length, "", "[", "]", level);
+    }
     const all = __ownItems(x);
     if (all !== x) {
       const n = __size(all);
@@ -3379,4 +3395,979 @@ class TextDecoder {
     }
     return out.join("");
   }
+}
+
+// --- Regular expressions. A pattern is compiled to a list of numbers, which
+// `__Pattern.run` follows, going back to the last choice when it fails. Jumps
+// are relative, so a part can be copied.
+//
+//  0 done               1 char c            2 char c, backwards
+//  3 set ...            4 set, backwards    5 jump by
+//  6 try next, then by  7 try by, then next 8 save slot
+//  9 clear from, to    10 line start       11 line end
+// 12 word boundary     13 no word boundary 14 back reference group
+// 15 the same, backwards                   16 look negative, size
+// 17 fail if the position is that in slot  18 repeat min, max, size, set or char
+//
+// A set is its size, 8 numbers with a bit for each character below 256, and
+// the ranges of those above.
+class __Pattern {
+  source: string;
+  code: __I32 | null = null;
+  size: number = 0;
+  // Two slots for each group, and those of loops.
+  groups: number = 1;
+  slots: number = 0;
+  names: string[] = [];
+  nameOf: number[] = [];
+  // Characters below 256 that a match can start with, if that is known.
+  first: __I32 | null = null;
+  ignoreCase: boolean;
+  multiline: boolean;
+  dotAll: boolean;
+  unicode: boolean;
+  at: number = 0;
+  back: boolean = false;
+  total: number = 1;
+  loops: number = 0;
+  // While it runs: where the groups are, and the choices to go back to.
+  caps: __I32 | null = null;
+  stack: __I32 | null = null;
+  room: number = 0;
+  sp: number = 0;
+
+  constructor(source: string, flags: string) {
+    this.source = source;
+    this.ignoreCase = flags.includes("i");
+    this.multiline = flags.includes("m");
+    this.dotAll = flags.includes("s");
+    this.unicode = flags.includes("u") || flags.includes("v");
+    this.count();
+    const out = this.either();
+    if (this.at < source.length) this.fail(source.charAt(this.at) === ")" ? "Unmatched ')'" : "Unexpected character");
+    out.push(0);
+    if (out.length > 1000000) this.fail("Regular expression too large");
+    const code = __I32(out.length), slots = (this.groups + this.loops) * 2;
+    for (let i = 0; i < out.length; i++) {
+      // The slots of loops come after those of all groups.
+      code[i] = out[i] | 0;
+    }
+    this.code = code;
+    this.size = out.length | 0;
+    this.slots = slots | 0;
+    this.caps = __I32(slots);
+    this.room = 384;
+    this.stack = __I32(384);
+    const first = __I32(8);
+    if (this.starts(0, first, 0)) this.first = first;
+  }
+  fail(why: string): void {
+    throw new SyntaxError("Invalid regular expression: /" + this.source + "/" + (this.unicode ? "u" : "") + ": " + why);
+  }
+  // The number of groups, and their names.
+  count(): void {
+    const s = this.source;
+    let inside = false;
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charAt(i);
+      if (c === "\\") i++;
+      else if (c === "[") inside = true;
+      else if (c === "]") inside = false;
+      else if (c === "(" && !inside) {
+        if (s.charAt(i + 1) !== "?") this.total++;
+        else if (s.charAt(i + 2) === "<" && s.charAt(i + 3) !== "=" && s.charAt(i + 3) !== "!") {
+          const end = s.indexOf(">", i);
+          if (end < 0) this.fail("Invalid capture group name");
+          this.names.push(s.slice(i + 3, end));
+          this.nameOf.push(this.total);
+          this.total++;
+        }
+      }
+    }
+  }
+  peek(): string { return this.source.charAt(this.at); }
+  eat(c: string): boolean {
+    if (!this.source.startsWith(c, this.at)) return false;
+    this.at += c.length;
+    return true;
+  }
+
+  either(): number[] {
+    const all = [this.sequence()];
+    while (this.eat("|")) all.push(this.sequence());
+    let out = all[all.length - 1];
+    for (let i = all.length - 2; i >= 0; i--) {
+      const a = all[i];
+      out = [6, a.length + 4, ...a, 5, out.length + 2, ...out];
+    }
+    return out;
+  }
+  sequence(): number[] {
+    let out: number[] = [];
+    while (this.at < this.source.length && this.peek() !== "|" && this.peek() !== ")") {
+      const from = this.groups;
+      let part = this.term();
+      part = this.repeated(part, from);
+      if (this.back) out = part.concat(out);
+      else for (const x of part) out.push(x);
+    }
+    return out;
+  }
+  digits(): number {
+    const from = this.at;
+    let n = 0;
+    while (this.peek() >= "0" && this.peek() <= "9") n = n * 10 + this.source.charCodeAt(this.at++) - 48;
+    return this.at === from ? -1 : n;
+  }
+  repeated(a: number[], from: number): number[] {
+    let min = 0, max = -1;
+    const at = this.at;
+    if (this.eat("*")) {}
+    else if (this.eat("+")) min = 1;
+    else if (this.eat("?")) max = 1;
+    else if (this.eat("{")) {
+      min = this.digits();
+      max = min;
+      if (min >= 0 && this.eat(",")) max = this.digits();
+      if (min < 0 || !this.eat("}")) {
+        if (this.unicode) this.fail("Incomplete quantifier");
+        this.at = at;
+        return a;
+      }
+      if (max >= 0 && max < min) this.fail("numbers out of order in {} quantifier");
+    } else return a;
+    const lazy = this.eat("?");
+    if ("*+?".includes(this.peek()) && this.peek() !== "") this.fail("Nothing to repeat");
+    if (a.length === 0) return a;
+    // One character, again and again.
+    const op = a[0];
+    if (!lazy && !this.back && ((op === 1 && a.length === 2) || (op === 3 && a.length === a[1] + 1))) return [18, min, max, a.length + 4, ...a];
+    if (this.groups > from) a = [9, from * 2, this.groups * 2, ...a];
+    const out: number[] = [];
+    if ((min + Math.max(max - min, 1)) * a.length > 1000000) this.fail("Regular expression too large");
+    for (let i = 0; i < min; i++) for (const x of a) out.push(x);
+    if (max < 0) {
+      // An iteration that matches nothing ends the loop.
+      if (this.empty(a)) {
+        const slot = (this.total + this.loops++) * 2;
+        a = [8, slot, ...a, 17, slot];
+      }
+      out.push(lazy ? 7 : 6, a.length + 4);
+      for (const x of a) out.push(x);
+      out.push(5, -a.length - 2);
+    } else {
+      let left = max - min;
+      const each = this.empty(a) ? a.length + 6 : a.length + 2;
+      const slot = each > a.length + 2 ? (this.total + this.loops++) * 2 : 0;
+      for (; left > 0; left--) {
+        out.push(lazy ? 7 : 6, each * left);
+        if (slot > 0) out.push(8, slot);
+        for (const x of a) out.push(x);
+        if (slot > 0) out.push(17, slot);
+      }
+    }
+    return out;
+  }
+  // Whether code may match nothing; true if it is not clear.
+  empty(a: number[]): boolean {
+    let i = 0;
+    while (i < a.length) {
+      const op = a[i];
+      if (op === 1 || op === 2 || op === 3 || op === 4) return false;
+      if (op === 18 && a[i + 1] > 0) return false;
+      if (op === 8) i += 2;
+      else if (op === 9) i += 3;
+      else if (op === 18) i += a[i + 3];
+      else if (op === 16) i += a[i + 2];
+      else if (op >= 10 && op <= 13) i++;
+      else return true;
+    }
+    return true;
+  }
+  term(): number[] {
+    const c = this.source.charCodeAt(this.at++);
+    if (c === 94) return [10];
+    if (c === 36) return [11];
+    if (c === 40) return this.group();
+    if (c === 46) return this.set(this.dotAll ? [0, 0x10ffff] : [0, 9, 11, 12, 14, 0x2027, 0x202a, 0x10ffff]);
+    if (c === 91) return this.set(this.brackets());
+    if (c === 92) return this.escape();
+    if (c === 42 || c === 43 || c === 63) this.fail("Nothing to repeat");
+    if (c === 123) {
+      const at = this.at, ok = this.unicode || (this.digits() >= 0 && (this.eat("}") || (this.eat(",") && (this.digits() >= -1) && this.eat("}"))));
+      if (ok) this.fail("Nothing to repeat");
+      this.at = at;
+    }
+    if (this.unicode && (c === 125 || c === 93)) this.fail("Lone quantifier brackets");
+    this.at--;
+    return this.char(this.point());
+  }
+  // The character at `at`; with the flag `u`, a pair is one.
+  point(): number {
+    const c = this.source.charCodeAt(this.at++);
+    if (this.unicode && c >= 0xd800 && c < 0xdc00 && this.at < this.source.length) {
+      const d = this.source.charCodeAt(this.at);
+      if (d >= 0xdc00 && d < 0xe000) { this.at++; return 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00); }
+    }
+    return c;
+  }
+  char(c: number): number[] {
+    if (this.ignoreCase && __foldCase(c) !== c) return this.set([c, c]);
+    if (c > 0xffff) return this.set([c, c]);
+    return [this.back ? 2 : 1, c];
+  }
+  group(): number[] {
+    let out: number[] = [];
+    if (!this.eat("?")) return this.capture();
+    if (this.eat(":")) {
+      out = this.either();
+    } else {
+      const back = this.back;
+      let negative = 0;
+      if (this.eat("=")) this.back = false;
+      else if (this.eat("!")) { this.back = false; negative = 1; }
+      else if (this.eat("<=")) this.back = true;
+      else if (this.eat("<!")) { this.back = true; negative = 1; }
+      else if (this.eat("<")) {
+        this.at = this.source.indexOf(">", this.at) + 1;
+        return this.capture();
+      } else this.fail("Invalid group");
+      const inside = this.either();
+      this.back = back;
+      out = [16, negative, inside.length + 4, ...inside, 0];
+    }
+    if (!this.eat(")")) this.fail("Unterminated group");
+    return out;
+  }
+  capture(): number[] {
+    const n = this.groups++, inside = this.either();
+    if (!this.eat(")")) this.fail("Unterminated group");
+    return this.back ? [8, n * 2 + 1, ...inside, 8, n * 2] : [8, n * 2, ...inside, 8, n * 2 + 1];
+  }
+  escape(): number[] {
+    if (this.at >= this.source.length) this.fail("\\ at end of pattern");
+    const c = this.peek();
+    if (c === "b") { this.at++; return [12]; }
+    if (c === "B") { this.at++; return [13]; }
+    if (c >= "1" && c <= "9") {
+      const at = this.at, n = this.digits();
+      if (n < this.total) return [this.back ? 15 : 14, n];
+      if (this.unicode) this.fail("Invalid escape");
+      this.at = at;
+    }
+    if (c === "k" && (this.unicode || this.names.length > 0)) {
+      const end = this.source.indexOf(">", this.at);
+      const i = this.source.charAt(this.at + 1) === "<" && end > 0 ? this.names.indexOf(this.source.slice(this.at + 2, end)) : -1;
+      if (i < 0) this.fail("Invalid named reference");
+      this.at = end + 1;
+      return [this.back ? 15 : 14, this.nameOf[i]];
+    }
+    const kind = this.kind();
+    if (kind.length > 0) return this.set(kind);
+    return this.char(this.escaped());
+  }
+  // The ranges of `\d` and the like, or none.
+  kind(): number[] {
+    const c = this.peek();
+    let out: number[] = [];
+    if (c === "d" || c === "D") out = [48, 57];
+    else if (c === "w" || c === "W") out = [48, 57, 65, 90, 95, 95, 97, 122];
+    else if (c === "s" || c === "S") out = [9, 13, 32, 32, 160, 160, 0x1680, 0x1680, 0x2000, 0x200a, 0x2028, 0x2029, 0x202f, 0x202f, 0x205f, 0x205f, 0x3000, 0x3000, 0xfeff, 0xfeff];
+    else if ((c === "p" || c === "P") && this.unicode) this.fail("\\p is not supported yet");
+    else return out;
+    this.at++;
+    return c === "D" || c === "W" || c === "S" ? __inverted(out) : out;
+  }
+  hex(n: number): number {
+    const x = this.source.slice(this.at, this.at + n);
+    if (x.length < n) return -1;
+    let v = 0;
+    for (let i = 0; i < n; i++) {
+      const d = "0123456789abcdef".indexOf(x.charAt(i).toLowerCase());
+      if (d < 0) return -1;
+      v = v * 16 + d;
+    }
+    this.at += n;
+    return v;
+  }
+  // The character that is written with a backslash.
+  escaped(): number {
+    const c = this.peek(), at = "tnvfr".indexOf(c);
+    if (at >= 0) { this.at++; return "\t\n\v\f\r".charCodeAt(at); }
+    if (c === "x" || c === "u") {
+      this.at++;
+      if (c === "u" && this.unicode && this.eat("{")) {
+        let v = 0;
+        while (!this.eat("}")) {
+          const d = this.hex(1);
+          if (d < 0) this.fail("Invalid Unicode escape");
+          v = v * 16 + d;
+          if (v > 0x10ffff) this.fail("Invalid Unicode escape");
+        }
+        return v;
+      }
+      const v = this.hex(c === "x" ? 2 : 4);
+      if (v < 0) {
+        if (this.unicode) this.fail("Invalid escape");
+        return c.charCodeAt(0);
+      }
+      if (c === "u" && this.unicode && v >= 0xd800 && v < 0xdc00 && this.source.startsWith("\\u", this.at)) {
+        const from = this.at;
+        this.at += 2;
+        const d = this.hex(4);
+        if (d >= 0xdc00 && d < 0xe000) return 0x10000 + ((v - 0xd800) << 10) + (d - 0xdc00);
+        this.at = from;
+      }
+      return v;
+    }
+    if (c === "c") {
+      const l = this.source.charCodeAt(this.at + 1) | 32;
+      if (l >= 97 && l <= 122) { this.at += 2; return l & 31; }
+      return 92;
+    }
+    if (c >= "0" && c <= "7") {
+      let v = 0;
+      if (this.unicode && c !== "0") this.fail("Invalid escape");
+      for (let i = 0; i < 3 && this.peek() >= "0" && this.peek() <= "7" && v * 8 < 256; i++) v = v * 8 + this.source.charCodeAt(this.at++) - 48;
+      return v;
+    }
+    if (this.unicode && !"^$\\.*+?()[]{}|/-".includes(c)) this.fail("Invalid escape");
+    return this.point();
+  }
+  brackets(): number[] {
+    const not = this.eat("^"), out: number[] = [];
+    while (!this.eat("]")) {
+      if (this.at >= this.source.length) this.fail("Unterminated character class");
+      const from = this.member(out);
+      if (this.peek() === "-" && this.source.charAt(this.at + 1) !== "]" && this.at + 1 < this.source.length) {
+        this.at++;
+        const to = this.member(out);
+        if (from < 0 || to < 0) {
+          if (this.unicode) this.fail("Invalid character class");
+          out.push(45, 45);
+          if (from >= 0) out.push(from, from);
+          if (to >= 0) out.push(to, to);
+          continue;
+        }
+        if (from > to) this.fail("Range out of order in character class");
+        out.push(from, to);
+      } else if (from >= 0) out.push(from, from);
+    }
+    let ranges = this.ignoreCase ? __withCases(out) : __ranges(out);
+    return not ? __inverted(ranges) : ranges;
+  }
+  // A character of `[...]`, or -1 after adding a set such as `\d` to `out`.
+  member(out: number[]): number {
+    if (!this.eat("\\")) return this.point();
+    if (this.eat("b")) return 8;
+    if (this.unicode && this.eat("-")) return 45;
+    const kind = this.kind();
+    if (kind.length === 0) return this.escaped();
+    for (const x of kind) out.push(x);
+    return -1;
+  }
+  set(ranges: number[]): number[] {
+    if (this.ignoreCase && ranges.length === 2 && ranges[0] === ranges[1]) ranges = __withCases(ranges);
+    const out = [this.back ? 4 : 3, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    for (let i = 0; i < ranges.length; i += 2) {
+      const from = ranges[i], to = ranges[i + 1];
+      for (let c = from; c <= to && c < 256; c++) out[2 + (c >> 5)] |= 1 << (c & 31);
+      if (to >= 256) out.push(Math.max(from, 256), to);
+    }
+    out[1] = out.length - 1;
+    return out;
+  }
+
+  // Adds what a match from `pc` can start with to `bits`; false if not known.
+  starts(pc: number, bits: __I32, depth: number): boolean {
+    const code = this.code;
+    if (depth > 20) return false;
+    while (true) {
+      const op = code[pc];
+      if (op === 1) {
+        const c = code[pc + 1];
+        if (c < 256) bits[c >> 5] = bits[c >> 5] | (1 << (c & 31));
+        return true;
+      }
+      if (op === 3) {
+        for (let i = 0; i < 8; i++) bits[i] = bits[i] | code[pc + 2 + i];
+        return true;
+      }
+      if (op === 8) pc += 2;
+      else if (op === 9) pc += 3;
+      else if (op === 12) pc += 1;
+      else if (op === 5) { if (code[pc + 1] < 0) return false; pc += code[pc + 1]; }
+      else if (op === 6 || op === 7) {
+        if (!this.starts(pc + 2, bits, depth + 1)) return false;
+        pc += code[pc + 1];
+      } else if (op === 18) {
+        if (!this.starts(pc + 4, bits, depth + 1)) return false;
+        if (code[pc + 1] > 0) return true;
+        pc += code[pc + 3];
+      } else return false;
+    }
+  }
+
+  // Looks for a match in `s` from `from`, or only there. The groups are in
+  // `caps` then.
+  find(s: string, from: number, only: boolean): boolean {
+    const u = __units(s), n = s.length | 0, caps = this.caps, slots = this.slots | 0, first = this.first;
+    let i = from | 0;
+    while (i <= n) {
+      if (first !== null && !only) {
+        while (i < n) {
+          const c = u[i] & 0xffff;
+          if (c >= 256 || ((first[c >> 5] >>> (c & 31)) & 1) !== 0) break;
+          i = (i + 1) | 0;
+        }
+        if (i >= n) return false;
+      }
+      __fill(caps, 0, -1, slots);
+      this.sp = 0;
+      const end = this.run(u, n, 0, i);
+      if (end >= 0) {
+        caps[0] = i;
+        caps[1] = end | 0;
+        return true;
+      }
+      if (only) return false;
+      i++;
+    }
+    return false;
+  }
+  // Makes room for the choices of any one step.
+  grow(sp: number): void {
+    const more = __I32(this.room * 2);
+    __copy(more, 0, this.stack, 0, sp);
+    this.stack = more;
+    this.room = (this.room * 2) | 0;
+  }
+  // Where the set at `pc` ends its match of the character at `at`, or -1.
+  one(u: __I16, n: number, pc: number, at: number): number {
+    const code = this.code;
+    if (at >= n) return -1;
+    let c = u[at] & 0xffff;
+    if (c < 256) return ((code[(pc + 2 + (c >> 5)) | 0] >>> (c & 31)) & 1) !== 0 ? at + 1 : -1;
+    let end = (at + 1) | 0;
+    if (this.unicode && (c & 0xfc00) === 0xd800 && end < n && (u[end] & 0xfc00) === 0xdc00) {
+      c = (0x10000 + ((c & 0x3ff) << 10) + (u[end] & 0x3ff)) | 0;
+      end = (end + 1) | 0;
+    }
+    return this.inside(pc, c) ? end : -1;
+  }
+  before(u: __I16, pc: number, at: number): number {
+    if (at <= 0) return -1;
+    let end = (at - 1) | 0;
+    let c = u[end] & 0xffff;
+    if (this.unicode && (c & 0xfc00) === 0xdc00 && end > 0 && (u[(end - 1) | 0] & 0xfc00) === 0xd800) {
+      end = (end - 1) | 0;
+      c = (0x10000 + ((u[end] & 0x3ff) << 10) + (c & 0x3ff)) | 0;
+    }
+    return this.inside(pc, c) ? end : -1;
+  }
+  inside(pc: number, c: number): boolean {
+    const code = this.code;
+    if (c < 256) return ((code[(pc + 2 + (c >> 5)) | 0] >>> (c & 31)) & 1) !== 0;
+    const end = (pc + 1 + code[(pc + 1) | 0]) | 0;
+    for (let i = (pc + 10) | 0; i < end; i = (i + 2) | 0) if (c >= code[i] && c <= code[(i + 1) | 0]) return true;
+    return false;
+  }
+  word(u: __I16, n: number, i: number): boolean {
+    if (i < 0 || i >= n) return false;
+    const c = u[i] & 0xffff;
+    return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c === 95;
+  }
+  newline(c: number): boolean { return c === 10 || c === 13 || c === 0x2028 || c === 0x2029; }
+
+  // Follows the code from `pc`; where the match from `at` ends, or -1.
+  // `stack` has three numbers for each choice: go on at `pc` from `at`, or
+  // from any position down to the third. With `pc` below 0: put `at` back in
+  // slot `-1 - pc`.
+  run(u: __I16, n: number, pc: number, at: number): number {
+    const code = this.code, caps = this.caps, base = this.sp | 0, most = (this.slots * 3 + 8) | 0;
+    let stack = this.stack, sp = base;
+    if (((sp + most) | 0) > this.room) { this.grow(sp); stack = this.stack; }
+    pc = pc | 0;
+    at = at | 0;
+    while (true) {
+      let ok = true;
+      if (((sp + most) | 0) > this.room) { this.grow(sp); stack = this.stack; }
+      switch (code[pc]) {
+        case 0:
+          this.sp = sp;
+          return at;
+        case 1:
+          if (at < n && (u[at] & 0xffff) === code[(pc + 1) | 0]) { at = (at + 1) | 0; pc = (pc + 2) | 0; } else ok = false;
+          break;
+        case 2:
+          if (at > 0 && (u[(at - 1) | 0] & 0xffff) === code[(pc + 1) | 0]) { at = (at - 1) | 0; pc = (pc + 2) | 0; } else ok = false;
+          break;
+        case 3: {
+          const c = at < n ? u[at] & 0xffff : -1;
+          if (c >= 0 && c < 256) {
+            if (((code[(pc + 2 + (c >> 5)) | 0] >>> (c & 31)) & 1) !== 0) { at = (at + 1) | 0; pc = (pc + 1 + code[(pc + 1) | 0]) | 0; } else ok = false;
+            break;
+          }
+          const end = this.one(u, n, pc, at) | 0;
+          if (end >= 0) { at = end; pc = (pc + 1 + code[(pc + 1) | 0]) | 0; } else ok = false;
+          break;
+        }
+        case 4: {
+          const end = this.before(u, pc, at) | 0;
+          if (end >= 0) { at = end; pc = (pc + 1 + code[(pc + 1) | 0]) | 0; } else ok = false;
+          break;
+        }
+        case 5:
+          pc = (pc + code[(pc + 1) | 0]) | 0;
+          break;
+        case 6:
+          stack[sp] = (pc + code[(pc + 1) | 0]) | 0;
+          stack[(sp + 1) | 0] = at;
+          stack[(sp + 2) | 0] = -1;
+          sp = (sp + 3) | 0;
+          pc = (pc + 2) | 0;
+          break;
+        case 7:
+          stack[sp] = (pc + 2) | 0;
+          stack[(sp + 1) | 0] = at;
+          stack[(sp + 2) | 0] = -1;
+          sp = (sp + 3) | 0;
+          pc = (pc + code[(pc + 1) | 0]) | 0;
+          break;
+        case 8: {
+          const slot = code[(pc + 1) | 0];
+          stack[sp] = (-1 - slot) | 0;
+          stack[(sp + 1) | 0] = caps[slot];
+          stack[(sp + 2) | 0] = -1;
+          sp = (sp + 3) | 0;
+          caps[slot] = at;
+          pc = (pc + 2) | 0;
+          break;
+        }
+        case 9: {
+          const to = code[(pc + 2) | 0];
+          for (let i = code[(pc + 1) | 0] | 0; i < to; i++) {
+            const old = caps[i];
+            if (old >= 0) {
+              stack[sp] = (-1 - i) | 0;
+              stack[(sp + 1) | 0] = old;
+              stack[(sp + 2) | 0] = -1;
+              sp = (sp + 3) | 0;
+              caps[i] = -1;
+            }
+          }
+          pc = (pc + 3) | 0;
+          break;
+        }
+        case 10:
+          if (at === 0 || (this.multiline && this.newline(u[(at - 1) | 0] & 0xffff))) pc = (pc + 1) | 0; else ok = false;
+          break;
+        case 11:
+          if (at === n || (this.multiline && this.newline(u[at] & 0xffff))) pc = (pc + 1) | 0; else ok = false;
+          break;
+        case 12:
+          if (this.word(u, n, (at - 1) | 0) !== this.word(u, n, at)) pc = (pc + 1) | 0; else ok = false;
+          break;
+        case 13:
+          if (this.word(u, n, (at - 1) | 0) === this.word(u, n, at)) pc = (pc + 1) | 0; else ok = false;
+          break;
+        case 14:
+        case 15: {
+          const g = code[(pc + 1) | 0] * 2, from = caps[g | 0], size = (caps[(g + 1) | 0] - from) | 0;
+          if (from >= 0 && caps[(g + 1) | 0] >= 0) {
+            const to = code[pc] === 14 ? at : (at - size) | 0;
+            if (to < 0 || to + size > n) ok = false;
+            for (let i = 0; ok && i < size; i++) {
+              const a = u[(from + i) | 0] & 0xffff, b = u[(to + i) | 0] & 0xffff;
+              if (a !== b && !(this.ignoreCase && __foldCase(a) === b)) ok = false;
+            }
+            if (ok) at = code[pc] === 14 ? (at + size) | 0 : to;
+          }
+          pc = (pc + 2) | 0;
+          break;
+        }
+        case 16: {
+          const mark = sp, negative = code[(pc + 1) | 0] === 1;
+          this.sp = sp;
+          const found = this.run(u, n, pc + 3, at) >= 0;
+          if (found && !negative) this.keep(mark);
+          else if (found) this.unwind(mark);
+          sp = this.sp | 0;
+          stack = this.stack;
+          if (found !== negative) pc = (pc + code[(pc + 2) | 0]) | 0; else ok = false;
+          break;
+        }
+        case 17:
+          if (caps[code[(pc + 1) | 0]] === at) ok = false; else pc = (pc + 2) | 0;
+          break;
+        default: {
+          const max = code[(pc + 2) | 0], item = (pc + 4) | 0, next = (pc + code[(pc + 3) | 0]) | 0;
+          const stop = max >= 0 && max < n - at ? (at + max) | 0 : n | 0;
+          let i = at;
+          if (code[item] === 1) {
+            const c = code[(item + 1) | 0];
+            while (i < stop && (u[i] & 0xffff) === c) i = (i + 1) | 0;
+          } else if (!this.unicode) {
+            while (i < stop) {
+              const c = u[i] & 0xffff;
+              if (c < 256 ? ((code[(item + 2 + (c >> 5)) | 0] >>> (c & 31)) & 1) === 0 : !this.inside(item, c)) break;
+              i = (i + 1) | 0;
+            }
+          } else {
+            let left = max;
+            while (i < n && left !== 0) {
+              const end = this.one(u, n, item, i) | 0;
+              if (end < 0) break;
+              i = end;
+              left--;
+            }
+          }
+          let low = (at + code[(pc + 1) | 0]) | 0;
+          if (this.unicode && code[item] !== 1) {
+            // Characters of two units count as one.
+            low = at;
+            for (let k = code[(pc + 1) | 0] | 0; k > 0 && low <= i; k--) low = low < i && (u[low] & 0xfc00) === 0xd800 && low + 1 < n && (u[(low + 1) | 0] & 0xfc00) === 0xdc00 ? (low + 2) | 0 : (low + 1) | 0;
+          }
+          if (i < low) { ok = false; break; }
+          if (i > low) {
+            stack[sp] = next;
+            stack[(sp + 1) | 0] = i;
+            stack[(sp + 2) | 0] = low;
+            sp = (sp + 3) | 0;
+          }
+          at = i;
+          pc = next;
+        }
+      }
+      if (ok) continue;
+      // Back to the last choice.
+      while (true) {
+        if (sp === base) { this.sp = base; return -1; }
+        sp = (sp - 3) | 0;
+        const to = stack[sp], old = stack[(sp + 1) | 0], low = stack[(sp + 2) | 0];
+        if (to < 0) {
+          caps[(-1 - to) | 0] = old;
+          continue;
+        }
+        pc = to;
+        at = old;
+        if (low >= 0) {
+          at = (at - 1) | 0;
+          if (this.unicode && at > low && (u[at] & 0xfc00) === 0xdc00 && (u[(at - 1) | 0] & 0xfc00) === 0xd800) at = (at - 1) | 0;
+          if (at > low) { stack[(sp + 1) | 0] = at; sp = (sp + 3) | 0; }
+        }
+        break;
+      }
+    }
+  }
+  // Drops the choices since `mark`, and keeps what puts groups back.
+  keep(mark: number): void {
+    const stack = this.stack, sp = this.sp | 0;
+    let to = mark | 0;
+    for (let i = mark | 0; i < sp; i = (i + 3) | 0) {
+      if (stack[i] >= 0) continue;
+      stack[to] = stack[i];
+      stack[(to + 1) | 0] = stack[(i + 1) | 0];
+      stack[(to + 2) | 0] = -1;
+      to = (to + 3) | 0;
+    }
+    this.sp = to;
+  }
+  unwind(mark: number): void {
+    const stack = this.stack, caps = this.caps;
+    for (let i = ((this.sp | 0) - 3) | 0; i >= mark; i = (i - 3) | 0) if (stack[i] < 0) caps[(-1 - stack[i]) | 0] = stack[(i + 1) | 0];
+    this.sp = mark | 0;
+  }
+}
+
+// The other case of the characters that `i` treats as one: ASCII, Latin-1,
+// Greek and Cyrillic letters.
+function __foldCase(c: number): number {
+  if (c < 128) return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ? c ^ 32 : c;
+  if (c >= 0xc0 && c <= 0xfe && c !== 0xd7 && c !== 0xf7 && c !== 0xdf) return c ^ 32;
+  if (c >= 0x100 && c <= 0x17f) {
+    const odd = (c >= 0x139 && c <= 0x148) || (c >= 0x179 && c <= 0x17e);
+    if (c === 0x130 || c === 0x131 || c === 0x138 || c === 0x149 || c === 0x178 || c === 0x17f) return c;
+    return ((c & 1) === 1) === odd ? c + 1 : c - 1;
+  }
+  if ((c >= 0x391 && c <= 0x3a9 && c !== 0x3a2)) return c + 32;
+  if ((c >= 0x3b1 && c <= 0x3c9 && c !== 0x3c2)) return c - 32;
+  if (c >= 0x410 && c <= 0x42f) return c + 32;
+  if (c >= 0x430 && c <= 0x44f) return c - 32;
+  if (c >= 0x400 && c <= 0x40f) return c + 80;
+  if (c >= 0x450 && c <= 0x45f) return c - 80;
+  return c;
+}
+// Ranges in order, without overlaps.
+function __ranges(r: number[]): number[] {
+  const at: number[] = [];
+  for (let i = 0; i < r.length; i += 2) at.push(i);
+  at.sort((a, b) => r[a] - r[b]);
+  const out: number[] = [];
+  for (const i of at) {
+    const n = out.length;
+    if (n > 0 && r[i] <= out[n - 1] + 1) out[n - 1] = Math.max(out[n - 1], r[i + 1]);
+    else out.push(r[i], r[i + 1]);
+  }
+  return out;
+}
+function __inverted(r: number[]): number[] {
+  const out: number[] = [];
+  let from = 0;
+  for (let i = 0; i < r.length; i += 2) {
+    if (r[i] > from) out.push(from, r[i] - 1);
+    from = r[i + 1] + 1;
+  }
+  if (from <= 0x10ffff) out.push(from, 0x10ffff);
+  return out;
+}
+function __withCases(r: number[]): number[] {
+  const out = r.slice();
+  for (let i = 0; i < r.length; i += 2)
+    for (let c = r[i]; c <= r[i + 1] && c < 0x460; c++) {
+      const o = __foldCase(c);
+      if (o !== c) out.push(o, o);
+    }
+  return __ranges(out);
+}
+
+const __patterns: Map<string, __Pattern> = new Map<string, __Pattern>();
+// Those that are written out in the program, by their numbers.
+const __literals: (RegExp | null)[] = [];
+
+class RegExp {
+  source: string;
+  flags: string;
+  lastIndex: number = 0;
+  pattern: __Pattern;
+  global: boolean;
+  sticky: boolean;
+  constructor(from: string | RegExp, flags?: string) {
+    if (typeof from !== "string" && flags === undefined) {
+      this.source = from.source;
+      this.flags = from.flags;
+      this.pattern = from.pattern;
+      this.global = from.global;
+      this.sticky = from.sticky;
+      return;
+    }
+    let source = typeof from === "string" ? from : from.source;
+    const f = flags ?? (typeof from === "string" ? "" : from.flags);
+    let sorted = "";
+    for (const c of ["d", "g", "i", "m", "s", "u", "v", "y"]) if (f.includes(c)) sorted += c;
+    if (sorted.length !== f.length) throw new SyntaxError("Invalid flags supplied to RegExp constructor '" + f + "'");
+    const key = sorted + "/" + source;
+    let p = __patterns.get(key);
+    if (p === undefined) {
+      p = new __Pattern(source, sorted);
+      __patterns.set(key, p);
+    }
+    this.pattern = p;
+    this.source = source === "" ? "(?:)" : __slashed(source);
+    this.flags = sorted;
+    this.global = sorted.includes("g");
+    this.sticky = sorted.includes("y");
+  }
+  get ignoreCase(): boolean { return this.flags.includes("i"); }
+  get multiline(): boolean { return this.flags.includes("m"); }
+  get dotAll(): boolean { return this.flags.includes("s"); }
+  get unicode(): boolean { return this.flags.includes("u"); }
+  get hasIndices(): boolean { return this.flags.includes("d"); }
+  toString(): string { return "/" + this.source + "/" + this.flags; }
+  __find(s: string): boolean {
+    const p = this.pattern, moves = this.global || this.sticky;
+    const from = moves ? this.lastIndex : 0;
+    if (from > s.length || !p.find(s, from, this.sticky)) {
+      if (moves) this.lastIndex = 0;
+      return false;
+    }
+    if (moves) this.lastIndex = p.caps[1];
+    return true;
+  }
+  test(s: string): boolean { return this.__find(s); }
+  exec(s: string): RegExpMatchArray | null { return this.__find(s) ? new RegExpMatchArray(this.pattern, s) : null; }
+}
+// The pattern with number `i` of those that are written out in the program.
+function __shared(source: string, flags: string, i: number): RegExp {
+  while (__literals.length <= i) __literals.push(null);
+  const known = __literals[i];
+  if (known !== null) {
+    known.lastIndex = 0;
+    return known;
+  }
+  const re = new RegExp(source, flags);
+  __literals[i] = re;
+  return re;
+}
+function __pattern(source: string, flags: string, i: number): RegExp { return new RegExp(__shared(source, flags, i)); }
+// `/` and line ends of a source as they are in a literal.
+function __slashed(s: string): string {
+  if (!s.includes("/") && !s.includes("\n")) return s;
+  let out = "", inside = false;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charAt(i);
+    if (c === "\\") { out += c + s.charAt(++i); continue; }
+    if (c === "[") inside = true;
+    else if (c === "]") inside = false;
+    out += c === "/" && !inside ? "\\/" : c === "\n" ? "\\n" : c;
+  }
+  return out;
+}
+
+// A match. The compiler reads `m[1]` from `items`.
+class RegExpMatchArray extends __Iterable<string> {
+  items: (string | undefined)[];
+  index: number;
+  input: string;
+  groups: Record<string, string> | undefined = undefined;
+  constructor(p: __Pattern, s: string) {
+    super();
+    const caps = p.caps;
+    this.index = caps[0];
+    this.input = s;
+    const items = new Array<string | undefined>(p.groups);
+    for (let i = 0; i < p.groups; i++) {
+      const from = caps[i * 2], to = caps[i * 2 + 1];
+      if (from >= 0 && to >= 0) items[i] = s.slice(from, to);
+    }
+    this.items = items;
+    if (p.names.length > 0) {
+      const groups: Record<string, string> = {};
+      for (let i = 0; i < p.names.length; i++) {
+        const x = items[p.nameOf[i]];
+        if (x !== undefined) groups[p.names[i]] = x;
+      }
+      this.groups = groups;
+    }
+  }
+  __strings(): string[] {
+    const out: string[] = [];
+    for (const x of this.items) {
+      if (x === undefined) throw new TypeError("a group that did not match has no string");
+      out.push(x);
+    }
+    return out;
+  }
+  [Symbol.iterator](): __Iterator<string> { return new __ArrayValues<string>(this.__strings()); }
+}
+type RegExpExecArray = RegExpMatchArray;
+
+class __Matches extends __Iterator<RegExpMatchArray> {
+  re: RegExp;
+  input: string;
+  last: RegExpMatchArray | null = null;
+  constructor(re: RegExp, input: string) {
+    super();
+    this.re = new RegExp(re);
+    this.re.lastIndex = re.lastIndex;
+    this.input = input;
+  }
+  __more(): boolean {
+    const m = this.re.exec(this.input);
+    this.last = m;
+    if (m === null) return false;
+    if (m.items[0] === "") this.re.lastIndex = __after(this.re, this.input, this.re.lastIndex);
+    return true;
+  }
+  __value(): RegExpMatchArray {
+    const m = this.last;
+    if (m === null) throw new Error("no value");
+    return m;
+  }
+}
+type RegExpStringIterator<T> = __Iterator<T>;
+
+// The position after the character at `i`.
+function __after(re: RegExp, s: string, i: number): number {
+  if (re.pattern.unicode && i + 1 < s.length) {
+    const c = s.charCodeAt(i), d = s.charCodeAt(i + 1);
+    if (c >= 0xd800 && c < 0xdc00 && d >= 0xdc00 && d < 0xe000) return i + 2;
+  }
+  return i + 1;
+}
+function __re_match(s: string, re: RegExp): RegExpMatchArray | null { return re.exec(s); }
+// `s.match(re)` with the flag `g`.
+function __re_matches(s: string, re: RegExp): string[] | null {
+  const out: string[] = [], p = re.pattern;
+  let at = 0;
+  while (at <= s.length && p.find(s, at, re.sticky)) {
+    const from = p.caps[0], to = p.caps[1];
+    out.push(s.slice(from, to));
+    at = to === from ? __after(re, s, to) : to;
+  }
+  re.lastIndex = 0;
+  return out.length === 0 ? null : out;
+}
+function __re_matchAll(s: string, re: RegExp): __Iterator<RegExpMatchArray> {
+  if (!re.global) throw new TypeError("String.prototype.matchAll called with a non-global RegExp argument");
+  return new __Matches(re, s);
+}
+function __re_search(s: string, re: RegExp): number { return re.pattern.find(s, 0, re.sticky) ? re.pattern.caps[0] : -1; }
+function __re_split(s: string, re: RegExp, limit?: number): string[] {
+  const out: string[] = [], p = re.pattern, max = limit ?? 4294967295;
+  if (max === 0) return out;
+  if (s === "") return p.find(s, 0, true) ? out : [""];
+  let from = 0, at = 0;
+  while (at < s.length && p.find(s, at, false)) {
+    const a = p.caps[0], z = p.caps[1];
+    if (a >= s.length) break;
+    // An empty match right after the last piece splits nothing.
+    if (z === from) { at = __after(re, s, a); continue; }
+    out.push(s.slice(from, a));
+    if (out.length === max) return out;
+    for (let i = 1; i < p.groups; i++) {
+      const b = p.caps[i * 2], e = p.caps[i * 2 + 1];
+      out.push(b < 0 || e < 0 ? "" : s.slice(b, e));
+      if (out.length === max) return out;
+    }
+    from = z;
+    at = z === a ? __after(re, s, z) : z;
+  }
+  out.push(s.slice(from));
+  return out;
+}
+function __re_replace(s: string, re: RegExp, all: boolean, by: string | ((m: RegExpMatchArray) => string)): string {
+  if (all && !re.global) throw new TypeError("replaceAll must be called with a global RegExp");
+  const p = re.pattern, plain = typeof by === "string" && !by.includes("$");
+  const parts: string[] = [];
+  let from = 0, at = re.sticky && !re.global ? re.lastIndex : 0;
+  while (at <= s.length && p.find(s, at, re.sticky)) {
+    const a = p.caps[0], z = p.caps[1];
+    parts.push(s.slice(from, a));
+    if (typeof by !== "string") parts.push(by(new RegExpMatchArray(p, s)));
+    else parts.push(plain ? by : __expanded(by, new RegExpMatchArray(p, s)));
+    from = z;
+    at = z === a ? __after(re, s, z) : z;
+    if (!re.global) break;
+  }
+  if (re.global) re.lastIndex = 0;
+  if (parts.length === 0) return s;
+  parts.push(s.slice(from));
+  return parts.join("");
+}
+// `$1`, `$<name>`, `$&` and the like in what replaces a match.
+function __expanded(by: string, m: RegExpMatchArray): string {
+  let out = "";
+  const whole = m.items[0] ?? "", n = m.items.length;
+  for (let i = 0; i < by.length; i++) {
+    const c = by.charAt(i), d = by.charAt(i + 1);
+    if (c !== "$") { out += c; continue; }
+    i++;
+    if (d === "$") out += "$";
+    else if (d === "&") out += whole;
+    else if (d === "`") out += m.input.slice(0, m.index);
+    else if (d === "'") out += m.input.slice(m.index + whole.length);
+    else if (d === "<" && m.groups !== undefined && by.indexOf(">", i) > 0) {
+      const end = by.indexOf(">", i);
+      out += m.groups[by.slice(i + 1, end)] ?? "";
+      i = end;
+    } else if (d >= "0" && d <= "9") {
+      const e = by.charAt(i + 1), one = d.charCodeAt(0) - 48;
+      const two = e >= "0" && e <= "9" ? one * 10 + e.charCodeAt(0) - 48 : 0;
+      if (two > 0 && two < n) { out += m.items[two] ?? ""; i++; }
+      else if (one > 0 && one < n) out += m.items[one] ?? "";
+      else out += "$" + d;
+    } else { out += "$"; i--; }
+  }
+  return out;
 }

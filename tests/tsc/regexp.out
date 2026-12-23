@@ -1,0 +1,59 @@
+true false [ 'bc', index: 2, input: 'xxbc', groups: undefined ]
+12-345 12 345 undefined 2 4 true none
+[
+  '12-345',
+  '12',
+  '345',
+  undefined,
+  index: 2,
+  input: 'w 12-345!',
+  groups: undefined
+]
+2026 12 [
+  '2026-12',
+  '2026',
+  '12',
+  index: 3,
+  input: 'on 2026-12-23',
+  groups: [Object: null prototype] { year: '2026', month: '12' }
+]
+[ '1', '22', '333' ] null [ 'a1', '1', index: 0, input: 'a1b22', groups: undefined ]
+Smith, John bbb x+y+z a[bb$]c
+The Cat Sat v1:k1&v2:k2 ab1c
+[ 'a', 'b', 'c', 'd' ] [ 'a', 'b', 'c' ] [ 'a', 'b', 'c' ] [ '2026', '12' ] [ '' ] [ '', 'a', '' ]
+1,2;2,3;5,6;6,7; 1 -1
+a 1 0
+b 2 2
+[ 'a', 'b' ] true false true true true
+false [ 'abcd', '', index: 0, input: 'abcd', groups: undefined ] [
+  'zaacbbbcac',
+  'z',
+  'ac',
+  'a',
+  undefined,
+  'c',
+  index: 0,
+  input: 'zaacbbbcac',
+  groups: undefined
+]
+[ 'aba', 'a', index: 3, input: 'baaabac', groups: undefined ] [ '17', index: 4, input: '$42 17', groups: undefined ] [ '10.50', '.50', index: 6, input: 'cost $10.50', groups: undefined ] [
+  'baaabaac',
+  'ba',
+  undefined,
+  'abaac',
+  index: 0,
+  input: 'baaabaac',
+  groups: undefined
+]
+aaa aa false ababab xxy true
+/a\/b\d/gi /a\/b\d/gi a\/b\d gi true /x/
+SyntaxError: Invalid regular expression: /(a/: Unterminated group
+SyntaxError: Invalid regular expression: /a**/: Nothing to repeat
+SyntaxError: Invalid regular expression: /[b-a]/: Range out of order in character class
+[ '😀', index: 1, input: 'x😀', groups: undefined ] true false true <😀><a> true
+true 6 false 0
+Map(4) { 'the' => 3, 'quick' => 1, 'brown' => 1, 'lazy' => 1 }
+4 12!
+{ n: 12.5, unit: 'px' } { n: 7, unit: 'none' } null
+camel case string trim a\.b\*c
+xx .B. a-b@c.de true 1.2.3 true

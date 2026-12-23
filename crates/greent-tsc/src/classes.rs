@@ -43,7 +43,7 @@ impl<'a> Compiler<'a> {
             Ty::Obj(c) => format!("(ref null $C_{})", self.classes[c].name),
             Ty::Str => "(ref null $S)".into(),
             Ty::Arr(a) if self.grows(a) => format!("(ref null $V{a})"),
-            Ty::Arr(a) => format!("(ref null $A{a})"),
+            Ty::Arr(a) => format!("(ref null {})", super::typed::array_name(a)),
             Ty::Fn(f) => format!("(ref null $FN{f})"),
             Ty::Union(_) | Ty::Any => "anyref".into(),
         }
@@ -460,7 +460,7 @@ impl<'a> Compiler<'a> {
         out.push_str(self.union_type_defs());
         for (i, e) in self.arrays.borrow().iter().enumerate() {
             match super::typed::STORES.get(i) {
-                Some(_) if !self.stores.get() => continue,
+                Some(s) if !self.stores.get() || s.1.is_empty() => continue,
                 Some((_, t, _)) => _ = writeln!(out, "(type $A{i} (array (mut {t})))"),
                 None => _ = writeln!(out, "(type $A{i} (array (mut {})))", self.wt(*e)),
             }
@@ -1037,6 +1037,22 @@ impl<'a> Compiler<'a> {
         }
         let key = self.member_path(func, m).map(|(k, _)| k);
         let obj = self.expr(func, &m.obj)?;
+        // `m[1]` and `m.length` of a match are those of its groups.
+        if self.is_match(obj) && (matches!(m.prop, ast::MemberProp::Computed(_)) || matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "length")) {
+            let items = self.match_items(func, obj);
+            func.scopes.push(Default::default());
+            self.bind_local(func, "%items", items);
+            func.missing = if missing == Missing::Key { Missing::Undefined } else { missing };
+            let of = ast::MemberExpr { obj: Box::new(ast::Expr::Ident(ast::Ident::new_no_ctxt("%items".into(), m.span))), ..m.clone() };
+            let ty = self.member(func, &of);
+            func.scopes.pop();
+            let ty = ty?;
+            if matches!(ty, Ty::Union(_)) && missing == Missing::Trap {
+                self.take(func, Ty::Str);
+                return Ok(Ty::Str);
+            }
+            return Ok(ty);
+        }
         // `__map` is the library's own field.
         if let (Some(value), false) = (self.record_value(obj), matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "__map")) {
             return self.record_read(func, m, obj, value, missing);
@@ -1112,7 +1128,7 @@ impl<'a> Compiler<'a> {
             }
             (Ty::Arr(k), ast::MemberProp::Computed(c)) => {
                 self.index(func, &c.expr)?;
-                func.emit(&format!("array.get{} $A{k}", if k < 2 { "_s" } else { "" }));
+                func.emit(&format!("array.get{} {}", if k < 2 { "_s" } else { "" }, super::typed::array_name(k)));
                 Ok(self.elem(k))
             }
             (Ty::Union(u), ast::MemberProp::Ident(p)) => match self.union_field(func, u, &p.sym) {
@@ -1302,6 +1318,11 @@ local.set $x
             let Ty::Fn(f) = ty else { return self.err(p.span, format!("{} cannot be called", self.tn(ty))) };
             return self.call_closure(func, c.span, f, "", &c.args);
         }
+        if self.is_match(obj) && !self.classes[cid].methods.contains_key(&*p.sym) {
+            let ty = self.accessor(func, c.span, obj, "__strings", Vec::new())?;
+            let Ty::Arr(k) = ty else { unreachable!("as declared") };
+            return self.array_method(func, c, k, p);
+        }
         if let (None, Some((idx, ty))) = (self.classes[cid].methods.get(&*p.sym), self.field(cid, &p.sym)) {
             // A field that holds a function, perhaps one of a union.
             let key = self.member_path(func, m).map(|(k, _)| k);
@@ -1434,7 +1455,16 @@ local.set $x
         let ty = if matches!(&*m.obj, ast::Expr::This(_)) {
             self.this(func, m.span)?
         } else {
-            self.expr(func, &m.obj)?
+            let ty = self.expr(func, &m.obj)?;
+            // Of an object that may be undefined, such as an element that was
+            // compared with null: undefined traps.
+            match self.non_nullish(ty) {
+                to @ (Ty::Obj(_) | Ty::Arr(_)) if to != ty && matches!(ty, Ty::Union(_)) => {
+                    self.take(func, to);
+                    to
+                }
+                _ => ty,
+            }
         };
         let obj = if matches!(&*m.obj, ast::Expr::This(_)) {
             func.code
@@ -1474,7 +1504,7 @@ local.set $x
                 Ok((
                     Place::Elem {
                         arr: obj,
-                        ty: format!("A{k}"),
+                        ty: super::typed::array_name(k)[1..].to_string(),
                         index: format!("local.get {t}"),
                     },
                     self.elem(k),
@@ -1503,7 +1533,7 @@ local.set $x
             Place::Var(v) => Self::get(func, v),
             Place::Field { obj, get, .. } => func.emit(&format!("{obj}\n{get}")),
             Place::Elem { arr, ty, index } => {
-                func.emit(&format!("{arr}\n{index}\narray.get{} ${ty}", if matches!(&**ty, "A0" | "A1") { "_s" } else { "" }))
+                func.emit(&format!("{arr}\n{index}\narray.get{} ${ty}", if matches!(&**ty, "A0" | "U") { "_s" } else { "" }))
             }
         }
     }
