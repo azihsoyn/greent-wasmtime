@@ -500,3 +500,9 @@ fn literals_match_node() {
 fn threads_give_what_they_return() {
     run("threads");
 }
+
+/// Locks and channels between threads, and `finally` on a thread.
+#[test]
+fn channels_pass_values_between_threads() {
+    run("channels");
+}

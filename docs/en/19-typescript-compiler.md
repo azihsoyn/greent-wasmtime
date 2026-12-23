@@ -123,9 +123,28 @@ Apple M5 Pro (6 performance cores), three runs each:
 - Starting 1,000 `go(() => 1)` and waiting for all takes 2.6–3.1 ms.
 - A program that uses `go` is also slower where only one thread runs: `fib(35)` went from 13.7 to 15.5 ms, and making the objects from 16 to 19 ms (Node: 45.5 and 20.5 ms). The cause is the places where a collection stops every thread.
 
+### `Mutex` and `Channel`
+
+When two threads do `count++` or store into the same `Map` at once, the values can go wrong. `greent:threads` has two things for this:
+
+```ts
+const m = new Mutex();
+m.run(() => { count++; });
+const ch = new Channel<number>(8);
+await ch.send(1);
+for await (const v of ch) console.log(v);
+```
+
+- `lock()` of a `Mutex` stops the green thread until it has the lock. An atomic instruction on a GC array tells whether it is free; only waiting uses words of linear memory (64 of them, used by all mutexes).
+- What the `f` of `m.run(f)` does after an `await` runs without the lock.
+- `send` and `recv` of a `Channel` give Promises. Values are not copied. A round trip between two threads takes 1.1–1.6 µs.
+- `finally` in an async function keeps the exception in an object. A shared struct cannot hold an `exnref`, so a program with threads keeps the thrown value itself and throws it again.
+- In greent, `ref.test (shared eq)` of a shared `i31` wrongly gives 0, so `===` compares booleans apart.
+
 Not there yet:
 
-- `Atomics`, locks and channels, for changing the same object at once. `count++` or storing into a `Map` can go wrong unless an `await` puts the threads in order.
+- `Atomics` and `SharedArrayBuffer`.
+- Finding out that all threads wait for channels or locks (a deadlock): the program does not end.
 - When two threads use the same object as a `Map` key for the first time at once, it may not be found later.
 - The standard `Worker` and `node:worker_threads`.
 

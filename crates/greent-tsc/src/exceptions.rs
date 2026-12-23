@@ -72,7 +72,11 @@ impl<'a> Compiler<'a> {
         };
         let n = func.raw_locals.len();
         let (x, how, value) = (format!("$exn{n}"), format!("$how{n}"), format!("$ret{n}"));
-        func.raw_locals.push((x.clone(), "exnref".into()));
+        // An async function keeps `x` in an object, and one that threads share
+        // cannot hold an `exnref`. Then it is what was thrown.
+        let shared = self.threaded();
+        let (kept, clause, again) = if shared { ("anyref", "catch $exc", "throw $exc") } else { ("exnref", "catch_all_ref", "throw_ref") };
+        func.raw_locals.push((x.clone(), kept.into()));
         func.raw_locals.push((how.clone(), "i32".into()));
         let guarded = Self::suspending(func, t);
         if guarded {
@@ -84,7 +88,7 @@ impl<'a> Compiler<'a> {
         }
         func.emit("block $finally");
         Self::resume_at(func, suspends(&t.block) + suspends(&t.handler), suspends(fin), "$finally");
-        func.emit("block $thrown (result exnref)\ntry_table (catch_all_ref $thrown)");
+        func.emit(&format!("block $thrown (result {kept})\ntry_table ({clause} $thrown)"));
         func.finally.push(Finally { how: how.clone(), value: value.clone(), jumps: BTreeSet::new() });
         func.labels.extend([Label::Finally, Label::Other, Label::Other]);
         let before = func.narrow.clone();
@@ -99,7 +103,7 @@ impl<'a> Compiler<'a> {
         self.block(func, &fin.stmts)?;
         func.narrow = after;
         self.forget_assigned(func, fin);
-        func.emit(&format!("local.get {how}\ni32.const {BY_THROW}\ni32.eq\nif\nlocal.get {x}\nthrow_ref\nend"));
+        func.emit(&format!("local.get {how}\ni32.const {BY_THROW}\ni32.eq\nif\nlocal.get {x}\n{again}\nend"));
         for by in jumps {
             func.emit(&format!("local.get {how}\ni32.const {by}\ni32.eq\nif"));
             func.labels.push(Label::Other);
