@@ -59,6 +59,28 @@ greent-tsc is written in Rust and parses with swc, so it can be built into green
 
 Milestones 9 to 11 are for JS without type annotations. Once its types are inferred, it compiles the same way as typed TypeScript. Where an inference can be wrong, the code checks it and falls back, as the integer versions do.
 
+## Types and the heap for threads (2026-12-23, an experiment)
+
+Before milestone 8, this experiment decided how to represent objects that threads pass to each other. It rewrote the WAT that greent-tsc emits and measured it. The compiler does not emit code that uses threads yet.
+
+Time of one Richards run (µs, Apple M5 Pro, median of 5 alternating runs). In the 8-thread column, 8 threads each run their own Richards, and the number is the time per run on one thread. The load average was 14 to 18, so the absolute numbers are slower than in the table above. Use them to compare rows and columns.
+
+| | 1 thread | 8 threads |
+| --- | ---: | ---: |
+| Today's output (its own memory, no threads) | 35.0 | |
+| Imported shared memory, a GC heap per thread | 35.1 | 37.8 |
+| Shared GC heap, unshared types | 47.9 | 54.4 |
+| Shared GC heap, every type shared | 45.5 | 56.1 |
+| Shared GC heap, unshared types, `GREENT_EPOCH=false` | 34.4 | |
+
+- Shared types themselves have no measurable cost. The slowdown comes with the shared GC heap.
+- The cause is the places where a collection stops every thread ([17](17-shared-everything-threads.md), stage 2b). They are at function entries and loop headers, and at each one the code writes the live references to the stack and reads them back. `GREENT_EPOCH=false` removes these places, and the difference disappears. It also removes preemption and collection, so it is not a fix.
+- Starting and finishing 1,000 threads takes 30 ms with the shared heap and 55 ms with a heap per thread. The shared heap avoids reserving and releasing 4 GiB for every thread.
+
+With every type in the output of the 14 programs in `tests/tsc` rewritten as shared, the results are still the same as Node's. A closure's struct cannot be shared while it holds a function reference: the function would have to be shared too, and a shared function cannot use unshared globals, imports or data segments. Holding a function number and calling it with `call_indirect` works. A program in which 8 threads each call the main thread's closure a million times, throw and catch exceptions, and run collections also gave the right answer.
+
+Programs whose threads contend for the same objects have not been measured yet.
+
 ## What is left
 
 Richards takes 42 µs, level with Node (43.3 µs), since #186. Most of the gap was not the number type. A profile showed that every read of a field of a GC object checked the GC heap's bounds and reloaded the heap's base. greent had made the GC heap 1 MiB and movable, for modules that use exceptions. Now only a module that defines GC types itself gets Wasmtime's default heap (4 GiB reserved, a 32 MiB guard, never moving), and it is compiled with inlining.

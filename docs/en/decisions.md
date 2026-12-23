@@ -2,6 +2,13 @@
 
 Decisions about greent's direction, newest first, with their reasons and where the details are.
 
+## 2026-12-23 greent-tsc makes every object shared in programs that use threads
+
+- **Decision**: A TypeScript program that uses threads gets shared types for all its structs and arrays, and runs on the shared GC heap. A program without threads keeps unshared types, as today.
+- **Why**: Shared types themselves had no measurable cost. With everything shared, there is no split between objects that can be passed to another thread and objects that cannot, and nothing to convert when passing one.
+- **What is lost**: On the shared GC heap, Richards takes about 30% longer on one thread, because the code writes references to the stack and reads them back at each place where a collection can stop the thread. Reducing that is separate work.
+- **Details**: [19](19-typescript-compiler.md)
+
 ## 2026-12-18 Builds with LLVM use its code from the second run on
 
 - **Decision**: A greent built with `--features llvm` runs a module on Cranelift's code first, then compiles it with LLVM into the cache for the next runs. `GREENT_TIER=false` turns it off. Builds without LLVM stay on Cranelift. For builds with LLVM, this replaces the opt-in of 2026-12-08.
