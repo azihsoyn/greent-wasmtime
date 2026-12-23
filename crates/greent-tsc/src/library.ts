@@ -2551,6 +2551,7 @@ function __numberAt(a: unknown[], i: number, or: number): number {
   const v = __argument(a, i);
   return v === undefined ? or : __valueToNumber(v);
 }
+function __numberOr(x: unknown, or: number): number { return x === undefined ? or : __valueToNumber(x); }
 function __truthy(x: unknown): boolean { return x ? true : false; }
 function __asNumber(x: unknown): number {
   if (typeof x === "number") return x;

@@ -1,0 +1,40 @@
+[ 10, undefined, 7, {} ] [ 1, 'n', 7, { other: 2 } ] [ 10, undefined, 1, {} ]
+9 13
+3 7
+1 5 undefined
+1 1 3
+text 3
+1 { c: [ 1, 2, 3 ] }
+{ a: 1 }
+1 none
+2 none
+1 t
+2 none
+one 1
+2
+12
+2 1
+6 12
+8
+2
+a1
+Body { pos: { x: 7, y: 2 }, vel: { x: 3, y: 0 }, meta: null } 7
+s 2
+6 2 {"value":3,"next":{"value":2,"next":{"value":1,"next":{"value":0,"next":null}}}}
+10
+20 {
+  v: 1,
+  kids: [ { v: 2, kids: [] }, { v: 3, kids: [Array] }, { v: 10, kids: [] } ]
+}
+c,b,a b undefined 2
+6 {
+  c: { name: 'c', age: 1 },
+  b: { name: 'b', age: 3 },
+  a: { name: 'a', age: 6 }
+}
+6 false
+1
+{ a: 1, d: [ 1, { z: 2 } ] }
+{ name: 'c', age: 1 } { name: 'c', age: 1 }
+{ next: 1, then: 2, length: 3 } [ 0, 1 ]
+6 { v: 6 }

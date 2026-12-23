@@ -139,7 +139,8 @@ impl<'a> Compiler<'a> {
     /// (`None` if it is computed): JavaScript looks as it runs.
     fn not_in_class(&self, c: usize, name: Option<&str>) -> bool {
         let k = &self.classes[c];
-        if k.generic.is_some() || k.object.is_some() || self.is_tuple(c) || self.is_match(Ty::Obj(c)) || self.record_value(Ty::Obj(c)).is_some() {
+        let shape = k.name.starts_with(super::infer::SHAPE);
+        if k.generic.is_some() || (k.object.is_some() && !shape) || self.is_tuple(c) || self.is_match(Ty::Obj(c)) || self.record_value(Ty::Obj(c)).is_some() {
             return false;
         }
         let Some(name) = name else { return true };
@@ -159,13 +160,26 @@ impl<'a> Compiler<'a> {
         if let Ty::Arr(_) = rest {
             return self.there(func, span, ty, "__noObject", &name.unwrap_or("0".into()), sets);
         }
+        if let Ty::Union(_) = rest {
+            // Objects of several types, which may not have it.
+            let unknown = self.unknown();
+            self.coerce(func, span, unknown, ty)?;
+            return Ok(unknown);
+        }
         let Ty::Obj(c) = rest else { return Ok(ty) };
         if self.not_in_class(c, name.as_deref()) {
             let unknown = self.unknown();
             self.coerce(func, span, unknown, ty)?;
             return Ok(unknown);
         }
-        let Some(name) = name else { return Ok(ty) };
+        let Some(name) = name else {
+            if rest != ty {
+                let unknown = self.unknown();
+                self.coerce(func, span, unknown, ty)?;
+                return Ok(unknown);
+            }
+            return Ok(ty);
+        };
         self.there(func, span, ty, "__noObject", &name, sets)
     }
 
@@ -183,7 +197,7 @@ impl<'a> Compiler<'a> {
             };
             return self.there(func, of.span(), ty, "__notIterable", &name, false);
         }
-        if let Ty::Union(_) = ty {
+        if matches!(ty, Ty::Union(_)) || matches!(ty, Ty::Obj(c) if self.classes[c].name.starts_with(super::infer::SHAPE)) {
             let unknown = self.unknown();
             self.coerce(func, of.span(), unknown, ty)?;
             return Ok(unknown);
@@ -229,6 +243,8 @@ impl<'a> Compiler<'a> {
         let array = if self.loose_arrays(func) { self.non_nullish(obj) } else { obj };
         let element = matches!((array, &m.prop), (Ty::Arr(_), ast::MemberProp::Computed(_)));
         let absent = matches!(self.non_nullish(obj), Ty::Obj(c) if self.not_in_class(c, field(&m.prop).as_deref()));
+        let rest = self.non_nullish(obj);
+        let absent = absent || rest != obj && self.record_value(rest).is_some();
         if !(self.is_unknown(obj) || ((element || absent) && self.loose_arrays(func))) {
             return Ok(None);
         }
@@ -571,7 +587,13 @@ impl<'a> Compiler<'a> {
         // The field that is read or stored, of the classes that have it.
         let place = name.strip_prefix("get.").or_else(|| name.strip_prefix("set."));
         let mut fields = Vec::new();
+        let mut without = Vec::new();
         for c in 0..self.classes.len() {
+            if let Some(p) = name.strip_prefix("get.").filter(|p| !super::infer::OF_ALL.contains(p)) {
+                if self.classes[c].name.starts_with(super::infer::SHAPE) && self.field(c, p).is_none() {
+                    without.push(c);
+                }
+            }
             match (self.method_of_any(c, name)?, place) {
                 (Some(m), _) => has.push((c, m)),
                 (None, Some(p)) if self.record_value(Ty::Obj(c)).is_some() => fields.push((c, p, None)),
@@ -579,7 +601,7 @@ impl<'a> Compiler<'a> {
                 _ => {}
             }
         }
-        if !has.is_empty() || !fields.is_empty() {
+        if !has.is_empty() || !fields.is_empty() || !without.is_empty() {
             func.emit(&format!("local.get $p_x\nref.test (ref $O)\nif\nlocal.get $p_x\nref.cast (ref $O)\nstruct.get $O 0{mask}\nlocal.set $id"));
             for (c, method) in has {
                 func.emit(&format!("local.get $id\ni32.const {c}\ni32.eq\nif"));
@@ -613,6 +635,10 @@ impl<'a> Compiler<'a> {
                 func.emit(&format!("local.get $id\ni32.const {c}\ni32.eq\nif\nlocal.get $p_x\nref.cast (ref ${})", self.cname(c)));
                 self.any_field(&mut func, c, p, at, name.starts_with("get."))?;
                 func.emit("end");
+            }
+            if !without.is_empty() {
+                let tests: Vec<String> = without.iter().map(|c| format!("local.get $id\ni32.const {c}\ni32.eq")).collect();
+                func.emit(&format!("{}{}\nif\nglobal.get $undef\nreturn\nend", tests.join("\n"), "\ni32.or".repeat(tests.len() - 1)));
             }
             func.emit("end");
         }

@@ -273,7 +273,7 @@ impl<'a> Compiler<'a> {
     fn copy_funcs(&self, out: &mut String, arrays: &[(usize, bool)], id: &str) {
         let count = self.classes.len();
         // Strings and numbers never change, and functions cannot be copied.
-        let plain = |ty: Ty| matches!(ty, Ty::Int | Ty::Num | Ty::Bool | Ty::Str | Ty::Null | Ty::Undef);
+        let plain = |ty: Ty| matches!(ty, Ty::Int | Ty::Num | Ty::Opt | Ty::Bool | Ty::Str | Ty::Null | Ty::Undef);
         let of = |a: usize, grows: bool| if grows { format!("$V{a}") } else { format!("$A{a}") };
 
         out.push_str("(func $v_flat (param $v anyref) (result i32)\n(local $id i32)\n");

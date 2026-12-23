@@ -757,6 +757,30 @@ fn js_console_values_matches_node() {
     run_file("js-console-values", "js");
 }
 
+/// JavaScript: object literals that keep their properties, and those that are used as dictionaries.
+#[test]
+fn js_shapes_matches_node() {
+    run_file("js-shapes", "js");
+}
+
+/// JavaScript: objects that are used as dictionaries.
+#[test]
+fn js_dictionaries_matches_node() {
+    run_file("js-dictionaries", "js");
+}
+
+/// JavaScript: patterns, and objects in classes, arrays and functions.
+#[test]
+fn js_patterns_matches_node() {
+    run_file("js-patterns", "js");
+}
+
+/// JavaScript: the characters of a string, and arguments of any type for its methods.
+#[test]
+fn js_chars_matches_node() {
+    run_file("js-chars", "js");
+}
+
 /// Functions with rest parameters where the type has none.
 #[test]
 fn rest_closures_match_node() {

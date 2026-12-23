@@ -208,7 +208,7 @@ impl Compiler<'_> {
         }
         // An argument left out, as the number the method uses for it.
         let num = |this: &mut Self, func: &mut Func, i: usize, absent: &str| match args.get(i) {
-            Some(a) => this.num_arg(func, a),
+            Some(a) => this.num_arg(func, a, absent),
             None => {
                 func.emit(&format!("f64.const {absent}"));
                 Ok(())
@@ -301,6 +301,10 @@ impl Compiler<'_> {
             match self.expr(func, &a.expr)? {
                 Ty::Int => {}
                 Ty::Num => func.emit("call $rt_toint32"),
+                t if self.is_unknown(t) => {
+                    self.library_call(func, a.expr_span(), "__valueToNumber", t, Vec::new(), None)?;
+                    func.emit("call $rt_toint32");
+                }
                 t => return self.err(a.expr_span(), format!("a code unit must be a number, not {}", self.tn(t))),
             }
             func.emit("i32.const 65535\ni32.and");
@@ -309,8 +313,18 @@ impl Compiler<'_> {
         Ok(Ty::Str)
     }
 
-    fn num_arg(&mut self, func: &mut Func, a: &ast::ExprOrSpread) -> R<()> {
+    /// A number; `absent` where the argument is `undefined`.
+    fn num_arg(&mut self, func: &mut Func, a: &ast::ExprOrSpread, absent: &str) -> R<()> {
         match self.expr(func, &a.expr)? {
+            t if self.is_unknown(t) => {
+                let x = match absent {
+                    "inf" => f64::INFINITY,
+                    n => n.parse().expect("it is a number"),
+                };
+                let or = ast::Expr::Lit(ast::Lit::Num(ast::Number { span: a.expr_span(), value: x, raw: None }));
+                let or = ast::ExprOrSpread { spread: None, expr: Box::new(or) };
+                self.library_call(func, a.expr_span(), "__numberOr", t, vec![or], None)?;
+            }
             Ty::Int => func.emit("f64.convert_i32_s"),
             Ty::Num => {}
             t => return self.err(a.expr_span(), format!("expected a number, not {}", self.tn(t))),
@@ -321,6 +335,7 @@ impl Compiler<'_> {
     fn str_arg(&mut self, func: &mut Func, a: &ast::ExprOrSpread) -> R<()> {
         match self.expr(func, &a.expr)? {
             Ty::Str => Ok(()),
+            t if self.is_unknown(t) => self.to_string(func, a.expr_span(), t),
             t => self.err(a.expr_span(), format!("expected a string, not {} (no conversion to string yet)", self.tn(t))),
         }
     }

@@ -315,6 +315,7 @@ impl<'a> Compiler<'a> {
                 }
             };
             let ty = this.expr(func, of)?;
+            let ty = this.holder(func, of, ty, &m.prop, true)?;
             let ty = this.accessor(func, m.span, ty, "__put", vec![arg(key.clone()), arg(right)])?;
             if !keep {
                 func.emit("drop");
@@ -553,7 +554,7 @@ impl<'a> Compiler<'a> {
             if let (Some(_), Some(key)) = (self.record_value(ty), key_of(&m.prop, m.span)) {
                 return self.accessor(func, u.span, ty, "__remove", vec![arg(key)]);
             }
-            if let (true, Some(key)) = (self.is_unknown(ty), key_of(&m.prop, m.span)) {
+            if let (true, Some(key)) = (self.is_unknown(ty) || self.loose_arrays(func), key_of(&m.prop, m.span)) {
                 let unknown = self.unknown();
                 self.coerce(func, u.span, unknown, ty)?;
                 self.any_method(func, u.span, "__remove", &[arg(key)])?;
@@ -641,7 +642,8 @@ impl<'a> Compiler<'a> {
     /// `Object.assign(to, ...)` where `to` is no record; `None` if it is one.
     fn assign_fields(&mut self, func: &mut Func, c: &ast::CallExpr) -> R<Option<Ty>> {
         let Some((to, from)) = c.args.split_first() else { return Ok(None) };
-        if let ast::Expr::Object(o) = strip(&to.expr) {
+        let javascript = self.loose_arrays(func);
+        if let (false, ast::Expr::Object(o)) = (javascript, strip(&to.expr)) {
             // A new object: `{ ...o, ...from }`.
             let mut types = Vec::new();
             for f in from {
@@ -655,10 +657,11 @@ impl<'a> Compiler<'a> {
             return self.expr(func, &ast::Expr::Object(o)).map(Some);
         }
         let ty = self.aside(func, &to.expr)?.0;
-        if self.loose_arrays(func) && self.record_value(ty).is_none() {
+        if javascript {
             let mut known = matches!(ty, Ty::Obj(_));
             for f in from {
-                known &= matches!(self.aside(func, &f.expr)?.0, Ty::Obj(_));
+                let f = self.aside(func, &f.expr)?.0;
+                known &= matches!(f, Ty::Obj(_)) && self.record_value(f).is_some() == self.record_value(ty).is_some();
             }
             if !known {
                 let got = self.expr(func, &to.expr)?;

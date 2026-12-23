@@ -114,6 +114,47 @@ impl Compiler<'_> {
         }
     }
 
+    /// `s[i] === "a"`, where the text has one code unit, without making a
+    /// string of the character; `false`, with no code, if it is not that.
+    pub(super) fn is_unit(&mut self, func: &mut Func, e: &ast::Expr, text: &ast::Expr) -> R<bool> {
+        let (ast::Expr::Member(m), ast::Expr::Lit(ast::Lit::Str(t))) = (super::strip(e), super::strip(text)) else { return Ok(false) };
+        let ast::MemberProp::Computed(c) = &m.prop else { return Ok(false) };
+        let text = t.value.to_string_lossy();
+        let mut units = text.encode_utf16();
+        let (Some(unit), None) = (units.next(), units.next()) else { return Ok(false) };
+        if self.aside(func, &m.obj)?.0 != Ty::Str || !self.element_is_number(func, &c.expr)? {
+            return Ok(false);
+        }
+        self.expr(func, &m.obj)?;
+        let s = func.temp(Ty::Str);
+        func.emit(&format!("local.set {s}"));
+        let (i, _) = self.element_index(func, &c.expr)?.expect("it is a number");
+        func.emit(&format!(
+            "local.get {i}\nlocal.get {s}\nstruct.get $S 0\ni32.lt_u\nif (result i32)\nlocal.get {s}\ncall $str_flat\nlocal.get {i}\narray.get_u $U\ni32.const {unit}\ni32.eq\nelse\ni32.const 0\nend"
+        ));
+        Ok(true)
+    }
+
+    /// `s[e]` with a string on the stack, in JavaScript: a string, or
+    /// undefined; `None` if `e` is not a number, with the string still there.
+    pub(super) fn char_read(&mut self, func: &mut Func, e: &ast::Expr) -> R<Option<Ty>> {
+        let s = func.temp(Ty::Str);
+        func.emit(&format!("local.set {s}"));
+        let Some((i, _)) = self.element_index(func, e)? else {
+            func.emit(&format!("local.get {s}"));
+            return Ok(None);
+        };
+        let ty = self.optional(Ty::Str);
+        self.use_str_fn("$str_sub");
+        func.emit(&format!(
+            "local.get {i}\nlocal.get {s}\nstruct.get $S 0\ni32.lt_u\nif (result {})\nlocal.get {s}\nlocal.get {i}\nlocal.get {i}\ni32.const 1\ni32.add\ncall $str_sub",
+            self.wt(ty)
+        ));
+        func.code.push_str(super::unions::to_union_code(Ty::Str));
+        func.emit(&format!("else\n{}\nend", self.undefined_of(ty)));
+        Ok(Some(ty))
+    }
+
     /// `a[e]` with an array of type `Ty::Arr(k)` on the stack; `None` if `e`
     /// is not a number, with the array still there.
     pub(super) fn element_read(&mut self, func: &mut Func, k: usize, e: &ast::Expr, missing: super::records::Missing) -> R<Option<Ty>> {

@@ -6,6 +6,11 @@
 //! given to a library, or stored in an object) has parameters that hold
 //! anything. A store or a call through a value that can be anything counts
 //! for the fields and methods of that name in every class.
+//!
+//! An object literal is a class of its own, a shape, which has no methods.
+//! Shapes that meet somewhere are one if they have the same properties in
+//! the same order. One that is used as a dictionary (it gets or loses
+//! properties, or is read by a key that is computed) is an object of `any`.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -21,6 +26,15 @@ pub(super) const NULL: u8 = 16;
 /// An array that a literal, `new Array` or `map` makes (`Set::arrays`).
 pub(super) const ARR: u8 = 32;
 pub(super) const ANY: u8 = 64;
+
+/// What every object has.
+pub(super) const OF_ALL: [&str; 12] = [
+    "__defineGetter__", "__defineSetter__", "__lookupGetter__", "__lookupSetter__", "__proto__", "constructor", "hasOwnProperty", "isPrototypeOf",
+    "propertyIsEnumerable", "toLocaleString", "toString", "valueOf",
+];
+
+/// Before the number in the name of an object literal's type.
+pub(super) const SHAPE: &str = "%o";
 
 /// The values that can be somewhere.
 #[derive(Clone, Default, PartialEq, Debug)]
@@ -62,8 +76,9 @@ enum Slot {
 
 #[derive(Clone)]
 struct Param {
-    /// The variable, unless it is a pattern or a rest parameter.
+    /// The variable or the pattern, unless it is a rest parameter.
     var: Option<u32>,
+    pattern: bool,
     default: bool,
 }
 
@@ -92,6 +107,8 @@ struct Class {
     set: HashSet<String>,
     /// Whether nothing can read `this` before the constructor is done.
     clean: bool,
+    /// The properties of an object literal, in order.
+    keys: Option<Vec<String>>,
 }
 
 #[derive(Default)]
@@ -106,6 +123,17 @@ pub(super) struct Infer {
     /// Arrays and classes whose values can be anywhere.
     loose_arrays: BTreeSet<u32>,
     loose_classes: BTreeSet<usize>,
+    /// Object literals by where they start, what shape each is one with, and
+    /// those that are dictionaries.
+    shape_at: HashMap<u32, usize>,
+    one_with: HashMap<usize, usize>,
+    dictionaries: BTreeSet<usize>,
+    /// Those whose literals have methods, or functions that the language
+    /// calls: they are objects with only the properties that are written.
+    odd: HashSet<usize>,
+    /// Object literals that are given to functions of the library, whose
+    /// parameters say what they are.
+    given: HashSet<u32>,
     this: Vec<Option<usize>>,
     /// The function each `return` is in, and whether its result is what is
     /// returned (not a promise or a generator).
@@ -189,7 +217,112 @@ impl Infer {
     }
 
     pub(super) fn class_name(&self, c: usize) -> &str {
-        &self.classes[c].name
+        &self.classes[self.one(c)].name
+    }
+
+    /// The names of the shapes, and what each property can hold.
+    pub(super) fn shapes(&self) -> Vec<(u32, &str, Vec<(&str, Set)>)> {
+        let of = |(at, c): (&u32, &usize)| {
+            let k = &self.classes[*c];
+            let is = self.one(*c) == *c && !self.dictionaries.contains(c);
+            let hold = |x: &String| self.slots.get(&Slot::Field(*c, x.clone())).cloned().unwrap_or_default();
+            is.then(|| (*at, &*k.name, k.keys.iter().flatten().map(|x| (&**x, hold(x))).collect()))
+        };
+        let mut all: Vec<_> = self.shape_at.iter().filter_map(of).collect();
+        all.sort_by_key(|s| s.0);
+        all
+    }
+
+    /// The name of the shape of the object literal at `at`, unless it is a
+    /// dictionary.
+    pub(super) fn shape(&self, at: u32) -> Option<&str> {
+        let c = self.one(*self.shape_at.get(&at)?);
+        (!self.given.contains(&at) && !self.dictionaries.contains(&c)).then(|| &*self.classes[c].name)
+    }
+
+    /// Whether the object literal at `at` makes a dictionary.
+    pub(super) fn makes_dictionary(&self, at: u32) -> bool {
+        !self.given.contains(&at) && self.shape_at.get(&at).is_some_and(|c| self.is_dictionary(*c) && !self.odd.contains(c))
+    }
+
+    /// Whether all literals that are one with `c` make dictionaries.
+    pub(super) fn all_dictionaries(&self, c: usize) -> bool {
+        let one = self.one(c);
+        self.shape_at.iter().filter(|(_, c)| self.one(**c) == one).all(|(at, _)| self.makes_dictionary(*at))
+    }
+
+    /// The arguments of `name(...)`, `name.member(...)` or `new name(...)`,
+    /// where the program declares no such name.
+    fn give(&mut self, name: &str, member: &str, args: &[ast::ExprOrSpread]) {
+        // These take values of any type.
+        const ANY_VALUE: [&str; 12] =
+            ["Map", "Set", "WeakMap", "WeakSet", "WeakRef", "Promise", "Object", "JSON", "console", "structuredClone", "Reflect", "Array"];
+        if ANY_VALUE.contains(&name) && (name, member) != ("Array", "from") {
+            return;
+        }
+        let mut literals = Literals(Vec::new());
+        args.iter().for_each(|a| literals.expr(&a.expr));
+        self.given.extend(literals.0);
+    }
+
+    pub(super) fn is_dictionary(&self, c: usize) -> bool {
+        self.dictionaries.contains(&self.one(c))
+    }
+
+    /// The shape that stands for all that `c` is one with; other classes are
+    /// themselves.
+    fn one(&self, mut c: usize) -> usize {
+        while let Some(o) = self.one_with.get(&c) {
+            c = *o;
+        }
+        c
+    }
+
+    fn is_shape(&self, c: usize) -> bool {
+        self.classes[c].keys.is_some()
+    }
+
+    /// Any code can have an object of class `c`.
+    fn loosen(&mut self, c: usize) {
+        let c = self.one(c);
+        self.changed |= self.loose_classes.insert(c);
+        if self.open && self.is_shape(c) {
+            self.dictionary(c);
+        }
+    }
+
+    fn dictionary(&mut self, c: usize) {
+        let c = self.one(c);
+        self.changed |= self.dictionaries.insert(c);
+    }
+
+    /// Whether what is stored in any value can be stored in a `c`.
+    fn reached(&self, c: usize, of: &Set) -> bool {
+        !self.is_shape(c) || self.one(c) == c && (self.loose_classes.contains(&c) || of.class.is_some_and(|o| self.one(o) == c))
+    }
+
+    /// Two shapes, or a shape and a class, that meet: what both are.
+    fn meet(&mut self, a: usize, b: usize) -> Option<usize> {
+        let (a, b) = (self.one(a), self.one(b));
+        if a == b {
+            return Some(a);
+        }
+        let dictionary = self.dictionaries.contains(&a) || self.dictionaries.contains(&b);
+        if !self.is_shape(a) || !self.is_shape(b) || !(dictionary || self.classes[a].keys == self.classes[b].keys) {
+            self.loosen(a);
+            self.loosen(b);
+            return None;
+        }
+        let (to, from) = (a.min(b), a.max(b));
+        self.one_with.insert(from, to);
+        if self.loose_classes.contains(&a) || self.loose_classes.contains(&b) {
+            self.loose_classes.insert(to);
+        }
+        if dictionary {
+            self.dictionaries.extend([from, to]);
+        }
+        self.changed = true;
+        Some(to)
     }
 
     /// The parameters and the result of the only function that `s` holds, if
@@ -200,7 +333,7 @@ impl Infer {
             return None;
         }
         let params = self.params.get(&f)?;
-        let of = |p: &Param| if p.default { None } else { p.var.map(|v| self.var(v)) };
+        let of = |p: &Param| if p.default || p.pattern { None } else { p.var.map(|v| self.var(v)) };
         Some((params.iter().map(of).collect::<Option<_>>()?, self.result(f)))
     }
 
@@ -215,7 +348,7 @@ impl Infer {
 
     /// `c` and the classes it extends.
     fn line(&self, c: usize) -> Vec<usize> {
-        let mut line = vec![c];
+        let mut line = vec![self.one(c)];
         while let Some(p) = self.parent(*line.last().expect("it starts with one")) {
             if line.contains(&p) {
                 break;
@@ -225,11 +358,18 @@ impl Infer {
         line
     }
 
-    fn union(&self, to: &mut Set, from: &Set) {
+    fn union(&mut self, to: &mut Set, from: &Set) {
         to.bits |= from.bits;
         to.fns.extend(&from.fns);
         to.arrays.extend(&from.arrays);
         to.class = match (to.class, from.class) {
+            (Some(a), Some(b)) if a != b && (self.is_shape(a) || self.is_shape(b)) => {
+                let both = self.meet(a, b);
+                if both.is_none() {
+                    to.bits |= ANY;
+                }
+                both
+            }
             (Some(a), Some(b)) if a != b => {
                 let other = self.line(b);
                 let common = self.line(a).into_iter().find(|c| other.contains(c));
@@ -241,7 +381,11 @@ impl Infer {
             (a, b) => a.or(b),
         };
         if to.bits & ANY != 0 {
-            to.class = None;
+            for c in [to.class.take(), from.class].into_iter().flatten() {
+                if self.is_shape(c) {
+                    self.loosen(c);
+                }
+            }
         }
     }
 
@@ -264,7 +408,7 @@ impl Infer {
             self.changed |= self.loose_arrays.insert(*a);
         }
         if let Some(c) = s.class {
-            self.changed |= self.loose_classes.insert(c);
+            self.loosen(c);
         }
     }
 
@@ -337,8 +481,14 @@ impl Infer {
             self.escape(&e);
         }
         for (slot, s) in self.slots.clone() {
-            if let Slot::Field(c, _) = slot {
-                if self.loose_classes.iter().any(|l| self.line(*l).contains(&c) || self.line(c).contains(l)) {
+            if let Slot::Field(c, x) = slot {
+                let one = self.one(c);
+                if one != c {
+                    self.same(Slot::Field(c, x.clone()), Slot::Field(one, x));
+                }
+                if self.dictionaries.contains(&one) {
+                    self.escape(&s);
+                } else if self.loose_classes.iter().any(|l| self.line(*l).contains(&c) || self.line(c).contains(l)) {
                     self.escape(&s);
                 }
             }
@@ -455,17 +605,26 @@ impl Infer {
                     if let ast::Pat::Ident(i) = &*a.left {
                         self.join(Slot::Var(i.id.span.lo.0), &v);
                     } else {
-                        self.escape(&v);
+                        self.join(Slot::Var(a.left.span().lo.0), &v);
                     }
                     (&*a.left, true)
                 }
                 p => (*p, false),
             };
-            let var = if let ast::Pat::Ident(i) = p { Some(i.id.span.lo.0) } else { None };
-            if var.is_none() {
-                self.bind_any(p);
-            }
-            all.push(Param { var, default });
+            let (var, pattern) = match p {
+                ast::Pat::Ident(i) => (Some(i.id.span.lo.0), false),
+                ast::Pat::Object(_) | ast::Pat::Array(_) => {
+                    let at = p.span().lo.0;
+                    let v = self.var(at);
+                    self.bind(p, &v);
+                    (Some(at), true)
+                }
+                p => {
+                    self.bind_any(p);
+                    (None, false)
+                }
+            };
+            all.push(Param { var, pattern, default });
         }
         self.params.insert(key, all);
         if !plain {
@@ -496,6 +655,122 @@ impl Infer {
         });
         self.this.pop();
         key
+    }
+
+    /// `v` goes into a pattern: what each name in it gets.
+    fn bind(&mut self, p: &ast::Pat, v: &Set) {
+        match p {
+            ast::Pat::Ident(i) => self.store_name(&i.id, v),
+            ast::Pat::Assign(a) => {
+                let v = self.or_default(v, &a.right);
+                self.bind(&a.left, &v);
+            }
+            ast::Pat::Expr(e) => match bare(e) {
+                ast::Expr::Ident(i) => self.store_name(i, v),
+                ast::Expr::Member(m) => self.store_member(m, v),
+                e => {
+                    self.eval(e);
+                    self.escape(v);
+                    self.write_all();
+                }
+            },
+            ast::Pat::Object(o) => {
+                self.join(Slot::Var(o.span.lo.0), v);
+                for p in &o.props {
+                    match p {
+                        ast::ObjectPatProp::KeyValue(kv) => {
+                            let v = match super::objects::prop_name(&kv.key) {
+                                Some(x) => self.read(v, &x),
+                                None => {
+                                    if let ast::PropName::Computed(k) = &kv.key {
+                                        self.eval(&k.expr);
+                                    }
+                                    self.escape(v);
+                                    self.keyed(v);
+                                    just(ANY)
+                                }
+                            };
+                            self.bind(&kv.value, &v);
+                        }
+                        ast::ObjectPatProp::Assign(a) => {
+                            let mut v = self.read(v, &a.key.sym);
+                            if let Some(e) = &a.value {
+                                v = self.or_default(&v, e);
+                            }
+                            self.store_name(&a.key.id, &v);
+                        }
+                        ast::ObjectPatProp::Rest(r) => {
+                            self.escape(v);
+                            self.bind(&r.arg, &just(ANY));
+                        }
+                    }
+                }
+            }
+            ast::Pat::Array(a) => {
+                self.join(Slot::Var(a.span.lo.0), v);
+                let each = self.element(v);
+                for p in a.elems.iter().flatten() {
+                    match p {
+                        ast::Pat::Rest(r) => {
+                            self.escape(v);
+                            self.bind(&r.arg, &just(ANY));
+                        }
+                        p => self.bind(p, &each),
+                    }
+                }
+            }
+            p => {
+                self.escape(v);
+                self.bind_any(p);
+            }
+        }
+    }
+
+    /// `v`, or what `e` is where that is undefined.
+    fn or_default(&mut self, v: &Set, e: &ast::Expr) -> Set {
+        let (mut v, d) = (v.clone(), self.eval(e));
+        v.bits &= !UNDEF;
+        self.union(&mut v, &d);
+        v
+    }
+
+    /// The properties of the objects that `v` is, if it is nothing else.
+    pub(super) fn fields_of(&self, v: &Set) -> Option<&HashSet<String>> {
+        let c = v.class.filter(|c| v.bits == 0 && v.fns.is_empty() && self.is_shape(*c) && !self.is_dictionary(*c))?;
+        Some(&self.classes[self.one(c)].fields)
+    }
+
+    /// Whether pattern `p` can take a `v` apart by its type: it asks only
+    /// for what is there. With `declares`, its names hold nothing else.
+    pub(super) fn fits(&self, p: &ast::Pat, v: &Set, declares: bool) -> bool {
+        let same = |i: &ast::Ident, v: &Set| {
+            let mut is = self.var(at(i));
+            let mut v = v.clone();
+            for s in [&mut is, &mut v] {
+                s.class = s.class.map(|c| self.one(c));
+            }
+            !declares || is == v
+        };
+        match p {
+            ast::Pat::Ident(i) => same(&i.id, v),
+            ast::Pat::Expr(_) => !declares,
+            ast::Pat::Object(o) => {
+                let Some(c) = v.class.filter(|c| self.is_shape(*c) && !self.is_dictionary(*c)) else { return false };
+                let field = |x: &str| self.classes[self.one(c)].fields.contains(x).then(|| self.slots.get(&Slot::Field(self.one(c), x.into())).cloned().unwrap_or_default());
+                v.bits & !(NULL | UNDEF) == 0
+                    && o.props.iter().all(|p| match p {
+                        ast::ObjectPatProp::KeyValue(kv) => super::objects::prop_name(&kv.key).and_then(|x| field(&x)).is_some_and(|f| self.fits(&kv.value, &f, declares)),
+                        ast::ObjectPatProp::Assign(a) => field(&a.key.sym).is_some_and(|f| (a.value.is_none() || f.bits & (UNDEF | ANY) == 0) && same(&a.key.id, &f)),
+                        ast::ObjectPatProp::Rest(_) => false,
+                    })
+            }
+            ast::Pat::Array(a) => {
+                let Some(mut each) = self.elements_of(v) else { return false };
+                each.bits |= UNDEF;
+                a.elems.iter().flatten().all(|p| self.fits(p, &each, declares))
+            }
+            _ => false,
+        }
     }
 
     /// All names of a pattern can hold anything.
@@ -571,6 +846,14 @@ impl Infer {
 
     /// `x` of a value that is read. Reading a method lets it escape.
     fn read(&mut self, of: &Set, x: &str) -> Set {
+        if self.only_dictionary(of) {
+            return just(ANY);
+        }
+        if let (Some(c), 0) = (of.class.filter(|c| self.is_shape(*c)), of.bits & !(NULL | UNDEF)) {
+            if self.owner(c, x).is_none() && !OF_ALL.contains(&x) {
+                return just(UNDEF);
+            }
+        }
         if let (Some(c), 0) = (of.class, of.bits & !(NULL | UNDEF)) {
             if !self.line(c).iter().any(|k| self.classes[*k].foreign) {
                 if let Some(o) = self.owner(c, x) {
@@ -594,7 +877,7 @@ impl Infer {
             return just(NUM);
         }
         for c in 0..self.classes.len() {
-            if let Some(s) = self.slots.get(&Slot::Field(c, x.into())).cloned() {
+            if let Some(s) = self.slots.get(&Slot::Field(c, x.into())).cloned().filter(|_| self.reached(c, of)) {
                 self.escape(&s);
             }
         }
@@ -610,6 +893,9 @@ impl Infer {
 
     fn write(&mut self, of: &Set, x: &str, v: &Set) {
         let v = self.kept(v);
+        if self.only_dictionary(of) {
+            return self.escape(&v);
+        }
         if let (Some(c), 0) = (of.class, of.bits & !(NULL | UNDEF)) {
             if let Some(o) = self.owner(c, x) {
                 return self.join(Slot::Field(o, x.into()), &v);
@@ -620,6 +906,12 @@ impl Infer {
         }
         self.escape(&v);
         for c in 0..self.classes.len() {
+            if !self.reached(c, of) {
+                continue;
+            }
+            if self.is_shape(c) && !self.classes[c].fields.contains(x) {
+                self.dictionary(c);
+            }
             if self.classes[c].fields.contains(x) {
                 if let Some(o) = self.owner(c, x) {
                     self.join(Slot::Field(o, x.into()), &v);
@@ -631,12 +923,32 @@ impl Infer {
         }
     }
 
+    /// Whether it is nothing but objects that are dictionaries, or not there.
+    fn only_dictionary(&self, of: &Set) -> bool {
+        of.bits & !(NULL | UNDEF) == 0 && of.fns.is_empty() && of.class.is_some_and(|c| self.is_dictionary(c))
+    }
+
+    /// `of[key]`, where the key is not a number, is read or stored. Gives
+    /// whether that is all there is to it.
+    fn keyed(&mut self, of: &Set) -> bool {
+        if let Some(c) = of.class.filter(|c| self.is_shape(*c)) {
+            self.dictionary(c);
+        }
+        self.only_dictionary(of)
+    }
+
     /// Anything can be stored in any field.
     fn write_all(&mut self) {
         for a in self.loose_arrays.clone() {
             self.join(Slot::Element(a), &just(ANY));
         }
         for c in 0..self.classes.len() {
+            if self.is_shape(c) {
+                if self.reached(c, &Set::default()) {
+                    self.dictionary(c);
+                }
+                continue;
+            }
             for x in self.classes[c].fields.clone() {
                 self.join(Slot::Field(c, x), &just(ANY));
             }
@@ -674,11 +986,17 @@ impl Infer {
         if let ast::Expr::Ident(i) = bare(&m.obj) {
             if self.lookup(&i.sym).is_none() {
                 let args = self.arguments(c);
+                self.give(&i.sym, name, c);
                 if &*i.sym == "console" {
                     // Prints them, and keeps none.
                     return just(UNDEF);
                 }
                 args.0.iter().for_each(|a| self.escape(a));
+                if let ("Object", "assign" | "defineProperty" | "defineProperties" | "freeze" | "seal", Some(to)) = (&*i.sym, name, args.0.first()) {
+                    if self.keyed(to) {
+                        return to.clone();
+                    }
+                }
                 return match (&*i.sym, name) {
                     ("Math", _) | ("Date" | "performance", "now") | ("Number", "parseInt" | "parseFloat") => just(NUM),
                     ("Number", "isInteger" | "isNaN" | "isFinite" | "isSafeInteger") | ("Array", "isArray") => just(BOOL),
@@ -729,6 +1047,10 @@ impl Infer {
             }
         }
         args.0.iter().for_each(|a| self.escape(a));
+        if of.class.is_some_and(|c| self.is_shape(c)) && of.bits & !(NULL | UNDEF) == 0 {
+            // Functions that are stored there are called by anyone.
+            return just(ANY);
+        }
         if of.class.is_some() || of.bits & ANY != 0 {
             let all: Vec<u32> = self.classes.iter().filter_map(|c| c.methods.get(name)).copied().collect();
             for f in all {
@@ -861,6 +1183,7 @@ impl Infer {
             }
             ast::Expr::Ident(i) if self.lookup(&i.sym).is_none() => {
                 let args = self.arguments(c);
+                self.give(&i.sym, "", c);
                 args.0.iter().for_each(|a| self.escape(a));
                 return just(match &*i.sym {
                     "Number" | "parseInt" | "parseFloat" => NUM,
@@ -930,7 +1253,13 @@ impl Infer {
             ast::MemberProp::Ident(p) => self.write(&of, &p.sym, v),
             ast::MemberProp::PrivateName(p) => self.write(&of, &format!("#{}", p.name), v),
             ast::MemberProp::Computed(k) => {
+                if let Some(x) = shape_key(&k.expr).filter(|_| of.class.is_some_and(|c| self.is_shape(c))) {
+                    return self.write(&of, &x, v);
+                }
                 let key = self.eval(&k.expr);
+                if self.keyed(&of) {
+                    return self.escape(v);
+                }
                 let number = key.class.is_none() && key.fns.is_empty() && key.bits & !(NUM | UNDEF) == 0;
                 self.put(&of, &if number { v.clone() } else { just(ANY) });
                 if !of.only_arrays() {
@@ -980,16 +1309,8 @@ impl Infer {
                 }
             }
             (p, from) => {
-                if let Some(e) = from {
-                    let v = self.eval(e);
-                    self.escape(&v);
-                }
-                self.bind_any(p);
-                let mut stores = Stores(Vec::new());
-                p.visit_with(&mut stores);
-                for m in stores.0 {
-                    self.store_member(&m, &just(ANY));
-                }
+                let v = from.map_or(just(UNDEF), |e| self.eval(e));
+                self.bind(p, &v);
             }
         }
     }
@@ -1044,10 +1365,35 @@ impl Infer {
                 }
                 self.made(a.span.lo.0, &all)
             }
+            ast::Expr::Object(o) if self.shape_at.contains_key(&o.span.lo.0) => {
+                let c = self.shape_at[&o.span.lo.0];
+                let known = o.props.len() == self.classes[c].fields.len();
+                if !known {
+                    o.visit_children_with(self);
+                }
+                for p in o.props.iter().filter(|_| known) {
+                    let ast::PropOrSpread::Prop(p) = p else { continue };
+                    let (x, v) = match &**p {
+                        ast::Prop::Shorthand(i) => (i.sym.to_string(), self.eval(&ast::Expr::Ident(i.clone()))),
+                        ast::Prop::KeyValue(kv) => (super::objects::prop_name(&kv.key).unwrap_or_default(), self.eval(&kv.value)),
+                        _ => continue,
+                    };
+                    let v = self.kept(&v);
+                    let one = self.one(c);
+                    self.join(Slot::Field(one, x), &v);
+                }
+                Set { class: Some(self.one(c)), ..Set::default() }
+            }
             ast::Expr::Unary(u) => {
                 let v = self.eval(&u.arg);
                 if let (ast::UnaryOp::Delete, ast::Expr::Member(m)) = (u.op, bare(&u.arg)) {
                     self.store_member(m, &just(UNDEF));
+                    let of = self.eval_object(&m.obj);
+                    for c in 0..self.classes.len() {
+                        if self.is_shape(c) && self.reached(c, &of) && (of.class.is_some() || of.bits & ANY != 0) {
+                            self.dictionary(c);
+                        }
+                    }
                 }
                 match u.op {
                     ast::UnaryOp::Minus | ast::UnaryOp::Plus | ast::UnaryOp::Tilde => just(NUM),
@@ -1130,6 +1476,11 @@ impl Infer {
                 let array = matches!(bare(&n.callee), ast::Expr::Ident(i) if &*i.sym == "Array" && self.lookup("Array").is_none());
                 if class.is_none() {
                     self.eval(&n.callee);
+                    if let ast::Expr::Ident(i) = bare(&n.callee) {
+                        if self.lookup(&i.sym).is_none() {
+                            self.give(&i.sym, "", n.args.as_deref().unwrap_or(&[]));
+                        }
+                    }
                 }
                 let args = self.arguments(n.args.as_deref().unwrap_or(&[]));
                 if array {
@@ -1159,7 +1510,17 @@ impl Infer {
                     ast::MemberProp::Ident(p) => self.read(&of, &p.sym),
                     ast::MemberProp::PrivateName(p) => self.read(&of, &format!("#{}", p.name)),
                     ast::MemberProp::Computed(k) => {
+                        if let Some(x) = shape_key(&k.expr).filter(|_| of.class.is_some_and(|c| self.is_shape(c))) {
+                            return self.read(&of, &x);
+                        }
                         let key = self.eval(&k.expr);
+                        let number = key.class.is_none() && key.fns.is_empty() && key.bits & !(NUM | UNDEF) == 0;
+                        if number && of.class.is_none() && of.fns.is_empty() && of.bits & STR != 0 && of.bits & !(STR | NULL | UNDEF) == 0 {
+                            return just(STR | UNDEF);
+                        }
+                        if self.keyed(&of) {
+                            return just(ANY);
+                        }
                         if of == Set::default() {
                             // Not known yet.
                             return of;
@@ -1385,7 +1746,7 @@ impl Visit for Infer {
     fn visit_for_of_stmt(&mut self, f: &ast::ForOfStmt) {
         let v = self.eval(&f.right);
         let each = if v.only_arrays() || v == Set::default() { self.element(&v) } else { just(ANY) };
-        if !v.only_arrays() || !matches!(&f.left, ast::ForHead::VarDecl(v) if matches!(v.decls[0].name, ast::Pat::Ident(_))) {
+        if !v.only_arrays() {
             self.escape(&v);
         }
         self.scopes.push(HashMap::new());
@@ -1438,17 +1799,11 @@ impl Infer {
                 for d in &v.decls {
                     match &d.name {
                         ast::Pat::Ident(i) => self.store_name(&i.id, each),
-                        p => self.bind_any(p),
+                        p => self.bind(p, each),
                     }
                 }
             }
-            ast::ForHead::Pat(p) => match &**p {
-                ast::Pat::Ident(i) => self.store_name(&i.id, each),
-                p => {
-                    self.bind_any(p);
-                    self.write_all();
-                }
-            },
+            ast::ForHead::Pat(p) => self.bind(p, each),
             ast::ForHead::UsingDecl(u) => u.decls.iter().for_each(|d| {
                 self.declare_pattern(&d.name, false);
                 self.bind_any(&d.name);
@@ -1462,6 +1817,76 @@ fn bare(e: &ast::Expr) -> &ast::Expr {
         ast::Expr::Paren(p) => bare(&p.expr),
         e => e,
     }
+}
+
+/// Where the object literals in an argument start.
+struct Literals(Vec<u32>);
+
+impl Literals {
+    fn expr(&mut self, e: &ast::Expr) {
+        match bare(e) {
+            ast::Expr::Object(o) => {
+                self.0.push(o.span.lo.0);
+                for p in &o.props {
+                    if let ast::PropOrSpread::Prop(p) = p {
+                        if let ast::Prop::KeyValue(kv) = &**p {
+                            self.expr(&kv.value);
+                        }
+                    }
+                }
+            }
+            ast::Expr::Array(a) => a.elems.iter().flatten().for_each(|e| self.expr(&e.expr)),
+            _ => {}
+        }
+    }
+}
+
+/// The name in `x["name"]`.
+fn shape_key(e: &ast::Expr) -> Option<String> {
+    let ast::Expr::Lit(ast::Lit::Str(s)) = bare(e) else { return None };
+    Some(s.value.to_string_lossy().into_owned())
+}
+
+/// Whether the language looks for property `x`, which is `p`, itself.
+fn special(x: &str, p: &ast::Prop) -> bool {
+    let calls = matches!(p, ast::Prop::KeyValue(kv) if matches!(bare(&kv.value), ast::Expr::Arrow(_)));
+    OF_ALL.contains(&x) || x == "toJSON" || (calls && matches!(x, "then" | "next" | "return" | "throw"))
+}
+
+/// Whether an object literal has no methods, no functions with a `this`, and
+/// nothing that the language calls.
+fn only_values(o: &ast::ObjectLit) -> bool {
+    o.props.iter().all(|p| match p {
+        ast::PropOrSpread::Spread(_) => true,
+        ast::PropOrSpread::Prop(p) => match &**p {
+            ast::Prop::Shorthand(_) => true,
+            ast::Prop::KeyValue(kv) => {
+                let symbol = matches!(&kv.key, ast::PropName::Computed(c) if matches!(&*c.expr, ast::Expr::Member(m) if matches!(&*m.obj, ast::Expr::Ident(i) if &*i.sym == "Symbol")));
+                !symbol && !member_name(&kv.key).is_some_and(|x| special(&x, p)) && !matches!(bare(&kv.value), ast::Expr::Fn(_))
+            }
+            _ => false,
+        },
+    })
+}
+
+/// The properties of an object literal whose objects can have a type; those
+/// of others are kept in a dictionary.
+fn shape_keys(o: &ast::ObjectLit) -> Option<Vec<String>> {
+    let mut keys = Vec::new();
+    for p in &o.props {
+        let ast::PropOrSpread::Prop(p) = p else { return None };
+        let x = match &**p {
+            ast::Prop::Shorthand(i) => i.sym.to_string(),
+            ast::Prop::KeyValue(kv) if !matches!(bare(&kv.value), ast::Expr::Fn(_)) => super::objects::prop_name(&kv.key)?,
+            _ => return None,
+        };
+        // Numbers come first.
+        if x == "length" || special(&x, p) || x.starts_with(|c: char| c.is_ascii_digit()) || keys.contains(&x) {
+            return None;
+        }
+        keys.push(x);
+    }
+    (keys.len() <= 64).then_some(keys)
 }
 
 /// Whether nothing runs after `s`.
@@ -1505,23 +1930,6 @@ impl Visit for Names {
     fn visit_prop_name(&mut self, _: &ast::PropName) {}
 }
 
-/// The members that a pattern sets.
-struct Stores(Vec<ast::MemberExpr>);
-
-impl Visit for Stores {
-    fn visit_pat(&mut self, p: &ast::Pat) {
-        match p {
-            ast::Pat::Expr(e) => {
-                if let ast::Expr::Member(m) = bare(e) {
-                    self.0.push(m.clone());
-                }
-            }
-            p => p.visit_children_with(self),
-        }
-    }
-    fn visit_expr(&mut self, _: &ast::Expr) {}
-}
-
 /// The patterns of `var` in a function, but not in functions inside, and
 /// whether each is in a statement that may not run.
 #[derive(Default)]
@@ -1560,6 +1968,22 @@ impl Visit for Vars {
 struct Collect<'a>(&'a mut Infer);
 
 impl Visit for Collect<'_> {
+    fn visit_object_lit(&mut self, o: &ast::ObjectLit) {
+        o.visit_children_with(self);
+        let (i, at) = (&mut *self.0, o.span.lo.0);
+        let id = i.classes.len();
+        let keys = shape_keys(o);
+        if keys.is_none() {
+            i.dictionaries.insert(id);
+        }
+        if !only_values(o) {
+            i.odd.insert(id);
+        }
+        let keys = keys.unwrap_or_default();
+        i.shape_at.insert(at, id);
+        i.classes.push(Class { name: format!("{SHAPE}{at}"), fields: keys.iter().cloned().collect(), keys: Some(keys), ..Class::default() });
+    }
+
     fn visit_class_decl(&mut self, c: &ast::ClassDecl) {
         c.visit_children_with(self);
         let mut k = Class { name: c.ident.sym.to_string(), clean: true, ..Class::default() };

@@ -1221,6 +1221,13 @@ impl<'a> Compiler<'a> {
         let key = self.member_path(func, m).map(|(k, _)| k);
         let obj = self.expr(func, &m.obj)?;
         let obj = self.holder(func, &m.obj, obj, &m.prop, false)?;
+        if let (true, Ty::Str, ast::MemberProp::Computed(c)) = (self.loose_arrays(func), obj, &m.prop) {
+            if let Some(ty) = self.char_read(func, &c.expr)? {
+                let unknown = self.unknown();
+                self.coerce(func, m.span, unknown, ty)?;
+                return Ok(unknown);
+            }
+        }
         if self.loose_arrays(func) && (self.is_unknown(obj) || obj.nullish() || matches!((obj, &m.prop), (Ty::Str, ast::MemberProp::Computed(_)))) {
             let unknown = self.unknown();
             self.coerce(func, m.span, unknown, obj)?;
