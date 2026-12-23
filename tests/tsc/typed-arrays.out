@@ -1,0 +1,63 @@
+Uint8Array(4) [ 88, 255, 3, 8 ] 4 343 8
+Float64Array(3) [ 1.5, 2.5, -0 ] 24 -0
+Uint8ClampedArray(5) [ 2, 2, 255, 0, 0 ]
+Float32Array(3) [
+  0.10000000149011612,
+  0.10000000149011612,
+  0.10000000149011612
+] false true
+Int8Array(3) [ 127, -128, -1 ] Int16Array(2) [ -25536, 1 ] Uint16Array(1) [ 65535 ] Int32Array(2) [ -2147483648, 5 ] Uint32Array(2) [ 4294967295, 3 ]
+Uint8Array(8) [
+  239, 190, 173, 222,
+    0,   0,   0,   0
+] Uint32Array(4) [ 0, 3735928559, 0, 0 ]
+deadbe01 aa00 446 48641 ArrayBuffer {
+  [Uint8Contents]: <00 00 00 00 01 be ad de 00 aa 00 00 00 00 00 00>,
+  [byteLength]: 16
+}
+Uint32Array(2) [ 1413754136, 1074340347 ] Uint8Array(8) [
+   24, 45, 68, 84,
+  251, 33,  9, 64
+] Uint16Array(4) [ 11544, 21572, 8699, 16393 ] Float32Array(2) [ 3370280550400, 2.1426990032196045 ]
+2
+-2
+2 16384
+1.25 -2.5 -2 -1 ArrayBuffer {
+  [Uint8Contents]: <00 3f f4 00 00 00 00 00 00 00 00 20 c0 00 ff fe>,
+  [byteLength]: 16
+}
+Int32Array(4) [ -1, 3, 5, 9 ] Int32Array(2) [ 3, 5 ] Int32Array(2) [ 5, 9 ] 3 false -1-3-5-9 Int32Array(4) [ -2, 6, 10, 18 ] Int32Array(2) [ 5, 9 ]
+16 9 9 undefined [ -1, 3, 5, 9 ] [ 0, 4, 6, 10 ] 9
+Int32Array(4) [ 8, 7, 8, 7 ] Int32Array(4) [ 8, 7, 8, 7 ] 8,7,8,7 8,7,8,7
+74
+Float64Array(6) [ -5, -0, 0, 3, Infinity, NaN ] Float64Array(3) [ 3, 2, 1 ]
+2 Uint8Array(0) [] Uint8Array(200) [
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0,
+  ... 100 more items
+] true 4
+RangeError: start offset of Uint32Array should be a multiple of 4
+RangeError: byte length of Uint32Array should be a multiple of 4
+RangeError: Offset is outside the bounds of the DataView
+RangeError: offset is out of bounds
+Uint8Array(14) [
+   97, 195, 169, 230,
+  151, 165, 240, 159,
+  152, 128, 239, 191,
+  189, 122
+] aé日😀�z �A�B�
+Int32Array(4) [ 8, 8, 2, 7 ] 7 9 9 2.5
+{ data: Uint8Array(2) [ 0, 12 ], n: 1 } none
+15 true ArrayBuffer { [Uint8Contents]: <00 00>, [byteLength]: 2 } Uint8Array(12) [
+    0,   0,  0,   0, 0,
+    0,   0, 32, 192, 0,
+  255, 254
+]
+11

@@ -239,6 +239,9 @@ impl<'a> Compiler<'a> {
         let mut inside = AssignedInside::default();
         body.visit_with(&mut inside);
         func.assigned_inside = inside.vars;
+        let mut typed: Vec<(String, Ty)> = func.scopes[0].iter().filter(|(n, l)| matches!(l.2, Slot::Param(_)) && !func.captured.contains(*n)).map(|(_, l)| (l.0.clone(), l.1)).collect();
+        typed.sort_by(|a, b| a.0.cmp(&b.0));
+        typed.iter().for_each(|(var, ty)| self.typed_mark(func, var, *ty));
         body.visit_with(&mut func.tested);
         let mut params: Vec<(String, String, Ty)> = func.scopes[0]
             .iter()
@@ -269,6 +272,7 @@ impl<'a> Compiler<'a> {
         if !func.captured.contains(name) {
             let wasm = func.declare(name, ty);
             func.emit(&format!("local.set {wasm}"));
+            self.typed_mark(func, &wasm, ty);
             return;
         }
         let b = self.box_type(ty);

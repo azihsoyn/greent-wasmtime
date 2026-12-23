@@ -41,6 +41,8 @@ impl<'a> Compiler<'a> {
             "__ownText" => ("$v_text", self.union_of(vec![Ty::Str, Ty::Null])),
             // What its `toJSON()` gives, or itself.
             "__ownJson" => ("$v_json", self.unknown()),
+            // The elements of a typed array or buffer, or itself.
+            "__ownItems" => ("$v_items", self.unknown()),
             _ => return Ok(None),
         };
         self.impure(func);
@@ -81,7 +83,7 @@ impl<'a> Compiler<'a> {
             return String::new();
         }
         let mut out = String::from(ANY);
-        let arrays: Vec<(usize, bool)> = (0..self.arrays.borrow().len()).map(|a| (a, self.grows(a))).collect();
+        let arrays: Vec<(usize, bool)> = (super::typed::STORES.len()..self.arrays.borrow().len()).map(|a| (a, self.grows(a))).collect();
         let of = |a: usize, grows: bool| if grows { format!("$V{a}") } else { format!("$A{a}") };
         // The class's number, of an object that is in `$v`.
         let mask = self.class_number().replace('\n', " ");
@@ -186,16 +188,23 @@ impl<'a> Compiler<'a> {
         });
         out.push_str("))\n(ref.null none))\n");
 
-        out.push_str("(func $v_json (param $v anyref) (result anyref)\n(local $id i32)\n(if (ref.test (ref $O) (local.get $v)) (then\n");
-        out.push_str(&id);
-        Self::by_number(&mut out, count, "(local.get $id)", &mut |c| match self.classes[c].methods.get("toJSON") {
-            Some((sig, d)) if sig.params.is_empty() && sig.ret != Ty::Void => {
-                let to = unions::to_union_code(sig.ret).replace('\n', " ");
-                format!("(return (call $m_{}_toJSON (ref.cast (ref ${}) (local.get $v))) {to})", self.classes[*d].name, self.cname(*d))
+        for (f, method) in [("$v_json", "toJSON"), ("$v_items", "__items")] {
+            let of = |c: usize| self.classes[c].methods.get(method).filter(|(sig, _)| sig.params.is_empty() && sig.ret != Ty::Void);
+            let _ = writeln!(out, "(func {f} (param $v anyref) (result anyref)\n(local $id i32)");
+            if (0..count).any(|c| of(c).is_some()) {
+                out.push_str("(if (ref.test (ref $O) (local.get $v)) (then\n");
+                out.push_str(&id);
+                Self::by_number(&mut out, count, "(local.get $id)", &mut |c| match of(c) {
+                    Some((sig, d)) => {
+                        let to = unions::to_union_code(sig.ret).replace('\n', " ");
+                        format!("(return (call $m_{}_{method} (ref.cast (ref ${}) (local.get $v))) {to})", self.classes[*d].name, self.cname(*d))
+                    }
+                    None => String::new(),
+                });
+                out.push_str("))\n");
             }
-            _ => String::new(),
-        });
-        out.push_str("))\n(local.get $v))\n");
+            out.push_str("(local.get $v))\n");
+        }
         out
     }
 }

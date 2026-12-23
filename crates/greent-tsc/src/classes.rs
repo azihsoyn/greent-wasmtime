@@ -72,6 +72,7 @@ impl<'a> Compiler<'a> {
             Ty::Null => "null".into(),
             Ty::Undef => "undefined".into(),
             Ty::Obj(c) => self.classes[c].shown.clone(),
+            Ty::Arr(a) if a < super::typed::STORES.len() => super::typed::STORES[a].0.into(),
             Ty::Arr(a) => format!("{}[]", self.tn(self.elem(a))),
             Ty::Str => "string".into(),
             Ty::Fn(f) => self.fn_type_name(f),
@@ -117,8 +118,9 @@ impl<'a> Compiler<'a> {
 
     pub(super) fn array(&self, elem: Ty) -> Ty {
         let mut arrays = self.arrays.borrow_mut();
-        let i = match arrays.iter().position(|t| *t == elem) {
-            Some(i) => i,
+        let own = super::typed::STORES.len();
+        let i = match arrays.iter().skip(own).position(|t| *t == elem) {
+            Some(i) => i + own,
             None => {
                 arrays.push(elem);
                 arrays.len() - 1
@@ -156,6 +158,10 @@ impl<'a> Compiler<'a> {
                 ast::TsEntityName::Ident(i) if r.type_params.is_none() => {
                     if let Some(t) = self.type_env.borrow().last().and_then(|env| env.get(&*i.sym).copied()) {
                         return Ok(t);
+                    }
+                    if let Some(k) = super::typed::STORES.iter().position(|s| *s.0 == *i.sym) {
+                        self.stores.set(true);
+                        return Ok(Ty::Arr(k));
                     }
                     self.alias(i, None).unwrap_or_else(|| self.class_named(i, None).map(Ty::Obj))
                 }
@@ -453,7 +459,11 @@ impl<'a> Compiler<'a> {
         out.push_str(&self.closure_type_defs());
         out.push_str(self.union_type_defs());
         for (i, e) in self.arrays.borrow().iter().enumerate() {
-            let _ = writeln!(out, "(type $A{i} (array (mut {})))", self.wt(*e));
+            match super::typed::STORES.get(i) {
+                Some(_) if !self.stores.get() => continue,
+                Some((_, t, _)) => _ = writeln!(out, "(type $A{i} (array (mut {t})))"),
+                None => _ = writeln!(out, "(type $A{i} (array (mut {})))", self.wt(*e)),
+            }
             if self.grows(i) {
                 let _ = writeln!(
                     out,
@@ -1031,7 +1041,7 @@ impl<'a> Compiler<'a> {
         if let (Some(value), false) = (self.record_value(obj), matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "__map")) {
             return self.record_read(func, m, obj, value, missing);
         }
-        if let (Ty::Obj(c), Some(name)) = (obj, field_name(&m.prop)) {
+        if let (Ty::Obj(c), Some(name), false) = (obj, field_name(&m.prop), self.is_typed(obj) && matches!(m.prop, ast::MemberProp::Computed(_))) {
             if let Some((idx, ty)) = self.field(c, &name) {
                 func.emit(&self.get_field(c, idx));
                 // What a generator returned: nothing if it had ended before.
@@ -1053,7 +1063,7 @@ impl<'a> Compiler<'a> {
                 let Some(key) = super::records::key_of(&m.prop, m.span) else { return self.err(m.span, "this property is not supported yet") };
                 self.library_call(func, m.span, "__property", obj, vec![super::records::arg(key)], None)
             }
-            (Ty::Obj(c), ast::MemberProp::Computed(_)) if Self::dynamic_key(m) => self.field_by_key(func, m, c, missing),
+            (Ty::Obj(c), ast::MemberProp::Computed(_)) if Self::dynamic_key(m) && !self.is_typed(obj) => self.field_by_key(func, m, c, missing),
             (Ty::Arr(k), ast::MemberProp::Computed(c)) if matches!(missing, Missing::Undefined | Missing::False | Missing::Flag) => {
                 let v = func.temp(obj);
                 func.emit(&format!("local.set {v}"));
@@ -1061,6 +1071,10 @@ impl<'a> Compiler<'a> {
                 let i = func.temp(Ty::Int);
                 func.emit(&format!("local.set {i}"));
                 Ok(self.element_or(func, k, &v, &i, missing))
+            }
+            (t, ast::MemberProp::Computed(c)) if self.is_typed(t) => {
+                let e = self.typed_element(func, t, &m.obj, &c.expr)?;
+                self.typed_get(func, m.span, &e, missing)
             }
             (Ty::Str, ast::MemberProp::Computed(c)) => {
                 // Past the end it is "", where JavaScript has undefined.
@@ -1098,7 +1112,7 @@ impl<'a> Compiler<'a> {
             }
             (Ty::Arr(k), ast::MemberProp::Computed(c)) => {
                 self.index(func, &c.expr)?;
-                func.emit(&format!("array.get $A{k}"));
+                func.emit(&format!("array.get{} $A{k}", if k < 2 { "_s" } else { "" }));
                 Ok(self.elem(k))
             }
             (Ty::Union(u), ast::MemberProp::Ident(p)) => match self.union_field(func, u, &p.sym) {
@@ -1255,11 +1269,13 @@ local.set $x
         let obj = self.expr_hint(func, &m.obj, hint)?;
         // `x[Symbol.iterator]()` of what is not a class of the library.
         let values = ast::IdentName::new("values".into(), p.span);
+        let one = ast::IdentName::new("reduce1".into(), p.span);
         let p = match obj {
             Ty::Arr(_) | Ty::Str if &*p.sym == "@iterator" => &values,
             Ty::Obj(cid) if &*p.sym == "@iterator" && self.field(cid, "@iterator").is_none() && !self.classes[cid].methods.contains_key("@iterator") && self.iterated(obj).is_some() => {
                 return Ok(obj);
             }
+            _ if &*p.sym == "reduce" && c.args.len() == 1 && self.is_typed(obj) => &one,
             _ => p,
         };
         if let Ty::Arr(k) = obj {
@@ -1487,7 +1503,7 @@ local.set $x
             Place::Var(v) => Self::get(func, v),
             Place::Field { obj, get, .. } => func.emit(&format!("{obj}\n{get}")),
             Place::Elem { arr, ty, index } => {
-                func.emit(&format!("{arr}\n{index}\narray.get ${ty}"))
+                func.emit(&format!("{arr}\n{index}\narray.get{} ${ty}", if matches!(&**ty, "A0" | "A1") { "_s" } else { "" }))
             }
         }
     }
