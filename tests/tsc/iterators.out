@@ -1,0 +1,24 @@
+3
+4
+2
+1
+2
+3
+a
+b
+[ 0, 1, 4 ]
+got inner
+{ value: 1, done: false } { value: 2, done: false } { value: 'end', done: true } { value: undefined, done: true }
+f
+{ value: 1, done: false } { value: 2, done: false } { value: 5, done: true } { value: undefined, done: true }
+f
+{ value: 1, done: false } { value: 2, done: false } { value: 9, done: true } { value: undefined, done: true }
+boom
+{ value: undefined, done: true }
+early
+56
+[ 0, 1, 2, '0,1,2' ]
+[ 1, 3, 4 ]
+[ '1x', 'after 1', '2x', '2y', 'after 2' ]
+[ 1, 2, 'h', 'i', 1 ]
+[ 1 ]

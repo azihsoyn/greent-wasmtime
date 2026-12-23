@@ -289,7 +289,7 @@ impl<'a> Compiler<'a> {
     pub(super) fn closure(&mut self, func: &mut Func, e: &ast::Expr, hint: Option<Ty>) -> R<Ty> {
         let (span, pats, body, ret_ann): (Span, Vec<&ast::Pat>, Body, _) = match e {
             ast::Expr::Arrow(a) => {
-                if a.is_async || a.is_generator {
+                if a.is_async {
                     return self.err(a.span, "async functions and generators are not supported yet");
                 }
                 let body = match &*a.body {
@@ -375,6 +375,8 @@ impl<'a> Compiler<'a> {
             _ => None,
         };
 
+        // The body of a generator (`resume.rs`).
+        let resumable = matches!(e, ast::Expr::Arrow(a) if a.is_generator);
         let n = self.closure_types.len();
         self.closure_types.push(String::new());
         let name = format!("cl{n}");
@@ -400,6 +402,9 @@ impl<'a> Compiler<'a> {
                 inner.code.push_str(&format!("local.get $envc\nstruct.get $C{n} {}\nlocal.set $this\n", caps.len() + 1));
             }
             inner.inits_done = true;
+            if resumable {
+                inner.resume = Some(super::resume::Resume::new(inner.raw_locals.len()));
+            }
             (inner, wasm_params)
         };
         // A block without a return type: the type of its first `return`,
@@ -419,9 +424,7 @@ impl<'a> Compiler<'a> {
             Body::Block(b) => {
                 self.begin_body(&mut inner, &b.stmts[..]);
                 inner.scopes.push(Default::default());
-                for s in &b.stmts {
-                    self.stmt(&mut inner, s)?;
-                }
+                self.stmts(&mut inner, &b.stmts)?;
                 self.fall_off(&mut inner);
                 inner.ret
             }
@@ -453,6 +456,8 @@ impl<'a> Compiler<'a> {
         };
         let sig = Sig { params: params.iter().map(|(_, t)| *t).collect(), ret, rest, infer: false };
         let Ty::Fn(f) = self.fn_type(sig) else { unreachable!() };
+        let first = caps.len() + this.is_some() as usize + 1;
+        let (kept, zeros) = if resumable { self.finish_resumable(&mut inner, n, first) } else { Default::default() };
         // The environment, once the closure's type is known.
         inner.code.insert_str(0, &format!("local.get $env\nref.cast (ref $C{n})\nlocal.set $envc\n"));
         wasm_params[0].1 = Ty::Fn(f);
@@ -465,6 +470,7 @@ impl<'a> Compiler<'a> {
         if let Some(c) = this {
             let _ = write!(fields, " (field {})", self.wt(Ty::Obj(c)));
         }
+        fields.push_str(&kept);
         fields.push_str(")))\n");
         self.closure_types[n] = fields;
 
@@ -477,6 +483,7 @@ impl<'a> Compiler<'a> {
         if this.is_some() {
             func.emit(&format!("local.get {this_local}"));
         }
+        func.code.push_str(&zeros);
         func.emit(&format!("struct.new $C{n}"));
         Ok(Ty::Fn(f))
     }

@@ -282,3 +282,27 @@ fn records_match_node() {
 fn json_matches_node() {
     run("json");
 }
+
+/// Generators: `next(x)`, `return`, `throw`, and leaving a `for...of`.
+#[test]
+fn generators_match_node() {
+    run("generators");
+}
+
+/// `yield` in branches, loops, `switch`, expressions and recursion.
+#[test]
+fn generator_flow_matches_node() {
+    run("generator-flow");
+}
+
+/// `Iterable` parameters, and classes and literals with an iterator.
+#[test]
+fn iterables_match_node() {
+    run("iterables");
+}
+
+/// Objects with their own `next()`, and generators in `try` and closures.
+#[test]
+fn iterators_match_node() {
+    run("iterators");
+}

@@ -200,6 +200,13 @@ impl File {
                 }
             }
             ast::Pat::Array(a) => {
+                let rest = matches!(a.elems.last(), Some(Some(ast::Pat::Rest(_))));
+                let from = match from {
+                    from @ ast::Expr::Array(_) => from,
+                    // Of something else that can be iterated, an array of
+                    // what the pattern takes (`Compiler::firsts`).
+                    from => call(ident("__firsts", span), vec![from, number(if rest { -1.0 } else { a.elems.len() as f64 }, span)], span),
+                };
                 let from = self.simple(from, span, out);
                 for (i, p) in a.elems.into_iter().enumerate() {
                     let Some(p) = p else { continue };

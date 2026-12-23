@@ -1,0 +1,16 @@
+1 3 4 5 7 8 9
+1 3
+3 4
+4 5
+5 7
+7 8
+8 9
+zero,one,end
+one,end
+two,twotwo,more,end
+more,end
+10,20,21,50,51,52,-1,-2,2,100,200
+a,b 1,2
+1
+b
+true
