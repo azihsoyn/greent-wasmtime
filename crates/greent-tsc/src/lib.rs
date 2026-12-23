@@ -145,7 +145,7 @@ pub fn compile_to_wat(filename: &str, source: &str) -> Result<String, String> {
             boxes: RefCell::new(Vec::new()),
             closure_types: Vec::new(),
             lifted: Vec::new(),
-            fn_values: BTreeSet::new(),
+            fn_table: Vec::new(),
             unions: RefCell::new(Vec::new()),
             generics: HashMap::new(),
             decls: HashMap::new(),
@@ -222,11 +222,11 @@ struct Compiler<'a> {
     /// variables (`closures.rs`).
     fn_types: RefCell<Vec<Sig>>,
     boxes: RefCell<Vec<Ty>>,
-    /// Each closure's struct type, its function, and the top-level
-    /// functions used as values.
+    /// Each closure's struct type, the functions they add, and the names of
+    /// the functions that closures call by number.
     closure_types: Vec<String>,
     lifted: Vec<String>,
-    fn_values: BTreeSet<String>,
+    fn_table: Vec<String>,
     /// Each union type's members (`unions.rs`).
     unions: RefCell<Vec<Vec<Ty>>>,
     /// Generic functions, the instances asked for (name and type
@@ -2103,6 +2103,20 @@ mod tests {
         )
         .unwrap();
         assert!(wat.contains("(type $C_T (sub final (struct (field i32) (field (mut i32)) (field (mut f64)) (field (mut f64)))))"), "{wat}");
+    }
+
+    #[test]
+    fn closures_hold_a_function_number() {
+        let wat = super::compile_to_wat(
+            "t.ts",
+            "function one(x: number): number { return 1; } function call(f: (x: number) => number): number { return f(2); }
+             console.log(call(one) + call((x) => x) + call(one));",
+        )
+        .unwrap();
+        assert!(wat.contains("(table $fns funcref (elem $fv_one $cl0))"), "{wat}");
+        assert!(!wat.contains("call_ref"), "{wat}");
+        // A function type that no closure has.
+        ok("function call(f: (x: number) => number): number { return f(2); }");
     }
 
     #[test]

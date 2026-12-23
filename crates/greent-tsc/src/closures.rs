@@ -1,7 +1,10 @@
 //! Closures: arrow functions and function expressions as values.
 //!
-//! A function type `(a: A) => R` is a struct `$FN{i}` holding a `(ref
-//! $FT{i})`, whose first parameter is the closure itself. A closure made at
+//! A function type `(a: A) => R` is a struct `$FN{i}` holding the number of a
+//! function of type `$FT{i}` in the table `$fns`, whose first parameter is the
+//! closure itself. The number rather than a function reference: calls through
+//! the table are faster, and a shared struct could hold a reference only to a
+//! shared function. A closure made at
 //! one place is a subtype `$C{n}` with one more field per variable it
 //! captures, and `this` last if it uses it. A captured variable lives in a
 //! cell, a `$B{b}` struct of one mutable field, in the function that declares
@@ -343,7 +346,7 @@ impl<'a> Compiler<'a> {
         wasm_params[0].1 = Ty::Fn(f);
         self.lifted.push(self.render(&format!("(type $FT{f})"), &name, &wasm_params, &inner));
 
-        let mut fields = format!("(type $C{n} (sub final $FN{f} (struct (field (ref $FT{f}))");
+        let mut fields = format!("(type $C{n} (sub final $FN{f} (struct (field i32)");
         for (_, _, _, b) in &caps {
             let _ = write!(fields, " (field (ref null $B{b}))");
         }
@@ -354,7 +357,8 @@ impl<'a> Compiler<'a> {
         self.closure_types[n] = fields;
 
         self.impure(func);
-        func.emit(&format!("ref.func ${name}"));
+        let number = self.fn_number(format!("${name}"));
+        func.emit(&format!("i32.const {number}"));
         for (_, cell, _, _) in &caps {
             func.emit(&format!("local.get {cell}"));
         }
@@ -369,7 +373,8 @@ impl<'a> Compiler<'a> {
     pub(super) fn fn_value(&mut self, func: &mut Func, name: &str) -> Ty {
         let sig = self.fns[name].clone();
         let Ty::Fn(f) = self.fn_type(sig.clone()) else { unreachable!() };
-        if self.fn_values.insert(name.to_string()) {
+        let wrapper = format!("$fv_{name}");
+        if !self.fn_table.contains(&wrapper) {
             let mut out = format!("(func $fv_{name} (type $FT{f}) (param $env (ref null $FN{f}))");
             for (k, t) in sig.params.iter().enumerate() {
                 let _ = write!(out, " (param $a{k} {})", self.wt(*t));
@@ -386,8 +391,17 @@ impl<'a> Compiler<'a> {
             self.lifted.push(out);
         }
         self.impure(func);
-        func.emit(&format!("ref.func $fv_{name}\nstruct.new $FN{f}"));
+        let number = self.fn_number(wrapper);
+        func.emit(&format!("i32.const {number}\nstruct.new $FN{f}"));
         Ty::Fn(f)
+    }
+
+    /// The number of the function `wasm_name` in the table `$fns`.
+    fn fn_number(&mut self, wasm_name: String) -> usize {
+        self.fn_table.iter().position(|f| *f == wasm_name).unwrap_or_else(|| {
+            self.fn_table.push(wasm_name);
+            self.fn_table.len() - 1
+        })
     }
 
     /// Calls the closure of type `$FN{f}` whose code (pushing it) is `callee`.
@@ -407,7 +421,7 @@ impl<'a> Compiler<'a> {
             let got = self.expr_hint(func, &a.expr, Some(*want))?;
             self.coerce(func, a.span(), *want, got)?;
         }
-        func.emit(&format!("local.get {t}\nstruct.get $FN{f} 0\ncall_ref $FT{f}"));
+        func.emit(&format!("local.get {t}\nstruct.get $FN{f} 0\ncall_indirect $fns (type $FT{f})"));
         self.impure(func);
         Ok(sig.ret)
     }
@@ -416,7 +430,7 @@ impl<'a> Compiler<'a> {
     pub(super) fn closure_type_defs(&self) -> String {
         let mut out = String::new();
         for (i, sig) in self.fn_types.borrow().iter().enumerate() {
-            let _ = writeln!(out, "(type $FN{i} (sub (struct (field (ref $FT{i})))))");
+            let _ = writeln!(out, "(type $FN{i} (sub (struct (field i32))))");
             let _ = write!(out, "(type $FT{i} (func (param (ref null $FN{i}))");
             for p in &sig.params {
                 let _ = write!(out, " (param {})", self.wt(*p));
@@ -435,15 +449,11 @@ impl<'a> Compiler<'a> {
         out
     }
 
-    /// The closures' functions, and their `ref.func` declaration.
+    /// The closures' functions, and the table that calls go through.
     pub(super) fn closure_funcs(&self) -> String {
         let mut out = self.lifted.concat();
-        let names: Vec<String> = (0..self.closure_types.len())
-            .map(|n| format!("$cl{n}"))
-            .chain(self.fn_values.iter().map(|f| format!("$fv_{f}")))
-            .collect();
-        if !names.is_empty() {
-            let _ = writeln!(out, "(elem declare func {})", names.join(" "));
+        if !self.fn_types.borrow().is_empty() {
+            let _ = writeln!(out, "(table $fns funcref (elem {}))", self.fn_table.join(" "));
         }
         out
     }

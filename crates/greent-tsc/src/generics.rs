@@ -2,7 +2,7 @@
 //! and `id<string>` are two functions. The type arguments are given, or
 //! inferred from the arguments' types, closures last.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 
 use swc_common::{Span, Spanned};
 use swc_ecma_ast as ast;
@@ -14,7 +14,7 @@ use super::{Compiler, Func, R, Sig, Ty};
 struct Snapshot {
     lifted: usize,
     closure_types: usize,
-    fn_values: BTreeSet<String>,
+    fn_table: usize,
 }
 
 impl<'a> Compiler<'a> {
@@ -77,7 +77,7 @@ impl<'a> Compiler<'a> {
         let snap = Snapshot {
             lifted: self.lifted.len(),
             closure_types: self.closure_types.len(),
-            fn_values: self.fn_values.clone(),
+            fn_table: self.fn_table.len(),
         };
         let pairs: Vec<(&ast::Param, &ast::ExprOrSpread)> = f.params.iter().zip(&c.args).collect();
         let is_closure = |a: &ast::ExprOrSpread| matches!(super::strip(&a.expr), ast::Expr::Arrow(_) | ast::Expr::Fn(_));
@@ -135,7 +135,7 @@ impl<'a> Compiler<'a> {
         }
         self.lifted.truncate(snap.lifted);
         self.closure_types.truncate(snap.closure_types);
-        self.fn_values = snap.fn_values;
+        self.fn_table.truncate(snap.fn_table);
         result
     }
 
