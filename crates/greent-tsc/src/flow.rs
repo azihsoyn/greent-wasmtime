@@ -294,7 +294,7 @@ impl<'a> Compiler<'a> {
     /// gives if it is not one with elements.
     pub(super) fn firsts(&mut self, func: &mut Func, c: &ast::CallExpr) -> R<Ty> {
         let ty = self.expr(func, &c.args[0].expr)?;
-        if self.iterated(ty).is_none() {
+        if self.iterated(ty).is_none() || self.is_match(ty) {
             return Ok(ty);
         }
         self.library_call(func, c.span, "__iter_firsts", ty, vec![c.args[1].clone()], None)

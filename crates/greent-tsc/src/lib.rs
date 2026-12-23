@@ -44,6 +44,7 @@ mod modules;
 mod narrow;
 mod numstr;
 mod objects;
+mod patterns;
 mod pow10;
 mod records;
 mod resume;
@@ -176,6 +177,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) 
             class_ids: HashMap::new(),
             arrays: RefCell::new(vec![Ty::Int, Ty::Int, Ty::Int, Ty::Num]),
             stores: Cell::new(false),
+            patterns: patterns::Literals::of(module),
             dispatch: BTreeSet::new(),
             lits: Vec::new(),
             str_fns: BTreeSet::new(),
@@ -310,6 +312,8 @@ struct Compiler<'a> {
     class_ids: HashMap<String, usize>,
     /// Element types of the array types in use; `Ty::Arr(i)` is `$A<i>`.
     arrays: RefCell<Vec<Ty>>,
+    /// The variables that hold a literal pattern.
+    patterns: patterns::Literals,
     /// Whether the first of them, those of typed arrays, are used.
     stores: Cell<bool>,
     /// (class, method) calls that need `$d_<class>_<method>`, which picks

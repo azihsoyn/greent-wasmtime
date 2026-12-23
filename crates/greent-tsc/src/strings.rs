@@ -186,6 +186,9 @@ impl Compiler<'_> {
             func.emit("call $str_code");
             return Ok(Ty::Num);
         }
+        if let Some(ty) = self.pattern_method(func, c, name)? {
+            return Ok(ty);
+        }
         let (min, max) = match method {
             "charAt" | "repeat" => (1, 1),
             "slice" | "substring" => (0, 2),

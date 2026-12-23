@@ -348,3 +348,27 @@ fn typed_arrays_match_node() {
 fn typed_array_views_match_node() {
     run("typed-array-views");
 }
+
+/// Regular expressions: matching, groups, the string methods, printing.
+#[test]
+fn regexp_matches_node() {
+    run("regexp");
+}
+
+/// Patterns in fields and unions, and functions that `replace` calls.
+#[test]
+fn regexp_uses_match_node() {
+    run("regexp-uses");
+}
+
+/// Random patterns on random strings.
+#[test]
+fn random_regexps_match_node() {
+    run("regexp-random");
+}
+
+/// What `a?.b` in a condition says of `a.b`.
+#[test]
+fn optional_narrowing_matches_node() {
+    run("optional-narrowing");
+}

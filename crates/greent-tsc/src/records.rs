@@ -83,7 +83,7 @@ pub(super) fn index_signature(members: &[ast::TsTypeElement]) -> Option<&ast::Ts
     }
 }
 
-/// The variables that code compares with `undefined` or `null`, and those it
+/// The variables that code compares with `undefined` (or `== null`), and those it
 /// has as conditions: a variable that starts as `r[k]` may then hold
 /// `undefined`, though TypeScript gives it the type of the values.
 #[derive(Clone, Default)]
@@ -126,8 +126,12 @@ impl Visit for Tested {
     }
 
     fn visit_bin_expr(&mut self, b: &ast::BinExpr) {
-        if let Some((x, ..)) = super::values::nullish_test(b) {
-            self.compare(x);
+        if let Some((x, _, _, undefined)) = super::values::nullish_test(b) {
+            // `x !== null` alone says nothing of `undefined`: after it, `x`
+            // has the type without null.
+            if undefined {
+                self.compare(x);
+            }
         } else if let Some((x, name, _)) = super::unions::typeof_test(b) {
             if name == "undefined" {
                 self.compare(x);

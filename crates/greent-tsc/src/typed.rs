@@ -12,7 +12,13 @@ use super::{bit_op, bitwise, strip, Compiler, Func, Slot, Ty, R};
 
 /// The WebAssembly arrays that only the library uses, as the first of
 /// `Compiler::arrays`: name, storage type, and `ArrayBuffer`'s field.
-pub(super) const STORES: [(&str, &str, &str); 4] = [("__I8", "i8", "b1"), ("__I16", "i16", "b2"), ("__I32", "i32", "b4"), ("__F64", "f64", "b8")];
+pub(super) const STORES: [(&str, &str, &str); 4] = [("__I8", "i8", "b1"), ("__I16", "", "b2"), ("__I32", "i32", "b4"), ("__F64", "f64", "b8")];
+
+/// The WebAssembly type of array type `k`. `__I16` is that of the characters
+/// of strings.
+pub(super) fn array_name(k: usize) -> String {
+    if k == 1 { "$U".into() } else { format!("$A{k}") }
+}
 
 /// A class: its store, and what follows a read and goes before a write of it.
 struct Kind {
@@ -30,8 +36,8 @@ const KINDS: [Kind; 9] = [
     kind("Int8Array", 0, "array.get_s $A0", ""),
     kind("Uint8Array", 0, "array.get_u $A0", ""),
     kind("Uint8ClampedArray", 0, "array.get_u $A0", ""),
-    kind("Int16Array", 1, "array.get_s $A1", ""),
-    kind("Uint16Array", 1, "array.get_u $A1", ""),
+    kind("Int16Array", 1, "array.get_s $U", ""),
+    kind("Uint16Array", 1, "array.get_u $U", ""),
     kind("Int32Array", 2, "array.get $A2", ""),
     kind("Uint32Array", 2, "array.get $A2\nf64.convert_i32_u", ""),
     kind("Float32Array", 2, "array.get $A2\nf32.reinterpret_i32\nf64.promote_f32", "f32.demote_f64\ni32.reinterpret_f32"),
@@ -143,7 +149,7 @@ impl<'a> Compiler<'a> {
         }
         let data = format!("{var}.data");
         if !func.raw_locals.iter().any(|(l, _)| *l == data) {
-            func.raw_locals.push((data, format!("(ref null $A{})", KINDS[kind].store)));
+            func.raw_locals.push((data, format!("(ref null {})", array_name(KINDS[kind].store))));
             for f in ["start", "direct"] {
                 func.raw_locals.push((format!("{var}.{f}"), "i32".into()));
             }
@@ -292,7 +298,7 @@ impl<'a> Compiler<'a> {
         if !k.write.is_empty() {
             func.emit(k.write);
         }
-        func.emit(&format!("array.set $A{}\nelse\nlocal.get {}", k.store, e.of));
+        func.emit(&format!("array.set {}\nelse\nlocal.get {}", array_name(k.store), e.of));
         if self.typed_call(func, span, e, "__put", Some((&v, ty)))? != Ty::Void {
             func.emit("drop");
         }
@@ -369,9 +375,24 @@ impl<'a> Compiler<'a> {
     pub(super) fn store_call(&mut self, func: &mut Func, c: &ast::CallExpr, name: &str) -> R<Option<Ty>> {
         if let Some(k) = STORES.iter().position(|s| s.0 == name) {
             self.operand32(func, &c.args[0].expr)?;
-            func.emit(&format!("array.new_default $A{k}"));
+            func.emit(&format!("array.new_default {}", array_name(k)));
             self.impure(func);
             return Ok(Some(Ty::Arr(k)));
+        }
+        if name == "__units" {
+            // The characters of a string, not to be written to.
+            let ty = self.expr(func, &c.args[0].expr)?;
+            self.coerce(func, c.span, Ty::Str, ty)?;
+            func.emit("call $str_flat");
+            return Ok(Some(Ty::Arr(1)));
+        }
+        if name == "__ofUnits" {
+            // The string of all of these characters.
+            let u = func.temp(Ty::Arr(1));
+            let ty = self.expr(func, &c.args[0].expr)?;
+            self.check(c.span, Ty::Arr(1), ty)?;
+            func.emit(&format!("local.tee {u}\narray.len\nlocal.get {u}\nref.null none\nref.null none\nstruct.new $S"));
+            return Ok(Some(Ty::Str));
         }
         if !matches!(name, "__copy" | "__fill") {
             return Ok(None);
@@ -392,7 +413,7 @@ impl<'a> Compiler<'a> {
                 _ => self.operand32(func, &a.expr)?,
             }
         }
-        func.emit(&if name == "__copy" { format!("array.copy $A{store} $A{store}") } else { format!("array.fill $A{store}") });
+        func.emit(&if name == "__copy" { format!("array.copy {0} {0}", array_name(store)) } else { format!("array.fill {}", array_name(store)) });
         Ok(Some(Ty::Void))
     }
 }
