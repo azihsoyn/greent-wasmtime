@@ -115,8 +115,13 @@ impl<'a> Compiler<'a> {
 
     /// `(a: A) => R` as a type.
     pub(super) fn ts_fn_type(&self, f: &ast::TsFnType) -> R<Ty> {
+        self.ts_signature(&f.params, &f.type_ann.type_ann)
+    }
+
+    /// The type of functions with these parameters and return type.
+    pub(super) fn ts_signature(&self, list: &[ast::TsFnParam], ret: &ast::TsType) -> R<Ty> {
         let mut params = Vec::new();
-        for p in &f.params {
+        for p in list {
             let ast::TsFnParam::Ident(b) = p else {
                 return self.err(p.span(), "only plain parameters are supported yet");
             };
@@ -126,7 +131,7 @@ impl<'a> Compiler<'a> {
                 None => return self.err(b.span(), "a parameter needs a type"),
             }
         }
-        let ret = self.ty(&f.type_ann.type_ann)?;
+        let ret = self.ty(ret)?;
         Ok(self.fn_type(Sig { params, ret }))
     }
 
@@ -271,8 +276,15 @@ impl<'a> Compiler<'a> {
             }
         }
         caps.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut this_local = "$this".to_string();
         let this = match (used.this, matches!(e, ast::Expr::Arrow(_)), func.this) {
             (true, true, Some(c)) => Some(c),
+            (true, false, _) if func.literal_this.is_some() => {
+                // A method of an object literal.
+                let (c, local) = func.literal_this.clone().expect("checked above");
+                this_local = local;
+                Some(c)
+            }
             (true, true, None) => return self.err(span, "`this` outside a class"),
             _ => None,
         };
@@ -380,7 +392,7 @@ impl<'a> Compiler<'a> {
             func.emit(&format!("local.get {cell}"));
         }
         if this.is_some() {
-            func.emit("local.get $this");
+            func.emit(&format!("local.get {this_local}"));
         }
         func.emit(&format!("struct.new $C{n}"));
         Ok(Ty::Fn(f))

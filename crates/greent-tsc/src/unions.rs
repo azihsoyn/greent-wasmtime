@@ -106,7 +106,7 @@ impl<'a> Compiler<'a> {
             Ty::Str => func.emit("ref.test (ref $S)"),
             Ty::Null => func.emit("ref.is_null"),
             Ty::Undef => func.emit("ref.test (ref $Und)"),
-            Ty::Obj(c) => func.emit(&format!("ref.test (ref ${})", self.cname(c))),
+            Ty::Obj(c) => func.emit(&self.is_class(c)),
             Ty::Arr(a) if self.grows(a) => func.emit(&format!("ref.test (ref $V{a})")),
             Ty::Arr(a) => func.emit(&format!("ref.test (ref $A{a})")),
             Ty::Fn(f) => func.emit(&format!("ref.test (ref $FN{f})")),

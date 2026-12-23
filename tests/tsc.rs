@@ -185,3 +185,15 @@ fn undefined_matches_node() {
 fn narrowing_matches_node() {
     run("narrowing");
 }
+
+/// Object literals, object types and discriminated unions.
+#[test]
+fn objects_match_node() {
+    run("objects");
+}
+
+/// Interfaces that classes and literals implement.
+#[test]
+fn interfaces_match_node() {
+    run("interfaces");
+}

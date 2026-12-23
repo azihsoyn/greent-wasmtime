@@ -40,6 +40,7 @@ mod generics;
 mod modules;
 mod narrow;
 mod numstr;
+mod objects;
 mod pow10;
 mod strings;
 mod unions;
@@ -104,6 +105,11 @@ struct Class<'m> {
     generic: Option<(String, Vec<Ty>)>,
     env: HashMap<String, Ty>,
     decl: &'m ast::Class,
+    /// An object type (`objects.rs`): `decl` is then empty, and there are no
+    /// methods.
+    object: Option<objects::Object<'m>>,
+    /// Fields whose types are made of literals, and those.
+    literals: HashMap<String, Vec<String>>,
     parent: Option<usize>,
     /// Inherited fields first; field `i` is struct field `i + 1`.
     fields: Vec<(String, Ty)>,
@@ -140,6 +146,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module) -> R<String> {
     // Compile until the guesses about integers and side effects hold; they
     // only ever narrow, so this ends.
     let mut spec = Spec::default();
+    let no_class = ast::Class::default();
     loop {
         let mut c = Compiler {
             at: &at,
@@ -170,8 +177,15 @@ fn compile_module(cm: &SourceMap, module: &ast::Module) -> R<String> {
             new_methods: RefCell::new(Vec::new()),
             consts: HashMap::new(),
             assigned_inside: HashSet::new(),
+            no_class: &no_class,
+            generic_objects: HashMap::new(),
+            aliases: HashMap::new(),
+            conforming: RefCell::new(Vec::new()),
+            new_flows: RefCell::new(BTreeSet::new()),
+            accesses: RefCell::new(BTreeSet::new()),
         };
         let out = c.module(module);
+        c.spec.flows.extend(c.new_flows.take());
         // Classes are declared before anything is compiled, so a new instance
         // of a generic class starts over. An error may only be its absence.
         let (new, new_methods) = (c.new_instances.take(), c.new_methods.take());
@@ -216,6 +230,10 @@ struct Spec {
     /// The instances of generic methods: the class that first declares the
     /// method, its name and its type arguments.
     method_instances: Vec<(String, String, Vec<TyKey>)>,
+    /// Classes whose instances go where an object type is expected (from,
+    /// to), and the object types that literals make (`objects.rs`).
+    flows: BTreeSet<(String, String)>,
+    made: BTreeSet<String>,
 }
 
 /// What a test proved about an integer variable: its value is in lo..=hi.
@@ -279,6 +297,16 @@ struct Compiler<'a> {
     class_instances: HashMap<(String, Vec<TyKey>), usize>,
     new_instances: RefCell<Vec<(String, Vec<TyKey>)>>,
     new_methods: RefCell<Vec<(String, String, Vec<TyKey>)>>,
+    /// The declaration that object types have as classes, those with type
+    /// parameters, and the type aliases that are not object types.
+    no_class: &'a ast::Class,
+    generic_objects: HashMap<String, objects::ObjectDecl<'a>>,
+    aliases: HashMap<String, &'a ast::TsTypeAliasDecl>,
+    /// The pairs being compared by `conforms`, what goes into `Spec::flows`,
+    /// and the functions for open types' fields that are needed.
+    conforming: RefCell<Vec<(usize, usize)>>,
+    new_flows: RefCell<BTreeSet<(String, String)>>,
+    accesses: RefCell<BTreeSet<objects::Access>>,
     spec: Spec,
 }
 
@@ -353,6 +381,10 @@ struct Func {
     /// The unions narrowed here (`narrow.rs`), whether the next read gives
     /// the union all the same, and the variables that closures assign.
     narrow: narrow::State,
+    /// The object literal whose method is being compiled, and its local.
+    literal_this: Option<(usize, String)>,
+    /// The type expected of the `||`, `&&` or `??` about to be compiled.
+    hint: Option<Ty>,
     raw: bool,
     assigned_inside: HashSet<String>,
     code: String,
@@ -381,6 +413,8 @@ impl Func {
             captured: HashSet::new(),
             infer_ret: None,
             narrow: Vec::new(),
+            literal_this: None,
+            hint: None,
             raw: false,
             assigned_inside: HashSet::new(),
             code: String::new(),
@@ -471,14 +505,14 @@ impl<'a> Compiler<'a> {
         let mut start = Func::new("_start", Kind::Plain, Ty::Void);
         let top: Vec<ast::Stmt> = stmts
             .iter()
-            .filter(|s| !matches!(s, ast::Stmt::Decl(ast::Decl::Fn(_) | ast::Decl::Class(_))))
+            .filter(|s| !matches!(s, ast::Stmt::Decl(ast::Decl::Fn(_) | ast::Decl::Class(_) | ast::Decl::TsInterface(_) | ast::Decl::TsTypeAlias(_))))
             .map(|s| (*s).clone())
             .collect();
         self.begin_body(&mut start, &top);
         let mut globals = String::new();
         for s in &stmts {
             match s {
-                ast::Stmt::Decl(ast::Decl::Fn(_) | ast::Decl::Class(_)) => {}
+                ast::Stmt::Decl(ast::Decl::Fn(_) | ast::Decl::Class(_) | ast::Decl::TsInterface(_) | ast::Decl::TsTypeAlias(_)) => {}
                 ast::Stmt::Decl(ast::Decl::Var(v)) => {
                     for d in &v.decls {
                         let (name, ann) = self.binding(&d.name)?;
@@ -543,6 +577,7 @@ impl<'a> Compiler<'a> {
         for (c, m) in std::mem::take(&mut self.dispatch) {
             out.push_str(&self.dispatcher(c, &m));
         }
+        out.push_str(&self.access_funcs()?);
         out.push_str(&self.array_helpers());
         out.push_str(&self.string_runtime());
         out.push_str(&self.closure_funcs());
@@ -798,6 +833,7 @@ impl<'a> Compiler<'a> {
     /// recorded the variable as f64 for the next one, whose output is thrown away.
     fn coerce(&self, func: &mut Func, span: Span, want: Ty, got: Ty) -> R<()> {
         self.check(span, want, got)?;
+        self.flow(want, got);
         match (want, got) {
             (Ty::Union(_), g) if !matches!(g, Ty::Union(_)) => self.to_union(func, g),
             (Ty::Num, Ty::Int) => func.emit("f64.convert_i32_s"),
@@ -811,6 +847,13 @@ impl<'a> Compiler<'a> {
     fn aside(&mut self, func: &mut Func, e: &ast::Expr) -> R<(Ty, String)> {
         let before = std::mem::take(&mut func.code);
         let ty = self.expr(func, e);
+        let code = std::mem::replace(&mut func.code, before);
+        Ok((ty?, code))
+    }
+
+    fn aside_hint(&mut self, func: &mut Func, e: &ast::Expr, hint: Option<Ty>) -> R<(Ty, String)> {
+        let before = std::mem::take(&mut func.code);
+        let ty = self.expr_hint(func, e, hint);
         let code = std::mem::replace(&mut func.code, before);
         Ok((ty?, code))
     }
@@ -1530,7 +1573,7 @@ impl<'a> Compiler<'a> {
             E::This(t) => self.this(func, t.span),
             E::New(n) => self.new_expr(func, n, None),
             E::Member(m) => self.member(func, m),
-            E::Array(_) => self.expr_hint(func, e, None),
+            E::Array(_) | E::Object(_) => self.expr_hint(func, e, None),
             E::Assign(a) => self.assign(func, a, true),
             E::Update(u) => self.update(func, u, true),
             E::Unary(u) => self.unary(func, u),
@@ -1538,46 +1581,7 @@ impl<'a> Compiler<'a> {
                 Some(units) => Ok(self.string_units(func, units)),
                 None => self.binary(func, b),
             },
-            E::Cond(c) => {
-                let (yes, no) = (
-                    self.facts(func, &c.test, false),
-                    self.facts(func, &c.test, true),
-                );
-                self.cond(func, &c.test)?;
-                let (narrow_yes, narrow_no) = (
-                    self.narrowings(func, &c.test, false),
-                    self.narrowings(func, &c.test, true),
-                );
-                // The result type is known once both arms are compiled.
-                let bounds = func.bounds.len();
-                let before = func.narrow.clone();
-                func.bounds.extend(yes);
-                func.narrow_to(narrow_yes);
-                let cons = self.aside(func, &c.cons);
-                func.bounds.truncate(bounds);
-                let after_cons = std::mem::replace(&mut func.narrow, before);
-                func.bounds.extend(no);
-                func.narrow_to(narrow_no);
-                let alt = self.aside(func, &c.alt);
-                func.bounds.truncate(bounds);
-                func.narrow = self.merged(after_cons, std::mem::take(&mut func.narrow));
-                let ((cons_ty, mut cons), (alt_ty, mut alt)) = (cons?, alt?);
-                if cons_ty == Ty::Void {
-                    return self.err(c.cons.span(), "a void value has no result");
-                }
-                if alt_ty == Ty::Void {
-                    return self.err(c.alt.span(), "a void value has no result");
-                }
-                let ty = self.joined(cons_ty, alt_ty);
-                cons.push_str(Self::join_code(cons_ty, ty));
-                alt.push_str(Self::join_code(alt_ty, ty));
-                func.emit(&format!("if (result {})", self.wt(ty)));
-                func.code.push_str(&cons);
-                func.emit("else");
-                func.code.push_str(&alt);
-                func.emit("end");
-                Ok(ty)
-            }
+            E::Cond(_) => self.expr_hint(func, e, None),
             E::Call(c) => self.call(func, c),
             E::OptChain(o) => self.opt_chain(func, o),
             E::Seq(s) => {
@@ -1589,12 +1593,81 @@ impl<'a> Compiler<'a> {
             }
             E::TsAs(a) => {
                 let want = self.ty(&a.type_ann)?;
-                let got = self.expr(func, &a.expr)?;
+                let got = self.expr_hint(func, &a.expr, Some(want))?;
+                self.cast(func, a.span, want, got)
+            }
+            E::TsConstAssertion(a) => self.expr(func, &a.expr),
+            E::TsSatisfies(a) => {
+                let want = self.ty(&a.type_ann)?;
+                let got = self.expr_hint(func, &a.expr, Some(want))?;
                 self.check(a.span, want, got)?;
                 Ok(got)
             }
             E::TsNonNull(n) => self.expr(func, &n.expr),
             e => self.err(e.span(), "this expression is not supported yet"),
+        }
+    }
+
+    /// `test ? a : b`; `hint` is the type expected of it.
+    fn conditional(&mut self, func: &mut Func, c: &ast::CondExpr, hint: Option<Ty>) -> R<Ty> {
+        let (yes, no) = (
+            self.facts(func, &c.test, false),
+            self.facts(func, &c.test, true),
+        );
+        self.cond(func, &c.test)?;
+        let (narrow_yes, narrow_no) = (
+            self.narrowings(func, &c.test, false),
+            self.narrowings(func, &c.test, true),
+        );
+        // The result type is known once both arms are compiled.
+        let bounds = func.bounds.len();
+        let before = func.narrow.clone();
+        func.bounds.extend(yes);
+        func.narrow_to(narrow_yes);
+        let cons = self.aside_hint(func, &c.cons, hint);
+        func.bounds.truncate(bounds);
+        let after_cons = std::mem::replace(&mut func.narrow, before);
+        func.bounds.extend(no);
+        func.narrow_to(narrow_no);
+        let alt = self.aside_hint(func, &c.alt, hint);
+        func.bounds.truncate(bounds);
+        func.narrow = self.merged(after_cons, std::mem::take(&mut func.narrow));
+        let ((cons_ty, mut cons), (alt_ty, mut alt)) = (cons?, alt?);
+        if cons_ty == Ty::Void {
+            return self.err(c.cons.span(), "a void value has no result");
+        }
+        if alt_ty == Ty::Void {
+            return self.err(c.alt.span(), "a void value has no result");
+        }
+        let ty = self.joined(cons_ty, alt_ty);
+        cons.push_str(Self::join_code(cons_ty, ty));
+        alt.push_str(Self::join_code(alt_ty, ty));
+        func.emit(&format!("if (result {})", self.wt(ty)));
+        func.code.push_str(&cons);
+        func.emit("else");
+        func.code.push_str(&alt);
+        func.emit("end");
+        Ok(ty)
+    }
+
+    /// `e as T`, with `e` on the stack. Where TypeScript would believe it, a
+    /// value that is not a `T` traps.
+    fn cast(&mut self, func: &mut Func, span: Span, want: Ty, got: Ty) -> R<Ty> {
+        match (want, got) {
+            _ if want == got || (want.numeric() && got.numeric()) => Ok(got),
+            _ if self.assignable(want, got) => {
+                self.coerce(func, span, want, got)?;
+                Ok(want)
+            }
+            (want, Ty::Union(_)) if self.assignable(got, want) => {
+                self.from_union(func, want);
+                Ok(want)
+            }
+            (Ty::Obj(w), Ty::Obj(g)) if self.subclass(w, g) || self.conforms(g, w) => {
+                func.emit(&format!("ref.cast {}", self.wt(want)));
+                Ok(want)
+            }
+            _ => self.err(span, format!("{} cannot be taken as {}", self.tn(got), self.tn(want))),
         }
     }
 
@@ -1833,11 +1906,12 @@ impl<'a> Compiler<'a> {
 
     fn binary(&mut self, func: &mut Func, b: &ast::BinExpr) -> R<Ty> {
         use ast::BinaryOp as B;
+        let hint = func.hint.take();
         if matches!(b.op, B::LogicalAnd | B::LogicalOr) {
             // On booleans: `a && b` as `if a then b else false`.
             let l = self.expr(func, &b.left)?;
             if l != Ty::Bool {
-                return self.logical_value(func, b, l, l);
+                return self.logical_value(func, b, (l, l), hint);
             }
             // The right side runs only when the left decided nothing.
             let before = func.narrow.clone();
@@ -1847,7 +1921,7 @@ impl<'a> Compiler<'a> {
             self.forget_assigned(func, &b.right);
             let (r, right) = right?;
             if r != Ty::Bool {
-                return self.logical_value(func, b, l, l);
+                return self.logical_value(func, b, (l, l), hint);
             }
             func.emit("if (result i32)");
             if b.op == B::LogicalOr {
@@ -1862,7 +1936,7 @@ impl<'a> Compiler<'a> {
         }
         if b.op == B::NullishCoalescing {
             let (l, now) = self.expr_raw(func, &b.left)?;
-            return self.logical_value(func, b, l, now);
+            return self.logical_value(func, b, (l, now), hint);
         }
         if let Some(ty) = self.typeof_compare(func, b)? {
             return Ok(ty);
@@ -2552,7 +2626,14 @@ mod tests {
             "let a = 1; let b = true; a = b;",
             "expected number, found boolean",
         );
-        fails("const o = { a: 1 };", "not supported yet");
+        fails("const o = { get a(): number { return 1; } };", "not supported yet");
+        fails("interface P { x: number; }\nconst p: P = {};", "`x` of `P` is missing");
+        fails("interface P { x: number; }\nconst p: P = { x: 1, y: 2 };", "`P` has no field `y`");
+        fails("interface P { x: number; }\nclass A implements P { y: number = 0; }", "`A` does not implement `x` of `P`");
+        fails("interface P { x: number; }\nclass A { y: number = 0; }\nconst p: P = new A();", "expected P, found A");
+        fails("interface P { k: \"a\"; }\nconst p: P = { k: \"b\" };", "this is not a value of `k` of `P`");
+        fails("interface P extends P { x: number; }", "`P` extends itself");
+        fails("type T = T[];\nlet t: T;", "`T` stands for itself");
         fails("let s = 'x'.padStart(3);", "string has no method `padStart` yet");
         fails("let s = 'x' + [1];", "cannot be turned into a string yet");
         fails("missing();", "`missing` is not a function");

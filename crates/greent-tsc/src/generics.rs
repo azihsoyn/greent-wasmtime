@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use swc_common::{Span, Spanned};
 use swc_ecma_ast as ast;
 
+use super::objects::Object;
 use super::{Compiler, Func, R, Sig, Ty};
 
 /// More instances of generic classes than this are taken for a class that
@@ -52,7 +53,7 @@ impl<'a> Compiler<'a> {
         t.as_ref().map_or(Vec::new(), |t| t.params.iter().map(|p| p.name.sym.to_string()).collect())
     }
 
-    fn ty_key(&self, ty: Ty) -> TyKey {
+    pub(super) fn ty_key(&self, ty: Ty) -> TyKey {
         match ty {
             Ty::Int | Ty::Num => TyKey::Plain("number"),
             Ty::Bool => TyKey::Plain("boolean"),
@@ -93,22 +94,32 @@ impl<'a> Compiler<'a> {
         for (i, (name, keys)) in self.spec.class_instances.clone().into_iter().enumerate() {
             let args: Vec<Ty> = keys.iter().map(|k| self.key_ty(k)).collect();
             let shown: Vec<String> = args.iter().map(|t| self.tn(*t)).collect();
-            let decl = self.generic_classes[&name];
             self.class_instances.insert((name.clone(), keys), self.classes.len());
-            self.add_class(format!("{name}__c{i}"), format!("{name}<{}>", shown.join(", ")), decl, Some((name, args)));
+            if name.starts_with('{') {
+                let members = Self::shape_members(&name, &args);
+                self.add_object(format!("shape__c{i}"), self.shape_shown(&members), Object::Shape(members), None);
+                continue;
+            }
+            let shown = format!("{name}<{}>", shown.join(", "));
+            match (self.generic_classes.get(&name), self.generic_objects.get(&name)) {
+                (Some(decl), _) => self.add_class(format!("{name}__c{i}"), shown, decl, Some((name, args))),
+                (_, Some(decl)) => self.add_object(format!("{name}__c{i}"), shown, Object::Decl(*decl), Some((name, args))),
+                _ => unreachable!("only generic types have instances"),
+            }
         }
     }
 
     /// The class `i` names, with the type arguments `ta` if it is generic.
     pub(super) fn class_named(&self, i: &ast::Ident, ta: Option<&ast::TsTypeParamInstantiation>) -> R<usize> {
-        let Some(decl) = self.generic_classes.get(&*i.sym) else {
+        let class = self.generic_classes.get(&*i.sym).map(|d| &d.type_params);
+        let Some(params) = class.or_else(|| self.generic_objects.get(&*i.sym).map(|d| d.type_params)) else {
             return match (self.class_ids.get(&*i.sym), ta) {
                 (Some(&c), None) => Ok(c),
                 (Some(_), Some(_)) => self.err(i.span, format!("`{}` takes no type arguments", i.sym)),
-                (None, _) => self.err(i.span, format!("`{}` is not a class", i.sym)),
+                (None, _) => self.err(i.span, format!("`{}` is not a type", i.sym)),
             };
         };
-        let n = Self::type_param_names(&decl.type_params).len();
+        let n = Self::type_param_names(params).len();
         let given = ta.map_or(&[][..], |ta| &ta.params[..]);
         if given.len() != n {
             return self.err(i.span, format!("`{}` takes {n} type argument{}", i.sym, if n == 1 { "" } else { "s" }));
@@ -121,17 +132,22 @@ impl<'a> Compiler<'a> {
     /// is none, the next compile has it, and this one fails.
     fn class_instance(&self, i: &ast::Ident, args: Vec<Ty>) -> R<usize> {
         let key = (i.sym.to_string(), args.iter().map(|t| self.ty_key(*t)).collect::<Vec<_>>());
+        self.instance_with(i.span, &format!("`{}`", i.sym), key)
+    }
+
+    /// The class for `key`, which errors call `what`.
+    pub(super) fn instance_with(&self, span: Span, what: &str, key: (String, Vec<TyKey>)) -> R<usize> {
         if let Some(&c) = self.class_instances.get(&key) {
             return Ok(c);
         }
         if self.class_instances.len() >= MAX_CLASS_INSTANCES {
-            return self.err(i.span, format!("`{}` needs more than {MAX_CLASS_INSTANCES} instances of generic classes", i.sym));
+            return self.err(span, format!("{what} needs more than {MAX_CLASS_INSTANCES} instances of generic classes"));
         }
         let mut new = self.new_instances.borrow_mut();
         if !new.contains(&key) {
             new.push(key);
         }
-        self.err(i.span, format!("a new instance of `{}`", i.sym))
+        self.err(span, format!("a new instance of {what}"))
     }
 
     /// The instance that `new C(...)` makes of generic class `c` without type
@@ -402,7 +418,7 @@ impl<'a> Compiler<'a> {
                 let got = self.aside_hint(func, &a.expr, hint);
                 self.hint_params_only = false;
                 match got {
-                    Ok(got) => self.unify(t, got, tps, env),
+                    Ok((got, _)) => self.unify(t, got, tps, env),
                     Err(e) => {
                         result = Err(e);
                         break;
@@ -414,13 +430,6 @@ impl<'a> Compiler<'a> {
         self.closure_types.truncate(snap.closure_types);
         self.fn_table.truncate(snap.fn_table);
         result
-    }
-
-    fn aside_hint(&mut self, func: &mut Func, e: &ast::Expr, hint: Option<Ty>) -> R<Ty> {
-        let before = std::mem::take(&mut func.code);
-        let ty = self.expr_hint(func, e, hint);
-        func.code = before;
-        ty
     }
 
     /// Binds what `ts` (a parameter's declared type) says of the type
@@ -438,22 +447,36 @@ impl<'a> Compiler<'a> {
                             _ => {}
                         }
                     }
-                    // `Box<T>` for a `Box<number>` or a subclass of it.
-                    let (Some(ta), Ty::Obj(c)) = (&r.type_params, got) else { return };
-                    let mut c = Some(c);
-                    while let Some(k) = c {
-                        if let Some((g, args)) = &self.classes[k].generic {
-                            if *g == *i.sym {
-                                for (t, a) in ta.params.iter().zip(args) {
-                                    self.unify(t, *a, tps, env);
-                                }
-                                return;
+                    let Some(ta) = &r.type_params else { return };
+                    // An alias or object type with type parameters: what its
+                    // declaration says of them, and that of what stands for them.
+                    let alias = self.aliases.get(&*i.sym).map(|t| (&t.type_params, Err(&*t.type_ann)));
+                    let decl = alias.or_else(|| self.generic_objects.get(&*i.sym).map(|d| (d.type_params, Ok(d.members))));
+                    let same = matches!(got, Ty::Obj(c) if matches!(&self.classes[c].generic, Some((g, _)) if *g == *i.sym));
+                    if let (Some((params, body)), false) = (decl, same) {
+                        let (names, mut inner) = (Self::type_param_names(params), HashMap::new());
+                        match body {
+                            Err(t) => self.unify(t, got, &names, &mut inner),
+                            Ok(members) => self.unify_members(members, got, &names, &mut inner),
+                        }
+                        for (name, t) in names.iter().zip(&ta.params) {
+                            if let Some(got) = inner.get(name) {
+                                self.unify(t, *got, tps, env);
                             }
                         }
-                        c = self.classes[k].parent;
+                        return;
+                    }
+                    let (1, "Array" | "ReadonlyArray" | "Readonly") = (ta.params.len(), &*i.sym) else {
+                        return self.unify_class(&i.sym, &ta.params, got, tps, env);
+                    };
+                    match (&*i.sym, got) {
+                        ("Readonly", got) => self.unify(&ta.params[0], got, tps, env),
+                        (_, Ty::Arr(k)) => self.unify(&ta.params[0], self.elem(k), tps, env),
+                        _ => {}
                     }
                 }
             }
+            (ast::TsType::TsTypeLit(l), got) => self.unify_members(&l.members, got, tps, env),
             // `Node<T> | null` for a `Node<number>`.
             (ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u)), got @ (Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_))) => {
                 let mut rest = u.types.iter().filter(|t| {
@@ -476,6 +499,48 @@ impl<'a> Compiler<'a> {
                 self.unify(&ft.type_ann.type_ann, sig.ret, tps, env);
             }
             _ => {}
+        }
+    }
+
+    /// `Box<T>` for a `Box<number>` or a subclass of it.
+    fn unify_class(&self, name: &str, params: &[Box<ast::TsType>], got: Ty, tps: &[String], env: &mut HashMap<String, Ty>) {
+        let Ty::Obj(c) = got else { return };
+        let mut c = Some(c);
+        while let Some(k) = c {
+            if let Some((g, args)) = &self.classes[k].generic {
+                if g == name {
+                    for (t, a) in params.iter().zip(args) {
+                        self.unify(t, *a, tps, env);
+                    }
+                    return;
+                }
+            }
+            c = self.classes[k].parent;
+        }
+    }
+
+    /// The fields and methods of an object type, for a `got` that has them.
+    fn unify_members(&self, members: &[ast::TsTypeElement], got: Ty, tps: &[String], env: &mut HashMap<String, Ty>) {
+        let Ty::Obj(c) = got else { return };
+        for m in members {
+            match m {
+                ast::TsTypeElement::TsPropertySignature(p) => {
+                    let (ast::Expr::Ident(k), Some(t)) = (&*p.key, &p.type_ann) else { continue };
+                    if let Some((_, ty)) = self.field(c, &k.sym) {
+                        self.unify(&t.type_ann, ty, tps, env);
+                    }
+                }
+                ast::TsTypeElement::TsMethodSignature(m) => {
+                    let (ast::Expr::Ident(k), Some(ret)) = (&*m.key, &m.type_ann) else { continue };
+                    let sig = match (self.classes[c].methods.get(&*k.sym), self.field(c, &k.sym)) {
+                        (Some((sig, _)), _) => sig.clone(),
+                        (_, Some((_, Ty::Fn(f)))) => self.sig_of(f),
+                        _ => continue,
+                    };
+                    self.unify(&ret.type_ann, sig.ret, tps, env);
+                }
+                _ => {}
+            }
         }
     }
 
