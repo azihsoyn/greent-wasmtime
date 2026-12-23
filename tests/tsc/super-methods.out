@@ -1,0 +1,11 @@
+B<A> 3.5 13 7
+A.log B<A>
+B.log
+D<B<A>> 5.5 17 9
+A.log D<B<A>>
+B.log
+B<A>!D<B<A>> 15.5 B<A>
+D<B<A>> 17.5
+2147483648 4294967295 -Infinity
+D<B<A>> F
+x x 2

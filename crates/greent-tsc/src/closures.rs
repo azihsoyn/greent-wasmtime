@@ -51,6 +51,13 @@ impl Visit for Nested {
             self.this = true;
         }
     }
+
+    // `super.m()` passes `this`.
+    fn visit_super(&mut self, _: &ast::Super) {
+        if self.depth > 0 {
+            self.this = true;
+        }
+    }
 }
 
 /// Everything a closure body uses, at any depth.
@@ -66,6 +73,10 @@ impl Visit for Used {
     }
 
     fn visit_this_expr(&mut self, _: &ast::ThisExpr) {
+        self.this = true;
+    }
+
+    fn visit_super(&mut self, _: &ast::Super) {
         self.this = true;
     }
 

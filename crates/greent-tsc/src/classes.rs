@@ -607,6 +607,28 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    /// `super.m(...)`: the parent's method, whatever overrides it.
+    pub(super) fn super_method(&mut self, func: &mut Func, c: &ast::CallExpr, s: &ast::SuperPropExpr) -> R<Ty> {
+        let ast::SuperProp::Ident(m) = &s.prop else {
+            return self.err(s.span, "only named methods can be called");
+        };
+        let Some(p) = func.this.and_then(|id| self.classes[id].parent) else {
+            return self.err(s.span, "`super` outside a subclass");
+        };
+        let Some((sig, d)) = self.classes[p].methods.get(&*m.sym).cloned() else {
+            return self.err(m.span, format!("`{}` has no method `{}`", self.classes[p].shown, m.sym));
+        };
+        if self.method_decl(d, &m.sym).is_none_or(|f| f.body.is_none()) {
+            return self.err(m.span, format!("`{}` has no body in `{}`", m.sym, self.classes[d].shown));
+        }
+        self.impure(func);
+        self.this(func, s.span)?;
+        let key = format!("{}.{}", self.classes[self.method_root(p, &m.sym)].name, m.sym);
+        self.args(func, c.span, &c.args, &sig.params, key)?;
+        func.emit(&format!("call $m_{}_{}", self.classes[d].name, m.sym));
+        Ok(sig.ret)
+    }
+
     fn args(
         &mut self,
         func: &mut Func,

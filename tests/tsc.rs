@@ -143,3 +143,9 @@ fn finally_matches_node() {
 fn imports_match_node() {
     run("imports");
 }
+
+/// `super.m()`, in methods, closures and constructors.
+#[test]
+fn super_methods_match_node() {
+    run("super-methods");
+}
