@@ -1,0 +1,29 @@
+0
+1
+2
+0
+2
+4
+1
+closed
+1
+2
+a
+b
+[
+  { value: 0, done: false },
+  { value: 1, done: false },
+  { value: undefined, done: true }
+]
+own 1
+own 2
+top level 3
+top 0
+top 1
+Promise { 5 } Promise { <pending> } Promise { { a: 1 } }
+immediate
+tick 1
+tick 2
+tick 3
+args 2
+debounced

@@ -70,6 +70,7 @@ impl<'a> Compiler<'a> {
     /// `__str_method` or `__num_method`.
     pub(super) fn library_method(&mut self, func: &mut Func, c: &ast::CallExpr, name: &ast::IdentName, of: &str, ty: Ty) -> R<Ty> {
         let f = format!("__{of}_{}", name.sym);
+        self.signed(c.span, &f)?;
         if !self.fns.contains_key(&f) && !self.generics.contains_key(&f) {
             return self.err(name.span, format!("{} has no method `{}` yet", self.tn(ty), name.sym));
         }

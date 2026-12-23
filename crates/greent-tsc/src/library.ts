@@ -1920,6 +1920,17 @@ class __Inspector {
     const name = __typeName(x), size = __size(x), out: string[] = [];
     let open = "{", close = "}", base = "", isArray = false, numbers = true, more = false;
     if (name === "Generator") return "Object [Generator] {}";
+    if (name === "AsyncGenerator") return "Object [AsyncGenerator] {}";
+    if (name === "Promise" || name === "__Async") {
+      const state = __valueAt(x, 0);
+      if (state === 0) return "Promise { <pending> }";
+      this.seen.push(x);
+      this.indent += 2;
+      const s = state === 1 ? this.value(__valueAt(x, 6), level + 1) : "<rejected> " + this.value(__valueAt(x, 1), level + 1);
+      this.indent -= 2;
+      this.seen.pop();
+      return this.joined([s], 1, "Promise", "{", "}", level);
+    }
     let pairs: [string, unknown][] = [];
     let table: unknown = null, items: unknown = null, hashes: unknown = null;
     if (kind === 6) {
@@ -2546,3 +2557,516 @@ function __JSON_stringify(x: unknown, replacer?: ((key: string, value: unknown) 
   const out = w.write("", x);
   return out === "" ? "undefined" : out;
 }
+
+// --- Promises, timers and the loop that runs them (promises.rs). ---
+
+class __Timer {
+  due: number;
+  order: number;
+  every: number;
+  job: (() => void) | null;
+  // Whether the program waits for it (`unref`).
+  kept: boolean = true;
+  constructor(due: number, order: number, every: number, job: () => void) {
+    this.due = due; this.order = order; this.every = every; this.job = job;
+  }
+  before(t: __Timer): boolean { return this.due < t.due || (this.due === t.due && this.order < t.order); }
+  hasRef(): boolean { return this.kept; }
+  ref(): __Timer {
+    if (!this.kept) { this.kept = true; if (this.job !== null) __loop.waiting++; }
+    return this;
+  }
+  unref(): __Timer {
+    if (this.kept) { this.kept = false; if (this.job !== null) __loop.waiting--; }
+    return this;
+  }
+}
+
+class __Loop {
+  jobs: (() => void)[] = [];
+  at: number = 0;
+  // A heap, the first one to run at 0.
+  timers: __Timer[] = [];
+  // What `setImmediate` was given, for the next round and for this one.
+  soon: __Timer[] = [];
+  round: __Timer[] = [];
+  // Timers that the program waits for.
+  waiting: number = 0;
+  made: number = 0;
+  now: number = performance.now();
+  rejected: __Awaited[] = [];
+
+  add(job: () => void): void { this.jobs.push(job); }
+
+  start(job: () => void, ms: number, repeat: boolean): __Timer {
+    const wait = ms >= 1 && ms <= 2147483647 ? ms : 1;
+    const t = new __Timer(this.now + wait, this.made++, repeat ? wait : 0, job);
+    this.waiting++;
+    this.insert(t);
+    return t;
+  }
+
+  insert(t: __Timer): void {
+    const heap = this.timers;
+    let i = heap.push(t) - 1;
+    while (i > 0) {
+      const up = (i - 1) >> 1;
+      if (!t.before(heap[up])) break;
+      heap[i] = heap[up];
+      i = up;
+    }
+    heap[i] = t;
+  }
+
+  first(): __Timer {
+    const heap = this.timers, out = heap[0], t = heap.pop() as __Timer, n = heap.length;
+    if (n === 0) return out;
+    let i = 0;
+    while (true) {
+      let down = 2 * i + 1;
+      if (down >= n) break;
+      if (down + 1 < n && heap[down + 1].before(heap[down])) down++;
+      if (!heap[down].before(t)) break;
+      heap[i] = heap[down];
+      i = down;
+    }
+    heap[i] = t;
+    return out;
+  }
+
+  // One job, or one timer when there are no jobs; false when nothing is left.
+  step(): boolean {
+    if (this.at < this.jobs.length) {
+      const job = this.jobs[this.at++];
+      if (this.at >= 1024 && this.at * 2 >= this.jobs.length) {
+        this.jobs = this.jobs.slice(this.at);
+        this.at = 0;
+      }
+      job();
+      return true;
+    }
+    if (this.rejected.length > 0) {
+      const all = this.rejected;
+      this.rejected = [];
+      for (const p of all) if (!p.handled) throw p.reason;
+    }
+    if (this.round.length > 0) {
+      const t = this.round.shift() as __Timer;
+      this.fire(t);
+      return true;
+    }
+    if (this.timers.length > 0 && this.timers[0].due <= this.now) {
+      const t = this.first();
+      const every = t.every;
+      if (every > 0 && t.job !== null) {
+        const job = t.job;
+        job();
+        if (t.job !== null) { t.due = this.now + every; t.order = this.made++; this.insert(t); }
+      } else {
+        this.fire(t);
+      }
+      return true;
+    }
+    this.now = performance.now();
+    const next = this.timers.length > 0 ? this.timers[0].due : Infinity;
+    if (next <= this.now) return true;
+    if (this.soon.length > 0) {
+      this.round = this.soon;
+      this.soon = [];
+      return true;
+    }
+    if (this.waiting <= 0) return false;
+    __sleep(next - this.now);
+    const now = performance.now();
+    this.now = now < next ? next : now;
+    return true;
+  }
+
+  fire(t: __Timer): void {
+    const job = t.job;
+    if (job === null) return;
+    this.stop(t);
+    job();
+  }
+
+  stop(t: __Timer): void {
+    if (t.job !== null) { t.job = null; if (t.kept) this.waiting--; }
+  }
+
+  run(): void { while (this.step()) {} }
+}
+const __loop: __Loop = new __Loop();
+
+function __setTimeout(job: () => void, ms: number = 1): __Timer { return __loop.start(job, ms, false); }
+function __setInterval(job: () => void, ms: number = 1): __Timer { return __loop.start(job, ms, true); }
+function __setImmediate(job: () => void): __Timer {
+  const t = new __Timer(0, 0, 0, job);
+  __loop.waiting++;
+  __loop.soon.push(t);
+  return t;
+}
+function __clearTimeout(t?: __Timer | null): void { if (t) __loop.stop(t); }
+function __clearInterval(t?: __Timer | null): void { if (t) __loop.stop(t); }
+function __clearImmediate(t?: __Timer | null): void { if (t) __loop.stop(t); }
+function __queueMicrotask(job: () => void): void { __loop.add(job); }
+function __bound1<A>(f: (a: A) => void, a: A): () => void { return () => f(a); }
+function __bound2<A, B>(f: (a: A, b: B) => void, a: A, b: B): () => void { return () => f(a, b); }
+function __bound3<A, B, C>(f: (a: A, b: B, c: C) => void, a: A, b: B, c: C): () => void { return () => f(a, b, c); }
+
+// A promise whatever its type is. The inspector knows the order of the fields.
+class __Awaited {
+  // 0 pending, 1 fulfilled, 2 rejected.
+  state: number = 0;
+  reason: unknown = undefined;
+  handled: boolean = false;
+  // Whether it has got its value, perhaps another promise that is pending.
+  locked: boolean = false;
+  waits: (() => void)[] | null = null;
+  // Promises that are this one with another type.
+  same: (() => void) | null = null;
+
+  __any(): unknown { return undefined; }
+  // Runs `job` as a job once this is settled.
+  __on(job: () => void): void {
+    this.handled = true;
+    if (this.state !== 0) { __loop.add(job); return; }
+    if (this.waits === null) this.waits = [job]; else this.waits.push(job);
+  }
+  __settled(): void {
+    const same = this.same, waits = this.waits;
+    this.same = null;
+    this.waits = null;
+    if (same !== null) same();
+    if (waits !== null) for (const job of waits) __loop.add(job);
+  }
+  __reject(e: unknown): void {
+    if (this.state !== 0) return;
+    this.locked = true;
+    this.state = 2;
+    this.reason = e;
+    if (!this.handled) __loop.rejected.push(this);
+    this.__settled();
+  }
+}
+
+class Promise<T> extends __Awaited {
+  value!: T;
+
+  constructor(run?: (resolve: (value?: T | Promise<T>) => void, reject: (reason?: unknown) => void) => void) {
+    super();
+    if (run) {
+      try {
+        run((v?: T | Promise<T>) => { if (!this.locked) this.__resolve(v); }, (e?: unknown) => { if (!this.locked) this.__reject(e); });
+      } catch (e) {
+        if (!this.locked) this.__reject(e);
+      }
+    }
+  }
+  __any(): unknown { return this.value; }
+  __fulfill(v: T): void {
+    if (this.state !== 0) return;
+    this.locked = true;
+    this.state = 1;
+    this.value = v;
+    this.__settled();
+  }
+  // Settles this as `p` was.
+  __adopt(p: __Awaited): void { if (p.state === 1) this.__fulfill(p.__any() as T); else this.__reject(p.reason); }
+  // `v` is a `T` or a promise of one.
+  __resolve(v: unknown): void {
+    this.locked = true;
+    if (v instanceof __Awaited) {
+      const p: __Awaited = v;
+      if (__same(p, this)) { this.__reject(new TypeError("Chaining cycle detected for promise #<Promise>")); return; }
+      __loop.add(() => p.__on(() => this.__adopt(p)));
+    } else {
+      this.__fulfill(v as T);
+    }
+  }
+  __taken(): T {
+    if (this.state === 2) throw this.reason;
+    return this.value;
+  }
+  then<U = T>(ok?: ((value: T) => U | Promise<U>) | null, bad?: ((reason: any) => U | Promise<U>) | null): Promise<U> {
+    const p = new Promise<U>();
+    this.__on(() => {
+      try {
+        if (this.state === 1) {
+          if (ok) p.__resolve(ok(this.value)); else p.__resolve(this.__any());
+        } else if (bad) {
+          p.__resolve(bad(this.reason));
+        } else {
+          p.__reject(this.reason);
+        }
+      } catch (e) {
+        p.__reject(e);
+      }
+    });
+    return p;
+  }
+  catch<U = T>(bad?: ((reason: any) => U | Promise<U>) | null): Promise<T | U> {
+    const p = new Promise<T | U>();
+    this.__on(() => {
+      try {
+        if (this.state === 1) p.__resolve(this.__any());
+        else if (bad) p.__resolve(bad(this.reason));
+        else p.__reject(this.reason);
+      } catch (e) {
+        p.__reject(e);
+      }
+    });
+    return p;
+  }
+  finally(f?: (() => unknown) | null): Promise<T> {
+    const p = new Promise<T>();
+    this.__on(() => {
+      if (!f) { p.__adopt(this); return; }
+      try {
+        // What `f` gives is waited for, and is not the value.
+        const got = f();
+        const wait = __promise_from<unknown>(got);
+        const last = new Promise<T>();
+        wait.__on(() => { if (wait.state === 1) last.__adopt(this); else last.__reject(wait.reason); });
+        p.__resolve(last);
+      } catch (e) {
+        p.__reject(e);
+      }
+    });
+    return p;
+  }
+}
+type PromiseLike<T> = Promise<T>;
+
+// The promise of an async function. Its body is a closure that returns true
+// when it has got to an `await` (resume.rs).
+class __Async<T> extends Promise<T> {
+  body: (() => boolean) | null = null;
+  go: (() => void) | null = null;
+  result: unknown = undefined;
+
+  __start(body: () => boolean): void { this.body = body; this.__step(); }
+  __promise(): Promise<T> { return this; }
+  __returned(v: T | Promise<T>): void { this.result = v; }
+  __wait(p: __Awaited): void {
+    if (this.go === null) this.go = () => this.__step();
+    p.__on(this.go);
+  }
+  __step(): void {
+    const body = this.body;
+    if (body === null) return;
+    try {
+      if (body()) return;
+      this.body = null;
+      this.__resolve(this.result);
+    } catch (e) {
+      this.body = null;
+      this.__reject(e);
+    }
+  }
+}
+
+function __same(a: unknown, b: unknown): boolean { return a === b; }
+function __promise_new<T>(v: T): Promise<T> {
+  const p = new Promise<T>();
+  p.__fulfill(v);
+  return p;
+}
+function __promise_rejected<T>(e?: unknown): Promise<T> {
+  const p = new Promise<T>();
+  p.__reject(e);
+  return p;
+}
+// `p` with another type for its value.
+function __promise_as<T>(p: __Awaited): Promise<T> {
+  const out = new Promise<T>();
+  p.handled = true;
+  if (p.state !== 0) { out.__adopt(p); return out; }
+  const more = p.same;
+  p.same = () => { if (more !== null) more(); out.__adopt(p); };
+  return out;
+}
+function __promise_from<T>(v: unknown): Promise<T> { return v instanceof __Awaited ? __promise_as<T>(v) : __promise_new<T>(v as T); }
+function __promises<E>(xs: Iterable<E>): __Awaited[] {
+  const out: __Awaited[] = [];
+  for (const x of xs) {
+    const v: unknown = x;
+    if (v instanceof __Awaited) out.push(v); else out.push(__promise_new<unknown>(v));
+  }
+  return out;
+}
+// `await` outside functions.
+function __await_now<T>(p: Promise<T>): T {
+  let done = false;
+  p.__on(() => { done = true; });
+  while (!done) if (!__loop.step()) throw new Error("unsettled top-level await");
+  return p.__taken();
+}
+
+function __promise_tuple<T>(ps: __Awaited[], make: (values: unknown[]) => T): Promise<T> {
+  const out = new Promise<T>();
+  let left = ps.length;
+  if (left === 0) out.__fulfill(make([]));
+  for (const p of ps) {
+    p.__on(() => {
+      if (p.state === 2) { out.__reject(p.reason); return; }
+      if (--left > 0 || out.state !== 0) return;
+      const values: unknown[] = [];
+      for (const q of ps) values.push(q.__any());
+      out.__fulfill(make(values));
+    });
+  }
+  return out;
+}
+function __Promise_all<T>(ps: __Awaited[]): Promise<T[]> {
+  return __promise_tuple<T[]>(ps, (values) => {
+    const out: T[] = [];
+    for (const v of values) out.push(v as T);
+    return out;
+  });
+}
+function __Promise_race<T>(ps: __Awaited[]): Promise<T> {
+  const out = new Promise<T>();
+  for (const p of ps) p.__on(() => out.__adopt(p));
+  return out;
+}
+interface PromiseFulfilledResult<T> { status: "fulfilled"; value: T; }
+interface PromiseRejectedResult { status: "rejected"; reason: any; }
+type PromiseSettledResult<T> = PromiseFulfilledResult<T> | PromiseRejectedResult;
+function __Promise_allSettled<T>(ps: __Awaited[]): Promise<PromiseSettledResult<T>[]> {
+  const out = new Promise<PromiseSettledResult<T>[]>();
+  let left = ps.length;
+  const finish = () => {
+    const all: PromiseSettledResult<T>[] = [];
+    for (const p of ps) {
+      if (p.state === 1) all.push({ status: "fulfilled", value: p.__any() as T }); else all.push({ status: "rejected", reason: p.reason });
+    }
+    out.__fulfill(all);
+  };
+  if (left === 0) finish();
+  for (const p of ps) p.__on(() => { if (--left === 0) finish(); });
+  return out;
+}
+class AggregateError extends Error {
+  errors: unknown[];
+  constructor(errors: unknown[], message?: string) { super(message); this.name = "AggregateError"; this.errors = errors; }
+}
+function __Promise_any<T>(ps: __Awaited[]): Promise<T> {
+  const out = new Promise<T>();
+  let left = ps.length;
+  const fail = () => {
+    const errors: unknown[] = [];
+    for (const p of ps) errors.push(p.reason);
+    out.__reject(new AggregateError(errors, "All promises were rejected"));
+  };
+  if (left === 0) fail();
+  for (const p of ps) p.__on(() => { if (p.state === 1) out.__fulfill(p.__any() as T); else if (--left === 0) fail(); });
+  return out;
+}
+
+// What an `async function*` gives: calls of `next` wait for their turn.
+class __Asked<T, R, N> {
+  how: number;
+  input: N | undefined;
+  extra: unknown;
+  promise: Promise<IteratorResult<T, R>> = new Promise<IteratorResult<T, R>>();
+  constructor(how: number, input: N | undefined, extra: unknown) { this.how = how; this.input = input; this.extra = extra; }
+}
+class AsyncGenerator<T, R = any, N = any> {
+  body: (() => boolean) | null = null;
+  item!: T;
+  result!: R | undefined;
+  input: N | undefined = undefined;
+  error: unknown = undefined;
+  how: number = 0;
+  started: boolean = false;
+  done: boolean = false;
+  running: boolean = false;
+  // Whether the body stopped at a `yield`, not at an `await`.
+  given: boolean = false;
+  asked: __Asked<T, R, N>[] = [];
+
+  __start(body: () => boolean): void { this.body = body; }
+  __yielded(x: T): void { this.item = x; this.given = true; }
+  __returned(x: R): void { this.result = x; }
+  __stopped(): boolean { return this.how === 2; }
+  __sent(): N {
+    if (this.how === 1) { this.how = 0; throw this.error; }
+    return this.input as N;
+  }
+  __wait(p: __Awaited): void { p.__on(() => this.__step()); }
+  __ask(how: number, input: N | undefined, extra: unknown): Promise<IteratorResult<T, R>> {
+    const a = new __Asked<T, R, N>(how, input, extra);
+    this.asked.push(a);
+    if (!this.running) this.__serve();
+    return a.promise;
+  }
+  __serve(): void {
+    while (this.asked.length > 0 && !this.running) {
+      const a = this.asked[0];
+      if (this.done || (!this.started && a.how !== 0)) {
+        this.done = true;
+        this.asked.shift();
+        if (a.how === 1) a.promise.__reject(a.extra);
+        else if (a.how === 2) a.promise.__fulfill({ value: a.extra as R | undefined, done: true });
+        else a.promise.__fulfill({ value: undefined, done: true });
+        continue;
+      }
+      this.how = a.how;
+      this.input = a.input;
+      if (a.how === 1) this.error = a.extra;
+      if (a.how === 2) this.result = a.extra as R | undefined;
+      this.started = true;
+      this.running = true;
+      this.__step();
+    }
+  }
+  __step(): void {
+    const body = this.body;
+    if (body === null) return;
+    let more = false;
+    try {
+      more = body();
+    } catch (e) {
+      this.__finish();
+      (this.asked.shift() as __Asked<T, R, N>).promise.__reject(e);
+      this.__serve();
+      return;
+    }
+    if (more && !this.given) return;
+    if (more) {
+      this.given = false;
+      this.running = false;
+      (this.asked.shift() as __Asked<T, R, N>).promise.__fulfill({ value: this.item, done: false });
+    } else {
+      const r = this.result;
+      this.__finish();
+      (this.asked.shift() as __Asked<T, R, N>).promise.__fulfill({ value: r, done: true });
+    }
+    this.__serve();
+  }
+  __finish(): void { this.done = true; this.running = false; this.body = null; this.result = undefined; }
+  next(x?: N): Promise<IteratorResult<T, R>> { return this.__ask(0, x, undefined); }
+  return(x?: R): Promise<IteratorResult<T, R>> { return this.__ask(2, undefined, x); }
+  throw(e: unknown): Promise<IteratorResult<T, R>> { return this.__ask(1, undefined, e); }
+  [Symbol.asyncIterator](): AsyncGenerator<T, R, N> { return this; }
+}
+type AsyncIterable<T, R = any, N = any> = AsyncGenerator<T, R, N>;
+type AsyncIterator<T, R = any, N = any> = AsyncGenerator<T, R, N>;
+type AsyncIterableIterator<T, R = any, N = any> = AsyncGenerator<T, R, N>;
+
+// `for await` over things that are not async.
+class __AsyncFrom<E, T> {
+  from: __Iterator<E>;
+  make: (x: E) => Promise<T>;
+  constructor(from: __Iterator<E>, make: (x: E) => Promise<T>) { this.from = from; this.make = make; }
+  next(): Promise<IteratorResult<T>> {
+    const out = new Promise<IteratorResult<T>>();
+    if (!this.from.__more()) { out.__fulfill({ value: undefined, done: true }); return out; }
+    const make = this.make;
+    const p = make(this.from.__value());
+    p.__on(() => { if (p.state === 1) out.__fulfill({ value: p.value, done: false }); else out.__reject(p.reason); });
+    return out;
+  }
+  return(): Promise<undefined> { this.from.__close(); return __promise_new<undefined>(undefined); }
+}
+function __async_from<E, T>(xs: Iterable<E>, make: (x: E) => Promise<T>): __AsyncFrom<E, T> { return new __AsyncFrom<E, T>(xs[Symbol.iterator](), make); }

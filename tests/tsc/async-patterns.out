@@ -1,0 +1,17 @@
+stopped 2
+[ 'task 1', 'task 2', 'task 3', 'task 4', 'task 5' ] 2
+sync 7
+async 7
+20
+never 1
+{ ok: true, value: [ 1, 2 ] }
+1 undefined
+10
+1 5
+x 1
+x 3
+recovered
+object true
+stopped 2
+stopped 2
+2

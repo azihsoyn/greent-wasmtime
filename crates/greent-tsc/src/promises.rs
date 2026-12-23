@@ -1,0 +1,318 @@
+//! Promises, `await` and timers, as far as the compiler knows of them. The
+//! classes and the loop that runs jobs are in `library.ts`; `resume.rs` turns
+//! async functions into closures.
+
+use swc_common::{Span, Spanned};
+use swc_ecma_ast as ast;
+
+use super::objects::Member;
+use super::records::{arg, ident};
+use super::{strip, Compiler, Func, R, Ty};
+
+/// The library's variable with the jobs and timers. It is there if the
+/// program uses them.
+pub(super) const LOOP: &str = "__loop";
+
+pub(super) const SLEEP_IMPORT: &str =
+    "  (import \"wasi_snapshot_preview1\" \"poll_oneoff\" (func $rt_poll (param i32 i32 i32 i32) (result i32)))\n";
+
+/// Waits for `$ms` milliseconds of the monotonic clock.
+pub(super) const SLEEP: &str = "
+(func $rt_sleep (param $ms f64)
+  (call $rt_flush)
+  (i64.store (i32.const 32) (i64.const 0))
+  (i64.store (i32.const 40) (i64.const 0))
+  (i64.store (i32.const 48) (i64.const 1))
+  (i64.store (i32.const 56) (i64.trunc_sat_f64_u (f64.ceil (f64.mul (local.get $ms) (f64.const 1000000)))))
+  (i64.store (i32.const 64) (i64.const 0))
+  (i64.store (i32.const 72) (i64.const 0))
+  (drop (call $rt_poll (i32.const 32) (i32.const 96) (i32.const 1) (i32.const 128))))
+";
+
+/// `__loop.run()`, which ends a program.
+pub(super) fn run(span: Span) -> ast::Expr {
+    method(ident(LOOP, span), "run", Vec::new(), span)
+}
+
+fn method(obj: ast::Expr, name: &str, args: Vec<ast::ExprOrSpread>, span: Span) -> ast::Expr {
+    let prop = ast::MemberProp::Ident(ast::IdentName::new(name.into(), span));
+    let callee = ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(obj), prop });
+    call(callee, args, span)
+}
+
+fn call(callee: ast::Expr, args: Vec<ast::ExprOrSpread>, span: Span) -> ast::Expr {
+    ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(callee)), args, ..Default::default() })
+}
+
+/// The type that `Compiler::library_of` calls `%item<i>`.
+fn item_type(i: usize, span: Span) -> Box<ast::TsType> {
+    let type_name = ast::TsEntityName::Ident(ast::Ident::new_no_ctxt(format!("%item{i}").into(), span));
+    Box::new(ast::TsType::TsTypeRef(ast::TsTypeRef { span, type_name, type_params: None }))
+}
+
+fn arrow(param: &str, body: ast::Expr, span: Span) -> ast::Expr {
+    let p = ast::Pat::Ident(ast::BindingIdent { id: ast::Ident::new_no_ctxt(param.into(), span), type_ann: None });
+    ast::Expr::Arrow(ast::ArrowExpr { span, params: vec![p], body: Box::new(ast::ArrowFunctionBody::Expr(Box::new(body))), ..Default::default() })
+}
+
+impl<'a> Compiler<'a> {
+    /// `T` of a `Promise<T>`.
+    fn promise_item(&self, ty: Ty) -> Option<Ty> {
+        let Ty::Obj(c) = ty else { return None };
+        let mut c = Some(c);
+        while let Some(k) = c {
+            match &self.classes[k].generic {
+                Some((g, args)) if g == "Promise" => return Some(args[0]),
+                _ => c = self.classes[k].parent,
+            }
+        }
+        None
+    }
+
+    /// The same, also for a union with one, such as `T | Promise<T>`.
+    pub(super) fn promised(&self, ty: Ty) -> Option<Ty> {
+        match ty {
+            Ty::Union(u) => self.members(u).into_iter().find_map(|m| self.promise_item(m)),
+            t => self.promise_item(t),
+        }
+    }
+
+    /// What `await` gives for a `ty`.
+    pub(super) fn awaited(&self, ty: Ty) -> Ty {
+        match ty {
+            Ty::Union(u) if self.promised(ty).is_some() => {
+                let members = self.members(u).into_iter().map(|m| self.promise_item(m).unwrap_or(m)).collect();
+                self.union_of(members)
+            }
+            t => self.promise_item(t).unwrap_or(t),
+        }
+    }
+
+    /// That type as a type argument.
+    fn settled(&self, ty: Ty) -> Ty {
+        match self.awaited(ty) {
+            Ty::Void => Ty::Undef,
+            Ty::Int => Ty::Num,
+            Ty::Null => self.unknown(),
+            t => t,
+        }
+    }
+
+    /// Says that the type that `name` stands for holds a `ty`.
+    pub(super) fn expect(&mut self, name: &str, ty: Ty) {
+        let known = self.guess(name);
+        let all = known.map_or(ty, |k| self.joined(k, ty));
+        if known != Some(all) {
+            self.learned_type(name, all);
+        }
+    }
+
+    /// Turns the `Promise<A>` on the stack into a `Promise<B>` if that is
+    /// what `want` asks for and an `A` can be a `B`.
+    pub(super) fn to_promise(&mut self, func: &mut Func, span: Span, want: Ty, got: Ty) -> R<Option<Ty>> {
+        let (Some(a), Some(b)) = (self.promise_item(got), self.promised(want)) else { return Ok(None) };
+        if a == b || !(self.assignable(b, a) || self.is_unknown(a)) {
+            return Ok(None);
+        }
+        self.with_value(func, span, got, |this, func, x| this.library_of(func, span, "__promise_as", vec![x], &[b])).map(Some)
+    }
+
+    /// `f` with an expression for the value of type `ty` on the stack.
+    fn with_value(&mut self, func: &mut Func, span: Span, ty: Ty, f: impl FnOnce(&mut Self, &mut Func, ast::Expr) -> R<Ty>) -> R<Ty> {
+        func.scopes.push(Default::default());
+        let x = format!("%pv{}", func.label_ids);
+        func.label_ids += 1;
+        self.bind_local(func, &x, ty);
+        let r = f(self, func, ident(&x, span));
+        func.scopes.pop();
+        r
+    }
+
+    /// `e` as a promise: itself, or one that has it as its value.
+    fn as_promise(&mut self, func: &mut Func, e: &ast::Expr, want: Option<Ty>) -> R<Ty> {
+        let ty = match self.expr_hint(func, e, want)? {
+            Ty::Int => {
+                func.emit("f64.convert_i32_s");
+                Ty::Num
+            }
+            Ty::Void => {
+                func.emit("global.get $undef");
+                Ty::Undef
+            }
+            t => t,
+        };
+        if self.promise_item(ty).is_some() {
+            return Ok(ty);
+        }
+        let item = self.settled(ty);
+        let item = want.filter(|w| self.assignable(*w, item)).unwrap_or(item);
+        let name = if self.is_unknown(ty) || self.promised(ty).is_some() { "__promise_from" } else { "__promise_new" };
+        self.with_value(func, e.span(), ty, |this, func, x| this.library_of(func, e.span(), name, vec![x], &[item]))
+    }
+
+    /// The calls that `resume.rs` makes, the functions of `Promise`, and
+    /// timers with arguments for their function. `hint` is the type that is
+    /// expected of the call.
+    pub(super) fn promise_call(&mut self, func: &mut Func, c: &ast::CallExpr, hint: Option<Ty>) -> R<Option<Ty>> {
+        let ast::Callee::Expr(callee) = &c.callee else { return Ok(None) };
+        let span = c.span;
+        let name = match &**callee {
+            ast::Expr::Ident(i) => &*i.sym,
+            ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) => {
+                let ours = matches!(&**obj, ast::Expr::Ident(o) if &*o.sym == "Promise") && func.binding("Promise").is_none();
+                if !ours || self.class_ids.contains_key("Promise") {
+                    return Ok(None);
+                }
+                return self.promise_static(func, c, &p.sym, hint.and_then(|h| self.promised(h)));
+            }
+            _ => return Ok(None),
+        };
+        match name {
+            "__promise" => self.as_promise(func, &c.args[0].expr, None).map(Some),
+            "__await" => {
+                let ty = self.as_promise(func, &c.args[0].expr, None)?;
+                self.library_call(func, span, "__await_now", ty, Vec::new(), None).map(Some)
+            }
+            "__sleep" => {
+                let ty = self.expr(func, &c.args[0].expr)?;
+                self.coerce(func, span, Ty::Num, ty)?;
+                self.impure(func);
+                func.emit("call $rt_sleep");
+                Ok(Some(Ty::Void))
+            }
+            "__async_iterator" => {
+                let e = &c.args[0].expr;
+                let ty = self.expr(func, e)?;
+                let own = matches!(ty, Ty::Obj(k) if self.classes[k].methods.contains_key("@asyncIterator") || self.field(k, "@asyncIterator").is_some());
+                if own {
+                    return self.accessor(func, span, ty, "@asyncIterator", Vec::new()).map(Some);
+                }
+                // `{ next() { ... } }`, whose `[Symbol.asyncIterator]` gives itself.
+                let next = match ty {
+                    Ty::Obj(k) => match self.field(k, "next") {
+                        Some((_, Ty::Fn(f))) => self.promise_item(self.sig_of(f).ret).is_some(),
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                if next {
+                    return Ok(Some(ty));
+                }
+                let item = match ty {
+                    Ty::Arr(k) => self.elem(k),
+                    Ty::Str => Ty::Str,
+                    t => match self.iterated(t) {
+                        Some(item) => item,
+                        None => return self.err(e.span(), format!("{} cannot be iterated yet", self.tn(t))),
+                    },
+                };
+                let to = self.settled(item);
+                let make = arrow("%x", call(ident("__promise", span), vec![arg(ident("%x", span))], span), span);
+                self.with_value(func, span, ty, |this, func, x| this.library_of(func, span, "__async_from", vec![x, make], &[item, to])).map(Some)
+            }
+            "__async_close" => {
+                let ty = self.expr(func, &c.args[0].expr)?;
+                if matches!(ty, Ty::Obj(k) if self.classes[k].methods.contains_key("return") || matches!(self.field(k, "return"), Some((_, Ty::Fn(_))))) {
+                    return self.accessor(func, span, ty, "return", Vec::new()).map(Some);
+                }
+                func.emit("drop\nglobal.get $undef");
+                Ok(Some(Ty::Undef))
+            }
+            "setTimeout" | "setInterval" | "setImmediate" | "queueMicrotask" => {
+                if func.binding(name).is_some() || self.globals.contains_key(name) || self.fns.contains_key(name) {
+                    return Ok(None);
+                }
+                let plain = if name == "setTimeout" || name == "setInterval" { 2 } else { 1 };
+                if c.args.len() <= plain {
+                    return Ok(None);
+                }
+                let mut args = c.args.clone();
+                let mut bound = vec![args[0].clone()];
+                bound.extend(args.drain(plain..));
+                if bound.len() > 4 || bound.iter().any(|a| a.spread.is_some()) {
+                    return self.err(span, format!("`{name}` with so many arguments is not supported yet"));
+                }
+                args[0] = arg(call(ident(&format!("__bound{}", bound.len() - 1), span), bound, span));
+                self.call(func, &ast::CallExpr { args, ..c.clone() }).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// `Promise.name(...)`; `hint` is what the promise is expected to hold.
+    fn promise_static(&mut self, func: &mut Func, c: &ast::CallExpr, name: &str, hint: Option<Ty>) -> R<Option<Ty>> {
+        let span = c.span;
+        let hint = match &c.type_args {
+            Some(t) if t.params.len() == 1 => Some(self.settled(self.ty(&t.params[0])?)),
+            _ => hint,
+        };
+        let undefined = ident("undefined", span);
+        let e = match c.args.as_slice() {
+            [] => &undefined,
+            [a] if a.spread.is_none() => &*a.expr,
+            _ => return self.err(span, format!("`Promise.{name}` takes one argument")),
+        };
+        match name {
+            "resolve" => return self.as_promise(func, e, hint).map(Some),
+            "reject" => {
+                let item = hint.unwrap_or_else(|| self.unknown());
+                return self.library_of(func, span, "__promise_rejected", vec![e.clone()], &[item]).map(Some);
+            }
+            "all" | "allSettled" | "race" | "any" => {}
+            _ => return Ok(None),
+        }
+        let library = format!("__Promise_{name}");
+        let promise = |e: &ast::Expr| call(ident("__promise", span), vec![arg(e.clone())], span);
+        let (from, items) = match strip(e) {
+            ast::Expr::Array(a) if a.elems.iter().all(|e| e.as_ref().is_some_and(|e| e.spread.is_none())) => {
+                let elems: Vec<&ast::Expr> = a.elems.iter().flatten().map(|e| &*e.expr).collect();
+                let mut items = Vec::new();
+                for e in &elems {
+                    let ty = self.aside(func, &promise(e))?.0;
+                    items.push(self.settled(ty));
+                }
+                let elems = elems.iter().map(|e| Some(arg(promise(e)))).collect();
+                (ast::Expr::Array(ast::ArrayLit { span, elems }), items)
+            }
+            e => {
+                let ty = self.aside(func, e)?.0;
+                let item = match ty {
+                    Ty::Arr(k) => self.elem(k),
+                    t => match self.iterated(t) {
+                        Some(item) => item,
+                        None => return self.err(e.span(), format!("{} cannot be iterated yet", self.tn(t))),
+                    },
+                };
+                (call(ident("__promises", span), vec![arg(e.clone())], span), vec![self.settled(item)])
+            }
+        };
+        let tuple = hint.filter(|h| matches!(h, Ty::Obj(c) if self.is_tuple(*c)));
+        let mixed = items.windows(2).any(|w| w[0] != w[1]);
+        if name == "all" && (tuple.is_some() || (mixed && !matches!(hint, Some(Ty::Arr(_))))) {
+            let to = match tuple {
+                Some(t) => t,
+                None => {
+                    let members = items.iter().enumerate().map(|(i, t)| Member { name: i.to_string(), ty: *t, literals: Vec::new() });
+                    self.shape(span, members.collect())?
+                }
+            };
+            let value = |i: usize| {
+                let n = ast::Expr::Lit(ast::Lit::Num(ast::Number { span, value: i as f64, raw: None }));
+                let prop = ast::MemberProp::Computed(ast::ComputedPropName { span, expr: Box::new(n) });
+                let v = ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(ident("%vs", span)), prop });
+                Some(arg(ast::Expr::TsAs(ast::TsAsExpr { span, expr: Box::new(v), type_ann: item_type(i + 1, span) })))
+            };
+            let all = ast::Expr::Array(ast::ArrayLit { span, elems: (0..items.len()).map(value).collect() });
+            let mut types = vec![to];
+            types.extend(items);
+            return self.library_first(func, span, "__promise_tuple", vec![from, arrow("%vs", all, span)], &types, 1).map(Some);
+        }
+        let joined = items.into_iter().reduce(|a, b| self.joined(a, b)).unwrap_or_else(|| self.unknown());
+        let item = match (name, hint) {
+            ("all", Some(Ty::Arr(k))) => self.elem(k),
+            ("race" | "any", Some(h)) => h,
+            _ => joined,
+        };
+        self.library_of(func, span, &library, vec![from], &[item]).map(Some)
+    }
+}

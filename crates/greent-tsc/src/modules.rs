@@ -476,6 +476,12 @@ impl Joiner<'_> {
             }
         }
         body.extend(library);
+        // The library's variables first: the program uses them as it starts.
+        let (mut first, rest): (Vec<_>, Vec<_>) = body.into_iter().partition(
+            |i| matches!(i, ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Var(v))) if matches!(&v.decls[0].name, ast::Pat::Ident(n) if n.id.sym.starts_with("__"))),
+        );
+        first.extend(rest);
+        let body = first;
         let mut module = ast::Module { body, ..Default::default() };
         let mut program = desugar::Program::default();
         program.run(&mut module);

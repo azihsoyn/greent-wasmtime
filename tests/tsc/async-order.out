@@ -1,0 +1,24 @@
+script start
+a1 start
+a2
+p1
+p1 after
+script end
+a1 end
+then1
+micro
+a
+caught x
+then2
+b
+ret await
+finally
+c
+ret promise
+nested 2
+d
+e
+after finally
+timeout 0
+timeout 5
+timeout 10

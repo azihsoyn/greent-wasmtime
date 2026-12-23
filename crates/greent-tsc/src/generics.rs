@@ -193,6 +193,9 @@ impl<'a> Compiler<'a> {
                 return Ok(h);
             }
         }
+        if &*c.sym == "Promise" {
+            return self.class_instance(c, vec![self.unknown()]);
+        }
         let decl: &'a ast::Class = self.generic_classes[&*c.sym];
         let tps = Self::type_param_names(&decl.type_params);
         let env = self.infer_ctor(func, decl, n.args.as_deref().unwrap_or(&[]))?;
@@ -264,13 +267,34 @@ impl<'a> Compiler<'a> {
             }
         } else {
             let pats: Vec<&ast::Pat> = f.params.iter().map(|p| &p.pat).collect();
+            // A type that what is expected of the call gives is taken instead
+            // of a narrower one.
+            let hint = func.expected.filter(|(at, _)| *at == c.span).map(|(_, h)| h);
             self.infer(func, &pats, &c.args, &tps, &mut env)?;
+            if let (Some(h), Some(ret)) = (hint, &f.return_type) {
+                let mut wide = HashMap::new();
+                self.unify(&ret.type_ann, h, &tps, &mut wide);
+                for (p, w) in wide {
+                    let fits = match env.get(&p) {
+                        None | Some(Ty::Null) => true,
+                        Some(got) => *got != w && !self.is_unknown(w) && self.assignable(w, *got),
+                    };
+                    if fits && w != Ty::Null {
+                        env.insert(p, w);
+                    }
+                }
+            }
         }
         let mut args = Vec::new();
         for p in &tps {
             match env.get(p) {
                 Some(Ty::Null) | None => {
-                    return self.err(span, format!("cannot infer `{p}` of `{name}`; give it as `{name}<...>(...)`"));
+                    let default = f.type_params.as_ref().and_then(|t| t.params.iter().find(|t| *t.name.sym == **p)?.default.as_ref());
+                    let Some(default) = default else {
+                        return self.err(span, format!("cannot infer `{p}` of `{name}`; give it as `{name}<...>(...)`"));
+                    };
+                    let ty = self.ty(default)?;
+                    args.push(ty);
                 }
                 Some(t) => args.push(*t),
             }
@@ -448,7 +472,15 @@ impl<'a> Compiler<'a> {
             for (t, a) in pairs.iter().filter(|(_, a)| is_closure(a)) {
                 // The closure's parameters as far as they are known.
                 self.type_env.borrow_mut().push(env.clone());
-                let hint = match super::strip_ts(t) {
+                // `((x: T) => U) | null`.
+                let of = match super::strip_ts(t) {
+                    ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u)) => {
+                        let is_fn = |t: &&Box<ast::TsType>| matches!(super::strip_ts(t), ast::TsType::TsFnOrConstructorType(_));
+                        u.types.iter().find(is_fn).map_or(super::strip_ts(t), |t| super::strip_ts(t))
+                    }
+                    t => t,
+                };
+                let hint = match of {
                     ast::TsType::TsFnOrConstructorType(ast::TsFnOrConstructorType::TsFnType(ft)) => {
                         let params: R<Vec<Ty>> = ft
                             .params
@@ -470,7 +502,7 @@ impl<'a> Compiler<'a> {
                 let got = self.aside_hint(func, &a.expr, hint);
                 self.hint_params_only = false;
                 match got {
-                    Ok((got, _)) => self.unify(t, got, tps, env),
+                    Ok((got, _)) => self.unify(of, got, tps, env),
                     Err(e) => {
                         result = Err(e);
                         break;
@@ -565,6 +597,16 @@ impl<'a> Compiler<'a> {
                 }
             }
             (ast::TsType::TsTypeLit(l), got) => self.unify_members(&l.members, got, tps, env),
+            // `T | Promise<T>`, for a value or a promise of one.
+            (ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u)), got)
+                if matches!(&u.types[..], [t, p] if is_promise_of(p, t)) =>
+            {
+                let got = match self.awaited(got) {
+                    Ty::Void => Ty::Undef,
+                    t => t,
+                };
+                self.unify(&u.types[0], got, tps, env);
+            }
             // `Node<T> | null` for a `Node<number>`.
             (ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u)), got @ (Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_))) => {
                 let mut rest = u.types.iter().filter(|t| {
@@ -668,4 +710,18 @@ impl<'a> Compiler<'a> {
         }
         Ok(())
     }
+}
+
+/// Whether `p` is `Promise<t>` for a name `t`.
+fn is_promise_of(p: &ast::TsType, t: &ast::TsType) -> bool {
+    let name = |t: &ast::TsType| match t {
+        ast::TsType::TsTypeRef(r) => match &r.type_name {
+            ast::TsEntityName::Ident(i) => Some(i.sym.clone()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let ast::TsType::TsTypeRef(r) = p else { return false };
+    let args = r.type_params.as_ref().map_or(&[][..], |a| &a.params[..]);
+    name(p).is_some_and(|n| &*n == "Promise") && matches!(args, [a] if name(a).is_some() && name(a) == name(t))
 }

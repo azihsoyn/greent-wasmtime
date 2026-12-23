@@ -284,7 +284,7 @@ impl<'a> Compiler<'a> {
         let it = format!("%it{}", func.label_ids);
         func.label_ids += 1;
         self.bind_local(func, &it, got);
-        let r = self.library_of(func, span, name, ident(&it, span), &[item]);
+        let r = self.library_of(func, span, name, vec![ident(&it, span)], &[item]);
         func.scopes.pop();
         r.map(Some)
     }
@@ -320,7 +320,7 @@ impl<'a> Compiler<'a> {
             };
         }
         let span = o.span;
-        self.library_of(func, span, "__protocol_like", ast::Expr::Object(o.clone()), &[item])
+        self.library_of(func, span, "__protocol_like", vec![ast::Expr::Object(o.clone())], &[item])
     }
 
     fn iterable_of(&self, item: Ty) -> Option<Ty> {
@@ -348,13 +348,19 @@ impl<'a> Compiler<'a> {
         self.bind_local(func, &it, ty);
         let body = Box::new(ast::ArrowFunctionBody::Expr(method_of(&it, method, span)));
         let f = ast::Expr::Arrow(ast::ArrowExpr { span, body, ..Default::default() });
-        let r = self.library_of(func, span, name, f, types);
+        let r = self.library_of(func, span, name, vec![f], types);
         func.scopes.pop();
         r
     }
 
     /// Calls library function `name<types>(e)`.
-    fn library_of(&mut self, func: &mut Func, span: Span, name: &str, e: ast::Expr, types: &[Ty]) -> R<Ty> {
+    pub(super) fn library_of(&mut self, func: &mut Func, span: Span, name: &str, args: Vec<ast::Expr>, types: &[Ty]) -> R<Ty> {
+        self.library_first(func, span, name, args, types, types.len())
+    }
+
+    /// The same with only the first `n` types as its type arguments. All are
+    /// `%item0`, `%item1` and so on in `args`.
+    pub(super) fn library_first(&mut self, func: &mut Func, span: Span, name: &str, args: Vec<ast::Expr>, types: &[Ty], n: usize) -> R<Ty> {
         let mut env = self.type_env.borrow().last().cloned().unwrap_or_default();
         let mut params = Vec::new();
         for (i, ty) in types.iter().enumerate() {
@@ -363,10 +369,11 @@ impl<'a> Compiler<'a> {
             let t = ast::TsEntityName::Ident(ast::Ident::new_no_ctxt(t.into(), span));
             params.push(Box::new(ast::TsType::TsTypeRef(ast::TsTypeRef { span, type_name: t, type_params: None })));
         }
+        params.truncate(n);
         let call = ast::CallExpr {
             span,
             callee: ast::Callee::Expr(Box::new(ident(name, span))),
-            args: vec![super::records::arg(e)],
+            args: args.into_iter().map(super::records::arg).collect(),
             type_args: Some(Box::new(ast::TsTypeParamInstantiation { span, params })),
             ..Default::default()
         };

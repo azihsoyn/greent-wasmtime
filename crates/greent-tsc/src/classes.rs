@@ -106,6 +106,15 @@ impl<'a> Compiler<'a> {
             }
     }
 
+    /// What `setTimeout` gives.
+    fn timer(&self, span: Span) -> R<Ty> {
+        self.wanted.borrow_mut().insert("__Timer".into());
+        match self.class_ids.get("__Timer") {
+            Some(c) => Ok(Ty::Obj(*c)),
+            None => self.err(span, "the class of timers is in the next compile"),
+        }
+    }
+
     pub(super) fn array(&self, elem: Ty) -> Ty {
         let mut arrays = self.arrays.borrow_mut();
         let i = match arrays.iter().position(|t| *t == elem) {
@@ -158,11 +167,33 @@ impl<'a> Compiler<'a> {
                             e => Ok(self.array(e)),
                         },
                         ("Readonly", Some([t])) if !known => self.ty(t),
+                        ("Awaited", Some([t])) if !known => Ok(self.awaited(self.ty(t)?)),
+                        // `ReturnType<typeof f>`.
+                        ("ReturnType", Some([t])) if !known => match &**t {
+                            ast::TsType::TsTypeQuery(ast::TsTypeQuery { expr_name: ast::TsTypeQueryExpr::TsEntityName(ast::TsEntityName::Ident(f)), .. }) => {
+                                if let "setTimeout" | "setInterval" | "setImmediate" = &*f.sym {
+                                    return self.timer(r.span);
+                                }
+                                match self.fns.get(&*f.sym) {
+                                    Some(sig) => Ok(sig.ret),
+                                    None => self.err(f.span, format!("the return type of `{}` is not known here", f.sym)),
+                                }
+                            }
+                            t => match self.ty(t)? {
+                                Ty::Fn(f) => Ok(self.sig_of(f).ret),
+                                t => self.err(r.span, format!("{} is not a function", self.tn(t))),
+                            },
+                        },
                         (name, Some(args)) if !known && !self.aliases.contains_key(name) && Self::makes_type(name, args.len()) => self.made_type(r.span, name, args),
                         _ => self
                             .alias(i, r.type_params.as_deref())
                             .unwrap_or_else(|| self.class_named(i, r.type_params.as_deref()).map(Ty::Obj)),
                     }
+                }
+                ast::TsEntityName::TsQualifiedName(q)
+                    if matches!(&q.left, ast::TsEntityName::Ident(n) if &*n.sym == "NodeJS") && matches!(&*q.right.sym, "Timeout" | "Timer" | "Immediate") =>
+                {
+                    self.timer(r.span)
                 }
                 _ => self.err(r.span, unsupported),
             },
@@ -178,7 +209,7 @@ impl<'a> Compiler<'a> {
                 let mut members = Vec::new();
                 for t in &u.types {
                     match self.ty(t)? {
-                        Ty::Void => return self.err(u.span, unsupported),
+                        Ty::Void => members.push(Ty::Undef),
                         ty => members.push(ty),
                     }
                 }
@@ -309,10 +340,18 @@ impl<'a> Compiler<'a> {
                         if p.is_static {
                             return self.err(p.span, "static fields are not supported yet");
                         }
-                        let Some(t) = &p.type_ann else {
-                            return self.err(p.span, "a field needs a type");
+                        let mut ty = match (&p.type_ann, &p.value) {
+                            (Some(t), _) => self.ty(&t.type_ann)?,
+                            // What its initializer is, once an earlier compile has found it.
+                            (None, Some(init)) => {
+                                let name = format!("{}.{}", self.classes[id].name, key.sym);
+                                self.named_guess(&name).unwrap_or_else(|| {
+                                    self.untyped_fields.push((id, name, init));
+                                    Ty::Undef
+                                })
+                            }
+                            (None, None) => return self.err(p.span, "a field needs a type"),
                         };
-                        let mut ty = self.ty(&t.type_ann)?;
                         if p.is_optional {
                             ty = self.optional(ty);
                         }
@@ -324,7 +363,7 @@ impl<'a> Compiler<'a> {
                                 format!("the field `{}` cannot be declared here", key.sym),
                             );
                         }
-                        let literals = self.literals(&t.type_ann, 0);
+                        let literals = p.type_ann.as_ref().map_or(Vec::new(), |t| self.literals(&t.type_ann, 0));
                         if !p.is_optional && !literals.is_empty() {
                             self.classes[id].literals.insert(key.sym.to_string(), literals);
                         }
@@ -776,8 +815,20 @@ impl<'a> Compiler<'a> {
                 return self.iterator_lit(func, o, item);
             }
         }
-        let ty = self.expr_hinted(func, e, hint)?;
+        let ty = match super::strip(e) {
+            ast::Expr::Call(c) if hint.is_some() => match self.promise_call(func, c, hint)? {
+                Some(t) => t,
+                None => {
+                    func.expected = hint.map(|h| (c.span, h));
+                    self.expr_hinted(func, e, hint)?
+                }
+            },
+            _ => self.expr_hinted(func, e, hint)?,
+        };
         if let Some(h) = hint {
+            if let Some(t) = self.to_promise(func, e.span(), h, ty)? {
+                return Ok(t);
+            }
             if let Some(t) = self.to_iteration(func, e.span(), h, ty)? {
                 return Ok(t);
             }
@@ -815,6 +866,15 @@ impl<'a> Compiler<'a> {
             }
             h => h,
         };
+        if let (ast::Expr::Arrow(a), Some(Ty::Fn(f))) = (super::strip(e), hint) {
+            let n = self.sig_of(f).params.len();
+            if let ([ast::Pat::Ident(p)], ast::ArrowFunctionBody::Expr(body), true) = (&a.params[..], &*a.body, n > 1) {
+                if let (true, ast::Expr::Call(c)) = (p.id.sym.starts_with(super::desugar::CONSOLE), &**body) {
+                    let ast::Callee::Expr(log) = &c.callee else { unreachable!() };
+                    return self.closure(func, &super::desugar::console_value(log, n, a.span), hint);
+                }
+            }
+        }
         if let x @ (ast::Expr::Arrow(_) | ast::Expr::Fn(_)) = super::strip(e) {
             return self.closure(func, x, hint);
         }
