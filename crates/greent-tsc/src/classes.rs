@@ -207,6 +207,7 @@ impl<'a> Compiler<'a> {
             methods: Default::default(),
             generic_methods: Default::default(),
             ctor: Vec::new(),
+            ctor_rest: false,
         });
     }
 
@@ -276,6 +277,7 @@ impl<'a> Compiler<'a> {
                 self.classes[id].literals = self.classes[p].literals.clone();
             }
             self.type_env.borrow_mut().push(self.classes[id].env.clone());
+            let mut ctor_rest = self.classes[id].parent.is_some_and(|p| self.classes[p].ctor_rest);
             let (mut fields, mut methods, mut generic, mut ctor) = match self.classes[id].parent {
                 Some(p) => {
                     let p = &self.classes[p];
@@ -347,6 +349,9 @@ impl<'a> Compiler<'a> {
                             if *def == id {
                                 return self.err(m.span, format!("`{name}` is declared twice"));
                             }
+                            if sig.infer {
+                                (sig.ret, sig.infer) = (old.ret, old.infer);
+                            }
                             if old.params != sig.params || old.ret != sig.ret {
                                 return self.err(
                                     m.span,
@@ -358,6 +363,7 @@ impl<'a> Compiler<'a> {
                     }
                     ast::ClassMember::Constructor(c) => {
                         ctor.clear();
+                        ctor_rest = matches!(c.params.last(), Some(ast::ParamOrTsParamProp::Param(p)) if matches!(p.pat, ast::Pat::Rest(_)));
                         for p in &c.params {
                             let ast::ParamOrTsParamProp::Param(p) = p else {
                                 return self
@@ -377,7 +383,7 @@ impl<'a> Compiler<'a> {
                 }
             }
             let c = &mut self.classes[id];
-            (c.fields, c.methods, c.generic_methods, c.ctor) = (fields, methods, generic, ctor);
+            (c.fields, c.methods, c.generic_methods, c.ctor, c.ctor_rest) = (fields, methods, generic, ctor, ctor_rest);
             self.type_env.borrow_mut().pop();
         }
         (0..self.classes.len()).try_for_each(|id| self.check_implements(id))
@@ -611,6 +617,7 @@ impl<'a> Compiler<'a> {
                 unreachable!()
             };
             for (method, env) in self.method_versions(id, &key.sym) {
+                self.infer_method(id, &method)?;
                 self.type_env.borrow_mut().push(env);
                 let sig = self.classes[id].methods[&method].0.clone();
                 let mut func = Func::new(&format!("{name}.{}", method), Kind::Plain, sig.ret);
@@ -677,7 +684,7 @@ impl<'a> Compiler<'a> {
         }
         func.emit("local.get $this");
         let key = format!("{}.constructor", self.classes[self.ctor_owner(p)].name);
-        self.args(func, c.span, &c.args, &self.classes[p].ctor.clone(), key)?;
+        self.args(func, c.span, &c.args, &self.classes[p].ctor.clone(), self.classes[p].ctor_rest, key)?;
         func.emit(&format!("call $ctor_{}", self.classes[p].name));
         self.field_inits(func, id)?;
         func.inits_done = true;
@@ -702,7 +709,7 @@ impl<'a> Compiler<'a> {
         self.impure(func);
         self.this(func, s.span)?;
         let key = format!("{}.{}", self.classes[self.method_root(p, &name)].name, name);
-        self.args(func, c.span, &c.args, &sig.params, key)?;
+        self.args(func, c.span, &c.args, &sig.params, sig.rest, key)?;
         func.emit(&format!("call $m_{}_{name}", self.classes[d].name));
         Ok(sig.ret)
     }
@@ -713,8 +720,10 @@ impl<'a> Compiler<'a> {
         span: Span,
         args: &[ast::ExprOrSpread],
         params: &[Ty],
+        rest: bool,
         key: String,
     ) -> R<()> {
+        let args = &self.arguments(func, args, params, rest)?[..];
         let least = params.iter().rposition(|t| !self.takes_undefined(*t)).map_or(0, |i| i + 1);
         if args.len() < least || args.len() > params.len() {
             return self.err(span, format!("{} arguments are expected", params.len()));
@@ -725,7 +734,7 @@ impl<'a> Compiler<'a> {
                 continue;
             };
             if a.spread.is_some() {
-                return self.err(a.span(), "spread arguments are not supported yet");
+                return self.err(a.span(), "only an array literal or a tuple can be spread into these parameters");
             }
             let got = if *want == Ty::Int && self.is_int32(func, &a.expr) {
                 self.operand32(func, &a.expr)?;
@@ -871,7 +880,7 @@ impl<'a> Compiler<'a> {
         self.impure(func);
         let params = self.classes[id].ctor.clone();
         let key = format!("{}.constructor", self.classes[self.ctor_owner(id)].name);
-        self.args(func, n.span, n.args.as_deref().unwrap_or(&[]), &params, key)?;
+        self.args(func, n.span, n.args.as_deref().unwrap_or(&[]), &params, self.classes[id].ctor_rest, key)?;
         func.emit(&format!("call $new_{}", self.classes[id].name));
         Ok(Ty::Obj(id))
     }
@@ -907,6 +916,9 @@ impl<'a> Compiler<'a> {
 
     pub(super) fn member(&mut self, func: &mut Func, m: &ast::MemberExpr) -> R<Ty> {
         let raw = std::mem::take(&mut func.raw);
+        if let Some(v) = self.static_value(func, m) {
+            return Ok(Self::number(func, v));
+        }
         let key = self.member_path(func, m).map(|(k, _)| k);
         let obj = self.expr(func, &m.obj)?;
         if let (Ty::Obj(c), Some(name)) = (obj, field_name(&m.prop)) {
@@ -920,6 +932,13 @@ impl<'a> Compiler<'a> {
             return self.err(m.prop.span(), format!("`{}` has no field `{name}`", self.classes[c].shown));
         }
         match (obj, &m.prop) {
+            (Ty::Str, ast::MemberProp::Computed(c)) => {
+                // Past the end it is "", where JavaScript has undefined.
+                let ty = self.expr(func, &c.expr)?;
+                self.coerce(func, c.span, Ty::Num, ty)?;
+                self.call_str_fn(func, "$str_char_at");
+                Ok(Ty::Str)
+            }
             (Ty::Str, ast::MemberProp::Ident(p)) if &*p.sym == "length" => {
                 Ok(Self::string_length(func))
             }
@@ -1108,6 +1127,9 @@ local.set $x
         if obj == Ty::Str {
             return self.string_method(func, c, p);
         }
+        if obj.numeric() || obj == Ty::Bool {
+            return self.primitive_method(func, c, p, obj);
+        }
         let Ty::Obj(cid) = obj else {
             return self.err(m.span, format!("{} has no methods", self.tn(obj)));
         };
@@ -1152,7 +1174,7 @@ local.set $x
             }
         };
         let key = format!("{}.{}", self.classes[self.method_root(cid, &name)].name, name);
-        self.args(func, c.span, &c.args, &sig.params, key)?;
+        self.args(func, c.span, &c.args, &sig.params, sig.rest, key)?;
         func.emit(&format!("call ${target}"));
         Ok(sig.ret)
     }

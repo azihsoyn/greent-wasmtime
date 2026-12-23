@@ -125,6 +125,10 @@ impl Compiler<'_> {
                 func.emit(&format!("drop\ncall $lit{lit}"));
             }
             Ty::Union(u) => self.union_to_string(func, span, u)?,
+            Ty::Obj(c) if self.classes[c].methods.contains_key("toString") => {
+                let got = self.accessor(func, span, ty, "toString", Vec::new())?;
+                self.coerce(func, span, Ty::Str, got)?;
+            }
             t => return self.err(span, format!("{} cannot be turned into a string yet", self.tn(t))),
         }
         Ok(())
@@ -183,7 +187,8 @@ impl Compiler<'_> {
             "trim" | "trimStart" | "trimEnd" => (0, 0),
             "split" => (0, 2),
             "concat" => (0, usize::MAX),
-            _ => return self.err(name.span, format!("string has no method `{method}` yet")),
+            "toString" | "valueOf" if c.args.is_empty() => return Ok(Ty::Str),
+            _ => return self.library_method(func, c, name, "str", Ty::Str),
         };
         let args = c.args.as_slice();
         if let Some(a) = args.iter().find(|a| a.spread.is_some()) {

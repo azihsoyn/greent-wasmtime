@@ -10,6 +10,28 @@
     (drop (call $rt_clock (i32.const 1) (i64.const 1) (i32.const 8)))
     (f64.div (f64.convert_i64_u (i64.load (i32.const 8))) (f64.const 1000000)))
 
+  ;; Date.now(): the time in whole milliseconds.
+  (func $rt_date (result f64)
+    (drop (call $rt_clock (i32.const 0) (i64.const 1) (i32.const 16)))
+    (f64.convert_i64_u (i64.div_u (i64.load (i32.const 16)) (i64.const 1000000))))
+  (func $rt_from_bits (param $hi i32) (param $lo i32) (result f64)
+    (f64.reinterpret_i64 (i64.or
+      (i64.shl (i64.extend_i32_u (local.get $hi)) (i64.const 32))
+      (i64.extend_i32_u (local.get $lo)))))
+  ;; Math.random(): xorshift64*, started from the clock.
+  (global $rt_seed (mut i64) (i64.const 0))
+  (func $rt_random (result f64) (local $x i64)
+    (local.set $x (global.get $rt_seed))
+    (if (i64.eqz (local.get $x)) (then
+      (drop (call $rt_clock (i32.const 0) (i64.const 1) (i32.const 16)))
+      (local.set $x (i64.or (i64.mul (i64.load (i32.const 16)) (i64.const 0x9E3779B97F4A7C15)) (i64.const 1)))))
+    (local.set $x (i64.xor (local.get $x) (i64.shr_u (local.get $x) (i64.const 12))))
+    (local.set $x (i64.xor (local.get $x) (i64.shl (local.get $x) (i64.const 25))))
+    (local.set $x (i64.xor (local.get $x) (i64.shr_u (local.get $x) (i64.const 27))))
+    (global.set $rt_seed (local.get $x))
+    (f64.mul
+      (f64.convert_i64_u (i64.shr_u (i64.mul (local.get $x) (i64.const 0x2545F4914F6CDD1D)) (i64.const 11)))
+      (f64.const 0x1p-53)))
   (func $rt_flush
     (i32.store (i32.const 0) (i32.const 1024))
     (i32.store (i32.const 4) (i32.sub (global.get $rt_pos) (i32.const 1024)))

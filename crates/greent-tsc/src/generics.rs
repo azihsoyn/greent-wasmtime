@@ -27,19 +27,30 @@ pub(super) enum TyKey {
     Plain(&'static str),
     Obj(String),
     Arr(Box<TyKey>),
-    Fn(Vec<TyKey>, Box<TyKey>),
+    /// Parameters, whether the last is a rest parameter, and the result.
+    Fn(Vec<TyKey>, bool, Box<TyKey>),
     Union(Vec<TyKey>),
 }
 
 /// What compiling an argument only to learn its type leaves behind, to be
 /// put back afterwards.
-struct Snapshot {
+pub(super) struct Snapshot {
     lifted: usize,
     closure_types: usize,
     fn_table: usize,
 }
 
 impl<'a> Compiler<'a> {
+    pub(super) fn snapshot(&self) -> Snapshot {
+        Snapshot { lifted: self.lifted.len(), closure_types: self.closure_types.len(), fn_table: self.fn_table.len() }
+    }
+
+    pub(super) fn restore(&mut self, s: Snapshot) {
+        self.lifted.truncate(s.lifted);
+        self.closure_types.truncate(s.closure_types);
+        self.fn_table.truncate(s.fn_table);
+    }
+
     /// Whether `name` here calls a generic function.
     pub(super) fn is_generic(&self, func: &Func, name: &str) -> bool {
         func.binding(name).is_none() && !self.globals.contains_key(name) && self.generics.contains_key(name)
@@ -65,13 +76,13 @@ impl<'a> Compiler<'a> {
             Ty::Arr(a) => TyKey::Arr(Box::new(self.ty_key(self.elem(a)))),
             Ty::Fn(f) => {
                 let sig = self.sig_of(f);
-                TyKey::Fn(sig.params.iter().map(|t| self.ty_key(*t)).collect(), Box::new(self.ty_key(sig.ret)))
+                TyKey::Fn(sig.params.iter().map(|t| self.ty_key(*t)).collect(), sig.rest, Box::new(self.ty_key(sig.ret)))
             }
             Ty::Union(u) => TyKey::Union(self.members(u).into_iter().map(|t| self.ty_key(t)).collect()),
         }
     }
 
-    fn key_ty(&self, key: &TyKey) -> Ty {
+    pub(super) fn key_ty(&self, key: &TyKey) -> Ty {
         match key {
             TyKey::Plain("number") => Ty::Num,
             TyKey::Plain("boolean") => Ty::Bool,
@@ -81,9 +92,9 @@ impl<'a> Compiler<'a> {
             TyKey::Plain(_) => Ty::Str,
             TyKey::Obj(name) => Ty::Obj(self.class_ids[name]),
             TyKey::Arr(e) => self.array(self.key_ty(e)),
-            TyKey::Fn(params, ret) => {
+            TyKey::Fn(params, rest, ret) => {
                 let params = params.iter().map(|t| self.key_ty(t)).collect();
-                self.fn_type(Sig { params, ret: self.key_ty(ret) })
+                self.fn_type(Sig { params, ret: self.key_ty(ret), rest: *rest, infer: false })
             }
             TyKey::Union(m) => self.union_of(m.iter().map(|t| self.key_ty(t)).collect()),
         }
@@ -194,6 +205,13 @@ impl<'a> Compiler<'a> {
             self.type_env.borrow_mut().pop();
             self.fns.insert(inst.clone(), sig?);
         }
+        if self.fns[&inst].infer {
+            let env = Self::type_params(f).into_iter().zip(self.instances[idx].1.iter().copied()).collect();
+            self.type_env.borrow_mut().push(env);
+            let r = self.infer_fn(&inst, f);
+            self.type_env.borrow_mut().pop();
+            r?;
+        }
         Ok(inst)
     }
 
@@ -267,6 +285,9 @@ impl<'a> Compiler<'a> {
             self.type_env.borrow_mut().pop();
             let mut sig = sig?;
             self.int_params(&format!("{}.{inst}", self.classes[root].name), &mut sig.params);
+            if let Some((old, _)) = methods.get(&inst).filter(|_| sig.infer) {
+                (sig.ret, sig.infer) = (old.ret, old.infer);
+            }
             if methods.get(&inst).is_some_and(|(old, _)| *old != sig) {
                 return self.err(m.span, format!("`{name}` overrides a method with another signature"));
             }
@@ -314,12 +335,17 @@ impl<'a> Compiler<'a> {
     /// it with the type arguments given or inferred.
     pub(super) fn method_called(&mut self, func: &mut Func, c: &ast::CallExpr, cid: usize, m: &ast::IdentName) -> R<String> {
         let name = m.sym.to_string();
-        let Some(&(root, def)) = self.classes[cid].generic_methods.get(&name) else { return Ok(name) };
+        let Some(&(root, def)) = self.classes[cid].generic_methods.get(&name) else {
+            self.infer_method(cid, &name)?;
+            return Ok(name);
+        };
         let f = self.method_decl(def, &name).expect("declares it");
         let args = self.type_args(func, c, f, &name, m.span, self.classes[def].env.clone())?;
         let key = (self.classes[root].name.clone(), name, args.iter().map(|t| self.ty_key(*t)).collect::<Vec<_>>());
         if let Some(i) = self.spec.method_instances.iter().position(|k| *k == key) {
-            return Ok(format!("{}__g{i}", key.1));
+            let name = format!("{}__g{i}", key.1);
+            self.infer_method(cid, &name)?;
+            return Ok(name);
         }
         if self.spec.method_instances.len() >= MAX_CLASS_INSTANCES {
             return self.err(m.span, format!("`{}` needs more than {MAX_CLASS_INSTANCES} instances of generic methods", m.sym));
@@ -367,30 +393,35 @@ impl<'a> Compiler<'a> {
     /// Binds the type parameters from the arguments' types: first those that
     /// are not closures, then closures typed by what is known so far.
     fn infer(&mut self, func: &mut Func, params: &[&ast::Pat], args: &[ast::ExprOrSpread], tps: &[String], env: &mut HashMap<String, Ty>) -> R<()> {
-        let snap = Snapshot {
-            lifted: self.lifted.len(),
-            closure_types: self.closure_types.len(),
-            fn_table: self.fn_table.len(),
-        };
-        let pairs: Vec<(&ast::Pat, &ast::ExprOrSpread)> = params.iter().copied().zip(args).collect();
+        let snap = self.snapshot();
         let is_closure = |a: &ast::ExprOrSpread| matches!(super::strip(&a.expr), ast::Expr::Arrow(_) | ast::Expr::Fn(_));
         fn ann(p: &ast::Pat) -> Option<&ast::TsType> {
             match p {
                 ast::Pat::Ident(b) => b.type_ann.as_ref().map(|t| &*t.type_ann),
+                ast::Pat::Rest(r) => r.type_ann.as_ref().map(|t| &*t.type_ann),
                 _ => None,
             }
         }
-        let mut result = Ok(());
-        for (p, a) in pairs.iter().filter(|(_, a)| !is_closure(a)) {
+        let mut pairs: Vec<(&ast::TsType, &ast::ExprOrSpread)> = Vec::new();
+        for (i, p) in params.iter().enumerate() {
             let Some(t) = ann(p) else { continue };
+            match (p, super::strip_ts(t)) {
+                // Each argument is an element, but one that is spread.
+                (ast::Pat::Rest(_), ast::TsType::TsArrayType(of)) => {
+                    pairs.extend(args.iter().skip(i).map(|a| (if a.spread.is_some() { t } else { &*of.elem_type }, a)));
+                }
+                _ => pairs.extend(args.get(i).map(|a| (t, a))),
+            }
+        }
+        let mut result = Ok(());
+        for (t, a) in pairs.iter().filter(|(_, a)| !is_closure(a)) {
             if let Err(e) = self.infer_from(func, t, &a.expr, tps, env) {
                 result = Err(e);
                 break;
             }
         }
         if result.is_ok() {
-            for (p, a) in pairs.iter().filter(|(_, a)| is_closure(a)) {
-                let Some(t) = ann(p) else { continue };
+            for (t, a) in pairs.iter().filter(|(_, a)| is_closure(a)) {
                 // The closure's parameters as far as they are known.
                 self.type_env.borrow_mut().push(env.clone());
                 let hint = match super::strip_ts(t) {
@@ -406,7 +437,7 @@ impl<'a> Compiler<'a> {
                                 q => self.err(q.span(), "only plain parameters are supported yet"),
                             })
                             .collect();
-                        params.ok().map(|params| self.fn_type(Sig { params, ret: Ty::Void }))
+                        params.ok().map(|params| self.fn_type(Sig { params, ret: Ty::Void, rest: false, infer: false }))
                     }
                     _ => None,
                 };
@@ -423,9 +454,7 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
-        self.lifted.truncate(snap.lifted);
-        self.closure_types.truncate(snap.closure_types);
-        self.fn_table.truncate(snap.fn_table);
+        self.restore(snap);
         result
     }
 

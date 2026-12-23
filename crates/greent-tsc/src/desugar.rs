@@ -421,7 +421,12 @@ impl VisitMut for File {
             let ([d], ast::VarDeclKind::Const) = (v.decls.as_slice(), v.kind) else { continue };
             let (ast::Pat::Ident(b), Some(init)) = (&d.name, &d.init) else { continue };
             let ast::Expr::Arrow(a) = &**init else { continue };
-            if b.type_ann.is_some() || a.return_type.is_none() || a.is_async {
+            let typed = a.params.iter().all(|p| match p {
+                ast::Pat::Ident(b) => b.type_ann.is_some(),
+                ast::Pat::Rest(r) => r.type_ann.is_some(),
+                _ => true,
+            });
+            if b.type_ann.is_some() || !typed || a.is_async {
                 continue;
             }
             let body = match &*a.body {

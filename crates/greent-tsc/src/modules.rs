@@ -412,7 +412,7 @@ impl Joiner<'_> {
         let mut props = Props::default();
         body.iter().for_each(|i| i.visit_with(&mut props));
         let mut items: Vec<(HashSet<String>, HashSet<String>, bool, ast::ModuleItem)> = Vec::new();
-        for item in self.parse("library.ts", LIBRARY.into())?.body {
+        for item in self.parse("library.ts", format!("{LIBRARY}{}", case_tables()))?.body {
             let ast::ModuleItem::Stmt(ast::Stmt::Decl(d)) = &item else { continue };
             let (mut names, mut uses) = (HashSet::new(), Idents::default());
             declared(d, &mut names);
@@ -459,6 +459,23 @@ impl Joiner<'_> {
         }
         Ok(Joined { module, renamed })
     }
+}
+
+/// `__upperFrom` and `__upperTo`, and the same for `lower`: the characters
+/// that have another case, in order, and that.
+fn case_tables() -> String {
+    fn table(name: &str, other: impl Fn(char) -> String) -> String {
+        let (mut from, mut to) = (String::new(), String::new());
+        for c in (0x80..0x1FFFF).filter_map(char::from_u32) {
+            let o = other(c);
+            if !o.chars().eq([c]) {
+                from.push_str(&format!("{},", c as u32));
+                to.push_str(&format!("\"{o}\","));
+            }
+        }
+        format!("function __{name}From(): number[] {{ return [{from}]; }}\nfunction __{name}To(): string[] {{ return [{to}]; }}\n")
+    }
+    table("upper", |c| c.to_uppercase().collect()) + &table("lower", |c| c.to_lowercase().collect())
 }
 
 /// The names of properties.
