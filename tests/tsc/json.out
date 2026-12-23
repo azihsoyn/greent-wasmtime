@@ -1,0 +1,84 @@
+{"a":1,"b":"x\n\"\\","c":[1,2.5,0,null,1e+21],"d":null,"f":true}
+[] {} "é\u0007 \ud800😀" null undefined
+{
+  "a": [],
+  "b": {},
+  "c": [
+    1,
+    {
+      "d": [
+        2
+      ]
+    }
+  ]
+}
+[
+--1,
+--[
+----2,
+----3
+--]
+] [null,null]
+{"a":1,"c":{"a":3}}
+{"a":2,"b":"s","c":[2,4]}
+{} {}
+{"t":"20C","p":{"x":1,"y":"y"}} ["1C"]
+2 3.5 a+b undefined 300
+true null 7 { '2': 2, z: 1 }
+3.5 [ 2, 4, 6 ] [ [ 1 ], [ 2 ] ]
+n
+6
+1
+10 {"v":1,"kids":[{"v":2,"kids":[]},{"v":3,"kids":[{"v":4,"kids":[]}]}]}
+pen 2 4 undefined true 0
+5 object true true
+paid
+{
+  items: [
+    { id: 1, name: 'pen', tags: [Array] },
+    { id: 2.5, name: 'ink', tags: [], price: 300 }
+  ],
+  paid: true,
+  note: null,
+  at: [ 3, 4 ],
+  by: { '2': 2, z: 1 }
+}
+{ a: { b: [ 2, 3 ] } }
+é
+/ -0 0.0015 12345678901234567000 true
+SyntaxError: Unexpected end of JSON input
+SyntaxError: Expected property name or '}' in JSON at position 1 (line 1 column 2)
+SyntaxError: Unexpected token ']', "[1,]" is not valid JSON
+SyntaxError: Expected ',' or ']' after array element in JSON at position 3 (line 1 column 4)
+SyntaxError: Expected ':' after property name in JSON at position 5 (line 1 column 6)
+SyntaxError: Expected double-quoted property name in JSON at position 7 (line 1 column 8)
+SyntaxError: Expected property name or '}' in JSON at position 1 (line 1 column 2)
+SyntaxError: Unterminated string in JSON at position 4 (line 1 column 5)
+SyntaxError: Bad escaped character in JSON at position 2 (line 1 column 3)
+SyntaxError: Bad Unicode escape in JSON at position 5 (line 1 column 6)
+SyntaxError: Unexpected number in JSON at position 1 (line 1 column 2)
+SyntaxError: Unterminated fractional number in JSON at position 2 (line 1 column 3)
+SyntaxError: Exponent part is missing a number in JSON at position 2 (line 1 column 3)
+SyntaxError: No number after minus sign in JSON at position 1 (line 1 column 2)
+SyntaxError: No number after minus sign in JSON at position 1 (line 1 column 2)
+SyntaxError: Unexpected end of JSON input
+SyntaxError: Unexpected end of JSON input
+SyntaxError: "undefined" is not valid JSON
+SyntaxError: Unexpected non-whitespace character after JSON at position 4 (line 1 column 5)
+SyntaxError: Bad control character in string literal in JSON at position 2 (line 1 column 3)
+SyntaxError: Unexpected token ''', "'a'" is not valid JSON
+SyntaxError: Expected ',' or '}' after property value in JSON at position 7 (line 1 column 8)
+SyntaxError: Unexpected token 'x', "[1,
+ 2,
+ x]" is not valid JSON
+SyntaxError: "NaN" is not valid JSON
+SyntaxError: Unexpected token 'x', ..."1,1,1,1,1,x,1,1,1,1,"... is not valid JSON
+SyntaxError: Expected ',' or ']' after array element in JSON at position 5 (line 1 column 6)
+SyntaxError: Unexpected token '+', "+1" is not valid JSON
+SyntaxError: Unexpected token '}', "{"a":}" is not valid JSON
+SyntaxError: Unexpected token '}', "
+
+  }" is not valid JSON
+true
+Cannot read properties of undefined (reading 'x')
+pen changed false

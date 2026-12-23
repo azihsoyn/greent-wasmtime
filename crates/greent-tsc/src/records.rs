@@ -32,15 +32,15 @@ pub(super) enum Missing {
     Flag,
 }
 
-fn ident(name: &str, span: Span) -> ast::Expr {
+pub(super) fn ident(name: &str, span: Span) -> ast::Expr {
     ast::Expr::Ident(ast::Ident::new_no_ctxt(name.into(), span))
 }
 
-fn arg(e: ast::Expr) -> ast::ExprOrSpread {
+pub(super) fn arg(e: ast::Expr) -> ast::ExprOrSpread {
     ast::ExprOrSpread { spread: None, expr: Box::new(e) }
 }
 
-fn text(s: &str, span: Span) -> ast::Expr {
+pub(super) fn text(s: &str, span: Span) -> ast::Expr {
     ast::Expr::Lit(ast::Lit::Str(ast::Str { span, value: s.into(), raw: None }))
 }
 
@@ -49,7 +49,7 @@ fn dot(obj: ast::Expr, name: &str, span: Span) -> ast::Expr {
 }
 
 /// `e` as a property key: a string.
-fn key_of(p: &ast::MemberProp, span: Span) -> Option<ast::Expr> {
+pub(super) fn key_of(p: &ast::MemberProp, span: Span) -> Option<ast::Expr> {
     match p {
         ast::MemberProp::Ident(i) => Some(text(&i.sym, span)),
         ast::MemberProp::Computed(c) => Some(as_text((*c.expr).clone(), span)),

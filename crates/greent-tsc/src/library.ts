@@ -2092,7 +2092,9 @@ function __keysOf(x: unknown): string[] {
   return isArray ? out : __ordered(out);
 }
 
-function __hasKey(x: unknown, key: string): boolean { return __keysOf(x).includes(key); }
+function __hasKey(x: unknown, key: string): boolean {
+  return __isRecord(x) ? (x as Record<string, unknown>).__has(key) : __keysOf(x).includes(key);
+}
 
 function __fieldOf(x: unknown, key: string): unknown {
   if (__kind(x) === 6) return __valueAt(x, __small(key));
@@ -2110,4 +2112,324 @@ function __Object_fromEntries<V>(entries: [string, V][]): Record<string, V> {
 function __Object_assign<V>(to: Record<string, V>, ...from: Record<string, V>[]): Record<string, V> {
   for (const r of from) to.__copy(r);
   return to;
+}
+
+// `x.key` for an `any`.
+function __property(x: unknown, key: string): unknown {
+  const kind = __kind(x);
+  if (kind < 2) throw new TypeError("Cannot read properties of " + (kind === 0 ? "null" : "undefined") + " (reading '" + key + "')");
+  if (key === "length") {
+    if (typeof x === "string") return x.length;
+    if (kind === 6) return __size(x);
+  }
+  if (typeof x === "string") return __isIndex(key) && __small(key) < x.length ? x.charAt(__small(key)) : undefined;
+  if (kind === 6) return __isIndex(key) && __small(key) < __size(x) ? __valueAt(x, __small(key)) : undefined;
+  if (__isRecord(x)) return (x as Record<string, unknown>).__get(key);
+  if (__typeName(x) !== "__Record") return __fieldOf(x, key);
+  for (const p of __pairs(x)) if (p[0] === key) return p[1];
+  return undefined;
+}
+
+// An `unknown` as an array or a record (`takes.rs`).
+function __takeArray<T>(x: unknown): T[] {
+  if (__kind(x) !== 6) throw new TypeError(__text(x) + " is not an array");
+  const out: T[] = [], n = __size(x);
+  for (let i = 0; i < n; i++) out.push(__valueAt(x, i) as T);
+  return out;
+}
+
+function __takeRecord<T>(x: unknown): Record<string, T> {
+  const out: Record<string, T> = {};
+  if (__typeName(x) === "__Record") for (const p of __pairs(x)) out[p[0]] = p[1] as T;
+  else for (const k of __keysOf(x)) out[k] = __fieldOf(x, k) as T;
+  return out;
+}
+
+// --- JSON. The messages are those of V8.
+
+class __JsonParser {
+  text: string;
+  at: number = 0;
+  constructor(text: string) { this.text = text; }
+
+  // The next character that is not white space, or -1.
+  next(): number {
+    const s = this.text, n = s.length;
+    let i = this.at;
+    while (i < n) {
+      const c = s.charCodeAt(i);
+      if (c !== 32 && c !== 10 && c !== 13 && c !== 9) { this.at = i; return c; }
+      i++;
+    }
+    this.at = n;
+    return -1;
+  }
+
+  where(at: number): string {
+    let line = 1, start = 0;
+    for (let i = 0; i < at; i++) {
+      const c = this.text.charCodeAt(i);
+      if (c === 10 || c === 13) {
+        if (c === 13 && i + 1 < at && this.text.charCodeAt(i + 1) === 10) i++;
+        line++;
+        start = i + 1;
+      }
+    }
+    return " in JSON at position " + at + " (line " + line + " column " + (at - start + 1) + ")";
+  }
+
+  // What is wrong at `this.at`: `expected` if there is anything there.
+  unexpected(expected: string): SyntaxError {
+    const s = this.text, at = this.at, n = s.length;
+    if (expected !== "") return new SyntaxError(expected + this.where(at));
+    if (at >= n) return new SyntaxError("Unexpected end of JSON input");
+    const c = s.charCodeAt(at);
+    if (c === 34) return new SyntaxError("Unexpected string" + this.where(at));
+    if (c === 45 || (c >= 48 && c <= 57)) return new SyntaxError("Unexpected number" + this.where(at));
+    if (s === "NaN" || s === "Infinity" || s === "undefined" || s === "[object Object]") return new SyntaxError("\"" + s + "\" is not valid JSON");
+    let around = "\"" + s + "\"";
+    if (n > 20) {
+      const from = at < 10 ? 0 : at - 10, to = at >= n - 10 ? n : at + 10;
+      around = (from > 0 ? "..." : "") + "\"" + s.slice(from, to) + "\"" + (to < n ? "..." : "");
+    }
+    return new SyntaxError("Unexpected token '" + s.charAt(at) + "', " + around + " is not valid JSON");
+  }
+
+  value(): unknown {
+    const c = this.next();
+    if (c === 34) return this.string();
+    if (c === 123) return this.object();
+    if (c === 91) return this.array();
+    if (c === 45 || (c >= 48 && c <= 57)) return this.number(c);
+    if (c === 116) { this.word("true"); return true; }
+    if (c === 102) { this.word("false"); return false; }
+    if (c === 110) { this.word("null"); return null; }
+    throw this.unexpected("");
+  }
+
+  word(w: string): void {
+    for (let i = 0; i < w.length; i++) {
+      if (this.at >= this.text.length || this.text.charCodeAt(this.at) !== w.charCodeAt(i)) throw this.unexpected("");
+      this.at++;
+    }
+  }
+
+  digits(): number {
+    const s = this.text, n = s.length, from = this.at;
+    let i = from;
+    while (i < n) { const c = s.charCodeAt(i); if (c < 48 || c > 57) break; i++; }
+    this.at = i;
+    return i - from;
+  }
+
+  number(first: number): number {
+    const s = this.text, n = s.length, from = this.at;
+    let i = from, c = first, value = 0;
+    if (c === 45) {
+      i++;
+      c = i < n ? s.charCodeAt(i) : -1;
+      if (c < 48 || c > 57) { this.at = i; throw this.unexpected("No number after minus sign"); }
+    }
+    if (c === 48) {
+      i++;
+      if (i < n && s.charCodeAt(i) >= 48 && s.charCodeAt(i) <= 57) { this.at = i; throw this.unexpected(""); }
+    } else while (i < n) {
+      c = s.charCodeAt(i);
+      if (c < 48 || c > 57) break;
+      value = value * 10 + (c - 48);
+      i++;
+    }
+    this.at = i;
+    c = i < n ? s.charCodeAt(i) : 0;
+    if (c !== 46 && c !== 101 && c !== 69 && i - from < 16) return first === 45 ? -value : value;
+    if (c === 46) {
+      this.at++;
+      if (this.digits() === 0) throw new SyntaxError("Unterminated fractional number" + this.where(this.at));
+      c = this.at < n ? s.charCodeAt(this.at) : 0;
+    }
+    if (c === 101 || c === 69) {
+      this.at++;
+      c = this.at < n ? s.charCodeAt(this.at) : 0;
+      if (c === 43 || c === 45) this.at++;
+      if (this.digits() === 0) throw new SyntaxError("Exponent part is missing a number" + this.where(this.at));
+    }
+    return __toNumber(s.slice(from, this.at));
+  }
+
+  string(): string {
+    const s = this.text, n = s.length;
+    let from = this.at + 1, i = from, out = "";
+    while (i < n) {
+      const c = s.charCodeAt(i);
+      if (c === 34) {
+        this.at = i + 1;
+        return out === "" ? s.slice(from, i) : out + s.slice(from, i);
+      }
+      if (c < 32) throw new SyntaxError("Bad control character in string literal" + this.where(i));
+      if (c !== 92) { i++; continue; }
+      out += s.slice(from, i);
+      i++;
+      if (i >= n) { this.at = n; throw this.unexpected(""); }
+      const e = s.charCodeAt(i);
+      if (e === 110) out += "\n";
+      else if (e === 34 || e === 92 || e === 47) out += s.charAt(i);
+      else if (e === 116) out += "\t";
+      else if (e === 114) out += "\r";
+      else if (e === 98) out += "\b";
+      else if (e === 102) out += "\f";
+      else if (e === 117) {
+        let code = 0;
+        for (let k = 0; k < 4; k++) {
+          i++;
+          const h = i < n ? s.charCodeAt(i) : 0, d = h >= 48 && h <= 57 ? h - 48 : (h | 32) >= 97 && (h | 32) <= 102 ? (h | 32) - 87 : -1;
+          if (d < 0) throw new SyntaxError("Bad Unicode escape" + this.where(i));
+          code = code * 16 + d;
+        }
+        out += String.fromCharCode(code);
+      } else throw new SyntaxError("Bad escaped character" + this.where(i));
+      i++;
+      from = i;
+    }
+    throw new SyntaxError("Unterminated string" + this.where(n));
+  }
+
+  array(): unknown[] {
+    const out: unknown[] = [];
+    this.at++;
+    if (this.next() === 93) { this.at++; return out; }
+    while (true) {
+      out.push(this.value());
+      const c = this.next();
+      this.at++;
+      if (c === 93) return out;
+      if (c !== 44) { this.at--; throw this.unexpected("Expected ',' or ']' after array element"); }
+    }
+  }
+
+  object(): Record<string, unknown> {
+    const out: Record<string, unknown> = {};
+    this.at++;
+    let c = this.next();
+    if (c === 125) { this.at++; return out; }
+    if (c !== 34) throw this.unexpected("Expected property name or '}'");
+    while (true) {
+      const key = this.string();
+      if (this.next() !== 58) throw this.unexpected("Expected ':' after property name");
+      this.at++;
+      out.__put(key, this.value());
+      c = this.next();
+      if (c === 125) { this.at++; return out; }
+      if (c !== 44) throw this.unexpected("Expected ',' or '}' after property value");
+      this.at++;
+      if (this.next() !== 34) throw this.unexpected("Expected double-quoted property name");
+    }
+  }
+}
+
+function __revive(key: string, x: unknown, f: (key: string, value: unknown) => unknown): unknown {
+  if (__isRecord(x)) {
+    const r = x as Record<string, unknown>;
+    for (const k of r.__keys()) {
+      const v = __revive(k, r.__get(k), f);
+      if (v === undefined) r.__remove(k); else r.__put(k, v);
+    }
+  } else if (__kind(x) === 6) {
+    const a = x as unknown[];
+    for (let i = 0; i < a.length; i++) a[i] = __revive("" + i, a[i], f);
+  }
+  return f(key, x);
+}
+
+function __JSON_parse(text: string, reviver?: (key: string, value: unknown) => unknown): unknown {
+  const p = new __JsonParser(text), v = p.value();
+  if (p.next() >= 0) throw new SyntaxError("Unexpected non-whitespace character after JSON" + p.where(p.at).slice(8));
+  return reviver === undefined ? v : __revive("", v, reviver);
+}
+
+function __jsonString(s: string): string {
+  let out = "\"", from = 0;
+  const n = s.length;
+  for (let i = 0; i < n; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 32 && c !== 34 && c !== 92 && (c < 0xD800 || c > 0xDFFF)) continue;
+    if (c >= 0xD800 && c < 0xDC00 && i + 1 < n && s.charCodeAt(i + 1) >= 0xDC00 && s.charCodeAt(i + 1) <= 0xDFFF) { i++; continue; }
+    out += s.slice(from, i);
+    from = i + 1;
+    if (c === 34) out += "\\\"";
+    else if (c === 92) out += "\\\\";
+    else if (c === 10) out += "\\n";
+    else if (c === 13) out += "\\r";
+    else if (c === 9) out += "\\t";
+    else if (c === 8) out += "\\b";
+    else if (c === 12) out += "\\f";
+    else {
+      const hex = "0123456789abcdef";
+      out += "\\u" + hex.charAt(c >> 12) + hex.charAt((c >> 8) & 15) + hex.charAt((c >> 4) & 15) + hex.charAt(c & 15);
+    }
+  }
+  return (from === 0 ? "\"" + s : out + s.slice(from)) + "\"";
+}
+
+class __JsonWriter {
+  gap: string = "";
+  indent: string = "\n";
+  only: string[] | null = null;
+  replace: ((key: string, value: unknown) => unknown) | null = null;
+  inside: unknown[] = [];
+
+  // "" for what JSON has no text for.
+  write(key: string, given: unknown): string {
+    let x = given;
+    if (__kind(x) === 7) x = __ownJson(x);
+    const f = this.replace;
+    if (f !== null) x = f(key, x);
+    if (typeof x === "string") return __jsonString(x);
+    if (typeof x === "number") return x - x === 0 ? "" + x : "null";
+    if (typeof x === "boolean") return x ? "true" : "false";
+    const kind = __kind(x);
+    if (kind === 0) return "null";
+    if (kind === 1 || kind === 5) return "";
+    if (this.inside.includes(x)) throw new TypeError("Converting circular structure to JSON");
+    this.inside.push(x);
+    const outer = this.indent, name = __typeName(x);
+    if (this.gap !== "") this.indent += this.gap;
+    const before = this.gap === "" ? "" : this.indent, colon = this.gap === "" ? ":" : ": ";
+    let out = "";
+    if (kind === 6) {
+      const n = __size(x);
+      for (let i = 0; i < n; i++) {
+        const v = this.write(this.replace === null ? "" : "" + i, __valueAt(x, i));
+        out += (i > 0 ? "," : "") + before + (v === "" ? "null" : v);
+      }
+    } else if (this.only !== null) {
+      for (const k of this.only) out += this.entry(k, __property(x, k), out, before, colon);
+    } else if (name === "__Record") {
+      for (const p of __pairs(x)) out += this.entry(p[0], p[1], out, before, colon);
+    } else if (name !== "Map" && name !== "Set") {
+      const n = __size(x);
+      for (let i = 0; i < n; i++) {
+        const k = __keyAt(x, i);
+        if (k !== "") out += this.entry(k, __valueAt(x, i), out, before, colon);
+      }
+    }
+    this.indent = outer;
+    this.inside.pop();
+    if (out !== "" && this.gap !== "") out += outer;
+    return kind === 6 ? "[" + out + "]" : "{" + out + "}";
+  }
+
+  entry(key: string, value: unknown, so_far: string, before: string, colon: string): string {
+    const v = this.write(key, value);
+    return v === "" ? "" : (so_far === "" ? "" : ",") + before + __jsonString(key) + colon + v;
+  }
+}
+
+function __JSON_stringify(x: unknown, replacer?: ((key: string, value: unknown) => unknown) | (string | number)[] | null, space?: string | number | null): string {
+  const w = new __JsonWriter();
+  if (typeof space === "number") w.gap = " ".repeat(Math.max(0, Math.min(10, Math.floor(space))));
+  else if (typeof space === "string") w.gap = space.slice(0, 10);
+  if (typeof replacer === "function") w.replace = replacer;
+  else if (replacer !== null && replacer !== undefined) w.only = replacer.map(k => "" + k);
+  const out = w.write("", x);
+  return out === "" ? "undefined" : out;
 }

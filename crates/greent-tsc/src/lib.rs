@@ -47,6 +47,7 @@ mod pow10;
 mod records;
 mod returns;
 mod strings;
+mod takes;
 mod unions;
 mod values;
 mod views;
@@ -201,6 +202,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) 
             hashes: false,
             views: false,
             wanted: RefCell::new(BTreeSet::new()),
+            takes: RefCell::new(Vec::new()),
             inferring: Vec::new(),
         };
         let out = c.module(module, &needs.unused(&spec.library));
@@ -350,6 +352,8 @@ struct Compiler<'a> {
     views: bool,
     /// The library's classes that types stand for (`records.rs`).
     wanted: RefCell<BTreeSet<String>>,
+    /// The types that an `unknown` is turned into (`takes.rs`).
+    takes: RefCell<Vec<Ty>>,
     /// The functions whose return type is being found.
     inferring: Vec<String>,
     spec: Spec,
@@ -649,7 +653,14 @@ impl<'a> Compiler<'a> {
         self.compile_instances(&mut out, &mut instances)?;
         // The library's functions that are called, and those they call.
         let mut done = BTreeSet::new();
-        while let Some(name) = self.library.iter().find(|n| !done.contains(*n)).cloned() {
+        let mut taken = 0;
+        loop {
+            while taken < self.takes.borrow().len() {
+                out.push_str(&self.take_func(taken)?);
+                self.compile_instances(&mut out, &mut instances)?;
+                taken += 1;
+            }
+            let Some(name) = self.library.iter().find(|n| !done.contains(*n)).cloned() else { break };
             let f = self.decls[&name];
             out.push_str(&self.compile_fn(&name, f)?);
             self.compile_instances(&mut out, &mut instances)?;
@@ -933,6 +944,13 @@ impl<'a> Compiler<'a> {
     /// where an integer is wanted happens only in a compile that has already
     /// recorded the variable as f64 for the next one, whose output is thrown away.
     fn coerce(&self, func: &mut Func, span: Span, want: Ty, got: Ty) -> R<()> {
+        if self.is_unknown(got) && !self.is_unknown(want) && want != Ty::Void {
+            self.take(func, want);
+            if want == Ty::Int {
+                func.emit("i32.trunc_sat_f64_s");
+            }
+            return Ok(());
+        }
         self.check(span, want, got)?;
         self.flow(want, got);
         match (want, got) {
@@ -1859,6 +1877,10 @@ impl<'a> Compiler<'a> {
     fn cast(&mut self, func: &mut Func, span: Span, want: Ty, got: Ty) -> R<Ty> {
         match (want, got) {
             _ if want == got || (want.numeric() && got.numeric()) => Ok(got),
+            _ if self.is_unknown(got) && !self.is_unknown(want) && want != Ty::Void => {
+                self.take(func, want);
+                Ok(want)
+            }
             _ if self.assignable(want, got) => {
                 self.coerce(func, span, want, got)?;
                 Ok(want)
@@ -2903,7 +2925,7 @@ mod tests {
 
     #[test]
     fn unsupported_code_is_an_error_with_its_place() {
-        fails("function f(x: any): number { return 1; }", "t.ts:1:15");
+        fails("function f(x: symbol): number { return 1; }", "t.ts:1:15");
         fails(
             "function f(x) { return 1; }",
             "needs a `number` or `boolean` type",

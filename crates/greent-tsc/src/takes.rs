@@ -1,0 +1,175 @@
+//! An `unknown` or `any` where another type is expected. A value of that type
+//! is taken as it is. A record or an array of `unknown`s, such as
+//! `JSON.parse` gives, becomes a new object or array of that type, so
+//! `const p: Point = JSON.parse(s)` works. Anything else traps.
+
+use std::collections::HashMap;
+
+use swc_common::DUMMY_SP;
+use swc_ecma_ast as ast;
+
+use super::records::{arg, ident, text};
+use super::{Compiler, Func, Kind, Slot, R, Ty};
+
+/// The parameter of the functions here, and the type argument they give.
+const VALUE: &str = "%value";
+const PART: &str = "%part";
+
+fn bin(op: ast::BinaryOp, left: ast::Expr, right: ast::Expr) -> ast::Expr {
+    ast::Expr::Bin(ast::BinExpr { span: DUMMY_SP, op, left: Box::new(left), right: Box::new(right) })
+}
+
+fn call(name: &str, args: Vec<ast::Expr>) -> ast::CallExpr {
+    ast::CallExpr {
+        callee: ast::Callee::Expr(Box::new(ident(name, DUMMY_SP))),
+        args: args.into_iter().map(arg).collect(),
+        ..Default::default()
+    }
+}
+
+impl<'a> Compiler<'a> {
+    /// Whether a value of type `ty` can be any object.
+    pub(super) fn is_unknown(&self, ty: Ty) -> bool {
+        match ty {
+            Ty::Any => true,
+            Ty::Union(u) => self.members(u).contains(&Ty::Any),
+            _ => false,
+        }
+    }
+
+    /// Turns the `unknown` on the stack into a `want`.
+    pub(super) fn take(&self, func: &mut Func, want: Ty) {
+        let convert = match want {
+            Ty::Obj(_) | Ty::Arr(_) => true,
+            Ty::Union(u) => self.members(u).iter().any(|m| matches!(m, Ty::Obj(_) | Ty::Arr(_))),
+            _ => false,
+        };
+        if !convert {
+            return self.from_union(func, if want == Ty::Int { Ty::Num } else { want });
+        }
+        let mut takes = self.takes.borrow_mut();
+        let n = takes.iter().position(|t| *t == want).unwrap_or_else(|| {
+            takes.push(want);
+            takes.len() - 1
+        });
+        func.emit(&format!("call $take_{n}"));
+    }
+
+    /// The function `$take_<n>`.
+    pub(super) fn take_func(&mut self, n: usize) -> R<String> {
+        let ty = self.takes.borrow()[n];
+        let unknown = self.unknown();
+        let mut func = Func::new(&format!("take_{n}"), Kind::Plain, ty);
+        func.scopes[0].insert(VALUE.into(), ("$p_v".into(), unknown, Slot::Param(0)));
+        func.scopes.push(HashMap::new());
+        match ty {
+            Ty::Union(u) => self.take_union(&mut func, u)?,
+            _ => {
+                // `null`, or one already.
+                func.emit("local.get $p_v\nref.is_null\nif\nref.null none\nreturn\nend\nlocal.get $p_v");
+                self.test_any(&mut func, &[ty]);
+                func.emit("if\nlocal.get $p_v");
+                self.from_union(&mut func, ty);
+                func.emit("return\nend");
+                self.build(&mut func, ty)?;
+            }
+        }
+        Ok(self.render("", &format!("take_{n}"), &[("$p_v".into(), unknown)], &func))
+    }
+
+    /// A new value of type `ty`, from the record or array.
+    fn build(&mut self, func: &mut Func, ty: Ty) -> R<()> {
+        let (f, part) = match (ty, self.record_value(ty)) {
+            (Ty::Arr(k), _) => ("__takeArray", self.elem(k)),
+            (_, Some(v)) => ("__takeRecord", v),
+            (Ty::Obj(c), None) if self.classes[c].object.is_some() => return self.build_object(func, c),
+            _ => {
+                func.emit("unreachable");
+                return Ok(());
+            }
+        };
+        let name = ast::TsEntityName::Ident(ast::Ident::new_no_ctxt(PART.into(), DUMMY_SP));
+        let part_type = Box::new(ast::TsType::TsTypeRef(ast::TsTypeRef { span: DUMMY_SP, type_name: name, type_params: None }));
+        let type_args = Some(Box::new(ast::TsTypeParamInstantiation { span: DUMMY_SP, params: vec![part_type] }));
+        self.type_env.borrow_mut().push(HashMap::from([(PART.to_string(), part)]));
+        let r = self.call(func, &ast::CallExpr { type_args, ..call(f, vec![ident(VALUE, DUMMY_SP)]) });
+        self.type_env.borrow_mut().pop();
+        r.map(drop)
+    }
+
+    fn build_object(&mut self, func: &mut Func, c: usize) -> R<()> {
+        self.spec.made.insert(self.classes[c].name.clone());
+        // A tuple is made of an array, any other object type of an object.
+        let kind = if self.is_tuple(c) { 6.0 } else { 7.0 };
+        self.expr(func, &ast::Expr::Call(call("__kind", vec![ident(VALUE, DUMMY_SP)])))?;
+        func.emit(&format!("f64.const {kind}\nf64.ne\nif\nunreachable\nend\ni32.const {c}"));
+        for (i, (name, ty)) in self.classes[c].fields.clone().into_iter().enumerate() {
+            self.call(func, &call("__property", vec![ident(VALUE, DUMMY_SP), text(&name, DUMMY_SP)]))?;
+            self.take(func, ty);
+            if ty == Ty::Int {
+                self.demote_field(c, i + 1);
+                func.emit("i32.trunc_sat_f64_s");
+            }
+        }
+        func.emit(&format!("struct.new ${}", self.cname(c)));
+        Ok(())
+    }
+
+    fn take_union(&mut self, func: &mut Func, u: usize) -> R<()> {
+        let members = self.members(u);
+        func.emit("local.get $p_v");
+        self.test_any(func, &members);
+        func.emit("if\nlocal.get $p_v\nreturn\nend");
+        let arrays = |t: &Ty| matches!(t, Ty::Arr(_)) || matches!(t, Ty::Obj(c) if self.is_tuple(*c));
+        let objects = |t: &Ty| matches!(t, Ty::Obj(c) if self.classes[*c].object.is_some() && !self.is_tuple(*c)) || self.record_value(*t).is_some();
+        let array = members.iter().copied().find(|t| arrays(t));
+        let mut objects: Vec<Ty> = members.iter().copied().filter(|t| objects(t)).collect();
+        // Records take any object, so they come last.
+        objects.sort_by_key(|t| self.record_value(*t).is_some());
+        if let Some(t) = array {
+            self.expr(func, &ast::Expr::Call(call("__kind", vec![ident(VALUE, DUMMY_SP)])))?;
+            func.emit("f64.const 6\nf64.eq\nif");
+            self.build(func, t)?;
+            func.emit("return\nend");
+        }
+        let Some(last) = objects.pop() else {
+            func.emit("unreachable");
+            return Ok(());
+        };
+        for t in objects {
+            let Ty::Obj(c) = t else { unreachable!() };
+            self.expr(func, &self.fits(c))?;
+            func.emit("if");
+            self.build(func, t)?;
+            func.emit("return\nend");
+        }
+        self.build(func, last)
+    }
+
+    /// Whether the object can be a value of object type `c`: it has the
+    /// fields, and those with literal types hold one of the literals.
+    fn fits(&self, c: usize) -> ast::Expr {
+        let value = || ident(VALUE, DUMMY_SP);
+        let mut out = ast::Expr::Lit(ast::Lit::Bool(ast::Bool { span: DUMMY_SP, value: true }));
+        for (name, ty) in &self.classes[c].fields {
+            let test = match self.classes[c].literals.get(name) {
+                Some(literals) => {
+                    let equal = |l: &String| {
+                        let lit = match (&l[..1], &l[1..]) {
+                            ("n", n) => ast::Expr::Lit(ast::Lit::Num(ast::Number { span: DUMMY_SP, value: n.parse().unwrap_or(f64::NAN), raw: None })),
+                            ("b", b) => ast::Expr::Lit(ast::Lit::Bool(ast::Bool { span: DUMMY_SP, value: b == "true" })),
+                            (_, s) => text(s, DUMMY_SP),
+                        };
+                        let field = ast::Expr::Call(call("__property", vec![value(), text(name, DUMMY_SP)]));
+                        bin(ast::BinaryOp::EqEqEq, field, lit)
+                    };
+                    literals.iter().map(equal).reduce(|a, b| bin(ast::BinaryOp::LogicalOr, a, b)).expect("not empty")
+                }
+                None if self.takes_undefined(*ty) => continue,
+                None => ast::Expr::Call(call("__hasKey", vec![value(), text(name, DUMMY_SP)])),
+            };
+            out = bin(ast::BinaryOp::LogicalAnd, out, test);
+        }
+        out
+    }
+}
