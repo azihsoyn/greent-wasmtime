@@ -264,17 +264,6 @@ pub(super) fn share(types: &str, body: &str, all: bool) -> (String, String) {
     // joins them: they stay, and the joined text is there before it is seen.
     let joined = "local.get $s\n    local.get $out\n    struct.set $S 1\n    local.get $s\n    ref.null none\n    struct.set $S 2\n    local.get $s\n    ref.null none\n    struct.set $S 3\n";
     body = body.replace(joined, "atomic.fence\n    local.get $s\n    local.get $out\n    struct.set $S 1\n");
-    // greent says that a shared `i31` is no `eq`, so booleans are compared
-    // apart.
-    let same = "(ref.eq (ref.cast eqref (local.get $a)) (ref.cast eqref (local.get $b)))";
-    let apart = format!(
-        "(if (i32.or (ref.test (ref i31) (local.get $a)) (ref.test (ref i31) (local.get $b))) (then
-    (if (i32.eqz (i32.and (ref.test (ref i31) (local.get $a)) (ref.test (ref i31) (local.get $b)))) (then (return (i32.const 0))))
-    (return (ref.eq (ref.cast (ref i31) (local.get $a)) (ref.cast (ref i31) (local.get $b))))))
-  {same}"
-    );
-    debug_assert!(!body.contains("(func $u_eq") || body.contains(same));
-    body = body.replace(same, &apart);
     // The program's variables.
     let mut lines = String::with_capacity(body.len());
     for l in body.split_inclusive('\n') {
