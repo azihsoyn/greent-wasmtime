@@ -1,0 +1,385 @@
+//! `undefined`, comparing with it and `null`, `a || b`, `a && b` and
+//! `a ?? b` as values, and optional chaining (`a?.b`). `undefined` is an
+//! object of its own (`$undef`), so a union can tell it from `null`.
+
+use std::collections::HashMap;
+
+use swc_common::{Span, Spanned};
+use swc_ecma_ast as ast;
+
+use super::{strip, unions, Compiler, Func, Label, R, Ty};
+
+/// In an optional chain's code: what a chain cut short leaves on the stack.
+const CUT: &str = "%undefined%\n";
+
+impl Ty {
+    pub(super) fn nullish(self) -> bool {
+        matches!(self, Ty::Null | Ty::Undef)
+    }
+}
+
+/// `x === null`, `x != undefined` and the like: `x`, whether it is `!==` or
+/// `!=`, and whether `null` and `undefined` are equal to the other side.
+pub(super) fn nullish_test(b: &ast::BinExpr) -> Option<(&ast::Expr, bool, bool, bool)> {
+    use ast::BinaryOp as B;
+    let (negate, loose) = match b.op {
+        B::EqEqEq => (false, false),
+        B::EqEq => (false, true),
+        B::NotEqEq => (true, false),
+        B::NotEq => (true, true),
+        _ => return None,
+    };
+    let null = |e: &ast::Expr| matches!(strip(e), ast::Expr::Lit(ast::Lit::Null(_)));
+    let undef = |e: &ast::Expr| matches!(strip(e), ast::Expr::Ident(i) if &*i.sym == "undefined");
+    for (x, c) in [(&b.left, &b.right), (&b.right, &b.left)] {
+        if null(c) || undef(c) {
+            return Some((x, negate, null(c) || loose, undef(c) || loose));
+        }
+    }
+    None
+}
+
+impl<'a> Compiler<'a> {
+    /// Whether leaving out a value of type `ty` makes it `undefined`.
+    pub(super) fn takes_undefined(&self, ty: Ty) -> bool {
+        match ty {
+            Ty::Undef => true,
+            Ty::Union(u) => self.members(u).contains(&Ty::Undef),
+            _ => false,
+        }
+    }
+
+    /// `T | undefined` for something optional of type `T`.
+    pub(super) fn optional(&self, ty: Ty) -> Ty {
+        self.union_of(vec![ty, Ty::Undef])
+    }
+
+    /// The end of a function's body: it returns `undefined` if its type says
+    /// it may, and else has returned before.
+    pub(super) fn fall_off(&self, func: &mut Func) {
+        if self.takes_undefined(func.ret) {
+            func.emit("global.get $undef");
+        } else if func.ret != Ty::Void {
+            func.emit("unreachable");
+        }
+    }
+
+    /// The type of `c ? a : b` for `a` and `b` of these types.
+    pub(super) fn joined(&self, a: Ty, b: Ty) -> Ty {
+        if a.numeric() && b.numeric() {
+            if a == b { a } else { Ty::Num }
+        } else if self.assignable(a, b) {
+            a
+        } else if self.assignable(b, a) {
+            b
+        } else {
+            self.union_of(vec![a, b])
+        }
+    }
+
+    /// The code that turns a `from` into the `to` it was joined into.
+    pub(super) fn join_code(from: Ty, to: Ty) -> &'static str {
+        match to {
+            Ty::Union(_) => unions::to_union_code(from),
+            _ if from != to && from.numeric() => "f64.convert_i32_s\n",
+            _ => "",
+        }
+    }
+
+    /// Whether the value of type `ty` on the stack is `null` or `undefined`,
+    /// as asked.
+    fn test_nullish(&self, func: &mut Func, ty: Ty, null: bool, undef: bool) {
+        match ty {
+            Ty::Union(_) => {
+                let hits: Vec<Ty> = [(null, Ty::Null), (undef, Ty::Undef)].into_iter().filter(|h| h.0).map(|h| h.1).collect();
+                self.test_any(func, &hits);
+            }
+            Ty::Null | Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_) if null => func.emit("ref.is_null"),
+            Ty::Undef if undef => func.emit("drop\ni32.const 1"),
+            _ => func.emit("drop\ni32.const 0"),
+        }
+    }
+
+    /// Comparing with `null` or `undefined`; `None` if `b` does not.
+    pub(super) fn nullish_compare(&mut self, func: &mut Func, b: &ast::BinExpr) -> R<Option<Ty>> {
+        let Some((x, negate, null, undef)) = nullish_test(b) else { return Ok(None) };
+        let ty = self.expr_raw(func, x)?.0;
+        if ty == Ty::Void {
+            return self.err(x.span(), "a void value cannot be compared");
+        }
+        self.test_nullish(func, ty, null, undef);
+        if negate {
+            func.emit("i32.eqz");
+        }
+        Ok(Some(Ty::Bool))
+    }
+
+    /// `===` or `!==` with a union on either side, which any value equals if
+    /// its type and value are the same.
+    pub(super) fn union_equal(&mut self, func: &mut Func, l: Ty, r: Ty, right: &str, negate: bool) -> Ty {
+        self.to_union(func, l);
+        func.code.push_str(right);
+        self.to_union(func, r);
+        self.use_str_fn("$u_eq");
+        func.emit("call $u_eq");
+        if negate {
+            func.emit("i32.eqz");
+        }
+        Ty::Bool
+    }
+
+    /// `ty` without `null` and `undefined`.
+    fn non_nullish(&self, ty: Ty) -> Ty {
+        match ty {
+            Ty::Union(u) => {
+                let rest: Vec<Ty> = self.members(u).into_iter().filter(|m| !m.nullish()).collect();
+                if rest.is_empty() { ty } else { self.union_of(rest) }
+            }
+            _ => ty,
+        }
+    }
+
+    /// `left || right`, `left && right` or `left ?? right`, with `left` (of
+    /// type `l`, narrowed to `now`) on the stack, as the value of one of them.
+    pub(super) fn logical_value(&mut self, func: &mut Func, b: &ast::BinExpr, l: Ty, now: Ty) -> R<Ty> {
+        use ast::BinaryOp as B;
+        if l == Ty::Void {
+            return self.err(b.left.span(), "a void value has no result");
+        }
+        // What the left side is when it is the result.
+        let left = match b.op {
+            B::LogicalAnd => match l {
+                Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_) => Ty::Null,
+                _ => l,
+            },
+            _ => self.non_nullish(now),
+        };
+        let x = func.temp(l);
+        func.emit(&format!("local.tee {x}"));
+        // 1 when the left side is the result.
+        match b.op {
+            B::NullishCoalescing => {
+                self.test_nullish(func, l, true, true);
+                func.emit("i32.eqz");
+            }
+            op => {
+                self.truthy(func, b.left.span(), l)?;
+                if op == B::LogicalAnd {
+                    func.emit("i32.eqz");
+                }
+            }
+        }
+        let state = func.narrow.clone();
+        if b.op != B::NullishCoalescing {
+            func.narrow_to(self.narrowings(func, &b.left, b.op == B::LogicalOr));
+        }
+        let before = std::mem::take(&mut func.code);
+        let r = self.expr_hint(func, &b.right, Some(left));
+        let right = std::mem::replace(&mut func.code, before);
+        func.narrow = state;
+        self.forget_assigned(func, &b.right);
+        let r = r?;
+        if r == Ty::Void {
+            return self.err(b.right.span(), "a void value has no result");
+        }
+        let ty = self.joined(left, r);
+        func.emit(&format!("if (result {})", self.wt(ty)));
+        if left == Ty::Null {
+            func.emit("ref.null none");
+        } else {
+            func.emit(&format!("local.get {x}"));
+            if l != left {
+                self.from_union(func, left);
+            }
+            func.code.push_str(Self::join_code(left, ty));
+        }
+        func.emit("else");
+        func.code.push_str(&right);
+        func.code.push_str(Self::join_code(r, ty));
+        func.emit("end");
+        Ok(ty)
+    }
+
+    /// `left && right;` and the like, for the right side's effect.
+    pub(super) fn logical_effect(&mut self, func: &mut Func, b: &ast::BinExpr) -> R<()> {
+        use ast::BinaryOp as B;
+        let mut state = func.narrow.clone();
+        if b.op == B::NullishCoalescing {
+            let l = self.expr_raw(func, &b.left)?.0;
+            self.test_nullish(func, l, true, true);
+        } else {
+            self.cond(func, &b.left)?;
+            if b.op == B::LogicalOr {
+                func.emit("i32.eqz");
+            }
+            state = func.narrow.clone();
+            func.narrow_to(self.narrowings(func, &b.left, b.op == B::LogicalOr));
+        }
+        func.emit("if");
+        self.effect(func, &b.right)?;
+        func.emit("end");
+        func.narrow = state;
+        self.forget_assigned(func, &b.right);
+        Ok(())
+    }
+
+    /// `a &&= b` and the like, as `a = a && b`: a store of the value that is
+    /// there changes nothing.
+    pub(super) fn logical_assign(&mut self, func: &mut Func, a: &ast::AssignExpr, op: ast::BinaryOp, keep: bool) -> R<Ty> {
+        self.assign_op(func, a.span, &super::assign_target(a), op, &a.right, keep)
+    }
+
+    /// `target op= right`, as `target = target op right`.
+    pub(super) fn assign_op(&mut self, func: &mut Func, span: Span, target: &ast::Expr, op: ast::BinaryOp, right: &ast::Expr, keep: bool) -> R<Ty> {
+        fn plain(e: &ast::Expr) -> bool {
+            match strip(e) {
+                ast::Expr::Ident(_) | ast::Expr::This(_) | ast::Expr::Lit(_) => true,
+                ast::Expr::Member(m) => plain(&m.obj) && !matches!(&m.prop, ast::MemberProp::Computed(c) if !plain(&c.expr)),
+                _ => false,
+            }
+        }
+        let left = match target {
+            ast::Expr::Ident(i) => ast::SimpleAssignTarget::Ident(i.clone().into()),
+            ast::Expr::Member(m) if plain(target) => ast::SimpleAssignTarget::Member(m.clone()),
+            t => return self.err(t.span(), "this target of an assignment operator is not supported yet"),
+        };
+        let value = ast::BinExpr { span, op, left: Box::new(target.clone()), right: Box::new(right.clone()) };
+        let assign = ast::AssignExpr {
+            span,
+            op: ast::AssignOp::Assign,
+            left: ast::AssignTarget::Simple(left),
+            right: Box::new(ast::Expr::Bin(value)),
+        };
+        self.assign(func, &assign, keep)
+    }
+
+    /// `a?.b.c`, `a?.[i]`, `a?.m(x)` and `f?.(x)`: `undefined` once what is
+    /// before a `?.` is `null` or `undefined`.
+    pub(super) fn opt_chain(&mut self, func: &mut Func, o: &ast::OptChainExpr) -> R<Ty> {
+        let block = format!("$chain{}", func.label_ids);
+        func.label_ids += 1;
+        func.labels.push(Label::Other);
+        let before = std::mem::take(&mut func.code);
+        let ty = self.chain_link(func, o, &block);
+        let code = std::mem::replace(&mut func.code, before);
+        func.labels.pop();
+        let ty = ty?;
+        if !code.contains(CUT) {
+            func.code.push_str(&code);
+            return Ok(ty);
+        }
+        if ty == Ty::Void {
+            func.emit(&format!("block {block}"));
+            func.code.push_str(&code.replace(CUT, ""));
+            func.emit("end");
+            return Ok(ty);
+        }
+        func.emit(&format!("block {block} (result anyref)"));
+        func.code.push_str(&code.replace(CUT, "global.get $undef\n"));
+        self.to_union(func, ty);
+        func.emit("end");
+        Ok(self.optional(ty))
+    }
+
+    fn chain_link(&mut self, func: &mut Func, o: &ast::OptChainExpr, block: &str) -> R<Ty> {
+        match &*o.base {
+            ast::OptChainBase::Member(m) => {
+                let obj = self.chain_object(func, &m.obj, o.optional, block)?;
+                let m = ast::MemberExpr { span: m.span, obj, prop: m.prop.clone() };
+                let ty = self.expr(func, &ast::Expr::Member(m));
+                func.scopes.pop();
+                ty
+            }
+            ast::OptChainBase::Call(c) => {
+                // A method call keeps its object.
+                let (m, optional) = match strip(&c.callee) {
+                    ast::Expr::Member(m) => (Some(m), false),
+                    ast::Expr::OptChain(i) => match &*i.base {
+                        ast::OptChainBase::Member(m) => (Some(m), i.optional),
+                        _ => (None, false),
+                    },
+                    _ => (None, false),
+                };
+                let callee = match m {
+                    Some(m) if o.optional => return self.err(m.span, "`?.` before the arguments of a method is not supported yet"),
+                    Some(m) => {
+                        let obj = self.chain_object(func, &m.obj, optional, block)?;
+                        Box::new(ast::Expr::Member(ast::MemberExpr { span: m.span, obj, prop: m.prop.clone() }))
+                    }
+                    None => self.chain_object(func, &c.callee, o.optional, block)?,
+                };
+                let call = ast::CallExpr {
+                    span: c.span,
+                    callee: ast::Callee::Expr(callee),
+                    args: c.args.clone(),
+                    type_args: c.type_args.clone(),
+                    ..Default::default()
+                };
+                let ty = self.call(func, &call);
+                func.scopes.pop();
+                ty
+            }
+        }
+    }
+
+    /// Keeps the value of `e` in a variable, in a new scope that the caller
+    /// ends, and gives its name. With `optional`, leaves the chain if the
+    /// value is `null` or `undefined`.
+    fn chain_object(&mut self, func: &mut Func, e: &ast::Expr, optional: bool, block: &str) -> R<Box<ast::Expr>> {
+        let mut now = None;
+        let mut ty = match strip(e) {
+            ast::Expr::OptChain(o) => self.chain_link(func, o, block)?,
+            e if optional => {
+                let (raw, narrowed) = self.expr_raw(func, e)?;
+                now = Some(narrowed);
+                raw
+            }
+            e => self.expr(func, e)?,
+        };
+        if ty == Ty::Void || ty.nullish() {
+            return self.err(e.span(), format!("{} has no properties", self.tn(ty)));
+        }
+        let rest = self.non_nullish(now.unwrap_or(ty));
+        if optional && (rest != ty || matches!(ty, Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_))) {
+            let x = func.temp(ty);
+            func.emit(&format!("local.tee {x}"));
+            self.test_nullish(func, ty, true, true);
+            func.emit("if");
+            func.code.push_str(CUT);
+            func.emit(&format!("br {block}\nend\nlocal.get {x}"));
+            if rest != ty {
+                self.from_union(func, rest);
+            }
+            ty = rest;
+        }
+        let name = format!("%chain{}", func.label_ids);
+        func.label_ids += 1;
+        func.scopes.push(HashMap::new());
+        self.bind_local(func, &name, ty);
+        Ok(Box::new(ast::Expr::Ident(ast::Ident::new_no_ctxt(name.into(), e.span()))))
+    }
+
+    /// Turns the union on the stack into a string, as `String(v)`.
+    pub(super) fn union_to_string(&mut self, func: &mut Func, span: Span, u: usize) -> R<()> {
+        let x = func.temp(Ty::Union(u));
+        func.emit(&format!("local.set {x}"));
+        let members = self.members(u);
+        for (i, m) in members.iter().enumerate() {
+            if i + 1 < members.len() {
+                func.emit(&format!("local.get {x}"));
+                self.test_any(func, &[*m]);
+                func.emit("if (result (ref null $S))");
+            }
+            func.emit(&format!("local.get {x}"));
+            self.from_union(func, *m);
+            self.to_string(func, span, *m)?;
+            if i + 1 < members.len() {
+                func.emit("else");
+            }
+        }
+        for _ in 1..members.len() {
+            func.emit("end");
+        }
+        Ok(())
+    }
+}

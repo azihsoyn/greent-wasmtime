@@ -173,3 +173,15 @@ fn for_of_matches_node() {
 fn var_matches_node() {
     run("var");
 }
+
+/// `undefined`, `??`, `||` and `&&` as values, and optional chaining.
+#[test]
+fn undefined_matches_node() {
+    run("undefined");
+}
+
+/// Unions narrowed by tests and assignments, along the program's flow.
+#[test]
+fn narrowing_matches_node() {
+    run("narrowing");
+}

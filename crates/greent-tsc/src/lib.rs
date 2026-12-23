@@ -38,10 +38,12 @@ mod exceptions;
 mod flow;
 mod generics;
 mod modules;
+mod narrow;
 mod numstr;
 mod pow10;
 mod strings;
 mod unions;
+mod values;
 
 use classes::Place;
 use generics::TyKey;
@@ -63,6 +65,8 @@ enum Ty {
     Void,
     /// The type of `null`, which every class and array type takes.
     Null,
+    /// The type of `undefined` (`values.rs`).
+    Undef,
     /// An instance of a class (an index into `Compiler::classes`), or null.
     Obj(usize),
     /// An array (an index into `Compiler::arrays`, its element type), or null.
@@ -83,7 +87,7 @@ impl Ty {
     }
 
     fn is_ref(self) -> bool {
-        matches!(self, Ty::Null | Ty::Obj(_) | Ty::Arr(_) | Ty::Str | Ty::Fn(_) | Ty::Union(_))
+        matches!(self, Ty::Null | Ty::Undef | Ty::Obj(_) | Ty::Arr(_) | Ty::Str | Ty::Fn(_) | Ty::Union(_))
     }
 }
 
@@ -165,6 +169,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module) -> R<String> {
             new_instances: RefCell::new(Vec::new()),
             new_methods: RefCell::new(Vec::new()),
             consts: HashMap::new(),
+            assigned_inside: HashSet::new(),
         };
         let out = c.module(module);
         // Classes are declared before anything is compiled, so a new instance
@@ -238,6 +243,8 @@ struct Compiler<'a> {
     dispatch: BTreeSet<(usize, String)>,
     /// Top-level `const`s whose value is known when compiling.
     consts: HashMap<String, f64>,
+    /// Names that functions assign, for top-level variables (`narrow.rs`).
+    assigned_inside: HashSet<String>,
     fns: HashMap<String, Sig>,
     globals: HashMap<String, Ty>,
     strings: Vec<u8>,
@@ -343,8 +350,11 @@ struct Func {
     /// While a closure's body is compiled only to learn its return type:
     /// the type of its first `return`, once seen.
     infer_ret: Option<Option<Ty>>,
-    /// Union variables narrowed by tests, innermost last: key and type.
-    narrow: Vec<(String, Ty)>,
+    /// The unions narrowed here (`narrow.rs`), whether the next read gives
+    /// the union all the same, and the variables that closures assign.
+    narrow: narrow::State,
+    raw: bool,
+    assigned_inside: HashSet<String>,
     code: String,
 }
 
@@ -371,6 +381,8 @@ impl Func {
             captured: HashSet::new(),
             infer_ret: None,
             narrow: Vec::new(),
+            raw: false,
+            assigned_inside: HashSet::new(),
             code: String::new(),
         }
     }
@@ -435,6 +447,9 @@ impl<'a> Compiler<'a> {
             }
         }
         self.declare_classes(&stmts)?;
+        let mut inside = narrow::AssignedInside::default();
+        swc_ecma_visit::VisitWith::visit_with(module, &mut inside);
+        self.assigned_inside = inside.vars;
         // Signatures first, so calls may come before the declaration.
         for s in &stmts {
             if let ast::Stmt::Decl(ast::Decl::Fn(f)) = s {
@@ -474,12 +489,15 @@ impl<'a> Compiler<'a> {
                             Some(init) => {
                                 let got = self.expr_hint(&mut start, init, ann)?;
                                 let ty = ann.unwrap_or(got);
+                                if !self.assigned_inside.contains(&name) {
+                                    self.narrow_stored(&mut start, format!("$g_{name}"), ty, got);
+                                }
                                 self.coerce(&mut start, init.span(), ty, got)?;
                                 ty
                             }
                             None => self.default_value(&mut start, d.span, ann, false)?,
                         };
-                        if ty == Ty::Null || ty == Ty::Void {
+                        if ty.nullish() || ty == Ty::Void {
                             return self.err(d.span, format!("`{name}` needs a type"));
                         }
                         let _ = writeln!(
@@ -529,7 +547,13 @@ impl<'a> Compiler<'a> {
         out.push_str(&self.string_runtime());
         out.push_str(&self.closure_funcs());
         // Types last: arrays are added as they are met.
-        let mut out = format!("(module\n{}{out}", self.types());
+        let mut types = self.types();
+        if ["$undef", "$Und"].iter().any(|n| out.contains(n) || types.contains(n)) {
+            types.insert_str("(rec\n".len(), "(type $Und (sub final (struct)))\n");
+            // Before the globals that start with it; imports come first.
+            out.insert_str(RUNTIME.len(), "(global $undef (ref $Und) (struct.new $Und))\n");
+        }
+        let mut out = format!("(module\n{types}{out}");
         if STRING_BASE as usize + self.strings.len() > STRING_LIMIT as usize {
             return Err("the string literals do not fit in memory".into());
         }
@@ -545,6 +569,7 @@ impl<'a> Compiler<'a> {
                     Some(t) => Some(self.ty(&t.type_ann)?),
                     None => None,
                 };
+                let ann = if b.id.optional { ann.map(|t| self.optional(t)) } else { ann };
                 Ok((b.id.sym.to_string(), ann))
             }
             // A parameter's default is used where the call leaves it out.
@@ -663,10 +688,7 @@ impl<'a> Compiler<'a> {
         for s in &body.stmts {
             self.stmt(&mut func, s)?;
         }
-        if ret != Ty::Void {
-            // Every path returned; the validator does not know that.
-            func.emit("unreachable");
-        }
+        self.fall_off(&mut func);
         if kind == Kind::Int {
             let any_int = ret == Ty::Int || params.iter().chain(&func.locals).any(|(_, t)| *t == Ty::Int);
             if !any_int {
@@ -751,6 +773,11 @@ impl<'a> Compiler<'a> {
                 func.emit("ref.null none");
                 Ok(t)
             }
+            Some(t) if t != Ty::Void => {
+                // Read only after an assignment, unless it may be undefined.
+                func.emit(self.zero(t));
+                Ok(t)
+            }
             _ => self.err(span, "a variable without a value needs a type"),
         }
     }
@@ -821,12 +848,10 @@ impl<'a> Compiler<'a> {
             S::Block(b) => {
                 func.scopes.push(HashMap::new());
                 let bounds = func.bounds.len();
-                let narrow = func.narrow.len();
                 for s in &b.stmts {
                     self.stmt(func, s)?;
                 }
                 func.bounds.truncate(bounds);
-                func.narrow.truncate(narrow);
                 func.scopes.pop();
             }
             S::Decl(ast::Decl::Var(v)) => {
@@ -839,10 +864,12 @@ impl<'a> Compiler<'a> {
                         }
                         continue;
                     }
+                    let mut stored = Ty::Void;
                     let ty = match &d.init {
                         Some(init) => {
                             let got = self.expr_hint(func, init, ann)?;
-                            if got == Ty::Null && ann.is_none() {
+                            stored = got;
+                            if got.nullish() && ann.is_none() {
                                 return self.err(d.span, format!("`{name}` needs a type"));
                             }
                             let mut ty = ann.unwrap_or(got);
@@ -858,6 +885,10 @@ impl<'a> Compiler<'a> {
                         self.bind_var(func, &name, ty, d.init.is_some());
                     } else {
                         self.bind_local(func, &name, ty);
+                    }
+                    if d.init.is_some() {
+                        let name = ast::Expr::Ident(ast::Ident::new_no_ctxt(name.into(), d.span));
+                        self.narrow_assigned(func, &name, stored);
                     }
                 }
             }
@@ -879,6 +910,7 @@ impl<'a> Compiler<'a> {
             S::Return(r) => {
                 match (&r.arg, func.ret) {
                     (None, Ty::Void) => {}
+                    (None, ret) if self.takes_undefined(ret) => func.emit("global.get $undef"),
                     (Some(e), ret) if ret != Ty::Void => {
                         let ty = self.expr_hint(func, e, Some(ret))?;
                         if ret == Ty::Int && ty == Ty::Num {
@@ -900,34 +932,38 @@ impl<'a> Compiler<'a> {
                     self.facts(func, &i.test, false),
                     self.facts(func, &i.test, true),
                 );
+                self.cond(func, &i.test)?;
                 let (narrow_yes, narrow_no) = (
                     self.narrowings(func, &i.test, false),
                     self.narrowings(func, &i.test, true),
                 );
-                self.cond(func, &i.test)?;
                 func.emit("if");
                 func.labels.push(Label::Other);
                 let bounds = func.bounds.len();
-                let narrow = func.narrow.len();
+                let before = func.narrow.clone();
                 func.bounds.extend(yes);
-                func.narrow.extend(narrow_yes);
+                func.narrow_to(narrow_yes);
                 self.stmt(func, &i.cons)?;
                 func.bounds.truncate(bounds);
-                func.narrow.truncate(narrow);
+                let after_cons = std::mem::replace(&mut func.narrow, before);
+                func.narrow_to(narrow_no);
                 if let Some(alt) = &i.alt {
                     func.emit("else");
                     func.bounds.extend(no.clone());
-                    func.narrow.extend(narrow_no.clone());
                     self.stmt(func, alt)?;
                     func.bounds.truncate(bounds);
-                    func.narrow.truncate(narrow);
+                }
+                if !leaves(&i.cons) {
+                    func.narrow = match &i.alt {
+                        Some(alt) if leaves(alt) => after_cons,
+                        _ => self.merged(after_cons, std::mem::take(&mut func.narrow)),
+                    };
                 }
                 func.labels.pop();
                 func.emit("end");
                 if i.alt.is_none() && leaves(&i.cons) {
                     // The rest of the block runs only when the test failed.
                     func.bounds.extend(no);
-                    func.narrow.extend(narrow_no);
                 }
             }
             S::While(w) => self.lp(func, None, Some(&w.test), None, &w.body, None, &[])?,
@@ -983,6 +1019,13 @@ impl<'a> Compiler<'a> {
         counter: Option<Counter>,
         fresh: &[(String, usize)],
     ) -> R<()> {
+        // What the loop assigns is not known at the start of a pass.
+        for e in [post_test, test, update].into_iter().flatten() {
+            self.forget_assigned(func, e);
+        }
+        self.forget_assigned(func, body);
+        let (breaks, continues) = flow::jumps(body);
+        let mut before = func.narrow.clone();
         let at = func.code.len();
         func.loops.push(LoopReads { at, reads: Vec::new(), counter: None, test: None });
         let named = func.loop_label.take();
@@ -1004,11 +1047,21 @@ impl<'a> Compiler<'a> {
             }
             func.emit("i32.eqz");
             func.emit("br_if 1");
+            let (yes, no) = (self.narrowings(func, t, false), self.narrowings(func, t, true));
+            func.narrow_to(yes);
+            if !breaks {
+                before.extend(no);
+            }
         }
+        let pass = func.narrow.clone();
         self.begin_continue(func, named);
         let body_at = func.code.len();
         self.stmt(func, body)?;
         self.end_continue(func, named);
+        if continues {
+            func.narrow = pass;
+            self.forget_assigned(func, body);
+        }
         // The counter holds only while the body assigns neither it nor the string.
         let counter = counter.filter(|c| {
             let body = &func.code[body_at..];
@@ -1026,6 +1079,10 @@ impl<'a> Compiler<'a> {
             Some(t) => {
                 self.cond(func, t)?;
                 func.emit("br_if 0");
+                if !breaks {
+                    before = func.narrow.clone();
+                    before.extend(self.narrowings(func, t, true));
+                }
             }
             None => func.emit("br 0"),
         }
@@ -1035,6 +1092,8 @@ impl<'a> Compiler<'a> {
         func.emit("end");
         let reads = func.loops.pop().expect("pushed above");
         self.hoist_string_reads(func, reads);
+        func.narrow.clear();
+        func.narrow_to(before);
         Ok(())
     }
 
@@ -1051,6 +1110,27 @@ impl<'a> Compiler<'a> {
             }
             ast::Expr::Paren(p) => self.effect(func, &p.expr),
             ast::Expr::Seq(s) => s.exprs.iter().try_for_each(|e| self.effect(func, e)),
+            ast::Expr::Bin(b)
+                if matches!(b.op, ast::BinaryOp::LogicalAnd | ast::BinaryOp::LogicalOr | ast::BinaryOp::NullishCoalescing) =>
+            {
+                self.logical_effect(func, b)
+            }
+            ast::Expr::Unary(u) if u.op == ast::UnaryOp::Void => self.effect(func, &u.arg),
+            ast::Expr::Cond(c) => {
+                self.cond(func, &c.test)?;
+                let (yes, no) = (self.narrowings(func, &c.test, false), self.narrowings(func, &c.test, true));
+                let before = func.narrow.clone();
+                func.emit("if");
+                func.narrow_to(yes);
+                self.effect(func, &c.cons)?;
+                let after_cons = std::mem::replace(&mut func.narrow, before);
+                func.emit("else");
+                func.narrow_to(no);
+                self.effect(func, &c.alt)?;
+                func.narrow = self.merged(after_cons, std::mem::take(&mut func.narrow));
+                func.emit("end");
+                Ok(())
+            }
             e => {
                 if self.expr(func, e)? != Ty::Void {
                     func.emit("drop");
@@ -1062,7 +1142,32 @@ impl<'a> Compiler<'a> {
 
     /// A condition as an i32: JS truthiness for numbers (not 0 and not NaN).
     fn cond(&mut self, func: &mut Func, e: &ast::Expr) -> R<()> {
-        match self.expr(func, e)? {
+        use ast::BinaryOp as B;
+        if let ast::Expr::Bin(b @ ast::BinExpr { op: B::LogicalAnd | B::LogicalOr, .. }) = strip(e) {
+            // Conditions of any types, without making a value of them.
+            self.cond(func, &b.left)?;
+            func.emit("if (result i32)");
+            let before = func.narrow.clone();
+            func.narrow_to(self.narrowings(func, &b.left, b.op == B::LogicalOr));
+            if b.op == B::LogicalOr {
+                func.emit("i32.const 1\nelse");
+            }
+            self.cond(func, &b.right)?;
+            func.narrow = before;
+            self.forget_assigned(func, &b.right);
+            if b.op == B::LogicalAnd {
+                func.emit("else\ni32.const 0");
+            }
+            func.emit("end");
+            return Ok(());
+        }
+        let ty = self.expr_raw(func, e)?.0;
+        self.truthy(func, e.span(), ty)
+    }
+
+    /// The value of type `ty` on the stack as a condition.
+    fn truthy(&mut self, func: &mut Func, span: Span, ty: Ty) -> R<()> {
+        match ty {
             // A non-zero i32 is true.
             Ty::Bool | Ty::Int => {}
             Ty::Null | Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_) => func.emit("ref.is_null\ni32.eqz"),
@@ -1074,7 +1179,8 @@ impl<'a> Compiler<'a> {
                 func.emit("f64.const 0");
                 func.emit("f64.gt");
             }
-            Ty::Void => return self.err(e.span(), "a void value is not a condition"),
+            Ty::Undef => func.emit("drop\ni32.const 0"),
+            Ty::Void => return self.err(span, "a void value is not a condition"),
         }
         Ok(())
     }
@@ -1119,6 +1225,13 @@ impl<'a> Compiler<'a> {
 
     fn assign(&mut self, func: &mut Func, a: &ast::AssignExpr, keep: bool) -> R<Ty> {
         use ast::AssignOp as A;
+        match a.op {
+            A::AndAssign => return self.logical_assign(func, a, ast::BinaryOp::LogicalAnd, keep),
+            A::OrAssign => return self.logical_assign(func, a, ast::BinaryOp::LogicalOr, keep),
+            A::NullishAssign => return self.logical_assign(func, a, ast::BinaryOp::NullishCoalescing, keep),
+            _ => {}
+        }
+        let before = func.code.len();
         let (place, ty) = match &a.left {
             ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i)) => {
                 let (v, t) = self.var(func, i.span, &i.sym)?;
@@ -1141,8 +1254,18 @@ impl<'a> Compiler<'a> {
             A::MulAssign => Some(ast::BinaryOp::Mul),
             A::DivAssign => Some(ast::BinaryOp::Div),
             A::ModAssign => Some(ast::BinaryOp::Mod),
+            A::BitAndAssign => Some(ast::BinaryOp::BitAnd),
+            A::BitOrAssign => Some(ast::BinaryOp::BitOr),
+            A::BitXorAssign => Some(ast::BinaryOp::BitXor),
+            A::LShiftAssign => Some(ast::BinaryOp::LShift),
+            A::RShiftAssign => Some(ast::BinaryOp::RShift),
+            A::ZeroFillRShiftAssign => Some(ast::BinaryOp::ZeroFillRShift),
             _ => return self.err(a.span, "this assignment operator is not supported yet"),
         };
+        if let (Some(op), Ty::Union(_)) = (op, ty) {
+            func.code.truncate(before);
+            return self.assign_op(func, a.span, &assign_target(a), op, &a.right, keep);
+        }
         Self::place_prefix(func, &place);
         let got = match op {
             None if ty == Ty::Int && self.is_int32(func, &a.right) => {
@@ -1155,7 +1278,14 @@ impl<'a> Compiler<'a> {
                     self.check(a.left.span(), Ty::Num, ty)?;
                 }
                 Self::place_get(func, &place);
-                self.arith(func, a.span, op, ty, None, &a.right)?
+                if bitwise(op) {
+                    self.int32(func, a.left.span(), ty)?;
+                    self.operand32(func, &a.right)?;
+                    func.emit(bit_op(op));
+                    if ty == Ty::Int && op != ast::BinaryOp::ZeroFillRShift { Ty::Int } else { self.from_int32(func, op == ast::BinaryOp::ZeroFillRShift) }
+                } else {
+                    self.arith(func, a.span, op, ty, None, &a.right)?
+                }
             }
         };
         match (ty, got, &place) {
@@ -1163,15 +1293,20 @@ impl<'a> Compiler<'a> {
             (Ty::Int, Ty::Num, Place::Field { class, idx, .. }) => self.demote_field(*class, *idx),
             _ => {}
         }
-        if let Place::Var(v) = &place {
-            self.check_narrowed_store(func, a.right.span(), v, got)?;
-        }
         self.coerce(func, a.right.span(), ty, got)?;
         self.place_set(func, &place, ty, keep);
+        self.narrow_assigned(func, &assign_target(a), got);
         Ok(ty)
     }
 
     fn update(&mut self, func: &mut Func, u: &ast::UpdateExpr, keep: bool) -> R<Ty> {
+        if let (Some((key, Ty::Union(_))), true) = (self.path(func, &u.arg), !keep || u.prefix) {
+            if func.narrowed(&key) == Some(Ty::Num) {
+                let op = if u.op == ast::UpdateOp::PlusPlus { ast::BinaryOp::Add } else { ast::BinaryOp::Sub };
+                let one = ast::Expr::Lit(ast::Lit::Num(ast::Number { span: u.span, value: 1.0, raw: None }));
+                return self.assign_op(func, u.span, strip(&u.arg), op, &one, keep);
+            }
+        }
         let (place, ty) = self.place(func, &u.arg)?;
         self.check(u.arg.span(), Ty::Num, ty)?;
         Self::place_prefix(func, &place);
@@ -1292,7 +1427,7 @@ impl<'a> Compiler<'a> {
                     continue;
                 }
                 let ty = self.expr(func, &arg.expr)?;
-                if matches!(ty, Ty::Void | Ty::Null) {
+                if ty == Ty::Void {
                     return self.unprintable(arg.span());
                 }
                 let tmp = func.temp(ty);
@@ -1330,6 +1465,8 @@ impl<'a> Compiler<'a> {
                 Ty::Bool => func.emit("call $rt_bool"),
                 Ty::Str => func.emit("call $str_print"),
                 Ty::Union(u) => self.print_union(func, arg.span(), u)?,
+                Ty::Null => func.emit("drop\ni32.const 8201\ni32.const 4\ncall $rt_str"),
+                Ty::Undef => func.emit("drop\ni32.const 8205\ni32.const 9\ncall $rt_str"),
                 _ => return self.unprintable(arg.span()),
             }
         }
@@ -1361,6 +1498,10 @@ impl<'a> Compiler<'a> {
                 func.emit("f64.const nan");
                 Ok(Ty::Num)
             }
+            E::Ident(i) if &*i.sym == "undefined" && func.binding("undefined").is_none() => {
+                func.emit("global.get $undef");
+                Ok(Ty::Undef)
+            }
             E::Ident(i) if func.binding(&i.sym).is_none() && self.consts.contains_key(&*i.sym) => {
                 Ok(Self::number(func, self.consts[&*i.sym]))
             }
@@ -1373,9 +1514,13 @@ impl<'a> Compiler<'a> {
             }
             E::Arrow(_) | E::Fn(_) => self.closure(func, e, None),
             E::Ident(i) => {
+                let raw = std::mem::take(&mut func.raw);
                 let (var, ty) = self.var(func, i.span, &i.sym)?;
                 Self::get(func, &var);
-                Ok(self.narrowed_read(func, &var, ty))
+                let key = match &var {
+                    Var::Local(w, _) | Var::Global(w) => w,
+                };
+                Ok(self.narrowed_read(func, raw, Some(key), ty))
             }
             E::Paren(p) => self.expr(func, &p.expr),
             E::Lit(ast::Lit::Null(_)) => {
@@ -1398,49 +1543,34 @@ impl<'a> Compiler<'a> {
                     self.facts(func, &c.test, false),
                     self.facts(func, &c.test, true),
                 );
+                self.cond(func, &c.test)?;
                 let (narrow_yes, narrow_no) = (
                     self.narrowings(func, &c.test, false),
                     self.narrowings(func, &c.test, true),
                 );
-                self.cond(func, &c.test)?;
                 // The result type is known once both arms are compiled.
                 let bounds = func.bounds.len();
-                let narrow = func.narrow.len();
+                let before = func.narrow.clone();
                 func.bounds.extend(yes);
-                func.narrow.extend(narrow_yes);
+                func.narrow_to(narrow_yes);
                 let cons = self.aside(func, &c.cons);
                 func.bounds.truncate(bounds);
-                func.narrow.truncate(narrow);
+                let after_cons = std::mem::replace(&mut func.narrow, before);
                 func.bounds.extend(no);
-                func.narrow.extend(narrow_no);
+                func.narrow_to(narrow_no);
                 let alt = self.aside(func, &c.alt);
                 func.bounds.truncate(bounds);
-                func.narrow.truncate(narrow);
+                func.narrow = self.merged(after_cons, std::mem::take(&mut func.narrow));
                 let ((cons_ty, mut cons), (alt_ty, mut alt)) = (cons?, alt?);
                 if cons_ty == Ty::Void {
                     return self.err(c.cons.span(), "a void value has no result");
                 }
-                let ty = if cons_ty.numeric() && alt_ty.numeric() {
-                    if cons_ty == alt_ty { cons_ty } else { Ty::Num }
-                } else if self.assignable(cons_ty, alt_ty) {
-                    cons_ty
-                } else if self.assignable(alt_ty, cons_ty) {
-                    alt_ty
-                } else if alt_ty == Ty::Void {
+                if alt_ty == Ty::Void {
                     return self.err(c.alt.span(), "a void value has no result");
-                } else {
-                    self.union_of(vec![cons_ty, alt_ty])
-                };
-                if ty == Ty::Null {
-                    return self.err(c.span, "both arms are null");
                 }
-                for (t, code) in [(cons_ty, &mut cons), (alt_ty, &mut alt)] {
-                    if let Ty::Union(_) = ty {
-                        code.push_str(unions::to_union_code(t));
-                    } else if t != ty && t.numeric() {
-                        code.push_str("f64.convert_i32_s\n");
-                    }
-                }
+                let ty = self.joined(cons_ty, alt_ty);
+                cons.push_str(Self::join_code(cons_ty, ty));
+                alt.push_str(Self::join_code(alt_ty, ty));
                 func.emit(&format!("if (result {})", self.wt(ty)));
                 func.code.push_str(&cons);
                 func.emit("else");
@@ -1449,6 +1579,7 @@ impl<'a> Compiler<'a> {
                 Ok(ty)
             }
             E::Call(c) => self.call(func, c),
+            E::OptChain(o) => self.opt_chain(func, o),
             E::Seq(s) => {
                 let (last, rest) = s.exprs.split_last().unwrap();
                 for e in rest {
@@ -1504,6 +1635,11 @@ impl<'a> Compiler<'a> {
                 self.operand32(func, &u.arg)?;
                 func.emit("i32.const -1\ni32.xor");
                 Ok(self.from_int32(func, false))
+            }
+            U::Void => {
+                self.effect(func, &u.arg)?;
+                func.emit("global.get $undef");
+                Ok(Ty::Undef)
             }
             _ => self.err(u.span, "this operator is not supported yet"),
         }
@@ -1698,31 +1834,40 @@ impl<'a> Compiler<'a> {
     fn binary(&mut self, func: &mut Func, b: &ast::BinExpr) -> R<Ty> {
         use ast::BinaryOp as B;
         if matches!(b.op, B::LogicalAnd | B::LogicalOr) {
-            // On booleans only: `a && b` as `if a then b else false`.
+            // On booleans: `a && b` as `if a then b else false`.
             let l = self.expr(func, &b.left)?;
-            self.check(b.left.span(), Ty::Bool, l)?;
-            func.emit("if (result i32)");
-            // The right side runs only when the left decided nothing.
-            let narrow = func.narrow.len();
-            let n = self.narrowings(func, &b.left, b.op == B::LogicalOr);
-            if b.op == B::LogicalAnd {
-                func.narrow.extend(n);
-                let r = self.expr(func, &b.right)?;
-                self.check(b.right.span(), Ty::Bool, r)?;
-                func.emit("else");
-                func.emit("i32.const 0");
-            } else {
-                func.emit("i32.const 1");
-                func.emit("else");
-                func.narrow.extend(n);
-                let r = self.expr(func, &b.right)?;
-                self.check(b.right.span(), Ty::Bool, r)?;
+            if l != Ty::Bool {
+                return self.logical_value(func, b, l, l);
             }
-            func.narrow.truncate(narrow);
+            // The right side runs only when the left decided nothing.
+            let before = func.narrow.clone();
+            func.narrow_to(self.narrowings(func, &b.left, b.op == B::LogicalOr));
+            let right = self.aside(func, &b.right);
+            func.narrow = before;
+            self.forget_assigned(func, &b.right);
+            let (r, right) = right?;
+            if r != Ty::Bool {
+                return self.logical_value(func, b, l, l);
+            }
+            func.emit("if (result i32)");
+            if b.op == B::LogicalOr {
+                func.emit("i32.const 1\nelse");
+            }
+            func.code.push_str(&right);
+            if b.op == B::LogicalAnd {
+                func.emit("else\ni32.const 0");
+            }
             func.emit("end");
             return Ok(Ty::Bool);
         }
+        if b.op == B::NullishCoalescing {
+            let (l, now) = self.expr_raw(func, &b.left)?;
+            return self.logical_value(func, b, l, now);
+        }
         if let Some(ty) = self.typeof_compare(func, b)? {
+            return Ok(ty);
+        }
+        if let Some(ty) = self.nullish_compare(func, b)? {
             return Ok(ty);
         }
         if b.op == B::InstanceOf {
@@ -1745,7 +1890,9 @@ impl<'a> Compiler<'a> {
                     func.code.push_str(&left);
                     return self.num_cmp(func, b, l, r, right);
                 }
-                return self.err(b.span, format!("`{}` on {} and {}", b.op.as_str(), self.tn(l), self.tn(r)));
+                if !matches!((l, r), (Ty::Union(_), _) | (_, Ty::Union(_))) {
+                    return self.err(b.span, format!("`{}` on {} and {}", b.op.as_str(), self.tn(l), self.tn(r)));
+                }
             }
         }
         if bitwise(b.op) && self.is_int32(func, &b.left) {
@@ -1786,8 +1933,14 @@ impl<'a> Compiler<'a> {
             return Ok(Ty::Bool);
         }
         if l.is_ref() || r.is_ref() {
-            if matches!((l, r), (Ty::Union(_), t) | (t, Ty::Union(_)) if t != Ty::Null) {
-                return self.err(b.span, "a union can be compared with `null` only; narrow it first");
+            if matches!((l, r), (Ty::Union(_), _) | (_, Ty::Union(_)))
+                && matches!(b.op, B::EqEqEq | B::EqEq | B::NotEqEq | B::NotEq)
+            {
+                if matches!(b.op, B::EqEq | B::NotEq) {
+                    // `==` would convert between their types.
+                    return self.err(b.span, "`==` on a union is not supported yet; use `===`");
+                }
+                return Ok(self.union_equal(func, l, r, &code, b.op == B::NotEqEq));
             }
             let (eq, ne) = (
                 matches!(b.op, B::EqEqEq | B::EqEq),
@@ -1799,16 +1952,8 @@ impl<'a> Compiler<'a> {
                     format!("`{}` on {} and {}", b.op.as_str(), self.tn(l), self.tn(r)),
                 );
             }
-            if r == Ty::Null {
-                func.emit("ref.is_null");
-            } else if l == Ty::Null {
-                func.emit("drop");
-                func.code.push_str(&code);
-                func.emit("ref.is_null");
-            } else {
-                func.code.push_str(&code);
-                func.emit("ref.eq");
-            }
+            func.code.push_str(&code);
+            func.emit("ref.eq");
             if ne {
                 func.emit("i32.eqz");
             }
@@ -1965,7 +2110,8 @@ impl<'a> Compiler<'a> {
                 .collect(),
             None => vec![None; params.len()],
         };
-        let least = defaults.iter().rposition(Option::is_none).map_or(0, |i| i + 1);
+        let left_out = |i: usize| defaults[i].is_some() || self.takes_undefined(params[i]);
+        let least = (0..params.len()).rposition(|i| !left_out(i)).map_or(0, |i| i + 1);
         if c.args.len() < least || c.args.len() > params.len() {
             let n = if least == params.len() { format!("{least}") } else { format!("{least} to {}", params.len()) };
             return self.err(c.span, format!("`{}` takes {n} arguments", name.sym));
@@ -1982,7 +2128,13 @@ impl<'a> Compiler<'a> {
         for (i, want) in params.into_iter().enumerate() {
             let a: &ast::Expr = match c.args.get(i) {
                 Some(a) => &a.expr,
-                None => defaults[i].expect("checked above"),
+                None => match defaults[i] {
+                    Some(value) => value,
+                    None => {
+                        func.emit("global.get $undef");
+                        continue;
+                    }
+                },
             };
             let got = self.expr_hint(func, a, Some(want))?;
             let want = if int {
@@ -2152,6 +2304,15 @@ fn renew_cells(func: &mut Func, cells: &[(String, usize)]) {
     }
 }
 
+/// What an assignment stores to, as an expression.
+fn assign_target(a: &ast::AssignExpr) -> ast::Expr {
+    match &a.left {
+        ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i)) => ast::Expr::Ident(i.id.clone()),
+        ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) => ast::Expr::Member(m.clone()),
+        t => ast::Expr::Invalid(ast::Invalid { span: t.span() }),
+    }
+}
+
 fn is_str_lit(e: &ast::Expr) -> bool {
     matches!(e, ast::Expr::Lit(ast::Lit::Str(_)))
 }
@@ -2165,6 +2326,9 @@ fn runs_code(e: &ast::Expr) -> bool {
             self.0 = true;
         }
         fn visit_new_expr(&mut self, _: &ast::NewExpr) {
+            self.0 = true;
+        }
+        fn visit_opt_call(&mut self, _: &ast::OptCall) {
             self.0 = true;
         }
         fn visit_assign_expr(&mut self, _: &ast::AssignExpr) {
@@ -2390,17 +2554,15 @@ mod tests {
         );
         fails("const o = { a: 1 };", "not supported yet");
         fails("let s = 'x'.padStart(3);", "string has no method `padStart` yet");
-        fails("let s = 'x' + null;", "cannot be turned into a string yet");
+        fails("let s = 'x' + [1];", "cannot be turned into a string yet");
         fails("missing();", "`missing` is not a function");
         fails("const k = 1;\nfunction f(x: number = k): number { return x; }", "a parameter default cannot use variables yet");
         fails("function f(a: number, b: number = 1): number { return a + b; }\nf();", "`f` takes 1 to 2 arguments");
         fails("function none<T>(): T[] { return []; }\nnone();", "cannot infer `T` of `none`");
         fails("function id<T>(x: T): T { return x; }\nid<number, string>(1);", "`id` takes 1 type argument");
-        fails("let u: number | string = 1; let b = u === \"a\";", "a union can be compared with `null` only");
-        fails(
-            "function f(u: number | string): void { if (typeof u === \"number\") { u = \"s\"; } }",
-            "assigning string to a variable narrowed to number",
-        );
+        fails("function f(u: number | string): boolean { return u == \"a\"; }", "use `===`");
+        fails("function f(u?: string): number { return u.length; }", "of undefined | string");
+        fails("function f(a?: number, b?: number): void {}\nf(1, 2, 3);", "`f` takes 0 to 2 arguments");
         fails("function f(u: number | string): number { return u + 1; }", "`+` on");
     }
 

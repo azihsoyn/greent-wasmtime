@@ -17,6 +17,7 @@ use swc_common::{Span, Spanned};
 use swc_ecma_ast as ast;
 use swc_ecma_visit::{Visit, VisitWith};
 
+use super::narrow::AssignedInside;
 use super::{Compiler, Func, Kind, R, Sig, Slot, Ty};
 
 /// The names used inside the functions nested in what it visits.
@@ -120,6 +121,7 @@ impl<'a> Compiler<'a> {
                 return self.err(p.span(), "only plain parameters are supported yet");
             };
             match &b.type_ann {
+                Some(t) if b.id.optional => params.push(self.optional(self.ty(&t.type_ann)?)),
                 Some(t) => params.push(self.ty(&t.type_ann)?),
                 None => return self.err(b.span(), "a parameter needs a type"),
             }
@@ -148,10 +150,13 @@ impl<'a> Compiler<'a> {
 
     /// Before compiling a body: records which of its variables closures in it
     /// capture, and moves those of the parameters into cells.
-    pub(super) fn begin_body<N: VisitWith<Nested> + ?Sized>(&self, func: &mut Func, body: &N) {
+    pub(super) fn begin_body<N: VisitWith<Nested> + VisitWith<AssignedInside> + ?Sized>(&self, func: &mut Func, body: &N) {
         let mut nested = Nested::default();
         body.visit_with(&mut nested);
         func.captured = nested.names;
+        let mut inside = AssignedInside::default();
+        body.visit_with(&mut inside);
+        func.assigned_inside = inside.vars;
         let mut params: Vec<(String, String, Ty)> = func.scopes[0]
             .iter()
             .filter(|(n, (_, _, slot))| matches!(slot, Slot::Param(_)) && func.captured.contains(*n))
@@ -285,10 +290,11 @@ impl<'a> Compiler<'a> {
                 wasm_params.push((wasm, *ty));
             }
             inner.raw_locals.push(("$envc".to_string(), format!("(ref $C{n})")));
-            for (k, (cname, _, ty, b)) in caps.iter().enumerate() {
+            for (k, (cname, outer, ty, b)) in caps.iter().enumerate() {
                 let cell = format!("$x{}_{cname}", inner.raw_locals.len());
                 inner.raw_locals.push((cell.clone(), format!("(ref null $B{b})")));
                 inner.code.push_str(&format!("local.get $envc\nstruct.get $C{n} {}\nlocal.set {cell}\n", k + 1));
+                inner.narrow.extend(this_.captured_narrowing(func, outer, &cell));
                 inner.scopes[0].insert(cname.clone(), (cell, *ty, Slot::Boxed(*b)));
             }
             if let Some(c) = this {
@@ -321,9 +327,7 @@ impl<'a> Compiler<'a> {
                 for s in &b.stmts {
                     self.stmt(&mut inner, s)?;
                 }
-                if inner.ret != Ty::Void {
-                    inner.emit("unreachable");
-                }
+                self.fall_off(&mut inner);
                 inner.ret
             }
             Body::Expr(x) => {
@@ -420,14 +424,19 @@ impl<'a> Compiler<'a> {
     /// Calls the closure of type `$FN{f}` whose code (pushing it) is `callee`.
     pub(super) fn call_closure(&mut self, func: &mut Func, span: Span, f: usize, callee: &str, args: &[ast::ExprOrSpread]) -> R<Ty> {
         let sig = self.sig_of(f);
-        if args.len() != sig.params.len() {
+        let least = sig.params.iter().rposition(|t| !self.takes_undefined(*t)).map_or(0, |i| i + 1);
+        if args.len() < least || args.len() > sig.params.len() {
             return self.err(span, format!("the function takes {} arguments", sig.params.len()));
         }
         let t = format!("$fn{}", func.raw_locals.len());
         func.raw_locals.push((t.clone(), format!("(ref null $FN{f})")));
         func.code.push_str(callee);
         func.emit(&format!("local.tee {t}"));
-        for (a, want) in args.iter().zip(&sig.params) {
+        for (i, want) in sig.params.iter().enumerate() {
+            let Some(a) = args.get(i) else {
+                func.emit("global.get $undef");
+                continue;
+            };
             if a.spread.is_some() {
                 return self.err(a.span(), "spread arguments are not supported yet");
             }

@@ -1,0 +1,348 @@
+//! Narrowing: what tests and assignments show of variables and fields whose
+//! type is a union, as the program flows. A field is known by its path from a
+//! variable or `this` (`p.next.name`); as in TypeScript, a call changes
+//! nothing. A read converts the union to the narrower type, which traps if a
+//! call did change it. Tests read what is there (`expr_raw`).
+
+use std::collections::HashSet;
+
+use swc_ecma_ast as ast;
+use swc_ecma_visit::{Visit, VisitWith};
+
+use super::{strip, unions::{literal_test, type_of, typeof_test}, Compiler, Func, R, Ty};
+
+pub(super) type State = Vec<(String, Ty)>;
+
+/// The variables and the names of the fields that code assigns.
+#[derive(Default)]
+pub(super) struct Assigned {
+    vars: HashSet<String>,
+    fields: HashSet<String>,
+}
+
+impl Assigned {
+    fn target(&mut self, e: &ast::Expr) {
+        match strip(e) {
+            ast::Expr::Ident(i) => _ = self.vars.insert(i.sym.to_string()),
+            ast::Expr::Member(m) => self.member(m),
+            _ => {}
+        }
+    }
+
+    fn member(&mut self, m: &ast::MemberExpr) {
+        if let ast::MemberProp::Ident(p) = &m.prop {
+            self.fields.insert(p.sym.to_string());
+        }
+    }
+}
+
+impl Visit for Assigned {
+    fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+        match &a.left {
+            ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i)) => _ = self.vars.insert(i.sym.to_string()),
+            ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) => self.member(m),
+            _ => {}
+        }
+        a.visit_children_with(self);
+    }
+
+    fn visit_update_expr(&mut self, u: &ast::UpdateExpr) {
+        self.target(&u.arg);
+        u.visit_children_with(self);
+    }
+
+    // A `var` that is there already.
+    fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
+        if let ast::Pat::Ident(b) = &d.name {
+            self.vars.insert(b.id.sym.to_string());
+        }
+        d.visit_children_with(self);
+    }
+}
+
+/// The variables that functions in what it visits assign.
+#[derive(Default)]
+pub(super) struct AssignedInside {
+    pub(super) vars: HashSet<String>,
+}
+
+impl AssignedInside {
+    fn inside<N: VisitWith<Assigned> + VisitWith<Self>>(&mut self, n: &N) {
+        let mut a = Assigned::default();
+        n.visit_children_with(&mut a);
+        self.vars.extend(a.vars);
+    }
+}
+
+impl Visit for AssignedInside {
+    fn visit_function(&mut self, f: &ast::Function) {
+        self.inside(f);
+    }
+
+    fn visit_arrow_expr(&mut self, a: &ast::ArrowExpr) {
+        self.inside(a);
+    }
+
+    fn visit_constructor(&mut self, c: &ast::Constructor) {
+        self.inside(c);
+    }
+}
+
+impl Func {
+    pub(super) fn narrowed(&self, key: &str) -> Option<Ty> {
+        self.narrow.iter().find(|(k, _)| k == key).map(|(_, t)| *t)
+    }
+
+    pub(super) fn narrow_to(&mut self, all: State) {
+        for (key, ty) in all {
+            self.narrow.retain(|(k, _)| *k != key);
+            self.narrow.push((key, ty));
+        }
+    }
+}
+
+impl<'a> Compiler<'a> {
+    /// What holds after either of two ways of getting somewhere.
+    pub(super) fn merged(&self, a: State, b: State) -> State {
+        let find = |key: &str| b.iter().find(|(k, _)| k == key).map(|(_, t)| *t);
+        a.into_iter().filter_map(|(k, t)| find(&k).map(|u| (k, self.union_of(vec![t, u])))).collect()
+    }
+
+    /// Forgets what `node` assigns, wherever in it.
+    pub(super) fn forget_assigned<N: VisitWith<Assigned> + ?Sized>(&self, func: &mut Func, node: &N) {
+        let mut all = std::mem::take(&mut func.narrow);
+        self.forget_in(func, &mut all, node);
+        func.narrow = all;
+    }
+
+    fn forget_in<N: VisitWith<Assigned> + ?Sized>(&self, func: &Func, all: &mut State, node: &N) {
+        if all.is_empty() {
+            return;
+        }
+        let mut a = Assigned::default();
+        node.visit_with(&mut a);
+        for v in &a.vars {
+            if let Some((key, _)) = self.var_key(func, v) {
+                forget(all, &key);
+            }
+        }
+        for f in &a.fields {
+            forget_field(all, f);
+        }
+    }
+
+    /// The key and declared type of a variable, `this`, or a field of one;
+    /// of an assignment, those of what it assigns.
+    pub(super) fn path(&self, func: &Func, e: &ast::Expr) -> Option<(String, Ty)> {
+        self.path_after(func, &[], e)
+    }
+
+    /// `path` where `so_far` holds on top of what `func` knows.
+    fn path_after(&self, func: &Func, so_far: &[(String, Ty)], e: &ast::Expr) -> Option<(String, Ty)> {
+        match strip(e) {
+            ast::Expr::Ident(i) => self.var_key(func, &i.sym),
+            ast::Expr::This(_) => Some(("$this".into(), Ty::Obj(func.this?))),
+            ast::Expr::Member(m) => self.member_after(func, so_far, m),
+            ast::Expr::TsNonNull(n) => self.path_after(func, so_far, &n.expr),
+            ast::Expr::Assign(a) if a.op == ast::AssignOp::Assign => match &a.left {
+                ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i)) => self.var_key(func, &i.sym),
+                ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) => self.member_after(func, so_far, m),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub(super) fn member_path(&self, func: &Func, m: &ast::MemberExpr) -> Option<(String, Ty)> {
+        self.member_after(func, &[], m)
+    }
+
+    fn member_after(&self, func: &Func, so_far: &[(String, Ty)], m: &ast::MemberExpr) -> Option<(String, Ty)> {
+        let ast::MemberProp::Ident(p) = &m.prop else { return None };
+        let (key, ty) = self.path_after(func, so_far, &m.obj)?;
+        let Ty::Obj(c) = known(func, so_far, &key).unwrap_or(ty) else { return None };
+        let (_, ty) = self.field(c, &p.sym)?;
+        Some((format!("{key}.{}", p.sym), ty))
+    }
+
+    /// `e` as the union it was declared with, whatever narrowed it, and the
+    /// type it is narrowed to.
+    pub(super) fn expr_raw(&mut self, func: &mut Func, e: &ast::Expr) -> R<(Ty, Ty)> {
+        let raw = matches!(strip(e), ast::Expr::Ident(_) | ast::Expr::Member(_));
+        let now = if raw { self.path(func, e).and_then(|(k, _)| func.narrowed(&k)) } else { None };
+        func.raw = now.is_some();
+        let ty = self.expr(func, strip(e))?;
+        Ok((ty, now.unwrap_or(ty)))
+    }
+
+    /// The type a read of the variable or field `key` (declared `ty`) gives
+    /// here, converting the value on the stack if it is narrowed.
+    pub(super) fn narrowed_read(&self, func: &mut Func, raw: bool, key: Option<&str>, ty: Ty) -> Ty {
+        let (false, Ty::Union(_), Some(key)) = (raw, ty, key) else { return ty };
+        match func.narrowed(key) {
+            Some(t) => {
+                self.from_union(func, t);
+                t
+            }
+            None => ty,
+        }
+    }
+
+    /// After a store of a `got`: a variable or field declared as a union is
+    /// narrowed to it.
+    pub(super) fn narrow_assigned(&self, func: &mut Func, target: &ast::Expr, got: Ty) {
+        match strip(target) {
+            ast::Expr::Ident(i) => {
+                let Some((key, ty)) = self.var_key(func, &i.sym) else { return };
+                forget(&mut func.narrow, &key);
+                // A function that assigns it can run at any time.
+                let global = func.binding(&i.sym).is_none();
+                let shared = if global { &self.assigned_inside } else { &func.assigned_inside };
+                if !shared.contains(&*i.sym) {
+                    self.narrow_stored(func, key, ty, got);
+                }
+            }
+            ast::Expr::Member(m) => {
+                if let ast::MemberProp::Ident(p) = &m.prop {
+                    forget_field(&mut func.narrow, &p.sym);
+                    if let Some((key, ty)) = self.member_path(func, m) {
+                        self.narrow_stored(func, key, ty, got);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn narrow_stored(&self, func: &mut Func, key: String, ty: Ty, got: Ty) {
+        let got = if got == Ty::Int { Ty::Num } else { got };
+        if matches!(ty, Ty::Union(_)) && ty != got && !got.nullish() {
+            func.narrow_to(vec![(key, got)]);
+        }
+    }
+
+    /// The key a variable's narrowing is kept under, and its declared type.
+    pub(super) fn var_key(&self, func: &Func, name: &str) -> Option<(String, Ty)> {
+        if let Some((wasm, ty, _)) = func.binding(name) {
+            return Some((wasm, ty));
+        }
+        self.globals.get(name).map(|&ty| (format!("$g_{name}"), ty))
+    }
+
+    /// What of `func`'s narrowing holds in a closure made here that captures
+    /// `cell` as `inner`: that of a variable that is never assigned.
+    pub(super) fn captured_narrowing(&self, func: &Func, cell: &str, inner: &str) -> Option<(String, Ty)> {
+        let assigned = self.spec.assigned.contains(&(func.name.clone(), cell.to_string()));
+        func.narrowed(cell).filter(|_| !assigned).map(|t| (inner.to_string(), t))
+    }
+
+    /// The narrowings `test` proves when it is true (or, with `negate`,
+    /// false): each variable's or field's key and narrower type.
+    pub(super) fn narrowings(&self, func: &Func, test: &ast::Expr, negate: bool) -> Vec<(String, Ty)> {
+        let mut all = Vec::new();
+        for (key, ty) in self.narrow_more(func, test, negate, &[]) {
+            all.retain(|(k, _)| *k != key);
+            all.push((key, ty));
+        }
+        all
+    }
+
+    /// `narrowings` where `so_far` holds on top of what `func` knows.
+    fn narrow_more(&self, func: &Func, test: &ast::Expr, negate: bool, so_far: &[(String, Ty)]) -> Vec<(String, Ty)> {
+        use ast::BinaryOp as B;
+        let both = |l: &ast::Expr, r: &ast::Expr| {
+            let mut all = so_far.to_vec();
+            all.extend(self.narrow_more(func, l, negate, &all));
+            self.forget_in(func, &mut all, r);
+            all.extend(self.narrow_more(func, r, negate, &all));
+            all
+        };
+        match super::strip(test) {
+            ast::Expr::Unary(u) if u.op == ast::UnaryOp::Bang => self.narrow_more(func, &u.arg, !negate, so_far),
+            ast::Expr::Bin(b) if b.op == B::LogicalAnd && !negate => both(&b.left, &b.right),
+            ast::Expr::Bin(b) if b.op == B::LogicalOr && negate => both(&b.left, &b.right),
+            // The left side decided, or the right one after it: what both say.
+            ast::Expr::Bin(b) if matches!(b.op, B::LogicalAnd | B::LogicalOr) => {
+                let left = self.narrow_more(func, &b.left, negate, so_far);
+                let mut right = so_far.to_vec();
+                right.extend(self.narrow_more(func, &b.left, !negate, so_far));
+                self.forget_in(func, &mut right, &b.right);
+                right.extend(self.narrow_more(func, &b.right, negate, &right));
+                let last = |all: &[(String, Ty)], key: &str| all.iter().rev().find(|(k, _)| k == key).map(|(_, t)| *t);
+                let mut out: Vec<(String, Ty)> = Vec::new();
+                for (key, _) in &left {
+                    if let (Some(l), Some(r), None) = (last(&left, key), last(&right, key), last(&out, key)) {
+                        out.push((key.clone(), self.union_of(vec![l, r])));
+                    }
+                }
+                out
+            }
+            ast::Expr::Bin(b) => {
+                // `typeof x === "name"`, `x === null` and `x instanceof C`.
+                let (x, keep): (&ast::Expr, Box<dyn Fn(Ty) -> bool>) = if let Some((arg, name, neg)) = typeof_test(b) {
+                    let want = neg == negate;
+                    (arg, Box::new(move |m: Ty| (type_of(m) == name) == want))
+                } else if let Some((arg, neg, null, undef)) = super::values::nullish_test(b) {
+                    let want = neg == negate;
+                    (arg, Box::new(move |m: Ty| ((m == Ty::Null && null) || (m == Ty::Undef && undef)) == want))
+                } else if let Some((arg, name)) = literal_test(b, negate) {
+                    (arg, Box::new(move |m: Ty| type_of(m) == name))
+                } else if b.op == B::InstanceOf {
+                    let ast::Expr::Ident(c) = &*b.right else { return Vec::new() };
+                    let Some(classes) = self.classes_named(&c.sym) else { return Vec::new() };
+                    let me = self;
+                    let sub = move |m: Ty| {
+                        matches!(m, Ty::Obj(k) if classes.iter().any(|c| matches!(c, Ty::Obj(c) if me.subclass(k, *c))))
+                    };
+                    if negate {
+                        (&*b.left, Box::new(move |m: Ty| !sub(m)))
+                    } else {
+                        (&*b.left, Box::new(sub))
+                    }
+                } else {
+                    return Vec::new();
+                };
+                let Some((key, kept)) = self.kept(func, x, so_far, &*keep) else { return Vec::new() };
+                // `x instanceof C` makes `x` a `C`, whichever subclass it is.
+                if let (B::InstanceOf, false, ast::Expr::Ident(c)) = (b.op, negate, &*b.right) {
+                    let mut classes = self.classes_named(&c.sym).unwrap_or_default();
+                    classes.retain(|c| kept.iter().any(|m| matches!((m, c), (Ty::Obj(k), Ty::Obj(c)) if self.subclass(*k, *c))));
+                    return vec![(key, self.union_of(classes))];
+                }
+                vec![(key, self.union_of(kept))]
+            }
+            // A value as a condition: `null` and `undefined` are false, objects true.
+            x => {
+                let keep = move |m: Ty| match m {
+                    Ty::Null | Ty::Undef => negate,
+                    Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_) => !negate,
+                    _ => true,
+                };
+                self.kept(func, x, so_far, &keep).map(|(key, kept)| (key, self.union_of(kept))).into_iter().collect()
+            }
+        }
+    }
+
+    /// The key of `x` and the members of its union that `keep` keeps; `None`
+    /// if `x` is not a union that can be narrowed, or nothing is left of it.
+    fn kept(&self, func: &Func, x: &ast::Expr, so_far: &[(String, Ty)], keep: &dyn Fn(Ty) -> bool) -> Option<(String, Vec<Ty>)> {
+        let (key, declared) = self.path_after(func, so_far, x)?;
+        let Ty::Union(u) = known(func, so_far, &key).unwrap_or(declared) else { return None };
+        let kept: Vec<Ty> = self.members(u).into_iter().filter(|m| keep(*m)).collect();
+        (!kept.is_empty()).then_some((key, kept))
+    }
+}
+
+/// What `key` is narrowed to where `so_far` holds on top of what `func` knows.
+fn known(func: &Func, so_far: &[(String, Ty)], key: &str) -> Option<Ty> {
+    so_far.iter().rev().find(|(k, _)| k == key).map(|(_, t)| *t).or_else(|| func.narrowed(key))
+}
+
+/// Forgets the variable or field `key` and the fields under it.
+fn forget(all: &mut State, key: &str) {
+    all.retain(|(k, _)| !k.strip_prefix(key).is_some_and(|rest| rest.is_empty() || rest.starts_with('.')));
+}
+
+fn forget_field(all: &mut State, name: &str) {
+    all.retain(|(k, _)| !k.split('.').skip(1).any(|f| f == name));
+}

@@ -34,6 +34,7 @@ impl<'a> Compiler<'a> {
             Ty::Num => "f64".into(),
             Ty::Void => String::new(),
             Ty::Null => "nullref".into(),
+            Ty::Undef => "(ref null $Und)".into(),
             Ty::Obj(c) => format!("(ref null $C_{})", self.classes[c].name),
             Ty::Str => "(ref null $S)".into(),
             Ty::Arr(a) if self.grows(a) => format!("(ref null $V{a})"),
@@ -52,6 +53,7 @@ impl<'a> Compiler<'a> {
         match ty {
             Ty::Int | Ty::Bool => "i32.const 0",
             Ty::Num => "f64.const 0",
+            _ if self.takes_undefined(ty) => "global.get $undef",
             _ => "ref.null none",
         }
     }
@@ -63,6 +65,7 @@ impl<'a> Compiler<'a> {
             Ty::Bool => "boolean".into(),
             Ty::Void => "void".into(),
             Ty::Null => "null".into(),
+            Ty::Undef => "undefined".into(),
             Ty::Obj(c) => self.classes[c].shown.clone(),
             Ty::Arr(a) => format!("{}[]", self.tn(self.elem(a))),
             Ty::Str => "string".into(),
@@ -121,6 +124,7 @@ impl<'a> Compiler<'a> {
                 K::TsStringKeyword => Ok(Ty::Str),
                 K::TsVoidKeyword => Ok(Ty::Void),
                 K::TsNullKeyword => Ok(Ty::Null),
+                K::TsUndefinedKeyword => Ok(Ty::Undef),
                 _ => self.err(k.span, unsupported),
             },
             ast::TsType::TsTypeRef(r) => match &r.type_name {
@@ -255,7 +259,10 @@ impl<'a> Compiler<'a> {
                         let Some(t) = &p.type_ann else {
                             return self.err(p.span, "a field needs a type");
                         };
-                        let ty = self.ty(&t.type_ann)?;
+                        let mut ty = self.ty(&t.type_ann)?;
+                        if p.is_optional {
+                            ty = self.optional(ty);
+                        }
                         if matches!(ty, Ty::Void | Ty::Null)
                             || fields.iter().any(|(f, _)| *f == *key.sym)
                         {
@@ -431,7 +438,7 @@ impl<'a> Compiler<'a> {
         self.spec.num_fields.insert(key);
     }
 
-    fn field(&self, c: usize, name: &str) -> Option<(usize, Ty)> {
+    pub(super) fn field(&self, c: usize, name: &str) -> Option<(usize, Ty)> {
         self.classes[c]
             .fields
             .iter()
@@ -559,9 +566,7 @@ impl<'a> Compiler<'a> {
                 for s in &body.stmts {
                     self.stmt(&mut func, s)?;
                 }
-                if sig.ret != Ty::Void {
-                    func.emit("unreachable");
-                }
+                self.fall_off(&mut func);
                 out.push_str(&self.render("", &format!("m_{name}_{}", method), &params, &func));
                 self.type_env.borrow_mut().pop();
             }
@@ -648,10 +653,15 @@ impl<'a> Compiler<'a> {
         params: &[Ty],
         key: String,
     ) -> R<()> {
-        if args.len() != params.len() {
+        let least = params.iter().rposition(|t| !self.takes_undefined(*t)).map_or(0, |i| i + 1);
+        if args.len() < least || args.len() > params.len() {
             return self.err(span, format!("{} arguments are expected", params.len()));
         }
-        for (i, (a, want)) in args.iter().zip(params).enumerate() {
+        for (i, want) in params.iter().enumerate() {
+            let Some(a) = args.get(i) else {
+                func.emit("global.get $undef");
+                continue;
+            };
             if a.spread.is_some() {
                 return self.err(a.span(), "spread arguments are not supported yet");
             }
@@ -672,6 +682,20 @@ impl<'a> Compiler<'a> {
     /// An expression whose type may come from where it goes: array literals,
     /// closures and `new` of a generic class.
     pub(super) fn expr_hint(&mut self, func: &mut Func, e: &ast::Expr, hint: Option<Ty>) -> R<Ty> {
+        // Of a union, the member that such an expression can be.
+        let hint = match hint {
+            Some(Ty::Union(u)) => {
+                let fits = |m: &Ty| match super::strip(e) {
+                    ast::Expr::Arrow(_) | ast::Expr::Fn(_) => matches!(m, Ty::Fn(_)),
+                    ast::Expr::Array(_) => matches!(m, Ty::Arr(_)),
+                    ast::Expr::New(n) => matches!((m, &*n.callee), (Ty::Obj(c), ast::Expr::Ident(i))
+                        if matches!(&self.classes[*c].generic, Some((g, _)) if *g == *i.sym)),
+                    _ => false,
+                };
+                self.members(u).into_iter().find(fits)
+            }
+            h => h,
+        };
         if let x @ (ast::Expr::Arrow(_) | ast::Expr::Fn(_)) = super::strip(e) {
             return self.closure(func, x, hint);
         }
@@ -690,7 +714,7 @@ impl<'a> Compiler<'a> {
                     _ => Ty::Num,
                 };
                 match first {
-                    Ty::Int | Ty::Null | Ty::Void => self.array(Ty::Num),
+                    Ty::Int | Ty::Null | Ty::Undef | Ty::Void => self.array(Ty::Num),
                     t => self.array(t),
                 }
             }
@@ -764,12 +788,14 @@ impl<'a> Compiler<'a> {
     }
 
     pub(super) fn member(&mut self, func: &mut Func, m: &ast::MemberExpr) -> R<Ty> {
+        let raw = std::mem::take(&mut func.raw);
+        let key = self.member_path(func, m).map(|(k, _)| k);
         let obj = self.expr(func, &m.obj)?;
         match (obj, &m.prop) {
             (Ty::Obj(c), ast::MemberProp::Ident(p)) => match self.field(c, &p.sym) {
                 Some((idx, ty)) => {
                     func.emit(&format!("struct.get ${} {idx}", self.cname(c)));
-                    Ok(ty)
+                    Ok(self.narrowed_read(func, raw, key.as_deref(), ty))
                 }
                 None => self.err(
                     p.span,
@@ -976,8 +1002,16 @@ local.set $x
         let Ty::Obj(cid) = obj else {
             return self.err(m.span, format!("{} has no methods", self.tn(obj)));
         };
-        if let (None, Some((idx, Ty::Fn(f)))) = (self.classes[cid].methods.get(&*p.sym), self.field(cid, &p.sym)) {
-            let code = format!("struct.get ${} {idx}\n", self.cname(cid));
+        if let (None, Some((idx, ty))) = (self.classes[cid].methods.get(&*p.sym), self.field(cid, &p.sym)) {
+            // A field that holds a function, perhaps one of a union.
+            let key = self.member_path(func, m).map(|(k, _)| k);
+            let mut code = format!("struct.get ${} {idx}\n", self.cname(cid));
+            let before = std::mem::replace(&mut func.code, code);
+            let ty = self.narrowed_read(func, false, key.as_deref(), ty);
+            code = std::mem::replace(&mut func.code, before);
+            let Ty::Fn(f) = ty else {
+                return self.err(p.span, format!("{} cannot be called", self.tn(ty)));
+            };
             return self.call_closure(func, c.span, f, &code, &c.args);
         }
         let name = self.method_called(func, c, cid, p)?;

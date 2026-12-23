@@ -41,6 +41,8 @@ greent-tsc is written in Rust and parses with swc, so it can be built into green
 - A class is a WasmGC struct whose first field is an i32 class index. A method with one implementation is called directly; with several, the call compares the class index, does `ref.cast` and calls.
 - A closure is a struct holding a function number and the captured variables. A call is a `call_indirect` through a table of functions. This is faster than holding a function reference and calling it with `call_ref`, and the struct can become shared without the functions becoming shared.
 - `switch` jumps once with `br_table` when its cases are integers close together, and otherwise compares from the top. `for...of` works on arrays and strings
+- `undefined` is an object of its own, so a union can tell it from `null`. Optional parameters and fields, `??`, `?.`, and `||` and `&&` as values work
+- Narrowing of unions follows tests and assignments along the program's flow. Fields are narrowed too, by their path (`p.next.name`). As in TypeScript, a call does not undo a narrowing. If the call did change the type of what is there, the next read traps (JavaScript would go on)
 - A construct it cannot compile is an error that names its place. A program either compiles whole or runs on QuickJS.
 
 ## Milestones
