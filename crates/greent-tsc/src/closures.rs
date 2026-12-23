@@ -697,7 +697,9 @@ impl<'a> Compiler<'a> {
             let target = if self.int_version(name) { "w" } else { "f" };
             let _ = writeln!(out, "call ${target}_{name})");
             let own = self.own.get(name).cloned().unwrap_or(name.to_string());
-            let length = self.fn_lengths.get(&own).copied().unwrap_or(sig.params.len());
+            // Its kind can be kept with the name it has here.
+            let kind = self.fn_lengths.get(name).filter(|_| *own != *name).map_or(0, |n| n & !0xFFFF);
+            let length = self.fn_lengths.get(&own).copied().unwrap_or(sig.params.len()) | kind;
             self.fn_names.insert(wrapper.clone(), (if name.starts_with("__") { String::new() } else { own }, length));
             // One object, so that `f === f`.
             let number = self.fn_number(wrapper);

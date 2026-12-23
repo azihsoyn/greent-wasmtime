@@ -513,6 +513,18 @@ fn symbols_match_node() {
     run("symbols");
 }
 
+/// Methods of prototypes, raw strings of templates, sets and iterators.
+#[test]
+fn js_everyday6_matches_node() {
+    run_file("js-everyday6", "js");
+}
+
+/// `map`, `filter` and others of iterators, and `union` and others of sets.
+#[test]
+fn iterator_helpers_match_node() {
+    run("iterator-helpers");
+}
+
 /// Classes as values.
 #[test]
 fn js_class_values_match_node() {

@@ -1664,6 +1664,22 @@ local.set $x
         }
         let name = self.method_called(func, c, cid, p)?;
         let Some((sig, _)) = self.classes[cid].methods.get(&name).cloned() else {
+            // Some methods of the language's classes are functions.
+            let of = if self.classes[cid].name == "Set" || self.classes[cid].generic.as_ref().is_some_and(|g| g.0 == "Set") {
+                Some("set")
+            } else {
+                let (mut at, mut found) = (Some(cid), None);
+                while let Some(k) = at {
+                    if self.classes[k].generic.as_ref().is_some_and(|g| g.0 == "__Iterator") {
+                        found = Some("iter");
+                    }
+                    at = self.classes[k].parent;
+                }
+                found
+            };
+            if let Some(of) = of.filter(|of| self.decls.contains_key(&format!("__{of}_{name}")) || self.generics.contains_key(&format!("__{of}_{name}"))) {
+                return self.library_method(func, c, p, of, obj);
+            }
             return self.err(
                 p.span,
                 format!("`{}` has no method `{}`", self.classes[cid].shown, p.sym),

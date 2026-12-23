@@ -3,7 +3,7 @@
 //! that makes an instance, and its number (`names.rs`) says which class it
 //! is; `library.ts` asks functions that are written here for the rest.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use swc_common::{Span, Spanned};
@@ -164,6 +164,80 @@ pub(super) fn statics(files: &mut [Vec<ast::Stmt>]) {
     }
     all.of = classes(files).map(|c| (c.ident.sym.to_string(), c.class.body.iter().filter_map(is_static).collect())).collect();
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut Origins(&all)));
+}
+
+/// `A.prototype.m` as a value: a function with the body of the method.
+struct Methods<'c> {
+    classes: &'c HashMap<String, ast::ClassDecl>,
+    /// The functions that are needed, by their names.
+    found: BTreeMap<String, ast::FnDecl>,
+}
+
+/// Whether a method uses `super` or something private.
+#[derive(Default)]
+struct Bound(bool);
+
+impl Visit for Bound {
+    fn visit_super(&mut self, _: &ast::Super) {
+        self.0 = true;
+    }
+    fn visit_private_name(&mut self, _: &ast::PrivateName) {
+        self.0 = true;
+    }
+}
+
+impl VisitMut for Methods<'_> {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        e.visit_mut_children_with(self);
+        let ast::Expr::Member(m) = &*e else { return };
+        let (ast::Expr::Member(of), ast::MemberProp::Ident(name)) = (&*m.obj, &m.prop) else { return };
+        let (ast::Expr::Ident(c), true) = (&*of.obj, matches!(&of.prop, ast::MemberProp::Ident(p) if &*p.sym == "prototype")) else { return };
+        let mut at = self.classes.get(&*c.sym);
+        for _ in 0..1000 {
+            let Some(c) = at else { return };
+            let method = c.class.body.iter().find_map(|k| match k {
+                ast::ClassMember::Method(k) if !k.is_static && k.kind == ast::MethodKind::Method && prop_name(&k.key).as_deref() == Some(&*name.sym) => Some(k),
+                _ => None,
+            });
+            if let Some(method) = method {
+                let mut bound = Bound::default();
+                method.function.visit_with(&mut bound);
+                if bound.0 {
+                    return;
+                }
+                let new = format!("{}%{}", name.sym, c.ident.sym);
+                let ident = ast::Ident::new_no_ctxt(new.as_str().into(), m.span);
+                if !self.found.contains_key(&new) {
+                    let function = method.function.clone();
+                    self.found.insert(new.clone(), ast::FnDecl { ident: ident.clone(), declare: false, function: function.clone() });
+                    // It can use others.
+                    let mut function = function;
+                    function.visit_mut_with(self);
+                    self.found.get_mut(&new).expect("just added").function = function;
+                }
+                *e = ast::Expr::Ident(ident);
+                return;
+            }
+            at = match c.class.super_class.as_deref() {
+                Some(ast::Expr::Ident(p)) => self.classes.get(&*p.sym),
+                _ => None,
+            };
+        }
+    }
+}
+
+/// Makes functions of the methods that are read from a prototype. Gives
+/// their names, each with the method's.
+pub(super) fn methods(files: &mut [Vec<ast::Stmt>]) -> Vec<(String, String)> {
+    let all: HashMap<String, ast::ClassDecl> = classes(files).map(|c| (c.ident.sym.to_string(), c.clone())).collect();
+    let mut methods = Methods { classes: &all, found: BTreeMap::new() };
+    files.iter_mut().for_each(|f| f.visit_mut_with(&mut methods));
+    if let Some(f) = files.first_mut() {
+        let names = methods.found.keys().map(|n| (n.clone(), n.split('%').next().unwrap_or_default().to_string())).collect();
+        f.extend(methods.found.into_values().map(|f| ast::Stmt::Decl(ast::Decl::Fn(f))));
+        return names;
+    }
+    Vec::new()
 }
 
 /// Every name that a pattern, an import or a function declares.

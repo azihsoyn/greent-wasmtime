@@ -240,6 +240,11 @@ function __array_unshift<T>(a: T[], items: T[]): number {
   return a.length;
 }
 
+function __array_toSpliced<T>(a: T[], start: number, count: number, items: T[]): T[] {
+  const out = __array_slice(a);
+  __array_splice(out, start, count, items);
+  return out;
+}
 function __array_splice<T>(a: T[], start: number, count: number, items: T[]): T[] {
   const n = a.length;
   const from = __index(start, n);
@@ -368,6 +373,109 @@ class __Iterator<T> extends __Iterable<T> {
     if (this.__more()) return { value: this.__value(), done: false };
     return { value: undefined, done: true };
   }
+}
+
+function __set_union<T>(a: Set<T>, b: Set<T>): Set<T> {
+  const out = new Set<T>();
+  a.forEach((v) => { out.add(v); });
+  b.forEach((v) => { out.add(v); });
+  return out;
+}
+function __set_intersection<T>(a: Set<T>, b: Set<T>): Set<T> {
+  const out = new Set<T>(), less = a.size <= b.size;
+  const of = less ? a : b, by = less ? b : a;
+  of.forEach((v) => { if (by.has(v)) out.add(v); });
+  return out;
+}
+function __set_difference<T>(a: Set<T>, b: Set<T>): Set<T> {
+  const out = new Set<T>();
+  a.forEach((v) => { if (!b.has(v)) out.add(v); });
+  return out;
+}
+function __set_symmetricDifference<T>(a: Set<T>, b: Set<T>): Set<T> {
+  const out = __set_difference(a, b);
+  b.forEach((v) => { if (!a.has(v)) out.add(v); });
+  return out;
+}
+function __set_isSubsetOf<T>(a: Set<T>, b: Set<T>): boolean { return __set_difference(a, b).size === 0; }
+function __set_isSupersetOf<T>(a: Set<T>, b: Set<T>): boolean { return __set_difference(b, a).size === 0; }
+function __set_isDisjointFrom<T>(a: Set<T>, b: Set<T>): boolean { return __set_intersection(a, b).size === 0; }
+
+// The methods of iterators that not every program needs.
+function __iter_toArray<T>(it: __Iterator<T>): T[] {
+  const out: T[] = [];
+  while (it.__more()) out.push(it.__value());
+  return out;
+}
+function __iter_forEach<T>(it: __Iterator<T>, f: (x: T, i: number) => void): void {
+  for (let i = 0; it.__more(); i++) f(it.__value(), i);
+}
+function __iter_some<T, B>(it: __Iterator<T>, f: (x: T, i: number) => B): boolean {
+  for (let i = 0; it.__more(); i++) if (f(it.__value(), i)) { it.__close(); return true; }
+  return false;
+}
+function __iter_every<T, B>(it: __Iterator<T>, f: (x: T, i: number) => B): boolean {
+  for (let i = 0; it.__more(); i++) if (!f(it.__value(), i)) { it.__close(); return false; }
+  return true;
+}
+function __iter_find<T, B>(it: __Iterator<T>, f: (x: T, i: number) => B): T | undefined {
+  for (let i = 0; it.__more(); i++) { const x: T = it.__value(); if (f(x, i)) { it.__close(); return x; } }
+  return undefined;
+}
+function __iter_reduce<T, A>(it: __Iterator<T>, f: (a: A, x: T, i: number) => A, first: A): A {
+  let a: A = first;
+  for (let i = 0; it.__more(); i++) a = f(a, it.__value(), i);
+  return a;
+}
+function __iter_map<T, U>(it: __Iterator<T>, f: (x: T, i: number) => U): __Iterator<U> { return new __Mapped<T, U>(it, f); }
+function __iter_filter<T, B>(it: __Iterator<T>, f: (x: T, i: number) => B): __Iterator<T> { return new __Filtered<T, B>(it, f); }
+function __iter_take<T>(it: __Iterator<T>, n: number): __Iterator<T> { return new __Part<T>(it, 0, n); }
+function __iter_drop<T>(it: __Iterator<T>, n: number): __Iterator<T> { return new __Part<T>(it, n, Infinity); }
+
+// What `map` and the others of an iterator give.
+class __Mapped<T, U> extends __Iterator<U> {
+  from: __Iterator<T>;
+  f: (x: T, i: number) => U;
+  at: number = 0;
+  constructor(from: __Iterator<T>, f: (x: T, i: number) => U) { super(); this.from = from; this.f = f; }
+  __more(): boolean { return this.from.__more(); }
+  __value(): U { const f = this.f; return f(this.from.__value(), this.at++); }
+  __close(): void { this.from.__close(); }
+}
+class __Filtered<T, B> extends __Iterator<T> {
+  from: __Iterator<T>;
+  f: (x: T, i: number) => B;
+  at: number = 0;
+  found: T[] = [];
+  constructor(from: __Iterator<T>, f: (x: T, i: number) => B) { super(); this.from = from; this.f = f; }
+  __more(): boolean {
+    const f = this.f;
+    while (this.from.__more()) {
+      const x: T = this.from.__value();
+      if (f(x, this.at++)) { this.found = [x]; return true; }
+    }
+    return false;
+  }
+  __value(): T { return this.found[0]; }
+  __close(): void { this.from.__close(); }
+}
+class __Part<T> extends __Iterator<T> {
+  from: __Iterator<T>;
+  skip: number;
+  left: number;
+  constructor(from: __Iterator<T>, skip: number, left: number) { super(); this.from = from; this.skip = skip; this.left = left; }
+  __more(): boolean {
+    while (this.skip > 0) {
+      if (!this.from.__more()) return false;
+      this.from.__value();
+      this.skip--;
+    }
+    if (this.left <= 0) { this.from.__close(); return false; }
+    this.left--;
+    return this.from.__more();
+  }
+  __value(): T { return this.from.__value(); }
+  __close(): void { this.from.__close(); }
 }
 
 type IteratorResult<T, R = any> = { value: T; done: false } | __Done<R>;
@@ -2177,6 +2285,9 @@ class __Inspector {
   circular: unknown[] = [];
   indent: number = 0;
   depth: number = 0;
+  // How deep it looks, and how long a line can be.
+  most: number = 2;
+  width: number = 80;
 
   value(x: unknown, level: number): string {
     if (typeof x === "string") return this.quoted(x);
@@ -2207,7 +2318,7 @@ class __Inspector {
     if (name === "Date") return __text(__ownJson(x) ?? "Invalid Date");
     if (name === "RegExpMatchArray") {
       const groups = __valueAt(x, 0), index = __valueAt(x, 1), n = __size(groups);
-      if (level > 2) return "[Array]";
+      if (level > this.most) return "[Array]";
       this.indent += 2;
       for (let i = 0; i < n && i < 100; i++) out.push(this.value(__valueAt(groups, i), level + 1));
       if (n > 100) out.push(this.rest(n - 100));
@@ -2225,14 +2336,14 @@ class __Inspector {
       const n = __size(all);
       if (name !== "ArrayBuffer" && name !== "SharedArrayBuffer") {
         if (n === 0) return name + "(0) []";
-        if (level > 2) return "[" + name + "]";
+        if (level > this.most) return "[" + name + "]";
         this.indent += 2;
         for (let i = 0; i < n && i < 100; i++) out.push(this.value(__valueAt(all, i), level + 1));
         if (n > 100) out.push(this.rest(n - 100));
         this.indent -= 2;
         return this.joined(out.length > 6 ? this.grouped(out, n > 100, true) : out, out.length, name + "(" + n + ")", "[", "]", level);
       }
-      if (level > 2) return "[" + name + "]";
+      if (level > this.most) return "[" + name + "]";
       const bytes: string[] = [];
       for (let i = 0; i < n && i < 50; i++) {
         const b = __valueAt(all, i);
@@ -2282,7 +2393,7 @@ class __Inspector {
         if (key !== "" && !(base !== "" && (key === "name" || key === "message"))) fields.push(i);
       }
     if (kind === 7 && table === null && fields.length + pairs.length === 0) return base !== "" ? base : open + "}";
-    if (level > 2) return isArray ? "[Array]" : "[" + (name === "" || name === "__Record" ? "Object" : name) + "]";
+    if (level > this.most) return isArray ? "[Array]" : "[" + (name === "" || name === "__Record" ? "Object" : name) + "]";
     this.seen.push(x);
     this.depth = level;
     this.indent += 2;
@@ -2329,9 +2440,9 @@ class __Inspector {
     const before = (base === "" ? "" : base + " ") + open;
     if (this.depth - level < 3 && entries === out.length) {
       let total = out.length + (out.length + this.indent + open.length + base.length + 10);
-      let fits = total + out.length <= 80;
+      let fits = total + out.length <= this.width;
       for (const s of out) { total += s.length; if (s.includes("\n")) fits = false; }
-      if (fits && total <= 80 && !base.includes("\n")) return before + " " + out.join(", ") + " " + close;
+      if (fits && total <= this.width && !base.includes("\n")) return before + " " + out.join(", ") + " " + close;
     }
     const line = "\n" + " ".repeat(this.indent);
     return before + line + "  " + out.join("," + line + "  ") + line + close;
@@ -2442,6 +2553,11 @@ function __numberOf(x: unknown): number {
   return kind === 0 ? 0 : kind === 1 ? NaN : __toNumber(__text(x));
 }
 
+// `%j`. `modules.rs` adds the rest if the program has one.
+function __formatJson(x: unknown): string {
+  return "";
+}
+
 // The line that `console.log` writes for `args`, with `%d` and the like.
 function __format(...args: unknown[]): string {
   let s = "", a = 0, last = 0;
@@ -2452,7 +2568,7 @@ function __format(...args: unknown[]): string {
       i++;
       const c = first.charAt(i);
       if (c === "%") { s += first.slice(last, i); last = i + 1; continue; }
-      if (a + 1 === args.length || !"sdifoOc".includes(c)) continue;
+      if (a + 1 === args.length || !"sdifjoOc".includes(c)) continue;
       a++;
       const x = args[a];
       let to = "";
@@ -2460,6 +2576,7 @@ function __format(...args: unknown[]): string {
       else if (c === "d") to = __inspect(__kind(x) > 5 ? NaN : __numberOf(x));
       else if (c === "i") to = __inspect(__parseInt(__text(x)));
       else if (c === "f") to = __inspect(__parseFloat(__text(x)));
+      else if (c === "j") to = __formatJson(x);
       else if (c !== "c") to = __inspect(x);
       s += first.slice(last, i - 1) + to;
       last = i + 1;
@@ -4982,6 +5099,17 @@ const __patterns: Map<string, __Pattern> = new Map<string, __Pattern>();
 // Those that are written out in the program, by their numbers.
 const __literals: (RegExp | null)[] = [];
 
+// The strings of templates, each with the raw ones (`templates.rs`).
+const __templates: [unknown, string[]][] = [];
+function __template(strings: unknown, raw: string[]): any {
+  __templates.push([strings, raw]);
+  return strings;
+}
+function __rawStrings(x: unknown): any {
+  for (const t of __templates) if (t[0] === x) return t[1];
+  return __property(x, "raw");
+}
+
 class __Symbol {
   __key: string;
   description: string | undefined;
@@ -5996,6 +6124,20 @@ class WeakMap<K, V> {
   has(key: K): boolean { return this.__map.has(key); }
   set(key: K, value: V): WeakMap<K, V> { this.__map.set(key, value); return this; }
   delete(key: K): boolean { return this.__map.delete(key); }
+}
+
+// It holds the object as long as it is there itself.
+class WeakRef<T> {
+  #target: T;
+  constructor(target: T) { this.#target = target; }
+  deref(): T | undefined { return this.#target; }
+}
+
+class FinalizationRegistry<T> {
+  __cleanup: (held: T) => void;
+  constructor(cleanup: (held: T) => void) { this.__cleanup = cleanup; }
+  register(target: unknown, held: T, token?: unknown): void {}
+  unregister(token: unknown): boolean { return false; }
 }
 
 class WeakSet<T> {

@@ -1,0 +1,112 @@
+//! `tag\`...\`` in a JavaScript program that reads `strings.raw`: the strings
+//! of each template are one array, which `__template` (`library.ts`) keeps
+//! with the raw ones. Programs that do not read them get an array each time
+//! (`desugar.rs`).
+
+use swc_common::Spanned;
+use swc_ecma_ast as ast;
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
+
+use super::records::{arg, ident, text};
+
+fn is_raw(p: &ast::MemberProp) -> bool {
+    matches!(p, ast::MemberProp::Ident(p) if &*p.sym == "raw")
+}
+
+/// `String.raw`
+fn of_string(e: &ast::Expr) -> bool {
+    matches!(e, ast::Expr::Member(m) if is_raw(&m.prop) && matches!(&*m.obj, ast::Expr::Ident(o) if &*o.sym == "String"))
+}
+
+#[derive(Default)]
+struct Reads {
+    raw: bool,
+    tags: bool,
+}
+
+impl Visit for Reads {
+    fn visit_tagged_tpl(&mut self, t: &ast::TaggedTpl) {
+        self.tags |= !of_string(&t.tag);
+        t.tpl.visit_with(self);
+    }
+    fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
+        self.raw |= is_raw(&m.prop);
+        m.visit_children_with(self);
+    }
+    fn visit_object_pat_prop(&mut self, p: &ast::ObjectPatProp) {
+        self.raw |= match p {
+            ast::ObjectPatProp::KeyValue(p) => super::objects::prop_name(&p.key).as_deref() == Some("raw"),
+            ast::ObjectPatProp::Assign(p) => &*p.key.sym == "raw",
+            _ => false,
+        };
+        p.visit_children_with(self);
+    }
+}
+
+struct Templates {
+    made: Vec<ast::Stmt>,
+}
+
+fn call(callee: ast::Expr, args: Vec<ast::Expr>, span: swc_common::Span) -> ast::Expr {
+    ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(callee)), args: args.into_iter().map(arg).collect(), ..Default::default() })
+}
+
+impl VisitMut for Templates {
+    fn visit_mut_callee(&mut self, c: &mut ast::Callee) {
+        // A method with the name `raw`.
+        if let ast::Callee::Expr(f) = c {
+            if let ast::Expr::Member(m) = &mut **f {
+                return m.visit_mut_children_with(self);
+            }
+        }
+        c.visit_mut_children_with(self);
+    }
+
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        let span = e.span();
+        if of_string(e) {
+            return;
+        }
+        match e {
+            ast::Expr::Member(m) if is_raw(&m.prop) => {
+                m.obj.visit_mut_with(self);
+                *e = call(ident("__rawStrings", span), vec![(*m.obj).clone()], span);
+            }
+            ast::Expr::TaggedTpl(t) if !of_string(&t.tag) => {
+                t.tag.visit_mut_with(self);
+                t.tpl.visit_mut_with(self);
+                let list = |f: &dyn Fn(&ast::TplElement) -> ast::Expr| {
+                    ast::Expr::Array(ast::ArrayLit { span, elems: t.tpl.quasis.iter().map(|q| Some(arg(f(q)))).collect() })
+                };
+                let cooked = list(&|q| match &q.cooked {
+                    Some(c) => ast::Expr::Lit(ast::Lit::Str(ast::Str { span: q.span, value: c.clone(), raw: None })),
+                    None => ident("undefined", q.span),
+                });
+                let raw = list(&|q| text(&q.raw, q.span));
+                let name = format!("%strings{}", t.tpl.span.lo.0);
+                let init = Some(Box::new(call(ident("__template", span), vec![cooked, raw], span)));
+                let id = ast::Ident::new_no_ctxt(name.as_str().into(), span);
+                let d = ast::VarDeclarator { span, name: ast::Pat::Ident(id.into()), init, definite: false };
+                self.made.push(ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span, kind: ast::VarDeclKind::Const, decls: vec![d], ..Default::default() }))));
+                let mut args = vec![ident(&name, span)];
+                args.extend(t.tpl.exprs.iter().map(|x| (**x).clone()));
+                *e = call((*t.tag).clone(), args, span);
+            }
+            e => e.visit_mut_children_with(self),
+        }
+    }
+}
+
+/// Keeps the raw strings of templates, if the program reads any.
+pub(super) fn keep_raw(files: &mut [Vec<ast::Stmt>]) {
+    let mut reads = Reads::default();
+    files.iter().for_each(|f| f.visit_with(&mut reads));
+    if !reads.raw || !reads.tags {
+        return;
+    }
+    let mut templates = Templates { made: Vec::new() };
+    files.iter_mut().for_each(|f| f.visit_mut_with(&mut templates));
+    if let Some(f) = files.first_mut() {
+        f.splice(0..0, templates.made);
+    }
+}

@@ -49,6 +49,8 @@ pub(super) struct Added {
     pub(super) taken: HashSet<u32>,
     /// Whether the names of methods can be computed.
     pub(super) by_name: bool,
+    /// New functions, with the names that they show.
+    pub(super) names: Vec<(String, String)>,
 }
 
 /// Adds the types to the statements of all files of JavaScript. For
@@ -59,7 +61,9 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     files.iter().for_each(|f| f.visit_with(&mut own));
     let mut extended = Extended(HashSet::new());
     files.iter_mut().for_each(super::prototypes::classes);
+    super::templates::keep_raw(files);
     super::class_values::statics(files);
+    let names = super::class_values::methods(files);
     files.iter().for_each(|f| f.visit_with(&mut extended));
     let mut plainer = Plainer { own: own.0, extended: extended.0, this: super::this::take(files) };
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut plainer));
@@ -81,7 +85,7 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     if let Some(f) = files.first_mut() {
         f.extend(shapes);
     }
-    Added { taken: plainer.this.at, by_name: types.infer.by_name }
+    Added { taken: plainer.this.at, by_name: types.infer.by_name, names }
 }
 
 /// The names of the `var`s of `stmts`, a file of JavaScript, which are at its
