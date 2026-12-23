@@ -506,3 +506,15 @@ fn threads_give_what_they_return() {
 fn channels_pass_values_between_threads() {
     run("channels");
 }
+
+/// `Atomics` and `SharedArrayBuffer`.
+#[test]
+fn atomics_match_node() {
+    run("atomics");
+}
+
+/// The same between threads.
+#[test]
+fn atomics_work_between_threads() {
+    run("atomics-threads");
+}

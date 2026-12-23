@@ -141,9 +141,14 @@ for await (const v of ch) console.log(v);
 - async 関数の `finally` は、起きた例外をオブジェクトに入れておく。shared の struct は `exnref` を持てないので、スレッドを使うプログラムでは、投げられた値そのものを持って投げ直す。
 - greent では、共有の `i31` に `ref.test (shared eq)` をすると誤って 0 になる。そのため、真偽値の `===` は別に比べる。
 
+### `Atomics`
+
+- `Int32Array` への `Atomics` の操作は、GC の配列のアトミック命令になる。`SharedArrayBuffer` は `ArrayBuffer` と同じ中身で、どちらもスレッド間で共有できる。
+- `Atomics.wait` は、待っているスレッドの一覧に自分を入れて、自分のメモリの語で待つ。`Atomics.notify` は、一覧の古い順に、指定された数だけ起こす。
+
 まだないもの:
 
-- `Atomics` と `SharedArrayBuffer`。
+- `Int32Array` 以外（`BigInt64Array` や、最初に別の大きさの要素で使ったバッファの view）への `Atomics` と、`Atomics.waitAsync`。
 - チャネルやロックの待ち合いで止まったこと（デッドロック）の検出。プログラムは終わらない。
 - 同じオブジェクトを、2 つのスレッドが同時に初めて `Map` のキーにすると、見つからなくなることがある。
 - 標準の `Worker` と `node:worker_threads`。

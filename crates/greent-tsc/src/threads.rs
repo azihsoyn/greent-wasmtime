@@ -18,7 +18,7 @@ const SHARED: &str = "__sharedState";
 const RUNTIME: &str = "
 ;; The block of this thread: 0 to 8191 of the memory for the main thread.
 ;; 200 the lock of its inbox, 204 whether something was posted to it,
-;; 212 the next free block, 224 (of the main thread's) the lock for memory
+;; 212 the next free block, 228 whether `Atomics.notify` woke it, 224 (of the main thread's) the lock for memory
 ;; from 65536 on, 256 to 511 what threads that wait for a `Mutex` wait on. Of the main thread's block also: 208 the first
 ;; free block, 216 how many were made, 220 a lock for these and for
 ;; `__sharedState`.
@@ -78,9 +78,14 @@ const RUNTIME: &str = "
 const PLACE: &str = "(i32.const (;@;) ";
 
 impl<'a> Compiler<'a> {
-    /// Whether the program can have threads.
+    /// Whether the program starts threads.
+    pub(super) fn starts_threads(&self) -> bool {
+        self.spec.library.contains("__go")
+    }
+
+    /// Whether it uses what threads need: also a program that only waits.
     pub(super) fn threaded(&self) -> bool {
-        ["__go", "__here"].iter().any(|f| self.spec.library.contains(*f))
+        ["__go", "__here", "__Atomics_wait", "__Atomics_notify"].iter().any(|f| self.spec.library.contains(*f))
     }
 
     /// `__lock(p)` and the like.
@@ -108,6 +113,32 @@ impl<'a> Compiler<'a> {
                 self.operand32(func, &c.args[1].expr)?;
                 func.emit("array.atomic.rmw.xchg seqcst $A2");
                 return Ok(Some(Ty::Int));
+            }
+            // `__atomic("add", a, i, x)`: what `a[i]` was.
+            "__atomic" => {
+                let ast::Expr::Lit(ast::Lit::Str(op)) = &*c.args[0].expr else { unreachable!("as the library calls it") };
+                let op = op.value.to_string_lossy();
+                self.expr(func, &c.args[1].expr)?;
+                self.impure(func);
+                for a in &c.args[2..] {
+                    self.operand32(func, &a.expr)?;
+                }
+                let (code, ret) = match &*op {
+                    "get" => ("array.atomic.get seqcst $A2".into(), Ty::Int),
+                    "set" => ("array.atomic.set seqcst $A2".into(), Ty::Void),
+                    op => (format!("array.atomic.rmw.{op} seqcst $A2"), Ty::Int),
+                };
+                func.emit(&code);
+                return Ok(Some(ret));
+            }
+            "__waitFor" => {
+                self.impure(func);
+                self.operand32(func, &c.args[0].expr)?;
+                func.emit("i32.const 0");
+                let ty = self.expr(func, &c.args[1].expr)?;
+                self.coerce(func, c.span, Ty::Num, ty)?;
+                func.emit("f64.const 1000000\nf64.mul\nf64.ceil\ni64.trunc_sat_f64_s\nmemory.atomic.wait32\ndrop");
+                return Ok(Some(Ty::Void));
             }
             // A word of the memory that threads wait on: its value, a wait
             // while it has that value, and another value for it.
