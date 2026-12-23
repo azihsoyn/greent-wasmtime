@@ -32,6 +32,7 @@ use std::fmt::Write;
 use swc_common::{SourceMap, Span, Spanned, sync::Lrc};
 use swc_ecma_ast as ast;
 
+mod class_values;
 mod classes;
 mod closures;
 mod commonjs;

@@ -1565,6 +1565,10 @@ impl Infer {
                     return just(ANY);
                 }
                 let of = self.eval(&m.obj);
+                if matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "constructor") {
+                    (0..self.classes.len()).for_each(|c| self.class_value(c));
+                    return just(ANY);
+                }
                 match &m.prop {
                     ast::MemberProp::Ident(p) => self.read(&of, &p.sym),
                     ast::MemberProp::PrivateName(p) => self.read(&of, &format!("#{}", p.name)),

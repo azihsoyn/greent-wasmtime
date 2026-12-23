@@ -405,6 +405,65 @@ fn type_of(d: &ast::Decl) -> Option<(String, u32)> {
     }
 }
 
+/// Classes that are values in an expression. Those in functions are found
+/// with the statements of the function.
+#[derive(Default)]
+struct Expressions {
+    /// What the value is stored in.
+    name: String,
+    classes: Vec<ast::ClassDecl>,
+    names: Vec<(String, String)>,
+}
+
+impl Expressions {
+    fn stored(&mut self, name: String, value: &mut ast::Expr) {
+        let old = std::mem::replace(&mut self.name, name);
+        value.visit_mut_with(self);
+        self.name = old;
+    }
+}
+
+impl VisitMut for Expressions {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        let ast::Expr::Class(c) = e else {
+            if !matches!(e, ast::Expr::Paren(_)) {
+                let old = std::mem::take(&mut self.name);
+                e.visit_mut_children_with(self);
+                self.name = old;
+                return;
+            }
+            return e.visit_mut_children_with(self);
+        };
+        let at = c.class.span.lo.0;
+        let own = c.ident.as_ref().map(|i| i.sym.to_string());
+        let new = format!("{}%{at}", own.as_deref().unwrap_or("class"));
+        if let Some(own) = &own {
+            c.class.visit_mut_with(&mut Global(own, &new));
+        }
+        self.names.push((new.clone(), own.unwrap_or_else(|| self.name.clone())));
+        let ident = ast::Ident::new_no_ctxt(new.into(), c.class.span);
+        self.classes.push(ast::ClassDecl { ident: ident.clone(), declare: false, class: c.class.clone() });
+        *e = ast::Expr::Ident(ident);
+    }
+    fn visit_mut_var_declarator(&mut self, d: &mut ast::VarDeclarator) {
+        let name = if let ast::Pat::Ident(i) = &d.name { i.id.sym.to_string() } else { String::new() };
+        if let Some(e) = &mut d.init {
+            self.stored(name, e);
+        }
+    }
+    fn visit_mut_assign_expr(&mut self, a: &mut ast::AssignExpr) {
+        let name = if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i)) = &a.left { i.id.sym.to_string() } else { String::new() };
+        self.stored(name, &mut a.right);
+    }
+    fn visit_mut_key_value_prop(&mut self, p: &mut ast::KeyValueProp) {
+        self.stored(super::objects::prop_name(&p.key).unwrap_or_default(), &mut p.value);
+    }
+    fn visit_mut_function(&mut self, _: &mut ast::Function) {}
+    fn visit_mut_arrow_expr(&mut self, _: &mut ast::ArrowExpr) {}
+    fn visit_mut_class(&mut self, _: &mut ast::Class) {}
+    fn visit_mut_block_stmt(&mut self, _: &mut ast::BlockStmt) {}
+}
+
 struct Lift {
     javascript: bool,
     /// What the functions and blocks around declare.
@@ -421,6 +480,19 @@ impl Lift {
         self.around.pop();
     }
 
+    /// Declares the classes that are values before the statement they are in.
+    fn expressions(&mut self, stmts: &mut Vec<ast::Stmt>) {
+        let mut at = 0;
+        while at < stmts.len() {
+            let mut found = Expressions::default();
+            stmts[at].visit_mut_with(&mut found);
+            let n = found.classes.len();
+            stmts.splice(at..at, found.classes.into_iter().map(|c| ast::Stmt::Decl(ast::Decl::Class(c))));
+            self.names.append(&mut found.names);
+            at += n + 1;
+        }
+    }
+
     /// Takes the classes out of the statements of a function or block.
     fn list(&mut self, stmts: &mut Vec<ast::Stmt>) {
         for s in stmts.iter_mut() {
@@ -431,6 +503,7 @@ impl Lift {
             }
         }
         if self.javascript {
+            self.expressions(stmts);
             super::prototypes::classes(stmts);
             later(stmts);
         }
@@ -491,6 +564,17 @@ impl VisitMut for Lift {
         self.within(bound(f), f);
     }
     fn visit_mut_arrow_expr(&mut self, f: &mut ast::ArrowExpr) {
+        if let (true, ast::ArrowFunctionBody::Expr(e)) = (self.javascript, &mut *f.body) {
+            // `() => class { ... }`
+            let mut found = Expressions::default();
+            e.visit_mut_with(&mut found);
+            if !found.classes.is_empty() {
+                let mut stmts: Vec<ast::Stmt> = found.classes.into_iter().map(|c| ast::Stmt::Decl(ast::Decl::Class(c))).collect();
+                stmts.push(ast::Stmt::Return(ast::ReturnStmt { span: f.span, arg: Some(e.clone()) }));
+                self.names.append(&mut found.names);
+                *f.body = ast::ArrowFunctionBody::FunctionBody(ast::FunctionBody { span: f.span, stmts, ..Default::default() });
+            }
+        }
         self.within(bound(f), f);
     }
     fn visit_mut_constructor(&mut self, c: &mut ast::Constructor) {
@@ -589,6 +673,17 @@ pub(super) fn lift(m: &mut ast::Module, javascript: bool) -> Vec<(String, String
         }
     }
     let mut lift = Lift { javascript, around: Vec::new(), lifted: Vec::new(), names: Vec::new() };
+    if javascript {
+        let mut body = Vec::new();
+        for mut i in std::mem::take(&mut m.body) {
+            let mut found = Expressions::default();
+            i.visit_mut_with(&mut found);
+            body.extend(found.classes.into_iter().map(|c| ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Class(c)))));
+            body.push(i);
+            lift.names.append(&mut found.names);
+        }
+        m.body = body;
+    }
     m.visit_mut_with(&mut lift);
     let mut at = 0;
     while at < m.body.len() {

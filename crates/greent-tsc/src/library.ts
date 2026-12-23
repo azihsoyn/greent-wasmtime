@@ -1252,6 +1252,24 @@ function __functionKind(f: unknown): string {
   const kind = (__fnKind(f) >> 16) & 3;
   return kind === 0 ? "Function" : kind === 1 ? "AsyncFunction" : kind === 2 ? "GeneratorFunction" : "AsyncGeneratorFunction";
 }
+// The number of a class that is a value (`class_values.rs`), or -1. That file
+// gives programs with such classes their own versions of the three below.
+function __classNumber(f: unknown): number { return (__fnKind(f) >> 20) - 1; }
+function __classIs(n: number, x: any): boolean { return false; }
+function __classMember(n: number, key: string): any { return undefined; }
+function __classOf(x: any): any { return undefined; }
+function __construct(f: unknown, a: unknown[]): any {
+  if (__kind(f) !== 5) throw new TypeError(__show(f) + " is not a constructor");
+  return __call(f, a);
+}
+function __isInstance(x: unknown, f: unknown): boolean {
+  if (__kind(f) !== 5) throw new TypeError("Right-hand side of 'instanceof' is not callable");
+  return __classIs(__classNumber(f), x);
+}
+function __constructorOf(x: unknown): any {
+  if (__isRecord(x) && (x as Record<string, unknown>).__has("constructor")) return (x as Record<string, unknown>).__get("constructor");
+  return __classOf(x);
+}
 function __functionLength(f: unknown): number { return __fnLength(f); }
 
 // What the function that is called next has as `this`; see `this.rs`.
@@ -2168,6 +2186,11 @@ class __Inspector {
     if (kind === 0) return "null";
     if (kind === 1) return "undefined";
     if (kind === 7 && __typeName(x) === "__Symbol") return __text(x);
+    const extended = kind === 5 && __classNumber(x) >= 0 ? __classMember(__classNumber(x), "%extends") : "%";
+    if (extended !== "%") {
+      const shown = "[class " + (__functionName(x) === "" ? "(anonymous)" : __functionName(x)) + __text(extended ?? "") + "]", fields = __classMember(__classNumber(x), "%fields");
+      return fields === undefined ? shown : shown + " " + this.value(fields, level);
+    }
     if (kind === 5) return "[" + __functionKind(x) + (__functionName(x) === "" ? " (anonymous)]" : ": " + __functionName(x) + "]");
     if (this.seen.includes(x)) {
       let i = this.circular.indexOf(x);
@@ -2667,6 +2690,10 @@ function __pairs(x: unknown): [string, unknown][] {
 }
 
 function __keysOf(x: unknown): string[] {
+  if (__kind(x) === 5) {
+    const fields = __classNumber(x) < 0 ? undefined : __classMember(__classNumber(x), "%fields");
+    return fields === undefined ? [] : __keysOf(fields);
+  }
   if (__typeName(x) === "__Record") return __pairs(x).map(p => p[0]);
   const out: string[] = [], n = __size(x), isArray = __kind(x) === 6;
   for (let i = 0; i < n; i++) {
@@ -2981,6 +3008,7 @@ function __property(x: unknown, key: string): unknown {
     if (typeof x === "string") return x.length;
     if (kind === 6) return __size(x);
   }
+  if (kind === 5) return key === "name" ? __functionName(x) : key === "length" ? __functionLength(x) : __classMember(__classNumber(x), key);
   if (typeof x === "string") return __isIndex(key) && __small(key) < x.length ? x.charAt(__small(key)) : undefined;
   if (kind === 6) return __isIndex(key) && __small(key) < __size(x) ? __valueAt(x, __small(key)) : undefined;
   const name = __typeName(x);

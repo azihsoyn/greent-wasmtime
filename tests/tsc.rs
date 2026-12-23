@@ -513,6 +513,12 @@ fn symbols_match_node() {
     run("symbols");
 }
 
+/// Classes as values.
+#[test]
+fn js_class_values_match_node() {
+    run_file("js-class-values", "js");
+}
+
 /// Methods of classes whose names are computed.
 #[test]
 fn js_method_names_match_node() {

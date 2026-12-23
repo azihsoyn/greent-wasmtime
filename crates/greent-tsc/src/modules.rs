@@ -560,7 +560,7 @@ impl Joiner<'_> {
 
     /// Adds the types to the files of JavaScript, and simplifies them as
     /// `parse` does the others.
-    fn typed(&self, scripts: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<String>>) -> R<bool> {
+    fn typed(&self, scripts: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<String>>, renamed: &[(String, String)]) -> R<(bool, bool)> {
         let super::untyped::Added { taken, by_name } = super::untyped::add_types(scripts, outside);
         if !taken.is_empty() {
             let mut functions = self.functions.borrow_mut();
@@ -580,6 +580,21 @@ impl Joiner<'_> {
             }
             functions.0.insert(super::this::AROUND.lo.0, (String::new(), super::this::TAKES));
         }
+        let shown = |c: &str| renamed.iter().find(|(new, _)| new == c).map_or(c, |(_, old)| old).to_string();
+        let found = super::class_values::replace(scripts, shown);
+        let values = found.is_some();
+        if let Some(found) = found {
+            let mut module = self.parse("classes.js", found.text)?;
+            module.visit_mut_with(&mut super::class_values::Named(&found.names));
+            let mut functions = self.functions.borrow_mut();
+            let mut stmts: Vec<ast::Stmt> = module.body.into_iter().filter_map(|i| if let ast::ModuleItem::Stmt(s) = i { Some(s) } else { None }).collect();
+            for (s, about) in stmts.iter().zip(found.shown) {
+                if let ast::Stmt::Decl(ast::Decl::Var(v)) = s {
+                    functions.0.insert(v.decls[0].init.as_ref().expect("it has a value").span().lo.0, about);
+                }
+            }
+            scripts[0].append(&mut stmts);
+        }
         let mut simpler = desugar::File::last();
         let mut generators = resume::Rewrite::default();
         for s in scripts {
@@ -591,7 +606,7 @@ impl Joiner<'_> {
         }
         match simpler.error.take().or(generators.error.take()) {
             Some((span, why)) => self.err(span, why),
-            None => Ok(by_name),
+            None => Ok((by_name, values)),
         }
     }
 
@@ -670,11 +685,16 @@ impl Joiner<'_> {
         let mut wanted: HashSet<String> = HashSet::new();
         let mut library_text = LIBRARY.to_string();
         let mut methods: Vec<String> = Vec::new();
+        let mut replaced: &[&str] = &[];
         if !scripts.is_empty() {
             let mut outside = Idents::default();
             body.iter().for_each(|i| i.visit_with(&mut outside));
             let typed = self.files.iter().any(|f| !f.javascript && !f.built_in);
-            if self.typed(&mut scripts, typed.then_some(&outside.0))? {
+            let (by_name, values) = self.typed(&mut scripts, typed.then_some(&outside.0), &renamed)?;
+            if values {
+                replaced = &super::class_values::ASKED;
+            }
+            if by_name {
                 let mut names = MethodNames::default();
                 scripts.iter().for_each(|s| s.visit_with(&mut names));
                 methods = names.0.into_iter().collect();
@@ -719,6 +739,9 @@ impl Joiner<'_> {
             let ast::ModuleItem::Stmt(ast::Stmt::Decl(d)) = &item else { continue };
             let (mut names, mut uses) = (HashSet::new(), Idents::default());
             declared(d, &mut names);
+            if replaced.iter().any(|r| names.contains(*r)) {
+                continue;
+            }
             item.visit_with(&mut uses);
             let called = |n: &String| match n.strip_prefix("__array_") {
                 Some(m) => props.0.iter().any(|p| m.strip_prefix(p.as_str()).is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_lowercase()))),
@@ -727,6 +750,18 @@ impl Joiner<'_> {
             let is_fn = matches!(d, ast::Decl::Fn(_));
             let start = names.iter().any(|n| wanted.contains(n) || (is_fn && called(n)));
             items.push((names, uses.0, start, item));
+        }
+        // The members of these become variables with their names, so nothing
+        // may hide them.
+        let mut hidden = desugar::Bound::default();
+        body.iter().for_each(|i| i.visit_with(&mut hidden));
+        items.iter().for_each(|i| i.3.visit_with(&mut hidden));
+        let hides: Vec<String> = body.iter().filter_map(desugar::with_statics).filter(|n| hidden.0.contains(n)).collect();
+        for name in hides {
+            let new = format!("{name}%static");
+            body.iter_mut().for_each(|i| i.visit_mut_with(&mut super::nested::Global(&name, &new)));
+            let shown = renamed.iter().find(|(n, _)| *n == name).map_or(name, |(_, old)| old.clone());
+            renamed.insert(0, (new, shown));
         }
         let mut own = HashSet::new();
         for item in &body {

@@ -1321,6 +1321,26 @@ fn constant(e: &ast::Expr, before: &[(String, ast::Expr)]) -> Option<f64> {
 }
 
 /// A variable or parameter with one of the names.
+/// The names that patterns and parameters declare.
+#[derive(Default)]
+pub(super) struct Bound(pub(super) HashSet<String>);
+
+impl Visit for Bound {
+    fn visit_binding_ident(&mut self, b: &ast::BindingIdent) {
+        self.0.insert(b.id.sym.to_string());
+        b.type_ann.visit_with(self);
+    }
+}
+
+/// The name of a class with static members, or of an enum.
+pub(super) fn with_statics(i: &ast::ModuleItem) -> Option<String> {
+    match i {
+        ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Class(c))) if c.class.body.iter().any(|m| static_member(m).is_some()) => Some(c.ident.sym.to_string()),
+        ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::TsEnum(e))) => Some(e.id.sym.to_string()),
+        _ => None,
+    }
+}
+
 struct Hidden {
     names: HashSet<String>,
     found: Option<(Span, String)>,
