@@ -545,11 +545,12 @@ fn case_tables() -> String {
         for c in (0x80..0x1FFFF).filter_map(char::from_u32) {
             let o = other(c);
             if !o.chars().eq([c]) {
-                from.push_str(&format!("{},", c as u32));
-                to.push_str(&format!("\"{o}\","));
+                from.push(c);
+                to.push_str(&o);
+                to.push(',');
             }
         }
-        format!("function __{name}From(): number[] {{ return [{from}]; }}\nfunction __{name}To(): string[] {{ return [{to}]; }}\n")
+        format!("function __{name}From(): string {{ return \"{from}\"; }}\nfunction __{name}To(): string {{ return \"{to}\"; }}\n")
     }
     table("upper", |c| c.to_uppercase().collect()) + &table("lower", |c| c.to_lowercase().collect())
 }
