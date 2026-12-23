@@ -336,3 +336,15 @@ fn async_patterns_match_node() {
 fn counters_match_node() {
     run("counters");
 }
+
+/// Typed arrays, their methods, `DataView`, `TextEncoder` and `TextDecoder`.
+#[test]
+fn typed_arrays_match_node() {
+    run("typed-arrays");
+}
+
+/// Random reads and writes through views of every type on one buffer.
+#[test]
+fn typed_array_views_match_node() {
+    run("typed-array-views");
+}

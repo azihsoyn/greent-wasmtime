@@ -289,6 +289,8 @@ impl<'a> Compiler<'a> {
             "__Date_now" => (Ty::Num, "call $rt_date", Ty::Num),
             "____hi" => (Ty::Num, "i64.reinterpret_f64\ni64.const 32\ni64.shr_u\nf64.convert_i64_s", Ty::Num),
             "____lo" => (Ty::Num, "i64.reinterpret_f64\ni64.const 0xFFFFFFFF\ni64.and\nf64.convert_i64_s", Ty::Num),
+            "____f32" => (Ty::Int, "f32.reinterpret_i32\nf64.promote_f32", Ty::Num),
+            "____f32bits" => (Ty::Num, "f32.demote_f64\ni32.reinterpret_f32", Ty::Int),
             "____fromBits" => (Ty::Int, "call $rt_from_bits", Ty::Num),
             _ => (Ty::Void, "", Ty::Void),
         };
@@ -353,6 +355,7 @@ impl<'a> Compiler<'a> {
         }
         use std::f64::consts as k;
         Some(match (&*o.sym, &*p.sym) {
+            (name, "BYTES_PER_ELEMENT") => super::typed::element_size(name)?,
             ("Math", "PI") => k::PI,
             ("Math", "E") => k::E,
             ("Math", "LN2") => k::LN_2,

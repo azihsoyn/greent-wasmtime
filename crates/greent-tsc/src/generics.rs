@@ -74,6 +74,7 @@ impl<'a> Compiler<'a> {
             Ty::Any => TyKey::Plain("object"),
             Ty::Str => TyKey::Plain("string"),
             Ty::Obj(c) => TyKey::Obj(self.classes[c].name.clone()),
+            Ty::Arr(a) if a < super::typed::STORES.len() => TyKey::Plain(super::typed::STORES[a].0),
             Ty::Arr(a) => TyKey::Arr(Box::new(self.ty_key(self.elem(a)))),
             Ty::Fn(f) => {
                 let sig = self.sig_of(f);
@@ -91,7 +92,10 @@ impl<'a> Compiler<'a> {
             TyKey::Plain("null") => Ty::Null,
             TyKey::Plain("undefined") => Ty::Undef,
             TyKey::Plain("object") => Ty::Any,
-            TyKey::Plain(_) => Ty::Str,
+            TyKey::Plain(name) => match super::typed::STORES.iter().position(|s| s.0 == *name) {
+                Some(k) => Ty::Arr(k),
+                None => Ty::Str,
+            },
             TyKey::Obj(name) => Ty::Obj(self.class_ids[name]),
             TyKey::Arr(e) => self.array(self.key_ty(e)),
             TyKey::Fn(params, rest, ret) => {

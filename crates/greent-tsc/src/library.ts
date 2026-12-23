@@ -1919,6 +1919,29 @@ class __Inspector {
   object(x: unknown, kind: number, level: number): string {
     const name = __typeName(x), size = __size(x), out: string[] = [];
     let open = "{", close = "}", base = "", isArray = false, numbers = true, more = false;
+    const all = __ownItems(x);
+    if (all !== x) {
+      const n = __size(all);
+      if (name !== "ArrayBuffer") {
+        if (n === 0) return name + "(0) []";
+        if (level > 2) return "[" + name + "]";
+        this.indent += 2;
+        for (let i = 0; i < n && i < 100; i++) out.push(this.value(__valueAt(all, i), level + 1));
+        if (n > 100) out.push(this.rest(n - 100));
+        this.indent -= 2;
+        return this.joined(out.length > 6 ? this.grouped(out, n > 100, true) : out, out.length, name + "(" + n + ")", "[", "]", level);
+      }
+      if (level > 2) return "[ArrayBuffer]";
+      const bytes: string[] = [];
+      for (let i = 0; i < n && i < 50; i++) {
+        const b = __valueAt(all, i);
+        if (typeof b === "number") bytes.push((b < 16 ? "0" : "") + b.toString(16));
+      }
+      const left = n > 50 ? " ... " + (n - 50) + " more byte" + (n > 51 ? "s" : "") : "";
+      out.push("[Uint8Contents]: <" + bytes.join(" ") + left + ">");
+      out.push("[byteLength]: " + n);
+      return this.joined(out, 2, "ArrayBuffer", "{", "}", level);
+    }
     if (name === "Generator") return "Object [Generator] {}";
     if (name === "AsyncGenerator") return "Object [AsyncGenerator] {}";
     if (name === "Promise" || name === "__Async") {
@@ -3070,3 +3093,290 @@ class __AsyncFrom<E, T> {
   return(): Promise<undefined> { this.from.__close(); return __promise_new<undefined>(undefined); }
 }
 function __async_from<E, T>(xs: Iterable<E>, make: (x: E) => Promise<T>): __AsyncFrom<E, T> { return new __AsyncFrom<E, T>(xs[Symbol.iterator](), make); }
+
+// --- Typed arrays. `typed_array.ts` has the class of each, and `typed.rs`
+// reads and writes their elements. `__I8`, `__I16`, `__I32` and `__F64` are
+// WebAssembly arrays of such elements, and `__I8(n)` makes one.
+abstract class __Typed extends __Iterable<number> {
+  length: number = 0;
+  __num(i: number): number { throw new Error("no elements"); }
+  __items(): number[] { return []; }
+  get buffer(): ArrayBuffer { throw new Error("no buffer"); }
+}
+
+class __TypedValues extends __Iterator<number> {
+  list: __Typed;
+  at: number = -1;
+  constructor(list: __Typed) { super(); this.list = list; }
+  __more(): boolean { this.at++; return this.at < this.list.length; }
+  __value(): number { return this.list.__num(this.at); }
+}
+
+// The bytes are in elements of the size that the first view of them has.
+class ArrayBuffer {
+  // The bytes of an element, or 0 before the first view.
+  kind: number = 0;
+  byteLength: number = 0;
+  b1: __I8 | null = null;
+  b2: __I16 | null = null;
+  b4: __I32 | null = null;
+  b8: __F64 | null = null;
+  constructor(byteLength?: number) {
+    const n = Math.trunc(byteLength ?? 0);
+    if (!(n >= 0 && n <= 2147483640)) throw new RangeError("Array buffer allocation failed");
+    this.byteLength = n | 0;
+  }
+  use(kind: number): void {
+    if (this.kind !== 0) return;
+    this.kind = kind | 0;
+    const words = (this.byteLength + 7) >>> 3;
+    if (kind === 1) this.b1 = __I8(words * 8);
+    else if (kind === 2) this.b2 = __I16(words * 4);
+    else if (kind === 4) this.b4 = __I32(words * 2);
+    else this.b8 = __F64(words);
+  }
+  // Four bytes, of which the first is `w * 4`.
+  word(w: number): number {
+    const kind = this.kind;
+    if (kind === 4) return this.b4[w];
+    if (kind === 8) return (w & 1) === 1 ? __hi(this.b8[w >> 1]) | 0 : __lo(this.b8[w >> 1]) | 0;
+    if (kind === 2) return (this.b2[w * 2] & 0xffff) | (this.b2[w * 2 + 1] << 16);
+    const b = this.b1, i = w * 4;
+    return (b[i] & 255) | ((b[i + 1] & 255) << 8) | ((b[i + 2] & 255) << 16) | (b[i + 3] << 24);
+  }
+  setWord(w: number, v: number): void {
+    const kind = this.kind;
+    if (kind === 4) this.b4[w] = v | 0;
+    else if (kind === 8) {
+      const x = this.b8[w >> 1];
+      this.b8[w >> 1] = (w & 1) === 1 ? __fromBits(v, __lo(x)) : __fromBits(__hi(x), v);
+    } else if (kind === 2) {
+      this.b2[w * 2] = v | 0;
+      this.b2[w * 2 + 1] = v >> 16;
+    } else {
+      const b = this.b1, i = w * 4;
+      b[i] = v | 0;
+      b[i + 1] = v >> 8;
+      b[i + 2] = v >> 16;
+      b[i + 3] = v >> 24;
+    }
+  }
+  byte(i: number): number {
+    if (this.kind === 1) return this.b1[i] & 255;
+    return (this.word(i >> 2) >>> ((i & 3) * 8)) & 255;
+  }
+  setByte(i: number, v: number): void {
+    if (this.kind === 1) { this.b1[i] = v | 0; return; }
+    const at = (i & 3) * 8;
+    this.setWord(i >> 2, (this.word(i >> 2) & ~(255 << at)) | ((v & 255) << at));
+  }
+  // `size` bytes from `p`, which is a multiple of it.
+  bits(p: number, size: number): number {
+    const w = this.word(p >> 2);
+    if (size === 4) return w;
+    return size === 2 ? (w >>> ((p & 2) * 8)) & 0xffff : (w >>> ((p & 3) * 8)) & 255;
+  }
+  setBits(p: number, size: number, v: number): void {
+    if (size === 4) { this.setWord(p >> 2, v); return; }
+    const at = (p & 3) * 8, mask = (size === 2 ? 0xffff : 255) << at;
+    this.setWord(p >> 2, (this.word(p >> 2) & ~mask) | ((v << at) & mask));
+  }
+  slice(begin?: number, end?: number): ArrayBuffer {
+    const n = this.byteLength, a = __index(begin ?? 0, n), z = Math.max(a, __index(end ?? n, n));
+    const out = new ArrayBuffer(z - a);
+    if (this.kind === 0) return out;
+    if (a % this.kind !== 0) {
+      out.use(1);
+      for (let i = a; i < z; i++) out.setByte(i - a, this.byte(i));
+      return out;
+    }
+    out.use(this.kind);
+    const from = (a / this.kind) | 0, count = Math.ceil((z - a) / this.kind);
+    if (this.kind === 1) __copy(out.b1, 0, this.b1, from, count);
+    else if (this.kind === 2) __copy(out.b2, 0, this.b2, from, count);
+    else if (this.kind === 4) __copy(out.b4, 0, this.b4, from, count);
+    else __copy(out.b8, 0, this.b8, from, count);
+    return out;
+  }
+  __items(): number[] {
+    const all: number[] = [];
+    if (this.kind === 0) this.use(1);
+    for (let i = 0; i < this.byteLength; i++) all.push(this.byte(i));
+    return all;
+  }
+}
+function __ArrayBuffer_isView(x: unknown): boolean { return x instanceof __Typed || x instanceof DataView; }
+type ArrayBufferLike = ArrayBuffer;
+type ArrayBufferView = __Typed;
+
+class DataView {
+  buffer: ArrayBuffer;
+  byteOffset: number;
+  byteLength: number;
+  constructor(buffer: ArrayBuffer, byteOffset?: number, byteLength?: number) {
+    const off = byteOffset ?? 0;
+    if (!(off >= 0 && off <= buffer.byteLength)) throw new RangeError("Start offset " + off + " is outside the bounds of the buffer");
+    const n = byteLength ?? buffer.byteLength - off;
+    if (!(n >= 0 && off + n <= buffer.byteLength)) throw new RangeError("Invalid DataView length " + n);
+    buffer.use(1);
+    this.buffer = buffer;
+    this.byteOffset = off | 0;
+    this.byteLength = n | 0;
+  }
+  // Where `size` bytes from `at` are in the buffer.
+  place(at: number, size: number): number {
+    if (!(at >= 0 && at + size <= this.byteLength)) throw new RangeError("Offset is outside the bounds of the DataView");
+    return this.byteOffset + (at | 0);
+  }
+  read2(p: number, little: boolean): number {
+    const b = this.buffer, x = b.byte(p), y = b.byte(p + 1);
+    return little ? x | (y << 8) : (x << 8) | y;
+  }
+  read4(p: number, little: boolean): number {
+    const b = this.buffer;
+    if (little && (p & 3) === 0) return b.word(p >> 2);
+    const x = this.read2(p, little), y = this.read2(p + 2, little);
+    return little ? x | (y << 16) : (x << 16) | y;
+  }
+  write2(p: number, v: number, little: boolean): void {
+    const b = this.buffer;
+    b.setByte(p, little ? v : v >> 8);
+    b.setByte(p + 1, little ? v >> 8 : v);
+  }
+  write4(p: number, v: number, little: boolean): void {
+    if (little && (p & 3) === 0) { this.buffer.setWord(p >> 2, v); return; }
+    this.write2(p, little ? v : v >> 16, little);
+    this.write2(p + 2, little ? v >> 16 : v, little);
+  }
+  getUint8(at: number): number { return this.buffer.byte(this.place(at, 1)); }
+  getInt8(at: number): number { return (this.buffer.byte(this.place(at, 1)) << 24) >> 24; }
+  getUint16(at: number, little: boolean = false): number { return this.read2(this.place(at, 2), little); }
+  getInt16(at: number, little: boolean = false): number { return (this.read2(this.place(at, 2), little) << 16) >> 16; }
+  getUint32(at: number, little: boolean = false): number { return this.read4(this.place(at, 4), little) >>> 0; }
+  getInt32(at: number, little: boolean = false): number { return this.read4(this.place(at, 4), little) | 0; }
+  getFloat32(at: number, little: boolean = false): number { return __f32(this.read4(this.place(at, 4), little)); }
+  getFloat64(at: number, little: boolean = false): number {
+    const p = this.place(at, 8), x = this.read4(p, little), y = this.read4(p + 4, little);
+    return little ? __fromBits(y, x) : __fromBits(x, y);
+  }
+  setUint8(at: number, v: number): void { this.buffer.setByte(this.place(at, 1), v | 0); }
+  setInt8(at: number, v: number): void { this.buffer.setByte(this.place(at, 1), v | 0); }
+  setUint16(at: number, v: number, little: boolean = false): void { this.write2(this.place(at, 2), v | 0, little); }
+  setInt16(at: number, v: number, little: boolean = false): void { this.write2(this.place(at, 2), v | 0, little); }
+  setUint32(at: number, v: number, little: boolean = false): void { this.write4(this.place(at, 4), v | 0, little); }
+  setInt32(at: number, v: number, little: boolean = false): void { this.write4(this.place(at, 4), v | 0, little); }
+  setFloat32(at: number, v: number, little: boolean = false): void { this.write4(this.place(at, 4), __f32bits(v) | 0, little); }
+  setFloat64(at: number, v: number, little: boolean = false): void {
+    const p = this.place(at, 8), hi = __hi(v) | 0, lo = __lo(v) | 0;
+    this.write4(p, little ? lo : hi, little);
+    this.write4(p + 4, little ? hi : lo, little);
+  }
+}
+
+// What a `Uint8ClampedArray` stores: the nearest of 0 to 255, and the even
+// one of two that are as near.
+function __clamp(x: number): number {
+  if (!(x > 0)) return 0;
+  if (x >= 255) return 255;
+  const n = Math.floor(x), d = x - n;
+  return d > 0.5 || (d === 0.5 && (n & 1) === 1) ? n + 1 : n;
+}
+
+// Sorts numbers as typed arrays do: -0 before 0, and NaN last.
+function __sorted(a: number[]): number[] {
+  let from: number[] = [], nans = 0, minus = 0;
+  for (const x of a) {
+    if (x !== x) nans++;
+    else { if (x === 0 && 1 / x < 0) minus++; from.push(x); }
+  }
+  const n = from.length;
+  for (let s = 0; s < n; s += 8)
+    for (let i = s + 1; i < n && i < s + 8; i++) {
+      const x = from[i];
+      let j = i - 1;
+      while (j >= s && from[j] > x) { from[j + 1] = from[j]; j--; }
+      from[j + 1] = x;
+    }
+  let to = from.slice();
+  for (let w = 8; w < n; w *= 2) {
+    for (let s = 0; s < n; s += 2 * w) {
+      const m = Math.min(s + w, n), z = Math.min(s + 2 * w, n);
+      let i = s, j = m;
+      for (let k = s; k < z; k++) to[k] = i < m && (j >= z || from[i] <= from[j]) ? from[i++] : from[j++];
+    }
+    const t = from;
+    from = to;
+    to = t;
+  }
+  if (minus > 0) {
+    let i = 0;
+    while (from[i] !== 0) i++;
+    for (; from[i] === 0 && i < n; i++) from[i] = minus-- > 0 ? -0 : 0;
+  }
+  for (let i = 0; i < nans; i++) from.push(NaN);
+  return from;
+}
+
+class TextEncoder {
+  encoding: string = "utf-8";
+  encode(text?: string): Uint8Array {
+    const s = text ?? "", n = s.length;
+    let out = new Uint8Array(n + 16), at = 0;
+    for (let i = 0; i < n; i++) {
+      if (at + 4 > out.length) {
+        const more = new Uint8Array(out.length * 2);
+        more.set(out);
+        out = more;
+      }
+      let c = s.charCodeAt(i);
+      if (c < 0x80) { out[at++] = c; continue; }
+      if (c < 0x800) { out[at++] = 0xc0 | (c >> 6); out[at++] = 0x80 | (c & 63); continue; }
+      if (c >= 0xd800 && c < 0xe000) {
+        const d = c < 0xdc00 && i + 1 < n ? s.charCodeAt(i + 1) : 0;
+        if (d >= 0xdc00 && d < 0xe000) {
+          i++;
+          c = 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00);
+          out[at++] = 0xf0 | (c >> 18);
+          out[at++] = 0x80 | ((c >> 12) & 63);
+          out[at++] = 0x80 | ((c >> 6) & 63);
+          out[at++] = 0x80 | (c & 63);
+          continue;
+        }
+        c = 0xfffd;
+      }
+      out[at++] = 0xe0 | (c >> 12);
+      out[at++] = 0x80 | ((c >> 6) & 63);
+      out[at++] = 0x80 | (c & 63);
+    }
+    return out.slice(0, at);
+  }
+}
+
+class TextDecoder {
+  encoding: string = "utf-8";
+  constructor(label?: string) {
+    const l = (label ?? "utf-8").toLowerCase();
+    if (l !== "utf-8" && l !== "utf8") throw new RangeError("The \"" + label + "\" encoding is not supported");
+  }
+  decode(from?: Uint8Array | ArrayBuffer): string {
+    if (from === undefined) return "";
+    const b = from instanceof ArrayBuffer ? new Uint8Array(from) : from, n = b.length, out: string[] = [];
+    let i = n >= 3 && b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf ? 3 : 0;
+    while (i < n) {
+      const c = b[i++];
+      if (c < 0x80) { out.push(String.fromCharCode(c)); continue; }
+      let more = c >= 0xc2 && c < 0xe0 ? 1 : c >= 0xe0 && c < 0xf0 ? 2 : c >= 0xf0 && c < 0xf5 ? 3 : 0;
+      if (more === 0) { out.push("\ufffd"); continue; }
+      let low = c === 0xe0 ? 0xa0 : c === 0xf0 ? 0x90 : 0x80, high = c === 0xed ? 0x9f : c === 0xf4 ? 0x8f : 0xbf;
+      let x = c & (0x3f >> more);
+      while (more > 0 && i < n && b[i] >= low && b[i] <= high) {
+        x = (x << 6) | (b[i++] & 63);
+        low = 0x80;
+        high = 0xbf;
+        more--;
+      }
+      out.push(more > 0 ? "\ufffd" : String.fromCodePoint(x));
+    }
+    return out.join("");
+  }
+}

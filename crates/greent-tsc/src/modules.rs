@@ -444,7 +444,7 @@ impl Joiner<'_> {
         let mut props = Props::default();
         body.iter().for_each(|i| i.visit_with(&mut props));
         let mut items: Vec<(HashSet<String>, HashSet<String>, bool, ast::ModuleItem)> = Vec::new();
-        for item in self.parse("library.ts", format!("{LIBRARY}{}", case_tables()))?.body {
+        for item in self.parse("library.ts", format!("{LIBRARY}{}{}", super::typed::library(&wanted), case_tables()))?.body {
             let ast::ModuleItem::Stmt(ast::Stmt::Decl(d)) = &item else { continue };
             let (mut names, mut uses) = (HashSet::new(), Idents::default());
             declared(d, &mut names);

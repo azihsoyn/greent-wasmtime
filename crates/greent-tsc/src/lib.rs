@@ -25,7 +25,7 @@
 //! the f64 version from the start instead; without side effects, running it
 //! again gives the same answer.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
@@ -51,6 +51,7 @@ mod promises;
 mod returns;
 mod strings;
 mod takes;
+mod typed;
 mod unions;
 mod values;
 mod views;
@@ -173,7 +174,8 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) 
             spec: spec.clone(),
             classes: Vec::new(),
             class_ids: HashMap::new(),
-            arrays: RefCell::new(Vec::new()),
+            arrays: RefCell::new(vec![Ty::Int, Ty::Int, Ty::Int, Ty::Num]),
+            stores: Cell::new(false),
             dispatch: BTreeSet::new(),
             lits: Vec::new(),
             str_fns: BTreeSet::new(),
@@ -308,6 +310,8 @@ struct Compiler<'a> {
     class_ids: HashMap<String, usize>,
     /// Element types of the array types in use; `Ty::Arr(i)` is `$A<i>`.
     arrays: RefCell<Vec<Ty>>,
+    /// Whether the first of them, those of typed arrays, are used.
+    stores: Cell<bool>,
     /// (class, method) calls that need `$d_<class>_<method>`, which picks
     /// the method by the instance's class.
     dispatch: BTreeSet<(usize, String)>,
@@ -1643,6 +1647,11 @@ impl<'a> Compiler<'a> {
             if let Some(ty) = self.set_accessor(func, a, &m, keep)? {
                 return Ok(ty);
             }
+            if a.op != A::ExpAssign {
+                if let Some(ty) = self.typed_assign(func, a.span, &m, a.op.to_update(), &a.right, keep)? {
+                    return Ok(ty);
+                }
+            }
         }
         let before = func.code.len();
         let (place, ty) = match &a.left {
@@ -1727,6 +1736,9 @@ impl<'a> Compiler<'a> {
         }
         if let ast::Expr::Member(m) = strip(&u.arg) {
             if let Some(ty) = self.record_update(func, m, u, keep)? {
+                return Ok(ty);
+            }
+            if let Some(ty) = self.typed_update(func, u, m, keep)? {
                 return Ok(ty);
             }
         }
@@ -2557,6 +2569,9 @@ impl<'a> Compiler<'a> {
             return self.hash(func, c);
         }
         if let ast::Expr::Ident(i) = &**callee {
+            if let Some(ty) = self.store_call(func, c, &i.sym)? {
+                return Ok(ty);
+            }
             if let Some(ty) = self.view_call(func, c, &i.sym)? {
                 return Ok(ty);
             }
@@ -2875,7 +2890,7 @@ impl Compiler<'_> {
         if func.kind == Kind::Int {
             out.push_str("(local $t64 i64) (local $ta i32) (local $tb i32)\n");
         }
-        out.push_str(&func.code);
+        out.push_str(&self.typed_marks(func));
         out.push_str(")\n");
         out
     }

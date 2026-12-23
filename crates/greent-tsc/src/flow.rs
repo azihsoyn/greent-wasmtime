@@ -6,6 +6,7 @@ use swc_common::{Span, Spanned};
 use swc_ecma_ast as ast;
 use swc_ecma_visit::{Visit, VisitWith};
 
+use super::records::Missing;
 use super::{leaves, strings::LoopReads, strip, Compiler, Func, Label, Slot, R, Ty};
 
 /// The variable that holds what a `switch` compares; no program can name it.
@@ -456,6 +457,7 @@ impl<'a> Compiler<'a> {
         let elem = match ty {
             Ty::Arr(k) => self.elem(k),
             Ty::Str => Ty::Str,
+            t if !suspending && self.typed_item(t).is_some() => self.typed_item(t).expect("just checked"),
             t if self.iterated(t).is_some() => return self.for_of_iterator(func, f, t),
             t => return self.err(f.right.span(), format!("{} cannot be iterated yet", self.tn(t))),
         };
@@ -472,16 +474,27 @@ impl<'a> Compiler<'a> {
         func.emit("loop");
         func.labels.push(Label::Other);
         // The length is read in each pass: the body may change it.
-        func.emit(&format!("local.get {i}\nlocal.get {xs}"));
+        let typed = matches!(ty, Ty::Obj(_));
+        if !typed {
+            func.emit(&format!("local.get {i}\nlocal.get {xs}"));
+        }
         match ty {
             Ty::Str => func.emit("struct.get $S 0"),
             Ty::Arr(k) if self.grows(k) => func.emit(&format!("struct.get $V{k} 1")),
+            Ty::Obj(_) => {
+                let inside = self.typed_inside(&self.typed_at(ty, &xs, &i));
+                func.emit(&format!("{inside}i32.eqz\nbr_if 1"));
+            }
             _ => func.emit("array.len"),
         }
-        func.emit("i32.ge_u\nbr_if 1");
+        if !typed {
+            func.emit("i32.ge_u\nbr_if 1");
+        }
         self.begin_continue(func, named);
         func.scopes.push(HashMap::new());
-        func.emit(&format!("local.get {xs}"));
+        if !typed {
+            func.emit(&format!("local.get {xs}"));
+        }
         match (ty, &next) {
             // A code point at a time.
             (_, Some(next)) => {
@@ -494,6 +507,10 @@ impl<'a> Compiler<'a> {
                 func.emit(&format!("struct.get $V{k} 0\nlocal.get {i}\narray.get $A{k}"));
             }
             (Ty::Arr(k), _) => func.emit(&format!("local.get {i}\narray.get $A{k}")),
+            (Ty::Obj(_), _) => {
+                let e = self.typed_at(ty, &xs, &i);
+                self.typed_get(func, f.span, &e, Missing::Trap)?;
+            }
             _ => unreachable!(),
         }
         if v.kind != ast::VarDeclKind::Var {
