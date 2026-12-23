@@ -295,6 +295,8 @@ enum Slot {
 enum Label {
     Break,
     Continue,
+    /// The end of a `try` or `catch` that has a `finally`.
+    Finally,
     Other,
 }
 
@@ -313,6 +315,8 @@ struct Func {
     locals: Vec<(String, Ty)>,
     scopes: Vec<HashMap<String, (String, Ty, Slot)>>,
     labels: Vec<Label>,
+    /// The `finally`s that `Label::Finally`s lead to (`exceptions.rs`).
+    finally: Vec<exceptions::Finally>,
     bounds: Vec<Bound>,
     /// The loops being compiled, innermost last (`strings.rs`).
     loops: Vec<LoopReads>,
@@ -343,6 +347,7 @@ impl Func {
             locals: Vec::new(),
             scopes: vec![HashMap::new()],
             labels: Vec::new(),
+            finally: Vec::new(),
             bounds: Vec::new(),
             loops: Vec::new(),
             raw_locals: Vec::new(),
@@ -861,7 +866,7 @@ impl<'a> Compiler<'a> {
                         );
                     }
                 }
-                func.emit("return");
+                Self::leave(func);
             }
             S::If(i) => {
                 let (yes, no) = (
@@ -929,19 +934,17 @@ impl<'a> Compiler<'a> {
                 if b.label.is_some() {
                     return self.err(b.span, "labels are not supported yet");
                 }
-                let Some(depth) = func.br_depth(Label::Break) else {
+                if !Self::jump(func, Label::Break) {
                     return self.err(b.span, "`break` outside a loop");
-                };
-                func.emit(&format!("br {depth}"));
+                }
             }
             S::Continue(c) => {
                 if c.label.is_some() {
                     return self.err(c.span, "labels are not supported yet");
                 }
-                let Some(depth) = func.br_depth(Label::Continue) else {
+                if !Self::jump(func, Label::Continue) {
                     return self.err(c.span, "`continue` outside a loop");
-                };
-                func.emit(&format!("br {depth}"));
+                }
             }
             S::Expr(e) => self.effect(func, &e.expr)?,
             S::Throw(t) => self.throw(func, t)?,
@@ -2286,10 +2289,6 @@ mod tests {
         fails("function f(a: number, b: number = 1): number { return a + b; }\nf();", "`f` takes 1 to 2 arguments");
         fails("function none<T>(): T[] { return []; }\nnone();", "cannot infer `T` of `none`");
         fails("function id<T>(x: T): T { return x; }\nid<number, string>(1);", "`id` takes 1 type argument");
-        fails(
-            "function f(): number { try { return 1; } finally { console.log(2); } }",
-            "inside a `try` with `finally` is not supported yet",
-        );
         fails("let u: number | string = 1; let b = u === \"a\";", "a union can be compared with `null` only");
         fails(
             "function f(u: number | string): void { if (typeof u === \"number\") { u = \"s\"; } }",

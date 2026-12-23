@@ -130,3 +130,9 @@ fn console_log_matches_node() {
 fn loop_closures_match_node() {
     run("loop-closures");
 }
+
+/// `return`, `break` and `continue` out of a `try` with `finally`.
+#[test]
+fn finally_matches_node() {
+    run("finally");
+}

@@ -1,0 +1,59 @@
+value
+finally
+1.5
+x 2
+1
+finally swallowed
+done 0
+caught zero
+done 1
+one
+no jump
+done 2
+end
+02|f0 f1 02|f2 02|f3 f4 wwwddd
+a
+b
+c0
+10
+a
+b
+c0
+30
+a
+b
+c0
+a
+b
+c1
+30
+a
+b
+caught
+c0
+20
+a
+b
+c0
+a
+b
+c1
+30
+still
+1
+from finally
+after boom
+boom
+ffcnfenfe
+ctor
+ctor
+true 2
+void
+late
+void
+after
+pick
+3.5
+pick
+none
+4 0 0 1 10
