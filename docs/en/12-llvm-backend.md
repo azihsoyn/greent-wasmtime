@@ -834,6 +834,36 @@ How greent chooses:
 - `Program::precompile` uses `generic` unless told otherwise, as the code may run on another CPU.
 - The code does the same with every setting and runs on every CPU. The cache of compiled code keeps the settings apart.
 
+## Skipping a `select` whose answer is known (2026-12-23)
+
+`patches/wasmtime-thread-select.patch`, `GREENT_CRANELIFT_THREAD_SELECT` (`=0` turns it off). When hashset puts a value into its table, it looks for a free slot and then picks "the deleted slot seen on the way, or this one". If the first slot is free, no deleted slot was seen. LLVM then goes straight to the store. Cranelift put a 0 into a register, jumped to the shared block and compared it with 0 there.
+
+`cranelift-jump-threading.patch` already lets jumps skip a block that only branches on its parameter. A block that ends in a jump and holds at most two `select`s, each testing a parameter, is now skipped too, by the jumps that pass constants for these parameters.
+
+Sightglass on arm64 GitHub runners, two runs. Change in run time (%, ± is the standard error between runners):
+
+| | N2 (17 and 18 runners) | V3 (3 and 2 runners) |
+| --- | ---: | ---: |
+| hashset | −1.09 ± 0.04, −1.10 ± 0.04 | +0.23 ± 0.14, −0.43 ± 1.26 |
+| same setting twice | +0.01 ± 0.03, −0.00 ± 0.03 | +0.40 ± 0.18, +0.16 ± 1.09 |
+
+- Only four functions in the 29 programs change: two in hashset, one in dotnet-raytracer and one in starlingmonkey-markdown. The mean does not change: −0.01 ± 0.02% on N2.
+- Compile time: +0.13 ± 0.12% (same setting twice: +0.49 ± 0.17%).
+- Not timed on x86_64. The generated code was checked there with Cranelift's tests and random functions.
+
+### Tried with it, not added
+
+Three more changes make hashset's loops nearly the same as LLVM's. With all four, hashset takes 2.7 to 2.8% less time on N2, but 7% more on V3.
+
+| hashset | N2 (17 runners) | V3 (3 runners) |
+| --- | ---: | ---: |
+| values moved back to a register outside the loop (see below) | −0.93 ± 0.04 | +0.75 ± 0.41 |
+| the last uses of a loop variable before its next value | −0.64 ± 0.05 | +6.47 ± 0.41 |
+| `x \| constant` and the like kept in a register instead of computed again in the loop | −0.06 ± 0.03 | +5.03 ± 0.32 |
+
+- On V3 the last two make the CPU mispredict 38% and 28% more branches, counted on one runner. The mispredictions are at the same few branches as before, which depend on the data in the table. The number of instructions hardly changes (−0.8% and +0.1%).
+- The prototypes are `exp/hashset.patch` on the `exp-runtimes` branch.
+
 ## Small functions do not cross a multiple of 2 KiB (arm64, 2026-12-22)
 
 `patches/wasmtime-page-fit.patch`, `GREENT_CRANELIFT_PAGE_FIT` (`=0` turns it off). On Neoverse-V3, hashset's time depends on where its code is. In 256 positions, 64 bytes apart, the same 16 were slow on all five runners (13.2 to 13.8 million cycles instead of about 12.0 million), and they repeat every 2 KiB. In those positions the hot part of one function crosses a multiple of 2 KiB, and the CPU mispredicts more branches: 130,000 to 160,000 per run instead of about 90,000. The code greent made was in one of them.

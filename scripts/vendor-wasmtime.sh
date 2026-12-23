@@ -291,4 +291,7 @@ apply . wasmtime-page-fit.patch
 # arm64: the Cranelift setting schedule_for, the CPU that wasmtime-schedule.patch
 # orders instructions for (generic by default; greent sets it for the CPU it runs on).
 apply . wasmtime-schedule-for.patch
+# A jump that passes a constant to a block that only holds `select`s on its
+# parameters skips the block (GREENT_CRANELIFT_THREAD_SELECT=0 turns it off).
+apply . wasmtime-thread-select.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
