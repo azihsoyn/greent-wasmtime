@@ -554,3 +554,9 @@ fn any_is_iterated() {
 fn functions_keep_their_identity() {
     run("function-identity");
 }
+
+/// Operators on an `any`, and `==` on unions.
+#[test]
+fn any_operators_match_node() {
+    run("any-operators");
+}

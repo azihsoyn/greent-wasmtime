@@ -347,6 +347,16 @@ impl<'a> Compiler<'a> {
                 func.scopes.pop();
                 r?;
             }
+            t if self.is_unknown(t) => {
+                func.scopes.push(Default::default());
+                self.bind_local(func, "%n", t);
+                let x = ast::Expr::Ident(ast::Ident::new_no_ctxt("%n".into(), span));
+                let callee = ast::Expr::Ident(ast::Ident::new_no_ctxt("__valueToNumber".into(), span));
+                let call = ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(callee)), args: vec![arg(x)], ..Default::default() };
+                let r = self.call(func, &call);
+                func.scopes.pop();
+                r?;
+            }
             t => return self.err(span, format!("{} cannot be turned into a number yet", self.tn(t))),
         }
         Ok(Ty::Num)

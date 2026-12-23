@@ -1003,6 +1003,46 @@ function __anyToNumber(x: number | string | boolean | null | undefined): number 
   return x === null ? 0 : NaN;
 }
 
+// The operators on an `any`. An object counts as its text, or a `Date` as
+// its time where a number is asked for.
+function __valueToNumber(x: unknown): number {
+  if (typeof x === "number") return x;
+  if (typeof x === "string") return __toNumber(x);
+  if (typeof x === "boolean") return x ? 1 : 0;
+  const kind = __kind(x);
+  if (kind < 5) return kind === 0 ? 0 : NaN;
+  if (__typeName(x) === "Date") return __valueToNumber(__valueAt(x, 0));
+  return __toNumber(__text(x));
+}
+
+function __plus(a: unknown, b: unknown): unknown {
+  if (typeof a === "number" && typeof b === "number") return a + b;
+  if (typeof a === "string" || typeof b === "string" || __kind(a) >= 5 || __kind(b) >= 5) return __text(a) + __text(b);
+  return __valueToNumber(a) + __valueToNumber(b);
+}
+
+// `op`: 0 `<`, 1 `<=`, 2 `>`, 3 `>=`.
+function __compared(a: unknown, b: unknown, op: number): boolean {
+  if (typeof a !== "number" || typeof b !== "number") {
+    const text = (x: unknown): boolean => typeof x === "string" || (__kind(x) >= 5 && __typeName(x) !== "Date");
+    if (text(a) && text(b)) {
+      const s = __text(a), t = __text(b);
+      return op === 0 ? s < t : op === 1 ? s <= t : op === 2 ? s > t : s >= t;
+    }
+  }
+  const x = __valueToNumber(a), y = __valueToNumber(b);
+  return op === 0 ? x < y : op === 1 ? x <= y : op === 2 ? x > y : x >= y;
+}
+
+function __looseEqual(a: unknown, b: unknown): boolean {
+  const k = __kind(a), l = __kind(b);
+  if (k < 2 || l < 2) return k < 2 && l < 2;
+  if (k === l || (k >= 5 && l >= 5)) return a === b;
+  if (k >= 5) return __looseEqual(__text(a), b);
+  if (l >= 5) return __looseEqual(a, __text(b));
+  return __valueToNumber(a) === __valueToNumber(b);
+}
+
 function __parseFloat(text: string): number {
   const plain = __plain(text);
   if (plain >= 0) return plain;

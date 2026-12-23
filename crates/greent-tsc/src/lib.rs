@@ -60,6 +60,7 @@ mod system;
 mod takes;
 mod threads;
 mod typed;
+mod dynamic;
 mod unions;
 mod values;
 mod views;
@@ -1835,6 +1836,25 @@ impl<'a> Compiler<'a> {
                 return self.assign_op(func, u.span, strip(&u.arg), op, &one, keep);
             }
         }
+        let of = match strip(&u.arg) {
+            ast::Expr::Ident(i) => func.binding(&i.sym).map(|b| b.1).or(self.globals.get(&*i.sym).copied()),
+            e => Some(self.aside(func, e)?.0),
+        };
+        if of.is_some_and(|t| self.is_unknown(t)) {
+            // `x -= -1`: `+=` could join strings.
+            let by = if u.op == ast::UpdateOp::PlusPlus { -1.0 } else { 1.0 };
+            let one = ast::Expr::Lit(ast::Lit::Num(ast::Number { span: u.span, value: by, raw: None }));
+            let ty = self.assign_op(func, u.span, strip(&u.arg), ast::BinaryOp::Sub, &one, keep)?;
+            if !keep {
+                return Ok(ty);
+            }
+            let ty = self.to_number(func, u.span, ty)?;
+            self.coerce(func, u.span, Ty::Num, ty)?;
+            if !u.prefix {
+                func.emit(&format!("f64.const {by}\nf64.add"));
+            }
+            return Ok(Ty::Num);
+        }
         if let ast::Expr::Member(m) = strip(&u.arg) {
             if let Some(ty) = self.record_update(func, m, u, keep)? {
                 return Ok(ty);
@@ -2238,7 +2258,7 @@ impl<'a> Compiler<'a> {
                     return Ok(Self::number(func, -n.value));
                 }
                 let mut ty = self.expr(func, &u.arg)?;
-                if ty == Ty::Str {
+                if ty == Ty::Str || self.is_unknown(ty) {
                     ty = self.to_number(func, u.arg.span(), ty)?;
                 }
                 self.check(u.arg.span(), Ty::Num, ty)?;
@@ -2296,6 +2316,15 @@ impl<'a> Compiler<'a> {
             return self.string_add(func, span, l, r, code);
         }
         let mut l = l;
+        if self.is_unknown(l) || self.is_unknown(r) {
+            if op == B::Add {
+                return self.dynamic_call(func, span, "__plus", l, (r, code), None);
+            }
+            l = self.to_number(func, span, l)?;
+            let before = std::mem::replace(&mut func.code, code);
+            r = self.to_number(func, right.span(), r)?;
+            code = std::mem::replace(&mut func.code, before);
+        }
         if op != B::Add {
             l = self.date_time(l, &mut func.code);
             r = self.date_time(r, &mut code);
@@ -2449,8 +2478,12 @@ impl<'a> Compiler<'a> {
 
     /// Converts a number on the stack to an i32 the way JS's ToInt32 does;
     /// an f64 that is already an int32 converts inline.
-    fn int32(&self, func: &mut Func, span: Span, ty: Ty) -> R<()> {
+    fn int32(&mut self, func: &mut Func, span: Span, ty: Ty) -> R<()> {
         match ty {
+            t if self.is_unknown(t) => {
+                let ty = self.to_number(func, span, t)?;
+                self.int32(func, span, ty)
+            }
             Ty::Int => Ok(()),
             Ty::Num => {
                 let (x, i) = (func.temp(Ty::Num), func.temp(Ty::Int));
@@ -2600,13 +2633,19 @@ impl<'a> Compiler<'a> {
             }
             return Ok(Ty::Bool);
         }
+        if let (true, Some(op)) = (self.is_unknown(l) || self.is_unknown(r), [B::Lt, B::LtEq, B::Gt, B::GtEq].iter().position(|o| *o == b.op)) {
+            return self.dynamic_call(func, b.span, "__compared", l, (r, code), Some(op as f64));
+        }
         if l.is_ref() || r.is_ref() {
             if matches!((l, r), (Ty::Union(_), _) | (_, Ty::Union(_)))
                 && matches!(b.op, B::EqEqEq | B::EqEq | B::NotEqEq | B::NotEq)
             {
                 if matches!(b.op, B::EqEq | B::NotEq) {
-                    // `==` would convert between their types.
-                    return self.err(b.span, "`==` on a union is not supported yet; use `===`");
+                    self.dynamic_call(func, b.span, "__looseEqual", l, (r, code), None)?;
+                    if b.op == B::NotEq {
+                        func.emit("i32.eqz");
+                    }
+                    return Ok(Ty::Bool);
                 }
                 return Ok(self.union_equal(func, l, r, &code, b.op == B::NotEqEq));
             }
@@ -3343,7 +3382,6 @@ mod tests {
         fails("function f(a: number, b: number = 1): number { return a + b; }\nf();", "`f` takes 1 to 2 arguments");
         fails("function none<T>(): T[] { return []; }\nnone();", "cannot infer `T` of `none`");
         fails("function id<T>(x: T): T { return x; }\nid<number, string>(1);", "`id` takes 1 type argument");
-        fails("function f(u: number | string): boolean { return u == \"a\"; }", "use `===`");
         fails("function f(u?: string): number { return u.length; }", "of undefined | string");
         fails("function f(a?: number, b?: number): void {}\nf(1, 2, 3);", "`f` takes 0 to 2 arguments");
         fails("function f(u: number | string): number { return u + 1; }", "`+` on");
