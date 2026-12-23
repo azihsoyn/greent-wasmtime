@@ -2181,6 +2181,16 @@ mod tests {
         super::compile_to_wat_with("main.ts", &load(std::path::Path::new("main.ts")).unwrap(), &load)
     }
 
+    /// Each compile has hash maps of its own, with an order of their own.
+    #[test]
+    fn output_is_the_same_every_time() {
+        let src = "function f(a: number, b: number, c: number, d: number): () => number { return () => a + b + c + d; } console.log(f(1, 2, 3, 4)());";
+        let first = compile("t.ts", src).unwrap();
+        for _ in 0..20 {
+            assert!(compile("t.ts", src).unwrap() == first);
+        }
+    }
+
     #[test]
     fn imports_find_files() {
         let a = ("a.ts", "export const x = 1; export class C {} export function f(): number { return 1; }");
