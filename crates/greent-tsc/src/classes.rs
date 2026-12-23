@@ -44,7 +44,7 @@ impl<'a> Compiler<'a> {
             Ty::Arr(a) if self.grows(a) => format!("(ref null $V{a})"),
             Ty::Arr(a) => format!("(ref null $A{a})"),
             Ty::Fn(f) => format!("(ref null $FN{f})"),
-            Ty::Union(_) => "anyref".into(),
+            Ty::Union(_) | Ty::Any => "anyref".into(),
         }
     }
 
@@ -74,6 +74,8 @@ impl<'a> Compiler<'a> {
             Ty::Arr(a) => format!("{}[]", self.tn(self.elem(a))),
             Ty::Str => "string".into(),
             Ty::Fn(f) => self.fn_type_name(f),
+            Ty::Any => "object".into(),
+            Ty::Union(u) if self.members(u).len() == 6 && self.members(u).contains(&Ty::Any) => "unknown".into(),
             Ty::Union(u) => self.members(u).iter().map(|m| self.tn(*m)).collect::<Vec<_>>().join(" | "),
         }
     }
@@ -97,6 +99,7 @@ impl<'a> Compiler<'a> {
                 (Ty::Obj(_) | Ty::Arr(_), Ty::Null) => true,
                 (Ty::Obj(a), Ty::Obj(b)) => self.subclass(b, a) || self.conforms(a, b),
                 (Ty::Union(u), g) => self.in_union(u, g),
+                (Ty::Any, Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_)) => true,
                 (Ty::Fn(w), Ty::Fn(g)) => self.fn_fits(w, g),
                 _ => false,
             }
@@ -130,6 +133,8 @@ impl<'a> Compiler<'a> {
                 K::TsVoidKeyword => Ok(Ty::Void),
                 K::TsNullKeyword => Ok(Ty::Null),
                 K::TsUndefinedKeyword => Ok(Ty::Undef),
+                K::TsUnknownKeyword => Ok(self.unknown()),
+                K::TsObjectKeyword => Ok(Ty::Any),
                 _ => self.err(k.span, unsupported),
             },
             ast::TsType::TsTypeRef(r) => match &r.type_name {
@@ -416,7 +421,7 @@ impl<'a> Compiler<'a> {
         let mut order: Vec<usize> = (0..self.classes.len()).collect();
         order.sort_by_key(|&c| depth(c));
         // What every object is, for the open object types.
-        let rooted = self.any_open() || self.spec.identity;
+        let rooted = self.any_open() || self.spec.identity || self.views;
         let root = if rooted { " $O" } else { "" };
         // The class's number; with `Spec::identity`, above it a number that
         // tells the object from others, or 0 before it is asked for.

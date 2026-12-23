@@ -343,7 +343,7 @@ impl<'a> Compiler<'a> {
             x => {
                 let keep = move |m: Ty| match m {
                     Ty::Null | Ty::Undef => negate,
-                    Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_) => !negate,
+                    Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_) | Ty::Any => !negate,
                     _ => true,
                 };
                 self.kept(func, x, so_far, &keep).map(|(key, kept)| (key, self.union_of(kept))).into_iter().collect()
@@ -366,6 +366,7 @@ impl<'a> Compiler<'a> {
                 match *m {
                     Ty::Obj(k) if self.subclass(k, c) => found.push(k),
                     Ty::Obj(k) if self.subclass(c, k) || self.conforms(k, c) => found.push(c),
+                    Ty::Any => found.push(c),
                     _ => {}
                 }
             }

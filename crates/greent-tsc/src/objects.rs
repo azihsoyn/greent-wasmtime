@@ -76,8 +76,8 @@ fn prop_name(k: &ast::PropName) -> Option<String> {
         ast::PropName::Ident(i) => Some(i.sym.to_string()),
         ast::PropName::Str(s) => {
             let s = s.value.to_string_lossy().into_owned();
-            let plain = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
-            (!s.is_empty() && !s.starts_with(|c: char| c.is_ascii_digit()) && s.chars().all(plain)).then_some(s)
+            // `.` is between the parts of a narrowed path.
+            (!s.is_empty() && !s.contains(|c: char| c == '.' || c.is_control())).then_some(s)
         }
         ast::PropName::Num(n) if n.value >= 0.0 && n.value.fract() == 0.0 => Some(n.value.to_string()),
         _ => None,

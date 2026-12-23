@@ -3,7 +3,7 @@
 //! references. `typeof`, `instanceof` and comparing with `null` narrow a
 //! variable in the branches they guard (and after an `if` that leaves).
 
-use swc_common::{Span, Spanned};
+use swc_common::Spanned;
 use swc_ecma_ast as ast;
 
 use super::{Compiler, Func, R, Ty};
@@ -15,7 +15,7 @@ pub(super) fn type_of(t: Ty) -> &'static str {
         Ty::Str => "string",
         Ty::Bool => "boolean",
         Ty::Fn(_) => "function",
-        Ty::Obj(_) | Ty::Arr(_) | Ty::Null => "object",
+        Ty::Obj(_) | Ty::Arr(_) | Ty::Any | Ty::Null => "object",
         Ty::Void | Ty::Undef => "undefined",
         Ty::Union(_) => unreachable!(),
     }
@@ -31,7 +31,8 @@ fn order(t: &Ty) -> (u8, usize) {
         Ty::Obj(c) => (4, c),
         Ty::Arr(a) => (5, a),
         Ty::Fn(f) => (6, f),
-        Ty::Void | Ty::Union(_) => (7, 0),
+        Ty::Any => (7, 0),
+        Ty::Void | Ty::Union(_) => (8, 0),
     }
 }
 
@@ -49,6 +50,9 @@ impl<'a> Compiler<'a> {
         }
         flat.sort_by_key(order);
         flat.dedup();
+        if flat.contains(&Ty::Any) {
+            flat.retain(|t| !matches!(t, Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_)));
+        }
         match flat.as_slice() {
             [t] => return *t,
             [Ty::Null, t @ (Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_))] => return *t,
@@ -91,7 +95,7 @@ impl<'a> Compiler<'a> {
             Ty::Num => func.emit("ref.cast (ref $Num)\nstruct.get $Num 0"),
             Ty::Bool => func.emit("ref.cast (ref i31)\ni31.get_s"),
             Ty::Str => func.emit("ref.cast (ref $S)"),
-            Ty::Union(_) => {}
+            Ty::Union(_) | Ty::Any => {}
             Ty::Null => func.emit("drop\nref.null none"),
             Ty::Undef => func.emit("drop\nglobal.get $undef"),
             t => func.emit(&format!("ref.cast {}", self.wt(t))),
@@ -110,12 +114,19 @@ impl<'a> Compiler<'a> {
             Ty::Arr(a) if self.grows(a) => func.emit(&format!("ref.test (ref $V{a})")),
             Ty::Arr(a) => func.emit(&format!("ref.test (ref $A{a})")),
             Ty::Fn(f) => func.emit(&format!("ref.test (ref $FN{f})")),
+            Ty::Any => func.emit("call $is_any"),
             Ty::Void | Ty::Union(_) => func.emit("drop\ni32.const 0"),
         }
     }
 
     /// `typeof x === "name"` on a union `anyref` on the stack, as an i32.
-    fn test_typeof(&self, func: &mut Func, u: usize, name: &str) {
+    fn test_typeof(&mut self, func: &mut Func, u: usize, name: &str) {
+        if self.members(u).contains(&Ty::Any) {
+            self.views = true;
+            if name == "function" {
+                return func.emit("call $is_fn");
+            }
+        }
         let hits: Vec<Ty> = self.members(u).into_iter().filter(|m| type_of(*m) == name).collect();
         self.test_any(func, &hits);
     }
@@ -148,6 +159,9 @@ impl<'a> Compiler<'a> {
         func.raw_locals.push((t.clone(), "anyref".into()));
         func.emit(&format!("local.set {t}"));
         let mut names: Vec<&str> = self.members(u).iter().map(|m| type_of(*m)).collect();
+        if self.members(u).contains(&Ty::Any) {
+            names.push("function");
+        }
         names.dedup();
         // Test each name but the last; the last is what is left.
         let last = names.pop().unwrap();
@@ -208,17 +222,6 @@ impl<'a> Compiler<'a> {
     /// The `$Num` type, if a union is used.
     pub(super) fn union_type_defs(&self) -> &'static str {
         if self.unions.borrow().is_empty() { "" } else { "(type $Num (struct (field f64)))\n" }
-    }
-
-    /// `console.log` of a union of numbers, strings, booleans and null.
-    pub(super) fn print_union(&mut self, func: &mut Func, span: Span, u: usize) -> R<()> {
-        let members = self.members(u);
-        if let Some(m) = members.iter().find(|m| !matches!(m, Ty::Num | Ty::Str | Ty::Bool | Ty::Null | Ty::Undef)) {
-            return self.err(span, format!("printing {} is not supported yet", self.tn(*m)));
-        }
-        self.use_str_fn("$u_print");
-        func.emit("call $u_print");
-        Ok(())
     }
 
     /// A union as a condition: JavaScript's truthiness of what it holds.
