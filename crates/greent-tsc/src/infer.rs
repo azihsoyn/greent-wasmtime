@@ -122,6 +122,8 @@ struct Class {
 
 #[derive(Default)]
 pub(super) struct Infer {
+    /// Whether the name of a method of a class can be computed.
+    pub(super) by_name: bool,
     slots: HashMap<Slot, Set>,
     params: HashMap<u32, Vec<Param>>,
     classes: Vec<Class>,
@@ -972,6 +974,13 @@ impl Infer {
         self.only_dictionary(of)
     }
 
+    /// `of[key]`, which is called or has a key that is built from strings if
+    /// `text`.
+    fn named(&mut self, of: &Set, key: &Set, text: bool) {
+        let class = of.classes().any(|c| !self.is_shape(c));
+        self.by_name |= key.bits & !(NUM | UNDEF) != 0 && (class || text && of.bits & ANY != 0);
+    }
+
     /// Anything can be stored in any field.
     fn write_all(&mut self) {
         for a in self.loose_arrays.clone() {
@@ -1003,7 +1012,8 @@ impl Infer {
     fn method_call(&mut self, m: &ast::MemberExpr, c: &[ast::ExprOrSpread]) -> Set {
         if let ast::MemberProp::Computed(k) = &m.prop {
             let of = self.eval(&m.obj);
-            self.eval(&k.expr);
+            let key = self.eval(&k.expr);
+            self.named(&of, &key, true);
             if of.class.is_some() || of.bits & ANY != 0 {
                 let all = self.classes.iter().flat_map(|c| c.methods.values()).copied().collect();
                 self.escape(&Set { fns: all, ..Set::default() });
@@ -1578,6 +1588,7 @@ impl Infer {
                             return self.element(&of);
                         }
                         self.escape(&of);
+                        self.named(&of, &key, text(&k.expr));
                         if key.bits & !NUM != 0 && (of.class.is_some() || of.bits & ANY != 0) {
                             let all = self.classes.iter().flat_map(|c| c.methods.values()).copied().collect();
                             self.escape(&Set { fns: all, ..Set::default() });
@@ -1960,6 +1971,15 @@ impl Literals {
 fn shape_key(e: &ast::Expr) -> Option<String> {
     let ast::Expr::Lit(ast::Lit::Str(s)) = bare(e) else { return None };
     Some(s.value.to_string_lossy().into_owned())
+}
+
+/// Whether `e` puts strings together.
+fn text(e: &ast::Expr) -> bool {
+    match bare(e) {
+        ast::Expr::Tpl(_) | ast::Expr::Lit(ast::Lit::Str(_)) => true,
+        ast::Expr::Bin(b) => b.op == ast::BinaryOp::Add && (text(&b.left) || text(&b.right)),
+        _ => false,
+    }
 }
 
 /// Whether the language looks for property `x`, which is `p`, itself.

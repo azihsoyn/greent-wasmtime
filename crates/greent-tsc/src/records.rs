@@ -279,6 +279,10 @@ impl<'a> Compiler<'a> {
     /// known here: one of its fields.
     pub(super) fn field_by_key(&mut self, func: &mut Func, m: &ast::MemberExpr, c: usize, missing: Missing) -> R<Ty> {
         let key = key_of(&m.prop, m.span).expect("not a private name");
+        if self.loose_arrays(func) && self.classes[c].object.is_none() && !self.classes[c].name.starts_with(super::infer::SHAPE) {
+            // It can be the name of a method, too.
+            return self.any_element(func, m.span, &key, Ty::Obj(c));
+        }
         let types: Vec<Ty> = self.classes[c].fields.iter().map(|f| f.1).collect();
         if types.is_empty() {
             return self.err(m.span, format!("`{}` has no fields", self.classes[c].shown));
