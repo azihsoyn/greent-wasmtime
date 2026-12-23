@@ -201,10 +201,10 @@ jobs:
         run: |
           git submodule update --init --depth 1 vendor/wasmtime-src
           # The vendored code on main, then the measurement patch.
-          git -C vendor/wasmtime-src fetch -q --depth 1 origin c618e37e422279d5ac6e88a23f5ea27ff1d0a0f1
-          git -C vendor/wasmtime-src checkout -q c618e37e422279d5ac6e88a23f5ea27ff1d0a0f1
+          git -C vendor/wasmtime-src fetch -q --depth 1 origin 5281c6a5104a908f456bfe824c86ce2d49233e41
+          git -C vendor/wasmtime-src checkout -q 5281c6a5104a908f456bfe824c86ce2d49233e41
           git -C vendor/wasmtime-src apply ../../exp/gap-fit.patch
-          git -C vendor/wasmtime-src apply ../../exp/table-order.patch
+          git -C vendor/wasmtime-src apply ../../exp/loop-keep.patch
 
       - name: Build the runners
         if: steps.cpu.outputs.v3 == 'true'
