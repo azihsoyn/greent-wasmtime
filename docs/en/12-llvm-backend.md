@@ -955,6 +955,29 @@ Three forms on 24 of Sightglass's 29 programs (the code of the other 5 does not 
 - On x86_64 two runs of the same code differ by up to 2% per program, so nothing but switch can be judged there.
 - Every target of switch only picks a constant, so a table of constants would need no jump at all. Of the 28 programs searched, switch was the only one with a table that could be replaced as a whole, so this was not done.
 
+## A loop's bound and next value stay in registers (2026-12-24)
+
+`patches/cranelift-loop-keep.patch`. Cranelift computes cheap operations with a constant again in each block that uses them, to keep registers free. In a small loop that can cost an instruction per iteration. Comparing with Wasmer 7.6.0 on gcc-loops showed two cases, now left out:
+
+- **The bound** (`GREENT_CRANELIFT_LOOP_BOUND=0` turns it off): in `i != (n & ~3)`, the `and` was done again in every iteration. A compare in a loop of at most 16 blocks now takes a value from outside of the loop from its register. Not with `GREENT_CPU` or a detected CPU of Neoverse-V3.
+- **The next value** (`GREENT_CRANELIFT_LOOP_EXIT=0` turns it off): when `i + 4` is used right after the loop, computing it again there kept the old `i` too, which took a `mov` in every iteration. Only for innermost loops of at most 16 blocks. This is the change removed on 2026-12-19 ("Removed (2026-12-19)" below), which had not been timed on Neoverse then.
+
+Change in run time (%, over 8 code positions, ± is the standard error between runners). The columns are the prototype with the settings that each CPU now gets:
+
+| | N2, both (16 runners) | V3, next value only (4 runners) | x86_64, both (6 runners) |
+| --- | ---: | ---: | ---: |
+| gcc-loops | −1.62 ± 0.02 | −1.22 ± 0.10 | −1.51 ± 0.94 |
+| libsodium-hash3 | −0.20 ± 0.03 | −0.08 ± 0.02 | −7.01 ± 1.00 |
+| hex-simd | −0.72 ± 0.13 | +0.34 ± 0.33 | +0.99 ± 0.35 |
+| tinygo-regex | +0.17 ± 0.07 | +0.62 ± 0.06 | −0.35 ± 1.71 |
+| libsodium-core5 | +0.23 ± 0.02 | −0.16 ± 0.05 | +0.12 ± 0.34 |
+| mean of 28 programs | −0.11 ± 0.01 | −0.02 ± 0.03 | −0.31 ± 0.12 |
+
+- On V3 the bound makes gcc-loops 1.4% faster but libsodium-hash3 2.2% slower, although its loop has one instruction less per iteration. Why is not known.
+- With outer loops included, the next value made shootout-xchacha20 0.9% slower on V3: its outer loop is short of registers, and more values went to the stack.
+- On x86_64 the same setting twice differs by about 1% per program, so only libsodium-hash3 is clear there.
+- An earlier form kept every logical operation with a constant from outside of a loop. It made hashset 5 to 7% slower on V3 through mispredicted branches. Limited to compares, hashset's change is within the noise (+0.2 ± 0.4% on V3).
+
 ## A multiply by 2^k + 1 as one add (arm64, 2026-12-22)
 
 `patches/wasmtime-mul-add.patch`, `GREENT_CRANELIFT_MUL_ADD` (`=0` turns it off). A multiply by 2^k + 1, such as 3, 5, 9 or 17, is now `add w0, w0, w0, lsl #3` instead of `mov w1, #9` and `mul w0, w0, w1`, as LLVM does it. Sightglass's hashset multiplies by 9 in its hash.
