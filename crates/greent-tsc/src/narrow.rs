@@ -254,7 +254,15 @@ impl<'a> Compiler<'a> {
 
     pub(super) fn narrow_stored(&self, func: &mut Func, key: String, ty: Ty, got: Ty) {
         let got = if got == Ty::Int { Ty::Num } else { got };
-        if matches!(ty, Ty::Union(_)) && ty != got && !got.nullish() {
+        // An `any` stays one where its members could not be used otherwise,
+        // e.g. those that the object's type does not have.
+        let kept = self.is_unknown(ty)
+            && match got {
+                Ty::Num | Ty::Str | Ty::Bool => false,
+                Ty::Arr(k) => !self.is_unknown(self.elem(k)),
+                t => !self.record_value(t).is_some_and(|v| self.is_unknown(v)),
+            };
+        if matches!(ty, Ty::Union(_)) && ty != got && !got.nullish() && !kept {
             func.narrow_to(vec![(key, got)]);
         }
     }

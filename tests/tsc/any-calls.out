@@ -1,0 +1,16 @@
+3 hi! 3 NaN
+42
+{"a":6,"b":"new","c d":[1]} [ 'a', 'hi', 'b', 'c d' ]
+false 3 3
+new 1
+true
+Cannot set properties of undefined (setting 'x')
+7 20
+12
+2 6 a! [ 3, '2!' ]
+got zz
+2 5 5
+Cannot read properties of undefined (reading 'deep')
+true
+p 5
+6

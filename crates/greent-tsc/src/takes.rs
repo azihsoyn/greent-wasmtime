@@ -80,7 +80,8 @@ impl<'a> Compiler<'a> {
     /// A new value of type `ty`, from the record or array.
     fn build(&mut self, func: &mut Func, ty: Ty) -> R<()> {
         let (f, part) = match (ty, self.record_value(ty)) {
-            (Ty::Arr(k), _) => ("__takeArray", self.elem(k)),
+            // The memory of a typed array is not made of anything else.
+            (Ty::Arr(k), _) if k >= super::typed::STORES.len() => ("__takeArray", self.elem(k)),
             (_, Some(v)) => ("__takeRecord", v),
             (Ty::Obj(c), None) if self.classes[c].object.is_some() => return self.build_object(func, c),
             _ => {

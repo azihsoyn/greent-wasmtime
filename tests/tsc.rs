@@ -560,3 +560,27 @@ fn functions_keep_their_identity() {
 fn any_operators_match_node() {
     run("any-operators");
 }
+
+/// Methods of arrays, strings and numbers that are `any`.
+#[test]
+fn any_methods_match_node() {
+    run("any-methods");
+}
+
+/// Calls of functions that are `any`.
+#[test]
+fn any_calls_match_node() {
+    run("any-calls");
+}
+
+/// Members of class instances that are `any`.
+#[test]
+fn any_objects_match_node() {
+    run("any-objects");
+}
+
+/// Stores in what is `any`.
+#[test]
+fn any_stores_match_node() {
+    run("any-stores");
+}

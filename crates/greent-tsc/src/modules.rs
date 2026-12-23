@@ -131,6 +131,9 @@ pub(super) const OWN: &str = "$w";
 
 /// Where `span` starts, as `file:line:column`.
 pub(super) fn position(cm: &SourceMap, span: Span) -> String {
+    if span.is_dummy() {
+        return "the generated code".into();
+    }
     let loc = cm.lookup_char_pos(span.lo);
     let file = match &*loc.file.name {
         FileName::Custom(name) => name.clone(),

@@ -817,8 +817,10 @@ impl<'a> Compiler<'a> {
             let got = if *want == Ty::Int && self.is_int32(func, &a.expr) {
                 self.operand32(func, &a.expr)?;
                 Ty::Int
-            } else {
+            } else if key.starts_with("__") {
                 self.expr_hint(func, &a.expr, Some(*want))?
+            } else {
+                self.init(func, &a.expr, Some(*want), Missing::Trap)?
             };
             if (*want, got) == (Ty::Int, Ty::Num) {
                 self.spec.num_params.insert((key.clone(), i));
@@ -891,7 +893,8 @@ impl<'a> Compiler<'a> {
                         if matches!(&self.classes[*c].generic, Some((g, _)) if *g == *i.sym)),
                     _ => false,
                 };
-                self.members(u).into_iter().find(fits)
+                let any = matches!(super::strip(e), ast::Expr::Arrow(_) | ast::Expr::Fn(_) | ast::Expr::Array(_) | ast::Expr::Object(_));
+                self.members(u).into_iter().find(fits).or(hint.filter(|h| any && self.is_unknown(*h)))
             }
             h => h,
         };
@@ -922,6 +925,7 @@ impl<'a> Compiler<'a> {
         let ty = match hint {
             Some(t @ Ty::Arr(_)) => t,
             Some(Ty::Obj(c)) if self.is_tuple(c) => return self.tuple_lit(func, a, c),
+            Some(t) if self.loose && self.is_unknown(t) => self.array(t),
             // Without a hint, what every element is.
             _ => self.elements_type(func, a)?,
         };
@@ -1156,10 +1160,7 @@ impl<'a> Compiler<'a> {
             return self.err(m.prop.span(), format!("`{}` has no field `{name}`", self.classes[c].shown));
         }
         match (obj, &m.prop) {
-            (t, _) if self.is_unknown(t) => {
-                let Some(key) = super::records::key_of(&m.prop, m.span) else { return self.err(m.span, "this property is not supported yet") };
-                self.library_call(func, m.span, "__property", obj, vec![super::records::arg(key)], None)
-            }
+            (t, _) if self.is_unknown(t) => self.any_member(func, m.span, &m.prop, obj),
             (Ty::Obj(c), ast::MemberProp::Computed(_)) if Self::dynamic_key(m) && !self.is_typed(obj) => self.field_by_key(func, m, c, missing),
             (Ty::Arr(k), ast::MemberProp::Computed(c)) if matches!(missing, Missing::Undefined | Missing::False | Missing::Flag) => {
                 let v = func.temp(obj);
@@ -1352,6 +1353,9 @@ local.set $x
         let ast::MemberProp::Ident(p) = &m.prop else {
             // `o["name"](x)` and `fs[i](x)`: what is there is a function.
             let ty = self.expr(func, &ast::Expr::Member(m.clone()))?;
+            if self.is_unknown(ty) {
+                return self.any_call(func, c.span, &c.args);
+            }
             let Ty::Fn(f) = ty else { return self.err(m.span, format!("{} cannot be called", self.tn(ty))) };
             return self.call_closure(func, c.span, f, "", &c.args);
         };
@@ -1391,6 +1395,11 @@ local.set $x
         if obj.numeric() || obj == Ty::Bool {
             return self.primitive_method(func, c, p, obj);
         }
+        if self.is_unknown(obj) {
+            let unknown = self.unknown();
+            self.coerce(func, m.span, unknown, obj)?;
+            return self.any_method(func, c.span, &p.sym, &c.args);
+        }
         let Ty::Obj(cid) = obj else {
             return self.err(m.span, format!("{} has no methods", self.tn(obj)));
         };
@@ -1405,6 +1414,9 @@ local.set $x
         }
         if let (Some(value), false) = (self.record_value(obj), p.sym.starts_with("__")) {
             let ty = self.record_read(func, m, obj, value, Missing::Trap)?;
+            if self.is_unknown(ty) {
+                return self.any_call(func, c.span, &c.args);
+            }
             let Ty::Fn(f) = ty else { return self.err(p.span, format!("{} cannot be called", self.tn(ty))) };
             return self.call_closure(func, c.span, f, "", &c.args);
         }
@@ -1418,6 +1430,11 @@ local.set $x
             let key = self.member_path(func, m).map(|(k, _)| k);
             if self.open(cid) {
                 let ty = key.as_deref().and_then(|k| func.narrowed(k)).unwrap_or(ty);
+                if self.is_unknown(ty) {
+                    let unknown = self.unknown();
+                    self.coerce(func, p.span, unknown, obj)?;
+                    return self.any_method(func, c.span, &p.sym, &c.args);
+                }
                 let Ty::Fn(f) = ty else {
                     return self.err(p.span, format!("{} cannot be called", self.tn(ty)));
                 };
@@ -1427,6 +1444,10 @@ local.set $x
             let before = std::mem::replace(&mut func.code, code);
             let ty = self.narrowed_read(func, false, key.as_deref(), ty);
             code = std::mem::replace(&mut func.code, before);
+            if self.is_unknown(ty) {
+                func.code.push_str(&code);
+                return self.any_call(func, c.span, &c.args);
+            }
             let Ty::Fn(f) = ty else {
                 return self.err(p.span, format!("{} cannot be called", self.tn(ty)));
             };

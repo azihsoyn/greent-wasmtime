@@ -2496,6 +2496,162 @@ function __itemsOf(x: unknown): unknown[] {
   return out;
 }
 
+// --- Methods, calls and assignments of an `any` (`dynamic.rs`). `a` are the
+// arguments.
+function __argument(a: unknown[], i: number): unknown { return i < a.length ? a[i] : undefined; }
+function __arguments(a: unknown[], i: number): unknown[] { return a.slice(i); }
+function __textAt(a: unknown[], i: number): string { return __text(__argument(a, i)); }
+function __numberAt(a: unknown[], i: number, or: number): number {
+  const v = __argument(a, i);
+  return v === undefined ? or : __valueToNumber(v);
+}
+function __truthy(x: unknown): boolean { return x ? true : false; }
+function __asNumber(x: unknown): number {
+  if (typeof x === "number") return x;
+  if (x === undefined) return NaN;
+  throw new TypeError("expected a number, found " + __typeText(x));
+}
+function __asString(x: unknown): string {
+  if (typeof x === "string") return x;
+  throw new TypeError("expected a string, found " + __typeText(x));
+}
+function __asBoolean(x: unknown): boolean {
+  if (typeof x === "boolean") return x;
+  if (x === undefined) return false;
+  throw new TypeError("expected a boolean, found " + __typeText(x));
+}
+function __typeText(x: unknown): string {
+  const kind = __kind(x);
+  return kind === 0 ? "null" : kind === 1 ? "undefined" : kind === 2 ? "a boolean" : kind === 3 ? "a number" : kind === 4 ? "a string" : kind === 5 ? "a function" : kind === 6 ? "an array" : "an object";
+}
+function __notCalled(x: unknown): unknown { throw new TypeError((__kind(x) < 5 ? __text(x) : __typeText(x)) + " is not a function"); }
+function __listOf(x: unknown, name: string): unknown[] {
+  if (__kind(x) !== 6) throw new TypeError(name + " is not a function");
+  return x as unknown[];
+}
+function __stringOf(x: unknown, name: string): string {
+  if (typeof x !== "string") throw new TypeError(name + " is not a function");
+  return x;
+}
+function __flatten(list: unknown[], depth: number): unknown[] {
+  const out: unknown[] = [];
+  for (const v of list) {
+    if (__kind(v) === 6 && depth >= 1) for (const w of __flatten(v as unknown[], depth - 1)) out.push(w);
+    else out.push(v);
+  }
+  return out;
+}
+function __otherMethod(x: unknown, name: string, a: unknown[]): unknown {
+  const kind = __kind(x);
+  if (kind < 2) throw new TypeError("Cannot read properties of " + (kind === 0 ? "null" : "undefined") + " (reading '" + name + "')");
+  const f = __property(x, name);
+  if (__kind(f) !== 5) throw new TypeError(name + " is not a function");
+  return __call(f, a);
+}
+function __any_map(x: unknown, a: unknown[]): unknown { return __listOf(x, "map").map((v, i) => __call(a[0], [v, i, x])); }
+function __any_filter(x: unknown, a: unknown[]): unknown { return __listOf(x, "filter").filter((v, i) => __truthy(__call(a[0], [v, i, x]))); }
+function __any_find(x: unknown, a: unknown[]): unknown { return __listOf(x, "find").find((v, i) => __truthy(__call(a[0], [v, i, x]))); }
+function __any_findIndex(x: unknown, a: unknown[]): unknown { return __listOf(x, "findIndex").findIndex((v, i) => __truthy(__call(a[0], [v, i, x]))); }
+function __any_findLast(x: unknown, a: unknown[]): unknown { return __listOf(x, "findLast").findLast((v, i) => __truthy(__call(a[0], [v, i, x]))); }
+function __any_findLastIndex(x: unknown, a: unknown[]): unknown { return __listOf(x, "findLastIndex").findLastIndex((v, i) => __truthy(__call(a[0], [v, i, x]))); }
+function __any_some(x: unknown, a: unknown[]): unknown { return __listOf(x, "some").some((v, i) => __truthy(__call(a[0], [v, i, x]))); }
+function __any_every(x: unknown, a: unknown[]): unknown { return __listOf(x, "every").every((v, i) => __truthy(__call(a[0], [v, i, x]))); }
+function __any_forEach(x: unknown, a: unknown[]): unknown { __listOf(x, "forEach").forEach((v, i) => { __call(a[0], [v, i, x]); }); return undefined; }
+function __any_flatMap(x: unknown, a: unknown[]): unknown { const out: unknown[] = []; const list = __listOf(x, "flatMap"); for (let i = 0; i < list.length; i++) { const v = __call(a[0], [list[i], i, x]); if (__kind(v) === 6) for (const w of v) out.push(w); else out.push(v); } return out; }
+function __any_flat(x: unknown, a: unknown[]): unknown { return __flatten(__listOf(x, "flat"), a.length > 0 ? __asNumber(a[0]) : 1); }
+function __any_reduce(x: unknown, a: unknown[]): unknown { const list = __listOf(x, "reduce"), n = list.length; let i = 0; if (a.length < 2 && n === 0) throw new TypeError("Reduce of empty array with no initial value"); let sum: unknown = a.length > 1 ? a[1] : list[0]; if (a.length < 2) i = 1; for (; i < n; i++) { const k = i; sum = __call(a[0], [sum, list[k], k, x]); } return sum; }
+function __any_reduceRight(x: unknown, a: unknown[]): unknown { const list = __listOf(x, "reduceRight"), n = list.length; let i = 0; if (a.length < 2 && n === 0) throw new TypeError("Reduce of empty array with no initial value"); let sum: unknown = a.length > 1 ? a[1] : list[n - 1]; if (a.length < 2) i = 1; for (; i < n; i++) { const k = n - 1 - i; sum = __call(a[0], [sum, list[k], k, x]); } return sum; }
+function __any_includes(x: unknown, a: unknown[]): unknown { if (typeof x === "string") return x.includes(__textAt(a, 0)); return __listOf(x, "includes").includes(__argument(a, 0)); }
+function __any_indexOf(x: unknown, a: unknown[]): unknown { if (typeof x === "string") return x.indexOf(__textAt(a, 0)); return __listOf(x, "indexOf").indexOf(__argument(a, 0)); }
+function __any_lastIndexOf(x: unknown, a: unknown[]): unknown { if (typeof x === "string") return x.lastIndexOf(__textAt(a, 0)); return __listOf(x, "lastIndexOf").lastIndexOf(__argument(a, 0)); }
+function __any_join(x: unknown, a: unknown[]): unknown { return __listOf(x, "join").map((v) => __kind(v) < 2 ? "" : __text(v)).join(a.length > 0 && a[0] !== undefined ? __text(a[0]) : ","); }
+function __any_slice(x: unknown, a: unknown[]): unknown { const from = __numberAt(a, 0, 0), to = __numberAt(a, 1, Infinity); if (typeof x === "string") return x.slice(from, to); return __listOf(x, "slice").slice(from, to); }
+function __any_concat(x: unknown, a: unknown[]): unknown { if (typeof x === "string") { let s: string = x; for (const v of a) s += __text(v); return s; } const out: unknown[] = [...__listOf(x, "concat")]; for (const v of a) { if (__kind(v) === 6) for (const w of v) out.push(w); else out.push(v); } return out; }
+function __any_at(x: unknown, a: unknown[]): unknown { const i = __numberAt(a, 0, 0); if (typeof x === "string") return x.at(i); return __listOf(x, "at").at(i); }
+function __any_keys(x: unknown, a: unknown[]): unknown { const out: unknown[] = []; for (let i = 0; i < __listOf(x, "keys").length; i++) out.push(i); return out.values(); }
+function __any_values(x: unknown, a: unknown[]): unknown { return __listOf(x, "values").values(); }
+function __any_entries(x: unknown, a: unknown[]): unknown { const out: unknown[] = [], list = __listOf(x, "entries"); for (let i = 0; i < list.length; i++) { const e: unknown[] = [i, list[i]]; out.push(e); } return out.values(); }
+function __any_toUpperCase(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "toUpperCase"); return s.toUpperCase(); }
+function __any_toLowerCase(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "toLowerCase"); return s.toLowerCase(); }
+function __any_trim(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "trim"); return s.trim(); }
+function __any_trimStart(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "trimStart"); return s.trimStart(); }
+function __any_trimEnd(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "trimEnd"); return s.trimEnd(); }
+function __any_startsWith(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "startsWith"); return a.length > 1 ? s.startsWith(__textAt(a, 0), __asNumber(a[1])) : s.startsWith(__textAt(a, 0)); }
+function __any_endsWith(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "endsWith"); return a.length > 1 ? s.endsWith(__textAt(a, 0), __asNumber(a[1])) : s.endsWith(__textAt(a, 0)); }
+function __any_charAt(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "charAt"); return s.charAt(__numberAt(a, 0, 0)); }
+function __any_charCodeAt(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "charCodeAt"); return s.charCodeAt(__numberAt(a, 0, 0)); }
+function __any_codePointAt(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "codePointAt"); return s.codePointAt(__numberAt(a, 0, 0)); }
+function __any_repeat(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "repeat"); return s.repeat(__numberAt(a, 0, 0)); }
+function __any_padStart(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "padStart"); return s.padStart(__numberAt(a, 0, 0), a.length > 1 ? __text(a[1]) : " "); }
+function __any_padEnd(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "padEnd"); return s.padEnd(__numberAt(a, 0, 0), a.length > 1 ? __text(a[1]) : " "); }
+function __any_substring(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "substring"); return s.substring(__numberAt(a, 0, 0), __numberAt(a, 1, Infinity)); }
+function __any_localeCompare(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "localeCompare"); return s.localeCompare(__textAt(a, 0)); }
+function __any_split(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "split"); const by = __argument(a, 0), n = __numberAt(a, 1, 4294967295); let out: string[] = [s]; if (by instanceof RegExp) out = s.split(by); else if (by !== undefined) out = s.split(__text(by)); return n < out.length ? out.slice(0, n) : out; }
+function __any_replace(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "replace"), of = __argument(a, 0), by = __argument(a, 1); if (__kind(by) === 5) { const f = (m: string): string => __text(__call(by, [m])); return of instanceof RegExp ? s.replace(of, f) : s.replace(__text(of), f); } return of instanceof RegExp ? s.replace(of, __text(by)) : s.replace(__text(of), __text(by)); }
+function __any_replaceAll(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "replaceAll"), of = __argument(a, 0), by = __argument(a, 1); if (__kind(by) === 5) { const f = (m: string): string => __text(__call(by, [m])); return of instanceof RegExp ? s.replaceAll(of, f) : s.replaceAll(__text(of), f); } return of instanceof RegExp ? s.replaceAll(of, __text(by)) : s.replaceAll(__text(of), __text(by)); }
+function __any_match(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "match"), of = __argument(a, 0); return s.match(of instanceof RegExp ? of : new RegExp(__text(of))); }
+function __any_toFixed(x: unknown, a: unknown[]): unknown { if (typeof x !== "number") throw new TypeError("toFixed is not a function"); return a.length > 0 ? x.toFixed(__asNumber(a[0])) : x.toFixed(); }
+function __any_toPrecision(x: unknown, a: unknown[]): unknown { if (typeof x !== "number") throw new TypeError("toPrecision is not a function"); return a.length > 0 ? x.toPrecision(__asNumber(a[0])) : x.toPrecision(); }
+function __any_toExponential(x: unknown, a: unknown[]): unknown { if (typeof x !== "number") throw new TypeError("toExponential is not a function"); return a.length > 0 ? x.toExponential(__asNumber(a[0])) : x.toExponential(); }
+function __any_toString(x: unknown, a: unknown[]): unknown { if (typeof x === "number" && a.length > 0) return x.toString(__asNumber(a[0])); return __text(x); }
+function __any_valueOf(x: unknown, a: unknown[]): unknown { return x; }
+function __any_hasOwnProperty(x: unknown, a: unknown[]): unknown { return __hasKey(x, __textAt(a, 0)); }
+function __any_call(x: unknown, a: unknown[]): unknown { return __call(x, a.slice(1)); }
+function __any_apply(x: unknown, a: unknown[]): unknown { return __call(x, a.length > 1 ? __itemsOf(a[1]) : []); }
+// `a` is the key and the value.
+function __any___put(x: unknown, a: unknown[]): unknown {
+  const kind = __kind(x), k = a[0], v = a[1];
+  if (kind < 2) throw new TypeError("Cannot set properties of " + (kind === 0 ? "null" : "undefined") + " (setting '" + __text(k) + "')");
+  if (kind === 6) {
+    const n = __size(x);
+    if (typeof k === "number" && k >= 0 && k < n && Math.floor(k) === k) { __putAt(x, k, v); return undefined; }
+    const key = __text(k);
+    if (key === "length") {
+      for (let i = n; i > __asNumber(v); i--) __popOf(x);
+      return undefined;
+    }
+    if (__isIndex(key) && __small(key) < n) { __putAt(x, __small(key), v); return undefined; }
+    if (__isIndex(key) && __small(key) === n) { __pushTo(x, v); return undefined; }
+    throw new TypeError("cannot store in " + key + " of an array of " + n);
+  }
+  __setNamed(x, __text(k), a.slice(1));
+  return undefined;
+}
+function __popOf(x: any): void { x.pop(); }
+function __pushTo(x: any, v: unknown): void { x.push(v); }
+function __setNamed(x: unknown, key: string, a: unknown[]): unknown {
+  if (__isRecord(x)) { (x as Record<string, unknown>).__put(key, a[0]); return undefined; }
+  if (__kind(x) === 7) {
+    const n = __size(x);
+    for (let i = 0; i < n; i++) if (__slotAt(x, i) === key) { __putAt(x, i, a[0]); return undefined; }
+  }
+  throw new TypeError("cannot add property " + key + ": the object has only those of its type");
+}
+function __any___remove(x: unknown, a: unknown[]): unknown {
+  const key = __textAt(a, 0);
+  if (__isRecord(x)) return (x as Record<string, unknown>).__remove(key);
+  if (!__hasKey(x, key)) return true;
+  if (__kind(x) === 7) {
+    const n = __size(x);
+    for (let i = 0; i < n; i++) if (__keyAt(x, i) === key && __optionalAt(x, i)) { __putAt(x, i, undefined); return true; }
+  }
+  throw new TypeError("cannot delete " + key + ": the object always has it");
+}
+function __indexed(x: unknown, k: unknown): unknown {
+  if (typeof k === "number" && __kind(x) === 6) return k >= 0 && k < __size(x) && Math.floor(k) === k ? __valueAt(x, k) : undefined;
+  return __property(x, __text(k));
+}
+function __valuesOf(x: unknown): unknown[] { return __keysOf(x).map((k) => __property(x, k)); }
+function __entriesOf(x: unknown): [string, unknown][] {
+  const out: [string, unknown][] = [];
+  for (const k of __keysOf(x)) out.push([k, __property(x, k)]);
+  return out;
+}
+// (A `Record` as the type of `to` would put that class in every program.)
+function __spreadInto(to: unknown, x: unknown): void {
+  if (__kind(x) >= 4) for (const k of __keysOf(x)) __setNamed(to, k, [__property(x, k)]);
+}
+
 // `x.key` for an `any`.
 function __property(x: unknown, key: string): unknown {
   const kind = __kind(x);
@@ -2507,7 +2663,15 @@ function __property(x: unknown, key: string): unknown {
   if (typeof x === "string") return __isIndex(key) && __small(key) < x.length ? x.charAt(__small(key)) : undefined;
   if (kind === 6) return __isIndex(key) && __small(key) < __size(x) ? __valueAt(x, __small(key)) : undefined;
   if (__isRecord(x)) return (x as Record<string, unknown>).__get(key);
-  if (__typeName(x) !== "__Record") return __fieldOf(x, key);
+  const name = __typeName(x);
+  if (name !== "__Record") {
+    if (key === "length" || __isIndex(key)) {
+      // A match, or a typed array.
+      const items = name === "RegExpMatchArray" ? __fieldOf(x, "items") : __ownItems(x);
+      if (__kind(items) === 6) return key === "length" ? __size(items) : __small(key) < __size(items) ? __valueAt(items, __small(key)) : undefined;
+    }
+    return __fieldOf(x, key);
+  }
   for (const p of __pairs(x)) if (p[0] === key) return p[1];
   return undefined;
 }

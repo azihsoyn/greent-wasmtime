@@ -1,0 +1,20 @@
+2.5 [ 'c', 'b' ] 3
+[ 3, 3 ] [ 10 ] [ 3, 3 ]
+[ 7, 7 ] 0.5 [ 7, 7, 7, 7 ]
+{"list":[{"id":10,"n":"x"},{"id":20,"n":"y"}],"t":{"u":["10x","20y"]},"count":2}
+2 2
+false undefined [ 'b' ]
+4 [ 'b', 'a' ]
+{ q: 2 } false
+q 2
+number undefined undefined
+string 1 undefined
+object undefined undefined
+object 2 undefined
+object undefined 1
+5 number,string,object,object,object,function
+6 0ab
+{"x":{"y":[{"z":1,"w":2}]},"n1":3}
+4
+[ 5, 7, 0 ] 2
+{"a":{"b":{"c":2,"d":9}}}

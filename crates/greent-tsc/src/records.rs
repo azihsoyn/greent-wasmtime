@@ -182,7 +182,11 @@ impl<'a> Compiler<'a> {
         if ann.is_none() && matches!(strip(e), ast::Expr::Member(_)) {
             return self.expr_missing(func, e, missing);
         }
-        self.expr_hint(func, e, ann)
+        let any = ann.is_some_and(|t| self.is_unknown(t));
+        let loose = std::mem::replace(&mut self.loose, any);
+        let r = self.expr_hint(func, e, ann);
+        self.loose = loose;
+        r
     }
 
     fn any_record(&self) -> bool {
@@ -291,7 +295,9 @@ impl<'a> Compiler<'a> {
         }
         let of = self.type_aside(func, &m.obj)?;
         let Some(value) = self.record_value(of) else { return Ok(None) };
-        self.bound(func, m, |this, func, of, key| {
+        let any = self.is_unknown(value);
+        let loose = std::mem::replace(&mut self.loose, any);
+        let r = self.bound(func, m, |this, func, of, key| {
             let right = match op {
                 None => right.clone(),
                 Some(op) => {
@@ -308,7 +314,9 @@ impl<'a> Compiler<'a> {
             }
             debug_assert!(ty == value);
             Ok(Some(ty))
-        })
+        });
+        self.loose = loose;
+        r
     }
 
     /// `r[key]++` and the like.
@@ -367,11 +375,11 @@ impl<'a> Compiler<'a> {
             _ => false,
         };
         let mut is = o.props.iter().any(computed);
-        if !is && self.any_record() {
+        if !is {
             for p in &o.props {
                 if let ast::PropOrSpread::Spread(s) = p {
                     let ty = self.type_aside(func, &s.expr)?;
-                    is |= self.record_value(ty).is_some();
+                    is |= self.record_value(ty).is_some() || self.is_unknown(ty);
                 }
             }
         }
@@ -385,6 +393,7 @@ impl<'a> Compiler<'a> {
                     let ty = self.type_aside(func, &s.expr)?;
                     match (self.record_value(ty), ty) {
                         (Some(v), _) => v,
+                        (_, t) if self.is_unknown(t) => t,
                         (None, Ty::Obj(c)) => {
                             types.extend(self.classes[c].fields.iter().map(|f| f.1));
                             continue;
@@ -416,6 +425,8 @@ impl<'a> Compiler<'a> {
         func.label_ids += 1;
         self.bind_local(func, &of, ty);
         let this = |span| ident(&of, span);
+        let any = self.record_value(ty).is_some_and(|t| self.is_unknown(t));
+        let loose = std::mem::replace(&mut self.loose, any);
         for p in &o.props {
             let span = p.span();
             let (key, value) = match p {
@@ -427,6 +438,22 @@ impl<'a> Compiler<'a> {
                     if self.record_value(got).is_some() {
                         self.expr(func, &this(span))?;
                         self.accessor(func, span, ty, "__copy", vec![arg(ident(&from, span))])?;
+                        continue;
+                    }
+                    if self.is_unknown(got) {
+                        if !any {
+                            // As a record of what this one holds.
+                            self.expr(func, &ident(&from, span))?;
+                            self.take(func, ty);
+                            let taken = format!("%r{}", func.label_ids);
+                            func.label_ids += 1;
+                            self.bind_local(func, &taken, ty);
+                            self.expr(func, &this(span))?;
+                            self.accessor(func, span, ty, "__copy", vec![arg(ident(&taken, span))])?;
+                            continue;
+                        }
+                        self.expr(func, &this(span))?;
+                        self.library_call(func, span, "__spreadInto", ty, vec![arg(ident(&from, span))], None)?;
                         continue;
                     }
                     let Ty::Obj(g) = got else { return self.err(span, format!("{} cannot be spread into a record yet", self.tn(got))) };
@@ -454,6 +481,7 @@ impl<'a> Compiler<'a> {
             self.accessor(func, span, ty, "__put", vec![arg(key), arg(value)])?;
             func.emit("drop");
         }
+        self.loose = loose;
         self.expr(func, &this(o.span))?;
         func.scopes.pop();
         Ok(ty)
@@ -517,6 +545,13 @@ impl<'a> Compiler<'a> {
             if let (Some(_), Some(key)) = (self.record_value(ty), key_of(&m.prop, m.span)) {
                 return self.accessor(func, u.span, ty, "__remove", vec![arg(key)]);
             }
+            if let (true, Some(key)) = (self.is_unknown(ty), key_of(&m.prop, m.span)) {
+                let unknown = self.unknown();
+                self.coerce(func, u.span, unknown, ty)?;
+                self.any_method(func, u.span, "__remove", &[arg(key)])?;
+                func.emit("drop\ni32.const 1");
+                return Ok(Ty::Bool);
+            }
         }
         self.err(u.span, "`delete` is only supported on records yet")
     }
@@ -552,6 +587,9 @@ impl<'a> Compiler<'a> {
         }
         if what == "keys" && !self.plain_keys(ty) {
             return self.library_call(func, c.span, "__keysOf", ty, Vec::new(), None).map(Some);
+        }
+        if self.is_unknown(ty) {
+            return self.library_call(func, c.span, &format!("__{what}Of"), ty, Vec::new(), None).map(Some);
         }
         let Ty::Obj(id) = ty else { return self.err(x.span(), format!("`Object.{what}` of {} is not supported yet", self.tn(ty))) };
         // Without private fields; those of a getter or setter have its name.
