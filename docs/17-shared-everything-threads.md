@@ -333,6 +333,8 @@ greent は既定で 1 つのインスタンスをすべてのスレッドで共�
   - 参照型の shared な global（`eqref`）の `xchg`・`cmpxchg`・`get` も見る
 - `waitqueue.wast`：global・table・memory（32/64 ビット、アラインメントと範囲外）・struct・array の wait の 3 通りの戻り値、null と範囲外の trap、shared でない場所への wait の trap、要素セグメントで作った waitqueue、shared なデータセグメント、shared な関数から shared でないデータセグメントを使うモジュールの拒否
 - `thread-local.wast`：shared な関数から `thread_local` な global を読み書きする。`thread_local` が違う import は link できない
+- `ref-test-i31.wast`：shared な `i31` の `ref.test`・`ref.cast`・`br_on_cast`。2026-12-24 までは `(shared eq)` への判定が失敗していた
+- `func-fields.wast`：`(shared func)` と `(shared nofunc)` 型の struct のフィールドと array の要素の読み出し。2026-12-24 まではコンパイル中に panic していた
 - greent の `tests/embed.rs`
   - 8 スレッドが shared な global に `global.atomic.rmw.add` で 1 万回ずつ足すと 8 万になり、shared でない global は各スレッドで 1 万のまま
   - 例外を使うモジュールが shared な global を定義すると、`Program::new` が断る

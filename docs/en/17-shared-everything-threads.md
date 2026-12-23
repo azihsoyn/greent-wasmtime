@@ -336,6 +336,8 @@ A module that uses exceptions runs on a shared instance with a shared GC heap wh
   - It also covers `xchg`, `cmpxchg` and `get` on a shared reference (`eqref`) global.
 - `waitqueue.wast`: the three results of waits on globals, tables, memories (32 and 64 bit, alignment and bounds), structs and arrays; the null and out-of-bounds traps; the trap on an unshared location; waitqueues made in an element segment; shared data segments; and rejecting a shared function that uses an unshared data segment.
 - `thread-local.wast`: shared functions read and write `thread_local` globals, and an import with a different `thread_local` does not link.
+- `ref-test-i31.wast`: `ref.test`, `ref.cast` and `br_on_cast` of a shared `i31`. Until 2026-12-24, tests against `(shared eq)` failed.
+- `func-fields.wast`: reading struct fields and array elements of type `(shared func)` and `(shared nofunc)`. Until 2026-12-24, compiling such a read panicked.
 - greent's `tests/embed.rs`:
   - Eight threads each add 1 to a shared global 10,000 times with `global.atomic.rmw.add`; the result is 80,000, while an unshared global stays at 10,000 in each thread.
   - `Program::new` refuses a module that uses exceptions and defines a shared global.

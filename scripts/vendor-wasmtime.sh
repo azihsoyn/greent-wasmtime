@@ -309,4 +309,7 @@ apply . wasmtime-table-order.patch
 # registers instead of computing them again (GREENT_CRANELIFT_LOOP_BOUND=0 and
 # GREENT_CRANELIFT_LOOP_EXIT=0 turn these off).
 apply . cranelift-loop-keep.patch
+# A shared i31 is a (shared eq), and fields and elements of type (shared func)
+# and (shared nofunc) can be read.
+apply . wasmtime-shared-abstract-refs.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
