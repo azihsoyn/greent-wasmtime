@@ -1,12 +1,11 @@
-"""Sightglass: computing loops ordered with the next iteration in mind, over 8 code layouts, of which 0 is what greent makes
+"""Sightglass: computing loops in the order in which a CPU could start their instructions (2, 3 or 4 per cycle), over 8 code layouts, of which 0 is what greent makes
 (all code moved, and each function moved by its own amount)."""
 import filecmp, json, math, os, random, statistics as st, subprocess, tempfile, time
 G, SG = os.environ["SGBIN"], os.environ["SIGHTGLASS"] + "/benchmarks/"
 MODEL = subprocess.run("lscpu | grep 'Model name'", shell=True, capture_output=True, text=True).stdout
 CPU = {"SG_CPU": "neoverse_n2"} if "N2" in MODEL else {"SG_CPU": "neoverse_v3"} if "V3" in MODEL else {}
-K = ("LOOP_HEIGHT",)
-on = lambda *names: {**CPU, **{"GREENT_CRANELIFT_" + k: "1" if k in names else "0" for k in K}}
-V = {"off": on(), "off again": on(), "height": on(*K)}
+on = lambda width: {**CPU, "GREENT_CRANELIFT_LIST": str(width)}
+V = {"off": on(0), "off again": on(0), "list 2": on(2), "list 3": on(3), "list 4": on(4)}
 # These use tail calls, which the runner does not enable with LLVM.
 NO_LLVM = ("ocaml", "hoot")
 P, ROUNDS, SHARD = range(int(os.environ.get("LAYOUTS", "8"))), int(os.environ.get("ROUNDS", "5")), int(os.environ.get("SHARD", "1"))

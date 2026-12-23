@@ -204,7 +204,7 @@ jobs:
           git -C vendor/wasmtime-src fetch -q --depth 1 origin 8598c8d3e10ff1e72e32cb9dcedb9a5d5b528938
           git -C vendor/wasmtime-src checkout -q 8598c8d3e10ff1e72e32cb9dcedb9a5d5b528938
           git -C vendor/wasmtime-src apply ../../exp/gap-fit.patch
-          git -C vendor/wasmtime-src apply ../../exp/loop-height.patch
+          git -C vendor/wasmtime-src apply ../../exp/list-order.patch
 
       - name: Build the runners
         if: steps.cpu.outputs.v3 == 'true'

@@ -1,0 +1,124 @@
+diff --git a/cranelift/codegen/src/schedule.rs b/cranelift/codegen/src/schedule.rs
+index 0d62c951..6b7cdbba 100644
+--- a/cranelift/codegen/src/schedule.rs
++++ b/cranelift/codegen/src/schedule.rs
+@@ -163,10 +163,16 @@ pub(crate) fn do_schedule(func: &mut Function, cpu: ScheduleFor) {
+         }
+         // What an instruction uses is never less high than itself, and the
+         // sort is stable, so it stays before the instruction.
+-        for &(step, max_live) in orders {
++        let width = list_width();
++        let by_cycle = (width > 0).then_some((0, MAX_LIVE));
++        for &(step, max_live) in by_cycle.iter().chain(orders) {
+             new.clear();
+-            new.extend_from_slice(body);
+-            new.sort_by_key(|&i| core::cmp::Reverse(height[i] / step));
++            if step == 0 {
++                by_start(func, body, &height, &uses, width, &mut new);
++            } else {
++                new.extend_from_slice(body);
++                new.sort_by_key(|&i| core::cmp::Reverse(height[i] / step));
++            }
+             new.push(end);
+             if live(func, b, &new, &outside, &mut counted) > max_live {
+                 continue;
+@@ -182,6 +188,81 @@ pub(crate) fn do_schedule(func: &mut Function, cpu: ScheduleFor) {
+     }
+ }
+ 
++/// Puts instructions in the order in which a CPU that starts `width` of them
++/// per cycle could start them, the highest first among those that are ready.
++/// So an instruction comes some places after the ones that it waits for.
++fn by_start(
++    func: &Function,
++    body: &[Inst],
++    height: &SecondaryMap<Inst, u32>,
++    uses: &SecondaryMap<Value, u32>,
++    width: u32,
++    order: &mut Vec<Inst>,
++) {
++    use alloc::collections::BinaryHeap;
++    use core::cmp::Reverse;
++    let mut place: SecondaryMap<Inst, u32> = SecondaryMap::new();
++    for (i, &inst) in body.iter().enumerate() {
++        place[inst] = i as u32 + 1;
++    }
++    // For each instruction, the ones that wait for it, and how many it waits for.
++    let mut users: Vec<Vec<usize>> = body.iter().map(|_| Vec::new()).collect();
++    let mut waits: Vec<u32> = body.iter().map(|_| 0).collect();
++    let mut effect = None;
++    for (i, &inst) in body.iter().enumerate() {
++        for v in func.dfg.inst_values(inst) {
++            if let Some(def) = func.dfg.value_def(v).inst()
++                && place[def] != 0
++            {
++                users[place[def] as usize - 1].push(i);
++                waits[i] += 1;
++            }
++        }
++        if !is_pure_for_egraph(func, inst) {
++            if let Some(before) = effect.replace(i) {
++                let before: usize = before;
++                users[before].push(i);
++                waits[i] += 1;
++            }
++        }
++    }
++    let mut start: Vec<u32> = body.iter().map(|_| 0).collect();
++    let mut later: BinaryHeap<Reverse<(u32, usize)>> = BinaryHeap::new();
++    let mut ready: BinaryHeap<(u32, Reverse<usize>)> = BinaryHeap::new();
++    later.extend((0..body.len()).filter(|&i| waits[i] == 0).map(|i| Reverse((0, i))));
++    let (mut cycle, mut started) = (0, 0);
++    loop {
++        while let Some(&Reverse((at, i))) = later.peek()
++            && at <= cycle
++        {
++            later.pop();
++            ready.push((height[body[i]], Reverse(i)));
++        }
++        let Some((_, Reverse(i))) = ready.pop() else {
++            let Some(&Reverse((at, _))) = later.peek() else {
++                break;
++            };
++            (cycle, started) = (at, 0);
++            continue;
++        };
++        order.push(body[i]);
++        let takes = latency(func, body[i], uses);
++        for &user in &users[i] {
++            start[user] = start[user].max(cycle + takes);
++            waits[user] -= 1;
++            if waits[user] == 0 {
++                later.push(Reverse((start[user], user)));
++            }
++        }
++        // What is a part of another instruction takes no place of its own.
++        started += u32::from(takes != 0);
++        if started == width {
++            (cycle, started) = (cycle + 1, 0);
++        }
++    }
++    debug_assert_eq!(order.len(), body.len());
++}
++
+ /// The block that makes a value.
+ fn home(func: &Function, v: Value) -> Option<Block> {
+     match func.dfg.value_def(v) {
+@@ -237,3 +318,17 @@ fn enabled() -> bool {
+ fn enabled() -> bool {
+     true
+ }
++
++/// Prototype: instructions that start per cycle in `by_start`; 0 is off.
++#[cfg(feature = "std")]
++fn list_width() -> u32 {
++    static WIDTH: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
++    *WIDTH.get_or_init(|| {
++        std::env::var("GREENT_CRANELIFT_LIST").map_or(0, |v| v.parse().unwrap_or(0))
++    })
++}
++
++#[cfg(not(feature = "std"))]
++fn list_width() -> u32 {
++    0
++}
