@@ -1901,6 +1901,9 @@ impl<'a> Compiler<'a> {
         if let ast::Expr::Member(m @ ast::MemberExpr { prop: ast::MemberProp::Ident(_), .. }) = &**callee {
             return self.method_call(func, c, m);
         }
+        if let ast::Expr::SuperProp(s) = &**callee {
+            return self.super_method(func, c, s);
+        }
         let named = match &**callee {
             ast::Expr::Ident(i) => {
                 func.binding(&i.sym).is_none()
@@ -2324,6 +2327,12 @@ mod tests {
         fails(
             "class A { constructor(x: number) {} }\nclass B extends A { constructor() {} }",
             "must call `super(...)`",
+        );
+        fails("class A {} class B extends A { m(): void { super.m(); } }", "`A` has no method `m`");
+        fails("class A { m(): void { super.m(); } }", "`super` outside a subclass");
+        fails(
+            "abstract class A { abstract m(): void; } class B extends A { m(): void { super.m(); } }",
+            "`m` has no body in `A`",
         );
         fails(
             "class A { f(): number { return 1; } }\nclass B extends A { f(): boolean { return true; } }",
