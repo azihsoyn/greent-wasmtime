@@ -1,5 +1,5 @@
 diff --git a/cranelift/codegen/src/dominator_tree.rs b/cranelift/codegen/src/dominator_tree.rs
-index b63ad9fe..acbf3a6c 100644
+index b63ad9fe..58f3a3b7 100644
 --- a/cranelift/codegen/src/dominator_tree.rs
 +++ b/cranelift/codegen/src/dominator_tree.rs
 @@ -2,7 +2,7 @@
@@ -11,25 +11,19 @@ index b63ad9fe..acbf3a6c 100644
  use crate::packed_option::PackedOption;
  use crate::timing;
  use alloc::vec::Vec;
-@@ -45,6 +45,17 @@ pub(crate) trait DomTreeGraph {
+@@ -45,6 +45,11 @@ pub(crate) trait DomTreeGraph {
      fn predecessors(&self, block: Block) -> impl Iterator<Item = Block>;
  }
  
-+#[cfg(feature = "std")]
-+fn table_order() -> bool {
-+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-+    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_TABLE_ORDER").is_none_or(|v| v != "0"))
-+}
-+
-+#[cfg(not(feature = "std"))]
-+fn table_order() -> bool {
-+    true
++fn table_order() -> u32 {
++    static ON: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var("GREENT_CRANELIFT_TABLE_ORDER").map_or(1, |v| v.parse().unwrap()))
 +}
 +
  /// The forward control-flow graph, used to compute the standard
  /// `DominatorTree`.
  struct ForwardGraph<'a> {
-@@ -69,7 +80,21 @@ impl DomTreeGraph for ForwardGraph<'_> {
+@@ -69,7 +74,31 @@ impl DomTreeGraph for ForwardGraph<'_> {
          // linear instruction space. This heuristic doesn't have any effect on
          // the computation of dominators, and is purely for other consumers of
          // the postorder we cache here.
@@ -39,16 +33,26 @@ index b63ad9fe..acbf3a6c 100644
 +        // out from last to first. CPUs fetch ahead in address order, so keep
 +        // them in the table's order, with the default (the first successor)
 +        // still last. Off with `GREENT_CRANELIFT_TABLE_ORDER=0`.
-+        let in_order = table_order()
++        // 1: a block that is in the table more than once goes where it is last;
++        // 2: where it is first; 3: like 2, but only for 64 or more entries.
++        let mode = table_order();
++        let in_order = mode != 0
 +            && self.func.layout.last_inst(block).is_some_and(|inst| {
 +                self.func.dfg.insts[inst].opcode() == Opcode::BrTable
-+            });
++            })
++            && (mode != 3 || successors().count() > 64);
 +        let reversed = (!in_order).then(|| successors().rev());
-+        let table = in_order.then(|| successors().skip(1).chain(successors().take(1)));
-+        reversed
-+            .into_iter()
-+            .flatten()
-+            .chain(table.into_iter().flatten())
++        let mut table: Vec<Block> = Vec::new();
++        if in_order {
++            let mut seen = rustc_hash::FxHashSet::default();
++            for b in successors().skip(1) {
++                if mode == 1 || seen.insert(b) {
++                    table.push(b);
++                }
++            }
++            table.extend(successors().take(1));
++        }
++        reversed.into_iter().flatten().chain(table)
      }
  
      fn predecessors(&self, block: Block) -> impl Iterator<Item = Block> {
