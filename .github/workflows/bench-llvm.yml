@@ -85,8 +85,8 @@ jobs:
         if: steps.cpu.outputs.v3 == 'true'
         run: |
           git submodule update --init --depth 1 vendor/wasmtime-src
-          git -C vendor/wasmtime-src fetch -q --depth 1 origin c121027a885c2ba8326fd0b42a5a3f59026bdfb3
-          git -C vendor/wasmtime-src checkout -q c121027a885c2ba8326fd0b42a5a3f59026bdfb3
+          git -C vendor/wasmtime-src fetch -q --depth 1 origin 5281c6a5104a908f456bfe824c86ce2d49233e41
+          git -C vendor/wasmtime-src checkout -q 5281c6a5104a908f456bfe824c86ce2d49233e41
           git -C vendor/wasmtime-src apply ../../exp/gap-fit.patch
 
       - name: Build the runners
@@ -109,16 +109,18 @@ jobs:
           export SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass"
           mkdir -p "$RUNNER_TEMP/prof"
           lscpu | grep 'Model name' | tee "$RUNNER_TEMP/prof/cpu.txt"
-          # switch: a jump through a table of 4096 targets, where Wasmer is faster.
-          w=shootout/shootout-switch.wasm
+          # gcc-loops and siphash: the two left where Wasmer without its non-compliant option is faster.
           if lscpu | grep -q V3; then export SG_CPU=neoverse_v3; else export SG_CPU=neoverse_n2; fi
-          OUT="$RUNNER_TEMP/prof/clock" RUNS=1500 PERF_EVENT="-F 20000 -e cpu-clock:u" python3 exp/prof.py "$w" | tee "$RUNNER_TEMP/prof/clock.log"
-          mkdir -p "$RUNNER_TEMP/prof/wasmer"
-          "$WASMER/bin/wasmer" compile --llvm --disable-non-volatile-memops --compiler-debug-dir "$RUNNER_TEMP/prof/wasmer" \
-            "$SIGHTGLASS/benchmarks/$w" -o "$RUNNER_TEMP/x.wasmu"
-          tar cf "$RUNNER_TEMP/prof/wasmer.tar" -C "$RUNNER_TEMP/prof" wasmer
-          # Only the V3 runners count hardware events.
-          if lscpu | grep -q V3; then ROUNDS=30 python3 exp/counters.py "$w" | tee "$RUNNER_TEMP/prof/counters.log"; fi
+          for w in gcc-loops/benchmark libsodium/libsodium-siphashx24; do
+            n="${w%%/*}"
+            OUT="$RUNNER_TEMP/prof/$n" RUNS=60 PERF_EVENT="-F 20000 -e cpu-clock:u" python3 exp/prof.py "$w.wasm" | tee "$RUNNER_TEMP/prof/$n.log"
+            mkdir -p "$RUNNER_TEMP/prof/wasmer/$n"
+            "$WASMER/bin/wasmer" compile --llvm --disable-non-volatile-memops --compiler-debug-dir "$RUNNER_TEMP/prof/wasmer/$n" \
+              "$SIGHTGLASS/benchmarks/$w.wasm" -o "$RUNNER_TEMP/x.wasmu"
+            # Only the V3 runners count hardware events.
+            if lscpu | grep -q V3; then ROUNDS=10 python3 exp/counters.py "$w.wasm" | tee "$RUNNER_TEMP/prof/$n-counters.log"; fi
+          done
+          tar czf "$RUNNER_TEMP/prof/wasmer.tar" -C "$RUNNER_TEMP/prof" wasmer
 
       - if: steps.cpu.outputs.v3 == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
