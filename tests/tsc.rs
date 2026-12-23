@@ -530,3 +530,27 @@ fn structured_clone_matches_node() {
 fn arrays_are_keys_by_identity() {
     run("array-keys");
 }
+
+/// `node:worker_threads`: errors, exits, ports and shared memory.
+#[test]
+fn workers_match_node() {
+    run("workers");
+}
+
+/// A `Worker` with a file of its own.
+#[test]
+fn worker_files_match_node() {
+    run("worker-file");
+}
+
+/// `for...of` and spreads of an `any`.
+#[test]
+fn any_is_iterated() {
+    run("any-iteration");
+}
+
+/// A function is the same one wherever it goes.
+#[test]
+fn functions_keep_their_identity() {
+    run("function-identity");
+}

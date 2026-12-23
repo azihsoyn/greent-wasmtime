@@ -217,6 +217,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) 
             hashes: false,
             views: false,
             copies: false,
+            workers: 0,
             wanted: RefCell::new(BTreeSet::new()),
             untyped_fields: Vec::new(),
             top_vars: HashMap::new(),
@@ -403,6 +404,8 @@ struct Compiler<'a> {
     views: bool,
     /// Whether `structuredClone` is used.
     copies: bool,
+    /// How many files `new Worker` starts.
+    workers: usize,
     /// The library's classes that types stand for (`records.rs`).
     wanted: RefCell<BTreeSet<String>>,
     /// Fields without a type, whose initializers are to be compiled to find
@@ -680,16 +683,25 @@ impl<'a> Compiler<'a> {
         self.infer_early();
         // Top-level variables are globals; their types come from annotations
         // or from compiling the initializer, in order.
-        let mut start = Func::new("_start", Kind::Plain, Ty::Void);
         let top: Vec<ast::Stmt> = stmts
             .iter()
             .filter(|s| !matches!(s, ast::Stmt::Decl(ast::Decl::Fn(_) | ast::Decl::Class(_) | ast::Decl::TsInterface(_) | ast::Decl::TsTypeAlias(_))))
             .map(|s| (*s).clone())
             .collect();
-        self.begin_body(&mut start, &top);
+        // Those of the program, then those of each file for a `Worker`.
+        let worker = |s: &ast::Stmt| matches!(s, ast::Stmt::Expr(e) if matches!(&*e.expr, ast::Expr::Ident(i) if i.sym.starts_with(modules::WORKER)));
+        let mut parts = top.split(worker);
+        self.workers = top.iter().filter(|s| worker(s)).count();
+        let mut starts = Vec::new();
+        let mut start = Func::new("_start", Kind::Plain, Ty::Void);
+        self.begin_body(&mut start, parts.next().expect("the program's"));
         let mut globals = String::new();
         for s in &stmts {
             match s {
+                s if worker(s) => {
+                    starts.push(std::mem::replace(&mut start, Func::new("_start", Kind::Plain, Ty::Void)));
+                    self.begin_body(&mut start, parts.next().expect("one for each"));
+                }
                 ast::Stmt::Decl(ast::Decl::Fn(_) | ast::Decl::Class(_) | ast::Decl::TsInterface(_) | ast::Decl::TsTypeAlias(_)) => {}
                 ast::Stmt::Decl(ast::Decl::Var(v)) => {
                     for d in &v.decls {
@@ -736,6 +748,8 @@ impl<'a> Compiler<'a> {
                 s => self.stmt(&mut start, s)?,
             }
         }
+        starts.push(start);
+        let mut start = starts.remove(0);
         if self.globals.contains_key(promises::LOOP) {
             self.effect(&mut start, &promises::run(Span::default()))?;
         }
@@ -749,6 +763,9 @@ impl<'a> Compiler<'a> {
         out.push_str(RUNTIME);
         out.push_str("(tag $int_overflow)\n(tag $exc (param anyref))\n");
         out.push_str(&globals);
+        for (k, func) in starts.iter().enumerate() {
+            out.push_str(&self.render("", &format!("worker_{k}"), &[], func));
+        }
         for id in 0..self.classes.len() {
             self.type_env.borrow_mut().push(self.classes[id].env.clone());
             let code = self.class_funcs(id);
@@ -815,6 +832,9 @@ impl<'a> Compiler<'a> {
         out.push_str(&self.view_funcs());
         out.push_str(&self.string_runtime());
         out.push_str(&self.closure_funcs());
+        if out.contains("call $fn_own") {
+            out.push_str(&self.own_function());
+        }
         // Types last: arrays are added as they are met.
         let mut types = self.types();
         if ["$undef", "$Und"].iter().any(|n| out.contains(n) || types.contains(n)) {
@@ -828,7 +848,7 @@ impl<'a> Compiler<'a> {
             out.push_str(promises::SLEEP);
         }
         if self.threaded() {
-            (types, out) = threads::share(&types, &out);
+            (types, out) = threads::share(&types, &out, self.spec.library.contains("__go"));
         }
         let mut out = format!("(module\n{types}{out}");
         if STRING_BASE as usize + self.strings.len() > STRING_LIMIT as usize {
@@ -2604,7 +2624,15 @@ impl<'a> Compiler<'a> {
             if l == Ty::Any {
                 func.emit("ref.cast (ref null eq)");
             }
+            // The same function may be behind different adapters.
+            let own = |t: Ty| matches!(t, Ty::Fn(_));
+            if own(l) {
+                func.emit("call $fn_own");
+            }
             func.code.push_str(&code);
+            if own(r) {
+                func.emit("call $fn_own");
+            }
             if r == Ty::Any {
                 func.emit("ref.cast (ref null eq)");
             }

@@ -80,12 +80,12 @@ const PLACE: &str = "(i32.const (;@;) ";
 impl<'a> Compiler<'a> {
     /// Whether the program starts threads.
     pub(super) fn starts_threads(&self) -> bool {
-        self.spec.library.contains("__go")
+        ["__go", "__startWorker"].iter().any(|f| self.spec.library.contains(*f))
     }
 
     /// Whether it uses what threads need: also a program that only waits.
     pub(super) fn threaded(&self) -> bool {
-        ["__go", "__here", "__Atomics_wait", "__Atomics_notify"].iter().any(|f| self.spec.library.contains(*f))
+        ["__go", "__startWorker", "__here", "__Atomics_wait", "__Atomics_notify"].iter().any(|f| self.spec.library.contains(*f))
     }
 
     /// `__lock(p)` and the like.
@@ -130,6 +130,17 @@ impl<'a> Compiler<'a> {
                 };
                 func.emit(&code);
                 return Ok(Some(ret));
+            }
+            // Runs the statements of the file for a `Worker`.
+            "__runWorker" => {
+                self.impure(func);
+                let k = func.temp(Ty::Int);
+                self.operand32(func, &c.args[0].expr)?;
+                func.emit(&format!("local.set {k}"));
+                for i in 0..self.workers {
+                    func.emit(&format!("local.get {k}\ni32.const {i}\ni32.eq\nif\ncall $worker_{i}\nend"));
+                }
+                return Ok(Some(Ty::Void));
             }
             "__waitFor" => {
                 self.impure(func);
@@ -238,8 +249,9 @@ fn share_types(types: &str) -> String {
     out
 }
 
-/// The module of `types` and `body` (imports first) with threads.
-pub(super) fn share(types: &str, body: &str) -> (String, String) {
+/// The module of `types` and `body` (imports first) with threads. `all`:
+/// whether they share the program's variables, as `go` needs.
+pub(super) fn share(types: &str, body: &str, all: bool) -> (String, String) {
     let mut body = body.replace("(memory (export \"memory\") 1)", "(export \"memory\" (memory 0))");
     // Scratch and output are in the thread's own block.
     while let Some(i) = body.find(PLACE) {
@@ -279,14 +291,21 @@ pub(super) fn share(types: &str, body: &str) -> (String, String) {
             lines.push_str("(global $undef (shared (ref $Und)) (struct.new $Und))\n");
             continue;
         }
+        if let Some((name, rest)) = l.strip_prefix("(global $fo_").and_then(|r| r.split_once(" (ref ")) {
+            lines.push_str(&format!("(global $fo_{name} (shared (ref {}", rest.replacen(')', "))", 1)));
+            continue;
+        }
         if l.starts_with("global.set $lit") {
             lines.push_str("atomic.fence\n");
         }
         match l.strip_prefix("(global $g_").and_then(|r| r.split_once(" (mut ")) {
-            Some((name, rest)) if !name.starts_with("__") || name.starts_with(SHARED) => {
+            Some((name, rest)) if (all && !name.starts_with("__") && !name.contains(super::modules::OWN)) || name.starts_with(SHARED) => {
                 lines.push_str(&format!("(global $g_{name} (shared mut {rest}"));
             }
-            _ => lines.push_str(l),
+            // Each thread's own: greent needs a constant for it to start with.
+            // The declaration stores the real one.
+            Some(_) => lines.push_str(&l.replace("(global.get $undef)", "(ref.null none)")),
+            None => lines.push_str(l),
         }
     }
     let mut body = lines;

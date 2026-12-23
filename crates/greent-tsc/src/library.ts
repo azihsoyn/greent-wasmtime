@@ -2433,6 +2433,29 @@ function __Object_assign<V>(to: Record<string, V>, ...from: Record<string, V>[])
   return to;
 }
 
+// What `for (const v of x)` goes through for an `any`, as it is now.
+function __itemsOf(x: unknown): unknown[] {
+  const out: unknown[] = [];
+  if (typeof x === "string") { for (const c of x) out.push(c); return out; }
+  const items = __ownItems(x), name = __typeName(x);
+  if (__kind(items) === 6) {
+    const n = __size(items);
+    for (let i = 0; i < n; i++) out.push(__valueAt(items, i));
+    return out;
+  }
+  if (name !== "Map" && name !== "Set") throw new TypeError("object is not iterable");
+  const table = __valueAt(x, 0), keys = __valueAt(table, 0), hashes = __valueAt(table, 1), n = __size(keys);
+  const values = name === "Map" ? __valueAt(x, 1) : null;
+  for (let i = 0; i < n; i++) {
+    const hash = __valueAt(hashes, i);
+    if (typeof hash === "number" && hash < 0) continue;
+    const key = __valueAt(keys, i);
+    if (values === null) out.push(key);
+    else { const pair: unknown[] = [key, __valueAt(values, i)]; out.push(pair); }
+  }
+  return out;
+}
+
 // `x.key` for an `any`.
 function __property(x: unknown, key: string): unknown {
   const kind = __kind(x);
@@ -2889,6 +2912,17 @@ class __Loop {
   }
 
   run(): void { while (this.step()) {} }
+
+  // Forgets all that is left to do.
+  clear(): void {
+    this.jobs = [];
+    this.at = 0;
+    this.round = [];
+    this.soon = [];
+    this.timers = [];
+    this.rejected = [];
+    this.waiting = 0;
+  }
 }
 const __loop: __Loop = new __Loop();
 
@@ -2897,6 +2931,8 @@ const __loop: __Loop = new __Loop();
 class __Shared {
   // What the threads that start now are for.
   starting: (() => void)[] = [];
+  // The last `threadId`.
+  ids: number = 0;
 }
 const __sharedState: __Shared = new __Shared();
 
@@ -4726,6 +4762,234 @@ function __uncaughtValue(e: unknown): void {
   __wasi_proc_exit(1);
 }
 
+// --- `node:worker_threads`. The statements of a worker's file run on a
+// thread of its own, which has its own variables.
+
+class __Listener {
+  event: string;
+  f: (x: any) => void;
+  once: boolean;
+  constructor(event: string, f: (x: any) => void, once: boolean) { this.event = event; this.f = f; this.once = once; }
+}
+
+class __Emitter {
+  __listeners: __Listener[] = [];
+  on(event: string, f: (x: any) => void): void { this.__listeners.push(new __Listener(event, f, false)); this.__changed(); }
+  addListener(event: string, f: (x: any) => void): void { this.on(event, f); }
+  once(event: string, f: (x: any) => void): void { this.__listeners.push(new __Listener(event, f, true)); this.__changed(); }
+  off(event: string, f: (x: any) => void): void {
+    const i = this.__listeners.findIndex((l) => l.event === event && l.f === f);
+    if (i >= 0) this.__listeners = this.__listeners.filter((_, k) => k !== i);
+    this.__changed();
+  }
+  removeListener(event: string, f: (x: any) => void): void { this.off(event, f); }
+  removeAllListeners(event?: string): void {
+    this.__listeners = this.__listeners.filter((l) => event !== undefined && l.event !== event);
+    this.__changed();
+  }
+  listenerCount(event: string): number { return this.__listeners.filter((l) => l.event === event).length; }
+  emit(event: string, x?: any): boolean {
+    let any = false;
+    for (const l of this.__listeners.filter((l) => l.event === event)) {
+      if (l.once) this.__listeners = this.__listeners.filter((o) => o !== l);
+      any = true;
+      l.f(x);
+    }
+    if (any) this.__changed();
+    return any;
+  }
+  // The listeners are others now.
+  __changed(): void {}
+}
+
+class MessagePort extends __Emitter {
+  __peer: MessagePort | null = null;
+  __queue: unknown[] = [];
+  __first: number = 0;
+  // Of the thread that listens.
+  __home: __Inbox | null = null;
+  __closed: boolean = false;
+  // Whether its thread waits for it, and whether it should.
+  __kept: boolean = false;
+  __keep: boolean = true;
+
+  postMessage(value: any, transfer?: unknown[]): void {
+    const copy = __structuredClone<unknown>(value, { transfer });
+    const to = this.__peer;
+    if (to === null || to.__closed) return;
+    __lock(220);
+    to.__queue.push(copy);
+    const home = to.__home;
+    __unlock(220);
+    if (home !== null) home.post(() => to.__deliver());
+  }
+  // The next message, or null.
+  __next(): { message: any } | null {
+    __lock(220);
+    const queue = this.__queue, at = this.__first;
+    if (at >= queue.length) { __unlock(220); return null; }
+    const message = queue[at];
+    queue[at] = undefined;
+    this.__first++;
+    if (at >= 32 && at * 2 >= queue.length) {
+      this.__queue = queue.slice(at + 1);
+      this.__first = 0;
+    }
+    __unlock(220);
+    return { message };
+  }
+  __deliver(): void {
+    if (this.__closed) return;
+    const m = this.__next();
+    if (m !== null) this.emit("message", m.message);
+  }
+  start(): void {
+    if (this.__home !== null || this.__closed) return;
+    __lock(220);
+    this.__home = __here();
+    const n = this.__queue.length - this.__first;
+    __unlock(220);
+    for (let i = 0; i < n; i++) __loop.add(() => this.__deliver());
+  }
+  __changed(): void {
+    const listens = !this.__closed && this.listenerCount("message") > 0;
+    if (listens) this.start();
+    this.__hold(listens && this.__keep);
+  }
+  __hold(kept: boolean): void {
+    if (kept === this.__kept) return;
+    this.__kept = kept;
+    __loop.waiting += kept ? 1 : -1;
+  }
+  ref(): void { this.__keep = true; this.__changed(); }
+  unref(): void { this.__keep = false; this.__changed(); }
+  __end(): void {
+    if (this.__closed) return;
+    this.__closed = true;
+    this.__hold(false);
+    this.emit("close");
+  }
+  close(): void {
+    const peer = this.__peer;
+    __loop.add(() => this.__end());
+    if (peer === null) return;
+    const home = peer.__home;
+    if (home === null) peer.__closed = true;
+    else home.post(() => peer.__end());
+  }
+}
+
+class MessageChannel {
+  port1: MessagePort = new MessagePort();
+  port2: MessagePort = new MessagePort();
+  constructor() {
+    this.port1.__peer = this.port2;
+    this.port2.__peer = this.port1;
+  }
+}
+
+function __receiveMessageOnPort(port: MessagePort): { message: any } | undefined {
+  const m = port.__next();
+  return m === null ? undefined : m;
+}
+
+// What a thread is: 0 is the main one, others are `Worker`s.
+class __Self {
+  id: number = 0;
+  code: number = 0;
+  port: MessagePort | null = null;
+  data: unknown = null;
+}
+const __self: __Self = new __Self();
+
+// `process.exit()` in a worker.
+class __ThreadExit {
+  code: number;
+  constructor(code: number) { this.code = code; }
+}
+
+interface WorkerOptions { workerData?: any; name?: string; transferList?: unknown[]; }
+
+class Worker extends __Emitter {
+  threadId: number;
+  __port: MessagePort;
+  __inbox: __Inbox | null = null;
+  __stopped: boolean = false;
+  __code: number | null = null;
+  __kept: boolean = true;
+
+  constructor(file: number, options?: WorkerOptions) {
+    super();
+    const both = new MessageChannel();
+    this.__port = both.port1;
+    this.__port.unref();
+    this.__port.on("message", (x) => { this.emit("message", x); });
+    const data: unknown = options === undefined ? undefined : __structuredClone<unknown>(options.workerData, { transfer: options.transferList });
+    __lock(220);
+    this.threadId = ++__sharedState.ids;
+    __unlock(220);
+    __loop.waiting++;
+    __startWorker(file, this, both.port2, data);
+  }
+  postMessage(value: any, transfer?: unknown[]): void { this.__port.postMessage(value, transfer); }
+  // The thread ends when it next waits or takes a job.
+  terminate(): Promise<number> {
+    __lock(220);
+    this.__stopped = true;
+    const inbox = this.__inbox;
+    __unlock(220);
+    if (inbox !== null) inbox.post(() => { throw new __ThreadExit(1); });
+    return new Promise<number>((resolve) => {
+      if (this.__code !== null) resolve(this.__code);
+      else this.once("exit", (code: number) => resolve(code));
+    });
+  }
+  ref(): void { if (!this.__kept && this.__code === null) { this.__kept = true; __loop.waiting++; } }
+  unref(): void { if (this.__kept && this.__code === null) { this.__kept = false; __loop.waiting--; } }
+  __failed(e: unknown): void { if (!this.emit("error", e)) throw e; }
+  __ended(code: number): void {
+    this.__code = code;
+    this.threadId = -1;
+    if (this.__kept) __loop.waiting--;
+    this.__port.__end();
+    this.emit("exit", code);
+  }
+}
+
+function __startWorker(file: number, worker: Worker, port: MessagePort, data: unknown): void {
+  const home = __inbox, id = worker.threadId;
+  __lock(220);
+  __sharedState.starting.push(() => {
+    __self.id = id;
+    __self.port = port;
+    __self.data = data;
+    __lock(220);
+    worker.__inbox = __inbox;
+    const stopped = worker.__stopped;
+    __unlock(220);
+    let code = 1;
+    if (!stopped) {
+      home.post(() => { worker.emit("online"); });
+      try {
+        __runWorker(file);
+        __loop.run();
+        code = __self.code;
+      } catch (e) {
+        if (e instanceof __ThreadExit) code = e.code;
+        else {
+          let error: unknown = e;
+          try { error = __structuredClone<unknown>(e); } catch (_) { error = new Error(String(e)); }
+          home.post(() => worker.__failed(error));
+        }
+      }
+    }
+    __loop.clear();
+    home.post(() => worker.__ended(code));
+  });
+  __unlock(220);
+  if (__start() < 0) throw new Error("cannot start a thread");
+}
+
 // --- `Date`. The local time is UTC.
 
 // The days from 1970-01-01 to the first of month `m` (0 is January) of `y`.
@@ -5092,6 +5356,7 @@ function __copyAll(x: unknown, made: __Copies): unknown {
   if (kind === 7) {
     const name = __typeName(x);
     if (name === "SharedArrayBuffer") return x;
+    if (name === "MessagePort") throw new DOMException("Object that needs transfer was found in message but not listed in transferList", "DataCloneError");
     if (name === "Promise" || name === "WeakMap" || name === "WeakSet") __notCloned("#<" + name + ">");
     // Views of shared memory stay views of it.
     const of = x instanceof __Typed ? __fieldOf(x, "made") : undefined;

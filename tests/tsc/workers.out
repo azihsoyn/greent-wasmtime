@@ -1,0 +1,10 @@
+1 [ 'RangeError from the worker true' ]
+3 4
+rejected
+1
+1 
+0 [ 'hello!', 'b', 'c' ]
+100000
+{ message: { a: [ 1, [Map] ] } } undefined
+DataCloneError
+5

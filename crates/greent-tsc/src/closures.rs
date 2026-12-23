@@ -218,6 +218,17 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// `$fn_own`: the function that adapters are around, or itself.
+    pub(super) fn own_function(&self) -> String {
+        let mut out = String::from("(func $fn_own (param $f eqref) (result eqref)\n(loop $next\n");
+        for (w, g) in self.adapters.borrow().iter() {
+            let t = format!("$AD_{w}_{g}");
+            let _ = writeln!(out, "(if (ref.test (ref {t}) (local.get $f)) (then (local.set $f (struct.get {t} 1 (ref.cast (ref {t}) (local.get $f)))) (br $next)))");
+        }
+        out.push_str(")\nlocal.get $f)\n");
+        out
+    }
+
     /// The cell type for variables of type `ty`.
     pub(super) fn box_type(&self, ty: Ty) -> usize {
         let mut boxes = self.boxes.borrow_mut();
@@ -533,11 +544,13 @@ impl<'a> Compiler<'a> {
             }
             let target = if self.int_version(name) { "w" } else { "f" };
             let _ = writeln!(out, "call ${target}_{name})");
+            // One object, so that `f === f`.
+            let number = self.fn_number(wrapper);
+            let _ = writeln!(out, "(global $fo_{name} (ref $FN{f}) (struct.new $FN{f} (i32.const {number})))");
             self.lifted.push(out);
         }
         self.impure(func);
-        let number = self.fn_number(wrapper);
-        func.emit(&format!("i32.const {number}\nstruct.new $FN{f}"));
+        func.emit(&format!("global.get $fo_{name}"));
         Ty::Fn(f)
     }
 
