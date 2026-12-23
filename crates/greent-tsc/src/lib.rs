@@ -298,7 +298,12 @@ const I32: (i64, i64) = (i32::MIN as i64, i32::MAX as i64);
 
 /// The WebAssembly binary for `source`.
 pub fn compile(filename: &str, source: &str) -> Result<Vec<u8>, String> {
-    let text = compile_to_wat(filename, source)?;
+    compile_with(filename, source, &|path| std::fs::read_to_string(path).ok())
+}
+
+/// As `compile`, with `load` reading what it imports.
+pub fn compile_with(filename: &str, source: &str, load: Load) -> Result<Vec<u8>, String> {
+    let text = compile_to_wat_with(filename, source, load)?;
     let wasm = wat::parse_str(&text).map_err(|e| format!("{filename}: the generated module is invalid: {e}"))?;
     wasmparser::Validator::new()
         .validate_all(&wasm)

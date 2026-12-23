@@ -15,6 +15,8 @@ mod serve;
 use greent_wasi::WasiCtxBuilder;
 use greent_wasmtime::embed::{DEFAULT_TICK, ExecutorKind, Options, Program};
 use greent_wasmtime::runtime;
+#[cfg(feature = "tsc")]
+use greent_wasmtime::typed_ts;
 
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -31,14 +33,15 @@ const DEFAULT_EVENT_INTERVAL: u32 = 1024;
 /// Set GREENT_DUMP_ADDRS=<path> to write every traced address (one hex per line).
 const DUMP_ADDRS_ENV: &str = "GREENT_DUMP_ADDRS";
 const LISTEN_BACKLOG: i32 = 4096;
-const USAGE: &str = "usage: greent [OPTIONS] <guest.wasm|guest.wat> [guest args...]";
+const USAGE: &str = "usage: greent [OPTIONS] <guest.wasm|guest.wat|app.ts> [guest args...]";
 const HELP: &str = "\
 Runs a WebAssembly program with WASI preview 1, scheduling its threads
 (wasi-threads) as M:N green threads. A component (WASI 0.2 or 0.3) runs on one
 thread with Wasmtime's WASI; --dir, --env, the network options and the guest
-arguments apply to it.
+arguments apply to it. A TypeScript program (.ts or .mts) is compiled to
+WebAssembly by its types first; it does not run as untyped JavaScript.
 
-usage: greent [OPTIONS] <guest.wasm|guest.wat> [guest args...]
+usage: greent [OPTIONS] <guest.wasm|guest.wat|app.ts> [guest args...]
        greent serve [OPTIONS] <component>   (a wasi:http server; greent serve --help)
 
 Options:
@@ -410,6 +413,16 @@ fn lower_priority() {
     }
 }
 
+/// The guest's module; that of a TypeScript program is compiled from it.
+fn read_guest(path: &str, options: &Options) -> wasmtime::Result<Vec<u8>> {
+    #[cfg(feature = "tsc")]
+    if typed_ts::is_typescript(path) {
+        return typed_ts::compile(path, options.cache).map_err(wasmtime::Error::msg);
+    }
+    let _ = options;
+    std::fs::read(path).map_err(|e| wasmtime::Error::msg(format!("cannot read {path}: {e}")))
+}
+
 fn main() -> wasmtime::Result<()> {
     #[cfg(feature = "components")]
     if std::env::args().nth(1).as_deref() == Some("serve") {
@@ -421,8 +434,8 @@ fn main() -> wasmtime::Result<()> {
         let path = std::env::args().nth(2).ok_or_else(|| usage_error("__tier needs the guest's path"))?;
         lower_priority();
         wait_for_run();
-        let source = std::fs::read(&path)?;
-        return Program::tier_up(&Options::from_env()?, &source);
+        let options = Options::from_env()?;
+        return Program::tier_up(&options, &read_guest(&path, &options)?);
     }
     let Some(args) = parse_args()? else { return Ok(()) };
     raise_fd_limit();
@@ -433,7 +446,7 @@ fn main() -> wasmtime::Result<()> {
     if let Some(n) = args.max_threads {
         options.tuning.max_threads = n;
     }
-    let source = std::fs::read(&args.path).map_err(|e| wasmtime::Error::msg(format!("cannot read {}: {e}", args.path)))?;
+    let source = read_guest(&args.path, &options)?;
     #[cfg(feature = "components")]
     {
         // A binary is returned as it is; only text is parsed here.

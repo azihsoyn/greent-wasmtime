@@ -540,6 +540,12 @@ impl Drop for TierLock {
     }
 }
 
+/// Where greent keeps what it compiled.
+#[cfg(feature = "cache")]
+pub(crate) fn cache_dir() -> Option<std::path::PathBuf> {
+    Some(wasmtime::Cache::from_file(None).ok()?.directory().join("greent-modules"))
+}
+
 #[cfg(feature = "cache")]
 struct CachedModule {
     dir: std::path::PathBuf,
@@ -551,7 +557,7 @@ struct CachedModule {
 impl CachedModule {
     fn find(wasm: &[u8], shared_structs: bool) -> Option<CachedModule> {
         use sha2::Digest;
-        let dir = wasmtime::Cache::from_file(None).ok()?.directory().join("greent-modules");
+        let dir = cache_dir()?;
         let mut key = sha2::Sha256::new();
         key.update(env!("GREENT_SOURCE_HASH"));
         key.update([u8::from(shared_structs)]);
@@ -670,7 +676,8 @@ fn trim_cache(dir: &std::path::Path, limit: u64) {
         let key = stem.split('-').next().unwrap_or(stem).to_string();
         let module = modules.entry(key).or_insert((std::time::UNIX_EPOCH, 0, Vec::new()));
         match path.extension().and_then(|e| e.to_str()) {
-            Some("analysis") => module.0 = meta.modified().unwrap_or(std::time::UNIX_EPOCH),
+            // `tsc`: a module compiled from TypeScript (`typed_ts.rs`).
+            Some("analysis" | "tsc") => module.0 = meta.modified().unwrap_or(std::time::UNIX_EPOCH),
             Some("cwasm" | "notier") => {}
             _ => continue,
         }

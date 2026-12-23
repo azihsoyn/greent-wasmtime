@@ -372,3 +372,29 @@ fn random_regexps_match_node() {
 fn optional_narrowing_matches_node() {
     run("optional-narrowing");
 }
+
+/// `greent app.ts`: compiles the program and what it imports, again after an
+/// import has changed; mistakes are errors with their place.
+#[test]
+fn greent_runs_typescript() {
+    let dir = std::env::temp_dir().join(format!("greent-app-ts-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let main = dir.join("main.ts");
+    std::fs::write(&main, "import { twice } from \"./lib\";\nconsole.log(twice(21));\n").unwrap();
+    let lib = |body: &str| std::fs::write(dir.join("lib.ts"), format!("export function twice(x: number): number {{ return {body}; }}\n")).unwrap();
+    let greent = |file: &Path| Command::new(env!("CARGO_BIN_EXE_greent")).arg("--workers").arg("1").arg(file).output().unwrap();
+    // The second run finds the module in the cache.
+    lib("x * 2");
+    for _ in 0..2 {
+        let out = greent(&main);
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "42\n", "{}", String::from_utf8_lossy(&out.stderr));
+    }
+    lib("x + x + 1");
+    assert_eq!(String::from_utf8_lossy(&greent(&main).stdout), "43\n");
+    std::fs::write(&main, "const x: number = \"a\";\n").unwrap();
+    let out = greent(&main);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("main.ts:1:19: expected number, found string"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
