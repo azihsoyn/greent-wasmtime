@@ -1,12 +1,12 @@
-"""Sightglass: fewer instructions in hashset's loops, five changes, with the order for the CPU, over 8 code layouts, of which 0 is what greent makes
+"""Sightglass: the targets of a br_table laid out in the order of the table, over 8 code layouts, of which 0 is what greent makes
 (all code moved, and each function moved by its own amount)."""
 import filecmp, json, math, os, random, statistics as st, subprocess, tempfile, time
 G, SG = os.environ["SGBIN"], os.environ["SIGHTGLASS"] + "/benchmarks/"
 MODEL = subprocess.run("lscpu | grep 'Model name'", shell=True, capture_output=True, text=True).stdout
 CPU = {"SG_CPU": "neoverse_n2"} if "N2" in MODEL else {"SG_CPU": "neoverse_v3"} if "V3" in MODEL else {}
-K = ("EARLY_USES", "BACK_BRANCH", "REGALLOC_TRIM", "KEEP_IN_LOOP", "THREAD_SELECT")
+K = ("TABLE_ORDER",)
 on = lambda *names: {**CPU, **{"GREENT_CRANELIFT_" + k: "1" if k in names else "0" for k in K}}
-V = {"off": on(), "off again": on(), "select": on("THREAD_SELECT"), "trim": on("REGALLOC_TRIM"), "select, trim": on("THREAD_SELECT", "REGALLOC_TRIM"), "all": on("EARLY_USES", "REGALLOC_TRIM", "KEEP_IN_LOOP", "THREAD_SELECT")}
+V = {"off": on(), "off again": on(), "table order": on("TABLE_ORDER")}
 # These use tail calls, which the runner does not enable with LLVM.
 NO_LLVM = ("ocaml", "hoot")
 P, ROUNDS, SHARD = range(int(os.environ.get("LAYOUTS", "8"))), int(os.environ.get("ROUNDS", "5")), int(os.environ.get("SHARD", "1"))

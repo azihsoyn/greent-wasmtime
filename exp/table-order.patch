@@ -1,0 +1,54 @@
+diff --git a/cranelift/codegen/src/dominator_tree.rs b/cranelift/codegen/src/dominator_tree.rs
+index b63ad9fe..acbf3a6c 100644
+--- a/cranelift/codegen/src/dominator_tree.rs
++++ b/cranelift/codegen/src/dominator_tree.rs
+@@ -2,7 +2,7 @@
+ 
+ use crate::entity::SecondaryMap;
+ use crate::flowgraph::{BlockPredecessor, ControlFlowGraph};
+-use crate::ir::{Block, Function, Layout, ProgramPoint};
++use crate::ir::{Block, Function, Layout, Opcode, ProgramPoint};
+ use crate::packed_option::PackedOption;
+ use crate::timing;
+ use alloc::vec::Vec;
+@@ -45,6 +45,17 @@ pub(crate) trait DomTreeGraph {
+     fn predecessors(&self, block: Block) -> impl Iterator<Item = Block>;
+ }
+ 
++#[cfg(feature = "std")]
++fn table_order() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_TABLE_ORDER").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn table_order() -> bool {
++    true
++}
++
+ /// The forward control-flow graph, used to compute the standard
+ /// `DominatorTree`.
+ struct ForwardGraph<'a> {
+@@ -69,7 +80,21 @@ impl DomTreeGraph for ForwardGraph<'_> {
+         // linear instruction space. This heuristic doesn't have any effect on
+         // the computation of dominators, and is purely for other consumers of
+         // the postorder we cache here.
+-        self.func.block_successors(block).rev()
++        let successors = || self.func.block_successors(block);
++        // greent patch: except for a `br_table`, whose targets this would lay
++        // out from last to first. CPUs fetch ahead in address order, so keep
++        // them in the table's order, with the default (the first successor)
++        // still last. Off with `GREENT_CRANELIFT_TABLE_ORDER=0`.
++        let in_order = table_order()
++            && self.func.layout.last_inst(block).is_some_and(|inst| {
++                self.func.dfg.insts[inst].opcode() == Opcode::BrTable
++            });
++        let reversed = (!in_order).then(|| successors().rev());
++        let table = in_order.then(|| successors().skip(1).chain(successors().take(1)));
++        reversed
++            .into_iter()
++            .flatten()
++            .chain(table.into_iter().flatten())
+     }
+ 
+     fn predecessors(&self, block: Block) -> impl Iterator<Item = Block> {
