@@ -203,3 +203,16 @@ fn interfaces_match_node() {
 fn array_methods_match_node() {
     run("array-methods");
 }
+
+/// Destructuring, defaults of parameters and functions in functions.
+#[test]
+fn destructuring_matches_node() {
+    run("destructuring");
+}
+
+/// Static members, parameter properties and enums. Node only removes types,
+/// so the expected output is from `tsc --target es2022`, then Node.
+#[test]
+fn class_members_match_node() {
+    run("class-members");
+}

@@ -34,6 +34,7 @@ use swc_ecma_ast as ast;
 
 mod classes;
 mod closures;
+mod desugar;
 mod exceptions;
 mod flow;
 mod generics;
@@ -2694,7 +2695,9 @@ mod tests {
         fails("let s = 'x'.padStart(3);", "string has no method `padStart` yet");
         fails("let s = 'x' + [1];", "cannot be turned into a string yet");
         fails("missing();", "`missing` is not a function");
-        fails("const k = 1;\nfunction f(x: number = k): number { return x; }", "a parameter default cannot use variables yet");
+        fails("const { x, ...rest } = { x: 1, y: 2 };", "`...` in an object pattern is not supported yet");
+        fails("class A { static get x(): number { return 1; } }", "static getters and setters are not supported yet");
+        fails("const k = 1;\nenum E { A = k }", "the value of an enum's member must be a constant");
         fails("function f(a: number, b: number = 1): number { return a + b; }\nf();", "`f` takes 1 to 2 arguments");
         fails("function none<T>(): T[] { return []; }\nnone();", "cannot infer `T` of `none`");
         fails("function id<T>(x: T): T { return x; }\nid<number, string>(1);", "`id` takes 1 type argument");
