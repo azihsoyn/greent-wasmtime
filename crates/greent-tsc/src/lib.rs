@@ -3684,7 +3684,7 @@ mod tests {
         fails("interface P { k: \"a\"; }\nconst p: P = { k: \"b\" };", "this is not a value of `k` of `P`");
         fails("interface P extends P { x: number; }", "`P` extends itself");
         fails("type T = T | null;\nlet t: T;", "`T` stands for itself");
-        fails("let s = 'x'.normalize();", "string has no method `normalize` yet");
+        fails("let s = 'x'.anchor();", "string has no method `anchor` yet");
         fails("missing();", "`missing` is not a function");
         fails("const p = { x: 1 };\ndelete p.x;", "`delete` is only supported on records yet");
         fails("const p = { x: 1 };\nlet r: Record<string, number> = p;", "expected Record<string, number>");

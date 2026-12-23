@@ -1,0 +1,8 @@
+Tag Tag
+[object Tag]
+[object Q]
+[object Lit]
+B [Tag] {} [object Tag] [object Lit] {"a":1} [ 'a' ]
+[object G]
+[object Tag] [object Tag] A [Tag] {} [object Tag] [object Array]
+B { x: 1 } [ B { x: 1 } ] [object Object] {}

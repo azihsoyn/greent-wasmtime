@@ -754,6 +754,13 @@ impl Joiner<'_> {
                 });
                 library_text = super::primitives::library(&library_text, &primitives, &format!("{NAMED}{at}"));
             }
+            if super::primitives::tags(&scripts) {
+                let at = methods.iter().position(|m| m == super::primitives::TAG).unwrap_or_else(|| {
+                    methods.push(super::primitives::TAG.into());
+                    methods.len() - 1
+                });
+                library_text = super::primitives::tagged(&library_text, &format!("{NAMED}{at}"));
+            }
             let mut names = Idents::default();
             scripts.iter().for_each(|s| s.visit_with(&mut names));
             wanted = names.0;
@@ -787,7 +794,7 @@ impl Joiner<'_> {
         body.iter().for_each(|i| i.visit_with(&mut props));
         props.0.extend(methods.iter().cloned());
         let mut items: Vec<(HashSet<String>, HashSet<String>, bool, ast::ModuleItem)> = Vec::new();
-        for item in self.parse("library.ts", format!("{library_text}{}{}", super::typed::library(&wanted), case_tables()))?.body {
+        for item in self.parse("library.ts", format!("{library_text}{}{}{}", super::typed::library(&wanted), case_tables(), if props.0.contains("normalize") { normal_tables() } else { String::new() }))?.body {
             let mut item = item;
             if !methods.is_empty() {
                 item.visit_mut_with(&mut NamedMethods(&methods));
@@ -937,6 +944,47 @@ fn case_tables() -> String {
         format!("function __{name}From(): string {{ return \"{from}\"; }}\nfunction __{name}To(): string {{ return \"{to}\"; }}\n")
     }
     table("upper", |c| c.to_uppercase().collect()) + &table("lower", |c| c.to_lowercase().collect())
+}
+
+/// What `normalize` needs: the parts of characters, canonical ones and
+/// others, the pairs that become one, and the classes of marks. Hangul is
+/// computed.
+fn normal_tables() -> String {
+    use icu_normalizer::properties::{CanonicalCombiningClassMap, CanonicalComposition, CanonicalDecomposition, Decomposed};
+    let (canonical, compatible) = (icu_normalizer::DecomposingNormalizer::new_nfd(), icu_normalizer::DecomposingNormalizer::new_nfkd());
+    let (parts, whole, classes) = (CanonicalDecomposition::new(), CanonicalComposition::new(), CanonicalCombiningClassMap::new());
+    let (mut from, mut to, mut from_k, mut to_k) = (String::new(), String::new(), String::new(), String::new());
+    let (mut pairs, mut made, mut marks, mut orders) = (String::new(), String::new(), String::new(), String::new());
+    for c in (0x80..0x30000).filter_map(char::from_u32).filter(|c| !('\u{AC00}'..='\u{D7A3}').contains(c)) {
+        let s = c.to_string();
+        let (d, k) = (canonical.normalize(&s), compatible.normalize(&s));
+        if d != s {
+            from.push(c);
+            to.push_str(&d);
+            to.push(',');
+        }
+        if k != d {
+            from_k.push(c);
+            to_k.push_str(&k);
+            // No character has U+FFFF, and some have a comma, among their parts.
+            to_k.push('\u{FFFF}');
+        }
+        if let Decomposed::Expansion(a, b) = parts.decompose(c) {
+            if whole.compose(a, b) == Some(c) {
+                pairs.extend([a, b]);
+                made.push(c);
+            }
+        }
+        let class = classes.get_u8(c);
+        if class != 0 {
+            marks.push(c);
+            orders.push(char::from_u32(0x100 + class as u32).expect("a character"));
+        }
+    }
+    [("From", from), ("To", to), ("FromK", from_k), ("ToK", to_k), ("Pairs", pairs), ("Made", made), ("Marks", marks), ("Orders", orders)]
+        .iter()
+        .map(|(name, text)| format!("function __normal{name}(): string {{ return \"{}\"; }}\n", text.replace('\\', "\\\\").replace('"', "\\\"")))
+        .collect()
 }
 
 /// Gives `new Worker(file)` the number of the file.

@@ -66,7 +66,7 @@ impl VisitMut for Symbols {
     fn visit_mut_prop_name(&mut self, p: &mut ast::PropName) {
         if let ast::PropName::Computed(c) = p {
             // What the language does with the others is missing.
-            if let Some((_, name)) = known(&c.expr).filter(|k| k.0.starts_with(KEY) && !(self.javascript && k.0 == super::primitives::TO_PRIMITIVE)) {
+            if let Some((_, name)) = known(&c.expr).filter(|k| k.0.starts_with(KEY) && !(self.javascript && [super::primitives::TO_PRIMITIVE, super::primitives::TAG].contains(&&*k.0))) {
                 self.error.get_or_insert((c.span, format!("`{name}` is not supported yet")));
             }
             if let Some(k) = self.key(&c.expr) {
