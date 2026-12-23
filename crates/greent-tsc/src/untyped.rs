@@ -82,11 +82,13 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     top.extend(infer.shapes().iter().map(|s| s.1.to_string()));
     let mut classes = Classes::default();
     files.iter().for_each(|f| f.visit_with(&mut classes));
+    let line = classes.0.iter().filter_map(|(c, k)| Some((c.clone(), k.0.clone()?))).collect();
     let mut types = Types { infer, top, classes: classes.0 };
     let shapes = types.shapes();
     for f in files.iter_mut() {
         types.vars(&[], f);
         f.visit_mut_with(&mut types);
+        f.visit_mut_with(&mut Parents(&line));
     }
     if let Some(f) = files.first_mut() {
         f.extend(shapes);
@@ -1027,6 +1029,69 @@ impl VisitMut for Made<'_> {
     }
     fn visit_mut_function(&mut self, _: &mut ast::Function) {}
     fn visit_mut_class(&mut self, _: &mut ast::Class) {}
+}
+
+/// `extends Map` as `extends Map<any, any>`. What overrides a method of `Map`
+/// or `Set` gets its types. Has the parents of classes.
+struct Parents<'a>(&'a HashMap<String, String>);
+
+/// The types of the arguments of a method of `Map` or `Set`, which are any,
+/// and of its result.
+fn overridden(of: &str, method: &str, span: Span) -> Option<(usize, Box<ast::TsType>)> {
+    use ast::TsKeywordTypeKind as K;
+    let any = || keyword(K::TsAnyKeyword, span);
+    let own = |n: usize| {
+        let params = Some(Box::new(ast::TsTypeParamInstantiation { span, params: (0..n).map(|_| any()).collect() }));
+        let type_name = ast::TsEntityName::Ident(ast::Ident::new_no_ctxt(of.into(), span));
+        Box::new(ast::TsType::TsTypeRef(ast::TsTypeRef { span, type_name, type_params: params }))
+    };
+    Some(match (of, method) {
+        ("Map", "get") => (1, any()),
+        ("Map", "set") => (2, own(2)),
+        ("Set", "add") => (1, own(1)),
+        ("Map" | "Set", "has" | "delete") => (1, keyword(K::TsBooleanKeyword, span)),
+        ("Map" | "Set", "clear") => (0, keyword(K::TsVoidKeyword, span)),
+        _ => return None,
+    })
+}
+
+impl VisitMut for Parents<'_> {
+    fn visit_mut_class(&mut self, c: &mut ast::Class) {
+        c.visit_mut_children_with(self);
+        let Some(ast::Expr::Ident(i)) = c.super_class.as_deref() else { return };
+        let mut root = &*i.sym;
+        for _ in 0..1000 {
+            match self.0.get(root) {
+                Some(p) => root = p,
+                None => break,
+            }
+        }
+        for m in &mut c.body {
+            let ast::ClassMember::Method(m) = m else { continue };
+            if m.is_static || m.kind != ast::MethodKind::Method {
+                continue;
+            }
+            let Some((n, ret)) = member_name(&m.key).and_then(|k| overridden(root, &k, m.span)) else { continue };
+            // With other parameters it is an error (`classes.rs`).
+            if m.function.params.len() == n {
+                for p in &mut m.function.params {
+                    if let ast::Pat::Ident(p) = &mut p.pat {
+                        p.type_ann = ann(ast::TsKeywordTypeKind::TsAnyKeyword, m.span);
+                    }
+                }
+                m.function.return_type = Some(Box::new(ast::TsTypeAnn { span: m.span, type_ann: ret }));
+            }
+        }
+        let n = match &*i.sym {
+            "Map" | "WeakMap" => 2,
+            "Set" | "WeakSet" => 1,
+            _ => return,
+        };
+        if c.super_type_params.is_none() {
+            let params = (0..n).map(|_| keyword(ast::TsKeywordTypeKind::TsAnyKeyword, i.span)).collect();
+            c.super_type_params = Some(Box::new(ast::TsTypeParamInstantiation { span: i.span, params }));
+        }
+    }
 }
 
 /// The names of the classes that others extend.

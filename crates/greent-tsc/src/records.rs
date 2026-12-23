@@ -475,6 +475,9 @@ impl<'a> Compiler<'a> {
                     }
                     let Ty::Obj(g) = got else { return self.err(span, format!("{} cannot be spread into a record yet", self.tn(got))) };
                     for (f, t) in self.classes[g].fields.clone() {
+                        if f.starts_with("__") && self.hidden(g, &f) {
+                            continue;
+                        }
                         if self.takes_undefined(t) {
                             return self.err(span, "an object with optional fields cannot be spread into a record yet");
                         }
@@ -548,6 +551,10 @@ impl<'a> Compiler<'a> {
     /// Whether field `name` of class `c` is one that an error has and does not
     /// list. A class that stores a `name` itself has it listed.
     pub(super) fn hidden(&self, c: usize, name: &str) -> bool {
+        if name == "__table" || name == "__items" {
+            // Of `Map` and `Set`.
+            return self.classes[c].name != "__Record" && self.record_value(Ty::Obj(c)).is_none();
+        }
         if !matches!(name, "name" | "message" | "cause") {
             return super::symbols::is_key(name);
         }
