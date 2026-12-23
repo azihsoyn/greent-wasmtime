@@ -470,3 +470,9 @@ fn guards_match_node() {
 fn accessors_match_node() {
     run("accessors");
 }
+
+/// `typeof x`, `keyof` and `T[K]` as types, and `as const`.
+#[test]
+fn typeof_types_match_node() {
+    run("typeof-types");
+}

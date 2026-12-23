@@ -48,6 +48,7 @@ mod numstr;
 mod objects;
 mod overloads;
 mod private;
+mod queries;
 mod patterns;
 mod pow10;
 mod records;

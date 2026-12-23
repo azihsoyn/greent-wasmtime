@@ -1,0 +1,221 @@
+//! `typeof x` as a type, where `x` is a constant or function of the file:
+//! the type that its declaration shows. Of `as const`, the types of the
+//! literals, so `(typeof NAMES)[number]` is `"a" | "b"`.
+
+use std::collections::HashMap;
+
+use swc_common::{Span, Spanned};
+use swc_ecma_ast as ast;
+use swc_ecma_visit::{VisitMut, VisitMutWith};
+
+use super::desugar::shown_type;
+use super::strip_ts;
+
+enum Shown {
+    Type(ast::TsType),
+    Value(ast::Expr),
+}
+
+pub(super) struct Queries {
+    top: HashMap<String, Shown>,
+    depth: usize,
+}
+
+fn union(span: Span, types: Vec<ast::TsType>) -> ast::TsType {
+    let mut all: Vec<Box<ast::TsType>> = Vec::new();
+    for t in types {
+        let same = |o: &Box<ast::TsType>| matches!((&**o, &t), (ast::TsType::TsKeywordType(a), ast::TsType::TsKeywordType(b)) if a.kind == b.kind);
+        if !all.iter().any(same) {
+            all.push(Box::new(t));
+        }
+    }
+    if all.len() == 1 {
+        return *all.pop().expect("one");
+    }
+    ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(ast::TsUnionType { span, types: all }))
+}
+
+fn text_type(s: &str, span: Span) -> ast::TsType {
+    ast::TsType::TsLitType(ast::TsLitType { span, lit: ast::TsLit::Str(ast::Str { span, value: s.into(), raw: None }) })
+}
+
+/// The fields of an object type and their types.
+fn fields(t: &ast::TsType) -> Option<Vec<(String, &ast::TsType)>> {
+    let ast::TsType::TsTypeLit(l) = strip_ts(t) else { return None };
+    l.members
+        .iter()
+        .map(|m| match m {
+            ast::TsTypeElement::TsPropertySignature(p) => match (&*p.key, &p.type_ann) {
+                (ast::Expr::Ident(i), Some(t)) => Some((i.sym.to_string(), &*t.type_ann)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+impl Queries {
+    pub(super) fn new(m: &ast::Module) -> Self {
+        let mut top = HashMap::new();
+        for item in &m.body {
+            let d = match item {
+                ast::ModuleItem::Stmt(ast::Stmt::Decl(d)) => d,
+                ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(e)) => &e.decl,
+                _ => continue,
+            };
+            match d {
+                ast::Decl::Var(v) => {
+                    for d in &v.decls {
+                        let ast::Pat::Ident(b) = &d.name else { continue };
+                        let shown = match (&b.type_ann, &d.init) {
+                            (Some(t), _) => Shown::Type((*t.type_ann).clone()),
+                            (None, Some(e)) => Shown::Value((**e).clone()),
+                            _ => continue,
+                        };
+                        top.insert(b.id.sym.to_string(), shown);
+                    }
+                }
+                ast::Decl::Fn(f) => {
+                    let Some(ret) = &f.function.return_type else { continue };
+                    let params = f.function.params.iter().map(|p| &p.pat);
+                    if let Some(t) = super::desugar::fn_type(params, &ret.type_ann, f.function.span) {
+                        top.insert(f.ident.sym.to_string(), Shown::Type(t));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Self { top, depth: 0 }
+    }
+
+    fn of_name(&mut self, name: &str) -> Option<ast::TsType> {
+        if self.depth > 20 {
+            return None;
+        }
+        self.depth += 1;
+        let t = match self.top.get(name) {
+            Some(Shown::Type(t)) => Some(t.clone()),
+            Some(Shown::Value(e)) => {
+                let e = e.clone();
+                self.of_value(&e, false)
+            }
+            None => None,
+        };
+        self.depth -= 1;
+        t
+    }
+
+    /// `x` and `x.a.b`.
+    fn of_entity(&mut self, n: &ast::TsEntityName) -> Option<ast::TsType> {
+        match n {
+            ast::TsEntityName::Ident(i) => self.of_name(&i.sym),
+            ast::TsEntityName::TsQualifiedName(q) => {
+                let of = self.of_entity(&q.left)?;
+                let found = fields(&of)?.into_iter().find(|(n, _)| *n == *q.right.sym);
+                found.map(|(_, t)| t.clone())
+            }
+        }
+    }
+
+    /// The type of `e`; `fixed` inside of `as const`.
+    fn of_value(&mut self, e: &ast::Expr, fixed: bool) -> Option<ast::TsType> {
+        let span = e.span();
+        match super::strip(e) {
+            ast::Expr::TsConstAssertion(a) => self.of_value(&a.expr, true),
+            ast::Expr::TsSatisfies(a) => self.of_value(&a.expr, fixed),
+            ast::Expr::Ident(i) => self.of_name(&i.sym),
+            ast::Expr::Call(c) if super::is_member(&c.callee, "Object", "freeze") && c.args.len() == 1 => self.of_value(&c.args[0].expr, fixed),
+            ast::Expr::Lit(l) if fixed => {
+                let lit = match l {
+                    ast::Lit::Str(s) => ast::TsLit::Str(s.clone()),
+                    ast::Lit::Num(n) => ast::TsLit::Number(n.clone()),
+                    ast::Lit::Bool(b) => ast::TsLit::Bool(*b),
+                    _ => return shown_type(e),
+                };
+                Some(ast::TsType::TsLitType(ast::TsLitType { span, lit }))
+            }
+            ast::Expr::Array(a) => {
+                let of: Option<Vec<ast::TsType>> = a.elems.iter().map(|e| e.as_ref().filter(|e| e.spread.is_none()).and_then(|e| self.of_value(&e.expr, fixed))).collect();
+                let of = of?;
+                if fixed {
+                    let elem_types = of.into_iter().map(|t| ast::TsTupleElement { span, label: None, ty: Box::new(t) }).collect();
+                    return Some(ast::TsType::TsTupleType(ast::TsTupleType { span, elem_types }));
+                }
+                (!of.is_empty()).then(|| ast::TsType::TsArrayType(ast::TsArrayType { span, elem_type: Box::new(union(span, of)) }))
+            }
+            ast::Expr::Object(o) => {
+                let mut members = Vec::new();
+                for p in &o.props {
+                    let ast::PropOrSpread::Prop(p) = p else { return None };
+                    let (name, t) = match &**p {
+                        ast::Prop::Shorthand(i) => (i.sym.to_string(), self.of_name(&i.sym)?),
+                        ast::Prop::KeyValue(kv) => {
+                            let name = match &kv.key {
+                                ast::PropName::Ident(i) => i.sym.to_string(),
+                                ast::PropName::Str(s) => s.value.to_string_lossy().into_owned(),
+                                ast::PropName::Num(n) => n.value.to_string(),
+                                _ => return None,
+                            };
+                            (name, self.of_value(&kv.value, fixed)?)
+                        }
+                        _ => return None,
+                    };
+                    members.push(ast::TsTypeElement::TsPropertySignature(ast::TsPropertySignature {
+                        span,
+                        readonly: false,
+                        key: Box::new(ast::Expr::Ident(ast::Ident::new_no_ctxt(name.into(), span))),
+                        computed: false,
+                        optional: false,
+                        type_ann: Some(Box::new(ast::TsTypeAnn { span, type_ann: Box::new(t) })),
+                    }));
+                }
+                Some(ast::TsType::TsTypeLit(ast::TsTypeLit { span, members }))
+            }
+            e => shown_type(e),
+        }
+    }
+}
+
+impl VisitMut for Queries {
+    fn visit_mut_ts_type(&mut self, t: &mut ast::TsType) {
+        // `ReturnType<typeof f>` knows more (`Compiler::ty`).
+        if matches!(t, ast::TsType::TsTypeRef(r) if matches!(&r.type_name, ast::TsEntityName::Ident(i) if &*i.sym == "ReturnType")) {
+            return;
+        }
+        t.visit_mut_children_with(self);
+        let new = match &*t {
+            ast::TsType::TsTypeQuery(ast::TsTypeQuery { expr_name: ast::TsTypeQueryExpr::TsEntityName(n), type_args: None, .. }) => self.of_entity(n),
+            ast::TsType::TsTypeOperator(o) if o.op == ast::TsTypeOperatorOp::KeyOf => fields(&o.type_ann).filter(|f| !f.is_empty()).map(|f| union(o.span, f.iter().map(|(n, _)| text_type(n, o.span)).collect())),
+            ast::TsType::TsIndexedAccessType(x) => match (strip_ts(&x.obj_type), strip_ts(&x.index_type)) {
+                (ast::TsType::TsTupleType(of), ast::TsType::TsKeywordType(k)) if k.kind == ast::TsKeywordTypeKind::TsNumberKeyword && !of.elem_types.is_empty() => {
+                    Some(union(x.span, of.elem_types.iter().map(|e| (*e.ty).clone()).collect()))
+                }
+                (ast::TsType::TsArrayType(of), ast::TsType::TsKeywordType(k)) if k.kind == ast::TsKeywordTypeKind::TsNumberKeyword => Some((*of.elem_type).clone()),
+                (of, by) => fields(of).and_then(|f| {
+                    let names: Vec<&ast::TsType> = match by {
+                        ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u)) => u.types.iter().map(|t| &**t).collect(),
+                        t => vec![t],
+                    };
+                    let picked: Option<Vec<ast::TsType>> = names
+                        .into_iter()
+                        .map(|t| match strip_ts(t) {
+                            ast::TsType::TsLitType(ast::TsLitType { lit: ast::TsLit::Str(s), .. }) => f.iter().find(|(n, _)| *n == s.value.to_string_lossy()).map(|(_, t)| (*t).clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    picked.map(|p| union(x.span, p))
+                }),
+            },
+            _ => None,
+        };
+        if let Some(new) = new {
+            *t = new;
+            // A type that is written out can hold more of them.
+            if self.depth < 20 {
+                self.depth += 1;
+                t.visit_mut_children_with(self);
+                self.depth -= 1;
+            }
+        }
+    }
+}
