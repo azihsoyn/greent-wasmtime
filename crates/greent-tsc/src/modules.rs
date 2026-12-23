@@ -565,8 +565,8 @@ impl Joiner<'_> {
 
     /// Adds the types to the files of JavaScript, and simplifies them as
     /// `parse` does the others.
-    fn typed(&self, scripts: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<String>>, renamed: &[(String, String)]) -> R<(bool, bool, Vec<(String, String)>)> {
-        let super::untyped::Added { taken, by_name, names } = super::untyped::add_types(scripts, outside);
+    fn typed(&self, scripts: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<String>>, renamed: &[(String, String)]) -> R<(bool, bool, bool, Vec<(String, String)>)> {
+        let super::untyped::Added { taken, by_name, on_values, names } = super::untyped::add_types(scripts, outside);
         if !taken.is_empty() {
             let mut functions = self.functions.borrow_mut();
             let mut names = Vec::new();
@@ -611,7 +611,7 @@ impl Joiner<'_> {
         }
         match simpler.error.take().or(generators.error.take()) {
             Some((span, why)) => self.err(span, why),
-            None => Ok((by_name, values, names)),
+            None => Ok((by_name, on_values, values, names)),
         }
     }
 
@@ -699,18 +699,35 @@ impl Joiner<'_> {
             let mut outside = Idents::default();
             body.iter().for_each(|i| i.visit_with(&mut outside));
             let typed = self.files.iter().any(|f| !f.javascript && !f.built_in);
-            let (by_name, values, names) = self.typed(&mut scripts, typed.then_some(&outside.0), &renamed)?;
+            let (by_name, on_values, values, names) = self.typed(&mut scripts, typed.then_some(&outside.0), &renamed)?;
             renamed.splice(0..0, names);
             if values {
                 replaced = &super::class_values::ASKED;
             }
-            if by_name {
+            if by_name || on_values {
                 let mut names = MethodNames::default();
                 scripts.iter().for_each(|s| s.visit_with(&mut names));
-                methods = names.0.into_iter().collect();
-                let cases: String = methods.iter().enumerate().map(|(i, n)| format!(" case \"{n}\": return x.{NAMED}{i};")).collect();
+                if !by_name {
+                    names.classes.clear();
+                }
+                if !on_values {
+                    names.texts.clear();
+                }
+                methods = names.classes.union(&names.texts).cloned().collect();
+                let case = |(i, n): (usize, &String)| {
+                    // What these do depends on how many arguments there are.
+                    let few = match n.as_str() {
+                        "sort" => format!("a.length === 0 ? of.{NAMED}{i}() : "),
+                        "fill" | "splice" => format!("a.length === 1 ? of.{NAMED}{i}(a[0]) : a.length === 2 ? of.{NAMED}{i}(a[0], a[1]) : "),
+                        _ => String::new(),
+                    };
+                    let value = names.texts.contains(n).then(|| format!(" if ({}) return (...a: any[]): any => {few}of.{NAMED}{i}(...a);", of_value(n)));
+                    let of_class = names.classes.contains(n).then(|| format!(" return x.{NAMED}{i};"));
+                    format!(" case \"{n}\":{}{}", value.unwrap_or_default(), of_class.unwrap_or(" return undefined;".into()))
+                };
+                let cases: String = methods.iter().enumerate().map(case).collect();
                 let none = "function __methodNamed(x: any, key: string): unknown {";
-                library_text = library_text.replacen(none, &format!("{none} switch (key) {{{cases} }}"), 1);
+                library_text = library_text.replacen(none, &format!("{none} const of: any = x; switch (key) {{{cases} }}"), 1);
             }
             let mut names = Idents::default();
             scripts.iter().for_each(|s| s.visit_with(&mut names));
@@ -740,6 +757,7 @@ impl Joiner<'_> {
         // `__array_sortNumbers`, but a field `s` calls neither.
         let mut props = Props::default();
         body.iter().for_each(|i| i.visit_with(&mut props));
+        props.0.extend(methods.iter().cloned());
         let mut items: Vec<(HashSet<String>, HashSet<String>, bool, ast::ModuleItem)> = Vec::new();
         for item in self.parse("library.ts", format!("{library_text}{}{}", super::typed::library(&wanted), case_tables()))?.body {
             let mut item = item;
@@ -824,16 +842,56 @@ impl VisitMut for NamedMethods<'_> {
     }
 }
 
-/// The names of the methods of classes.
+/// The names of the methods of classes, and the strings of the program that
+/// are names of methods of arrays, strings or numbers.
 #[derive(Default)]
-struct MethodNames(BTreeSet<String>);
+struct MethodNames {
+    classes: BTreeSet<String>,
+    texts: BTreeSet<String>,
+}
+
+/// The methods that `x[name](...)` finds: those of arrays, strings and numbers.
+const OF_VALUES: [(&str, &[&str]); 3] = [
+    ("__kind(x) === 6", &[
+        "at", "concat", "entries", "every", "fill", "filter", "find", "findIndex", "findLast", "findLastIndex", "flat", "flatMap", "forEach",
+        "includes", "indexOf", "join", "keys", "lastIndexOf", "map", "pop", "push", "reduce", "reduceRight", "reverse", "shift", "slice", "some",
+        "sort", "splice", "toString", "unshift",
+    ]),
+    ("typeof x === \"string\"", &[
+        "at", "charAt", "charCodeAt", "codePointAt", "concat", "endsWith", "includes", "indexOf", "lastIndexOf", "localeCompare", "match",
+        "padEnd", "padStart", "repeat", "replace", "replaceAll", "slice", "split", "startsWith", "substring", "toLowerCase", "toString",
+        "toUpperCase", "trim", "trimEnd", "trimStart",
+    ]),
+    ("typeof x === \"number\"", &["toExponential", "toFixed", "toPrecision", "toString"]),
+];
+
+/// The condition that `x` is a value with the method `name`; empty if there
+/// is no such method.
+fn of_value(name: &str) -> String {
+    OF_VALUES.iter().filter(|(_, names)| names.contains(&name)).map(|v| v.0).collect::<Vec<_>>().join(" || ")
+}
 
 impl Visit for MethodNames {
     fn visit_class_method(&mut self, m: &ast::ClassMethod) {
         if let (ast::PropName::Ident(i), ast::MethodKind::Method, false) = (&m.key, m.kind, m.is_static) {
-            self.0.insert(i.sym.to_string());
+            self.classes.insert(i.sym.to_string());
         }
         m.visit_children_with(self);
+    }
+    fn visit_str(&mut self, s: &ast::Str) {
+        let s = s.value.to_string_lossy();
+        if !of_value(&s).is_empty() {
+            self.texts.insert(s.into_owned());
+        }
+    }
+    fn visit_prop_name(&mut self, n: &ast::PropName) {
+        // `{ sort: 1 }` can give a name to `Object.keys`.
+        if let ast::PropName::Ident(i) = n {
+            if !of_value(&i.sym).is_empty() {
+                self.texts.insert(i.sym.to_string());
+            }
+        }
+        n.visit_children_with(self);
     }
 }
 
