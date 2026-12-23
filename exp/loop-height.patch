@@ -1,0 +1,114 @@
+diff --git a/cranelift/codegen/src/schedule.rs b/cranelift/codegen/src/schedule.rs
+index 0d62c951..cf4ad08c 100644
+--- a/cranelift/codegen/src/schedule.rs
++++ b/cranelift/codegen/src/schedule.rs
+@@ -143,23 +143,51 @@ pub(crate) fn do_schedule(func: &mut Function, cpu: ScheduleFor) {
+         let Some((&end, body)) = old.split_last() else {
+             continue;
+         };
+-        // Instructions with effects keep their order among themselves: none
+-        // counts for less than the ones after it.
+-        let mut effects = 0;
+-        for &inst in body.iter().rev() {
+-            let mut h = height[inst] + latency(func, inst, &uses);
+-            if !is_pure_for_egraph(func, inst) {
+-                h = h.max(effects);
+-                effects = h;
+-            }
+-            height[inst] = h;
+-            for v in func.dfg.inst_values(inst) {
+-                if let Some(def) = func.dfg.value_def(v).inst()
+-                    && func.layout.inst_block(def) == Some(b)
+-                {
++        // A loop's next iteration goes on with the values it is given, so the
++        // second time, they count for what is computed from them there.
++        let next = if loop_height_enabled() {
++            next_iteration(func, b, end)
++        } else {
++            Vec::new()
++        };
++        for pass in 0..1 + usize::from(!next.is_empty()) {
++            if pass == 1 {
++                let from_params: Vec<(Inst, u32)> = next
++                    .iter()
++                    .map(|&(def, param)| {
++                        let h = body
++                            .iter()
++                            .filter(|&&i| func.dfg.inst_values(i).any(|v| v == param))
++                            .map(|&i| height[i])
++                            .max();
++                        (def, h.unwrap_or(0))
++                    })
++                    .collect();
++                for &inst in body {
++                    height[inst] = 0;
++                }
++                for (def, h) in from_params {
+                     height[def] = height[def].max(h);
+                 }
+             }
++            // Instructions with effects keep their order among themselves: none
++            // counts for less than the ones after it.
++            let mut effects = 0;
++            for &inst in body.iter().rev() {
++                let mut h = height[inst] + latency(func, inst, &uses);
++                if !is_pure_for_egraph(func, inst) {
++                    h = h.max(effects);
++                    effects = h;
++                }
++                height[inst] = h;
++                for v in func.dfg.inst_values(inst) {
++                    if let Some(def) = func.dfg.value_def(v).inst()
++                        && func.layout.inst_block(def) == Some(b)
++                    {
++                        height[def] = height[def].max(h);
++                    }
++                }
++            }
+         }
+         // What an instruction uses is never less high than itself, and the
+         // sort is stable, so it stays before the instruction.
+@@ -182,6 +210,26 @@ pub(crate) fn do_schedule(func: &mut Function, cpu: ScheduleFor) {
+     }
+ }
+ 
++/// The instructions of a loop of one block that make values for its next
++/// iteration, each with the block parameter that takes the value.
++fn next_iteration(func: &Function, b: Block, end: Inst) -> Vec<(Inst, Value)> {
++    let dfg = &func.dfg;
++    let mut next = Vec::new();
++    for to in dfg.insts[end].branch_destination(&dfg.jump_tables, &dfg.exception_tables) {
++        if to.block(&dfg.value_lists) != b {
++            continue;
++        }
++        for (arg, &param) in to.args(&dfg.value_lists).zip(dfg.block_params(b)) {
++            if let Some(def) = arg.as_value().and_then(|v| dfg.value_def(v).inst())
++                && func.layout.inst_block(def) == Some(b)
++            {
++                next.push((def, param));
++            }
++        }
++    }
++    next
++}
++
+ /// The block that makes a value.
+ fn home(func: &Function, v: Value) -> Option<Block> {
+     match func.dfg.value_def(v) {
+@@ -237,3 +285,16 @@ fn enabled() -> bool {
+ fn enabled() -> bool {
+     true
+ }
++
++#[cfg(feature = "std")]
++fn loop_height_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        std::env::var_os("GREENT_CRANELIFT_LOOP_HEIGHT").is_none_or(|v| v != "0")
++    })
++}
++
++#[cfg(not(feature = "std"))]
++fn loop_height_enabled() -> bool {
++    true
++}
