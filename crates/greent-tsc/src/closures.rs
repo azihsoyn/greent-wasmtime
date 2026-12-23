@@ -249,6 +249,13 @@ impl<'a> Compiler<'a> {
         params.sort_by(|a, b| a.0.cmp(&b.0));
         for (name, wasm, ty) in params {
             func.emit(&format!("local.get {wasm}"));
+            // What closures give it is not known here.
+            let ty = if ty == Ty::Int {
+                func.emit("f64.convert_i32_s");
+                Ty::Num
+            } else {
+                ty
+            };
             self.bind_local(func, &name, ty);
             // Back in the parameters' scope, which the body's scope sits on.
             let entry = func.scopes.last_mut().unwrap().remove(&name).unwrap();
@@ -501,6 +508,12 @@ impl<'a> Compiler<'a> {
     pub(super) fn fn_value(&mut self, func: &mut Func, name: &str) -> Ty {
         let sig = self.fns[name].clone();
         let Ty::Fn(f) = self.fn_type(sig.clone()) else { unreachable!() };
+        // It may be called with any number.
+        for (i, ty) in sig.params.iter().enumerate() {
+            if *ty == Ty::Num && self.plain_param(name, i, *ty) == Ty::Int {
+                self.spec.num_params.insert((name.to_string(), i));
+            }
+        }
         let wrapper = format!("$fv_{name}");
         if !self.fn_table.contains(&wrapper) {
             let mut out = format!("(func $fv_{name} (type $FT{f}) (param $env (ref null $FN{f}))");

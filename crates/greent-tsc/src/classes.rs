@@ -997,6 +997,9 @@ impl<'a> Compiler<'a> {
 
     /// An array index as an i32; a number that is not an index traps.
     pub(super) fn index(&mut self, func: &mut Func, e: &ast::Expr) -> R<()> {
+        if self.int_index(func, e)? {
+            return Ok(());
+        }
         match self.expr(func, e)? {
             Ty::Int => {}
             Ty::Num => {

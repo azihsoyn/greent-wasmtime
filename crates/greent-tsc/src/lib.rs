@@ -34,6 +34,7 @@ use swc_ecma_ast as ast;
 
 mod classes;
 mod closures;
+mod counters;
 mod desugar;
 mod exceptions;
 mod flow;
@@ -442,6 +443,8 @@ struct Func {
     bounds: Vec<Bound>,
     /// The loops being compiled, innermost last (`strings.rs`).
     loops: Vec<LoopReads>,
+    /// The counter of the `for` loop about to be compiled (`counters.rs`).
+    counter: Option<counters::IntCounter>,
     /// Locals whose types `Ty` has no name for: `(name, wasm type)`.
     raw_locals: Vec<(String, String)>,
     /// How many `charCodeAt`s in loops have been compiled.
@@ -477,6 +480,12 @@ struct Func {
 }
 
 impl Func {
+    /// The name its locals are recorded under in `Spec::num_locals`. A
+    /// function that was taken for a pure one at first has other parameters.
+    fn locals_key(&self) -> String {
+        if self.kind == Kind::Plain { format!("{}!", self.name) } else { self.name.clone() }
+    }
+
     fn new(name: &str, kind: Kind, ret: Ty) -> Func {
         Func {
             name: name.to_string(),
@@ -493,6 +502,7 @@ impl Func {
             loop_label: None,
             finally: Vec::new(),
             bounds: Vec::new(),
+            counter: None,
             loops: Vec::new(),
             raw_locals: Vec::new(),
             string_reads: 0,
@@ -898,6 +908,11 @@ impl<'a> Compiler<'a> {
         if ty == Ty::Num && !self.spec.num_params.contains(&(name.to_string(), i)) { Ty::Int } else { ty }
     }
 
+    /// The same for functions with side effects, which have one version.
+    fn plain_param(&self, name: &str, i: usize, ty: Ty) -> Ty {
+        if name.starts_with("__") || self.pure(name) { ty } else { self.int_param(name, i, ty) }
+    }
+
     fn int_ret(&self, name: &str) -> Ty {
         let ret = self.fns[name].ret;
         if ret == Ty::Num && !self.spec.num_returns.contains(name) { Ty::Int } else { ret }
@@ -912,14 +927,14 @@ impl<'a> Compiler<'a> {
     /// The same in a function of any kind, for a variable whose assignments
     /// all go through `demote`.
     fn guess_ty(&self, func: &Func, ty: Ty) -> Ty {
-        let key = (func.name.clone(), func.locals.len());
+        let key = (func.locals_key(), func.locals.len());
         if ty == Ty::Int && self.spec.num_locals.contains(&key) { Ty::Num } else { ty }
     }
 
     /// Records that a variable holds a non-integer, for the next compile.
     fn demote(&mut self, func: &Func, var: &Var) {
         match var {
-            Var::Local(_, Slot::Local(i)) => self.spec.num_locals.insert((func.name.clone(), *i)),
+            Var::Local(_, Slot::Local(i)) => self.spec.num_locals.insert((func.locals_key(), *i)),
             Var::Local(_, Slot::Param(i)) => {
                 let name = func.params_key.clone().unwrap_or_else(|| func.name.clone());
                 self.spec.num_params.insert((name, *i))
@@ -952,7 +967,7 @@ impl<'a> Compiler<'a> {
         let mut params = Vec::new();
         for (i, p) in f.params.iter().enumerate() {
             let (pname, ty) = self.binding(&p.pat)?;
-            let ty = if kind == Kind::Int { self.int_param(name, i, ty.unwrap()) } else { ty.unwrap() };
+            let ty = if kind == Kind::Int { self.int_param(name, i, ty.unwrap()) } else { self.plain_param(name, i, ty.unwrap()) };
             let wasm = format!("$p_{pname}");
             func.scopes[0].insert(pname, (wasm.clone(), ty, Slot::Param(i)));
             params.push((wasm, ty));
@@ -1288,7 +1303,9 @@ impl<'a> Compiler<'a> {
                 if guarded {
                     Self::guard(func);
                 }
+                let fits = if guarded { None } else { self.counter_start(func, f)? };
                 match &f.init {
+                    _ if fits.is_some() => {}
                     Some(ast::VarDeclOrExpr::VarDecl(v)) => {
                         self.stmt(func, &S::Decl(ast::Decl::Var(v.clone())))?;
                         if v.kind == ast::VarDeclKind::Let {
@@ -1308,7 +1325,17 @@ impl<'a> Compiler<'a> {
                 if guarded {
                     Self::unguard(func);
                 }
+                let int_counter = if guarded { None } else { self.int_counter(func, f)? };
+                if let Some(fits) = &fits {
+                    func.emit(&format!("local.get {fits}\nif"));
+                    func.labels.push(Label::Other);
+                }
+                func.counter = int_counter;
                 self.lp(func, None, f.test.as_deref(), f.update.as_deref(), &f.body, counter, &fresh)?;
+                if fits.is_some() {
+                    func.labels.pop();
+                    func.emit("end");
+                }
                 func.scopes.pop();
             }
             S::DoWhile(d) => self.lp(func, Some(&d.test), None, None, &d.body, None, &[])?,
@@ -1338,6 +1365,7 @@ impl<'a> Compiler<'a> {
         counter: Option<Counter>,
         fresh: &[(String, usize)],
     ) -> R<()> {
+        let int_counter = func.counter.take();
         // What the loop assigns is not known at the start of a pass.
         for e in [post_test, test, update].into_iter().flatten() {
             self.forget_assigned(func, e);
@@ -1394,7 +1422,13 @@ impl<'a> Compiler<'a> {
         match (update, &counter) {
             // 0 <= i < s.length <= MAX_LENGTH, so `i + 1` fits an i32.
             (Some(_), Some(c)) => func.emit(&format!("local.get {v}\ni32.const 1\ni32.add\nlocal.set {v}", v = c.var)),
-            (Some(u), None) => self.effect(func, u)?,
+            (Some(u), None) => match int_counter {
+                Some(mut c) => {
+                    c.safe &= !strings::assigns(&func.code[body_at..], &c.var);
+                    self.count(func, u, &c)?;
+                }
+                None => self.effect(func, u)?,
+            },
             (None, _) => {}
         }
         func.loops.last_mut().expect("pushed above").counter = counter;
@@ -2676,11 +2710,12 @@ impl<'a> Compiler<'a> {
                     }
                 },
             };
-            let got = self.expr_hint(func, a, Some(want))?;
-            let want = if int {
-                self.int_param(&callee, i, want)
+            let want = if int { self.int_param(&callee, i, want) } else { self.plain_param(&callee, i, want) };
+            let got = if !int && want == Ty::Int && self.is_int32(func, a) {
+                self.operand32(func, a)?;
+                Ty::Int
             } else {
-                want
+                self.expr_hint(func, a, Some(want))?
             };
             if want == Ty::Int && got == Ty::Num {
                 self.spec.num_params.insert((callee.clone(), i));
