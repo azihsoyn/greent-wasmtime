@@ -140,7 +140,7 @@ impl<'a> Compiler<'a> {
                     (&i.id, ObjectDecl { type_params: &i.type_params, extends: &i.extends, members: &i.body.body })
                 }
                 ast::Stmt::Decl(ast::Decl::TsTypeAlias(t)) => match super::strip_ts(&t.type_ann) {
-                    ast::TsType::TsTypeLit(l) => {
+                    ast::TsType::TsTypeLit(l) if super::records::index_signature(&l.members).is_none() => {
                         (&t.id, ObjectDecl { type_params: &t.type_params, extends: &[], members: &l.members })
                     }
                     _ => {
@@ -210,6 +210,13 @@ impl<'a> Compiler<'a> {
                 let all: Vec<Vec<String>> = u.types.iter().map(|t| self.literals(t, depth)).collect();
                 if all.iter().any(Vec::is_empty) { Vec::new() } else { all.concat() }
             }
+            ast::TsType::TsTypeOperator(o) if o.op == ast::TsTypeOperatorOp::KeyOf => match self.ty(&o.type_ann) {
+                Ok(Ty::Obj(c)) if self.record_value(Ty::Obj(c)).is_none() => {
+                    let members = self.object_members(c, o.span).unwrap_or_default();
+                    members.iter().map(|m| format!("s{}", m.name)).collect()
+                }
+                _ => Vec::new(),
+            },
             ast::TsType::TsTypeRef(r) if r.type_params.is_none() && depth < 100 => match &r.type_name {
                 ast::TsEntityName::Ident(i) => self.aliases.get(&*i.sym).map_or(Vec::new(), |t| self.literals(&t.type_ann, depth + 1)),
                 _ => Vec::new(),
@@ -220,6 +227,9 @@ impl<'a> Compiler<'a> {
 
     /// `{ x: number; ... }` as a type.
     pub(super) fn type_lit(&self, l: &ast::TsTypeLit) -> R<Ty> {
+        if let Some(v) = super::records::index_signature(&l.members) {
+            return self.record(l.span, self.ty(v)?);
+        }
         let mut members = Vec::new();
         self.add_members(&l.members, &mut members)?;
         self.shape(l.span, members)
@@ -249,7 +259,7 @@ impl<'a> Compiler<'a> {
 
     /// The object type with these fields. If there is none, the next compile
     /// has it, and this one fails (as `class_instance`).
-    fn shape(&self, span: Span, members: Vec<Member>) -> R<Ty> {
+    pub(super) fn shape(&self, span: Span, members: Vec<Member>) -> R<Ty> {
         let mut name = String::from("{");
         let mut keys = Vec::new();
         for m in &members {
@@ -733,7 +743,11 @@ impl<'a> Compiler<'a> {
     pub(super) fn object_lit(&mut self, func: &mut Func, o: &ast::ObjectLit, hint: Option<Ty>) -> R<Ty> {
         let id = match hint {
             Some(Ty::Obj(c)) if self.classes[c].object.is_some() => c,
+            Some(t) if self.record_value(t).is_some() => return self.record_lit(func, o, t),
             _ => {
+                if let Some(t) = self.record_literal_type(func, o)? {
+                    return self.record_lit(func, o, t);
+                }
                 let members = self.literal_members(func, o)?;
                 let Ty::Obj(c) = self.shape(o.span, members)? else { unreachable!() };
                 c
@@ -879,6 +893,9 @@ impl<'a> Compiler<'a> {
         let Ty::Obj(c) = got else {
             return self.err(e.span(), format!("{} cannot be spread into an object yet", self.tn(got)));
         };
+        if self.record_value(got).is_some() {
+            return self.err(e.span(), "a record cannot be spread into an object with known fields yet");
+        }
         let obj = func.temp(got);
         func.emit(&format!("local.set {obj}"));
         for (k, (name, t)) in self.classes[c].fields.clone().into_iter().enumerate() {
@@ -916,7 +933,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// `ty` without `undefined`.
-    fn non_nullish_undefined(&self, ty: Ty) -> Ty {
+    pub(super) fn non_nullish_undefined(&self, ty: Ty) -> Ty {
         match ty {
             Ty::Union(u) => self.union_of(self.members(u).into_iter().filter(|m| *m != Ty::Undef).collect()),
             _ => ty,

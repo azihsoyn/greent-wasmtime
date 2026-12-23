@@ -44,6 +44,7 @@ mod narrow;
 mod numstr;
 mod objects;
 mod pow10;
+mod records;
 mod returns;
 mod strings;
 mod unions;
@@ -199,12 +200,14 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) 
             library: BTreeSet::new(),
             hashes: false,
             views: false,
+            wanted: RefCell::new(BTreeSet::new()),
             inferring: Vec::new(),
         };
         let out = c.module(module, &needs.unused(&spec.library));
         // Another function of the library may need classes that were left out.
         let called = c.library.iter().chain(c.instances.iter().map(|i| &i.0)).filter(|n| n.starts_with("__"));
         c.spec.library.extend(called.cloned());
+        c.spec.library.extend(c.wanted.take());
         if out.is_err() && c.spec.library != spec.library {
             spec.library = c.spec.library;
             continue;
@@ -345,6 +348,8 @@ struct Compiler<'a> {
     hashes: bool,
     /// Whether anything asks what an `unknown` is.
     views: bool,
+    /// The library's classes that types stand for (`records.rs`).
+    wanted: RefCell<BTreeSet<String>>,
     /// The functions whose return type is being found.
     inferring: Vec<String>,
     spec: Spec,
@@ -428,6 +433,12 @@ struct Func {
     /// The next method call is one of `a.pop()!`.
     non_null: bool,
     raw: bool,
+    /// What the next read of a key or an element gives if it is not there
+    /// (`records.rs`), and the variables that are tested for that.
+    missing: records::Missing,
+    /// After a read with `Missing::Flag`: code for whether it was there.
+    present: Option<String>,
+    tested: records::Tested,
     assigned_inside: HashSet<String>,
     code: String,
 }
@@ -459,6 +470,9 @@ impl Func {
             hint: None,
             non_null: false,
             raw: false,
+            missing: Default::default(),
+            present: None,
+            tested: Default::default(),
             assigned_inside: HashSet::new(),
             code: String::new(),
         }
@@ -579,7 +593,8 @@ impl<'a> Compiler<'a> {
                         }
                         let ty = match &d.init {
                             Some(init) => {
-                                let got = self.expr_hint(&mut start, init, ann)?;
+                                let missing = start.tested.missing(&name);
+                                let got = self.init(&mut start, init, ann, missing)?;
                                 let ty = ann.unwrap_or(got);
                                 if !self.assigned_inside.contains(&name) {
                                     self.narrow_stored(&mut start, format!("$g_{name}"), ty, got);
@@ -1008,7 +1023,8 @@ impl<'a> Compiler<'a> {
                                 self.operand32(func, init)?;
                                 Ty::Int
                             } else {
-                                self.expr_hint(func, init, ann)?
+                                let missing = func.tested.missing(&name);
+                                self.init(func, init, ann, missing)?
                             };
                             stored = got;
                             if got.nullish() && ann.is_none() {
@@ -1307,6 +1323,9 @@ impl<'a> Compiler<'a> {
             func.emit("end");
             return Ok(());
         }
+        if matches!(strip(e), ast::Expr::Member(_)) {
+            func.missing = records::Missing::False;
+        }
         let ty = self.expr_raw(func, e)?.0;
         self.truthy(func, e.span(), ty)
     }
@@ -1413,6 +1432,9 @@ impl<'a> Compiler<'a> {
             }
         }
         if let ast::Expr::Member(m) = assign_target(a) {
+            if let Some(ty) = self.record_assign(func, &m, a.op.to_update(), &a.right, keep)? {
+                return Ok(ty);
+            }
             if let Some(ty) = self.set_accessor(func, a, &m, keep)? {
                 return Ok(ty);
             }
@@ -1496,6 +1518,11 @@ impl<'a> Compiler<'a> {
                 let op = if u.op == ast::UpdateOp::PlusPlus { ast::BinaryOp::Add } else { ast::BinaryOp::Sub };
                 let one = ast::Expr::Lit(ast::Lit::Num(ast::Number { span: u.span, value: 1.0, raw: None }));
                 return self.assign_op(func, u.span, strip(&u.arg), op, &one, keep);
+            }
+        }
+        if let ast::Expr::Member(m) = strip(&u.arg) {
+            if let Some(ty) = self.record_update(func, m, u, keep)? {
+                return Ok(ty);
             }
         }
         let (place, ty) = self.place(func, &u.arg)?;
@@ -1627,7 +1654,7 @@ impl<'a> Compiler<'a> {
                     held.push(None);
                     continue;
                 }
-                let ty = self.expr(func, &arg.expr)?;
+                let ty = self.expr_missing(func, &arg.expr, records::Missing::Key)?;
                 if ty == Ty::Void {
                     return self.unprintable(arg.span());
                 }
@@ -1655,7 +1682,7 @@ impl<'a> Compiler<'a> {
                     func.emit(&format!("local.get {tmp}"));
                     *ty
                 }
-                _ => self.expr(func, &arg.expr)?,
+                _ => self.expr_missing(func, &arg.expr, records::Missing::Key)?,
             };
             match ty {
                 Ty::Int => func.emit("call $rt_int"),
@@ -1893,7 +1920,7 @@ impl<'a> Compiler<'a> {
                 func.emit("global.get $undef");
                 Ok(Ty::Undef)
             }
-            _ => self.err(u.span, "this operator is not supported yet"),
+            U::Delete => self.delete(func, u),
         }
     }
 
@@ -2101,7 +2128,7 @@ impl<'a> Compiler<'a> {
         let hint = func.hint.take();
         if matches!(b.op, B::LogicalAnd | B::LogicalOr) {
             // On booleans: `a && b` as `if a then b else false`.
-            let l = self.expr(func, &b.left)?;
+            let l = if b.op == B::LogicalOr { self.expr_missing(func, &b.left, records::Missing::False)? } else { self.expr(func, &b.left)? };
             if l != Ty::Bool {
                 return self.logical_value(func, b, (l, l), hint);
             }
@@ -2132,6 +2159,9 @@ impl<'a> Compiler<'a> {
             return self.call(func, &ast::CallExpr { span: b.span, callee: ast::Callee::Expr(callee), args, ..Default::default() });
         }
         if b.op == B::NullishCoalescing {
+            if matches!(strip(&b.left), ast::Expr::Member(_)) {
+                func.missing = records::Missing::Flag;
+            }
             let (l, now) = self.expr_raw(func, &b.left)?;
             return self.logical_value(func, b, (l, now), hint);
         }
@@ -2143,6 +2173,9 @@ impl<'a> Compiler<'a> {
         }
         if b.op == B::InstanceOf {
             return self.instance_of(func, b);
+        }
+        if b.op == B::In {
+            return self.has_key(func, b);
         }
         if let Some(op) = cmp32(b.op) {
             let (li, ri) = (self.is_int32(func, &b.left), self.is_int32(func, &b.right));
@@ -2318,6 +2351,12 @@ impl<'a> Compiler<'a> {
             if let Some(ty) = self.view_call(func, c, &i.sym)? {
                 return Ok(ty);
             }
+        }
+        if matches!(&**callee, ast::Expr::Ident(i) if &*i.sym == "__rest") {
+            return self.object_rest(func, c);
+        }
+        if let Some(ty) = self.object_static(func, c)? {
+            return Ok(ty);
         }
         if let Some(ty) = self.array_static(func, c)? {
             return Ok(ty);
@@ -2884,7 +2923,8 @@ mod tests {
         fails("type T = T[];\nlet t: T;", "`T` stands for itself");
         fails("let s = 'x'.normalize();", "string has no method `normalize` yet");
         fails("missing();", "`missing` is not a function");
-        fails("const { x, ...rest } = { x: 1, y: 2 };", "`...` in an object pattern is not supported yet");
+        fails("const p = { x: 1 };\ndelete p.x;", "`delete` is only supported on records yet");
+        fails("const p = { x: 1 };\nlet r: Record<string, number> = p;", "expected Record<string, number>");
         fails("class A { static get x(): number { return 1; } }", "static getters and setters are not supported yet");
         fails("const k = 1;\nenum E { A = k }", "the value of an enum's member must be a constant");
         fails("function f(a: number, b: number = 1): number { return a + b; }\nf();", "`f` takes 1 to 2 arguments");

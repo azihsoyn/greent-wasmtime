@@ -270,3 +270,9 @@ fn inspect_matches_node() {
 fn inspect_random_matches_node() {
     run("inspect-random");
 }
+
+/// Records: reading, storing and deleting by key, and the functions of `Object`.
+#[test]
+fn records_match_node() {
+    run("records");
+}

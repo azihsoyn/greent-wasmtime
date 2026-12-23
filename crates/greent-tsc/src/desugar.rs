@@ -21,6 +21,10 @@ fn ident(n: &str, span: Span) -> ast::Expr {
     ast::Expr::Ident(name(n, span))
 }
 
+fn string(s: &str, span: Span) -> ast::Expr {
+    ast::Expr::Lit(ast::Lit::Str(ast::Str { span, value: s.into(), raw: None }))
+}
+
 fn undefined(span: Span) -> ast::Expr {
     ident("undefined", span)
 }
@@ -220,20 +224,40 @@ impl File {
             }
             ast::Pat::Object(o) => {
                 let from = self.simple(from, span, out);
+                let mut taken = Vec::new();
                 for p in o.props {
                     match p {
                         ast::ObjectPatProp::Assign(a) => {
+                            taken.push(string(&a.key.id.sym, a.span));
                             let value = member(from.clone(), &a.key.id.sym, a.span);
                             out.push((ast::Expr::Ident(a.key.id), None, or_default(value, a.value.map(|v| *v), a.span)));
                         }
                         ast::ObjectPatProp::KeyValue(kv) => {
-                            let ast::PropName::Ident(k) = &kv.key else {
-                                self.fail(span, "only plain names can be taken out of an object yet");
-                                continue;
+                            let key = match &kv.key {
+                                ast::PropName::Ident(k) => string(&k.sym, k.span),
+                                ast::PropName::Str(s) => ast::Expr::Lit(ast::Lit::Str(s.clone())),
+                                ast::PropName::Num(n) => ast::Expr::Lit(ast::Lit::Num(n.clone())),
+                                ast::PropName::Computed(c) => self.simple((*c.expr).clone(), c.span, out),
+                                ast::PropName::BigInt(k) => {
+                                    self.fail(k.span, "this key is not supported yet");
+                                    continue;
+                                }
                             };
-                            self.parts(*kv.value, member(from.clone(), &k.sym, k.span), out);
+                            taken.push(key.clone());
+                            let value = match &kv.key {
+                                ast::PropName::Ident(k) => member(from.clone(), &k.sym, k.span),
+                                _ => {
+                                    let prop = ast::MemberProp::Computed(ast::ComputedPropName { span, expr: Box::new(key) });
+                                    ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(from.clone()), prop })
+                                }
+                            };
+                            self.parts(*kv.value, value, out);
                         }
-                        ast::ObjectPatProp::Rest(r) => self.fail(r.span(), "`...` in an object pattern is not supported yet"),
+                        ast::ObjectPatProp::Rest(r) => {
+                            let mut args = vec![from.clone()];
+                            args.append(&mut taken);
+                            self.parts(*r.arg, call(ident("__rest", span), args, span), out);
+                        }
                     }
                 }
             }
@@ -473,6 +497,31 @@ impl VisitMut for File {
     }
 
     fn visit_mut_stmt(&mut self, s: &mut ast::Stmt) {
+        if let ast::Stmt::ForIn(f) = s {
+            // `for (k in o)`, as `for (k of Object.keys(o))`.
+            let keys = member(ident("Object", f.span), "keys", f.span);
+            *s = ast::Stmt::ForOf(ast::ForOfStmt {
+                span: f.span,
+                is_await: false,
+                left: f.left.clone(),
+                right: Box::new(call(keys, vec![(*f.right).clone()], f.span)),
+                body: f.body.clone(),
+            });
+        }
+        if let ast::Stmt::Decl(ast::Decl::TsInterface(i)) = s {
+            // `interface D { [k: string]: V }` is a record, as with `type`.
+            if i.extends.is_empty() && super::records::index_signature(&i.body.body).is_some() {
+                let members = i.body.body.clone();
+                let type_ann = Box::new(ast::TsType::TsTypeLit(ast::TsTypeLit { span: i.span, members }));
+                *s = ast::Stmt::Decl(ast::Decl::TsTypeAlias(Box::new(ast::TsTypeAliasDecl {
+                    span: i.span,
+                    declare: false,
+                    id: i.id.clone(),
+                    type_params: i.type_params.clone(),
+                    type_ann,
+                })));
+            }
+        }
         if let ast::Stmt::Expr(e) = s {
             // `[a, b] = [b, a];`
             let e = match &*e.expr {

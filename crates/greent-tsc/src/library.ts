@@ -1807,6 +1807,7 @@ class __Inspector {
   object(x: unknown, kind: number, level: number): string {
     const name = __typeName(x), size = __size(x), out: string[] = [];
     let open = "{", close = "}", base = "", isArray = false, numbers = true, more = false;
+    let pairs: [string, unknown][] = [];
     let table: unknown = null, items: unknown = null, hashes: unknown = null;
     if (kind === 6) {
       if (size === 0) return "[]";
@@ -1820,17 +1821,19 @@ class __Inspector {
       if (count === 0) return open + "}";
       hashes = __valueAt(table, 1);
       if (name === "Map") items = __valueAt(x, 1);
+    } else if (name === "__Record") {
+      pairs = __pairs(x);
     } else if (this.isError(x)) {
       base = "[" + this.errorText(x) + "]";
     } else if (name !== "") open = name + " {";
     const fields: number[] = [];
-    if (kind === 7 && table === null)
+    if (kind === 7 && table === null && name !== "__Record")
       for (let i = 0; i < size; i++) {
         const key = __keyAt(x, i);
         if (key !== "" && !(base !== "" && (key === "name" || key === "message"))) fields.push(i);
       }
-    if (kind === 7 && table === null && fields.length === 0) return base !== "" ? base : open + "}";
-    if (level > 2) return isArray ? "[Array]" : "[" + (name === "" ? "Object" : name) + "]";
+    if (kind === 7 && table === null && fields.length + pairs.length === 0) return base !== "" ? base : open + "}";
+    if (level > 2) return isArray ? "[Array]" : "[" + (name === "" || name === "__Record" ? "Object" : name) + "]";
     this.seen.push(x);
     this.depth = level;
     this.indent += 2;
@@ -1853,6 +1856,7 @@ class __Inspector {
       }
       if (left > 0) out.push(this.rest(left));
     } else {
+      for (const p of pairs) out.push(this.key(p[0]) + ": " + this.value(p[1], level + 1));
       for (const i of fields) out.push(this.key(__keyAt(x, i)) + ": " + this.value(__valueAt(x, i), level + 1));
     }
     this.indent -= 2;
@@ -2015,4 +2019,95 @@ function __format(...args: unknown[]): string {
   }
   for (let i = a; i < args.length; i++) s += (i > 0 ? " " : "") + __show(args[i]);
   return s;
+}
+
+// --- Records: `Record<string, V>` and `{ [k: string]: V }`.
+
+class __Record<V> {
+  __map: Map<string, V> = new Map<string, V>();
+  __get(key: string): V | undefined { return this.__map.get(key); }
+  __put(key: string, value: V): V { this.__map.set(key, value); return value; }
+  __has(key: string): boolean { return this.__map.has(key); }
+  __remove(key: string): boolean { this.__map.delete(key); return true; }
+  __keys(): string[] { return __ordered([...this.__map.keys()]); }
+  __values(): V[] {
+    const out: V[] = [];
+    for (const k of this.__keys()) out.push(this.__map.get(k) as V);
+    return out;
+  }
+  __entries(): [string, V][] {
+    const out: [string, V][] = [];
+    for (const k of this.__keys()) out.push([k, this.__map.get(k) as V]);
+    return out;
+  }
+  __copy(from: __Record<V>): void {
+    for (const k of from.__keys()) this.__map.set(k, from.__map.get(k) as V);
+  }
+  __without(...names: string[]): __Record<V> {
+    const out = new __Record<V>();
+    for (const k of this.__keys()) if (!names.includes(k)) out.__map.set(k, this.__map.get(k) as V);
+    return out;
+  }
+}
+
+// Whether `s` is the text of an integer that an array could have as an index:
+// such keys come first, in the order of the numbers.
+function __isIndex(s: string): boolean {
+  const n = s.length;
+  if (n === 0 || n > 10 || (n > 1 && s.charCodeAt(0) === 48)) return false;
+  for (let i = 0; i < n; i++) if (s.charCodeAt(i) < 48 || s.charCodeAt(i) > 57) return false;
+  return __small(s) < 4294967295;
+}
+
+function __ordered(keys: string[]): string[] {
+  if (!keys.some(__isIndex)) return keys;
+  const first = keys.filter(__isIndex).sort((a, b) => __small(a) - __small(b));
+  for (const k of keys) if (!__isIndex(k)) first.push(k);
+  return first;
+}
+
+// The keys and values of a record, whatever its type.
+function __pairs(x: unknown): [string, unknown][] {
+  const map = __valueAt(x, 0), table = __valueAt(map, 0), items = __valueAt(map, 1);
+  const keys = __valueAt(table, 0), hashes = __valueAt(table, 1), n = __size(keys);
+  const first: [string, unknown][] = [], out: [string, unknown][] = [];
+  for (let i = 0; i < n; i++) {
+    const hash = __valueAt(hashes, i), key = __valueAt(keys, i);
+    if ((typeof hash === "number" && hash < 0) || typeof key !== "string") continue;
+    (__isIndex(key) ? first : out).push([key, __valueAt(items, i)]);
+  }
+  if (first.length === 0) return out;
+  first.sort((a, b) => __small(a[0]) - __small(b[0]));
+  for (const p of out) first.push(p);
+  return first;
+}
+
+function __keysOf(x: unknown): string[] {
+  if (__typeName(x) === "__Record") return __pairs(x).map(p => p[0]);
+  const out: string[] = [], n = __size(x), isArray = __kind(x) === 6;
+  for (let i = 0; i < n; i++) {
+    const key = isArray ? "" + i : __keyAt(x, i);
+    if (key !== "") out.push(key);
+  }
+  return isArray ? out : __ordered(out);
+}
+
+function __hasKey(x: unknown, key: string): boolean { return __keysOf(x).includes(key); }
+
+function __fieldOf(x: unknown, key: string): unknown {
+  if (__kind(x) === 6) return __valueAt(x, __small(key));
+  const n = __size(x);
+  for (let i = 0; i < n; i++) if (__keyAt(x, i) === key) return __valueAt(x, i);
+  return undefined;
+}
+
+function __Object_fromEntries<V>(entries: [string, V][]): Record<string, V> {
+  const out: Record<string, V> = {};
+  for (const [k, v] of entries) out[k] = v;
+  return out;
+}
+
+function __Object_assign<V>(to: Record<string, V>, ...from: Record<string, V>[]): Record<string, V> {
+  for (const r of from) to.__copy(r);
+  return to;
 }
