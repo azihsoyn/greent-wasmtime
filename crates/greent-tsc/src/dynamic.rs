@@ -453,8 +453,14 @@ impl<'a> Compiler<'a> {
         self.expr(func, &ident(&v))?;
         func.emit(&format!("ref.cast (ref $FN{f})\nelse"));
         let names: Vec<String> = (0..sig.params.len()).map(|i| format!("%p{n}_{i}")).collect();
-        let params = names.iter().map(|p| ast::Pat::Ident(ast::Ident::new_no_ctxt(p.as_str().into(), DUMMY_SP).into())).collect();
-        let elems = names.iter().map(|p| Some(arg(ident(p)))).collect();
+        let mut params: Vec<ast::Pat> = names.iter().map(|p| ast::Pat::Ident(ast::Ident::new_no_ctxt(p.as_str().into(), DUMMY_SP).into())).collect();
+        let mut elems: Vec<_> = names.iter().map(|p| Some(arg(ident(p)))).collect();
+        if let (true, Some(p), Some(Some(e))) = (sig.rest, params.pop(), elems.last_mut()) {
+            params.push(ast::Pat::Rest(ast::RestPat { span: DUMMY_SP, dot3_token: DUMMY_SP, arg: Box::new(p), type_ann: None }));
+            e.spread = Some(DUMMY_SP);
+        } else {
+            params = names.iter().map(|p| ast::Pat::Ident(ast::Ident::new_no_ctxt(p.as_str().into(), DUMMY_SP).into())).collect();
+        }
         let list = ast::Expr::Array(ast::ArrayLit { span: DUMMY_SP, elems });
         let mut body = ast::Expr::Call(call(ident("__call"), vec![arg(ident(&v)), arg(list)]));
         if sig.ret != Ty::Void && !self.is_unknown(sig.ret) {

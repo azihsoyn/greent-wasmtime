@@ -13,7 +13,7 @@ fn run_file(name: &str, extension: &str) {
     let file = dir.join(format!("{name}.{extension}"));
     let source = std::fs::read_to_string(&file).unwrap();
     let wasm = greent_tsc::compile(file.to_str().unwrap(), &source).unwrap_or_else(|e| panic!("{e}"));
-    let path = std::env::temp_dir().join(format!("greent-tsc-{name}-{}.wasm", std::process::id()));
+    let path = std::env::temp_dir().join(format!("greent-tsc-{}-{}.wasm", name.replace('/', "-"), std::process::id()));
     std::fs::write(&path, wasm).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_greent")).arg("--workers").arg("1").arg(&path).output().unwrap();
     let _ = std::fs::remove_file(&path);
@@ -460,6 +460,33 @@ fn greent_runs_javascript() {
 #[test]
 fn overloads_match_node() {
     run("overloads");
+}
+
+/// Local variables with the names of imports.
+#[test]
+fn hidden_imports_match_node() {
+    run("hidden-imports");
+}
+
+/// Functions with and without rest parameters where the other is expected.
+#[test]
+fn rest_functions_match_node() {
+    run("rest-functions");
+}
+
+/// `require` and `module.exports`, also of `node:events` and `node:assert`.
+#[test]
+fn commonjs_matches_node() {
+    run_file("commonjs/main", "js");
+    run_file("commonjs/events", "js");
+    run_file("commonjs/assert", "js");
+    run_file("commonjs/inside", "js");
+}
+
+/// `const` functions used by functions before them.
+#[test]
+fn js_later_functions_match_node() {
+    run_file("js-later-functions", "js");
 }
 
 /// Names of fields in files that are joined, and functions that never return.

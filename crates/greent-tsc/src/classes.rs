@@ -970,6 +970,69 @@ impl<'a> Compiler<'a> {
         Ok(ty)
     }
 
+    /// `(a, b) => ...` where a function of type `f` is wanted, which gives
+    /// them in a rest parameter: `(...r) => { let a = r[0], b = r[1]; ... }`.
+    pub(super) fn with_rest(&self, e: &ast::Expr, f: usize) -> Option<ast::Expr> {
+        let sig = self.sig_of(f);
+        let first = sig.params.len().checked_sub(1).filter(|_| sig.rest)?;
+        let mut e = e.clone();
+        let (params, span) = match &e {
+            ast::Expr::Arrow(a) => (a.params.clone(), a.span),
+            ast::Expr::Fn(f) => (f.function.params.iter().map(|p| p.pat.clone()).collect(), f.function.span),
+            _ => return None,
+        };
+        if params.len() <= first || params.iter().any(|p| matches!(p, ast::Pat::Rest(_))) {
+            return None;
+        }
+        let id = |n: &str| ast::Ident::new_no_ctxt(n.into(), span);
+        let all = || Box::new(ast::Expr::Ident(id("%rest")));
+        let number = |i: usize| Box::new(ast::Expr::Lit(ast::Lit::Num(ast::Number { span, value: i as f64, raw: None })));
+        let mut decls = Vec::new();
+        for (i, name) in params[first..].iter().cloned().enumerate() {
+            let prop = ast::MemberProp::Computed(ast::ComputedPropName { span, expr: number(i) });
+            let mut given = Box::new(ast::Expr::Member(ast::MemberExpr { span, obj: all(), prop }));
+            let Ty::Arr(k) = sig.params[first] else { return None };
+            if self.takes_undefined(self.elem(k)) {
+                let length = ast::MemberProp::Ident(ast::IdentName::new("length".into(), span));
+                let length = Box::new(ast::Expr::Member(ast::MemberExpr { span, obj: all(), prop: length }));
+                let test = Box::new(ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::Gt, left: length, right: number(i) }));
+                given = Box::new(ast::Expr::Cond(ast::CondExpr { span, test, cons: given, alt: Box::new(ast::Expr::Ident(id("undefined"))) }));
+            }
+            decls.push(ast::VarDeclarator { span, name, init: Some(given), definite: false });
+        }
+        let set = ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span, kind: ast::VarDeclKind::Let, decls, ..Default::default() })));
+        let rest = ast::Pat::Rest(ast::RestPat { span, dot3_token: span, arg: Box::new(ast::Pat::Ident(id("%rest").into())), type_ann: None });
+        match &mut e {
+            ast::Expr::Arrow(a) => {
+                a.params.truncate(first);
+                a.params.push(rest);
+                self.starts_with(a, set, sig.ret);
+            }
+            ast::Expr::Fn(f) => {
+                f.function.params.truncate(first);
+                f.function.params.push(ast::Param { span, decorators: Vec::new(), pat: rest });
+                f.function.body.as_mut()?.stmts.insert(0, set);
+            }
+            _ => return None,
+        }
+        Some(e)
+    }
+
+    /// Puts a statement before the body of an arrow function.
+    fn starts_with(&self, a: &mut ast::ArrowExpr, first: ast::Stmt, ret: Ty) {
+        match &mut *a.body {
+            ast::ArrowFunctionBody::FunctionBody(b) => b.stmts.insert(0, first),
+            ast::ArrowFunctionBody::Expr(x) => {
+                let (span, x) = (x.span(), x.clone());
+                let gives = match ret {
+                    Ty::Void if !self.hint_params_only => ast::Stmt::Expr(ast::ExprStmt { span, expr: x }),
+                    _ => ast::Stmt::Return(ast::ReturnStmt { span, arg: Some(x) }),
+                };
+                *a.body = ast::ArrowFunctionBody::FunctionBody(ast::FunctionBody { span, stmts: vec![first, gives], ..Default::default() });
+            }
+        }
+    }
+
     /// `(...xs) => ...` where a function of type `f` is wanted, which has no
     /// rest parameter: `(a, b) => { const xs = [a, b]; ... }`.
     pub(super) fn without_rest(&self, e: &ast::Expr, f: usize) -> Option<ast::Expr> {
@@ -1007,17 +1070,7 @@ impl<'a> Compiler<'a> {
             ast::Expr::Arrow(a) => {
                 a.params.pop();
                 a.params.extend(params);
-                match &mut *a.body {
-                    ast::ArrowFunctionBody::FunctionBody(b) => b.stmts.insert(0, all),
-                    ast::ArrowFunctionBody::Expr(x) => {
-                        let (span, x) = (x.span(), x.clone());
-                        let gives = match sig.ret {
-                            Ty::Void if !self.hint_params_only => ast::Stmt::Expr(ast::ExprStmt { span, expr: x }),
-                            _ => ast::Stmt::Return(ast::ReturnStmt { span, arg: Some(x) }),
-                        };
-                        *a.body = ast::ArrowFunctionBody::FunctionBody(ast::FunctionBody { span, stmts: vec![all, gives], ..Default::default() });
-                    }
-                }
+                self.starts_with(a, all, sig.ret);
             }
             ast::Expr::Fn(f) => {
                 f.function.params.pop();

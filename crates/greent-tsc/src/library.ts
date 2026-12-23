@@ -2644,13 +2644,16 @@ function __keysOf(x: unknown): string[] {
 }
 
 function __hasKey(x: unknown, key: string): boolean {
-  return __isRecord(x) ? (x as Record<string, unknown>).__has(key) : __keysOf(x).includes(key);
+  if (__isRecord(x)) return (x as Record<string, unknown>).__has(key);
+  // Those that `Object.keys` does not give.
+  if (x instanceof Error && (key === "message" || key === "name" || (key === "cause" && x.cause !== undefined))) return true;
+  return __keysOf(x).includes(key);
 }
 
 function __fieldOf(x: unknown, key: string): unknown {
   if (__kind(x) === 6) return __valueAt(x, __small(key));
   const n = __size(x);
-  for (let i = 0; i < n; i++) if (__keyAt(x, i) === key) return __valueAt(x, i);
+  for (let i = 0; i < n; i++) if (__slotAt(x, i) === key) return __valueAt(x, i);
   return undefined;
 }
 
