@@ -135,7 +135,8 @@ impl<'a> Compiler<'a> {
         out.push_str(&id);
         for c in 0..count {
             for i in 0..self.classes[c].fields.len() {
-                let name = self.classes[c].fields[i].0.encode_utf16().collect();
+                let name = &self.classes[c].fields[i].0;
+                let name = name.strip_prefix("get.").unwrap_or(name).encode_utf16().collect();
                 lits.push(self.lit_index(name));
             }
         }
@@ -145,7 +146,7 @@ impl<'a> Compiler<'a> {
             let mut inner = String::new();
             for (i, (name, ty)) in fields.iter().enumerate() {
                 let _ = write!(inner, "(if (i32.eq (local.get $i) (i32.const {i})) (then ");
-                if name.starts_with('#') {
+                if name.starts_with('#') || name.starts_with("set.") {
                     let _ = writeln!(inner, "(return (call $lit{empty}))))");
                     continue;
                 }
@@ -174,7 +175,14 @@ impl<'a> Compiler<'a> {
         Self::by_number(&mut out, count, "(local.get $id)", &mut |c| {
             let n = self.cname(c);
             let mut inner = String::new();
-            for (i, (_, ty)) in self.classes[c].fields.iter().enumerate() {
+            for (i, (name, ty)) in self.classes[c].fields.iter().enumerate() {
+                if let (true, Ty::Fn(f)) = (name.starts_with("get."), *ty) {
+                    // What the getter of an object literal gives.
+                    let get = format!("(struct.get ${n} {} (ref.cast (ref ${n}) (local.get $v)))", i + 1);
+                    let to = unions::to_union_code(self.sig_of(f).ret).replace('\n', " ");
+                    let _ = writeln!(inner, "(if (i32.eq (local.get $i) (i32.const {i})) (then {get} (struct.get $FN{f} 0 {get}) (call_indirect $fns (type $FT{f})) {to} return))");
+                    continue;
+                }
                 let to = unions::to_union_code(*ty).replace('\n', " ");
                 let _ = writeln!(inner, "(if (i32.eq (local.get $i) (i32.const {i})) (then (struct.get ${n} {} (ref.cast (ref ${n}) (local.get $v))) {to} return))", i + 1);
             }

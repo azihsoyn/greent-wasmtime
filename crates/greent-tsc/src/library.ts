@@ -2211,6 +2211,107 @@ function __format(...args: unknown[]): string {
   return s;
 }
 
+class __Console {
+  indent: string = "";
+  timers: Map<string, number> = new Map<string, number>();
+  counts: Map<string, number> = new Map<string, number>();
+}
+
+const __console: __Console = new __Console();
+
+// A line of `console.log` inside of the groups that are open.
+function __grouped(s: string): string {
+  const by = __console.indent;
+  return by === "" ? s : by + s.split("\n").join("\n" + by);
+}
+
+function __console_group(...label: unknown[]): void {
+  if (label.length > 0) console.log(...label);
+  __console.indent += "  ";
+}
+
+function __console_groupEnd(): void { __console.indent = __console.indent.slice(2); }
+
+function __console_time(label: string = "default"): void {
+  if (__console.timers.has(label)) console.warn("Warning: Label '" + label + "' already exists for console.time()");
+  else __console.timers.set(label, performance.now());
+}
+
+function __console_timeLog(label: string = "default", ...more: unknown[]): void {
+  const from = __console.timers.get(label);
+  if (from === undefined) { console.warn("Warning: No such label '" + label + "' for console.timeLog()"); return; }
+  const ms = performance.now() - from;
+  console.log(label + ": " + (ms >= 1000 ? (ms / 1000).toFixed(3) + "s" : Number(ms.toFixed(3)) + "ms"), ...more);
+}
+
+function __console_timeEnd(label: string = "default"): void {
+  if (!__console.timers.has(label)) { console.warn("Warning: No such label '" + label + "' for console.timeEnd()"); return; }
+  __console_timeLog(label);
+  __console.timers.delete(label);
+}
+
+function __console_count(label: string = "default"): void {
+  const n = (__console.counts.get(label) ?? 0) + 1;
+  __console.counts.set(label, n);
+  console.log(label + ": " + n);
+}
+
+function __console_countReset(label: string = "default"): void {
+  if (!__console.counts.delete(label)) console.warn("Warning: Count for '" + label + "' does not exist");
+}
+
+function __console_assert(ok: unknown, ...what: unknown[]): void {
+  if (ok) return;
+  if (what.length === 0) console.warn("Assertion failed");
+  else console.warn("Assertion failed: " + __text(what[0]), ...what.slice(1));
+}
+
+function __console_dir(x: unknown, options: { depth?: number | null } = {}): void {
+  const depth = options.depth;
+  console.log(new __Inspector().value(x, depth === null || depth === Infinity ? -1e9 : depth === undefined ? 0 : 2 - depth));
+}
+
+function __console_table(rows: unknown): void {
+  if (__kind(rows) < 6) { console.log(rows); return; }
+  const keys = (x: unknown): string[] => {
+    if (__kind(x) !== 6) return __keysOf(x);
+    const all: string[] = [];
+    for (let i = 0; i < __size(x); i++) all.push("" + i);
+    return all;
+  };
+  const show = (x: unknown): string => new __Inspector().value(x, __kind(x) === 7 && __keysOf(x).length > 2 ? 3 : 2);
+  const names = keys(rows), columns: string[] = [], cells: Map<string, string>[] = [], values: string[] = [];
+  let single = false;
+  for (const name of names) {
+    const row = __property(rows, name), cell = new Map<string, string>();
+    let value = "";
+    if (__kind(row) > 5) {
+      for (const k of keys(row)) {
+        if (!columns.includes(k)) columns.push(k);
+        cell.set(k, show(__property(row, k)));
+      }
+    } else {
+      value = show(row);
+      single = true;
+    }
+    cells.push(cell);
+    values.push(value);
+  }
+  const heads = ["(index)", ...columns], table: string[][] = [names];
+  for (const k of columns) table.push(cells.map((c) => c.get(k) ?? ""));
+  if (single) { heads.push("Values"); table.push(values); }
+  const widths = heads.map((h, i) => { let w = h.length; for (const s of table[i]) w = Math.max(w, s.length); return w + 2; });
+  const line = (l: string, m: string, r: string): string => l + widths.map((w) => "─".repeat(w)).join(m) + r;
+  const row = (of: string[]): string => "│" + of.map((s, i) => " " + s.padEnd(widths[i] - 1)).join("│") + "│";
+  const out = [line("┌", "┬", "┐"), row(heads), line("├", "┼", "┤")];
+  for (let i = 0; i < names.length; i++) out.push(row(table.map((c) => c[i])));
+  out.push(line("└", "┴", "┘"));
+  console.log(out.join("\n"));
+}
+
+// What the function of a tagged template takes first.
+type TemplateStringsArray = string[];
+
 // --- Records: `Record<string, V>` and `{ [k: string]: V }`.
 
 class __Record<V> {

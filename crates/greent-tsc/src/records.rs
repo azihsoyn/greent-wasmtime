@@ -554,7 +554,12 @@ impl<'a> Compiler<'a> {
             return self.library_call(func, c.span, "__keysOf", ty, Vec::new(), None).map(Some);
         }
         let Ty::Obj(id) = ty else { return self.err(x.span(), format!("`Object.{what}` of {} is not supported yet", self.tn(ty))) };
-        let fields: Vec<(String, Ty)> = self.classes[id].fields.iter().filter(|f| !f.0.starts_with('#')).cloned().collect();
+        // Without private fields; those of a getter or setter have its name.
+        let shown = |f: &(String, Ty)| match (f.0.strip_prefix("get."), f.1) {
+            (Some(name), Ty::Fn(g)) => Some((name.to_string(), self.sig_of(g).ret)),
+            _ => (!f.0.starts_with('#') && !f.0.starts_with("set.")).then(|| f.clone()),
+        };
+        let fields: Vec<(String, Ty)> = self.classes[id].fields.iter().filter_map(shown).collect();
         if !self.plain_keys(ty) {
             return self.err(x.span(), format!("`Object.{what}` needs an object whose fields are all known here yet"));
         }

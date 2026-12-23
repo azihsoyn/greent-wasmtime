@@ -808,7 +808,67 @@ impl VisitMut for File {
         a.visit_mut_children_with(self);
     }
 
+    /// `get x() {}` and `set x(v) {}` of an object literal are methods with
+    /// names of their own, as those of classes are.
+    fn visit_mut_prop(&mut self, p: &mut ast::Prop) {
+        let named = |key: &ast::PropName, of: &str| match key {
+            ast::PropName::Ident(k) => Some(ast::PropName::Ident(ast::IdentName::new(format!("{of}{}", k.sym).into(), k.span))),
+            _ => None,
+        };
+        let new = match p {
+            ast::Prop::Getter(g) => named(&g.key, "get.").map(|key| ast::MethodProp { key, function: g.function.clone() }),
+            ast::Prop::Setter(s) => named(&s.key, "set.").map(|key| {
+                let mut function = s.function.clone();
+                function.return_type = Some(ann(keyword(ast::TsKeywordTypeKind::TsVoidKeyword, s.span)));
+                ast::MethodProp { key, function }
+            }),
+            _ => None,
+        };
+        if let Some(m) = new {
+            *p = ast::Prop::Method(m);
+        }
+        p.visit_mut_children_with(self);
+    }
+
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        // The methods of `console` that are functions of the library.
+        if let ast::Expr::Call(c) = e {
+            if let ast::Callee::Expr(f) = &mut c.callee {
+                if let (true, ast::Expr::Member(ast::MemberExpr { prop: ast::MemberProp::Ident(p), .. })) = (is_console(f), &**f) {
+                    let method = match &*p.sym {
+                        "groupCollapsed" => "group",
+                        m => m,
+                    };
+                    if matches!(method, "group" | "groupEnd" | "time" | "timeEnd" | "timeLog" | "count" | "countReset" | "assert" | "table" | "dir") {
+                        **f = ident(&format!("__console_{method}"), p.span);
+                    }
+                }
+            }
+        }
+        // String.raw`...`
+        if let ast::Expr::TaggedTpl(t) = e {
+            if matches!(&*t.tag, ast::Expr::Member(m) if matches!((&*m.obj, &m.prop), (ast::Expr::Ident(o), ast::MemberProp::Ident(p)) if &*o.sym == "String" && &*p.sym == "raw")) {
+                let mut tpl = (*t.tpl).clone();
+                for q in &mut tpl.quasis {
+                    q.cooked = Some((&*q.raw).into());
+                }
+                *e = ast::Expr::Tpl(tpl);
+            } else {
+                // tag`a${x}b` is `tag(["a", "b"], x)`.
+                let text = |q: &ast::TplElement| {
+                    let value = q.cooked.clone().unwrap_or_else(|| (&*q.raw).into());
+                    Some(ast::ExprOrSpread { spread: None, expr: Box::new(ast::Expr::Lit(ast::Lit::Str(ast::Str { span: q.span, value, raw: None }))) })
+                };
+                let texts = ast::ArrayLit { span: t.tpl.span, elems: t.tpl.quasis.iter().map(text).collect() };
+                let mut args = vec![ast::Expr::Array(texts)];
+                args.extend(t.tpl.exprs.iter().map(|x| (**x).clone()));
+                let mut c = call((*t.tag).clone(), args, t.span);
+                if let ast::Expr::Call(c) = &mut c {
+                    c.type_args = t.type_params.take();
+                }
+                *e = c;
+            }
+        }
         // `globalThis.x`
         if let ast::Expr::Member(m) = e {
             if let (ast::Expr::Ident(g), ast::MemberProp::Ident(p)) = (&*m.obj, &m.prop) {

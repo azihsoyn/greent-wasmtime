@@ -1654,11 +1654,11 @@ impl<'a> Compiler<'a> {
     fn set_accessor(&mut self, func: &mut Func, span: Span, m: &ast::MemberExpr, op: Option<ast::BinaryOp>, right: &ast::Expr, keep: bool) -> R<Option<Ty>> {
         let ast::MemberProp::Ident(p) = &m.prop else { return Ok(None) };
         let set = format!("set.{}", p.sym);
-        if !self.classes.iter().any(|c| c.methods.contains_key(&set)) {
+        if !(0..self.classes.len()).any(|c| self.has_accessor(c, &set)) {
             return Ok(None);
         }
         let ty = self.aside(func, &m.obj)?.0;
-        if !matches!(ty, Ty::Obj(c) if self.classes[c].methods.contains_key(&set)) {
+        if !matches!(ty, Ty::Obj(c) if self.has_accessor(c, &set)) {
             return Ok(None);
         }
         let ident = |n: &str| Box::new(ast::Expr::Ident(ast::Ident::new_no_ctxt(n.into(), span)));
@@ -1923,9 +1923,13 @@ impl<'a> Compiler<'a> {
         }
         // `%d` and the like, and arguments whose number is not known here.
         let formats = |a: &ast::ExprOrSpread| matches!(&*a.expr, ast::Expr::Lit(ast::Lit::Str(s)) if s.value.to_string_lossy().contains('%'));
-        if c.args.len() > 1 && formats(&c.args[0]) || c.args.iter().any(|a| a.spread.is_some()) {
+        let grouped = self.spec.library.contains("__console_group");
+        if grouped || c.args.len() > 1 && formats(&c.args[0]) || c.args.iter().any(|a| a.spread.is_some()) {
             let callee = ast::Expr::Ident(ast::Ident::new_no_ctxt("__format".into(), c.span));
             self.call(func, &ast::CallExpr { callee: ast::Callee::Expr(Box::new(callee)), ..c.clone() })?;
+            if grouped {
+                self.library_call(func, c.span, "__grouped", Ty::Str, Vec::new(), None)?;
+            }
             func.emit("call $str_print");
             self.end_line(func, stderr);
             return Ok(());
@@ -3271,7 +3275,6 @@ mod tests {
             "let a = 1; let b = true; a = b;",
             "expected number, found boolean",
         );
-        fails("const o = { get a(): number { return 1; } };", "not supported yet");
         fails("interface P { x: number; }\nconst p: P = {};", "`x` of `P` is missing");
         fails("interface P { x: number; }\nconst p: P = { x: 1, y: 2 };", "`P` has no field `y`");
         fails("interface P { x: number; }\nclass A implements P { y: number = 0; }", "`A` does not implement `x` of `P`");
