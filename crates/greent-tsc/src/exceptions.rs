@@ -1,64 +1,34 @@
 //! `throw`, `try`, `catch` and `finally`. A thrown value is an `anyref`, as
 //! a union holds it, thrown with the tag `$exc`; a `catch` variable is a
 //! union of what can be thrown, narrowed with `instanceof` or `typeof`.
+//! `finally` is compiled once: what leaves the `try` (its end, a throw,
+//! `return`, `break` or `continue`) is noted, and goes on after `finally`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use swc_common::Spanned;
 use swc_ecma_ast as ast;
-use swc_ecma_visit::{Visit, VisitWith};
 
 use super::{unions, Compiler, Func, Label, R, Ty};
 
 /// `Error`, for programs that use it without declaring it.
 pub(super) const ERROR_CLASS: &str = "\nclass Error {\n  message: string;\n  constructor(message: string) {\n    this.message = message;\n  }\n}\n";
 
-/// Whether a block jumps out of itself with `return`, `break` or `continue`.
-#[derive(Default)]
-struct Jumps {
-    found: bool,
-    loops: usize,
+/// A `try` with `finally` being compiled. Whatever leaves the `try` or its
+/// `catch` first notes how in `how`, then runs `finally`, which goes on with it.
+pub(super) struct Finally {
+    /// The local with one of the `BY_*` below, 0 when the end was reached.
+    how: String,
+    /// The local with the value of a `return`.
+    value: String,
+    /// The jumps that leave it, as `BY_*`.
+    jumps: BTreeSet<i32>,
 }
 
-impl Visit for Jumps {
-    fn visit_return_stmt(&mut self, _: &ast::ReturnStmt) {
-        self.found = true;
-    }
-
-    fn visit_break_stmt(&mut self, _: &ast::BreakStmt) {
-        if self.loops == 0 {
-            self.found = true;
-        }
-    }
-
-    fn visit_continue_stmt(&mut self, _: &ast::ContinueStmt) {
-        if self.loops == 0 {
-            self.found = true;
-        }
-    }
-
-    fn visit_for_stmt(&mut self, s: &ast::ForStmt) {
-        self.loops += 1;
-        s.visit_children_with(self);
-        self.loops -= 1;
-    }
-
-    fn visit_while_stmt(&mut self, s: &ast::WhileStmt) {
-        self.loops += 1;
-        s.visit_children_with(self);
-        self.loops -= 1;
-    }
-
-    fn visit_do_while_stmt(&mut self, s: &ast::DoWhileStmt) {
-        self.loops += 1;
-        s.visit_children_with(self);
-        self.loops -= 1;
-    }
-
-    fn visit_function(&mut self, _: &ast::Function) {}
-
-    fn visit_arrow_expr(&mut self, _: &ast::ArrowExpr) {}
-}
+const BY_THROW: i32 = 1;
+const BY_RETURN: i32 = 2;
+const BY_BREAK: i32 = 3;
+const BY_CONTINUE: i32 = 4;
 
 impl<'a> Compiler<'a> {
     pub(super) fn throw(&mut self, func: &mut Func, t: &ast::ThrowStmt) -> R<()> {
@@ -86,32 +56,73 @@ impl<'a> Compiler<'a> {
         let Some(fin) = &t.finalizer else {
             return self.try_catch(func, t);
         };
-        let mut jumps = Jumps::default();
-        t.block.visit_with(&mut jumps);
-        if let Some(h) = &t.handler {
-            h.body.visit_with(&mut jumps);
-        }
-        if jumps.found {
-            return self.err(t.span, "`return`, `break` or `continue` inside a `try` with `finally` is not supported yet");
-        }
-        // Run `finally` on the way out, and on the way out of a throw, then
-        // throw again.
-        let x = format!("$exn{}", func.raw_locals.len());
+        let n = func.raw_locals.len();
+        let (x, how, value) = (format!("$exn{n}"), format!("$how{n}"), format!("$ret{n}"));
         func.raw_locals.push((x.clone(), "exnref".into()));
-        func.emit("block $fin_done\nblock $fin_throw (result exnref)\ntry_table (catch_all_ref $fin_throw)");
-        func.labels.extend([Label::Other, Label::Other, Label::Other]);
+        func.raw_locals.push((how.clone(), "i32".into()));
+        func.emit(&format!(
+            "i32.const 0\nlocal.set {how}\nblock $finally\nblock $thrown (result exnref)\ntry_table (catch_all_ref $thrown)"
+        ));
+        func.finally.push(Finally { how: how.clone(), value: value.clone(), jumps: BTreeSet::new() });
+        func.labels.extend([Label::Finally, Label::Other, Label::Other]);
         self.try_catch(func, t)?;
         func.labels.truncate(func.labels.len() - 3);
-        func.emit("end");
-        func.labels.extend([Label::Other, Label::Other]);
+        let jumps = func.finally.pop().expect("pushed above").jumps;
+        func.emit(&format!("end\nbr $finally\nend\nlocal.set {x}\ni32.const {BY_THROW}\nlocal.set {how}\nend"));
         self.block(func, &fin.stmts)?;
-        func.emit("br $fin_done\nend");
-        func.labels.pop();
-        func.emit(&format!("local.set {x}"));
-        self.block(func, &fin.stmts)?;
-        func.emit(&format!("local.get {x}\nthrow_ref\nend"));
-        func.labels.pop();
+        func.emit(&format!("local.get {how}\ni32.const {BY_THROW}\ni32.eq\nif\nlocal.get {x}\nthrow_ref\nend"));
+        for by in jumps {
+            func.emit(&format!("local.get {how}\ni32.const {by}\ni32.eq\nif"));
+            func.labels.push(Label::Other);
+            match by {
+                BY_RETURN => {
+                    if func.ret != Ty::Void {
+                        func.raw_locals.push((value.clone(), self.wt(func.ret)));
+                        func.emit(&format!("local.get {value}"));
+                    }
+                    Self::leave(func);
+                }
+                BY_BREAK => _ = Self::jump(func, Label::Break),
+                _ => _ = Self::jump(func, Label::Continue),
+            }
+            func.labels.pop();
+            func.emit("end");
+        }
         Ok(())
+    }
+
+    /// Returns, with the value on the stack if the function has one, by way
+    /// of the innermost `finally` around.
+    pub(super) fn leave(func: &mut Func) {
+        match func.br_depth(Label::Finally) {
+            Some(depth) => {
+                if func.ret != Ty::Void {
+                    let value = func.finally.last().expect("has a label").value.clone();
+                    func.emit(&format!("local.set {value}"));
+                }
+                Self::to_finally(func, BY_RETURN, depth);
+            }
+            None => func.emit("return"),
+        }
+    }
+
+    /// `break` or `continue`, by way of the innermost `finally` it leaves;
+    /// false outside a loop.
+    pub(super) fn jump(func: &mut Func, to: Label) -> bool {
+        let by = if to == Label::Break { BY_BREAK } else { BY_CONTINUE };
+        let Some(depth) = func.br_depth(to) else { return false };
+        match func.br_depth(Label::Finally) {
+            Some(finally) if finally < depth => Self::to_finally(func, by, finally),
+            _ => func.emit(&format!("br {depth}")),
+        }
+        true
+    }
+
+    fn to_finally(func: &mut Func, by: i32, depth: usize) {
+        let f = func.finally.last_mut().expect("has a label");
+        f.jumps.insert(by);
+        let how = f.how.clone();
+        func.emit(&format!("i32.const {by}\nlocal.set {how}\nbr {depth}"));
     }
 
     /// `try { ... } catch (e) { ... }`, or the `try` alone.
