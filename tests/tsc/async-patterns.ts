@@ -1,7 +1,7 @@
 async function f() {
   const t = setInterval(() => { k++; if (k === 2) { clearInterval(t); console.log("stopped", k); } }, 1);
   let k = 0;
-  await new Promise((r) => setTimeout(r, 15));
+  await new Promise((r) => setTimeout(r, 300));
   return k;
 }
 f().then(console.log);

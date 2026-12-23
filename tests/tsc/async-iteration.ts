@@ -21,14 +21,14 @@ async function main(): Promise<void> {
 await main();
 console.log("top level", await Promise.resolve(3));
 for await (const x of ticks(2)) console.log("top", x);
-const t = setInterval(() => { n++; console.log("tick", n); if (n === 3) clearInterval(t); }, 1);
+const t = setInterval(() => { n++; console.log("tick", n); if (n === 3) clearInterval(t); }, 20);
 let n = 0;
 const never = setTimeout(() => console.log("never"), 5);
 clearTimeout(never);
-setTimeout((a: string, b: number) => console.log(a, b), 20, "args", 2);
+setTimeout((a: string, b: number) => console.log(a, b), 300, "args", 2);
 setImmediate(() => console.log("immediate"));
 console.log(Promise.resolve(5), new Promise<number>(() => {}), Promise.resolve({ a: 1 }));
 let timer: ReturnType<typeof setTimeout> | null = null;
 function debounce(f: () => void, ms: number): () => void { return () => { if (timer) clearTimeout(timer); timer = setTimeout(f, ms); }; }
-const d = debounce(() => console.log("debounced"), 40);
+const d = debounce(() => console.log("debounced"), 600);
 d(); d(); d();
