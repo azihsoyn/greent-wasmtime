@@ -311,6 +311,7 @@ impl Joiner<'_> {
             "path" => include_str!("node/path.ts"),
             "process" => include_str!("node/process.ts"),
             "greent:sys" => include_str!("node/sys.ts"),
+            "greent:threads" => include_str!("node/threads.ts"),
             _ => return Ok(None),
         };
         // No file has this path.

@@ -58,6 +58,7 @@ mod returns;
 mod strings;
 mod system;
 mod takes;
+mod threads;
 mod typed;
 mod unions;
 mod values;
@@ -317,7 +318,9 @@ pub fn compile(filename: &str, source: &str) -> Result<Vec<u8>, String> {
 pub fn compile_with(filename: &str, source: &str, load: Load) -> Result<Vec<u8>, String> {
     let text = compile_to_wat_with(filename, source, load)?;
     let wasm = wat::parse_str(&text).map_err(|e| format!("{filename}: the generated module is invalid: {e}"))?;
-    wasmparser::Validator::new()
+    // Threads share what they pass to each other.
+    let features = wasmparser::WasmFeatures::default() | wasmparser::WasmFeatures::THREADS | wasmparser::WasmFeatures::SHARED_EVERYTHING_THREADS;
+    wasmparser::Validator::new_with_features(features)
         .validate_all(&wasm)
         .map_err(|e| format!("{filename}: the generated module is invalid: {e}"))?;
     Ok(wasm)
@@ -730,6 +733,12 @@ impl<'a> Compiler<'a> {
         if self.globals.contains_key(promises::LOOP) {
             self.effect(&mut start, &promises::run(Span::default()))?;
         }
+        let thread = if self.threaded() {
+            let vars: Vec<&'a ast::VarDecl> = stmts.iter().filter_map(|s| if let ast::Stmt::Decl(ast::Decl::Var(v)) = s { Some(&**v) } else { None }).collect();
+            Some(self.thread_main(&vars)?)
+        } else {
+            None
+        };
         let mut out = String::new();
         out.push_str(RUNTIME);
         out.push_str("(tag $int_overflow)\n(tag $exc (param anyref))\n");
@@ -780,6 +789,10 @@ impl<'a> Compiler<'a> {
         }
         start.emit("call $rt_flush");
         start.emit(system::end(&out));
+        if let Some(func) = &thread {
+            out.push_str(&self.render("", "thread_main", &[], func));
+            out.push_str(&threads::start(uncaught));
+        }
         if let Some(name) = uncaught {
             out.push_str(&self.render("", "main", &[], &start));
             out.push_str(&exceptions::start(name));
@@ -807,6 +820,9 @@ impl<'a> Compiler<'a> {
         if out.contains("call $rt_sleep") {
             out.insert_str(0, promises::SLEEP_IMPORT);
             out.push_str(promises::SLEEP);
+        }
+        if thread.is_some() {
+            (types, out) = threads::share(&types, &out);
         }
         let mut out = format!("(module\n{types}{out}");
         if STRING_BASE as usize + self.strings.len() > STRING_LIMIT as usize {
@@ -2690,6 +2706,9 @@ impl<'a> Compiler<'a> {
             return self.hash(func, c);
         }
         if let ast::Expr::Ident(i) = &**callee {
+            if let Some(ty) = self.thread_call(func, c, &i.sym)? {
+                return Ok(ty);
+            }
             if let Some(ty) = self.system_call(func, c, &i.sym)? {
                 return Ok(ty);
             }

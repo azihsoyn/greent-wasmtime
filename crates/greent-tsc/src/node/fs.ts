@@ -24,30 +24,40 @@ export function readFileSync(path: string | number): Uint8Array;
 export function readFileSync(path: string | number, options: null): Uint8Array;
 export function readFileSync(path: string | number, options: string | { encoding: string; flag?: string }): string;
 export function readFileSync(path: string | number, options?: string | Encoding | null): string | Uint8Array {
-  const text = encoding(options) !== null;
-  const fd = typeof path === "number" ? path : path === "/dev/stdin" ? 0 : open(path, 0, READ, false);
-  const name = typeof path === "number" ? "" : path;
-  __wasi_fd_filestat_get(fd, BASE);
-  if (__load8(BASE + 16) === 3) {
-    __wasi_fd_close(fd);
-    throw new SystemError(31, "read", "");
-  }
-  let all: Contents;
+  __enter();
   try {
-    all = new Contents(fd, typeof path === "string" ? __load64(BASE + 32) : 0, name);
+    const text = encoding(options) !== null;
+    const fd = typeof path === "number" ? path : path === "/dev/stdin" ? 0 : open(path, 0, READ, false);
+    const name = typeof path === "number" ? "" : path;
+    __wasi_fd_filestat_get(fd, BASE);
+    if (__load8(BASE + 16) === 3) {
+      __wasi_fd_close(fd);
+      throw new SystemError(31, "read", "");
+    }
+    let all: Contents;
+    try {
+      all = new Contents(fd, typeof path === "string" ? __load64(BASE + 32) : 0, name);
+    } finally {
+      if (typeof path === "string" && fd !== 0) __wasi_fd_close(fd);
+    }
+    return text ? __utf8(all.bytes, 0, all.size) : __u8(all.bytes, all.size);
   } finally {
-    if (typeof path === "string" && fd !== 0) __wasi_fd_close(fd);
+    __leave();
   }
-  return text ? __utf8(all.bytes, 0, all.size) : __u8(all.bytes, all.size);
 }
 
 function write(path: string | number, data: string | Uint8Array, flags: number, append: boolean): void {
-  const fd = typeof path === "number" ? path : open(path, flags, WRITE, append);
+  __enter();
   try {
-    if (typeof data === "string") writeAll(fd, __bytes(data), __size8(data), "");
-    else writeAll(fd, __raw(data), data.length, "");
+    const fd = typeof path === "number" ? path : open(path, flags, WRITE, append);
+    try {
+      if (typeof data === "string") writeAll(fd, __bytes(data), __size8(data), "");
+      else writeAll(fd, __raw(data), data.length, "");
+    } finally {
+      if (typeof path === "string") __wasi_fd_close(fd);
+    }
   } finally {
-    if (typeof path === "string") __wasi_fd_close(fd);
+    __leave();
   }
 }
 export function writeFileSync(path: string | number, data: string | Uint8Array, options?: string | Encoding | null): void {
@@ -82,85 +92,125 @@ export class Stats {
   isSymbolicLink(): boolean { return this.kind === 7; }
 }
 function stat(path: string, follow: number, name: string): Stats {
-  const p = new Place(path, name, PATH);
-  const e = __wasi_path_filestat_get(p.fd, follow, p.at, p.size, BASE);
-  if (e !== 0) throw new SystemError(e, name, path);
-  return new Stats();
+  __enter();
+  try {
+    const p = new Place(path, name, PATH);
+    const e = __wasi_path_filestat_get(p.fd, follow, p.at, p.size, BASE);
+    if (e !== 0) throw new SystemError(e, name, path);
+    return new Stats();
+  } finally {
+    __leave();
+  }
 }
 export function statSync(path: string): Stats { return stat(path, 1, "stat"); }
 export function lstatSync(path: string): Stats { return stat(path, 0, "lstat"); }
 export function existsSync(path: string): boolean {
+  __enter();
   try {
-    stat(path, 1, "access");
-    return true;
-  } catch {
-    return false;
+    try {
+      stat(path, 1, "access");
+      return true;
+    } catch {
+      return false;
+    }
+  } finally {
+    __leave();
   }
 }
 
 export function readdirSync(path: string): string[] {
-  const out: string[] = [];
-  const p = new Place(path, "scandir", PATH);
-  const e = __wasi_path_open(p.fd, 1, p.at, p.size, 2, READ, 0, 0, BASE);
-  if (e !== 0) throw new SystemError(e, "scandir", path);
-  const fd = __load32(BASE), size = 65536;
-  __room(8 + size);
-  let cookie = 0;
-  while (true) {
-    const e = __wasi_fd_readdir(fd, BASE + 8, size, cookie, BASE);
-    if (e !== 0) {
-      __wasi_fd_close(fd);
-      throw new SystemError(e, "scandir", path);
+  __enter();
+  try {
+    const out: string[] = [];
+    const p = new Place(path, "scandir", PATH);
+    const e = __wasi_path_open(p.fd, 1, p.at, p.size, 2, READ, 0, 0, BASE);
+    if (e !== 0) throw new SystemError(e, "scandir", path);
+    const fd = __load32(BASE), size = 65536;
+    __room(8 + size);
+    let cookie = 0;
+    while (true) {
+      const e = __wasi_fd_readdir(fd, BASE + 8, size, cookie, BASE);
+      if (e !== 0) {
+        __wasi_fd_close(fd);
+        throw new SystemError(e, "scandir", path);
+      }
+      const used = __load32(BASE), end = BASE + 8 + used;
+      let at = BASE + 8, any = false;
+      while (at + 24 <= end) {
+        const n = __load32(at + 16);
+        if (at + 24 + n > end) break;
+        cookie = __load64(at);
+        const name = textAt(at + 24, n);
+        if (name !== "." && name !== "..") out.push(name);
+        at += 24 + n;
+        any = true;
+      }
+      if (used < size || !any) break;
     }
-    const used = __load32(BASE), end = BASE + 8 + used;
-    let at = BASE + 8, any = false;
-    while (at + 24 <= end) {
-      const n = __load32(at + 16);
-      if (at + 24 + n > end) break;
-      cookie = __load64(at);
-      const name = textAt(at + 24, n);
-      if (name !== "." && name !== "..") out.push(name);
-      at += 24 + n;
-      any = true;
-    }
-    if (used < size || !any) break;
+    __wasi_fd_close(fd);
+    return out.sort();
+  } finally {
+    __leave();
   }
-  __wasi_fd_close(fd);
-  return out.sort();
 }
 
 export function mkdirSync(path: string, options?: { recursive?: boolean }): void {
-  if (options?.recursive === true) {
-    if (existsSync(path)) return;
-    const cut = path.lastIndexOf("/");
-    if (cut > 0) mkdirSync(path.slice(0, cut), options);
+  __enter();
+  try {
+    if (options?.recursive === true) {
+      if (existsSync(path)) return;
+      const cut = path.lastIndexOf("/");
+      if (cut > 0) mkdirSync(path.slice(0, cut), options);
+    }
+    const p = new Place(path, "mkdir", PATH);
+    const e = __wasi_path_create_directory(p.fd, p.at, p.size);
+    if (e !== 0) throw new SystemError(e, "mkdir", path);
+  } finally {
+    __leave();
   }
-  const p = new Place(path, "mkdir", PATH);
-  const e = __wasi_path_create_directory(p.fd, p.at, p.size);
-  if (e !== 0) throw new SystemError(e, "mkdir", path);
 }
 export function unlinkSync(path: string): void {
-  const p = new Place(path, "unlink", PATH);
-  const e = __wasi_path_unlink_file(p.fd, p.at, p.size);
-  if (e !== 0) throw new SystemError(e, "unlink", path);
+  __enter();
+  try {
+    const p = new Place(path, "unlink", PATH);
+    const e = __wasi_path_unlink_file(p.fd, p.at, p.size);
+    if (e !== 0) throw new SystemError(e, "unlink", path);
+  } finally {
+    __leave();
+  }
 }
 export function rmdirSync(path: string): void {
-  const p = new Place(path, "rmdir", PATH);
-  const e = __wasi_path_remove_directory(p.fd, p.at, p.size);
-  if (e !== 0) throw new SystemError(e, "rmdir", path);
+  __enter();
+  try {
+    const p = new Place(path, "rmdir", PATH);
+    const e = __wasi_path_remove_directory(p.fd, p.at, p.size);
+    if (e !== 0) throw new SystemError(e, "rmdir", path);
+  } finally {
+    __leave();
+  }
 }
 export function rmSync(path: string, options?: { recursive?: boolean; force?: boolean }): void {
-  if (options?.force === true) {
-    try { lstatSync(path); } catch { return; }
+  __enter();
+  try {
+    if (options?.force === true) {
+      try { lstatSync(path); } catch { return; }
+    }
+    if (!lstatSync(path).isDirectory()) return unlinkSync(path);
+    if (options?.recursive !== true) throw new SystemError(31, "rm", path);
+    for (const name of readdirSync(path)) rmSync(path + "/" + name, options);
+    rmdirSync(path);
+  } finally {
+    __leave();
   }
-  if (!lstatSync(path).isDirectory()) return unlinkSync(path);
-  if (options?.recursive !== true) throw new SystemError(31, "rm", path);
-  for (const name of readdirSync(path)) rmSync(path + "/" + name, options);
-  rmdirSync(path);
 }
 export function renameSync(from: string, to: string): void {
-  const a = new Place(from, "rename", PATH), b = new Place(to, "rename", PATH + a.size);
-  const e = __wasi_path_rename(a.fd, a.at, a.size, b.fd, b.at, b.size);
-  if (e !== 0) throw new SystemError(e, "rename", from + "' -> '" + to);
+  __enter();
+  try {
+    const a = new Place(from, "rename", PATH), b = new Place(to, "rename", PATH + a.size);
+    const e = __wasi_path_rename(a.fd, a.at, a.size, b.fd, b.at, b.size);
+    if (e !== 0) throw new SystemError(e, "rename", from + "' -> '" + to);
+  } finally {
+    __leave();
+  }
 }
 export function copyFileSync(from: string, to: string): void { writeFileSync(to, readFileSync(from)); }

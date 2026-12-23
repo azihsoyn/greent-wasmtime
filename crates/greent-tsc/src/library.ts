@@ -2846,7 +2846,7 @@ class __Loop {
     }
     this.now = performance.now();
     const next = this.timers.length > 0 ? this.timers[0].due : Infinity;
-    if (next <= this.now) return true;
+    if (__receive() || next <= this.now) return true;
     if (this.soon.length > 0) {
       this.round = this.soon;
       this.soon = [];
@@ -2873,6 +2873,62 @@ class __Loop {
   run(): void { while (this.step()) {} }
 }
 const __loop: __Loop = new __Loop();
+
+// --- Threads (threads.rs). ---
+
+class __Shared {
+  // What the threads that start now are for.
+  starting: (() => void)[] = [];
+}
+const __sharedState: __Shared = new __Shared();
+
+// The jobs that other threads give to this one.
+class __Inbox {
+  at: number = __block();
+  jobs: (() => void)[] = [];
+  post(job: () => void): void {
+    __lock(this.at + 200);
+    this.jobs.push(job);
+    __unlock(this.at + 200);
+    __wake(this.at + 204);
+  }
+}
+const __inbox: __Inbox = new __Inbox();
+
+function __take(): boolean {
+  const from = __inbox;
+  if (!__posted(from.at + 204)) return false;
+  __lock(from.at + 200);
+  const jobs = from.jobs;
+  from.jobs = [];
+  __unlock(from.at + 200);
+  for (const job of jobs) __loop.add(job);
+  return true;
+}
+
+function __threadMain(): void {
+  __lock(220);
+  const job = __sharedState.starting.pop();
+  __unlock(220);
+  if (job !== undefined) job();
+}
+
+function __go<T>(f: () => T | Promise<T>): Promise<T> {
+  const home = __inbox;
+  return new Promise<T>((resolve, reject) => {
+    __lock(220);
+    __sharedState.starting.push(() => {
+      const run = async (): Promise<T> => f();
+      run().then(
+        (x) => home.post(() => { __loop.waiting--; resolve(x); }),
+        (e) => home.post(() => { __loop.waiting--; reject(e); }),
+      );
+    });
+    __unlock(220);
+    if (__start() < 0) throw new Error("cannot start a thread");
+    __loop.waiting++;
+  });
+}
 
 function __setTimeout(job: () => void, ms: number = 1): __Timer { return __loop.start(job, ms, false); }
 function __setInterval(job: () => void, ms: number = 1): __Timer { return __loop.start(job, ms, true); }
