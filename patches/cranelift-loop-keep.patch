@@ -1,0 +1,417 @@
+diff --git a/cranelift/codegen/src/context.rs b/cranelift/codegen/src/context.rs
+index 30dde80a..0e327d53 100644
+--- a/cranelift/codegen/src/context.rs
++++ b/cranelift/codegen/src/context.rs
+@@ -402,6 +402,8 @@ impl Context {
+             ctrl_plane,
+             &mut self.cfg,
+             fisa.flags.enable_licm(),
++            // greent patch: slower on Neoverse V3, though it saves instructions.
++            fisa.flags.schedule_for() != crate::settings::ScheduleFor::NeoverseV3,
+             // greent patch.
+             fisa.flags.hoist_large_constants()
+                 && fisa.isa.is_some_and(|isa| {
+diff --git a/cranelift/codegen/src/egraph/elaborate.rs b/cranelift/codegen/src/egraph/elaborate.rs
+index 4a8d69e8..824887b8 100644
+--- a/cranelift/codegen/src/egraph/elaborate.rs
++++ b/cranelift/codegen/src/egraph/elaborate.rs
+@@ -99,6 +99,18 @@ pub(crate) struct Elaborator<'a> {
+     /// greent patch (off unless `GREENT_CRANELIFT_LICM_MAX_BLOCKS=N`): loops
+     /// with more than N blocks, which nothing is hoisted out of.
+     licm_blocked: Option<SecondaryMap<Loop, bool>>,
++    /// greent patch: the loops where `keep_value` applies.
++    kept: KeptValues,
++}
++
++/// greent patch: the loops where a value stays in a register instead of being
++/// computed again.
++#[derive(Default)]
++struct KeptValues {
++    /// A value from outside of the loop that a compare in it takes.
++    bound: SecondaryMap<Loop, bool>,
++    /// The next value of a loop variable, right after the loop.
++    next: SecondaryMap<Loop, bool>,
+ }
+ 
+ /// Sentinel for `Elaborator::loop_stack_index`: this loop is not currently on
+@@ -187,6 +199,7 @@ impl<'a> Elaborator<'a> {
+         stats: &'a mut Stats,
+         ctrl_plane: &'a mut ControlPlane,
+         enable_licm: bool,
++        keep_loop_bound: bool,
+     ) -> Self {
+         let num_values = func.dfg.num_values();
+         let mut value_to_best_value =
+@@ -211,10 +224,41 @@ impl<'a> Elaborator<'a> {
+             ctrl_plane,
+             enable_licm,
+             licm_blocked: None,
++            kept: KeptValues::default(),
+         }
++        .with_kept_values(keep_loop_bound)
+         .with_licm_limit()
+     }
+ 
++    /// greent patch: in loops with many blocks or with a loop inside,
++    /// registers are short, and a value kept in one may cost a spill.
++    fn with_kept_values(mut self, keep_loop_bound: bool) -> Self {
++        const MAX_BLOCKS: u32 = 16;
++        let (bound, next) = (keep_loop_bound && loop_bound_enabled(), loop_exit_enabled());
++        if !(bound || next) || self.loop_analysis.loops().next().is_none() {
++            return self;
++        }
++        let mut counts: SecondaryMap<Loop, u32> = SecondaryMap::with_default(0);
++        for block in self.func.layout.blocks() {
++            let mut lp = self.loop_analysis.innermost_loop(block);
++            while let Some(l) = lp {
++                counts[l] += 1;
++                lp = self.loop_analysis.loop_parent(l);
++            }
++        }
++        for l in self.loop_analysis.loops() {
++            let small = counts[l] <= MAX_BLOCKS;
++            self.kept.bound[l] = bound && small;
++            self.kept.next[l] = next && small;
++        }
++        for l in self.loop_analysis.loops() {
++            if let Some(parent) = self.loop_analysis.loop_parent(l) {
++                self.kept.next[parent] = false;
++            }
++        }
++        self
++    }
++
+     /// greent patch: an invariant hoisted out of a loop is live, and in a
+     /// large loop usually spilled, across the whole loop, and computed and
+     /// stored on every entry even when only a rarely taken path uses it (an
+@@ -522,6 +566,8 @@ impl<'a> Elaborator<'a> {
+     fn maybe_remat_arg(
+         remat_values: &FxHashSet<Value>,
+         value_to_best_value: &SecondaryMap<Value, BestEntry>,
++        loops: (&LoopAnalysis, &DominatorTree, &KeptValues),
++        user: Opcode,
+         func: &mut Function,
+         remat_copies: &mut FxHashMap<(Block, Value), Value>,
+         insert_block: Block,
+@@ -539,6 +585,7 @@ impl<'a> Elaborator<'a> {
+         // remat set contains original values, so look up the clone's original
+         // best value before checking whether it should be rematerialized.
+         if arg.in_block != insert_block && remat_values.contains(&value_to_best_value[arg.value].1)
++            && !keep_value(func, loops, user, arg, insert_block)
+         {
+             let new_value = match remat_copies.entry((insert_block, arg.value)) {
+                 HashEntry::Occupied(o) => *o.get(),
+@@ -780,10 +827,13 @@ impl<'a> Elaborator<'a> {
+                     // the rematerializing instruction for this block
+                     // yet, create one.
+                     let mut remat_arg = false;
++                    let user = self.func.dfg.insts[inst].opcode();
+                     for arg_value in arg_values.iter_mut() {
+                         if Self::maybe_remat_arg(
+                             &self.remat_values,
+                             &self.value_to_best_value,
++                            (self.loop_analysis, self.domtree, &self.kept),
++                            user,
+                             &mut self.func,
+                             &mut self.remat_copies,
+                             insert_block,
+@@ -936,6 +986,8 @@ impl<'a> Elaborator<'a> {
+                 Self::maybe_remat_arg(
+                     &self.remat_values,
+                     &self.value_to_best_value,
++                    (self.loop_analysis, self.domtree, &self.kept),
++                    self.func.dfg.insts[inst].opcode(),
+                     &mut self.func,
+                     &mut self.remat_copies,
+                     block,
+@@ -1040,3 +1092,87 @@ fn licm_max_blocks() -> u32 {
+ fn licm_max_blocks() -> u32 {
+     0
+ }
++
++/// greent patch: whether to keep `arg` in a register instead of computing it
++/// again in `block`, where an instruction `user` takes it.
++fn keep_value(
++    func: &Function,
++    (loops, domtree, kept): (&LoopAnalysis, &DominatorTree, &KeptValues),
++    user: Opcode,
++    arg: &ElaboratedValue,
++    block: Block,
++) -> bool {
++    let Some(inst) = func.dfg.value_def(arg.value).inst() else {
++        return false;
++    };
++    // A compare in a loop with a value from outside of it, such as the loop's
++    // bound: computing that again takes an instruction in every iteration.
++    if user == Opcode::Icmp
++        && let Some(l) = loops.innermost_loop(block)
++        && kept.bound[l]
++        && !loops.is_in_loop(arg.in_block, l)
++        && matches!(
++            func.dfg.insts[inst].opcode(),
++            Opcode::Band | Opcode::Bor | Opcode::Bxor | Opcode::Iadd | Opcode::Isub
++        )
++    {
++        return true;
++    }
++    // The next value of a loop variable, right after the loop: computing it
++    // again keeps the variable's old value too, which costs moves in the loop.
++    if let Some(l) = loops.innermost_loop(arg.in_block)
++        && kept.next[l]
++        && !loops.is_in_loop(block, l)
++        && is_loop_exit(func, loops, domtree, l, block)
++    {
++        let header = loops.loop_header(l);
++        return func
++            .dfg
++            .inst_values(inst)
++            .any(|v| matches!(func.dfg.value_def(v), ValueDef::Param(b, _) if b == header));
++    }
++    false
++}
++
++/// greent patch: whether `block` is immediately dominated by a block in `l`,
++/// possibly through blocks that only jump.
++fn is_loop_exit(
++    func: &Function,
++    loops: &LoopAnalysis,
++    domtree: &DominatorTree,
++    l: Loop,
++    mut block: Block,
++) -> bool {
++    while let Some(idom) = domtree.idom(block) {
++        if loops.is_in_loop(idom, l) {
++            return true;
++        }
++        if func.layout.first_inst(idom) != func.layout.last_inst(idom) {
++            return false;
++        }
++        block = idom;
++    }
++    false
++}
++
++#[cfg(feature = "std")]
++fn loop_bound_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_LOOP_BOUND").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn loop_bound_enabled() -> bool {
++    true
++}
++
++#[cfg(feature = "std")]
++fn loop_exit_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_LOOP_EXIT").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn loop_exit_enabled() -> bool {
++    true
++}
+diff --git a/cranelift/codegen/src/egraph/mod.rs b/cranelift/codegen/src/egraph/mod.rs
+index 2b2cbc8c..d8371037 100644
+--- a/cranelift/codegen/src/egraph/mod.rs
++++ b/cranelift/codegen/src/egraph/mod.rs
+@@ -132,6 +132,9 @@ pub struct EgraphPass<'a> {
+     /// Whether to hoist loop-invariant computations out of loops during
+     /// elaboration.
+     enable_licm: bool,
++    /// greent patch: whether a compare in a loop takes a value from outside of
++    /// it from a register, instead of computing it again.
++    keep_loop_bound: bool,
+     /// greent patch: the `hoist_large_constants` setting, on aarch64.
+     hoist_large_constants: bool,
+ }
+@@ -835,6 +838,7 @@ impl<'a> EgraphPass<'a> {
+         ctrl_plane: &'a mut ControlPlane,
+         cfg: &'a mut ControlFlowGraph,
+         enable_licm: bool,
++        keep_loop_bound: bool,
+         hoist_large_constants: bool,
+     ) -> Self {
+         Self {
+@@ -845,6 +849,7 @@ impl<'a> EgraphPass<'a> {
+             ctrl_plane,
+             cfg,
+             enable_licm,
++            keep_loop_bound,
+             hoist_large_constants,
+             branch_to_trap_analysis: BranchToTrapAnalysis::default(),
+             stats: Stats::default(),
+@@ -1338,6 +1343,7 @@ impl<'a> EgraphPass<'a> {
+             &mut self.stats,
+             self.ctrl_plane,
+             self.enable_licm,
++            self.keep_loop_bound,
+         );
+         elaborator.elaborate();
+ 
+diff --git a/cranelift/filetests/filetests/egraph/loop-keep-v3.clif b/cranelift/filetests/filetests/egraph/loop-keep-v3.clif
+new file mode 100644
+index 00000000..5a598f4b
+--- /dev/null
++++ b/cranelift/filetests/filetests/egraph/loop-keep-v3.clif
+@@ -0,0 +1,51 @@
++test optimize precise-output
++set opt_level=speed
++set schedule_for=neoverse_v3
++target aarch64
++
++;; On this CPU the bound is computed again in the loop.
++;; A loop with a bound computed outside, and its variable used after it.
++function %bound_and_next(i64, i32) -> i32 {
++block0(v0: i64, v1: i32):
++    v20 = iconst.i32 0xffff_fffc
++    v2 = band v1, v20
++    v3 = iconst.i32 0
++    jump block1(v3)
++
++block1(v4: i32):
++    v5 = uextend.i64 v4
++    v6 = iadd v0, v5
++    istore8 v4, v6
++    v21 = iconst.i32 4
++    v7 = iadd v4, v21
++    v8 = icmp ne v7, v2
++    brif v8, block1(v7), block2
++
++block2:
++    v9 = imul v7, v1
++    return v9
++}
++
++; function %bound_and_next(i64, i32) -> i32 fast {
++; block0(v0: i64, v1: i32):
++;     v3 = iconst.i32 0
++;     v21 = iconst.i32 4
++;     v20 = iconst.i32 -4
++;     v2 = band v1, v20  ; v20 = -4
++;     jump block1(v3)  ; v3 = 0
++;
++; block1(v4: i32):
++;     v5 = uextend.i64 v4
++;     v6 = iadd.i64 v0, v5
++;     istore8 v4, v6
++;     v22 = iconst.i32 4
++;     v23 = iadd v4, v22  ; v22 = 4
++;     v24 = band.i32 v1, v20  ; v20 = -4
++;     v25 = icmp ne v23, v24
++;     brif v25, block1(v23), block2
++;
++; block2:
++;     v9 = imul.i32 v23, v1
++;     return v9
++; }
++
+diff --git a/cranelift/filetests/filetests/egraph/loop-keep.clif b/cranelift/filetests/filetests/egraph/loop-keep.clif
+new file mode 100644
+index 00000000..1637e967
+--- /dev/null
++++ b/cranelift/filetests/filetests/egraph/loop-keep.clif
+@@ -0,0 +1,102 @@
++test optimize precise-output
++set opt_level=speed
++target aarch64
++target x86_64
++
++;; A loop with a bound computed outside, and its variable used after it.
++function %bound_and_next(i64, i32) -> i32 {
++block0(v0: i64, v1: i32):
++    v20 = iconst.i32 0xffff_fffc
++    v2 = band v1, v20
++    v3 = iconst.i32 0
++    jump block1(v3)
++
++block1(v4: i32):
++    v5 = uextend.i64 v4
++    v6 = iadd v0, v5
++    istore8 v4, v6
++    v21 = iconst.i32 4
++    v7 = iadd v4, v21
++    v8 = icmp ne v7, v2
++    brif v8, block1(v7), block2
++
++block2:
++    v9 = imul v7, v1
++    return v9
++}
++
++; function %bound_and_next(i64, i32) -> i32 fast {
++; block0(v0: i64, v1: i32):
++;     v3 = iconst.i32 0
++;     v21 = iconst.i32 4
++;     v20 = iconst.i32 -4
++;     v2 = band v1, v20  ; v20 = -4
++;     jump block1(v3)  ; v3 = 0
++;
++; block1(v4: i32):
++;     v5 = uextend.i64 v4
++;     v6 = iadd.i64 v0, v5
++;     istore8 v4, v6
++;     v22 = iconst.i32 4
++;     v23 = iadd v4, v22  ; v22 = 4
++;     v8 = icmp ne v23, v2
++;     brif v8, block1(v23), block2
++;
++; block2:
++;     v9 = imul.i32 v23, v1
++;     return v9
++; }
++
++;; The outer loop has a loop inside: its next value is computed again.
++function %outer(i64, i32) -> i32 {
++block0(v0: i64, v1: i32):
++    v3 = iconst.i32 0
++    jump block1(v3)
++
++block1(v4: i32):
++    v5 = uextend.i64 v4
++    v6 = iadd v0, v5
++    v21 = iconst.i32 4
++    v7 = iadd v4, v21
++    jump block2
++
++block2:
++    v8 = uload8.i32 v6
++    brif v8, block2, block3
++
++block3:
++    v9 = icmp ne v7, v1
++    brif v9, block1(v7), block4
++
++block4:
++    v10 = imul v7, v1
++    return v10
++}
++
++; function %outer(i64, i32) -> i32 fast {
++; block0(v0: i64, v1: i32):
++;     v3 = iconst.i32 0
++;     v21 = iconst.i32 4
++;     jump block1(v3)  ; v3 = 0
++;
++; block1(v4: i32):
++;     v5 = uextend.i64 v4
++;     v6 = iadd.i64 v0, v5
++;     jump block2
++;
++; block2:
++;     v8 = uload8.i32 v6
++;     brif v8, block2, block3
++;
++; block3:
++;     v22 = iconst.i32 4
++;     v23 = iadd.i32 v4, v22  ; v22 = 4
++;     v9 = icmp ne v23, v1
++;     brif v9, block1(v23), block4
++;
++; block4:
++;     v24 = iadd.i32 v4, v22  ; v22 = 4
++;     v25 = imul v24, v1
++;     return v25
++; }
++

@@ -305,4 +305,8 @@ apply . wasmtime-cold-safepoints.patch
 # The targets of a br_table with 64 or more entries are laid out in the table's
 # order, not from last to first (GREENT_CRANELIFT_TABLE_ORDER=0 turns it off).
 apply . wasmtime-table-order.patch
+# Small loops keep the bound they compare with and their variable's next value in
+# registers instead of computing them again (GREENT_CRANELIFT_LOOP_BOUND=0 and
+# GREENT_CRANELIFT_LOOP_EXIT=0 turn these off).
+apply . cranelift-loop-keep.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
