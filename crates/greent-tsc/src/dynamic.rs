@@ -96,12 +96,13 @@ impl<'a> Compiler<'a> {
     pub(super) fn any_member(&mut self, func: &mut Func, span: Span, prop: &ast::MemberProp, obj: Ty) -> R<Ty> {
         match prop {
             ast::MemberProp::Ident(p) => {
-                let get = format!("get.{}", p.sym);
-                if (0..self.classes.len()).any(|c| self.classes[c].methods.contains_key(&get)) {
-                    let unknown = self.unknown();
-                    self.coerce(func, span, unknown, obj)?;
-                    return self.any_method(func, span, &get, &[]);
-                }
+                let (get, unknown) = (format!("get.{}", p.sym), self.unknown());
+                self.coerce(func, span, unknown, obj)?;
+                self.impure(func);
+                self.views = true;
+                func.emit(&format!("ref.null none\ncall $dm_{get}_0"));
+                self.dynamic.members.insert((get, 0));
+                return Ok(unknown);
             }
             ast::MemberProp::Computed(c) if !matches!(strip(&c.expr), ast::Expr::Lit(ast::Lit::Str(_))) => {
                 return self.library_call(func, span, "__indexed", obj, vec![arg((*c.expr).clone())], None);
@@ -156,8 +157,7 @@ impl<'a> Compiler<'a> {
         self.coerce(func, right_span(right), unknown, got?)?;
         self.bind_local(func, &v, unknown);
         self.expr(func, &ident(&o))?;
-        let set = field(&m.prop).map(|p| format!("set.{p}")).filter(|p| (0..self.classes.len()).any(|c| self.classes[c].methods.contains_key(p)));
-        match set {
+        match field(&m.prop).map(|p| format!("set.{p}")) {
             Some(set) => self.any_method(func, span, &set, &[arg(ident(&v))])?,
             None => self.any_method(func, span, "__put", &[arg(key), arg(ident(&v))])?,
         };
@@ -402,10 +402,18 @@ impl<'a> Compiler<'a> {
         let mask = self.class_number();
         func.raw_locals.push(("$id".into(), "i32".into()));
         let mut has = Vec::new();
+        // The field that is read or stored, of the classes that have it.
+        let place = name.strip_prefix("get.").or_else(|| name.strip_prefix("set."));
+        let mut fields = Vec::new();
         for c in 0..self.classes.len() {
-            has.extend(self.method_of_any(c, name)?.map(|m| (c, m)));
+            match (self.method_of_any(c, name)?, place) {
+                (Some(m), _) => has.push((c, m)),
+                (None, Some(p)) if self.record_value(Ty::Obj(c)).is_some() => fields.push((c, p, None)),
+                (None, Some(p)) => fields.extend(self.field(c, p).map(|f| (c, p, Some(f)))),
+                _ => {}
+            }
         }
-        if !has.is_empty() {
+        if !has.is_empty() || !fields.is_empty() {
             func.emit(&format!("local.get $p_x\nref.test (ref $O)\nif\nlocal.get $p_x\nref.cast (ref $O)\nstruct.get $O 0{mask}\nlocal.set $id"));
             for (c, method) in has {
                 func.emit(&format!("local.get $id\ni32.const {c}\ni32.eq\nif"));
@@ -427,6 +435,11 @@ impl<'a> Compiler<'a> {
                 func.scopes.truncate(scopes);
                 func.emit("end");
             }
+            for (c, p, at) in fields {
+                func.emit(&format!("local.get $id\ni32.const {c}\ni32.eq\nif\nlocal.get $p_x\nref.cast (ref ${})", self.cname(c)));
+                self.any_field(&mut func, c, p, at, name.starts_with("get."))?;
+                func.emit("end");
+            }
             func.emit("end");
         }
         if CHANGE.contains(&name) {
@@ -437,7 +450,7 @@ impl<'a> Compiler<'a> {
         let last = if let Some(p) = name.strip_prefix("get.") {
             call(ident("__property"), vec![arg(ident("%x")), text(p)])
         } else if let Some(p) = name.strip_prefix("set.") {
-            call(ident("__setNamed"), vec![arg(ident("%x")), text(p), arg(ident("%a"))])
+            call(ident("__setMember"), vec![arg(ident("%x")), text(p), arg(ident("%a"))])
         } else if name == "__put" || name == "__remove" || self.decls.contains_key(&library) {
             call(ident(&library), vec![arg(ident("%x")), arg(ident("%a"))])
         } else {
@@ -447,6 +460,42 @@ impl<'a> Compiler<'a> {
         self.piece_return(&mut func, ty)?;
         func.emit("unreachable");
         Ok(self.render("", &shown, &params, &func))
+    }
+
+    /// Reads or stores property `p` of the object on the stack, of class `c`:
+    /// field `at`, or a key of a record.
+    fn any_field(&mut self, func: &mut Func, c: usize, p: &str, at: Option<(usize, Ty)>, get: bool) -> R<()> {
+        let key = arg(ast::Expr::Lit(ast::Lit::Str(ast::Str { span: DUMMY_SP, value: p.into(), raw: None })));
+        let Some((i, ty)) = at else {
+            let value = self.record_value(Ty::Obj(c)).expect("no field");
+            func.scopes.push(Default::default());
+            self.bind_local(func, "%o", Ty::Obj(c));
+            if get {
+                self.expr(func, &ident("%o"))?;
+                let ty = self.accessor(func, DUMMY_SP, Ty::Obj(c), "__get", vec![key])?;
+                self.piece_return(func, ty)?;
+            } else {
+                let v = self.piece_arg(func, 0, value)?;
+                self.expr(func, &ident("%o"))?;
+                let ty = self.accessor(func, DUMMY_SP, Ty::Obj(c), "__put", vec![key, arg(ident(&v))])?;
+                self.piece_return(func, ty)?;
+            }
+            func.scopes.pop();
+            return Ok(());
+        };
+        if get {
+            func.emit(&self.get_field(c, i));
+            return self.piece_return(func, ty);
+        }
+        let zero = ast::Expr::Lit(ast::Lit::Num(ast::Number { span: DUMMY_SP, value: 0.0, raw: None }));
+        self.call(func, &call(ident("__argument"), vec![arg(ident("%a")), arg(zero)]))?;
+        self.give(func, ty)?;
+        if ty == Ty::Int {
+            self.demote_field(c, i);
+            func.emit("i32.trunc_sat_f64_s");
+        }
+        func.emit(&format!("struct.set ${} {i}\nglobal.get $undef\nreturn", self.cname(c)));
+        Ok(())
     }
 
     /// A method that changes an array, for arrays of type `k`.
@@ -521,7 +570,13 @@ impl<'a> Compiler<'a> {
         }
         if d.calls {
             let _ = writeln!(out, "(func $v_call (param $x anyref) (param $a {list}) (result anyref)");
-            for f in 0..d.calls_made {
+            // Functions without types of their own first, which are the most.
+            let mut all: Vec<usize> = (0..d.calls_made).collect();
+            all.sort_by_key(|f| {
+                let sig = self.sig_of(*f);
+                !(self.is_unknown(sig.ret) || sig.ret == Ty::Void) || !sig.params.iter().all(|t| self.is_unknown(*t))
+            });
+            for f in all {
                 let _ = writeln!(out, "(if (ref.test (ref $FN{f}) (local.get $x)) (then (return (call $v_call_{f} (local.get $x) (local.get $a)))))");
             }
             out.push_str("(call $v_call_none (local.get $x) (local.get $a)))\n");

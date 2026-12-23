@@ -65,6 +65,11 @@ fn as_text(e: ast::Expr, span: Span) -> ast::Expr {
     ast::Expr::Tpl(ast::Tpl { span, exprs: vec![Box::new(e)], quasis: vec![part(), part()] })
 }
 
+/// Whether it names one of the fields that the class of records has.
+pub(super) fn own_field(p: &ast::MemberProp) -> bool {
+    matches!(p, ast::MemberProp::Ident(p) if matches!(&*p.sym, "__map" | "__names" | "__items"))
+}
+
 fn literal_key(k: &ast::PropName, span: Span) -> Option<ast::Expr> {
     Some(match k {
         ast::PropName::Ident(i) => text(&i.sym, span),
@@ -290,7 +295,7 @@ impl<'a> Compiler<'a> {
         if !matches!(m.prop, ast::MemberProp::Computed(_) | ast::MemberProp::Ident(_)) {
             return Ok(None);
         }
-        if !self.any_record() {
+        if !self.any_record() || own_field(&m.prop) {
             return Ok(None);
         }
         let of = self.type_aside(func, &m.obj)?;

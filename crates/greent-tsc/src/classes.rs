@@ -1134,8 +1134,8 @@ impl<'a> Compiler<'a> {
             }
             return Ok(ty);
         }
-        // `__map` is the library's own field.
-        if let (Some(value), false) = (self.record_value(obj), matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "__map")) {
+        // The library's own fields.
+        if let (Some(value), false) = (self.record_value(obj), super::records::own_field(&m.prop)) {
             return self.record_read(func, m, obj, value, missing);
         }
         if let (Ty::Obj(c), Some(name), false) = (obj, field_name(&m.prop), self.is_typed(obj) && matches!(m.prop, ast::MemberProp::Computed(_))) {

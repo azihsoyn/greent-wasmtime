@@ -584,3 +584,9 @@ fn any_objects_match_node() {
 fn any_stores_match_node() {
     run("any-stores");
 }
+
+/// Records of few and of many keys.
+#[test]
+fn records_of_any_size_match_node() {
+    run("record-sizes");
+}

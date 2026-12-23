@@ -2373,28 +2373,71 @@ type TemplateStringsArray = string[];
 // --- Records: `Record<string, V>` and `{ [k: string]: V }`.
 
 class __Record<V> {
-  __map: Map<string, V> = new Map<string, V>();
-  __get(key: string): V | undefined { return this.__map.get(key); }
-  __put(key: string, value: V): V { this.__map.set(key, value); return value; }
-  __has(key: string): boolean { return this.__map.has(key); }
-  __remove(key: string): boolean { this.__map.delete(key); return true; }
-  __keys(): string[] { return __ordered([...this.__map.keys()]); }
+  // A record of up to 8 keys is two arrays; a larger one is a `Map`.
+  // `__pairs` reads these three fields by their numbers.
+  __names: string[] = [];
+  __items: V[] = [];
+  __map: Map<string, V> | null = null;
+  __at(key: string): number {
+    const names = this.__names;
+    for (let i = 0; i < names.length; i++) if (names[i] === key) return i;
+    return -1;
+  }
+  __get(key: string): V | undefined {
+    const map = this.__map;
+    if (map !== null) return map.get(key);
+    const i = this.__at(key);
+    return i < 0 ? undefined : this.__items[i];
+  }
+  __put(key: string, value: V): V {
+    const map = this.__map;
+    if (map !== null) { map.set(key, value); return value; }
+    const i = this.__at(key);
+    if (i >= 0) { this.__items[i] = value; return value; }
+    const names = this.__names, items = this.__items;
+    if (names.length < 8) { names.push(key); items.push(value); return value; }
+    const all = new Map<string, V>();
+    for (let k = 0; k < names.length; k++) all.set(names[k], items[k]);
+    all.set(key, value);
+    this.__map = all;
+    this.__names = [];
+    this.__items = [];
+    return value;
+  }
+  __has(key: string): boolean {
+    const map = this.__map;
+    return map !== null ? map.has(key) : this.__at(key) >= 0;
+  }
+  __remove(key: string): boolean {
+    const map = this.__map;
+    if (map !== null) { map.delete(key); return true; }
+    const i = this.__at(key), names = this.__names, items = this.__items;
+    if (i < 0) return true;
+    for (let k = i + 1; k < names.length; k++) { names[k - 1] = names[k]; items[k - 1] = items[k]; }
+    names.pop();
+    items.pop();
+    return true;
+  }
+  __keys(): string[] {
+    const map = this.__map;
+    return __ordered(map !== null ? [...map.keys()] : this.__names.slice());
+  }
   __values(): V[] {
     const out: V[] = [];
-    for (const k of this.__keys()) out.push(this.__map.get(k) as V);
+    for (const k of this.__keys()) out.push(this.__get(k) as V);
     return out;
   }
   __entries(): [string, V][] {
     const out: [string, V][] = [];
-    for (const k of this.__keys()) out.push([k, this.__map.get(k) as V]);
+    for (const k of this.__keys()) out.push([k, this.__get(k) as V]);
     return out;
   }
   __copy(from: __Record<V>): void {
-    for (const k of from.__keys()) this.__map.set(k, from.__map.get(k) as V);
+    for (const k of from.__keys()) this.__put(k, from.__get(k) as V);
   }
   __without(...names: string[]): __Record<V> {
     const out = new __Record<V>();
-    for (const k of this.__keys()) if (!names.includes(k)) out.__map.set(k, this.__map.get(k) as V);
+    for (const k of this.__keys()) if (!names.includes(k)) out.__put(k, this.__get(k) as V);
     return out;
   }
 }
@@ -2417,11 +2460,11 @@ function __ordered(keys: string[]): string[] {
 
 // The keys and values of a record, whatever its type.
 function __pairs(x: unknown): [string, unknown][] {
-  const map = __valueAt(x, 0), table = __valueAt(map, 0), items = __valueAt(map, 1);
-  const keys = __valueAt(table, 0), hashes = __valueAt(table, 1), n = __size(keys);
+  const map = __valueAt(x, 2), small = map === null, table = small ? null : __valueAt(map, 0), items = small ? __valueAt(x, 1) : __valueAt(map, 1);
+  const keys = small ? __valueAt(x, 0) : __valueAt(table, 0), hashes = small ? null : __valueAt(table, 1), n = __size(keys);
   const first: [string, unknown][] = [], out: [string, unknown][] = [];
   for (let i = 0; i < n; i++) {
-    const hash = __valueAt(hashes, i), key = __valueAt(keys, i);
+    const hash = small ? 0 : __valueAt(hashes, i), key = __valueAt(keys, i);
     if ((typeof hash === "number" && hash < 0) || typeof key !== "string") continue;
     (__isIndex(key) ? first : out).push([key, __valueAt(items, i)]);
   }
@@ -2619,6 +2662,7 @@ function __any___put(x: unknown, a: unknown[]): unknown {
 }
 function __popOf(x: any): void { x.pop(); }
 function __pushTo(x: any, v: unknown): void { x.push(v); }
+function __setMember(x: unknown, key: string, a: unknown[]): unknown { return __any___put(x, [key, a[0]]); }
 function __setNamed(x: unknown, key: string, a: unknown[]): unknown {
   if (__isRecord(x)) { (x as Record<string, unknown>).__put(key, a[0]); return undefined; }
   if (__kind(x) === 7) {
@@ -2654,6 +2698,7 @@ function __spreadInto(to: unknown, x: unknown): void {
 
 // `x.key` for an `any`.
 function __property(x: unknown, key: string): unknown {
+  if (__isRecord(x)) return (x as Record<string, unknown>).__get(key);
   const kind = __kind(x);
   if (kind < 2) throw new TypeError("Cannot read properties of " + (kind === 0 ? "null" : "undefined") + " (reading '" + key + "')");
   if (key === "length") {
@@ -2662,7 +2707,6 @@ function __property(x: unknown, key: string): unknown {
   }
   if (typeof x === "string") return __isIndex(key) && __small(key) < x.length ? x.charAt(__small(key)) : undefined;
   if (kind === 6) return __isIndex(key) && __small(key) < __size(x) ? __valueAt(x, __small(key)) : undefined;
-  if (__isRecord(x)) return (x as Record<string, unknown>).__get(key);
   const name = __typeName(x);
   if (name !== "__Record") {
     if (key === "length" || __isIndex(key)) {
