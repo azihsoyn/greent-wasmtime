@@ -302,4 +302,7 @@ apply . cranelift-regalloc-trim.patch
 # that spills and reloads the references live across it
 # (GREENT_CRANELIFT_COLD_SITES=0 turns it off).
 apply . wasmtime-cold-safepoints.patch
+# The targets of a br_table with 64 or more entries are laid out in the table's
+# order, not from last to first (GREENT_CRANELIFT_TABLE_ORDER=0 turns it off).
+apply . wasmtime-table-order.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"

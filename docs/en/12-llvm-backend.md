@@ -923,6 +923,38 @@ The third form was measured again on all 29 programs, on top of the changes made
 - On N2, all the added time of java-navier-stokes is in one loop (sampled on 4 runners). The loop has 46 instructions instead of 48: two reloads are gone, and the chain of floating-point operations is the same. It is slower in all 8 code positions. Why is not known; the N2 runners have no hardware counters.
 - Compiling QuickJS and StarlingMonkey, which have very large functions, takes as long as before (within 0.4%). QuickJS's code is 0.5% smaller.
 
+## The targets of a large switch in the table's order (2026-12-23)
+
+`patches/wasmtime-table-order.patch`, `GREENT_CRANELIFT_TABLE_ORDER` (`=0` turns it off). Cranelift laid out the targets of a `br_table` from last to first. With 64 or more entries they now keep the table's order: each target once, where the table has it first, and the default last.
+
+It came from comparing with Wasmer 7.6.0 (LLVM), whose code for Sightglass's switch took 12% less time on Neoverse-N2. The program jumps among about 2,600 targets of two instructions each. The same loop written in assembly, with one property changed at a time (change in run time against Cranelift's code, median of 400 runs, mean over the runners):
+
+| | N2 (10 runners) | V3 (2 runners) |
+| --- | ---: | ---: |
+| targets in another order (LLVM's, Wasmer's, shuffled, by constant) | −9.1 to −9.5% | −3.5 to −3.6% |
+| code moved by 4 to 28 bytes | −0.0 to +0.3% | −0.4 to +0.1% |
+| table entries of 2 or 8 bytes, table away from the code | −0.1 to +0.2% | −0.3 to +0.2% |
+| out-of-range check as a branch instead of a `csel` | −6.9% | −7.6% |
+
+- Only the order from last to first is slow. The likely reason is that CPUs fetch ahead in address order; it was not confirmed with hardware counters.
+- The check as a branch is what Wasmer does. It was not taken: the `csel` keeps a mispredicted check from reading past the table (Spectre).
+
+Three forms on 24 of Sightglass's 29 programs (the code of the other 5 does not change), over 8 code positions. Change in run time (%, ± is the standard error between runners):
+
+| | at the last place in the table | at the first place | first place, 64 or more entries (adopted) |
+| --- | ---: | ---: | ---: |
+| switch, N2 (17 runners) | −8.55 ± 0.20 | −10.47 ± 0.20 | −10.48 ± 0.19 |
+| switch, V3 (3 runners) | −7.53 ± 0.58 | −8.49 ± 0.61 | −8.42 ± 0.62 |
+| switch, x86_64 (6 runners) | −8.11 ± 0.92 | −8.96 ± 1.08 | −8.39 ± 0.75 |
+| rust-wasmprinter, N2 | +0.58 ± 0.04 | +0.51 ± 0.04 | +0.56 ± 0.05 |
+| rust-wasmprinter, V3 | +0.46 ± 0.09 | +0.36 ± 0.08 | +0.23 ± 0.04 |
+| rust-protobuf, V3 | +0.56 ± 0.08 | +0.68 ± 0.21 | −0.11 ± 0.21 |
+| mean of 24 programs, N2 | −0.34 ± 0.02 | −0.41 ± 0.02 | −0.42 ± 0.02 |
+
+- switch is the only program that gets clearly faster. rust-wasmprinter gets slower; why is not known.
+- On x86_64 two runs of the same code differ by up to 2% per program, so nothing but switch can be judged there.
+- Every target of switch only picks a constant, so a table of constants would need no jump at all. Of the 28 programs searched, switch was the only one with a table that could be replaced as a whole, so this was not done.
+
 ## A multiply by 2^k + 1 as one add (arm64, 2026-12-22)
 
 `patches/wasmtime-mul-add.patch`, `GREENT_CRANELIFT_MUL_ADD` (`=0` turns it off). A multiply by 2^k + 1, such as 3, 5, 9 or 17, is now `add w0, w0, w0, lsl #3` instead of `mov w1, #9` and `mul w0, w0, w1`, as LLVM does it. Sightglass's hashset multiplies by 9 in its hash.
