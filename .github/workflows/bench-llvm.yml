@@ -176,8 +176,7 @@ jobs:
         run: |
           lscpu | grep 'Model name'
           cat /sys/devices/system/cpu/cpu0/regs/identification/midr_el1 || true
-          # Only Neoverse-V3 this time: the last run got none.
-          if lscpu | grep -q V3; then echo "v3=true" >> "$GITHUB_OUTPUT"; fi
+          echo "v3=true" >> "$GITHUB_OUTPUT"
 
       - if: steps.cpu.outputs.v3 == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

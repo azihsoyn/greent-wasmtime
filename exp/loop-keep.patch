@@ -1,21 +1,24 @@
 diff --git a/cranelift/codegen/src/egraph/elaborate.rs b/cranelift/codegen/src/egraph/elaborate.rs
-index 4a8d69e8..15d11318 100644
+index 4a8d69e8..f5c5ea41 100644
 --- a/cranelift/codegen/src/egraph/elaborate.rs
 +++ b/cranelift/codegen/src/egraph/elaborate.rs
-@@ -99,6 +99,8 @@ pub(crate) struct Elaborator<'a> {
+@@ -99,6 +99,10 @@ pub(crate) struct Elaborator<'a> {
      /// greent patch (off unless `GREENT_CRANELIFT_LICM_MAX_BLOCKS=N`): loops
      /// with more than N blocks, which nothing is hoisted out of.
      licm_blocked: Option<SecondaryMap<Loop, bool>>,
 +    /// greent patch: loops with few blocks, where `keep_value` applies.
 +    small_loops: SecondaryMap<Loop, bool>,
++    /// greent patch: loops that contain another loop.
++    outer_loops: SecondaryMap<Loop, bool>,
  }
  
  /// Sentinel for `Elaborator::loop_stack_index`: this loop is not currently on
-@@ -211,10 +213,33 @@ impl<'a> Elaborator<'a> {
+@@ -211,10 +215,37 @@ impl<'a> Elaborator<'a> {
              ctrl_plane,
              enable_licm,
              licm_blocked: None,
 +            small_loops: SecondaryMap::with_default(false),
++            outer_loops: SecondaryMap::with_default(false),
          }
 +        .with_small_loops()
          .with_licm_limit()
@@ -38,6 +41,9 @@ index 4a8d69e8..15d11318 100644
 +        }
 +        for l in self.loop_analysis.loops() {
 +            self.small_loops[l] = counts[l] <= MAX_BLOCKS;
++            if let Some(parent) = self.loop_analysis.loop_parent(l) {
++                self.outer_loops[parent] = true;
++            }
 +        }
 +        self
 +    }
@@ -45,16 +51,16 @@ index 4a8d69e8..15d11318 100644
      /// greent patch: an invariant hoisted out of a loop is live, and in a
      /// large loop usually spilled, across the whole loop, and computed and
      /// stored on every entry even when only a rarely taken path uses it (an
-@@ -522,6 +547,8 @@ impl<'a> Elaborator<'a> {
+@@ -522,6 +553,8 @@ impl<'a> Elaborator<'a> {
      fn maybe_remat_arg(
          remat_values: &FxHashSet<Value>,
          value_to_best_value: &SecondaryMap<Value, BestEntry>,
-+        loops: (&LoopAnalysis, &DominatorTree, &SecondaryMap<Loop, bool>),
++        loops: LoopInfo,
 +        user: Opcode,
          func: &mut Function,
          remat_copies: &mut FxHashMap<(Block, Value), Value>,
          insert_block: Block,
-@@ -539,6 +566,7 @@ impl<'a> Elaborator<'a> {
+@@ -539,6 +572,7 @@ impl<'a> Elaborator<'a> {
          // remat set contains original values, so look up the clone's original
          // best value before checking whether it should be rematerialized.
          if arg.in_block != insert_block && remat_values.contains(&value_to_best_value[arg.value].1)
@@ -62,7 +68,7 @@ index 4a8d69e8..15d11318 100644
          {
              let new_value = match remat_copies.entry((insert_block, arg.value)) {
                  HashEntry::Occupied(o) => *o.get(),
-@@ -780,10 +808,13 @@ impl<'a> Elaborator<'a> {
+@@ -780,10 +814,13 @@ impl<'a> Elaborator<'a> {
                      // the rematerializing instruction for this block
                      // yet, create one.
                      let mut remat_arg = false;
@@ -71,30 +77,39 @@ index 4a8d69e8..15d11318 100644
                          if Self::maybe_remat_arg(
                              &self.remat_values,
                              &self.value_to_best_value,
-+                            (self.loop_analysis, self.domtree, &self.small_loops),
++                            (self.loop_analysis, self.domtree, &self.small_loops, &self.outer_loops),
 +                            user,
                              &mut self.func,
                              &mut self.remat_copies,
                              insert_block,
-@@ -936,6 +967,8 @@ impl<'a> Elaborator<'a> {
+@@ -936,6 +973,8 @@ impl<'a> Elaborator<'a> {
                  Self::maybe_remat_arg(
                      &self.remat_values,
                      &self.value_to_best_value,
-+                    (self.loop_analysis, self.domtree, &self.small_loops),
++                    (self.loop_analysis, self.domtree, &self.small_loops, &self.outer_loops),
 +                    self.func.dfg.insts[inst].opcode(),
                      &mut self.func,
                      &mut self.remat_copies,
                      block,
-@@ -1040,3 +1073,89 @@ fn licm_max_blocks() -> u32 {
+@@ -1040,3 +1079,100 @@ fn licm_max_blocks() -> u32 {
  fn licm_max_blocks() -> u32 {
      0
  }
++
++/// The loops, the dominator tree, the small loops and the ones that contain
++/// another loop.
++type LoopInfo<'a> = (
++    &'a LoopAnalysis,
++    &'a DominatorTree,
++    &'a SecondaryMap<Loop, bool>,
++    &'a SecondaryMap<Loop, bool>,
++);
 +
 +/// greent patch: whether to keep `arg` in a register instead of computing it
 +/// again in `block`, where an instruction `user` takes it.
 +fn keep_value(
 +    func: &Function,
-+    (loops, domtree, small): (&LoopAnalysis, &DominatorTree, &SecondaryMap<Loop, bool>),
++    (loops, domtree, small, outer): LoopInfo,
 +    user: Opcode,
 +    arg: &ElaboratedValue,
 +    block: Block,
@@ -118,9 +133,11 @@ index 4a8d69e8..15d11318 100644
 +    }
 +    // The next value of a loop variable, right after the loop: computing it
 +    // again keeps the variable's old value too, which costs moves in the loop.
++    // Only for innermost loops: in others, registers are short.
 +    if loop_exit_enabled()
 +        && let Some(l) = loops.innermost_loop(arg.in_block)
 +        && small[l]
++        && !outer[l]
 +        && !loops.is_in_loop(block, l)
 +        && is_loop_exit(func, loops, domtree, l, block)
 +    {
