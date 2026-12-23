@@ -71,12 +71,13 @@ mimalloc = { version = "0.1", optional = true, default-features = false }
 tikv-jemallocator = { version = "0.6", optional = true }
 swc_ts_fast_strip = { version = "61", optional = true }
 swc_common = { version = "28", optional = true }
+greent-tsc = { path = "crates/greent-tsc", optional = true }
 
 [features]
 # The CLI needs everything; an embedder that only runs precompiled modules
 # (`Program::from_precompiled`) can turn the default off.
 default = ["cli", "components", "mimalloc"]
-cli = ["compiler", "cache", "wat", "typescript", "tokio-executor"]
+cli = ["compiler", "cache", "wat", "typescript", "tsc", "tokio-executor"]
 # Compiling wasm (Cranelift): `Program::new` and `Program::precompile`.
 compiler = ["wasmtime/cranelift", "wasmtime/parallel-compilation"]
 # `Program::precompile_for` targets of other architectures (all of Cranelift's backends).
@@ -106,6 +107,8 @@ components = [
 wat = ["dep:wat", "wasmtime/wat"]
 # `greent.strip_types` (TypeScript to JavaScript for QuickJS).
 typescript = ["dep:swc_ts_fast_strip", "dep:swc_common"]
+# `greent app.ts`: typed TypeScript, compiled by greent-tsc.
+tsc = ["cache", "dep:greent-tsc"]
 # The tokio executor (`GREENT_EXECUTOR=tokio`), for comparison with M:N.
 tokio-executor = ["tokio/rt-multi-thread"]
 llvm = ["compiler", "dep:greent-llvm"]

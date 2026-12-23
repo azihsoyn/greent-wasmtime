@@ -26,8 +26,18 @@ fn main() {
     // compiled modules: it is keyed by the module before the rewrite.
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=Cargo.lock");
+    println!("cargo:rustc-env=GREENT_SOURCE_HASH={:016x}", sources_hash(hash, "src"));
+
+    // The same for the modules that greent-tsc compiles.
+    println!("cargo:rerun-if-changed=crates/greent-tsc/src");
+    println!("cargo:rustc-env=GREENT_TSC_HASH={:016x}", sources_hash(hash, "crates/greent-tsc/src"));
+}
+
+/// `hash` with the names and the contents of the files in `dir` and
+/// Cargo.lock.
+fn sources_hash(mut hash: u64, dir: &str) -> u64 {
     let mut sources = Vec::new();
-    let mut dirs = vec![std::path::PathBuf::from("src")];
+    let mut dirs = vec![std::path::PathBuf::from(dir)];
     while let Some(dir) = dirs.pop() {
         for entry in std::fs::read_dir(&dir).expect("a readable source directory") {
             let path = entry.expect("an entry of src/").path();
@@ -49,6 +59,5 @@ fn main() {
             hash = hash.wrapping_mul(0x0100_0000_01b3);
         }
     }
-    println!("cargo:rustc-env=GREENT_SOURCE_HASH={hash:016x}");
-
+    hash
 }
