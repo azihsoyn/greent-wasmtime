@@ -544,18 +544,18 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    /// Every instance asked for so far, and those they ask for.
-    pub(super) fn compile_instances(&mut self, out: &mut String) -> R<()> {
-        let mut i = 0;
-        while i < self.instances.len() {
-            let (name, args) = self.instances[i].clone();
+    /// The instances asked for so far from number `i` on, and those they
+    /// ask for. `i` becomes the number of the next one.
+    pub(super) fn compile_instances(&mut self, out: &mut String, i: &mut usize) -> R<()> {
+        while *i < self.instances.len() {
+            let (name, args) = self.instances[*i].clone();
             let f: &'a ast::Function = self.generics[&*name];
             let env: HashMap<String, Ty> = Self::type_params(f).into_iter().zip(args).collect();
             self.type_env.borrow_mut().push(env);
             let code = self.compile_fn(&format!("{name}__g{i}"), f);
             self.type_env.borrow_mut().pop();
             out.push_str(&code?);
-            i += 1;
+            *i += 1;
         }
         Ok(())
     }

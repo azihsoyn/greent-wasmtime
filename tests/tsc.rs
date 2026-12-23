@@ -197,3 +197,9 @@ fn objects_match_node() {
 fn interfaces_match_node() {
     run("interfaces");
 }
+
+/// Array methods, spreads and `new Array`.
+#[test]
+fn array_methods_match_node() {
+    run("array-methods");
+}

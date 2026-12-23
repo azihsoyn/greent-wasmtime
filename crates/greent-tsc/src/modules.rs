@@ -12,7 +12,10 @@ use swc_ecma_ast as ast;
 use swc_ecma_parser::{Parser, StringInput, Syntax, TsSyntax};
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
-use super::{exceptions::ERROR_CLASS, R};
+use super::R;
+
+/// The library that is written in TypeScript.
+const LIBRARY: &str = include_str!("library.ts");
 
 /// The name of `export default` with a value or with an unnamed declaration.
 const DEFAULT: &str = "default";
@@ -355,9 +358,6 @@ impl Joiner<'_> {
             file.stmts.visit_with(&mut idents);
             used.push(idents.0);
         }
-        // `Error` is a class like any other, added after the program.
-        let own_error = |id: usize| meanings[id].contains_key("Error");
-        let builtin = (0..self.files.len()).any(|id| used[id].contains("Error") && !own_error(id));
         let all: HashSet<&String> = used.iter().flatten().collect();
         let mut new_names: HashMap<(usize, String), String> = HashMap::new();
         let mut renamed = Vec::new();
@@ -395,9 +395,22 @@ impl Joiner<'_> {
             }
             body.extend(stmts.into_iter().map(ast::ModuleItem::Stmt));
         }
-        if builtin {
-            body.extend(self.parse("Error", ERROR_CLASS.into())?.body);
+        // The library's functions, and its classes that the program uses
+        // and does not declare, after the program.
+        let mut library = Vec::new();
+        let mut wanted: HashSet<String> = HashSet::new();
+        for (id, names) in used.iter().enumerate() {
+            wanted.extend(names.iter().filter(|n| !meanings[id].contains_key(*n)).cloned());
         }
+        for item in self.parse("library.ts", LIBRARY.into())?.body {
+            let ast::ModuleItem::Stmt(ast::Stmt::Decl(d)) = &item else { continue };
+            let mut names = HashSet::new();
+            declared(d, &mut names);
+            if matches!(d, ast::Decl::Fn(_)) || names.iter().any(|n| wanted.contains(n)) {
+                library.push(item);
+            }
+        }
+        body.extend(library);
         Ok(Joined { module: ast::Module { body, ..Default::default() }, renamed })
     }
 }

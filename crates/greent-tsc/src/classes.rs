@@ -96,6 +96,7 @@ impl<'a> Compiler<'a> {
                 (Ty::Obj(_) | Ty::Arr(_), Ty::Null) => true,
                 (Ty::Obj(a), Ty::Obj(b)) => self.subclass(b, a) || self.conforms(a, b),
                 (Ty::Union(u), g) => self.in_union(u, g),
+                (Ty::Fn(w), Ty::Fn(g)) => self.fn_fits(w, g),
                 _ => false,
             }
     }
@@ -764,19 +765,14 @@ impl<'a> Compiler<'a> {
         };
         let ty = match hint {
             Some(t @ Ty::Arr(_)) => t,
-            // Without a hint, the first element says what the array holds.
-            _ => {
-                let first = match a.elems.first() {
-                    Some(Some(el)) if el.spread.is_none() => self.aside(func, &el.expr)?.0,
-                    _ => Ty::Num,
-                };
-                match first {
-                    Ty::Int | Ty::Null | Ty::Undef | Ty::Void => self.array(Ty::Num),
-                    t => self.array(t),
-                }
-            }
+            // Without a hint, what every element is.
+            _ => self.elements_type(func, a)?,
         };
         let Ty::Arr(k) = ty else { unreachable!() };
+        if a.elems.iter().any(|e| e.as_ref().is_none_or(|e| e.spread.is_some())) {
+            self.spread_lit(func, a, k)?;
+            return Ok(ty);
+        }
         let elem = self.elem(k);
         for el in &a.elems {
             let Some(el) = el.as_ref().filter(|el| el.spread.is_none()) else {
@@ -795,10 +791,40 @@ impl<'a> Compiler<'a> {
         Ok(ty)
     }
 
+    /// The type of an array literal by its elements.
+    fn elements_type(&mut self, func: &mut Func, a: &ast::ArrayLit) -> R<Ty> {
+        let mut all: Option<Ty> = None;
+        for el in a.elems.iter().flatten() {
+            let ty = match (super::strip(&el.expr), el.spread) {
+                (ast::Expr::Lit(ast::Lit::Num(_)), None) => Ty::Num,
+                (ast::Expr::Lit(ast::Lit::Str(_)), None) => Ty::Str,
+                (e, None) => self.aside(func, e)?.0,
+                (e, Some(_)) => match self.aside(func, e)?.0 {
+                    Ty::Arr(k) => self.elem(k),
+                    Ty::Str => Ty::Str,
+                    t => return self.err(el.span(), format!("{} cannot be spread into an array yet", self.tn(t))),
+                },
+            };
+            let ty = if ty == Ty::Int { Ty::Num } else { ty };
+            all = Some(match all {
+                Some(t) if t == ty => t,
+                Some(t) => self.joined(t, ty),
+                None => ty,
+            });
+        }
+        Ok(match all {
+            None | Some(Ty::Null | Ty::Undef | Ty::Void) => self.array(Ty::Num),
+            Some(t) => self.array(t),
+        })
+    }
+
     pub(super) fn new_expr(&mut self, func: &mut Func, n: &ast::NewExpr, hint: Option<Ty>) -> R<Ty> {
         let ast::Expr::Ident(c) = &*n.callee else {
             return self.err(n.span, "only classes can be constructed");
         };
+        if &*c.sym == "Array" && !self.class_ids.contains_key("Array") && !self.generic_classes.contains_key("Array") {
+            return self.new_array(func, n, hint);
+        }
         let id = if self.generic_classes.contains_key(&*c.sym) && n.type_args.is_none() {
             self.infer_class(func, n, c, hint)?
         } else {
@@ -827,7 +853,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// An array index as an i32; a number that is not an index traps.
-    fn index(&mut self, func: &mut Func, e: &ast::Expr) -> R<()> {
+    pub(super) fn index(&mut self, func: &mut Func, e: &ast::Expr) -> R<()> {
         match self.expr(func, e)? {
             Ty::Int => {}
             Ty::Num => {
@@ -915,45 +941,6 @@ impl<'a> Compiler<'a> {
 
     /// `arr.push(x)` and `arr.pop()`. The first use makes the array type
     /// growable, which takes effect in the next compile.
-    fn array_method(
-        &mut self,
-        func: &mut Func,
-        c: &ast::CallExpr,
-        k: usize,
-        name: &ast::IdentName,
-    ) -> R<Ty> {
-        let elem = self.elem(k);
-        let (arity, ret) = match &*name.sym {
-            "push" => (1, if func.kind == Kind::Int { Ty::Int } else { Ty::Num }),
-            "pop" => (0, elem),
-            m => {
-                return self.err(
-                    name.span,
-                    format!("{} has no method `{m}` yet", self.tn(Ty::Arr(k))),
-                );
-            }
-        };
-        if c.args.len() != arity || c.args.iter().any(|a| a.spread.is_some()) {
-            return self.err(c.span, format!("`{}` takes {arity} argument(s)", name.sym));
-        }
-        self.impure(func);
-        if !self.grows(k) {
-            self.spec.grow.insert(self.tn(Ty::Arr(k)));
-            // Discarded: the next compile uses the growable type.
-            func.emit("unreachable");
-            return Ok(ret);
-        }
-        if let Some(a) = c.args.first() {
-            let got = self.expr_hint(func, &a.expr, Some(elem))?;
-            self.coerce(func, a.span(), elem, got)?;
-        }
-        func.emit(&format!("call ${}_A{k}", name.sym));
-        if &*name.sym == "push" && ret == Ty::Num {
-            func.emit("f64.convert_i32_s");
-        }
-        Ok(ret)
-    }
-
     /// `$push_A<k>` and `$pop_A<k>` for each growable array type. A full
     /// backing array is replaced by one twice as long (at least 4).
     pub(super) fn array_helpers(&self) -> String {
@@ -1056,8 +1043,20 @@ local.set $x
         if let Some(ty) = self.loop_char_code(func, c, m, p)? {
             return Ok(ty);
         }
-        let obj = self.expr(func, &m.obj)?;
+        let non_null = std::mem::take(&mut func.non_null);
+        // `new Array(n).fill(x)`: an array of what it is filled with.
+        let hint = match (super::strip(&m.obj), c.args.first()) {
+            (ast::Expr::New(n), Some(a)) if &*p.sym == "fill" && n.type_args.is_none() && matches!(&*n.callee, ast::Expr::Ident(i) if &*i.sym == "Array") => {
+                match self.aside(func, &a.expr)?.0 {
+                    Ty::Int => Some(self.array(Ty::Num)),
+                    t => Some(self.array(t)),
+                }
+            }
+            _ => None,
+        };
+        let obj = self.expr_hint(func, &m.obj, hint)?;
         if let Ty::Arr(k) = obj {
+            func.non_null = non_null;
             return self.array_method(func, c, k, p);
         }
         if obj == Ty::Str {
