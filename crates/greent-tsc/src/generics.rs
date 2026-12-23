@@ -545,7 +545,10 @@ impl<'a> Compiler<'a> {
                 let got = self.aside_hint(func, &a.expr, hint);
                 self.hint_params_only = false;
                 match got {
-                    Ok((got, _)) => self.unify(of, got, tps, env),
+                    Ok((got, _)) => {
+                        self.unify(of, got, tps, env);
+                        self.widen(func, of, got, &pairs, env);
+                    }
                     Err(e) => {
                         result = Err(e);
                         break;
@@ -555,6 +558,34 @@ impl<'a> Compiler<'a> {
         }
         self.restore(snap);
         result
+    }
+
+    /// In JavaScript a closure's parameter has the type of all that comes into
+    /// it. If an argument alone gave its type parameter, as `init` does in
+    /// `xs.reduce(f, init)`, that can be a narrower type.
+    fn widen(&self, func: &Func, of: &ast::TsType, got: Ty, pairs: &[(&ast::TsType, &ast::ExprOrSpread)], env: &mut HashMap<String, Ty>) {
+        let (ast::TsType::TsFnOrConstructorType(ast::TsFnOrConstructorType::TsFnType(ft)), Ty::Fn(f)) = (of, got) else { return };
+        if !self.loose_arrays(func) {
+            return;
+        }
+        let name = |t: &ast::TsType| match super::strip_ts(t) {
+            ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::Ident(i), type_params: None, .. }) => Some(i.sym.to_string()),
+            _ => None,
+        };
+        let given = |p: &String| pairs.iter().any(|(t, _)| name(t).as_ref() == Some(p));
+        let sig = self.sig_of(f);
+        for (q, ty) in ft.params.iter().zip(sig.params) {
+            let ast::TsFnParam::Ident(ast::BindingIdent { type_ann: Some(t), .. }) = q else { continue };
+            if let Some(p) = name(&t.type_ann).filter(|p| env.contains_key(p) && given(p)) {
+                env.insert(p, if ty == Ty::Int { Ty::Num } else { ty });
+            }
+        }
+        // What it gives comes back in.
+        if let Some(p) = name(&ft.type_ann.type_ann).filter(given) {
+            if env.get(&p).is_some_and(|t| sig.ret != Ty::Void && (self.is_unknown(sig.ret) || !self.assignable(*t, sig.ret))) {
+                env.insert(p, self.unknown());
+            }
+        }
     }
 
     /// Binds what `ts` (a parameter's declared type) says of the type

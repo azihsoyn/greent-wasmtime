@@ -775,6 +775,42 @@ fn js_tagged_matches_node() {
     run_file("js-tagged", "js");
 }
 
+/// JavaScript: methods as values, `bind`, `call` and `apply`.
+#[test]
+fn js_method_values_matches_node() {
+    run_file("js-method-values", "js");
+}
+
+/// JavaScript: iterators of any type, and `reduce`.
+#[test]
+fn js_iterators_matches_node() {
+    run_file("js-iterators", "js");
+}
+
+/// JavaScript: numbers from values of any type, and `var` before its declaration.
+#[test]
+fn js_loose_values_matches_node() {
+    run_file("js-loose-values", "js");
+}
+
+/// JavaScript: a program with closures, an emitter and promises.
+#[test]
+fn js_everyday_matches_node() {
+    run_file("js-everyday", "js");
+}
+
+/// JavaScript: a program with a heap, a parser and classes.
+#[test]
+fn js_everyday2_matches_node() {
+    run_file("js-everyday2", "js");
+}
+
+/// JavaScript: a program with a cache, a lexer, bytes and a pool.
+#[test]
+fn js_everyday3_matches_node() {
+    run_file("js-everyday3", "js");
+}
+
 /// JavaScript: spreads in object literals.
 #[test]
 fn js_spread_matches_node() {

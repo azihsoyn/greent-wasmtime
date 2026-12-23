@@ -59,8 +59,16 @@ function __array_reduce<T, A>(a: T[], f: (acc: A, x: T, i: number, a: T[]) => A,
 }
 
 function __array_reduce1<T>(a: T[], f: (acc: T, x: T, i: number, a: T[]) => T): T {
-  if (a.length === 0) throw new Error("Reduce of empty array with no initial value");
+  if (a.length === 0) throw new TypeError("Reduce of empty array with no initial value");
   let acc = a[0];
+  const n = a.length;
+  for (let i = 1; i < n && i < a.length; i++) acc = f(acc, a[i], i, a);
+  return acc;
+}
+
+function __array_reduceAs<T, A>(a: T[], f: (acc: A, x: T, i: number, a: T[]) => A): A {
+  if (a.length === 0) throw new TypeError("Reduce of empty array with no initial value");
+  let acc = a[0] as unknown as A;
   const n = a.length;
   for (let i = 1; i < n && i < a.length; i++) acc = f(acc, a[i], i, a);
   return acc;
@@ -669,6 +677,20 @@ function __Number_isFinite(x: number): boolean { return x - x === 0; }
 function __Number_isInteger(x: number): boolean { return x - x === 0 && Math.trunc(x) === x; }
 function __Number_isSafeInteger(x: number): boolean {
   return x - x === 0 && Math.trunc(x) === x && Math.abs(x) <= 9007199254740991;
+}
+// What `Math.max(...xs)` takes from any `xs`.
+function __numbers(xs: any): number[] {
+  const out: number[] = [];
+  for (const x of xs) out.push(__valueToNumber(x));
+  return out;
+}
+
+// `Number.isNaN(x)` and the others for any `x`.
+function __numberIs(x: unknown, what: string): boolean {
+  if (typeof x !== "number") return false;
+  if (what === "NaN") return x !== x;
+  if (what === "Finite") return x - x === 0;
+  return what === "Integer" ? __Number_isInteger(x) : __Number_isSafeInteger(x);
 }
 function __Number_parseFloat(s: string): number { return __parseFloat(s); }
 function __Number_parseInt(s: string, radix: number = 10): number { return __parseInt(s, radix); }
@@ -2519,7 +2541,43 @@ function __Object_assign<V>(to: Record<string, V>, ...from: Record<string, V>[])
   return to;
 }
 
-// What `for (const v of x)` goes through for an `any`, as it is now.
+// The iterator that an `any` that is no array gives.
+function __iteratorOf(x: any): any {
+  const make = __kind(x) < 7 ? undefined : x[Symbol.iterator];
+  if (typeof make !== "function") throw new TypeError((__kind(x) === 7 ? "object" : __text(x)) + " is not iterable");
+  return x[Symbol.iterator]();
+}
+function __stepOf(it: any): any { return it.next(); }
+function __return(it: any): void { if (typeof it.return === "function") it.return(); }
+
+// What `for (const v of x)` goes through for an `any`.
+class __Each extends __Iterator<unknown> {
+  list: unknown[] | null = null;
+  at: number = -1;
+  // An iterator that is not an array's, and what it gave last.
+  from: unknown = undefined;
+  last: unknown = undefined;
+  over: boolean = false;
+  constructor(x: unknown) {
+    super();
+    const kind = __kind(x);
+    if (kind < 7 || __kind(__ownItems(x)) === 6) { if (kind < 4) __iteratorOf(x); this.list = __itemsOf(x); }
+    else { const name = __typeName(x); if (name === "Map" || name === "Set") this.list = __itemsOf(x); else this.from = __iteratorOf(x); }
+  }
+  __more(): boolean {
+    const list = this.list;
+    if (list !== null) { this.at++; return this.at < list.length; }
+    const r = __stepOf(this.from);
+    this.over = __truthy(r.done);
+    if (!this.over) this.last = r.value;
+    return !this.over;
+  }
+  __value(): unknown { const list = this.list; return list === null ? this.last : list[this.at]; }
+  __close(): void { if (this.list === null && !this.over) { this.over = true; __return(this.from); } }
+}
+function __each(x: unknown): __Each { return new __Each(x); }
+
+// All that an `any` gives when it is iterated, as it is now.
 function __itemsOf(x: unknown): unknown[] {
   const out: unknown[] = [];
   if (typeof x === "string") { for (const c of x) out.push(c); return out; }
@@ -2529,7 +2587,14 @@ function __itemsOf(x: unknown): unknown[] {
     for (let i = 0; i < n; i++) out.push(__valueAt(items, i));
     return out;
   }
-  if (name !== "Map" && name !== "Set") throw new TypeError("object is not iterable");
+  if (name !== "Map" && name !== "Set") {
+    const it = __iteratorOf(x);
+    for (;;) {
+      const r = __stepOf(it);
+      if (__truthy(r.done)) return out;
+      out.push(r.value);
+    }
+  }
   const table = __valueAt(x, 0), keys = __valueAt(table, 0), hashes = __valueAt(table, 1), n = __size(keys);
   const values = name === "Map" ? __valueAt(x, 1) : null;
   for (let i = 0; i < n; i++) {

@@ -3024,7 +3024,11 @@ impl<'a> Compiler<'a> {
             };
             if matches!(m, "min" | "max") && (c.args.len() != 2 || c.args.iter().any(|a| a.spread.is_some())) {
                 // Any number of them, by way of an array.
-                let elems = c.args.iter().cloned().map(Some).collect();
+                let mut args = c.args.clone();
+                if self.loose_arrays(func) {
+                    self.to_numbers(func, &mut args)?;
+                }
+                let elems = args.into_iter().map(Some).collect();
                 let all = ast::Expr::Array(ast::ArrayLit { span: c.span, elems });
                 let nums = self.array(Ty::Num);
                 self.expr_hint(func, &all, Some(nums))?;
@@ -3065,6 +3069,7 @@ impl<'a> Compiler<'a> {
         };
         if let ast::Expr::Ident(i) = &**callee {
             if !named && func.binding(&i.sym).is_none() && !self.globals.contains_key(&*i.sym) {
+                self.signed(i.span, &i.sym)?;
                 return self.err(i.span, format!("`{}` is not a function", i.sym));
             }
         }
@@ -3152,7 +3157,7 @@ impl<'a> Compiler<'a> {
             if leaves_int(want, got) {
                 self.spec.num_params.insert((callee.clone(), i));
             }
-            self.coerce(func, a.span(), want, got)?;
+            self.pass(func, a.span(), want, got)?;
         }
         if int {
             func.emit(&format!("call $i_{callee}"));

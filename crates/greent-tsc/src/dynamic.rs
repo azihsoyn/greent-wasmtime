@@ -389,6 +389,18 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    /// Turns the `got` on the stack into a `want` for a parameter. In
+    /// JavaScript a function of any type can be given.
+    pub(super) fn pass(&mut self, func: &mut Func, span: Span, want: Ty, got: Ty) -> R<()> {
+        match want {
+            Ty::Fn(f) if self.is_unknown(got) && self.loose_arrays(func) => {
+                self.views = true;
+                self.give_function(func, f)
+            }
+            _ => self.coerce(func, span, want, got),
+        }
+    }
+
     /// The function on the stack as one of type `f`.
     fn give_function(&mut self, func: &mut Func, f: usize) -> R<()> {
         let unknown = self.unknown();
@@ -632,7 +644,7 @@ impl<'a> Compiler<'a> {
         // The field that is read or stored, of the classes that have it.
         let place = name.strip_prefix("get.").or_else(|| name.strip_prefix("set."));
         let mut fields = Vec::new();
-        let mut without = Vec::new();
+        let (mut without, mut values) = (Vec::new(), Vec::new());
         for c in 0..self.classes.len() {
             if let Some(p) = name.strip_prefix("get.").filter(|p| !super::infer::OF_ALL.contains(p)) {
                 if self.classes[c].name.starts_with(super::infer::SHAPE) && self.field(c, p).is_none() {
@@ -642,11 +654,15 @@ impl<'a> Compiler<'a> {
             match (self.method_of_any(c, name)?, place) {
                 (Some(m), _) => has.push((c, m)),
                 (None, Some(p)) if self.record_value(Ty::Obj(c)).is_some() => fields.push((c, p, None)),
-                (None, Some(p)) => fields.extend(self.field(c, p).map(|f| (c, p, Some(f)))),
+                (None, Some(p)) => match self.field(c, p) {
+                    Some(f) => fields.push((c, p, Some(f))),
+                    None if name.starts_with("get.") && self.classes[c].methods.contains_key(p) => values.push((c, p)),
+                    None => {}
+                },
                 _ => {}
             }
         }
-        if !has.is_empty() || !fields.is_empty() || !without.is_empty() {
+        if !has.is_empty() || !fields.is_empty() || !without.is_empty() || !values.is_empty() {
             func.emit(&format!("local.get $p_x\nref.test (ref $O)\nif\nlocal.get $p_x\nref.cast (ref $O)\nstruct.get $O 0{mask}\nlocal.set $id"));
             for (c, method) in has {
                 func.emit(&format!("local.get $id\ni32.const {c}\ni32.eq\nif"));
@@ -679,6 +695,12 @@ impl<'a> Compiler<'a> {
             for (c, p, at) in fields {
                 func.emit(&format!("local.get $id\ni32.const {c}\ni32.eq\nif\nlocal.get $p_x\nref.cast (ref ${})", self.cname(c)));
                 self.any_field(&mut func, c, p, at, name.starts_with("get."))?;
+                func.emit("end");
+            }
+            for (c, p) in values {
+                func.emit(&format!("local.get $id\ni32.const {c}\ni32.eq\nif\nlocal.get $p_x\nref.cast (ref ${})", self.cname(c)));
+                let ty = self.method_value(&mut func, DUMMY_SP, c, p)?;
+                self.piece_return(&mut func, ty)?;
                 func.emit("end");
             }
             if !without.is_empty() {

@@ -1,0 +1,19 @@
+n1 n2 n3 n4 n5
+{ a: 0, b: 1, c: 3, d: 6 }
+{ a: [ 1, -2.5, { b: true } ], c: null, d: 'x y' }
+[ 3, 3, 3 ] [ 0, 1, 2 ]
+1 2
+2 5 0 1
+1 2
+Rex makes a sound, woof 1 1 true Dog { name: 'Rex' }
+5 false
+0 0
+1 0
+1970-01-01T00:00:00.000Z 4
+aBC [ [ 'x', '1' ], [ 'y', '2' ] ] cba c
+object undefined 0.30000000000000004 0.3333333333333333 1e+21 -0 [ undefined, null ] 2 1024 -6 3
+fn
+true NaN 12 12.3 9007199254740991 true [ 1, 10, 9 ] [ 'a', 'b', undefined ]
+1
+2 undefined undefined
+3 undefined

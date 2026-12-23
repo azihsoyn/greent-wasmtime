@@ -1,0 +1,6 @@
+// Methods as values; bind, call and apply.
+class Q { constructor() { this.n = 3; this.on = this.on.bind(this); } m() { return this.n; } on(a, b = 5) { return this.n + a + b; } all(...xs) { return xs.length + this.n; } } const q = new Q();
+const m = q.on; console.log(m(1), m(1, 2), typeof q.m, q.m == null, q.m?.(), q.zz?.(), typeof q.zz); const xs = [q, 5]; const u = xs[0]; console.log(typeof u.m, [1, 2].map(q.on), u.on(1)); const all = q.all.bind(q, 1, 2); console.log(all(3), q.all.bind(q)(1));
+function add(a, b) { return a + b; } console.log(add.call(null, 1, 2), add.apply(null, [3, 4]), add.apply(undefined, [3, 4]), add.bind(null, 10)(5), Math.max.apply(Math, [1, 5, 2]), Math.max.call(Math, 1, 5)); const { on } = q; console.log(on(1));
+const o = { f: (x, y) => x * y, g() { return 7; } }; console.log(o.f.call(o, 2, 3), o.g?.(), o.h?.()); const dictn = Object.create(null); dictn.a = 1; for (const k in dictn) console.log(k); const { log, error: err } = console; log("x", 1);
+class Btn { constructor() { this.hs = []; this.count = 0; this.add(this.handle); this.add(this.other.bind(this)); this.add(() => this.other()); } add(h) { this.hs.push(h); } handle() { return "handled"; } other() { return ++this.count; } fire() { return this.hs.map(h => h()); } } console.log(new Btn().fire());

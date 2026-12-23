@@ -1,0 +1,6 @@
+// Numbers from values of any type; var before its declaration; patterns in catch.
+let v = "3.7", w = "x"; console.log(isNaN(w), isNaN(v), isNaN(undefined), isNaN(null), isFinite("5"), Number.isNaN(w), Number.isInteger("5"), Number.isInteger(5), Number.isFinite(1 / 0), Number.isSafeInteger(2 ** 53)); console.log(Math.atan2(v, "1"), Math.hypot("3", 4), Math.trunc(v), Math.sign("-3"), Math.max(...["1", "5"]), Math.pow("2", "3"));
+const mixed = [1, "2", null, NaN]; console.log(mixed.map(x => Number.isNaN(x)), mixed.filter(x => Number.isInteger(x)), mixed.map(isNaN));
+total = 1; var total; console.log(total); do { early = 2; } while (false); var early = early + 1; console.log(early); console.log(typeof later, later); var later = 5; console.log(later); var ns = ns || { a: 1 }; ns.b = 2; console.log(ns);
+function f() { t = 1; { t = 2; } var t; return t; } console.log(f()); function g(n) { if (n > 1) { cache = n * 2; } else { return cache; } var cache; return cache; } console.log(g(1), g(4));
+for (var i = 0; i < 2; i++) { var z; if (i == 0) z = 5; console.log(z); } try { throw new Error("m"); } catch ({ message, name: nm }) { console.log(message, nm); } try { throw [1, 2]; } catch ([a, b]) { console.log(a + b); }
