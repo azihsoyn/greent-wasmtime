@@ -1,0 +1,9 @@
+true false
+why undefined
+out in TypeError
+[] {} false
+[ 'k' ] {"k":1} { k: 1 }
+404 gone db HttpError: gone
+[ 'name' ] {"name":"E5"} true true
+{"err":{},"l":[{}]}
+hi5

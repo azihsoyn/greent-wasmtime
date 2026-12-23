@@ -680,6 +680,8 @@ impl<'a> Compiler<'a> {
         // The field that is read or stored, of the classes that have it.
         let place = name.strip_prefix("get.").or_else(|| name.strip_prefix("set."));
         let mut fields = Vec::new();
+        // The getter or setter of an object literal.
+        let mut accessors = Vec::new();
         let (mut without, mut values) = (Vec::new(), Vec::new());
         for c in 0..self.classes.len() {
             if let Some(p) = name.strip_prefix("get.").filter(|p| !super::infer::OF_ALL.contains(p)) {
@@ -693,6 +695,7 @@ impl<'a> Compiler<'a> {
                 (None, Some(p)) => match self.field(c, p) {
                     Some(f) => fields.push((c, p, Some(f))),
                     None if name.starts_with("get.") && self.classes[c].methods.contains_key(p) => values.push((c, p)),
+                    None if matches!(self.field(c, name), Some((_, Ty::Fn(_)))) => accessors.push((c, p)),
                     None => {}
                 },
                 _ => {}
@@ -702,7 +705,7 @@ impl<'a> Compiler<'a> {
             func.emit("local.get $p_x\nref.test (ref $S)\nif\nlocal.get $p_x\nref.cast (ref $S)\nstruct.get $S 0\nf64.convert_i32_s\nstruct.new $Num\nreturn\nend");
             func.emit("local.get $p_x\ncall $v_length\nlocal.tee $id\ni32.const 0\ni32.ge_s\nif\nlocal.get $id\nf64.convert_i32_s\nstruct.new $Num\nreturn\nend");
         }
-        if !has.is_empty() || !fields.is_empty() || !without.is_empty() || !values.is_empty() {
+        if !has.is_empty() || !fields.is_empty() || !without.is_empty() || !values.is_empty() || !accessors.is_empty() {
             func.emit("local.get $p_x\ncall $o_id\nlocal.tee $id\ni32.const 0\ni32.ge_s\nif");
             for (c, method) in has {
                 func.emit(&format!("local.get $id\ni32.const {c}\ni32.eq\nif"));
@@ -735,6 +738,28 @@ impl<'a> Compiler<'a> {
             for (c, p, at) in fields {
                 func.emit(&format!("local.get $id\ni32.const {c}\ni32.eq\nif\nlocal.get $p_x\nref.cast (ref ${})", self.cname(c)));
                 self.any_field(&mut func, c, p, at, name.starts_with("get."))?;
+                func.emit("end");
+            }
+            for (c, p) in accessors {
+                func.emit(&format!("local.get $id\ni32.const {c}\ni32.eq\nif\nlocal.get $p_x\nref.cast (ref ${})", self.cname(c)));
+                func.scopes.push(Default::default());
+                self.bind_local(&mut func, "%o", Ty::Obj(c));
+                let prop = ast::MemberProp::Ident(ast::IdentName::new(p.into(), DUMMY_SP));
+                let member = ast::MemberExpr { span: DUMMY_SP, obj: Box::new(ident("%o")), prop };
+                if n == 0 {
+                    let ty = self.expr(&mut func, &ast::Expr::Member(member))?;
+                    self.piece_return(&mut func, ty)?;
+                } else {
+                    let unknown = self.unknown();
+                    let v = self.piece_arg(&mut func, 0, unknown)?;
+                    let left = ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(member));
+                    let set = ast::AssignExpr { span: DUMMY_SP, op: ast::AssignOp::Assign, left, right: Box::new(ident(&v)) };
+                    if self.expr(&mut func, &ast::Expr::Assign(set))? != Ty::Void {
+                        func.emit("drop");
+                    }
+                    func.emit("global.get $undef\nreturn");
+                }
+                func.scopes.pop();
                 func.emit("end");
             }
             for (c, p) in values {

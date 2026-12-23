@@ -5,8 +5,10 @@
 class Error {
   name: string = "Error";
   message: string;
-  constructor(message?: string) {
+  cause?: unknown;
+  constructor(message?: string, options?: { cause?: unknown }) {
     this.message = message ?? "";
+    if (options !== undefined) this.cause = options.cause;
   }
   toString(): string {
     return this.message === "" ? this.name : this.name + ": " + this.message;
@@ -14,19 +16,19 @@ class Error {
 }
 
 class TypeError extends Error {
-  constructor(message?: string) { super(message); this.name = "TypeError"; }
+  constructor(message?: string, options?: { cause?: unknown }) { super(message, options); this.name = "TypeError"; }
 }
 
 class RangeError extends Error {
-  constructor(message?: string) { super(message); this.name = "RangeError"; }
+  constructor(message?: string, options?: { cause?: unknown }) { super(message, options); this.name = "RangeError"; }
 }
 
 class SyntaxError extends Error {
-  constructor(message?: string) { super(message); this.name = "SyntaxError"; }
+  constructor(message?: string, options?: { cause?: unknown }) { super(message, options); this.name = "SyntaxError"; }
 }
 
 class ReferenceError extends Error {
-  constructor(message?: string) { super(message); this.name = "ReferenceError"; }
+  constructor(message?: string, options?: { cause?: unknown }) { super(message, options); this.name = "ReferenceError"; }
 }
 
 function __array_forEach<T>(a: T[], f: (x: T, i: number, a: T[]) => void): void {
@@ -64,6 +66,14 @@ function __array_reduce1<T>(a: T[], f: (acc: T, x: T, i: number, a: T[]) => T): 
   const n = a.length;
   for (let i = 1; i < n && i < a.length; i++) acc = f(acc, a[i], i, a);
   return acc;
+}
+
+function __array_toString<T>(a: T[]): string { return a.join(","); }
+function __array_copyWithin<T>(a: T[], to: number, from: number = 0, end: number = a.length): T[] {
+  const n = a.length, at = (i: number): number => (i < 0 ? Math.max(n + i, 0) : Math.min(i, n));
+  const part = a.slice(from, end), start = at(to);
+  for (let i = 0; i < part.length && start + i < n; i++) a[start + i] = part[i];
+  return a;
 }
 
 function __array_reduceAs<T, A>(a: T[], f: (acc: A, x: T, i: number, a: T[]) => A): A {
@@ -693,7 +703,7 @@ function __numberIs(x: unknown, what: string): boolean {
   return what === "Integer" ? __Number_isInteger(x) : __Number_isSafeInteger(x);
 }
 function __Number_parseFloat(s: string): number { return __parseFloat(s); }
-function __Number_parseInt(s: string, radix: number = 10): number { return __parseInt(s, radix); }
+function __Number_parseInt(s: string, radix: number = 0): number { return __parseInt(s, radix); }
 
 // The digits of m * 2^e, or of (m + 1/2) * 2^e with `half`: an integer m and
 // the exact value, as limbs of 7 digits, the lowest first. Below the decimal
@@ -749,6 +759,100 @@ function __rounded(digits: string, keep: number): string {
   const zeros = "0".repeat(keep - 1 - i);
   if (i < 0) return "1" + zeros;
   return digits.slice(0, i) + String.fromCharCode(digits.charCodeAt(i) + 1) + zeros;
+}
+
+// As in en-US, the only locale there is.
+function __num_toLocaleString(x: number, locale?: string): string {
+  if (locale !== undefined && locale !== "en-US" && locale !== "en") throw new RangeError("the locale " + locale + " is not supported");
+  if (x !== x) return "NaN";
+  const a = Math.abs(x), sign = x < 0 || 1 / x < 0 ? "-" : "";
+  if (a === Infinity) return sign + "\u221e";
+  const text = "" + a;
+  if (text.includes("e")) return a < 1 ? sign + "0" : "" + x;
+  const point = text.indexOf(".");
+  let whole = point < 0 ? text : text.slice(0, point), part = point < 0 ? "" : text.slice(point + 1);
+  if (part.length > 3) {
+    let n = Number(part.slice(0, 3)) + (part.charCodeAt(3) >= 53 ? 1 : 0);
+    if (n === 1000) { n = 0; whole = "" + (Number(whole) + 1); }
+    part = __str_padStart("" + n, 3, "0");
+    while (part.endsWith("0")) part = part.slice(0, part.length - 1);
+  }
+  let out = "";
+  for (let i = 0; i < whole.length; i++) {
+    if (i > 0 && (whole.length - i) % 3 === 0) out += ",";
+    out += whole.charAt(i);
+  }
+  return sign + out + (part === "" ? "" : "." + part);
+}
+
+class URIError extends Error {
+  constructor(message?: string, options?: { cause?: unknown }) { super(message, options); this.name = "URIError"; }
+}
+
+function __percent(byte: number): string {
+  const digits = "0123456789ABCDEF";
+  return "%" + digits.charAt(byte >> 4) + digits.charAt(byte & 15);
+}
+// All but letters, digits and `keep` as the bytes of UTF-8.
+function __encodeWith(s: string, keep: string): string {
+  let out = "";
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 128) {
+      const plain = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || keep.includes(s.charAt(i));
+      out += plain ? s.charAt(i) : __percent(c);
+      continue;
+    }
+    if (c < 0x800) { out += __percent(0xc0 | (c >> 6)) + __percent(0x80 | (c & 63)); continue; }
+    if (c < 0xd800 || c > 0xdfff) { out += __percent(0xe0 | (c >> 12)) + __percent(0x80 | ((c >> 6) & 63)) + __percent(0x80 | (c & 63)); continue; }
+    const low = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+    if (c > 0xdbff || low < 0xdc00 || low > 0xdfff) throw new URIError("URI malformed");
+    const all = 0x10000 + ((c & 0x3ff) << 10) + (low & 0x3ff);
+    out += __percent(0xf0 | (all >> 18)) + __percent(0x80 | ((all >> 12) & 63)) + __percent(0x80 | ((all >> 6) & 63)) + __percent(0x80 | (all & 63));
+    i++;
+  }
+  return out;
+}
+function __encodeURIComponent(s: string): string { return __encodeWith(s, "-_.!~*'()"); }
+function __encodeURI(s: string): string { return __encodeWith(s, "-_.!~*'();/?:@&=+$,#"); }
+function __hexAt(s: string, i: number): number {
+  const c = i < s.length ? s.charCodeAt(i) : 0;
+  const v = c >= 48 && c <= 57 ? c - 48 : c >= 65 && c <= 70 ? c - 55 : c >= 97 && c <= 102 ? c - 87 : -1;
+  if (v < 0) throw new URIError("URI malformed");
+  return v;
+}
+function __decodeWith(s: string, leave: string): string {
+  let out = "";
+  for (let i = 0; i < s.length; i++) {
+    if (s.charAt(i) !== "%") { out += s.charAt(i); continue; }
+    const from = i, byte = __hexAt(s, i + 1) * 16 + __hexAt(s, i + 2);
+    i += 2;
+    if (byte < 128) {
+      const c = String.fromCharCode(byte);
+      out += leave.includes(c) ? s.slice(from, i + 1) : c;
+      continue;
+    }
+    const more = byte >= 0xc2 && byte < 0xe0 ? 1 : byte >= 0xe0 && byte < 0xf0 ? 2 : byte >= 0xf0 && byte < 0xf5 ? 3 : 0;
+    let code = byte & (63 >> more);
+    for (let k = 0; k < more; k++) {
+      if (i + 1 >= s.length || s.charAt(i + 1) !== "%") throw new URIError("URI malformed");
+      const next = __hexAt(s, i + 2) * 16 + __hexAt(s, i + 3);
+      if ((next & 0xc0) !== 0x80) throw new URIError("URI malformed");
+      code = code * 64 + (next & 63);
+      i += 3;
+    }
+    const least = more === 1 ? 0x80 : more === 2 ? 0x800 : 0x10000;
+    if (more === 0 || code < least || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) throw new URIError("URI malformed");
+    out += String.fromCodePoint(code);
+  }
+  return out;
+}
+function __decodeURIComponent(s: string): string { return __decodeWith(s, ""); }
+function __decodeURI(s: string): string { return __decodeWith(s, ";/?:@&=+$,#"); }
+
+function __Object_is(a: unknown, b: unknown): boolean {
+  if (typeof a === "number" && typeof b === "number") return a === b ? a !== 0 || 1 / a === 1 / b : a !== a && b !== b;
+  return a === b;
 }
 
 function __num_toFixed(x: number, places: number = 0): string {
@@ -1093,6 +1197,7 @@ function __inRadix(s: string, from: number, to: number, radix: number): number {
   return x;
 }
 
+function __radix(x: unknown): number { return x === undefined ? 0 : Number(x) | 0; }
 function __parseInt(text: string, radix: number = 0): number {
   if (radix === 0 || radix === 10) {
     const plain = __plain(text);
@@ -1140,6 +1245,29 @@ function __str_codePointAt(s: string, i: number = 0): number | undefined {
   return d >= 0xDC00 && d <= 0xDFFF ? (c - 0xD800) * 1024 + d - 0xDC00 + 65536 : c;
 }
 
+// Object.prototype.toString.call(x)
+function __tag(x: unknown): string {
+  let of = "Object";
+  if (x === null) of = "Null";
+  else if (x === undefined) of = "Undefined";
+  else if (typeof x === "number") of = "Number";
+  else if (typeof x === "string") of = "String";
+  else if (typeof x === "boolean") of = "Boolean";
+  else if (typeof x === "function") of = "Function";
+  else if (Array.isArray(x)) of = "Array";
+  else if (x instanceof Error) of = "Error";
+  else if (x instanceof Date) of = "Date";
+  else if (x instanceof RegExp) of = "RegExp";
+  else if (x instanceof Map) of = "Map";
+  else if (x instanceof Set) of = "Set";
+  else if (x instanceof Promise) of = "Promise";
+  return "[object " + of + "]";
+}
+function __fromCharCodes(...codes: number[]): string {
+  let s = "";
+  for (const c of codes) s += String.fromCharCode(c);
+  return s;
+}
 function __String_fromCodePoint(...codes: number[]): string {
   let s = "";
   for (const c of codes) {

@@ -69,6 +69,8 @@ pub(super) fn own_this(o: &ast::ObjectLit) -> bool {
         let mut nested = Nested::default();
         match &**p {
             ast::Prop::Getter(_) | ast::Prop::Setter(_) => return true,
+            // What `desugar.rs` makes of them.
+            ast::Prop::Method(m) if super::objects::prop_name(&m.key).is_some_and(|n| n.starts_with("get.") || n.starts_with("set.")) => return true,
             ast::Prop::Method(m) => m.function.visit_with(&mut nested),
             ast::Prop::KeyValue(kv) => match super::strip(&kv.value) {
                 ast::Expr::Fn(f) => f.function.visit_with(&mut nested),

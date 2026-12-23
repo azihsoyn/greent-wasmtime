@@ -1,0 +1,6 @@
+class H { #x = 1; static has(o) { return #x in o; } } console.log(H.has(new H()), H.has({}));
+{ const e = new Error("x", { cause: "why" }); console.log(e.cause, new Error("y").cause); try { try { throw new Error("in"); } catch (c) { throw new TypeError("out", { cause: c }); } } catch (e) { console.log(e.message, e.cause.message, e.name); } }
+const e1 = new Error("a"); console.log(Object.keys(e1), JSON.stringify(e1), "cause" in e1); class F extends Error { constructor(m) { super(m); this.k = 1; } } console.log(Object.keys(new F("x")), JSON.stringify(new F("x")), { ...new F("x") });
+class HttpError extends Error { constructor(status, message, options) { super(message, options); this.name = "HttpError"; this.status = status; } } try { throw new HttpError(404, "gone", { cause: new Error("db") }); } catch (e) { console.log(e.status, e.message, e.cause.message, `${e}`); }
+class E5 extends Error { constructor(m) { super(m); this.name = "E5"; } } const e5 = new E5("q"); console.log(Object.keys(e5), JSON.stringify(e5), "message" in e5, "cause" in new Error("a", { cause: 1 })); console.log(JSON.stringify({ err: new TypeError("t"), l: [new Error("u")] }));
+class M { static make(a) { return new this(a); } constructor(a) { this.a = a; } hi() { return "hi" + this.a; } } console.log(M.make(5).hi());

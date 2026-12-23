@@ -811,6 +811,21 @@ fn js_everyday3_matches_node() {
     run_file("js-everyday3", "js");
 }
 
+#[test]
+fn js_errors_matches_node() {
+    run_file("js-errors", "js");
+}
+
+#[test]
+fn js_prototypes_matches_node() {
+    run_file("js-prototypes", "js");
+}
+
+#[test]
+fn js_everyday4_matches_node() {
+    run_file("js-everyday4", "js");
+}
+
 /// JavaScript: arrays and objects of unknown type.
 #[test]
 fn js_any_arrays_matches_node() {

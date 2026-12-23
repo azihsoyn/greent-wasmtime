@@ -20,13 +20,39 @@ pub(super) fn is_javascript(name: &str) -> bool {
     [".js", ".mjs", ".cjs"].iter().any(|e| name.ends_with(e))
 }
 
+/// Whether the constructor of a class has `this.name = ...`, or the class a
+/// field `name`.
+pub(super) fn stores(c: &ast::Class, name: &str) -> bool {
+    struct Stores<'n>(&'n str, bool);
+    impl Visit for Stores<'_> {
+        fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+            if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left {
+                self.1 |= matches!(&*m.obj, ast::Expr::This(_)) && member_prop(m) == self.0;
+            }
+            a.visit_children_with(self);
+        }
+    }
+    let mut found = Stores(name, false);
+    for m in &c.body {
+        match m {
+            ast::ClassMember::Constructor(k) => k.body.visit_with(&mut found),
+            ast::ClassMember::ClassProp(p) => found.1 |= !p.is_static && member_name(&p.key).as_deref() == Some(name),
+            _ => {}
+        }
+    }
+    found.1
+}
+
 /// Adds the types to the statements of all files of JavaScript. For
 /// `outside`, see `infer`.
 pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<String>>) {
     // A program can have methods with these names.
     let mut own = Own(HashSet::new());
     files.iter().for_each(|f| f.visit_with(&mut own));
-    files.iter_mut().for_each(|f| f.visit_mut_with(&mut Plainer { own: own.0.clone() }));
+    let mut extended = Extended(HashSet::new());
+    files.iter_mut().for_each(super::prototypes::classes);
+    files.iter().for_each(|f| f.visit_with(&mut extended));
+    files.iter_mut().for_each(|f| f.visit_mut_with(&mut Plainer { own: own.0.clone(), extended: extended.0.clone() }));
     let infer = infer::infer(files, outside);
     let top = files.iter().flatten().filter_map(|s| match s {
         ast::Stmt::Decl(ast::Decl::Class(c)) => Some(c.ident.sym.to_string()),
@@ -119,7 +145,12 @@ impl Classes {
     /// Whether a class that `name` extends has member `x`.
     fn inherits(&self, name: Option<&String>, x: &str) -> bool {
         let (mut at, mut seen) = (name.and_then(|n| self.0.get(n)).and_then(|c| c.0.clone()), 0);
-        while let Some((parent, has, stored)) = at.as_ref().and_then(|n| self.0.get(n)) {
+        loop {
+            if at.as_ref().is_some_and(|n| n.ends_with("Error") && !self.0.contains_key(n)) {
+                // One of the library.
+                return matches!(x, "name" | "message");
+            }
+            let Some((parent, has, stored)) = at.as_ref().and_then(|n| self.0.get(n)) else { return false };
             if has.contains(x) || stored.iter().any(|s| s == x) {
                 return true;
             }
@@ -129,7 +160,6 @@ impl Classes {
             }
             at = parent.clone();
         }
-        false
     }
 }
 
@@ -669,6 +699,11 @@ impl VisitMut for Types {
         f.visit_mut_children_with(self);
     }
 
+    fn visit_mut_setter_prop(&mut self, s: &mut ast::SetterProp) {
+        self.function(&mut s.function);
+        s.visit_mut_children_with(self);
+    }
+
     fn visit_mut_method_prop(&mut self, m: &mut ast::MethodProp) {
         self.function(&mut m.function);
         m.visit_mut_children_with(self);
@@ -835,17 +870,30 @@ impl VisitMut for Types {
 /// `Math.max.apply(null, xs)` as
 /// `Math.max(...xs)`.
 struct Plainer {
-    /// The names of members that the program itself defines.
+    /// The names that the program itself declares, also those of members.
     own: HashSet<String>,
+    /// The names of the classes that others extend.
+    extended: HashSet<String>,
 }
 
-/// Finds the names of the members that a program defines.
+/// Finds the names that a program declares, also those of members.
 struct Own(HashSet<String>);
 
 impl Visit for Own {
     fn visit_prop_name(&mut self, n: &ast::PropName) {
         self.0.extend(member_name(n));
         n.visit_children_with(self);
+    }
+    fn visit_binding_ident(&mut self, i: &ast::BindingIdent) {
+        self.0.insert(i.id.sym.to_string());
+    }
+    fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
+        self.0.insert(f.ident.sym.to_string());
+        f.visit_children_with(self);
+    }
+    fn visit_class_decl(&mut self, c: &ast::ClassDecl) {
+        self.0.insert(c.ident.sym.to_string());
+        c.visit_children_with(self);
     }
     fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
         if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left {
@@ -897,7 +945,108 @@ fn same_name(a: &ast::Expr, b: &ast::Expr) -> bool {
     }
 }
 
+/// Finds `arguments` in a function, and gives it another name.
+struct Arguments(bool);
+
+impl VisitMut for Arguments {
+    fn visit_mut_ident(&mut self, i: &mut ast::Ident) {
+        if &*i.sym == "arguments" {
+            i.sym = "%args".into();
+            self.0 = true;
+        }
+    }
+    fn visit_mut_function(&mut self, _: &mut ast::Function) {}
+    fn visit_mut_class(&mut self, _: &mut ast::Class) {}
+}
+
+/// `function f(a) { arguments }` as `function f(...args) { var a = args[0]; }`.
+fn with_arguments<'p>(params: Vec<ast::Pat>, body: &mut Option<ast::FunctionBody>, span: Span) -> Result<ast::Pat, Vec<ast::Pat>> {
+    let mut found = Arguments(false);
+    let Some(body) = body else { return Err(params) };
+    if params.iter().any(|p| matches!(p, ast::Pat::Rest(_))) {
+        return Err(params);
+    }
+    body.visit_mut_with(&mut found);
+    if !found.0 {
+        return Err(params);
+    }
+    let args = ast::Ident::new_no_ctxt("%args".into(), span);
+    let mut decls = Vec::new();
+    for (i, p) in params.into_iter().enumerate() {
+        let at = ast::Expr::Lit(ast::Lit::Num(ast::Number { span, value: i as f64, raw: None }));
+        let prop = ast::MemberProp::Computed(ast::ComputedPropName { span, expr: Box::new(at) });
+        let given = Box::new(ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(ast::Expr::Ident(args.clone())), prop }));
+        let (name, init) = match p {
+            ast::Pat::Assign(a) => {
+                let undefined = Box::new(ast::Expr::Ident(ast::Ident::new_no_ctxt("undefined".into(), span)));
+                let test = Box::new(ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::EqEqEq, left: given.clone(), right: undefined }));
+                (*a.left, Box::new(ast::Expr::Cond(ast::CondExpr { span, test, cons: a.right, alt: given })))
+            }
+            p => (p, given),
+        };
+        decls.push(ast::VarDeclarator { span: name.span(), name, init: Some(init), definite: false });
+    }
+    if !decls.is_empty() {
+        let v = ast::VarDecl { span, kind: ast::VarDeclKind::Var, decls, ..Default::default() };
+        body.stmts.insert(0, ast::Stmt::Decl(ast::Decl::Var(Box::new(v))));
+    }
+    Ok(ast::Pat::Rest(ast::RestPat { span, dot3_token: span, arg: Box::new(ast::Pat::Ident(args.into())), type_ann: any_array(span) }))
+}
+
+/// `new this()` as `new P()`.
+struct Made<'p>(&'p ast::Ident);
+
+impl VisitMut for Made<'_> {
+    fn visit_mut_new_expr(&mut self, n: &mut ast::NewExpr) {
+        n.visit_mut_children_with(self);
+        if matches!(&*n.callee, ast::Expr::This(_)) {
+            *n.callee = ast::Expr::Ident(self.0.clone());
+        }
+    }
+    fn visit_mut_function(&mut self, _: &mut ast::Function) {}
+    fn visit_mut_class(&mut self, _: &mut ast::Class) {}
+}
+
+/// The names of the classes that others extend.
+struct Extended(HashSet<String>);
+
+impl Visit for Extended {
+    fn visit_class(&mut self, c: &ast::Class) {
+        if let Some(ast::Expr::Ident(i)) = c.super_class.as_deref() {
+            self.0.insert(i.sym.to_string());
+        }
+        c.visit_children_with(self);
+    }
+}
+
 impl Plainer {
+    /// How many arguments a function of the language takes that is no value
+    /// here, 0 for any number.
+    fn takes(&self, e: &ast::Expr) -> Option<usize> {
+        match e {
+            ast::Expr::Ident(i) if !self.own.contains(&*i.sym) => match &*i.sym {
+                "parseInt" => Some(2),
+                "parseFloat" | "isNaN" | "isFinite" | "encodeURIComponent" | "decodeURIComponent" | "encodeURI" | "decodeURI" => Some(1),
+                _ => None,
+            },
+            ast::Expr::Member(m) => match &*m.obj {
+                ast::Expr::Ident(o) if !self.own.contains(&*o.sym) => match (&*o.sym, member_prop(m)) {
+                    ("Math", "max" | "min" | "hypot") | ("String", "fromCharCode") => Some(0),
+                    ("Math", "atan2" | "pow" | "imul") | ("Number", "parseInt") => Some(2),
+                    ("Math", "random") => None,
+                    ("Math", f) if f.starts_with(|c: char| c.is_ascii_lowercase()) => Some(1),
+                    ("Object", "keys" | "values" | "entries" | "fromEntries" | "freeze") => Some(1),
+                    ("Object", "is") => Some(2),
+                    ("JSON", "stringify" | "parse") | ("Array", "isArray") => Some(1),
+                    ("Number", "isInteger" | "isNaN" | "isFinite" | "isSafeInteger" | "parseFloat") => Some(1),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// `f.call(t, 1)` as `f(1)`, `f.apply(t, xs)` as `f(...xs)`, and
     /// `f.bind(t, 1)` as `(...a) => f(1, ...a)`, where `f` has no use for
     /// `t`: it is the object that `f` is read from, or `f` is a name, as only
@@ -911,8 +1060,31 @@ impl Plainer {
             return None;
         }
         let this = c.args.first().map(|a| &*a.expr);
+        // `[].slice.call(x, 1)` as `x.slice(1)`, and what an object is.
+        if let (ast::Expr::Member(f), "call", Some(this)) = (&*m.obj, how, this) {
+            let of = match &*f.obj {
+                ast::Expr::Array(a) if a.elems.is_empty() => "Array",
+                ast::Expr::Object(o) if o.props.is_empty() => "Object",
+                ast::Expr::Member(p) if member_prop(p) == "prototype" => match &*p.obj {
+                    ast::Expr::Ident(i) if !self.own.contains(&*i.sym) => &*i.sym,
+                    _ => "",
+                },
+                _ => "",
+            };
+            let callee = match (of, member_prop(f)) {
+                ("Object", "toString") => Some(ast::Expr::Ident(ast::Ident::new_no_ctxt("__tag".into(), f.span))),
+                ("Array" | "String", _) | ("Object", "hasOwnProperty") => Some(ast::Expr::Member(ast::MemberExpr { span: f.span, obj: Box::new(this.clone()), prop: f.prop.clone() })),
+                _ => None,
+            };
+            if let Some(callee) = callee {
+                let from = !matches!(callee, ast::Expr::Ident(_)) as usize;
+                let args = c.args[from..].to_vec();
+                return Some(ast::Expr::Call(ast::CallExpr { span: c.span, callee: ast::Callee::Expr(Box::new(callee)), args, ..Default::default() }));
+            }
+        }
         let fits = match &*m.obj {
             ast::Expr::Ident(_) => this.is_none_or(|t| plain(t) || matches!(t, ast::Expr::Lit(_))),
+            f if self.takes(f).is_some() => true,
             ast::Expr::Member(f) => plain(&f.obj) && this.is_some_and(|t| same_name(t, &f.obj)),
             _ => false,
         };
@@ -952,11 +1124,12 @@ fn plain(e: &ast::Expr) -> bool {
 }
 
 impl VisitMut for Plainer {
-    /// `const { log } = console` as `const log = console.log`.
+    /// `const { log } = console` as `const log = console.log`, and the same
+    /// for `Math` and others that are no objects here.
     fn visit_mut_var_declarators(&mut self, ds: &mut Vec<ast::VarDeclarator>) {
         for d in std::mem::take(ds) {
             let names = match (&d.name, d.init.as_deref()) {
-                (ast::Pat::Object(o), Some(ast::Expr::Ident(c))) if &*c.sym == "console" => {
+                (ast::Pat::Object(o), Some(ast::Expr::Ident(c))) if matches!(&*c.sym, "console" | "Math" | "Object" | "JSON" | "Number") && !self.own.contains(&*c.sym) => {
                     let name = |p: &ast::ObjectPatProp| match p {
                         ast::ObjectPatProp::Assign(a) if a.value.is_none() => Some((a.key.sym.to_string(), a.key.id.clone())),
                         ast::ObjectPatProp::KeyValue(kv) => Some((member_name(&kv.key)?, kv.value.as_ident()?.id.clone())),
@@ -990,9 +1163,42 @@ impl VisitMut for Plainer {
     }
 
     fn visit_mut_callee(&mut self, c: &mut ast::Callee) {
-        if !matches!(c, ast::Callee::Expr(f) if super::desugar::is_console(f)) {
+        if !matches!(c, ast::Callee::Expr(f) if super::desugar::is_console(f) || self.takes(f).is_some()) {
             c.visit_mut_children_with(self);
         }
+    }
+
+    fn visit_mut_function(&mut self, f: &mut ast::Function) {
+        let pats = f.params.iter().map(|p| p.pat.clone()).collect();
+        if let Ok(rest) = with_arguments(pats, &mut f.body, f.span) {
+            f.params = vec![ast::Param { span: f.span, decorators: Vec::new(), pat: rest }];
+        }
+        f.visit_mut_children_with(self);
+    }
+
+    /// `new this()` in a static method makes what the class makes, if no
+    /// other class has the method.
+    fn visit_mut_class_decl(&mut self, c: &mut ast::ClassDecl) {
+        if !self.extended.contains(&*c.ident.sym) {
+            for m in &mut c.class.body {
+                match m {
+                    ast::ClassMember::Method(m) if m.is_static => m.function.body.visit_mut_with(&mut Made(&c.ident)),
+                    _ => {}
+                }
+            }
+        }
+        c.visit_mut_children_with(self);
+    }
+
+    fn visit_mut_constructor(&mut self, c: &mut ast::Constructor) {
+        let pats = c.params.iter().filter_map(|p| match p {
+            ast::ParamOrTsParamProp::Param(p) => Some(p.pat.clone()),
+            _ => None,
+        });
+        if let Ok(rest) = with_arguments(pats.collect(), &mut c.body, c.span) {
+            c.params = vec![ast::ParamOrTsParamProp::Param(ast::Param { span: c.span, decorators: Vec::new(), pat: rest })];
+        }
+        c.visit_mut_children_with(self);
     }
 
     /// `catch ({ message }) { ... }` as `catch (e) { const { message } = e; ... }`.
@@ -1037,6 +1243,44 @@ impl VisitMut for Plainer {
             *e = ast::Expr::Arrow(ast::ArrowExpr { span, params: vec![rest], body, ..Default::default() });
             return;
         }
+        while let ast::Expr::Call(c) = e {
+            let Some(new) = self.with_this(c) else { break };
+            *e = new;
+        }
+        // `Math.max` as `(...a) => Math.max(...a)`, and `parseInt` as
+        // `(a, b) => parseInt(a, b)`.
+        if let Some(n) = self.takes(e) {
+            let span = e.span();
+            let name = |i: usize| ast::Ident::new_no_ctxt(format!("%a{i}").into(), span);
+            let args = (0..n.max(1)).map(|i| ast::ExprOrSpread { spread: (n == 0).then_some(span), expr: Box::new(ast::Expr::Ident(name(i))) }).collect();
+            let params = match n {
+                0 => vec![ast::Pat::Rest(ast::RestPat { span, dot3_token: span, arg: Box::new(ast::Pat::Ident(name(0).into())), type_ann: any_array(span) })],
+                n => (0..n).map(|i| ast::Pat::Ident(name(i).into())).collect(),
+            };
+            let call = ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(e.clone())), args, ..Default::default() };
+            let body = Box::new(ast::ArrowFunctionBody::Expr(Box::new(ast::Expr::Call(call))));
+            *e = ast::Expr::Arrow(ast::ArrowExpr { span, params, body, ..Default::default() });
+            return;
+        }
+        // A name that is nowhere declared has no type.
+        if let ast::Expr::Unary(ast::UnaryExpr { op: ast::UnaryOp::TypeOf, arg, span }) = e {
+            if self.takes(arg).is_some() {
+                *e = super::records::text("function", *span);
+                return;
+            }
+            if let ast::Expr::Ident(i) = &**arg {
+                let what = match &*i.sym {
+                    n if self.own.contains(n) => None,
+                    "globalThis" | "process" => Some("object"),
+                    "window" | "document" | "self" | "module" | "exports" | "define" | "require" | "Deno" | "Bun" | "importScripts" => Some("undefined"),
+                    _ => None,
+                };
+                if let Some(what) = what {
+                    *e = super::records::text(what, *span);
+                    return;
+                }
+            }
+        }
         e.visit_mut_children_with(self);
         // `x.f?.(1)` as `x.f == null ? undefined : x.f(1)`.
         if let ast::Expr::OptChain(o) = e {
@@ -1067,9 +1311,38 @@ impl VisitMut for Plainer {
                 }
             }
         }
-        if let Some(new) = self.with_this(c) {
-            *e = new;
-            return;
+        let ast::Callee::Expr(f) = &mut c.callee else { return };
+        if let ast::Expr::Member(m) = &mut **f {
+            if matches!(&*m.obj, ast::Expr::Ident(o) if &*o.sym == "Object") && member_prop(m) == "getOwnPropertyNames" {
+                m.prop = ast::MemberProp::Ident(ast::IdentName::new("keys".into(), m.span));
+            }
+        }
+        // `Array.from({ length: n })` as `new Array(n).fill(undefined)`.
+        if let (true, [ast::ExprOrSpread { spread: None, expr }]) = (super::is_member(&c.callee, "Array", "from"), &c.args[..]) {
+            if let ast::Expr::Object(ast::ObjectLit { props, .. }) = &**expr {
+                if let [ast::PropOrSpread::Prop(p)] = &props[..] {
+                    let n = match &**p {
+                        ast::Prop::KeyValue(kv) if member_name(&kv.key).as_deref() == Some("length") => Some(kv.value.clone()),
+                        ast::Prop::Shorthand(i) if &*i.sym == "length" => Some(Box::new(ast::Expr::Ident(i.clone()))),
+                        _ => None,
+                    };
+                    if let Some(n) = n {
+                        // By the span the types of each are known.
+                        let (whole, span) = (c.span, expr.span());
+                        let id = |n: &str| Box::new(ast::Expr::Ident(ast::Ident::new_no_ctxt(n.into(), span)));
+                        let new = ast::NewExpr { span, callee: id("Array"), args: Some(vec![ast::ExprOrSpread { spread: None, expr: n }]), ..Default::default() };
+                        let from = match &c.callee {
+                            ast::Callee::Expr(f) => f.as_member().map_or(whole, |m| m.prop.span()),
+                            _ => whole,
+                        };
+                        let prop = ast::MemberProp::Ident(ast::IdentName::new("fill".into(), from));
+                        let fill = ast::MemberExpr { span: whole, obj: Box::new(ast::Expr::New(new)), prop };
+                        let args = vec![ast::ExprOrSpread { spread: None, expr: id("undefined") }];
+                        *e = ast::Expr::Call(ast::CallExpr { span: whole, callee: ast::Callee::Expr(Box::new(ast::Expr::Member(fill))), args, ..Default::default() });
+                        return;
+                    }
+                }
+            }
         }
         let ast::Callee::Expr(f) = &c.callee else { return };
         // `Object.create(null)` as `{}`.
