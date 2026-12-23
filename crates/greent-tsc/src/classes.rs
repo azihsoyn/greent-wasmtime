@@ -865,6 +865,14 @@ impl<'a> Compiler<'a> {
             _ => {}
         }
         let undefined = hint.is_some_and(|h| self.takes_undefined(h));
+        if let (ast::Expr::Object(o), Some(Ty::Union(u))) = (super::strip(e), hint) {
+            if let Some(ty) = self.spread_member(func, o, u)? {
+                return Ok(ty);
+            }
+            if let Some(ty) = self.chosen_literal(func, o, u)? {
+                return Ok(ty);
+            }
+        }
         // Of a union, the member that such an expression can be.
         let hint = match hint {
             Some(Ty::Union(u)) => {

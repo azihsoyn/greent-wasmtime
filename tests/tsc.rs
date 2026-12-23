@@ -446,3 +446,15 @@ fn date_matches_node() {
 fn never_matches_node() {
     run("never");
 }
+
+/// Type aliases that name themselves.
+#[test]
+fn recursive_types_match_node() {
+    run("recursive-types");
+}
+
+/// Object literals whose place in a union depends on a value.
+#[test]
+fn union_literals_match_node() {
+    run("union-literals");
+}

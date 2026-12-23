@@ -35,6 +35,7 @@ use swc_ecma_ast as ast;
 mod classes;
 mod closures;
 mod counters;
+mod cycles;
 mod desugar;
 mod exceptions;
 mod flow;
@@ -3248,7 +3249,7 @@ mod tests {
         fails("interface P { x: number; }\nclass A { y: number = 0; }\nconst p: P = new A();", "expected P, found A");
         fails("interface P { k: \"a\"; }\nconst p: P = { k: \"b\" };", "this is not a value of `k` of `P`");
         fails("interface P extends P { x: number; }", "`P` extends itself");
-        fails("type T = T[];\nlet t: T;", "`T` stands for itself");
+        fails("type T = T | null;\nlet t: T;", "`T` stands for itself");
         fails("let s = 'x'.normalize();", "string has no method `normalize` yet");
         fails("missing();", "`missing` is not a function");
         fails("const p = { x: 1 };\ndelete p.x;", "`delete` is only supported on records yet");

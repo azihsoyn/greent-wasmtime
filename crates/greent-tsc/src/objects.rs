@@ -99,6 +99,20 @@ pub(super) fn field_name(p: &ast::MemberProp) -> Option<String> {
     }
 }
 
+/// `x === "a" || x === "b"`, for the literals of a type.
+fn is_one_of(x: &ast::Expr, literals: &[String], span: Span) -> ast::Expr {
+    let bin = |op, l, r| ast::Expr::Bin(ast::BinExpr { span, op, left: Box::new(l), right: Box::new(r) });
+    let is = |l: &String| {
+        let lit = match (l.as_bytes()[0], &l[1..]) {
+            (b's', t) => ast::Lit::Str(ast::Str { span, value: t.into(), raw: None }),
+            (b'n', t) => ast::Lit::Num(ast::Number { span, value: t.parse().unwrap_or(f64::NAN), raw: None }),
+            (_, t) => ast::Lit::Bool(ast::Bool { span, value: t == "true" }),
+        };
+        bin(ast::BinaryOp::EqEqEq, x.clone(), ast::Expr::Lit(lit))
+    };
+    literals.iter().map(is).reduce(|l, r| bin(ast::BinaryOp::LogicalOr, l, r)).expect("a literal type has a value")
+}
+
 impl<'a> Compiler<'a> {
     /// `[A, B]`: an object type with the fields `0` and `1`.
     pub(super) fn tuple(&self, t: &ast::TsTupleType) -> R<Ty> {
@@ -741,6 +755,109 @@ impl<'a> Compiler<'a> {
             names.push(name);
         }
         spread || class.fields.iter().all(|(f, t)| names.contains(f) || self.takes_undefined(*t))
+    }
+
+    /// `{ ...x, a: 1 }` as a member of union `u`: the one that `x` is.
+    pub(super) fn spread_member(&mut self, func: &mut Func, o: &ast::ObjectLit, u: usize) -> R<Option<Ty>> {
+        let Some(ast::PropOrSpread::Spread(s)) = o.props.first() else { return Ok(None) };
+        let all = self.members(u);
+        let (from, code) = self.aside(func, &s.expr)?;
+        let of = match from {
+            Ty::Obj(c) if all.contains(&from) && self.literal_fits(o, c) => return self.object_lit(func, o, Some(from)).map(Some),
+            Ty::Union(f) => self.members(f),
+            _ => return Ok(None),
+        };
+        let classes: Vec<usize> = of.iter().filter_map(|m| if let Ty::Obj(c) = m { Some(*c) } else { None }).filter(|c| all.contains(&Ty::Obj(*c)) && self.literal_fits(o, *c)).collect();
+        if classes.len() != of.len() || classes.len() < 2 {
+            return Ok(None);
+        }
+        // The field that tells them apart, if the literal does not set it.
+        let given = |name: &str| {
+            o.props.iter().any(|p| match p {
+                ast::PropOrSpread::Prop(p) => match &**p {
+                    ast::Prop::Shorthand(i) => &*i.sym == name,
+                    ast::Prop::KeyValue(kv) => prop_name(&kv.key).as_deref() == Some(name),
+                    _ => true,
+                },
+                ast::PropOrSpread::Spread(_) => false,
+            })
+        };
+        let of = |c: usize, name: &str| self.classes[c].literals.get(name);
+        let apart = |name: &&String| {
+            !given(name) && classes.iter().enumerate().all(|(i, a)| of(*a, name).is_some_and(|l| classes[..i].iter().all(|b| of(*b, name).is_some_and(|m| m.iter().all(|x| !l.contains(x))))))
+        };
+        let mut names: Vec<&String> = self.classes[classes[0]].literals.keys().collect();
+        names.sort();
+        let Some(name) = names.into_iter().find(apart).cloned() else { return Ok(None) };
+        let span = s.expr.span();
+        let x = || Box::new(ast::Expr::Ident(ast::Ident::new_no_ctxt("%from".into(), span)));
+        let mut o = o.clone();
+        o.props[0] = ast::PropOrSpread::Spread(ast::SpreadElement { dot3_token: span, expr: x() });
+        let made = |o: &ast::ObjectLit| ast::Expr::Object(o.clone());
+        let mut e = made(&o);
+        for c in &classes[1..] {
+            let field = ast::MemberProp::Ident(ast::IdentName::new(name.as_str().into(), span));
+            let field = ast::Expr::Member(ast::MemberExpr { span, obj: x(), prop: field });
+            let test = is_one_of(&field, &self.classes[*c].literals[&name], span);
+            e = ast::Expr::Cond(ast::CondExpr { span, test: Box::new(test), cons: Box::new(made(&o)), alt: Box::new(e) });
+        }
+        func.code.push_str(&code);
+        func.scopes.push(HashMap::new());
+        self.bind_local(func, "%from", from);
+        let ty = self.expr_hint(func, &e, Some(Ty::Union(u)));
+        func.scopes.pop();
+        ty.map(Some)
+    }
+
+    /// `{ kind: x, ... }` as a member of union `u`, where only the value of
+    /// `x` says which one; `None` if that is known already.
+    pub(super) fn chosen_literal(&mut self, func: &mut Func, o: &ast::ObjectLit, u: usize) -> R<Option<Ty>> {
+        let fits: Vec<usize> = self.members(u).into_iter().filter_map(|m| if let Ty::Obj(c) = m { Some(c) } else { None }).filter(|c| self.literal_fits(o, *c)).collect();
+        let [first, .., last] = fits[..] else { return Ok(None) };
+        let mut props = Vec::new();
+        for p in &o.props {
+            let ast::PropOrSpread::Prop(p) = p else { return Ok(None) };
+            let (key, value) = match &**p {
+                ast::Prop::Shorthand(i) => (ast::PropName::Ident(ast::IdentName::new(i.sym.clone(), i.span)), ast::Expr::Ident(i.clone())),
+                ast::Prop::KeyValue(kv) => (kv.key.clone(), (*kv.value).clone()),
+                _ => return Ok(None),
+            };
+            let Some(name) = prop_name(&key) else { return Ok(None) };
+            props.push((key, name, value));
+        }
+        let differ = |(_, name, value): &(ast::PropName, String, ast::Expr)| {
+            let of = |c: usize| self.classes[c].literals.get(name);
+            literal_text(value).is_none() && fits.iter().all(|c| of(*c).is_some()) && of(first) != of(last)
+        };
+        let Some(at) = props.iter().position(differ) else { return Ok(None) };
+        // The values in their order, and then the object with them.
+        func.scopes.push(HashMap::new());
+        let mut names = Vec::new();
+        for (i, (_, name, value)) in props.iter().enumerate() {
+            let want = self.field(first, name).map(|(_, t)| t);
+            let ty = self.expr_hint(func, value, want)?;
+            let local = format!("%o{i}");
+            self.bind_local(func, &local, ty);
+            names.push(local);
+        }
+        let ident = |n: &str, span| ast::Expr::Ident(ast::Ident::new_no_ctxt(n.into(), span));
+        let parts = props.iter().zip(&names).map(|((key, _, v), n)| {
+            let value = Box::new(ident(n, v.span()));
+            ast::PropOrSpread::Prop(Box::new(ast::Prop::KeyValue(ast::KeyValueProp { key: key.clone(), value })))
+        });
+        let made = ast::ObjectLit { span: o.span, props: parts.collect() };
+        for c in &fits[..fits.len() - 1] {
+            let span = props[at].2.span();
+            let test = is_one_of(&ident(&names[at], span), &self.classes[*c].literals[&props[at].1], span);
+            self.cond(func, &test)?;
+            func.emit("if (result anyref)");
+            self.object_lit(func, &made, Some(Ty::Obj(*c)))?;
+            func.emit("else");
+        }
+        self.object_lit(func, &made, Some(Ty::Obj(last)))?;
+        fits[1..].iter().for_each(|_| func.emit("end"));
+        func.scopes.pop();
+        Ok(Some(self.union_of(fits.into_iter().map(Ty::Obj).collect())))
     }
 
     /// An object literal: an instance of the object type `hint`, or of a type

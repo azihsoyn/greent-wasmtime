@@ -355,6 +355,12 @@ impl<'a> Compiler<'a> {
                 let Some((key, kept)) = self.kept(func, x, so_far, &*keep) else { return Vec::new() };
                 vec![(key, self.union_of(kept))]
             }
+            ast::Expr::Call(c) if super::is_member(&c.callee, "Array", "isArray") && c.args.len() == 1 && func.binding("Array").is_none() => {
+                let keep = |m: Ty| matches!(m, Ty::Arr(_)) != negate;
+                let found = self.kept(func, &c.args[0].expr, so_far, &keep);
+                // Of `unknown`, not which array it is.
+                found.filter(|(_, kept)| !kept.contains(&Ty::Any) && !kept.is_empty()).map(|(key, kept)| (key, self.union_of(kept))).into_iter().collect()
+            }
             // A value as a condition: `null` and `undefined` are false, objects true.
             x => {
                 let keep = move |m: Ty| match m {
