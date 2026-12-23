@@ -803,6 +803,7 @@ impl<'a> Compiler<'a> {
     ) -> R<()> {
         let args = &self.arguments(func, args, params, rest)?[..];
         let least = params.iter().rposition(|t| !self.takes_undefined(*t)).map_or(0, |i| i + 1);
+        let args = &self.fitting(func, args, params.len())?[..];
         if args.len() < least || args.len() > params.len() {
             return self.err(span, format!("{} arguments are expected", params.len()));
         }
@@ -1000,7 +1001,28 @@ impl<'a> Compiler<'a> {
         all.iter().all(|t| self.assignable(to, *t)).then_some(to)
     }
 
+    /// Whether arrays take values of any type, and can be read and stored in
+    /// past their ends: in JavaScript, but not in the library.
+    pub(super) fn loose_arrays(&self, func: &Func) -> bool {
+        self.javascript && !func.name.starts_with("__")
+    }
+
+    /// The arguments that a function with `n` parameters takes: JavaScript
+    /// leaves out the others, once they are computed.
+    pub(super) fn fitting<'e>(&mut self, func: &mut Func, args: &'e [ast::ExprOrSpread], n: usize) -> R<std::borrow::Cow<'e, [ast::ExprOrSpread]>> {
+        if !self.loose_arrays(func) || args.len() <= n || args.iter().any(|a| a.spread.is_some()) {
+            return Ok(args.into());
+        }
+        for a in &args[n..] {
+            self.effect(func, &a.expr)?;
+        }
+        Ok(args[..n].into())
+    }
+
     fn elements_type(&mut self, func: &mut Func, a: &ast::ArrayLit) -> R<Ty> {
+        if self.loose_arrays(func) {
+            return Ok(self.array(self.unknown()));
+        }
         let mut all: Option<Ty> = None;
         let mut seen = Vec::new();
         for el in a.elems.iter().flatten() {
@@ -1091,7 +1113,11 @@ impl<'a> Compiler<'a> {
         if self.int_index(func, e)? {
             return Ok(());
         }
-        match self.expr(func, e)? {
+        let mut ty = self.expr(func, e)?;
+        if self.is_unknown(ty) || self.javascript {
+            ty = self.to_number(func, e.span(), ty)?;
+        }
+        match ty {
             Ty::Int => {}
             Ty::Num => {
                 // Out of range traps in array.get/array.set; a fraction traps here.
@@ -1118,6 +1144,26 @@ impl<'a> Compiler<'a> {
         }
         let key = self.member_path(func, m).map(|(k, _)| k);
         let obj = self.expr(func, &m.obj)?;
+        if self.loose_arrays(func) && (obj.nullish() || matches!((obj, &m.prop), (Ty::Str, ast::MemberProp::Computed(_)))) {
+            let unknown = self.unknown();
+            self.coerce(func, m.span, unknown, obj)?;
+            return self.any_member(func, m.span, &m.prop, unknown);
+        }
+        if let (true, Ty::Arr(_), ast::MemberProp::Computed(c)) = (self.loose_arrays(func), obj, &m.prop) {
+            let unknown = self.unknown();
+            if !self.is_int32(func, &c.expr) {
+                self.coerce(func, m.span, unknown, obj)?;
+                return self.any_member(func, m.span, &m.prop, unknown);
+            }
+            let Ty::Arr(k) = obj else { unreachable!() };
+            let (v, i) = (func.temp(obj), func.temp(Ty::Int));
+            func.emit(&format!("local.set {v}"));
+            self.index(func, &c.expr)?;
+            func.emit(&format!("local.set {i}"));
+            let ty = self.element_or(func, k, &v, &i, Missing::Undefined);
+            self.coerce(func, m.span, unknown, ty)?;
+            return Ok(unknown);
+        }
         // `m[1]` and `m.length` of a match are those of its groups.
         if self.is_match(obj) && (matches!(m.prop, ast::MemberProp::Computed(_)) || matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "length")) {
             let items = self.match_items(func, obj);

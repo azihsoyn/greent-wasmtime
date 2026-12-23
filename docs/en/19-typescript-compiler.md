@@ -70,7 +70,7 @@ greent-tsc is written in Rust and parses with swc, so it can be built into green
 | 6 | Mixing the untyped parts with QuickJS | |
 | 7 | Running with `greent app.ts` | Done. greent compiles a `.ts` or `.mts` file to wasm and runs it (`src/typed_ts.rs`). It keeps the wasm in its cache with the hashes of the source and of the files it imports, and uses it as long as none of them has changed. From the second run on, a program of one line takes 16 ms (Node: 190 ms) |
 | 8 | Multithreading (shared structs, Workers, Atomics) | In progress. `go` runs a function on a thread of its own, with shared objects. `Worker` of `node:worker_threads` works too |
-| 9 | Untyped JS: inferring types over the whole program | |
+| 9 | Untyped JS: inferring types over the whole program | In progress. In a `.js`, `.mjs` or `.cjs` file the types that are left out are written into the syntax tree, and it is then compiled as TypeScript (`untyped.rs`). Parameters, results, variables and the fields that a class gets from `this.x = ...` are `any`; only a variable whose values are all numbers by their form is a `number`. Operators on values of different types, other numbers of arguments, and elements past the end of an array are no errors of the compiler, but do at run time what JavaScript does. Arithmetic on `any` is much slower than in Node (`fib(27)` takes 15 ms, Node 1 ms); inferring types from where values flow comes next. Holes in arrays are `undefined`. `arguments`, stores in a `prototype` and `new this()` are not supported yet |
 | 10 | Guards and a way back where inference is wrong (the same shape as integer versions) | |
 | 11 | Compiling at run time inside greent (a JIT), after measuring what 9 and 10 leave | |
 

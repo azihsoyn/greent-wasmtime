@@ -62,6 +62,7 @@ mod threads;
 mod typed;
 mod dynamic;
 mod unions;
+mod untyped;
 mod values;
 mod views;
 
@@ -218,6 +219,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) 
             hashes: false,
             views: false,
             copies: false,
+            javascript: needs.javascript,
             dynamic: Default::default(),
             loose: false,
             workers: 0,
@@ -409,6 +411,7 @@ struct Compiler<'a> {
     views: bool,
     /// Whether `structuredClone` is used.
     copies: bool,
+    javascript: bool,
     dynamic: dynamic::Dynamic,
     /// Whether a literal of an `any` can get other properties later.
     loose: bool,
@@ -720,6 +723,10 @@ impl<'a> Compiler<'a> {
                         let ty = match &d.init {
                             Some(init) => {
                                 let missing = start.tested.missing(&name);
+                                // A function can call itself by its name.
+                                if let (Some(t), ast::Expr::Fn(_) | ast::Expr::Arrow(_)) = (ann, strip(init)) {
+                                    self.globals.insert(name.clone(), t);
+                                }
                                 let got = self.init(&mut start, init, ann, missing)?;
                                 let ty = ann.unwrap_or(got);
                                 if !self.assigned_inside.contains(&name) {
@@ -1201,6 +1208,12 @@ impl<'a> Compiler<'a> {
                 func.emit("i32.trunc_sat_f64_s");
             }
             return Ok(());
+        }
+        if self.loose_arrays(func) && want != Ty::Void && got != Ty::Void && !self.assignable(want, got) {
+            // JavaScript finds out as it runs.
+            let unknown = self.unknown();
+            self.coerce(func, span, unknown, got)?;
+            return self.coerce(func, span, want, unknown);
         }
         self.check(span, want, got)?;
         self.flow(want, got);
@@ -2331,7 +2344,7 @@ impl<'a> Compiler<'a> {
             return self.string_add(func, span, l, r, code);
         }
         let mut l = l;
-        if self.is_unknown(l) || self.is_unknown(r) {
+        if self.is_unknown(l) || self.is_unknown(r) || (self.javascript && !(l.numeric() && r.numeric())) {
             if op == B::Add {
                 return self.dynamic_call(func, span, "__plus", l, (r, code), None);
             }
@@ -2602,7 +2615,7 @@ impl<'a> Compiler<'a> {
                     func.code.push_str(&left);
                     return self.num_cmp(func, b, l, r, right);
                 }
-                if !matches!((l, r), (Ty::Union(_), _) | (_, Ty::Union(_))) {
+                if !matches!((l, r), (Ty::Union(_), _) | (_, Ty::Union(_))) && !self.loose_arrays(func) {
                     return self.err(b.span, format!("`{}` on {} and {}", b.op.as_str(), self.tn(l), self.tn(r)));
                 }
             }
@@ -2647,6 +2660,15 @@ impl<'a> Compiler<'a> {
                 func.emit("i32.eqz");
             }
             return Ok(Ty::Bool);
+        }
+        if self.loose_arrays(func) && l != r && !(l.numeric() && r.numeric()) && l != Ty::Void && r != Ty::Void {
+            let unknown = self.unknown();
+            self.coerce(func, b.left.span(), unknown, l)?;
+            let before = std::mem::replace(&mut func.code, code);
+            let done = self.coerce(func, b.right.span(), unknown, r);
+            code = std::mem::replace(&mut func.code, before);
+            done?;
+            (l, r) = (unknown, unknown);
         }
         if let (true, Some(op)) = (self.is_unknown(l) || self.is_unknown(r), [B::Lt, B::LtEq, B::Gt, B::GtEq].iter().position(|o| *o == b.op)) {
             return self.dynamic_call(func, b.span, "__compared", l, (r, code), Some(op as f64));
@@ -2940,6 +2962,13 @@ impl<'a> Compiler<'a> {
         };
         let left_out = |i: usize| defaults[i].is_some() || self.takes_undefined(params[i]);
         let least = (0..params.len()).rposition(|i| !left_out(i)).map_or(0, |i| i + 1);
+        let args = &self.fitting(func, args, params.len())?[..];
+        if self.loose_arrays(func) && args.iter().any(|a| a.spread.is_some()) && func.binding(&name.sym).is_none() {
+            let ty = self.expr(func, &ast::Expr::Ident(name.clone()))?;
+            let unknown = self.unknown();
+            self.coerce(func, c.span, unknown, ty)?;
+            return self.any_call(func, c.span, &c.args);
+        }
         if args.len() < least || args.len() > params.len() {
             let n = if least == params.len() { format!("{least}") } else { format!("{least} to {}", params.len()) };
             return self.err(c.span, format!("`{}` takes {n} arguments", name.sym));
@@ -2969,7 +2998,7 @@ impl<'a> Compiler<'a> {
                 self.operand32(func, a)?;
                 Ty::Int
             } else {
-                self.expr_hint(func, a, Some(want))?
+                if callee.starts_with("__") { self.expr_hint(func, a, Some(want))? } else { self.init(func, a, Some(want), records::Missing::Trap)? }
             };
             if want == Ty::Int && got == Ty::Num {
                 self.spec.num_params.insert((callee.clone(), i));

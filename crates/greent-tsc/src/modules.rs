@@ -37,6 +37,9 @@ pub(super) struct Joined {
 pub(super) struct Needs {
     items: Vec<(HashSet<String>, HashSet<String>, bool)>,
     start: HashSet<String>,
+    /// Whether a file of the program is JavaScript, so that operators take
+    /// values of any type.
+    pub(super) javascript: bool,
 }
 
 impl Needs {
@@ -119,6 +122,7 @@ struct Joiner<'a> {
     ids: HashMap<(usize, PathBuf), usize>,
     /// `File::of` of the files that are read now.
     of: usize,
+    javascript: bool,
     /// The files that `new Worker` starts.
     workers: Vec<PathBuf>,
 }
@@ -143,7 +147,7 @@ pub(super) fn position(cm: &SourceMap, span: Span) -> String {
 }
 
 pub(super) fn join(cm: &Lrc<SourceMap>, filename: &str, source: String, load: Load) -> R<Joined> {
-    let mut j = Joiner { cm, load, files: Vec::new(), ids: HashMap::new(), of: 0, workers: Vec::new() };
+    let mut j = Joiner { cm, load, files: Vec::new(), ids: HashMap::new(), of: 0, javascript: false, workers: Vec::new() };
     let main = normal(Path::new(filename));
     let mut roots = vec![j.add(&main, filename, source.clone())?];
     while let Some(path) = j.workers.get(j.of).cloned() {
@@ -186,6 +190,9 @@ impl Joiner<'_> {
             return self.err(e.span(), e.kind().msg());
         }
         let mut module = module.or_else(|e| self.err(e.span(), e.kind().msg()))?;
+        if super::untyped::is_javascript(name) {
+            super::untyped::add_types(&mut module);
+        }
         let mut simpler = desugar::File::default();
         module.visit_mut_with(&mut simpler);
         let mut generators = resume::Rewrite::default();
@@ -202,6 +209,7 @@ impl Joiner<'_> {
         self.files.push(File::default());
         self.ids.insert((self.of, path.to_path_buf()), id);
         let module = self.parse(name, source)?;
+        self.javascript |= super::untyped::is_javascript(name);
         let mut file = File { of: self.of, built_in: name.starts_with("node:"), ..File::default() };
         for item in module.body {
             let d = match item {
@@ -560,7 +568,7 @@ impl Joiner<'_> {
                 declared(d, &mut own);
             }
         }
-        let mut needs = Needs::default();
+        let mut needs = Needs { javascript: self.javascript, ..Needs::default() };
         for (names, uses, start, item) in items {
             if start {
                 needs.start.extend(names.iter().cloned());

@@ -375,6 +375,7 @@ impl<'a> Compiler<'a> {
                 (None, Some(h)) if k < h.params.len() => h.params[k],
                 _ => match any {
                     Some(t) => t,
+                    None if self.javascript => self.unknown(),
                     None => return self.err(p.span(), format!("`{name}` needs a type")),
                 },
             };
@@ -598,6 +599,7 @@ impl<'a> Compiler<'a> {
         let sig = self.sig_of(f);
         let args = &self.arguments(func, args, &sig.params, sig.rest)?[..];
         let least = sig.params.iter().rposition(|t| !self.takes_undefined(*t)).map_or(0, |i| i + 1);
+        let args = &self.fitting(func, args, sig.params.len())?[..];
         if args.len() < least || args.len() > sig.params.len() {
             return self.err(span, format!("the function takes {} arguments", sig.params.len()));
         }

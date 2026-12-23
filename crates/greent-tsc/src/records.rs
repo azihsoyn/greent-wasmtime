@@ -572,6 +572,10 @@ impl<'a> Compiler<'a> {
                 return Ok(Some(ty));
             }
         }
+        if let ([x], true, true, None) = (c.args.as_slice(), self.loose_arrays(func), super::is_member(&c.callee, "Object", "fromEntries"), func.binding("Object")) {
+            let ty = self.expr(func, &x.expr)?;
+            return self.library_call(func, c.span, "__fromAny", ty, Vec::new(), None).map(Some);
+        }
         // Of a `Map`, an array of its entries.
         if let ([x], true, None) = (c.args.as_slice(), super::is_member(&c.callee, "Object", "fromEntries"), func.binding("Object")) {
             let ty = self.aside(func, &x.expr)?.0;
@@ -723,6 +727,10 @@ impl<'a> Compiler<'a> {
         if self.record_value(ty).is_some() {
             let names = c.args[1..].iter().map(|a| arg(as_text((*a.expr).clone(), c.span)));
             return self.accessor(func, c.span, ty, "__without", names.collect());
+        }
+        if self.is_unknown(ty) {
+            let names = c.args[1..].iter().map(|a| arg(as_text((*a.expr).clone(), c.span))).collect();
+            return self.library_call(func, c.span, "__restOf", ty, names, None);
         }
         let Ty::Obj(id) = ty else { return self.err(c.span, format!("the rest of {} is not supported yet", self.tn(ty))) };
         let taken: Vec<String> = c.args[1..]

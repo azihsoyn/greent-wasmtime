@@ -2654,7 +2654,11 @@ function __any___put(x: unknown, a: unknown[]): unknown {
       return undefined;
     }
     if (__isIndex(key) && __small(key) < n) { __putAt(x, __small(key), v); return undefined; }
-    if (__isIndex(key) && __small(key) === n) { __pushTo(x, v); return undefined; }
+    if (__isIndex(key)) {
+      for (let i = n; i < __small(key); i++) __pushTo(x, undefined);
+      __pushTo(x, v);
+      return undefined;
+    }
     throw new TypeError("cannot store in " + key + " of an array of " + n);
   }
   __setNamed(x, __text(k), a.slice(1));
@@ -2692,6 +2696,16 @@ function __entriesOf(x: unknown): [string, unknown][] {
   return out;
 }
 // (A `Record` as the type of `to` would put that class in every program.)
+function __fromAny(entries: unknown): unknown {
+  const out: any = {};
+  for (const e of __itemsOf(entries)) out[__text(__property(e, "0"))] = __property(e, "1");
+  return out;
+}
+function __restOf(x: unknown, ...names: string[]): unknown {
+  const out: any = {};
+  for (const k of __keysOf(x)) if (!names.includes(k)) out[k] = __property(x, k);
+  return out;
+}
 function __spreadInto(to: unknown, x: unknown): void {
   if (__kind(x) >= 4) for (const k of __keysOf(x)) __setNamed(to, k, [__property(x, k)]);
 }
