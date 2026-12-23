@@ -118,3 +118,9 @@ fn generics_match_node() {
 fn generic_classes_match_node() {
     run("generic-classes");
 }
+
+/// console.log computes all its arguments before it prints any of them.
+#[test]
+fn console_log_matches_node() {
+    run("console");
+}
