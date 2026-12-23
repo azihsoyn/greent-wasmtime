@@ -624,6 +624,14 @@ impl VisitMut for File {
         let mut fields = Vec::new();
         for m in &mut c.body {
             match m {
+                // Methods with names of their own (`Compiler::member`).
+                ast::ClassMember::Method(m) if m.kind != ast::MethodKind::Method && !m.is_static => {
+                    if let ast::PropName::Ident(k) = &mut m.key {
+                        let get = m.kind == ast::MethodKind::Getter;
+                        k.sym = format!("{}{}", if get { "get." } else { "set." }, k.sym).into();
+                        m.kind = ast::MethodKind::Method;
+                    }
+                }
                 ast::ClassMember::ClassProp(p) if p.type_ann.is_none() => {
                     p.type_ann = p.value.as_deref().and_then(shown_type).map(ann);
                 }

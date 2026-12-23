@@ -383,12 +383,9 @@ impl<'a> Compiler<'a> {
         let mut result = Ok(());
         for (p, a) in pairs.iter().filter(|(_, a)| !is_closure(a)) {
             let Some(t) = ann(p) else { continue };
-            match self.aside(func, &a.expr) {
-                Ok((got, _)) => self.unify(t, got, tps, env),
-                Err(e) => {
-                    result = Err(e);
-                    break;
-                }
+            if let Err(e) = self.infer_from(func, t, &a.expr, tps, env) {
+                result = Err(e);
+                break;
             }
         }
         if result.is_ok() {
@@ -430,6 +427,40 @@ impl<'a> Compiler<'a> {
         self.closure_types.truncate(snap.closure_types);
         self.fn_table.truncate(snap.fn_table);
         result
+    }
+
+    /// Binds what `ts` (a parameter's declared type) says of the type
+    /// parameters, given the argument `e`. An array literal where tuples are
+    /// expected is one.
+    fn infer_from(&mut self, func: &mut Func, ts: &ast::TsType, e: &ast::Expr, tps: &[String], env: &mut HashMap<String, Ty>) -> R<()> {
+        let mut ts = super::strip_ts(ts);
+        if let ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u)) = ts {
+            let array = |t: &&Box<ast::TsType>| matches!(super::strip_ts(t), ast::TsType::TsArrayType(_) | ast::TsType::TsTupleType(_));
+            if let Some(t) = u.types.iter().find(array) {
+                ts = super::strip_ts(t);
+            }
+        }
+        if let ast::Expr::Array(a) = super::strip(e) {
+            let plain = a.elems.iter().flatten().filter(|e| e.spread.is_none());
+            match ts {
+                ast::TsType::TsTupleType(t) => {
+                    for (t, e) in t.elem_types.iter().zip(plain) {
+                        self.infer_from(func, &t.ty, &e.expr, tps, env)?;
+                    }
+                    return Ok(());
+                }
+                ast::TsType::TsArrayType(t) if matches!(super::strip_ts(&t.elem_type), ast::TsType::TsTupleType(_)) && a.elems.iter().flatten().all(|e| e.spread.is_none()) => {
+                    for e in plain {
+                        self.infer_from(func, &t.elem_type, &e.expr, tps, env)?;
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        let (got, _) = self.aside(func, e)?;
+        self.unify(ts, got, tps, env);
+        Ok(())
     }
 
     /// Binds what `ts` (a parameter's declared type) says of the type
@@ -487,6 +518,13 @@ impl<'a> Compiler<'a> {
                 }
             }
             (ast::TsType::TsArrayType(a), Ty::Arr(k)) => self.unify(&a.elem_type, self.elem(k), tps, env),
+            (ast::TsType::TsTupleType(t), Ty::Obj(c)) => {
+                for (i, t) in t.elem_types.iter().enumerate() {
+                    if let Some((_, ty)) = self.field(c, &i.to_string()) {
+                        self.unify(&t.ty, ty, tps, env);
+                    }
+                }
+            }
             (ast::TsType::TsFnOrConstructorType(ast::TsFnOrConstructorType::TsFnType(ft)), Ty::Fn(g)) => {
                 let sig = self.sig_of(g);
                 for (q, t) in ft.params.iter().zip(&sig.params) {

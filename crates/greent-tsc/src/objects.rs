@@ -65,6 +65,11 @@ fn literal_text(e: &ast::Expr) -> Option<String> {
     }
 }
 
+/// Whether the fields are those of a tuple: 0, 1 and so on.
+fn tuple_members(members: &[Member]) -> bool {
+    !members.is_empty() && members.iter().enumerate().all(|(i, m)| m.name == i.to_string())
+}
+
 /// The name of a property that can be a field.
 fn prop_name(k: &ast::PropName) -> Option<String> {
     match k {
@@ -74,11 +79,59 @@ fn prop_name(k: &ast::PropName) -> Option<String> {
             let plain = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
             (!s.is_empty() && !s.starts_with(|c: char| c.is_ascii_digit()) && s.chars().all(plain)).then_some(s)
         }
+        ast::PropName::Num(n) if n.value >= 0.0 && n.value.fract() == 0.0 => Some(n.value.to_string()),
+        _ => None,
+    }
+}
+
+/// The name of the field that `x.name`, `x["name"]` or `x[0]` reads.
+pub(super) fn field_name(p: &ast::MemberProp) -> Option<String> {
+    match p {
+        ast::MemberProp::Ident(i) => Some(i.sym.to_string()),
+        ast::MemberProp::Computed(c) => match strip(&c.expr) {
+            ast::Expr::Lit(ast::Lit::Str(s)) => Some(s.value.to_string_lossy().into_owned()),
+            ast::Expr::Lit(ast::Lit::Num(n)) if n.value >= 0.0 && n.value.fract() == 0.0 => Some(n.value.to_string()),
+            _ => None,
+        },
         _ => None,
     }
 }
 
 impl<'a> Compiler<'a> {
+    /// `[A, B]`: an object type with the fields `0` and `1`.
+    pub(super) fn tuple(&self, t: &ast::TsTupleType) -> R<Ty> {
+        let mut members = Vec::new();
+        for (i, e) in t.elem_types.iter().enumerate() {
+            let (ty, optional) = match &*e.ty {
+                ast::TsType::TsOptionalType(o) => (&*o.type_ann, true),
+                ast::TsType::TsRestType(r) => return self.err(r.span, "`...` in a tuple type is not supported yet"),
+                ty => (ty, false),
+            };
+            let literals = self.literals(ty, 0);
+            let ty = self.ty(ty)?;
+            members.push(Member { name: i.to_string(), ty: if optional { self.optional(ty) } else { ty }, literals });
+        }
+        self.shape(t.span, members)
+    }
+
+    pub(super) fn is_tuple(&self, c: usize) -> bool {
+        matches!(&self.classes[c].object, Some(Object::Shape(m)) if tuple_members(m))
+    }
+
+    /// `[a, b]` as an instance of tuple type `c`.
+    pub(super) fn tuple_lit(&mut self, func: &mut Func, a: &ast::ArrayLit, c: usize) -> R<Ty> {
+        let mut props = Vec::new();
+        for (i, e) in a.elems.iter().enumerate() {
+            let Some(e) = e.as_ref().filter(|e| e.spread.is_none()) else {
+                return self.err(a.span, "holes and spreads in tuples are not supported yet");
+            };
+            let key = ast::PropName::Num(ast::Number { span: e.expr.span(), value: i as f64, raw: None });
+            let kv = ast::KeyValueProp { key, value: e.expr.clone() };
+            props.push(ast::PropOrSpread::Prop(Box::new(ast::Prop::KeyValue(kv))));
+        }
+        self.object_lit(func, &ast::ObjectLit { span: a.span, props }, Some(Ty::Obj(c)))
+    }
+
     /// Declares the interfaces and type aliases of the program.
     pub(super) fn declare_objects(&mut self, stmts: &[&'a ast::Stmt]) -> R<()> {
         for s in stmts {
@@ -223,6 +276,10 @@ impl<'a> Compiler<'a> {
     }
 
     pub(super) fn shape_shown(&self, members: &[Member]) -> String {
+        if tuple_members(members) {
+            let types: Vec<String> = members.iter().map(|m| self.tn(m.ty)).collect();
+            return format!("[{}]", types.join(", "));
+        }
         let fields: Vec<String> = members.iter().map(|m| format!("{}: {}", m.name, self.tn(m.ty))).collect();
         format!("{{ {} }}", fields.join("; "))
     }
@@ -507,14 +564,15 @@ impl<'a> Compiler<'a> {
             out.push_str("\n(local $id i32)\n");
             let ids = self.implementers(c);
             if let Access::Is(_) = a {
-                out.push_str("local.get $o\nref.test (ref $O)\ni32.eqz\nif\ni32.const 0\nreturn\nend\nlocal.get $o\nref.cast (ref $O)\nstruct.get $O 0\nlocal.set $id\ni32.const 0\n");
+                out.push_str("local.get $o\nref.test (ref $O)\ni32.eqz\nif\ni32.const 0\nreturn\nend\nlocal.get $o\nref.cast (ref $O)\nstruct.get $O 0");
+                let _ = writeln!(out, "{}\nlocal.set $id\ni32.const 0", self.class_number());
                 for id in ids {
                     let _ = writeln!(out, "local.get $id\ni32.const {id}\ni32.eq\ni32.or");
                 }
                 out.push_str(")\n");
                 continue;
             }
-            out.push_str("local.get $o\nstruct.get $O 0\nlocal.set $id\n");
+            let _ = writeln!(out, "local.get $o\nstruct.get $O 0{}\nlocal.set $id", self.class_number());
             // Classes that share the code go together.
             let mut arms: Vec<(String, Vec<usize>)> = Vec::new();
             let mut locals = String::new();

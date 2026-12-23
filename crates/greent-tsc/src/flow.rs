@@ -200,6 +200,38 @@ impl<'a> Compiler<'a> {
     }
 
     /// `for (const x of xs)` over an array or a string.
+    /// What iterating a value of type `ty` gives, for one with `__iterate`
+    /// (library.ts).
+    pub(super) fn iterated(&self, ty: Ty) -> Option<Ty> {
+        let Ty::Obj(c) = ty else { return None };
+        let Ty::Obj(it) = self.classes[c].methods.get("__iterate")?.0.ret else { return None };
+        Some(self.classes[it].methods.get("__value")?.0.ret)
+    }
+
+    /// `for...of` over the value on the stack, of type `ty`:
+    /// `while (it.__more()) { const x = it.__value(); ... }`.
+    fn for_of_iterator(&mut self, func: &mut Func, f: &ast::ForOfStmt, ty: Ty) -> R<()> {
+        let span = f.span;
+        func.scopes.push(HashMap::new());
+        let it = format!("%it{}", func.label_ids);
+        func.label_ids += 1;
+        let got = self.accessor(func, span, ty, "__iterate", Vec::new())?;
+        self.bind_local(func, &it, got);
+        let method = |name: &str| {
+            let prop = ast::MemberProp::Ident(ast::IdentName::new(name.into(), span));
+            let callee = ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(ident(&it, span)), prop });
+            Box::new(ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(callee)), ..Default::default() }))
+        };
+        let ast::ForHead::VarDecl(v) = &f.left else { unreachable!("checked by for_of") };
+        let mut v = v.clone();
+        v.decls[0].init = Some(method("__value"));
+        let stmts = vec![ast::Stmt::Decl(ast::Decl::Var(v)), (*f.body).clone()];
+        let body = Box::new(ast::Stmt::Block(ast::BlockStmt { span, stmts, ..Default::default() }));
+        let r = self.stmt(func, &ast::Stmt::While(ast::WhileStmt { span, test: method("__more"), body }));
+        func.scopes.pop();
+        r
+    }
+
     pub(super) fn for_of(&mut self, func: &mut Func, f: &ast::ForOfStmt) -> R<()> {
         if f.is_await {
             return self.err(f.span, "`for await` is not supported yet");
@@ -218,6 +250,7 @@ impl<'a> Compiler<'a> {
         let elem = match ty {
             Ty::Arr(k) => self.elem(k),
             Ty::Str => Ty::Str,
+            t if self.iterated(t).is_some() => return self.for_of_iterator(func, f, t),
             t => return self.err(f.right.span(), format!("{} cannot be iterated yet", self.tn(t))),
         };
         let (xs, i) = (func.temp(ty), func.temp(Ty::Int));

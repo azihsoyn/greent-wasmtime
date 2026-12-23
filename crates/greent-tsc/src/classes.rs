@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use swc_common::{Span, Spanned};
 use swc_ecma_ast as ast;
 
+use super::objects::field_name;
 use super::{Class, Compiler, Func, Kind, R, Slot, Ty, Var};
 
 /// The backing array a growable array gets on its first `push` when full.
@@ -172,6 +173,7 @@ impl<'a> Compiler<'a> {
                 Ok(self.union_of(members))
             }
             ast::TsType::TsTypeLit(l) => self.type_lit(l),
+            ast::TsType::TsTupleType(t) => self.tuple(t),
             ast::TsType::TsLitType(l) => match &l.lit {
                 ast::TsLit::Number(_) => Ok(Ty::Num),
                 ast::TsLit::Bool(_) => Ok(Ty::Bool),
@@ -408,9 +410,13 @@ impl<'a> Compiler<'a> {
         let mut order: Vec<usize> = (0..self.classes.len()).collect();
         order.sort_by_key(|&c| depth(c));
         // What every object is, for the open object types.
-        let root = if self.any_open() { " $O" } else { "" };
-        if self.any_open() {
-            out.push_str("(type $O (sub (struct (field i32))))\n");
+        let rooted = self.any_open() || self.spec.identity;
+        let root = if rooted { " $O" } else { "" };
+        // The class's number; with `Spec::identity`, above it a number that
+        // tells the object from others, or 0 before it is asked for.
+        let number = if self.spec.identity { "(mut i32)" } else { "i32" };
+        if rooted {
+            let _ = writeln!(out, "(type $O (sub (struct (field {number}))))");
         }
         for (id, c) in order.into_iter().map(|id| (id, &self.classes[id])) {
             let has_sub = self.classes.iter().any(|k| k.parent == Some(id));
@@ -420,7 +426,7 @@ impl<'a> Compiler<'a> {
                 (None, true) => format!("sub{root}"),
                 (None, false) => format!("sub final{root}"),
             };
-            let _ = write!(out, "(type $C_{} ({sub} (struct (field i32)", c.name);
+            let _ = write!(out, "(type $C_{} ({sub} (struct (field {number})", c.name);
             for (_, t) in &c.fields {
                 let _ = write!(out, " (field (mut {}))", self.wt(*t));
             }
@@ -428,6 +434,16 @@ impl<'a> Compiler<'a> {
         }
         out.push_str(")\n");
         out
+    }
+
+    /// How many bits a class's number takes.
+    pub(super) fn class_bits(&self) -> u32 {
+        usize::BITS - self.classes.len().leading_zeros()
+    }
+
+    /// Takes the class's number out of an object's first field.
+    pub(super) fn class_number(&self) -> String {
+        if self.spec.identity { format!("\ni32.const {}\ni32.and", (1u32 << self.class_bits()) - 1) } else { String::new() }
     }
 
     pub(super) fn cname(&self, c: usize) -> String {
@@ -741,7 +757,7 @@ impl<'a> Compiler<'a> {
             Some(Ty::Union(u)) => {
                 let fits = |m: &Ty| match super::strip(e) {
                     ast::Expr::Arrow(_) | ast::Expr::Fn(_) => matches!(m, Ty::Fn(_)),
-                    ast::Expr::Array(_) => matches!(m, Ty::Arr(_)),
+                    ast::Expr::Array(_) => matches!(m, Ty::Arr(_)) || matches!(m, Ty::Obj(c) if self.is_tuple(*c)),
                     ast::Expr::Object(o) => matches!(m, Ty::Obj(c) if self.literal_fits(o, *c)),
                     ast::Expr::New(n) => matches!((m, &*n.callee), (Ty::Obj(c), ast::Expr::Ident(i))
                         if matches!(&self.classes[*c].generic, Some((g, _)) if *g == *i.sym)),
@@ -765,6 +781,7 @@ impl<'a> Compiler<'a> {
         };
         let ty = match hint {
             Some(t @ Ty::Arr(_)) => t,
+            Some(Ty::Obj(c)) if self.is_tuple(c) => return self.tuple_lit(func, a, c),
             // Without a hint, what every element is.
             _ => self.elements_type(func, a)?,
         };
@@ -802,6 +819,7 @@ impl<'a> Compiler<'a> {
                 (e, Some(_)) => match self.aside(func, e)?.0 {
                     Ty::Arr(k) => self.elem(k),
                     Ty::Str => Ty::Str,
+                    t if self.iterated(t).is_some() => self.iterated(t).expect("just checked"),
                     t => return self.err(el.span(), format!("{} cannot be spread into an array yet", self.tn(t))),
                 },
             };
@@ -824,6 +842,20 @@ impl<'a> Compiler<'a> {
         };
         if &*c.sym == "Array" && !self.class_ids.contains_key("Array") && !self.generic_classes.contains_key("Array") {
             return self.new_array(func, n, hint);
+        }
+        // `new Map(x)` and `new Set(x)` take anything that can be iterated.
+        let spread;
+        let mut n = n;
+        if let ("Map" | "Set", Some([a])) = (&*c.sym, n.args.as_deref()) {
+            if !matches!(super::strip(&a.expr), ast::Expr::Array(_)) && a.spread.is_none() {
+                let ty = self.aside(func, &a.expr)?.0;
+                if ty == Ty::Str || self.iterated(ty).is_some() {
+                    let all = ast::ExprOrSpread { spread: Some(a.span()), expr: a.expr.clone() };
+                    let all = ast::Expr::Array(ast::ArrayLit { span: a.span(), elems: vec![Some(all)] });
+                    spread = ast::NewExpr { args: Some(vec![ast::ExprOrSpread { spread: None, expr: Box::new(all) }]), ..n.clone() };
+                    n = &spread;
+                }
+            }
         }
         let id = if self.generic_classes.contains_key(&*c.sym) && n.type_args.is_none() {
             self.infer_class(func, n, c, hint)?
@@ -877,17 +909,17 @@ impl<'a> Compiler<'a> {
         let raw = std::mem::take(&mut func.raw);
         let key = self.member_path(func, m).map(|(k, _)| k);
         let obj = self.expr(func, &m.obj)?;
+        if let (Ty::Obj(c), Some(name)) = (obj, field_name(&m.prop)) {
+            if let Some((idx, ty)) = self.field(c, &name) {
+                func.emit(&self.get_field(c, idx));
+                return Ok(self.narrowed_read(func, raw, key.as_deref(), ty));
+            }
+            if self.classes[c].methods.contains_key(&format!("get.{name}")) {
+                return self.accessor(func, m.span, obj, &format!("get.{name}"), Vec::new());
+            }
+            return self.err(m.prop.span(), format!("`{}` has no field `{name}`", self.classes[c].shown));
+        }
         match (obj, &m.prop) {
-            (Ty::Obj(c), ast::MemberProp::Ident(p)) => match self.field(c, &p.sym) {
-                Some((idx, ty)) => {
-                    func.emit(&self.get_field(c, idx));
-                    Ok(self.narrowed_read(func, raw, key.as_deref(), ty))
-                }
-                None => self.err(
-                    p.span,
-                    format!("`{}` has no field `{}`", self.classes[c].shown, p.sym),
-                ),
-            },
             (Ty::Str, ast::MemberProp::Ident(p)) if &*p.sym == "length" => {
                 Ok(Self::string_length(func))
             }
@@ -929,6 +961,20 @@ impl<'a> Compiler<'a> {
                 format!("this property of {} is not supported yet", self.tn(t)),
             ),
         }
+    }
+
+    /// Calls method `name` of the object on the stack, of type `ty`.
+    pub(super) fn accessor(&mut self, func: &mut Func, span: Span, ty: Ty, name: &str, args: Vec<ast::ExprOrSpread>) -> R<Ty> {
+        const OF: &str = "%of";
+        func.scopes.push(Default::default());
+        self.bind_local(func, OF, ty);
+        let obj = Box::new(ast::Expr::Ident(ast::Ident::new_no_ctxt(OF.into(), span)));
+        let prop = ast::MemberProp::Ident(ast::IdentName::new(name.into(), span));
+        let callee = ast::Expr::Member(ast::MemberExpr { span, obj, prop });
+        let call = ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(callee)), args, ..Default::default() };
+        let r = self.call(func, &call);
+        func.scopes.pop();
+        r
     }
 
     /// Traps unless index local `i` is below the length of the growable
@@ -1144,7 +1190,7 @@ local.set $x
             let _ = write!(out, " (result {})", self.wt(sig.ret));
         }
         out.push_str("\n(local $id i32)\nlocal.get $this\n");
-        let _ = writeln!(out, "struct.get $C_{cn} 0\nlocal.set $id");
+        let _ = writeln!(out, "struct.get $C_{cn} 0{}\nlocal.set $id", self.class_number());
         let impls = self.impls(c, name);
         let call = |d: usize| {
             let mut s = String::from("local.get $this\n");
@@ -1204,8 +1250,8 @@ local.set $x
             func.emit(&format!("local.set {t}"));
             format!("local.get {t}")
         };
-        match (ty, &m.prop) {
-            (Ty::Obj(c), ast::MemberProp::Ident(p)) => match self.field(c, &p.sym) {
+        if let (Ty::Obj(c), Some(name)) = (ty, field_name(&m.prop)) {
+            return match self.field(c, &name) {
                 Some((idx, fty)) => Ok((
                     Place::Field {
                         obj,
@@ -1216,11 +1262,10 @@ local.set $x
                     },
                     fty,
                 )),
-                None => self.err(
-                    p.span,
-                    format!("`{}` has no field `{}`", self.classes[c].shown, p.sym),
-                ),
-            },
+                None => self.err(m.prop.span(), format!("`{}` has no field `{name}`", self.classes[c].shown)),
+            };
+        }
+        match (ty, &m.prop) {
             (Ty::Arr(k), ast::MemberProp::Computed(c)) => {
                 self.index(func, &c.expr)?;
                 let t = func.temp(Ty::Int);
