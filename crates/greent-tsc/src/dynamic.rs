@@ -705,6 +705,10 @@ impl<'a> Compiler<'a> {
             func.emit("local.get $p_x\nref.test (ref $S)\nif\nlocal.get $p_x\nref.cast (ref $S)\nstruct.get $S 0\nf64.convert_i32_s\nstruct.new $Num\nreturn\nend");
             func.emit("local.get $p_x\ncall $v_length\nlocal.tee $id\ni32.const 0\ni32.ge_s\nif\nlocal.get $id\nf64.convert_i32_s\nstruct.new $Num\nreturn\nend");
         }
+        if name == "get.length" || name == "get.name" {
+            let get = if name == "get.name" { "call $v_fname" } else { "call $v_flength\nf64.convert_i32_s\nstruct.new $Num" };
+            func.emit(&format!("local.get $p_x\ncall $is_fn\nif\nlocal.get $p_x\n{get}\nreturn\nend"));
+        }
         if !has.is_empty() || !fields.is_empty() || !without.is_empty() || !values.is_empty() || !accessors.is_empty() {
             func.emit("local.get $p_x\ncall $o_id\nlocal.tee $id\ni32.const 0\ni32.ge_s\nif");
             for (c, method) in has {

@@ -366,6 +366,12 @@ impl<'a> Compiler<'a> {
         let callee = Box::new(ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(ast::Expr::Ident(id(this))), prop }));
         let call = ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(callee), args, ..Default::default() });
         let body = Box::new(ast::ArrowFunctionBody::Expr(Box::new(call)));
+        let length = self.classes[c].decl.body.iter().find_map(|m| match m {
+            ast::ClassMember::Method(m) if super::objects::prop_name(&m.key).as_deref() == Some(name) => self.functions.get(&m.function.span.lo.0),
+            _ => None,
+        });
+        let length = length.map_or(sig.params.len(), |f| f.1);
+        self.functions.insert(span.lo.0, (name.to_string(), length));
         let hint = self.fn_type(sig);
         let ty = self.closure(func, &ast::Expr::Arrow(ast::ArrowExpr { span, params, body, ..Default::default() }), Some(hint));
         func.scopes.pop();
@@ -611,6 +617,9 @@ impl<'a> Compiler<'a> {
         self.closure_types[n] = fields;
 
         self.impure(func);
+        if let Some(own) = self.functions.get(&span.lo.0) {
+            self.fn_names.insert(format!("${name}"), own.clone());
+        }
         let number = self.fn_number(format!("${name}"));
         func.emit(&format!("i32.const {number}"));
         for (_, cell, _, _) in &caps {
@@ -649,6 +658,9 @@ impl<'a> Compiler<'a> {
             }
             let target = if self.int_version(name) { "w" } else { "f" };
             let _ = writeln!(out, "call ${target}_{name})");
+            let own = self.own.get(name).cloned().unwrap_or(name.to_string());
+            let length = self.fn_lengths.get(&own).copied().unwrap_or(sig.params.len());
+            self.fn_names.insert(wrapper.clone(), (if name.starts_with("__") { String::new() } else { own }, length));
             // One object, so that `f === f`.
             let number = self.fn_number(wrapper);
             let _ = writeln!(out, "(global $fo_{name} (ref $FN{f}) (struct.new $FN{f} (i32.const {number})))");

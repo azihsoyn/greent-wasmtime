@@ -42,6 +42,8 @@ pub(super) struct Needs {
     pub(super) javascript: Vec<Span>,
     /// The new names of what was renamed, and what the program calls it.
     pub(super) own: HashMap<String, String>,
+    /// See `names.rs`.
+    pub(super) functions: super::names::Functions,
 }
 
 impl Needs {
@@ -126,6 +128,10 @@ struct Joiner<'a> {
     /// `File::of` of the files that are read now.
     of: usize,
     javascript: std::cell::RefCell<Vec<Span>>,
+    /// The names of the classes that were declared in functions, and their
+    /// own ones.
+    lifted: std::cell::RefCell<Vec<(String, String)>>,
+    functions: std::cell::RefCell<super::names::Functions>,
     /// The files that `new Worker` starts.
     workers: Vec<PathBuf>,
 }
@@ -150,7 +156,7 @@ pub(super) fn position(cm: &SourceMap, span: Span) -> String {
 }
 
 pub(super) fn join(cm: &Lrc<SourceMap>, filename: &str, source: String, load: Load) -> R<Joined> {
-    let mut j = Joiner { cm, load, files: Vec::new(), ids: HashMap::new(), of: 0, javascript: Default::default(), workers: Vec::new() };
+    let mut j = Joiner { cm, load, files: Vec::new(), ids: HashMap::new(), of: 0, javascript: Default::default(), lifted: Default::default(), functions: Default::default(), workers: Vec::new() };
     let main = normal(Path::new(filename));
     let mut roots = vec![j.add(&main, filename, source.clone())?];
     while let Some(path) = j.workers.get(j.of).cloned() {
@@ -193,7 +199,12 @@ impl Joiner<'_> {
             return self.err(e.span(), e.kind().msg());
         }
         let mut module = module.or_else(|e| self.err(e.span(), e.kind().msg()))?;
-        if super::untyped::is_javascript(name) {
+        let javascript = super::untyped::is_javascript(name);
+        if name != "library.ts" && !name.starts_with("node:") {
+            module.visit_with(&mut *self.functions.borrow_mut());
+            self.lifted.borrow_mut().extend(super::nested::lift(&mut module, javascript));
+        }
+        if javascript {
             // Its types come from the whole program (`finish`).
             self.javascript.borrow_mut().push(Span::new(fm.start_pos, fm.end_pos));
             return Ok(module);
@@ -541,6 +552,13 @@ impl Joiner<'_> {
                 new_names.insert((id, name.clone()), new);
             }
         }
+        let lifted = self.lifted.take();
+        for (_, own) in &mut renamed {
+            if let Some((_, old)) = lifted.iter().find(|(new, _)| new == own) {
+                own.clone_from(old);
+            }
+        }
+        renamed.extend(lifted);
         // `a$m1` is a part of `a$m12`, and of `aa$m1`.
         renamed.sort_by_key(|(new, _)| std::cmp::Reverse(new.len()));
         let mut body = Vec::new();
@@ -623,7 +641,7 @@ impl Joiner<'_> {
                 declared(d, &mut own);
             }
         }
-        let mut needs = Needs { javascript: self.javascript.take(), own: renamed.iter().cloned().collect(), ..Needs::default() };
+        let mut needs = Needs { javascript: self.javascript.take(), functions: self.functions.take(), own: renamed.iter().cloned().collect(), ..Needs::default() };
         for (names, uses, start, item) in items {
             if start {
                 needs.start.extend(names.iter().cloned());
@@ -745,7 +763,7 @@ impl Visit for Props {
 }
 
 /// The names a declaration declares.
-fn declared(d: &ast::Decl, names: &mut HashSet<String>) {
+pub(super) fn declared(d: &ast::Decl, names: &mut HashSet<String>) {
     match d {
         ast::Decl::Class(c) => _ = names.insert(c.ident.sym.to_string()),
         ast::Decl::Fn(f) => _ = names.insert(f.ident.sym.to_string()),

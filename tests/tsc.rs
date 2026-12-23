@@ -818,8 +818,23 @@ fn js_everyday3_matches_node() {
 }
 
 #[test]
+fn local_classes_match_node() {
+    run_file("local-classes", "ts");
+}
+
+#[test]
 fn js_errors_matches_node() {
     run_file("js-errors", "js");
+}
+
+#[test]
+fn js_local_classes_matches_node() {
+    run_file("js-local-classes", "js");
+}
+
+#[test]
+fn js_function_names_matches_node() {
+    run_file("js-function-names", "js");
 }
 
 #[test]

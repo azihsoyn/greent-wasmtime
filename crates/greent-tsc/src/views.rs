@@ -38,6 +38,11 @@ impl<'a> Compiler<'a> {
             // 0 null, 1 undefined, 2 a boolean, 3 a number, 4 a string,
             // 5 a function, 6 an array or tuple, 7 any other object.
             "__kind" => ("$v_kind", Ty::Int),
+            // Of a function.
+            "__fnName" => ("$v_fname", Ty::Str),
+            "__fnLength" => ("$v_flength", Ty::Int),
+            // 65,536 times its kind is added to its length; see `names.rs`.
+            "__fnKind" => ("$v_fkind", Ty::Int),
             "__typeName" => ("$v_name", Ty::Str),
             "__size" => ("$v_size", Ty::Int),
             "__keyAt" => ("$v_key", Ty::Str),
@@ -165,6 +170,27 @@ impl<'a> Compiler<'a> {
         }
         // Of the structs, only functions are left.
         out.push_str("(if (ref.test (ref struct) (local.get $v)) (then (return (i32.const 5))))\n(i32.const 6))\n");
+
+        // The number of a function in the table; -1 for anything else.
+        out.push_str("(func $v_fn (param $v anyref) (result i32)\n");
+        for (w, g) in self.adapters.borrow().iter() {
+            let t = format!("$AD_{w}_{g}");
+            let _ = writeln!(out, "(if (ref.test (ref {t}) (local.get $v)) (then (return (call $v_fn (struct.get {t} 1 (ref.cast (ref {t}) (local.get $v)))))))");
+        }
+        for f in 0..self.fn_types.borrow().len() {
+            let _ = writeln!(out, "(if (ref.test (ref $FN{f}) (local.get $v)) (then (return (struct.get $FN{f} 0 (ref.cast (ref $FN{f}) (local.get $v))))))");
+        }
+        out.push_str("(i32.const -1))\n");
+        let own: Vec<(String, usize)> = self.fn_table.iter().map(|f| self.fn_names.get(f).cloned().unwrap_or_default()).collect();
+        let shown: Vec<usize> = own.iter().map(|f| self.lit_index(f.0.encode_utf16().collect())).collect();
+        let empty = self.lit_index(Vec::new());
+        out.push_str("(func $v_fname (param $v anyref) (result (ref null $S))\n");
+        Self::by_number(&mut out, own.len(), "(call $v_fn (local.get $v))", &mut |f| format!("(return (call $lit{}))", shown[f]));
+        let _ = writeln!(out, "(call $lit{empty}))");
+        out.push_str("(func $v_flength (param $v anyref) (result i32) (i32.and (call $v_fkind (local.get $v)) (i32.const 65535)))\n");
+        out.push_str("(func $v_fkind (param $v anyref) (result i32)\n");
+        Self::by_number(&mut out, own.len(), "(call $v_fn (local.get $v))", &mut |f| format!("(return (i32.const {}))", own[f].1));
+        out.push_str("(i32.const 0))\n");
 
         // The name of its class; "" for an object type.
         out.push_str("(func $v_name (param $v anyref) (result (ref null $S))\n(local $id i32)\n");

@@ -1,0 +1,4 @@
+8 4 a 8 4 1
+2 Q { a: 1 } 7 true
+add 2 sub 1 { add: [Function: add], sub: [Function: sub], mul: [Function: mul] }
+[Function: add] [ [Function: sub] ]
