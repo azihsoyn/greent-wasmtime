@@ -602,6 +602,10 @@ global.get $lit{i})
         let mut runtime = RUNTIME.to_string();
         for (name, _, code) in EXTRA {
             if self.str_fns.contains(name) {
+                if let (Some(c), "$u_eq" | "$u_truthy") = (self.bigint_class(), *name) {
+                    runtime.push_str(&self.with_bigints(name, code, c));
+                    continue;
+                }
                 runtime.push_str(code);
             }
         }

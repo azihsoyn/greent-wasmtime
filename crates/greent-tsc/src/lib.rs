@@ -32,6 +32,7 @@ use std::fmt::Write;
 use swc_common::{SourceMap, Span, Spanned, sync::Lrc};
 use swc_ecma_ast as ast;
 
+mod bigint;
 mod class_values;
 mod classes;
 mod closures;
@@ -1748,6 +1749,11 @@ impl<'a> Compiler<'a> {
         match ty {
             // A non-zero i32 is true.
             Ty::Bool | Ty::Int => {}
+            Ty::Obj(c) if self.is_bigint(ty) => {
+                let (at, _) = self.field(c, "__n").expect("it has one");
+                let v = func.temp(ty);
+                func.emit(&format!("local.tee {v}\nref.is_null\nif (result i32)\ni32.const 0\nelse\nlocal.get {v}\nstruct.get ${} {at}\nf64.const 0\nf64.ne\nend", self.cname(c)));
+            }
             Ty::Null | Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_) | Ty::Any => func.emit("ref.is_null\ni32.eqz"),
             Ty::Union(_) => self.union_cond(func),
             // A string is true unless it is empty.
@@ -1912,7 +1918,7 @@ impl<'a> Compiler<'a> {
             }
             _ => return self.err(a.span, "this assignment operator is not supported yet"),
         };
-        if let (Some(op), Ty::Union(_)) = (op, ty) {
+        if let (Some(op), true) = (op, matches!(ty, Ty::Union(_)) || self.is_bigint(ty)) {
             func.code.truncate(before);
             return self.assign_op(func, a.span, &assign_target(a), op, &a.right, keep);
         }
@@ -1962,6 +1968,11 @@ impl<'a> Compiler<'a> {
             ast::Expr::Ident(i) => func.binding(&i.sym).map(|b| b.1).or(self.globals.get(&*i.sym).copied()),
             e => Some(self.aside(func, e)?.0),
         };
+        if let Some(t) = of {
+            if let Some(ty) = self.big_update(func, u, t, keep)? {
+                return Ok(ty);
+            }
+        }
         if of.is_some_and(|t| self.is_unknown(t)) {
             // `x -= -1`: `+=` could join strings.
             let by = if u.op == ast::UpdateOp::PlusPlus { -1.0 } else { 1.0 };
@@ -2423,6 +2434,9 @@ impl<'a> Compiler<'a> {
                     return Ok(Self::number(func, -n.value));
                 }
                 let mut ty = self.expr(func, &u.arg)?;
+                if let Some(ty) = self.big_unary(func, u.span, ty, false)? {
+                    return Ok(ty);
+                }
                 if ty == Ty::Str || self.is_unknown(ty) || self.loose_arrays(func) && ty.is_ref() {
                     ty = self.to_number(func, u.arg.span(), ty)?;
                 }
@@ -2451,7 +2465,15 @@ impl<'a> Compiler<'a> {
             }
             U::TypeOf => self.type_of_expr(func, &u.arg),
             U::Tilde => {
-                self.operand32(func, &u.arg)?;
+                if self.has_bigints(func) && !self.only_numbers(func, &u.arg) {
+                    let ty = self.expr_opt(func, &u.arg)?;
+                    if let Some(ty) = self.big_unary(func, u.span, ty, true)? {
+                        return Ok(ty);
+                    }
+                    self.int32(func, u.arg.span(), ty)?;
+                } else {
+                    self.operand32(func, &u.arg)?;
+                }
                 func.emit("i32.const -1\ni32.xor");
                 Ok(self.from_int32(func, false))
             }
@@ -2478,6 +2500,9 @@ impl<'a> Compiler<'a> {
         use ast::BinaryOp as B;
         let (mut r, mut code) = self.aside_opt(func, right)?;
         let mut l = l;
+        if let Some(ty) = self.big_binary(func, span, op, l, (r, &code))? {
+            return Ok(ty);
+        }
         if op != B::Add || ((l.numeric() || l == Ty::Opt) && (r.numeric() || r == Ty::Opt)) {
             // `undefined` counts as NaN.
             l = if l == Ty::Opt { Ty::Num } else { l };
@@ -2611,8 +2636,8 @@ impl<'a> Compiler<'a> {
     /// int32 constant.
     fn is_int32(&self, func: &Func, e: &ast::Expr) -> bool {
         match strip(e) {
-            ast::Expr::Bin(b) => bitwise(b.op) && b.op != ast::BinaryOp::ZeroFillRShift,
-            ast::Expr::Unary(u) if u.op == ast::UnaryOp::Tilde => true,
+            ast::Expr::Bin(b) => bitwise(b.op) && b.op != ast::BinaryOp::ZeroFillRShift && (!self.has_bigints(func) || self.only_numbers(func, e)),
+            ast::Expr::Unary(u) if u.op == ast::UnaryOp::Tilde => !self.has_bigints(func) || self.only_numbers(func, e),
             e => self
                 .const_value(func, e)
                 .is_some_and(|v| to_int32(v) as f64 == v && !(v == 0.0 && v.is_sign_negative())),
@@ -2626,13 +2651,13 @@ impl<'a> Compiler<'a> {
             return Ok(());
         }
         match strip(e) {
-            ast::Expr::Bin(b) if bitwise(b.op) => {
+            ast::Expr::Bin(b) if bitwise(b.op) && (!self.has_bigints(func) || self.only_numbers(func, e)) => {
                 self.operand32(func, &b.left)?;
                 self.operand32(func, &b.right)?;
                 func.emit(bit_op(b.op));
                 Ok(())
             }
-            ast::Expr::Unary(u) if u.op == ast::UnaryOp::Tilde => {
+            ast::Expr::Unary(u) if u.op == ast::UnaryOp::Tilde && (!self.has_bigints(func) || self.only_numbers(func, e)) => {
                 self.operand32(func, &u.arg)?;
                 func.emit("i32.const -1\ni32.xor");
                 Ok(())
@@ -2727,6 +2752,14 @@ impl<'a> Compiler<'a> {
             func.emit("end");
             return Ok(Ty::Bool);
         }
+        if b.op == B::Exp && self.has_bigints(func) && !(self.only_numbers(func, &b.left) && self.only_numbers(func, &b.right)) {
+            let l = self.expr(func, &b.left)?;
+            let (r, code) = self.aside(func, &b.right)?;
+            if let Some(ty) = self.big_binary(func, b.span, b.op, l, (r, &code))? {
+                return Ok(ty);
+            }
+            func.emit("drop");
+        }
         if b.op == B::Exp {
             let mut args = [&b.left, &b.right].map(|e| ast::ExprOrSpread { spread: None, expr: e.clone() }).to_vec();
             if self.loose_arrays(func) {
@@ -2771,7 +2804,7 @@ impl<'a> Compiler<'a> {
                     func.code.push_str(&left);
                     return self.num_cmp(func, b, l, r, right);
                 }
-                if !matches!((l, r), (Ty::Union(_), _) | (_, Ty::Union(_))) && !self.loose_arrays(func) {
+                if !matches!((l, r), (Ty::Union(_), _) | (_, Ty::Union(_))) && !self.loose_arrays(func) && !self.is_bigint(l) && !self.is_bigint(r) {
                     return self.err(b.span, format!("`{}` on {} and {}", b.op.as_str(), self.tn(l), self.tn(r)));
                 }
             }
@@ -2793,6 +2826,12 @@ impl<'a> Compiler<'a> {
             return self.arith(func, b.span, b.op, l, Some(&b.left), &b.right);
         }
         if bitwise(b.op) {
+            if self.has_bigints(func) {
+                let (r, code) = self.aside_opt(func, &b.right)?;
+                if let Some(ty) = self.big_binary(func, b.span, b.op, l, (r, &code))? {
+                    return Ok(ty);
+                }
+            }
             self.int32(func, b.left.span(), l)?;
             self.operand32(func, &b.right)?;
             func.emit(bit_op(b.op));
@@ -2847,7 +2886,8 @@ impl<'a> Compiler<'a> {
             return Ok(Ty::Bool);
         }
         let compares = matches!(b.op, B::Lt | B::LtEq | B::Gt | B::GtEq) && l.is_ref();
-        if self.loose_arrays(func) && (l != r || compares) && !(l.numeric() && r.numeric()) && l != Ty::Void && r != Ty::Void {
+        let big = (self.is_bigint(l) || self.is_bigint(r) || self.has_bigints(func) && (self.may_be_bigint(l) || self.may_be_bigint(r))) && l != Ty::Void && r != Ty::Void;
+        if (big || self.loose_arrays(func) && (l != r || compares)) && !(l.numeric() && r.numeric()) && l != Ty::Void && r != Ty::Void {
             let unknown = self.unknown();
             self.coerce(func, b.left.span(), unknown, l)?;
             let before = std::mem::replace(&mut func.code, code);
@@ -3626,7 +3666,7 @@ mod tests {
 
     #[test]
     fn unsupported_code_is_an_error_with_its_place() {
-        fails("function f(x: bigint): number { return 1; }", "t.ts:1:15");
+        fails("function f(x: typeof import(\"a\")): number { return 1; }", "t.ts:1:15");
         fails(
             "function f(x) { return 1; }",
             "needs a `number` or `boolean` type",

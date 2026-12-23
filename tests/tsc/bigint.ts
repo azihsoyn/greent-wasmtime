@@ -1,0 +1,13 @@
+const a: bigint = 10n ** 20n, b = -7n;
+console.log(a, b, a + 1n, a - b, a * a, a / 3n, a % 7n, b / 2n, b % 2n, -a, ~a, typeof a);
+console.log(a > b, a === 100000000000000000000n, 5n === 5n, 5n !== 6n, a >= a, b < 0n);
+console.log(`${a}`, a.toString(16), "x" + a, String(b), Number(a), Number(2n ** 64n), BigInt(2 ** 70), BigInt("0xff"), BigInt("  -12 "));
+console.log(5n & 3n, 5n | 3n, 5n ^ 3n, -5n & 0xffffffffffffffffn, 1n << 100n, (1n << 100n) >> 98n, -9n >> 1n);
+let f = 1n;
+for (let i = 1n; i <= 30n; i++) f *= i;
+console.log(f, f.toLocaleString());
+console.log(BigInt.asUintN(64, -1n), BigInt.asIntN(8, 255n), BigInt.asIntN(64, 2n ** 63n));
+const m = new Map<bigint, string>([[1n, "a"], [2n ** 70n, "b"]]);
+console.log(m.get(1n), m.get(2n ** 70n), m, [3n, 1n, 2n].sort(), new Set([1n, 1n, 2n]).size, [1n, 2n].includes(2n));
+if (0n) console.log("no"); else console.log("zero is false", !!1n, 0n || 5n);
+const n = 5n; let k = n; k++; ++k; k -= 1n; console.log(k, k--, k, --k, 1n < 2, 2n == 2);

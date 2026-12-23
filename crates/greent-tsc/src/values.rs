@@ -139,6 +139,9 @@ impl<'a> Compiler<'a> {
         func.code.push_str(right);
         self.to_union(func, r);
         self.use_str_fn("$u_eq");
+        if self.bigint_class().is_some() {
+            self.library.insert("__bigSame".into());
+        }
         func.emit("call $u_eq");
         if negate {
             func.emit("i32.eqz");

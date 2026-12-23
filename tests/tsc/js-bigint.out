@@ -1,0 +1,13 @@
+5n 8n 8n 7n -7n -8n 343n bigint true true true false 3n
+15511210043330985984000000n 2432902008176640000 17n 1n
+TypeError Cannot mix BigInt and other types, use explicit conversions
+TypeError Cannot convert a BigInt value to a number
+RangeError Division by zero
+RangeError The number 1.5 cannot be converted to a BigInt because it is not an integer
+SyntaxError Cannot convert a1 to a BigInt
+TypeError Do not know how to serialize a BigInt
+x 3 Map(3) { 1n => 'x', '1' => 'y', 1 => 'z' } 1 2 [ 1n, 9n, 10n ]
+1n 2n v18446744073709551617 18446744073709551617 65 3n [ 1n, 2n ] { a: 1n }
+3 3 -8 49 8 true false true true 2 true 2n
+1048576n 6
+{ c: 9n } 10n 9n
