@@ -1,0 +1,29 @@
+ok 0
+finally 0
+ok 1
+finally 1
+bad 2 2
+waited in catch
+finally 2
+bad 3 3
+waited in catch
+finally 3
+end
+leaving
+leaving
+found 12 none
+7 3
+2 3 true
+[ 1, 4, 9 ]
+[ 0, 'bad 2' ]
+fast
+1
+AggregateError All promises were rejected
+bad 3
+6 1 0 1!
+5 null undefined
+{ a: 1, b: { c: 0 } }
+j 0
+j 1
+0
+over

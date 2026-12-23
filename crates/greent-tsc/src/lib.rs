@@ -46,6 +46,7 @@ mod objects;
 mod pow10;
 mod records;
 mod resume;
+mod promises;
 mod returns;
 mod strings;
 mod takes;
@@ -203,10 +204,15 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) 
             hashes: false,
             views: false,
             wanted: RefCell::new(BTreeSet::new()),
+            untyped_fields: Vec::new(),
+            top_vars: HashMap::new(),
+            used_early: RefCell::new(BTreeSet::new()),
+            unsigned: HashSet::new(),
             takes: RefCell::new(Vec::new()),
             inferring: Vec::new(),
         };
         let out = c.module(module, &needs.unused(&spec.library));
+        let out = c.find_types(out);
         // Another function of the library may need classes that were left out.
         let called = c.library.iter().chain(c.instances.iter().map(|i| &i.0)).filter(|n| n.starts_with("__"));
         c.spec.library.extend(called.cloned());
@@ -362,6 +368,15 @@ struct Compiler<'a> {
     views: bool,
     /// The library's classes that types stand for (`records.rs`).
     wanted: RefCell<BTreeSet<String>>,
+    /// Fields without a type, whose initializers are to be compiled to find
+    /// it, and their classes.
+    untyped_fields: Vec<(usize, String, &'a ast::Expr)>,
+    /// The top-level variables, and those that a closure used before they
+    /// were declared.
+    top_vars: HashMap<String, &'a ast::VarDeclarator>,
+    used_early: RefCell<BTreeSet<String>>,
+    /// The library's functions whose types were left out.
+    unsigned: HashSet<String>,
     /// The types that an `unknown` is turned into (`takes.rs`).
     takes: RefCell<Vec<Ty>>,
     /// The functions whose return type is being found.
@@ -452,6 +467,8 @@ struct Func {
     missing: records::Missing,
     /// After a read with `Missing::Flag`: code for whether it was there.
     present: Option<String>,
+    /// The call that is compiled, and the type that is expected of it.
+    expected: Option<(Span, Ty)>,
     /// In a closure that can suspend (`resume.rs`).
     resume: Option<resume::Resume>,
     tested: records::Tested,
@@ -488,6 +505,7 @@ impl Func {
             raw: false,
             missing: Default::default(),
             present: None,
+            expected: None,
             resume: None,
             tested: Default::default(),
             assigned_inside: HashSet::new(),
@@ -554,6 +572,11 @@ impl<'a> Compiler<'a> {
                         ast::Stmt::Decl(ast::Decl::Class(c)) => &c.ident,
                         ast::Stmt::Decl(ast::Decl::TsInterface(i)) => &i.id,
                         ast::Stmt::Decl(ast::Decl::TsTypeAlias(t)) => &t.id,
+                        // The library's own state (`__loop`).
+                        ast::Stmt::Decl(ast::Decl::Var(v)) if matches!(&v.decls[..], [d] if matches!(&d.name, ast::Pat::Ident(n) if n.id.sym.starts_with("__"))) => {
+                            let ast::Pat::Ident(n) = &v.decls[0].name else { unreachable!() };
+                            &n.id
+                        }
                         _ => {
                             stmts.push(s);
                             continue;
@@ -582,9 +605,25 @@ impl<'a> Compiler<'a> {
                     }
                     continue;
                 }
-                let sig = self.signature(&f.function)?;
+                let sig = match self.signature(&f.function) {
+                    // Types of the library that it names were left out.
+                    Err(_) if f.ident.sym.starts_with("__") && !self.spec.library.contains(&*f.ident.sym) => {
+                        self.unsigned.insert(f.ident.sym.to_string());
+                        continue;
+                    }
+                    sig => sig?,
+                };
                 if self.fns.insert(f.ident.sym.to_string(), sig).is_some() {
                     return self.err(f.ident.span, format!("`{}` is declared twice", f.ident.sym));
+                }
+            }
+        }
+        for s in &stmts {
+            if let ast::Stmt::Decl(ast::Decl::Var(v)) = s {
+                for d in &v.decls {
+                    if let ast::Pat::Ident(n) = &d.name {
+                        self.top_vars.insert(n.id.sym.to_string(), d);
+                    }
                 }
             }
         }
@@ -624,6 +663,9 @@ impl<'a> Compiler<'a> {
                         if ty.nullish() || ty == Ty::Void {
                             return self.err(d.span, format!("`{name}` needs a type"));
                         }
+                        if self.named_guess(&name).is_some_and(|t| t != ty) {
+                            return self.err(d.span, format!("`{name}` is used before it is declared, and needs a type"));
+                        }
                         let _ = writeln!(
                             globals,
                             "(global $g_{name} (mut {}) ({}))",
@@ -643,6 +685,9 @@ impl<'a> Compiler<'a> {
                 }
                 s => self.stmt(&mut start, s)?,
             }
+        }
+        if self.globals.contains_key(promises::LOOP) {
+            self.effect(&mut start, &promises::run(Span::default()))?;
         }
         let mut out = String::new();
         out.push_str(RUNTIME);
@@ -698,6 +743,10 @@ impl<'a> Compiler<'a> {
             // Before the globals that start with it; imports come first.
             out.insert_str(RUNTIME.len(), "(global $undef (ref $Und) (struct.new $Und))\n");
         }
+        if out.contains("call $rt_sleep") {
+            out.insert_str(0, promises::SLEEP_IMPORT);
+            out.push_str(promises::SLEEP);
+        }
         let mut out = format!("(module\n{types}{out}");
         if STRING_BASE as usize + self.strings.len() > STRING_LIMIT as usize {
             return Err("the string literals do not fit in memory".into());
@@ -705,6 +754,74 @@ impl<'a> Compiler<'a> {
         let _ = writeln!(out, "(data (i32.const {STRING_BASE}) \"{}\")", escape(&self.strings));
         out.push_str(")\n");
         Ok(out)
+    }
+
+    /// After a compile that gave `out`: finds the types that it lacked, of
+    /// fields and of variables that closures use before their declaration.
+    /// The next compile has them.
+    fn find_types(&mut self, out: R<String>) -> R<String> {
+        let mut first = None;
+        for (id, name, init) in std::mem::take(&mut self.untyped_fields) {
+            let mut func = Func::new(".constructor", Kind::Plain, Ty::Void);
+            (func.this, func.inits_done) = (Some(id), true);
+            let env = self.classes[id].env.clone();
+            self.type_env.borrow_mut().push(env);
+            self.begin_body(&mut func, init);
+            let got = self.aside(&mut func, init);
+            self.type_env.borrow_mut().pop();
+            self.found_type(&name, init.span(), got, &mut first);
+        }
+        for name in self.used_early.take() {
+            let d = self.top_vars[&name];
+            let got = match (self.binding(&d.name), &d.init) {
+                (Ok((_, Some(ty))), _) => Ok((ty, String::new())),
+                (Ok(_), Some(init)) if desugar::shown_type(init).is_some() => {
+                    let shown = desugar::shown_type(init).expect("just checked");
+                    self.ty(&shown).map(|t| (t, String::new()))
+                }
+                (Ok(_), Some(init)) => {
+                    let mut func = Func::new("_start", Kind::Plain, Ty::Void);
+                    self.begin_body(&mut func, &**init);
+                    self.aside(&mut func, init)
+                }
+                (Ok(_), None) => self.err(d.span, format!("`{name}` needs a type")),
+                (Err(e), _) => Err(e),
+            };
+            self.found_type(&name, d.span, got, &mut first);
+        }
+        match first {
+            Some(e) if out.is_ok() => Err(e),
+            _ => out,
+        }
+    }
+
+    fn found_type(&mut self, name: &str, span: Span, got: R<(Ty, String)>, first: &mut Option<String>) {
+        let e = match got {
+            Ok((ty, _)) if !ty.nullish() && ty != Ty::Void => {
+                let key = self.ty_key(if ty == Ty::Int { Ty::Num } else { ty });
+                self.spec.guesses.insert(name.to_string(), key);
+                return;
+            }
+            Ok(_) => self.err::<()>(span, "this needs a type").unwrap_err(),
+            Err(e) => e,
+        };
+        first.get_or_insert(e);
+    }
+
+    /// What an earlier compile found with `found_type`.
+    fn named_guess(&self, name: &str) -> Option<Ty> {
+        let key = self.spec.guesses.get(name)?.clone();
+        Some(self.key_ty(&key))
+    }
+
+    /// Asks for the types of the library's function `name` if they were left
+    /// out: the next compile has them.
+    fn signed(&self, span: Span, name: &str) -> R<()> {
+        if !self.unsigned.contains(name) {
+            return Ok(());
+        }
+        self.wanted.borrow_mut().insert(name.to_string());
+        self.err(span, format!("the types of `{name}` are in the next compile"))
     }
 
     fn binding(&self, pat: &ast::Pat) -> R<(String, Option<Ty>)> {
@@ -1403,6 +1520,13 @@ impl<'a> Compiler<'a> {
         }
         if let Some(&ty) = self.globals.get(name) {
             return Ok((Var::Global(format!("$g_{name}")), ty));
+        }
+        if self.top_vars.contains_key(name) {
+            // It is declared further down.
+            if let Some(ty) = self.named_guess(name) {
+                return Ok((Var::Global(format!("$g_{name}")), ty));
+            }
+            self.used_early.borrow_mut().insert(name.to_string());
         }
         self.err(span, format!("`{name}` is not declared"))
     }
@@ -2403,6 +2527,9 @@ impl<'a> Compiler<'a> {
                 return Ok(ty);
             }
         }
+        if let Some(ty) = self.promise_call(func, c, None)? {
+            return Ok(ty);
+        }
         if matches!(&**callee, ast::Expr::Ident(i) if &*i.sym == "__learn") {
             return self.learn(func, c);
         }
@@ -2503,6 +2630,7 @@ impl<'a> Compiler<'a> {
             self.infer_fn(&callee, f)?;
         }
         let Some(sig) = self.fns.get(&callee).cloned() else {
+            self.signed(name.span, &name.sym)?;
             return self.err(name.span, format!("`{}` is not a function", name.sym));
         };
         let args = self.arguments(func, &c.args, &sig.params, sig.rest)?;

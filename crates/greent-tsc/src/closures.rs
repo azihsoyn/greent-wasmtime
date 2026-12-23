@@ -343,6 +343,13 @@ impl<'a> Compiler<'a> {
             (None, None, Body::Block(_)) => None,
         };
 
+        // An async function's promise is of what is expected of it.
+        if let (None, false, Some(h), Body::Block(b)) = (ret_ann, self.hint_params_only, &hint, &body) {
+            if let (Some(name), Some(t)) = (super::resume::async_guess(&b.stmts), self.promised(h.ret)) {
+                self.expect(name, t);
+            }
+        }
+
         // What it captures: the variables of `func` its body names.
         let mut used = Used::default();
         match &body {
@@ -438,6 +445,8 @@ impl<'a> Compiler<'a> {
                             if got != Ty::Void {
                                 inner.emit("drop");
                             }
+                        } else if got == Ty::Void && self.takes_undefined(r) {
+                            inner.emit("global.get $undef");
                         } else {
                             self.coerce(&mut inner, x.span(), r, got)?;
                         }

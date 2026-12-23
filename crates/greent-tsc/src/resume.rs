@@ -1,4 +1,4 @@
-//! Generators. Their bodies become closures that can leave in the middle and
+//! Generators and async functions. Their bodies become closures that can leave in the middle and
 //! go on from there when they are called again.
 //!
 //! A pass over the program (`Rewrite`) turns `function* f() { ... }` into a
@@ -13,6 +13,10 @@
 //! that place: it skips the statements before it, enters the branch, the loop,
 //! the `case` or the `catch` that has it, and is there. The number is in
 //! `$rs`, and 0 once the place is reached.
+//!
+//! An async function makes a promise of class `__Async` in the same way, and
+//! `await x` is `%p.__wait(x)` and a `__suspend()`: the closure is called again
+//! by a job when `x` is settled.
 
 use swc_common::{Span, Spanned, DUMMY_SP};
 use swc_ecma_ast as ast;
@@ -39,6 +43,10 @@ impl Visit for Finds {
     fn visit_class(&mut self, _: &ast::Class) {}
 
     fn visit_yield_expr(&mut self, _: &ast::YieldExpr) {
+        self.yields = true;
+    }
+
+    fn visit_await_expr(&mut self, _: &ast::AwaitExpr) {
         self.yields = true;
     }
 
@@ -128,6 +136,8 @@ fn fixed(e: &ast::Expr) -> bool {
 #[derive(Default)]
 pub(super) struct Rewrite {
     names: usize,
+    /// How many functions are around what is visited.
+    depth: usize,
     pub(super) error: Option<(Span, String)>,
 }
 
@@ -137,6 +147,21 @@ struct Body<'p> {
     me: String,
     /// The name of the type of what it yields, if it is to be found.
     item: Option<String>,
+    /// The same for what it returns.
+    result: Option<String>,
+    /// Whether it can `await`.
+    waits: bool,
+}
+
+/// The type arguments of `Promise<T>` and the like.
+fn type_args(ret: Option<&ast::TsType>, names: &[&str]) -> Vec<Box<ast::TsType>> {
+    match ret {
+        Some(ast::TsType::TsTypeRef(r)) => match &r.type_name {
+            ast::TsEntityName::Ident(i) if names.contains(&&*i.sym) => r.type_params.as_ref().map_or(Vec::new(), |p| p.params.clone()),
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
 }
 
 impl Rewrite {
@@ -149,41 +174,116 @@ impl Rewrite {
         self.error.get_or_insert((span, why.to_string()));
     }
 
+    /// The new body of an async function that gives a `ret`.
+    fn asynchronous(&mut self, stmts: Vec<ast::Stmt>, ret: Option<&ast::TsType>, span: Span) -> Vec<ast::Stmt> {
+        let (me, guess) = (self.name("%p", span), self.name(GUESS, span));
+        let given = type_args(ret, &["Promise"]).into_iter().next();
+        let result = given.is_none().then(|| guess.clone());
+        let ty = given.unwrap_or_else(|| Box::new(named_type(&guess, Vec::new(), span)));
+        let ended = super::returns::ends(&stmts);
+        let mut out = Vec::new();
+        let mut body = Body { pass: self, me: me.clone(), item: None, result, waits: true };
+        body.stmts(stmts, &mut out);
+        if let (Some(name), false) = (&body.result, ended) {
+            out.push(effect(body.learned(name, ident("undefined", span), span)));
+        }
+        out.push(body.done(span));
+        started(&me, "__Async", vec![ty], out, method(&me, "__promise", Vec::new(), span), span)
+    }
+
+    /// `for await (const x of xs) { ... }`:
+    /// `while (true) { const r = await i.next(); if (r.done) break; ... }`,
+    /// and `return()` of the iterator if it is left early.
+    fn for_await(&mut self, f: ast::ForOfStmt) -> Vec<ast::Stmt> {
+        let span = f.span;
+        let (i, r, ended) = (self.name("%i", span), self.name("%r", span), self.name("%e", span));
+        let wait = |e| ast::Expr::Await(ast::AwaitExpr { span, arg: Box::new(e) });
+        let set = |value| {
+            let left = ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(ast::Ident::new_no_ctxt(ended.as_str().into(), span).into()));
+            effect(ast::Expr::Assign(ast::AssignExpr { span, op: ast::AssignOp::Assign, left, right: Box::new(boolean(value, span)) }))
+        };
+        let ast::ForHead::VarDecl(mut v) = f.left else {
+            self.fail(span, "`for await` needs a `const` or `let` here");
+            return Vec::new();
+        };
+        v.decls.truncate(1);
+        v.decls[0].init = Some(Box::new(member(ident(&r, span), "value", span)));
+        let leave = Box::new(block(vec![set(true), ast::Stmt::Break(ast::BreakStmt { span, label: None })], span));
+        let pass = vec![
+            declare(ast::VarDeclKind::Const, &r, None, Some(wait(method(&i, "next", Vec::new(), span))), span),
+            ast::Stmt::If(ast::IfStmt { span, test: Box::new(member(ident(&r, span), "done", span)), cons: leave, alt: None }),
+            set(false),
+            ast::Stmt::Decl(ast::Decl::Var(v)),
+            *f.body,
+            // What is thrown by `next()` does not close it.
+            set(true),
+        ];
+        let looped = ast::Stmt::While(ast::WhileStmt { span, test: Box::new(boolean(true, span)), body: Box::new(block(pass, span)) });
+        let not = ast::Expr::Unary(ast::UnaryExpr { span, op: ast::UnaryOp::Bang, arg: Box::new(ident(&ended, span)) });
+        let close = effect(wait(call(ident("__async_close", span), vec![ident(&i, span)], span)));
+        let close = ast::Stmt::If(ast::IfStmt { span, test: Box::new(not), cons: Box::new(close), alt: None });
+        let of = |s| ast::BlockStmt { span, stmts: vec![s], ..Default::default() };
+        let iterator = call(ident("__async_iterator", span), vec![*f.right], span);
+        vec![
+            declare(ast::VarDeclKind::Const, &i, None, Some(iterator), span),
+            declare(ast::VarDeclKind::Let, &ended, None, Some(boolean(true, span)), span),
+            ast::Stmt::Try(Box::new(ast::TryStmt { span, block: of(looped), handler: None, finalizer: Some(of(close)) })),
+        ]
+    }
+
     /// The new body of a generator that gives a `ret`.
-    fn generator(&mut self, stmts: Vec<ast::Stmt>, ret: Option<&ast::TsType>, span: Span) -> Vec<ast::Stmt> {
+    fn generator(&mut self, stmts: Vec<ast::Stmt>, ret: Option<&ast::TsType>, waits: bool, span: Span) -> Vec<ast::Stmt> {
         let me = self.name("%g", span);
         let item = self.name(GUESS, span);
-        let given: Vec<Box<ast::TsType>> = match ret {
-            Some(ast::TsType::TsTypeRef(r)) => match &r.type_name {
-                ast::TsEntityName::Ident(i) if matches!(&*i.sym, "Generator" | "IterableIterator" | "Iterable" | "Iterator") => {
-                    r.type_params.as_ref().map_or(Vec::new(), |p| p.params.clone())
-                }
-                _ => Vec::new(),
-            },
-            _ => Vec::new(),
+        let names: &[&str] = if waits {
+            &["AsyncGenerator", "AsyncIterableIterator", "AsyncIterable", "AsyncIterator"]
+        } else {
+            &["Generator", "IterableIterator", "Iterable", "Iterator"]
         };
+        let given = type_args(ret, names);
         let find = given.is_empty().then(|| item.clone());
         let mut given = given.into_iter();
         let mut next = |or: ast::TsType| given.next().unwrap_or(Box::new(or));
         let any = || ast::TsType::TsKeywordType(ast::TsKeywordType { span, kind: ast::TsKeywordTypeKind::TsAnyKeyword });
         let types = vec![next(named_type(&item, Vec::new(), span)), next(any()), next(any())];
         let mut out = Vec::new();
-        let mut body = Body { pass: self, me: me.clone(), item: find };
+        let mut body = Body { pass: self, me: me.clone(), item: find, result: None, waits };
         body.stmts(stmts, &mut out);
         out.push(body.done(span));
-        let run = resumable(out, span);
-        let made = ast::Expr::New(ast::NewExpr {
-            span,
-            callee: Box::new(ident("Generator", span)),
-            args: Some(Vec::new()),
-            type_args: Some(Box::new(ast::TsTypeParamInstantiation { span, params: types })),
-            ..Default::default()
-        });
-        vec![
-            declare(ast::VarDeclKind::Const, &me, None, Some(made), span),
-            effect(method(&me, "__start", vec![run], span)),
-            ast::Stmt::Return(ast::ReturnStmt { span, arg: Some(Box::new(ident(&me, span))) }),
-        ]
+        started(&me, if waits { "AsyncGenerator" } else { "Generator" }, types, out, ident(&me, span), span)
+    }
+}
+
+/// `const me = new class<types>(); me.__start(body); return result;`
+fn started(me: &str, class: &str, types: Vec<Box<ast::TsType>>, body: Vec<ast::Stmt>, result: ast::Expr, span: Span) -> Vec<ast::Stmt> {
+    let made = ast::Expr::New(ast::NewExpr {
+        span,
+        callee: Box::new(ident(class, span)),
+        args: Some(Vec::new()),
+        type_args: Some(Box::new(ast::TsTypeParamInstantiation { span, params: types })),
+        ..Default::default()
+    });
+    vec![
+        declare(ast::VarDeclKind::Const, me, None, Some(made), span),
+        effect(method(me, "__start", vec![resumable(body, span)], span)),
+        ast::Stmt::Return(ast::ReturnStmt { span, arg: Some(Box::new(result)) }),
+    ]
+}
+
+/// The name of the type that is found for what an async function returns, if
+/// `body` is that of one.
+pub(super) fn async_guess(body: &[ast::Stmt]) -> Option<&str> {
+    let [ast::Stmt::Decl(ast::Decl::Var(v)), ..] = body else { return None };
+    let ast::Expr::New(n) = &**v.decls.first()?.init.as_ref()? else { return None };
+    match (&*n.callee, &n.type_args.as_ref()?.params[..]) {
+        (ast::Expr::Ident(c), [t]) if &*c.sym == "__Async" => match &**t {
+            ast::TsType::TsTypeRef(r) => match &r.type_name {
+                ast::TsEntityName::Ident(i) if i.sym.starts_with(GUESS) => Some(&i.sym),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -255,8 +355,15 @@ impl Body<'_> {
             }
             S::Return(r) => {
                 if let Some(e) = r.arg {
-                    let e = self.take(*e, out);
+                    let mut e = self.take(*e, out);
+                    if let Some(name) = &self.result {
+                        e = self.learned(name, e, r.span);
+                    } else if self.waits && self.item.is_some() {
+                        e = self.wait(e, r.span, out);
+                    }
                     out.push(effect(method(&self.me, "__returned", vec![e], r.span)));
+                } else if let Some(name) = &self.result {
+                    out.push(effect(self.learned(name, ident("undefined", r.span), r.span)));
                 }
                 out.push(self.done(r.span));
             }
@@ -292,14 +399,28 @@ impl Body<'_> {
             }
             S::DoWhile(d) => {
                 if yields(&d.test) {
-                    self.pass.fail(d.test.span(), "`await` and `yield` in this place are not supported yet");
+                    return self.looped(d.span, None, Some(d.test), *d.body, false, out);
                 }
                 let body = Box::new(self.one(*d.body));
                 out.push(S::DoWhile(ast::DoWhileStmt { body, ..d }));
             }
             S::For(f) => {
                 if yields(&f.test) || yields(&f.update) || yields(&f.init) {
-                    self.pass.fail(f.span, "`await` and `yield` in the head of a `for` loop are not supported yet");
+                    let mut stmts = Vec::new();
+                    match f.init {
+                        Some(ast::VarDeclOrExpr::VarDecl(v)) => {
+                            let mut made = Functions::default();
+                            f.body.visit_with(&mut made);
+                            if made.0 && v.kind == ast::VarDeclKind::Let {
+                                self.pass.fail(f.span, "`await` and `yield` in the head of a `for` loop with functions in its body are not supported yet");
+                            }
+                            self.stmt(S::Decl(ast::Decl::Var(v)), &mut stmts);
+                        }
+                        Some(ast::VarDeclOrExpr::Expr(e)) => self.stmt(effect(*e), &mut stmts),
+                        None => {}
+                    }
+                    self.looped(f.span, f.update, f.test, *f.body, true, &mut stmts);
+                    return out.push(block(stmts, f.span));
                 }
                 let body = Box::new(self.one(*f.body));
                 out.push(S::For(ast::ForStmt { body, ..f }));
@@ -340,6 +461,43 @@ impl Body<'_> {
                 self.pass.fail(s.span(), "`await` and `yield` in this place are not supported yet");
             }
         }
+    }
+
+    /// A loop whose `test` or `update`, which are before every pass but the
+    /// first (`test` before that too if `first`), has a `yield`.
+    fn looped(&mut self, span: Span, update: Option<Box<ast::Expr>>, test: Option<Box<ast::Expr>>, body: ast::Stmt, first: bool, out: &mut Vec<ast::Stmt>) {
+        let again = self.pass.name("%l", span);
+        let left = ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(ast::Ident::new_no_ctxt(again.as_str().into(), span).into()));
+        let set = effect(ast::Expr::Assign(ast::AssignExpr { span, op: ast::AssignOp::Assign, left, right: Box::new(boolean(true, span)) }));
+        let (mut head, mut stmts) = (Vec::new(), Vec::new());
+        if let Some(u) = update {
+            self.stmt(effect(*u), &mut head);
+        }
+        let mut leave = Vec::new();
+        if let Some(t) = test {
+            let t = self.take(*t, &mut leave);
+            let not = ast::Expr::Unary(ast::UnaryExpr { span, op: ast::UnaryOp::Bang, arg: Box::new(t) });
+            let cons = Box::new(ast::Stmt::Break(ast::BreakStmt { span, label: None }));
+            leave.push(ast::Stmt::If(ast::IfStmt { span, test: Box::new(not), cons, alt: None }));
+        }
+        if !first {
+            head.append(&mut leave);
+        }
+        stmts.push(ast::Stmt::If(ast::IfStmt { span, test: Box::new(ident(&again, span)), cons: Box::new(block(head, span)), alt: None }));
+        stmts.push(set);
+        stmts.append(&mut leave);
+        self.stmt(body, &mut stmts);
+        out.push(declare(ast::VarDeclKind::Let, &again, None, Some(boolean(false, span)), span));
+        out.push(ast::Stmt::While(ast::WhileStmt { span, test: Box::new(boolean(true, span)), body: Box::new(block(stmts, span)) }));
+    }
+
+    /// `await e`, for an `e` that was taken apart.
+    fn wait(&mut self, e: ast::Expr, span: Span, out: &mut Vec<ast::Stmt>) -> ast::Expr {
+        let w = self.pass.name("%w", span);
+        out.push(declare(ast::VarDeclKind::Const, &w, None, Some(call(ident("__promise", span), vec![e], span)), span));
+        out.push(effect(method(&self.me, "__wait", vec![ident(&w, span)], span)));
+        out.push(self.suspend(span));
+        method(&w, "__taken", Vec::new(), span)
     }
 
     /// Keeps `e` in a variable, unless what runs later cannot change it.
@@ -390,6 +548,19 @@ impl Body<'_> {
         }
         let span = e.span();
         match e {
+            E::Await(a) => {
+                let e = self.take(*a.arg, out);
+                self.wait(e, span, out)
+            }
+            E::Yield(y) if y.delegate && self.waits => {
+                let x = self.pass.name("%d", span);
+                let each = E::Yield(ast::YieldExpr { span, arg: Some(Box::new(ident(&x, span))), delegate: false });
+                let ast::Stmt::Decl(ast::Decl::Var(left)) = declare(ast::VarDeclKind::Const, &x, None, None, span) else { unreachable!() };
+                let (right, body) = (y.arg.expect("`yield*` has a value"), Box::new(block(vec![effect(each)], span)));
+                let all = self.pass.for_await(ast::ForOfStmt { span, is_await: true, left: ast::ForHead::VarDecl(left), right, body });
+                self.stmts(all, out);
+                ident("undefined", span)
+            }
             E::Yield(y) if y.delegate => {
                 let from = self.take(*y.arg.expect("`yield*` has a value"), out);
                 let from = self.keep(from, out);
@@ -405,6 +576,7 @@ impl Body<'_> {
                     Some(a) => self.take(*a, out),
                     None => ident("undefined", span),
                 };
+                let v = if self.waits { self.wait(v, span, out) } else { v };
                 let v = match &self.item {
                     Some(item) => self.learned(item, v, span),
                     None => v,
@@ -594,42 +766,115 @@ impl Body<'_> {
     }
 }
 
-/// `[Symbol.iterator]`, as a name.
-const ITERATOR: &str = "@iterator";
+/// Whether there are functions inside.
+#[derive(Default)]
+struct Functions(bool);
 
-fn is_symbol_iterator(e: &ast::Expr) -> bool {
-    matches!(strip(e), ast::Expr::Member(m) if matches!(&*m.obj, ast::Expr::Ident(o) if &*o.sym == "Symbol") && matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "iterator"))
+impl Visit for Functions {
+    fn visit_function(&mut self, _: &ast::Function) {
+        self.0 = true;
+    }
+    fn visit_arrow_expr(&mut self, _: &ast::ArrowExpr) {
+        self.0 = true;
+    }
+}
+
+/// `[Symbol.iterator]` and `[Symbol.asyncIterator]` as names.
+fn symbol(e: &ast::Expr) -> Option<&'static str> {
+    let ast::Expr::Member(m) = strip(e) else { return None };
+    match (&*m.obj, &m.prop) {
+        (ast::Expr::Ident(o), ast::MemberProp::Ident(p)) if &*o.sym == "Symbol" => match &*p.sym {
+            "iterator" => Some("@iterator"),
+            "asyncIterator" => Some("@asyncIterator"),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 impl VisitMut for Rewrite {
     fn visit_mut_function(&mut self, f: &mut ast::Function) {
+        self.depth += 1;
         f.visit_mut_children_with(self);
-        if f.is_generator && !f.is_async {
-            if let Some(b) = &mut f.body {
-                let ret = f.return_type.as_ref().map(|t| &*t.type_ann);
-                b.stmts = self.generator(std::mem::take(&mut b.stmts), ret, f.span);
-                f.is_generator = false;
+        self.depth -= 1;
+        let (Some(b), true) = (&mut f.body, f.is_generator || f.is_async) else { return };
+        let ret = f.return_type.as_ref().map(|t| &*t.type_ann);
+        let stmts = std::mem::take(&mut b.stmts);
+        b.stmts = if f.is_generator { self.generator(stmts, ret, f.is_async, f.span) } else { self.asynchronous(stmts, ret, f.span) };
+        (f.is_generator, f.is_async) = (false, false);
+    }
+
+    fn visit_mut_constructor(&mut self, c: &mut ast::Constructor) {
+        self.depth += 1;
+        c.visit_mut_children_with(self);
+        self.depth -= 1;
+    }
+
+    fn visit_mut_arrow_expr(&mut self, a: &mut ast::ArrowExpr) {
+        self.depth += 1;
+        a.visit_mut_children_with(self);
+        self.depth -= 1;
+        if !a.is_async {
+            return;
+        }
+        let ret = a.return_type.as_ref().map(|t| &*t.type_ann);
+        let (stmts, span) = match &mut *a.body {
+            ast::ArrowFunctionBody::FunctionBody(b) => (std::mem::take(&mut b.stmts), b.span),
+            ast::ArrowFunctionBody::Expr(e) => {
+                let e = std::mem::replace(e, Box::new(ast::Expr::Invalid(ast::Invalid { span: DUMMY_SP })));
+                (vec![ast::Stmt::Return(ast::ReturnStmt { span: a.span, arg: Some(e) })], a.span)
             }
+        };
+        let mut body = ast::FunctionBody::default();
+        (body.span, body.stmts) = (span, self.asynchronous(stmts, ret, a.span));
+        *a.body = ast::ArrowFunctionBody::FunctionBody(body);
+        a.is_async = false;
+    }
+
+    fn visit_mut_stmt(&mut self, s: &mut ast::Stmt) {
+        match s {
+            ast::Stmt::ForOf(f) if f.is_await => {
+                let span = f.span;
+                let ast::Stmt::ForOf(f) = std::mem::replace(s, ast::Stmt::Empty(ast::EmptyStmt { span })) else { unreachable!() };
+                *s = block(self.for_await(f), span);
+            }
+            _ => {}
+        }
+        s.visit_mut_children_with(self);
+    }
+
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        e.visit_mut_children_with(self);
+        // Outside functions, `await` runs the jobs until there is a value.
+        if let (ast::Expr::Await(a), 0) = (&mut *e, self.depth) {
+            let arg = std::mem::replace(&mut *a.arg, ast::Expr::Invalid(ast::Invalid { span: DUMMY_SP }));
+            *e = call(ident("__await", a.span), vec![arg], a.span);
         }
     }
 
     fn visit_mut_prop_name(&mut self, p: &mut ast::PropName) {
         match p {
-            ast::PropName::Computed(c) if is_symbol_iterator(&c.expr) => *p = ast::PropName::Ident(ast::IdentName::new(ITERATOR.into(), c.span)),
+            ast::PropName::Computed(c) => match symbol(&c.expr) {
+                Some(name) => *p = ast::PropName::Ident(ast::IdentName::new(name.into(), c.span)),
+                None => c.visit_mut_children_with(self),
+            },
             p => p.visit_mut_children_with(self),
         }
     }
 
     fn visit_mut_ts_method_signature(&mut self, m: &mut ast::TsMethodSignature) {
-        if is_symbol_iterator(&m.key) {
-            (*m.key, m.computed) = (ident(ITERATOR, m.span), false);
+        if let Some(name) = symbol(&m.key) {
+            (*m.key, m.computed) = (ident(name, m.span), false);
         }
         m.visit_mut_children_with(self);
     }
 
     fn visit_mut_member_prop(&mut self, p: &mut ast::MemberProp) {
         match p {
-            ast::MemberProp::Computed(c) if is_symbol_iterator(&c.expr) => *p = ast::MemberProp::Ident(ast::IdentName::new(ITERATOR.into(), c.span)),
+            ast::MemberProp::Computed(c) => match symbol(&c.expr) {
+                Some(name) => *p = ast::MemberProp::Ident(ast::IdentName::new(name.into(), c.span)),
+                None => c.visit_mut_children_with(self),
+            },
             p => p.visit_mut_children_with(self),
         }
     }
@@ -796,15 +1041,21 @@ impl<'a> Compiler<'a> {
             }
             t => t,
         };
+        // An async function that returns a promise gives what is in it.
+        let given = self.awaited(ty);
         let all = match known {
-            Some(k) => self.joined(k, ty),
-            None => ty,
+            Some(k) => self.joined(k, given),
+            None => given,
         };
         if known != Some(all) {
-            let key = self.ty_key(all);
-            self.spec.guesses.insert(self.guess_key(&name), key);
+            self.learned_type(&name, all);
         }
         Ok(ty)
+    }
+
+    pub(super) fn learned_type(&mut self, name: &str, ty: Ty) {
+        let key = self.ty_key(ty);
+        self.spec.guesses.insert(self.guess_key(name), key);
     }
 
     /// The type that `%Y1` stands for in this instance, as far as is known.

@@ -84,8 +84,24 @@ fn or_default(value: ast::Expr, default: Option<ast::Expr>, span: Span) -> ast::
     ast::Expr::Cond(ast::CondExpr { span, test: Box::new(ast::Expr::Bin(test)), cons: Box::new(default), alt: Box::new(value) })
 }
 
+/// `console.log` and the like.
+fn is_console(e: &ast::Expr) -> bool {
+    matches!(e, ast::Expr::Member(m) if matches!(&*m.obj, ast::Expr::Ident(o) if &*o.sym == "console") && matches!(m.prop, ast::MemberProp::Ident(_)))
+}
+
+pub(super) const CONSOLE: &str = "%console";
+
+/// `(a, b) => log(a, b)` for `console.log`, with `n` parameters.
+pub(super) fn console_value(log: &ast::Expr, n: usize, span: Span) -> ast::Expr {
+    let names: Vec<String> = (0..n).map(|i| format!("{CONSOLE}{i}")).collect();
+    let unknown = || Some(ann(keyword(ast::TsKeywordTypeKind::TsUnknownKeyword, span)));
+    let params = names.iter().map(|p| ast::Pat::Ident(ast::BindingIdent { id: name(p, span), type_ann: unknown() })).collect();
+    let body = call(log.clone(), names.iter().map(|p| ident(p, span)).collect(), span);
+    ast::Expr::Arrow(ast::ArrowExpr { span, params, body: Box::new(ast::ArrowFunctionBody::Expr(Box::new(body))), ..Default::default() })
+}
+
 /// The type that an initializer shows by itself.
-fn shown_type(e: &ast::Expr) -> Option<ast::TsType> {
+pub(super) fn shown_type(e: &ast::Expr) -> Option<ast::TsType> {
     use ast::TsKeywordTypeKind as K;
     let span = e.span();
     match e {
@@ -98,6 +114,16 @@ fn shown_type(e: &ast::Expr) -> Option<ast::TsType> {
             _ => None,
         },
         ast::Expr::Paren(p) => shown_type(&p.expr),
+        // `NodeJS.Timeout`.
+        ast::Expr::Call(c) => {
+            let ast::Callee::Expr(f) = &c.callee else { return None };
+            if !matches!(&**f, ast::Expr::Ident(i) if matches!(&*i.sym, "setTimeout" | "setInterval" | "setImmediate")) {
+                return None;
+            }
+            let q = ast::TsQualifiedName { span, left: ast::TsEntityName::Ident(name("NodeJS", span)), right: ast::IdentName::new("Timeout".into(), span) };
+            let type_name = ast::TsEntityName::TsQualifiedName(Box::new(q));
+            Some(ast::TsType::TsTypeRef(ast::TsTypeRef { span, type_name, type_params: None }))
+        }
         ast::Expr::TsAs(a) => Some((*a.type_ann).clone()),
         ast::Expr::New(n) => {
             let ast::Expr::Ident(c) = &*n.callee else { return None };
@@ -392,7 +418,7 @@ impl File {
             let ast::Stmt::Decl(ast::Decl::Var(v)) = s else { return false };
             let [d] = v.decls.as_slice() else { return false };
             let (ast::Pat::Ident(b), Some(init)) = (&d.name, &d.init) else { return false };
-            matches!(&**init, ast::Expr::Arrow(_) | ast::Expr::Fn(_)) && uses(init, &b.id.sym)
+            matches!(&**init, ast::Expr::Arrow(_) | ast::Expr::Fn(_) | ast::Expr::Call(_)) && uses(init, &b.id.sym)
         };
         let mut i = 0;
         while i < stmts.len() {
@@ -410,6 +436,31 @@ impl File {
                     stmts.splice(i..=i, [var(ast::VarDeclKind::Let, id, Some(t), None), set]);
                     i += 1;
                 }
+            }
+            i += 1;
+        }
+    }
+
+    /// Variables that functions made before their declaration use are
+    /// declared there, and get their value where they were declared.
+    fn early(stmts: &mut Vec<ast::Stmt>) {
+        let mut i = 1;
+        while i < stmts.len() {
+            let found = match &stmts[i] {
+                ast::Stmt::Decl(ast::Decl::Var(v)) if v.kind != ast::VarDeclKind::Var => match v.decls.as_slice() {
+                    [ast::VarDeclarator { name: ast::Pat::Ident(b), init: Some(init), .. }] => {
+                        let first = stmts[..i].iter().position(|s| uses(s, &b.id.sym));
+                        let t = b.type_ann.clone().or_else(|| shown_type(init).map(ann));
+                        first.zip(t).map(|(at, t)| (at, t, b.id.clone(), (**init).clone()))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((at, t, id, init)) = found {
+                stmts[i] = assign(ast::Expr::Ident(id.clone()), init).map(stmt).expect("a name");
+                stmts.insert(at, var(ast::VarDeclKind::Let, id, Some(t), None));
+                i += 1;
             }
             i += 1;
         }
@@ -500,6 +551,7 @@ impl VisitMut for File {
     fn visit_mut_stmts(&mut self, stmts: &mut Vec<ast::Stmt>) {
         self.functions(stmts);
         Self::recursive(stmts);
+        Self::early(stmts);
         stmts.visit_mut_children_with(self);
     }
 
@@ -677,6 +729,34 @@ impl VisitMut for File {
                 let make = ast::ArrowExpr { span, body: Box::new(ast::ArrowFunctionBody::FunctionBody(body)), ..Default::default() };
                 *e = call(ast::Expr::Arrow(make), Vec::new(), span);
             }
+        }
+        // `xs.map(Number)`: a function that calls it.
+        if let ast::Expr::Call(c) = e {
+            for a in &mut c.args {
+                let ast::Expr::Ident(i) = &*a.expr else { continue };
+                if a.spread.is_none() && matches!(&*i.sym, "Number" | "String" | "Boolean" | "parseFloat" | "isNaN" | "isFinite") {
+                    let (span, x) = (i.span, "%x");
+                    let params = vec![ast::Pat::Ident(name(x, span).into())];
+                    let body = call(ast::Expr::Ident(i.clone()), vec![ident(x, span)], span);
+                    let body = Box::new(ast::ArrowFunctionBody::Expr(Box::new(body)));
+                    *a.expr = ast::Expr::Arrow(ast::ArrowExpr { span, params, body, ..Default::default() });
+                }
+            }
+        }
+        // `console.log` as a value, and not called. It prints all that it is
+        // called with (`Compiler::console_value`).
+        if let ast::Expr::Call(c) = e {
+            if let ast::Callee::Expr(f) = &c.callee {
+                if is_console(f) {
+                    c.args.visit_mut_with(self);
+                    return;
+                }
+            }
+        }
+        if is_console(e) {
+            let span = e.span();
+            *e = console_value(e, 1, span);
+            return;
         }
         e.visit_mut_children_with(self);
     }

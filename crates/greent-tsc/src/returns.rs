@@ -10,7 +10,7 @@ use swc_ecma_ast as ast;
 use super::{strip, Compiler, Func, Kind, R, Slot, Ty};
 
 /// Whether control never reaches the end of `stmts`.
-fn ends(stmts: &[ast::Stmt]) -> bool {
+pub(super) fn ends(stmts: &[ast::Stmt]) -> bool {
     let Some(last) = stmts.last() else { return false };
     match last {
         ast::Stmt::Return(_) | ast::Stmt::Throw(_) => true,
@@ -308,6 +308,7 @@ impl<'a> Compiler<'a> {
             }
             return Ok(Some(Ty::Num));
         }
+        self.signed(c.span, &name)?;
         if !self.fns.contains_key(&name) && !self.generics.contains_key(&name) {
             return Ok(None);
         }

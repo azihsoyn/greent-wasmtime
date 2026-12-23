@@ -306,3 +306,27 @@ fn iterables_match_node() {
 fn iterators_match_node() {
     run("iterators");
 }
+
+/// The order in which jobs, timers and the rest of the program run.
+#[test]
+fn async_order_matches_node() {
+    run("async-order");
+}
+
+/// `await` in every kind of statement and expression, and `Promise.all` and the like.
+#[test]
+fn async_matches_node() {
+    run("async");
+}
+
+/// `async function*`, `for await`, top-level `await` and timers.
+#[test]
+fn async_iteration_matches_node() {
+    run("async-iteration");
+}
+
+/// Pools, retries, emitters and other uses of async functions.
+#[test]
+fn async_patterns_match_node() {
+    run("async-patterns");
+}
