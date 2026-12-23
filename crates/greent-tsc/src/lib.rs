@@ -1255,10 +1255,29 @@ impl<'a> Compiler<'a> {
 
     fn console_log(&mut self, func: &mut Func, c: &ast::CallExpr) -> R<()> {
         self.impure(func);
-        for (i, arg) in c.args.iter().enumerate() {
-            if arg.spread.is_some() {
-                return self.err(arg.span(), "spread arguments are not supported yet");
+        if let Some(arg) = c.args.iter().find(|a| a.spread.is_some()) {
+            return self.err(arg.span(), "spread arguments are not supported yet");
+        }
+        // Each argument is printed as soon as it is computed. An argument that
+        // may print or throw must not run after a part of the line is out, so
+        // then all are computed first.
+        let mut held = Vec::new();
+        if c.args.iter().skip(1).any(|a| runs_code(&a.expr)) {
+            for arg in &c.args {
+                if is_str_lit(&arg.expr) {
+                    held.push(None);
+                    continue;
+                }
+                let ty = self.expr(func, &arg.expr)?;
+                if matches!(ty, Ty::Void | Ty::Null) {
+                    return self.unprintable(arg.span());
+                }
+                let tmp = func.temp(ty);
+                func.emit(&format!("local.set {tmp}"));
+                held.push(Some((tmp, ty)));
             }
+        }
+        for (i, arg) in c.args.iter().enumerate() {
             if i > 0 {
                 func.emit("i32.const 32");
                 func.emit("call $rt_ch");
@@ -1272,7 +1291,14 @@ impl<'a> Compiler<'a> {
                 func.emit("call $rt_str");
                 continue;
             }
-            match self.expr(func, &arg.expr)? {
+            let ty = match held.get(i) {
+                Some(Some((tmp, ty))) => {
+                    func.emit(&format!("local.get {tmp}"));
+                    *ty
+                }
+                _ => self.expr(func, &arg.expr)?,
+            };
+            match ty {
                 Ty::Int => func.emit("call $rt_int"),
                 Ty::Num => {
                     self.use_str_fn("$num_print");
@@ -1281,18 +1307,17 @@ impl<'a> Compiler<'a> {
                 Ty::Bool => func.emit("call $rt_bool"),
                 Ty::Str => func.emit("call $str_print"),
                 Ty::Union(u) => self.print_union(func, arg.span(), u)?,
-                _ => {
-                    return self.err(
-                        arg.span(),
-                        "only numbers, booleans and string literals can be printed yet",
-                    );
-                }
+                _ => return self.unprintable(arg.span()),
             }
         }
         func.emit("i32.const 10");
         func.emit("call $rt_ch");
         func.emit("call $rt_flush");
         Ok(())
+    }
+
+    fn unprintable<T>(&self, span: Span) -> R<T> {
+        self.err(span, "only numbers, booleans and string literals can be printed yet")
     }
 
     fn expr(&mut self, func: &mut Func, e: &ast::Expr) -> R<Ty> {
@@ -2092,6 +2117,33 @@ impl Compiler<'_> {
         out.push_str(")\n");
         out
     }
+}
+
+fn is_str_lit(e: &ast::Expr) -> bool {
+    matches!(e, ast::Expr::Lit(ast::Lit::Str(_)))
+}
+
+/// Whether evaluating `e` may call something or assign to a variable.
+fn runs_code(e: &ast::Expr) -> bool {
+    #[derive(Default)]
+    struct Runs(bool);
+    impl swc_ecma_visit::Visit for Runs {
+        fn visit_call_expr(&mut self, _: &ast::CallExpr) {
+            self.0 = true;
+        }
+        fn visit_new_expr(&mut self, _: &ast::NewExpr) {
+            self.0 = true;
+        }
+        fn visit_assign_expr(&mut self, _: &ast::AssignExpr) {
+            self.0 = true;
+        }
+        fn visit_update_expr(&mut self, _: &ast::UpdateExpr) {
+            self.0 = true;
+        }
+    }
+    let mut runs = Runs::default();
+    swc_ecma_visit::VisitWith::visit_with(e, &mut runs);
+    runs.0
 }
 
 #[cfg(test)]
