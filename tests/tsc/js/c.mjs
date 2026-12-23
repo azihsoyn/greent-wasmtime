@@ -1,0 +1,1 @@
+export function add(a, b = 1) { return a + b; } export class Base { constructor() { this.id = Base.next++; } static next = 1; hello() { return "base " + this.id; } } export const nums = [1, 2, 3]; export default function (x) { return x * 3; } export const handlers = []; export function on(f) { handlers.push(f); } export function fire(...a) { for (const h of handlers) h(...a); }

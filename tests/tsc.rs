@@ -733,6 +733,36 @@ fn js_numbers_matches_node() {
     run_file("js-numbers", "js");
 }
 
+/// JavaScript: classes, functions and values that other files export.
+#[test]
+fn js_modules_matches_node() {
+    run_file("js-modules", "js");
+}
+
+/// JavaScript: files that import each other, with the same names in them.
+#[test]
+fn js_cycles_matches_node() {
+    run_file("js-cycles", "js");
+}
+
+/// JavaScript: a file of TypeScript that changes what files of JavaScript made.
+#[test]
+fn js_with_ts_matches_node() {
+    run_file("js-with-ts", "js");
+}
+
+/// JavaScript: `console.log` as a value, and patterns that ask for more than there is.
+#[test]
+fn js_console_values_matches_node() {
+    run_file("js-console-values", "js");
+}
+
+/// Functions with rest parameters where the type has none.
+#[test]
+fn rest_closures_match_node() {
+    run("rest-closures");
+}
+
 /// Storing to the `length` of an array.
 #[test]
 fn array_length_matches_node() {

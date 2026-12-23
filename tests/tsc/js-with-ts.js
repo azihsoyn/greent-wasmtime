@@ -1,0 +1,1 @@
+import { change, viaTs } from "./js/use.ts"; import { nums, Base } from "./js/c.mjs"; const own = [1, 2]; change(own); console.log(own, nums, own[2] + 1); const [s, b] = viaTs(); console.log(s, b.id, new Base().id, b instanceof Base);

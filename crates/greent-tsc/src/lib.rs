@@ -225,6 +225,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) 
             copies: false,
             in_javascript: false,
             javascript: needs.javascript.clone(),
+            own: needs.own.clone(),
             dynamic: Default::default(),
             loose: false,
             workers: 0,
@@ -419,6 +420,8 @@ struct Compiler<'a> {
     /// Where the files of JavaScript are, and whether what is being compiled
     /// is in one.
     javascript: Vec<Span>,
+    /// `Needs::own`.
+    own: HashMap<String, String>,
     in_javascript: bool,
     dynamic: dynamic::Dynamic,
     /// Whether a literal of an `any` can get other properties later.
@@ -1411,7 +1414,11 @@ impl<'a> Compiler<'a> {
                         if leaves_int(ret, ty) {
                             self.spec.num_returns.insert(func.name.clone());
                         }
-                        self.coerce(func, e.span(), ret, ty)?;
+                        if ty == Ty::Void && self.takes_undefined(ret) {
+                            func.emit(self.undefined_of(ret));
+                        } else {
+                            self.coerce(func, e.span(), ret, ty)?;
+                        }
                     }
                     _ => {
                         return self.err(

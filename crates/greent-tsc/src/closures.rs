@@ -328,6 +328,11 @@ impl<'a> Compiler<'a> {
     /// An arrow function or function expression, typed by its annotations
     /// or, where they are left out, by `hint`.
     pub(super) fn closure(&mut self, func: &mut Func, e: &ast::Expr, hint: Option<Ty>) -> R<Ty> {
+        if let Some(Ty::Fn(f)) = hint {
+            if let Some(fixed) = self.without_rest(e, f) {
+                return self.closure(func, &fixed, hint);
+            }
+        }
         let (span, pats, body, ret_ann): (Span, Vec<&ast::Pat>, Body, _) = match e {
             ast::Expr::Arrow(a) => {
                 if a.is_async {
