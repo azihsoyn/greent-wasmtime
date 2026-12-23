@@ -52,7 +52,7 @@ jobs:
       fail-fast: false
       matrix:
         # Several runners, so both CPU kinds (Neoverse-N2 and V3) are likely to show up.
-        n: [1, 2, 3, 4]
+        n: [1, 2, 3, 4, 5, 6, 7, 8]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 120
     env:
@@ -84,15 +84,17 @@ jobs:
         if: steps.cpu.outputs.v3 == 'true'
         run: |
           git submodule update --init --depth 1 vendor/wasmtime-src
-          git -C vendor/wasmtime-src fetch -q --depth 1 origin 91ad7da978f8c34d71a529d5a62612ca244b84b2
-          git -C vendor/wasmtime-src checkout -q 91ad7da978f8c34d71a529d5a62612ca244b84b2
+          git -C vendor/wasmtime-src fetch -q --depth 1 origin c121027a885c2ba8326fd0b42a5a3f59026bdfb3
+          git -C vendor/wasmtime-src checkout -q c121027a885c2ba8326fd0b42a5a3f59026bdfb3
           git -C vendor/wasmtime-src apply ../../exp/gap-fit.patch
-          git -C vendor/wasmtime-src apply ../../exp/hashset.patch
 
       - name: Build the runners
         if: steps.cpu.outputs.v3 == 'true'
         run: |
           (cd exp/sg && cargo build --release --locked)
+
+      - name: Wasmer
+        run: bash exp/wasmer/setup.sh
 
       - name: Profile
         if: steps.cpu.outputs.v3 == 'true'
@@ -106,15 +108,16 @@ jobs:
           export SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass"
           mkdir -p "$RUNNER_TEMP/prof"
           lscpu | grep 'Model name' | tee "$RUNNER_TEMP/prof/cpu.txt"
-          # java-navier-stokes: why the shorter loop is slower on Neoverse-N2.
-          w=java-navier-stokes/java-navier-stokes
-          if lscpu | grep -q V3; then cpu=neoverse_v3; else cpu=neoverse_n2; fi
-          off="\"SG_CPU\": \"$cpu\""
-          for k in EARLY_USES BACK_BRANCH REGALLOC_TRIM KEEP_IN_LOOP THREAD_SELECT; do off="$off, \"GREENT_CRANELIFT_$k\": \"0\""; done
-          export VARIANTS="{\"off\": {$off}, \"trim\": {${off/REGALLOC_TRIM\": \"0/REGALLOC_TRIM\": \"1}}}"
-          echo "$VARIANTS"
-          # The N2 runners have no hardware counters, so sample on a timer.
-          OUT="$RUNNER_TEMP/prof/clock" RUNS=1500 PERF_EVENT="-F 20000 -e cpu-clock:u" python3 exp/prof.py "$w.wasm" | tee "$RUNNER_TEMP/prof/clock.log"
+          # switch: a jump through a table of 4096 targets, where Wasmer is faster.
+          w=shootout/shootout-switch.wasm
+          if lscpu | grep -q V3; then export SG_CPU=neoverse_v3; else export SG_CPU=neoverse_n2; fi
+          OUT="$RUNNER_TEMP/prof/clock" RUNS=1500 PERF_EVENT="-F 20000 -e cpu-clock:u" python3 exp/prof.py "$w" | tee "$RUNNER_TEMP/prof/clock.log"
+          mkdir -p "$RUNNER_TEMP/prof/wasmer"
+          "$WASMER/bin/wasmer" compile --llvm --disable-non-volatile-memops --compiler-debug-dir "$RUNNER_TEMP/prof/wasmer" \
+            "$SIGHTGLASS/benchmarks/$w" -o "$RUNNER_TEMP/x.wasmu"
+          tar cf "$RUNNER_TEMP/prof/wasmer.tar" -C "$RUNNER_TEMP/prof" wasmer
+          # Only the V3 runners count hardware events.
+          if lscpu | grep -q V3; then ROUNDS=30 python3 exp/counters.py "$w" | tee "$RUNNER_TEMP/prof/counters.log"; fi
 
       - if: steps.cpu.outputs.v3 == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -123,6 +126,7 @@ jobs:
           path: |
             ${{ runner.temp }}/prof/*.txt
             ${{ runner.temp }}/prof/*.log
+            ${{ runner.temp }}/prof/*.tar
             ${{ runner.temp }}/prof/**/*.txt
           retention-days: 7
 
