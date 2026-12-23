@@ -1,0 +1,247 @@
+//! `this` of functions in JavaScript that are no methods of a class. The
+//! caller leaves it in the variable `__this` of the library, but only if the
+//! function takes it (`__giveThis`), and the function takes it first of all:
+//! `const %this = __takeThis()`. Methods of an object literal know their
+//! object, and are only rewritten if they can become methods of another.
+
+use std::collections::HashSet;
+
+use swc_common::{BytePos, Span};
+use swc_ecma_ast as ast;
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
+
+/// In the number of a function in `names.rs`: it takes its `this`.
+pub(super) const TAKES: usize = 4 << 16;
+
+/// Where the functions are that the compiler makes around others, which take
+/// a `this` to pass it on.
+pub(super) const AROUND: Span = Span { lo: BytePos(u32::MAX - 9), hi: BytePos(u32::MAX - 9) };
+
+const NAME: &str = "%this";
+
+/// What a program does with methods.
+#[derive(Default)]
+struct Uses {
+    /// The names of properties that are read and not called.
+    values: HashSet<String>,
+    /// Variables whose properties are copied to other objects, and whether
+    /// those of other values are.
+    copied: HashSet<String>,
+    others: bool,
+    /// Whether it goes through the keys of objects, which can copy any of
+    /// them.
+    keys: bool,
+    /// Functions that are declared, with and without a `this`.
+    with: HashSet<String>,
+    without: HashSet<String>,
+}
+
+impl Uses {
+    fn copies(&mut self, e: &ast::Expr) {
+        match super::strip(e) {
+            ast::Expr::Ident(i) => _ = self.copied.insert(i.sym.to_string()),
+            ast::Expr::Object(_) | ast::Expr::Lit(_) => {}
+            _ => self.others = true,
+        }
+    }
+}
+
+impl Visit for Uses {
+    fn visit_callee(&mut self, c: &ast::Callee) {
+        match c {
+            ast::Callee::Expr(f) => match &**f {
+                ast::Expr::Member(m) => {
+                    m.obj.visit_with(self);
+                    if let ast::MemberProp::Computed(c) = &m.prop {
+                        c.visit_with(self);
+                    }
+                }
+                f => f.visit_with(self),
+            },
+            c => c.visit_children_with(self),
+        }
+    }
+    fn visit_member_prop(&mut self, p: &ast::MemberProp) {
+        if let ast::MemberProp::Ident(i) = p {
+            self.values.insert(i.sym.to_string());
+        }
+        p.visit_children_with(self);
+    }
+    // What is stored in is not read.
+    fn visit_simple_assign_target(&mut self, t: &ast::SimpleAssignTarget) {
+        match t {
+            ast::SimpleAssignTarget::Member(m) => {
+                m.obj.visit_with(self);
+                if let ast::MemberProp::Computed(c) = &m.prop {
+                    c.visit_with(self);
+                }
+            }
+            t => t.visit_children_with(self),
+        }
+    }
+    fn visit_object_pat_prop(&mut self, p: &ast::ObjectPatProp) {
+        match p {
+            ast::ObjectPatProp::Assign(a) => _ = self.values.insert(a.key.id.sym.to_string()),
+            ast::ObjectPatProp::KeyValue(kv) => self.values.extend(super::objects::prop_name(&kv.key)),
+            ast::ObjectPatProp::Rest(_) => {}
+        }
+        p.visit_children_with(self);
+    }
+    fn visit_spread_element(&mut self, s: &ast::SpreadElement) {
+        self.copies(&s.expr);
+        s.visit_children_with(self);
+    }
+    fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        if ["assign", "create", "setPrototypeOf"].iter().any(|n| super::is_member(&c.callee, "Object", n)) {
+            c.args.iter().for_each(|a| self.copies(&a.expr));
+        }
+        self.keys |= ["keys", "entries", "getOwnPropertyNames"].iter().any(|n| super::is_member(&c.callee, "Object", n));
+        c.visit_children_with(self);
+    }
+    fn visit_for_in_stmt(&mut self, s: &ast::ForInStmt) {
+        self.keys = true;
+        s.visit_children_with(self);
+    }
+    fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
+        let to = if takes(&f.function) { &mut self.with } else { &mut self.without };
+        to.insert(f.ident.sym.to_string());
+        f.visit_children_with(self);
+    }
+}
+
+/// `this`, but not that of functions inside.
+struct Found(bool);
+
+impl Visit for Found {
+    fn visit_this_expr(&mut self, _: &ast::ThisExpr) {
+        self.0 = true;
+    }
+    fn visit_function(&mut self, _: &ast::Function) {}
+    fn visit_class(&mut self, _: &ast::Class) {}
+}
+
+fn takes(f: &ast::Function) -> bool {
+    let mut found = Found(false);
+    f.body.visit_with(&mut found);
+    // The body of a generator only starts at its first `next()`.
+    found.0 && !f.is_generator
+}
+
+struct Named;
+
+impl VisitMut for Named {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        match e {
+            ast::Expr::This(t) => *e = ident(NAME, t.span),
+            e => e.visit_mut_children_with(self),
+        }
+    }
+    fn visit_mut_function(&mut self, _: &mut ast::Function) {}
+    fn visit_mut_class(&mut self, _: &mut ast::Class) {}
+}
+
+fn ident(name: &str, span: Span) -> ast::Expr {
+    ast::Expr::Ident(ast::Ident::new_no_ctxt(name.into(), span))
+}
+
+pub(super) fn call(name: &str, args: Vec<ast::Expr>, span: Span) -> ast::Expr {
+    let args = args.into_iter().map(|e| ast::ExprOrSpread { spread: None, expr: Box::new(e) }).collect();
+    ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(ident(name, span))), args, ..Default::default() })
+}
+
+pub(super) struct Taken {
+    uses: Uses,
+    /// Where the functions that take a `this` start.
+    pub(super) at: HashSet<u32>,
+}
+
+impl Taken {
+    fn function(&mut self, f: &mut ast::Function) {
+        if !takes(f) {
+            return;
+        }
+        let span = f.span;
+        self.at.insert(span.lo.0);
+        let Some(body) = &mut f.body else { return };
+        body.stmts.visit_mut_with(&mut Named);
+        let name = ast::Pat::Ident(ast::Ident::new_no_ctxt(NAME.into(), span).into());
+        let d = ast::VarDeclarator { span, name, init: Some(Box::new(call("__takeThis", Vec::new(), span))), definite: false };
+        let v = ast::VarDecl { span, kind: ast::VarDeclKind::Const, decls: vec![d], ..Default::default() };
+        body.stmts.insert(0, ast::Stmt::Decl(ast::Decl::Var(Box::new(v))));
+    }
+
+    /// The methods of an object literal, the value of `name` if it has one.
+    fn literal(&mut self, o: &mut ast::ObjectLit, name: Option<&str>) {
+        let copied = match name {
+            Some(n) => self.uses.copied.contains(n),
+            None => self.uses.others || !self.uses.copied.is_empty(),
+        };
+        let read = |k: &ast::PropName| super::objects::prop_name(k).is_none_or(|k| self.uses.values.contains(&k));
+        let loose = copied
+            || self.uses.keys
+            || o.props.iter().any(|p| match p {
+                ast::PropOrSpread::Prop(p) => match &**p {
+                    ast::Prop::Method(m) => takes(&m.function) && read(&m.key),
+                    ast::Prop::KeyValue(kv) => matches!(&*kv.value, ast::Expr::Fn(f) if takes(&f.function)) && read(&kv.key),
+                    _ => false,
+                },
+                _ => false,
+            });
+        for p in &mut o.props {
+            let ast::PropOrSpread::Prop(p) = p else { continue };
+            match &mut **p {
+                ast::Prop::Method(m) if loose => self.function(&mut m.function),
+                ast::Prop::KeyValue(kv) => {
+                    if let (false, ast::Expr::Fn(f)) = (loose, &mut *kv.value) {
+                        // It knows its object.
+                        f.function.visit_mut_children_with(self);
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            p.visit_mut_children_with(self);
+        }
+    }
+
+    /// Whether some function of the program takes a `this`.
+    pub(super) fn any(&self) -> bool {
+        !self.at.is_empty()
+    }
+
+    /// Whether `f` is the name of a function that has no `this`.
+    pub(super) fn without(&self, f: &ast::Expr) -> bool {
+        matches!(f, ast::Expr::Ident(i) if self.uses.without.contains(&*i.sym) && !self.uses.with.contains(&*i.sym))
+    }
+}
+
+impl VisitMut for Taken {
+    fn visit_mut_fn_decl(&mut self, f: &mut ast::FnDecl) {
+        f.function.visit_mut_children_with(self);
+        self.function(&mut f.function);
+    }
+    fn visit_mut_fn_expr(&mut self, f: &mut ast::FnExpr) {
+        f.function.visit_mut_children_with(self);
+        self.function(&mut f.function);
+    }
+    fn visit_mut_var_declarator(&mut self, d: &mut ast::VarDeclarator) {
+        if let (ast::Pat::Ident(i), Some(init)) = (&d.name, &mut d.init) {
+            if let ast::Expr::Object(o) = &mut **init {
+                return self.literal(o, Some(&i.id.sym));
+            }
+        }
+        d.visit_mut_children_with(self);
+    }
+    fn visit_mut_object_lit(&mut self, o: &mut ast::ObjectLit) {
+        self.literal(o, None);
+    }
+}
+
+/// Rewrites the functions of the files.
+pub(super) fn take(files: &mut [Vec<ast::Stmt>]) -> Taken {
+    let mut uses = Uses::default();
+    files.iter().for_each(|f| f.visit_with(&mut uses));
+    let mut taken = Taken { uses, at: HashSet::new() };
+    files.iter_mut().for_each(|f| f.visit_mut_with(&mut taken));
+    taken
+}

@@ -560,7 +560,25 @@ impl Joiner<'_> {
     /// Adds the types to the files of JavaScript, and simplifies them as
     /// `parse` does the others.
     fn typed(&self, scripts: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<String>>) -> R<()> {
-        super::untyped::add_types(scripts, outside);
+        let taken = super::untyped::add_types(scripts, outside);
+        if !taken.is_empty() {
+            let mut functions = self.functions.borrow_mut();
+            let mut names = Vec::new();
+            for s in scripts.iter().flatten() {
+                if let ast::Stmt::Decl(ast::Decl::Fn(f)) = s {
+                    if taken.contains(&f.function.span.lo.0) {
+                        names.push(f.ident.sym.to_string());
+                    }
+                }
+            }
+            for name in names {
+                *functions.1.entry(name).or_default() |= super::this::TAKES;
+            }
+            for at in taken {
+                functions.0.entry(at).or_default().1 |= super::this::TAKES;
+            }
+            functions.0.insert(super::this::AROUND.lo.0, (String::new(), super::this::TAKES));
+        }
         let mut simpler = desugar::File::last();
         let mut generators = resume::Rewrite::default();
         for s in scripts {

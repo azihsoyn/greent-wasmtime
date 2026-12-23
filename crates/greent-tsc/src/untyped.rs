@@ -45,14 +45,15 @@ pub(super) fn stores(c: &ast::Class, name: &str) -> bool {
 
 /// Adds the types to the statements of all files of JavaScript. For
 /// `outside`, see `infer`.
-pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<String>>) {
+pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<String>>) -> HashSet<u32> {
     // A program can have methods with these names.
     let mut own = Own(HashSet::new());
     files.iter().for_each(|f| f.visit_with(&mut own));
     let mut extended = Extended(HashSet::new());
     files.iter_mut().for_each(super::prototypes::classes);
     files.iter().for_each(|f| f.visit_with(&mut extended));
-    files.iter_mut().for_each(|f| f.visit_mut_with(&mut Plainer { own: own.0.clone(), extended: extended.0.clone() }));
+    let mut plainer = Plainer { own: own.0, extended: extended.0, this: super::this::take(files) };
+    files.iter_mut().for_each(|f| f.visit_mut_with(&mut plainer));
     let infer = infer::infer(files, outside);
     let top = files.iter().flatten().filter_map(|s| match s {
         ast::Stmt::Decl(ast::Decl::Class(c)) => Some(c.ident.sym.to_string()),
@@ -71,6 +72,7 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     if let Some(f) = files.first_mut() {
         f.extend(shapes);
     }
+    plainer.this.at
 }
 
 /// The names of the `var`s of `stmts`, a file of JavaScript, which are at its
@@ -874,6 +876,7 @@ struct Plainer {
     own: HashSet<String>,
     /// The names of the classes that others extend.
     extended: HashSet<String>,
+    this: super::this::Taken,
 }
 
 /// Finds the names that a program declares, also those of members.
@@ -1082,6 +1085,23 @@ impl Plainer {
                 return Some(ast::Expr::Call(ast::CallExpr { span: c.span, callee: ast::Callee::Expr(Box::new(callee)), args, ..Default::default() }));
             }
         }
+        let same = matches!(&*m.obj, ast::Expr::Member(f) if plain(&f.obj) && this.is_some_and(|t| same_name(t, &f.obj)));
+        if self.this.any() && !same && self.takes(&m.obj).is_none() && !self.this.without(&m.obj) {
+            // The function may take its `this`.
+            let span = c.span;
+            let mut args = c.args.iter().map(|a| (*a.expr).clone());
+            let this = args.next().unwrap_or_else(|| ast::Expr::Ident(ast::Ident::new_no_ctxt("undefined".into(), span)));
+            let array = |all: Vec<ast::Expr>| {
+                let elems = all.into_iter().map(|e| Some(ast::ExprOrSpread { spread: None, expr: Box::new(e) })).collect();
+                ast::Expr::Array(ast::ArrayLit { span, elems })
+            };
+            let (name, args) = match how {
+                "call" => ("__callThis", array(args.collect())),
+                "apply" => ("__callThis", args.next().map_or(array(Vec::new()), |list| super::this::call("__itemsOf", vec![list], m.span))),
+                _ => ("__bindThis", array(args.collect())),
+            };
+            return Some(super::this::call(name, vec![(*m.obj).clone(), this, args], span));
+        }
         let fits = match &*m.obj {
             ast::Expr::Ident(_) => this.is_none_or(|t| plain(t) || matches!(t, ast::Expr::Lit(_))),
             f if self.takes(f).is_some() => true,
@@ -1115,7 +1135,7 @@ impl Plainer {
 }
 
 /// Whether `e` can be computed twice.
-fn plain(e: &ast::Expr) -> bool {
+pub(super) fn plain(e: &ast::Expr) -> bool {
     match e {
         ast::Expr::Ident(_) | ast::Expr::This(_) => true,
         ast::Expr::Member(m) => plain(&m.obj) && matches!(m.prop, ast::MemberProp::Ident(_) | ast::MemberProp::PrivateName(_)),
@@ -1163,6 +1183,22 @@ impl VisitMut for Plainer {
     }
 
     fn visit_mut_callee(&mut self, c: &mut ast::Callee) {
+        // `x["name"](a)` as `x.name(a)`.
+        if let ast::Callee::Expr(f) = c {
+            if let ast::Expr::Member(m) = &mut **f {
+                let name = match &m.prop {
+                    ast::MemberProp::Computed(k) => match &*k.expr {
+                        ast::Expr::Lit(ast::Lit::Str(s)) => Some(s.value.to_string_lossy().into_owned()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let plain = |n: &String| n.starts_with(|c: char| c.is_alphabetic() || c == '_' || c == '$') && n.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$');
+                if let Some(name) = name.filter(plain) {
+                    m.prop = ast::MemberProp::Ident(ast::IdentName::new(name.into(), m.prop.span()));
+                }
+            }
+        }
         if !matches!(c, ast::Callee::Expr(f) if super::desugar::is_console(f) || self.takes(f).is_some()) {
             c.visit_mut_children_with(self);
         }
@@ -1299,6 +1335,15 @@ impl VisitMut for Plainer {
             return;
         }
         let ast::Expr::Call(c) = e else { return };
+        // `xs.forEach(f, t)`: `f` gets `t` as its `this`.
+        if let (true, ast::Callee::Expr(f), [_, _]) = (self.this.any(), &c.callee, &c.args[..]) {
+            let each = |m: &ast::MemberExpr| matches!(member_prop(m), "forEach" | "map" | "filter" | "some" | "every" | "find" | "findIndex" | "flatMap") && !self.own.contains(member_prop(m));
+            if matches!(&**f, ast::Expr::Member(m) if each(m)) && !matches!(&*c.args[0].expr, ast::Expr::Arrow(_)) {
+                let (this, span) = (*c.args.pop().expect("two").expr, c.span);
+                let f = &mut c.args[0].expr;
+                **f = super::this::call("__bindThis", vec![(**f).clone(), this, ast::Expr::Array(ast::ArrayLit { span, elems: Vec::new() })], f.span());
+            }
+        }
         // `s.replace(x, f)` puts what `f` gives there as a string.
         if let (ast::Callee::Expr(f), [_, by]) = (&c.callee, &mut c.args[..]) {
             if matches!(&**f, ast::Expr::Member(m) if matches!(member_prop(m), "replace" | "replaceAll")) {

@@ -212,11 +212,14 @@ impl<'a> Compiler<'a> {
             _ => None,
         };
         let given = |i: usize| element.filter(|_| i >= last).or(want.params.get(i).copied());
-        let params = got.params.iter().enumerate().all(|(i, t)| match &given(i) {
+        // It takes the others in its rest parameter.
+        let gathers = got.rest && !want.rest;
+        let gathered = |i: usize, t: &Ty| gathers && i + 1 == got.params.len() && matches!(t, Ty::Arr(k) if want.params.iter().skip(i).all(|w| self.assignable(self.elem(*k), *w)));
+        let params = got.params.iter().enumerate().all(|(i, t)| gathered(i, t) || match &given(i) {
             Some(w) => self.assignable(*t, *w) || self.assignable(*w, *t),
             None => self.takes_undefined(*t),
         });
-        params && (want.rest || !got.rest) && (want.ret == Ty::Void || self.assignable(want.ret, got.ret) || (got.ret == Ty::Void && self.takes_undefined(want.ret)))
+        params && (want.ret == Ty::Void || self.assignable(want.ret, got.ret) || (got.ret == Ty::Void && self.takes_undefined(want.ret)))
     }
 
     /// Whether a `got` is a `want` as it is, when it can be assigned to one.
@@ -252,6 +255,20 @@ impl<'a> Compiler<'a> {
             let _ = writeln!(out, "\n(local $f (ref null $FN{g}))\nlocal.get $env\nref.cast (ref $AD_{w}_{g})\nstruct.get $AD_{w}_{g} 1\nlocal.tee $f");
             let one_by_one = want.rest && !got.rest;
             for (i, t) in got.params.iter().enumerate() {
+                if let (true, false, Ty::Arr(k)) = (got.rest && i + 1 == got.params.len(), want.rest, *t) {
+                    let (e, n) = (self.elem(k), want.params.len().saturating_sub(i));
+                    for (j, p) in want.params.iter().enumerate().skip(i) {
+                        if self.assignable(e, *p) {
+                            self.flow(e, *p);
+                        }
+                        let _ = write!(out, "local.get $a{j}\n{}", self.convert(*p, e));
+                    }
+                    let _ = writeln!(out, "array.new_fixed $A{k} {n}");
+                    if self.grows(k) {
+                        let _ = writeln!(out, "i32.const {n}\n{}", self.new_growing(k));
+                    }
+                    continue;
+                }
                 match want.params.get(i) {
                     _ if one_by_one && i + 1 >= want.params.len() => {
                         // From the array of the rest parameter.
@@ -703,6 +720,7 @@ impl<'a> Compiler<'a> {
     /// Calls the closure of type `$FN{f}` whose code (pushing it) is `callee`.
     pub(super) fn call_closure(&mut self, func: &mut Func, span: Span, f: usize, callee: &str, args: &[ast::ExprOrSpread]) -> R<Ty> {
         let sig = self.sig_of(f);
+        let this = func.this_given.take();
         let args = &self.arguments(func, args, &sig.params, sig.rest)?[..];
         let least = sig.params.iter().rposition(|t| !self.takes_undefined(*t)).map_or(0, |i| i + 1);
         let args = &self.fitting(func, args, sig.params.len())?[..];
@@ -723,6 +741,9 @@ impl<'a> Compiler<'a> {
             }
             let got = self.expr_hint(func, &a.expr, Some(*want))?;
             self.pass(func, a.span(), *want, got)?;
+        }
+        if let Some(this) = this {
+            self.give_this(func, span, this, &t, Ty::Fn(f))?;
         }
         func.emit(&format!("local.get {t}\nstruct.get $FN{f} 0\ncall_indirect $fns (type $FT{f})"));
         self.impure(func);

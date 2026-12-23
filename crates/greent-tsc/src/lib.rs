@@ -63,6 +63,7 @@ mod strings;
 mod system;
 mod takes;
 mod threads;
+mod this;
 mod typed;
 mod dynamic;
 mod unions;
@@ -540,6 +541,9 @@ struct Func {
     hint: Option<Ty>,
     /// The next method call is one of `a.pop()!`.
     non_null: bool,
+    /// The variable with the object whose field the next function is read
+    /// from, its `this`.
+    this_given: Option<(String, Ty)>,
     raw: bool,
     /// What the next read of a key or an element gives if it is not there
     /// (`records.rs`), and the variables that are tested for that.
@@ -588,6 +592,7 @@ impl Func {
             literal_this: None,
             hint: None,
             non_null: false,
+            this_given: None,
             raw: false,
             opt: 0,
             missing: Default::default(),
@@ -2253,6 +2258,10 @@ impl<'a> Compiler<'a> {
                     && !self.globals.contains_key(&*i.sym)
                     && self.fns.contains_key(&*i.sym) =>
             {
+                if let Some(&f) = self.decls.get(&*i.sym) {
+                    // Inside the function itself, the next compile knows.
+                    let _ = self.infer_fn(&i.sym, f);
+                }
                 Ok(self.fn_value(func, &i.sym))
             }
             E::Arrow(_) | E::Fn(_) => self.closure(func, e, None),
@@ -3072,6 +3081,9 @@ impl<'a> Compiler<'a> {
             return Ok(ty);
         }
         if let ast::Expr::Member(m @ ast::MemberExpr { prop: ast::MemberProp::Ident(_), .. }) = &**callee {
+            return self.method_call(func, c, m);
+        }
+        if let (ast::Expr::Member(m @ ast::MemberExpr { prop: ast::MemberProp::Computed(_), .. }), true) = (&**callee, self.takes_this()) {
             return self.method_call(func, c, m);
         }
         if let ast::Expr::SuperProp(s) = &**callee {
