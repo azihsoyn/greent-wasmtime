@@ -375,7 +375,7 @@ impl<'a> Compiler<'a> {
                 (None, Some(h)) if k < h.params.len() => h.params[k],
                 _ => match any {
                     Some(t) => t,
-                    None if self.javascript => self.unknown(),
+                    None if self.in_javascript => self.unknown(),
                     None => return self.err(p.span(), format!("`{name}` needs a type")),
                 },
             };

@@ -62,6 +62,7 @@ mod threads;
 mod typed;
 mod dynamic;
 mod unions;
+mod infer;
 mod untyped;
 mod values;
 mod views;
@@ -219,7 +220,8 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) 
             hashes: false,
             views: false,
             copies: false,
-            javascript: needs.javascript,
+            in_javascript: false,
+            javascript: needs.javascript.clone(),
             dynamic: Default::default(),
             loose: false,
             workers: 0,
@@ -411,7 +413,10 @@ struct Compiler<'a> {
     views: bool,
     /// Whether `structuredClone` is used.
     copies: bool,
-    javascript: bool,
+    /// Where the files of JavaScript are, and whether what is being compiled
+    /// is in one.
+    javascript: Vec<Span>,
+    in_javascript: bool,
     dynamic: dynamic::Dynamic,
     /// Whether a literal of an `any` can get other properties later.
     loose: bool,
@@ -732,6 +737,7 @@ impl<'a> Compiler<'a> {
                                 if !self.assigned_inside.contains(&name) {
                                     self.narrow_stored(&mut start, format!("$g_{name}"), ty, got);
                                 }
+                                self.enter(d.span);
                                 self.coerce(&mut start, init.span(), ty, got)?;
                                 ty
                             }
@@ -1273,7 +1279,23 @@ impl<'a> Compiler<'a> {
         func.emit("if\nthrow $int_overflow\nend\nlocal.get $t64\ni32.wrap_i64");
     }
 
+    /// Notes which kind of file `span` is in, and gives what it was before.
+    fn enter(&mut self, span: Span) -> bool {
+        let before = self.in_javascript;
+        if !self.javascript.is_empty() && !span.is_dummy() {
+            self.in_javascript = self.javascript.iter().any(|f| f.contains(span));
+        }
+        before
+    }
+
     fn stmt(&mut self, func: &mut Func, s: &ast::Stmt) -> R<()> {
+        let before = self.enter(s.span());
+        let r = self.stmt_in(func, s);
+        self.in_javascript = before;
+        r
+    }
+
+    fn stmt_in(&mut self, func: &mut Func, s: &ast::Stmt) -> R<()> {
         use ast::Stmt as S;
         match s {
             S::Empty(_) => {}
@@ -1577,6 +1599,13 @@ impl<'a> Compiler<'a> {
 
     /// An expression evaluated for its effect.
     fn effect(&mut self, func: &mut Func, e: &ast::Expr) -> R<()> {
+        let before = self.enter(e.span());
+        let r = self.effect_in(func, e);
+        self.in_javascript = before;
+        r
+    }
+
+    fn effect_in(&mut self, func: &mut Func, e: &ast::Expr) -> R<()> {
         if Self::suspend(func, e) {
             return Ok(());
         }
@@ -2101,6 +2130,18 @@ impl<'a> Compiler<'a> {
     }
 
     fn expr(&mut self, func: &mut Func, e: &ast::Expr) -> R<Ty> {
+        let before = self.enter(e.span());
+        let mut r = self.expr_in(func, e);
+        // The value of a function that returns none.
+        if matches!((&r, strip(e)), (Ok(Ty::Void), ast::Expr::Call(_))) && self.loose_arrays(func) {
+            func.emit("global.get $undef");
+            r = Ok(Ty::Undef);
+        }
+        self.in_javascript = before;
+        r
+    }
+
+    fn expr_in(&mut self, func: &mut Func, e: &ast::Expr) -> R<Ty> {
         use ast::Expr as E;
         match e {
             E::Lit(ast::Lit::Num(n)) => Ok(Self::number(func, n.value)),
@@ -2344,7 +2385,7 @@ impl<'a> Compiler<'a> {
             return self.string_add(func, span, l, r, code);
         }
         let mut l = l;
-        if self.is_unknown(l) || self.is_unknown(r) || (self.javascript && !(l.numeric() && r.numeric())) {
+        if self.is_unknown(l) || self.is_unknown(r) || (self.loose_arrays(func) && !(l.numeric() && r.numeric())) {
             if op == B::Add {
                 return self.dynamic_call(func, span, "__plus", l, (r, code), None);
             }

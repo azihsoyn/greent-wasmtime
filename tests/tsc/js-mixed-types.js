@@ -1,0 +1,12 @@
+function id(x) { return x; } console.log(id(1), id("a"), id(null));
+function add(a, b) { return a + b; } console.log(add(1, 2)); const o = { f: add }; console.log(o.f("x", 1)); console.log([1, 2].reduce(add), ["p", "q"].reduce(add));
+function one(a) { return a * 2; } const g = one; console.log(g("4"), one(3));
+let v = 1; function setV() { v = "s"; } console.log(v + 1); setV(); console.log(v + 1);
+class P { constructor() { this.n = 1; } } const p = new P(); const q = p; q.n = "str"; console.log(p.n + 1);
+const p2 = new P(); const any = [p2][0]; any.n = "dyn"; console.log(p2.n); const key = "n"; const p3 = new P(); p3[key] = true; console.log(p3.n);
+const p4 = new P(); Object.assign(p4, { n: [1] }); console.log(p4.n);
+class Q { constructor() { this.show(); this.z = 5; } show() { console.log(this.z); } } new Q();
+class A1 { m(x) { return x + 1; } } class B1 extends A1 { m(x) { return x + "!"; } } for (const a of [new A1(), new B1()]) console.log(a.m(1)); function call(a) { return a.m(2); } console.log(call(new A1()), call(new B1()));
+function maybe(x) { if (x > 1) return x; } console.log(maybe(1), maybe(2)); function miss(a, b) { return b; } console.log(miss(1));
+var u; console.log(u); u = 3; console.log(u); console.log(w); var w = 2; console.log(w);
+function dflt(a = 1) { return a; } console.log(dflt(), dflt(undefined), dflt("s")); const [d1, d2 = 9] = [1]; console.log(d1, d2);

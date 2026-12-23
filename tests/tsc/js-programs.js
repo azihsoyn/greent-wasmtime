@@ -1,0 +1,9 @@
+class Vec { constructor(x = 0, y = 0) { this.x = x; this.y = y; } static from(a) { return new Vec(a[0], a[1]); } plus(o) { return new Vec(this.x + o.x, this.y + o.y); } get len() { return Math.sqrt(this.x * this.x + this.y * this.y); } toString() { return `(${this.x}, ${this.y})`; } }
+console.log(String(new Vec(1, 2).plus(Vec.from([3, 4]))), new Vec(3, 4).len, `${new Vec()}`, new Vec("a", undefined).plus({ x: 1, y: 2 }).toString());
+class Animal { constructor(name) { this.name = name; } speak() { return this.name + " makes a sound"; } } class Dog extends Animal { constructor(name, age) { super(name); this.age = age; } speak() { return super.speak() + " (woof)"; } }
+const zoo = [new Animal("cat"), new Dog("rex", 3)]; for (const z of zoo) console.log(z.speak(), z.age); function older(d) { d.age++; return d.age; } console.log(older(zoo[1]), older(new Dog("a", 1)), older(new Dog("b", "2")));
+class Counter { constructor() { this.count = 0; this.cb = null; } on(f) { this.cb = f; return this; } hit(x) { this.count += x; if (this.cb) this.cb(this.count); } } const c = new Counter().on((n) => console.log("n", n)); c.hit(1); c.hit(2.5);
+const map = new Map(); function add(k, v) { if (!map.has(k)) map.set(k, []); map.get(k).push(v); } add("a", 1); add("b", "x"); add("a", null); console.log(map);
+class Stack { constructor() { this.items = []; } push(x) { this.items.push(x); } pop() { return this.items.pop(); } get size() { return this.items.length; } } const s = new Stack(); s.push(1); s.push("two"); console.log(s.pop() + 1, s.pop() + 1, s.pop(), s.size);
+function visit(n, d) { if (!n) return d; let m = d; for (const k of n.kids) m = Math.max(m, visit(k, d + 1)); return m; } console.log(visit({ kids: [{ kids: [] }, { kids: [{ kids: [] }] }] }, 0));
+let st = { a: 1 }; const upd = (p) => { st = { ...st, ...p }; }; upd({ b: "x" }); upd({ a: "y" }); console.log(st); const e1 = new Dog("z", 1);

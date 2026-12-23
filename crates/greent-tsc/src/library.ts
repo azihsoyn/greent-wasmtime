@@ -2567,6 +2567,10 @@ function __typeText(x: unknown): string {
   const kind = __kind(x);
   return kind === 0 ? "null" : kind === 1 ? "undefined" : kind === 2 ? "a boolean" : kind === 3 ? "a number" : kind === 4 ? "a string" : kind === 5 ? "a function" : kind === 6 ? "an array" : "an object";
 }
+function __noObject(x: unknown, name: string, sets: boolean): void {
+  const what = x === null ? "null" : "undefined";
+  throw new TypeError(sets ? "Cannot set properties of " + what + " (setting '" + name + "')" : "Cannot read properties of " + what + " (reading '" + name + "')");
+}
 function __notCalled(x: unknown): unknown { throw new TypeError((__kind(x) < 5 ? __text(x) : __typeText(x)) + " is not a function"); }
 function __listOf(x: unknown, name: string): unknown[] {
   if (__kind(x) !== 6) throw new TypeError(name + " is not a function");
