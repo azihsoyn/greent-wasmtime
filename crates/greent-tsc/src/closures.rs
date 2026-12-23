@@ -135,7 +135,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// The cell type for variables of type `ty`.
-    fn box_type(&self, ty: Ty) -> usize {
+    pub(super) fn box_type(&self, ty: Ty) -> usize {
         let mut boxes = self.boxes.borrow_mut();
         match boxes.iter().position(|t| *t == ty) {
             Some(b) => b,

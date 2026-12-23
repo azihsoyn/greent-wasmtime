@@ -155,3 +155,21 @@ fn super_methods_match_node() {
 fn generic_methods_match_node() {
     run("generic-methods");
 }
+
+/// `switch`: jump tables, fall through, `default` anywhere and narrowing.
+#[test]
+fn switch_matches_node() {
+    run("switch");
+}
+
+/// `for...of` over arrays that change and strings, and labels.
+#[test]
+fn for_of_matches_node() {
+    run("for-of");
+}
+
+/// `var`: one variable for the whole function.
+#[test]
+fn var_matches_node() {
+    run("var");
+}

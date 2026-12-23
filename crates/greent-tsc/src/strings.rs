@@ -306,7 +306,7 @@ impl Compiler<'_> {
         }
     }
 
-    fn call_str_fn(&mut self, func: &mut Func, name: &'static str) {
+    pub(super) fn call_str_fn(&mut self, func: &mut Func, name: &'static str) {
         self.use_str_fn(name);
         func.emit(&format!("call {name}"));
     }
@@ -1028,6 +1028,19 @@ const EXTRA: &[(&str, &[&str], &str)] = &[
   (local.set $u (array.new_default $U (local.get $n)))
   (array.copy $U $U (local.get $u) (i32.const 0) (call $str_flat (local.get $s)) (local.get $a) (local.get $n))
   (struct.new $S (local.get $n) (local.get $u) (ref.null none) (ref.null none)))
+"#),
+    ("$str_next", &[], r#"
+;; Where the code point at $i of $s ends: after a surrogate pair, or one unit.
+(func $str_next (param $s (ref null $S)) (param $i i32) (result i32)
+  (local $u (ref null $U))
+  (local.set $u (call $str_flat (local.get $s)))
+  (if (i32.and
+        (i32.eq (i32.and (array.get_u $U (local.get $u) (local.get $i)) (i32.const 0xfc00)) (i32.const 0xd800))
+        (i32.lt_u (i32.add (local.get $i) (i32.const 1)) (struct.get $S 0 (local.get $s))))
+    (then
+      (if (i32.eq (i32.and (array.get_u $U (local.get $u) (i32.add (local.get $i) (i32.const 1))) (i32.const 0xfc00)) (i32.const 0xdc00))
+        (then (return (i32.add (local.get $i) (i32.const 2)))))))
+  (i32.add (local.get $i) (i32.const 1)))
 "#),
     ("$str_rel", &[], r#"
 ;; An index as `slice` takes it: from the end when negative, within [0, $len].

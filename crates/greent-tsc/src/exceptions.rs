@@ -29,6 +29,8 @@ const BY_THROW: i32 = 1;
 const BY_RETURN: i32 = 2;
 const BY_BREAK: i32 = 3;
 const BY_CONTINUE: i32 = 4;
+/// `break` to label number `n` is `BY_LABEL + 2n`, `continue` one more.
+const BY_LABEL: i32 = 5;
 
 impl<'a> Compiler<'a> {
     pub(super) fn throw(&mut self, func: &mut Func, t: &ast::ThrowStmt) -> R<()> {
@@ -83,7 +85,11 @@ impl<'a> Compiler<'a> {
                     Self::leave(func);
                 }
                 BY_BREAK => _ = Self::jump(func, Label::Break),
-                _ => _ = Self::jump(func, Label::Continue),
+                BY_CONTINUE => _ = Self::jump(func, Label::Continue),
+                by => {
+                    let n = (by - BY_LABEL) as usize;
+                    Self::jump(func, if n % 2 == 0 { Label::BreakTo(n / 2) } else { Label::ContinueTo(n / 2) });
+                }
             }
             func.labels.pop();
             func.emit("end");
@@ -106,10 +112,15 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    /// `break` or `continue`, by way of the innermost `finally` it leaves;
-    /// false outside a loop.
+    /// Goes to `to`, by way of the innermost `finally` it leaves;
+    /// false if `to` is not around.
     pub(super) fn jump(func: &mut Func, to: Label) -> bool {
-        let by = if to == Label::Break { BY_BREAK } else { BY_CONTINUE };
+        let by = match to {
+            Label::Break => BY_BREAK,
+            Label::BreakTo(n) => BY_LABEL + 2 * n as i32,
+            Label::ContinueTo(n) => BY_LABEL + 2 * n as i32 + 1,
+            _ => BY_CONTINUE,
+        };
         let Some(depth) = func.br_depth(to) else { return false };
         match func.br_depth(Label::Finally) {
             Some(finally) if finally < depth => Self::to_finally(func, by, finally),

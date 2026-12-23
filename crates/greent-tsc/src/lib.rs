@@ -35,6 +35,7 @@ use swc_ecma_ast as ast;
 mod classes;
 mod closures;
 mod exceptions;
+mod flow;
 mod generics;
 mod modules;
 mod numstr;
@@ -299,6 +300,9 @@ enum Slot {
 enum Label {
     Break,
     Continue,
+    /// The same for a statement with a label, by its number (`flow.rs`).
+    BreakTo(usize),
+    ContinueTo(usize),
     /// The end of a `try` or `catch` that has a `finally`.
     Finally,
     Other,
@@ -319,6 +323,11 @@ struct Func {
     locals: Vec<(String, Ty)>,
     scopes: Vec<HashMap<String, (String, Ty, Slot)>>,
     labels: Vec<Label>,
+    /// The program's labels around here with their numbers, how many there
+    /// have been, and the one of the loop about to be compiled.
+    names: Vec<(String, usize)>,
+    label_ids: usize,
+    loop_label: Option<usize>,
     /// The `finally`s that `Label::Finally`s lead to (`exceptions.rs`).
     finally: Vec<exceptions::Finally>,
     bounds: Vec<Bound>,
@@ -351,6 +360,9 @@ impl Func {
             locals: Vec::new(),
             scopes: vec![HashMap::new()],
             labels: Vec::new(),
+            names: Vec::new(),
+            label_ids: 0,
+            loop_label: None,
             finally: Vec::new(),
             bounds: Vec::new(),
             loops: Vec::new(),
@@ -820,6 +832,13 @@ impl<'a> Compiler<'a> {
             S::Decl(ast::Decl::Var(v)) => {
                 for d in &v.decls {
                     let (name, ann) = self.binding(&d.name)?;
+                    let var = v.kind == ast::VarDeclKind::Var;
+                    if var && self.var_declared(func, &name) {
+                        if let Some(init) = &d.init {
+                            self.assign_var(func, d.span, &name, (**init).clone())?;
+                        }
+                        continue;
+                    }
                     let ty = match &d.init {
                         Some(init) => {
                             let got = self.expr_hint(func, init, ann)?;
@@ -835,7 +854,11 @@ impl<'a> Compiler<'a> {
                         }
                         None => self.default_value(func, d.span, ann, true)?,
                     };
-                    self.bind_local(func, &name, ty);
+                    if var {
+                        self.bind_var(func, &name, ty, d.init.is_some());
+                    } else {
+                        self.bind_local(func, &name, ty);
+                    }
                 }
             }
             S::Decl(d) => return self.err(d.span(), "only top-level functions are supported yet"),
@@ -934,22 +957,11 @@ impl<'a> Compiler<'a> {
                 func.scopes.pop();
             }
             S::DoWhile(d) => self.lp(func, Some(&d.test), None, None, &d.body, None, &[])?,
-            S::Break(b) => {
-                if b.label.is_some() {
-                    return self.err(b.span, "labels are not supported yet");
-                }
-                if !Self::jump(func, Label::Break) {
-                    return self.err(b.span, "`break` outside a loop");
-                }
-            }
-            S::Continue(c) => {
-                if c.label.is_some() {
-                    return self.err(c.span, "labels are not supported yet");
-                }
-                if !Self::jump(func, Label::Continue) {
-                    return self.err(c.span, "`continue` outside a loop");
-                }
-            }
+            S::Break(b) => self.break_or_continue(func, b.span, b.label.as_ref(), true)?,
+            S::Continue(c) => self.break_or_continue(func, c.span, c.label.as_ref(), false)?,
+            S::Switch(s) => self.switch(func, s)?,
+            S::ForOf(f) => self.for_of(func, f)?,
+            S::Labeled(l) => self.labeled(func, l)?,
             S::Expr(e) => self.effect(func, &e.expr)?,
             S::Throw(t) => self.throw(func, t)?,
             S::Try(t) => self.try_stmt(func, t)?,
@@ -973,6 +985,7 @@ impl<'a> Compiler<'a> {
     ) -> R<()> {
         let at = func.code.len();
         func.loops.push(LoopReads { at, reads: Vec::new(), counter: None, test: None });
+        let named = func.loop_label.take();
         func.emit("block");
         func.labels.push(Label::Break);
         func.emit("loop");
@@ -992,12 +1005,10 @@ impl<'a> Compiler<'a> {
             func.emit("i32.eqz");
             func.emit("br_if 1");
         }
-        func.emit("block");
-        func.labels.push(Label::Continue);
+        self.begin_continue(func, named);
         let body_at = func.code.len();
         self.stmt(func, body)?;
-        func.labels.pop();
-        func.emit("end");
+        self.end_continue(func, named);
         // The counter holds only while the body assigns neither it nor the string.
         let counter = counter.filter(|c| {
             let body = &func.code[body_at..];
@@ -2066,7 +2077,7 @@ fn strip_ts(t: &ast::TsType) -> &ast::TsType {
 
 fn leaves(s: &ast::Stmt) -> bool {
     match s {
-        ast::Stmt::Return(_) | ast::Stmt::Break(_) | ast::Stmt::Continue(_) => true,
+        ast::Stmt::Return(_) | ast::Stmt::Break(_) | ast::Stmt::Continue(_) | ast::Stmt::Throw(_) => true,
         ast::Stmt::Block(b) => b.stmts.last().is_some_and(leaves),
         ast::Stmt::If(i) => i.alt.as_ref().is_some_and(|a| leaves(&i.cons) && leaves(a)),
         _ => false,
@@ -2391,6 +2402,22 @@ mod tests {
             "assigning string to a variable narrowed to number",
         );
         fails("function f(u: number | string): number { return u + 1; }", "`+` on");
+    }
+
+    #[test]
+    fn flow_errors() {
+        // The parser rejects jumps to nowhere.
+        for src in [
+            "break;",
+            "switch (1) { case 1: continue; }",
+            "a: while (true) { break b; }",
+            "a: { while (true) { continue a; } }",
+            "a: while (true) { a: while (true) {} }",
+        ] {
+            assert!(compile("t.ts", src).is_err(), "compiled: {src}");
+        }
+        fails("for (const x of 1) {}", "number cannot be iterated yet");
+        fails("function f(): void { let x = 1; for (x of [1]) {} }", "needs a `const` or `let`");
     }
 
     #[test]
