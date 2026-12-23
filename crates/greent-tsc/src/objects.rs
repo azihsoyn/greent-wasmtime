@@ -15,6 +15,8 @@ use std::fmt::Write as _;
 
 use swc_common::{Span, Spanned};
 use swc_ecma_ast as ast;
+use swc_ecma_visit::{Visit, VisitWith};
+
 
 use super::{strip, unions, Class, Compiler, Func, Kind, R, Ty};
 
@@ -180,10 +182,7 @@ impl<'a> Compiler<'a> {
         let t = *self.aliases.get(&*i.sym)?;
         let names = Self::type_param_names(&t.type_params);
         let given = ta.map_or(&[][..], |ta| &ta.params[..]);
-        if names.len() != given.len() {
-            return Some(self.err(i.span, format!("`{}` takes {} type arguments", i.sym, names.len())));
-        }
-        let args: R<Vec<Ty>> = given.iter().map(|t| self.ty(t)).collect();
+        let args = self.with_defaults(i, &t.type_params, given);
         let env = match args {
             Ok(args) => names.into_iter().zip(args).collect(),
             Err(e) => return Some(Err(e)),
@@ -332,6 +331,12 @@ impl<'a> Compiler<'a> {
         }
         self.add_members(d.members, &mut out)?;
         Ok(out)
+    }
+
+    /// Whether interface `c` itself declares field `name` without a `?`.
+    pub(super) fn required(&self, c: usize, name: &str) -> bool {
+        let Some(Object::Decl(d)) = &self.classes[c].object else { return false };
+        d.members.iter().any(|m| matches!(m, ast::TsTypeElement::TsPropertySignature(p) if !p.optional && matches!(&*p.key, ast::Expr::Ident(i) if *i.sym == *name)))
     }
 
     /// Adds what `elements` declare, over what is inherited.
@@ -741,6 +746,8 @@ impl<'a> Compiler<'a> {
     /// An object literal: an instance of the object type `hint`, or of a type
     /// made from its values.
     pub(super) fn object_lit(&mut self, func: &mut Func, o: &ast::ObjectLit, hint: Option<Ty>) -> R<Ty> {
+        let own = own_iterator(o);
+        let o = own.as_ref().unwrap_or(o);
         let id = match hint {
             Some(Ty::Obj(c)) if self.classes[c].object.is_some() => c,
             Some(t) if self.record_value(t).is_some() => return self.record_lit(func, o, t),
@@ -948,7 +955,10 @@ impl<'a> Compiler<'a> {
             Some(x) => x.ty = m.ty,
             None => out.push(m),
         };
-        for p in &o.props {
+        // Methods without a return type come last: they may use the others.
+        let untyped = |p: &&ast::PropOrSpread| matches!(p, ast::PropOrSpread::Prop(p) if matches!(&**p, ast::Prop::Method(m) if m.function.return_type.is_none()));
+        let (last, first): (Vec<_>, Vec<_>) = o.props.iter().partition(untyped);
+        for p in first {
             match p {
                 ast::PropOrSpread::Spread(s) => {
                     let got = self.aside(func, &s.expr)?.0;
@@ -965,10 +975,6 @@ impl<'a> Compiler<'a> {
                     let (name, ty) = match &**p {
                         ast::Prop::Shorthand(i) => (Some(i.sym.to_string()), self.aside(func, &ast::Expr::Ident(i.clone()))?.0),
                         ast::Prop::KeyValue(kv) => (prop_name(&kv.key), self.aside(func, &kv.value)?.0),
-                        ast::Prop::Method(m) if m.function.return_type.is_none() => {
-                            let f = ast::Expr::Fn(ast::FnExpr { ident: None, function: m.function.clone() });
-                            (prop_name(&m.key), self.aside(func, &f)?.0)
-                        }
                         ast::Prop::Method(m) => (prop_name(&m.key), self.method_type(&m.function)?),
                         p => return self.err(p.span(), "getters and setters in object literals are not supported yet"),
                     };
@@ -982,6 +988,49 @@ impl<'a> Compiler<'a> {
                     add(Member { name, ty, literals: Vec::new() }, false, self);
                 }
             }
+        }
+        for p in last {
+            let ast::PropOrSpread::Prop(p) = p else { unreachable!() };
+            let ast::Prop::Method(m) = &**p else { unreachable!() };
+            let Some(name) = prop_name(&m.key) else { return self.err(p.span(), "a field needs a plain name") };
+            let f = ast::Expr::Fn(ast::FnExpr { ident: None, function: m.function.clone() });
+            let mut this = ThisUsed::default();
+            m.function.body.visit_with(&mut this);
+            let outer = func.literal_this.take();
+            if this.0 {
+                // `this` has what is known so far.
+                let Ty::Obj(c) = self.shape(o.span, out.clone())? else { unreachable!() };
+                func.literal_this = Some((c, "$this".into()));
+            }
+            let ty = self.aside(func, &f);
+            func.literal_this = outer;
+            let ty = ty?.0;
+            out.retain(|x| x.name != name);
+            out.push(Member { name, ty, literals: Vec::new() });
+        }
+        // In the order of the literal.
+        let place = |m: &Member| {
+            o.props.iter().position(|p| matches!(p, ast::PropOrSpread::Prop(p) if matches!(&**p, ast::Prop::Method(f) if prop_name(&f.key).as_deref() == Some(&m.name))))
+        };
+        let methods: Vec<Member> = out.iter().filter(|m| place(m).is_some()).cloned().collect();
+        if !methods.is_empty() {
+            let mut sorted: Vec<Member> = Vec::new();
+            for p in &o.props {
+                let name = match p {
+                    ast::PropOrSpread::Prop(p) => match &**p {
+                        ast::Prop::Shorthand(i) => Some(i.sym.to_string()),
+                        ast::Prop::KeyValue(kv) => prop_name(&kv.key),
+                        ast::Prop::Method(m) => prop_name(&m.key),
+                        _ => None,
+                    },
+                    // What was spread is before everything else.
+                    _ => None,
+                };
+                if let Some(i) = name.and_then(|n| out.iter().position(|m| m.name == n)) {
+                    sorted.push(out.remove(i));
+                }
+            }
+            out.append(&mut sorted);
         }
         Ok(out)
     }
@@ -1074,6 +1123,13 @@ impl<'a> Compiler<'a> {
             let ast::Expr::Ident(i) = &*e.expr else {
                 return self.err(e.span, "only a named type can be implemented");
             };
+            if let "Iterable" | "Iterator" | "IterableIterator" = &*i.sym {
+                let has = |m| self.classes[id].methods.contains_key(m);
+                if (&*i.sym == "Iterable" || has("next")) && (&*i.sym == "Iterator" || has("@iterator")) {
+                    continue;
+                }
+                return self.err(e.span, format!("`{shown}` does not implement `{}`", i.sym));
+            }
             self.type_env.borrow_mut().push(env.clone());
             let c = self.class_named(i, e.type_args.as_deref());
             self.type_env.borrow_mut().pop();
@@ -1086,4 +1142,39 @@ impl<'a> Compiler<'a> {
         }
         Ok(())
     }
+}
+
+/// Whether a body uses `this`.
+#[derive(Default)]
+struct ThisUsed(bool);
+
+impl Visit for ThisUsed {
+    fn visit_function(&mut self, _: &ast::Function) {}
+    fn visit_class(&mut self, _: &ast::Class) {}
+    fn visit_this_expr(&mut self, _: &ast::ThisExpr) {
+        self.0 = true;
+    }
+}
+
+/// An iterator's literal without `[Symbol.iterator]() { return this; }`:
+/// its type would be in itself. `Compiler::iterated` knows what is meant.
+fn own_iterator(o: &ast::ObjectLit) -> Option<ast::ObjectLit> {
+    let method = |p: &ast::PropOrSpread, name: &str| match p {
+        ast::PropOrSpread::Prop(p) => match &**p {
+            ast::Prop::Method(m) if prop_name(&m.key).as_deref() == Some(name) => Some((*m.function).clone()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let gives_this = |p: &ast::PropOrSpread| {
+        method(p, "@iterator").and_then(|f| f.body).is_some_and(|b| {
+            matches!(&b.stmts[..], [ast::Stmt::Return(ast::ReturnStmt { arg: Some(e), .. })] if matches!(strip(e), ast::Expr::This(_)))
+        })
+    };
+    if !o.props.iter().any(gives_this) {
+        return None;
+    }
+    let mut o = o.clone();
+    o.props.retain(|p| !gives_this(p));
+    Some(o)
 }

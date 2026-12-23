@@ -138,7 +138,12 @@ impl<'a> Compiler<'a> {
                 K::TsObjectKeyword => Ok(Ty::Any),
                 _ => self.err(k.span, unsupported),
             },
+            ast::TsType::TsThisType(t) => match self.type_env.borrow().last().and_then(|e| e.get("this")) {
+                Some(this) => Ok(*this),
+                None => self.err(t.span, "`this` outside a class"),
+            },
             ast::TsType::TsTypeRef(r) => match &r.type_name {
+                ast::TsEntityName::Ident(i) if i.sym.starts_with(super::resume::GUESS) => Ok(self.guess(&i.sym).unwrap_or(Ty::Undef)),
                 ast::TsEntityName::Ident(i) if r.type_params.is_none() => {
                     if let Some(t) = self.type_env.borrow().last().and_then(|env| env.get(&*i.sym).copied()) {
                         return Ok(t);
@@ -198,11 +203,12 @@ impl<'a> Compiler<'a> {
     }
 
     pub(super) fn add_class(&mut self, name: String, shown: String, decl: &'a ast::Class, generic: Option<(String, Vec<Ty>)>) {
-        let env = match &generic {
+        let mut env: std::collections::HashMap<String, Ty> = match &generic {
             Some((_, args)) => Self::type_param_names(&decl.type_params).into_iter().zip(args.iter().copied()).collect(),
             None => Default::default(),
         };
         self.class_ids.insert(name.clone(), self.classes.len());
+        env.insert("this".into(), Ty::Obj(self.classes.len()));
         self.classes.push(Class {
             name,
             shown,
@@ -357,6 +363,9 @@ impl<'a> Compiler<'a> {
                         if let Some((old, def)) = methods.get(&name) {
                             if *def == id {
                                 return self.err(m.span, format!("`{name}` is declared twice"));
+                            }
+                            if gives_this(&m.function) {
+                                sig.ret = old.ret;
                             }
                             if sig.infer {
                                 (sig.ret, sig.infer) = (old.ret, old.infer);
@@ -762,7 +771,17 @@ impl<'a> Compiler<'a> {
     /// An expression whose type may come from where it goes: array literals,
     /// closures and `new` of a generic class.
     pub(super) fn expr_hint(&mut self, func: &mut Func, e: &ast::Expr, hint: Option<Ty>) -> R<Ty> {
+        if let (Some(h), ast::Expr::Object(o)) = (hint, super::strip(e)) {
+            if let Some((_, item)) = self.iteration(h) {
+                return self.iterator_lit(func, o, item);
+            }
+        }
         let ty = self.expr_hinted(func, e, hint)?;
+        if let Some(h) = hint {
+            if let Some(t) = self.to_iteration(func, e.span(), h, ty)? {
+                return Ok(t);
+            }
+        }
         // An i32's store must see that this can be any number.
         if hint == Some(Ty::Int) && self.is_unknown(ty) {
             self.take(func, Ty::Num);
@@ -952,6 +971,13 @@ impl<'a> Compiler<'a> {
         if let (Ty::Obj(c), Some(name)) = (obj, field_name(&m.prop)) {
             if let Some((idx, ty)) = self.field(c, &name) {
                 func.emit(&self.get_field(c, idx));
+                // What a generator returned: nothing if it had ended before.
+                if let (Some((g, args)), "value", Missing::Trap) = (&self.classes[c].generic, &*name, missing) {
+                    if g == "__Done" && !self.takes_undefined(args[0]) {
+                        self.take(func, args[0]);
+                        return Ok(args[0]);
+                    }
+                }
                 return Ok(self.narrowed_read(func, raw, key.as_deref(), ty));
             }
             if self.classes[c].methods.contains_key(&format!("get.{name}")) {
@@ -1164,6 +1190,15 @@ local.set $x
             _ => None,
         };
         let obj = self.expr_hint(func, &m.obj, hint)?;
+        // `x[Symbol.iterator]()` of what is not a class of the library.
+        let values = ast::IdentName::new("values".into(), p.span);
+        let p = match obj {
+            Ty::Arr(_) | Ty::Str if &*p.sym == "@iterator" => &values,
+            Ty::Obj(cid) if &*p.sym == "@iterator" && self.field(cid, "@iterator").is_none() && !self.classes[cid].methods.contains_key("@iterator") && self.iterated(obj).is_some() => {
+                return Ok(obj);
+            }
+            _ => p,
+        };
         if let Ty::Arr(k) = obj {
             func.non_null = non_null;
             return self.array_method(func, c, k, p);
@@ -1177,6 +1212,9 @@ local.set $x
         let Ty::Obj(cid) = obj else {
             return self.err(m.span, format!("{} has no methods", self.tn(obj)));
         };
+        // The library's name for the `next` that takes a value.
+        let resume = ast::IdentName::new("__resume".into(), p.span);
+        let p = if &*p.sym == "next" && matches!(&self.classes[cid].generic, Some((g, _)) if g == "Generator") { &resume } else { p };
         if let ("hasOwnProperty", [k], false) = (&*p.sym, c.args.as_slice(), self.classes[cid].methods.contains_key("hasOwnProperty")) {
             return self.has_own(func, c.span, obj, &k.expr);
         }
@@ -1228,6 +1266,10 @@ local.set $x
         let key = format!("{}.{}", self.classes[self.method_root(cid, &name)].name, name);
         self.args(func, c.span, &c.args, &sig.params, sig.rest, key)?;
         func.emit(&format!("call ${target}"));
+        if sig.ret != obj && defs.iter().all(|d| self.method_decl(*d, &name).is_some_and(gives_this)) {
+            func.emit(&format!("ref.cast (ref null ${})", self.cname(cid)));
+            return Ok(obj);
+        }
         Ok(sig.ret)
     }
 
@@ -1402,4 +1444,9 @@ local.set $x
             func.emit(&op);
         }
     }
+}
+
+/// Whether a method's return type is `this`.
+fn gives_this(f: &ast::Function) -> bool {
+    f.return_type.as_ref().is_some_and(|t| matches!(&*t.type_ann, ast::TsType::TsThisType(_)))
 }

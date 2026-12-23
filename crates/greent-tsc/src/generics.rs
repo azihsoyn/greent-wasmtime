@@ -135,13 +135,32 @@ impl<'a> Compiler<'a> {
                 (None, _) => self.err(i.span, format!("`{}` is not a type", i.sym)),
             };
         };
-        let n = Self::type_param_names(params).len();
         let given = ta.map_or(&[][..], |ta| &ta.params[..]);
-        if given.len() != n {
+        let mut args = self.with_defaults(i, params, given)?;
+        if self.generic_classes.contains_key(&*i.sym) {
+            // A field cannot be `void`.
+            args.iter_mut().filter(|t| **t == Ty::Void).for_each(|t| *t = Ty::Undef);
+        }
+        self.class_instance(i, args)
+    }
+
+    /// The type arguments `given`, and the defaults of those left out.
+    pub(super) fn with_defaults(&self, i: &ast::Ident, params: &Option<Box<ast::TsTypeParamDecl>>, given: &[Box<ast::TsType>]) -> R<Vec<Ty>> {
+        let params = params.as_ref().map_or(&[][..], |p| &p.params[..]);
+        let n = params.len();
+        let least = params.iter().rposition(|p| p.default.is_none()).map_or(0, |i| i + 1);
+        if given.len() < least || given.len() > n {
             return self.err(i.span, format!("`{}` takes {n} type argument{}", i.sym, if n == 1 { "" } else { "s" }));
         }
-        let args: R<Vec<Ty>> = given.iter().map(|t| self.ty(t)).collect();
-        self.class_instance(i, args?)
+        let mut args: Vec<Ty> = given.iter().map(|t| self.ty(t)).collect::<R<_>>()?;
+        for p in &params[given.len()..] {
+            let env = params.iter().map(|p| p.name.sym.to_string()).zip(args.iter().copied()).collect();
+            self.type_env.borrow_mut().push(env);
+            let ty = self.ty(p.default.as_ref().expect("checked above"));
+            self.type_env.borrow_mut().pop();
+            args.push(ty?);
+        }
+        Ok(args)
     }
 
     /// The instance of generic class `i` with these type arguments. If there
@@ -521,7 +540,8 @@ impl<'a> Compiler<'a> {
                     let alias = self.aliases.get(&*i.sym).map(|t| (&t.type_params, Err(&*t.type_ann)));
                     let decl = alias.or_else(|| self.generic_objects.get(&*i.sym).map(|d| (d.type_params, Ok(d.members))));
                     let same = matches!(got, Ty::Obj(c) if matches!(&self.classes[c].generic, Some((g, _)) if *g == *i.sym));
-                    if let (Some((params, body)), false) = (decl, same) {
+                    let iterates = matches!(&*i.sym, "Iterable" | "Iterator" | "IterableIterator");
+                    if let (Some((params, body)), false) = (decl, same || iterates) {
                         let (names, mut inner) = (Self::type_param_names(params), HashMap::new());
                         match body {
                             Err(t) => self.unify(t, got, &names, &mut inner),
@@ -579,6 +599,17 @@ impl<'a> Compiler<'a> {
 
     /// `Box<T>` for a `Box<number>` or a subclass of it.
     fn unify_class(&self, name: &str, params: &[Box<ast::TsType>], got: Ty, tps: &[String], env: &mut HashMap<String, Ty>) {
+        if let ("Iterable" | "Iterator" | "IterableIterator" | "__Iterable" | "__Iterator", Some(t)) = (name, params.first()) {
+            let item = match got {
+                Ty::Arr(k) => Some(self.elem(k)),
+                Ty::Str => Some(Ty::Str),
+                t => self.iterated(t).or_else(|| self.next_value(t)),
+            };
+            if let Some(item) = item {
+                self.unify(t, item, tps, env);
+            }
+            return;
+        }
         let Ty::Obj(c) = got else { return };
         let mut c = Some(c);
         while let Some(k) = c {

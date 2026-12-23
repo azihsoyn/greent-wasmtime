@@ -12,7 +12,7 @@ use swc_ecma_ast as ast;
 use swc_ecma_parser::{Parser, StringInput, Syntax, TsSyntax};
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
-use super::{desugar, R};
+use super::{desugar, resume, R};
 
 /// The library that is written in TypeScript.
 const LIBRARY: &str = include_str!("library.ts");
@@ -160,7 +160,9 @@ impl Joiner<'_> {
         let mut module = module.or_else(|e| self.err(e.span(), e.kind().msg()))?;
         let mut simpler = desugar::File::default();
         module.visit_mut_with(&mut simpler);
-        match simpler.error {
+        let mut generators = resume::Rewrite::default();
+        module.visit_mut_with(&mut generators);
+        match simpler.error.or(generators.error) {
             Some((span, why)) => self.err(span, why),
             None => Ok(module),
         }

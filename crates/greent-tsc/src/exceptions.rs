@@ -9,6 +9,7 @@ use std::collections::{BTreeSet, HashMap};
 use swc_common::Spanned;
 use swc_ecma_ast as ast;
 
+use super::resume::suspends;
 use super::{unions, Compiler, Func, Label, R, Ty};
 
 /// A `try` with `finally` being compiled. Whatever leaves the `try` or its
@@ -59,9 +60,17 @@ impl<'a> Compiler<'a> {
         let (x, how, value) = (format!("$exn{n}"), format!("$how{n}"), format!("$ret{n}"));
         func.raw_locals.push((x.clone(), "exnref".into()));
         func.raw_locals.push((how.clone(), "i32".into()));
-        func.emit(&format!(
-            "i32.const 0\nlocal.set {how}\nblock $finally\nblock $thrown (result exnref)\ntry_table (catch_all_ref $thrown)"
-        ));
+        let guarded = Self::suspending(func, t);
+        if guarded {
+            Self::guard(func);
+        }
+        func.emit(&format!("i32.const 0\nlocal.set {how}"));
+        if guarded {
+            Self::unguard(func);
+        }
+        func.emit("block $finally");
+        Self::resume_at(func, suspends(&t.block) + suspends(&t.handler), suspends(fin), "$finally");
+        func.emit("block $thrown (result exnref)\ntry_table (catch_all_ref $thrown)");
         func.finally.push(Finally { how: how.clone(), value: value.clone(), jumps: BTreeSet::new() });
         func.labels.extend([Label::Finally, Label::Other, Label::Other]);
         let before = func.narrow.clone();
@@ -145,7 +154,14 @@ impl<'a> Compiler<'a> {
         let Some(h) = &t.handler else {
             return self.block(func, &t.block.stmts);
         };
-        func.emit("block $try_done\nblock $caught (result anyref)\ntry_table (catch $exc $caught)");
+        func.emit("block $try_done\nblock $caught (result anyref)");
+        let in_handler = if func.resume.is_some() { suspends(h) } else { 0 };
+        if in_handler > 0 {
+            func.emit("ref.null none");
+            Self::resume_at(func, suspends(&t.block), in_handler, "$caught");
+            func.emit("drop");
+        }
+        func.emit("try_table (catch $exc $caught)");
         func.labels.extend([Label::Other, Label::Other, Label::Other]);
         let before = func.narrow.clone();
         self.block(func, &t.block.stmts)?;
@@ -162,7 +178,16 @@ impl<'a> Compiler<'a> {
                     return self.err(p.span(), "a `catch` variable cannot have a type");
                 }
                 let ty = self.caught_type();
-                self.bind_local(func, &name, ty);
+                if in_handler > 0 {
+                    let x = func.temp(ty);
+                    func.emit(&format!("local.set {x}"));
+                    Self::guard(func);
+                    func.emit(&format!("local.get {x}"));
+                    self.bind_local(func, &name, ty);
+                    Self::unguard(func);
+                } else {
+                    self.bind_local(func, &name, ty);
+                }
             }
             None => func.emit("drop"),
         }
@@ -183,9 +208,7 @@ impl<'a> Compiler<'a> {
     fn block(&mut self, func: &mut Func, stmts: &[ast::Stmt]) -> R<()> {
         func.scopes.push(HashMap::new());
         let bounds = func.bounds.len();
-        for s in stmts {
-            self.stmt(func, s)?;
-        }
+        self.stmts(func, stmts)?;
         func.bounds.truncate(bounds);
         func.scopes.pop();
         Ok(())

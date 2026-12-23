@@ -313,19 +313,124 @@ function __enum_name(values: number[], names: string[], value: number): string {
 }
 
 // What `for...of`, spreads and `Array.from` go through. The compiler calls
-// `__iterate` of what they are given.
-class __Iterator<T> {
+// `[Symbol.iterator]` of what they are given.
+class __Iterable<T> {
+  [Symbol.iterator](): __Iterator<T> { throw new Error("no iterator"); }
+}
+class __Iterator<T> extends __Iterable<T> {
   __more(): boolean { return false; }
   __value(): T { throw new Error("no value"); }
-  __iterate(): __Iterator<T> { return this; }
+  [Symbol.iterator](): __Iterator<T> { return this; }
+  __close(): void {}
   next(): IteratorResult<T> {
-    if (this.__more()) return { done: false, value: this.__value() };
-    return { done: true, value: undefined };
+    if (this.__more()) return { value: this.__value(), done: false };
+    return { value: undefined, done: true };
   }
 }
 
-type IteratorResult<T> = { done: false; value: T } | { done: true; value: undefined };
+type IteratorResult<T, R = any> = { value: T; done: false } | __Done<R>;
+// To a program `value` is an `R` (`Compiler::member`). After the end it is
+// undefined.
+interface __Done<R> { value: R | undefined; done: true; }
 
+// What a `function*` gives. Its body is a closure that returns true when it
+// has got to a `yield` (resume.rs).
+class Generator<T, R = any, N = any> extends __Iterator<T> {
+  body: (() => boolean) | null = null;
+  item!: T;
+  result!: R | undefined;
+  input: N | undefined = undefined;
+  error: unknown = undefined;
+  // How the body goes on: 0 with a value, 1 with a throw, 2 with a return.
+  how: number = 0;
+  started: boolean = false;
+  done: boolean = false;
+
+  __start(body: () => boolean): void { this.body = body; }
+  __more(): boolean {
+    const body = this.body;
+    if (this.done || body === null) return false;
+    // So a throw leaves it, and it cannot run itself.
+    this.done = true;
+    this.started = true;
+    const more = body();
+    if (more) this.done = false; else this.body = null;
+    return more;
+  }
+  __value(): T { return this.item; }
+  __yielded(x: T): void { this.item = x; }
+  __returned(x: R): void { this.result = x; }
+  __delegated(): R { return this.result as R; }
+  __stopped(): boolean { return this.how === 2; }
+  __sent(): N {
+    if (this.how === 1) { this.how = 0; throw this.error; }
+    return this.input as N;
+  }
+  __close(): void {
+    if (this.done) return;
+    if (!this.started) { this.done = true; return; }
+    this.how = 2;
+    this.__more();
+    this.how = 0;
+  }
+  __next(): IteratorResult<T, R> {
+    if (this.__more()) return { value: this.item, done: false };
+    const r: R | undefined = this.result;
+    this.result = undefined;
+    return { value: r, done: true };
+  }
+  // `next` in a program (`method_call`): it takes a value here.
+  __resume(x?: N): IteratorResult<T, R> { this.input = x; return this.__next(); }
+  return(x?: R): IteratorResult<T, R> {
+    if (this.done || !this.started) { this.done = true; return { value: x, done: true }; }
+    this.result = x;
+    this.how = 2;
+    const r = this.__next();
+    this.how = 0;
+    return r;
+  }
+  throw(e: unknown): IteratorResult<T, R> {
+    if (this.done || !this.started) { this.done = true; throw e; }
+    this.error = e;
+    this.how = 1;
+    return this.__next();
+  }
+}
+
+// An object with the methods of an iterator, and one that gives such objects.
+interface __IteratorLike<T> {
+  next(): IteratorResult<T>;
+}
+class __Protocol<T, R> extends __Iterator<T> {
+  step: () => R;
+  item!: T;
+  constructor(step: () => R) { super(); this.step = step; }
+  __more(): boolean {
+    const step = this.step;
+    const r = step();
+    if (r.done) return false;
+    this.item = r.value as T;
+    return true;
+  }
+  __value(): T { return this.item; }
+}
+function __protocol<T, R>(step: () => R): __Iterator<T> { return new __Protocol<T, R>(step); }
+function __protocol_like<T>(from: __IteratorLike<T>): __Iterator<T> { return new __Protocol<T, IteratorResult<T>>(() => from.next()); }
+class __Iterates<T> extends __Iterable<T> {
+  make: () => __Iterator<T>;
+  constructor(make: () => __Iterator<T>) { super(); this.make = make; }
+  [Symbol.iterator](): __Iterator<T> { return this.make(); }
+}
+function __iterable<T>(make: () => __Iterator<T>): __Iterable<T> { return new __Iterates<T>(make); }
+function __array_iterable<T>(a: T[]): __Iterable<T> { return new __Iterates<T>(() => new __ArrayValues<T>(a)); }
+function __str_iterable<T>(s: string): __Iterable<string> { return __array_iterable<string>([...s]); }
+// Of a pattern `[a, b]`, whose iterator is closed; all for `n` = -1.
+function __iter_firsts<T>(xs: __Iterable<T>, n: number): T[] {
+  const out: T[] = [];
+  if (n === 0) return out;
+  for (const x of xs) { out.push(x); if (out.length === n) break; }
+  return out;
+}
 function __collect<T>(it: __Iterator<T>): T[] {
   const out: T[] = [];
   while (it.__more()) out.push(it.__value());
@@ -430,10 +535,11 @@ class __Entries<K, V> extends __TableIterator<K, [K, V]> {
   __value(): [K, V] { return [this.table.keys[this.at - 1], this.map.items[this.at - 1]]; }
 }
 
-class Map<K, V> {
+class Map<K, V> extends __Iterable<[K, V]> {
   table: __Table<K> = new __Table<K>(8);
   items: V[] = [];
   constructor(entries?: [K, V][] | null) {
+    super();
     if (entries) for (const [k, v] of entries) this.set(k, v);
   }
   get size(): number { return this.table.size; }
@@ -479,12 +585,13 @@ class Map<K, V> {
   keys(): __Iterator<K> { return new __Keys<K>(this.table); }
   values(): __Iterator<V> { return new __Values<K, V>(this); }
   entries(): __Iterator<[K, V]> { return new __Entries<K, V>(this); }
-  __iterate(): __Iterator<[K, V]> { return new __Entries<K, V>(this); }
+  [Symbol.iterator](): __Iterator<[K, V]> { return new __Entries<K, V>(this); }
 }
 
-class Set<T> {
+class Set<T> extends __Iterable<T> {
   table: __Table<T> = new __Table<T>(8);
   constructor(values?: T[] | null) {
+    super();
     if (values) for (const v of values) this.add(v);
   }
   get size(): number { return this.table.size; }
@@ -517,12 +624,16 @@ class Set<T> {
   keys(): __Iterator<T> { return new __Keys<T>(this.table); }
   values(): __Iterator<T> { return new __Keys<T>(this.table); }
   entries(): __Iterator<[T, T]> { return new __KeyPairs<T>(this.table); }
-  __iterate(): __Iterator<T> { return new __Keys<T>(this.table); }
+  [Symbol.iterator](): __Iterator<T> { return new __Keys<T>(this.table); }
 }
 
 type ReadonlyMap<K, V> = Map<K, V>;
 type ReadonlySet<T> = Set<T>;
-type IterableIterator<T> = __Iterator<T>;
+type Iterable<T, R = any, N = any> = __Iterable<T>;
+type Iterator<T, R = any, N = any> = __Iterator<T>;
+type IteratorObject<T, R = any, N = any> = __Iterator<T>;
+type ArrayIterator<T> = __Iterator<T>;
+type IterableIterator<T, R = any, N = any> = __Iterator<T>;
 type MapIterator<T> = __Iterator<T>;
 type SetIterator<T> = __Iterator<T>;
 
@@ -1067,6 +1178,7 @@ class __ArrayValues<T> extends __Iterator<T> {
 
 function __array_entries<T>(a: T[]): __Iterator<[number, T]> { return new __ArrayEntries<T>(a); }
 function __array_keys<T>(a: T[]): __Iterator<number> { return new __ArrayKeys<T>(a); }
+function __str_values(s: string) { return new __ArrayValues<string>([...s]); }
 function __array_values<T>(a: T[]): __Iterator<T> { return new __ArrayValues<T>(a); }
 function __Array_of<T>(...xs: T[]): T[] { return xs; }
 
@@ -1807,6 +1919,7 @@ class __Inspector {
   object(x: unknown, kind: number, level: number): string {
     const name = __typeName(x), size = __size(x), out: string[] = [];
     let open = "{", close = "}", base = "", isArray = false, numbers = true, more = false;
+    if (name === "Generator") return "Object [Generator] {}";
     let pairs: [string, unknown][] = [];
     let table: unknown = null, items: unknown = null, hashes: unknown = null;
     if (kind === 6) {

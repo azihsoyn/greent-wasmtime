@@ -45,6 +45,7 @@ mod numstr;
 mod objects;
 mod pow10;
 mod records;
+mod resume;
 mod returns;
 mod strings;
 mod takes;
@@ -214,6 +215,12 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) 
             spec.library = c.spec.library;
             continue;
         }
+        if c.spec.guesses != spec.guesses {
+            // Return types may have been found with the old ones.
+            spec.guesses = c.spec.guesses;
+            spec.returns.clear();
+            continue;
+        }
         c.spec.flows.extend(c.new_flows.take());
         // Classes are declared before anything is compiled, so a new instance
         // of a generic class starts over. An error may only be its absence.
@@ -267,6 +274,9 @@ struct Spec {
     identity: bool,
     /// The return types that the source does not give, by function.
     returns: BTreeMap<String, generics::TyKey>,
+    /// The types that are found from the values stored, by name and type
+    /// arguments (`Compiler::learn`).
+    guesses: BTreeMap<String, generics::TyKey>,
     /// The library's functions that are called.
     library: BTreeSet<String>,
 }
@@ -442,6 +452,8 @@ struct Func {
     missing: records::Missing,
     /// After a read with `Missing::Flag`: code for whether it was there.
     present: Option<String>,
+    /// In a closure that can suspend (`resume.rs`).
+    resume: Option<resume::Resume>,
     tested: records::Tested,
     assigned_inside: HashSet<String>,
     code: String,
@@ -476,6 +488,7 @@ impl Func {
             raw: false,
             missing: Default::default(),
             present: None,
+            resume: None,
             tested: Default::default(),
             assigned_inside: HashSet::new(),
             code: String::new(),
@@ -1016,9 +1029,7 @@ impl<'a> Compiler<'a> {
             S::Block(b) => {
                 func.scopes.push(HashMap::new());
                 let bounds = func.bounds.len();
-                for s in &b.stmts {
-                    self.stmt(func, s)?;
-                }
+                self.stmts(func, &b.stmts)?;
                 func.bounds.truncate(bounds);
                 func.scopes.pop();
             }
@@ -1112,7 +1123,11 @@ impl<'a> Compiler<'a> {
                     self.facts(func, &i.test, false),
                     self.facts(func, &i.test, true),
                 );
-                self.cond(func, &i.test)?;
+                if Self::suspending(func, s) {
+                    self.cond_or_resume(func, &i.test, resume::suspends(&*i.cons))?;
+                } else {
+                    self.cond(func, &i.test)?;
+                }
                 let (narrow_yes, narrow_no) = (
                     self.narrowings(func, &i.test, false),
                     self.narrowings(func, &i.test, true),
@@ -1152,6 +1167,10 @@ impl<'a> Compiler<'a> {
                 // The cells of `let` variables that closures capture: each
                 // pass has its own, which starts with the last one's value.
                 let mut fresh = Vec::new();
+                let guarded = Self::suspending(func, s);
+                if guarded {
+                    Self::guard(func);
+                }
                 match &f.init {
                     Some(ast::VarDeclOrExpr::VarDecl(v)) => {
                         self.stmt(func, &S::Decl(ast::Decl::Var(v.clone())))?;
@@ -1169,6 +1188,9 @@ impl<'a> Compiler<'a> {
                 let counter = self.string_counter(func, f);
                 // What closures in the initializer captured is not the first pass's.
                 renew_cells(func, &fresh);
+                if guarded {
+                    Self::unguard(func);
+                }
                 self.lp(func, None, f.test.as_deref(), f.update.as_deref(), &f.body, counter, &fresh)?;
                 func.scopes.pop();
             }
@@ -1209,6 +1231,8 @@ impl<'a> Compiler<'a> {
         let at = func.code.len();
         func.loops.push(LoopReads { at, reads: Vec::new(), counter: None, test: None });
         let named = func.loop_label.take();
+        let suspending = Self::suspending(func, body);
+        let counter = counter.filter(|_| !suspending);
         func.emit("block");
         func.labels.push(Label::Break);
         func.emit("loop");
@@ -1222,6 +1246,8 @@ impl<'a> Compiler<'a> {
                 done?;
                 func.emit(strings::TEST_MARK);
                 func.loops.last_mut().expect("pushed above").test = Some(code);
+            } else if suspending {
+                self.cond_or_resume(func, t, resume::suspends(body))?;
             } else {
                 self.cond(func, t)?;
             }
@@ -1279,6 +1305,9 @@ impl<'a> Compiler<'a> {
 
     /// An expression evaluated for its effect.
     fn effect(&mut self, func: &mut Func, e: &ast::Expr) -> R<()> {
+        if Self::suspend(func, e) {
+            return Ok(());
+        }
         match e {
             ast::Expr::Assign(a) => self.assign(func, a, false).map(drop),
             ast::Expr::Update(u) => self.update(func, u, false).map(drop),
@@ -2373,6 +2402,15 @@ impl<'a> Compiler<'a> {
             if let Some(ty) = self.view_call(func, c, &i.sym)? {
                 return Ok(ty);
             }
+        }
+        if matches!(&**callee, ast::Expr::Ident(i) if &*i.sym == "__learn") {
+            return self.learn(func, c);
+        }
+        if matches!(&**callee, ast::Expr::Ident(i) if &*i.sym == "__delegated") {
+            return self.delegated(func, c);
+        }
+        if matches!(&**callee, ast::Expr::Ident(i) if &*i.sym == "__firsts") {
+            return self.firsts(func, c);
         }
         if matches!(&**callee, ast::Expr::Ident(i) if &*i.sym == "__rest") {
             return self.object_rest(func, c);

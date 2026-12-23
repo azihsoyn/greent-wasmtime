@@ -100,7 +100,14 @@ impl<'a> Compiler<'a> {
         let name = ast::Pat::Ident(ast::Ident::new_no_ctxt(SWITCH.into(), s.span).into());
         let var = ast::VarDeclarator { span: s.span, name, init: Some(s.discriminant.clone()), definite: false };
         let decl = ast::VarDecl { span: s.span, kind: ast::VarDeclKind::Const, decls: vec![var], ..Default::default() };
+        let guarded = Self::suspending(func, s);
+        if guarded {
+            Self::guard(func);
+        }
         self.stmt(func, &ast::Stmt::Decl(ast::Decl::Var(Box::new(decl))))?;
+        if guarded {
+            Self::unguard(func);
+        }
 
         let n = s.cases.len();
         let default = s.cases.iter().position(|c| c.test.is_none());
@@ -109,6 +116,14 @@ impl<'a> Compiler<'a> {
         for _ in &s.cases {
             func.emit("block");
             func.labels.push(Label::Other);
+        }
+        if guarded {
+            let mut skip = 0;
+            for (i, c) in s.cases.iter().enumerate() {
+                let n = super::resume::suspends(&c.cons);
+                Self::resume_at(func, skip, n, &i.to_string());
+                skip += n;
+            }
         }
         // Case `i`'s body starts at the end of the `i`th block from inside.
         if !self.switch_table(func, s, default) {
@@ -150,9 +165,7 @@ impl<'a> Compiler<'a> {
                 };
                 func.narrow_to(known.unwrap_or_default());
             }
-            for s in &c.cons {
-                self.stmt(func, s)?;
-            }
+            self.stmts(func, &c.cons)?;
             func.bounds.truncate(bounds);
             func.narrow = before.clone();
             falls = !c.cons.last().is_some_and(leaves);
@@ -199,13 +212,168 @@ impl<'a> Compiler<'a> {
         true
     }
 
-    /// `for (const x of xs)` over an array or a string.
-    /// What iterating a value of type `ty` gives, for one with `__iterate`
-    /// (library.ts).
+    /// What iterating a value of type `ty` gives, for one with
+    /// `[Symbol.iterator]()`.
     pub(super) fn iterated(&self, ty: Ty) -> Option<Ty> {
         let Ty::Obj(c) = ty else { return None };
-        let Ty::Obj(it) = self.classes[c].methods.get("__iterate")?.0.ret else { return None };
-        Some(self.classes[it].methods.get("__value")?.0.ret)
+        let make = match (self.classes[c].methods.get("@iterator"), self.field(c, "@iterator")) {
+            (Some((sig, _)), _) => sig.ret,
+            // That of an object literal.
+            (_, Some((_, Ty::Fn(f)))) => self.sig_of(f).ret,
+            // The literal's that gives itself was left out (`own_iterator`).
+            _ if self.classes[c].object.is_some() => ty,
+            _ => return None,
+        };
+        self.next_value(make)
+    }
+
+    /// What `next()` of an iterator of type `it` gives as `value`.
+    pub(super) fn next_value(&self, it: Ty) -> Option<Ty> {
+        let Ty::Obj(it) = it else { return None };
+        if let Some((value, _)) = self.classes[it].methods.get("__value") {
+            return Some(value.ret);
+        }
+        let result = match (self.classes[it].methods.get("next"), self.field(it, "next")) {
+            (Some((sig, _)), _) => sig.ret,
+            (_, Some((_, Ty::Fn(f)))) => self.sig_of(f).ret,
+            _ => return None,
+        };
+        let results = match result {
+            Ty::Union(u) => self.members(u),
+            t => vec![t],
+        };
+        let mut all: Option<Ty> = None;
+        for r in results {
+            let Ty::Obj(r) = r else { return None };
+            if self.classes[r].literals.get("done").is_some_and(|l| l.len() == 1 && l[0] == "btrue") {
+                continue;
+            }
+            let (_, value) = self.field(r, "value")?;
+            all = Some(all.map_or(value, |t| self.joined(t, value)));
+        }
+        all
+    }
+
+    /// For the library's `__Iterable<T>` and `__Iterator<T>`: whether it is
+    /// the second, and `T`.
+    pub(super) fn iteration(&self, ty: Ty) -> Option<(bool, Ty)> {
+        let Ty::Obj(c) = ty else { return None };
+        match &self.classes[c].generic {
+            Some((g, args)) if g == "__Iterable" || g == "__Iterator" => Some((g == "__Iterator", args[0])),
+            _ => None,
+        }
+    }
+
+    /// Makes an `Iterable` or `Iterator`, whichever `want` is, of the value
+    /// on the stack if it is something else that can be iterated.
+    pub(super) fn to_iteration(&mut self, func: &mut Func, span: Span, want: Ty, got: Ty) -> R<Option<Ty>> {
+        let Some((iterator, item)) = self.iteration(want) else { return Ok(None) };
+        if self.assignable(want, got) {
+            return Ok(None);
+        }
+        let name = match got {
+            Ty::Arr(_) if !iterator => "__array_iterable",
+            Ty::Str if !iterator => "__str_iterable",
+            Ty::Obj(_) if !iterator && self.iterated(got).is_some() => {
+                return self.library_with(func, span, "__iterable", got, "@iterator", &[item]).map(Some);
+            }
+            Ty::Obj(_) if self.next_value(got).is_some() => return self.protocol(func, span, got, item).map(Some),
+            _ => return Ok(None),
+        };
+        func.scopes.push(HashMap::new());
+        let it = format!("%it{}", func.label_ids);
+        func.label_ids += 1;
+        self.bind_local(func, &it, got);
+        let r = self.library_of(func, span, name, ident(&it, span), &[item]);
+        func.scopes.pop();
+        r.map(Some)
+    }
+
+    /// `__firsts(x, n)`: `x` itself, or an array of the first `n` of what it
+    /// gives if it is not one with elements.
+    pub(super) fn firsts(&mut self, func: &mut Func, c: &ast::CallExpr) -> R<Ty> {
+        let ty = self.expr(func, &c.args[0].expr)?;
+        if self.iterated(ty).is_none() {
+            return Ok(ty);
+        }
+        self.library_call(func, c.span, "__iter_firsts", ty, vec![c.args[1].clone()], None)
+    }
+
+    /// `{ next() { ... } }` where an `Iterator<item>` is wanted.
+    pub(super) fn iterator_lit(&mut self, func: &mut Func, o: &ast::ObjectLit, item: Ty) -> R<Ty> {
+        let named = |p: &ast::PropOrSpread, name: &str| {
+            let ast::PropOrSpread::Prop(p) = p else { return false };
+            let key = match &**p {
+                ast::Prop::KeyValue(kv) => &kv.key,
+                ast::Prop::Method(m) => &m.key,
+                _ => return false,
+            };
+            matches!(key, ast::PropName::Ident(i) if *i.sym == *name)
+        };
+        if !o.props.iter().any(|p| named(p, "next")) {
+            // `{ [Symbol.iterator]() { ... } }`
+            let ty = self.object_lit(func, o, None)?;
+            let Some(to) = self.iterable_of(item) else { return self.err(o.span, "a new instance of `Iterable`") };
+            return match self.to_iteration(func, o.span, to, ty)? {
+                Some(t) => Ok(t),
+                None => self.err(o.span, "this object cannot be iterated"),
+            };
+        }
+        let span = o.span;
+        self.library_of(func, span, "__protocol_like", ast::Expr::Object(o.clone()), &[item])
+    }
+
+    fn iterable_of(&self, item: Ty) -> Option<Ty> {
+        self.classes.iter().position(|c| matches!(&c.generic, Some((g, a)) if g == "__Iterable" && a[0] == item)).map(Ty::Obj)
+    }
+
+    /// An iterator of the library that goes through `next()` of the value of
+    /// type `ty` on the stack, whose values are `item`s.
+    fn protocol(&mut self, func: &mut Func, span: Span, ty: Ty, item: Ty) -> R<Ty> {
+        let Ty::Obj(c) = ty else { unreachable!("it has `next`") };
+        let result = match (self.classes[c].methods.get("next"), self.field(c, "next")) {
+            (Some((sig, _)), _) => sig.ret,
+            (_, Some((_, Ty::Fn(f)))) => self.sig_of(f).ret,
+            _ => unreachable!("it has `next`"),
+        };
+        self.library_with(func, span, "__protocol", ty, "next", &[item, result])
+    }
+
+    /// `name<types>(() => x.method())` for the value `x` on the stack.
+    fn library_with(&mut self, func: &mut Func, span: Span, name: &str, ty: Ty, method: &str, types: &[Ty]) -> R<Ty> {
+        func.scopes.push(HashMap::new());
+        let it = format!("%it{}", func.label_ids);
+        func.label_ids += 1;
+        func.captured.insert(it.clone());
+        self.bind_local(func, &it, ty);
+        let body = Box::new(ast::ArrowFunctionBody::Expr(method_of(&it, method, span)));
+        let f = ast::Expr::Arrow(ast::ArrowExpr { span, body, ..Default::default() });
+        let r = self.library_of(func, span, name, f, types);
+        func.scopes.pop();
+        r
+    }
+
+    /// Calls library function `name<types>(e)`.
+    fn library_of(&mut self, func: &mut Func, span: Span, name: &str, e: ast::Expr, types: &[Ty]) -> R<Ty> {
+        let mut env = self.type_env.borrow().last().cloned().unwrap_or_default();
+        let mut params = Vec::new();
+        for (i, ty) in types.iter().enumerate() {
+            let t = format!("%item{i}");
+            env.insert(t.clone(), *ty);
+            let t = ast::TsEntityName::Ident(ast::Ident::new_no_ctxt(t.into(), span));
+            params.push(Box::new(ast::TsType::TsTypeRef(ast::TsTypeRef { span, type_name: t, type_params: None })));
+        }
+        let call = ast::CallExpr {
+            span,
+            callee: ast::Callee::Expr(Box::new(ident(name, span))),
+            args: vec![super::records::arg(e)],
+            type_args: Some(Box::new(ast::TsTypeParamInstantiation { span, params })),
+            ..Default::default()
+        };
+        self.type_env.borrow_mut().push(env);
+        let r = self.call(func, &call);
+        self.type_env.borrow_mut().pop();
+        r
     }
 
     /// `for...of` over the value on the stack, of type `ty`:
@@ -215,8 +383,16 @@ impl<'a> Compiler<'a> {
         func.scopes.push(HashMap::new());
         let it = format!("%it{}", func.label_ids);
         func.label_ids += 1;
-        let got = self.accessor(func, span, ty, "__iterate", Vec::new())?;
+        let mut got = self.accessor(func, span, ty, "@iterator", Vec::new())?;
+        if !matches!(got, Ty::Obj(c) if self.classes[c].methods.contains_key("__more")) {
+            let item = self.iterated(ty).expect("checked by `for_of`");
+            got = self.protocol(func, span, got, item)?;
+        }
         self.bind_local(func, &it, got);
+        if Self::suspending(func, &*f.body) {
+            // Opened by `for_of`.
+            Self::unguard(func);
+        }
         let method = |name: &str| {
             let prop = ast::MemberProp::Ident(ast::IdentName::new(name.into(), span));
             let callee = ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(ident(&it, span)), prop });
@@ -227,11 +403,19 @@ impl<'a> Compiler<'a> {
         v.decls[0].init = Some(method("__value"));
         let stmts = vec![ast::Stmt::Decl(ast::Decl::Var(v)), (*f.body).clone()];
         let body = Box::new(ast::Stmt::Block(ast::BlockStmt { span, stmts, ..Default::default() }));
-        let r = self.stmt(func, &ast::Stmt::While(ast::WhileStmt { span, test: method("__more"), body }));
+        let mut s = ast::Stmt::While(ast::WhileStmt { span, test: method("__more"), body });
+        if matches!(got, Ty::Obj(c) if matches!(&self.classes[c].generic, Some((g, _)) if matches!(g.as_str(), "Generator" | "__Iterator" | "__Protocol"))) {
+            // A generator that is left early runs its `finally`s.
+            let close = ast::Stmt::Expr(ast::ExprStmt { span, expr: method("__close") });
+            let of = |s| ast::BlockStmt { span, stmts: vec![s], ..Default::default() };
+            s = ast::Stmt::Try(Box::new(ast::TryStmt { span, block: of(s), handler: None, finalizer: Some(of(close)) }));
+        }
+        let r = self.stmt(func, &s);
         func.scopes.pop();
         r
     }
 
+    /// `for (const x of xs)`.
     pub(super) fn for_of(&mut self, func: &mut Func, f: &ast::ForOfStmt) -> R<()> {
         if f.is_await {
             return self.err(f.span, "`for await` is not supported yet");
@@ -246,7 +430,22 @@ impl<'a> Compiler<'a> {
         if ann.is_some() {
             return self.err(d.span, "the variable of `for...of` cannot have a type");
         }
-        let ty = self.expr(func, &f.right)?;
+        let suspending = Self::suspending(func, &*f.body);
+        if suspending {
+            Self::guard(func);
+        }
+        let mut ty = self.expr(func, &f.right)?;
+        if suspending {
+            // An iterator keeps the place by itself.
+            match ty {
+                Ty::Arr(_) => ty = self.library_call(func, f.span, "__array_values", ty, Vec::new(), None)?,
+                Ty::Str => ty = self.library_call(func, f.span, "__str_values", ty, Vec::new(), None)?,
+                _ => {}
+            }
+            if self.iterated(ty).is_none() {
+                return self.err(f.right.span(), format!("{} cannot be iterated yet", self.tn(ty)));
+            }
+        }
         let elem = match ty {
             Ty::Arr(k) => self.elem(k),
             Ty::Str => Ty::Str,
@@ -377,4 +576,10 @@ impl<'a> Compiler<'a> {
             (None, false) => self.err(span, "`continue` outside a loop"),
         }
     }
+}
+
+fn method_of(obj: &str, name: &str, span: Span) -> Box<ast::Expr> {
+    let prop = ast::MemberProp::Ident(ast::IdentName::new(name.into(), span));
+    let callee = ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(ident(obj, span)), prop });
+    Box::new(ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(callee)), ..Default::default() }))
 }
