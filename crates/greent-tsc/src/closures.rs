@@ -141,11 +141,13 @@ impl<'a> Compiler<'a> {
         let mut nested = Nested::default();
         body.visit_with(&mut nested);
         func.captured = nested.names;
-        let params: Vec<(String, String, Ty)> = func.scopes[0]
+        let mut params: Vec<(String, String, Ty)> = func.scopes[0]
             .iter()
             .filter(|(n, (_, _, slot))| matches!(slot, Slot::Param(_)) && func.captured.contains(*n))
             .map(|(n, (w, t, _))| (n.clone(), w.clone(), *t))
             .collect();
+        // The same program must give the same module every time.
+        params.sort_by(|a, b| a.0.cmp(&b.0));
         for (name, wasm, ty) in params {
             func.emit(&format!("local.get {wasm}"));
             self.bind_local(func, &name, ty);
