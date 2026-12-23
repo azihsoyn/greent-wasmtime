@@ -6,8 +6,9 @@ use std::process::Command;
 
 fn run(name: &str) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tsc");
-    let source = std::fs::read_to_string(dir.join(format!("{name}.ts"))).unwrap();
-    let wasm = greent_tsc::compile(&format!("{name}.ts"), &source).unwrap_or_else(|e| panic!("{e}"));
+    let file = dir.join(format!("{name}.ts"));
+    let source = std::fs::read_to_string(&file).unwrap();
+    let wasm = greent_tsc::compile(file.to_str().unwrap(), &source).unwrap_or_else(|e| panic!("{e}"));
     let path = std::env::temp_dir().join(format!("greent-tsc-{name}-{}.wasm", std::process::id()));
     std::fs::write(&path, wasm).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_greent")).arg("--workers").arg("1").arg(&path).output().unwrap();
@@ -135,4 +136,10 @@ fn loop_closures_match_node() {
 #[test]
 fn finally_matches_node() {
     run("finally");
+}
+
+/// A program in several files, with names that mean other things in others.
+#[test]
+fn imports_match_node() {
+    run("imports");
 }
