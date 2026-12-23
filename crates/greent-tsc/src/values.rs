@@ -66,7 +66,7 @@ impl<'a> Compiler<'a> {
 
     /// The type of `c ? a : b` for `a` and `b` of these types.
     pub(super) fn joined(&self, a: Ty, b: Ty) -> Ty {
-        if a.numeric() && b.numeric() {
+        let ty = if a.numeric() && b.numeric() {
             if a == b { a } else { Ty::Num }
         } else if self.assignable(a, b) {
             a
@@ -74,7 +74,10 @@ impl<'a> Compiler<'a> {
             b
         } else {
             self.union_of(vec![a, b])
-        }
+        };
+        self.flow(ty, a);
+        self.flow(ty, b);
+        ty
     }
 
     /// The code that turns a `from` into the `to` it was joined into.
@@ -141,7 +144,7 @@ impl<'a> Compiler<'a> {
 
     /// `left || right`, `left && right` or `left ?? right`, with `left` (of
     /// type `l`, narrowed to `now`) on the stack, as the value of one of them.
-    pub(super) fn logical_value(&mut self, func: &mut Func, b: &ast::BinExpr, l: Ty, now: Ty) -> R<Ty> {
+    pub(super) fn logical_value(&mut self, func: &mut Func, b: &ast::BinExpr, (l, now): (Ty, Ty), hint: Option<Ty>) -> R<Ty> {
         use ast::BinaryOp as B;
         if l == Ty::Void {
             return self.err(b.left.span(), "a void value has no result");
@@ -174,7 +177,7 @@ impl<'a> Compiler<'a> {
             func.narrow_to(self.narrowings(func, &b.left, b.op == B::LogicalOr));
         }
         let before = std::mem::take(&mut func.code);
-        let r = self.expr_hint(func, &b.right, Some(left));
+        let r = self.expr_hint(func, &b.right, hint.or(Some(left)));
         let right = std::mem::replace(&mut func.code, before);
         func.narrow = state;
         self.forget_assigned(func, &b.right);

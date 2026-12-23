@@ -178,7 +178,7 @@ impl<'a> Compiler<'a> {
     /// The type a read of the variable or field `key` (declared `ty`) gives
     /// here, converting the value on the stack if it is narrowed.
     pub(super) fn narrowed_read(&self, func: &mut Func, raw: bool, key: Option<&str>, ty: Ty) -> Ty {
-        let (false, Ty::Union(_), Some(key)) = (raw, ty, key) else { return ty };
+        let (false, Ty::Union(_) | Ty::Obj(_), Some(key)) = (raw, ty, key) else { return ty };
         match func.narrowed(key) {
             Some(t) => {
                 self.from_union(func, t);
@@ -277,6 +277,9 @@ impl<'a> Compiler<'a> {
                 }
                 out
             }
+            t if self.discriminated(func, t, negate, so_far).is_some() => {
+                self.discriminated(func, t, negate, so_far).into_iter().collect()
+            }
             ast::Expr::Bin(b) => {
                 // `typeof x === "name"`, `x === null` and `x instanceof C`.
                 let (x, keep): (&ast::Expr, Box<dyn Fn(Ty) -> bool>) = if let Some((arg, name, neg)) = typeof_test(b) {
@@ -294,21 +297,14 @@ impl<'a> Compiler<'a> {
                     let sub = move |m: Ty| {
                         matches!(m, Ty::Obj(k) if classes.iter().any(|c| matches!(c, Ty::Obj(c) if me.subclass(k, *c))))
                     };
-                    if negate {
-                        (&*b.left, Box::new(move |m: Ty| !sub(m)))
-                    } else {
-                        (&*b.left, Box::new(sub))
+                    if !negate {
+                        return self.instance_narrowing(func, b, so_far).into_iter().collect();
                     }
+                    (&*b.left, Box::new(move |m: Ty| !sub(m)))
                 } else {
                     return Vec::new();
                 };
                 let Some((key, kept)) = self.kept(func, x, so_far, &*keep) else { return Vec::new() };
-                // `x instanceof C` makes `x` a `C`, whichever subclass it is.
-                if let (B::InstanceOf, false, ast::Expr::Ident(c)) = (b.op, negate, &*b.right) {
-                    let mut classes = self.classes_named(&c.sym).unwrap_or_default();
-                    classes.retain(|c| kept.iter().any(|m| matches!((m, c), (Ty::Obj(k), Ty::Obj(c)) if self.subclass(*k, *c))));
-                    return vec![(key, self.union_of(classes))];
-                }
                 vec![(key, self.union_of(kept))]
             }
             // A value as a condition: `null` and `undefined` are false, objects true.
@@ -321,6 +317,43 @@ impl<'a> Compiler<'a> {
                 self.kept(func, x, so_far, &keep).map(|(key, kept)| (key, self.union_of(kept))).into_iter().collect()
             }
         }
+    }
+
+    /// `x instanceof C`: each type that `x` can have, if it is a `C`, or else
+    /// `C`, where that can be one of them.
+    fn instance_narrowing(&self, func: &Func, b: &ast::BinExpr, so_far: &[(String, Ty)]) -> Option<(String, Ty)> {
+        let ast::Expr::Ident(name) = &*b.right else { return None };
+        let classes = self.classes_named(&name.sym)?;
+        let (key, declared) = self.path_after(func, so_far, &b.left)?;
+        let now = known(func, so_far, &key).unwrap_or(declared);
+        let members = if let Ty::Union(u) = now { self.members(u) } else { vec![now] };
+        let mut found = Vec::new();
+        for c in &classes {
+            let Ty::Obj(c) = *c else { continue };
+            for m in &members {
+                match *m {
+                    Ty::Obj(k) if self.subclass(k, c) => found.push(k),
+                    Ty::Obj(k) if self.subclass(c, k) || self.conforms(k, c) => found.push(c),
+                    _ => {}
+                }
+            }
+        }
+        if found.is_empty() {
+            return None;
+        }
+        // A class stands for its subclasses.
+        let all = found.clone();
+        found.retain(|&c| !all.iter().any(|&k| k != c && self.subclass(c, k)));
+        let ty = self.union_of(found.into_iter().map(Ty::Obj).collect());
+        (ty != now).then_some((key, ty))
+    }
+
+    /// `x.kind === "a"`, where only some members of the union `x` have that
+    /// literal in the field.
+    fn discriminated(&self, func: &Func, test: &ast::Expr, negate: bool, so_far: &[(String, Ty)]) -> Option<(String, Ty)> {
+        let (x, field, literal, equal) = Self::field_test(test)?;
+        let (key, kept) = self.kept(func, x, so_far, &|m| self.may_hold(m, field, &literal, equal != negate))?;
+        Some((key, self.union_of(kept)))
     }
 
     /// The key of `x` and the members of its union that `keep` keeps; `None`

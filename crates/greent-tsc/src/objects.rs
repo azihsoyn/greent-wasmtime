@@ -1,0 +1,1002 @@
+//! Object types: interfaces, `type P = { ... }`, `{ x: number }` and object
+//! literals. Each is a class without methods of its own: a struct with a
+//! class index and its fields, where a method is a field holding a closure.
+//!
+//! A literal becomes an instance of the type expected where it stands, so
+//! most values of an interface type are that interface's own struct, and its
+//! fields are read directly. When a value of another class goes where the
+//! interface is expected (`Spec::flows`), the interface is open: its values
+//! are of the root struct `$O`, and its fields and methods are reached
+//! through functions that look at the class index. As in TypeScript, two
+//! types match by their fields and methods, whatever their names.
+
+use std::collections::{BTreeSet, HashMap};
+use std::fmt::Write as _;
+
+use swc_common::{Span, Spanned};
+use swc_ecma_ast as ast;
+
+use super::{strip, unions, Class, Compiler, Func, Kind, R, Sig, Ty};
+
+/// Between the fields in a shape's name, and before each literal of a field.
+const FIELD: char = '\u{1}';
+const LITERAL: char = '\u{2}';
+
+/// What declares an object type.
+#[derive(Clone)]
+pub(super) enum Object<'a> {
+    Decl(ObjectDecl<'a>),
+    /// A type without a name, known by its fields.
+    Shape(Vec<Member>),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ObjectDecl<'a> {
+    pub(super) type_params: &'a Option<Box<ast::TsTypeParamDecl>>,
+    extends: &'a [ast::TsExprWithTypeArgs],
+    pub(super) members: &'a [ast::TsTypeElement],
+}
+
+#[derive(Clone)]
+pub(super) struct Member {
+    pub(super) name: String,
+    pub(super) ty: Ty,
+    /// The only values it can have, if its type is made of literals.
+    pub(super) literals: Vec<String>,
+}
+
+/// A function that an open type needs: to read or write a field, to call a
+/// method (fields by their position), or to tell its values from others.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Access {
+    Get(usize, usize),
+    Set(usize, usize),
+    Call(usize, usize),
+    Is(usize),
+}
+
+/// A literal, as `Member::literals` holds it.
+fn literal_text(e: &ast::Expr) -> Option<String> {
+    match strip(e) {
+        ast::Expr::Lit(ast::Lit::Str(s)) => Some(format!("s{}", s.value.to_string_lossy())),
+        ast::Expr::Lit(ast::Lit::Num(n)) => Some(format!("n{}", n.value)),
+        ast::Expr::Lit(ast::Lit::Bool(b)) => Some(format!("b{}", b.value)),
+        _ => None,
+    }
+}
+
+/// The name of a property that can be a field.
+fn prop_name(k: &ast::PropName) -> Option<String> {
+    match k {
+        ast::PropName::Ident(i) => Some(i.sym.to_string()),
+        ast::PropName::Str(s) => {
+            let s = s.value.to_string_lossy().into_owned();
+            let plain = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+            (!s.is_empty() && !s.starts_with(|c: char| c.is_ascii_digit()) && s.chars().all(plain)).then_some(s)
+        }
+        _ => None,
+    }
+}
+
+impl<'a> Compiler<'a> {
+    /// Declares the interfaces and type aliases of the program.
+    pub(super) fn declare_objects(&mut self, stmts: &[&'a ast::Stmt]) -> R<()> {
+        for s in stmts {
+            let (ident, decl) = match s {
+                ast::Stmt::Decl(ast::Decl::TsInterface(i)) => {
+                    (&i.id, ObjectDecl { type_params: &i.type_params, extends: &i.extends, members: &i.body.body })
+                }
+                ast::Stmt::Decl(ast::Decl::TsTypeAlias(t)) => match super::strip_ts(&t.type_ann) {
+                    ast::TsType::TsTypeLit(l) => {
+                        (&t.id, ObjectDecl { type_params: &t.type_params, extends: &[], members: &l.members })
+                    }
+                    _ => {
+                        if self.aliases.insert(t.id.sym.to_string(), t).is_some() {
+                            return self.err(t.id.span, format!("`{}` is declared twice", t.id.sym));
+                        }
+                        continue;
+                    }
+                },
+                _ => continue,
+            };
+            let name = ident.sym.to_string();
+            if self.class_ids.contains_key(&name) || self.generic_objects.contains_key(&name) || self.aliases.contains_key(&name) {
+                return self.err(ident.span, format!("`{name}` is declared twice"));
+            }
+            if decl.type_params.is_some() {
+                self.generic_objects.insert(name, decl);
+            } else {
+                self.add_object(name.clone(), name, Object::Decl(decl), None);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn add_object(&mut self, name: String, shown: String, object: Object<'a>, generic: Option<(String, Vec<Ty>)>) {
+        let env = match (&generic, &object) {
+            (Some((_, args)), Object::Decl(d)) => Self::type_param_names(d.type_params).into_iter().zip(args.iter().copied()).collect(),
+            _ => HashMap::new(),
+        };
+        self.add_class(name, shown, self.no_class, generic);
+        let c = self.classes.last_mut().expect("added above");
+        (c.object, c.env) = (Some(object), env);
+    }
+
+    /// The type a type alias stands for, with the type arguments `ta`.
+    pub(super) fn alias(&self, i: &ast::Ident, ta: Option<&ast::TsTypeParamInstantiation>) -> Option<R<Ty>> {
+        let t = *self.aliases.get(&*i.sym)?;
+        let names = Self::type_param_names(&t.type_params);
+        let given = ta.map_or(&[][..], |ta| &ta.params[..]);
+        if names.len() != given.len() {
+            return Some(self.err(i.span, format!("`{}` takes {} type arguments", i.sym, names.len())));
+        }
+        let args: R<Vec<Ty>> = given.iter().map(|t| self.ty(t)).collect();
+        let env = match args {
+            Ok(args) => names.into_iter().zip(args).collect(),
+            Err(e) => return Some(Err(e)),
+        };
+        if self.type_env.borrow().len() > 100 {
+            return Some(self.err(i.span, format!("`{}` stands for itself", i.sym)));
+        }
+        self.type_env.borrow_mut().push(env);
+        let ty = self.ty(&t.type_ann);
+        self.type_env.borrow_mut().pop();
+        Some(ty)
+    }
+
+    /// The literals a type is made of; empty if it holds anything else.
+    pub(super) fn literals(&self, t: &ast::TsType, depth: usize) -> Vec<String> {
+        match super::strip_ts(t) {
+            ast::TsType::TsLitType(l) => match &l.lit {
+                ast::TsLit::Str(s) => vec![format!("s{}", s.value.to_string_lossy())],
+                ast::TsLit::Number(n) => vec![format!("n{}", n.value)],
+                ast::TsLit::Bool(b) => vec![format!("b{}", b.value)],
+                _ => Vec::new(),
+            },
+            ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u)) => {
+                let all: Vec<Vec<String>> = u.types.iter().map(|t| self.literals(t, depth)).collect();
+                if all.iter().any(Vec::is_empty) { Vec::new() } else { all.concat() }
+            }
+            ast::TsType::TsTypeRef(r) if r.type_params.is_none() && depth < 100 => match &r.type_name {
+                ast::TsEntityName::Ident(i) => self.aliases.get(&*i.sym).map_or(Vec::new(), |t| self.literals(&t.type_ann, depth + 1)),
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        }
+    }
+
+    /// `{ x: number; ... }` as a type.
+    pub(super) fn type_lit(&self, l: &ast::TsTypeLit) -> R<Ty> {
+        let mut members = Vec::new();
+        self.add_members(&l.members, &mut members)?;
+        self.shape(l.span, members)
+    }
+
+    /// `A & B`, for object types.
+    pub(super) fn intersection(&self, t: &ast::TsIntersectionType) -> R<Ty> {
+        let mut members: Vec<Member> = Vec::new();
+        for t in &t.types {
+            let Ty::Obj(c) = self.ty(t)? else {
+                return self.err(t.span(), "only object types can be joined with `&` yet");
+            };
+            for m in self.object_members(c, t.span())? {
+                match members.iter_mut().find(|o| o.name == m.name) {
+                    Some(o) if o.ty == m.ty && (o.literals.is_empty() || m.literals.is_empty() || o.literals == m.literals) => {
+                        if o.literals.is_empty() {
+                            o.literals = m.literals;
+                        }
+                    }
+                    Some(_) => return self.err(t.span(), format!("`{}` has two types", m.name)),
+                    None => members.push(m),
+                }
+            }
+        }
+        self.shape(t.span, members)
+    }
+
+    /// The object type with these fields. If there is none, the next compile
+    /// has it, and this one fails (as `class_instance`).
+    fn shape(&self, span: Span, members: Vec<Member>) -> R<Ty> {
+        let mut name = String::from("{");
+        let mut keys = Vec::new();
+        for m in &members {
+            name.push(FIELD);
+            name.push_str(&m.name);
+            for l in &m.literals {
+                name.push(LITERAL);
+                name.push_str(l);
+            }
+            keys.push(self.ty_key(m.ty));
+        }
+        self.instance_with(span, "an object type", (name, keys)).map(Ty::Obj)
+    }
+
+    /// The fields of the shape that `shape` named `name`.
+    pub(super) fn shape_members(name: &str, types: &[Ty]) -> Vec<Member> {
+        let fields = name.split(FIELD).skip(1).zip(types);
+        fields
+            .map(|(f, ty)| {
+                let mut parts = f.split(LITERAL).map(String::from);
+                Member { name: parts.next().unwrap_or_default(), ty: *ty, literals: parts.collect() }
+            })
+            .collect()
+    }
+
+    pub(super) fn shape_shown(&self, members: &[Member]) -> String {
+        let fields: Vec<String> = members.iter().map(|m| format!("{}: {}", m.name, self.tn(m.ty))).collect();
+        format!("{{ {} }}", fields.join("; "))
+    }
+
+    /// The fields of object type `c`, inherited ones first.
+    pub(super) fn object_members(&self, c: usize, span: Span) -> R<Vec<Member>> {
+        match &self.classes[c].object {
+            None => self.err(span, format!("`{}` is a class, not an object type", self.classes[c].shown)),
+            Some(Object::Shape(m)) => Ok(m.clone()),
+            Some(Object::Decl(d)) => {
+                if self.type_env.borrow().len() > 100 {
+                    return self.err(span, format!("`{}` extends itself", self.classes[c].shown));
+                }
+                self.type_env.borrow_mut().push(self.classes[c].env.clone());
+                let members = self.decl_members(d);
+                self.type_env.borrow_mut().pop();
+                members
+            }
+        }
+    }
+
+    fn decl_members(&self, d: &ObjectDecl) -> R<Vec<Member>> {
+        let mut out: Vec<Member> = Vec::new();
+        for e in d.extends {
+            let ast::Expr::Ident(i) = &*e.expr else {
+                return self.err(e.span, "only a named type can be extended");
+            };
+            let c = match self.alias(i, e.type_args.as_deref()) {
+                Some(t) => match t? {
+                    Ty::Obj(c) => c,
+                    _ => return self.err(e.span, format!("`{}` is not an object type", i.sym)),
+                },
+                None => self.class_named(i, e.type_args.as_deref())?,
+            };
+            for m in self.object_members(c, e.span)? {
+                if !out.iter().any(|o| o.name == m.name) {
+                    out.push(m);
+                }
+            }
+        }
+        self.add_members(d.members, &mut out)?;
+        Ok(out)
+    }
+
+    /// Adds what `elements` declare, over what is inherited.
+    fn add_members(&self, elements: &[ast::TsTypeElement], out: &mut Vec<Member>) -> R<()> {
+        let inherited = out.len();
+        for e in elements {
+            let (key, optional, ty, literals) = match e {
+                ast::TsTypeElement::TsPropertySignature(p) => {
+                    let Some(t) = &p.type_ann else { return self.err(p.span, "a field needs a type") };
+                    (&p.key, p.optional, self.ty(&t.type_ann)?, self.literals(&t.type_ann, 0))
+                }
+                ast::TsTypeElement::TsMethodSignature(m) => {
+                    if m.type_params.is_some() {
+                        return self.err(m.span, "methods with type parameters are not supported in object types yet");
+                    }
+                    let Some(ret) = &m.type_ann else { return self.err(m.span, "a method needs a return type") };
+                    (&m.key, m.optional, self.ts_signature(&m.params, &ret.type_ann)?, Vec::new())
+                }
+                e => return self.err(e.span(), "this member of an object type is not supported yet"),
+            };
+            let name = match &**key {
+                ast::Expr::Ident(i) => i.sym.to_string(),
+                _ => return self.err(e.span(), "a field needs a plain name"),
+            };
+            if matches!(ty, Ty::Void) {
+                return self.err(e.span(), format!("the field `{name}` cannot be void"));
+            }
+            let ty = if optional { self.optional(ty) } else { ty };
+            let m = Member { name, ty, literals: if optional { Vec::new() } else { literals } };
+            match out.iter().position(|o| o.name == m.name) {
+                Some(i) if i < inherited => out[i] = m,
+                Some(_) => return self.err(e.span(), format!("`{}` is declared twice", m.name)),
+                None => out.push(m),
+            }
+        }
+        Ok(())
+    }
+
+    /// Gives the object type `id` its fields.
+    pub(super) fn declare_object_fields(&mut self, id: usize) -> R<()> {
+        let mut fields = Vec::new();
+        for m in self.object_members(id, Span::default())? {
+            // An int32 until a store shows otherwise, as in a class.
+            let key = (self.classes[id].name.clone(), m.name.clone());
+            let ty = if m.ty == Ty::Num && !self.spec.num_fields.contains(&key) { Ty::Int } else { m.ty };
+            if !m.literals.is_empty() {
+                self.classes[id].literals.insert(m.name.clone(), m.literals);
+            }
+            fields.push((m.name, ty));
+        }
+        self.classes[id].fields = fields;
+        Ok(())
+    }
+
+    /// Whether every value of class `got` is one of object type `want`.
+    pub(super) fn conforms(&self, want: usize, got: usize) -> bool {
+        if self.classes[want].object.is_none() {
+            return false;
+        }
+        // Types that name themselves: what is being shown is taken as true.
+        if self.conforming.borrow().contains(&(want, got)) {
+            return true;
+        }
+        self.conforming.borrow_mut().push((want, got));
+        let ok = self.classes[want].fields.iter().all(|(name, ty)| self.has_member(want, got, name, *ty));
+        self.conforming.borrow_mut().pop();
+        ok
+    }
+
+    fn has_member(&self, want: usize, got: usize, name: &str, ty: Ty) -> bool {
+        if let Some((_, t)) = self.field(got, name) {
+            let literals = match (self.classes[want].literals.get(name), self.classes[got].literals.get(name)) {
+                (Some(w), Some(g)) => g.iter().all(|l| w.contains(l)),
+                (Some(_), None) => false,
+                (None, _) => true,
+            };
+            return literals && self.assignable(ty, t);
+        }
+        match (self.classes[got].methods.get(name), self.fn_member(ty)) {
+            (Some((sig, _)), Some(f)) => {
+                let want = self.sig_of(f);
+                let params = sig.params.iter().enumerate().all(|(i, t)| match want.params.get(i) {
+                    Some(w) => self.assignable(*t, *w) || self.assignable(*w, *t),
+                    None => self.takes_undefined(*t),
+                });
+                params && (want.ret == Ty::Void || self.assignable(want.ret, sig.ret))
+            }
+            (Some(_), None) => false,
+            (None, _) => self.takes_undefined(ty),
+        }
+    }
+
+    /// The function type in `ty`, a function or a union with one.
+    fn fn_member(&self, ty: Ty) -> Option<usize> {
+        match ty {
+            Ty::Fn(f) => Some(f),
+            Ty::Union(u) => self.members(u).into_iter().find_map(|m| if let Ty::Fn(f) = m { Some(f) } else { None }),
+            _ => None,
+        }
+    }
+
+    /// Records that a value of type `got` goes where `want` is expected.
+    pub(super) fn flow(&self, want: Ty, got: Ty) {
+        match (want, got) {
+            (Ty::Obj(w), Ty::Obj(g)) if !self.subclass(g, w) => {
+                self.new_flows.borrow_mut().insert((self.classes[g].name.clone(), self.classes[w].name.clone()));
+            }
+            (Ty::Union(u), Ty::Obj(g)) => {
+                let members = self.members(u);
+                if !members.iter().any(|m| matches!(m, Ty::Obj(w) if self.subclass(g, *w))) {
+                    if let Some(m) = members.iter().find(|m| **m != Ty::Null && self.assignable(**m, got)) {
+                        self.flow(*m, got);
+                    }
+                }
+            }
+            (Ty::Union(_), Ty::Union(v)) => self.members(v).into_iter().for_each(|g| self.flow(want, g)),
+            _ => {}
+        }
+    }
+
+    /// Whether values of other classes go where object type `c` is expected.
+    pub(super) fn open(&self, c: usize) -> bool {
+        self.classes[c].object.is_some() && self.spec.flows.iter().any(|(_, to)| *to == self.classes[c].name)
+    }
+
+    pub(super) fn any_open(&self) -> bool {
+        !self.spec.flows.is_empty()
+    }
+
+    fn need(&self, a: Access) {
+        self.accesses.borrow_mut().insert(a);
+    }
+
+    fn access_name(&self, a: Access) -> String {
+        let name = |c: usize, f: usize| format!("{}_{}", self.classes[c].name, self.classes[c].fields[f - 1].0);
+        match a {
+            Access::Get(c, f) => format!("$get_{}", name(c, f)),
+            Access::Set(c, f) => format!("$set_{}", name(c, f)),
+            Access::Call(c, f) => format!("$call_{}", name(c, f)),
+            Access::Is(c) => format!("$is_{}", self.classes[c].name),
+        }
+    }
+
+    /// Calls the function for `a` of an open type.
+    fn call_access(&self, a: Access) -> String {
+        self.need(a);
+        format!("call {}", self.access_name(a))
+    }
+
+    /// The code that reads, or stores in, field `idx` of the `c` on the stack.
+    pub(super) fn get_field(&self, c: usize, idx: usize) -> String {
+        if self.open(c) { self.call_access(Access::Get(c, idx)) } else { format!("struct.get ${} {idx}", self.cname(c)) }
+    }
+
+    pub(super) fn set_field(&self, c: usize, idx: usize) -> String {
+        if self.open(c) { self.call_access(Access::Set(c, idx)) } else { format!("struct.set ${} {idx}", self.cname(c)) }
+    }
+
+    /// Whether the `anyref` on the stack is a value of class `c`.
+    pub(super) fn is_class(&self, c: usize) -> String {
+        if self.open(c) { self.call_access(Access::Is(c)) } else { format!("ref.test (ref ${})", self.cname(c)) }
+    }
+
+    /// `obj.method(args)` on an open type whose field `idx`, of type `f`, is
+    /// the method, with `obj` on the stack.
+    pub(super) fn open_call(&mut self, func: &mut Func, c: &ast::CallExpr, cid: usize, idx: usize, f: usize) -> R<Ty> {
+        let sig = self.sig_of(f);
+        self.args(func, c.span, &c.args, &sig.params, String::new())?;
+        func.emit(&self.call_access(Access::Call(cid, idx)));
+        self.impure(func);
+        Ok(sig.ret)
+    }
+
+    /// The classes whose instances can be where object type `c` is expected.
+    fn implementers(&self, c: usize) -> BTreeSet<usize> {
+        let (mut seen, mut todo, mut out) = (BTreeSet::new(), vec![c], BTreeSet::new());
+        while let Some(c) = todo.pop() {
+            if !seen.insert(c) {
+                continue;
+            }
+            if self.classes[c].object.is_none() {
+                out.extend((0..self.classes.len()).filter(|&k| self.classes[k].object.is_none() && !self.classes[k].decl.is_abstract && self.subclass(k, c)));
+                continue;
+            }
+            let name = &self.classes[c].name;
+            if self.spec.made.contains(name) {
+                out.insert(c);
+            }
+            todo.extend(self.spec.flows.iter().filter(|(_, to)| to == name).filter_map(|(from, _)| self.class_ids.get(from)));
+        }
+        out
+    }
+
+    /// The code that turns the `from` on the stack into a `to`. What only an
+    /// unsound program can get wrong traps.
+    fn convert(&self, from: Ty, to: Ty) -> String {
+        match (from, to) {
+            _ if from == to => String::new(),
+            (Ty::Int, Ty::Num) => "f64.convert_i32_s\n".into(),
+            (Ty::Num, Ty::Int) => "i32.trunc_sat_f64_s\n".into(),
+            (Ty::Union(_), Ty::Union(_)) => String::new(),
+            (from, Ty::Union(_)) => unions::to_union_code(from).into(),
+            (Ty::Union(_), to) => {
+                let mut f = Func::new("", Kind::Plain, Ty::Void);
+                self.from_union(&mut f, to);
+                f.code
+            }
+            (Ty::Obj(a), Ty::Obj(b)) if !self.open(b) && !self.subclass(a, b) => format!("ref.cast {}\n", self.wt(to)),
+            _ => String::new(),
+        }
+    }
+
+    /// The functions for the open types' fields and methods, which look at
+    /// the class index of what they are given.
+    pub(super) fn access_funcs(&mut self) -> R<String> {
+        let mut out = String::new();
+        let all = self.accesses.borrow().clone();
+        for a in all {
+            let name = self.access_name(a);
+            let (c, params, result) = match a {
+                Access::Get(c, f) => (c, Vec::new(), self.classes[c].fields[f - 1].1),
+                Access::Set(c, f) => (c, vec![self.classes[c].fields[f - 1].1], Ty::Void),
+                Access::Call(c, f) => {
+                    let sig = self.sig_of(self.fn_member(self.classes[c].fields[f - 1].1).expect("a method"));
+                    (c, sig.params, sig.ret)
+                }
+                Access::Is(c) => (c, Vec::new(), Ty::Bool),
+            };
+            let _ = write!(out, "(func {name} (param $o {})", if matches!(a, Access::Is(_)) { "anyref" } else { "(ref null $O)" });
+            for (i, t) in params.iter().enumerate() {
+                let _ = write!(out, " (param $a{i} {})", self.wt(*t));
+            }
+            if result != Ty::Void {
+                let _ = write!(out, " (result {})", self.wt(result));
+            }
+            out.push_str("\n(local $id i32)\n");
+            let ids = self.implementers(c);
+            if let Access::Is(_) = a {
+                out.push_str("local.get $o\nref.test (ref $O)\ni32.eqz\nif\ni32.const 0\nreturn\nend\nlocal.get $o\nref.cast (ref $O)\nstruct.get $O 0\nlocal.set $id\ni32.const 0\n");
+                for id in ids {
+                    let _ = writeln!(out, "local.get $id\ni32.const {id}\ni32.eq\ni32.or");
+                }
+                out.push_str(")\n");
+                continue;
+            }
+            out.push_str("local.get $o\nstruct.get $O 0\nlocal.set $id\n");
+            // Classes that share the code go together.
+            let mut arms: Vec<(String, Vec<usize>)> = Vec::new();
+            let mut locals = String::new();
+            for id in ids {
+                let code = self.access_arm(a, id, &params, result, &mut locals)?;
+                match arms.iter_mut().find(|(c, _)| *c == code) {
+                    Some((_, ids)) => ids.push(id),
+                    None => arms.push((code, vec![id])),
+                }
+            }
+            // Locals come first.
+            let at = out.rfind("(local $id i32)\n").expect("written above");
+            out.insert_str(at, &locals);
+            for (code, ids) in &arms {
+                for (i, id) in ids.iter().enumerate() {
+                    let _ = writeln!(out, "local.get $id\ni32.const {id}\ni32.eq");
+                    if i > 0 {
+                        out.push_str("i32.or\n");
+                    }
+                }
+                let _ = write!(out, "if\n{code}return\nend\n");
+            }
+            out.push_str("unreachable)\n");
+        }
+        Ok(out)
+    }
+
+    /// What `a` does with a value of class `id`.
+    fn access_arm(&mut self, a: Access, id: usize, params: &[Ty], result: Ty, locals: &mut String) -> R<String> {
+        let (Access::Get(c, f) | Access::Set(c, f) | Access::Call(c, f)) = a else { unreachable!() };
+        let (name, want) = self.classes[c].fields[f - 1].clone();
+        let own = self.field(id, &name);
+        // The class that first has the field, so its subclasses share the code.
+        let cast = |this: &Self, idx: usize| {
+            let mut k = id;
+            while let Some(p) = this.classes[k].parent.filter(|&p| this.classes[p].fields.len() >= idx) {
+                k = p;
+            }
+            (format!("local.get $o\nref.cast (ref ${})\n", this.cname(k)), this.cname(k))
+        };
+        let shown = self.classes[id].shown.clone();
+        let open = self.classes[c].shown.clone();
+        match a {
+            Access::Get(..) => match own {
+                Some((idx, ty)) => {
+                    if (want, ty) == (Ty::Int, Ty::Num) {
+                        self.demote_field(c, f);
+                    }
+                    self.flow(want, ty);
+                    let (obj, cn) = cast(self, idx);
+                    Ok(format!("{obj}struct.get ${cn} {idx}\n{}", self.convert(ty, want)))
+                }
+                None if self.classes[id].methods.contains_key(&name) => {
+                    Err(format!("`{name}` is a method of `{shown}`, and cannot be read as a value of `{open}` yet"))
+                }
+                None => Ok(format!("global.get $undef\n{}", self.convert(Ty::Undef, want))),
+            },
+            Access::Set(..) => match own {
+                Some((idx, ty)) => {
+                    if (ty, want) == (Ty::Int, Ty::Num) {
+                        self.demote_field(id, idx);
+                    }
+                    if self.assignable(ty, want) {
+                        self.flow(ty, want);
+                    }
+                    let (obj, cn) = cast(self, idx);
+                    Ok(format!("{obj}local.get $a0\n{}struct.set ${cn} {idx}\n", self.convert(want, ty)))
+                }
+                None => Err(format!("`{open}.{name}` is assigned, but `{shown}` has no such field")),
+            },
+            Access::Call(..) => {
+                if let Some((idx, ty)) = own {
+                    let Some(g) = self.fn_member(ty) else {
+                        return Err(format!("`{name}` of `{shown}` is not a function"));
+                    };
+                    let (obj, cn) = cast(self, idx);
+                    let t = format!("$fn{g}");
+                    if !locals.contains(&format!("(local {t} ")) {
+                        let _ = writeln!(locals, "(local {t} (ref null $FN{g}))");
+                    }
+                    let mut s = format!("{obj}struct.get ${cn} {idx}\n{}local.tee {t}\n", self.convert(ty, Ty::Fn(g)));
+                    for i in 0..params.len() {
+                        let _ = writeln!(s, "local.get $a{i}");
+                    }
+                    let _ = writeln!(s, "local.get {t}\nstruct.get $FN{g} 0\ncall_indirect $fns (type $FT{g})");
+                    return Ok(s);
+                }
+                let Some((sig, d)) = self.classes[id].methods.get(&name).cloned() else {
+                    // An optional method that is not there; the call was guarded.
+                    return Ok("unreachable\n".into());
+                };
+                let key = format!("{}.{name}", self.classes[self.method_root(id, &name)].name);
+                let mut s = format!("local.get $o\nref.cast (ref ${})\n", self.cname(d));
+                for (i, t) in sig.params.iter().enumerate() {
+                    let Some(got) = params.get(i) else {
+                        s.push_str("global.get $undef\n");
+                        continue;
+                    };
+                    if (*t, *got) == (Ty::Int, Ty::Num) {
+                        self.spec.num_params.insert((key.clone(), i));
+                    }
+                    if self.assignable(*t, *got) {
+                        self.flow(*t, *got);
+                    }
+                    let _ = write!(s, "local.get $a{i}\n{}", self.convert(*got, *t));
+                }
+                let _ = writeln!(s, "call $m_{}_{name}", self.classes[d].name);
+                match (result, sig.ret) {
+                    (Ty::Void, Ty::Void) => {}
+                    (Ty::Void, _) => s.push_str("drop\n"),
+                    (_, Ty::Void) => s.push_str("global.get $undef\n"),
+                    (r, t) => {
+                        self.flow(r, t);
+                        s.push_str(&self.convert(t, r));
+                    }
+                }
+                Ok(s)
+            }
+            Access::Is(_) => unreachable!(),
+        }
+    }
+
+    /// Whether object literal `o` can be a value of object type `c`.
+    pub(super) fn literal_fits(&self, o: &ast::ObjectLit, c: usize) -> bool {
+        let class = &self.classes[c];
+        if class.object.is_none() {
+            return false;
+        }
+        let (mut names, mut spread) = (Vec::new(), false);
+        for p in &o.props {
+            let p = match p {
+                ast::PropOrSpread::Spread(_) => {
+                    spread = true;
+                    continue;
+                }
+                ast::PropOrSpread::Prop(p) => p,
+            };
+            let (name, value) = match &**p {
+                ast::Prop::Shorthand(i) => (Some(i.sym.to_string()), None),
+                ast::Prop::KeyValue(kv) => (prop_name(&kv.key), literal_text(&kv.value)),
+                ast::Prop::Method(m) => (prop_name(&m.key), None),
+                _ => (None, None),
+            };
+            let Some(name) = name else { return false };
+            let ok = |ls: &Vec<String>| value.as_ref().is_none_or(|v| ls.contains(v));
+            if self.field(c, &name).is_none() || !class.literals.get(&name).is_none_or(ok) {
+                return false;
+            }
+            names.push(name);
+        }
+        spread || class.fields.iter().all(|(f, t)| names.contains(f) || self.takes_undefined(*t))
+    }
+
+    /// An object literal: an instance of the object type `hint`, or of a type
+    /// made from its values.
+    pub(super) fn object_lit(&mut self, func: &mut Func, o: &ast::ObjectLit, hint: Option<Ty>) -> R<Ty> {
+        let id = match hint {
+            Some(Ty::Obj(c)) if self.classes[c].object.is_some() => c,
+            _ => {
+                let members = self.literal_members(func, o)?;
+                let Ty::Obj(c) = self.shape(o.span, members)? else { unreachable!() };
+                c
+            }
+        };
+        self.impure(func);
+        self.spec.made.insert(self.classes[id].name.clone());
+        let cn = self.cname(id);
+        let n = self.classes[id].fields.len();
+        let order: Option<Vec<usize>> = o
+            .props
+            .iter()
+            .map(|p| match p {
+                ast::PropOrSpread::Prop(p) => match &**p {
+                    ast::Prop::Shorthand(i) => self.field(id, &i.sym).map(|f| f.0),
+                    ast::Prop::KeyValue(kv) => prop_name(&kv.key).and_then(|k| self.field(id, &k)).map(|f| f.0),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        if let Some(order) = order.filter(|o| o.windows(2).all(|w| w[0] < w[1])) {
+            // The values are computed in the order of the fields.
+            func.emit(&format!("i32.const {id}"));
+            let mut props = o.props.iter().zip(order).peekable();
+            for idx in 1..=n {
+                match props.next_if(|(_, i)| *i == idx) {
+                    Some((p, _)) => {
+                        let ast::PropOrSpread::Prop(p) = p else { unreachable!() };
+                        match &**p {
+                            ast::Prop::Shorthand(i) => self.field_value(func, id, idx, &ast::Expr::Ident(i.clone()))?,
+                            ast::Prop::KeyValue(kv) => self.field_value(func, id, idx, &kv.value)?,
+                            _ => unreachable!(),
+                        }
+                    }
+                    None => self.missing_field(func, o.span, id, idx)?,
+                }
+            }
+            func.emit(&format!("struct.new ${cn}"));
+            return Ok(Ty::Obj(id));
+        }
+        // Otherwise into locals first. Methods capture the object, so they
+        // are stored once it is there.
+        let mut values: Vec<Option<String>> = vec![None; n + 1];
+        let mut methods = Vec::new();
+        for p in &o.props {
+            let p = match p {
+                ast::PropOrSpread::Prop(p) => p,
+                ast::PropOrSpread::Spread(s) => {
+                    self.spread_fields(func, id, &s.expr, &mut values)?;
+                    continue;
+                }
+            };
+            let (name, value) = match &**p {
+                ast::Prop::Shorthand(i) => (Some(i.sym.to_string()), ast::Expr::Ident(i.clone())),
+                ast::Prop::KeyValue(kv) => (prop_name(&kv.key), (*kv.value).clone()),
+                ast::Prop::Method(m) => {
+                    (prop_name(&m.key), ast::Expr::Fn(ast::FnExpr { ident: None, function: m.function.clone() }))
+                }
+                p => return self.err(p.span(), "getters and setters in object literals are not supported yet"),
+            };
+            let Some(name) = name else { return self.err(p.span(), "a field needs a plain name") };
+            let Some((idx, ty)) = self.field(id, &name) else {
+                return self.err(p.span(), format!("`{}` has no field `{name}`", self.classes[id].shown));
+            };
+            if matches!(&**p, ast::Prop::Method(_)) {
+                values[idx] = None;
+                methods.push((idx, value));
+                continue;
+            }
+            self.field_value(func, id, idx, &value)?;
+            let t = func.temp(ty);
+            func.emit(&format!("local.set {t}"));
+            methods.retain(|(i, _)| *i != idx);
+            values[idx] = Some(t);
+        }
+        func.emit(&format!("i32.const {id}"));
+        for (idx, v) in values.iter().enumerate().skip(1) {
+            match v {
+                Some(t) => func.emit(&format!("local.get {t}")),
+                None if methods.iter().any(|(i, _)| *i == idx) => {
+                    let ty = self.classes[id].fields[idx - 1].1;
+                    func.emit(self.zero(ty));
+                }
+                None => self.missing_field(func, o.span, id, idx)?,
+            }
+        }
+        func.emit(&format!("struct.new ${cn}"));
+        if !methods.is_empty() {
+            let this = func.temp(Ty::Obj(id));
+            func.emit(&format!("local.set {this}"));
+            for (idx, value) in methods {
+                let (Ty::Obj(_), cast) = (Ty::Obj(id), self.own_struct(id)) else { unreachable!() };
+                func.emit(&format!("local.get {this}{cast}"));
+                func.literal_this = Some((id, this.clone()));
+                let r = self.field_value(func, id, idx, &value);
+                func.literal_this = None;
+                r?;
+                func.emit(&format!("struct.set ${cn} {idx}"));
+            }
+            func.emit(&format!("local.get {this}"));
+        }
+        Ok(Ty::Obj(id))
+    }
+
+    /// The cast from a value of open type `id` to its own struct.
+    fn own_struct(&self, id: usize) -> String {
+        if self.open(id) { format!("\nref.cast (ref ${})", self.cname(id)) } else { String::new() }
+    }
+
+    fn missing_field(&self, func: &mut Func, span: Span, id: usize, idx: usize) -> R<()> {
+        let (name, ty) = &self.classes[id].fields[idx - 1];
+        if !self.takes_undefined(*ty) {
+            return self.err(span, format!("`{name}` of `{}` is missing", self.classes[id].shown));
+        }
+        func.emit("global.get $undef");
+        Ok(())
+    }
+
+    /// A value for field `idx` of `id`, converted to the field's type.
+    fn field_value(&mut self, func: &mut Func, id: usize, idx: usize, e: &ast::Expr) -> R<()> {
+        let (name, ty) = self.classes[id].fields[idx - 1].clone();
+        if let (Some(ls), Some(l)) = (self.classes[id].literals.get(&name), literal_text(e)) {
+            if !ls.contains(&l) {
+                return self.err(e.span(), format!("this is not a value of `{name}` of `{}`", self.classes[id].shown));
+            }
+        }
+        let got = if ty == Ty::Int && self.is_int32(func, e) {
+            self.operand32(func, e)?;
+            Ty::Int
+        } else {
+            self.expr_hint(func, e, Some(ty))?
+        };
+        if (ty, got) == (Ty::Int, Ty::Num) {
+            self.demote_field(id, idx);
+        }
+        self.coerce(func, e.span(), ty, got)
+    }
+
+    /// `...e` in a literal of type `id`: the fields that both have.
+    fn spread_fields(&mut self, func: &mut Func, id: usize, e: &ast::Expr, values: &mut [Option<String>]) -> R<()> {
+        let got = self.expr(func, e)?;
+        let Ty::Obj(c) = got else {
+            return self.err(e.span(), format!("{} cannot be spread into an object yet", self.tn(got)));
+        };
+        let obj = func.temp(got);
+        func.emit(&format!("local.set {obj}"));
+        for (k, (name, t)) in self.classes[c].fields.clone().into_iter().enumerate() {
+            let Some((idx, want)) = self.field(id, &name) else { continue };
+            func.emit(&format!("local.get {obj}\n{}", self.get_field(c, k + 1)));
+            let x = func.temp(want);
+            if self.takes_undefined(t) {
+                // A field that is not there leaves what was.
+                let v = func.temp(t);
+                func.emit(&format!("local.tee {v}\nref.test (ref $Und)\nif (result {})", self.wt(want)));
+                match &values[idx] {
+                    Some(old) => func.emit(&format!("local.get {old}")),
+                    None => self.missing_field(func, e.span(), id, idx)?,
+                }
+                func.emit(&format!("else\nlocal.get {v}"));
+                let present = self.non_nullish_undefined(t);
+                self.from_union(func, present);
+                self.check(e.span(), want, present)?;
+                self.flow(want, present);
+                if (want, present) == (Ty::Int, Ty::Num) {
+                    self.demote_field(id, idx);
+                }
+                func.code.push_str(&self.convert(present, want));
+                func.emit("end");
+            } else {
+                if (want, t) == (Ty::Int, Ty::Num) {
+                    self.demote_field(id, idx);
+                }
+                self.coerce(func, e.span(), want, t)?;
+            }
+            func.emit(&format!("local.set {x}"));
+            values[idx] = Some(x);
+        }
+        Ok(())
+    }
+
+    /// `ty` without `undefined`.
+    fn non_nullish_undefined(&self, ty: Ty) -> Ty {
+        match ty {
+            Ty::Union(u) => self.union_of(self.members(u).into_iter().filter(|m| *m != Ty::Undef).collect()),
+            _ => ty,
+        }
+    }
+
+    /// The fields that an object literal without an expected type has.
+    fn literal_members(&mut self, func: &mut Func, o: &ast::ObjectLit) -> R<Vec<Member>> {
+        let mut out: Vec<Member> = Vec::new();
+        let mut add = |m: Member, optional: bool, this: &Self| match out.iter_mut().find(|x| x.name == m.name) {
+            Some(x) if optional => x.ty = this.union_of(vec![x.ty, this.non_nullish_undefined(m.ty)]),
+            Some(x) => x.ty = m.ty,
+            None => out.push(m),
+        };
+        for p in &o.props {
+            match p {
+                ast::PropOrSpread::Spread(s) => {
+                    let got = self.aside(func, &s.expr)?.0;
+                    let Ty::Obj(c) = got else {
+                        return self.err(s.expr.span(), format!("{} cannot be spread into an object yet", self.tn(got)));
+                    };
+                    for (name, ty) in self.classes[c].fields.clone() {
+                        let ty = if ty == Ty::Int { Ty::Num } else { ty };
+                        let literals = self.classes[c].literals.get(&name).cloned().unwrap_or_default();
+                        add(Member { name, ty, literals }, self.takes_undefined(ty), self);
+                    }
+                }
+                ast::PropOrSpread::Prop(p) => {
+                    let (name, ty) = match &**p {
+                        ast::Prop::Shorthand(i) => (Some(i.sym.to_string()), self.aside(func, &ast::Expr::Ident(i.clone()))?.0),
+                        ast::Prop::KeyValue(kv) => (prop_name(&kv.key), self.aside(func, &kv.value)?.0),
+                        ast::Prop::Method(m) => (prop_name(&m.key), self.method_type(&m.function)?),
+                        p => return self.err(p.span(), "getters and setters in object literals are not supported yet"),
+                    };
+                    let Some(name) = name else { return self.err(p.span(), "a field needs a plain name") };
+                    let ty = if ty == Ty::Int { Ty::Num } else { ty };
+                    if ty.nullish() || ty == Ty::Void {
+                        return self.err(p.span(), format!("`{name}` needs a type: give the object one"));
+                    }
+                    add(Member { name, ty, literals: Vec::new() }, false, self);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The type of a method in a literal, from its annotations: its body may
+    /// use the object, whose type is not known yet.
+    fn method_type(&self, f: &ast::Function) -> R<Ty> {
+        let Sig { params, ret } = self.signature(f)?;
+        Ok(self.fn_type(Sig { params, ret }))
+    }
+
+    /// `x.name` for a union `x` of objects that all have the field, with `x`
+    /// on the stack; `None` if not all do.
+    pub(super) fn union_field(&mut self, func: &mut Func, u: usize, name: &str) -> Option<Ty> {
+        let members = self.members(u);
+        let mut fields = Vec::new();
+        for m in &members {
+            let Ty::Obj(c) = m else { return None };
+            let (idx, ty) = self.field(*c, name)?;
+            fields.push((*c, idx, ty));
+        }
+        let all: Vec<Ty> = fields.iter().map(|f| f.2).collect();
+        let ty = if all.iter().all(|t| *t == Ty::Int) { Ty::Int } else { self.union_of(all) };
+        let x = func.temp(Ty::Union(u));
+        func.emit(&format!("local.set {x}"));
+        for (i, (c, idx, t)) in fields.iter().enumerate() {
+            if i + 1 < fields.len() {
+                func.emit(&format!("local.get {x}\n{}\nif (result {})", self.is_class(*c), self.wt(ty)));
+            }
+            func.emit(&format!("local.get {x}"));
+            self.from_union(func, Ty::Obj(*c));
+            func.emit(&self.get_field(*c, *idx));
+            func.code.push_str(&self.convert(*t, ty));
+            self.flow(ty, *t);
+            if i + 1 < fields.len() {
+                func.emit("else");
+            }
+        }
+        for _ in 1..fields.len() {
+            func.emit("end");
+        }
+        Some(ty)
+    }
+
+    /// `x.f === literal` and `x.f` as a condition: `x`, the field and the
+    /// literal, and whether the test holds when they are equal.
+    pub(super) fn field_test(test: &ast::Expr) -> Option<(&ast::Expr, &str, String, bool)> {
+        use ast::BinaryOp as B;
+        fn field(e: &ast::Expr) -> Option<(&ast::Expr, &str)> {
+            match strip(e) {
+                ast::Expr::Member(m) => match &m.prop {
+                    ast::MemberProp::Ident(p) => Some((&m.obj, &p.sym)),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        match strip(test) {
+            ast::Expr::Bin(b) => {
+                let equal = match b.op {
+                    B::EqEqEq | B::EqEq => true,
+                    B::NotEqEq | B::NotEq => false,
+                    _ => return None,
+                };
+                let (f, l) = match (field(&b.left), literal_text(&b.right)) {
+                    (Some(f), Some(l)) => (f, l),
+                    _ => (field(&b.right)?, literal_text(&b.left)?),
+                };
+                Some((f.0, f.1, l, equal))
+            }
+            e => field(e).map(|(x, f)| (x, f, "btrue".to_string(), true)),
+        }
+    }
+
+    /// Whether object `m` can have the literal in its field (or, without
+    /// `equal`, another value).
+    pub(super) fn may_hold(&self, m: Ty, field: &str, literal: &str, equal: bool) -> bool {
+        let Ty::Obj(c) = m else { return true };
+        match self.classes[c].literals.get(field) {
+            None => true,
+            Some(all) if equal => all.iter().any(|l| l == literal),
+            Some(all) => all.iter().any(|l| l != literal),
+        }
+    }
+
+    /// Checks that class `c` has what the interfaces it implements ask for.
+    pub(super) fn check_implements(&self, id: usize) -> R<()> {
+        let Class { decl, env, shown, .. } = &self.classes[id];
+        for e in &decl.implements {
+            let ast::Expr::Ident(i) = &*e.expr else {
+                return self.err(e.span, "only a named type can be implemented");
+            };
+            self.type_env.borrow_mut().push(env.clone());
+            let c = self.class_named(i, e.type_args.as_deref());
+            self.type_env.borrow_mut().pop();
+            let c = c?;
+            for (name, ty) in &self.classes[c].fields {
+                if !self.has_member(c, id, name, *ty) {
+                    return self.err(e.span, format!("`{shown}` does not implement `{name}` of `{}`", self.classes[c].shown));
+                }
+            }
+        }
+        Ok(())
+    }
+}

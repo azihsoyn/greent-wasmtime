@@ -92,7 +92,8 @@ impl<'a> Compiler<'a> {
         // `switch (x)` and `switch (typeof x)` narrow `x`.
         let narrows = match strip(&s.discriminant) {
             ast::Expr::Unary(u) if u.op == ast::UnaryOp::TypeOf => matches!(strip(&u.arg), ast::Expr::Ident(_)),
-            ast::Expr::Ident(_) => true,
+            // `switch (x.kind)` narrows `x`.
+            ast::Expr::Ident(_) | ast::Expr::Member(_) => true,
             _ => false,
         };
         let subject = (*s.discriminant).clone();

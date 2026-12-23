@@ -14,9 +14,11 @@ const MIN_CAPACITY: u32 = 4;
 /// is kept so it can go before the value.
 pub(super) enum Place {
     Var(Var),
+    /// `get` reads the field of the object on the stack, `set` stores in it.
     Field {
         obj: String,
-        ty: String,
+        get: String,
+        set: String,
         class: usize,
         idx: usize,
     },
@@ -35,6 +37,7 @@ impl<'a> Compiler<'a> {
             Ty::Void => String::new(),
             Ty::Null => "nullref".into(),
             Ty::Undef => "(ref null $Und)".into(),
+            Ty::Obj(c) if self.open(c) => "(ref null $O)".into(),
             Ty::Obj(c) => format!("(ref null $C_{})", self.classes[c].name),
             Ty::Str => "(ref null $S)".into(),
             Ty::Arr(a) if self.grows(a) => format!("(ref null $V{a})"),
@@ -91,7 +94,7 @@ impl<'a> Compiler<'a> {
             || (want.numeric() && got.numeric())
             || match (want, got) {
                 (Ty::Obj(_) | Ty::Arr(_), Ty::Null) => true,
-                (Ty::Obj(a), Ty::Obj(b)) => self.subclass(b, a),
+                (Ty::Obj(a), Ty::Obj(b)) => self.subclass(b, a) || self.conforms(a, b),
                 (Ty::Union(u), g) => self.in_union(u, g),
                 _ => false,
             }
@@ -116,7 +119,7 @@ impl<'a> Compiler<'a> {
     pub(super) fn ty(&self, t: &ast::TsType) -> R<Ty> {
         use ast::TsKeywordTypeKind as K;
         let unsupported =
-            "only `number`, `boolean`, `void`, classes, arrays and `T | null` are supported yet";
+            "this type is not supported yet";
         match t {
             ast::TsType::TsKeywordType(k) => match k.kind {
                 K::TsNumberKeyword => Ok(Ty::Num),
@@ -132,9 +135,21 @@ impl<'a> Compiler<'a> {
                     if let Some(t) = self.type_env.borrow().last().and_then(|env| env.get(&*i.sym).copied()) {
                         return Ok(t);
                     }
-                    self.class_named(i, None).map(Ty::Obj)
+                    self.alias(i, None).unwrap_or_else(|| self.class_named(i, None).map(Ty::Obj))
                 }
-                ast::TsEntityName::Ident(i) => self.class_named(i, r.type_params.as_deref()).map(Ty::Obj),
+                ast::TsEntityName::Ident(i) => {
+                    let known = self.class_ids.contains_key(&*i.sym) || self.generic_classes.contains_key(&*i.sym) || self.generic_objects.contains_key(&*i.sym);
+                    match (&*i.sym, r.type_params.as_deref().map(|ta| &ta.params[..])) {
+                        ("Array" | "ReadonlyArray", Some([t])) if !known => match self.ty(t)? {
+                            Ty::Void | Ty::Null => self.err(r.span, unsupported),
+                            e => Ok(self.array(e)),
+                        },
+                        ("Readonly", Some([t])) if !known => self.ty(t),
+                        _ => self
+                            .alias(i, r.type_params.as_deref())
+                            .unwrap_or_else(|| self.class_named(i, r.type_params.as_deref()).map(Ty::Obj)),
+                    }
+                }
                 _ => self.err(r.span, unsupported),
             },
             ast::TsType::TsArrayType(a) => match self.ty(&a.elem_type)? {
@@ -155,6 +170,17 @@ impl<'a> Compiler<'a> {
                 }
                 Ok(self.union_of(members))
             }
+            ast::TsType::TsTypeLit(l) => self.type_lit(l),
+            ast::TsType::TsLitType(l) => match &l.lit {
+                ast::TsLit::Number(_) => Ok(Ty::Num),
+                ast::TsLit::Bool(_) => Ok(Ty::Bool),
+                ast::TsLit::Str(_) | ast::TsLit::Tpl(_) => Ok(Ty::Str),
+                _ => self.err(l.span, unsupported),
+            },
+            ast::TsType::TsTypeOperator(o) if o.op == ast::TsTypeOperatorOp::ReadOnly => self.ty(&o.type_ann),
+            ast::TsType::TsUnionOrIntersectionType(
+                ast::TsUnionOrIntersectionType::TsIntersectionType(t),
+            ) => self.intersection(t),
             t => self.err(t.span(), unsupported),
         }
     }
@@ -171,6 +197,8 @@ impl<'a> Compiler<'a> {
             generic,
             env,
             decl,
+            object: None,
+            literals: Default::default(),
             parent: None,
             fields: Vec::new(),
             methods: Default::default(),
@@ -192,15 +220,13 @@ impl<'a> Compiler<'a> {
             if self.class_ids.contains_key(&name) || self.generic_classes.contains_key(&name) {
                 return self.err(d.ident.span, format!("`{name}` is declared twice"));
             }
-            if !d.class.implements.is_empty() {
-                return self.err(d.class.span, "`implements` is not supported yet");
-            }
             if d.class.type_params.is_some() {
                 self.generic_classes.insert(name, &d.class);
             } else {
                 self.add_class(name.clone(), name, &d.class, None);
             }
         }
+        self.declare_objects(stmts)?;
         self.declare_instances();
         for id in 0..self.classes.len() {
             let class = self.classes[id].decl;
@@ -238,7 +264,14 @@ impl<'a> Compiler<'a> {
             }
         }
         for id in order {
+            if self.classes[id].object.is_some() {
+                self.declare_object_fields(id)?;
+                continue;
+            }
             let class = self.classes[id].decl;
+            if let Some(p) = self.classes[id].parent {
+                self.classes[id].literals = self.classes[p].literals.clone();
+            }
             self.type_env.borrow_mut().push(self.classes[id].env.clone());
             let (mut fields, mut methods, mut generic, mut ctor) = match self.classes[id].parent {
                 Some(p) => {
@@ -270,6 +303,10 @@ impl<'a> Compiler<'a> {
                                 p.span,
                                 format!("the field `{}` cannot be declared here", key.sym),
                             );
+                        }
+                        let literals = self.literals(&t.type_ann, 0);
+                        if !p.is_optional && !literals.is_empty() {
+                            self.classes[id].literals.insert(key.sym.to_string(), literals);
                         }
                         // An int32 until a store shows otherwise (`Spec::num_fields`).
                         let key = (self.classes[id].name.clone(), key.sym.to_string());
@@ -340,7 +377,7 @@ impl<'a> Compiler<'a> {
             (c.fields, c.methods, c.generic_methods, c.ctor) = (fields, methods, generic, ctor);
             self.type_env.borrow_mut().pop();
         }
-        Ok(())
+        (0..self.classes.len()).try_for_each(|id| self.check_implements(id))
     }
 
     /// The struct and array types, in one recursive group.
@@ -369,13 +406,18 @@ impl<'a> Compiler<'a> {
         };
         let mut order: Vec<usize> = (0..self.classes.len()).collect();
         order.sort_by_key(|&c| depth(c));
+        // What every object is, for the open object types.
+        let root = if self.any_open() { " $O" } else { "" };
+        if self.any_open() {
+            out.push_str("(type $O (sub (struct (field i32))))\n");
+        }
         for (id, c) in order.into_iter().map(|id| (id, &self.classes[id])) {
             let has_sub = self.classes.iter().any(|k| k.parent == Some(id));
             let sub = match (c.parent, has_sub) {
                 (Some(p), true) => format!("sub ${}", self.cname(p)),
                 (Some(p), false) => format!("sub final ${}", self.cname(p)),
-                (None, true) => "sub".into(),
-                (None, false) => "sub final".into(),
+                (None, true) => format!("sub{root}"),
+                (None, false) => format!("sub final{root}"),
             };
             let _ = write!(out, "(type $C_{} ({sub} (struct (field i32)", c.name);
             for (_, t) in &c.fields {
@@ -448,6 +490,9 @@ impl<'a> Compiler<'a> {
 
     /// `$new_<C>`, `$ctor_<C>` and the methods the class defines.
     pub(super) fn class_funcs(&mut self, id: usize) -> R<String> {
+        if self.classes[id].object.is_some() {
+            return Ok(String::new());
+        }
         let class = self.classes[id].decl;
         let name = self.classes[id].name.clone();
         let mut out = String::new();
@@ -645,7 +690,7 @@ impl<'a> Compiler<'a> {
         Ok(sig.ret)
     }
 
-    fn args(
+    pub(super) fn args(
         &mut self,
         func: &mut Func,
         span: Span,
@@ -682,12 +727,21 @@ impl<'a> Compiler<'a> {
     /// An expression whose type may come from where it goes: array literals,
     /// closures and `new` of a generic class.
     pub(super) fn expr_hint(&mut self, func: &mut Func, e: &ast::Expr, hint: Option<Ty>) -> R<Ty> {
+        match super::strip(e) {
+            ast::Expr::Cond(c) => return self.conditional(func, c, hint),
+            ast::Expr::Bin(b) if matches!(b.op, ast::BinaryOp::LogicalOr | ast::BinaryOp::LogicalAnd | ast::BinaryOp::NullishCoalescing) => {
+                func.hint = hint;
+                return self.expr(func, super::strip(e));
+            }
+            _ => {}
+        }
         // Of a union, the member that such an expression can be.
         let hint = match hint {
             Some(Ty::Union(u)) => {
                 let fits = |m: &Ty| match super::strip(e) {
                     ast::Expr::Arrow(_) | ast::Expr::Fn(_) => matches!(m, Ty::Fn(_)),
                     ast::Expr::Array(_) => matches!(m, Ty::Arr(_)),
+                    ast::Expr::Object(o) => matches!(m, Ty::Obj(c) if self.literal_fits(o, *c)),
                     ast::Expr::New(n) => matches!((m, &*n.callee), (Ty::Obj(c), ast::Expr::Ident(i))
                         if matches!(&self.classes[*c].generic, Some((g, _)) if *g == *i.sym)),
                     _ => false,
@@ -701,6 +755,9 @@ impl<'a> Compiler<'a> {
         }
         if let ast::Expr::New(n) = super::strip(e) {
             return self.new_expr(func, n, hint);
+        }
+        if let ast::Expr::Object(o) = super::strip(e) {
+            return self.object_lit(func, o, hint);
         }
         let ast::Expr::Array(a) = super::strip(e) else {
             return self.expr(func, e);
@@ -747,6 +804,9 @@ impl<'a> Compiler<'a> {
         } else {
             self.class_named(c, n.type_args.as_deref())?
         };
+        if self.classes[id].object.is_some() {
+            return self.err(n.span, format!("`{}` is not a class", c.sym));
+        }
         if self.classes[id].decl.is_abstract {
             return self.err(n.span, format!("`{}` is abstract", c.sym));
         }
@@ -794,7 +854,7 @@ impl<'a> Compiler<'a> {
         match (obj, &m.prop) {
             (Ty::Obj(c), ast::MemberProp::Ident(p)) => match self.field(c, &p.sym) {
                 Some((idx, ty)) => {
-                    func.emit(&format!("struct.get ${} {idx}", self.cname(c)));
+                    func.emit(&self.get_field(c, idx));
                     Ok(self.narrowed_read(func, raw, key.as_deref(), ty))
                 }
                 None => self.err(
@@ -834,6 +894,10 @@ impl<'a> Compiler<'a> {
                 func.emit(&format!("array.get $A{k}"));
                 Ok(self.elem(k))
             }
+            (Ty::Union(u), ast::MemberProp::Ident(p)) => match self.union_field(func, u, &p.sym) {
+                Some(ty) => Ok(ty),
+                None => self.err(m.span, format!("this property of {} is not supported yet", self.tn(obj))),
+            },
             (t, _) => self.err(
                 m.span,
                 format!("this property of {} is not supported yet", self.tn(t)),
@@ -1005,6 +1069,13 @@ local.set $x
         if let (None, Some((idx, ty))) = (self.classes[cid].methods.get(&*p.sym), self.field(cid, &p.sym)) {
             // A field that holds a function, perhaps one of a union.
             let key = self.member_path(func, m).map(|(k, _)| k);
+            if self.open(cid) {
+                let ty = key.as_deref().and_then(|k| func.narrowed(k)).unwrap_or(ty);
+                let Ty::Fn(f) = ty else {
+                    return self.err(p.span, format!("{} cannot be called", self.tn(ty)));
+                };
+                return self.open_call(func, c, cid, idx, f);
+            }
             let mut code = format!("struct.get ${} {idx}\n", self.cname(cid));
             let before = std::mem::replace(&mut func.code, code);
             let ty = self.narrowed_read(func, false, key.as_deref(), ty);
@@ -1139,7 +1210,8 @@ local.set $x
                 Some((idx, fty)) => Ok((
                     Place::Field {
                         obj,
-                        ty: self.cname(c),
+                        get: self.get_field(c, idx),
+                        set: self.set_field(c, idx),
                         class: c,
                         idx,
                     },
@@ -1190,7 +1262,7 @@ local.set $x
     pub(super) fn place_get(func: &mut Func, p: &Place) {
         match p {
             Place::Var(v) => Self::get(func, v),
-            Place::Field { obj, ty, idx, .. } => func.emit(&format!("{obj}\nstruct.get ${ty} {idx}")),
+            Place::Field { obj, get, .. } => func.emit(&format!("{obj}\n{get}")),
             Place::Elem { arr, ty, index } => {
                 func.emit(&format!("{arr}\n{index}\narray.get ${ty}"))
             }
@@ -1200,7 +1272,7 @@ local.set $x
     pub(super) fn place_set(&mut self, func: &mut Func, p: &Place, ty: Ty, keep: bool) {
         let (op, var) = match p {
             Place::Var(v) => return self.set(func, v, keep),
-            Place::Field { ty, idx, .. } => (format!("struct.set ${ty} {idx}"), None::<()>),
+            Place::Field { set, .. } => (set.clone(), None::<()>),
             Place::Elem { ty, .. } => (format!("array.set ${ty}"), None),
         };
         let _ = var;
