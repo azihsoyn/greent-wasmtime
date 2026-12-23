@@ -106,7 +106,18 @@ impl<'a> Compiler<'a> {
     /// Comparing with `null` or `undefined`; `None` if `b` does not.
     pub(super) fn nullish_compare(&mut self, func: &mut Func, b: &ast::BinExpr) -> R<Option<Ty>> {
         let Some((x, negate, null, undef)) = nullish_test(b) else { return Ok(None) };
+        if matches!(strip(x), ast::Expr::Member(_)) {
+            func.missing = if undef { super::records::Missing::Flag } else { super::records::Missing::Undefined };
+        }
         let ty = self.expr_raw(func, x)?.0;
+        if let Some(present) = func.present.take() {
+            func.emit("drop");
+            func.code.push_str(&present);
+            if !negate {
+                func.emit("i32.eqz");
+            }
+            return Ok(Some(Ty::Bool));
+        }
         if ty == Ty::Void {
             return self.err(x.span(), "a void value cannot be compared");
         }
@@ -158,9 +169,11 @@ impl<'a> Compiler<'a> {
             _ => self.non_nullish(now),
         };
         let x = func.temp(l);
-        func.emit(&format!("local.tee {x}"));
+        let present = func.present.take();
+        func.emit(&format!("local.{} {x}", if present.is_some() { "set" } else { "tee" }));
         // 1 when the left side is the result.
         match b.op {
+            B::NullishCoalescing if present.is_some() => func.code.push_str(&present.unwrap()),
             B::NullishCoalescing => {
                 self.test_nullish(func, l, true, true);
                 func.emit("i32.eqz");
@@ -208,6 +221,9 @@ impl<'a> Compiler<'a> {
         use ast::BinaryOp as B;
         let mut state = func.narrow.clone();
         if b.op == B::NullishCoalescing {
+            if matches!(strip(&b.left), ast::Expr::Member(_)) {
+                func.missing = super::records::Missing::Undefined;
+            }
             let l = self.expr_raw(func, &b.left)?.0;
             self.test_nullish(func, l, true, true);
         } else {
@@ -229,6 +245,11 @@ impl<'a> Compiler<'a> {
     /// `a &&= b` and the like, as `a = a && b`: a store of the value that is
     /// there changes nothing.
     pub(super) fn logical_assign(&mut self, func: &mut Func, a: &ast::AssignExpr, op: ast::BinaryOp, keep: bool) -> R<Ty> {
+        if let ast::Expr::Member(m) = super::assign_target(a) {
+            if let Some(ty) = self.record_assign(func, &m, Some(op), &a.right, keep)? {
+                return Ok(ty);
+            }
+        }
         self.assign_op(func, a.span, &super::assign_target(a), op, &a.right, keep)
     }
 
@@ -333,6 +354,9 @@ impl<'a> Compiler<'a> {
         let mut ty = match strip(e) {
             ast::Expr::OptChain(o) => self.chain_link(func, o, block)?,
             e if optional => {
+                if matches!(e, ast::Expr::Member(_)) {
+                    func.missing = super::records::Missing::Undefined;
+                }
                 let (raw, narrowed) = self.expr_raw(func, e)?;
                 now = Some(narrowed);
                 raw

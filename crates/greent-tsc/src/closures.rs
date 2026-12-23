@@ -232,13 +232,14 @@ impl<'a> Compiler<'a> {
 
     /// Before compiling a body: records which of its variables closures in it
     /// capture, and moves those of the parameters into cells.
-    pub(super) fn begin_body<N: VisitWith<Nested> + VisitWith<AssignedInside> + ?Sized>(&self, func: &mut Func, body: &N) {
+    pub(super) fn begin_body<N: VisitWith<Nested> + VisitWith<AssignedInside> + VisitWith<super::records::Tested> + ?Sized>(&self, func: &mut Func, body: &N) {
         let mut nested = Nested::default();
         body.visit_with(&mut nested);
         func.captured = nested.names;
         let mut inside = AssignedInside::default();
         body.visit_with(&mut inside);
         func.assigned_inside = inside.vars;
+        body.visit_with(&mut func.tested);
         let mut params: Vec<(String, String, Ty)> = func.scopes[0]
             .iter()
             .filter(|(n, (_, _, slot))| matches!(slot, Slot::Param(_)) && func.captured.contains(*n))

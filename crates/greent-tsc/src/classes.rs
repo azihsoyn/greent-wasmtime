@@ -6,6 +6,7 @@ use swc_common::{Span, Spanned};
 use swc_ecma_ast as ast;
 
 use super::objects::field_name;
+use super::records::Missing;
 use super::{Class, Compiler, Func, Kind, R, Slot, Ty, Var};
 
 /// The backing array a growable array gets on its first `push` when full.
@@ -152,6 +153,7 @@ impl<'a> Compiler<'a> {
                             e => Ok(self.array(e)),
                         },
                         ("Readonly", Some([t])) if !known => self.ty(t),
+                        (name, Some(args)) if !known && !self.aliases.contains_key(name) && Self::makes_type(name, args.len()) => self.made_type(r.span, name, args),
                         _ => self
                             .alias(i, r.type_params.as_deref())
                             .unwrap_or_else(|| self.class_named(i, r.type_params.as_deref()).map(Ty::Obj)),
@@ -186,6 +188,8 @@ impl<'a> Compiler<'a> {
                 _ => self.err(l.span, unsupported),
             },
             ast::TsType::TsTypeOperator(o) if o.op == ast::TsTypeOperatorOp::ReadOnly => self.ty(&o.type_ann),
+            ast::TsType::TsTypeOperator(o) if o.op == ast::TsTypeOperatorOp::KeyOf => Ok(Ty::Str),
+            ast::TsType::TsIndexedAccessType(t) => self.indexed_type(t),
             ast::TsType::TsUnionOrIntersectionType(
                 ast::TsUnionOrIntersectionType::TsIntersectionType(t),
             ) => self.intersection(t),
@@ -766,13 +770,14 @@ impl<'a> Compiler<'a> {
             }
             _ => {}
         }
+        let undefined = hint.is_some_and(|h| self.takes_undefined(h));
         // Of a union, the member that such an expression can be.
         let hint = match hint {
             Some(Ty::Union(u)) => {
                 let fits = |m: &Ty| match super::strip(e) {
                     ast::Expr::Arrow(_) | ast::Expr::Fn(_) => matches!(m, Ty::Fn(_)),
                     ast::Expr::Array(_) => matches!(m, Ty::Arr(_)) || matches!(m, Ty::Obj(c) if self.is_tuple(*c)),
-                    ast::Expr::Object(o) => matches!(m, Ty::Obj(c) if self.literal_fits(o, *c)),
+                    ast::Expr::Object(o) => matches!(m, Ty::Obj(c) if self.literal_fits(o, *c)) || self.record_value(*m).is_some(),
                     ast::Expr::New(n) => matches!((m, &*n.callee), (Ty::Obj(c), ast::Expr::Ident(i))
                         if matches!(&self.classes[*c].generic, Some((g, _)) if *g == *i.sym)),
                     _ => false,
@@ -791,6 +796,9 @@ impl<'a> Compiler<'a> {
             return self.object_lit(func, o, hint);
         }
         let ast::Expr::Array(a) = super::strip(e) else {
+            if undefined {
+                return self.expr_missing(func, e, Missing::Undefined);
+            }
             return self.expr(func, e);
         };
         let ty = match hint {
@@ -921,11 +929,16 @@ impl<'a> Compiler<'a> {
 
     pub(super) fn member(&mut self, func: &mut Func, m: &ast::MemberExpr) -> R<Ty> {
         let raw = std::mem::take(&mut func.raw);
+        let missing = std::mem::take(&mut func.missing);
         if let Some(v) = self.static_value(func, m) {
             return Ok(Self::number(func, v));
         }
         let key = self.member_path(func, m).map(|(k, _)| k);
         let obj = self.expr(func, &m.obj)?;
+        // `__map` is the library's own field.
+        if let (Some(value), false) = (self.record_value(obj), matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "__map")) {
+            return self.record_read(func, m, obj, value, missing);
+        }
         if let (Ty::Obj(c), Some(name)) = (obj, field_name(&m.prop)) {
             if let Some((idx, ty)) = self.field(c, &name) {
                 func.emit(&self.get_field(c, idx));
@@ -937,6 +950,15 @@ impl<'a> Compiler<'a> {
             return self.err(m.prop.span(), format!("`{}` has no field `{name}`", self.classes[c].shown));
         }
         match (obj, &m.prop) {
+            (Ty::Obj(c), ast::MemberProp::Computed(_)) if Self::dynamic_key(m) => self.field_by_key(func, m, c, missing),
+            (Ty::Arr(k), ast::MemberProp::Computed(c)) if matches!(missing, Missing::Undefined | Missing::False | Missing::Flag) => {
+                let v = func.temp(obj);
+                func.emit(&format!("local.set {v}"));
+                self.index(func, &c.expr)?;
+                let i = func.temp(Ty::Int);
+                func.emit(&format!("local.set {i}"));
+                Ok(self.element_or(func, k, &v, &i, missing))
+            }
             (Ty::Str, ast::MemberProp::Computed(c)) => {
                 // Past the end it is "", where JavaScript has undefined.
                 let ty = self.expr(func, &c.expr)?;
@@ -1108,7 +1130,10 @@ local.set $x
         m: &ast::MemberExpr,
     ) -> R<Ty> {
         let ast::MemberProp::Ident(p) = &m.prop else {
-            return self.err(m.span, "only named methods can be called");
+            // `o["name"](x)` and `fs[i](x)`: what is there is a function.
+            let ty = self.expr(func, &ast::Expr::Member(m.clone()))?;
+            let Ty::Fn(f) = ty else { return self.err(m.span, format!("{} cannot be called", self.tn(ty))) };
+            return self.call_closure(func, c.span, f, "", &c.args);
         };
         if let Some(ty) = self.loop_char_code(func, c, m, p)? {
             return Ok(ty);
@@ -1138,6 +1163,14 @@ local.set $x
         let Ty::Obj(cid) = obj else {
             return self.err(m.span, format!("{} has no methods", self.tn(obj)));
         };
+        if let ("hasOwnProperty", [k], false) = (&*p.sym, c.args.as_slice(), self.classes[cid].methods.contains_key("hasOwnProperty")) {
+            return self.has_own(func, c.span, obj, &k.expr);
+        }
+        if let (Some(value), false) = (self.record_value(obj), p.sym.starts_with("__")) {
+            let ty = self.record_read(func, m, obj, value, Missing::Trap)?;
+            let Ty::Fn(f) = ty else { return self.err(p.span, format!("{} cannot be called", self.tn(ty))) };
+            return self.call_closure(func, c.span, f, "", &c.args);
+        }
         if let (None, Some((idx, ty))) = (self.classes[cid].methods.get(&*p.sym), self.field(cid, &p.sym)) {
             // A field that holds a function, perhaps one of a union.
             let key = self.member_path(func, m).map(|(k, _)| k);

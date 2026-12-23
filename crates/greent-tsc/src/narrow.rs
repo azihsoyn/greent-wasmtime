@@ -322,6 +322,9 @@ impl<'a> Compiler<'a> {
                     (arg, Box::new(move |m: Ty| ((m == Ty::Null && null) || (m == Ty::Undef && undef)) == want))
                 } else if let Some((arg, name)) = literal_test(b, negate) {
                     (arg, Box::new(move |m: Ty| type_of(m) == name))
+                } else if let (B::In, ast::Expr::Lit(ast::Lit::Str(s))) = (b.op, strip(&b.left)) {
+                    let (me, name) = (self, s.value.to_string_lossy().into_owned());
+                    (&*b.right, Box::new(move |m: Ty| me.always_has(m, &name).is_none_or(|has| has != negate)))
                 } else if b.op == B::InstanceOf {
                     let ast::Expr::Ident(c) = &*b.right else { return Vec::new() };
                     let Some(classes) = self.classes_named(&c.sym) else { return Vec::new() };

@@ -184,6 +184,9 @@ impl<'a> Compiler<'a> {
     pub(super) fn typeof_compare(&mut self, func: &mut Func, b: &ast::BinExpr) -> R<Option<Ty>> {
         let Some((arg, name, negate)) = typeof_test(b) else { return Ok(None) };
         let before = std::mem::take(&mut func.code);
+        if matches!(super::strip(arg), ast::Expr::Member(_)) {
+            func.missing = super::records::Missing::Key;
+        }
         let ty = self.expr_raw(func, arg);
         let code = std::mem::replace(&mut func.code, before);
         let Ty::Union(u) = ty?.0 else { return Ok(None) };

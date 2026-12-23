@@ -113,7 +113,10 @@ impl<'a> Compiler<'a> {
                 self.add_object(format!("shape__c{i}"), self.shape_shown(&members), Object::Shape(members), None);
                 continue;
             }
-            let shown = format!("{name}<{}>", shown.join(", "));
+            let shown = match name.as_str() {
+                "__Record" => format!("Record<string, {}>", shown.join(", ")),
+                _ => format!("{name}<{}>", shown.join(", ")),
+            };
             match (self.generic_classes.get(&name), self.generic_objects.get(&name)) {
                 (Some(decl), _) => self.add_class(format!("{name}__c{i}"), shown, decl, Some((name, args))),
                 (_, Some(decl)) => self.add_object(format!("{name}__c{i}"), shown, Object::Decl(*decl), Some((name, args))),
@@ -510,6 +513,9 @@ impl<'a> Compiler<'a> {
                         }
                     }
                     let Some(ta) = &r.type_params else { return };
+                    if let ("Record", [_, value], Some(v)) = (&*i.sym, &ta.params[..], self.record_value(got)) {
+                        return self.unify(value, v, tps, env);
+                    }
                     // An alias or object type with type parameters: what its
                     // declaration says of them, and that of what stands for them.
                     let alias = self.aliases.get(&*i.sym).map(|t| (&t.type_params, Err(&*t.type_ann)));
@@ -590,6 +596,9 @@ impl<'a> Compiler<'a> {
 
     /// The fields and methods of an object type, for a `got` that has them.
     fn unify_members(&self, members: &[ast::TsTypeElement], got: Ty, tps: &[String], env: &mut HashMap<String, Ty>) {
+        if let (Some(value), Some(v)) = (super::records::index_signature(members), self.record_value(got)) {
+            return self.unify(value, v, tps, env);
+        }
         let Ty::Obj(c) = got else { return };
         for m in members {
             match m {
