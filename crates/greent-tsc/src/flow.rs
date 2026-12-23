@@ -443,6 +443,15 @@ impl<'a> Compiler<'a> {
             Self::guard(func);
         }
         let mut ty = self.expr(func, &f.right)?;
+        if let Ty::Obj(c) = ty {
+            if self.is_tuple(c) && !self.classes[c].fields.is_empty() {
+                func.scopes.push(Default::default());
+                self.bind_local(func, "%tuple", ty);
+                let items = self.tuple_items("%tuple", c, f.right.span());
+                ty = self.expr(func, &ast::Expr::Array(items))?;
+                func.scopes.pop();
+            }
+        }
         if suspending {
             // An iterator keeps the place by itself.
             match ty {

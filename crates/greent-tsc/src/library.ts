@@ -2299,6 +2299,16 @@ function __Object_fromEntries<V>(entries: [string, V][]): Record<string, V> {
   return out;
 }
 
+function __Object_groupBy<T>(xs: T[], f: (x: T, i: number) => string): Record<string, T[]> {
+  const out: Record<string, T[]> = {};
+  for (let i = 0; i < xs.length; i++) {
+    const k = f(xs[i], i), of = out[k];
+    if (of === undefined) out[k] = [xs[i]];
+    else of.push(xs[i]);
+  }
+  return out;
+}
+
 function __Object_assign<V>(to: Record<string, V>, ...from: Record<string, V>[]): Record<string, V> {
   for (const r of from) to.__copy(r);
   return to;

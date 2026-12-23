@@ -73,7 +73,7 @@ fn tuple_members(members: &[Member]) -> bool {
 }
 
 /// The name of a property that can be a field.
-fn prop_name(k: &ast::PropName) -> Option<String> {
+pub(super) fn prop_name(k: &ast::PropName) -> Option<String> {
     match k {
         ast::PropName::Ident(i) => Some(i.sym.to_string()),
         ast::PropName::Str(s) => {

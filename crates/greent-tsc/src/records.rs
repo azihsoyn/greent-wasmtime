@@ -527,6 +527,20 @@ impl<'a> Compiler<'a> {
             let ty = self.expr(func, &x.expr)?;
             return self.has_own(func, c.span, ty, &k.expr).map(Some);
         }
+        if super::is_member(&c.callee, "Object", "assign") && func.binding("Object").is_none() && c.args.iter().all(|a| a.spread.is_none()) {
+            if let Some(ty) = self.assign_fields(func, c)? {
+                return Ok(Some(ty));
+            }
+        }
+        // Of a `Map`, an array of its entries.
+        if let ([x], true, None) = (c.args.as_slice(), super::is_member(&c.callee, "Object", "fromEntries"), func.binding("Object")) {
+            let ty = self.aside(func, &x.expr)?.0;
+            if !matches!(ty, Ty::Arr(_)) && self.iterated(ty).is_some() {
+                let all = ast::ExprOrSpread { spread: Some(c.span), expr: x.expr.clone() };
+                let all = ast::Expr::Array(ast::ArrayLit { span: c.span, elems: vec![Some(all)] });
+                return self.call(func, &ast::CallExpr { args: vec![arg(all)], ..c.clone() }).map(Some);
+            }
+        }
         let what = ["keys", "values", "entries", "freeze"].into_iter().find(|n| super::is_member(&c.callee, "Object", n));
         let (Some(what), [x], true) = (what, c.args.as_slice(), func.binding("Object").is_none()) else { return Ok(None) };
         let ty = self.expr(func, &x.expr)?;
@@ -567,6 +581,82 @@ impl<'a> Compiler<'a> {
         let r = self.expr_hint(func, &all, Some(hint));
         func.scopes.pop();
         r.map(Some)
+    }
+
+    /// `Object.assign(to, ...)` where `to` is no record; `None` if it is one.
+    fn assign_fields(&mut self, func: &mut Func, c: &ast::CallExpr) -> R<Option<Ty>> {
+        let Some((to, from)) = c.args.split_first() else { return Ok(None) };
+        if let ast::Expr::Object(o) = strip(&to.expr) {
+            // A new object: `{ ...o, ...from }`.
+            let mut types = Vec::new();
+            for f in from {
+                types.push(self.aside(func, &f.expr)?.0);
+            }
+            if types.is_empty() || types.iter().any(|t| self.record_value(*t).is_some() || !matches!(t, Ty::Obj(_))) {
+                return Ok(None);
+            }
+            let mut o = o.clone();
+            o.props.extend(from.iter().map(|f| ast::PropOrSpread::Spread(ast::SpreadElement { dot3_token: c.span, expr: f.expr.clone() })));
+            return self.expr(func, &ast::Expr::Object(o)).map(Some);
+        }
+        let ty = self.aside(func, &to.expr)?.0;
+        let Ty::Obj(id) = ty else { return Ok(None) };
+        if self.record_value(ty).is_some() {
+            return Ok(None);
+        }
+        self.expr(func, &to.expr)?;
+        func.scopes.push(HashMap::new());
+        self.bind_local(func, "%to", ty);
+        for f in from {
+            // The fields it can have, one by one.
+            let mut values = Vec::new();
+            match strip(&f.expr) {
+                ast::Expr::Object(o) if o.props.iter().all(|p| matches!(p, ast::PropOrSpread::Prop(p) if matches!(&**p, ast::Prop::KeyValue(_) | ast::Prop::Shorthand(_)))) => {
+                    for p in &o.props {
+                        let ast::PropOrSpread::Prop(p) = p else { unreachable!() };
+                        match &**p {
+                            ast::Prop::KeyValue(kv) => {
+                                let Some(name) = super::objects::prop_name(&kv.key) else { return self.err(f.span(), "a computed key is not supported here yet") };
+                                values.push((name, (*kv.value).clone(), false));
+                            }
+                            ast::Prop::Shorthand(i) => values.push((i.sym.to_string(), ast::Expr::Ident(i.clone()), false)),
+                            _ => unreachable!(),
+                        }
+                    }
+                }
+                e => {
+                    let ty = self.expr(func, e)?;
+                    let Ty::Obj(s) = ty else { return self.err(f.span(), format!("`Object.assign` from {} is not supported yet", self.tn(ty))) };
+                    self.bind_local(func, "%from", ty);
+                    for (name, t) in self.classes[s].fields.clone() {
+                        values.push((name.clone(), dot(ident("%from", c.span), &name, c.span), self.takes_undefined(t)));
+                    }
+                }
+            }
+            for (name, value, maybe) in values {
+                if self.field(id, &name).is_none() {
+                    return self.err(f.span(), format!("`{}` has no field `{name}`", self.classes[id].shown));
+                }
+                let left = ast::MemberProp::Ident(ast::IdentName::new(name.as_str().into(), c.span));
+                let left = ast::MemberExpr { span: c.span, obj: Box::new(ident("%to", c.span)), prop: left };
+                let set = ast::AssignExpr {
+                    span: value.span(),
+                    op: ast::AssignOp::Assign,
+                    left: ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(left)),
+                    right: Box::new(value.clone()),
+                };
+                let mut set = ast::Expr::Assign(set);
+                if maybe {
+                    // A field that is not there is not copied.
+                    let there = ast::BinExpr { span: c.span, op: ast::BinaryOp::NotEqEq, left: Box::new(value), right: Box::new(ident("undefined", c.span)) };
+                    set = ast::Expr::Bin(ast::BinExpr { span: c.span, op: ast::BinaryOp::LogicalAnd, left: Box::new(ast::Expr::Bin(there)), right: Box::new(set) });
+                }
+                self.effect(func, &set)?;
+            }
+        }
+        self.expr(func, &ident("%to", c.span))?;
+        func.scopes.pop();
+        Ok(Some(ty))
     }
 
     /// Whether every value of type `ty` has the same keys in the same order.
@@ -611,14 +701,43 @@ impl<'a> Compiler<'a> {
 
     /// `Record<K, V>`, `Partial<T>`, `Required<T>`, `Pick<T, K>`,
     /// `Omit<T, K>` and `NonNullable<T>` (`makes_type`).
+    /// The fields of class `c`, also while the classes are being declared:
+    /// `constructor(from: Partial<C>)`.
+    fn class_fields(&self, c: usize) -> R<Vec<(String, Ty)>> {
+        let class = &self.classes[c];
+        if !class.fields.is_empty() {
+            return Ok(class.fields.clone());
+        }
+        let mut all = class.parent.map_or(Ok(Vec::new()), |p| self.class_fields(p))?;
+        self.type_env.borrow_mut().push(class.env.clone());
+        let own = class.decl.body.iter().filter_map(|m| if let ast::ClassMember::ClassProp(p) = m { Some(p) } else { None });
+        let own: R<Vec<(String, Ty)>> = own
+            .filter_map(|p| if let ast::PropName::Ident(k) = &p.key { Some((p, k.sym.to_string())) } else { None })
+            .map(|(p, name)| {
+                let ty = match &p.type_ann {
+                    Some(t) => self.ty(&t.type_ann)?,
+                    None => match self.named_guess(&format!("{}.{name}", class.name)) {
+                        Some(ty) => ty,
+                        // Known in a later compile.
+                        None => p.value.as_deref().and_then(super::desugar::shown_type).map_or(Ok(Ty::Undef), |t| self.ty(&t))?,
+                    },
+                };
+                Ok((name, if p.is_optional { self.optional(ty) } else { ty }))
+            })
+            .collect();
+        self.type_env.borrow_mut().pop();
+        all.extend(own?);
+        Ok(all)
+    }
+
     pub(super) fn made_type(&self, span: Span, name: &str, args: &[Box<ast::TsType>]) -> R<Ty> {
         let fields = |t: &ast::TsType| match self.ty(t)? {
             Ty::Obj(c) if self.record_value(Ty::Obj(c)).is_none() => {
                 if self.classes[c].object.is_some() {
                     return self.object_members(c, span);
                 }
-                let field = |(name, ty): &(String, Ty)| Member { name: name.clone(), ty: *ty, literals: Vec::new() };
-                Ok(self.classes[c].fields.iter().map(field).collect())
+                let field = |(name, ty): (String, Ty)| Member { name, ty: if ty == Ty::Int { Ty::Num } else { ty }, literals: Vec::new() };
+                Ok(self.class_fields(c)?.into_iter().filter(|f| !f.0.starts_with('#')).map(field).collect())
             }
             t => self.err(span, format!("`{name}` of {} is not supported yet", self.tn(t))),
         };
