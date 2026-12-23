@@ -1,0 +1,646 @@
+//! `import` and `export`. The files a program imports are joined into one
+//! list of statements, in the order JS runs them: what a file imports comes
+//! before it. An import is another name for what it imports, so every use
+//! gets the name of the declaration, and a top-level name that means
+//! something else in another file is renamed first (`count$m1`).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
+
+use swc_common::{sync::Lrc, FileName, SourceMap, Span, Spanned};
+use swc_ecma_ast as ast;
+use swc_ecma_parser::{Parser, StringInput, Syntax, TsSyntax};
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
+
+use super::{exceptions::ERROR_CLASS, R};
+
+/// The name of `export default` with a value or with an unnamed declaration.
+const DEFAULT: &str = "default";
+
+/// Reads the file at a path, or says that there is none.
+pub type Load<'a> = &'a dyn Fn(&Path) -> Option<String>;
+
+/// A program joined into one module.
+pub(super) struct Joined {
+    pub(super) module: ast::Module,
+    /// New names and what the program calls them, for error messages.
+    renamed: Vec<(String, String)>,
+}
+
+impl Joined {
+    /// `text` with the program's own names.
+    pub(super) fn own_names(&self, mut text: String) -> String {
+        for (new, own) in &self.renamed {
+            text = text.replace(new, own);
+        }
+        text
+    }
+}
+
+/// What an exported or imported name stands for.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Entity {
+    /// A top-level declaration of a file.
+    Decl(usize, String),
+    /// All exports of a file.
+    Namespace(usize),
+}
+
+/// Where a name comes from, and where the file says so.
+struct Source {
+    from: From,
+    span: Span,
+}
+
+enum From {
+    /// This file.
+    Local(String),
+    /// A name another file exports.
+    Name(usize, String),
+    /// All of another file.
+    Namespace(usize),
+}
+
+#[derive(Default)]
+struct File {
+    /// The files it imports, in order, that run before it.
+    runs: Vec<usize>,
+    stmts: Vec<ast::Stmt>,
+    imports: BTreeMap<String, Source>,
+    exports: BTreeMap<String, Source>,
+    /// `export * from`.
+    stars: Vec<usize>,
+    /// Its top-level names.
+    decls: HashSet<String>,
+}
+
+struct Joiner<'a> {
+    cm: &'a SourceMap,
+    load: Load<'a>,
+    files: Vec<File>,
+    ids: HashMap<PathBuf, usize>,
+}
+
+/// Where `span` starts, as `file:line:column`.
+pub(super) fn position(cm: &SourceMap, span: Span) -> String {
+    let loc = cm.lookup_char_pos(span.lo);
+    let file = match &*loc.file.name {
+        FileName::Custom(name) => name.clone(),
+        name => name.to_string(),
+    };
+    format!("{file}:{}:{}", loc.line, loc.col_display + 1)
+}
+
+pub(super) fn join(cm: &Lrc<SourceMap>, filename: &str, source: String, load: Load) -> R<Joined> {
+    let mut j = Joiner { cm, load, files: Vec::new(), ids: HashMap::new() };
+    j.add(&normal(Path::new(filename)), filename, source)?;
+    j.check()?;
+    let mut order = Vec::new();
+    let mut seen = HashSet::new();
+    j.order(0, &mut seen, &mut order);
+    // A file imported only for its types does not run.
+    for (id, file) in j.files.iter().enumerate() {
+        if seen.contains(&id) {
+            continue;
+        }
+        let runs = |s: &&ast::Stmt| !matches!(s, ast::Stmt::Decl(ast::Decl::Fn(_) | ast::Decl::Class(_)));
+        if let Some(s) = file.stmts.iter().find(runs) {
+            return j.err(s.span(), "a file that is only imported with `import type` can only declare functions and classes");
+        }
+        order.push(id);
+    }
+    j.finish(&order)
+}
+
+impl Joiner<'_> {
+    fn err<T>(&self, span: Span, msg: impl std::fmt::Display) -> R<T> {
+        Err(format!("{}: {msg}", position(self.cm, span)))
+    }
+
+    fn parse(&self, name: &str, source: String) -> R<ast::Module> {
+        let fm = self.cm.new_source_file(Lrc::new(FileName::Custom(name.into())), source);
+        let mut parser = Parser::new(Syntax::Typescript(TsSyntax::default()), StringInput::from(&*fm), None);
+        let module = parser.parse_module();
+        if let Some(e) = parser.take_errors().first() {
+            return self.err(e.span(), e.kind().msg());
+        }
+        module.or_else(|e| self.err(e.span(), e.kind().msg()))
+    }
+
+    /// Parses a file and everything it imports.
+    fn add(&mut self, path: &Path, name: &str, source: String) -> R<usize> {
+        let id = self.files.len();
+        self.files.push(File::default());
+        self.ids.insert(path.to_path_buf(), id);
+        let module = self.parse(name, source)?;
+        let mut file = File::default();
+        for item in module.body {
+            let d = match item {
+                ast::ModuleItem::Stmt(s) => {
+                    file.stmts.push(s);
+                    continue;
+                }
+                ast::ModuleItem::ModuleDecl(d) => d,
+            };
+            match d {
+                ast::ModuleDecl::Import(d) => {
+                    if d.with.is_some() || d.phase != ast::ImportPhase::Evaluation {
+                        return self.err(d.span, "this kind of import is not supported yet");
+                    }
+                    let from = self.import(path, &d.src, d.type_only, &mut file)?;
+                    for s in d.specifiers {
+                        let from = match &s {
+                            ast::ImportSpecifier::Named(n) => {
+                                let name = n.imported.as_ref().map_or(n.local.sym.to_string(), |i| i.atom().to_string());
+                                From::Name(from, name)
+                            }
+                            ast::ImportSpecifier::Default(_) => From::Name(from, DEFAULT.into()),
+                            ast::ImportSpecifier::Namespace(_) => From::Namespace(from),
+                        };
+                        let source = Source { from, span: s.span() };
+                        let local = s.local();
+                        if file.imports.insert(local.sym.to_string(), source).is_some() {
+                            return self.err(local.span, format!("`{}` is imported twice", local.sym));
+                        }
+                    }
+                }
+                ast::ModuleDecl::ExportDecl(d) => {
+                    let mut names = HashSet::new();
+                    declared(&d.decl, &mut names);
+                    for n in names {
+                        self.export(&mut file, d.span, n.clone(), From::Local(n))?;
+                    }
+                    file.stmts.push(ast::Stmt::Decl(d.decl));
+                }
+                ast::ModuleDecl::ExportNamed(d) => {
+                    let from = match &d.src {
+                        Some(src) => Some(self.import(path, src, d.type_only, &mut file)?),
+                        None => None,
+                    };
+                    for s in d.specifiers {
+                        let (name, source) = match (&s, from) {
+                            (ast::ExportSpecifier::Named(n), _) => {
+                                let orig = n.orig.atom().to_string();
+                                let name = n.exported.as_ref().map_or(orig.clone(), |e| e.atom().to_string());
+                                (name, from.map_or(From::Local(orig.clone()), |f| From::Name(f, orig)))
+                            }
+                            (ast::ExportSpecifier::Namespace(n), Some(f)) => (n.name.atom().to_string(), From::Namespace(f)),
+                            _ => return self.err(s.span(), "this kind of export is not supported yet"),
+                        };
+                        self.export(&mut file, s.span(), name, source)?;
+                    }
+                }
+                ast::ModuleDecl::ExportAll(d) => {
+                    let from = self.import(path, &d.src, d.type_only, &mut file)?;
+                    file.stars.push(from);
+                }
+                ast::ModuleDecl::ExportDefaultDecl(d) => {
+                    let unnamed = |ident: Option<ast::Ident>| ident.unwrap_or(ast::Ident::new_no_ctxt(DEFAULT.into(), d.span));
+                    let decl = match d.decl {
+                        ast::DefaultDecl::Class(c) => {
+                            ast::Decl::Class(ast::ClassDecl { ident: unnamed(c.ident), declare: false, class: c.class })
+                        }
+                        ast::DefaultDecl::Fn(f) => {
+                            ast::Decl::Fn(ast::FnDecl { ident: unnamed(f.ident), declare: false, function: f.function })
+                        }
+                        ast::DefaultDecl::TsInterfaceDecl(i) => ast::Decl::TsInterface(i),
+                    };
+                    let mut names = HashSet::new();
+                    declared(&decl, &mut names);
+                    for n in names {
+                        self.export(&mut file, d.span, DEFAULT.into(), From::Local(n))?;
+                    }
+                    file.stmts.push(ast::Stmt::Decl(decl));
+                }
+                ast::ModuleDecl::ExportDefaultExpr(d) => {
+                    self.export(&mut file, d.span, DEFAULT.into(), From::Local(DEFAULT.into()))?;
+                    let name = ast::Pat::Ident(ast::Ident::new_no_ctxt(DEFAULT.into(), d.span).into());
+                    let var = ast::VarDeclarator { span: d.span, name, init: Some(d.expr), definite: false };
+                    file.stmts.push(ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl {
+                        span: d.span,
+                        kind: ast::VarDeclKind::Const,
+                        decls: vec![var],
+                        ..Default::default()
+                    }))));
+                }
+                d => return self.err(d.span(), "this kind of import or export is not supported"),
+            }
+        }
+        for s in &file.stmts {
+            if let ast::Stmt::Decl(d) = s {
+                declared(d, &mut file.decls);
+            }
+        }
+        self.files[id] = file;
+        Ok(id)
+    }
+
+    fn export(&self, file: &mut File, span: Span, name: String, from: From) -> R<()> {
+        if file.exports.contains_key(&name) {
+            return self.err(span, format!("`{name}` is exported twice"));
+        }
+        file.exports.insert(name, Source { from, span });
+        Ok(())
+    }
+
+    /// The file that `src` names in the file at `path`.
+    fn import(&mut self, path: &Path, src: &ast::Str, type_only: bool, file: &mut File) -> R<usize> {
+        let spec = src.value.to_string_lossy().into_owned();
+        if !spec.starts_with("./") && !spec.starts_with("../") {
+            return self.err(src.span, format!("cannot import `{spec}`: only files (`./` or `../`) can be imported yet"));
+        }
+        let base = normal(&path.parent().unwrap_or(Path::new("")).join(&spec));
+        // As TypeScript finds files: `./a.ts`, `./a.js` for a.ts, `./a`, and
+        // `./a` for a/index.ts.
+        let text = base.to_string_lossy().into_owned();
+        let mut paths = Vec::new();
+        if text.ends_with(".ts") {
+            paths.push(base.clone());
+        }
+        if let Some(stem) = text.strip_suffix(".js") {
+            paths.push(format!("{stem}.ts").into());
+        }
+        paths.push(format!("{text}.ts").into());
+        paths.push(base.join("index.ts"));
+        let mut found = paths.iter().find_map(|p| self.ids.get(p).copied());
+        if found.is_none() {
+            if let Some((p, source)) = paths.iter().find_map(|p| Some((p, (self.load)(p)?))) {
+                found = Some(self.add(p, &p.to_string_lossy(), source)?);
+            }
+        }
+        let Some(id) = found else {
+            return self.err(src.span, format!("cannot find `{spec}`"));
+        };
+        if !type_only {
+            file.runs.push(id);
+        }
+        Ok(id)
+    }
+
+    /// What `name` exported by file `id` stands for.
+    fn exported(&self, id: usize, name: &str, span: Span, seen: &mut HashSet<(usize, String)>) -> R<Option<Entity>> {
+        if !seen.insert((id, name.to_string())) {
+            return Ok(None);
+        }
+        let file = &self.files[id];
+        if let Some(source) = file.exports.get(name) {
+            return self.entity(id, source, seen).map(Some);
+        }
+        let mut found = None;
+        // `export *` leaves out the default export.
+        for &star in file.stars.iter().filter(|_| name != DEFAULT) {
+            let e = self.exported(star, name, span, seen)?;
+            if e.is_some() && found.is_some() && e != found {
+                return self.err(span, format!("`{name}` is exported by more than one `export *`"));
+            }
+            found = found.or(e);
+        }
+        Ok(found)
+    }
+
+    /// What `source` stands for in file `id`.
+    fn entity(&self, id: usize, source: &Source, seen: &mut HashSet<(usize, String)>) -> R<Entity> {
+        let span = source.span;
+        match &source.from {
+            From::Namespace(f) => Ok(Entity::Namespace(*f)),
+            From::Name(f, name) => match self.exported(*f, name, span, seen)? {
+                Some(e) => Ok(e),
+                None => self.err(span, format!("the imported file has no export `{name}`")),
+            },
+            From::Local(name) => match self.files[id].imports.get(name) {
+                Some(source) => self.entity(id, source, seen),
+                None if self.files[id].decls.contains(name) => Ok(Entity::Decl(id, name.clone())),
+                None => self.err(span, format!("`{name}` is exported but not declared")),
+            },
+        }
+    }
+
+    /// Checks the exports that nothing imports, too.
+    fn check(&self) -> R<()> {
+        for (id, file) in self.files.iter().enumerate() {
+            for (name, source) in file.imports.iter().filter(|(n, _)| file.decls.contains(*n)) {
+                return self.err(source.span, format!("`{name}` is both imported and declared"));
+            }
+            for source in file.imports.values().chain(file.exports.values()) {
+                self.entity(id, source, &mut HashSet::new())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds file `id` after what it imports, as JS runs them.
+    fn order(&self, id: usize, seen: &mut HashSet<usize>, order: &mut Vec<usize>) {
+        if seen.insert(id) {
+            for &f in &self.files[id].runs {
+                self.order(f, seen, order);
+            }
+            order.push(id);
+        }
+    }
+
+    fn finish(mut self, order: &[usize]) -> R<Joined> {
+        // What each file's names mean, for those that are not its own locals.
+        let mut meanings = Vec::new();
+        let mut used = Vec::new();
+        for (id, file) in self.files.iter().enumerate() {
+            let mut names = HashMap::new();
+            for (local, source) in &file.imports {
+                names.insert(local.clone(), self.entity(id, source, &mut HashSet::new())?);
+            }
+            for name in &file.decls {
+                names.insert(name.clone(), Entity::Decl(id, name.clone()));
+            }
+            meanings.push(names);
+            let mut idents = Idents::default();
+            file.stmts.visit_with(&mut idents);
+            used.push(idents.0);
+        }
+        // `Error` is a class like any other, added after the program.
+        let own_error = |id: usize| meanings[id].contains_key("Error");
+        let builtin = (0..self.files.len()).any(|id| used[id].contains("Error") && !own_error(id));
+        let all: HashSet<&String> = used.iter().flatten().collect();
+        let mut new_names: HashMap<(usize, String), String> = HashMap::new();
+        let mut renamed = Vec::new();
+        for (id, file) in self.files.iter().enumerate() {
+            for name in &file.decls {
+                let entity = Entity::Decl(id, name.clone());
+                let taken = |other: usize| {
+                    other != id && used[other].contains(name) && meanings[other].get(name) != Some(&entity)
+                };
+                if name != DEFAULT && !(0..self.files.len()).any(taken) {
+                    continue;
+                }
+                let mut new = format!("{name}$m{id}");
+                while all.contains(&new) {
+                    new.push('_');
+                }
+                renamed.push((new.clone(), name.clone()));
+                new_names.insert((id, name.clone()), new);
+            }
+        }
+        // `a$m1` is a part of `a$m12`, and of `aa$m1`.
+        renamed.sort_by_key(|(new, _)| std::cmp::Reverse(new.len()));
+        let mut body = Vec::new();
+        for &id in order {
+            let mut stmts = std::mem::take(&mut self.files[id].stmts);
+            let mut locals = Locals::default();
+            for s in &stmts {
+                locals.top(s);
+            }
+            let mut r = Rename { joiner: &self, names: &meanings[id], locals: &locals.0, imports: &self.files[id].imports, new_names: &new_names, error: None };
+            r.check_locals(&stmts)?;
+            stmts.visit_mut_with(&mut r);
+            if let Some(e) = r.error {
+                return Err(e);
+            }
+            body.extend(stmts.into_iter().map(ast::ModuleItem::Stmt));
+        }
+        if builtin {
+            body.extend(self.parse("Error", ERROR_CLASS.into())?.body);
+        }
+        Ok(Joined { module: ast::Module { body, ..Default::default() }, renamed })
+    }
+}
+
+/// The names a declaration declares.
+fn declared(d: &ast::Decl, names: &mut HashSet<String>) {
+    match d {
+        ast::Decl::Class(c) => _ = names.insert(c.ident.sym.to_string()),
+        ast::Decl::Fn(f) => _ = names.insert(f.ident.sym.to_string()),
+        ast::Decl::Var(v) => {
+            for d in &v.decls {
+                if let ast::Pat::Ident(b) = &d.name {
+                    names.insert(b.id.sym.to_string());
+                }
+            }
+        }
+        ast::Decl::TsInterface(i) => _ = names.insert(i.id.sym.to_string()),
+        ast::Decl::TsTypeAlias(t) => _ = names.insert(t.id.sym.to_string()),
+        ast::Decl::TsEnum(e) => _ = names.insert(e.id.sym.to_string()),
+        _ => {}
+    }
+}
+
+/// Every identifier, but no property names.
+#[derive(Default)]
+struct Idents(HashSet<String>);
+
+impl Visit for Idents {
+    fn visit_ident(&mut self, i: &ast::Ident) {
+        self.0.insert(i.sym.to_string());
+    }
+}
+
+/// Every `a.b`, in expressions and types.
+#[derive(Default)]
+struct Members(HashSet<(String, String)>);
+
+impl Visit for Members {
+    fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
+        if let (ast::Expr::Ident(a), ast::MemberProp::Ident(b)) = (&*m.obj, &m.prop) {
+            self.0.insert((a.sym.to_string(), b.sym.to_string()));
+        }
+        m.visit_children_with(self);
+    }
+
+    fn visit_ts_qualified_name(&mut self, q: &ast::TsQualifiedName) {
+        if let ast::TsEntityName::Ident(a) = &q.left {
+            self.0.insert((a.sym.to_string(), q.right.sym.to_string()));
+        }
+        q.visit_children_with(self);
+    }
+}
+
+/// The names declared below the top level: parameters, variables, type
+/// parameters and the names of function expressions.
+#[derive(Default)]
+struct Locals(HashSet<String>);
+
+impl Locals {
+    fn top(&mut self, s: &ast::Stmt) {
+        match s {
+            ast::Stmt::Decl(ast::Decl::Var(v)) => {
+                for d in &v.decls {
+                    d.init.visit_with(self);
+                }
+            }
+            ast::Stmt::Decl(ast::Decl::Fn(f)) => f.function.visit_with(self),
+            ast::Stmt::Decl(ast::Decl::Class(c)) => c.class.visit_with(self),
+            s => s.visit_with(self),
+        }
+    }
+}
+
+impl Visit for Locals {
+    fn visit_binding_ident(&mut self, b: &ast::BindingIdent) {
+        self.0.insert(b.id.sym.to_string());
+    }
+
+    // An assignment's target is not a declaration.
+    fn visit_simple_assign_target(&mut self, t: &ast::SimpleAssignTarget) {
+        if !matches!(t, ast::SimpleAssignTarget::Ident(_)) {
+            t.visit_children_with(self);
+        }
+    }
+
+    fn visit_fn_expr(&mut self, f: &ast::FnExpr) {
+        self.0.extend(f.ident.iter().map(|i| i.sym.to_string()));
+        f.visit_children_with(self);
+    }
+
+    fn visit_ts_type_param(&mut self, p: &ast::TsTypeParam) {
+        self.0.insert(p.name.sym.to_string());
+        p.visit_children_with(self);
+    }
+
+    fn visit_decl(&mut self, d: &ast::Decl) {
+        declared(d, &mut self.0);
+        d.visit_children_with(self);
+    }
+}
+
+/// Gives every use of an import the name of what it stands for, and renamed
+/// declarations their new names. A local that hides one of these is renamed
+/// along with it, everywhere, which changes nothing.
+struct Rename<'a> {
+    joiner: &'a Joiner<'a>,
+    names: &'a HashMap<String, Entity>,
+    locals: &'a HashSet<String>,
+    imports: &'a BTreeMap<String, Source>,
+    new_names: &'a HashMap<(usize, String), String>,
+    error: Option<String>,
+}
+
+impl Rename<'_> {
+    /// Renaming a hiding local along is wrong if what it hides has another
+    /// name in the file too, and a local cannot stand for a namespace.
+    fn check_locals(&self, stmts: &[ast::Stmt]) -> R<()> {
+        let mut members = Members::default();
+        stmts.visit_with(&mut members);
+        let mut by_member = HashSet::new();
+        for (ns, name) in &members.0 {
+            if let Some(Entity::Namespace(f)) = self.names.get(ns) {
+                // What is not exported is an error where it is used.
+                by_member.extend(self.joiner.exported(*f, name, self.imports[ns].span, &mut HashSet::new()).ok().flatten());
+            }
+        }
+        for (name, e) in self.names.iter().filter(|(n, _)| self.locals.contains(*n)) {
+            let twice = by_member.contains(e) || self.names.iter().any(|(n, other)| n != name && other == e);
+            if twice || matches!(e, Entity::Namespace(_)) {
+                // Two names of one thing: at least one of them is an import.
+                let source = self.imports.get(name).or_else(|| self.imports.values().next()).expect("has one");
+                let span = source.span;
+                return self.joiner.err(span, format!("`{name}` is also the name of a local variable; rename one of them"));
+            }
+        }
+        Ok(())
+    }
+
+    fn fail(&mut self, span: Span, msg: String) {
+        if self.error.is_none() {
+            self.error = self.joiner.err::<()>(span, msg).err();
+        }
+    }
+
+    fn name_of(&self, e: &Entity) -> Option<String> {
+        let Entity::Decl(id, name) = e else { return None };
+        Some(self.new_names.get(&(*id, name.clone())).unwrap_or(name).clone())
+    }
+
+    /// The declaration that `ns.name` stands for, if `ns` is a namespace.
+    fn member(&mut self, ns: &ast::Ident, name: &ast::IdentName) -> Option<ast::Ident> {
+        let Some(Entity::Namespace(f)) = self.names.get(&*ns.sym) else { return None };
+        match self.joiner.exported(*f, &name.sym, name.span, &mut HashSet::new()) {
+            Ok(Some(e)) => match self.name_of(&e) {
+                Some(new) => return Some(ast::Ident::new_no_ctxt(new.into(), name.span)),
+                None => self.fail(name.span, "a namespace inside a namespace is not supported yet".into()),
+            },
+            Ok(None) => self.fail(name.span, format!("`{}` has no export `{}`", ns.sym, name.sym)),
+            Err(e) => _ = self.error.get_or_insert(e),
+        }
+        None
+    }
+
+    fn assigned(&mut self, i: &ast::Ident) {
+        if self.imports.contains_key(&*i.sym) && !self.locals.contains(&*i.sym) {
+            self.fail(i.span, format!("cannot assign to the import `{}`", i.sym));
+        }
+    }
+
+    fn member_assigned(&mut self, m: &ast::MemberExpr) {
+        if let ast::Expr::Ident(ns) = &*m.obj {
+            if matches!(self.names.get(&*ns.sym), Some(Entity::Namespace(_))) {
+                self.assigned(ns);
+            }
+        }
+    }
+}
+
+impl VisitMut for Rename<'_> {
+    fn visit_mut_ident(&mut self, i: &mut ast::Ident) {
+        let Some(e) = self.names.get(&*i.sym) else { return };
+        match self.name_of(e) {
+            Some(new) => {
+                if *new != *i.sym {
+                    i.sym = new.into();
+                }
+            }
+            None => self.fail(i.span, format!("`{}` is a namespace; only `{}.name` is supported yet", i.sym, i.sym)),
+        }
+    }
+
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        if let ast::Expr::Member(m) = e {
+            if let (ast::Expr::Ident(ns), ast::MemberProp::Ident(name)) = (&*m.obj, &m.prop) {
+                if let Some(i) = self.member(ns, name) {
+                    *e = ast::Expr::Ident(i);
+                    return;
+                }
+            }
+        }
+        e.visit_mut_children_with(self);
+    }
+
+    fn visit_mut_ts_entity_name(&mut self, t: &mut ast::TsEntityName) {
+        if let ast::TsEntityName::TsQualifiedName(q) = t {
+            if let ast::TsEntityName::Ident(ns) = &q.left {
+                if let Some(i) = self.member(ns, &q.right) {
+                    *t = ast::TsEntityName::Ident(i);
+                    return;
+                }
+            }
+        }
+        t.visit_mut_children_with(self);
+    }
+
+    fn visit_mut_simple_assign_target(&mut self, t: &mut ast::SimpleAssignTarget) {
+        match t {
+            ast::SimpleAssignTarget::Ident(b) => self.assigned(&b.id),
+            ast::SimpleAssignTarget::Member(m) => self.member_assigned(m),
+            _ => {}
+        }
+        t.visit_mut_children_with(self);
+    }
+
+    fn visit_mut_update_expr(&mut self, u: &mut ast::UpdateExpr) {
+        match &*u.arg {
+            ast::Expr::Ident(i) => self.assigned(i),
+            ast::Expr::Member(m) => self.member_assigned(m),
+            _ => {}
+        }
+        u.visit_mut_children_with(self);
+    }
+}
+
+/// `path` without `.` and, where possible, `..`.
+fn normal(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir if matches!(out.components().next_back(), Some(Component::Normal(_))) => _ = out.pop(),
+            c => out.push(c),
+        }
+    }
+    out
+}

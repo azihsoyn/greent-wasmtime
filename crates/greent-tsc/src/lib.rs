@@ -29,14 +29,14 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
-use swc_common::{FileName, SourceMap, Span, Spanned, sync::Lrc};
+use swc_common::{SourceMap, Span, Spanned, sync::Lrc};
 use swc_ecma_ast as ast;
-use swc_ecma_parser::{Parser, StringInput, Syntax, TsSyntax};
 
 mod classes;
 mod closures;
 mod exceptions;
 mod generics;
+mod modules;
 mod numstr;
 mod pow10;
 mod strings;
@@ -44,6 +44,7 @@ mod unions;
 
 use classes::Place;
 use generics::TyKey;
+pub use modules::Load;
 use strings::{Counter, LoopReads};
 
 const RUNTIME: &str = include_str!("runtime.wat");
@@ -113,27 +114,21 @@ struct Sig {
     ret: Ty,
 }
 
-/// The WebAssembly text for `source`.
+/// The WebAssembly text for `source`. What it imports is read from files
+/// next to `filename`.
 pub fn compile_to_wat(filename: &str, source: &str) -> Result<String, String> {
+    compile_to_wat_with(filename, source, &|path| std::fs::read_to_string(path).ok())
+}
+
+/// As `compile_to_wat`, with `load` reading what it imports.
+pub fn compile_to_wat_with(filename: &str, source: &str, load: Load) -> Result<String, String> {
     let cm: Lrc<SourceMap> = Default::default();
-    // `Error` is a class like any other, added after the program.
-    let mut text = source.to_string();
-    if source.contains("Error") && !source.contains("class Error ") {
-        text.push_str(exceptions::ERROR_CLASS);
-    }
-    let fm = cm.new_source_file(Lrc::new(FileName::Custom(filename.into())), text);
-    let syntax = Syntax::Typescript(TsSyntax::default());
-    let mut parser = Parser::new(syntax, StringInput::from(&*fm), None);
-    let module = parser.parse_module();
-    let errors = parser.take_errors();
-    let at = |span: Span| {
-        let loc = cm.lookup_char_pos(span.lo);
-        format!("{filename}:{}:{}", loc.line, loc.col_display + 1)
-    };
-    if let Some(e) = errors.first() {
-        return Err(format!("{}: {}", at(e.span()), e.kind().msg()));
-    }
-    let module = module.map_err(|e| format!("{}: {}", at(e.span()), e.kind().msg()))?;
+    let joined = modules::join(&cm, filename, source.into(), load)?;
+    compile_module(&cm, &joined.module).map_err(|e| joined.own_names(e))
+}
+
+fn compile_module(cm: &SourceMap, module: &ast::Module) -> R<String> {
+    let at = |span: Span| modules::position(cm, span);
     // Compile until the guesses about integers and side effects hold; they
     // only ever narrow, so this ends.
     let mut spec = Spec::default();
@@ -166,7 +161,7 @@ pub fn compile_to_wat(filename: &str, source: &str) -> Result<String, String> {
             new_instances: RefCell::new(Vec::new()),
             consts: HashMap::new(),
         };
-        let out = c.module(&module);
+        let out = c.module(module);
         // Classes are declared before anything is compiled, so a new instance
         // of a generic class starts over. An error may only be its absence.
         let new = c.new_instances.take();
@@ -414,7 +409,7 @@ impl<'a> Compiler<'a> {
             match item {
                 ast::ModuleItem::Stmt(s) => stmts.push(s),
                 ast::ModuleItem::ModuleDecl(d) => {
-                    return self.err(d.span(), "imports and exports are not supported yet");
+                    unreachable!("{d:?}: joined into statements (`modules.rs`)");
                 }
             }
         }
@@ -2176,6 +2171,71 @@ mod tests {
             Ok(_) => panic!("compiled: {src}"),
             Err(e) => assert!(e.contains(msg), "{e}"),
         }
+    }
+
+    /// Compiles main.ts of `files`; the error, if any.
+    fn compile_files(files: &[(&str, &str)]) -> Result<String, String> {
+        let load = |path: &std::path::Path| {
+            files.iter().find(|(n, _)| path == std::path::Path::new(n)).map(|(_, s)| s.to_string())
+        };
+        super::compile_to_wat_with("main.ts", &load(std::path::Path::new("main.ts")).unwrap(), &load)
+    }
+
+    #[test]
+    fn imports_find_files() {
+        let a = ("a.ts", "export const x = 1; export class C {} export function f(): number { return 1; }");
+        for spec in ["./a.ts", "./a", "./a.js", "./b/../a"] {
+            compile_files(&[("main.ts", &format!("import {{ x }} from '{spec}'; console.log(x);")), a]).unwrap();
+        }
+        compile_files(&[("main.ts", "import { x } from './d'; console.log(x);"), ("d/index.ts", "export { x } from '../a';"), a]).unwrap();
+        // A local that hides an import, and one with a new name's spelling.
+        compile_files(&[
+            ("main.ts", "import { x } from './a'; const f$m1 = 2; function f(x: number): number { return x; } console.log(f(x), f$m1);"),
+            a,
+        ])
+        .unwrap();
+    }
+
+    #[test]
+    fn import_errors() {
+        let a = (
+            "a.ts",
+            "export let x = 1;\nexport class C { y: number = 1; }\nexport function f(): number { return 1; }\nconst own = 1;",
+        );
+        for (main, msg) in [
+            ("import { x } from 'fs';", "main.ts:1:19: cannot import `fs`"),
+            ("import { x } from './no';", "main.ts:1:19: cannot find `./no`"),
+            ("import { own } from './a';", "main.ts:1:10: the imported file has no export `own`"),
+            ("import a from './a';", "no export `default`"),
+            ("import * as a from './a'; console.log(a.own);", "`a` has no export `own`"),
+            ("import * as a from './a'; const b = a;", "`a` is a namespace"),
+            ("import * as a from './a'; a.x = 2;", "cannot assign to the import `a`"),
+            ("import * as a from './a'; a.x++;", "cannot assign to the import `a`"),
+            ("import { x } from './a'; x = 2;", "cannot assign to the import `x`"),
+            ("import { x } from './a'; x++;", "cannot assign to the import `x`"),
+            ("import { x } from './a'; const x = 2;", "main.ts:1:10: `x` is both imported and declared"),
+            ("import { x, x as y } from './a'; function g(x: number): number { return x + y; }", "also the name of a local variable"),
+            ("import * as a from './a'; import { x } from './a'; function g(x: number): number { return x + a.x; }", "also the name of a local variable"),
+            ("import * as a from './a'; function g(a: number): number { return a; }", "also the name of a local variable"),
+            ("import type { x } from './a'; console.log(x);", "a.ts:1:8: a file that is only imported with `import type`"),
+            ("export { nothing };", "main.ts:1:10: `nothing` is exported but not declared"),
+            ("export * from './a'; export * from './b'; import { f } from './main';", "exported by more than one `export *`"),
+            ("import * as m from './both'; console.log(m.f());", "exported by more than one `export *`"),
+            // Errors name things as the program does.
+            ("import { C } from './a'; const c = new C(); class D {} console.log(c.z);", "`C` has no field `z`"),
+            ("import { C } from './b'; class D { y: number = 1; } const f = 1; const c: C = new D();", "D"),
+        ] {
+            let b = ("b.ts", "export function f(): number { return 2; }\nclass D {}\nexport class C extends D {}");
+            match compile_files(&[("main.ts", main), a, b, ("both.ts", "export * from './a'; export * from './b';")]) {
+                Ok(_) => panic!("compiled: {main}"),
+                Err(e) => {
+                    println!("{e}");
+                    assert!(e.contains(msg) && !e.contains("$m"), "{main}: {e}")
+                }
+            }
+        }
+        let bad = compile_files(&[("main.ts", "import { q } from './a';"), ("a.ts", "export const q = 1;\nconst z = q.w;")]);
+        assert!(bad.unwrap_err().starts_with("a.ts:2:"));
     }
 
     #[test]

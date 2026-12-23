@@ -1,0 +1,16 @@
+[log starts]
+[counter starts]
+[square starts]
+[effect starts]
+main starts
+1000.5 0 2147483650 5 5 main counter
+2.5 5
+102 2.5 2147483650
+3.5
+7 in a box 2
+11.5 square 4.5cm true false
+16 6 cm
+true true false
+fine failed -1
+built in
+1 1
