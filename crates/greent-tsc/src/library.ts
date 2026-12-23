@@ -5065,6 +5065,69 @@ class Date {
 // --- `WeakMap` and `WeakSet`. They keep their keys: WebAssembly has no weak
 // references.
 
+// --- structuredClone.
+class DOMException extends Error {
+  constructor(message?: string, name: string = "Error") { super(message); this.name = name; }
+}
+
+// The copies that were made, by what they are of.
+class __Copies {
+  table: __Table<unknown> = new __Table<unknown>(8);
+  items: unknown[] = [];
+  set(x: unknown, copy: unknown): void {
+    if (this.table.full()) this.table = this.table.packed();
+    this.table.add(x, __hash(x));
+    this.items.push(copy);
+  }
+}
+
+function __notCloned(what: string): never { throw new DOMException(what + " could not be cloned.", "DataCloneError"); }
+
+function __copyAll(x: unknown, made: __Copies): unknown {
+  const kind = __kind(x);
+  if (kind < 5) return x;
+  if (kind === 5) __notCloned("a function");
+  const e = made.table.find(x, __hash(x));
+  if (e >= 0) return made.items[e];
+  if (kind === 7) {
+    const name = __typeName(x);
+    if (name === "SharedArrayBuffer") return x;
+    if (name === "Promise" || name === "WeakMap" || name === "WeakSet") __notCloned("#<" + name + ">");
+    // Views of shared memory stay views of it.
+    const of = x instanceof __Typed ? __fieldOf(x, "made") : undefined;
+    if (of === null) {
+      // Nothing else has its elements.
+      const out = __copyOf(x);
+      for (let i = 0; i < __size(x); i++) if (__keyAt(x, i) === "data") __setAt(out, i, __copyOf(__valueAt(x, i)));
+      made.set(x, out);
+      return out;
+    }
+    if (__typeName(of) === "SharedArrayBuffer") {
+      for (let i = 0; i < __size(of); i++) {
+        const part = __valueAt(of, i);
+        if (__kind(part) === 6) made.set(part, part);
+      }
+    }
+  }
+  const flat = __flat(x);
+  if (flat === 2) __notCloned("an object with getters or setters");
+  const out = __copyOf(x);
+  made.set(x, out);
+  if (flat === 1) return out;
+  const n = __size(x);
+  for (let i = 0; i < n; i++) {
+    const v = __valueAt(x, i);
+    if (__kind(v) >= 5) __setAt(out, i, __copyAll(v, made));
+  }
+  return out;
+}
+
+function __structuredClone<T>(x: T, options?: { transfer?: unknown[] }): T {
+  const made = new __Copies();
+  if (options !== undefined && options.transfer !== undefined) for (const t of options.transfer) made.set(t, t);
+  return __copyAll(x, made) as T;
+}
+
 class WeakMap<K, V> {
   __map: Map<K, V> = new Map<K, V>();
   constructor(entries?: [K, V][] | null) { if (entries) for (const [k, v] of entries) this.__map.set(k, v); }

@@ -51,7 +51,12 @@ impl<'a> Compiler<'a> {
 
     /// Whether arrays of type `Ty::Arr(a)` can grow (see `Spec::grow`).
     pub(super) fn grows(&self, a: usize) -> bool {
-        self.spec.grow.contains(&self.tn(Ty::Arr(a)))
+        (self.spec.array_ids && a >= super::typed::STORES.len()) || self.spec.grow.contains(&self.tn(Ty::Arr(a)))
+    }
+
+    /// Makes a `$V{k}` of the elements and the length on the stack.
+    pub(super) fn new_growing(&self, k: usize) -> String {
+        format!("{}struct.new $V{k}", if self.spec.array_ids { "i32.const 0\n" } else { "" })
     }
 
     pub(super) fn zero(&self, ty: Ty) -> &'static str {
@@ -469,10 +474,10 @@ impl<'a> Compiler<'a> {
                 None => _ = writeln!(out, "(type $A{i} (array (mut {})))", self.wt(*e)),
             }
             if self.grows(i) {
-                let _ = writeln!(
-                    out,
-                    "(type $V{i} (struct (field (mut (ref $A{i}))) (field (mut i32))))"
-                );
+                // With `Spec::array_ids`, a number that tells it from others,
+                // or 0 before it is asked for.
+                let id = if self.spec.array_ids { " (field (mut i32))" } else { "" };
+                let _ = writeln!(out, "(type $V{i} (struct (field (mut (ref $A{i}))) (field (mut i32)){id}))");
             }
         }
         // Supertypes first (`Error` comes after the program that extends it).
@@ -938,7 +943,7 @@ impl<'a> Compiler<'a> {
         }
         func.emit(&format!("array.new_fixed $A{k} {}", a.elems.len()));
         if self.grows(k) {
-            func.emit(&format!("i32.const {}\nstruct.new $V{k}", a.elems.len()));
+            func.emit(&format!("i32.const {}\n{}", a.elems.len(), self.new_growing(k)));
         }
         Ok(ty)
     }
