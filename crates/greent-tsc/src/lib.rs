@@ -40,6 +40,7 @@ mod desugar;
 mod exceptions;
 mod flow;
 mod generics;
+mod guards;
 mod library;
 mod modules;
 mod narrow;
@@ -1545,6 +1546,9 @@ impl<'a> Compiler<'a> {
             e => {
                 if self.expr(func, e)? != Ty::Void {
                     func.emit("drop");
+                }
+                if let ast::Expr::Call(c) = e {
+                    self.asserted(func, c);
                 }
                 Ok(())
             }

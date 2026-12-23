@@ -150,6 +150,8 @@ impl<'a> Compiler<'a> {
                 K::TsObjectKeyword => Ok(Ty::Any),
                 _ => self.err(k.span, unsupported),
             },
+            // `x is T` is a boolean, and `asserts x` nothing.
+            ast::TsType::TsTypePredicate(p) => Ok(if p.asserts { Ty::Void } else { Ty::Bool }),
             ast::TsType::TsThisType(t) => match self.type_env.borrow().last().and_then(|e| e.get("this")) {
                 Some(this) => Ok(*this),
                 None => self.err(t.span, "`this` outside a class"),

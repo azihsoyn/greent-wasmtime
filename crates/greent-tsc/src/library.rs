@@ -158,12 +158,27 @@ impl<'a> Compiler<'a> {
             }
             _ => {}
         }
+        if let ("filter", [f]) = (method, &args[..]) {
+            if let Some(to) = self.filtered(func, &f.expr, elem)? {
+                self.library_call(func, c.span, "__array_filter", ty, args.clone(), None)?;
+                let mut env = self.type_env.borrow().last().cloned().unwrap_or_default();
+                env.insert("%to".into(), to);
+                self.type_env.borrow_mut().push(env);
+                let name = ast::TsEntityName::Ident(ast::Ident::new_no_ctxt("%to".into(), c.span));
+                let to = ast::TsType::TsTypeRef(ast::TsTypeRef { span: c.span, type_name: name, type_params: None });
+                let to = ast::TsTypeParamInstantiation { span: c.span, params: vec![Box::new(to)] };
+                let r = self.library_call(func, c.span, "__array_filterAs", ty, Vec::new(), Some(&to));
+                self.type_env.borrow_mut().pop();
+                return r;
+            }
+        }
         let name = match (method, args.len()) {
             ("reduce", 1) => "__array_reduce1".to_string(),
             ("sort", 0) => "__array_sort0".to_string(),
+            ("toSorted", 0) => "__array_toSorted0".to_string(),
             _ => format!("__array_{method}"),
         };
-        if !self.generics.contains_key(&name) || matches!(method, "make" | "setLength" | "reduce1" | "sort0") {
+        if !self.generics.contains_key(&name) || matches!(method, "make" | "setLength" | "reduce1" | "sort0" | "toSorted0" | "filterAs") {
             return self.err(c.span, format!("{} has no method `{method}` yet", self.tn(ty)));
         }
         let ret = self.library_call(func, c.span, &name, ty, args.clone(), c.type_args.as_deref())?;
@@ -334,6 +349,11 @@ impl<'a> Compiler<'a> {
         if is("isArray") && c.args.len() == 1 {
             let ty = self.expr(func, &c.args[0].expr)?;
             match ty {
+                // 6 is an array or a tuple.
+                t if self.is_unknown(t) => {
+                    let kind = self.library_call(func, c.span, "__kind", t, Vec::new(), None)?;
+                    func.emit(if kind == Ty::Int { "i32.const 6\ni32.eq" } else { "f64.const 6\nf64.eq" });
+                }
                 Ty::Union(u) => {
                     let arrays: Vec<Ty> = self.members(u).into_iter().filter(|m| matches!(m, Ty::Arr(_))).collect();
                     self.test_any(func, &arrays);

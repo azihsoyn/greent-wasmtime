@@ -187,6 +187,25 @@ function __array_fill<T>(a: T[], v: T, start: number = 0, end: number = 1 / 0): 
   return a;
 }
 
+// The elements, which are all of type `U`.
+function __array_filterAs<T, U>(a: T[]): U[] {
+  const n = a.length, out = new Array<U>(n);
+  for (let i = 0; i < n; i++) out[i] = a[i] as unknown as U;
+  return out;
+}
+
+function __array_toSorted<T>(a: T[], cmp: (x: T, y: T) => number): T[] { return __array_sort(__array_slice(a), cmp); }
+function __array_toSorted0<T>(a: T[]): T[] { return __array_sort0(__array_slice(a)); }
+function __array_toReversed<T>(a: T[]): T[] { return __array_reverse(__array_slice(a)); }
+
+function __array_with<T>(a: T[], i: number, v: T): T[] {
+  const n = a.length, at = Math.trunc(i) || 0, k = at < 0 ? at + n : at;
+  if (k < 0 || k >= n) throw new RangeError("Invalid index : " + i);
+  const out = __array_slice(a);
+  out[k] = v;
+  return out;
+}
+
 function __array_shift<T>(a: T[]): T | undefined {
   const n = a.length;
   if (n === 0) return undefined;

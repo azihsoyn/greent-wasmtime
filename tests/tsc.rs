@@ -458,3 +458,9 @@ fn recursive_types_match_node() {
 fn union_literals_match_node() {
     run("union-literals");
 }
+
+/// Functions that tell a type, and `Array.isArray`.
+#[test]
+fn guards_match_node() {
+    run("guards");
+}
