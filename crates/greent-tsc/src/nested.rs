@@ -86,7 +86,7 @@ impl Visit for Free {
 
 /// Gives a name another everywhere. A local that hides it is renamed along
 /// with it, which changes nothing.
-struct Rename<'n>(&'n str, &'n str);
+pub(super) struct Rename<'n>(pub(super) &'n str, pub(super) &'n str);
 
 impl VisitMut for Rename<'_> {
     fn visit_mut_ident(&mut self, i: &mut ast::Ident) {

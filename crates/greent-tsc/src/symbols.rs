@@ -1,0 +1,216 @@
+//! `Symbol()`. A symbol is a `__Symbol` (`library.ts`), and its `__key` is
+//! the name of the properties it stands for. A `const` of a file that is a
+//! symbol has its name here, so `x[k]` is as fast as `x.k`. The names start
+//! with `@`, and `Object.keys` and the like leave them out.
+
+use std::collections::HashMap;
+
+use swc_common::{Span, Spanned};
+use swc_ecma_ast as ast;
+use swc_ecma_visit::{VisitMut, VisitMutWith};
+
+use super::{records::{arg, ident, text}, strip, Compiler, Ty};
+
+/// What the keys of symbols start with.
+pub(super) const KEY: &str = "@@:";
+
+/// Whether `name` is the key of a symbol.
+pub(super) fn is_key(name: &str) -> bool {
+    name.starts_with(KEY) || matches!(name, "@iterator" | "@asyncIterator")
+}
+
+fn call(f: &str, args: Vec<ast::ExprOrSpread>, span: Span) -> ast::Expr {
+    ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(ident(f, span))), args, ..Default::default() })
+}
+
+/// The key of `Symbol.iterator` and the others that the language has.
+fn known(e: &ast::Expr) -> Option<(String, String)> {
+    let ast::Expr::Member(m) = strip(e) else { return None };
+    let (ast::Expr::Ident(o), ast::MemberProp::Ident(p)) = (&*m.obj, &m.prop) else { return None };
+    if &*o.sym != "Symbol" {
+        return None;
+    }
+    let key = match &*p.sym {
+        x @ ("iterator" | "asyncIterator") => format!("@{x}"),
+        x @ ("toStringTag" | "toPrimitive" | "hasInstance" | "species" | "dispose" | "asyncDispose" | "isConcatSpreadable" | "unscopables" | "match" | "matchAll" | "replace" | "search" | "split") => format!("{KEY}Symbol.{x}"),
+        _ => return None,
+    };
+    Some((key, format!("Symbol.{}", p.sym)))
+}
+
+/// Whether this is a call of `Symbol` itself.
+fn makes(e: &ast::Expr) -> bool {
+    matches!(strip(e), ast::Expr::Call(c) if matches!(&c.callee, ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Ident(i) if &*i.sym == "Symbol")))
+}
+
+#[derive(Default)]
+struct Symbols {
+    /// The keys of the constants, by the names they have for now.
+    keys: HashMap<String, String>,
+    /// The key of the symbol that is made next, if it is one of those.
+    next: Option<String>,
+    error: Option<(Span, String)>,
+}
+
+impl Symbols {
+    fn key(&self, e: &ast::Expr) -> Option<String> {
+        if let ast::Expr::Ident(i) = strip(e) {
+            return self.keys.get(&*i.sym).cloned();
+        }
+        known(e).map(|k| k.0)
+    }
+}
+
+impl VisitMut for Symbols {
+    fn visit_mut_prop_name(&mut self, p: &mut ast::PropName) {
+        if let ast::PropName::Computed(c) = p {
+            // What the language does with the others is missing.
+            if let Some((_, name)) = known(&c.expr).filter(|k| k.0.starts_with(KEY)) {
+                self.error.get_or_insert((c.span, format!("`{name}` is not supported yet")));
+            }
+            if let Some(k) = self.key(&c.expr) {
+                *p = ast::PropName::Ident(ast::IdentName::new(k.into(), c.span));
+                return;
+            }
+        }
+        p.visit_mut_children_with(self);
+    }
+
+    fn visit_mut_member_prop(&mut self, p: &mut ast::MemberProp) {
+        if let ast::MemberProp::Computed(c) = p {
+            if let Some(k) = self.key(&c.expr) {
+                *p = ast::MemberProp::Ident(ast::IdentName::new(k.into(), c.span));
+                return;
+            }
+        }
+        p.visit_mut_children_with(self);
+    }
+
+    fn visit_mut_ts_property_signature(&mut self, p: &mut ast::TsPropertySignature) {
+        if let Some(k) = self.key(&p.key).filter(|_| p.computed) {
+            (*p.key, p.computed) = (ident(&k, p.span), false);
+        }
+        p.visit_mut_children_with(self);
+    }
+
+    fn visit_mut_ts_method_signature(&mut self, m: &mut ast::TsMethodSignature) {
+        if let Some(k) = self.key(&m.key).filter(|_| m.computed) {
+            (*m.key, m.computed) = (ident(&k, m.span), false);
+        }
+        m.visit_mut_children_with(self);
+    }
+
+    fn visit_mut_var_declarator(&mut self, d: &mut ast::VarDeclarator) {
+        if let ast::Pat::Ident(i) = &d.name {
+            self.next = self.keys.get(&*i.id.sym).cloned();
+        }
+        d.visit_mut_children_with(self);
+        self.next = None;
+    }
+
+    fn visit_mut_ts_type(&mut self, t: &mut ast::TsType) {
+        let symbol = |t: &ast::TsType| matches!(t, ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsSymbolKeyword);
+        let own = symbol(t) || matches!(t, ast::TsType::TsTypeOperator(o) if o.op == ast::TsTypeOperatorOp::Unique && symbol(&o.type_ann));
+        if !own {
+            return t.visit_mut_children_with(self);
+        }
+        let span = t.span();
+        *t = ast::TsType::TsTypeRef(ast::TsTypeRef { span, type_name: ast::TsEntityName::Ident(ast::Ident::new_no_ctxt("__Symbol".into(), span)), type_params: None });
+    }
+
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        let next = self.next.take().filter(|_| makes(e));
+        if let Some((key, name)) = known(e) {
+            let span = e.span();
+            *e = call("__symbolAt", vec![arg(text(&key, span)), arg(text(&name, span))], span);
+            return;
+        }
+        if let ast::Expr::Bin(b) = &mut *e {
+            if let Some(k) = self.key(&b.left).filter(|_| b.op == ast::BinaryOp::In) {
+                *b.left = text(&k, b.left.span());
+            }
+        }
+        e.visit_mut_children_with(self);
+        let ast::Expr::Call(c) = &mut *e else { return };
+        let ast::Callee::Expr(f) = &mut c.callee else { return };
+        match &mut **f {
+            ast::Expr::Ident(i) if &*i.sym == "Symbol" => {
+                i.sym = "__symbol".into();
+                if c.args.is_empty() {
+                    c.args.push(arg(ident("undefined", c.span)));
+                }
+                c.args.extend(next.map(|k| arg(text(&k, c.span))));
+            }
+            ast::Expr::Member(m) if matches!(&*m.obj, ast::Expr::Ident(o) if &*o.sym == "Symbol") => {
+                let ast::MemberProp::Ident(p) = &m.prop else { return };
+                match &*p.sym {
+                    "for" => **f = ident("__symbolFor", m.span),
+                    "keyFor" => **f = ident("__symbolKeyFor", m.span),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Compiler<'_> {
+    /// Whether the program makes symbols.
+    pub(super) fn has_symbols(&self) -> bool {
+        ["__symbol", "__symbolAt", "__symbolFor"].iter().any(|f| self.spec.library.contains(*f))
+    }
+
+    /// The number of the class of symbols, if `ty` is one.
+    pub(super) fn is_symbol(&self, ty: Ty) -> bool {
+        matches!(ty, Ty::Obj(c) if self.classes[c].name == "__Symbol")
+    }
+}
+
+/// Whether the file has a `Symbol` of its own.
+fn declares(m: &ast::Module) -> bool {
+    let mut names = std::collections::HashSet::new();
+    for i in &m.body {
+        match i {
+            ast::ModuleItem::Stmt(ast::Stmt::Decl(d)) => super::modules::declared(d, &mut names),
+            ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(e)) => super::modules::declared(&e.decl, &mut names),
+            ast::ModuleItem::ModuleDecl(ast::ModuleDecl::Import(i)) => names.extend(i.specifiers.iter().map(|s| s.local().sym.to_string())),
+            _ => {}
+        }
+    }
+    names.contains("Symbol")
+}
+
+/// Replaces the symbols of a file.
+pub(super) fn rewrite(m: &mut ast::Module) -> Result<(), (Span, String)> {
+    if declares(m) {
+        return Ok(());
+    }
+    let mut symbols = Symbols::default();
+    let mut consts = Vec::new();
+    for i in &m.body {
+        let d = match i {
+            ast::ModuleItem::Stmt(ast::Stmt::Decl(d)) => d,
+            ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(e)) => &e.decl,
+            _ => continue,
+        };
+        let ast::Decl::Var(v) = d else { continue };
+        for d in v.decls.iter().filter(|_| v.kind == ast::VarDeclKind::Const) {
+            if let (ast::Pat::Ident(i), Some(true)) = (&d.name, d.init.as_ref().map(|e| makes(e))) {
+                if i.id.sym.is_ascii() {
+                    consts.push((i.id.sym.to_string(), i.id.span.lo.0));
+                }
+            }
+        }
+    }
+    // Locals can hide them, so they have names of their own meanwhile.
+    for (name, at) in &consts {
+        let own = format!("{name}%symbol");
+        m.visit_mut_with(&mut super::nested::Global(name, &own));
+        symbols.keys.insert(own, format!("{KEY}{name}.{at}"));
+    }
+    m.visit_mut_with(&mut symbols);
+    for (name, _) in &consts {
+        m.visit_mut_with(&mut super::nested::Rename(&format!("{name}%symbol"), name));
+    }
+    symbols.error.map_or(Ok(()), Err)
+}

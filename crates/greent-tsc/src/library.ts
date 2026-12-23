@@ -2167,6 +2167,7 @@ class __Inspector {
     const kind = __kind(x);
     if (kind === 0) return "null";
     if (kind === 1) return "undefined";
+    if (kind === 7 && __typeName(x) === "__Symbol") return __text(x);
     if (kind === 5) return "[" + __functionKind(x) + (__functionName(x) === "" ? " (anonymous)]" : ": " + __functionName(x) + "]");
     if (this.seen.includes(x)) {
       let i = this.circular.indexOf(x);
@@ -2597,6 +2598,11 @@ class __Record<V> {
   }
   __keys(): string[] {
     const map = this.__map;
+    return __ordered(__named(map !== null ? [...map.keys()] : this.__names.slice()));
+  }
+  // Also those of symbols.
+  __all(): string[] {
+    const map = this.__map;
     return __ordered(map !== null ? [...map.keys()] : this.__names.slice());
   }
   __values(): V[] {
@@ -2610,11 +2616,11 @@ class __Record<V> {
     return out;
   }
   __copy(from: __Record<V>): void {
-    for (const k of from.__keys()) this.__put(k, from.__get(k) as V);
+    for (const k of from.__all()) this.__put(k, from.__get(k) as V);
   }
   __without(...names: string[]): __Record<V> {
     const out = new __Record<V>();
-    for (const k of this.__keys()) if (!names.includes(k)) out.__put(k, this.__get(k) as V);
+    for (const k of this.__all()) if (!names.includes(k)) out.__put(k, this.__get(k) as V);
     return out;
   }
 }
@@ -2626,6 +2632,15 @@ function __isIndex(s: string): boolean {
   if (n === 0 || n > 10 || (n > 1 && s.charCodeAt(0) === 48)) return false;
   for (let i = 0; i < n; i++) if (s.charCodeAt(i) < 48 || s.charCodeAt(i) > 57) return false;
   return __small(s) < 4294967295;
+}
+
+// The keys of symbols (`symbols.rs`).
+function __isSymbolKey(key: string): boolean {
+  return key.length > 2 && key.charCodeAt(0) === 64 && (key.startsWith("@@:") || key === "@iterator" || key === "@asyncIterator");
+}
+
+function __named(keys: string[]): string[] {
+  return keys.some(__isSymbolKey) ? keys.filter(k => !__isSymbolKey(k)) : keys;
 }
 
 function __ordered(keys: string[]): string[] {
@@ -2642,7 +2657,7 @@ function __pairs(x: unknown): [string, unknown][] {
   const first: [string, unknown][] = [], out: [string, unknown][] = [];
   for (let i = 0; i < n; i++) {
     const hash = small ? 0 : __valueAt(hashes, i), key = __valueAt(keys, i);
-    if ((typeof hash === "number" && hash < 0) || typeof key !== "string") continue;
+    if ((typeof hash === "number" && hash < 0) || typeof key !== "string" || __isSymbolKey(key)) continue;
     (__isIndex(key) ? first : out).push([key, __valueAt(items, i)]);
   }
   if (first.length === 0) return out;
@@ -2665,6 +2680,11 @@ function __hasKey(x: unknown, key: string): boolean {
   if (__isRecord(x)) return (x as Record<string, unknown>).__has(key);
   // Those that `Object.keys` does not give.
   if (x instanceof Error && (key === "message" || key === "name" || (key === "cause" && x.cause !== undefined))) return true;
+  if (__isSymbolKey(key)) {
+    const n = __size(x);
+    for (let i = 0; i < n; i++) if (__slotAt(x, i) === key) return true;
+    return __property(x, key) !== undefined;
+  }
   return __keysOf(x).includes(key);
 }
 
@@ -2766,6 +2786,10 @@ function __itemsOf(x: unknown): unknown[] {
 // arguments.
 function __argument(a: unknown[], i: number): unknown { return i < a.length ? a[i] : undefined; }
 function __arguments(a: unknown[], i: number): unknown[] { return a.slice(i); }
+// The name of the property that `x[k]` stands for.
+function __keyText(k: unknown): string {
+  return typeof k === "string" ? k : __typeName(k) === "__Symbol" ? __text(__valueAt(k, 0)) : __text(k);
+}
 function __textAt(a: unknown[], i: number): string { return __text(__argument(a, i)); }
 function __numberAt(a: unknown[], i: number, or: number): number {
   const v = __argument(a, i);
@@ -2879,7 +2903,7 @@ function __any___put(x: unknown, a: unknown[]): unknown {
   if (kind === 6) {
     const n = __size(x);
     if (typeof k === "number" && k >= 0 && k < n && Math.floor(k) === k) { __putAt(x, k, v); return undefined; }
-    const key = __text(k);
+    const key = __keyText(k);
     if (key === "length") {
       for (let i = n; i > __asNumber(v); i--) __popOf(x);
       return undefined;
@@ -2892,7 +2916,7 @@ function __any___put(x: unknown, a: unknown[]): unknown {
     }
     throw new TypeError("cannot store in " + key + " of an array of " + n);
   }
-  __setNamed(x, __text(k), a.slice(1));
+  __setNamed(x, __keyText(k), a.slice(1));
   return undefined;
 }
 function __popOf(x: any): void { x.pop(); }
@@ -2907,7 +2931,7 @@ function __setNamed(x: unknown, key: string, a: unknown[]): unknown {
   throw new TypeError("cannot add property " + key + ": the object has only those of its type");
 }
 function __any___remove(x: unknown, a: unknown[]): unknown {
-  const key = __textAt(a, 0);
+  const key = __keyText(a[0]);
   if (__isRecord(x)) return (x as Record<string, unknown>).__remove(key);
   if (!__hasKey(x, key)) return true;
   if (__kind(x) === 7) {
@@ -2918,12 +2942,12 @@ function __any___remove(x: unknown, a: unknown[]): unknown {
 }
 function __indexed(x: unknown, k: unknown): unknown {
   if (typeof k === "number" && __kind(x) === 6) return k >= 0 && k < __size(x) && Math.floor(k) === k ? __valueAt(x, k) : undefined;
-  const key = __text(k);
+  const key = __keyText(k);
   return __property(x, key) ?? __methodNamed(x, key);
 }
 // `Object.assign(x, ...from)`.
 function __assignAny(x: unknown, from: unknown[]): unknown {
-  for (const f of from) if (__kind(f) > 1) for (const k of __keysOf(f)) __any___put(x, [k, __property(f, k)]);
+  for (const f of from) if (__kind(f) > 1) for (const k of __isRecord(f) ? (f as Record<string, unknown>).__all() : __keysOf(f)) __any___put(x, [k, __property(f, k)]);
   return x;
 }
 function __valuesOf(x: unknown): unknown[] { return __keysOf(x).map((k) => __property(x, k)); }
@@ -3235,7 +3259,7 @@ class __JsonWriter {
     if (typeof x === "boolean") return x ? "true" : "false";
     const kind = __kind(x);
     if (kind === 0) return "null";
-    if (kind === 1 || kind === 5) return "";
+    if (kind === 1 || kind === 5 || __typeName(x) === "__Symbol") return "";
     if (this.inside.includes(x)) throw new TypeError("Converting circular structure to JSON");
     this.inside.push(x);
     const outer = this.indent, name = __typeName(x);
@@ -4929,6 +4953,33 @@ function __withCases(r: number[]): number[] {
 const __patterns: Map<string, __Pattern> = new Map<string, __Pattern>();
 // Those that are written out in the program, by their numbers.
 const __literals: (RegExp | null)[] = [];
+
+class __Symbol {
+  __key: string;
+  description: string | undefined;
+  constructor(key: string, description: string | undefined) {
+    this.__key = key;
+    this.description = description;
+  }
+  toString(): string { return "Symbol(" + (this.description ?? "") + ")"; }
+  valueOf(): __Symbol { return this; }
+}
+let __symbolCount = 0;
+const __symbolsFor: Map<string, __Symbol> = new Map<string, __Symbol>();
+function __symbol(description: unknown, key?: string): __Symbol {
+  // Two threads can read the same count.
+  return new __Symbol(key ?? "@@:" + ++__symbolCount + "." + Math.random(), description === undefined ? undefined : __text(description));
+}
+// The one symbol with this key.
+function __symbolAt(key: string, description: string): __Symbol {
+  const old = __symbolsFor.get(key);
+  if (old !== undefined) return old;
+  const s = new __Symbol(key, description);
+  __symbolsFor.set(key, s);
+  return s;
+}
+function __symbolFor(name: unknown): __Symbol { return __symbolAt("@@:for:" + __text(name), __text(name)); }
+function __symbolKeyFor(s: __Symbol): string | undefined { return s.__key.startsWith("@@:for:") ? s.description : undefined; }
 
 class RegExp {
   source: string;

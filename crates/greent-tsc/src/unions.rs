@@ -37,6 +37,11 @@ fn order(t: &Ty) -> (u8, usize) {
 }
 
 impl<'a> Compiler<'a> {
+    /// What `typeof` says of a value of type `t`.
+    pub(super) fn type_name(&self, t: Ty) -> &'static str {
+        if self.is_symbol(t) { "symbol" } else { type_of(t) }
+    }
+
     /// The type of a value of any of `members`: one of them, a nullable
     /// reference (`C | null`), or a union.
     pub(super) fn union_of(&self, members: Vec<Ty>) -> Ty {
@@ -132,8 +137,22 @@ impl<'a> Compiler<'a> {
             if name == "function" {
                 return func.emit("call $is_fn");
             }
+            if let Some(c) = self.class_ids.get("__Symbol").copied().filter(|_| matches!(name, "symbol" | "object") && self.has_symbols()) {
+                let v = func.temp(self.unknown());
+                func.emit(&format!("local.tee {v}\n{}", self.is_class(c)));
+                if name == "object" {
+                    func.emit(&format!("i32.eqz\nlocal.get {v}\ncall $is_any\ni32.and"));
+                    let others: Vec<Ty> = self.members(u).into_iter().filter(|m| *m != Ty::Any && self.type_name(*m) == name).collect();
+                    if !others.is_empty() {
+                        func.emit(&format!("local.get {v}"));
+                        self.test_any(func, &others);
+                        func.emit("i32.or");
+                    }
+                }
+                return;
+            }
         }
-        let hits: Vec<Ty> = self.members(u).into_iter().filter(|m| type_of(*m) == name).collect();
+        let hits: Vec<Ty> = self.members(u).into_iter().filter(|m| self.type_name(*m) == name).collect();
         self.test_any(func, &hits);
     }
 
@@ -159,13 +178,16 @@ impl<'a> Compiler<'a> {
             if ty != Ty::Void {
                 func.emit("drop");
             }
-            return Ok(self.string_units(func, type_of(ty).encode_utf16().collect()));
+            return Ok(self.string_units(func, self.type_name(ty).encode_utf16().collect()));
         };
         let t = format!("$ut{}", func.raw_locals.len());
         func.raw_locals.push((t.clone(), "anyref".into()));
         func.emit(&format!("local.set {t}"));
-        let mut names: Vec<&str> = self.members(u).iter().map(|m| type_of(*m)).collect();
+        let mut names: Vec<&str> = self.members(u).iter().map(|m| self.type_name(*m)).collect();
         if self.members(u).contains(&Ty::Any) {
+            if self.has_symbols() {
+                names.push("symbol");
+            }
             names.push("function");
         }
         names.dedup();
