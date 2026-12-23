@@ -113,8 +113,8 @@ jobs:
           for k in EARLY_USES BACK_BRANCH REGALLOC_TRIM KEEP_IN_LOOP THREAD_SELECT; do off="$off, \"GREENT_CRANELIFT_$k\": \"0\""; done
           export VARIANTS="{\"off\": {$off}, \"trim\": {${off/REGALLOC_TRIM\": \"0/REGALLOC_TRIM\": \"1}}}"
           echo "$VARIANTS"
-          ROUNDS=7 python3 exp/link-counters.py "$w.wasm" | tee "$RUNNER_TEMP/prof/counters.txt" | tee -a "$GITHUB_STEP_SUMMARY"
-          OUT="$RUNNER_TEMP/prof/cycles" RUNS=200 python3 exp/prof.py "$w.wasm" | tee "$RUNNER_TEMP/prof/cycles.log"
+          # The N2 runners have no hardware counters, so sample on a timer.
+          OUT="$RUNNER_TEMP/prof/clock" RUNS=1500 PERF_EVENT="-F 20000 -e cpu-clock:u" python3 exp/prof.py "$w.wasm" | tee "$RUNNER_TEMP/prof/clock.log"
 
       - if: steps.cpu.outputs.v3 == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
