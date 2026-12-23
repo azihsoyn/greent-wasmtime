@@ -52,7 +52,7 @@ jobs:
       fail-fast: false
       matrix:
         # Several runners, so both CPU kinds (Neoverse-N2 and V3) are likely to show up.
-        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+        n: [1, 2, 3, 4]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 120
     env:
@@ -63,7 +63,7 @@ jobs:
       - id: cpu
         run: |
           lscpu | grep 'Model name'
-          if lscpu | grep -q V3; then echo "v3=true" >> "$GITHUB_OUTPUT"; fi
+          echo "v3=true" >> "$GITHUB_OUTPUT"
 
       - name: Install Rust
         if: steps.cpu.outputs.v3 == 'true'
@@ -106,18 +106,15 @@ jobs:
           export SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass"
           mkdir -p "$RUNNER_TEMP/prof"
           lscpu | grep 'Model name' | tee "$RUNNER_TEMP/prof/cpu.txt"
-          # hashset: hardware counters with and without a change, and where cycles and mispredictions are.
-          w=hashset/benchmark
-          for c in keep:KEEP_IN_LOOP early:EARLY_USES; do
-            n=${c%%:*}
-            off='"SG_CPU": "neoverse_v3"'
-            for k in EARLY_USES BACK_BRANCH REGALLOC_TRIM KEEP_IN_LOOP THREAD_SELECT; do off="$off, \"GREENT_CRANELIFT_$k\": \"0\""; done
-            export VARIANTS="{\"off\": {$off}, \"$n\": {${off/${c##*:}\": \"0/${c##*:}\": \"1}}}"
-            echo "$VARIANTS"
-            { echo "### $n"; ROUNDS=7 python3 exp/link-counters.py "$w.wasm"; } | tee "$RUNNER_TEMP/prof/counters-$n.txt" | tee -a "$GITHUB_STEP_SUMMARY"
-            OUT="$RUNNER_TEMP/prof/$n-cycles" RUNS=40 python3 exp/prof.py "$w.wasm" | tee "$RUNNER_TEMP/prof/$n-cycles.log"
-            OUT="$RUNNER_TEMP/prof/$n-misses" RUNS=40 PERF_EVENT="-c 101 -e r22:u" python3 exp/prof.py "$w.wasm" | tee "$RUNNER_TEMP/prof/$n-misses.log"
-          done
+          # java-navier-stokes: why the shorter loop is slower on Neoverse-N2.
+          w=java-navier-stokes/java-navier-stokes
+          if lscpu | grep -q V3; then cpu=neoverse_v3; else cpu=neoverse_n2; fi
+          off="\"SG_CPU\": \"$cpu\""
+          for k in EARLY_USES BACK_BRANCH REGALLOC_TRIM KEEP_IN_LOOP THREAD_SELECT; do off="$off, \"GREENT_CRANELIFT_$k\": \"0\""; done
+          export VARIANTS="{\"off\": {$off}, \"trim\": {${off/REGALLOC_TRIM\": \"0/REGALLOC_TRIM\": \"1}}}"
+          echo "$VARIANTS"
+          ROUNDS=7 python3 exp/link-counters.py "$w.wasm" | tee "$RUNNER_TEMP/prof/counters.txt" | tee -a "$GITHUB_STEP_SUMMARY"
+          OUT="$RUNNER_TEMP/prof/cycles" RUNS=200 python3 exp/prof.py "$w.wasm" | tee "$RUNNER_TEMP/prof/cycles.log"
 
       - if: steps.cpu.outputs.v3 == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
