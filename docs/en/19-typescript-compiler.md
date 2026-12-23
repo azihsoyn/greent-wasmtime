@@ -39,6 +39,7 @@ greent-tsc is written in Rust and parses with swc, so it can be built into green
 
 - A `number` is an f64. A function without side effects also gets an integer version, in which a `number` that only ever holds integers is an i32. When an addition, subtraction or multiplication overflows or gives -0, the integer version throws and the caller runs the f64 version from the start. Without side effects, running it again gives the same answer.
 - A class is a WasmGC struct whose first field is an i32 class index. A method with one implementation is called directly; with several, the call compares the class index, does `ref.cast` and calls.
+- A closure is a struct holding a function number and the captured variables. A call is a `call_indirect` through a table of functions. This is faster than holding a function reference and calling it with `call_ref`, and the struct can become shared without the functions becoming shared.
 - A construct it cannot compile is an error that names its place. A program either compiles whole or runs on QuickJS.
 
 ## Milestones
