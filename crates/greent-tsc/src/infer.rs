@@ -137,6 +137,8 @@ pub(super) struct Infer {
     shape_at: HashMap<u32, usize>,
     one_with: HashMap<usize, usize>,
     dictionaries: BTreeSet<usize>,
+    /// Object literals with spreads, whose properties are not known yet.
+    undecided: BTreeSet<usize>,
     /// Those whose literals have methods, or functions that the language
     /// calls: they are objects with only the properties that are written.
     odd: HashSet<usize>,
@@ -183,7 +185,12 @@ pub(super) fn infer(files: &[Vec<ast::Stmt>], outside: Option<&HashSet<String>>)
         i.scopes.pop();
         i.settle();
         if !i.changed {
-            return i;
+            // Nothing is known to come into these.
+            let undecided = std::mem::take(&mut i.undecided);
+            if undecided.is_empty() {
+                return i;
+            }
+            i.dictionaries.extend(undecided);
         }
     }
 }
@@ -1395,6 +1402,9 @@ impl Infer {
             }
             ast::Expr::Object(o) if self.shape_at.contains_key(&o.span.lo.0) => {
                 let c = self.shape_at[&o.span.lo.0];
+                if o.props.iter().any(|p| matches!(p, ast::PropOrSpread::Spread(_))) && own_keys(o).is_some() {
+                    return self.spread(c, o);
+                }
                 let known = o.props.len() == self.classes[c].fields.len();
                 if !known {
                     o.visit_children_with(self);
@@ -1582,6 +1592,72 @@ impl Infer {
             }
             e => {
                 e.visit_children_with(self);
+                just(ANY)
+            }
+        }
+    }
+
+    /// `{ ...a, x: 1 }`, an object of shape `c`: it has a type if what is
+    /// spread has a shape.
+    fn spread(&mut self, c: usize, o: &ast::ObjectLit) -> Set {
+        let mut fields: Vec<(String, Set)> = Vec::new();
+        let (mut known, mut shapes) = (true, true);
+        let mut add = |x: String, v: Set| match fields.iter_mut().find(|f| f.0 == x) {
+            Some(f) => f.1 = v,
+            None => fields.push((x, v)),
+        };
+        for p in &o.props {
+            match p {
+                ast::PropOrSpread::Spread(s) => {
+                    let v = self.eval(&s.expr);
+                    if v == Set::default() {
+                        known = false;
+                    } else if let Some(of) = v.class.filter(|c| self.fields_of(&v).is_some() && self.is_shape(*c)) {
+                        let of = self.one(of);
+                        for x in self.classes[of].keys.clone().into_iter().flatten() {
+                            let v = self.slots.get(&Slot::Field(of, x.clone())).cloned().unwrap_or_default();
+                            add(x, v);
+                        }
+                    } else {
+                        shapes = false;
+                        self.escape(&v);
+                    }
+                }
+                ast::PropOrSpread::Prop(p) => {
+                    let (Some(x), v) = (own_key(p), self.prop_value(p)) else { continue };
+                    let v = self.kept(&v);
+                    add(x, v);
+                }
+            }
+        }
+        let keys: Vec<String> = fields.iter().map(|f| f.0.clone()).collect();
+        if shapes && known && self.undecided.remove(&c) {
+            self.changed = true;
+            self.classes[c].fields = keys.iter().cloned().collect();
+            self.classes[c].keys = Some(keys.clone());
+        }
+        if !shapes || (known && self.classes[c].keys.as_ref() != Some(&keys)) || keys.len() > 64 {
+            self.undecided.remove(&c);
+            self.dictionary(c);
+        }
+        if self.undecided.contains(&c) {
+            return Set::default();
+        }
+        let one = self.one(c);
+        if self.is_dictionary(one) {
+            fields.iter().for_each(|f| self.escape(&f.1));
+        } else {
+            fields.into_iter().for_each(|(x, v)| self.join(Slot::Field(one, x), &v));
+        }
+        Set { class: Some(one), ..Set::default() }
+    }
+
+    fn prop_value(&mut self, p: &ast::Prop) -> Set {
+        match p {
+            ast::Prop::Shorthand(i) => self.eval(&ast::Expr::Ident(i.clone())),
+            ast::Prop::KeyValue(kv) => self.eval(&kv.value),
+            p => {
+                p.visit_with(self);
                 just(ANY)
             }
         }
@@ -1897,24 +1973,42 @@ fn only_values(o: &ast::ObjectLit) -> bool {
     })
 }
 
-/// The properties of an object literal whose objects can have a type; those
-/// of others are kept in a dictionary.
-fn shape_keys(o: &ast::ObjectLit) -> Option<Vec<String>> {
+/// The name of a property whose object can have a type.
+fn own_key(p: &ast::Prop) -> Option<String> {
+    let x = match p {
+        ast::Prop::Shorthand(i) => i.sym.to_string(),
+        ast::Prop::KeyValue(kv) if !matches!(bare(&kv.value), ast::Expr::Fn(_)) => super::objects::prop_name(&kv.key)?,
+        _ => return None,
+    };
+    // Numbers come first.
+    (x != "length" && !special(&x, p) && !x.starts_with(|c: char| c.is_ascii_digit())).then_some(x)
+}
+
+/// The properties that are written in an object literal whose objects can
+/// have a type; those of others are kept in a dictionary.
+fn own_keys(o: &ast::ObjectLit) -> Option<Vec<String>> {
     let mut keys = Vec::new();
     for p in &o.props {
-        let ast::PropOrSpread::Prop(p) = p else { return None };
-        let x = match &**p {
-            ast::Prop::Shorthand(i) => i.sym.to_string(),
-            ast::Prop::KeyValue(kv) if !matches!(bare(&kv.value), ast::Expr::Fn(_)) => super::objects::prop_name(&kv.key)?,
-            _ => return None,
-        };
-        // Numbers come first.
-        if x == "length" || special(&x, p) || x.starts_with(|c: char| c.is_ascii_digit()) || keys.contains(&x) {
+        let ast::PropOrSpread::Prop(p) = p else { continue };
+        let x = own_key(p)?;
+        if keys.contains(&x) {
             return None;
         }
         keys.push(x);
     }
     (keys.len() <= 64).then_some(keys)
+}
+
+/// Whether there is a `break`, whatever it ends.
+struct Breaks(bool);
+
+impl Visit for Breaks {
+    fn visit_break_stmt(&mut self, _: &ast::BreakStmt) {
+        self.0 = true;
+    }
+    fn visit_expr(&mut self, _: &ast::Expr) {}
+    fn visit_function(&mut self, _: &ast::Function) {}
+    fn visit_class(&mut self, _: &ast::Class) {}
 }
 
 /// Whether nothing runs after `s`.
@@ -1923,6 +2017,15 @@ fn leaves(s: &ast::Stmt) -> bool {
         ast::Stmt::Return(_) | ast::Stmt::Throw(_) => true,
         ast::Stmt::Block(b) => b.stmts.last().is_some_and(leaves),
         ast::Stmt::If(i) => leaves(&i.cons) && i.alt.as_deref().is_some_and(leaves),
+        ast::Stmt::Switch(s) => {
+            let mut breaks = Breaks(false);
+            s.cases.visit_with(&mut breaks);
+            !breaks.0 && s.cases.iter().any(|c| c.test.is_none()) && s.cases.last().is_some_and(|c| c.cons.last().is_some_and(leaves))
+        }
+        ast::Stmt::Try(t) => {
+            let ends = |b: &ast::BlockStmt| b.stmts.last().is_some_and(leaves);
+            t.finalizer.as_ref().is_some_and(ends) || (ends(&t.block) && t.handler.as_ref().is_none_or(|h| ends(&h.body)))
+        }
         _ => false,
     }
 }
@@ -2000,9 +2103,12 @@ impl Visit for Collect<'_> {
         o.visit_children_with(self);
         let (i, at) = (&mut *self.0, o.span.lo.0);
         let id = i.classes.len();
-        let keys = shape_keys(o);
+        let mut keys = own_keys(o);
         if keys.is_none() {
             i.dictionaries.insert(id);
+        } else if o.props.iter().any(|p| matches!(p, ast::PropOrSpread::Spread(_))) {
+            i.undecided.insert(id);
+            keys = None;
         }
         if !only_values(o) {
             i.odd.insert(id);

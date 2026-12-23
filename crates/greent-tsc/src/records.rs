@@ -449,7 +449,8 @@ impl<'a> Compiler<'a> {
                         self.accessor(func, span, ty, "__copy", vec![arg(ident(&from, span))])?;
                         continue;
                     }
-                    if self.is_unknown(got) {
+                    let fields = matches!(got, Ty::Obj(g) if !self.classes[g].fields.iter().any(|f| self.takes_undefined(f.1)));
+                    if self.is_unknown(got) || (any && !fields) {
                         if !any {
                             // As a record of what this one holds.
                             self.expr(func, &ident(&from, span))?;

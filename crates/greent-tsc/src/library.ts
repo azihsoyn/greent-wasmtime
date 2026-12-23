@@ -2723,6 +2723,7 @@ function __restOf(x: unknown, ...names: string[]): unknown {
   return out;
 }
 function __spreadInto(to: unknown, x: unknown): void {
+  if (typeof x === "string") { for (let i = 0; i < x.length; i++) __setNamed(to, "" + i, [x.charAt(i)]); return; }
   if (__kind(x) >= 4) for (const k of __keysOf(x)) __setNamed(to, k, [__property(x, k)]);
 }
 
