@@ -35,7 +35,7 @@ impl<'a> Compiler<'a> {
     pub(super) fn wt(&self, ty: Ty) -> String {
         match ty {
             Ty::Int | Ty::Bool => "i32".into(),
-            Ty::Num => "f64".into(),
+            Ty::Num | Ty::Opt => "f64".into(),
             Ty::Void => String::new(),
             Ty::Null => "nullref".into(),
             Ty::Undef => "(ref null $Und)".into(),
@@ -63,6 +63,7 @@ impl<'a> Compiler<'a> {
         match ty {
             Ty::Int | Ty::Bool => "i32.const 0",
             Ty::Num => "f64.const 0",
+            Ty::Opt => super::opt::UNDEFINED,
             _ if self.takes_undefined(ty) => "global.get $undef",
             _ => "ref.null none",
         }
@@ -72,6 +73,7 @@ impl<'a> Compiler<'a> {
     pub(super) fn tn(&self, ty: Ty) -> String {
         match ty {
             Ty::Int | Ty::Num => "number".into(),
+            Ty::Opt => "number | undefined".into(),
             Ty::Bool => "boolean".into(),
             Ty::Void => "void".into(),
             Ty::Null => "null".into(),
@@ -106,6 +108,8 @@ impl<'a> Compiler<'a> {
                 (Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_), Ty::Null) => true,
                 (Ty::Obj(a), Ty::Obj(b)) => self.subclass(b, a) || self.conforms(a, b),
                 (Ty::Union(u), g) => self.in_union(u, g),
+                (Ty::Opt, Ty::Union(u)) => self.members(u).iter().all(|m| matches!(m, Ty::Num | Ty::Undef)),
+                (Ty::Opt, Ty::Num | Ty::Int | Ty::Undef) | (Ty::Num, Ty::Opt) => true,
                 (Ty::Any, Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_)) => true,
                 (Ty::Fn(w), Ty::Fn(g)) => self.fn_fits(w, g),
                 _ => false,
@@ -166,6 +170,9 @@ impl<'a> Compiler<'a> {
                 ast::TsEntityName::Ident(i) if r.type_params.is_none() => {
                     if let Some(t) = self.type_env.borrow().last().and_then(|env| env.get(&*i.sym).copied()) {
                         return Ok(t);
+                    }
+                    if *i.sym == *super::opt::NAME {
+                        return Ok(Ty::Opt);
                     }
                     if let Some(k) = super::typed::STORES.iter().position(|s| *s.0 == *i.sym) {
                         self.stores.set(true);
@@ -740,7 +747,7 @@ impl<'a> Compiler<'a> {
             } else {
                 self.expr_hint(func, value, Some(ty))?
             };
-            if (ty, got) == (Ty::Int, Ty::Num) {
+            if super::leaves_int(ty, got) {
                 self.demote_field(id, idx);
             }
             self.coerce(func, value.span(), ty, got)?;
@@ -809,7 +816,7 @@ impl<'a> Compiler<'a> {
         }
         for (i, want) in params.iter().enumerate() {
             let Some(a) = args.get(i) else {
-                func.emit("global.get $undef");
+                func.emit(self.undefined_of(*want));
                 continue;
             };
             if a.spread.is_some() {
@@ -823,7 +830,7 @@ impl<'a> Compiler<'a> {
             } else {
                 self.init(func, &a.expr, Some(*want), Missing::Trap)?
             };
-            if (*want, got) == (Ty::Int, Ty::Num) {
+            if super::leaves_int(*want, got) {
                 self.spec.num_params.insert((key.clone(), i));
             }
             self.coerce(func, a.span(), *want, got)?;
@@ -835,6 +842,9 @@ impl<'a> Compiler<'a> {
     /// closures and `new` of a generic class.
     pub(super) fn expr_hint(&mut self, func: &mut Func, e: &ast::Expr, hint: Option<Ty>) -> R<Ty> {
         let before = self.enter(e.span());
+        if matches!(hint, Some(Ty::Opt | Ty::Num)) {
+            func.opt = super::opt::id(e);
+        }
         let r = self.expr_hint_in(func, e, hint);
         self.in_javascript = before;
         r
@@ -1157,20 +1167,15 @@ impl<'a> Compiler<'a> {
             self.coerce(func, m.span, unknown, obj)?;
             return self.any_member(func, m.span, &m.prop, unknown);
         }
-        if let (true, Ty::Arr(_), ast::MemberProp::Computed(c)) = (self.loose_arrays(func), obj, &m.prop) {
-            let unknown = self.unknown();
-            if !self.is_int32(func, &c.expr) {
-                self.coerce(func, m.span, unknown, obj)?;
-                return self.any_member(func, m.span, &m.prop, unknown);
+        if let (true, Ty::Arr(k), ast::MemberProp::Computed(c)) = (self.loose_arrays(func), obj, &m.prop) {
+            if k >= super::typed::STORES.len() {
+                if let Some(ty) = self.element_read(func, k, &c.expr, missing)? {
+                    return Ok(ty);
+                }
             }
-            let Ty::Arr(k) = obj else { unreachable!() };
-            let (v, i) = (func.temp(obj), func.temp(Ty::Int));
-            func.emit(&format!("local.set {v}"));
-            self.index(func, &c.expr)?;
-            func.emit(&format!("local.set {i}"));
-            let ty = self.element_or(func, k, &v, &i, Missing::Undefined);
-            self.coerce(func, m.span, unknown, ty)?;
-            return Ok(unknown);
+            let unknown = self.unknown();
+            self.coerce(func, m.span, unknown, obj)?;
+            return self.any_member(func, m.span, &m.prop, unknown);
         }
         // `m[1]` and `m.length` of a match are those of its groups.
         if self.is_match(obj) && (matches!(m.prop, ast::MemberProp::Computed(_)) || matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "length")) {
@@ -1620,7 +1625,8 @@ local.set $x
                 let (v, t) = self.var(func, i.span, &i.sym)?;
                 Ok((Place::Var(v), t))
             }
-            ast::Expr::Member(m) => self.place_member(func, m),
+            // Read before it is stored.
+            ast::Expr::Member(m) => self.place_member(func, m, false),
             e => self.err(
                 e.span(),
                 "only variables, fields and array elements can be assigned",
@@ -1628,12 +1634,12 @@ local.set $x
         }
     }
 
-    pub(super) fn place_member(&mut self, func: &mut Func, m: &ast::MemberExpr) -> R<(Place, Ty)> {
+    pub(super) fn place_member(&mut self, func: &mut Func, m: &ast::MemberExpr, sets: bool) -> R<(Place, Ty)> {
         let ty = if matches!(&*m.obj, ast::Expr::This(_)) {
             self.this(func, m.span)?
         } else {
             let ty = self.expr(func, &m.obj)?;
-            let ty = self.holder(func, &m.obj, ty, &m.prop, true)?;
+            let ty = self.holder(func, &m.obj, ty, &m.prop, sets)?;
             // Of an object that may be undefined, such as an element that was
             // compared with null: undefined traps.
             match self.non_nullish(ty) {

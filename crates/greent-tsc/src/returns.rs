@@ -302,7 +302,8 @@ impl<'a> Compiler<'a> {
                 if from == Ty::Int {
                     self.operand32(func, &a.expr)?;
                 } else {
-                    let ty = self.expr(func, &a.expr)?;
+                    let ty = self.expr_opt(func, &a.expr)?;
+                    let ty = if self.is_unknown(ty) || self.loose_arrays(func) { self.to_number(func, a.span(), ty)? } else { ty };
                     self.coerce(func, a.span(), Ty::Num, ty)?;
                 }
             }
@@ -327,6 +328,7 @@ impl<'a> Compiler<'a> {
         func.code.push_str(&time);
         match ty {
             Ty::Num | Ty::Int => return Ok(ty),
+            Ty::Opt => return Ok(Ty::Num),
             Ty::Bool => func.emit("f64.convert_i32_s"),
             Ty::Null => func.emit("drop\nf64.const 0"),
             Ty::Undef => func.emit("drop\nf64.const nan"),

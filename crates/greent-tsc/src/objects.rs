@@ -551,6 +551,9 @@ impl<'a> Compiler<'a> {
             _ if from == to => String::new(),
             (Ty::Int, Ty::Num) => "f64.convert_i32_s\n".into(),
             (Ty::Num, Ty::Int) => "i32.trunc_sat_f64_s\n".into(),
+            (Ty::Num, Ty::Opt) => "call $opt_of\n".into(),
+            (Ty::Int, Ty::Opt) => "f64.convert_i32_s\n".into(),
+            (Ty::Undef, Ty::Opt) => format!("drop\n{}\n", super::opt::UNDEFINED),
             (Ty::Union(_), Ty::Union(_)) => String::new(),
             (from, Ty::Union(_)) => unions::to_union_code(from).into(),
             (Ty::Union(_), to) => {
@@ -647,7 +650,7 @@ impl<'a> Compiler<'a> {
         match a {
             Access::Get(..) => match own {
                 Some((idx, ty)) => {
-                    if (want, ty) == (Ty::Int, Ty::Num) {
+                    if super::leaves_int(want, ty) {
                         self.demote_field(c, f);
                     }
                     self.flow(want, ty);
@@ -661,7 +664,7 @@ impl<'a> Compiler<'a> {
             },
             Access::Set(..) => match own {
                 Some((idx, ty)) => {
-                    if (ty, want) == (Ty::Int, Ty::Num) {
+                    if super::leaves_int(ty, want) {
                         self.demote_field(id, idx);
                     }
                     if self.assignable(ty, want) {
@@ -699,10 +702,11 @@ impl<'a> Compiler<'a> {
                 let mut s = format!("local.get $o\nref.cast (ref ${})\n", self.cname(d));
                 for (i, t) in sig.params.iter().enumerate() {
                     let Some(got) = params.get(i) else {
-                        s.push_str("global.get $undef\n");
+                        s.push_str(self.undefined_of(*t));
+                        s.push('\n');
                         continue;
                     };
-                    if (*t, *got) == (Ty::Int, Ty::Num) {
+                    if super::leaves_int(*t, *got) {
                         self.spec.num_params.insert((key.clone(), i));
                     }
                     if self.assignable(*t, *got) {
@@ -993,7 +997,7 @@ impl<'a> Compiler<'a> {
         if !self.takes_undefined(*ty) {
             return self.err(span, format!("`{name}` of `{}` is missing", self.classes[id].shown));
         }
-        func.emit("global.get $undef");
+        func.emit(self.undefined_of(*ty));
         Ok(())
     }
 
@@ -1011,7 +1015,7 @@ impl<'a> Compiler<'a> {
         } else {
             self.expr_hint(func, e, Some(ty))?
         };
-        if (ty, got) == (Ty::Int, Ty::Num) {
+        if super::leaves_int(ty, got) {
             self.demote_field(id, idx);
         }
         self.coerce(func, e.span(), ty, got)
@@ -1035,6 +1039,12 @@ impl<'a> Compiler<'a> {
             let Some((idx, want)) = self.field(id, &name) else { continue };
             func.emit(&format!("local.get {obj}\n{}", self.get_field(c, k + 1)));
             let x = func.temp(want);
+            let t = if t == Ty::Opt {
+                self.boxed(func, t);
+                self.union_of(vec![Ty::Num, Ty::Undef])
+            } else {
+                t
+            };
             if self.takes_undefined(t) {
                 // A field that is not there leaves what was.
                 let v = func.temp(t);
@@ -1048,13 +1058,13 @@ impl<'a> Compiler<'a> {
                 self.from_union(func, present);
                 self.check(e.span(), want, present)?;
                 self.flow(want, present);
-                if (want, present) == (Ty::Int, Ty::Num) {
+                if super::leaves_int(want, present) {
                     self.demote_field(id, idx);
                 }
                 func.code.push_str(&self.convert(present, want));
                 func.emit("end");
             } else {
-                if (want, t) == (Ty::Int, Ty::Num) {
+                if super::leaves_int(want, t) {
                     self.demote_field(id, idx);
                 }
                 self.coerce(func, e.span(), want, t)?;

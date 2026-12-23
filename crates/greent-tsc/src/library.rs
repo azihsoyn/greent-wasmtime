@@ -129,8 +129,9 @@ impl<'a> Compiler<'a> {
                 }
                 let v = func.temp(ty);
                 func.emit(&format!(
-                    "local.tee {v}\nstruct.get $V{k} 1\ni32.eqz\nif (result {})\nglobal.get $undef\nelse\nlocal.get {v}\ncall $pop_A{k}",
-                    self.wt(ret)
+                    "local.tee {v}\nstruct.get $V{k} 1\ni32.eqz\nif (result {})\n{}\nelse\nlocal.get {v}\ncall $pop_A{k}",
+                    self.wt(ret),
+                    self.undefined_of(ret)
                 ));
                 if elem != ret {
                     self.to_union(func, elem);
@@ -190,7 +191,7 @@ impl<'a> Compiler<'a> {
 
     /// Whether `Ty::Arr(k)` can grow; if not, the next compile makes it so,
     /// and this one's output is thrown away.
-    fn grow(&mut self, func: &mut Func, k: usize) -> bool {
+    pub(super) fn grow(&mut self, func: &mut Func, k: usize) -> bool {
         if self.grows(k) {
             return true;
         }
@@ -422,10 +423,36 @@ impl<'a> Compiler<'a> {
         rest
     }
 
-    /// `a.length = n`.
-    pub(super) fn set_length(&mut self, func: &mut Func, m: &ast::MemberExpr, n: &ast::Expr) -> R<()> {
+    /// Whether `m` is the length of an array.
+    pub(super) fn is_length(&mut self, func: &mut Func, m: &ast::MemberExpr) -> R<bool> {
+        if !matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "length") {
+            return Ok(false);
+        }
+        let of = self.aside(func, &m.obj)?.0;
+        let of = if self.loose_arrays(func) { self.non_nullish(of) } else { of };
+        Ok(matches!(of, Ty::Arr(k) if k >= super::typed::STORES.len()))
+    }
+
+    /// `a.length = n`, whose value is `n`.
+    pub(super) fn set_length(&mut self, func: &mut Func, m: &ast::MemberExpr, n: &ast::Expr, keep: bool) -> R<Ty> {
         let ty = self.expr(func, &m.obj)?;
-        self.library_call(func, m.span, "__array_setLength", ty, vec![arg(n.clone())], None).map(drop)
+        let ty = self.holder(func, &m.obj, ty, &m.prop, true)?;
+        let value = matches!(ty, Ty::Arr(k) if self.takes_undefined(self.elem(k)));
+        let holes = arg(ast::Expr::Lit(ast::Lit::Bool(ast::Bool { span: m.span, value })));
+        if !keep {
+            self.library_call(func, m.span, "__array_setLength", ty, vec![arg(n.clone()), holes], None)?;
+            return Ok(Ty::Void);
+        }
+        func.scopes.push(Default::default());
+        let v = format!("%n{}", func.label_ids);
+        func.label_ids += 1;
+        let got = self.expr(func, n)?;
+        self.bind_local(func, &v, got);
+        let v = super::records::ident(&v, m.span);
+        self.library_call(func, m.span, "__array_setLength", ty, vec![arg(v.clone()), holes], None)?;
+        let ty = self.expr(func, &v)?;
+        func.scopes.pop();
+        Ok(ty)
     }
 }
 

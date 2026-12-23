@@ -1,0 +1,3 @@
+const a = [1, 2, 3]; a.length = 1; console.log(a, a.length); a.push(9); console.log(a, (a.length = 0)); const s: (string | undefined)[] = ["a"]; s.length = 2; console.log(s[1], s.length);
+try { a.length = -1; } catch (e) { console.log((e as Error).name, (e as Error).message); } class Q { items: string[] = ["x", "y"]; clear() { this.items.length = 0; } } const q = new Q(); q.clear(); console.log(q); a.length = 0; console.log(a);
+const t = [1, 2, 3, 4, 5]; t.length--; console.log(t, t.length--, --t.length, t); t.push(1, 2); t.length -= 2; console.log(t); console.log(t.length -= 1, t); const y = { z: [1, 2] }; y.z.length--; console.log(y);

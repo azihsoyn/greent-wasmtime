@@ -11,7 +11,7 @@ use super::{Compiler, Func, R, Ty};
 /// What `typeof` says of a value of this (non-union) type.
 pub(super) fn type_of(t: Ty) -> &'static str {
     match t {
-        Ty::Int | Ty::Num => "number",
+        Ty::Int | Ty::Num | Ty::Opt => "number",
         Ty::Str => "string",
         Ty::Bool => "boolean",
         Ty::Fn(_) => "function",
@@ -26,7 +26,7 @@ fn order(t: &Ty) -> (u8, usize) {
         Ty::Null => (0, 0),
         Ty::Undef => (0, 1),
         Ty::Bool => (1, 0),
-        Ty::Int | Ty::Num => (2, 0),
+        Ty::Int | Ty::Num | Ty::Opt => (2, 0),
         Ty::Str => (3, 0),
         Ty::Obj(c) => (4, c),
         Ty::Arr(a) => (5, a),
@@ -41,10 +41,12 @@ impl<'a> Compiler<'a> {
     /// reference (`C | null`), or a union.
     pub(super) fn union_of(&self, members: Vec<Ty>) -> Ty {
         let mut flat = Vec::new();
+        let opt = members.contains(&Ty::Opt);
         for m in members {
             match m {
                 Ty::Union(u) => flat.extend(self.unions.borrow()[u].iter().copied()),
                 Ty::Int => flat.push(Ty::Num),
+                Ty::Opt => flat.extend([Ty::Num, Ty::Undef]),
                 m => flat.push(m),
             }
         }
@@ -54,6 +56,7 @@ impl<'a> Compiler<'a> {
             flat.retain(|t| !matches!(t, Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_)));
         }
         match flat.as_slice() {
+            [Ty::Undef, Ty::Num] if opt => return Ty::Opt,
             [t] => return *t,
             [Ty::Null, t @ (Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_))] => return *t,
             _ => {}
@@ -77,6 +80,7 @@ impl<'a> Compiler<'a> {
     pub(super) fn in_union(&self, u: usize, got: Ty) -> bool {
         let members = self.members(u);
         match got {
+            Ty::Opt => self.in_union(u, Ty::Num) && self.in_union(u, Ty::Undef),
             Ty::Union(v) => self.members(v).iter().all(|g| self.in_union(u, *g)),
             Ty::Null => members.iter().any(|m| matches!(m, Ty::Null | Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_))),
             g => members.iter().any(|m| *m != Ty::Null && self.assignable(*m, g)),
@@ -94,6 +98,7 @@ impl<'a> Compiler<'a> {
         match t {
             Ty::Num => func.emit("ref.cast (ref $Num)\nstruct.get $Num 0"),
             Ty::Bool => func.emit("ref.cast (ref i31)\ni31.get_s"),
+            Ty::Opt => func.emit("call $opt_take"),
             Ty::Str => func.emit("ref.cast (ref $S)"),
             Ty::Union(_) | Ty::Any => {}
             Ty::Null => func.emit("drop\nref.null none"),
@@ -106,6 +111,7 @@ impl<'a> Compiler<'a> {
     fn test(&self, func: &mut Func, t: Ty) {
         match t {
             Ty::Num | Ty::Int => func.emit("ref.test (ref $Num)"),
+            Ty::Opt => func.emit("call $opt_is"),
             Ty::Bool => func.emit("ref.test (ref i31)"),
             Ty::Str => func.emit("ref.test (ref $S)"),
             Ty::Null => func.emit("ref.is_null"),
@@ -239,6 +245,7 @@ pub(super) fn to_union_code(t: Ty) -> &'static str {
     match t {
         Ty::Int => "f64.convert_i32_s\nstruct.new $Num\n",
         Ty::Num => "struct.new $Num\n",
+        Ty::Opt => "call $opt_box\n",
         Ty::Bool => "ref.i31\n",
         _ => "",
     }
