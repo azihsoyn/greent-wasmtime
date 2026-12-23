@@ -1250,12 +1250,14 @@ function __valueToNumber(x: unknown): number {
   if (typeof x === "boolean") return x ? 1 : 0;
   const kind = __kind(x);
   if (kind < 5) return kind === 0 ? 0 : NaN;
+  //% const p = __primitive(x, "number"); if (__kind(p) !== __kind(x)) return __valueToNumber(p);
   if (__typeName(x) === "Date") return __valueToNumber(__valueAt(x, 0));
   return __toNumber(__text(x));
 }
 
 function __plus(a: unknown, b: unknown): unknown {
   if (typeof a === "number" && typeof b === "number") return a + b;
+  //% const p = __primitive(a, "default"), q = __primitive(b, "default"); if (__kind(p) !== __kind(a) || __kind(q) !== __kind(b)) return __plus(p, q);
   if (typeof a === "string" || typeof b === "string" || __kind(a) >= 5 || __kind(b) >= 5) return __text(a) + __text(b);
   return __valueToNumber(a) + __valueToNumber(b);
 }
@@ -1263,6 +1265,7 @@ function __plus(a: unknown, b: unknown): unknown {
 // `op`: 0 `<`, 1 `<=`, 2 `>`, 3 `>=`.
 function __compared(a: unknown, b: unknown, op: number): boolean {
   if (typeof a !== "number" || typeof b !== "number") {
+    //% const p = __primitive(a, "number"), q = __primitive(b, "number"); if (__kind(p) !== __kind(a) || __kind(q) !== __kind(b)) return __compared(p, q, op);
     const text = (x: unknown): boolean => typeof x === "string" || (__kind(x) >= 5 && __typeName(x) !== "Date");
     if (text(a) && text(b)) {
       const s = __text(a), t = __text(b);
@@ -1277,6 +1280,7 @@ function __looseEqual(a: unknown, b: unknown): boolean {
   const k = __kind(a), l = __kind(b);
   if (k < 2 || l < 2) return k < 2 && l < 2;
   if (k === l || (k >= 5 && l >= 5)) return a === b;
+  //% const p = __primitive(a, "default"), q = __primitive(b, "default"); if (__kind(p) !== __kind(a) || __kind(q) !== __kind(b)) return __looseEqual(p, q);
   if (k >= 5) return __looseEqual(__text(a), b);
   if (l >= 5) return __looseEqual(a, __text(b));
   return __valueToNumber(a) === __valueToNumber(b);
@@ -2266,6 +2270,7 @@ function __text(x: unknown): string {
     }
     return s;
   }
+  //% const p = __primitive(x, "string"); if (__kind(p) !== __kind(x)) return __text(p);
   const own = __ownText(x), name = __typeName(x);
   return own !== null ? own : name === "Map" || name === "Set" ? "[object " + name + "]" : "[object Object]";
 }

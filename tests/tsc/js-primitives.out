@@ -1,0 +1,10 @@
+8 true false 2 6 9 5 -3 1 -4
+M3 M3 3x x3 true false false M3,M5
+5 [ 'M3', 'M5' ] false 3
+8 4
+[object Object] t1 ab 2 true {"v":1}
+5 12 [object Object] p1 p true { p: 1 } 5
+false false NaN false
+2 s2 d 4 true s2 2 true
+string default NaN string
+4 true [object Object]1 false 11

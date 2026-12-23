@@ -107,9 +107,20 @@ impl Compiler<'_> {
         Ok(Ty::Str)
     }
 
+    /// Whether this is JavaScript with a `valueOf` or the like.
+    pub(super) fn has_primitives(&self, func: &Func) -> bool {
+        self.loose_arrays(func) && self.decls.contains_key(super::primitives::PRIMITIVE)
+    }
+
     /// Turns the value of type `ty` on the stack into a string, as `String(v)`.
     pub(super) fn to_string(&mut self, func: &mut Func, span: Span, ty: Ty) -> R<()> {
         match ty {
+            // It can have more to say than its `toString`.
+            Ty::Obj(_) | Ty::Union(_) if self.has_primitives(func) => {
+                let unknown = self.unknown();
+                self.coerce(func, span, unknown, ty)?;
+                self.library_call(func, span, "__text", unknown, Vec::new(), None)?;
+            }
             Ty::Str => {}
             Ty::Int => {
                 func.emit("f64.convert_i32_s");

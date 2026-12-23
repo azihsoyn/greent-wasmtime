@@ -58,6 +58,7 @@ mod patterns;
 mod pow10;
 mod records;
 mod resume;
+mod primitives;
 mod promises;
 mod prototypes;
 mod returns;
@@ -2422,7 +2423,7 @@ impl<'a> Compiler<'a> {
                     return Ok(Self::number(func, -n.value));
                 }
                 let mut ty = self.expr(func, &u.arg)?;
-                if ty == Ty::Str || self.is_unknown(ty) {
+                if ty == Ty::Str || self.is_unknown(ty) || self.loose_arrays(func) && ty.is_ref() {
                     ty = self.to_number(func, u.arg.span(), ty)?;
                 }
                 self.check(u.arg.span(), Ty::Num, ty)?;
@@ -2487,12 +2488,18 @@ impl<'a> Compiler<'a> {
             r = self.boxed(func, r);
             code = std::mem::replace(&mut func.code, before);
         }
-        if op == B::Add && (l == Ty::Str || r == Ty::Str) {
+        if op == B::Add && (l == Ty::Str || r == Ty::Str) && !self.has_primitives(func) {
             return self.string_add(func, span, l, r, code);
         }
         if self.is_unknown(l) || self.is_unknown(r) || (self.loose_arrays(func) && !(l.numeric() && r.numeric())) {
             if op == B::Add {
-                return self.dynamic_call(func, span, "__plus", l, (r, code), None);
+                let text = l == Ty::Str || r == Ty::Str;
+                let got = self.dynamic_call(func, span, "__plus", l, (r, code), None)?;
+                if text {
+                    self.coerce(func, span, Ty::Str, got)?;
+                    return Ok(Ty::Str);
+                }
+                return Ok(got);
             }
             l = self.to_number(func, span, l)?;
             let before = std::mem::replace(&mut func.code, code);
@@ -2654,7 +2661,7 @@ impl<'a> Compiler<'a> {
     /// an f64 that is already an int32 converts inline.
     fn int32(&mut self, func: &mut Func, span: Span, ty: Ty) -> R<()> {
         match ty {
-            t if self.is_unknown(t) => {
+            t if self.is_unknown(t) || self.loose_arrays(func) && t.is_ref() => {
                 let ty = self.to_number(func, span, t)?;
                 self.int32(func, span, ty)
             }
@@ -2721,7 +2728,10 @@ impl<'a> Compiler<'a> {
             return Ok(Ty::Bool);
         }
         if b.op == B::Exp {
-            let args = [&b.left, &b.right].map(|e| ast::ExprOrSpread { spread: None, expr: e.clone() }).to_vec();
+            let mut args = [&b.left, &b.right].map(|e| ast::ExprOrSpread { spread: None, expr: e.clone() }).to_vec();
+            if self.loose_arrays(func) {
+                self.to_numbers(func, &mut args)?;
+            }
             let callee = Box::new(ast::Expr::Ident(ast::Ident::new_no_ctxt("__Math_pow".into(), b.span)));
             return self.call(func, &ast::CallExpr { span: b.span, callee: ast::Callee::Expr(callee), args, ..Default::default() });
         }
@@ -2836,7 +2846,8 @@ impl<'a> Compiler<'a> {
             }
             return Ok(Ty::Bool);
         }
-        if self.loose_arrays(func) && l != r && !(l.numeric() && r.numeric()) && l != Ty::Void && r != Ty::Void {
+        let compares = matches!(b.op, B::Lt | B::LtEq | B::Gt | B::GtEq) && l.is_ref();
+        if self.loose_arrays(func) && (l != r || compares) && !(l.numeric() && r.numeric()) && l != Ty::Void && r != Ty::Void {
             let unknown = self.unknown();
             self.coerce(func, b.left.span(), unknown, l)?;
             let before = std::mem::replace(&mut func.code, code);

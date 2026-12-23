@@ -1,0 +1,70 @@
+//! `valueOf`, `[Symbol.toPrimitive]` and the `toString` of object literals in
+//! JavaScript: what an object is to an operator. A program that defines one
+//! gets `__primitive` in its library, and calls of it where the library turns
+//! values into numbers and strings. Others do not have it.
+
+use std::collections::BTreeSet;
+
+use swc_ecma_ast as ast;
+use swc_ecma_visit::{Visit, VisitWith};
+
+use super::objects::prop_name;
+
+pub(super) const TO_PRIMITIVE: &str = "@@:Symbol.toPrimitive";
+/// The function of the library that says that the program has one of these.
+pub(super) const PRIMITIVE: &str = "__primitive";
+
+#[derive(Default)]
+struct Defined(BTreeSet<String>);
+
+impl Visit for Defined {
+    fn visit_class_method(&mut self, m: &ast::ClassMethod) {
+        if !m.is_static && m.kind == ast::MethodKind::Method {
+            self.0.extend(prop_name(&m.key).filter(|n| n == "valueOf" || n == TO_PRIMITIVE));
+        }
+        m.visit_children_with(self);
+    }
+    fn visit_prop(&mut self, p: &ast::Prop) {
+        let key = match p {
+            ast::Prop::KeyValue(p) => prop_name(&p.key),
+            ast::Prop::Method(m) => prop_name(&m.key),
+            _ => None,
+        };
+        self.0.extend(key.filter(|n| ["valueOf", "toString", TO_PRIMITIVE].contains(&n.as_str())));
+        p.visit_children_with(self);
+    }
+}
+
+/// Which of these methods the program defines.
+pub(super) fn defined(files: &[Vec<ast::Stmt>]) -> BTreeSet<String> {
+    let mut found = Defined::default();
+    files.iter().for_each(|f| f.visit_with(&mut found));
+    found.0
+}
+
+/// The library with these methods called; `named` stands for the method with
+/// a name that cannot be written after a dot.
+pub(super) fn library(text: &str, defined: &BTreeSet<String>, named: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 1024);
+    for line in text.lines() {
+        match line.trim_start().strip_prefix("//% ") {
+            Some(code) => out.push_str(code),
+            None => out.push_str(line),
+        }
+        out.push('\n');
+    }
+    let given = |f: &str, how: &str| format!(" {{ const f: any = of.{f}; if (typeof f === \"function\") {{ const p: any = __callThis(f, x, [{how}]); if (__kind(p) < 5) return p; }} }}");
+    let first = if defined.contains(TO_PRIMITIVE) { given(named, "how") } else { String::new() };
+    let (value, text) = (given("valueOf", ""), given("toString", ""));
+    out.push_str(&format!(
+        "function {PRIMITIVE}(x: unknown, how: string): unknown {{\n\
+         if (__kind(x) !== 7) return x;\n\
+         const name = __typeName(x);\n\
+         if (name === \"Date\" || name === \"__Symbol\" || name === \"RegExp\") return x;\n\
+         const of: any = x;{first}\n\
+         if (how === \"string\") {{{text} }} else {{{value}{text} }}\n\
+         return x;\n}}\n\
+         function __textOf(x: unknown): string {{ return __text({PRIMITIVE}(x, \"default\")); }}\n"
+    ));
+    out
+}

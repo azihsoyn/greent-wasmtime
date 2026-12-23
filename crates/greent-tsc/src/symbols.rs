@@ -50,6 +50,7 @@ struct Symbols {
     /// The key of the symbol that is made next, if it is one of those.
     next: Option<String>,
     error: Option<(Span, String)>,
+    javascript: bool,
 }
 
 impl Symbols {
@@ -65,7 +66,7 @@ impl VisitMut for Symbols {
     fn visit_mut_prop_name(&mut self, p: &mut ast::PropName) {
         if let ast::PropName::Computed(c) = p {
             // What the language does with the others is missing.
-            if let Some((_, name)) = known(&c.expr).filter(|k| k.0.starts_with(KEY)) {
+            if let Some((_, name)) = known(&c.expr).filter(|k| k.0.starts_with(KEY) && !(self.javascript && k.0 == super::primitives::TO_PRIMITIVE)) {
                 self.error.get_or_insert((c.span, format!("`{name}` is not supported yet")));
             }
             if let Some(k) = self.key(&c.expr) {
@@ -181,11 +182,11 @@ fn declares(m: &ast::Module) -> bool {
 }
 
 /// Replaces the symbols of a file.
-pub(super) fn rewrite(m: &mut ast::Module) -> Result<(), (Span, String)> {
+pub(super) fn rewrite(m: &mut ast::Module, javascript: bool) -> Result<(), (Span, String)> {
     if declares(m) {
         return Ok(());
     }
-    let mut symbols = Symbols::default();
+    let mut symbols = Symbols { javascript, ..Symbols::default() };
     let mut consts = Vec::new();
     for i in &m.body {
         let d = match i {
