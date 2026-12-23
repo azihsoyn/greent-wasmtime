@@ -208,7 +208,9 @@ impl Joiner<'_> {
                 ast::ModuleDecl::ExportDecl(d) => {
                     let mut names = HashSet::new();
                     declared(&d.decl, &mut names);
-                    for n in names {
+                    // The signatures of an overloaded function come before it.
+                    let overload = matches!(&d.decl, ast::Decl::Fn(f) if f.function.body.is_none());
+                    for n in names.into_iter().filter(|_| !overload) {
                         self.export(&mut file, d.span, n.clone(), From::Local(n))?;
                     }
                     file.stmts.push(ast::Stmt::Decl(d.decl));

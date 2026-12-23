@@ -398,3 +398,9 @@ fn greent_runs_typescript() {
     assert!(err.contains("main.ts:1:19: expected number, found string"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Overloaded functions and methods.
+#[test]
+fn overloads_match_node() {
+    run("overloads");
+}
