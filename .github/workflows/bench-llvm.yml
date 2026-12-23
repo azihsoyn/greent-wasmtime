@@ -33,17 +33,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Register names in a loop
+      - name: The loop of switch in assembly
         run: |
           lscpu | grep 'Model name'
-          clang -O2 -o "$RUNNER_TEMP/names" exp/names.c
-          "$RUNNER_TEMP/names"
+          git clone -q https://github.com/bytecodealliance/sightglass.git "$RUNNER_TEMP/sightglass"
+          git -C "$RUNNER_TEMP/sightglass" checkout -q f0d2040f4b1c521be5b763241f5c3b1146efff97
+          python3 exp/sw.py "$RUNNER_TEMP/sightglass/benchmarks/shootout/src/switch.c"
 
   probe:
     if: inputs.mode == 'profile'
