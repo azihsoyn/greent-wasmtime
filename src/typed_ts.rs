@@ -1,5 +1,6 @@
-//! `greent app.ts`: compiles the program with greent-tsc, and keeps the
-//! module in greent's cache directory (`Options::cache`).
+//! `greent app.ts` and `greent app.js`: compiles the program with greent-tsc,
+//! and keeps the module, or why there is none, in greent's cache directory
+//! (`Options::cache`).
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -11,8 +12,8 @@ type Hash = [u8; 32];
 type Files = Vec<(PathBuf, Option<Hash>)>;
 
 /// Whether `greent` compiles the file at `path` first.
-pub fn is_typescript(path: &str) -> bool {
-    matches!(Path::new(path).extension().and_then(|e| e.to_str()), Some("ts" | "mts"))
+pub fn is_source(path: &str) -> bool {
+    matches!(Path::new(path).extension().and_then(|e| e.to_str()), Some("ts" | "mts" | "js" | "mjs" | "cjs"))
 }
 
 fn hash(bytes: &[u8]) -> Hash {
@@ -25,18 +26,29 @@ pub fn compile(path: &str, cache: bool) -> Result<Vec<u8>, String> {
     let source = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
     let entry = if cache { Entry::find(path, &source) } else { None };
     if let Some(wasm) = entry.as_ref().and_then(Entry::load) {
-        return Ok(wasm);
+        return result(wasm);
     }
     let files = RefCell::new(Files::new());
-    let wasm = greent_tsc::compile_with(path, &source, &|p| {
+    let made = greent_tsc::compile_with(path, &source, &|p| {
         let source = std::fs::read_to_string(p).ok();
         files.borrow_mut().push((p.to_path_buf(), source.as_ref().map(|s| hash(s.as_bytes()))));
         source
-    })?;
+    });
+    let made = made.unwrap_or_else(|e| [ERROR, e.as_bytes()].concat());
     if let Some(entry) = entry {
-        entry.store(&files.into_inner(), &wasm);
+        entry.store(&files.into_inner(), &made);
     }
-    Ok(wasm)
+    result(made)
+}
+
+/// Starts the error message that is kept in place of a module.
+const ERROR: &[u8] = b"error\0";
+
+fn result(made: Vec<u8>) -> Result<Vec<u8>, String> {
+    match made.strip_prefix(ERROR) {
+        Some(e) => Err(String::from_utf8_lossy(e).into_owned()),
+        None => Ok(made),
+    }
 }
 
 /// The file for a program: the number of files it imports, each with its
