@@ -1,0 +1,954 @@
+//! Rewrites syntax into simpler syntax, so the compiler meets less of it.
+//!
+//! In each file, before files are joined: destructuring, defaults of
+//! parameters, `constructor(private x: T)`, functions declared in functions,
+//! and types that an initializer shows. In the joined program, where every
+//! top-level name is unique: static members, which become top-level
+//! variables and functions, and enums, whose members become literals.
+//! `%` starts the names of the compiler's own variables.
+
+use std::collections::{HashMap, HashSet};
+
+use swc_common::{Span, Spanned};
+use swc_ecma_ast as ast;
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
+
+fn name(n: &str, span: Span) -> ast::Ident {
+    ast::Ident::new_no_ctxt(n.into(), span)
+}
+
+fn ident(n: &str, span: Span) -> ast::Expr {
+    ast::Expr::Ident(name(n, span))
+}
+
+fn undefined(span: Span) -> ast::Expr {
+    ident("undefined", span)
+}
+
+fn number(value: f64, span: Span) -> ast::Expr {
+    ast::Expr::Lit(ast::Lit::Num(ast::Number { span, value, raw: None }))
+}
+
+fn member(obj: ast::Expr, prop: &str, span: Span) -> ast::Expr {
+    ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(obj), prop: ast::MemberProp::Ident(ast::IdentName::new(prop.into(), span)) })
+}
+
+fn call(callee: ast::Expr, args: Vec<ast::Expr>, span: Span) -> ast::Expr {
+    let args = args.into_iter().map(|e| ast::ExprOrSpread { spread: None, expr: Box::new(e) }).collect();
+    ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(callee)), args, ..Default::default() })
+}
+
+fn stmt(e: ast::Expr) -> ast::Stmt {
+    ast::Stmt::Expr(ast::ExprStmt { span: e.span(), expr: Box::new(e) })
+}
+
+fn ann(t: ast::TsType) -> Box<ast::TsTypeAnn> {
+    Box::new(ast::TsTypeAnn { span: t.span(), type_ann: Box::new(t) })
+}
+
+fn keyword(kind: ast::TsKeywordTypeKind, span: Span) -> ast::TsType {
+    ast::TsType::TsKeywordType(ast::TsKeywordType { span, kind })
+}
+
+fn var(kind: ast::VarDeclKind, id: ast::Ident, t: Option<Box<ast::TsTypeAnn>>, init: Option<ast::Expr>) -> ast::Stmt {
+    let span = id.span;
+    let pat = ast::Pat::Ident(ast::BindingIdent { id, type_ann: t });
+    let d = ast::VarDeclarator { span, name: pat, init: init.map(Box::new), definite: false };
+    ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span, kind, decls: vec![d], ..Default::default() })))
+}
+
+fn assign(to: ast::Expr, value: ast::Expr) -> Option<ast::Expr> {
+    let span = to.span();
+    let left = match to {
+        ast::Expr::Ident(i) => ast::SimpleAssignTarget::Ident(i.into()),
+        ast::Expr::Member(m) => ast::SimpleAssignTarget::Member(m),
+        ast::Expr::Paren(p) => return assign(*p.expr, value),
+        _ => return None,
+    };
+    Some(ast::Expr::Assign(ast::AssignExpr {
+        span,
+        op: ast::AssignOp::Assign,
+        left: ast::AssignTarget::Simple(left),
+        right: Box::new(value),
+    }))
+}
+
+/// `value === undefined ? default : value`; `value` has no effects.
+fn or_default(value: ast::Expr, default: Option<ast::Expr>, span: Span) -> ast::Expr {
+    let Some(default) = default else { return value };
+    let test = ast::BinExpr { span, op: ast::BinaryOp::EqEqEq, left: Box::new(value.clone()), right: Box::new(undefined(span)) };
+    ast::Expr::Cond(ast::CondExpr { span, test: Box::new(ast::Expr::Bin(test)), cons: Box::new(default), alt: Box::new(value) })
+}
+
+/// The type that an initializer shows by itself.
+fn shown_type(e: &ast::Expr) -> Option<ast::TsType> {
+    use ast::TsKeywordTypeKind as K;
+    let span = e.span();
+    match e {
+        ast::Expr::Lit(ast::Lit::Num(_)) => Some(keyword(K::TsNumberKeyword, span)),
+        ast::Expr::Lit(ast::Lit::Str(_)) | ast::Expr::Tpl(_) => Some(keyword(K::TsStringKeyword, span)),
+        ast::Expr::Lit(ast::Lit::Bool(_)) => Some(keyword(K::TsBooleanKeyword, span)),
+        ast::Expr::Unary(u) => match u.op {
+            ast::UnaryOp::Minus | ast::UnaryOp::Plus | ast::UnaryOp::Tilde => Some(keyword(K::TsNumberKeyword, span)),
+            ast::UnaryOp::Bang => Some(keyword(K::TsBooleanKeyword, span)),
+            _ => None,
+        },
+        ast::Expr::Paren(p) => shown_type(&p.expr),
+        ast::Expr::TsAs(a) => Some((*a.type_ann).clone()),
+        ast::Expr::New(n) => {
+            let ast::Expr::Ident(c) = &*n.callee else { return None };
+            Some(ast::TsType::TsTypeRef(ast::TsTypeRef {
+                span,
+                type_name: ast::TsEntityName::Ident(c.clone()),
+                type_params: n.type_args.clone(),
+            }))
+        }
+        ast::Expr::Arrow(a) => {
+            let ret = a.return_type.as_ref()?;
+            fn_type(a.params.iter(), &ret.type_ann, span)
+        }
+        _ => None,
+    }
+}
+
+/// `(a: A) => R`, if every parameter has a type.
+fn fn_type<'p>(params: impl Iterator<Item = &'p ast::Pat>, ret: &ast::TsType, span: Span) -> Option<ast::TsType> {
+    let params: Option<Vec<ast::TsFnParam>> = params
+        .map(|p| match p {
+            ast::Pat::Ident(b) if b.type_ann.is_some() => Some(ast::TsFnParam::Ident(b.clone())),
+            _ => None,
+        })
+        .collect();
+    Some(ast::TsType::TsFnOrConstructorType(ast::TsFnOrConstructorType::TsFnType(ast::TsFnType {
+        span,
+        params: params?,
+        type_params: None,
+        type_ann: ann(ret.clone()),
+    })))
+}
+
+/// Whether some `return` of the function itself has a value.
+fn returns_value(stmts: &[ast::Stmt]) -> bool {
+    #[derive(Default)]
+    struct Returns(bool);
+    impl Visit for Returns {
+        fn visit_return_stmt(&mut self, r: &ast::ReturnStmt) {
+            self.0 |= r.arg.is_some();
+        }
+        fn visit_function(&mut self, _: &ast::Function) {}
+        fn visit_arrow_expr(&mut self, _: &ast::ArrowExpr) {}
+        fn visit_class(&mut self, _: &ast::Class) {}
+    }
+    let mut r = Returns::default();
+    stmts.iter().for_each(|s| s.visit_with(&mut r));
+    r.0
+}
+
+/// Whether `n` uses the variable `name`.
+fn uses<N: VisitWith<Uses>>(n: &N, name: &str) -> bool {
+    let mut u = Uses(name.to_string(), false);
+    n.visit_with(&mut u);
+    u.1
+}
+
+struct Uses(String, bool);
+
+impl Visit for Uses {
+    fn visit_ident(&mut self, i: &ast::Ident) {
+        self.1 |= *i.sym == *self.0;
+    }
+}
+
+/// Rewrites one file.
+#[derive(Default)]
+pub(super) struct File {
+    temps: usize,
+    /// The first pattern that cannot be rewritten, and why.
+    pub(super) error: Option<(Span, String)>,
+}
+
+impl File {
+    fn temp(&mut self) -> String {
+        self.temps += 1;
+        format!("%d{}", self.temps)
+    }
+
+    fn fail(&mut self, span: Span, why: &str) {
+        self.error.get_or_insert((span, why.to_string()));
+    }
+
+    /// The parts of `pat` as they are in `from`, a variable: each a target
+    /// (a name, or an expression in an assignment), its type and its value.
+    fn parts(&mut self, pat: ast::Pat, from: ast::Expr, out: &mut Vec<(ast::Expr, Option<Box<ast::TsTypeAnn>>, ast::Expr)>) {
+        let span = pat.span();
+        match pat {
+            ast::Pat::Ident(b) => out.push((ast::Expr::Ident(b.id), b.type_ann, from)),
+            ast::Pat::Expr(e) => out.push((*e, None, from)),
+            ast::Pat::Assign(a) => {
+                let value = or_default(from, Some(*a.right), span);
+                match *a.left {
+                    p @ (ast::Pat::Ident(_) | ast::Pat::Expr(_)) => self.parts(p, value, out),
+                    p => {
+                        let t = self.temp();
+                        out.push((ident(&t, span), None, value));
+                        self.parts(p, ident(&t, span), out);
+                    }
+                }
+            }
+            ast::Pat::Array(a) => {
+                let from = self.simple(from, span, out);
+                for (i, p) in a.elems.into_iter().enumerate() {
+                    let Some(p) = p else { continue };
+                    let i = number(i as f64, span);
+                    match p {
+                        ast::Pat::Rest(r) => {
+                            let rest = call(member(from.clone(), "slice", span), vec![i], span);
+                            self.parts(*r.arg, rest, out);
+                        }
+                        // With a default, the element may not be there.
+                        ast::Pat::Assign(_) => {
+                            let t = self.temp();
+                            out.push((ident(&t, span), None, call(ident("__element", span), vec![from.clone(), i], span)));
+                            self.parts(p, ident(&t, span), out);
+                        }
+                        p => {
+                            let prop = ast::MemberProp::Computed(ast::ComputedPropName { span, expr: Box::new(i) });
+                            self.parts(p, ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(from.clone()), prop }), out);
+                        }
+                    }
+                }
+            }
+            ast::Pat::Object(o) => {
+                let from = self.simple(from, span, out);
+                for p in o.props {
+                    match p {
+                        ast::ObjectPatProp::Assign(a) => {
+                            let value = member(from.clone(), &a.key.id.sym, a.span);
+                            out.push((ast::Expr::Ident(a.key.id), None, or_default(value, a.value.map(|v| *v), a.span)));
+                        }
+                        ast::ObjectPatProp::KeyValue(kv) => {
+                            let ast::PropName::Ident(k) = &kv.key else {
+                                self.fail(span, "only plain names can be taken out of an object yet");
+                                continue;
+                            };
+                            self.parts(*kv.value, member(from.clone(), &k.sym, k.span), out);
+                        }
+                        ast::ObjectPatProp::Rest(r) => self.fail(r.span(), "`...` in an object pattern is not supported yet"),
+                    }
+                }
+            }
+            p => self.fail(p.span(), "this pattern is not supported yet"),
+        }
+    }
+
+    /// `e`, or a variable that holds it.
+    fn simple(&mut self, e: ast::Expr, span: Span, out: &mut Vec<(ast::Expr, Option<Box<ast::TsTypeAnn>>, ast::Expr)>) -> ast::Expr {
+        if matches!(e, ast::Expr::Ident(_)) {
+            return e;
+        }
+        let t = self.temp();
+        out.push((ident(&t, span), None, e));
+        ident(&t, span)
+    }
+
+    /// Makes a parameter a plain name with a type, and gives the statement
+    /// that takes it apart or gives it its default.
+    fn param(&mut self, p: &mut ast::Pat) -> Option<ast::Stmt> {
+        let span = p.span();
+        let (pat, default) = match p {
+            ast::Pat::Assign(a) => ((*a.left).clone(), Some((*a.right).clone())),
+            ast::Pat::Array(_) | ast::Pat::Object(_) => (p.clone(), None),
+            _ => return None,
+        };
+        let mut pat = pat;
+        let slot = match &mut pat {
+            ast::Pat::Ident(b) => &mut b.type_ann,
+            ast::Pat::Array(a) => &mut a.type_ann,
+            ast::Pat::Object(o) => &mut o.type_ann,
+            _ => return None,
+        };
+        let t = slot.take().or_else(|| default.as_ref().and_then(shown_type).map(ann));
+        let temp = self.temp();
+        let mut id = name(&temp, span);
+        id.optional = default.is_some();
+        *p = ast::Pat::Ident(ast::BindingIdent { id, type_ann: t });
+        let init = or_default(ident(&temp, span), default, span);
+        let d = ast::VarDeclarator { span, name: pat, init: Some(Box::new(init)), definite: false };
+        Some(ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span, kind: ast::VarDeclKind::Let, decls: vec![d], ..Default::default() }))))
+    }
+
+    /// Whether the call can fill in this parameter's default (`Compiler::call`).
+    fn call_fills(p: &mut ast::Pat) -> bool {
+        let ast::Pat::Assign(a) = p else { return false };
+        let ast::Pat::Ident(b) = &mut *a.left else { return false };
+        #[derive(Default)]
+        struct Names(bool);
+        impl Visit for Names {
+            fn visit_ident(&mut self, _: &ast::Ident) {
+                self.0 = true;
+            }
+            fn visit_this_expr(&mut self, _: &ast::ThisExpr) {
+                self.0 = true;
+            }
+        }
+        if b.type_ann.is_none() {
+            b.type_ann = shown_type(&a.right).map(ann);
+        }
+        let mut names = Names::default();
+        a.right.visit_with(&mut names);
+        !names.0
+    }
+
+    /// Functions declared in a block are variables. Each is set right before
+    /// the first statement that uses it, itself or through another of the
+    /// functions, so that it can use what the statements before declare.
+    fn functions(&mut self, stmts: &mut Vec<ast::Stmt>) {
+        if !stmts.iter().any(|s| matches!(s, ast::Stmt::Decl(ast::Decl::Fn(_)))) {
+            return;
+        }
+        let (mut fns, mut rest) = (Vec::new(), Vec::new());
+        for s in stmts.drain(..) {
+            match s {
+                ast::Stmt::Decl(ast::Decl::Fn(mut f)) => {
+                    // Its parameters become plain names with types.
+                    self.function(&mut f.function, false);
+                    fns.push(f);
+                }
+                s => rest.push(s),
+            }
+        }
+        let first = |f: &ast::FnDecl| rest.iter().position(|s| uses(s, &f.ident.sym)).unwrap_or(rest.len());
+        let mut at: Vec<usize> = fns.iter().map(first).collect();
+        loop {
+            let before = at.clone();
+            for (i, f) in fns.iter().enumerate() {
+                for (k, g) in fns.iter().enumerate() {
+                    if at[k] < at[i] && uses(&*g.function, &f.ident.sym) {
+                        at[i] = at[k];
+                    }
+                }
+            }
+            if at == before {
+                break;
+            }
+        }
+        let mut sets: Vec<Vec<ast::Stmt>> = vec![Vec::new(); rest.len() + 1];
+        for (f, at) in fns.into_iter().zip(at) {
+            let span = f.ident.span;
+            let ret = f.function.return_type.as_ref();
+            let t = ret.and_then(|r| fn_type(f.function.params.iter().map(|p| &p.pat), &r.type_ann, span));
+            let value = ast::Expr::Fn(ast::FnExpr { ident: None, function: f.function });
+            match t {
+                Some(t) => {
+                    stmts.push(var(ast::VarDeclKind::Let, f.ident.clone(), Some(ann(t)), None));
+                    sets[at].extend(assign(ast::Expr::Ident(f.ident), value).map(stmt));
+                }
+                None => sets[at].push(var(ast::VarDeclKind::Const, f.ident, None, Some(value))),
+            }
+        }
+        let last = sets.pop().expect("one more than the statements");
+        for (set, s) in sets.into_iter().zip(rest) {
+            stmts.extend(set);
+            stmts.push(s);
+        }
+        stmts.extend(last);
+    }
+
+    /// `const f = (x: A): R => ... f(x) ...` names itself: the variable is
+    /// declared first.
+    fn recursive(stmts: &mut Vec<ast::Stmt>) {
+        let names_itself = |s: &ast::Stmt| {
+            let ast::Stmt::Decl(ast::Decl::Var(v)) = s else { return false };
+            let [d] = v.decls.as_slice() else { return false };
+            let (ast::Pat::Ident(b), Some(init)) = (&d.name, &d.init) else { return false };
+            matches!(&**init, ast::Expr::Arrow(_) | ast::Expr::Fn(_)) && uses(init, &b.id.sym)
+        };
+        let mut i = 0;
+        while i < stmts.len() {
+            if names_itself(&stmts[i]) {
+                let ast::Stmt::Decl(ast::Decl::Var(v)) = &mut stmts[i] else { unreachable!() };
+                let ast::Pat::Ident(b) = v.decls[0].name.clone() else { unreachable!() };
+                let init = *v.decls[0].init.clone().expect("checked above");
+                let shown = match &init {
+                    ast::Expr::Fn(f) => f.function.return_type.as_ref().and_then(|r| fn_type(f.function.params.iter().map(|p| &p.pat), &r.type_ann, b.id.span)),
+                    e => shown_type(e),
+                };
+                if let Some(t) = b.type_ann.clone().or_else(|| shown.map(ann)) {
+                    let id = b.id.clone();
+                    let set = assign(ast::Expr::Ident(b.id), init).map(stmt).expect("a name");
+                    stmts.splice(i..=i, [var(ast::VarDeclKind::Let, id, Some(t), None), set]);
+                    i += 1;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    fn prologue(&mut self, params: &mut [ast::Pat], filled: bool) -> Vec<ast::Stmt> {
+        let mut out = Vec::new();
+        for p in params {
+            if !(filled && Self::call_fills(p)) {
+                out.extend(self.param(p));
+            }
+        }
+        out
+    }
+
+    fn function(&mut self, f: &mut ast::Function, filled: bool) {
+        let mut pats: Vec<ast::Pat> = f.params.iter().map(|p| p.pat.clone()).collect();
+        let first = self.prologue(&mut pats, filled);
+        for (p, pat) in f.params.iter_mut().zip(pats) {
+            p.pat = pat;
+        }
+        if let Some(b) = &mut f.body {
+            if f.return_type.is_none() && !f.is_async && !f.is_generator && !returns_value(&b.stmts) {
+                f.return_type = Some(ann(keyword(ast::TsKeywordTypeKind::TsVoidKeyword, f.span)));
+            }
+            b.stmts.splice(0..0, first);
+        }
+    }
+}
+
+impl VisitMut for File {
+    fn visit_mut_module(&mut self, m: &mut ast::Module) {
+        // `const f = (x: A): R => ...` at the top is a function like others.
+        for item in &mut m.body {
+            let v = match item {
+                ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Var(v))) => v,
+                ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(ast::ExportDecl { decl: ast::Decl::Var(v), .. })) => v,
+                _ => continue,
+            };
+            let ([d], ast::VarDeclKind::Const) = (v.decls.as_slice(), v.kind) else { continue };
+            let (ast::Pat::Ident(b), Some(init)) = (&d.name, &d.init) else { continue };
+            let ast::Expr::Arrow(a) = &**init else { continue };
+            if b.type_ann.is_some() || a.return_type.is_none() || a.is_async {
+                continue;
+            }
+            let body = match &*a.body {
+                ast::ArrowFunctionBody::FunctionBody(b) => b.clone(),
+                ast::ArrowFunctionBody::Expr(e) => {
+                    let mut body = ast::FunctionBody::default();
+                    body.span = e.span();
+                    body.stmts.push(ast::Stmt::Return(ast::ReturnStmt { span: e.span(), arg: Some(e.clone()) }));
+                    body
+                }
+            };
+            let params = a.params.iter().map(|p| ast::Param { span: p.span(), decorators: Vec::new(), pat: p.clone() }).collect();
+            let function = ast::Function {
+                span: a.span,
+                params,
+                body: Some(body),
+                type_params: a.type_params.clone(),
+                return_type: a.return_type.clone(),
+                ..Default::default()
+            };
+            let f = ast::Decl::Fn(ast::FnDecl { ident: b.id.clone(), declare: false, function: Box::new(function) });
+            match item {
+                ast::ModuleItem::Stmt(s) => *s = ast::Stmt::Decl(f),
+                ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(e)) => e.decl = f,
+                _ => unreachable!(),
+            }
+        }
+        for item in &mut m.body {
+            match item {
+                ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Fn(f))) => self.top_function(&mut f.function),
+                ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(ast::ExportDecl { decl: ast::Decl::Fn(f), .. })) => self.top_function(&mut f.function),
+                ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDefaultDecl(ast::ExportDefaultDecl { decl: ast::DefaultDecl::Fn(f), .. })) => {
+                    self.top_function(&mut f.function)
+                }
+                item => item.visit_mut_with(self),
+            }
+        }
+    }
+
+    fn visit_mut_stmts(&mut self, stmts: &mut Vec<ast::Stmt>) {
+        self.functions(stmts);
+        Self::recursive(stmts);
+        stmts.visit_mut_children_with(self);
+    }
+
+    fn visit_mut_stmt(&mut self, s: &mut ast::Stmt) {
+        if let ast::Stmt::Expr(e) = s {
+            // `[a, b] = [b, a];`
+            let e = match &*e.expr {
+                ast::Expr::Paren(p) => &p.expr,
+                _ => &e.expr,
+            };
+            if let ast::Expr::Assign(ast::AssignExpr { span, op: ast::AssignOp::Assign, left: ast::AssignTarget::Pat(p), right }) = &**e {
+                let pat: ast::Pat = match p.clone() {
+                    ast::AssignTargetPat::Array(a) => a.into(),
+                    ast::AssignTargetPat::Object(o) => o.into(),
+                    p => return self.fail(p.span(), "this pattern is not supported yet"),
+                };
+                let mut out = Vec::new();
+                match (pat, &**right) {
+                    (ast::Pat::Array(a), ast::Expr::Array(r))
+                        if a.elems.len() == r.elems.len()
+                            && a.elems.iter().all(|p| p.as_ref().is_some_and(|p| !matches!(p, ast::Pat::Rest(_) | ast::Pat::Assign(_))))
+                            && r.elems.iter().all(|e| e.as_ref().is_some_and(|e| e.spread.is_none())) =>
+                    {
+                        // Every value is computed first; no array is needed.
+                        let temps: Vec<String> = r.elems.iter().map(|_| self.temp()).collect();
+                        for (t, e) in temps.iter().zip(r.elems.iter().flatten()) {
+                            out.push((ident(t, *span), None, (*e.expr).clone()));
+                        }
+                        for (t, p) in temps.iter().zip(a.elems.into_iter().flatten()) {
+                            self.parts(p, ident(t, *span), &mut out);
+                        }
+                    }
+                    (pat, right) => {
+                        // Even a variable: the pattern may assign it.
+                        let t = self.temp();
+                        out.push((ident(&t, *span), None, right.clone()));
+                        self.parts(pat, ident(&t, *span), &mut out);
+                    }
+                }
+                let mut stmts = Vec::new();
+                for (to, _, value) in out {
+                    match to {
+                        ast::Expr::Ident(i) if i.sym.starts_with("%d") => stmts.push(var(ast::VarDeclKind::Const, i, None, Some(value))),
+                        to => match assign(to, value) {
+                            Some(a) => stmts.push(stmt(a)),
+                            None => return self.fail(*span, "this pattern is not supported yet"),
+                        },
+                    }
+                }
+                *s = ast::Stmt::Block(ast::BlockStmt { span: *span, stmts, ..Default::default() });
+            }
+        }
+        s.visit_mut_children_with(self);
+    }
+
+    fn visit_mut_var_decl(&mut self, v: &mut ast::VarDecl) {
+        v.visit_mut_children_with(self);
+        if v.decls.iter().all(|d| matches!(d.name, ast::Pat::Ident(_))) {
+            return;
+        }
+        let mut decls = Vec::new();
+        for mut d in v.decls.drain(..) {
+            let (span, init) = (d.span, d.init.take());
+            let slot = match &mut d.name {
+                ast::Pat::Array(a) => a.type_ann.take(),
+                ast::Pat::Object(o) => o.type_ann.take(),
+                _ => {
+                    d.init = init;
+                    decls.push(d);
+                    continue;
+                }
+            };
+            let Some(init) = init else {
+                // The variable of `for...of`.
+                decls.push(d);
+                continue;
+            };
+            let mut out = Vec::new();
+            let from = match (*init, slot) {
+                (e @ ast::Expr::Ident(_), None) if v.kind != ast::VarDeclKind::Var => e,
+                (e, t) => {
+                    let temp = self.temp();
+                    out.push((ident(&temp, span), t, e));
+                    ident(&temp, span)
+                }
+            };
+            self.parts(d.name, from, &mut out);
+            for (to, t, value) in out {
+                let ast::Expr::Ident(id) = to else { continue };
+                let name = ast::Pat::Ident(ast::BindingIdent { id, type_ann: t });
+                decls.push(ast::VarDeclarator { span, name, init: Some(Box::new(value)), definite: false });
+            }
+        }
+        v.decls = decls;
+    }
+
+    fn visit_mut_for_of_stmt(&mut self, f: &mut ast::ForOfStmt) {
+        if let ast::ForHead::VarDecl(v) = &mut f.left {
+            if let [d] = v.decls.as_mut_slice() {
+                if matches!(d.name, ast::Pat::Array(_) | ast::Pat::Object(_)) {
+                    let span = d.span;
+                    let t = self.temp();
+                    let pat = std::mem::replace(&mut d.name, ast::Pat::Ident(name(&t, span).into()));
+                    let part = ast::VarDeclarator { span, name: pat, init: Some(Box::new(ident(&t, span))), definite: false };
+                    let first = ast::VarDecl { span, kind: v.kind, decls: vec![part], ..Default::default() };
+                    let body = std::mem::replace(&mut *f.body, ast::Stmt::Empty(ast::EmptyStmt { span }));
+                    let stmts = vec![ast::Stmt::Decl(ast::Decl::Var(Box::new(first))), body];
+                    *f.body = ast::Stmt::Block(ast::BlockStmt { span, stmts, ..Default::default() });
+                }
+            }
+        }
+        f.visit_mut_children_with(self);
+    }
+
+    fn visit_mut_function(&mut self, f: &mut ast::Function) {
+        self.function(f, false);
+        f.visit_mut_children_with(self);
+    }
+
+    fn visit_mut_arrow_expr(&mut self, a: &mut ast::ArrowExpr) {
+        let first = self.prologue(&mut a.params, false);
+        if !first.is_empty() {
+            let mut body = match &*a.body {
+                ast::ArrowFunctionBody::FunctionBody(b) => b.clone(),
+                ast::ArrowFunctionBody::Expr(e) => {
+                    let mut body = ast::FunctionBody::default();
+                    body.span = e.span();
+                    body.stmts.push(ast::Stmt::Return(ast::ReturnStmt { span: e.span(), arg: Some(e.clone()) }));
+                    body
+                }
+            };
+            body.stmts.splice(0..0, first);
+            *a.body = ast::ArrowFunctionBody::FunctionBody(body);
+        }
+        a.visit_mut_children_with(self);
+    }
+
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        // `function f() { ... f() ... }` as a value.
+        if let ast::Expr::Fn(ast::FnExpr { ident: id @ Some(_), function }) = e {
+            let (id, span) = (id.take().expect("matched above"), function.span);
+            if uses(&**function, &id.sym) {
+                let f = ast::FnDecl { ident: id.clone(), declare: false, function: function.clone() };
+                let mut body = ast::FunctionBody::default();
+                body.span = span;
+                body.stmts = vec![
+                    ast::Stmt::Decl(ast::Decl::Fn(f)),
+                    ast::Stmt::Return(ast::ReturnStmt { span, arg: Some(Box::new(ast::Expr::Ident(id))) }),
+                ];
+                let make = ast::ArrowExpr { span, body: Box::new(ast::ArrowFunctionBody::FunctionBody(body)), ..Default::default() };
+                *e = call(ast::Expr::Arrow(make), Vec::new(), span);
+            }
+        }
+        e.visit_mut_children_with(self);
+    }
+
+    fn visit_mut_class(&mut self, c: &mut ast::Class) {
+        let mut fields = Vec::new();
+        for m in &mut c.body {
+            match m {
+                ast::ClassMember::ClassProp(p) if p.type_ann.is_none() => {
+                    p.type_ann = p.value.as_deref().and_then(shown_type).map(ann);
+                }
+                ast::ClassMember::Constructor(k) => {
+                    // `constructor(private x: T)` declares and sets a field.
+                    let mut sets = Vec::new();
+                    for p in &mut k.params {
+                        let ast::ParamOrTsParamProp::TsParamProp(t) = p else { continue };
+                        let (id, pat) = match &t.param {
+                            ast::TsParamPropParam::Ident(b) => (b.clone(), ast::Pat::Ident(b.clone())),
+                            ast::TsParamPropParam::Assign(a) => match &*a.left {
+                                ast::Pat::Ident(b) => {
+                                    let mut b = b.clone();
+                                    b.type_ann = b.type_ann.or_else(|| shown_type(&a.right).map(ann));
+                                    (b, ast::Pat::Assign(a.clone()))
+                                }
+                                _ => continue,
+                            },
+                        };
+                        let span = t.span;
+                        let mut plain = id.id.clone();
+                        plain.optional = false;
+                        fields.push(ast::ClassMember::ClassProp(ast::ClassProp {
+                            span,
+                            key: ast::PropName::Ident(ast::IdentName::new(plain.sym.clone(), span)),
+                            type_ann: id.type_ann.clone(),
+                            is_optional: id.id.optional,
+                            ..Default::default()
+                        }));
+                        let this = ast::Expr::This(ast::ThisExpr { span });
+                        sets.extend(assign(member(this, &plain.sym, span), ast::Expr::Ident(plain)).map(stmt));
+                        *p = ast::ParamOrTsParamProp::Param(ast::Param { span, decorators: Vec::new(), pat });
+                    }
+                    let mut first = Vec::new();
+                    for p in &mut k.params {
+                        if let ast::ParamOrTsParamProp::Param(p) = p {
+                            first.extend(self.param(&mut p.pat));
+                        }
+                    }
+                    if let Some(b) = &mut k.body {
+                        // Fields are set right after `super(...)`.
+                        let is_super = |s: &ast::Stmt| {
+                            matches!(s, ast::Stmt::Expr(e) if matches!(&*e.expr, ast::Expr::Call(c) if matches!(c.callee, ast::Callee::Super(_))))
+                        };
+                        let at = b.stmts.iter().position(is_super).map_or(0, |i| i + 1);
+                        b.stmts.splice(at..at, sets);
+                        b.stmts.splice(0..0, first);
+                    }
+                }
+                _ => {}
+            }
+        }
+        c.body.splice(0..0, fields);
+        c.visit_mut_children_with(self);
+    }
+}
+
+impl File {
+    fn top_function(&mut self, f: &mut ast::Function) {
+        self.function(f, true);
+        f.visit_mut_children_with(self);
+    }
+}
+
+/// Rewrites the joined program: static members and enums.
+#[derive(Default)]
+pub(super) struct Program {
+    /// Classes with static members, and those members.
+    statics: HashMap<String, HashSet<String>>,
+    /// Enums' members and their values.
+    enums: HashMap<String, Vec<(String, ast::Expr)>>,
+    /// The class whose static members are being visited.
+    this: Option<String>,
+    pub(super) error: Option<(Span, String)>,
+}
+
+/// The name of the top-level variable or function for a static member.
+fn static_name(class: &str, member: &str) -> String {
+    format!("{class}.{member}")
+}
+
+impl Program {
+    pub(super) fn run(&mut self, m: &mut ast::Module) {
+        for item in &m.body {
+            let ast::ModuleItem::Stmt(ast::Stmt::Decl(d)) = item else { continue };
+            match d {
+                ast::Decl::Class(c) => {
+                    let names: HashSet<String> = c.class.body.iter().filter_map(static_member).collect();
+                    if !names.is_empty() {
+                        self.statics.insert(c.ident.sym.to_string(), names);
+                    }
+                }
+                ast::Decl::TsEnum(e) => {
+                    let values = self.enum_values(e);
+                    self.enums.insert(e.id.sym.to_string(), values);
+                }
+                _ => {}
+            }
+        }
+        if self.statics.is_empty() && self.enums.is_empty() {
+            return;
+        }
+        let mut hidden = Hidden { names: self.statics.keys().chain(self.enums.keys()).cloned().collect(), found: None };
+        m.visit_with(&mut hidden);
+        if let Some((span, n)) = hidden.found {
+            self.error = Some((span, format!("a variable cannot have the name of `{n}`, which has static members or is an enum, yet")));
+            return;
+        }
+        let mut body = Vec::new();
+        for item in m.body.drain(..) {
+            match item {
+                ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Class(mut c))) => {
+                    let class = c.ident.sym.to_string();
+                    let mut out = Vec::new();
+                    c.class.body.retain(|m| match self.static_decl(&class, m) {
+                        Some(s) => {
+                            out.push(s);
+                            false
+                        }
+                        None => static_member(m).is_none(),
+                    });
+                    body.push(ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Class(c))));
+                    for mut s in out {
+                        self.this = Some(class.clone());
+                        s.visit_mut_with(self);
+                        self.this = None;
+                        body.push(ast::ModuleItem::Stmt(s));
+                    }
+                }
+                ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::TsEnum(e))) => {
+                    let span = e.span;
+                    let types: Vec<Box<ast::TsType>> = self.enums[&*e.id.sym].iter().map(|(_, v)| Box::new(literal_type(v))).collect();
+                    let union = ast::TsUnionOrIntersectionType::TsUnionType(ast::TsUnionType { span, types });
+                    body.push(ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::TsTypeAlias(Box::new(ast::TsTypeAliasDecl {
+                        span,
+                        declare: false,
+                        id: e.id.clone(),
+                        type_params: None,
+                        type_ann: Box::new(ast::TsType::TsUnionOrIntersectionType(union)),
+                    })))));
+                }
+                item => body.push(item),
+            }
+        }
+        m.body = body;
+        m.visit_mut_children_with(self);
+    }
+
+    fn fail(&mut self, span: Span, why: &str) {
+        self.error.get_or_insert((span, why.to_string()));
+    }
+
+    /// A static member as a statement; `None` for the others.
+    fn static_decl(&mut self, class: &str, m: &ast::ClassMember) -> Option<ast::Stmt> {
+        let new = static_name(class, &static_member(m)?);
+        match m {
+            ast::ClassMember::ClassProp(p) => {
+                Some(var(ast::VarDeclKind::Let, name(&new, p.span), p.type_ann.clone(), p.value.as_deref().cloned()))
+            }
+            ast::ClassMember::Method(f) if f.kind == ast::MethodKind::Method => {
+                let ident = name(&new, f.span);
+                Some(ast::Stmt::Decl(ast::Decl::Fn(ast::FnDecl { ident, declare: false, function: f.function.clone() })))
+            }
+            m => {
+                self.fail(m.span(), "static getters and setters are not supported yet");
+                None
+            }
+        }
+    }
+
+    fn enum_values(&mut self, e: &ast::TsEnumDecl) -> Vec<(String, ast::Expr)> {
+        let mut out: Vec<(String, ast::Expr)> = Vec::new();
+        let mut next = Some(0.0);
+        for m in &e.members {
+            let id = match &m.id {
+                ast::TsEnumMemberId::Ident(i) => i.sym.to_string(),
+                ast::TsEnumMemberId::Str(s) => s.value.to_string_lossy().into_owned(),
+            };
+            let value = match &m.init {
+                None => next.map(|n| number(n, m.span)),
+                Some(init) => match &**init {
+                    s @ ast::Expr::Lit(ast::Lit::Str(_)) => Some(s.clone()),
+                    e => constant(e, &out).map(|v| number(v, m.span)),
+                },
+            };
+            let Some(value) = value else {
+                self.fail(m.span, "the value of an enum's member must be a constant");
+                continue;
+            };
+            next = match &value {
+                ast::Expr::Lit(ast::Lit::Num(n)) => Some(n.value + 1.0),
+                _ => None,
+            };
+            out.push((id, value));
+        }
+        out
+    }
+}
+
+fn static_member(m: &ast::ClassMember) -> Option<String> {
+    let (key, is_static) = match m {
+        ast::ClassMember::ClassProp(p) => (&p.key, p.is_static),
+        ast::ClassMember::Method(m) => (&m.key, m.is_static),
+        _ => return None,
+    };
+    match key {
+        ast::PropName::Ident(k) if is_static => Some(k.sym.to_string()),
+        _ => None,
+    }
+}
+
+fn literal_type(e: &ast::Expr) -> ast::TsType {
+    let span = e.span();
+    let lit = match e {
+        ast::Expr::Lit(ast::Lit::Str(s)) => ast::TsLit::Str(s.clone()),
+        ast::Expr::Lit(ast::Lit::Num(n)) => ast::TsLit::Number(n.clone()),
+        _ => unreachable!("an enum's value"),
+    };
+    ast::TsType::TsLitType(ast::TsLitType { span, lit })
+}
+
+/// The value of a constant in an enum, which may name members before it.
+fn constant(e: &ast::Expr, before: &[(String, ast::Expr)]) -> Option<f64> {
+    use ast::BinaryOp as B;
+    let int = |v: f64| v as i64 as i32;
+    match e {
+        ast::Expr::Lit(ast::Lit::Num(n)) => Some(n.value),
+        ast::Expr::Paren(p) => constant(&p.expr, before),
+        ast::Expr::Unary(u) if u.op == ast::UnaryOp::Minus => Some(-constant(&u.arg, before)?),
+        ast::Expr::Unary(u) if u.op == ast::UnaryOp::Tilde => Some(!int(constant(&u.arg, before)?) as f64),
+        ast::Expr::Ident(i) => match before.iter().find(|(n, _)| *n == *i.sym)? {
+            (_, ast::Expr::Lit(ast::Lit::Num(n))) => Some(n.value),
+            _ => None,
+        },
+        ast::Expr::Bin(b) => {
+            let (l, r) = (constant(&b.left, before)?, constant(&b.right, before)?);
+            Some(match b.op {
+                B::Add => l + r,
+                B::Sub => l - r,
+                B::Mul => l * r,
+                B::BitOr => (int(l) | int(r)) as f64,
+                B::BitAnd => (int(l) & int(r)) as f64,
+                B::LShift => int(l).wrapping_shl(int(r) as u32) as f64,
+                _ => return None,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// A variable or parameter with one of the names.
+struct Hidden {
+    names: HashSet<String>,
+    found: Option<(Span, String)>,
+}
+
+impl Visit for Hidden {
+    fn visit_binding_ident(&mut self, b: &ast::BindingIdent) {
+        if self.names.contains(&*b.id.sym) {
+            self.found.get_or_insert((b.id.span, b.id.sym.to_string()));
+        }
+    }
+}
+
+impl VisitMut for Program {
+    fn visit_mut_class(&mut self, c: &mut ast::Class) {
+        let this = self.this.take();
+        c.visit_mut_children_with(self);
+        self.this = this;
+    }
+
+    fn visit_mut_simple_assign_target(&mut self, t: &mut ast::SimpleAssignTarget) {
+        if let ast::SimpleAssignTarget::Member(m) = t {
+            let mut e = ast::Expr::Member(m.clone());
+            self.visit_mut_expr(&mut e);
+            *t = match e {
+                ast::Expr::Ident(i) => ast::SimpleAssignTarget::Ident(i.into()),
+                ast::Expr::Member(m) => ast::SimpleAssignTarget::Member(m),
+                _ => return self.fail(t.span(), "an enum's member cannot be assigned"),
+            };
+            return;
+        }
+        t.visit_mut_children_with(self);
+    }
+
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        if let ast::Expr::Member(m) = e {
+            let class = match (&*m.obj, &self.this) {
+                (ast::Expr::Ident(i), _) => Some(i.sym.to_string()),
+                (ast::Expr::This(_), Some(c)) => Some(c.clone()),
+                _ => None,
+            };
+            if let Some(class) = class {
+                match &m.prop {
+                    ast::MemberProp::Ident(p) => {
+                        if self.statics.get(&class).is_some_and(|s| s.contains(&*p.sym)) {
+                            *e = ident(&static_name(&class, &p.sym), m.span);
+                            return;
+                        }
+                        if let Some((_, v)) = self.enums.get(&class).and_then(|v| v.iter().find(|(n, _)| *n == *p.sym)) {
+                            *e = v.clone();
+                            return;
+                        }
+                    }
+                    ast::MemberProp::Computed(c) => {
+                        // `E[value]`: the member's name.
+                        if let Some(v) = self.enums.get(&class).cloned() {
+                            let span = m.span;
+                            let str = |s: &str| ast::Expr::Lit(ast::Lit::Str(ast::Str { span, value: s.into(), raw: None }));
+                            let mut value = (*c.expr).clone();
+                            self.visit_mut_expr(&mut value);
+                            let elems = v.iter().filter(|(_, v)| matches!(v, ast::Expr::Lit(ast::Lit::Num(_))));
+                            let (names, values): (Vec<_>, Vec<_>) = elems.map(|(n, v)| (str(n), v.clone())).unzip();
+                            let list = |all: Vec<ast::Expr>| {
+                                let elems = all.into_iter().map(|e| Some(ast::ExprOrSpread { spread: None, expr: Box::new(e) })).collect();
+                                ast::Expr::Array(ast::ArrayLit { span, elems })
+                            };
+                            *e = call(ident("__enum_name", span), vec![list(values), list(names), value], span);
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        e.visit_mut_children_with(self);
+    }
+}

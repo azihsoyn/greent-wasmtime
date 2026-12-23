@@ -281,3 +281,13 @@ function __math_min(a: number[]): number {
   for (let i = 0; i < a.length; i++) m = Math.min(m, a[i]);
   return m;
 }
+
+// An element that may not be there, for `[a = 1] = xs`.
+function __element<T>(a: T[], i: number): T | undefined {
+  return i < a.length ? a[i] : undefined;
+}
+
+// `E[value]` for enum `E`.
+function __enum_name(values: number[], names: string[], value: number): string {
+  return names[values.indexOf(value)];
+}
