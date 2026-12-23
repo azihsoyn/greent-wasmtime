@@ -47,6 +47,7 @@ mod narrow;
 mod numstr;
 mod objects;
 mod overloads;
+mod private;
 mod patterns;
 mod pow10;
 mod records;
@@ -1648,8 +1649,8 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    /// `o.x = v` where `x` is a setter.
-    fn set_accessor(&mut self, func: &mut Func, a: &ast::AssignExpr, m: &ast::MemberExpr, keep: bool) -> R<Option<Ty>> {
+    /// `o.x = v`, or `o.x += v` with `op`, where `x` is a setter.
+    fn set_accessor(&mut self, func: &mut Func, span: Span, m: &ast::MemberExpr, op: Option<ast::BinaryOp>, right: &ast::Expr, keep: bool) -> R<Option<Ty>> {
         let ast::MemberProp::Ident(p) = &m.prop else { return Ok(None) };
         let set = format!("set.{}", p.sym);
         if !self.classes.iter().any(|c| c.methods.contains_key(&set)) {
@@ -1659,23 +1660,29 @@ impl<'a> Compiler<'a> {
         if !matches!(ty, Ty::Obj(c) if self.classes[c].methods.contains_key(&set)) {
             return Ok(None);
         }
-        if keep {
-            return self.err(a.span, "the value of assigning a setter cannot be used yet");
-        }
-        let value = match a.op.to_update() {
-            None => a.right.clone(),
-            // `o.x += v` reads `o` twice.
-            Some(_) if runs_code(&m.obj) => return self.err(a.span, "this assignment to a setter is not supported yet"),
-            Some(op) => Box::new(ast::Expr::Bin(ast::BinExpr {
-                span: a.span,
-                op,
-                left: Box::new(ast::Expr::Member(m.clone())),
-                right: a.right.clone(),
-            })),
-        };
+        let ident = |n: &str| Box::new(ast::Expr::Ident(ast::Ident::new_no_ctxt(n.into(), span)));
         self.expr(func, &m.obj)?;
-        self.accessor(func, a.span, ty, &set, vec![ast::ExprOrSpread { spread: None, expr: value }])?;
-        Ok(Some(Ty::Void))
+        func.scopes.push(HashMap::new());
+        let mut value = right.clone();
+        if let Some(op) = op {
+            // `o` once, for the getter and the setter.
+            self.bind_local(func, "%set", ty);
+            self.expr(func, &ident("%set"))?;
+            let left = Box::new(ast::Expr::Member(ast::MemberExpr { obj: ident("%set"), ..m.clone() }));
+            value = ast::Expr::Bin(ast::BinExpr { span, op, left, right: Box::new(value) });
+        }
+        let mut gives = Ty::Void;
+        if keep {
+            gives = self.expr(func, &value)?;
+            self.bind_local(func, "%value", gives);
+            value = *ident("%value");
+        }
+        self.accessor(func, span, ty, &set, vec![ast::ExprOrSpread { spread: None, expr: Box::new(value) }])?;
+        if keep {
+            self.expr(func, &ident("%value"))?;
+        }
+        func.scopes.pop();
+        Ok(Some(gives))
     }
 
     fn assign(&mut self, func: &mut Func, a: &ast::AssignExpr, keep: bool) -> R<Ty> {
@@ -1695,7 +1702,7 @@ impl<'a> Compiler<'a> {
             if let Some(ty) = self.record_assign(func, &m, a.op.to_update(), &a.right, keep)? {
                 return Ok(ty);
             }
-            if let Some(ty) = self.set_accessor(func, a, &m, keep)? {
+            if let Some(ty) = self.set_accessor(func, a.span, &m, a.op.to_update(), &a.right, keep)? {
                 return Ok(ty);
             }
             if a.op != A::ExpAssign {
@@ -1790,6 +1797,16 @@ impl<'a> Compiler<'a> {
                 return Ok(ty);
             }
             if let Some(ty) = self.typed_update(func, u, m, keep)? {
+                return Ok(ty);
+            }
+            let (up, down) = (ast::BinaryOp::Add, ast::BinaryOp::Sub);
+            let op = if u.op == ast::UpdateOp::PlusPlus { up } else { down };
+            let one = ast::Expr::Lit(ast::Lit::Num(ast::Number { span: u.span, value: 1.0, raw: None }));
+            if let Some(ty) = self.set_accessor(func, u.span, m, Some(op), &one, keep)? {
+                if keep && !u.prefix {
+                    // What it was.
+                    func.emit(if op == up { "f64.const 1\nf64.sub" } else { "f64.const 1\nf64.add" });
+                }
                 return Ok(ty);
             }
         }
@@ -2556,7 +2573,14 @@ impl<'a> Compiler<'a> {
                     format!("`{}` on {} and {}", b.op.as_str(), self.tn(l), self.tn(r)),
                 );
             }
+            // An `object` is an anyref.
+            if l == Ty::Any {
+                func.emit("ref.cast (ref null eq)");
+            }
             func.code.push_str(&code);
+            if r == Ty::Any {
+                func.emit("ref.cast (ref null eq)");
+            }
             func.emit("ref.eq");
             if ne {
                 func.emit("i32.eqz");
@@ -3258,7 +3282,6 @@ mod tests {
         fails("missing();", "`missing` is not a function");
         fails("const p = { x: 1 };\ndelete p.x;", "`delete` is only supported on records yet");
         fails("const p = { x: 1 };\nlet r: Record<string, number> = p;", "expected Record<string, number>");
-        fails("class A { static get x(): number { return 1; } }", "static getters and setters are not supported yet");
         fails("const k = 1;\nenum E { A = k }", "the value of an enum's member must be a constant");
         fails("function f(a: number, b: number = 1): number { return a + b; }\nf();", "`f` takes 1 to 2 arguments");
         fails("function none<T>(): T[] { return []; }\nnone();", "cannot infer `T` of `none`");

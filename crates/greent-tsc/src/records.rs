@@ -540,7 +540,7 @@ impl<'a> Compiler<'a> {
             return self.library_call(func, c.span, "__keysOf", ty, Vec::new(), None).map(Some);
         }
         let Ty::Obj(id) = ty else { return self.err(x.span(), format!("`Object.{what}` of {} is not supported yet", self.tn(ty))) };
-        let fields = self.classes[id].fields.clone();
+        let fields: Vec<(String, Ty)> = self.classes[id].fields.iter().filter(|f| !f.0.starts_with('#')).cloned().collect();
         if !self.plain_keys(ty) {
             return self.err(x.span(), format!("`Object.{what}` needs an object whose fields are all known here yet"));
         }

@@ -45,6 +45,7 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 - `Date` は、時刻を 1 つのフィールドに持つライブラリのクラス。WASI にはタイムゾーンがないので、現地時刻は UTC とする。`<`・`-`・`+d` は、そのフィールドを読む（`date_time`）。`toLocaleString` の仲間が書くのは、アメリカ英語の形だけ。`Date.now()` しか使わないプログラムには、クラスは入らない
 - 自分自身を含む型の別名（`type E = { k: "neg"; e: E } | …`）は、中のオブジェクト型を interface にする（`cycles.rs`）。`type Json = string | Json[]` のように、オブジェクト型を挟まずに自分を含むところは `unknown` になる。`{ k: x, … }` が union のどの型かが `x` の値で決まるときは、実行時に選ぶ（`chosen_literal`）。`{ ...o, a: 1 }` は `o` の型と同じになる（`spread_member`）
 - 型ガード（`x is T`、`asserts x`、`asserts x is T`）は、条件と文の後で型を絞る（`guards.rs`）。`xs.filter((x) => x !== null)` は、TypeScript と同じ条件で、残る要素の型の配列になる。`unknown` を絞った先がオブジェクト型や配列なら、読むたびに `as` と同じ変換を通る（`takes.rs`）
+- `#x` は、名前が `#` で始まるフィールドかメソッドになる（`private.rs`）。親クラスにも `#x` があるときのために、子クラスの側には位置の番号が付く。表示・JSON・`Object.keys` には出ない。static な getter と setter は関数になり、`C.x += v` は両方を呼ぶ（`desugar.rs`）。`WeakMap` と `WeakSet` は、WebAssembly に弱い参照がないので、キーを持ち続ける
 - 正規表現は `library.ts` の `__Pattern`。パターンは実行時に、リテラルごとに 1 回だけ数の列へ翻訳し、後戻り式の照合がそれをたどる。戻り先は呼び出しスタックではなく配列に積む。1 文字や文字集合の繰り返しには専用の命令があり、探すときは一致の先頭になれない文字を飛ばす。`/a/.test(s)` や `s.replace(/a/, t)` は、毎回同じオブジェクトを使う（`desugar.rs`）。パターンを取る文字列のメソッドは `patterns.rs` にある。一致しなかったグループは、TypeScript の型どおり `string` として読むとトラップする。先に `undefined` と比べる。`\p{…}`、`v` フラグの集合演算、ラテン・ギリシャ・キリル文字以外の大文字小文字の同一視はまだない
 - クラスは WasmGC の struct。先頭のフィールドがクラス番号の i32。メソッドの実装が 1 つなら直接呼び、複数ならクラス番号を比べて `ref.cast` してから呼ぶ
 - クロージャは、関数の番号と取り込んだ変数を持つ struct。呼び出しは、関数の表を引く `call_indirect`。関数への参照を持って `call_ref` で呼ぶより速く、struct を shared にするときに関数まで shared にしなくて済む
