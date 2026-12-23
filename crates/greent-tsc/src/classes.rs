@@ -63,7 +63,7 @@ impl<'a> Compiler<'a> {
             Ty::Bool => "boolean".into(),
             Ty::Void => "void".into(),
             Ty::Null => "null".into(),
-            Ty::Obj(c) => self.classes[c].name.clone(),
+            Ty::Obj(c) => self.classes[c].shown.clone(),
             Ty::Arr(a) => format!("{}[]", self.tn(self.elem(a))),
             Ty::Str => "string".into(),
             Ty::Fn(f) => self.fn_type_name(f),
@@ -128,11 +128,9 @@ impl<'a> Compiler<'a> {
                     if let Some(t) = self.type_env.borrow().last().and_then(|env| env.get(&*i.sym).copied()) {
                         return Ok(t);
                     }
-                    match self.class_ids.get(&*i.sym) {
-                        Some(&c) => Ok(Ty::Obj(c)),
-                        None => self.err(i.span, format!("`{}` is not a class", i.sym)),
-                    }
+                    self.class_named(i, None).map(Ty::Obj)
                 }
+                ast::TsEntityName::Ident(i) => self.class_named(i, r.type_params.as_deref()).map(Ty::Obj),
                 _ => self.err(r.span, unsupported),
             },
             ast::TsType::TsArrayType(a) => match self.ty(&a.elem_type)? {
@@ -157,6 +155,25 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    pub(super) fn add_class(&mut self, name: String, shown: String, decl: &'a ast::Class, generic: Option<(String, Vec<Ty>)>) {
+        let env = match &generic {
+            Some((_, args)) => Self::type_param_names(&decl.type_params).into_iter().zip(args.iter().copied()).collect(),
+            None => Default::default(),
+        };
+        self.class_ids.insert(name.clone(), self.classes.len());
+        self.classes.push(Class {
+            name,
+            shown,
+            generic,
+            env,
+            decl,
+            parent: None,
+            fields: Vec::new(),
+            methods: Default::default(),
+            ctor: Vec::new(),
+        });
+    }
+
     pub(super) fn declare_classes(&mut self, stmts: &[&'a ast::Stmt]) -> R<()> {
         let decls: Vec<&'a ast::ClassDecl> = stmts
             .iter()
@@ -167,37 +184,29 @@ impl<'a> Compiler<'a> {
             .collect();
         for d in &decls {
             let name = d.ident.sym.to_string();
-            if self
-                .class_ids
-                .insert(name.clone(), self.classes.len())
-                .is_some()
-            {
+            if self.class_ids.contains_key(&name) || self.generic_classes.contains_key(&name) {
                 return self.err(d.ident.span, format!("`{name}` is declared twice"));
             }
-            self.classes.push(Class {
-                name,
-                decl: &d.class,
-                parent: None,
-                fields: Vec::new(),
-                methods: Default::default(),
-                ctor: Vec::new(),
-            });
-        }
-        for (id, d) in decls.iter().enumerate() {
-            if d.class.type_params.is_some() || !d.class.implements.is_empty() {
-                return self.err(
-                    d.class.span,
-                    "generic classes and `implements` are not supported yet",
-                );
+            if !d.class.implements.is_empty() {
+                return self.err(d.class.span, "`implements` is not supported yet");
             }
-            if let Some(sc) = &d.class.super_class {
+            if d.class.type_params.is_some() {
+                self.generic_classes.insert(name, &d.class);
+            } else {
+                self.add_class(name.clone(), name, &d.class, None);
+            }
+        }
+        self.declare_instances();
+        for id in 0..self.classes.len() {
+            let class = self.classes[id].decl;
+            if let Some(sc) = &class.super_class {
                 let ast::Expr::Ident(p) = &**sc else {
                     return self.err(sc.span(), "only a class name can be extended");
                 };
-                let Some(&pid) = self.class_ids.get(&*p.sym) else {
-                    return self.err(p.span, format!("`{}` is not a class", p.sym));
-                };
-                self.classes[id].parent = Some(pid);
+                self.type_env.borrow_mut().push(self.classes[id].env.clone());
+                let pid = self.class_named(p, class.super_type_params.as_deref());
+                self.type_env.borrow_mut().pop();
+                self.classes[id].parent = Some(pid?);
             }
         }
         // Parents before children.
@@ -225,6 +234,7 @@ impl<'a> Compiler<'a> {
         }
         for id in order {
             let class = self.classes[id].decl;
+            self.type_env.borrow_mut().push(self.classes[id].env.clone());
             let (mut fields, mut methods, mut ctor) = match self.classes[id].parent {
                 Some(p) => {
                     let p = &self.classes[p];
@@ -267,6 +277,9 @@ impl<'a> Compiler<'a> {
                                 m.span,
                                 "static methods, getters and setters are not supported yet",
                             );
+                        }
+                        if m.function.type_params.is_some() {
+                            return self.err(m.span, "generic methods are not supported yet");
                         }
                         let mut sig = self.signature(&m.function)?;
                         let name = key.sym.to_string();
@@ -313,6 +326,7 @@ impl<'a> Compiler<'a> {
             }
             let c = &mut self.classes[id];
             (c.fields, c.methods, c.ctor) = (fields, methods, ctor);
+            self.type_env.borrow_mut().pop();
         }
         Ok(())
     }
@@ -434,7 +448,7 @@ impl<'a> Compiler<'a> {
             methods.sort();
             for (m, d) in methods {
                 if self.method_decl(d, &m).is_none_or(|f| f.body.is_none()) {
-                    return self.err(class.span, format!("`{name}` does not implement `{m}`"));
+                    return self.err(class.span, format!("`{}` does not implement `{m}`", self.classes[id].shown));
                 }
             }
             let _ = write!(out, "(func $new_{name}");
@@ -622,11 +636,14 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    /// An expression whose type may come from where it goes: `null` and
-    /// array literals.
+    /// An expression whose type may come from where it goes: array literals,
+    /// closures and `new` of a generic class.
     pub(super) fn expr_hint(&mut self, func: &mut Func, e: &ast::Expr, hint: Option<Ty>) -> R<Ty> {
         if let x @ (ast::Expr::Arrow(_) | ast::Expr::Fn(_)) = super::strip(e) {
             return self.closure(func, x, hint);
+        }
+        if let ast::Expr::New(n) = super::strip(e) {
+            return self.new_expr(func, n, hint);
         }
         let ast::Expr::Array(a) = super::strip(e) else {
             return self.expr(func, e);
@@ -664,12 +681,14 @@ impl<'a> Compiler<'a> {
         Ok(ty)
     }
 
-    pub(super) fn new_expr(&mut self, func: &mut Func, n: &ast::NewExpr) -> R<Ty> {
+    pub(super) fn new_expr(&mut self, func: &mut Func, n: &ast::NewExpr, hint: Option<Ty>) -> R<Ty> {
         let ast::Expr::Ident(c) = &*n.callee else {
             return self.err(n.span, "only classes can be constructed");
         };
-        let Some(&id) = self.class_ids.get(&*c.sym) else {
-            return self.err(c.span, format!("`{}` is not a class", c.sym));
+        let id = if self.generic_classes.contains_key(&*c.sym) && n.type_args.is_none() {
+            self.infer_class(func, n, c, hint)?
+        } else {
+            self.class_named(c, n.type_args.as_deref())?
         };
         if self.classes[id].decl.is_abstract {
             return self.err(n.span, format!("`{}` is abstract", c.sym));
@@ -678,7 +697,7 @@ impl<'a> Compiler<'a> {
         let params = self.classes[id].ctor.clone();
         let key = format!("{}.constructor", self.classes[self.ctor_owner(id)].name);
         self.args(func, n.span, n.args.as_deref().unwrap_or(&[]), &params, key)?;
-        func.emit(&format!("call $new_{}", c.sym));
+        func.emit(&format!("call $new_{}", self.classes[id].name));
         Ok(Ty::Obj(id))
     }
 
@@ -721,7 +740,7 @@ impl<'a> Compiler<'a> {
                 }
                 None => self.err(
                     p.span,
-                    format!("`{}` has no field `{}`", self.classes[c].name, p.sym),
+                    format!("`{}` has no field `{}`", self.classes[c].shown, p.sym),
                 ),
             },
             (Ty::Str, ast::MemberProp::Ident(p)) if &*p.sym == "length" => {
@@ -931,7 +950,7 @@ local.set $x
         let Some((sig, _)) = self.classes[cid].methods.get(&*p.sym).cloned() else {
             return self.err(
                 p.span,
-                format!("`{}` has no method `{}`", self.classes[cid].name, p.sym),
+                format!("`{}` has no method `{}`", self.classes[cid].shown, p.sym),
             );
         };
         self.impure(func);
@@ -1060,7 +1079,7 @@ local.set $x
                 )),
                 None => self.err(
                     p.span,
-                    format!("`{}` has no field `{}`", self.classes[c].name, p.sym),
+                    format!("`{}` has no field `{}`", self.classes[c].shown, p.sym),
                 ),
             },
             (Ty::Arr(k), ast::MemberProp::Computed(c)) => {

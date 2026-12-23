@@ -111,3 +111,10 @@ fn exceptions_match_node() {
 fn generics_match_node() {
     run("generics");
 }
+
+/// Generic classes: type arguments given, expected or inferred, instances of
+/// instances, and inheritance between generic and plain classes.
+#[test]
+fn generic_classes_match_node() {
+    run("generic-classes");
+}
