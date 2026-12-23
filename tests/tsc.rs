@@ -531,6 +531,18 @@ fn js_computed_methods_match_node() {
     run_file("js-computed-methods", "js");
 }
 
+/// `Object.freeze` and what asks for it, and holes in arrays.
+#[test]
+fn js_frozen_matches_node() {
+    run_file("js-frozen", "js");
+}
+
+/// `Object.freeze` keeps the type of the object.
+#[test]
+fn frozen_matches_node() {
+    run("frozen");
+}
+
 /// Classes as values.
 #[test]
 fn js_class_values_match_node() {
