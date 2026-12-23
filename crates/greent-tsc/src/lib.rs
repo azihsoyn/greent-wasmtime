@@ -48,6 +48,7 @@ mod returns;
 mod strings;
 mod unions;
 mod values;
+mod views;
 
 use classes::Place;
 use generics::TyKey;
@@ -83,6 +84,8 @@ enum Ty {
     /// A union of two or more of the above (an index into
     /// `Compiler::unions`, its members; `unions.rs`).
     Union(usize),
+    /// In `unknown`: any object, array or function (`views.rs`).
+    Any,
 }
 
 impl Ty {
@@ -91,7 +94,7 @@ impl Ty {
     }
 
     fn is_ref(self) -> bool {
-        matches!(self, Ty::Null | Ty::Undef | Ty::Obj(_) | Ty::Arr(_) | Ty::Str | Ty::Fn(_) | Ty::Union(_))
+        matches!(self, Ty::Null | Ty::Undef | Ty::Obj(_) | Ty::Arr(_) | Ty::Str | Ty::Fn(_) | Ty::Union(_) | Ty::Any)
     }
 }
 
@@ -147,10 +150,10 @@ pub fn compile_to_wat(filename: &str, source: &str) -> Result<String, String> {
 pub fn compile_to_wat_with(filename: &str, source: &str, load: Load) -> Result<String, String> {
     let cm: Lrc<SourceMap> = Default::default();
     let joined = modules::join(&cm, filename, source.into(), load)?;
-    compile_module(&cm, &joined.module).map_err(|e| joined.own_names(e))
+    compile_module(&cm, &joined.module, &joined.needs).map_err(|e| joined.own_names(e))
 }
 
-fn compile_module(cm: &SourceMap, module: &ast::Module) -> R<String> {
+fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) -> R<String> {
     let at = |span: Span| modules::position(cm, span);
     // Compile until the guesses about integers and side effects hold; they
     // only ever narrow, so this ends.
@@ -195,9 +198,17 @@ fn compile_module(cm: &SourceMap, module: &ast::Module) -> R<String> {
             adapters: RefCell::new(BTreeSet::new()),
             library: BTreeSet::new(),
             hashes: false,
+            views: false,
             inferring: Vec::new(),
         };
-        let out = c.module(module);
+        let out = c.module(module, &needs.unused(&spec.library));
+        // Another function of the library may need classes that were left out.
+        let called = c.library.iter().chain(c.instances.iter().map(|i| &i.0)).filter(|n| n.starts_with("__"));
+        c.spec.library.extend(called.cloned());
+        if out.is_err() && c.spec.library != spec.library {
+            spec.library = c.spec.library;
+            continue;
+        }
         c.spec.flows.extend(c.new_flows.take());
         // Classes are declared before anything is compiled, so a new instance
         // of a generic class starts over. An error may only be its absence.
@@ -251,6 +262,8 @@ struct Spec {
     identity: bool,
     /// The return types that the source does not give, by function.
     returns: BTreeMap<String, generics::TyKey>,
+    /// The library's functions that are called.
+    library: BTreeSet<String>,
 }
 
 /// What a test proved about an integer variable: its value is in lo..=hi.
@@ -330,6 +343,8 @@ struct Compiler<'a> {
     library: BTreeSet<String>,
     /// Whether `__hash` is used (`Compiler::hash`).
     hashes: bool,
+    /// Whether anything asks what an `unknown` is.
+    views: bool,
     /// The functions whose return type is being found.
     inferring: Vec<String>,
     spec: Spec,
@@ -498,11 +513,25 @@ impl<'a> Compiler<'a> {
         Err(format!("{}: {msg}", (self.at)(span)))
     }
 
-    fn module(&mut self, module: &'a ast::Module) -> R<String> {
+    /// `unused`: the library's classes and types to leave out.
+    fn module(&mut self, module: &'a ast::Module, unused: &HashSet<String>) -> R<String> {
         let mut stmts = Vec::new();
         for item in &module.body {
             match item {
-                ast::ModuleItem::Stmt(s) => stmts.push(s),
+                ast::ModuleItem::Stmt(s) => {
+                    let name = match s {
+                        ast::Stmt::Decl(ast::Decl::Class(c)) => &c.ident,
+                        ast::Stmt::Decl(ast::Decl::TsInterface(i)) => &i.id,
+                        ast::Stmt::Decl(ast::Decl::TsTypeAlias(t)) => &t.id,
+                        _ => {
+                            stmts.push(s);
+                            continue;
+                        }
+                    };
+                    if !unused.contains(&*name.sym) {
+                        stmts.push(s);
+                    }
+                }
                 ast::ModuleItem::ModuleDecl(d) => {
                     unreachable!("{d:?}: joined into statements (`modules.rs`)");
                 }
@@ -620,6 +649,7 @@ impl<'a> Compiler<'a> {
         out.push_str(&self.adapter_funcs());
         out.push_str(&self.hash_funcs());
         out.push_str(&self.array_helpers());
+        out.push_str(&self.view_funcs());
         out.push_str(&self.string_runtime());
         out.push_str(&self.closure_funcs());
         // Types last: arrays are added as they are met.
@@ -1218,7 +1248,7 @@ impl<'a> Compiler<'a> {
         match e {
             ast::Expr::Assign(a) => self.assign(func, a, false).map(drop),
             ast::Expr::Update(u) => self.update(func, u, false).map(drop),
-            ast::Expr::Call(c) if is_member(&c.callee, "console", "log") => {
+            ast::Expr::Call(c) if console_method(&c.callee).is_some() => {
                 self.console_log(func, c)
             }
             ast::Expr::Call(c) if matches!(c.callee, ast::Callee::Super(_)) => {
@@ -1286,7 +1316,7 @@ impl<'a> Compiler<'a> {
         match ty {
             // A non-zero i32 is true.
             Ty::Bool | Ty::Int => {}
-            Ty::Null | Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_) => func.emit("ref.is_null\ni32.eqz"),
+            Ty::Null | Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_) | Ty::Any => func.emit("ref.is_null\ni32.eqz"),
             Ty::Union(_) => self.union_cond(func),
             // A string is true unless it is empty.
             Ty::Str => func.emit("struct.get $S 0\ni32.const 0\ni32.ne"),
@@ -1574,8 +1604,18 @@ impl<'a> Compiler<'a> {
 
     fn console_log(&mut self, func: &mut Func, c: &ast::CallExpr) -> R<()> {
         self.impure(func);
-        if let Some(arg) = c.args.iter().find(|a| a.spread.is_some()) {
-            return self.err(arg.span(), "spread arguments are not supported yet");
+        let stderr = console_method(&c.callee) == Some(2);
+        if stderr {
+            func.emit("i32.const 2\nglobal.set $rt_fd");
+        }
+        // `%d` and the like, and arguments whose number is not known here.
+        let formats = |a: &ast::ExprOrSpread| matches!(&*a.expr, ast::Expr::Lit(ast::Lit::Str(s)) if s.value.to_string_lossy().contains('%'));
+        if c.args.len() > 1 && formats(&c.args[0]) || c.args.iter().any(|a| a.spread.is_some()) {
+            let callee = ast::Expr::Ident(ast::Ident::new_no_ctxt("__format".into(), c.span));
+            self.call(func, &ast::CallExpr { callee: ast::Callee::Expr(Box::new(callee)), ..c.clone() })?;
+            func.emit("call $str_print");
+            self.end_line(func, stderr);
+            return Ok(());
         }
         // Each argument is printed as soon as it is computed. An argument that
         // may print or throw must not run after a part of the line is out, so
@@ -1625,16 +1665,28 @@ impl<'a> Compiler<'a> {
                 }
                 Ty::Bool => func.emit("call $rt_bool"),
                 Ty::Str => func.emit("call $str_print"),
-                Ty::Union(u) => self.print_union(func, arg.span(), u)?,
+                Ty::Union(u) if self.members(u).iter().all(|m| matches!(m, Ty::Num | Ty::Str | Ty::Bool | Ty::Null | Ty::Undef)) => {
+                    self.use_str_fn("$u_print");
+                    func.emit("call $u_print");
+                }
+                Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_) | Ty::Union(_) | Ty::Any => {
+                    self.library_call(func, arg.span(), "__show", ty, Vec::new(), None)?;
+                    func.emit("call $str_print");
+                }
                 Ty::Null => func.emit("drop\ni32.const 8201\ni32.const 4\ncall $rt_str"),
                 Ty::Undef => func.emit("drop\ni32.const 8205\ni32.const 9\ncall $rt_str"),
                 _ => return self.unprintable(arg.span()),
             }
         }
-        func.emit("i32.const 10");
-        func.emit("call $rt_ch");
-        func.emit("call $rt_flush");
+        self.end_line(func, stderr);
         Ok(())
+    }
+
+    fn end_line(&self, func: &mut Func, stderr: bool) {
+        func.emit("i32.const 10\ncall $rt_ch\ncall $rt_flush");
+        if stderr {
+            func.emit("i32.const 1\nglobal.set $rt_fd");
+        }
     }
 
     fn unprintable<T>(&self, span: Span) -> R<T> {
@@ -2255,12 +2307,17 @@ impl<'a> Compiler<'a> {
         if is_member(&c.callee, "String", "fromCharCode") {
             return self.from_char_code(func, c);
         }
-        if is_member(&c.callee, "console", "log") {
+        if console_method(&c.callee).is_some() {
             self.console_log(func, c)?;
             return Ok(Ty::Void);
         }
         if matches!(&**callee, ast::Expr::Ident(i) if &*i.sym == "__hash") {
             return self.hash(func, c);
+        }
+        if let ast::Expr::Ident(i) = &**callee {
+            if let Some(ty) = self.view_call(func, c, &i.sym)? {
+                return Ok(ty);
+            }
         }
         if let Some(ty) = self.array_static(func, c)? {
             return Ok(ty);
@@ -2472,6 +2529,15 @@ fn int_literal(e: &ast::Expr) -> Option<i64> {
         _ => return None,
     };
     (v.fract() == 0.0 && v >= I32.0 as f64 && v <= I32.1 as f64 && !(v == 0.0 && v.is_sign_negative())).then_some(v as i64)
+}
+
+/// Where a method of `console` writes: 1 for the standard output, 2 for the
+/// standard error; `None` for any other call.
+fn console_method(callee: &ast::Callee) -> Option<u8> {
+    if ["log", "info", "debug"].iter().any(|m| is_member(callee, "console", m)) {
+        return Some(1);
+    }
+    ["error", "warn"].iter().any(|m| is_member(callee, "console", m)).then_some(2)
 }
 
 /// `t` without parentheses.
@@ -2817,7 +2883,6 @@ mod tests {
         fails("interface P extends P { x: number; }", "`P` extends itself");
         fails("type T = T[];\nlet t: T;", "`T` stands for itself");
         fails("let s = 'x'.normalize();", "string has no method `normalize` yet");
-        fails("let s = 'x' + [1];", "cannot be turned into a string yet");
         fails("missing();", "`missing` is not a function");
         fails("const { x, ...rest } = { x: 1, y: 2 };", "`...` in an object pattern is not supported yet");
         fails("class A { static get x(): number { return 1; } }", "static getters and setters are not supported yet");

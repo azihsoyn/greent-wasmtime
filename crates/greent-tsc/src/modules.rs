@@ -4,7 +4,7 @@
 //! gets the name of the declaration, and a top-level name that means
 //! something else in another file is renamed first (`count$m1`).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use swc_common::{sync::Lrc, FileName, SourceMap, Span, Spanned};
@@ -28,6 +28,36 @@ pub(super) struct Joined {
     pub(super) module: ast::Module,
     /// New names and what the program calls them, for error messages.
     renamed: Vec<(String, String)>,
+    pub(super) needs: Needs,
+}
+
+/// What each part of the library declares and uses, and whether it is a
+/// function; and the parts that the program names.
+#[derive(Default)]
+pub(super) struct Needs {
+    items: Vec<(HashSet<String>, HashSet<String>, bool)>,
+    start: HashSet<String>,
+}
+
+impl Needs {
+    /// The library's classes and types that a program does not need if it
+    /// calls the library's functions `called`.
+    pub(super) fn unused(&self, called: &BTreeSet<String>) -> HashSet<String> {
+        let mut wanted: HashSet<&String> = self.start.iter().chain(called).collect();
+        loop {
+            let before = wanted.len();
+            for (names, uses, _) in &self.items {
+                if names.iter().any(|n| wanted.contains(n)) {
+                    wanted.extend(uses);
+                }
+            }
+            if wanted.len() == before {
+                break;
+            }
+        }
+        let types = self.items.iter().filter(|i| !i.2).flat_map(|i| &i.0);
+        types.filter(|n| !wanted.contains(n)).cloned().collect()
+    }
 }
 
 impl Joined {
@@ -419,24 +449,11 @@ impl Joiner<'_> {
             item.visit_with(&mut uses);
             let called = |n: &String| match n.strip_prefix("__array_") {
                 Some(m) => props.0.iter().any(|p| m.starts_with(p.as_str())),
-                None => n.starts_with("__"),
+                None => false,
             };
             let is_fn = matches!(d, ast::Decl::Fn(_));
             let start = names.iter().any(|n| wanted.contains(n) || (is_fn && called(n)));
             items.push((names, uses.0, start, item));
-        }
-        // And what those use.
-        let mut wanted: HashSet<String> = items.iter().filter(|i| i.2).flat_map(|i| i.1.iter().cloned()).collect();
-        loop {
-            let before = wanted.len();
-            for (names, uses, ..) in &items {
-                if names.iter().any(|n| wanted.contains(n)) {
-                    wanted.extend(uses.iter().cloned());
-                }
-            }
-            if wanted.len() == before {
-                break;
-            }
         }
         let mut own = HashSet::new();
         for item in &body {
@@ -444,9 +461,15 @@ impl Joiner<'_> {
                 declared(d, &mut own);
             }
         }
-        for (names, _, start, item) in items {
+        let mut needs = Needs::default();
+        for (names, uses, start, item) in items {
+            if start {
+                needs.start.extend(names.iter().cloned());
+            }
             let is_fn = matches!(&item, ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Fn(_))));
-            if is_fn || ((start || names.iter().any(|n| wanted.contains(n))) && names.is_disjoint(&own)) {
+            let keep = is_fn || names.is_disjoint(&own);
+            needs.items.push((names, uses, is_fn));
+            if keep {
                 library.push(item);
             }
         }
@@ -457,7 +480,7 @@ impl Joiner<'_> {
         if let Some((span, why)) = program.error {
             return self.err(span, why);
         }
-        Ok(Joined { module, renamed })
+        Ok(Joined { module, renamed, needs })
     }
 }
 

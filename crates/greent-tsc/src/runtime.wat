@@ -4,6 +4,7 @@
   (import "wasi_snapshot_preview1" "clock_time_get" (func $rt_clock (param i32 i64 i32) (result i32)))
   (memory (export "memory") 1)
   (global $rt_pos (mut i32) (i32.const 1024))
+  (global $rt_fd (mut i32) (i32.const 1))
 
   ;; performance.now(): milliseconds as f64.
   (func $rt_now (result f64)
@@ -35,7 +36,7 @@
   (func $rt_flush
     (i32.store (i32.const 0) (i32.const 1024))
     (i32.store (i32.const 4) (i32.sub (global.get $rt_pos) (i32.const 1024)))
-    (drop (call $rt_fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+    (drop (call $rt_fd_write (global.get $rt_fd) (i32.const 0) (i32.const 1) (i32.const 8)))
     (global.set $rt_pos (i32.const 1024)))
 
   (func $rt_ch (param $c i32)

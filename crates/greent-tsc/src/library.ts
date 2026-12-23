@@ -1752,3 +1752,267 @@ function __Math_pow(x: number, y: number): number {
 function __subnormal(z: number, n: number): number {
   return z * __fromBits((1023 + n + 54) * 1048576, 0) * 5.55111512312578270212e-17;
 }
+
+// --- `console.log` of anything, as Node writes it, and `String(x)`.
+// `__kind(x)` is 0 null, 1 undefined, 2 a boolean, 3 a number, 4 a string,
+// 5 a function, 6 an array or a tuple, 7 another object.
+
+function __text(x: unknown): string {
+  if (typeof x === "string") return x;
+  if (typeof x === "number") return "" + x;
+  if (typeof x === "boolean") return x ? "true" : "false";
+  const kind = __kind(x);
+  if (kind < 2) return kind === 0 ? "null" : "undefined";
+  if (kind === 5) return "function () { [native code] }";
+  if (kind === 6) {
+    let s = "";
+    const n = __size(x);
+    for (let i = 0; i < n; i++) {
+      const v = __valueAt(x, i);
+      if (i > 0) s += ",";
+      if (__kind(v) > 1) s += __text(v);
+    }
+    return s;
+  }
+  const own = __ownText(x), name = __typeName(x);
+  return own !== null ? own : name === "Map" || name === "Set" ? "[object " + name + "]" : "[object Object]";
+}
+
+function __show(x: unknown): string { return typeof x === "string" ? x : __inspect(x); }
+
+class __Inspector {
+  // The objects around the one being written, and those found to contain
+  // themselves.
+  seen: unknown[] = [];
+  circular: unknown[] = [];
+  indent: number = 0;
+  depth: number = 0;
+
+  value(x: unknown, level: number): string {
+    if (typeof x === "string") return this.quoted(x);
+    if (typeof x === "number") return x === 0 && 1 / x < 0 ? "-0" : "" + x;
+    if (typeof x === "boolean") return x ? "true" : "false";
+    const kind = __kind(x);
+    if (kind === 0) return "null";
+    if (kind === 1) return "undefined";
+    if (kind === 5) return "[Function (anonymous)]";
+    if (this.seen.includes(x)) {
+      let i = this.circular.indexOf(x);
+      if (i < 0) i = this.circular.push(x) - 1;
+      return "[Circular *" + (i + 1) + "]";
+    }
+    return this.object(x, kind, level);
+  }
+
+  object(x: unknown, kind: number, level: number): string {
+    const name = __typeName(x), size = __size(x), out: string[] = [];
+    let open = "{", close = "}", base = "", isArray = false, numbers = true, more = false;
+    let table: unknown = null, items: unknown = null, hashes: unknown = null;
+    if (kind === 6) {
+      if (size === 0) return "[]";
+      open = "[";
+      close = "]";
+      isArray = true;
+    } else if (name === "Map" || name === "Set") {
+      table = __valueAt(x, 0);
+      const count = __valueAt(table, 4);
+      open = name + "(" + __text(count) + ") {";
+      if (count === 0) return open + "}";
+      hashes = __valueAt(table, 1);
+      if (name === "Map") items = __valueAt(x, 1);
+    } else if (this.isError(x)) {
+      base = "[" + this.errorText(x) + "]";
+    } else if (name !== "") open = name + " {";
+    const fields: number[] = [];
+    if (kind === 7 && table === null)
+      for (let i = 0; i < size; i++) {
+        const key = __keyAt(x, i);
+        if (key !== "" && !(base !== "" && (key === "name" || key === "message"))) fields.push(i);
+      }
+    if (kind === 7 && table === null && fields.length === 0) return base !== "" ? base : open + "}";
+    if (level > 2) return isArray ? "[Array]" : "[" + (name === "" ? "Object" : name) + "]";
+    this.seen.push(x);
+    this.depth = level;
+    this.indent += 2;
+    if (isArray) {
+      for (let i = 0; i < size && i < 100; i++) {
+        const v = __valueAt(x, i);
+        if (typeof v !== "number") numbers = false;
+        out.push(this.value(v, level + 1));
+      }
+      if (size > 100) { more = true; out.push(this.rest(size - 100)); }
+    } else if (table !== null) {
+      const keys = __valueAt(table, 0), n = __size(keys);
+      let left = 0;
+      for (let i = 0; i < n; i++) {
+        const hash = __valueAt(hashes, i);
+        if (typeof hash === "number" && hash < 0) continue;
+        if (out.length === 100) { left++; continue; }
+        const k = this.value(__valueAt(keys, i), level + 1);
+        out.push(items === null ? k : k + " => " + this.value(__valueAt(items, i), level + 1));
+      }
+      if (left > 0) out.push(this.rest(left));
+    } else {
+      for (const i of fields) out.push(this.key(__keyAt(x, i)) + ": " + this.value(__valueAt(x, i), level + 1));
+    }
+    this.indent -= 2;
+    this.seen.pop();
+    const at = this.circular.indexOf(x);
+    if (at >= 0) {
+      const ref = "<ref *" + (at + 1) + ">";
+      if (base === "") open = ref + " " + open; else base = ref + " " + base;
+    }
+    return this.joined(isArray && out.length > 6 ? this.grouped(out, more, numbers) : out, out.length, base, open, close, level);
+  }
+
+  rest(n: number): string { return "... " + n + " more item" + (n > 1 ? "s" : ""); }
+
+  isError(x: unknown): boolean { return x instanceof Error; }
+
+  errorText(x: unknown): string { return x instanceof Error ? x.toString() : ""; }
+
+  // On one line if it is short and not too deep.
+  joined(out: string[], entries: number, base: string, open: string, close: string, level: number): string {
+    const before = (base === "" ? "" : base + " ") + open;
+    if (this.depth - level < 3 && entries === out.length) {
+      let total = out.length + (out.length + this.indent + open.length + base.length + 10);
+      let fits = total + out.length <= 80;
+      for (const s of out) { total += s.length; if (s.includes("\n")) fits = false; }
+      if (fits && total <= 80 && !base.includes("\n")) return before + " " + out.join(", ") + " " + close;
+    }
+    const line = "\n" + " ".repeat(this.indent);
+    return before + line + "  " + out.join("," + line + "  ") + line + close;
+  }
+
+  // Many short elements in columns.
+  grouped(out: string[], more: boolean, numbers: boolean): string[] {
+    const n = more ? out.length - 1 : out.length;
+    let total = 0, longest = 0;
+    const sizes: number[] = [];
+    for (let i = 0; i < n; i++) { const w = __width(out[i]); sizes.push(w); total += w + 2; longest = Math.max(longest, w); }
+    const most = longest + 2;
+    if (!(most * 3 + this.indent < 80 && (total / most > 5 || longest <= 6))) return out;
+    const width = Math.max(most - 3 - Math.sqrt(most - total / out.length), 1);
+    const columns = Math.min(Math.round(Math.sqrt(2.5 * width * n) / width), Math.floor((80 - this.indent) / most), 12, 15);
+    if (columns <= 1) return out;
+    const widths: number[] = [], rows: string[] = [];
+    for (let i = 0; i < columns; i++) {
+      let w = 0;
+      for (let j = i; j < n; j += columns) w = Math.max(w, sizes[j]);
+      widths.push(w + 2);
+    }
+    for (let i = 0; i < n; i += columns) {
+      const last = Math.min(i + columns, n) - 1;
+      let row = "";
+      for (let j = i; j < last; j++) {
+        const to = widths[j - i] + out[j].length - sizes[j];
+        row += numbers ? (out[j] + ", ").padStart(to) : (out[j] + ", ").padEnd(to);
+      }
+      rows.push(row + (numbers ? out[last].padStart(widths[last - i] - 2) : out[last]));
+    }
+    if (more) rows.push(out[n]);
+    return rows;
+  }
+
+  key(s: string): string {
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      if (!(c === 95 || (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (i > 0 && c >= 48 && c <= 57))) return this.escaped(s, "'");
+    }
+    return s === "" ? "''" : s;
+  }
+
+  quoted(s: string): string {
+    if (s.length <= 16 || s.length <= 80 - this.indent - 4 || !s.includes("\n")) return this.escaped(s, __quoteOf(s));
+    // A long one goes on a line for each of its own.
+    const lines: string[] = [];
+    let from = 0;
+    while (from < s.length) {
+      const at = s.indexOf("\n", from), to = at < 0 ? s.length : at + 1;
+      const line = s.slice(from, to);
+      lines.push(this.escaped(line, __quoteOf(line)));
+      from = to;
+    }
+    return lines.join(" +\n" + " ".repeat(this.indent + 2));
+  }
+
+  escaped(s: string, quote: string): string {
+    let out = "", from = 0;
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      let to = "";
+      if (c === 92) to = "\\\\";
+      else if (c === quote.charCodeAt(0)) to = "\\" + quote;
+      else if (c === 10) to = "\\n";
+      else if (c === 9) to = "\\t";
+      else if (c === 13) to = "\\r";
+      else if (c === 8) to = "\\b";
+      else if (c === 12) to = "\\f";
+      else if (c < 32 || (c >= 127 && c < 160)) to = "\\x" + c.toString(16).toUpperCase().padStart(2, "0");
+      else if (c >= 0xD800 && c < 0xE000) {
+        if (c < 0xDC00 && i + 1 < s.length && s.charCodeAt(i + 1) >= 0xDC00 && s.charCodeAt(i + 1) < 0xE000) { i++; continue; }
+        to = "\\u" + c.toString(16).toUpperCase();
+      } else continue;
+      out += s.slice(from, i) + to;
+      from = i + 1;
+    }
+    return quote + out + s.slice(from) + quote;
+  }
+}
+
+function __quoteOf(s: string): string {
+  return !s.includes("'") ? "'" : !s.includes('"') ? '"' : !s.includes("`") && !s.includes("${") ? "`" : "'";
+}
+
+// The columns `s` takes on a terminal: two for each wide character.
+function __width(s: string): number {
+  let w = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0x300) { w++; continue; }
+    if (c >= 0xDC00 && c < 0xE000) continue;
+    if (c < 0x370 || (c >= 0x200B && c <= 0x200F) || (c >= 0x20D0 && c <= 0x20FF) || (c >= 0xFE00 && c <= 0xFE0F)) continue;
+    const wide = (c >= 0x1100 && c <= 0x115F) || (c >= 0x2E80 && c <= 0x3247 && c !== 0x303F) || (c >= 0x3250 && c <= 0x4DBF) || (c >= 0x4E00 && c <= 0xA4C6)
+      || (c >= 0xAC00 && c <= 0xD7A3) || (c >= 0xD800 && c < 0xDC00) || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFE30 && c <= 0xFE6B) || (c >= 0xFF01 && c <= 0xFF60) || (c >= 0xFFE0 && c <= 0xFFE6);
+    w += wide ? 2 : 1;
+  }
+  return w;
+}
+
+function __inspect(x: unknown): string { return new __Inspector().value(x, 0); }
+
+function __numberOf(x: unknown): number {
+  if (typeof x === "number") return x;
+  if (typeof x === "string") return __toNumber(x);
+  if (typeof x === "boolean") return x ? 1 : 0;
+  const kind = __kind(x);
+  return kind === 0 ? 0 : kind === 1 ? NaN : __toNumber(__text(x));
+}
+
+// The line that `console.log` writes for `args`, with `%d` and the like.
+function __format(...args: unknown[]): string {
+  let s = "", a = 0, last = 0;
+  const first = args.length > 0 ? args[0] : "";
+  if (typeof first === "string" && args.length > 1) {
+    for (let i = 0; i < first.length - 1; i++) {
+      if (first.charCodeAt(i) !== 37) continue;
+      i++;
+      const c = first.charAt(i);
+      if (c === "%") { s += first.slice(last, i); last = i + 1; continue; }
+      if (a + 1 === args.length || !"sdifoOc".includes(c)) continue;
+      a++;
+      const x = args[a];
+      let to = "";
+      if (c === "s") to = typeof x === "number" ? __inspect(x) : __kind(x) < 5 || __ownText(x) !== null ? __text(x) : new __Inspector().value(x, 2);
+      else if (c === "d") to = __inspect(__kind(x) > 5 ? NaN : __numberOf(x));
+      else if (c === "i") to = __inspect(__parseInt(__text(x)));
+      else if (c === "f") to = __inspect(__parseFloat(__text(x)));
+      else if (c !== "c") to = __inspect(x);
+      s += first.slice(last, i - 1) + to;
+      last = i + 1;
+    }
+    if (last > 0) { a++; s += first.slice(last); }
+  }
+  for (let i = a; i < args.length; i++) s += (i > 0 ? " " : "") + __show(args[i]);
+  return s;
+}

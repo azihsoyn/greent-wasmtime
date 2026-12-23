@@ -258,3 +258,15 @@ fn string_library_matches_node() {
 fn int_locals_match_node() {
     run("int-locals");
 }
+
+/// `console.log` of objects, arrays, maps and sets, and `unknown`.
+#[test]
+fn inspect_matches_node() {
+    run("inspect");
+}
+
+/// The same for random values, for where the lines break.
+#[test]
+fn inspect_random_matches_node() {
+    run("inspect-random");
+}

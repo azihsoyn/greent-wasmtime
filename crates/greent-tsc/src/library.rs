@@ -34,7 +34,7 @@ fn array_lit(items: &[ast::ExprOrSpread], span: Span) -> ast::Expr {
 impl<'a> Compiler<'a> {
     /// Calls library function `name` with the value on the stack, of type
     /// `ty`, and `args`.
-    fn library_call(&mut self, func: &mut Func, span: Span, name: &str, ty: Ty, args: Vec<ast::ExprOrSpread>, given: Option<&ast::TsTypeParamInstantiation>) -> R<Ty> {
+    pub(super) fn library_call(&mut self, func: &mut Func, span: Span, name: &str, ty: Ty, args: Vec<ast::ExprOrSpread>, given: Option<&ast::TsTypeParamInstantiation>) -> R<Ty> {
         func.scopes.push(HashMap::new());
         let this = format!("{SELF}{}", func.label_ids);
         func.label_ids += 1;
@@ -234,7 +234,7 @@ impl<'a> Compiler<'a> {
         let ty = self.expr(func, &c.args[0].expr)?;
         let object = match ty {
             Ty::Obj(_) => true,
-            Ty::Union(u) => self.members(u).iter().any(|m| matches!(m, Ty::Obj(_))),
+            Ty::Union(u) => self.members(u).iter().any(|m| matches!(m, Ty::Obj(_) | Ty::Any)),
             _ => false,
         };
         self.spec.identity |= object;

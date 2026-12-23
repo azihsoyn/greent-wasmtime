@@ -73,7 +73,7 @@ impl Compiler<'_> {
         Ty::Str
     }
 
-    fn lit_index(&mut self, units: Vec<u16>) -> usize {
+    pub(super) fn lit_index(&mut self, units: Vec<u16>) -> usize {
         match self.lits.iter().position(|u| *u == units) {
             Some(i) => i,
             None => {
@@ -124,10 +124,16 @@ impl Compiler<'_> {
                 let lit = self.lit_index(self.tn(ty).encode_utf16().collect());
                 func.emit(&format!("drop\ncall $lit{lit}"));
             }
+            Ty::Union(u) if self.members(u).contains(&Ty::Any) => {
+                self.library_call(func, span, "__text", ty, Vec::new(), None)?;
+            }
             Ty::Union(u) => self.union_to_string(func, span, u)?,
             Ty::Obj(c) if self.classes[c].methods.contains_key("toString") => {
                 let got = self.accessor(func, span, ty, "toString", Vec::new())?;
                 self.coerce(func, span, Ty::Str, got)?;
+            }
+            Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_) | Ty::Any => {
+                self.library_call(func, span, "__text", ty, Vec::new(), None)?;
             }
             t => return self.err(span, format!("{} cannot be turned into a string yet", self.tn(t))),
         }
