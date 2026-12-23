@@ -6,7 +6,7 @@ Decisions about greent's direction, newest first, with their reasons and where t
 
 - **Decision**: A TypeScript program that uses threads gets shared types for all its structs and arrays, and runs on the shared GC heap. A program without threads keeps unshared types, as today.
 - **Why**: Shared types themselves had no measurable cost. With everything shared, there is no split between objects that can be passed to another thread and objects that cannot, and nothing to convert when passing one.
-- **What is lost**: On the shared GC heap, Richards takes about 30% longer on one thread, because the code writes references to the stack and reads them back at each place where a collection can stop the thread. Reducing that is separate work.
+- **What is lost**: On the shared GC heap, Richards takes about 30% longer on one thread, because the code writes references to the stack and reads them back at each place where a collection can stop the thread. Reducing that is separate work. (Later the same day: about 4%, with `wasmtime-cold-safepoints.patch`, docs/en/17.)
 - **Details**: [19](19-typescript-compiler.md)
 
 ## 2026-12-18 Builds with LLVM use its code from the second run on

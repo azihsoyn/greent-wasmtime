@@ -298,4 +298,8 @@ apply . wasmtime-thread-select.patch
 # next iteration needs the value too, it cuts outside the loop
 # (GREENT_CRANELIFT_REGALLOC_TRIM=0 turns it off).
 apply . cranelift-regalloc-trim.patch
+# A GC safepoint site is a branch that a collection patches in, to a cold block
+# that spills and reloads the references live across it
+# (GREENT_CRANELIFT_COLD_SITES=0 turns it off).
+apply . wasmtime-cold-safepoints.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
