@@ -284,8 +284,8 @@ impl Infer {
     /// where the program declares no such name.
     fn give(&mut self, name: &str, member: &str, args: &[ast::ExprOrSpread]) {
         // These take values of any type.
-        const ANY_VALUE: [&str; 12] =
-            ["Map", "Set", "WeakMap", "WeakSet", "WeakRef", "Promise", "Object", "JSON", "console", "structuredClone", "Reflect", "Array"];
+        const ANY_VALUE: [&str; 13] =
+            ["Map", "Set", "WeakMap", "WeakSet", "WeakRef", "Promise", "Object", "JSON", "console", "structuredClone", "Reflect", "Array", "Proxy"];
         if ANY_VALUE.contains(&name) && (name, member) != ("Array", "from") {
             return;
         }
@@ -1066,6 +1066,11 @@ impl Infer {
                     return just(UNDEF);
                 }
                 args.0.iter().for_each(|a| self.escape(a));
+                if let ("Reflect", "set" | "deleteProperty" | "defineProperty", Some(to)) = (&*i.sym, name, args.0.first()) {
+                    self.keyed(to);
+                    self.write_all();
+                    return just(BOOL);
+                }
                 if let ("Object", "assign" | "defineProperty" | "defineProperties", Some(to)) = (&*i.sym, name, args.0.first()) {
                     if self.keyed(to) {
                         return to.clone();
@@ -1591,6 +1596,12 @@ impl Infer {
                 if let Some(c) = class {
                     self.construct(c, args);
                     return Set { class: Some(c), ..Set::default() };
+                }
+                if matches!(bare(&n.callee), ast::Expr::Ident(i) if &*i.sym == "Proxy") {
+                    // The traps use keys that are not known.
+                    if let Some(target) = args.0.first() {
+                        self.keyed(target);
+                    }
                 }
                 args.0.iter().for_each(|a| self.escape(a));
                 just(ANY)

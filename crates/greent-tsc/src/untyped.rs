@@ -51,6 +51,8 @@ pub(super) struct Added {
     pub(super) by_name: bool,
     /// Whether these can be methods of arrays, strings and numbers.
     pub(super) on_values: bool,
+    /// Whether the program needs `reflect.ts`.
+    pub(super) reflects: bool,
     /// New functions, with the names that they show.
     pub(super) names: Vec<(String, String)>,
 }
@@ -63,6 +65,7 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     files.iter().for_each(|f| f.visit_with(&mut own));
     let mut extended = Extended(HashSet::new());
     files.iter_mut().for_each(super::prototypes::classes);
+    let reflects = super::reflect::rewrite(files);
     super::mixins::forward(files);
     super::templates::keep_raw(files);
     super::class_values::statics(files);
@@ -88,7 +91,7 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     if let Some(f) = files.first_mut() {
         f.extend(shapes);
     }
-    Added { taken: plainer.this.at, by_name: types.infer.by_name, on_values: types.infer.on_values, names }
+    Added { taken: plainer.this.at, by_name: types.infer.by_name, on_values: types.infer.on_values, reflects, names }
 }
 
 /// The names of the `var`s of `stmts`, a file of JavaScript, which are at its

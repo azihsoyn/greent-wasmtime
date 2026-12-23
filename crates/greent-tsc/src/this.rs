@@ -92,8 +92,10 @@ impl Visit for Uses {
         s.visit_children_with(self);
     }
     fn visit_call_expr(&mut self, c: &ast::CallExpr) {
-        if ["assign", "create", "setPrototypeOf"].iter().any(|n| super::is_member(&c.callee, "Object", n)) {
+        if ["assign", "create", "setPrototypeOf", "defineProperty", "defineProperties"].iter().any(|n| super::is_member(&c.callee, "Object", n)) {
             c.args.iter().for_each(|a| self.copies(&a.expr));
+            // Another object is the `this` of the methods of these.
+            self.others |= !super::is_member(&c.callee, "Object", "assign") && c.args.iter().any(|a| matches!(super::strip(&a.expr), ast::Expr::Object(_)));
         }
         self.keys |= ["keys", "entries", "getOwnPropertyNames"].iter().any(|n| super::is_member(&c.callee, "Object", n));
         c.visit_children_with(self);

@@ -578,8 +578,8 @@ impl Joiner<'_> {
 
     /// Adds the types to the files of JavaScript, and simplifies them as
     /// `parse` does the others.
-    fn typed(&self, scripts: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<String>>, renamed: &[(String, String)]) -> R<(bool, bool, bool, Vec<(String, String)>)> {
-        let super::untyped::Added { taken, by_name, on_values, names } = super::untyped::add_types(scripts, outside);
+    fn typed(&self, scripts: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<String>>, renamed: &[(String, String)]) -> R<(bool, bool, bool, bool, Vec<(String, String)>)> {
+        let super::untyped::Added { taken, by_name, on_values, reflects, names } = super::untyped::add_types(scripts, outside);
         if !taken.is_empty() {
             let mut functions = self.functions.borrow_mut();
             let mut names = Vec::new();
@@ -624,7 +624,7 @@ impl Joiner<'_> {
         }
         match simpler.error.take().or(generators.error.take()) {
             Some((span, why)) => self.err(span, why),
-            None => Ok((by_name, on_values, values, names)),
+            None => Ok((by_name, on_values, values, reflects, names)),
         }
     }
 
@@ -712,7 +712,7 @@ impl Joiner<'_> {
             let mut outside = Idents::default();
             body.iter().for_each(|i| i.visit_with(&mut outside));
             let typed = self.files.iter().any(|f| !f.javascript && !f.built_in);
-            let (by_name, on_values, values, names) = self.typed(&mut scripts, typed.then_some(&outside.0), &renamed)?;
+            let (by_name, on_values, values, reflects, names) = self.typed(&mut scripts, typed.then_some(&outside.0), &renamed)?;
             renamed.splice(0..0, names);
             if values {
                 replaced = &super::class_values::ASKED;
@@ -741,6 +741,9 @@ impl Joiner<'_> {
                 let cases: String = methods.iter().enumerate().map(case).collect();
                 let none = "function __methodNamed(x: any, key: string): unknown {";
                 library_text = library_text.replacen(none, &format!("{none} const of: any = x; switch (key) {{{cases} }}"), 1);
+            }
+            if reflects {
+                library_text = super::reflect::library(&library_text);
             }
             let primitives = super::primitives::defined(&scripts);
             if !primitives.is_empty() {
