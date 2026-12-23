@@ -857,7 +857,7 @@ Three more changes make hashset's loops nearly the same as LLVM's. With all four
 
 | hashset | N2 (17 runners) | V3 (3 runners) |
 | --- | ---: | ---: |
-| values moved back to a register outside the loop (see below) | −0.93 ± 0.04 | +0.75 ± 0.41 |
+| values moved back to a register outside the loop (added on 2026-12-23, see below) | −0.93 ± 0.04 | +0.75 ± 0.41 |
 | the last uses of a loop variable before its next value | −0.64 ± 0.05 | +6.47 ± 0.41 |
 | `x \| constant` and the like kept in a register instead of computed again in the loop | −0.06 ± 0.03 | +5.03 ± 0.32 |
 
@@ -886,7 +886,9 @@ Sightglass on 20 arm64 GitHub runners. Change in run time where greent really pu
 - On x86_64 (4 runners) there was no clear effect, so it stays as it was.
 - The code from LLVM is placed the same way. That was not measured separately.
 
-## Moving a value back to a register outside the loop (not kept, 2026-12-22)
+## Moving a value back to a register outside the loop (2026-12-22, added on 2026-12-23)
+
+`patches/cranelift-regalloc-trim.patch`, `GREENT_CRANELIFT_REGALLOC_TRIM` (`=0` turns it off).
 
 When Cranelift's register allocator (regalloc2) splits a value's live range, it cuts the parts after the last use and before the first one off into a range of their own, which may get another register. If the last use is inside a loop and the value is needed again in the next iteration, this puts a `mov`, or a spill and a reload, into every iteration. The inner loop of a sieve compiled by Ayu had 9 instructions, some of them moving values between registers; cutting outside the loop instead leaves 7.
 
@@ -904,7 +906,22 @@ Three forms, on arm64 and x86_64 GitHub runners. Change in run time on N2 (%, 9 
 - On V3 (one runner each) hash3 is 2.5% faster with the third form, but hashset is 2 to 3% slower with all three. The mean changes by +0.26, −0.04 and +0.12%.
 - On x86_64 (8 runners each) the mean of the third form is −0.06 ± 0.22%.
 - java-navier-stokes is slower with the third form even though none of its innermost loops got longer. Why was not found.
-- No form makes the suite faster and each makes some programs slower, so none was adopted. The prototype is `exp/trim-outside-loops.patch` on the `exp-runtimes` branch.
+- No form made the suite faster and each made some programs slower, so none was adopted at first. The prototype is `exp/trim-outside-loops.patch` on the `exp-runtimes` branch.
+
+### Added after measuring again (2026-12-23)
+
+The third form was measured again on all 29 programs, on top of the changes made since (the order of instructions per CPU, the placement of small functions, the skipped `select`s). Change in run time (%, over 8 code positions, ± is the standard error between runners):
+
+| | N2 (18 runners) | V3 (2 runners) |
+| --- | ---: | ---: |
+| hashset | −1.08 ± 0.05 | −1.15 ± 1.01 |
+| hash3 | −0.67 ± 0.02 | −2.47 ± 0.04 |
+| java-navier-stokes | +1.06 ± 0.07 | −0.56 ± 0.08 |
+| mean of 29 programs | −0.07 ± 0.01 | −0.11 ± 0.02 |
+
+- The other 26 programs change by at most 0.25% on N2. So it is now on, for two programs that get faster and one that gets slower.
+- On N2, all the added time of java-navier-stokes is in one loop (sampled on 4 runners). The loop has 46 instructions instead of 48: two reloads are gone, and the chain of floating-point operations is the same. It is slower in all 8 code positions. Why is not known; the N2 runners have no hardware counters.
+- Compiling QuickJS and StarlingMonkey, which have very large functions, takes as long as before (within 0.4%). QuickJS's code is 0.5% smaller.
 
 ## A multiply by 2^k + 1 as one add (arm64, 2026-12-22)
 

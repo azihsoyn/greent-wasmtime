@@ -294,4 +294,8 @@ apply . wasmtime-schedule-for.patch
 # A jump that passes a constant to a block that only holds `select`s on its
 # parameters skips the block (GREENT_CRANELIFT_THREAD_SELECT=0 turns it off).
 apply . wasmtime-thread-select.patch
+# When the register allocator splits a value's live range in a loop where the
+# next iteration needs the value too, it cuts outside the loop
+# (GREENT_CRANELIFT_REGALLOC_TRIM=0 turns it off).
+apply . cranelift-regalloc-trim.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
