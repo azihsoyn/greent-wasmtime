@@ -898,31 +898,33 @@ impl<'a> Compiler<'a> {
                     func.narrow.extend(narrow_no);
                 }
             }
-            S::While(w) => self.lp(func, None, Some(&w.test), None, &w.body, None)?,
+            S::While(w) => self.lp(func, None, Some(&w.test), None, &w.body, None, &[])?,
             S::For(f) => {
                 func.scopes.push(HashMap::new());
+                // The cells of `let` variables that closures capture: each
+                // pass has its own, which starts with the last one's value.
+                let mut fresh = Vec::new();
                 match &f.init {
                     Some(ast::VarDeclOrExpr::VarDecl(v)) => {
-                        for d in &v.decls {
-                            if let ast::Pat::Ident(b) = &d.name {
-                                if func.captured.contains(&*b.id.sym) {
-                                    return self.err(
-                                        b.span(),
-                                        format!("a closure captures the loop variable `{}`; copy it into a `const` in the body", b.id.sym),
-                                    );
-                                }
-                            }
+                        self.stmt(func, &S::Decl(ast::Decl::Var(v.clone())))?;
+                        if v.kind == ast::VarDeclKind::Let {
+                            fresh = func.scopes.last().unwrap().values().filter_map(|(cell, _, slot)| match slot {
+                                Slot::Boxed(b) => Some((cell.clone(), *b)),
+                                _ => None,
+                            }).collect();
+                            fresh.sort();
                         }
-                        self.stmt(func, &S::Decl(ast::Decl::Var(v.clone())))?
                     }
                     Some(ast::VarDeclOrExpr::Expr(e)) => self.effect(func, e)?,
                     None => {}
                 }
                 let counter = self.string_counter(func, f);
-                self.lp(func, None, f.test.as_deref(), f.update.as_deref(), &f.body, counter)?;
+                // What closures in the initializer captured is not the first pass's.
+                renew_cells(func, &fresh);
+                self.lp(func, None, f.test.as_deref(), f.update.as_deref(), &f.body, counter, &fresh)?;
                 func.scopes.pop();
             }
-            S::DoWhile(d) => self.lp(func, Some(&d.test), None, None, &d.body, None)?,
+            S::DoWhile(d) => self.lp(func, Some(&d.test), None, None, &d.body, None, &[])?,
             S::Break(b) => {
                 if b.label.is_some() {
                     return self.err(b.span, "labels are not supported yet");
@@ -950,7 +952,8 @@ impl<'a> Compiler<'a> {
     }
 
     /// A loop: `test` before each pass (`while`, `for`) or `post_test` after
-    /// it (`do`), then `update` after the body and after `continue`.
+    /// it (`do`), then `update` after the body and after `continue`. The
+    /// cells in `fresh` are replaced by copies before `update`.
     fn lp(
         &mut self,
         func: &mut Func,
@@ -959,6 +962,7 @@ impl<'a> Compiler<'a> {
         update: Option<&ast::Expr>,
         body: &ast::Stmt,
         counter: Option<Counter>,
+        fresh: &[(String, usize)],
     ) -> R<()> {
         let at = func.code.len();
         func.loops.push(LoopReads { at, reads: Vec::new(), counter: None, test: None });
@@ -992,6 +996,7 @@ impl<'a> Compiler<'a> {
             let body = &func.code[body_at..];
             !strings::assigns(body, &c.var) && !strings::assigns(body, &c.string)
         });
+        renew_cells(func, fresh);
         match (update, &counter) {
             // 0 <= i < s.length <= MAX_LENGTH, so `i + 1` fits an i32.
             (Some(_), Some(c)) => func.emit(&format!("local.get {v}\ni32.const 1\ni32.add\nlocal.set {v}", v = c.var)),
@@ -2119,6 +2124,13 @@ impl Compiler<'_> {
     }
 }
 
+/// Replaces each cell (a local and its type `$B{n}`) by a copy.
+fn renew_cells(func: &mut Func, cells: &[(String, usize)]) {
+    for (cell, b) in cells {
+        func.emit(&format!("local.get {cell}\nstruct.get $B{b} 0\nstruct.new $B{b}\nlocal.set {cell}"));
+    }
+}
+
 fn is_str_lit(e: &ast::Expr) -> bool {
     matches!(e, ast::Expr::Lit(ast::Lit::Str(_)))
 }
@@ -2284,10 +2296,6 @@ mod tests {
             "assigning string to a variable narrowed to number",
         );
         fails("function f(u: number | string): number { return u + 1; }", "`+` on");
-        fails(
-            "function f(): number { const fs: (() => number)[] = []; for (let i = 0; i < 3; i++) fs.push(() => i); return 0; }",
-            "a closure captures the loop variable `i`",
-        );
     }
 
     #[test]

@@ -124,3 +124,9 @@ fn generic_classes_match_node() {
 fn console_log_matches_node() {
     run("console");
 }
+
+/// Closures that capture a `for` loop's variables: each pass has its own.
+#[test]
+fn loop_closures_match_node() {
+    run("loop-closures");
+}
