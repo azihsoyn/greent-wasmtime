@@ -1,0 +1,10 @@
+<20> true 2147483667
+<20>20 shadowed true -Infinity
+x1.5 true 3
+y2 false 3
+y2 false 3
+6.5 2;4; a;
+box 21 pair 1 b string s null
+true true false
+false
+a box a box no box

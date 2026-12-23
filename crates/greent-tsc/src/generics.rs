@@ -5,7 +5,8 @@
 //!
 //! Every class is declared before anything is compiled, so an instance of a
 //! generic class that is first met later is kept for the next compile
-//! (`Spec::class_instances`).
+//! (`Spec::class_instances`). Instances of generic methods are too: each is
+//! one more method of its class, which subclasses inherit and override.
 
 use std::collections::HashMap;
 
@@ -158,8 +159,41 @@ impl<'a> Compiler<'a> {
     /// declaring it if it is new.
     pub(super) fn instance(&mut self, func: &mut Func, c: &ast::CallExpr, name: &str, span: Span) -> R<String> {
         let f: &'a ast::Function = self.generics[name];
+        let args = self.type_args(func, c, f, name, span, HashMap::new())?;
+        let env = Self::type_params(f).into_iter().zip(args.iter().copied()).collect();
+        let key = (name.to_string(), args);
+        let idx = match self.instances.iter().position(|i| *i == key) {
+            Some(i) => i,
+            None => {
+                self.instances.push(key);
+                self.instances.len() - 1
+            }
+        };
+        let inst = format!("{name}__g{idx}");
+        if !self.fns.contains_key(&inst) {
+            self.type_env.borrow_mut().push(env);
+            let sig = self.signature(f);
+            self.type_env.borrow_mut().pop();
+            self.fns.insert(inst.clone(), sig?);
+        }
+        Ok(inst)
+    }
+
+    /// The type arguments of call `c` of `f`, given or inferred. `env` is
+    /// what the type parameters around `f` stand for.
+    fn type_args(
+        &mut self,
+        func: &mut Func,
+        c: &ast::CallExpr,
+        f: &'a ast::Function,
+        name: &str,
+        span: Span,
+        mut env: HashMap<String, Ty>,
+    ) -> R<Vec<Ty>> {
         let tps = Self::type_params(f);
-        let mut env: HashMap<String, Ty> = HashMap::new();
+        for p in &tps {
+            env.remove(p);
+        }
         if let Some(ta) = &c.type_args {
             if ta.params.len() != tps.len() {
                 return self.err(span, format!("`{name}` takes {} type argument{}", tps.len(), if tps.len() == 1 { "" } else { "s" }));
@@ -181,22 +215,102 @@ impl<'a> Compiler<'a> {
                 Some(t) => args.push(*t),
             }
         }
-        let key = (name.to_string(), args);
-        let idx = match self.instances.iter().position(|i| *i == key) {
-            Some(i) => i,
-            None => {
-                self.instances.push(key);
-                self.instances.len() - 1
+        Ok(args)
+    }
+
+    /// Adds the instances that earlier compiles met of method `name`, which
+    /// class `id` declares with type parameters.
+    pub(super) fn declare_generic_method(
+        &self,
+        id: usize,
+        m: &ast::ClassMethod,
+        name: &str,
+        methods: &mut HashMap<String, (Sig, usize)>,
+        generic: &mut HashMap<String, (usize, usize)>,
+    ) -> R<()> {
+        let tps = Self::type_params(&m.function);
+        let root = match generic.get(name) {
+            Some(&(_, def)) if def == id => return self.err(m.span, format!("`{name}` is declared twice")),
+            Some(&(root, def)) => {
+                if self.method_decl(def, name).is_some_and(|f| Self::type_params(f).len() != tps.len()) {
+                    return self.err(m.span, format!("`{name}` overrides a method with another signature"));
+                }
+                root
             }
+            None if methods.contains_key(name) => {
+                return self.err(m.span, format!("`{name}` overrides a method with another signature"));
+            }
+            None => id,
         };
-        let inst = format!("{name}__g{idx}");
-        if !self.fns.contains_key(&inst) {
+        generic.insert(name.to_string(), (root, id));
+        for (inst, env) in self.method_envs(id, root, name, &tps) {
             self.type_env.borrow_mut().push(env);
-            let sig = self.signature(f);
+            let sig = self.signature(&m.function);
             self.type_env.borrow_mut().pop();
-            self.fns.insert(inst.clone(), sig?);
+            let mut sig = sig?;
+            self.int_params(&format!("{}.{inst}", self.classes[root].name), &mut sig.params);
+            if methods.get(&inst).is_some_and(|(old, _)| *old != sig) {
+                return self.err(m.span, format!("`{name}` overrides a method with another signature"));
+            }
+            methods.insert(inst, (sig, id));
         }
-        Ok(inst)
+        Ok(())
+    }
+
+    /// The instances of method `name`, first declared by class `root`: their
+    /// names, and what the type parameters in class `id`'s version stand for.
+    fn method_envs(&self, id: usize, root: usize, name: &str, tps: &[String]) -> Vec<(String, HashMap<String, Ty>)> {
+        let root = &self.classes[root].name;
+        let all = self.spec.method_instances.iter().enumerate();
+        all.filter(|(_, (c, m, _))| c == root && m == name)
+            .map(|(i, (_, _, keys))| {
+                let mut env = self.classes[id].env.clone();
+                env.extend(tps.iter().cloned().zip(keys.iter().map(|k| self.key_ty(k))));
+                (format!("{name}__g{i}"), env)
+            })
+            .collect()
+    }
+
+    /// The versions to compile of method `name` that class `id` declares:
+    /// itself, or its instances.
+    pub(super) fn method_versions(&self, id: usize, name: &str) -> Vec<(String, HashMap<String, Ty>)> {
+        match self.classes[id].generic_methods.get(name) {
+            Some(&(root, _)) => {
+                let tps = Self::type_params(self.method_decl(id, name).expect("declares it"));
+                self.method_envs(id, root, name, &tps)
+            }
+            None => vec![(name.to_string(), self.classes[id].env.clone())],
+        }
+    }
+
+    /// The name in the source of a method or of an instance of one.
+    pub(super) fn method_base<'n>(&'n self, name: &'n str) -> &'n str {
+        let i = name.rsplit_once("__g").and_then(|(_, i)| i.parse::<usize>().ok());
+        match i.and_then(|i| self.spec.method_instances.get(i)) {
+            Some((_, base, _)) if name.starts_with(&**base) => base,
+            _ => name,
+        }
+    }
+
+    /// The method that call `c` calls on class `cid`: `m`, or the instance of
+    /// it with the type arguments given or inferred.
+    pub(super) fn method_called(&mut self, func: &mut Func, c: &ast::CallExpr, cid: usize, m: &ast::IdentName) -> R<String> {
+        let name = m.sym.to_string();
+        let Some(&(root, def)) = self.classes[cid].generic_methods.get(&name) else { return Ok(name) };
+        let f = self.method_decl(def, &name).expect("declares it");
+        let args = self.type_args(func, c, f, &name, m.span, self.classes[def].env.clone())?;
+        let key = (self.classes[root].name.clone(), name, args.iter().map(|t| self.ty_key(*t)).collect::<Vec<_>>());
+        if let Some(i) = self.spec.method_instances.iter().position(|k| *k == key) {
+            return Ok(format!("{}__g{i}", key.1));
+        }
+        if self.spec.method_instances.len() >= MAX_CLASS_INSTANCES {
+            return self.err(m.span, format!("`{}` needs more than {MAX_CLASS_INSTANCES} instances of generic methods", m.sym));
+        }
+        let mut new = self.new_methods.borrow_mut();
+        if !new.contains(&key) {
+            new.push(key);
+        }
+        self.err(m.span, format!("a new instance of `{}`", m.sym))
     }
 
     /// What the arguments of `new` say of `decl`'s type parameters. Without a

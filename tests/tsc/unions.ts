@@ -46,3 +46,23 @@ function pick(flag: boolean): number | string {
 const a = pick(true);
 const b = pick(false);
 console.log(typeof a === "number" && a + 1 === 2, typeof b !== "number" && b.length === 3);
+
+// Tests that follow each other narrow what the ones before left.
+class P1 { a: number = 1; }
+class P2 { b: string = "b"; }
+function chain(x: P1 | P2 | number | string | null): string {
+  if (x instanceof P1) return `P1 ${x.a}`;
+  if (x === null) return "null";
+  if (typeof x !== "number" && !(x instanceof P2)) return "string " + x;
+  if (typeof x === "number") return `number ${x + 0.5}`;
+  return "P2 " + x.b;
+}
+console.log(chain(new P1()), chain(null), chain("s"), chain(1), chain(new P2()));
+function inner(x: P1 | number | string | boolean): string {
+  if (typeof x !== "string") {
+    if (typeof x !== "boolean") { return x instanceof P1 ? `${x.a}` : `${x * 2}`; }
+    return x ? "yes" : "no";
+  }
+  return x + "!";
+}
+console.log(inner(new P1()), inner(4), inner(true), inner("s"));
