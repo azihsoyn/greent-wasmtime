@@ -127,12 +127,48 @@ impl<'a> Compiler<'a> {
                 return Ok(unknown);
             }
             ast::MemberProp::Computed(c) if !matches!(strip(&c.expr), ast::Expr::Lit(ast::Lit::Str(_))) => {
-                return self.library_call(func, span, "__indexed", obj, vec![arg((*c.expr).clone())], None);
+                return self.any_element(func, span, &c.expr, obj);
             }
             _ => {}
         }
         let Some(key) = super::records::key_of(prop, span) else { return self.err(span, "this property is not supported yet") };
         self.library_call(func, span, "__property", obj, vec![arg(key)], None)
+    }
+
+    /// `x[key]` for the `x` of any type on the stack. That of an array is
+    /// read by one function (`views.rs`), others in the library.
+    fn any_element(&mut self, func: &mut Func, span: Span, key: &ast::Expr, obj: Ty) -> R<Ty> {
+        let unknown = self.unknown();
+        self.impure(func);
+        self.coerce(func, span, unknown, obj)?;
+        let n = func.label_ids;
+        func.label_ids += 1;
+        func.scopes.push(Default::default());
+        let (x, i) = (format!("%x{n}"), format!("%i{n}"));
+        self.bind_local(func, &x, unknown);
+        let got = self.expr(func, key)?;
+        let number = matches!(got, Ty::Num | Ty::Int);
+        if got == Ty::Int {
+            func.emit("f64.convert_i32_s");
+        } else if !number {
+            self.coerce(func, span, unknown, got)?;
+        }
+        self.bind_local(func, &i, if number { Ty::Num } else { unknown });
+        let (x_at, i_at) = (func.local(&x).expect("just bound").0, func.local(&i).expect("just bound").0);
+        self.views = true;
+        let found = func.temp(Ty::Bool);
+        if number {
+            func.emit(&format!("local.get {x_at}\nlocal.get {i_at}\ncall $v_at"));
+        } else {
+            func.emit(&format!("local.get {i_at}\nref.test (ref $Num)\nif (result anyref i32)\nlocal.get {x_at}\nlocal.get {i_at}\nref.cast (ref $Num)\nstruct.get $Num 0\ncall $v_at\nelse\nref.null none\ni32.const 0\nend"));
+        }
+        let v = func.temp(unknown);
+        func.emit(&format!("local.set {found}\nlocal.set {v}\nlocal.get {found}\nif (result anyref)\nlocal.get {v}\nelse"));
+        self.expr(func, &ident(&x))?;
+        let r = self.library_call(func, span, "__indexed", unknown, vec![arg(ident(&i))], None);
+        func.emit("end");
+        func.scopes.pop();
+        r
     }
 
     /// Whether `c` is a class of the program that says nothing of `name`
@@ -638,7 +674,7 @@ impl<'a> Compiler<'a> {
     fn any_member_func(&mut self, name: &str, n: usize) -> R<String> {
         let shown = format!("dm_{name}_{n}");
         let (mut func, params) = self.piece(&shown, n);
-        let mask = self.class_number();
+        self.views = true;
         func.raw_locals.push(("$id".into(), "i32".into()));
         let mut has = Vec::new();
         // The field that is read or stored, of the classes that have it.
@@ -662,8 +698,12 @@ impl<'a> Compiler<'a> {
                 _ => {}
             }
         }
+        if name == "get.length" {
+            func.emit("local.get $p_x\nref.test (ref $S)\nif\nlocal.get $p_x\nref.cast (ref $S)\nstruct.get $S 0\nf64.convert_i32_s\nstruct.new $Num\nreturn\nend");
+            func.emit("local.get $p_x\ncall $v_length\nlocal.tee $id\ni32.const 0\ni32.ge_s\nif\nlocal.get $id\nf64.convert_i32_s\nstruct.new $Num\nreturn\nend");
+        }
         if !has.is_empty() || !fields.is_empty() || !without.is_empty() || !values.is_empty() {
-            func.emit(&format!("local.get $p_x\nref.test (ref $O)\nif\nlocal.get $p_x\nref.cast (ref $O)\nstruct.get $O 0{mask}\nlocal.set $id"));
+            func.emit("local.get $p_x\ncall $o_id\nlocal.tee $id\ni32.const 0\ni32.ge_s\nif");
             for (c, method) in has {
                 func.emit(&format!("local.get $id\ni32.const {c}\ni32.eq\nif"));
                 if n > 0 && matches!(name, "__put" | "__remove") {
@@ -773,6 +813,7 @@ impl<'a> Compiler<'a> {
         func.emit(&format!("local.get $p_x\nref.cast {}", self.wt(ty)));
         self.bind_local(&mut func, "%o", ty);
         let (known, rest) = match name {
+            "push" if n != LIST => (vec![e; n], false),
             "push" | "unshift" => (Vec::new(), true),
             "splice" => (vec![Ty::Num, Ty::Num], n > 2),
             "fill" => (vec![e, Ty::Num, Ty::Num], false),
@@ -854,14 +895,13 @@ impl<'a> Compiler<'a> {
             let _ = writeln!(out, "local.get $x{pass} call $v_none_{n})");
         }
         if d.puts {
-            let mask = self.class_number().replace('\n', " ");
             let _ = writeln!(out, "(func $v_put (param $x anyref) (param $i i32) (param $v anyref)\n(local $id i32)");
             let mut arrays: Vec<usize> = (super::typed::STORES.len()..super::typed::STORES.len() + d.arrays_put).collect();
             arrays.sort_by_key(|k| Ty::Arr(*k) != self.array(self.unknown()));
             for k in arrays {
                 let _ = writeln!(out, "(if {} (then (call $v_put_A{k} (local.get $x) (local.get $i) (local.get $v)) (return)))", test(k));
             }
-            let _ = writeln!(out, "local.get $x ref.cast (ref $O) struct.get $O 0{mask} local.set $id");
+            let _ = writeln!(out, "(local.set $id (call $o_id (local.get $x)))");
             Self::by_number(&mut out, d.classes_put, "(local.get $id)", &mut |c| format!("(call $v_put_{c} (local.get $x) (local.get $i) (local.get $v)) (return)"));
             out.push_str("unreachable)\n");
         }
