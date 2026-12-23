@@ -187,6 +187,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module) -> R<String> {
             accesses: RefCell::new(BTreeSet::new()),
             adapters: RefCell::new(BTreeSet::new()),
             library: BTreeSet::new(),
+            hashes: false,
         };
         let out = c.module(module);
         c.spec.flows.extend(c.new_flows.take());
@@ -238,6 +239,8 @@ struct Spec {
     /// to), and the object types that literals make (`objects.rs`).
     flows: BTreeSet<(String, String)>,
     made: BTreeSet<String>,
+    /// Whether objects are keys of a Map or Set, so each needs a hash.
+    identity: bool,
 }
 
 /// What a test proved about an integer variable: its value is in lo..=hi.
@@ -315,6 +318,8 @@ struct Compiler<'a> {
     /// functions that are called.
     adapters: RefCell<BTreeSet<(usize, usize)>>,
     library: BTreeSet<String>,
+    /// Whether `__hash` is used (`Compiler::hash`).
+    hashes: bool,
     spec: Spec,
 }
 
@@ -599,6 +604,7 @@ impl<'a> Compiler<'a> {
         }
         out.push_str(&self.access_funcs()?);
         out.push_str(&self.adapter_funcs());
+        out.push_str(&self.hash_funcs());
         out.push_str(&self.array_helpers());
         out.push_str(&self.string_runtime());
         out.push_str(&self.closure_funcs());
@@ -1293,6 +1299,36 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// `o.x = v` where `x` is a setter.
+    fn set_accessor(&mut self, func: &mut Func, a: &ast::AssignExpr, m: &ast::MemberExpr, keep: bool) -> R<Option<Ty>> {
+        let ast::MemberProp::Ident(p) = &m.prop else { return Ok(None) };
+        let set = format!("set.{}", p.sym);
+        if !self.classes.iter().any(|c| c.methods.contains_key(&set)) {
+            return Ok(None);
+        }
+        let ty = self.aside(func, &m.obj)?.0;
+        if !matches!(ty, Ty::Obj(c) if self.classes[c].methods.contains_key(&set)) {
+            return Ok(None);
+        }
+        if keep {
+            return self.err(a.span, "the value of assigning a setter cannot be used yet");
+        }
+        let value = match a.op.to_update() {
+            None => a.right.clone(),
+            // `o.x += v` reads `o` twice.
+            Some(_) if runs_code(&m.obj) => return self.err(a.span, "this assignment to a setter is not supported yet"),
+            Some(op) => Box::new(ast::Expr::Bin(ast::BinExpr {
+                span: a.span,
+                op,
+                left: Box::new(ast::Expr::Member(m.clone())),
+                right: a.right.clone(),
+            })),
+        };
+        self.expr(func, &m.obj)?;
+        self.accessor(func, a.span, ty, &set, vec![ast::ExprOrSpread { spread: None, expr: value }])?;
+        Ok(Some(Ty::Void))
+    }
+
     fn assign(&mut self, func: &mut Func, a: &ast::AssignExpr, keep: bool) -> R<Ty> {
         use ast::AssignOp as A;
         match a.op {
@@ -1304,6 +1340,11 @@ impl<'a> Compiler<'a> {
         if let (A::Assign, false, ast::Expr::Member(m)) = (a.op, keep, assign_target(a)) {
             if matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "length") && matches!(self.aside(func, &m.obj)?.0, Ty::Arr(_)) {
                 return self.set_length(func, &m, &a.right).map(|()| Ty::Void);
+            }
+        }
+        if let ast::Expr::Member(m) = assign_target(a) {
+            if let Some(ty) = self.set_accessor(func, a, &m, keep)? {
+                return Ok(ty);
             }
         }
         let before = func.code.len();
@@ -2148,6 +2189,13 @@ impl<'a> Compiler<'a> {
         };
         if is_member(&c.callee, "String", "fromCharCode") {
             return self.from_char_code(func, c);
+        }
+        if is_member(&c.callee, "console", "log") {
+            self.console_log(func, c)?;
+            return Ok(Ty::Void);
+        }
+        if matches!(&**callee, ast::Expr::Ident(i) if &*i.sym == "__hash") {
+            return self.hash(func, c);
         }
         if let Some(ty) = self.array_static(func, c)? {
             return Ok(ty);

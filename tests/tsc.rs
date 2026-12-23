@@ -216,3 +216,15 @@ fn destructuring_matches_node() {
 fn class_members_match_node() {
     run("class-members");
 }
+
+/// A library function that uses a class the program does not name.
+#[test]
+fn reduce_matches_node() {
+    run("reduce");
+}
+
+/// Map and Set, tuples, getters and setters.
+#[test]
+fn map_set_match_node() {
+    run("map-set");
+}

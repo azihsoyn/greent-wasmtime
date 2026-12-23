@@ -200,6 +200,47 @@ impl<'a> Compiler<'a> {
         r
     }
 
+    /// `__hash(x)`: a number from 0 up that is the same for equal keys.
+    /// Arrays and functions all have the same.
+    pub(super) fn hash(&mut self, func: &mut Func, c: &ast::CallExpr) -> R<Ty> {
+        let ty = self.expr(func, &c.args[0].expr)?;
+        let object = match ty {
+            Ty::Obj(_) => true,
+            Ty::Union(u) => self.members(u).iter().any(|m| matches!(m, Ty::Obj(_))),
+            _ => false,
+        };
+        self.spec.identity |= object;
+        match ty {
+            Ty::Int => func.emit("f64.convert_i32_s\ncall $hash_num"),
+            Ty::Num => func.emit("call $hash_num"),
+            Ty::Bool => {}
+            Ty::Str => func.emit("call $hash_str"),
+            Ty::Obj(_) => func.emit("call $hash_obj"),
+            Ty::Union(_) => func.emit("call $hash_any"),
+            _ => func.emit("drop\ni32.const 1"),
+        }
+        self.hashes = true;
+        Ok(Ty::Int)
+    }
+
+    /// The functions that `hash` calls.
+    pub(super) fn hash_funcs(&self) -> String {
+        if !self.hashes {
+            return String::new();
+        }
+        let mut out = String::from(HASHES);
+        let unions = !self.unions.borrow().is_empty();
+        if self.spec.identity {
+            let bits = self.class_bits();
+            out.push_str(&HASH_OBJ.replace("BITS", &bits.to_string()).replace("CLASS", &((1u32 << bits) - 1).to_string()));
+        }
+        if unions {
+            let object = "(if (ref.test (ref $O) (local.get $v)) (then (return (call $hash_obj (ref.cast (ref $O) (local.get $v))))))";
+            out.push_str(&HASH_ANY.replace("OBJECT", if self.spec.identity { object } else { "" }));
+        }
+        out
+    }
+
     /// `[a, ...b]` of type `Ty::Arr(k)`.
     pub(super) fn spread_lit(&mut self, func: &mut Func, a: &ast::ArrayLit, k: usize) -> R<()> {
         self.impure(func);
@@ -322,3 +363,51 @@ impl<'a> Compiler<'a> {
         self.library_call(func, m.span, "__array_setLength", ty, vec![arg(n.clone())], None).map(drop)
     }
 }
+
+const HASHES: &str = r#"
+(func $hash_num (param $x f64) (result i32)
+  (local $b i64)
+  (if (f64.ne (local.get $x) (local.get $x)) (then (return (i32.const 2))))
+  ;; -0 is the same key as 0.
+  (local.set $b (i64.reinterpret_f64 (f64.add (local.get $x) (f64.const 0))))
+  (local.set $b (i64.mul (i64.xor (local.get $b) (i64.shr_u (local.get $b) (i64.const 32))) (i64.const 0x9E3779B97F4A7C15)))
+  ;; The low bits, which the index takes, need the high ones of the product.
+  (i32.and (i32.wrap_i64 (i64.xor (local.get $b) (i64.shr_u (local.get $b) (i64.const 29)))) (i32.const 0x3FFFFFFF)))
+(func $hash_str (param $s (ref null $S)) (result i32)
+  (local $u (ref null $U)) (local $i i32) (local $n i32) (local $h i32)
+  (local.set $n (struct.get $S 0 (local.get $s)))
+  (local.set $u (call $str_flat (local.get $s)))
+  (block (loop
+    (br_if 1 (i32.ge_u (local.get $i) (local.get $n)))
+    (local.set $h (i32.mul (i32.xor (local.get $h) (array.get_u $U (local.get $u) (local.get $i))) (i32.const 0x01000193)))
+    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+    (br 0)))
+  (local.set $h (i32.mul (i32.xor (local.get $h) (i32.shr_u (local.get $h) (i32.const 15))) (i32.const 0x9E3779B1)))
+  (i32.shr_u (local.get $h) (i32.const 2)))
+"#;
+
+const HASH_OBJ: &str = r#"
+(global $identities (mut i32) (i32.const 0))
+(func $hash_obj (param $o (ref null $O)) (result i32)
+  (local $h i32)
+  (if (ref.is_null (local.get $o)) (then (return (i32.const 3))))
+  (local.set $h (i32.shr_u (struct.get $O 0 (local.get $o)) (i32.const BITS)))
+  (if (i32.eqz (local.get $h))
+    (then
+      (block (loop
+        (global.set $identities (i32.add (global.get $identities) (i32.const 0x9E3779B1)))
+        (local.set $h (i32.shr_u (global.get $identities) (i32.const BITS)))
+        (br_if 0 (i32.eqz (local.get $h)))))
+      (struct.set $O 0 (local.get $o)
+        (i32.or (i32.and (struct.get $O 0 (local.get $o)) (i32.const CLASS)) (i32.shl (local.get $h) (i32.const BITS))))))
+  (i32.shr_u (local.get $h) (i32.const 1)))
+"#;
+
+const HASH_ANY: &str = r#"
+(func $hash_any (param $v anyref) (result i32)
+  (if (ref.test (ref $Num) (local.get $v)) (then (return (call $hash_num (struct.get $Num 0 (ref.cast (ref $Num) (local.get $v)))))))
+  (if (ref.test (ref $S) (local.get $v)) (then (return (call $hash_str (ref.cast (ref $S) (local.get $v))))))
+  (if (ref.test (ref i31) (local.get $v)) (then (return (i31.get_s (ref.cast (ref i31) (local.get $v))))))
+  OBJECT
+  (i32.const 1))
+"#;

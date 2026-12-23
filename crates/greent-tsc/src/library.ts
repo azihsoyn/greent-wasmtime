@@ -291,3 +291,217 @@ function __element<T>(a: T[], i: number): T | undefined {
 function __enum_name(values: number[], names: string[], value: number): string {
   return names[values.indexOf(value)];
 }
+
+// What `for...of`, spreads and `Array.from` go through. The compiler calls
+// `__iterate` of what they are given.
+class __Iterator<T> {
+  __more(): boolean { return false; }
+  __value(): T { throw new Error("no value"); }
+  __iterate(): __Iterator<T> { return this; }
+  next(): IteratorResult<T> {
+    if (this.__more()) return { done: false, value: this.__value() };
+    return { done: true, value: undefined };
+  }
+}
+
+type IteratorResult<T> = { done: false; value: T } | { done: true; value: undefined };
+
+function __collect<T>(it: __Iterator<T>): T[] {
+  const out: T[] = [];
+  while (it.__more()) out.push(it.__value());
+  return out;
+}
+
+// The keys of a Map or Set in the order they were added, and a hash index
+// into them. A removed key stays, with hash -1, until the table is replaced
+// by one without holes; iterators then follow `next`.
+class __Table<K> {
+  keys: K[] = [];
+  hashes: number[] = [];
+  index: number[];
+  mask: number;
+  size: number = 0;
+  next: __Table<K> | null = null;
+  cleared: boolean = false;
+  constructor(capacity: number) {
+    this.index = new Array<number>(capacity);
+    this.mask = capacity - 1;
+  }
+  find(key: K, hash: number): number {
+    const index = this.index, hashes = this.hashes, keys = this.keys, mask = this.mask;
+    let i = hash & mask;
+    while (true) {
+      const e = index[i] - 1;
+      if (e < 0) return -1;
+      if (hashes[e] === hash) {
+        const k = keys[e];
+        if (k === key || (k !== k && key !== key)) return e;
+      }
+      i = (i + 1) & mask;
+    }
+  }
+  add(key: K, hash: number): void {
+    const index = this.index, mask = this.mask;
+    this.keys.push(key);
+    this.hashes.push(hash);
+    let i = hash & mask;
+    while (index[i] !== 0) i = (i + 1) & mask;
+    index[i] = this.keys.length;
+    this.size++;
+  }
+  full(): boolean { return this.keys.length * 2 >= this.index.length; }
+  // A table with room for more, without the holes.
+  packed(): __Table<K> {
+    let capacity = 8;
+    while (capacity < this.size * 4) capacity *= 2;
+    const to = new __Table<K>(capacity);
+    const keys = this.keys, hashes = this.hashes;
+    for (let i = 0; i < keys.length; i++) if (hashes[i] >= 0) to.add(keys[i], hashes[i]);
+    this.next = to;
+    return to;
+  }
+}
+
+class __TableIterator<K, T> extends __Iterator<T> {
+  table: __Table<K>;
+  at: number = 0;
+  constructor(table: __Table<K>) {
+    super();
+    this.table = table;
+  }
+  // Moves to the next key that is there; it is number `at - 1`.
+  __more(): boolean {
+    let t = this.table;
+    while (true) {
+      const n = t.next;
+      if (n === null) break;
+      let at = 0;
+      if (!t.cleared) for (let i = 0; i < this.at; i++) if (t.hashes[i] >= 0) at++;
+      this.at = at;
+      this.table = n;
+      t = n;
+    }
+    const hashes = t.hashes;
+    let i = this.at;
+    while (i < hashes.length && hashes[i] < 0) i++;
+    if (i >= hashes.length) { this.at = i; return false; }
+    this.at = i + 1;
+    return true;
+  }
+}
+
+class __Keys<K> extends __TableIterator<K, K> {
+  __value(): K { return this.table.keys[this.at - 1]; }
+}
+
+class __KeyPairs<K> extends __TableIterator<K, [K, K]> {
+  __value(): [K, K] { const k = this.table.keys[this.at - 1]; return [k, k]; }
+}
+
+class __Values<K, V> extends __TableIterator<K, V> {
+  map: Map<K, V>;
+  constructor(map: Map<K, V>) { super(map.table); this.map = map; }
+  __value(): V { return this.map.items[this.at - 1]; }
+}
+
+class __Entries<K, V> extends __TableIterator<K, [K, V]> {
+  map: Map<K, V>;
+  constructor(map: Map<K, V>) { super(map.table); this.map = map; }
+  __value(): [K, V] { return [this.table.keys[this.at - 1], this.map.items[this.at - 1]]; }
+}
+
+class Map<K, V> {
+  table: __Table<K> = new __Table<K>(8);
+  items: V[] = [];
+  constructor(entries?: [K, V][] | null) {
+    if (entries) for (const [k, v] of entries) this.set(k, v);
+  }
+  get size(): number { return this.table.size; }
+  get(key: K): V | undefined {
+    const e = this.table.find(key, __hash(key));
+    return e < 0 ? undefined : this.items[e];
+  }
+  has(key: K): boolean { return this.table.find(key, __hash(key)) >= 0; }
+  set(key: K, value: V): Map<K, V> {
+    const hash = __hash(key);
+    const e = this.table.find(key, hash);
+    if (e >= 0) { this.items[e] = value; return this; }
+    if (this.table.full()) this.pack();
+    this.table.add(key, hash);
+    this.items.push(value);
+    return this;
+  }
+  delete(key: K): boolean {
+    const e = this.table.find(key, __hash(key));
+    if (e < 0) return false;
+    this.table.hashes[e] = -1;
+    this.table.size--;
+    if (this.items.length > this.table.size * 4 + 32) this.pack();
+    return true;
+  }
+  clear(): void {
+    const t = this.table;
+    t.cleared = true;
+    t.next = this.table = new __Table<K>(8);
+    this.items = [];
+  }
+  pack(): void {
+    const from = this.table, old = this.items;
+    this.table = from.packed();
+    const items: V[] = [];
+    for (let i = 0; i < old.length; i++) if (from.hashes[i] >= 0) items.push(old[i]);
+    this.items = items;
+  }
+  forEach(f: (value: V, key: K, map: Map<K, V>) => void): void {
+    const it = new __Keys<K>(this.table);
+    while (it.__more()) f(this.items[it.at - 1], it.__value(), this);
+  }
+  keys(): __Iterator<K> { return new __Keys<K>(this.table); }
+  values(): __Iterator<V> { return new __Values<K, V>(this); }
+  entries(): __Iterator<[K, V]> { return new __Entries<K, V>(this); }
+  __iterate(): __Iterator<[K, V]> { return new __Entries<K, V>(this); }
+}
+
+class Set<T> {
+  table: __Table<T> = new __Table<T>(8);
+  constructor(values?: T[] | null) {
+    if (values) for (const v of values) this.add(v);
+  }
+  get size(): number { return this.table.size; }
+  has(value: T): boolean { return this.table.find(value, __hash(value)) >= 0; }
+  add(value: T): Set<T> {
+    const hash = __hash(value);
+    if (this.table.find(value, hash) >= 0) return this;
+    if (this.table.full()) this.table = this.table.packed();
+    this.table.add(value, hash);
+    return this;
+  }
+  delete(value: T): boolean {
+    const t = this.table;
+    const e = t.find(value, __hash(value));
+    if (e < 0) return false;
+    t.hashes[e] = -1;
+    t.size--;
+    if (t.keys.length > t.size * 4 + 32) this.table = t.packed();
+    return true;
+  }
+  clear(): void {
+    const t = this.table;
+    t.cleared = true;
+    t.next = this.table = new __Table<T>(8);
+  }
+  forEach(f: (value: T, key: T, set: Set<T>) => void): void {
+    const it = new __Keys<T>(this.table);
+    while (it.__more()) { const v = it.__value(); f(v, v, this); }
+  }
+  keys(): __Iterator<T> { return new __Keys<T>(this.table); }
+  values(): __Iterator<T> { return new __Keys<T>(this.table); }
+  entries(): __Iterator<[T, T]> { return new __KeyPairs<T>(this.table); }
+  __iterate(): __Iterator<T> { return new __Keys<T>(this.table); }
+}
+
+type ReadonlyMap<K, V> = Map<K, V>;
+type ReadonlySet<T> = Set<T>;
+type IterableIterator<T> = __Iterator<T>;
+type MapIterator<T> = __Iterator<T>;
+type SetIterator<T> = __Iterator<T>;

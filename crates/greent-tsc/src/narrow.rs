@@ -190,11 +190,11 @@ impl<'a> Compiler<'a> {
     }
 
     fn member_after(&self, func: &Func, so_far: &[(String, Ty)], m: &ast::MemberExpr) -> Option<(String, Ty)> {
-        let ast::MemberProp::Ident(p) = &m.prop else { return None };
+        let name = super::objects::field_name(&m.prop)?;
         let (key, ty) = self.path_after(func, so_far, &m.obj)?;
         let Ty::Obj(c) = known(func, so_far, &key).unwrap_or(ty) else { return None };
-        let (_, ty) = self.field(c, &p.sym)?;
-        Some((format!("{key}.{}", p.sym), ty))
+        let (_, ty) = self.field(c, &name)?;
+        Some((format!("{key}.{name}"), ty))
     }
 
     /// `e` as the union it was declared with, whatever narrowed it, and the

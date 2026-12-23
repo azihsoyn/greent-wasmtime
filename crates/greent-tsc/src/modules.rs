@@ -408,11 +408,45 @@ impl Joiner<'_> {
         for (id, names) in used.iter().enumerate() {
             wanted.extend(names.iter().filter(|n| !meanings[id].contains_key(*n)).cloned());
         }
+        // An array's method `m` may call the library's functions `__array_m...`.
+        let mut props = Props::default();
+        body.iter().for_each(|i| i.visit_with(&mut props));
+        let mut items: Vec<(HashSet<String>, HashSet<String>, bool, ast::ModuleItem)> = Vec::new();
         for item in self.parse("library.ts", LIBRARY.into())?.body {
             let ast::ModuleItem::Stmt(ast::Stmt::Decl(d)) = &item else { continue };
-            let mut names = HashSet::new();
+            let (mut names, mut uses) = (HashSet::new(), Idents::default());
             declared(d, &mut names);
-            if matches!(d, ast::Decl::Fn(_)) || names.iter().any(|n| wanted.contains(n)) {
+            item.visit_with(&mut uses);
+            let called = |n: &String| match n.strip_prefix("__array_") {
+                Some(m) => props.0.iter().any(|p| m.starts_with(p.as_str())),
+                None => n.starts_with("__"),
+            };
+            let is_fn = matches!(d, ast::Decl::Fn(_));
+            let start = names.iter().any(|n| wanted.contains(n) || (is_fn && called(n)));
+            items.push((names, uses.0, start, item));
+        }
+        // And what those use.
+        let mut wanted: HashSet<String> = items.iter().filter(|i| i.2).flat_map(|i| i.1.iter().cloned()).collect();
+        loop {
+            let before = wanted.len();
+            for (names, uses, ..) in &items {
+                if names.iter().any(|n| wanted.contains(n)) {
+                    wanted.extend(uses.iter().cloned());
+                }
+            }
+            if wanted.len() == before {
+                break;
+            }
+        }
+        let mut own = HashSet::new();
+        for item in &body {
+            if let ast::ModuleItem::Stmt(ast::Stmt::Decl(d)) = item {
+                declared(d, &mut own);
+            }
+        }
+        for (names, _, start, item) in items {
+            let is_fn = matches!(&item, ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Fn(_))));
+            if is_fn || ((start || names.iter().any(|n| wanted.contains(n))) && names.is_disjoint(&own)) {
                 library.push(item);
             }
         }
@@ -424,6 +458,16 @@ impl Joiner<'_> {
             return self.err(span, why);
         }
         Ok(Joined { module, renamed })
+    }
+}
+
+/// The names of properties.
+#[derive(Default)]
+struct Props(HashSet<String>);
+
+impl Visit for Props {
+    fn visit_ident_name(&mut self, i: &ast::IdentName) {
+        self.0.insert(i.sym.to_string());
     }
 }
 
