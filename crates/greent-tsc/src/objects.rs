@@ -974,9 +974,11 @@ impl<'a> Compiler<'a> {
                     };
                     let Some(name) = name else { return self.err(p.span(), "a field needs a plain name") };
                     let ty = if ty == Ty::Int { Ty::Num } else { ty };
-                    if ty.nullish() || ty == Ty::Void {
+                    if ty == Ty::Void {
                         return self.err(p.span(), format!("`{name}` needs a type: give the object one"));
                     }
+                    // `null` alone does not say what else the field can hold.
+                    let ty = if ty.nullish() { self.unknown() } else { ty };
                     add(Member { name, ty, literals: Vec::new() }, false, self);
                 }
             }

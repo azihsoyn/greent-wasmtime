@@ -21,6 +21,14 @@ impl<'a> Compiler<'a> {
     /// Calls of the functions below, by the names `library.ts` has for them;
     /// `None` for anything else.
     pub(super) fn view_call(&mut self, func: &mut Func, c: &ast::CallExpr, name: &str) -> R<Option<Ty>> {
+        if name == "__isRecord" {
+            // Whether it is a record as `JSON.parse` makes them.
+            let unknown = self.unknown();
+            let record = self.record(c.span, unknown)?;
+            self.expr_hint(func, &c.args[0].expr, Some(unknown))?;
+            self.test_any(func, &[record]);
+            return Ok(Some(Ty::Bool));
+        }
         let (f, ret) = match name {
             // 0 null, 1 undefined, 2 a boolean, 3 a number, 4 a string,
             // 5 a function, 6 an array or tuple, 7 any other object.
@@ -31,6 +39,8 @@ impl<'a> Compiler<'a> {
             "__valueAt" => ("$v_value", self.unknown()),
             // Its own `toString()`, or null.
             "__ownText" => ("$v_text", self.union_of(vec![Ty::Str, Ty::Null])),
+            // What its `toJSON()` gives, or itself.
+            "__ownJson" => ("$v_json", self.unknown()),
             _ => return Ok(None),
         };
         self.impure(func);
@@ -175,6 +185,17 @@ impl<'a> Compiler<'a> {
             _ => String::new(),
         });
         out.push_str("))\n(ref.null none))\n");
+
+        out.push_str("(func $v_json (param $v anyref) (result anyref)\n(local $id i32)\n(if (ref.test (ref $O) (local.get $v)) (then\n");
+        out.push_str(&id);
+        Self::by_number(&mut out, count, "(local.get $id)", &mut |c| match self.classes[c].methods.get("toJSON") {
+            Some((sig, d)) if sig.params.is_empty() && sig.ret != Ty::Void => {
+                let to = unions::to_union_code(sig.ret).replace('\n', " ");
+                format!("(return (call $m_{}_toJSON (ref.cast (ref ${}) (local.get $v))) {to})", self.classes[*d].name, self.cname(*d))
+            }
+            _ => String::new(),
+        });
+        out.push_str("))\n(local.get $v))\n");
         out
     }
 }

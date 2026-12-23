@@ -62,7 +62,7 @@ impl Compiler<'_> {
 
     /// A string literal: made on its first use, then kept in a global.
     pub(super) fn string_lit(&mut self, func: &mut Func, s: &ast::Str) -> Ty {
-        let units: Vec<u16> = s.value.to_string_lossy().encode_utf16().collect();
+        let units: Vec<u16> = s.value.to_ill_formed_utf16().collect();
         self.string_units(func, units)
     }
 
@@ -87,7 +87,7 @@ impl Compiler<'_> {
     /// `"a" + "b"`: one literal then, made once.
     pub(super) fn const_string(e: &ast::Expr) -> Option<Vec<u16>> {
         match e {
-            ast::Expr::Lit(ast::Lit::Str(s)) => Some(s.value.to_string_lossy().encode_utf16().collect()),
+            ast::Expr::Lit(ast::Lit::Str(s)) => Some(s.value.to_ill_formed_utf16().collect()),
             ast::Expr::Paren(p) => Self::const_string(&p.expr),
             ast::Expr::Bin(b) if b.op == ast::BinaryOp::Add => {
                 let mut units = Self::const_string(&b.left)?;
@@ -145,7 +145,7 @@ impl Compiler<'_> {
         let mut first = true;
         for (i, q) in t.quasis.iter().enumerate() {
             let units: Vec<u16> = match &q.cooked {
-                Some(c) => c.to_string_lossy().encode_utf16().collect(),
+                Some(c) => c.to_ill_formed_utf16().collect(),
                 None => return self.err(q.span, "an invalid escape in a template"),
             };
             if !units.is_empty() || (first && t.exprs.is_empty()) {

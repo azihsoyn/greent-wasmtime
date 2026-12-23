@@ -276,3 +276,9 @@ fn inspect_random_matches_node() {
 fn records_match_node() {
     run("records");
 }
+
+/// `JSON.parse` and `JSON.stringify`, `any`, and `unknown` as other types.
+#[test]
+fn json_matches_node() {
+    run("json");
+}

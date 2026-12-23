@@ -97,7 +97,7 @@ impl<'a> Compiler<'a> {
         want == got
             || (want.numeric() && got.numeric())
             || match (want, got) {
-                (Ty::Obj(_) | Ty::Arr(_), Ty::Null) => true,
+                (Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_), Ty::Null) => true,
                 (Ty::Obj(a), Ty::Obj(b)) => self.subclass(b, a) || self.conforms(a, b),
                 (Ty::Union(u), g) => self.in_union(u, g),
                 (Ty::Any, Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_)) => true,
@@ -134,7 +134,7 @@ impl<'a> Compiler<'a> {
                 K::TsVoidKeyword => Ok(Ty::Void),
                 K::TsNullKeyword => Ok(Ty::Null),
                 K::TsUndefinedKeyword => Ok(Ty::Undef),
-                K::TsUnknownKeyword => Ok(self.unknown()),
+                K::TsUnknownKeyword | K::TsAnyKeyword => Ok(self.unknown()),
                 K::TsObjectKeyword => Ok(Ty::Any),
                 _ => self.err(k.span, unsupported),
             },
@@ -762,6 +762,16 @@ impl<'a> Compiler<'a> {
     /// An expression whose type may come from where it goes: array literals,
     /// closures and `new` of a generic class.
     pub(super) fn expr_hint(&mut self, func: &mut Func, e: &ast::Expr, hint: Option<Ty>) -> R<Ty> {
+        let ty = self.expr_hinted(func, e, hint)?;
+        // An i32's store must see that this can be any number.
+        if hint == Some(Ty::Int) && self.is_unknown(ty) {
+            self.take(func, Ty::Num);
+            return Ok(Ty::Num);
+        }
+        Ok(ty)
+    }
+
+    fn expr_hinted(&mut self, func: &mut Func, e: &ast::Expr, hint: Option<Ty>) -> R<Ty> {
         match super::strip(e) {
             ast::Expr::Cond(c) => return self.conditional(func, c, hint),
             ast::Expr::Bin(b) if matches!(b.op, ast::BinaryOp::LogicalOr | ast::BinaryOp::LogicalAnd | ast::BinaryOp::NullishCoalescing) => {
@@ -950,6 +960,10 @@ impl<'a> Compiler<'a> {
             return self.err(m.prop.span(), format!("`{}` has no field `{name}`", self.classes[c].shown));
         }
         match (obj, &m.prop) {
+            (t, _) if self.is_unknown(t) => {
+                let Some(key) = super::records::key_of(&m.prop, m.span) else { return self.err(m.span, "this property is not supported yet") };
+                self.library_call(func, m.span, "__property", obj, vec![super::records::arg(key)], None)
+            }
             (Ty::Obj(c), ast::MemberProp::Computed(_)) if Self::dynamic_key(m) => self.field_by_key(func, m, c, missing),
             (Ty::Arr(k), ast::MemberProp::Computed(c)) if matches!(missing, Missing::Undefined | Missing::False | Missing::Flag) => {
                 let v = func.temp(obj);
