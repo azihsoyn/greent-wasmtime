@@ -330,3 +330,9 @@ fn async_iteration_matches_node() {
 fn async_patterns_match_node() {
     run("async-patterns");
 }
+
+/// Loop counters and parameters that are kept as integers, up to the ends of int32.
+#[test]
+fn counters_match_node() {
+    run("counters");
+}

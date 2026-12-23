@@ -38,6 +38,7 @@ greent-tsc is written in Rust and parses with swc, so it can be built into green
 ## How it works
 
 - A `number` is an f64. A function without side effects also gets an integer version, in which a `number` that only ever holds integers is an i32. When an addition, subtraction or multiplication overflows or gives -0, the integer version throws and the caller runs the f64 version from the start. Without side effects, running it again gives the same answer.
+- In functions with side effects too, the counter of a `for` loop stays an i32 if the test compares it with an int32 (`counters.rs`). When a step goes past int32 the test must be false, so the loop ends there. Parameters are i32s until a call that passes another number is found (those of functions used as values are f64s). An index such as `a[y * w + x]` is computed exactly, in i64
 - A class is a WasmGC struct whose first field is an i32 class index. A method with one implementation is called directly; with several, the call compares the class index, does `ref.cast` and calls.
 - A closure is a struct holding a function number and the captured variables. A call is a `call_indirect` through a table of functions. This is faster than holding a function reference and calling it with `call_ref`, and the struct can become shared without the functions becoming shared.
 - `switch` jumps once with `br_table` when its cases are integers close together, and otherwise compares from the top. `for...of` goes over arrays and strings by index, and over other things with their iterator
