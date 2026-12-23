@@ -590,6 +590,13 @@ impl Visit for Idents {
     fn visit_ident(&mut self, i: &ast::Ident) {
         self.0.insert(i.sym.to_string());
     }
+
+    // `Date.now` does not need the class.
+    fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
+        if !matches!((&*m.obj, &m.prop), (ast::Expr::Ident(o), ast::MemberProp::Ident(p)) if &*o.sym == "Date" && &*p.sym == "now") {
+            m.visit_children_with(self);
+        }
+    }
 }
 
 /// Every `a.b`, in expressions and types.

@@ -1920,6 +1920,7 @@ class __Inspector {
     const name = __typeName(x), size = __size(x), out: string[] = [];
     let open = "{", close = "}", base = "", isArray = false, numbers = true, more = false;
     if (name === "RegExp") return __ownText(x) ?? "";
+    if (name === "Date") return __text(__ownJson(x) ?? "Invalid Date");
     if (name === "RegExpMatchArray") {
       const groups = __valueAt(x, 0), index = __valueAt(x, 1), n = __size(groups);
       if (level > 2) return "[Array]";
@@ -4440,4 +4441,340 @@ function __uncaughtValue(e: unknown): void {
   else if (typeof e === "number") console.error("Uncaught " + e);
   else console.error("Uncaught exception (not an Error)");
   __wasi_proc_exit(1);
+}
+
+// --- `Date`. The local time is UTC.
+
+// The days from 1970-01-01 to the first of month `m` (0 is January) of `y`.
+function __monthStart(y: number, m: number): number {
+  y += Math.floor(m / 12);
+  m -= Math.floor(m / 12) * 12;
+  // Years that start in March, so that a leap day is the last one.
+  const year = m < 2 ? y - 1 : y, month = m < 2 ? m + 10 : m - 2;
+  const era = Math.floor(year / 400), inEra = year - era * 400;
+  return era * 146097 + inEra * 365 + Math.floor(inEra / 4) - Math.floor(inEra / 100) + Math.floor((153 * month + 2) / 5) - 719468;
+}
+
+// The date of a day, as `(year * 12 + month) * 32 + day`.
+function __civil(days: number): number {
+  const z = days + 719468, era = Math.floor(z / 146097), day = z - era * 146097;
+  const y = Math.floor((day - Math.floor(day / 1460) + Math.floor(day / 36524) - Math.floor(day / 146096)) / 365);
+  const inYear = day - (365 * y + Math.floor(y / 4) - Math.floor(y / 100));
+  const m = Math.floor((5 * inYear + 2) / 153), d = inYear - Math.floor((153 * m + 2) / 5) + 1;
+  return ((y + era * 400) * 12 + m + 2) * 32 + d;
+}
+
+function __timeClip(t: number): number { return Math.abs(t) <= 8.64e15 ? Math.trunc(t) + 0 : NaN; }
+
+function __timeOf(y: number, m: number, d: number, h: number, min: number, s: number, ms: number): number {
+  const sum = y + m + d + h + min + s + ms;
+  if (sum - sum !== 0) return NaN;
+  const days = __monthStart(Math.trunc(y), Math.trunc(m)) + Math.trunc(d) - 1;
+  return days * 86400000 + (Math.trunc(h) * 3600000 + Math.trunc(min) * 60000 + Math.trunc(s) * 1000 + Math.trunc(ms));
+}
+
+// 0 to 99 are years of the 20th century.
+function __fullYear(y: number): number {
+  const n = Math.trunc(y);
+  return n >= 0 && n <= 99 ? 1900 + n : y;
+}
+
+function __Date_UTC(y: number, m: number = 0, d: number = 1, h: number = 0, min: number = 0, s: number = 0, ms: number = 0): number {
+  return __timeClip(__timeOf(__fullYear(y), m, d, h, min, s, ms));
+}
+
+// The digits of `s` from `i`, `n` of them, as a number; -1 if they are not.
+function __dateDigits(s: string, i: number, n: number): number {
+  let v = 0;
+  if (i + n > s.length) return -1;
+  for (let k = i; k < i + n; k++) {
+    const c = s.charCodeAt(k);
+    if (c < 48 || c > 57) return -1;
+    v = v * 10 + c - 48;
+  }
+  return v;
+}
+
+function __Date_parse(s: string): number {
+  const t = __parseIso(s);
+  return __timeClip(t === Infinity ? __parseDate(s) : t);
+}
+
+// `2020-01-02T03:04:05.678Z`; Infinity if `s` is not written so.
+function __parseIso(s: string): number {
+  let i = 0, y = 0, m = 1, d = 1, h = 0, min = 0, sec = 0, ms = 0, zone = 0;
+  const sign = s.charCodeAt(0);
+  if (sign === 43 || sign === 45) {
+    y = __dateDigits(s, 1, 6);
+    if (y < 0) return Infinity;
+    if (sign === 45 && y === 0) return NaN;
+    if (sign === 45) y = -y;
+    i = 7;
+  } else {
+    y = __dateDigits(s, 0, 4);
+    if (y < 0) return Infinity;
+    i = 4;
+  }
+  if (s.charCodeAt(i) === 45) {
+    m = __dateDigits(s, i + 1, 2);
+    if (m < 0) return Infinity;
+    i += 3;
+    if (s.charCodeAt(i) === 45) {
+      d = __dateDigits(s, i + 1, 2);
+      if (d < 0) return Infinity;
+      i += 3;
+    }
+  }
+  if (i < s.length) {
+    const t = s.charCodeAt(i);
+    if (t !== 84 && t !== 116 && t !== 32) return Infinity;
+    h = __dateDigits(s, i + 1, 2);
+    min = __dateDigits(s, i + 4, 2);
+    if (h < 0 || min < 0 || s.charCodeAt(i + 3) !== 58) return Infinity;
+    i += 6;
+    if (s.charCodeAt(i) === 58) {
+      sec = __dateDigits(s, i + 1, 2);
+      if (sec < 0) return Infinity;
+      i += 3;
+      if (s.charCodeAt(i) === 46) {
+        const from = ++i;
+        let unit = 100;
+        while (i < s.length && __dateDigits(s, i, 1) >= 0) {
+          ms += Math.floor(__dateDigits(s, i++, 1) * unit);
+          unit = unit > 1 ? unit / 10 : 0;
+        }
+        if (i === from) return Infinity;
+      }
+    }
+    const z = s.charCodeAt(i);
+    if (z === 90 || z === 122) i++;
+    else if (z === 43 || z === 45) {
+      const zh = __dateDigits(s, i + 1, 2), zm = __dateDigits(s, i + 4, 2);
+      if (zh < 0 || zm < 0 || s.charCodeAt(i + 3) !== 58) return Infinity;
+      if (zh > 23 || zm > 59) return NaN;
+      zone = (zh * 60 + zm) * (z === 43 ? 1 : -1);
+      i += 6;
+    }
+    if (i !== s.length) return Infinity;
+  }
+  if (m < 1 || m > 12 || d < 1 || d > 31 || h > 24 || min > 59 || sec > 59 || (h === 24 && min + sec + ms > 0)) return NaN;
+  return __timeOf(y, m - 1, d, h, min - zone, sec, ms);
+}
+
+const __MONTHS = "JanFebMarAprMayJunJulAugSepOctNovDec";
+const __DAYS = "SunMonTueWedThuFriSat";
+
+// `Dec 25, 1995 13:30 GMT+0900`, `25 December 1995`, `12/25/1995 1:30 PM`.
+function __parseDate(s: string): number {
+  const nums: number[] = [], time: number[] = [];
+  let month = -1, zone = 0, half = -1, i = 0;
+  const n = s.length;
+  while (i < n) {
+    const c = s.charCodeAt(i);
+    if (c === 40) {
+      while (i < n && s.charCodeAt(i) !== 41) i++;
+      i++;
+    } else if (c >= 48 && c <= 57) {
+      let v = 0;
+      const from = i;
+      while (i < n && __dateDigits(s, i, 1) >= 0) v = v * 10 + __dateDigits(s, i++, 1);
+      const next = s.charCodeAt(i);
+      if (next === 58 && time.length < 2) { time.push(v); i++; }
+      else if (time.length > 0 && time.length < 3 && s.charCodeAt(from - 1) === 58) {
+        time.push(v);
+        if (next === 46) {
+          let ms = 0, unit = 100;
+          i++;
+          while (i < n && __dateDigits(s, i, 1) >= 0) { ms += Math.floor(__dateDigits(s, i++, 1) * unit); unit = unit > 1 ? unit / 10 : 0; }
+          while (time.length < 3) time.push(0);
+          time.push(ms);
+        }
+      } else nums.push(v);
+    } else if ((c | 32) >= 97 && (c | 32) <= 122) {
+      // `toLowerCase` would bring in the tables of all letters.
+      let word = "";
+      while (i < n && (s.charCodeAt(i) | 32) >= 97 && (s.charCodeAt(i) | 32) <= 122) word += String.fromCharCode(s.charCodeAt(i++) | 32);
+      if (word === "am" || word === "pm") half = word === "am" ? 0 : 12;
+      else if (word === "z" || word === "gmt" || word === "utc" || word === "ut") zone = 0;
+      else if (word === "t" && nums.length > 0) continue;
+      else if (word.length >= 3) {
+        const key = String.fromCharCode(word.charCodeAt(0) - 32) + word.slice(1, 3), at = __MONTHS.indexOf(key);
+        if (at >= 0 && at % 3 === 0) month = at / 3;
+        else if (nums.length > 0 || __DAYS.indexOf(key) % 3 !== 0) return NaN;
+      } else return NaN;
+    } else if ((c === 43 || c === 45) && time.length > 0) {
+      const sign = c === 43 ? 1 : -1, four = __dateDigits(s, i + 1, 4), two = __dateDigits(s, i + 1, 2);
+      if (four >= 0) { zone = sign * (Math.floor(four / 100) * 60 + four % 100); i += 5; }
+      else if (two >= 0) {
+        const rest = s.charCodeAt(i + 3) === 58 ? __dateDigits(s, i + 4, 2) : -1;
+        zone = sign * (two * 60 + (rest < 0 ? 0 : rest));
+        i += rest < 0 ? 3 : 6;
+      } else return NaN;
+    } else i++;
+  }
+  // Numbers that are left out are 1, also the year: 2001.
+  const count = nums.length;
+  if (count < (month >= 0 ? 1 : 2) || count > 3) return NaN;
+  while (nums.length < 3) nums.push(1);
+  const yearFirst = nums[0] < 1 || nums[0] > 31;
+  let y = 0, d = 1;
+  if (month >= 0) {
+    y = nums[yearFirst ? 0 : 1];
+    d = nums[yearFirst ? 1 : 0];
+  } else {
+    y = nums[yearFirst ? 0 : 2];
+    month = nums[yearFirst ? 1 : 0] - 1;
+    d = nums[yearFirst ? 2 : 1];
+  }
+  if (y < 50) y += 2000;
+  else if (y < 100) y += 1900;
+  while (time.length < 4) time.push(0);
+  let h = time[0];
+  if (half >= 0) {
+    if (h > 12) return NaN;
+    h = h % 12 + half;
+  }
+  if (month < 0 || month > 11 || d < 1 || d > 31 || time[1] > 59 || time[2] > 59) return NaN;
+  if (h > 24 || (h === 24 && time[1] + time[2] + time[3] > 0)) return NaN;
+  return __timeOf(y, month, d, h, time[1] - zone, time[2], time[3]);
+}
+
+// Writes `v` with `width` digits and the unit `after`; returns where it ends.
+function __put(out: __I16, at: number, v: number, width: number, after: number): number {
+  for (let i = at + width - 1; i >= at; i--) {
+    const rest = Math.floor(v / 10);
+    out[i] = 48 + v - rest * 10;
+    v = rest;
+  }
+  out[at + width] = after;
+  return at + width + 1;
+}
+
+function __pad(n: number, width: number): string { return ("" + n).padStart(width, "0"); }
+
+class Date {
+  __time: number;
+  constructor(from?: number | string | Date, m?: number, d: number = 1, h: number = 0, min: number = 0, s: number = 0, ms: number = 0) {
+    if (from === undefined) this.__time = Date.now();
+    else if (typeof from === "string") this.__time = __Date_parse(from);
+    else if (typeof from !== "number") this.__time = from.__time;
+    else this.__time = __timeClip(m === undefined ? from : __timeOf(__fullYear(from), m, d, h, min, s, ms));
+  }
+  // 0 the year, 1 the month, 2 the day of the month, 3 the weekday, 4 the
+  // hour, 5 the minute, 6 the second, 7 the millisecond.
+  __part(what: number): number {
+    const t = this.__time;
+    if (t !== t) return NaN;
+    const days = Math.floor(t / 86400000), ms = t - days * 86400000;
+    if (what === 3) return (days % 7 + 11) % 7;
+    if (what === 4) return Math.floor(ms / 3600000);
+    if (what === 5) return Math.floor(ms / 60000) % 60;
+    if (what === 6) return Math.floor(ms / 1000) % 60;
+    if (what === 7) return ms % 1000;
+    const date = __civil(days);
+    if (what === 2) return date - Math.floor(date / 32) * 32;
+    const months = Math.floor(date / 32), y = Math.floor(months / 12);
+    return what === 0 ? y : months - y * 12;
+  }
+  // The date `y`-`m`-`d` at the same time of day.
+  __setDay(y: number, m: number, d: number): number {
+    const t = this.__time;
+    this.__time = __timeClip(__timeOf(y, m, d, 0, 0, 0, t - Math.floor(t / 86400000) * 86400000));
+    return this.__time;
+  }
+  // The time of the same day.
+  __setTime(h: number, min: number, s: number, ms: number): number {
+    const t = Math.floor(this.__time / 86400000) * 86400000;
+    this.__time = __timeClip(t + __timeOf(1970, 0, 1, h, min, s, ms));
+    return this.__time;
+  }
+
+  getTime(): number { return this.__time; }
+  valueOf(): number { return this.__time; }
+  getTimezoneOffset(): number { return this.__time - this.__time; }
+  getFullYear(): number { return this.__part(0); }
+  getMonth(): number { return this.__part(1); }
+  getDate(): number { return this.__part(2); }
+  getDay(): number { return this.__part(3); }
+  getHours(): number { return this.__part(4); }
+  getMinutes(): number { return this.__part(5); }
+  getSeconds(): number { return this.__part(6); }
+  getMilliseconds(): number { return this.__part(7); }
+  getUTCFullYear(): number { return this.__part(0); }
+  getUTCMonth(): number { return this.__part(1); }
+  getUTCDate(): number { return this.__part(2); }
+  getUTCDay(): number { return this.__part(3); }
+  getUTCHours(): number { return this.__part(4); }
+  getUTCMinutes(): number { return this.__part(5); }
+  getUTCSeconds(): number { return this.__part(6); }
+  getUTCMilliseconds(): number { return this.__part(7); }
+  setTime(t: number): number { this.__time = __timeClip(t); return this.__time; }
+  setFullYear(y: number, m?: number, d?: number): number {
+    if (!this.__valid()) this.__time = 0;
+    return this.__setDay(y, m ?? this.__part(1), d ?? this.__part(2));
+  }
+  setMonth(m: number, d?: number): number { return this.__setDay(this.__part(0), m, d ?? this.__part(2)); }
+  setDate(d: number): number { return this.__setDay(this.__part(0), this.__part(1), d); }
+  setHours(h: number, min?: number, s?: number, ms?: number): number { return this.__setTime(h, min ?? this.__part(5), s ?? this.__part(6), ms ?? this.__part(7)); }
+  setMinutes(min: number, s?: number, ms?: number): number { return this.__setTime(this.__part(4), min, s ?? this.__part(6), ms ?? this.__part(7)); }
+  setSeconds(s: number, ms?: number): number { return this.__setTime(this.__part(4), this.__part(5), s, ms ?? this.__part(7)); }
+  setMilliseconds(ms: number): number { return this.__setTime(this.__part(4), this.__part(5), this.__part(6), ms); }
+  setUTCFullYear(y: number, m?: number, d?: number): number {
+    if (!this.__valid()) this.__time = 0;
+    return this.__setDay(y, m ?? this.__part(1), d ?? this.__part(2));
+  }
+  setUTCMonth(m: number, d?: number): number { return this.__setDay(this.__part(0), m, d ?? this.__part(2)); }
+  setUTCDate(d: number): number { return this.__setDay(this.__part(0), this.__part(1), d); }
+  setUTCHours(h: number, min?: number, s?: number, ms?: number): number { return this.__setTime(h, min ?? this.__part(5), s ?? this.__part(6), ms ?? this.__part(7)); }
+  setUTCMinutes(min: number, s?: number, ms?: number): number { return this.__setTime(this.__part(4), min, s ?? this.__part(6), ms ?? this.__part(7)); }
+  setUTCSeconds(s: number, ms?: number): number { return this.__setTime(this.__part(4), this.__part(5), s, ms ?? this.__part(7)); }
+  setUTCMilliseconds(ms: number): number { return this.__setTime(this.__part(4), this.__part(5), this.__part(6), ms); }
+  __date(): string {
+    return __DAYS.substr(this.__part(3) * 3, 3) + " " + __MONTHS.substr(this.__part(1) * 3, 3) + " " + __pad(this.__part(2), 2) + " " + this.__year();
+  }
+  __year(): string {
+    const y = this.__part(0);
+    return (y < 0 ? "-" : "") + __pad(Math.abs(y), 4);
+  }
+  __clock(): string { return __pad(this.__part(4), 2) + ":" + __pad(this.__part(5), 2) + ":" + __pad(this.__part(6), 2) + " GMT"; }
+  __valid(): boolean { return this.__time === this.__time; }
+  toString(): string { return this.__valid() ? this.__date() + " " + this.toTimeString() : "Invalid Date"; }
+  toDateString(): string { return this.__valid() ? this.__date() : "Invalid Date"; }
+  toTimeString(): string { return this.__valid() ? this.__clock() + "+0000 (Coordinated Universal Time)" : "Invalid Date"; }
+  toUTCString(): string {
+    if (!this.__valid()) return "Invalid Date";
+    return __DAYS.substr(this.__part(3) * 3, 3) + ", " + __pad(this.__part(2), 2) + " " + __MONTHS.substr(this.__part(1) * 3, 3) + " " + this.__year() + " " + this.__clock();
+  }
+  toISOString(): string {
+    if (!this.__valid()) throw new RangeError("Invalid time value");
+    const t = this.__time, days = Math.floor(t / 86400000), ms = t - days * 86400000;
+    const date = __civil(days), months = Math.floor(date / 32), y = Math.floor(months / 12);
+    const plain = y >= 0 && y <= 9999;
+    const out = __I16(plain ? 24 : 27);
+    let at = 0;
+    if (!plain) out[at++] = y < 0 ? 45 : 43;
+    at = __put(out, at, Math.abs(y), plain ? 4 : 6, 45);
+    at = __put(out, at, months - y * 12 + 1, 2, 45);
+    at = __put(out, at, date - months * 32, 2, 84);
+    at = __put(out, at, Math.floor(ms / 3600000), 2, 58);
+    at = __put(out, at, Math.floor(ms / 60000) % 60, 2, 58);
+    at = __put(out, at, Math.floor(ms / 1000) % 60, 2, 46);
+    __put(out, at, ms % 1000, 3, 90);
+    return __ofUnits(out);
+  }
+  toJSON(): string | null { return this.__valid() ? this.toISOString() : null; }
+  // As in American English, which is what Node writes unless it is told more.
+  toLocaleDateString(locale?: "en-US"): string {
+    if (!this.__valid()) return "Invalid Date";
+    const y = this.__part(0);
+    return (this.__part(1) + 1) + "/" + this.__part(2) + "/" + (y <= 0 ? 1 - y : y);
+  }
+  toLocaleTimeString(locale?: "en-US"): string {
+    if (!this.__valid()) return "Invalid Date";
+    const h = this.__part(4);
+    return (h % 12 === 0 ? 12 : h % 12) + ":" + __pad(this.__part(5), 2) + ":" + __pad(this.__part(6), 2) + " " + (h < 12 ? "AM" : "PM");
+  }
+  toLocaleString(locale?: "en-US"): string {
+    return this.__valid() ? this.toLocaleDateString() + ", " + this.toLocaleTimeString() : "Invalid Date";
+  }
 }

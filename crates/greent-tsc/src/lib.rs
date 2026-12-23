@@ -2202,9 +2202,14 @@ impl<'a> Compiler<'a> {
         right: &ast::Expr,
     ) -> R<Ty> {
         use ast::BinaryOp as B;
-        let (r, code) = self.aside(func, right)?;
+        let (mut r, mut code) = self.aside(func, right)?;
         if op == B::Add && (l == Ty::Str || r == Ty::Str) {
             return self.string_add(func, span, l, r, code);
+        }
+        let mut l = l;
+        if op != B::Add {
+            l = self.date_time(l, &mut func.code);
+            r = self.date_time(r, &mut code);
         }
         if !(l.numeric() && r.numeric()) {
             return self.err(
@@ -2471,7 +2476,7 @@ impl<'a> Compiler<'a> {
             func.emit(bit_op(b.op));
             return Ok(self.from_int32(func, b.op == B::ZeroFillRShift));
         }
-        let l = self.expr(func, &b.left)?;
+        let mut l = self.expr(func, &b.left)?;
         if matches!(b.op, B::Add | B::Sub | B::Mul | B::Div | B::Mod) {
             return self.arith(func, b.span, b.op, l, Some(&b.left), &b.right);
         }
@@ -2481,7 +2486,11 @@ impl<'a> Compiler<'a> {
             func.emit(bit_op(b.op));
             return Ok(self.from_int32(func, b.op == B::ZeroFillRShift));
         }
-        let (r, code) = self.aside(func, &b.right)?;
+        let (mut r, mut code) = self.aside(func, &b.right)?;
+        if matches!(b.op, B::Lt | B::LtEq | B::Gt | B::GtEq) {
+            l = self.date_time(l, &mut func.code);
+            r = self.date_time(r, &mut code);
+        }
         if (l, r) == (Ty::Str, Ty::Str) && matches!(b.op, B::Lt | B::LtEq | B::Gt | B::GtEq) {
             func.code.push_str(&code);
             self.use_str_fn("$str_cmp");
