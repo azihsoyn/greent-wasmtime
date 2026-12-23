@@ -43,6 +43,7 @@ mod strings;
 mod unions;
 
 use classes::Place;
+use generics::TyKey;
 use strings::{Counter, LoopReads};
 
 const RUNTIME: &str = include_str!("runtime.wat");
@@ -87,7 +88,15 @@ impl Ty {
 /// A class: a WasmGC struct whose first field is the class's index, for
 /// calls of methods that subclasses override.
 struct Class<'m> {
+    /// In the WebAssembly text. An instance of a generic class has a number
+    /// in it (`Box__c0`).
     name: String,
+    /// As TypeScript writes it: `Box<number>`.
+    shown: String,
+    /// The generic class and the type arguments this is an instance of, and
+    /// what its type parameters stand for (`generics.rs`).
+    generic: Option<(String, Vec<Ty>)>,
+    env: HashMap<String, Ty>,
     decl: &'m ast::Class,
     parent: Option<usize>,
     /// Inherited fields first; field `i` is struct field `i + 1`.
@@ -152,9 +161,20 @@ pub fn compile_to_wat(filename: &str, source: &str) -> Result<String, String> {
             instances: Vec::new(),
             type_env: RefCell::new(Vec::new()),
             hint_params_only: false,
+            generic_classes: HashMap::new(),
+            class_instances: HashMap::new(),
+            new_instances: RefCell::new(Vec::new()),
             consts: HashMap::new(),
         };
-        let out = c.module(&module)?;
+        let out = c.module(&module);
+        // Classes are declared before anything is compiled, so a new instance
+        // of a generic class starts over. An error may only be its absence.
+        let new = c.new_instances.take();
+        if !new.is_empty() {
+            spec.class_instances.extend(new);
+            continue;
+        }
+        let out = out?;
         if c.spec == spec {
             return Ok(out);
         }
@@ -184,6 +204,9 @@ struct Spec {
     /// Array types (as TypeScript writes them) that `push` or `pop` is used
     /// on: a struct of a backing array and a length. Others are plain arrays.
     grow: HashSet<String>,
+    /// The instances of generic classes: the class and its type arguments,
+    /// which only name instances before it.
+    class_instances: Vec<(String, Vec<TyKey>)>,
 }
 
 /// What a test proved about an integer variable: its value is in lo..=hi.
@@ -239,6 +262,11 @@ struct Compiler<'a> {
     /// While a closure argument is compiled to infer type arguments: its
     /// hint gives the parameters only.
     hint_params_only: bool,
+    /// Generic classes' declarations, their instances (`Spec::class_instances`)
+    /// as classes, and the instances asked for that are not among them.
+    generic_classes: HashMap<String, &'a ast::Class>,
+    class_instances: HashMap<(String, Vec<TyKey>), usize>,
+    new_instances: RefCell<Vec<(String, Vec<TyKey>)>>,
     spec: Spec,
 }
 
@@ -458,7 +486,10 @@ impl<'a> Compiler<'a> {
         out.push_str("(tag $int_overflow)\n(tag $exc (param anyref))\n");
         out.push_str(&globals);
         for id in 0..self.classes.len() {
-            out.push_str(&self.class_funcs(id)?);
+            self.type_env.borrow_mut().push(self.classes[id].env.clone());
+            let code = self.class_funcs(id);
+            self.type_env.borrow_mut().pop();
+            out.push_str(&code?);
         }
         for s in &stmts {
             if let ast::Stmt::Decl(ast::Decl::Fn(f)) = s {
@@ -1304,7 +1335,7 @@ impl<'a> Compiler<'a> {
                 Ok(Ty::Null)
             }
             E::This(t) => self.this(func, t.span),
-            E::New(n) => self.new_expr(func, n),
+            E::New(n) => self.new_expr(func, n, None),
             E::Member(m) => self.member(func, m),
             E::Array(_) => self.expr_hint(func, e, None),
             E::Assign(a) => self.assign(func, a, true),
@@ -2205,5 +2236,28 @@ mod tests {
             "function f(): number { const fs: (() => number)[] = []; for (let i = 0; i < 3; i++) fs.push(() => i); return 0; }",
             "a closure captures the loop variable `i`",
         );
+    }
+
+    #[test]
+    fn generic_class_errors() {
+        let class = "class Box<T> { v: T; constructor(v: T) { this.v = v; } }\n";
+        fails(&format!("{class}let b: Box = new Box(1);"), "`Box` takes 1 type argument");
+        fails(&format!("{class}let b = new Box<number, string>(1);"), "`Box` takes 1 type argument");
+        fails(&format!("{class}let b = new Box(null);"), "cannot infer `T` of `Box`");
+        fails(&format!("{class}let b: Box<string> = new Box(1);"), "expected string, found number");
+        fails(&format!("{class}let b: Box<string> = new Box<number>(1);"), "expected Box<string>, found Box<number>");
+        fails(&format!("{class}let b = new Box(1); console.log(b.w);"), "`Box<number>` has no field `w`");
+        fails("class A { x: number = 0; }\nlet a = new A<number>();", "`A` takes no type arguments");
+        fails("class L<T> { v: T[] = []; }\nlet a = new L();", "cannot infer `T` of `L`");
+        // Every instance names a larger one.
+        fails("class G<T> { g: G<G<T>> | null = null; }\nlet a = new G<number>();", "more than 500 instances");
+    }
+
+    #[test]
+    fn a_generic_class_is_made_once_per_type() {
+        let src = "class Box<T> { v: T; constructor(v: T) { this.v = v; } }\n\
+                   let a = new Box(1); let b = new Box<number>(2); let c: Box<number> = new Box(3); let d = new Box(\"s\");";
+        let wat = super::compile_to_wat("t.ts", src).unwrap();
+        assert_eq!(wat.matches("(type $C_Box__c").count(), 2, "{wat}");
     }
 }

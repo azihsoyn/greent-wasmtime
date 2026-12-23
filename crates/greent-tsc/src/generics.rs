@@ -1,6 +1,11 @@
-//! Generic functions, made once per list of type arguments: `id<number>`
-//! and `id<string>` are two functions. The type arguments are given, or
-//! inferred from the arguments' types, closures last.
+//! Generic functions and classes, made once per list of type arguments:
+//! `id<number>` and `id<string>` are two functions, `Box<number>` and
+//! `Box<string>` two classes. The type arguments are given, or inferred from
+//! the arguments' types, closures last.
+//!
+//! Every class is declared before anything is compiled, so an instance of a
+//! generic class that is first met later is kept for the next compile
+//! (`Spec::class_instances`).
 
 use std::collections::HashMap;
 
@@ -8,6 +13,21 @@ use swc_common::{Span, Spanned};
 use swc_ecma_ast as ast;
 
 use super::{Compiler, Func, R, Sig, Ty};
+
+/// More instances of generic classes than this are taken for a class that
+/// names ever larger instances of itself.
+const MAX_CLASS_INSTANCES: usize = 500;
+
+/// A type that means the same in every compile: `Ty` numbers arrays,
+/// functions and unions in the order one compile meets them.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) enum TyKey {
+    Plain(&'static str),
+    Obj(String),
+    Arr(Box<TyKey>),
+    Fn(Vec<TyKey>, Box<TyKey>),
+    Union(Vec<TyKey>),
+}
 
 /// What compiling an argument only to learn its type leaves behind, to be
 /// put back afterwards.
@@ -24,7 +44,114 @@ impl<'a> Compiler<'a> {
     }
 
     fn type_params(f: &ast::Function) -> Vec<String> {
-        f.type_params.as_ref().map_or(Vec::new(), |t| t.params.iter().map(|p| p.name.sym.to_string()).collect())
+        Self::type_param_names(&f.type_params)
+    }
+
+    pub(super) fn type_param_names(t: &Option<Box<ast::TsTypeParamDecl>>) -> Vec<String> {
+        t.as_ref().map_or(Vec::new(), |t| t.params.iter().map(|p| p.name.sym.to_string()).collect())
+    }
+
+    fn ty_key(&self, ty: Ty) -> TyKey {
+        match ty {
+            Ty::Int | Ty::Num => TyKey::Plain("number"),
+            Ty::Bool => TyKey::Plain("boolean"),
+            Ty::Void => TyKey::Plain("void"),
+            Ty::Null => TyKey::Plain("null"),
+            Ty::Str => TyKey::Plain("string"),
+            Ty::Obj(c) => TyKey::Obj(self.classes[c].name.clone()),
+            Ty::Arr(a) => TyKey::Arr(Box::new(self.ty_key(self.elem(a)))),
+            Ty::Fn(f) => {
+                let sig = self.sig_of(f);
+                TyKey::Fn(sig.params.iter().map(|t| self.ty_key(*t)).collect(), Box::new(self.ty_key(sig.ret)))
+            }
+            Ty::Union(u) => TyKey::Union(self.members(u).into_iter().map(|t| self.ty_key(t)).collect()),
+        }
+    }
+
+    fn key_ty(&self, key: &TyKey) -> Ty {
+        match key {
+            TyKey::Plain("number") => Ty::Num,
+            TyKey::Plain("boolean") => Ty::Bool,
+            TyKey::Plain("void") => Ty::Void,
+            TyKey::Plain("null") => Ty::Null,
+            TyKey::Plain(_) => Ty::Str,
+            TyKey::Obj(name) => Ty::Obj(self.class_ids[name]),
+            TyKey::Arr(e) => self.array(self.key_ty(e)),
+            TyKey::Fn(params, ret) => {
+                let params = params.iter().map(|t| self.key_ty(t)).collect();
+                self.fn_type(Sig { params, ret: self.key_ty(ret) })
+            }
+            TyKey::Union(m) => self.union_of(m.iter().map(|t| self.key_ty(t)).collect()),
+        }
+    }
+
+    /// Adds the instances of generic classes that earlier compiles met.
+    pub(super) fn declare_instances(&mut self) {
+        for (i, (name, keys)) in self.spec.class_instances.clone().into_iter().enumerate() {
+            let args: Vec<Ty> = keys.iter().map(|k| self.key_ty(k)).collect();
+            let shown: Vec<String> = args.iter().map(|t| self.tn(*t)).collect();
+            let decl = self.generic_classes[&name];
+            self.class_instances.insert((name.clone(), keys), self.classes.len());
+            self.add_class(format!("{name}__c{i}"), format!("{name}<{}>", shown.join(", ")), decl, Some((name, args)));
+        }
+    }
+
+    /// The class `i` names, with the type arguments `ta` if it is generic.
+    pub(super) fn class_named(&self, i: &ast::Ident, ta: Option<&ast::TsTypeParamInstantiation>) -> R<usize> {
+        let Some(decl) = self.generic_classes.get(&*i.sym) else {
+            return match (self.class_ids.get(&*i.sym), ta) {
+                (Some(&c), None) => Ok(c),
+                (Some(_), Some(_)) => self.err(i.span, format!("`{}` takes no type arguments", i.sym)),
+                (None, _) => self.err(i.span, format!("`{}` is not a class", i.sym)),
+            };
+        };
+        let n = Self::type_param_names(&decl.type_params).len();
+        let given = ta.map_or(&[][..], |ta| &ta.params[..]);
+        if given.len() != n {
+            return self.err(i.span, format!("`{}` takes {n} type argument{}", i.sym, if n == 1 { "" } else { "s" }));
+        }
+        let args: R<Vec<Ty>> = given.iter().map(|t| self.ty(t)).collect();
+        self.class_instance(i, args?)
+    }
+
+    /// The instance of generic class `i` with these type arguments. If there
+    /// is none, the next compile has it, and this one fails.
+    fn class_instance(&self, i: &ast::Ident, args: Vec<Ty>) -> R<usize> {
+        let key = (i.sym.to_string(), args.iter().map(|t| self.ty_key(*t)).collect::<Vec<_>>());
+        if let Some(&c) = self.class_instances.get(&key) {
+            return Ok(c);
+        }
+        if self.class_instances.len() >= MAX_CLASS_INSTANCES {
+            return self.err(i.span, format!("`{}` needs more than {MAX_CLASS_INSTANCES} instances of generic classes", i.sym));
+        }
+        let mut new = self.new_instances.borrow_mut();
+        if !new.contains(&key) {
+            new.push(key);
+        }
+        self.err(i.span, format!("a new instance of `{}`", i.sym))
+    }
+
+    /// The instance that `new C(...)` makes of generic class `c` without type
+    /// arguments: the one expected here, or what the arguments say.
+    pub(super) fn infer_class(&mut self, func: &mut Func, n: &ast::NewExpr, c: &ast::Ident, hint: Option<Ty>) -> R<usize> {
+        if let Some(Ty::Obj(h)) = hint {
+            if matches!(&self.classes[h].generic, Some((g, _)) if *g == *c.sym) {
+                return Ok(h);
+            }
+        }
+        let decl: &'a ast::Class = self.generic_classes[&*c.sym];
+        let tps = Self::type_param_names(&decl.type_params);
+        let env = self.infer_ctor(func, decl, n.args.as_deref().unwrap_or(&[]))?;
+        let mut args = Vec::new();
+        for p in &tps {
+            match env.get(p) {
+                Some(Ty::Null) | None => {
+                    return self.err(n.span, format!("cannot infer `{p}` of `{}`; give it as `new {}<...>(...)`", c.sym, c.sym));
+                }
+                Some(t) => args.push(*t),
+            }
+        }
+        self.class_instance(c, args)
     }
 
     /// The name of the instance of generic `name` that call `c` calls,
@@ -42,7 +169,8 @@ impl<'a> Compiler<'a> {
                 env.insert(p.clone(), if ty == Ty::Int { Ty::Num } else { ty });
             }
         } else {
-            self.infer(func, f, c, &tps, &mut env)?;
+            let pats: Vec<&ast::Pat> = f.params.iter().map(|p| &p.pat).collect();
+            self.infer(func, &pats, &c.args, &tps, &mut env)?;
         }
         let mut args = Vec::new();
         for p in &tps {
@@ -71,18 +199,51 @@ impl<'a> Compiler<'a> {
         Ok(inst)
     }
 
+    /// What the arguments of `new` say of `decl`'s type parameters. Without a
+    /// constructor of its own, its parent's says it of the parent's, which
+    /// `extends` gives in terms of `decl`'s.
+    fn infer_ctor(&mut self, func: &mut Func, decl: &'a ast::Class, args: &[ast::ExprOrSpread]) -> R<HashMap<String, Ty>> {
+        let tps = Self::type_param_names(&decl.type_params);
+        let mut env = HashMap::new();
+        let own = decl.body.iter().find_map(|m| match m {
+            ast::ClassMember::Constructor(k) => Some(k),
+            _ => None,
+        });
+        if let Some(k) = own {
+            let pats: Vec<&ast::Pat> = k
+                .params
+                .iter()
+                .filter_map(|p| match p {
+                    ast::ParamOrTsParamProp::Param(p) => Some(&p.pat),
+                    _ => None,
+                })
+                .collect();
+            self.infer(func, &pats, args, &tps, &mut env)?;
+        } else if let (Some(ast::Expr::Ident(p)), Some(given)) = (decl.super_class.as_deref(), &decl.super_type_params) {
+            if let Some(&parent) = self.generic_classes.get(&*p.sym) {
+                let parents = self.infer_ctor(func, parent, args)?;
+                for (name, t) in Self::type_param_names(&parent.type_params).iter().zip(&given.params) {
+                    if let Some(got) = parents.get(name) {
+                        self.unify(t, *got, &tps, &mut env);
+                    }
+                }
+            }
+        }
+        Ok(env)
+    }
+
     /// Binds the type parameters from the arguments' types: first those that
     /// are not closures, then closures typed by what is known so far.
-    fn infer(&mut self, func: &mut Func, f: &ast::Function, c: &ast::CallExpr, tps: &[String], env: &mut HashMap<String, Ty>) -> R<()> {
+    fn infer(&mut self, func: &mut Func, params: &[&ast::Pat], args: &[ast::ExprOrSpread], tps: &[String], env: &mut HashMap<String, Ty>) -> R<()> {
         let snap = Snapshot {
             lifted: self.lifted.len(),
             closure_types: self.closure_types.len(),
             fn_table: self.fn_table.len(),
         };
-        let pairs: Vec<(&ast::Param, &ast::ExprOrSpread)> = f.params.iter().zip(&c.args).collect();
+        let pairs: Vec<(&ast::Pat, &ast::ExprOrSpread)> = params.iter().copied().zip(args).collect();
         let is_closure = |a: &ast::ExprOrSpread| matches!(super::strip(&a.expr), ast::Expr::Arrow(_) | ast::Expr::Fn(_));
-        fn ann(p: &ast::Param) -> Option<&ast::TsType> {
-            match &p.pat {
+        fn ann(p: &ast::Pat) -> Option<&ast::TsType> {
+            match p {
                 ast::Pat::Ident(b) => b.type_ann.as_ref().map(|t| &*t.type_ann),
                 _ => None,
             }
@@ -161,6 +322,29 @@ impl<'a> Compiler<'a> {
                             _ => {}
                         }
                     }
+                    // `Box<T>` for a `Box<number>` or a subclass of it.
+                    let (Some(ta), Ty::Obj(c)) = (&r.type_params, got) else { return };
+                    let mut c = Some(c);
+                    while let Some(k) = c {
+                        if let Some((g, args)) = &self.classes[k].generic {
+                            if *g == *i.sym {
+                                for (t, a) in ta.params.iter().zip(args) {
+                                    self.unify(t, *a, tps, env);
+                                }
+                                return;
+                            }
+                        }
+                        c = self.classes[k].parent;
+                    }
+                }
+            }
+            // `Node<T> | null` for a `Node<number>`.
+            (ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u)), got @ (Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_))) => {
+                let mut rest = u.types.iter().filter(|t| {
+                    !matches!(&***t, ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsNullKeyword)
+                });
+                if let (Some(t), None) = (rest.next(), rest.next()) {
+                    self.unify(t, got, tps, env);
                 }
             }
             (ast::TsType::TsArrayType(a), Ty::Arr(k)) => self.unify(&a.elem_type, self.elem(k), tps, env),
