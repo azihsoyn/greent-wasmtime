@@ -204,7 +204,7 @@ jobs:
           (cd exp/sg && cargo build --release --locked)
 
       - name: Wasmer
-        run: exp/wasmer/setup.sh
+        run: bash exp/wasmer/setup.sh
 
       - name: Measure Sightglass
         if: steps.cpu.outputs.v3 == 'true'
