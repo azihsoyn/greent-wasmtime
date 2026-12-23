@@ -149,3 +149,9 @@ fn imports_match_node() {
 fn super_methods_match_node() {
     run("super-methods");
 }
+
+/// Methods with type parameters, and `instanceof` with a generic class.
+#[test]
+fn generic_methods_match_node() {
+    run("generic-methods");
+}

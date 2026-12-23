@@ -113,16 +113,20 @@ impl<'a> Compiler<'a> {
     /// `typeof x === "name"` on a union `anyref` on the stack, as an i32.
     fn test_typeof(&self, func: &mut Func, u: usize, name: &str) {
         let hits: Vec<Ty> = self.members(u).into_iter().filter(|m| type_of(*m) == name).collect();
-        if hits.is_empty() {
-            func.emit("drop\ni32.const 0");
-            return;
+        self.test_any(func, &hits);
+    }
+
+    /// Whether the `anyref` on the stack holds a value of any of `hits`.
+    fn test_any(&self, func: &mut Func, hits: &[Ty]) {
+        if let [t] = hits {
+            return self.test(func, *t);
         }
         let t = format!("$ut{}", func.raw_locals.len());
         func.raw_locals.push((t.clone(), "anyref".into()));
         func.emit(&format!("local.set {t}\ni32.const 0"));
         for h in hits {
             func.emit(&format!("local.get {t}"));
-            self.test(func, h);
+            self.test(func, *h);
             func.emit("i32.or");
         }
     }
@@ -171,16 +175,25 @@ impl<'a> Compiler<'a> {
         Ok(Some(Ty::Bool))
     }
 
+    /// The class called `name`, or every instance of it if it is generic.
+    fn classes_named(&self, name: &str) -> Option<Vec<Ty>> {
+        if self.generic_classes.contains_key(name) {
+            let of = |c: &super::Class| matches!(&c.generic, Some((g, _)) if g == name);
+            return Some((0..self.classes.len()).filter(|&c| of(&self.classes[c])).map(Ty::Obj).collect());
+        }
+        self.class_ids.get(name).map(|&c| vec![Ty::Obj(c)])
+    }
+
     /// `x instanceof C`, for an object or a union `x`.
     pub(super) fn instance_of(&mut self, func: &mut Func, b: &ast::BinExpr) -> R<Ty> {
         let ast::Expr::Ident(c) = &*b.right else {
             return self.err(b.right.span(), "`instanceof` needs a class name");
         };
-        let Some(&c) = self.class_ids.get(&*c.sym) else {
+        let Some(classes) = self.classes_named(&c.sym) else {
             return self.err(c.span, format!("`{}` is not a class", c.sym));
         };
         match self.expr(func, &b.left)? {
-            Ty::Obj(_) | Ty::Union(_) | Ty::Null => self.test(func, Ty::Obj(c)),
+            Ty::Obj(_) | Ty::Union(_) | Ty::Null => self.test_any(func, &classes),
             t => return self.err(b.left.span(), format!("{} is never an instance of a class", self.tn(t))),
         }
         Ok(Ty::Bool)
@@ -189,17 +202,36 @@ impl<'a> Compiler<'a> {
     /// The narrowings `test` proves of union variables when it is true (or,
     /// with `negate`, false): each variable's key and narrower type.
     pub(super) fn narrowings(&self, func: &Func, test: &ast::Expr, negate: bool) -> Vec<(String, Ty)> {
+        self.narrow_more(func, test, negate, &[])
+    }
+
+    /// `narrowings` where `so_far` holds on top of what `func` knows.
+    fn narrow_more(&self, func: &Func, test: &ast::Expr, negate: bool, so_far: &[(String, Ty)]) -> Vec<(String, Ty)> {
         use ast::BinaryOp as B;
+        let both = |l: &ast::Expr, r: &ast::Expr| {
+            let mut all = so_far.to_vec();
+            all.extend(self.narrow_more(func, l, negate, &all));
+            all.extend(self.narrow_more(func, r, negate, &all));
+            all.split_off(so_far.len())
+        };
         match super::strip(test) {
-            ast::Expr::Unary(u) if u.op == ast::UnaryOp::Bang => self.narrowings(func, &u.arg, !negate),
-            ast::Expr::Bin(b) if b.op == B::LogicalAnd && !negate => {
-                let mut out = self.narrowings(func, &b.left, false);
-                out.extend(self.narrowings(func, &b.right, false));
-                out
-            }
-            ast::Expr::Bin(b) if b.op == B::LogicalOr && negate => {
-                let mut out = self.narrowings(func, &b.left, true);
-                out.extend(self.narrowings(func, &b.right, true));
+            ast::Expr::Unary(u) if u.op == ast::UnaryOp::Bang => self.narrow_more(func, &u.arg, !negate, so_far),
+            ast::Expr::Bin(b) if b.op == B::LogicalAnd && !negate => both(&b.left, &b.right),
+            ast::Expr::Bin(b) if b.op == B::LogicalOr && negate => both(&b.left, &b.right),
+            // The left side decided, or the right one after it: what both say.
+            ast::Expr::Bin(b) if matches!(b.op, B::LogicalAnd | B::LogicalOr) => {
+                let left = self.narrow_more(func, &b.left, negate, so_far);
+                let mut right = so_far.to_vec();
+                right.extend(self.narrow_more(func, &b.left, !negate, so_far));
+                right.extend(self.narrow_more(func, &b.right, negate, &right));
+                let right = right.split_off(so_far.len());
+                let last = |all: &[(String, Ty)], key: &str| all.iter().rev().find(|(k, _)| k == key).map(|(_, t)| *t);
+                let mut out: Vec<(String, Ty)> = Vec::new();
+                for (key, _) in &left {
+                    if let (Some(l), Some(r), None) = (last(&left, key), last(&right, key), last(&out, key)) {
+                        out.push((key.clone(), self.union_of(vec![l, r])));
+                    }
+                }
                 out
             }
             ast::Expr::Bin(b) => {
@@ -212,9 +244,11 @@ impl<'a> Compiler<'a> {
                     (arg, Box::new(move |m: Ty| (m == Ty::Null) == want))
                 } else if b.op == B::InstanceOf {
                     let ast::Expr::Ident(c) = &*b.right else { return Vec::new() };
-                    let Some(&c) = self.class_ids.get(&*c.sym) else { return Vec::new() };
+                    let Some(classes) = self.classes_named(&c.sym) else { return Vec::new() };
                     let me = self;
-                    let sub = move |m: Ty| matches!(m, Ty::Obj(k) if me.subclass(k, c));
+                    let sub = move |m: Ty| {
+                        matches!(m, Ty::Obj(k) if classes.iter().any(|c| matches!(c, Ty::Obj(c) if me.subclass(k, *c))))
+                    };
                     if negate {
                         (&*b.left, Box::new(move |m: Ty| !sub(m)))
                     } else {
@@ -224,16 +258,18 @@ impl<'a> Compiler<'a> {
                     return Vec::new();
                 };
                 let ast::Expr::Ident(i) = super::strip(x) else { return Vec::new() };
-                let Some((key, Ty::Union(u))) = self.var_key(func, &i.sym) else { return Vec::new() };
+                let Some((key, declared @ Ty::Union(_))) = self.var_key(func, &i.sym) else { return Vec::new() };
+                let now = so_far.iter().rev().chain(func.narrow.iter().rev()).find(|(k, _)| *k == key);
+                let Ty::Union(u) = now.map_or(declared, |(_, t)| *t) else { return Vec::new() };
                 let kept: Vec<Ty> = self.members(u).into_iter().filter(|m| keep(*m)).collect();
                 if kept.is_empty() {
                     return Vec::new();
                 }
                 // `x instanceof C` makes `x` a `C`, whichever subclass it is.
                 if let (B::InstanceOf, false, ast::Expr::Ident(c)) = (b.op, negate, &*b.right) {
-                    if let Some(&c) = self.class_ids.get(&*c.sym) {
-                        return vec![(key, Ty::Obj(c))];
-                    }
+                    let mut classes = self.classes_named(&c.sym).unwrap_or_default();
+                    classes.retain(|c| kept.iter().any(|m| matches!((m, c), (Ty::Obj(k), Ty::Obj(c)) if self.subclass(*k, *c))));
+                    return vec![(key, self.union_of(classes))];
                 }
                 vec![(key, self.union_of(kept))]
             }

@@ -170,6 +170,7 @@ impl<'a> Compiler<'a> {
             parent: None,
             fields: Vec::new(),
             methods: Default::default(),
+            generic_methods: Default::default(),
             ctor: Vec::new(),
         });
     }
@@ -235,12 +236,12 @@ impl<'a> Compiler<'a> {
         for id in order {
             let class = self.classes[id].decl;
             self.type_env.borrow_mut().push(self.classes[id].env.clone());
-            let (mut fields, mut methods, mut ctor) = match self.classes[id].parent {
+            let (mut fields, mut methods, mut generic, mut ctor) = match self.classes[id].parent {
                 Some(p) => {
                     let p = &self.classes[p];
-                    (p.fields.clone(), p.methods.clone(), p.ctor.clone())
+                    (p.fields.clone(), p.methods.clone(), p.generic_methods.clone(), p.ctor.clone())
                 }
-                None => (Vec::new(), Default::default(), Vec::new()),
+                None => (Vec::new(), Default::default(), Default::default(), Vec::new()),
             };
             for m in &class.body {
                 match m {
@@ -278,11 +279,18 @@ impl<'a> Compiler<'a> {
                                 "static methods, getters and setters are not supported yet",
                             );
                         }
+                        let name = key.sym.to_string();
+                        if fields.iter().any(|(f, _)| *f == name) {
+                            return self.err(m.span, format!("`{name}` is a field"));
+                        }
                         if m.function.type_params.is_some() {
-                            return self.err(m.span, "generic methods are not supported yet");
+                            self.declare_generic_method(id, m, &name, &mut methods, &mut generic)?;
+                            continue;
+                        }
+                        if generic.contains_key(&name) {
+                            return self.err(m.span, format!("`{name}` overrides a method with another signature"));
                         }
                         let mut sig = self.signature(&m.function)?;
-                        let name = key.sym.to_string();
                         let root = match self.classes[id].parent {
                             Some(p) if methods.contains_key(&name) => self.method_root(p, &name),
                             _ => id,
@@ -298,9 +306,6 @@ impl<'a> Compiler<'a> {
                                     format!("`{name}` overrides a method with another signature"),
                                 );
                             }
-                        }
-                        if fields.iter().any(|(f, _)| *f == name) {
-                            return self.err(m.span, format!("`{name}` is a field"));
                         }
                         methods.insert(name, (sig, id));
                     }
@@ -325,7 +330,7 @@ impl<'a> Compiler<'a> {
                 }
             }
             let c = &mut self.classes[id];
-            (c.fields, c.methods, c.ctor) = (fields, methods, ctor);
+            (c.fields, c.methods, c.generic_methods, c.ctor) = (fields, methods, generic, ctor);
             self.type_env.borrow_mut().pop();
         }
         Ok(())
@@ -379,7 +384,8 @@ impl<'a> Compiler<'a> {
         format!("C_{}", self.classes[c].name)
     }
 
-    fn method_decl(&self, c: usize, name: &str) -> Option<&'a ast::Function> {
+    pub(super) fn method_decl(&self, c: usize, name: &str) -> Option<&'a ast::Function> {
+        let name = self.method_base(name);
         self.classes[c].decl.body.iter().find_map(|m| match m {
             ast::ClassMember::Method(m) if matches!(&m.key, ast::PropName::Ident(k) if *k.sym == *name) => Some(&*m.function),
             _ => None,
@@ -388,7 +394,7 @@ impl<'a> Compiler<'a> {
 
     /// Makes `number` parameters of a method or constructor i32s, but those
     /// a call or an assignment has shown hold other numbers (`Spec::num_params`).
-    fn int_params(&self, key: &str, params: &mut [Ty]) {
+    pub(super) fn int_params(&self, key: &str, params: &mut [Ty]) {
         for (i, t) in params.iter_mut().enumerate() {
             if *t == Ty::Num && !self.spec.num_params.contains(&(key.to_string(), i)) {
                 *t = Ty::Int;
@@ -397,7 +403,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// The class that first declares the method `name` that `c` has.
-    fn method_root(&self, mut c: usize, name: &str) -> usize {
+    pub(super) fn method_root(&self, mut c: usize, name: &str) -> usize {
         while let Some(p) = self.classes[c].parent.filter(|&p| self.classes[p].methods.contains_key(name)) {
             c = p;
         }
@@ -535,26 +541,30 @@ impl<'a> Compiler<'a> {
             let ast::PropName::Ident(key) = &m.key else {
                 unreachable!()
             };
-            let sig = self.classes[id].methods[&*key.sym].0.clone();
-            let mut func = Func::new(&format!("{name}.{}", key.sym), Kind::Plain, sig.ret);
-            func.this = Some(id);
-            func.params_key = Some(format!("{}.{}", self.classes[self.method_root(id, &key.sym)].name, key.sym));
-            let mut params = vec![("$this".to_string(), Ty::Obj(id))];
-            for (i, p) in m.function.params.iter().enumerate() {
-                let (pname, _) = self.binding(&p.pat)?;
-                let wasm = format!("$p_{pname}");
-                func.scopes[0].insert(pname, (wasm.clone(), sig.params[i], Slot::Param(i)));
-                params.push((wasm, sig.params[i]));
+            for (method, env) in self.method_versions(id, &key.sym) {
+                self.type_env.borrow_mut().push(env);
+                let sig = self.classes[id].methods[&method].0.clone();
+                let mut func = Func::new(&format!("{name}.{}", method), Kind::Plain, sig.ret);
+                func.this = Some(id);
+                func.params_key = Some(format!("{}.{}", self.classes[self.method_root(id, &method)].name, method));
+                let mut params = vec![("$this".to_string(), Ty::Obj(id))];
+                for (i, p) in m.function.params.iter().enumerate() {
+                    let (pname, _) = self.binding(&p.pat)?;
+                    let wasm = format!("$p_{pname}");
+                    func.scopes[0].insert(pname, (wasm.clone(), sig.params[i], Slot::Param(i)));
+                    params.push((wasm, sig.params[i]));
+                }
+                self.begin_body(&mut func, &body.stmts);
+                func.scopes.push(Default::default());
+                for s in &body.stmts {
+                    self.stmt(&mut func, s)?;
+                }
+                if sig.ret != Ty::Void {
+                    func.emit("unreachable");
+                }
+                out.push_str(&self.render("", &format!("m_{name}_{}", method), &params, &func));
+                self.type_env.borrow_mut().pop();
             }
-            self.begin_body(&mut func, &body.stmts);
-            func.scopes.push(Default::default());
-            for s in &body.stmts {
-                self.stmt(&mut func, s)?;
-            }
-            if sig.ret != Ty::Void {
-                func.emit("unreachable");
-            }
-            out.push_str(&self.render("", &format!("m_{name}_{}", key.sym), &params, &func));
         }
         Ok(out)
     }
@@ -615,17 +625,18 @@ impl<'a> Compiler<'a> {
         let Some(p) = func.this.and_then(|id| self.classes[id].parent) else {
             return self.err(s.span, "`super` outside a subclass");
         };
-        let Some((sig, d)) = self.classes[p].methods.get(&*m.sym).cloned() else {
+        let name = self.method_called(func, c, p, m)?;
+        let Some((sig, d)) = self.classes[p].methods.get(&name).cloned() else {
             return self.err(m.span, format!("`{}` has no method `{}`", self.classes[p].shown, m.sym));
         };
-        if self.method_decl(d, &m.sym).is_none_or(|f| f.body.is_none()) {
+        if self.method_decl(d, &name).is_none_or(|f| f.body.is_none()) {
             return self.err(m.span, format!("`{}` has no body in `{}`", m.sym, self.classes[d].shown));
         }
         self.impure(func);
         self.this(func, s.span)?;
-        let key = format!("{}.{}", self.classes[self.method_root(p, &m.sym)].name, m.sym);
+        let key = format!("{}.{}", self.classes[self.method_root(p, &name)].name, name);
         self.args(func, c.span, &c.args, &sig.params, key)?;
-        func.emit(&format!("call $m_{}_{}", self.classes[d].name, m.sym));
+        func.emit(&format!("call $m_{}_{name}", self.classes[d].name));
         Ok(sig.ret)
     }
 
@@ -969,27 +980,28 @@ local.set $x
             let code = format!("struct.get ${} {idx}\n", self.cname(cid));
             return self.call_closure(func, c.span, f, &code, &c.args);
         }
-        let Some((sig, _)) = self.classes[cid].methods.get(&*p.sym).cloned() else {
+        let name = self.method_called(func, c, cid, p)?;
+        let Some((sig, _)) = self.classes[cid].methods.get(&name).cloned() else {
             return self.err(
                 p.span,
                 format!("`{}` has no method `{}`", self.classes[cid].shown, p.sym),
             );
         };
         self.impure(func);
-        let defs = self.defs(cid, &p.sym);
+        let defs = self.defs(cid, &name);
         let target = match defs.as_slice() {
             [d] => {
                 if !self.subclass(cid, *d) {
                     func.emit(&format!("ref.cast (ref null ${})", self.cname(*d)));
                 }
-                format!("m_{}_{}", self.classes[*d].name, p.sym)
+                format!("m_{}_{}", self.classes[*d].name, name)
             }
             _ => {
-                self.dispatch.insert((cid, p.sym.to_string()));
-                format!("d_{}_{}", self.classes[cid].name, p.sym)
+                self.dispatch.insert((cid, name.clone()));
+                format!("d_{}_{}", self.classes[cid].name, name)
             }
         };
-        let key = format!("{}.{}", self.classes[self.method_root(cid, &p.sym)].name, p.sym);
+        let key = format!("{}.{}", self.classes[self.method_root(cid, &name)].name, name);
         self.args(func, c.span, &c.args, &sig.params, key)?;
         func.emit(&format!("call ${target}"));
         Ok(sig.ret)

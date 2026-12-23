@@ -7,3 +7,5 @@ cat tama dog 3
 4 null true true
 f object
 true true
+P1 1 null string s number 1.5 P2 b
+1 8 yes s!

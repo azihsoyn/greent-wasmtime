@@ -104,6 +104,9 @@ struct Class<'m> {
     fields: Vec<(String, Ty)>,
     /// Inherited too: a method's signature and the class that defines it.
     methods: HashMap<String, (Sig, usize)>,
+    /// Methods with type parameters: the class that first declares each, and
+    /// the one that defines it here. Their instances are in `methods`.
+    generic_methods: HashMap<String, (usize, usize)>,
     /// The constructor's parameters (inherited when there is no constructor).
     ctor: Vec<Ty>,
 }
@@ -159,14 +162,16 @@ fn compile_module(cm: &SourceMap, module: &ast::Module) -> R<String> {
             generic_classes: HashMap::new(),
             class_instances: HashMap::new(),
             new_instances: RefCell::new(Vec::new()),
+            new_methods: RefCell::new(Vec::new()),
             consts: HashMap::new(),
         };
         let out = c.module(module);
         // Classes are declared before anything is compiled, so a new instance
         // of a generic class starts over. An error may only be its absence.
-        let new = c.new_instances.take();
-        if !new.is_empty() {
+        let (new, new_methods) = (c.new_instances.take(), c.new_methods.take());
+        if !new.is_empty() || !new_methods.is_empty() {
             spec.class_instances.extend(new);
+            spec.method_instances.extend(new_methods);
             continue;
         }
         let out = out?;
@@ -202,6 +207,9 @@ struct Spec {
     /// The instances of generic classes: the class and its type arguments,
     /// which only name instances before it.
     class_instances: Vec<(String, Vec<TyKey>)>,
+    /// The instances of generic methods: the class that first declares the
+    /// method, its name and its type arguments.
+    method_instances: Vec<(String, String, Vec<TyKey>)>,
 }
 
 /// What a test proved about an integer variable: its value is in lo..=hi.
@@ -262,6 +270,7 @@ struct Compiler<'a> {
     generic_classes: HashMap<String, &'a ast::Class>,
     class_instances: HashMap<(String, Vec<TyKey>), usize>,
     new_instances: RefCell<Vec<(String, Vec<TyKey>)>>,
+    new_methods: RefCell<Vec<(String, String, Vec<TyKey>)>>,
     spec: Spec,
 }
 
@@ -2329,6 +2338,14 @@ mod tests {
             "must call `super(...)`",
         );
         fails("class A {} class B extends A { m(): void { super.m(); } }", "`A` has no method `m`");
+        fails("class A { m<T>(x: T): T { return x; } } class B extends A { m(x: number): number { return x; } }", "`m` overrides a method with another signature");
+        fails("class A { m(x: number): number { return x; } } class B extends A { m<T>(x: T): T { return x; } }", "`m` overrides a method with another signature");
+        fails("class A { m<T>(): void {} } new A().m();", "cannot infer `T` of `m`");
+        fails("class A { m<T>(x: T): T { return x; } } new A().m<number, string>(1);", "`m` takes 1 type argument");
+        fails(
+            "class B<T> { v: T; constructor(v: T) { this.v = v; } } class A { m<T>(x: T): void { this.m(new B<T>(x)); } } new A().m(1);",
+            "more than 500 instances",
+        );
         fails("class A { m(): void { super.m(); } }", "`super` outside a subclass");
         fails(
             "abstract class A { abstract m(): void; } class B extends A { m(): void { super.m(); } }",
