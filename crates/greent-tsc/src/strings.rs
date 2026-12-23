@@ -120,6 +120,11 @@ impl Compiler<'_> {
                 let (yes, no) = (self.lit_index("true".encode_utf16().collect()), self.lit_index("false".encode_utf16().collect()));
                 func.emit(&format!("if (result (ref null $S))\ncall $lit{yes}\nelse\ncall $lit{no}\nend"));
             }
+            Ty::Null | Ty::Undef => {
+                let lit = self.lit_index(self.tn(ty).encode_utf16().collect());
+                func.emit(&format!("drop\ncall $lit{lit}"));
+            }
+            Ty::Union(u) => self.union_to_string(func, span, u)?,
             t => return self.err(span, format!("{} cannot be turned into a string yet", self.tn(t))),
         }
         Ok(())
@@ -986,17 +991,29 @@ const EXTRA: &[(&str, &[&str], &str)] = &[
     ("$u_print", &["$num_print"], r#"
 (func $u_print (param $v anyref)
   (if (ref.is_null (local.get $v)) (then (call $rt_str (i32.const 8201) (i32.const 4)) (return)))
+  (if (ref.test (ref $Und) (local.get $v)) (then (call $rt_str (i32.const 8205) (i32.const 9)) (return)))
   (if (ref.test (ref i31) (local.get $v))
     (then (call $rt_bool (i31.get_s (ref.cast (ref i31) (local.get $v)))) (return)))
   (if (ref.test (ref $S) (local.get $v))
     (then (call $str_print (ref.cast (ref $S) (local.get $v))) (return)))
   (call $num_print (struct.get $Num 0 (ref.cast (ref $Num) (local.get $v)))))
 "#),
+    ("$u_eq", &[], r#"
+;; `===` of what two unions hold: numbers and strings by value.
+(func $u_eq (param $a anyref) (param $b anyref) (result i32)
+  (if (i32.and (ref.test (ref $Num) (local.get $a)) (ref.test (ref $Num) (local.get $b)))
+    (then (return (f64.eq (struct.get $Num 0 (ref.cast (ref $Num) (local.get $a)))
+                          (struct.get $Num 0 (ref.cast (ref $Num) (local.get $b)))))))
+  (if (i32.and (ref.test (ref $S) (local.get $a)) (ref.test (ref $S) (local.get $b)))
+    (then (return (call $str_eq (ref.cast (ref $S) (local.get $a)) (ref.cast (ref $S) (local.get $b))))))
+  (ref.eq (ref.cast eqref (local.get $a)) (ref.cast eqref (local.get $b))))
+"#),
     ("$u_truthy", &[], r#"
 ;; JavaScript's truthiness of what a union holds.
 (func $u_truthy (param $v anyref) (result i32)
   (local $x f64)
   (if (ref.is_null (local.get $v)) (then (return (i32.const 0))))
+  (if (ref.test (ref $Und) (local.get $v)) (then (return (i32.const 0))))
   (if (ref.test (ref i31) (local.get $v)) (then (return (i31.get_s (ref.cast (ref i31) (local.get $v))))))
   (if (ref.test (ref $S) (local.get $v))
     (then (return (i32.ne (struct.get $S 0 (ref.cast (ref $S) (local.get $v))) (i32.const 0)))))

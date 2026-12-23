@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use swc_common::{Span, Spanned};
 use swc_ecma_ast as ast;
+use swc_ecma_visit::{Visit, VisitWith};
 
 use super::{leaves, strings::LoopReads, strip, Compiler, Func, Label, Slot, R, Ty};
 
@@ -19,6 +20,23 @@ fn ident(name: &str, span: Span) -> ast::Expr {
 
 fn binary(op: ast::BinaryOp, left: ast::Expr, right: ast::Expr, span: Span) -> ast::Expr {
     ast::Expr::Bin(ast::BinExpr { span, op, left: Box::new(left), right: Box::new(right) })
+}
+
+/// Whether there is any `break`, and any `continue`, in `s`.
+pub(super) fn jumps(s: &ast::Stmt) -> (bool, bool) {
+    #[derive(Default)]
+    struct Jumps(bool, bool);
+    impl Visit for Jumps {
+        fn visit_break_stmt(&mut self, _: &ast::BreakStmt) {
+            self.0 = true;
+        }
+        fn visit_continue_stmt(&mut self, _: &ast::ContinueStmt) {
+            self.1 = true;
+        }
+    }
+    let mut j = Jumps::default();
+    s.visit_with(&mut j);
+    (j.0, j.1)
 }
 
 /// The scope of a function's `var`s: its body's, under every block's.
@@ -69,7 +87,7 @@ impl<'a> Compiler<'a> {
     }
 
     pub(super) fn switch(&mut self, func: &mut Func, s: &ast::SwitchStmt) -> R<()> {
-        let (bounds, narrow) = (func.bounds.len(), func.narrow.len());
+        let bounds = func.bounds.len();
         func.scopes.push(HashMap::new());
         // `switch (x)` and `switch (typeof x)` narrow `x`.
         let narrows = match strip(&s.discriminant) {
@@ -101,6 +119,8 @@ impl<'a> Compiler<'a> {
             }
             func.emit(&format!("br {}", default.unwrap_or(n)));
         }
+        self.forget_assigned(func, &s.cases);
+        let before = func.narrow.clone();
         // The tests that lead to the body being compiled, once nothing falls
         // into it.
         let mut tests: Vec<ast::Expr> = Vec::new();
@@ -127,13 +147,13 @@ impl<'a> Compiler<'a> {
                     }
                     None => None,
                 };
-                func.narrow.extend(known.unwrap_or_default());
+                func.narrow_to(known.unwrap_or_default());
             }
             for s in &c.cons {
                 self.stmt(func, s)?;
             }
             func.bounds.truncate(bounds);
-            func.narrow.truncate(narrow);
+            func.narrow = before.clone();
             falls = !c.cons.last().is_some_and(leaves);
             tests.clear();
         }
@@ -202,6 +222,8 @@ impl<'a> Compiler<'a> {
         let (xs, i) = (func.temp(ty), func.temp(Ty::Int));
         let next = (ty == Ty::Str).then(|| func.temp(Ty::Int));
         func.emit(&format!("local.set {xs}\ni32.const 0\nlocal.set {i}"));
+        self.forget_assigned(func, &f.body);
+        let before = func.narrow.clone();
         let at = func.code.len();
         func.loops.push(LoopReads { at, reads: Vec::new(), counter: None, test: None });
         let named = func.loop_label.take();
@@ -256,6 +278,7 @@ impl<'a> Compiler<'a> {
         func.emit("end");
         let reads = func.loops.pop().expect("pushed above");
         self.hoist_string_reads(func, reads);
+        func.narrow = before;
         Ok(())
     }
 
@@ -290,7 +313,10 @@ impl<'a> Compiler<'a> {
         }
         func.emit("block");
         func.labels.push(Label::BreakTo(id));
+        let before = func.narrow.clone();
         self.stmt(func, &l.body)?;
+        func.narrow = before;
+        self.forget_assigned(func, &l.body);
         func.labels.pop();
         func.emit("end");
         func.names.pop();

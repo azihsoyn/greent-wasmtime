@@ -46,7 +46,7 @@ impl<'a> Compiler<'a> {
     /// The type of a `catch` variable: anything a program can throw but
     /// arrays and functions.
     fn caught_type(&self) -> Ty {
-        let mut members = vec![Ty::Null, Ty::Bool, Ty::Num, Ty::Str];
+        let mut members = vec![Ty::Null, Ty::Undef, Ty::Bool, Ty::Num, Ty::Str];
         members.extend((0..self.classes.len()).map(Ty::Obj));
         self.union_of(members)
     }
@@ -67,11 +67,18 @@ impl<'a> Compiler<'a> {
         ));
         func.finally.push(Finally { how: how.clone(), value: value.clone(), jumps: BTreeSet::new() });
         func.labels.extend([Label::Finally, Label::Other, Label::Other]);
+        let before = func.narrow.clone();
         self.try_catch(func, t)?;
+        // `finally` runs whatever happened before it.
+        let after = std::mem::replace(&mut func.narrow, before);
+        self.forget_assigned(func, &t.block);
+        self.forget_assigned(func, &t.handler);
         func.labels.truncate(func.labels.len() - 3);
         let jumps = func.finally.pop().expect("pushed above").jumps;
         func.emit(&format!("end\nbr $finally\nend\nlocal.set {x}\ni32.const {BY_THROW}\nlocal.set {how}\nend"));
         self.block(func, &fin.stmts)?;
+        func.narrow = after;
+        self.forget_assigned(func, fin);
         func.emit(&format!("local.get {how}\ni32.const {BY_THROW}\ni32.eq\nif\nlocal.get {x}\nthrow_ref\nend"));
         for by in jumps {
             func.emit(&format!("local.get {how}\ni32.const {by}\ni32.eq\nif"));
@@ -143,7 +150,10 @@ impl<'a> Compiler<'a> {
         };
         func.emit("block $try_done\nblock $caught (result anyref)\ntry_table (catch $exc $caught)");
         func.labels.extend([Label::Other, Label::Other, Label::Other]);
+        let before = func.narrow.clone();
         self.block(func, &t.block.stmts)?;
+        let after = std::mem::replace(&mut func.narrow, before);
+        self.forget_assigned(func, &t.block);
         func.labels.truncate(func.labels.len() - 3);
         func.emit("end\nbr $try_done\nend");
         func.labels.push(Label::Other);
@@ -160,6 +170,12 @@ impl<'a> Compiler<'a> {
             None => func.emit("drop"),
         }
         self.block(func, &h.body.stmts)?;
+        let leaves = |b: &ast::BlockStmt| b.stmts.last().is_some_and(super::leaves);
+        if leaves(&h.body) {
+            func.narrow = after;
+        } else if !leaves(&t.block) {
+            func.narrow = self.merged(after, std::mem::take(&mut func.narrow));
+        }
         func.scopes.pop();
         func.labels.pop();
         func.emit("end");
@@ -170,12 +186,10 @@ impl<'a> Compiler<'a> {
     fn block(&mut self, func: &mut Func, stmts: &[ast::Stmt]) -> R<()> {
         func.scopes.push(HashMap::new());
         let bounds = func.bounds.len();
-        let narrow = func.narrow.len();
         for s in stmts {
             self.stmt(func, s)?;
         }
         func.bounds.truncate(bounds);
-        func.narrow.truncate(narrow);
         func.scopes.pop();
         Ok(())
     }

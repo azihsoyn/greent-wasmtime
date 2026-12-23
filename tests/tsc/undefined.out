@@ -1,0 +1,38 @@
+undefined true true undefined undefined
+5 true true number 5
+7 8 undefined undefined null undefined
+true false true none
+ empty true true
+3 2 0 3 NaN s b -0
+4 5 4
+p true 1 p
+yes false 12
+cond
+6
+hush p
+hush p
+hush p
+7
+undefined undefined nick true
+pp 3 2 8
+1 undefined - 1 2 - 1 undefined 3
+102 3
+1 undefined
+undefined late
+n undefined undefined undefined
+n 1 undefined 8
+undefined 2 3 2
+hush n
+undefined 8
+2 deep!
+undefined undefined
+nothing there
+3 6 3
+-805306368
+2122317824
+4294967295
+true false true false true false true false true
+a! 8 other none
+set
+true undefined
+14 undefined
