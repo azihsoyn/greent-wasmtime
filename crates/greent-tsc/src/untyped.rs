@@ -1215,6 +1215,7 @@ impl VisitMut for Plainer {
     }
 
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        super::desugar::reflect(e);
         // A method that is read from an object always has its `this`, so
         // `this.f = this.f.bind(this)` does nothing.
         if let ast::Expr::Assign(a) = e {

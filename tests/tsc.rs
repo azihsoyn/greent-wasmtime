@@ -483,6 +483,18 @@ fn commonjs_matches_node() {
     run_file("commonjs/inside", "js");
 }
 
+/// `process.nextTick`, `error.stack`, `Reflect` and others.
+#[test]
+fn js_everyday5_matches_node() {
+    run_file("js-everyday5", "js");
+}
+
+/// `process.nextTick` in a file with imports: other jobs come first.
+#[test]
+fn ticks_of_modules_match_node() {
+    run_file("ticks", "mjs");
+}
+
 /// `const` functions used by functions before them.
 #[test]
 fn js_later_functions_match_node() {

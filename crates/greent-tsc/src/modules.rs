@@ -241,6 +241,9 @@ impl Joiner<'_> {
             commonjs = super::commonjs::to_modules(&mut module, path, entry).or_else(|(span, why)| self.err(span, why))?;
         }
         let mut file = File { of: self.of, commonjs, built_in: name.starts_with("node:"), javascript: super::untyped::is_javascript(name), ..File::default() };
+        // Jobs come before those of `process.nextTick` after the program, but
+        // not in a file without `import` and `export`.
+        let jobs_first = id == 0 && !commonjs && module.body.iter().any(|i| matches!(i, ast::ModuleItem::ModuleDecl(_)));
         // A class is no value, and a function is better not to be one.
         let mut fixed = HashSet::new();
         for item in &module.body {
@@ -398,6 +401,9 @@ impl Joiner<'_> {
                 file.runs.push(from);
                 file.imports.insert("process".into(), Source { from: From::Name(from, DEFAULT.into()), span: Span::default() });
             }
+        }
+        if jobs_first && self.ids.contains_key(&(self.of, PathBuf::from("node:process"))) {
+            file.stmts.insert(0, super::desugar::ticks_later());
         }
         self.files[id] = file;
         Ok(id)

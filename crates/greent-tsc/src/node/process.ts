@@ -43,6 +43,8 @@ export class Process {
     __wasi_proc_exit(code ?? this.code ?? 0);
     throw new Error("the program has ended");
   }
+  nextTick(f: (...args: any[]) => any, ...args: any[]): void { __loop.ticks.push(() => { f(...args); }); }
+  emitWarning(what: unknown): void { console.error("(greent) Warning: " + (what instanceof Error ? what.message : what)); }
   cwd(): string { return this.env["PWD"] ?? "/"; }
   uptime(): number { return performance.now() / 1000; }
   hrtime(since?: [number, number]): [number, number] {
