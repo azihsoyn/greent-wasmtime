@@ -440,3 +440,9 @@ fn node_modules_match_node() {
 fn date_matches_node() {
     run("date");
 }
+
+/// Calls that never return, as a part of an expression.
+#[test]
+fn never_matches_node() {
+    run("never");
+}

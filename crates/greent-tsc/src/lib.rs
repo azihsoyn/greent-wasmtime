@@ -1508,6 +1508,7 @@ impl<'a> Compiler<'a> {
         if Self::suspend(func, e) {
             return Ok(());
         }
+        let e = desugar::never(e).unwrap_or(e);
         match e {
             ast::Expr::Assign(a) => self.assign(func, a, false).map(drop),
             ast::Expr::Update(u) => self.update(func, u, false).map(drop),
@@ -2075,6 +2076,16 @@ impl<'a> Compiler<'a> {
     }
 
     /// `test ? a : b`; `hint` is the type expected of it.
+    /// An arm of `a ? b : c`, compiled aside.
+    fn arm(&mut self, func: &mut Func, e: &ast::Expr, hint: Option<Ty>) -> R<(Ty, String)> {
+        let Some(call) = desugar::never(e) else { return self.aside_hint(func, e, hint) };
+        let before = std::mem::take(&mut func.code);
+        let done = self.effect(func, call);
+        func.emit("unreachable");
+        let code = std::mem::replace(&mut func.code, before);
+        done.map(|()| (Ty::Void, code))
+    }
+
     fn conditional(&mut self, func: &mut Func, c: &ast::CondExpr, hint: Option<Ty>) -> R<Ty> {
         let (yes, no) = (
             self.facts(func, &c.test, false),
@@ -2090,15 +2101,24 @@ impl<'a> Compiler<'a> {
         let before = func.narrow.clone();
         func.bounds.extend(yes);
         func.narrow_to(narrow_yes);
-        let cons = self.aside_hint(func, &c.cons, hint);
+        let cons = self.arm(func, &c.cons, hint);
         func.bounds.truncate(bounds);
         let after_cons = std::mem::replace(&mut func.narrow, before);
         func.bounds.extend(no);
         func.narrow_to(narrow_no);
-        let alt = self.aside_hint(func, &c.alt, hint);
+        let alt = self.arm(func, &c.alt, hint);
         func.bounds.truncate(bounds);
-        func.narrow = self.merged(after_cons, std::mem::take(&mut func.narrow));
-        let ((cons_ty, mut cons), (alt_ty, mut alt)) = (cons?, alt?);
+        let ((mut cons_ty, mut cons), (mut alt_ty, mut alt)) = (cons?, alt?);
+        // An arm that never returns has the type of the other, and what is
+        // known after the other holds.
+        match (desugar::never(&c.cons), desugar::never(&c.alt)) {
+            (Some(_), None) => cons_ty = alt_ty,
+            (None, Some(_)) => {
+                alt_ty = cons_ty;
+                func.narrow = after_cons;
+            }
+            _ => func.narrow = self.merged(after_cons, std::mem::take(&mut func.narrow)),
+        }
         if cons_ty == Ty::Void {
             return self.err(c.cons.span(), "a void value has no result");
         }
