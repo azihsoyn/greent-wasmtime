@@ -1220,6 +1220,9 @@ impl<'a> Compiler<'a> {
         }
         let key = self.member_path(func, m).map(|(k, _)| k);
         let obj = self.expr(func, &m.obj)?;
+        if let Some(ty) = self.shapes_read(func, m, obj)? {
+            return Ok(ty);
+        }
         let obj = self.holder(func, &m.obj, obj, &m.prop, false)?;
         if let (true, Ty::Str, ast::MemberProp::Computed(c)) = (self.loose_arrays(func), obj, &m.prop) {
             if let Some(ty) = self.char_read(func, &c.expr)? {
@@ -1527,7 +1530,7 @@ local.set $x
         if obj.numeric() || obj == Ty::Bool {
             return self.primitive_method(func, c, p, obj);
         }
-        if self.is_unknown(obj) {
+        if self.is_unknown(obj) || (matches!(obj, Ty::Union(_)) && self.loose_arrays(func)) {
             let unknown = self.unknown();
             self.coerce(func, m.span, unknown, obj)?;
             return self.any_method(func, c.span, &p.sym, &c.args);

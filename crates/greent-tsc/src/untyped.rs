@@ -306,6 +306,20 @@ impl Types {
     /// The type of what `s` holds, if it is one that is worth to know.
     fn known(&self, s: &Set, span: Span) -> Option<Box<ast::TsType>> {
         use ast::TsKeywordTypeKind as K;
+        if !s.more.is_empty() {
+            if s.bits & !(NULL | UNDEF) != 0 || s.holds_functions() {
+                return None;
+            }
+            let mut types = Vec::new();
+            for class in s.class.iter().chain(&s.more).copied().map(Some) {
+                if self.infer.is_dictionary(class.expect("just made")) {
+                    return None;
+                }
+                types.push(self.known(&Set { class, ..Set::default() }, span)?);
+            }
+            let union = ast::TsUnionOrIntersectionType::TsUnionType(ast::TsUnionType { span, types });
+            return Some(or_nothing(s, Box::new(ast::TsType::TsUnionOrIntersectionType(union)), span));
+        }
         if let Some(c) = s.class {
             let name = self.infer.class_name(c);
             if self.infer.is_dictionary(c) {
