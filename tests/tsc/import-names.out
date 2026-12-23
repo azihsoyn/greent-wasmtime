@@ -1,0 +1,4 @@
+mine 5 3 { size: 7, name: 'n' } [ 'size', 'name' ]
+abab
+2
+missing

@@ -142,7 +142,8 @@ impl<'a> Compiler<'a> {
                 K::TsNumberKeyword => Ok(Ty::Num),
                 K::TsBooleanKeyword => Ok(Ty::Bool),
                 K::TsStringKeyword => Ok(Ty::Str),
-                K::TsVoidKeyword => Ok(Ty::Void),
+                // `desugar.rs` ends what calls a function that gives `never`.
+                K::TsVoidKeyword | K::TsNeverKeyword => Ok(Ty::Void),
                 K::TsNullKeyword => Ok(Ty::Null),
                 K::TsUndefinedKeyword => Ok(Ty::Undef),
                 K::TsUnknownKeyword | K::TsAnyKeyword => Ok(self.unknown()),

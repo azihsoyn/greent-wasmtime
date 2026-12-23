@@ -1,0 +1,54 @@
+import { strings, writeAll } from "greent:sys";
+
+export class WriteStream {
+  fd: number;
+  isTTY: boolean = false;
+  constructor(fd: number) { this.fd = fd; }
+  write(data: string | Uint8Array): boolean {
+    if (typeof data === "string") writeAll(this.fd, __bytes(data), __size8(data), "");
+    else writeAll(this.fd, __raw(data), data.length, "");
+    return true;
+  }
+}
+
+function environ(): Record<string, string | undefined> {
+  const out: Record<string, string | undefined> = {};
+  for (const s of strings(true)) {
+    const at = s.indexOf("=");
+    if (at > 0) out[s.slice(0, at)] = s.slice(at + 1);
+  }
+  return out;
+}
+
+export class Process {
+  // As in Node, the program that runs it comes first.
+  argv: string[] = ["greent", ...strings(false)];
+  env: Record<string, string | undefined> = environ();
+  platform: string = "wasi";
+  arch: string = "wasm32";
+  pid: number = 1;
+  stdout: WriteStream = new WriteStream(1);
+  stderr: WriteStream = new WriteStream(2);
+  private code: number | undefined = undefined;
+  get exitCode(): number | undefined { return this.code; }
+  set exitCode(code: number | undefined) {
+    this.code = code;
+    __exitCode(code ?? 0);
+  }
+  exit(code?: number): never {
+    __flush();
+    __wasi_proc_exit(code ?? this.code ?? 0);
+    throw new Error("the program has ended");
+  }
+  cwd(): string { return this.env["PWD"] ?? "/"; }
+  uptime(): number { return performance.now() / 1000; }
+  hrtime(since?: [number, number]): [number, number] {
+    const now = performance.now(), s = Math.floor(now / 1000), ns = Math.floor((now - s * 1000) * 1000000);
+    if (since === undefined) return [s, ns];
+    const [a, b] = since;
+    return ns < b ? [s - a - 1, ns - b + 1000000000] : [s - a, ns - b];
+  }
+}
+
+const process = new Process();
+export default process;

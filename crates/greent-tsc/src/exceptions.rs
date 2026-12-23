@@ -30,6 +30,20 @@ const BY_CONTINUE: i32 = 4;
 /// `break` to label number `n` is `BY_LABEL + 2n`, `continue` one more.
 const BY_LABEL: i32 = 5;
 
+/// Runs the program; the library's function `uncaught` prints an exception
+/// that nothing catches, and ends it.
+pub(super) fn start(uncaught: &str) -> String {
+    format!(
+        "
+(func $_start (export \"_start\")
+  (block $caught (result anyref)
+    (try_table (catch $exc $caught) (call $main))
+    (return))
+  (call $f_{uncaught}))
+"
+    )
+}
+
 impl<'a> Compiler<'a> {
     pub(super) fn throw(&mut self, func: &mut Func, t: &ast::ThrowStmt) -> R<()> {
         let ty = self.expr(func, &t.arg)?;

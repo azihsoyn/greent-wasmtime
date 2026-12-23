@@ -52,6 +52,7 @@ mod resume;
 mod promises;
 mod returns;
 mod strings;
+mod system;
 mod takes;
 mod typed;
 mod unions;
@@ -221,7 +222,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) 
         let out = c.module(module, &needs.unused(&spec.library));
         let out = c.find_types(out);
         // Another function of the library may need classes that were left out.
-        let called = c.library.iter().chain(c.instances.iter().map(|i| &i.0)).filter(|n| n.starts_with("__"));
+        let called = c.library.iter().chain(c.instances.iter().map(|i| &i.0)).filter(|n| n.starts_with("__") && !n.starts_with("__uncaught"));
         c.spec.library.extend(called.cloned());
         c.spec.library.extend(c.wanted.take());
         if out.is_err() && c.spec.library != spec.library {
@@ -241,6 +242,11 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) 
         if !new.is_empty() || !new_methods.is_empty() {
             spec.class_instances.extend(new);
             spec.method_instances.extend(new_methods);
+            continue;
+        }
+        // The error may be that the type of an object is not there yet.
+        if out.is_err() && c.spec.made != spec.made {
+            spec.made = c.spec.made;
             continue;
         }
         let out = out?;
@@ -743,20 +749,39 @@ impl<'a> Compiler<'a> {
         // The library's functions that are called, and those they call.
         let mut done = BTreeSet::new();
         let mut taken = 0;
+        let mut uncaught = None;
         loop {
             while taken < self.takes.borrow().len() {
                 out.push_str(&self.take_func(taken)?);
                 self.compile_instances(&mut out, &mut instances)?;
                 taken += 1;
             }
-            let Some(name) = self.library.iter().find(|n| !done.contains(*n)).cloned() else { break };
+            let Some(name) = self.library.iter().find(|n| !done.contains(*n)).cloned() else {
+                // What nothing catches is printed.
+                const THROW: &str = "throw $exc";
+                if uncaught.is_none() && (out.contains(THROW) || start.code.contains(THROW)) {
+                    // A program without the class cannot throw an `Error`.
+                    let name = if self.class_ids.contains_key("Error") { "__uncaught" } else { "__uncaughtValue" };
+                    self.signed(Span::default(), name)?;
+                    self.library.insert(name.into());
+                    uncaught = Some(name);
+                    continue;
+                }
+                break;
+            };
             let f = self.decls[&name];
             out.push_str(&self.compile_fn(&name, f)?);
             self.compile_instances(&mut out, &mut instances)?;
             done.insert(name);
         }
         start.emit("call $rt_flush");
-        out.push_str(&self.render("(export \"_start\")", "_start", &[], &start));
+        start.emit(system::end(&out));
+        if let Some(name) = uncaught {
+            out.push_str(&self.render("", "main", &[], &start));
+            out.push_str(&exceptions::start(name));
+        } else {
+            out.push_str(&self.render("(export \"_start\")", "_start", &[], &start));
+        }
         for (c, m) in std::mem::take(&mut self.dispatch) {
             out.push_str(&self.dispatcher(c, &m));
         }
@@ -774,6 +799,7 @@ impl<'a> Compiler<'a> {
             // Before the globals that start with it; imports come first.
             out.insert_str(RUNTIME.len(), "(global $undef (ref $Und) (struct.new $Und))\n");
         }
+        system::add(&mut out);
         if out.contains("call $rt_sleep") {
             out.insert_str(0, promises::SLEEP_IMPORT);
             out.push_str(promises::SLEEP);
@@ -1254,6 +1280,8 @@ impl<'a> Compiler<'a> {
             S::Return(r) => {
                 match (&r.arg, func.ret) {
                     (None, Ty::Void) => {}
+                    // `return f();`, where `f` gives nothing either.
+                    (Some(e), Ty::Void) if matches!(strip(e), ast::Expr::Call(_)) => self.effect(func, e)?,
                     (None, ret) if self.takes_undefined(ret) => func.emit("global.get $undef"),
                     (Some(e), ret) if ret != Ty::Void => {
                         let ty = self.expr_hint(func, e, Some(ret))?;
@@ -2599,6 +2627,9 @@ impl<'a> Compiler<'a> {
             return self.hash(func, c);
         }
         if let ast::Expr::Ident(i) = &**callee {
+            if let Some(ty) = self.system_call(func, c, &i.sym)? {
+                return Ok(ty);
+            }
             if let Some(ty) = self.store_call(func, c, &i.sym)? {
                 return Ok(ty);
             }
@@ -3029,7 +3060,7 @@ mod tests {
             "export let x = 1;\nexport class C { y: number = 1; }\nexport function f(): number { return 1; }\nconst own = 1;",
         );
         for (main, msg) in [
-            ("import { x } from 'fs';", "main.ts:1:19: cannot import `fs`"),
+            ("import { x } from 'react';", "main.ts:1:19: cannot import `react`"),
             ("import { x } from './no';", "main.ts:1:19: cannot find `./no`"),
             ("import { own } from './a';", "main.ts:1:10: the imported file has no export `own`"),
             ("import a from './a';", "no export `default`"),

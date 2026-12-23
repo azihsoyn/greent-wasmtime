@@ -396,6 +396,11 @@ fn greent_runs_typescript() {
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("main.ts:1:19: expected number, found string"), "{err}");
+    // An exception that nothing catches, after what was printed before it.
+    std::fs::write(&main, "console.log(1);\nfunction f(): void { throw new TypeError(\"no\"); }\nf();\n").unwrap();
+    let out = greent(&main);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!((&*out.stdout, &*out.stderr), (&b"1\n"[..], &b"TypeError: no\n"[..]));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -403,4 +408,29 @@ fn greent_runs_typescript() {
 #[test]
 fn overloads_match_node() {
     run("overloads");
+}
+
+/// Names of fields in files that are joined, and functions that never return.
+#[test]
+fn import_names_match_node() {
+    run("import-names");
+}
+
+/// `node:fs`, `node:path` and `process`.
+#[test]
+fn node_modules_match_node() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tsc/node/files.ts");
+    let dir = std::env::temp_dir().join(format!("greent-node-files-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let greent = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_greent")).current_dir(&dir).args(args).output().unwrap();
+    let file = file.to_str().unwrap();
+    let out = greent(&["--dir", ".", "--env", "GREETING=hi", file, "one", "two"]);
+    assert_eq!(out.status.code(), Some(3), "{}", String::from_utf8_lossy(&out.stderr));
+    let want = std::fs::read_to_string(file.replace(".ts", ".out")).unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), want);
+    // Without `--dir`, no file is there.
+    let out = greent(&[file]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("EACCES"), "{}", String::from_utf8_lossy(&out.stderr));
+    let _ = std::fs::remove_dir_all(&dir);
 }
