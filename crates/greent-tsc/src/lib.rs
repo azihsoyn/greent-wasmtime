@@ -37,6 +37,7 @@ mod closures;
 mod exceptions;
 mod flow;
 mod generics;
+mod library;
 mod modules;
 mod narrow;
 mod numstr;
@@ -183,6 +184,8 @@ fn compile_module(cm: &SourceMap, module: &ast::Module) -> R<String> {
             conforming: RefCell::new(Vec::new()),
             new_flows: RefCell::new(BTreeSet::new()),
             accesses: RefCell::new(BTreeSet::new()),
+            adapters: RefCell::new(BTreeSet::new()),
+            library: BTreeSet::new(),
         };
         let out = c.module(module);
         c.spec.flows.extend(c.new_flows.take());
@@ -307,6 +310,10 @@ struct Compiler<'a> {
     conforming: RefCell<Vec<(usize, usize)>>,
     new_flows: RefCell<BTreeSet<(String, String)>>,
     accesses: RefCell<BTreeSet<objects::Access>>,
+    /// The function types to turn into others (to, from), and the library's
+    /// functions that are called.
+    adapters: RefCell<BTreeSet<(usize, usize)>>,
+    library: BTreeSet<String>,
     spec: Spec,
 }
 
@@ -385,6 +392,8 @@ struct Func {
     literal_this: Option<(usize, String)>,
     /// The type expected of the `||`, `&&` or `??` about to be compiled.
     hint: Option<Ty>,
+    /// The next method call is one of `a.pop()!`.
+    non_null: bool,
     raw: bool,
     assigned_inside: HashSet<String>,
     code: String,
@@ -415,6 +424,7 @@ impl Func {
             narrow: Vec::new(),
             literal_this: None,
             hint: None,
+            non_null: false,
             raw: false,
             assigned_inside: HashSet::new(),
             code: String::new(),
@@ -566,18 +576,28 @@ impl<'a> Compiler<'a> {
         }
         for s in &stmts {
             if let ast::Stmt::Decl(ast::Decl::Fn(f)) = s {
-                if f.function.type_params.is_none() {
+                if f.function.type_params.is_none() && !f.ident.sym.starts_with("__") {
                     out.push_str(&self.compile_fn(&f.ident.sym, &f.function)?);
                 }
             }
         }
-        self.compile_instances(&mut out)?;
+        let mut instances = 0;
+        self.compile_instances(&mut out, &mut instances)?;
+        // The library's functions that are called, and those they call.
+        let mut done = BTreeSet::new();
+        while let Some(name) = self.library.iter().find(|n| !done.contains(*n)).cloned() {
+            let f = self.decls[&name];
+            out.push_str(&self.compile_fn(&name, f)?);
+            self.compile_instances(&mut out, &mut instances)?;
+            done.insert(name);
+        }
         start.emit("call $rt_flush");
         out.push_str(&self.render("(export \"_start\")", "_start", &[], &start));
         for (c, m) in std::mem::take(&mut self.dispatch) {
             out.push_str(&self.dispatcher(c, &m));
         }
         out.push_str(&self.access_funcs()?);
+        out.push_str(&self.adapter_funcs());
         out.push_str(&self.array_helpers());
         out.push_str(&self.string_runtime());
         out.push_str(&self.closure_funcs());
@@ -835,6 +855,12 @@ impl<'a> Compiler<'a> {
         self.check(span, want, got)?;
         self.flow(want, got);
         match (want, got) {
+            (Ty::Fn(_), Ty::Fn(_)) => func.code.push_str(&self.convert(got, want)),
+            (Ty::Union(u), Ty::Fn(_)) => {
+                let to = self.members(u).into_iter().find(|m| *m == got);
+                let to = to.or_else(|| self.members(u).into_iter().find(|m| *m != Ty::Null && self.assignable(*m, got)));
+                func.code.push_str(&self.convert(got, to.unwrap_or(got)));
+            }
             (Ty::Union(_), g) if !matches!(g, Ty::Union(_)) => self.to_union(func, g),
             (Ty::Num, Ty::Int) => func.emit("f64.convert_i32_s"),
             (Ty::Int, Ty::Num) => func.emit("i32.trunc_sat_f64_s"),
@@ -1274,6 +1300,11 @@ impl<'a> Compiler<'a> {
             A::NullishAssign => return self.logical_assign(func, a, ast::BinaryOp::NullishCoalescing, keep),
             _ => {}
         }
+        if let (A::Assign, false, ast::Expr::Member(m)) = (a.op, keep, assign_target(a)) {
+            if matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "length") && matches!(self.aside(func, &m.obj)?.0, Ty::Arr(_)) {
+                return self.set_length(func, &m, &a.right).map(|()| Ty::Void);
+            }
+        }
         let before = func.code.len();
         let (place, ty) = match &a.left {
             ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i)) => {
@@ -1603,7 +1634,14 @@ impl<'a> Compiler<'a> {
                 self.check(a.span, want, got)?;
                 Ok(got)
             }
-            E::TsNonNull(n) => self.expr(func, &n.expr),
+            E::TsNonNull(n) => {
+                if let ast::Expr::Call(c) = strip(&n.expr) {
+                    func.non_null = matches!(&c.callee, ast::Callee::Expr(e) if matches!(&**e, ast::Expr::Member(_)));
+                }
+                let ty = self.expr(func, &n.expr);
+                func.non_null = false;
+                Ok(self.non_null(func, ty?))
+            }
             e => self.err(e.span(), "this expression is not supported yet"),
         }
     }
@@ -2110,6 +2148,9 @@ impl<'a> Compiler<'a> {
         if is_member(&c.callee, "String", "fromCharCode") {
             return self.from_char_code(func, c);
         }
+        if let Some(ty) = self.array_static(func, c)? {
+            return Ok(ty);
+        }
         if is_member(&c.callee, "performance", "now") && c.args.is_empty() {
             self.impure(func);
             func.emit("call $rt_now");
@@ -2127,6 +2168,19 @@ impl<'a> Compiler<'a> {
                 "round" => (1, "call $rt_round"),
                 _ => return self.err(c.span, format!("`Math.{m}` is not supported yet")),
             };
+            if matches!(m, "min" | "max") && (c.args.len() != 2 || c.args.iter().any(|a| a.spread.is_some())) {
+                // Any number of them, by way of an array.
+                let elems = c.args.iter().cloned().map(Some).collect();
+                let all = ast::Expr::Array(ast::ArrayLit { span: c.span, elems });
+                let nums = self.array(Ty::Num);
+                self.expr_hint(func, &all, Some(nums))?;
+                let name = format!("__math_{m}");
+                self.library.insert(name.clone());
+                self.impure(func);
+                let wrap = func.kind == Kind::Plain && self.int_version(&name);
+                func.emit(&format!("call ${}_{name}", if wrap { "w" } else { "f" }));
+                return Ok(Ty::Num);
+            }
             if c.args.len() != arity {
                 return self.err(c.span, format!("`Math.{m}` takes {arity} arguments here"));
             }
@@ -2173,6 +2227,9 @@ impl<'a> Compiler<'a> {
             return self.err(name.span, format!("`{}` is not a function", name.sym));
         };
         let (params, ret) = (sig.params.clone(), sig.ret);
+        if name.sym.starts_with("__") && !self.generics.contains_key(&*name.sym) {
+            self.library.insert(callee.clone());
+        }
         let defaults: Vec<Option<&'a ast::Expr>> = match self.decls.get(&*name.sym) {
             Some(f) => f
                 .params

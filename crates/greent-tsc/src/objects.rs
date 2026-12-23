@@ -460,7 +460,7 @@ impl<'a> Compiler<'a> {
 
     /// The code that turns the `from` on the stack into a `to`. What only an
     /// unsound program can get wrong traps.
-    fn convert(&self, from: Ty, to: Ty) -> String {
+    pub(super) fn convert(&self, from: Ty, to: Ty) -> String {
         match (from, to) {
             _ if from == to => String::new(),
             (Ty::Int, Ty::Num) => "f64.convert_i32_s\n".into(),
@@ -471,6 +471,10 @@ impl<'a> Compiler<'a> {
                 let mut f = Func::new("", Kind::Plain, Ty::Void);
                 self.from_union(&mut f, to);
                 f.code
+            }
+            (Ty::Fn(g), Ty::Fn(w)) => {
+                self.adapters.borrow_mut().insert((w, g));
+                format!("call $adapt_{w}_{g}\n")
             }
             (Ty::Obj(a), Ty::Obj(b)) if !self.open(b) && !self.subclass(a, b) => format!("ref.cast {}\n", self.wt(to)),
             _ => String::new(),
@@ -587,15 +591,17 @@ impl<'a> Compiler<'a> {
                         return Err(format!("`{name}` of `{shown}` is not a function"));
                     };
                     let (obj, cn) = cast(self, idx);
-                    let t = format!("$fn{g}");
+                    let f = self.fn_member(want).expect("a method");
+                    let callee = format!("{}{}", self.convert(ty, Ty::Fn(g)), self.convert(Ty::Fn(g), Ty::Fn(f)));
+                    let t = format!("$fn{f}");
                     if !locals.contains(&format!("(local {t} ")) {
-                        let _ = writeln!(locals, "(local {t} (ref null $FN{g}))");
+                        let _ = writeln!(locals, "(local {t} (ref null $FN{f}))");
                     }
-                    let mut s = format!("{obj}struct.get ${cn} {idx}\n{}local.tee {t}\n", self.convert(ty, Ty::Fn(g)));
+                    let mut s = format!("{obj}struct.get ${cn} {idx}\n{callee}local.tee {t}\n");
                     for i in 0..params.len() {
                         let _ = writeln!(s, "local.get $a{i}");
                     }
-                    let _ = writeln!(s, "local.get {t}\nstruct.get $FN{g} 0\ncall_indirect $fns (type $FT{g})");
+                    let _ = writeln!(s, "local.get {t}\nstruct.get $FN{f} 0\ncall_indirect $fns (type $FT{f})");
                     return Ok(s);
                 }
                 let Some((sig, d)) = self.classes[id].methods.get(&name).cloned() else {

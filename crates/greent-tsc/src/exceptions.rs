@@ -11,9 +11,6 @@ use swc_ecma_ast as ast;
 
 use super::{unions, Compiler, Func, Label, R, Ty};
 
-/// `Error`, for programs that use it without declaring it.
-pub(super) const ERROR_CLASS: &str = "\nclass Error {\n  message: string;\n  constructor(message: string) {\n    this.message = message;\n  }\n}\n";
-
 /// A `try` with `finally` being compiled. Whatever leaves the `try` or its
 /// `catch` first notes how in `how`, then runs `finally`, which goes on with it.
 pub(super) struct Finally {

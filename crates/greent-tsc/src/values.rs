@@ -68,9 +68,9 @@ impl<'a> Compiler<'a> {
     pub(super) fn joined(&self, a: Ty, b: Ty) -> Ty {
         let ty = if a.numeric() && b.numeric() {
             if a == b { a } else { Ty::Num }
-        } else if self.assignable(a, b) {
+        } else if self.same_code(a, b) && self.assignable(a, b) {
             a
-        } else if self.assignable(b, a) {
+        } else if self.same_code(b, a) && self.assignable(b, a) {
             b
         } else {
             self.union_of(vec![a, b])
@@ -132,7 +132,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// `ty` without `null` and `undefined`.
-    fn non_nullish(&self, ty: Ty) -> Ty {
+    pub(super) fn non_nullish(&self, ty: Ty) -> Ty {
         match ty {
             Ty::Union(u) => {
                 let rest: Vec<Ty> = self.members(u).into_iter().filter(|m| !m.nullish()).collect();

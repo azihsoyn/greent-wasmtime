@@ -67,24 +67,56 @@ pub(super) struct AssignedInside {
 }
 
 impl AssignedInside {
-    fn inside<N: VisitWith<Assigned> + VisitWith<Self>>(&mut self, n: &N) {
+    /// `own` are variables of the function itself, which hide others in all
+    /// of it.
+    fn inside<N: VisitWith<Assigned>>(&mut self, n: &N, own: &[String]) {
         let mut a = Assigned::default();
         n.visit_children_with(&mut a);
-        self.vars.extend(a.vars);
+        self.vars.extend(a.vars.into_iter().filter(|v| !own.contains(v)));
     }
 }
 
+/// The parameters and the variables that the body declares outside any block.
+fn own_names<'p>(params: impl Iterator<Item = &'p ast::Pat>, body: &[ast::Stmt]) -> Vec<String> {
+    fn name(p: &ast::Pat) -> Option<String> {
+        match p {
+            ast::Pat::Ident(b) => Some(b.id.sym.to_string()),
+            ast::Pat::Assign(a) => name(&a.left),
+            _ => None,
+        }
+    }
+    let mut out: Vec<String> = params.filter_map(name).collect();
+    for s in body {
+        if let ast::Stmt::Decl(ast::Decl::Var(v)) = s {
+            out.extend(v.decls.iter().filter_map(|d| name(&d.name)));
+        }
+    }
+    out
+}
+
 impl Visit for AssignedInside {
+    fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
+        // The library's functions assign nothing of the program's.
+        if !f.ident.sym.starts_with("__") {
+            f.visit_children_with(self);
+        }
+    }
+
     fn visit_function(&mut self, f: &ast::Function) {
-        self.inside(f);
+        let body = f.body.as_ref().map_or(&[][..], |b| &b.stmts[..]);
+        self.inside(f, &own_names(f.params.iter().map(|p| &p.pat), body));
     }
 
     fn visit_arrow_expr(&mut self, a: &ast::ArrowExpr) {
-        self.inside(a);
+        let body = match &*a.body {
+            ast::ArrowFunctionBody::FunctionBody(b) => &b.stmts[..],
+            ast::ArrowFunctionBody::Expr(_) => &[][..],
+        };
+        self.inside(a, &own_names(a.params.iter(), body));
     }
 
     fn visit_constructor(&mut self, c: &ast::Constructor) {
-        self.inside(c);
+        self.inside(c, &[]);
     }
 }
 

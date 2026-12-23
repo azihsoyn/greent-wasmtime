@@ -141,6 +141,72 @@ impl<'a> Compiler<'a> {
         format!("({}) => {}", params.join(", "), self.tn(sig.ret))
     }
 
+    /// Whether a function of type `got` can be called as one of type `want`.
+    pub(super) fn fn_fits(&self, want: usize, got: usize) -> bool {
+        let (want, got) = (self.sig_of(want), self.sig_of(got));
+        let params = got.params.iter().enumerate().all(|(i, t)| match want.params.get(i) {
+            Some(w) => self.assignable(*t, *w) || self.assignable(*w, *t),
+            None => self.takes_undefined(*t),
+        });
+        params && (want.ret == Ty::Void || self.assignable(want.ret, got.ret) || (got.ret == Ty::Void && self.takes_undefined(want.ret)))
+    }
+
+    /// Whether a `got` is a `want` as it is, when it can be assigned to one.
+    pub(super) fn same_code(&self, want: Ty, got: Ty) -> bool {
+        match (want, got) {
+            (Ty::Fn(w), Ty::Fn(g)) => w == g,
+            (Ty::Union(u), Ty::Fn(_)) => self.members(u).contains(&got),
+            _ => true,
+        }
+    }
+
+    /// `$adapt_<want>_<got>`: makes a closure of one type that calls one of
+    /// another, converting the arguments and the result.
+    pub(super) fn adapter_funcs(&mut self) -> String {
+        let mut done = std::collections::BTreeSet::new();
+        let mut out = String::new();
+        loop {
+            // One may need another.
+            let next = self.adapters.borrow().iter().find(|a| !done.contains(*a)).copied();
+            let Some((w, g)) = next else { return out };
+            done.insert((w, g));
+            let (want, got) = (self.sig_of(w), self.sig_of(g));
+            let number = self.fn_number(format!("$ad_{w}_{g}"));
+            self.closure_types.push(format!("(type $AD_{w}_{g} (sub final $FN{w} (struct (field i32) (field (ref null $FN{g})))))\n"));
+            let _ = writeln!(out, "(func $adapt_{w}_{g} (param $f (ref null $FN{g})) (result (ref null $FN{w}))\nlocal.get $f\nref.is_null\nif\nref.null none\nreturn\nend\ni32.const {number}\nlocal.get $f\nstruct.new $AD_{w}_{g})");
+            let _ = write!(out, "(func $ad_{w}_{g} (type $FT{w}) (param $env (ref null $FN{w}))");
+            for (i, t) in want.params.iter().enumerate() {
+                let _ = write!(out, " (param $a{i} {})", self.wt(*t));
+            }
+            if want.ret != Ty::Void {
+                let _ = write!(out, " (result {})", self.wt(want.ret));
+            }
+            let _ = writeln!(out, "\n(local $f (ref null $FN{g}))\nlocal.get $env\nref.cast (ref $AD_{w}_{g})\nstruct.get $AD_{w}_{g} 1\nlocal.tee $f");
+            for (i, t) in got.params.iter().enumerate() {
+                match want.params.get(i) {
+                    Some(p) => {
+                        if self.assignable(*t, *p) {
+                            self.flow(*t, *p);
+                        }
+                        let _ = write!(out, "local.get $a{i}\n{}", self.convert(*p, *t));
+                    }
+                    None => out.push_str("global.get $undef\n"),
+                }
+            }
+            let _ = writeln!(out, "local.get $f\nstruct.get $FN{g} 0\ncall_indirect $fns (type $FT{g})");
+            match (want.ret, got.ret) {
+                (Ty::Void, Ty::Void) => {}
+                (Ty::Void, _) => out.push_str("drop\n"),
+                (_, Ty::Void) => out.push_str("global.get $undef\n"),
+                (w, g) => {
+                    self.flow(w, g);
+                    out.push_str(&self.convert(g, w));
+                }
+            }
+            out.push_str(")\n");
+        }
+    }
+
     /// The cell type for variables of type `ty`.
     pub(super) fn box_type(&self, ty: Ty) -> usize {
         let mut boxes = self.boxes.borrow_mut();
@@ -248,6 +314,12 @@ impl<'a> Compiler<'a> {
                 _ => return self.err(p.span(), format!("`{name}` needs a type")),
             };
             params.push((name, ty));
+        }
+        // What it is called with and does not take.
+        if let Some(h) = &hint {
+            for (k, t) in h.params.iter().enumerate().skip(params.len()) {
+                params.push((format!("%rest{k}"), *t));
+            }
         }
         let ret = match (ret_ann, &hint, &body) {
             (Some(t), _, _) => Some(self.ty(&t.type_ann)?),
