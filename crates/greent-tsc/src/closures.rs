@@ -122,8 +122,18 @@ impl<'a> Compiler<'a> {
     pub(super) fn ts_signature(&self, list: &[ast::TsFnParam], ret: &ast::TsType) -> R<Ty> {
         let mut params = Vec::new();
         for p in list {
-            let ast::TsFnParam::Ident(b) = p else {
-                return self.err(p.span(), "only plain parameters are supported yet");
+            let b = match p {
+                ast::TsFnParam::Ident(b) => b,
+                ast::TsFnParam::Rest(r) => {
+                    let Some(t) = &r.type_ann else { return self.err(r.span, "a parameter needs a type") };
+                    let ty = self.ty(&t.type_ann)?;
+                    if !matches!(ty, Ty::Arr(_)) {
+                        return self.err(r.span, "a rest parameter must be an array");
+                    }
+                    params.push(ty);
+                    continue;
+                }
+                p => return self.err(p.span(), "only plain parameters are supported yet"),
             };
             match &b.type_ann {
                 Some(t) if b.id.optional => params.push(self.optional(self.ty(&t.type_ann)?)),
@@ -132,7 +142,8 @@ impl<'a> Compiler<'a> {
             }
         }
         let ret = self.ty(ret)?;
-        Ok(self.fn_type(Sig { params, ret }))
+        let rest = matches!(list.last(), Some(ast::TsFnParam::Rest(_)));
+        Ok(self.fn_type(Sig { params, ret, rest, infer: false }))
     }
 
     pub(super) fn fn_type_name(&self, i: usize) -> String {
@@ -148,7 +159,7 @@ impl<'a> Compiler<'a> {
             Some(w) => self.assignable(*t, *w) || self.assignable(*w, *t),
             None => self.takes_undefined(*t),
         });
-        params && (want.ret == Ty::Void || self.assignable(want.ret, got.ret) || (got.ret == Ty::Void && self.takes_undefined(want.ret)))
+        params && want.rest == got.rest && (want.ret == Ty::Void || self.assignable(want.ret, got.ret) || (got.ret == Ty::Void && self.takes_undefined(want.ret)))
     }
 
     /// Whether a `got` is a `want` as it is, when it can be assigned to one.
@@ -315,8 +326,10 @@ impl<'a> Compiler<'a> {
             };
             params.push((name, ty));
         }
+        let mut rest = matches!(pats.last(), Some(ast::Pat::Rest(_)));
         // What it is called with and does not take.
         if let Some(h) = &hint {
+            rest |= h.rest && params.len() < h.params.len();
             for (k, t) in h.params.iter().enumerate().skip(params.len()) {
                 params.push((format!("%rest{k}"), *t));
             }
@@ -393,13 +406,10 @@ impl<'a> Compiler<'a> {
         let ret = match (ret, &body) {
             (None, Body::Block(b)) => {
                 let (mut probe, _) = build(self, Ty::Void);
-                probe.infer_ret = Some(None);
-                self.begin_body(&mut probe, &b.stmts[..]);
-                probe.scopes.push(Default::default());
-                for st in &b.stmts {
-                    self.stmt(&mut probe, st)?;
+                match self.body_type(&mut probe, &b.stmts)? {
+                    Ty::Null => return self.err(span, "the function needs a return type"),
+                    t => Some(t),
                 }
-                Some(probe.infer_ret.flatten().unwrap_or(Ty::Void))
             }
             (ret, _) => ret,
         };
@@ -440,7 +450,7 @@ impl<'a> Compiler<'a> {
                 ret
             }
         };
-        let sig = Sig { params: params.iter().map(|(_, t)| *t).collect(), ret };
+        let sig = Sig { params: params.iter().map(|(_, t)| *t).collect(), ret, rest, infer: false };
         let Ty::Fn(f) = self.fn_type(sig) else { unreachable!() };
         // The environment, once the closure's type is known.
         inner.code.insert_str(0, &format!("local.get $env\nref.cast (ref $C{n})\nlocal.set $envc\n"));
@@ -508,6 +518,7 @@ impl<'a> Compiler<'a> {
     /// Calls the closure of type `$FN{f}` whose code (pushing it) is `callee`.
     pub(super) fn call_closure(&mut self, func: &mut Func, span: Span, f: usize, callee: &str, args: &[ast::ExprOrSpread]) -> R<Ty> {
         let sig = self.sig_of(f);
+        let args = &self.arguments(func, args, &sig.params, sig.rest)?[..];
         let least = sig.params.iter().rposition(|t| !self.takes_undefined(*t)).map_or(0, |i| i + 1);
         if args.len() < least || args.len() > sig.params.len() {
             return self.err(span, format!("the function takes {} arguments", sig.params.len()));
@@ -522,7 +533,7 @@ impl<'a> Compiler<'a> {
                 continue;
             };
             if a.spread.is_some() {
-                return self.err(a.span(), "spread arguments are not supported yet");
+                return self.err(a.span(), "only an array literal or a tuple can be spread into these parameters");
             }
             let got = self.expr_hint(func, &a.expr, Some(*want))?;
             self.coerce(func, a.span(), *want, got)?;

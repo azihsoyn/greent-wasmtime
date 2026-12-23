@@ -228,3 +228,33 @@ fn reduce_matches_node() {
 fn map_set_match_node() {
     run("map-set");
 }
+
+/// Return types that are not written, rest parameters and `**`.
+#[test]
+fn inferred_returns_and_rest_parameters_match_node() {
+    run("inferred");
+}
+
+/// Numbers to strings and back, in every form.
+#[test]
+fn number_library_matches_node() {
+    run("number-library");
+}
+
+/// The functions of `Math`.
+#[test]
+fn math_matches_node() {
+    run("math");
+}
+
+/// String methods written in TypeScript, and the classes of errors.
+#[test]
+fn string_library_matches_node() {
+    run("string-library");
+}
+
+/// Locals that start as int32s, past int32, at -0 and in closures.
+#[test]
+fn int_locals_match_node() {
+    run("int-locals");
+}

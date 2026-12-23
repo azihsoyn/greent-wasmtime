@@ -3,10 +3,30 @@
 // array calls `__array_map(a, f)`.
 
 class Error {
+  name: string = "Error";
   message: string;
-  constructor(message: string) {
-    this.message = message;
+  constructor(message?: string) {
+    this.message = message ?? "";
   }
+  toString(): string {
+    return this.message === "" ? this.name : this.name + ": " + this.message;
+  }
+}
+
+class TypeError extends Error {
+  constructor(message?: string) { super(message); this.name = "TypeError"; }
+}
+
+class RangeError extends Error {
+  constructor(message?: string) { super(message); this.name = "RangeError"; }
+}
+
+class SyntaxError extends Error {
+  constructor(message?: string) { super(message); this.name = "SyntaxError"; }
+}
+
+class ReferenceError extends Error {
+  constructor(message?: string) { super(message); this.name = "ReferenceError"; }
 }
 
 function __array_forEach<T>(a: T[], f: (x: T, i: number, a: T[]) => void): void {
@@ -505,3 +525,1230 @@ type ReadonlySet<T> = Set<T>;
 type IterableIterator<T> = __Iterator<T>;
 type MapIterator<T> = __Iterator<T>;
 type SetIterator<T> = __Iterator<T>;
+
+// --- Numbers and strings. `x.m(...)` calls `__num_m` or `__str_m`, and
+// `Number.f(...)` calls `__Number_f`.
+
+function __isNaN(x: number): boolean { return x !== x; }
+function __isFinite(x: number): boolean { return x - x === 0; }
+function __Number_isNaN(x: number): boolean { return x !== x; }
+function __Number_isFinite(x: number): boolean { return x - x === 0; }
+function __Number_isInteger(x: number): boolean { return x - x === 0 && Math.trunc(x) === x; }
+function __Number_isSafeInteger(x: number): boolean {
+  return x - x === 0 && Math.trunc(x) === x && Math.abs(x) <= 9007199254740991;
+}
+function __Number_parseFloat(s: string): number { return __parseFloat(s); }
+function __Number_parseInt(s: string, radix: number = 10): number { return __parseInt(s, radix); }
+
+// The digits of m * 2^e, or of (m + 1/2) * 2^e with `half`: an integer m and
+// the exact value, as limbs of 7 digits, the lowest first. Below the decimal
+// point are `-e` digits (one more with `half`) if that is not negative.
+function __limbs(m: number, e: number, half: boolean): number[] {
+  const out: number[] = [];
+  while (m > 0) { const q = Math.floor(m / 10000000); out.push(m - q * 10000000); m = q; }
+  if (half) { __times(out, 2, 1); e--; }
+  while (e >= 20) { __times(out, 1048576, 0); e -= 20; }
+  while (e > 0) { __times(out, 2, 0); e--; }
+  while (e <= -10) { __times(out, 9765625, 0); e += 10; }
+  while (e < 0) { __times(out, 5, 0); e++; }
+  return out;
+}
+
+function __times(a: number[], by: number, add: number): void {
+  let carry = add;
+  for (let i = 0; i < a.length; i++) {
+    const v = a[i] * by + carry;
+    carry = Math.floor(v / 10000000);
+    a[i] = v - carry * 10000000;
+  }
+  while (carry > 0) { const q = Math.floor(carry / 10000000); a.push(carry - q * 10000000); carry = q; }
+}
+
+function __digits(limbs: number[]): string {
+  if (limbs.length === 0) return "0";
+  let s = "" + limbs[limbs.length - 1];
+  for (let i = limbs.length - 2; i >= 0; i--) s += __str_padStart("" + limbs[i], 7, "0");
+  return s;
+}
+
+// A finite x >= 0 as an integer times 2^e: the integer. `__exponent` is e.
+function __mantissa(x: number): number {
+  const hi = __hi(x), top = hi & 0xFFFFF;
+  return (hi >>> 20 === 0 ? top : top + 0x100000) * 4294967296 + __lo(x);
+}
+
+function __exponent(x: number): number {
+  const e = __hi(x) >>> 20;
+  return (e === 0 ? 1 : e) - 1075;
+}
+
+// `digits` (a number without its point) rounded to its first `keep` digits,
+// halves up. It may get one digit more.
+function __rounded(digits: string, keep: number): string {
+  if (keep >= digits.length) return digits + "0".repeat(keep - digits.length);
+  if (keep < 0) return "";
+  const up = digits.charCodeAt(keep) >= 53;
+  if (!up) return digits.slice(0, keep);
+  let i = keep - 1;
+  while (i >= 0 && digits.charCodeAt(i) === 57) i--;
+  const zeros = "0".repeat(keep - 1 - i);
+  if (i < 0) return "1" + zeros;
+  return digits.slice(0, i) + String.fromCharCode(digits.charCodeAt(i) + 1) + zeros;
+}
+
+function __num_toFixed(x: number, places: number = 0): string {
+  if (places < 0 || places > 100) throw new RangeError("toFixed() digits argument must be between 0 and 100");
+  if (!(Math.abs(x) < 1e21)) return "" + x;
+  const f = Math.trunc(places), a = Math.abs(x);
+  if (f <= 15 && a < 4503599627370496) {
+    // The fraction in units of the last place, unless it is so near to a half
+    // that its rounding may decide.
+    let whole = Math.floor(a);
+    const units = __power10(f), p = (a - whole) * units;
+    let n = Math.floor(p);
+    const d = p - n;
+    if (Math.abs(d - 0.5) > p * 3e-16 && d !== 0.5) {
+      if (d > 0.5) n++;
+      if (n === units) { n = 0; whole++; }
+      const s = f === 0 ? "" + whole : whole + "." + __str_padStart("" + n, f, "0");
+      return x < 0 ? "-" + s : s;
+    }
+  }
+  const e = __exponent(a), below = e < 0 ? -e : 0;
+  let digits = __digits(__limbs(__mantissa(a), e, false));
+  digits = __str_padStart(digits, below + 1, "0");
+  let s = __rounded(digits, digits.length - below + f);
+  s = __str_padStart(s, f + 1, "0");
+  if (f > 0) s = s.slice(0, s.length - f) + "." + s.slice(s.length - f);
+  return x < 0 ? "-" + s : s;
+}
+
+// The first `n` digits of a finite x > 0, and its decimal exponent after them.
+function __scientific(x: number, n: number): string {
+  const e = __exponent(x), below = e < 0 ? -e : 0;
+  const digits = __digits(__limbs(__mantissa(x), e, false));
+  let exp = digits.length - 1 - below;
+  let s = __rounded(digits, n);
+  if (s.length > n) { s = s.slice(0, n); exp++; }
+  return s + "e" + exp;
+}
+
+function __exponential(digits: string, exp: string): string {
+  const e = exp.charCodeAt(0) === 45 ? exp : "+" + exp;
+  return (digits.length > 1 ? digits.charAt(0) + "." + digits.slice(1) : digits) + "e" + e;
+}
+
+function __num_toExponential(x: number, places: number = -1): string {
+  if (x - x !== 0) return "" + x;
+  if (places > 100 || places < -1) throw new RangeError("toExponential() argument must be between 0 and 100");
+  const sign = x < 0 ? "-" : "", a = Math.abs(x);
+  if (a === 0) return sign + __exponential("0" + "0".repeat(Math.max(places, 0)), "0");
+  if (places < 0) {
+    // As many digits as tell it from other numbers: those of `"" + a`.
+    let s = "" + a, exp = 0;
+    const at = s.indexOf("e");
+    if (at >= 0) { exp = __toNumber(s.slice(at + 1)); s = s.slice(0, at); }
+    const dot = s.indexOf(".");
+    if (dot >= 0) { exp += dot - 1; s = s.slice(0, dot) + s.slice(dot + 1); } else exp += s.length - 1;
+    let from = 0, to = s.length;
+    while (s.charCodeAt(from) === 48) { from++; exp--; }
+    while (to > from + 1 && s.charCodeAt(to - 1) === 48) to--;
+    return sign + __exponential(s.slice(from, to), "" + exp);
+  }
+  const s = __scientific(a, Math.trunc(places) + 1), at = s.indexOf("e");
+  return sign + __exponential(s.slice(0, at), s.slice(at + 1));
+}
+
+function __num_toPrecision(x: number, precision: number = -1): string {
+  if (precision === -1 || x - x !== 0) return "" + x;
+  if (precision < 1 || precision > 100) throw new RangeError("toPrecision() argument must be between 1 and 100");
+  const p = Math.trunc(precision), sign = x < 0 ? "-" : "", a = Math.abs(x);
+  if (a === 0) return sign + (p > 1 ? "0." + "0".repeat(p - 1) : "0");
+  const s = __scientific(a, p), at = s.indexOf("e"), digits = s.slice(0, at), exp = __toNumber(s.slice(at + 1));
+  if (exp < -6 || exp >= p) return sign + __exponential(digits, "" + exp);
+  if (exp === p - 1) return sign + digits;
+  if (exp >= 0) return sign + digits.slice(0, exp + 1) + "." + digits.slice(exp + 1);
+  return sign + "0." + "0".repeat(-exp - 1) + digits;
+}
+
+function __num_toString(x: number, radix: number = 10): string {
+  if (radix < 2 || radix > 36) throw new RangeError("toString() radix argument must be between 2 and 36");
+  if (radix === 10 || x - x !== 0) return "" + x;
+  const chars = "0123456789abcdefghijklmnopqrstuvwxyz", a = Math.abs(x);
+  let whole = Math.floor(a), part = a - whole;
+  if (part === 0 && a <= 9007199254740991) {
+    let s = "";
+    do {
+      const rest = Math.floor(whole / radix);
+      s = chars.charAt(whole - rest * radix) + s;
+      whole = rest;
+    } while (whole > 0);
+    return x < 0 ? "-" + s : s;
+  }
+  // Digits of the fraction until they tell the number from its neighbours.
+  let delta = Math.max(0.5 * (__next(a, 1) - a), 5e-324);
+  const digits: number[] = [];
+  if (part >= delta) {
+    while (true) {
+      part *= radix;
+      delta *= radix;
+      const d = Math.trunc(part);
+      digits.push(d);
+      part -= d;
+      if (part > 0.5 || (part === 0.5 && (d & 1) === 1)) {
+        if (part + delta > 1) {
+          // Rounds up, with a carry.
+          while (true) {
+            if (digits.length === 0) { whole += 1; break; }
+            const last = digits.pop()!;
+            if (last + 1 < radix) { digits.push(last + 1); break; }
+          }
+          break;
+        }
+      }
+      if (part < delta) break;
+    }
+  }
+  let s = "";
+  while (__exponent(whole / radix) > 0) { whole /= radix; s = "0" + s; }
+  do {
+    const d = whole % radix;
+    s = chars.charAt(d) + s;
+    whole = (whole - d) / radix;
+  } while (whole > 0);
+  if (digits.length > 0) s += "." + digits.map((d) => chars.charAt(d)).join("");
+  return x < 0 ? "-" + s : s;
+}
+
+// The number `by` places from x >= 0 in the order of the numbers.
+function __next(x: number, by: number): number {
+  let hi = __hi(x), lo = __lo(x) + by;
+  if (lo > 4294967295) { lo -= 4294967296; hi++; } else if (lo < 0) { lo += 4294967296; hi--; }
+  return __fromBits(hi, lo);
+}
+
+// 0.d1d2d3... * 10^point, for digits without zeros at either end: the nearest
+// number, an even one if two are.
+function __nearest(digits: string, point: number): number {
+  const n = digits.length;
+  if (n === 0) return 0;
+  if (n <= 15) {
+    // Both are exact, so one operation rounds right.
+    const m = __small(digits), e = point - n;
+    if (e >= 0 && e <= 22) return m * __power10(e);
+    if (e < 0 && e >= -22) return m / __power10(-e);
+  }
+  if (point > 309) return Infinity;
+  if (point < -324) return 0;
+  const k = Math.min(n, 15);
+  let x = __small(digits.slice(0, k)), e = point - k;
+  while (e > 0) { const s = Math.min(e, 22); x *= __power10(s); e -= s; }
+  while (e < 0) { const s = Math.min(-e, 22); x /= __power10(s); e += s; }
+  if (x === Infinity) x = Number.MAX_VALUE;
+  // Moves until the value is between the halves around x.
+  while (true) {
+    const above = __compare(digits, point, x);
+    if (above > 0 || (above === 0 && (__lo(x) & 1) === 1)) {
+      if (x === Number.MAX_VALUE) return Infinity;
+      x = __next(x, 1);
+      if (above === 0) return x;
+      continue;
+    }
+    if (x === 0) return 0;
+    const below = __next(x, -1);
+    const c = __compare(digits, point, below);
+    if (c < 0 || (c === 0 && (__lo(x) & 1) === 1)) { x = below; if (c === 0) return x; continue; }
+    return x;
+  }
+}
+
+// Whether 0.digits * 10^point is above (1), at (0) or below (-1) the half
+// between x and the next number.
+function __compare(digits: string, point: number, x: number): number {
+  const e = __exponent(x) - 1, below = e < 0 ? -e : 0;
+  let half = __digits(__limbs(__mantissa(x), __exponent(x), true));
+  const at = half.length - below;
+  if (point !== at) return point > at ? 1 : -1;
+  let to = half.length;
+  while (to > 0 && half.charCodeAt(to - 1) === 48) to--;
+  half = half.slice(0, to);
+  return digits === half ? 0 : digits > half ? 1 : -1;
+}
+
+function __small(digits: string): number {
+  let m = 0;
+  for (let i = 0; i < digits.length; i++) m = m * 10 + (digits.charCodeAt(i) - 48);
+  return m;
+}
+
+function __power10(e: number): number {
+  let p = 1;
+  for (let i = 0; i < e; i++) p *= 10;
+  return p;
+}
+
+// How far a decimal number goes from the start of `s`; 0 if there is none.
+function __decimalEnd(s: string): number {
+  let i = 0;
+  const n = s.length;
+  const digits = (): boolean => {
+    const from = i;
+    while (i < n && s.charCodeAt(i) >= 48 && s.charCodeAt(i) <= 57) i++;
+    return i > from;
+  };
+  if (i < n && (s.charCodeAt(i) === 43 || s.charCodeAt(i) === 45)) i++;
+  if (s.startsWith("Infinity", i)) return i + 8;
+  let any = digits();
+  if (i < n && s.charCodeAt(i) === 46) { i++; if (digits()) any = true; else if (!any) return 0; }
+  if (!any) return 0;
+  const end = i;
+  if (i < n && (s.charCodeAt(i) === 101 || s.charCodeAt(i) === 69)) {
+    i++;
+    if (i < n && (s.charCodeAt(i) === 43 || s.charCodeAt(i) === 45)) i++;
+    if (digits()) return i;
+  }
+  return end;
+}
+
+// The value of a decimal number.
+function __decimal(s: string): number {
+  let i = 0, minus = false;
+  if (s.charCodeAt(0) === 45) { minus = true; i = 1; } else if (s.charCodeAt(0) === 43) i = 1;
+  if (s.startsWith("Infinity", i)) return minus ? -Infinity : Infinity;
+  let digits = "", point = 0, seen = false, from = i;
+  while (i < s.length) {
+    const c = s.charCodeAt(i);
+    if (c === 46) { digits = s.slice(from, i); seen = true; point = digits.length; from = i + 1; }
+    else if (c < 48 || c > 57) break;
+    i++;
+  }
+  digits += s.slice(from, i);
+  if (!seen) point = digits.length;
+  if (i < s.length) {
+    let e = 0, down = false;
+    i++;
+    if (s.charCodeAt(i) === 45) { down = true; i++; } else if (s.charCodeAt(i) === 43) i++;
+    while (i < s.length) { e = Math.min(e * 10 + (s.charCodeAt(i) - 48), 100000); i++; }
+    point += down ? -e : e;
+  }
+  let lead = 0, to = digits.length;
+  while (lead < to && digits.charCodeAt(lead) === 48) lead++;
+  while (to > lead && digits.charCodeAt(to - 1) === 48) to--;
+  const x = __nearest(digits.slice(lead, to), point - lead);
+  return minus ? -x : x;
+}
+
+// Digits, and a point if any: the number, or -1 if there is anything else.
+// Up to 15 digits, so that both the digits and the power are exact.
+function __plain(s: string): number {
+  const n = s.length;
+  if (n === 0 || n > 16) return -1;
+  let m = 0, dot = -1;
+  for (let i = 0; i < n; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 48 && c <= 57) m = m * 10 + (c - 48);
+    else if (c === 46 && dot < 0 && n > 1) dot = i;
+    else return -1;
+  }
+  if (dot < 0) return n === 16 ? -1 : m;
+  return m / __power10(n - 1 - dot);
+}
+
+function __toNumber(text: string): number {
+  const plain = __plain(text);
+  if (plain >= 0) return plain;
+  const s = text.trim();
+  if (s === "") return 0;
+  if (s.length > 2 && s.charCodeAt(0) === 48) {
+    const c = s.charCodeAt(1) | 32, radix = c === 120 ? 16 : c === 111 ? 8 : c === 98 ? 2 : 0;
+    if (radix > 0) return __digitsEnd(s, 2, radix) === s.length ? __inRadix(s, 2, s.length, radix) : NaN;
+  }
+  return __decimalEnd(s) === s.length ? __decimal(s) : NaN;
+}
+
+function __anyToNumber(x: number | string | boolean | null | undefined): number {
+  if (typeof x === "number") return x;
+  if (typeof x === "string") return __toNumber(x);
+  if (typeof x === "boolean") return x ? 1 : 0;
+  return x === null ? 0 : NaN;
+}
+
+function __parseFloat(text: string): number {
+  const plain = __plain(text);
+  if (plain >= 0) return plain;
+  const s = text.trimStart(), end = __decimalEnd(s);
+  return end === 0 ? NaN : __decimal(s.slice(0, end));
+}
+
+function __digitOf(c: number): number {
+  if (c >= 48 && c <= 57) return c - 48;
+  const l = c | 32;
+  return l >= 97 && l <= 122 && c < 128 ? l - 87 : 99;
+}
+
+function __digitsEnd(s: string, from: number, radix: number): number {
+  let i = from;
+  while (i < s.length && __digitOf(s.charCodeAt(i)) < radix) i++;
+  return i;
+}
+
+function __inRadix(s: string, from: number, to: number, radix: number): number {
+  let x = 0;
+  for (let i = from; i < to; i++) x = x * radix + __digitOf(s.charCodeAt(i));
+  return x;
+}
+
+function __parseInt(text: string, radix: number = 0): number {
+  if (radix === 0 || radix === 10) {
+    const plain = __plain(text);
+    if (plain >= 0 && text.charCodeAt(0) !== 46) return Math.floor(plain);
+  }
+  const s = text.trimStart();
+  let i = 0, minus = false, r = radix | 0;
+  if (s.length > 0 && (s.charCodeAt(0) === 45 || s.charCodeAt(0) === 43)) { minus = s.charCodeAt(0) === 45; i = 1; }
+  if ((r === 0 || r === 16) && i + 1 < s.length && s.charCodeAt(i) === 48 && (s.charCodeAt(i + 1) | 32) === 120) { i += 2; r = 16; }
+  if (r === 0) r = 10;
+  if (r < 2 || r > 36) return NaN;
+  const end = __digitsEnd(s, i, r);
+  if (end === i) return NaN;
+  const x = r === 10 ? __decimal(s.slice(i, end)) : __inRadix(s, i, end, r);
+  return minus ? -x : x;
+}
+
+function __str_padStart(s: string, length: number, fill: string = " "): string {
+  const n = length - s.length;
+  if (!(n >= 1) || fill === "") return s;
+  return fill.repeat(Math.ceil(n / fill.length)).slice(0, n) + s;
+}
+
+function __str_padEnd(s: string, length: number, fill: string = " "): string {
+  const n = length - s.length;
+  if (!(n >= 1) || fill === "") return s;
+  return s + fill.repeat(Math.ceil(n / fill.length)).slice(0, n);
+}
+
+function __str_at(s: string, i: number): string | undefined {
+  const n = Math.trunc(i), k = n < 0 ? s.length + n : n;
+  return k >= 0 && k < s.length ? s.charAt(k) : undefined;
+}
+
+function __str_substr(s: string, from: number, length: number = Infinity): string {
+  const start = from < 0 ? Math.max(s.length + from, 0) : from;
+  return length <= 0 ? "" : s.slice(start, start + length);
+}
+
+function __str_codePointAt(s: string, i: number = 0): number | undefined {
+  if (!(i >= 0 && i < s.length)) return undefined;
+  const c = s.charCodeAt(i);
+  if (c < 0xD800 || c > 0xDBFF || i + 1 >= s.length) return c;
+  const d = s.charCodeAt(i + 1);
+  return d >= 0xDC00 && d <= 0xDFFF ? (c - 0xD800) * 1024 + d - 0xDC00 + 65536 : c;
+}
+
+function __String_fromCodePoint(...codes: number[]): string {
+  let s = "";
+  for (const c of codes) {
+    if (!(c >= 0 && c <= 1114111) || c !== Math.trunc(c)) throw new RangeError("Invalid code point " + c);
+    s += c < 65536 ? String.fromCharCode(c) : String.fromCharCode(Math.floor((c - 65536) / 1024) + 0xD800, (c - 65536) % 1024 + 0xDC00);
+  }
+  return s;
+}
+
+// `$$`, `$&`, "$`" and `$'` in a replacement.
+function __expand(by: string, s: string, at: number, what: string): string {
+  if (by.indexOf("$") < 0) return by;
+  let out = "", i = 0;
+  while (i < by.length) {
+    const c = by.charAt(i), d = i + 1 < by.length ? by.charAt(i + 1) : "";
+    if (c === "$" && (d === "$" || d === "&" || d === "`" || d === "'")) {
+      out += d === "$" ? "$" : d === "&" ? what : d === "`" ? s.slice(0, at) : s.slice(at + what.length);
+      i += 2;
+    } else { out += c; i++; }
+  }
+  return out;
+}
+
+function __str_replace(s: string, what: string, by: string | ((what: string, at: number, s: string) => string)): string {
+  const at = s.indexOf(what);
+  if (at < 0) return s;
+  const to = typeof by === "string" ? __expand(by, s, at, what) : by(what, at, s);
+  return s.slice(0, at) + to + s.slice(at + what.length);
+}
+
+function __str_replaceAll(s: string, what: string, by: string | ((what: string, at: number, s: string) => string)): string {
+  let out = "", from = 0, at = s.indexOf(what);
+  while (at >= 0) {
+    out += s.slice(from, at) + (typeof by === "string" ? __expand(by, s, at, what) : by(what, at, s));
+    from = at + what.length;
+    if (what === "") { if (at >= s.length) return out; out += s.charAt(at); from = at + 1; at = from; } else at = s.indexOf(what, from);
+  }
+  return out + s.slice(from);
+}
+
+function __str_toUpperCase(s: string): string { return __changeCase(s, true); }
+function __str_toLowerCase(s: string): string { return __changeCase(s, false); }
+function __str_toLocaleUpperCase(s: string): string { return __changeCase(s, true); }
+function __str_toLocaleLowerCase(s: string): string { return __changeCase(s, false); }
+
+function __changeCase(s: string, upper: boolean): string {
+  const low = upper ? 97 : 65, high = low + 25, by = upper ? -32 : 32;
+  let out = "", from = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 128) return out + s.slice(from, i) + __otherCase(s, i, upper);
+    if (c >= low && c <= high) { out += s.slice(from, i) + String.fromCharCode(c + by); from = i + 1; }
+  }
+  return from === 0 ? s : out + s.slice(from);
+}
+
+// From `at` on, by the table of all characters that have another case.
+function __otherCase(s: string, at: number, upper: boolean): string {
+  const from = upper ? __upperFrom() : __lowerFrom(), to = upper ? __upperTo() : __lowerTo();
+  let out = "";
+  for (let i = at; i < s.length; ) {
+    const c = __str_codePointAt(s, i)!, size = c > 65535 ? 2 : 1;
+    if (c < 128) { out += __changeCase(s.charAt(i), upper); i++; continue; }
+    let lo = 0, hi = from.length;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (from[mid] < c) lo = mid + 1; else hi = mid; }
+    if (!upper && c === 0x3A3) out += __finalSigma(s, i) ? "ς" : "σ";
+    else out += lo < from.length && from[lo] === c ? to[lo] : s.slice(i, i + size);
+    i += size;
+  }
+  return out;
+}
+
+// Whether the sigma at `i` ends a word: a letter before it and none after.
+function __finalSigma(s: string, i: number): boolean {
+  const letter = (k: number): boolean => k >= 0 && k < s.length && (__digitOf(s.charCodeAt(k)) < 36 || s.charCodeAt(k) >= 0xC0);
+  return letter(i - 1) && !letter(i + 1);
+}
+
+// The order of a dictionary, for the characters of ASCII: signs, digits,
+// then letters, small ones first where nothing else differs.
+function __str_localeCompare(a: string, b: string): number {
+  const rank = (c: number): number => {
+    if (c >= 128) return c + 1000;
+    const at = "_-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$0123456789abcdefghijklmnopqrstuvwxyz".indexOf(String.fromCharCode(c >= 65 && c <= 90 ? c + 32 : c));
+    return at < 0 ? c - 200 : at;
+  };
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i++) {
+    const d = rank(a.charCodeAt(i)) - rank(b.charCodeAt(i));
+    if (d !== 0) return d < 0 ? -1 : 1;
+  }
+  if (a.length !== b.length) return a.length < b.length ? -1 : 1;
+  for (let i = 0; i < n; i++) if (a.charCodeAt(i) !== b.charCodeAt(i)) return a.charCodeAt(i) > b.charCodeAt(i) ? -1 : 1;
+  return 0;
+}
+
+class __ArrayEntries<T> extends __Iterator<[number, T]> {
+  list: T[];
+  at: number = -1;
+  constructor(list: T[]) { super(); this.list = list; }
+  __more(): boolean { this.at++; return this.at < this.list.length; }
+  __value(): [number, T] { return [this.at, this.list[this.at]]; }
+}
+
+class __ArrayKeys<T> extends __Iterator<number> {
+  list: T[];
+  at: number = -1;
+  constructor(list: T[]) { super(); this.list = list; }
+  __more(): boolean { this.at++; return this.at < this.list.length; }
+  __value(): number { return this.at; }
+}
+
+class __ArrayValues<T> extends __Iterator<T> {
+  list: T[];
+  at: number = -1;
+  constructor(list: T[]) { super(); this.list = list; }
+  __more(): boolean { this.at++; return this.at < this.list.length; }
+  __value(): T { return this.list[this.at]; }
+}
+
+function __array_entries<T>(a: T[]): __Iterator<[number, T]> { return new __ArrayEntries<T>(a); }
+function __array_keys<T>(a: T[]): __Iterator<number> { return new __ArrayKeys<T>(a); }
+function __array_values<T>(a: T[]): __Iterator<T> { return new __ArrayValues<T>(a); }
+function __Array_of<T>(...xs: T[]): T[] { return xs; }
+
+// --- Math. The functions of fdlibm, which V8 uses too:
+// Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+// Permission to use, copy, modify, and distribute this software is freely
+// granted, provided that this notice is preserved.
+
+function __Math_sign(x: number): number { return x > 0 ? 1 : x < 0 ? -1 : x; }
+
+function __Math_hypot(...xs: number[]): number {
+  let max = 0, nan = false;
+  for (const x of xs) { const a = Math.abs(x); if (a === Infinity) return Infinity; if (a !== a) nan = true; else if (a > max) max = a; }
+  if (nan) return NaN;
+  if (max === 0) return 0;
+  let sum = 0, lost = 0;
+  for (const x of xs) { const n = Math.abs(x) / max, y = n * n - lost, t = sum + y; lost = t - sum - y; sum = t; }
+  return Math.sqrt(sum) * max;
+}
+
+function __withHi(x: number, hi: number): number { return __fromBits(hi >>> 0, __lo(x)); }
+
+function __Math_exp(x: number): number {
+  const hx = __hi(x) & 0x7fffffff, minus = x < 0;
+  if (hx >= 0x40862E42) {
+    if (x !== x) return x;
+    if (x === Infinity) return x;
+    if (x === -Infinity) return 0;
+    if (x > 7.09782712893383973096e+02) return Infinity;
+    if (x < -7.45133219101941108420e+02) return 0;
+  }
+  let hi = 0, lo = 0, k = 0;
+  if (hx > 0x3fd62e42) {
+    if (hx < 0x3FF0A2B2) {
+      if (x === 1) return 2.718281828459045235360;
+      hi = x - (minus ? -6.93147180369123816490e-01 : 6.93147180369123816490e-01);
+      lo = minus ? -1.90821492927058770002e-10 : 1.90821492927058770002e-10;
+      k = minus ? -1 : 1;
+    } else {
+      k = Math.trunc(1.44269504088896338700e+00 * x + (minus ? -0.5 : 0.5));
+      hi = x - k * 6.93147180369123816490e-01;
+      lo = k * 1.90821492927058770002e-10;
+    }
+    x = hi - lo;
+  } else if (hx < 0x3e300000) {
+    return 1 + x;
+  }
+  const t = x * x;
+  const twopk = k >= -1021 ? __fromBits(0x3ff00000 + k * 1048576, 0) : __fromBits(0x3ff00000 + (k + 1000) * 1048576, 0);
+  const c = x - t * (1.66666666666666019037e-01 + t * (-2.77777777770155933842e-03 + t * (6.61375632143793436117e-05 + t * (-1.65339022054652515390e-06 + t * 4.13813679705723846039e-08))));
+  if (k === 0) return 1 - ((x * c) / (c - 2) - x);
+  const y = 1 - ((lo - (x * c) / (2 - c)) - hi);
+  if (k >= -1021) return k === 1024 ? y * 2 * 8.98846567431158e307 : y * twopk;
+  return y * twopk * 9.33263618503218878990e-302;
+}
+
+function __Math_log(x: number): number {
+  let hx = __hi(x) | 0, k = 0;
+  if (hx < 0x00100000) {
+    if (x === 0) return -Infinity;
+    if (x < 0) return NaN;
+    if (x !== x) return x;
+    k -= 54;
+    x *= 1.80143985094819840000e+16;
+    hx = __hi(x) | 0;
+  }
+  if (hx >= 0x7ff00000) return x + x;
+  k += (hx >> 20) - 1023;
+  hx &= 0x000fffff;
+  const i = (hx + 0x95f64) & 0x100000;
+  x = __withHi(x, hx | (i ^ 0x3ff00000));
+  k += i >> 20;
+  const f = x - 1;
+  const ln2hi = 6.93147180369123816490e-01, ln2lo = 1.90821492927058770002e-10;
+  if ((0x000fffff & (2 + hx)) < 3) {
+    if (f === 0) return k === 0 ? 0 : k * ln2hi + k * ln2lo;
+    const R = f * f * (0.5 - 0.33333333333333333 * f);
+    return k === 0 ? f - R : k * ln2hi - ((R - k * ln2lo) - f);
+  }
+  const s = f / (2 + f), z = s * s, w = z * z;
+  const t1 = w * (3.999999999940941908e-01 + w * (2.222219843214978396e-01 + w * 1.531383769920937332e-01));
+  const t2 = z * (6.666666666666735130e-01 + w * (2.857142874366239149e-01 + w * (1.818357216161805012e-01 + w * 1.479819860511658591e-01)));
+  const R = t2 + t1;
+  if (((hx - 0x6147a) | (0x6b851 - hx)) > 0) {
+    const hfsq = 0.5 * f * f;
+    return k === 0 ? f - (hfsq - s * (hfsq + R)) : k * ln2hi - ((hfsq - (s * (hfsq + R) + k * ln2lo)) - f);
+  }
+  return k === 0 ? f - s * (f - R) : k * ln2hi - ((s * (f - R) - k * ln2lo) - f);
+}
+
+// The kernels of sin, cos and tan for |x| <= pi/4, x being the sum x + y.
+function __sinKernel(x: number, y: number, whole: boolean): number {
+  const ix = __hi(x) & 0x7fffffff;
+  if (ix < 0x3e400000 && Math.trunc(x) === 0) return x;
+  const z = x * x, v = z * x;
+  const r = 8.33333333332248946124e-03 + z * (-1.98412698298579493134e-04 + z * (2.75573137070700676789e-06 + z * (-2.50507602534068634195e-08 + z * 1.58969099521155010221e-10)));
+  if (whole) return x + v * (-1.66666666666666324348e-01 + z * r);
+  return x - ((z * (0.5 * y - v * r) - y) - v * -1.66666666666666324348e-01);
+}
+
+function __cosKernel(x: number, y: number): number {
+  const ix = __hi(x) & 0x7fffffff;
+  if (ix < 0x3e400000 && Math.trunc(x) === 0) return 1;
+  const z = x * x;
+  const r = z * (4.16666666666666019037e-02 + z * (-1.38888888888741095749e-03 + z * (2.48015872894767294178e-05 + z * (-2.75573143513906633035e-07 + z * (2.08757232129817482790e-09 + z * -1.13596475577881948265e-11)))));
+  if (ix < 0x3FD33333) return 1 - (0.5 * z - (z * r - x * y));
+  const qx = ix > 0x3fe90000 ? 0.28125 : __fromBits(ix - 0x00200000, 0);
+  const iz = 0.5 * z - qx, a = 1 - qx;
+  return a - (iz - (z * r - x * y));
+}
+
+function __tanKernel(x: number, y: number, iy: number): number {
+  const hx = __hi(x) | 0, ix = hx & 0x7fffffff;
+  if (ix < 0x3e300000 && Math.trunc(x) === 0) {
+    if (((ix | __lo(x)) | (iy + 1)) === 0) return 1 / Math.abs(x);
+    if (iy === 1) return x;
+    const w = x + y, z = __fromBits(__hi(w), 0), v = y - (z - x), a = -1 / w, t = __fromBits(__hi(a), 0), s = 1 + t * z;
+    return t + a * (s + t * v);
+  }
+  if (ix >= 0x3FE59428) {
+    if (hx < 0) { x = -x; y = -y; }
+    x = 7.85398163397448278999e-01 - x + (3.06161699786838301793e-17 - y);
+    y = 0;
+  }
+  const z = x * x, w = z * z;
+  let r = 1.33333333333201242699e-01 + w * (2.18694882948595424599e-02 + w * (3.59207910759131235356e-03 + w * (5.88041240820264096874e-04 + w * (7.81794442939557092300e-05 + w * -1.85586374855275456654e-05))));
+  const v = z * (5.39682539762260521377e-02 + w * (8.86323982359930005737e-03 + w * (1.45620945432529025516e-03 + w * (2.46463134818469906812e-04 + w * (7.14072491382608190305e-05 + w * 2.590730518636337e-05)))));
+  const s = z * x;
+  r = y + z * (s * (r + v) + y);
+  r += 3.33333333333334091986e-01 * s;
+  const u = x + r;
+  if (ix >= 0x3FE59428) return (1 - ((hx >> 30) & 2)) * (iy - 2 * (x - (u * u / (u + iy) - r)));
+  if (iy === 1) return u;
+  const zz = __fromBits(__hi(u), 0), vv = r - (zz - x), a = -1 / u, t = __fromBits(__hi(a), 0), ss = 1 + t * zz;
+  return t + a * (ss + t * vv);
+}
+
+// x less a multiple of pi/2: [n, y0, y1], n the multiple's last two bits or
+// its negative.
+function __reduced(x: number): number[] {
+  const hx = __hi(x) | 0, ix = hx & 0x7fffffff;
+  if (ix <= 0x3fe921fb) return [0, x, 0];
+  if (ix < 0x4002d97c) {
+    const up = hx > 0, p1 = 1.57079632673412561417e+00;
+    let z = up ? x - p1 : x + p1, tail = 6.07710050650619224932e-11;
+    if (ix === 0x3ff921fb) { z = up ? z - 6.07710050630396597660e-11 : z + 6.07710050630396597660e-11; tail = 2.02226624879595063154e-21; }
+    const y0 = up ? z - tail : z + tail;
+    return [up ? 1 : -1, y0, up ? (z - y0) - tail : (z - y0) + tail];
+  }
+  if (ix <= 0x413921fb) {
+    const t = Math.abs(x), n = Math.trunc(t * 6.36619772367581382433e-01 + 0.5);
+    let r = t - n * 1.57079632673412561417e+00, w = n * 6.07710050650619224932e-11, y0 = r - w;
+    const j = ix >> 20;
+    if (j - ((__hi(y0) >>> 20) & 0x7ff) > 16) {
+      let u = r;
+      w = n * 6.07710050630396597660e-11;
+      r = u - w;
+      w = n * 2.02226624879595063154e-21 - ((u - r) - w);
+      y0 = r - w;
+      if (j - ((__hi(y0) >>> 20) & 0x7ff) > 49) {
+        u = r;
+        w = n * 2.02226624871116645580e-21;
+        r = u - w;
+        w = n * 8.47842766036889956997e-32 - ((u - r) - w);
+        y0 = r - w;
+      }
+    }
+    const y1 = (r - y0) - w;
+    return hx < 0 ? [-n, -y0, -y1] : [n, y0, y1];
+  }
+  if (ix >= 0x7ff00000) return [0, NaN, NaN];
+  // Three parts of 24 bits of |x|.
+  const e0 = (ix >> 20) - 1046;
+  let z = __fromBits(ix - e0 * 1048576, __lo(x));
+  const parts: number[] = [];
+  for (let i = 0; i < 2; i++) { const p = Math.trunc(z); parts.push(p); z = (z - p) * 16777216; }
+  parts.push(z);
+  while (parts.length > 1 && parts[parts.length - 1] === 0) parts.pop();
+  const r = __reduceLarge(parts, e0);
+  return hx < 0 ? [-r[0], -r[1], -r[2]] : r;
+}
+
+function __twoOverPi(): number[] {
+  // 2/pi, 24 bits each.
+  return [0xA2F983, 0x6E4E44, 0x1529FC, 0x2757D1, 0xF534DD, 0xC0DB62, 0x95993C, 0x439041, 0xFE5163, 0xABDEBB, 0xC561B7,
+    0x246E3A, 0x424DD2, 0xE00649, 0x2EEA09, 0xD1921C, 0xFE1DEB, 0x1CB129, 0xA73EE8, 0x8235F5, 0x2EBB44, 0x84E99C,
+    0x7026B4, 0x5F7E41, 0x3991D6, 0x398353, 0x39F49C, 0x845F8B, 0xBDF928, 0x3B1FF8, 0x97FFDE, 0x05980F, 0xEF2F11,
+    0x8B5A0A, 0x6D1F6D, 0x367ECF, 0x27CB09, 0xB74F46, 0x3F669E, 0x5FEA2D, 0x7527BA, 0xC7EBE5, 0xF17B3D, 0x0739F7,
+    0x8A5292, 0xEA6BFB, 0x5FB11F, 0x8D5D08, 0x560330, 0x46FC7B, 0x6BABF0, 0xCFBC20, 0x9AF436, 0x1DA9E3, 0x91615E,
+    0xE61B08, 0x659985, 0x5F14A0, 0x68408D, 0xFFD880, 0x4D7327, 0x310606, 0x1556CA, 0x73A8C9, 0x60E27B, 0xC08C6B];
+}
+
+function __reduceLarge(x: number[], e0: number): number[] {
+  const nx = x.length, jk = 4, jx = nx - 1, table = __twoOverPi();
+  const jv = Math.max(Math.trunc((e0 - 3) / 24), 0);
+  let q0 = e0 - 24 * (jv + 1);
+  const f: number[] = [], q: number[] = [], iq: number[] = [];
+  for (let i = 0; i <= jx + jk; i++) f.push(jv - jx + i < 0 ? 0 : table[jv - jx + i]);
+  for (let i = 0; i <= jk; i++) { let fw = 0; for (let j = 0; j <= jx; j++) fw += x[j] * f[jx + i - j]; q.push(fw); }
+  let jz = jk, n = 0, ih = 0, z = 0;
+  while (true) {
+    iq.length = 0;
+    z = q[jz];
+    for (let j = jz; j > 0; j--) { const fw = Math.trunc(z / 16777216); iq.push(z - 16777216 * fw); z = q[j - 1] + fw; }
+    z = __scale(z, q0);
+    z -= 8 * Math.floor(z * 0.125);
+    n = Math.trunc(z);
+    z -= n;
+    ih = 0;
+    if (q0 > 0) {
+      const i = iq[jz - 1] >> (24 - q0);
+      n += i;
+      iq[jz - 1] -= i << (24 - q0);
+      ih = iq[jz - 1] >> (23 - q0);
+    } else if (q0 === 0) ih = iq[jz - 1] >> 23;
+    else if (z >= 0.5) ih = 2;
+    if (ih > 0) {
+      n += 1;
+      let carry = false;
+      for (let i = 0; i < jz; i++) {
+        const j = iq[i];
+        if (!carry) { if (j !== 0) { carry = true; iq[i] = 0x1000000 - j; } } else iq[i] = 0xffffff - j;
+      }
+      if (q0 === 1) iq[jz - 1] &= 0x7fffff; else if (q0 === 2) iq[jz - 1] &= 0x3fffff;
+      if (ih === 2) { z = 1 - z; if (carry) z -= __scale(1, q0); }
+    }
+    if (z !== 0) break;
+    let any = 0;
+    for (let i = jz - 1; i >= jk; i--) any |= iq[i];
+    if (any !== 0) break;
+    let k = 1;
+    while (iq[jk - k] === 0) k++;
+    for (let i = jz + 1; i <= jz + k; i++) {
+      f.push(table[jv + i]);
+      let fw = 0;
+      for (let j = 0; j <= jx; j++) fw += x[j] * f[jx + i - j];
+      q.push(fw);
+    }
+    jz += k;
+  }
+  if (z === 0) {
+    jz--;
+    q0 -= 24;
+    while (iq[jz] === 0) { jz--; q0 -= 24; }
+  } else {
+    z = __scale(z, -q0);
+    if (z >= 16777216) {
+      const fw = Math.trunc(z / 16777216);
+      iq.push(z - 16777216 * fw);
+      jz++;
+      q0 += 24;
+      iq.push(fw);
+    } else iq.push(z);
+  }
+  let fw = __scale(1, q0);
+  const v: number[] = [];
+  for (let i = 0; i <= jz; i++) v.push(0);
+  for (let i = jz; i >= 0; i--) { v[i] = fw * iq[i]; fw *= 5.96046447753906250000e-08; }
+  const pio2 = [1.57079625129699707031e+00, 7.54978941586159635335e-08, 5.39030252995776476554e-15, 3.28200341580791294123e-22,
+    1.27065575308067607349e-29, 1.22933308981111328932e-36, 2.73370053816464559624e-44, 2.16741683877804819444e-51];
+  const fq: number[] = [];
+  for (let i = jz; i >= 0; i--) { let s = 0; for (let k = 0; k <= jk && k <= jz - i; k++) s += pio2[k] * v[i + k]; fq.push(s); }
+  let s = 0;
+  for (let i = jz; i >= 0; i--) s += fq[i];
+  let t = fq[0] - s;
+  for (let i = 1; i <= jz; i++) t += fq[i];
+  return ih === 0 ? [n & 7, s, t] : [n & 7, -s, -t];
+}
+
+// x * 2^n, for results that are not subnormal.
+function __scale(x: number, n: number): number {
+  while (n > 1000) { x *= 1.0715086071862673e+301; n -= 1000; }
+  while (n < -1000) { x *= 9.33263618503218878990e-302; n += 1000; }
+  return x * __fromBits((1023 + n) * 1048576, 0);
+}
+
+function __Math_sin(x: number): number {
+  if ((__hi(x) & 0x7fffffff) <= 0x3fe921fb) return __sinKernel(x, 0, true);
+  if (x - x !== 0) return NaN;
+  const r = __reduced(x), n = r[0] & 3;
+  if (n === 0) return __sinKernel(r[1], r[2], false);
+  if (n === 1) return __cosKernel(r[1], r[2]);
+  return n === 2 ? -__sinKernel(r[1], r[2], false) : -__cosKernel(r[1], r[2]);
+}
+
+function __Math_cos(x: number): number {
+  if ((__hi(x) & 0x7fffffff) <= 0x3fe921fb) return __cosKernel(x, 0);
+  if (x - x !== 0) return NaN;
+  const r = __reduced(x), n = r[0] & 3;
+  if (n === 0) return __cosKernel(r[1], r[2]);
+  if (n === 1) return -__sinKernel(r[1], r[2], false);
+  return n === 2 ? -__cosKernel(r[1], r[2]) : __sinKernel(r[1], r[2], false);
+}
+
+function __Math_tan(x: number): number {
+  if ((__hi(x) & 0x7fffffff) <= 0x3fe921fb) return __tanKernel(x, 0, 1);
+  if (x - x !== 0) return NaN;
+  const r = __reduced(x);
+  return __tanKernel(r[1], r[2], 1 - ((r[0] & 1) << 1));
+}
+
+function __Math_atan(x: number): number {
+  const ix = __hi(x) & 0x7fffffff;
+  if (ix >= 0x44100000) return x !== x ? x : x > 0 ? 1.57079632679489655800e+00 + 6.12323399573676603587e-17 : -1.57079632679489655800e+00 - 6.12323399573676603587e-17;
+  let id = -1, hi = 0, lo = 0;
+  const minus = x < 0;
+  if (ix < 0x3fdc0000) {
+    if (ix < 0x3e400000) return x;
+  } else {
+    x = Math.abs(x);
+    if (ix < 0x3ff30000) {
+      if (ix < 0x3fe60000) { id = 0; hi = 4.63647609000806093515e-01; lo = 2.26987774529616870924e-17; x = (2 * x - 1) / (2 + x); }
+      else { id = 1; hi = 7.85398163397448278999e-01; lo = 3.06161699786838301793e-17; x = (x - 1) / (x + 1); }
+    } else if (ix < 0x40038000) { id = 2; hi = 9.82793723247329054082e-01; lo = 1.39033110312309984516e-17; x = (x - 1.5) / (1 + 1.5 * x); }
+    else { id = 3; hi = 1.57079632679489655800e+00; lo = 6.12323399573676603587e-17; x = -1 / x; }
+  }
+  const z = x * x, w = z * z;
+  const s1 = z * (3.33333333333329318027e-01 + w * (1.42857142725034663711e-01 + w * (9.09088713343650656196e-02 + w * (6.66107313738753120669e-02 + w * (4.97687799461593236017e-02 + w * 1.62858201153657823623e-02)))));
+  const s2 = w * (-1.99999999998764832476e-01 + w * (-1.11111104054623557880e-01 + w * (-7.69187620504482999495e-02 + w * (-5.83357013379057348645e-02 + w * -3.65315727442169155270e-02))));
+  if (id < 0) return x - x * (s1 + s2);
+  const r = hi - ((x * (s1 + s2) - lo) - x);
+  return minus ? -r : r;
+}
+
+function __Math_atan2(y: number, x: number): number {
+  if (x !== x || y !== y) return NaN;
+  const tiny = 1.0e-300, pi = 3.1415926535897931160E+00, piLo = 1.2246467991473531772E-16;
+  if (x === 1) return __Math_atan(y);
+  const hx = __hi(x) | 0, hy = __hi(y) | 0, ix = hx & 0x7fffffff, iy = hy & 0x7fffffff;
+  const m = ((hy >> 31) & 1) | ((hx >> 30) & 2);
+  if (y === 0) return m < 2 ? y : m === 2 ? pi + tiny : -pi - tiny;
+  if (x === 0) return hy < 0 ? -pi / 2 - tiny : pi / 2 + tiny;
+  if (ix === 0x7ff00000) {
+    const a = iy === 0x7ff00000 ? (m < 2 ? pi / 4 : 3.0 * (pi / 4)) + tiny : m < 2 ? 0 : pi + tiny;
+    return (m & 1) === 1 ? -a : a;
+  }
+  if (iy === 0x7ff00000) return hy < 0 ? -pi / 2 - tiny : pi / 2 + tiny;
+  const k = (iy - ix) >> 20;
+  let z = 0, n = m;
+  if (k > 60) { z = pi / 2 + 0.5 * piLo; n &= 1; }
+  else if (hx < 0 && k < -60) z = 0;
+  else z = __Math_atan(Math.abs(y / x));
+  if (n === 0) return z;
+  if (n === 1) return -z;
+  return n === 2 ? pi - (z - piLo) : (z - piLo) - pi;
+}
+
+function __asinRatio(t: number): number {
+  const p = t * (1.66666666666666657415e-01 + t * (-3.25565818622400915405e-01 + t * (2.01212532134862925881e-01 + t * (-4.00555345006794114027e-02 + t * (7.91534994289814532176e-04 + t * 3.47933107596021167570e-05)))));
+  const q = 1 + t * (-2.40339491173441421878e+00 + t * (2.02094576023350569471e+00 + t * (-6.88283971605453293030e-01 + t * 7.70381505559019352791e-02)));
+  return p / q;
+}
+
+function __Math_asin(x: number): number {
+  const half = 1.57079632679489655800e+00, low = 6.12323399573676603587e-17, quarter = 7.85398163397448278999e-01;
+  const ix = __hi(x) & 0x7fffffff;
+  if (ix >= 0x3ff00000) return Math.abs(x) === 1 ? x * half + x * low : NaN;
+  if (ix < 0x3fe00000) return ix < 0x3e400000 ? x : x + x * __asinRatio(x * x);
+  const w = 1 - Math.abs(x), t = w * 0.5, s = Math.sqrt(t), r = __asinRatio(t);
+  let a = 0;
+  if (ix >= 0x3FEF3333) a = half - (2 * (s + s * r) - low);
+  else {
+    const d = __fromBits(__hi(s), 0), c = (t - d * d) / (s + d);
+    a = quarter - ((2 * s * r - (low - 2 * c)) - (quarter - 2 * d));
+  }
+  return x > 0 ? a : -a;
+}
+
+function __Math_acos(x: number): number {
+  const half = 1.57079632679489655800e+00, low = 6.12323399573676603587e-17, pi = 3.14159265358979311600e+00;
+  const ix = __hi(x) & 0x7fffffff;
+  if (ix >= 0x3ff00000) return x === 1 ? 0 : x === -1 ? pi + 2 * low : NaN;
+  if (ix < 0x3fe00000) return ix <= 0x3c600000 ? half + low : half - (x - (low - x * __asinRatio(x * x)));
+  if (x < 0) {
+    const z = (1 + x) * 0.5, s = Math.sqrt(z), w = __asinRatio(z) * s - low;
+    return pi - 2 * (s + w);
+  }
+  const z = (1 - x) * 0.5, s = Math.sqrt(z), d = __fromBits(__hi(s), 0), c = (z - d * d) / (s + d);
+  return 2 * (d + (__asinRatio(z) * s + c));
+}
+
+function __Math_log1p(x: number): number {
+  const hx = __hi(x) | 0, ax = hx & 0x7fffffff, ln2hi = 6.93147180369123816490e-01, ln2lo = 1.90821492927058770002e-10;
+  let k = 1, f = 0, hu = 1, c = 0;
+  if (hx < 0x3FDA827A) {
+    if (ax >= 0x3ff00000) return x === -1 ? -Infinity : NaN;
+    if (ax < 0x3e200000) return ax < 0x3c900000 ? x : x - x * x * 0.5;
+    if (hx > 0 || hx <= (0xbfd2bec4 | 0)) { k = 0; f = x; hu = 1; }
+  }
+  if (hx >= 0x7ff00000) return x + x;
+  if (k !== 0) {
+    let u = 0;
+    if (hx < 0x43400000) { u = 1 + x; hu = __hi(u) | 0; k = (hu >> 20) - 1023; c = (k > 0 ? 1 - (u - x) : x - (u - 1)) / u; }
+    else { u = x; hu = __hi(u) | 0; k = (hu >> 20) - 1023; c = 0; }
+    hu &= 0x000fffff;
+    if (hu < 0x6a09e) u = __withHi(u, hu | 0x3ff00000);
+    else { k += 1; u = __withHi(u, hu | 0x3fe00000); hu = (0x00100000 - hu) >> 2; }
+    f = u - 1;
+  }
+  const hfsq = 0.5 * f * f;
+  if (hu === 0) {
+    if (f === 0) return k === 0 ? 0 : k * ln2hi + (c + k * ln2lo);
+    const R = hfsq * (1 - 0.66666666666666666 * f);
+    return k === 0 ? f - R : k * ln2hi - ((R - (k * ln2lo + c)) - f);
+  }
+  const s = f / (2 + f), z = s * s;
+  const R = z * (6.666666666666735130e-01 + z * (3.999999999940941908e-01 + z * (2.857142874366239149e-01 + z * (2.222219843214978396e-01 + z * (1.818357216161805012e-01 + z * (1.531383769920937332e-01 + z * 1.479819860511658591e-01))))));
+  return k === 0 ? f - (hfsq - s * (hfsq + R)) : k * ln2hi - ((hfsq - (s * (hfsq + R) + (k * ln2lo + c))) - f);
+}
+
+function __Math_expm1(x: number): number {
+  const top = __hi(x), minus = top >= 2147483648, hx = top & 0x7fffffff, ln2hi = 6.93147180369123816490e-01, ln2lo = 1.90821492927058770002e-10;
+  if (hx >= 0x4043687A) {
+    if (hx >= 0x40862E42) {
+      if (x !== x) return x;
+      if (x === Infinity) return x;
+      if (x === -Infinity) return -1;
+      if (x > 7.09782712893383973096e+02) return Infinity;
+    }
+    if (minus) return -1;
+  }
+  let k = 0, c = 0;
+  if (hx > 0x3fd62e42) {
+    let hi = 0, lo = 0;
+    if (hx < 0x3FF0A2B2) {
+      if (minus) { hi = x + ln2hi; lo = -ln2lo; k = -1; } else { hi = x - ln2hi; lo = ln2lo; k = 1; }
+    } else {
+      k = Math.trunc(1.44269504088896338700e+00 * x + (minus ? -0.5 : 0.5));
+      hi = x - k * ln2hi;
+      lo = k * ln2lo;
+    }
+    x = hi - lo;
+    c = (hi - x) - lo;
+  } else if (hx < 0x3c900000) return x;
+  const hfx = 0.5 * x, hxs = x * hfx;
+  const r1 = 1 + hxs * (-3.33333333333331316428e-02 + hxs * (1.58730158725481460165e-03 + hxs * (-7.93650757867487942473e-05 + hxs * (4.00821782732936239552e-06 + hxs * -2.01099218183624371326e-07))));
+  let t = 3 - r1 * hfx, e = hxs * ((r1 - t) / (6 - x * t));
+  if (k === 0) return x - (x * e - hxs);
+  e = x * (e - c) - c;
+  e -= hxs;
+  if (k === -1) return 0.5 * (x - e) - 0.5;
+  if (k === 1) return x < -0.25 ? -2 * (e - (x + 0.5)) : 1 + 2 * (x - e);
+  if (k <= -2 || k > 56) {
+    let y = 1 - (e - x);
+    y = k === 1024 ? y * 2 * 8.98846567431158e307 : y * __fromBits(0x3ff00000 + k * 1048576, 0);
+    return y - 1;
+  }
+  const twopk = __fromBits(0x3ff00000 + k * 1048576, 0);
+  if (k < 20) { t = __fromBits(0x3ff00000 - (0x200000 >> k), 0); return (t - (e - x)) * twopk; }
+  t = __fromBits((0x3ff - k) * 1048576, 0);
+  return (x - (e + t) + 1) * twopk;
+}
+
+function __Math_sinh(x: number): number {
+  const a = Math.abs(x), h = x < 0 ? -0.5 : 0.5;
+  if (x - x !== 0 || x === 0) return x;
+  if (a < 22) {
+    if (a < 3.725290298461914e-9) return x;
+    const t = __Math_expm1(a);
+    return a < 1 ? h * (2 * t - t * t / (t + 1)) : h * (t + t / (t + 1));
+  }
+  if (a < 709.7822265625) return h * __Math_exp(a);
+  if (a <= 710.4758600739439) { const w = __Math_exp(0.5 * a); return h * w * w; }
+  return x * Infinity;
+}
+
+function __Math_cosh(x: number): number {
+  const ix = __hi(x) & 0x7fffffff, a = Math.abs(x);
+  if (ix < 0x3fd62e43) { const t = __Math_expm1(a), w = 1 + t; return ix < 0x3c800000 ? w : 1 + (t * t) / (w + w); }
+  if (ix < 0x40360000) { const t = __Math_exp(a); return 0.5 * t + 0.5 / t; }
+  if (ix < 0x40862E42) return 0.5 * __Math_exp(a);
+  if (a <= 710.4758600739439) { const w = __Math_exp(0.5 * a); return 0.5 * w * w; }
+  return x !== x ? x : Infinity;
+}
+
+function __Math_tanh(x: number): number {
+  const ix = __hi(x) & 0x7fffffff, a = Math.abs(x);
+  if (ix >= 0x7ff00000) return x !== x ? x : x > 0 ? 1 : -1;
+  let z = 1;
+  if (ix < 0x40360000) {
+    if (ix < 0x3e300000) return x;
+    if (ix >= 0x3ff00000) z = 1 - 2 / (__Math_expm1(2 * a) + 2);
+    else { const t = __Math_expm1(-2 * a); z = -t / (t + 2); }
+  }
+  return x >= 0 ? z : -z;
+}
+
+function __Math_asinh(x: number): number {
+  const ix = __hi(x) & 0x7fffffff, a = Math.abs(x);
+  if (ix >= 0x7ff00000) return x + x;
+  if (ix < 0x3e300000) return x;
+  let w = 0;
+  if (ix > 0x41b00000) w = __Math_log(a) + 6.93147180559945286227e-01;
+  else if (ix > 0x40000000) w = __Math_log(2 * a + 1 / (Math.sqrt(x * x + 1) + a));
+  else { const t = x * x; w = __Math_log1p(a + t / (1 + Math.sqrt(1 + t))); }
+  return x > 0 ? w : -w;
+}
+
+function __Math_acosh(x: number): number {
+  const hx = __hi(x) | 0;
+  if (!(x >= 1)) return NaN;
+  if (hx >= 0x41b00000) return hx >= 0x7ff00000 ? x + x : __Math_log(x) + 6.93147180559945286227e-01;
+  if (x === 1) return 0;
+  if (hx > 0x40000000) return __Math_log(2 * x - 1 / (x + Math.sqrt(x * x - 1)));
+  const t = x - 1;
+  return __Math_log1p(t + Math.sqrt(2 * t + t * t));
+}
+
+function __Math_atanh(x: number): number {
+  const ix = __hi(x) & 0x7fffffff, a = Math.abs(x);
+  if (!(a <= 1)) return NaN;
+  if (a === 1) return x / 0;
+  if (ix < 0x3e300000) return x;
+  let t = a + a;
+  t = 0.5 * __Math_log1p(ix < 0x3fe00000 ? t + t * a / (1 - a) : t / (1 - a));
+  return x >= 0 ? t : -t;
+}
+
+function __Math_cbrt(x: number): number {
+  let hx = __hi(x) & 0x7fffffff;
+  if (hx >= 0x7ff00000 || x === 0) return x + x;
+  let t = 0;
+  if (hx < 0x00100000) { hx = __hi(18014398509481984 * x) & 0x7fffffff; t = __fromBits(Math.trunc(hx / 3) + 696219795, 0); }
+  else t = __fromBits(Math.trunc(hx / 3) + 715094163, 0);
+  if (x < 0) t = -t;
+  let r = (t * t) * (t / x);
+  t = t * ((1.87595182427177009643 + r * (-1.88497979543377169875 + r * 1.621429720105354466140)) + ((r * r) * r) * (-0.758397934778766047437 + r * 0.145996192886612446982));
+  // Rounded to 23 bits, away from zero.
+  const lo = __lo(t) + 0x80000000;
+  t = __fromBits(__hi(t) + (lo > 4294967295 ? 1 : 0), ((lo % 4294967296) & 0xc0000000) >>> 0);
+  const s = t * t, w = t + t;
+  r = x / s;
+  r = (r - t) / (w + r);
+  return t + t * r;
+}
+
+function __Math_log2(x: number): number {
+  let hx = __hi(x) | 0, k = 0;
+  if (hx < 0x00100000) {
+    if (x === 0) return -Infinity;
+    if (x < 0) return NaN;
+    if (x !== x) return x;
+    k -= 54;
+    x *= 1.80143985094819840000e+16;
+    hx = __hi(x) | 0;
+  }
+  if (hx >= 0x7ff00000) return x + x;
+  if (x === 1) return 0;
+  k += (hx >> 20) - 1023;
+  hx &= 0x000fffff;
+  const i = (hx + 0x95f64) & 0x100000;
+  x = __withHi(x, hx | (i ^ 0x3ff00000));
+  k += i >> 20;
+  const f = x - 1, hfsq = 0.5 * f * f, s = f / (2 + f), z = s * s, w = z * z;
+  const t1 = w * (3.999999999940941908e-01 + w * (2.222219843214978396e-01 + w * 1.531383769920937332e-01));
+  const t2 = z * (6.666666666666735130e-01 + w * (2.857142874366239149e-01 + w * (1.818357216161805012e-01 + w * 1.479819860511658591e-01)));
+  const r = s * (hfsq + (t2 + t1));
+  const hi = __fromBits(__hi(f - hfsq), 0), lo = (f - hi) - hfsq + r;
+  let valHi = hi * 1.44269504072144627571e+00, valLo = (lo + hi) * 1.67517131648865118353e-10 + lo * 1.44269504072144627571e+00;
+  const y = k, ww = y + valHi;
+  valLo += (y - ww) + valHi;
+  valHi = ww;
+  return valLo + valHi;
+}
+
+function __Math_log10(x: number): number {
+  let hx = __hi(x) | 0, k = 0;
+  if (hx < 0x00100000) {
+    if (x === 0) return -Infinity;
+    if (x < 0) return NaN;
+    if (x !== x) return x;
+    k -= 54;
+    x *= 1.80143985094819840000e+16;
+    hx = __hi(x) | 0;
+  }
+  if (hx >= 0x7ff00000) return x + x;
+  if (hx === 0x3ff00000 && __lo(x) === 0) return 0;
+  k += (hx >> 20) - 1023;
+  const i = k < 0 ? 1 : 0, y = k + i;
+  x = __withHi(x, (hx & 0x000fffff) | ((0x3ff - i) << 20));
+  return y * 3.69423907715893078616e-13 + 4.34294481903251816668e-01 * __Math_log(x) + y * 3.01029995663611771306e-01;
+}
+
+function __Math_pow(x: number, y: number): number {
+  if (y === 0) return 1;
+  if (y !== y || x !== x) return NaN;
+  const hx = __hi(x) | 0, lx = __lo(x), hy = __hi(y) | 0, ly = __lo(y), ix = hx & 0x7fffffff, iy = hy & 0x7fffffff;
+  // Whether y is an odd (1) or an even (2) integer, for x < 0.
+  let yisint = 0;
+  if (hx < 0 && Math.trunc(y) === y) yisint = Math.abs(y % 2) === 1 ? 1 : 2;
+  if (ly === 0) {
+    if (iy === 0x7ff00000) {
+      const a = Math.abs(x);
+      if (a === 1) return NaN;
+      return a > 1 ? (hy >= 0 ? y : 0) : hy < 0 ? -y : 0;
+    }
+    if (iy === 0x3ff00000) return hy < 0 ? 1 / x : x;
+    if (hy === 0x40000000) return x * x;
+    if (hy === 0x3fe00000 && hx >= 0) return Math.sqrt(x + 0);
+  }
+  let ax = Math.abs(x);
+  if (lx === 0 && (ix === 0x7ff00000 || ix === 0 || ix === 0x3ff00000)) {
+    let z = hy < 0 ? 1 / ax : ax;
+    if (hx < 0) { if (ix === 0x3ff00000 && yisint === 0) z = NaN; else if (yisint === 1) z = -z; }
+    return z;
+  }
+  if (hx < 0 && yisint === 0) return NaN;
+  const s = hx < 0 && yisint === 1 ? -1 : 1;
+  let t1 = 0, t2 = 0;
+  if (iy > 0x41e00000) {
+    if (iy > 0x43f00000) {
+      if (ix <= 0x3fefffff) return hy < 0 ? Infinity : 0;
+      return hy > 0 ? Infinity : 0;
+    }
+    if (ix < 0x3fefffff) return hy < 0 ? s * Infinity : s * 0;
+    if (ix > 0x3ff00000) return hy > 0 ? s * Infinity : s * 0;
+    const t = ax - 1, w = (t * t) * (0.5 - t * (0.3333333333333333333333 - t * 0.25));
+    const u = 1.44269504067687988281e+00 * t, v = t * 1.92596299112661746887e-08 - w * 1.44269504088896338700e+00;
+    t1 = __fromBits(__hi(u + v), 0);
+    t2 = v - (t1 - u);
+  } else {
+    let n = 0, hi = ix;
+    if (hi < 0x00100000) { ax *= 9007199254740992; n -= 53; hi = __hi(ax) | 0; }
+    n += (hi >> 20) - 0x3ff;
+    const j = hi & 0x000fffff;
+    hi = j | 0x3ff00000;
+    let k = 0;
+    if (j <= 0x3988E) k = 0; else if (j < 0xBB67A) k = 1; else { k = 0; n += 1; hi -= 0x00100000; }
+    ax = __withHi(ax, hi);
+    const bp = k === 0 ? 1 : 1.5;
+    let u = ax - bp, v = 1 / (ax + bp);
+    const ss = u * v, sh = __fromBits(__hi(ss), 0);
+    let th = __fromBits(((hi >> 1) | 0x20000000) + 0x00080000 + (k << 18), 0), tl = ax - (th - bp);
+    const sl = v * ((u - sh * th) - sh * tl);
+    let s2 = ss * ss;
+    let r = s2 * s2 * (5.99999999999994648725e-01 + s2 * (4.28571428578550184252e-01 + s2 * (3.33333329818377432918e-01 + s2 * (2.72728123808534006489e-01 + s2 * (2.30660745775561754067e-01 + s2 * 2.06975017800338417784e-01)))));
+    r += sl * (sh + ss);
+    s2 = sh * sh;
+    th = __fromBits(__hi(3 + s2 + r), 0);
+    tl = r - ((th - 3) - s2);
+    u = sh * th;
+    v = sl * th + tl * ss;
+    let ph = __fromBits(__hi(u + v), 0), pl = v - (ph - u);
+    const zh = 9.61796700954437255859e-01 * ph, zl = -7.02846165095275826516e-09 * ph + pl * 9.61796693925975554329e-01 + (k === 0 ? 0 : 1.35003920212974897128e-08);
+    const dp = k === 0 ? 0 : 5.84962487220764160156e-01;
+    t1 = __fromBits(__hi(((zh + zl) + dp) + n), 0);
+    t2 = zl - (((t1 - n) - dp) - zh);
+  }
+  const y1 = __fromBits(__hi(y), 0);
+  let pl = (y - y1) * t1 + y * t2, ph = y1 * t1, z = pl + ph;
+  let j = __hi(z) | 0;
+  const i = __lo(z) | 0;
+  if (j >= 0x40900000) {
+    if (((j - 0x40900000) | i) !== 0) return s * Infinity;
+    if (pl + 8.0085662595372944372e-17 > z - ph) return s * Infinity;
+  } else if ((j & 0x7fffffff) >= 0x4090cc00) {
+    if (((j - (0xc090cc00 | 0)) | i) !== 0) return s * 0;
+    if (pl <= z - ph) return s * 0;
+  }
+  const a = j & 0x7fffffff;
+  let k = (a >> 20) - 0x3ff, n = 0;
+  if (a > 0x3fe00000) {
+    n = j + (0x00100000 >> (k + 1));
+    k = ((n & 0x7fffffff) >> 20) - 0x3ff;
+    const t = __fromBits((n & ~(0x000fffff >> k)) >>> 0, 0);
+    n = ((n & 0x000fffff) | 0x00100000) >> (20 - k);
+    if (j < 0) n = -n;
+    ph -= t;
+  }
+  const t = __fromBits(__hi(pl + ph), 0), u = t * 6.93147182464599609375e-01;
+  const v = (pl - (t - ph)) * 6.93147180559945286227e-01 + t * -1.90465429995776804525e-09;
+  z = u + v;
+  const w = v - (z - u), tt = z * z;
+  const c = z - tt * (1.66666666666666019037e-01 + tt * (-2.77777777770155933842e-03 + tt * (6.61375632143793436117e-05 + tt * (-1.65339022054652515390e-06 + tt * 4.13813679705723846039e-08))));
+  const r = (z * c) / (c - 2) - (w + z * w);
+  z = 1 - (r - z);
+  j = (__hi(z) | 0) + n * 1048576;
+  if (j >> 20 <= 0) z = __subnormal(z, n); else z = __withHi(z, j);
+  return s * z;
+}
+
+// z * 2^n for a result that is subnormal.
+function __subnormal(z: number, n: number): number {
+  return z * __fromBits((1023 + n + 54) * 1048576, 0) * 5.55111512312578270212e-17;
+}

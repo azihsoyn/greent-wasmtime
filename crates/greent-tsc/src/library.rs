@@ -66,6 +66,34 @@ impl<'a> Compiler<'a> {
         r
     }
 
+    /// `x.method(args)` with `x`, a string or a number, on the stack: calls
+    /// `__str_method` or `__num_method`.
+    pub(super) fn library_method(&mut self, func: &mut Func, c: &ast::CallExpr, name: &ast::IdentName, of: &str, ty: Ty) -> R<Ty> {
+        let f = format!("__{of}_{}", name.sym);
+        if !self.fns.contains_key(&f) && !self.generics.contains_key(&f) {
+            return self.err(name.span, format!("{} has no method `{}` yet", self.tn(ty), name.sym));
+        }
+        self.library_call(func, c.span, &f, ty, c.args.clone(), None)
+    }
+
+    /// A method of the number or boolean on the stack.
+    pub(super) fn primitive_method(&mut self, func: &mut Func, c: &ast::CallExpr, name: &ast::IdentName, ty: Ty) -> R<Ty> {
+        match (&*name.sym, c.args.len()) {
+            ("toString", 0) => {
+                self.to_string(func, c.span, ty)?;
+                Ok(Ty::Str)
+            }
+            ("valueOf", 0) => Ok(ty),
+            _ if ty == Ty::Bool => self.err(name.span, format!("boolean has no method `{}` yet", name.sym)),
+            _ => {
+                if ty == Ty::Int {
+                    func.emit("f64.convert_i32_s");
+                }
+                self.library_method(func, c, name, "num", Ty::Num)
+            }
+        }
+    }
+
     /// `a.method(args)` with array `a`, of type `Ty::Arr(k)`, on the stack.
     pub(super) fn array_method(&mut self, func: &mut Func, c: &ast::CallExpr, k: usize, name: &ast::IdentName) -> R<Ty> {
         let non_null = std::mem::take(&mut func.non_null);

@@ -16,7 +16,7 @@ use std::fmt::Write as _;
 use swc_common::{Span, Spanned};
 use swc_ecma_ast as ast;
 
-use super::{strip, unions, Class, Compiler, Func, Kind, R, Sig, Ty};
+use super::{strip, unions, Class, Compiler, Func, Kind, R, Ty};
 
 /// Between the fields in a shape's name, and before each literal of a field.
 const FIELD: char = '\u{1}';
@@ -489,7 +489,7 @@ impl<'a> Compiler<'a> {
     /// the method, with `obj` on the stack.
     pub(super) fn open_call(&mut self, func: &mut Func, c: &ast::CallExpr, cid: usize, idx: usize, f: usize) -> R<Ty> {
         let sig = self.sig_of(f);
-        self.args(func, c.span, &c.args, &sig.params, String::new())?;
+        self.args(func, c.span, &c.args, &sig.params, sig.rest, String::new())?;
         func.emit(&self.call_access(Access::Call(cid, idx)));
         self.impure(func);
         Ok(sig.ret)
@@ -948,6 +948,10 @@ impl<'a> Compiler<'a> {
                     let (name, ty) = match &**p {
                         ast::Prop::Shorthand(i) => (Some(i.sym.to_string()), self.aside(func, &ast::Expr::Ident(i.clone()))?.0),
                         ast::Prop::KeyValue(kv) => (prop_name(&kv.key), self.aside(func, &kv.value)?.0),
+                        ast::Prop::Method(m) if m.function.return_type.is_none() => {
+                            let f = ast::Expr::Fn(ast::FnExpr { ident: None, function: m.function.clone() });
+                            (prop_name(&m.key), self.aside(func, &f)?.0)
+                        }
                         ast::Prop::Method(m) => (prop_name(&m.key), self.method_type(&m.function)?),
                         p => return self.err(p.span(), "getters and setters in object literals are not supported yet"),
                     };
@@ -966,8 +970,8 @@ impl<'a> Compiler<'a> {
     /// The type of a method in a literal, from its annotations: its body may
     /// use the object, whose type is not known yet.
     fn method_type(&self, f: &ast::Function) -> R<Ty> {
-        let Sig { params, ret } = self.signature(f)?;
-        Ok(self.fn_type(Sig { params, ret }))
+        let sig = self.signature(f)?;
+        Ok(self.fn_type(sig))
     }
 
     /// `x.name` for a union `x` of objects that all have the field, with `x`

@@ -55,7 +55,7 @@ Notes for coding agents working on greent. Personal working preferences go in `C
   - side effects;
   - integer versions of pure functions;
   - number locals, parameters, fields and returns that hold non-int32s.
-- `Ty::Int` (an i32) may appear outside integer versions only through i32 fields and i32 method or constructor parameters.
+- `Ty::Int` (an i32) may appear outside integer versions only through i32 fields, i32 method or constructor parameters, and locals that are only given int32s (`guess_ty`).
   - There, `+`, `-`, `*`, `++` and unary `-` must compute in f64, because no fallback catches an overflow.
   - Only `Kind::Int` functions may use `int_op`, which throws on overflow.
 - A method's parameters are recorded under the class that first declares the method, so overrides share types. A constructor's parameters are recorded under the class whose constructor runs.
