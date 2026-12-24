@@ -195,6 +195,10 @@ impl Joiner<'_> {
                                 let name = n.imported.as_ref().map_or(n.local.sym.to_string(), |i| i.atom().to_string());
                                 From::Name(from, name)
                             }
+                            // `import fs from "node:fs"` is all of it.
+                            ast::ImportSpecifier::Default(_) if self.ids.iter().any(|(p, i)| *i == from && p.to_string_lossy().starts_with("node:")) && !self.files[from].exports.contains_key(DEFAULT) => {
+                                From::Namespace(from)
+                            }
                             ast::ImportSpecifier::Default(_) => From::Name(from, DEFAULT.into()),
                             ast::ImportSpecifier::Namespace(_) => From::Namespace(from),
                         };
@@ -274,6 +278,18 @@ impl Joiner<'_> {
                 declared(d, &mut file.decls);
             }
         }
+        // `process` needs no import.
+        let mut used = Idents::default();
+        file.stmts.visit_with(&mut used);
+        if used.0.contains("process") && !file.decls.contains("process") && !file.imports.contains_key("process") {
+            let mut locals = Locals::default();
+            file.stmts.iter().for_each(|s| locals.top(s));
+            if !locals.0.contains("process") {
+                let from = self.built_in("process")?.expect("in the list");
+                file.runs.push(from);
+                file.imports.insert("process".into(), Source { from: From::Name(from, DEFAULT.into()), span: Span::default() });
+            }
+        }
         self.files[id] = file;
         Ok(id)
     }
@@ -286,11 +302,36 @@ impl Joiner<'_> {
         Ok(())
     }
 
+    /// One of the modules in `node/`.
+    fn built_in(&mut self, spec: &str) -> R<Option<usize>> {
+        let name = spec.strip_prefix("node:").unwrap_or(spec);
+        let source = match name {
+            "fs" => include_str!("node/fs.ts"),
+            "fs/promises" => include_str!("node/fs_promises.ts"),
+            "path" => include_str!("node/path.ts"),
+            "process" => include_str!("node/process.ts"),
+            "greent:sys" => include_str!("node/sys.ts"),
+            _ => return Ok(None),
+        };
+        // No file has this path.
+        let path = PathBuf::from(format!("node:{name}"));
+        if let Some(id) = self.ids.get(&path) {
+            return Ok(Some(*id));
+        }
+        self.add(&path, &format!("node:{name}"), source.to_string()).map(Some)
+    }
+
     /// The file that `src` names in the file at `path`.
     fn import(&mut self, path: &Path, src: &ast::Str, type_only: bool, file: &mut File) -> R<usize> {
         let spec = src.value.to_string_lossy().into_owned();
+        if let Some(id) = self.built_in(&spec)? {
+            if !type_only {
+                file.runs.push(id);
+            }
+            return Ok(id);
+        }
         if !spec.starts_with("./") && !spec.starts_with("../") {
-            return self.err(src.span, format!("cannot import `{spec}`: only files (`./` or `../`) can be imported yet"));
+            return self.err(src.span, format!("cannot import `{spec}`: only files (`./` or `../`) and some of Node's modules can be imported yet"));
         }
         let base = normal(&path.parent().unwrap_or(Path::new("")).join(&spec));
         // As TypeScript finds files: `./a.ts`, `./a.js` for a.ts, `./a`, and
@@ -442,7 +483,8 @@ impl Joiner<'_> {
         for (id, names) in used.iter().enumerate() {
             wanted.extend(names.iter().filter(|n| !meanings[id].contains_key(*n)).cloned());
         }
-        // An array's method `m` may call the library's functions `__array_m...`.
+        // An array's method `sort` may call the library's `__array_sort` and
+        // `__array_sortNumbers`, but a field `s` calls neither.
         let mut props = Props::default();
         body.iter().for_each(|i| i.visit_with(&mut props));
         let mut items: Vec<(HashSet<String>, HashSet<String>, bool, ast::ModuleItem)> = Vec::new();
@@ -452,7 +494,7 @@ impl Joiner<'_> {
             declared(d, &mut names);
             item.visit_with(&mut uses);
             let called = |n: &String| match n.strip_prefix("__array_") {
-                Some(m) => props.0.iter().any(|p| m.starts_with(p.as_str())),
+                Some(m) => props.0.iter().any(|p| m.strip_prefix(p.as_str()).is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_lowercase()))),
                 None => false,
             };
             let is_fn = matches!(d, ast::Decl::Fn(_));
@@ -718,6 +760,36 @@ impl VisitMut for Rename<'_> {
             }
         }
         e.visit_mut_children_with(self);
+    }
+
+    // The names of fields and methods stay: only `[a]` is a variable.
+    fn visit_mut_ts_property_signature(&mut self, p: &mut ast::TsPropertySignature) {
+        if p.computed {
+            p.key.visit_mut_with(self);
+        }
+        p.type_ann.visit_mut_with(self);
+    }
+
+    fn visit_mut_ts_method_signature(&mut self, m: &mut ast::TsMethodSignature) {
+        if m.computed {
+            m.key.visit_mut_with(self);
+        }
+        m.params.visit_mut_with(self);
+        m.type_ann.visit_mut_with(self);
+        m.type_params.visit_mut_with(self);
+    }
+
+    fn visit_mut_prop(&mut self, p: &mut ast::Prop) {
+        if let ast::Prop::Shorthand(i) = p {
+            let key = ast::PropName::Ident(ast::IdentName::new(i.sym.clone(), i.span));
+            let mut value = ast::Expr::Ident(i.clone());
+            value.visit_mut_with(self);
+            if !matches!(&value, ast::Expr::Ident(v) if v.sym == i.sym) {
+                *p = ast::Prop::KeyValue(ast::KeyValueProp { key, value: Box::new(value) });
+            }
+            return;
+        }
+        p.visit_mut_children_with(self);
     }
 
     fn visit_mut_ts_entity_name(&mut self, t: &mut ast::TsEntityName) {

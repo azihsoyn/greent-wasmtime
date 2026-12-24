@@ -3336,35 +3336,8 @@ function __sorted(a: number[]): number[] {
 class TextEncoder {
   encoding: string = "utf-8";
   encode(text?: string): Uint8Array {
-    const s = text ?? "", n = s.length;
-    let out = new Uint8Array(n + 16), at = 0;
-    for (let i = 0; i < n; i++) {
-      if (at + 4 > out.length) {
-        const more = new Uint8Array(out.length * 2);
-        more.set(out);
-        out = more;
-      }
-      let c = s.charCodeAt(i);
-      if (c < 0x80) { out[at++] = c; continue; }
-      if (c < 0x800) { out[at++] = 0xc0 | (c >> 6); out[at++] = 0x80 | (c & 63); continue; }
-      if (c >= 0xd800 && c < 0xe000) {
-        const d = c < 0xdc00 && i + 1 < n ? s.charCodeAt(i + 1) : 0;
-        if (d >= 0xdc00 && d < 0xe000) {
-          i++;
-          c = 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00);
-          out[at++] = 0xf0 | (c >> 18);
-          out[at++] = 0x80 | ((c >> 12) & 63);
-          out[at++] = 0x80 | ((c >> 6) & 63);
-          out[at++] = 0x80 | (c & 63);
-          continue;
-        }
-        c = 0xfffd;
-      }
-      out[at++] = 0xe0 | (c >> 12);
-      out[at++] = 0x80 | ((c >> 6) & 63);
-      out[at++] = 0x80 | (c & 63);
-    }
-    return out.slice(0, at);
+    const s = text ?? "";
+    return __u8(__bytes(s), __size8(s));
   }
 }
 
@@ -3376,24 +3349,9 @@ class TextDecoder {
   }
   decode(from?: Uint8Array | ArrayBuffer): string {
     if (from === undefined) return "";
-    const b = from instanceof ArrayBuffer ? new Uint8Array(from) : from, n = b.length, out: string[] = [];
-    let i = n >= 3 && b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf ? 3 : 0;
-    while (i < n) {
-      const c = b[i++];
-      if (c < 0x80) { out.push(String.fromCharCode(c)); continue; }
-      let more = c >= 0xc2 && c < 0xe0 ? 1 : c >= 0xe0 && c < 0xf0 ? 2 : c >= 0xf0 && c < 0xf5 ? 3 : 0;
-      if (more === 0) { out.push("\ufffd"); continue; }
-      let low = c === 0xe0 ? 0xa0 : c === 0xf0 ? 0x90 : 0x80, high = c === 0xed ? 0x9f : c === 0xf4 ? 0x8f : 0xbf;
-      let x = c & (0x3f >> more);
-      while (more > 0 && i < n && b[i] >= low && b[i] <= high) {
-        x = (x << 6) | (b[i++] & 63);
-        low = 0x80;
-        high = 0xbf;
-        more--;
-      }
-      out.push(more > 0 ? "\ufffd" : String.fromCodePoint(x));
-    }
-    return out.join("");
+    const given = from instanceof ArrayBuffer ? new Uint8Array(from) : from, n = given.length;
+    const b = given.direct === n ? given : new Uint8Array(given), mark = n >= 3 && b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf ? 3 : 0;
+    return __utf8(b.data, b.start + mark, b.start + n);
   }
 }
 
@@ -4370,4 +4328,116 @@ function __expanded(by: string, m: RegExpMatchArray): string {
     } else { out += "$"; i--; }
   }
   return out;
+}
+
+// --- UTF-8.
+function __size8(s: string): number {
+  const u = __units(s), n = s.length | 0;
+  let size = n;
+  for (let i = 0; i < n; i++) {
+    const c = u[i] & 0xffff;
+    if (c < 0x80) continue;
+    // Each half of a pair has two of its four bytes.
+    if (c < 0x800) size++;
+    else if (c < 0xd800 || c >= 0xe000) size += 2;
+    else if (c < 0xdc00 && i + 1 < n && (u[i + 1] & 0xfc00) === 0xdc00) { size += 2; i++; }
+    else size += 2;
+  }
+  return size;
+}
+function __bytes(s: string): __I8 {
+  const u = __units(s), n = s.length | 0, size = __size8(s), out = __I8((size + 7) & ~7);
+  if (size === n) {
+    for (let i = 0; i < n; i++) out[i] = u[i];
+    return out;
+  }
+  let at = 0;
+  for (let i = 0; i < n; i++) {
+    let c = u[i] & 0xffff;
+    if (c < 0x80) { out[at] = c; at++; continue; }
+    if (c < 0x800) { out[at] = 0xc0 | (c >> 6); out[at + 1] = 0x80 | (c & 63); at += 2; continue; }
+    if (c >= 0xd800 && c < 0xe000) {
+      const d = c < 0xdc00 && i + 1 < n ? u[i + 1] & 0xffff : 0;
+      if (d >= 0xdc00 && d < 0xe000) {
+        i++;
+        c = 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00);
+        out[at] = 0xf0 | (c >> 18);
+        out[at + 1] = 0x80 | ((c >> 12) & 63);
+        out[at + 2] = 0x80 | ((c >> 6) & 63);
+        out[at + 3] = 0x80 | (c & 63);
+        at += 4;
+        continue;
+      }
+      c = 0xfffd;
+    }
+    out[at] = 0xe0 | (c >> 12);
+    out[at + 1] = 0x80 | ((c >> 6) & 63);
+    out[at + 2] = 0x80 | (c & 63);
+    at += 3;
+  }
+  return out;
+}
+// The string of the bytes from `from` to `to`.
+function __utf8(b: __I8, from: number, to: number): string {
+  const n = (to - from) | 0, first = from | 0;
+  let units = __I16(n), i = 0;
+  while (i < n) {
+    const c = b[first + i];
+    if (c < 0) break;
+    units[i] = c;
+    i++;
+  }
+  if (i === n) return __ofUnits(units);
+  let at = i;
+  i = first + i;
+  while (i < to) {
+    const c = b[i] & 255;
+    i++;
+    if (c < 0x80) { units[at] = c; at++; continue; }
+    let more = c >= 0xc2 && c < 0xe0 ? 1 : c >= 0xe0 && c < 0xf0 ? 2 : c >= 0xf0 && c < 0xf5 ? 3 : 0;
+    let low = c === 0xe0 ? 0xa0 : c === 0xf0 ? 0x90 : 0x80, high = c === 0xed ? 0x9f : c === 0xf4 ? 0x8f : 0xbf;
+    let x = more === 0 ? 0xfffd : c & (0x3f >> more);
+    while (more > 0 && i < to && (b[i] & 255) >= low && (b[i] & 255) <= high) {
+      x = (x << 6) | (b[i] & 63);
+      i++;
+      low = 0x80;
+      high = 0xbf;
+      more--;
+    }
+    if (more > 0) x = 0xfffd;
+    if (x < 0x10000) { units[at] = x; at++; continue; }
+    units[at] = 0xd800 + ((x - 0x10000) >> 10);
+    units[at + 1] = 0xdc00 + ((x - 0x10000) & 0x3ff);
+    at += 2;
+  }
+  const out = __I16(at);
+  __copy(out, 0, units, 0, at);
+  return __ofUnits(out);
+}
+// The first `n` of these bytes, of which there are a multiple of 8.
+function __u8(a: __I8, n: number): Uint8Array {
+  const out = new Uint8Array(0);
+  out.data = a;
+  out.length = n | 0;
+  out.direct = n | 0;
+  return out;
+}
+// The bytes from the first element on.
+function __raw(from: Uint8Array): __I8 {
+  const whole = from.direct === from.length ? from : new Uint8Array(from), out = __I8((whole.length + 7) & ~7);
+  __copy(out, 0, whole.data, whole.start, whole.length);
+  return out;
+}
+
+// Ends the program for an exception that nothing caught.
+function __uncaught(e: unknown): void {
+  if (!(e instanceof Error)) return __uncaughtValue(e);
+  console.error(e.message === "" ? e.name : e.name + ": " + e.message);
+  __wasi_proc_exit(1);
+}
+function __uncaughtValue(e: unknown): void {
+  if (typeof e === "string") console.error("Uncaught '" + e + "'");
+  else if (typeof e === "number") console.error("Uncaught " + e);
+  else console.error("Uncaught exception (not an Error)");
+  __wasi_proc_exit(1);
 }

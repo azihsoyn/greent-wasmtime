@@ -192,6 +192,7 @@ impl Visit for Uses {
 /// Rewrites one file.
 #[derive(Default)]
 pub(super) struct File {
+    never: Never,
     temps: usize,
     /// The first pattern that cannot be rewritten, and why.
     pub(super) error: Option<(Span, String)>,
@@ -491,8 +492,49 @@ impl File {
     }
 }
 
+/// The functions whose result type is `never`, and with `this.`, the methods.
+#[derive(Default)]
+struct Never(HashSet<String>);
+
+impl Never {
+    fn declares(f: &ast::Function) -> bool {
+        matches!(&f.return_type, Some(t) if matches!(&*t.type_ann, ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsNeverKeyword))
+    }
+
+    /// Whether `e` is a call that never returns.
+    fn called(&self, e: &ast::Expr) -> bool {
+        let ast::Expr::Call(ast::CallExpr { callee: ast::Callee::Expr(f), .. }) = super::strip(e) else { return false };
+        match &**f {
+            ast::Expr::Ident(i) => self.0.contains(&*i.sym),
+            ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) => match &**obj {
+                ast::Expr::This(_) => self.0.contains(&format!("this.{}", p.sym)),
+                ast::Expr::Ident(o) => &*o.sym == "process" && &*p.sym == "exit",
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+}
+
+impl Visit for Never {
+    fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
+        if Self::declares(&f.function) {
+            self.0.insert(f.ident.sym.to_string());
+        }
+        f.visit_children_with(self);
+    }
+
+    fn visit_class_method(&mut self, m: &ast::ClassMethod) {
+        if let (true, ast::PropName::Ident(p)) = (Self::declares(&m.function), &m.key) {
+            self.0.insert(format!("this.{}", p.sym));
+        }
+        m.visit_children_with(self);
+    }
+}
+
 impl VisitMut for File {
     fn visit_mut_module(&mut self, m: &mut ast::Module) {
+        m.visit_with(&mut self.never);
         // `const f = (x: A): R => ...` at the top is a function like others.
         for item in &mut m.body {
             let v = match item {
@@ -556,6 +598,22 @@ impl VisitMut for File {
     }
 
     fn visit_mut_stmt(&mut self, s: &mut ast::Stmt) {
+        // Nothing runs after `process.exit(1)`: a `throw` says so.
+        let last = match s {
+            ast::Stmt::Expr(ast::ExprStmt { expr, .. }) => Some(expr),
+            ast::Stmt::Return(ast::ReturnStmt { arg, .. }) => arg.as_mut(),
+            _ => None,
+        };
+        if let Some(e) = last.filter(|e| self.never.called(e)) {
+            let span = e.span();
+            let call = ast::Stmt::Expr(ast::ExprStmt { span, expr: e.clone() });
+            let null = Box::new(ast::Expr::Lit(ast::Lit::Null(ast::Null { span })));
+            let end = ast::Stmt::Throw(ast::ThrowStmt { span, arg: null });
+            let mut b = ast::BlockStmt { span, stmts: vec![call, end], ..Default::default() };
+            b.stmts[0].visit_mut_children_with(self);
+            *s = ast::Stmt::Block(b);
+            return;
+        }
         if let ast::Stmt::ForIn(f) = s {
             // `for (k in o)`, as `for (k of Object.keys(o))`.
             let keys = member(ident("Object", f.span), "keys", f.span);

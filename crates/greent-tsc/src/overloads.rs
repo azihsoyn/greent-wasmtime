@@ -27,9 +27,10 @@ impl<'a> Compiler<'a> {
         }
         let mut given = Vec::new();
         for a in args {
-            // A function's type may come from the parameter it is for.
-            let is_fn = matches!(strip(&a.expr), ast::Expr::Arrow(_) | ast::Expr::Fn(_));
-            given.push(if is_fn { None } else { Some(self.aside(func, &a.expr)?.0) });
+            // The type of a function or literal may come from the parameter it
+            // is for.
+            let open = matches!(strip(&a.expr), ast::Expr::Arrow(_) | ast::Expr::Fn(_) | ast::Expr::Object(_) | ast::Expr::Array(_));
+            given.push(if open { None } else { Some(self.aside(func, &a.expr)?.0) });
         }
         for f in all {
             if f.type_params.is_some() {
@@ -48,22 +49,41 @@ impl<'a> Compiler<'a> {
             if args.len() < least || (args.len() > sig.params.len() && !sig.rest) {
                 continue;
             }
-            let fits = |(i, got): (usize, &Option<Ty>)| {
+            let mut fits = true;
+            for (i, got) in given.iter().enumerate() {
                 let last = sig.params.len() - 1;
                 let want = match sig.params[i.min(last)] {
                     Ty::Arr(k) if sig.rest && i >= last => self.elem(k),
                     t => t,
                 };
-                match got {
-                    None => matches!(want, Ty::Fn(_) | Ty::Union(_) | Ty::Any),
-                    Some(got) => self.assignable(want, *got) && literal_fits(&f.params[i.min(last)].pat, &args[i].expr),
-                }
-            };
-            if given.iter().enumerate().all(fits) {
+                fits = fits
+                    && match got {
+                        Some(got) => self.assignable(want, *got) && literal_fits(&f.params[i.min(last)].pat, &args[i].expr),
+                        None => self.literal_is(func, &args[i].expr, want),
+                    };
+            }
+            if fits {
                 return Ok(sig.ret);
             }
         }
         self.err(span, format!("no overload of `{name}` takes these arguments"))
+    }
+
+    /// Whether `e`, a function, an object or an array written out, can be a
+    /// `want`.
+    fn literal_is(&mut self, func: &mut Func, e: &ast::Expr, want: Ty) -> bool {
+        if matches!(strip(e), ast::Expr::Arrow(_) | ast::Expr::Fn(_)) {
+            return matches!(want, Ty::Fn(_) | Ty::Union(_) | Ty::Any);
+        }
+        // Compiling it for another type would make a type for it.
+        let members = if let Ty::Union(u) = want { self.members(u) } else { vec![want] };
+        if !members.iter().any(|m| matches!(m, Ty::Obj(_) | Ty::Arr(_) | Ty::Any)) {
+            return false;
+        }
+        let before = std::mem::take(&mut func.code);
+        let got = self.expr_hint(func, e, Some(want));
+        func.code = before;
+        got.is_ok_and(|got| self.assignable(want, got))
     }
 
     /// Makes the result `got` on the stack that of the overload, `want`.
