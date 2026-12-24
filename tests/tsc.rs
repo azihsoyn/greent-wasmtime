@@ -690,6 +690,12 @@ fn late_names_match_node() {
     run("late-names");
 }
 
+/// Names and properties that are not there.
+#[test]
+fn absent_names_match_node() {
+    run_file("js-absent", "js");
+}
+
 /// `URL`, `URLSearchParams` and `node:url`.
 #[test]
 fn urls_match_node() {

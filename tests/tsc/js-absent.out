@@ -1,0 +1,14 @@
+undefined true function object object function object
+null
+ZED zed true true undefined undefined
+TypeError Cannot read properties of undefined (reading 'f')
+Cannot read properties of null (reading 'x')
+TypeError
+a%20b%26%E9/%FC@*_+-./%u3042 あé x%zz% http://a/b%20c?d=%C3%A9 [ 'a', 'b' ]
+none
+ReferenceError q9 is not defined
+object
+true
+Cannot read properties of undefined (reading 'go')
+{ a: 1, g: [Getter] } 1 [ 'a', 'g' ]
+{ b: 2 }

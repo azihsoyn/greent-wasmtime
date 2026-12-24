@@ -178,6 +178,9 @@ impl<'a> Compiler<'a> {
 
     /// `typeof e`, as a string.
     pub(super) fn type_of_expr(&mut self, func: &mut Func, e: &ast::Expr) -> R<Ty> {
+        if self.undeclared(func, e) {
+            return Ok(self.string_units(func, "undefined".encode_utf16().collect()));
+        }
         let ty = self.expr(func, e)?;
         let Ty::Union(u) = ty else {
             if ty != Ty::Void {
@@ -219,6 +222,9 @@ impl<'a> Compiler<'a> {
     /// string comparison. `None` if `b` is not that.
     pub(super) fn typeof_compare(&mut self, func: &mut Func, b: &ast::BinExpr) -> R<Option<Ty>> {
         let Some((arg, name, negate)) = typeof_test(b) else { return Ok(None) };
+        if self.undeclared(func, arg) {
+            return Ok(None);
+        }
         let before = std::mem::take(&mut func.code);
         if matches!(super::strip(arg), ast::Expr::Member(_)) {
             func.missing = super::records::Missing::Key;
@@ -232,6 +238,36 @@ impl<'a> Compiler<'a> {
             func.emit("i32.eqz");
         }
         Ok(Some(Ty::Bool))
+    }
+
+    /// Whether `e` is a name that JavaScript code has nowhere declared, for
+    /// `typeof`.
+    fn undeclared(&self, func: &Func, e: &ast::Expr) -> bool {
+        let ast::Expr::Ident(i) = super::strip(e) else { return false };
+        let n = &*i.sym;
+        let is = self.loose_arrays(func)
+            && n != "undefined"
+            && func.binding(n).is_none()
+            && !self.globals.contains_key(n)
+            && !self.top_vars.contains_key(n)
+            && !self.fns.contains_key(n)
+            && !self.generics.contains_key(n)
+            && !self.class_ids.contains_key(n)
+            && !self.generic_classes.contains_key(n);
+        if is {
+            self.absent.borrow_mut().insert(n.to_string());
+        }
+        is
+    }
+
+    /// The use of a name that is nowhere declared, after a `typeof` of it: it
+    /// throws if the program comes there. Without a `typeof`, it is an error
+    /// of the compiler.
+    pub(super) fn absent(&mut self, func: &mut Func, span: swc_common::Span, name: &str) -> R<Ty> {
+        let unknown = self.unknown();
+        func.emit("global.get $undef");
+        self.library_call(func, span, "__notDefined", unknown, vec![super::records::arg(super::records::text(name, span))], None)?;
+        Ok(unknown)
     }
 
     /// The class called `name`, or every instance of it if it is generic.

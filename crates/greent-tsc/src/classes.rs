@@ -1662,7 +1662,7 @@ local.set $x
         }
         // `untyped.rs` leaves these if the program has methods of that name.
         let calls = matches!(obj, Ty::Fn(_)) && matches!(&*p.sym, "call" | "apply");
-        if self.is_unknown(obj) || ((matches!(obj, Ty::Union(_)) || calls) && self.loose_arrays(func)) {
+        if self.is_unknown(obj) || ((matches!(obj, Ty::Union(_)) || calls || obj.nullish()) && self.loose_arrays(func)) {
             let unknown = self.unknown();
             self.coerce(func, m.span, unknown, obj)?;
             return self.any_method(func, c.span, &p.sym, &c.args);

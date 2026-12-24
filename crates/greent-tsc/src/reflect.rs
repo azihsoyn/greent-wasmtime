@@ -120,7 +120,10 @@ impl VisitMut for Rewrite {
 /// `{ a, get b() {}, [k]: c }` as `Object.assign(Object.defineProperty({ a },
 /// "b", { get() {}, ... }), { [k]: c })`: an object whose names are not all
 /// known is a table, and this is how a table has getters and setters.
-struct Accessors;
+struct Accessors {
+    /// The names of the properties that are deleted.
+    deleted: std::collections::HashSet<String>,
+}
 
 impl VisitMut for Accessors {
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
@@ -148,6 +151,7 @@ impl VisitMut for Accessors {
                     _ => continue,
                 },
             };
+            open |= matches!(key, ast::PropName::Ident(k) if self.deleted.contains(&*k.sym));
             open |= matches!(key, ast::PropName::Computed(c) if !matches!(super::strip(&c.expr), ast::Expr::Lit(_)));
         }
         if open && has {
@@ -238,7 +242,8 @@ fn same_key(a: &ast::PropName, b: &ast::PropName) -> bool {
 /// Whether the program needs the code of `reflect.ts`. Its prototypes become
 /// calls.
 pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>]) -> bool {
-    files.iter_mut().for_each(|f| f.visit_mut_with(&mut Accessors));
+    let mut accessors = Accessors { deleted: super::untyped::deleted(files) };
+    files.iter_mut().for_each(|f| f.visit_mut_with(&mut accessors));
     let mut uses = Uses::default();
     files.iter().for_each(|f| f.visit_with(&mut uses));
     if !uses.any && !uses.creates {
