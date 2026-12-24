@@ -1,0 +1,21 @@
+1 2
+3 [class Foo] true false
+z z true
+3 1 true false
+3 4 true
+bad! MyErr true true
+2 7
+x y
+[ 1, 2 ]
+13 12 A A { x: 5, y: 2 }
+103 201
+[ true, 4, 'function' ]
+5
+0
+2
+0
+1
+[ 0, 1, 2 ]
+0:5
+1:4
+2:3
