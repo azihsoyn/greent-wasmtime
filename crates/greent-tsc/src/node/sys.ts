@@ -1,5 +1,6 @@
 // What the modules of Node have in common: memory that WASI reads and writes,
-// from `BASE`, paths, and errors. `__wasi_f(...)` calls WASI's `f`.
+// from `BASE`, paths, and errors. `__wasi_f(...)` calls WASI's `f`. One thread
+// at a time uses the memory: between `__enter()` and `__leave()`.
 
 const BASE = 65536;
 
@@ -58,40 +59,50 @@ export function put(a: __I8, n: number, to: number): void {
 
 // The strings that `args_get` or `environ_get` gives.
 export function strings(environ: boolean): string[] {
-  __room(8);
-  if (environ) __wasi_environ_sizes_get(BASE, BASE + 4);
-  else __wasi_args_sizes_get(BASE, BASE + 4);
-  const count = __load32(BASE), size = __load32(BASE + 4), at = BASE + count * 4;
-  __room(count * 4 + size);
-  if (environ) __wasi_environ_get(BASE, at);
-  else __wasi_args_get(BASE, at);
-  const out: string[] = [];
-  for (let i = 0; i < count; i++) {
-    const from = __load32(BASE + i * 4);
-    let to = from;
-    while (__load8(to) !== 0) to++;
-    out.push(textAt(from, to - from));
+  __enter();
+  try {
+    __room(8);
+    if (environ) __wasi_environ_sizes_get(BASE, BASE + 4);
+    else __wasi_args_sizes_get(BASE, BASE + 4);
+    const count = __load32(BASE), size = __load32(BASE + 4), at = BASE + count * 4;
+    __room(count * 4 + size);
+    if (environ) __wasi_environ_get(BASE, at);
+    else __wasi_args_get(BASE, at);
+    const out: string[] = [];
+    for (let i = 0; i < count; i++) {
+      const from = __load32(BASE + i * 4);
+      let to = from;
+      while (__load8(to) !== 0) to++;
+      out.push(textAt(from, to - from));
+    }
+    return out;
+  } finally {
+    __leave();
   }
-  return out;
 }
 
 export function writeAll(fd: number, a: __I8, n: number, path: string): void {
-  // What `console.log` has printed comes first.
-  __flush();
-  __room(16 + 65536);
-  let done = 0;
-  while (done < n) {
-    const part = Math.min(n - done, 65536);
-    for (let i = 0; i < part; i++) __store8(BASE + 16 + i, a[done + i]);
-    let sent = 0;
-    while (sent < part) {
-      __store32(BASE, BASE + 16 + sent);
-      __store32(BASE + 4, part - sent);
-      const e = __wasi_fd_write(fd, BASE, 1, BASE + 8);
-      if (e !== 0) throw new SystemError(e, "write", path);
-      sent += __load32(BASE + 8);
+  __enter();
+  try {
+    // What `console.log` has printed comes first.
+    __flush();
+    __room(16 + 65536);
+    let done = 0;
+    while (done < n) {
+      const part = Math.min(n - done, 65536);
+      for (let i = 0; i < part; i++) __store8(BASE + 16 + i, a[done + i]);
+      let sent = 0;
+      while (sent < part) {
+        __store32(BASE, BASE + 16 + sent);
+        __store32(BASE + 4, part - sent);
+        const e = __wasi_fd_write(fd, BASE, 1, BASE + 8);
+        if (e !== 0) throw new SystemError(e, "write", path);
+        sent += __load32(BASE + 8);
+      }
+      done += part;
     }
-    done += part;
+  } finally {
+    __leave();
   }
 }
 

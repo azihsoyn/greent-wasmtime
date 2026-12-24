@@ -1,5 +1,6 @@
   ;; Runtime for compiled TypeScript: output through WASI and a clock.
   ;; Memory: 0..16 iovec and scratch, 1024.. output buffer, 8192.. string data.
+  ;; `(;@;)` marks places that each thread has its own of (`threads.rs`).
   (import "wasi_snapshot_preview1" "fd_write" (func $rt_fd_write (param i32 i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "clock_time_get" (func $rt_clock (param i32 i64 i32) (result i32)))
   (memory (export "memory") 1)
@@ -8,13 +9,13 @@
 
   ;; performance.now(): milliseconds as f64.
   (func $rt_now (result f64)
-    (drop (call $rt_clock (i32.const 1) (i64.const 1) (i32.const 8)))
-    (f64.div (f64.convert_i64_u (i64.load (i32.const 8))) (f64.const 1000000)))
+    (drop (call $rt_clock (i32.const 1) (i64.const 1) (i32.const (;@;) 8)))
+    (f64.div (f64.convert_i64_u (i64.load (i32.const (;@;) 8))) (f64.const 1000000)))
 
   ;; Date.now(): the time in whole milliseconds.
   (func $rt_date (result f64)
-    (drop (call $rt_clock (i32.const 0) (i64.const 1) (i32.const 16)))
-    (f64.convert_i64_u (i64.div_u (i64.load (i32.const 16)) (i64.const 1000000))))
+    (drop (call $rt_clock (i32.const 0) (i64.const 1) (i32.const (;@;) 16)))
+    (f64.convert_i64_u (i64.div_u (i64.load (i32.const (;@;) 16)) (i64.const 1000000))))
   (func $rt_from_bits (param $hi i32) (param $lo i32) (result f64)
     (f64.reinterpret_i64 (i64.or
       (i64.shl (i64.extend_i32_u (local.get $hi)) (i64.const 32))
@@ -24,8 +25,8 @@
   (func $rt_random (result f64) (local $x i64)
     (local.set $x (global.get $rt_seed))
     (if (i64.eqz (local.get $x)) (then
-      (drop (call $rt_clock (i32.const 0) (i64.const 1) (i32.const 16)))
-      (local.set $x (i64.or (i64.mul (i64.load (i32.const 16)) (i64.const 0x9E3779B97F4A7C15)) (i64.const 1)))))
+      (drop (call $rt_clock (i32.const 0) (i64.const 1) (i32.const (;@;) 16)))
+      (local.set $x (i64.or (i64.mul (i64.load (i32.const (;@;) 16)) (i64.const 0x9E3779B97F4A7C15)) (i64.const 1)))))
     (local.set $x (i64.xor (local.get $x) (i64.shr_u (local.get $x) (i64.const 12))))
     (local.set $x (i64.xor (local.get $x) (i64.shl (local.get $x) (i64.const 25))))
     (local.set $x (i64.xor (local.get $x) (i64.shr_u (local.get $x) (i64.const 27))))
@@ -34,13 +35,13 @@
       (f64.convert_i64_u (i64.shr_u (i64.mul (local.get $x) (i64.const 0x2545F4914F6CDD1D)) (i64.const 11)))
       (f64.const 0x1p-53)))
   (func $rt_flush
-    (i32.store (i32.const 0) (i32.const 1024))
-    (i32.store (i32.const 4) (i32.sub (global.get $rt_pos) (i32.const 1024)))
-    (drop (call $rt_fd_write (global.get $rt_fd) (i32.const 0) (i32.const 1) (i32.const 8)))
-    (global.set $rt_pos (i32.const 1024)))
+    (i32.store (i32.const (;@;) 0) (i32.const (;@;) 1024))
+    (i32.store (i32.const (;@;) 4) (i32.sub (global.get $rt_pos) (i32.const (;@;) 1024)))
+    (drop (call $rt_fd_write (global.get $rt_fd) (i32.const (;@;) 0) (i32.const 1) (i32.const (;@;) 8)))
+    (global.set $rt_pos (i32.const (;@;) 1024)))
 
   (func $rt_ch (param $c i32)
-    (if (i32.ge_u (global.get $rt_pos) (i32.const 8000)) (then (call $rt_flush)))
+    (if (i32.ge_u (global.get $rt_pos) (i32.const (;@;) 8000)) (then (call $rt_flush)))
     (i32.store8 (global.get $rt_pos) (local.get $c))
     (global.set $rt_pos (i32.add (global.get $rt_pos) (i32.const 1))))
 
@@ -54,7 +55,7 @@
 
   ;; Unsigned decimal digits of $v.
   (func $rt_u64 (param $v i64) (local $start i32) (local $end i32) (local $t i32)
-    (if (i32.ge_u (global.get $rt_pos) (i32.const 7900)) (then (call $rt_flush)))
+    (if (i32.ge_u (global.get $rt_pos) (i32.const (;@;) 7900)) (then (call $rt_flush)))
     (local.set $start (global.get $rt_pos))
     (loop $l
       (call $rt_ch (i32.add (i32.const 48) (i32.wrap_i64 (i64.rem_u (local.get $v) (i64.const 10)))))

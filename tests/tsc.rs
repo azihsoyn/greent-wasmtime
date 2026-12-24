@@ -494,3 +494,9 @@ fn console_methods_match_node() {
 fn literals_match_node() {
     run("literals");
 }
+
+/// Functions that run on threads of their own and share objects.
+#[test]
+fn threads_give_what_they_return() {
+    run("threads");
+}

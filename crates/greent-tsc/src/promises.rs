@@ -20,13 +20,13 @@ pub(super) const SLEEP_IMPORT: &str =
 pub(super) const SLEEP: &str = "
 (func $rt_sleep (param $ms f64)
   (call $rt_flush)
-  (i64.store (i32.const 32) (i64.const 0))
-  (i64.store (i32.const 40) (i64.const 0))
-  (i64.store (i32.const 48) (i64.const 1))
-  (i64.store (i32.const 56) (i64.trunc_sat_f64_u (f64.ceil (f64.mul (local.get $ms) (f64.const 1000000)))))
-  (i64.store (i32.const 64) (i64.const 0))
-  (i64.store (i32.const 72) (i64.const 0))
-  (drop (call $rt_poll (i32.const 32) (i32.const 96) (i32.const 1) (i32.const 128))))
+  (i64.store (i32.const (;@;) 32) (i64.const 0))
+  (i64.store (i32.const (;@;) 40) (i64.const 0))
+  (i64.store (i32.const (;@;) 48) (i64.const 1))
+  (i64.store (i32.const (;@;) 56) (i64.trunc_sat_f64_u (f64.ceil (f64.mul (local.get $ms) (f64.const 1000000)))))
+  (i64.store (i32.const (;@;) 64) (i64.const 0))
+  (i64.store (i32.const (;@;) 72) (i64.const 0))
+  (drop (call $rt_poll (i32.const (;@;) 32) (i32.const (;@;) 96) (i32.const 1) (i32.const (;@;) 128))))
 ";
 
 /// `__loop.run()`, which ends a program.
@@ -177,7 +177,7 @@ impl<'a> Compiler<'a> {
                 let ty = self.expr(func, &c.args[0].expr)?;
                 self.coerce(func, span, Ty::Num, ty)?;
                 self.impure(func);
-                func.emit("call $rt_sleep");
+                func.emit(if self.threaded() { "call $rt_wait" } else { "call $rt_sleep" });
                 Ok(Some(Ty::Void))
             }
             "__async_iterator" => {
