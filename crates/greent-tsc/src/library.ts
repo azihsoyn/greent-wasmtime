@@ -1909,6 +1909,12 @@ function __text(x: unknown): string {
   return own !== null ? own : name === "Map" || name === "Set" ? "[object " + name + "]" : "[object Object]";
 }
 
+// `x.constructor.name`.
+function __className(x: unknown): string {
+  const kind = __kind(x);
+  return kind === 2 ? "Boolean" : kind === 3 ? "Number" : kind === 4 ? "String" : kind === 5 ? "Function" : kind === 6 ? "Array" : __typeName(x) || "Object";
+}
+
 function __show(x: unknown): string { return typeof x === "string" ? x : __inspect(x); }
 
 class __Inspector {
@@ -1978,6 +1984,7 @@ class __Inspector {
       out.push("[byteLength]: " + n);
       return this.joined(out, 2, "ArrayBuffer", "{", "}", level);
     }
+    if (name === "WeakMap" || name === "WeakSet") return name + " { <items unknown> }";
     if (name === "Generator") return "Object [Generator] {}";
     if (name === "AsyncGenerator") return "Object [AsyncGenerator] {}";
     if (name === "Promise" || name === "__Async") {
@@ -4796,4 +4803,24 @@ class Date {
   toLocaleString(locale?: "en-US"): string {
     return this.__valid() ? this.toLocaleDateString() + ", " + this.toLocaleTimeString() : "Invalid Date";
   }
+}
+
+// --- `WeakMap` and `WeakSet`. They keep their keys: WebAssembly has no weak
+// references.
+
+class WeakMap<K, V> {
+  __map: Map<K, V> = new Map<K, V>();
+  constructor(entries?: [K, V][] | null) { if (entries) for (const [k, v] of entries) this.__map.set(k, v); }
+  get(key: K): V | undefined { return this.__map.get(key); }
+  has(key: K): boolean { return this.__map.has(key); }
+  set(key: K, value: V): WeakMap<K, V> { this.__map.set(key, value); return this; }
+  delete(key: K): boolean { return this.__map.delete(key); }
+}
+
+class WeakSet<T> {
+  __set: Set<T> = new Set<T>();
+  constructor(values?: T[] | null) { if (values) for (const v of values) this.__set.add(v); }
+  has(value: T): boolean { return this.__set.has(value); }
+  add(value: T): WeakSet<T> { this.__set.add(value); return this; }
+  delete(value: T): boolean { return this.__set.delete(value); }
 }

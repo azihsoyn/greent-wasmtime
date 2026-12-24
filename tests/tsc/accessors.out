@@ -1,0 +1,14 @@
+6 Counter { label: 'a' } {"label":"a"} [ 'label' ] [ [ 'label', 'a' ] ] false 3
+10 m1 m2
+1 s Sub {}
+1 q undefined
+6 7 6 9 conf9 [ 'set 4', 'set 6', 'set 7', 'set 6', 'set 9' ]
+9
+x
+A B Array String Object
+5 false true false WeakMap { <items unknown> }
+true false
+2 12
+3 6 7 6 4 8 7
+ab z 4
+4 4

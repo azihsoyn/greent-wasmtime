@@ -464,3 +464,9 @@ fn union_literals_match_node() {
 fn guards_match_node() {
     run("guards");
 }
+
+/// `#private` members, static and other getters and setters, `WeakMap`.
+#[test]
+fn accessors_match_node() {
+    run("accessors");
+}

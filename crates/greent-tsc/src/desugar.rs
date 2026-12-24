@@ -546,6 +546,7 @@ impl Visit for Never {
 impl VisitMut for File {
     fn visit_mut_module(&mut self, m: &mut ast::Module) {
         super::cycles::rewrite(m);
+        m.visit_mut_with(&mut super::private::Private::default());
         m.visit_with(&mut self.never);
         // `const f = (x: A): R => ...` at the top is a function like others.
         for item in &mut m.body {
@@ -806,6 +807,15 @@ impl VisitMut for File {
     }
 
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        // `globalThis.x`
+        if let ast::Expr::Member(m) = e {
+            if let (ast::Expr::Ident(g), ast::MemberProp::Ident(p)) = (&*m.obj, &m.prop) {
+                if &*g.sym == "globalThis" {
+                    *e = ident(&p.sym, m.span);
+                    return;
+                }
+            }
+        }
         // `x ?? fail()`, where `fail` never returns.
         let ends: &mut [&mut Box<ast::Expr>] = match e {
             ast::Expr::Cond(c) => &mut [&mut c.cons, &mut c.alt],
@@ -951,6 +961,8 @@ impl File {
 pub(super) struct Program {
     /// Classes with static members, and those members.
     statics: HashMap<String, HashSet<String>>,
+    /// Those that are getters or setters, by the names of `static_name`.
+    accessors: HashSet<String>,
     /// Enums' members and their values.
     enums: HashMap<String, Vec<(String, ast::Expr)>>,
     /// The class whose static members are being visited.
@@ -972,6 +984,13 @@ impl Program {
             match d {
                 ast::Decl::Class(c) => {
                     let names: HashSet<String> = c.class.body.iter().filter_map(static_member).collect();
+                    for m in &c.class.body {
+                        if let (Some(n), ast::ClassMember::Method(f)) = (static_member(m), m) {
+                            if f.kind != ast::MethodKind::Method {
+                                self.accessors.insert(static_name(&c.ident.sym, &n));
+                            }
+                        }
+                    }
                     if !names.is_empty() {
                         self.statics.insert(c.ident.sym.to_string(), names);
                     }
@@ -1000,7 +1019,7 @@ impl Program {
                     let mut out = Vec::new();
                     c.class.body.retain(|m| match self.static_decl(&class, m) {
                         Some(s) => {
-                            out.push(s);
+                            out.extend(s);
                             false
                         }
                         None => static_member(m).is_none(),
@@ -1036,21 +1055,74 @@ impl Program {
         self.error.get_or_insert((span, why.to_string()));
     }
 
-    /// A static member as a statement; `None` for the others.
-    fn static_decl(&mut self, class: &str, m: &ast::ClassMember) -> Option<ast::Stmt> {
+    /// A static member as statements; `None` for the others.
+    fn static_decl(&mut self, class: &str, m: &ast::ClassMember) -> Option<Vec<ast::Stmt>> {
         let new = static_name(class, &static_member(m)?);
         match m {
             ast::ClassMember::ClassProp(p) => {
-                Some(var(ast::VarDeclKind::Let, name(&new, p.span), p.type_ann.clone(), p.value.as_deref().cloned()))
+                Some(vec![var(ast::VarDeclKind::Let, name(&new, p.span), p.type_ann.clone(), p.value.as_deref().cloned())])
             }
-            ast::ClassMember::Method(f) if f.kind == ast::MethodKind::Method => {
-                let ident = name(&new, f.span);
-                Some(ast::Stmt::Decl(ast::Decl::Fn(ast::FnDecl { ident, declare: false, function: f.function.clone() })))
+            ast::ClassMember::Method(f) => {
+                let decl = |n: &str, function| ast::Stmt::Decl(ast::Decl::Fn(ast::FnDecl { ident: name(n, f.span), declare: false, function }));
+                if f.kind != ast::MethodKind::Setter {
+                    return Some(vec![decl(&new, f.function.clone())]);
+                }
+                // `C.x = v` is a call of `C.x=`, which gives `v`.
+                let (span, set, does) = (f.span, format!("{new}="), format!("{new}=%"));
+                let ty = f.function.params.first().and_then(|p| match &p.pat {
+                    ast::Pat::Ident(b) => b.type_ann.clone(),
+                    _ => None,
+                });
+                let v = ast::Pat::Ident(ast::BindingIdent { id: name("v", span), type_ann: ty.clone() });
+                let mut body = ast::FunctionBody::default();
+                body.span = span;
+                body.stmts = vec![
+                    stmt(call(ident(&does, span), vec![ident("v", span)], span)),
+                    ast::Stmt::Return(ast::ReturnStmt { span, arg: Some(Box::new(ident("v", span))) }),
+                ];
+                let params = vec![ast::Param { span, decorators: Vec::new(), pat: v }];
+                let gives = ast::Function { span, params, body: Some(body), return_type: ty, ..Default::default() };
+                Some(vec![decl(&does, f.function.clone()), decl(&set, Box::new(gives))])
             }
-            m => {
-                self.fail(m.span(), "static getters and setters are not supported yet");
-                None
+            _ => None,
+        }
+    }
+
+    /// The accessor that `m` names, if it is a static one.
+    fn accessor(&self, m: &ast::MemberExpr) -> Option<String> {
+        let class = match (&*m.obj, &self.this) {
+            (ast::Expr::Ident(i), _) => &*i.sym,
+            (ast::Expr::This(_), Some(c)) => c,
+            _ => return None,
+        };
+        let ast::MemberProp::Ident(p) = &m.prop else { return None };
+        Some(static_name(class, &p.sym)).filter(|n| self.accessors.contains(n))
+    }
+
+    /// `C.x = v`, `C.x += v` and `C.x++`, where `x` is a static accessor.
+    fn set_accessor(&self, e: &ast::Expr) -> Option<ast::Expr> {
+        let bin = |op, l, r, span| ast::Expr::Bin(ast::BinExpr { span, op, left: Box::new(l), right: Box::new(r) });
+        match e {
+            ast::Expr::Assign(a) => {
+                let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left else { return None };
+                let (n, span) = (self.accessor(m)?, a.span);
+                let (set, get) = (|v| call(ident(&format!("{n}="), span), vec![v], span), || call(ident(&n, span), Vec::new(), span));
+                let right = (*a.right).clone();
+                Some(match a.op {
+                    ast::AssignOp::Assign => set(right),
+                    ast::AssignOp::AndAssign | ast::AssignOp::OrAssign | ast::AssignOp::NullishAssign => bin(a.op.to_update()?, get(), set(right), span),
+                    op => set(bin(op.to_update()?, get(), right, span)),
+                })
             }
+            ast::Expr::Update(u) => {
+                let ast::Expr::Member(m) = super::strip(&u.arg) else { return None };
+                let (n, span) = (self.accessor(m)?, u.span);
+                let (up, down) = if u.op == ast::UpdateOp::PlusPlus { (ast::BinaryOp::Add, ast::BinaryOp::Sub) } else { (ast::BinaryOp::Sub, ast::BinaryOp::Add) };
+                let new = bin(up, call(ident(&n, span), Vec::new(), span), number(1.0, span), span);
+                let set = call(ident(&format!("{n}="), span), vec![new], span);
+                Some(if u.prefix { set } else { bin(down, set, number(1.0, span), span) })
+            }
+            _ => None,
         }
     }
 
@@ -1201,7 +1273,22 @@ impl VisitMut for Program {
             }
         }
         self.pattern(e, false);
+        if let Some(call) = self.set_accessor(e) {
+            *e = call;
+        }
         if let ast::Expr::Member(m) = e {
+            // `x.constructor.name`
+            if let (ast::Expr::Member(c), ast::MemberProp::Ident(p)) = (&*m.obj, &m.prop) {
+                if &*p.sym == "name" && matches!(&c.prop, ast::MemberProp::Ident(p) if &*p.sym == "constructor") {
+                    let (x, span) = ((*c.obj).clone(), m.span);
+                    *e = call(ident("__className", span), vec![x], span);
+                    return e.visit_mut_children_with(self);
+                }
+            }
+            if let Some(n) = self.accessor(m) {
+                *e = call(ident(&n, m.span), Vec::new(), m.span);
+                return;
+            }
             let class = match (&*m.obj, &self.this) {
                 (ast::Expr::Ident(i), _) => Some(i.sym.to_string()),
                 (ast::Expr::This(_), Some(c)) => Some(c.clone()),
