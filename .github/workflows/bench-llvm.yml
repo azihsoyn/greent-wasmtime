@@ -196,15 +196,15 @@ jobs:
           - { os: ubuntu-24.04, shard: 9 }
           - { os: ubuntu-24.04, shard: 10 }
           - { os: ubuntu-24.04, shard: 11 }
-          - { os: ubuntu-24.04-arm, shard: 12 }
-          - { os: ubuntu-24.04-arm, shard: 13 }
-          - { os: ubuntu-24.04-arm, shard: 14 }
-          - { os: ubuntu-24.04-arm, shard: 15 }
-          - { os: ubuntu-24.04-arm, shard: 16 }
-          - { os: ubuntu-24.04-arm, shard: 17 }
-          - { os: ubuntu-24.04-arm, shard: 18 }
-          - { os: ubuntu-24.04-arm, shard: 19 }
-          - { os: ubuntu-24.04-arm, shard: 20 }
+          - { os: ubuntu-24.04, shard: 12 }
+          - { os: ubuntu-24.04, shard: 13 }
+          - { os: ubuntu-24.04, shard: 14 }
+          - { os: ubuntu-24.04, shard: 15 }
+          - { os: ubuntu-24.04, shard: 16 }
+          - { os: ubuntu-24.04, shard: 17 }
+          - { os: ubuntu-24.04, shard: 18 }
+          - { os: ubuntu-24.04, shard: 19 }
+          - { os: ubuntu-24.04, shard: 20 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 340
     env:
@@ -240,10 +240,10 @@ jobs:
         run: |
           git submodule update --init --depth 1 vendor/wasmtime-src
           # The vendored code on main, then the measurement patch.
-          git -C vendor/wasmtime-src fetch -q --depth 1 origin 277afd9f729415bf2a876778c698928694ee6fcb
-          git -C vendor/wasmtime-src checkout -q 277afd9f729415bf2a876778c698928694ee6fcb
+          git -C vendor/wasmtime-src fetch -q --depth 1 origin c2ce821478be8db24e80c2375d1ab7e3e2380674
+          git -C vendor/wasmtime-src checkout -q c2ce821478be8db24e80c2375d1ab7e3e2380674
           git -C vendor/wasmtime-src apply ../../exp/gap-fit.patch
-          git -C vendor/wasmtime-src apply ../../exp/or-sum.patch
+          git -C vendor/wasmtime-src apply ../../exp/mul-lea.patch
 
       - name: Build the runners
         if: steps.cpu.outputs.v3 == 'true'
@@ -257,4 +257,4 @@ jobs:
           set -o pipefail
           git clone -q https://github.com/bytecodealliance/sightglass.git "$RUNNER_TEMP/sightglass"
           git -C "$RUNNER_TEMP/sightglass" checkout -q f0d2040f4b1c521be5b763241f5c3b1146efff97
-          SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass" LAYOUTS=8 ROUNDS=25 taskset -c 1 python3 exp/table.py | tee -a "$GITHUB_STEP_SUMMARY"
+          SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass" LAYOUTS=8 ROUNDS=12 taskset -c 1 python3 exp/table.py | tee -a "$GITHUB_STEP_SUMMARY"
