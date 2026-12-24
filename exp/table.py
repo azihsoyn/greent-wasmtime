@@ -1,16 +1,16 @@
-"""Sightglass: multiplies by 3, 5 and 9, and those times a power of two, with lea, over 8 code layouts, of which 0 is what greent makes
+"""Sightglass: the check of the stack limit on x86_64 without adding the frame size, and against memory, over 8 code layouts, of which 0 is what greent makes
 (all code moved, and each function moved by its own amount)."""
 import filecmp, json, math, os, random, statistics as st, subprocess, tempfile, time
 G, SG = os.environ["SGBIN"], os.environ["SIGHTGLASS"] + "/benchmarks/"
 MODEL = subprocess.run("lscpu | grep 'Model name'", shell=True, capture_output=True, text=True).stdout
 CPU = {"SG_CPU": "neoverse_n2"} if "N2" in MODEL else {"SG_CPU": "neoverse_v3"} if "V3" in MODEL else {}
-on = lambda x: {**CPU, "GREENT_CRANELIFT_MUL_LEA": str(x)}
-V = {"off": on(0), "off again": on(0), "lea": on(1), "lea shl": on(2)}
+on = lambda x: {**CPU, "GREENT_CRANELIFT_X64_SLACK": str(x)}
+V = {"off": on(0), "off again": on(0), "no add": on(1), "in memory": on(2)}
 # These use tail calls, which the runner does not enable with LLVM.
 NO_LLVM = ("ocaml", "hoot")
 P, ROUNDS, SHARD = range(int(os.environ.get("LAYOUTS", "8"))), int(os.environ.get("ROUNDS", "5")), int(os.environ.get("SHARD", "1"))
 rnd, tmp = random.Random(SHARD), tempfile.mkdtemp()
-suite = [l.strip() for l in open(SG + "default.suite") if l.strip() and l[0] != "#" and any(x in l for x in os.environ.get("ONLY", "").split(","))]
+suite = [l.strip() for l in [*open(SG + "default.suite"), "shootout/shootout-fib2.wasm", "shootout/shootout-ackermann.wasm"] if l.strip() and l[0] != "#" and any(x in l for x in os.environ.get("ONLY", "").split(","))]
 name = lambda v, s: f"{tmp}/{v.replace(' again', '').replace(' ', '-')}-{s}.cwasm"
 
 
