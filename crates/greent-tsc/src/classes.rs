@@ -378,6 +378,7 @@ impl<'a> Compiler<'a> {
                         let ty = if ty == Ty::Num && !self.spec.num_fields.contains(&key) { Ty::Int } else { ty };
                         fields.push((key.1, ty));
                     }
+                    ast::ClassMember::Method(m) if m.function.body.is_none() && !m.is_abstract => {}
                     ast::ClassMember::Method(m) => {
                         let ast::PropName::Ident(key) = &m.key else {
                             return self.err(m.span, "a method needs a plain name");
@@ -526,7 +527,9 @@ impl<'a> Compiler<'a> {
     pub(super) fn method_decl(&self, c: usize, name: &str) -> Option<&'a ast::Function> {
         let name = self.method_base(name);
         self.classes[c].decl.body.iter().find_map(|m| match m {
-            ast::ClassMember::Method(m) if matches!(&m.key, ast::PropName::Ident(k) if *k.sym == *name) => Some(&*m.function),
+            ast::ClassMember::Method(m) if matches!(&m.key, ast::PropName::Ident(k) if *k.sym == *name) && (m.function.body.is_some() || m.is_abstract) => {
+                Some(&*m.function)
+            }
             _ => None,
         })
     }
@@ -1364,8 +1367,13 @@ local.set $x
             }
         };
         let key = format!("{}.{}", self.classes[self.method_root(cid, &name)].name, name);
+        let all = self.method_overloads(self.classes[cid].methods[&name].1, &name);
+        let want = if all.is_empty() { None } else { Some(self.overload(func, c.span, &name, &all, Some(cid), &c.args)?) };
         self.args(func, c.span, &c.args, &sig.params, sig.rest, key)?;
         func.emit(&format!("call ${target}"));
+        if let Some(want) = want {
+            return self.overload_result(func, c.span, want, sig.ret);
+        }
         if sig.ret != obj && defs.iter().all(|d| self.method_decl(*d, &name).is_some_and(gives_this)) {
             func.emit(&format!("ref.cast (ref null ${})", self.cname(cid)));
             return Ok(obj);

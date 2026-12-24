@@ -44,6 +44,7 @@ mod modules;
 mod narrow;
 mod numstr;
 mod objects;
+mod overloads;
 mod patterns;
 mod pow10;
 mod records;
@@ -177,6 +178,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) 
             class_ids: HashMap::new(),
             arrays: RefCell::new(vec![Ty::Int, Ty::Int, Ty::Int, Ty::Num]),
             stores: Cell::new(false),
+            overloads: HashMap::new(),
             patterns: patterns::Literals::of(module),
             dispatch: BTreeSet::new(),
             lits: Vec::new(),
@@ -317,6 +319,8 @@ struct Compiler<'a> {
     class_ids: HashMap<String, usize>,
     /// Element types of the array types in use; `Ty::Arr(i)` is `$A<i>`.
     arrays: RefCell<Vec<Ty>>,
+    /// The signatures of overloaded functions.
+    overloads: HashMap<String, Vec<&'a ast::Function>>,
     /// The variables that hold a literal pattern.
     patterns: patterns::Literals,
     /// Whether the first of them, those of typed arrays, are used.
@@ -599,6 +603,10 @@ impl<'a> Compiler<'a> {
                         ast::Stmt::Decl(ast::Decl::Var(v)) if matches!(&v.decls[..], [d] if matches!(&d.name, ast::Pat::Ident(n) if n.id.sym.starts_with("__"))) => {
                             let ast::Pat::Ident(n) = &v.decls[0].name else { unreachable!() };
                             &n.id
+                        }
+                        ast::Stmt::Decl(ast::Decl::Fn(f)) if f.function.body.is_none() => {
+                            self.overloads.entry(f.ident.sym.to_string()).or_default().push(&f.function);
+                            continue;
                         }
                         _ => {
                             stmts.push(s);
@@ -2563,6 +2571,19 @@ impl<'a> Compiler<'a> {
     }
 
     fn call(&mut self, func: &mut Func, c: &ast::CallExpr) -> R<Ty> {
+        if let ast::Callee::Expr(e) = &c.callee {
+            if let ast::Expr::Ident(i) = &**e {
+                if let (Some(all), None) = (self.overloads.get(&*i.sym).cloned(), func.binding(&i.sym)) {
+                    let want = self.overload(func, c.span, &i.sym, &all, None, &c.args)?;
+                    let got = self.call_one(func, c)?;
+                    return self.overload_result(func, c.span, want, got);
+                }
+            }
+        }
+        self.call_one(func, c)
+    }
+
+    fn call_one(&mut self, func: &mut Func, c: &ast::CallExpr) -> R<Ty> {
         let callee = match &c.callee {
             ast::Callee::Expr(e) => e,
             _ => return self.err(c.span, "this call is not supported yet"),
