@@ -20,10 +20,10 @@ index 0e327d53..6281a58e 100644
                  isa.triple().architecture,
 diff --git a/cranelift/codegen/src/known_branch.rs b/cranelift/codegen/src/known_branch.rs
 new file mode 100644
-index 00000000..0e74f2ea
+index 00000000..4f8cca19
 --- /dev/null
 +++ b/cranelift/codegen/src/known_branch.rs
-@@ -0,0 +1,430 @@
+@@ -0,0 +1,439 @@
 +//! greent patch: jumps past a branch whose outcome is already known.
 +//!
 +//! ```text
@@ -223,6 +223,16 @@ index 00000000..0e74f2ea
 +            .find_map(|f| implied(test, &f.test, f.holds))
 +    }
 +
++    fn find_uses(&mut self) {
++        for &block in self.domtree.cfg_postorder() {
++            for inst in self.func.layout.block_insts(block) {
++                for v in self.func.dfg.inst_values(inst) {
++                    self.uses.entry(v).or_default().push(inst);
++                }
++            }
++        }
++    }
++
 +    /// The uses of `v` outside `block`.
 +    fn uses_outside(&self, v: Value, block: Block) -> Vec<Inst> {
 +        let mut out: Vec<_> = self.uses.get(&v).cloned().unwrap_or_default();
@@ -290,6 +300,11 @@ index 00000000..0e74f2ea
 +        }
 +        if found.is_empty() {
 +            return false;
++        }
++        // Most functions never come here. Nothing has changed before the first
++        // time.
++        if self.uses.is_empty() {
++            self.find_uses();
 +        }
 +
 +        // Values of `block` used elsewhere: the parameters go through the
@@ -423,13 +438,7 @@ index 00000000..0e74f2ea
 +    }
 +    func.dfg.resolve_all_aliases();
 +    let mut preds: FxHashMap<Block, Vec<Inst>> = FxHashMap::default();
-+    let mut uses: FxHashMap<Value, Vec<Inst>> = FxHashMap::default();
 +    for &block in &blocks {
-+        for inst in func.layout.block_insts(block) {
-+            for v in func.dfg.inst_values(inst) {
-+                uses.entry(v).or_default().push(inst);
-+            }
-+        }
 +        let term = func.layout.last_inst(block).unwrap();
 +        for call in func.dfg.insts[term]
 +            .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
@@ -447,7 +456,7 @@ index 00000000..0e74f2ea
 +            }
 +        }
 +    }
-+    let mut pass = Pass { func, domtree, preds, uses, facts };
++    let mut pass = Pass { func, domtree, preds, uses: FxHashMap::default(), facts };
 +    let mut changed = false;
 +    for block in blocks {
 +        changed |= pass.run(block);
