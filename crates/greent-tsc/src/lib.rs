@@ -44,6 +44,7 @@ mod cycles;
 mod desugar;
 mod exceptions;
 mod flow;
+mod function_props;
 mod generics;
 mod guards;
 mod library;

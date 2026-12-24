@@ -420,6 +420,8 @@ impl<'a> Compiler<'a> {
                 ast::PropOrSpread::Prop(p) => match &**p {
                     ast::Prop::KeyValue(kv) => self.type_aside(func, &kv.value)?,
                     ast::Prop::Shorthand(i) => self.type_aside(func, &ast::Expr::Ident(i.clone()))?,
+                    // Not a getter or setter (`desugar.rs`).
+                    ast::Prop::Method(m) if self.loose_arrays(func) && !matches!(&m.key, ast::PropName::Ident(k) if k.sym.starts_with("get.") || k.sym.starts_with("set.")) => self.unknown(),
                     p => return self.err(p.span(), "this is not supported in a record yet"),
                 },
             };
@@ -571,15 +573,19 @@ impl<'a> Compiler<'a> {
         false
     }
 
-    /// Whether field `name` of class `c` is one that all errors have because
-    /// the program stores it in some (`untyped::on_errors`).
+    /// Whether field `name` of class `c` is not there while it is `undefined`:
+    /// `declare x: T`, which JavaScript's classes get for what is only stored
+    /// after they are made (`untyped.rs`).
     pub(super) fn added(&self, c: usize, name: &str) -> bool {
-        let Some(&error) = self.class_ids.get("Error") else { return false };
         let mut at = Some(c);
-        while at.is_some_and(|c| c != error) {
-            at = self.classes[at.expect("just checked")].parent;
+        while let Some(c) = at {
+            let is = |m: &ast::ClassMember| matches!(m, ast::ClassMember::ClassProp(p) if p.declare && matches!(&p.key, ast::PropName::Ident(k) if *k.sym == *name));
+            if self.classes[c].decl.body.iter().any(is) {
+                return self.field(c, name).is_some_and(|f| self.takes_undefined(f.1));
+            }
+            at = self.classes[c].parent;
         }
-        at.is_some() && !matches!(name, "name" | "message" | "cause") && self.classes[error].fields.iter().any(|f| f.0 == name)
+        false
     }
 
     /// Whether every value of type `ty` has a property `name`, or none has;
@@ -686,6 +692,11 @@ impl<'a> Compiler<'a> {
             _ => (!f.0.starts_with('#') && !f.0.starts_with("set.") && !self.hidden(id, &f.0)).then(|| f.clone()),
         };
         let fields: Vec<(String, Ty)> = self.classes[id].fields.iter().filter_map(shown).collect();
+        if !self.plain_keys(ty) && self.loose_arrays(func) {
+            let unknown = self.unknown();
+            self.coerce(func, x.span(), unknown, ty)?;
+            return self.library_call(func, c.span, &format!("__{what}Of"), unknown, Vec::new(), None).map(Some);
+        }
         if !self.plain_keys(ty) {
             return self.err(x.span(), format!("`Object.{what}` needs an object whose fields are all known here yet"));
         }

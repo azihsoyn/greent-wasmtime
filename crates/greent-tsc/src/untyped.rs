@@ -43,6 +43,80 @@ pub(super) fn stores(c: &ast::Class, name: &str) -> bool {
     found.1
 }
 
+/// What is stored in instances of classes from outside, as in
+/// `const p = new P(); p.x = 1`, by the names of the classes.
+fn on_instances(files: &[Vec<ast::Stmt>]) -> HashMap<String, Vec<String>> {
+    #[derive(Default)]
+    struct Instances {
+        held: HashMap<String, HashSet<String>>,
+        stored: Vec<(String, String)>,
+    }
+    fn made(e: &ast::Expr) -> Option<String> {
+        let ast::Expr::New(n) = e else { return None };
+        let ast::Expr::Ident(i) = &*n.callee else { return None };
+        Some(i.sym.to_string())
+    }
+    impl Visit for Instances {
+        fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
+            if let (ast::Pat::Ident(i), Some(c)) = (&d.name, d.init.as_deref().and_then(made)) {
+                self.held.entry(i.id.sym.to_string()).or_default().insert(c);
+            }
+            d.visit_children_with(self);
+        }
+        fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+            if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left {
+                if let (ast::Expr::Ident(o), ast::MemberProp::Ident(p)) = (&*m.obj, &m.prop) {
+                    self.stored.push((o.sym.to_string(), p.sym.to_string()));
+                }
+            }
+            a.visit_children_with(self);
+        }
+    }
+    let mut found = Instances::default();
+    files.iter().for_each(|f| f.visit_with(&mut found));
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    for (of, x) in found.stored {
+        for c in found.held.get(&of).into_iter().flatten() {
+            let names = out.entry(c.clone()).or_default();
+            if !names.contains(&x) {
+                names.push(x.clone());
+            }
+        }
+    }
+    out
+}
+
+/// The names that a constructor stores in `this` whatever happens.
+fn surely(c: &ast::Class) -> HashSet<String> {
+    #[derive(Default)]
+    struct Sure(Stored);
+    impl Visit for Sure {
+        fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+            if a.op == ast::AssignOp::Assign {
+                self.0.visit_assign_expr(a);
+            }
+        }
+        fn visit_function(&mut self, _: &ast::Function) {}
+        fn visit_arrow_expr(&mut self, _: &ast::ArrowExpr) {}
+        fn visit_class(&mut self, _: &ast::Class) {}
+        fn visit_if_stmt(&mut self, _: &ast::IfStmt) {}
+        fn visit_switch_stmt(&mut self, _: &ast::SwitchStmt) {}
+        fn visit_for_stmt(&mut self, _: &ast::ForStmt) {}
+        fn visit_for_of_stmt(&mut self, _: &ast::ForOfStmt) {}
+        fn visit_for_in_stmt(&mut self, _: &ast::ForInStmt) {}
+        fn visit_while_stmt(&mut self, _: &ast::WhileStmt) {}
+        fn visit_cond_expr(&mut self, _: &ast::CondExpr) {}
+        fn visit_bin_expr(&mut self, _: &ast::BinExpr) {}
+    }
+    let mut sure = Sure::default();
+    for m in &c.body {
+        if let ast::ClassMember::Constructor(k) = m {
+            k.body.visit_with(&mut sure);
+        }
+    }
+    sure.0 .0.into_iter().collect()
+}
+
 /// The names that the files store in errors that they made or caught, as in
 /// `const e = new Error("x"); e.code = 1`: every error gets such a field.
 pub(super) fn on_errors(files: &[Vec<ast::Stmt>]) -> Vec<String> {
@@ -166,6 +240,7 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     super::mixins::forward(files);
     super::templates::keep_raw(files);
     super::class_values::statics(files);
+    super::function_props::rewrite(files);
     let names = super::class_values::methods(files);
     files.iter().for_each(|f| f.visit_with(&mut extended));
     let mut plainer = Plainer { own: own.0, extended: extended.0, this: super::this::take(files) };
@@ -180,7 +255,7 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     let mut classes = Classes::default();
     files.iter().for_each(|f| f.visit_with(&mut classes));
     let line = classes.0.iter().filter_map(|(c, k)| Some((c.clone(), k.0.clone()?))).collect();
-    let mut types = Types { infer, top, classes: classes.0 };
+    let mut types = Types { infer, top, classes: classes.0, onto: on_instances(files) };
     let shapes = types.shapes();
     for f in files.iter_mut() {
         types.vars(&[], f);
@@ -262,6 +337,19 @@ fn any_array(span: Span) -> Option<Box<ast::TsTypeAnn>> {
 struct Classes(HashMap<String, (Option<String>, HashSet<String>, Vec<String>)>);
 
 impl Classes {
+    /// Whether class `name` extends `parent`, perhaps through others.
+    fn extends(&self, name: &str, parent: &str) -> bool {
+        let mut at = name;
+        for _ in 0..=self.0.len() {
+            match self.0.get(at).and_then(|c| c.0.as_deref()) {
+                Some(p) if p == parent => return true,
+                Some(p) => at = p,
+                None => return false,
+            }
+        }
+        false
+    }
+
     /// Whether a class that `name` extends has member `x`.
     fn inherits(&self, name: Option<&String>, x: &str) -> bool {
         let (mut at, mut seen) = (name.and_then(|n| self.0.get(n)).and_then(|c| c.0.clone()), 0);
@@ -433,6 +521,8 @@ struct Types {
     /// The classes that types can name.
     top: HashSet<String>,
     classes: HashMap<String, (Option<String>, HashSet<String>, Vec<String>)>,
+    /// What is stored in the instances of classes from outside.
+    onto: HashMap<String, Vec<String>>,
 }
 
 impl Types {
@@ -754,12 +844,19 @@ impl Types {
         let (has, stored) = members(c);
         let classes = Classes(self.classes.clone());
         let mut fields = Vec::new();
-        for x in stored {
+        let sure = surely(c);
+        let below = |x: &String| {
+            let own = |n: &String| self.classes.get(n).is_some_and(|c| c.1.contains(x) || c.1.contains(&format!("get.{x}")) || c.2.contains(x));
+            name.is_some_and(|n| own(n) || self.classes.keys().any(|k| own(k) && classes.extends(k, n)))
+        };
+        let onto = name.and_then(|n| self.onto.get(n)).into_iter().flatten().filter(|x| !below(x)).cloned();
+        for x in stored.into_iter().chain(onto.collect::<Vec<_>>()) {
             if has.contains(&x) || classes.inherits(name, &x) {
                 continue;
             }
             fields.push(ast::ClassMember::ClassProp(ast::ClassProp {
                 span: c.span,
+                declare: !sure.contains(&x),
                 type_ann: field(&x, c.span),
                 key: ast::PropName::Ident(ast::IdentName::new(x.into(), c.span)),
                 ..Default::default()
@@ -1267,6 +1364,8 @@ impl Plainer {
             }
         }
         let same = matches!(&*m.obj, ast::Expr::Member(f) if plain(&f.obj) && this.is_some_and(|t| same_name(t, &f.obj)));
+        // Bound, it is called later without its object.
+        let same = same && how != "bind";
         if self.this.any() && !same && self.takes(&m.obj).is_none() && !self.this.without(&m.obj) {
             // The function may take its `this`.
             let span = c.span;

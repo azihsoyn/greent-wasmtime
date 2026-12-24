@@ -783,7 +783,7 @@ impl Joiner<'_> {
         }
         if !on_errors.is_empty() {
             super::untyped::from_error(&mut body, &mut on_errors);
-            let fields: String = on_errors.iter().map(|n| format!(" {n}?: any;")).collect();
+            let fields: String = on_errors.iter().map(|n| format!(" declare {n}?: any;")).collect();
             library_text = library_text.replacen("  cause?: unknown;\n", &format!("  cause?: unknown;{fields}\n"), 1);
         }
         let mut parents = Parents(false);

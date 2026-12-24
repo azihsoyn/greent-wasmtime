@@ -179,8 +179,11 @@ impl Taken {
             None => self.uses.others || !self.uses.copied.is_empty(),
         };
         let read = |k: &ast::PropName| super::objects::prop_name(k).is_none_or(|k| self.uses.values.contains(&k));
+        // With such a key it is a table, not an object of a class.
+        let computed = |p: &ast::PropOrSpread| matches!(p, ast::PropOrSpread::Prop(p) if matches!(&**p, ast::Prop::KeyValue(kv) if matches!(&kv.key, ast::PropName::Computed(k) if !matches!(&*k.expr, ast::Expr::Lit(_) | ast::Expr::Member(_)))));
         let loose = copied
             || self.uses.keys
+            || o.props.iter().any(computed)
             || o.props.iter().any(|p| match p {
                 ast::PropOrSpread::Prop(p) => match &**p {
                     ast::Prop::Method(m) => takes(&m.function) && read(&m.key),

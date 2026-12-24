@@ -588,6 +588,11 @@ fn js_programs_2_match_node() {
 }
 
 #[test]
+fn js_props_match_node() {
+    run_file("js-props", "js");
+}
+
+#[test]
 fn js_captures_match_node() {
     run_file("js-captures", "js");
 }
