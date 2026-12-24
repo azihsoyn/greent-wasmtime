@@ -29,22 +29,69 @@ env:
 jobs:
   names:
     if: inputs.mode == 'names'
-    name: names ${{ matrix.n }}
+    name: qjs ${{ matrix.shard }} (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 10
+        include:
+          - { os: ubuntu-24.04-arm, shard: 1, sdk: arm64-linux, sha: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
+          - { os: ubuntu-24.04-arm, shard: 2, sdk: arm64-linux, sha: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
+          - { os: ubuntu-24.04-arm, shard: 3, sdk: arm64-linux, sha: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
+          - { os: ubuntu-24.04-arm, shard: 4, sdk: arm64-linux, sha: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
+          - { os: ubuntu-24.04-arm, shard: 5, sdk: arm64-linux, sha: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
+          - { os: ubuntu-24.04-arm, shard: 6, sdk: arm64-linux, sha: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
+          - { os: ubuntu-24.04-arm, shard: 7, sdk: arm64-linux, sha: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
+          - { os: ubuntu-24.04-arm, shard: 8, sdk: arm64-linux, sha: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
+          - { os: ubuntu-24.04-arm, shard: 9, sdk: arm64-linux, sha: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
+          - { os: ubuntu-24.04-arm, shard: 10, sdk: arm64-linux, sha: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
+          - { os: ubuntu-24.04-arm, shard: 11, sdk: arm64-linux, sha: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
+          - { os: ubuntu-24.04-arm, shard: 12, sdk: arm64-linux, sha: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
+          - { os: ubuntu-24.04, shard: 13, sdk: x86_64-linux, sha: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
+          - { os: ubuntu-24.04, shard: 14, sdk: x86_64-linux, sha: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
+          - { os: ubuntu-24.04, shard: 15, sdk: x86_64-linux, sha: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
+          - { os: ubuntu-24.04, shard: 16, sdk: x86_64-linux, sha: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
+          - { os: ubuntu-24.04, shard: 17, sdk: x86_64-linux, sha: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
+          - { os: ubuntu-24.04, shard: 18, sdk: x86_64-linux, sha: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
+          - { os: ubuntu-24.04, shard: 19, sdk: x86_64-linux, sha: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
+          - { os: ubuntu-24.04, shard: 20, sdk: x86_64-linux, sha: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 200
+    env:
+      SHARD: ${{ matrix.shard }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
 
-      - name: The loop of switch in assembly
+      - name: Install Rust
         run: |
-          lscpu | grep 'Model name'
-          git clone -q https://github.com/bytecodealliance/sightglass.git "$RUNNER_TEMP/sightglass"
-          git -C "$RUNNER_TEMP/sightglass" checkout -q f0d2040f4b1c521be5b763241f5c3b1146efff97
-          python3 exp/sw.py "$RUNNER_TEMP/sightglass/benchmarks/shootout/src/switch.c"
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+
+      - name: Build greent
+        run: |
+          git fetch -q --depth 1 origin exp-runtimes
+          git checkout -q FETCH_HEAD -- exp
+          git submodule update --init --depth 1 vendor/wasmtime-src
+          git -C vendor/wasmtime-src log --oneline -1
+          git -C vendor/wasmtime-src apply ../../exp/gap-fit.patch
+          git -C vendor/wasmtime-src apply ../../exp/full-table.patch
+          cargo build --release --locked
+
+      - name: Download wasi-sdk
+        run: |
+          mkdir -p "$RUNNER_TEMP/tools" && cd "$RUNNER_TEMP/tools"
+          f="wasi-sdk-$WASI_SDK_VERSION-${{ matrix.sdk }}"
+          curl -fsSL -o w.tar.gz "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${WASI_SDK_VERSION%.*}/$f.tar.gz"
+          echo "${{ matrix.sha }}  w.tar.gz" | sha256sum -c -
+          tar -xf w.tar.gz
+          echo "WASI_SDK=$PWD/$f" >> "$GITHUB_ENV"
+
+      - name: Measure QuickJS
+        shell: bash
+        run: |
+          set -o pipefail
+          python3 exp/qjs.py FULL_TABLE | tee -a "$GITHUB_STEP_SUMMARY"
 
   probe:
     if: inputs.mode == 'profile'
@@ -159,6 +206,12 @@ jobs:
           - { os: ubuntu-24.04-arm, shard: 18 }
           - { os: ubuntu-24.04-arm, shard: 19 }
           - { os: ubuntu-24.04-arm, shard: 20 }
+          - { os: ubuntu-24.04, shard: 21 }
+          - { os: ubuntu-24.04, shard: 22 }
+          - { os: ubuntu-24.04, shard: 23 }
+          - { os: ubuntu-24.04, shard: 24 }
+          - { os: ubuntu-24.04, shard: 25 }
+          - { os: ubuntu-24.04, shard: 26 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 340
     env:
@@ -197,7 +250,7 @@ jobs:
           git -C vendor/wasmtime-src fetch -q --depth 1 origin b23cb973af7f537eb8b487ac118423120c06ac5f
           git -C vendor/wasmtime-src checkout -q b23cb973af7f537eb8b487ac118423120c06ac5f
           git -C vendor/wasmtime-src apply ../../exp/gap-fit.patch
-          git -C vendor/wasmtime-src apply ../../exp/keep-spilled.patch
+          git -C vendor/wasmtime-src apply ../../exp/full-table.patch
 
       - name: Build the runners
         if: steps.cpu.outputs.v3 == 'true'
