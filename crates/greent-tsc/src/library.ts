@@ -3359,6 +3359,8 @@ function __any___remove(x: unknown, a: unknown[]): unknown {
   //%p if (x instanceof __Proxy) return x.__remove(key);
   if (__isRecord(x)) return (x as Record<string, unknown>).__remove(key);
   if (!__hasKey(x, key)) return true;
+  // Arrays have no holes here, only elements that are `undefined`.
+  if (__kind(x) === 6 && key !== "length") return __any___put(x, [key, undefined]) === undefined;
   if (__kind(x) === 7) {
     const n = __size(x);
     for (let i = 0; i < n; i++) if (__keyAt(x, i) === key && __optionalAt(x, i)) { __putAt(x, i, undefined); return true; }

@@ -1218,3 +1218,9 @@ fn regexp_indices_matches_node() {
     run("regexp-indices");
     run_file("js-regexp-indices", "js");
 }
+
+/// `delete` on elements of arrays.
+#[test]
+fn js_delete_elements_matches_node() {
+    run_file("js-delete-elements", "js");
+}
