@@ -141,6 +141,10 @@ jobs:
         run: |
           (cd exp/sg && cargo build --release --locked)
 
+      - name: Wasmer
+        if: steps.cpu.outputs.v3 == 'true'
+        run: bash exp/wasmer/setup.sh
+
       - name: Profile
         if: steps.cpu.outputs.v3 == 'true'
         shell: bash
@@ -153,13 +157,15 @@ jobs:
           export SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass"
           mkdir -p "$RUNNER_TEMP/prof"
           lscpu | grep 'Model name' | tee "$RUNNER_TEMP/prof/cpu.txt"
-          # What is left of the gap between Cranelift and LLVM, and what reading stack arguments with their size changed.
-          for w in tinygo/tinygo-regex rust-protobuf/benchmark hashset/benchmark; do
+          # The programs where Wasmer takes less time on x86_64.
+          for w in shootout/shootout-heapsort shootout/shootout-xchacha20 shootout/shootout-switch; do
             n="${w//\//-}"
             OUT="$RUNNER_TEMP/prof/$n" RUNS=60 PERF_EVENT="-F 20000 -e cpu-clock:u" taskset -c 1 python3 exp/prof.py "$w.wasm" | tee "$RUNNER_TEMP/prof/$n.log"
+            mkdir -p "$RUNNER_TEMP/prof/wasmer/$n"
+            "$WASMER/bin/wasmer" compile --llvm --disable-non-volatile-memops --compiler-debug-dir "$RUNNER_TEMP/prof/wasmer/$n" \
+              "$SIGHTGLASS/benchmarks/$w.wasm" -o "$RUNNER_TEMP/x.wasmu"
           done
-          export VARIANTS='{"off": {"GREENT_CRANELIFT_STACK_ARG": "0"}, "on": {"GREENT_CRANELIFT_STACK_ARG": "1"}}'
-          OUT="$RUNNER_TEMP/prof/stack-arg" RUNS=60 PERF_EVENT="-F 20000 -e cpu-clock:u" taskset -c 1 python3 exp/prof.py tinygo/tinygo-regex.wasm | tee "$RUNNER_TEMP/prof/stack-arg.log"
+          tar czf "$RUNNER_TEMP/prof/wasmer.tar" -C "$RUNNER_TEMP/prof" wasmer
 
       - if: steps.cpu.outputs.v3 == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -168,6 +174,7 @@ jobs:
           path: |
             ${{ runner.temp }}/prof/*.txt
             ${{ runner.temp }}/prof/*.log
+            ${{ runner.temp }}/prof/*.tar
             ${{ runner.temp }}/prof/**/*.txt
           retention-days: 7
 
