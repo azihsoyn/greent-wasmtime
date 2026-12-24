@@ -1000,6 +1000,20 @@ Change in time against the change turned off, on GitHub's runners (6 code layout
 - QuickJS ran on 9 N2, 3 V3 and 8 x86_64 runners, Sightglass on 14, 6 and 6. These three are the only Sightglass programs whose machine code changes. "Not measurable": two runs of the same setting differed by more.
 - Why starlingmonkey-markdown is slightly slower on arm64 has not been looked into. StarlingMonkey's compiled file grows by 0.05%.
 
+## The address of the next element takes one addition (2026-12-24)
+
+`patches/cranelift-or-sum.patch`, `GREENT_CRANELIFT_OR_SUM` (`=0` turns it off). A heap compares elements `2i` and `2i + 1` of an array. `2i` is even, so compilers write the second index as `2i | 1`. Cranelift did not see an addition there and computed the second address from the start. When the low bits of `x` are known to be zero, `x | c` is now treated as `x + c`, and a constant is added to the address of element `x`: one instruction instead of three on x86_64, and instead of two on arm64.
+
+This is done only if `x` is the result of a left shift, or is one on every way into its block.
+
+Change in time on GitHub's runners against the same code with the switch off (8 code layouts; 6 Intel, 5 AMD, 7 N2 and 2 V3 machines):
+
+| | Intel | AMD | Neoverse-N2 | Neoverse-V3 |
+| --- | ---: | ---: | ---: | ---: |
+| shootout-heapsort | -2.03 ± 0.20% | -2.09 ± 0.12% | -0.59 ± 0.12% | -2.34 ± 0.09% |
+
+The machine code of two more Sightglass programs changes, tinygo-regex and starlingmonkey-markdown. Neither changes by more than two runs of the same code differ. Compile time stays the same (+0.04 ± 0.02%).
+
 ## Stack arguments are read with the size they were written with (2026-12-24)
 
 `patches/cranelift-stack-arg-size.patch`, `GREENT_CRANELIFT_STACK_ARG` (`=0` turns it off), x86_64 only. A caller writes an `i32` argument that does not fit in the registers with 4 bytes, but the callee read it with 8. The CPU passes a write that is still on its way to the cache on to a later read only if the read is not larger, so the callee waited. In rust-protobuf, the function that grows a vector spent about half of its samples there on AMD (EPYC 7763 and 9V74). The same holds for return values on the stack. On x86_64, Wasm functions with about five or more integer arguments have some of them on the stack. arm64 already used the same size.
