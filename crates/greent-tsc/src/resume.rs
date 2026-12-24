@@ -567,7 +567,10 @@ impl Body<'_> {
                 let x = self.pass.name("%d", span);
                 let each = E::Yield(ast::YieldExpr { span, arg: Some(Box::new(ident(&x, span))), delegate: false });
                 let ast::Stmt::Decl(ast::Decl::Var(left)) = declare(ast::VarDeclKind::Const, &x, None, None, span) else { unreachable!() };
-                let body = Box::new(self.one(block(vec![effect(each)], span)));
+                let mut inner = Vec::new();
+                let sent = self.take(each, &mut inner);
+                inner.push(effect(call(ident("__passed", span), vec![sent, ident(&self.me, span), from.clone()], span)));
+                let body = Box::new(block(inner, span));
                 out.push(ast::Stmt::ForOf(ast::ForOfStmt { span, is_await: false, left: ast::ForHead::VarDecl(left), right: Box::new(from.clone()), body }));
                 call(ident("__delegated", span), vec![from], span)
             }
@@ -1022,6 +1025,27 @@ impl<'a> Compiler<'a> {
         }
         func.emit("drop\nglobal.get $undef");
         Ok(self.unknown())
+    }
+
+    /// `__passed(me.__sent(), me, x)` after a `yield` of `yield* x`: a
+    /// generator `x` gets what was sent to `me`, others nothing.
+    pub(super) fn passed(&mut self, func: &mut Func, c: &ast::CallExpr) -> R<Ty> {
+        let [sent, me, from] = &c.args[..] else { unreachable!("made by `Body::take`") };
+        let ty = self.type_aside(func, &from.expr)?;
+        if !matches!(ty, Ty::Obj(k) if matches!(&self.classes[k].generic, Some((g, _)) if g == "Generator")) {
+            let ty = self.expr(func, &sent.expr)?;
+            if ty != Ty::Void {
+                func.emit("drop");
+            }
+            return Ok(Ty::Void);
+        }
+        let of = |of: &ast::ExprOrSpread, name: &str| member((*of.expr).clone(), name, c.span);
+        for e in [call(of(from, "__take"), vec![of(me, "how"), of(me, "error"), of(me, "input")], c.span), call(of(me, "__passedOn"), Vec::new(), c.span)] {
+            if self.expr(func, &e)? != Ty::Void {
+                func.emit("drop");
+            }
+        }
+        Ok(Ty::Void)
     }
 
     /// `__learn("%Y1", e)`: `e`, whose type is one of those that the type

@@ -87,6 +87,18 @@ function __array_reduceAs<T, A>(a: T[], f: (acc: A, x: T, i: number, a: T[]) => 
   return acc;
 }
 
+function __array_reduceRight1<T>(a: T[], f: (acc: T, x: T, i: number, a: T[]) => T): T {
+  if (a.length === 0) throw new TypeError("Reduce of empty array with no initial value");
+  let acc = a[a.length - 1];
+  for (let i = a.length - 2; i >= 0; i--) acc = f(acc, a[i], i, a);
+  return acc;
+}
+function __array_reduceRightAs<T, A>(a: T[], f: (acc: A, x: T, i: number, a: T[]) => A): A {
+  if (a.length === 0) throw new TypeError("Reduce of empty array with no initial value");
+  let acc = a[a.length - 1] as unknown as A;
+  for (let i = a.length - 2; i >= 0; i--) acc = f(acc, a[i], i, a);
+  return acc;
+}
 function __array_reduceRight<T, A>(a: T[], f: (acc: A, x: T, i: number, a: T[]) => A, init: A): A {
   let acc = init;
   for (let i = a.length - 1; i >= 0; i--) acc = f(acc, a[i], i, a);
@@ -512,6 +524,9 @@ class Generator<T, R = any, N = any> extends __Iterator<T> {
   __yielded(x: T): void { this.item = x; }
   __returned(x: R): void { this.result = x; }
   __delegated(): R { return this.result as R; }
+  __passedOn(): void { this.how = 0; }
+  // What is sent to a generator goes on to the one that it is in a `yield*` of.
+  __take(how: number, error: unknown, input: unknown): void { this.how = how; this.error = error; this.input = input as N | undefined; }
   __stopped(): boolean { return this.how === 2; }
   __sent(): N {
     if (this.how === 1) { this.how = 0; throw this.error; }
@@ -4003,6 +4018,7 @@ class Promise<T> extends __Awaited {
   // `v` is a `T` or a promise of one.
   __resolve(v: unknown): void {
     this.locked = true;
+    //%h if (__thenable(v)) { __loop.add(() => __follow(v, this)); return; }
     if (v instanceof __Awaited) {
       const p: __Awaited = v;
       if (__same(p, this)) { this.__reject(new TypeError("Chaining cycle detected for promise #<Promise>")); return; }
@@ -4113,11 +4129,22 @@ function __promise_as<T>(p: __Awaited): Promise<T> {
   p.same = () => { if (more !== null) more(); out.__adopt(p); };
   return out;
 }
-function __promise_from<T>(v: unknown): Promise<T> { return v instanceof __Awaited ? __promise_as<T>(v) : __promise_new<T>(v as T); }
+//%h function __thenable(v: any): boolean { return v !== null && typeof v === "object" && !(v instanceof __Awaited) && typeof v.then === "function"; }
+//%h function __follow<T>(v: any, p: Promise<T>): void {
+//%h   let once = false;
+//%h   try {
+//%h     v.then((x: any) => { if (!once) { once = true; p.__resolve(x); } }, (e: any) => { if (!once) { once = true; p.__reject(e); } });
+//%h   } catch (e) { if (!once) { once = true; p.__reject(e); } }
+//%h }
+function __promise_from<T>(v: unknown): Promise<T> {
+  //%h if (__thenable(v)) { const p = new Promise<T>(); __loop.add(() => __follow(v, p)); return p; }
+  return v instanceof __Awaited ? __promise_as<T>(v) : __promise_new<T>(v as T);
+}
 function __promises<E>(xs: Iterable<E>): __Awaited[] {
   const out: __Awaited[] = [];
   for (const x of xs) {
     const v: unknown = x;
+    //%h if (__thenable(v)) { out.push(__promise_from<unknown>(v)); continue; }
     if (v instanceof __Awaited) out.push(v); else out.push(__promise_new<unknown>(v));
   }
   return out;

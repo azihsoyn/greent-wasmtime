@@ -1,0 +1,50 @@
+3-2-1 [ 3, 2, 1 ] 0 a
+Reduce of empty array with no initial value
+r 40
+{ value: 1, done: false } { value: 5, done: false } { value: undefined, done: true }
+in x
+fin
+r 9
+{ value: 'a', done: false } { value: 'c', done: false } { value: 'z', done: false } { value: undefined, done: true }
+fin
+{ value: 3, done: true }
+in 1
+fin
+out 2
+{ value: undefined, done: true }
+undefined
+[ 1, 2, 'a', 'b', 5 ]
+{ value: 'v123', done: true }
+[ 'n1', 'n2' ] [ 2, 4 ]
+1
+function
+k!
+a
+a
+a
+a
+k!
+a
+a
+a
+1
+5
+Error nope
+z
+5
+5
+5
+5
+5
+1
+9 select a!
+chained
+7 select!
+z!
+{ v: 3 }
+3
+TypeError t
+{ then: 5 }
+z!
+[ 5, 2 ] 5
+k!
