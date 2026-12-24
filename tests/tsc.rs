@@ -434,3 +434,9 @@ fn node_modules_match_node() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("EACCES"), "{}", String::from_utf8_lossy(&out.stderr));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `Date`, with UTC as the local time.
+#[test]
+fn date_matches_node() {
+    run("date");
+}

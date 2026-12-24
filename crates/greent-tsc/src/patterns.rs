@@ -86,9 +86,15 @@ fn ident(name: &str, span: Span) -> ast::Expr {
 }
 
 impl<'a> Compiler<'a> {
-    fn library_class(&self, ty: Ty, name: &str) -> Option<usize> {
+    pub(super) fn library_class(&self, ty: Ty, name: &str) -> Option<usize> {
+        // A field that a class of the program with that name has not.
+        let field = match name {
+            "RegExp" => "pattern",
+            "Date" => "__time",
+            _ => "items",
+        };
         match ty {
-            Ty::Obj(c) if self.classes[c].name == name && self.field(c, if name == "RegExp" { "pattern" } else { "items" }).is_some() => Some(c),
+            Ty::Obj(c) if self.classes[c].name == name && self.field(c, field).is_some() => Some(c),
             _ => None,
         }
     }

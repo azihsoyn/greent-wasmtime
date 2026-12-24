@@ -4,6 +4,8 @@
 //! A function without a return type is compiled once to see what it returns,
 //! before the first call of it is.
 
+use std::fmt::Write;
+
 use swc_common::{Span, Spanned};
 use swc_ecma_ast as ast;
 
@@ -320,6 +322,9 @@ impl<'a> Compiler<'a> {
 
     /// Turns the value of type `ty` on the stack into a number, as `Number(v)`.
     pub(super) fn to_number(&mut self, func: &mut Func, span: Span, ty: Ty) -> R<Ty> {
+        let mut time = String::new();
+        let ty = self.date_time(ty, &mut time);
+        func.code.push_str(&time);
         match ty {
             Ty::Num | Ty::Int => return Ok(ty),
             Ty::Bool => func.emit("f64.convert_i32_s"),
@@ -345,6 +350,15 @@ impl<'a> Compiler<'a> {
             t => return self.err(span, format!("{} cannot be turned into a number yet", self.tn(t))),
         }
         Ok(Ty::Num)
+    }
+
+    /// Adds to `code`, which gives a value of type `ty`, the time of that
+    /// value if it is a `Date`; returns the type of what it gives now.
+    pub(super) fn date_time(&self, ty: Ty, code: &mut String) -> Ty {
+        let Some(c) = self.library_class(ty, "Date") else { return ty };
+        let (at, ty) = self.field(c, "__time").expect("checked");
+        let _ = writeln!(code, "struct.get ${} {at}", self.cname(c));
+        ty
     }
 
     /// `Math.PI` and the like.
