@@ -1,8 +1,16 @@
 diff --git a/cranelift/codegen/src/schedule.rs b/cranelift/codegen/src/schedule.rs
-index 0d62c951..ee866d67 100644
+index 0d62c951..7ac7c733 100644
 --- a/cranelift/codegen/src/schedule.rs
 +++ b/cranelift/codegen/src/schedule.rs
-@@ -41,10 +41,9 @@ fn latency(func: &Function, inst: Inst, uses: &SecondaryMap<Value, u32>) -> u32
+@@ -34,17 +34,16 @@ const STEP_N2: u32 = 1;
+ const STEP_V3_MANY: u32 = 3;
+ 
+ /// Cycles from an instruction to the ones that use its result, roughly.
+-fn latency(func: &Function, inst: Inst, uses: &SecondaryMap<Value, u32>) -> u32 {
++fn latency(func: &Function, inst: Inst, uses: &SecondaryMap<Value, u32>, rot: bool) -> u32 {
+     use Opcode::*;
+     let data = &func.dfg.insts[inst];
+     let op = data.opcode();
      match op {
          // Often a part of the instruction that uses it.
          Iconst | Uextend | Ireduce => 0,
@@ -11,7 +19,7 @@ index 0d62c951..ee866d67 100644
 -            u32::from(!by_constant || uses[func.dfg.first_result(inst)] != 1)
 -        }
 +        // As a part of another instruction, a rotation makes that one slower.
-+        Rotl | Rotr if flag("GREENT_CRANELIFT_LIST_ROT") => 1,
++        Rotl | Rotr if rot => 1,
 +        Rotl | Rotr | Ishl | Ushr | Sshr => u32::from(!is_part(func, inst, uses)),
          Imul | Umulhi | Smulhi => 3,
          Udiv | Sdiv | Urem | Srem => 10,
@@ -36,23 +44,39 @@ index 0d62c951..ee866d67 100644
  fn constant(func: &Function, v: Value) -> bool {
      func.dfg.value_def(v).inst().is_some_and(|i| {
          matches!(
-@@ -163,10 +175,20 @@ pub(crate) fn do_schedule(func: &mut Function, cpu: ScheduleFor) {
+@@ -143,11 +155,18 @@ pub(crate) fn do_schedule(func: &mut Function, cpu: ScheduleFor) {
+         let Some((&end, body)) = old.split_last() else {
+             continue;
+         };
++        let is_loop = func.dfg.insts[end]
++            .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
++            .iter()
++            .any(|to| to.block(&func.dfg.value_lists) == b);
++        let least = if flag("GREENT_CRANELIFT_LIST_LONG") { 32 } else { 0 };
++        let list_here = !is_loop && body.len() >= least;
++        let rot = list_here && flag("GREENT_CRANELIFT_LIST_ROT");
+         // Instructions with effects keep their order among themselves: none
+         // counts for less than the ones after it.
+         let mut effects = 0;
+         for &inst in body.iter().rev() {
+-            let mut h = height[inst] + latency(func, inst, &uses);
++            let mut h = height[inst] + latency(func, inst, &uses, rot);
+             if !is_pure_for_egraph(func, inst) {
+                 h = h.max(effects);
+                 effects = h;
+@@ -163,10 +182,16 @@ pub(crate) fn do_schedule(func: &mut Function, cpu: ScheduleFor) {
          }
          // What an instruction uses is never less high than itself, and the
          // sort is stable, so it stays before the instruction.
 -        for &(step, max_live) in orders {
 +        let width = list_width();
-+        let is_loop = func.dfg.insts[end]
-+            .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
-+            .iter()
-+            .any(|to| to.block(&func.dfg.value_lists) == b);
-+        let by_cycle = (width > 0 && (is_loop || !flag("GREENT_CRANELIFT_LIST_LOOPS"))).then_some((0, MAX_LIVE));
++        let by_cycle = (width > 0 && list_here).then_some((0, MAX_LIVE));
 +        for &(step, max_live) in by_cycle.iter().chain(orders) {
              new.clear();
 -            new.extend_from_slice(body);
 -            new.sort_by_key(|&i| core::cmp::Reverse(height[i] / step));
 +            if step == 0 {
-+                by_start(func, body, &height, &uses, width, &mut new);
++                by_start(func, body, &height, &uses, width, rot, &mut new);
 +            } else {
 +                new.extend_from_slice(body);
 +                new.sort_by_key(|&i| core::cmp::Reverse(height[i] / step));
@@ -60,7 +84,7 @@ index 0d62c951..ee866d67 100644
              new.push(end);
              if live(func, b, &new, &outside, &mut counted) > max_live {
                  continue;
-@@ -182,6 +204,81 @@ pub(crate) fn do_schedule(func: &mut Function, cpu: ScheduleFor) {
+@@ -182,6 +207,82 @@ pub(crate) fn do_schedule(func: &mut Function, cpu: ScheduleFor) {
      }
  }
  
@@ -73,6 +97,7 @@ index 0d62c951..ee866d67 100644
 +    height: &SecondaryMap<Inst, u32>,
 +    uses: &SecondaryMap<Value, u32>,
 +    width: u32,
++    rot: bool,
 +    order: &mut Vec<Inst>,
 +) {
 +    use alloc::collections::BinaryHeap;
@@ -122,7 +147,7 @@ index 0d62c951..ee866d67 100644
 +            continue;
 +        };
 +        order.push(body[i]);
-+        let takes = latency(func, body[i], uses);
++        let takes = latency(func, body[i], uses, rot);
 +        for &user in &users[i] {
 +            start[user] = start[user].max(cycle + takes);
 +            waits[user] -= 1;
@@ -142,7 +167,7 @@ index 0d62c951..ee866d67 100644
  /// The block that makes a value.
  fn home(func: &Function, v: Value) -> Option<Block> {
      match func.dfg.value_def(v) {
-@@ -237,3 +334,28 @@ fn enabled() -> bool {
+@@ -237,3 +338,28 @@ fn enabled() -> bool {
  fn enabled() -> bool {
      true
  }
