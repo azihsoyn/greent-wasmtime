@@ -99,9 +99,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Several runners, as the x86_64 ones have different CPUs.
-        n: [1, 2, 3, 4, 5, 6]
-    runs-on: ubuntu-24.04
+        # Enough runners that some are Neoverse-V3; the others stop at once.
+        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 120
     env:
       LLVM_SYS_231_PREFIX: /usr/lib/llvm-23
@@ -111,7 +111,7 @@ jobs:
       - id: cpu
         run: |
           lscpu | grep 'Model name'
-          echo "v3=true" >> "$GITHUB_OUTPUT"
+          if lscpu | grep -q V3; then echo "v3=true" >> "$GITHUB_OUTPUT"; fi
 
       - name: Install Rust
         if: steps.cpu.outputs.v3 == 'true'
@@ -132,8 +132,8 @@ jobs:
         if: steps.cpu.outputs.v3 == 'true'
         run: |
           git submodule update --init --depth 1 vendor/wasmtime-src
-          git -C vendor/wasmtime-src fetch -q --depth 1 origin b23cb973af7f537eb8b487ac118423120c06ac5f
-          git -C vendor/wasmtime-src checkout -q b23cb973af7f537eb8b487ac118423120c06ac5f
+          git -C vendor/wasmtime-src fetch -q --depth 1 origin 9ff501f8017d82fa79b69873ea6e70e41f4d931b
+          git -C vendor/wasmtime-src checkout -q 9ff501f8017d82fa79b69873ea6e70e41f4d931b
           git -C vendor/wasmtime-src apply ../../exp/gap-fit.patch
 
       - name: Build the runners
@@ -142,6 +142,7 @@ jobs:
           (cd exp/sg && cargo build --release --locked)
 
       - name: Wasmer
+        if: steps.cpu.outputs.v3 == 'true'
         run: bash exp/wasmer/setup.sh
 
       - name: Profile
@@ -156,9 +157,10 @@ jobs:
           export SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass"
           mkdir -p "$RUNNER_TEMP/prof"
           lscpu | grep 'Model name' | tee "$RUNNER_TEMP/prof/cpu.txt"
-          # switch: Wasmer takes 11% less time on x86_64.
-          for w in shootout/shootout-switch; do
-            n="${w##*/}"
+          # heapsort and hashset: Wasmer takes 2 to 3% less time on V3.
+          export SG_CPU=neoverse_v3
+          for w in shootout/shootout-heapsort hashset/benchmark; do
+            n="${w//\//-}"
             OUT="$RUNNER_TEMP/prof/$n" RUNS=60 PERF_EVENT="-F 20000 -e cpu-clock:u" python3 exp/prof.py "$w.wasm" | tee "$RUNNER_TEMP/prof/$n.log"
             mkdir -p "$RUNNER_TEMP/prof/wasmer/$n"
             "$WASMER/bin/wasmer" compile --llvm --disable-non-volatile-memops --compiler-debug-dir "$RUNNER_TEMP/prof/wasmer/$n" \
