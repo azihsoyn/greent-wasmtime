@@ -335,4 +335,7 @@ apply . cranelift-stack-arg-size.patch
 # The address of element x | 1 of an array, where x is even, is computed from
 # that of element x (GREENT_CRANELIFT_OR_SUM=0 turns it off).
 apply . cranelift-or-sum.patch
+# x86_64: multiplies by 3, 5 and 9, and by those times a power of two, take a lea
+# and a shift instead of an imul (GREENT_CRANELIFT_MUL_LEA=0 turns it off).
+apply . cranelift-mul-lea.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
