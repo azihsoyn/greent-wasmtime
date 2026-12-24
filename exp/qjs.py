@@ -6,7 +6,7 @@ K, SHARD, ROUNDS, LAYOUTS = sys.argv[1], int(os.environ["SHARD"]), int(os.enviro
 b.build()
 MODEL = subprocess.run("lscpu | grep 'Model name'", shell=True, capture_output=True, text=True).stdout
 print(MODEL)
-V = {"off": "0", "off again": "0", "on": "1"}
+V = {"off": "0", "off again": "0", **{f"on {x}": x for x in sys.argv[2:] or ["1"]}}
 work = {"qjs typescript": ("ts-fixed.js", "3"), "qjs raytrace": ("rt-fixed.js", "20")}
 rnd = random.Random(SHARD)
 

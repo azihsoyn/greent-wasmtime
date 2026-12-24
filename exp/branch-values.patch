@@ -1,0 +1,63 @@
+diff --git a/cranelift/codegen/src/egraph/elaborate.rs b/cranelift/codegen/src/egraph/elaborate.rs
+index 824887b8..5669d690 100644
+--- a/cranelift/codegen/src/egraph/elaborate.rs
++++ b/cranelift/codegen/src/egraph/elaborate.rs
+@@ -111,6 +111,8 @@ struct KeptValues {
+     bound: SecondaryMap<Loop, bool>,
+     /// The next value of a loop variable, right after the loop.
+     next: SecondaryMap<Loop, bool>,
++    /// Loops with few blocks.
++    small: SecondaryMap<Loop, bool>,
+ }
+ 
+ /// Sentinel for `Elaborator::loop_stack_index`: this loop is not currently on
+@@ -250,6 +252,7 @@ impl<'a> Elaborator<'a> {
+             let small = counts[l] <= MAX_BLOCKS;
+             self.kept.bound[l] = bound && small;
+             self.kept.next[l] = next && small;
++            self.kept.small[l] = small;
+         }
+         for l in self.loop_analysis.loops() {
+             if let Some(parent) = self.loop_analysis.loop_parent(l) {
+@@ -1131,7 +1134,40 @@ fn keep_value(
+             .inst_values(inst)
+             .any(|v| matches!(func.dfg.value_def(v), ValueDef::Param(b, _) if b == header));
+     }
+-    false
++    // A value from the block right before this one, which the CPU has computed
++    // already when it finds out that it predicted the branch between them wrong.
++    let mode = branch_values();
++    mode != 0
++        && domtree.idom(block) == Some(arg.in_block)
++        && func
++            .layout
++            .last_inst(arg.in_block)
++            .is_some_and(|i| func.dfg.insts[i].opcode() == Opcode::Brif)
++        && matches!(
++            func.dfg.insts[inst].opcode(),
++            Opcode::Band | Opcode::Bor | Opcode::Bxor | Opcode::Iadd | Opcode::Isub
++        )
++        && (mode != 1 || user == Opcode::Jump)
++        && (mode == 3
++            || loops
++                .innermost_loop(block)
++                .is_some_and(|l| kept.small[l] && loops.is_in_loop(arg.in_block, l)))
++}
++
++#[cfg(feature = "std")]
++fn branch_values() -> u32 {
++    static MODE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
++    *MODE.get_or_init(|| {
++        std::env::var("GREENT_CRANELIFT_BRANCH_VALUES")
++            .ok()
++            .and_then(|v| v.parse().ok())
++            .unwrap_or(0)
++    })
++}
++
++#[cfg(not(feature = "std"))]
++fn branch_values() -> u32 {
++    0
+ }
+ 
+ /// greent patch: whether `block` is immediately dominated by a block in `l`,

@@ -1,11 +1,11 @@
-"""Sightglass: a table of 256 targets for an index that comes from a byte, over 8 code layouts, of which 0 is what greent makes
+"""Sightglass: a value computed right before a branch is kept, not computed again after it, over 8 code layouts, of which 0 is what greent makes
 (all code moved, and each function moved by its own amount)."""
 import filecmp, json, math, os, random, statistics as st, subprocess, tempfile, time
 G, SG = os.environ["SGBIN"], os.environ["SIGHTGLASS"] + "/benchmarks/"
 MODEL = subprocess.run("lscpu | grep 'Model name'", shell=True, capture_output=True, text=True).stdout
 CPU = {"SG_CPU": "neoverse_n2"} if "N2" in MODEL else {"SG_CPU": "neoverse_v3"} if "V3" in MODEL else {}
-on = lambda x: {**CPU, "GREENT_CRANELIFT_FULL_TABLE": str(x)}
-V = {"off": on(0), "off again": on(0), "full table": on(1)}
+on = lambda x: {**CPU, "GREENT_CRANELIFT_BRANCH_VALUES": str(x)}
+V = {"off": on(0), "off again": on(0), "jumps": on(1), "small loops": on(2), "everywhere": on(3)}
 # These use tail calls, which the runner does not enable with LLVM.
 NO_LLVM = ("ocaml", "hoot")
 P, ROUNDS, SHARD = range(int(os.environ.get("LAYOUTS", "8"))), int(os.environ.get("ROUNDS", "5")), int(os.environ.get("SHARD", "1"))
