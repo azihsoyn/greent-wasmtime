@@ -720,6 +720,7 @@ impl Joiner<'_> {
         let mut methods: Vec<String> = Vec::new();
         let mut on_errors = super::untyped::on_errors(&scripts);
         let mut replaced: &[&str] = &[];
+        let mut with_setters = Vec::new();
         if !scripts.is_empty() {
             let mut outside = Idents::default();
             body.iter().for_each(|i| i.visit_with(&mut outside));
@@ -753,6 +754,10 @@ impl Joiner<'_> {
                 let cases: String = methods.iter().enumerate().map(case).collect();
                 let none = "function __methodNamed(x: any, key: string): unknown {";
                 library_text = library_text.replacen(none, &format!("{none} const of: any = x; switch (key) {{{cases} }}"), 1);
+            }
+            (library_text, with_setters) = super::grown::with_setters(library_text, &scripts);
+            if super::grown::any(&scripts) {
+                library_text = library_text.replace("//%g ", "");
             }
             if reflects {
                 library_text = super::reflect::library(&library_text);
@@ -827,6 +832,9 @@ impl Joiner<'_> {
         let mut items: Vec<(HashSet<String>, HashSet<String>, bool, ast::ModuleItem)> = Vec::new();
         for item in self.parse("library.ts", format!("{library_text}{}{}{}", super::typed::library(&wanted), case_tables(), if props.0.contains("normalize") { normal_tables() } else { String::new() }))?.body {
             let mut item = item;
+            if !with_setters.is_empty() {
+                item.visit_mut_with(&mut super::class_values::Named(&with_setters));
+            }
             if !methods.is_empty() {
                 item.visit_mut_with(&mut NamedMethods(&methods));
             }
@@ -939,8 +947,11 @@ fn of_value(name: &str) -> String {
 
 impl Visit for MethodNames {
     fn visit_class_method(&mut self, m: &ast::ClassMethod) {
-        if let (ast::PropName::Ident(i), ast::MethodKind::Method, false) = (&m.key, m.kind, m.is_static) {
-            self.classes.insert(i.sym.to_string());
+        // `__property` does not know getters either.
+        if let (ast::PropName::Ident(i), ast::MethodKind::Method | ast::MethodKind::Getter, false) = (&m.key, m.kind, m.is_static) {
+            if !i.sym.starts_with("set.") {
+                self.classes.insert(i.sym.strip_prefix("get.").unwrap_or(&i.sym).to_string());
+            }
         }
         m.visit_children_with(self);
     }

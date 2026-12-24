@@ -2496,6 +2496,8 @@ class __Inspector {
         const key = __keyAt(x, i);
         if (key !== "" && !(base !== "" && (key === "name" || key === "message"))) fields.push(i);
       }
+    //%g const table_ = __moreOf(x); let grown: [string, unknown][] = []; if (table_ !== undefined) grown = __pairs(table_);
+    //%g for (let i = 0; i < grown.length; i++) if (__isIndex(grown[i][0])) pairs.push(grown[i]); else fields.push(-1 - i);
     if (kind === 7 && fields.length + pairs.length === 0 && (table === null || __valueAt(table, 4) === 0)) return base !== "" ? base : open + "}";
     if (level > this.most) return isArray ? "[Array]" : "[" + (name === "" || name === "__Record" ? "Object" : name) + "]";
     this.seen.push(x);
@@ -2523,6 +2525,7 @@ class __Inspector {
     if (kind === 7) {
       for (const p of pairs) out.push(this.key(p[0]) + ": " + this.value(p[1], level + 1));
       for (const i of fields) {
+        //%g if (i < 0) { out.push(this.key(grown[-1 - i][0]) + ": " + this.value(grown[-1 - i][1], level + 1)); continue; }
         const how = __accessorAt(x, i);
         out.push(this.key(__keyAt(x, i)) + ": " + (how === 0 ? this.value(__valueAt(x, i), level + 1) : how === 1 ? "[Getter]" : "[Getter/Setter]"));
       }
@@ -2957,6 +2960,8 @@ function __keysOf(x: unknown): string[] {
     const key = isArray ? "" + i : __keyAt(x, i);
     if (key !== "") out.push(key);
   }
+  //%g const grown = __moreOf(x);
+  //%g if (grown !== undefined) for (const k of grown.__keys()) out.push(k);
   return isArray ? out : __ordered(out);
 }
 
@@ -3242,10 +3247,35 @@ function __setNamed(x: unknown, key: string, a: unknown[]): unknown {
   if (__isRecord(x)) { (x as Record<string, unknown>).__put(key, a[0]); return undefined; }
   if (__kind(x) === 7) {
     const n = __size(x);
-    for (let i = 0; i < n; i++) if (__slotAt(x, i) === key) { __putAt(x, i, a[0]); return undefined; }
+    //%g let table = -1;
+    for (let i = 0; i < n; i++) {
+      const slot = __slotAt(x, i);
+      if (slot === key) { __putAt(x, i, a[0]); return undefined; }
+      //%g if (slot === "__more") table = i;
+    }
+    //%s if (__setterNamed(x, key, a[0])) return undefined;
+    //%g if (table >= 0) {
+    //%g   const more = __valueAt(x, table);
+    //%g   if (more === undefined) __putAt(x, table, new __Record<unknown>());
+    //%g   if (__tablePut(more === undefined ? __valueAt(x, table) as Record<string, unknown> : more as Record<string, unknown>, key, a[0])) return undefined;
+    //%g }
   }
   throw new TypeError("cannot add property " + key + ": the object has only those of its type");
 }
+//%g // The properties that an object has besides those of its class.
+//%g function __moreOf(x: unknown): Record<string, unknown> | undefined {
+//%g   if (__kind(x) === 7) for (let i = 0, n = __size(x); i < n; i++) if (__slotAt(x, i) === "__more") {
+//%g     const more = __valueAt(x, i);
+//%g     return more === undefined ? undefined : more as Record<string, unknown>;
+//%g   }
+//%g   return undefined;
+//%g }
+//%g function __tableGet(more: Record<string, unknown> | undefined, key: string): unknown { return more === undefined ? undefined : more.__get(key); }
+//%g function __tablePut(more: Record<string, unknown> | undefined, key: string, v: unknown): boolean {
+//%g   if (more === undefined) return false;
+//%g   more.__put(key, v);
+//%g   return true;
+//%g }
 function __any___remove(x: unknown, a: unknown[]): unknown {
   const key = __keyText(a[0]);
   //%p if (x instanceof __Proxy) return x.__remove(key);
@@ -3254,6 +3284,8 @@ function __any___remove(x: unknown, a: unknown[]): unknown {
   if (__kind(x) === 7) {
     const n = __size(x);
     for (let i = 0; i < n; i++) if (__keyAt(x, i) === key && __optionalAt(x, i)) { __putAt(x, i, undefined); return true; }
+    //%g const more = __moreOf(x);
+    //%g if (more !== undefined && more.__has(key)) return more.__remove(key);
   }
   throw new TypeError("cannot delete " + key + ": the object always has it");
 }
@@ -3266,6 +3298,13 @@ function __indexed(x: unknown, k: unknown): unknown {
 function __assignAny(x: unknown, from: unknown[]): unknown {
   for (const f of from) if (__kind(f) > 1) for (const k of __isRecord(f) ? (f as Record<string, unknown>).__all() : __keysOf(f)) __any___put(x, [k, __property(f, k)]);
   return x;
+}
+function __keysOfText(s: string): string[] { return s.split("").map((_, i) => "" + i); }
+function __valuesOfText(s: string): string[] { return s.split(""); }
+function __entriesOfText(s: string): [string, unknown][] {
+  const out: [string, unknown][] = [];
+  for (let i = 0; i < s.length; i++) out.push(["" + i, s.charAt(i)]);
+  return out;
 }
 function __valuesOf(x: unknown): unknown[] { return __keysOf(x).map((k) => __property(x, k)); }
 function __entriesOf(x: unknown): [string, unknown][] {
@@ -3309,6 +3348,8 @@ function __property(x: unknown, key: string): unknown {
       const items = name === "RegExpMatchArray" ? __fieldOf(x, "items") : __ownItems(x);
       if (__kind(items) === 6) return key === "length" ? __size(items) : __small(key) < __size(items) ? __valueAt(items, __small(key)) : undefined;
     }
+    //%g const more = __fieldOf(x, key) === undefined ? __moreOf(x) : undefined;
+    //%g if (more !== undefined) return __tableGet(more, key);
     return __fieldOf(x, key);
   }
   for (const p of __pairs(x)) if (p[0] === key) return p[1];
@@ -3606,6 +3647,8 @@ class __JsonWriter {
         const k = __keyAt(x, i);
         if (k !== "") out += this.entry(k, __valueAt(x, i), out, before, colon);
       }
+      //%g const more = __moreOf(x);
+      //%g if (more !== undefined) for (const p of __pairs(more)) out += this.entry(p[0], p[1], out, before, colon);
     }
     this.indent = outer;
     this.inside.pop();

@@ -672,6 +672,12 @@ fn date_matches_node() {
     run("date");
 }
 
+/// Classes that get properties with names that only the running program knows.
+#[test]
+fn grown_classes_match_node() {
+    run_file("js-grown", "js");
+}
+
 /// `URL`, `URLSearchParams` and `node:url`.
 #[test]
 fn urls_match_node() {

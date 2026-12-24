@@ -274,7 +274,13 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     let mut classes = Classes::default();
     files.iter().for_each(|f| f.visit_with(&mut classes));
     let line = classes.0.iter().filter_map(|(c, k)| Some((c.clone(), k.0.clone()?))).collect();
-    let mut types = Types { infer, top, classes: classes.0, onto: on_instances(files), deleted: deleted(files) };
+    let grown = super::grown::grown(files);
+    for f in files.iter() {
+        f.visit_with(&mut Sooner { grown: &grown, classes: &mut classes.0 });
+    }
+    let mut onto = on_instances(files);
+    onto.retain(|c, _| !grown.all.contains(c));
+    let mut types = Types { infer, top, classes: classes.0, onto, deleted: deleted(files), grown };
     let shapes = types.shapes();
     for f in files.iter_mut() {
         types.vars(&[], f);
@@ -395,6 +401,33 @@ impl Classes {
 #[derive(Default)]
 pub(super) struct Stored(pub(super) Vec<String>);
 
+impl Stored {
+    fn member(&mut self, m: &ast::MemberExpr) {
+        if let (ast::Expr::This(_), ast::MemberProp::Ident(p)) = (&*m.obj, &m.prop) {
+            if !self.0.iter().any(|n| *n == *p.sym) {
+                self.0.push(p.sym.to_string());
+            }
+        }
+    }
+}
+
+/// Finds the members that a pattern stores in.
+struct InPattern<'a>(&'a mut Stored);
+
+impl Visit for InPattern<'_> {
+    fn visit_pat(&mut self, p: &ast::Pat) {
+        match p {
+            ast::Pat::Expr(e) => {
+                if let ast::Expr::Member(m) = super::strip(e) {
+                    self.0.member(m);
+                }
+            }
+            p => p.visit_children_with(self),
+        }
+    }
+    fn visit_expr(&mut self, _: &ast::Expr) {}
+}
+
 impl Visit for Stored {
     fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
         m.visit_children_with(self);
@@ -402,11 +435,11 @@ impl Visit for Stored {
 
     fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
         if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left {
-            if let (ast::Expr::This(_), ast::MemberProp::Ident(p)) = (&*m.obj, &m.prop) {
-                if !self.0.iter().any(|n| *n == *p.sym) {
-                    self.0.push(p.sym.to_string());
-                }
-            }
+            self.member(m);
+        }
+        if let ast::AssignTarget::Pat(p) = &a.left {
+            // `[this.x, this.y] = ...`
+            p.visit_with(&mut InPattern(self));
         }
         a.visit_children_with(self);
     }
@@ -443,6 +476,26 @@ impl Visit for Classes {
         };
         let (has, stored) = members(&c.class);
         self.0.insert(c.ident.sym.to_string(), (parent, has, stored));
+        c.visit_children_with(self);
+    }
+}
+
+/// Leaves out what classes with a table (`grown.rs`) do not store in fields.
+struct Sooner<'a> {
+    grown: &'a super::grown::Grown,
+    classes: &'a mut HashMap<String, (Option<String>, HashSet<String>, Vec<String>)>,
+}
+
+impl Visit for Sooner<'_> {
+    fn visit_class_decl(&mut self, c: &ast::ClassDecl) {
+        let name = c.ident.sym.to_string();
+        if self.grown.all.contains(&name) {
+            let mut stored = Stored::default();
+            super::grown::before(&c.class, !self.grown.own.contains(&name)).iter().for_each(|s| s.visit_with(&mut stored));
+            if let Some(k) = self.classes.get_mut(&name) {
+                k.2 = stored.0;
+            }
+        }
         c.visit_children_with(self);
     }
 }
@@ -544,6 +597,8 @@ struct Types {
     onto: HashMap<String, Vec<String>>,
     /// The names of the properties that are deleted.
     deleted: HashSet<String>,
+    /// The classes whose instances get other properties while the program runs.
+    grown: super::grown::Grown,
 }
 
 impl Types {
@@ -589,7 +644,7 @@ impl Types {
             if self.infer.is_dictionary(c) {
                 return (s.bits & !(NULL | UNDEF) == 0 && !s.holds_functions() && self.infer.all_dictionaries(c)).then(|| or_nothing(s, dictionary(span), span));
             }
-            if s.bits & !(NULL | UNDEF) != 0 || !self.top.contains(name) || s.holds_functions() {
+            if s.bits & !(NULL | UNDEF) != 0 || !self.top.contains(name) || s.holds_functions() || self.grown.all.contains(name) {
                 return None;
             }
             let type_name = ast::TsEntityName::Ident(ast::Ident::new_no_ctxt(name.into(), span));
@@ -862,7 +917,10 @@ impl Types {
         let field = |x: &str, span| place.map_or_else(|| any(span), |p| self.ann(&self.infer.field(p, x), span));
         let name = name.map(|n| n.sym.to_string());
         let name = name.as_ref();
-        let (has, stored) = members(c);
+        let (has, mut stored) = members(c);
+        if let Some(n) = name.filter(|n| self.grown.all.contains(*n)) {
+            stored = self.classes[n].2.clone();
+        }
         let classes = Classes(self.classes.clone());
         for m in &mut c.body {
             if let ast::ClassMember::ClassProp(p) = m {
@@ -889,7 +947,33 @@ impl Types {
                 ..Default::default()
             }));
         }
+        if name.is_some_and(|n| self.grown.own.contains(n)) {
+            let table = or_nothing(&Set { bits: UNDEF, ..Set::default() }, dictionary(c.span), c.span);
+            fields.push(ast::ClassMember::ClassProp(ast::ClassProp {
+                span: c.span,
+                declare: true,
+                type_ann: Some(Box::new(ast::TsTypeAnn { span: c.span, type_ann: table })),
+                key: ast::PropName::Ident(ast::IdentName::new(super::grown::MORE.into(), c.span)),
+                ..Default::default()
+            }));
+        }
         c.body.splice(0..0, fields);
+        if let Some(n) = name.filter(|n| self.grown.all.contains(*n)) {
+            let has = |x: &str| {
+                self.classes[n].1.contains(x) || self.classes[n].2.iter().any(|s| s == x) || classes.inherits(Some(n), x)
+            };
+            let mut loose = super::grown::Loose(&has);
+            for m in &mut c.body {
+                match m {
+                    ast::ClassMember::Constructor(k) => k.body.visit_mut_with(&mut loose),
+                    ast::ClassMember::Method(m) if !m.is_static => m.function.body.visit_mut_with(&mut loose),
+                    ast::ClassMember::PrivateMethod(m) if !m.is_static => m.function.body.visit_mut_with(&mut loose),
+                    ast::ClassMember::ClassProp(p) if !p.is_static => p.value.visit_mut_with(&mut loose),
+                    ast::ClassMember::PrivateProp(p) if !p.is_static => p.value.visit_mut_with(&mut loose),
+                    _ => {}
+                }
+            }
+        }
         for m in &mut c.body {
             match m {
                 ast::ClassMember::ClassProp(p) if p.type_ann.is_none() => {
@@ -988,6 +1072,11 @@ impl VisitMut for Types {
             let Some(type_ann) = made.or_else(|| self.infer.makes_dictionary(span.lo.0).then(|| dictionary(span))) else { return };
             let expr = Box::new(std::mem::replace(e, ast::Expr::Invalid(ast::Invalid { span })));
             *e = ast::Expr::TsAs(ast::TsAsExpr { span, expr, type_ann });
+            return;
+        }
+        if matches!(e, ast::Expr::New(n) if matches!(&*n.callee, ast::Expr::Ident(i) if self.grown.all.contains(&*i.sym))) {
+            let span = e.span();
+            *e = ast::Expr::TsAs(ast::TsAsExpr { span, expr: Box::new(e.clone()), type_ann: keyword(ast::TsKeywordTypeKind::TsAnyKeyword, span) });
             return;
         }
         let ast::Expr::Array(a) = e else { return };

@@ -742,6 +742,8 @@ impl<'a> Compiler<'a> {
         // The getter or setter of an object literal.
         let mut accessors = Vec::new();
         let (mut without, mut values) = (Vec::new(), Vec::new());
+        // The classes with a table for the names that they do not have.
+        let mut tables = Vec::new();
         for c in 0..self.classes.len() {
             if let Some(p) = name.strip_prefix("get.").filter(|p| !super::infer::OF_ALL.contains(p)) {
                 if self.classes[c].name.starts_with(super::infer::SHAPE) && self.field(c, p).is_none() {
@@ -755,6 +757,7 @@ impl<'a> Compiler<'a> {
                     Some(f) => fields.push((c, p, Some(f))),
                     None if name.starts_with("get.") && self.classes[c].methods.contains_key(p) => values.push((c, p)),
                     None if matches!(self.field(c, name), Some((_, Ty::Fn(_)))) => accessors.push((c, p)),
+                    None if self.field(c, super::grown::MORE).is_some() => tables.push((c, p)),
                     None => {}
                 },
                 _ => {}
@@ -768,7 +771,7 @@ impl<'a> Compiler<'a> {
             let get = if name == "get.name" { "call $v_fname" } else { "call $v_flength\nf64.convert_i32_s\nstruct.new $Num" };
             func.emit(&format!("local.get $p_x\ncall $is_fn\nif\nlocal.get $p_x\n{get}\nreturn\nend"));
         }
-        if !has.is_empty() || !fields.is_empty() || !without.is_empty() || !values.is_empty() || !accessors.is_empty() {
+        if !has.is_empty() || !fields.is_empty() || !without.is_empty() || !values.is_empty() || !accessors.is_empty() || !tables.is_empty() {
             func.emit("local.get $p_x\ncall $o_id\nlocal.tee $id\ni32.const 0\ni32.ge_s\nif");
             for (c, method) in has {
                 func.emit(&format!("local.get $id\ni32.const {c}\ni32.eq\nif"));
@@ -831,6 +834,25 @@ impl<'a> Compiler<'a> {
                 self.piece_return(&mut func, ty)?;
                 func.emit("end");
             }
+            for (c, p) in tables {
+                func.emit(&format!("local.get $id\ni32.const {c}\ni32.eq\nif\nlocal.get $p_x\nref.cast (ref ${})", self.cname(c)));
+                if n == 0 {
+                    let ty = self.table_read(&mut func, DUMMY_SP, c, p)?;
+                    self.piece_return(&mut func, ty)?;
+                } else {
+                    let (i, table) = self.field(c, super::grown::MORE).expect("it was there before");
+                    let unknown = self.unknown();
+                    func.emit(&self.get_field(c, i));
+                    func.scopes.push(Default::default());
+                    let v = self.piece_arg(&mut func, 0, unknown)?;
+                    let key = ast::Expr::Lit(ast::Lit::Str(ast::Str { span: DUMMY_SP, value: p.into(), raw: None }));
+                    self.library_call(&mut func, DUMMY_SP, "__tablePut", table, vec![arg(key), arg(ident(&v))], None)?;
+                    func.scopes.pop();
+                    // Without a table yet, the library makes one.
+                    func.emit("if\nglobal.get $undef\nreturn\nend");
+                }
+                func.emit("end");
+            }
             if !without.is_empty() {
                 let tests: Vec<String> = without.iter().map(|c| format!("local.get $id\ni32.const {c}\ni32.eq")).collect();
                 func.emit(&format!("{}{}\nif\nglobal.get $undef\nreturn\nend", tests.join("\n"), "\ni32.or".repeat(tests.len() - 1)));
@@ -856,6 +878,32 @@ impl<'a> Compiler<'a> {
         self.piece_return(&mut func, ty)?;
         func.emit("unreachable");
         Ok(self.render("", &shown, &params, &func))
+    }
+
+    /// Reads `name`, which class `c` does not have, from the table of the
+    /// object on the stack.
+    pub(super) fn table_read(&mut self, func: &mut Func, span: Span, c: usize, name: &str) -> R<Ty> {
+        let (i, table) = self.field(c, super::grown::MORE).expect("the class has a table");
+        func.emit(&self.get_field(c, i));
+        let key = ast::Expr::Lit(ast::Lit::Str(ast::Str { span, value: name.into(), raw: None }));
+        self.impure(func);
+        self.library_call(func, span, "__tableGet", table, vec![arg(key)], None)
+    }
+
+    /// Whether an object of class `c` has a table, and `name` can only be
+    /// there: neither the class nor one that extends it has the name.
+    pub(super) fn only_in_table(&self, c: usize, name: &str) -> bool {
+        let below = |mut k: usize| loop {
+            if k == c {
+                return true;
+            }
+            match self.classes[k].parent {
+                Some(p) => k = p,
+                None => return false,
+            }
+        };
+        let has = |k: usize| self.field(k, name).is_some() || self.classes[k].methods.contains_key(name) || self.has_accessor(k, &format!("get.{name}"));
+        self.field(c, super::grown::MORE).is_some() && !super::infer::OF_ALL.contains(&name) && !(0..self.classes.len()).any(|k| below(k) && has(k))
     }
 
     /// Reads or stores property `p` of the object on the stack, of class `c`:

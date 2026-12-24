@@ -799,6 +799,20 @@ impl<'a> Compiler<'a> {
         Ok(sig.ret)
     }
 
+    /// `super.x` or `super.x = v` with the parent's getter or setter.
+    pub(super) fn super_accessor(&mut self, func: &mut Func, s: &ast::SuperPropExpr, kind: &str, args: Vec<ast::ExprOrSpread>) -> R<Ty> {
+        let mut s = s.clone();
+        if let ast::SuperProp::Ident(p) = &mut s.prop {
+            let name = format!("{kind}{}", p.sym);
+            if !func.this.and_then(|id| self.classes[id].parent).is_some_and(|p| self.classes[p].methods.contains_key(&name)) {
+                return self.err(s.span, "only methods, getters and setters of the parent can be used with `super`");
+            }
+            p.sym = name.into();
+        }
+        let c = ast::CallExpr { span: s.span, args, ..Default::default() };
+        self.super_method(func, &c, &s)
+    }
+
     pub(super) fn args(
         &mut self,
         func: &mut Func,
@@ -1306,6 +1320,17 @@ impl<'a> Compiler<'a> {
                 self.coerce(func, m.span, unknown, ty)?;
                 return Ok(unknown);
             }
+        }
+        if let (true, Ty::Obj(c), ast::MemberProp::Ident(p)) = (self.loose_arrays(func), obj, &m.prop) {
+            if self.only_in_table(c, &p.sym) {
+                return self.table_read(func, m.span, c, &p.sym);
+            }
+        }
+        let grown = |c: usize, x: &str| self.field(c, super::grown::MORE).is_some() && self.field(c, x).is_none() && !self.classes[c].methods.contains_key(x) && !self.has_accessor(c, &format!("get.{x}"));
+        if self.loose_arrays(func) && matches!((obj, &m.prop), (Ty::Obj(c), ast::MemberProp::Ident(p)) if grown(c, &p.sym)) {
+            let unknown = self.unknown();
+            self.coerce(func, m.span, unknown, obj)?;
+            return self.any_member(func, m.span, &m.prop, unknown);
         }
         if self.loose_arrays(func) && (self.is_unknown(obj) || obj.nullish() || matches!((obj, &m.prop), (Ty::Str, ast::MemberProp::Computed(_)))) {
             let unknown = self.unknown();
