@@ -1,0 +1,468 @@
+diff --git a/cranelift/codegen/src/context.rs b/cranelift/codegen/src/context.rs
+index 0e327d53..6281a58e 100644
+--- a/cranelift/codegen/src/context.rs
++++ b/cranelift/codegen/src/context.rs
+@@ -202,6 +202,15 @@ impl Context {
+ 
+         if opt_level != OptLevel::None {
+             self.egraph_pass(isa, ctrl_plane)?;
++            // greent patch: branches with a known outcome (`known_branch.rs`).
++            if crate::known_branch::do_known_branches(&mut self.func, &self.domtree) {
++                self.compute_cfg();
++                self.compute_domtree();
++                self.eliminate_unreachable_code(isa)?;
++                self.remove_constant_phis(isa)?;
++                self.func.dfg.resolve_all_aliases();
++                self.verify_if(isa)?;
++            }
+             // greent patch: shared addends (`share_addend.rs`).
+             if matches!(
+                 isa.triple().architecture,
+diff --git a/cranelift/codegen/src/known_branch.rs b/cranelift/codegen/src/known_branch.rs
+new file mode 100644
+index 00000000..0e74f2ea
+--- /dev/null
++++ b/cranelift/codegen/src/known_branch.rs
+@@ -0,0 +1,430 @@
++//! greent patch: jumps past a branch whose outcome is already known.
++//!
++//! ```text
++//!     brif c, a, b(..)       ; a: ... jump b(..)
++//! b(p):
++//!     brif c, x, y
++//! ```
++//!
++//! `b` tests `c` again where two paths meet, but each path knows the answer:
++//! the jump in `a` goes to `x`, and the first branch to `y`. Code that tests a
++//! state between steps has many of these, such as what Asyncify adds to
++//! TinyGo's programs.
++//!
++//! Only a block that holds constants, compares and a `brif` is passed by. A
++//! parameter of it that later blocks use becomes a parameter of the target.
++//! Runs after the egraph pass, which finds that loads read the same value. Off
++//! with `GREENT_CRANELIFT_KNOWN_BRANCH=0`.
++
++use crate::dominator_tree::DominatorTree;
++use crate::ir::condcodes::{CondCode, IntCC};
++use crate::ir::{
++    Block, BlockArg, BlockCall, Function, Inst, InstructionData, Opcode, Value, ValueDef,
++};
++use crate::{FxHashMap, FxHashSet};
++use alloc::vec::Vec;
++
++/// At most this many instructions before the `brif`.
++const MAX_INSTS: usize = 8;
++/// At most this many known outcomes are looked at for one value.
++const MAX_FACTS: usize = 32;
++
++#[cfg(feature = "std")]
++fn enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_KNOWN_BRANCH").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn enabled() -> bool {
++    true
++}
++
++/// A constant or another value.
++#[derive(Clone, Copy, PartialEq, Eq, Hash)]
++enum Operand {
++    Const(i64),
++    Value(Value),
++}
++
++/// What a branch tests: whether `base` compares to `with`.
++#[derive(Clone, Copy, PartialEq, Eq)]
++struct Test {
++    base: Value,
++    cond: IntCC,
++    with: Operand,
++}
++
++/// In the blocks that `block` dominates, `test` is `holds`.
++struct Fact {
++    block: Block,
++    test: Test,
++    holds: bool,
++}
++
++fn constant(func: &Function, v: Value) -> Option<i64> {
++    let inst = func.dfg.value_def(v).inst()?;
++    match func.dfg.insts[inst] {
++        InstructionData::UnaryImm {
++            opcode: Opcode::Iconst,
++            imm,
++        } => Some(imm.bits()),
++        _ => None,
++    }
++}
++
++/// The test that makes `v` nonzero, and whether `v` is nonzero when it holds
++/// or when it does not. `map` replaces the parameters of a block with what a
++/// jump passes for them.
++fn test_of(func: &Function, v: Value, map: &FxHashMap<Value, Value>) -> (Test, bool) {
++    let get = |v: Value| {
++        let v = func.dfg.resolve_aliases(v);
++        map.get(&v).map_or(v, |&v| func.dfg.resolve_aliases(v))
++    };
++    let mut v = get(v);
++    let mut sense = true;
++    while let Some(inst) = func.dfg.value_def(v).inst() {
++        match func.dfg.insts[inst] {
++            InstructionData::Unary {
++                opcode: Opcode::Uextend,
++                arg,
++            } => v = get(arg),
++            InstructionData::IntCompare {
++                opcode: Opcode::Icmp,
++                cond,
++                args: [a, b],
++            } => {
++                let (a, b) = (get(a), get(b));
++                let with = constant(func, b).map_or(Operand::Value(b), Operand::Const);
++                if with == Operand::Const(0) && matches!(cond, IntCC::Equal | IntCC::NotEqual) {
++                    sense ^= cond == IntCC::Equal;
++                    v = a;
++                    continue;
++                }
++                // Of a condition and its complement, use one.
++                let flip = matches!(
++                    cond,
++                    IntCC::NotEqual
++                        | IntCC::SignedGreaterThanOrEqual
++                        | IntCC::SignedLessThanOrEqual
++                        | IntCC::UnsignedGreaterThanOrEqual
++                        | IntCC::UnsignedLessThanOrEqual
++                );
++                let cond = if flip { cond.complement() } else { cond };
++                let test = Test { base: a, cond, with };
++                return (test, sense ^ flip);
++            }
++            _ => break,
++        }
++    }
++    let test = Test {
++        base: v,
++        cond: IntCC::Equal,
++        with: Operand::Const(0),
++    };
++    (test, !sense)
++}
++
++/// Whether `test` holds, given that `known` is `holds`.
++fn implied(test: &Test, known: &Test, holds: bool) -> Option<bool> {
++    if test == known {
++        return Some(holds);
++    }
++    match (test.with, known.with) {
++        (Operand::Const(a), Operand::Const(b))
++            if holds
++                && test.base == known.base
++                && test.cond == IntCC::Equal
++                && known.cond == IntCC::Equal =>
++        {
++            Some(a == b)
++        }
++        _ => None,
++    }
++}
++
++struct Pass<'a> {
++    func: &'a mut Function,
++    domtree: &'a DominatorTree,
++    /// The branches to each block, once for each edge.
++    preds: FxHashMap<Block, Vec<Inst>>,
++    /// The instructions that may use a parameter of a small block.
++    uses: FxHashMap<Value, Vec<Inst>>,
++    facts: FxHashMap<Value, Vec<Fact>>,
++}
++
++impl Pass<'_> {
++    fn calls(&self, inst: Inst) -> &[BlockCall] {
++        let dfg = &self.func.dfg;
++        dfg.insts[inst].branch_destination(&dfg.jump_tables, &dfg.exception_tables)
++    }
++
++    /// The instructions of `block` before its `brif`, if it is small.
++    fn small(&self, block: Block) -> Option<Vec<Inst>> {
++        let term = self.func.layout.last_inst(block)?;
++        if !matches!(self.func.dfg.insts[term], InstructionData::Brif { .. }) {
++            return None;
++        }
++        let mut insts = Vec::new();
++        for inst in self.func.layout.block_insts(block) {
++            if inst == term {
++                break;
++            }
++            let ok = matches!(
++                self.func.dfg.insts[inst].opcode(),
++                Opcode::Iconst | Opcode::Icmp | Opcode::Uextend
++            );
++            if !ok || insts.len() == MAX_INSTS {
++                return None;
++            }
++            insts.push(inst);
++        }
++        Some(insts)
++    }
++
++    /// Whether `test` holds in `block`.
++    fn known(&self, test: &Test, block: Block) -> Option<bool> {
++        if let Some(c) = constant(self.func, test.base) {
++            if let (IntCC::Equal, Operand::Const(d)) = (test.cond, test.with) {
++                return Some(c == d);
++            }
++        }
++        self.facts
++            .get(&test.base)?
++            .iter()
++            .take(MAX_FACTS)
++            .filter(|f| self.domtree.block_dominates(f.block, block))
++            .find_map(|f| implied(test, &f.test, f.holds))
++    }
++
++    /// The uses of `v` outside `block`.
++    fn uses_outside(&self, v: Value, block: Block) -> Vec<Inst> {
++        let mut out: Vec<_> = self.uses.get(&v).cloned().unwrap_or_default();
++        out.sort_unstable();
++        out.dedup();
++        out.retain(|&i| {
++            self.func.layout.inst_block(i).is_some_and(|b| b != block)
++                && self.func.dfg.inst_values(i).any(|u| u == v)
++        });
++        out
++    }
++
++    /// Passes by `block` where the outcome is known. Returns whether anything
++    /// changed.
++    fn run(&mut self, block: Block) -> bool {
++        let Some(insts) = self.small(block) else {
++            return false;
++        };
++        let term = self.func.layout.last_inst(block).unwrap();
++        let InstructionData::Brif { arg, blocks, .. } = self.func.dfg.insts[term] else {
++            unreachable!()
++        };
++        let targets = blocks.map(|c| c.block(&self.func.dfg.value_lists));
++        if targets.contains(&block) || targets[0] == targets[1] {
++            return false;
++        }
++        let params = self.func.dfg.block_params(block).to_vec();
++
++        // The edges into `block` with a known outcome.
++        let mut found = Vec::new();
++        let mut preds = self.preds.get(&block).cloned().unwrap_or_default();
++        preds.sort_unstable();
++        preds.dedup();
++        for pred in preds {
++            let from = self.func.layout.inst_block(pred).unwrap();
++            // Entering a loop elsewhere than at its header would be worse.
++            if self.domtree.block_dominates(block, from) {
++                return false;
++            }
++            let own = match self.func.dfg.insts[pred] {
++                InstructionData::Jump { .. } => None,
++                InstructionData::Brif { arg, .. } => {
++                    Some(test_of(self.func, arg, &FxHashMap::default()))
++                }
++                _ => continue,
++            };
++            for (n, call) in self.calls(pred).iter().enumerate() {
++                let pool = &self.func.dfg.value_lists;
++                if call.block(pool) != block {
++                    continue;
++                }
++                let Some(args) = call.args(pool).map(|a| a.as_value()).collect::<Option<Vec<_>>>()
++                else {
++                    continue;
++                };
++                let map: FxHashMap<_, _> = params.iter().copied().zip(args).collect();
++                let (test, sense) = test_of(self.func, arg, &map);
++                let holds = own
++                    .and_then(|(t, s)| implied(&test, &t, s == (n == 0)))
++                    .or_else(|| self.known(&test, from));
++                if let Some(holds) = holds {
++                    found.push((pred, n, map, usize::from(holds != sense)));
++                }
++            }
++        }
++        if found.is_empty() {
++            return false;
++        }
++
++        // Values of `block` used elsewhere: the parameters go through the
++        // target that dominates the use.
++        for &inst in &insts {
++            let v = self.func.dfg.first_result(inst);
++            if !self.uses_outside(v, block).is_empty() {
++                return false;
++            }
++        }
++        let mut moves = Vec::new();
++        for &p in &params {
++            let mut by_target = [Vec::new(), Vec::new()];
++            for inst in self.uses_outside(p, block) {
++                let at = self.func.layout.inst_block(inst).unwrap();
++                let Some(t) = (0..2).find(|&t| {
++                    self.preds[&targets[t]].len() == 1
++                        && self.domtree.block_dominates(targets[t], at)
++                }) else {
++                    return false;
++                };
++                by_target[t].push(inst);
++            }
++            for (t, insts) in by_target.into_iter().enumerate() {
++                if !insts.is_empty() {
++                    moves.push((p, t, insts));
++                }
++            }
++        }
++        for (p, t, insts) in moves {
++            let ty = self.func.dfg.value_type(p);
++            let new = self.func.dfg.append_block_param(targets[t], ty);
++            for &inst in &insts {
++                let subst = |v| if v == p { new } else { v };
++                self.func.dfg.map_inst_values(inst, subst);
++            }
++            self.uses.insert(new, insts);
++            let dfg = &mut self.func.dfg;
++            let InstructionData::Brif { blocks, .. } = &mut dfg.insts[term] else {
++                unreachable!()
++            };
++            blocks[t].append_argument(p, &mut dfg.value_lists);
++        }
++
++        for (pred, n, mut map, t) in found {
++            let InstructionData::Brif { blocks, .. } = self.func.dfg.insts[term] else {
++                unreachable!()
++            };
++            let args: Vec<_> = blocks[t]
++                .args(&self.func.dfg.value_lists)
++                .map(|a| a.as_value().unwrap())
++                .collect();
++            let args: Vec<_> = args
++                .into_iter()
++                .map(|v| self.value_before(v, block, pred, &mut map))
++                .collect();
++            for &v in &args {
++                self.uses.entry(v).or_default().push(pred);
++            }
++            let dfg = &mut self.func.dfg;
++            let args = args.into_iter().map(BlockArg::Value);
++            let call = BlockCall::new(targets[t], args, &mut dfg.value_lists);
++            dfg.insts[pred]
++                .branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables)[n] = call;
++            let old = self.preds.get_mut(&block).unwrap();
++            let at = old.iter().position(|&i| i == pred).unwrap();
++            old.swap_remove(at);
++            self.preds.get_mut(&targets[t]).unwrap().push(pred);
++        }
++        true
++    }
++
++    /// What `v`, as seen at the end of `block`, is before `pred`. Copies the
++    /// instructions of `block` that compute it.
++    fn value_before(
++        &mut self,
++        v: Value,
++        block: Block,
++        pred: Inst,
++        map: &mut FxHashMap<Value, Value>,
++    ) -> Value {
++        if let Some(&v) = map.get(&v) {
++            return v;
++        }
++        let inst = match self.func.dfg.value_def(v) {
++            ValueDef::Result(i, _) if self.func.layout.inst_block(i) == Some(block) => i,
++            _ => return v,
++        };
++        let copy = self.func.dfg.clone_inst(inst);
++        let args: Vec<_> = self.func.dfg.inst_values(copy).collect();
++        let args: Vec<_> = args
++            .into_iter()
++            .map(|a| self.value_before(a, block, pred, map))
++            .collect();
++        for &a in &args {
++            self.uses.entry(a).or_default().push(copy);
++        }
++        self.func.dfg.overwrite_inst_values(copy, args.into_iter());
++        self.func.layout.insert_inst(copy, pred);
++        let new = self.func.dfg.first_result(copy);
++        map.insert(v, new);
++        new
++    }
++}
++
++/// Returns whether anything changed. The dominator tree is out of date then.
++pub fn do_known_branches(func: &mut Function, domtree: &DominatorTree) -> bool {
++    if !enabled() {
++        return false;
++    }
++    let none = FxHashMap::default();
++    let blocks: Vec<_> = domtree.cfg_rpo().copied().collect();
++
++    // Most functions test no value twice, and need nothing more.
++    let mut tests = Vec::new();
++    let mut seen = FxHashSet::default();
++    let mut again = false;
++    for &block in &blocks {
++        let Some(term) = func.layout.last_inst(block) else {
++            continue;
++        };
++        if let InstructionData::Brif { arg, blocks, .. } = func.dfg.insts[term] {
++            let (test, sense) = test_of(func, arg, &none);
++            // A parameter stands for another value on each edge.
++            again |= !seen.insert(test.base) || func.dfg.block_params(block).contains(&test.base);
++            tests.push((blocks, test, sense));
++        }
++    }
++    if !again {
++        return false;
++    }
++    func.dfg.resolve_all_aliases();
++    let mut preds: FxHashMap<Block, Vec<Inst>> = FxHashMap::default();
++    let mut uses: FxHashMap<Value, Vec<Inst>> = FxHashMap::default();
++    for &block in &blocks {
++        for inst in func.layout.block_insts(block) {
++            for v in func.dfg.inst_values(inst) {
++                uses.entry(v).or_default().push(inst);
++            }
++        }
++        let term = func.layout.last_inst(block).unwrap();
++        for call in func.dfg.insts[term]
++            .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
++        {
++            preds.entry(call.block(&func.dfg.value_lists)).or_default().push(term);
++        }
++    }
++    let mut facts: FxHashMap<Value, Vec<Fact>> = FxHashMap::default();
++    for (calls, test, sense) in tests {
++        for (n, call) in calls.iter().enumerate() {
++            let block = call.block(&func.dfg.value_lists);
++            if preds[&block].len() == 1 {
++                let holds = sense == (n == 0);
++                facts.entry(test.base).or_default().push(Fact { block, test, holds });
++            }
++        }
++    }
++    let mut pass = Pass { func, domtree, preds, uses, facts };
++    let mut changed = false;
++    for block in blocks {
++        changed |= pass.run(block);
++    }
++    changed
++}
+diff --git a/cranelift/codegen/src/lib.rs b/cranelift/codegen/src/lib.rs
+index 134e345c..6b69f079 100644
+--- a/cranelift/codegen/src/lib.rs
++++ b/cranelift/codegen/src/lib.rs
+@@ -89,6 +89,7 @@ mod ctxhash;
+ mod egraph;
+ mod inst_predicates;
+ mod jump_thread;
++mod known_branch;
+ mod schedule;
+ mod share_addend;
+ mod isle_prelude;

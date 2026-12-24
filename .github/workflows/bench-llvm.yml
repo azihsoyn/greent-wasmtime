@@ -187,20 +187,28 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-24.04, shard: 1 }
-          - { os: ubuntu-24.04, shard: 2 }
-          - { os: ubuntu-24.04, shard: 3 }
-          - { os: ubuntu-24.04, shard: 4 }
-          - { os: ubuntu-24.04, shard: 5 }
-          - { os: ubuntu-24.04, shard: 6 }
-          - { os: ubuntu-24.04, shard: 7 }
-          - { os: ubuntu-24.04, shard: 8 }
-          - { os: ubuntu-24.04, shard: 9 }
-          - { os: ubuntu-24.04, shard: 10 }
-          - { os: ubuntu-24.04, shard: 11 }
-          - { os: ubuntu-24.04, shard: 12 }
-          - { os: ubuntu-24.04, shard: 13 }
-          - { os: ubuntu-24.04, shard: 14 }
+          - { os: ubuntu-24.04-arm, shard: 1 }
+          - { os: ubuntu-24.04-arm, shard: 2 }
+          - { os: ubuntu-24.04-arm, shard: 3 }
+          - { os: ubuntu-24.04-arm, shard: 4 }
+          - { os: ubuntu-24.04-arm, shard: 5 }
+          - { os: ubuntu-24.04-arm, shard: 6 }
+          - { os: ubuntu-24.04-arm, shard: 7 }
+          - { os: ubuntu-24.04-arm, shard: 8 }
+          - { os: ubuntu-24.04-arm, shard: 9 }
+          - { os: ubuntu-24.04-arm, shard: 10 }
+          - { os: ubuntu-24.04-arm, shard: 11 }
+          - { os: ubuntu-24.04-arm, shard: 12 }
+          - { os: ubuntu-24.04-arm, shard: 13 }
+          - { os: ubuntu-24.04-arm, shard: 14 }
+          - { os: ubuntu-24.04, shard: 15 }
+          - { os: ubuntu-24.04, shard: 16 }
+          - { os: ubuntu-24.04, shard: 17 }
+          - { os: ubuntu-24.04, shard: 18 }
+          - { os: ubuntu-24.04, shard: 19 }
+          - { os: ubuntu-24.04, shard: 20 }
+          - { os: ubuntu-24.04, shard: 21 }
+          - { os: ubuntu-24.04, shard: 22 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 340
     env:
@@ -239,14 +247,12 @@ jobs:
           git -C vendor/wasmtime-src fetch -q --depth 1 origin f01228ec9841b2d0d251ea098691a258a88ed324
           git -C vendor/wasmtime-src checkout -q f01228ec9841b2d0d251ea098691a258a88ed324
           git -C vendor/wasmtime-src apply ../../exp/gap-fit.patch
+          git -C vendor/wasmtime-src apply ../../exp/known-branch.patch
 
       - name: Build the runners
         if: steps.cpu.outputs.v3 == 'true'
         run: |
           (cd exp/sg && cargo build --release --locked)
-
-      - name: Wasmer
-        run: bash exp/wasmer/setup.sh
 
       - name: Measure Sightglass
         if: steps.cpu.outputs.v3 == 'true'
@@ -255,4 +261,4 @@ jobs:
           set -o pipefail
           git clone -q https://github.com/bytecodealliance/sightglass.git "$RUNNER_TEMP/sightglass"
           git -C "$RUNNER_TEMP/sightglass" checkout -q f0d2040f4b1c521be5b763241f5c3b1146efff97
-          SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass" ROUNDS=60 taskset -c 1 python3 exp/measure.py | tee -a "$GITHUB_STEP_SUMMARY"
+          SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass" LAYOUTS=8 ROUNDS=8 taskset -c 1 python3 exp/table.py | tee -a "$GITHUB_STEP_SUMMARY"
