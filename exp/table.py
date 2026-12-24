@@ -1,11 +1,11 @@
-"""Sightglass: the check of the stack limit on x86_64 without adding the frame size, and against memory, over 8 code layouts, of which 0 is what greent makes
+"""Sightglass: small loops kept within cache lines on x86_64, and the shorter check of the stack limit, over 8 code layouts, of which 0 is what greent makes
 (all code moved, and each function moved by its own amount)."""
 import filecmp, json, math, os, random, statistics as st, subprocess, tempfile, time
 G, SG = os.environ["SGBIN"], os.environ["SIGHTGLASS"] + "/benchmarks/"
 MODEL = subprocess.run("lscpu | grep 'Model name'", shell=True, capture_output=True, text=True).stdout
 CPU = {"SG_CPU": "neoverse_n2"} if "N2" in MODEL else {"SG_CPU": "neoverse_v3"} if "V3" in MODEL else {}
-on = lambda x: {**CPU, "GREENT_CRANELIFT_X64_SLACK": str(x)}
-V = {"off": on(0), "off again": on(0), "no add": on(1), "in memory": on(2)}
+on = lambda fit, slack=0: {**CPU, "GREENT_CRANELIFT_FIT_LOOPS": str(fit), "GREENT_CRANELIFT_X64_SLACK": str(slack)}
+V = {"off": on(0), "off again": on(0), "one line": on(1), "two lines": on(2), "at a line": on(11), "one line check": on(1, 2)}
 # These use tail calls, which the runner does not enable with LLVM.
 NO_LLVM = ("ocaml", "hoot")
 P, ROUNDS, SHARD = range(int(os.environ.get("LAYOUTS", "8"))), int(os.environ.get("ROUNDS", "5")), int(os.environ.get("SHARD", "1"))

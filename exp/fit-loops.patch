@@ -1,0 +1,454 @@
+diff --git a/cranelift/codegen/src/isa/x64/abi.rs b/cranelift/codegen/src/isa/x64/abi.rs
+index 40b38235..ed9e4829 100644
+--- a/cranelift/codegen/src/isa/x64/abi.rs
++++ b/cranelift/codegen/src/isa/x64/abi.rs
+@@ -543,6 +543,19 @@ impl ABIMachineSpec for X64ABIMachineSpec {
+         ]
+     }
+ 
++    fn gen_stack_check_in_memory(base: Reg, offset: i32) -> Option<SmallInstVec<Self::I>> {
++        let limit: SyntheticAmode = Amode::imm_reg(offset, base).into();
++        Some(smallvec![
++            Inst::External {
++                inst: asm::inst::cmpq_rm::new(Gpr::RSP, limit).into(),
++            },
++            Inst::TrapIf {
++                cc: CC::B,
++                trap_code: TrapCode::STACK_OVERFLOW,
++            },
++        ])
++    }
++
+     fn gen_stack_lower_bound_jump(limit_reg: Reg, handler: &ExternalName) -> SmallInstVec<Self::I> {
+         smallvec![Inst::StackLimitJump {
+             limit: limit_reg,
+diff --git a/cranelift/codegen/src/isa/x64/inst/mod.rs b/cranelift/codegen/src/isa/x64/inst/mod.rs
+index cf4ceef1..49161af5 100644
+--- a/cranelift/codegen/src/isa/x64/inst/mod.rs
++++ b/cranelift/codegen/src/isa/x64/inst/mod.rs
+@@ -1558,6 +1558,8 @@ impl MachInst for Inst {
+         }
+     }
+ 
++    const FIT_LOOPS: bool = true;
++
+     fn function_alignment() -> FunctionAlignment {
+         FunctionAlignment {
+             minimum: 1,
+diff --git a/cranelift/codegen/src/machinst/abi.rs b/cranelift/codegen/src/machinst/abi.rs
+index 6d43725d..c4ccd018 100644
+--- a/cranelift/codegen/src/machinst/abi.rs
++++ b/cranelift/codegen/src/machinst/abi.rs
+@@ -378,6 +378,12 @@ pub trait ABIMachineSpec {
+     /// x64 the check without the add made a recursive fib 13% slower.
+     const STACK_SLACK_CHECK: bool = false;
+ 
++    /// greent patch: trap if the stack pointer is below the limit stored at
++    /// `base + offset`, comparing with memory. `None` if the ISA cannot.
++    fn gen_stack_check_in_memory(_base: Reg, _offset: i32) -> Option<SmallInstVec<Self::I>> {
++        None
++    }
++
+     /// Returns the number of bits in a word, that is 32/64 for 32/64-bit architecture.
+     fn word_bits() -> u32;
+ 
+@@ -1253,6 +1259,8 @@ pub struct Callee<M: ABIMachineSpec> {
+     /// manually register-allocated and carefully only use caller-saved
+     /// registers and keep nothing live after this sequence of instructions.
+     stack_limit: Option<(Reg, SmallInstVec<M::I>)>,
++    /// greent patch: where the last instruction of `stack_limit` loads from.
++    stack_limit_from: Option<(Reg, i32)>,
+     /// If this function has a stack limit handler specified, then this is the
+     /// name of the function to jump to when the stack-limit check fails,
+     /// instead of trapping.
+@@ -1411,6 +1419,13 @@ impl<M: ABIMachineSpec> Callee<M> {
+             .stack_limit
+             .limit()
+             .map(|gv| gen_stack_limit::<M>(f, sigs, sig, gv));
++        let stack_limit_from = f.stack_limit.limit().and_then(|gv| match f.global_values[gv] {
++            ir::GlobalValueData::Load { base, offset, .. } => {
++                let base = generate_gv::<M>(f, sigs, sig, base, &mut smallvec![]);
++                Some((base, offset.into()))
++            }
++            _ => None,
++        });
+         let stack_limit_handler = f
+             .stack_limit
+             .handler()
+@@ -1435,6 +1450,7 @@ impl<M: ABIMachineSpec> Callee<M> {
+             flags,
+             isa_flags: isa_flags.clone(),
+             stack_limit,
++            stack_limit_from,
+             stack_limit_handler,
+             _mach: PhantomData,
+         })
+@@ -1492,7 +1508,7 @@ impl<M: ABIMachineSpec> Callee<M> {
+         // max_wasm_stack` bytes, 1.5 MiB by default, for host calls), and
+         // every function it calls checks again and traps.
+         // A handler may grow the stack, so it must see every overflow.
+-        if M::STACK_SLACK_CHECK
++        if (M::STACK_SLACK_CHECK || x64_slack() > 0)
+             && self.stack_limit_handler.is_none()
+             && stack_size <= STACK_SLACK
+             && stack_slack_enabled()
+@@ -1530,6 +1546,20 @@ impl<M: ABIMachineSpec> Callee<M> {
+ /// greent patch: the most bytes a frame may extend past the stack limit.
+ const STACK_SLACK: u32 = 4096;
+ 
++#[cfg(feature = "std")]
++fn x64_slack() -> u8 {
++    static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let v = std::env::var("GREENT_CRANELIFT_X64_SLACK").ok();
++        v.and_then(|v| v.parse().ok()).unwrap_or(0)
++    })
++}
++
++#[cfg(not(feature = "std"))]
++fn x64_slack() -> u8 {
++    0
++}
++
+ #[cfg(feature = "std")]
+ fn stack_slack_enabled() -> bool {
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+@@ -2529,7 +2559,16 @@ impl<M: ABIMachineSpec> Callee<M> {
+             if self.stack_limit_handler.is_none() {
+                 if let Some((reg, stack_limit_load)) = &self.stack_limit {
+                     insts.extend(stack_limit_load.clone());
+-                    self.insert_stack_check(*reg, total_stacksize, &mut insts);
++                    let in_memory = self
++                        .stack_limit_from
++                        .filter(|_| total_stacksize <= STACK_SLACK && x64_slack() > 1)
++                        .and_then(|(base, offset)| M::gen_stack_check_in_memory(base, offset));
++                    if let Some(check) = in_memory {
++                        insts.pop();
++                        insts.extend(check);
++                    } else {
++                        self.insert_stack_check(*reg, total_stacksize, &mut insts);
++                    }
+                 }
+             }
+ 
+diff --git a/cranelift/codegen/src/machinst/buffer.rs b/cranelift/codegen/src/machinst/buffer.rs
+index 561dfd8a..a1cdffec 100644
+--- a/cranelift/codegen/src/machinst/buffer.rs
++++ b/cranelift/codegen/src/machinst/buffer.rs
+@@ -839,6 +839,91 @@ impl<I: VCodeInst> MachBuffer<I> {
+         // Post-invariant: by `optimize_branches()` (see argument there).
+     }
+ 
++    /// greent patch: the offset of `label`, if the code from there to the end
++    /// can still move: it holds nothing that `move_tail` does not move along.
++    pub(crate) fn movable_tail(&self, label: MachLabel) -> Option<CodeOffset> {
++        let start = self.label_offsets[label.0 as usize];
++        if start == UNKNOWN_LABEL_OFFSET || self.label_aliases[label.0 as usize] != UNKNOWN_LABEL {
++            return None;
++        }
++        let before = |offset: Option<CodeOffset>| offset.is_none_or(|o| o < start);
++        // A call right in front of `label` returns to `start`, which stays.
++        let returned = |ret_addr: Option<CodeOffset>| ret_addr.is_none_or(|r| r <= start);
++        let movable = !self.open_patchable
++            && self.fixup_records.is_empty()
++            && before(self.relocs.last().map(|r| r.offset))
++            && returned(self.call_sites.last().map(|c| c.ret_addr))
++            && returned(self.patchable_call_sites.last().map(|c| c.ret_addr))
++            && before(self.debug_tags.last().map(|t| t.offset))
++            && returned(self.user_stack_maps.last().map(|m| m.0))
++            && before(self.unwind_info.last().map(|u| u.0))
++            && before(self.used_constants.last().map(|c| c.1));
++        movable.then_some(start)
++    }
++
++    /// greent patch: move the code from `start` to `end`, a `movable_tail`, past
++    /// the padding emitted after it. `labels` are the blocks bound since `start`;
++    /// the labels from `first_label` on were made since.
++    pub(crate) fn move_tail(
++        &mut self,
++        start: CodeOffset,
++        end: CodeOffset,
++        labels: impl Iterator<Item = MachLabel>,
++        first_label: usize,
++    ) {
++        let by = self.cur_offset() - end;
++        self.data[start as usize..].rotate_right(by as usize);
++        let made = (first_label..self.label_offsets.len()).map(|l| MachLabel(l as u32));
++        for label in labels.chain(made) {
++            let offset = &mut self.label_offsets[label.0 as usize];
++            if *offset != UNKNOWN_LABEL_OFFSET && *offset >= start {
++                *offset += by;
++            }
++        }
++        // These are in the order of their offsets.
++        for f in self.pending_fixup_records.iter_mut().rev() {
++            if f.offset < start {
++                break;
++            }
++            f.offset += by;
++        }
++        for t in self.inner.traps.iter_mut().rev() {
++            if t.offset < start {
++                break;
++            }
++            t.offset += by;
++        }
++        for l in self.inner.srclocs.iter_mut().rev() {
++            if l.end <= start {
++                break;
++            }
++            l.end += by;
++            if l.start >= start {
++                l.start += by;
++            }
++        }
++        if let Some((offset, _)) = &mut self.cur_srcloc {
++            if *offset >= start {
++                *offset += by;
++            }
++        }
++        for b in self.latest_branches.iter_mut().rev() {
++            if b.start < start {
++                break;
++            }
++            b.start += by;
++            b.end += by;
++        }
++        if self.labels_at_tail_off >= start {
++            self.labels_at_tail_off += by;
++        }
++    }
++
++    /// The number of labels made so far.
++    pub(crate) fn num_labels(&self) -> usize {
++        self.label_offsets.len()
++    }
++
+     /// Lazily clear `labels_at_tail` if the tail offset has moved beyond the
+     /// offset that it applies to.
+     fn lazily_clear_labels_at_tail(&mut self) {
+diff --git a/cranelift/codegen/src/machinst/buffers.rs b/cranelift/codegen/src/machinst/buffers.rs
+index 5216a034..5550403b 100644
+--- a/cranelift/codegen/src/machinst/buffers.rs
++++ b/cranelift/codegen/src/machinst/buffers.rs
+@@ -114,6 +114,24 @@ impl<'a, I: VCodeInst> MachBuffers<'a, I> {
+         }
+     }
+ 
++    /// greent patch: `MachBuffer::move_tail`, with the references to constants.
++    pub(crate) fn move_tail(
++        &mut self,
++        start: CodeOffset,
++        end: CodeOffset,
++        labels: impl Iterator<Item = MachLabel>,
++        first_label: usize,
++    ) {
++        let by = self.text.cur_offset() - end;
++        for r in self.refs.iter_mut().rev() {
++            if r.offset < start {
++                break;
++            }
++            r.offset += by;
++        }
++        self.text.move_tail(start, end, labels, first_label);
++    }
++
+     /// Emits the constants into the `rodata` buffer, if it is present.
+     ///
+     /// Returns the start of each constant and the references to the constants.
+diff --git a/cranelift/codegen/src/machinst/mod.rs b/cranelift/codegen/src/machinst/mod.rs
+index 5bde07f6..717137d4 100644
+--- a/cranelift/codegen/src/machinst/mod.rs
++++ b/cranelift/codegen/src/machinst/mod.rs
+@@ -396,6 +396,10 @@ pub trait MachInst: Clone + Debug {
+         offset
+     }
+ 
++    /// greent patch: whether a small loop should span as few cache lines as its
++    /// size allows.
++    const FIT_LOOPS: bool = false;
++
+     /// What is the worst-case instruction size emitted by this instruction type?
+     fn worst_case_size() -> CodeOffset;
+ 
+diff --git a/cranelift/codegen/src/machinst/vcode.rs b/cranelift/codegen/src/machinst/vcode.rs
+index 89b585f5..106f8ffe 100644
+--- a/cranelift/codegen/src/machinst/vcode.rs
++++ b/cranelift/codegen/src/machinst/vcode.rs
+@@ -207,6 +207,36 @@ pub struct VCode<I: VCodeInst> {
+     log2_min_function_alignment: u8,
+ }
+ 
++/// greent patch: the size of a cache line.
++const CACHE_LINE: CodeOffset = 64;
++
++/// Whether `size` bytes at `start` span more cache lines than they have to.
++fn wasted_line(start: CodeOffset, size: CodeOffset) -> bool {
++    if fit_loops() > 10 {
++        return start % CACHE_LINE != 0;
++    }
++    (start % CACHE_LINE + size).div_ceil(CACHE_LINE) > size.div_ceil(CACHE_LINE)
++}
++
++/// The most cache lines that a loop kept from spanning one more may take.
++fn fit_loops_lines() -> u32 {
++    fit_loops() % 10
++}
++
++#[cfg(feature = "std")]
++fn fit_loops() -> u32 {
++    static ON: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let v = std::env::var("GREENT_CRANELIFT_FIT_LOOPS").ok();
++        v.and_then(|v| v.parse().ok()).unwrap_or(0)
++    })
++}
++
++#[cfg(not(feature = "std"))]
++fn fit_loops() -> u32 {
++    0
++}
++
+ /// The result of `VCode::emit`. Contains all information computed
+ /// during emission: actual machine code, optionally a disassembly,
+ /// and optionally metadata about the code layout.
+@@ -983,6 +1013,67 @@ impl<I: VCodeInst> VCode<I> {
+         (tail > header && shared).then_some(tail)
+     }
+ 
++    /// greent patch: the position in `order` of the last block of each innermost
++    /// loop, by the loop's header.
++    fn innermost_loops(&self, order: &[BlockIndex]) -> FxHashMap<BlockIndex, usize> {
++        let mut position = vec![usize::MAX; self.num_blocks()];
++        for (i, block) in order.iter().enumerate() {
++            position[block.index()] = i;
++        }
++        // The last jump back to each header.
++        let mut last = vec![None; order.len()];
++        for (i, &block) in order.iter().enumerate() {
++            for succ in RegallocFunction::block_succs(self, block) {
++                let header = position[succ.index()];
++                if header <= i {
++                    last[header] = Some(i);
++                }
++            }
++        }
++        let mut loops = FxHashMap::default();
++        let mut next_header = usize::MAX;
++        for header in (0..order.len()).rev() {
++            if let Some(last) = last[header] {
++                if last < next_header {
++                    loops.insert(order[header], last);
++                }
++                next_header = header;
++            }
++        }
++        loops
++    }
++
++    /// greent patch: the loop from `header` to the end of the buffer has just
++    /// been emitted, so its size is known. If it is small and spans more cache
++    /// lines than it has to, move it to the start of the next one. `blocks` are
++    /// the blocks bound since the header. Returns whether the loop is small.
++    fn fit_loop(
++        &self,
++        buffer: &mut MachBuffers<I>,
++        header: BlockIndex,
++        blocks: &[BlockIndex],
++        first_label: usize,
++    ) -> bool {
++        let Some(start) = buffer.movable_tail(MachLabel::from_block(header)) else {
++            return false;
++        };
++        let end = buffer.cur_offset();
++        let size = end - start;
++        if size == 0 || size > fit_loops_lines() * CACHE_LINE {
++            return false;
++        }
++        if wasted_line(start, size) {
++            let to = end + start.next_multiple_of(CACHE_LINE) - start;
++            while buffer.cur_offset() < to {
++                let nop = I::gen_nop((to - buffer.cur_offset()) as usize);
++                nop.emit(buffer, &self.emit_info, &mut Default::default());
++            }
++            let labels = blocks.iter().map(|&b| MachLabel::from_block(b));
++            buffer.move_tail(start, end, labels, first_label);
++        }
++        true
++    }
++
+     /// Emit the instructions to a `MachBuffer`, containing fixed-up
+     /// code and external reloc/trap/etc. records ready for use. Takes
+     /// the regalloc results as well.
+@@ -1080,6 +1171,22 @@ impl<I: VCodeInst> VCode<I> {
+         let mut threaded = self.threaded_dispatch_copies(regalloc, &ra_edits_per_block);
+         let hot = final_order.len() - cold_blocks.len();
+         self.rotate_loops(&mut final_order[..hot], &ra_edits_per_block, &threaded.jumps);
++        // greent patch: innermost loops, to keep small ones from spanning one
++        // more cache line than they have to.
++        let fit_lines = fit_loops_lines();
++        let fit = I::FIT_LOOPS
++            && fit_lines > 0
++            && self.debug_value_labels.is_empty()
++            && !flags.machine_code_cfg_info();
++        let loops = if fit {
++            self.innermost_loops(&final_order[..hot])
++        } else {
++            FxHashMap::default()
++        };
++        // Header, position in `final_order` of the header and of the last block,
++        // and the number of labels at the start.
++        let mut open_loop: Option<(BlockIndex, usize, usize, usize)> = None;
++        let mut small_loops = false;
+         let mut bb_padding = match flags.bb_padding_log2_minus_one() {
+             0 => Vec::new(),
+             n => vec![0; 1 << (n - 1)],
+@@ -1092,7 +1199,7 @@ impl<I: VCodeInst> VCode<I> {
+         // Pairs that a later spill emits: its index and the instruction.
+         let mut sunk: SmallVec<[(usize, PReg, I); 4]> = SmallVec::new();
+ 
+-        for &block in final_order.iter() {
++        for (position, &block) in final_order.iter().enumerate() {
+             trace!("emitting block {:?}", block);
+ 
+             // Call the new block hook for state
+@@ -1190,6 +1297,16 @@ impl<I: VCodeInst> VCode<I> {
+             // Now emit the regular block body.
+ 
+             buffer.bind_label(MachLabel::from_block(block), state.ctrl_plane_mut());
++            if let Some((header, first, last, labels)) = open_loop {
++                if last + 1 == position {
++                    small_loops |=
++                        self.fit_loop(&mut buffer, header, &final_order[first..=position], labels);
++                    open_loop = None;
++                }
++            }
++            if let Some(&last) = loops.get(&block) {
++                open_loop = Some((block, position, last, buffer.num_labels()));
++            }
+ 
+             if want_disasm {
+                 writeln!(&mut disasm, "block{}:", block.index()).unwrap();
+@@ -1562,8 +1679,11 @@ impl<I: VCodeInst> VCode<I> {
+         // emission state is not needed anymore, move control plane back out
+         *ctrl_plane = state.take_ctrl_plane();
+ 
+-        let func_body_len = buffer.cur_offset();
++        if let Some((header, first, _, labels)) = open_loop {
++            small_loops |= self.fit_loop(&mut buffer, header, &final_order[first..], labels);
++        }
+ 
++        let func_body_len = buffer.cur_offset();
+         // Create `bb_edges` and final (filtered) `bb_starts`.
+         let mut bb_edges = vec![];
+         let mut bb_offsets = vec![];
+@@ -1601,6 +1721,9 @@ impl<I: VCodeInst> VCode<I> {
+                 refs,
+             });
+ 
++        if small_loops {
++            text.set_log2_min_function_alignment(CACHE_LINE.ilog2() as u8);
++        }
+         Ok(EmitResult {
+             buffer: text.finish(&self.constants, ctrl_plane),
+             constants,

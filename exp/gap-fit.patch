@@ -1,25 +1,32 @@
 diff --git a/crates/cranelift/src/obj.rs b/crates/cranelift/src/obj.rs
-index a7c151d..28dd45e 100644
+index a7c151dc..09f11a14 100644
 --- a/crates/cranelift/src/obj.rs
 +++ b/crates/cranelift/src/obj.rs
-@@ -152,6 +152,16 @@ impl<'a> ModuleTextBuilder<'a> {
+@@ -152,6 +152,23 @@ impl<'a> ModuleTextBuilder<'a> {
          let body = compiled_func.buffer.data();
          let body_len = body.len() as u64;
          let mut alignment = compiled_func.alignment;
 +        // Experiment: put bytes that never run in front of the function.
-+        let gap = 4 * function_gap(body.len());
++        let mut gap = 4 * function_gap(body.len());
++        // A function whose loops are placed within cache lines keeps its place in them.
++        let lines = alignment >= 64;
++        if lines {
++            gap *= 16;
++        }
 +        if gap > 0 {
 +            self.text.append(false, &[], alignment, &mut self.ctrl_plane);
 +            let off = self
 +                .text
 +                .append(false, &vec![0; gap], 1, &mut self.ctrl_plane);
 +            self.end = off + gap as u64;
-+            alignment = 4;
++            if !lines {
++                alignment = 4;
++            }
 +        }
          if matches!(
              self.compiler.triple().architecture,
              target_lexicon::Architecture::Aarch64(_)
-@@ -735,6 +745,28 @@ fn page_fit_alignment(end: u64, len: u64, alignment: u32) -> u32 {
+@@ -735,6 +752,28 @@ fn page_fit_alignment(end: u64, len: u64, alignment: u32) -> u32 {
      }
  }
  
