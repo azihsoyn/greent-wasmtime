@@ -99,9 +99,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Enough runners that some are Neoverse-V3; the others stop at once.
-        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
-    runs-on: ubuntu-24.04-arm
+        # Several runners, as the x86_64 ones have different CPUs.
+        n: [1, 2, 3, 4, 5]
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
       LLVM_SYS_231_PREFIX: /usr/lib/llvm-23
@@ -111,7 +111,7 @@ jobs:
       - id: cpu
         run: |
           lscpu | grep 'Model name'
-          if lscpu | grep -q V3; then echo "v3=true" >> "$GITHUB_OUTPUT"; fi
+          echo "v3=true" >> "$GITHUB_OUTPUT"
 
       - name: Install Rust
         if: steps.cpu.outputs.v3 == 'true'
@@ -132,8 +132,8 @@ jobs:
         if: steps.cpu.outputs.v3 == 'true'
         run: |
           git submodule update --init --depth 1 vendor/wasmtime-src
-          git -C vendor/wasmtime-src fetch -q --depth 1 origin 9ff501f8017d82fa79b69873ea6e70e41f4d931b
-          git -C vendor/wasmtime-src checkout -q 9ff501f8017d82fa79b69873ea6e70e41f4d931b
+          git -C vendor/wasmtime-src fetch -q --depth 1 origin f01228ec9841b2d0d251ea098691a258a88ed324
+          git -C vendor/wasmtime-src checkout -q f01228ec9841b2d0d251ea098691a258a88ed324
           git -C vendor/wasmtime-src apply ../../exp/gap-fit.patch
 
       - name: Build the runners
@@ -157,9 +157,8 @@ jobs:
           export SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass"
           mkdir -p "$RUNNER_TEMP/prof"
           lscpu | grep 'Model name' | tee "$RUNNER_TEMP/prof/cpu.txt"
-          # heapsort and hashset: Wasmer takes 2 to 3% less time on V3.
-          export SG_CPU=neoverse_v3
-          for w in shootout/shootout-heapsort hashset/benchmark; do
+          # On x86_64 greent's LLVM takes 12% less time for tinygo-regex, 8% less for rust-json and hashset, 4% less for rust-protobuf.
+          for w in tinygo/tinygo-regex rust-protobuf/benchmark rust-json/benchmark hashset/benchmark; do
             n="${w//\//-}"
             OUT="$RUNNER_TEMP/prof/$n" RUNS=60 PERF_EVENT="-F 20000 -e cpu-clock:u" python3 exp/prof.py "$w.wasm" | tee "$RUNNER_TEMP/prof/$n.log"
             mkdir -p "$RUNNER_TEMP/prof/wasmer/$n"
