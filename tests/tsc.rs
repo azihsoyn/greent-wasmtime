@@ -1199,3 +1199,9 @@ fn js_typed_matches_node() {
 fn to_int32_matches_node() {
     run("to-int32");
 }
+
+/// `\p{…}` in regular expressions.
+#[test]
+fn js_regexp_properties_matches_node() {
+    run_file("js-regexp-properties", "js");
+}

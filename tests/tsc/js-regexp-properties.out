@@ -1,0 +1,20 @@
+été [ 'naïve', 'café', '日本', 'x1' ] [ 'a', 'b', 'c' ]
+[ '日本語', 'テスト' ] x*y** 2
+true true true true true false
+SyntaxError Invalid regular expression: /\p{Foo}/u: Invalid property name
+SyntaxError Invalid regular expression: /\p{L/u: Invalid property name
+SyntaxError Invalid regular expression: /\p/u: Invalid property name
+SyntaxError Invalid regular expression: /[\p{Nd}-z]/u: Invalid character class
+SyntaxError Invalid regular expression: /\p{gc=Han}/u: Invalid property name
+SyntaxError Invalid regular expression: /\p{}/u: Invalid property name
+true true ^\p{L}+$
+Creme brulee
+a! null
+L 658170
+Nd 525
+sc=Han 0
+scx=Grek 118698
+Emoji 945
+ID_Start 658170
+space 380
+P 4423

@@ -4926,10 +4926,28 @@ class __Pattern {
     if (c === "d" || c === "D") out = [48, 57];
     else if (c === "w" || c === "W") out = [48, 57, 65, 90, 95, 95, 97, 122];
     else if (c === "s" || c === "S") out = [9, 13, 32, 32, 160, 160, 0x1680, 0x1680, 0x2000, 0x200a, 0x2028, 0x2029, 0x202f, 0x202f, 0x205f, 0x205f, 0x3000, 0x3000, 0xfeff, 0xfeff];
-    else if ((c === "p" || c === "P") && this.unicode) this.fail("\\p is not supported yet");
+    else if ((c === "p" || c === "P") && this.unicode) return this.property();
     else return out;
     this.at++;
     return c === "D" || c === "W" || c === "S" ? __inverted(out) : out;
+  }
+  // The ranges of `\p{...}`.
+  property(): number[] {
+    const not = this.source.charAt(this.at++) === "P", end = this.source.indexOf("}", this.at);
+    if (this.peek() !== "{" || end < 0) this.fail("Invalid property name");
+    const name = this.source.slice(this.at + 1, end), table = __propertyTable(name);
+    if (table === "?" || name === "") this.fail("Invalid property name");
+    if (table === "") this.fail("the property " + name + " is only known if a string or a regular expression of the program contains \\p{" + name + "}");
+    this.at = end + 1;
+    let out: number[] = [], at = 0, n = 0;
+    for (let i = 0; i < table.length; i++) {
+      const c = table.charCodeAt(i);
+      if (c === 44) { at += n; n = 0; out.push(at); } else n = n * 36 + (c < 58 ? c - 48 : c - 87);
+    }
+    if (not) out = __inverted(out);
+    // No character, but a set.
+    if (out.length === 0) return [0x110000, 0x110000];
+    return this.ignoreCase ? __withCases(out) : out;
   }
   hex(n: number): number {
     const x = this.source.slice(this.at, this.at + n);
@@ -5121,9 +5139,15 @@ class __Pattern {
   inside(pc: number, c: number): boolean {
     const code = this.code;
     if (c < 256) return ((code[(pc + 2 + (c >> 5)) | 0] >>> (c & 31)) & 1) !== 0;
-    const end = (pc + 1 + code[(pc + 1) | 0]) | 0;
-    for (let i = (pc + 10) | 0; i < end; i = (i + 2) | 0) if (c >= code[i] && c <= code[(i + 1) | 0]) return true;
-    return false;
+    // The first range that ends at `c` or later.
+    const first = (pc + 10) | 0;
+    let from = 0, to = ((code[(pc + 1) | 0] - 9) | 0) >> 1;
+    const n = to;
+    while (from < to) {
+      const mid = (from + to) >> 1;
+      if (code[(first + 2 * mid + 1) | 0] < c) from = (mid + 1) | 0; else to = mid;
+    }
+    return from < n && code[(first + 2 * from) | 0] <= c;
   }
   word(u: __I16, n: number, i: number): boolean {
     if (i < 0 || i >= n) return false;

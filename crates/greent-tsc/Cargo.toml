@@ -10,6 +10,7 @@ publish = false
 
 [dependencies]
 icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
+icu_properties = { version = "2.4", default-features = false, features = ["alloc", "compiled_data"] }
 swc_common = "28"
 swc_ecma_ast = "31"
 swc_ecma_parser = "48"
