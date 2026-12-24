@@ -1,10 +1,10 @@
-"""Sightglass: integers on the stack are loaded with the size they were stored with, over 8 code layouts, of which 0 is what greent makes
+"""Sightglass: values needed on several paths after a branch are computed once before it, over 8 code layouts, of which 0 is what greent makes
 (all code moved, and each function moved by its own amount)."""
 import filecmp, json, math, os, random, statistics as st, subprocess, tempfile, time
 G, SG = os.environ["SGBIN"], os.environ["SIGHTGLASS"] + "/benchmarks/"
 MODEL = subprocess.run("lscpu | grep 'Model name'", shell=True, capture_output=True, text=True).stdout
 CPU = {"SG_CPU": "neoverse_n2"} if "N2" in MODEL else {"SG_CPU": "neoverse_v3"} if "V3" in MODEL else {}
-on = lambda x: {**CPU, "GREENT_CRANELIFT_STACK_ARG": str(x)}
+on = lambda x: {**CPU, "GREENT_CRANELIFT_HOIST_COMMON": str(x)}
 V = {"off": on(0), "off again": on(0), "on": on(1)}
 # These use tail calls, which the runner does not enable with LLVM.
 NO_LLVM = ("ocaml", "hoot")
