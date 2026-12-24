@@ -1000,6 +1000,24 @@ Change in time against the change turned off, on GitHub's runners (6 code layout
 - QuickJS ran on 9 N2, 3 V3 and 8 x86_64 runners, Sightglass on 14, 6 and 6. These three are the only Sightglass programs whose machine code changes. "Not measurable": two runs of the same setting differed by more.
 - Why starlingmonkey-markdown is slightly slower on arm64 has not been looked into. StarlingMonkey's compiled file grows by 0.05%.
 
+## Stack arguments are read with the size they were written with (2026-12-24)
+
+`patches/cranelift-stack-arg-size.patch`, `GREENT_CRANELIFT_STACK_ARG` (`=0` turns it off), x86_64 only. A caller writes an `i32` argument that does not fit in the registers with 4 bytes, but the callee read it with 8. The CPU passes a write that is still on its way to the cache on to a later read only if the read is not larger, so the callee waited. In rust-protobuf, the function that grows a vector spent about half of its samples there on AMD (EPYC 7763 and 9V74). The same holds for return values on the stack. On x86_64, Wasm functions with about five or more integer arguments have some of them on the stack. arm64 already used the same size.
+
+Change in time against the change turned off, on GitHub's x86_64 runners (8 code layouts; 7 Intel and 13 AMD runners):
+
+| | All | Intel | AMD |
+| --- | ---: | ---: | ---: |
+| tinygo-regex | -1.12 ± 0.53% | -1.11 ± 1.11% | -1.13 ± 0.58% |
+| libsodium-keygen | -0.99 ± 0.27% | -0.17 ± 0.34% | -1.43 ± 0.32% |
+| starlingmonkey-markdown | -0.58 ± 0.29% | -0.77 ± 0.48% | -0.47 ± 0.37% |
+| rust-wasmprinter | -0.48 ± 0.16% | -0.07 ± 0.31% | -0.69 ± 0.16% |
+| dotnet-raytracer | -0.38 ± 0.10% | -0.49 ± 0.25% | -0.33 ± 0.10% |
+| rust-protobuf | -0.31 ± 0.13% | +0.12 ± 0.29% | -0.54 ± 0.09% |
+
+- Of the 29 programs, none is measurably slower. The largest increase is wat-bytecode-interp (+0.86 ± 0.40%), where two runs of the same setting differ by +0.88 ± 0.47%.
+- Compile time does not change.
+
 ## The address of a static table is part of the load (2026-12-24)
 
 `patches/cranelift-wide-sum.patch`, `GREENT_CRANELIFT_WIDE_SUM` (`=0` turns it off), x86_64 only. `TABLE[byte]` on a static table is `load(zero_extend(byte + TABLE))` in Wasm code, with a 32-bit sum. An x86_64 load can add a constant itself, but only to a 64-bit sum, and the 32-bit one could wrap around, so Cranelift used an extra instruction. When the largest value of the index is easy to see (a loaded byte or 16-bit value, a mask, a right shift, or a sum or left shift of these) and adding the constant can't wrap, the sum is now taken in 64 bits. arm64 loads can't add such a constant, and its code does not change.

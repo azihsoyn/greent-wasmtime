@@ -329,4 +329,7 @@ apply . cranelift-branch-values.patch
 # x86_64: the address of a static table indexed by a byte or another small value
 # becomes part of the load (GREENT_CRANELIFT_WIDE_SUM=0 turns it off).
 apply . cranelift-wide-sum.patch
+# x86_64: a 32-bit argument on the stack is read with 32 bits, as it was written,
+# not with 64 (GREENT_CRANELIFT_STACK_ARG=0 turns it off).
+apply . cranelift-stack-arg-size.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
