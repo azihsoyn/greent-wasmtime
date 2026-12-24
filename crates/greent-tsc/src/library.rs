@@ -245,7 +245,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// `__hash(x)`: a number from 0 up that is the same for equal keys.
-    /// Arrays and functions all have the same.
+    /// Functions all have the same.
     pub(super) fn hash(&mut self, func: &mut Func, c: &ast::CallExpr) -> R<Ty> {
         let ty = self.expr(func, &c.args[0].expr)?;
         let object = match ty {
@@ -254,6 +254,11 @@ impl<'a> Compiler<'a> {
             _ => false,
         };
         self.spec.identity |= object;
+        self.spec.array_ids |= match ty {
+            Ty::Arr(_) => true,
+            Ty::Union(u) => self.members(u).iter().any(|m| matches!(m, Ty::Arr(_))),
+            _ => false,
+        };
         match ty {
             Ty::Int => func.emit("f64.convert_i32_s\ncall $hash_num"),
             Ty::Num => func.emit("call $hash_num"),
@@ -261,6 +266,7 @@ impl<'a> Compiler<'a> {
             Ty::Str => func.emit("call $hash_str"),
             Ty::Obj(_) => func.emit("call $hash_obj"),
             Ty::Union(_) => func.emit("call $hash_any"),
+            Ty::Arr(k) if self.spec.array_ids && self.grows(k) => func.emit(&format!("call $hash_V{k}")),
             _ => func.emit("drop\ni32.const 1"),
         }
         self.hashes = true;
@@ -278,9 +284,19 @@ impl<'a> Compiler<'a> {
             let bits = self.class_bits();
             out.push_str(&HASH_OBJ.replace("BITS", &bits.to_string()).replace("CLASS", &((1u32 << bits) - 1).to_string()));
         }
+        let mut arrays = String::new();
+        if self.spec.array_ids {
+            if !self.spec.identity {
+                out.push_str("(global $identities (mut i32) (i32.const 0))\n");
+            }
+            for k in super::typed::STORES.len()..self.arrays.borrow().len() {
+                out.push_str(&HASH_ARRAY.replace("$V", &format!("$V{k}")).replace("$hash", &format!("$hash_V{k}")));
+                arrays += &format!("(if (ref.test (ref $V{k}) (local.get $v)) (then (return (call $hash_V{k} (ref.cast (ref $V{k}) (local.get $v))))))\n");
+            }
+        }
         if unions {
             let object = "(if (ref.test (ref $O) (local.get $v)) (then (return (call $hash_obj (ref.cast (ref $O) (local.get $v))))))";
-            out.push_str(&HASH_ANY.replace("OBJECT", if self.spec.identity { object } else { "" }));
+            out.push_str(&HASH_ANY.replace("OBJECT", if self.spec.identity { object } else { "" }).replace("ARRAYS", &arrays));
         }
         out
     }
@@ -292,7 +308,7 @@ impl<'a> Compiler<'a> {
             return Ok(());
         }
         func.scopes.push(HashMap::new());
-        func.emit(&format!("array.new_fixed $A{k} 0\ni32.const 0\nstruct.new $V{k}"));
+        func.emit(&format!("array.new_fixed $A{k} 0\ni32.const 0\n{}", self.new_growing(k)));
         let to = format!("{ITEMS}{}", func.label_ids);
         func.label_ids += 1;
         self.bind_local(func, &to, Ty::Arr(k));
@@ -338,7 +354,7 @@ impl<'a> Compiler<'a> {
         };
         func.emit(&format!("local.set {len}\n{zero}\nlocal.get {len}\narray.new $A{k}"));
         if self.grows(k) {
-            func.emit(&format!("local.get {len}\nstruct.new $V{k}"));
+            func.emit(&format!("local.get {len}\n{}", self.new_growing(k)));
         }
         Ok(ty)
     }
@@ -452,11 +468,25 @@ const HASH_OBJ: &str = r#"
   (i32.shr_u (local.get $h) (i32.const 1)))
 "#;
 
+const HASH_ARRAY: &str = r#"
+(func $hash (param $a (ref null $V)) (result i32)
+  (local $h i32)
+  (if (ref.is_null (local.get $a)) (then (return (i32.const 3))))
+  (local.set $h (struct.get $V 2 (local.get $a)))
+  (if (i32.eqz (local.get $h))
+    (then
+      (global.set $identities (i32.add (global.get $identities) (i32.const 0x9E3779B1)))
+      (local.set $h (i32.or (global.get $identities) (i32.const 1)))
+      (struct.set $V 2 (local.get $a) (local.get $h))))
+  (i32.shr_u (local.get $h) (i32.const 1)))
+"#;
+
 const HASH_ANY: &str = r#"
 (func $hash_any (param $v anyref) (result i32)
   (if (ref.test (ref $Num) (local.get $v)) (then (return (call $hash_num (struct.get $Num 0 (ref.cast (ref $Num) (local.get $v)))))))
   (if (ref.test (ref $S) (local.get $v)) (then (return (call $hash_str (ref.cast (ref $S) (local.get $v))))))
   (if (ref.test (ref i31) (local.get $v)) (then (return (i31.get_s (ref.cast (ref i31) (local.get $v))))))
   OBJECT
+  ARRAYS
   (i32.const 1))
 "#;

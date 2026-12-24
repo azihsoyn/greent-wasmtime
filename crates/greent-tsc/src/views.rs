@@ -43,6 +43,13 @@ impl<'a> Compiler<'a> {
             "__ownJson" => ("$v_json", self.unknown()),
             // The elements of a typed array or buffer, or itself.
             "__ownItems" => ("$v_items", self.unknown()),
+            // 1 if it holds nothing that could need a copy of its own, 2 if it
+            // has a getter or setter, 0 else.
+            "__flat" => ("$v_flat", Ty::Int),
+            // A new object or array with the same values.
+            "__copyOf" => ("$v_copy", self.unknown()),
+            // `__setAt(x, i, v)`: `v` is of the type that is there.
+            "__setAt" => ("$v_set", Ty::Void),
             _ => return Ok(None),
         };
         self.impure(func);
@@ -51,6 +58,15 @@ impl<'a> Compiler<'a> {
         self.coerce(func, c.span, unknown, ty)?;
         if let Some(i) = c.args.get(1) {
             self.operand32(func, &i.expr)?;
+        }
+        if let Some(v) = c.args.get(2) {
+            let ty = self.expr_hint(func, &v.expr, Some(unknown))?;
+            self.coerce(func, c.span, unknown, ty)?;
+        }
+        if matches!(name, "__flat" | "__copyOf" | "__setAt") {
+            self.copies = true;
+            // It looks up the arrays it has copied.
+            self.spec.array_ids = true;
         }
         self.views = true;
         func.emit(&format!("call {f}"));
@@ -217,6 +233,96 @@ impl<'a> Compiler<'a> {
             }
             out.push_str("(local.get $v))\n");
         }
+        if self.copies {
+            self.copy_funcs(&mut out, &arrays, &id);
+        }
         out
+    }
+
+    /// What `structuredClone` is made of.
+    fn copy_funcs(&self, out: &mut String, arrays: &[(usize, bool)], id: &str) {
+        let count = self.classes.len();
+        // Strings and numbers never change, and functions cannot be copied.
+        let plain = |ty: Ty| matches!(ty, Ty::Int | Ty::Num | Ty::Bool | Ty::Str | Ty::Null | Ty::Undef);
+        let of = |a: usize, grows: bool| if grows { format!("$V{a}") } else { format!("$A{a}") };
+
+        out.push_str("(func $v_flat (param $v anyref) (result i32)\n(local $id i32)\n");
+        out.push_str("(if (ref.test (ref $O) (local.get $v)) (then\n");
+        out.push_str(id);
+        Self::by_number(out, count, "(local.get $id)", &mut |c| {
+            let fields = &self.classes[c].fields;
+            let special = fields.iter().any(|(n, _)| n.starts_with("get.") || n.starts_with("set."));
+            let flat = if special { 2 } else { i32::from(fields.iter().all(|(_, t)| plain(*t))) };
+            format!("(return (i32.const {flat}))")
+        });
+        out.push_str("))\n");
+        for &(a, grows) in arrays.iter().filter(|(a, _)| !plain(self.elem(*a))) {
+            let _ = writeln!(out, "(if (ref.test (ref {}) (local.get $v)) (then (return (i32.const 0))))", of(a, grows));
+        }
+        out.push_str("(i32.const 1))\n");
+
+        for c in 0..count {
+            let n = self.cname(c);
+            let _ = write!(out, "(func $v_copy_{c} (param $o (ref ${n})) (result anyref)\n(struct.new ${n}");
+            for i in 0..=self.classes[c].fields.len() {
+                let _ = write!(out, " (struct.get ${n} {i} (local.get $o))");
+            }
+            out.push_str("))\n");
+        }
+        let all: Vec<(usize, bool)> = (0..super::typed::STORES.len()).map(|a| (a, false)).chain(arrays.iter().copied()).collect();
+        for &(a, _) in &all {
+            let t = super::typed::array_name(a);
+            let _ = writeln!(
+                out,
+                "(func $v_copy_A{a} (param $a (ref {t})) (param $n i32) (result (ref {t}))
+(local $to (ref null {t}))
+(local.set $to (array.new_default {t} (local.get $n)))
+(array.copy {t} {t} (local.get $to) (i32.const 0) (local.get $a) (i32.const 0) (local.get $n))
+(ref.as_non_null (local.get $to)))"
+            );
+        }
+        out.push_str("(func $v_copy (param $v anyref) (result anyref)\n(local $id i32)\n");
+        out.push_str("(if (ref.test (ref $O) (local.get $v)) (then\n");
+        out.push_str(id);
+        Self::by_number(out, count, "(local.get $id)", &mut |c| {
+            format!("(return (call $v_copy_{c} (ref.cast (ref ${}) (local.get $v))))", self.cname(c))
+        });
+        out.push_str("))\n");
+        for &(a, grows) in &all {
+            let t = if grows { format!("$V{a}") } else { super::typed::array_name(a) };
+            let v = format!("(ref.cast (ref {t}) (local.get $v))");
+            let copy = if grows {
+                format!("(struct.new {t} (call $v_copy_A{a} (struct.get {t} 0 {v}) (struct.get {t} 1 {v})) (struct.get {t} 1 {v}){})", if self.spec.array_ids { " (i32.const 0)" } else { "" })
+            } else {
+                format!("(call $v_copy_A{a} {v} (array.len {v}))")
+            };
+            let _ = writeln!(out, "(if (ref.test (ref {t}) (local.get $v)) (then (return {copy})))");
+        }
+        out.push_str("(local.get $v))\n");
+
+        let cast = |ty: Ty| match self.wt(ty).as_str() {
+            "anyref" => "(local.get $x)".to_string(),
+            t => format!("(ref.cast {t} (local.get $x))"),
+        };
+        let settable = |ty: Ty| !plain(ty) && !matches!(ty, Ty::Fn(_) | Ty::Void);
+        out.push_str("(func $v_set (param $v anyref) (param $i i32) (param $x anyref)\n(local $id i32)\n");
+        for &(a, grows) in arrays.iter().filter(|(a, _)| settable(self.elem(*a))) {
+            let t = of(a, grows);
+            let mut items = format!("(ref.cast (ref {t}) (local.get $v))");
+            if grows {
+                items = format!("(struct.get $V{a} 0 {items})");
+            }
+            let _ = writeln!(out, "(if (ref.test (ref {t}) (local.get $v)) (then (array.set $A{a} {items} (local.get $i) {}) (return)))", cast(self.elem(a)));
+        }
+        out.push_str(id);
+        Self::by_number(out, count, "(local.get $id)", &mut |c| {
+            let n = self.cname(c);
+            let mut inner = String::new();
+            for (i, (_, ty)) in self.classes[c].fields.iter().enumerate().filter(|(_, (_, ty))| settable(*ty)) {
+                let _ = writeln!(inner, "(if (i32.eq (local.get $i) (i32.const {i})) (then (struct.set ${n} {} (ref.cast (ref ${n}) (local.get $v)) {}) (return)))", i + 1, cast(*ty));
+            }
+            inner
+        });
+        out.push_str("unreachable)\n");
     }
 }

@@ -216,6 +216,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) 
             library: BTreeSet::new(),
             hashes: false,
             views: false,
+            copies: false,
             wanted: RefCell::new(BTreeSet::new()),
             untyped_fields: Vec::new(),
             top_vars: HashMap::new(),
@@ -296,6 +297,9 @@ struct Spec {
     made: BTreeSet<String>,
     /// Whether objects are keys of a Map or Set, so each needs a hash.
     identity: bool,
+    /// Whether arrays have a number of their own too: they are keys of a
+    /// `Map` or in a `Set`, or `structuredClone` is used.
+    array_ids: bool,
     /// The return types that the source does not give, by function.
     returns: BTreeMap<String, generics::TyKey>,
     /// The types that are found from the values stored, by name and type
@@ -397,6 +401,8 @@ struct Compiler<'a> {
     hashes: bool,
     /// Whether anything asks what an `unknown` is.
     views: bool,
+    /// Whether `structuredClone` is used.
+    copies: bool,
     /// The library's classes that types stand for (`records.rs`).
     wanted: RefCell<BTreeSet<String>>,
     /// Fields without a type, whose initializers are to be compiled to find

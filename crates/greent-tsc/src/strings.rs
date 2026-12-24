@@ -256,7 +256,7 @@ impl Compiler<'_> {
                     // No separator: the whole string, alone.
                     func.emit(&format!("array.new_fixed $A{k} 1"));
                     if self.grows(k) {
-                        func.emit(&format!("i32.const 1\nstruct.new $V{k}"));
+                        func.emit(&format!("i32.const 1\n{}", self.new_growing(k)));
                     }
                     return Ok(ty);
                 };
@@ -335,7 +335,7 @@ impl Compiler<'_> {
     fn split_fn(&self) -> String {
         let Ty::Arr(k) = self.array(Ty::Str) else { unreachable!() };
         let (result, wrap) = if self.grows(k) {
-            (format!("(ref null $V{k})"), format!("(struct.new $V{k} (local.get $a) (array.len (local.get $a)))"))
+            (format!("(ref null $V{k})"), format!("(struct.new $V{k} (local.get $a) (array.len (local.get $a)){})", if self.spec.array_ids { " (i32.const 0)" } else { "" }))
         } else {
             (format!("(ref null $A{k})"), "(local.get $a)".to_string())
         };

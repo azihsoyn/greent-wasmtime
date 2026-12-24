@@ -518,3 +518,15 @@ fn atomics_match_node() {
 fn atomics_work_between_threads() {
     run("atomics-threads");
 }
+
+/// `structuredClone`, with cycles, maps and typed arrays.
+#[test]
+fn structured_clone_matches_node() {
+    run("structured-clone");
+}
+
+/// Arrays as keys of a `Map` and in a `Set`.
+#[test]
+fn arrays_are_keys_by_identity() {
+    run("array-keys");
+}
