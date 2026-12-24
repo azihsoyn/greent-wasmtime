@@ -1964,7 +1964,7 @@ class __Inspector {
     const all = __ownItems(x);
     if (all !== x) {
       const n = __size(all);
-      if (name !== "ArrayBuffer") {
+      if (name !== "ArrayBuffer" && name !== "SharedArrayBuffer") {
         if (n === 0) return name + "(0) []";
         if (level > 2) return "[" + name + "]";
         this.indent += 2;
@@ -1973,7 +1973,7 @@ class __Inspector {
         this.indent -= 2;
         return this.joined(out.length > 6 ? this.grouped(out, n > 100, true) : out, out.length, name + "(" + n + ")", "[", "]", level);
       }
-      if (level > 2) return "[ArrayBuffer]";
+      if (level > 2) return "[" + name + "]";
       const bytes: string[] = [];
       for (let i = 0; i < n && i < 50; i++) {
         const b = __valueAt(all, i);
@@ -1982,7 +1982,7 @@ class __Inspector {
       const left = n > 50 ? " ... " + (n - 50) + " more byte" + (n > 51 ? "s" : "") : "";
       out.push("[Uint8Contents]: <" + bytes.join(" ") + left + ">");
       out.push("[byteLength]: " + n);
-      return this.joined(out, 2, "ArrayBuffer", "{", "}", level);
+      return this.joined(out, 2, name, "{", "}", level);
     }
     if (name === "WeakMap" || name === "WeakSet") return name + " { <items unknown> }";
     if (name === "Generator") return "Object [Generator] {}";
@@ -3340,13 +3340,17 @@ class ArrayBuffer {
     this.byteLength = n | 0;
   }
   use(kind: number): void {
-    if (this.kind !== 0) return;
-    this.kind = kind | 0;
-    const words = (this.byteLength + 7) >>> 3;
-    if (kind === 1) this.b1 = __I8(words * 8);
-    else if (kind === 2) this.b2 = __I16(words * 4);
-    else if (kind === 4) this.b4 = __I32(words * 2);
-    else this.b8 = __F64(words);
+    // Other threads may make their first views now.
+    __enter();
+    if (this.kind === 0) {
+      this.kind = kind | 0;
+      const words = (this.byteLength + 7) >>> 3;
+      if (kind === 1) this.b1 = __I8(words * 8);
+      else if (kind === 2) this.b2 = __I16(words * 4);
+      else if (kind === 4) this.b4 = __I32(words * 2);
+      else this.b8 = __F64(words);
+    }
+    __leave();
   }
   // Four bytes, of which the first is `w * 4`.
   word(w: number): number {
@@ -3421,6 +3425,71 @@ class ArrayBuffer {
 function __ArrayBuffer_isView(x: unknown): boolean { return x instanceof __Typed || x instanceof DataView; }
 type ArrayBufferLike = ArrayBuffer;
 type ArrayBufferView = __Typed;
+
+// Any buffer can be shared; this one says that it is.
+class SharedArrayBuffer extends ArrayBuffer {}
+
+function __word(a: Int32Array, i: number): number {
+  if (!(i >= 0 && i < a.length)) throw new RangeError("Invalid atomic access index");
+  if (a.direct !== a.length) throw new TypeError("Atomics needs the first view of the buffer to have elements of 4 bytes");
+  return a.start + Math.trunc(i);
+}
+function __Atomics_load(a: Int32Array, i: number): number { const at = __word(a, i); return __atomic("get", a.data, at); }
+function __Atomics_store(a: Int32Array, i: number, x: number): number { const at = __word(a, i); __atomic("set", a.data, at, x); return Math.trunc(x) || 0; }
+function __Atomics_add(a: Int32Array, i: number, x: number): number { const at = __word(a, i); return __atomic("add", a.data, at, x); }
+function __Atomics_sub(a: Int32Array, i: number, x: number): number { const at = __word(a, i); return __atomic("sub", a.data, at, x); }
+function __Atomics_and(a: Int32Array, i: number, x: number): number { const at = __word(a, i); return __atomic("and", a.data, at, x); }
+function __Atomics_or(a: Int32Array, i: number, x: number): number { const at = __word(a, i); return __atomic("or", a.data, at, x); }
+function __Atomics_xor(a: Int32Array, i: number, x: number): number { const at = __word(a, i); return __atomic("xor", a.data, at, x); }
+function __Atomics_exchange(a: Int32Array, i: number, x: number): number { const at = __word(a, i); return __atomic("xchg", a.data, at, x); }
+function __Atomics_compareExchange(a: Int32Array, i: number, old: number, x: number): number { const at = __word(a, i); return __atomic("cmpxchg", a.data, at, old, x); }
+function __Atomics_isLockFree(size: number): boolean { return size === 1 || size === 2 || size === 4 || size === 8; }
+
+// A thread in `Atomics.wait`.
+class __Sleeper {
+  data: __I32 | null;
+  at: number;
+  block: number = __block();
+  woken: boolean = false;
+  constructor(data: __I32 | null, at: number) { this.data = data; this.at = at; }
+}
+const __sharedStateOfWaits: __Sleeper[] = [];
+
+function __Atomics_wait(a: Int32Array, i: number, x: number, ms: number = Infinity): string {
+  const at = __word(a, i);
+  const me = new __Sleeper(a.data, at);
+  __lock(220);
+  if (__atomic("get", a.data, at) !== (x | 0)) { __unlock(220); return "not-equal"; }
+  __store32(me.block + 228, 0);
+  __sharedStateOfWaits.push(me);
+  __unlock(220);
+  const end = performance.now() + (ms !== ms ? Infinity : Math.max(ms, 0));
+  while (true) {
+    __waitFor(me.block + 228, end - performance.now());
+    __lock(220);
+    const woken = me.woken, late = !woken && performance.now() >= end;
+    if (late) __sharedStateOfWaits.splice(__sharedStateOfWaits.indexOf(me), 1);
+    __unlock(220);
+    if (woken) return "ok";
+    if (late) return "timed-out";
+  }
+}
+
+function __Atomics_notify(a: Int32Array, i: number, count: number = Infinity): number {
+  const at = __word(a, i), all = __sharedStateOfWaits;
+  let n = 0;
+  __lock(220);
+  for (let k = 0; k < all.length && n < count;) {
+    const s = all[k];
+    if (s.at !== at || s.data !== a.data) { k++; continue; }
+    all.splice(k, 1);
+    s.woken = true;
+    __wake(s.block + 228);
+    n++;
+  }
+  __unlock(220);
+  return n;
+}
 
 class DataView {
   buffer: ArrayBuffer;

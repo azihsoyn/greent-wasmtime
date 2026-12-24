@@ -141,9 +141,14 @@ for await (const v of ch) console.log(v);
 - `finally` in an async function keeps the exception in an object. A shared struct cannot hold an `exnref`, so a program with threads keeps the thrown value itself and throws it again.
 - In greent, `ref.test (shared eq)` of a shared `i31` wrongly gives 0, so `===` compares booleans apart.
 
+### `Atomics`
+
+- The operations of `Atomics` on an `Int32Array` are atomic instructions on a GC array. A `SharedArrayBuffer` is the same inside as an `ArrayBuffer`, and threads can share both.
+- `Atomics.wait` puts the thread in a list of those that wait, and waits on a word of its own memory. `Atomics.notify` wakes as many of the list as asked for, the oldest first.
+
 Not there yet:
 
-- `Atomics` and `SharedArrayBuffer`.
+- `Atomics` on anything but an `Int32Array` (a `BigInt64Array`, or a view of a buffer that was first used with elements of another size), and `Atomics.waitAsync`.
 - Finding out that all threads wait for channels or locks (a deadlock): the program does not end.
 - When two threads use the same object as a `Map` key for the first time at once, it may not be found later.
 - The standard `Worker` and `node:worker_threads`.

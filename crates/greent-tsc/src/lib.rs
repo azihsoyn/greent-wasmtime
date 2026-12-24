@@ -733,7 +733,7 @@ impl<'a> Compiler<'a> {
         if self.globals.contains_key(promises::LOOP) {
             self.effect(&mut start, &promises::run(Span::default()))?;
         }
-        let thread = if self.threaded() {
+        let thread = if self.starts_threads() {
             let vars: Vec<&'a ast::VarDecl> = stmts.iter().filter_map(|s| if let ast::Stmt::Decl(ast::Decl::Var(v)) = s { Some(&**v) } else { None }).collect();
             Some(self.thread_main(&vars)?)
         } else {
@@ -821,7 +821,7 @@ impl<'a> Compiler<'a> {
             out.insert_str(0, promises::SLEEP_IMPORT);
             out.push_str(promises::SLEEP);
         }
-        if thread.is_some() {
+        if self.threaded() {
             (types, out) = threads::share(&types, &out);
         }
         let mut out = format!("(module\n{types}{out}");
