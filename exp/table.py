@@ -1,10 +1,10 @@
-"""Sightglass: jumps pass by a branch whose outcome is known, over 8 code layouts, of which 0 is what greent makes
+"""Sightglass: a sum that can't wrap becomes part of an address, over 8 code layouts, of which 0 is what greent makes
 (all code moved, and each function moved by its own amount)."""
 import filecmp, json, math, os, random, statistics as st, subprocess, tempfile, time
 G, SG = os.environ["SGBIN"], os.environ["SIGHTGLASS"] + "/benchmarks/"
 MODEL = subprocess.run("lscpu | grep 'Model name'", shell=True, capture_output=True, text=True).stdout
 CPU = {"SG_CPU": "neoverse_n2"} if "N2" in MODEL else {"SG_CPU": "neoverse_v3"} if "V3" in MODEL else {}
-on = lambda x: {**CPU, "GREENT_CRANELIFT_KNOWN_BRANCH": str(x)}
+on = lambda x: {**CPU, "GREENT_CRANELIFT_WIDE_SUM": str(x)}
 V = {"off": on(0), "off again": on(0), "on": on(1)}
 # These use tail calls, which the runner does not enable with LLVM.
 NO_LLVM = ("ocaml", "hoot")
