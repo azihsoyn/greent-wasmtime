@@ -188,32 +188,20 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-24.04-arm, shard: 1, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
-          - { os: ubuntu-24.04-arm, shard: 2, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
-          - { os: ubuntu-24.04-arm, shard: 3, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
-          - { os: ubuntu-24.04-arm, shard: 4, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
-          - { os: ubuntu-24.04-arm, shard: 5, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
-          - { os: ubuntu-24.04-arm, shard: 6, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
-          - { os: ubuntu-24.04-arm, shard: 7, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
-          - { os: ubuntu-24.04-arm, shard: 8, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
-          - { os: ubuntu-24.04-arm, shard: 9, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
-          - { os: ubuntu-24.04-arm, shard: 10, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
-          - { os: ubuntu-24.04-arm, shard: 11, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
-          - { os: ubuntu-24.04-arm, shard: 12, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
-          - { os: ubuntu-24.04-arm, shard: 13, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
-          - { os: ubuntu-24.04-arm, shard: 14, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
-          - { os: ubuntu-24.04-arm, shard: 15, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
-          - { os: ubuntu-24.04-arm, shard: 16, wasi_sdk: arm64-linux, wasi_sdk_sha256: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
-          - { os: ubuntu-24.04-arm, shard: 17 }
-          - { os: ubuntu-24.04-arm, shard: 18 }
-          - { os: ubuntu-24.04-arm, shard: 19 }
-          - { os: ubuntu-24.04-arm, shard: 20 }
-          - { os: ubuntu-24.04, shard: 21 }
-          - { os: ubuntu-24.04, shard: 22 }
-          - { os: ubuntu-24.04, shard: 23 }
-          - { os: ubuntu-24.04, shard: 24 }
-          - { os: ubuntu-24.04, shard: 25 }
-          - { os: ubuntu-24.04, shard: 26 }
+          - { os: ubuntu-24.04, shard: 1 }
+          - { os: ubuntu-24.04, shard: 2 }
+          - { os: ubuntu-24.04, shard: 3 }
+          - { os: ubuntu-24.04, shard: 4 }
+          - { os: ubuntu-24.04, shard: 5 }
+          - { os: ubuntu-24.04, shard: 6 }
+          - { os: ubuntu-24.04, shard: 7 }
+          - { os: ubuntu-24.04, shard: 8 }
+          - { os: ubuntu-24.04, shard: 9 }
+          - { os: ubuntu-24.04, shard: 10 }
+          - { os: ubuntu-24.04, shard: 11 }
+          - { os: ubuntu-24.04, shard: 12 }
+          - { os: ubuntu-24.04, shard: 13 }
+          - { os: ubuntu-24.04, shard: 14 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 340
     env:
@@ -249,15 +237,17 @@ jobs:
         run: |
           git submodule update --init --depth 1 vendor/wasmtime-src
           # The vendored code on main, then the measurement patch.
-          git -C vendor/wasmtime-src fetch -q --depth 1 origin 9ff501f8017d82fa79b69873ea6e70e41f4d931b
-          git -C vendor/wasmtime-src checkout -q 9ff501f8017d82fa79b69873ea6e70e41f4d931b
+          git -C vendor/wasmtime-src fetch -q --depth 1 origin f01228ec9841b2d0d251ea098691a258a88ed324
+          git -C vendor/wasmtime-src checkout -q f01228ec9841b2d0d251ea098691a258a88ed324
           git -C vendor/wasmtime-src apply ../../exp/gap-fit.patch
-          git -C vendor/wasmtime-src apply ../../exp/branch-values.patch
 
       - name: Build the runners
         if: steps.cpu.outputs.v3 == 'true'
         run: |
           (cd exp/sg && cargo build --release --locked)
+
+      - name: Wasmer
+        run: bash exp/wasmer/setup.sh
 
       - name: Measure Sightglass
         if: steps.cpu.outputs.v3 == 'true'
@@ -266,4 +256,4 @@ jobs:
           set -o pipefail
           git clone -q https://github.com/bytecodealliance/sightglass.git "$RUNNER_TEMP/sightglass"
           git -C "$RUNNER_TEMP/sightglass" checkout -q f0d2040f4b1c521be5b763241f5c3b1146efff97
-          SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass" LAYOUTS=8 ROUNDS=5 python3 exp/table.py | tee -a "$GITHUB_STEP_SUMMARY"
+          SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass" ROUNDS=60 taskset -c 1 python3 exp/measure.py | tee -a "$GITHUB_STEP_SUMMARY"
