@@ -34,6 +34,16 @@ impl<'a> Compiler<'a> {
             self.test_any(func, &[record]);
             return Ok(Some(Ty::Bool));
         }
+        if name == "__arrayLike" {
+            // What a method borrowed from `Array.prototype` works on.
+            let of = &c.args[0].expr;
+            let ty = self.type_aside(func, of)?;
+            if matches!(ty, Ty::Arr(_)) {
+                return self.expr(func, of).map(Some);
+            }
+            let ty = self.expr(func, of)?;
+            return self.library_call(func, c.span, "__arrayLikeOf", ty, Vec::new(), None).map(Some);
+        }
         let (f, ret) = match name {
             // 0 null, 1 undefined, 2 a boolean, 3 a number, 4 a string,
             // 5 a function, 6 an array or tuple, 7 any other object.

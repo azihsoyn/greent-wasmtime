@@ -1205,3 +1205,9 @@ fn to_int32_matches_node() {
 fn js_regexp_properties_matches_node() {
     run_file("js-regexp-properties", "js");
 }
+
+/// Methods of arrays called on strings, `arguments` and other objects.
+#[test]
+fn js_array_like_matches_node() {
+    run_file("js-array-like", "js");
+}

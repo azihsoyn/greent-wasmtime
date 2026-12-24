@@ -3193,6 +3193,21 @@ function __listOf(x: unknown, name: string): unknown[] {
   if (__kind(x) !== 6) throw new TypeError(name + " is not a function");
   return x as unknown[];
 }
+// What the methods of arrays see in `x`: `Array.prototype.map.call(x, f)`.
+function __arrayLikeOf(x: unknown): any {
+  if (typeof x === "string") return x.split("");
+  const kind = __kind(x);
+  if (kind < 2) throw new TypeError("Array.prototype method called on null or undefined");
+  if (kind === 6) return x;
+  // A match, or a typed array, of which `map` and `slice` give arrays here.
+  const items = __typeName(x) === "RegExpMatchArray" ? __fieldOf(x, "items") : __ownItems(x);
+  if (__kind(items) === 6) return items;
+  const out: unknown[] = [];
+  if (kind < 5) return out;
+  const n = __valueToNumber(__property(x, "length"));
+  for (let i = 0; i < n; i++) out.push(__property(x, "" + i));
+  return out;
+}
 function __stringOf(x: unknown, name: string): string {
   if (typeof x !== "string") throw new TypeError(name + " is not a function");
   return x;
