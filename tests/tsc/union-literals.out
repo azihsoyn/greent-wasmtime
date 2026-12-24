@@ -1,0 +1,11 @@
+1add2 { k: 'add', a: 1, b: 2 }
+3sub4 { k: 'sub', a: 3, b: 4 }
+5*6 { k: 'mul', a: 5, b: 6 }
+-7
+8
+1*2
+1*3 { k: 'mul', a: 1, b: 3 }
+-9 { k: 'neg', a: 9 }
+2sub2 { k: 'sub', a: 2, b: 2 }
+6 { k: 'id', a: 6 }
+{ ok: true, v: 1 } { ok: false, e: 'x' }

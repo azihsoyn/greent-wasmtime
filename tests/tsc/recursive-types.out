@@ -1,0 +1,10 @@
+2 {
+  k: 'add',
+  parts: [ { k: 'lit', v: 1 }, { k: 'if', test: [Object], then: null } ]
+} {"k":"add","parts":[{"k":"lit","v":1},{"k":"if","test":{"of":{"k":"lit","v":2}},"then":null}]}
+{ b: { a: { b: null, n: 2 } }, n: 1 } { b: null, n: 2 }
+3 {"a":[1,"x",null,{"b":true}],"c":2}
+3
+[ 1, 2, 3, 4, 5 ]
+3 { v: 2, next: { v: 1, next: { v: 0, next: null } } }
+2

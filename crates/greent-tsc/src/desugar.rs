@@ -545,6 +545,7 @@ impl Visit for Never {
 
 impl VisitMut for File {
     fn visit_mut_module(&mut self, m: &mut ast::Module) {
+        super::cycles::rewrite(m);
         m.visit_with(&mut self.never);
         // `const f = (x: A): R => ...` at the top is a function like others.
         for item in &mut m.body {
@@ -599,6 +600,16 @@ impl VisitMut for File {
                 item => item.visit_mut_with(self),
             }
         }
+    }
+
+    // `const rest: never = x` holds what no type is left for, if anything.
+    fn visit_mut_binding_ident(&mut self, b: &mut ast::BindingIdent) {
+        if let Some(ast::TsType::TsKeywordType(k)) = b.type_ann.as_deref_mut().map(|t| &mut *t.type_ann) {
+            if k.kind == ast::TsKeywordTypeKind::TsNeverKeyword {
+                k.kind = ast::TsKeywordTypeKind::TsUnknownKeyword;
+            }
+        }
+        b.visit_mut_children_with(self);
     }
 
     fn visit_mut_stmts(&mut self, stmts: &mut Vec<ast::Stmt>) {
@@ -702,6 +713,17 @@ impl VisitMut for File {
     }
 
     fn visit_mut_var_decl(&mut self, v: &mut ast::VarDecl) {
+        // The type of the value is not what `never` says, so it is anything.
+        for d in &mut v.decls {
+            if let (ast::Pat::Ident(b), Some(init)) = (&d.name, &mut d.init) {
+                if matches!(&b.type_ann, Some(t) if matches!(&*t.type_ann, ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsNeverKeyword)) {
+                    let span = init.span();
+                    let expr = std::mem::replace(init, Box::new(undefined(span)));
+                    let any = Box::new(keyword(ast::TsKeywordTypeKind::TsAnyKeyword, span));
+                    **init = ast::Expr::TsAs(ast::TsAsExpr { span, expr, type_ann: any });
+                }
+            }
+        }
         v.visit_mut_children_with(self);
         if v.decls.iter().all(|d| matches!(d.name, ast::Pat::Ident(_))) {
             return;

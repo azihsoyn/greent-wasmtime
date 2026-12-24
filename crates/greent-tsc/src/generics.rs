@@ -40,6 +40,14 @@ pub(super) struct Snapshot {
     fn_table: usize,
 }
 
+/// `Box` in `Box<T>`.
+fn generic_name(t: &ast::TsType) -> Option<&str> {
+    match super::strip_ts(t) {
+        ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::Ident(i), type_params: Some(_), .. }) => Some(&i.sym),
+        _ => None,
+    }
+}
+
 impl<'a> Compiler<'a> {
     pub(super) fn snapshot(&self) -> Snapshot {
         Snapshot { lifted: self.lifted.len(), closure_types: self.closure_types.len(), fn_table: self.fn_table.len() }
@@ -610,6 +618,36 @@ impl<'a> Compiler<'a> {
                     t => t,
                 };
                 self.unify(&u.types[0], got, tps, env);
+            }
+            // `A<T> | B<T> | T | null`: each member for what it can be.
+            (ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u)), got)
+                if matches!(got, Ty::Union(_)) || u.types.iter().filter(|t| generic_name(t).is_some()).count() > 1 =>
+            {
+                use ast::TsKeywordTypeKind as K;
+                let mut left = if let Ty::Union(m) = got { self.members(m) } else { vec![got] };
+                let mut own = None;
+                for t in &u.types {
+                    let takes = |m: &Ty| match super::strip_ts(t) {
+                        ast::TsType::TsKeywordType(k) => matches!(
+                            (k.kind, m),
+                            (K::TsNullKeyword, Ty::Null)
+                                | (K::TsUndefinedKeyword, Ty::Undef)
+                                | (K::TsNumberKeyword, Ty::Num | Ty::Int)
+                                | (K::TsStringKeyword, Ty::Str)
+                                | (K::TsBooleanKeyword, Ty::Bool)
+                        ),
+                        ast::TsType::TsArrayType(_) => matches!(m, Ty::Arr(_)),
+                        t => matches!((generic_name(t), m), (Some(n), Ty::Obj(c)) if matches!(&self.classes[*c].generic, Some((g, _)) if *g == *n)),
+                    };
+                    if let Some(i) = left.iter().position(takes) {
+                        self.unify(t, left.remove(i), tps, env);
+                    } else if matches!(super::strip_ts(t), ast::TsType::TsTypeRef(r) if r.type_params.is_none() && matches!(&r.type_name, ast::TsEntityName::Ident(i) if tps.iter().any(|p| *p == *i.sym))) {
+                        own = Some(t);
+                    }
+                }
+                if let (Some(t), false) = (own, left.is_empty()) {
+                    self.unify(t, self.union_of(left), tps, env);
+                }
             }
             // `Node<T> | null` for a `Node<number>`.
             (ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u)), got @ (Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_))) => {
