@@ -214,7 +214,12 @@ impl<'a> Compiler<'a> {
         let (false, Ty::Union(_) | Ty::Obj(_), Some(key)) = (raw, ty, key) else { return ty };
         match func.narrowed(key) {
             Some(t) => {
-                self.from_union(func, t);
+                // An `unknown` can be a record where `t` is an object type.
+                if self.is_unknown(ty) && !matches!(t, Ty::Obj(c) if self.classes[c].object.is_none()) {
+                    self.take(func, t);
+                } else {
+                    self.from_union(func, t);
+                }
                 t
             }
             None => ty,
@@ -357,9 +362,14 @@ impl<'a> Compiler<'a> {
             }
             ast::Expr::Call(c) if super::is_member(&c.callee, "Array", "isArray") && c.args.len() == 1 && func.binding("Array").is_none() => {
                 let keep = |m: Ty| matches!(m, Ty::Arr(_)) != negate;
+                if let Some((key, now)) = self.known_path(func, so_far, &c.args[0].expr).filter(|(_, t)| self.is_unknown(*t)) {
+                    return if negate { Vec::new() } else { vec![(key, if now == Ty::Any { now } else { self.array(self.unknown()) })] };
+                }
                 let found = self.kept(func, &c.args[0].expr, so_far, &keep);
-                // Of `unknown`, not which array it is.
-                found.filter(|(_, kept)| !kept.contains(&Ty::Any) && !kept.is_empty()).map(|(key, kept)| (key, self.union_of(kept))).into_iter().collect()
+                found.map(|(key, kept)| (key, self.union_of(kept))).into_iter().collect()
+            }
+            ast::Expr::Call(c) if self.guard_narrowing(func, c, negate, |x| self.known_path(func, so_far, x)).is_some() => {
+                self.guard_narrowing(func, c, negate, |x| self.known_path(func, so_far, x)).into_iter().collect()
             }
             // A value as a condition: `null` and `undefined` are false, objects true.
             x => {
@@ -371,6 +381,13 @@ impl<'a> Compiler<'a> {
                 self.kept(func, x, so_far, &keep).map(|(key, kept)| (key, self.union_of(kept))).into_iter().collect()
             }
         }
+    }
+
+    /// The key of `x`, and its type here.
+    fn known_path(&self, func: &Func, so_far: &[(String, Ty)], x: &ast::Expr) -> Option<(String, Ty)> {
+        let (key, declared) = self.path_after(func, so_far, x)?;
+        let now = known(func, so_far, &key).unwrap_or(declared);
+        Some((key, now))
     }
 
     /// `x instanceof C`: each type that `x` can have, if it is a `C`, or else
