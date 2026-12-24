@@ -316,4 +316,10 @@ apply . wasmtime-shared-abstract-refs.patch
 # which the CPU could start their instructions (GREENT_CRANELIFT_START_ORDER=0
 # turns it off).
 apply . wasmtime-start-order.patch
+# A br_table with 64 or more entries whose index comes from a byte gets an entry
+# for each of the 256 bytes, and no bounds check (GREENT_CRANELIFT_FULL_TABLE=0
+# turns it off).
+apply . wasmtime-full-table.patch
+# Winch, which shares the jump table instruction, keeps its bounds check.
+apply . winch-table-check.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"

@@ -1,0 +1,575 @@
+diff --git a/cranelift/codegen/src/isa/aarch64/inst.isle b/cranelift/codegen/src/isa/aarch64/inst.isle
+index a8f6b188..dec73d7c 100644
+--- a/cranelift/codegen/src/isa/aarch64/inst.isle
++++ b/cranelift/codegen/src/isa/aarch64/inst.isle
+@@ -1032,7 +1032,9 @@
+         (targets BoxVecMachLabel)
+         (ridx Reg)
+         (rtmp1 WritableReg)
+-        (rtmp2 WritableReg))
++        (rtmp2 WritableReg)
++        ;; greent patch: whether the index can be outside of the table.
++        (check bool))
+ 
+        ;; Load an inline symbol reference.
+        (LoadExtNameGot
+@@ -5912,7 +5914,15 @@
+       (let ((rtmp1 WritableReg (temp_writable_reg $I64))
+             (rtmp2 WritableReg (temp_writable_reg $I64)))
+        (ConsumesFlags.ConsumesFlagsSideEffect
+-        (MInst.JTSequence default targets ridx rtmp1 rtmp2))))
++        (MInst.JTSequence default targets ridx rtmp1 rtmp2 true))))
++
++;; greent patch: the same for an index that is always in the table.
++(decl jt_sequence_unchecked (Reg MachLabel BoxVecMachLabel) SideEffectNoResult)
++(rule (jt_sequence_unchecked ridx default targets)
++      (let ((rtmp1 WritableReg (temp_writable_reg $I64))
++            (rtmp2 WritableReg (temp_writable_reg $I64)))
++       (SideEffectNoResult.Inst
++        (MInst.JTSequence default targets ridx rtmp1 rtmp2 false))))
+ 
+ ;; Helpers for emitting `MInst.CondBr` instructions.
+ ;; Chainable helper terms: handled via chaining (inlined into specified
+diff --git a/cranelift/codegen/src/isa/aarch64/inst/emit.rs b/cranelift/codegen/src/isa/aarch64/inst/emit.rs
+index 8b807cb3..3163715d 100644
+--- a/cranelift/codegen/src/isa/aarch64/inst/emit.rs
++++ b/cranelift/codegen/src/isa/aarch64/inst/emit.rs
+@@ -815,42 +815,45 @@ impl Inst {
+             rtmp2,
+             default,
+             ref targets,
+-            ..
++            check,
+         } = self
+         else {
+             unreachable!()
+         };
+-        // The default target is stored as the last entry in the
+-        // jump table (at index `targets.len()`), and we clamp the
+-        // index to that entry when it is out of bounds. This avoids
+-        // any conditional branch to the default target: such a
+-        // branch would have limited range, and the inline jump
+-        // table that follows it can be arbitrarily large.
+-        //
+-        // The flags are set by a prior comparison of `ridx` against
+-        // `targets.len()`; "lo" (unsigned less-than) means in-bounds.
+-        let default_index = u64::try_from(targets.len()).unwrap();
+-        for inst in Inst::load_constant(rtmp2, default_index) {
++        if check {
++            // The default target is stored as the last entry in the
++            // jump table (at index `targets.len()`), and we clamp the
++            // index to that entry when it is out of bounds. This avoids
++            // any conditional branch to the default target: such a
++            // branch would have limited range, and the inline jump
++            // table that follows it can be arbitrarily large.
++            //
++            // The flags are set by a prior comparison of `ridx` against
++            // `targets.len()`; "lo" (unsigned less-than) means in-bounds.
++            let default_index = u64::try_from(targets.len()).unwrap();
++            for inst in Inst::load_constant(rtmp2, default_index) {
++                inst.emit(sink, emit_info, state);
++            }
++            // Clamp the index: in-bounds indices are kept, and
++            // out-of-bounds indices select the default entry. This is
++            // also the Spectre mitigation, since there is no
++            // conditional branch to mispredict.
++            let inst = Inst::CSel {
++                rd: rtmp2,
++                cond: Cond::Lo,
++                rn: ridx,
++                rm: rtmp2.to_reg(),
++            };
+             inst.emit(sink, emit_info, state);
++            // Prevent any data value speculation if spectre mitigations are
++            // enabled.
++            if emit_info.flags.enable_table_access_spectre_mitigation()
++                && emit_info.isa_flags.use_csdb()
++            {
++                Inst::Csdb.emit(sink, emit_info, state);
++            }
+         }
+-        // Clamp the index: in-bounds indices are kept, and
+-        // out-of-bounds indices select the default entry. This is
+-        // also the Spectre mitigation, since there is no
+-        // conditional branch to mispredict.
+-        let inst = Inst::CSel {
+-            rd: rtmp2,
+-            cond: Cond::Lo,
+-            rn: ridx,
+-            rm: rtmp2.to_reg(),
+-        };
+-        inst.emit(sink, emit_info, state);
+-        // Prevent any data value speculation if spectre mitigations are
+-        // enabled.
+-        if emit_info.flags.enable_table_access_spectre_mitigation()
+-            && emit_info.isa_flags.use_csdb()
+-        {
+-            Inst::Csdb.emit(sink, emit_info, state);
+-        }
++        let index = if check { rtmp2.to_reg() } else { ridx };
+ 
+         // Load address of jump table: the inline one, four instructions
+         // ahead, or a shared one emitted earlier.
+@@ -867,7 +870,7 @@ impl Inst {
+             rd: rtmp2,
+             mem: AMode::reg_plus_reg_scaled_extended(
+                 rtmp1.to_reg(),
+-                rtmp2.to_reg(),
++                index,
+                 ExtendOp::UXTW,
+             ),
+             flags: MemFlagsData::trusted(),
+diff --git a/cranelift/codegen/src/isa/aarch64/inst/mod.rs b/cranelift/codegen/src/isa/aarch64/inst/mod.rs
+index 2477b357..392c6cf1 100644
+--- a/cranelift/codegen/src/isa/aarch64/inst/mod.rs
++++ b/cranelift/codegen/src/isa/aarch64/inst/mod.rs
+@@ -3088,13 +3088,23 @@ impl Inst {
+                 ridx,
+                 rtmp1,
+                 rtmp2,
+-                ..
++                check,
+             } => {
+                 let ridx = pretty_print_reg(ridx);
+                 let rtmp1 = pretty_print_reg(rtmp1.to_reg());
+                 let rtmp2 = pretty_print_reg(rtmp2.to_reg());
+                 let default_target = BranchTarget::Label(default).pretty_print(0);
+                 let num_targets = targets.len();
++                if !check {
++                    return format!(
++                        "adr {rtmp1}, pc+16 ; \
++                         ldrsw {rtmp2}, [{rtmp1}, {ridx}, uxtw #2] ; \
++                         add {rtmp1}, {rtmp1}, {rtmp2} ; \
++                         br {rtmp1} ; \
++                         jt_entries {targets:?} ; \
++                         default {default_target}"
++                    );
++                }
+                 format!(
+                     "mov {rtmp2}, #{num_targets} ; \
+                      csel {rtmp2}, {ridx}, {rtmp2}, lo ; \
+diff --git a/cranelift/codegen/src/isa/aarch64/lower.isle b/cranelift/codegen/src/isa/aarch64/lower.isle
+index 3e06f301..10bb4c14 100644
+--- a/cranelift/codegen/src/isa/aarch64/lower.isle
++++ b/cranelift/codegen/src/isa/aarch64/lower.isle
+@@ -3661,6 +3661,13 @@
+             (ridx Reg (put_in_reg_zext32 idx)))
+        (br_table_impl jt_size ridx default targets)))
+ 
++;; greent patch: no bounds check for an index that comes from a byte.
++(rule 1 (lower_branch (br_table idx _) targets @ (jump_table_targets default _))
++      (if-let byte (full_table_index idx targets))
++      (let ((full BoxVecMachLabel (full_table_targets idx targets))
++            (_ InstOutput (side_effect (emit_island (targets_jt_space full)))))
++        (emit_side_effect (jt_sequence_unchecked (put_in_reg_zext32 byte) default full))))
++
+ ;; Rules for `get_exception_handler_address` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+ 
+ (rule (lower (get_exception_handler_address _ block (u64_from_imm64 idx)))
+diff --git a/cranelift/codegen/src/isa/x64/lower.isle b/cranelift/codegen/src/isa/x64/lower.isle
+index 6cb20796..c20f1197 100644
+--- a/cranelift/codegen/src/isa/x64/lower.isle
++++ b/cranelift/codegen/src/isa/x64/lower.isle
+@@ -3877,6 +3877,14 @@
+               (cmove ty (CC.B) idx_reg size_reg))))
+       (emit_side_effect (jmp_table_seq ty clamped_idx default_target jt_targets))))
+ 
++;; greent patch: no bounds check for an index that comes from a byte.
++(rule 1 (lower_branch (br_table idx _) targets @ (jump_table_targets default_target _))
++      (if-let byte (full_table_index idx targets))
++      (emit_side_effect (jmp_table_seq $I32
++                          (extend_to_gpr byte $I64 (ExtendKind.Zero))
++                          default_target
++                          (full_table_targets idx targets))))
++
+ ;; Rules for `select_spectre_guard` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+ 
+ (rule (lower (select_spectre_guard _ cond x y))
+diff --git a/cranelift/codegen/src/machinst/full_table.rs b/cranelift/codegen/src/machinst/full_table.rs
+new file mode 100644
+index 00000000..bf37137f
+--- /dev/null
++++ b/cranelift/codegen/src/machinst/full_table.rs
+@@ -0,0 +1,89 @@
++//! greent patch (on unless `GREENT_CRANELIFT_FULL_TABLE=0`): a `br_table` whose
++//! index is a byte, or a byte plus or minus a constant, as in most interpreters,
++//! gets a table with an entry for each of the 256 bytes, and the byte is the
++//! index. Nothing is left to check: no byte is outside of the table, not even
++//! when the CPU speculates.
++
++use crate::ir::{DataFlowGraph, InstructionData, Opcode, Value, types};
++use crate::machinst::MachLabel;
++use alloc::vec::Vec;
++
++const BYTES: usize = 256;
++
++/// Smaller tables would grow by more than this many times.
++const MAX_GROWTH: usize = 4;
++
++/// The byte that an index comes from, and what is added to it, for a table of
++/// `len` targets without the default one.
++pub(crate) fn index(dfg: &DataFlowGraph, idx: Value, len: usize) -> Option<(Value, u32)> {
++    if len * MAX_GROWTH < BYTES || dfg.value_type(idx) != types::I32 || !enabled() {
++        return None;
++    }
++    let inst = dfg.value_def(idx).inst()?;
++    let (value, add) = match dfg.insts[inst] {
++        InstructionData::Binary {
++            opcode: Opcode::Iadd,
++            args: [x, y],
++        } => match (constant(dfg, x), constant(dfg, y)) {
++            (_, Some(c)) => (x, c),
++            (Some(c), _) => (y, c),
++            _ => return None,
++        },
++        InstructionData::Binary {
++            opcode: Opcode::Isub,
++            args: [x, y],
++        } => (x, constant(dfg, y)?.wrapping_neg()),
++        _ => (idx, 0),
++    };
++    is_byte(dfg, value).then_some((value, add))
++}
++
++/// The targets for the bytes; `slice` starts with the default one.
++pub(crate) fn targets(slice: &[MachLabel], add: u32) -> Vec<MachLabel> {
++    (0..BYTES as u32)
++        .map(|byte| {
++            let i = byte.wrapping_add(add) as usize;
++            *slice[1..].get(i).unwrap_or(&slice[0])
++        })
++        .collect()
++}
++
++fn constant(dfg: &DataFlowGraph, v: Value) -> Option<u32> {
++    match dfg.insts[dfg.value_def(v).inst()?] {
++        InstructionData::UnaryImm {
++            opcode: Opcode::Iconst,
++            imm,
++        } => Some(imm.bits() as u32),
++        _ => None,
++    }
++}
++
++fn is_byte(dfg: &DataFlowGraph, v: Value) -> bool {
++    let Some(inst) = dfg.value_def(v).inst() else {
++        return false;
++    };
++    match dfg.insts[inst] {
++        InstructionData::Binary {
++            opcode: Opcode::Band,
++            args,
++        } => args
++            .iter()
++            .any(|&x| constant(dfg, x).is_some_and(|c| c < BYTES as u32)),
++        InstructionData::Unary {
++            opcode: Opcode::Uextend,
++            arg,
++        } => dfg.value_type(arg) == types::I8,
++        _ => dfg.insts[inst].opcode() == Opcode::Uload8,
++    }
++}
++
++#[cfg(feature = "std")]
++fn enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_FULL_TABLE").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn enabled() -> bool {
++    true
++}
+diff --git a/cranelift/codegen/src/machinst/isle.rs b/cranelift/codegen/src/machinst/isle.rs
+index 4965162f..f110b89c 100644
+--- a/cranelift/codegen/src/machinst/isle.rs
++++ b/cranelift/codegen/src/machinst/isle.rs
+@@ -830,6 +830,18 @@ macro_rules! isle_lower_prelude_methods {
+             targets.len() as u32
+         }
+ 
++        fn full_table_index(&mut self, idx: Value, targets: &MachLabelSlice) -> Option<Value> {
++            $crate::machinst::full_table::index(self.lower_ctx.dfg(), idx, targets.len() - 1)
++                .map(|(value, _)| value)
++        }
++
++        fn full_table_targets(&mut self, idx: Value, targets: &MachLabelSlice) -> BoxVecMachLabel {
++            let n = targets.len() - 1;
++            let (_, add) =
++                $crate::machinst::full_table::index(self.lower_ctx.dfg(), idx, n).unwrap();
++            alloc::boxed::Box::new($crate::machinst::full_table::targets(targets, add))
++        }
++
+         fn value_is_unused(&mut self, val: Value) -> bool {
+             self.lower_ctx.value_is_unused(val)
+         }
+diff --git a/cranelift/codegen/src/machinst/mod.rs b/cranelift/codegen/src/machinst/mod.rs
+index f45f4a01..5bde07f6 100644
+--- a/cranelift/codegen/src/machinst/mod.rs
++++ b/cranelift/codegen/src/machinst/mod.rs
+@@ -274,6 +274,7 @@ pub mod isle;
+ 
+ pub mod lower;
+ pub use lower::*;
++pub(crate) mod full_table;
+ mod rename_moves;
+ mod slot_copies;
+ pub mod vcode;
+diff --git a/cranelift/codegen/src/prelude_lower.isle b/cranelift/codegen/src/prelude_lower.isle
+index b13bb6f9..57541ddb 100644
+--- a/cranelift/codegen/src/prelude_lower.isle
++++ b/cranelift/codegen/src/prelude_lower.isle
+@@ -241,6 +241,14 @@
+ (decl jump_table_size (BoxVecMachLabel) u32)
+ (extern constructor jump_table_size jump_table_size)
+ 
++;; greent patch: when the index of a `br_table` is computed from a byte, a value
++;; that can be the index of a table with a target for every byte, which needs no
++;; bounds check. `full_table_targets` is that table.
++(decl pure partial full_table_index (Value MachLabelSlice) Value)
++(extern constructor full_table_index full_table_index)
++(decl full_table_targets (Value MachLabelSlice) BoxVecMachLabel)
++(extern constructor full_table_targets full_table_targets)
++
+ ;;;; Helper Clif Extractors ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+ 
+ ;; Extractor to get a `ValueSlice` out of a `ValueList`.
+diff --git a/cranelift/filetests/filetests/runtests/br_table-byte.clif b/cranelift/filetests/filetests/runtests/br_table-byte.clif
+new file mode 100644
+index 00000000..d267d75c
+--- /dev/null
++++ b/cranelift/filetests/filetests/runtests/br_table-byte.clif
+@@ -0,0 +1,233 @@
++; greent patch: a `br_table` on a byte needs no bounds check.
++test interpret
++test run
++set opt_level=speed
++target aarch64
++target x86_64
++
++function %byte(i8) -> i32 {
++block0(v0: i8):
++    v9 = uextend.i32 v0
++    br_table v9, block5, [block3, block3, block1, block4, block2, block1, block2, block1, block3, block4, block2, block4, block1, block2, block1, block2, block4, block3, block2, block4, block2, block1, block2, block4, block2, block2, block1, block1, block2, block2, block2, block2, block3, block3, block2, block2, block2, block2, block4, block3, block1, block3, block4, block2, block2, block3, block1, block3, block3, block1, block3, block1, block3, block3, block3, block4, block3, block2, block4, block4, block2, block1, block3, block1, block3, block4, block1, block4, block3, block4, block1, block4, block1, block2, block2, block1, block2, block4, block3, block3, block3, block4, block1, block3, block3, block1, block4, block1, block2, block3, block3, block2, block3, block3, block1, block3, block3, block3, block2, block1, block2, block3, block4, block2, block1, block1, block4, block1, block2, block3, block3, block4, block4, block2, block1, block1, block4, block3, block2, block2, block2, block4, block1, block2, block4, block3, block2, block1, block4, block3, block2, block4, block2, block4, block4, block3, block4, block3, block3, block4, block4, block2, block1, block4, block2, block4, block3, block2, block1, block4, block3, block3, block1, block3, block1, block3, block3, block3, block4, block3, block3, block3, block2, block1, block4, block3, block3, block3, block4, block3, block3, block3, block3, block3, block4, block3, block2, block4, block3, block3, block2, block2, block2, block3, block4, block3, block1, block4, block2, block4, block3, block3, block1, block2, block2, block4, block2, block2, block2, block1]
++block1:
++    v20 = iconst.i32 10
++    return v20
++block2:
++    v21 = iconst.i32 11
++    return v21
++block3:
++    v22 = iconst.i32 12
++    return v22
++block4:
++    v23 = iconst.i32 13
++    return v23
++block5:
++    v24 = iconst.i32 14
++    return v24
++}
++; run: %byte(0) == 12
++; run: %byte(1) == 12
++; run: %byte(127) == 10
++; run: %byte(-128) == 13
++; run: %byte(-57) == 10
++; run: %byte(-56) == 14
++; run: %byte(-55) == 14
++; run: %byte(-2) == 14
++; run: %byte(-1) == 14
++
++function %minus(i8) -> i32 {
++block0(v0: i8):
++    v1 = uextend.i32 v0
++    v2 = iconst.i32 48
++    v9 = isub v1, v2
++    br_table v9, block5, [block4, block2, block2, block1, block2, block1, block3, block2, block4, block2, block1, block4, block4, block3, block4, block1, block2, block2, block3, block1, block3, block4, block3, block4, block1, block3, block1, block3, block1, block3, block3, block3, block3, block2, block4, block4, block3, block4, block2, block2, block4, block4, block2, block2, block1, block3, block1, block4, block1, block3, block2, block3, block4, block4, block4, block2, block4, block3, block4, block4, block4, block2, block3, block3, block4, block3, block4, block1, block3, block3, block4, block3, block2, block4, block1, block1, block4, block2, block3, block1, block2, block4, block1, block4, block3, block2, block4, block1, block2, block4, block3, block2, block3, block3, block4, block4, block1, block1, block2, block3]
++block1:
++    v20 = iconst.i32 10
++    return v20
++block2:
++    v21 = iconst.i32 11
++    return v21
++block3:
++    v22 = iconst.i32 12
++    return v22
++block4:
++    v23 = iconst.i32 13
++    return v23
++block5:
++    v24 = iconst.i32 14
++    return v24
++}
++; run: %minus(0) == 14
++; run: %minus(1) == 14
++; run: %minus(47) == 14
++; run: %minus(48) == 13
++; run: %minus(49) == 11
++; run: %minus(127) == 10
++; run: %minus(-128) == 11
++; run: %minus(-109) == 12
++; run: %minus(-108) == 14
++; run: %minus(-107) == 14
++; run: %minus(-56) == 14
++; run: %minus(-2) == 14
++; run: %minus(-1) == 14
++
++function %plus(i8) -> i32 {
++block0(v0: i8):
++    v1 = uextend.i32 v0
++    v2 = iconst.i32 -30
++    v9 = iadd v1, v2
++    br_table v9, block5, [block3, block3, block3, block1, block4, block3, block3, block2, block1, block1, block3, block4, block1, block2, block1, block4, block4, block4, block4, block4, block4, block2, block3, block4, block1, block3, block1, block4, block3, block4, block3, block2, block2, block4, block4, block3, block2, block4, block1, block1, block2, block3, block1, block1, block1, block3, block4, block1, block4, block4, block1, block1, block1, block2, block1, block2, block3, block4, block2, block2, block2, block4, block2, block1, block2, block1, block1, block4, block1, block3, block1, block1, block4, block2, block1, block4, block1, block3, block4, block4, block3, block3, block1, block2, block3, block2, block3, block2, block3, block1]
++block1:
++    v20 = iconst.i32 10
++    return v20
++block2:
++    v21 = iconst.i32 11
++    return v21
++block3:
++    v22 = iconst.i32 12
++    return v22
++block4:
++    v23 = iconst.i32 13
++    return v23
++block5:
++    v24 = iconst.i32 14
++    return v24
++}
++; run: %plus(0) == 14
++; run: %plus(1) == 14
++; run: %plus(29) == 14
++; run: %plus(30) == 12
++; run: %plus(31) == 12
++; run: %plus(119) == 10
++; run: %plus(120) == 14
++; run: %plus(121) == 14
++; run: %plus(127) == 14
++; run: %plus(-128) == 14
++; run: %plus(-56) == 14
++; run: %plus(-2) == 14
++; run: %plus(-1) == 14
++
++function %plus_up(i8) -> i32 {
++block0(v0: i8):
++    v1 = uextend.i32 v0
++    v2 = iconst.i32 7
++    v9 = iadd v1, v2
++    br_table v9, block5, [block2, block3, block3, block2, block2, block3, block4, block4, block2, block2, block1, block3, block1, block1, block1, block1, block4, block2, block4, block4, block4, block3, block1, block1, block4, block1, block2, block4, block2, block1, block1, block4, block2, block2, block4, block3, block2, block3, block3, block3, block4, block4, block2, block3, block3, block4, block3, block1, block2, block2, block4, block1, block1, block1, block1, block2, block2, block2, block1, block4, block4, block3, block1, block4, block4, block3, block4, block3, block4, block4, block1, block2, block2, block2, block1, block3, block4, block4, block2, block3, block1, block3, block2, block3, block2, block1, block4, block1, block3, block3, block3, block1, block1, block4, block4, block2, block1, block3, block3, block4, block2, block2, block1, block2, block1, block2, block1, block4, block3, block3, block2, block4, block3, block3, block1, block4, block2, block2, block2, block2, block1, block4, block3, block1, block4, block1, block4, block4, block2, block1, block1, block3, block1, block1, block2, block4, block1, block4, block1, block2, block1, block4, block4, block1, block1, block3, block4, block4, block3, block1, block1, block2, block2, block4, block2, block2, block1, block3, block1, block1, block2, block1, block2, block1, block4, block3, block4, block4, block4, block2, block1, block3, block4, block2, block1, block2, block3, block4, block1, block3, block4, block3, block2, block2, block1, block4, block2, block1, block4, block2, block3, block1, block4, block2, block1, block2, block3, block3, block1, block1, block4, block3, block4, block1, block3, block2, block1, block4, block2, block1, block1, block4, block3, block1, block4, block2, block3, block1, block3, block2]
++block1:
++    v20 = iconst.i32 10
++    return v20
++block2:
++    v21 = iconst.i32 11
++    return v21
++block3:
++    v22 = iconst.i32 12
++    return v22
++block4:
++    v23 = iconst.i32 13
++    return v23
++block5:
++    v24 = iconst.i32 14
++    return v24
++}
++; run: %plus_up(0) == 13
++; run: %plus_up(1) == 11
++; run: %plus_up(127) == 11
++; run: %plus_up(-128) == 13
++; run: %plus_up(-56) == 13
++; run: %plus_up(-44) == 11
++; run: %plus_up(-43) == 14
++; run: %plus_up(-42) == 14
++; run: %plus_up(-37) == 14
++; run: %plus_up(-36) == 14
++; run: %plus_up(-35) == 14
++; run: %plus_up(-2) == 14
++; run: %plus_up(-1) == 14
++
++function %masked(i32) -> i32 {
++block0(v0: i32):
++    v1 = iconst.i32 255
++    v9 = band v0, v1
++    br_table v9, block5, [block2, block3, block4, block3, block3, block1, block1, block1, block1, block1, block1, block2, block3, block4, block3, block1, block2, block4, block2, block3, block2, block3, block3, block1, block2, block2, block1, block3, block2, block2, block4, block4, block4, block1, block3, block3, block4, block2, block4, block4, block2, block4, block1, block2, block4, block4, block1, block1, block2, block4, block1, block2, block1, block1, block2, block4, block3, block4, block4, block2, block2, block3, block2, block3, block3, block2, block3, block3, block2, block1, block4, block4, block3, block2, block2, block2, block4, block4, block1, block1, block2, block4, block1, block3, block2, block3, block4, block4, block1, block2, block4, block1, block1, block2, block4, block1, block3, block1, block3, block4, block4, block4, block4, block1, block2, block4, block3, block1, block2, block3, block3, block1, block1, block1, block3, block4, block3, block1, block3, block2, block1, block1, block1, block3, block3, block2, block4, block1, block1, block2, block3, block4, block4, block1, block4, block4, block2, block2, block3, block4, block3, block1, block3, block2, block1, block2, block3, block3, block3, block1, block2, block1, block4, block2, block2, block1, block4, block4, block2, block4, block4, block2, block3, block4, block3, block1, block3, block2, block4, block1, block2, block1, block3, block2, block4, block2, block3, block1, block3, block1, block1, block4, block2, block1, block3, block2, block4, block4, block2, block4, block1, block1, block2, block2, block1, block1, block3, block2, block3, block1, block4, block3, block2, block1, block3, block1, block1, block2, block2, block3, block3, block2, block4, block1, block2, block4, block4, block4, block1, block1, block3, block2, block1, block4, block4, block3, block1, block4, block3, block1, block1, block4, block3, block2, block3, block4, block2, block3, block4, block1, block1, block3, block4, block3, block1, block4, block1, block2, block4, block2, block3, block1, block2, block3, block1, block4]
++block1:
++    v20 = iconst.i32 10
++    return v20
++block2:
++    v21 = iconst.i32 11
++    return v21
++block3:
++    v22 = iconst.i32 12
++    return v22
++block4:
++    v23 = iconst.i32 13
++    return v23
++block5:
++    v24 = iconst.i32 14
++    return v24
++}
++; run: %masked(0) == 11
++; run: %masked(1) == 12
++; run: %masked(255) == 13
++; run: %masked(256) == 11
++; run: %masked(511) == 13
++; run: %masked(-1) == 13
++; run: %masked(-256) == 11
++; run: %masked(2147483647) == 13
++
++function %any(i32) -> i32 {
++block0(v0: i32):
++    v1 = iconst.i32 256
++    v9 = band v0, v1
++    br_table v9, block5, [block4, block2, block4, block2, block1, block4, block3, block2, block1, block1, block2, block3, block1, block1, block3, block4, block4, block1, block1, block2, block2, block4, block1, block4, block1, block3, block4, block1, block1, block2, block4, block4, block1, block2, block1, block4, block4, block4, block4, block1, block2, block3, block2, block3, block2, block4, block1, block3, block2, block4, block4, block2, block3, block2, block4, block3, block3, block1, block1, block2, block4, block1, block1, block4]
++block1:
++    v20 = iconst.i32 10
++    return v20
++block2:
++    v21 = iconst.i32 11
++    return v21
++block3:
++    v22 = iconst.i32 12
++    return v22
++block4:
++    v23 = iconst.i32 13
++    return v23
++block5:
++    v24 = iconst.i32 14
++    return v24
++}
++; run: %any(0) == 13
++; run: %any(1) == 13
++; run: %any(255) == 13
++; run: %any(256) == 14
++; run: %any(511) == 14
++; run: %any(-1) == 14
++
++function %few(i8) -> i32 {
++block0(v0: i8):
++    v9 = uextend.i32 v0
++    br_table v9, block5, [block1, block4, block2, block2, block1, block4, block3, block4, block2, block4, block2, block1, block3, block1, block1, block2, block4, block1, block3, block2, block3, block3, block2, block2, block3, block1, block3, block1, block1, block4, block3, block3, block3, block4, block4, block2, block2, block3, block1, block1, block4, block2, block2, block4, block1, block1, block1, block2, block4, block2, block2, block3, block1, block2, block1, block4, block3, block1, block3, block4, block4, block1, block1]
++block1:
++    v20 = iconst.i32 10
++    return v20
++block2:
++    v21 = iconst.i32 11
++    return v21
++block3:
++    v22 = iconst.i32 12
++    return v22
++block4:
++    v23 = iconst.i32 13
++    return v23
++block5:
++    v24 = iconst.i32 14
++    return v24
++}
++; run: %few(0) == 10
++; run: %few(1) == 13
++; run: %few(62) == 10
++; run: %few(63) == 14
++; run: %few(64) == 14
++; run: %few(127) == 14
++; run: %few(-128) == 14
++; run: %few(-56) == 14
++; run: %few(-2) == 14
++; run: %few(-1) == 14
