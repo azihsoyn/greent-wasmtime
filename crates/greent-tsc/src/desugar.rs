@@ -181,6 +181,7 @@ pub(super) fn fn_type<'p>(params: impl Iterator<Item = &'p ast::Pat>, ret: &ast:
     let params: Option<Vec<ast::TsFnParam>> = params
         .map(|p| match p {
             ast::Pat::Ident(b) if b.type_ann.is_some() => Some(ast::TsFnParam::Ident(b.clone())),
+            ast::Pat::Rest(r) if r.type_ann.is_some() => Some(ast::TsFnParam::Rest(r.clone())),
             _ => None,
         })
         .collect();
@@ -1116,7 +1117,8 @@ impl Program {
                 _ => {}
             }
         }
-        if self.statics.is_empty() && self.enums.is_empty() {
+        let blocks = |i: &ast::ModuleItem| matches!(i, ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Class(c))) if c.class.body.iter().any(|m| matches!(m, ast::ClassMember::StaticBlock(_))));
+        if self.statics.is_empty() && self.enums.is_empty() && !m.body.iter().any(blocks) {
             return m.visit_mut_children_with(self);
         }
         let mut hidden = Hidden { names: self.statics.keys().chain(self.enums.keys()).cloned().collect(), found: None };
@@ -1171,6 +1173,19 @@ impl Program {
 
     /// A static member as statements; `None` for the others.
     fn static_decl(&mut self, class: &str, m: &ast::ClassMember) -> Option<Vec<ast::Stmt>> {
+        if let ast::ClassMember::StaticBlock(b) = m {
+            let mut vars = Vars(false);
+            b.body.visit_with(&mut vars);
+            if !vars.0 {
+                return Some(vec![ast::Stmt::Block(b.body.clone())]);
+            }
+            // A `var` in it is its own.
+            let mut body = ast::FunctionBody::default();
+            body.span = b.span;
+            body.stmts = b.body.stmts.clone();
+            let f = ast::ArrowExpr { span: b.span, body: Box::new(ast::ArrowFunctionBody::FunctionBody(body)), ..Default::default() };
+            return Some(vec![stmt(call(ast::Expr::Arrow(f), Vec::new(), b.span))]);
+        }
         let new = static_name(class, &static_member(m)?);
         match m {
             ast::ClassMember::ClassProp(p) => {
@@ -1267,6 +1282,18 @@ impl Program {
         }
         out
     }
+}
+
+/// Whether there is a `var` outside any function.
+struct Vars(bool);
+
+impl Visit for Vars {
+    fn visit_var_decl(&mut self, v: &ast::VarDecl) {
+        self.0 |= v.kind == ast::VarDeclKind::Var;
+    }
+    fn visit_function(&mut self, _: &ast::Function) {}
+    fn visit_arrow_expr(&mut self, _: &ast::ArrowExpr) {}
+    fn visit_class(&mut self, _: &ast::Class) {}
 }
 
 fn static_member(m: &ast::ClassMember) -> Option<String> {

@@ -578,6 +578,16 @@ fn js_collections_match_node() {
 }
 
 #[test]
+fn gaps_match_node() {
+    run_file("gaps", "ts");
+}
+
+#[test]
+fn js_programs_2_match_node() {
+    run_file("js-programs-2", "js");
+}
+
+#[test]
 fn js_tags_match_node() {
     run_file("js-tags", "js");
 }

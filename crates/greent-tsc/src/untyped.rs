@@ -43,6 +43,103 @@ pub(super) fn stores(c: &ast::Class, name: &str) -> bool {
     found.1
 }
 
+/// The names that the files store in errors that they made or caught, as in
+/// `const e = new Error("x"); e.code = 1`: every error gets such a field.
+pub(super) fn on_errors(files: &[Vec<ast::Stmt>]) -> Vec<String> {
+    #[derive(Default)]
+    struct Errors {
+        held: HashSet<String>,
+        stored: Vec<(String, String)>,
+    }
+    fn made(e: &ast::Expr) -> bool {
+        let f = match e {
+            ast::Expr::New(n) => &n.callee,
+            ast::Expr::Call(ast::CallExpr { callee: ast::Callee::Expr(f), .. }) => f,
+            _ => return false,
+        };
+        matches!(&**f, ast::Expr::Ident(i) if i.sym.ends_with("Error"))
+    }
+    impl Visit for Errors {
+        fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
+            if let (ast::Pat::Ident(i), Some(true)) = (&d.name, d.init.as_deref().map(made)) {
+                self.held.insert(i.id.sym.to_string());
+            }
+            d.visit_children_with(self);
+        }
+        fn visit_catch_clause(&mut self, c: &ast::CatchClause) {
+            if let Some(ast::Pat::Ident(i)) = &c.param {
+                self.held.insert(i.id.sym.to_string());
+            }
+            c.visit_children_with(self);
+        }
+        fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+            match &a.left {
+                ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i)) if made(&a.right) => _ = self.held.insert(i.id.sym.to_string()),
+                ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) => {
+                    if let (ast::Expr::Ident(o), ast::MemberProp::Ident(p)) = (&*m.obj, &m.prop) {
+                        self.stored.push((o.sym.to_string(), p.sym.to_string()));
+                    }
+                }
+                _ => {}
+            }
+            a.visit_children_with(self);
+        }
+    }
+    let mut found = Errors::default();
+    files.iter().for_each(|f| f.visit_with(&mut found));
+    let names = found.stored.into_iter().filter(|(of, x)| found.held.contains(of) && !matches!(x.as_str(), "name" | "message" | "stack" | "cause"));
+    names.map(|(_, x)| x).collect::<std::collections::BTreeSet<_>>().into_iter().collect()
+}
+
+/// Takes the fields `names` out of the classes of errors in `body`, which have
+/// them from `Error`. A class that says more about one keeps it, so `Error`
+/// does not get it.
+pub(super) fn from_error(body: &mut [ast::ModuleItem], names: &mut Vec<String>) {
+    let class = |i: &ast::ModuleItem| if let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Class(c))) = i { Some(c.clone()) } else { None };
+    let parent = |c: &ast::ClassDecl| if let Some(ast::Expr::Ident(p)) = c.class.super_class.as_deref() { Some(p.sym.to_string()) } else { None };
+    let parents: HashMap<String, String> = body.iter().filter_map(class).filter_map(|c| Some((c.ident.sym.to_string(), parent(&c)?))).collect();
+    let is_error = |name: &str| {
+        let (mut at, mut far) = (name, 0);
+        while let Some(p) = parents.get(at).filter(|_| far < 1000) {
+            (at, far) = (p, far + 1);
+        }
+        far > 0 && at.ends_with("Error")
+    };
+    for c in body.iter().filter_map(class).filter(|c| is_error(&c.ident.sym)) {
+        for m in &c.class.body {
+            let taken = match m {
+                ast::ClassMember::ClassProp(p) if !p.is_static && p.value.is_some() => member_name(&p.key),
+                ast::ClassMember::Method(m) if !m.is_static => member_name(&m.key).map(|n| n.trim_start_matches("get.").trim_start_matches("set.").to_string()),
+                _ => None,
+            };
+            names.retain(|n| Some(n) != taken.as_ref());
+        }
+    }
+    for i in body {
+        let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Class(c))) = i else { continue };
+        if is_error(&c.ident.sym) {
+            c.class.body.retain(|m| !matches!(m, ast::ClassMember::ClassProp(p) if !p.is_static && member_name(&p.key).is_some_and(|n| names.contains(&n))));
+        }
+    }
+}
+
+/// `this` outside functions and classes: the exports of a CommonJS module, of
+/// which no property can be used here yet, or `undefined`.
+pub(super) struct TopThis(pub(super) bool);
+
+impl VisitMut for TopThis {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        match e {
+            ast::Expr::This(t) if self.0 => *e = ast::Expr::Object(ast::ObjectLit { span: t.span, props: Vec::new() }),
+            ast::Expr::This(t) => *e = ast::Expr::Ident(ast::Ident::new_no_ctxt("undefined".into(), t.span)),
+            ast::Expr::Member(m) if matches!(&*m.obj, ast::Expr::This(_)) => m.prop.visit_mut_with(self),
+            e => e.visit_mut_children_with(self),
+        }
+    }
+    fn visit_mut_function(&mut self, _: &mut ast::Function) {}
+    fn visit_mut_class(&mut self, _: &mut ast::Class) {}
+}
+
 /// What is found while types are added.
 pub(super) struct Added {
     /// Where the functions start that take a `this`.

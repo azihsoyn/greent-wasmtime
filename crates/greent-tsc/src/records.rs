@@ -70,7 +70,7 @@ fn as_text(e: ast::Expr, span: Span) -> ast::Expr {
 
 /// Whether it names one of the fields that the class of records has.
 pub(super) fn own_field(p: &ast::MemberProp) -> bool {
-    matches!(p, ast::MemberProp::Ident(p) if matches!(&*p.sym, "__map" | "__names" | "__items" | "__special"))
+    matches!(p, ast::MemberProp::Ident(p) if matches!(&*p.sym, "__map" | "__names" | "__items" | "__special" | "__bare"))
 }
 
 fn literal_key(k: &ast::PropName, span: Span) -> Option<ast::Expr> {
@@ -571,6 +571,17 @@ impl<'a> Compiler<'a> {
         false
     }
 
+    /// Whether field `name` of class `c` is one that all errors have because
+    /// the program stores it in some (`untyped::on_errors`).
+    pub(super) fn added(&self, c: usize, name: &str) -> bool {
+        let Some(&error) = self.class_ids.get("Error") else { return false };
+        let mut at = Some(c);
+        while at.is_some_and(|c| c != error) {
+            at = self.classes[at.expect("just checked")].parent;
+        }
+        at.is_some() && !matches!(name, "name" | "message" | "cause") && self.classes[error].fields.iter().any(|f| f.0 == name)
+    }
+
     /// Whether every value of type `ty` has a property `name`, or none has;
     /// `None` if that is not known here.
     pub(super) fn always_has(&self, ty: Ty, name: &str) -> Option<bool> {
@@ -579,7 +590,8 @@ impl<'a> Compiler<'a> {
             return None;
         }
         if let Some((_, t)) = self.field(c, name) {
-            return (self.classes[c].object.is_none() || !self.takes_undefined(t)).then_some(true);
+            let always = self.classes[c].object.is_none() && !self.added(c, name);
+            return (always || !self.takes_undefined(t)).then_some(true);
         }
         let k = &self.classes[c];
         if k.methods.contains_key(name) || k.methods.contains_key(&format!("get.{name}")) {

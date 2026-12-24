@@ -116,10 +116,46 @@ impl VisitMut for Target {
     }
 }
 
+/// `this` in the static blocks of a class is the class, and what they store in
+/// it is declared.
+fn set_in_blocks(c: &mut ast::ClassDecl) {
+    struct Sets<'c>(&'c str, Vec<ast::IdentName>);
+    impl Visit for Sets<'_> {
+        fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+            if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left {
+                if let (ast::Expr::Ident(o), ast::MemberProp::Ident(p)) = (&*m.obj, &m.prop) {
+                    if &*o.sym == self.0 {
+                        self.1.push(p.clone());
+                    }
+                }
+            }
+            a.visit_children_with(self);
+        }
+    }
+    let mut sets = Sets(&c.ident.sym, Vec::new());
+    for m in &mut c.class.body {
+        if let ast::ClassMember::StaticBlock(b) = m {
+            b.body.visit_mut_with(&mut Is(&c.ident));
+            b.body.visit_with(&mut sets);
+        }
+    }
+    let mut known: HashSet<String> = c.class.body.iter().filter_map(is_static).collect();
+    let new: Vec<ast::ClassMember> = (sets.1.into_iter())
+        .filter(|p| known.insert(p.sym.to_string()))
+        .map(|p| ast::ClassMember::ClassProp(ast::ClassProp { span: p.span, key: ast::PropName::Ident(p), is_static: true, ..Default::default() }))
+        .collect();
+    c.class.body.splice(0..0, new);
+}
+
 /// Gives each class the static methods with a `this` that it has from
 /// others, and names the class in place of `this` in all of them.
 pub(super) fn statics(files: &mut [Vec<ast::Stmt>]) {
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut Target(false)));
+    for s in files.iter_mut().flatten() {
+        if let ast::Stmt::Decl(ast::Decl::Class(c)) = s {
+            set_in_blocks(c);
+        }
+    }
     let mut all = Statics { of: HashMap::new(), parent: HashMap::new() };
     let mut with_this: HashMap<String, Vec<ast::ClassMember>> = HashMap::new();
     for c in classes(files) {
