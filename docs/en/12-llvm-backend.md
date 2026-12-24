@@ -981,6 +981,25 @@ Three forms on 24 of Sightglass's 29 programs (the code of the other 5 does not 
 - On x86_64 two runs of the same code differ by up to 2% per program, so nothing but switch can be judged there.
 - Every target of switch only picks a constant, so a table of constants would need no jump at all. Of the 28 programs searched, switch was the only one with a table that could be replaced as a whole, so this was not done.
 
+## A table indexed by a byte has no bounds check (2026-12-24)
+
+`patches/wasmtime-full-table.patch`, `GREENT_CRANELIFT_FULL_TABLE` (`=0` turns it off). A `br_table` replaces an index outside of the table with that of the default target before it jumps. Most interpreters choose the target by an opcode of one byte. A byte is 0 to 255, so with 256 entries, the rest of them filled with the default target, there is nothing to compare or replace. Every value is inside the table, so the CPU does not read outside of it when it speculates either, and the protection against Spectre stays the same.
+
+This is for tables with 64 or more entries whose index is a byte, or a byte plus or minus a constant, which goes into the table. It removes the check at 434 of the 1,227 tables in QuickJS and at 506 of the 3,990 in StarlingMonkey.
+
+Change in time against the change turned off, on GitHub's runners (6 code layouts for QuickJS, 8 for Sightglass):
+
+| | Neoverse-N2 | Neoverse-V3 | x86_64 |
+| --- | ---: | ---: | ---: |
+| QuickJS, Octane's typescript | -2.99 ± 0.08% | -0.95 ± 0.14% | -3.18 ± 0.49% |
+| QuickJS, Octane's raytrace | -1.59 ± 0.07% | -1.34 ± 0.05% | -1.69 ± 0.31% |
+| rust-wasmprinter | -0.38 ± 0.04% | -0.20 ± 0.11% | not measurable |
+| rust-json | -0.05 ± 0.13% | +0.31 ± 0.16% | not measurable |
+| starlingmonkey-markdown | +0.33 ± 0.17% | +0.19 ± 0.10% | not measurable |
+
+- QuickJS ran on 9 N2, 3 V3 and 8 x86_64 runners, Sightglass on 14, 6 and 6. These three are the only Sightglass programs whose machine code changes. "Not measurable": two runs of the same setting differed by more.
+- Why starlingmonkey-markdown is slightly slower on arm64 has not been looked into. StarlingMonkey's compiled file grows by 0.05%.
+
 ## A loop's bound and next value stay in registers (2026-12-24)
 
 `patches/cranelift-loop-keep.patch`. Cranelift computes cheap operations with a constant again in each block that uses them, to keep registers free. In a small loop that can cost an instruction per iteration. Comparing with Wasmer 7.6.0 on gcc-loops showed two cases, now left out:
