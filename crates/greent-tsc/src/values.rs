@@ -189,12 +189,13 @@ impl<'a> Compiler<'a> {
         if b.op != B::NullishCoalescing {
             func.narrow_to(self.narrowings(func, &b.left, b.op == B::LogicalOr));
         }
-        let before = std::mem::take(&mut func.code);
-        let r = self.expr_hint(func, &b.right, hint.or(Some(left)));
-        let right = std::mem::replace(&mut func.code, before);
+        let r = self.arm(func, &b.right, hint.or(Some(left)));
         func.narrow = state;
         self.forget_assigned(func, &b.right);
-        let r = r?;
+        let (mut r, right) = r?;
+        if super::desugar::never(&b.right).is_some() {
+            r = left;
+        }
         if r == Ty::Void {
             return self.err(b.right.span(), "a void value has no result");
         }

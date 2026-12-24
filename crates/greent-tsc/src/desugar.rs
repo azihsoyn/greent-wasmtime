@@ -492,6 +492,17 @@ impl File {
     }
 }
 
+/// `NEVER(f())` is a call that does not return, where a value is needed.
+const NEVER: &str = "__never";
+
+/// The call in `NEVER(call)`.
+pub(super) fn never(e: &ast::Expr) -> Option<&ast::Expr> {
+    match super::strip(e) {
+        ast::Expr::Call(ast::CallExpr { callee: ast::Callee::Expr(f), args, .. }) if matches!(&**f, ast::Expr::Ident(i) if &*i.sym == NEVER) => Some(&args[0].expr),
+        _ => None,
+    }
+}
+
 /// The functions whose result type is `never`, and with `this.`, the methods.
 #[derive(Default)]
 struct Never(HashSet<String>);
@@ -773,6 +784,18 @@ impl VisitMut for File {
     }
 
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        // `x ?? fail()`, where `fail` never returns.
+        let ends: &mut [&mut Box<ast::Expr>] = match e {
+            ast::Expr::Cond(c) => &mut [&mut c.cons, &mut c.alt],
+            ast::Expr::Bin(b) if matches!(b.op, ast::BinaryOp::LogicalAnd | ast::BinaryOp::LogicalOr | ast::BinaryOp::NullishCoalescing) => &mut [&mut b.right],
+            _ => &mut [],
+        };
+        for x in ends {
+            if self.never.called(x) {
+                let span = x.span();
+                ***x = call(ident(NEVER, span), vec![std::mem::replace(&mut ***x, ast::Expr::Invalid(ast::Invalid { span }))], span);
+            }
+        }
         // `function f() { ... f() ... }` as a value.
         if let ast::Expr::Fn(ast::FnExpr { ident: id @ Some(_), function }) = e {
             let (id, span) = (id.take().expect("matched above"), function.span);
