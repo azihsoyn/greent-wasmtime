@@ -21,14 +21,19 @@ async function main(): Promise<void> {
 await main();
 console.log("top level", await Promise.resolve(3));
 for await (const x of ticks(2)) console.log("top", x);
-const t = setInterval(() => { n++; console.log("tick", n); if (n === 3) clearInterval(t); }, 20);
+// Each starts the next: a busy machine can hold any of them up.
 let n = 0;
+function tick(): void {
+  const t = setInterval(() => {
+    n++;
+    console.log("tick", n);
+    if (n === 3) { clearInterval(t); setTimeout((a: string, b: number) => { console.log(a, b); d(); d(); d(); }, 5, "args", 2); }
+  }, 20);
+}
 const never = setTimeout(() => console.log("never"), 5);
 clearTimeout(never);
-setTimeout((a: string, b: number) => console.log(a, b), 300, "args", 2);
-setImmediate(() => console.log("immediate"));
+setImmediate(() => { console.log("immediate"); tick(); });
 console.log(Promise.resolve(5), new Promise<number>(() => {}), Promise.resolve({ a: 1 }));
 let timer: ReturnType<typeof setTimeout> | null = null;
 function debounce(f: () => void, ms: number): () => void { return () => { if (timer) clearTimeout(timer); timer = setTimeout(f, ms); }; }
-const d = debounce(() => console.log("debounced"), 600);
-d(); d(); d();
+const d = debounce(() => console.log("debounced"), 20);
