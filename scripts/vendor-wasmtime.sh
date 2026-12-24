@@ -320,4 +320,6 @@ apply . wasmtime-start-order.patch
 # for each of the 256 bytes, and no bounds check (GREENT_CRANELIFT_FULL_TABLE=0
 # turns it off).
 apply . wasmtime-full-table.patch
+# Winch, which shares the jump table instruction, keeps its bounds check.
+apply . winch-table-check.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
