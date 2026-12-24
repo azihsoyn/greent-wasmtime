@@ -1193,3 +1193,9 @@ fn overrides_match_node() {
 fn js_typed_matches_node() {
     run_file("js-typed", "js");
 }
+
+/// Bitwise operators on numbers of every size.
+#[test]
+fn to_int32_matches_node() {
+    run("to-int32");
+}
