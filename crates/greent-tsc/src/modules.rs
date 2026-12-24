@@ -846,6 +846,9 @@ impl Joiner<'_> {
         if super::typed::names().any(|n| wanted.contains(n)) {
             library_text = library_text.replace("//%a ", "");
         }
+        if props.0.contains("indices") {
+            library_text = library_text.replace("//%i ", "");
+        }
         if super::typed::buffers(&wanted) {
             library_text = library_text.replace("//%f ", "") + include_str!("buffer.ts");
         }
