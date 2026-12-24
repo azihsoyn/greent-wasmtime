@@ -243,6 +243,58 @@ fn guard(s: &ast::Stmt, p: &str) -> bool {
         && matches!(back, ast::Stmt::Return(r) if matches!(r.arg.as_deref(), Some(ast::Expr::New(_))))
 }
 
+/// Whether function `f` starts with `if (!(this instanceof P)) return new
+/// P(a, b)`, with its own parameters: then `P(a, b)` is `new P(a, b)`.
+fn without_new(f: &ast::Function, p: &str) -> bool {
+    let Some(s) = f.body.as_ref().and_then(|b| b.stmts.first()).filter(|s| guard(s, p)) else { return false };
+    let ast::Stmt::If(i) = s else { return false };
+    let back = match &*i.cons {
+        ast::Stmt::Block(b) => &b.stmts[0],
+        s => s,
+    };
+    let ast::Stmt::Return(ast::ReturnStmt { arg: Some(new), .. }) = back else { return false };
+    let ast::Expr::New(n) = &**new else { return false };
+    let args = n.args.as_deref().unwrap_or_default();
+    name(&n.callee) == Some(p)
+        && args.len() == f.params.len()
+        && args.iter().zip(&f.params).all(|(a, p)| match &p.pat {
+            ast::Pat::Ident(i) => a.spread.is_none() && name(&a.expr) == Some(&*i.id.sym),
+            ast::Pat::Rest(r) => a.spread.is_some() && matches!(&*r.arg, ast::Pat::Ident(i) if name(&a.expr) == Some(&*i.id.sym)),
+            _ => false,
+        })
+}
+
+/// The names that parameters, variables and functions have.
+struct Declared<'a>(&'a mut HashSet<String>);
+
+impl Visit for Declared<'_> {
+    fn visit_binding_ident(&mut self, i: &ast::BindingIdent) {
+        self.0.insert(i.id.sym.to_string());
+    }
+    fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
+        self.0.insert(f.ident.sym.to_string());
+        f.visit_children_with(self);
+    }
+    fn visit_assign_pat_prop(&mut self, p: &ast::AssignPatProp) {
+        self.0.insert(p.key.id.sym.to_string());
+        p.visit_children_with(self);
+    }
+}
+
+/// `P(x)` as `new P(x)`.
+struct WithNew(HashSet<String>);
+
+impl VisitMut for WithNew {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        e.visit_mut_children_with(self);
+        let ast::Expr::Call(c) = e else { return };
+        let ast::Callee::Expr(f) = &c.callee else { return };
+        if name(f).is_some_and(|n| self.0.contains(n)) {
+            *e = ast::Expr::New(ast::NewExpr { span: c.span, callee: f.clone(), args: Some(c.args.clone()), ..Default::default() });
+        }
+    }
+}
+
 /// The function `P` that a statement declares.
 fn function(s: &ast::Stmt) -> Option<(&ast::Ident, &ast::Function)> {
     match s {
@@ -333,6 +385,7 @@ pub(super) fn classes(stmts: &mut Vec<ast::Stmt>) {
         }
     }
     let mut made: HashSet<String> = HashSet::new();
+    let mut called = HashSet::new();
     for s in stmts.iter_mut() {
         let (p, new) = match s {
             ast::Stmt::Decl(ast::Decl::Class(c)) => (c.ident.sym.to_string(), None),
@@ -349,6 +402,9 @@ pub(super) fn classes(stmts: &mut Vec<ast::Stmt>) {
                     _ => None,
                 });
                 let Some(class) = class(&p, f, extends, s.span()) else { continue };
+                if without_new(f, &p) {
+                    called.insert(p.clone());
+                }
                 let ident = i.clone();
                 (p, Some(ast::ClassDecl { ident, declare: false, class: Box::new(class) }))
             }
@@ -413,5 +469,11 @@ pub(super) fn classes(stmts: &mut Vec<ast::Stmt>) {
                 }
             }
         }
+    }
+    if !called.is_empty() {
+        let mut others = HashSet::new();
+        stmts.visit_with(&mut Declared(&mut others));
+        called.retain(|p| !others.contains(p));
+        stmts.visit_mut_with(&mut WithNew(called));
     }
 }
