@@ -52,9 +52,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Several runners, so both CPU kinds (Neoverse-N2 and V3) are likely to show up.
-        n: [1, 2, 3, 4, 5, 6, 7, 8]
-    runs-on: ubuntu-24.04-arm
+        # Several runners, as the x86_64 ones have different CPUs.
+        n: [1, 2, 3, 4, 5, 6]
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
       LLVM_SYS_231_PREFIX: /usr/lib/llvm-23
@@ -109,9 +109,8 @@ jobs:
           export SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass"
           mkdir -p "$RUNNER_TEMP/prof"
           lscpu | grep 'Model name' | tee "$RUNNER_TEMP/prof/cpu.txt"
-          # keccak: Wasmer takes 3% less time on V3.
-          if lscpu | grep -q V3; then export SG_CPU=neoverse_v3; else export SG_CPU=neoverse_n2; fi
-          for w in shootout/shootout-keccak; do
+          # switch: Wasmer takes 11% less time on x86_64.
+          for w in shootout/shootout-switch; do
             n="${w##*/}"
             OUT="$RUNNER_TEMP/prof/$n" RUNS=60 PERF_EVENT="-F 20000 -e cpu-clock:u" python3 exp/prof.py "$w.wasm" | tee "$RUNNER_TEMP/prof/$n.log"
             mkdir -p "$RUNNER_TEMP/prof/wasmer/$n"
