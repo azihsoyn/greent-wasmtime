@@ -1132,8 +1132,26 @@ function __changeCase(s: string, upper: boolean): string {
 }
 
 // From `at` on, by the table of all characters that have another case.
+class __Cases {
+  from: number[] = [];
+  to: string[];
+  constructor(from: string, to: string) {
+    for (const c of from) this.from.push(c.codePointAt(0)!);
+    this.to = to.split(",");
+  }
+}
+const __casesMade: (__Cases | null)[] = [null, null];
+
+function __cases(upper: boolean): __Cases {
+  const i = upper ? 1 : 0, made = __casesMade[i];
+  if (made !== null) return made;
+  const all = upper ? new __Cases(__upperFrom(), __upperTo()) : new __Cases(__lowerFrom(), __lowerTo());
+  __casesMade[i] = all;
+  return all;
+}
+
 function __otherCase(s: string, at: number, upper: boolean): string {
-  const from = upper ? __upperFrom() : __lowerFrom(), to = upper ? __upperTo() : __lowerTo();
+  const cases = __cases(upper), from = cases.from, to = cases.to;
   let out = "";
   for (let i = at; i < s.length; ) {
     const c = __str_codePointAt(s, i)!, size = c > 65535 ? 2 : 1;
