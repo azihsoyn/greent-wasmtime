@@ -1,14 +1,52 @@
 diff --git a/cranelift/codegen/src/schedule.rs b/cranelift/codegen/src/schedule.rs
-index 0d62c951..6b7cdbba 100644
+index 0d62c951..ee866d67 100644
 --- a/cranelift/codegen/src/schedule.rs
 +++ b/cranelift/codegen/src/schedule.rs
-@@ -163,10 +163,16 @@ pub(crate) fn do_schedule(func: &mut Function, cpu: ScheduleFor) {
+@@ -41,10 +41,9 @@ fn latency(func: &Function, inst: Inst, uses: &SecondaryMap<Value, u32>) -> u32
+     match op {
+         // Often a part of the instruction that uses it.
+         Iconst | Uextend | Ireduce => 0,
+-        Rotl | Rotr | Ishl | Ushr | Sshr => {
+-            let by_constant = func.dfg.inst_args(inst).get(1).is_some_and(|&v| constant(func, v));
+-            u32::from(!by_constant || uses[func.dfg.first_result(inst)] != 1)
+-        }
++        // As a part of another instruction, a rotation makes that one slower.
++        Rotl | Rotr if flag("GREENT_CRANELIFT_LIST_ROT") => 1,
++        Rotl | Rotr | Ishl | Ushr | Sshr => u32::from(!is_part(func, inst, uses)),
+         Imul | Umulhi | Smulhi => 3,
+         Udiv | Sdiv | Urem | Srem => 10,
+         _ if op.can_load() => 4,
+@@ -52,6 +51,19 @@ fn latency(func: &Function, inst: Inst, uses: &SecondaryMap<Value, u32>) -> u32
+     }
+ }
+ 
++/// Whether an instruction often becomes a part of the one that uses it.
++fn is_part(func: &Function, inst: Inst, uses: &SecondaryMap<Value, u32>) -> bool {
++    use Opcode::*;
++    match func.dfg.insts[inst].opcode() {
++        Iconst | Uextend | Ireduce => true,
++        Rotl | Rotr | Ishl | Ushr | Sshr => {
++            let by_constant = func.dfg.inst_args(inst).get(1).is_some_and(|&v| constant(func, v));
++            by_constant && uses[func.dfg.first_result(inst)] == 1
++        }
++        _ => false,
++    }
++}
++
+ fn constant(func: &Function, v: Value) -> bool {
+     func.dfg.value_def(v).inst().is_some_and(|i| {
+         matches!(
+@@ -163,10 +175,20 @@ pub(crate) fn do_schedule(func: &mut Function, cpu: ScheduleFor) {
          }
          // What an instruction uses is never less high than itself, and the
          // sort is stable, so it stays before the instruction.
 -        for &(step, max_live) in orders {
 +        let width = list_width();
-+        let by_cycle = (width > 0).then_some((0, MAX_LIVE));
++        let is_loop = func.dfg.insts[end]
++            .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
++            .iter()
++            .any(|to| to.block(&func.dfg.value_lists) == b);
++        let by_cycle = (width > 0 && (is_loop || !flag("GREENT_CRANELIFT_LIST_LOOPS"))).then_some((0, MAX_LIVE));
 +        for &(step, max_live) in by_cycle.iter().chain(orders) {
              new.clear();
 -            new.extend_from_slice(body);
@@ -22,7 +60,7 @@ index 0d62c951..6b7cdbba 100644
              new.push(end);
              if live(func, b, &new, &outside, &mut counted) > max_live {
                  continue;
-@@ -182,6 +188,81 @@ pub(crate) fn do_schedule(func: &mut Function, cpu: ScheduleFor) {
+@@ -182,6 +204,81 @@ pub(crate) fn do_schedule(func: &mut Function, cpu: ScheduleFor) {
      }
  }
  
@@ -93,7 +131,7 @@ index 0d62c951..6b7cdbba 100644
 +            }
 +        }
 +        // What is a part of another instruction takes no place of its own.
-+        started += u32::from(takes != 0);
++        started += u32::from(!is_part(func, body[i], uses));
 +        if started == width {
 +            (cycle, started) = (cycle + 1, 0);
 +        }
@@ -104,7 +142,7 @@ index 0d62c951..6b7cdbba 100644
  /// The block that makes a value.
  fn home(func: &Function, v: Value) -> Option<Block> {
      match func.dfg.value_def(v) {
-@@ -237,3 +318,17 @@ fn enabled() -> bool {
+@@ -237,3 +334,28 @@ fn enabled() -> bool {
  fn enabled() -> bool {
      true
  }
@@ -121,4 +159,15 @@ index 0d62c951..6b7cdbba 100644
 +#[cfg(not(feature = "std"))]
 +fn list_width() -> u32 {
 +    0
++}
++
++/// Prototype: whether an environment variable is "1".
++#[cfg(feature = "std")]
++fn flag(name: &str) -> bool {
++    std::env::var_os(name).is_some_and(|v| v == "1")
++}
++
++#[cfg(not(feature = "std"))]
++fn flag(_: &str) -> bool {
++    false
 +}

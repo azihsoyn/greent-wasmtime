@@ -160,12 +160,6 @@ jobs:
           - { os: ubuntu-24.04-arm, shard: 18 }
           - { os: ubuntu-24.04-arm, shard: 19 }
           - { os: ubuntu-24.04-arm, shard: 20 }
-          - { os: ubuntu-24.04, shard: 21 }
-          - { os: ubuntu-24.04, shard: 22 }
-          - { os: ubuntu-24.04, shard: 23 }
-          - { os: ubuntu-24.04, shard: 24 }
-          - { os: ubuntu-24.04, shard: 25 }
-          - { os: ubuntu-24.04, shard: 26 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 340
     env:
