@@ -19,7 +19,7 @@ const RUNTIME: &str = "
 ;; The block of this thread: 0 to 8191 of the memory for the main thread.
 ;; 200 the lock of its inbox, 204 whether something was posted to it,
 ;; 212 the next free block, 224 (of the main thread's) the lock for memory
-;; from 65536 on. Of the main thread's block also: 208 the first
+;; from 65536 on, 256 to 511 what threads that wait for a `Mutex` wait on. Of the main thread's block also: 208 the first
 ;; free block, 216 how many were made, 220 a lock for these and for
 ;; `__sharedState`.
 (global $rt_mem (mut i32) (i32.const 0))
@@ -32,6 +32,9 @@ const RUNTIME: &str = "
 (func $rt_unlock (param $p i32)
   (if (i32.eq (i32.atomic.rmw.xchg (local.get $p) (i32.const 0)) (i32.const 2))
     (then (drop (memory.atomic.notify (local.get $p) (i32.const 1))))))
+(func $rt_unpark (param $p i32)
+  (drop (i32.atomic.rmw.add (local.get $p) (i32.const 1)))
+  (drop (memory.atomic.notify (local.get $p) (i32.const -1))))
 (global $rt_depth (mut i32) (i32.const 0))
 (func $rt_alone
   (if (i32.eqz (global.get $rt_depth)) (then (call $rt_lock (i32.const 224))))
@@ -75,9 +78,9 @@ const RUNTIME: &str = "
 const PLACE: &str = "(i32.const (;@;) ";
 
 impl<'a> Compiler<'a> {
-    /// Whether the program starts threads.
+    /// Whether the program can have threads.
     pub(super) fn threaded(&self) -> bool {
-        self.spec.library.contains("__go")
+        ["__go", "__here"].iter().any(|f| self.spec.library.contains(*f))
     }
 
     /// `__lock(p)` and the like.
@@ -90,6 +93,27 @@ impl<'a> Compiler<'a> {
             "__posted" => ("i32.const 0\ni32.atomic.rmw.xchg", Ty::Bool),
             "__block" => ("global.get $rt_mem", Ty::Int),
             "__start" => ("i32.const 0\ncall $rt_spawn", Ty::Int),
+            // `state[0]` of a lock: 0 free, 1 held, 2 held and waited for.
+            "__cas0" => {
+                let of = self.expr(func, &c.args[0].expr)?;
+                debug_assert_eq!(of, Ty::Arr(2));
+                self.impure(func);
+                func.emit("i32.const 0\ni32.const 0\ni32.const 1\narray.atomic.rmw.cmpxchg seqcst $A2");
+                return Ok(Some(Ty::Int));
+            }
+            "__swap0" => {
+                self.expr(func, &c.args[0].expr)?;
+                self.impure(func);
+                func.emit("i32.const 0");
+                self.operand32(func, &c.args[1].expr)?;
+                func.emit("array.atomic.rmw.xchg seqcst $A2");
+                return Ok(Some(Ty::Int));
+            }
+            // A word of the memory that threads wait on: its value, a wait
+            // while it has that value, and another value for it.
+            "__seen" => ("i32.atomic.load", Ty::Int),
+            "__park" => ("i64.const -1\nmemory.atomic.wait32\ndrop", Ty::Void),
+            "__unpark" => ("call $rt_unpark", Ty::Void),
             // The memory that the modules of Node use, for one thread.
             "__enter" if self.threaded() => ("call $rt_alone", Ty::Void),
             "__leave" if self.threaded() => ("call $rt_shared", Ty::Void),
@@ -197,6 +221,17 @@ pub(super) fn share(types: &str, body: &str) -> (String, String) {
     // joins them: they stay, and the joined text is there before it is seen.
     let joined = "local.get $s\n    local.get $out\n    struct.set $S 1\n    local.get $s\n    ref.null none\n    struct.set $S 2\n    local.get $s\n    ref.null none\n    struct.set $S 3\n";
     body = body.replace(joined, "atomic.fence\n    local.get $s\n    local.get $out\n    struct.set $S 1\n");
+    // greent says that a shared `i31` is no `eq`, so booleans are compared
+    // apart.
+    let same = "(ref.eq (ref.cast eqref (local.get $a)) (ref.cast eqref (local.get $b)))";
+    let apart = format!(
+        "(if (i32.or (ref.test (ref i31) (local.get $a)) (ref.test (ref i31) (local.get $b))) (then
+    (if (i32.eqz (i32.and (ref.test (ref i31) (local.get $a)) (ref.test (ref i31) (local.get $b)))) (then (return (i32.const 0))))
+    (return (ref.eq (ref.cast (ref i31) (local.get $a)) (ref.cast (ref i31) (local.get $b))))))
+  {same}"
+    );
+    debug_assert!(!body.contains("(func $u_eq") || body.contains(same));
+    body = body.replace(same, &apart);
     // The program's variables.
     let mut lines = String::with_capacity(body.len());
     for l in body.split_inclusive('\n') {
@@ -207,6 +242,10 @@ pub(super) fn share(types: &str, body: &str) -> (String, String) {
         // Literals are the same for all threads: whichever makes one first.
         if let Some(rest) = l.strip_prefix("(global $lit") {
             lines.push_str(&format!("(global $lit{}", rest.replacen("(mut ", "(shared mut ", 1)));
+            continue;
+        }
+        if l == "(global $undef (ref $Und) (struct.new $Und))\n" {
+            lines.push_str("(global $undef (shared (ref $Und)) (struct.new $Und))\n");
             continue;
         }
         if l.starts_with("global.set $lit") {
@@ -224,6 +263,7 @@ pub(super) fn share(types: &str, body: &str) -> (String, String) {
     body.insert_str(0, "(import \"env\" \"memory\" (memory 1 65536 shared))\n(import \"wasi\" \"thread-spawn\" (func $rt_spawn (param i32) (result i32)))\n");
     let abstracts = |text: &str| {
         let text = keyword(text, "anyref", "(ref null (shared any))");
+        let text = keyword(&text, "nullref", "(ref null (shared none))");
         let text = keyword(&text, "eqref", "(ref null (shared eq))");
         let text = keyword(&text, "i31ref", "(ref null (shared i31))");
         let text = text.replace("(ref null eq)", "(ref null (shared eq))").replace("(ref i31)", "(ref (shared i31))");

@@ -2906,6 +2906,9 @@ function __take(): boolean {
   return true;
 }
 
+// The inbox of the thread that calls it.
+function __here(): __Inbox { return __inbox; }
+
 function __threadMain(): void {
   __lock(220);
   const job = __sharedState.starting.pop();

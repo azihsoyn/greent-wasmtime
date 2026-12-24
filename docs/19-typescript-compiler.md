@@ -123,9 +123,28 @@ Apple M5 Pro（高性能コア 6 個）で、それぞれ 3 回測った。
 - `go(() => 1)` を 1,000 本起こして全部待つと 2.6〜3.1 ms。
 - `go` を使うプログラムは、1 スレッドだけで動く部分も遅くなる。`fib(35)` は 13.7 から 15.5 ms、オブジェクトを作る方は 16 から 19 ms になった（Node は 45.5 ms と 20.5 ms）。GC が全スレッドを止める場所のため。
 
+### `Mutex` と `Channel`
+
+2 つのスレッドが同時に `count++` や `Map` への書き込みをすると、値が壊れることがある。そのために `greent:threads` には次の 2 つがある。
+
+```ts
+const m = new Mutex();
+m.run(() => { count++; });
+const ch = new Channel<number>(8);
+await ch.send(1);
+for await (const v of ch) console.log(v);
+```
+
+- `Mutex` の `lock()` は、取れるまでその green thread を止める。空いているかどうかは GC の配列のアトミック命令で調べ、待つときだけ線形メモリの語（64 個を使い回す）で待つ。
+- `m.run(f)` の `f` が `await` したあとの部分は、ロックの外で動く。
+- `Channel` の `send` と `recv` は Promise を返す。値はコピーしない。2 つのスレッドの間の往復は 1.1〜1.6 µs。
+- async 関数の `finally` は、起きた例外をオブジェクトに入れておく。shared の struct は `exnref` を持てないので、スレッドを使うプログラムでは、投げられた値そのものを持って投げ直す。
+- greent では、共有の `i31` に `ref.test (shared eq)` をすると誤って 0 になる。そのため、真偽値の `===` は別に比べる。
+
 まだないもの:
 
-- 同じオブジェクトを同時に書き換えるための `Atomics`・ロック・チャネル。`count++` や `Map` への書き込みは、`await` で順番を決めないと壊れた値になることがある。
+- `Atomics` と `SharedArrayBuffer`。
+- チャネルやロックの待ち合いで止まったこと（デッドロック）の検出。プログラムは終わらない。
 - 同じオブジェクトを、2 つのスレッドが同時に初めて `Map` のキーにすると、見つからなくなることがある。
 - 標準の `Worker` と `node:worker_threads`。
 
