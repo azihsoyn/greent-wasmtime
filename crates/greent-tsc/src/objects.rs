@@ -1020,6 +1020,9 @@ impl<'a> Compiler<'a> {
         if self.record_value(got).is_some() {
             return self.err(e.span(), "a record cannot be spread into an object with known fields yet");
         }
+        if self.classes[c].fields.iter().any(|f| f.0.starts_with("get.") || f.0.starts_with("set.")) {
+            return self.err(e.span(), "an object with getters or setters cannot be spread yet");
+        }
         let obj = func.temp(got);
         func.emit(&format!("local.set {obj}"));
         for (k, (name, t)) in self.classes[c].fields.clone().into_iter().enumerate() {

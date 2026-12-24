@@ -1140,7 +1140,7 @@ impl<'a> Compiler<'a> {
                 }
                 return Ok(self.narrowed_read(func, raw, key.as_deref(), ty));
             }
-            if self.classes[c].methods.contains_key(&format!("get.{name}")) {
+            if self.has_accessor(c, &format!("get.{name}")) {
                 return self.accessor(func, m.span, obj, &format!("get.{name}"), Vec::new());
             }
             if name == "length" && self.is_tuple(c) {
@@ -1218,6 +1218,12 @@ impl<'a> Compiler<'a> {
     }
 
     /// Calls method `name` of the object on the stack, of type `ty`.
+    /// Whether class `c` has the getter or setter `name`: a method, or a
+    /// field with a function if it is that of an object literal.
+    pub(super) fn has_accessor(&self, c: usize, name: &str) -> bool {
+        self.classes[c].methods.contains_key(name) || self.field(c, name).is_some()
+    }
+
     pub(super) fn accessor(&mut self, func: &mut Func, span: Span, ty: Ty, name: &str, args: Vec<ast::ExprOrSpread>) -> R<Ty> {
         const OF: &str = "%of";
         func.scopes.push(Default::default());

@@ -482,3 +482,15 @@ fn typeof_types_match_node() {
 fn tuples_match_node() {
     run("tuples");
 }
+
+/// `console.group`, `table`, `count`, `assert` and `dir`.
+#[test]
+fn console_methods_match_node() {
+    run("console-methods");
+}
+
+/// Getters and setters of object literals, and tagged templates.
+#[test]
+fn literals_match_node() {
+    run("literals");
+}
