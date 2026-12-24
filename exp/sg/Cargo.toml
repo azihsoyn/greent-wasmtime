@@ -8,6 +8,9 @@ wasmtime = { path = "../../vendor/wasmtime-src/crates/wasmtime", default-feature
 wasmtime-wasi = { path = "../../vendor/wasmtime-src/crates/wasi", default-features = false, features = ["p1"] }
 libc = "0.2"
 greent-llvm = { path = "../../crates/greent-llvm" }
+[features]
+# SG_TARGET=TRIPLE with COMPILE_TO: compile for another CPU.
+cross = ["wasmtime/all-arch"]
 [patch.crates-io]
 json-from-wast = { path = "../../vendor/wasmtime-src/wasm-tools/json-from-wast" }
 wasm-encoder = { path = "../../vendor/wasmtime-src/wasm-tools/wasm-encoder" }

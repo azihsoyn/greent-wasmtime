@@ -51,6 +51,7 @@ fn main() -> Result<()> {
     if std::env::var_os("SG_LLVM").is_some() {
         c.external_function_compiler(std::sync::Arc::new(greent_llvm::LlvmCompiler { verbose: std::env::var_os("SG_VERBOSE").is_some() }));
     }
+    if let Ok(t) = std::env::var("SG_TARGET") { c.target(&t)?; }
     let e = Engine::new(&c)?;
     // COMPILE_TO=FILE: compile the one program given and write its code there;
     // CWASM=FILE: run that code instead of compiling.
