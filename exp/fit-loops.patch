@@ -22,19 +22,89 @@ index 40b38235..ed9e4829 100644
      fn gen_stack_lower_bound_jump(limit_reg: Reg, handler: &ExternalName) -> SmallInstVec<Self::I> {
          smallvec![Inst::StackLimitJump {
              limit: limit_reg,
+diff --git a/cranelift/codegen/src/isa/x64/inst/emit.rs b/cranelift/codegen/src/isa/x64/inst/emit.rs
+index ed931c33..cf698759 100644
+--- a/cranelift/codegen/src/isa/x64/inst/emit.rs
++++ b/cranelift/codegen/src/isa/x64/inst/emit.rs
+@@ -2189,7 +2189,10 @@ fn emit_maybe_shrink(inst: &AsmInst, sink: &mut impl asm::CodeSink) {
+             m32,
+             sink,
+             |dst, amode, s| leal_rm::<R>::new(dst, amode).encode(s),
+-            |dst, simm32, s| addl_mi::<R>::new(dst, simm32.cast_unsigned()).encode(s),
++            |dst, simm32, s| match i8::try_from(simm32) {
++                Ok(simm8) if short_add_enabled() => addl_mi_sxb::<R>::new(dst, simm8).encode(s),
++                _ => addl_mi::<R>::new(dst, simm32.cast_unsigned()).encode(s),
++            },
+             |dst, reg, s| addl_rm::<R>::new(dst, reg).encode(s),
+         ),
+         Inst::leaq_rm(leaq_rm { r64, m64 }) => emit_lea(
+@@ -2197,7 +2200,10 @@ fn emit_maybe_shrink(inst: &AsmInst, sink: &mut impl asm::CodeSink) {
+             m64,
+             sink,
+             |dst, amode, s| leaq_rm::<R>::new(dst, amode).encode(s),
+-            |dst, simm32, s| addq_mi_sxl::<R>::new(dst, simm32).encode(s),
++            |dst, simm32, s| match i8::try_from(simm32) {
++                Ok(simm8) if short_add_enabled() => addq_mi_sxb::<R>::new(dst, simm8).encode(s),
++                _ => addq_mi_sxl::<R>::new(dst, simm32).encode(s),
++            },
+             |dst, reg, s| addq_rm::<R>::new(dst, reg).encode(s),
+         ),
+ 
+@@ -2207,6 +2213,18 @@ fn emit_maybe_shrink(inst: &AsmInst, sink: &mut impl asm::CodeSink) {
+     }
+ }
+ 
++/// greent patch: add a constant that fits in a byte with the 3-byte form.
++#[cfg(feature = "std")]
++fn short_add_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_SHORT_ADD").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn short_add_enabled() -> bool {
++    true
++}
++
+ /// If `lea` can actually get encoded as an `add` then do that instead.
+ /// Currently all candidate `iadd`s become an `lea` pseudo-instruction here but
+ /// maximizing the use of `lea` is not necessarily optimal. The `lea`
 diff --git a/cranelift/codegen/src/isa/x64/inst/mod.rs b/cranelift/codegen/src/isa/x64/inst/mod.rs
-index cf4ceef1..49161af5 100644
+index cf4ceef1..104bdfc1 100644
 --- a/cranelift/codegen/src/isa/x64/inst/mod.rs
 +++ b/cranelift/codegen/src/isa/x64/inst/mod.rs
 @@ -1558,6 +1558,8 @@ impl MachInst for Inst {
          }
      }
  
-+    const FIT_LOOPS: bool = true;
++    const TIGHTEN: bool = true;
 +
      fn function_alignment() -> FunctionAlignment {
          FunctionAlignment {
              minimum: 1,
+@@ -1803,4 +1805,22 @@ impl MachInstLabelUse for LabelUse {
+             _ => None,
+         }
+     }
++
++    // The byte in front of an address relative to `%rip` is a ModRM byte below
++    // 0x40, so it is none of these.
++    fn short_branch_start(self, code: &[u8], offset: CodeOffset) -> Option<CodeOffset> {
++        match (self, &code[..offset as usize]) {
++            (LabelUse::JmpRel32, [.., 0x0f, 0x80..=0x8f]) => Some(offset - 2),
++            (LabelUse::JmpRel32, [.., 0xe9]) => Some(offset - 1),
++            _ => None,
++        }
++    }
++
++    fn short_branch(self, code: &[u8], start: CodeOffset, to: i8) -> [u8; 2] {
++        let opcode = match code[start as usize..] {
++            [0x0f, jcc, ..] => jcc - 0x10,
++            _ => 0xeb,
++        };
++        [opcode, to as u8]
++    }
+ }
 diff --git a/cranelift/codegen/src/machinst/abi.rs b/cranelift/codegen/src/machinst/abi.rs
 index 6d43725d..c4ccd018 100644
 --- a/cranelift/codegen/src/machinst/abi.rs
@@ -132,167 +202,350 @@ index 6d43725d..c4ccd018 100644
              }
  
 diff --git a/cranelift/codegen/src/machinst/buffer.rs b/cranelift/codegen/src/machinst/buffer.rs
-index 561dfd8a..a1cdffec 100644
+index 561dfd8a..a68d900d 100644
 --- a/cranelift/codegen/src/machinst/buffer.rs
 +++ b/cranelift/codegen/src/machinst/buffer.rs
-@@ -839,6 +839,91 @@ impl<I: VCodeInst> MachBuffer<I> {
+@@ -306,6 +306,48 @@ impl core::fmt::Display for LabelOrOffset {
+     }
+ }
+ 
++/// greent patch: the size of a cache line.
++pub(crate) const CACHE_LINE: CodeOffset = 64;
++
++/// The size of a short branch.
++const SHORT_BRANCH: CodeOffset = 2;
++
++/// A change of the emitted code: `skip` bytes at `at` go away, or `pad` bytes of
++/// padding come in front of it.
++struct Edit {
++    at: CodeOffset,
++    skip: CodeOffset,
++    pad: CodeOffset,
++    /// How far the code after this moves in all.
++    delta: i32,
++}
++
++/// The changes of `MachBuffer::tighten`, in the order of the code.
++#[derive(Default)]
++pub(crate) struct Edits {
++    list: Vec<Edit>,
++}
++
++impl Edits {
++    /// Where the instruction at `offset`, or the field in one, is now.
++    pub(crate) fn map(&self, offset: CodeOffset) -> CodeOffset {
++        self.moved(offset, self.list.partition_point(|e| e.at <= offset))
++    }
++
++    /// Where the instruction that ended at `offset` ends now.
++    fn map_end(&self, offset: CodeOffset) -> CodeOffset {
++        self.moved(
++            offset,
++            self.list.partition_point(|e| e.at < offset || (e.at == offset && e.skip > 0)),
++        )
++    }
++
++    fn moved(&self, offset: CodeOffset, edits: usize) -> CodeOffset {
++        let last = edits.checked_sub(1).map(|i| &self.list[i]);
++        offset.wrapping_add_signed(last.map_or(0, |e| e.delta))
++    }
++}
++
+ /// A buffer of output to be produced, fixed up, and then emitted to a CodeSink
+ /// in bulk.
+ ///
+@@ -839,6 +881,209 @@ impl<I: VCodeInst> MachBuffer<I> {
          // Post-invariant: by `optimize_branches()` (see argument there).
      }
  
-+    /// greent patch: the offset of `label`, if the code from there to the end
-+    /// can still move: it holds nothing that `move_tail` does not move along.
-+    pub(crate) fn movable_tail(&self, label: MachLabel) -> Option<CodeOffset> {
-+        let start = self.label_offsets[label.0 as usize];
-+        if start == UNKNOWN_LABEL_OFFSET || self.label_aliases[label.0 as usize] != UNKNOWN_LABEL {
-+            return None;
-+        }
-+        let before = |offset: Option<CodeOffset>| offset.is_none_or(|o| o < start);
-+        // A call right in front of `label` returns to `start`, which stays.
-+        let returned = |ret_addr: Option<CodeOffset>| ret_addr.is_none_or(|r| r <= start);
-+        let movable = !self.open_patchable
-+            && self.fixup_records.is_empty()
-+            && before(self.relocs.last().map(|r| r.offset))
-+            && returned(self.call_sites.last().map(|c| c.ret_addr))
-+            && returned(self.patchable_call_sites.last().map(|c| c.ret_addr))
-+            && before(self.debug_tags.last().map(|t| t.offset))
-+            && returned(self.user_stack_maps.last().map(|m| m.0))
-+            && before(self.unwind_info.last().map(|u| u.0))
-+            && before(self.used_constants.last().map(|c| c.1));
-+        movable.then_some(start)
-+    }
-+
-+    /// greent patch: move the code from `start` to `end`, a `movable_tail`, past
-+    /// the padding emitted after it. `labels` are the blocks bound since `start`;
-+    /// the labels from `first_label` on were made since.
-+    pub(crate) fn move_tail(
++    /// greent patch: make the branches whose target is near short, and pad so
++    /// that small loops do not span one more cache line than they have to.
++    /// `loops` are the labels at the start and the end of each loop, in the order
++    /// of the code, none inside another; without a label, the loop ends with the
++    /// code. Call this when all code is emitted, before `finish`. Returns the
++    /// changes, and whether there is any small loop.
++    pub(crate) fn tighten(
 +        &mut self,
-+        start: CodeOffset,
-+        end: CodeOffset,
-+        labels: impl Iterator<Item = MachLabel>,
-+        first_label: usize,
-+    ) {
-+        let by = self.cur_offset() - end;
-+        self.data[start as usize..].rotate_right(by as usize);
-+        let made = (first_label..self.label_offsets.len()).map(|l| MachLabel(l as u32));
-+        for label in labels.chain(made) {
-+            let offset = &mut self.label_offsets[label.0 as usize];
-+            if *offset != UNKNOWN_LABEL_OFFSET && *offset >= start {
-+                *offset += by;
-+            }
++        loops: &[(MachLabel, Option<MachLabel>)],
++        loop_lines: u32,
++        whole_loops: bool,
++        short_branches: bool,
++    ) -> (Edits, bool) {
++        let mut edits = Edits::default();
++        let end = self.cur_offset();
++        if self.open_patchable
++            || !self.patchable_call_sites.is_empty()
++            || !self.debug_tags.is_empty()
++            || !self.fixup_records.is_empty()
++            || !self.used_constants.is_empty()
++        {
++            return (edits, false);
 +        }
-+        // These are in the order of their offsets.
-+        for f in self.pending_fixup_records.iter_mut().rev() {
-+            if f.offset < start {
++
++        // Branches that may become short: start, old size and target.
++        struct Branch {
++            start: CodeOffset,
++            size: CodeOffset,
++            target: CodeOffset,
++        }
++        let mut branches: Vec<Branch> = Vec::new();
++        for f in &self.pending_fixup_records {
++            let target = self.resolve_label_offset(f.label);
++            // No more than half of the code in between can go away.
++            if !short_branches {
 +                break;
 +            }
-+            f.offset += by;
++            if target == UNKNOWN_LABEL_OFFSET || target.abs_diff(f.offset) > 3 * 128 {
++                continue;
++            }
++            if let Some(start) = f.kind.short_branch_start(&self.data, f.offset) {
++                let size = f.offset + f.kind.patch_size() - start;
++                branches.push(Branch { start, size, target });
++            }
 +        }
-+        for t in self.inner.traps.iter_mut().rev() {
-+            if t.offset < start {
++        branches.sort_unstable_by_key(|b| b.start);
++
++        let mut small: SmallVec<[(CodeOffset, CodeOffset); 8]> = SmallVec::new();
++        for &(header, after) in loops {
++            let start = self.label_offsets[header.0 as usize];
++            let after = after.map_or(end, |l| self.label_offsets[l.0 as usize]);
++            if start == UNKNOWN_LABEL_OFFSET
++                || after == UNKNOWN_LABEL_OFFSET
++                || self.label_aliases[header.0 as usize] != UNKNOWN_LABEL
++                || after <= start
++                || after - start > 3 * loop_lines * CACHE_LINE
++                || small.last().is_some_and(|l| start < l.1)
++            {
++                continue;
++            }
++            small.push((start, after));
++        }
++
++        // Take all of them as short, and take back those that do not reach. The
++        // padding depends on the sizes, so it is computed again each time.
++        let mut any_small;
++        loop {
++            edits.list.clear();
++            any_small = false;
++            let mut delta = 0i32;
++            let mut b = 0;
++            let add = |edits: &mut Edits, delta: &mut i32, branch: &Branch| {
++                *delta -= (branch.size - SHORT_BRANCH) as i32;
++                edits.list.push(Edit {
++                    at: branch.start + SHORT_BRANCH,
++                    skip: branch.size - SHORT_BRANCH,
++                    pad: 0,
++                    delta: *delta,
++                });
++            };
++            for &(start, after) in &small {
++                while b < branches.len() && branches[b].start < start {
++                    add(&mut edits, &mut delta, &branches[b]);
++                    b += 1;
++                }
++                let inside = branches[b..].iter().take_while(|b| b.start < after);
++                let saved: CodeOffset = inside.map(|b| b.size - SHORT_BRANCH).sum();
++                let size = after - start - saved;
++                if size > loop_lines * CACHE_LINE {
++                    continue;
++                }
++                any_small = true;
++                let offset = start.wrapping_add_signed(delta) % CACHE_LINE;
++                let wasted = if whole_loops {
++                    offset != 0
++                } else {
++                    (offset + size).div_ceil(CACHE_LINE) > size.div_ceil(CACHE_LINE)
++                };
++                if wasted {
++                    let pad = CACHE_LINE - offset;
++                    delta += pad as i32;
++                    edits.list.push(Edit {
++                        at: start,
++                        skip: 0,
++                        pad,
++                        delta,
++                    });
++                }
++            }
++            for branch in &branches[b..] {
++                add(&mut edits, &mut delta, branch);
++            }
++            let before = branches.len();
++            branches.retain(|b| {
++                let from = edits.map(b.start) + SHORT_BRANCH;
++                i8::try_from(i64::from(edits.map(b.target)) - i64::from(from)).is_ok()
++            });
++            if branches.len() == before {
 +                break;
 +            }
-+            t.offset += by;
 +        }
-+        for l in self.inner.srclocs.iter_mut().rev() {
-+            if l.end <= start {
-+                break;
++        if edits.list.is_empty() {
++            return (edits, any_small);
++        }
++
++        // Copy the code.
++        let nops = I::gen_nop_units();
++        let last = edits.list.last().unwrap().delta;
++        let mut data: SmallVec<[u8; 1024]> =
++            SmallVec::with_capacity(end.wrapping_add_signed(last) as usize);
++        let mut from = 0;
++        for e in &edits.list {
++            data.extend_from_slice(&self.data[from..e.at as usize]);
++            from = (e.at + e.skip) as usize;
++            let mut pad = e.pad as usize;
++            while pad > 0 {
++                let nop = nops.iter().filter(|n| n.len() <= pad).max_by_key(|n| n.len());
++                let nop = nop.expect("there is a nop of the smallest size");
++                data.extend_from_slice(nop);
++                pad -= nop.len();
 +            }
-+            l.end += by;
-+            if l.start >= start {
-+                l.start += by;
++        }
++        data.extend_from_slice(&self.data[from..]);
++
++        // Write the short branches; the others still have their fixups.
++        let mut done = branches.iter().peekable();
++        self.pending_fixup_records.sort_by_key(|f| f.offset);
++        let old = mem::take(&mut self.inner.data);
++        self.pending_fixup_records.retain(|f| {
++            let end = f.offset + f.kind.patch_size();
++            match done.next_if(|b| b.start + b.size == end) {
++                Some(b) => {
++                    let start = edits.map(b.start);
++                    let to = i64::from(edits.map(b.target)) - i64::from(start + SHORT_BRANCH);
++                    let code = f.kind.short_branch(&old, b.start, i8::try_from(to).unwrap());
++                    data[start as usize..][..code.len()].copy_from_slice(&code);
++                    false
++                }
++                None => true,
 +            }
++        });
++        assert!(done.next().is_none());
++        self.inner.data = data;
++
++        for f in &mut self.pending_fixup_records {
++            f.offset = edits.map(f.offset);
++        }
++        for l in &mut self.label_offsets {
++            if *l != UNKNOWN_LABEL_OFFSET {
++                *l = edits.map(*l);
++            }
++        }
++        let inner = &mut *self.inner;
++        for t in &mut inner.traps {
++            t.offset = edits.map(t.offset);
++        }
++        for r in &mut inner.relocs {
++            r.offset = edits.map(r.offset);
++        }
++        // These are at the end of an instruction, not at the start of the next.
++        for c in &mut inner.call_sites {
++            c.ret_addr = edits.map_end(c.ret_addr);
++        }
++        for m in &mut inner.user_stack_maps {
++            m.0 = edits.map_end(m.0);
++        }
++        for u in &mut inner.unwind_info {
++            u.0 = edits.map_end(u.0);
++        }
++        for l in &mut inner.srclocs {
++            l.start = edits.map(l.start);
++            l.end = edits.map_end(l.end);
 +        }
 +        if let Some((offset, _)) = &mut self.cur_srcloc {
-+            if *offset >= start {
-+                *offset += by;
-+            }
++            *offset = edits.map(*offset);
 +        }
-+        for b in self.latest_branches.iter_mut().rev() {
-+            if b.start < start {
-+                break;
-+            }
-+            b.start += by;
-+            b.end += by;
-+        }
-+        if self.labels_at_tail_off >= start {
-+            self.labels_at_tail_off += by;
-+        }
-+    }
-+
-+    /// The number of labels made so far.
-+    pub(crate) fn num_labels(&self) -> usize {
-+        self.label_offsets.len()
++        // All of this is about the end of the old code.
++        self.latest_branches.clear();
++        self.labels_at_tail.clear();
++        self.labels_at_tail_off = self.cur_offset();
++        (edits, any_small)
 +    }
 +
      /// Lazily clear `labels_at_tail` if the tail offset has moved beyond the
      /// offset that it applies to.
      fn lazily_clear_labels_at_tail(&mut self) {
 diff --git a/cranelift/codegen/src/machinst/buffers.rs b/cranelift/codegen/src/machinst/buffers.rs
-index 5216a034..5550403b 100644
+index 5216a034..69ed482f 100644
 --- a/cranelift/codegen/src/machinst/buffers.rs
 +++ b/cranelift/codegen/src/machinst/buffers.rs
-@@ -114,6 +114,24 @@ impl<'a, I: VCodeInst> MachBuffers<'a, I> {
+@@ -114,6 +114,21 @@ impl<'a, I: VCodeInst> MachBuffers<'a, I> {
          }
      }
  
-+    /// greent patch: `MachBuffer::move_tail`, with the references to constants.
-+    pub(crate) fn move_tail(
++    /// greent patch: `MachBuffer::tighten`, with the references to constants.
++    pub(crate) fn tighten(
 +        &mut self,
-+        start: CodeOffset,
-+        end: CodeOffset,
-+        labels: impl Iterator<Item = MachLabel>,
-+        first_label: usize,
-+    ) {
-+        let by = self.text.cur_offset() - end;
-+        for r in self.refs.iter_mut().rev() {
-+            if r.offset < start {
-+                break;
-+            }
-+            r.offset += by;
++        loops: &[(MachLabel, Option<MachLabel>)],
++        loop_lines: u32,
++        whole_loops: bool,
++        short_branches: bool,
++    ) -> bool {
++        let (edits, small) = self.text.tighten(loops, loop_lines, whole_loops, short_branches);
++        for r in &mut self.refs {
++            r.offset = edits.map(r.offset);
 +        }
-+        self.text.move_tail(start, end, labels, first_label);
++        small
 +    }
 +
      /// Emits the constants into the `rodata` buffer, if it is present.
      ///
      /// Returns the start of each constant and the references to the constants.
 diff --git a/cranelift/codegen/src/machinst/mod.rs b/cranelift/codegen/src/machinst/mod.rs
-index 5bde07f6..717137d4 100644
+index 5bde07f6..a1fb0cc8 100644
 --- a/cranelift/codegen/src/machinst/mod.rs
 +++ b/cranelift/codegen/src/machinst/mod.rs
-@@ -396,6 +396,10 @@ pub trait MachInst: Clone + Debug {
+@@ -396,6 +396,9 @@ pub trait MachInst: Clone + Debug {
          offset
      }
  
-+    /// greent patch: whether a small loop should span as few cache lines as its
-+    /// size allows.
-+    const FIT_LOOPS: bool = false;
++    /// greent patch: whether to run `MachBuffer::tighten` on the emitted code.
++    const TIGHTEN: bool = false;
 +
      /// What is the worst-case instruction size emitted by this instruction type?
      fn worst_case_size() -> CodeOffset;
  
+@@ -509,6 +512,18 @@ pub trait MachInstLabelUse: Clone + Copy + Debug + Eq {
+     /// This returns `None` if the relocation doesn't have a corresponding
+     /// representation for the target architecture.
+     fn from_reloc(reloc: Reloc, addend: Addend) -> Option<Self>;
++
++    /// greent patch: if the use at `offset` belongs to a branch that also has a
++    /// 2-byte form, the start of that branch. It ends with the use.
++    fn short_branch_start(self, _code: &[u8], _offset: CodeOffset) -> Option<CodeOffset> {
++        None
++    }
++
++    /// greent patch: the 2-byte form of the branch at `start`, which goes `to`
++    /// bytes past its end.
++    fn short_branch(self, _code: &[u8], _start: CodeOffset, _to: i8) -> [u8; 2] {
++        unreachable!("no short branches")
++    }
+ }
+ 
+ /// Classification of call instruction types for granular analysis.
 diff --git a/cranelift/codegen/src/machinst/vcode.rs b/cranelift/codegen/src/machinst/vcode.rs
-index 89b585f5..106f8ffe 100644
+index 89b585f5..4c96f21a 100644
 --- a/cranelift/codegen/src/machinst/vcode.rs
 +++ b/cranelift/codegen/src/machinst/vcode.rs
-@@ -207,6 +207,36 @@ pub struct VCode<I: VCodeInst> {
+@@ -207,6 +207,37 @@ pub struct VCode<I: VCodeInst> {
      log2_min_function_alignment: u8,
  }
  
-+/// greent patch: the size of a cache line.
-+const CACHE_LINE: CodeOffset = 64;
-+
-+/// Whether `size` bytes at `start` span more cache lines than they have to.
-+fn wasted_line(start: CodeOffset, size: CodeOffset) -> bool {
-+    if fit_loops() > 10 {
-+        return start % CACHE_LINE != 0;
-+    }
-+    (start % CACHE_LINE + size).div_ceil(CACHE_LINE) > size.div_ceil(CACHE_LINE)
-+}
-+
 +/// The most cache lines that a loop kept from spanning one more may take.
 +fn fit_loops_lines() -> u32 {
 +    fit_loops() % 10
++}
++
++/// greent patch: whether to use the short form of near branches.
++#[cfg(feature = "std")]
++fn short_jumps_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var("GREENT_CRANELIFT_SHORT_JUMPS").is_ok_and(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn short_jumps_enabled() -> bool {
++    false
 +}
 +
 +#[cfg(feature = "std")]
@@ -312,7 +565,7 @@ index 89b585f5..106f8ffe 100644
  /// The result of `VCode::emit`. Contains all information computed
  /// during emission: actual machine code, optionally a disassembly,
  /// and optionally metadata about the code layout.
-@@ -983,6 +1013,67 @@ impl<I: VCodeInst> VCode<I> {
+@@ -983,6 +1014,36 @@ impl<I: VCodeInst> VCode<I> {
          (tail > header && shared).then_some(tail)
      }
  
@@ -346,48 +599,17 @@ index 89b585f5..106f8ffe 100644
 +        loops
 +    }
 +
-+    /// greent patch: the loop from `header` to the end of the buffer has just
-+    /// been emitted, so its size is known. If it is small and spans more cache
-+    /// lines than it has to, move it to the start of the next one. `blocks` are
-+    /// the blocks bound since the header. Returns whether the loop is small.
-+    fn fit_loop(
-+        &self,
-+        buffer: &mut MachBuffers<I>,
-+        header: BlockIndex,
-+        blocks: &[BlockIndex],
-+        first_label: usize,
-+    ) -> bool {
-+        let Some(start) = buffer.movable_tail(MachLabel::from_block(header)) else {
-+            return false;
-+        };
-+        let end = buffer.cur_offset();
-+        let size = end - start;
-+        if size == 0 || size > fit_loops_lines() * CACHE_LINE {
-+            return false;
-+        }
-+        if wasted_line(start, size) {
-+            let to = end + start.next_multiple_of(CACHE_LINE) - start;
-+            while buffer.cur_offset() < to {
-+                let nop = I::gen_nop((to - buffer.cur_offset()) as usize);
-+                nop.emit(buffer, &self.emit_info, &mut Default::default());
-+            }
-+            let labels = blocks.iter().map(|&b| MachLabel::from_block(b));
-+            buffer.move_tail(start, end, labels, first_label);
-+        }
-+        true
-+    }
-+
      /// Emit the instructions to a `MachBuffer`, containing fixed-up
      /// code and external reloc/trap/etc. records ready for use. Takes
      /// the regalloc results as well.
-@@ -1080,6 +1171,22 @@ impl<I: VCodeInst> VCode<I> {
+@@ -1080,6 +1141,18 @@ impl<I: VCodeInst> VCode<I> {
          let mut threaded = self.threaded_dispatch_copies(regalloc, &ra_edits_per_block);
          let hot = final_order.len() - cold_blocks.len();
          self.rotate_loops(&mut final_order[..hot], &ra_edits_per_block, &threaded.jumps);
 +        // greent patch: innermost loops, to keep small ones from spanning one
 +        // more cache line than they have to.
 +        let fit_lines = fit_loops_lines();
-+        let fit = I::FIT_LOOPS
++        let fit = I::TIGHTEN
 +            && fit_lines > 0
 +            && self.debug_value_labels.is_empty()
 +            && !flags.machine_code_cfg_info();
@@ -396,53 +618,39 @@ index 89b585f5..106f8ffe 100644
 +        } else {
 +            FxHashMap::default()
 +        };
-+        // Header, position in `final_order` of the header and of the last block,
-+        // and the number of labels at the start.
-+        let mut open_loop: Option<(BlockIndex, usize, usize, usize)> = None;
-+        let mut small_loops = false;
          let mut bb_padding = match flags.bb_padding_log2_minus_one() {
              0 => Vec::new(),
              n => vec![0; 1 << (n - 1)],
-@@ -1092,7 +1199,7 @@ impl<I: VCodeInst> VCode<I> {
-         // Pairs that a later spill emits: its index and the instruction.
-         let mut sunk: SmallVec<[(usize, PReg, I); 4]> = SmallVec::new();
- 
--        for &block in final_order.iter() {
-+        for (position, &block) in final_order.iter().enumerate() {
-             trace!("emitting block {:?}", block);
- 
-             // Call the new block hook for state
-@@ -1190,6 +1297,16 @@ impl<I: VCodeInst> VCode<I> {
-             // Now emit the regular block body.
- 
-             buffer.bind_label(MachLabel::from_block(block), state.ctrl_plane_mut());
-+            if let Some((header, first, last, labels)) = open_loop {
-+                if last + 1 == position {
-+                    small_loops |=
-+                        self.fit_loop(&mut buffer, header, &final_order[first..=position], labels);
-+                    open_loop = None;
-+                }
-+            }
-+            if let Some(&last) = loops.get(&block) {
-+                open_loop = Some((block, position, last, buffer.num_labels()));
-+            }
- 
-             if want_disasm {
-                 writeln!(&mut disasm, "block{}:", block.index()).unwrap();
-@@ -1562,8 +1679,11 @@ impl<I: VCodeInst> VCode<I> {
+@@ -1562,8 +1635,27 @@ impl<I: VCodeInst> VCode<I> {
          // emission state is not needed anymore, move control plane back out
          *ctrl_plane = state.take_ctrl_plane();
  
 -        let func_body_len = buffer.cur_offset();
-+        if let Some((header, first, _, labels)) = open_loop {
-+            small_loops |= self.fit_loop(&mut buffer, header, &final_order[first..], labels);
++        // greent patch
++        let mut small_loops = false;
++        let tighten = I::TIGHTEN
++            && (short_jumps_enabled() || fit)
++            && self.debug_value_labels.is_empty()
++            && !flags.machine_code_cfg_info()
++            && flags.bb_padding_log2_minus_one() == 0;
++        if tighten {
++            let label = |i: usize| MachLabel::from_block(final_order[i]);
++            let mut ranges: SmallVec<[_; 8]> = SmallVec::new();
++            for i in 0..final_order.len() {
++                if let Some(&last) = loops.get(&final_order[i]) {
++                    let after = (last + 1 < final_order.len()).then(|| label(last + 1));
++                    ranges.push((label(i), after));
++                }
++            }
++            small_loops =
++                buffer.tighten(&ranges, fit_lines, fit_loops() > 10, short_jumps_enabled());
 +        }
  
 +        let func_body_len = buffer.cur_offset();
          // Create `bb_edges` and final (filtered) `bb_starts`.
          let mut bb_edges = vec![];
          let mut bb_offsets = vec![];
-@@ -1601,6 +1721,9 @@ impl<I: VCodeInst> VCode<I> {
+@@ -1601,6 +1693,9 @@ impl<I: VCodeInst> VCode<I> {
                  refs,
              });
  
