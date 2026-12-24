@@ -1000,6 +1000,20 @@ Change in time against the change turned off, on GitHub's runners (6 code layout
 - QuickJS ran on 9 N2, 3 V3 and 8 x86_64 runners, Sightglass on 14, 6 and 6. These three are the only Sightglass programs whose machine code changes. "Not measurable": two runs of the same setting differed by more.
 - Why starlingmonkey-markdown is slightly slower on arm64 has not been looked into. StarlingMonkey's compiled file grows by 0.05%.
 
+## Multiplies by 3, 5 and 9 take a lea (2026-12-25)
+
+`patches/cranelift-mul-lea.patch`, `GREENT_CRANELIFT_MUL_LEA` (`=0` turns it off), x86_64 only. An `imul` takes 3 cycles. `x * 9` is `x + x * 8`, which is one `lea`, and the same goes for 3 and 5. For one of these times a power of two (6, 10, 12, 24 and so on), a shift follows the `lea`. Such multiplies come from arrays with elements of 12 or 24 bytes, and from hash functions.
+
+Change in time on GitHub's x86_64 runners against the same code with the switch off (8 code layouts; 10 Intel and 10 AMD machines). "Same code" is the code with the switch off, measured again.
+
+| | Intel | same code | AMD | same code |
+| --- | ---: | ---: | ---: | ---: |
+| gcc-loops | -0.71 ± 0.18% | -0.31 ± 0.17% | -1.61 ± 0.74% | -0.11 ± 0.68% |
+| hashset | -0.69 ± 0.25% | +0.27 ± 0.20% | +0.70 ± 1.08% | +0.81 ± 1.51% |
+| shootout-sieve | +0.18 ± 0.14% | +0.24 ± 0.10% | +1.71 ± 0.69% | +0.52 ± 0.44% |
+
+The machine code of all 29 Sightglass programs changes, but none of the other 26 clearly changes by more than two runs of the same code differ. In shootout-sieve, only the functions that format text and parse numbers changed, not the sieve itself. Compile time stays the same.
+
 ## The address of the next element takes one addition (2026-12-24)
 
 `patches/cranelift-or-sum.patch`, `GREENT_CRANELIFT_OR_SUM` (`=0` turns it off). A heap compares elements `2i` and `2i + 1` of an array. `2i` is even, so compilers write the second index as `2i | 1`. Cranelift did not see an addition there and computed the second address from the start. When the low bits of `x` are known to be zero, `x | c` is now treated as `x + c`, and a constant is added to the address of element `x`: one instruction instead of three on x86_64, and instead of two on arm64.
