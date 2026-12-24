@@ -23,3 +23,14 @@ Uint16Array(3) [ 0, 0, 1 ] undefined 0
 1
 [ '0' ]
 [ [ '0', 5 ] ] [ 97 ]
+2.5 undefined 2 b x 2.5
+14
+3 0 3 7
+NaN NaN NaN 3 300 44 45 257 1 44
+{ '0': 0, '1': 0 } { '0': 1.5, '1': 2, a: 1, b: 2 }
+true true false true false true false true
+{ '0': 7, '1': 9, z: 1 } 7 [ '0', '1', 'z' ] Uint8Array(2) [ 7, 8 ]
+0 7
+1 8
+{ '0': 3, n: 1 } { a: 2, n: 1 } { '0': 4, n: 1 } { '0': 'a', '1': 'b', n: 1 }
+true false true { '0': 0, '1': 0, '2': 0 }

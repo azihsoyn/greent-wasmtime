@@ -3344,6 +3344,7 @@ function __any___remove(x: unknown, a: unknown[]): unknown {
 }
 function __indexed(x: unknown, k: unknown): unknown {
   if (typeof k === "number" && __kind(x) === 6) return k >= 0 && k < __size(x) && Math.floor(k) === k ? __valueAt(x, k) : undefined;
+  //%a if (typeof k === "number" && x instanceof __Typed) return k >= 0 && k < x.length && Math.floor(k) === k ? x.__num(k) : undefined;
   const key = __keyText(k);
   return __property(x, key) ?? __methodNamed(x, key);
 }
@@ -3378,6 +3379,7 @@ function __restOf(x: unknown, ...names: string[]): unknown {
 }
 function __spreadInto(to: unknown, x: unknown): void {
   if (typeof x === "string") { for (let i = 0; i < x.length; i++) __setNamed(to, "" + i, [x.charAt(i)]); return; }
+  //%a if (x instanceof __Typed) { for (let i = 0; i < x.length; i++) __setNamed(to, "" + i, [x.__num(i)]); return; }
   if (__kind(x) >= 4) for (const k of __keysOf(x)) __setNamed(to, k, [__property(x, k)]);
 }
 

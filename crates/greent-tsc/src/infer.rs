@@ -1420,6 +1420,9 @@ impl Infer {
                 if !of.only_arrays() {
                     self.escape(v);
                 }
+                if number && self.is_typed(&of) {
+                    return;
+                }
                 // A name that is computed can be any field's.
                 if (of.class.is_some() || of.bits & ANY != 0) && (key.bits & !NUM != 0 || key.class.is_some()) {
                     self.write_all();
@@ -1431,7 +1434,7 @@ impl Infer {
 
     /// Any name can be stored in the instances that `of` holds.
     fn named_from_outside(&mut self, of: &Set) {
-        for c in of.classes().filter(|c| !self.is_shape(*c)).chain(of.lost.iter().copied()).collect::<Vec<_>>() {
+        for c in of.classes().filter(|c| !self.is_shape(*c) && !self.typed.values().any(|t| t == c)).chain(of.lost.iter().copied()).collect::<Vec<_>>() {
             let name = &self.classes[c].name;
             if !self.tables.contains(name) {
                 self.stored_by_name.insert(name.clone());
