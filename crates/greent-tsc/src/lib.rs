@@ -33,6 +33,7 @@ use swc_common::{SourceMap, Span, Spanned, sync::Lrc};
 use swc_ecma_ast as ast;
 
 mod bigint;
+mod by_name;
 mod captures;
 mod reflect;
 mod class_values;
@@ -48,6 +49,7 @@ mod function_props;
 mod generics;
 mod grown;
 mod guards;
+mod hoist;
 mod library;
 mod mixins;
 mod modules;

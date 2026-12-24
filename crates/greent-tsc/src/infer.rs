@@ -1040,7 +1040,7 @@ impl Infer {
             let key = self.eval(&k.expr);
             self.named(&of, &key, true);
             if key.bits & !(NUM | UNDEF) != 0 {
-                self.on_values |= of.bits & (STR | NUM | ARR | ANY) != 0;
+                self.on_values = true;
                 // The method can store the arguments in an array.
                 self.escape(&of);
                 for a in c {

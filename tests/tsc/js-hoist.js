@@ -1,0 +1,14 @@
+(function () { { function inner() { return 1; } } console.log(inner()); })();
+(function () { if (true) { function yes() { return "y"; } } console.log(typeof yes, yes()); })();
+(function () { if (Date.now() < 0) { function never() {} } console.log(typeof never, never); })();
+(function () { if (1 + 1 === 2) { function f(x) { return x < 2 ? x : f(x - 1) + 1; } } else { function f(x) { return "no"; } } console.log(f(3)); })();
+(function () { function outer(a) { if (a) { console.log(g(1)); function g(x) { return x + a; } } return typeof g === "function" ? g(5) : "none"; } console.log(outer(0), outer(2)); })();
+(function () { switch (1) { case 1: function s1() { return "s"; } } console.log(s1()); { function own() { return "in"; } console.log(own()); } { const own = 2; console.log(own); } })();
+(function () { let q = 1; { function q2() { return q; } q++; } console.log(q2()); try { function t() { return "t"; } } catch (e) {} console.log(t()); })();
+if (true) { function top() { return "y"; } } console.log(typeof top, top());
+function start0() { var f; if (Date.now() < 0) f = () => 1; console.log(typeof f, f); } start0();
+function start1() { let f; if (Date.now() < 0) f = function g() {}; console.log(typeof f, f, f === undefined, f == null); } start1();
+function start2() { if (Date.now() < 0) { var f = () => 1; } console.log(typeof f, f); } start2();
+function start3() { let f; if (Date.now() < 0) f = [1]; console.log(typeof f, f); let g; if (Date.now() < 0) g = { a: 1 }; console.log(g); let h; if (Date.now() < 0) h = "s"; console.log(h); let n; if (Date.now() < 0) n = 1; console.log(n); } start3();
+function start4() { for (let i = 0; i < 3; i++) { var x; if (i === 0) x = () => i; console.log(typeof x); } var y; console.log(y); y = "s"; var y; console.log(y); } start4();
+function start5() { var f; var g; const show = () => console.log(f, typeof g); show(); if (Date.now() < 0) { f = () => 1; } g = () => 2; show(); } start5();

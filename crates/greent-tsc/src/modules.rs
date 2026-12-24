@@ -228,6 +228,9 @@ impl Joiner<'_> {
             self.lifted.borrow_mut().extend(names);
         }
         if name != "library.ts" && !name.starts_with("node:") {
+            if javascript {
+                super::hoist::rewrite(&mut module);
+            }
             module.visit_with(&mut *self.functions.borrow_mut());
             self.lifted.borrow_mut().extend(super::nested::lift(&mut module, javascript));
             module.visit_mut_with(&mut *self.bigints.borrow_mut());
@@ -734,6 +737,7 @@ impl Joiner<'_> {
             if by_name || on_values {
                 let mut names = MethodNames::default();
                 scripts.iter().for_each(|s| s.visit_with(&mut names));
+                names.choose();
                 if !by_name {
                     names.classes.clear();
                 }
@@ -748,7 +752,7 @@ impl Joiner<'_> {
                         "fill" | "splice" => format!("a.length === 1 ? of.{NAMED}{i}(a[0]) : a.length === 2 ? of.{NAMED}{i}(a[0], a[1]) : "),
                         _ => String::new(),
                     };
-                    let value = names.texts.contains(n).then(|| format!(" if ({}) return (...a: any[]): any => {few}of.{NAMED}{i}(...a);", of_value(n)));
+                    let value = names.texts.contains(n).then(|| format!(" if ({}) return (...a: any[]): any => {few}of.{NAMED}{i}(...a);", names.of_value(n)));
                     let of_class = names.classes.contains(n).then(|| format!(" return x.{NAMED}{i};"));
                     format!(" case \"{n}\":{}{}", value.unwrap_or_default(), of_class.unwrap_or(" return undefined;".into()))
                 };
@@ -926,6 +930,27 @@ impl VisitMut for NamedMethods<'_> {
 struct MethodNames {
     classes: BTreeSet<String>,
     texts: BTreeSet<String>,
+    /// All strings, and those that are joined with others.
+    all: BTreeSet<String>,
+    parts: BTreeSet<String>,
+    /// The names that are used, such as `Map`.
+    used: HashSet<String>,
+}
+
+impl MethodNames {
+    /// `texts` from all the strings. A name can also be two of them.
+    fn choose(&mut self) {
+        let tables = || OF_VALUES.iter().chain(OF_CLASSES.iter().filter(|(c, _)| self.used.contains(c.rsplit(' ').next().expect("a name"))));
+        let known = |rest: Option<&str>| rest.is_some_and(|r| self.all.contains(r) || self.parts.contains(r));
+        let is = |n: &str| self.all.contains(n) || self.parts.iter().any(|p| known(n.strip_prefix(p.as_str())) || known(n.strip_suffix(p.as_str())));
+        self.texts = tables().flat_map(|t| t.1).filter(|n| is(n)).map(|n| n.to_string()).collect();
+    }
+
+    /// The condition that `x` is a value with the method `name`.
+    fn of_value(&self, name: &str) -> String {
+        let classes = OF_CLASSES.iter().filter(|(c, _)| self.used.contains(c.rsplit(' ').next().expect("a name")));
+        OF_VALUES.iter().chain(classes).filter(|(_, names)| names.contains(&name)).map(|v| v.0).collect::<Vec<_>>().join(" || ")
+    }
 }
 
 /// The methods that `x[name](...)` finds: those of arrays, strings and numbers.
@@ -943,11 +968,18 @@ const OF_VALUES: [(&str, &[&str]); 3] = [
     ("typeof x === \"number\"", &["toExponential", "toFixed", "toPrecision", "toString"]),
 ];
 
-/// The condition that `x` is a value with the method `name`; empty if there
-/// is no such method.
-fn of_value(name: &str) -> String {
-    OF_VALUES.iter().filter(|(_, names)| names.contains(&name)).map(|v| v.0).collect::<Vec<_>>().join(" || ")
-}
+/// And those of classes of the library, if the program names them.
+const OF_CLASSES: [(&str, &[&str]); 4] = [
+    ("x instanceof Map", &["clear", "delete", "entries", "forEach", "get", "has", "keys", "set", "values"]),
+    ("x instanceof Set", &["add", "clear", "delete", "entries", "forEach", "has", "keys", "values"]),
+    ("x instanceof RegExp", &["exec", "test"]),
+    ("x instanceof Date", &[
+        "getDate", "getDay", "getFullYear", "getHours", "getMilliseconds", "getMinutes", "getMonth", "getSeconds", "getTime", "getUTCDate",
+        "getUTCDay", "getUTCFullYear", "getUTCHours", "getUTCMilliseconds", "getUTCMinutes", "getUTCMonth", "getUTCSeconds", "setDate",
+        "setFullYear", "setHours", "setMilliseconds", "setMinutes", "setMonth", "setSeconds", "setTime", "setUTCDate", "setUTCFullYear",
+        "setUTCHours", "setUTCMinutes", "setUTCMonth", "setUTCSeconds", "toISOString", "toString",
+    ]),
+];
 
 impl Visit for MethodNames {
     fn visit_class_method(&mut self, m: &ast::ClassMethod) {
@@ -960,19 +992,34 @@ impl Visit for MethodNames {
         m.visit_children_with(self);
     }
     fn visit_str(&mut self, s: &ast::Str) {
-        let s = s.value.to_string_lossy();
-        if !of_value(&s).is_empty() {
-            self.texts.insert(s.into_owned());
-        }
+        self.all.insert(s.value.to_string_lossy().into_owned());
     }
     fn visit_prop_name(&mut self, n: &ast::PropName) {
         // `{ sort: 1 }` can give a name to `Object.keys`.
         if let ast::PropName::Ident(i) = n {
-            if !of_value(&i.sym).is_empty() {
-                self.texts.insert(i.sym.to_string());
-            }
+            self.all.insert(i.sym.to_string());
         }
         n.visit_children_with(self);
+    }
+    fn visit_bin_expr(&mut self, b: &ast::BinExpr) {
+        if b.op == ast::BinaryOp::Add {
+            for e in [&b.left, &b.right] {
+                if let ast::Expr::Lit(ast::Lit::Str(s)) = &**e {
+                    self.parts.insert(s.value.to_string_lossy().into_owned());
+                }
+            }
+        }
+        b.visit_children_with(self);
+    }
+    fn visit_tpl(&mut self, t: &ast::Tpl) {
+        self.parts.extend(t.quasis.iter().map(|q| q.raw.to_string()).filter(|q| !q.is_empty()));
+        t.visit_children_with(self);
+    }
+    fn visit_ident(&mut self, i: &ast::Ident) {
+        self.used.insert(i.sym.to_string());
+    }
+    fn visit_regex(&mut self, _: &ast::Regex) {
+        self.used.insert("RegExp".into());
     }
 }
 

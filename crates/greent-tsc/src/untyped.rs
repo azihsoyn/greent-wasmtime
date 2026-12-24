@@ -254,6 +254,7 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     let mut own = Own(HashSet::new());
     files.iter().for_each(|f| f.visit_with(&mut own));
     let mut extended = Extended(HashSet::new());
+    super::by_name::rewrite(files, &own.0);
     files.iter_mut().for_each(super::prototypes::classes);
     let reflects = super::reflect::rewrite(files);
     super::mixins::forward(files);
@@ -1465,7 +1466,7 @@ impl Plainer {
         }
         let this = c.args.first().map(|a| &*a.expr);
         // `[].slice.call(x, 1)` as `x.slice(1)`, and what an object is.
-        if let (ast::Expr::Member(f), "call", Some(this)) = (&*m.obj, how, this) {
+        if let (ast::Expr::Member(f), "call" | "apply", Some(this)) = (&*m.obj, how, this) {
             let of = match &*f.obj {
                 ast::Expr::Array(a) if a.elems.is_empty() => "Array",
                 ast::Expr::Object(o) if o.props.is_empty() => "Object",
@@ -1482,7 +1483,13 @@ impl Plainer {
             };
             if let Some(callee) = callee {
                 let from = !matches!(callee, ast::Expr::Ident(_)) as usize;
-                let args = c.args[from..].to_vec();
+                let mut args = c.args[from..].to_vec();
+                if how == "apply" {
+                    if from == 0 || args.len() > 1 {
+                        return None;
+                    }
+                    args.iter_mut().for_each(|a| a.spread = Some(c.span));
+                }
                 return Some(ast::Expr::Call(ast::CallExpr { span: c.span, callee: ast::Callee::Expr(Box::new(callee)), args, ..Default::default() }));
             }
         }
