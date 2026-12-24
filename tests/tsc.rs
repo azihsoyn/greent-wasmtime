@@ -1230,3 +1230,17 @@ fn js_delete_elements_matches_node() {
 fn js_without_new_matches_node() {
     run_file("js-without-new", "js");
 }
+
+/// Methods of strings, and `toString`, of values whose type is not known.
+#[test]
+fn js_untyped_strings_matches_node() {
+    run_file("js-untyped-strings", "js");
+}
+
+/// Larger programs: a Markdown converter, a Lisp, and reports on orders.
+#[test]
+fn js_programs_match_node() {
+    for name in ["js-program-markdown", "js-program-lisp", "js-program-shop"] {
+        run_file(name, "js");
+    }
+}

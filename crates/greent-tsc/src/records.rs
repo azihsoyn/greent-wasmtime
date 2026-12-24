@@ -843,7 +843,7 @@ impl<'a> Compiler<'a> {
             let names = c.args[1..].iter().map(|a| arg(as_text((*a.expr).clone(), c.span)));
             return self.accessor(func, c.span, ty, "__without", names.collect());
         }
-        if self.is_unknown(ty) {
+        if self.is_unknown(ty) || (self.loose_arrays(func) && matches!(ty, Ty::Union(_))) {
             let names = c.args[1..].iter().map(|a| arg(as_text((*a.expr).clone(), c.span))).collect();
             return self.library_call(func, c.span, "__restOf", ty, names, None);
         }

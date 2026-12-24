@@ -147,6 +147,13 @@ impl<'a> Compiler<'a> {
                 let [_, by] = &mut args[..] else {
                     return self.err(c.span, format!("`{method}` takes 2 arguments here"));
                 };
+                // What replaces a match may be a string or a function.
+                let literal = matches!(strip(&by.expr), ast::Expr::Arrow(_) | ast::Expr::Fn(_));
+                let ty = if literal { Ty::Str } else { self.type_aside(func, &by.expr)? };
+                if self.loose_arrays(func) && !matches!(ty, Ty::Str | Ty::Fn(_)) {
+                    args.push(arg(ast::Expr::Lit(ast::Lit::Bool((method == "replaceAll").into()))));
+                    return self.library_call(func, c.span, "__replaceAny", Ty::Str, args, None).map(Some);
+                }
                 // A function that is no literal is a variable that the one
                 // made here captures.
                 let made = !matches!(strip(&by.expr), ast::Expr::Arrow(_) | ast::Expr::Fn(_)) && matches!(self.aside(func, &by.expr)?.0, Ty::Fn(_));
