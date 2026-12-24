@@ -944,8 +944,56 @@ impl<'a> Compiler<'a> {
     }
 
     /// The type of an array literal by its elements.
+    /// The type of the elements of tuple `id` together.
+    pub(super) fn tuple_elem(&self, id: usize) -> Option<Ty> {
+        self.classes[id].fields.iter().map(|f| f.1).reduce(|a, b| self.joined(a, b))
+    }
+
+    /// The elements of the tuple in the variable `name`, as an array.
+    pub(super) fn tuple_items(&self, name: &str, id: usize, span: Span) -> ast::ArrayLit {
+        let tuple = || Box::new(ast::Expr::Ident(ast::Ident::new_no_ctxt(name.into(), span)));
+        let elem = |i: usize| {
+            let at = Box::new(ast::Expr::Lit(ast::Lit::Num(ast::Number { span, value: i as f64, raw: None })));
+            let prop = ast::MemberProp::Computed(ast::ComputedPropName { span, expr: at });
+            Some(ast::ExprOrSpread { spread: None, expr: Box::new(ast::Expr::Member(ast::MemberExpr { span, obj: tuple(), prop })) })
+        };
+        ast::ArrayLit { span, elems: (0..self.classes[id].fields.len()).map(elem).collect() }
+    }
+
+    /// A method of the tuple on the stack: that of an array of its elements.
+    fn tuple_method(&mut self, func: &mut Func, c: &ast::CallExpr, m: &ast::MemberExpr, id: usize) -> R<Ty> {
+        let name = if let ast::MemberProp::Ident(p) = &m.prop { p.sym.to_string() } else { String::new() };
+        if matches!(&*name, "push" | "pop" | "shift" | "unshift" | "splice" | "sort" | "reverse" | "fill" | "copyWithin") {
+            return self.err(m.prop.span(), format!("`{name}` would change a tuple, which is not supported yet"));
+        }
+        func.scopes.push(Default::default());
+        self.bind_local(func, "%tuple", Ty::Obj(id));
+        let span = m.span;
+        let obj = Box::new(ast::Expr::Array(self.tuple_items("%tuple", id, span)));
+        let m = ast::MemberExpr { span, obj, prop: m.prop.clone() };
+        let c = ast::CallExpr { callee: ast::Callee::Expr(Box::new(ast::Expr::Member(m.clone()))), ..c.clone() };
+        let r = self.method_call(func, &c, &m);
+        func.scopes.pop();
+        r
+    }
+
+    /// A type for all of these functions: it takes what they all take, and
+    /// gives what any of them does.
+    fn joined_fns(&self, all: &[Ty]) -> Option<Ty> {
+        let sigs: Option<Vec<super::Sig>> = all.iter().map(|t| if let Ty::Fn(f) = t { Some(self.sig_of(*f)) } else { None }).collect();
+        let sigs = sigs?;
+        let longest = sigs.iter().max_by_key(|s| s.params.len())?;
+        if sigs.iter().any(|s| s.rest || s.infer) {
+            return None;
+        }
+        let ret = if sigs.iter().any(|s| s.ret == Ty::Void) { Ty::Void } else { sigs.iter().map(|s| s.ret).reduce(|a, b| self.joined(a, b))? };
+        let to = self.fn_type(super::Sig { params: longest.params.clone(), ret, rest: false, infer: false });
+        all.iter().all(|t| self.assignable(to, *t)).then_some(to)
+    }
+
     fn elements_type(&mut self, func: &mut Func, a: &ast::ArrayLit) -> R<Ty> {
         let mut all: Option<Ty> = None;
+        let mut seen = Vec::new();
         for el in a.elems.iter().flatten() {
             let ty = match (super::strip(&el.expr), el.spread) {
                 (ast::Expr::Lit(ast::Lit::Num(_)), None) => Ty::Num,
@@ -954,16 +1002,25 @@ impl<'a> Compiler<'a> {
                 (e, Some(_)) => match self.aside(func, e)?.0 {
                     Ty::Arr(k) => self.elem(k),
                     Ty::Str => Ty::Str,
+                    Ty::Obj(c) if self.is_tuple(c) && !self.classes[c].fields.is_empty() => self.tuple_elem(c).expect("it has elements"),
                     t if self.iterated(t).is_some() => self.iterated(t).expect("just checked"),
                     t => return self.err(el.span(), format!("{} cannot be spread into an array yet", self.tn(t))),
                 },
             };
             let ty = if ty == Ty::Int { Ty::Num } else { ty };
+            if !seen.contains(&ty) {
+                seen.push(ty);
+            }
             all = Some(match all {
                 Some(t) if t == ty => t,
                 Some(t) => self.joined(t, ty),
                 None => ty,
             });
+        }
+        if seen.len() > 1 {
+            if let Some(f) = self.joined_fns(&seen) {
+                return Ok(self.array(f));
+            }
         }
         Ok(match all {
             None | Some(Ty::Null | Ty::Undef | Ty::Void) => self.array(Ty::Num),
@@ -1085,6 +1142,10 @@ impl<'a> Compiler<'a> {
             }
             if self.classes[c].methods.contains_key(&format!("get.{name}")) {
                 return self.accessor(func, m.span, obj, &format!("get.{name}"), Vec::new());
+            }
+            if name == "length" && self.is_tuple(c) {
+                func.emit("drop");
+                return Ok(Self::number(func, self.classes[c].fields.len() as f64));
             }
             return self.err(m.prop.span(), format!("`{}` has no field `{name}`", self.classes[c].shown));
         }
@@ -1321,6 +1382,9 @@ local.set $x
         let Ty::Obj(cid) = obj else {
             return self.err(m.span, format!("{} has no methods", self.tn(obj)));
         };
+        if self.is_tuple(cid) {
+            return self.tuple_method(func, c, m, cid);
+        }
         // The library's name for the `next` that takes a value.
         let resume = ast::IdentName::new("__resume".into(), p.span);
         let p = if &*p.sym == "next" && matches!(&self.classes[cid].generic, Some((g, _)) if g == "Generator") { &resume } else { p };

@@ -476,3 +476,9 @@ fn accessors_match_node() {
 fn typeof_types_match_node() {
     run("typeof-types");
 }
+
+/// Tuples as arrays, arrays of functions, `Object.assign` and `groupBy`.
+#[test]
+fn tuples_match_node() {
+    run("tuples");
+}

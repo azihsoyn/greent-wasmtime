@@ -47,6 +47,7 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 - 型ガード（`x is T`、`asserts x`、`asserts x is T`）は、条件と文の後で型を絞る（`guards.rs`）。`xs.filter((x) => x !== null)` は、TypeScript と同じ条件で、残る要素の型の配列になる。`unknown` を絞った先がオブジェクト型や配列なら、読むたびに `as` と同じ変換を通る（`takes.rs`）
 - `#x` は、名前が `#` で始まるフィールドかメソッドになる（`private.rs`）。親クラスにも `#x` があるときのために、子クラスの側には位置の番号が付く。表示・JSON・`Object.keys` には出ない。static な getter と setter は関数になり、`C.x += v` は両方を呼ぶ（`desugar.rs`）。`WeakMap` と `WeakSet` は、WebAssembly に弱い参照がないので、キーを持ち続ける
 - 型としての `typeof x` は、そのファイルの定数や関数の宣言から分かる型に置き換わる（`queries.rs`）。`as const` の中は、リテラルの型になる。`(typeof NAMES)[number]` や `(typeof Level)[keyof typeof Level]` も、同じところで union に書き換える。import した定数の `typeof` は、まだできない
+- タプルの `length`・メソッド・`for...of`・スプレッドは、要素を並べた配列を作って処理する。そのため、タプルを変えるメソッド（`push` や `sort` など）はエラーにする。`Object.assign(o, ...)` は、`o` の型が分かっていれば、フィールドを1つずつ代入する。`Partial<C>` は、クラス `C` の宣言の中でも使える
 - 正規表現は `library.ts` の `__Pattern`。パターンは実行時に、リテラルごとに 1 回だけ数の列へ翻訳し、後戻り式の照合がそれをたどる。戻り先は呼び出しスタックではなく配列に積む。1 文字や文字集合の繰り返しには専用の命令があり、探すときは一致の先頭になれない文字を飛ばす。`/a/.test(s)` や `s.replace(/a/, t)` は、毎回同じオブジェクトを使う（`desugar.rs`）。パターンを取る文字列のメソッドは `patterns.rs` にある。一致しなかったグループは、TypeScript の型どおり `string` として読むとトラップする。先に `undefined` と比べる。`\p{…}`、`v` フラグの集合演算、ラテン・ギリシャ・キリル文字以外の大文字小文字の同一視はまだない
 - クラスは WasmGC の struct。先頭のフィールドがクラス番号の i32。メソッドの実装が 1 つなら直接呼び、複数ならクラス番号を比べて `ref.cast` してから呼ぶ
 - クロージャは、関数の番号と取り込んだ変数を持つ struct。呼び出しは、関数の表を引く `call_indirect`。関数への参照を持って `call_ref` で呼ぶより速く、struct を shared にするときに関数まで shared にしなくて済む
