@@ -132,10 +132,10 @@ jobs:
         if: steps.cpu.outputs.v3 == 'true'
         run: |
           git submodule update --init --depth 1 vendor/wasmtime-src
-          git -C vendor/wasmtime-src fetch -q --depth 1 origin f01228ec9841b2d0d251ea098691a258a88ed324
-          git -C vendor/wasmtime-src checkout -q f01228ec9841b2d0d251ea098691a258a88ed324
+          git -C vendor/wasmtime-src fetch -q --depth 1 origin 65b265bbbe93bd4a48d77ebddce3c90a0b05c571
+          git -C vendor/wasmtime-src checkout -q 65b265bbbe93bd4a48d77ebddce3c90a0b05c571
           git -C vendor/wasmtime-src apply ../../exp/gap-fit.patch
-          git -C vendor/wasmtime-src apply ../../exp/wide-sum.patch
+          git -C vendor/wasmtime-src apply ../../exp/stack-arg.patch
 
       - name: Build the runners
         if: steps.cpu.outputs.v3 == 'true'
@@ -154,8 +154,7 @@ jobs:
           export SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass"
           mkdir -p "$RUNNER_TEMP/prof"
           lscpu | grep 'Model name' | tee "$RUNNER_TEMP/prof/cpu.txt"
-          # hex-simd takes 2.5% more time on AMD with the change, rust-json 1% less.
-          export VARIANTS='{"off": {"GREENT_CRANELIFT_WIDE_SUM": "0"}, "on": {"GREENT_CRANELIFT_WIDE_SUM": "1"}}'
+          export VARIANTS='{"off": {"GREENT_CRANELIFT_STACK_ARG": "0"}, "on": {"GREENT_CRANELIFT_STACK_ARG": "1"}}'
           for w in hex-simd/benchmark rust-json/benchmark; do
             n="${w//\//-}"
             OUT="$RUNNER_TEMP/prof/$n" RUNS=200 PERF_EVENT="-F 20000 -e cpu-clock:u" taskset -c 1 python3 exp/prof.py "$w.wasm" | tee "$RUNNER_TEMP/prof/$n.log"
@@ -233,10 +232,10 @@ jobs:
         run: |
           git submodule update --init --depth 1 vendor/wasmtime-src
           # The vendored code on main, then the measurement patch.
-          git -C vendor/wasmtime-src fetch -q --depth 1 origin f01228ec9841b2d0d251ea098691a258a88ed324
-          git -C vendor/wasmtime-src checkout -q f01228ec9841b2d0d251ea098691a258a88ed324
+          git -C vendor/wasmtime-src fetch -q --depth 1 origin 65b265bbbe93bd4a48d77ebddce3c90a0b05c571
+          git -C vendor/wasmtime-src checkout -q 65b265bbbe93bd4a48d77ebddce3c90a0b05c571
           git -C vendor/wasmtime-src apply ../../exp/gap-fit.patch
-          git -C vendor/wasmtime-src apply ../../exp/wide-sum.patch
+          git -C vendor/wasmtime-src apply ../../exp/stack-arg.patch
 
       - name: Build the runners
         if: steps.cpu.outputs.v3 == 'true'
