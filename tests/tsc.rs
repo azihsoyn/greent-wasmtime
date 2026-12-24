@@ -678,6 +678,18 @@ fn grown_classes_match_node() {
     run_file("js-grown", "js");
 }
 
+/// Objects whose names are not all known, built from others and with getters.
+#[test]
+fn tables_match_node() {
+    run_file("js-tables", "js");
+}
+
+/// Constants that functions in their own value use.
+#[test]
+fn late_names_match_node() {
+    run("late-names");
+}
+
 /// `URL`, `URLSearchParams` and `node:url`.
 #[test]
 fn urls_match_node() {

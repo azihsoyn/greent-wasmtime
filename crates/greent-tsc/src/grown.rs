@@ -110,11 +110,13 @@ pub(super) struct Grown {
     pub(super) own: HashSet<String>,
 }
 
-pub(super) fn grown(files: &[Vec<ast::Stmt>]) -> Grown {
+/// `given` are more classes with such instances, which the inference found.
+pub(super) fn grown(files: &[Vec<ast::Stmt>], given: &HashSet<String>) -> Grown {
     let mut found = Found::default();
     files.iter().for_each(|f| f.visit_with(&mut found));
     let held: Vec<String> = found.stored.iter().filter_map(|x| found.held.get(x)).flatten().cloned().collect();
     found.grown.extend(held);
+    found.grown.extend(given.iter().cloned());
     // Whether a class that `name` extends is one of them.
     let above = |name: &String| {
         let mut at = name;

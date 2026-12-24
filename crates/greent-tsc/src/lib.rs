@@ -771,7 +771,8 @@ impl<'a> Compiler<'a> {
                             Some(init) => {
                                 let missing = start.tested.missing(&name);
                                 // A function can call itself by its name.
-                                if let (Some(t), ast::Expr::Fn(_) | ast::Expr::Arrow(_)) = (ann, strip(init)) {
+                                // So can one that is given to another function.
+                                if let Some(t) = ann.filter(|_| calls_later(init, &name)) {
                                     self.globals.insert(name.clone(), t);
                                 }
                                 let got = self.init(&mut start, init, ann, missing)?;
@@ -3426,6 +3427,33 @@ fn assign_target(a: &ast::AssignExpr) -> ast::Expr {
         ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) => ast::Expr::Member(m.clone()),
         t => ast::Expr::Invalid(ast::Invalid { span: t.span() }),
     }
+}
+
+/// Whether a function in `e` uses `name`.
+fn calls_later(e: &ast::Expr, name: &str) -> bool {
+    struct Later<'a> {
+        name: &'a str,
+        depth: usize,
+        found: bool,
+    }
+    impl swc_ecma_visit::Visit for Later<'_> {
+        fn visit_function(&mut self, f: &ast::Function) {
+            self.depth += 1;
+            swc_ecma_visit::VisitWith::visit_children_with(f, self);
+            self.depth -= 1;
+        }
+        fn visit_arrow_expr(&mut self, f: &ast::ArrowExpr) {
+            self.depth += 1;
+            swc_ecma_visit::VisitWith::visit_children_with(f, self);
+            self.depth -= 1;
+        }
+        fn visit_ident(&mut self, i: &ast::Ident) {
+            self.found |= self.depth > 0 && *i.sym == *self.name;
+        }
+    }
+    let mut later = Later { name, depth: 0, found: false };
+    swc_ecma_visit::VisitWith::visit_with(e, &mut later);
+    later.found
 }
 
 fn is_str_lit(e: &ast::Expr) -> bool {

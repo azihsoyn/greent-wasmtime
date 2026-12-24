@@ -194,7 +194,20 @@ impl<'a> Compiler<'a> {
         if !self.generics.contains_key(&name) || matches!(method, "make" | "setLength" | "reduce1" | "reduceAs" | "sort0" | "toSorted0" | "filterAs") {
             return self.err(c.span, format!("{} has no method `{method}` yet", self.tn(ty)));
         }
-        let ret = self.library_call(func, c.span, &name, ty, args.clone(), c.type_args.as_deref())?;
+        // What a function that takes anything gives back need not be of the
+        // type of the first value: `reduce((m, k) => ({ ...m, [k]: 1 }), {})`.
+        let mut type_args = c.type_args.clone();
+        if let ("reduce" | "reduceRight", [f, _], None, true) = (method, &args[..], &type_args, self.loose_arrays(func) && !spread) {
+            let takes = match self.type_aside(func, &f.expr)? {
+                Ty::Fn(f) => self.sig_of(f).params.first().copied(),
+                _ => None,
+            };
+            if takes.is_some_and(|t| self.is_unknown(t)) {
+                let any = ast::TsType::TsKeywordType(ast::TsKeywordType { span: c.span, kind: ast::TsKeywordTypeKind::TsAnyKeyword });
+                type_args = Some(Box::new(ast::TsTypeParamInstantiation { span: c.span, params: vec![Box::new(any)] }));
+            }
+        }
+        let ret = self.library_call(func, c.span, &name, ty, args.clone(), type_args.as_deref())?;
         if non_null {
             return Ok(self.non_null(func, ret));
         }

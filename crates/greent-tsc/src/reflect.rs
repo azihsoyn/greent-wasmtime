@@ -117,9 +117,128 @@ impl VisitMut for Rewrite {
     }
 }
 
+/// `{ a, get b() {}, [k]: c }` as `Object.assign(Object.defineProperty({ a },
+/// "b", { get() {}, ... }), { [k]: c })`: an object whose names are not all
+/// known is a table, and this is how a table has getters and setters.
+struct Accessors;
+
+impl VisitMut for Accessors {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        e.visit_mut_children_with(self);
+        let ast::Expr::Object(o) = e else { return };
+        let mut open = false;
+        let mut has = false;
+        for p in &o.props {
+            let key = match p {
+                ast::PropOrSpread::Spread(_) => {
+                    open = true;
+                    continue;
+                }
+                ast::PropOrSpread::Prop(p) => match &**p {
+                    ast::Prop::Getter(g) => {
+                        has = true;
+                        &g.key
+                    }
+                    ast::Prop::Setter(s) => {
+                        has = true;
+                        &s.key
+                    }
+                    ast::Prop::KeyValue(kv) => &kv.key,
+                    ast::Prop::Method(m) => &m.key,
+                    _ => continue,
+                },
+            };
+            open |= matches!(key, ast::PropName::Computed(c) if !matches!(super::strip(&c.expr), ast::Expr::Lit(_)));
+        }
+        if open && has {
+            *e = in_steps(o);
+        }
+    }
+}
+
+fn in_steps(o: &ast::ObjectLit) -> ast::Expr {
+    let on = |f: &str, args: Vec<ast::Expr>, span: Span| {
+        let prop = ast::MemberProp::Ident(ast::IdentName::new(f.into(), span));
+        let f = ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(ident("Object", span)), prop });
+        ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(f)), args: args.into_iter().map(arg).collect(), ..Default::default() })
+    };
+    let literal = |props: Vec<ast::PropOrSpread>, span: Span| ast::Expr::Object(ast::ObjectLit { span, props });
+    let name = |n: &str, span: Span| ast::PropName::Ident(ast::IdentName::new(n.into(), span));
+    let prop = |p: ast::Prop| ast::PropOrSpread::Prop(Box::new(p));
+    let mut made: Option<ast::Expr> = None;
+    let mut plain: Vec<ast::PropOrSpread> = Vec::new();
+    let close = |made: &mut Option<ast::Expr>, plain: &mut Vec<ast::PropOrSpread>| {
+        let props = std::mem::take(plain);
+        *made = Some(match made.take() {
+            None => literal(props, o.span),
+            Some(m) if props.is_empty() => m,
+            Some(m) => {
+                let span = props[0].span();
+                on("assign", vec![m, literal(props, span)], o.span)
+            }
+        });
+    };
+    let accessor = |p: &ast::PropOrSpread| match p {
+        ast::PropOrSpread::Prop(p) => match &**p {
+            ast::Prop::Getter(g) => Some(("get", g.key.clone(), g.function.clone())),
+            ast::Prop::Setter(s) => Some(("set", s.key.clone(), s.function.clone())),
+            _ => None,
+        },
+        _ => None,
+    };
+    let mut i = 0;
+    while i < o.props.len() {
+        let p = &o.props[i];
+        i += 1;
+        let Some((how, key, function)) = accessor(p) else {
+            plain.push(p.clone());
+            continue;
+        };
+        close(&mut made, &mut plain);
+        let span = p.span();
+        let mut about = vec![prop(ast::Prop::Method(ast::MethodProp { key: name(how, span), function }))];
+        // The setter after its getter, or the other way round.
+        if let Some((other, k, function)) = o.props.get(i).and_then(accessor) {
+            if other != how && same_key(&k, &key) {
+                about.push(prop(ast::Prop::Method(ast::MethodProp { key: name(other, span), function })));
+                i += 1;
+            }
+        }
+        for n in ["enumerable", "configurable"] {
+            let value = Box::new(ast::Expr::Lit(ast::Lit::Bool(ast::Bool { span, value: true })));
+            about.push(prop(ast::Prop::KeyValue(ast::KeyValueProp { key: name(n, span), value })));
+        }
+        let text = |s: swc_ecma_ast::Str| ast::Expr::Lit(ast::Lit::Str(s));
+        let key = match key {
+            ast::PropName::Ident(k) => text(ast::Str { span, value: k.sym.as_str().into(), raw: None }),
+            ast::PropName::Str(s) => text(s),
+            ast::PropName::Num(n) => ast::Expr::Lit(ast::Lit::Num(n)),
+            ast::PropName::BigInt(n) => ast::Expr::Lit(ast::Lit::BigInt(n)),
+            ast::PropName::Computed(c) => *c.expr,
+        };
+        made = made.map(|m| on("defineProperty", vec![m, key, literal(about, span)], o.span));
+    }
+    close(&mut made, &mut plain);
+    made.expect("it was closed")
+}
+
+fn same_key(a: &ast::PropName, b: &ast::PropName) -> bool {
+    let of = |k: &ast::PropName| match k {
+        ast::PropName::Ident(k) => Some(k.sym.to_string()),
+        ast::PropName::Str(s) => Some(s.value.to_string_lossy().into_owned()),
+        ast::PropName::Computed(c) => match &*c.expr {
+            ast::Expr::Ident(i) => Some(format!("[{}]", i.sym)),
+            _ => None,
+        },
+        _ => None,
+    };
+    of(a).is_some() && of(a) == of(b)
+}
+
 /// Whether the program needs the code of `reflect.ts`. Its prototypes become
 /// calls.
 pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>]) -> bool {
+    files.iter_mut().for_each(|f| f.visit_mut_with(&mut Accessors));
     let mut uses = Uses::default();
     files.iter().for_each(|f| f.visit_with(&mut uses));
     if !uses.any && !uses.creates {
