@@ -312,4 +312,8 @@ apply . cranelift-loop-keep.patch
 # A shared i31 is a (shared eq), and fields and elements of type (shared func)
 # and (shared nofunc) can be read.
 apply . wasmtime-shared-abstract-refs.patch
+# arm64, for Neoverse N2: long computations outside loops go in the order in
+# which the CPU could start their instructions (GREENT_CRANELIFT_START_ORDER=0
+# turns it off).
+apply . wasmtime-start-order.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"

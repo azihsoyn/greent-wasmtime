@@ -834,6 +834,32 @@ How greent chooses:
 - `Program::precompile` uses `generic` unless told otherwise, as the code may run on another CPU.
 - The code does the same with every setting and runs on every CPU. The cache of compiled code keeps the settings apart.
 
+### Long computations go in the order they can start (N2, 2026-12-24)
+
+`patches/wasmtime-start-order.patch`, `GREENT_CRANELIFT_START_ORDER` (`=0` turns it off). The order above only looks at how long the computation is that waits for an instruction, so an instruction often comes right after the one it waits for. With the same number of instructions, siphash was still 4% slower on Neoverse-N2 than with greent's LLVM.
+
+With `neoverse_n2`, blocks of at least 32 instructions outside loops now go in the order in which a CPU that starts 4 instructions per cycle could start them. Among those that can start, the one with the longest computation waiting for it comes first. If a block would keep more than 10 values at once, it gets the order from before.
+
+Sightglass's default suite on 19 arm64 GitHub runners (N2), over 8 code positions. Change in run time (%, ± is the standard error between runners):
+
+| | siphash | shootout-memmove | dotnet-raytracer | mean of the 25 programs whose code changes |
+| --- | ---: | ---: | ---: | ---: |
+| only blocks of 32 instructions or more (added) | −3.36 ± 0.03 | −0.01 ± 0.00 | +0.05 ± 0.02 | −0.13 ± 0.01 |
+| 16 or more | −3.39 ± 0.03 | +0.06 ± 0.02 | −0.13 ± 0.01 | −0.13 ± 0.01 |
+| same setting twice | −0.00 ± 0.03 | −0.01 ± 0.01 | +0.02 ± 0.02 | −0.00 ± 0.01 |
+
+- Compile time: +0.15% (same setting twice: −0.09%).
+- The machine code for `generic` and `neoverse_v3` does not change, as they never reorder code outside loops.
+
+Not added (change in siphash's run time):
+
+| | N2 | V3 |
+| --- | ---: | ---: |
+| one-block loops in the order they can start, too | +1.29 ± 0.02 (16 runners) | +1.66 ± 0.02 (4 runners) |
+| in loops, what the next iteration computes counts as waiting, too | +5.52 ± 0.02 (17 runners) | +1.48 ± 0.19 (3 runners) |
+
+The prototypes are `exp/list-order.patch` and `exp/loop-height.patch` on the `exp-runtimes` branch.
+
 ## Skipping a `select` whose answer is known (2026-12-23)
 
 `patches/wasmtime-thread-select.patch`, `GREENT_CRANELIFT_THREAD_SELECT` (`=0` turns it off). When hashset puts a value into its table, it looks for a free slot and then picks "the deleted slot seen on the way, or this one". If the first slot is free, no deleted slot was seen. LLVM then goes straight to the store. Cranelift put a 0 into a register, jumped to the shared block and compared it with 0 there.
