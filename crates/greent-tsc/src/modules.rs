@@ -840,6 +840,9 @@ impl Joiner<'_> {
         if keys.0.contains("then") {
             library_text = library_text.replace("//%h ", "");
         }
+        if super::typed::names().any(|n| wanted.contains(n)) {
+            library_text = library_text.replace("//%a ", "");
+        }
         if super::typed::buffers(&wanted) {
             library_text = library_text.replace("//%f ", "") + include_str!("buffer.ts");
         }

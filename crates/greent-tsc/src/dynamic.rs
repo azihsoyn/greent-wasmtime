@@ -221,7 +221,7 @@ impl<'a> Compiler<'a> {
         if k.generic.is_some() || (k.object.is_some() && !shape) || self.is_tuple(c) || self.is_match(Ty::Obj(c)) || self.record_value(Ty::Obj(c)).is_some() {
             return false;
         }
-        let Some(name) = name else { return true };
+        let Some(name) = name else { return !self.is_typed(Ty::Obj(c)) };
         self.field(c, name).is_none() && !["", "get.", "set."].iter().any(|p| k.methods.contains_key(&format!("{p}{name}")) || k.generic_methods.contains_key(&format!("{p}{name}")))
     }
 
@@ -371,7 +371,7 @@ impl<'a> Compiler<'a> {
         let element = matches!((array, &m.prop), (Ty::Arr(_), ast::MemberProp::Computed(_)));
         let absent = matches!(self.non_nullish(obj), Ty::Obj(c) if self.not_in_class(c, field(&m.prop).as_deref()));
         let rest = self.non_nullish(obj);
-        let absent = absent || rest != obj && self.record_value(rest).is_some() || matches!(rest, Ty::Union(_));
+        let absent = absent || rest != obj && (self.record_value(rest).is_some() || self.is_typed(rest)) || matches!(rest, Ty::Union(_));
         if !(self.is_unknown(obj) || ((element || absent) && self.loose_arrays(func))) {
             return Ok(None);
         }

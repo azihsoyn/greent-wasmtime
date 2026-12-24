@@ -1,0 +1,25 @@
+3 undefined 2 P { a: Uint16Array(2) [ 3, 0 ] }
+200 1 Uint8Array(3) [ 1, 201, 1 ] Int8Array(0) []
+0 1 a undefined
+261238937 193376997 5863208
+5 3 undefined
+Uint8Array(3) [ 3, 3, 3 ] true
+Uint8Array(1) [ 2 ] 2 0 true 2 2 1
+Uint8Array(2) [ 5, 12 ]
+Uint8Array(2) [ 1, 12 ]
+1 12 [ '0', '1' ] undefined true none 12
+NaN -0 -0 3 undefined undefined undefined 3 4294967295 0.10000000149011612
+2 1 undefined 3 NaN 0 zero yes none 2
+16 Float64Array(4) [ 0, 2.5, 9, 4.5 ] undefined 2.5
+44 Grid { w: 3, cells: Uint8Array(6) [ 255, 0, 0, 0, 44, 0 ] } undefined
+4
+{ a: Int32Array(2) [ 9, 8 ], b: [ 9.5, 8 ] }
+Uint8ClampedArray(3) [ 255, 0, 2 ]
+0.10000000149011612
+Uint8Array(2) [ 7, 0 ]
+[ 2, 1 ] Int8Array(2) [ 4, 3 ]
+Uint16Array(3) [ 0, 0, 1 ] undefined 0
+0
+1
+[ '0' ]
+[ [ '0', 5 ] ] [ 97 ]

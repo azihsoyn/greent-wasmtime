@@ -3001,6 +3001,7 @@ function __keysOf(x: unknown): string[] {
     return fields === undefined ? [] : __keysOf(fields);
   }
   if (__typeName(x) === "__Record") return __pairs(x).map(p => p[0]);
+  //%a if (x instanceof __Typed) x = __ownItems(x);
   const out: string[] = [], n = __size(x), isArray = __kind(x) === 6;
   for (let i = 0; i < n; i++) {
     const key = isArray ? "" + i : __keyAt(x, i);
