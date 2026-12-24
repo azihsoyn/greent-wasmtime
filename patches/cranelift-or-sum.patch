@@ -1,0 +1,329 @@
+diff --git a/cranelift/codegen/src/egraph/mod.rs b/cranelift/codegen/src/egraph/mod.rs
+index 1c659ffa..8c48bb40 100644
+--- a/cranelift/codegen/src/egraph/mod.rs
++++ b/cranelift/codegen/src/egraph/mod.rs
+@@ -176,7 +176,7 @@ where
+     domtree: &'opt DominatorTree,
+     /// The pre-egraph control-flow graph, used by the alias analysis to lazily
+     /// build a post-dominator tree for dead-store elimination.
+-    cfg: &'opt ControlFlowGraph,
++    pub(crate) cfg: &'opt ControlFlowGraph,
+     pub(crate) alias_analysis: &'opt mut AliasAnalysis<'analysis>,
+     pub(crate) alias_analysis_state: &'opt mut MemoryState,
+     pub(crate) branch_to_trap_analysis: &'opt mut BranchToTrapAnalysis,
+diff --git a/cranelift/codegen/src/opts.rs b/cranelift/codegen/src/opts.rs
+index d979190e..21937440 100644
+--- a/cranelift/codegen/src/opts.rs
++++ b/cranelift/codegen/src/opts.rs
+@@ -475,6 +475,14 @@ impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
+                 .is_some_and(|m| m + c <= u64::from(u32::MAX))
+     }
+ 
++    fn or_is_sum(&mut self, x: Value, c: u64, k: u64) -> bool {
++        // The new constant is small enough to be part of an address.
++        or_sum()
++            && c < 1 << 8
++            && k < 8
++            && c < 1 << low_zeros(self.ctx.func, self.ctx.cfg, x, true)
++    }
++
+     fn remat_iconst(&mut self, k: u64) -> bool {
+         // The complement of a 32-bit constant is taken in 32 bits.
+         !self.ctx.hoist_large_constants
+@@ -536,6 +544,58 @@ fn wide_sum() -> bool {
+     true
+ }
+ 
++#[cfg(feature = "std")]
++fn or_sum() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_OR_SUM").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn or_sum() -> bool {
++    true
++}
++
++/// How many of the low bits of `v`, up to 8, are easy to see to be zero: it was
++/// shifted left, on every way into its block if it is a parameter of it.
++fn low_zeros(
++    func: &crate::ir::Function,
++    cfg: &crate::flowgraph::ControlFlowGraph,
++    v: Value,
++    params: bool,
++) -> u32 {
++    let dfg = &func.dfg;
++    match dfg.value_def(v) {
++        ValueDef::Union(x, y) => {
++            low_zeros(func, cfg, x, params).max(low_zeros(func, cfg, y, params))
++        }
++        ValueDef::Result(inst, 0) => match dfg.insts[inst] {
++            InstructionData::Binary { opcode: Opcode::Ishl, args: [_, k] } => {
++                let bits = u64::from(dfg.value_type(v).bits());
++                constant(dfg, k).map_or(0, |k| (k % bits).min(8) as u32)
++            }
++            _ => 0,
++        },
++        ValueDef::Param(block, i) if params && Some(block) != func.layout.entry_block() => {
++            let mut zeros = 8;
++            let mut preds = 0;
++            for pred in cfg.pred_iter(block) {
++                preds += 1;
++                if preds > 4 {
++                    return 0;
++                }
++                let calls = dfg.insts[pred.inst]
++                    .branch_destination(&dfg.jump_tables, &dfg.exception_tables);
++                for call in calls.iter().filter(|c| c.block(&dfg.value_lists) == block) {
++                    let arg = call.args(&dfg.value_lists).nth(i).and_then(|a| a.as_value());
++                    zeros = zeros.min(arg.map_or(0, |a| low_zeros(func, cfg, a, false)));
++                }
++            }
++            if preds == 0 { 0 } else { zeros }
++        }
++        _ => 0,
++    }
++}
++
+ /// An upper bound below 2^32 of the unsigned value of `v`, a 32-bit integer,
+ /// if one is easy to see. Looks at most `depth` instructions back.
+ fn max_value(dfg: &crate::ir::DataFlowGraph, v: Value, depth: usize) -> Option<u64> {
+diff --git a/cranelift/codegen/src/opts/arithmetic.isle b/cranelift/codegen/src/opts/arithmetic.isle
+index 3c85cb59..7ea52397 100644
+--- a/cranelift/codegen/src/opts/arithmetic.isle
++++ b/cranelift/codegen/src/opts/arithmetic.isle
+@@ -732,3 +732,12 @@
+ ;; (x << K) * C --> x * (C << K)
+ (rule imul_ishl_const (simplify (imul (fits_in_64 ty) (ishl ty x (iconst _ k)) (iconst ty c)))
+       (imul ty x (iconst ty (imm64_shl ty c k))))
++
++;; greent patch (on unless `GREENT_CRANELIFT_OR_SUM=0`): the address of element
++;; `x | c` of an array, where `x` has no bit of `c`, is a constant away from that
++;; of element `x`. A heap looks at both.
++(rule (simplify (iadd ty a (ishl ty (bor ty x (iconst_u ty c)) (iconst_u ty k))))
++      (if-let true (or_is_sum x c k))
++      (subsume (iadd ty (iadd ty a (ishl ty x (iconst_u ty k))) (ishl ty (iconst_u ty c) (iconst_u ty k)))))
++(decl pure or_is_sum (Value u64 u64) bool)
++(extern constructor or_is_sum or_is_sum)
+diff --git a/cranelift/filetests/filetests/egraph/or-sum.clif b/cranelift/filetests/filetests/egraph/or-sum.clif
+new file mode 100644
+index 00000000..c2548715
+--- /dev/null
++++ b/cranelift/filetests/filetests/egraph/or-sum.clif
+@@ -0,0 +1,133 @@
++test optimize precise-output
++set opt_level=speed
++target aarch64
++
++;; Element `x | 1` is 8 bytes after element `x`, when `x` is even.
++function %shifted(i32, i32) -> i32, i32 {
++block0(v0: i32, v1: i32):
++    v2 = iconst.i32 1
++    v3 = iconst.i32 3
++    v4 = ishl v1, v2
++    v5 = ishl v4, v3
++    v6 = iadd v0, v5
++    v7 = bor v4, v2
++    v8 = ishl v7, v3
++    v9 = iadd v0, v8
++    return v6, v9
++}
++
++; function %shifted(i32, i32) -> i32, i32 fast {
++; block0(v0: i32, v1: i32):
++;     v10 = iconst.i32 4
++;     v11 = ishl v1, v10  ; v10 = 4
++;     v6 = iadd v0, v11
++;     v14 = iconst.i32 8
++;     v15 = iadd v6, v14  ; v14 = 8
++;     return v6, v15
++; }
++
++;; The same if `x` is even on every way into the block.
++function %param(i32, i32, i32) -> i32, i32 {
++block0(v0: i32, v1: i32, v2: i32):
++    v3 = iconst.i32 1
++    v4 = ishl v1, v3
++    jump block1(v4)
++
++block1(v5: i32):
++    v6 = iconst.i32 3
++    v7 = ishl v5, v6
++    v8 = iadd v0, v7
++    v9 = bor v5, v3
++    v10 = ishl v9, v6
++    v11 = iadd v0, v10
++    v12 = ishl v5, v3
++    v13 = icmp slt v12, v2
++    brif v13, block1(v12), block2
++
++block2:
++    return v8, v11
++}
++
++; function %param(i32, i32, i32) -> i32, i32 fast {
++; block0(v0: i32, v1: i32, v2: i32):
++;     v3 = iconst.i32 1
++;     v4 = ishl v1, v3  ; v3 = 1
++;     jump block1(v4)
++;
++; block1(v5: i32):
++;     v17 = iconst.i32 1
++;     v18 = ishl v5, v17  ; v17 = 1
++;     v13 = icmp slt v18, v2
++;     brif v13, block1(v18), block2
++;
++; block2:
++;     v6 = iconst.i32 3
++;     v7 = ishl.i32 v5, v6  ; v6 = 3
++;     v8 = iadd.i32 v0, v7
++;     v15 = iconst.i32 8
++;     v16 = iadd v8, v15  ; v15 = 8
++;     return v8, v16
++; }
++
++;; Not if it may be odd on one of them.
++function %odd(i32, i32, i32) -> i32 {
++block0(v0: i32, v1: i32, v2: i32):
++    v3 = iconst.i32 1
++    jump block1(v1)
++
++block1(v5: i32):
++    v6 = iconst.i32 3
++    v9 = bor v5, v3
++    v10 = ishl v9, v6
++    v11 = iadd v0, v10
++    v12 = ishl v5, v3
++    v13 = icmp slt v12, v2
++    brif v13, block1(v12), block2
++
++block2:
++    return v11
++}
++
++; function %odd(i32, i32, i32) -> i32 fast {
++; block0(v0: i32, v1: i32, v2: i32):
++;     v3 = iconst.i32 1
++;     jump block1(v1)
++;
++; block1(v5: i32):
++;     v14 = iconst.i32 1
++;     v15 = ishl v5, v14  ; v14 = 1
++;     v13 = icmp slt v15, v2
++;     brif v13, block1(v15), block2
++;
++; block2:
++;     v16 = iconst.i32 1
++;     v17 = bor.i32 v5, v16  ; v16 = 1
++;     v6 = iconst.i32 3
++;     v10 = ishl v17, v6  ; v6 = 3
++;     v11 = iadd.i32 v0, v10
++;     return v11
++; }
++
++;; Not if `x` has a bit of the constant.
++function %overlap(i32, i32) -> i32 {
++block0(v0: i32, v1: i32):
++    v2 = iconst.i32 1
++    v3 = iconst.i32 3
++    v4 = ishl v1, v2
++    v7 = bor v4, v3
++    v8 = ishl v7, v3
++    v9 = iadd v0, v8
++    return v9
++}
++
++; function %overlap(i32, i32) -> i32 fast {
++; block0(v0: i32, v1: i32):
++;     v2 = iconst.i32 1
++;     v4 = ishl v1, v2  ; v2 = 1
++;     v3 = iconst.i32 3
++;     v7 = bor v4, v3  ; v3 = 3
++;     v8 = ishl v7, v3  ; v3 = 3
++;     v9 = iadd v0, v8
++;     return v9
++; }
++
+diff --git a/cranelift/filetests/filetests/runtests/or-sum.clif b/cranelift/filetests/filetests/runtests/or-sum.clif
+new file mode 100644
+index 00000000..f526931d
+--- /dev/null
++++ b/cranelift/filetests/filetests/runtests/or-sum.clif
+@@ -0,0 +1,76 @@
++test interpret
++test run
++set opt_level=speed
++target aarch64
++target x86_64
++
++function %or_sum_next(i32, i32) -> i32 {
++block0(v0: i32, v1: i32):
++    v2 = iconst.i32 1
++    v3 = iconst.i32 3
++    v4 = ishl v1, v2
++    v7 = bor v4, v2
++    v8 = ishl v7, v3
++    v9 = iadd v0, v8
++    return v9
++}
++; run: %or_sum_next(100, 0) == 108
++; run: %or_sum_next(100, 5) == 188
++; run: %or_sum_next(-4, 0) == 4
++; run: %or_sum_next(0, 0x7fffffff) == -8
++; run: %or_sum_next(12, 0x10000000) == 20
++
++function %or_sum_overlap(i32, i32) -> i32 {
++block0(v0: i32, v1: i32):
++    v2 = iconst.i32 1
++    v3 = iconst.i32 3
++    v4 = ishl v1, v2
++    v7 = bor v4, v3
++    v8 = ishl v7, v3
++    v9 = iadd v0, v8
++    return v9
++}
++; run: %or_sum_overlap(100, 0) == 124
++; run: %or_sum_overlap(100, 1) == 124
++; run: %or_sum_overlap(100, 2) == 156
++
++function %or_sum_loop(i32, i32, i32) -> i32 {
++block0(v0: i32, v1: i32, v2: i32):
++    v3 = iconst.i32 1
++    v4 = ishl v1, v3
++    jump block1(v4)
++
++block1(v5: i32):
++    v6 = iconst.i32 3
++    v9 = bor v5, v3
++    v10 = ishl v9, v6
++    v11 = iadd v0, v10
++    v12 = ishl v5, v3
++    v13 = icmp slt v12, v2
++    brif v13, block1(v12), block2
++
++block2:
++    return v11
++}
++; run: %or_sum_loop(100, 1, 0) == 124
++; run: %or_sum_loop(100, 1, 9) == 172
++
++function %or_sum_odd(i32, i32, i32) -> i32 {
++block0(v0: i32, v1: i32, v2: i32):
++    v3 = iconst.i32 1
++    jump block1(v1)
++
++block1(v5: i32):
++    v6 = iconst.i32 3
++    v9 = bor v5, v3
++    v10 = ishl v9, v6
++    v11 = iadd v0, v10
++    v12 = ishl v5, v3
++    v13 = icmp slt v12, v2
++    brif v13, block1(v12), block2
++
++block2:
++    return v11
++}
++; run: %or_sum_odd(100, 1, 0) == 108
++; run: %or_sum_odd(100, 3, 9) == 156

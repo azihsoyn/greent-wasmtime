@@ -332,4 +332,7 @@ apply . cranelift-wide-sum.patch
 # x86_64: a 32-bit argument on the stack is read with 32 bits, as it was written,
 # not with 64 (GREENT_CRANELIFT_STACK_ARG=0 turns it off).
 apply . cranelift-stack-arg-size.patch
+# The address of element x | 1 of an array, where x is even, is computed from
+# that of element x (GREENT_CRANELIFT_OR_SUM=0 turns it off).
+apply . cranelift-or-sum.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
