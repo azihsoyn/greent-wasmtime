@@ -1,0 +1,61 @@
+https://User:p%40ss@example.com/a/c%20d?x=1%202&y=%27#frag%20ment https://example.com User p%40ss example.com /a/c%20d ?x=1%202&y=%27 #frag%20ment
+http://h/ http://h   h /  
+http://h/p http://h   h /p  
+https://a.b/c https://a.b   a.b /c  
+https://other/x https://other   other /x  
+https://a.b/x/ https://a.b   a.b /x/  
+https://a.b/c?q https://a.b   a.b /c ?q 
+https://a.b/c?p#g https://a.b   a.b /c ?p #g
+https://a.b/c?p https://a.b   a.b /c ?p 
+foo://h/x null   h /x  
+file:///C:/b null    /C:/b  
+file:///etc null    /etc  
+file:///D:/x null    /D:/x  
+file:///C:/a/x null    /C:/a/x  
+file:///a null    /a  
+http://127.0.0.1/ http://127.0.0.1   127.0.0.1 /  
+http://256.1 Invalid URL
+http://1.2.0.3/ http://1.2.0.3   1.2.0.3 /  
+http://[1:0:0:2::3]/ http://[1:0:0:2::3]   [1:0:0:2::3] /  
+http://[::ffff:102:304]/ http://[::ffff:102:304]   [::ffff:102:304] /  
+http://[1::2::3] Invalid URL
+http://a b/ Invalid URL
+http://ab/ http://ab   ab /  
+http://a:99999 Invalid URL
+http://u@ Invalid URL
+mailto:a b@c?d%20e#f null    a b@c ?d%20e #f
+data:text/plain, x%20#y null    text/plain, x%20  #y
+foo:/.//a null    //a  
+foo://H/%zz/%C3%A9%F0%9F%98%80 null   H /%zz/%C3%A9%F0%9F%98%80  
+blob:https://a.b/id https://a.b    https://a.b/id  
+x Invalid URL
+mailto:x#f null    x  #f
+y Invalid URL
+http://a/b/ http://a   a /b/  
+URL {
+  href: 'https://us:pw@a.b:81/c?d=1&e=2#f',
+  origin: 'https://a.b:81',
+  protocol: 'https:',
+  username: 'us',
+  password: 'pw',
+  host: 'a.b:81',
+  hostname: 'a.b',
+  port: '81',
+  pathname: '/c',
+  search: '?d=1&e=2',
+  searchParams: URLSearchParams { 'd' => '1', 'e' => '2' },
+  hash: '#f'
+} https://us:pw@a.b:81/c?d=1&e=2#f {"u":"https://us:pw@a.b:81/c?d=1&e=2#f"} { deep: { er: { u: URL {}, p: [Object] } } }
+http://x.y/p%20q?d=1&e=2
+http://[::1]:9/p%20q?a=b+c&a=%26 [ 'b c', '&' ] true
+http://[::1]:9/p%20q?a=b+c&z=%C3%A9+%26+%3D&n=1 3 true false null
+a b c
+n 1
+z é & =
+a:b c
+n:1
+z:é & =
+[ 'a', 'n', 'z' ] [ 'b c', '1', 'é & =' ] URLSearchParams { 'a' => 'b c', 'n' => '1', 'z' => 'é & =' } URLSearchParams {}
+a=1&b=2 a=1&a=2 k=v a=&=b&c=%3D
+true false http://h/x null
+/a b/c.txt file:///x%20y/%25%23%3Fz/
