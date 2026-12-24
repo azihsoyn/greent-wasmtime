@@ -142,7 +142,7 @@ pub(super) fn shown_type(e: &ast::Expr) -> Option<ast::TsType> {
 }
 
 /// `(a: A) => R`, if every parameter has a type.
-fn fn_type<'p>(params: impl Iterator<Item = &'p ast::Pat>, ret: &ast::TsType, span: Span) -> Option<ast::TsType> {
+pub(super) fn fn_type<'p>(params: impl Iterator<Item = &'p ast::Pat>, ret: &ast::TsType, span: Span) -> Option<ast::TsType> {
     let params: Option<Vec<ast::TsFnParam>> = params
         .map(|p| match p {
             ast::Pat::Ident(b) if b.type_ann.is_some() => Some(ast::TsFnParam::Ident(b.clone())),
@@ -545,6 +545,8 @@ impl Visit for Never {
 
 impl VisitMut for File {
     fn visit_mut_module(&mut self, m: &mut ast::Module) {
+        let mut queries = super::queries::Queries::new(m);
+        m.visit_mut_with(&mut queries);
         super::cycles::rewrite(m);
         m.visit_mut_with(&mut super::private::Private::default());
         m.visit_with(&mut self.never);

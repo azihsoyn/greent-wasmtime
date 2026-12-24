@@ -1,0 +1,7 @@
+// `typeof x`, `keyof` and `T[K]` as types, and `as const`.
+const NAMES = ["a", "b", "c"] as const; type Name = (typeof NAMES)[number]; const n: Name = "b"; for (const x of NAMES) console.log(x === n ? "[" + x + "]" : x); console.log(NAMES.indexOf(n), NAMES.length);
+const Level = { Low: 1, Mid: 5, High: 9 } as const; type Level = (typeof Level)[keyof typeof Level]; function f(l: Level): string { return l === Level.High ? "high" : l > 2 ? "mid" : "low"; } console.log(f(Level.Low), f(5), f(Level.High));
+const Kind = { Dot: "dot", Box: "box" } as const; type Kind = (typeof Kind)[keyof typeof Kind]; type S = { kind: typeof Kind.Dot; r: number } | { kind: "box"; w: number; h: number }; const area = (s: S): number => s.kind === "dot" ? s.r * 2 : s.w * s.h; console.log(area({ kind: Kind.Dot, r: 2 }), area({ kind: "box", w: 2, h: 5 }));
+const defaults = { host: "h", port: 80, tags: ["x"], on: true }; type Conf = typeof defaults; function merge(c: Partial<Conf>): Conf { return { ...defaults, ...c }; } console.log(merge({ port: 81 }), merge({}));
+function add(a: number, b: number): number { return a + b; } const op: typeof add = (a, b) => a * b; console.log(op(3, 4)); type R = ReturnType<typeof add>; const r: R = add(1, 2); console.log(r);
+const handlers = { inc: (x: number): number => x + 1, dbl: (x: number): number => x * 2 }; type H = keyof typeof handlers; function run(h: H, x: number): number { return handlers[h](x); } console.log(run("inc", 1), run("dbl", 4)); for (const k of Object.keys(handlers) as H[]) console.log(k, run(k, 10));
