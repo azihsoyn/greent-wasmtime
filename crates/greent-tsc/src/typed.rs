@@ -6,6 +6,7 @@
 
 use swc_common::{Span, Spanned};
 use swc_ecma_ast as ast;
+use swc_ecma_visit::{Visit, VisitWith};
 
 use super::records::Missing;
 use super::{bit_op, bitwise, strip, Compiler, Func, Slot, Ty, R};
@@ -48,9 +49,69 @@ pub(super) fn element_size(class: &str) -> Option<f64> {
     KINDS.iter().find(|k| k.name == class).map(|k| f64::from(1 << k.store))
 }
 
+/// Whether they are names of `buffer.ts`.
+pub(super) fn buffers(wanted: &std::collections::HashSet<String>) -> bool {
+    ["Buffer", "atob", "btoa"].iter().any(|n| wanted.contains(*n))
+}
+
+/// The names of properties in some code, and whether there are others.
+#[derive(Default)]
+struct Members(std::collections::HashSet<String>, bool);
+
+impl Visit for Members {
+    fn visit_ident_name(&mut self, i: &ast::IdentName) {
+        self.0.insert(i.sym.to_string());
+    }
+    fn visit_str(&mut self, s: &ast::Str) {
+        self.0.insert(s.value.to_string_lossy().into_owned());
+    }
+    // `{ from }` in a pattern.
+    fn visit_assign_pat_prop(&mut self, p: &ast::AssignPatProp) {
+        self.0.insert(p.key.sym.to_string());
+        p.visit_children_with(self);
+    }
+    fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        // `x[name](...)`, which can be any method.
+        if let ast::Callee::Expr(e) = &c.callee {
+            self.1 |= matches!(strip(e), ast::Expr::Member(ast::MemberExpr { prop: ast::MemberProp::Computed(k), .. }) if !matches!(strip(&k.expr), ast::Expr::Lit(_)));
+        }
+        c.visit_children_with(self);
+    }
+}
+
+/// Leaves only the methods of `class` that `body` can call: `Buffer` has
+/// many, and few programs use more than some.
+pub(super) fn only_called(class: &mut ast::Class, body: &[ast::ModuleItem]) {
+    let mut named = Members::default();
+    body.iter().for_each(|i| i.visit_with(&mut named));
+    if named.1 {
+        return;
+    }
+    // What the language calls, and the functions next to the class.
+    named.0.extend(["toString", "__part"].map(String::from));
+    if named.0.contains("stringify") {
+        named.0.insert("toJSON".into());
+    }
+    let name = |m: &ast::ClassMember| match m {
+        ast::ClassMember::Method(ast::ClassMethod { key: ast::PropName::Ident(k), .. }) => Some(k.sym.to_string()),
+        _ => None,
+    };
+    // What a method that is left calls is left too.
+    let mut left = std::mem::take(&mut class.body);
+    loop {
+        let (used, rest): (Vec<_>, Vec<_>) = left.into_iter().partition(|m| name(m).is_none_or(|n| named.0.contains(&n)));
+        left = rest;
+        if used.is_empty() {
+            break;
+        }
+        used.iter().for_each(|m| m.visit_with(&mut named));
+        class.body.extend(used);
+    }
+}
+
 /// The classes that a program with the names `wanted` uses.
 pub(super) fn library(wanted: &std::collections::HashSet<String>) -> String {
-    let text = wanted.contains("TextEncoder") || wanted.contains("TextDecoder");
+    let text = ["TextEncoder", "TextDecoder"].iter().any(|n| wanted.contains(*n)) || buffers(wanted);
     let mut out = String::new();
     for k in KINDS.iter().filter(|k| wanted.contains(k.name) || (text && k.name == "Uint8Array")) {
         let bytes = 1 << k.store;
@@ -100,11 +161,14 @@ impl<'a> Compiler<'a> {
     /// Which of `KINDS` the class `ty` is.
     fn typed_kind(&self, ty: Ty) -> Option<(usize, usize)> {
         let Ty::Obj(c) = ty else { return None };
-        let parent = self.classes[c].parent?;
-        if self.classes[parent].name != "__Typed" {
-            return None;
+        let mut parent = self.classes[c].parent?;
+        // A class that extends one, such as `Buffer`, has the same elements.
+        let mut of = c;
+        while self.classes[parent].name != "__Typed" {
+            of = parent;
+            parent = self.classes[parent].parent?;
         }
-        KINDS.iter().position(|k| k.name == self.classes[c].name).map(|k| (k, c))
+        KINDS.iter().position(|k| k.name == self.classes[of].name).map(|k| (k, c))
     }
 
     pub(super) fn is_typed(&self, ty: Ty) -> bool {
@@ -309,6 +373,14 @@ impl<'a> Compiler<'a> {
     /// `a[i] = v` and `a[i] op= v`; `None` if `a` is not a typed array.
     pub(super) fn typed_assign(&mut self, func: &mut Func, span: Span, m: &ast::MemberExpr, op: Option<ast::BinaryOp>, right: &'_ ast::Expr, keep: bool) -> R<Option<Ty>> {
         let Some(e) = self.typed_target(func, m)? else { return Ok(None) };
+        // JavaScript stores the number of anything.
+        let number;
+        let mut right = right;
+        if op.is_none() && self.loose_arrays(func) && !self.aside(func, right)?.0.numeric() {
+            let callee = Box::new(ast::Expr::Ident(ast::Ident::new_no_ctxt("Number".into(), span)));
+            number = ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(callee), args: vec![super::records::arg(right.clone())], ..Default::default() });
+            right = &number;
+        }
         let int = !matches!(KINDS[e.kind].name, "Uint8ClampedArray" | "Float32Array" | "Float64Array");
         let got = match op {
             None if int && !keep => {

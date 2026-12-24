@@ -452,6 +452,7 @@ impl Joiner<'_> {
             "perf_hooks" => include_str!("node/perf_hooks.ts"),
             "util" => include_str!("node/util.ts"),
             "url" => include_str!("node/url.ts"),
+            "buffer" => include_str!("node/buffer.ts"),
             "greent:same" => include_str!("node/same.ts"),
             "fs/promises" => include_str!("node/fs_promises.ts"),
             "path" => include_str!("node/path.ts"),
@@ -839,6 +840,9 @@ impl Joiner<'_> {
         if keys.0.contains("then") {
             library_text = library_text.replace("//%h ", "");
         }
+        if super::typed::buffers(&wanted) {
+            library_text = library_text.replace("//%f ", "") + include_str!("buffer.ts");
+        }
         if super::intl::wanted(&wanted) {
             library_text.push_str(include_str!("intl.ts"));
         }
@@ -850,6 +854,11 @@ impl Joiner<'_> {
             }
             if !methods.is_empty() {
                 item.visit_mut_with(&mut NamedMethods(&methods));
+            }
+            if let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Class(c))) = &mut item {
+                if &*c.ident.sym == "Buffer" {
+                    super::typed::only_called(&mut c.class, &body);
+                }
             }
             let ast::ModuleItem::Stmt(ast::Stmt::Decl(d)) = &item else { continue };
             let (mut names, mut uses) = (HashSet::new(), Idents::default());

@@ -1169,3 +1169,21 @@ fn rest_closures_match_node() {
 fn array_length_matches_node() {
     run("array-length");
 }
+
+/// JavaScript: `Buffer`, `atob`, and storing in typed arrays.
+#[test]
+fn js_buffer_matches_node() {
+    run_file("js-buffer", "js");
+}
+
+/// `Buffer` as a `Uint8Array`.
+#[test]
+fn buffer_matches_node() {
+    run("buffer");
+}
+
+/// Overriding a method with one that takes more and gives less.
+#[test]
+fn overrides_match_node() {
+    run("overrides");
+}

@@ -3,12 +3,12 @@ import * as fs from "node:fs";
 type Encoding = { encoding?: string | null; flag?: string };
 
 // The files are read and written at once; only the results come later.
-export function readFile(path: string): Promise<Uint8Array>;
+export function readFile(path: string): Promise<Buffer>;
 export function readFile(path: string, options: string | { encoding: string; flag?: string }): Promise<string>;
-export function readFile(path: string, options?: string | { encoding: string; flag?: string }): Promise<string> | Promise<Uint8Array> {
+export function readFile(path: string, options?: string | { encoding: string; flag?: string }): Promise<string> | Promise<Buffer> {
   return options === undefined ? bytes(path) : text(path, options);
 }
-async function bytes(path: string): Promise<Uint8Array> { return fs.readFileSync(path); }
+async function bytes(path: string): Promise<Buffer> { return fs.readFileSync(path); }
 async function text(path: string, options: string | { encoding: string; flag?: string }): Promise<string> { return fs.readFileSync(path, options); }
 export async function writeFile(path: string, data: string | Uint8Array, options?: string | Encoding | null): Promise<void> { fs.writeFileSync(path, data, options); }
 export async function appendFile(path: string, data: string | Uint8Array, options?: string | Encoding | null): Promise<void> { fs.appendFileSync(path, data, options); }

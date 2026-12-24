@@ -20,10 +20,10 @@ function encoding(o: string | Encoding | null | undefined): string | null {
   return e;
 }
 
-export function readFileSync(path: string | number): Uint8Array;
-export function readFileSync(path: string | number, options: null): Uint8Array;
+export function readFileSync(path: string | number): Buffer;
+export function readFileSync(path: string | number, options: null): Buffer;
 export function readFileSync(path: string | number, options: string | { encoding: string; flag?: string }): string;
-export function readFileSync(path: string | number, options?: string | Encoding | null): string | Uint8Array {
+export function readFileSync(path: string | number, options?: string | Encoding | null): string | Buffer {
   __enter();
   try {
     const text = encoding(options) !== null;
@@ -40,7 +40,7 @@ export function readFileSync(path: string | number, options?: string | Encoding 
     } finally {
       if (typeof path === "string" && fd !== 0) __wasi_fd_close(fd);
     }
-    return text ? __utf8(all.bytes, 0, all.size) : __u8(all.bytes, all.size);
+    return text ? __utf8(all.bytes, 0, all.size) : __buffer(all.bytes, all.size);
   } finally {
     __leave();
   }
