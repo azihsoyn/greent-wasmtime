@@ -322,4 +322,8 @@ apply . wasmtime-start-order.patch
 apply . wasmtime-full-table.patch
 # Winch, which shares the jump table instruction, keeps its bounds check.
 apply . winch-table-check.patch
+# In small loops, a value such as x + 1 or x | 1 from the block that branches to
+# its user is not computed again after the branch
+# (GREENT_CRANELIFT_BRANCH_VALUES=0 turns it off).
+apply . cranelift-branch-values.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"

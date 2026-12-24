@@ -1000,6 +1000,23 @@ Change in time against the change turned off, on GitHub's runners (6 code layout
 - QuickJS ran on 9 N2, 3 V3 and 8 x86_64 runners, Sightglass on 14, 6 and 6. These three are the only Sightglass programs whose machine code changes. "Not measurable": two runs of the same setting differed by more.
 - Why starlingmonkey-markdown is slightly slower on arm64 has not been looked into. StarlingMonkey's compiled file grows by 0.05%.
 
+## A value from right before a branch is used after it too (2026-12-24)
+
+`patches/cranelift-branch-values.patch`, `GREENT_CRANELIFT_BRANCH_VALUES` (`=0` turns it off). Cranelift computes cheap values such as `x | 1` or `x + 4` again in every block that uses them. That keeps registers free, but right after a mispredicted branch the next computation waits for that one instruction. heapsort branches on which of two children is larger, which is mispredicted about half of the time, and computed the right child's index `x | 1` again after the branch. In loops with up to 16 blocks, a value from the block that branches is now used as it is.
+
+Change in time against the change turned off, on GitHub's runners (8 code layouts; 16 N2 and 4 V3 runners):
+
+| | Neoverse-N2 | Neoverse-V3 |
+| --- | ---: | ---: |
+| shootout-heapsort | -0.91 ± 0.04% | -0.90 ± 0.06% |
+| rust-json | -0.45 ± 0.12% | 0.00 ± 0.17% |
+| dotnet-raytracer | -0.20 ± 0.04% | -0.09 ± 0.08% |
+| mean of the 27 programs whose code changes | -0.04 ± 0.01% | -0.01 ± 0.05% |
+
+- Nothing is measurably slower. On x86_64 (6 runners) two runs of the same setting differ by more than the change does.
+- QuickJS's typescript and raytrace change by -0.20 ± 0.09% and -0.08 ± 0.05% on N2 and by +0.26 ± 0.14% and +0.09 ± 0.01% on V3 (2 runners), not much more than two runs of the same setting (up to 0.13%).
+- In whole functions, not only in small loops, registers run out: QuickJS takes 4 to 9% more time on N2 and 7 to 9% more on V3, and xchacha20 3.2% more on V3.
+
 ## A loop's bound and next value stay in registers (2026-12-24)
 
 `patches/cranelift-loop-keep.patch`. Cranelift computes cheap operations with a constant again in each block that uses them, to keep registers free. In a small loop that can cost an instruction per iteration. Comparing with Wasmer 7.6.0 on gcc-loops showed two cases, now left out:
