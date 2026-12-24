@@ -186,8 +186,8 @@ jobs:
           - { os: ubuntu-24.04, shard: 7 }
           - { os: ubuntu-24.04, shard: 8 }
           - { os: ubuntu-24.04, shard: 9 }
-          - { os: ubuntu-24.04-arm, shard: 10 }
-          - { os: ubuntu-24.04-arm, shard: 11 }
+          - { os: ubuntu-24.04, shard: 10 }
+          - { os: ubuntu-24.04, shard: 11 }
           - { os: ubuntu-24.04-arm, shard: 12 }
           - { os: ubuntu-24.04-arm, shard: 13 }
           - { os: ubuntu-24.04-arm, shard: 14 }
