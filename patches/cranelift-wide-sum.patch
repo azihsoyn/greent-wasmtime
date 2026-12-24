@@ -1,0 +1,391 @@
+diff --git a/cranelift/codegen/src/context.rs b/cranelift/codegen/src/context.rs
+index 0e327d53..a0a64a0f 100644
+--- a/cranelift/codegen/src/context.rs
++++ b/cranelift/codegen/src/context.rs
+@@ -412,6 +412,9 @@ impl Context {
+                         target_lexicon::Architecture::Aarch64(_)
+                     )
+                 }),
++            // greent patch: an address holds a constant only here.
++            fisa.isa
++                .is_some_and(|isa| isa.triple().architecture == Architecture::X86_64),
+         );
+         pass.run();
+         log::debug!("egraph stats: {:?}", pass.stats);
+diff --git a/cranelift/codegen/src/egraph/mod.rs b/cranelift/codegen/src/egraph/mod.rs
+index d8371037..1c659ffa 100644
+--- a/cranelift/codegen/src/egraph/mod.rs
++++ b/cranelift/codegen/src/egraph/mod.rs
+@@ -137,6 +137,8 @@ pub struct EgraphPass<'a> {
+     keep_loop_bound: bool,
+     /// greent patch: the `hoist_large_constants` setting, on aarch64.
+     hoist_large_constants: bool,
++    /// greent patch: adds a constant after a zero-extension, on x86_64.
++    wide_sums: bool,
+ }
+ 
+ /// The maximum number of rewrites we will take from a single call into ISLE.
+@@ -168,6 +170,8 @@ where
+     pub(crate) remat_values: &'opt mut FxHashSet<Value>,
+     /// greent patch: see `EgraphPass`.
+     pub(crate) hoist_large_constants: bool,
++    /// greent patch: see `EgraphPass`.
++    pub(crate) wide_sums: bool,
+     pub(crate) stats: &'opt mut Stats,
+     domtree: &'opt DominatorTree,
+     /// The pre-egraph control-flow graph, used by the alias analysis to lazily
+@@ -840,6 +844,7 @@ impl<'a> EgraphPass<'a> {
+         enable_licm: bool,
+         keep_loop_bound: bool,
+         hoist_large_constants: bool,
++        wide_sums: bool,
+     ) -> Self {
+         Self {
+             func,
+@@ -851,6 +856,7 @@ impl<'a> EgraphPass<'a> {
+             enable_licm,
+             keep_loop_bound,
+             hoist_large_constants,
++            wide_sums,
+             branch_to_trap_analysis: BranchToTrapAnalysis::default(),
+             stats: Stats::default(),
+             remat_values: FxHashSet::default(),
+@@ -1055,6 +1061,7 @@ impl<'a> EgraphPass<'a> {
+                     subsume_values: FxHashSet::default(),
+                     remat_values: &mut self.remat_values,
+                     hoist_large_constants: self.hoist_large_constants,
++                    wide_sums: self.wide_sums,
+                     stats: &mut self.stats,
+                     domtree: &self.domtree,
+                     cfg: &*self.cfg,
+diff --git a/cranelift/codegen/src/opts.rs b/cranelift/codegen/src/opts.rs
+index 238b7494..d979190e 100644
+--- a/cranelift/codegen/src/opts.rs
++++ b/cranelift/codegen/src/opts.rs
+@@ -466,6 +466,15 @@ impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
+         remat_cmp_enabled()
+     }
+ 
++    fn sum_fits_u32(&mut self, x: Value, c: u64) -> bool {
++        // As part of an address, `c` is a signed 32-bit number.
++        self.ctx.wide_sums
++            && wide_sum()
++            && c <= i32::MAX as u64
++            && max_value(&self.ctx.func.dfg, x, 4)
++                .is_some_and(|m| m + c <= u64::from(u32::MAX))
++    }
++
+     fn remat_iconst(&mut self, k: u64) -> bool {
+         // The complement of a 32-bit constant is taken in 32 bits.
+         !self.ctx.hoist_large_constants
+@@ -515,3 +524,64 @@ fn fcmp_not_enabled() -> bool {
+ fn fcmp_not_enabled() -> bool {
+     true
+ }
++
++#[cfg(feature = "std")]
++fn wide_sum() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_WIDE_SUM").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn wide_sum() -> bool {
++    true
++}
++
++/// An upper bound below 2^32 of the unsigned value of `v`, a 32-bit integer,
++/// if one is easy to see. Looks at most `depth` instructions back.
++fn max_value(dfg: &crate::ir::DataFlowGraph, v: Value, depth: usize) -> Option<u64> {
++    const MAX: u64 = u32::MAX as u64;
++    let inst = match dfg.value_def(v) {
++        ValueDef::Union(x, y) => {
++            return match (max_value(dfg, x, depth), max_value(dfg, y, depth)) {
++                (Some(x), Some(y)) => Some(x.min(y)),
++                (x, y) => x.or(y),
++            };
++        }
++        ValueDef::Result(inst, 0) if depth > 0 => inst,
++        _ => return None,
++    };
++    let max = |v| max_value(dfg, v, depth - 1);
++    let bound = match dfg.insts[inst] {
++        InstructionData::Load { opcode: Opcode::Uload8, .. } => 0xff,
++        InstructionData::Load { opcode: Opcode::Uload16, .. } => 0xffff,
++        InstructionData::Unary { opcode: Opcode::Uextend, arg } => {
++            dfg.value_type(arg).bits().try_into().ok().filter(|&b: &u32| b < 32)
++                .map(|b| (1 << b) - 1)?
++        }
++        InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } => imm.bits() as u64 & MAX,
++        InstructionData::Binary { opcode, args: [x, y] } => match opcode {
++            Opcode::Band => match (max(x), max(y)) {
++                (Some(x), Some(y)) => x.min(y),
++                (x, y) => x.or(y)?,
++            },
++            Opcode::Iadd => max(x)? + max(y)?,
++            Opcode::Ishl => max(x)? << constant(dfg, y).filter(|&k| k < 32)?,
++            Opcode::Ushr => max(x).unwrap_or(MAX) >> constant(dfg, y).filter(|&k| k < 32)?,
++            _ => return None,
++        },
++        _ => return None,
++    };
++    (bound <= MAX).then_some(bound)
++}
++
++/// The value of `v`, if one of its forms is an `iconst`.
++fn constant(dfg: &crate::ir::DataFlowGraph, v: Value) -> Option<u64> {
++    match dfg.value_def(v) {
++        ValueDef::Union(x, y) => constant(dfg, x).or_else(|| constant(dfg, y)),
++        ValueDef::Result(inst, 0) => match dfg.insts[inst] {
++            InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } => Some(imm.bits() as u64),
++            _ => None,
++        },
++        _ => None,
++    }
++}
+diff --git a/cranelift/codegen/src/opts/extends.isle b/cranelift/codegen/src/opts/extends.isle
+index 0e7cb007..e91e0f89 100644
+--- a/cranelift/codegen/src/opts/extends.isle
++++ b/cranelift/codegen/src/opts/extends.isle
+@@ -4,6 +4,15 @@
+ (rule (simplify (sextend ty (sextend _intermediate_ty x)))
+       (sextend ty x))
+ 
++;; greent patch: `x + c` that can't wrap is added after the extension (on unless
++;; `GREENT_CRANELIFT_WIDE_SUM=0`). `x` is a loaded byte or the like, and `c` the
++;; address of a static table, which can then be part of the load's address.
++(rule (simplify (uextend $I64 (iadd $I32 x (iconst_u $I32 c))))
++      (if-let true (sum_fits_u32 x c))
++      (subsume (iadd $I64 (uextend $I64 x) (iconst_u $I64 c))))
++(decl pure sum_fits_u32 (Value u64) bool)
++(extern constructor sum_fits_u32 sum_fits_u32)
++
+ ;; Once something has be `uextend`ed, further `sextend`ing is the same as `uextend`
+ (rule (simplify (sextend ty (uextend _intermediate_ty x)))
+       (uextend ty x))
+diff --git a/cranelift/filetests/filetests/egraph/wide-sum.clif b/cranelift/filetests/filetests/egraph/wide-sum.clif
+new file mode 100644
+index 00000000..69186454
+--- /dev/null
++++ b/cranelift/filetests/filetests/egraph/wide-sum.clif
+@@ -0,0 +1,143 @@
++; greent patch: on x86_64, `x + c` that can't wrap is added after the
++; extension, so that `c` can be part of an address.
++test optimize precise-output
++set opt_level=speed
++target x86_64
++
++;; A static table of bytes, indexed by a byte.
++function %table(i64, i32) -> i32 {
++    region0 = 0 "heap"
++block0(v0: i64, v1: i32):
++    v2 = uextend.i64 v1
++    v3 = iadd v0, v2
++    v4 = uload8.i32 region0 v3
++    v5 = iconst.i32 0x0010_1e98
++    v6 = iadd v4, v5
++    v7 = uextend.i64 v6
++    v8 = iadd v0, v7
++    v9 = uload8.i32 region0 v8
++    return v9
++}
++
++; function %table(i64, i32) -> i32 fast {
++;     region0 = 0 "heap"
++;
++; block0(v0: i64, v1: i32):
++;     v2 = uextend.i64 v1
++;     v3 = iadd v0, v2
++;     v4 = uload8.i32 region0 v3
++;     v10 = uextend.i64 v4
++;     v11 = iconst.i64 0x0010_1e98
++;     v12 = iadd v10, v11  ; v11 = 0x0010_1e98
++;     v8 = iadd v0, v12
++;     v9 = uload8.i32 region0 v8
++;     return v9
++; }
++
++;; Entries of four bytes, chosen by the low four bits.
++function %scaled(i32) -> i64 {
++block0(v0: i32):
++    v1 = iconst.i32 15
++    v2 = band v0, v1
++    v3 = iconst.i32 2
++    v4 = ishl v2, v3
++    v5 = iconst.i32 1000
++    v6 = iadd v4, v5
++    v7 = uextend.i64 v6
++    return v7
++}
++
++; function %scaled(i32) -> i64 fast {
++; block0(v0: i32):
++;     v1 = iconst.i32 15
++;     v2 = band v0, v1  ; v1 = 15
++;     v3 = iconst.i32 2
++;     v4 = ishl v2, v3  ; v3 = 2
++;     v8 = uextend.i64 v4
++;     v9 = iconst.i64 1000
++;     v10 = iadd v8, v9  ; v9 = 1000
++;     return v10
++; }
++
++;; The top bits of a value.
++function %high_bits(i32) -> i64 {
++block0(v0: i32):
++    v1 = iconst.i32 28
++    v2 = ushr v0, v1
++    v3 = iconst.i32 1000
++    v4 = iadd v2, v3
++    v5 = uextend.i64 v4
++    return v5
++}
++
++; function %high_bits(i32) -> i64 fast {
++; block0(v0: i32):
++;     v1 = iconst.i32 28
++;     v2 = ushr v0, v1  ; v1 = 28
++;     v6 = uextend.i64 v2
++;     v7 = iconst.i64 1000
++;     v8 = iadd v6, v7  ; v7 = 1000
++;     return v8
++; }
++
++;; Any 32-bit value: the sum may wrap.
++function %may_wrap(i32) -> i64 {
++block0(v0: i32):
++    v1 = iconst.i32 1000
++    v2 = iadd v0, v1
++    v3 = uextend.i64 v2
++    return v3
++}
++
++; function %may_wrap(i32) -> i64 fast {
++; block0(v0: i32):
++;     v1 = iconst.i32 1000
++;     v2 = iadd v0, v1  ; v1 = 1000
++;     v3 = uextend.i64 v2
++;     return v3
++; }
++
++;; A shift may drop bits: 0xffff << 20 does not fit, and the sum may wrap.
++function %shift_wraps(i32) -> i64 {
++block0(v0: i32):
++    v1 = iconst.i32 0xffff
++    v2 = band v0, v1
++    v3 = iconst.i32 20
++    v4 = ishl v2, v3
++    v5 = iconst.i32 1000
++    v6 = iadd v4, v5
++    v7 = uextend.i64 v6
++    return v7
++}
++
++; function %shift_wraps(i32) -> i64 fast {
++; block0(v0: i32):
++;     v3 = iconst.i32 20
++;     v8 = ishl v0, v3  ; v3 = 20
++;     v5 = iconst.i32 1000
++;     v6 = iadd v8, v5  ; v5 = 1000
++;     v7 = uextend.i64 v6
++;     return v7
++; }
++
++;; A negative constant wraps.
++function %negative(i32) -> i64 {
++block0(v0: i32):
++    v1 = iconst.i32 255
++    v2 = band v0, v1
++    v3 = iconst.i32 -128
++    v4 = iadd v2, v3
++    v5 = uextend.i64 v4
++    return v5
++}
++
++; function %negative(i32) -> i64 fast {
++; block0(v0: i32):
++;     v1 = iconst.i32 255
++;     v2 = band v0, v1  ; v1 = 255
++;     v3 = iconst.i32 -128
++;     v4 = iadd v2, v3  ; v3 = -128
++;     v5 = uextend.i64 v4
++;     return v5
++; }
++
+diff --git a/cranelift/filetests/filetests/runtests/wide-sum.clif b/cranelift/filetests/filetests/runtests/wide-sum.clif
+new file mode 100644
+index 00000000..2d0495dc
+--- /dev/null
++++ b/cranelift/filetests/filetests/runtests/wide-sum.clif
+@@ -0,0 +1,71 @@
++; greent patch: sums of a small value and a constant, extended to 64 bits.
++test interpret
++test run
++set opt_level=speed
++target aarch64
++target x86_64
++set opt_level=none
++target x86_64
++
++function %masked(i32) -> i64 {
++block0(v0: i32):
++    v1 = iconst.i32 255
++    v2 = band v0, v1
++    v3 = iconst.i32 0x7fff_ffff
++    v4 = iadd v2, v3
++    v5 = uextend.i64 v4
++    return v5
++}
++; run: %masked(0) == 0x7fff_ffff
++; run: %masked(255) == 0x8000_00fe
++; run: %masked(-1) == 0x8000_00fe
++
++function %masked_negative(i32) -> i64 {
++block0(v0: i32):
++    v1 = iconst.i32 255
++    v2 = band v0, v1
++    v3 = iconst.i32 -128
++    v4 = iadd v2, v3
++    v5 = uextend.i64 v4
++    return v5
++}
++; run: %masked_negative(0) == 0xffff_ff80
++; run: %masked_negative(128) == 0
++; run: %masked_negative(255) == 127
++
++function %shifted(i32) -> i64 {
++block0(v0: i32):
++    v1 = iconst.i32 0xffff
++    v2 = band v0, v1
++    v3 = iconst.i32 16
++    v4 = ishl v2, v3
++    v5 = iconst.i32 0x0001_0000
++    v6 = iadd v4, v5
++    v7 = uextend.i64 v6
++    return v7
++}
++; run: %shifted(0) == 0x0001_0000
++; run: %shifted(0xffff) == 0
++; run: %shifted(0xfffe) == 0xffff_0000
++
++function %table(i32) -> i32 {
++    ss0 = explicit_slot 16
++block0(v0: i32):
++    v1 = stack_addr.i64 ss0
++    v2 = iconst.i64 0x0f0e_0d0c_0b0a_0908
++    store v2, v1+8
++    v3 = iconst.i64 0x0706_0504_0302_0100
++    store v3, v1
++    v4 = iconst.i32 7
++    v5 = band v0, v4
++    v6 = iconst.i32 8
++    v7 = iadd v5, v6
++    v8 = uextend.i64 v7
++    v9 = iadd v1, v8
++    v10 = uload8.i32 v9
++    return v10
++}
++; run: %table(0) == 8
++; run: %table(7) == 15
++; run: %table(8) == 8
++; run: %table(-1) == 15

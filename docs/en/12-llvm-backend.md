@@ -1000,6 +1000,21 @@ Change in time against the change turned off, on GitHub's runners (6 code layout
 - QuickJS ran on 9 N2, 3 V3 and 8 x86_64 runners, Sightglass on 14, 6 and 6. These three are the only Sightglass programs whose machine code changes. "Not measurable": two runs of the same setting differed by more.
 - Why starlingmonkey-markdown is slightly slower on arm64 has not been looked into. StarlingMonkey's compiled file grows by 0.05%.
 
+## The address of a static table is part of the load (2026-12-24)
+
+`patches/cranelift-wide-sum.patch`, `GREENT_CRANELIFT_WIDE_SUM` (`=0` turns it off), x86_64 only. `TABLE[byte]` on a static table is `load(zero_extend(byte + TABLE))` in Wasm code, with a 32-bit sum. An x86_64 load can add a constant itself, but only to a 64-bit sum, and the 32-bit one could wrap around, so Cranelift used an extra instruction. When the largest value of the index is easy to see (a loaded byte or 16-bit value, a mask, a right shift, or a sum or left shift of these) and adding the constant can't wrap, the sum is now taken in 64 bits. arm64 loads can't add such a constant, and its code does not change.
+
+Change in time against the change turned off, on GitHub's x86_64 runners (8 code layouts; 5 Intel and 15 AMD runners):
+
+| | All | Intel | AMD |
+| --- | ---: | ---: | ---: |
+| rust-json | -1.27 ± 0.20% | -1.95 ± 0.56% | -1.04 ± 0.16% |
+| hex-simd | +1.95 ± 0.36% | +0.21 ± 0.29% | +2.53 ± 0.36% |
+
+- rust-json gains in serde_json's string escaping, which looks up every byte in a table: profiles on 8 runners show 3 to 37% fewer samples in that function.
+- hex-simd loses in a loop that the change does not touch: its instructions are the same, in the same order, with other registers. The loop with the table lookup takes almost no time there. Why the other registers are slower on AMD has not been looked into.
+- Of the other 12 programs measured, none changes by more than 0.25%, except libsodium-hash3 (+0.40 ± 0.40%), where two runs of the same setting differ by as much. Compile time does not change.
+
 ## A value from right before a branch is used after it too (2026-12-24)
 
 `patches/cranelift-branch-values.patch`, `GREENT_CRANELIFT_BRANCH_VALUES` (`=0` turns it off). Cranelift computes cheap values such as `x | 1` or `x + 4` again in every block that uses them. That keeps registers free, but right after a mispredicted branch the next computation waits for that one instruction. heapsort branches on which of two children is larger, which is mispredicted about half of the time, and computed the right child's index `x | 1` again after the branch. In loops with up to 16 blocks, a value from the block that branches is now used as it is.

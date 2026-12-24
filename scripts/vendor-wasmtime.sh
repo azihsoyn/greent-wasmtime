@@ -326,4 +326,7 @@ apply . winch-table-check.patch
 # its user is not computed again after the branch
 # (GREENT_CRANELIFT_BRANCH_VALUES=0 turns it off).
 apply . cranelift-branch-values.patch
+# x86_64: the address of a static table indexed by a byte or another small value
+# becomes part of the load (GREENT_CRANELIFT_WIDE_SUM=0 turns it off).
+apply . cranelift-wide-sum.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
