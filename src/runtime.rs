@@ -89,6 +89,10 @@ pub struct Tuning {
     /// Place the guest's shared memory at this address (0: anywhere). Code
     /// that LLVM compiled with it as a constant needs the memory there.
     pub fixed_memory_base: usize,
+    /// On Linux, ask for huge pages for the memory and the GC heap of a CLI run
+    /// whose module cannot spawn threads, and get the first pages of what the
+    /// memory grows by at once.
+    pub dense_memories: bool,
     /// Green threads alive at once that the guest may spawn (0, the default:
     /// no limit); past it `thread-spawn` fails. Each parked one costs about
     /// 18 KiB of host memory, which `max_memory_size` does not count.
@@ -2395,6 +2399,11 @@ fn launch(
             wasmtime::bail!("the guest's memory starts at {initial} bytes, more than the limit of {limit}");
         }
     }
+    // Threads' stacks are far apart in the memory and mostly untouched, so huge
+    // pages would cost each thread a lot; one thread uses the memory densely.
+    // An embedder can start threads itself.
+    let one_thread = embedding.is_none() && !module.imports().any(|i| i.name() == "thread-spawn");
+    engine.set_dense_memories(one_thread && tuning.dense_memories);
     let memory = if tuning.fixed_memory_base != 0 {
         let want = tuning.fixed_memory_base;
         let mut memory = SharedMemory::new_with_address_hint(&engine, memory_ty.clone(), want)?;

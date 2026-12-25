@@ -135,6 +135,7 @@ impl Default for Tuning {
             handoff: HANDOFF_SUPPORTED,
             release_guest_stacks: true,
             shared_instance: SHARED_INSTANCE_SUPPORTED,
+            dense_memories: true,
             fixed_memory_base: 0,
             // No limit, as Wasmtime: programs that spawn a burst of a
             // million threads before they run are fine, and those cost little.
@@ -227,6 +228,7 @@ impl Options {
             // Takes effect only with the M:N executor and compaction.
             release_guest_stacks: env_flag("GREENT_GUEST_STACK_RELEASE", d.tuning.release_guest_stacks)?,
             shared_instance: env_flag("GREENT_SHARED_INSTANCE", d.tuning.shared_instance)?,
+            dense_memories: env_flag("GREENT_DENSE_MEMORIES", d.tuning.dense_memories)?,
             fixed_memory_base: 0,
             max_threads: env_flag("GREENT_MAX_THREADS", d.tuning.max_threads)?,
             collect_shared_gc_heap: false,
