@@ -1,0 +1,16 @@
+4 [ 'util.js', 'math.js', 'log.js', 'main.js' ] [ 'math.js -> util.js -> math.js' ]
+{
+  'math.js': Set(2) { 'zero', 'add' },
+  'util.js': Set(1) { 'id' },
+  'log.js': Set(2) { 'default', 'level' }
+}
+add      function math.js:2
+default  function log.js:2
+id          const util.js:2
+level         let log.js:3
+zero        const math.js:3
+ModuleError: bad.js:1: math.js has no export nope 1
+ModuleError: dup.js:2: duplicate export a 2
+ModuleError: lost.js:1: cannot find gone.js 1
+ModuleError: <entry>:0: cannot find none.js 0
+{"file":"util.js","imports":[{"from":"math.js","specs":[{"name":"zero","as":"zero"}],"line":1}],"exports":{"id":{"kind":"const","line":2}},"body":1}

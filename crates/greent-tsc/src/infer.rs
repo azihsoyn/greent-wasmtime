@@ -2235,6 +2235,53 @@ pub(super) struct Vars {
     pub(super) found: Vec<(ast::Pat, bool)>,
     depth: usize,
     used: Mentions,
+    /// The names in functions so far. A call may run them.
+    inside: HashSet<String>,
+}
+
+/// The names in functions, and whether anything is called outside of them.
+#[derive(Default)]
+struct Inside {
+    names: HashSet<String>,
+    calls: bool,
+    depth: usize,
+}
+
+impl Inside {
+    fn within(&mut self, n: &impl VisitWith<Self>) {
+        self.depth += 1;
+        n.visit_children_with(self);
+        self.depth -= 1;
+    }
+}
+
+impl Visit for Inside {
+    fn visit_ident(&mut self, i: &ast::Ident) {
+        if self.depth > 0 && !self.names.contains(&*i.sym) {
+            self.names.insert(i.sym.to_string());
+        }
+    }
+    fn visit_function(&mut self, f: &ast::Function) {
+        self.within(f);
+    }
+    fn visit_arrow_expr(&mut self, f: &ast::ArrowExpr) {
+        self.within(f);
+    }
+    fn visit_class(&mut self, c: &ast::Class) {
+        self.within(c);
+    }
+    fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        self.calls |= self.depth == 0;
+        c.visit_children_with(self);
+    }
+    fn visit_new_expr(&mut self, n: &ast::NewExpr) {
+        self.calls |= self.depth == 0;
+        n.visit_children_with(self);
+    }
+    fn visit_tagged_tpl(&mut self, t: &ast::TaggedTpl) {
+        self.calls |= self.depth == 0;
+        t.visit_children_with(self);
+    }
 }
 
 /// The names in expressions, but not in functions inside.
@@ -2281,8 +2328,18 @@ impl Visit for Vars {
     }
     fn visit_expr(&mut self, e: &ast::Expr) {
         e.visit_with(&mut self.used);
+        let mut inside = Inside::default();
+        e.visit_with(&mut inside);
+        self.inside.extend(inside.names);
+        if inside.calls {
+            self.used.0.extend(self.inside.drain());
+        }
     }
-    fn visit_function(&mut self, _: &ast::Function) {}
+    fn visit_function(&mut self, f: &ast::Function) {
+        let mut inside = Inside::default();
+        inside.within(f);
+        self.inside.extend(inside.names);
+    }
     fn visit_class(&mut self, _: &ast::Class) {}
 }
 

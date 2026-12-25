@@ -346,6 +346,37 @@ fn unwrap(e: &mut ast::Expr) -> &mut ast::Expr {
     }
 }
 
+/// `Promise` for the class `P` that `__awaiter` is given, which TypeScript
+/// always leaves out here.
+struct OwnPromise;
+
+impl VisitMut for OwnPromise {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        // `P || (P = Promise)`
+        let either = matches!(open(e), ast::Expr::Bin(b) if b.op == ast::BinaryOp::LogicalOr && is_name(&b.left, "P"));
+        if either || is_name(e, "P") {
+            *e = ast::Expr::Ident(ident("Promise", e.span()));
+            return;
+        }
+        e.visit_mut_children_with(self);
+    }
+}
+
+/// `{}` for the object that `__generator` makes from the prototype of all
+/// iterators.
+struct NoPrototype;
+
+impl VisitMut for NoPrototype {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        e.visit_mut_children_with(self);
+        if let ast::Expr::Call(c) = e {
+            if super::is_member(&c.callee, "Object", "create") {
+                *e = ast::Expr::Object(ast::ObjectLit { span: c.span, props: Vec::new() });
+            }
+        }
+    }
+}
+
 /// What the rest of the compiler should not see.
 struct Plain {
     /// The variables that are set after they are declared.
@@ -396,11 +427,52 @@ impl VisitMut for Plain {
     }
 }
 
+/// The helpers of `tslib` that need no code of their own here.
+const TSLIB: [&str; 8] = ["__extends", "__assign", "__rest", "__awaiter", "__importDefault", "__importStar", "__exportStar", "__createBinding"];
+
+/// `tslib_1.__awaiter` as `__awaiter`, where `tslib_1` is `require("tslib")`.
+struct Tslib(String);
+
+impl VisitMut for Tslib {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        if let ast::Expr::Member(m) = e {
+            if let (true, ast::MemberProp::Ident(p)) = (is_name(&m.obj, &self.0), &m.prop) {
+                if TSLIB.contains(&&*p.sym) {
+                    *e = ast::Expr::Ident(ident(&p.sym, p.span));
+                    return;
+                }
+            }
+        }
+        e.visit_mut_children_with(self);
+    }
+}
+
+/// Takes `const tslib_1 = require("tslib")` out, if only `TSLIB` is used.
+fn tslib(m: &mut ast::Module) -> bool {
+    let found = m.body.iter().enumerate().find_map(|(at, i)| {
+        let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Var(v))) = i else { return None };
+        let [ast::VarDeclarator { name: ast::Pat::Ident(i), init: Some(init), .. }] = &v.decls[..] else { return None };
+        required(init).filter(|s| s.value == *"tslib").map(|_| (at, i.id.sym.to_string()))
+    });
+    let Some((at, name)) = found else { return false };
+    let item = m.body.remove(at);
+    let mut new = m.clone();
+    new.visit_mut_with(&mut Tslib(name.clone()));
+    let mut names = Names::default();
+    new.visit_with(&mut names);
+    if names.0.contains(&name) {
+        m.body.insert(at, item);
+        return false;
+    }
+    *m = new;
+    true
+}
+
 /// Rewrites a file of JavaScript.
 pub(super) fn rewrite(m: &mut ast::Module) {
     let assigned = super::captures::assigned(m);
     m.visit_mut_with(&mut Plain { assigned });
-    let mut helpers = HashSet::new();
+    let mut helpers: HashSet<String> = if tslib(m) { TSLIB.iter().map(|n| n.to_string()).collect() } else { HashSet::new() };
     for i in &mut m.body {
         let ast::ModuleItem::Stmt(s) = i else { continue };
         if let Some((name, _)) = helper(s) {
@@ -445,7 +517,13 @@ pub(super) fn rewrite(m: &mut ast::Module) {
         if !used.contains(name) || known.contains(&name) {
             return false;
         }
-        let value = value.clone();
+        let mut value = value.clone();
+        if name == "__awaiter" {
+            value.visit_mut_with(&mut OwnPromise);
+        }
+        if name == "__generator" {
+            value.visit_mut_with(&mut NoPrototype);
+        }
         if let ast::Stmt::Decl(ast::Decl::Var(v)) = s {
             v.decls[0].init = Some(Box::new(value));
         }

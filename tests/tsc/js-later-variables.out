@@ -1,0 +1,13 @@
+1
+1
+2
+true
+[ [ undefined, 'x' ], [ { k: 1 }, 'x' ] ]
+[ 11, 12, 21 ]
+{ exports: { a: 1 } }
+3
+undefined
+1
+undefined!
+a!
+undefined5

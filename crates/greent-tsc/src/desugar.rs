@@ -491,17 +491,20 @@ impl File {
         while i < stmts.len() {
             let found = match &stmts[i] {
                 ast::Stmt::Decl(ast::Decl::Var(v)) if v.kind != ast::VarDeclKind::Var => match v.decls.as_slice() {
-                    [ast::VarDeclarator { name: ast::Pat::Ident(b), init: Some(init), .. }] => {
+                    [ast::VarDeclarator { name: ast::Pat::Ident(b), init, .. }] => {
                         let first = stmts[..i].iter().position(|s| uses(s, &b.id.sym));
-                        let t = b.type_ann.clone().or_else(|| shown_type(init).map(ann));
-                        first.zip(t).map(|(at, t)| (at, t, b.id.clone(), (**init).clone()))
+                        let t = b.type_ann.clone().or_else(|| shown_type(init.as_deref()?).map(ann));
+                        first.zip(t).map(|(at, t)| (at, t, b.id.clone(), init.as_deref().cloned()))
                     }
                     _ => None,
                 },
                 _ => None,
             };
             if let Some((at, t, id, init)) = found {
-                stmts[i] = assign(ast::Expr::Ident(id.clone()), init).map(stmt).expect("a name");
+                stmts[i] = match init {
+                    Some(init) => assign(ast::Expr::Ident(id.clone()), init).map(stmt).expect("a name"),
+                    None => ast::Stmt::Empty(ast::EmptyStmt { span: id.span }),
+                };
                 stmts.insert(at, var(ast::VarDeclKind::Let, id, Some(t), None));
                 i += 1;
             }
