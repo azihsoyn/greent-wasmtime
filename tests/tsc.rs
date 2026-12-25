@@ -1275,3 +1275,9 @@ fn js_regexp_starts_matches_node() {
 fn replace_templates_match_node() {
     run_file("replace-templates", "ts");
 }
+
+/// Regular expressions that need a certain character.
+#[test]
+fn js_regexp_must_matches_node() {
+    run_file("js-regexp-must", "js");
+}
