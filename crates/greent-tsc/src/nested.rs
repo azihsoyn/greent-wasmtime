@@ -1,0 +1,398 @@
+//! Classes and types declared in functions and blocks go to the top level of their
+//! file, where all classes are, if they use nothing of the functions around
+//! them. Before that `const C = class { ... }` becomes `class C { ... }`.
+//! `(function () { ... })()`, a whole file in a function that is called once,
+//! is taken apart if classes in it use its variables.
+
+use std::collections::HashSet;
+
+use swc_ecma_ast as ast;
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
+
+use super::modules::declared;
+
+/// The names that a function or block declares, but not those of functions
+/// inside.
+#[derive(Default)]
+struct Bound(HashSet<String>);
+
+impl Visit for Bound {
+    fn visit_binding_ident(&mut self, i: &ast::BindingIdent) {
+        self.0.insert(i.id.sym.to_string());
+        i.type_ann.visit_with(self);
+    }
+    fn visit_ts_type_param(&mut self, p: &ast::TsTypeParam) {
+        self.0.insert(p.name.sym.to_string());
+    }
+    fn visit_decl(&mut self, d: &ast::Decl) {
+        declared(d, &mut self.0);
+        if matches!(d, ast::Decl::Var(_)) {
+            d.visit_children_with(self);
+        }
+    }
+    fn visit_function(&mut self, _: &ast::Function) {}
+    fn visit_arrow_expr(&mut self, _: &ast::ArrowExpr) {}
+    fn visit_class(&mut self, _: &ast::Class) {}
+}
+
+fn bound(n: &impl VisitWith<Bound>) -> HashSet<String> {
+    let mut b = Bound::default();
+    n.visit_children_with(&mut b);
+    b.0
+}
+
+/// The names that something uses and does not declare itself.
+#[derive(Default)]
+struct Free {
+    bound: Vec<HashSet<String>>,
+    names: HashSet<String>,
+}
+
+impl Free {
+    fn within(&mut self, names: HashSet<String>, n: &impl VisitWith<Self>) {
+        self.bound.push(names);
+        n.visit_children_with(self);
+        self.bound.pop();
+    }
+}
+
+impl Visit for Free {
+    fn visit_ident(&mut self, i: &ast::Ident) {
+        if !self.bound.iter().any(|b| b.contains(&*i.sym)) {
+            self.names.insert(i.sym.to_string());
+        }
+    }
+    fn visit_function(&mut self, f: &ast::Function) {
+        self.within(bound(f), f);
+    }
+    fn visit_arrow_expr(&mut self, f: &ast::ArrowExpr) {
+        self.within(bound(f), f);
+    }
+    fn visit_constructor(&mut self, c: &ast::Constructor) {
+        self.within(bound(c), c);
+    }
+    fn visit_fn_expr(&mut self, f: &ast::FnExpr) {
+        self.within(f.ident.iter().map(|i| i.sym.to_string()).collect(), f);
+    }
+    fn visit_class_expr(&mut self, c: &ast::ClassExpr) {
+        self.within(c.ident.iter().map(|i| i.sym.to_string()).collect(), c);
+    }
+    fn visit_class(&mut self, c: &ast::Class) {
+        let mut own = Bound::default();
+        c.type_params.visit_with(&mut own);
+        self.within(own.0, c);
+    }
+}
+
+/// Gives a name another everywhere. A local that hides it is renamed along
+/// with it, which changes nothing.
+struct Rename<'n>(&'n str, &'n str);
+
+impl VisitMut for Rename<'_> {
+    fn visit_mut_ident(&mut self, i: &mut ast::Ident) {
+        if &*i.sym == self.0 {
+            i.sym = self.1.into();
+        }
+    }
+    fn visit_mut_prop(&mut self, p: &mut ast::Prop) {
+        if let ast::Prop::Shorthand(i) = p {
+            if &*i.sym == self.0 {
+                let key = ast::PropName::Ident(ast::IdentName::new(i.sym.clone(), i.span));
+                let value = Box::new(ast::Expr::Ident(ast::Ident::new_no_ctxt(self.1.into(), i.span)));
+                *p = ast::Prop::KeyValue(ast::KeyValueProp { key, value });
+            }
+            return;
+        }
+        p.visit_mut_children_with(self);
+    }
+    fn visit_mut_object_pat_prop(&mut self, p: &mut ast::ObjectPatProp) {
+        if let ast::ObjectPatProp::Assign(a) = p {
+            if &*a.key.id.sym == self.0 {
+                a.value.visit_mut_with(self);
+                let key = ast::PropName::Ident(ast::IdentName::new(self.0.into(), a.span));
+                let mut to = a.key.clone();
+                to.id.sym = self.1.into();
+                let to = ast::Pat::Ident(to);
+                let value = Box::new(match a.value.take() {
+                    Some(right) => ast::Pat::Assign(ast::AssignPat { span: a.span, left: Box::new(to), right }),
+                    None => to,
+                });
+                *p = ast::ObjectPatProp::KeyValue(ast::KeyValuePatProp { key, value });
+                return;
+            }
+        }
+        p.visit_mut_children_with(self);
+    }
+}
+
+/// The names of members that are stored in.
+#[derive(Default)]
+struct Stored(HashSet<String>);
+
+impl Stored {
+    fn target(&mut self, m: &ast::MemberExpr) {
+        self.0.insert(match &m.prop {
+            ast::MemberProp::Ident(i) => i.sym.to_string(),
+            ast::MemberProp::PrivateName(n) => n.name.to_string(),
+            ast::MemberProp::Computed(_) => String::new(),
+        });
+    }
+}
+
+impl Visit for Stored {
+    fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+        if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left {
+            self.target(m);
+        }
+        a.visit_children_with(self);
+    }
+    fn visit_update_expr(&mut self, u: &ast::UpdateExpr) {
+        if let ast::Expr::Member(m) = &*u.arg {
+            self.target(m);
+        }
+        u.visit_children_with(self);
+    }
+}
+
+/// Whether making the class once is the same as making it each time.
+fn once(c: &ast::Class, stored: &HashSet<String>) -> bool {
+    let constant = |value: Option<&ast::Expr>, name: Option<String>| matches!(value, Some(ast::Expr::Lit(_))) && name.is_some_and(|n| !stored.contains(&n));
+    matches!(c.super_class.as_deref(), None | Some(ast::Expr::Ident(_)))
+        && c.body.iter().all(|m| match m {
+            ast::ClassMember::ClassProp(p) if p.is_static => constant(p.value.as_deref(), super::objects::prop_name(&p.key)),
+            ast::ClassMember::PrivateProp(p) if p.is_static => constant(p.value.as_deref(), Some(p.key.name.to_string())),
+            ast::ClassMember::StaticBlock(_) => false,
+            _ => true,
+        })
+}
+
+/// `const C = class { ... }` as the class.
+fn declaration(v: &ast::VarDecl) -> Option<ast::ClassDecl> {
+    let [ast::VarDeclarator { name: ast::Pat::Ident(i), init: Some(init), .. }] = &v.decls[..] else { return None };
+    let ast::Expr::Class(c) = &**init else { return None };
+    let same = c.ident.as_ref().is_none_or(|own| own.sym == i.id.sym);
+    (same && i.type_ann.is_none() && v.kind != ast::VarDeclKind::Let).then(|| ast::ClassDecl { ident: i.id.clone(), declare: false, class: c.class.clone() })
+}
+
+/// The name of a class, interface or type alias, and where it is.
+fn type_of(d: &ast::Decl) -> Option<(String, u32)> {
+    match d {
+        ast::Decl::Class(c) => Some((c.ident.sym.to_string(), c.class.span.lo.0)),
+        ast::Decl::TsInterface(i) => Some((i.id.sym.to_string(), i.span.lo.0)),
+        ast::Decl::TsTypeAlias(t) => Some((t.id.sym.to_string(), t.span.lo.0)),
+        _ => None,
+    }
+}
+
+struct Lift {
+    javascript: bool,
+    /// What the functions and blocks around declare.
+    around: Vec<HashSet<String>>,
+    lifted: Vec<ast::Stmt>,
+    /// The new names, and the old ones.
+    names: Vec<(String, String)>,
+}
+
+impl Lift {
+    fn within(&mut self, names: HashSet<String>, n: &mut impl VisitMutWith<Self>) {
+        self.around.push(names);
+        n.visit_mut_children_with(self);
+        self.around.pop();
+    }
+
+    /// Takes the classes out of the statements of a function or block.
+    fn list(&mut self, stmts: &mut Vec<ast::Stmt>) {
+        for s in stmts.iter_mut() {
+            if let ast::Stmt::Decl(ast::Decl::Var(v)) = s {
+                if let Some(c) = declaration(v) {
+                    *s = ast::Stmt::Decl(ast::Decl::Class(c));
+                }
+            }
+        }
+        if self.javascript {
+            super::prototypes::classes(stmts);
+        }
+        let mut found: Vec<(String, u32, HashSet<String>)> = Vec::new();
+        let mut stored = Stored::default();
+        for s in stmts.iter() {
+            let ast::Stmt::Decl(d) = s else { continue };
+            let Some((name, at)) = type_of(d) else { continue };
+            if found.is_empty() {
+                stmts.visit_with(&mut stored);
+            }
+            if !matches!(d, ast::Decl::Class(c) if !once(&c.class, &stored.0)) {
+                let mut own = Bound::default();
+                match d {
+                    ast::Decl::TsInterface(i) => i.type_params.visit_with(&mut own),
+                    ast::Decl::TsTypeAlias(t) => t.type_params.visit_with(&mut own),
+                    _ => {}
+                }
+                let mut free = Free::default();
+                free.within(own.0, d);
+                found.push((name, at, free.names));
+            }
+        }
+        loop {
+            let all: HashSet<String> = found.iter().map(|f| f.0.clone()).collect();
+            let before = found.len();
+            found.retain(|(_, _, uses)| !uses.iter().any(|n| !all.contains(n) && self.around.iter().any(|a| a.contains(n))));
+            if found.len() == before {
+                break;
+            }
+        }
+        for (name, at, _) in &found {
+            let new = format!("{name}%{at}");
+            stmts.visit_mut_with(&mut Rename(name, &new));
+            self.names.push((new, name.clone()));
+        }
+        let mut classes = Vec::new();
+        stmts.retain(|s| {
+            let out = matches!(s, ast::Stmt::Decl(d) if type_of(d).is_some_and(|(_, at)| found.iter().any(|f| f.1 == at)));
+            if out {
+                classes.push(s.clone());
+            }
+            !out
+        });
+        // They can have classes in their methods.
+        let around = std::mem::take(&mut self.around);
+        for mut c in classes {
+            let at = self.lifted.len();
+            c.visit_mut_children_with(self);
+            self.lifted.insert(at, c);
+        }
+        self.around = around;
+    }
+}
+
+impl VisitMut for Lift {
+    fn visit_mut_function(&mut self, f: &mut ast::Function) {
+        self.within(bound(f), f);
+    }
+    fn visit_mut_arrow_expr(&mut self, f: &mut ast::ArrowExpr) {
+        self.within(bound(f), f);
+    }
+    fn visit_mut_constructor(&mut self, c: &mut ast::Constructor) {
+        self.within(bound(c), c);
+    }
+    fn visit_mut_function_body(&mut self, b: &mut ast::FunctionBody) {
+        self.list(&mut b.stmts);
+        b.visit_mut_children_with(self);
+    }
+    fn visit_mut_block_stmt(&mut self, b: &mut ast::BlockStmt) {
+        self.around.push(bound(b));
+        self.list(&mut b.stmts);
+        b.visit_mut_children_with(self);
+        self.around.pop();
+    }
+}
+
+/// What a function called on the spot must not have, if its statements are
+/// to stand alone.
+#[derive(Default)]
+struct Own(bool);
+
+impl Visit for Own {
+    fn visit_return_stmt(&mut self, _: &ast::ReturnStmt) {
+        self.0 = true;
+    }
+    fn visit_this_expr(&mut self, _: &ast::ThisExpr) {
+        self.0 = true;
+    }
+    fn visit_ident(&mut self, i: &ast::Ident) {
+        self.0 |= &*i.sym == "arguments";
+    }
+    fn visit_function(&mut self, _: &ast::Function) {}
+    fn visit_class(&mut self, _: &ast::Class) {}
+}
+
+/// The body of `(function () { ... })()` that is a statement.
+fn called(s: &mut ast::Stmt) -> Option<&mut ast::FunctionBody> {
+    fn open(e: &mut ast::Expr) -> &mut ast::Expr {
+        if matches!(e, ast::Expr::Paren(_)) || matches!(e, ast::Expr::Unary(u) if matches!(u.op, ast::UnaryOp::Bang | ast::UnaryOp::Void)) {
+            return match e {
+                ast::Expr::Paren(p) => open(&mut p.expr),
+                ast::Expr::Unary(u) => open(&mut u.arg),
+                _ => unreachable!(),
+            };
+        }
+        e
+    }
+    let ast::Stmt::Expr(e) = s else { return None };
+    let ast::Expr::Call(c) = open(&mut e.expr) else { return None };
+    let ast::Callee::Expr(f) = &mut c.callee else { return None };
+    if !c.args.is_empty() {
+        return None;
+    }
+    let body = match open(f) {
+        ast::Expr::Fn(f) if f.ident.is_none() && f.function.params.is_empty() && !f.function.is_async && !f.function.is_generator => f.function.body.as_mut()?,
+        ast::Expr::Arrow(a) if a.params.is_empty() && !a.is_async => match &mut *a.body {
+            ast::ArrowFunctionBody::FunctionBody(b) => b,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let mut own = Own::default();
+    body.visit_with(&mut own);
+    (!own.0).then_some(body)
+}
+
+/// Every name that is used.
+#[derive(Default)]
+struct Used(HashSet<String>);
+
+impl Visit for Used {
+    fn visit_ident(&mut self, i: &ast::Ident) {
+        self.0.insert(i.sym.to_string());
+    }
+}
+
+/// Takes the classes of a file out of its functions. Gives their new names,
+/// each with the old one.
+pub(super) fn lift(m: &mut ast::Module, javascript: bool) -> Vec<(String, String)> {
+    for i in &mut m.body {
+        if let (true, ast::ModuleItem::Stmt(s)) = (javascript, &mut *i) {
+            if let Some(new) = super::prototypes::unwrapped(s) {
+                *s = new;
+            }
+        }
+        let d = match i {
+            ast::ModuleItem::Stmt(ast::Stmt::Decl(d)) => d,
+            ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(e)) => &mut e.decl,
+            _ => continue,
+        };
+        if let ast::Decl::Var(v) = d {
+            if let Some(c) = declaration(v) {
+                *d = ast::Decl::Class(c);
+            }
+        }
+    }
+    let mut lift = Lift { javascript, around: Vec::new(), lifted: Vec::new(), names: Vec::new() };
+    m.visit_mut_with(&mut lift);
+    let mut at = 0;
+    while at < m.body.len() {
+        let mut item = std::mem::replace(&mut m.body[at], ast::ModuleItem::Stmt(ast::Stmt::Empty(ast::EmptyStmt { span: m.span })));
+        if let ast::ModuleItem::Stmt(s) = &mut item {
+            if let Some(body) = called(s).filter(|b| b.stmts.iter().any(|s| matches!(s, ast::Stmt::Decl(ast::Decl::Class(_))))) {
+                let mut others = Used::default();
+                m.body.visit_with(&mut others);
+                lift.lifted.visit_with(&mut others);
+                let mut own: Vec<String> = bound(body).into_iter().collect();
+                let mut stmts = std::mem::take(&mut body.stmts);
+                own.sort();
+                for name in own.iter().filter(|n| others.0.contains(*n)) {
+                    let new = format!("{name}%{}", body.span.lo.0);
+                    stmts.visit_mut_with(&mut Rename(name, &new));
+                    lift.names.push((new, name.clone()));
+                }
+                let n = stmts.len();
+                m.body.splice(at..=at, stmts.into_iter().map(ast::ModuleItem::Stmt));
+                at += n;
+                continue;
+            }
+        }
+        m.body[at] = item;
+        at += 1;
+    }
+    m.body.splice(0..0, lift.lifted.into_iter().map(ast::ModuleItem::Stmt));
+    lift.names
+}

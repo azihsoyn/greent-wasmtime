@@ -1,0 +1,25 @@
+[Function: f] [Function: g] {
+  f: [Function: f],
+  g: [Function: g],
+  h: [Function: h],
+  k: [Function: k],
+  l: [Function: l]
+} [ [Function: f], [Function (anonymous)] ]
+f g 2 2 h k l true
+named [
+  [Function: named],
+  [Function (anonymous)],
+  [AsyncFunction (anonymous)]
+]
+h
+cb
+[AsyncFunction: af] [GeneratorFunction: gf] {
+  m: [AsyncFunction: m],
+  g: [GeneratorFunction: g],
+  a: [AsyncFunction: a]
+} af m [object AsyncFunction]
+go 2 [ [Function: go] ]
+af 0 undefined 1
+1 0 max
+[ 'one', 'two' ] 2 { one: [Function: one], two: [Function: two] }
+g

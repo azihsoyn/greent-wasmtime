@@ -253,7 +253,7 @@ fn function(s: &ast::Stmt) -> Option<(&ast::Ident, &ast::Function)> {
 
 /// `var P = (function () { function P() {} ...; return P; })()` as what is in
 /// it, if that is nothing but the class.
-fn unwrapped(s: &ast::Stmt) -> Option<ast::Stmt> {
+pub(super) fn unwrapped(s: &ast::Stmt) -> Option<ast::Stmt> {
     let ast::Stmt::Decl(ast::Decl::Var(v)) = s else { return None };
     let [ast::VarDeclarator { name: ast::Pat::Ident(i), init: Some(init), .. }] = &v.decls[..] else { return None };
     fn open(e: &ast::Expr) -> &ast::Expr {

@@ -43,6 +43,8 @@ mod generics;
 mod guards;
 mod library;
 mod modules;
+mod names;
+mod nested;
 mod narrow;
 mod numstr;
 mod objects;
@@ -227,6 +229,9 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) 
             in_javascript: false,
             javascript: needs.javascript.clone(),
             own: needs.own.clone(),
+            functions: needs.functions.0.clone(),
+            fn_lengths: needs.functions.1.clone(),
+            fn_names: HashMap::new(),
             dynamic: Default::default(),
             loose: false,
             workers: 0,
@@ -380,6 +385,12 @@ struct Compiler<'a> {
     closure_types: Vec<String>,
     lifted: Vec<String>,
     fn_table: Vec<String>,
+    /// The names and lengths of functions by where they are, and of those in
+    /// `fn_table`.
+    functions: HashMap<u32, (String, usize)>,
+    /// By the names of declared functions.
+    fn_lengths: HashMap<String, usize>,
+    fn_names: HashMap<String, (String, usize)>,
     /// Each union type's members (`unions.rs`).
     unions: RefCell<Vec<Vec<Ty>>>,
     /// Generic functions, the instances asked for (name and type
@@ -1385,6 +1396,7 @@ impl<'a> Compiler<'a> {
                     }
                 }
             }
+            S::Decl(ast::Decl::Class(c)) => return self.err(c.class.span, "a class in a function cannot use the function's variables yet"),
             S::Decl(d) => return self.err(d.span(), "only top-level functions are supported yet"),
             S::Return(r) if func.infer_ret.is_some() => {
                 let ty = match &r.arg {

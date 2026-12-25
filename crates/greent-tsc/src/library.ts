@@ -1245,6 +1245,12 @@ function __str_codePointAt(s: string, i: number = 0): number | undefined {
   return d >= 0xDC00 && d <= 0xDFFF ? (c - 0xD800) * 1024 + d - 0xDC00 + 65536 : c;
 }
 
+function __functionName(f: unknown): string { return __fnName(f); }
+function __functionKind(f: unknown): string {
+  const kind = __fnKind(f) >> 16;
+  return kind === 0 ? "Function" : kind === 1 ? "AsyncFunction" : kind === 2 ? "GeneratorFunction" : "AsyncGeneratorFunction";
+}
+function __functionLength(f: unknown): number { return __fnLength(f); }
 // Object.prototype.toString.call(x)
 function __tag(x: unknown): string {
   let of = "Object";
@@ -1253,7 +1259,7 @@ function __tag(x: unknown): string {
   else if (typeof x === "number") of = "Number";
   else if (typeof x === "string") of = "String";
   else if (typeof x === "boolean") of = "Boolean";
-  else if (typeof x === "function") of = "Function";
+  else if (typeof x === "function") of = __functionKind(x);
   else if (Array.isArray(x)) of = "Array";
   else if (x instanceof Error) of = "Error";
   else if (x instanceof Date) of = "Date";
@@ -2143,7 +2149,7 @@ class __Inspector {
     const kind = __kind(x);
     if (kind === 0) return "null";
     if (kind === 1) return "undefined";
-    if (kind === 5) return "[Function (anonymous)]";
+    if (kind === 5) return "[" + __functionKind(x) + (__functionName(x) === "" ? " (anonymous)]" : ": " + __functionName(x) + "]");
     if (this.seen.includes(x)) {
       let i = this.circular.indexOf(x);
       if (i < 0) i = this.circular.push(x) - 1;

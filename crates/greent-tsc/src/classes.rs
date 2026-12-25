@@ -1315,6 +1315,10 @@ impl<'a> Compiler<'a> {
                 self.call_str_fn(func, "$str_char_at");
                 Ok(Ty::Str)
             }
+            (Ty::Fn(_), ast::MemberProp::Ident(p)) if matches!(&*p.sym, "name" | "length") => {
+                let name = if &*p.sym == "name" { "__functionName" } else { "__functionLength" };
+                self.library_call(func, m.span, name, obj, Vec::new(), None)
+            }
             (Ty::Str, ast::MemberProp::Ident(p)) if &*p.sym == "length" => {
                 Ok(Self::string_length(func))
             }
