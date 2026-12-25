@@ -102,3 +102,28 @@ What we checked:
 
 - `stress deepstack` (in `scripts/check.sh` with `GREENT_COMPACT_MS=1`): threads wait with arrays in guest memory, both in a shallow frame after a deep call has returned and at the bottom of a deep call; after resuming, every frame's array and the thread-local values are checked. The check fails if no bytes were returned
 - Planted bugs: returning pages up to the stack top fails the checks; shifting the returned range 64 KB down after validation wipes the neighbouring block and the guest traps; misreading the low end below `map_base` is rejected by validation, so nothing is returned
+
+## Memory of programs that cannot spawn threads (2026-12-25)
+
+The sections above make each of many threads small. For a program that cannot spawn threads, getting its memory quickly matters more.
+
+In Sightglass's rust-protobuf, about half of the timed interval was the kernel providing 4 KB pages one by one. So when a module does not import `thread-spawn`, the greent CLI does the following (Linux only; `GREENT_DENSE_MEMORIES=false` turns it off).
+
+- It asks the kernel for 2 MB huge pages for the linear memory and the GC heap (`madvise(MADV_HUGEPAGE)`).
+- When the linear memory grows, it gets the first pages of the new part, up to 1 MB, at once (`MADV_POPULATE_WRITE`).
+
+The limit is 1 MB because without one splay used 82 MB more and was no faster.
+
+Nothing changes for programs that can spawn threads, `serve`, components and embedders. Threads each use a little memory in places far apart, so huge pages could cost memory for every thread.
+
+Change in time on GitHub Actions runners (4 Intel, 6 AMD, 7 Neoverse N2, 3 V3):
+
+| Program | Intel | AMD | N2 | V3 |
+| --- | --- | --- | --- | --- |
+| splay | −29.5% | −38.3% | −41.2% | −36.4% |
+| rust-protobuf | −27.1% | −24.8% | −23.1% | −19.9% |
+| rust-json | −17.8% | −10.0% | −8.7% | −6.9% |
+| hoot-earley-boyer | −5.5% | −8.1% | −3.9% | −3.7% |
+| Mean of 29 | −3.6% | −3.5% | −2.8% | −2.4% |
+
+dotnet-raytracer takes 0.4% longer on N2. Memory grows by up to about 2 MB.
