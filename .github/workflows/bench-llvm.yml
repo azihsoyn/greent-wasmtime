@@ -29,69 +29,35 @@ env:
 jobs:
   names:
     if: inputs.mode == 'names'
-    name: qjs ${{ matrix.shard }} (${{ matrix.os }})
+    name: cli ${{ matrix.n }} (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: ubuntu-24.04-arm, shard: 1, sdk: arm64-linux, sha: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
-          - { os: ubuntu-24.04-arm, shard: 2, sdk: arm64-linux, sha: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
-          - { os: ubuntu-24.04-arm, shard: 3, sdk: arm64-linux, sha: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
-          - { os: ubuntu-24.04-arm, shard: 4, sdk: arm64-linux, sha: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
-          - { os: ubuntu-24.04-arm, shard: 5, sdk: arm64-linux, sha: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
-          - { os: ubuntu-24.04-arm, shard: 6, sdk: arm64-linux, sha: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
-          - { os: ubuntu-24.04-arm, shard: 7, sdk: arm64-linux, sha: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
-          - { os: ubuntu-24.04-arm, shard: 8, sdk: arm64-linux, sha: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
-          - { os: ubuntu-24.04-arm, shard: 9, sdk: arm64-linux, sha: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
-          - { os: ubuntu-24.04-arm, shard: 10, sdk: arm64-linux, sha: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
-          - { os: ubuntu-24.04-arm, shard: 11, sdk: arm64-linux, sha: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
-          - { os: ubuntu-24.04-arm, shard: 12, sdk: arm64-linux, sha: f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971 }
-          - { os: ubuntu-24.04, shard: 13, sdk: x86_64-linux, sha: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
-          - { os: ubuntu-24.04, shard: 14, sdk: x86_64-linux, sha: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
-          - { os: ubuntu-24.04, shard: 15, sdk: x86_64-linux, sha: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
-          - { os: ubuntu-24.04, shard: 16, sdk: x86_64-linux, sha: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
-          - { os: ubuntu-24.04, shard: 17, sdk: x86_64-linux, sha: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
-          - { os: ubuntu-24.04, shard: 18, sdk: x86_64-linux, sha: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
-          - { os: ubuntu-24.04, shard: 19, sdk: x86_64-linux, sha: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
-          - { os: ubuntu-24.04, shard: 20, sdk: x86_64-linux, sha: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 }
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        n: [1, 2, 3, 4, 5, 6, 7, 8]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 200
-    env:
-      SHARD: ${{ matrix.shard }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The branch of the change, as it is.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: main
+          ref: dense-memory
+          path: greent
 
-      - name: Install Rust
+      - name: Build
         run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target wasm32-wasip1
           rustup default "$RUST_TOOLCHAIN"
-
-      - name: Build greent
-        run: |
-          git fetch -q --depth 1 origin exp-runtimes
-          git checkout -q FETCH_HEAD -- exp
+          cd greent
           git submodule update --init --depth 1 vendor/wasmtime-src
-          git -C vendor/wasmtime-src log --oneline -1
-          git -C vendor/wasmtime-src apply ../../exp/gap-fit.patch
-          git -C vendor/wasmtime-src apply ../../exp/branch-values.patch
           cargo build --release --locked
+          rustc -O --target wasm32-wasip1 ../exp/mem/mem.rs -o "$RUNNER_TEMP/mem.wasm"
 
-      - name: Download wasi-sdk
-        run: |
-          mkdir -p "$RUNNER_TEMP/tools" && cd "$RUNNER_TEMP/tools"
-          f="wasi-sdk-$WASI_SDK_VERSION-${{ matrix.sdk }}"
-          curl -fsSL -o w.tar.gz "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${WASI_SDK_VERSION%.*}/$f.tar.gz"
-          echo "${{ matrix.sha }}  w.tar.gz" | sha256sum -c -
-          tar -xf w.tar.gz
-          echo "WASI_SDK=$PWD/$f" >> "$GITHUB_ENV"
-
-      - name: Measure QuickJS
+      - name: Measure
         shell: bash
-        run: |
-          set -o pipefail
-          python3 exp/qjs.py BRANCH_VALUES 1 2 3 | tee -a "$GITHUB_STEP_SUMMARY"
+        run: python3 exp/mem/cli.py "$PWD/greent/target/release/greent" "$RUNNER_TEMP/mem.wasm" | tee -a "$GITHUB_STEP_SUMMARY"
 
   probe:
     if: inputs.mode == 'profile'
