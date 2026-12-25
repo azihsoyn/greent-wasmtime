@@ -1323,3 +1323,9 @@ fn js_undeclared_matches_node() {
 fn js_global_values_match_node() {
     run_file("js-global-values", "js");
 }
+
+/// `const O = Object`, `const { keys } = Object` and the like.
+#[test]
+fn js_builtin_aliases_match_node() {
+    run_file("js-builtin-aliases", "js");
+}

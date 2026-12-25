@@ -3,7 +3,7 @@
 //! `Math`, `JSON`, `console` and `globalThis`, and an arrow function for the
 //! others.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use swc_common::Span;
@@ -110,6 +110,12 @@ struct Values {
     declared: HashSet<String>,
     stored: HashSet<String>,
     used: BTreeSet<&'static str>,
+    /// Those of `STATICS`.
+    statics: BTreeSet<usize>,
+}
+
+fn static_name(i: usize) -> String {
+    format!("$${}_{}", STATICS[i].0, STATICS[i].1)
 }
 
 impl Values {
@@ -151,6 +157,14 @@ impl VisitMut for Values {
                 return;
             }
             ast::Expr::Member(m) => {
+                if let (ast::Expr::Ident(o), ast::MemberProp::Ident(p)) = (&*m.obj, &m.prop) {
+                    let found = STATICS[PLAIN..].iter().position(|s| *s.0 == *o.sym && *s.1 == *p.sym);
+                    if let (Some(i), false) = (found, self.declared.contains(&*o.sym)) {
+                        self.statics.insert(PLAIN + i);
+                        *e = ident(&static_name(PLAIN + i), m.span);
+                        return;
+                    }
+                }
                 self.visit_mut_member_expr(m);
                 return;
             }
@@ -161,6 +175,11 @@ impl VisitMut for Values {
                     ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Member(m) if m.prop.is_computed() && matches!(&*m.obj, ast::Expr::Ident(o) if matches!(&*o.sym, "Math" | "JSON" | "console"))) => {
                         if let ast::Expr::Member(m) = &mut **f {
                             m.prop.visit_mut_with(self);
+                        }
+                    }
+                    ast::Callee::Expr(f) if f.is_member() => {
+                        if let ast::Expr::Member(m) = &mut **f {
+                            self.visit_mut_member_expr(m);
                         }
                     }
                     f => f.visit_mut_with(self),
@@ -218,7 +237,8 @@ impl VisitMut for Values {
 
 /// Replaces those values in all files of JavaScript, and gives the text of
 /// what stands for them.
-pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>]) -> Option<String> {
+pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<String>>) -> Option<String> {
+    aliases(files, outside);
     let mut said = Said::default();
     files.iter().for_each(|f| f.visit_with(&mut said));
     let declared = undeclared::declared(files);
@@ -226,10 +246,10 @@ pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>]) -> Option<String> {
         // It can have any other name, such as `root`.
         said.stored.extend(std::mem::take(&mut said.everywhere));
     }
-    let mut values = Values { declared, stored: said.stored, used: BTreeSet::new() };
+    let mut values = Values { declared, stored: said.stored, used: BTreeSet::new(), statics: BTreeSet::new() };
     values.stored.retain(|n| !undeclared::of_node(n));
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut values));
-    if values.used.is_empty() {
+    if values.used.is_empty() && values.statics.is_empty() {
         return None;
     }
     let mut members = Vec::new();
@@ -251,6 +271,9 @@ pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>]) -> Option<String> {
         };
         let _ = writeln!(out, "const {} = ({params}) => {call};", value(name));
     }
+    for &i in &values.statics {
+        let _ = writeln!(out, "const {} = ({}) => {};", static_name(i), STATICS[i].2, STATICS[i].3);
+    }
     let given = |of: &str, names: &[&str]| names.iter().filter(|n| said.names.contains(**n)).map(|n| format!("{n}: {of}.{n}")).collect::<Vec<_>>().join(", ");
     for (name, members) in [("Math", format!("{CONSTANTS}, {}", given("Math", &MATH))), ("JSON", given("JSON", &["parse", "stringify"])), ("console", given("console", &CONSOLE))] {
         if values.used.contains(name) {
@@ -262,4 +285,214 @@ pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>]) -> Option<String> {
         let _ = writeln!(out, "const {name} = {{ {} }};\n{name}.globalThis = {name};", members.join(", "));
     }
     Some(out)
+}
+
+/// Static methods as functions: the class, the name, the parameters and the
+/// body. The last ones are not values elsewhere (`untyped.rs`).
+const STATICS: [(&str, &str, &str, &str); 28] = [
+    ("Object", "keys", "x", "Object.keys(x)"),
+    ("Object", "values", "x", "Object.values(x)"),
+    ("Object", "entries", "x", "Object.entries(x)"),
+    ("Object", "fromEntries", "x", "Object.fromEntries(x)"),
+    ("Object", "freeze", "x", "Object.freeze(x)"),
+    ("Object", "is", "x, y", "Object.is(x, y)"),
+    ("Array", "isArray", "x", "Array.isArray(x)"),
+    ("Number", "isInteger", "x", "Number.isInteger(x)"),
+    ("Number", "isSafeInteger", "x", "Number.isSafeInteger(x)"),
+    ("Number", "isNaN", "x", "Number.isNaN(x)"),
+    ("Number", "isFinite", "x", "Number.isFinite(x)"),
+    ("Number", "parseFloat", "x", "parseFloat(x)"),
+    ("Number", "parseInt", "x, y", "parseInt(x, y)"),
+    ("String", "fromCharCode", "...a", "String.fromCharCode(...a)"),
+    ("Object", "assign", "x, ...a", "Object.assign(x, ...a)"),
+    ("Object", "hasOwn", "x, k", "Object.hasOwn(x, k)"),
+    ("Array", "of", "...a", "a"),
+    ("Array", "from", "x, f", "f === undefined ? Array.from(x) : Array.from(x, f)"),
+    ("String", "fromCodePoint", "...a", "String.fromCodePoint(...a)"),
+    ("Date", "now", "", "Date.now()"),
+    ("Date", "parse", "x", "Date.parse(x)"),
+    ("Date", "UTC", "y, m = 0, d = 1, h = 0, i = 0, s = 0, n = 0", "Date.UTC(y, m, d, h, i, s, n)"),
+    ("Promise", "resolve", "x", "Promise.resolve(x)"),
+    ("Promise", "reject", "x", "Promise.reject(x)"),
+    ("Promise", "all", "x", "Promise.all([...x])"),
+    ("Promise", "allSettled", "x", "Promise.allSettled([...x])"),
+    ("Promise", "race", "x", "Promise.race([...x])"),
+    ("Promise", "any", "x", "Promise.any([...x])"),
+];
+const PLAIN: usize = 14;
+const NUMBERS: [&str; 7] = ["MAX_SAFE_INTEGER", "MIN_SAFE_INTEGER", "MAX_VALUE", "MIN_VALUE", "EPSILON", "POSITIVE_INFINITY", "NEGATIVE_INFINITY"];
+
+/// The cases of `__classMember` for a class of the language: those of its
+/// static members that the program names.
+pub(super) fn members(class: &str, files: &[Vec<ast::Stmt>]) -> String {
+    let mut said = Said::default();
+    files.iter().for_each(|f| f.visit_with(&mut said));
+    let mut out = String::new();
+    for (_, name, params, body) in STATICS.iter().filter(|s| s.0 == class && said.names.contains(s.1)) {
+        let typed: Vec<String> = params.split(", ").filter(|p| !p.is_empty()).map(|p| match p.split_once(" = ") {
+            Some((p, v)) => format!("{p}: any = {v}"),
+            None if p.starts_with("...") => format!("{p}: any[]"),
+            None => format!("{p}?: any"),
+        }).collect();
+        let _ = write!(out, " case \"{name}\": return ({}): any => {body};", typed.join(", "));
+    }
+    if class == "Number" {
+        for n in NUMBERS.iter().filter(|n| said.names.contains(**n)) {
+            let _ = write!(out, " case \"{n}\": return Number.{n};");
+        }
+    }
+    out
+}
+
+/// How often each name is declared or stored in.
+#[derive(Default)]
+struct Counts(HashMap<String, usize>);
+
+impl Counts {
+    fn add(&mut self, i: &ast::Ident) {
+        *self.0.entry(i.sym.to_string()).or_default() += 1;
+    }
+}
+
+impl Visit for Counts {
+    fn visit_binding_ident(&mut self, i: &ast::BindingIdent) {
+        self.add(&i.id);
+    }
+    fn visit_assign_pat_prop(&mut self, p: &ast::AssignPatProp) {
+        self.add(&p.key.id);
+        p.visit_children_with(self);
+    }
+    fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
+        self.add(&f.ident);
+        f.visit_children_with(self);
+    }
+    fn visit_class_decl(&mut self, c: &ast::ClassDecl) {
+        self.add(&c.ident);
+        c.visit_children_with(self);
+    }
+    fn visit_fn_expr(&mut self, f: &ast::FnExpr) {
+        f.ident.iter().for_each(|i| self.add(i));
+        f.visit_children_with(self);
+    }
+    fn visit_class_expr(&mut self, c: &ast::ClassExpr) {
+        c.ident.iter().for_each(|i| self.add(i));
+        c.visit_children_with(self);
+    }
+    fn visit_update_expr(&mut self, u: &ast::UpdateExpr) {
+        u.arg.as_ident().into_iter().for_each(|i| self.add(i));
+        u.visit_children_with(self);
+    }
+}
+
+/// What a variable can be another name of.
+const ALIASED: [&str; 24] = [
+    "Object", "Array", "Number", "String", "Boolean", "Date", "Promise", "Map", "Set", "WeakMap", "WeakSet", "RegExp", "Symbol", "Error", "TypeError", "RangeError", "SyntaxError",
+    "ReferenceError", "Reflect", "Math", "JSON", "console", "Intl", "Buffer",
+];
+
+/// `const O = Object` makes `O` another name, and `const { keys } = Object`
+/// is `const keys = Object.keys`.
+struct Aliases<'n> {
+    counts: HashMap<String, usize>,
+    outside: Option<&'n HashSet<String>>,
+    of: HashMap<String, String>,
+}
+
+impl Aliases<'_> {
+    fn global(&self, e: &ast::Expr) -> Option<String> {
+        let ast::Expr::Ident(i) = super::strip(e) else { return None };
+        let n = self.of.get(&*i.sym).map_or(&*i.sym, |n| n);
+        let known = ALIASED.contains(&n) || FUNCTIONS.iter().any(|f| f.0 == n);
+        (known && !self.counts.contains_key(n)).then(|| n.to_string())
+    }
+
+    /// Whether `e` is a class of the language or its prototype.
+    fn has_members(&self, e: &ast::Expr) -> bool {
+        match super::strip(e) {
+            ast::Expr::Member(m) => matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "prototype") && self.global(&m.obj).is_some(),
+            e => self.global(e).is_some_and(|n| ALIASED.contains(&&*n)),
+        }
+    }
+}
+
+impl VisitMut for Aliases<'_> {
+    fn visit_mut_var_decl(&mut self, d: &mut ast::VarDecl) {
+        let mut decls = Vec::new();
+        for d in std::mem::take(&mut d.decls) {
+            let simple = |p: &ast::ObjectPatProp| match p {
+                ast::ObjectPatProp::Assign(p) => p.value.is_none(),
+                ast::ObjectPatProp::KeyValue(p) => p.key.is_ident() && p.value.is_ident(),
+                ast::ObjectPatProp::Rest(_) => false,
+            };
+            match (&d.name, &d.init) {
+                (ast::Pat::Object(o), Some(init)) if self.has_members(init) && o.props.iter().all(simple) => {
+                    for p in &o.props {
+                        let (key, name) = match p {
+                            ast::ObjectPatProp::Assign(p) => (p.key.sym.clone(), p.key.clone()),
+                            ast::ObjectPatProp::KeyValue(p) => (p.key.clone().expect_ident().sym, p.value.clone().expect_ident()),
+                            ast::ObjectPatProp::Rest(_) => unreachable!("it is simple"),
+                        };
+                        let prop = ast::MemberProp::Ident(ast::IdentName::new(key, name.span));
+                        let init = ast::Expr::Member(ast::MemberExpr { span: name.span, obj: init.clone(), prop });
+                        decls.push(ast::VarDeclarator { span: name.span, name: ast::Pat::Ident(name), init: Some(Box::new(init)), definite: false });
+                    }
+                }
+                (ast::Pat::Ident(i), Some(init)) => {
+                    let once = self.counts.get(&*i.sym) == Some(&1) && !self.outside.is_some_and(|o| o.contains(&*i.sym));
+                    if let (true, Some(n)) = (once, self.global(init)) {
+                        self.of.insert(i.sym.to_string(), n);
+                    }
+                    decls.push(d);
+                }
+                _ => decls.push(d),
+            }
+        }
+        d.decls = decls;
+        d.visit_mut_children_with(self);
+    }
+}
+
+/// Puts the names that `Aliases` found in the place of the others.
+struct Direct(HashMap<String, String>);
+
+impl VisitMut for Direct {
+    fn visit_mut_var_decl(&mut self, d: &mut ast::VarDecl) {
+        d.decls.retain(|d| !matches!(&d.name, ast::Pat::Ident(i) if self.0.contains_key(&*i.sym)));
+        d.visit_mut_children_with(self);
+    }
+    fn visit_mut_stmt(&mut self, s: &mut ast::Stmt) {
+        s.visit_mut_children_with(self);
+        if matches!(s, ast::Stmt::Decl(ast::Decl::Var(v)) if v.decls.is_empty()) {
+            *s = ast::Stmt::Empty(ast::EmptyStmt { span: Span::default() });
+        }
+    }
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        if let ast::Expr::Ident(i) = e {
+            if let Some(n) = self.0.get(&*i.sym) {
+                i.sym = n.as_str().into();
+            }
+        }
+        e.visit_mut_children_with(self);
+    }
+    fn visit_mut_prop(&mut self, p: &mut ast::Prop) {
+        if let ast::Prop::Shorthand(i) = p {
+            if let Some(n) = self.0.get(&*i.sym) {
+                let value = Box::new(ident(n, i.span));
+                *p = ast::Prop::KeyValue(ast::KeyValueProp { key: ast::PropName::Ident(ast::IdentName::new(i.sym.clone(), i.span)), value });
+            }
+            return;
+        }
+        p.visit_mut_children_with(self);
+    }
+}
+
+fn aliases(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<String>>) {
+    let mut counts = Counts::default();
+    files.iter().for_each(|f| f.visit_with(&mut counts));
+    let mut found = Aliases { counts: counts.0, outside, of: HashMap::new() };
+    files.iter_mut().for_each(|f| f.visit_mut_with(&mut found));
+    if !found.of.is_empty() {
+        let mut direct = Direct(found.of);
+        files.iter_mut().for_each(|f| f.visit_mut_with(&mut direct));
+    }
 }
