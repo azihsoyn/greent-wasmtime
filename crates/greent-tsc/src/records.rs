@@ -478,7 +478,7 @@ impl<'a> Compiler<'a> {
                     }
                     let Ty::Obj(g) = got else { return self.err(span, format!("{} cannot be spread into a record yet", self.tn(got))) };
                     for (f, t) in self.classes[g].fields.clone() {
-                        if f.starts_with("__") && self.hidden(g, &f) {
+                        if (f.starts_with("__") || self.marked(g, &f)) && self.hidden(g, &f) {
                             continue;
                         }
                         if self.takes_undefined(t) {
@@ -537,7 +537,7 @@ impl<'a> Compiler<'a> {
                 return Ok(Ty::Bool);
             }
         }
-        let has = if self.has_proxies() { "__hasIn" } else { "__hasKey" };
+        let has = if self.has_proxies() { "__hasIn" } else if matches!(ty, Ty::Fn(_)) || self.is_unknown(ty) && self.top_vars.contains_key("__class0") { "__within" } else { "__hasKey" };
         self.library_call(func, b.span, has, ty, vec![arg(as_text((*b.left).clone(), b.span))], None)
     }
 
@@ -551,14 +551,31 @@ impl<'a> Compiler<'a> {
         self.library_call(func, span, "__hasKey", ty, vec![key], None)
     }
 
+    /// Whether `prototypes.rs` marked the field as one that is not enumerable.
+    pub(super) fn marked(&self, c: usize, name: &str) -> bool {
+        let field = |m: &ast::ClassMember| matches!(m, ast::ClassMember::ClassProp(p) if super::prototypes::is_marked(p) && super::objects::prop_name(&p.key).as_deref() == Some(name));
+        let mut at = Some(c);
+        while let Some(c) = at {
+            if self.classes[c].decl.body.iter().any(field) {
+                return true;
+            }
+            at = self.classes[c].parent;
+        }
+        false
+    }
+
     /// Whether field `name` of class `c` is one that an error has and does not
-    /// list. A class that stores a `name` itself has it listed.
+    /// list. A class that stores a `name` itself has it listed. So are the
+    /// marked ones.
     pub(super) fn hidden(&self, c: usize, name: &str) -> bool {
         if name == "__table" || name == "__items" {
             // Of `Map` and `Set`.
             return self.classes[c].name != "__Record" && self.record_value(Ty::Obj(c)).is_none();
         }
         if name == super::grown::MORE {
+            return true;
+        }
+        if self.marked(c, name) {
             return true;
         }
         if !matches!(name, "name" | "message" | "cause") {

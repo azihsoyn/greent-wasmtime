@@ -265,6 +265,7 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     super::assigns::rewrite(files);
     super::by_name::rewrite(files, &super::undeclared::declared(files));
     files.iter_mut().for_each(super::prototypes::classes);
+    files.iter_mut().for_each(|f| f.visit_mut_with(&mut super::prototypes::OnThis::default()));
     super::lists::rewrite(files);
     let reflects = super::reflect::rewrite(files);
     super::mixins::forward(files);

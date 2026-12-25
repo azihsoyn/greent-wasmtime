@@ -206,6 +206,7 @@ function __define(x: unknown, k: unknown, about: any): unknown {
   const shown = flag("enumerable"), free = flag("writable"), again = flag("configurable");
   const value = __hasKey(about, "value") || old === undefined ? about.value : old.value;
   if (get === undefined && set === undefined && shown && free && again && (!__isRecord(x) || (x as Record<string, unknown>).__defined(key) === null)) { __any___put(x, [key, value]); return x; }
+  if (get === undefined && set === undefined && shown && !__isRecord(x)) { __any___put(x, [key, value]); return x; }
   if (!__isRecord(x)) throw new TypeError("Object.defineProperty of this object is not supported yet");
   (x as Record<string, unknown>).__define(key, new __Defined(value, get, set, shown, free, again));
   return x;

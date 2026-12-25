@@ -1340,7 +1340,7 @@ fn js_whole_functions_match_node() {
 /// Larger programs: a template engine, a scheduler, and queries over CSV.
 #[test]
 fn js_apps_match_node() {
-    for name in ["js-app-template", "js-app-scheduler", "js-app-csv", "js-app-bundler", "js-app-store", "js-app-sheet", "js-app-diff", "js-app-language"] {
+    for name in ["js-app-template", "js-app-scheduler", "js-app-csv", "js-app-bundler", "js-app-store", "js-app-sheet", "js-app-diff", "js-app-language", "js-app-router", "js-app-orm", "js-app-simulation"] {
         run_file(name, "js");
     }
 }
@@ -1404,6 +1404,29 @@ fn update_values_match_node() {
 #[test]
 fn js_function_properties_match_node() {
     run_file("js-function-properties", "js");
+}
+
+/// Static fields that a class gets once the program stores through it.
+#[test]
+fn js_static_fields_match_node() {
+    run_file("js-static-fields", "js");
+}
+
+/// `Object.defineProperty` with a value on instances of classes.
+#[test]
+fn js_hidden_properties_match_node() {
+    run_file("js-hidden-properties", "js");
+}
+
+#[test]
+fn js_assert_strict_matches_node() {
+    run_file("js-assert-strict", "js");
+}
+
+/// `export * as a from "./b.mjs"`, used as `all.a.name`.
+#[test]
+fn js_namespaces_match_node() {
+    run_file("js-namespaces", "mjs");
 }
 
 /// `null` of type `any` where a union with an object is wanted.
