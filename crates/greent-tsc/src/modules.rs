@@ -994,18 +994,20 @@ impl MethodNames {
 }
 
 /// The methods that `x[name](...)` finds: those of arrays, strings and numbers.
-const OF_VALUES: [(&str, &[&str]); 3] = [
+const OF_VALUES: [(&str, &[&str]); 4] = [
     ("__kind(x) === 6", &[
-        "at", "concat", "entries", "every", "fill", "filter", "find", "findIndex", "findLast", "findLastIndex", "flat", "flatMap", "forEach",
-        "includes", "indexOf", "join", "keys", "lastIndexOf", "map", "pop", "push", "reduce", "reduceRight", "reverse", "shift", "slice", "some",
-        "sort", "splice", "toString", "unshift",
+        "at", "concat", "copyWithin", "entries", "every", "fill", "filter", "find", "findIndex", "findLast", "findLastIndex", "flat",
+        "flatMap", "forEach", "includes", "indexOf", "join", "keys", "lastIndexOf", "map", "pop", "push", "reduce", "reduceRight", "reverse",
+        "shift", "slice", "some", "sort", "splice", "toReversed", "toSorted", "toSpliced", "toString", "unshift", "values", "with",
     ]),
     ("typeof x === \"string\"", &[
-        "at", "charAt", "charCodeAt", "codePointAt", "concat", "endsWith", "includes", "indexOf", "lastIndexOf", "localeCompare", "match",
-        "padEnd", "padStart", "repeat", "replace", "replaceAll", "slice", "split", "startsWith", "substring", "toLowerCase", "toString",
-        "toUpperCase", "trim", "trimEnd", "trimStart",
+        "at", "charAt", "charCodeAt", "codePointAt", "concat", "endsWith", "includes", "indexOf", "isWellFormed", "lastIndexOf",
+        "localeCompare", "match", "matchAll", "normalize", "padEnd", "padStart", "repeat", "replace", "replaceAll", "search", "slice", "split",
+        "startsWith", "substr", "substring", "toLocaleLowerCase", "toLocaleUpperCase", "toLowerCase", "toString", "toUpperCase", "toWellFormed",
+        "trim", "trimEnd", "trimLeft", "trimRight", "trimStart",
     ]),
     ("typeof x === \"number\"", &["toExponential", "toFixed", "toPrecision", "toString"]),
+    ("(__kind(x) === 6 || typeof x === \"string\" || typeof x === \"number\")", &["toLocaleString", "valueOf"]),
 ];
 
 /// And those of classes of the library, if the program names them.

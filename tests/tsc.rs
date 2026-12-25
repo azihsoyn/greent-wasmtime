@@ -1340,7 +1340,7 @@ fn js_whole_functions_match_node() {
 /// Larger programs: a template engine, a scheduler, and queries over CSV.
 #[test]
 fn js_apps_match_node() {
-    for name in ["js-app-template", "js-app-scheduler", "js-app-csv", "js-app-bundler", "js-app-store"] {
+    for name in ["js-app-template", "js-app-scheduler", "js-app-csv", "js-app-bundler", "js-app-store", "js-app-sheet", "js-app-diff"] {
         run_file(name, "js");
     }
 }
@@ -1380,4 +1380,22 @@ fn js_later_variables_match_node() {
 #[test]
 fn any_functions_match_node() {
     run("any-functions");
+}
+
+/// Errors made with functions and prototypes, and errors with properties.
+#[test]
+fn js_error_functions_match_node() {
+    run_file("js-error-functions", "js");
+}
+
+/// The methods of values whose types are not known, and `x++` of them.
+#[test]
+fn js_unknown_methods_match_node() {
+    run_file("js-unknown-methods", "js");
+}
+
+/// What `x++` gives for fractions and large numbers.
+#[test]
+fn update_values_match_node() {
+    run("update-values");
 }

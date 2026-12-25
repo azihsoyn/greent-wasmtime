@@ -1261,10 +1261,21 @@ impl Program {
             ast::Expr::Update(u) => {
                 let ast::Expr::Member(m) = super::strip(&u.arg) else { return None };
                 let (n, span) = (self.accessor(m)?, u.span);
-                let (up, down) = if u.op == ast::UpdateOp::PlusPlus { (ast::BinaryOp::Add, ast::BinaryOp::Sub) } else { (ast::BinaryOp::Sub, ast::BinaryOp::Add) };
-                let new = bin(up, call(ident(&n, span), Vec::new(), span), number(1.0, span), span);
-                let set = call(ident(&format!("{n}="), span), vec![new], span);
-                Some(if u.prefix { set } else { bin(down, set, number(1.0, span), span) })
+                let up = if u.op == ast::UpdateOp::PlusPlus { ast::BinaryOp::Add } else { ast::BinaryOp::Sub };
+                let set = |old| call(ident(&format!("{n}="), span), vec![bin(up, old, number(1.0, span), span)], span);
+                let get = call(ident(&n, span), Vec::new(), span);
+                if u.prefix {
+                    return Some(set(get));
+                }
+                // `((old: number) => (set(old + 1), old))(+get())`
+                let old = ident("%old", span);
+                let both = ast::Expr::Seq(ast::SeqExpr { span, exprs: vec![Box::new(set(old.clone())), Box::new(old)] });
+                let number = ast::TsType::TsKeywordType(ast::TsKeywordType { span, kind: ast::TsKeywordTypeKind::TsNumberKeyword });
+                let ann = ast::TsTypeAnn { span, type_ann: Box::new(number) };
+                let p = ast::BindingIdent { id: ast::Ident::new_no_ctxt("%old".into(), span), type_ann: Some(Box::new(ann)) };
+                let f = ast::ArrowExpr { span, params: vec![ast::Pat::Ident(p)], body: Box::new(ast::ArrowFunctionBody::Expr(Box::new(both))), ..Default::default() };
+                let get = ast::Expr::Unary(ast::UnaryExpr { span, op: ast::UnaryOp::Plus, arg: Box::new(get) });
+                Some(call(ast::Expr::Arrow(f), vec![get], span))
             }
             _ => None,
         }

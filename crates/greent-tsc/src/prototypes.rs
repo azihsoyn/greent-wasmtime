@@ -13,6 +13,8 @@ use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 #[derive(Default)]
 struct Uses {
     made: HashSet<String>,
+    /// Those that are called without it, also as `f.call(...)`.
+    called: HashSet<String>,
     this: bool,
 }
 
@@ -23,9 +25,26 @@ impl Visit for Uses {
         }
         n.visit_children_with(self);
     }
+    fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        if let ast::Callee::Expr(f) = &c.callee {
+            let f = match member(f) {
+                Some((of, "call" | "apply" | "bind")) => of,
+                _ => f,
+            };
+            self.called.extend(name(f).map(str::to_string));
+        }
+        c.visit_children_with(self);
+    }
     fn visit_this_expr(&mut self, _: &ast::ThisExpr) {
         self.this = true;
     }
+}
+
+/// Whether `f` looks like a constructor that something elsewhere uses: it has
+/// the name of one, and starts to store in `this`.
+fn constructs(name: &str, f: &ast::Function) -> bool {
+    let stores = |s: &ast::Stmt| matches!(s, ast::Stmt::Expr(e) if matches!(&*e.expr, ast::Expr::Assign(a) if matches!(&a.left, ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) if matches!(&*m.obj, ast::Expr::This(_)))));
+    name.starts_with(|c: char| c.is_ascii_uppercase()) && f.body.as_ref().is_some_and(|b| b.stmts.iter().any(stores))
 }
 
 /// `A.prototype.m.call(this, x)` as `super.m(x)` in the methods of a class
@@ -82,8 +101,12 @@ fn on_this(c: &ast::CallExpr) -> Option<(ast::Expr, Vec<ast::ExprOrSpread>)> {
     Some((f.clone(), args))
 }
 
-/// The class that `P` extends, given `Object.create(Q.prototype)`.
+/// The class that `P` extends, given `Object.create(Q.prototype)` or, for
+/// errors of the language, `new Q()`.
 fn created(e: &ast::Expr) -> Option<&str> {
+    if let ast::Expr::New(n) = e {
+        return name(&n.callee).filter(|q| is_error(q) && n.args.as_ref().is_none_or(|a| a.is_empty()));
+    }
     let ast::Expr::Call(c) = e else { return None };
     let fits = match &c.args[..] {
         [_] => true,
@@ -109,6 +132,34 @@ fn method(key: ast::PropName, function: Box<ast::Function>, kind: ast::MethodKin
 
 fn key(name: &str, span: Span) -> ast::PropName {
     ast::PropName::Ident(ast::IdentName::new(name.into(), span))
+}
+
+/// A property of a prototype with a value, as a getter. `classes` checks that
+/// nothing stores one of that name.
+fn constant(prop: &str, value: &ast::Expr, span: Span) -> ast::ClassMember {
+    let back = ast::Stmt::Return(ast::ReturnStmt { span, arg: Some(Box::new(value.clone())) });
+    let body = ast::FunctionBody { span, stmts: vec![back], ..Default::default() };
+    let function = ast::Function { span, body: Some(body), ..Default::default() };
+    method(key(prop, span), Box::new(function), ast::MethodKind::Getter, false, span)
+}
+
+/// The names of the properties that are stored.
+#[derive(Default)]
+struct Stores(Vec<String>);
+
+impl Visit for Stores {
+    fn visit_simple_assign_target(&mut self, t: &ast::SimpleAssignTarget) {
+        if let ast::SimpleAssignTarget::Member(ast::MemberExpr { prop: ast::MemberProp::Ident(p), .. }) = t {
+            self.0.push(p.sym.to_string());
+        }
+        t.visit_children_with(self);
+    }
+    fn visit_update_expr(&mut self, u: &ast::UpdateExpr) {
+        if let Some((_, p)) = member(&u.arg) {
+            self.0.push(p.to_string());
+        }
+        u.visit_children_with(self);
+    }
 }
 
 /// The members in `P.prototype = { ... }`.
@@ -183,6 +234,8 @@ fn says(s: &ast::Stmt) -> Option<(String, Says)> {
                 let what = match value {
                     ast::Expr::Fn(f) => Says::Members(vec![method(key(prop, span), f.function.clone(), ast::MethodKind::Method, false, span)]),
                     v if prop == "constructor" && name(v) == Some(p) => Says::Nothing,
+                    // `P.prototype.name = "P"`
+                    ast::Expr::Lit(_) => Says::Members(vec![constant(prop, value, span)]),
                     _ => return None,
                 };
                 return Some((p.to_string(), what));
@@ -395,12 +448,13 @@ impl VisitMut for AsThis<'_> {
 
 /// `var _this = P.call(this, x) || this; ...; return _this;` as `P.call(this,
 /// x); var _this = this; ...`, with `this` for `_this`.
-fn this_of_super(stmts: &mut Vec<ast::Stmt>, parent: &str) {
+fn this_of_super(stmts: &mut Vec<ast::Stmt>, parent: &str) -> bool {
     if let [ast::Stmt::Return(r)] = &stmts[..] {
         if let Some(c) = r.arg.as_deref().and_then(|e| super_call(e, parent)).cloned() {
             stmts[0] = ast::Stmt::Expr(ast::ExprStmt { span: c.span, expr: Box::new(ast::Expr::Call(c)) });
+            return true;
         }
-        return;
+        return false;
     }
     let found = stmts.iter().enumerate().find_map(|(at, s)| {
         let ast::Stmt::Decl(ast::Decl::Var(v)) = s else { return None };
@@ -409,12 +463,12 @@ fn this_of_super(stmts: &mut Vec<ast::Stmt>, parent: &str) {
             _ => None,
         })
     });
-    let Some((at, n, this, call)) = found else { return };
+    let Some((at, n, this, call)) = found else { return false };
     if !matches!(stmts.last(), Some(ast::Stmt::Return(r)) if r.arg.as_deref().and_then(name) == Some(&*this)) {
-        return;
+        return false;
     }
     stmts.pop();
-    let ast::Stmt::Decl(ast::Decl::Var(v)) = stmts[at].clone() else { return };
+    let ast::Stmt::Decl(ast::Decl::Var(v)) = stmts[at].clone() else { return false };
     let part = |decls: Vec<ast::VarDeclarator>| (!decls.is_empty()).then(|| ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { decls, ..(*v).clone() }))));
     let span = call.span;
     stmts.visit_mut_with(&mut AsThis(&this));
@@ -425,6 +479,12 @@ fn this_of_super(stmts: &mut Vec<ast::Stmt>, parent: &str) {
     after.insert(0, own);
     let new = [part(v.decls[..n].to_vec()), Some(ast::Stmt::Expr(ast::ExprStmt { span, expr: Box::new(ast::Expr::Call(call)) })), part(after)];
     stmts.splice(at..=at, new.into_iter().flatten());
+    true
+}
+
+/// Whether `name` is one of the errors of the language.
+pub(super) fn is_error(name: &str) -> bool {
+    matches!(name, "Error" | "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError" | "EvalError" | "URIError")
 }
 
 /// The class of function `f`, or nothing if it cannot be one.
@@ -441,15 +501,23 @@ fn class(p: &str, f: &ast::Function, extends: Option<&str>, span: Span) -> Optio
                 return Some(ast::Class { span, super_class: Some(Box::new(ast::Expr::Ident(parent))), ..Default::default() });
             }
         }
-        this_of_super(&mut body.stmts, parent);
+        let error = is_error(parent);
+        let returned = this_of_super(&mut body.stmts, parent);
         let mut supers = 0;
         for s in &mut body.stmts {
             let ast::Stmt::Expr(e) = s else { continue };
             let ast::Expr::Call(c) = &mut *e.expr else { continue };
             let Some((_, args)) = on_this(c).filter(|(f, _)| name(f) == Some(parent)) else { continue };
             c.callee = ast::Callee::Super(ast::Super { span: c.span });
-            c.args = args;
+            // `Error.call(this, m)` makes another error and leaves `this`.
+            c.args = if error && !returned { Vec::new() } else { args };
             supers += 1;
+        }
+        if supers == 0 && error {
+            let callee = ast::Callee::Super(ast::Super { span });
+            let call = ast::Expr::Call(ast::CallExpr { span, callee, ..Default::default() });
+            body.stmts.insert(0, ast::Stmt::Expr(ast::ExprStmt { span, expr: Box::new(call) }));
+            supers = 1;
         }
         if supers != 1 {
             return None;
@@ -470,7 +538,29 @@ pub(super) fn classes(stmts: &mut Vec<ast::Stmt>) {
     }
     let mut uses = Uses::default();
     stmts.visit_with(&mut uses);
-    let said: Vec<Option<(String, Says)>> = stmts.iter().map(says).collect();
+    let mut said: Vec<Option<(String, Says)>> = stmts.iter().map(says).collect();
+    let mut stored = None;
+    for (at, s) in stmts.iter().enumerate() {
+        let ast::Stmt::Expr(e) = s else { continue };
+        let ast::Expr::Assign(a) = &*e.expr else { continue };
+        let (ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)), ast::Expr::Lit(_)) = (&a.left, &*a.right) else { continue };
+        let to = ast::Expr::Member(m.clone());
+        let Some((_, prop)) = member(&to).filter(|(of, _)| prototype(of).is_some()) else { continue };
+        // That of an error becomes a field.
+        let of = said[at].as_ref().map(|s| &s.0);
+        if prop == "name" && said.iter().flatten().any(|(p, what)| Some(p) == of && matches!(what, Says::Extends(_))) {
+            continue;
+        }
+        // The assignment itself is one store.
+        let names = stored.get_or_insert_with(|| {
+            let mut names = Stores::default();
+            stmts.visit_with(&mut names);
+            names.0
+        });
+        if names.iter().filter(|n| *n == prop).count() > 1 {
+            said[at] = None;
+        }
+    }
     let mut is_class: HashSet<&str> = HashSet::new();
     for (p, what) in said.iter().flatten() {
         match what {
@@ -491,7 +581,7 @@ pub(super) fn classes(stmts: &mut Vec<ast::Stmt>) {
                 let p = i.sym.to_string();
                 let mut own = Uses::default();
                 f.body.visit_with(&mut own);
-                if !is_class.contains(&*p) && !(uses.made.contains(&p) && own.this) {
+                if !is_class.contains(&*p) && !(uses.made.contains(&p) && own.this) && !(constructs(&p, f) && !uses.called.contains(&p)) {
                     continue;
                 }
                 let extends = said.iter().flatten().find_map(|(q, what)| match what {
@@ -554,11 +644,22 @@ pub(super) fn classes(stmts: &mut Vec<ast::Stmt>) {
             ast::ClassMember::ClassProp(f) => super::objects::prop_name(&f.key).map(|k| (k, f.is_static, false)),
             _ => None,
         };
+        let extends = c.class.super_class.is_some();
         for (_, m) in members.iter().filter(|(p, _)| *p == *c.ident.sym) {
+            // `E.prototype.name = "E"` of an error is the field that errors have.
+            let field = match m {
+                ast::ClassMember::Method(m) if extends && m.kind == ast::MethodKind::Getter && super::objects::prop_name(&m.key).as_deref() == Some("name") => match &m.function.body.as_ref().map(|b| &b.stmts[..]) {
+                    Some([ast::Stmt::Return(ast::ReturnStmt { arg: Some(e), .. })]) if e.is_lit() => Some(ast::ClassMember::ClassProp(ast::ClassProp { span: m.span, key: m.key.clone(), value: Some(e.clone()), ..Default::default() })),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let m = field.as_ref().unwrap_or(m);
             // The last one written is the one there is.
             c.class.body.retain(|old| has(old).is_none() || has(old) != has(m));
             c.class.body.push(m.clone());
         }
+        super::compiled::error_fields(&mut c.class, &HashSet::new());
         if let Some(parent) = c.class.super_class.as_deref().and_then(name).map(str::to_string) {
             for m in &mut c.class.body {
                 if let ast::ClassMember::Method(m) = m {

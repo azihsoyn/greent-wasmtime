@@ -524,6 +524,9 @@ enum Label {
     Other,
 }
 
+/// How `x++` marks its 1 for `arith`.
+const OLD: &str = "%old";
+
 struct Func {
     /// The expression that may give an `Opt` (`opt::id`).
     opt: usize,
@@ -545,6 +548,8 @@ struct Func {
     /// have been, and the one of the loop about to be compiled.
     names: Vec<(String, usize)>,
     label_ids: usize,
+    /// Where `arith` left what `x` of the last `x++` was, as a number.
+    old: Option<String>,
     loop_label: Option<usize>,
     /// The `finally`s that `Label::Finally`s lead to (`exceptions.rs`).
     finally: Vec<exceptions::Finally>,
@@ -610,6 +615,7 @@ impl Func {
             labels: Vec::new(),
             names: Vec::new(),
             label_ids: 0,
+            old: None,
             loop_label: None,
             finally: Vec::new(),
             bounds: Vec::new(),
@@ -1995,11 +2001,26 @@ impl<'a> Compiler<'a> {
     }
 
     fn update(&mut self, func: &mut Func, u: &ast::UpdateExpr, keep: bool) -> R<Ty> {
-        if let (Some((key, Ty::Union(_))), true) = (self.path(func, &u.arg), !keep || u.prefix) {
+        // The 1 in `x++`, of which `arith` keeps what `x` was.
+        let one = |value: f64| ast::Expr::Lit(ast::Lit::Num(ast::Number { span: u.span, value, raw: (keep && !u.prefix).then(|| OLD.into()) }));
+        // What `x` was, for what it is now on the stack.
+        let was = |func: &mut Func| match (keep && !u.prefix, func.old.take()) {
+            (true, Some(old)) => func.emit(&format!("drop\nlocal.get {old}")),
+            // It was an integer.
+            (true, None) => func.emit(if u.op == ast::UpdateOp::PlusPlus { "f64.const 1\nf64.sub" } else { "f64.const 1\nf64.add" }),
+            _ => {}
+        };
+        func.old = None;
+        if let Some((key, Ty::Union(_))) = self.path(func, &u.arg) {
             if func.narrowed(&key) == Some(Ty::Num) {
                 let op = if u.op == ast::UpdateOp::PlusPlus { ast::BinaryOp::Add } else { ast::BinaryOp::Sub };
-                let one = ast::Expr::Lit(ast::Lit::Num(ast::Number { span: u.span, value: 1.0, raw: None }));
-                return self.assign_op(func, u.span, strip(&u.arg), op, &one, keep);
+                let ty = self.assign_op(func, u.span, strip(&u.arg), op, &one(1.0), keep)?;
+                if !keep || u.prefix {
+                    return Ok(ty);
+                }
+                self.coerce(func, u.span, Ty::Num, ty)?;
+                was(func);
+                return Ok(Ty::Num);
             }
         }
         let of = match strip(&u.arg) {
@@ -2011,10 +2032,11 @@ impl<'a> Compiler<'a> {
                 return Ok(ty);
             }
         }
-        if of.is_some_and(|t| self.is_unknown(t)) {
+        let converts = |t: Ty| self.is_unknown(t) || self.loose_arrays(func) && matches!(t, Ty::Str | Ty::Bool | Ty::Null | Ty::Undef);
+        if of.is_some_and(converts) {
             // `x -= -1`: `+=` could join strings.
             let by = if u.op == ast::UpdateOp::PlusPlus { -1.0 } else { 1.0 };
-            let one = ast::Expr::Lit(ast::Lit::Num(ast::Number { span: u.span, value: by, raw: None }));
+            let one = one(by);
             // The element of an array is found once.
             let element = match strip(&u.arg) {
                 ast::Expr::Member(m) if self.loose_arrays(func) => self.any_assign(func, u.span, m, Some(ast::BinaryOp::Sub), &one, keep)?,
@@ -2029,9 +2051,7 @@ impl<'a> Compiler<'a> {
             }
             let ty = self.to_number(func, u.span, ty)?;
             self.coerce(func, u.span, Ty::Num, ty)?;
-            if !u.prefix {
-                func.emit(&format!("f64.const {by}\nf64.add"));
-            }
+            was(func);
             return Ok(Ty::Num);
         }
         if let ast::Expr::Member(m) = strip(&u.arg) {
@@ -2043,7 +2063,7 @@ impl<'a> Compiler<'a> {
             }
             let (up, down) = (ast::BinaryOp::Add, ast::BinaryOp::Sub);
             let op = if u.op == ast::UpdateOp::PlusPlus { up } else { down };
-            let one = ast::Expr::Lit(ast::Lit::Num(ast::Number { span: u.span, value: 1.0, raw: None }));
+            let one = one(1.0);
             let set = if self.is_length(func, m)? {
                 let ty = self.assign_op(func, u.span, strip(&u.arg), op, &one, keep)?;
                 if keep {
@@ -2054,10 +2074,7 @@ impl<'a> Compiler<'a> {
                 self.set_accessor(func, u.span, m, Some(op), &one, keep)?
             };
             if let Some(ty) = set {
-                if keep && !u.prefix {
-                    // What it was.
-                    func.emit(if op == up { "f64.const 1\nf64.sub" } else { "f64.const 1\nf64.add" });
-                }
+                was(func);
                 return Ok(ty);
             }
         }
@@ -2615,6 +2632,11 @@ impl<'a> Compiler<'a> {
                 _ => Self::int_op(func, int),
             }
             return Ok(Ty::Int);
+        }
+        if l == Ty::Num && matches!(right, ast::Expr::Lit(ast::Lit::Num(n)) if n.raw.as_deref() == Some(OLD)) {
+            let old = func.temp(Ty::Num);
+            func.emit(&format!("local.tee {old}"));
+            func.old = Some(old);
         }
         self.to_f64(func, l, r, code);
         func.emit(match op {

@@ -663,6 +663,26 @@ impl Visit for Own {
     fn visit_ident(&mut self, i: &ast::Ident) {
         self.0 |= &*i.sym == "arguments";
     }
+    fn visit_arrow_expr(&mut self, a: &ast::ArrowExpr) {
+        // Its `return` is not one of the function around, but its `this` is.
+        let mut inside = OwnThis(false);
+        a.visit_children_with(&mut inside);
+        self.0 |= inside.0;
+    }
+    fn visit_function(&mut self, _: &ast::Function) {}
+    fn visit_class(&mut self, _: &ast::Class) {}
+}
+
+/// `this` and `arguments`, but not those of functions inside.
+struct OwnThis(bool);
+
+impl Visit for OwnThis {
+    fn visit_this_expr(&mut self, _: &ast::ThisExpr) {
+        self.0 = true;
+    }
+    fn visit_ident(&mut self, i: &ast::Ident) {
+        self.0 |= &*i.sym == "arguments";
+    }
     fn visit_function(&mut self, _: &ast::Function) {}
     fn visit_class(&mut self, _: &ast::Class) {}
 }
@@ -756,7 +776,7 @@ fn another_name(s: &mut ast::Stmt, assigned: &HashSet<String>) {
 /// The function that is called on the spot as a statement, or whose value a
 /// statement stores, if it has a class and its statements can stand alone.
 /// Leaves its value there, or `undefined`.
-fn called(s: &mut ast::Stmt) -> Option<Once> {
+fn called(s: &mut ast::Stmt, javascript: bool) -> Option<Once> {
     let (e, stores) = on_the_spot(s)?;
     let ast::Expr::Call(c) = &mut *e else { return None };
     let ast::Callee::Expr(f) = &mut c.callee else { return None };
@@ -770,6 +790,9 @@ fn called(s: &mut ast::Stmt) -> Option<Once> {
     };
     if c.args.iter().any(|a| a.spread.is_some()) || params.iter().any(|p| !matches!(p, ast::Pat::Ident(_))) {
         return None;
+    }
+    if javascript {
+        super::prototypes::classes(&mut body.stmts);
     }
     let (last, rest) = match body.stmts.split_last() {
         Some((ast::Stmt::Return(r), rest)) => (r.arg.as_deref(), rest),
@@ -822,6 +845,86 @@ impl Visit for Used {
     }
 }
 
+/// Puts the statements of functions that are called on the spot in the place
+/// of the calls. `bare` has the functions that make an instance also without
+/// `new`, in JavaScript.
+fn take_apart(m: &mut ast::Module, lifted: &[ast::Stmt], bare: Option<&HashSet<String>>, names_of: &mut Vec<(String, String)>) {
+    let mut at = 0;
+    while at < m.body.len() {
+        let mut item = std::mem::replace(&mut m.body[at], ast::ModuleItem::Stmt(ast::Stmt::Empty(ast::EmptyStmt { span: m.span })));
+        if let ast::ModuleItem::Stmt(s) = &mut item {
+            if let Some(mut once) = called(s, bare.is_some()) {
+                let mut others = Used::default();
+                m.body.visit_with(&mut others);
+                lifted.visit_with(&mut others);
+                once.args.iter().for_each(|a| a.visit_with(&mut others));
+                // `var A = (function () { class A { ... } return A; })()`
+                let class = match &once.value {
+                    Some(ast::Expr::Ident(i)) if once.stmts.iter().any(|s| matches!(s, ast::Stmt::Decl(ast::Decl::Class(c)) if c.ident.sym == i.sym)) => Some(i.sym.to_string()),
+                    _ => None,
+                };
+                let mut inside = Used::default();
+                once.stmts.visit_with(&mut inside);
+                let same = holds(s).map(|i| i.sym.to_string()).filter(|n| {
+                    class.is_some() && (class.as_ref() == Some(n) || !inside.0.contains(n)) && !super::captures::assigned(&m.body).contains(n)
+                });
+                s.visit_with(&mut others);
+                if let (Some(new), Some(old)) = (&same, &class) {
+                    if bare.is_some_and(|b| b.contains(old)) {
+                        super::prototypes::with_new(&mut m.body, new);
+                    }
+                }
+                let names = ast::ArrayPat { span: once.span, elems: once.params.iter().cloned().map(Some).collect(), optional: false, type_ann: None };
+                let mut own = bound(&ast::BlockStmt { span: once.span, stmts: once.stmts.clone(), ..Default::default() });
+                own.extend(heads(&names));
+                let mut own: Vec<String> = own.into_iter().collect();
+                own.sort();
+                for name in &own {
+                    let new = match &same {
+                        Some(n) if class.as_ref() == Some(name) => n.clone(),
+                        _ if others.0.contains(name) => format!("{name}%{}", once.span.lo.0),
+                        _ => continue,
+                    };
+                    if new == *name {
+                        continue;
+                    }
+                    once.stmts.visit_mut_with(&mut Rename(name, &new));
+                    once.params.visit_mut_with(&mut Rename(name, &new));
+                    once.value.iter_mut().for_each(|v| v.visit_mut_with(&mut Rename(name, &new)));
+                    names_of.push((new, name.clone()));
+                }
+                let mut args = once.args.into_iter();
+                let mut stmts = Vec::new();
+                for p in once.params {
+                    let value = args.next().unwrap_or_else(|| nothing(once.span));
+                    stmts.push(variable(p, value, once.span));
+                }
+                stmts.extend(args.map(|a| ast::Stmt::Expr(ast::ExprStmt { span: once.span, expr: Box::new(a) })));
+                stmts.append(&mut once.stmts);
+                if same.is_none() {
+                    if let Some(value) = once.value {
+                        let place = match s {
+                            ast::Stmt::Expr(e) => e.expr.as_mut_assign().map(|a| &mut a.right),
+                            ast::Stmt::Decl(ast::Decl::Var(v)) => v.decls[0].init.as_mut(),
+                            _ => None,
+                        };
+                        **place.expect("it stores the value") = value;
+                    }
+                    if !matches!(s, ast::Stmt::Expr(e) if !e.expr.is_assign()) {
+                        stmts.push(s.clone());
+                    }
+                }
+                let n = stmts.len();
+                m.body.splice(at..=at, stmts.into_iter().map(ast::ModuleItem::Stmt));
+                at += n;
+                continue;
+            }
+        }
+        m.body[at] = item;
+        at += 1;
+    }
+}
+
 /// Takes the classes of a file out of its functions. Gives their new names,
 /// each with the old one.
 pub(super) fn lift(m: &mut ast::Module, javascript: bool) -> Vec<(String, String)> {
@@ -864,85 +967,13 @@ pub(super) fn lift(m: &mut ast::Module, javascript: bool) -> Vec<(String, String
             lift.names.append(&mut found.names);
         }
         m.body = body;
+        take_apart(m, &[], Some(&bare.0), &mut lift.names);
         let mut capture = super::captures::Capture::default();
         m.visit_mut_with(&mut capture);
         lift.names.append(&mut capture.names);
     }
     m.visit_mut_with(&mut lift);
-    let mut at = 0;
-    while at < m.body.len() {
-        let mut item = std::mem::replace(&mut m.body[at], ast::ModuleItem::Stmt(ast::Stmt::Empty(ast::EmptyStmt { span: m.span })));
-        if let ast::ModuleItem::Stmt(s) = &mut item {
-            if let Some(mut once) = called(s) {
-                let mut others = Used::default();
-                m.body.visit_with(&mut others);
-                lift.lifted.visit_with(&mut others);
-                once.args.iter().for_each(|a| a.visit_with(&mut others));
-                // `var A = (function () { class A { ... } return A; })()`
-                let class = match &once.value {
-                    Some(ast::Expr::Ident(i)) if once.stmts.iter().any(|s| matches!(s, ast::Stmt::Decl(ast::Decl::Class(c)) if c.ident.sym == i.sym)) => Some(i.sym.to_string()),
-                    _ => None,
-                };
-                let mut inside = Used::default();
-                once.stmts.visit_with(&mut inside);
-                let same = holds(s).map(|i| i.sym.to_string()).filter(|n| {
-                    class.is_some() && (class.as_ref() == Some(n) || !inside.0.contains(n)) && !super::captures::assigned(&m.body).contains(n)
-                });
-                s.visit_with(&mut others);
-                if let (Some(new), Some(old)) = (&same, &class) {
-                    if bare.0.contains(old) {
-                        super::prototypes::with_new(&mut m.body, new);
-                    }
-                }
-                let names = ast::ArrayPat { span: once.span, elems: once.params.iter().cloned().map(Some).collect(), optional: false, type_ann: None };
-                let mut own = bound(&ast::BlockStmt { span: once.span, stmts: once.stmts.clone(), ..Default::default() });
-                own.extend(heads(&names));
-                let mut own: Vec<String> = own.into_iter().collect();
-                own.sort();
-                for name in &own {
-                    let new = match &same {
-                        Some(n) if class.as_ref() == Some(name) => n.clone(),
-                        _ if others.0.contains(name) => format!("{name}%{}", once.span.lo.0),
-                        _ => continue,
-                    };
-                    if new == *name {
-                        continue;
-                    }
-                    once.stmts.visit_mut_with(&mut Rename(name, &new));
-                    once.params.visit_mut_with(&mut Rename(name, &new));
-                    once.value.iter_mut().for_each(|v| v.visit_mut_with(&mut Rename(name, &new)));
-                    lift.names.push((new, name.clone()));
-                }
-                let mut args = once.args.into_iter();
-                let mut stmts = Vec::new();
-                for p in once.params {
-                    let value = args.next().unwrap_or_else(|| nothing(once.span));
-                    stmts.push(variable(p, value, once.span));
-                }
-                stmts.extend(args.map(|a| ast::Stmt::Expr(ast::ExprStmt { span: once.span, expr: Box::new(a) })));
-                stmts.append(&mut once.stmts);
-                if same.is_none() {
-                    if let Some(value) = once.value {
-                        let place = match s {
-                            ast::Stmt::Expr(e) => e.expr.as_mut_assign().map(|a| &mut a.right),
-                            ast::Stmt::Decl(ast::Decl::Var(v)) => v.decls[0].init.as_mut(),
-                            _ => None,
-                        };
-                        **place.expect("it stores the value") = value;
-                    }
-                    if !matches!(s, ast::Stmt::Expr(e) if !e.expr.is_assign()) {
-                        stmts.push(s.clone());
-                    }
-                }
-                let n = stmts.len();
-                m.body.splice(at..=at, stmts.into_iter().map(ast::ModuleItem::Stmt));
-                at += n;
-                continue;
-            }
-        }
-        m.body[at] = item;
-        at += 1;
-    }
+    take_apart(m, &lift.lifted, javascript.then_some(&bare.0), &mut lift.names);
     m.body.splice(0..0, lift.lifted.into_iter().map(ast::ModuleItem::Stmt));
     lift.names
 }

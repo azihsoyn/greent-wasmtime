@@ -1,0 +1,17 @@
+ a -b  c  d -e +E  f  g +h
+ a  b  c -d +D  e  f  g
+["@1-1+0","@4-1+1","@7-0+1"] [
+  Hunk { at: 1, del: [ 'b' ], add: [] },
+  Hunk { at: 4, del: [ 'e' ], add: [ 'E' ] },
+  Hunk { at: 7, del: [], add: [ 'h' ] }
+]
+true
+conflict 0 [
+  'a', 'b', 'c',
+  'D', 'e', 'f',
+  'g'
+]
+a c D E f g h
+a <<< X === Y >>> c
+[ '+dog', '+slow', '-quick' ]
+bad 0

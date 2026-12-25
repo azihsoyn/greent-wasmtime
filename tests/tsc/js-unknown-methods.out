@@ -1,0 +1,181 @@
+0.1 1.1
+0.1 1.1 1.1 0.10000000000000009
+0.1 0.7 9007199254740992 { a: 1.1, b: 1.7, c: 9007199254740992 }
+0.1 1.1
+0.3 -0.7
+0.1 1.1
+1.1 2.1
+3 2 [ 1 ]
+-0 1
+NaN NaN
+0 1
+5n 6n
+1.1 2.1 2.1 1.1 2.1
+2.1
+{ a: 1, b: 'c' } { v: 'bcd' }
+6 number
+2 1
+7 6
+1
+[ 'ab', 'd ', 'abcd ', 'abcd ', ' abcd' ] y
+ell ll llo
+substr bc
+codePointAt 98
+localeCompare -1
+normalize abcd
+at d
+match [ 'b', index: 1, input: 'abcd', groups: undefined ]
+search 2
+replaceAll zbcd
+concat abcdx
+split [ 'a', 'b', 'c', 'd' ]
+isWellFormed true
+a |  a| false true a�b😀 false
+1 0 0 1 -1 1
+1,234.5,x,,2,000 1,234.5 x
+RangeError Invalid index : 9
+[ 'own 1', 's', 1 ]
+2 4 1
+at(-1) a abca
+by name at(-1) a abca
+charAt(1) b abca
+by name charAt(1) b abca
+charAt() a abca
+by name charAt() a abca
+charCodeAt(9) NaN abca
+by name charCodeAt(9) NaN abca
+codePointAt(9) undefined abca
+by name codePointAt(9) undefined abca
+concat(1,null) abca1null abca
+by name concat(1,null) abca1null abca
+endsWith("b",2) true abca
+by name endsWith("b",2) true abca
+includes("a",1) true abca
+by name includes("a",1) true abca
+indexOf("a",1) 3 abca
+by name indexOf("a",1) 3 abca
+indexOf("a",-3) 0 abca
+by name indexOf("a",-3) 0 abca
+lastIndexOf("a",2) 0 abca
+by name lastIndexOf("a",2) 0 abca
+lastIndexOf("a") 3 abca
+by name lastIndexOf("a") 3 abca
+normalize() abca abca
+by name normalize() abca abca
+normalize("NFD") abca abca
+by name normalize("NFD") abca abca
+padEnd(7,"xy") abcaxyx abca
+by name padEnd(7,"xy") abcaxyx abca
+search("c") 2 abca
+by name search("c") 2 abca
+slice(-2) ca abca
+by name slice(-2) ca abca
+slice("1") bca abca
+by name slice("1") bca abca
+slice(1,undefined) bca abca
+by name slice(1,undefined) bca abca
+split("") [ 'a', 'b', 'c', 'a' ] abca
+by name split("") [ 'a', 'b', 'c', 'a' ] abca
+split(/b/,1) [ 'a' ] abca
+by name split(/b/,1) [ 'a' ] abca
+split() [ 'abca' ] abca
+by name split() [ 'abca' ] abca
+startsWith("b",1) true abca
+by name startsWith("b",1) true abca
+substr(1,2) bc abca
+by name substr(1,2) bc abca
+substr(-2) ca abca
+by name substr(-2) ca abca
+substring(3,1) bc abca
+by name substring(3,1) bc abca
+substring("1") bca abca
+by name substring("1") bca abca
+toLocaleUpperCase() ABCA abca
+by name toLocaleUpperCase() ABCA abca
+trimLeft() abca abca
+by name trimLeft() abca abca
+trimRight() abca abca
+by name trimRight() abca abca
+isWellFormed() true abca
+by name isWellFormed() true abca
+toWellFormed() abca abca
+by name toWellFormed() abca abca
+valueOf() abca abca
+by name valueOf() abca abca
+length 4 abca
+copyWithin(0,1) [ 3, 2, 2 ] [ 3, 2, 2 ]
+by name copyWithin(0,1) [ 3, 2, 2 ] [ 3, 2, 2 ]
+fill(7) [ 7, 7, 7 ] [ 7, 7, 7 ]
+by name fill(7) [ 7, 7, 7 ] [ 7, 7, 7 ]
+fill(7,1,2) [ 1, 7, 2 ] [ 1, 7, 2 ]
+by name fill(7,1,2) [ 1, 7, 2 ] [ 1, 7, 2 ]
+includes(3,3) false [ 1, 3, 2 ]
+by name includes(3,3) false [ 1, 3, 2 ]
+indexOf(3,1) 1 [ 1, 3, 2 ]
+by name indexOf(3,1) 1 [ 1, 3, 2 ]
+indexOf(3,3) -1 [ 1, 3, 2 ]
+by name indexOf(3,3) -1 [ 1, 3, 2 ]
+indexOf(1,-2) 2 [ 1, 3, 1, 3 ]
+by name indexOf(1,-2) 2 [ 1, 3, 1, 3 ]
+lastIndexOf(3,1) 1 [ 1, 3, 1, 3 ]
+by name lastIndexOf(3,1) 1 [ 1, 3, 1, 3 ]
+lastIndexOf(3) 3 [ 1, 3, 1, 3 ]
+by name lastIndexOf(3) 3 [ 1, 3, 1, 3 ]
+lastIndexOf(1,-3) 0 [ 1, 3, 1, 3 ]
+by name lastIndexOf(1,-3) 0 [ 1, 3, 1, 3 ]
+join(undefined) 1,3,2 [ 1, 3, 2 ]
+by name join(undefined) 1,3,2 [ 1, 3, 2 ]
+join("") 132 [ 1, 3, 2 ]
+by name join("") 132 [ 1, 3, 2 ]
+flat() [ 1, 3, 2 ] [ 1, 3, 2 ]
+by name flat() [ 1, 3, 2 ] [ 1, 3, 2 ]
+toReversed() [ 2, 3, 1 ] [ 1, 3, 2 ]
+by name toReversed() [ 2, 3, 1 ] [ 1, 3, 2 ]
+toSorted() [ 1, 2, 3 ] [ 1, 3, 2 ]
+by name toSorted() [ 1, 2, 3 ] [ 1, 3, 2 ]
+toSorted((a,b)=>b-a) [ 3, 2, 1 ] [ 1, 3, 2 ]
+by name toSorted((a,b)=>b-a) [ 3, 2, 1 ] [ 1, 3, 2 ]
+toSpliced(1,1,9,8) [ 1, 9, 8, 2 ] [ 1, 3, 2 ]
+by name toSpliced(1,1,9,8) [ 1, 9, 8, 2 ] [ 1, 3, 2 ]
+with(1,5) [ 1, 5, 2 ] [ 1, 3, 2 ]
+by name with(1,5) [ 1, 5, 2 ] [ 1, 3, 2 ]
+with(-1,5) [ 1, 3, 5 ] [ 1, 3, 2 ]
+by name with(-1,5) [ 1, 3, 5 ] [ 1, 3, 2 ]
+splice(1) [ 3, 2 ] [ 1 ]
+by name splice(1) [ 3, 2 ] [ 1 ]
+splice(-1,1,4) [ 2 ] [ 1, 3, 4 ]
+by name splice(-1,1,4) [ 2 ] [ 1, 3, 4 ]
+splice(1,1) [ 3 ] [ 1, 2 ]
+by name splice(1,1) [ 3 ] [ 1, 2 ]
+unshift(4,5) 5 [ 4, 5, 1, 3, 2 ]
+by name unshift(4,5) 5 [ 4, 5, 1, 3, 2 ]
+push(4,5) 5 [ 1, 3, 2, 4, 5 ]
+by name push(4,5) 5 [ 1, 3, 2, 4, 5 ]
+sort() [ 1, 2, 3 ] [ 1, 2, 3 ]
+by name sort() [ 1, 2, 3 ] [ 1, 2, 3 ]
+sort((a,b)=>b-a) [ 3, 2, 1 ] [ 3, 2, 1 ]
+by name sort((a,b)=>b-a) [ 3, 2, 1 ] [ 3, 2, 1 ]
+reverse() [ 2, 3, 1 ] [ 2, 3, 1 ]
+by name reverse() [ 2, 3, 1 ] [ 2, 3, 1 ]
+toString() 1,3,2 [ 1, 3, 2 ]
+by name toString() 1,3,2 [ 1, 3, 2 ]
+toLocaleString() 1,3,2 [ 1, 3, 2 ]
+by name toLocaleString() 1,3,2 [ 1, 3, 2 ]
+slice("1") [ 3, 2 ] [ 1, 3, 2 ]
+by name slice("1") [ 3, 2 ] [ 1, 3, 2 ]
+slice(-2,-1) [ 3 ] [ 1, 3, 2 ]
+by name slice(-2,-1) [ 3 ] [ 1, 3, 2 ]
+shift() 1 [ 3, 2 ]
+by name shift() 1 [ 3, 2 ]
+pop() 2 [ 1, 3 ]
+by name pop() 2 [ 1, 3 ]
+concat([4],5) [ 1, 3, 2, 4, 5 ] [ 1, 3, 2 ]
+by name concat([4],5) [ 1, 3, 2, 4, 5 ] [ 1, 3, 2 ]
+at("1") 3 [ 1, 3, 2 ]
+by name at("1") 3 [ 1, 3, 2 ]
+find(x=>x>1) 3 [ 1, 3, 2 ]
+by name find(x=>x>1) 3 [ 1, 3, 2 ]
+reduce((a,b)=>a+b) 6 [ 1, 3, 2 ]
+by name reduce((a,b)=>a+b) 6 [ 1, 3, 2 ]
+some(x=>x>2) true [ 1, 3, 2 ]
+by name some(x=>x>2) true [ 1, 3, 2 ]

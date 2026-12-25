@@ -159,6 +159,12 @@ pub(super) fn on_errors(files: &[Vec<ast::Stmt>]) -> Vec<String> {
             }
             d.visit_children_with(self);
         }
+        // The parameter in what `compiled::error_with` makes.
+        fn visit_binding_ident(&mut self, i: &ast::BindingIdent) {
+            if i.id.sym.starts_with("%error") {
+                self.held.insert(i.id.sym.to_string());
+            }
+        }
         fn visit_catch_clause(&mut self, c: &ast::CatchClause) {
             if let Some(ast::Pat::Ident(i)) = &c.param {
                 self.held.insert(i.id.sym.to_string());
