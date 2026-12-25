@@ -1009,6 +1009,7 @@ impl<'a> Compiler<'a> {
                     Ty::Str => Ty::Str,
                     Ty::Obj(c) if self.is_tuple(c) && !self.classes[c].fields.is_empty() => self.tuple_elem(c).expect("it has elements"),
                     t if self.iterated(t).is_some() => self.iterated(t).expect("just checked"),
+                    t if self.is_unknown(t) => t,
                     t => return self.err(el.span(), format!("{} cannot be spread into an array yet", self.tn(t))),
                 },
             };

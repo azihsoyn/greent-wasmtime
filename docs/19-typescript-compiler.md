@@ -69,7 +69,7 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 | 5 | クロージャ・union・ジェネリクス・例外・import | ほぼ済。クロージャは済：アロー関数と関数式を値にでき、関数の型 `(x: number) => number`、トップレベルの関数を値として渡すこと、外の変数の取り込み（宣言した関数と同じ値を読み書きする）、アロー関数の中の `this` が使える。`for` の `let` の変数も取り込める。仕様どおり、周回ごとに別の変数になる（取り込まれる変数だけ、周回ごとに新しいセルへ写す）。クロージャを作る関数と呼ぶ関数には整数版を作らない。union も済：`number | string` のような型は `anyref` で持ち（数値は箱に入れる）、`typeof`・`instanceof`・`null` との比較で `if`・`?:`・`&&` の中と、return する `if` の後で絞り込む。例外も済：`throw` はどの値も投げられ、`try`・`catch`・`finally` と `Error`（とその派生クラス）が使える。`catch` の変数は `instanceof` か `typeof` で絞って使う。`finally` は 1 回だけ書き出し、どう抜けてきたか（終わりまで来た・例外・`return`・`break`・`continue`）を覚えておいて、`finally` の後で続きをする。ジェネリック関数も済：型引数の組ごとに 1 つずつ関数を作る。型引数は書いても、引数の型から推論させてもよい（クロージャの引数は、ほかの引数から分かった型で型を付けて最後に推論する）。ジェネリックなクラスも済：型引数の組ごとに 1 つずつクラスを作る。型引数は書くか、代入先の型、コンストラクタの引数の順に決める。新しい組が見つかると、クラスに足して初めからコンパイルし直す（500 組まで）。`instanceof` にジェネリックなクラスを書くと、どの組のインスタンスかは問わない。メソッドの型引数も同じ仕組みで、型引数の組ごとにメソッドを 1 つ足す（派生クラスで上書きもできる）。`interface`・型エイリアス・`implements`・オブジェクトリテラル（スプレッドとメソッドも）も済。リテラルの中の getter・setter はまだ。`Record<string, V>` とインデックスシグネチャの型は、中に `Map` を持つライブラリのクラス（`records.rs`）：キーでの読み書きと `delete`、`in`、`for...in`、`Object.keys`・`values`・`entries`・`fromEntries`・`assign`・`hasOwn` が使え、JavaScript と同じく整数のキーが先に並ぶ。ないキーを読むと、プログラムがそれを調べている所（`r[k] === undefined`、`r[k] ?? x`、`if (r[k])`、`r[k]` で始めて後で調べる変数）では `undefined` になり、ほかの所（TypeScript の型に `undefined` がない所）ではトラップする。配列の範囲外の要素も同じ。`Partial`・`Required`・`Pick`・`Omit`・`NonNullable`・`keyof T`・`T[K]` も済。`JSON.parse` と `JSON.stringify` は `library.ts` にあり、エラーの文面は V8 と同じ。`any` は `unknown` と同じ扱いで、プロパティを読める点だけ違う。`unknown` は、ほかの型が要る所にそのまま渡せる（`takes.rs`）：その型の値ならそのまま使い、`JSON.parse` が作ったレコードや配列なら、その型の新しいオブジェクトにする。だから `const p: Point = JSON.parse(s)` と書ける。合わない値はその場でトラップし、型にないフィールドは失われる。ジェネレータも済（`resume.rs`）：本体を、途中で抜けて次に呼ばれたとき続きから動けるクロージャにする。`yield` で局所変数と場所の番号をクロージャ自身に残し、次の呼び出しではその番号を見て、済んだ文を飛ばし、その場所を含む分岐・ループ・`case`・`catch` に入り直す。式の途中の `yield` は、先に式を文に分けておく。`next(x)`・`return`・`throw`・`yield*`・`finally`・オブジェクトリテラルとクラスのメソッドで使える。`Iterable<T>`・`Iterator<T>`・`[Symbol.iterator]()` も済で、`next()` を自分で書いたオブジェクトも `for...of`・スプレッド・分割代入で使える。`yield*` は、`next(x)` の値と `throw` を中のジェネレータへ渡さない。`case` の式の中の `yield` はまだ。戻り値の型が `this` のメソッドも済。`async` 関数・`await`・`Promise`・タイマーも済（`resume.rs`・`promises.rs`）：ジェネレータと同じ、途中で抜けられるクロージャを使い、`await` で待つ相手が決まるとジョブとして続きを呼ぶ。`Promise`・ジョブの列・タイマーは `library.ts` に書いてあり、ジョブが走る順は Node と同じ。`_start` の最後に、ジョブとタイマーがなくなるまで回す（待つ間は WASI の `poll_oneoff` で眠る）。トップレベルの `await` は、その場で相手が決まるまでジョブを回す。`Promise.all` の型は、要素の型がそろっていれば配列、違えばタプルになる。`async function*` と `for await` も済。失敗したまま誰も受け取らない Promise は、Node と同じくプログラムを終わらせる。`then` を持つだけの自作のオブジェクトは Promise として扱わない。`await` は 1 回 40 ns ほどで、Node の 2〜3 倍かかる。クラスのフィールドは、初期値があれば型を省ける。`import` と `export` も済：読み込むファイルを JS が実行する順（import される側が先）に並べ、1 つのプログラムにまとめる。ほかのファイルで別の意味を持つトップレベルの名前だけを付け替える。名前付き・既定・`* as`・再 export・循環・`import type` が使える。読み込めるのは `./` か `../` のファイルだけで、パッケージはまだ構文の書き換え（`desugar.rs`）で済むものは、コンパイルの前に簡単な構文へ直す：分割代入、引数の既定値、`constructor(private x: T)`、関数の中の関数宣言（最初に使う文の直前で作る）、`static` メンバー、`enum`（メンバーは定数になる）。`static` の getter・setter はまだ。タプルは、フィールド `0`・`1`… を持つオブジェクト型。クラスの getter・setter も済。戻り値の型は省ける：本体から決める（自分の戻り値の型が分からないと決まらない関数だけは書く）。残余引数と引数のスプレッドも済。`Error` に `name` と `toString()` があり、`TypeError`・`RangeError`・`SyntaxError`・`ReferenceError` も使える。`unknown` と `object` も済：実行時に、値の種類・名前・フィールドを答える関数がある（`views.rs`）。オブジェクト・配列・`Map`・`Set` の `console.log` は、これを使って `library.ts` に書いてあり、改行の位置まで Node と同じ。違うのは 4 点：フィールドはリテラルでなく型の順に並ぶ、値が `undefined` の省略可能なフィールドは出ない、関数の名前は出ない、エラーのスタックは出ない |
 | 6 | 型の無い部分を QuickJS と混ぜる | |
 | 7 | `greent app.ts` で動かす | 済。`.ts` と `.mts` は greent の中で wasm にしてから動かす（`src/typed_ts.rs`）。できた wasm は、ソースと import したファイルのハッシュを付けて greent のキャッシュに置き、どれも変わっていなければ使う。2 回目からの起動は、1 行のプログラムで 16 ms（Node 190 ms） |
-| 8 | マルチスレッド（shared struct・Worker・Atomics） | 途中。`go` で、関数を別のスレッドで動かせる。オブジェクトは共有する |
+| 8 | マルチスレッド（shared struct・Worker・Atomics） | 途中。`go` で、関数を別のスレッドで動かせる。オブジェクトは共有する。`node:worker_threads` の `Worker` も動く |
 | 9 | 型の無い JS: プログラム全体で型を推論する | |
 | 10 | 推論が外れる所にガードと戻り道を置く（整数版と同じ形） | |
 | 11 | greent の中で実行時にコンパイルする（JIT）。9 と 10 で届かない分を測ってから | |
@@ -146,12 +146,20 @@ for await (const v of ch) console.log(v);
 - `Int32Array` への `Atomics` の操作は、GC の配列のアトミック命令になる。`SharedArrayBuffer` は `ArrayBuffer` と同じ中身で、どちらもスレッド間で共有できる。
 - `Atomics.wait` は、待っているスレッドの一覧に自分を入れて、自分のメモリの語で待つ。`Atomics.notify` は、一覧の古い順に、指定された数だけ起こす。
 
+### `Worker`
+
+- `new Worker(new URL("./w.ts", import.meta.url), { workerData })` のファイルは、コンパイル時に決まる。相対パスの文字列と、自分自身（`import.meta.url`、`import.meta.filename`、`__filename`）でもよい。
+- worker のファイルと、それが import するファイルは、別の名前でもう一度プログラムに入る（`modules.rs`、名前に `$w`）。トップレベルの文は 1 つの関数（`$worker_0`）になり、新しいスレッドがそれを呼ぶ。変数は共有しない global なので、スレッドごとに別になる。
+- メッセージは `structuredClone` で写して、相手のスレッドのキューに入れる。`SharedArrayBuffer` は写さずに共有する。
+- 何も捕まえなかった例外は `error` になり、そのスレッドだけが終わる。`process.exit()` も同じ。`terminate()` は、相手が次のジョブに移るか待つときに効くので、計算を続けている worker は止まらない。
+- M5 Pro で、起動から終了まで 1 つ 6〜10 µs（Node は 20 ms）、メッセージの往復は 1.3〜2.2 µs（Node は 7.8 µs）。
+
 まだないもの:
 
 - `Int32Array` 以外（`BigInt64Array` や、最初に別の大きさの要素で使ったバッファの view）への `Atomics` と、`Atomics.waitAsync`。
 - チャネルやロックの待ち合いで止まったこと（デッドロック）の検出。プログラムは終わらない。
 - 同じオブジェクトを、2 つのスレッドが同時に初めて `Map` のキーにすると、見つからなくなることがある。
-- 標準の `Worker` と `node:worker_threads`。
+- `Worker` のファイルの中での `greent:threads`、`eval`、`stdout` などのオプション。
 
 ## 残り
 

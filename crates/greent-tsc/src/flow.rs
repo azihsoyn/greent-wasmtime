@@ -452,6 +452,9 @@ impl<'a> Compiler<'a> {
                 func.scopes.pop();
             }
         }
+        if self.is_unknown(ty) {
+            ty = self.library_call(func, f.right.span(), "__itemsOf", ty, Vec::new(), None)?;
+        }
         if suspending {
             // An iterator keeps the place by itself.
             match ty {

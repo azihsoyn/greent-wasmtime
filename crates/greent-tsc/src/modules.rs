@@ -96,6 +96,11 @@ enum From {
 
 #[derive(Default)]
 struct File {
+    /// 0 for the program, or 1 more than the number of the `Worker` file it
+    /// is for: each has its own copy of what it imports.
+    of: usize,
+    /// One of the modules in `node/`.
+    built_in: bool,
     /// The files it imports, in order, that run before it.
     runs: Vec<usize>,
     stmts: Vec<ast::Stmt>,
@@ -111,8 +116,18 @@ struct Joiner<'a> {
     cm: &'a SourceMap,
     load: Load<'a>,
     files: Vec<File>,
-    ids: HashMap<PathBuf, usize>,
+    ids: HashMap<(usize, PathBuf), usize>,
+    /// `File::of` of the files that are read now.
+    of: usize,
+    /// The files that `new Worker` starts.
+    workers: Vec<PathBuf>,
 }
+
+/// The name of a statement before the statements of `Worker` file `k`.
+pub(super) const WORKER: &str = "__worker$";
+/// What is in the names of the variables of `Worker` files. Each thread has
+/// its own.
+pub(super) const OWN: &str = "$w";
 
 /// Where `span` starts, as `file:line:column`.
 pub(super) fn position(cm: &SourceMap, span: Span) -> String {
@@ -125,24 +140,34 @@ pub(super) fn position(cm: &SourceMap, span: Span) -> String {
 }
 
 pub(super) fn join(cm: &Lrc<SourceMap>, filename: &str, source: String, load: Load) -> R<Joined> {
-    let mut j = Joiner { cm, load, files: Vec::new(), ids: HashMap::new() };
-    j.add(&normal(Path::new(filename)), filename, source)?;
+    let mut j = Joiner { cm, load, files: Vec::new(), ids: HashMap::new(), of: 0, workers: Vec::new() };
+    let main = normal(Path::new(filename));
+    let mut roots = vec![j.add(&main, filename, source.clone())?];
+    while let Some(path) = j.workers.get(j.of).cloned() {
+        j.of += 1;
+        let text = if path == main { Some(source.clone()) } else { load(&path) };
+        roots.push(j.add(&path, &path.to_string_lossy(), text.expect("found before"))?);
+    }
     j.check()?;
-    let mut order = Vec::new();
+    let mut orders = Vec::new();
     let mut seen = HashSet::new();
-    j.order(0, &mut seen, &mut order);
+    for root in roots {
+        let mut order = Vec::new();
+        j.order(root, &mut seen, &mut order);
+        orders.push(order);
+    }
     // A file imported only for its types does not run.
     for (id, file) in j.files.iter().enumerate() {
         if seen.contains(&id) {
             continue;
         }
-        let runs = |s: &&ast::Stmt| !matches!(s, ast::Stmt::Decl(ast::Decl::Fn(_) | ast::Decl::Class(_)));
+        let runs = |s: &&ast::Stmt| !matches!(s, ast::Stmt::Decl(ast::Decl::Fn(_) | ast::Decl::Class(_) | ast::Decl::TsInterface(_) | ast::Decl::TsTypeAlias(_)));
         if let Some(s) = file.stmts.iter().find(runs) {
-            return j.err(s.span(), "a file that is only imported with `import type` can only declare functions and classes");
+            return j.err(s.span(), "a file that is only imported with `import type` can only declare types, functions and classes");
         }
-        order.push(id);
+        orders[file.of].push(id);
     }
-    j.finish(&order)
+    j.finish(&orders)
 }
 
 impl Joiner<'_> {
@@ -172,9 +197,9 @@ impl Joiner<'_> {
     fn add(&mut self, path: &Path, name: &str, source: String) -> R<usize> {
         let id = self.files.len();
         self.files.push(File::default());
-        self.ids.insert(path.to_path_buf(), id);
+        self.ids.insert((self.of, path.to_path_buf()), id);
         let module = self.parse(name, source)?;
-        let mut file = File::default();
+        let mut file = File { of: self.of, built_in: name.starts_with("node:"), ..File::default() };
         for item in module.body {
             let d = match item {
                 ast::ModuleItem::Stmt(s) => {
@@ -196,7 +221,7 @@ impl Joiner<'_> {
                                 From::Name(from, name)
                             }
                             // `import fs from "node:fs"` is all of it.
-                            ast::ImportSpecifier::Default(_) if self.ids.iter().any(|(p, i)| *i == from && p.to_string_lossy().starts_with("node:")) && !self.files[from].exports.contains_key(DEFAULT) => {
+                            ast::ImportSpecifier::Default(_) if self.ids.iter().any(|((_, p), i)| *i == from && p.to_string_lossy().starts_with("node:")) && !self.files[from].exports.contains_key(DEFAULT) => {
                                 From::Namespace(from)
                             }
                             ast::ImportSpecifier::Default(_) => From::Name(from, DEFAULT.into()),
@@ -278,6 +303,15 @@ impl Joiner<'_> {
                 declared(d, &mut file.decls);
             }
         }
+        let module = self.ids.get(&(self.of, PathBuf::from("node:worker_threads"))).copied();
+        let started = |s: &Source| matches!(&s.from, From::Name(f, n) if Some(*f) == module && n == "Worker");
+        if let Some(name) = file.imports.iter().find(|(_, s)| started(s)).map(|(n, _)| n.clone()) {
+            let mut starts = Starts { joiner: self, path, name, error: None };
+            file.stmts.visit_mut_with(&mut starts);
+            if let Some(e) = starts.error {
+                return Err(e);
+            }
+        }
         // `process` needs no import.
         let mut used = Idents::default();
         file.stmts.visit_with(&mut used);
@@ -312,11 +346,12 @@ impl Joiner<'_> {
             "process" => include_str!("node/process.ts"),
             "greent:sys" => include_str!("node/sys.ts"),
             "greent:threads" => include_str!("node/threads.ts"),
+            "worker_threads" => include_str!("node/worker_threads.ts"),
             _ => return Ok(None),
         };
         // No file has this path.
         let path = PathBuf::from(format!("node:{name}"));
-        if let Some(id) = self.ids.get(&path) {
+        if let Some(id) = self.ids.get(&(self.of, path.clone())) {
             return Ok(Some(*id));
         }
         self.add(&path, &format!("node:{name}"), source.to_string()).map(Some)
@@ -325,6 +360,10 @@ impl Joiner<'_> {
     /// The file that `src` names in the file at `path`.
     fn import(&mut self, path: &Path, src: &ast::Str, type_only: bool, file: &mut File) -> R<usize> {
         let spec = src.value.to_string_lossy().into_owned();
+        // The variables of the file are only there on its own thread.
+        if self.of > 0 && spec == "greent:threads" {
+            return self.err(src.span, "the file of a `Worker` cannot use `greent:threads` yet");
+        }
         if let Some(id) = self.built_in(&spec)? {
             if !type_only {
                 file.runs.push(id);
@@ -347,7 +386,7 @@ impl Joiner<'_> {
         }
         paths.push(format!("{text}.ts").into());
         paths.push(base.join("index.ts"));
-        let mut found = paths.iter().find_map(|p| self.ids.get(p).copied());
+        let mut found = paths.iter().find_map(|p| self.ids.get(&(self.of, p.clone())).copied());
         if found.is_none() {
             if let Some((p, source)) = paths.iter().find_map(|p| Some((p, (self.load)(p)?))) {
                 found = Some(self.add(p, &p.to_string_lossy(), source)?);
@@ -395,6 +434,8 @@ impl Joiner<'_> {
             From::Local(name) => match self.files[id].imports.get(name) {
                 Some(source) => self.entity(id, source, seen),
                 None if self.files[id].decls.contains(name) => Ok(Entity::Decl(id, name.clone())),
+                // `Worker` of `node:worker_threads` is a class of the library.
+                None if self.files[id].built_in => Ok(Entity::Decl(id, name.clone())),
                 None => self.err(span, format!("`{name}` is exported but not declared")),
             },
         }
@@ -423,7 +464,7 @@ impl Joiner<'_> {
         }
     }
 
-    fn finish(mut self, order: &[usize]) -> R<Joined> {
+    fn finish(mut self, orders: &[Vec<usize>]) -> R<Joined> {
         // What each file's names mean, for those that are not its own locals.
         let mut meanings = Vec::new();
         let mut used = Vec::new();
@@ -449,10 +490,10 @@ impl Joiner<'_> {
                 let taken = |other: usize| {
                     other != id && used[other].contains(name) && meanings[other].get(name) != Some(&entity)
                 };
-                if name != DEFAULT && !(0..self.files.len()).any(taken) {
+                if file.of == 0 && name != DEFAULT && !(0..self.files.len()).any(taken) {
                     continue;
                 }
-                let mut new = format!("{name}$m{id}");
+                let mut new = format!("{name}{}{id}", if file.of == 0 { "$m" } else { OWN });
                 while all.contains(&new) {
                     new.push('_');
                 }
@@ -463,7 +504,11 @@ impl Joiner<'_> {
         // `a$m1` is a part of `a$m12`, and of `aa$m1`.
         renamed.sort_by_key(|(new, _)| std::cmp::Reverse(new.len()));
         let mut body = Vec::new();
-        for &id in order {
+        for (k, id) in orders.iter().enumerate().flat_map(|(k, o)| o.iter().enumerate().map(move |(i, id)| ((i == 0).then_some(k), *id))) {
+            if let Some(k) = k.filter(|k| *k > 0) {
+                let name = ast::Expr::Ident(ast::Ident::new_no_ctxt(format!("{WORKER}{}", k - 1).into(), Span::default()));
+                body.push(ast::ModuleItem::Stmt(ast::Stmt::Expr(ast::ExprStmt { span: Span::default(), expr: Box::new(name) })));
+            }
             let mut stmts = std::mem::take(&mut self.files[id].stmts);
             let mut locals = Locals::default();
             for s in &stmts {
@@ -483,6 +528,10 @@ impl Joiner<'_> {
         let mut wanted: HashSet<String> = HashSet::new();
         for (id, names) in used.iter().enumerate() {
             wanted.extend(names.iter().filter(|n| !meanings[id].contains_key(*n)).cloned());
+        }
+        for file in self.files.iter().filter(|f| f.built_in) {
+            let local = |s: &Source| if let From::Local(n) = &s.from { Some(n.clone()) } else { None };
+            wanted.extend(file.exports.values().filter_map(local).filter(|n| !file.decls.contains(n) && !file.imports.contains_key(n)));
         }
         // An array's method `sort` may call the library's `__array_sort` and
         // `__array_sortNumbers`, but a field `s` calls neither.
@@ -553,6 +602,70 @@ fn case_tables() -> String {
         format!("function __{name}From(): string {{ return \"{from}\"; }}\nfunction __{name}To(): string {{ return \"{to}\"; }}\n")
     }
     table("upper", |c| c.to_uppercase().collect()) + &table("lower", |c| c.to_lowercase().collect())
+}
+
+/// Gives `new Worker(file)` the number of the file.
+struct Starts<'a, 'b> {
+    joiner: &'a mut Joiner<'b>,
+    path: &'a Path,
+    /// What the file calls `Worker`.
+    name: String,
+    error: Option<String>,
+}
+
+impl Starts<'_, '_> {
+    /// The file that `e` names: `new URL("./a.ts", import.meta.url)`,
+    /// `"./a.ts"`, or this file, by `import.meta.url`,
+    /// `import.meta.filename` or `__filename`.
+    fn file(&self, e: &ast::Expr) -> Option<PathBuf> {
+        let meta = |e: &ast::Expr, names: &[&str]| matches!(e, ast::Expr::Member(m) if matches!(&*m.obj, ast::Expr::MetaProp(p) if p.kind == ast::MetaPropKind::ImportMeta) && matches!(&m.prop, ast::MemberProp::Ident(i) if names.contains(&&*i.sym)));
+        let next = |s: &ast::Str| {
+            let s = s.value.to_string_lossy().into_owned();
+            (s.starts_with("./") || s.starts_with("../")).then(|| normal(&self.path.parent().unwrap_or(Path::new("")).join(s)))
+        };
+        match e {
+            ast::Expr::Lit(ast::Lit::Str(s)) => next(s),
+            ast::Expr::Ident(i) if &*i.sym == "__filename" => Some(self.path.to_path_buf()),
+            ast::Expr::New(n) if matches!(&*n.callee, ast::Expr::Ident(i) if &*i.sym == "URL") => match n.args.as_deref()? {
+                [url] if meta(&url.expr, &["url"]) => Some(self.path.to_path_buf()),
+                [file, url] if meta(&url.expr, &["url"]) => match &*file.expr {
+                    ast::Expr::Lit(ast::Lit::Str(s)) => next(s),
+                    _ => None,
+                },
+                _ => None,
+            },
+            e if meta(e, &["filename"]) => Some(self.path.to_path_buf()),
+            _ => None,
+        }
+    }
+}
+
+impl VisitMut for Starts<'_, '_> {
+    fn visit_mut_new_expr(&mut self, n: &mut ast::NewExpr) {
+        n.visit_mut_children_with(self);
+        if !matches!(&*n.callee, ast::Expr::Ident(i) if *i.sym == *self.name) {
+            return;
+        }
+        let span = n.span;
+        let Some(arg) = n.args.as_mut().and_then(|a| a.first_mut()) else { return };
+        let Some(path) = self.file(&arg.expr) else {
+            let e = self.joiner.err::<()>(span, "the file of a `Worker` must be `new URL(\"./file.ts\", import.meta.url)`, a relative path, or `import.meta.filename`");
+            self.error = self.error.take().or(e.err());
+            return;
+        };
+        let known = self.joiner.workers.iter().position(|p| *p == path);
+        // The program's own file may be only in memory.
+        if known.is_none() && path != self.path && (self.joiner.load)(&path).is_none() {
+            let e = self.joiner.err::<()>(span, format!("cannot find `{}`", path.display()));
+            self.error = self.error.take().or(e.err());
+            return;
+        }
+        let k = known.unwrap_or_else(|| {
+            self.joiner.workers.push(path);
+            self.joiner.workers.len() - 1
+        });
+        *arg.expr = ast::Expr::Lit(ast::Lit::Num(ast::Number { span, value: k as f64, raw: None }));
+    }
 }
 
 /// The names of properties.
