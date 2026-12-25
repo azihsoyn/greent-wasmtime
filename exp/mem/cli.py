@@ -1,16 +1,14 @@
 """The greent CLI with GREENT_DENSE_MEMORIES on and off, for one-thread programs whose memory grows."""
 import os, random, statistics as st, subprocess, sys, time
-G, M = sys.argv[1:]
-# From this many MiB, in steps of this many KiB, collapsing finished huge pages or not.
-V = {"main": "", "again": "", "0-2M": "0,2048,0", "4-2M": "4,2048,0", "16-2M": "16,2048,0", "4-512K": "4,512,0", "4-2M-c": "4,2048,1"}
+MAIN, NEW, M = sys.argv[1:]
+V = {"main": MAIN, "again": MAIN, "new": NEW}
 print(subprocess.run("lscpu | grep 'Model name'", shell=True, capture_output=True, text=True).stdout.strip())
 for name in ["hello", "tree", "vec", "map"]:
     r, results = {v: [] for v in V}, set()
-    for _ in range(30):
+    for _ in range(40):
         for v in random.sample(list(r), len(r)):
-            env = {**os.environ, **({"GREENT_AHEAD": V[v]} if V[v] else {})}
             t = time.perf_counter()
-            p = subprocess.Popen([G, M, name], env=env, stdout=subprocess.PIPE, text=True)
+            p = subprocess.Popen([V[v], M, name], stdout=subprocess.PIPE, text=True)
             o = p.stdout.read()
             _, status, u = os.wait4(p.pid, 0)
             t = time.perf_counter() - t
