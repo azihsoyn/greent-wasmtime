@@ -1000,6 +1000,28 @@ Change in time against the change turned off, on GitHub's runners (6 code layout
 - QuickJS ran on 9 N2, 3 V3 and 8 x86_64 runners, Sightglass on 14, 6 and 6. These three are the only Sightglass programs whose machine code changes. "Not measurable": two runs of the same setting differed by more.
 - Why starlingmonkey-markdown is slightly slower on arm64 has not been looked into. StarlingMonkey's compiled file grows by 0.05%.
 
+## An atomic store is an xchg (2026-12-25)
+
+`patches/cranelift-x64-store-xchg.patch`, `GREENT_CRANELIFT_STORE_XCHG` (`=0` turns it off), x86_64 only.
+
+A later load must not overtake one of wasm's atomic stores. Cranelift put an `mfence` after the `mov`, which takes long. One `xchg` stores and keeps the same order, and is what LLVM and GCC use.
+
+This is not only for programs that use threads a lot. Built for `wasm32-wasip1-threads`, wasi-libc's `malloc` and `free` take a lock on every call and release it with an atomic store, also when the program never starts a thread.
+
+Change in time on GitHub's x86_64 runners from having it off (4 Intel, 8 AMD; from start to exit, compiling included):
+
+| | Xeon 6975P-C | EPYC 7763 | EPYC 9V74 | EPYC 9V45 |
+| --- | ---: | ---: | ---: | ---: |
+| Build and sum a tree of a million boxes | −21.8% | −36.6% | −36.9% | −45.7% |
+| Fill a `BTreeMap` with 400,000 strings | −20.1% | −22.5% | −26.7% | −34.9% |
+| Build the tree, then read it in 8 threads | −19.5% | −34.4% | −35.7% | −43.9% |
+| Build trees in 4 threads | −26.2% | −26.8% | −30.4% | −33.7% |
+| Build the tree, built for `wasm32-wasip1` (no threads) | −0.1% | +0.2% | +0.3% | −0.1% |
+| `stress sleepers 10000 30` | −0.2% | 0.0% | −1.0% | −2.0% |
+| `stress spawn 10000` | −3.7% | −1.4% | −1.2% | −0.2% |
+
+The same machine code measured again differed by up to 2.1% in the first five.
+
 ## Short jumps, the place of small loops, and the check on entry (2026-12-25)
 
 x86_64 only. There are four switches, each turned off with `=0`.

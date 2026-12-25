@@ -358,4 +358,7 @@ apply . wasmtime-dense-growth.patch
 # SharedMemory::end_dense_use: a shared memory is dense until its program
 # starts a thread.
 apply . wasmtime-dense-end.patch
+# x86_64: an atomic store is an xchg instead of a mov and an mfence
+# (GREENT_CRANELIFT_STORE_XCHG=0 turns it off).
+apply . cranelift-x64-store-xchg.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
