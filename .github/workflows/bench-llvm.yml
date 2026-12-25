@@ -33,8 +33,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm]
-        n: [1, 2, 3, 4, 5, 6, 7, 8]
+        os: [ubuntu-24.04]
+        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -48,24 +48,21 @@ jobs:
 
       - name: Build
         run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target wasm32-wasip1-threads
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target wasm32-wasip1-threads --target wasm32-wasip1
           rustup default "$RUST_TOOLCHAIN"
           cd greent
           git submodule update --init --depth 1 vendor/wasmtime-src
+          git -C vendor/wasmtime-src apply "$GITHUB_WORKSPACE/exp/xchg.patch"
           cargo build --release --locked
-          cp target/release/greent "$RUNNER_TEMP/main"
-          git -C vendor/wasmtime-src apply "$GITHUB_WORKSPACE/exp/until.patch"
-          git apply "$GITHUB_WORKSPACE/exp/until-src.patch"
-          cargo build --release --locked
-          cp target/release/greent "$RUNNER_TEMP/new"
           # Outside this repository, whose workspace it would otherwise join.
           cp -r guests/stress "$RUNNER_TEMP/stress"
           (cd "$RUNNER_TEMP/stress" && cargo build --release --locked --target wasm32-wasip1-threads)
           rustc -O --target wasm32-wasip1-threads ../exp/mem/mem.rs -o "$RUNNER_TEMP/mem.wasm"
+          rustc -O --target wasm32-wasip1 ../exp/mem/mem.rs -o "$RUNNER_TEMP/mem1.wasm"
 
       - name: Measure
         shell: bash
-        run: python3 exp/mem/cli.py "$RUNNER_TEMP/main" "$RUNNER_TEMP/new" "$RUNNER_TEMP/mem.wasm" "$RUNNER_TEMP"/stress/target/wasm32-wasip1-threads/release/stress.wasm | tee -a "$GITHUB_STEP_SUMMARY"
+        run: python3 exp/mem/cli.py "$PWD/greent/target/release/greent" "$RUNNER_TEMP" "$RUNNER_TEMP"/stress/target/wasm32-wasip1-threads/release/stress.wasm | tee -a "$GITHUB_STEP_SUMMARY"
 
   probe:
     if: inputs.mode == 'profile'

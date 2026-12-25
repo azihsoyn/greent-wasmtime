@@ -1,0 +1,219 @@
+diff --git a/cranelift/codegen/src/isa/x64/lower.isle b/cranelift/codegen/src/isa/x64/lower.isle
+index e47b9833..89b0f1e1 100644
+--- a/cranelift/codegen/src/isa/x64/lower.isle
++++ b/cranelift/codegen/src/isa/x64/lower.isle
+@@ -3685,6 +3685,16 @@
+       (side_effect (side_effect_concat
+        (x64_movrm ty (to_amode flags address (zero_offset)) value)
+        (x64_mfence_zo))))
++;; greent patch (on unless `GREENT_CRANELIFT_STORE_XCHG=0`): `xchg` stores and is
++;; a full barrier, and takes less time than a store and an `mfence`.
++(rule 2 (lower (atomic_store (little_or_native_endian flags)
++                             value @ (value_type (and (fits_in_64 ty) (ty_int _)))
++                             address))
++      (if-let true (store_xchg))
++      (let ((_ Gpr (x64_xchg ty (to_amode flags address (zero_offset)) value)))
++        (output_none)))
++(decl pure store_xchg () bool)
++(extern constructor store_xchg store_xchg)
+ ;; Lower 128-bit `atomic_store` using `cmpxchg16b`.
+ (rule 1 (lower (atomic_store (little_or_native_endian flags) value @ (value_type $I128) address))
+       (if-let true (has_cmpxchg16b))
+diff --git a/cranelift/codegen/src/isa/x64/lower/isle.rs b/cranelift/codegen/src/isa/x64/lower/isle.rs
+index d9816688..975e1b69 100644
+--- a/cranelift/codegen/src/isa/x64/lower/isle.rs
++++ b/cranelift/codegen/src/isa/x64/lower/isle.rs
+@@ -307,6 +307,17 @@ fn mul_lea_enabled() -> bool {
+     true
+ }
+ 
++#[cfg(feature = "std")]
++fn store_xchg_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_STORE_XCHG").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn store_xchg_enabled() -> bool {
++    true
++}
++
+ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
+     fn test_band_enabled(&mut self) -> bool {
+         test_band_enabled()
+@@ -319,6 +330,11 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
+         mask32_enabled()
+     }
+ 
++    /// greent patch: whether an atomic store is an `xchg`.
++    fn store_xchg(&mut self) -> bool {
++        store_xchg_enabled()
++    }
++
+     /// greent patch: `s`, when `c` is `(1 + (1 << s)) << mul_lea_amount(c)`.
+     fn mul_lea_scale(&mut self, c: i32) -> Option<u8> {
+         match c >> self.mul_lea_amount(c) {
+diff --git a/cranelift/filetests/filetests/isa/x64/atomic-store.clif b/cranelift/filetests/filetests/isa/x64/atomic-store.clif
+new file mode 100644
+index 00000000..446ebed6
+--- /dev/null
++++ b/cranelift/filetests/filetests/isa/x64/atomic-store.clif
+@@ -0,0 +1,133 @@
++test compile precise-output
++target x86_64
++
++function %store_i64(i64, i64) {
++block0(v0: i64, v1: i64):
++    atomic_store.i64 v0, v1
++    return
++}
++
++; VCode:
++;   pushq %rbp
++;   movq %rsp, %rbp
++; block0:
++;   xchgq %rdi, (%rsi)
++;   movq %rbp, %rsp
++;   popq %rbp
++;   retq
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   pushq %rbp
++;   movq %rsp, %rbp
++; block1: ; offset 0x4
++;   xchgq %rdi, (%rsi) ; trap: heap_oob
++;   movq %rbp, %rsp
++;   popq %rbp
++;   retq
++
++function %store_i32(i32, i64) {
++block0(v0: i32, v1: i64):
++    atomic_store.i32 v0, v1
++    return
++}
++
++; VCode:
++;   pushq %rbp
++;   movq %rsp, %rbp
++; block0:
++;   xchgl %edi, (%rsi)
++;   movq %rbp, %rsp
++;   popq %rbp
++;   retq
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   pushq %rbp
++;   movq %rsp, %rbp
++; block1: ; offset 0x4
++;   xchgl %edi, (%rsi) ; trap: heap_oob
++;   movq %rbp, %rsp
++;   popq %rbp
++;   retq
++
++function %store_i16(i16, i64) {
++block0(v0: i16, v1: i64):
++    atomic_store.i16 v0, v1
++    return
++}
++
++; VCode:
++;   pushq %rbp
++;   movq %rsp, %rbp
++; block0:
++;   xchgw %di, (%rsi)
++;   movq %rbp, %rsp
++;   popq %rbp
++;   retq
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   pushq %rbp
++;   movq %rsp, %rbp
++; block1: ; offset 0x4
++;   xchgw %di, (%rsi) ; trap: heap_oob
++;   movq %rbp, %rsp
++;   popq %rbp
++;   retq
++
++function %store_i8(i8, i64) {
++block0(v0: i8, v1: i64):
++    atomic_store.i8 v0, v1
++    return
++}
++
++; VCode:
++;   pushq %rbp
++;   movq %rsp, %rbp
++; block0:
++;   xchgb %dil, (%rsi)
++;   movq %rbp, %rsp
++;   popq %rbp
++;   retq
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   pushq %rbp
++;   movq %rsp, %rbp
++; block1: ; offset 0x4
++;   xchgb %dil, (%rsi) ; trap: heap_oob
++;   movq %rbp, %rsp
++;   popq %rbp
++;   retq
++
++;; The value is still needed after the store.
++function %store_and_use(i32, i64) -> i32 {
++block0(v0: i32, v1: i64):
++    atomic_store.i32 v0, v1
++    return v0
++}
++
++; VCode:
++;   pushq %rbp
++;   movq %rsp, %rbp
++; block0:
++;   movq %rdi, %r8
++;   xchgl %r8d, (%rsi)
++;   movq %rdi, %rax
++;   movq %rbp, %rsp
++;   popq %rbp
++;   retq
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   pushq %rbp
++;   movq %rsp, %rbp
++; block1: ; offset 0x4
++;   movq %rdi, %r8
++;   xchgl %r8d, (%rsi) ; trap: heap_oob
++;   movq %rdi, %rax
++;   movq %rbp, %rsp
++;   popq %rbp
++;   retq
++
+diff --git a/cranelift/filetests/filetests/runtests/atomic-store-narrow.clif b/cranelift/filetests/filetests/runtests/atomic-store-narrow.clif
+new file mode 100644
+index 00000000..9c7c6d2d
+--- /dev/null
++++ b/cranelift/filetests/filetests/runtests/atomic-store-narrow.clif
+@@ -0,0 +1,19 @@
++test interpret
++test run
++target x86_64
++target aarch64
++
++; Each store writes its own bytes only, and keeps the value it wrote.
++function %store(i64, i64) -> i64, i64 {
++    ss0 = explicit_slot 8
++
++block0(v0: i64, v1: i64):
++    v2 = stack_addr.i64 ss0
++    atomic_store.i64 v0, v2
++    v3 = ireduce.i16 v1
++    atomic_store.i16 v3, v2
++    v4 = load.i64 v2
++    v5 = uextend.i64 v3
++    return v4, v5
++}
++; run: %store(0x1122334455667788, 0xaaaaaaaaaaaa9999) == [0x1122334455669999, 0x9999]
