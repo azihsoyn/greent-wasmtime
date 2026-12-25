@@ -234,6 +234,25 @@ impl<'a> Compiler<'a> {
         Ok(out)
     }
 
+    /// Turns arguments of any type into numbers: `Number(x)` for each `x`.
+    pub(super) fn to_numbers(&mut self, func: &mut Func, args: &mut [ast::ExprOrSpread]) -> R<()> {
+        let simple = |e: &ast::Expr| matches!(strip(e), ast::Expr::Bin(_) | ast::Expr::Unary(_) | ast::Expr::Update(_) | ast::Expr::Lit(ast::Lit::Num(_)));
+        for a in args.iter_mut().filter(|a| !simple(&a.expr)) {
+            let span = a.span();
+            let to = match a.spread {
+                None => "Number",
+                Some(_) => match self.type_aside(func, &a.expr)? {
+                    Ty::Arr(k) if self.elem(k).numeric() => continue,
+                    _ => "__numbers",
+                },
+            };
+            let number = ast::Callee::Expr(Box::new(ast::Expr::Ident(ast::Ident::new_no_ctxt(to.into(), span))));
+            let given = vec![ast::ExprOrSpread { spread: None, expr: a.expr.clone() }];
+            a.expr = Box::new(ast::Expr::Call(ast::CallExpr { span, callee: number, args: given, ..Default::default() }));
+        }
+        Ok(())
+    }
+
     /// `Math.f(...)`, `Number.f(...)` and so on, `f(...)`, `Number(x)`: the
     /// library's `__Math_f`, `__Number_f` and `__f`.
     pub(super) fn static_call(&mut self, func: &mut Func, c: &ast::CallExpr) -> R<Option<Ty>> {
@@ -317,8 +336,22 @@ impl<'a> Compiler<'a> {
         if !self.fns.contains_key(&name) && !self.generics.contains_key(&name) {
             return Ok(None);
         }
+        let mut args = c.args.clone();
+        // JavaScript gives these any value.
+        if self.loose_arrays(func) && (name.starts_with("__Math_") || matches!(&*name, "__isNaN" | "__isFinite")) {
+            self.to_numbers(func, &mut args)?;
+        } else if self.loose_arrays(func) && name.starts_with("__Number_is") && matches!(&args[..], [a] if a.spread.is_none()) {
+            // Only numbers are what these ask for.
+            let ty = self.type_aside(func, &args[0].expr)?;
+            if !matches!(ty, Ty::Num | Ty::Int) {
+                let unknown = self.unknown();
+                let got = self.expr(func, &args[0].expr)?;
+                self.coerce(func, c.span, unknown, got)?;
+                return self.library_call(func, c.span, "__numberIs", unknown, vec![arg(super::records::text(&name["__Number_is".len()..], c.span))], None).map(Some);
+            }
+        }
         let callee = ast::Expr::Ident(ast::Ident::new_no_ctxt(name.into(), callee.span()));
-        self.call(func, &ast::CallExpr { callee: ast::Callee::Expr(Box::new(callee)), ..c.clone() }).map(Some)
+        self.call(func, &ast::CallExpr { callee: ast::Callee::Expr(Box::new(callee)), args, ..c.clone() }).map(Some)
     }
 
     /// Turns the value of type `ty` on the stack into a number, as `Number(v)`.

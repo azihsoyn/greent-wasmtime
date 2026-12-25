@@ -412,7 +412,7 @@ impl<'a> Compiler<'a> {
         let stmts = vec![ast::Stmt::Decl(ast::Decl::Var(v)), (*f.body).clone()];
         let body = Box::new(ast::Stmt::Block(ast::BlockStmt { span, stmts, ..Default::default() }));
         let mut s = ast::Stmt::While(ast::WhileStmt { span, test: method("__more"), body });
-        if matches!(got, Ty::Obj(c) if matches!(&self.classes[c].generic, Some((g, _)) if matches!(g.as_str(), "Generator" | "__Iterator" | "__Protocol"))) {
+        if matches!(got, Ty::Obj(c) if self.classes[c].name == "__Each" || matches!(&self.classes[c].generic, Some((g, _)) if matches!(g.as_str(), "Generator" | "__Iterator" | "__Protocol"))) {
             // A generator that is left early runs its `finally`s.
             let close = ast::Stmt::Expr(ast::ExprStmt { span, expr: method("__close") });
             let of = |s| ast::BlockStmt { span, stmts: vec![s], ..Default::default() };
@@ -454,7 +454,7 @@ impl<'a> Compiler<'a> {
             }
         }
         if self.is_unknown(ty) {
-            ty = self.library_call(func, f.right.span(), "__itemsOf", ty, Vec::new(), None)?;
+            ty = self.library_call(func, f.right.span(), "__each", ty, Vec::new(), None)?;
         }
         if suspending {
             // An iterator keeps the place by itself.

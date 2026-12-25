@@ -833,7 +833,7 @@ impl<'a> Compiler<'a> {
             if super::leaves_int(*want, got) {
                 self.spec.num_params.insert((key.clone(), i));
             }
-            self.coerce(func, a.span(), *want, got)?;
+            self.pass(func, a.span(), *want, got)?;
         }
         Ok(())
     }
@@ -1284,6 +1284,12 @@ impl<'a> Compiler<'a> {
             if name == "length" && self.is_tuple(c) {
                 func.emit("drop");
                 return Ok(Self::number(func, self.classes[c].fields.len() as f64));
+            }
+            if self.loose_arrays(func) && self.classes[c].methods.contains_key(&name) {
+                let ty = self.method_value(func, m.span, c, &name)?;
+                let unknown = self.unknown();
+                self.coerce(func, m.span, unknown, ty)?;
+                return Ok(unknown);
             }
             return self.err(m.prop.span(), format!("`{}` has no field `{name}`", self.classes[c].shown));
         }

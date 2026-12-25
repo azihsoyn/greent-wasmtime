@@ -173,13 +173,25 @@ impl<'a> Compiler<'a> {
                 return r;
             }
         }
+        // In JavaScript the result can have another type than the elements.
+        let other = match (method, &args[..]) {
+            ("reduce", [f]) if self.loose_arrays(func) => match strip(&f.expr) {
+                ast::Expr::Arrow(a) => match a.params.first() {
+                    Some(p) => self.binding(p)?.1.is_some_and(|t| t != elem && !(t.numeric() && elem.numeric())),
+                    None => false,
+                },
+                _ => false,
+            },
+            _ => false,
+        };
         let name = match (method, args.len()) {
+            ("reduce", 1) if other => "__array_reduceAs".to_string(),
             ("reduce", 1) => "__array_reduce1".to_string(),
             ("sort", 0) => "__array_sort0".to_string(),
             ("toSorted", 0) => "__array_toSorted0".to_string(),
             _ => format!("__array_{method}"),
         };
-        if !self.generics.contains_key(&name) || matches!(method, "make" | "setLength" | "reduce1" | "sort0" | "toSorted0" | "filterAs") {
+        if !self.generics.contains_key(&name) || matches!(method, "make" | "setLength" | "reduce1" | "reduceAs" | "sort0" | "toSorted0" | "filterAs") {
             return self.err(c.span, format!("{} has no method `{method}` yet", self.tn(ty)));
         }
         let ret = self.library_call(func, c.span, &name, ty, args.clone(), c.type_args.as_deref())?;

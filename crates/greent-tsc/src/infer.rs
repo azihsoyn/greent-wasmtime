@@ -1174,6 +1174,17 @@ impl Infer {
                 }
                 of.clone()
             }
+            "reduce" | "reduceRight" if sets.len() == 2 || (sets.len() == 1 && name == "reduce") => {
+                // What the function gives comes back in.
+                let mut acc = sets.get(1).cloned().unwrap_or_else(|| element.clone());
+                for f in sets[0].fns.clone() {
+                    let r = self.result(f);
+                    self.union(&mut acc, &r);
+                }
+                let r = calls(self, &[acc.clone(), element, just(NUM), of.clone()])?;
+                self.union(&mut acc, &r);
+                acc
+            }
             "map" if sets.len() == 1 => {
                 let r = calls(self, &each)?;
                 self.made(map_at(m), &r)
@@ -2062,17 +2073,39 @@ impl Visit for Names {
 }
 
 /// The patterns of `var` in a function, but not in functions inside, and
-/// whether each is in a statement that may not run.
+/// whether each is in a statement that may not run, or used before it.
 #[derive(Default)]
 pub(super) struct Vars {
     pub(super) found: Vec<(ast::Pat, bool)>,
     depth: usize,
+    used: Mentions,
+}
+
+/// The names in expressions, but not in functions inside.
+#[derive(Default)]
+struct Mentions(HashSet<String>);
+
+impl Visit for Mentions {
+    fn visit_ident(&mut self, i: &ast::Ident) {
+        if !self.0.contains(&*i.sym) {
+            self.0.insert(i.sym.to_string());
+        }
+    }
+    fn visit_function(&mut self, _: &ast::Function) {}
+    fn visit_arrow_expr(&mut self, _: &ast::ArrowExpr) {}
+    fn visit_class(&mut self, _: &ast::Class) {}
 }
 
 impl Visit for Vars {
     fn visit_var_decl(&mut self, v: &ast::VarDecl) {
-        if v.kind == ast::VarDeclKind::Var {
-            self.found.extend(v.decls.iter().map(|d| (d.name.clone(), self.depth > 1)));
+        for d in &v.decls {
+            d.init.visit_with(self);
+            if v.kind == ast::VarDeclKind::Var {
+                let mut names = Names::default();
+                d.name.visit_with(&mut names);
+                let used = names.0.iter().any(|i| self.used.0.contains(&*i.sym));
+                self.found.push((d.name.clone(), self.depth > 1 || used));
+            }
         }
     }
     fn visit_stmt(&mut self, s: &ast::Stmt) {
@@ -2090,7 +2123,9 @@ impl Visit for Vars {
         f.visit_children_with(self);
         self.depth -= 1;
     }
-    fn visit_expr(&mut self, _: &ast::Expr) {}
+    fn visit_expr(&mut self, e: &ast::Expr) {
+        e.visit_with(&mut self.used);
+    }
     fn visit_function(&mut self, _: &ast::Function) {}
     fn visit_class(&mut self, _: &ast::Class) {}
 }

@@ -312,6 +312,36 @@ impl<'a> Compiler<'a> {
         func.scopes.last_mut().unwrap().insert(name.to_string(), (wasm, ty, Slot::Boxed(b)));
     }
 
+    /// Method `name` of the `c` on the stack as a value: `(a) => it.name(a)`.
+    pub(super) fn method_value(&mut self, func: &mut Func, span: Span, c: usize, name: &str) -> R<Ty> {
+        let sig = self.classes[c].methods[name].0.clone();
+        let id = |n: String| ast::Ident::new_no_ctxt(n.into(), span);
+        let this = format!("%self{}", func.label_ids);
+        func.label_ids += 1;
+        func.captured.insert(this.clone());
+        func.scopes.push(Default::default());
+        self.bind_local(func, &this, Ty::Obj(c));
+        let last = sig.params.len().saturating_sub(1);
+        let (mut params, mut args) = (Vec::new(), Vec::new());
+        for i in 0..sig.params.len() {
+            let p = id(format!("%p{i}"));
+            let rest = (sig.rest && i == last).then_some(span);
+            args.push(ast::ExprOrSpread { spread: rest, expr: Box::new(ast::Expr::Ident(p.clone())) });
+            params.push(match rest {
+                Some(_) => ast::Pat::Rest(ast::RestPat { span, dot3_token: span, arg: Box::new(ast::Pat::Ident(p.into())), type_ann: None }),
+                None => ast::Pat::Ident(p.into()),
+            });
+        }
+        let prop = ast::MemberProp::Ident(ast::IdentName::new(name.into(), span));
+        let callee = Box::new(ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(ast::Expr::Ident(id(this))), prop }));
+        let call = ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(callee), args, ..Default::default() });
+        let body = Box::new(ast::ArrowFunctionBody::Expr(Box::new(call)));
+        let hint = self.fn_type(sig);
+        let ty = self.closure(func, &ast::Expr::Arrow(ast::ArrowExpr { span, params, body, ..Default::default() }), Some(hint));
+        func.scopes.pop();
+        ty
+    }
+
     /// Stores the value on the stack in the cell in local `cell`.
     pub(super) fn set_boxed(&self, func: &mut Func, cell: &str, b: usize, keep: bool) {
         let ty = self.boxes.borrow()[b];
@@ -621,7 +651,7 @@ impl<'a> Compiler<'a> {
                 return self.err(a.span(), "only an array literal or a tuple can be spread into these parameters");
             }
             let got = self.expr_hint(func, &a.expr, Some(*want))?;
-            self.coerce(func, a.span(), *want, got)?;
+            self.pass(func, a.span(), *want, got)?;
         }
         func.emit(&format!("local.get {t}\nstruct.get $FN{f} 0\ncall_indirect $fns (type $FT{f})"));
         self.impure(func);
