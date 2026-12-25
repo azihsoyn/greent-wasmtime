@@ -606,25 +606,44 @@ function __collect<T>(it: __Iterator<T>): T[] {
 // The keys of a Map or Set in the order they were added, and a hash index
 // into them. A removed key stays, with hash -1, until the table is replaced
 // by one without holes; iterators then follow `next`.
+// `__Inspector` and others read `keys`, `hashes` and `size` by their places.
 class __Table<K> {
   keys: K[] = [];
-  hashes: number[] = [];
-  index: number[];
-  mask: number;
+  // The hashes of the keys, or -1 for one that was deleted.
+  hashes: __I32;
+  // How many keys there are, with the deleted ones.
+  used: number = 0;
+  // The numbers of the keys, from 1, by their hashes; none for a table with
+  // so few that looking at all hashes is faster.
+  index: __I32 | null = null;
   size: number = 0;
+  mask: number;
   next: __Table<K> | null = null;
   cleared: boolean = false;
-  constructor(capacity: number) {
-    this.index = new Array<number>(capacity);
-    this.mask = capacity - 1;
+  // `room`: a power of two, for that many keys.
+  constructor(room: number) {
+    this.hashes = __I32(room);
+    this.mask = (room * 2 - 1) | 0;
+    if (room > 8) this.index = __I32(room * 2);
   }
   find(key: K, hash: number): number {
-    const index = this.index, hashes = this.hashes, keys = this.keys, mask = this.mask;
-    let i = hash & mask;
+    const index = this.index, hashes = this.hashes, keys = this.keys, h = hash | 0;
+    if (index === null) {
+      const n = this.used;
+      for (let e = 0; e < n; e++) {
+        if (hashes[e] === h) {
+          const k = keys[e];
+          if (k === key || (k !== k && key !== key)) return e;
+        }
+      }
+      return -1;
+    }
+    const mask = this.mask;
+    let i = h & mask;
     while (true) {
-      const e = index[i] - 1;
+      const e = (index[i] - 1) | 0;
       if (e < 0) return -1;
-      if (hashes[e] === hash) {
+      if (hashes[e] === h) {
         const k = keys[e];
         if (k === key || (k !== k && key !== key)) return e;
       }
@@ -632,22 +651,25 @@ class __Table<K> {
     }
   }
   add(key: K, hash: number): void {
-    const index = this.index, mask = this.mask;
+    const index = this.index, at = this.used;
     this.keys.push(key);
-    this.hashes.push(hash);
+    this.hashes[at] = hash;
+    this.used = (at + 1) | 0;
+    this.size++;
+    if (index === null) return;
+    const mask = this.mask;
     let i = hash & mask;
     while (index[i] !== 0) i = (i + 1) & mask;
-    index[i] = this.keys.length;
-    this.size++;
+    index[i] = at + 1;
   }
-  full(): boolean { return this.keys.length * 2 >= this.index.length; }
+  full(): boolean { return this.used === this.hashes.length; }
   // A table with room for more, without the holes.
   packed(): __Table<K> {
-    let capacity = 8;
-    while (capacity < this.size * 4) capacity *= 2;
-    const to = new __Table<K>(capacity);
-    const keys = this.keys, hashes = this.hashes;
-    for (let i = 0; i < keys.length; i++) if (hashes[i] >= 0) to.add(keys[i], hashes[i]);
+    let room = 8;
+    while (room < this.size * 2) room *= 2;
+    const to = new __Table<K>(room);
+    const keys = this.keys, hashes = this.hashes, n = this.used;
+    for (let i = 0; i < n; i++) if (hashes[i] >= 0) to.add(keys[i], hashes[i]);
     this.next = to;
     return to;
   }
@@ -672,10 +694,10 @@ class __TableIterator<K, T> extends __Iterator<T> {
       this.table = n;
       t = n;
     }
-    const hashes = t.hashes;
+    const hashes = t.hashes, n = t.used;
     let i = this.at;
-    while (i < hashes.length && hashes[i] < 0) i++;
-    if (i >= hashes.length) { this.at = i; return false; }
+    while (i < n && hashes[i] < 0) i++;
+    if (i >= n) { this.at = i; return false; }
     this.at = i + 1;
     return true;
   }

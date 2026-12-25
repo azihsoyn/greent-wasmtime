@@ -1244,3 +1244,10 @@ fn js_programs_match_node() {
         run_file(name, "js");
     }
 }
+
+/// Sums of int32s inside bitwise operators, and tables of `Map` and `Set`
+/// around the size at which they get an index.
+#[test]
+fn int_sums_match_node() {
+    run_file("int-sums", "ts");
+}

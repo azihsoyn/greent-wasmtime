@@ -1053,12 +1053,16 @@ const EXTRA: &[(&str, &[&str], &str)] = &[
     ("$u_eq", &[], r#"
 ;; `===` of what two unions hold: numbers and strings by value.
 (func $u_eq (param $a anyref) (param $b anyref) (result i32)
+  (if (ref.eq (ref.cast eqref (local.get $a)) (ref.cast eqref (local.get $b)))
+    (then (return (if (result i32) (ref.test (ref $Num) (local.get $a))
+      (then (f64.eq (struct.get $Num 0 (ref.cast (ref $Num) (local.get $a))) (struct.get $Num 0 (ref.cast (ref $Num) (local.get $a)))))
+      (else (i32.const 1))))))
   (if (i32.and (ref.test (ref $Num) (local.get $a)) (ref.test (ref $Num) (local.get $b)))
     (then (return (f64.eq (struct.get $Num 0 (ref.cast (ref $Num) (local.get $a)))
                           (struct.get $Num 0 (ref.cast (ref $Num) (local.get $b)))))))
   (if (i32.and (ref.test (ref $S) (local.get $a)) (ref.test (ref $S) (local.get $b)))
     (then (return (call $str_eq (ref.cast (ref $S) (local.get $a)) (ref.cast (ref $S) (local.get $b))))))
-  (ref.eq (ref.cast eqref (local.get $a)) (ref.cast eqref (local.get $b))))
+  (i32.const 0))
 "#),
     ("$u_truthy", &[], r#"
 ;; JavaScript's truthiness of what a union holds.

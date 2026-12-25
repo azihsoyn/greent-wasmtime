@@ -150,7 +150,7 @@ impl<'a> Compiler<'a> {
         }
         grows.for_each(|t| none(out, &t));
         let mask = self.class_number().replace('\n', " ");
-        let _ = writeln!(out, "(if (ref.test (ref $O) (local.get $v)) (then (return (struct.get $O 0 (ref.cast (ref $O) (local.get $v))){mask})))\n(i32.const -1))");
+        let _ = writeln!(out, "(block $no (result anyref) (return (struct.get $O 0 (br_on_cast_fail $no anyref (ref $O) (local.get $v))){mask}))\ndrop\n(i32.const -1))");
     }
 
     pub(super) fn view_funcs(&mut self) -> String {
@@ -312,6 +312,10 @@ impl<'a> Compiler<'a> {
             }
             let to = unions::to_union_code(self.elem(a)).replace('\n', " ");
             let _ = writeln!(out, "(if (ref.test (ref {t}) (local.get $v)) (then {items} local.get $i array.get $A{a} {to} return))");
+        }
+        if self.stores.get() {
+            // The hashes of a `Map` or `Set`.
+            out.push_str("(if (ref.test (ref $A2) (local.get $v)) (then (return (struct.new $Num (f64.convert_i32_s (array.get $A2 (ref.cast (ref $A2) (local.get $v)) (local.get $i)))))))\n");
         }
         out.push_str(id);
         Self::by_number(&mut out, count, "(local.get $id)", &mut |c| {
