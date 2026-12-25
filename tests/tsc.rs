@@ -775,6 +775,12 @@ fn js_tagged_matches_node() {
     run_file("js-tagged", "js");
 }
 
+/// JavaScript: spreads in object literals.
+#[test]
+fn js_spread_matches_node() {
+    run_file("js-spread", "js");
+}
+
 /// JavaScript: patterns, and objects in classes, arrays and functions.
 #[test]
 fn js_patterns_matches_node() {

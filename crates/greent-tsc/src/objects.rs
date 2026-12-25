@@ -10,7 +10,7 @@
 //! through functions that look at the class index. As in TypeScript, two
 //! types match by their fields and methods, whatever their names.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use swc_common::{Span, Spanned};
@@ -927,11 +927,34 @@ impl<'a> Compiler<'a> {
         // are stored once it is there.
         let mut values: Vec<Option<String>> = vec![None; n + 1];
         let mut methods = Vec::new();
+        // What a later property or spread stores over does not have the type
+        // of the field in JavaScript.
+        let mut over: Vec<HashSet<String>> = vec![HashSet::new()];
+        for p in o.props.iter().skip(1).rev() {
+            let mut names = over.last().expect("it starts with one").clone();
+            match p {
+                _ if !self.loose_arrays(func) => {}
+                ast::PropOrSpread::Prop(p) => names.extend(match &**p {
+                    ast::Prop::Shorthand(i) => Some(i.sym.to_string()),
+                    ast::Prop::KeyValue(kv) => prop_name(&kv.key),
+                    _ => None,
+                }),
+                ast::PropOrSpread::Spread(s) => {
+                    if let Ty::Obj(c) = self.type_aside(func, &s.expr)? {
+                        if self.classes[c].name.starts_with(super::infer::SHAPE) {
+                            names.extend(self.classes[c].fields.iter().map(|f| f.0.clone()));
+                        }
+                    }
+                }
+            }
+            over.push(names);
+        }
         for p in &o.props {
+            let over = over.pop().expect("one for each");
             let p = match p {
                 ast::PropOrSpread::Prop(p) => p,
                 ast::PropOrSpread::Spread(s) => {
-                    self.spread_fields(func, id, &s.expr, &mut values)?;
+                    self.spread_fields(func, id, &s.expr, &mut values, &over)?;
                     continue;
                 }
             };
@@ -947,6 +970,12 @@ impl<'a> Compiler<'a> {
             let Some((idx, ty)) = self.field(id, &name) else {
                 return self.err(p.span(), format!("`{}` has no field `{name}`", self.classes[id].shown));
             };
+            if over.contains(&name) {
+                if self.expr(func, &value)? != Ty::Void {
+                    func.emit("drop");
+                }
+                continue;
+            }
             if matches!(&**p, ast::Prop::Method(_)) {
                 values[idx] = None;
                 methods.push((idx, value));
@@ -1022,7 +1051,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// `...e` in a literal of type `id`: the fields that both have.
-    fn spread_fields(&mut self, func: &mut Func, id: usize, e: &ast::Expr, values: &mut [Option<String>]) -> R<()> {
+    fn spread_fields(&mut self, func: &mut Func, id: usize, e: &ast::Expr, values: &mut [Option<String>], over: &HashSet<String>) -> R<()> {
         let got = self.expr(func, e)?;
         let Ty::Obj(c) = got else {
             return self.err(e.span(), format!("{} cannot be spread into an object yet", self.tn(got)));
@@ -1036,7 +1065,7 @@ impl<'a> Compiler<'a> {
         let obj = func.temp(got);
         func.emit(&format!("local.set {obj}"));
         for (k, (name, t)) in self.classes[c].fields.clone().into_iter().enumerate() {
-            let Some((idx, want)) = self.field(id, &name) else { continue };
+            let Some((idx, want)) = self.field(id, &name).filter(|_| !over.contains(&name)) else { continue };
             func.emit(&format!("local.get {obj}\n{}", self.get_field(c, k + 1)));
             let x = func.temp(want);
             let t = if t == Ty::Opt {
@@ -1045,7 +1074,9 @@ impl<'a> Compiler<'a> {
             } else {
                 t
             };
-            if self.takes_undefined(t) {
+            // An object literal of JavaScript has all of its fields.
+            let there = self.classes[c].name.starts_with(super::infer::SHAPE);
+            if self.takes_undefined(t) && !there {
                 // A field that is not there leaves what was.
                 let v = func.temp(t);
                 func.emit(&format!("local.tee {v}\nref.test (ref $Und)\nif (result {})", self.wt(want)));

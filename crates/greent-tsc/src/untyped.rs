@@ -810,7 +810,8 @@ impl VisitMut for Types {
             // get more, and other, members.
             // A function that calls itself by the name needs its type first.
             let grows = match d.init.as_deref() {
-                None | Some(ast::Expr::Object(_) | ast::Expr::Array(_)) => true,
+                None | Some(ast::Expr::Object(_) | ast::Expr::Array(_) | ast::Expr::Lit(ast::Lit::Null(_))) => true,
+                Some(ast::Expr::Ident(i)) if &*i.sym == "undefined" => true,
                 Some(f @ (ast::Expr::Arrow(_) | ast::Expr::Fn(_))) => {
                     let mut uses = Uses { name: &i.id.sym, found: false };
                     f.visit_with(&mut uses);
