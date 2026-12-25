@@ -1327,6 +1327,7 @@ function __valueToNumber(x: unknown): number {
 
 function __plus(a: unknown, b: unknown): unknown {
   if (typeof a === "number" && typeof b === "number") return a + b;
+  if (typeof a === "string" && typeof b === "string") return a + b;
   //% const p = __primitive(a, "default"), q = __primitive(b, "default"); if (__kind(p) !== __kind(a) || __kind(q) !== __kind(b)) return __plus(p, q);
   //%n if (a instanceof __BigInt || b instanceof __BigInt) return typeof a === "string" || typeof b === "string" || __joins(a) || __joins(b) ? __text(a) + __text(b) : __bigBinary(a, b, 0);
   if (typeof a === "string" || typeof b === "string" || __kind(a) >= 5 || __kind(b) >= 5) return __text(a) + __text(b);
@@ -2934,6 +2935,9 @@ type TemplateStringsArray = string[];
 
 // --- Records: `Record<string, V>` and `{ [k: string]: V }`.
 
+// Where the names were that a program reads, by a number for each name: most
+// objects with a name have it in the same place.
+const __near: __I32 = __I32(1024);
 class __Record<V> {
   // A record of up to 8 keys is two arrays; a larger one is a `Map`.
   // `__pairs` reads these three fields by their numbers, and `console.log`
@@ -2964,6 +2968,25 @@ class __Record<V> {
     const i = this.__at(key);
     return i < 0 ? undefined : this.__items[i];
   }
+  // The same for a name in the program, with its number.
+  __getNear(key: string, name: number): V | undefined {
+    //%p if (this.__special) return this.__read(key, this) as V | undefined;
+    const map = this.__map, at = __near[name];
+    if (map === null) {
+      const names = this.__names;
+      if (at < names.length && names[at] === key) return this.__items[at];
+      const i = this.__at(key);
+      if (i < 0) return undefined;
+      __near[name] = i;
+      return this.__items[i];
+    }
+    const table = map.__table;
+    if (at < table.used && table.hashes[at] >= 0 && table.keys[at] === key) return map.__items[at];
+    const e = table.find(key, __hash(key));
+    if (e < 0) return undefined;
+    __near[name] = e;
+    return map.__items[e];
+  }
   __put(key: string, value: V): V {
     //%p const d = this.__defined(key);
     //%p if (d !== null) { if (this.__setter(key, this, value)) return value; if (!d.__free) throw new TypeError("Cannot assign to read only property '" + key + "' of object '#<Object>'"); d.__v = value; return value; }
@@ -2973,9 +2996,12 @@ class __Record<V> {
     if (i >= 0) { this.__items[i] = value; return value; }
     const names = this.__names, items = this.__items;
     if (names.length < 8) { names.push(key); items.push(value); return value; }
-    const all = new Map<string, V>();
-    for (let k = 0; k < names.length; k++) all.set(names[k], items[k]);
-    all.set(key, value);
+    const all = new Map<string, V>(), table = new __Table<string>(16);
+    for (let k = 0; k < names.length; k++) table.add(names[k], __hash(names[k]));
+    table.add(key, __hash(key));
+    items.push(value);
+    all.__table = table;
+    all.__items = items;
     this.__map = all;
     this.__names = [];
     this.__items = [];
@@ -3490,16 +3516,11 @@ function __setNamed(x: unknown, key: string, a: unknown[]): unknown {
   throw new TypeError("cannot add property " + key + ": the object has only those of its type");
 }
 //%g // The properties that an object has besides those of its class.
-//%g function __moreOf(x: unknown): Record<string, unknown> | undefined {
-//%g   if (__kind(x) === 7) for (let i = 0, n = __size(x); i < n; i++) if (__slotAt(x, i) === "__more") {
-//%g     const more = __valueAt(x, i);
-//%g     return more === undefined ? undefined : more as Record<string, unknown>;
-//%g   }
-//%g   return undefined;
-//%g }
+//%g function __moreOf(x: unknown): Record<string, unknown> | undefined { const more = __tableOf(x); return more === undefined ? undefined : more as Record<string, unknown>; }
 //%g function __tableGet(more: Record<string, unknown> | undefined, key: string): unknown { return more === undefined ? undefined : more.__get(key); }
 //%g // A method of an object that a program replaces in some.
 //%g function __methodNow(x: unknown, key: string): unknown { return __tableGet(__moreOf(x), key); }
+//%g function __tableNear(more: Record<string, unknown> | undefined, key: string, name: number): unknown { return more === undefined ? undefined : more.__getNear(key, name); }
 //%g function __tablePut(more: Record<string, unknown> | undefined, key: string, v: unknown): boolean {
 //%g   if (more === undefined) return false;
 //%g   more.__put(key, v);

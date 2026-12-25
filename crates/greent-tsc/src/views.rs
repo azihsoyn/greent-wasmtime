@@ -85,6 +85,9 @@ impl<'a> Compiler<'a> {
             // Of field `i`: 1 if it is a getter, 2 if it is also a setter, 0 else.
             "__accessorAt" => ("$v_accessor", Ty::Int),
             "__valueAt" => ("$v_value", self.unknown()),
+            // The table of its class for other properties (`grown.rs`), or
+            // `undefined`.
+            "__tableOf" => ("$v_table", self.unknown()),
             // Itself if it is an array of values of any type, or null.
             "__plainList" => ("$v_plain", { let any = self.unknown(); self.array(any) }),
             // What its own `toString()` gives, or null.
@@ -272,6 +275,17 @@ impl<'a> Compiler<'a> {
         out.push_str(OBJECT);
         Self::by_number(&mut out, count, "(local.get $id)", &mut |c| format!("(return (i32.const {}))", self.classes[c].fields.len()));
         out.push_str("))\n(i32.const 0))\n");
+
+        let tables: Vec<Option<usize>> = (0..count).map(|c| self.field(c, super::grown::MORE).map(|f| f.0)).collect();
+        out.push_str("(func $v_table (param $v anyref) (result anyref)\n(local $id i32)\n");
+        if tables.iter().any(|t| t.is_some()) {
+            out.push_str(id);
+            Self::by_number(&mut out, count, "(local.get $id)", &mut |c| match tables[c] {
+                Some(i) => format!("(return ({} (ref.cast (ref ${}) (local.get $v))))", self.get_field(c, i), self.cname(c)),
+                None => String::new(),
+            });
+        }
+        out.push_str("(global.get $undef))\n");
 
         // The name of field `i`; "" if it is not there (an optional one).
         out.push_str("(func $v_key (param $v anyref) (param $i i32) (result (ref null $S))\n(local $id i32) (local $all i32)\n");
