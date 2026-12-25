@@ -685,7 +685,7 @@ impl<'a> Compiler<'a> {
                     let callee = format!("{}{}", self.convert(ty, Ty::Fn(g)), self.convert(Ty::Fn(g), Ty::Fn(f)));
                     let t = format!("$fn{f}");
                     if !locals.contains(&format!("(local {t} ")) {
-                        let _ = writeln!(locals, "(local {t} (ref null $FN{f}))");
+                        let _ = writeln!(locals, "(local {t} (ref null $CL))");
                     }
                     let mut s = format!("{obj}struct.get ${cn} {idx}\n{callee}local.tee {t}\n");
                     for i in 0..params.len() {
@@ -695,7 +695,7 @@ impl<'a> Compiler<'a> {
                         self.wanted.borrow_mut().insert("__giveThis".into());
                         let _ = writeln!(s, "local.get {t}\nlocal.get $o\ncall $f___giveThis");
                     }
-                    let _ = writeln!(s, "local.get {t}\nstruct.get $FN{f} 0\ncall_indirect $fns (type $FT{f})");
+                    let _ = writeln!(s, "local.get {t}\nstruct.get $CL 0\ncall_indirect $fns (type $FT{f})");
                     return Ok(s);
                 }
                 let Some((sig, d)) = self.classes[id].methods.get(&name).cloned() else {

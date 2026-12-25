@@ -495,9 +495,9 @@ impl<'a> Compiler<'a> {
         func.captured.insert(v.clone());
         self.bind_local(func, &v, unknown);
         self.expr(func, &ident(&v))?;
-        func.emit(&format!("ref.test (ref $FN{f})\nif (result (ref null $FN{f}))"));
+        func.emit(&format!("i32.const {f}\ncall $fn_is\nif (result (ref null $CL))"));
         self.expr(func, &ident(&v))?;
-        func.emit(&format!("ref.cast (ref $FN{f})\nelse"));
+        func.emit("ref.cast (ref $CL)\nelse");
         let names: Vec<String> = (0..sig.params.len()).map(|i| format!("%p{n}_{i}")).collect();
         let mut params: Vec<ast::Pat> = names.iter().map(|p| ast::Pat::Ident(ast::Ident::new_no_ctxt(p.as_str().into(), DUMMY_SP).into())).collect();
         let mut elems: Vec<_> = names.iter().map(|p| Some(arg(ident(p)))).collect();
@@ -690,7 +690,7 @@ impl<'a> Compiler<'a> {
                 }
                 Some((_, sig)) if sig.infer => func.emit("unreachable"),
                 Some((f, sig)) => {
-                    func.emit(&format!("local.get $p_x\nref.cast (ref null $FN{f})"));
+                    func.emit("local.get $p_x\nref.cast (ref null $CL)");
                     self.bind_local(&mut func, "%f", Ty::Fn(f));
                     let args = self.piece_args(&mut func, &sig, sig.params.len())?;
                     let ty = self.call(&mut func, &call(ident("%f"), args))?;
@@ -1040,15 +1040,13 @@ impl<'a> Compiler<'a> {
         }
         for n in &d.calls {
             let _ = writeln!(out, "(func $v_call_{n} (param $x anyref){} (result anyref)", params(*n));
-            // Functions without types of their own first, which are the most.
-            let mut all: Vec<usize> = d.calls_made.iter().filter(|c| c.0 == *n).filter_map(|c| c.1).collect();
-            all.sort_by_key(|f| {
-                let sig = self.sig_of(*f);
-                !(self.is_unknown(sig.ret) || sig.ret == Ty::Void) || !sig.params.iter().all(|t| self.is_unknown(*t))
-            });
             let pass = passed(*n).replace('\n', " ");
-            for f in all {
-                let _ = writeln!(out, "(if (ref.test (ref $FN{f}) (local.get $x)) (then local.get $x{pass} call $v_call_{n}_{f} return))");
+            if self.has_closures() {
+                out.push_str("(if (ref.test (ref $CL) (local.get $x)) (then\n");
+                let of = "(struct.get $CL 1 (ref.cast (ref $CL) (local.get $x)))";
+                let types = self.fn_types.borrow().len();
+                Self::by_number(&mut out, types, of, &mut |f| format!("local.get $x{pass} call $v_call_{n}_{f} return"));
+                out.push_str("))\n");
             }
             let _ = writeln!(out, "local.get $x{pass} call $v_none_{n})");
         }
