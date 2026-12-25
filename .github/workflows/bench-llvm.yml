@@ -132,8 +132,8 @@ jobs:
         if: steps.cpu.outputs.v3 == 'true'
         run: |
           git submodule update --init --depth 1 vendor/wasmtime-src
-          git -C vendor/wasmtime-src fetch -q --depth 1 origin 277afd9f729415bf2a876778c698928694ee6fcb
-          git -C vendor/wasmtime-src checkout -q 277afd9f729415bf2a876778c698928694ee6fcb
+          git -C vendor/wasmtime-src fetch -q --depth 1 origin 8f0d30c53fa355e174100925ebd6d4328ecc8511
+          git -C vendor/wasmtime-src checkout -q 8f0d30c53fa355e174100925ebd6d4328ecc8511
           git -C vendor/wasmtime-src apply ../../exp/gap-fit.patch
 
       - name: Build the runners
@@ -158,7 +158,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/prof"
           lscpu | grep 'Model name' | tee "$RUNNER_TEMP/prof/cpu.txt"
           # The programs where Wasmer takes less time on x86_64.
-          for w in shootout/shootout-heapsort shootout/shootout-xchacha20 shootout/shootout-switch; do
+          for w in rust-protobuf/benchmark tinygo/tinygo-regex; do
             n="${w//\//-}"
             OUT="$RUNNER_TEMP/prof/$n" RUNS=60 PERF_EVENT="-F 20000 -e cpu-clock:u" taskset -c 1 python3 exp/prof.py "$w.wasm" | tee "$RUNNER_TEMP/prof/$n.log"
             mkdir -p "$RUNNER_TEMP/prof/wasmer/$n"
