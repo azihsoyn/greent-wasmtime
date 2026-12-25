@@ -58,12 +58,14 @@ jobs:
           git apply "$GITHUB_WORKSPACE/exp/until-src.patch"
           cargo build --release --locked
           cp target/release/greent "$RUNNER_TEMP/new"
-          (cd guests/stress && cargo build --release --locked --target wasm32-wasip1-threads)
+          # Outside this repository, whose workspace it would otherwise join.
+          cp -r guests/stress "$RUNNER_TEMP/stress"
+          (cd "$RUNNER_TEMP/stress" && cargo build --release --locked --target wasm32-wasip1-threads)
           rustc -O --target wasm32-wasip1-threads ../exp/mem/mem.rs -o "$RUNNER_TEMP/mem.wasm"
 
       - name: Measure
         shell: bash
-        run: python3 exp/mem/cli.py "$RUNNER_TEMP/main" "$RUNNER_TEMP/new" "$RUNNER_TEMP/mem.wasm" greent/guests/stress/target/wasm32-wasip1-threads/release/stress.wasm | tee -a "$GITHUB_STEP_SUMMARY"
+        run: python3 exp/mem/cli.py "$RUNNER_TEMP/main" "$RUNNER_TEMP/new" "$RUNNER_TEMP/mem.wasm" "$RUNNER_TEMP"/stress/target/wasm32-wasip1-threads/release/stress.wasm | tee -a "$GITHUB_STEP_SUMMARY"
 
   probe:
     if: inputs.mode == 'profile'
