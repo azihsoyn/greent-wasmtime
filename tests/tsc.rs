@@ -1317,3 +1317,9 @@ fn js_stored_values_match_node() {
 fn js_undeclared_matches_node() {
     run_file("js-undeclared", "js");
 }
+
+/// `Math`, timers and `globalThis` as values.
+#[test]
+fn js_global_values_match_node() {
+    run_file("js-global-values", "js");
+}

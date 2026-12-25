@@ -49,6 +49,7 @@ mod exceptions;
 mod flow;
 mod function_props;
 mod generics;
+mod globals;
 mod grown;
 mod guards;
 mod hoist;

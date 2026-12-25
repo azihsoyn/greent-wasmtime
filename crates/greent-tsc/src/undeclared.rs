@@ -2,7 +2,7 @@
 //! `ReferenceError` when it comes there. A name that Node has, and that is not
 //! supported here, stays an error of the compiler.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use swc_ecma_ast as ast;
 use swc_ecma_visit::{Visit, VisitWith};
@@ -29,6 +29,7 @@ const NODE: &str = "Object Function Array Number parseFloat parseInt Infinity Na
 struct Found {
     read: HashSet<String>,
     declared: HashSet<String>,
+    stored: HashSet<String>,
 }
 
 impl Visit for Found {
@@ -52,12 +53,13 @@ impl Visit for Found {
         self.declared.insert(p.key.sym.to_string());
         p.visit_children_with(self);
     }
-    /// `x = 1` can make a variable.
-    fn visit_simple_assign_target(&mut self, t: &ast::SimpleAssignTarget) {
-        if let ast::SimpleAssignTarget::Ident(i) = t {
-            self.declared.insert(i.sym.to_string());
+    fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+        // `x += 1` reads it first.
+        let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i)) = &a.left else { return a.visit_children_with(self) };
+        if a.op == ast::AssignOp::Assign {
+            self.stored.insert(i.sym.to_string());
         }
-        t.visit_children_with(self);
+        a.right.visit_with(self);
     }
     fn visit_decl(&mut self, d: &ast::Decl) {
         let name = match d {
@@ -71,14 +73,34 @@ impl Visit for Found {
     }
 }
 
+/// The names that `x = 1` stores in and that nothing declares.
+pub(super) fn only_stored(stmts: &[ast::Stmt]) -> BTreeSet<String> {
+    let mut found = Found::default();
+    stmts.visit_with(&mut found);
+    let Found { declared, stored, .. } = found;
+    stored.into_iter().filter(|n| !declared.contains(n) && !of_node(n)).collect()
+}
+
+/// Whether Node has this name.
+pub(super) fn of_node(name: &str) -> bool {
+    NODE.split_whitespace().any(|n| n == name)
+}
+
+/// The names that these files declare anywhere.
+pub(super) fn declared(files: &[Vec<ast::Stmt>]) -> HashSet<String> {
+    let mut found = Found::default();
+    files.iter().for_each(|f| f.visit_with(&mut found));
+    found.declared
+}
+
 /// The names that `module` reads and does not declare anywhere, also not in
 /// another function, without those of Node and of this compiler.
 pub(super) fn names(module: &ast::Module) -> HashSet<String> {
     let mut found = Found::default();
     module.visit_with(&mut found);
     let node: HashSet<&str> = NODE.split_whitespace().collect();
-    let Found { read, declared } = found;
-    read.into_iter().filter(|n| !declared.contains(n) && !node.contains(&**n) && !n.starts_with("__") && !n.contains(['%', '@', '$', '.'])).collect()
+    let Found { read, declared, stored } = found;
+    read.into_iter().filter(|n| !declared.contains(n) && !stored.contains(n) && !node.contains(&**n) && !n.starts_with("__") && !n.contains(['%', '@', '$', '.'])).collect()
 }
 
 impl Compiler<'_> {
