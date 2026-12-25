@@ -84,20 +84,27 @@ impl<'a> Compiler<'a> {
         let sig = self.sig_of(f);
         self.views = true;
         func.emit("local.get $p_v\ncall $is_fn\ni32.eqz\nif\nunreachable\nend");
-        if sig.rest {
-            func.emit("unreachable");
-            return Ok(());
-        }
         let names: Vec<String> = (0..sig.params.len()).map(|i| format!("%f{i}")).collect();
-        let params = names.iter().map(|n| ast::Pat::Ident(ast::Ident::new_no_ctxt(n.as_str().into(), DUMMY_SP).into())).collect();
-        let body = ast::Expr::Call(call(OTHER, names.iter().map(|n| ident(n, DUMMY_SP)).collect()));
+        let mut params: Vec<ast::Pat> = names.iter().map(|n| ast::Pat::Ident(ast::Ident::new_no_ctxt(n.as_str().into(), DUMMY_SP).into())).collect();
+        let mut passed = call(OTHER, names.iter().map(|n| ident(n, DUMMY_SP)).collect());
+        if let (true, Some(p), Some(a)) = (sig.rest, params.pop(), passed.args.last_mut()) {
+            params.push(ast::Pat::Rest(ast::RestPat { span: DUMMY_SP, dot3_token: DUMMY_SP, arg: Box::new(p), type_ann: None }));
+            a.spread = Some(DUMMY_SP);
+        } else {
+            params = names.iter().map(|n| ast::Pat::Ident(ast::Ident::new_no_ctxt(n.as_str().into(), DUMMY_SP).into())).collect();
+        }
+        let body = ast::Expr::Call(passed);
         let arrow = ast::ArrowExpr { params, body: Box::new(ast::ArrowFunctionBody::Expr(Box::new(body))), ..Default::default() };
         // The closure captures it.
         func.captured.insert(OTHER.into());
         func.emit("local.get $p_v");
         let unknown = self.unknown();
         self.bind_local(func, OTHER, unknown);
+        let before = self.fn_table.len();
         let got = self.expr_hint(func, &ast::Expr::Arrow(arrow), Some(ty))?;
+        if self.fn_table.len() > before {
+            self.given.insert(self.fn_table.len() - 1);
+        }
         self.coerce(func, DUMMY_SP, ty, got)
     }
 

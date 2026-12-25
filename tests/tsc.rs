@@ -1375,3 +1375,9 @@ fn js_same_functions_match_node() {
 fn js_later_variables_match_node() {
     run_file("js-later-variables", "js");
 }
+
+/// Functions of type `any` where another function type is wanted.
+#[test]
+fn any_functions_match_node() {
+    run("any-functions");
+}
