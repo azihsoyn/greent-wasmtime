@@ -61,6 +61,7 @@ fn main() -> Result<()> {
     }
     if let Ok(t) = std::env::var("SG_TARGET") { c.target(&t)?; }
     let e = Engine::new(&c)?;
+    e.set_dense_memories(std::env::var_os("SG_DENSE").is_some());
     // COMPILE_TO=FILE: compile the one program given and write its code there;
     // CWASM=FILE: run that code instead of compiling.
     if let Ok(out) = std::env::var("COMPILE_TO") {

@@ -236,12 +236,24 @@ jobs:
           git -C vendor/wasmtime-src fetch -q --depth 1 origin 8f0d30c53fa355e174100925ebd6d4328ecc8511
           git -C vendor/wasmtime-src checkout -q 8f0d30c53fa355e174100925ebd6d4328ecc8511
           git -C vendor/wasmtime-src apply ../../exp/gap-fit.patch
-          git -C vendor/wasmtime-src apply ../../exp/grow.patch
+          git -C vendor/wasmtime-src apply ../../exp/dense.patch
 
       - name: Build the runners
         if: steps.cpu.outputs.v3 == 'true'
         run: |
           (cd exp/sg && cargo build --release --locked)
+          # The CLI of main with the change, and two of its guests.
+          git fetch -q --depth 1 origin main
+          git checkout -q FETCH_HEAD -- src crates Cargo.toml Cargo.lock guests
+          git apply exp/dense-src.patch
+          cargo build --release --locked
+          rustup target add wasm32-wasip1-threads wasm32-wasip1
+          (cd guests/stress && cargo build --release --locked --target wasm32-wasip1-threads)
+          (cd guests/wasi-fs && cargo build --release --locked --target wasm32-wasip1)
+
+      - name: Wasmer
+        if: matrix.os == 'ubuntu-24.04'
+        run: bash exp/wasmer/setup.sh
 
       - name: Measure Sightglass
         if: steps.cpu.outputs.v3 == 'true'
@@ -250,4 +262,4 @@ jobs:
           set -o pipefail
           git clone -q https://github.com/bytecodealliance/sightglass.git "$RUNNER_TEMP/sightglass"
           git -C "$RUNNER_TEMP/sightglass" checkout -q f0d2040f4b1c521be5b763241f5c3b1146efff97
-          SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass" ROUNDS=40 taskset -c 1 python3 exp/grow.py | tee -a "$GITHUB_STEP_SUMMARY"
+          SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass" GREENT="$PWD/target/release/greent" ROUNDS=40 taskset -c 1 python3 exp/dense.py | tee -a "$GITHUB_STEP_SUMMARY"
