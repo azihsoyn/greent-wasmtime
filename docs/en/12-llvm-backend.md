@@ -1000,6 +1000,34 @@ Change in time against the change turned off, on GitHub's runners (6 code layout
 - QuickJS ran on 9 N2, 3 V3 and 8 x86_64 runners, Sightglass on 14, 6 and 6. These three are the only Sightglass programs whose machine code changes. "Not measurable": two runs of the same setting differed by more.
 - Why starlingmonkey-markdown is slightly slower on arm64 has not been looked into. StarlingMonkey's compiled file grows by 0.05%.
 
+## Short jumps, the place of small loops, and the check on entry (2026-12-25)
+
+x86_64 only. There are four switches, each turned off with `=0`.
+
+- `patches/cranelift-tighten.patch`
+  - `GREENT_CRANELIFT_SHORT_JUMPS`: a jump on x86_64 has a 2-byte form for targets within about 127 bytes. Cranelift always used the forms of 5 and 6 bytes.
+  - `GREENT_CRANELIFT_FIT_LOOPS`: when an innermost loop that fits in 64 bytes (a cache line) would span two lines, padding in front of it puts it in one. A function with such a loop starts at a multiple of 64 bytes.
+  - `GREENT_CRANELIFT_SHORT_ADD`: adding a constant that fits in a byte uses the form with a 1-byte constant. It took 4 bytes before.
+- `patches/cranelift-x64-stack-check.patch`, `GREENT_CRANELIFT_X64_SLACK`: to check the stack on entry, a function with a frame of at most 4 KiB compares `rsp` with the limit in memory, instead of loading the limit and adding the size of the frame: two instructions instead of four. Going past the limit by that much is safe for the same reason as with `STACK_SLACK` on arm64.
+
+The first two happen in one pass after all the code of a function is emitted (`MachBuffer::tighten`). Shorter jumps move the loops, and padding changes how far the jumps go, so they have to be decided together. The pass starts with every jump short, takes back those that do not reach, and repeats until nothing changes.
+
+Change in time on GitHub's x86_64 runners against the same code with all four switches off (8 code layouts; 11 Intel and 9 AMD machines). "Same code" is the code with the switches off, measured again.
+
+| | Intel | same code | AMD | same code |
+| --- | ---: | ---: | ---: | ---: |
+| mean of 31 programs | -0.99% | +0.02% | -1.25% | +0.07% |
+| shootout-sieve | -10.33 ± 1.41% | +0.09 ± 0.44% | -19.47 ± 2.18% | -0.80 ± 0.50% |
+| shootout-ackermann | -6.94 ± 1.07% | +0.07 ± 0.16% | -8.87 ± 0.59% | +0.17 ± 0.28% |
+| wat-bytecode-interp | -2.22 ± 0.67% | +0.12 ± 0.51% | -4.20 ± 1.03% | +0.63 ± 1.31% |
+| rust-json | -2.03 ± 0.32% | -0.04 ± 0.19% | -2.21 ± 0.17% | -0.37 ± 0.08% |
+| shootout-heapsort | -1.63 ± 0.13% | -0.14 ± 0.10% | +1.91 ± 0.47% | -0.04 ± 0.06% |
+| shootout-fib2 | +2.01 ± 0.35% | +0.70 ± 0.35% | -2.17 ± 0.96% | -0.54 ± 0.25% |
+
+Some programs get slower. fib2 takes about 2% longer on Intel: the slowest of the 8 layouts takes the same time as before, but the fastest ones no longer occur. heapsort takes about 2% longer on AMD, about 3% on the EPYC 9V74 and 0.5% on the 7763; the cause is not known.
+
+Machine code gets 4.0% smaller (28 programs in all, without starlingmonkey). Compile time grows by 1.25% (+0.24% between two runs of the same code).
+
 ## Multiplies by 3, 5 and 9 take a lea (2026-12-25)
 
 `patches/cranelift-mul-lea.patch`, `GREENT_CRANELIFT_MUL_LEA` (`=0` turns it off), x86_64 only. An `imul` takes 3 cycles. `x * 9` is `x + x * 8`, which is one `lea`, and the same goes for 3 and 5. For one of these times a power of two (6, 10, 12, 24 and so on), a shift follows the `lea`. Such multiplies come from arrays with elements of 12 or 24 bytes, and from hash functions.

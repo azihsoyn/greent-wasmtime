@@ -338,4 +338,12 @@ apply . cranelift-or-sum.patch
 # x86_64: multiplies by 3, 5 and 9, and by those times a power of two, take a lea
 # and a shift instead of an imul (GREENT_CRANELIFT_MUL_LEA=0 turns it off).
 apply . cranelift-mul-lea.patch
+# x86_64: a function with a small frame compares the stack pointer with the limit
+# in memory (GREENT_CRANELIFT_X64_SLACK=0 turns it off).
+apply . cranelift-x64-stack-check.patch
+# x86_64: near jumps take their 2-byte form, a loop that fits in a cache line does
+# not span two, and adding a small constant has a 1-byte immediate
+# (GREENT_CRANELIFT_SHORT_JUMPS=0, GREENT_CRANELIFT_FIT_LOOPS=0 and
+# GREENT_CRANELIFT_SHORT_ADD=0 turn them off).
+apply . cranelift-tighten.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
