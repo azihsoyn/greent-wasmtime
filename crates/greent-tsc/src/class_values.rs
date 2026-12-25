@@ -795,6 +795,7 @@ pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> Stri
                 takes = vec!["...r: any[]".into()];
                 ("r.length === 1 && typeof r[0] === \"number\" ? new Array<any>(r[0]) : r".into(), "Array.isArray(x)")
             }
+            _ if line.first().is_some_and(|c| super::makers::asks(&c.class)) => (format!("new $C{n}({}).{}()", gives.join(", "), super::makers::MADE), ""),
             _ => (format!("new $C{n}{types}({})", gives.join(", ")), ""),
         };
         let test = if test.is_empty() { format!("x instanceof $C{n}") } else { test.to_string() };

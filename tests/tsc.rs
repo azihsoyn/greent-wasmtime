@@ -1473,3 +1473,41 @@ fn js_moment_matches_node() {
         run_file("js-moment", "js");
     }
 }
+
+/// Other ways to write CommonJS modules, packages in `node_modules`, and when
+/// the statements of each file run.
+#[test]
+fn commonjs_forms_match_node() {
+    run_file("commonjs/forms", "js");
+}
+
+/// Classes made by functions that are called where they are written, and
+/// constructors that return something.
+#[test]
+fn commonjs_classes_match_node() {
+    run_file("commonjs/classes", "js");
+}
+
+/// Functions with defaults, called through a value with fewer arguments.
+#[test]
+fn function_defaults_match_node() {
+    run("function-defaults");
+    run_file("js-function-defaults", "js");
+}
+
+/// Fields that only other code than the class's stores.
+#[test]
+fn js_fields_from_outside_match_node() {
+    run_file("js-fields-from-outside", "js");
+}
+
+#[test]
+fn js_dates_of_values_match_node() {
+    run_file("js-dates-of-values", "js");
+}
+
+/// `node:crypto` and `node:os`.
+#[test]
+fn node_crypto_matches_node() {
+    run("node/crypto");
+}

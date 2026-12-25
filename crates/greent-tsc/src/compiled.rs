@@ -378,6 +378,59 @@ impl VisitMut for NoPrototype {
     }
 }
 
+/// The uses of a function that only gets modules, and all of them.
+struct OfModules<'n>(&'n str, usize, usize);
+
+impl Visit for OfModules<'_> {
+    fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        let fits = matches!(&c.callee, ast::Callee::Expr(f) if is_name(f, self.0)) && matches!(&c.args[..], [a] if required(&a.expr).is_some());
+        self.1 += usize::from(fits);
+        c.visit_children_with(self);
+    }
+    fn visit_ident(&mut self, i: &ast::Ident) {
+        self.2 += usize::from(*i.sym == *self.0);
+    }
+}
+
+/// `function f(m) { return m && m.__esModule ? m : { default: m }; }`, as
+/// Babel writes it, is TypeScript's `__importDefault`, and
+/// `_interopRequireWildcard` is `__importStar`.
+fn babel(m: &mut ast::Module) -> Vec<String> {
+    let mut found = Vec::new();
+    for i in &m.body {
+        let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Fn(f))) = i else { continue };
+        let name = &*f.ident.sym;
+        if name == "_interopRequireWildcard" {
+            found.push((name.to_string(), "__importStar"));
+        }
+        let (Some(b), [ast::Param { pat: ast::Pat::Ident(p), .. }]) = (&f.function.body, &f.function.params[..]) else { continue };
+        let [ast::Stmt::Return(r)] = &b.stmts[..] else { continue };
+        let Some(ast::Expr::Cond(c)) = r.arg.as_deref().map(open) else { continue };
+        let ast::Expr::Bin(test) = open(&c.test) else { continue };
+        let of = &*p.id.sym;
+        let marked = is_name(&test.left, of) && matches!(open(&test.right), ast::Expr::Member(m) if is_name(&m.obj, of) && matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "__esModule"));
+        let made = match open(&c.alt) {
+            ast::Expr::Object(o) => matches!(&o.props[..], [ast::PropOrSpread::Prop(p)] if matches!(&**p, ast::Prop::KeyValue(kv) if super::objects::prop_name(&kv.key).as_deref() == Some("default") && is_name(&kv.value, of))),
+            _ => false,
+        };
+        if test.op == ast::BinaryOp::LogicalAnd && marked && is_name(&c.cons, of) && made {
+            found.push((name.to_string(), "__importDefault"));
+        }
+    }
+    found.retain(|(name, _)| {
+        let mut uses = OfModules(name, 0, 0);
+        m.visit_with(&mut uses);
+        // With its declaration, and what is in `_interopRequireWildcard`.
+        let own = m.body.iter().filter(|i| matches!(i, ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Fn(f))) if *f.ident.sym == **name)).count();
+        uses.1 + own == uses.2
+    });
+    for (name, new) in &found {
+        m.body.retain(|i| !matches!(i, ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Fn(f))) if *f.ident.sym == **name));
+        m.visit_mut_with(&mut super::nested::Global(name, new));
+    }
+    found.into_iter().map(|(_, new)| new.to_string()).collect()
+}
+
 /// What the rest of the compiler should not see.
 struct Plain {
     /// The classes of the file that extend an error.
@@ -671,9 +724,11 @@ fn errors(m: &ast::Module) -> HashSet<String> {
 }
 
 pub(super) fn rewrite(m: &mut ast::Module) {
+    let babel = babel(m);
     let assigned = super::captures::assigned(m);
     m.visit_mut_with(&mut Plain { assigned, errors: errors(m) });
     let mut helpers: HashSet<String> = if tslib(m) { TSLIB.iter().map(|n| n.to_string()).collect() } else { HashSet::new() };
+    helpers.extend(babel);
     for i in &mut m.body {
         let ast::ModuleItem::Stmt(s) = i else { continue };
         if let Some((name, _)) = helper(s) {

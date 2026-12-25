@@ -1,0 +1,1 @@
+function f(k) { var h = function (x) { return x instanceof A; }; var A = (function (z) { var c = 0; function B(x) { this.x = x + k + z; c++; } B.prototype.g = function () { return this.x + c; }; B.prototype.is = function () { return h(this); }; return B; })(100); return [new A(1).g(), new A(2).g(), new A(3).is(), h({})]; } console.log(f(1), f(5));

@@ -5,7 +5,7 @@
 //! is taken apart if classes in it use its variables. So is
 //! `var a = (function (b) { ...; return c; })(d)`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use swc_common::{Span, Spanned};
 use swc_ecma_ast as ast;
@@ -817,6 +817,131 @@ fn called(s: &mut ast::Stmt, javascript: bool) -> Option<Once> {
     Some(once)
 }
 
+/// Puts the statements of functions with classes that other functions call on
+/// the spot in the place of the calls: `var A = (function () { function B() {}
+/// B.prototype.m = ...; return B; })()` in a function declares the class.
+#[derive(Default)]
+struct Inside {
+    /// New names, each with the old one.
+    names: Vec<(String, String)>,
+}
+
+impl VisitMut for Inside {
+    fn visit_mut_stmts(&mut self, stmts: &mut Vec<ast::Stmt>) {
+        stmts.visit_mut_children_with(self);
+        *stmts = std::mem::take(stmts).into_iter().flat_map(one_by_one).collect();
+        let (mut at, mut any) = (0, false);
+        while at < stmts.len() {
+            let before = stmts[at].clone();
+            let Some(mut once) = called(&mut stmts[at], true) else {
+                at += 1;
+                continue;
+            };
+            // The functions as they were: statements after this one can add
+            // methods to them.
+            if let Some(mut stmts) = spot_body(before) {
+                if matches!(stmts.last(), Some(ast::Stmt::Return(_))) {
+                    stmts.pop();
+                }
+                once.stmts = stmts;
+            }
+            any = true;
+            let names = ast::ArrayPat { span: once.span, elems: once.params.iter().cloned().map(Some).collect(), optional: false, type_ann: None };
+            let mut own = bound(&ast::BlockStmt { span: once.span, stmts: once.stmts.clone(), ..Default::default() });
+            own.extend(heads(&names));
+            let mut own: Vec<String> = own.into_iter().collect();
+            own.sort();
+            let is_class = |stmts: &[ast::Stmt], name: &str| {
+                stmts.iter().any(|s| match s {
+                    ast::Stmt::Decl(ast::Decl::Class(c)) => *c.ident.sym == *name,
+                    ast::Stmt::Decl(ast::Decl::Fn(f)) => *f.ident.sym == *name,
+                    _ => false,
+                })
+            };
+            for name in own {
+                let new = format!("{name}%{}", once.span.lo.0);
+                once.stmts.visit_mut_with(&mut Rename(&name, &new));
+                once.params.visit_mut_with(&mut Rename(&name, &new));
+                once.value.iter_mut().for_each(|v| v.visit_mut_with(&mut Rename(&name, &new)));
+                self.names.push((new, name));
+            }
+            let mut args = once.args.into_iter();
+            let mut new = Vec::new();
+            for p in once.params {
+                let value = args.next().unwrap_or_else(|| nothing(once.span));
+                new.push(variable(p, value, once.span));
+            }
+            new.extend(args.map(|a| ast::Stmt::Expr(ast::ExprStmt { span: once.span, expr: Box::new(a) })));
+            new.append(&mut once.stmts);
+            let class = match &once.value {
+                Some(ast::Expr::Ident(i)) if is_class(&new, &i.sym) => Some(i.sym.to_string()),
+                _ => None,
+            };
+            let to = holds(&stmts[at]).map(|i| i.sym.to_string()).filter(|_| class.is_some());
+            let mut s = std::mem::replace(&mut stmts[at], ast::Stmt::Empty(ast::EmptyStmt { span: once.span }));
+            let to = to.filter(|n| !changes(stmts, n));
+            match (to, class) {
+                // The variable is another name of the class.
+                (Some(to), Some(class)) => stmts.visit_mut_with(&mut Global(&to, &class)),
+                _ => {
+                    if let (Some(value), Some((e, true))) = (once.value, on_the_spot(&mut s)) {
+                        *e = value;
+                    }
+                    new.push(s);
+                }
+            }
+            let n = new.len();
+            stmts.splice(at..=at, new);
+            at += n;
+        }
+        if any {
+            super::prototypes::classes(stmts);
+        }
+    }
+}
+
+/// Whether variable `name` of these statements gets a value after it is
+/// declared. Locals can have the same name.
+pub(super) fn changes(stmts: &Vec<ast::Stmt>, name: &str) -> bool {
+    if !super::captures::assigned(stmts).contains(name) {
+        return false;
+    }
+    let mut stmts = stmts.clone();
+    let own = format!("{name}%here");
+    stmts.iter_mut().for_each(|s| s.visit_mut_with(&mut Global(name, &own)));
+    super::captures::assigned(&stmts).contains(&own)
+}
+
+/// `var a = 1, B = (function () { ... })();` as a statement for each.
+fn one_by_one(s: ast::Stmt) -> Vec<ast::Stmt> {
+    let called = |d: &ast::VarDeclarator| match d.init.as_deref().map(super::strip) {
+        Some(ast::Expr::Call(c)) => matches!(&c.callee, ast::Callee::Expr(f) if matches!(super::strip(f), ast::Expr::Fn(_) | ast::Expr::Arrow(_))),
+        _ => false,
+    };
+    match s {
+        ast::Stmt::Decl(ast::Decl::Var(v)) if v.decls.len() > 1 && v.decls.iter().any(called) => {
+            let decl = |d: ast::VarDeclarator| ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span: d.span, kind: v.kind, decls: vec![d], ..Default::default() })));
+            v.decls.iter().cloned().map(decl).collect()
+        }
+        s => vec![s],
+    }
+}
+
+/// The statements of the function that `s` calls on the spot.
+fn spot_body(mut s: ast::Stmt) -> Option<Vec<ast::Stmt>> {
+    let (e, _) = on_the_spot(&mut s)?;
+    let ast::Expr::Call(c) = e else { return None };
+    let ast::Callee::Expr(f) = &mut c.callee else { return None };
+    match open(f) {
+        ast::Expr::Fn(f) => Some(std::mem::take(&mut f.function.body.as_mut()?.stmts)),
+        ast::Expr::Arrow(a) => match &mut *a.body {
+            ast::ArrowFunctionBody::FunctionBody(b) => Some(std::mem::take(&mut b.stmts)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn nothing(span: Span) -> ast::Expr {
     ast::Expr::Ident(ast::Ident::new_no_ctxt("undefined".into(), span))
 }
@@ -929,6 +1054,7 @@ fn take_apart(m: &mut ast::Module, lifted: &[ast::Stmt], bare: Option<&HashSet<S
 /// each with the old one.
 pub(super) fn lift(m: &mut ast::Module, javascript: bool) -> Vec<(String, String)> {
     let mut bare = super::prototypes::Bare::default();
+    let mut inside = Inside::default();
     if javascript {
         m.visit_with(&mut bare);
         let assigned = super::captures::assigned(m);
@@ -937,6 +1063,12 @@ pub(super) fn lift(m: &mut ast::Module, javascript: bool) -> Vec<(String, String
                 another_name(s, &assigned);
             }
         }
+        m.visit_mut_with(&mut inside);
+        let split = |i: ast::ModuleItem| match i {
+            ast::ModuleItem::Stmt(s) => one_by_one(s).into_iter().map(ast::ModuleItem::Stmt).collect(),
+            i => vec![i],
+        };
+        m.body = std::mem::take(&mut m.body).into_iter().flat_map(split).collect();
     }
     for i in &mut m.body {
         if let (true, ast::ModuleItem::Stmt(s)) = (javascript, &mut *i) {
@@ -955,7 +1087,7 @@ pub(super) fn lift(m: &mut ast::Module, javascript: bool) -> Vec<(String, String
             }
         }
     }
-    let mut lift = Lift { javascript, around: Vec::new(), lifted: Vec::new(), names: Vec::new(), needs: Default::default() };
+    let mut lift = Lift { javascript, around: Vec::new(), lifted: Vec::new(), names: inside.names, needs: Default::default() };
     if javascript {
         m.visit_mut_with(&mut Blocks);
         let mut body = Vec::new();
@@ -975,5 +1107,14 @@ pub(super) fn lift(m: &mut ast::Module, javascript: bool) -> Vec<(String, String
     m.visit_mut_with(&mut lift);
     take_apart(m, &lift.lifted, javascript.then_some(&bare.0), &mut lift.names);
     m.body.splice(0..0, lift.lifted.into_iter().map(ast::ModuleItem::Stmt));
+    // Some got new names twice.
+    let olds: HashMap<String, String> = lift.names.iter().cloned().collect();
+    for (new, old) in &mut lift.names {
+        let mut left = olds.len();
+        while let Some(older) = olds.get(old).filter(|o| left > 0 && *o != old && *o != new) {
+            *old = older.clone();
+            left -= 1;
+        }
+    }
     lift.names
 }

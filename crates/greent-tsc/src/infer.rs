@@ -135,6 +135,8 @@ pub(super) struct Infer {
     tables: HashSet<String>,
     /// Classes in whose instances names are stored that are not known here.
     pub(super) stored_by_name: HashSet<String>,
+    /// Fields that are only stored from outside, with their classes.
+    pub(super) onto: BTreeSet<(String, String)>,
     /// Whether anything stores a property in what can be a function.
     pub(super) in_functions: bool,
     params: HashMap<u32, Vec<Param>>,
@@ -174,12 +176,17 @@ pub(super) struct Infer {
 /// names differ. `outside` are the names that files of TypeScript use, if
 /// the program has any: what they do with values is not looked at.
 /// `grown` are classes with a table that `grown.rs` does not find itself.
-pub(super) fn infer(files: &[Vec<ast::Stmt>], outside: Option<&HashSet<String>>, grown: &HashSet<String>) -> Infer {
+pub(super) fn infer(files: &[Vec<ast::Stmt>], outside: Option<&HashSet<String>>, grown: &HashSet<String>, onto: &BTreeSet<(String, String)>) -> Infer {
     let mut i = Infer { open: outside.is_some(), tables: super::grown::grown(files, grown).all, bigints: super::bigint::named(files), ..Infer::default() };
     files.iter().for_each(|f| f.visit_with(&mut Collect(&mut i)));
     for c in 0..i.classes.len() {
         let Some(p) = i.classes[c].parent.clone() else { continue };
         i.classes[c].foreign |= !i.class_named.contains_key(&p);
+    }
+    for (class, x) in onto {
+        if let Some(&c) = i.class_named.get(class) {
+            i.classes[c].fields.insert(x.clone());
+        }
     }
     for name in super::typed::names().filter(|n| !i.class_named.contains_key(*n)).collect::<Vec<_>>() {
         i.typed.insert(name.into(), i.classes.len());
@@ -991,6 +998,17 @@ impl Infer {
         }
         if *of == Set::default() {
             return;
+        }
+        for c in of.classes().collect::<Vec<_>>() {
+            let line = self.line(c);
+            let known = |k: &usize| {
+                let k = &self.classes[*k];
+                k.foreign || k.fields.contains(x) || k.methods.contains_key(x) || k.getters.contains_key(x) || k.setters.contains_key(x) || self.tables.contains(&k.name)
+            };
+            let below = (0..self.classes.len()).any(|k| self.classes[k].fields.contains(x) && self.line(k).contains(&c));
+            if !self.is_shape(c) && !below && !line.iter().any(known) {
+                self.onto.insert((self.classes[c].name.clone(), x.to_string()));
+            }
         }
         self.escape(&v);
         for c in 0..self.classes.len() {

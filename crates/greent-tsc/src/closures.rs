@@ -750,11 +750,22 @@ impl<'a> Compiler<'a> {
     }
 
     /// A top-level function used as a value.
-    pub(super) fn fn_value(&mut self, func: &mut Func, name: &str) -> Ty {
-        let sig = self.fns[name].clone();
+    pub(super) fn fn_value(&mut self, func: &mut Func, name: &str) -> R<Ty> {
+        let mut sig = self.fns[name].clone();
+        let own = sig.params.clone();
+        // A parameter with a default can be left out.
+        let defaults: Vec<Option<&'a ast::Expr>> = self.decls.get(name).map_or(Vec::new(), |f| {
+            let default = |p: &'a ast::Param| if let ast::Pat::Assign(a) = &p.pat { Some(&*a.right) } else { None };
+            f.params.iter().map(default).collect()
+        });
+        for (ty, d) in sig.params.iter_mut().zip(&defaults) {
+            if d.is_some() {
+                *ty = self.optional(*ty);
+            }
+        }
         let Ty::Fn(f) = self.fn_type(sig.clone()) else { unreachable!() };
         // It may be called with any number.
-        for (i, ty) in sig.params.iter().enumerate() {
+        for (i, ty) in own.iter().enumerate() {
             if *ty == Ty::Num && self.plain_param(name, i, *ty) == Ty::Int {
                 self.spec.num_params.insert((name.to_string(), i));
             }
@@ -770,7 +781,23 @@ impl<'a> Compiler<'a> {
             }
             out.push('\n');
             for k in 0..sig.params.len() {
-                let _ = writeln!(out, "local.get $a{k}");
+                let Some(Some(default)) = defaults.get(k) else {
+                    let _ = writeln!(out, "local.get $a{k}");
+                    continue;
+                };
+                // It is a constant.
+                let mut inner = Func::new(&wrapper, Kind::Plain, own[k]);
+                inner.emit(&format!("local.get $a{k}"));
+                self.test_nullish(&mut inner, sig.params[k], false, true);
+                inner.emit(&format!("if (result {})", self.wt(own[k])));
+                let got = self.init(&mut inner, default, Some(own[k]), super::records::Missing::Trap)?;
+                self.coerce(&mut inner, default.span(), own[k], got)?;
+                inner.emit(&format!("else\nlocal.get $a{k}"));
+                if !matches!(sig.params[k], Ty::Opt) && sig.params[k] != own[k] {
+                    self.take(&mut inner, own[k]);
+                }
+                inner.emit("end");
+                out.push_str(&inner.code);
             }
             let target = if self.int_version(name) { "w" } else { "f" };
             let _ = writeln!(out, "call ${target}_{name})");
@@ -787,7 +814,7 @@ impl<'a> Compiler<'a> {
         }
         self.impure(func);
         func.emit(&format!("global.get $fo_{name}"));
-        Ty::Fn(f)
+        Ok(Ty::Fn(f))
     }
 
     /// The number of the function `wasm_name` in the table `$fns`.

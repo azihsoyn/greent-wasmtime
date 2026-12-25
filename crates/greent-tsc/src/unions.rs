@@ -294,6 +294,7 @@ impl<'a> Compiler<'a> {
                 self.test_any(func, &classes);
             }
             Ty::Obj(_) | Ty::Union(_) | Ty::Null => self.test_any(func, &classes),
+            _ if self.loose_arrays(func) => func.emit("drop\ni32.const 0"),
             t => return self.err(b.left.span(), format!("{} is never an instance of a class", self.tn(t))),
         }
         Ok(Ty::Bool)

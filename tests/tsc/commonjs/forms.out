@@ -1,0 +1,72 @@
+== fn_props
+2 5 4
+5
+== class_props
+1 2 2
+== instance
+3 3 3 true
+== reset
+[ 'z', 'a' ] 1 2
+== late
+g y
+== after
+[ 2, 3 ] g
+== interop
+4 4
+== getters
+1 nil
+== cycle
+Rafalse
+== merge
+1 2 [ 'x', 'y' ]
+== assign
+1 2
+== lazyprops
+r r
+== forexp
+a b
+== iife
+4
+== iife2
+4
+== iife3
+5 1
+== this_method
+1 2
+== modexports_read
+2
+== cond_req
+c
+== json
+1.2.3
+== dirindex
+9 9
+== try_req
+b
+0
+== list_req
+[ 'b', 'c' ] [ 'b' ]
+== pkg
+11 K sub 3 2.0.0
+== order
+main 1
+a 1
+b
+a 2
+main 2 2
+1
+== wild
+f 4
+== extends_exp
+CB
+true m
+== lazy
+start
+b runs
+d runs
+[ { x: 1, y: 1 }, 1, 2, 2 ] 5
+6
+true
+== cond_loud
+c
+2

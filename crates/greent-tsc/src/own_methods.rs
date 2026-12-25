@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use swc_common::Span;
+use swc_common::{BytePos, Span};
 use swc_ecma_ast as ast;
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
@@ -177,6 +177,8 @@ struct Change {
     methods: HashSet<(String, String)>,
     names: HashSet<String>,
     class: Option<String>,
+    /// The next place, after all source, for what is made here.
+    places: std::cell::Cell<u32>,
 }
 
 fn ident(name: &str, span: Span) -> ast::Expr {
@@ -197,7 +199,11 @@ impl Change {
         let span = m.span;
         let plain = !self.found.arguments && !self.found.any.contains(name) && m.function.params.iter().all(|p| matches!(p.pat, ast::Pat::Ident(_)));
         let count = m.function.params.len().max(self.found.given.get(name).copied().unwrap_or(0));
-        let id = |i: usize| ast::Ident::new_no_ctxt(format!("%a{i}").into(), span);
+        // The inference knows variables and functions by where they are.
+        let first = self.places.get();
+        self.places.set(first - (count as u32 + 3));
+        let place = |n: usize| Span::new(BytePos(first - n as u32), BytePos(first - n as u32));
+        let id = |i: usize| ast::Ident::new_no_ctxt(format!("%a{i}").into(), place(i + 2));
         let (params, args): (Vec<ast::Pat>, Vec<ast::ExprOrSpread>) = if plain {
             (0..count).map(|i| (ast::Pat::Ident(id(i).into()), ast::ExprOrSpread { spread: None, expr: Box::new(ast::Expr::Ident(id(i))) })).unzip()
         } else {
@@ -208,7 +214,7 @@ impl Change {
         let calls = |f: ast::Expr, args: Vec<ast::ExprOrSpread>| ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(f)), args, ..Default::default() });
         let text = ast::Expr::Lit(ast::Lit::Str(ast::Str { span, value: name.into(), raw: None }));
         let found = call("__tableGet", vec![member(this(), super::grown::MORE, span), text], span);
-        let d = ast::VarDeclarator { span, name: ast::Pat::Ident(ast::Ident::new_no_ctxt("%f".into(), span).into()), init: Some(Box::new(found)), definite: false };
+        let d = ast::VarDeclarator { span, name: ast::Pat::Ident(ast::Ident::new_no_ctxt("%f".into(), place(1)).into()), init: Some(Box::new(found)), definite: false };
         let d = ast::VarDecl { span, kind: ast::VarDeclKind::Const, decls: vec![d], ..Default::default() };
         let mut given = vec![ast::ExprOrSpread { spread: None, expr: Box::new(this()) }];
         given.extend(args.iter().cloned());
@@ -221,7 +227,7 @@ impl Change {
         });
         let stmts = vec![ast::Stmt::Decl(ast::Decl::Var(Box::new(d))), ast::Stmt::Return(ast::ReturnStmt { span, arg: Some(Box::new(value)) })];
         let params = params.into_iter().map(|pat| ast::Param { span, decorators: Vec::new(), pat }).collect();
-        let function = ast::Function { params, span, body: Some(ast::FunctionBody { span, stmts, ..Default::default() }), ..Default::default() };
+        let function = ast::Function { params, span: place(0), body: Some(ast::FunctionBody { span, stmts, ..Default::default() }), ..Default::default() };
         ast::ClassMember::Method(ast::ClassMethod { function: Box::new(function), ..m.clone() })
     }
 }
@@ -356,6 +362,6 @@ pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>]) {
         return;
     }
     let names = methods.iter().map(|m| m.1.clone()).collect();
-    let mut change = Change { found, methods, names, class: None };
+    let mut change = Change { found, methods, names, class: None, places: std::cell::Cell::new(u32::MAX - 100) };
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut change));
 }
