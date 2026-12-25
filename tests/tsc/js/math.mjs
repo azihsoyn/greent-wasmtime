@@ -1,0 +1,2 @@
+export let count = 0; export function hyp(a, b) { count++; return Math.sqrt(a * a + b * b); } export const sum = (xs) => { let r = 0; for (const x of xs) r += x; return r; }; const i = 5; export const [p, q] = [i, i + 1]; export async function later(x) { await null; return x * 2; } export function* upto(n) { for (let k = 0; k < n; k++) yield k; }
+export * as geom from "./geom.mjs"; export const opts = { depth: 1, name: "o" }; export const table = {};

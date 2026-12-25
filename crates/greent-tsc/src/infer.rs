@@ -111,18 +111,16 @@ pub(super) struct Infer {
     /// returned (not a promise or a generator).
     within: Vec<(u32, bool)>,
     changed: bool,
-    /// Whether other files can use what is in this one.
+    /// Whether files of TypeScript can use what is in these.
     open: bool,
 }
 
-pub(super) fn infer(module: &ast::Module) -> Infer {
-    let mut i = Infer::default();
-    for item in &module.body {
-        if let ast::ModuleItem::ModuleDecl(d) = item {
-            i.open |= !matches!(d, ast::ModuleDecl::Import(d) if d.src.value.to_string_lossy().starts_with("node:"));
-        }
-    }
-    module.visit_with(&mut Collect(&mut i));
+/// Infers from the statements of all files of JavaScript, whose top-level
+/// names differ. `outside` are the names that files of TypeScript use, if
+/// the program has any: what they do with values is not looked at.
+pub(super) fn infer(files: &[Vec<ast::Stmt>], outside: Option<&HashSet<String>>) -> Infer {
+    let mut i = Infer { open: outside.is_some(), ..Infer::default() };
+    files.iter().for_each(|f| f.visit_with(&mut Collect(&mut i)));
     for c in 0..i.classes.len() {
         let Some(p) = i.classes[c].parent.clone() else { continue };
         i.classes[c].foreign |= !i.class_named.contains_key(&p);
@@ -131,22 +129,19 @@ pub(super) fn infer(module: &ast::Module) -> Infer {
         i.changed = false;
         i.scopes.push(HashMap::new());
         i.this.push(None);
-        let stmts: Vec<&ast::Stmt> = module.body.iter().filter_map(|m| if let ast::ModuleItem::Stmt(s) = m { Some(s) } else { None }).collect();
-        i.declare_vars(&module.body);
-        i.declare(stmts.into_iter());
-        for m in &module.body {
-            match m {
-                ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(d)) => i.declare_one(&d.decl),
-                ast::ModuleItem::ModuleDecl(ast::ModuleDecl::Import(d)) => {
-                    for s in &d.specifiers {
-                        i.declare_name(s.local(), false);
-                        i.join(Slot::Var(s.local().span.lo.0), &just(ANY));
-                    }
-                }
-                _ => {}
+        for f in files {
+            i.declare_vars(f);
+            i.declare(f.iter());
+        }
+        files.iter().for_each(|f| f.visit_with(&mut i));
+        for n in outside.into_iter().flatten() {
+            if let Some(&k) = i.class_named.get(n) {
+                i.class_value(k);
+            } else if let Some(d) = i.scopes[0].get(n) {
+                let s = i.var(d.at);
+                i.escape(&s);
             }
         }
-        module.body.visit_with(&mut i);
         i.this.pop();
         i.scopes.pop();
         i.settle();
@@ -1344,46 +1339,6 @@ impl Visit for Infer {
 
     fn visit_class(&mut self, c: &ast::Class) {
         self.class(None, c);
-    }
-
-    fn visit_export_decl(&mut self, e: &ast::ExportDecl) {
-        e.visit_children_with(self);
-        match &e.decl {
-            ast::Decl::Fn(f) => self.escape(&Set { fns: [f.function.span.lo.0].into(), ..Set::default() }),
-            ast::Decl::Class(c) => {
-                if let Some(k) = self.class_at.get(&c.ident.span.lo.0).copied() {
-                    self.class_value(k);
-                }
-            }
-            ast::Decl::Var(v) => {
-                let mut names = Names::default();
-                v.visit_with(&mut names);
-                for i in names.0 {
-                    let s = self.var(i.span.lo.0);
-                    self.escape(&s);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn visit_export_named_specifier(&mut self, s: &ast::ExportNamedSpecifier) {
-        if let ast::ModuleExportName::Ident(i) = &s.orig {
-            if self.lookup(&i.sym).is_some() {
-                self.visit_expr(&ast::Expr::Ident(i.clone()));
-            }
-        }
-    }
-
-    fn visit_export_default_decl(&mut self, d: &ast::ExportDefaultDecl) {
-        match &d.decl {
-            ast::DefaultDecl::Fn(f) => {
-                let k = self.function_value(&f.function, None);
-                self.changed |= self.escaped.insert(k);
-            }
-            ast::DefaultDecl::Class(c) => self.class(None, &c.class),
-            _ => {}
-        }
     }
 
     fn visit_block_stmt(&mut self, b: &ast::BlockStmt) {

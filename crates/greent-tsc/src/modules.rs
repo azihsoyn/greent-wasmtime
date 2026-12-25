@@ -40,6 +40,8 @@ pub(super) struct Needs {
     /// Where the files of JavaScript are, in which operators take values of
     /// any type.
     pub(super) javascript: Vec<Span>,
+    /// The new names of what was renamed, and what the program calls it.
+    pub(super) own: HashMap<String, String>,
 }
 
 impl Needs {
@@ -104,6 +106,7 @@ struct File {
     of: usize,
     /// One of the modules in `node/`.
     built_in: bool,
+    javascript: bool,
     /// The files it imports, in order, that run before it.
     runs: Vec<usize>,
     stmts: Vec<ast::Stmt>,
@@ -191,8 +194,9 @@ impl Joiner<'_> {
         }
         let mut module = module.or_else(|e| self.err(e.span(), e.kind().msg()))?;
         if super::untyped::is_javascript(name) {
-            super::untyped::add_types(&mut module);
+            // Its types come from the whole program (`finish`).
             self.javascript.borrow_mut().push(Span::new(fm.start_pos, fm.end_pos));
+            return Ok(module);
         }
         let mut simpler = desugar::File::default();
         module.visit_mut_with(&mut simpler);
@@ -210,7 +214,7 @@ impl Joiner<'_> {
         self.files.push(File::default());
         self.ids.insert((self.of, path.to_path_buf()), id);
         let module = self.parse(name, source)?;
-        let mut file = File { of: self.of, built_in: name.starts_with("node:"), ..File::default() };
+        let mut file = File { of: self.of, built_in: name.starts_with("node:"), javascript: super::untyped::is_javascript(name), ..File::default() };
         for item in module.body {
             let d = match item {
                 ast::ModuleItem::Stmt(s) => {
@@ -313,6 +317,9 @@ impl Joiner<'_> {
             if let ast::Stmt::Decl(d) = s {
                 declared(d, &mut file.decls);
             }
+        }
+        if file.javascript {
+            super::untyped::var_names(&file.stmts, &mut file.decls);
         }
         let module = self.ids.get(&(self.of, PathBuf::from("node:worker_threads"))).copied();
         let started = |s: &Source| matches!(&s.from, From::Name(f, n) if Some(*f) == module && n == "Worker");
@@ -478,6 +485,25 @@ impl Joiner<'_> {
         }
     }
 
+    /// Adds the types to the files of JavaScript, and simplifies them as
+    /// `parse` does the others.
+    fn typed(&self, scripts: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<String>>) -> R<()> {
+        super::untyped::add_types(scripts, outside);
+        let mut simpler = desugar::File::last();
+        let mut generators = resume::Rewrite::default();
+        for s in scripts {
+            let body = std::mem::take(s).into_iter().map(ast::ModuleItem::Stmt).collect();
+            let mut module = ast::Module { body, ..Default::default() };
+            module.visit_mut_with(&mut simpler);
+            module.visit_mut_with(&mut generators);
+            *s = module.body.into_iter().filter_map(|i| if let ast::ModuleItem::Stmt(s) = i { Some(s) } else { None }).collect();
+        }
+        match simpler.error.take().or(generators.error.take()) {
+            Some((span, why)) => self.err(span, why),
+            None => Ok(()),
+        }
+    }
+
     fn finish(mut self, orders: &[Vec<usize>]) -> R<Joined> {
         // What each file's names mean, for those that are not its own locals.
         let mut meanings = Vec::new();
@@ -518,6 +544,8 @@ impl Joiner<'_> {
         // `a$m1` is a part of `a$m12`, and of `aa$m1`.
         renamed.sort_by_key(|(new, _)| std::cmp::Reverse(new.len()));
         let mut body = Vec::new();
+        // Where the statements of each file of JavaScript go in `body`.
+        let (mut scripts, mut places) = (Vec::new(), Vec::new());
         for (k, id) in orders.iter().enumerate().flat_map(|(k, o)| o.iter().enumerate().map(move |(i, id)| ((i == 0).then_some(k), *id))) {
             if let Some(k) = k.filter(|k| *k > 0) {
                 let name = ast::Expr::Ident(ast::Ident::new_no_ctxt(format!("{WORKER}{}", k - 1).into(), Span::default()));
@@ -534,12 +562,36 @@ impl Joiner<'_> {
             if let Some(e) = r.error {
                 return Err(e);
             }
-            body.extend(stmts.into_iter().map(ast::ModuleItem::Stmt));
+            if self.files[id].javascript {
+                places.push(body.len());
+                scripts.push(stmts);
+            } else {
+                body.extend(stmts.into_iter().map(ast::ModuleItem::Stmt));
+            }
+        }
+        let mut wanted: HashSet<String> = HashSet::new();
+        if !scripts.is_empty() {
+            let mut outside = Idents::default();
+            body.iter().for_each(|i| i.visit_with(&mut outside));
+            let typed = self.files.iter().any(|f| !f.javascript && !f.built_in);
+            self.typed(&mut scripts, typed.then_some(&outside.0))?;
+            let mut names = Idents::default();
+            scripts.iter().for_each(|s| s.visit_with(&mut names));
+            wanted = names.0;
+            for (at, stmts) in places.into_iter().zip(scripts).rev() {
+                body.splice(at..at, stmts.into_iter().map(ast::ModuleItem::Stmt));
+            }
+            for i in &body {
+                if let ast::ModuleItem::Stmt(ast::Stmt::Decl(d)) = i {
+                    let mut own = HashSet::new();
+                    declared(d, &mut own);
+                    wanted.retain(|n| !own.contains(n));
+                }
+            }
         }
         // The library's functions, and its classes that the program uses
         // and does not declare, after the program.
         let mut library = Vec::new();
-        let mut wanted: HashSet<String> = HashSet::new();
         for (id, names) in used.iter().enumerate() {
             wanted.extend(names.iter().filter(|n| !meanings[id].contains_key(*n)).cloned());
         }
@@ -571,7 +623,7 @@ impl Joiner<'_> {
                 declared(d, &mut own);
             }
         }
-        let mut needs = Needs { javascript: self.javascript.take(), ..Needs::default() };
+        let mut needs = Needs { javascript: self.javascript.take(), own: renamed.iter().cloned().collect(), ..Needs::default() };
         for (names, uses, start, item) in items {
             if start {
                 needs.start.extend(names.iter().cloned());
@@ -699,9 +751,9 @@ fn declared(d: &ast::Decl, names: &mut HashSet<String>) {
         ast::Decl::Fn(f) => _ = names.insert(f.ident.sym.to_string()),
         ast::Decl::Var(v) => {
             for d in &v.decls {
-                if let ast::Pat::Ident(b) = &d.name {
-                    names.insert(b.id.sym.to_string());
-                }
+                let mut found = super::infer::Names::default();
+                d.name.visit_with(&mut found);
+                names.extend(found.0.iter().map(|i| i.sym.to_string()));
             }
         }
         ast::Decl::TsInterface(i) => _ = names.insert(i.id.sym.to_string()),
@@ -922,6 +974,26 @@ impl VisitMut for Rename<'_> {
             value.visit_mut_with(self);
             if !matches!(&value, ast::Expr::Ident(v) if v.sym == i.sym) {
                 *p = ast::Prop::KeyValue(ast::KeyValueProp { key, value: Box::new(value) });
+            }
+            return;
+        }
+        p.visit_mut_children_with(self);
+    }
+
+    // `{ a = 1 }` in a pattern.
+    fn visit_mut_object_pat_prop(&mut self, p: &mut ast::ObjectPatProp) {
+        if let ast::ObjectPatProp::Assign(a) = p {
+            let key = ast::PropName::Ident(ast::IdentName::new(a.key.id.sym.clone(), a.span));
+            let mut to = a.key.clone();
+            to.id.visit_mut_with(self);
+            a.value.visit_mut_with(self);
+            if to.id.sym != a.key.id.sym {
+                let to = ast::Pat::Ident(to);
+                let value = match a.value.take() {
+                    Some(right) => ast::Pat::Assign(ast::AssignPat { span: a.span, left: Box::new(to), right }),
+                    None => to,
+                };
+                *p = ast::ObjectPatProp::KeyValue(ast::KeyValuePatProp { key, value: Box::new(value) });
             }
             return;
         }

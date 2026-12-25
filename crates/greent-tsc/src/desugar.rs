@@ -85,7 +85,7 @@ fn or_default(value: ast::Expr, default: Option<ast::Expr>, span: Span) -> ast::
 }
 
 /// `console.log` and the like.
-fn is_console(e: &ast::Expr) -> bool {
+pub(super) fn is_console(e: &ast::Expr) -> bool {
     matches!(e, ast::Expr::Member(m) if matches!(&*m.obj, ast::Expr::Ident(o) if &*o.sym == "console") && matches!(m.prop, ast::MemberProp::Ident(_)))
 }
 
@@ -199,6 +199,12 @@ pub(super) struct File {
 }
 
 impl File {
+    /// The pass over the files of JavaScript, after the names of all files
+    /// are settled: its names must differ from those of any other pass.
+    pub(super) fn last() -> Self {
+        Self { temps: 1_000_000, ..Self::default() }
+    }
+
     fn temp(&mut self) -> String {
         self.temps += 1;
         format!("%d{}", self.temps)

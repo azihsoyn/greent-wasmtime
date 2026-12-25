@@ -141,6 +141,7 @@ impl<'a> Compiler<'a> {
             .classes
             .iter()
             .map(|c| if c.object.is_some() { String::new() } else { c.generic.as_ref().map_or(c.shown.clone(), |g| g.0.clone()) })
+            .map(|n| self.own.get(&n).cloned().unwrap_or(n))
             .collect();
         let mut lits: Vec<usize> = names.iter().map(|n| self.lit_index(n.encode_utf16().collect())).collect();
         Self::by_number(&mut out, count, "(local.get $id)", &mut |c| format!("(return (call $lit{}))", lits[c]));

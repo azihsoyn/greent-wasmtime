@@ -1,0 +1,5 @@
+import origin, { Vec, unit, far, list, last, name, seen } from "./js/geom.mjs"; import * as M from "./js/math.mjs"; import { sum as total, opts, table } from "./js/math.mjs"; import { basename } from "node:path"; import fs from "node:fs";
+const v = new Vec(3, 4); console.log(v.len(), v.add(unit), origin().add(v).len(), far, last, name, seen(), M.count, M.p + M.q); list.push(v); console.log(list, total(list.map((l) => l.len()))); 
+opts.depth = "deep"; console.log(opts, basename("/a/b.txt"), typeof fs.existsSync); table.x = 1; table["y"] = [2]; console.log(table); for (const k of M.upto(3)) console.log(k); M.later(4).then((r) => console.log("later", r)); console.log(await M.later(2.5));
+let i = 7; { let count = 1; count++; console.log(count, i); } class Vec3 extends Vec { constructor(x, y, z) { super(x, y); this.z = z; } len() { return M.hyp(super.len(), this.z); } } console.log(new Vec3(1, 2, 2).len(), new Vec3(1, 2, 2)); const { x, y: name2 = 5 } = v; console.log(x, name2); v.x = "s"; console.log(v.x);
+function get(o, k) { return o[k]; } console.log(get(list, 0).x, get([1.5], 0), M.sum([0.5, 1]));

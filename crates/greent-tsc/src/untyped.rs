@@ -20,38 +20,33 @@ pub(super) fn is_javascript(name: &str) -> bool {
     [".js", ".mjs", ".cjs"].iter().any(|e| name.ends_with(e))
 }
 
-pub(super) fn add_types(module: &mut ast::Module) {
-    module.visit_mut_with(&mut Plainer);
-    let infer = infer::infer(module);
-    let top = module.body.iter().filter_map(|m| match m {
-        ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Class(c))) => Some(c.ident.sym.to_string()),
-        ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(ast::ExportDecl { decl: ast::Decl::Class(c), .. })) => Some(c.ident.sym.to_string()),
+/// Adds the types to the statements of all files of JavaScript. For
+/// `outside`, see `infer`.
+pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<String>>) {
+    files.iter_mut().for_each(|f| f.visit_mut_with(&mut Plainer));
+    let infer = infer::infer(files, outside);
+    let top = files.iter().flatten().filter_map(|s| match s {
+        ast::Stmt::Decl(ast::Decl::Class(c)) => Some(c.ident.sym.to_string()),
         _ => None,
     });
     let top = top.collect();
     let mut classes = Classes::default();
-    module.visit_with(&mut classes);
+    files.iter().for_each(|f| f.visit_with(&mut classes));
     let mut types = Types { infer, top, classes: classes.0 };
-    // Imports and exports keep their places among the statements.
-    let mut kept = Vec::new();
-    let place = ast::Ident::new_no_ctxt("%item".into(), module.span);
-    let stmts = module.body.drain(..).map(|m| match m {
-        ast::ModuleItem::Stmt(s) => s,
-        ast::ModuleItem::ModuleDecl(d) => {
-            kept.push(d);
-            let body = Box::new(ast::Stmt::Empty(ast::EmptyStmt { span: place.span }));
-            ast::Stmt::Labeled(ast::LabeledStmt { span: place.span, label: place.clone(), body })
-        }
-    });
-    let mut stmts = stmts.collect();
-    types.vars(&[], &mut stmts);
-    let mut kept = kept.into_iter();
-    let body = stmts.into_iter().map(|s| match s {
-        ast::Stmt::Labeled(l) if l.label.sym == place.sym => ast::ModuleItem::ModuleDecl(kept.next().expect("one for each place")),
-        s => ast::ModuleItem::Stmt(s),
-    });
-    module.body = body.collect();
-    module.visit_mut_with(&mut types);
+    for f in files {
+        types.vars(&[], f);
+        f.visit_mut_with(&mut types);
+    }
+}
+
+/// The names of the `var`s of `stmts`, a file of JavaScript, which are at its
+/// top level wherever they are written.
+pub(super) fn var_names(stmts: &[ast::Stmt], names: &mut HashSet<String>) {
+    let mut found = Names::default();
+    let mut vars = Vars::default();
+    stmts.visit_with(&mut vars);
+    vars.found.iter().for_each(|(p, _)| p.visit_with(&mut found));
+    names.extend(found.0.iter().map(|i| i.sym.to_string()));
 }
 
 fn keyword(kind: ast::TsKeywordTypeKind, span: Span) -> Box<ast::TsType> {
@@ -572,6 +567,13 @@ impl VisitMut for Types {
 
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
         e.visit_mut_children_with(self);
+        if let ast::Expr::Assign(a) = e {
+            if let (ast::AssignTarget::Pat(ast::AssignTargetPat::Object(_)), ast::Expr::Object(_)) = (&a.left, &*a.right) {
+                let (span, expr) = (a.span, a.right.clone());
+                let type_ann = keyword(ast::TsKeywordTypeKind::TsAnyKeyword, span);
+                *a.right = ast::Expr::TsAs(ast::TsAsExpr { span, expr, type_ann });
+            }
+        }
         let ast::Expr::Array(a) = e else { return };
         let Some(elements) = self.infer.elements(at(a)) else { return };
         let span = a.span;
@@ -634,6 +636,10 @@ impl VisitMut for Types {
     fn visit_mut_var_decl(&mut self, v: &mut ast::VarDecl) {
         for d in &mut v.decls {
             let span = d.span;
+            if let (ast::Pat::Object(o), Some(ast::Expr::Object(_))) = (&mut d.name, d.init.as_deref()) {
+                // It can ask for what is not in the object.
+                o.type_ann = o.type_ann.take().or_else(|| any(span));
+            }
             let ast::Pat::Ident(i) = &mut d.name else { continue };
             if i.type_ann.is_some() {
                 continue;
@@ -669,7 +675,23 @@ impl VisitMut for Types {
 struct Plainer;
 
 impl VisitMut for Plainer {
+    fn visit_mut_callee(&mut self, c: &mut ast::Callee) {
+        if !matches!(c, ast::Callee::Expr(f) if super::desugar::is_console(f)) {
+            c.visit_mut_children_with(self);
+        }
+    }
+
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        if super::desugar::is_console(e) {
+            // As a value, it takes any number of arguments.
+            let (span, id) = (e.span(), ast::Ident::new_no_ctxt("%a".into(), e.span()));
+            let all = ast::ExprOrSpread { spread: Some(span), expr: Box::new(ast::Expr::Ident(id.clone())) };
+            let callee = ast::Callee::Expr(Box::new(e.clone()));
+            let body = Box::new(ast::ArrowFunctionBody::Expr(Box::new(ast::Expr::Call(ast::CallExpr { span, callee, args: vec![all], ..Default::default() }))));
+            let rest = ast::Pat::Rest(ast::RestPat { span, dot3_token: span, arg: Box::new(ast::Pat::Ident(id.into())), type_ann: any_array(span) });
+            *e = ast::Expr::Arrow(ast::ArrowExpr { span, params: vec![rest], body, ..Default::default() });
+            return;
+        }
         e.visit_mut_children_with(self);
         let ast::Expr::Call(c) = e else { return };
         let ast::Callee::Expr(f) = &c.callee else { return };

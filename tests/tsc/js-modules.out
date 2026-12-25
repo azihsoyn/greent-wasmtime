@@ -1,0 +1,14 @@
+5 Vec { x: 4, y: 5 } 5 9 1 geom 2 2 11
+[ Vec { x: 3, y: 4 }, Vec { x: 3, y: 4 } ] 10
+{ depth: 'deep', name: 'o' } b.txt function
+{ x: 1, y: [ 2 ] }
+0
+1
+2
+later 8
+5
+2 7
+3 Vec3 { x: 1, y: 2, z: 2 }
+3 4
+s
+3 1.5 1.5

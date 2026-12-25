@@ -970,6 +970,65 @@ impl<'a> Compiler<'a> {
         Ok(ty)
     }
 
+    /// `(...xs) => ...` where a function of type `f` is wanted, which has no
+    /// rest parameter: `(a, b) => { const xs = [a, b]; ... }`.
+    pub(super) fn without_rest(&self, e: &ast::Expr, f: usize) -> Option<ast::Expr> {
+        let sig = self.sig_of(f);
+        let last = match e {
+            ast::Expr::Arrow(a) => a.params.last(),
+            ast::Expr::Fn(f) => f.function.params.last().map(|p| &p.pat),
+            _ => None,
+        };
+        let Some(ast::Pat::Rest(rest)) = last else { return None };
+        let before = match e {
+            ast::Expr::Arrow(a) => a.params.len() - 1,
+            ast::Expr::Fn(f) => f.function.params.len() - 1,
+            _ => unreachable!("just checked"),
+        };
+        // How many are given is not known if some can be left out. In
+        // JavaScript that shows only in elements that can be undefined.
+        let given = sig.params.get(before..)?;
+        if sig.rest || !self.in_javascript && given.iter().any(|t| self.takes_undefined(*t) && !self.is_unknown(*t)) {
+            return None;
+        }
+        let span = rest.span;
+        let names: Vec<ast::Ident> = (0..given.len()).map(|i| ast::Ident::new_no_ctxt(format!("%r{i}").into(), span)).collect();
+        let elems = names.iter().map(|n| Some(ast::ExprOrSpread { spread: None, expr: Box::new(ast::Expr::Ident(n.clone())) })).collect();
+        let mut to = (*rest.arg).clone();
+        if let ast::Pat::Ident(b) = &mut to {
+            b.type_ann = b.type_ann.take().or(rest.type_ann.clone());
+        }
+        let init = Some(Box::new(ast::Expr::Array(ast::ArrayLit { span, elems })));
+        let decls = vec![ast::VarDeclarator { span, name: to, init, definite: false }];
+        let all = ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span, kind: ast::VarDeclKind::Let, decls, ..Default::default() })));
+        let params = names.into_iter().map(|n| ast::Pat::Ident(n.into()));
+        let mut e = e.clone();
+        match &mut e {
+            ast::Expr::Arrow(a) => {
+                a.params.pop();
+                a.params.extend(params);
+                match &mut *a.body {
+                    ast::ArrowFunctionBody::FunctionBody(b) => b.stmts.insert(0, all),
+                    ast::ArrowFunctionBody::Expr(x) => {
+                        let (span, x) = (x.span(), x.clone());
+                        let gives = match sig.ret {
+                            Ty::Void if !self.hint_params_only => ast::Stmt::Expr(ast::ExprStmt { span, expr: x }),
+                            _ => ast::Stmt::Return(ast::ReturnStmt { span, arg: Some(x) }),
+                        };
+                        *a.body = ast::ArrowFunctionBody::FunctionBody(ast::FunctionBody { span, stmts: vec![all, gives], ..Default::default() });
+                    }
+                }
+            }
+            ast::Expr::Fn(f) => {
+                f.function.params.pop();
+                f.function.params.extend(params.map(|pat| ast::Param { span, decorators: Vec::new(), pat }));
+                f.function.body.as_mut()?.stmts.insert(0, all);
+            }
+            _ => unreachable!("just checked"),
+        }
+        Some(e)
+    }
+
     /// The type of an array literal by its elements.
     /// The type of the elements of tuple `id` together.
     pub(super) fn tuple_elem(&self, id: usize) -> Option<Ty> {

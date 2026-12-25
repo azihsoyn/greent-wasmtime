@@ -1,0 +1,2 @@
+const hs = []; hs.push(console.log); hs[0]("a", "b"); [1, "x"].forEach(console.log); new Set([1]).forEach(console.log); Promise.resolve(4).then(console.log); setTimeout(console.log, 1, "t", 2); const log = console.log; log("p", 1); [3].map(console.error); console.log?.("opt"); function on(f) { f("a", "b"); } on(console.log); const o = { log: console.log }; o.log(1, 2);
+function f() { const { a, far = 9, ...rest } = { a: 1, b: 2 }; console.log(a, far, rest); } f(); let p, q; ({ p, q = 3 } = { p: 1 }); console.log(p, q);

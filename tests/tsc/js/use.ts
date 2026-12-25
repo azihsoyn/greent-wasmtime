@@ -1,0 +1,1 @@
+import { nums, add, Base } from "./c.mjs"; export function change(xs: any[]): void { xs.push("ts"); nums.push(4.5); } export function viaTs(): any { const b: any = new Base(); b.id = "text"; return [add("t", "s"), b]; }
