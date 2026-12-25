@@ -1,0 +1,30 @@
+"$2 $1" Smith John, Jane Doe | Smith John, Doe Jane
+"$$" $, Jane Doe | $, $
+"$&!" John Smith!, Jane Doe | John Smith!, Jane Doe!
+"[$`]" [], Jane Doe | [], [John Smith, ]
+"[$']" [, Jane Doe], Jane Doe | [, Jane Doe], []
+"$" $, Jane Doe | $, $
+"a$" a$, Jane Doe | a$, a$
+"$$1" $1, Jane Doe | $1, $1
+"$0" $0, Jane Doe | $0, $0
+"$3" $3, Jane Doe | $3, $3
+"$1$1" JohnJohn, Jane Doe | JohnJohn, JaneJane
+"$10" John0, Jane Doe | John0, Jane0
+"$01" John, Jane Doe | John, Jane
+"$02x" Smithx, Jane Doe | Smithx, Doex
+"$12" John2, Jane Doe | John2, Jane2
+"$<a>" $<a>, Jane Doe | $<a>, $<a>
+"$<" $<, Jane Doe | $<, $<
+"$x$1" $xJohn, Jane Doe | $xJohn, $xJane
+"$$$1$$" $John$, Jane Doe | $John$, $Jane$
+"" , Jane Doe | , 
+"$&$&" John SmithJohn Smith, Jane Doe | John SmithJohn Smith, Jane DoeJane Doe
+"é$1ü" éJohnü, Jane Doe | éJohnü, éJaneü
+"$<last> $<first>" Smith John, Doe Jane
+"$<none>|" |, |
+"$<last" $<last, $<last
+"$2$<first>" SmithJohn, DoeJane
+"$<>" , 
+"$<first>$<first>" JohnJohn, JaneJane
+[a][b][c][a][b][c] aXXbXX -abca-bcb-cc- aaa
+lkjaa3a2 <><b>
