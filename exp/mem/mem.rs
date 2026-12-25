@@ -30,6 +30,45 @@ fn main() {
             threads.collect::<Vec<_>>().into_iter().map(|t| t.join().unwrap()).sum()
         }
         "tree" => sum(black_box(&tree(20))),
+        // A small allocation between about a microsecond of other work.
+        "mixed" => {
+            let threads = (0..4).map(|t| std::thread::spawn(move || {
+                let mut x: u64 = t + 1;
+                for _ in 0..20_000 {
+                    let mut v = black_box(vec![x; 8]);
+                    for i in 0..1000 {
+                        x = x.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ i;
+                    }
+                    v[0] = x;
+                    x ^= black_box(&v).iter().sum::<u64>() & 1;
+                }
+                x
+            }));
+            threads.collect::<Vec<_>>().into_iter().fold(0, |a, t| a ^ t.join().unwrap())
+        }
+        // Two threads that take turns, waiting with `yield_now`.
+        "turns" => {
+            static TURN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            use std::sync::atomic::Ordering::SeqCst;
+            let threads = (0..2).map(|me| std::thread::spawn(move || {
+                for i in 0..20_000 {
+                    while TURN.load(SeqCst) != i * 2 + me {
+                        std::thread::yield_now();
+                    }
+                    TURN.fetch_add(1, SeqCst);
+                }
+                1
+            }));
+            threads.collect::<Vec<_>>().into_iter().map(|t| t.join().unwrap()).sum()
+        }
+        // Many threads that only yield.
+        "yields" => {
+            let threads = (0..64).map(|_| std::thread::spawn(|| {
+                (0..5000).for_each(|_| std::thread::yield_now());
+                1
+            }));
+            threads.collect::<Vec<_>>().into_iter().map(|t| t.join().unwrap()).sum()
+        }
         "vec" => {
             let mut v = Vec::new();
             for i in 0..8_000_000u64 {

@@ -1,0 +1,64 @@
+diff --git a/src/executor.rs b/src/executor.rs
+index 749353c..085702e 100644
+--- a/src/executor.rs
++++ b/src/executor.rs
+@@ -406,6 +406,25 @@ pub fn yield_to_global() -> bool {
+     }
+ }
+ 
++/// Waits for up to `d` while this worker has nothing else to run.
++pub fn pause_for(d: Duration, busy: Duration) {
++    let Some(ctx) = current_ctx() else { return };
++    if ctx.exec.stats.len() < 2 {
++        return;
++    }
++    let other = || {
++        !ctx.local.is_empty()
++            || !ctx.exec.runnext[ctx.id].is_empty()
++            || !ctx.exec.injector.is_empty()
++            || !ctx.exec.preempted.is_empty()
++    };
++    if other() {
++        spin_for(d.min(busy), || false);
++    } else {
++        spin_for(d, other);
++    }
++}
++
+ /// A task held by a worker's chain was notified; if that is this worker, queue
+ /// it as a handoff candidate. Wakes from elsewhere are picked up on release.
+ fn note_chain_notified(t: &Arc<Task>) {
+diff --git a/src/runtime.rs b/src/runtime.rs
+index 2a4232b..3420f21 100644
+--- a/src/runtime.rs
++++ b/src/runtime.rs
+@@ -883,6 +883,7 @@ impl<T: 'static> From<AsideDone> for Aside<T> {
+ 
+ #[derive(Default)]
+ struct LocalStats {
++    yields: (u64, Option<std::time::Instant>),
+     preemptions: u64,
+     parks: u64,
+     wait_not_equal: u64,
+@@ -2287,7 +2288,21 @@ fn add_wasi(linker: &mut Linker<Host>) -> wasmtime::Result<()> {
+     })?;
+     linker.func_wrap_async(WASI, "sched_yield", |mut caller: Caller<'_, Host>, (): ()| {
+         Box::new(async move {
++            static CFG: std::sync::OnceLock<[u64; 4]> = std::sync::OnceLock::new();
++            let [min, max, gap, busy] = *CFG.get_or_init(|| {
++                ["YS_MIN", "YS_MAX", "YS_GAP", "YS_BUSY"]
++                    .map(|n| std::env::var(n).ok().and_then(|v| v.parse().ok()).unwrap_or(0u64))
++            });
++            if max > 0 {
++                let y = &mut caller.data_mut().local.yields;
++                let again = y.1.is_some_and(|t| (t.elapsed().as_nanos() as u64) < gap);
++                y.0 = if again { (y.0 * 2).min(max) } else { min };
++                crate::executor::pause_for(Duration::from_nanos(y.0), Duration::from_nanos(busy));
++            }
+             yield_global().await;
++            if max > 0 {
++                caller.data_mut().local.yields.1 = Some(std::time::Instant::now());
++            }
+             if caller.data().shared.stopped.load(Ordering::Relaxed) {
+                 return Err(stopped_error());
+             }
