@@ -769,6 +769,12 @@ fn js_dictionaries_matches_node() {
     run_file("js-dictionaries", "js");
 }
 
+/// JavaScript: objects of several shapes in one place.
+#[test]
+fn js_tagged_matches_node() {
+    run_file("js-tagged", "js");
+}
+
 /// JavaScript: patterns, and objects in classes, arrays and functions.
 #[test]
 fn js_patterns_matches_node() {

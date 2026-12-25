@@ -33,6 +33,9 @@ pub(super) const OF_ALL: [&str; 12] = [
     "propertyIsEnumerable", "toLocaleString", "toString", "valueOf",
 ];
 
+/// How many shapes an object in one place can have.
+const MOST_SHAPES: usize = 8;
+
 /// Before the number in the name of an object literal's type.
 pub(super) const SHAPE: &str = "%o";
 
@@ -42,17 +45,23 @@ pub(super) struct Set {
     pub(super) bits: u8,
     /// An instance of this class or of one that extends it.
     pub(super) class: Option<usize>,
+    /// If that is a shape, the others that it can be.
+    pub(super) more: BTreeSet<usize>,
     /// Functions, by where they start.
-    fns: BTreeSet<u32>,
+    pub(super) fns: BTreeSet<u32>,
     /// Where the arrays are made. What their elements can be is in
     /// `Slot::Element`; arrays that meet somewhere have the same.
-    arrays: BTreeSet<u32>,
+    pub(super) arrays: BTreeSet<u32>,
 }
 
 impl Set {
     /// Whether it is nothing but arrays, or not there.
     fn only_arrays(&self) -> bool {
         self.bits & !(NULL | UNDEF) == ARR && self.class.is_none() && self.fns.is_empty()
+    }
+
+    fn classes(&self) -> impl Iterator<Item = usize> + '_ {
+        self.class.into_iter().chain(self.more.iter().copied())
     }
 
     pub(super) fn holds_functions(&self) -> bool {
@@ -298,31 +307,30 @@ impl Infer {
 
     /// Whether what is stored in any value can be stored in a `c`.
     fn reached(&self, c: usize, of: &Set) -> bool {
-        !self.is_shape(c) || self.one(c) == c && (self.loose_classes.contains(&c) || of.class.is_some_and(|o| self.one(o) == c))
+        !self.is_shape(c) || self.one(c) == c && (self.loose_classes.contains(&c) || of.classes().any(|o| self.one(o) == c))
     }
 
-    /// Two shapes, or a shape and a class, that meet: what both are.
-    fn meet(&mut self, a: usize, b: usize) -> Option<usize> {
-        let (a, b) = (self.one(a), self.one(b));
-        if a == b {
-            return Some(a);
+    /// Makes one of the shapes that have the same properties. A dictionary
+    /// makes dictionaries of all that it meets. Gives what is left.
+    fn meet(&mut self, shapes: BTreeSet<usize>) -> BTreeSet<usize> {
+        let shapes: BTreeSet<usize> = shapes.into_iter().map(|c| self.one(c)).collect();
+        let dictionary = shapes.iter().any(|c| self.dictionaries.contains(c));
+        let mut left: BTreeSet<usize> = BTreeSet::new();
+        for from in shapes {
+            let Some(to) = left.iter().copied().find(|c| dictionary || self.classes[*c].keys == self.classes[from].keys) else {
+                left.insert(from);
+                continue;
+            };
+            self.one_with.insert(from, to);
+            if self.loose_classes.contains(&from) {
+                self.loose_classes.insert(to);
+            }
+            if dictionary {
+                self.dictionaries.extend([from, to]);
+            }
+            self.changed = true;
         }
-        let dictionary = self.dictionaries.contains(&a) || self.dictionaries.contains(&b);
-        if !self.is_shape(a) || !self.is_shape(b) || !(dictionary || self.classes[a].keys == self.classes[b].keys) {
-            self.loosen(a);
-            self.loosen(b);
-            return None;
-        }
-        let (to, from) = (a.min(b), a.max(b));
-        self.one_with.insert(from, to);
-        if self.loose_classes.contains(&a) || self.loose_classes.contains(&b) {
-            self.loose_classes.insert(to);
-        }
-        if dictionary {
-            self.dictionaries.extend([from, to]);
-        }
-        self.changed = true;
-        Some(to)
+        left
     }
 
     /// The parameters and the result of the only function that `s` holds, if
@@ -362,13 +370,23 @@ impl Infer {
         to.bits |= from.bits;
         to.fns.extend(&from.fns);
         to.arrays.extend(&from.arrays);
+        let all: BTreeSet<usize> = to.classes().chain(from.classes()).collect();
+        let shapes = all.iter().filter(|c| self.is_shape(**c)).count();
         to.class = match (to.class, from.class) {
-            (Some(a), Some(b)) if a != b && (self.is_shape(a) || self.is_shape(b)) => {
-                let both = self.meet(a, b);
-                if both.is_none() {
+            _ if shapes > 0 => {
+                to.more = BTreeSet::new();
+                if shapes < all.len() {
                     to.bits |= ANY;
+                    None
+                } else {
+                    let mut left = self.meet(all.clone());
+                    if left.len() > MOST_SHAPES {
+                        to.bits |= ANY;
+                    }
+                    let first = left.pop_first();
+                    to.more = left;
+                    first
                 }
-                both
             }
             (Some(a), Some(b)) if a != b => {
                 let other = self.line(b);
@@ -381,7 +399,8 @@ impl Infer {
             (a, b) => a.or(b),
         };
         if to.bits & ANY != 0 {
-            for c in [to.class.take(), from.class].into_iter().flatten() {
+            (to.class, to.more) = (None, BTreeSet::new());
+            for c in all {
                 if self.is_shape(c) {
                     self.loosen(c);
                 }
@@ -407,7 +426,7 @@ impl Infer {
         for a in &s.arrays {
             self.changed |= self.loose_arrays.insert(*a);
         }
-        if let Some(c) = s.class {
+        for c in s.classes() {
             self.loosen(c);
         }
     }
@@ -736,7 +755,7 @@ impl Infer {
 
     /// The properties of the objects that `v` is, if it is nothing else.
     pub(super) fn fields_of(&self, v: &Set) -> Option<&HashSet<String>> {
-        let c = v.class.filter(|c| v.bits == 0 && v.fns.is_empty() && self.is_shape(*c) && !self.is_dictionary(*c))?;
+        let c = v.class.filter(|c| v.more.is_empty() && v.bits == 0 && v.fns.is_empty() && self.is_shape(*c) && !self.is_dictionary(*c))?;
         Some(&self.classes[self.one(c)].fields)
     }
 
@@ -748,6 +767,7 @@ impl Infer {
             let mut v = v.clone();
             for s in [&mut is, &mut v] {
                 s.class = s.class.map(|c| self.one(c));
+                s.more = s.more.iter().map(|c| self.one(*c)).collect();
             }
             !declares || is == v
         };
@@ -755,7 +775,7 @@ impl Infer {
             ast::Pat::Ident(i) => same(&i.id, v),
             ast::Pat::Expr(_) => !declares,
             ast::Pat::Object(o) => {
-                let Some(c) = v.class.filter(|c| self.is_shape(*c) && !self.is_dictionary(*c)) else { return false };
+                let Some(c) = v.class.filter(|c| v.more.is_empty() && self.is_shape(*c) && !self.is_dictionary(*c)) else { return false };
                 let field = |x: &str| self.classes[self.one(c)].fields.contains(x).then(|| self.slots.get(&Slot::Field(self.one(c), x.into())).cloned().unwrap_or_default());
                 v.bits & !(NULL | UNDEF) == 0
                     && o.props.iter().all(|p| match p {
@@ -849,6 +869,14 @@ impl Infer {
         if self.only_dictionary(of) {
             return just(ANY);
         }
+        if !of.more.is_empty() && of.bits & !(NULL | UNDEF) == 0 && !OF_ALL.contains(&x) {
+            let mut out = Set::default();
+            for class in of.classes().map(Some).collect::<Vec<_>>() {
+                let v = self.read(&Set { class, ..Set::default() }, x);
+                self.union(&mut out, &v);
+            }
+            return out;
+        }
         if let (Some(c), 0) = (of.class.filter(|c| self.is_shape(*c)), of.bits & !(NULL | UNDEF)) {
             if self.owner(c, x).is_none() && !OF_ALL.contains(&x) {
                 return just(UNDEF);
@@ -896,7 +924,7 @@ impl Infer {
         if self.only_dictionary(of) {
             return self.escape(&v);
         }
-        if let (Some(c), 0) = (of.class, of.bits & !(NULL | UNDEF)) {
+        if let (Some(c), 0, true) = (of.class, of.bits & !(NULL | UNDEF), of.more.is_empty()) {
             if let Some(o) = self.owner(c, x) {
                 return self.join(Slot::Field(o, x.into()), &v);
             }
@@ -925,13 +953,13 @@ impl Infer {
 
     /// Whether it is nothing but objects that are dictionaries, or not there.
     fn only_dictionary(&self, of: &Set) -> bool {
-        of.bits & !(NULL | UNDEF) == 0 && of.fns.is_empty() && of.class.is_some_and(|c| self.is_dictionary(c))
+        of.bits & !(NULL | UNDEF) == 0 && of.fns.is_empty() && of.class.is_some() && of.classes().all(|c| self.is_dictionary(c))
     }
 
     /// `of[key]`, where the key is not a number, is read or stored. Gives
     /// whether that is all there is to it.
     fn keyed(&mut self, of: &Set) -> bool {
-        if let Some(c) = of.class.filter(|c| self.is_shape(*c)) {
+        for c in of.classes().filter(|c| self.is_shape(*c)).collect::<Vec<_>>() {
             self.dictionary(c);
         }
         self.only_dictionary(of)

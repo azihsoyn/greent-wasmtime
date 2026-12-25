@@ -1,0 +1,39 @@
+circle 12 2 true
+rect 12 undefined false
+other undefined undefined true
+17 {
+  kind: 'bin',
+  op: '+',
+  l: { kind: 'num', value: 2 },
+  r: {
+    kind: 'bin',
+    op: '*',
+    l: { kind: 'name', name: 'x' },
+    r: { kind: 'num', value: 5 }
+  }
+} 2 * undefined
+1 t undefined { a: 1, b: 't' } number true false [ 'a', 'b' ] {"a":1,"b":"t"} true
+5 undefined x { t: 5, s: 'x' }
+text
+text 7 x
+{ a: 1, b: 2, c: 3 } [ 'a', 'b', 'c' ]
+{ k1: 4 }
+42 null 2
+Cannot read properties of undefined (reading 'kind')
+Cannot read properties of null (reading 'odd')
+true { deep: true }
+1 [
+  { type: 'add', n: 1 },
+  { type: 'set', v: { deep: true } },
+  { type: 'end' }
+]
+1 2 undefined
+1 object
+undefined number
+undefined string
+undefined object
+null null
+[
+  0, 0, 1, 0, 0,
+  0, 0, 0, 0, 1
+]

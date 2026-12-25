@@ -183,6 +183,51 @@ impl<'a> Compiler<'a> {
         self.there(func, span, ty, "__noObject", &name, sets)
     }
 
+    /// `x.name` in JavaScript, with `x` on the stack, which is one of
+    /// several object literals: the field of the one it is, or undefined.
+    /// `None`, with `x` still there, if it can be anything else.
+    pub(super) fn shapes_read(&mut self, func: &mut Func, m: &ast::MemberExpr, ty: Ty) -> R<Option<Ty>> {
+        let (Ty::Union(u), Some(name)) = (self.non_nullish(ty), field(&m.prop)) else { return Ok(None) };
+        let mut shapes = Vec::new();
+        for t in self.members(u) {
+            match t {
+                Ty::Obj(c) if self.classes[c].name.starts_with(super::infer::SHAPE) && !self.open(c) => shapes.push((c, self.field(c, &name))),
+                _ => return Ok(None),
+            }
+        }
+        if !self.loose_arrays(func) || super::infer::OF_ALL.contains(&&*name) || shapes.iter().all(|s| s.1.is_none()) {
+            return Ok(None);
+        }
+        self.there(func, right_span(&m.obj), ty, "__noObject", &name, false)?;
+        let mut types: Vec<Ty> = shapes.iter().map(|s| s.1.map_or(Ty::Undef, |f| f.1)).collect();
+        types.sort_by_key(|t| format!("{t:?}"));
+        types.dedup();
+        let gives = match &types[..] {
+            [t] => *t,
+            t if t.iter().all(|t| matches!(t, Ty::Num | Ty::Int)) => Ty::Num,
+            t if t.iter().all(|t| matches!(t, Ty::Num | Ty::Int | Ty::Opt | Ty::Undef)) => Ty::Opt,
+            _ => self.union_of(types),
+        };
+        func.emit(&format!("block $read (param anyref) (result {})", self.wt(gives)));
+        for (c, f) in &shapes {
+            let Some((i, t)) = *f else { continue };
+            let cn = self.cname(*c);
+            func.emit(&format!("block $other (param anyref) (result anyref)\nbr_on_cast_fail $other anyref (ref ${cn})\nstruct.get ${cn} {i}"));
+            match (t, gives) {
+                (Ty::Int, Ty::Num | Ty::Opt) => func.emit("f64.convert_i32_s"),
+                (_, Ty::Union(_)) => func.code.push_str(super::unions::to_union_code(t)),
+                _ => {}
+            }
+            func.emit("br $read\nend");
+        }
+        if shapes.iter().all(|s| s.1.is_some()) {
+            func.emit("unreachable\nend");
+        } else {
+            func.emit(&format!("drop\n{}\nend", self.undefined_of(gives)));
+        }
+        Ok(Some(gives))
+    }
+
     /// The value of `of` on the stack, of type `ty`, before it is iterated in
     /// JavaScript: null and undefined throw.
     pub(super) fn iterable(&mut self, func: &mut Func, of: &ast::Expr, ty: Ty) -> R<Ty> {
@@ -244,7 +289,7 @@ impl<'a> Compiler<'a> {
         let element = matches!((array, &m.prop), (Ty::Arr(_), ast::MemberProp::Computed(_)));
         let absent = matches!(self.non_nullish(obj), Ty::Obj(c) if self.not_in_class(c, field(&m.prop).as_deref()));
         let rest = self.non_nullish(obj);
-        let absent = absent || rest != obj && self.record_value(rest).is_some();
+        let absent = absent || rest != obj && self.record_value(rest).is_some() || matches!(rest, Ty::Union(_));
         if !(self.is_unknown(obj) || ((element || absent) && self.loose_arrays(func))) {
             return Ok(None);
         }
