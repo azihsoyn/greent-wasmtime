@@ -3376,6 +3376,19 @@ fn runs_code(e: &ast::Expr) -> bool {
         fn visit_update_expr(&mut self, _: &ast::UpdateExpr) {
             self.0 = true;
         }
+        fn visit_unary_expr(&mut self, u: &ast::UnaryExpr) {
+            self.0 |= u.op == ast::UnaryOp::Delete;
+            swc_ecma_visit::VisitWith::visit_children_with(u, self);
+        }
+        fn visit_await_expr(&mut self, _: &ast::AwaitExpr) {
+            self.0 = true;
+        }
+        fn visit_yield_expr(&mut self, _: &ast::YieldExpr) {
+            self.0 = true;
+        }
+        fn visit_tagged_tpl(&mut self, _: &ast::TaggedTpl) {
+            self.0 = true;
+        }
     }
     let mut runs = Runs::default();
     swc_ecma_visit::VisitWith::visit_with(e, &mut runs);

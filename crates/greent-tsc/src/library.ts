@@ -13,6 +13,8 @@ class Error {
   toString(): string {
     return this.message === "" ? this.name : this.name + ": " + this.message;
   }
+  // Where it was made is not known.
+  get stack(): string { return this.toString() + "\n    at <anonymous>"; }
 }
 
 class TypeError extends Error {
@@ -3294,6 +3296,9 @@ class __Loop {
   made: number = 0;
   now: number = performance.now();
   rejected: __Awaited[] = [];
+  // Of `process.nextTick`. All of them run, then all jobs, and again.
+  ticks: (() => void)[] = [];
+  ticking: boolean = true;
 
   add(job: () => void): void { this.jobs.push(job); }
 
@@ -3335,6 +3340,11 @@ class __Loop {
 
   // One job, or one timer when there are no jobs; false when nothing is left.
   step(): boolean {
+    if (this.ticking) {
+      const tick = this.ticks.shift();
+      if (tick !== undefined) { tick(); return true; }
+      this.ticking = false;
+    }
     if (this.at < this.jobs.length) {
       const job = this.jobs[this.at++];
       if (this.at >= 1024 && this.at * 2 >= this.jobs.length) {
@@ -3344,6 +3354,7 @@ class __Loop {
       job();
       return true;
     }
+    if (this.ticks.length > 0) { this.ticking = true; return true; }
     if (this.rejected.length > 0) {
       const all = this.rejected;
       this.rejected = [];
@@ -3359,6 +3370,7 @@ class __Loop {
       const every = t.every;
       if (every > 0 && t.job !== null) {
         const job = t.job;
+        this.ticking = true;
         job();
         if (t.job !== null) { t.due = this.now + every; t.order = this.made++; this.insert(t); }
       } else {
@@ -3382,6 +3394,7 @@ class __Loop {
   }
 
   fire(t: __Timer): void {
+    this.ticking = true;
     const job = t.job;
     if (job === null) return;
     this.stop(t);
@@ -3397,6 +3410,7 @@ class __Loop {
   // Forgets all that is left to do.
   clear(): void {
     this.jobs = [];
+    this.ticks = [];
     this.at = 0;
     this.round = [];
     this.soon = [];

@@ -100,6 +100,41 @@ pub(super) fn console_value(log: &ast::Expr, n: usize, span: Span) -> ast::Expr 
     ast::Expr::Arrow(ast::ArrowExpr { span, params, body: Box::new(ast::ArrowFunctionBody::Expr(Box::new(body))), ..Default::default() })
 }
 
+/// `__loop.ticking = false`
+pub(super) fn ticks_later() -> ast::Stmt {
+    let span = Span::default();
+    let to = ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(ident("__loop", span)), prop: ast::MemberProp::Ident(ast::IdentName::new("ticking".into(), span)) });
+    stmt(assign(to, ast::Expr::Lit(ast::Lit::Bool(ast::Bool { span, value: false }))).expect("a member"))
+}
+
+/// `Reflect.has(x, k)` is `k in x`, and so on.
+pub(super) fn reflect(e: &mut ast::Expr) {
+    let ast::Expr::Call(c) = e else { return };
+    let ast::Callee::Expr(f) = &c.callee else { return };
+    let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) = &**f else { return };
+    if !matches!(&**obj, ast::Expr::Ident(o) if &*o.sym == "Reflect") || c.args.iter().any(|a| a.spread.is_some()) {
+        return;
+    }
+    let span = c.span;
+    let args: Vec<ast::Expr> = c.args.iter().map(|a| (*a.expr).clone()).collect();
+    let at = |x: &ast::Expr, k: &ast::Expr| ast::MemberExpr { span, obj: Box::new(x.clone()), prop: ast::MemberProp::Computed(ast::ComputedPropName { span, expr: Box::new(k.clone()) }) };
+    let of = |x: &ast::Expr, name: &str| ast::Expr::Member(ast::MemberExpr { span: p.span, obj: Box::new(x.clone()), prop: ast::MemberProp::Ident(ast::IdentName::new(name.into(), p.span)) });
+    *e = match (&*p.sym, &args[..]) {
+        ("ownKeys", [x]) => call(of(&ident("Object", span), "keys"), vec![x.clone()], span),
+        ("has", [x, k]) => ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::In, left: Box::new(k.clone()), right: Box::new(x.clone()) }),
+        ("get", [x, k]) => ast::Expr::Member(at(x, k)),
+        ("apply", [f, this, list]) => call(of(f, "apply"), vec![this.clone(), list.clone()], span),
+        ("construct", [k, list]) => {
+            let args = match list {
+                ast::Expr::Array(a) if a.elems.iter().all(Option::is_some) => a.elems.iter().flatten().cloned().collect(),
+                list => vec![ast::ExprOrSpread { spread: Some(span), expr: Box::new(list.clone()) }],
+            };
+            ast::Expr::New(ast::NewExpr { span, callee: Box::new(k.clone()), args: Some(args), ..Default::default() })
+        }
+        _ => return,
+    };
+}
+
 /// The type that an initializer shows by itself.
 pub(super) fn shown_type(e: &ast::Expr) -> Option<ast::TsType> {
     use ast::TsKeywordTypeKind as K;
@@ -875,6 +910,7 @@ impl VisitMut for File {
                 *e = c;
             }
         }
+        reflect(e);
         // `globalThis.x`
         if let ast::Expr::Member(m) = e {
             if let (ast::Expr::Ident(g), ast::MemberProp::Ident(p)) = (&*m.obj, &m.prop) {
