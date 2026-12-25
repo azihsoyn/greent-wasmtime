@@ -1,0 +1,117 @@
+diff --git a/crates/wasmtime/src/runtime/vm/memory/mmap.rs b/crates/wasmtime/src/runtime/vm/memory/mmap.rs
+index 801a23d6..7d11e5fb 100644
+--- a/crates/wasmtime/src/runtime/vm/memory/mmap.rs
++++ b/crates/wasmtime/src/runtime/vm/memory/mmap.rs
+@@ -54,12 +54,25 @@ pub struct MmapMemory {
+ 
+     // greent patch: see `Engine::set_dense_memories`.
+     dense: bool,
++
++    // Prototype: the pages before this offset are there already.
++    ready: usize,
+ }
+ 
+ /// greent patch: how much of what a dense memory grows by gets its pages at
+ /// once. Without a limit, memory a program grows into and never uses counts too.
+ const POPULATE_ON_GROWTH: usize = 1 << 20;
+ 
++/// Prototype: GREENT_AHEAD=<from MiB>,<step KiB>,<collapse 0|1>.
++fn ahead() -> Option<(usize, usize, bool)> {
++    static A: std::sync::OnceLock<Option<(usize, usize, bool)>> = std::sync::OnceLock::new();
++    *A.get_or_init(|| {
++        let v = std::env::var("GREENT_AHEAD").ok()?;
++        let mut v = v.split(',').map(|x| x.parse::<usize>().unwrap());
++        Some((v.next()? << 20, v.next()? << 10, v.next()? != 0))
++    })
++}
++
+ impl MmapMemory {
+     /// Create a new linear memory instance with specified minimum and maximum
+     /// number of wasm pages.
+@@ -137,6 +150,7 @@ impl MmapMemory {
+             offset_guard_size: offset_guard_bytes,
+             extra_to_reserve_on_growth,
+             dense: false,
++            ready: 0,
+         })
+     }
+ 
+@@ -244,9 +258,35 @@ unsafe impl LinearMemory for MmapMemory {
+                 }
+                 if self.dense {
+                     let start = self.accessible().byte_count();
+-                    let len = difference.byte_count().min(POPULATE_ON_GROWTH);
+-                    // SAFETY: the range became accessible above.
+-                    unsafe { self.mmap.populate(self.pre_guard_size.byte_count() + start, len) };
++                    let pre = self.pre_guard_size.byte_count();
++                    let end = new_accessible.byte_count();
++                    match ahead() {
++                        Some((from, step, collapse)) if end >= from && end - start < step => {
++                            let base = self.mmap.as_ptr() as usize + pre;
++                            if end > self.ready {
++                                let to = ((base + end).next_multiple_of(step) - base)
++                                    .min(current_capacity.byte_count());
++                                let first = start.max(self.ready);
++                                // SAFETY: only one thread runs guest code.
++                                unsafe {
++                                    self.mmap.protect(pre + end, to - end, true);
++                                    self.mmap.populate(pre + first, to - first);
++                                    self.mmap.protect(pre + end, to - end, false);
++                                }
++                                self.ready = to;
++                            }
++                            // The huge page that this growth completed.
++                            let done = (base + end) & !((2 << 20) - 1);
++                            if collapse && done > base + start && done >= base + (2 << 20) {
++                                self.mmap.collapse(done - (2 << 20) - base + pre, 2 << 20);
++                            }
++                        }
++                        _ => {
++                            let len = difference.byte_count().min(POPULATE_ON_GROWTH);
++                            // SAFETY: the range became accessible above.
++                            unsafe { self.mmap.populate(pre + start, len) };
++                        }
++                    }
+                 }
+             }
+         }
+diff --git a/crates/wasmtime/src/runtime/vm/mmap.rs b/crates/wasmtime/src/runtime/vm/mmap.rs
+index 026fe314..901fff8e 100644
+--- a/crates/wasmtime/src/runtime/vm/mmap.rs
++++ b/crates/wasmtime/src/runtime/vm/mmap.rs
+@@ -204,6 +204,35 @@ impl Mmap<AlignedLength> {
+         }
+     }
+ 
++    /// Prototype.
++    pub unsafe fn protect(&self, start: usize, len: usize, accessible: bool) {
++        #[cfg(all(target_os = "linux", not(miri)))]
++        if len > 0 {
++            use rustix::mm::MprotectFlags as F;
++            let flags = if accessible { F::READ | F::WRITE } else { F::empty() };
++            unsafe {
++                rustix::mm::mprotect(self.as_non_null().as_ptr().add(start).cast(), len, flags)
++                    .unwrap();
++            }
++        }
++        #[cfg(not(all(target_os = "linux", not(miri))))]
++        let _ = (start, len, accessible);
++    }
++
++    /// Prototype.
++    pub fn collapse(&self, start: usize, len: usize) {
++        #[cfg(all(target_os = "linux", not(miri)))]
++        unsafe {
++            unsafe extern "C" {
++                fn madvise(p: *mut core::ffi::c_void, len: usize, advice: i32) -> i32;
++            }
++            // MADV_COLLAPSE
++            madvise(self.as_non_null().as_ptr().add(start).cast(), len, 25);
++        }
++        #[cfg(not(all(target_os = "linux", not(miri))))]
++        let _ = (start, len);
++    }
++
+     /// greent patch: have the kernel provide the pages of `len` bytes from
+     /// `start` in one call. Kernels before Linux 5.14 refuse, and the pages then
+     /// come one by one as they are touched.

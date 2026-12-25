@@ -40,10 +40,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # The branch of the change, as it is.
+      # main, and the prototype.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: dense-memory
+          ref: main
           path: greent
 
       - name: Build
@@ -52,6 +52,7 @@ jobs:
           rustup default "$RUST_TOOLCHAIN"
           cd greent
           git submodule update --init --depth 1 vendor/wasmtime-src
+          git -C vendor/wasmtime-src apply "$GITHUB_WORKSPACE/exp/ahead.patch"
           cargo build --release --locked
           rustc -O --target wasm32-wasip1 ../exp/mem/mem.rs -o "$RUNNER_TEMP/mem.wasm"
 
