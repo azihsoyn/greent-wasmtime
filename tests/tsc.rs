@@ -585,6 +585,12 @@ fn any_stores_match_node() {
     run("any-stores");
 }
 
+/// Arguments of calls of an `any`.
+#[test]
+fn any_arguments_match_node() {
+    run("any-arguments");
+}
+
 /// Records of few and of many keys.
 #[test]
 fn records_of_any_size_match_node() {
