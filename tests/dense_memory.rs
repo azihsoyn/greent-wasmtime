@@ -1,8 +1,9 @@
-//! `Engine::set_dense_memories` (patches/wasmtime-dense-growth.patch): the
+//! `Engine::set_dense_memories` (patches/wasmtime-dense-growth.patch,
+//! patches/wasmtime-dense-end.patch): the
 //! pages past the end of a memory that the kernel has already provided must
 //! trap until the memory grows over them, and be zero then.
 
-use greent_wasmtime::wasmtime::{Config, Engine, Instance, Module, Store};
+use greent_wasmtime::wasmtime::{Config, Engine, Instance, MemoryType, Module, SharedMemory, Store};
 
 const PAGE: usize = 64 * 1024;
 
@@ -79,4 +80,40 @@ fn a_shared_memory() {
     let mut config = Config::new();
     config.wasm_threads(true).shared_memory(true);
     grow(&config, "1 1000 shared", &steps());
+}
+
+/// As the CLI does at the first `thread-spawn`: what the kernel provided ahead
+/// still traps, and is zero once the memory grows over it.
+#[test]
+fn a_shared_memory_whose_dense_use_ends() {
+    let mut config = Config::new();
+    config.wasm_threads(true).shared_memory(true);
+    let engine = Engine::new(&config).unwrap();
+    engine.set_dense_memories(true);
+    let memory = SharedMemory::new(&engine, MemoryType::shared(1, 1000).unwrap()).unwrap();
+    let module = Module::new(
+        &engine,
+        r#"(module (import "" "" (memory 1 1000 shared))
+          (func (export "load") (param i32) (result i32) (i32.load (local.get 0)))
+          (func (export "store") (param i32 i32) (i32.store (local.get 0) (local.get 1))))"#,
+    )
+    .unwrap();
+    let mut store = Store::new(&engine, ());
+    let instance = Instance::new(&mut store, &module, &[memory.clone().into()]).unwrap();
+    let load = instance.get_typed_func::<i32, i32>(&mut store, "load").unwrap();
+    let write = instance.get_typed_func::<(i32, i32), ()>(&mut store, "store").unwrap();
+    for i in 0..100 {
+        if i == 40 {
+            memory.end_dense_use();
+        }
+        let old = memory.grow(1).unwrap() as usize * PAGE;
+        let end = old + PAGE;
+        assert_eq!(load.call(&mut store, old as i32).unwrap(), 0);
+        write.call(&mut store, (end as i32 - 4, end as i32)).unwrap();
+        assert!(load.call(&mut store, end as i32).is_err(), "load past the end at {end:#x}");
+    }
+    for i in 0..100 {
+        let end = (i + 2) * PAGE as i32;
+        assert_eq!(load.call(&mut store, end - 4).unwrap(), end);
+    }
 }

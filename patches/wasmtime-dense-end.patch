@@ -1,0 +1,183 @@
+diff --git a/crates/wasmtime/src/engine.rs b/crates/wasmtime/src/engine.rs
+index 27efe2ec..cc3c71e6 100644
+--- a/crates/wasmtime/src/engine.rs
++++ b/crates/wasmtime/src/engine.rs
+@@ -951,7 +951,9 @@ impl Engine {
+     /// stacks does, would take much more memory. Off by default.
+     ///
+     /// Turn it on only if no two threads run guest code in one memory: while a
+-    /// memory grows, up to 2 MiB past its end do not trap.
++    /// memory grows, up to 2 MiB past its end do not trap. A program that starts
++    /// threads later can have a shared memory until then: see
++    /// [`SharedMemory::end_dense_use`](crate::SharedMemory::end_dense_use).
+     #[cfg(feature = "runtime")]
+     pub fn set_dense_memories(&self, dense: bool) {
+         self.inner.dense_memories.store(dense, Ordering::Relaxed);
+diff --git a/crates/wasmtime/src/runtime/memory.rs b/crates/wasmtime/src/runtime/memory.rs
+index e89afa0d..e748cf8a 100644
+--- a/crates/wasmtime/src/runtime/memory.rs
++++ b/crates/wasmtime/src/runtime/memory.rs
+@@ -1032,8 +1032,11 @@ pub unsafe trait LinearMemory: Any + Send + Sync {
+ 
+     /// greent patch: called right after the memory is created when
+     /// [`Engine::set_dense_memories`](crate::Engine::set_dense_memories) is on.
++    /// Also from [`SharedMemory::end_dense_use`], with `dense` false.
+     #[doc(hidden)]
+-    fn expect_dense_use(&mut self) {}
++    fn set_dense_use(&mut self, dense: bool) {
++        let _ = dense;
++    }
+ }
+ 
+ /// A copy-on-write image of the initial contents of a linear memory.
+@@ -1346,6 +1349,13 @@ pub struct SharedMemory {
+ }
+ 
+ impl SharedMemory {
++    /// greent patch: from now on this memory is as one created without
++    /// [`Engine::set_dense_memories`]: call it before a second thread runs
++    /// guest code in the memory. Huge pages it already has stay.
++    pub fn end_dense_use(&self) {
++        self.vm.end_dense_use();
++    }
++
+     /// greent patch: as [`SharedMemory::new`], asking the kernel to place
+     /// the memory's reservation at `addr`. It is a hint: compare
+     /// `data().as_ptr()` with `addr` to know whether it was honored.
+diff --git a/crates/wasmtime/src/runtime/vm/gc/enabled/shared_heap.rs b/crates/wasmtime/src/runtime/vm/gc/enabled/shared_heap.rs
+index 0037aaec..cec49650 100644
+--- a/crates/wasmtime/src/runtime/vm/gc/enabled/shared_heap.rs
++++ b/crates/wasmtime/src/runtime/vm/gc/enabled/shared_heap.rs
+@@ -51,7 +51,7 @@ impl SharedGcHeapInner {
+     pub fn new(size: usize, dense: bool) -> Result<Arc<Self>> {
+         let mmap = Mmap::with_at_least(size)?;
+         if dense {
+-            mmap.prefer_huge_pages();
++            mmap.prefer_huge_pages(true);
+         }
+         // Two equal semi-spaces, as the copying collector lays out a heap of
+         // its own (`round_down_heap_capacity`).
+diff --git a/crates/wasmtime/src/runtime/vm/memory.rs b/crates/wasmtime/src/runtime/vm/memory.rs
+index feaac7c5..37771bdf 100644
+--- a/crates/wasmtime/src/runtime/vm/memory.rs
++++ b/crates/wasmtime/src/runtime/vm/memory.rs
+@@ -174,7 +174,7 @@ impl Memory {
+         let mut allocation = creator.new_memory(&request)?;
+ 
+         if engine.dense_memories() {
+-            allocation.expect_dense_use();
++            allocation.set_dense_use(true);
+         }
+         let memory = LocalMemory::new(ty, &memory_tunables, allocation, memory_image)?;
+         Ok(if ty.shared {
+@@ -508,6 +508,11 @@ pub struct LocalMemory {
+ }
+ 
+ impl LocalMemory {
++    /// greent patch: see `SharedMemory::end_dense_use`.
++    fn end_dense_use(&mut self) {
++        self.alloc.set_dense_use(false);
++    }
++
+     pub fn new(
+         ty: &wasmtime_environ::Memory,
+         memory_tunables: &MemoryTunables<'_>,
+diff --git a/crates/wasmtime/src/runtime/vm/memory/mmap.rs b/crates/wasmtime/src/runtime/vm/memory/mmap.rs
+index fb499a2e..c1dfa926 100644
+--- a/crates/wasmtime/src/runtime/vm/memory/mmap.rs
++++ b/crates/wasmtime/src/runtime/vm/memory/mmap.rs
+@@ -253,7 +253,7 @@ unsafe impl LinearMemory for MmapMemory {
+             }
+ 
+             if self.dense {
+-                new_mmap.prefer_huge_pages();
++                new_mmap.prefer_huge_pages(true);
+             }
+             self.mmap = try_new::<Arc<_>>(new_mmap)?;
+             self.populated = 0;
+@@ -325,8 +325,8 @@ unsafe impl LinearMemory for MmapMemory {
+         Ok(true)
+     }
+ 
+-    fn expect_dense_use(&mut self) {
+-        self.dense = true;
+-        self.mmap.prefer_huge_pages();
++    fn set_dense_use(&mut self, dense: bool) {
++        self.dense = dense;
++        self.mmap.prefer_huge_pages(dense);
+     }
+ }
+diff --git a/crates/wasmtime/src/runtime/vm/memory/shared_memory.rs b/crates/wasmtime/src/runtime/vm/memory/shared_memory.rs
+index 6425fb39..3f660a83 100644
+--- a/crates/wasmtime/src/runtime/vm/memory/shared_memory.rs
++++ b/crates/wasmtime/src/runtime/vm/memory/shared_memory.rs
+@@ -59,7 +59,7 @@ impl SharedMemory {
+         let (minimum_bytes, maximum_bytes) = vm::assert_ready(Memory::limit_new(ty, None))?;
+         let mut mmap_memory = MmapMemory::new(ty, &memory_tunables, minimum_bytes, maximum_bytes)?;
+         if engine.dense_memories() {
+-            crate::LinearMemory::expect_dense_use(&mut mmap_memory);
++            crate::LinearMemory::set_dense_use(&mut mmap_memory, true);
+         }
+         let boxed: Box<dyn crate::LinearMemory> = try_new::<Box<_>>(mmap_memory)?;
+         Self::wrap(
+@@ -111,6 +111,11 @@ impl SharedMemory {
+         Memory::Shared(self)
+     }
+ 
++    /// greent patch: see `wasmtime::SharedMemory::end_dense_use`.
++    pub fn end_dense_use(&self) {
++        self.0.memory.write().unwrap().end_dense_use();
++    }
++
+     /// Return a pointer to the shared memory's [VMMemoryDefinition].
+     pub fn vmmemory_ptr(&self) -> NonNull<VMMemoryDefinition> {
+         NonNull::from(&self.0.def.0)
+diff --git a/crates/wasmtime/src/runtime/vm/memory/shared_memory_disabled.rs b/crates/wasmtime/src/runtime/vm/memory/shared_memory_disabled.rs
+index 6ecb5722..574d667d 100644
+--- a/crates/wasmtime/src/runtime/vm/memory/shared_memory_disabled.rs
++++ b/crates/wasmtime/src/runtime/vm/memory/shared_memory_disabled.rs
+@@ -30,6 +30,10 @@ impl SharedMemory {
+         match self {}
+     }
+ 
++    pub fn end_dense_use(&self) {
++        match *self {}
++    }
++
+     pub fn vmmemory_ptr(&self) -> NonNull<VMMemoryDefinition> {
+         match *self {}
+     }
+diff --git a/crates/wasmtime/src/runtime/vm/mmap.rs b/crates/wasmtime/src/runtime/vm/mmap.rs
+index a36bae79..e55b2b7b 100644
+--- a/crates/wasmtime/src/runtime/vm/mmap.rs
++++ b/crates/wasmtime/src/runtime/vm/mmap.rs
+@@ -190,18 +190,25 @@ impl Mmap<AlignedLength> {
+         unsafe { self.sys.make_accessible(start, len) }
+     }
+ 
+-    /// greent patch: ask the kernel for huge pages, where it supports that.
+-    /// Only advice, so failing is fine.
+-    pub fn prefer_huge_pages(&self) {
++    /// greent patch: ask the kernel for huge pages, where it supports that, or
++    /// for no more of them. Only advice, so failing is fine.
++    pub fn prefer_huge_pages(&self, prefer: bool) {
+         #[cfg(all(target_os = "linux", not(miri)))]
+         // SAFETY: the mapping is ours, and the advice keeps what it holds.
+         unsafe {
++            use rustix::mm::Advice;
+             let _ = rustix::mm::madvise(
+                 self.as_non_null().as_ptr().cast(),
+                 self.sys.len(),
+-                rustix::mm::Advice::LinuxHugepage,
++                if prefer {
++                    Advice::LinuxHugepage
++                } else {
++                    Advice::LinuxNoHugepage
++                },
+             );
+         }
++        #[cfg(not(all(target_os = "linux", not(miri))))]
++        let _ = prefer;
+     }
+ 
+     /// greent patch: have the kernel provide the pages of `len` bytes from

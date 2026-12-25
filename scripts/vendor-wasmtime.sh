@@ -355,4 +355,7 @@ apply . wasmtime-dense-memories.patch
 # A dense memory that grows a little at a time gets its pages ahead, up to the
 # end of a huge page.
 apply . wasmtime-dense-growth.patch
+# SharedMemory::end_dense_use: a shared memory is dense until its program
+# starts a thread.
+apply . wasmtime-dense-end.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"

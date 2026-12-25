@@ -114,7 +114,7 @@ In Sightglass's rust-protobuf, about half of the timed interval was the kernel p
 
 The limit is 1 MB because without one splay used 82 MB more and was no faster.
 
-Nothing changes for programs that can spawn threads, `serve`, components and embedders. Threads each use a little memory in places far apart, so huge pages could cost memory for every thread.
+Nothing changes for programs that can spawn threads, `serve`, components and embedders (the last section below extends it to the former until they spawn a thread). Threads each use a little memory in places far apart, so huge pages could cost memory for every thread.
 
 Change in time on GitHub Actions runners (4 Intel, 6 AMD, 7 Neoverse N2, 3 V3):
 
@@ -147,3 +147,19 @@ Change in time from the change above (1 Intel, 9 AMD, 9 N2, 1 V3 runners):
 | Mean of 29 | −1.3% | −2.2% | −1.6% | −1.2% |
 
 Memory grows by up to about 3 MB. Getting pages ahead from the first growth on cost small programs about 4 MB and made dotnet-raytracer 1.4% slower on Intel, hence the 1 MB.
+
+### Programs that can spawn threads (later the same day)
+
+Until it spawns its first thread, a program that can spawn threads also has only one that uses its memory. So the greent CLI does both of the above for modules that import `thread-spawn` too, and stops at the first `thread-spawn`, before the new thread runs (`SharedMemory::end_dense_use`, `patches/wasmtime-dense-end.patch`). Stopping asks the kernel for no more huge pages; the ones that are there stay. For the GC heap, this is still only for modules that cannot spawn threads.
+
+Time from start to exit of programs built for `wasm32-wasip1-threads` (8 x86_64 and 8 N2 runners):
+
+| Program | x86_64 | N2 |
+| --- | --- | --- |
+| Push 8 million numbers onto a `Vec` | −36 to −61% | −57% |
+| Build and sum a tree of a million boxes | −6 to −13% | −19% |
+| Fill a `BTreeMap` with 400,000 strings | −4 to −7% | −14% |
+| Build the tree, then read it in 8 threads | −5 to −13% | −15% |
+| Build trees in 4 threads | about the same | about the same |
+
+The peak memory of `stress sleepers 10000` (10,000 waiting threads), the mean of 60 runs each, did not change: −1.0 ± 1.4 MB on 8 N2 runners and −0.1 ± 0.9 MB on 8 x86_64 runners, of about 190 MB. `stress spawn 10000` takes about 1 MB more.
