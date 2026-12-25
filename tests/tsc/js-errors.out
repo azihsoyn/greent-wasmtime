@@ -7,3 +7,8 @@ out in TypeError
 [ 'name' ] {"name":"E5"} true true
 {"err":{},"l":[{}]}
 hi5
+TypeError TypeError true
+q q true
+1 1 true
+undefined undefined false
+true q

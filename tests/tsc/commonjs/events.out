@@ -1,0 +1,10 @@
+added a 1
+added { b: 1 } 2
+1 [ 'add' ] [ 'a', { b: 1 } ]
+bad
+added 5 3
+x 1 2
+once
+x 3 4
+true true false
+then [ 5, 3 ]

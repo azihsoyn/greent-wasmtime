@@ -125,6 +125,169 @@ impl VisitMut for Rename<'_> {
     }
 }
 
+/// Gives a name of the top level another, and leaves the locals that hide it.
+pub(super) struct Global<'n>(pub(super) &'n str, pub(super) &'n str);
+
+/// The names that parameters, a `catch` or the head of a loop declare, and
+/// type parameters.
+#[derive(Default)]
+struct Heads(HashSet<String>);
+
+impl Visit for Heads {
+    fn visit_binding_ident(&mut self, b: &ast::BindingIdent) {
+        self.0.insert(b.id.sym.to_string());
+    }
+    fn visit_ts_type_param(&mut self, p: &ast::TsTypeParam) {
+        self.0.insert(p.name.sym.to_string());
+    }
+    fn visit_expr(&mut self, _: &ast::Expr) {}
+    fn visit_ts_type_ann(&mut self, _: &ast::TsTypeAnn) {}
+}
+
+/// The `var`s of a function, also those in blocks.
+#[derive(Default)]
+struct Vars(Heads);
+
+impl Visit for Vars {
+    fn visit_var_decl(&mut self, v: &ast::VarDecl) {
+        if v.kind == ast::VarDeclKind::Var {
+            v.decls.iter().for_each(|d| d.name.visit_with(&mut self.0));
+        }
+    }
+    fn visit_expr(&mut self, _: &ast::Expr) {}
+    fn visit_function(&mut self, _: &ast::Function) {}
+    fn visit_class(&mut self, _: &ast::Class) {}
+}
+
+/// The names that these statements themselves declare.
+fn direct<'s>(stmts: impl IntoIterator<Item = &'s ast::Stmt>) -> HashSet<String> {
+    let mut names = Heads::default();
+    for s in stmts {
+        let ast::Stmt::Decl(d) = s else { continue };
+        match d {
+            ast::Decl::Var(v) => v.decls.iter().for_each(|d| d.name.visit_with(&mut names)),
+            ast::Decl::Fn(f) => _ = names.0.insert(f.ident.sym.to_string()),
+            ast::Decl::Class(c) => _ = names.0.insert(c.ident.sym.to_string()),
+            ast::Decl::TsInterface(i) => _ = names.0.insert(i.id.sym.to_string()),
+            ast::Decl::TsTypeAlias(a) => _ = names.0.insert(a.id.sym.to_string()),
+            ast::Decl::TsEnum(e) => _ = names.0.insert(e.id.sym.to_string()),
+            _ => {}
+        }
+    }
+    names.0
+}
+
+fn heads(n: &impl VisitWith<Heads>) -> HashSet<String> {
+    let mut names = Heads::default();
+    n.visit_with(&mut names);
+    names.0
+}
+
+impl Global<'_> {
+    fn within(&mut self, names: HashSet<String>, n: &mut impl VisitMutWith<Self>) {
+        if !names.contains(self.0) {
+            n.visit_mut_children_with(self);
+        }
+    }
+
+    /// A loop whose head may declare names. What it goes through is outside.
+    fn each(&mut self, head: &mut ast::ForHead, of: &mut ast::Expr, body: &mut ast::Stmt) {
+        of.visit_mut_with(self);
+        let own = matches!(head, ast::ForHead::VarDecl(_)) && heads(head).contains(self.0);
+        if !own {
+            head.visit_mut_with(self);
+            body.visit_mut_with(self);
+        }
+    }
+}
+
+impl VisitMut for Global<'_> {
+    fn visit_mut_function(&mut self, f: &mut ast::Function) {
+        let mut names = heads(&f.params);
+        names.extend(heads(&f.type_params));
+        self.within(names, f);
+    }
+    fn visit_mut_arrow_expr(&mut self, f: &mut ast::ArrowExpr) {
+        let mut names = heads(&f.params);
+        names.extend(heads(&f.type_params));
+        self.within(names, f);
+    }
+    fn visit_mut_constructor(&mut self, c: &mut ast::Constructor) {
+        self.within(heads(&c.params), c);
+    }
+    fn visit_mut_function_body(&mut self, b: &mut ast::FunctionBody) {
+        let mut names = direct(&b.stmts);
+        let mut vars = Vars::default();
+        b.stmts.visit_with(&mut vars);
+        names.extend(vars.0 .0);
+        self.within(names, b);
+    }
+    fn visit_mut_block_stmt(&mut self, b: &mut ast::BlockStmt) {
+        self.within(direct(&b.stmts), b);
+    }
+    fn visit_mut_switch_stmt(&mut self, s: &mut ast::SwitchStmt) {
+        s.discriminant.visit_mut_with(self);
+        if !direct(s.cases.iter().flat_map(|c| &c.cons)).contains(self.0) {
+            s.cases.visit_mut_with(self);
+        }
+    }
+    fn visit_mut_for_stmt(&mut self, s: &mut ast::ForStmt) {
+        let names = match &s.init {
+            Some(ast::VarDeclOrExpr::VarDecl(v)) => v.decls.iter().flat_map(|d| heads(&d.name)).collect(),
+            _ => HashSet::new(),
+        };
+        self.within(names, s);
+    }
+    fn visit_mut_for_of_stmt(&mut self, s: &mut ast::ForOfStmt) {
+        self.each(&mut s.left, &mut s.right, &mut s.body);
+    }
+    fn visit_mut_for_in_stmt(&mut self, s: &mut ast::ForInStmt) {
+        self.each(&mut s.left, &mut s.right, &mut s.body);
+    }
+    fn visit_mut_catch_clause(&mut self, c: &mut ast::CatchClause) {
+        self.within(heads(&c.param), c);
+    }
+    fn visit_mut_fn_expr(&mut self, f: &mut ast::FnExpr) {
+        self.within(f.ident.iter().map(|i| i.sym.to_string()).collect(), f);
+    }
+    fn visit_mut_class_expr(&mut self, c: &mut ast::ClassExpr) {
+        self.within(c.ident.iter().map(|i| i.sym.to_string()).collect(), c);
+    }
+    fn visit_mut_class(&mut self, c: &mut ast::Class) {
+        self.within(heads(&c.type_params), c);
+    }
+    fn visit_mut_ts_interface_decl(&mut self, i: &mut ast::TsInterfaceDecl) {
+        self.within(heads(&i.type_params), i);
+    }
+    fn visit_mut_ts_type_alias_decl(&mut self, a: &mut ast::TsTypeAliasDecl) {
+        self.within(heads(&a.type_params), a);
+    }
+    // The names of members in types are identifiers, but use nothing.
+    fn visit_mut_ts_property_signature(&mut self, p: &mut ast::TsPropertySignature) {
+        if p.computed {
+            p.key.visit_mut_with(self);
+        }
+        p.type_ann.visit_mut_with(self);
+    }
+    fn visit_mut_ts_method_signature(&mut self, m: &mut ast::TsMethodSignature) {
+        if m.computed {
+            m.key.visit_mut_with(self);
+        }
+        m.type_params.visit_mut_with(self);
+        m.params.visit_mut_with(self);
+        m.type_ann.visit_mut_with(self);
+    }
+    fn visit_mut_ident(&mut self, i: &mut ast::Ident) {
+        Rename(self.0, self.1).visit_mut_ident(i);
+    }
+    fn visit_mut_prop(&mut self, p: &mut ast::Prop) {
+        match p {
+            ast::Prop::Shorthand(_) => Rename(self.0, self.1).visit_mut_prop(p),
+            p => p.visit_mut_children_with(self),
+        }
+    }
+}
+
 /// The names of members that are stored in.
 #[derive(Default)]
 struct Stored(HashSet<String>);
@@ -174,6 +337,64 @@ fn declaration(v: &ast::VarDecl) -> Option<ast::ClassDecl> {
     (same && i.type_ann.is_none() && v.kind != ast::VarDeclKind::Let).then(|| ast::ClassDecl { ident: i.id.clone(), declare: false, class: c.class.clone() })
 }
 
+/// `const f = (x) => ...` that statements before it use becomes a function
+/// declaration, which is there from the start, and so do those that it uses.
+fn later(stmts: &mut [ast::Stmt]) {
+    let mut early = Used::default();
+    while declare(stmts, &mut early) {}
+}
+
+fn declare(stmts: &mut [ast::Stmt], early: &mut Used) -> bool {
+    let mut any = false;
+    let mut before = Used::default();
+    for i in 0..stmts.len() {
+        let mut new = None;
+        if let ast::Stmt::Decl(ast::Decl::Var(v)) = &stmts[i] {
+            if let (ast::VarDeclKind::Const, [ast::VarDeclarator { name: ast::Pat::Ident(id), init: Some(init), .. }]) = (v.kind, &v.decls[..]) {
+                if let ast::Expr::Arrow(a) = &**init {
+                    let mut own = This(false);
+                    a.visit_with(&mut own);
+                    if (before.0.contains(&*id.id.sym) || early.0.contains(&*id.id.sym)) && !own.0 {
+                        let body = match &*a.body {
+                            ast::ArrowFunctionBody::FunctionBody(b) => b.clone(),
+                            ast::ArrowFunctionBody::Expr(e) => {
+                                let mut b = ast::FunctionBody::default();
+                                b.span = a.span;
+                                b.stmts = vec![ast::Stmt::Return(ast::ReturnStmt { span: a.span, arg: Some(e.clone()) })];
+                                b
+                            }
+                        };
+                        let params = a.params.iter().map(|p| ast::Param { span: a.span, decorators: Vec::new(), pat: p.clone() }).collect();
+                        let function = Box::new(ast::Function { params, span: a.span, body: Some(body), is_async: a.is_async, ..Default::default() });
+                        new = Some(ast::Stmt::Decl(ast::Decl::Fn(ast::FnDecl { ident: id.id.clone(), declare: false, function })));
+                    }
+                }
+            }
+        }
+        if let Some(new) = new {
+            new.visit_with(early);
+            stmts[i] = new;
+            any = true;
+        }
+        stmts[i].visit_with(&mut before);
+    }
+    any
+}
+
+/// `this` or `arguments`, but not those of functions inside.
+struct This(bool);
+
+impl Visit for This {
+    fn visit_this_expr(&mut self, _: &ast::ThisExpr) {
+        self.0 = true;
+    }
+    fn visit_ident(&mut self, i: &ast::Ident) {
+        self.0 |= &*i.sym == "arguments";
+    }
+    fn visit_function(&mut self, _: &ast::Function) {}
+    fn visit_class(&mut self, _: &ast::Class) {}
+}
+
 /// The name of a class, interface or type alias, and where it is.
 fn type_of(d: &ast::Decl) -> Option<(String, u32)> {
     match d {
@@ -211,6 +432,7 @@ impl Lift {
         }
         if self.javascript {
             super::prototypes::classes(stmts);
+            later(stmts);
         }
         let mut found: Vec<(String, u32, HashSet<String>)> = Vec::new();
         let mut stored = Stored::default();

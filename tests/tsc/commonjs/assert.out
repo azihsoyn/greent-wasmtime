@@ -1,0 +1,15 @@
+ok 1
+2 AssertionError Expected values to be strictly equal:
+
+'a' !== 'b'
+
+ok 4
+ok 5
+6 AssertionError Missing expected exception.
+7 AssertionError zero
+ok 8
+ok 9
+ok 10
+11 AssertionError no
+true false true true false
+b 2 5 .js 1

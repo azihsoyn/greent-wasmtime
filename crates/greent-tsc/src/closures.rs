@@ -197,18 +197,26 @@ impl<'a> Compiler<'a> {
 
     pub(super) fn fn_type_name(&self, i: usize) -> String {
         let sig = self.sig_of(i);
-        let params: Vec<String> = sig.params.iter().enumerate().map(|(k, t)| format!("p{k}: {}", self.tn(*t))).collect();
+        let params: Vec<String> = sig.params.iter().enumerate().map(|(k, t)| format!("{}p{k}: {}", if sig.rest && k + 1 == sig.params.len() { "..." } else { "" }, self.tn(*t))).collect();
         format!("({}) => {}", params.join(", "), self.tn(sig.ret))
     }
 
     /// Whether a function of type `got` can be called as one of type `want`.
     pub(super) fn fn_fits(&self, want: usize, got: usize) -> bool {
         let (want, got) = (self.sig_of(want), self.sig_of(got));
-        let params = got.params.iter().enumerate().all(|(i, t)| match want.params.get(i) {
+        // A rest parameter can give the others one by one.
+        let one_by_one = want.rest && !got.rest;
+        let last = want.params.len().saturating_sub(1);
+        let element = match want.params.last() {
+            Some(Ty::Arr(k)) if one_by_one => Some(self.elem(*k)),
+            _ => None,
+        };
+        let given = |i: usize| element.filter(|_| i >= last).or(want.params.get(i).copied());
+        let params = got.params.iter().enumerate().all(|(i, t)| match &given(i) {
             Some(w) => self.assignable(*t, *w) || self.assignable(*w, *t),
             None => self.takes_undefined(*t),
         });
-        params && want.rest == got.rest && (want.ret == Ty::Void || self.assignable(want.ret, got.ret) || (got.ret == Ty::Void && self.takes_undefined(want.ret)))
+        params && (want.rest || !got.rest) && (want.ret == Ty::Void || self.assignable(want.ret, got.ret) || (got.ret == Ty::Void && self.takes_undefined(want.ret)))
     }
 
     /// Whether a `got` is a `want` as it is, when it can be assigned to one.
@@ -242,8 +250,21 @@ impl<'a> Compiler<'a> {
                 let _ = write!(out, " (result {})", self.wt(want.ret));
             }
             let _ = writeln!(out, "\n(local $f (ref null $FN{g}))\nlocal.get $env\nref.cast (ref $AD_{w}_{g})\nstruct.get $AD_{w}_{g} 1\nlocal.tee $f");
+            let one_by_one = want.rest && !got.rest;
             for (i, t) in got.params.iter().enumerate() {
                 match want.params.get(i) {
+                    _ if one_by_one && i + 1 >= want.params.len() => {
+                        // From the array of the rest parameter.
+                        let r = want.params.len() - 1;
+                        let (j, Ty::Arr(k)) = (i - r, want.params[r]) else { unreachable!("a rest parameter is an array") };
+                        let e = self.elem(k);
+                        if self.assignable(*t, e) {
+                            self.flow(*t, e);
+                        }
+                        let (length, items) = if self.grows(k) { (format!("struct.get $V{k} 1"), format!("struct.get $V{k} 0\n")) } else { ("array.len".into(), String::new()) };
+                        let none = if self.takes_undefined(*t) { self.undefined_of(*t) } else { "unreachable" };
+                        let _ = write!(out, "local.get $a{r}\n{length}\ni32.const {j}\ni32.gt_s\nif (result {})\nlocal.get $a{r}\n{items}i32.const {j}\narray.get $A{k}\n{}else\n{none}\nend\n", self.wt(*t), self.convert(e, *t));
+                    }
                     Some(p) => {
                         if self.assignable(*t, *p) {
                             self.flow(*t, *p);
@@ -395,7 +416,7 @@ impl<'a> Compiler<'a> {
     /// or, where they are left out, by `hint`.
     pub(super) fn closure(&mut self, func: &mut Func, e: &ast::Expr, hint: Option<Ty>) -> R<Ty> {
         if let Some(Ty::Fn(f)) = hint {
-            if let Some(fixed) = self.without_rest(e, f) {
+            if let Some(fixed) = self.without_rest(e, f).or_else(|| self.with_rest(e, f)) {
                 return self.closure(func, &fixed, hint);
             }
         }

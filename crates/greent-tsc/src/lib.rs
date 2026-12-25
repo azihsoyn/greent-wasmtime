@@ -34,6 +34,7 @@ use swc_ecma_ast as ast;
 
 mod classes;
 mod closures;
+mod commonjs;
 mod counters;
 mod cycles;
 mod desugar;
@@ -3449,9 +3450,6 @@ mod tests {
             ("import { x } from './a'; x = 2;", "cannot assign to the import `x`"),
             ("import { x } from './a'; x++;", "cannot assign to the import `x`"),
             ("import { x } from './a'; const x = 2;", "main.ts:1:10: `x` is both imported and declared"),
-            ("import { x, x as y } from './a'; function g(x: number): number { return x + y; }", "also the name of a local variable"),
-            ("import * as a from './a'; import { x } from './a'; function g(x: number): number { return x + a.x; }", "also the name of a local variable"),
-            ("import * as a from './a'; function g(a: number): number { return a; }", "also the name of a local variable"),
             ("import type { x } from './a'; console.log(x);", "a.ts:1:8: a file that is only imported with `import type`"),
             ("export { nothing };", "main.ts:1:10: `nothing` is exported but not declared"),
             ("export * from './a'; export * from './b'; import { f } from './main';", "exported by more than one `export *`"),
@@ -3468,6 +3466,14 @@ mod tests {
                     assert!(e.contains(msg) && !e.contains("$m"), "{main}: {e}")
                 }
             }
+        }
+        // A local variable can have the name of an import.
+        for main in [
+            "import { x, x as y } from './a'; function g(x: number): number { return x + y; } console.log(g(x));",
+            "import * as a from './a'; import { x } from './a'; function g(x: number): number { return x + a.x; } console.log(g(x));",
+            "import * as a from './a'; function g(a: number): number { return a; } console.log(g(a.x));",
+        ] {
+            compile_files(&[("main.ts", main), ("a.ts", "export const x = 1;")]).unwrap_or_else(|e| panic!("{main}: {e}"));
         }
         let bad = compile_files(&[("main.ts", "import { q } from './a';"), ("a.ts", "export const q = 1;\nconst z = q.w;")]);
         assert!(bad.unwrap_err().starts_with("a.ts:2:"));

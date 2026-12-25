@@ -238,9 +238,12 @@ impl<'a> Compiler<'a> {
             let mut inner = String::new();
             for (i, (name, ty)) in fields.iter().enumerate() {
                 let _ = write!(inner, "(if (i32.eq (local.get $i) (i32.const {i})) (then ");
-                if name.starts_with('#') || name.starts_with("set.") || self.hidden(c, name) {
+                if name.starts_with('#') || name.starts_with("set.") {
                     let _ = writeln!(inner, "(return (call $lit{empty}))))");
                     continue;
+                }
+                if self.hidden(c, name) {
+                    let _ = write!(inner, "(if (i32.eqz (local.get $all)) (then (return (call $lit{empty})))) ");
                 }
                 if self.classes[c].object.is_some() && self.takes_undefined(*ty) && !self.required(c, name) {
                     let n = self.cname(c);

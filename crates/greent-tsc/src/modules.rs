@@ -109,6 +109,8 @@ struct File {
     /// One of the modules in `node/`.
     built_in: bool,
     javascript: bool,
+    /// With `require` or `module.exports`.
+    commonjs: bool,
     /// The files it imports, in order, that run before it.
     runs: Vec<usize>,
     stmts: Vec<ast::Stmt>,
@@ -118,6 +120,14 @@ struct File {
     stars: Vec<usize>,
     /// Its top-level names.
     decls: HashSet<String>,
+}
+
+impl File {
+    /// Whether its default export, if there is one, has the others as
+    /// properties: `assert(x)` and `assert.equal(x, y)`.
+    fn mixed(&self) -> bool {
+        self.built_in || self.commonjs
+    }
 }
 
 struct Joiner<'a> {
@@ -224,8 +234,25 @@ impl Joiner<'_> {
         let id = self.files.len();
         self.files.push(File::default());
         self.ids.insert((self.of, path.to_path_buf()), id);
-        let module = self.parse(name, source)?;
-        let mut file = File { of: self.of, built_in: name.starts_with("node:"), javascript: super::untyped::is_javascript(name), ..File::default() };
+        let mut module = self.parse(name, source)?;
+        let mut commonjs = false;
+        if super::untyped::is_javascript(name) {
+            let entry = id == 0;
+            commonjs = super::commonjs::to_modules(&mut module, path, entry).or_else(|(span, why)| self.err(span, why))?;
+        }
+        let mut file = File { of: self.of, commonjs, built_in: name.starts_with("node:"), javascript: super::untyped::is_javascript(name), ..File::default() };
+        // A class is no value, and a function is better not to be one.
+        let mut fixed = HashSet::new();
+        for item in &module.body {
+            let d = match item {
+                ast::ModuleItem::Stmt(ast::Stmt::Decl(d)) => d,
+                ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(e)) => &e.decl,
+                _ => continue,
+            };
+            if matches!(d, ast::Decl::Class(_) | ast::Decl::Fn(_)) {
+                declared(d, &mut fixed);
+            }
+        }
         for item in module.body {
             let d = match item {
                 ast::ModuleItem::Stmt(s) => {
@@ -246,10 +273,9 @@ impl Joiner<'_> {
                                 let name = n.imported.as_ref().map_or(n.local.sym.to_string(), |i| i.atom().to_string());
                                 From::Name(from, name)
                             }
-                            // `import fs from "node:fs"` is all of it.
-                            ast::ImportSpecifier::Default(_) if self.ids.iter().any(|((_, p), i)| *i == from && p.to_string_lossy().starts_with("node:")) && !self.files[from].exports.contains_key(DEFAULT) => {
-                                From::Namespace(from)
-                            }
+                            // `import fs from "node:fs"` is all of it, and so
+                            // is what `require` gives.
+                            ast::ImportSpecifier::Default(_) if commonjs || self.files[from].mixed() => From::Namespace(from),
                             ast::ImportSpecifier::Default(_) => From::Name(from, DEFAULT.into()),
                             ast::ImportSpecifier::Namespace(_) => From::Namespace(from),
                         };
@@ -310,6 +336,10 @@ impl Joiner<'_> {
                     }
                     file.stmts.push(ast::Stmt::Decl(decl));
                 }
+                ast::ModuleDecl::ExportDefaultExpr(ast::ExportDefaultExpr { span, expr }) if matches!(&*expr, ast::Expr::Ident(i) if fixed.contains(&*i.sym)) => {
+                    let ast::Expr::Ident(i) = *expr else { unreachable!() };
+                    self.export(&mut file, span, DEFAULT.into(), From::Local(i.sym.to_string()))?;
+                }
                 ast::ModuleDecl::ExportDefaultExpr(d) => {
                     self.export(&mut file, d.span, DEFAULT.into(), From::Local(DEFAULT.into()))?;
                     let name = ast::Pat::Ident(ast::Ident::new_no_ctxt(DEFAULT.into(), d.span).into());
@@ -331,6 +361,22 @@ impl Joiner<'_> {
         }
         if file.javascript {
             super::untyped::var_names(&file.stmts, &mut file.decls);
+        }
+        // An import that a local variable hides somewhere gets another name.
+        let mut locals = Locals::default();
+        file.stmts.iter().for_each(|s| locals.top(s));
+        let hidden: Vec<String> = file.imports.keys().filter(|n| locals.0.contains(*n) && !file.decls.contains(*n)).cloned().collect();
+        for name in hidden {
+            let new = format!("{name}%import");
+            file.stmts.visit_mut_with(&mut super::nested::Global(&name, &new));
+            let source = file.imports.remove(&name).expect("it is from there");
+            file.imports.insert(new.clone(), source);
+            for s in file.exports.values_mut() {
+                if matches!(&s.from, From::Local(n) if *n == name) {
+                    s.from = From::Local(new.clone());
+                }
+            }
+            self.lifted.borrow_mut().push((new, name));
         }
         let module = self.ids.get(&(self.of, PathBuf::from("node:worker_threads"))).copied();
         let started = |s: &Source| matches!(&s.from, From::Name(f, n) if Some(*f) == module && n == "Worker");
@@ -370,6 +416,11 @@ impl Joiner<'_> {
         let name = spec.strip_prefix("node:").unwrap_or(spec);
         let source = match name {
             "fs" => include_str!("node/fs.ts"),
+            "assert" => include_str!("node/assert.ts"),
+            "events" => include_str!("node/events.ts"),
+            "perf_hooks" => include_str!("node/perf_hooks.ts"),
+            "util" => include_str!("node/util.ts"),
+            "greent:same" => include_str!("node/same.ts"),
             "fs/promises" => include_str!("node/fs_promises.ts"),
             "path" => include_str!("node/path.ts"),
             "process" => include_str!("node/process.ts"),
@@ -418,6 +469,10 @@ impl Joiner<'_> {
         }
         paths.push(format!("{text}.ts").into());
         paths.push(base.join("index.ts"));
+        if file.commonjs {
+            paths.push(format!("{text}.js").into());
+            paths.push(base.join("index.js"));
+        }
         let mut found = paths.iter().find_map(|p| self.ids.get(&(self.of, p.clone())).copied());
         if found.is_none() {
             if let Some((p, source)) = paths.iter().find_map(|p| Some((p, (self.load)(p)?))) {
@@ -910,7 +965,15 @@ impl Rename<'_> {
     }
 
     fn name_of(&self, e: &Entity) -> Option<String> {
-        let Entity::Decl(id, name) = e else { return None };
+        let (id, name) = match e {
+            Entity::Decl(id, name) => (id, name),
+            // The default export stands for all of them.
+            Entity::Namespace(f) if self.joiner.files[*f].mixed() => {
+                let e = self.joiner.exported(*f, DEFAULT, Span::default(), &mut HashSet::new()).ok()??;
+                return self.name_of(&e);
+            }
+            Entity::Namespace(_) => return None,
+        };
         Some(self.new_names.get(&(*id, name.clone())).unwrap_or(name).clone())
     }
 
@@ -922,6 +985,7 @@ impl Rename<'_> {
                 Some(new) => return Some(ast::Ident::new_no_ctxt(new.into(), name.span)),
                 None => self.fail(name.span, "a namespace inside a namespace is not supported yet".into()),
             },
+            Ok(None) if self.joiner.files[*f].mixed() && self.joiner.files[*f].exports.contains_key(DEFAULT) => {}
             Ok(None) => self.fail(name.span, format!("`{}` has no export `{}`", ns.sym, name.sym)),
             Err(e) => _ = self.error.get_or_insert(e),
         }
