@@ -1,0 +1,11 @@
+  3 fetch... left=1
+  4 parse... left=1
+  9 types... left=2
+ 10 lint.... left=1
+ 12 bundle.. left=1
+ 13 docs.... left=0
+total 13 events 10
+{"id":5,"name":"bundle","status":"done","blockedBy":[]} 10
+fetch parse lint types bundle docs
+CycleError cycle: a -> b -> c -> a 4
+{ done: 6, ready: 4 } [ 'done', 6 ]

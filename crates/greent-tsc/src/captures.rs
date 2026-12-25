@@ -92,7 +92,7 @@ fn in_classes(n: &impl VisitWith<InClasses>) -> HashSet<String> {
 
 /// The names of the variables that get a value after they are declared.
 #[derive(Default)]
-struct Assigned(HashSet<String>);
+pub(super) struct Assigned(HashSet<String>);
 
 impl Visit for Assigned {
     fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
@@ -117,7 +117,7 @@ impl Visit for Assigned {
     }
 }
 
-fn assigned(n: &impl VisitWith<Assigned>) -> HashSet<String> {
+pub(super) fn assigned(n: &impl VisitWith<Assigned>) -> HashSet<String> {
     let mut a = Assigned::default();
     n.visit_with(&mut a);
     a.0

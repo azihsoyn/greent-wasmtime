@@ -1,0 +1,8 @@
+<h1>A &lt;B&gt; &amp; C</h1>
+1. Pen: $1,234.50 [x/y];
+2. Cup: $3.00
+guest 1970-01-01
+empty 8
+SyntaxError: unclosed if
+SyntaxError: unexpected end at 0
+SyntaxError: unknown tag zap

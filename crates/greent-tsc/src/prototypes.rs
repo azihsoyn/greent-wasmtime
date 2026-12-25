@@ -295,6 +295,29 @@ impl VisitMut for WithNew {
     }
 }
 
+/// The functions that make an instance also without `new`.
+#[derive(Default)]
+pub(super) struct Bare(pub(super) HashSet<String>);
+
+impl Visit for Bare {
+    fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
+        if without_new(&f.function, &f.ident.sym) {
+            self.0.insert(f.ident.sym.to_string());
+        }
+        f.visit_children_with(self);
+    }
+}
+
+/// Puts the missing `new` in calls of `class`, unless something in `items`
+/// has the same name.
+pub(super) fn with_new(items: &mut Vec<ast::ModuleItem>, class: &str) {
+    let mut others = HashSet::new();
+    items.visit_with(&mut Declared(&mut others));
+    if !others.contains(class) {
+        items.visit_mut_with(&mut WithNew(HashSet::from([class.to_string()])));
+    }
+}
+
 /// The function `P` that a statement declares.
 fn function(s: &ast::Stmt) -> Option<(&ast::Ident, &ast::Function)> {
     match s {
