@@ -1,0 +1,50 @@
+diff --git a/src/runtime.rs b/src/runtime.rs
+index 3dee91f..2a4232b 100644
+--- a/src/runtime.rs
++++ b/src/runtime.rs
+@@ -89,9 +89,9 @@ pub struct Tuning {
+     /// Place the guest's shared memory at this address (0: anywhere). Code
+     /// that LLVM compiled with it as a constant needs the memory there.
+     pub fixed_memory_base: usize,
+-    /// On Linux, ask for huge pages for the memory and the GC heap of a CLI run
+-    /// whose module cannot spawn threads, and get the first pages of what the
+-    /// memory grows by at once.
++    /// On Linux, ask for huge pages for the memory of a CLI run until it spawns
++    /// a thread, and get the pages the memory grows by at once. Also huge pages
++    /// for the GC heap if the module cannot spawn threads.
+     pub dense_memories: bool,
+     /// Green threads alive at once that the guest may spawn (0, the default:
+     /// no limit); past it `thread-spawn` fails. Each parked one costs about
+@@ -1674,6 +1674,10 @@ fn spawn_thread(caller: &mut Caller<'_, Host>, start_arg: i32) -> wasmtime::Resu
+     if tid > MAX_TID {
+         return Ok(SPAWN_FAILED);
+     }
++    // The spawner is still the only thread.
++    if tid == 1 && shared.tuning.dense_memories && shared.hooks.is_none() {
++        shared.memory.0.end_dense_use();
++    }
+     let mut state = None;
+     if let Some(hooks) = &shared.hooks {
+         let parent = caller.data_mut().thread.as_deref_mut().expect("a thread of an embedded run has its state");
+@@ -2401,9 +2405,10 @@ fn launch(
+     }
+     // Threads' stacks are far apart in the memory and mostly untouched, so huge
+     // pages would cost each thread a lot; one thread uses the memory densely.
+-    // An embedder can start threads itself.
+-    let one_thread = embedding.is_none() && !module.imports().any(|i| i.name() == "thread-spawn");
+-    engine.set_dense_memories(one_thread && tuning.dense_memories);
++    // The first spawn ends that (`spawn_thread`), but not for a GC heap. An
++    // embedder can start threads itself.
++    let dense = tuning.dense_memories && embedding.is_none();
++    engine.set_dense_memories(dense);
+     let memory = if tuning.fixed_memory_base != 0 {
+         let want = tuning.fixed_memory_base;
+         let mut memory = SharedMemory::new_with_address_hint(&engine, memory_ty.clone(), want)?;
+@@ -2425,6 +2430,7 @@ fn launch(
+     } else {
+         SharedMemory::new(&engine, memory_ty)?
+     };
++    engine.set_dense_memories(dense && !module.imports().any(|i| i.name() == "thread-spawn"));
+     let guest_memory = GuestMemory(memory.clone());
+     // This run's memory: runs of one `Program` share its executor.
+     let guest_release: Option<crate::executor::GuestRelease> =

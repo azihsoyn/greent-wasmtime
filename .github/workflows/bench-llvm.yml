@@ -40,29 +40,30 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # main and the branch.
+      # main, without and with the prototype.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: grow-ahead
+          ref: main
           path: greent
-          fetch-depth: 2
 
       - name: Build
         run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target wasm32-wasip1
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target wasm32-wasip1-threads
           rustup default "$RUST_TOOLCHAIN"
           cd greent
           git submodule update --init --depth 1 vendor/wasmtime-src
           cargo build --release --locked
-          cp target/release/greent "$RUNNER_TEMP/new"
-          git checkout -q HEAD~1
-          git submodule update --init --depth 1 vendor/wasmtime-src
+          cp target/release/greent "$RUNNER_TEMP/main"
+          git -C vendor/wasmtime-src apply "$GITHUB_WORKSPACE/exp/until.patch"
+          git apply "$GITHUB_WORKSPACE/exp/until-src.patch"
           cargo build --release --locked
-          rustc -O --target wasm32-wasip1 ../exp/mem/mem.rs -o "$RUNNER_TEMP/mem.wasm"
+          cp target/release/greent "$RUNNER_TEMP/new"
+          (cd guests/stress && cargo build --release --locked --target wasm32-wasip1-threads)
+          rustc -O --target wasm32-wasip1-threads ../exp/mem/mem.rs -o "$RUNNER_TEMP/mem.wasm"
 
       - name: Measure
         shell: bash
-        run: python3 exp/mem/cli.py "$PWD/greent/target/release/greent" "$RUNNER_TEMP/new" "$RUNNER_TEMP/mem.wasm" | tee -a "$GITHUB_STEP_SUMMARY"
+        run: python3 exp/mem/cli.py "$RUNNER_TEMP/main" "$RUNNER_TEMP/new" "$RUNNER_TEMP/mem.wasm" greent/guests/stress/target/wasm32-wasip1-threads/release/stress.wasm | tee -a "$GITHUB_STEP_SUMMARY"
 
   probe:
     if: inputs.mode == 'profile'

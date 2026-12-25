@@ -16,6 +16,19 @@ fn main() {
     let start = Instant::now();
     let result = match what.as_str() {
         "hello" => 1,
+        // A big structure first, then threads that read it.
+        "tree-then-threads" => {
+            let t = std::sync::Arc::new(tree(20));
+            let threads = (0..8).map(|_| std::thread::spawn({
+                let t = t.clone();
+                move || sum(&t)
+            }));
+            threads.collect::<Vec<_>>().into_iter().map(|t| t.join().unwrap()).sum()
+        }
+        "trees-in-threads" => {
+            let threads = (0..4).map(|_| std::thread::spawn(|| sum(black_box(&tree(18)))));
+            threads.collect::<Vec<_>>().into_iter().map(|t| t.join().unwrap()).sum()
+        }
         "tree" => sum(black_box(&tree(20))),
         "vec" => {
             let mut v = Vec::new();
