@@ -225,4 +225,7 @@ jobs:
           set -o pipefail
           git clone -q https://github.com/bytecodealliance/sightglass.git "$RUNNER_TEMP/sightglass"
           git -C "$RUNNER_TEMP/sightglass" checkout -q f0d2040f4b1c521be5b763241f5c3b1146efff97
-          SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass" ROUNDS=60 taskset -c 1 python3 exp/wasmer/leaf-frame.py | tee -a "$GITHUB_STEP_SUMMARY"
+          for p in richards/benchmark.wasm wat-bytecode-interp/wat-bytecode-interp.wasm hashset/benchmark.wasm rust-protobuf/benchmark.wasm tinygo/tinygo-regex.wasm cm-online-stats/cm-online-stats.wasm; do
+            echo "$p"
+            PROGRAM="$p" SWITCH=GREENT_CRANELIFT_LEAF_FRAME VARIANTS=012 SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass" taskset -c 1 python3 exp/wasmer/copies.py
+          done | tee -a "$GITHUB_STEP_SUMMARY"
