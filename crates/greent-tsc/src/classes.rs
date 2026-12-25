@@ -1706,7 +1706,7 @@ local.set $x
             return self.call_closure(func, c.span, f, "", &c.args);
         }
         if self.is_match(obj) && !self.classes[cid].methods.contains_key(&*p.sym) {
-            let ty = self.accessor(func, c.span, obj, "__strings", Vec::new())?;
+            let ty = if self.loose_arrays(func) { self.match_items(func, obj) } else { self.accessor(func, c.span, obj, "__strings", Vec::new())? };
             let Ty::Arr(k) = ty else { unreachable!("as declared") };
             return self.array_method(func, c, k, p);
         }

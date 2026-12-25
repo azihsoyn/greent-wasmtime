@@ -3520,6 +3520,8 @@ function __methodNamed(x: any, key: string): unknown {
 
 // An `unknown` as an array or a record (`takes.rs`).
 function __takeArray<T>(x: unknown): T[] {
+  // A match gives its groups.
+  if (__kind(x) === 7) x = __ownItems(x);
   if (__kind(x) !== 6) throw new TypeError(__text(x) + " is not an array");
   const out: T[] = [], n = __size(x);
   for (let i = 0; i < n; i++) out.push(__valueAt(x, i) as T);
@@ -5188,6 +5190,10 @@ class __Pattern {
   find(s: string, from: number, only: boolean): boolean {
     const u = __units(s), n = s.length | 0, caps = this.caps, slots = this.slots | 0, first = this.first;
     let i = from | 0;
+    // One that starts with `^` matches only there.
+    if (!this.multiline && this.code[0] === 10) only = true;
+    // A run that finds nothing leaves the groups as they were.
+    for (let k = 0; k < slots; k++) caps[k] = -1;
     while (i <= n) {
       if (first !== null && !only) {
         while (i < n) {
@@ -5197,7 +5203,6 @@ class __Pattern {
         }
         if (i >= n) return false;
       }
-      __fill(caps, 0, -1, slots);
       this.sp = 0;
       const end = this.run(u, n, 0, i);
       if (end >= 0) {
@@ -5670,6 +5675,9 @@ class RegExpMatchArray extends __Iterable<string> {
     return out;
   }
   [Symbol.iterator](): __Iterator<string> { return new __ArrayValues<string>(this.__strings()); }
+  // What an `any` gives when it is iterated.
+  __items(): unknown { return this.items; }
+  toJSON(): unknown { return this.items; }
 }
 type RegExpExecArray = RegExpMatchArray;
 // Where the groups of a match start and end, for the flag `d`.
