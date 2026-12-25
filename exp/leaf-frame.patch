@@ -1,0 +1,87 @@
+diff --git a/cranelift/codegen/src/isa/aarch64/abi.rs b/cranelift/codegen/src/isa/aarch64/abi.rs
+index d9028735..1cee50f3 100644
+--- a/cranelift/codegen/src/isa/aarch64/abi.rs
++++ b/cranelift/codegen/src/isa/aarch64/abi.rs
+@@ -1497,7 +1497,10 @@ impl ABIMachineSpec for AArch64MachineDeps {
+         // Compute clobber size.
+         let clobber_size = compute_clobber_size(call_conv, &regs);
+ 
+-        let needs_linkage_frame = flags.preserve_frame_pointers()
++        let needs_linkage_frame = (flags.preserve_frame_pointers()
++            && !(crate::machinst::abi::leaf_frame_enabled()
++                && function_calls == FunctionCalls::None
++                && stackslots_size == 0))
+                 // The function arguments that are passed on the stack are addressed
+                 // relative to the Frame Pointer.
+                 || incoming_args_size > 0
+diff --git a/cranelift/codegen/src/isa/x64/abi.rs b/cranelift/codegen/src/isa/x64/abi.rs
+index ed9e4829..a3e81aa2 100644
+--- a/cranelift/codegen/src/isa/x64/abi.rs
++++ b/cranelift/codegen/src/isa/x64/abi.rs
+@@ -622,6 +622,9 @@ impl ABIMachineSpec for X64ABIMachineSpec {
+         let r_rbp = Gpr::RBP;
+         let w_rbp = Writable::from_reg(r_rbp);
+         let mut insts = SmallVec::new();
++        if frame_layout.setup_area_size == 0 {
++            return insts;
++        }
+         // `push %rbp`
+         // RSP before the call will be 0 % 16.  So here, it is 8 % 16.
+         insts.push(Inst::External {
+@@ -649,12 +652,15 @@ impl ABIMachineSpec for X64ABIMachineSpec {
+         _call_conv: isa::CallConv,
+         _flags: &settings::Flags,
+         _isa_flags: &x64_settings::Flags,
+-        _frame_layout: &FrameLayout,
++        frame_layout: &FrameLayout,
+     ) -> SmallInstVec<Self::I> {
+         let rbp = Gpr::RBP;
+         let rsp = Gpr::RSP;
+ 
+         let mut insts = SmallVec::new();
++        if frame_layout.setup_area_size == 0 {
++            return insts;
++        }
+         // `mov %rbp, %rsp`
+         insts.push(Inst::External {
+             inst: asm::inst::movq_mr::new(Writable::from_reg(rsp), rbp).into(),
+@@ -1047,7 +1053,20 @@ impl ABIMachineSpec for X64ABIMachineSpec {
+         let clobber_size = compute_clobber_size(&regs);
+ 
+         // Compute setup area size.
+-        let setup_area_size = 16; // RBP, return address
++        // greent patch: only the return address if a leaf uses no stack.
++        let setup_area_size = if crate::machinst::abi::leaf_frame_enabled()
++            && function_calls == FunctionCalls::None
++            && matches!(call_conv, CallConv::Tail | CallConv::Fast | CallConv::SystemV)
++            && tail_args_size == 0
++            && clobber_size == 0
++            && fixed_frame_storage_size == 0
++            && stackslots_size == 0
++            && outgoing_args_size == 0
++        {
++            0
++        } else {
++            16 // RBP, return address
++        };
+ 
+         // Return FrameLayout structure.
+         FrameLayout {
+diff --git a/cranelift/codegen/src/machinst/abi.rs b/cranelift/codegen/src/machinst/abi.rs
+index d624aafa..24aae3cc 100644
+--- a/cranelift/codegen/src/machinst/abi.rs
++++ b/cranelift/codegen/src/machinst/abi.rs
+@@ -358,6 +358,13 @@ impl<'a> ArgsAccumulator<'a> {
+     }
+ }
+ 
++/// greent patch: `GREENT_CRANELIFT_LEAF_FRAME=0` keeps the frame of leaves that
++/// use no stack.
++pub(crate) fn leaf_frame_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_LEAF_FRAME").is_none_or(|v| v != "0"))
++}
++
+ /// Trait implemented by machine-specific backend to provide information about
+ /// register assignments and to allow generating the specific instructions for
+ /// stack loads/saves, prologues/epilogues, etc.

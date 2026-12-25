@@ -208,6 +208,7 @@ jobs:
           git -C vendor/wasmtime-src fetch -q --depth 1 origin 27e9c8db5872dfc79fd71ef4225dc43548346d3e
           git -C vendor/wasmtime-src checkout -q 27e9c8db5872dfc79fd71ef4225dc43548346d3e
           git -C vendor/wasmtime-src apply ../../exp/gap-fit.patch
+          git -C vendor/wasmtime-src apply ../../exp/leaf-frame.patch
 
       - name: Build the runners
         if: steps.cpu.outputs.v3 == 'true'
@@ -224,4 +225,4 @@ jobs:
           set -o pipefail
           git clone -q https://github.com/bytecodealliance/sightglass.git "$RUNNER_TEMP/sightglass"
           git -C "$RUNNER_TEMP/sightglass" checkout -q f0d2040f4b1c521be5b763241f5c3b1146efff97
-          SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass" ROUNDS=60 taskset -c 1 python3 exp/wasmer/compare.py | tee -a "$GITHUB_STEP_SUMMARY"
+          SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass" ROUNDS=60 taskset -c 1 python3 exp/wasmer/leaf-frame.py | tee -a "$GITHUB_STEP_SUMMARY"
