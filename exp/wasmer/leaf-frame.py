@@ -19,7 +19,7 @@ def once(cmd, env):
 
 
 PROGRAMS = ["wat-bytecode-interp/", "rust-protobuf/", "gcc-loops/", "hashset/", "richards/", "dotnet-raytracer/", "tinygo-regex", "cm-online-stats/", "siphash", "ocaml-raytrace/", "rust-wasmprinter/"]
-for w in [l.strip() for l in open(SG + "default.suite") if any(n in l and "kotlin" not in l for n in PROGRAMS)]:
+for w in [l.strip() for l in open(SG + "default.suite") if l[0] != "#" and "kotlin" not in l and any(n in l for n in PROGRAMS)]:
     code, m = tmp + "/code", tmp + "/code.wasmu"
     runs = {}
     for v in V:
