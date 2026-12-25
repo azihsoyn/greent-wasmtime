@@ -1,0 +1,38 @@
+true false true false [ true, false ]
+2 function function
+2 1 10
+2 3.141592653589793 7
+[ 'a' ] [ [ 'b', 2 ] ]
+{"a":[1]}
+6 0
+[ 2, 5, 1, [ 1 ] ] [ 2, 2, 3, [ 1, 2, 3 ] ]
+6
+a-b
+[ undefined, undefined ] [ 0, 1, 4 ]
+1,234,567.891 0 -1,234.5 999 1.001 1,000 1,000,000,000,000,000 NaN
+E2 7 E2: x true false
+E3 7 E3: y! true true
+[ 2, 3, 3 ] [ 1, 4, 5, 4, 5 ] [ 1, 2, 3, 1, 5 ] 1,2,3
+1 0 0 NaN 10 52 [object Object] 1 NaN 5 -3 NaN 0 6
+[ 'a', 'b' ]
+a%20b%26c%2F%C3%A9%E6%BC%A2%F0%9F%98%80~ http://x.y/a%20b?q=%C3%A9&r=1#h 漢😀 x %2F A
+URIError URI malformed
+URIError URI malformed
+URIError URI malformed
+URIError URI malformed
+[ 'a%20b', 'c%26' ] 5
+[ '1', '2', '3' ] [ 1, 2 ] [ 1, NaN, NaN ] [ 1 ] [ 1.5, NaN ] [ true, false ] [ [ 'a' ] ] [ {}, [ 1 ] ]
+7 8 1500
+true
+7 NaN 5 255 31 31 35 1.25 3.5
+5 5.5
+80 24
+5 2 Hi 9
+set 3
+5 5
+14 7
+30
+6 3
+g 1 [ 'only', 'plain' ] {"only":"g","plain":1}
+g
+2

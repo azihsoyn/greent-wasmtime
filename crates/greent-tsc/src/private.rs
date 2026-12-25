@@ -7,11 +7,32 @@ use swc_ecma_ast as ast;
 use swc_ecma_visit::{VisitMut, VisitMutWith};
 
 /// The private names of the classes around what is visited, innermost last,
-/// and what they are called.
+/// and what they are called; the names of the classes that are declared.
 #[derive(Default)]
-pub(super) struct Private(Vec<HashMap<String, String>>);
+pub(super) struct Private(Vec<HashMap<String, String>>, Vec<String>);
 
 impl VisitMut for Private {
+    fn visit_mut_class_decl(&mut self, c: &mut ast::ClassDecl) {
+        self.1.push(c.ident.sym.to_string());
+        c.class.visit_mut_with(self);
+        self.1.pop();
+    }
+
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        // `#x in o`: only what the class made has it.
+        if let ast::Expr::Bin(b) = e {
+            if let (ast::BinaryOp::In, ast::Expr::PrivateName(n), Some(class)) = (b.op, &*b.left, self.1.last()) {
+                if self.0.last().is_some_and(|c| c.contains_key(&*n.name)) {
+                    let right = Box::new(ast::Expr::Ident(ast::Ident::new_no_ctxt(class.as_str().into(), n.span)));
+                    let left = std::mem::replace(&mut b.right, right);
+                    b.left = left;
+                    b.op = ast::BinaryOp::InstanceOf;
+                }
+            }
+        }
+        e.visit_mut_children_with(self);
+    }
+
     fn visit_mut_class(&mut self, c: &mut ast::Class) {
         c.super_class.visit_mut_with(self);
         // `#x` of a class and `#x` of the one it extends are not the same.

@@ -54,6 +54,7 @@ mod pow10;
 mod records;
 mod resume;
 mod promises;
+mod prototypes;
 mod returns;
 mod strings;
 mod system;
@@ -2955,6 +2956,10 @@ impl<'a> Compiler<'a> {
         };
         let given = func.hint;
         if is_member(&c.callee, "String", "fromCharCode") {
+            if c.args.iter().any(|a| a.spread.is_some()) {
+                let f = ast::Expr::Ident(ast::Ident::new_no_ctxt("__fromCharCodes".into(), c.span));
+                return self.call(func, &ast::CallExpr { callee: ast::Callee::Expr(Box::new(f)), ..c.clone() });
+            }
             return self.from_char_code(func, c);
         }
         if console_method(&c.callee).is_some() {

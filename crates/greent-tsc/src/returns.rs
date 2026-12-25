@@ -340,6 +340,14 @@ impl<'a> Compiler<'a> {
         // JavaScript gives these any value.
         if self.loose_arrays(func) && (name.starts_with("__Math_") || matches!(&*name, "__isNaN" | "__isFinite")) {
             self.to_numbers(func, &mut args)?;
+        } else if self.loose_arrays(func) && (name.contains("codeURI") || name.ends_with("_parseInt") || name.ends_with("_parseFloat")) {
+            for (i, a) in args.iter_mut().enumerate().filter(|(_, a)| a.spread.is_none()) {
+                // A radix that is not there is 0.
+                let (span, to) = (a.span(), if i == 0 { "String" } else { "__radix" });
+                let string = ast::Callee::Expr(Box::new(ast::Expr::Ident(ast::Ident::new_no_ctxt(to.into(), span))));
+                let given = vec![ast::ExprOrSpread { spread: None, expr: a.expr.clone() }];
+                a.expr = Box::new(ast::Expr::Call(ast::CallExpr { span, callee: string, args: given, ..Default::default() }));
+            }
         } else if self.loose_arrays(func) && name.starts_with("__Number_is") && matches!(&args[..], [a] if a.spread.is_none()) {
             // Only numbers are what these ask for.
             let ty = self.type_aside(func, &args[0].expr)?;
@@ -391,6 +399,11 @@ impl<'a> Compiler<'a> {
                 let r = self.call(func, &call);
                 func.scopes.pop();
                 r?;
+            }
+            t if self.loose_arrays(func) && t != Ty::Void => {
+                let unknown = self.unknown();
+                self.coerce(func, span, unknown, t)?;
+                return self.to_number(func, span, unknown);
             }
             t => return self.err(span, format!("{} cannot be turned into a number yet", self.tn(t))),
         }

@@ -503,6 +503,12 @@ impl<'a> Compiler<'a> {
         if self.record_value(ty).is_some() {
             return self.accessor(func, b.span, ty, "__has", vec![arg(as_text((*b.left).clone(), b.span))]);
         }
+        if let (Ty::Obj(c), true) = (ty, matches!(strip(&b.left), ast::Expr::Lit(ast::Lit::Str(s)) if s.value == *"cause")) {
+            if let (true, Some((i, _))) = (self.hidden(c, "cause"), self.field(c, "cause")) {
+                func.emit(&format!("struct.get ${} {i}\nref.test (ref $Und)\ni32.eqz", self.cname(c)));
+                return Ok(Ty::Bool);
+            }
+        }
         // A name that some types always have and the others never.
         if let ast::Expr::Lit(ast::Lit::Str(s)) = strip(&b.left) {
             let name = s.value.to_string_lossy();
@@ -529,6 +535,25 @@ impl<'a> Compiler<'a> {
             return self.accessor(func, span, ty, "__has", vec![key]);
         }
         self.library_call(func, span, "__hasKey", ty, vec![key], None)
+    }
+
+    /// Whether field `name` of class `c` is one that an error has and does not
+    /// list. A class that stores a `name` itself has it listed.
+    pub(super) fn hidden(&self, c: usize, name: &str) -> bool {
+        if !matches!(name, "name" | "message" | "cause") {
+            return false;
+        }
+        let (mut at, mut listed) = (Some(c), false);
+        while let Some(c) = at {
+            let k = &self.classes[c];
+            if k.name == "Error" {
+                return !listed;
+            }
+            let library = matches!(&*k.name, "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError" | "URIError" | "AggregateError" | "DOMException");
+            listed |= !library && name == "name" && super::untyped::stores(k.decl, name);
+            at = k.parent;
+        }
+        false
     }
 
     /// Whether every value of type `ty` has a property `name`, or none has;
@@ -609,7 +634,7 @@ impl<'a> Compiler<'a> {
         // Without private fields; those of a getter or setter have its name.
         let shown = |f: &(String, Ty)| match (f.0.strip_prefix("get."), f.1) {
             (Some(name), Ty::Fn(g)) => Some((name.to_string(), self.sig_of(g).ret)),
-            _ => (!f.0.starts_with('#') && !f.0.starts_with("set.")).then(|| f.clone()),
+            _ => (!f.0.starts_with('#') && !f.0.starts_with("set.") && !self.hidden(id, &f.0)).then(|| f.clone()),
         };
         let fields: Vec<(String, Ty)> = self.classes[id].fields.iter().filter_map(shown).collect();
         if !self.plain_keys(ty) {

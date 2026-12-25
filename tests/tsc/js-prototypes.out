@@ -1,0 +1,14 @@
+8 4 true P { x: 4 }
+2 z
+BA31 true A5 0
+1 B { n: 2, k: 1 }
+2
+5 0
+Q
+3
+5
+[ 1, 2, 3 ] 3
+got 1 2
+[object Array] [object Object] [object Null] [object Number] [object String] [object Function] [object Date] [object RegExp] [object Undefined] [object Error] [object Boolean] [object Map]
+true false [ 2, 3 ] [ 1, 2, 3 ]
+a
