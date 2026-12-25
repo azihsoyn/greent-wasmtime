@@ -18,7 +18,7 @@ pub(super) const STR: u8 = 2;
 pub(super) const BOOL: u8 = 4;
 pub(super) const UNDEF: u8 = 8;
 pub(super) const NULL: u8 = 16;
-/// An array that a literal or `new Array` makes.
+/// An array that a literal, `new Array` or `map` makes (`Set::arrays`).
 pub(super) const ARR: u8 = 32;
 pub(super) const ANY: u8 = 64;
 
@@ -30,9 +30,17 @@ pub(super) struct Set {
     pub(super) class: Option<usize>,
     /// Functions, by where they start.
     fns: BTreeSet<u32>,
+    /// Where the arrays are made. What their elements can be is in
+    /// `Slot::Element`; arrays that meet somewhere have the same.
+    arrays: BTreeSet<u32>,
 }
 
 impl Set {
+    /// Whether it is nothing but arrays, or not there.
+    fn only_arrays(&self) -> bool {
+        self.bits & !(NULL | UNDEF) == ARR && self.class.is_none() && self.fns.is_empty()
+    }
+
     pub(super) fn holds_functions(&self) -> bool {
         !self.fns.is_empty()
     }
@@ -49,6 +57,7 @@ enum Slot {
     Var(u32),
     Return(u32),
     Field(usize, String),
+    Element(u32),
 }
 
 #[derive(Clone)]
@@ -94,6 +103,9 @@ pub(super) struct Infer {
     class_named: HashMap<String, usize>,
     scopes: Vec<HashMap<String, Declared>>,
     escaped: BTreeSet<u32>,
+    /// Arrays and classes whose values can be anywhere.
+    loose_arrays: BTreeSet<u32>,
+    loose_classes: BTreeSet<usize>,
     this: Vec<Option<usize>>,
     /// The function each `return` is in, and whether its result is what is
     /// returned (not a promise or a generator).
@@ -159,6 +171,28 @@ impl Infer {
         self.slots.get(&Slot::Field(c, name.into())).cloned().unwrap_or_default()
     }
 
+    /// What the elements of the arrays made at `at` can be, or `None` if no
+    /// array is made there. Those in which one of themselves can be hold
+    /// anything, as their type would have no end.
+    pub(super) fn elements(&self, at: u32) -> Option<Set> {
+        let s = self.slots.get(&Slot::Element(at))?;
+        let (mut seen, mut todo) = (BTreeSet::new(), s.arrays.iter().copied().collect::<Vec<_>>());
+        while let Some(a) = todo.pop() {
+            if a == at {
+                return Some(just(ANY));
+            }
+            if seen.insert(a) {
+                todo.extend(self.slots.get(&Slot::Element(a)).iter().flat_map(|s| &s.arrays));
+            }
+        }
+        Some(s.clone())
+    }
+
+    /// The elements of the arrays that `s` is, if it is nothing else.
+    pub(super) fn elements_of(&self, s: &Set) -> Option<Set> {
+        if s.only_arrays() { self.elements(*s.arrays.first()?) } else { None }
+    }
+
     pub(super) fn class_name(&self, c: usize) -> &str {
         &self.classes[c].name
     }
@@ -199,6 +233,7 @@ impl Infer {
     fn union(&self, to: &mut Set, from: &Set) {
         to.bits |= from.bits;
         to.fns.extend(&from.fns);
+        to.arrays.extend(&from.arrays);
         to.class = match (to.class, from.class) {
             (Some(a), Some(b)) if a != b => {
                 let other = self.line(b);
@@ -230,6 +265,62 @@ impl Infer {
         for f in &s.fns {
             self.changed |= self.escaped.insert(*f);
         }
+        for a in &s.arrays {
+            self.changed |= self.loose_arrays.insert(*a);
+        }
+        if let Some(c) = s.class {
+            self.changed |= self.loose_classes.insert(c);
+        }
+    }
+
+    /// An array made at `at` with these elements.
+    fn made(&mut self, at: u32, elements: &Set) -> Set {
+        let elements = self.kept(elements);
+        self.join(Slot::Element(at), &elements);
+        if !self.slots.contains_key(&Slot::Element(at)) {
+            self.slots.insert(Slot::Element(at), Set::default());
+        }
+        Set { bits: ARR, arrays: [at].into(), ..Set::default() }
+    }
+
+    /// What a field or an element holds when `v` is stored in it: functions
+    /// there can be called through any value.
+    fn kept(&mut self, v: &Set) -> Set {
+        if v.fns.is_empty() {
+            return v.clone();
+        }
+        self.escape(v);
+        just(ANY)
+    }
+
+    /// Stores `v` in the arrays that `of` can be.
+    fn put(&mut self, of: &Set, v: &Set) {
+        let v = self.kept(v);
+        let mut into = of.arrays.clone();
+        if of.bits & ANY != 0 {
+            into.extend(&self.loose_arrays);
+            self.escape(&v);
+        }
+        for a in into {
+            self.join(Slot::Element(a), &v);
+        }
+    }
+
+    /// An element that is read from an `of`, which may not be there.
+    fn element(&mut self, of: &Set) -> Set {
+        if *of == Set::default() {
+            return Set::default();
+        }
+        if !of.only_arrays() {
+            self.escape(of);
+            return just(ANY);
+        }
+        let mut out = just(UNDEF);
+        for a in &of.arrays {
+            let e = self.slots.get(&Slot::Element(*a)).cloned().unwrap_or_default();
+            self.union(&mut out, &e);
+        }
+        out
     }
 
     /// What holds after a walk: what escaping functions take and give, and
@@ -241,6 +332,25 @@ impl Infer {
             }
             let r = self.result(f);
             self.escape(&r);
+        }
+        // What is in an array or object that can be anywhere can be, too.
+        for a in self.loose_arrays.clone() {
+            if self.open {
+                self.join(Slot::Element(a), &just(ANY));
+            }
+            let e = self.slots.get(&Slot::Element(a)).cloned().unwrap_or_default();
+            self.escape(&e);
+        }
+        for (slot, s) in self.slots.clone() {
+            if let Slot::Field(c, _) = slot {
+                if self.loose_classes.iter().any(|l| self.line(*l).contains(&c) || self.line(c).contains(l)) {
+                    self.escape(&s);
+                }
+            }
+            let mut arrays = s.arrays.iter();
+            if let Some(first) = arrays.next() {
+                arrays.for_each(|a| self.same(Slot::Element(*first), Slot::Element(*a)));
+            }
         }
         for c in 0..self.classes.len() {
             for p in self.line(c).into_iter().skip(1) {
@@ -485,24 +595,26 @@ impl Infer {
                 }
             }
         }
-        if x == "length" && of.class.is_none() && of.bits != 0 && of.bits & !(STR | ARR) == 0 {
+        if x == "length" && of.class.is_none() && of.fns.is_empty() && of.bits != 0 && of.bits & !(STR | ARR | NULL | UNDEF) == 0 {
             return just(NUM);
+        }
+        for c in 0..self.classes.len() {
+            if let Some(s) = self.slots.get(&Slot::Field(c, x.into())).cloned() {
+                self.escape(&s);
+            }
         }
         let methods: BTreeSet<u32> = self.classes.iter().filter_map(|c| c.methods.get(x)).copied().collect();
         self.escape(&Set { fns: methods, ..Set::default() });
         if *of == Set::default() {
             return Set::default();
         }
+        // What is read can hold on to it.
+        self.escape(of);
         just(ANY)
     }
 
     fn write(&mut self, of: &Set, x: &str, v: &Set) {
-        // What fields hold can be called through any value.
-        self.escape(v);
-        let mut v = v.clone();
-        if !v.fns.is_empty() {
-            v = just(ANY);
-        }
+        let v = self.kept(v);
         if let (Some(c), 0) = (of.class, of.bits & !(NULL | UNDEF)) {
             if let Some(o) = self.owner(c, x) {
                 return self.join(Slot::Field(o, x.into()), &v);
@@ -511,6 +623,7 @@ impl Infer {
         if *of == Set::default() {
             return;
         }
+        self.escape(&v);
         for c in 0..self.classes.len() {
             if self.classes[c].fields.contains(x) {
                 if let Some(o) = self.owner(c, x) {
@@ -525,6 +638,9 @@ impl Infer {
 
     /// Anything can be stored in any field.
     fn write_all(&mut self) {
+        for a in self.loose_arrays.clone() {
+            self.join(Slot::Element(a), &just(ANY));
+        }
         for c in 0..self.classes.len() {
             for x in self.classes[c].fields.clone() {
                 self.join(Slot::Field(c, x), &just(ANY));
@@ -563,6 +679,10 @@ impl Infer {
         if let ast::Expr::Ident(i) = bare(&m.obj) {
             if self.lookup(&i.sym).is_none() {
                 let args = self.arguments(c);
+                if &*i.sym == "console" {
+                    // Prints them, and keeps none.
+                    return just(UNDEF);
+                }
                 args.0.iter().for_each(|a| self.escape(a));
                 return match (&*i.sym, name) {
                     ("Math", _) | ("Date" | "performance", "now") | ("Number", "parseInt" | "parseFloat") => just(NUM),
@@ -588,6 +708,25 @@ impl Infer {
         if of == Set::default() {
             return Set::default();
         }
+        if of.only_arrays() {
+            if let Some(out) = self.array_call(&of, name, m, c, &args) {
+                return out;
+            }
+        }
+        if of.bits & (ARR | ANY) != 0 {
+            let from = match name {
+                "push" | "unshift" | "fill" => 0,
+                "splice" => 2,
+                _ => args.0.len(),
+            };
+            if args.1 {
+                self.put(&of, &just(ANY));
+            }
+            for a in args.0.iter().skip(from) {
+                self.put(&of, a);
+            }
+        }
+        self.escape(&of);
         if let (Some(k), 0) = (of.class, of.bits & !(NULL | UNDEF)) {
             let found = self.methods(k, name);
             if !found.is_empty() && self.owner(k, name).is_none() {
@@ -609,11 +748,86 @@ impl Infer {
             (STR, "includes" | "startsWith" | "endsWith") => just(BOOL),
             (STR, "slice" | "substring" | "substr" | "charAt" | "trim" | "trimStart" | "trimEnd" | "toUpperCase" | "toLowerCase" | "repeat" | "padStart" | "padEnd" | "replace" | "replaceAll" | "concat" | "toString") => just(STR),
             (NUM, "toString" | "toFixed" | "toPrecision" | "toExponential") => just(STR),
-            (ARR, "push" | "unshift" | "indexOf" | "lastIndexOf" | "findIndex") => just(NUM),
-            (ARR, "includes" | "some" | "every") => just(BOOL),
-            (ARR, "join") => just(STR),
             _ => just(ANY),
         }
+    }
+
+    /// A method of what is nothing but arrays; `None` if it is not one of
+    /// these, with these arguments.
+    fn array_call(&mut self, of: &Set, name: &str, m: &ast::MemberExpr, c: &[ast::ExprOrSpread], args: &(Vec<Set>, bool)) -> Option<Set> {
+        let (sets, spread) = (&args.0, args.1);
+        if spread && !matches!(name, "push" | "unshift") {
+            return None;
+        }
+        // Calls the function that the first argument is, if it is known.
+        let calls = |i: &mut Self, given: &[Set]| -> Option<Set> {
+            let f = sets.first()?;
+            (!f.fns.is_empty() && f.bits == 0 && f.class.is_none()).then(|| i.call_set(f, (given.to_vec(), false)))
+        };
+        let element = self.element(of);
+        let each = [element.clone(), just(NUM), of.clone()];
+        Some(match name {
+            "push" | "unshift" => {
+                for (s, a) in sets.iter().zip(c) {
+                    let v = if a.spread.is_some() { self.element(s) } else { s.clone() };
+                    self.put(of, &v);
+                }
+                just(NUM)
+            }
+            "fill" => {
+                self.put(of, sets.first()?);
+                of.clone()
+            }
+            "pop" | "shift" => element,
+            "at" => {
+                sets.first()?;
+                element
+            }
+            "slice" | "reverse" => of.clone(),
+            "indexOf" | "lastIndexOf" => {
+                sets.iter().for_each(|a| self.escape(a));
+                just(NUM)
+            }
+            "includes" => {
+                sets.iter().for_each(|a| self.escape(a));
+                just(BOOL)
+            }
+            "join" => {
+                self.escape(&element);
+                just(STR)
+            }
+            "forEach" => {
+                calls(self, &each)?;
+                just(UNDEF)
+            }
+            "some" | "every" => {
+                calls(self, &each)?;
+                just(BOOL)
+            }
+            "findIndex" => {
+                calls(self, &each)?;
+                just(NUM)
+            }
+            "find" => {
+                calls(self, &each)?;
+                element
+            }
+            "filter" => {
+                calls(self, &each)?;
+                of.clone()
+            }
+            "sort" => {
+                if !sets.is_empty() {
+                    calls(self, &[element.clone(), element])?;
+                }
+                of.clone()
+            }
+            "map" if sets.len() == 1 => {
+                let r = calls(self, &each)?;
+                self.made(map_at(m), &r)
+            }
+            _ => return None,
+        })
     }
 
     fn call(&mut self, callee: &ast::Callee, c: &[ast::ExprOrSpread]) -> Set {
@@ -634,6 +848,13 @@ impl Infer {
         };
         match f {
             ast::Expr::Member(m) => return self.method_call(m, c),
+            // `x?.f(…)`
+            ast::Expr::OptChain(o) if matches!(&*o.base, ast::OptChainBase::Member(_)) => {
+                let ast::OptChainBase::Member(m) = &*o.base else { unreachable!("just checked") };
+                let mut out = self.method_call(m, c);
+                out.bits |= UNDEF;
+                return out;
+            }
             ast::Expr::SuperProp(s) => {
                 let args = self.arguments(c);
                 if let (ast::SuperProp::Ident(p), Some(k)) = (&s.prop, self.this.last().copied().flatten().and_then(|k| self.parent(k))) {
@@ -715,7 +936,11 @@ impl Infer {
             ast::MemberProp::PrivateName(p) => self.write(&of, &format!("#{}", p.name), v),
             ast::MemberProp::Computed(k) => {
                 let key = self.eval(&k.expr);
-                self.escape(v);
+                let number = key.class.is_none() && key.fns.is_empty() && key.bits & !(NUM | UNDEF) == 0;
+                self.put(&of, &if number { v.clone() } else { just(ANY) });
+                if !of.only_arrays() {
+                    self.escape(v);
+                }
                 // A name that is computed can be any field's.
                 if (of.class.is_some() || of.bits & ANY != 0) && (key.bits & !NUM != 0 || key.class.is_some()) {
                     self.write_all();
@@ -811,11 +1036,18 @@ impl Infer {
                 self.var(d.at)
             }
             ast::Expr::Array(a) => {
-                for e in a.elems.iter().flatten() {
-                    let v = self.eval(&e.expr);
-                    self.escape(&v);
+                let mut all = Set::default();
+                for e in &a.elems {
+                    let v = match e {
+                        None => just(UNDEF),
+                        Some(e) => {
+                            let v = self.eval(&e.expr);
+                            if e.spread.is_some() { self.element(&v) } else { self.kept(&v) }
+                        }
+                    };
+                    self.union(&mut all, &v);
                 }
-                just(ARR)
+                self.made(a.span.lo.0, &all)
             }
             ast::Expr::Unary(u) => {
                 let v = self.eval(&u.arg);
@@ -905,12 +1137,21 @@ impl Infer {
                     self.eval(&n.callee);
                 }
                 let args = self.arguments(n.args.as_deref().unwrap_or(&[]));
+                if array {
+                    // One number is the length.
+                    let mut all = Set::default();
+                    if args.1 || args.0.len() != 1 || args.0[0].bits & !NUM != 0 || args.0[0].class.is_some() {
+                        args.0.iter().for_each(|a| self.escape(a));
+                        all = just(ANY);
+                    }
+                    return self.made(n.span.lo.0, &all);
+                }
                 if let Some(c) = class {
                     self.construct(c, args);
                     return Set { class: Some(c), ..Set::default() };
                 }
                 args.0.iter().for_each(|a| self.escape(a));
-                just(if array { ARR } else { ANY })
+                just(ANY)
             }
             ast::Expr::Member(m) => {
                 if let (Some(c), ast::MemberProp::Ident(p)) = (self.class_of(&m.obj), &m.prop) {
@@ -924,6 +1165,14 @@ impl Infer {
                     ast::MemberProp::PrivateName(p) => self.read(&of, &format!("#{}", p.name)),
                     ast::MemberProp::Computed(k) => {
                         let key = self.eval(&k.expr);
+                        if of == Set::default() {
+                            // Not known yet.
+                            return of;
+                        }
+                        if of.only_arrays() && key.class.is_none() && key.fns.is_empty() && key.bits & !(NUM | UNDEF) == 0 {
+                            return self.element(&of);
+                        }
+                        self.escape(&of);
                         if key.bits & !NUM != 0 && (of.class.is_some() || of.bits & ANY != 0) {
                             let all = self.classes.iter().flat_map(|c| c.methods.values()).copied().collect();
                             self.escape(&Set { fns: all, ..Set::default() });
@@ -1173,16 +1422,19 @@ impl Visit for Infer {
     fn visit_for_in_stmt(&mut self, f: &ast::ForInStmt) {
         self.eval(&f.right);
         self.scopes.push(HashMap::new());
-        self.loop_head(&f.left, STR);
+        self.loop_head(&f.left, &just(STR));
         f.body.visit_with(self);
         self.scopes.pop();
     }
 
     fn visit_for_of_stmt(&mut self, f: &ast::ForOfStmt) {
         let v = self.eval(&f.right);
-        self.escape(&v);
+        let each = if v.only_arrays() || v == Set::default() { self.element(&v) } else { just(ANY) };
+        if !v.only_arrays() || !matches!(&f.left, ast::ForHead::VarDecl(v) if matches!(v.decls[0].name, ast::Pat::Ident(_))) {
+            self.escape(&v);
+        }
         self.scopes.push(HashMap::new());
-        self.loop_head(&f.left, ANY);
+        self.loop_head(&f.left, &each);
         f.body.visit_with(self);
         self.scopes.pop();
     }
@@ -1224,19 +1476,19 @@ impl Visit for Infer {
 }
 
 impl Infer {
-    fn loop_head(&mut self, h: &ast::ForHead, bits: u8) {
+    fn loop_head(&mut self, h: &ast::ForHead, each: &Set) {
         match h {
             ast::ForHead::VarDecl(v) => {
                 self.declare_one(&ast::Decl::Var(v.clone()));
                 for d in &v.decls {
                     match &d.name {
-                        ast::Pat::Ident(i) => self.store_name(&i.id, &just(bits)),
+                        ast::Pat::Ident(i) => self.store_name(&i.id, each),
                         p => self.bind_any(p),
                     }
                 }
             }
             ast::ForHead::Pat(p) => match &**p {
-                ast::Pat::Ident(i) => self.store_name(&i.id, &just(bits)),
+                ast::Pat::Ident(i) => self.store_name(&i.id, each),
                 p => {
                     self.bind_any(p);
                     self.write_all();
@@ -1494,6 +1746,11 @@ impl Visit for Leaks {
         }
         a.visit_children_with(self);
     }
+}
+
+/// Where the array that `x.map` gives is made.
+pub(super) fn map_at(m: &ast::MemberExpr) -> u32 {
+    m.prop.span().lo.0
 }
 
 /// Where `f` starts, as `Infer` names functions.

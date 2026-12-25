@@ -63,6 +63,7 @@ mod typed;
 mod dynamic;
 mod unions;
 mod infer;
+mod opt;
 mod untyped;
 mod values;
 mod views;
@@ -83,6 +84,8 @@ enum Ty {
     /// A `number` known to hold an integer, as an i32; only in integer versions.
     Int,
     Num,
+    /// A number or `undefined`, as an f64 (`opt.rs`).
+    Opt,
     Bool,
     Void,
     /// The type of `null`, which every class and array type takes.
@@ -474,6 +477,8 @@ enum Label {
 }
 
 struct Func {
+    /// The expression that may give an `Opt` (`opt::id`).
+    opt: usize,
     name: String,
     kind: Kind,
     /// The class of `this`, in methods and constructors.
@@ -568,6 +573,7 @@ impl Func {
             hint: None,
             non_null: false,
             raw: false,
+            opt: 0,
             missing: Default::default(),
             present: None,
             expected: None,
@@ -621,6 +627,11 @@ enum Var {
 }
 
 type R<T> = Result<T, String>;
+
+/// Whether a `got`, stored where the guess is an int32, can be another number.
+fn leaves_int(want: Ty, got: Ty) -> bool {
+    want == Ty::Int && !matches!(got, Ty::Int | Ty::Void)
+}
 
 impl<'a> Compiler<'a> {
     fn err<T>(&self, span: Span, msg: impl std::fmt::Display) -> R<T> {
@@ -858,6 +869,7 @@ impl<'a> Compiler<'a> {
         out.push_str(&self.view_funcs());
         out.push_str(&self.string_runtime());
         out.push_str(&self.closure_funcs());
+        opt::add(&mut out);
         if out.contains("call $fn_own") {
             out.push_str(&self.own_function());
         }
@@ -1221,6 +1233,23 @@ impl<'a> Compiler<'a> {
             self.coerce(func, span, unknown, got)?;
             return self.coerce(func, span, want, unknown);
         }
+        match (want, got) {
+            (Ty::Opt, Ty::Opt) | (Ty::Num, Ty::Opt) => return Ok(()),
+            (Ty::Opt, Ty::Int) => {
+                func.emit("f64.convert_i32_s");
+                return Ok(());
+            }
+            (Ty::Opt, Ty::Num) => {
+                Self::to_opt(func);
+                return Ok(());
+            }
+            (Ty::Opt, Ty::Undef) => {
+                func.emit("drop");
+                func.emit(opt::UNDEFINED);
+                return Ok(());
+            }
+            _ => {}
+        }
         self.check(span, want, got)?;
         self.flow(want, got);
         match (want, got) {
@@ -1376,10 +1405,10 @@ impl<'a> Compiler<'a> {
                     (None, Ty::Void) => {}
                     // `return f();`, where `f` gives nothing either.
                     (Some(e), Ty::Void) if matches!(strip(e), ast::Expr::Call(_)) => self.effect(func, e)?,
-                    (None, ret) if self.takes_undefined(ret) => func.emit("global.get $undef"),
+                    (None, ret) if self.takes_undefined(ret) => func.emit(self.undefined_of(ret)),
                     (Some(e), ret) if ret != Ty::Void => {
                         let ty = if func.name.starts_with("__") { self.expr_hint(func, e, Some(ret))? } else { self.init(func, e, Some(ret), records::Missing::Trap)? };
-                        if ret == Ty::Int && ty == Ty::Num {
+                        if leaves_int(ret, ty) {
                             self.spec.num_returns.insert(func.name.clone());
                         }
                         self.coerce(func, e.span(), ret, ty)?;
@@ -1678,6 +1707,7 @@ impl<'a> Compiler<'a> {
         if matches!(strip(e), ast::Expr::Member(_)) {
             func.missing = records::Missing::False;
         }
+        func.opt = opt::id(e);
         let ty = self.expr_raw(func, e)?.0;
         self.truthy(func, e.span(), ty)
     }
@@ -1691,7 +1721,7 @@ impl<'a> Compiler<'a> {
             Ty::Union(_) => self.union_cond(func),
             // A string is true unless it is empty.
             Ty::Str => func.emit("struct.get $S 0\ni32.const 0\ni32.ne"),
-            Ty::Num => {
+            Ty::Num | Ty::Opt => {
                 func.emit("f64.abs");
                 func.emit("f64.const 0");
                 func.emit("f64.gt");
@@ -1791,9 +1821,12 @@ impl<'a> Compiler<'a> {
             A::NullishAssign => return self.logical_assign(func, a, ast::BinaryOp::NullishCoalescing, keep),
             _ => {}
         }
-        if let (A::Assign, false, ast::Expr::Member(m)) = (a.op, keep, assign_target(a)) {
-            if matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "length") && matches!(self.aside(func, &m.obj)?.0, Ty::Arr(_)) {
-                return self.set_length(func, &m, &a.right).map(|()| Ty::Void);
+        if let ast::Expr::Member(m) = assign_target(a) {
+            if self.is_length(func, &m)? {
+                return match a.op.to_update() {
+                    None => self.set_length(func, &m, &a.right, keep),
+                    Some(op) => self.assign_op(func, a.span, &ast::Expr::Member(m), op, &a.right, keep),
+                };
             }
         }
         if let ast::Expr::Member(m) = assign_target(a) {
@@ -1819,7 +1852,7 @@ impl<'a> Compiler<'a> {
                 (Place::Var(v), t)
             }
             ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) => {
-                self.place_member(func, m)?
+                self.place_member(func, m, a.op == A::Assign)?
             }
             t => {
                 return self.err(
@@ -1874,7 +1907,8 @@ impl<'a> Compiler<'a> {
                 }
             }
         };
-        match (ty, got, &place) {
+        let number = if leaves_int(ty, got) { Ty::Num } else { got };
+        match (ty, number, &place) {
             (Ty::Int, Ty::Num, Place::Var(v)) => self.demote(func, v),
             (Ty::Int, Ty::Num, Place::Field { class, idx, .. }) => self.demote_field(*class, *idx),
             _ => {}
@@ -1901,7 +1935,15 @@ impl<'a> Compiler<'a> {
             // `x -= -1`: `+=` could join strings.
             let by = if u.op == ast::UpdateOp::PlusPlus { -1.0 } else { 1.0 };
             let one = ast::Expr::Lit(ast::Lit::Num(ast::Number { span: u.span, value: by, raw: None }));
-            let ty = self.assign_op(func, u.span, strip(&u.arg), ast::BinaryOp::Sub, &one, keep)?;
+            // The element of an array is found once.
+            let element = match strip(&u.arg) {
+                ast::Expr::Member(m) if self.loose_arrays(func) => self.any_assign(func, u.span, m, Some(ast::BinaryOp::Sub), &one, keep)?,
+                _ => None,
+            };
+            let ty = match element {
+                Some(ty) => ty,
+                None => self.assign_op(func, u.span, strip(&u.arg), ast::BinaryOp::Sub, &one, keep)?,
+            };
             if !keep {
                 return Ok(ty);
             }
@@ -1922,7 +1964,16 @@ impl<'a> Compiler<'a> {
             let (up, down) = (ast::BinaryOp::Add, ast::BinaryOp::Sub);
             let op = if u.op == ast::UpdateOp::PlusPlus { up } else { down };
             let one = ast::Expr::Lit(ast::Lit::Num(ast::Number { span: u.span, value: 1.0, raw: None }));
-            if let Some(ty) = self.set_accessor(func, u.span, m, Some(op), &one, keep)? {
+            let set = if self.is_length(func, m)? {
+                let ty = self.assign_op(func, u.span, strip(&u.arg), op, &one, keep)?;
+                if keep {
+                    self.coerce(func, u.span, Ty::Num, ty)?;
+                }
+                Some(if keep { Ty::Num } else { ty })
+            } else {
+                self.set_accessor(func, u.span, m, Some(op), &one, keep)?
+            };
+            if let Some(ty) = set {
                 if keep && !u.prefix {
                     // What it was.
                     func.emit(if op == up { "f64.const 1\nf64.sub" } else { "f64.const 1\nf64.add" });
@@ -1958,11 +2009,14 @@ impl<'a> Compiler<'a> {
             (_, ast::UpdateOp::PlusPlus) => func.emit("f64.const 1\nf64.add"),
             _ => func.emit("f64.const 1\nf64.sub"),
         }
+        if ty == Ty::Opt {
+            Self::to_opt(func);
+        }
         self.place_set(func, &place, ty, keep && u.prefix);
         if let Some(t) = old {
             func.emit(&format!("local.get {t}"));
         }
-        Ok(ty)
+        Ok(if ty == Ty::Opt { Ty::Num } else { ty })
     }
 
     /// An integer variable that is never assigned after its declaration.
@@ -2131,7 +2185,14 @@ impl<'a> Compiler<'a> {
 
     fn expr(&mut self, func: &mut Func, e: &ast::Expr) -> R<Ty> {
         let before = self.enter(e.span());
+        let opt = std::mem::take(&mut func.opt) == opt::id(e);
+        if opt && matches!(e, ast::Expr::Paren(_)) {
+            func.opt = opt::id(e);
+        }
         let mut r = self.expr_in(func, e);
+        if let (Ok(Ty::Opt), false) = (&r, opt) {
+            r = Ok(self.boxed(func, Ty::Opt));
+        }
         // The value of a function that returns none.
         if matches!((&r, strip(e)), (Ok(Ty::Void), ast::Expr::Call(_))) && self.loose_arrays(func) {
             func.emit("global.get $undef");
@@ -2380,11 +2441,21 @@ impl<'a> Compiler<'a> {
         right: &ast::Expr,
     ) -> R<Ty> {
         use ast::BinaryOp as B;
-        let (mut r, mut code) = self.aside(func, right)?;
+        let (mut r, mut code) = self.aside_opt(func, right)?;
+        let mut l = l;
+        if op != B::Add || ((l.numeric() || l == Ty::Opt) && (r.numeric() || r == Ty::Opt)) {
+            // `undefined` counts as NaN.
+            l = if l == Ty::Opt { Ty::Num } else { l };
+            r = if r == Ty::Opt { Ty::Num } else { r };
+        } else {
+            l = self.boxed(func, l);
+            let before = std::mem::replace(&mut func.code, code);
+            r = self.boxed(func, r);
+            code = std::mem::replace(&mut func.code, before);
+        }
         if op == B::Add && (l == Ty::Str || r == Ty::Str) {
             return self.string_add(func, span, l, r, code);
         }
-        let mut l = l;
         if self.is_unknown(l) || self.is_unknown(r) || (self.loose_arrays(func) && !(l.numeric() && r.numeric())) {
             if op == B::Add {
                 return self.dynamic_call(func, span, "__plus", l, (r, code), None);
@@ -2539,7 +2610,7 @@ impl<'a> Compiler<'a> {
                 Ok(())
             }
             e => {
-                let ty = self.expr(func, e)?;
+                let ty = self.expr_opt(func, e)?;
                 self.int32(func, e.span(), ty)
             }
         }
@@ -2554,7 +2625,7 @@ impl<'a> Compiler<'a> {
                 self.int32(func, span, ty)
             }
             Ty::Int => Ok(()),
-            Ty::Num => {
+            Ty::Num | Ty::Opt => {
                 let (x, i) = (func.temp(Ty::Num), func.temp(Ty::Int));
                 func.emit(&format!(
                     "local.tee {x}\ni32.trunc_sat_f64_s\nlocal.tee {i}\nf64.convert_i32_s\nlocal.get {x}\nf64.eq\n\
@@ -2667,7 +2738,7 @@ impl<'a> Compiler<'a> {
             func.emit(bit_op(b.op));
             return Ok(self.from_int32(func, b.op == B::ZeroFillRShift));
         }
-        let mut l = self.expr(func, &b.left)?;
+        let mut l = self.expr_opt(func, &b.left)?;
         if matches!(b.op, B::Add | B::Sub | B::Mul | B::Div | B::Mod) {
             return self.arith(func, b.span, b.op, l, Some(&b.left), &b.right);
         }
@@ -2677,7 +2748,30 @@ impl<'a> Compiler<'a> {
             func.emit(bit_op(b.op));
             return Ok(self.from_int32(func, b.op == B::ZeroFillRShift));
         }
-        let (mut r, mut code) = self.aside(func, &b.right)?;
+        let (mut r, mut code) = self.aside_opt(func, &b.right)?;
+        if l == Ty::Opt || r == Ty::Opt {
+            let compares = matches!(b.op, B::Lt | B::LtEq | B::Gt | B::GtEq);
+            let equal = matches!(b.op, B::EqEqEq | B::EqEq | B::NotEqEq | B::NotEq);
+            if (l, r) == (Ty::Opt, Ty::Opt) && equal {
+                func.code.push_str(&code);
+                func.emit("call $opt_same");
+                if matches!(b.op, B::NotEqEq | B::NotEq) {
+                    func.emit("i32.eqz");
+                }
+                return Ok(Ty::Bool);
+            }
+            // Next to a number, `undefined` is as NaN: neither equal nor
+            // smaller nor greater.
+            if (compares || equal) && (l.numeric() || l == Ty::Opt) && (r.numeric() || r == Ty::Opt) {
+                l = if l == Ty::Opt { Ty::Num } else { l };
+                r = if r == Ty::Opt { Ty::Num } else { r };
+            } else {
+                l = self.boxed(func, l);
+                let before = std::mem::replace(&mut func.code, code);
+                r = self.boxed(func, r);
+                code = std::mem::replace(&mut func.code, before);
+            }
+        }
         if matches!(b.op, B::Lt | B::LtEq | B::Gt | B::GtEq) {
             l = self.date_time(l, &mut func.code);
             r = self.date_time(r, &mut code);
@@ -2932,7 +3026,8 @@ impl<'a> Compiler<'a> {
                 return self.err(c.span, format!("`Math.{m}` takes {arity} arguments here"));
             }
             for a in &c.args {
-                let ty = self.expr(func, &a.expr)?;
+                let ty = self.expr_opt(func, &a.expr)?;
+                let ty = if self.is_unknown(ty) || self.loose_arrays(func) { self.to_number(func, a.span(), ty)? } else { ty };
                 self.coerce(func, a.span(), Ty::Num, ty)?;
             }
             func.emit(op);
@@ -3029,7 +3124,7 @@ impl<'a> Compiler<'a> {
                 None => match defaults[i] {
                     Some(value) => value,
                     None => {
-                        func.emit("global.get $undef");
+                        func.emit(self.undefined_of(want));
                         continue;
                     }
                 },
@@ -3041,7 +3136,7 @@ impl<'a> Compiler<'a> {
             } else {
                 if callee.starts_with("__") { self.expr_hint(func, a, Some(want))? } else { self.init(func, a, Some(want), records::Missing::Trap)? }
             };
-            if want == Ty::Int && got == Ty::Num {
+            if leaves_int(want, got) {
                 self.spec.num_params.insert((callee.clone(), i));
             }
             self.coerce(func, a.span(), want, got)?;

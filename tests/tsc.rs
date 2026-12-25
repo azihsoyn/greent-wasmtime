@@ -690,3 +690,51 @@ fn js_var_matches_node() {
 fn js_imports_matches_node() {
     run_file("js-imports", "js");
 }
+
+/// JavaScript: the elements of arrays.
+#[test]
+fn js_array_elements_matches_node() {
+    run_file("js-array-elements", "js");
+}
+
+/// JavaScript: arrays of arrays and of objects, and elements that are not there.
+#[test]
+fn js_nested_arrays_matches_node() {
+    run_file("js-nested-arrays", "js");
+}
+
+/// JavaScript: rows, spreads and destructuring of arrays.
+#[test]
+fn js_array_uses_matches_node() {
+    run_file("js-array-uses", "js");
+}
+
+/// JavaScript: arrays that several places hold, and store other values in.
+#[test]
+fn js_shared_arrays_matches_node() {
+    run_file("js-shared-arrays", "js");
+}
+
+/// JavaScript: keys that are no strings.
+#[test]
+fn js_keys_matches_node() {
+    run_file("js-keys", "js");
+}
+
+/// JavaScript: `Object.assign` to arrays and objects.
+#[test]
+fn js_assign_matches_node() {
+    run_file("js-assign", "js");
+}
+
+/// JavaScript: numbers past int32 that come out of values of any type.
+#[test]
+fn js_numbers_matches_node() {
+    run_file("js-numbers", "js");
+}
+
+/// Storing to the `length` of an array.
+#[test]
+fn array_length_matches_node() {
+    run("array-length");
+}

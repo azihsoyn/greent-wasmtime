@@ -182,7 +182,9 @@ impl<'a> Compiler<'a> {
                 }
                 if self.classes[c].object.is_some() && self.takes_undefined(*ty) && !self.required(c, name) {
                     let n = self.cname(c);
-                    let _ = write!(inner, "(if (i32.and (i32.eqz (local.get $all)) (ref.test (ref $Und) (struct.get ${n} {} (ref.cast (ref ${n}) (local.get $v))))) (then (return (call $lit{empty})))) ", i + 1);
+                    let get = format!("(struct.get ${n} {} (ref.cast (ref ${n}) (local.get $v)))", i + 1);
+                    let get = if *ty == Ty::Opt { format!("(call $opt_box {get})") } else { get };
+                    let _ = write!(inner, "(if (i32.and (i32.eqz (local.get $all)) (ref.test (ref $Und) {get})) (then (return (call $lit{empty})))) ");
                 }
                 let _ = writeln!(inner, "(return (call $lit{}))))", lits[from + i]);
             }

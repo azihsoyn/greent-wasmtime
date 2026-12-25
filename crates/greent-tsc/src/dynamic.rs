@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use swc_common::{Span, DUMMY_SP};
+use swc_common::{Span, Spanned, DUMMY_SP};
 use swc_ecma_ast as ast;
 
 use super::{strip, Compiler, Func, Kind, Sig, Slot, Ty, R};
@@ -156,6 +156,9 @@ impl<'a> Compiler<'a> {
         }
         let name = field(prop);
         let rest = self.non_nullish(ty);
+        if let Ty::Arr(_) = rest {
+            return self.there(func, span, ty, "__noObject", &name.unwrap_or("0".into()), sets);
+        }
         let Ty::Obj(c) = rest else { return Ok(ty) };
         if self.not_in_class(c, name.as_deref()) {
             let unknown = self.unknown();
@@ -163,23 +166,58 @@ impl<'a> Compiler<'a> {
             return Ok(unknown);
         }
         let Some(name) = name else { return Ok(ty) };
+        self.there(func, span, ty, "__noObject", &name, sets)
+    }
+
+    /// The value of `of` on the stack, of type `ty`, before it is iterated in
+    /// JavaScript: null and undefined throw.
+    pub(super) fn iterable(&mut self, func: &mut Func, of: &ast::Expr, ty: Ty) -> R<Ty> {
+        if !self.loose_arrays(func) || self.is_unknown(ty) {
+            return Ok(ty);
+        }
+        if let Ty::Arr(_) = self.non_nullish(ty) {
+            let name = match strip(of) {
+                ast::Expr::Ident(i) => i.sym.to_string(),
+                ast::Expr::Array(_) | ast::Expr::New(_) => return Ok(ty),
+                _ => String::new(),
+            };
+            return self.there(func, of.span(), ty, "__notIterable", &name, false);
+        }
+        if let Ty::Union(_) = ty {
+            let unknown = self.unknown();
+            self.coerce(func, of.span(), unknown, ty)?;
+            return Ok(unknown);
+        }
+        Ok(ty)
+    }
+
+    /// Throws, with the library's `throws`, if the object or array on the
+    /// stack is null or undefined.
+    fn there(&mut self, func: &mut Func, span: Span, ty: Ty, throws: &str, name: &str, sets: bool) -> R<Ty> {
+        let rest = self.non_nullish(ty);
         let union = rest != ty;
-        let x = if union { func.temp(ty) } else { String::new() };
-        if !union {
+        let one = self.wt(rest);
+        // One cast tells the object from null and undefined.
+        let cast = union && one.starts_with("(ref null $");
+        let x = if union && !cast { func.temp(ty) } else { String::new() };
+        if cast {
+            let there = one.replace("ref null", "ref");
+            func.emit(&format!("block $there (param anyref) (result {there})\nbr_on_cast $there anyref {there}"));
+        } else if !union {
             // It can be null. The branch is the only test: a read needs none
             // of its own after it.
-            let class = self.cname(c);
-            func.emit(&format!("block $there (param (ref null ${class})) (result (ref ${class}))\nbr_on_non_null $there\nref.null none"));
+            let of = self.wt(ty);
+            func.emit(&format!("block $there (param {of}) (result {})\nbr_on_non_null $there\nref.null none", of.replace("ref null", "ref")));
         } else {
-        func.emit(&format!("local.tee {x}\nref.is_null\nlocal.get {x}\nref.test (ref $Und)\ni32.or\nif\nlocal.get {x}"));
+            func.emit(&format!("local.tee {x}\nref.is_null\nlocal.get {x}\nref.test (ref $Und)\ni32.or\nif\nlocal.get {x}"));
         }
         let text = |s: &str| arg(ast::Expr::Lit(ast::Lit::Str(ast::Str { span, value: s.into(), raw: None })));
         let sets = arg(ast::Expr::Lit(ast::Lit::Bool(ast::Bool { span, value: sets })));
         let unknown = self.unknown();
-        self.library_call(func, span, "__noObject", if union { ty } else { unknown }, vec![text(&name), sets], None)?;
-        if !union {
+        self.library_call(func, span, throws, if union { ty } else { unknown }, vec![text(name), sets], None)?;
+        if cast || !union {
             func.emit("unreachable\nend");
-            return Ok(ty);
+            return Ok(rest);
         }
         func.emit(&format!("end\nlocal.get {x}"));
         Ok(self.non_null(func, ty))
@@ -188,10 +226,18 @@ impl<'a> Compiler<'a> {
     /// `x.name = value` where `x` is of any type; `None` if it is not.
     pub(super) fn any_assign(&mut self, func: &mut Func, span: Span, m: &ast::MemberExpr, op: Option<ast::BinaryOp>, right: &ast::Expr, keep: bool) -> R<Option<Ty>> {
         let obj = self.aside(func, &m.obj)?.0;
-        let element = matches!((obj, &m.prop), (Ty::Arr(_), ast::MemberProp::Computed(_)));
+        let array = if self.loose_arrays(func) { self.non_nullish(obj) } else { obj };
+        let element = matches!((array, &m.prop), (Ty::Arr(_), ast::MemberProp::Computed(_)));
         let absent = matches!(self.non_nullish(obj), Ty::Obj(c) if self.not_in_class(c, field(&m.prop).as_deref()));
         if !(self.is_unknown(obj) || ((element || absent) && self.loose_arrays(func))) {
             return Ok(None);
+        }
+        if let (true, Ty::Arr(k)) = (element, array) {
+            if k >= super::typed::STORES.len() {
+                if let Some(ty) = self.element_store(func, k, m, op, right, keep)? {
+                    return Ok(Some(ty));
+                }
+            }
         }
         let unknown = self.unknown();
         func.scopes.push(Default::default());
@@ -537,6 +583,14 @@ impl<'a> Compiler<'a> {
             func.emit(&format!("local.get $p_x\nref.test (ref $O)\nif\nlocal.get $p_x\nref.cast (ref $O)\nstruct.get $O 0{mask}\nlocal.set $id"));
             for (c, method) in has {
                 func.emit(&format!("local.get $id\ni32.const {c}\ni32.eq\nif"));
+                if n > 0 && matches!(name, "__put" | "__remove") {
+                    // A record's keys are strings.
+                    let unknown = self.unknown();
+                    func.emit("local.get $p_a0");
+                    let key = self.library_call(&mut func, DUMMY_SP, "__text", unknown, Vec::new(), None)?;
+                    self.coerce(&mut func, DUMMY_SP, unknown, key)?;
+                    func.emit("local.set $p_a0");
+                }
                 let sig = self.classes[c].methods[&method].0.clone();
                 let (scopes, labels, code) = (func.scopes.len(), func.labels.len(), func.code.len());
                 func.scopes.push(Default::default());

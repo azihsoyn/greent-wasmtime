@@ -443,6 +443,7 @@ impl<'a> Compiler<'a> {
             Self::guard(func);
         }
         let mut ty = self.expr(func, &f.right)?;
+        ty = self.iterable(func, &f.right, ty)?;
         if let Ty::Obj(c) = ty {
             if self.is_tuple(c) && !self.classes[c].fields.is_empty() {
                 func.scopes.push(Default::default());

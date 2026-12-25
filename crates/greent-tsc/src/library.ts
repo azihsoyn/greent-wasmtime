@@ -238,9 +238,12 @@ function __array_splice<T>(a: T[], start: number, count: number, items: T[]): T[
   return out;
 }
 
-function __array_setLength<T>(a: T[], n: number): void {
-  if (n > a.length) throw new Error("greent-tsc: an array's length can only be made smaller");
+// Only an array whose elements can be undefined has `holes`.
+function __array_setLength<T>(a: T[], n: number, holes: boolean): void {
+  if (n !== n >>> 0) throw new RangeError("Invalid array length");
+  if (n > a.length && !holes) throw new Error("greent-tsc: this array's length can only be made smaller, as its elements cannot be undefined");
   while (a.length > n) a.pop();
+  while (a.length < n) a.push(undefined as unknown as T);
 }
 
 function __array_flat<T>(a: T[][]): T[] {
@@ -2571,6 +2574,9 @@ function __noObject(x: unknown, name: string, sets: boolean): void {
   const what = x === null ? "null" : "undefined";
   throw new TypeError(sets ? "Cannot set properties of " + what + " (setting '" + name + "')" : "Cannot read properties of " + what + " (reading '" + name + "')");
 }
+function __notIterable(x: unknown, name: string, _: boolean): void {
+  throw new TypeError((name === "" ? __text(x) : name) + " is not iterable");
+}
 function __notCalled(x: unknown): unknown { throw new TypeError((__kind(x) < 5 ? __text(x) : __typeText(x)) + " is not a function"); }
 function __listOf(x: unknown, name: string): unknown[] {
   if (__kind(x) !== 6) throw new TypeError(name + " is not a function");
@@ -2692,6 +2698,11 @@ function __any___remove(x: unknown, a: unknown[]): unknown {
 function __indexed(x: unknown, k: unknown): unknown {
   if (typeof k === "number" && __kind(x) === 6) return k >= 0 && k < __size(x) && Math.floor(k) === k ? __valueAt(x, k) : undefined;
   return __property(x, __text(k));
+}
+// `Object.assign(x, ...from)`.
+function __assignAny(x: unknown, from: unknown[]): unknown {
+  for (const f of from) if (__kind(f) > 1) for (const k of __keysOf(f)) __any___put(x, [k, __property(f, k)]);
+  return x;
 }
 function __valuesOf(x: unknown): unknown[] { return __keysOf(x).map((k) => __property(x, k)); }
 function __entriesOf(x: unknown): [string, unknown][] {

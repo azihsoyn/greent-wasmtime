@@ -247,6 +247,8 @@ impl<'a> Compiler<'a> {
             ("array.len".into(), String::new())
         };
         let flag = missing == Missing::Flag && matches!(elem, Ty::Num | Ty::Int | Ty::Bool | Ty::Str);
+        // `undefined` is false as it is.
+        let missing = if elem == Ty::Opt { Missing::Undefined } else { missing };
         if flag {
             func.present = Some(format!("local.get {i}\nlocal.get {v}\n{len}\ni32.lt_u\n"));
         }
@@ -265,10 +267,11 @@ impl<'a> Compiler<'a> {
         }
         // The element is turned into the union before the `else`.
         let at = func.code.len() - "else\n".len();
-        if !matches!(elem, Ty::Union(_)) {
+        if !matches!(elem, Ty::Union(_) | Ty::Opt) {
             func.code.insert_str(at, super::unions::to_union_code(elem));
         }
-        func.emit("global.get $undef\nend");
+        func.emit(self.undefined_of(ty));
+        func.emit("end");
         ty
     }
 
@@ -652,6 +655,19 @@ impl<'a> Compiler<'a> {
             return self.expr(func, &ast::Expr::Object(o)).map(Some);
         }
         let ty = self.aside(func, &to.expr)?.0;
+        if self.loose_arrays(func) && self.record_value(ty).is_none() {
+            let mut known = matches!(ty, Ty::Obj(_));
+            for f in from {
+                known &= matches!(self.aside(func, &f.expr)?.0, Ty::Obj(_));
+            }
+            if !known {
+                let got = self.expr(func, &to.expr)?;
+                let unknown = self.unknown();
+                self.coerce(func, c.span, unknown, got)?;
+                let all = ast::Expr::Array(ast::ArrayLit { span: c.span, elems: from.iter().cloned().map(Some).collect() });
+                return self.library_call(func, c.span, "__assignAny", unknown, vec![arg(all)], None).map(Some);
+            }
+        }
         let Ty::Obj(id) = ty else { return Ok(None) };
         if self.record_value(ty).is_some() {
             return Ok(None);

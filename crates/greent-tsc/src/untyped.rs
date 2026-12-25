@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::infer::{self, at, member_name, Infer, Names, Set, Vars, ARR, BOOL, NULL, NUM, STR, UNDEF};
+use super::infer::{self, at, member_name, Infer, Names, Set, Vars, BOOL, NULL, NUM, STR, UNDEF};
 
 use swc_common::{Span, Spanned};
 use swc_ecma_ast as ast;
@@ -21,6 +21,7 @@ pub(super) fn is_javascript(name: &str) -> bool {
 }
 
 pub(super) fn add_types(module: &mut ast::Module) {
+    module.visit_mut_with(&mut Plainer);
     let infer = infer::infer(module);
     let top = module.body.iter().filter_map(|m| match m {
         ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Class(c))) => Some(c.ident.sym.to_string()),
@@ -70,6 +71,23 @@ fn anys(name: &str, span: Span) -> Box<ast::TsTypeParamInstantiation> {
     let n = if matches!(name, "Map" | "WeakMap") { 2 } else { 1 };
     let params = (0..n).map(|_| keyword(ast::TsKeywordTypeKind::TsAnyKeyword, span)).collect();
     Box::new(ast::TsTypeParamInstantiation { span, params })
+}
+
+fn named(name: &str, span: Span) -> Box<ast::TsType> {
+    let type_name = ast::TsEntityName::Ident(ast::Ident::new_no_ctxt(name.into(), span));
+    Box::new(ast::TsType::TsTypeRef(ast::TsTypeRef { span, type_name, type_params: None }))
+}
+
+/// `t`, or null or undefined if `s` can be.
+fn or_nothing(s: &Set, t: Box<ast::TsType>, span: Span) -> Box<ast::TsType> {
+    use ast::TsKeywordTypeKind as K;
+    let mut types = vec![t];
+    types.extend((s.bits & NULL != 0).then(|| keyword(K::TsNullKeyword, span)));
+    types.extend((s.bits & UNDEF != 0).then(|| keyword(K::TsUndefinedKeyword, span)));
+    if types.len() == 1 {
+        return types.remove(0);
+    }
+    Box::new(ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(ast::TsUnionType { span, types })))
 }
 
 fn generic(name: &str, span: Span) -> Box<ast::TsType> {
@@ -269,23 +287,36 @@ impl Types {
             let type_name = ast::TsEntityName::Ident(ast::Ident::new_no_ctxt(name.into(), span));
             let class = Box::new(ast::TsType::TsTypeRef(ast::TsTypeRef { span, type_name, type_params: None }));
             let mut types = vec![class];
-            types.extend((s.bits & NULL != 0).then(|| keyword(K::TsNullKeyword, span)));
-            types.extend((s.bits & UNDEF != 0).then(|| keyword(K::TsUndefinedKeyword, span)));
-            if types.len() == 1 {
-                return types.pop();
-            }
-            return Some(Box::new(ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(ast::TsUnionType { span, types }))));
+            return Some(or_nothing(s, types.remove(0), span));
         }
         if s.holds_functions() {
             return None;
+        }
+        if let Some(elements) = self.infer.elements_of(s) {
+            return Some(or_nothing(s, self.array(&elements, span), span));
         }
         match s.bits {
             NUM => Some(keyword(K::TsNumberKeyword, span)),
             STR => Some(keyword(K::TsStringKeyword, span)),
             BOOL => Some(keyword(K::TsBooleanKeyword, span)),
-            ARR => Some(any_array(span)?.type_ann),
+            b if b == NUM | UNDEF => Some(named(super::opt::NAME, span)),
             _ => None,
         }
+    }
+
+    /// The type of an array with these elements. Reading one past the end
+    /// gives `undefined`, and so can one that was skipped.
+    fn array(&self, elements: &Set, span: Span) -> Box<ast::TsType> {
+        let elem_type = self.element(elements, span);
+        Box::new(ast::TsType::TsArrayType(ast::TsArrayType { span, elem_type }))
+    }
+
+    fn element(&self, elements: &Set, span: Span) -> Box<ast::TsType> {
+        let mut e = elements.clone();
+        if e.bits != 0 || e.class.is_some() {
+            e.bits |= UNDEF;
+        }
+        self.known(&e, span).unwrap_or_else(|| keyword(ast::TsKeywordTypeKind::TsAnyKeyword, span))
     }
 
     fn ann(&self, s: &Set, span: Span) -> Option<Box<ast::TsTypeAnn>> {
@@ -397,7 +428,8 @@ impl Types {
         for p in params {
             let ast::Pat::Assign(a) = p else { continue };
             let ast::Pat::Ident(i) = &*a.left else { continue };
-            if self.known(&self.infer.var(at(&i.id)), a.span).is_some() {
+            let holds = self.infer.var(at(&i.id));
+            if holds.bits & UNDEF == 0 && self.known(&holds, a.span).is_some() {
                 continue;
             }
             let (span, x) = (a.span, i.id.clone());
@@ -538,7 +570,25 @@ impl VisitMut for Types {
         f.visit_mut_children_with(self);
     }
 
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        e.visit_mut_children_with(self);
+        let ast::Expr::Array(a) = e else { return };
+        let Some(elements) = self.infer.elements(at(a)) else { return };
+        let span = a.span;
+        let type_ann = self.array(&elements, span);
+        let expr = Box::new(std::mem::replace(e, ast::Expr::Invalid(ast::Invalid { span })));
+        *e = ast::Expr::TsAs(ast::TsAsExpr { span, expr, type_ann });
+    }
+
     fn visit_mut_call_expr(&mut self, c: &mut ast::CallExpr) {
+        if let (ast::Callee::Expr(f), None) = (&c.callee, &c.type_args) {
+            if let ast::Expr::Member(m) = &**f {
+                if let Some(elements) = self.infer.elements(infer::map_at(m)) {
+                    let params = vec![self.element(&elements, c.span)];
+                    c.type_args = Some(Box::new(ast::TsTypeParamInstantiation { span: c.span, params }));
+                }
+            }
+        }
         c.callee.visit_mut_with(self);
         c.args.iter_mut().for_each(|a| self.argument(a));
     }
@@ -550,7 +600,10 @@ impl VisitMut for Types {
 
     fn visit_mut_new_expr(&mut self, n: &mut ast::NewExpr) {
         if let (ast::Expr::Ident(i), None) = (&*n.callee, &n.type_args) {
-            if matches!(&*i.sym, "Map" | "Set" | "WeakMap" | "WeakSet" | "Array" | "Promise") {
+            if let ("Array", Some(elements)) = (&*i.sym, self.infer.elements(at(n))) {
+                let params = vec![self.element(&elements, n.span)];
+                n.type_args = Some(Box::new(ast::TsTypeParamInstantiation { span: n.span, params }));
+            } else if matches!(&*i.sym, "Map" | "Set" | "WeakMap" | "WeakSet" | "Array" | "Promise") {
                 n.type_args = Some(anys(&i.sym, n.span));
             }
         }
@@ -607,5 +660,31 @@ impl VisitMut for Types {
             }
         }
         v.visit_mut_children_with(self);
+    }
+}
+
+/// Writes some calls the way that the rest of the compiler knows:
+/// `Array(n)` as `new Array(n)`, and `Math.max.apply(null, xs)` as
+/// `Math.max(...xs)`.
+struct Plainer;
+
+impl VisitMut for Plainer {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        e.visit_mut_children_with(self);
+        let ast::Expr::Call(c) = e else { return };
+        let ast::Callee::Expr(f) = &c.callee else { return };
+        match &**f {
+            ast::Expr::Ident(i) if &*i.sym == "Array" => {
+                *e = ast::Expr::New(ast::NewExpr { span: c.span, callee: f.clone(), args: Some(std::mem::take(&mut c.args)), ..Default::default() });
+            }
+            ast::Expr::Member(m) if matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "apply") && c.args.len() == 2 && c.args.iter().all(|a| a.spread.is_none()) => {
+                if matches!(&*m.obj, ast::Expr::Member(g) if matches!(&*g.obj, ast::Expr::Ident(i) if &*i.sym == "Math")) {
+                    let xs = c.args.remove(1);
+                    c.args = vec![ast::ExprOrSpread { spread: Some(c.span), expr: xs.expr }];
+                    c.callee = ast::Callee::Expr(m.obj.clone());
+                }
+            }
+            _ => {}
+        }
     }
 }

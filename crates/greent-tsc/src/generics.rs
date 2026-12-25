@@ -75,6 +75,7 @@ impl<'a> Compiler<'a> {
     pub(super) fn ty_key(&self, ty: Ty) -> TyKey {
         match ty {
             Ty::Int | Ty::Num => TyKey::Plain("number"),
+            Ty::Opt => TyKey::Plain(super::opt::NAME),
             Ty::Bool => TyKey::Plain("boolean"),
             Ty::Void => TyKey::Plain("void"),
             Ty::Null => TyKey::Plain("null"),
@@ -95,6 +96,7 @@ impl<'a> Compiler<'a> {
     pub(super) fn key_ty(&self, key: &TyKey) -> Ty {
         match key {
             TyKey::Plain("number") => Ty::Num,
+            TyKey::Plain(super::opt::NAME) => Ty::Opt,
             TyKey::Plain("boolean") => Ty::Bool,
             TyKey::Plain("void") => Ty::Void,
             TyKey::Plain("null") => Ty::Null,

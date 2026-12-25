@@ -1,0 +1,2 @@
+const a = [1, 2]; Object.assign(a, ["s"], null, undefined, [7, 8, 9]); console.log(a); class P { constructor() { this.x = 1; } } const p = new P(); Object.assign(p, { x: 2 }); console.log(p); const q = { a: 1 }; Object.assign(q, { b: 2 }, JSON.parse('{"c":3}')); console.log(q); console.log(Object.assign({}, q, { d: 4 }));
+function opts(o) { return Object.assign({ v: 1, w: 2 }, o); } console.log(opts({ w: 3 }), opts()); const j = JSON.parse('{"n":[1,2]}'); Object.assign(j, { m: [3] }); j.n.push("z"); console.log(j);

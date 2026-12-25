@@ -43,7 +43,7 @@ impl<'a> Compiler<'a> {
     /// Whether leaving out a value of type `ty` makes it `undefined`.
     pub(super) fn takes_undefined(&self, ty: Ty) -> bool {
         match ty {
-            Ty::Undef => true,
+            Ty::Undef | Ty::Opt => true,
             Ty::Union(u) => self.members(u).contains(&Ty::Undef),
             _ => false,
         }
@@ -58,7 +58,7 @@ impl<'a> Compiler<'a> {
     /// it may, and else has returned before.
     pub(super) fn fall_off(&self, func: &mut Func) {
         if self.takes_undefined(func.ret) {
-            func.emit("global.get $undef");
+            func.emit(self.undefined_of(func.ret));
         } else if func.ret != Ty::Void {
             func.emit("unreachable");
         }
@@ -84,6 +84,8 @@ impl<'a> Compiler<'a> {
     pub(super) fn join_code(from: Ty, to: Ty) -> &'static str {
         match to {
             Ty::Union(_) => unions::to_union_code(from),
+            Ty::Opt if from == Ty::Undef => "drop\nf64.const nan:0x8000000000001\n",
+            Ty::Opt if from == Ty::Num => "call $opt_of\n",
             _ if from != to && from.numeric() => "f64.convert_i32_s\n",
             _ => "",
         }
@@ -99,6 +101,7 @@ impl<'a> Compiler<'a> {
             }
             Ty::Null | Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_) if null => func.emit("ref.is_null"),
             Ty::Undef if undef => func.emit("drop\ni32.const 1"),
+            Ty::Opt if undef => func.emit("i64.reinterpret_f64\ni64.const 0x7ff8000000000001\ni64.eq"),
             _ => func.emit("drop\ni32.const 0"),
         }
     }
@@ -109,6 +112,7 @@ impl<'a> Compiler<'a> {
         if matches!(strip(x), ast::Expr::Member(_)) {
             func.missing = if undef { super::records::Missing::Flag } else { super::records::Missing::Undefined };
         }
+        func.opt = super::opt::id(x);
         let ty = self.expr_raw(func, x)?.0;
         if let Some(present) = func.present.take() {
             func.emit("drop");

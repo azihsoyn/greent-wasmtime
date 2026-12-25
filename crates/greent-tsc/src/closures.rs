@@ -500,7 +500,7 @@ impl<'a> Compiler<'a> {
                                 inner.emit("drop");
                             }
                         } else if got == Ty::Void && self.takes_undefined(r) {
-                            inner.emit("global.get $undef");
+                            inner.emit(self.undefined_of(r));
                         } else {
                             self.coerce(&mut inner, x.span(), r, got)?;
                         }
@@ -609,7 +609,7 @@ impl<'a> Compiler<'a> {
         func.emit(&format!("local.tee {t}"));
         for (i, want) in sig.params.iter().enumerate() {
             let Some(a) = args.get(i) else {
-                func.emit("global.get $undef");
+                func.emit(self.undefined_of(*want));
                 continue;
             };
             if a.spread.is_some() {

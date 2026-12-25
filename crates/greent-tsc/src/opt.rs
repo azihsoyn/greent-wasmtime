@@ -1,0 +1,197 @@
+//! `Ty::Opt`, a number or `undefined` without a box: an f64 where one NaN
+//! stands for `undefined`. JavaScript files get it for elements of arrays and
+//! what holds them (`untyped.rs`), where the source never says that a value
+//! is there.
+//!
+//! As a number the value needs no conversion: `undefined` is NaN there. A
+//! number that is stored as an `Opt` can be that NaN too, as WebAssembly's
+//! operators can hand on the bits of their operands, so it becomes the usual
+//! NaN first. Only what asks for it (`Func::opt`) sees the f64; anywhere else
+//! the value is boxed as an `unknown`.
+
+use swc_common::Spanned;
+use swc_ecma_ast as ast;
+
+use super::{Compiler, Func, R, Ty};
+
+/// The name of the type in the types that `untyped.rs` writes.
+pub(super) const NAME: &str = "__Opt";
+/// `undefined`.
+pub(super) const UNDEFINED: &str = "f64.const nan:0x8000000000001";
+
+const FUNCS: &str = r#"
+(func $opt_box (param $x f64) (result anyref)
+  (if (i64.eq (i64.reinterpret_f64 (local.get $x)) (i64.const 0x7ff8000000000001)) (then (return (global.get $undef))))
+  (struct.new $Num (local.get $x)))
+(func $opt_of (param $x f64) (result f64)
+  (select (local.get $x) (f64.const nan) (f64.eq (local.get $x) (local.get $x))))
+(func $opt_take (param $v anyref) (result f64)
+  (if (ref.test (ref $Und) (local.get $v)) (then (return (f64.const nan:0x8000000000001))))
+  (call $opt_of (struct.get $Num 0 (ref.cast (ref $Num) (local.get $v)))))
+(func $opt_is (param $v anyref) (result i32)
+  (i32.or (ref.test (ref $Num) (local.get $v)) (ref.test (ref $Und) (local.get $v))))
+(func $opt_same (param $a f64) (param $b f64) (result i32)
+  (i32.or (f64.eq (local.get $a) (local.get $b))
+    (i32.and (i64.eq (i64.reinterpret_f64 (local.get $a)) (i64.const 0x7ff8000000000001))
+             (i64.eq (i64.reinterpret_f64 (local.get $b)) (i64.const 0x7ff8000000000001)))))
+"#;
+
+/// Adds the functions, if they are used.
+pub(super) fn add(out: &mut String) {
+    if out.contains("call $opt_") {
+        out.push_str(FUNCS);
+    }
+}
+
+/// Which expression `Func::opt` is about.
+pub(super) fn id(e: &ast::Expr) -> usize {
+    std::ptr::from_ref(super::strip(e)) as usize
+}
+
+impl Compiler<'_> {
+    /// `e`, which may be left on the stack as an `Opt`.
+    pub(super) fn expr_opt(&mut self, func: &mut Func, e: &ast::Expr) -> R<Ty> {
+        func.opt = id(e);
+        self.expr(func, e)
+    }
+
+    pub(super) fn aside_opt(&mut self, func: &mut Func, e: &ast::Expr) -> R<(Ty, String)> {
+        func.opt = id(e);
+        self.aside(func, e)
+    }
+
+    /// Boxes an `Opt`; leaves any other value.
+    pub(super) fn boxed(&self, func: &mut Func, ty: Ty) -> Ty {
+        if ty != Ty::Opt {
+            return ty;
+        }
+        func.emit("call $opt_box");
+        self.unknown()
+    }
+
+    /// The code for the `undefined` that a value of type `ty` can be.
+    pub(super) fn undefined_of(&self, ty: Ty) -> &'static str {
+        if ty == Ty::Opt { UNDEFINED } else { "global.get $undef" }
+    }
+
+    /// Turns the number on the stack into an `Opt`.
+    pub(super) fn to_opt(func: &mut Func) {
+        let x = func.temp(Ty::Num);
+        func.emit(&format!("local.tee {x}\nf64.const nan\nlocal.get {x}\nlocal.get {x}\nf64.eq\nselect"));
+    }
+}
+
+/// Elements of arrays in JavaScript, where any index can be read or stored.
+impl Compiler<'_> {
+    /// The index `e` in an i32 local: 0xFFFFFFFF, past every end, if it is
+    /// no index. With it, the code for the number that it is. `None` if `e`
+    /// is not a number.
+    pub(super) fn element_index(&mut self, func: &mut Func, e: &ast::Expr) -> R<Option<(String, String)>> {
+        let i = func.temp(Ty::Int);
+        if self.is_int32(func, e) {
+            self.operand32(func, e)?;
+            func.emit(&format!("local.set {i}"));
+            return Ok(Some((i.clone(), format!("local.get {i}\nf64.convert_i32_s\n"))));
+        }
+        let before = std::mem::take(&mut func.code);
+        let ty = self.expr_opt(func, e);
+        let code = std::mem::replace(&mut func.code, before);
+        match ty? {
+            Ty::Int => {
+                func.code.push_str(&code);
+                func.emit(&format!("local.set {i}"));
+                Ok(Some((i.clone(), format!("local.get {i}\nf64.convert_i32_s\n"))))
+            }
+            Ty::Num | Ty::Opt => {
+                func.code.push_str(&code);
+                let x = func.temp(Ty::Num);
+                func.emit(&format!(
+                    "local.tee {x}\ni32.trunc_sat_f64_u\nlocal.tee {i}\ni32.const -1\nlocal.get {i}\nf64.convert_i32_u\nlocal.get {x}\nf64.eq\nselect\nlocal.set {i}"
+                ));
+                Ok(Some((i, format!("local.get {x}\n"))))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// `a[e]` with an array of type `Ty::Arr(k)` on the stack; `None` if `e`
+    /// is not a number, with the array still there.
+    pub(super) fn element_read(&mut self, func: &mut Func, k: usize, e: &ast::Expr, missing: super::records::Missing) -> R<Option<Ty>> {
+        use super::records::Missing;
+        let v = func.temp(Ty::Arr(k));
+        func.emit(&format!("local.set {v}"));
+        let Some((i, _)) = self.element_index(func, e)? else {
+            func.emit(&format!("local.get {v}"));
+            return Ok(None);
+        };
+        let missing = if missing == Missing::False && matches!(self.elem(k), Ty::Bool | Ty::Str) { missing } else { Missing::Undefined };
+        let ty = self.element_or(func, k, &v, &i, missing);
+        // An object or array that may be missing keeps its type.
+        if missing == Missing::False || ty == Ty::Opt || matches!(self.non_nullish(ty), Ty::Obj(_) | Ty::Arr(_)) {
+            return Ok(Some(ty));
+        }
+        let unknown = self.unknown();
+        self.coerce(func, e.span(), unknown, ty)?;
+        Ok(Some(unknown))
+    }
+
+    /// `a[e] = right`, or `a[e] op= right`, for an array of type
+    /// `Ty::Arr(k)`; `None` if `e` is not a number. Storing right after the
+    /// end adds an element.
+    pub(super) fn element_store(&mut self, func: &mut Func, k: usize, m: &ast::MemberExpr, op: Option<ast::BinaryOp>, right: &ast::Expr, keep: bool) -> R<Option<Ty>> {
+        let ast::MemberProp::Computed(c) = &m.prop else { return Ok(None) };
+        if !self.element_is_number(func, &c.expr)? {
+            return Ok(None);
+        }
+        let (span, elem, array) = (m.span, self.elem(k), Ty::Arr(k));
+        self.impure(func);
+        if !self.grow(func, k) {
+            return Ok(Some(if keep { self.unknown() } else { Ty::Void }));
+        }
+        func.scopes.push(Default::default());
+        let n = func.label_ids;
+        func.label_ids += 1;
+        let (o, i, v) = (format!("%o{n}"), format!("%i{n}"), format!("%v{n}"));
+        let name = |n: &str| super::records::ident(n, span);
+        let got = self.expr(func, &m.obj)?;
+        let got = self.holder(func, &m.obj, got, &m.prop, op.is_none())?;
+        debug_assert!(got == array);
+        let a = func.temp(array);
+        func.emit(&format!("local.tee {a}"));
+        self.bind_local(func, &o, array);
+        let (at, key) = self.element_index(func, &c.expr)?.expect("it is a number");
+        let value = match op {
+            None => right.clone(),
+            Some(op) => {
+                func.emit(&format!("local.get {at}"));
+                self.bind_local(func, &i, Ty::Int);
+                let prop = ast::MemberProp::Computed(ast::ComputedPropName { span, expr: Box::new(name(&i)) });
+                let left = Box::new(ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(name(&o)), prop }));
+                ast::Expr::Bin(ast::BinExpr { span, op, left, right: Box::new(right.clone()) })
+            }
+        };
+        let got = self.init(func, &value, Some(elem), super::records::Missing::Trap)?;
+        self.coerce(func, right.span(), elem, got)?;
+        let x = func.temp(elem);
+        func.emit(&format!("local.tee {x}"));
+        self.bind_local(func, &v, elem);
+        func.emit(&format!(
+            "local.get {at}\nlocal.get {a}\nstruct.get $V{k} 1\ni32.lt_u\nif\nlocal.get {a}\nstruct.get $V{k} 0\nlocal.get {at}\nlocal.get {x}\narray.set $A{k}\nelse\n\
+             local.get {at}\nlocal.get {a}\nstruct.get $V{k} 1\ni32.eq\nif\nlocal.get {a}\nlocal.get {x}\ncall $push_A{k}\ndrop\nelse"
+        ));
+        // Further away, or no index at all.
+        func.code.push_str(&key);
+        let far = format!("%k{n}");
+        self.bind_local(func, &far, Ty::Num);
+        func.emit(&format!("local.get {a}"));
+        self.any_method(func, span, "__put", &[super::records::arg(name(&far)), super::records::arg(name(&v))])?;
+        func.emit("drop\nend\nend");
+        let gives = if keep { self.expr_opt(func, &name(&v))? } else { Ty::Void };
+        func.scopes.pop();
+        Ok(Some(gives))
+    }
+
+    fn element_is_number(&mut self, func: &mut Func, e: &ast::Expr) -> R<bool> {
+        Ok(self.is_int32(func, e) || matches!(self.aside_opt(func, e)?.0, Ty::Num | Ty::Int | Ty::Opt))
+    }
+}
