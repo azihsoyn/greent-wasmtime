@@ -1,0 +1,248 @@
+diff --git a/crates/wasmtime/src/engine.rs b/crates/wasmtime/src/engine.rs
+index 12d8b58a..d8ed45ba 100644
+--- a/crates/wasmtime/src/engine.rs
++++ b/crates/wasmtime/src/engine.rs
+@@ -8,8 +8,12 @@ use crate::runtime::vm::{GcRuntime, ModuleRuntimeInfo};
+ use crate::{Config, RrConfig};
+ use alloc::sync::Arc;
+ use core::ptr::NonNull;
++#[cfg(feature = "runtime")]
++use core::sync::atomic::AtomicBool;
+ #[cfg(target_has_atomic = "64")]
+-use core::sync::atomic::{AtomicU64, Ordering};
++use core::sync::atomic::AtomicU64;
++#[cfg(any(feature = "runtime", target_has_atomic = "64"))]
++use core::sync::atomic::Ordering;
+ #[cfg(any(feature = "cranelift", feature = "winch"))]
+ use object::write::{Object, StandardSegment};
+ #[cfg(feature = "std")]
+@@ -81,6 +85,10 @@ struct EngineInner {
+     #[cfg(all(feature = "runtime", target_has_atomic = "64"))]
+     epoch: AtomicU64,
+ 
++    /// greent patch: see [`Engine::set_dense_memories`].
++    #[cfg(feature = "runtime")]
++    dense_memories: AtomicBool,
++
+     /// One-time check of whether the compiler's settings, if present, are
+     /// compatible with the native host.
+     compatible_with_native_host: crate::sync::OnceLock<Result<(), String>>,
+@@ -179,6 +187,8 @@ impl Engine {
+                 signatures: TypeRegistry::new(),
+                 #[cfg(all(feature = "runtime", target_has_atomic = "64"))]
+                 epoch: AtomicU64::new(0),
++                #[cfg(feature = "runtime")]
++                dense_memories: AtomicBool::new(false),
+                 compatible_with_native_host: Default::default(),
+                 config,
+                 tunables,
+@@ -933,6 +943,22 @@ impl Engine {
+         self.inner.epoch.fetch_add(1, Ordering::Relaxed);
+     }
+ 
++    /// greent patch: whether the linear memories and GC heaps created from now
++    /// on are expected to be used from end to end rather than a page here and
++    /// there. On Linux they then ask for huge pages, and a memory that grows
++    /// gets its first new pages in one call instead of a fault for each. A
++    /// program that touches one page in many, as one with thousands of thread
++    /// stacks does, would take much more memory. Off by default.
++    #[cfg(feature = "runtime")]
++    pub fn set_dense_memories(&self, dense: bool) {
++        self.inner.dense_memories.store(dense, Ordering::Relaxed);
++    }
++
++    #[cfg(feature = "runtime")]
++    pub(crate) fn dense_memories(&self) -> bool {
++        self.inner.dense_memories.load(Ordering::Relaxed)
++    }
++
+     /// Returns a [`std::hash::Hash`] that can be used to check precompiled WebAssembly compatibility.
+     ///
+     /// The outputs of [`Engine::precompile_module`] and [`Engine::precompile_component`]
+diff --git a/crates/wasmtime/src/runtime/memory.rs b/crates/wasmtime/src/runtime/memory.rs
+index d34e1006..e89afa0d 100644
+--- a/crates/wasmtime/src/runtime/memory.rs
++++ b/crates/wasmtime/src/runtime/memory.rs
+@@ -1029,6 +1029,11 @@ pub unsafe trait LinearMemory: Any + Send + Sync {
+         let _ = image;
+         Ok(false)
+     }
++
++    /// greent patch: called right after the memory is created when
++    /// [`Engine::set_dense_memories`](crate::Engine::set_dense_memories) is on.
++    #[doc(hidden)]
++    fn expect_dense_use(&mut self) {}
+ }
+ 
+ /// A copy-on-write image of the initial contents of a linear memory.
+diff --git a/crates/wasmtime/src/runtime/store/gc.rs b/crates/wasmtime/src/runtime/store/gc.rs
+index 81af9a57..7560c4ed 100644
+--- a/crates/wasmtime/src/runtime/store/gc.rs
++++ b/crates/wasmtime/src/runtime/store/gc.rs
+@@ -91,7 +91,7 @@ impl SharedGcHeap {
+         );
+         Ok(Self {
+             engine: engine.clone(),
+-            inner: vm::SharedGcHeapInner::new(size)?,
++            inner: vm::SharedGcHeapInner::new(size, engine.dense_memories())?,
+         })
+     }
+ 
+diff --git a/crates/wasmtime/src/runtime/vm/gc/enabled/shared_heap.rs b/crates/wasmtime/src/runtime/vm/gc/enabled/shared_heap.rs
+index f465d2cf..0037aaec 100644
+--- a/crates/wasmtime/src/runtime/vm/gc/enabled/shared_heap.rs
++++ b/crates/wasmtime/src/runtime/vm/gc/enabled/shared_heap.rs
+@@ -48,8 +48,11 @@ pub struct SharedGcHeapInner {
+ 
+ impl SharedGcHeapInner {
+     /// Map `size` bytes (rounded up to pages, at most 4 GiB) for the heap.
+-    pub fn new(size: usize) -> Result<Arc<Self>> {
++    pub fn new(size: usize, dense: bool) -> Result<Arc<Self>> {
+         let mmap = Mmap::with_at_least(size)?;
++        if dense {
++            mmap.prefer_huge_pages();
++        }
+         // Two equal semi-spaces, as the copying collector lays out a heap of
+         // its own (`round_down_heap_capacity`).
+         let len = u64::try_from(mmap.len())?.min(MAX_LEN) & !(2 * u64::from(ALIGN) - 1);
+diff --git a/crates/wasmtime/src/runtime/vm/memory.rs b/crates/wasmtime/src/runtime/vm/memory.rs
+index cd734716..feaac7c5 100644
+--- a/crates/wasmtime/src/runtime/vm/memory.rs
++++ b/crates/wasmtime/src/runtime/vm/memory.rs
+@@ -171,8 +171,11 @@ impl Memory {
+         let tunables = engine.tunables();
+         let memory_tunables = MemoryTunables::new(tunables, kind);
+         let request = MemoryRequest::new(ty, &memory_tunables, minimum, maximum);
+-        let allocation = creator.new_memory(&request)?;
++        let mut allocation = creator.new_memory(&request)?;
+ 
++        if engine.dense_memories() {
++            allocation.expect_dense_use();
++        }
+         let memory = LocalMemory::new(ty, &memory_tunables, allocation, memory_image)?;
+         Ok(if ty.shared {
+             Memory::Shared(SharedMemory::wrap(engine, ty, memory)?)
+diff --git a/crates/wasmtime/src/runtime/vm/memory/mmap.rs b/crates/wasmtime/src/runtime/vm/memory/mmap.rs
+index 2cf6f460..801a23d6 100644
+--- a/crates/wasmtime/src/runtime/vm/memory/mmap.rs
++++ b/crates/wasmtime/src/runtime/vm/memory/mmap.rs
+@@ -51,8 +51,15 @@ pub struct MmapMemory {
+     // optimize loads and stores with constant offsets.
+     pre_guard_size: HostAlignedByteCount,
+     offset_guard_size: HostAlignedByteCount,
++
++    // greent patch: see `Engine::set_dense_memories`.
++    dense: bool,
+ }
+ 
++/// greent patch: how much of what a dense memory grows by gets its pages at
++/// once. Without a limit, memory a program grows into and never uses counts too.
++const POPULATE_ON_GROWTH: usize = 1 << 20;
++
+ impl MmapMemory {
+     /// Create a new linear memory instance with specified minimum and maximum
+     /// number of wasm pages.
+@@ -129,6 +136,7 @@ impl MmapMemory {
+             pre_guard_size: pre_guard_bytes,
+             offset_guard_size: offset_guard_bytes,
+             extra_to_reserve_on_growth,
++            dense: false,
+         })
+     }
+ 
+@@ -205,6 +213,9 @@ unsafe impl LinearMemory for MmapMemory {
+                 dst.copy_from_slice(src);
+             }
+ 
++            if self.dense {
++                new_mmap.prefer_huge_pages();
++            }
+             self.mmap = try_new::<Arc<_>>(new_mmap)?;
+         } else {
+             // If the new size of this heap fits within the existing allocation
+@@ -231,6 +242,12 @@ unsafe impl LinearMemory for MmapMemory {
+                         difference,
+                     )?;
+                 }
++                if self.dense {
++                    let start = self.accessible().byte_count();
++                    let len = difference.byte_count().min(POPULATE_ON_GROWTH);
++                    // SAFETY: the range became accessible above.
++                    unsafe { self.mmap.populate(self.pre_guard_size.byte_count() + start, len) };
++                }
+             }
+         }
+ 
+@@ -267,4 +284,9 @@ unsafe impl LinearMemory for MmapMemory {
+         }
+         Ok(true)
+     }
++
++    fn expect_dense_use(&mut self) {
++        self.dense = true;
++        self.mmap.prefer_huge_pages();
++    }
+ }
+diff --git a/crates/wasmtime/src/runtime/vm/memory/shared_memory.rs b/crates/wasmtime/src/runtime/vm/memory/shared_memory.rs
+index 8cebeb44..6425fb39 100644
+--- a/crates/wasmtime/src/runtime/vm/memory/shared_memory.rs
++++ b/crates/wasmtime/src/runtime/vm/memory/shared_memory.rs
+@@ -57,7 +57,10 @@ impl SharedMemory {
+         // Note that without a limiter being passed to `limit_new` this
+         // `assert_ready` should never panic.
+         let (minimum_bytes, maximum_bytes) = vm::assert_ready(Memory::limit_new(ty, None))?;
+-        let mmap_memory = MmapMemory::new(ty, &memory_tunables, minimum_bytes, maximum_bytes)?;
++        let mut mmap_memory = MmapMemory::new(ty, &memory_tunables, minimum_bytes, maximum_bytes)?;
++        if engine.dense_memories() {
++            crate::LinearMemory::expect_dense_use(&mut mmap_memory);
++        }
+         let boxed: Box<dyn crate::LinearMemory> = try_new::<Box<_>>(mmap_memory)?;
+         Self::wrap(
+             engine,
+diff --git a/crates/wasmtime/src/runtime/vm/mmap.rs b/crates/wasmtime/src/runtime/vm/mmap.rs
+index 9ba78441..026fe314 100644
+--- a/crates/wasmtime/src/runtime/vm/mmap.rs
++++ b/crates/wasmtime/src/runtime/vm/mmap.rs
+@@ -189,6 +189,42 @@ impl Mmap<AlignedLength> {
+ 
+         unsafe { self.sys.make_accessible(start, len) }
+     }
++
++    /// greent patch: ask the kernel for huge pages, where it supports that.
++    /// Only advice, so failing is fine.
++    pub fn prefer_huge_pages(&self) {
++        #[cfg(all(target_os = "linux", not(miri)))]
++        // SAFETY: the mapping is ours, and the advice keeps what it holds.
++        unsafe {
++            let _ = rustix::mm::madvise(
++                self.as_non_null().as_ptr().cast(),
++                self.sys.len(),
++                rustix::mm::Advice::LinuxHugepage,
++            );
++        }
++    }
++
++    /// greent patch: have the kernel provide the pages of `len` bytes from
++    /// `start` in one call. Kernels before Linux 5.14 refuse, and the pages then
++    /// come one by one as they are touched.
++    ///
++    /// # Safety
++    ///
++    /// The range, whose `start` must be a multiple of the page size, must lie
++    /// in this mapping and be accessible.
++    pub unsafe fn populate(&self, start: usize, len: usize) {
++        #[cfg(all(target_os = "linux", not(miri)))]
++        // SAFETY: guaranteed by the caller; the pages keep what they hold.
++        unsafe {
++            let _ = rustix::mm::madvise(
++                self.as_non_null().as_ptr().add(start).cast(),
++                len,
++                rustix::mm::Advice::LinuxPopulateWrite,
++            );
++        }
++        #[cfg(not(all(target_os = "linux", not(miri))))]
++        let _ = (start, len);
++    }
+ }
+ 
+ #[cfg(feature = "std")]

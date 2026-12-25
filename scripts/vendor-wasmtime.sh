@@ -346,4 +346,10 @@ apply . cranelift-x64-stack-check.patch
 # (GREENT_CRANELIFT_SHORT_JUMPS=0, GREENT_CRANELIFT_FIT_LOOPS=0 and
 # GREENT_CRANELIFT_SHORT_ADD=0 turn them off).
 apply . cranelift-tighten.patch
+# data.drop's atomic store, for threads sharing the instance, names what it
+# writes like every other access; a debug build stops without it.
+apply . wasmtime-data-drop-region.patch
+# Engine::set_dense_memories: huge pages, and the first pages of what a memory
+# grows by at once, for memories used from end to end.
+apply . wasmtime-dense-memories.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
