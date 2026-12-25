@@ -18,6 +18,9 @@ const ANY: &str = "(func $is_any (param $v anyref) (result i32) (i32.ge_u (call 
 /// Follows `$id`: what is done for an object.
 const OBJECT: &str = "(if (i32.ge_s (local.get $id) (i32.const 0)) (then\n";
 
+/// The function that an `any` on the stack is, without its adapters.
+const OWN_FUNCTION: &str = "ref.cast (ref $CL)\ncall $fn_own\nref.cast (ref $CL)";
+
 impl<'a> Compiler<'a> {
     pub(super) fn unknown(&self) -> Ty {
         self.union_of(vec![Ty::Null, Ty::Undef, Ty::Bool, Ty::Num, Ty::Str, Ty::Any])
@@ -43,6 +46,25 @@ impl<'a> Compiler<'a> {
             }
             let ty = self.expr(func, of)?;
             return self.library_call(func, c.span, "__arrayLikeOf", ty, Vec::new(), None).map(Some);
+        }
+        if name == "__setFnTable" {
+            let unknown = self.unknown();
+            for (i, a) in c.args.iter().enumerate() {
+                let ty = self.expr_hint(func, &a.expr, Some(unknown))?;
+                self.coerce(func, c.span, unknown, ty)?;
+                if i == 0 {
+                    func.emit(OWN_FUNCTION);
+                }
+            }
+            func.emit("struct.set $CL 3");
+            return Ok(Some(Ty::Void));
+        }
+        if name == "__fnTable" {
+            let unknown = self.unknown();
+            let ty = self.expr_hint(func, &c.args[0].expr, Some(unknown))?;
+            self.coerce(func, c.span, unknown, ty)?;
+            func.emit(&format!("{OWN_FUNCTION}\nstruct.get $CL 3"));
+            return Ok(Some(unknown));
         }
         let (f, ret) = match name {
             // 0 null, 1 undefined, 2 a boolean, 3 a number, 4 a string,

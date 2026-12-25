@@ -9,7 +9,7 @@ use swc_ecma_ast as ast;
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
 /// What every function has.
-const OF_ALL: [&str; 8] = ["apply", "bind", "call", "constructor", "length", "name", "prototype", "toString"];
+pub(super) const OF_ALL: [&str; 8] = ["apply", "bind", "call", "constructor", "length", "name", "prototype", "toString"];
 
 /// The functions that the statements of a file, function or block declare.
 #[derive(Default)]
@@ -192,6 +192,70 @@ impl VisitMut for Rewrite {
             }
         }
         t.visit_mut_children_with(self);
+    }
+}
+
+/// Whether a property is stored in what the program calls or declares as a
+/// function, or in what it gives to `Object.assign`.
+pub(super) fn any(files: &[Vec<ast::Stmt>]) -> bool {
+    /// What is called, and whether functions are stored as `x[k]`.
+    #[derive(Default)]
+    struct Called(HashSet<String>, bool);
+    impl Visit for Called {
+        fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+            if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left {
+                self.1 |= m.prop.is_computed() && matches!(super::strip(&a.right), ast::Expr::Arrow(_) | ast::Expr::Fn(_));
+            }
+            a.visit_children_with(self);
+        }
+        fn visit_callee(&mut self, c: &ast::Callee) {
+            if let ast::Callee::Expr(f) = c {
+                self.0.extend(last(f).map(str::to_string));
+            }
+            c.visit_children_with(self);
+        }
+    }
+    let mut called = Called::default();
+    files.iter().for_each(|f| f.visit_with(&mut called));
+    let mut declared = Declared::default();
+    files.iter().for_each(|f| f.visit_with(&mut declared));
+    called.0.extend(declared.functions);
+    struct Stores<'f>(&'f Called, bool);
+    impl Stores<'_> {
+        fn function(&self, e: &ast::Expr) -> bool {
+            match last(e) {
+                Some(n) => self.0 .0.contains(n),
+                None => self.0 .1 && matches!(super::strip(e), ast::Expr::Member(m) if m.prop.is_computed()),
+            }
+        }
+    }
+    impl Visit for Stores<'_> {
+        fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+            if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left {
+                let of_all = matches!(&m.prop, ast::MemberProp::Ident(p) if OF_ALL.contains(&&*p.sym));
+                self.1 |= !of_all && self.function(&m.obj);
+            }
+            a.visit_children_with(self);
+        }
+        fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+            if let (true, Some(to)) = (super::is_member(&c.callee, "Object", "assign"), c.args.first()) {
+                let to = super::strip(&to.expr);
+                self.1 |= matches!(to, ast::Expr::Arrow(_) | ast::Expr::Fn(_)) || self.function(to);
+            }
+            c.visit_children_with(self);
+        }
+    }
+    let mut stores = Stores(&called, false);
+    files.iter().for_each(|f| f.visit_with(&mut stores));
+    stores.1
+}
+
+/// The `b` of `a.b`, or of `b`.
+fn last(e: &ast::Expr) -> Option<&str> {
+    match super::strip(e) {
+        ast::Expr::Ident(i) => Some(&i.sym),
+        ast::Expr::Member(ast::MemberExpr { prop: ast::MemberProp::Ident(p), .. }) => Some(&p.sym),
+        _ => None,
     }
 }
 

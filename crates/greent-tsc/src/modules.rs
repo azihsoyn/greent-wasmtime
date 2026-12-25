@@ -592,13 +592,13 @@ impl Joiner<'_> {
 
     /// Adds the types to the files of JavaScript, and simplifies them as
     /// `parse` does the others.
-    fn typed(&self, scripts: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<String>>, renamed: &[(String, String)]) -> R<(bool, bool, bool, bool, Vec<(String, String)>)> {
+    fn typed(&self, scripts: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<String>>, renamed: &[(String, String)]) -> R<(bool, bool, bool, (bool, bool), Vec<(String, String)>)> {
         if let Some(text) = super::globals::rewrite(scripts, outside) {
             let module = self.parse("globals.js", text)?;
             let stmts = module.body.into_iter().filter_map(|i| if let ast::ModuleItem::Stmt(s) = i { Some(s) } else { None });
             scripts[0].splice(0..0, stmts);
         }
-        let super::untyped::Added { taken, by_name, on_values, reflects, names } = super::untyped::add_types(scripts, outside);
+        let super::untyped::Added { taken, by_name, on_values, reflects, in_functions, names } = super::untyped::add_types(scripts, outside);
         if !taken.is_empty() {
             let mut functions = self.functions.borrow_mut();
             let mut names = Vec::new();
@@ -651,7 +651,7 @@ impl Joiner<'_> {
         }
         match simpler.error.take().or(generators.error.take()) {
             Some((span, why)) => self.err(span, why),
-            None => Ok((by_name, on_values, values, reflects, names)),
+            None => Ok((by_name, on_values, values, (reflects, in_functions), names)),
         }
     }
 
@@ -744,7 +744,7 @@ impl Joiner<'_> {
             let mut outside = Idents::default();
             body.iter().for_each(|i| i.visit_with(&mut outside));
             let typed = self.files.iter().any(|f| !f.javascript && !f.built_in);
-            let (by_name, on_values, values, reflects, names) = self.typed(&mut scripts, typed.then_some(&outside.0), &renamed)?;
+            let (by_name, on_values, values, (reflects, in_functions), names) = self.typed(&mut scripts, typed.then_some(&outside.0), &renamed)?;
             renamed.splice(0..0, names);
             if values {
                 replaced = &super::class_values::ASKED;
@@ -778,6 +778,9 @@ impl Joiner<'_> {
             (library_text, with_setters) = super::grown::with_setters(library_text, &scripts);
             if super::grown::any(&scripts) {
                 library_text = library_text.replace("//%g ", "");
+            }
+            if in_functions {
+                library_text = library_text.replace("//%q ", "");
             }
             if reflects {
                 library_text = super::reflect::library(&library_text);

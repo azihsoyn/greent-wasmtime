@@ -1,0 +1,26 @@
+3 i1 [Function: f] { info: 'i1' }
+2 i1 0 3 [ 'info', 'count' ] true undefined true
+sq 4
+16 16 { '4': 16 }
+2 1.0 true 2
+[ 'aa', 'bb' ] a [ [Function: f] { info: 'aa' }, [Function: f] { info: 'bb' } ]
+x x true 1 1
+undefined false
+2 1 function
+0 0 p0 
+1 1 p1 two
+true 8
+x red:y blue:z
+5 5 { x: 5 } {"x":5} [ [ 'x', 5 ] ]
+a
+a
+a
+a
+a
+object true function
+ok
+b
+x
+run 2
+run 9
+function undefined

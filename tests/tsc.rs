@@ -1340,7 +1340,7 @@ fn js_whole_functions_match_node() {
 /// Larger programs: a template engine, a scheduler, and queries over CSV.
 #[test]
 fn js_apps_match_node() {
-    for name in ["js-app-template", "js-app-scheduler", "js-app-csv", "js-app-bundler", "js-app-store", "js-app-sheet", "js-app-diff"] {
+    for name in ["js-app-template", "js-app-scheduler", "js-app-csv", "js-app-bundler", "js-app-store", "js-app-sheet", "js-app-diff", "js-app-language"] {
         run_file(name, "js");
     }
 }
@@ -1398,4 +1398,16 @@ fn js_unknown_methods_match_node() {
 #[test]
 fn update_values_match_node() {
     run("update-values");
+}
+
+/// Properties of functions that are also used as values.
+#[test]
+fn js_function_properties_match_node() {
+    run_file("js-function-properties", "js");
+}
+
+/// `null` of type `any` where a union with an object is wanted.
+#[test]
+fn null_from_any_matches_node() {
+    run("null-from-any");
 }

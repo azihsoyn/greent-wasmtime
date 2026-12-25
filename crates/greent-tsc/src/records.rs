@@ -692,7 +692,7 @@ impl<'a> Compiler<'a> {
         if what == "keys" && (typed || !self.plain_keys(ty)) {
             return self.library_call(func, c.span, "__keysOf", ty, Vec::new(), None).map(Some);
         }
-        if typed || self.is_unknown(ty) {
+        if typed || self.is_unknown(ty) || matches!(ty, Ty::Fn(_)) {
             return self.library_call(func, c.span, &format!("__{what}Of"), ty, Vec::new(), None).map(Some);
         }
         let Ty::Obj(id) = ty else { return self.err(x.span(), format!("`Object.{what}` of {} is not supported yet", self.tn(ty))) };
@@ -844,7 +844,7 @@ impl<'a> Compiler<'a> {
             let names = c.args[1..].iter().map(|a| arg(as_text((*a.expr).clone(), c.span)));
             return self.accessor(func, c.span, ty, "__without", names.collect());
         }
-        if self.is_unknown(ty) || (self.loose_arrays(func) && matches!(ty, Ty::Union(_))) {
+        if self.is_unknown(ty) || (self.loose_arrays(func) && matches!(ty, Ty::Union(_) | Ty::Fn(_))) {
             let names = c.args[1..].iter().map(|a| arg(as_text((*a.expr).clone(), c.span))).collect();
             return self.library_call(func, c.span, "__restOf", ty, names, None);
         }

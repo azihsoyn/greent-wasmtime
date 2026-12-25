@@ -33,6 +33,11 @@ pub(super) struct Dynamic {
 /// For a number of arguments: they are in an array, as one was spread.
 const LIST: usize = usize::MAX;
 
+/// What every function has.
+fn of_functions(name: &str) -> bool {
+    super::function_props::OF_ALL.contains(&name)
+}
+
 /// The methods that change an array, so they are called on the array itself.
 const CHANGE: [&str; 8] = ["fill", "pop", "push", "reverse", "shift", "sort", "splice", "unshift"];
 
@@ -244,6 +249,11 @@ impl<'a> Compiler<'a> {
             self.coerce(func, span, unknown, ty)?;
             return Ok(unknown);
         }
+        if let (Ty::Fn(_), false) = (rest, name.as_deref().is_some_and(of_functions)) {
+            let unknown = self.unknown();
+            self.coerce(func, span, unknown, ty)?;
+            return Ok(unknown);
+        }
         let Ty::Obj(c) = rest else { return Ok(ty) };
         if self.not_in_class(c, name.as_deref()) {
             let unknown = self.unknown();
@@ -377,7 +387,7 @@ impl<'a> Compiler<'a> {
         let element = matches!((array, &m.prop), (Ty::Arr(_), ast::MemberProp::Computed(_)));
         let absent = matches!(self.non_nullish(obj), Ty::Obj(c) if self.not_in_class(c, field(&m.prop).as_deref()));
         let rest = self.non_nullish(obj);
-        let absent = absent || rest != obj && (self.record_value(rest).is_some() || self.is_typed(rest)) || matches!(rest, Ty::Union(_));
+        let absent = absent || matches!(rest, Ty::Fn(_)) || rest != obj && (self.record_value(rest).is_some() || self.is_typed(rest)) || matches!(rest, Ty::Union(_));
         if !(self.is_unknown(obj) || ((element || absent) && self.loose_arrays(func))) {
             return Ok(None);
         }

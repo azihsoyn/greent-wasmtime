@@ -1,0 +1,12 @@
+610
+<fn fib/1>
+[3, 11, 4]
+[1, 2, 3]
+[1, 2, 3, x]
+true
+<native>
+SyntaxError: line 1: expected expression but got ;
+ReferenceError: y is not defined
+TypeError: 3 is not a function
+66660667
+475301

@@ -1478,6 +1478,13 @@ function __constructorOf(x: unknown): any {
   if (__isRecord(x) && (x as Record<string, unknown>).__has("constructor")) return (x as Record<string, unknown>).__get("constructor");
   return __classOf(x);
 }
+//%q // The properties that the program gave a function, or null.
+//%q function __ownOf(f: unknown): Record<string, unknown> | null { const t = __fnTable(f); return t === null ? null : t as Record<string, unknown>; }
+//%q function __giveOwn(f: unknown, key: string, v: unknown): void {
+//%q   if (__ownOf(f) === null) { const t: Record<string, unknown> = {}; __setFnTable(f, t); }
+//%q   const t = __ownOf(f);
+//%q   if (t !== null) t.__put(key, v);
+//%q }
 function __functionLength(f: unknown): number { return __fnLength(f); }
 
 // What the function that is called next has as `this`; see `this.rs`.
@@ -2490,7 +2497,12 @@ class __Inspector {
       const shown = "[class " + (__functionName(x) === "" ? "(anonymous)" : __functionName(x)) + __text(extended ?? "") + "]", fields = __classMember(__classNumber(x), "%fields");
       return fields === undefined ? shown : shown + " " + this.value(fields, level);
     }
-    if (kind === 5) return "[" + __functionKind(x) + (__functionName(x) === "" ? " (anonymous)]" : ": " + __functionName(x) + "]");
+    if (kind === 5) {
+      const shown = "[" + __functionKind(x) + (__functionName(x) === "" ? " (anonymous)]" : ": " + __functionName(x) + "]");
+      //%q const own = __ownOf(x);
+      //%q if (own !== null && own.__keys().length > 0) return shown + " " + this.value(own, level);
+      return shown;
+    }
     if (this.seen.includes(x)) {
       let i = this.circular.indexOf(x);
       if (i < 0) i = this.circular.push(x) - 1;
@@ -3061,6 +3073,8 @@ function __keysOf(x: unknown): string[] {
   //%p if (x instanceof __Prototype) throw new TypeError("the methods of a prototype cannot be listed yet");
   if (__kind(x) === 5) {
     const fields = __classNumber(x) < 0 ? undefined : __classMember(__classNumber(x), "%fields");
+    //%q const own = __ownOf(x);
+    //%q if (own !== null) return fields === undefined ? own.__keys() : __keysOf(fields).concat(own.__keys());
     return fields === undefined ? [] : __keysOf(fields);
   }
   if (__typeName(x) === "__Record") return __pairs(x).map(p => p[0]);
@@ -3445,6 +3459,7 @@ function __setMember(x: unknown, key: string, a: unknown[]): unknown { return __
 function __setNamed(x: unknown, key: string, a: unknown[]): unknown {
   //%p if (x instanceof __Proxy) { x.__write(key, a[0]); return undefined; }
   if (__isRecord(x)) { (x as Record<string, unknown>).__put(key, a[0]); return undefined; }
+  //%q if (__kind(x) === 5 && key !== "name" && key !== "length" && __classMember(__classNumber(x), key) === undefined) { __giveOwn(x, key, a[0]); return undefined; }
   if (__kind(x) === 7) {
     const n = __size(x);
     //%g let table = -1;
@@ -3483,6 +3498,8 @@ function __any___remove(x: unknown, a: unknown[]): unknown {
   if (!__hasKey(x, key)) return true;
   // Arrays have no holes here, only elements that are `undefined`.
   if (__kind(x) === 6 && key !== "length") return __any___put(x, [key, undefined]) === undefined;
+  //%q const own = __kind(x) === 5 ? __ownOf(x) : null;
+  //%q if (own !== null && own.__has(key)) return own.__remove(key);
   if (__kind(x) === 7) {
     const n = __size(x);
     for (let i = 0; i < n; i++) if (__keyAt(x, i) === key && __optionalAt(x, i)) { __putAt(x, i, undefined); return true; }
@@ -3543,6 +3560,8 @@ function __property(x: unknown, key: string): unknown {
     if (typeof x === "string") return x.length;
     if (kind === 6) return __size(x);
   }
+  //%q const own = kind === 5 ? __ownOf(x) : null;
+  //%q if (own !== null && own.__has(key)) return own.__get(key);
   if (kind === 5) return key === "name" ? __functionName(x) : key === "length" ? __functionLength(x) : __classMember(__classNumber(x), key);
   if (typeof x === "string") return __isIndex(key) && __small(key) < x.length ? x.charAt(__small(key)) : undefined;
   if (kind === 6) return __isIndex(key) && __small(key) < __size(x) ? __valueAt(x, __small(key)) : undefined;
@@ -4110,9 +4129,9 @@ function __setImmediate(job: () => void): __Timer {
   __loop.soon.push(t);
   return t;
 }
-function __clearTimeout(t?: __Timer | null): void { if (t) __loop.stop(t); }
-function __clearInterval(t?: __Timer | null): void { if (t) __loop.stop(t); }
-function __clearImmediate(t?: __Timer | null): void { if (t) __loop.stop(t); }
+function __clearTimeout(t?: unknown): void { if (t instanceof __Timer) __loop.stop(t); }
+function __clearInterval(t?: unknown): void { if (t instanceof __Timer) __loop.stop(t); }
+function __clearImmediate(t?: unknown): void { if (t instanceof __Timer) __loop.stop(t); }
 function __queueMicrotask(job: () => void): void { __loop.add(job); }
 function __bound1<A>(f: (a: A) => void, a: A): () => void { return () => f(a); }
 function __bound2<A, B>(f: (a: A, b: B) => void, a: A, b: B): () => void { return () => f(a, b); }
