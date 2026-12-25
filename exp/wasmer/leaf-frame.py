@@ -18,14 +18,15 @@ def once(cmd, env):
     return p.returncode, o, u.ru_minflt, u.ru_maxrss, u.ru_utime + u.ru_stime
 
 
-for w in [l.strip() for l in open(SG + "default.suite") if l.strip() and l[0] != "#"]:
+PROGRAMS = ["wat-bytecode-interp/", "rust-protobuf/", "gcc-loops/", "hashset/", "richards/", "dotnet-raytracer/", "tinygo-regex", "cm-online-stats/", "siphash", "ocaml-raytrace/", "rust-wasmprinter/"]
+for w in [l.strip() for l in open(SG + "default.suite") if any(n in l and "kotlin" not in l for n in PROGRAMS)]:
     code, m = tmp + "/code", tmp + "/code.wasmu"
     runs = {}
     for v in V:
         c = code + v.replace(" ", "-")
         subprocess.run([G, SG + w], env={**E, **CPU, **V[v], "COMPILE_TO": c}, capture_output=True, check=True)
         runs[v] = ([G, SG + w], {**V[v], "CWASM": c}, 1)
-    for name, flags in ({"wasmer": ["--disable-non-volatile-memops"], "wasmer default": []} if "richards/" in w else {}).items():
+    for name, flags in ({"wasmer": ["--disable-non-volatile-memops"], "wasmer default": []} if False else {}).items():
         n = m.replace("code", name.replace(" ", "-"))
         run = ([W + "/run", SG + w, n], {}, 0)
         if not subprocess.run([W + "/bin/wasmer", "compile", "--llvm", *flags, SG + w, "-o", n], capture_output=True).returncode:

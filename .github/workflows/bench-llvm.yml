@@ -160,16 +160,16 @@ jobs:
           - { os: ubuntu-24.04, shard: 8 }
           - { os: ubuntu-24.04, shard: 9 }
           - { os: ubuntu-24.04, shard: 10 }
-          - { os: ubuntu-24.04-arm, shard: 11 }
-          - { os: ubuntu-24.04-arm, shard: 12 }
-          - { os: ubuntu-24.04-arm, shard: 13 }
-          - { os: ubuntu-24.04-arm, shard: 14 }
-          - { os: ubuntu-24.04-arm, shard: 15 }
-          - { os: ubuntu-24.04-arm, shard: 16 }
-          - { os: ubuntu-24.04-arm, shard: 17 }
-          - { os: ubuntu-24.04-arm, shard: 18 }
-          - { os: ubuntu-24.04-arm, shard: 19 }
-          - { os: ubuntu-24.04-arm, shard: 20 }
+          - { os: ubuntu-24.04, shard: 11 }
+          - { os: ubuntu-24.04, shard: 12 }
+          - { os: ubuntu-24.04, shard: 13 }
+          - { os: ubuntu-24.04, shard: 14 }
+          - { os: ubuntu-24.04, shard: 15 }
+          - { os: ubuntu-24.04, shard: 16 }
+          - { os: ubuntu-24.04, shard: 17 }
+          - { os: ubuntu-24.04, shard: 18 }
+          - { os: ubuntu-24.04, shard: 19 }
+          - { os: ubuntu-24.04, shard: 20 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 340
     env:
