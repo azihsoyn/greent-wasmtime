@@ -52,7 +52,7 @@ jobs:
           rustup default "$RUST_TOOLCHAIN"
           cd greent
           git submodule update --init --depth 1 vendor/wasmtime-src
-          git -C vendor/wasmtime-src apply "$GITHUB_WORKSPACE/exp/xchg.patch"
+          git -C vendor/wasmtime-src apply "$GITHUB_WORKSPACE/exp/nolock.patch"
           cargo build --release --locked
           # Outside this repository, whose workspace it would otherwise join.
           cp -r guests/stress "$RUNNER_TEMP/stress"
