@@ -7,7 +7,7 @@ short = lambda n: re.sub(r"[_( ].*", "", re.sub(r".*::", "", n))
 run, funcs = {}, {}
 for v, on in {"off": "0", "on": "1"}.items():
     code = f"{T}/{v}.cwasm"
-    env = {"GREENT_CRANELIFT_LOOP_ADDRESS": on, "SG_DENSE": "1"}
+    env = {"GREENT_CRANELIFT_CMP_MASK": on, "SG_DENSE": "1"}
     subprocess.run([E["SGBIN"], W], env={**E, **env, "COMPILE_TO": code}, check=True, capture_output=True)
     addr, off, _ = (int(x, 16) for x in re.search(r" \.text\s+PROGBITS\s+(\w+) (\w+) (\w+)", out(B + "llvm-readelf", "-SW", code)).groups())
     marks = [(int(a, 16) - addr + off, short(n)) for a, n in re.findall(r"^([0-9a-f]+) <(.*)>:$", out(B + "llvm-objdump", "-d", code), re.M)]
@@ -27,7 +27,11 @@ def marks(v):
         if not m:
             continue
         b = open(o, "rb").read()[int(m[1], 16):][:int(m[2], 16)]
-        at = text.find(b[:4096]) if len(b) >= 32 else -1
+        # The longest piece without a relocation.
+        r = [int(x, 16) for x in re.findall(r"^([0-9a-f]{16}) ", out(B + "llvm-readelf", "-rW", o).split(".rela.eh_frame")[0], re.M)]
+        cuts = [0, *(c for x in sorted(r) for c in (max(x - 4, 0), x + 8)), len(b)]
+        n, k = max((cuts[i + 1] - cuts[i], cuts[i]) for i in range(0, len(cuts), 2))
+        at = text.find(b[k:k + n]) - k if n >= 32 else -1
         if at >= 0:
             found.append((at, os.path.basename(o)))
     print(v, len(found), "functions found", len(text), "bytes")
@@ -71,3 +75,18 @@ print("RAW", json.dumps({"cpu": cpu, "k": {v: dict(res[v].most_common(24)) for v
 print(f"{'':14}", *(f"{v:>9}" for v in run))
 for n, _ in (res["on"] + res["default"]).most_common(22):
     print(f"{n[:14]:14}", *(f"{res[v][n]:9.1f}" for v in run))
+# Where main and example25 spend theirs, per instruction.
+for v, code in {"on": f"{T}/on.cwasm", "default": None}.items():
+    for f in ("main", "example25"):
+        if code:
+            sym = [n for n in re.findall(r"^[0-9a-f]+ <(.*)>:$", out(B + "llvm-objdump", "-d", code), re.M) if short(n) == f][0]
+            asm, at = out(B + "llvm-objdump", "-d", "--no-show-raw-insn", "--disassemble-symbols=" + sym, code), addr - off
+        else:
+            o = [o for o in glob.glob(f"{T}/asm/{v}/**/*.o", recursive=True) if short(os.path.basename(o)[:-2]) == f][0]
+            starts = [a for a, n in funcs[v] if n == os.path.basename(o)]
+            if not starts:
+                continue
+            asm, at = out(B + "llvm-objdump", "-D", "--no-show-raw-insn", "-j", "__TEXT,wasmer_function", o), -starts[0]
+        with open(f"{T}/prof/{v}-{f}.txt", "w") as w:
+            for a, i in re.findall(r"^\s*([0-9a-f]+):\s*(.*)$", asm, re.M):
+                w.write(f"{hits[v][int(a, 16) - at] * PERIOD / RUNS / 1e3:7.2f} {a:>6} {i}\n")

@@ -104,10 +104,10 @@ jobs:
         if: steps.cpu.outputs.v3 == 'true'
         run: |
           git submodule update --init --depth 1 vendor/wasmtime-src
-          git -C vendor/wasmtime-src fetch -q --depth 1 origin 67822fe9c2a6d821bf46be9e65266b37f6dfed9a
-          git -C vendor/wasmtime-src checkout -q 67822fe9c2a6d821bf46be9e65266b37f6dfed9a
+          git -C vendor/wasmtime-src fetch -q --depth 1 origin 80a22fe3dd3e30ab91e9d4d636af200b354a0e34
+          git -C vendor/wasmtime-src checkout -q 80a22fe3dd3e30ab91e9d4d636af200b354a0e34
           git -C vendor/wasmtime-src apply ../../exp/gap-fit.patch
-          git -C vendor/wasmtime-src apply ../../exp/loop-address.patch
+          git -C vendor/wasmtime-src apply ../../exp/cmp-mask.patch
 
       - name: Build the runners
         if: steps.cpu.outputs.v3 == 'true'
