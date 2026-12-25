@@ -364,4 +364,7 @@ apply . cranelift-x64-store-xchg.patch
 # aarch64 and x86_64: addresses in a loop that counts between two constants
 # (GREENT_CRANELIFT_LOOP_ADDRESS=0 turns it off).
 apply . cranelift-loop-address.patch
+# x86_64: two float comparisons that must both hold are combined as masks
+# (GREENT_CRANELIFT_CMP_MASK=0 turns it off).
+apply . cranelift-x64-cmp-mask.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"

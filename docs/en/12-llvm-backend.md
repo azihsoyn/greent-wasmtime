@@ -1000,6 +1000,27 @@ Change in time against the change turned off, on GitHub's runners (6 code layout
 - QuickJS ran on 9 N2, 3 V3 and 8 x86_64 runners, Sightglass on 14, 6 and 6. These three are the only Sightglass programs whose machine code changes. "Not measurable": two runs of the same setting differed by more.
 - Why starlingmonkey-markdown is slightly slower on arm64 has not been looked into. StarlingMonkey's compiled file grows by 0.05%.
 
+## Two float comparisons as masks (2026-12-26)
+
+`patches/cranelift-x64-cmp-mask.patch`, `GREENT_CRANELIFT_CMP_MASK` (`=0` turns it off), x86_64 only.
+
+When `a < b && c < d` is a value of 0 or 1 and not a branch, Cranelift made a `ucomiss` and a `seta` for each comparison and combined them in general registers. Now two `cmpltss` leave masks in float registers, an `andps` combines them, and one `movd` moves the result to a general register. It is 0 or 1 from the start, so it needs no `movzbl`. The answer for a NaN is the same. Comparisons that a branch uses are as before.
+
+`example25` of gcc-loops is such a loop, and it had most of the difference on Intel that the section on addresses in loops mentions. On a Xeon 6975P-C it went from 584 to 334 thousand cycles (307 with Wasmer's default options).
+
+Change in the time of gcc-loops on GitHub's runners, from having it off:
+
+| | Runners | On | The same code | Wasmer's default |
+| --- | ---: | ---: | ---: | ---: |
+| Xeon 6975P-C | 3 | -9.7% | -0.4% | -10.0% |
+| Xeon 8573C | 4 | -8.2% | -0.4% | -7.7% |
+| Xeon 8370C | 1 | -2.4% | +0.4% | -1.4% |
+| EPYC 9V45 | 4 | -4.4% | -0.3% | -2.8% |
+| EPYC 9V74 | 3 | -3.3% | -0.2% | +1.7% |
+| EPYC 7763 | 5 | -2.6% | -0.3% | +1.1% |
+
+Of Sightglass's 29 programs the machine code changes only in gcc-loops, tinygo-regex and hoot-earley-boyer, and the times of the last two cannot be told from those of the same code measured again. hoot-earley-boyer took 16% longer on one EPYC 9V45. Measured again on 20 runners (2 of them 9V45) with 8 copies of each code file, that did not happen, and the medians differed by -0.4 to +0.5%. The cause of the slow result is not known.
+
 ## Addresses in loops that count between constants (2026-12-26)
 
 `patches/cranelift-loop-address.patch`, `GREENT_CRANELIFT_LOOP_ADDRESS` (`=0` turns it off), aarch64 and x86_64.
@@ -1021,7 +1042,7 @@ Change in the time of gcc-loops on GitHub's runners, from having it off:
 | Xeon 8573C | 1 | -0.2% | +0.4% | -7.6% |
 | Xeon 6975P-C | 2 | +2.8% | -3.2% | -12.7% |
 
-V3 was measured with a prototype that did not yet handle loops that compare `i` itself with the end. There were only 2 runners with a Xeon 6975P-C, where the same code differs by 3%, so nothing can be said about it. What is left of the difference on Intel is not understood.
+V3 was measured with a prototype that did not yet handle loops that compare `i` itself with the end. There were only 2 runners with a Xeon 6975P-C, where the same code differs by 3%, so nothing can be said about it. The section on two float comparisons explains what is left of the difference on Intel.
 
 It applies only to loops whose start and end are constants. Of Sightglass's 29 programs on aarch64, the machine code changes in 16: apart from gcc-loops only in 1 to 5 functions such as `dlmalloc`, and their times cannot be told from those of the same code measured again.
 
