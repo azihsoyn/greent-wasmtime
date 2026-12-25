@@ -1,0 +1,13 @@
+[ { q: 7, z: 0 }, { w: 2 } ] undefined 7 undefined
+Cannot set properties of null (setting 'x')
+a 1
+b 6
+c 7
+true false true 3
+true undefined [ 'a' ]
+true false [ 'b', 'c' ] {"end":false,"next":{"a":{"end":false,"next":{"b":{"end":true,"next":{}},"c":{"end":true,"next":{}}}},"b":{"end":true,"next":{}}}}
+12586269025 49
+{ a: { b: { c: 1 } } } 1
+{ list: [ 1 ], more: [ 2 ] }
+{ x: 1, y: 3, z: 4 } 5
+{ x: 't', y: 3, z: 4 } 1

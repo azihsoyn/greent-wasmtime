@@ -2745,6 +2745,12 @@ impl<'a> Compiler<'a> {
             func.emit(bit_op(b.op));
             return Ok(self.from_int32(func, b.op == B::ZeroFillRShift));
         }
+        if matches!(b.op, B::EqEqEq | B::EqEq | B::NotEqEq | B::NotEq) && (self.is_unit(func, &b.left, &b.right)? || self.is_unit(func, &b.right, &b.left)?) {
+            if matches!(b.op, B::NotEqEq | B::NotEq) {
+                func.emit("i32.eqz");
+            }
+            return Ok(Ty::Bool);
+        }
         let mut l = self.expr_opt(func, &b.left)?;
         if matches!(b.op, B::Add | B::Sub | B::Mul | B::Div | B::Mod) {
             return self.arith(func, b.span, b.op, l, Some(&b.left), &b.right);

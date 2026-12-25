@@ -29,13 +29,18 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
         ast::Stmt::Decl(ast::Decl::Class(c)) => Some(c.ident.sym.to_string()),
         _ => None,
     });
-    let top = top.collect();
+    let mut top: HashSet<String> = top.collect();
+    top.extend(infer.shapes().iter().map(|s| s.1.to_string()));
     let mut classes = Classes::default();
     files.iter().for_each(|f| f.visit_with(&mut classes));
     let mut types = Types { infer, top, classes: classes.0 };
-    for f in files {
+    let shapes = types.shapes();
+    for f in files.iter_mut() {
         types.vars(&[], f);
         f.visit_mut_with(&mut types);
+    }
+    if let Some(f) = files.first_mut() {
+        f.extend(shapes);
     }
 }
 
@@ -83,6 +88,13 @@ fn or_nothing(s: &Set, t: Box<ast::TsType>, span: Span) -> Box<ast::TsType> {
         return types.remove(0);
     }
     Box::new(ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(ast::TsUnionType { span, types })))
+}
+
+/// `{ [k: string]: any }`.
+fn dictionary(span: Span) -> Box<ast::TsType> {
+    let k = ast::BindingIdent { id: ast::Ident::new_no_ctxt("k".into(), span), type_ann: ann(ast::TsKeywordTypeKind::TsStringKeyword, span) };
+    let index = ast::TsIndexSignature { span, params: vec![ast::TsFnParam::Ident(k)], type_ann: any(span), readonly: false, is_static: false };
+    Box::new(ast::TsType::TsTypeLit(ast::TsTypeLit { span, members: vec![ast::TsTypeElement::TsIndexSignature(index)] }))
 }
 
 fn generic(name: &str, span: Span) -> Box<ast::TsType> {
@@ -271,11 +283,34 @@ struct Types {
 }
 
 impl Types {
+    /// Declares the types of the object literals.
+    fn shapes(&self) -> Vec<ast::Stmt> {
+        let declare = |(at, name, fields): (u32, &str, Vec<(&str, Set)>)| {
+            let span = Span::new(swc_common::BytePos(at), swc_common::BytePos(at));
+            let member = |(x, holds): (&str, Set)| {
+                let key = Box::new(ast::Expr::Ident(ast::Ident::new_no_ctxt(x.into(), span)));
+                ast::TsTypeElement::TsPropertySignature(ast::TsPropertySignature { span, readonly: false, key, computed: false, optional: false, type_ann: self.ann(&holds, span) })
+            };
+            ast::Stmt::Decl(ast::Decl::TsInterface(Box::new(ast::TsInterfaceDecl {
+                span,
+                id: ast::Ident::new_no_ctxt(name.into(), span),
+                declare: false,
+                type_params: None,
+                extends: Vec::new(),
+                body: ast::TsInterfaceBody { span, body: fields.into_iter().map(member).collect() },
+            })))
+        };
+        self.infer.shapes().into_iter().map(declare).collect()
+    }
+
     /// The type of what `s` holds, if it is one that is worth to know.
     fn known(&self, s: &Set, span: Span) -> Option<Box<ast::TsType>> {
         use ast::TsKeywordTypeKind as K;
         if let Some(c) = s.class {
             let name = self.infer.class_name(c);
+            if self.infer.is_dictionary(c) {
+                return (s.bits & !(NULL | UNDEF) == 0 && !s.holds_functions() && self.infer.all_dictionaries(c)).then(|| or_nothing(s, dictionary(span), span));
+            }
             if s.bits & !(NULL | UNDEF) != 0 || !self.top.contains(name) || s.holds_functions() {
                 return None;
             }
@@ -321,6 +356,17 @@ impl Types {
         }
     }
 
+    /// Whether pattern `p` needs an `any` to take apart: what comes into it
+    /// has a type, which does not have all that `p` asks for.
+    fn unfit(&self, p: &ast::Pat, from: Option<&ast::Expr>, declares: bool) -> bool {
+        let object = matches!(p, ast::Pat::Object(_)) && matches!(from, Some(ast::Expr::Object(_)));
+        if !matches!(p, ast::Pat::Object(_) | ast::Pat::Array(_)) || matches!((p, from), (ast::Pat::Array(_), Some(ast::Expr::Array(_)))) {
+            return false;
+        }
+        let v = self.infer.var(p.span().lo.0);
+        (object || self.known(&v, p.span()).is_some()) && !self.infer.fits(p, &v, declares)
+    }
+
     /// The type of a function that is called by its name only.
     fn function_type(&self, s: &Set, span: Span) -> Option<Box<ast::TsTypeAnn>> {
         let (params, result) = self.infer.function(s)?;
@@ -342,8 +388,14 @@ impl Types {
         let span = p.span();
         match p {
             ast::Pat::Ident(i) if i.type_ann.is_none() => i.type_ann = self.ann(&self.infer.var(at(&i.id)), span),
-            ast::Pat::Object(o) if o.type_ann.is_none() => o.type_ann = any(span),
-            ast::Pat::Array(a) if a.type_ann.is_none() => a.type_ann = any(span),
+            p @ (ast::Pat::Object(_) | ast::Pat::Array(_)) => {
+                let v = self.infer.var(span.lo.0);
+                let to = if self.infer.fits(p, &v, true) { self.ann(&v, span) } else { any(span) };
+                match p {
+                    ast::Pat::Object(ast::ObjectPat { type_ann, .. }) | ast::Pat::Array(ast::ArrayPat { type_ann, .. }) if type_ann.is_none() => *type_ann = to,
+                    _ => {}
+                }
+            }
             ast::Pat::Rest(r) if r.type_ann.is_none() => r.type_ann = any_array(span),
             ast::Pat::Assign(a) => self.param(&mut a.left),
             _ => {}
@@ -442,10 +494,66 @@ impl Types {
         out
     }
 
+    /// `{ a, b = 2 }` where what comes in has a type, but not all that is
+    /// asked for: `a = from.a, b = from.b === undefined ? 2 : from.b`.
+    fn apart(&self, p: &ast::Pat, from: &ast::Ident) -> Option<Vec<ast::VarDeclarator>> {
+        let ast::Pat::Object(o) = p else { return None };
+        let v = self.infer.var(o.span.lo.0);
+        let has = self.infer.fields_of(&v)?;
+        self.known(&v, o.span)?;
+        let mut out = Vec::new();
+        for p in &o.props {
+            let (x, id, default) = match p {
+                ast::ObjectPatProp::Assign(a) => (a.key.sym.to_string(), &a.key.id, a.value.as_ref()),
+                ast::ObjectPatProp::KeyValue(kv) => match &*kv.value {
+                    ast::Pat::Ident(i) => (super::objects::prop_name(&kv.key)?, &i.id, None),
+                    ast::Pat::Assign(a) => (super::objects::prop_name(&kv.key)?, &a.left.as_ident()?.id, Some(&a.right)),
+                    _ => return None,
+                },
+                ast::ObjectPatProp::Rest(_) => return None,
+            };
+            if infer::OF_ALL.contains(&&*x) {
+                return None;
+            }
+            let span = id.span;
+            let undefined = || Box::new(ast::Expr::Ident(ast::Ident::new_no_ctxt("undefined".into(), span)));
+            let read = Box::new(ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(ast::Expr::Ident(from.clone())), prop: ast::MemberProp::Ident(ast::IdentName::new(x.clone().into(), span)) }));
+            let init = match (has.contains(&x), default) {
+                (true, None) => read,
+                (true, Some(d)) => {
+                    let test = Box::new(ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::EqEqEq, left: read.clone(), right: undefined() }));
+                    Box::new(ast::Expr::Cond(ast::CondExpr { span, test, cons: d.clone(), alt: read }))
+                }
+                (false, d) => d.cloned().unwrap_or_else(undefined),
+            };
+            let name = ast::Pat::Ident(ast::BindingIdent { id: id.clone(), type_ann: self.ann(&self.infer.var(at(id)), span) });
+            out.push(ast::VarDeclarator { span, name, init: Some(init), definite: false });
+        }
+        Some(out)
+    }
+
+    /// Takes the parameters that are patterns apart in the body.
+    fn params_apart<'p>(&self, params: impl Iterator<Item = &'p mut ast::Pat>) -> Vec<ast::Stmt> {
+        let mut out = Vec::new();
+        for p in params {
+            let span = p.span();
+            if !matches!(p, ast::Pat::Object(o) if o.type_ann.is_none()) || !self.unfit(p, None, true) {
+                continue;
+            }
+            let id = ast::Ident::new_no_ctxt(format!("%f{}", span.lo.0).into(), span);
+            let Some(decls) = self.apart(p, &id) else { continue };
+            let type_ann = self.ann(&self.infer.var(span.lo.0), span);
+            *p = ast::Pat::Ident(ast::BindingIdent { id, type_ann });
+            out.push(ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span, kind: ast::VarDeclKind::Let, decls, ..Default::default() }))));
+        }
+        out
+    }
+
     /// The parameters and the result of a function that is no argument.
     fn function(&self, f: &mut ast::Function) {
         let params: Vec<ast::Pat> = f.params.iter().map(|p| p.pat.clone()).collect();
-        let first = self.defaults(f.params.iter_mut().map(|p| &mut p.pat));
+        let mut first = self.defaults(f.params.iter_mut().map(|p| &mut p.pat));
+        first.extend(self.params_apart(f.params.iter_mut().map(|p| &mut p.pat)));
         if let Some(b) = &mut f.body {
             self.vars(&params, &mut b.stmts);
             b.stmts.splice(0..0, first);
@@ -504,7 +612,9 @@ impl Types {
                 }
                 ast::ClassMember::Constructor(k) => {
                     let params = k.params.iter_mut().filter_map(|p| if let ast::ParamOrTsParamProp::Param(p) = p { Some(&mut p.pat) } else { None });
-                    let first = self.defaults(params);
+                    let mut first = self.defaults(params);
+                    let params = k.params.iter_mut().filter_map(|p| if let ast::ParamOrTsParamProp::Param(p) = p { Some(&mut p.pat) } else { None });
+                    first.extend(self.params_apart(params));
                     if let Some(b) = &mut k.body {
                         b.stmts.splice(0..0, first);
                     }
@@ -552,6 +662,7 @@ impl VisitMut for Types {
             self.vars(&f.params, &mut b.stmts);
         }
         let mut first = self.defaults(f.params.iter_mut());
+        first.extend(self.params_apart(f.params.iter_mut()));
         if !first.is_empty() {
             match &mut *f.body {
                 ast::ArrowFunctionBody::FunctionBody(b) => drop(b.stmts.splice(0..0, first)),
@@ -566,13 +677,22 @@ impl VisitMut for Types {
     }
 
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        let unfit = matches!(e, ast::Expr::Assign(a) if matches!(&a.left, ast::AssignTarget::Pat(p) if self.unfit(&p.clone().into(), Some(&a.right), false)));
         e.visit_mut_children_with(self);
         if let ast::Expr::Assign(a) = e {
-            if let (ast::AssignTarget::Pat(ast::AssignTargetPat::Object(_)), ast::Expr::Object(_)) = (&a.left, &*a.right) {
+            if unfit {
                 let (span, expr) = (a.span, a.right.clone());
                 let type_ann = keyword(ast::TsKeywordTypeKind::TsAnyKeyword, span);
                 *a.right = ast::Expr::TsAs(ast::TsAsExpr { span, expr, type_ann });
             }
+        }
+        if let ast::Expr::Object(o) = e {
+            let span = o.span;
+            let made = self.infer.shape(span.lo.0).map(|name| named(name, span));
+            let Some(type_ann) = made.or_else(|| self.infer.makes_dictionary(span.lo.0).then(|| dictionary(span))) else { return };
+            let expr = Box::new(std::mem::replace(e, ast::Expr::Invalid(ast::Invalid { span })));
+            *e = ast::Expr::TsAs(ast::TsAsExpr { span, expr, type_ann });
+            return;
         }
         let ast::Expr::Array(a) = e else { return };
         let Some(elements) = self.infer.elements(at(a)) else { return };
@@ -629,16 +749,39 @@ impl VisitMut for Types {
     }
 
     fn visit_mut_for_of_stmt(&mut self, f: &mut ast::ForOfStmt) {
+        let unfit = match &f.left {
+            ast::ForHead::VarDecl(v) => self.unfit(&v.decls[0].name, None, true),
+            ast::ForHead::Pat(p) => self.unfit(p, None, false),
+            _ => false,
+        };
+        if unfit {
+            let (span, expr) = (f.right.span(), f.right.clone());
+            f.right = Box::new(ast::Expr::TsAs(ast::TsAsExpr { span, expr, type_ann: keyword(ast::TsKeywordTypeKind::TsAnyKeyword, span) }));
+        }
         f.right.visit_mut_with(self);
         f.body.visit_mut_with(self);
     }
 
     fn visit_mut_var_decl(&mut self, v: &mut ast::VarDecl) {
+        for d in std::mem::take(&mut v.decls) {
+            let span = d.span;
+            if matches!(d.name, ast::Pat::Object(_)) && d.init.is_some() && self.unfit(&d.name, d.init.as_deref(), true) {
+                let id = ast::Ident::new_no_ctxt(format!("%f{}", span.lo.0).into(), span);
+                if let Some(names) = self.apart(&d.name, &id) {
+                    let type_ann = self.ann(&self.infer.var(d.name.span().lo.0), span);
+                    v.decls.push(ast::VarDeclarator { span, name: ast::Pat::Ident(ast::BindingIdent { id, type_ann }), init: d.init, definite: false });
+                    v.decls.extend(names);
+                    continue;
+                }
+            }
+            v.decls.push(d);
+        }
         for d in &mut v.decls {
             let span = d.span;
-            if let (ast::Pat::Object(o), Some(ast::Expr::Object(_))) = (&mut d.name, d.init.as_deref()) {
-                // It can ask for what is not in the object.
-                o.type_ann = o.type_ann.take().or_else(|| any(span));
+            if self.unfit(&d.name, d.init.as_deref(), true) {
+                if let ast::Pat::Object(ast::ObjectPat { type_ann, .. }) | ast::Pat::Array(ast::ArrayPat { type_ann, .. }) = &mut d.name {
+                    *type_ann = type_ann.take().or_else(|| any(span));
+                }
             }
             let ast::Pat::Ident(i) = &mut d.name else { continue };
             if i.type_ann.is_some() {
@@ -670,11 +813,21 @@ impl VisitMut for Types {
 }
 
 /// Writes some calls the way that the rest of the compiler knows:
-/// `Array(n)` as `new Array(n)`, and `Math.max.apply(null, xs)` as
+/// `Array(n)` as `new Array(n)`, functions in object literals as methods, and
+/// `Math.max.apply(null, xs)` as
 /// `Math.max(...xs)`.
 struct Plainer;
 
 impl VisitMut for Plainer {
+    fn visit_mut_prop(&mut self, p: &mut ast::Prop) {
+        p.visit_mut_children_with(self);
+        // `f: function () {}` is the method `f() {}`, which has a `this`.
+        let ast::Prop::KeyValue(kv) = p else { return };
+        if let ast::Expr::Fn(ast::FnExpr { ident: None, function }) = &mut *kv.value {
+            *p = ast::Prop::Method(ast::MethodProp { key: kv.key.clone(), function: std::mem::take(function) });
+        }
+    }
+
     fn visit_mut_callee(&mut self, c: &mut ast::Callee) {
         if !matches!(c, ast::Callee::Expr(f) if super::desugar::is_console(f)) {
             c.visit_mut_children_with(self);
