@@ -305,7 +305,7 @@ pub(super) fn share(types: &str, body: &str, all: bool) -> (String, String) {
         let text = keyword(&text, "nullref", "(ref null (shared none))");
         let text = keyword(&text, "eqref", "(ref null (shared eq))");
         let text = keyword(&text, "i31ref", "(ref null (shared i31))");
-        let text = text.replace("(ref null eq)", "(ref null (shared eq))").replace("(ref i31)", "(ref (shared i31))");
+        let text = text.replace("(ref null eq)", "(ref null (shared eq))").replace("(ref i31)", "(ref (shared i31))").replace("(ref struct)", "(ref (shared struct))");
         keyword(&text, "ref.i31", "ref.i31_shared").replace("ref.null none", "ref.null (shared none)")
     };
     (abstracts(&share_types(types)), abstracts(&body))

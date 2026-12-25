@@ -1,0 +1,49 @@
+nums object 3 1 undefined true
+mixed object 3 1 undefined true
+nested object 2 [ 1 ] undefined true
+text string 5 h undefined false
+obj object 9 zero undefined false
+f function - undefined undefined false
+typed object 2 5 undefined false
+none object - - - false
+flag boolean undefined undefined undefined false
+n number undefined undefined undefined false
+2 undefined undefined 2 undefined undefined 3 3
+3
+1
+3
+4 4 6 [ 1, 2, 3, 4, 5, 6 ] 4 [ 1, 'a', null, undefined ] 3 [ [ 1 ], [ 2, 3, 4 ] ]
+10 two undefined
+object true false false false 1 A1
+object true true false false 2 B2
+object false false false false undefined C
+object false false false false 3 o
+number false false false false undefined -
+string false false false false undefined -
+object false false false false undefined -
+object false false false false null -
+undefined false false false false undefined -
+function false false false false undefined -
+object false false false true undefined -
+object false false true false undefined -
+object false false true false undefined -
+[
+  true,  true,  true,
+  true,  false, false,
+  true,  false, false,
+  false, true,  true,
+  true
+]
+{
+  k0: [
+     0,  3,  6, 9,
+    12, 15, 18
+  ],
+  k1: [
+     1,  4,  7, 10,
+    13, 16, 19
+  ],
+  k2: [ 2, 5, 8, 11, 14, 17 ]
+} 7 7
+Cannot read properties of null (reading 'length')
+Cannot read properties of null (reading '0')
