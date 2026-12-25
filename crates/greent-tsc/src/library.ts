@@ -2422,7 +2422,6 @@ function __text(x: unknown): string {
   }
   //% const p = __primitive(x, "string"); if (__kind(p) !== __kind(x)) return __text(p);
   //%t if (__tagOf(x) !== "") return "[object " + __tagOf(x) + "]";
-  //%r if (__typeName(x) === "__Record") { const f = __property(x, "toString"); if (__kind(f) === 5) return __text(__callThis(f, x, [])); }
   const own = __ownText(x), name = __typeName(x);
   return typeof own === "string" ? own : own !== null ? __text(own) : __collection(x) !== "" ? "[object " + __collection(x) + "]" : "[object Object]";
 }

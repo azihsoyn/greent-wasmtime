@@ -1305,3 +1305,9 @@ fn js_extends_array_matches_node() {
 fn js_table_methods_match_node() {
     run_file("js-table-methods", "js");
 }
+
+/// `valueOf` and `toString` that objects get later.
+#[test]
+fn js_stored_values_match_node() {
+    run_file("js-stored-values", "js");
+}
