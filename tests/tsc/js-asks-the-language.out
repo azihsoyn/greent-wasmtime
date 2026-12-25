@@ -1,0 +1,18 @@
+symbol true
+view [ true, false ]
+now number
+symbols [ 1, 'Symbol(named)' ]
+hasOwn true
+own [ true, true, false ]
+tag [ '[object Array]', '[object Null]', '[object RegExp]' ]
+slice [ 2, 3 ]
+enumerable [ true, false ]
+iterator [ 'function', 'function' ]
+other [ 'bc', [ 'x' ] ]
+methods [ 3, [ 1, 2, 3 ], '1-2-3' ]
+plain [ false, true, 'function' ]
+own text [ true, true, 'function' ]
+date [ true, false, 'function' ]
+list [ true, true, 'function' ]
+class true
+typed [ 44, 2, 2, null, true ]

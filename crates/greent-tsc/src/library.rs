@@ -434,6 +434,11 @@ impl<'a> Compiler<'a> {
         Ok(ty)
     }
 
+    /// Whether it is an array for `Array.isArray`: also a match is one.
+    pub(super) fn like_array(&self, t: Ty) -> bool {
+        matches!(t, Ty::Arr(_)) || self.library_class(t, "RegExpMatchArray").is_some()
+    }
+
     /// `Array.from(...)` and `Array.isArray(x)`; `None` for anything else.
     pub(super) fn array_static(&mut self, func: &mut Func, c: &ast::CallExpr) -> R<Option<Ty>> {
         let is = |name: &str| super::is_member(&c.callee, "Array", name) && func.binding("Array").is_none();
@@ -459,10 +464,10 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 Ty::Union(u) => {
-                    let arrays: Vec<Ty> = self.members(u).into_iter().filter(|m| matches!(m, Ty::Arr(_))).collect();
+                    let arrays: Vec<Ty> = self.members(u).into_iter().filter(|m| self.like_array(*m)).collect();
                     self.test_any(func, &arrays);
                 }
-                t => func.emit(&format!("drop\ni32.const {}", (matches!(t, Ty::Arr(_)) || self.is_list(t)) as u8)),
+                t => func.emit(&format!("drop\ni32.const {}", (self.like_array(t) || self.is_list(t)) as u8)),
             }
             return Ok(Some(Ty::Bool));
         }

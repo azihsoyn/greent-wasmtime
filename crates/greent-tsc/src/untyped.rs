@@ -322,7 +322,92 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     if let Some(f) = files.first_mut() {
         f.extend(shapes);
     }
+    files.iter_mut().for_each(|f| f.visit_mut_with(&mut Later(false)));
     Added { taken: plainer.this.at, by_name: types.infer.by_name, on_values: types.infer.on_values, reflects, in_functions: in_functions || types.infer.in_functions, names }
+}
+
+/// Variables of functions that functions use before the variable has its
+/// value: `const o = { f() { return o; } }` as `let o: any; o = { ... };`. An
+/// arrow function that uses `this`, and that functions above it call, gets
+/// its variable at the start of the block.
+struct Later(bool);
+
+/// Whether a function in `s` uses the variable `name`.
+fn used_inside(s: &ast::Stmt, name: &str) -> bool {
+    struct Inside<'n>(&'n str, bool);
+    impl Visit for Inside<'_> {
+        fn visit_function(&mut self, f: &ast::Function) {
+            self.1 = self.1 || super::desugar::uses(f, self.0);
+        }
+        fn visit_arrow_expr(&mut self, f: &ast::ArrowExpr) {
+            self.1 = self.1 || super::desugar::uses(f, self.0);
+        }
+    }
+    let mut inside = Inside(name, false);
+    s.visit_with(&mut inside);
+    inside.1
+}
+
+impl Later {
+    fn list(stmts: &mut Vec<ast::Stmt>) {
+        let one = |d: ast::VarDeclarator, kind: ast::VarDeclKind| ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span: d.span, kind, decls: vec![d], ..Default::default() })));
+        let mut first = Vec::new();
+        let mut out: Vec<ast::Stmt> = Vec::with_capacity(stmts.len());
+        for s in stmts.drain(..) {
+            let ast::Stmt::Decl(ast::Decl::Var(v)) = s else {
+                out.push(s);
+                continue;
+            };
+            let late = |d: &ast::VarDeclarator| {
+                let (ast::Pat::Ident(i), Some(init)) = (&d.name, d.init.as_deref()) else { return None };
+                let name = i.id.sym.to_string();
+                match super::strip(init) {
+                    ast::Expr::Arrow(a) => {
+                        let mut this = super::objects::ThisUsed::default();
+                        a.visit_with(&mut this);
+                        (this.0 && out.iter().any(|s| super::desugar::uses(s, &name))).then_some(true)
+                    }
+                    ast::Expr::Fn(_) => None,
+                    init if super::calls_later(init, &name) => Some(false),
+                    _ => out.iter().any(|s| used_inside(s, &name)).then_some(true),
+                }
+            };
+            let found: Vec<Option<bool>> = v.decls.iter().map(late).collect();
+            let var = v.kind == ast::VarDeclKind::Var;
+            if found.iter().all(|f| f.is_none() || var && *f == Some(true)) {
+                out.push(ast::Stmt::Decl(ast::Decl::Var(v)));
+                continue;
+            }
+            for (mut d, found) in v.decls.into_iter().zip(found) {
+                let Some(early) = found.filter(|early| !var || !early) else {
+                    out.push(one(d, v.kind));
+                    continue;
+                };
+                let ast::Pat::Ident(i) = &mut d.name else { unreachable!("it has a name") };
+                i.type_ann = any(d.span);
+                let left = ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i.id.clone().into()));
+                let right = d.init.take().expect("it has a value");
+                let span = d.span;
+                let set = Box::new(ast::Expr::Assign(ast::AssignExpr { span, op: ast::AssignOp::Assign, left, right }));
+                if early { &mut first } else { &mut out }.push(one(d, if var { v.kind } else { ast::VarDeclKind::Let }));
+                out.push(ast::Stmt::Expr(ast::ExprStmt { span, expr: set }));
+            }
+        }
+        *stmts = first;
+        stmts.extend(out);
+    }
+}
+
+impl VisitMut for Later {
+    fn visit_mut_stmts(&mut self, stmts: &mut Vec<ast::Stmt>) {
+        let inside = self.0;
+        self.0 = true;
+        stmts.visit_mut_children_with(self);
+        self.0 = inside;
+        if inside {
+            Self::list(stmts);
+        }
+    }
 }
 
 /// The names of the `var`s of `stmts`, a file of JavaScript, which are at its
@@ -1568,8 +1653,14 @@ impl Plainer {
                 },
                 _ => "",
             };
+            if let ("Object", "hasOwnProperty" | "propertyIsEnumerable", ast::Expr::Member(p), Some(name)) = (of, &*member_prop(f), this, c.args.get(1)) {
+                if member_prop(p) == "prototype" && matches!(&*p.obj, ast::Expr::Ident(i) if &*i.sym == "Object" && !self.declared.contains(&*i.sym)) {
+                    let has = if member_prop(f) == "hasOwnProperty" { "__ofObject" } else { "__never" };
+                    return Some(super::this::call(has, vec![(*name.expr).clone()], c.span));
+                }
+            }
             // Of any object, also one with a method of that name.
-            if let ("Object", "hasOwnProperty", "call", [_, _]) = (of, &*member_prop(f), how, &c.args[..]) {
+            if let ("Object", "hasOwnProperty" | "propertyIsEnumerable", "call", [_, _]) = (of, &*member_prop(f), how, &c.args[..]) {
                 let on = |name: &str| ast::IdentName::new(name.into(), f.span);
                 let object = Box::new(ast::Expr::Ident(ast::Ident::new_no_ctxt("Object".into(), f.span)));
                 let has = ast::Expr::Member(ast::MemberExpr { span: f.span, obj: object, prop: ast::MemberProp::Ident(on("hasOwn")) });
@@ -1582,7 +1673,7 @@ impl Plainer {
                     let obj = Box::new(super::this::call("__arrayLike", vec![this.clone()], f.span));
                     Some(ast::Expr::Member(ast::MemberExpr { span: f.span, obj, prop: f.prop.clone() }))
                 }
-                ("Array" | "String", _) | ("Object", "hasOwnProperty") => Some(ast::Expr::Member(ast::MemberExpr { span: f.span, obj: Box::new(this.clone()), prop: f.prop.clone() })),
+                ("Array" | "String" | "RegExp" | "Map" | "Set" | "WeakMap" | "WeakSet" | "Date" | "Number" | "Promise" | "Uint8Array", _) | ("Object", "hasOwnProperty") => Some(ast::Expr::Member(ast::MemberExpr { span: f.span, obj: Box::new(this.clone()), prop: f.prop.clone() })),
                 _ => None,
             };
             if let Some(callee) = callee {
@@ -1701,7 +1792,10 @@ impl VisitMut for Plainer {
         p.visit_mut_children_with(self);
         // `f: function () {}` is the method `f() {}`, which has a `this`.
         let ast::Prop::KeyValue(kv) = p else { return };
-        if let ast::Expr::Fn(ast::FnExpr { ident: None, function }) = &mut *kv.value {
+        if let ast::Expr::Fn(ast::FnExpr { ident, function }) = &mut *kv.value {
+            if ident.as_ref().is_some_and(|i| super::desugar::uses(&**function, &i.sym)) {
+                return;
+            }
             *p = ast::Prop::Method(ast::MethodProp { key: kv.key.clone(), function: std::mem::take(function) });
         }
     }
@@ -1915,6 +2009,10 @@ impl VisitMut for Plainer {
                     }
                 }
             }
+        }
+        if super::is_member(&c.callee, "Object", "getOwnPropertySymbols") && c.args.len() == 1 && c.args[0].spread.is_none() {
+            *e = super::this::call("__symbolsOf", vec![(*c.args[0].expr).clone()], c.span);
+            return;
         }
         let ast::Callee::Expr(f) = &c.callee else { return };
         // `Object.create(null)` as `{}`.

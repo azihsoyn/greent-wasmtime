@@ -914,6 +914,23 @@ pub(super) fn changes(stmts: &Vec<ast::Stmt>, name: &str) -> bool {
 
 /// `var a = 1, B = (function () { ... })();` as a statement for each.
 fn one_by_one(s: ast::Stmt) -> Vec<ast::Stmt> {
+    // `var a = F.b = c;` as `F.b = c; var a = F.b;`.
+    if let ast::Stmt::Decl(ast::Decl::Var(v)) = &s {
+        if let [ast::VarDeclarator { name: ast::Pat::Ident(_), init: Some(init), .. }] = &v.decls[..] {
+            if let ast::Expr::Assign(a) = super::strip(init) {
+                let to = match &a.left {
+                    ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) if a.op == ast::AssignOp::Assign && m.obj.is_ident() && m.prop.is_ident() => Some(ast::Expr::Member(m.clone())),
+                    _ => None,
+                };
+                if let Some(to) = to {
+                    let first = ast::Stmt::Expr(ast::ExprStmt { span: a.span, expr: Box::new(ast::Expr::Assign(a.clone())) });
+                    let mut v = v.clone();
+                    v.decls[0].init = Some(Box::new(to));
+                    return vec![first, ast::Stmt::Decl(ast::Decl::Var(v))];
+                }
+            }
+        }
+    }
     let called = |d: &ast::VarDeclarator| match d.init.as_deref().map(super::strip) {
         Some(ast::Expr::Call(c)) => matches!(&c.callee, ast::Callee::Expr(f) if matches!(super::strip(f), ast::Expr::Fn(_) | ast::Expr::Arrow(_))),
         _ => false,

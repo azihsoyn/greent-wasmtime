@@ -218,6 +218,7 @@ fn says(s: &ast::Stmt) -> Option<(String, Says)> {
             if let Some(p) = prototype(&to) {
                 let what = match value {
                     ast::Expr::Object(o) => Says::Members(members(o)?),
+                    ast::Expr::Call(c) if super::is_member(&c.callee, "Object", "create") && matches!(&c.args[..], [a] if a.expr.is_lit()) => Says::Members(Vec::new()),
                     v => Says::Extends(created(v)?.to_string()),
                 };
                 return Some((p.to_string(), what));
@@ -265,7 +266,15 @@ fn says(s: &ast::Stmt) -> Option<(String, Says)> {
             }
             if super::is_member(&c.callee, "Object", "defineProperty") {
                 let [to, ast::Expr::Lit(ast::Lit::Str(x)), ast::Expr::Object(o)] = args[..] else { return None };
-                return Some((prototype(to)?.to_string(), Says::Members(defined(x.value.as_str()?, o)?)));
+                let mut members = defined(x.value.as_str()?, o)?;
+                if let Some(p) = prototype(to) {
+                    return Some((p.to_string(), Says::Members(members)));
+                }
+                // `Object.defineProperty(P, "x", { get() { ... } })`
+                let p = name(to)?.to_string();
+                let [ast::ClassMember::Method(m)] = &mut members[..] else { return None };
+                m.is_static = true;
+                return Some((p, Says::Static(members.remove(0), true)));
             }
             None
         }

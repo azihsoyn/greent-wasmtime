@@ -153,6 +153,46 @@ fn strict(m: &ast::Module) -> bool {
     }).any(|s| s)
 }
 
+/// `function f() { f = ...; }` as `var f = function () { f = ...; };`, before
+/// what is next to it.
+fn stored(stmts: &mut Vec<ast::Stmt>) {
+    let names: Vec<String> = stmts.iter().filter_map(plain).map(|f| f.ident.sym.to_string()).collect();
+    if names.is_empty() {
+        return;
+    }
+    let assigned = super::captures::assigned(stmts);
+    for n in names.iter().filter(|n| assigned.contains(*n)) {
+        if direct(stmts.iter()).contains(n) && super::nested::changes(stmts, n) {
+            let at = stmts.iter().rposition(|s| plain(s).is_some_and(|f| *f.ident.sym == **n)).expect("one of these");
+            let ast::Stmt::Decl(ast::Decl::Fn(f)) = stmts.remove(at) else { unreachable!() };
+            let span = f.function.span;
+            let init = Some(Box::new(ast::Expr::Fn(ast::FnExpr { ident: None, function: f.function })));
+            let decls = vec![ast::VarDeclarator { span, name: ast::Pat::Ident(f.ident.into()), init, definite: false }];
+            let at = stmts.iter().take_while(|s| matches!(s, ast::Stmt::Expr(e) if matches!(&*e.expr, ast::Expr::Lit(ast::Lit::Str(_))))).count();
+            stmts.insert(at, ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span, kind: ast::VarDeclKind::Var, decls, ..Default::default() }))));
+        }
+    }
+}
+
+struct Stored;
+
+impl VisitMut for Stored {
+    fn visit_mut_function_body(&mut self, b: &mut ast::FunctionBody) {
+        b.visit_mut_children_with(self);
+        stored(&mut b.stmts);
+    }
+}
+
+/// `stored` for a file.
+pub(super) fn functions(m: &mut ast::Module) {
+    m.visit_mut_with(&mut Stored);
+    if m.body.iter().all(|i| matches!(i, ast::ModuleItem::Stmt(_))) {
+        let mut stmts = std::mem::take(&mut m.body).into_iter().map(ast::ModuleItem::expect_stmt).collect();
+        stored(&mut stmts);
+        m.body = stmts.into_iter().map(ast::ModuleItem::Stmt).collect();
+    }
+}
+
 pub(super) fn rewrite(m: &mut ast::Module) {
     if strict(m) || m.body.iter().any(|i| matches!(i, ast::ModuleItem::ModuleDecl(_))) {
         return;

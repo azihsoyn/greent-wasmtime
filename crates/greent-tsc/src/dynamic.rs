@@ -393,6 +393,7 @@ impl<'a> Compiler<'a> {
         let element = matches!((array, &m.prop), (Ty::Arr(_), ast::MemberProp::Computed(_)));
         let absent = matches!(self.non_nullish(obj), Ty::Obj(c) if self.not_in_class(c, field(&m.prop).as_deref()));
         let rest = self.non_nullish(obj);
+        let absent = absent || matches!((rest, &m.prop), (Ty::Arr(_), ast::MemberProp::Ident(p)) if &*p.sym != "length");
         let absent = absent || matches!(rest, Ty::Fn(_)) || rest != obj && (self.record_value(rest).is_some() || self.is_typed(rest)) || matches!(rest, Ty::Union(_));
         if !(self.is_unknown(obj) || ((element || absent) && self.loose_arrays(func))) {
             return Ok(None);

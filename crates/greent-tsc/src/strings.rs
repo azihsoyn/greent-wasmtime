@@ -354,7 +354,7 @@ impl Compiler<'_> {
     fn str_arg(&mut self, func: &mut Func, a: &ast::ExprOrSpread) -> R<()> {
         match self.expr(func, &a.expr)? {
             Ty::Str => Ok(()),
-            t if self.is_unknown(t) => self.to_string(func, a.expr_span(), t),
+            t if self.is_unknown(t) || self.loose_arrays(func) => self.to_string(func, a.expr_span(), t),
             t => self.err(a.expr_span(), format!("expected a string, not {} (no conversion to string yet)", self.tn(t))),
         }
     }
@@ -434,7 +434,11 @@ impl Compiler<'_> {
         let [arg] = c.args.as_slice() else {
             return self.err(c.span, "`charCodeAt` takes 1 argument");
         };
-        match self.expr(func, &arg.expr)? {
+        let mut ty = self.expr(func, &arg.expr)?;
+        if self.is_unknown(ty) {
+            ty = self.to_number(func, arg.expr_span(), ty)?;
+        }
+        match ty {
             Ty::Int => {}
             // ToIntegerOrInfinity truncates and makes NaN 0; out of range
             // saturates, which stays out of range.

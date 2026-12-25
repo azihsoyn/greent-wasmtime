@@ -648,6 +648,9 @@ impl<'a> Compiler<'a> {
 
     /// `Object.keys(x)` and the like; `None` for anything else.
     pub(super) fn object_static(&mut self, func: &mut Func, c: &ast::CallExpr) -> R<Option<Ty>> {
+        if let Some(ty) = self.bare_instance(func, c)? {
+            return Ok(Some(ty));
+        }
         if let Some(ty) = self.reflect(func, c)? {
             return Ok(Some(ty));
         }

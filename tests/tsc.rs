@@ -1511,3 +1511,30 @@ fn js_dates_of_values_match_node() {
 fn node_crypto_matches_node() {
     run("node/crypto");
 }
+
+/// What published packages ask about the language, and its methods and
+/// classes as values.
+#[test]
+fn js_asks_the_language_matches_node() {
+    run_file("js-asks-the-language", "js");
+}
+
+/// Functions that replace themselves, and those used before their variable
+/// has a value.
+#[test]
+fn js_functions_that_change_match_node() {
+    run_file("js-functions-that-change", "js");
+}
+
+/// `Object.create(P.prototype)`, prototypes from `Object.create(null)`,
+/// accessors as Bublé and Babel write them, and properties of arrays.
+#[test]
+fn js_instances_without_constructors_match_node() {
+    run_file("js-instances-without-constructors", "js");
+}
+
+/// `module.exports = exports.default`, and an object with a `default`.
+#[test]
+fn commonjs_one_export_matches_node() {
+    run_file("commonjs/one-export", "js");
+}

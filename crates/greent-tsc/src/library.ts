@@ -3479,6 +3479,7 @@ function __any___put(x: unknown, a: unknown[]): unknown {
       __pushTo(x, v);
       return undefined;
     }
+    //%r __setNamed(x, key, a.slice(1)); return undefined;
     throw new TypeError("cannot store in " + key + " of an array of " + n);
   }
   __setNamed(x, __keyText(k), a.slice(1));
@@ -3493,7 +3494,12 @@ function __elementKey(k: unknown): number {
 function __popOf(x: any): void { x.pop(); }
 function __pushTo(x: any, v: unknown): void { x.push(v); }
 function __setMember(x: unknown, key: string, a: unknown[]): unknown { return __any___put(x, [key, a[0]]); }
+//%r // The properties with names that the program gave its arrays.
+//%r const __onLists: WeakMap<any, any> = new WeakMap<any, any>();
+//%r function __putOnList(x: any, key: string, v: unknown): void { let t = __onLists.get(x); if (t === undefined) { const o: Record<string, unknown> = {}; t = o; __onLists.set(x, o); } (t as Record<string, unknown>).__put(key, v); }
+//%r function __onList(x: any, key: string): unknown { const t = __onLists.get(x); return t === undefined ? undefined : (t as Record<string, unknown>).__get(key); }
 function __setNamed(x: unknown, key: string, a: unknown[]): unknown {
+  //%r if (__kind(x) === 6) { __putOnList(x, key, a[0]); return undefined; }
   //%p if (x instanceof __Proxy) { x.__write(key, a[0]); return undefined; }
   if (__isRecord(x)) { (x as Record<string, unknown>).__put(key, a[0]); return undefined; }
   //%c if (__kind(x) === 5 && __classStore(__classNumber(x), key, a[0])) return undefined;
@@ -3548,7 +3554,8 @@ function __indexed(x: unknown, k: unknown): unknown {
   //%l if (typeof k === "number" && x instanceof __List) { const l = x.__l; return k >= 0 && k < l.length && Math.floor(k) === k ? l[k] : undefined; }
   //%a if (typeof k === "number" && x instanceof __Typed) return k >= 0 && k < x.length && Math.floor(k) === k ? x.__num(k) : undefined;
   const key = __keyText(k);
-  return __property(x, key) ?? __methodNamed(x, key);
+  const v = __property(x, key);
+  return v === undefined ? __methodNamed(x, key) : v;
 }
 // `Object.assign(x, ...from)`.
 function __assignAny(x: unknown, from: unknown[]): unknown {
@@ -3599,6 +3606,7 @@ function __property(x: unknown, key: string): unknown {
   //%q if (own !== null && own.__has(key)) return own.__get(key);
   if (kind === 5) return key === "name" ? __functionName(x) : key === "length" ? __functionLength(x) : __classMember(__classNumber(x), key);
   if (typeof x === "string") return __isIndex(key) && __small(key) < x.length ? x.charAt(__small(key)) : undefined;
+  //%r if (kind === 6 && !__isIndex(key)) return __onList(x, key);
   if (kind === 6) return __isIndex(key) && __small(key) < __size(x) ? __valueAt(x, __small(key)) : undefined;
   const name = __typeName(x);
   if (name !== "__Record") {
@@ -5720,7 +5728,9 @@ let __symbolCount = 0;
 const __symbolsFor: Map<string, __Symbol> = new Map<string, __Symbol>();
 function __symbol(description: unknown, key?: string): __Symbol {
   // Two threads can read the same count.
-  return new __Symbol(key ?? "@@:" + ++__symbolCount + "." + Math.random(), description === undefined ? undefined : __text(description));
+  const s = new __Symbol(key ?? "@@:" + ++__symbolCount + "." + Math.random(), description === undefined ? undefined : __text(description));
+  //%e __symbolsMade.set(s.__key, s);
+  return s;
 }
 // The one symbol with this key.
 function __symbolAt(key: string, description: string): __Symbol {
@@ -5732,6 +5742,51 @@ function __symbolAt(key: string, description: string): __Symbol {
 }
 function __symbolFor(name: unknown): __Symbol { return __symbolAt("@@:for:" + __text(name), __text(name)); }
 function __symbolKeyFor(s: __Symbol): string | undefined { return s.__key.startsWith("@@:for:") ? s.description : undefined; }
+//%e // The symbols of a program that asks for those of an object.
+//%e const __symbolsMade: Map<string, __Symbol> = new Map<string, __Symbol>();
+function __symbolNamed(key: string): __Symbol {
+  //%e const made = __symbolsMade.get(key);
+  //%e if (made !== undefined) return made;
+  return new __Symbol(key, undefined);
+}
+// The symbols that are names of properties of `x`.
+function __symbolsOf(x: unknown): any {
+  const out: any[] = [];
+  if (__kind(x) === 7) {
+    const keys: string[] = [];
+    if (__isRecord(x)) keys.push(...(x as Record<string, unknown>).__all());
+    else if (__typeName(x) === "__Record") {
+      const map = __valueAt(x, 2), table = map === null ? null : __valueAt(map, 0);
+      const names = table === null ? __valueAt(x, 0) : __valueAt(table, 0), hashes = table === null ? null : __valueAt(table, 1);
+      for (let i = 0, n = __size(names); i < n; i++) {
+        const k = __valueAt(names, i), hash = table === null ? 0 : __valueAt(hashes, i);
+        if (typeof k === "string" && !(typeof hash === "number" && hash < 0)) keys.push(k);
+      }
+    }
+    else for (let i = 0, n = __size(x); i < n; i++) keys.push(__slotAt(x, i));
+    for (const k of keys) if (k.startsWith("@@:")) out.push(k.startsWith("@@:for:") ? __symbolAt(k, k.slice(7)) : __symbolNamed(k));
+  }
+  return out;
+}
+// Whether `Object.prototype` has this property.
+function __ofObject(name: unknown): boolean {
+  const k = __text(name);
+  return k === "toString" || k === "valueOf" || k === "hasOwnProperty" || k === "isPrototypeOf" || k === "propertyIsEnumerable" || k === "toLocaleString" || k === "constructor" || k === "__proto__" ||
+    k === "__defineGetter__" || k === "__defineSetter__" || k === "__lookupGetter__" || k === "__lookupSetter__";
+}
+function __never(x: unknown): boolean { return false; }
+// `typeof x.toString`, given `x.toString`.
+function __typeofCommon(x: unknown, f: unknown): string { return f === undefined && !(__typeName(x) === "__Record" && (x as Record<string, unknown>).__has("toString")) ? "function" : typeof f; }
+// Whether `x[name]` is what `Object.prototype` has: `toString` or `valueOf`.
+function __inheritsPlain(x: any, name: string): boolean {
+  const t = typeof x;
+  if (t !== "object" && t !== "function") return false;
+  if (x === null) throw new TypeError("Cannot read properties of null (reading '" + name + "')");
+  if (name === "toString" && (t === "function" || Array.isArray(x))) return false;
+  const tag = __tag(x);
+  if (tag === "[object Date]" || name === "toString" && (tag === "[object RegExp]" || tag === "[object Error]")) return false;
+  return !(name in x);
+}
 
 class RegExp {
   source: string;

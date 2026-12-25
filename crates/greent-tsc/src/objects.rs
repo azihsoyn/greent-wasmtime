@@ -1320,7 +1320,7 @@ impl<'a> Compiler<'a> {
 
 /// Whether a body uses `this`.
 #[derive(Default)]
-struct ThisUsed(bool);
+pub(super) struct ThisUsed(pub(super) bool);
 
 impl Visit for ThisUsed {
     fn visit_function(&mut self, _: &ast::Function) {}

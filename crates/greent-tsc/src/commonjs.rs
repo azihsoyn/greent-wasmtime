@@ -360,7 +360,7 @@ impl File<'_> {
             if this.0 {
                 return self.error(at, "`this` in a function in `module.exports` is not supported yet");
             }
-            self.give(at, &key, Box::new(value));
+            self.give(at, own(&key), Box::new(value));
         }
     }
 
@@ -711,6 +711,36 @@ pub(super) struct Made {
     pub(super) quiet: bool,
 }
 
+/// `exports.default = f; ... module.exports = exports.default;
+/// module.exports.default = exports.default;`, which a plugin of Babel adds, as
+/// `module.exports = f; f.default = f;`.
+fn one_export(stmts: &mut Vec<ast::Stmt>) {
+    fn stored(s: &ast::Stmt) -> Option<(ast::Expr, &ast::Expr)> {
+        let ast::Stmt::Expr(e) = s else { return None };
+        let ast::Expr::Assign(a) = &*e.expr else { return None };
+        Some((target(a)?, &a.right))
+    }
+    let is_default = |e: &ast::Expr| exported(e).is_some_and(|k| &*k.sym == "default");
+    let Some(all) = stmts.iter().position(|s| stored(s).is_some_and(|(to, v)| all_exports(&to) && is_default(v))) else { return };
+    let named = |s: &ast::Stmt| stored(s).is_some_and(|(to, v)| is_default(&to) && v.is_ident());
+    let Some(at) = stmts.iter().rposition(named) else { return };
+    let ast::Stmt::Expr(ast::ExprStmt { expr, .. }) = &mut stmts[at] else { return };
+    let ast::Expr::Assign(a) = &mut **expr else { return };
+    let (span, value) = (a.span, a.right.clone());
+    let exports = ast::MemberExpr { span, obj: Box::new(ast::Expr::Ident(ident("module", span))), prop: ast::MemberProp::Ident(ast::IdentName::new("exports".into(), span)) };
+    a.left = ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(exports));
+    let own = ast::MemberExpr { span, obj: value.clone(), prop: ast::MemberProp::Ident(ast::IdentName::new("default".into(), span)) };
+    let left = ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(own));
+    let own = ast::Expr::Assign(ast::AssignExpr { span, op: ast::AssignOp::Assign, left, right: value });
+    stmts[all] = ast::Stmt::Expr(ast::ExprStmt { span, expr: Box::new(own) });
+    // What is left stores the same again.
+    let mut n = 0;
+    stmts.retain(|s| {
+        n += 1;
+        !(n > all && stored(s).is_some_and(|(to, v)| is_default(&to) && is_default(v)))
+    });
+}
+
 /// Rewrites a file. Gives nothing if it is not one with `require` or
 /// `module.exports`.
 pub(super) fn to_modules(m: &mut ast::Module, path: &Path, entry: bool, about: &About) -> Result<Option<Made>, Fail> {
@@ -737,6 +767,7 @@ pub(super) fn to_modules(m: &mut ast::Module, path: &Path, entry: bool, about: &
         m.body = stmts.into_iter().map(ast::ModuleItem::Stmt).collect();
         return Ok(None);
     }
+    one_export(&mut stmts);
     let quiet = stmts.iter().all(quiet_stmt);
     let made = |(body, maybe)| (body, Made { maybe, quiet });
     let mut plain = stmts.clone();
