@@ -352,4 +352,7 @@ apply . wasmtime-data-drop-region.patch
 # Engine::set_dense_memories: huge pages, and the first pages of what a memory
 # grows by at once, for memories used from end to end.
 apply . wasmtime-dense-memories.patch
+# A dense memory that grows a little at a time gets its pages ahead, up to the
+# end of a huge page.
+apply . wasmtime-dense-growth.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
