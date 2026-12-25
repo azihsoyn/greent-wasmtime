@@ -240,15 +240,17 @@ jobs:
         run: |
           git submodule update --init --depth 1 vendor/wasmtime-src
           # The vendored code on main, then the measurement patch.
-          git -C vendor/wasmtime-src fetch -q --depth 1 origin 8a25da0e21eea406a60eabb938ddcbe0765d9919
-          git -C vendor/wasmtime-src checkout -q 8a25da0e21eea406a60eabb938ddcbe0765d9919
+          git -C vendor/wasmtime-src fetch -q --depth 1 origin 8f0d30c53fa355e174100925ebd6d4328ecc8511
+          git -C vendor/wasmtime-src checkout -q 8f0d30c53fa355e174100925ebd6d4328ecc8511
           git -C vendor/wasmtime-src apply ../../exp/gap-fit.patch
-          git -C vendor/wasmtime-src apply ../../exp/fit-loops.patch
 
       - name: Build the runners
         if: steps.cpu.outputs.v3 == 'true'
         run: |
           (cd exp/sg && cargo build --release --locked)
+
+      - name: Wasmer
+        run: bash exp/wasmer/setup.sh
 
       - name: Measure Sightglass
         if: steps.cpu.outputs.v3 == 'true'
@@ -257,4 +259,4 @@ jobs:
           set -o pipefail
           git clone -q https://github.com/bytecodealliance/sightglass.git "$RUNNER_TEMP/sightglass"
           git -C "$RUNNER_TEMP/sightglass" checkout -q f0d2040f4b1c521be5b763241f5c3b1146efff97
-          SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass" LAYOUTS=8 ROUNDS=9 taskset -c 1 python3 exp/table.py | tee -a "$GITHUB_STEP_SUMMARY"
+          SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass" ROUNDS=60 taskset -c 1 python3 exp/measure.py | tee -a "$GITHUB_STEP_SUMMARY"
