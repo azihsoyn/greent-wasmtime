@@ -5,7 +5,7 @@ OPT = {"default": [], "volatile": ["--disable-non-volatile-memops"], "no m0": ["
 suite = [l.strip() for l in open(SG + "default.suite") if l.strip() and l[0] != "#"]
 suite = [w for w in suite if not open(SG + w, "rb").read(8)[6] and "splay" not in w]
 code = lambda w, v: f"{T}/{suite.index(w)}-{v.replace(' ', '-')}.wasmu"
-for w in ["gcc-loops/benchmark.wasm"]:
+for w in [os.environ["PROGRAM"]]:
     for v in ("default", "volatile"):
         d = f"{T}/asm/{v}"
         os.makedirs(d)

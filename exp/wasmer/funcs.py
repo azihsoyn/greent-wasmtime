@@ -1,6 +1,6 @@
 """Kilocycles of each function of gcc-loops, on greent and on Wasmer's LLVM code (after probe.py)."""
 import collections, glob, json, os, random, re, statistics as st, subprocess
-E, T, W = os.environ, os.environ["RUNNER_TEMP"], os.environ["SIGHTGLASS"] + "/benchmarks/gcc-loops/benchmark.wasm"
+E, T, W = os.environ, os.environ["RUNNER_TEMP"], os.environ["SIGHTGLASS"] + "/benchmarks/" + os.environ["PROGRAM"]
 RUNS, PERIOD, B, data = int(E.get("RUNS", "150")), 50021, "/usr/lib/llvm-23/bin/", T + "/perf.data"
 out = lambda *c: subprocess.run(c, capture_output=True, text=True, check=True).stdout
 short = lambda n: re.sub(r"[_( ].*", "", re.sub(r".*::", "", n))
@@ -75,18 +75,20 @@ print("RAW", json.dumps({"cpu": cpu, "k": {v: dict(res[v].most_common(24)) for v
 print(f"{'':14}", *(f"{v:>9}" for v in run))
 for n, _ in (res["on"] + res["default"]).most_common(22):
     print(f"{n[:14]:14}", *(f"{res[v][n]:9.1f}" for v in run))
-# Where main and example25 spend theirs, per instruction.
-for v, code in {"on": f"{T}/on.cwasm", "default": None}.items():
-    for f in ("main", "example25"):
+# Where the hottest functions spend theirs, per instruction.
+for v, code in {"on": f"{T}/on.cwasm", "default": None, "volatile": None}.items():
+    for f, _ in res[v].most_common(3):
         if code:
-            sym = [n for n in re.findall(r"^[0-9a-f]+ <(.*)>:$", out(B + "llvm-objdump", "-d", code), re.M) if short(n) == f][0]
-            asm, at = out(B + "llvm-objdump", "-d", "--no-show-raw-insn", "--disassemble-symbols=" + sym, code), addr - off
-        else:
-            o = [o for o in glob.glob(f"{T}/asm/{v}/**/*.o", recursive=True) if short(os.path.basename(o)[:-2]) == f][0]
-            starts = [a for a, n in funcs[v] if n == os.path.basename(o)]
-            if not starts:
+            sym = [n for n in re.findall(r"^[0-9a-f]+ <(.*)>:$", out(B + "llvm-objdump", "-d", code), re.M) if short(n) == f]
+            if not sym:
                 continue
-            asm, at = out(B + "llvm-objdump", "-D", "--no-show-raw-insn", "-j", "__TEXT,wasmer_function", o), -starts[0]
-        with open(f"{T}/prof/{v}-{f}.txt", "w") as w:
+            asm, at = out(B + "llvm-objdump", "-d", "--no-show-raw-insn", "--disassemble-symbols=" + sym[0], code), addr - off
+        else:
+            hit = [(a, n) for a, n in funcs[v] if short(n) == f]
+            if not hit:
+                continue
+            o = glob.glob(f"{T}/asm/{v}/**/" + glob.escape(hit[0][1]), recursive=True)[0]
+            asm, at = out(B + "llvm-objdump", "-D", "--no-show-raw-insn", "-j", "__TEXT,wasmer_function", o), -hit[0][0]
+        with open(f"{T}/prof/{v}-{f or 'x'}.txt", "w") as w:
             for a, i in re.findall(r"^\s*([0-9a-f]+):\s*(.*)$", asm, re.M):
                 w.write(f"{hits[v][int(a, 16) - at] * PERIOD / RUNS / 1e3:7.2f} {a:>6} {i}\n")
