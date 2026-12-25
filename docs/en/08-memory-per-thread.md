@@ -127,3 +127,23 @@ Change in time on GitHub Actions runners (4 Intel, 6 AMD, 7 Neoverse N2, 3 V3):
 | Mean of 29 | −3.6% | −3.5% | −2.8% | −2.4% |
 
 dotnet-raytracer takes 0.4% longer on N2. Memory grows by up to about 2 MB.
+
+### Memories that grow a little at a time (later the same day)
+
+Most languages' allocators grow memory by 64 KB. The kernel cannot use a huge page for a range that becomes accessible piece by piece, so with the change above it still provided 4 KB pages one by one.
+
+So when a memory of 1 MB or more grows by less than 2 MB, everything up to the next 2 MB boundary is made accessible, the kernel provides its pages at once, and the part the memory has not grown over is made inaccessible again right away (`patches/wasmtime-dense-growth.patch`). The pages stay, so the kernel has none to provide until the memory reaches the boundary. Accesses past the end of the memory trap as before (`tests/dense_memory.rs`).
+
+Until that part is inaccessible again, accesses to it do not trap, so this is only for memories in which one thread runs guest code.
+
+Change in time from the change above (1 Intel, 9 AMD, 9 N2, 1 V3 runners):
+
+| Program | Intel | AMD | N2 | V3 |
+| --- | --- | --- | --- | --- |
+| rust-protobuf | −16.4% | −24.1% | −20.7% | −18.0% |
+| rust-json | −13.1% | −23.6% | −16.9% | −11.9% |
+| rust-wasmprinter | −3.7% | −9.0% | −5.6% | −4.5% |
+| intgemm-simd | −3.7% | −8.3% | −3.8% | −2.3% |
+| Mean of 29 | −1.3% | −2.2% | −1.6% | −1.2% |
+
+Memory grows by up to about 3 MB. Getting pages ahead from the first growth on cost small programs about 4 MB and made dotnet-raytracer 1.4% slower on Intel, hence the 1 MB.
