@@ -1,0 +1,75 @@
+diff --git a/crates/wasmtime/src/runtime/vm/memory/mmap.rs b/crates/wasmtime/src/runtime/vm/memory/mmap.rs
+index 2cf6f460..f76f85a1 100644
+--- a/crates/wasmtime/src/runtime/vm/memory/mmap.rs
++++ b/crates/wasmtime/src/runtime/vm/memory/mmap.rs
+@@ -53,6 +53,11 @@ pub struct MmapMemory {
+     offset_guard_size: HostAlignedByteCount,
+ }
+ 
++#[cfg(target_os = "linux")]
++fn setting(name: &str) -> usize {
++    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(0)
++}
++
+ impl MmapMemory {
+     /// Create a new linear memory instance with specified minimum and maximum
+     /// number of wasm pages.
+@@ -122,6 +127,18 @@ impl MmapMemory {
+             }
+         }
+ 
++        #[cfg(target_os = "linux")]
++        if setting("GREENT_HUGE") > 0 {
++            // SAFETY: only advice about memory this function just reserved.
++            let _ = unsafe {
++                rustix::mm::madvise(
++                    mmap.as_non_null().as_ptr().cast(),
++                    mmap.len_aligned().byte_count(),
++                    rustix::mm::Advice::LinuxHugepage,
++                )
++            };
++        }
++
+         Ok(Self {
+             mmap: try_new::<Arc<_>>(mmap)?,
+             len: minimum,
+@@ -142,6 +159,31 @@ impl MmapMemory {
+         accessible
+     }
+ 
++    /// Have the kernel provide the pages of memory that just became accessible in
++    /// one call, at most `GREENT_GROW_POPULATE` KiB of them.
++    fn populate(&self, start: usize, len: usize) {
++        #[cfg(target_os = "linux")]
++        {
++            let len = len.min(setting("GREENT_GROW_POPULATE") * 1024);
++            if len > 0 {
++                // SAFETY: the range is accessible, and populating keeps what it holds.
++                let _ = unsafe {
++                    rustix::mm::madvise(
++                        self.mmap
++                            .as_non_null()
++                            .as_ptr()
++                            .add(self.pre_guard_size.byte_count() + start)
++                            .cast(),
++                        len,
++                        rustix::mm::Advice::LinuxPopulateWrite,
++                    )
++                };
++            }
++        }
++        #[cfg(not(target_os = "linux"))]
++        let _ = (start, len);
++    }
++
+     /// Get the amount to which this memory can grow.
+     fn current_capacity(&self) -> HostAlignedByteCount {
+         let mmap_len = self.mmap.len_aligned();
+@@ -231,6 +273,7 @@ unsafe impl LinearMemory for MmapMemory {
+                         difference,
+                     )?;
+                 }
++                self.populate(self.accessible().byte_count(), difference.byte_count());
+             }
+         }
+ 
