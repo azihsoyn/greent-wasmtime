@@ -157,15 +157,8 @@ jobs:
           export SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass"
           mkdir -p "$RUNNER_TEMP/prof"
           lscpu | grep 'Model name' | tee "$RUNNER_TEMP/prof/cpu.txt"
-          # The programs where Wasmer takes less time on x86_64.
-          for w in rust-protobuf/benchmark tinygo/tinygo-regex; do
-            n="${w//\//-}"
-            OUT="$RUNNER_TEMP/prof/$n" RUNS=60 PERF_EVENT="-F 20000 -e cpu-clock:u" taskset -c 1 python3 exp/prof.py "$w.wasm" | tee "$RUNNER_TEMP/prof/$n.log"
-            mkdir -p "$RUNNER_TEMP/prof/wasmer/$n"
-            "$WASMER/bin/wasmer" compile --llvm --disable-non-volatile-memops --compiler-debug-dir "$RUNNER_TEMP/prof/wasmer/$n" \
-              "$SIGHTGLASS/benchmarks/$w.wasm" -o "$RUNNER_TEMP/x.wasmu"
-          done
-          tar czf "$RUNNER_TEMP/prof/wasmer.tar" -C "$RUNNER_TEMP/prof" wasmer
+          # Whether rust-protobuf loses time to Wasmer in the kernel, outside of its code.
+          taskset -c 1 python3 exp/usage.py noop/benchmark.wasm rust-protobuf/benchmark.wasm hashset/benchmark.wasm rust-json/benchmark.wasm tinygo/tinygo-regex.wasm | tee "$RUNNER_TEMP/prof/usage.log"
 
       - if: steps.cpu.outputs.v3 == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
