@@ -229,6 +229,8 @@ impl Visit for Tables {
 struct Lists {
     arrays: HashSet<String>,
     stored: HashSet<String>,
+    /// `Object.assign([], ...)`
+    assigned: bool,
 }
 
 fn plain(e: &ast::Expr) -> &ast::Expr {
@@ -249,18 +251,29 @@ fn last_name(e: &ast::Expr) -> Option<String> {
 
 impl Lists {
     fn given(&mut self, name: Option<String>, value: &ast::Expr) {
-        let array = match plain(value) {
-            ast::Expr::Array(_) => true,
-            ast::Expr::New(n) => matches!(&*n.callee, ast::Expr::Ident(i) if &*i.sym == "Array"),
-            _ => false,
-        };
-        if array {
+        if closed(value) {
             self.arrays.extend(name);
         }
     }
 }
 
+/// Whether `e` makes an array, or an object of the language that has no place
+/// for more properties.
+fn closed(e: &ast::Expr) -> bool {
+    match plain(e) {
+        ast::Expr::Array(_) | ast::Expr::Lit(ast::Lit::Regex(_)) => true,
+        ast::Expr::New(n) => matches!(&*n.callee, ast::Expr::Ident(i) if matches!(&*i.sym, "Array" | "RegExp" | "Map" | "Set" | "Promise" | "Date")),
+        _ => false,
+    }
+}
+
 impl Visit for Lists {
+    fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        if let (true, Some(to)) = (super::is_member(&c.callee, "Object", "assign"), c.args.first()) {
+            self.assigned |= closed(&to.expr);
+        }
+        c.visit_children_with(self);
+    }
     fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
         if let (ast::Pat::Ident(i), Some(init)) = (&d.name, &d.init) {
             self.given(Some(i.id.sym.to_string()), init);
@@ -287,7 +300,7 @@ impl Visit for Lists {
 pub(super) fn on_lists(files: &[Vec<ast::Stmt>]) -> bool {
     let mut found = Lists::default();
     files.iter().for_each(|f| f.visit_with(&mut found));
-    found.stored.iter().any(|n| found.arrays.contains(n))
+    found.assigned || found.stored.iter().any(|n| found.arrays.contains(n))
 }
 
 /// Variables that start below 0, and the names in the indices that something

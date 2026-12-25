@@ -286,10 +286,113 @@ impl Spread {
                 s => out.push(s),
             }
         }
+        let functions = nested::direct(out.iter().filter(|s| matches!(s, ast::Stmt::Decl(ast::Decl::Fn(_)))));
+        let mut out: Vec<ast::Stmt> = out.into_iter().flat_map(prototype_first).flat_map(|s| statics_first(s, &functions)).collect();
         self.aliases(&mut out);
-        let out = unrolled(out);
+        let out = unrolled(plain_literals(out));
         *stmts = self.members(out);
     }
+}
+
+/// The function `P` and the object in `P.prototype = { ... }`.
+fn whole(e: &ast::Expr) -> Option<(&ast::AssignExpr, &ast::ObjectLit)> {
+    let ast::Expr::Assign(a) = strip(e) else { return None };
+    let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left else { return None };
+    prototype(&ast::Expr::Member(m.clone())).filter(|_| a.op == ast::AssignOp::Assign)?;
+    Some((a, strip(&a.right).as_object()?))
+}
+
+/// `var P = F.prototype = { ... };` as `F.prototype = { ... }; var P =
+/// F.prototype;`.
+fn prototype_first(s: ast::Stmt) -> Vec<ast::Stmt> {
+    let ast::Stmt::Decl(ast::Decl::Var(v)) = &s else { return vec![s] };
+    if !v.decls.iter().any(|d| d.init.as_deref().is_some_and(|e| whole(e).is_some())) {
+        return vec![s];
+    }
+    let mut out = Vec::new();
+    for d in &v.decls {
+        let mut d = d.clone();
+        if let Some((a, _)) = d.init.as_deref().and_then(whole) {
+            let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left else { unreachable!("it is one") };
+            let to = ast::Expr::Member(m.clone());
+            out.push(statement(ast::Expr::Assign(a.clone())));
+            d.init = Some(Box::new(to));
+        }
+        out.push(ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span: d.span, kind: v.kind, decls: vec![d], ..Default::default() }))));
+    }
+    out
+}
+
+/// `F.a = F.b = function () {}` as `F.b = function () {}; F.a = F.b;`, for a
+/// function `F` of the same list.
+fn statics_first(s: ast::Stmt, functions: &HashSet<String>) -> Vec<ast::Stmt> {
+    let ast::Stmt::Expr(e) = &s else { return vec![s] };
+    let (mut targets, mut value) = (Vec::new(), strip(&e.expr));
+    while let ast::Expr::Assign(a) = value {
+        let own = |t: &ast::Expr| member(t).is_some_and(|(of, x)| x != "prototype" && matches!(of, ast::Expr::Ident(i) if functions.contains(&*i.sym)));
+        let Some(t) = target(a).filter(own) else { return vec![s] };
+        targets.push(t);
+        value = strip(&a.right);
+    }
+    if targets.len() < 2 || !matches!(value, ast::Expr::Fn(_)) {
+        return vec![s];
+    }
+    let set = |t: &ast::Expr, right: ast::Expr| {
+        let ast::Expr::Member(m) = t.clone() else { unreachable!("it is one") };
+        let left = ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m));
+        statement(ast::Expr::Assign(ast::AssignExpr { span: e.span, op: ast::AssignOp::Assign, left, right: Box::new(right) }))
+    };
+    let first = targets.pop().expect("there are two");
+    let mut out = vec![set(&first, value.clone())];
+    out.extend(targets.iter().rev().map(|t| set(t, first.clone())));
+    out
+}
+
+/// `P.prototype = { m() {}, x: 1 }` as `P.prototype = { m() {} };
+/// P.prototype.x = 1;`. A `null` whose name gets something later goes.
+fn plain_literals(stmts: Vec<ast::Stmt>) -> Vec<ast::Stmt> {
+    let of = |s: &ast::Stmt| if let ast::Stmt::Expr(e) = s { whole(&e.expr).map(|(a, o)| (a.clone(), o.clone())) } else { None };
+    if !stmts.iter().any(|s| of(s).is_some()) {
+        return stmts;
+    }
+    let mut stored = HashSet::new();
+    for s in &stmts {
+        if let ast::Stmt::Expr(e) = s {
+            let mut e = strip(&e.expr);
+            while let ast::Expr::Assign(a) = e {
+                stored.extend(target(a).as_ref().and_then(property).map(|(p, x)| (p.to_string(), x.to_string())));
+                e = strip(&a.right);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for s in stmts {
+        let Some((mut a, mut o)) = of(&s) else {
+            out.push(s);
+            continue;
+        };
+        let to = target(&a).expect("it is one");
+        let class = prototype(&to).expect("it is one").to_string();
+        let mut more = Vec::new();
+        o.props.retain(|p| {
+            let ast::PropOrSpread::Prop(p) = p else { return true };
+            let ast::Prop::KeyValue(kv) = &**p else { return true };
+            let ast::PropName::Ident(k) = &kv.key else { return true };
+            if &*k.sym == "constructor" || matches!(&*kv.value, ast::Expr::Fn(_)) {
+                return true;
+            }
+            if !matches!(&*kv.value, ast::Expr::Lit(ast::Lit::Null(_))) || !stored.contains(&(class.clone(), k.sym.to_string())) {
+                let m = ast::MemberExpr { span: k.span, obj: Box::new(to.clone()), prop: ast::MemberProp::Ident(k.clone()) };
+                let left = ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m));
+                more.push(statement(ast::Expr::Assign(ast::AssignExpr { span: k.span, op: ast::AssignOp::Assign, left, right: kv.value.clone() })));
+            }
+            false
+        });
+        a.right = Box::new(ast::Expr::Object(o));
+        out.push(statement(ast::Expr::Assign(a)));
+        out.append(&mut more);
+    }
+    out
 }
 
 /// The text of `e`, given those of variables.

@@ -1,0 +1,8 @@
+<7> <1> 20
+8@7 3@7 undefined undefined
+function 2
+/^a$/i { _glob: 'a' } a true [ '_glob' ]
+[ 1, links: { a: 1 } ] [ '0', 'links' ] true [1]
+0
+links
+true 3 36

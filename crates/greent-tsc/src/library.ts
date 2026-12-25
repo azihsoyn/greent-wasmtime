@@ -2516,6 +2516,8 @@ class __Inspector {
   object(x: unknown, kind: number, level: number): string {
     const name = __typeName(x), size = __size(x), out: string[] = [];
     let open = "{", close = "}", base = "", isArray = false, numbers = true, more = false;
+    //%r const named = __onLists.get(x) as Record<string, unknown> | undefined, none: string[] = [], onX: string[] = named === undefined ? none : named.__keys();
+    //%r if (name === "RegExp" && onX.length > 0 && level <= this.most) return __text(x) + " " + this.value(named, level);
     if (name === "RegExp") return __text(x);
     if (name === "Date") return __text(__ownJson(x) ?? "Invalid Date");
     //%u if (x instanceof URL || x instanceof URLSearchParams) return this.url(x, level);
@@ -2596,6 +2598,7 @@ class __Inspector {
     let table: unknown = null, items: unknown = null, hashes: unknown = null;
     const collection = kind === 7 ? __collection(x) : "";
     if (kind === 6) {
+      //%r if (onX.length === 0)
       if (size === 0) return "[]";
       open = "[";
       close = "]";
@@ -2634,6 +2637,7 @@ class __Inspector {
         out.push(this.value(v, level + 1));
       }
       if (size > 100) { more = true; out.push(this.rest(size - 100)); }
+      //%r for (const k of onX) { numbers = false; out.push((__isIndex(k.slice(1)) && k.startsWith("-") ? "'" + k + "'" : this.key(k)) + ": " + this.value(__onList(x, k), level + 1)); }
     } else if (table !== null) {
       const keys = __valueAt(table, 0), n = __size(keys);
       let left = 0;
@@ -3111,11 +3115,13 @@ function __keysOf(x: unknown): string[] {
   }
   if (__typeName(x) === "__Record") return __pairs(x).map(p => p[0]);
   //%a if (x instanceof __Typed) x = __ownItems(x);
-  const out: string[] = [], n = __size(x), isArray = __kind(x) === 6;
+  const out: string[] = [], n = __typeName(x) === "RegExp" ? 0 : __size(x), isArray = __kind(x) === 6;
   for (let i = 0; i < n; i++) {
     const key = isArray ? "" + i : __keyAt(x, i);
     if (key !== "") out.push(key);
   }
+  //%r const named = __onLists.get(x);
+  //%r if (named !== undefined) for (const k of (named as Record<string, unknown>).__keys()) out.push(k);
   //%l if (x instanceof __List) { const at = out.indexOf("__l"); if (at >= 0) out.splice(at, 1); for (let i = 0; i < x.__l.length; i++) out.push("" + i); }
   //%g const grown = __moreOf(x);
   //%g if (grown !== undefined) for (const k of grown.__keys()) out.push(k);
@@ -3130,6 +3136,8 @@ function __hasKey(x: unknown, key: string): boolean {
   //%p if (x instanceof __Proxy) return __hasKey(x.__t, key);
   if (__isRecord(x)) return (x as Record<string, unknown>).__has(key);
   if (key === "length" && (typeof x === "string" || __kind(x) === 6)) return true;
+  //%r const named = __onLists.get(x);
+  //%r if (named !== undefined && (named as Record<string, unknown>).__has(key)) return true;
   if (typeof x === "string") return __isIndex(key) && __small(key) < x.length;
   // Those that `Object.keys` does not give.
   if (x instanceof Error && (key === "message" || key === "name" || (key === "cause" && x.cause !== undefined))) return true;
@@ -3181,6 +3189,8 @@ function __Object_assign<V>(to: Record<string, V>, ...from: Record<string, V>[])
   return to;
 }
 
+// A function that makes a class, called again (`factories.rs`).
+function __noOtherClass(name: string): any { throw new Error("a class cannot be made here yet: " + name); }
 // `new Function(text)`: there is no compiler in the program.
 function __noFunction(...a: unknown[]): any { throw new Error("a function cannot be made from a text here"); }
 // `Object.prototype` as a value, to compare what it has with what others
@@ -3519,6 +3529,7 @@ function __popOf(x: any): void { x.pop(); }
 function __pushTo(x: any, v: unknown): void { x.push(v); }
 function __setMember(x: unknown, key: string, a: unknown[]): unknown { return __any___put(x, [key, a[0]]); }
 //%r // The properties with names that the program gave its arrays.
+//%r function __opaque(x: unknown): boolean { const name = __typeName(x); return name === "RegExp" || name === "Map" || name === "Set" || name === "Promise" || name === "Date"; }
 //%r const __onLists: WeakMap<any, any> = new WeakMap<any, any>();
 //%r function __putOnList(x: any, key: string, v: unknown): void { let t = __onLists.get(x); if (t === undefined) { const o: Record<string, unknown> = {}; t = o; __onLists.set(x, o); } (t as Record<string, unknown>).__put(key, v); }
 //%r function __onList(x: any, key: string): unknown { const t = __onLists.get(x); return t === undefined ? undefined : (t as Record<string, unknown>).__get(key); }
@@ -3545,6 +3556,7 @@ function __setNamed(x: unknown, key: string, a: unknown[]): unknown {
     //%g   if (__tablePut(more === undefined ? __valueAt(x, table) as Record<string, unknown> : more as Record<string, unknown>, key, a[0])) return undefined;
     //%g }
   }
+  //%r if (__opaque(x)) { __putOnList(x, key, a[0]); return undefined; }
   throw new TypeError("cannot add property " + key + ": the object has only those of its type");
 }
 //%g // The properties that an object has besides those of its class.
@@ -3647,6 +3659,7 @@ function __property(x: unknown, key: string): unknown {
       const items = name === "RegExpMatchArray" || name === "RegExpIndicesArray" ? __fieldOf(x, "items") : __ownItems(x);
       if (__kind(items) === 6) return key === "length" ? __size(items) : __small(key) < __size(items) ? __valueAt(items, __small(key)) : undefined;
     }
+    //%r if (__opaque(x) && __fieldOf(x, key) === undefined) return __onList(x, key);
     //%g const more = __fieldOf(x, key) === undefined ? __moreOf(x) : undefined;
     //%g if (more !== undefined) return __tableGet(more, key);
     return __fieldOf(x, key);
