@@ -28,6 +28,14 @@ fn insns() -> u64 {
     C[N.fetch_add(1, SeqCst).min(1)].store(t, SeqCst);
     t
 }
+// SG_USAGE: page faults and microseconds in the kernel so far, on stderr.
+fn usage() {
+    if std::env::var_os("SG_USAGE").is_some() {
+        // SAFETY: getrusage fills in the zeroed struct.
+        let u = unsafe { let mut u: libc::rusage = std::mem::zeroed(); libc::getrusage(libc::RUSAGE_SELF, &mut u); u };
+        eprintln!("USAGE {} {}", u.ru_minflt, u.ru_stime.tv_sec as i64 * 1_000_000 + u.ru_stime.tv_usec as i64);
+    }
+}
 // perf stat --control: count only between bench.start and bench.end.
 fn perf(cmd: &str) {
     use std::{fs::File, io::{Read, Write}, sync::OnceLock};
@@ -100,8 +108,8 @@ fn main() -> Result<()> {
             if std::env::var_os("SG_BASE").is_some() { let r = m.image_range(); eprintln!("BASE {} {}", r.start as usize, r.end as usize); }
             let mut l: Linker<WasiP1Ctx> = Linker::new(&e);
             p1::add_to_linker_sync(&mut l, |c| c)?;
-            l.func_wrap("bench", "start", || { perf("enable\n"); T[0].store(insns(), SeqCst) })?;
-            l.func_wrap("bench", "end", || { T[1].store(insns(), SeqCst); perf("disable\n") })?;
+            l.func_wrap("bench", "start", || { usage(); perf("enable\n"); T[0].store(insns(), SeqCst) })?;
+            l.func_wrap("bench", "end", || { T[1].store(insns(), SeqCst); perf("disable\n"); usage() })?;
             let mut s = Store::new(&e, b.build_p1());
             l.instantiate(&mut s, &m).and_then(|i| {
                 let start = i.get_typed_func::<(), ()>(&mut s, "_start")?;
