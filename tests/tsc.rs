@@ -178,6 +178,12 @@ fn var_matches_node() {
     run("var");
 }
 
+/// A `var` in a closure with the name of one outside.
+#[test]
+fn inner_var_matches_node() {
+    run("inner-var");
+}
+
 /// `undefined`, `??`, `||` and `&&` as values, and optional chaining.
 #[test]
 fn undefined_matches_node() {
