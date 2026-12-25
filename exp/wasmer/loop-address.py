@@ -18,14 +18,14 @@ def once(cmd, env):
     return p.returncode, o, u.ru_minflt, u.ru_maxrss, u.ru_utime + u.ru_stime
 
 
-for w in ["gcc-loops/benchmark.wasm", "intgemm-simd/benchmark.wasm", "dotnet-raytracer/dotnet-raytracer.wasm", "starlingmonkey/starlingmonkey-markdown.wasm"]:
+for w in [l.strip() for l in open(SG + "default.suite") if l.strip() and l[0] != "#"]:
     code, m = tmp + "/code", tmp + "/code.wasmu"
     runs = {}
     for v in V:
         c = code + v.replace(" ", "-")
         subprocess.run([G, SG + w], env={**E, **CPU, **V[v], "COMPILE_TO": c}, capture_output=True, check=True)
         runs[v] = ([G, SG + w], {**V[v], "CWASM": c}, 1)
-    for name, flags in {"wasmer": ["--disable-non-volatile-memops"], "wasmer default": []}.items():
+    for name, flags in ({"wasmer": ["--disable-non-volatile-memops"], "wasmer default": []} if "gcc-loops" in w else {}).items():
         n = m.replace("code", name.replace(" ", "-"))
         run = ([W + "/run", SG + w, n], {}, 0)
         if not subprocess.run([W + "/bin/wasmer", "compile", "--llvm", *flags, SG + w, "-o", n], capture_output=True).returncode:
