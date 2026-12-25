@@ -11,6 +11,10 @@
 //! threads on one descriptor, one that got `WouldBlock` but had not started to
 //! wait when the edge came is not woken by it.
 //!
+//! Each registration has its own key. The reactor thread may have taken an edge
+//! from the kernel, but not handled it yet, when the descriptor closes and a new
+//! one gets its number; by the key it drops such an edge.
+//!
 //! The waiters are kept in shards by descriptor, each with its own lock, so
 //! the workers and the reactor thread do not queue on one lock.
 
@@ -20,6 +24,7 @@ use std::io;
 use std::os::fd::{BorrowedFd, RawFd};
 use std::pin::Pin;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::task::{Context, Poll, Waker};
 
 use parking_lot::Mutex;
@@ -27,6 +32,8 @@ use polling::{Event, Events, PollMode, Poller};
 
 #[derive(Default)]
 struct Waiters {
+    /// The key of this registration.
+    key: usize,
     readers: Vec<Waker>,
     writers: Vec<Waker>,
     /// An edge came while nobody waited on that side.
@@ -46,6 +53,8 @@ struct Reactor {
     /// Registered descriptors, with the green threads waiting on them, in
     /// shards by descriptor.
     fds: [Mutex<HashMap<RawFd, Waiters>>; SHARDS],
+    /// Registrations so far, which makes their keys differ.
+    registrations: AtomicU32,
 }
 
 static REACTOR: OnceLock<&'static Reactor> = OnceLock::new();
@@ -55,14 +64,21 @@ fn reactor() -> &'static Reactor {
         let r: &'static Reactor = Box::leak(Box::new(Reactor {
             poller: Poller::new().expect("create poller"),
             fds: std::array::from_fn(|_| Mutex::default()),
+            registrations: AtomicU32::new(0),
         }));
         std::thread::Builder::new().name("greent-wasi-reactor".into()).spawn(move || r.run()).expect("spawn reactor");
         r
     })
 }
 
-fn interest(fd: RawFd, write: bool) -> Event {
-    if write { Event::all(fd as usize) } else { Event::readable(fd as usize) }
+/// The descriptor in the low half, the number of the registration in the high one.
+fn key(fd: RawFd, registration: u32) -> usize {
+    const { assert!(usize::BITS == 64) };
+    (registration as usize) << 32 | fd as usize
+}
+
+fn interest(key: usize, write: bool) -> Event {
+    if write { Event::all(key) } else { Event::readable(key) }
 }
 
 enum Wait {
@@ -90,9 +106,9 @@ impl Reactor {
                 continue;
             }
             for ev in events.iter() {
-                let fd = ev.key as RawFd;
+                let fd = ev.key as u32 as RawFd;
                 let mut fds = self.shard(fd).lock();
-                let Some(w) = fds.get_mut(&fd) else { continue };
+                let Some(w) = fds.get_mut(&fd).filter(|w| w.key == ev.key) else { continue };
                 // Hang-ups and errors arrive as readable and/or writable; waking both
                 // sides lets each waiter retry and see the error itself.
                 let err = ev.is_err().unwrap_or(false);
@@ -119,17 +135,18 @@ impl Reactor {
         let w = match fds.get_mut(&fd) {
             Some(w) => w,
             None => {
+                let key = key(fd, self.registrations.fetch_add(1, Ordering::Relaxed));
                 // SAFETY: the owner calls `forget` before closing the descriptor.
-                if unsafe { self.poller.add_with_mode(fd, interest(fd, write), PollMode::Edge) }.is_err() {
+                if unsafe { self.poller.add_with_mode(fd, interest(key, write), PollMode::Edge) }.is_err() {
                     return Wait::Unpollable;
                 }
-                fds.entry(fd).or_insert(Waiters { write_interest: write, ..Waiters::default() })
+                fds.entry(fd).or_insert(Waiters { key, write_interest: write, ..Waiters::default() })
             }
         };
         if write && !w.write_interest {
             // SAFETY: as above.
             let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
-            if self.poller.modify_with_mode(borrowed, interest(fd, true), PollMode::Edge).is_err() {
+            if self.poller.modify_with_mode(borrowed, interest(w.key, true), PollMode::Edge).is_err() {
                 return Wait::Unpollable;
             }
             w.write_interest = true;
@@ -313,6 +330,27 @@ mod tests {
         std::thread::sleep(NOT_YET);
         assert!(wait(fd, false, SOON));
         forget(fd);
+    }
+
+    /// The reactor may have taken an edge from the kernel, but not handled it,
+    /// when the descriptor closes and a new one gets its number.
+    #[test]
+    fn an_edge_of_a_closed_descriptor_does_not_reach_the_next_one() {
+        let mut reused = 0;
+        for i in 0..20_000 {
+            let (a, mut b) = pair();
+            let fd = a.as_raw_fd();
+            assert!(!wait(fd, false, Duration::ZERO), "round {i}: nothing to read yet");
+            b.write_all(b"x").unwrap();
+            forget(fd);
+            drop(a);
+            let (a, _b) = pair();
+            reused += u32::from(a.as_raw_fd() == fd);
+            let woken = wait(a.as_raw_fd(), false, Duration::from_micros(20));
+            assert!(!woken, "round {i}: an edge of the closed one");
+            forget(a.as_raw_fd());
+        }
+        assert!(reused > 0, "no descriptor number was used again");
     }
 
     #[test]
