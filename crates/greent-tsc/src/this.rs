@@ -4,7 +4,7 @@
 //! `const %this = __takeThis()`. Methods of an object literal know their
 //! object, and are only rewritten if they can become methods of another.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use swc_common::{BytePos, Span};
 use swc_ecma_ast as ast;
@@ -19,6 +19,8 @@ pub(super) const AROUND: Span = Span { lo: BytePos(u32::MAX - 9), hi: BytePos(u3
 
 const NAME: &str = "%this";
 
+pub(super) type Stored = HashMap<String, HashSet<Option<String>>>;
+
 /// What a program does with methods.
 #[derive(Default)]
 struct Uses {
@@ -31,6 +33,9 @@ struct Uses {
     /// Whether it goes through the keys of objects, which can copy any of
     /// them.
     keys: bool,
+    /// The names that are stored in properties of a variable, with `None` for
+    /// those that are computed.
+    stored: Stored,
     /// Functions that are declared, with and without a `this`.
     with: HashSet<String>,
     without: HashSet<String>,
@@ -71,6 +76,17 @@ impl Visit for Uses {
     fn visit_simple_assign_target(&mut self, t: &ast::SimpleAssignTarget) {
         match t {
             ast::SimpleAssignTarget::Member(m) => {
+                if let ast::Expr::Ident(i) = super::strip(&m.obj) {
+                    let key = match &m.prop {
+                        ast::MemberProp::Ident(p) => Some(p.sym.to_string()),
+                        ast::MemberProp::Computed(c) => match &*c.expr {
+                            ast::Expr::Lit(ast::Lit::Str(s)) => Some(s.value.to_string_lossy().into_owned()),
+                            _ => None,
+                        },
+                        ast::MemberProp::PrivateName(_) => None,
+                    };
+                    self.stored.entry(i.sym.to_string()).or_default().insert(key);
+                }
                 m.obj.visit_with(self);
                 if let ast::MemberProp::Computed(c) = &m.prop {
                     c.visit_with(self);
@@ -122,11 +138,60 @@ impl Visit for Found {
     fn visit_class(&mut self, _: &ast::Class) {}
 }
 
+/// The names `x` in `this.x`, but not in functions inside.
+#[derive(Default)]
+struct OfThis(HashSet<String>);
+
+impl Visit for OfThis {
+    fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
+        if let (ast::Expr::This(_), ast::MemberProp::Ident(p)) = (&*m.obj, &m.prop) {
+            self.0.insert(p.sym.to_string());
+        }
+        m.visit_children_with(self);
+    }
+    fn visit_function(&mut self, _: &ast::Function) {}
+    fn visit_class(&mut self, _: &ast::Class) {}
+}
+
+/// Whether an object literal, the value of `name` if it has one, has methods
+/// with a `this` and gets properties that are not written in it.
+pub(super) fn grows(o: &ast::ObjectLit, stored: Option<&HashSet<Option<String>>>) -> bool {
+    let mut own = HashSet::new();
+    let mut used = OfThis::default();
+    let mut methods = false;
+    for p in &o.props {
+        let ast::PropOrSpread::Prop(p) = p else { return false };
+        let (key, body) = match &**p {
+            ast::Prop::Shorthand(i) => (Some(i.sym.to_string()), None),
+            ast::Prop::KeyValue(kv) => (super::objects::prop_name(&kv.key), if let ast::Expr::Fn(f) = &*kv.value { f.function.body.as_ref() } else { None }),
+            ast::Prop::Method(m) => (super::objects::prop_name(&m.key), m.function.body.as_ref()),
+            ast::Prop::Getter(g) => (super::objects::prop_name(&g.key), g.function.body.as_ref()),
+            ast::Prop::Setter(s) => (super::objects::prop_name(&s.key), s.function.body.as_ref()),
+            ast::Prop::Assign(_) => return false,
+        };
+        // Symbols are no names that could be missing.
+        own.extend(key);
+        if let Some(b) = body {
+            let mut found = Found(false);
+            b.visit_with(&mut found);
+            methods |= found.0;
+            b.visit_with(&mut used);
+        }
+    }
+    methods && (used.0.iter().any(|x| !own.contains(x)) || stored.is_some_and(|s| s.iter().any(|x| x.as_ref().is_none_or(|x| !own.contains(x)))))
+}
+
 fn takes(f: &ast::Function) -> bool {
     let mut found = Found(false);
     f.body.visit_with(&mut found);
-    // The body of a generator only starts at its first `next()`.
-    found.0 && !f.is_generator
+    found.0
+}
+
+/// What a program stores in properties of its variables.
+pub(super) fn stored(files: &[Vec<ast::Stmt>]) -> Stored {
+    let mut uses = Uses::default();
+    files.iter().for_each(|f| f.visit_with(&mut uses));
+    uses.stored
 }
 
 struct Named;
@@ -166,6 +231,18 @@ impl Taken {
         self.at.insert(span.lo.0);
         let Some(body) = &mut f.body else { return };
         body.stmts.visit_mut_with(&mut Named);
+        if f.is_generator {
+            // Its body only starts at its first `next()`, so another one
+            // around it takes the `this`.
+            let stmts = std::mem::take(&mut body.stmts);
+            let body_of = ast::FunctionBody { stmts, ..body.clone() };
+            let inner = ast::Function { span, params: Vec::new(), body: Some(body_of), is_generator: true, is_async: f.is_async, ..Default::default() };
+            let callee = ast::Callee::Expr(Box::new(ast::Expr::Fn(ast::FnExpr { ident: None, function: Box::new(inner) })));
+            let made = ast::Expr::Call(ast::CallExpr { span, callee, ..Default::default() });
+            body.stmts.push(ast::Stmt::Return(ast::ReturnStmt { span, arg: Some(Box::new(made)) }));
+            f.is_generator = false;
+            f.is_async = false;
+        }
         let name = ast::Pat::Ident(ast::Ident::new_no_ctxt(NAME.into(), span).into());
         let d = ast::VarDeclarator { span, name, init: Some(Box::new(call("__takeThis", Vec::new(), span))), definite: false };
         let v = ast::VarDecl { span, kind: ast::VarDeclKind::Const, decls: vec![d], ..Default::default() };
@@ -182,6 +259,7 @@ impl Taken {
         // With such a key it is a table, not an object of a class.
         let computed = |p: &ast::PropOrSpread| matches!(p, ast::PropOrSpread::Prop(p) if matches!(&**p, ast::Prop::KeyValue(kv) if matches!(&kv.key, ast::PropName::Computed(k) if !matches!(&*k.expr, ast::Expr::Lit(_) | ast::Expr::Member(_)))));
         let loose = copied
+            || grows(o, name.and_then(|n| self.uses.stored.get(n)))
             || self.uses.keys
             || o.props.iter().any(computed)
             || o.props.iter().any(|p| match p {

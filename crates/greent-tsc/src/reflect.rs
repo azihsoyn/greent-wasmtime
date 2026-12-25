@@ -123,13 +123,26 @@ impl VisitMut for Rewrite {
 struct Accessors {
     /// The names of the properties that are deleted.
     deleted: std::collections::HashSet<String>,
+    /// What is stored in properties of variables.
+    stored: super::this::Stored,
+    /// The variable that gets the next expression.
+    name: Option<String>,
 }
 
 impl VisitMut for Accessors {
+    fn visit_mut_var_declarator(&mut self, d: &mut ast::VarDeclarator) {
+        if let ast::Pat::Ident(i) = &d.name {
+            self.name = Some(i.id.sym.to_string());
+        }
+        d.init.visit_mut_with(self);
+        self.name = None;
+        d.name.visit_mut_with(self);
+    }
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        let name = self.name.take();
         e.visit_mut_children_with(self);
         let ast::Expr::Object(o) = e else { return };
-        let mut open = false;
+        let mut open = super::this::grows(o, name.and_then(|n| self.stored.get(&n)));
         let mut has = false;
         for p in &o.props {
             let key = match p {
@@ -242,7 +255,7 @@ fn same_key(a: &ast::PropName, b: &ast::PropName) -> bool {
 /// Whether the program needs the code of `reflect.ts`. Its prototypes become
 /// calls.
 pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>]) -> bool {
-    let mut accessors = Accessors { deleted: super::untyped::deleted(files) };
+    let mut accessors = Accessors { deleted: super::untyped::deleted(files), stored: super::this::stored(files), name: None };
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut accessors));
     let mut uses = Uses::default();
     files.iter().for_each(|f| f.visit_with(&mut uses));
