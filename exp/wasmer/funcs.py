@@ -1,0 +1,73 @@
+"""Kilocycles of each function of gcc-loops, on greent and on Wasmer's LLVM code (after probe.py)."""
+import collections, glob, json, os, random, re, statistics as st, subprocess
+E, T, W = os.environ, os.environ["RUNNER_TEMP"], os.environ["SIGHTGLASS"] + "/benchmarks/gcc-loops/benchmark.wasm"
+RUNS, PERIOD, B, data = int(E.get("RUNS", "150")), 50021, "/usr/lib/llvm-23/bin/", T + "/perf.data"
+out = lambda *c: subprocess.run(c, capture_output=True, text=True, check=True).stdout
+short = lambda n: re.sub(r"[_( ].*", "", re.sub(r".*::", "", n))
+run, funcs = {}, {}
+for v, on in {"off": "0", "on": "1"}.items():
+    code = f"{T}/{v}.cwasm"
+    env = {"GREENT_CRANELIFT_LOOP_ADDRESS": on, "SG_DENSE": "1"}
+    subprocess.run([E["SGBIN"], W], env={**E, **env, "COMPILE_TO": code}, check=True, capture_output=True)
+    addr, off, _ = (int(x, 16) for x in re.search(r" \.text\s+PROGBITS\s+(\w+) (\w+) (\w+)", out(B + "llvm-readelf", "-SW", code)).groups())
+    marks = [(int(a, 16) - addr + off, short(n)) for a, n in re.findall(r"^([0-9a-f]+) <(.*)>:$", out(B + "llvm-objdump", "-d", code), re.M)]
+    run[v], funcs[v] = ([E["SGBIN"], W], {**env, "CWASM": code, "SG_BASE": "1"}), marks
+for v in ("volatile", "default"):
+    dump = f"{T}/{v}.text"
+    run[v], funcs[v] = ([E["WASMER"] + "/run", W, f"{T}/{v}.wasmu"], {"TEXT_DUMP": dump}), None
+hits = {v: collections.Counter() for v in run}
+times = {v: [] for v in run}
+
+
+def marks(v):
+    """Where the functions start in the dumped code: their bytes are those of the object files."""
+    text, found = open(f"{T}/{v}.text", "rb").read(), []
+    for o in glob.glob(f"{T}/asm/{v}/**/*.o", recursive=True):
+        m = re.search(r"wasmer_function\s+PROGBITS\s+\w+ (\w+) (\w+)", out(B + "llvm-readelf", "-SW", o))
+        if not m:
+            continue
+        b = open(o, "rb").read()[int(m[1], 16):][:int(m[2], 16)]
+        at = text.find(b[:4096]) if len(b) >= 32 else -1
+        if at >= 0:
+            found.append((at, os.path.basename(o)))
+    print(v, len(found), "functions found", len(text), "bytes")
+    return sorted(found)
+
+
+for i in range(RUNS):
+    for v in random.sample(list(run), len(run)):
+        cmd, env = run[v]
+        p = subprocess.run(["perf", "record", "-q", "-c", str(PERIOD), "-e", "cycles:u", "-o", data, *cmd], env={**E, **env}, capture_output=True, text=True)
+        if p.returncode:
+            raise SystemExit(f"{v}: {p.stdout[-500:]} {p.stderr[-1500:]}")
+        times[v].append(int(p.stdout.split()[1 if "o" == v[0] else 0]))
+        if funcs[v] is None:
+            funcs[v] = marks(v)
+        if v[0] == "o":
+            maps = [(int(re.search(r"BASE (\d+)", p.stderr)[1]), 1 << 26, 0)]
+        else:
+            maps, at = [], 0
+            for a, n in re.findall(r"TEXT (\d+) (\d+)", p.stderr):
+                maps.append((int(a), int(n), at))
+                at += int(n)
+        for ip in map(lambda x: int(x, 16), out("perf", "script", "-i", data, "-F", "ip").split()):
+            for a, n, at in maps:
+                if a <= ip < a + n:
+                    hits[v][ip - a + at] += 1
+res = {}
+for v in run:
+    f, c = funcs[v], collections.Counter()
+    for o, n in hits[v].items():
+        name = None
+        for a, k in f:
+            if a > o:
+                break
+            name = k
+        c[short(name) if name else "?"] += n * PERIOD / RUNS / 1e3
+    res[v] = c
+    print(v, f"{st.median(times[v]) / 1e6:.3f} ms, {sum(c.values()):.0f} kcycles")
+cpu = re.search(r"Model name:\s*(.*)", out("lscpu"))[1]
+print("RAW", json.dumps({"cpu": cpu, "k": {v: dict(res[v].most_common(24)) for v in res}}))
+print(f"{'':14}", *(f"{v:>9}" for v in run))
+for n, _ in (res["on"] + res["default"]).most_common(22):
+    print(f"{n[:14]:14}", *(f"{res[v][n]:9.1f}" for v in run))

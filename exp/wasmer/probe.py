@@ -9,5 +9,5 @@ for w in ["gcc-loops/benchmark.wasm"]:
     for v in ("default", "volatile"):
         d = f"{T}/asm/{v}"
         os.makedirs(d)
-        subprocess.run([W + "/bin/wasmer", "compile", "--llvm", *OPT[v], "--compiler-debug-dir", d, SG + w, "-o", T + "/x.wasmu"], check=True, capture_output=True)
+        subprocess.run([W + "/bin/wasmer", "compile", "--llvm", *OPT[v], "--compiler-debug-dir", d, SG + w, "-o", f"{T}/{v}.wasmu"], check=True, capture_output=True)
 subprocess.run(f"tar cf {T}/prof/asm.tar -C {T} asm", shell=True, check=True)

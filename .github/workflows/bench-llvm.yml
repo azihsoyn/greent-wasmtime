@@ -71,8 +71,8 @@ jobs:
       fail-fast: false
       matrix:
         # Several runners, as the x86_64 ones have different CPUs.
-        os: [ubuntu-24.04, ubuntu-24.04-arm]
-        n: [1, 2, 3]
+        os: [ubuntu-24.04]
+        n: [1, 2, 3, 4, 5, 6]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     env:
@@ -107,6 +107,7 @@ jobs:
           git -C vendor/wasmtime-src fetch -q --depth 1 origin 67822fe9c2a6d821bf46be9e65266b37f6dfed9a
           git -C vendor/wasmtime-src checkout -q 67822fe9c2a6d821bf46be9e65266b37f6dfed9a
           git -C vendor/wasmtime-src apply ../../exp/gap-fit.patch
+          git -C vendor/wasmtime-src apply ../../exp/loop-address.patch
 
       - name: Build the runners
         if: steps.cpu.outputs.v3 == 'true'
@@ -130,7 +131,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/prof"
           lscpu | grep 'Model name' | tee "$RUNNER_TEMP/prof/cpu.txt"
           python3 exp/wasmer/probe.py
-          OUT="$RUNNER_TEMP/prof/gcc" RUNS=100 taskset -c 1 python3 exp/prof.py gcc-loops/benchmark.wasm | tee "$RUNNER_TEMP/prof/gcc.log"
+          taskset -c 1 python3 exp/wasmer/funcs.py | tee "$RUNNER_TEMP/prof/gcc.log"
 
       - if: steps.cpu.outputs.v3 == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

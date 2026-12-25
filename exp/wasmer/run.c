@@ -47,6 +47,21 @@ static int is(const wasm_name_t *n, const char *s) {
 }
 static int same(const wasm_name_t *a, const wasm_name_t *b) { return a->size == b->size && !memcmp(a->data, b->data, a->size); }
 
+// TEXT_DUMP=FILE: the anonymous executable mappings, as "TEXT start size" on
+// stderr, and their bytes one after another in FILE.
+static void dump(void) {
+  char l[512], p[8];
+  unsigned long a, b, off, ino;
+  FILE *m, *o;
+  if (!getenv("TEXT_DUMP") || !(m = fopen("/proc/self/maps", "r")) || !(o = fopen(getenv("TEXT_DUMP"), "wb"))) return;
+  while (fgets(l, sizeof l, m))
+    if (sscanf(l, "%lx-%lx %7s %lx %*s %lu", &a, &b, p, &off, &ino) == 5 && p[0] == 'r' && p[2] == 'x' && !ino && !strchr(l, '[')) {
+      fprintf(stderr, "TEXT %lu %lu\n", a, b - a);
+      fwrite((void *)a, 1, b - a, o);
+    }
+  fclose(o);
+}
+
 int main(int argc, char **argv) {
   FILE *f = fopen(argv[2], "rb");
   if (!f) fail("no code");
@@ -102,5 +117,6 @@ int main(int argc, char **argv) {
     } else fail("no interval");
   } else printf("%llu\n", (unsigned long long)(t[1] - t[0]));
   fflush(stdout);
+  dump();
   _Exit(0);
 }
