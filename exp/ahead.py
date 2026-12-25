@@ -1,10 +1,10 @@
 """Sightglass with and without getting pages ahead of growth (exp/ahead.patch), next to Wasmer's LLVM code."""
 import json, os, random, statistics as st, subprocess, tempfile
-E, G, SG, W = os.environ, os.environ["SGBIN"], os.environ["SIGHTGLASS"] + "/benchmarks/", os.environ.get("WASMER")
+E, G, SG, W = os.environ, os.environ["SGBIN"], os.environ["SIGHTGLASS"] + "/benchmarks/", None  # os.environ.get("WASMER")
 MODEL = subprocess.run("lscpu | grep 'Model name'; uname -r; cat /sys/kernel/mm/transparent_hugepage/enabled", shell=True, capture_output=True, text=True).stdout
 CPU = {"SG_CPU": "neoverse_n2"} if "N2" in MODEL else {"SG_CPU": "neoverse_v3"} if "V3" in MODEL else {}
 D = {"SG_DENSE": "1"}
-V = {"off": D, "off again": D, "0-2M": {**D, "GREENT_AHEAD": "0,2048,0"}, "4-2M": {**D, "GREENT_AHEAD": "4,2048,0"}}
+V = {"off": D, "off again": D, **{n: {**D, "GREENT_AHEAD": a} for n, a in {"4M": "4,2048,0", "g2": "0,2048,2", "g4": "0,2048,4", "g8": "0,2048,8", "1M": "1,2048,0"}.items()}}
 ROUNDS, rnd, tmp = int(E.get("ROUNDS", "60")), random.Random(int(E.get("SHARD", "1"))), tempfile.mkdtemp()
 q = lambda x: sorted(x)[len(x) // 10]
 print(MODEL)
