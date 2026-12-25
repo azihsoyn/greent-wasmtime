@@ -70,7 +70,7 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 | 6 | 型の無い部分を QuickJS と混ぜる | |
 | 7 | `greent app.ts` で動かす | 済。`.ts` と `.mts` は greent の中で wasm にしてから動かす（`src/typed_ts.rs`）。できた wasm は、ソースと import したファイルのハッシュを付けて greent のキャッシュに置き、どれも変わっていなければ使う。2 回目からの起動は、1 行のプログラムで 16 ms（Node 190 ms） |
 | 8 | マルチスレッド（shared struct・Worker・Atomics） | 途中。`go` で、関数を別のスレッドで動かせる。オブジェクトは共有する。`node:worker_threads` の `Worker` も動く |
-| 9 | 型の無い JS: プログラム全体で型を推論する | |
+| 9 | 型の無い JS: プログラム全体で型を推論する | 途中。`.js`・`.mjs`・`.cjs` のファイルは、書かれていない型を構文木に書き足してから、TypeScript と同じようにコンパイルする（`untyped.rs`）。引数・戻り値・変数と、クラスの `this.x = ...` から作るフィールドは `any` で、数しか入らないと式の形で分かる変数だけ `number` になる。型の合わない演算・引数の数の違い・配列の範囲外の読み書きは、コンパイルエラーでなく実行時に JavaScript のとおりに動く。`any` のままの計算は Node よりずっと遅く（`fib(27)` で 15 ms、Node は 1 ms）、値の流れからの推論はこれから。配列の穴は `undefined` になる。`arguments`、`prototype` への代入、`new this()` はまだ |
 | 10 | 推論が外れる所にガードと戻り道を置く（整数版と同じ形） | |
 | 11 | greent の中で実行時にコンパイルする（JIT）。9 と 10 で届かない分を測ってから | |
 

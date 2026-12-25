@@ -1,0 +1,7 @@
+Cat makes a sound CAT false
+Rex makes a sound (woof) REX true
+[ Animal { name: 'Cat' }, Dog { name: 'Rex', breed: 'Lab' } ]
+3
+1
+Map(2) { 'a' => 1, 'b' => { c: 2 } } 2
+2 [ 1, 2 ]

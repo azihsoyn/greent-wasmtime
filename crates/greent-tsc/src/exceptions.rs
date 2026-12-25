@@ -192,10 +192,14 @@ impl<'a> Compiler<'a> {
         match &h.param {
             Some(p) => {
                 let (name, ann) = self.binding(p)?;
-                if ann.is_some() {
+                if ann.is_some_and(|t| !self.is_unknown(t)) {
                     return self.err(p.span(), "a `catch` variable cannot have a type");
                 }
-                let ty = self.caught_type();
+                let mut ty = self.caught_type();
+                if let Some(t) = ann {
+                    self.coerce(func, p.span(), t, ty)?;
+                    ty = t;
+                }
                 if in_handler > 0 {
                     let x = func.temp(ty);
                     func.emit(&format!("local.set {x}"));

@@ -5,8 +5,12 @@ use std::path::Path;
 use std::process::Command;
 
 fn run(name: &str) {
+    run_file(name, "ts");
+}
+
+fn run_file(name: &str, extension: &str) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tsc");
-    let file = dir.join(format!("{name}.ts"));
+    let file = dir.join(format!("{name}.{extension}"));
     let source = std::fs::read_to_string(&file).unwrap();
     let wasm = greent_tsc::compile(file.to_str().unwrap(), &source).unwrap_or_else(|e| panic!("{e}"));
     let path = std::env::temp_dir().join(format!("greent-tsc-{name}-{}.wasm", std::process::id()));
@@ -595,4 +599,52 @@ fn any_arguments_match_node() {
 #[test]
 fn records_of_any_size_match_node() {
     run("record-sizes");
+}
+
+/// JavaScript: classes and generators.
+#[test]
+fn js_classes_matches_node() {
+    run_file("js-classes", "js");
+}
+
+/// JavaScript: object literals, destructuring and `reduce`.
+#[test]
+fn js_objects_matches_node() {
+    run_file("js-objects", "js");
+}
+
+/// JavaScript: inheritance, closures, `Map` and `Set`.
+#[test]
+fn js_inheritance_matches_node() {
+    run_file("js-inheritance", "js");
+}
+
+/// JavaScript: promises and `async` functions.
+#[test]
+fn js_async_matches_node() {
+    run_file("js-async", "js");
+}
+
+/// JavaScript: getters, `switch`, labels and iteration.
+#[test]
+fn js_syntax_matches_node() {
+    run_file("js-syntax", "js");
+}
+
+/// JavaScript: arrays of arrays and records as tables.
+#[test]
+fn js_memo_matches_node() {
+    run_file("js-memo", "js");
+}
+
+/// JavaScript: elements, properties and arguments that are not there.
+#[test]
+fn js_missing_matches_node() {
+    run_file("js-missing", "js");
+}
+
+/// JavaScript: operators on values of different types, and sorting in place.
+#[test]
+fn js_operators_matches_node() {
+    run_file("js-operators", "js");
 }

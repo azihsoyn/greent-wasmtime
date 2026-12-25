@@ -138,7 +138,8 @@ impl<'a> Compiler<'a> {
     /// `x.name = value` where `x` is of any type; `None` if it is not.
     pub(super) fn any_assign(&mut self, func: &mut Func, span: Span, m: &ast::MemberExpr, op: Option<ast::BinaryOp>, right: &ast::Expr, keep: bool) -> R<Option<Ty>> {
         let obj = self.aside(func, &m.obj)?.0;
-        if !self.is_unknown(obj) {
+        let element = matches!((obj, &m.prop), (Ty::Arr(_), ast::MemberProp::Computed(_)));
+        if !(self.is_unknown(obj) || (element && self.loose_arrays(func))) {
             return Ok(None);
         }
         let unknown = self.unknown();
