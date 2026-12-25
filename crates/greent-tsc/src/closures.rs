@@ -114,6 +114,34 @@ enum Body<'a> {
     Block(&'a ast::FunctionBody),
 }
 
+/// The names that a function declares with `var`, also in blocks.
+#[derive(Default)]
+struct OwnVars(HashSet<String>);
+
+impl Visit for OwnVars {
+    fn visit_var_decl(&mut self, v: &ast::VarDecl) {
+        if v.kind == ast::VarDeclKind::Var {
+            v.decls.iter().for_each(|d| d.name.visit_with(self));
+        }
+        v.decls.iter().for_each(|d| d.init.visit_with(self));
+    }
+    fn visit_pat(&mut self, p: &ast::Pat) {
+        if let ast::Pat::Ident(i) = p {
+            self.0.insert(i.id.sym.to_string());
+        }
+        p.visit_children_with(self);
+    }
+    fn visit_catch_clause(&mut self, c: &ast::CatchClause) {
+        c.body.visit_with(self);
+    }
+    fn visit_assign_pat_prop(&mut self, p: &ast::AssignPatProp) {
+        self.0.insert(p.key.id.sym.to_string());
+    }
+    fn visit_expr(&mut self, _: &ast::Expr) {}
+    fn visit_function(&mut self, _: &ast::Function) {}
+    fn visit_class(&mut self, _: &ast::Class) {}
+}
+
 impl<'a> Compiler<'a> {
     /// The type of functions with this signature.
     pub(super) fn fn_type(&self, sig: Sig) -> Ty {
@@ -445,8 +473,16 @@ impl<'a> Compiler<'a> {
             Body::Expr(e) => e.visit_with(&mut used),
             Body::Block(b) => b.visit_with(&mut used),
         }
+        // A `var` of its own hides one outside with the same name.
+        let mut vars = OwnVars::default();
+        if let Body::Block(b) = &body {
+            b.visit_with(&mut vars);
+        }
         let mut caps = Vec::new();
         for name in &used.names {
+            if vars.0.contains(name) {
+                continue;
+            }
             if params.iter().any(|(p, _)| p == name) {
                 continue;
             }
