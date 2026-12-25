@@ -63,6 +63,8 @@ impl<'a> Compiler<'a> {
             // Of field `i`: 1 if it is a getter, 2 if it is also a setter, 0 else.
             "__accessorAt" => ("$v_accessor", Ty::Int),
             "__valueAt" => ("$v_value", self.unknown()),
+            // Itself if it is an array of values of any type, or null.
+            "__plainList" => ("$v_plain", { let any = self.unknown(); self.array(any) }),
             // What its own `toString()` gives, or null.
             "__ownText" => ("$v_text", self.unknown()),
             // What its `toJSON()` gives, or itself.
@@ -335,6 +337,11 @@ impl<'a> Compiler<'a> {
             inner
         });
         out.push_str("(ref.null none))\n");
+
+        let plain = self.unknown();
+        let plain = self.wt(self.array(plain));
+        let one = plain.replacen("(ref null ", "(ref ", 1);
+        let _ = writeln!(out, "(func $v_plain (param $v anyref) (result {plain})\n(block $no (result anyref) (return (br_on_cast_fail $no anyref {one} (local.get $v))))\ndrop\n(ref.null none))");
 
         // Element `i` of an array, and 1; 0 if it is no array.
         out.push_str("(func $v_at (param $v anyref) (param $i f64) (result anyref i32)\n(local $at i32)\n(local.set $at (i32.trunc_sat_f64_s (local.get $i)))\n");

@@ -3120,6 +3120,8 @@ function __return(it: any): void { if (typeof it.return === "function") it.retur
 // What `for (const v of x)` goes through for an `any`.
 class __Each extends __Iterator<unknown> {
   list: unknown[] | null = null;
+  // An array of another type, or a typed array.
+  items: unknown = undefined;
   at: number = -1;
   // An iterator that is not an array's, and what it gave last.
   from: unknown = undefined;
@@ -3128,22 +3130,35 @@ class __Each extends __Iterator<unknown> {
   constructor(x: unknown) {
     super();
     //%p if (x instanceof __Proxy && __isList(x)) x = __listFrom(x);
+    // The array itself: it can change while it is iterated.
+    const plain = __plainList(x);
+    if (plain !== null) { this.list = plain; return; }
     const kind = __kind(x);
-    if (kind < 7 || __kind(__ownItems(x)) === 6) { if (kind < 4) __iteratorOf(x); this.list = __itemsOf(x); }
+    const items = __ownItems(x);
+    if (__kind(items) === 6) this.items = items;
+    else if (kind < 7) { if (kind < 4) __iteratorOf(x); this.list = __itemsOf(x); }
     else { if (__collection(x) !== "") this.list = __itemsOf(x); else this.from = __iteratorOf(x); }
   }
   __more(): boolean {
     const list = this.list;
     if (list !== null) { this.at++; return this.at < list.length; }
+    if (this.items !== undefined) { this.at++; return this.at < __size(this.items); }
     const r = __stepOf(this.from);
     this.over = __truthy(r.done);
     if (!this.over) this.last = r.value;
     return !this.over;
   }
-  __value(): unknown { const list = this.list; return list === null ? this.last : list[this.at]; }
-  __close(): void { if (this.list === null && !this.over) { this.over = true; __return(this.from); } }
+  __value(): unknown { const list = this.list; return list !== null ? list[this.at] : this.items !== undefined ? __valueAt(this.items, this.at) : this.last; }
+  __close(): void { if (this.list === null && this.items === undefined && !this.over) { this.over = true; __return(this.from); } }
 }
 function __each(x: unknown): __Each { return new __Each(x); }
+// `to.push(...x)`
+function __append(to: unknown[], x: unknown): void {
+  const plain = __plainList(x);
+  if (plain !== null) { const n = plain.length; for (let i = 0; i < n; i++) to.push(plain[i]); return; }
+  const from: any = x;
+  for (const v of from) to.push(v);
+}
 // `x[Symbol.iterator]()`
 function __iterate(x: unknown): unknown {
   return __kind(x) === 7 && __kind(__ownItems(x)) !== 6 && __collection(x) === "" ? __iteratorOf(x) : new __Each(x);
@@ -3152,6 +3167,8 @@ function __iterate(x: unknown): unknown {
 // All that an `any` gives when it is iterated, as it is now.
 function __itemsOf(x: unknown): unknown[] {
   //%p if (x instanceof __Proxy && __isList(x)) return __listFrom(x);
+  const plain = __plainList(x);
+  if (plain !== null) return plain.slice();
   const out: unknown[] = [];
   if (typeof x === "string") { for (const c of x) out.push(c); return out; }
   const items = __ownItems(x), name = __collection(x);

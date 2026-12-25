@@ -254,6 +254,7 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     let mut own = Own(HashSet::new());
     files.iter().for_each(|f| f.visit_with(&mut own));
     let mut extended = Extended(HashSet::new());
+    super::assigns::rewrite(files);
     super::by_name::rewrite(files, &own.0);
     files.iter_mut().for_each(super::prototypes::classes);
     let reflects = super::reflect::rewrite(files);
