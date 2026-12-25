@@ -60,6 +60,58 @@ struct Found {
     /// The classes of which a variable holds an instance.
     held: HashMap<String, HashSet<String>>,
     stored: HashSet<String>,
+    protos: HashSet<String>,
+}
+
+/// `P.prototype[k] = f`, with a `k` that is only known when the program runs,
+/// as `__protoPut("P", k, f)`.
+pub(super) struct Puts;
+
+const PUT: &str = "__protoPut";
+
+impl VisitMut for Puts {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        e.visit_mut_children_with(self);
+        let ast::Expr::Assign(a) = e else { return };
+        let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left else { return };
+        let (ast::Expr::Member(p), ast::MemberProp::Computed(k)) = (super::strip(&m.obj), &m.prop) else { return };
+        let (ast::Expr::Ident(class), ast::MemberProp::Ident(prototype)) = (&*p.obj, &p.prop) else { return };
+        if a.op != ast::AssignOp::Assign || &*prototype.sym != "prototype" || super::strip(&k.expr).is_lit() {
+            return;
+        }
+        let name = super::records::text(&class.sym, class.span);
+        *e = super::this::call(PUT, vec![name, (*k.expr).clone(), (*a.right).clone()], a.span);
+    }
+}
+
+/// The class in `__protoPut("P", ...)`.
+fn put_in(e: &ast::Expr) -> Option<String> {
+    let ast::Expr::Call(c) = e else { return None };
+    if !matches!(&c.callee, ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Ident(i) if &*i.sym == PUT)) {
+        return None;
+    }
+    match &*c.args.first()?.expr {
+        ast::Expr::Lit(ast::Lit::Str(s)) => Some(s.value.to_string_lossy().into_owned()),
+        _ => None,
+    }
+}
+
+struct AnyPut(bool);
+
+impl Visit for AnyPut {
+    fn visit_expr(&mut self, e: &ast::Expr) {
+        self.0 |= put_in(e).is_some();
+        if !self.0 {
+            e.visit_children_with(self);
+        }
+    }
+}
+
+/// Whether the program has a `__protoPut`.
+pub(super) fn protos(files: &[Vec<ast::Stmt>]) -> bool {
+    let mut found = AnyPut(false);
+    files.iter().for_each(|f| f.visit_with(&mut found));
+    found.0
 }
 
 fn made(e: &ast::Expr) -> Option<String> {
@@ -98,6 +150,10 @@ impl Visit for Found {
     }
 
     fn visit_expr(&mut self, e: &ast::Expr) {
+        if let Some(class) = put_in(e) {
+            self.grown.insert(class.clone());
+            self.protos.insert(class);
+        }
         match target(e) {
             Some(ast::Expr::Ident(i)) => drop(self.stored.insert(i.sym.to_string())),
             Some(x) => self.grown.extend(made(x)),
@@ -112,6 +168,8 @@ impl Visit for Found {
 pub(super) struct Grown {
     pub(super) all: HashSet<String>,
     pub(super) own: HashSet<String>,
+    /// Those that get methods with computed names.
+    pub(super) protos: HashSet<String>,
 }
 
 /// `given` are more classes with such instances, which the inference found.
@@ -137,7 +195,7 @@ pub(super) fn grown(files: &[Vec<ast::Stmt>], given: &HashSet<String>) -> Grown 
     };
     let own = found.grown.iter().filter(|n| !above(n)).cloned().collect();
     let all = found.parents.keys().filter(|n| above(n)).chain(&found.grown).cloned().collect();
-    Grown { all, own }
+    Grown { all, own, protos: found.protos }
 }
 
 /// The statements of a constructor before the first that stores such a name,
@@ -230,6 +288,57 @@ pub(super) fn on_lists(files: &[Vec<ast::Stmt>]) -> bool {
     let mut found = Lists::default();
     files.iter().for_each(|f| f.visit_with(&mut found));
     found.stored.iter().any(|n| found.arrays.contains(n))
+}
+
+/// Variables that start below 0, and the names in the indices that something
+/// is stored at.
+#[derive(Default)]
+struct Below {
+    negative: HashSet<String>,
+    indices: HashSet<String>,
+    /// `x[-1] = v`
+    found: bool,
+}
+
+/// Whether a value that `e` can give is written with a minus: `-n` and
+/// `Math.max(a, -n)`.
+fn minus(e: &ast::Expr) -> bool {
+    match plain(e) {
+        ast::Expr::Unary(u) => u.op == ast::UnaryOp::Minus,
+        ast::Expr::Call(c) if super::is_member(&c.callee, "Math", "max") || super::is_member(&c.callee, "Math", "min") => c.args.iter().any(|a| minus(&a.expr)),
+        _ => false,
+    }
+}
+
+impl Visit for Below {
+    fn visit_for_stmt(&mut self, f: &ast::ForStmt) {
+        if let Some(ast::VarDeclOrExpr::VarDecl(v)) = &f.init {
+            for d in &v.decls {
+                if let (ast::Pat::Ident(i), true) = (&d.name, d.init.as_deref().is_some_and(minus)) {
+                    self.negative.insert(i.id.sym.to_string());
+                }
+            }
+        }
+        f.visit_children_with(self);
+    }
+    fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+        if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(ast::MemberExpr { prop: ast::MemberProp::Computed(k), .. })) = &a.left {
+            match plain(&k.expr) {
+                ast::Expr::Ident(i) => drop(self.indices.insert(i.sym.to_string())),
+                e => self.found |= minus(e),
+            }
+        }
+        a.visit_children_with(self);
+    }
+}
+
+/// Whether a program stores elements below 0 in arrays, as far as its text
+/// tells: `for (let i = -n; ...) x[i] = v`. In JavaScript they are properties
+/// with names, and the lines that start with `//%d ` read them.
+pub(super) fn below_lists(files: &[Vec<ast::Stmt>]) -> bool {
+    let mut found = Below::default();
+    files.iter().for_each(|f| f.visit_with(&mut found));
+    found.found || found.negative.iter().any(|n| found.indices.contains(n))
 }
 
 pub(super) fn any(files: &[Vec<ast::Stmt>]) -> bool {

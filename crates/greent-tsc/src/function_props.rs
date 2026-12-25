@@ -220,7 +220,18 @@ pub(super) fn any(files: &[Vec<ast::Stmt>]) -> bool {
     let mut declared = Declared::default();
     files.iter().for_each(|f| f.visit_with(&mut declared));
     called.0.extend(declared.functions);
-    struct Stores<'f>(&'f Called, bool);
+    /// `C[k] = v` for a class `C` stores in a function, too.
+    #[derive(Default)]
+    struct Classes(HashSet<String>);
+    impl Visit for Classes {
+        fn visit_class_decl(&mut self, c: &ast::ClassDecl) {
+            self.0.insert(c.ident.sym.to_string());
+            c.class.visit_with(self);
+        }
+    }
+    let mut classes = Classes::default();
+    files.iter().for_each(|f| f.visit_with(&mut classes));
+    struct Stores<'f>(&'f Called, bool, &'f HashSet<String>);
     impl Stores<'_> {
         fn function(&self, e: &ast::Expr) -> bool {
             match last(e) {
@@ -234,6 +245,7 @@ pub(super) fn any(files: &[Vec<ast::Stmt>]) -> bool {
             if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left {
                 let of_all = matches!(&m.prop, ast::MemberProp::Ident(p) if OF_ALL.contains(&&*p.sym));
                 self.1 |= !of_all && self.function(&m.obj);
+                self.1 |= m.prop.is_computed() && matches!(&*m.obj, ast::Expr::Ident(i) if self.2.contains(&*i.sym));
             }
             a.visit_children_with(self);
         }
@@ -245,7 +257,7 @@ pub(super) fn any(files: &[Vec<ast::Stmt>]) -> bool {
             c.visit_children_with(self);
         }
     }
-    let mut stores = Stores(&called, false);
+    let mut stores = Stores(&called, false, &classes.0);
     files.iter().for_each(|f| f.visit_with(&mut stores));
     stores.1
 }

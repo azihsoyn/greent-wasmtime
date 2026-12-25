@@ -1538,3 +1538,23 @@ fn js_instances_without_constructors_match_node() {
 fn commonjs_one_export_matches_node() {
     run_file("commonjs/one-export", "js");
 }
+
+/// `P.prototype[name] = f` and `C[name] = v` with computed names.
+#[test]
+fn js_computed_prototypes_match_node() {
+    run_file("js-computed-prototypes", "js");
+}
+
+/// `x[-1] = v`, `(a = b).push.apply(a, c)`, `Symbol.iterator in x` and `new
+/// Function`.
+#[test]
+fn js_below_zero_matches_node() {
+    run_file("js-below-zero", "js");
+}
+
+/// Folders with a `package.json`, `exports["default"]`, and methods that are
+/// replaced in an instance of another file's class.
+#[test]
+fn commonjs_methods_match_node() {
+    run_file("commonjs/methods", "js");
+}

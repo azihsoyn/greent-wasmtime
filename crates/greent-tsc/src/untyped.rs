@@ -263,6 +263,7 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     files.iter().for_each(|f| f.visit_with(&mut own));
     let mut extended = Extended(HashSet::new());
     super::assigns::rewrite(files);
+    files.iter_mut().for_each(|f| f.visit_mut_with(&mut super::grown::Puts));
     super::by_name::rewrite(files, &super::undeclared::declared(files));
     files.iter_mut().for_each(super::prototypes::classes);
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut super::prototypes::OnThis::default()));
@@ -323,7 +324,22 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
         f.extend(shapes);
     }
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut Later(false)));
+    if !super::undeclared::declared(files).contains("Object") {
+        files.iter_mut().for_each(|f| f.visit_mut_with(&mut ObjectProto));
+    }
     Added { taken: plainer.this.at, by_name: types.infer.by_name, on_values: types.infer.on_values, reflects, in_functions: in_functions || types.infer.in_functions, names }
+}
+
+/// `Object.prototype` where nothing else knew what to do with it.
+struct ObjectProto;
+
+impl VisitMut for ObjectProto {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        e.visit_mut_children_with(self);
+        if matches!(e, ast::Expr::Member(m) if member_prop(m) == "prototype" && matches!(&*m.obj, ast::Expr::Ident(i) if &*i.sym == "Object")) {
+            *e = super::this::call("__objectProto", Vec::new(), e.span());
+        }
+    }
 }
 
 /// Variables of functions that functions use before the variable has its
@@ -1121,9 +1137,12 @@ impl Types {
         }
         if name.is_some_and(|n| self.grown.own.contains(n)) {
             let table = or_nothing(&Set { bits: UNDEF, ..Set::default() }, dictionary(c.span), c.span);
+            // What `P.prototype[k] = f` stores is found from there.
+            let on = name.filter(|n| self.grown.protos.contains(*n)).map(|n| super::this::call("__moreOn", vec![super::records::text(n, c.span)], c.span));
             fields.push(ast::ClassMember::ClassProp(ast::ClassProp {
                 span: c.span,
-                declare: true,
+                declare: on.is_none(),
+                value: on.map(Box::new),
                 type_ann: Some(Box::new(ast::TsTypeAnn { span: c.span, type_ann: table })),
                 key: ast::PropName::Ident(ast::IdentName::new(super::grown::MORE.into(), c.span)),
                 ..Default::default()
@@ -1453,6 +1472,13 @@ impl VisitMut for Strings {
 }
 
 /// Whether `a` and `b` are the same name or `this`.
+/// Whether `e` is `(x = value)` for the variable `x`, as compilers write it in
+/// `(x = f()).push.apply(x, list)`.
+fn stores_in(e: &ast::Expr, x: &ast::Expr) -> bool {
+    let (ast::Expr::Assign(a), ast::Expr::Ident(x)) = (super::strip(e), x) else { return false };
+    a.op == ast::AssignOp::Assign && matches!(&a.left, ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i)) if i.id.sym == x.sym)
+}
+
 fn same_name(a: &ast::Expr, b: &ast::Expr) -> bool {
     match (a, b) {
         (ast::Expr::This(_), ast::Expr::This(_)) => true,
@@ -1673,7 +1699,7 @@ impl Plainer {
                     let obj = Box::new(super::this::call("__arrayLike", vec![this.clone()], f.span));
                     Some(ast::Expr::Member(ast::MemberExpr { span: f.span, obj, prop: f.prop.clone() }))
                 }
-                ("Array" | "String" | "RegExp" | "Map" | "Set" | "WeakMap" | "WeakSet" | "Date" | "Number" | "Promise" | "Uint8Array", _) | ("Object", "hasOwnProperty") => Some(ast::Expr::Member(ast::MemberExpr { span: f.span, obj: Box::new(this.clone()), prop: f.prop.clone() })),
+                ("Array" | "String" | "RegExp" | "Symbol" | "Map" | "Set" | "WeakMap" | "WeakSet" | "Date" | "Number" | "Promise" | "Uint8Array", _) | ("Object", "hasOwnProperty") => Some(ast::Expr::Member(ast::MemberExpr { span: f.span, obj: Box::new(this.clone()), prop: f.prop.clone() })),
                 _ => None,
             };
             if let Some(callee) = callee {
@@ -1688,13 +1714,14 @@ impl Plainer {
                 return Some(ast::Expr::Call(ast::CallExpr { span: c.span, callee: ast::Callee::Expr(Box::new(callee)), args, ..Default::default() }));
             }
         }
-        let same = matches!(&*m.obj, ast::Expr::Member(f) if plain(&f.obj) && this.is_some_and(|t| same_name(t, &f.obj)));
+        let of = |f: &ast::MemberExpr| this.is_some_and(|t| plain(&f.obj) && same_name(t, &f.obj) || stores_in(&f.obj, t));
+        let same = matches!(&*m.obj, ast::Expr::Member(f) if of(f));
         // Bound, it is called later without its object.
         let same = same && how != "bind";
         let fits = match &*m.obj {
             ast::Expr::Ident(_) => this.is_none_or(|t| plain(t) || matches!(t, ast::Expr::Lit(_))),
             f if self.takes(f).is_some() => true,
-            ast::Expr::Member(f) => plain(&f.obj) && this.is_some_and(|t| same_name(t, &f.obj)),
+            ast::Expr::Member(f) => of(f) && (how != "bind" || plain(&f.obj)),
             _ => false,
         };
         // A function that is computed, such as `(o.f ?? o.g).bind(o)`.

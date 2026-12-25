@@ -657,6 +657,28 @@ impl VisitMut for File<'_> {
     }
 }
 
+/// `exports["default"]` as `exports.default`: compilers for old engines write
+/// the first.
+struct Dotted;
+
+impl VisitMut for Dotted {
+    fn visit_mut_member_expr(&mut self, m: &mut ast::MemberExpr) {
+        m.visit_mut_children_with(self);
+        if all_exports(&m.obj) {
+            dot_default(m);
+        }
+    }
+}
+
+/// `x["default"]` as `x.default`.
+pub(super) fn dot_default(m: &mut ast::MemberExpr) {
+    if let ast::MemberProp::Computed(k) = &m.prop {
+        if matches!(strip(&k.expr), ast::Expr::Lit(ast::Lit::Str(s)) if s.value == *"default") {
+            m.prop = ast::MemberProp::Ident(ast::IdentName::new("default".into(), k.span));
+        }
+    }
+}
+
 /// Gives locals with the names of the module's own variables other names.
 struct Hiding;
 
@@ -767,6 +789,7 @@ pub(super) fn to_modules(m: &mut ast::Module, path: &Path, entry: bool, about: &
         m.body = stmts.into_iter().map(ast::ModuleItem::Stmt).collect();
         return Ok(None);
     }
+    stmts.visit_mut_with(&mut Dotted);
     one_export(&mut stmts);
     let quiet = stmts.iter().all(quiet_stmt);
     let made = |(body, maybe)| (body, Made { maybe, quiet });

@@ -692,12 +692,22 @@ impl Joiner<'_> {
         Vec::new()
     }
 
+    /// The paths that `./x` can stand for: a file, or a folder, of which
+    /// `package.json` can name the file.
+    fn relative(&self, base: PathBuf) -> Vec<PathBuf> {
+        let main = (self.load)(&base.join("package.json")).and_then(|t| super::packages::Package::read(&t)).and_then(|a| a.main);
+        let paths = self.paths(base.clone(), true);
+        let Some(main) = main else { return paths };
+        let (index, files): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| p.parent() == Some(&base));
+        [files, self.paths(normal(&base.join(main)), true), index].concat()
+    }
+
     /// Whether `spec` in the file at `path` stands for something, and the file
     /// if it is one of the program.
     fn found(&self, path: &Path, spec: &str) -> Option<Option<PathBuf>> {
         let paths = match spec {
             _ if node_module(spec).is_some() => return Some(None),
-            _ if spec.starts_with("./") || spec.starts_with("../") => self.paths(normal(&path.parent().unwrap_or(Path::new("")).join(spec)), true),
+            _ if spec.starts_with("./") || spec.starts_with("../") => self.relative(normal(&path.parent().unwrap_or(Path::new("")).join(spec))),
             _ => self.packages(path, spec, true),
         };
         paths.into_iter().find(|p| (self.load)(p).is_some()).map(Some)
@@ -717,7 +727,8 @@ impl Joiner<'_> {
             return Ok(id);
         }
         let paths = if spec.starts_with("./") || spec.starts_with("../") {
-            self.paths(normal(&path.parent().unwrap_or(Path::new("")).join(&spec)), file.commonjs)
+            let base = normal(&path.parent().unwrap_or(Path::new("")).join(&spec));
+            if file.commonjs { self.relative(base) } else { self.paths(base, false) }
         } else {
             self.packages(path, &spec, file.commonjs)
         };
@@ -1017,8 +1028,15 @@ impl Joiner<'_> {
             }
             if super::grown::any(&scripts) {
                 library_text = library_text.replace("//%g ", "");
+                if super::grown::protos(&scripts) {
+                    library_text = library_text.replace("//%w ", "");
+                }
             }
-            if super::grown::on_lists(&scripts) {
+            let below = super::grown::below_lists(&scripts);
+            if below {
+                library_text = library_text.replace("//%d ", "");
+            }
+            if below || super::grown::on_lists(&scripts) {
                 library_text = library_text.replace("//%r ", "");
             }
             if in_functions {
@@ -1755,6 +1773,9 @@ impl VisitMut for Rename<'_> {
 
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
         if let ast::Expr::Member(m) = e {
+            if self.namespace(&m.obj).is_some_and(|f| self.joiner.files[f].exports.contains_key(super::commonjs::OWN_DEFAULT)) {
+                super::commonjs::dot_default(m);
+            }
             self.either_default(&mut m.obj);
         }
         self.either_default(e);
