@@ -1,0 +1,1 @@
+"use strict"; Object.defineProperty(exports, "__esModule", { value: true }); exports.f = exports.K = void 0; exports.g = g; function f() { return 1; } exports.f = f; class K { v() { return (0, exports.f)(); } } exports.K = K; function g() { return new K().v() + 1; } console.log(f(), g());

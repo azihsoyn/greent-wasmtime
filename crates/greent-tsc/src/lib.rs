@@ -42,6 +42,7 @@ mod class_values;
 mod classes;
 mod closures;
 mod commonjs;
+mod compiled;
 mod counters;
 mod cycles;
 mod desugar;
@@ -3851,7 +3852,8 @@ mod tests {
             assert!(compile("t.ts", src).is_err(), "compiled: {src}");
         }
         fails("for (const x of 1) {}", "number cannot be iterated yet");
-        fails("function f(): void { let x = 1; for (x of [1]) {} }", "needs a `const` or `let`");
+        ok("function f(): void { let x = 1; for (x of [1]) {} }");
+        fails("function f(): void { let x = \"\"; for (x of [1]) {} }", "expected string, found number");
     }
 
     #[test]

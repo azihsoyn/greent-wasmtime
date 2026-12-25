@@ -1,0 +1,454 @@
+//! JavaScript that tools wrote: the functions that TypeScript adds for older
+//! engines (`__extends`, `__awaiter`, ...), and files that look for the kind of
+//! module that they are in. They become what they were before, as the rest of
+//! the compiler knows it:
+//!
+//! ```js
+//! __awaiter(this, void 0, void 0, function* () { yield f(); })
+//! // (async () => { await f(); })()
+//! (function (root, factory) { if (...) define([], factory); else module.exports = factory(); })(this, function () { ... });
+//! // module.exports = (function () { ... })();
+//! ```
+
+use std::collections::HashSet;
+
+use swc_common::{Span, Spanned};
+use swc_ecma_ast as ast;
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
+
+use super::commonjs::{all_exports, required, target};
+
+/// The name for `m.default` where `m` is what `__importDefault` gives:
+/// `exports.default`, or all of a module that does not come from `export`.
+pub(super) const EITHER_DEFAULT: &str = "default?";
+
+fn ident(name: &str, span: Span) -> ast::Ident {
+    ast::Ident::new_no_ctxt(name.into(), span)
+}
+
+fn open(e: &ast::Expr) -> &ast::Expr {
+    match e {
+        ast::Expr::Paren(p) => open(&p.expr),
+        e => e,
+    }
+}
+
+fn is_name(e: &ast::Expr, name: &str) -> bool {
+    matches!(open(e), ast::Expr::Ident(i) if &*i.sym == name)
+}
+
+/// `x` and `e` in `var __x = (this && this.__x) || e`.
+fn helper(s: &ast::Stmt) -> Option<(&str, &ast::Expr)> {
+    let ast::Stmt::Decl(ast::Decl::Var(v)) = s else { return None };
+    let [ast::VarDeclarator { name: ast::Pat::Ident(i), init: Some(init), .. }] = &v.decls[..] else { return None };
+    let ast::Expr::Bin(b) = open(init) else { return None };
+    let ast::Expr::Bin(has) = open(&b.left) else { return None };
+    let of_this = matches!(open(&has.right), ast::Expr::Member(m) if matches!(&*m.obj, ast::Expr::This(_)) && matches!(&m.prop, ast::MemberProp::Ident(p) if p.sym == i.id.sym));
+    let fits = b.op == ast::BinaryOp::LogicalOr && has.op == ast::BinaryOp::LogicalAnd && matches!(open(&has.left), ast::Expr::This(_)) && of_this;
+    (fits && i.id.sym.starts_with("__")).then(|| (&*i.id.sym, open(&b.right)))
+}
+
+/// The helper that is called, and its arguments.
+fn call(e: &ast::Expr) -> Option<(&str, &ast::CallExpr)> {
+    let ast::Expr::Call(c) = e else { return None };
+    let ast::Callee::Expr(f) = &c.callee else { return None };
+    match open(f) {
+        ast::Expr::Ident(i) if i.sym.starts_with("__") => Some((&i.sym, c)),
+        _ => None,
+    }
+}
+
+/// `yield` as `await`, but not in functions inside.
+struct Awaits;
+
+impl VisitMut for Awaits {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        e.visit_mut_children_with(self);
+        if let ast::Expr::Yield(y) = e {
+            let arg = y.arg.take().unwrap_or_else(|| Box::new(ast::Expr::Ident(ident("undefined", y.span))));
+            *e = ast::Expr::Paren(ast::ParenExpr { span: y.span, expr: Box::new(ast::Expr::Await(ast::AwaitExpr { span: y.span, arg })) });
+        }
+    }
+    fn visit_mut_function(&mut self, _: &mut ast::Function) {}
+}
+
+/// `yield* x`, but not in functions inside.
+#[derive(Default)]
+struct Delegates(bool);
+
+impl Visit for Delegates {
+    fn visit_yield_expr(&mut self, y: &ast::YieldExpr) {
+        self.0 |= y.delegate;
+        y.visit_children_with(self);
+    }
+    fn visit_function(&mut self, _: &ast::Function) {}
+}
+
+struct Calls<'h> {
+    /// The helpers of this file.
+    helpers: &'h HashSet<String>,
+    /// The variables that hold what `__importDefault` or `__importStar` gives.
+    modules: HashSet<String>,
+}
+
+impl Calls<'_> {
+    fn call(&self, e: &ast::Expr) -> Option<ast::Expr> {
+        let (name, c) = call(e).filter(|(name, _)| self.helpers.contains(*name))?;
+        if c.args.iter().any(|a| a.spread.is_some()) {
+            return None;
+        }
+        let span = c.span;
+        match (name, &c.args[..]) {
+            ("__assign", _) => {
+                let f = ast::MemberExpr { span, obj: Box::new(ast::Expr::Ident(ident("Object", span))), prop: ast::MemberProp::Ident(ast::IdentName::new("assign".into(), span)) };
+                Some(ast::Expr::Call(ast::CallExpr { callee: ast::Callee::Expr(Box::new(ast::Expr::Member(f))), ..c.clone() }))
+            }
+            ("__importDefault" | "__importStar", [m]) if required(&m.expr).is_some() => Some((*m.expr).clone()),
+            // `__rest(o, ["a"])` as `(({ a: t, ...r }) => r)(o)`.
+            ("__rest", [of, names]) => {
+                let ast::Expr::Array(names) = open(&names.expr) else { return None };
+                let mut props = Vec::new();
+                for (n, e) in names.elems.iter().enumerate() {
+                    let ast::Expr::Lit(ast::Lit::Str(s)) = &*e.as_ref()?.expr else { return None };
+                    let value = Box::new(ast::Pat::Ident(ident(&format!("%out{n}"), span).into()));
+                    props.push(ast::ObjectPatProp::KeyValue(ast::KeyValuePatProp { key: ast::PropName::Str(s.clone()), value }));
+                }
+                let rest = Box::new(ast::Pat::Ident(ident("%rest", span).into()));
+                props.push(ast::ObjectPatProp::Rest(ast::RestPat { span, dot3_token: span, arg: rest, type_ann: None }));
+                let params = vec![ast::Pat::Object(ast::ObjectPat { span, props, optional: false, type_ann: None })];
+                let body = Box::new(ast::ArrowFunctionBody::Expr(Box::new(ast::Expr::Ident(ident("%rest", span)))));
+                let f = ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(ast::Expr::Arrow(ast::ArrowExpr { span, params, body, ..Default::default() })) });
+                Some(ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(f)), args: vec![of.clone()], ..Default::default() }))
+            }
+            ("__awaiter", [this, args, _, f]) => {
+                let ast::Expr::Fn(f) = open(&f.expr) else { return None };
+                let mut body = f.function.body.clone().filter(|_| f.function.is_generator && f.ident.is_none())?;
+                let mut delegates = Delegates::default();
+                body.visit_with(&mut delegates);
+                let same = matches!(open(&this.expr), ast::Expr::This(_) | ast::Expr::Unary(ast::UnaryExpr { op: ast::UnaryOp::Void, .. }));
+                if delegates.0 || !same {
+                    return None;
+                }
+                body.stmts.visit_mut_with(&mut Awaits);
+                let mut params: Vec<ast::Pat> = f.function.params.iter().map(|p| p.pat.clone()).collect();
+                params.iter_mut().for_each(|p| p.visit_mut_with(&mut Awaits));
+                let args = match open(&args.expr) {
+                    _ if params.is_empty() => Vec::new(),
+                    ast::Expr::Array(a) => a.elems.iter().cloned().collect::<Option<Vec<_>>>()?,
+                    e if is_name(e, "arguments") => vec![ast::ExprOrSpread { spread: Some(span), expr: Box::new(e.clone()) }],
+                    _ => return None,
+                };
+                let f = ast::ArrowExpr { span: f.function.span, params, body: Box::new(ast::ArrowFunctionBody::FunctionBody(body)), is_async: true, ..Default::default() };
+                let f = ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(ast::Expr::Arrow(f)) });
+                Some(ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(f)), args, ..Default::default() }))
+            }
+            _ => None,
+        }
+    }
+}
+
+impl Calls<'_> {
+    /// `function f() { return __awaiter(this, arguments, void 0, function* (a) { ... }); }`
+    /// as `async function f(a) { ... }`.
+    fn whole(&self, f: &ast::Function) -> Option<(Vec<ast::Param>, ast::FunctionBody)> {
+        let [ast::Stmt::Return(r)] = &f.body.as_ref()?.stmts[..] else { return None };
+        let (_, c) = call(r.arg.as_deref()?).filter(|(name, _)| *name == "__awaiter" && self.helpers.contains(*name))?;
+        let [this, args, _, g] = &c.args[..] else { return None };
+        let ast::Expr::Fn(g) = open(&g.expr) else { return None };
+        let own = is_name(&args.expr, "arguments");
+        let plain = f.params.iter().all(|p| p.pat.is_ident());
+        let fits = !f.is_async && !f.is_generator && g.function.is_generator && g.ident.is_none() && plain && matches!(open(&this.expr), ast::Expr::This(_)) && (own || g.function.params.is_empty());
+        let mut body = g.function.body.clone().filter(|_| fits)?;
+        let mut delegates = Delegates::default();
+        body.visit_with(&mut delegates);
+        let mut arguments = super::nested::Arguments::default();
+        body.visit_with(&mut arguments);
+        if delegates.0 || arguments.0 {
+            return None;
+        }
+        body.stmts.visit_mut_with(&mut Awaits);
+        Some((if own { g.function.params.clone() } else { f.params.clone() }, body))
+    }
+}
+
+impl VisitMut for Calls<'_> {
+    fn visit_mut_function(&mut self, f: &mut ast::Function) {
+        if let Some((params, body)) = self.whole(f) {
+            f.params = params;
+            f.body = Some(body);
+            f.is_async = true;
+        }
+        f.visit_mut_children_with(self);
+    }
+    fn visit_mut_var_declarator(&mut self, d: &mut ast::VarDeclarator) {
+        if let (ast::Pat::Ident(i), Some((name, _))) = (&d.name, d.init.as_deref().and_then(call)) {
+            if matches!(name, "__importDefault" | "__importStar") && self.helpers.contains(name) {
+                self.modules.insert(i.id.sym.to_string());
+            }
+        }
+        d.visit_mut_children_with(self);
+    }
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        // `__importDefault(m).default`
+        if let ast::Expr::Member(m) = e {
+            if let (Some((name, c)), ast::MemberProp::Ident(p)) = (call(&m.obj), &mut m.prop) {
+                if let ("__importDefault" | "__importStar", "default", [a]) = (name, &*p.sym, &c.args[..]) {
+                    if self.helpers.contains(name) && a.expr.is_ident() {
+                        p.sym = EITHER_DEFAULT.into();
+                        m.obj = a.expr.clone();
+                        return;
+                    }
+                }
+            }
+        }
+        e.visit_mut_children_with(self);
+        if let Some(new) = self.call(e) {
+            *e = new;
+        }
+    }
+}
+
+/// `m.default` of the modules in `Calls`.
+struct Defaults(HashSet<String>);
+
+impl VisitMut for Defaults {
+    fn visit_mut_member_expr(&mut self, m: &mut ast::MemberExpr) {
+        m.visit_mut_children_with(self);
+        if let (ast::Expr::Ident(i), ast::MemberProp::Ident(p)) = (&*m.obj, &mut m.prop) {
+            if &*p.sym == "default" && self.0.contains(&*i.sym) {
+                p.sym = EITHER_DEFAULT.into();
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Names(HashSet<String>);
+
+impl Visit for Names {
+    fn visit_ident(&mut self, i: &ast::Ident) {
+        self.0.insert(i.sym.to_string());
+    }
+}
+
+/// How the function around a file calls the file's own with the parameter
+/// `factory`, where there is `module` or `exports`.
+struct Given<'f> {
+    factory: &'f str,
+    /// The arguments, and whether the value is all of the exports.
+    found: Option<(Vec<ast::ExprOrSpread>, bool)>,
+    /// Whether it looks for `module` or `exports`.
+    looks: bool,
+}
+
+impl Given<'_> {
+    fn args(&self, e: &ast::Expr) -> Option<Vec<ast::ExprOrSpread>> {
+        let ast::Expr::Call(c) = open(e) else { return None };
+        matches!(&c.callee, ast::Callee::Expr(f) if is_name(f, self.factory)).then(|| c.args.clone())
+    }
+}
+
+impl Visit for Given<'_> {
+    fn visit_expr(&mut self, e: &ast::Expr) {
+        if let ast::Expr::Assign(a) = e {
+            if target(a).as_ref().is_some_and(all_exports) {
+                let mut value = &*a.right;
+                while let ast::Expr::Assign(b) = open(value) {
+                    value = &b.right;
+                }
+                if let Some(args) = self.args(value) {
+                    self.found = Some((args, true));
+                    return;
+                }
+            }
+        }
+        if let Some(args) = self.args(e).filter(|a| a.iter().any(|a| all_exports(&a.expr))) {
+            self.found.get_or_insert((args, false));
+        }
+        e.visit_children_with(self);
+    }
+    fn visit_unary_expr(&mut self, u: &ast::UnaryExpr) {
+        self.looks |= u.op == ast::UnaryOp::TypeOf && (is_name(&u.arg, "module") || all_exports(&u.arg));
+        u.visit_children_with(self);
+    }
+}
+
+fn parts(e: &ast::Expr) -> Option<(Vec<&ast::Pat>, &ast::FunctionBody)> {
+    match open(e) {
+        ast::Expr::Fn(f) if f.ident.is_none() && !f.function.is_async && !f.function.is_generator => Some((f.function.params.iter().map(|p| &p.pat).collect(), f.function.body.as_ref()?)),
+        ast::Expr::Arrow(a) if !a.is_async => match &*a.body {
+            ast::ArrowFunctionBody::FunctionBody(b) => Some((a.params.iter().collect(), b)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A file in a function that is given to one that looks for the kind of
+/// module: the call that is made in a CommonJS module.
+fn universal(s: &ast::Stmt) -> Option<ast::Stmt> {
+    let ast::Stmt::Expr(e) = s else { return None };
+    let mut called = open(&e.expr);
+    if let ast::Expr::Unary(u) = called {
+        called = open(&u.arg);
+    }
+    let ast::Expr::Call(c) = called else { return None };
+    let ast::Callee::Expr(f) = &c.callee else { return None };
+    let (params, body) = parts(f)?;
+    let at = c.args.iter().position(|a| parts(&a.expr).is_some())?;
+    let ast::Pat::Ident(factory) = params.get(at)? else { return None };
+    let mut given = Given { factory: &factory.id.sym, found: None, looks: false };
+    body.visit_with(&mut given);
+    let (args, whole) = given.found.filter(|_| given.looks)?;
+    let span = c.span;
+    let mut function = c.args[at].expr.clone();
+    // `const p = require("p")` in the function, instead of an argument.
+    let mut left = Vec::new();
+    let mut first = Vec::new();
+    for (n, a) in args.into_iter().enumerate() {
+        let p = parts(&function)?.0.get(n - first.len()).map(|p| (*p).clone());
+        match p {
+            Some(p @ ast::Pat::Ident(_)) if required(&a.expr).is_some() => {
+                match unwrap(&mut function) {
+                    ast::Expr::Fn(f) => _ = f.function.params.remove(n - first.len()),
+                    ast::Expr::Arrow(f) => _ = f.params.remove(n - first.len()),
+                    _ => return None,
+                }
+                let decls = vec![ast::VarDeclarator { span: a.expr.span(), name: p, init: Some(a.expr), definite: false }];
+                first.push(ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span, kind: ast::VarDeclKind::Const, decls, ..Default::default() }))));
+            }
+            _ => left.push(a),
+        }
+    }
+    let body = match unwrap(&mut function) {
+        ast::Expr::Fn(f) => f.function.body.as_mut()?,
+        ast::Expr::Arrow(f) => match &mut *f.body {
+            ast::ArrowFunctionBody::FunctionBody(b) => b,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    body.stmts.splice(0..0, first);
+    let function = Box::new(ast::Expr::Paren(ast::ParenExpr { span, expr: function }));
+    let mut value = Box::new(ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(function), args: left, ..Default::default() }));
+    if whole {
+        let to = ast::MemberExpr { span, obj: Box::new(ast::Expr::Ident(ident("module", span))), prop: ast::MemberProp::Ident(ast::IdentName::new("exports".into(), span)) };
+        let left = ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(to));
+        value = Box::new(ast::Expr::Assign(ast::AssignExpr { span, op: ast::AssignOp::Assign, left, right: value }));
+    }
+    Some(ast::Stmt::Expr(ast::ExprStmt { span, expr: value }))
+}
+
+fn unwrap(e: &mut ast::Expr) -> &mut ast::Expr {
+    match e {
+        ast::Expr::Paren(p) => unwrap(&mut p.expr),
+        e => e,
+    }
+}
+
+/// What the rest of the compiler should not see.
+struct Plain {
+    /// The variables that are set after they are declared.
+    assigned: HashSet<String>,
+}
+
+impl Plain {
+    /// `for (this.x of xs)`: only an assignment makes a field.
+    fn each(&self, head: &mut ast::ForHead, body: &mut ast::Stmt) {
+        if matches!(head, ast::ForHead::Pat(p) if p.is_expr()) {
+            let t = format!("%each{}", head.span().lo.0);
+            _ = super::desugar::stored_each(head, body, &t);
+        }
+    }
+}
+
+impl VisitMut for Plain {
+    fn visit_mut_for_of_stmt(&mut self, f: &mut ast::ForOfStmt) {
+        f.visit_mut_children_with(self);
+        self.each(&mut f.left, &mut f.body);
+    }
+    fn visit_mut_for_in_stmt(&mut self, f: &mut ast::ForInStmt) {
+        f.visit_mut_children_with(self);
+        self.each(&mut f.left, &mut f.body);
+    }
+
+    /// `(function (Math, undefined) { ... })(Math)` without these parameters.
+    fn visit_mut_call_expr(&mut self, c: &mut ast::CallExpr) {
+        c.visit_mut_children_with(self);
+        let ast::Callee::Expr(f) = &mut c.callee else { return };
+        let ast::Expr::Fn(f) = unwrap(f) else { return };
+        let f = &mut *f.function;
+        let mut own = super::nested::Arguments::default();
+        f.body.iter().for_each(|b| b.visit_with(&mut own));
+        if own.0 || c.args.iter().any(|a| a.spread.is_some()) {
+            return;
+        }
+        while f.params.len() > c.args.len() && matches!(f.params.last().map(|p| &p.pat), Some(ast::Pat::Ident(i)) if &*i.id.sym == "undefined") {
+            f.params.pop();
+        }
+        for at in (0..f.params.len().min(c.args.len())).rev() {
+            let same = matches!((&f.params[at].pat, &*c.args[at].expr), (ast::Pat::Ident(p), ast::Expr::Ident(v)) if p.id.sym == v.sym && !self.assigned.contains(&*v.sym));
+            if same {
+                f.params.remove(at);
+                c.args.remove(at);
+            }
+        }
+    }
+}
+
+/// Rewrites a file of JavaScript.
+pub(super) fn rewrite(m: &mut ast::Module) {
+    let assigned = super::captures::assigned(m);
+    m.visit_mut_with(&mut Plain { assigned });
+    let mut helpers = HashSet::new();
+    for i in &mut m.body {
+        let ast::ModuleItem::Stmt(s) = i else { continue };
+        if let Some((name, _)) = helper(s) {
+            helpers.insert(name.to_string());
+        } else if let Some(new) = universal(s) {
+            *s = new;
+        }
+    }
+    if helpers.is_empty() {
+        return;
+    }
+    let mut calls = Calls { helpers: &helpers, modules: HashSet::new() };
+    for i in &mut m.body {
+        if !matches!(i, ast::ModuleItem::Stmt(s) if helper(s).is_some()) {
+            i.visit_mut_with(&mut calls);
+        }
+    }
+    let mut defaults = Defaults(calls.modules);
+    if !defaults.0.is_empty() {
+        m.visit_mut_with(&mut defaults);
+    }
+    // `__extends(B, A)` and `__exportStar(m, exports)` are known by name.
+    let known = ["__extends", "__exportStar", "__createBinding"];
+    let mut used = HashSet::new();
+    // A helper can use another one before it.
+    for i in m.body.iter().rev() {
+        let mut names = Names::default();
+        match i {
+            ast::ModuleItem::Stmt(s) if helper(s).is_some() => {
+                let (name, value) = helper(s).expect("just seen");
+                if used.contains(name) && !known.contains(&name) {
+                    value.visit_with(&mut names);
+                }
+            }
+            i => i.visit_with(&mut names),
+        }
+        used.extend(names.0);
+    }
+    m.body.retain_mut(|i| {
+        let ast::ModuleItem::Stmt(s) = i else { return true };
+        let Some((name, value)) = helper(s) else { return true };
+        if !used.contains(name) || known.contains(&name) {
+            return false;
+        }
+        let value = value.clone();
+        if let ast::Stmt::Decl(ast::Decl::Var(v)) = s {
+            v.decls[0].init = Some(Box::new(value));
+        }
+        true
+    });
+}

@@ -1344,3 +1344,19 @@ fn js_apps_match_node() {
         run_file(name, "js");
     }
 }
+
+/// Code for older engines and several kinds of modules, as `tsc` and bundlers
+/// write it.
+#[test]
+fn compiled_js_matches_node() {
+    run_file("compiled/main", "js");
+    for n in 1..=12 {
+        run_file(&format!("compiled/case{n}"), "js");
+    }
+}
+
+/// `for (var k in o)`, `for (k of xs)`, `for (this.k of xs)`.
+#[test]
+fn js_loop_heads_match_node() {
+    run_file("js-loop-heads", "js");
+}

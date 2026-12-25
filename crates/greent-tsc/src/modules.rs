@@ -229,6 +229,7 @@ impl Joiner<'_> {
         }
         if name != "library.ts" && !name.starts_with("node:") {
             if javascript {
+                super::compiled::rewrite(&mut module);
                 super::hoist::rewrite(&mut module);
             }
             module.visit_with(&mut *self.functions.borrow_mut());
@@ -527,6 +528,11 @@ impl Joiner<'_> {
             return Ok(None);
         }
         let file = &self.files[id];
+        let name = match name {
+            super::compiled::EITHER_DEFAULT if file.exports.contains_key(super::commonjs::OWN_DEFAULT) => super::commonjs::OWN_DEFAULT,
+            super::compiled::EITHER_DEFAULT => DEFAULT,
+            name => name,
+        };
         if let Some(source) = file.exports.get(name) {
             return self.entity(id, source, seen).map(Some);
         }
@@ -1371,10 +1377,29 @@ impl Rename<'_> {
         Some(self.new_names.get(&(*id, name.clone())).unwrap_or(name).clone())
     }
 
+    /// `m.default` as `m`, where `__importDefault` gave `m` for a module
+    /// without a default export of its own.
+    fn either_default(&self, e: &mut ast::Expr) {
+        let ast::Expr::Member(m) = e else { return };
+        let (ast::Expr::Ident(ns), ast::MemberProp::Ident(name)) = (&*m.obj, &m.prop) else { return };
+        if &*name.sym != super::compiled::EITHER_DEFAULT {
+            return;
+        }
+        let own = matches!(self.names.get(&*ns.sym), Some(Entity::Namespace(f)) if self.joiner.files[*f].exports.contains_key(super::commonjs::OWN_DEFAULT));
+        if !own {
+            *e = ast::Expr::Ident(ns.clone());
+        }
+    }
+
     /// The declaration that `ns.name` stands for, if `ns` is a namespace.
     fn member(&mut self, ns: &ast::Ident, name: &ast::IdentName) -> Option<ast::Ident> {
         let Some(Entity::Namespace(f)) = self.names.get(&*ns.sym) else { return None };
-        match self.joiner.exported(*f, &name.sym, name.span, &mut HashSet::new()) {
+        let own = self.joiner.files[*f].exports.contains_key(super::commonjs::OWN_DEFAULT);
+        let wanted = match &*name.sym {
+            "default" | super::compiled::EITHER_DEFAULT if own => super::commonjs::OWN_DEFAULT,
+            n => n,
+        };
+        match self.joiner.exported(*f, wanted, name.span, &mut HashSet::new()) {
             Ok(Some(e)) => match self.name_of(&e) {
                 Some(new) => return Some(ast::Ident::new_no_ctxt(new.into(), name.span)),
                 None => self.fail(name.span, "a namespace inside a namespace is not supported yet".into()),
@@ -1415,6 +1440,10 @@ impl VisitMut for Rename<'_> {
     }
 
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        if let ast::Expr::Member(m) = e {
+            self.either_default(&mut m.obj);
+        }
+        self.either_default(e);
         if let ast::Expr::Member(m) = e {
             if let (ast::Expr::Ident(ns), ast::MemberProp::Ident(name)) = (&*m.obj, &m.prop) {
                 if let Some(i) = self.member(ns, name) {

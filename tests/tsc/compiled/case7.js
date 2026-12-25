@@ -1,0 +1,1 @@
+var __importDefault = (this && this.__importDefault) || function (mod) { return (mod && mod.__esModule) ? mod : { "default": mod }; }; Object.defineProperty(exports, "__esModule", { value: true }); const path_1 = __importDefault(require("path")); const util_1 = require("util"); console.log(path_1.default.join("a", "b"), (0, util_1.inspect)({ a: 1 }));
