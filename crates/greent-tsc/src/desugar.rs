@@ -908,11 +908,21 @@ impl VisitMut for File {
         // `xs.map(Number)`: a function that calls it.
         if let ast::Expr::Call(c) = e {
             for a in &mut c.args {
-                let ast::Expr::Ident(i) = &*a.expr else { continue };
-                if a.spread.is_none() && matches!(&*i.sym, "Number" | "String" | "Boolean" | "parseFloat" | "isNaN" | "isFinite") {
-                    let (span, x) = (i.span, "%x");
+                let known = match &*a.expr {
+                    ast::Expr::Ident(i) => matches!(&*i.sym, "Number" | "String" | "Boolean" | "parseFloat" | "isNaN" | "isFinite"),
+                    // `Math.max` takes all that it is given, but these one.
+                    ast::Expr::Member(m) => match (&*m.obj, &m.prop) {
+                        (ast::Expr::Ident(o), ast::MemberProp::Ident(p)) if &*o.sym == "Math" => {
+                            matches!(&*p.sym, "abs" | "ceil" | "cos" | "exp" | "floor" | "log" | "log10" | "log2" | "round" | "sign" | "sin" | "sqrt" | "tan" | "trunc")
+                        }
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                if a.spread.is_none() && known {
+                    let (span, x) = (a.expr.span(), "%x");
                     let params = vec![ast::Pat::Ident(name(x, span).into())];
-                    let body = call(ast::Expr::Ident(i.clone()), vec![ident(x, span)], span);
+                    let body = call((*a.expr).clone(), vec![ident(x, span)], span);
                     let body = Box::new(ast::ArrowFunctionBody::Expr(Box::new(body)));
                     *a.expr = ast::Expr::Arrow(ast::ArrowExpr { span, params, body, ..Default::default() });
                 }

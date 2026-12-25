@@ -1,0 +1,10 @@
+(4, 6) 5 (0, 0) (a1, 2)
+cat makes a sound undefined
+rex makes a sound (woof) 3
+4 2 3
+n 1
+n 3.5
+Map(2) { 'a' => [ 1, null ], 'b' => [ 'x' ] }
+two1 2 undefined 0
+2
+{ a: 'y', b: 'x' }

@@ -135,11 +135,62 @@ impl<'a> Compiler<'a> {
         self.library_call(func, span, "__property", obj, vec![arg(key)], None)
     }
 
+    /// Whether `c` is a class of the program that says nothing of `name`
+    /// (`None` if it is computed): JavaScript looks as it runs.
+    fn not_in_class(&self, c: usize, name: Option<&str>) -> bool {
+        let k = &self.classes[c];
+        if k.generic.is_some() || k.object.is_some() || self.is_tuple(c) || self.is_match(Ty::Obj(c)) || self.record_value(Ty::Obj(c)).is_some() {
+            return false;
+        }
+        let Some(name) = name else { return true };
+        self.field(c, name).is_none() && !["", "get.", "set."].iter().any(|p| k.methods.contains_key(&format!("{p}{name}")) || k.generic_methods.contains_key(&format!("{p}{name}")))
+    }
+
+    /// The object on the stack, of type `ty`, before its member `prop` is
+    /// used in JavaScript: null and undefined throw, and what has no such
+    /// member becomes an `any`.
+    pub(super) fn holder(&mut self, func: &mut Func, of: &ast::Expr, ty: Ty, prop: &ast::MemberProp, sets: bool) -> R<Ty> {
+        let span = right_span(of);
+        if !self.loose_arrays(func) || matches!(strip(of), ast::Expr::This(_) | ast::Expr::New(_)) {
+            return Ok(ty);
+        }
+        let name = field(prop);
+        let rest = self.non_nullish(ty);
+        let Ty::Obj(c) = rest else { return Ok(ty) };
+        if self.not_in_class(c, name.as_deref()) {
+            let unknown = self.unknown();
+            self.coerce(func, span, unknown, ty)?;
+            return Ok(unknown);
+        }
+        let Some(name) = name else { return Ok(ty) };
+        let union = rest != ty;
+        let x = if union { func.temp(ty) } else { String::new() };
+        if !union {
+            // It can be null. The branch is the only test: a read needs none
+            // of its own after it.
+            let class = self.cname(c);
+            func.emit(&format!("block $there (param (ref null ${class})) (result (ref ${class}))\nbr_on_non_null $there\nref.null none"));
+        } else {
+        func.emit(&format!("local.tee {x}\nref.is_null\nlocal.get {x}\nref.test (ref $Und)\ni32.or\nif\nlocal.get {x}"));
+        }
+        let text = |s: &str| arg(ast::Expr::Lit(ast::Lit::Str(ast::Str { span, value: s.into(), raw: None })));
+        let sets = arg(ast::Expr::Lit(ast::Lit::Bool(ast::Bool { span, value: sets })));
+        let unknown = self.unknown();
+        self.library_call(func, span, "__noObject", if union { ty } else { unknown }, vec![text(&name), sets], None)?;
+        if !union {
+            func.emit("unreachable\nend");
+            return Ok(ty);
+        }
+        func.emit(&format!("end\nlocal.get {x}"));
+        Ok(self.non_null(func, ty))
+    }
+
     /// `x.name = value` where `x` is of any type; `None` if it is not.
     pub(super) fn any_assign(&mut self, func: &mut Func, span: Span, m: &ast::MemberExpr, op: Option<ast::BinaryOp>, right: &ast::Expr, keep: bool) -> R<Option<Ty>> {
         let obj = self.aside(func, &m.obj)?.0;
         let element = matches!((obj, &m.prop), (Ty::Arr(_), ast::MemberProp::Computed(_)));
-        if !(self.is_unknown(obj) || (element && self.loose_arrays(func))) {
+        let absent = matches!(self.non_nullish(obj), Ty::Obj(c) if self.not_in_class(c, field(&m.prop).as_deref()));
+        if !(self.is_unknown(obj) || ((element || absent) && self.loose_arrays(func))) {
             return Ok(None);
         }
         let unknown = self.unknown();

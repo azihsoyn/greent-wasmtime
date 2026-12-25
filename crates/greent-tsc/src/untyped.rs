@@ -1,14 +1,15 @@
 //! Files of JavaScript: writes the types that the source leaves out, before
 //! anything else looks at it.
 //!
-//! What can hold anything is an `any`: parameters, results, variables and
-//! fields, which a class gets for each `this.x = ...` in it. A variable is a
-//! `number` if every value that is stored in it is one by its form. This
-//! goes by names: two variables of a file with the same name are taken
-//! together. The parameters of a function that is an argument are left to
-//! the call, which may say what they are.
+//! `infer.rs` finds what parameters, results, variables and fields can hold;
+//! a class gets a field for each `this.x = ...` in it. One that holds values
+//! of a single type gets that type, and the others are `any`. The parameters
+//! of a function that a library calls are left to the call, which may say
+//! what they are.
 
 use std::collections::{HashMap, HashSet};
+
+use super::infer::{self, at, member_name, Infer, Names, Set, Vars, ARR, BOOL, NULL, NUM, STR, UNDEF};
 
 use swc_common::{Span, Spanned};
 use swc_ecma_ast as ast;
@@ -20,11 +21,36 @@ pub(super) fn is_javascript(name: &str) -> bool {
 }
 
 pub(super) fn add_types(module: &mut ast::Module) {
-    let mut values = Values::default();
-    module.visit_with(&mut values);
+    let infer = infer::infer(module);
+    let top = module.body.iter().filter_map(|m| match m {
+        ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Class(c))) => Some(c.ident.sym.to_string()),
+        ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(ast::ExportDecl { decl: ast::Decl::Class(c), .. })) => Some(c.ident.sym.to_string()),
+        _ => None,
+    });
+    let top = top.collect();
     let mut classes = Classes::default();
     module.visit_with(&mut classes);
-    module.visit_mut_with(&mut Types { numbers: values.numbers(), classes: classes.0 });
+    let mut types = Types { infer, top, classes: classes.0 };
+    // Imports and exports keep their places among the statements.
+    let mut kept = Vec::new();
+    let place = ast::Ident::new_no_ctxt("%item".into(), module.span);
+    let stmts = module.body.drain(..).map(|m| match m {
+        ast::ModuleItem::Stmt(s) => s,
+        ast::ModuleItem::ModuleDecl(d) => {
+            kept.push(d);
+            let body = Box::new(ast::Stmt::Empty(ast::EmptyStmt { span: place.span }));
+            ast::Stmt::Labeled(ast::LabeledStmt { span: place.span, label: place.clone(), body })
+        }
+    });
+    let mut stmts = stmts.collect();
+    types.vars(&[], &mut stmts);
+    let mut kept = kept.into_iter();
+    let body = stmts.into_iter().map(|s| match s {
+        ast::Stmt::Labeled(l) if l.label.sym == place.sym => ast::ModuleItem::ModuleDecl(kept.next().expect("one for each place")),
+        s => ast::ModuleItem::Stmt(s),
+    });
+    module.body = body.collect();
+    module.visit_mut_with(&mut types);
 }
 
 fn keyword(kind: ast::TsKeywordTypeKind, span: Span) -> Box<ast::TsType> {
@@ -56,142 +82,6 @@ fn any_array(span: Span) -> Option<Box<ast::TsTypeAnn>> {
     Some(Box::new(ast::TsTypeAnn { span, type_ann: Box::new(ast::TsType::TsArrayType(ast::TsArrayType { span, elem_type })) }))
 }
 
-/// What is stored in the variables of each name: `None` if it is not known,
-/// or the expressions that it is.
-#[derive(Default)]
-struct Values(HashMap<String, Option<Vec<ast::Expr>>>);
-
-impl Values {
-    fn store(&mut self, name: &str, value: Option<ast::Expr>) {
-        let all = self.0.entry(name.to_string()).or_insert_with(|| Some(Vec::new()));
-        match (all, value) {
-            (Some(all), Some(v)) => all.push(v),
-            (all, _) => *all = None,
-        }
-    }
-
-    fn unknown(&mut self, pat: &ast::Pat) {
-        struct Names<'a>(&'a mut Values);
-        impl Visit for Names<'_> {
-            fn visit_binding_ident(&mut self, i: &ast::BindingIdent) {
-                self.0.store(&i.id.sym, None);
-            }
-            fn visit_assign_pat_prop(&mut self, p: &ast::AssignPatProp) {
-                self.0.store(&p.key.id.sym, None);
-            }
-            fn visit_expr(&mut self, _: &ast::Expr) {}
-        }
-        pat.visit_with(&mut Names(self));
-    }
-
-    /// The names that only ever hold numbers.
-    fn numbers(&self) -> HashSet<String> {
-        let known = self.0.iter().filter(|(_, v)| v.as_ref().is_some_and(|v| !v.is_empty()));
-        let mut numbers: HashSet<String> = known.map(|(n, _)| n.clone()).collect();
-        loop {
-            let is = |n: &String| self.0[n].iter().flatten().all(|e| is_number(e, &numbers));
-            let left: HashSet<String> = numbers.iter().filter(|n| is(n)).cloned().collect();
-            if left.len() == numbers.len() {
-                return numbers;
-            }
-            numbers = left;
-        }
-    }
-}
-
-/// Whether `e` is a number whatever the variables but `numbers` hold.
-fn is_number(e: &ast::Expr, numbers: &HashSet<String>) -> bool {
-    use ast::BinaryOp as B;
-    match e {
-        ast::Expr::Lit(ast::Lit::Num(_)) | ast::Expr::Update(_) => true,
-        ast::Expr::Paren(p) => is_number(&p.expr, numbers),
-        ast::Expr::Ident(i) => numbers.contains(&*i.sym),
-        ast::Expr::Unary(u) => matches!(u.op, ast::UnaryOp::Minus | ast::UnaryOp::Plus | ast::UnaryOp::Tilde),
-        ast::Expr::Bin(b) => match b.op {
-            B::Add | B::LogicalAnd | B::LogicalOr => is_number(&b.left, numbers) && is_number(&b.right, numbers),
-            B::Sub | B::Mul | B::Div | B::Mod | B::Exp | B::BitAnd | B::BitOr | B::BitXor | B::LShift | B::RShift | B::ZeroFillRShift => true,
-            _ => false,
-        },
-        ast::Expr::Cond(c) => is_number(&c.cons, numbers) && is_number(&c.alt, numbers),
-        ast::Expr::Assign(a) => a.op == ast::AssignOp::Assign && is_number(&a.right, numbers),
-        ast::Expr::Call(c) => {
-            let ast::Callee::Expr(f) = &c.callee else { return false };
-            matches!(&**f, ast::Expr::Member(m) if matches!((&*m.obj, &m.prop), (ast::Expr::Ident(o), ast::MemberProp::Ident(p))
-                if &*o.sym == "Math" || (&*o.sym == "Date" && &*p.sym == "now") || (&*o.sym == "performance" && &*p.sym == "now")))
-        }
-        _ => false,
-    }
-}
-
-impl Visit for Values {
-    fn visit_var_decl(&mut self, v: &ast::VarDecl) {
-        for d in &v.decls {
-            match (&d.name, &d.init) {
-                (ast::Pat::Ident(i), Some(e)) => self.store(&i.id.sym, Some((**e).clone())),
-                (p, _) => self.unknown(p),
-            }
-        }
-        v.visit_children_with(self);
-    }
-
-    fn visit_for_head(&mut self, h: &ast::ForHead) {
-        match h {
-            ast::ForHead::VarDecl(v) => v.decls.iter().for_each(|d| self.unknown(&d.name)),
-            ast::ForHead::Pat(p) => self.unknown(p),
-            ast::ForHead::UsingDecl(u) => u.decls.iter().for_each(|d| self.unknown(&d.name)),
-        }
-        h.visit_children_with(self);
-    }
-
-    fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
-        use ast::AssignOp as A;
-        match &a.left {
-            ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i)) => match a.op {
-                A::Assign | A::AddAssign | A::AndAssign | A::OrAssign | A::NullishAssign => self.store(&i.id.sym, Some((*a.right).clone())),
-                // The others give a number.
-                _ => {}
-            },
-            ast::AssignTarget::Pat(p) => self.unknown(&p.clone().into()),
-            _ => {}
-        }
-        a.visit_children_with(self);
-    }
-
-    fn visit_function(&mut self, f: &ast::Function) {
-        f.params.iter().for_each(|p| self.unknown(&p.pat));
-        f.visit_children_with(self);
-    }
-
-    fn visit_constructor(&mut self, f: &ast::Constructor) {
-        for p in &f.params {
-            if let ast::ParamOrTsParamProp::Param(p) = p {
-                self.unknown(&p.pat);
-            }
-        }
-        f.visit_children_with(self);
-    }
-
-    fn visit_arrow_expr(&mut self, f: &ast::ArrowExpr) {
-        f.params.iter().for_each(|p| self.unknown(p));
-        f.visit_children_with(self);
-    }
-
-    fn visit_catch_clause(&mut self, c: &ast::CatchClause) {
-        c.param.iter().for_each(|p| self.unknown(p));
-        c.visit_children_with(self);
-    }
-
-    fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
-        self.store(&f.ident.sym, None);
-        f.visit_children_with(self);
-    }
-
-    fn visit_class_decl(&mut self, c: &ast::ClassDecl) {
-        self.store(&c.ident.sym, None);
-        c.visit_children_with(self);
-    }
-}
-
 /// What each class has and stores: its parent, the names of its members, and
 /// the names in `this.x = ...`, in order.
 #[derive(Default)]
@@ -218,7 +108,7 @@ impl Classes {
 /// The names stored in `this.x = ...`, but not in functions with their own
 /// `this`.
 #[derive(Default)]
-struct Stored(Vec<String>);
+pub(super) struct Stored(pub(super) Vec<String>);
 
 impl Visit for Stored {
     fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
@@ -238,14 +128,6 @@ impl Visit for Stored {
 
     fn visit_function(&mut self, _: &ast::Function) {}
     fn visit_class(&mut self, _: &ast::Class) {}
-}
-
-fn member_name(k: &ast::PropName) -> Option<String> {
-    match k {
-        ast::PropName::Ident(i) => Some(i.sym.to_string()),
-        ast::PropName::Str(s) => Some(s.value.to_string_lossy().into_owned()),
-        _ => None,
-    }
 }
 
 /// The names of the members that are declared, and those that are stored.
@@ -305,16 +187,135 @@ impl Visit for Returns {
     fn visit_class(&mut self, _: &ast::Class) {}
 }
 
+/// Turns declarations of these `var`s into assignments.
+struct Assigned<'a>(&'a HashSet<String>);
+
+impl Assigned<'_> {
+    fn has(&self, v: &ast::VarDecl) -> bool {
+        let mut names = Names::default();
+        v.decls.iter().for_each(|d| d.name.visit_with(&mut names));
+        v.kind == ast::VarDeclKind::Var && names.0.iter().any(|n| self.0.contains(&*n.sym))
+    }
+
+    fn expr(&self, v: &ast::VarDecl) -> Option<Box<ast::Expr>> {
+        let set = v.decls.iter().filter_map(|d| {
+            let left = match &d.name {
+                ast::Pat::Ident(i) => i.id.clone().into(),
+                ast::Pat::Array(a) => ast::AssignTarget::Pat(ast::AssignTargetPat::Array(a.clone())),
+                ast::Pat::Object(o) => ast::AssignTarget::Pat(ast::AssignTargetPat::Object(o.clone())),
+                _ => return None,
+            };
+            Some(Box::new(ast::Expr::Assign(ast::AssignExpr { span: d.span, op: ast::AssignOp::Assign, left, right: d.init.clone()? })))
+        });
+        let mut exprs: Vec<Box<ast::Expr>> = set.collect();
+        match exprs.len() {
+            0 | 1 => exprs.pop(),
+            _ => Some(Box::new(ast::Expr::Seq(ast::SeqExpr { span: v.span, exprs }))),
+        }
+    }
+}
+
+impl VisitMut for Assigned<'_> {
+    fn visit_mut_stmt(&mut self, s: &mut ast::Stmt) {
+        s.visit_mut_children_with(self);
+        if let ast::Stmt::Decl(ast::Decl::Var(v)) = s {
+            if self.has(v) {
+                *s = match self.expr(v) {
+                    Some(expr) => ast::Stmt::Expr(ast::ExprStmt { span: v.span, expr }),
+                    None => ast::Stmt::Empty(ast::EmptyStmt { span: v.span }),
+                };
+            }
+        }
+    }
+
+    fn visit_mut_for_stmt(&mut self, f: &mut ast::ForStmt) {
+        f.body.visit_mut_with(self);
+        if let Some(ast::VarDeclOrExpr::VarDecl(v)) = &f.init {
+            if self.has(v) {
+                f.init = self.expr(v).map(ast::VarDeclOrExpr::Expr);
+            }
+        }
+    }
+
+    fn visit_mut_for_head(&mut self, h: &mut ast::ForHead) {
+        if let ast::ForHead::VarDecl(v) = h {
+            if self.has(v) {
+                *h = ast::ForHead::Pat(Box::new(v.decls[0].name.clone()));
+            }
+        }
+    }
+
+    fn visit_mut_expr(&mut self, _: &mut ast::Expr) {}
+    fn visit_mut_function(&mut self, _: &mut ast::Function) {}
+    fn visit_mut_class(&mut self, _: &mut ast::Class) {}
+}
+
 struct Types {
-    numbers: HashSet<String>,
+    infer: Infer,
+    /// The classes that types can name.
+    top: HashSet<String>,
     classes: HashMap<String, (Option<String>, HashSet<String>, Vec<String>)>,
 }
 
 impl Types {
+    /// The type of what `s` holds, if it is one that is worth to know.
+    fn known(&self, s: &Set, span: Span) -> Option<Box<ast::TsType>> {
+        use ast::TsKeywordTypeKind as K;
+        if let Some(c) = s.class {
+            let name = self.infer.class_name(c);
+            if s.bits & !(NULL | UNDEF) != 0 || !self.top.contains(name) || s.holds_functions() {
+                return None;
+            }
+            let type_name = ast::TsEntityName::Ident(ast::Ident::new_no_ctxt(name.into(), span));
+            let class = Box::new(ast::TsType::TsTypeRef(ast::TsTypeRef { span, type_name, type_params: None }));
+            let mut types = vec![class];
+            types.extend((s.bits & NULL != 0).then(|| keyword(K::TsNullKeyword, span)));
+            types.extend((s.bits & UNDEF != 0).then(|| keyword(K::TsUndefinedKeyword, span)));
+            if types.len() == 1 {
+                return types.pop();
+            }
+            return Some(Box::new(ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(ast::TsUnionType { span, types }))));
+        }
+        if s.holds_functions() {
+            return None;
+        }
+        match s.bits {
+            NUM => Some(keyword(K::TsNumberKeyword, span)),
+            STR => Some(keyword(K::TsStringKeyword, span)),
+            BOOL => Some(keyword(K::TsBooleanKeyword, span)),
+            ARR => Some(any_array(span)?.type_ann),
+            _ => None,
+        }
+    }
+
+    fn ann(&self, s: &Set, span: Span) -> Option<Box<ast::TsTypeAnn>> {
+        match self.known(s, span) {
+            Some(type_ann) => Some(Box::new(ast::TsTypeAnn { span, type_ann })),
+            None => any(span),
+        }
+    }
+
+    /// The type of a function that is called by its name only.
+    fn function_type(&self, s: &Set, span: Span) -> Option<Box<ast::TsTypeAnn>> {
+        let (params, result) = self.infer.function(s)?;
+        let of = |s: &Set| self.known(s, span).unwrap_or_else(|| keyword(ast::TsKeywordTypeKind::TsAnyKeyword, span));
+        let params = params.iter().enumerate().map(|(i, p)| {
+            let id = ast::Ident::new_no_ctxt(format!("p{i}").into(), span);
+            ast::TsFnParam::Ident(ast::BindingIdent { id, type_ann: Some(Box::new(ast::TsTypeAnn { span, type_ann: of(p) })) })
+        });
+        let gives = if result.bits == UNDEF && result.class.is_none() && !result.holds_functions() {
+            keyword(ast::TsKeywordTypeKind::TsVoidKeyword, span)
+        } else {
+            of(&result)
+        };
+        let f = ast::TsFnType { span, params: params.collect(), type_params: None, type_ann: Box::new(ast::TsTypeAnn { span, type_ann: gives }) };
+        Some(Box::new(ast::TsTypeAnn { span, type_ann: Box::new(ast::TsType::TsFnOrConstructorType(ast::TsFnOrConstructorType::TsFnType(f))) }))
+    }
+
     fn param(&self, p: &mut ast::Pat) {
         let span = p.span();
         match p {
-            ast::Pat::Ident(i) if i.type_ann.is_none() => i.type_ann = any(span),
+            ast::Pat::Ident(i) if i.type_ann.is_none() => i.type_ann = self.ann(&self.infer.var(at(&i.id)), span),
             ast::Pat::Object(o) if o.type_ann.is_none() => o.type_ann = any(span),
             ast::Pat::Array(a) if a.type_ann.is_none() => a.type_ann = any(span),
             ast::Pat::Rest(r) if r.type_ann.is_none() => r.type_ann = any_array(span),
@@ -323,8 +324,105 @@ impl Types {
         }
     }
 
+    /// A `var` that is declared more than once, or in a block, is declared
+    /// at the start instead; one of a parameter's name is the parameter. Of
+    /// functions with the same name, the last one stays.
+    fn vars(&self, params: &[ast::Pat], stmts: &mut Vec<ast::Stmt>) {
+        let mut vars = Vars::default();
+        stmts.visit_with(&mut vars);
+        let mut given = Names::default();
+        params.iter().for_each(|p| p.visit_with(&mut given));
+        let given: HashSet<String> = given.0.iter().map(|i| i.sym.to_string()).collect();
+        let mut seen: Vec<(ast::Ident, bool)> = Vec::new();
+        for (p, may_not_run) in &vars.found {
+            let mut names = Names::default();
+            p.visit_with(&mut names);
+            for i in names.0 {
+                match seen.iter_mut().find(|s| s.0.sym == i.sym) {
+                    Some(s) => s.1 = true,
+                    None => {
+                        let twice = *may_not_run || given.contains(&*i.sym);
+                        seen.push((i, twice));
+                    }
+                }
+            }
+        }
+        seen.retain(|s| s.1);
+        if !seen.is_empty() {
+            // All names of a pattern go the same way.
+            for (p, _) in &vars.found {
+                let mut names = Names::default();
+                p.visit_with(&mut names);
+                if names.0.iter().any(|i| seen.iter().any(|s| s.0.sym == i.sym)) {
+                    for i in names.0 {
+                        if !seen.iter().any(|s| s.0.sym == i.sym) {
+                            seen.push((i, true));
+                        }
+                    }
+                }
+            }
+            let names = seen.iter().map(|s| s.0.sym.to_string()).collect();
+            stmts.iter_mut().for_each(|s| s.visit_mut_with(&mut Assigned(&names)));
+            let first = seen.into_iter().filter(|s| !given.contains(&*s.0.sym)).map(|(id, _)| {
+                let span = id.span;
+                let holds = self.infer.var(at(&id));
+                let zero = match holds.bits {
+                    _ if holds.class.is_some() || holds.holds_functions() => None,
+                    NUM => Some(ast::Lit::Num(ast::Number { span, value: 0.0, raw: None })),
+                    STR => Some(ast::Lit::Str(ast::Str { span, value: "".into(), raw: None })),
+                    BOOL => Some(ast::Lit::Bool(ast::Bool { span, value: false })),
+                    _ => None,
+                };
+                let type_ann = match (&zero, holds.bits & UNDEF) {
+                    (None, 0) => any(span),
+                    _ => self.ann(&holds, span),
+                };
+                let name = ast::Pat::Ident(ast::BindingIdent { id, type_ann });
+                let init = zero.map(|z| Box::new(ast::Expr::Lit(z)));
+                let decls = vec![ast::VarDeclarator { span, name, init, definite: false }];
+                ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span, kind: ast::VarDeclKind::Let, decls, ..Default::default() })))
+            });
+            let first: Vec<ast::Stmt> = first.collect();
+            stmts.splice(0..0, first);
+        }
+        let mut later = HashSet::new();
+        let mut keep: Vec<bool> = stmts.iter().rev().map(|s| if let ast::Stmt::Decl(ast::Decl::Fn(f)) = s { later.insert(f.ident.sym.to_string()) } else { true }).collect();
+        stmts.retain(|_| keep.pop().expect("one for each"));
+    }
+
+    /// The defaults of parameters that can hold anything are set in the
+    /// body, as `undefined` can be one of the values that are given.
+    fn defaults<'p>(&self, params: impl Iterator<Item = &'p mut ast::Pat>) -> Vec<ast::Stmt> {
+        let mut out = Vec::new();
+        for p in params {
+            let ast::Pat::Assign(a) = p else { continue };
+            let ast::Pat::Ident(i) = &*a.left else { continue };
+            if self.known(&self.infer.var(at(&i.id)), a.span).is_some() {
+                continue;
+            }
+            let (span, x) = (a.span, i.id.clone());
+            let test = ast::Expr::Bin(ast::BinExpr {
+                span,
+                op: ast::BinaryOp::EqEqEq,
+                left: Box::new(ast::Expr::Ident(x.clone())),
+                right: Box::new(ast::Expr::Ident(ast::Ident::new_no_ctxt("undefined".into(), span))),
+            });
+            let set = ast::Expr::Assign(ast::AssignExpr { span, op: ast::AssignOp::Assign, left: x.into(), right: a.right.clone() });
+            let cons = Box::new(ast::Stmt::Expr(ast::ExprStmt { span, expr: Box::new(set) }));
+            out.push(ast::Stmt::If(ast::IfStmt { span, test: Box::new(test), cons, alt: None }));
+            *p = ast::Pat::Ident(i.clone());
+        }
+        out
+    }
+
     /// The parameters and the result of a function that is no argument.
     fn function(&self, f: &mut ast::Function) {
+        let params: Vec<ast::Pat> = f.params.iter().map(|p| p.pat.clone()).collect();
+        let first = self.defaults(f.params.iter_mut().map(|p| &mut p.pat));
+        if let Some(b) = &mut f.body {
+            self.vars(&params, &mut b.stmts);
+            b.stmts.splice(0..0, first);
+        }
         f.params.iter_mut().for_each(|p| self.param(&mut p.pat));
         let mut returns = Returns::default();
         f.body.iter().for_each(|b| b.visit_children_with(&mut returns));
@@ -337,7 +435,7 @@ impl Types {
             (true, false) => "Promise",
             _ => {
                 if returns.0 {
-                    f.return_type = any(f.span);
+                    f.return_type = self.ann(&self.infer.result(at(f)), f.span);
                 }
                 return;
             }
@@ -346,7 +444,11 @@ impl Types {
         f.return_type = Some(Box::new(ast::TsTypeAnn { span: f.span, type_ann }));
     }
 
-    fn class(&self, name: Option<&String>, c: &mut ast::Class) {
+    fn class(&self, name: Option<&ast::Ident>, c: &mut ast::Class) {
+        let place = name.map(|n| at(n));
+        let field = |x: &str, span| place.map_or_else(|| any(span), |p| self.ann(&self.infer.field(p, x), span));
+        let name = name.map(|n| n.sym.to_string());
+        let name = name.as_ref();
         let (has, stored) = members(c);
         let classes = Classes(self.classes.clone());
         let mut fields = Vec::new();
@@ -356,17 +458,29 @@ impl Types {
             }
             fields.push(ast::ClassMember::ClassProp(ast::ClassProp {
                 span: c.span,
+                type_ann: field(&x, c.span),
                 key: ast::PropName::Ident(ast::IdentName::new(x.into(), c.span)),
-                type_ann: any(c.span),
                 ..Default::default()
             }));
         }
         c.body.splice(0..0, fields);
         for m in &mut c.body {
             match m {
-                ast::ClassMember::ClassProp(p) if p.type_ann.is_none() => p.type_ann = any(p.span),
-                ast::ClassMember::PrivateProp(p) if p.type_ann.is_none() => p.type_ann = any(p.span),
+                ast::ClassMember::ClassProp(p) if p.type_ann.is_none() => {
+                    p.type_ann = match member_name(&p.key) {
+                        Some(x) if !p.is_static => field(&x, p.span),
+                        _ => any(p.span),
+                    };
+                }
+                ast::ClassMember::PrivateProp(p) if p.type_ann.is_none() => {
+                    p.type_ann = if p.is_static { any(p.span) } else { field(&format!("#{}", p.key.name), p.span) };
+                }
                 ast::ClassMember::Constructor(k) => {
+                    let params = k.params.iter_mut().filter_map(|p| if let ast::ParamOrTsParamProp::Param(p) = p { Some(&mut p.pat) } else { None });
+                    let first = self.defaults(params);
+                    if let Some(b) = &mut k.body {
+                        b.stmts.splice(0..0, first);
+                    }
                     for p in &mut k.params {
                         if let ast::ParamOrTsParamProp::Param(p) = p {
                             self.param(&mut p.pat);
@@ -383,8 +497,8 @@ impl Types {
     /// An argument of a call: what it is called with may be known there.
     fn argument(&mut self, a: &mut ast::ExprOrSpread) {
         match &mut *a.expr {
-            ast::Expr::Arrow(f) => f.visit_mut_children_with(self),
-            ast::Expr::Fn(f) => f.function.visit_mut_children_with(self),
+            ast::Expr::Arrow(f) if self.infer.escapes(at(f)) => f.visit_mut_children_with(self),
+            ast::Expr::Fn(f) if self.infer.escapes(at(&f.function)) => f.function.visit_mut_children_with(self),
             e => e.visit_mut_with(self),
         }
     }
@@ -407,6 +521,19 @@ impl VisitMut for Types {
     }
 
     fn visit_mut_arrow_expr(&mut self, f: &mut ast::ArrowExpr) {
+        if let ast::ArrowFunctionBody::FunctionBody(b) = &mut *f.body {
+            self.vars(&f.params, &mut b.stmts);
+        }
+        let mut first = self.defaults(f.params.iter_mut());
+        if !first.is_empty() {
+            match &mut *f.body {
+                ast::ArrowFunctionBody::FunctionBody(b) => drop(b.stmts.splice(0..0, first)),
+                ast::ArrowFunctionBody::Expr(e) => {
+                    first.push(ast::Stmt::Return(ast::ReturnStmt { span: f.span, arg: Some(e.clone()) }));
+                    *f.body = ast::ArrowFunctionBody::FunctionBody(ast::FunctionBody { span: f.span, stmts: first, ..Default::default() });
+                }
+            }
+        }
         f.params.iter_mut().for_each(|p| self.param(p));
         f.visit_mut_children_with(self);
     }
@@ -432,8 +559,7 @@ impl VisitMut for Types {
     }
 
     fn visit_mut_class_decl(&mut self, c: &mut ast::ClassDecl) {
-        let name = c.ident.sym.to_string();
-        self.class(Some(&name), &mut c.class);
+        self.class(Some(&c.ident), &mut c.class);
         c.visit_mut_children_with(self);
     }
 
@@ -459,8 +585,9 @@ impl VisitMut for Types {
             if i.type_ann.is_some() {
                 continue;
             }
-            if self.numbers.contains(&*i.id.sym) {
-                i.type_ann = ann(ast::TsKeywordTypeKind::TsNumberKeyword, span);
+            let holds = self.infer.var(at(&i.id));
+            if let Some(type_ann) = self.known(&holds, span) {
+                i.type_ann = Some(Box::new(ast::TsTypeAnn { span, type_ann }));
                 continue;
             }
             // A constant is what its value is, but an object or array can
@@ -476,7 +603,7 @@ impl VisitMut for Types {
                 _ => false,
             };
             if v.kind != ast::VarDeclKind::Const || grows {
-                i.type_ann = any(span);
+                i.type_ann = self.function_type(&holds, span).or_else(|| any(span));
             }
         }
         v.visit_mut_children_with(self);

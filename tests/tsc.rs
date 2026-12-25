@@ -648,3 +648,45 @@ fn js_missing_matches_node() {
 fn js_operators_matches_node() {
     run_file("js-operators", "js");
 }
+
+/// JavaScript: lists and trees of objects that can be null.
+#[test]
+fn js_lists_matches_node() {
+    run_file("js-lists", "js");
+}
+
+/// JavaScript: functions, variables and fields that get values of several types.
+#[test]
+fn js_mixed_types_matches_node() {
+    run_file("js-mixed-types", "js");
+}
+
+/// JavaScript: functions that are given to others, scopes and number edge cases.
+#[test]
+fn js_closures_matches_node() {
+    run_file("js-closures", "js");
+}
+
+/// JavaScript: classes with defaults, getters and callbacks.
+#[test]
+fn js_programs_matches_node() {
+    run_file("js-programs", "js");
+}
+
+/// JavaScript: a parser, generators, promises, loops and `finally`.
+#[test]
+fn js_control_matches_node() {
+    run_file("js-control", "js");
+}
+
+/// JavaScript: `var` that is declared again, or in a block.
+#[test]
+fn js_var_matches_node() {
+    run_file("js-var", "js");
+}
+
+/// JavaScript and TypeScript in one program.
+#[test]
+fn js_imports_matches_node() {
+    run_file("js-imports", "js");
+}

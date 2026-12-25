@@ -214,7 +214,7 @@ impl<'a> Compiler<'a> {
         let mut args = Vec::new();
         for p in &tps {
             match env.get(p) {
-                Some(Ty::Null) | None if self.javascript => args.push(self.unknown()),
+                Some(Ty::Null) | None if self.in_javascript => args.push(self.unknown()),
                 Some(Ty::Null) | None => {
                     return self.err(n.span, format!("cannot infer `{p}` of `{}`; give it as `new {}<...>(...)`", c.sym, c.sym));
                 }
@@ -301,7 +301,7 @@ impl<'a> Compiler<'a> {
         let mut args = Vec::new();
         for p in &tps {
             match env.get(p) {
-                Some(Ty::Null) | None if self.javascript => args.push(self.unknown()),
+                Some(Ty::Null) | None if self.in_javascript => args.push(self.unknown()),
                 Some(Ty::Null) | None => {
                     let default = f.type_params.as_ref().and_then(|t| t.params.iter().find(|t| *t.name.sym == **p)?.default.as_ref());
                     let Some(default) = default else {

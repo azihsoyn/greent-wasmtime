@@ -834,6 +834,13 @@ impl<'a> Compiler<'a> {
     /// An expression whose type may come from where it goes: array literals,
     /// closures and `new` of a generic class.
     pub(super) fn expr_hint(&mut self, func: &mut Func, e: &ast::Expr, hint: Option<Ty>) -> R<Ty> {
+        let before = self.enter(e.span());
+        let r = self.expr_hint_in(func, e, hint);
+        self.in_javascript = before;
+        r
+    }
+
+    fn expr_hint_in(&mut self, func: &mut Func, e: &ast::Expr, hint: Option<Ty>) -> R<Ty> {
         if let (Some(h), ast::Expr::Object(o)) = (hint, super::strip(e)) {
             if let Some((_, item)) = self.iteration(h) {
                 return self.iterator_lit(func, o, item);
@@ -1004,7 +1011,7 @@ impl<'a> Compiler<'a> {
     /// Whether arrays take values of any type, and can be read and stored in
     /// past their ends: in JavaScript, but not in the library.
     pub(super) fn loose_arrays(&self, func: &Func) -> bool {
-        self.javascript && !func.name.starts_with("__")
+        self.in_javascript && !func.name.starts_with("__")
     }
 
     /// The arguments that a function with `n` parameters takes: JavaScript
@@ -1114,7 +1121,7 @@ impl<'a> Compiler<'a> {
             return Ok(());
         }
         let mut ty = self.expr(func, e)?;
-        if self.is_unknown(ty) || self.javascript {
+        if self.is_unknown(ty) || self.in_javascript {
             ty = self.to_number(func, e.span(), ty)?;
         }
         match ty {
@@ -1144,7 +1151,8 @@ impl<'a> Compiler<'a> {
         }
         let key = self.member_path(func, m).map(|(k, _)| k);
         let obj = self.expr(func, &m.obj)?;
-        if self.loose_arrays(func) && (obj.nullish() || matches!((obj, &m.prop), (Ty::Str, ast::MemberProp::Computed(_)))) {
+        let obj = self.holder(func, &m.obj, obj, &m.prop, false)?;
+        if self.loose_arrays(func) && (self.is_unknown(obj) || obj.nullish() || matches!((obj, &m.prop), (Ty::Str, ast::MemberProp::Computed(_)))) {
             let unknown = self.unknown();
             self.coerce(func, m.span, unknown, obj)?;
             return self.any_member(func, m.span, &m.prop, unknown);
@@ -1420,6 +1428,7 @@ local.set $x
             _ => None,
         };
         let obj = self.expr_hint(func, &m.obj, hint)?;
+        let obj = if &*p.sym == "hasOwnProperty" { obj } else { self.holder(func, &m.obj, obj, &m.prop, false)? };
         // `x[Symbol.iterator]()` of what is not a class of the library.
         let values = ast::IdentName::new("values".into(), p.span);
         let one = ast::IdentName::new("reduce1".into(), p.span);
@@ -1431,6 +1440,12 @@ local.set $x
             _ if &*p.sym == "reduce" && c.args.len() == 1 && self.is_typed(obj) => &one,
             _ => p,
         };
+        // These also take what is no array.
+        if matches!(obj, Ty::Arr(_)) && matches!(&*p.sym, "concat" | "flat" | "flatMap") && self.loose_arrays(func) {
+            let unknown = self.unknown();
+            self.coerce(func, m.span, unknown, obj)?;
+            return self.any_method(func, c.span, &p.sym, &c.args);
+        }
         if let Ty::Arr(k) = obj {
             func.non_null = non_null;
             return self.array_method(func, c, k, p);
@@ -1618,6 +1633,7 @@ local.set $x
             self.this(func, m.span)?
         } else {
             let ty = self.expr(func, &m.obj)?;
+            let ty = self.holder(func, &m.obj, ty, &m.prop, true)?;
             // Of an object that may be undefined, such as an element that was
             // compared with null: undefined traps.
             match self.non_nullish(ty) {
