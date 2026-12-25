@@ -244,7 +244,7 @@ jobs:
           (cd exp/sg && cargo build --release --locked)
           # The CLI of main with the change, and two of its guests.
           git fetch -q --depth 1 origin main
-          git checkout -q FETCH_HEAD -- src crates Cargo.toml Cargo.lock guests
+          git checkout -q FETCH_HEAD -- src crates guests Cargo.toml Cargo.lock build.rs
           git apply exp/dense-src.patch
           cargo build --release --locked
           rustup target add wasm32-wasip1-threads wasm32-wasip1
