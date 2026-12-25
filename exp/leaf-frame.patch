@@ -1,8 +1,28 @@
 diff --git a/cranelift/codegen/src/isa/aarch64/abi.rs b/cranelift/codegen/src/isa/aarch64/abi.rs
-index d9028735..1cee50f3 100644
+index d9028735..7691c6d3 100644
 --- a/cranelift/codegen/src/isa/aarch64/abi.rs
 +++ b/cranelift/codegen/src/isa/aarch64/abi.rs
-@@ -1497,7 +1497,10 @@ impl ABIMachineSpec for AArch64MachineDeps {
+@@ -798,6 +798,9 @@ impl ABIMachineSpec for AArch64MachineDeps {
+             });
+         }
+ 
++        if !setup_frame && crate::machinst::abi::leaf_frame_nops() {
++            insts.extend([Inst::Nop4, Inst::Nop4]);
++        }
+         insts
+     }
+ 
+@@ -836,6 +839,9 @@ impl ABIMachineSpec for AArch64MachineDeps {
+             insts.extend(Self::gen_sp_reg_adjust(callee_pop_size.try_into().unwrap()));
+         }
+ 
++        if !setup_frame && crate::machinst::abi::leaf_frame_nops() {
++            insts.push(Inst::Nop4);
++        }
+         insts
+     }
+ 
+@@ -1497,7 +1503,10 @@ impl ABIMachineSpec for AArch64MachineDeps {
          // Compute clobber size.
          let clobber_size = compute_clobber_size(call_conv, &regs);
  
@@ -15,20 +35,23 @@ index d9028735..1cee50f3 100644
                  // relative to the Frame Pointer.
                  || incoming_args_size > 0
 diff --git a/cranelift/codegen/src/isa/x64/abi.rs b/cranelift/codegen/src/isa/x64/abi.rs
-index ed9e4829..a3e81aa2 100644
+index ed9e4829..b028c17e 100644
 --- a/cranelift/codegen/src/isa/x64/abi.rs
 +++ b/cranelift/codegen/src/isa/x64/abi.rs
-@@ -622,6 +622,9 @@ impl ABIMachineSpec for X64ABIMachineSpec {
+@@ -622,6 +622,12 @@ impl ABIMachineSpec for X64ABIMachineSpec {
          let r_rbp = Gpr::RBP;
          let w_rbp = Writable::from_reg(r_rbp);
          let mut insts = SmallVec::new();
 +        if frame_layout.setup_area_size == 0 {
++            if crate::machinst::abi::leaf_frame_nops() {
++                insts.push(Inst::nop(4));
++            }
 +            return insts;
 +        }
          // `push %rbp`
          // RSP before the call will be 0 % 16.  So here, it is 8 % 16.
          insts.push(Inst::External {
-@@ -649,12 +652,15 @@ impl ABIMachineSpec for X64ABIMachineSpec {
+@@ -649,12 +655,18 @@ impl ABIMachineSpec for X64ABIMachineSpec {
          _call_conv: isa::CallConv,
          _flags: &settings::Flags,
          _isa_flags: &x64_settings::Flags,
@@ -40,12 +63,15 @@ index ed9e4829..a3e81aa2 100644
  
          let mut insts = SmallVec::new();
 +        if frame_layout.setup_area_size == 0 {
++            if crate::machinst::abi::leaf_frame_nops() {
++                insts.push(Inst::nop(4));
++            }
 +            return insts;
 +        }
          // `mov %rbp, %rsp`
          insts.push(Inst::External {
              inst: asm::inst::movq_mr::new(Writable::from_reg(rsp), rbp).into(),
-@@ -1047,7 +1053,20 @@ impl ABIMachineSpec for X64ABIMachineSpec {
+@@ -1047,7 +1059,20 @@ impl ABIMachineSpec for X64ABIMachineSpec {
          let clobber_size = compute_clobber_size(&regs);
  
          // Compute setup area size.
@@ -68,10 +94,10 @@ index ed9e4829..a3e81aa2 100644
          // Return FrameLayout structure.
          FrameLayout {
 diff --git a/cranelift/codegen/src/machinst/abi.rs b/cranelift/codegen/src/machinst/abi.rs
-index d624aafa..24aae3cc 100644
+index d624aafa..b5bd5e8d 100644
 --- a/cranelift/codegen/src/machinst/abi.rs
 +++ b/cranelift/codegen/src/machinst/abi.rs
-@@ -358,6 +358,13 @@ impl<'a> ArgsAccumulator<'a> {
+@@ -358,6 +358,20 @@ impl<'a> ArgsAccumulator<'a> {
      }
  }
  
@@ -80,6 +106,13 @@ index d624aafa..24aae3cc 100644
 +pub(crate) fn leaf_frame_enabled() -> bool {
 +    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 +    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_LEAF_FRAME").is_none_or(|v| v != "0"))
++}
++
++/// Measurement only: `GREENT_CRANELIFT_LEAF_FRAME=2` puts nops in the place of
++/// the frame, so that all other code stays where it was.
++pub(crate) fn leaf_frame_nops() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_LEAF_FRAME").is_some_and(|v| v == "2"))
 +}
 +
  /// Trait implemented by machine-specific backend to provide information about

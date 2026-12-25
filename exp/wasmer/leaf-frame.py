@@ -5,7 +5,7 @@ MODEL = subprocess.run("lscpu | grep 'Model name'; uname -r; cat /sys/kernel/mm/
 CPU = {"SG_CPU": "neoverse_n2"} if "N2" in MODEL else {"SG_CPU": "neoverse_v3"} if "V3" in MODEL else {}
 D = {"SG_DENSE": "1"}
 O = {"GREENT_CRANELIFT_LEAF_FRAME": "0"}
-V = {"off": {**D, **O}, "off again": {**D, **O}, "on": D}
+V = {"off": {**D, **O}, "off again": {**D, **O}, "on": D, "nops": {**D, "GREENT_CRANELIFT_LEAF_FRAME": "2"}}
 ROUNDS, rnd, tmp = int(E.get("ROUNDS", "60")), random.Random(int(E.get("SHARD", "1"))), tempfile.mkdtemp()
 q = lambda x: sorted(x)[len(x) // 10]
 print(MODEL)
