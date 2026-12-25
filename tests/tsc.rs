@@ -414,6 +414,48 @@ fn greent_runs_typescript() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `greent app.js`, and what cannot be compiled: it goes to the module that
+/// `GREENT_QUICKJS` names, with the arguments after its name.
+#[test]
+fn greent_runs_javascript() {
+    let dir = std::env::temp_dir().join(format!("greent-app-js-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let main = dir.join("main.js");
+    let run = |quickjs: Option<&Path>| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_greent"));
+        c.env_remove("GREENT_QUICKJS").args(quickjs.map(|_| "--dir=.")).arg("--workers=1").arg(&main).args(["a", "b"]);
+        quickjs.map(|q| c.env("GREENT_QUICKJS", q));
+        c.output().unwrap()
+    };
+    std::fs::write(&main, "const f = (a, b) => a + b;\nconsole.log(f(1, 2), f(\"x\", 2));\n").unwrap();
+    let out = run(None);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "3 x2\n", "{}", String::from_utf8_lossy(&out.stderr));
+    // The second run finds the error in the cache.
+    std::fs::write(&main, "console.log(eval(\"1 + 2\"));\n").unwrap();
+    for _ in 0..2 {
+        let out = run(None);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("main.js:1:"), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+    // Writes its arguments, each ended by a NUL.
+    let quickjs = dir.join("qjs.wat");
+    let source = r#"(module
+        (import "wasi_snapshot_preview1" "args_sizes_get" (func $sizes (param i32 i32) (result i32)))
+        (import "wasi_snapshot_preview1" "args_get" (func $get (param i32 i32) (result i32)))
+        (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+        (memory (export "memory") 1)
+        (func (export "_start")
+            (drop (call $sizes (i32.const 0) (i32.const 12)))
+            (drop (call $get (i32.const 64) (i32.const 1024)))
+            (i32.store (i32.const 8) (i32.const 1024))
+            (drop (call $write (i32.const 1) (i32.const 8) (i32.const 1) (i32.const 0)))))"#;
+    std::fs::write(&quickjs, source).unwrap();
+    let out = run(Some(&quickjs));
+    let want = [quickjs.to_str().unwrap(), main.to_str().unwrap(), "a", "b", ""].join("\0");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{}", String::from_utf8_lossy(&out.stderr));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Overloaded functions and methods.
 #[test]
 fn overloads_match_node() {

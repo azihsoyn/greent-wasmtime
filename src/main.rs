@@ -33,15 +33,20 @@ const DEFAULT_EVENT_INTERVAL: u32 = 1024;
 /// Set GREENT_DUMP_ADDRS=<path> to write every traced address (one hex per line).
 const DUMP_ADDRS_ENV: &str = "GREENT_DUMP_ADDRS";
 const LISTEN_BACKLOG: i32 = 4096;
-const USAGE: &str = "usage: greent [OPTIONS] <guest.wasm|guest.wat|app.ts> [guest args...]";
+const USAGE: &str = "usage: greent [OPTIONS] <guest.wasm|guest.wat|app.ts|app.js> [guest args...]";
+/// QuickJS for the programs that greent-tsc cannot compile.
+#[cfg(feature = "tsc")]
+const QUICKJS_ENV: &str = "GREENT_QUICKJS";
 const HELP: &str = "\
 Runs a WebAssembly program with WASI preview 1, scheduling its threads
 (wasi-threads) as M:N green threads. A component (WASI 0.2 or 0.3) runs on one
 thread with Wasmtime's WASI; --dir, --env, the network options and the guest
-arguments apply to it. A TypeScript program (.ts or .mts) is compiled to
-WebAssembly by its types first; it does not run as untyped JavaScript.
+arguments apply to it. A program in TypeScript or JavaScript (.ts, .mts, .js,
+.mjs or .cjs) is compiled to WebAssembly first. If that is not possible, it
+runs on the QuickJS that GREENT_QUICKJS=<qjs.wasm> names (built by
+guests/quickjs/build.sh), which reads it through the directories of --dir.
 
-usage: greent [OPTIONS] <guest.wasm|guest.wat|app.ts> [guest args...]
+usage: greent [OPTIONS] <guest.wasm|guest.wat|app.ts|app.js> [guest args...]
        greent serve [OPTIONS] <component>   (a wasi:http server; greent serve --help)
 
 Options:
@@ -87,6 +92,7 @@ struct Args {
     stats: bool,
     metrics: bool,
     path: String,
+    rest: Vec<String>,
     wasi: WasiCtxBuilder,
     /// The same options for a component.
     #[cfg(feature = "components")]
@@ -226,10 +232,9 @@ fn parse_args() -> wasmtime::Result<Option<Args>> {
         }
     };
     let rest: Vec<String> = it.collect();
-    wasi.args([path.clone()]).args(rest.iter().cloned());
     #[cfg(feature = "components")]
     {
-        component.args = std::iter::once(path.clone()).chain(rest).collect();
+        component.args = std::iter::once(path.clone()).chain(rest.iter().cloned()).collect();
     }
     #[cfg(feature = "components")]
     {
@@ -243,6 +248,7 @@ fn parse_args() -> wasmtime::Result<Option<Args>> {
         stats,
         metrics,
         path,
+        rest,
         wasi,
         #[cfg(feature = "components")]
         component,
@@ -413,14 +419,23 @@ fn lower_priority() {
     }
 }
 
-/// The guest's module; that of a TypeScript program is compiled from it.
-fn read_guest(path: &str, options: &Options) -> wasmtime::Result<Vec<u8>> {
+/// The guest's module, and the file it is from if that is not `path`. That of
+/// a program in TypeScript or JavaScript is compiled from it; if greent-tsc
+/// cannot do that, the module is QuickJS.
+fn read_guest(path: &str, options: &Options) -> wasmtime::Result<(Vec<u8>, Option<String>)> {
+    let read = |path: &str| std::fs::read(path).map_err(|e| wasmtime::Error::msg(format!("cannot read {path}: {e}")));
     #[cfg(feature = "tsc")]
-    if typed_ts::is_typescript(path) {
-        return typed_ts::compile(path, options.cache).map_err(wasmtime::Error::msg);
+    if typed_ts::is_source(path) {
+        let error = match typed_ts::compile(path, options.cache) {
+            Ok(wasm) => return Ok((wasm, None)),
+            Err(e) => e,
+        };
+        let Ok(quickjs) = std::env::var(QUICKJS_ENV) else { return Err(wasmtime::Error::msg(error)) };
+        eprintln!("greent: {error}\ngreent: running it with {quickjs}, much more slowly");
+        return Ok((read(&quickjs)?, Some(quickjs)));
     }
     let _ = options;
-    std::fs::read(path).map_err(|e| wasmtime::Error::msg(format!("cannot read {path}: {e}")))
+    Ok((read(path)?, None))
 }
 
 fn main() -> wasmtime::Result<()> {
@@ -435,9 +450,9 @@ fn main() -> wasmtime::Result<()> {
         lower_priority();
         wait_for_run();
         let options = Options::from_env()?;
-        return Program::tier_up(&options, &read_guest(&path, &options)?);
+        return Program::tier_up(&options, &read_guest(&path, &options)?.0);
     }
-    let Some(args) = parse_args()? else { return Ok(()) };
+    let Some(mut args) = parse_args()? else { return Ok(()) };
     raise_fd_limit();
     let mut options = Options::from_env()?;
     options.workers = args.workers;
@@ -446,7 +461,8 @@ fn main() -> wasmtime::Result<()> {
     if let Some(n) = args.max_threads {
         options.tuning.max_threads = n;
     }
-    let source = read_guest(&args.path, &options)?;
+    let (source, from) = read_guest(&args.path, &options)?;
+    args.wasi.args(from.iter().chain([&args.path]).chain(&args.rest).cloned());
     #[cfg(feature = "components")]
     {
         // A binary is returned as it is; only text is parsed here.
@@ -467,7 +483,7 @@ fn main() -> wasmtime::Result<()> {
     }
     let program = Program::new(&options, &source)?;
     if program.tier_pending() {
-        tier_up(&args.path);
+        tier_up(from.as_ref().unwrap_or(&args.path));
     }
     let tuning = program.tuning();
     let replaced = program.rewritten_atomics();
