@@ -14,13 +14,14 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
-use cap_std::fs::{FileExt, FileType, FileTypeExt, Metadata, MetadataExt, OpenOptions, OpenOptionsExt};
+use cap_std::fs::{FileType, FileTypeExt, Metadata, MetadataExt, OpenOptions, OpenOptionsExt};
 use fs_set_times::SetTimes;
 use rustix::fs::DirEntryExt;
 use wasmtime::{Caller, Linker};
 
 use crate::errno::*;
 use crate::fd::{self, Desc, Kind};
+use crate::memory::GuestMemory;
 use crate::{blocking, reactor};
 use crate::{WasiCtx, WasiView};
 
@@ -597,15 +598,51 @@ fn scatter(ctx: &WasiCtx, iovs: &[(u32, u32)], mut data: &[u8]) -> R {
 }
 
 fn gather(ctx: &WasiCtx, iovs: &[(u32, u32)]) -> R<Vec<u8>> {
-    let mut out = Vec::with_capacity(total_len(iovs));
-    for &(buf, len) in iovs {
-        let n = (len as usize).min(MAX_IO_BYTES - out.len());
-        out.extend(ctx.memory.read(buf, n as u32)?);
-        if out.len() == MAX_IO_BYTES {
-            break;
+    let mut out = Vec::<u8>::with_capacity(total_len(iovs));
+    for v in ctx.memory.host_iovecs(iovs, MAX_IO_BYTES)? {
+        // SAFETY: host_iovecs checked the bounds, and their sum is at most the capacity.
+        unsafe {
+            std::ptr::copy_nonoverlapping(v.iov_base.cast::<u8>(), out.as_mut_ptr().add(out.len()), v.iov_len);
+            out.set_len(out.len() + v.iov_len);
         }
     }
     Ok(out)
+}
+
+/// Guest buffers that the OS reads or writes directly, for file I/O.
+struct GuestBuffers {
+    iov: Vec<libc::iovec>,
+    /// Keeps the memory mapped if the call goes on after its thread is gone.
+    _memory: GuestMemory,
+}
+
+// SAFETY: the pointers go to shared memory, which any thread may use.
+unsafe impl Send for GuestBuffers {}
+
+impl GuestBuffers {
+    fn new(ctx: &WasiCtx, iovs: i32, len: i32) -> R<Self> {
+        let mut iov = ctx.memory.host_iovecs(&iovecs(ctx, iovs, len)?, MAX_IO_BYTES)?;
+        if iov.is_empty() {
+            // Still a call, for its errors; macOS refuses one without any iovec.
+            iov.push(libc::iovec { iov_base: ctx.memory.base().cast(), iov_len: 0 });
+        }
+        Ok(Self { iov, _memory: ctx.memory.clone() })
+    }
+
+    /// Reads into or writes from the buffers, at `offset` or at the file's own position.
+    fn transfer(&self, f: &cap_std::fs::File, write: bool, offset: Option<i64>) -> io::Result<usize> {
+        let (fd, iov, n) = (f.as_raw_fd(), self.iov.as_ptr(), self.iov.len() as libc::c_int);
+        // SAFETY: `new` checked every iovec, at most MAX_IOVS of them, and the memory stays mapped.
+        let n = unsafe {
+            match (write, offset) {
+                (false, None) => libc::readv(fd, iov, n),
+                (true, None) => libc::writev(fd, iov, n),
+                (false, Some(at)) => libc::preadv(fd, iov, n, at),
+                (true, Some(at)) => libc::pwritev(fd, iov, n, at),
+            }
+        };
+        if n < 0 { Err(io::Error::last_os_error()) } else { Ok(n as usize) }
+    }
 }
 
 fn fd_read<T: WasiView>(c: &mut Caller<'_, T>, fd: i32, iovs: i32, iovs_len: i32, out: i32) -> R {
@@ -617,27 +654,26 @@ fn fd_read<T: WasiView>(c: &mut Caller<'_, T>, fd: i32, iovs: i32, iovs_len: i32
         ctx.memory.write_u32(out as u32, n as u32)?;
         return Ok(());
     }
-    let iovs = iovecs(ctx, iovs, iovs_len)?;
-    let mut buf = vec![0u8; total_len(&iovs)];
     let n = match &desc.kind {
         Kind::File(_) => {
-            let (n, back) = file_call(c, &desc, move |f| (&*f).read(&mut buf).map(|n| (n, buf)))?;
-            buf = back;
-            n
+            let buf = GuestBuffers::new(ctx, iovs, iovs_len)?;
+            file_call(c, &desc, move |f| buf.transfer(f, false, None))?
         }
         Kind::Stdin => {
+            let iovs = iovecs(ctx, iovs, iovs_len)?;
+            let mut buf = vec![0u8; total_len(&iovs)];
             // stdin can block for ever: read it off the workers.
-            let (n, back) = T::block_on(c, blocking::run(move || {
+            let (n, buf) = T::block_on(c, blocking::run(move || {
                 let r = io::stdin().lock().read(&mut buf);
                 (r, buf)
             }))?;
-            buf = back;
-            n?
+            let n = n?;
+            scatter(ctx, &iovs, &buf[..n])?;
+            n
         }
         Kind::Dir(_) => return Err(ISDIR.into()),
         Kind::Stdout | Kind::Stderr | Kind::TcpListener(_) | Kind::TcpStream(_) => return Err(BADF.into()),
     };
-    scatter(ctx, &iovs, &buf[..n])?;
     ctx.memory.write_u32(out as u32, n as u32)?;
     Ok(())
 }
@@ -647,10 +683,8 @@ fn fd_pread<T: WasiView>(c: &mut Caller<'_, T>, fd: i32, iovs: i32, iovs_len: i3
     let desc = ctx.fds.get(fd)?;
     file(&desc).map_err(|e| if e == BADF { SPIPE } else { e })?;
     need(&desc, RIGHTS_FD_READ)?;
-    let iovs = iovecs(ctx, iovs, iovs_len)?;
-    let mut buf = vec![0u8; total_len(&iovs)];
-    let (n, buf) = file_call(c, &desc, move |f| f.read_at(&mut buf, offset as u64).map(|n| (n, buf)))?;
-    scatter(ctx, &iovs, &buf[..n])?;
+    let buf = GuestBuffers::new(ctx, iovs, iovs_len)?;
+    let n = file_call(c, &desc, move |f| buf.transfer(f, false, Some(offset)))?;
     ctx.memory.write_u32(out as u32, n as u32)?;
     Ok(())
 }
@@ -664,14 +698,18 @@ fn fd_write<T: WasiView>(c: &mut Caller<'_, T>, fd: i32, iovs: i32, iovs_len: i3
         ctx.memory.write_u32(out as u32, n as u32)?;
         return Ok(());
     }
-    let data = gather(ctx, &iovecs(ctx, iovs, iovs_len)?)?;
     let n = match &desc.kind {
-        Kind::File(_) => file_call(c, &desc, move |f| (&*f).write(&data))?,
+        Kind::File(_) => {
+            let buf = GuestBuffers::new(ctx, iovs, iovs_len)?;
+            file_call(c, &desc, move |f| buf.transfer(f, true, None))?
+        }
         Kind::Stdout => {
+            let data = gather(ctx, &iovecs(ctx, iovs, iovs_len)?)?;
             io::stdout().lock().write_all(&data)?;
             data.len()
         }
         Kind::Stderr => {
+            let data = gather(ctx, &iovecs(ctx, iovs, iovs_len)?)?;
             io::stderr().lock().write_all(&data)?;
             data.len()
         }
@@ -687,8 +725,8 @@ fn fd_pwrite<T: WasiView>(c: &mut Caller<'_, T>, fd: i32, iovs: i32, iovs_len: i
     let desc = ctx.fds.get(fd)?;
     file(&desc).map_err(|e| if e == BADF { SPIPE } else { e })?;
     need(&desc, RIGHTS_FD_WRITE)?;
-    let data = gather(ctx, &iovecs(ctx, iovs, iovs_len)?)?;
-    let n = file_call(c, &desc, move |f| f.write_at(&data, offset as u64))?;
+    let buf = GuestBuffers::new(ctx, iovs, iovs_len)?;
+    let n = file_call(c, &desc, move |f| buf.transfer(f, true, Some(offset)))?;
     ctx.memory.write_u32(out as u32, n as u32)?;
     Ok(())
 }
