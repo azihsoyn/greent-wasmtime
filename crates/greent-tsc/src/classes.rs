@@ -1694,6 +1694,12 @@ local.set $x
         if let ("hasOwnProperty", [k], false) = (&*p.sym, c.args.as_slice(), self.classes[cid].methods.contains_key("hasOwnProperty")) {
             return self.has_own(func, c.span, obj, &k.expr);
         }
+        if self.loose_arrays(func) && self.record_value(obj).is_some() && matches!(&*p.sym, "toString" | "valueOf") && c.args.is_empty() {
+            // It can have one of its own, or not.
+            let unknown = self.unknown();
+            self.coerce(func, m.span, unknown, obj)?;
+            return self.any_method(func, c.span, &p.sym, &c.args);
+        }
         if let (Some(value), false) = (self.record_value(obj), p.sym.starts_with("__")) {
             self.keep_this(func, obj);
             let this = func.this_given.take();

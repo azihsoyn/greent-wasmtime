@@ -368,6 +368,13 @@ impl<'a> Compiler<'a> {
 (return (global.get $undef) (i32.const 1))))"
             );
         }
+        // Those of the classes that extend `Array`; a class that no other
+        // extends needs only one test.
+        for c in (0..count).filter(|&c| self.is_list(Ty::Obj(c)) && self.classes.iter().all(|k| k.parent != Some(c))) {
+            let n = self.cname(c);
+            let (i, _) = self.field(c, "__l").expect("every list has it");
+            let _ = writeln!(out, "(if (ref.test (ref ${n}) (local.get $v)) (then (return (call $v_at (struct.get ${n} {i} (ref.cast (ref ${n}) (local.get $v))) (local.get $i)))))");
+        }
         out.push_str("(ref.null none) (i32.const 0))\n");
 
         out.push_str("(func $v_text (param $v anyref) (result anyref)\n(local $id i32)\n");

@@ -1299,3 +1299,9 @@ fn js_for_await_matches_node() {
 fn js_extends_array_matches_node() {
     run_file("js-extends-array", "js");
 }
+
+/// Methods of objects that are tables.
+#[test]
+fn js_table_methods_match_node() {
+    run_file("js-table-methods", "js");
+}
