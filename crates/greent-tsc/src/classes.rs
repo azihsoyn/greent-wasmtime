@@ -1401,7 +1401,10 @@ impl<'a> Compiler<'a> {
             return self.record_read(func, m, obj, value, missing);
         }
         if let (Ty::Obj(c), Some(name), false) = (obj, field_name(&m.prop), self.is_typed(obj) && matches!(m.prop, ast::MemberProp::Computed(_))) {
-            if let Some((idx, ty)) = self.field(c, &name) {
+            // An error has a message only if it was given one: `get message()`
+            // of a class that extends it is asked.
+            let of_error = matches!(&*name, "message" | "name") && self.has_accessor(c, &format!("get.{name}"));
+            if let Some((idx, ty)) = self.field(c, &name).filter(|_| !of_error) {
                 func.emit(&self.get_field(c, idx));
                 // What a generator returned: nothing if it had ended before.
                 if let (Some((g, args)), "value", Missing::Trap) = (&self.classes[c].generic, &*name, missing) {
@@ -1493,7 +1496,7 @@ impl<'a> Compiler<'a> {
             // A method as a value.
             (Ty::Str | Ty::Int | Ty::Num | Ty::Bool, ast::MemberProp::Ident(p)) if self.loose_arrays(func) && super::by_name::has_method(&p.sym) => self.any_member(func, m.span, &m.prop, obj),
             // One that the program gave it.
-            (Ty::Arr(_), ast::MemberProp::Ident(p)) if self.loose_arrays(func) && !super::by_name::has_method(&p.sym) => self.any_member(func, m.span, &m.prop, obj),
+            (Ty::Arr(_), ast::MemberProp::Ident(p)) if self.loose_arrays(func) && (!super::by_name::has_method(&p.sym) || super::modules::is_method(&p.sym)) => self.any_member(func, m.span, &m.prop, obj),
             // It has no such property.
             (Ty::Str | Ty::Int | Ty::Num | Ty::Bool, ast::MemberProp::Ident(p)) if self.loose_arrays(func) && !super::by_name::has_method(&p.sym) => {
                 func.emit("drop\nglobal.get $undef");
@@ -1700,7 +1703,7 @@ local.set $x
         let c = on_text.as_ref().unwrap_or(c);
         // These also take what is no array.
         let other = !super::by_name::has_method(&p.sym) && !p.sym.starts_with(['@', '_']);
-        if matches!(obj, Ty::Arr(_)) && (other || matches!(&*p.sym, "concat" | "flat" | "flatMap")) && self.loose_arrays(func) {
+        if matches!(obj, Ty::Arr(_)) && (other || matches!(&*p.sym, "concat" | "flat" | "flatMap" | "hasOwnProperty" | "propertyIsEnumerable")) && self.loose_arrays(func) {
             let unknown = self.unknown();
             self.coerce(func, m.span, unknown, obj)?;
             return self.any_method(func, c.span, &p.sym, &c.args);
@@ -1745,6 +1748,9 @@ local.set $x
             self.coerce(func, m.span, unknown, obj)?;
             return self.any_method(func, c.span, &p.sym, &c.args);
         }
+        if matches!(obj, Ty::Fn(_)) && self.loose_arrays(func) && &*p.sym == "toString" {
+            return self.library_call(func, c.span, "__text", obj, Vec::new(), None);
+        }
         let Ty::Obj(cid) = obj else {
             return self.err(m.span, format!("{} has no methods", self.tn(obj)));
         };
@@ -1763,7 +1769,7 @@ local.set $x
             self.coerce(func, m.span, unknown, obj)?;
             return self.any_method(func, c.span, &p.sym, &c.args);
         }
-        if let (Some(value), false) = (self.record_value(obj), p.sym.starts_with("__")) {
+        if let (Some(value), false) = (self.record_value(obj), p.sym.starts_with("__") && !(self.loose_arrays(func) && !self.classes[cid].methods.contains_key(&*p.sym))) {
             self.keep_this(func, obj);
             let this = func.this_given.take();
             let ty = self.record_read(func, m, obj, value, Missing::Trap)?;

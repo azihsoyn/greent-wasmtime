@@ -263,6 +263,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) 
             in_javascript: false,
             javascript: needs.javascript.clone(),
             own: needs.own.clone(),
+            bare_literals: &needs.bare,
             functions: needs.functions.0.clone(),
             fn_lengths: needs.functions.1.clone(),
             fn_names: HashMap::new(),
@@ -475,6 +476,8 @@ struct Compiler<'a> {
     javascript: Vec<Span>,
     /// `Needs::own`.
     own: HashMap<String, String>,
+    /// `Needs::bare`
+    bare_literals: &'a HashSet<u32>,
     in_javascript: bool,
     dynamic: dynamic::Dynamic,
     /// Whether a literal of an `any` can get other properties later.
@@ -1326,6 +1329,11 @@ impl<'a> Compiler<'a> {
             (Ty::Opt, Ty::Undef) => {
                 func.emit("drop");
                 func.emit(opt::UNDEFINED);
+                return Ok(());
+            }
+            // One of numbers and `undefined`.
+            (Ty::Opt, Ty::Union(_)) if self.assignable(want, got) => {
+                func.emit("call $opt_take");
                 return Ok(());
             }
             _ => {}
@@ -2468,7 +2476,8 @@ impl<'a> Compiler<'a> {
         if alt_ty == Ty::Void {
             return self.err(c.alt.span(), "a void value has no result");
         }
-        let ty = self.joined(cons_ty, alt_ty);
+        let optional = |t: Ty| t.numeric() || matches!(t, Ty::Undef | Ty::Opt);
+        let ty = if hint == Some(Ty::Opt) && optional(cons_ty) && optional(alt_ty) { Ty::Opt } else { self.joined(cons_ty, alt_ty) };
         cons.push_str(Self::join_code(cons_ty, ty));
         alt.push_str(Self::join_code(alt_ty, ty));
         func.emit(&format!("if (result {})", self.wt(ty)));
@@ -3335,7 +3344,7 @@ impl<'a> Compiler<'a> {
                 return self.expr(func, callee);
             }
             let undefined = i.optional && self.is_absent(func, &i.sym);
-            if !named && !undefined && func.binding(&i.sym).is_none() && !self.globals.contains_key(&*i.sym) {
+            if !named && !undefined && func.binding(&i.sym).is_none() && !self.globals.contains_key(&*i.sym) && !self.top_vars.contains_key(&*i.sym) {
                 self.signed(i.span, &i.sym)?;
                 return self.err(i.span, format!("`{}` is not a function", i.sym));
             }

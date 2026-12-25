@@ -105,7 +105,8 @@ pub(super) fn declared_in(module: &ast::Module) -> HashSet<String> {
 pub(super) fn names(module: &ast::Module) -> HashSet<String> {
     let mut found = Found::default();
     module.visit_with(&mut found);
-    let node: HashSet<&str> = NODE.split_whitespace().collect();
+    // Node has these only since a while: programs ask for them in a `try`.
+    let node: HashSet<&str> = NODE.split_whitespace().filter(|n| !matches!(*n, "localStorage" | "sessionStorage" | "navigator")).collect();
     let Found { read, declared, stored } = found;
     read.into_iter().filter(|n| !declared.contains(n) && !stored.contains(n) && !node.contains(&**n) && !n.starts_with("__") && !n.contains(['%', '@', '$', '.'])).collect()
 }

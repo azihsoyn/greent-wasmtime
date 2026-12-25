@@ -1,0 +1,16 @@
+const set = Object.setPrototypeOf || ({ __proto__: [] } instanceof Array ? 1 : 2); console.log(typeof set);
+var c = undefined; var o = {}; var cmp = o.cmp && (function (f) { return function (n) { return f(n); }; })(o.cmp); console.log((function str(n) { if (n === undefined) return; if (typeof n === "number") return "" + n; var out = ""; var ks = Object.keys(n).sort(cmp && cmp(n)); for (var i = 0; i < ks.length; i++) { var k = ks[i]; out += k + str(n[k]); } return out; })({ b: 1, a: { d: 1 } }));
+function f() { var a = Array.prototype.slice.call(arguments, 0); a[0] = 9; return a; } console.log(f(1, 2)); var g = function (fn) { return function () { var l = arguments[arguments.length - 1]; return [l, arguments.length]; }; }; console.log(g(1)(1, 2, 3));
+let n = 3; const gen = (x) => x + n; Object.defineProperties(gen, { count: { get: () => n }, clear: { value: () => { n = 0; } } }); console.log(gen(1), gen.count); gen.clear(); console.log(gen.count, gen(1));
+const m = Object.create(null); m.a = 1; const r = { path: "x", params: Object.create(null) }; r.params.id = "1"; console.log(r, m); const mk = (k, v) => { var p = Object.create(null); p[k] = v; return { p: p }; }; console.log(mk("a", "b"));
+const P = (new Function("return this"))().Promise; console.log(typeof P);
+const G = globalThis; console.log(typeof G, G.Promise === Promise);
+function Ex(message, node) { var tmp = Error.prototype.constructor.call(this, message); for (var idx = 0; idx < props.length; idx++) this[props[idx]] = tmp[props[idx]]; if (node) this.line = node; } var props = ["description", "fileName", "message", "name", "stack"]; Ex.prototype = new Error(); const e = new Ex("m", 4); console.log(e.message, e.line, e instanceof Error, e.name);
+function Iterator(next) { this.next = next; } Iterator.prototype.toString = function () { return "[I]"; }; console.log(String(new Iterator(1)), new Iterator(2).next);
+var call = Function.prototype.call; console.log(call.call(function (x) { return this.a + x; }, { a: 3 }, 4));
+var ts = Function.prototype.toString; function q() { } console.log(ts.call(q) === q.toString());
+function Record(x) { this.x = x; } Record.prototype.g = function () { return this.x; }; var R = Record; console.log(new Record(3).g(), typeof R);
+const t = performance; console.log(typeof t.now(), typeof performance);
+var A = function A(x) { this.x = x; }; A.prototype.f = function () { return this.x; }; var B = (function (A) { function B(x) { A.call(this, x); this.y = 1; } if (A) B.__proto__ = A; B.prototype = Object.create(A && A.prototype); B.prototype.constructor = B; B.prototype.g = function () { return this.f() + this.y; }; return B; }(A)); console.log(new B(2).g(), new B(1) instanceof A);
+var addIndex = (function () { function c1(fn) { return function f1(a) { if (arguments.length === 0) return f1; return fn.apply(this, arguments); }; } return c1(function addIndex(fn) { return function () { var args = Array.prototype.slice.call(arguments, 0); return fn.apply(this, args); }; }); })(); console.log(addIndex(function (a, b) { return a + b; })(1, 2));
+var X = function () { function X(fn) { this.f = fn; } X.prototype["@@t/step"] = function (acc, x) { return this.f(acc, x); }; return X; }(); var x = new X(function (a, b) { return a + b; }); console.log(x["@@t/step"](1, 2));

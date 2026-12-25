@@ -43,7 +43,7 @@ fn target(a: &ast::AssignExpr) -> Option<(&ast::Expr, &str)> {
 fn binds(e: &ast::Expr, name: &str) -> bool {
     let ast::Expr::Call(c) = e else { return false };
     let ast::Callee::Expr(f) = &c.callee else { return false };
-    named(f).filter(|f| f.1 == "bind").and_then(|f| named(f.0)).is_some_and(|f| f.1 == name)
+    named(f).filter(|f| f.1 == "bind").and_then(|f| named(f.0)).is_some_and(|f| f.1 == name && matches!(f.0, ast::Expr::This(_)))
 }
 
 /// What the program has.
@@ -176,6 +176,8 @@ struct Change {
     found: Found,
     methods: HashSet<(String, String)>,
     names: HashSet<String>,
+    /// What the program declares.
+    declared: HashSet<String>,
     class: Option<String>,
     /// The next place, after all source, for what is made here.
     places: std::cell::Cell<u32>,
@@ -317,6 +319,10 @@ impl VisitMut for Change {
         let ast::Expr::Member(m) = e else { return };
         let Some((x, name)) = named(&ast::Expr::Member(m.clone())).filter(|f| self.names.contains(f.1)).map(|(x, n)| (x.clone(), n.to_string())) else { return };
         let span = m.span;
+        // `console.log`
+        if matches!(&x, ast::Expr::Ident(i) if super::globals::ALIASED.contains(&&*i.sym) && !self.declared.contains(&*i.sym)) {
+            return;
+        }
         let own = format!("{name}{OWN}");
         if matches!(&x, ast::Expr::Member(p) if matches!(&p.prop, ast::MemberProp::Ident(p) if &*p.sym == "prototype")) {
             if matches!(named(&x), Some((ast::Expr::Ident(c), _)) if self.changed(&c.sym, &name)) {
@@ -362,6 +368,6 @@ pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>]) {
         return;
     }
     let names = methods.iter().map(|m| m.1.clone()).collect();
-    let mut change = Change { found, methods, names, class: None, places: std::cell::Cell::new(u32::MAX - 100) };
+    let mut change = Change { found, methods, names, declared: super::undeclared::declared(files), class: None, places: std::cell::Cell::new(u32::MAX - 100) };
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut change));
 }

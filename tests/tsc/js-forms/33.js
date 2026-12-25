@@ -1,0 +1,1 @@
+async function f(x) { const t = x && x.then; if (typeof t === "function") { return await new Promise((a, b) => t.call(x, a, b)); } return x; } f(Promise.resolve(4)).then((v) => console.log(v)); f(3).then((v) => console.log(v)); f({ then(a) { a(6); } }).then((v) => console.log(v));

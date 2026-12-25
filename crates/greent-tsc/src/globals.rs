@@ -46,7 +46,7 @@ const CONSTANTS: &str = "random: () => Math.random(), E: 2.718281828459045, LN10
     PI: 3.141592653589793, SQRT1_2: 0.7071067811865476, SQRT2: 1.4142135623730951";
 const CONSOLE: [&str; 5] = ["log", "info", "debug", "warn", "error"];
 /// The classes that can be values (`class_values.rs`).
-const CLASSES: [&str; 14] = ["String", "Number", "Boolean", "Object", "Array", "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "Map", "Set", "WeakMap", "Date"];
+const CLASSES: [&str; 17] = ["String", "Number", "Boolean", "Object", "Array", "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "Map", "Set", "WeakMap", "WeakSet", "Date", "RegExp", "Promise"];
 
 fn value(name: &str) -> String {
     format!("$${name}")
@@ -128,7 +128,7 @@ impl Values {
         let known = if is_global(name) {
             "globalThis"
         } else {
-            let all = ["Math", "JSON", "console"].into_iter().chain(FUNCTIONS.iter().map(|f| f.0));
+            let all = ["Math", "JSON", "console", "performance"].into_iter().chain(FUNCTIONS.iter().map(|f| f.0));
             all.into_iter().find(|n| *n == name)?
         };
         self.used.insert(known);
@@ -165,15 +165,28 @@ impl VisitMut for Values {
                         *e = ident(&static_name(PLAIN + i), m.span);
                         return;
                     }
+                    let known = is_global(&o.sym) && !self.declared.contains(&*o.sym) && !self.declared.contains(&*p.sym) && !self.stored.contains(&*p.sym);
+                    if known && CLASSES.contains(&&*p.sym) {
+                        *e = ident(&p.sym, m.span);
+                        return;
+                    }
                 }
                 self.visit_mut_member_expr(m);
                 return;
             }
             ast::Expr::Call(c) => {
+                let spread = c.args.iter().any(|a| a.spread.is_some());
+                let function = |e: &ast::Expr| matches!(e, ast::Expr::Ident(i) if FUNCTIONS.iter().any(|f| *f.0 == *i.sym));
                 match &mut c.callee {
+                    // `setTimeout(...a)` and `setTimeout.apply(x, a)` need a
+                    // function that takes any arguments.
+                    ast::Callee::Expr(f) if spread && function(f) => f.visit_mut_with(self),
+                    ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Member(m) if function(&m.obj) && matches!(&m.prop, ast::MemberProp::Ident(p) if matches!(&*p.sym, "apply" | "call"))) => {
+                        f.as_mut_member().expect("just seen").obj.visit_mut_with(self);
+                    }
                     ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Ident(i) if !self.stored.contains(&*i.sym)) => {}
                     // `Math[f](x)` is for `by_name.rs`.
-                    ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Member(m) if m.prop.is_computed() && matches!(&*m.obj, ast::Expr::Ident(o) if matches!(&*o.sym, "Math" | "JSON" | "console"))) => {
+                    ast::Callee::Expr(f) if !spread && matches!(&**f, ast::Expr::Member(m) if m.prop.is_computed() && matches!(&*m.obj, ast::Expr::Ident(o) if matches!(&*o.sym, "Math" | "JSON" | "console"))) => {
                         if let ast::Expr::Member(m) = &mut **f {
                             m.prop.visit_mut_with(self);
                         }
@@ -255,7 +268,7 @@ pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<Str
     }
     let mut members = Vec::new();
     if values.used.contains("globalThis") {
-        for n in ["Math", "JSON", "console"].into_iter().chain(FUNCTIONS.iter().map(|f| f.0)) {
+        for n in ["Math", "JSON", "console", "performance"].into_iter().chain(FUNCTIONS.iter().map(|f| f.0)) {
             if said.names.contains(n) {
                 values.used.insert(n);
                 members.push(format!("{n}: {}", value(n)));
@@ -276,7 +289,7 @@ pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<Str
         let _ = writeln!(out, "const {} = ({}) => {};", static_name(i), STATICS[i].2, STATICS[i].3);
     }
     let given = |of: &str, names: &[&str]| names.iter().filter(|n| said.names.contains(**n)).map(|n| format!("{n}: {of}.{n}")).collect::<Vec<_>>().join(", ");
-    for (name, members) in [("Math", format!("{CONSTANTS}, {}", given("Math", &MATH))), ("JSON", given("JSON", &["parse", "stringify"])), ("console", given("console", &CONSOLE))] {
+    for (name, members) in [("Math", format!("{CONSTANTS}, {}", given("Math", &MATH))), ("JSON", given("JSON", &["parse", "stringify"])), ("console", given("console", &CONSOLE)), ("performance", "now: () => performance.now()".into())] {
         if values.used.contains(name) {
             let _ = writeln!(out, "const {} = {{ {members} }};", value(name));
         }
@@ -290,7 +303,7 @@ pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<Str
 
 /// Static methods as functions: the class, the name, the parameters and the
 /// body. The last ones are not values elsewhere (`untyped.rs`).
-const STATICS: [(&str, &str, &str, &str); 28] = [
+const STATICS: [(&str, &str, &str, &str); 29] = [
     ("Object", "keys", "x", "Object.keys(x)"),
     ("Object", "values", "x", "Object.values(x)"),
     ("Object", "entries", "x", "Object.entries(x)"),
@@ -307,6 +320,7 @@ const STATICS: [(&str, &str, &str, &str); 28] = [
     ("String", "fromCharCode", "...a", "String.fromCharCode(...a)"),
     ("Object", "assign", "x, ...a", "Object.assign(x, ...a)"),
     ("Object", "hasOwn", "x, k", "Object.hasOwn(x, k)"),
+    ("Object", "setPrototypeOf", "x, p", "Object.setPrototypeOf(x, p)"),
     ("Array", "of", "...a", "a"),
     ("Array", "from", "x, f", "f === undefined ? Array.from(x) : Array.from(x, f)"),
     ("String", "fromCodePoint", "...a", "String.fromCodePoint(...a)"),
@@ -386,7 +400,7 @@ impl Visit for Counts {
 }
 
 /// What a variable can be another name of.
-const ALIASED: [&str; 25] = [
+pub(super) const ALIASED: [&str; 25] = [
     "Object", "Array", "Number", "String", "Boolean", "Date", "Promise", "Map", "Set", "WeakMap", "WeakSet", "RegExp", "Symbol", "Error", "TypeError", "RangeError", "SyntaxError",
     "ReferenceError", "Reflect", "Math", "JSON", "console", "Intl", "Buffer", "performance",
 ];

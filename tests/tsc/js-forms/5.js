@@ -1,0 +1,8 @@
+const m = /\[(?<c>\d+)m/.exec("[31m") || { groups: {} }; let code; if (m.groups.c !== undefined) { const c = Number.parseFloat(m.groups.c); code = c === 39 ? undefined : c; } console.log(code, code ? `${code}` : "");
+const f = (c) => { let d; d = c === 39 ? undefined : c; return d; }; console.log(f(3));
+const f1 = (a) => a + 1; f1.state = { x: 1 }; const s = f1.state; delete f1.state; console.log(s, f1.state); const r = /a/; r.state = 5; const t = r.state; delete r.state; console.log(t, r.state, r.test("a"));
+var o = (function () { return (typeof Symbol === "function" && Symbol.observable) || "@@observable"; })(); console.log(o);
+class E { constructor() { this.a = 1; } log(x) { return 5; } } function ext(o, p) { for (var k in p) o[k] = p[k]; return o; } var e = new E(); ext(e, { log: function (x) { return x; } }); console.log(e.log(3));
+var A = function A(x) { this.x = x; }; A.prototype.f = function () { return this.x; }; var B = /*@__PURE__*/(function (A) { function B() { A.apply(this, arguments); } if (A) B.__proto__ = A; B.prototype = Object.create(A && A.prototype); B.prototype.constructor = B; B.prototype.g = function g() { return A.prototype.f.call(this) + 1; }; return B; }(A)); console.log(new B(2).g(), new B(1) instanceof A);
+var a = [1]; console.log(a.hasOwnProperty(0), a.hasOwnProperty("length"), a.hasOwnProperty("x")); function h(p, o) { return Object.prototype.hasOwnProperty.call(o, p); } console.log(h("0", [5]), h("length", "abc"), h("a", function () { }));
+class X { constructor(fn) { this.g = fn; } "a/step"(acc, x) { return this.g(acc, x); } } var x = new X(function (a, b) { return a + b; }); function call(o) { return o["a/step"](1, 2); } console.log(call(x), call({ "a/step": (a, b) => a * b }), typeof x["a/step"]);

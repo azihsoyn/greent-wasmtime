@@ -1,0 +1,16 @@
+const l1 = require('./exported/d1');
+const l2 = require('./exported/d2');
+const l3 = require('./exported/d3');
+const l4 = require('./exported/d4');
+const l5 = require('./exported/d5');
+const l6 = require('./exported/d6');
+const l7 = require('./exported/d7');
+const l8 = require('./exported/d8');
+console.log(typeof l1, l1(1));
+console.log(typeof l2, l2(1));
+console.log(new l3.S().g(), typeof l3.E.next);
+console.log(new l4.S().g());
+console.log(typeof l5, l5(1));
+console.log(typeof l6, l6(1));
+console.log(typeof l7, l7(1));
+console.log(typeof l8, l8(1));

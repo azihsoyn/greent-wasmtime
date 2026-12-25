@@ -66,3 +66,7 @@ export function parse(path: string): ParsedPath {
   const dir = base === trimmed(path) ? "" : dirname(path);
   return { root, dir, base, ext, name: ext === "" ? base : base.slice(0, base.length - ext.length) };
 }
+export function format(p: { root?: string; dir?: string; base?: string; ext?: string; name?: string }): string {
+  const dir = p.dir ?? p.root ?? "", base = p.base ?? (p.name ?? "") + (p.ext ?? "");
+  return dir === "" ? base : dir === p.root ? dir + base : dir + "/" + base;
+}

@@ -211,3 +211,37 @@ pub(super) fn rewrite(m: &mut ast::Module) {
     }
     m.body = stmts.into_iter().map(ast::ModuleItem::Stmt).collect();
 }
+
+/// `function f(...a) { a = b; }` as `function f(...%a) { let a = %a; a = b; }`:
+/// what the variable holds later need not be an array.
+pub(super) struct Rests;
+
+impl Rests {
+    fn apart(p: &mut ast::Pat, stmts: &mut Vec<ast::Stmt>) {
+        let ast::Pat::Rest(r) = p else { return };
+        let ast::Pat::Ident(i) = &mut *r.arg else { return };
+        if !super::nested::changes(stmts, &i.id.sym) {
+            return;
+        }
+        let own = i.id.clone();
+        let given = ast::Ident::new_no_ctxt(format!("%{}", own.sym).into(), r.dot3_token);
+        i.id = given.clone();
+        let d = ast::VarDeclarator { span: own.span, name: ast::Pat::Ident(own.into()), init: Some(Box::new(ast::Expr::Ident(given))), definite: false };
+        stmts.insert(0, ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span: d.span, kind: ast::VarDeclKind::Var, decls: vec![d], ..Default::default() }))));
+    }
+}
+
+impl VisitMut for Rests {
+    fn visit_mut_function(&mut self, f: &mut ast::Function) {
+        f.visit_mut_children_with(self);
+        if let (Some(p), Some(b)) = (f.params.last_mut(), &mut f.body) {
+            Self::apart(&mut p.pat, &mut b.stmts);
+        }
+    }
+    fn visit_mut_arrow_expr(&mut self, a: &mut ast::ArrowExpr) {
+        a.visit_mut_children_with(self);
+        if let (Some(p), ast::ArrowFunctionBody::FunctionBody(b)) = (a.params.last_mut(), &mut *a.body) {
+            Self::apart(p, &mut b.stmts);
+        }
+    }
+}

@@ -74,6 +74,21 @@ pub(super) struct Needs {
     pub(super) own: HashMap<String, String>,
     /// See `names.rs`.
     pub(super) functions: super::names::Functions,
+    /// Where `Object.create(null)`, which is a `{}` now, was.
+    pub(super) bare: HashSet<u32>,
+}
+
+/// Finds those.
+struct Bare<'c>(&'c SourceMap, HashSet<u32>);
+
+impl Visit for Bare<'_> {
+    fn visit_object_lit(&mut self, o: &ast::ObjectLit) {
+        use swc_common::SourceMapper;
+        if o.props.is_empty() && self.0.span_to_snippet(o.span).is_ok_and(|s| s.starts_with("Object.create(")) {
+            self.1.insert(o.span.lo.0);
+        }
+        o.visit_children_with(self);
+    }
 }
 
 impl Needs {
@@ -166,6 +181,13 @@ impl File {
     }
 }
 
+/// Names of the language that the library uses. A program that declares one
+/// gets another name for its own.
+const LANGUAGE: [&str; 27] = [
+    "AggregateError", "ArrayBuffer", "Date", "Error", "Generator", "Iterable", "IterableIterator", "Iterator", "IteratorResult", "Map", "Partial", "Pick", "Promise", "PromiseLike", "Proxy", "RangeError", "Readonly", "Record",
+    "ReferenceError", "RegExp", "Set", "SyntaxError", "TypeError", "WeakMap", "WeakRef", "WeakSet", "DataView",
+];
+
 /// What a statement starts with that runs a file: `"%run 3"`.
 const RUN: &str = "%run ";
 
@@ -206,7 +228,7 @@ fn node_module(spec: &str) -> Option<&'static str> {
         "buffer" => include_str!("node/buffer.ts"),
         "greent:same" => include_str!("node/same.ts"),
         "fs/promises" => include_str!("node/fs_promises.ts"),
-        "path" => include_str!("node/path.ts"),
+        "path" | "path/posix" => include_str!("node/path.ts"),
         "process" => include_str!("node/process.ts"),
         "greent:sys" => include_str!("node/sys.ts"),
         "greent:threads" => include_str!("node/threads.ts"),
@@ -347,6 +369,7 @@ impl Joiner<'_> {
         if name != "library.ts" && !name.starts_with("node:") {
             super::by_name::instances(&mut module);
             if javascript {
+                super::prototypes::quoted_in(&mut module);
                 let names = super::factories::rewrite(&mut module);
                 self.lifted.borrow_mut().extend(names);
                 super::globals::aliases_in(&mut module);
@@ -354,6 +377,7 @@ impl Joiner<'_> {
                 module.visit_mut_with(&mut super::protos::Spread::default());
                 super::compiled::rewrite(&mut module);
                 module.visit_mut_with(&mut super::accessors::Accessors);
+                module.visit_mut_with(&mut super::hoist::Rests);
                 super::hoist::functions(&mut module);
                 super::hoist::rewrite(&mut module);
             }
@@ -364,6 +388,7 @@ impl Joiner<'_> {
             super::symbols::rewrite(&mut module, javascript).or_else(|(span, why)| self.err(span, why))?;
         }
         if javascript {
+            module.visit_mut_with(&mut super::nested::Members);
             // Its types come from the whole program (`finish`).
             self.javascript.borrow_mut().push(Span::new(fm.start_pos, fm.end_pos));
             return Ok(module);
@@ -873,7 +898,16 @@ impl Joiner<'_> {
             let stmts = module.body.into_iter().filter_map(|i| if let ast::ModuleItem::Stmt(s) = i { Some(s) } else { None });
             scripts[0].splice(0..0, stmts);
         }
-        let super::untyped::Added { taken, by_name, on_values, reflects, in_functions, names } = super::untyped::add_types(scripts, outside);
+        let mut looked = MethodNames::default();
+        scripts.iter().for_each(|s| s.visit_with(&mut looked));
+        if !looked.read.is_empty() {
+            let text = looked.read.iter().map(|n| format!("function {METHOD}{n}(...a) {{ return this.{n}(...a); }}\n")).collect();
+            let module = self.parse("methods.js", text)?;
+            let stmts = module.body.into_iter().filter_map(|i| if let ast::ModuleItem::Stmt(s) = i { Some(s) } else { None });
+            scripts[0].splice(0..0, stmts);
+        }
+        let super::untyped::Added { taken, by_name, on_values, reflects, in_functions, mut names } = super::untyped::add_types(scripts, outside);
+        names.extend(looked.read.iter().map(|n| (format!("{METHOD}{n}"), n.clone())));
         if !taken.is_empty() {
             let mut functions = self.functions.borrow_mut();
             let mut names = Vec::new();
@@ -954,12 +988,19 @@ impl Joiner<'_> {
         let mut new_names: HashMap<(usize, String), String> = HashMap::new();
         let mut renamed = Vec::new();
         for (id, file) in self.files.iter().enumerate() {
+            let mut hides = HashSet::new();
+            for s in &file.stmts {
+                if let ast::Stmt::Decl(d @ (ast::Decl::Class(_) | ast::Decl::Fn(_) | ast::Decl::Var(_))) = s {
+                    declared(d, &mut hides);
+                }
+            }
+            hides.retain(|n| LANGUAGE.contains(&&**n));
             for name in &file.decls {
                 let entity = Entity::Decl(id, name.clone());
                 let taken = |other: usize| {
                     other != id && used[other].contains(name) && meanings[other].get(name) != Some(&entity)
                 };
-                if file.of == 0 && name != DEFAULT && !(0..self.files.len()).any(taken) {
+                if file.of == 0 && name != DEFAULT && !hides.contains(name) && !(0..self.files.len()).any(taken) {
                     continue;
                 }
                 let mut new = format!("{name}{}{id}", if file.of == 0 { "$m" } else { OWN });
@@ -1027,9 +1068,14 @@ impl Joiner<'_> {
                 replaced = &super::class_values::ASKED;
                 library_text = library_text.replace("//%c ", "");
             }
+            let mut names = MethodNames::default();
+            scripts.iter().for_each(|s| s.visit_with(&mut names));
+            if !names.read.is_empty() {
+                let cases: String = names.read.iter().map(|n| (n, names.of_value(n))).filter(|n| !n.1.is_empty()).map(|(n, is)| format!(" case \"{n}\": return {is};")).collect();
+                let none = "function __hasMethod(x: any, key: string): boolean {";
+                library_text = library_text.replacen(none, &format!("{none} switch (key) {{{cases} }}"), 1);
+            }
             if by_name || on_values {
-                let mut names = MethodNames::default();
-                scripts.iter().for_each(|s| s.visit_with(&mut names));
                 names.choose();
                 if !by_name {
                     names.classes.clear();
@@ -1041,7 +1087,7 @@ impl Joiner<'_> {
                 let case = |(i, n): (usize, &String)| {
                     // What these do depends on how many arguments there are.
                     let few = match n.as_str() {
-                        "sort" => format!("a.length === 0 ? of.{NAMED}{i}() : "),
+                        "sort" => format!("a[0] === undefined ? of.{NAMED}{i}() : "),
                         "fill" | "splice" => format!("a.length === 1 ? of.{NAMED}{i}(a[0]) : a.length === 2 ? of.{NAMED}{i}(a[0], a[1]) : "),
                         _ => String::new(),
                     };
@@ -1075,11 +1121,14 @@ impl Joiner<'_> {
             if below || super::grown::on_lists(&scripts) {
                 library_text = library_text.replace("//%r ", "");
             }
-            if in_functions {
-                library_text = library_text.replace("//%q ", "");
-            }
             if reflects {
                 library_text = super::reflect::library(&library_text);
+                if super::grown::any(&scripts) {
+                    library_text = library_text.replace("//%g ", "");
+                }
+            }
+            if in_functions {
+                library_text = library_text.replace("//%q ", "");
             }
             let primitives = super::primitives::defined(&scripts);
             if !primitives.is_empty() {
@@ -1166,7 +1215,9 @@ impl Joiner<'_> {
         if props.0.contains("toJSON") {
             library_text = library_text.replace("//%j ", "");
         }
-        if props.0.contains("groupBy") || library_text.contains("class __Proxy ") {
+        let mut bare = Bare(self.cm, HashSet::new());
+        body.iter().for_each(|i| i.visit_with(&mut bare));
+        if !bare.1.is_empty() || props.0.contains("groupBy") || library_text.contains("class __Proxy ") {
             library_text = library_text.replace("//%b ", "");
         }
         if wanted.contains("URL") || wanted.contains("URLSearchParams") {
@@ -1242,15 +1293,16 @@ impl Joiner<'_> {
                 declared(d, &mut own);
             }
         }
-        let mut needs = Needs { javascript: self.javascript.take(), functions: self.functions.take(), own: renamed.iter().cloned().collect(), ..Needs::default() };
+        let mut needs = Needs { javascript: self.javascript.take(), functions: self.functions.take(), own: renamed.iter().cloned().collect(), bare: bare.1, ..Needs::default() };
         for (names, uses, start, item) in items {
             if start {
                 needs.start.extend(names.iter().cloned());
             }
             let is_fn = matches!(&item, ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Fn(_))));
             let keep = is_fn || names.is_disjoint(&own);
-            needs.items.push((names, uses, is_fn));
             if keep {
+                // The program's own `Iterator` is not the library's.
+                needs.items.push((names, uses, is_fn));
                 library.push(item);
             }
         }
@@ -1290,7 +1342,7 @@ impl VisitMut for NamedMethods<'_> {
 /// The names of the methods of classes, and the strings of the program that
 /// are names of methods of arrays, strings or numbers.
 #[derive(Default)]
-struct MethodNames {
+pub(super) struct MethodNames {
     classes: BTreeSet<String>,
     texts: BTreeSet<String>,
     /// All strings, and those that are joined with others.
@@ -1298,9 +1350,32 @@ struct MethodNames {
     parts: BTreeSet<String>,
     /// The names that are used, such as `Map`.
     used: HashSet<String>,
+    /// Those of the properties in `if (x.map)` and `const m = x.map`.
+    read: BTreeSet<String>,
+}
+
+/// Before the name of the function that stands for a method of the language.
+pub(super) const METHOD: &str = "$$m$";
+
+/// Whether values of the language have a method of this name.
+pub(super) fn is_method(name: &str) -> bool {
+    OF_VALUES.iter().chain(&OF_CLASSES).any(|t| t.1.contains(&name))
 }
 
 impl MethodNames {
+    /// `e` is only looked at.
+    fn look(&mut self, e: &ast::Expr) {
+        if let ast::Expr::Member(ast::MemberExpr { prop: ast::MemberProp::Ident(p), .. }) = super::strip(e) {
+            if is_method(&p.sym) {
+                self.read.insert(p.sym.to_string());
+                if matches!(&*p.sym, "catch" | "finally" | "then") {
+                    // Async functions make them without the name.
+                    self.used.insert("Promise".into());
+                }
+            }
+        }
+    }
+
     /// `texts` from all the strings. A name can also be two of them.
     fn choose(&mut self) {
         let tables = || OF_VALUES.iter().chain(OF_CLASSES.iter().filter(|(c, _)| self.used.contains(c.rsplit(' ').next().expect("a name"))));
@@ -1334,7 +1409,8 @@ const OF_VALUES: [(&str, &[&str]); 4] = [
 ];
 
 /// And those of classes of the library, if the program names them.
-const OF_CLASSES: [(&str, &[&str]); 4] = [
+const OF_CLASSES: [(&str, &[&str]); 5] = [
+    ("x instanceof Promise", &["catch", "finally", "then"]),
     ("x instanceof Map", &["clear", "delete", "entries", "forEach", "get", "has", "keys", "set", "values"]),
     ("x instanceof Set", &["add", "clear", "delete", "entries", "forEach", "has", "keys", "values"]),
     ("x instanceof RegExp", &["exec", "test"]),
@@ -1366,7 +1442,32 @@ impl Visit for MethodNames {
         }
         n.visit_children_with(self);
     }
+    fn visit_unary_expr(&mut self, u: &ast::UnaryExpr) {
+        if matches!(u.op, ast::UnaryOp::TypeOf | ast::UnaryOp::Bang) {
+            self.look(&u.arg);
+        }
+        u.visit_children_with(self);
+    }
+    fn visit_if_stmt(&mut self, i: &ast::IfStmt) {
+        self.look(&i.test);
+        i.visit_children_with(self);
+    }
+    fn visit_cond_expr(&mut self, c: &ast::CondExpr) {
+        self.look(&c.test);
+        c.visit_children_with(self);
+    }
+    fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
+        if let Some(e) = &d.init {
+            self.look(e);
+        }
+        d.visit_children_with(self);
+    }
     fn visit_bin_expr(&mut self, b: &ast::BinExpr) {
+        use ast::BinaryOp as B;
+        if matches!(b.op, B::LogicalAnd | B::LogicalOr | B::NullishCoalescing | B::EqEq | B::EqEqEq | B::NotEq | B::NotEqEq) {
+            self.look(&b.left);
+            self.look(&b.right);
+        }
         if b.op == ast::BinaryOp::Add {
             for e in [&b.left, &b.right] {
                 if let ast::Expr::Lit(ast::Lit::Str(s)) = &**e {
@@ -1730,6 +1831,10 @@ impl Rename<'_> {
             ast::Expr::Ident(i) => self.names.get(&*i.sym).cloned()?,
             ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) => {
                 let f = self.namespace(obj)?;
+                // All paths are those of POSIX here.
+                if &*p.sym == "posix" && self.joiner.path_of(f).is_some_and(|p| p.as_os_str() == "node:path") {
+                    return Some(f);
+                }
                 self.joiner.exported(f, &p.sym, p.span, &mut HashSet::new()).ok()??
             }
             _ => return None,
@@ -1809,8 +1914,9 @@ impl VisitMut for Rename<'_> {
 
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
         // A namespace is an object, so it is there: `typeof ns !==
-        // "undefined" && ns && ns.f`.
-        let is = |e: &ast::Expr| e.is_ident() && self.namespace(e).is_some();
+        // "undefined" && ns && ns.f`. What `module.exports` is set to can be
+        // anything.
+        let is = |e: &ast::Expr| e.is_ident() && self.namespace(e).is_some_and(|f| !(self.joiner.files[f].mixed() && self.joiner.files[f].exports.contains_key(DEFAULT)));
         match e {
             ast::Expr::Unary(u) if u.op == ast::UnaryOp::TypeOf && is(super::strip(&u.arg)) => {
                 *e = super::records::text("object", u.span);

@@ -10,7 +10,7 @@
 //! // module.exports = (function () { ... })();
 //! ```
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use swc_common::{Span, Spanned};
 use swc_ecma_ast as ast;
@@ -497,6 +497,204 @@ fn without_effect(s: &ast::Stmt) -> bool {
     super::is_member(&c.callee, "Object", "setPrototypeOf") && matches!(&c.args[..], [a, b] if this(&a.expr) && of_class(open(&b.expr)))
 }
 
+/// `createErrorClass((_super) => function E(a) { _super(this); ... })`, of
+/// `rxjs`, as `class E extends Error { constructor(a) { super(); ... } }`.
+fn error_class(e: &ast::Expr) -> Option<ast::Expr> {
+    let ast::Expr::Call(c) = e else { return None };
+    let ast::Callee::Expr(f) = &c.callee else { return None };
+    let known = match open(f) {
+        ast::Expr::Ident(i) => &*i.sym == "createErrorClass",
+        ast::Expr::Member(ast::MemberExpr { prop: ast::MemberProp::Ident(p), .. }) => &*p.sym == "createErrorClass",
+        _ => false,
+    };
+    let [with] = &c.args[..] else { return None };
+    let ast::Expr::Fn(with) = open(&with.expr) else { return None };
+    let [ast::Param { pat: ast::Pat::Ident(parent), .. }] = &with.function.params[..] else { return None };
+    let [ast::Stmt::Return(ast::ReturnStmt { arg: Some(made), .. })] = &with.function.body.as_ref()?.stmts[..] else { return None };
+    let ast::Expr::Fn(made) = open(made).clone() else { return None };
+    let mut body = made.function.body?;
+    let first = body.stmts.iter_mut().find_map(|s| match s {
+        ast::Stmt::Expr(e) => match &mut *e.expr {
+            ast::Expr::Call(c) if matches!(&c.callee, ast::Callee::Expr(f) if is_name(f, &parent.id.sym)) => Some(c),
+            _ => None,
+        },
+        _ => None,
+    });
+    let first = first.filter(|_| known)?;
+    let span = c.span;
+    first.callee = ast::Callee::Super(ast::Super { span });
+    first.args.clear();
+    let params = made.function.params.into_iter().map(ast::ParamOrTsParamProp::Param).collect();
+    let made_by = ast::Constructor { span, key: ast::PropName::Ident(ast::IdentName::new("constructor".into(), span)), params, body: Some(body), ..Default::default() };
+    let class = ast::Class { span, super_class: Some(Box::new(ast::Expr::Ident(ident("Error", span)))), body: vec![ast::ClassMember::Constructor(made_by)], ..Default::default() };
+    Some(ast::Expr::Class(ast::ClassExpr { ident: made.ident, class: Box::new(class) }))
+}
+
+/// `Object.create(P.prototype, Object.getOwnPropertyDescriptors(x))` as
+/// `Object.assign(Object.create(P.prototype), x)`, and
+/// `Object.create(P.prototype, { ... })` with `Object.defineProperties`.
+fn copies(e: &mut ast::Expr) {
+    let ast::Expr::Call(c) = &*e else { return };
+    let [proto, from] = &c.args[..] else { return };
+    let of_class = matches!(open(&proto.expr), ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) if obj.is_ident() && &*p.sym == "prototype");
+    if !of_class || !super::is_member(&c.callee, "Object", "create") {
+        return;
+    }
+    let (how, from) = match open(&from.expr) {
+        ast::Expr::Call(all) if all.args.len() == 1 && super::is_member(&all.callee, "Object", "getOwnPropertyDescriptors") => ("assign", all.args[0].clone()),
+        // One with `constructor` says what a class extends (`prototypes.rs`).
+        ast::Expr::Object(o) if !o.props.iter().any(|p| matches!(p, ast::PropOrSpread::Prop(p) if matches!(&**p, ast::Prop::KeyValue(kv) if super::objects::prop_name(&kv.key).as_deref() == Some("constructor")))) => ("defineProperties", from.clone()),
+        _ => return,
+    };
+    let span = c.span;
+    let made = ast::Expr::Call(ast::CallExpr { args: vec![proto.clone()], ..c.clone() });
+    let assign = ast::MemberExpr { span, obj: Box::new(ast::Expr::Ident(ident("Object", span))), prop: ast::MemberProp::Ident(ast::IdentName::new(how.into(), span)) };
+    let args = vec![ast::ExprOrSpread { spread: None, expr: Box::new(made) }, from];
+    *e = ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(ast::Expr::Member(assign))), args, ..Default::default() });
+}
+
+/// `Error.prototype.constructor.call(this, m)` as `new Error(m)`: an error
+/// that is called makes another one.
+fn error_called(e: &ast::Expr) -> Option<ast::Expr> {
+    let ast::Expr::Call(c) = e else { return None };
+    let ast::Callee::Expr(f) = &c.callee else { return None };
+    fn of<'e>(e: &'e ast::Expr, name: &str) -> Option<&'e ast::Expr> {
+        match open(e) {
+            ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) if &*p.sym == name => Some(obj),
+            _ => None,
+        }
+    }
+    let error = of(of(of(f, "call")?, "constructor")?, "prototype")?;
+    let args = match &c.args[..] {
+        [this, args @ ..] if this.spread.is_none() => args.to_vec(),
+        _ => return None,
+    };
+    let known = matches!(error, ast::Expr::Ident(i) if super::prototypes::is_error(&i.sym));
+    known.then(|| ast::Expr::New(ast::NewExpr { span: c.span, callee: Box::new(error.clone()), args: Some(args), ..Default::default() }))
+}
+
+/// Whether these are the statements of a function that makes any class extend
+/// any other, as the helper `__extends` does. Classes are known here before
+/// the program runs, so that cannot work.
+fn extends_any(stmts: &[ast::Stmt]) -> bool {
+    struct News(bool);
+    impl Visit for News {
+        fn visit_new_expr(&mut self, n: &ast::NewExpr) {
+            self.0 |= is_name(&n.callee, "__");
+        }
+        fn visit_function(&mut self, _: &ast::Function) {}
+    }
+    let mut news = News(false);
+    let declared = stmts.iter().any(|s| matches!(s, ast::Stmt::Decl(ast::Decl::Fn(f)) if &*f.ident.sym == "__"));
+    if declared {
+        stmts.iter().for_each(|s| s.visit_with(&mut news));
+    }
+    declared && news.0
+}
+
+/// What `require` gives for `util.inherits`: the function (true), or an
+/// object with it.
+fn gives_inherits(e: &ast::Expr) -> Option<bool> {
+    match open(e) {
+        ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) => (&*p.sym == "inherits" && gives_inherits(obj) == Some(false)).then_some(true),
+        e => match required(e)?.value.as_str()? {
+            "inherits" => Some(true),
+            "util" | "node:util" => Some(false),
+            _ => None,
+        },
+    }
+}
+
+/// Calls of `inherits(B, A)`, from the package `inherits` or from `util`, as
+/// `util.inherits(B, A)`, which `prototypes.rs` knows.
+fn inherits(m: &mut ast::Module) {
+    struct Calls {
+        functions: HashSet<String>,
+        objects: HashSet<String>,
+        /// Whether something uses `B.super_`.
+        parents: bool,
+    }
+    impl Calls {
+        fn known(&self, s: &ast::Stmt) -> Option<ast::CallExpr> {
+            let ast::Stmt::Expr(e) = s else { return None };
+            let ast::Expr::Call(c) = open(&e.expr) else { return None };
+            let ast::Callee::Expr(f) = &c.callee else { return None };
+            let is = match open(f) {
+                ast::Expr::Ident(i) => self.functions.contains(&*i.sym),
+                ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) => &*p.sym == "inherits" && (matches!(open(obj), ast::Expr::Ident(i) if self.objects.contains(&*i.sym)) || gives_inherits(obj) == Some(false)),
+                f => gives_inherits(f) == Some(true),
+            };
+            (is && matches!(&c.args[..], [a, b] if a.expr.is_ident() && b.expr.is_ident())).then(|| c.clone())
+        }
+        fn each(&self, s: ast::Stmt) -> Vec<ast::Stmt> {
+            let Some(mut c) = self.known(&s) else { return vec![s] };
+            let span = c.span;
+            let member = |of: ast::Expr, name: &str| ast::MemberExpr { span, obj: Box::new(of), prop: ast::MemberProp::Ident(ast::IdentName::new(name.into(), span)) };
+            c.callee = ast::Callee::Expr(Box::new(ast::Expr::Member(member(ast::Expr::Ident(ident("util", span)), "inherits"))));
+            let left = ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(member((*c.args[0].expr).clone(), "super_")));
+            let set = ast::AssignExpr { span, op: ast::AssignOp::Assign, left, right: c.args[1].expr.clone() };
+            let statement = |e: ast::Expr| ast::Stmt::Expr(ast::ExprStmt { span, expr: Box::new(e) });
+            let mut all = vec![statement(ast::Expr::Call(c))];
+            all.extend(self.parents.then(|| statement(ast::Expr::Assign(set))));
+            all
+        }
+    }
+    impl VisitMut for Calls {
+        fn visit_mut_stmts(&mut self, stmts: &mut Vec<ast::Stmt>) {
+            stmts.visit_mut_children_with(self);
+            *stmts = std::mem::take(stmts).into_iter().flat_map(|s| self.each(s)).collect();
+        }
+        fn visit_mut_module_items(&mut self, items: &mut Vec<ast::ModuleItem>) {
+            items.visit_mut_children_with(self);
+            let each = |i: ast::ModuleItem| match i {
+                ast::ModuleItem::Stmt(s) => self.each(s).into_iter().map(ast::ModuleItem::Stmt).collect(),
+                i => vec![i],
+            };
+            *items = std::mem::take(items).into_iter().flat_map(each).collect();
+        }
+    }
+    #[derive(Default)]
+    struct Parents(bool);
+    impl Visit for Parents {
+        fn visit_ident_name(&mut self, i: &ast::IdentName) {
+            self.0 |= &*i.sym == "super_";
+        }
+    }
+    let mut parents = Parents::default();
+    m.visit_with(&mut parents);
+    let mut calls = Calls { functions: HashSet::new(), objects: HashSet::new(), parents: parents.0 };
+    for i in &m.body {
+        let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Var(v))) = i else { continue };
+        for d in &v.decls {
+            let Some(what) = d.init.as_deref().and_then(gives_inherits) else { continue };
+            match &d.name {
+                ast::Pat::Ident(i) => drop(if what { calls.functions.insert(i.id.sym.to_string()) } else { calls.objects.insert(i.id.sym.to_string()) }),
+                ast::Pat::Object(o) if !what => calls.functions.extend(o.props.iter().filter_map(|p| match p {
+                    ast::ObjectPatProp::Assign(a) if &*a.key.sym == "inherits" => Some("inherits".to_string()),
+                    ast::ObjectPatProp::KeyValue(kv) if super::objects::prop_name(&kv.key).as_deref() == Some("inherits") => Some(kv.value.as_ident()?.id.sym.to_string()),
+                    _ => None,
+                })),
+                _ => {}
+            }
+        }
+    }
+    m.visit_mut_with(&mut calls);
+    // The package itself is not needed then.
+    let mut names = HashMap::<String, usize>::new();
+    struct Count<'n>(&'n mut HashMap<String, usize>);
+    impl Visit for Count<'_> {
+        fn visit_ident(&mut self, i: &ast::Ident) {
+            *self.0.entry(i.sym.to_string()).or_default() += 1;
+        }
+    }
+    m.visit_with(&mut Count(&mut names));
+    for i in &mut m.body {
+        let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Var(v))) = i else { continue };
+        v.decls.retain(|d| !matches!((&d.name, &d.init), (ast::Pat::Ident(i), Some(e)) if gives_inherits(e) == Some(true) && names.get(&*i.id.sym) == Some(&1)));
+    }
+    m.body.retain(|i| !matches!(i, ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Var(v))) if v.decls.is_empty()));
+}
+
 /// `Object.assign(new Error(m), { a: 1 })` as `((e) => { e.a = 1; return e; })(new Error(m))`.
 fn error_with(e: &ast::Expr) -> Option<ast::Expr> {
     let ast::Expr::Call(c) = e else { return None };
@@ -626,12 +824,18 @@ impl VisitMut for Plain {
         c.visit_mut_children_with(self);
     }
     fn visit_mut_stmts(&mut self, stmts: &mut Vec<ast::Stmt>) {
-        stmts.retain(|s| !without_effect(s));
+        stmts.retain(|s| !without_effect(s) && helper(s).is_none_or(|h| h.0 != "__extends"));
+        if extends_any(stmts) {
+            let span = stmts[0].span();
+            let thrown = super::this::call("__noExtends", Vec::new(), span);
+            *stmts = vec![ast::Stmt::Expr(ast::ExprStmt { span, expr: Box::new(thrown) })];
+        }
         stmts.visit_mut_children_with(self);
     }
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
         e.visit_mut_children_with(self);
-        if let Some(new) = error_with(e) {
+        copies(e);
+        if let Some(new) = error_with(e).or_else(|| error_called(e)).or_else(|| error_class(e)) {
             *e = new;
         }
     }
@@ -735,6 +939,7 @@ fn errors(m: &ast::Module) -> HashSet<String> {
 }
 
 pub(super) fn rewrite(m: &mut ast::Module) {
+    inherits(m);
     let babel = babel(m);
     let assigned = super::captures::assigned(m);
     m.visit_mut_with(&mut Plain { assigned, errors: errors(m) });

@@ -1,0 +1,2 @@
+var h = globalThis.Hx; var c = { log: function (l) { var m = ["log"][l]; if (!console[m]) m = "log"; for (var n = arguments.length, a = Array(n > 1 ? n - 1 : 0), k = 1; k < n; k++) a[k - 1] = arguments[k]; console[m].apply(console, a); } }; c.log(0, "q"); var log = c.log; exports.log = log;
+function f(l) { if (typeof l["fantasy-land/reduce"] === "function") return 1; return l["x y"]; } console.log(f([1]), f({ "x y": 2 }));

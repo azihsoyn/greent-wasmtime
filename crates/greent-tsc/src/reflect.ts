@@ -198,6 +198,11 @@ function __define(x: unknown, k: unknown, about: any): unknown {
   if (__kind(x) < 5) throw new TypeError("Object.defineProperty called on non-object");
   if (__kind(about) < 5) throw new TypeError("Property description must be an object: " + __text(about));
   if (x instanceof __Proxy) { __define(x.__t, key, about); return x; }
+  //%q if (__kind(x) === 5) {
+  //%q   if (__ownOf(x) === null) { const t: Record<string, unknown> = {}; __setFnTable(x, t); }
+  //%q   __define(__ownOf(x), key, about);
+  //%q   return x;
+  //%q }
   const old = __describe(x, key), get = about.get, set = about.set;
   if (old !== undefined && !__truthy(old.configurable) && (get !== undefined || set !== undefined || !__truthy(old.writable))) throw new TypeError("Cannot redefine property: " + key);
   const flag = (name: string): boolean => {
@@ -208,6 +213,12 @@ function __define(x: unknown, k: unknown, about: any): unknown {
   const value = __hasKey(about, "value") || old === undefined ? about.value : old.value;
   if (get === undefined && set === undefined && shown && free && again && (!__isRecord(x) || (x as Record<string, unknown>).__defined(key) === null)) { __any___put(x, [key, value]); return x; }
   if (get === undefined && set === undefined && shown && !__isRecord(x)) { __any___put(x, [key, value]); return x; }
+  //%g if (get === undefined && set === undefined && __kind(x) === 7) {
+  //%g   __any___put(x, [key, value]);
+  //%g   const more = __moreOf(x);
+  //%g   if (more !== undefined && more.__has(key)) more.__define(key, new __Defined(value, get, set, shown, free, again));
+  //%g   return x;
+  //%g }
   if (!__isRecord(x)) throw new TypeError("Object.defineProperty of this object is not supported yet");
   (x as Record<string, unknown>).__define(key, new __Defined(value, get, set, shown, free, again));
   return x;

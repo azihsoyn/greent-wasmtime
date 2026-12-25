@@ -160,7 +160,7 @@ impl VisitMut for Computed<'_> {
 }
 
 /// The methods of the prototypes, and the static ones.
-fn methods(class: &str, on_prototype: bool) -> &'static [&'static str] {
+pub(super) fn methods(class: &str, on_prototype: bool) -> &'static [&'static str] {
     match (class, on_prototype) {
         ("Array", true) => &[
             "at", "concat", "copyWithin", "entries", "every", "fill", "filter", "find", "findIndex", "findLast", "findLastIndex", "flat", "flatMap", "forEach", "includes", "indexOf", "join", "keys",
@@ -180,6 +180,7 @@ fn methods(class: &str, on_prototype: bool) -> &'static [&'static str] {
         ("Array", false) => &["from", "isArray", "of"],
         ("ArrayBuffer", false) => &["isView"],
         ("Symbol", true) => &["toString", "valueOf"],
+        ("RegExp", true) => &["exec", "test", "toString"],
         ("Number", false) => &["isFinite", "isInteger", "isNaN", "isSafeInteger", "parseFloat", "parseInt"],
         ("String", false) => &["fromCharCode", "fromCodePoint", "raw"],
         ("Date", false) => &["UTC", "now", "parse"],
@@ -298,7 +299,26 @@ struct Looked<'n> {
 const FUNCTIONS: &str = "Symbol Promise Map Set WeakMap WeakSet Array Object String Number Boolean Function Date RegExp Error TypeError Uint8Array Int32Array Float64Array ArrayBuffer Proxy BigInt parseInt parseFloat isNaN setTimeout clearTimeout setInterval queueMicrotask structuredClone URL";
 const OBJECTS: &str = "JSON Math Reflect console process globalThis Intl";
 
+/// What `Reflect` has.
+const REFLECT: [&str; 14] = [
+    "apply", "construct", "defineProperty", "deleteProperty", "get", "getOwnPropertyDescriptor", "getPrototypeOf", "has", "isExtensible", "ownKeys", "preventExtensions", "set", "setPrototypeOf", "toString",
+];
+
+/// What `Symbol` has.
+const SYMBOL: [&str; 21] = [
+    "asyncDispose", "asyncIterator", "dispose", "for", "hasInstance", "isConcatSpreadable", "iterator", "keyFor", "length", "match", "matchAll", "name", "prototype", "replace", "search", "species",
+    "split", "toPrimitive", "toString", "toStringTag", "unscopables",
+];
+
 impl Looked<'_> {
+    /// Whether `e` is something that `Symbol` or `Reflect` does not have.
+    fn lacks(&self, e: &ast::Expr) -> bool {
+        match member_of(e) {
+            Some(("Symbol", n, false)) => !SYMBOL.contains(&n) && !self.own.contains("Symbol"),
+            Some(("Reflect", n, false)) => !REFLECT.contains(&n) && !self.own.contains("Reflect"),
+            _ => false,
+        }
+    }
     /// `typeof Symbol !== "undefined"`, in either order.
     fn known_type(&self, b: &ast::BinExpr) -> Option<bool> {
         let same = match b.op {
@@ -435,9 +455,10 @@ impl VisitMut for Looked<'_> {
     fn visit_mut_call_expr(&mut self, c: &mut ast::CallExpr) {
         // `X.prototype.f.call(x)` and `X.f(x)` are no values.
         match &mut c.callee {
+            ast::Callee::Expr(f) if self.lacks(f) => **f = super::this::call("__notThere", vec![text("this", f.span())], f.span()),
             ast::Callee::Expr(f) if member_of(f).is_some() => {}
             ast::Callee::Expr(f) => match &mut **f {
-                ast::Expr::Member(m) if member_of(&m.obj).is_some_and(|m| m.2) && matches!(&m.prop, ast::MemberProp::Ident(p) if matches!(&*p.sym, "call" | "apply" | "bind")) => {}
+                ast::Expr::Member(m) if member_of(&m.obj).is_some_and(|m| m.2) && matches!(&m.prop, ast::MemberProp::Ident(p) if matches!(&*p.sym, "call" | "apply")) => {}
                 f => f.visit_mut_with(self),
             },
             _ => {}
@@ -453,6 +474,14 @@ impl VisitMut for Looked<'_> {
             let args = args.iter().map(|a| (*a.expr).clone()).collect();
             *e = super::this::call("__noFunction", args, e.span());
         }
+        if let ast::Expr::New(n) = e {
+            if let ast::Expr::Ident(c) = &*n.callee {
+                if matches!(&*c.sym, "String" | "Number" | "Boolean") && !self.own.contains(&*c.sym) {
+                    let args = std::iter::once(text(&c.sym, n.span)).chain(n.args.iter().flatten().map(|a| (*a.expr).clone())).take(2).collect();
+                    *e = super::this::call("__noWrapper", args, n.span);
+                }
+            }
+        }
         if !self.own.contains("Date") {
             of_date(e);
             // A text of now, whatever its arguments are.
@@ -467,6 +496,11 @@ impl VisitMut for Looked<'_> {
         }
         let span = e.span();
         let there = |e: &ast::Expr| self.is_there(e);
+        // `Symbol.observable`, which only some libraries add.
+        if self.lacks(e) {
+            *e = ident("undefined", span);
+            return;
+        }
         match e {
             ast::Expr::Bin(b) if matches!(b.op, ast::BinaryOp::LogicalAnd) => settle(&mut b.left, &there),
             ast::Expr::Cond(c) => settle(&mut c.test, &there),
@@ -542,11 +576,9 @@ impl VisitMut for Looked<'_> {
             }
             ast::Expr::Member(_) if there(e) => {
                 if let Some((class, name, true)) = member_of(e) {
-                    if class != "Function" {
-                        let f = format!("{name}%{class}");
-                        self.made.insert(f.clone(), (class.to_string(), name.to_string()));
-                        *e = ident(&f, span);
-                    }
+                    let f = format!("{name}%{class}");
+                    self.made.insert(f.clone(), (class.to_string(), name.to_string()));
+                    *e = ident(&f, span);
                 }
                 return;
             }
@@ -631,7 +663,7 @@ impl VisitMut for Instances {
                 ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::EqEqEq, left: Box::new(kind), right: Box::new(text("function", span)) })
             }
             "Object" => super::this::call("__isObject", vec![x], span),
-            "String" | "Number" | "Boolean" => ast::Expr::Seq(ast::SeqExpr { span, exprs: vec![Box::new(x), Box::new(not(false))] }),
+            "String" | "Number" | "Boolean" | "BigInt" | "Symbol" => ast::Expr::Seq(ast::SeqExpr { span, exprs: vec![Box::new(x), Box::new(not(false))] }),
             _ => return,
         };
         *e = ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(new) });

@@ -228,6 +228,12 @@ function __array_filterAs<T, U>(a: T[]): U[] {
   return out;
 }
 
+function __array_sortBy<T>(a: T[], cmp: unknown): T[] {
+  if (cmp === undefined) return __array_sort0(a);
+  if (__kind(cmp) !== 5) throw new TypeError("The comparison function must be either a function or undefined [" + __text(cmp) + "]");
+  return __array_sort(a, (x, y) => __valueToNumber(__call(cmp, [x, y])));
+}
+function __array_toSortedBy<T>(a: T[], cmp: unknown): T[] { return __array_sortBy(__array_slice(a), cmp); }
 function __array_toSorted<T>(a: T[], cmp: (x: T, y: T) => number): T[] { return __array_sort(__array_slice(a), cmp); }
 function __array_toSorted0<T>(a: T[]): T[] { return __array_sort0(__array_slice(a)); }
 function __array_toReversed<T>(a: T[]): T[] { return __array_reverse(__array_slice(a)); }
@@ -3191,6 +3197,17 @@ function __Object_assign<V>(to: Record<string, V>, ...from: Record<string, V>[])
 
 // A function that makes a class, called again (`factories.rs`).
 function __noOtherClass(name: string): any { throw new Error("a class cannot be made here yet: " + name); }
+// `Object.setPrototypeOf(x, p)`. A class has the static members of what it
+// extends already.
+function __setProto(x: unknown, p: unknown): any {
+  if (__kind(x) === 5 || (p === null && __isRecord(x))) return x;
+  throw new TypeError("Object.setPrototypeOf of this object is not supported yet");
+}
+function __errorLine(name: unknown, message: unknown): string { return __text(message) === "" ? __text(name) : __text(name) + ": " + __text(message); }
+// `new String(x)`
+function __notThere(name: string): any { throw new TypeError(name + " is not a function"); }
+function __noExtends(): any { throw new TypeError("a class that is only known when the program runs cannot be extended here"); }
+function __noWrapper(name: string, x?: unknown): any { throw new TypeError("objects of the class " + name + " are not supported here"); }
 // `new Function(text)`: there is no compiler in the program.
 function __noFunction(...a: unknown[]): any { throw new Error("a function cannot be made from a text here"); }
 // `Object.prototype` as a value, to compare what it has with what others
@@ -3584,6 +3601,8 @@ function __any___remove(x: unknown, a: unknown[]): unknown {
   if (__kind(x) === 6 && key !== "length") return __any___put(x, [key, undefined]) === undefined;
   //%q const own = __kind(x) === 5 ? __ownOf(x) : null;
   //%q if (own !== null && own.__has(key)) return own.__remove(key);
+  //%r const onX = __onLists.get(x);
+  //%r if (onX !== undefined && (onX as Record<string, unknown>).__has(key)) return (onX as Record<string, unknown>).__remove(key);
   if (__kind(x) === 7) {
     const n = __size(x);
     for (let i = 0; i < n; i++) if (__keyAt(x, i) === key && __optionalAt(x, i)) { __putAt(x, i, undefined); return true; }
@@ -3637,6 +3656,16 @@ function __spreadInto(to: unknown, x: unknown): void {
 }
 
 // `x.key` for an `any`.
+// `x.key` that is only looked at, and the function for a method `key` of the
+// language.
+function __propertyOrMethod(x: unknown, key: string, method: unknown): unknown {
+  const v = __property(x, key);
+  return v === undefined && __hasMethod(x, key) ? method : v;
+}
+// `modules.rs` adds the names.
+function __hasMethod(x: any, key: string): boolean {
+  return false;
+}
 function __property(x: unknown, key: string): unknown {
   //%p if (x instanceof __Proxy) return x.__read(key, x);
   if (__isRecord(x)) return (x as Record<string, unknown>).__get(key);

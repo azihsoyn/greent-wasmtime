@@ -31,9 +31,10 @@ fn target(e: &ast::Expr) -> Option<&ast::Expr> {
             _ => None,
         },
         ast::Expr::Call(c) if super::is_member(&c.callee, "Object", "defineProperty") => match &c.args[..] {
-            [a, k, _] if a.spread.is_none() && k.spread.is_none() && !k.expr.is_lit() => Some(super::strip(&a.expr)),
+            [a, k, _] if a.spread.is_none() && k.spread.is_none() && !(k.expr.is_lit() && a.expr.is_this()) => Some(super::strip(&a.expr)),
             _ => None,
         },
+        ast::Expr::Call(c) if super::is_member(&c.callee, "Object", "defineProperties") => c.args.first().map(|a| super::strip(&a.expr)),
         _ => None,
     }
 }
@@ -61,6 +62,70 @@ struct Found {
     held: HashMap<String, HashSet<String>>,
     stored: HashSet<String>,
     protos: HashSet<String>,
+    /// The functions that store such names in a parameter, with its place,
+    /// and the variables that functions are given, by the names of both.
+    puts: HashSet<(String, usize)>,
+    given: Vec<(String, usize, String)>,
+}
+
+/// Whether a function stores such names in a variable.
+struct PutsIn<'n>(&'n str, bool);
+
+impl Visit for PutsIn<'_> {
+    fn visit_expr(&mut self, e: &ast::Expr) {
+        self.1 |= matches!(target(e), Some(ast::Expr::Ident(i)) if &*i.sym == self.0);
+        if !self.1 {
+            e.visit_children_with(self);
+        }
+    }
+}
+
+/// The variables that hold elements of `%args`, with their places.
+#[derive(Default)]
+struct OfArguments(Vec<(usize, String)>);
+
+impl Visit for OfArguments {
+    fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
+        let (ast::Pat::Ident(i), Some(ast::Expr::Member(m))) = (&d.name, d.init.as_deref()) else { return };
+        if let (ast::Expr::Ident(of), ast::MemberProp::Computed(k)) = (&*m.obj, &m.prop) {
+            if let ("%args", ast::Expr::Lit(ast::Lit::Num(n))) = (&*of.sym, &*k.expr) {
+                self.0.push((n.value as usize, i.id.sym.to_string()));
+            }
+        }
+    }
+    fn visit_function(&mut self, _: &ast::Function) {}
+}
+
+impl Found {
+    fn function(&mut self, name: String, f: &ast::Expr) {
+        match super::strip(f) {
+            ast::Expr::Fn(f) => self.puts_in(&name, f.function.params.iter().map(|p| &p.pat), &f.function.body),
+            ast::Expr::Arrow(a) => self.puts_in(&name, a.params.iter(), &a.body),
+            _ => {}
+        }
+    }
+    fn puts_in<'p>(&mut self, name: &str, params: impl Iterator<Item = &'p ast::Pat>, body: &(impl for<'n> VisitWith<PutsIn<'n>> + VisitWith<OfArguments>)) {
+        let mut places = Vec::new();
+        for (at, p) in params.enumerate() {
+            match p {
+                ast::Pat::Ident(p) => places.push((at, p.id.sym.to_string())),
+                // The parameters are elements of what stands for `arguments`.
+                ast::Pat::Rest(_) => {
+                    let mut own = OfArguments::default();
+                    body.visit_with(&mut own);
+                    places.extend(own.0);
+                }
+                _ => {}
+            }
+        }
+        for (at, p) in places {
+            let mut puts = PutsIn(&p, false);
+            body.visit_with(&mut puts);
+            if puts.1 {
+                self.puts.insert((name.to_string(), at));
+            }
+        }
+    }
 }
 
 /// `P.prototype[k] = f`, with a `k` that is only known when the program runs,
@@ -115,9 +180,16 @@ pub(super) fn protos(files: &[Vec<ast::Stmt>]) -> bool {
 }
 
 fn made(e: &ast::Expr) -> Option<String> {
+    // `Object.create(P.prototype)`
+    if let ast::Expr::Call(c) = e {
+        let proto = c.args.first().filter(|_| super::is_member(&c.callee, "Object", "create"))?;
+        return match super::strip(&proto.expr) {
+            ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) if &*p.sym == "prototype" => last_name(obj),
+            _ => None,
+        };
+    }
     let ast::Expr::New(n) = e else { return None };
-    let ast::Expr::Ident(i) = &*n.callee else { return None };
-    Some(i.sym.to_string())
+    last_name(&n.callee)
 }
 
 impl Visit for Found {
@@ -146,7 +218,37 @@ impl Visit for Found {
         if let (ast::Pat::Ident(i), Some(c)) = (&d.name, d.init.as_deref().and_then(made)) {
             self.held.entry(i.id.sym.to_string()).or_default().insert(c);
         }
+        if let (ast::Pat::Ident(i), Some(f)) = (&d.name, d.init.as_deref()) {
+            self.function(i.id.sym.to_string(), f);
+        }
         d.visit_children_with(self);
+    }
+
+    fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
+        self.puts_in(&f.ident.sym, f.function.params.iter().map(|p| &p.pat), &f.function.body);
+        f.visit_children_with(self);
+    }
+
+    fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+        if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left {
+            if let Some(name) = last_name(&ast::Expr::Member(m.clone())) {
+                self.function(name, &a.right);
+            }
+        }
+        a.visit_children_with(self);
+    }
+
+    fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        if let ast::Callee::Expr(f) = &c.callee {
+            if let Some(name) = last_name(f) {
+                for (at, a) in c.args.iter().enumerate().take_while(|(_, a)| a.spread.is_none()) {
+                    if let ast::Expr::Ident(i) = super::strip(&a.expr) {
+                        self.given.push((name.clone(), at, i.sym.to_string()));
+                    }
+                }
+            }
+        }
+        c.visit_children_with(self);
     }
 
     fn visit_expr(&mut self, e: &ast::Expr) {
@@ -176,6 +278,11 @@ pub(super) struct Grown {
 pub(super) fn grown(files: &[Vec<ast::Stmt>], given: &HashSet<String>) -> Grown {
     let mut found = Found::default();
     files.iter().for_each(|f| f.visit_with(&mut found));
+    for (f, at, x) in std::mem::take(&mut found.given) {
+        if found.puts.contains(&(f, at)) {
+            found.stored.insert(x);
+        }
+    }
     let held: Vec<String> = found.stored.iter().filter_map(|x| found.held.get(x)).flatten().cloned().collect();
     found.grown.extend(held);
     found.grown.extend(given.iter().cloned());
@@ -231,6 +338,10 @@ struct Lists {
     stored: HashSet<String>,
     /// `Object.assign([], ...)`
     assigned: bool,
+    /// The variables that hold what a function gives, and whether some
+    /// function gives a new `RegExp` or another of those that are no arrays.
+    results: HashSet<String>,
+    gives: bool,
 }
 
 fn plain(e: &ast::Expr) -> &ast::Expr {
@@ -253,6 +364,8 @@ impl Lists {
     fn given(&mut self, name: Option<String>, value: &ast::Expr) {
         if closed(value) {
             self.arrays.extend(name);
+        } else if plain(value).is_call() {
+            self.results.extend(name);
         }
     }
 }
@@ -273,6 +386,10 @@ impl Visit for Lists {
             self.assigned |= closed(&to.expr);
         }
         c.visit_children_with(self);
+    }
+    fn visit_return_stmt(&mut self, r: &ast::ReturnStmt) {
+        self.gives |= r.arg.as_deref().is_some_and(|e| closed(e) && !plain(e).is_array());
+        r.visit_children_with(self);
     }
     fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
         if let (ast::Pat::Ident(i), Some(init)) = (&d.name, &d.init) {
@@ -300,7 +417,7 @@ impl Visit for Lists {
 pub(super) fn on_lists(files: &[Vec<ast::Stmt>]) -> bool {
     let mut found = Lists::default();
     files.iter().for_each(|f| f.visit_with(&mut found));
-    found.assigned || found.stored.iter().any(|n| found.arrays.contains(n))
+    found.assigned || found.stored.iter().any(|n| found.arrays.contains(n) || found.gives && found.results.contains(n))
 }
 
 /// Variables that start below 0, and the names in the indices that something

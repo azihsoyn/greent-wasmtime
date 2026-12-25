@@ -1,0 +1,7 @@
+let code; const c = Number.parseFloat("31"); code = c === 39 ? undefined : c; console.log(code);
+function f(a, b) { return a + b; } console.log(typeof f.toString()); const g = (x) => x; console.log(typeof g.toString(), typeof String(g));
+const db = JSON.parse('{"a/b":{"source":"x","extensions":["q"]},"c/d":{"source":"y"}}'); const e = Object.create(null), t = Object.create(null); Object.keys(db).forEach(function fe(type) { var mime = db[type]; var exts = mime.extensions; if (!exts || !exts.length) return; e[type] = exts; for (var i = 0; i < exts.length; i++) { var x = exts[i]; if (t[x]) { console.log("no"); } t[x] = type; } }); console.log(e, t);
+const pm = (o) => { const re = o ? /(a)(b)/ : null; const r = (s) => { const m = re.exec(s); return { m }; }; return r; }; const k = pm(1)("ab").m; console.log(k.slice(1).map(v => v));
+const o = { f: (x) => x + 1, g: null }; console.log(o.f?.(1), o.g?.(1), o.h?.(2));
+class A { constructor() { this.x = 2; } m(a) { return this.x + a; } } const a = new A(); console.log(a.m?.(1), a.q?.(1), a?.m?.(5)); a.h = undefined;
+function c1(fn) { return function f1(a) { if (arguments.length === 0) return f1; return fn.apply(this, arguments); }; } var juxt = c1(function juxt(fns) { return conv(function () { return Array.prototype.slice.call(arguments, 0); }, fns); }); function conv(after, fns) { return function () { var args = arguments, ctx = this; return after.apply(ctx, fns.map(function (fn) { return fn.apply(ctx, args); })); }; } var p = juxt([Math.min, Math.max]); console.log(p(1, 2));
