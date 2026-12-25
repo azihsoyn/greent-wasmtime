@@ -250,6 +250,9 @@ impl<'a> Compiler<'a> {
             if let Some(ty) = self.record_assign(func, &m, Some(op), &a.right, keep)? {
                 return Ok(ty);
             }
+            if let Some(ty) = self.any_assign(func, a.span, &m, Some(op), &a.right, keep)? {
+                return Ok(ty);
+            }
         }
         self.assign_op(func, a.span, &super::assign_target(a), op, &a.right, keep)
     }
@@ -266,6 +269,27 @@ impl<'a> Compiler<'a> {
         let left = match target {
             ast::Expr::Ident(i) => ast::SimpleAssignTarget::Ident(i.clone().into()),
             ast::Expr::Member(m) if plain(target) => ast::SimpleAssignTarget::Member(m.clone()),
+            ast::Expr::Member(m) if !matches!(m.prop, ast::MemberProp::PrivateName(_)) => {
+                // The object and the key are computed once.
+                let name = |n: String| ast::Expr::Ident(ast::Ident::new_no_ctxt(n.into(), span));
+                let n = func.label_ids;
+                func.label_ids += 1;
+                func.scopes.push(Default::default());
+                let of = self.expr(func, &m.obj)?;
+                self.bind_local(func, &format!("%to{n}"), of);
+                let prop = match &m.prop {
+                    ast::MemberProp::Computed(c) if !plain(&c.expr) => {
+                        let ty = self.expr(func, &c.expr)?;
+                        self.bind_local(func, &format!("%at{n}"), ty);
+                        ast::MemberProp::Computed(ast::ComputedPropName { span, expr: Box::new(name(format!("%at{n}"))) })
+                    }
+                    p => p.clone(),
+                };
+                let target = ast::Expr::Member(ast::MemberExpr { span: m.span, obj: Box::new(name(format!("%to{n}"))), prop });
+                let ty = self.assign_op(func, span, &target, op, right, keep);
+                func.scopes.pop();
+                return ty;
+            }
             t => return self.err(t.span(), "this target of an assignment operator is not supported yet"),
         };
         let value = ast::BinExpr { span, op, left: Box::new(target.clone()), right: Box::new(right.clone()) };

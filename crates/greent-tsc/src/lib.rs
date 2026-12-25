@@ -218,6 +218,8 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) 
             hashes: false,
             views: false,
             copies: false,
+            dynamic: Default::default(),
+            loose: false,
             workers: 0,
             wanted: RefCell::new(BTreeSet::new()),
             untyped_fields: Vec::new(),
@@ -248,6 +250,8 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) 
         // of a generic class starts over. An error may only be its absence.
         let (new, new_methods) = (c.new_instances.take(), c.new_methods.take());
         if !new.is_empty() || !new_methods.is_empty() {
+            // Its class may be one of the library that was left out.
+            spec.library = c.spec.library;
             spec.class_instances.extend(new);
             spec.method_instances.extend(new_methods);
             continue;
@@ -405,6 +409,9 @@ struct Compiler<'a> {
     views: bool,
     /// Whether `structuredClone` is used.
     copies: bool,
+    dynamic: dynamic::Dynamic,
+    /// Whether a literal of an `any` can get other properties later.
+    loose: bool,
     /// How many files `new Worker` starts.
     workers: usize,
     /// The library's classes that types stand for (`records.rs`).
@@ -804,6 +811,10 @@ impl<'a> Compiler<'a> {
                     uncaught = Some(name);
                     continue;
                 }
+                if self.dynamic_step(&mut out)? {
+                    self.compile_instances(&mut out, &mut instances)?;
+                    continue;
+                }
                 break;
             };
             let f = self.decls[&name];
@@ -826,6 +837,7 @@ impl<'a> Compiler<'a> {
         for (c, m) in std::mem::take(&mut self.dispatch) {
             out.push_str(&self.dispatcher(c, &m));
         }
+        out.push_str(&self.dynamic_funcs());
         out.push_str(&self.access_funcs()?);
         out.push_str(&self.adapter_funcs());
         out.push_str(&self.hash_funcs());
@@ -1331,7 +1343,7 @@ impl<'a> Compiler<'a> {
                     (Some(e), Ty::Void) if matches!(strip(e), ast::Expr::Call(_)) => self.effect(func, e)?,
                     (None, ret) if self.takes_undefined(ret) => func.emit("global.get $undef"),
                     (Some(e), ret) if ret != Ty::Void => {
-                        let ty = self.expr_hint(func, e, Some(ret))?;
+                        let ty = if func.name.starts_with("__") { self.expr_hint(func, e, Some(ret))? } else { self.init(func, e, Some(ret), records::Missing::Trap)? };
                         if ret == Ty::Int && ty == Ty::Num {
                             self.spec.num_returns.insert(func.name.clone());
                         }
@@ -1749,6 +1761,9 @@ impl<'a> Compiler<'a> {
             if let Some(ty) = self.set_accessor(func, a.span, &m, a.op.to_update(), &a.right, keep)? {
                 return Ok(ty);
             }
+            if let Some(ty) = self.any_assign(func, a.span, &m, a.op.to_update(), &a.right, keep)? {
+                return Ok(ty);
+            }
             if a.op != A::ExpAssign {
                 if let Some(ty) = self.typed_assign(func, a.span, &m, a.op.to_update(), &a.right, keep)? {
                     return Ok(ty);
@@ -1801,7 +1816,7 @@ impl<'a> Compiler<'a> {
                 self.operand32(func, &a.right)?;
                 Ty::Int
             }
-            None => self.expr_hint(func, &a.right, Some(ty))?,
+            None => self.init(func, &a.right, Some(ty), records::Missing::Trap)?,
             Some(op) => {
                 if !(ty == Ty::Str && op == ast::BinaryOp::Add) {
                     self.check(a.left.span(), Ty::Num, ty)?;
@@ -2768,6 +2783,7 @@ impl<'a> Compiler<'a> {
             ast::Callee::Expr(e) => e,
             _ => return self.err(c.span, "this call is not supported yet"),
         };
+        let given = func.hint;
         if is_member(&c.callee, "String", "fromCharCode") {
             return self.from_char_code(func, c);
         }
@@ -2789,6 +2805,9 @@ impl<'a> Compiler<'a> {
                 return Ok(ty);
             }
             if let Some(ty) = self.view_call(func, c, &i.sym)? {
+                return Ok(ty);
+            }
+            if let Some(ty) = self.dynamic_intrinsic(func, c, &i.sym, given)? {
                 return Ok(ty);
             }
         }
@@ -2880,6 +2899,10 @@ impl<'a> Compiler<'a> {
         }
         if !named {
             let (ty, code) = self.aside(func, callee)?;
+            if self.is_unknown(ty) {
+                func.code.push_str(&code);
+                return self.any_call(func, c.span, &c.args);
+            }
             let Ty::Fn(f) = ty else {
                 return self.err(c.span, format!("{} cannot be called", self.tn(ty)));
             };

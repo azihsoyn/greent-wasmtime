@@ -868,6 +868,12 @@ impl<'a> Compiler<'a> {
         let id = match hint {
             Some(Ty::Obj(c)) if self.classes[c].object.is_some() => c,
             Some(t) if self.record_value(t).is_some() => return self.record_lit(func, o, t),
+            // With methods that use `this`, it has only the properties that
+            // are written here.
+            Some(t) if self.loose && self.is_unknown(t) && !super::closures::own_this(o) => {
+                let t = self.record(o.span, t)?;
+                return self.record_lit(func, o, t);
+            }
             _ => {
                 if let Some(t) = self.record_literal_type(func, o)? {
                     return self.record_lit(func, o, t);

@@ -142,8 +142,26 @@ impl<'a> Compiler<'a> {
                 let [_, by] = &mut args[..] else {
                     return self.err(c.span, format!("`{method}` takes 2 arguments here"));
                 };
+                // A function that is no literal is a variable that the one
+                // made here captures.
+                let made = !matches!(strip(&by.expr), ast::Expr::Arrow(_) | ast::Expr::Fn(_)) && matches!(self.aside(func, &by.expr)?.0, Ty::Fn(_));
+                if made {
+                    let name = format!("%by{}", func.label_ids);
+                    func.label_ids += 1;
+                    func.captured.insert(name.clone());
+                    let ty = self.expr(func, &by.expr)?;
+                    func.scopes.push(Default::default());
+                    self.bind_local(func, &name, ty);
+                    *by.expr = ident(&name, c.span);
+                }
                 if let Some(f) = self.replacer(func, &by.expr, known)? {
                     *by.expr = f;
+                }
+                if made {
+                    args.insert(1, arg(ast::Expr::Lit(ast::Lit::Bool((method == "replaceAll").into()))));
+                    let ty = self.library_call(func, c.span, "__re_replace", Ty::Str, args, None);
+                    func.scopes.pop();
+                    return ty.map(Some);
                 }
                 args.insert(1, arg(ast::Expr::Lit(ast::Lit::Bool((method == "replaceAll").into()))));
                 "__re_replace".to_string()

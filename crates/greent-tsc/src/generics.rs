@@ -132,7 +132,7 @@ impl<'a> Compiler<'a> {
             match (self.generic_classes.get(&name), self.generic_objects.get(&name)) {
                 (Some(decl), _) => self.add_class(format!("{name}__c{i}"), shown, decl, Some((name, args))),
                 (_, Some(decl)) => self.add_object(format!("{name}__c{i}"), shown, Object::Decl(*decl), Some((name, args))),
-                _ => unreachable!("only generic types have instances"),
+                _ => unreachable!("only generic types have instances, not `{name}`"),
             }
         }
     }
@@ -415,6 +415,33 @@ impl<'a> Compiler<'a> {
             new.push(key);
         }
         self.err(m.span, format!("a new instance of `{}`", m.sym))
+    }
+
+    /// Method `name` of class `cid` for values of any type, by the name that
+    /// it is compiled as: a generic one with `any` for its type parameters.
+    pub(super) fn method_of_any(&mut self, cid: usize, name: &str) -> R<Option<String>> {
+        if self.classes[cid].methods.contains_key(name) {
+            return Ok(Some(name.to_string()));
+        }
+        let Some(&(root, def)) = self.classes[cid].generic_methods.get(name) else { return Ok(None) };
+        let f = self.method_decl(def, name).expect("declares it");
+        let Some(tps) = &f.type_params else { return Ok(None) };
+        self.type_env.borrow_mut().push(self.classes[def].env.clone());
+        let args: R<Vec<TyKey>> = tps.params.iter().map(|p| match &p.constraint {
+            Some(t) => self.ty(t).map(|t| self.ty_key(t)),
+            None => Ok(self.ty_key(self.unknown())),
+        }).collect();
+        self.type_env.borrow_mut().pop();
+        let key = (self.classes[root].name.clone(), name.to_string(), args?);
+        if let Some(i) = self.spec.method_instances.iter().position(|k| *k == key) {
+            let name = format!("{name}__g{i}");
+            return Ok(self.classes[cid].methods.contains_key(&name).then_some(name));
+        }
+        let mut new = self.new_methods.borrow_mut();
+        if !new.contains(&key) {
+            new.push(key);
+        }
+        Ok(None)
     }
 
     /// What the arguments of `new` say of `decl`'s type parameters. Without a

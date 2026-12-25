@@ -1,18 +1,52 @@
-//! Operators on an `any`: what they do depends on the values, so functions
-//! of the library do it.
+//! Operators, properties, methods and calls of an `any`: what they do
+//! depends on the values. Functions of the library do the operators. For a
+//! method, `$dm_<name>_<n>` calls that of the object's class with its `n`
+//! arguments as what the method takes; and `$v_call` calls any function.
 
-use swc_common::Span;
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+
+use swc_common::{Span, DUMMY_SP};
 use swc_ecma_ast as ast;
 
-use super::{Compiler, Func, Ty, R};
+use super::{strip, Compiler, Func, Kind, Sig, Slot, Ty, R};
+
+/// What a program does with values of any type, and the functions for it
+/// that are there already.
+#[derive(Default)]
+pub(super) struct Dynamic {
+    members: BTreeSet<(String, usize)>,
+    members_made: BTreeSet<(String, usize)>,
+    /// The methods of arrays, with the array's type.
+    arrays_made: BTreeSet<(String, usize, usize)>,
+    calls: bool,
+    none_made: bool,
+    calls_made: usize,
+    puts: bool,
+    classes_put: usize,
+    arrays_put: usize,
+}
+
+/// The methods that change an array, so they are called on the array itself.
+const CHANGE: [&str; 8] = ["fill", "pop", "push", "reverse", "shift", "sort", "splice", "unshift"];
+
+fn ident(name: &str) -> ast::Expr {
+    ast::Expr::Ident(ast::Ident::new_no_ctxt(name.into(), DUMMY_SP))
+}
+
+fn arg(e: ast::Expr) -> ast::ExprOrSpread {
+    ast::ExprOrSpread { spread: None, expr: Box::new(e) }
+}
+
+fn call(f: ast::Expr, args: Vec<ast::ExprOrSpread>) -> ast::CallExpr {
+    ast::CallExpr { span: DUMMY_SP, callee: ast::Callee::Expr(Box::new(f)), args, ..Default::default() }
+}
 
 impl<'a> Compiler<'a> {
     /// Calls the library's `name` with what is on the stack, of type `l`,
     /// with what the code in `right` gives, and with the number `op`.
     pub(super) fn dynamic_call(&mut self, func: &mut Func, span: Span, name: &str, l: Ty, right: (Ty, String), op: Option<f64>) -> R<Ty> {
         let unknown = self.unknown();
-        let ident = |name: &str| ast::Expr::Ident(ast::Ident::new_no_ctxt(name.into(), span));
-        let arg = |e: ast::Expr| ast::ExprOrSpread { spread: None, expr: Box::new(e) };
         func.scopes.push(Default::default());
         self.coerce(func, span, unknown, l)?;
         self.bind_local(func, "%l", unknown);
@@ -24,5 +58,497 @@ impl<'a> Compiler<'a> {
         let r = self.call(func, &ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(ident(name))), args, ..Default::default() });
         func.scopes.pop();
         r
+    }
+
+    /// An array literal of anything.
+    fn any_array(&mut self, func: &mut Func, span: Span, args: &[ast::ExprOrSpread]) -> R<()> {
+        let unknown = self.unknown();
+        let list = self.array(unknown);
+        let elems = args.iter().cloned().map(Some).collect();
+        let loose = std::mem::replace(&mut self.loose, true);
+        let got = self.expr_hint(func, &ast::Expr::Array(ast::ArrayLit { span, elems }), Some(list));
+        self.loose = loose;
+        self.coerce(func, span, list, got?)
+    }
+
+    /// `x.name(args)` with `x`, of any type, on the stack.
+    pub(super) fn any_method(&mut self, func: &mut Func, span: Span, name: &str, args: &[ast::ExprOrSpread]) -> R<Ty> {
+        self.impure(func);
+        self.any_array(func, span, args)?;
+        let n = if args.iter().any(|a| a.spread.is_some()) { usize::MAX } else { args.len() };
+        self.dynamic.members.insert((name.to_string(), n));
+        self.views = true;
+        func.emit(&format!("call $dm_{name}_{n}"));
+        Ok(self.unknown())
+    }
+
+    /// `f(args)` with `f`, of any type, on the stack.
+    pub(super) fn any_call(&mut self, func: &mut Func, span: Span, args: &[ast::ExprOrSpread]) -> R<Ty> {
+        self.impure(func);
+        self.any_array(func, span, args)?;
+        self.dynamic.calls = true;
+        self.views = true;
+        func.emit("call $v_call");
+        Ok(self.unknown())
+    }
+
+    /// `x.name` or `x[key]` with `x`, of any type, on the stack.
+    pub(super) fn any_member(&mut self, func: &mut Func, span: Span, prop: &ast::MemberProp, obj: Ty) -> R<Ty> {
+        match prop {
+            ast::MemberProp::Ident(p) => {
+                let get = format!("get.{}", p.sym);
+                if (0..self.classes.len()).any(|c| self.classes[c].methods.contains_key(&get)) {
+                    let unknown = self.unknown();
+                    self.coerce(func, span, unknown, obj)?;
+                    return self.any_method(func, span, &get, &[]);
+                }
+            }
+            ast::MemberProp::Computed(c) if !matches!(strip(&c.expr), ast::Expr::Lit(ast::Lit::Str(_))) => {
+                return self.library_call(func, span, "__indexed", obj, vec![arg((*c.expr).clone())], None);
+            }
+            _ => {}
+        }
+        let Some(key) = super::records::key_of(prop, span) else { return self.err(span, "this property is not supported yet") };
+        self.library_call(func, span, "__property", obj, vec![arg(key)], None)
+    }
+
+    /// `x.name = value` where `x` is of any type; `None` if it is not.
+    pub(super) fn any_assign(&mut self, func: &mut Func, span: Span, m: &ast::MemberExpr, op: Option<ast::BinaryOp>, right: &ast::Expr, keep: bool) -> R<Option<Ty>> {
+        let obj = self.aside(func, &m.obj)?.0;
+        if !self.is_unknown(obj) {
+            return Ok(None);
+        }
+        let unknown = self.unknown();
+        func.scopes.push(Default::default());
+        let n = func.label_ids;
+        func.label_ids += 1;
+        let (o, v) = (format!("%o{n}"), format!("%v{n}"));
+        let got = self.expr(func, &m.obj)?;
+        self.coerce(func, span, unknown, got)?;
+        self.bind_local(func, &o, unknown);
+        let key = match &m.prop {
+            ast::MemberProp::Computed(c) if !matches!(strip(&c.expr), ast::Expr::Lit(ast::Lit::Str(_))) => {
+                let k = format!("%k{n}");
+                let got = self.expr(func, &c.expr)?;
+                self.coerce(func, span, unknown, got)?;
+                self.bind_local(func, &k, unknown);
+                ident(&k)
+            }
+            p => match super::records::key_of(p, span) {
+                Some(key) => key,
+                None => return self.err(span, "this property is not supported yet"),
+            },
+        };
+        if let Some(op) = op {
+            // The object and the key are computed once.
+            let prop = match &m.prop {
+                ast::MemberProp::Computed(_) => ast::MemberProp::Computed(ast::ComputedPropName { span, expr: Box::new(key) }),
+                p => p.clone(),
+            };
+            let target = ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(ident(&o)), prop });
+            let ty = self.assign_op(func, span, &target, op, right, keep);
+            func.scopes.pop();
+            return ty.map(Some);
+        }
+        let loose = std::mem::replace(&mut self.loose, true);
+        let got = self.expr_hint(func, right, Some(unknown));
+        self.loose = loose;
+        self.coerce(func, right_span(right), unknown, got?)?;
+        self.bind_local(func, &v, unknown);
+        self.expr(func, &ident(&o))?;
+        let set = field(&m.prop).map(|p| format!("set.{p}")).filter(|p| (0..self.classes.len()).any(|c| self.classes[c].methods.contains_key(p)));
+        match set {
+            Some(set) => self.any_method(func, span, &set, &[arg(ident(&v))])?,
+            None => self.any_method(func, span, "__put", &[arg(key), arg(ident(&v))])?,
+        };
+        func.emit("drop");
+        if keep {
+            self.expr(func, &ident(&v))?;
+        }
+        func.scopes.pop();
+        Ok(Some(if keep { unknown } else { Ty::Void }))
+    }
+
+    /// Turns the value of any type on the stack into a `ty` for a parameter
+    /// or field: numbers stay numbers, and functions get an adapter.
+    fn give(&mut self, func: &mut Func, ty: Ty) -> R<()> {
+        let unknown = self.unknown();
+        let f = match ty {
+            Ty::Num | Ty::Int => "__asNumber",
+            Ty::Str => "__asString",
+            Ty::Bool => "__asBoolean",
+            t if self.is_unknown(t) => return Ok(()),
+            Ty::Fn(f) => return self.give_function(func, f),
+            Ty::Union(u) => {
+                let fns: Vec<Ty> = self.members(u).into_iter().filter(|m| matches!(m, Ty::Fn(_))).collect();
+                if let [Ty::Fn(f)] = fns[..] {
+                    let v = func.temp(unknown);
+                    func.emit(&format!("local.tee {v}\ncall $is_fn\nif (result anyref)\nlocal.get {v}"));
+                    self.views = true;
+                    self.give_function(func, f)?;
+                    func.emit(&format!("else\nlocal.get {v}"));
+                    self.take(func, ty);
+                    func.emit("end");
+                    return Ok(());
+                }
+                self.take(func, ty);
+                return Ok(());
+            }
+            // The memory of a typed array is in no variable of the program.
+            Ty::Arr(k) if k < super::typed::STORES.len() => {
+                func.emit("unreachable");
+                return Ok(());
+            }
+            t => {
+                self.take(func, t);
+                return Ok(());
+            }
+        };
+        self.library_call(func, DUMMY_SP, f, unknown, Vec::new(), None)?;
+        Ok(())
+    }
+
+    /// The function on the stack as one of type `f`.
+    fn give_function(&mut self, func: &mut Func, f: usize) -> R<()> {
+        let unknown = self.unknown();
+        let sig = self.sig_of(f);
+        func.scopes.push(Default::default());
+        let n = func.label_ids;
+        func.label_ids += 1;
+        let v = format!("%f{n}");
+        // The adapter captures it.
+        func.captured.insert(v.clone());
+        self.bind_local(func, &v, unknown);
+        self.expr(func, &ident(&v))?;
+        func.emit(&format!("ref.test (ref $FN{f})\nif (result (ref null $FN{f}))"));
+        self.expr(func, &ident(&v))?;
+        func.emit(&format!("ref.cast (ref $FN{f})\nelse"));
+        let names: Vec<String> = (0..sig.params.len()).map(|i| format!("%p{n}_{i}")).collect();
+        let params = names.iter().map(|p| ast::Pat::Ident(ast::Ident::new_no_ctxt(p.as_str().into(), DUMMY_SP).into())).collect();
+        let elems = names.iter().map(|p| Some(arg(ident(p)))).collect();
+        let list = ast::Expr::Array(ast::ArrayLit { span: DUMMY_SP, elems });
+        let mut body = ast::Expr::Call(call(ident("__call"), vec![arg(ident(&v)), arg(list)]));
+        if sig.ret != Ty::Void && !self.is_unknown(sig.ret) {
+            body = ast::Expr::Call(call(ident("__give"), vec![arg(body)]));
+        }
+        let body = if sig.ret == Ty::Void {
+            let s = ast::Stmt::Expr(ast::ExprStmt { span: DUMMY_SP, expr: Box::new(body) });
+            ast::ArrowFunctionBody::FunctionBody(ast::FunctionBody { span: DUMMY_SP, stmts: vec![s], ..Default::default() })
+        } else {
+            ast::ArrowFunctionBody::Expr(Box::new(body))
+        };
+        let arrow = ast::Expr::Arrow(ast::ArrowExpr { span: DUMMY_SP, params, body: Box::new(body), ..Default::default() });
+        let got = self.expr_hint(func, &arrow, Some(Ty::Fn(f)))?;
+        self.coerce(func, DUMMY_SP, Ty::Fn(f), got)?;
+        func.emit("end");
+        func.scopes.pop();
+        Ok(())
+    }
+
+    /// `__give(x)`: `x` as what is expected; `__call(f, args)`; and
+    /// `__putAt(x, i, v)`: stores in field or element `i`.
+    pub(super) fn dynamic_intrinsic(&mut self, func: &mut Func, c: &ast::CallExpr, name: &str, hint: Option<Ty>) -> R<Option<Ty>> {
+        let unknown = self.unknown();
+        if !matches!(name, "__give" | "__call" | "__putAt") {
+            return Ok(None);
+        }
+        self.impure(func);
+        self.views = true;
+        let got = self.expr_hint(func, &c.args[0].expr, Some(unknown))?;
+        self.coerce(func, c.span, unknown, got)?;
+        if name == "__give" {
+            let Some(want) = hint else { return Ok(Some(unknown)) };
+            self.give(func, want)?;
+            return Ok(Some(if want == Ty::Int { Ty::Num } else { want }));
+        }
+        if name == "__call" {
+            let list = self.array(unknown);
+            let got = self.expr_hint(func, &c.args[1].expr, Some(list))?;
+            self.coerce(func, c.span, list, got)?;
+            self.dynamic.calls = true;
+            func.emit("call $v_call");
+            return Ok(Some(unknown));
+        }
+        self.operand32(func, &c.args[1].expr)?;
+        let got = self.expr_hint(func, &c.args[2].expr, Some(unknown))?;
+        self.coerce(func, c.span, unknown, got)?;
+        self.dynamic.puts = true;
+        func.emit("call $v_put");
+        Ok(Some(Ty::Void))
+    }
+
+    /// A function of the value `$p_x` and the arguments `$p_a`.
+    fn piece(&mut self, name: &str) -> (Func, Vec<(String, Ty)>) {
+        let unknown = self.unknown();
+        let list = self.array(unknown);
+        let mut func = Func::new(name, Kind::Plain, unknown);
+        func.scopes[0].insert("%x".into(), ("$p_x".into(), unknown, Slot::Param(0)));
+        func.scopes[0].insert("%a".into(), ("$p_a".into(), list, Slot::Param(1)));
+        func.scopes.push(Default::default());
+        (func, vec![("$p_x".into(), unknown), ("$p_a".into(), list)])
+    }
+
+    /// Pushes argument `i` as a `ty`, and binds it: gives its name.
+    fn piece_arg(&mut self, func: &mut Func, i: usize, ty: Ty) -> R<String> {
+        let number = ast::Expr::Lit(ast::Lit::Num(ast::Number { span: DUMMY_SP, value: i as f64, raw: None }));
+        self.call(func, &call(ident("__argument"), vec![arg(ident("%a")), arg(number)]))?;
+        self.give(func, ty)?;
+        let name = format!("%a{i}");
+        self.bind_local(func, &name, if ty == Ty::Int { Ty::Num } else { ty });
+        Ok(name)
+    }
+
+    /// The arguments from number `i` on as a `ty`, an array.
+    fn piece_rest(&mut self, func: &mut Func, i: usize, ty: Ty) -> R<ast::ExprOrSpread> {
+        let unknown = self.unknown();
+        let number = ast::Expr::Lit(ast::Lit::Num(ast::Number { span: DUMMY_SP, value: i as f64, raw: None }));
+        let got = self.call(func, &call(ident("__arguments"), vec![arg(ident("%a")), arg(number)]))?;
+        self.coerce(func, DUMMY_SP, unknown, got)?;
+        self.take(func, ty);
+        let name = format!("%a{i}");
+        self.bind_local(func, &name, ty);
+        Ok(ast::ExprOrSpread { spread: Some(DUMMY_SP), expr: Box::new(ident(&name)) })
+    }
+
+    /// Returns what is on the stack.
+    fn piece_return(&mut self, func: &mut Func, ty: Ty) -> R<()> {
+        if ty == Ty::Void {
+            func.emit("global.get $undef");
+        } else {
+            let unknown = self.unknown();
+            self.coerce(func, DUMMY_SP, unknown, ty)?;
+        }
+        func.emit("return");
+        Ok(())
+    }
+
+    /// Makes one function that is wanted and not there; `false` if all are.
+    pub(super) fn dynamic_step(&mut self, out: &mut String) -> R<bool> {
+        if let Some((name, n)) = self.dynamic.members.difference(&self.dynamic.members_made).next().cloned() {
+            self.dynamic.members_made.insert((name.clone(), n));
+            out.push_str(&self.any_member_func(&name, n)?);
+            return Ok(true);
+        }
+        let first = super::typed::STORES.len();
+        for (name, n) in self.dynamic.members.clone() {
+            if !CHANGE.contains(&&*name) {
+                continue;
+            }
+            let arrays = self.arrays.borrow().len();
+            for k in first..arrays {
+                if self.dynamic.arrays_made.insert((name.clone(), n, k)) {
+                    out.push_str(&self.array_member_func(&name, n, k)?);
+                    return Ok(true);
+                }
+            }
+        }
+        if self.dynamic.calls && !self.dynamic.none_made {
+            self.dynamic.none_made = true;
+            let (mut func, params) = self.piece("v_call_none");
+            let ty = self.call(&mut func, &call(ident("__notCalled"), vec![arg(ident("%x"))]))?;
+            self.piece_return(&mut func, ty)?;
+            out.push_str(&self.render("", "v_call_none", &params, &func));
+            return Ok(true);
+        }
+        if self.dynamic.calls && self.dynamic.calls_made < self.fn_types.borrow().len() {
+            let f = self.dynamic.calls_made;
+            self.dynamic.calls_made += 1;
+            let sig = self.sig_of(f);
+            let (mut func, params) = self.piece(&format!("v_call_{f}"));
+            if sig.infer {
+                func.emit("unreachable");
+            } else {
+                func.emit(&format!("local.get $p_x\nref.cast (ref null $FN{f})"));
+                self.bind_local(&mut func, "%f", Ty::Fn(f));
+                let args = self.piece_args(&mut func, &sig, sig.params.len())?;
+                let ty = self.call(&mut func, &call(ident("%f"), args))?;
+                self.piece_return(&mut func, ty)?;
+            }
+            out.push_str(&self.render("", &format!("v_call_{f}"), &params, &func));
+            return Ok(true);
+        }
+        if self.dynamic.puts {
+            let (c, a) = (self.dynamic.classes_put, first + self.dynamic.arrays_put);
+            if c < self.classes.len() {
+                self.dynamic.classes_put += 1;
+                out.push_str(&self.put_func(Ty::Obj(c), &format!("v_put_{c}"))?);
+                return Ok(true);
+            }
+            if a < self.arrays.borrow().len() {
+                self.dynamic.arrays_put += 1;
+                out.push_str(&self.put_func(Ty::Arr(a), &format!("v_put_A{a}"))?);
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn piece_args(&mut self, func: &mut Func, sig: &Sig, n: usize) -> R<Vec<ast::ExprOrSpread>> {
+        let mut args = Vec::new();
+        for (i, ty) in sig.params.iter().enumerate().take(n) {
+            if sig.rest && i + 1 == sig.params.len() {
+                args.push(self.piece_rest(func, i, *ty)?);
+            } else {
+                args.push(arg(ident(&self.piece_arg(func, i, *ty)?)));
+            }
+        }
+        Ok(args)
+    }
+
+    /// `$dm_<name>_<n>`.
+    fn any_member_func(&mut self, name: &str, n: usize) -> R<String> {
+        let shown = format!("dm_{name}_{n}");
+        let (mut func, params) = self.piece(&shown);
+        let mask = self.class_number();
+        func.raw_locals.push(("$id".into(), "i32".into()));
+        let mut has = Vec::new();
+        for c in 0..self.classes.len() {
+            has.extend(self.method_of_any(c, name)?.map(|m| (c, m)));
+        }
+        if !has.is_empty() {
+            func.emit(&format!("local.get $p_x\nref.test (ref $O)\nif\nlocal.get $p_x\nref.cast (ref $O)\nstruct.get $O 0{mask}\nlocal.set $id"));
+            for (c, method) in has {
+                func.emit(&format!("local.get $id\ni32.const {c}\ni32.eq\nif"));
+                let sig = self.classes[c].methods[&method].0.clone();
+                let (scopes, labels, code) = (func.scopes.len(), func.labels.len(), func.code.len());
+                func.scopes.push(Default::default());
+                func.emit(&format!("local.get $p_x\nref.cast {}", self.wt(Ty::Obj(c))));
+                self.bind_local(&mut func, "%o", Ty::Obj(c));
+                let args = self.piece_args(&mut func, &sig, n)?;
+                let m = ast::MemberExpr { span: DUMMY_SP, obj: Box::new(ident("%o")), prop: ast::MemberProp::Ident(ast::IdentName::new(method.into(), DUMMY_SP)) };
+                match self.call(&mut func, &call(ast::Expr::Member(m), args)) {
+                    Ok(ty) => self.piece_return(&mut func, ty)?,
+                    // It takes more arguments.
+                    Err(_) => {
+                        func.code.truncate(code);
+                        func.labels.truncate(labels);
+                    }
+                }
+                func.scopes.truncate(scopes);
+                func.emit("end");
+            }
+            func.emit("end");
+        }
+        if CHANGE.contains(&name) {
+            func.emit(&format!("local.get $p_x\ncall $v_kind\ni32.const 6\ni32.eq\nif\nlocal.get $p_x\nlocal.get $p_a\ncall $da_{name}_{n}\nreturn\nend"));
+        }
+        let text = |s: &str| arg(ast::Expr::Lit(ast::Lit::Str(ast::Str { span: DUMMY_SP, value: s.into(), raw: None })));
+        let library = format!("__any_{name}");
+        let last = if let Some(p) = name.strip_prefix("get.") {
+            call(ident("__property"), vec![arg(ident("%x")), text(p)])
+        } else if let Some(p) = name.strip_prefix("set.") {
+            call(ident("__setNamed"), vec![arg(ident("%x")), text(p), arg(ident("%a"))])
+        } else if name == "__put" || name == "__remove" || self.decls.contains_key(&library) {
+            call(ident(&library), vec![arg(ident("%x")), arg(ident("%a"))])
+        } else {
+            call(ident("__otherMethod"), vec![arg(ident("%x")), text(name), arg(ident("%a"))])
+        };
+        let ty = self.call(&mut func, &last)?;
+        self.piece_return(&mut func, ty)?;
+        func.emit("unreachable");
+        Ok(self.render("", &shown, &params, &func))
+    }
+
+    /// A method that changes an array, for arrays of type `k`.
+    fn array_member_func(&mut self, name: &str, n: usize, k: usize) -> R<String> {
+        let shown = format!("da_{name}_{n}_{k}");
+        let (mut func, params) = self.piece(&shown);
+        let (ty, e) = (Ty::Arr(k), self.elem(k));
+        func.emit(&format!("local.get $p_x\nref.cast {}", self.wt(ty)));
+        self.bind_local(&mut func, "%o", ty);
+        let (known, rest) = match name {
+            "push" | "unshift" => (Vec::new(), true),
+            "splice" => (vec![Ty::Num, Ty::Num], n > 2),
+            "fill" => (vec![e, Ty::Num, Ty::Num], false),
+            "sort" => (vec![self.fn_type(Sig { params: vec![e, e], ret: Ty::Num, rest: false, infer: false })], false),
+            _ => (Vec::new(), false),
+        };
+        let mut args = Vec::new();
+        for (i, t) in known.iter().enumerate().take(n) {
+            args.push(arg(ident(&self.piece_arg(&mut func, i, *t)?)));
+        }
+        if rest {
+            args.push(self.piece_rest(&mut func, known.len(), ty)?);
+        }
+        let m = ast::MemberExpr { span: DUMMY_SP, obj: Box::new(ident("%o")), prop: ast::MemberProp::Ident(ast::IdentName::new(name.into(), DUMMY_SP)) };
+        let ty = self.call(&mut func, &call(ast::Expr::Member(m), args))?;
+        self.piece_return(&mut func, ty)?;
+        Ok(self.render("", &shown, &params, &func))
+    }
+
+    /// Stores `$p_a` in field or element `$p_i` of `$p_x`, a `ty`.
+    fn put_func(&mut self, ty: Ty, name: &str) -> R<String> {
+        let unknown = self.unknown();
+        let mut func = Func::new(name, Kind::Plain, Ty::Void);
+        func.scopes.push(Default::default());
+        match ty {
+            Ty::Arr(k) => {
+                let grows = if self.grows(k) { format!("\nstruct.get $V{k} 0") } else { String::new() };
+                func.emit(&format!("local.get $p_x\nref.cast {}{grows}\nlocal.get $p_i\nlocal.get $p_a", self.wt(ty)));
+                let e = self.elem(k);
+                self.give(&mut func, e)?;
+                func.emit(&format!("array.set $A{k}"));
+            }
+            Ty::Obj(c) => {
+                let n = self.cname(c);
+                for (i, (_, t)) in self.classes[c].fields.clone().into_iter().enumerate() {
+                    func.emit(&format!("local.get $p_i\ni32.const {i}\ni32.eq\nif\nlocal.get $p_x\nref.cast (ref ${n})\nlocal.get $p_a"));
+                    self.give(&mut func, t)?;
+                    if t == Ty::Int {
+                        self.demote_field(c, i + 1);
+                        func.emit("i32.trunc_sat_f64_s");
+                    }
+                    func.emit(&format!("struct.set ${n} {}\nreturn\nend", i + 1));
+                }
+            }
+            _ => unreachable!(),
+        }
+        Ok(self.render("", name, &[("$p_x".into(), unknown), ("$p_i".into(), Ty::Int), ("$p_a".into(), unknown)], &func))
+    }
+
+    /// The functions that pick one of those that `dynamic_step` made.
+    pub(super) fn dynamic_funcs(&self) -> String {
+        let mut out = String::new();
+        let list = self.wt(self.array(self.unknown()));
+        let d = &self.dynamic;
+        let test = |k: usize| if self.grows(k) { format!("(ref.test (ref $V{k}) (local.get $x))") } else { format!("(ref.test (ref $A{k}) (local.get $x))") };
+        for (name, n) in d.members.iter().filter(|m| CHANGE.contains(&&*m.0)) {
+            let _ = writeln!(out, "(func $da_{name}_{n} (param $x anyref) (param $a {list}) (result anyref)");
+            for (_, _, k) in d.arrays_made.iter().filter(|m| (&m.0, &m.1) == (name, n)) {
+                let _ = writeln!(out, "(if {} (then (return (call $da_{name}_{n}_{k} (local.get $x) (local.get $a)))))", test(*k));
+            }
+            out.push_str("unreachable)\n");
+        }
+        if d.calls {
+            let _ = writeln!(out, "(func $v_call (param $x anyref) (param $a {list}) (result anyref)");
+            for f in 0..d.calls_made {
+                let _ = writeln!(out, "(if (ref.test (ref $FN{f}) (local.get $x)) (then (return (call $v_call_{f} (local.get $x) (local.get $a)))))");
+            }
+            out.push_str("(call $v_call_none (local.get $x) (local.get $a)))\n");
+        }
+        if d.puts {
+            let mask = self.class_number().replace('\n', " ");
+            let _ = writeln!(out, "(func $v_put (param $x anyref) (param $i i32) (param $v anyref)\n(local $id i32)");
+            let mut arrays: Vec<usize> = (super::typed::STORES.len()..super::typed::STORES.len() + d.arrays_put).collect();
+            arrays.sort_by_key(|k| Ty::Arr(*k) != self.array(self.unknown()));
+            for k in arrays {
+                let _ = writeln!(out, "(if {} (then (call $v_put_A{k} (local.get $x) (local.get $i) (local.get $v)) (return)))", test(k));
+            }
+            let _ = writeln!(out, "local.get $x ref.cast (ref $O) struct.get $O 0{mask} local.set $id");
+            Self::by_number(&mut out, d.classes_put, "(local.get $id)", &mut |c| format!("(call $v_put_{c} (local.get $x) (local.get $i) (local.get $v)) (return)"));
+            out.push_str("unreachable)\n");
+        }
+        out
+    }
+}
+
+fn right_span(e: &ast::Expr) -> Span {
+    swc_common::Spanned::span(e)
+}
+
+fn field(p: &ast::MemberProp) -> Option<String> {
+    match p {
+        ast::MemberProp::Ident(i) => Some(i.sym.to_string()),
+        _ => None,
     }
 }

@@ -11,6 +11,8 @@ use swc_ecma_ast as ast;
 
 use super::{unions, Compiler, Func, R, Ty};
 
+/// Set in the index that `$v_key` is given, to get every name.
+const ALL: i32 = 1 << 30;
 const ANY: &str = "(func $is_any (param $v anyref) (result i32) (i32.ge_u (call $v_kind (local.get $v)) (i32.const 6)))\n";
 
 impl<'a> Compiler<'a> {
@@ -36,6 +38,10 @@ impl<'a> Compiler<'a> {
             "__typeName" => ("$v_name", Ty::Str),
             "__size" => ("$v_size", Ty::Int),
             "__keyAt" => ("$v_key", Ty::Str),
+            // The same, but also the name of an optional one that is not there.
+            "__slotAt" => ("$v_key", Ty::Str),
+            // Whether field `i` can be left out.
+            "__optionalAt" => ("$v_optional", Ty::Bool),
             "__valueAt" => ("$v_value", self.unknown()),
             // Its own `toString()`, or null.
             "__ownText" => ("$v_text", self.union_of(vec![Ty::Str, Ty::Null])),
@@ -59,6 +65,9 @@ impl<'a> Compiler<'a> {
         if let Some(i) = c.args.get(1) {
             self.operand32(func, &i.expr)?;
         }
+        if name == "__slotAt" {
+            func.emit(&format!("i32.const {ALL}\ni32.or"));
+        }
         if let Some(v) = c.args.get(2) {
             let ty = self.expr_hint(func, &v.expr, Some(unknown))?;
             self.coerce(func, c.span, unknown, ty)?;
@@ -78,7 +87,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// `body(i)` for the class with number `i` that `$id` holds.
-    fn by_number(out: &mut String, n: usize, id: &str, body: &mut dyn FnMut(usize) -> String) {
+    pub(super) fn by_number(out: &mut String, n: usize, id: &str, body: &mut dyn FnMut(usize) -> String) {
         out.push_str("(block $none\n");
         for i in (0..n).rev() {
             let _ = writeln!(out, "(block $n{i}");
@@ -99,7 +108,10 @@ impl<'a> Compiler<'a> {
             return String::new();
         }
         let mut out = String::from(ANY);
-        let arrays: Vec<(usize, bool)> = (super::typed::STORES.len()..self.arrays.borrow().len()).map(|a| (a, self.grows(a))).collect();
+        let mut arrays: Vec<(usize, bool)> = (super::typed::STORES.len()..self.arrays.borrow().len()).map(|a| (a, self.grows(a))).collect();
+        // Arrays of anything are looked for first.
+        let Ty::Arr(any) = self.array(self.unknown()) else { unreachable!() };
+        arrays.sort_by_key(|a| a.0 != any);
         let of = |a: usize, grows: bool| if grows { format!("$V{a}") } else { format!("$A{a}") };
         // The class's number, of an object that is in `$v`.
         let mask = self.class_number().replace('\n', " ");
@@ -119,7 +131,8 @@ impl<'a> Compiler<'a> {
         for c in (0..count).filter(|&c| self.is_tuple(c)) {
             let _ = writeln!(out, "(if (i32.eq (local.get $id) (i32.const {c})) (then (return (i32.const 6))))");
         }
-        out.push_str("(return (i32.const 7))))\n(if (call $is_fn (local.get $v)) (then (return (i32.const 5))))\n(i32.const 6))\n");
+        let any = of(any, self.grows(any));
+        let _ = write!(out, "(return (i32.const 7))))\n(if (ref.test (ref {any}) (local.get $v)) (then (return (i32.const 6))))\n(if (call $is_fn (local.get $v)) (then (return (i32.const 5))))\n(i32.const 6))\n");
 
         // The name of its class; "" for an object type.
         out.push_str("(func $v_name (param $v anyref) (result (ref null $S))\n(local $id i32)\n(if (ref.test (ref $O) (local.get $v)) (then\n");
@@ -147,7 +160,8 @@ impl<'a> Compiler<'a> {
         out.push_str("))\n(i32.const 0))\n");
 
         // The name of field `i`; "" if it is not there (an optional one).
-        out.push_str("(func $v_key (param $v anyref) (param $i i32) (result (ref null $S))\n(local $id i32)\n");
+        out.push_str("(func $v_key (param $v anyref) (param $i i32) (result (ref null $S))\n(local $id i32) (local $all i32)\n");
+        let _ = writeln!(out, "(local.set $all (i32.and (local.get $i) (i32.const {ALL})))\n(local.set $i (i32.xor (local.get $i) (local.get $all)))");
         out.push_str(&id);
         for c in 0..count {
             for i in 0..self.classes[c].fields.len() {
@@ -168,7 +182,7 @@ impl<'a> Compiler<'a> {
                 }
                 if self.classes[c].object.is_some() && self.takes_undefined(*ty) && !self.required(c, name) {
                     let n = self.cname(c);
-                    let _ = write!(inner, "(if (ref.test (ref $Und) (struct.get ${n} {} (ref.cast (ref ${n}) (local.get $v)))) (then (return (call $lit{empty})))) ", i + 1);
+                    let _ = write!(inner, "(if (i32.and (i32.eqz (local.get $all)) (ref.test (ref $Und) (struct.get ${n} {} (ref.cast (ref ${n}) (local.get $v))))) (then (return (call $lit{empty})))) ", i + 1);
                 }
                 let _ = writeln!(inner, "(return (call $lit{}))))", lits[from + i]);
             }
@@ -176,6 +190,19 @@ impl<'a> Compiler<'a> {
             inner
         });
         let _ = writeln!(out, "(call $lit{empty}))");
+
+        out.push_str("(func $v_optional (param $v anyref) (param $i i32) (result i32)\n(local $id i32)\n");
+        out.push_str(&id);
+        Self::by_number(&mut out, count, "(local.get $id)", &mut |c| {
+            let mut inner = String::new();
+            for (i, (name, ty)) in self.classes[c].fields.iter().enumerate() {
+                if self.classes[c].object.is_some() && self.takes_undefined(*ty) && !self.required(c, name) {
+                    let _ = writeln!(inner, "(if (i32.eq (local.get $i) (i32.const {i})) (then (return (i32.const 1))))");
+                }
+            }
+            inner
+        });
+        out.push_str("(i32.const 0))\n");
 
         out.push_str("(func $v_value (param $v anyref) (param $i i32) (result anyref)\n(local $id i32)\n");
         for &(a, grows) in &arrays {

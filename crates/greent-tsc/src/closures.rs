@@ -61,6 +61,25 @@ impl Visit for Nested {
     }
 }
 
+/// Whether a method of the object literal uses `this`, or it has a getter or
+/// setter.
+pub(super) fn own_this(o: &ast::ObjectLit) -> bool {
+    o.props.iter().any(|p| {
+        let ast::PropOrSpread::Prop(p) = p else { return false };
+        let mut nested = Nested::default();
+        match &**p {
+            ast::Prop::Getter(_) | ast::Prop::Setter(_) => return true,
+            ast::Prop::Method(m) => m.function.visit_with(&mut nested),
+            ast::Prop::KeyValue(kv) => match super::strip(&kv.value) {
+                ast::Expr::Fn(f) => f.function.visit_with(&mut nested),
+                _ => return false,
+            },
+            _ => return false,
+        }
+        nested.this
+    })
+}
+
 /// Everything a closure body uses, at any depth.
 #[derive(Default)]
 struct Used {
@@ -335,17 +354,29 @@ impl<'a> Compiler<'a> {
                 return self.err(span, "named function expressions are not supported yet");
             }
         }
+        let any = hint.filter(|t| self.is_unknown(*t));
         let hint = match hint {
             Some(Ty::Fn(i)) => Some(self.sig_of(i)),
             _ => None,
         };
+        let loose = std::mem::replace(&mut self.loose, false);
+        let r = self.closure_with(func, e, hint, any, (span, pats, body, ret_ann));
+        self.loose = loose;
+        r
+    }
+
+    /// `any`: `unknown`, if the parameters without a type are of any type.
+    fn closure_with(&mut self, func: &mut Func, e: &ast::Expr, hint: Option<Sig>, any: Option<Ty>, (span, pats, body, ret_ann): (Span, Vec<&ast::Pat>, Body, Option<&ast::TsTypeAnn>)) -> R<Ty> {
         let mut params = Vec::new();
         for (k, p) in pats.iter().enumerate() {
             let (name, ann) = self.binding(p)?;
             let ty = match (ann, &hint) {
                 (Some(t), _) => t,
                 (None, Some(h)) if k < h.params.len() => h.params[k],
-                _ => return self.err(p.span(), format!("`{name}` needs a type")),
+                _ => match any {
+                    Some(t) => t,
+                    None => return self.err(p.span(), format!("`{name}` needs a type")),
+                },
             };
             params.push((name, ty));
         }
