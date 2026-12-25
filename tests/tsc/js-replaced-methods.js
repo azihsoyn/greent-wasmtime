@@ -1,0 +1,22 @@
+// Methods that a program replaces in one instance.
+(function () { function L(c) { this.set(c); } const p = L.prototype; p.set = function (c) { for (var n in c) typeof c[n] == "function" ? this[n] = c[n] : this["_" + n] = c[n]; }; p.ord = function (n) { return this._ord.replace("%", n); }; console.log(new L({ ord: "%th" }).ord(3), new L({ ord: function (n) { return "own" + n; } }).ord(3)); })();
+(function () { class A { m() { return 1; } } const a = new A(); a.m = () => 2; console.log(a.m(), new A().m()); })();
+(function () { class A { m() { return 1; } } const a = new A(); for (const k of ["m"]) a[k] = () => 2; console.log(a.m(), new A().m(), a["m"](), Object.keys(a)); })();
+(function () { class A { constructor(k, f) { if (f) this[k] = f; } m() { return "m" + this.q(); } q() { return 1; } } console.log(new A("q", () => 5).m(), new A().m(), new A("m", () => 6).m()); })();
+(function () { class A { constructor() { this.v = 4; this.h = this.h.bind(this); } h() { return this.v; } } const { h } = new A(); console.log(h()); })();
+(function () { class A { constructor() { this.v = 4; this.h = this.h.bind(this); } h() { return this.v; } } class B extends A { h() { return "B" + super.h(); } } const b = new B(); const f = b.h; console.log(f()); })();
+(function () { class A { m() { return 1; } } const a = new A(); const old = a.m; a.m = function () { return old.call(this) + 1; }; console.log(a.m(), new A().m()); })();
+(function () { function A() {} A.prototype.m = function () { return 1; }; const a = new A(); a.m = function () { return 2; }; console.log(a.m(), new A().m(), A.prototype.m.call(a)); })();
+(function () { const o = { m() { return 1; } }; const old = o.m; o.m = function () { return old.call(this) + 1; }; console.log(o.m()); })();
+(function () { class A { m() { return 1; } } A.prototype.m = function () { return 2; }; console.log(new A().m()); })();
+(function () { class A { constructor() { this.v = 3; } m(x) { return this.v + x; } } const a = new A(); const calls = []; const old = a.m.bind(a); a.m = (...xs) => { calls.push(xs); return old(...xs) * 10; }; console.log(a.m(1), calls, new A().m(1), Object.keys(a).length); })();
+(function () { class A { m() { return 1; } n() { return this.m(); } } class B extends A { m() { return super.m() + 10; } } const b = new B(); b.m = function () { return 100; }; console.log(b.m(), b.n(), new B().m(), new A().n()); })();
+(function () { class A { constructor(o) { Object.assign(this, o); } hi() { return "hi " + this.name; } } console.log(new A({ name: "x" }).hi(), new A({ name: "y", hi() { return "ho " + this.name; } }).hi()); })();
+(function () { class A { constructor(o) { Object.assign(this, o); } hi() { return 1; } } const fs = [new A({}), new A({ hi: () => 2 })].map((a) => a.hi); console.log(fs[0](), fs[1](), typeof fs[0]); })();
+(function () { class T { constructor() { this.n = 0; } run() { this.n++; return this.n; } } const t = new T(); t.run(); const run = t.run; t.run = function () { this.n += 10; return run.apply(this, arguments); }; console.log(t.run(), JSON.stringify(t)); })();
+(function () { class A { mm() { return 1; } } const a = new A(); a["m"] = () => 2; console.log(a["m"](), Object.keys(a), a.m()); })();
+(function () { class A { mm() { return 1; } } function f(x) { x["m"] = () => 2; } const a = new A(); f(a); console.log(a["m"](), Object.keys(a)); })();
+(function () { class A { mm() { return 1; } } function f(x, k) { x[k] = () => 2; } const a = new A(); f(a, "m"); console.log(a["m"](), Object.keys(a)); })();
+(function () { class A { constructor() { this.b = []; } mm() { return 1; } } function f(x, k) { x[k] = () => 2; } const l = [new A(), new A()]; for (const a of l) f(a, "m"); console.log(l[1]["m"](), Object.keys(l[0])); })();
+(function () { class A { m() { return 1; } } const a = new A(); a.m = () => 2; console.log(a.m?.(), a?.m(), delete a.m, a.m()); })();
+(function () { class A { m() { return 1; } } const a = new A(); a.m = () => 2; const o = { m: 1 }; o.m++; o.m += 2; --o.m; console.log(o, a.m()); })();

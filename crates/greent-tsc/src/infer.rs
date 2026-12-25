@@ -1650,7 +1650,15 @@ impl Infer {
                 self.scopes.pop();
                 set
             }
-            ast::Expr::Call(c) => self.call(&c.callee, &c.args),
+            ast::Expr::Call(c) => {
+                let v = self.call(&c.callee, &c.args);
+                if let Some(at) = texts_at(c).filter(|_| v.bits & ANY != 0) {
+                    // Anyone may store something else in it.
+                    let made = self.made(at, &just(STR));
+                    self.escape(&made);
+                }
+                v
+            }
             ast::Expr::New(n) => {
                 let class = self.class_of(&n.callee);
                 let array = matches!(bare(&n.callee), ast::Expr::Ident(i) if &*i.sym == "Array" && self.lookup("Array").is_none());
@@ -2517,6 +2525,21 @@ impl Visit for Leaks {
 /// Where the array that `x.map` gives is made.
 pub(super) fn map_at(m: &ast::MemberExpr) -> u32 {
     m.prop.span().lo.0
+}
+
+/// Where a call is that gives a new array of strings: `s.split(",")`.
+pub(super) fn texts_at(c: &ast::CallExpr) -> Option<u32> {
+    let ast::Callee::Expr(f) = &c.callee else { return None };
+    let ast::Expr::Member(m) = &**f else { return None };
+    let ast::MemberProp::Ident(p) = &m.prop else { return None };
+    let on_object = matches!(&*m.obj, ast::Expr::Ident(i) if &*i.sym == "Object");
+    let fits = match &*p.sym {
+        "split" | "match" | "slice" | "filter" => !on_object,
+        "map" => matches!(&c.args[..], [a] if matches!(&*a.expr, ast::Expr::Ident(i) if &*i.sym == "String")),
+        "keys" | "getOwnPropertyNames" => on_object,
+        _ => false,
+    };
+    fits.then(|| map_at(m))
 }
 
 /// Where `f` starts, as `Infer` names functions.

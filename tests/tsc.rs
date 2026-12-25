@@ -1434,3 +1434,42 @@ fn js_namespaces_match_node() {
 fn null_from_any_matches_node() {
     run("null-from-any");
 }
+
+/// What published packages do to work everywhere.
+#[test]
+fn js_published_matches_node() {
+    run_file("js-published", "js");
+}
+
+/// Methods replaced in one instance.
+#[test]
+fn js_replaced_methods_match_node() {
+    run_file("js-replaced-methods", "js");
+}
+
+/// Methods of the language with arguments of any type.
+#[test]
+fn js_any_arguments_match_node() {
+    run_file("js-any-arguments", "js");
+}
+
+/// Functions with the name of a variable elsewhere.
+#[test]
+fn js_same_names_match_node() {
+    run_file("js-same-names", "js");
+}
+
+/// `Symbol.for("nodejs.util.inspect.custom")`.
+#[test]
+fn js_inspect_custom_matches_node() {
+    run_file("js-inspect-custom", "js");
+}
+
+/// Moment.js, from Wasmtime's documentation. Another version of Wasmtime may
+/// not have the file.
+#[test]
+fn js_moment_matches_node() {
+    if Path::new(env!("CARGO_MANIFEST_DIR")).join("vendor/wasmtime-src/docs/js/moment.min.2.30.1.js").exists() {
+        run_file("js-moment", "js");
+    }
+}

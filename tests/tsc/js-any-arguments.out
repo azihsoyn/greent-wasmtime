@@ -1,0 +1,54 @@
+2 2
+-b a-
+a b
+0 1
+[ [ '' ], 'aabaab' ] [ [ 'a' ], 'abbabb' ]
+true false true false true true true false false
+true true
+2024 <24> 3 <3> l3
+1b!1b!
+[ 5, 'b' ]
+[ 5, 'b' ]
+[ 1, 2 ]
+[ 'a', 3 ]
+function 2
+[ 1, 'b' ]
+[ 1, 'b' ]
+[ 5, 'c' ]
+[ 1, 2 ]
+[ [ 'x', 3 ], [ 3, 1 ] ]
+[ 1, 2 ] [ 5, 'b' ]
+[ 'z', 2 ]
+a1
+{ v: [ 's', 2 ] }
+[
+  [ 'o', index: 1, input: '[object Object]', groups: undefined ],
+  false
+] [ null, true ] [ null, false ] [ [ 'o', index: 2, input: '1,o', groups: undefined ], true ] [ null, false ]
+1 1
+true false
+211false3b111xbc 31bfalse2abbbxabc -11nullfalse-1anulxabc
+1 1 -1 -1 -1
+true true false false false
+11 11 1null 1undefined 1true
+false false false false false
+3 3 -1 -1 -1
+b b a a b
+111x 111x nulx    x trux
+bc bc abc abc bc
+bc bc abc abc bc
+a1 a1   a1
+98 98 97 97 98
+b b a a b
+false false false false false
+[ 'a', 'b' ] [ 'a', 'b' ] [ 'a1b' ] [ 'a1b' ] [ 'a1b' ]
+aqb aqb a1b a1b a1b
+11b 11b null1b undefined1b true1b
+abc abc abc abc abc
+b b  abc b
+1 1 -1 -1 -1
+1 1 1 1 1
+1 1 -1 -1 -1
+2
+4
+4

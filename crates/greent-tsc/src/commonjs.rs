@@ -10,7 +10,7 @@ use swc_common::{Span, Spanned};
 use swc_ecma_ast as ast;
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
-use super::nested::Rename;
+use super::{nested::Rename, strip};
 
 type Fail = (Span, String);
 
@@ -123,19 +123,37 @@ fn holds(e: &ast::Expr) -> bool {
         ast::Expr::Paren(p) => holds(&p.expr),
         ast::Expr::Bin(b) if b.op == ast::BinaryOp::LogicalAnd => holds(&b.left) && holds(&b.right),
         ast::Expr::Bin(b) => {
-            let ast::Expr::Lit(ast::Lit::Str(s)) = &*b.right else { return false };
+            // Minifiers write the text first.
+            let (of, s) = match (&*b.left, &*b.right) {
+                (of, ast::Expr::Lit(ast::Lit::Str(s))) | (ast::Expr::Lit(ast::Lit::Str(s)), of) => (of, s),
+                _ => return false,
+            };
             let same = match b.op {
                 ast::BinaryOp::EqEq | ast::BinaryOp::EqEqEq => true,
                 ast::BinaryOp::NotEq | ast::BinaryOp::NotEqEq => false,
                 _ => return false,
             };
-            let of = match &*b.left {
+            let want = match of {
                 ast::Expr::Unary(u) if is_name(&u.arg, "require") => "function",
                 _ => "object",
             };
-            kind(&b.left) && (s.value == *of) == same
+            kind(of) && (s.value == *want) == same
         }
         e => known(e) || all_exports(e),
+    }
+}
+
+/// `true` for what holds in `e`, of which only the truth matters.
+pub(super) fn settle(e: &mut ast::Expr, holds: &dyn Fn(&ast::Expr) -> bool) {
+    match e {
+        ast::Expr::Bin(b) if matches!(b.op, ast::BinaryOp::LogicalAnd | ast::BinaryOp::LogicalOr) => {
+            settle(&mut b.left, holds);
+            settle(&mut b.right, holds);
+        }
+        ast::Expr::Paren(p) => settle(&mut p.expr, holds),
+        ast::Expr::Unary(u) if u.op == ast::UnaryOp::Bang => settle(&mut u.arg, holds),
+        e if holds(e) => *e = ast::Expr::Lit(ast::Lit::Bool(ast::Bool { span: e.span(), value: true })),
+        _ => {}
     }
 }
 
@@ -489,6 +507,11 @@ impl VisitMut for File<'_> {
         t.visit_mut_children_with(self);
     }
 
+    fn visit_mut_if_stmt(&mut self, i: &mut ast::IfStmt) {
+        settle(&mut i.test, &holds);
+        i.visit_mut_children_with(self);
+    }
+
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
         let span = e.span();
         if let Some(src) = required(e).cloned() {
@@ -504,6 +527,33 @@ impl VisitMut for File<'_> {
             };
             *e = ast::Expr::Ident(ident(&local, span));
             return;
+        }
+        // `typeof module !== "undefined" && module.exports && f()`
+        match e {
+            ast::Expr::Bin(b) if matches!(b.op, ast::BinaryOp::LogicalAnd | ast::BinaryOp::LogicalOr) => settle(&mut b.left, &holds),
+            ast::Expr::Bin(_) if holds(e) => settle(e, &holds),
+            ast::Expr::Cond(c) => settle(&mut c.test, &holds),
+            ast::Expr::Unary(u) if u.op == ast::UnaryOp::TypeOf => {
+                let of = match strip(&u.arg) {
+                    ast::Expr::Ident(i) if self.declared.contains(&*i.sym) => None,
+                    f if is_name(f, "require") => Some("function"),
+                    f if is_name(f, "module") || all_exports(f) => Some("object"),
+                    _ => None,
+                };
+                if let Some(of) = of {
+                    *e = super::records::text(of, span);
+                    return;
+                }
+            }
+            _ => {}
+        }
+        // `require(name)`: only files that the compiler knows are there.
+        if let ast::Expr::Call(c) = e {
+            if matches!(&c.callee, ast::Callee::Expr(f) if is_name(f, "require")) && !self.declared.contains("require") && matches!(&c.args[..], [a] if a.spread.is_none()) {
+                c.callee = ast::Callee::Expr(Box::new(ast::Expr::Ident(ident("__noModule", span))));
+                c.args.visit_mut_with(self);
+                return;
+            }
         }
         // `require.main === module`
         if let ast::Expr::Bin(b) = e {

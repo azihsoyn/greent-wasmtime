@@ -38,6 +38,10 @@ struct Uses {
 }
 
 impl Visit for Uses {
+    fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+        self.any |= a.op == ast::AssignOp::Assign && is_prototype(&a.right);
+        a.visit_children_with(self);
+    }
     fn visit_new_expr(&mut self, n: &ast::NewExpr) {
         self.any |= matches!(&*n.callee, ast::Expr::Ident(i) if &*i.sym == "Proxy");
         n.visit_children_with(self);
@@ -98,6 +102,12 @@ impl VisitMut for Rewrite {
                 let prop = ast::MemberProp::Ident(ast::IdentName::new("constructor".into(), span));
                 let of = ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(x.clone()), prop });
                 *e = call("__protoOf", vec![x, of], span);
+            }
+            // `f.fn = P.prototype`
+            ast::Expr::Assign(a) if is_prototype(&a.right) && a.op == ast::AssignOp::Assign => {
+                if let ast::Expr::Member(m) = super::strip(&a.right).clone() {
+                    a.right = Box::new(call("__prototype", vec![*m.obj], m.span));
+                }
             }
             ast::Expr::Member(m) if matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "constructor") && is_prototype(&m.obj) => {
                 if let ast::Expr::Member(of) = super::strip(&m.obj) {

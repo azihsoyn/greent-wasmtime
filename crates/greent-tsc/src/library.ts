@@ -2577,6 +2577,7 @@ class __Inspector {
       out.push("[byteLength]: " + n);
       return this.joined(out, 2, name, "{", "}", level);
     }
+    //%k if (kind === 7) { const own = __ownInspect(x, level); if (own !== null) return own; }
     if (name === "WeakMap" || name === "WeakSet") return name + " { <items unknown> }";
     if (name === "Generator") return "Object [Generator] {}";
     if (name === "AsyncGenerator") return "Object [AsyncGenerator] {}";
@@ -3098,6 +3099,8 @@ function __within(x: unknown, key: string): boolean {
 function __hasKey(x: unknown, key: string): boolean {
   //%p if (x instanceof __Proxy) return __hasKey(x.__t, key);
   if (__isRecord(x)) return (x as Record<string, unknown>).__has(key);
+  if (key === "length" && (typeof x === "string" || __kind(x) === 6)) return true;
+  if (typeof x === "string") return __isIndex(key) && __small(key) < x.length;
   // Those that `Object.keys` does not give.
   if (x instanceof Error && (key === "message" || key === "name" || (key === "cause" && x.cause !== undefined))) return true;
   if (__isSymbolKey(key)) {
@@ -3362,8 +3365,8 @@ function __any_charAt(x: unknown, a: unknown[]): unknown { const s = __stringOf(
 function __any_charCodeAt(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "charCodeAt"); return s.charCodeAt(__numberAt(a, 0, 0)); }
 function __any_codePointAt(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "codePointAt"); return s.codePointAt(__numberAt(a, 0, 0)); }
 function __any_repeat(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "repeat"); return s.repeat(__numberAt(a, 0, 0)); }
-function __any_padStart(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "padStart"); return s.padStart(__numberAt(a, 0, 0), a.length > 1 ? __text(a[1]) : " "); }
-function __any_padEnd(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "padEnd"); return s.padEnd(__numberAt(a, 0, 0), a.length > 1 ? __text(a[1]) : " "); }
+function __any_padStart(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "padStart"); return s.padStart(__numberAt(a, 0, 0), a.length > 1 && a[1] !== undefined ? __text(a[1]) : " "); }
+function __any_padEnd(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "padEnd"); return s.padEnd(__numberAt(a, 0, 0), a.length > 1 && a[1] !== undefined ? __text(a[1]) : " "); }
 function __any_substring(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "substring"); return s.substring(__numberAt(a, 0, 0), __numberAt(a, 1, Infinity)); }
 function __any_trimLeft(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "trimLeft"); return s.trimStart(); }
 function __any_trimRight(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "trimRight"); return s.trimEnd(); }
@@ -3381,6 +3384,8 @@ function __any_toSpliced(x: unknown, a: unknown[]): unknown { const list = [..._
 function __any_with(x: unknown, a: unknown[]): unknown { const list = [...__listOf(x, "with")], n = list.length, k = Math.trunc(__numberAt(a, 0, 0)), i = k < 0 ? n + k : k; if (!(i >= 0 && i < n)) throw new RangeError("Invalid index : " + k); list[i] = __argument(a, 1); return list; }
 function __any_toLocaleString(x: unknown, a: unknown[]): unknown { if (typeof x === "number") return x.toLocaleString(a.length > 0 && a[0] !== undefined ? __text(a[0]) : "en-US"); if (__kind(x) === 6) return __listOf(x, "").map((v) => __kind(v) < 2 ? "" : __text(__any_toLocaleString(v, a))).join(","); return __text(x); }
 function __any_localeCompare(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "localeCompare"); return s.localeCompare(__textAt(a, 0)); }
+function __splitAny(s: string, by: unknown, n?: unknown): string[] { return __any_split(s, n === undefined ? [by] : [by, n]) as string[]; }
+function __searchAny(s: string, of: unknown): number { return __re_search(s, of instanceof RegExp ? of : new RegExp(of === undefined ? "" : __text(of))); }
 function __any_split(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "split"); const by = __argument(a, 0), n = __numberAt(a, 1, 4294967295); let out: string[] = [s]; if (by instanceof RegExp) out = s.split(by); else if (by !== undefined) out = s.split(__text(by)); return n < out.length ? out.slice(0, n) : out; }
 function __any_replace(x: unknown, a: unknown[]): unknown { return __replaceAny(__stringOf(x, "replace"), __argument(a, 0), __argument(a, 1), false); }
 function __any_replaceAll(x: unknown, a: unknown[]): unknown { return __replaceAny(__stringOf(x, "replaceAll"), __argument(a, 0), __argument(a, 1), true); }
@@ -3493,6 +3498,8 @@ function __setNamed(x: unknown, key: string, a: unknown[]): unknown {
 //%g   return undefined;
 //%g }
 //%g function __tableGet(more: Record<string, unknown> | undefined, key: string): unknown { return more === undefined ? undefined : more.__get(key); }
+//%g // A method of an object that a program replaces in some.
+//%g function __methodNow(x: unknown, key: string): unknown { return __tableGet(__moreOf(x), key); }
 //%g function __tablePut(more: Record<string, unknown> | undefined, key: string, v: unknown): boolean {
 //%g   if (more === undefined) return false;
 //%g   more.__put(key, v);
@@ -6799,4 +6806,24 @@ class WeakSet<T> {
   has(value: T): boolean { return this.__set.has(value); }
   add(value: T): WeakSet<T> { this.__set.add(value); return this; }
   delete(value: T): boolean { return this.__set.delete(value); }
+}
+
+// `require(name)` with a name that is not in the source of the program.
+class __NoModule extends Error {
+  code: string = "MODULE_NOT_FOUND";
+}
+function __noModule(name: unknown): any { throw new __NoModule("Cannot find module '" + __text(name) + "'"); }
+
+// `Object(x)`: a string or number stays what it is, as there are no objects
+// for them.
+function __asObject(x: any): any { return x === null || x === undefined ? {} as any : x; }
+// `Object(x) === x`
+function __isObject(x: any): boolean { return x !== null && (typeof x === "object" || typeof x === "function"); }
+
+// An array of strings in which the program stores other values, too.
+function __looseTexts(x: any): any {
+  if (__kind(x) !== 6) return x;
+  const out: unknown[] = [], n = __size(x);
+  for (let i = 0; i < n; i++) out.push(__valueAt(x, i));
+  return out;
 }

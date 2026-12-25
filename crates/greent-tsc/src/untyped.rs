@@ -266,6 +266,7 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     super::by_name::rewrite(files, &super::undeclared::declared(files));
     files.iter_mut().for_each(super::prototypes::classes);
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut super::prototypes::OnThis::default()));
+    super::own_methods::rewrite(files);
     super::lists::rewrite(files);
     let reflects = super::reflect::rewrite(files);
     super::mixins::forward(files);
@@ -1156,6 +1157,15 @@ impl VisitMut for Types {
             *e = ast::Expr::TsAs(ast::TsAsExpr { span, expr: Box::new(e.clone()), type_ann: keyword(ast::TsKeywordTypeKind::TsAnyKeyword, span) });
             return;
         }
+        if let ast::Expr::Call(c) = e {
+            // An array of strings that gets other values, too.
+            let other = |s: infer::Set| s.bits & !(infer::STR | infer::UNDEF) != 0 || s.class.is_some() || s.holds_functions() || !s.arrays.is_empty();
+            if infer::texts_at(c).and_then(|at| self.infer.elements(at)).is_some_and(other) {
+                let span = c.span;
+                *e = super::this::call("__looseTexts", vec![e.clone()], span);
+            }
+            return;
+        }
         let ast::Expr::Array(a) = e else { return };
         let Some(elements) = self.infer.elements(at(a)) else { return };
         let span = a.span;
@@ -1167,7 +1177,9 @@ impl VisitMut for Types {
     fn visit_mut_call_expr(&mut self, c: &mut ast::CallExpr) {
         if let (ast::Callee::Expr(f), None) = (&c.callee, &c.type_args) {
             if let ast::Expr::Member(m) = &**f {
-                if let Some(elements) = self.infer.elements(infer::map_at(m)) {
+                // Only `map` has a type argument for what it makes.
+                let maps = matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "map") || infer::texts_at(c).is_none();
+                if let Some(elements) = self.infer.elements(infer::map_at(m)).filter(|_| maps) {
                     let params = vec![self.element(&elements, c.span)];
                     c.type_args = Some(Box::new(ast::TsTypeParamInstantiation { span: c.span, params }));
                 }
@@ -1547,6 +1559,13 @@ impl Plainer {
                 },
                 _ => "",
             };
+            // Of any object, also one with a method of that name.
+            if let ("Object", "hasOwnProperty", "call", [_, _]) = (of, &*member_prop(f), how, &c.args[..]) {
+                let on = |name: &str| ast::IdentName::new(name.into(), f.span);
+                let object = Box::new(ast::Expr::Ident(ast::Ident::new_no_ctxt("Object".into(), f.span)));
+                let has = ast::Expr::Member(ast::MemberExpr { span: f.span, obj: object, prop: ast::MemberProp::Ident(on("hasOwn")) });
+                return Some(ast::Expr::Call(ast::CallExpr { span: c.span, callee: ast::Callee::Expr(Box::new(has)), args: c.args.clone(), ..Default::default() }));
+            }
             let callee = match (of, member_prop(f)) {
                 ("Object", "toString") => Some(ast::Expr::Ident(ast::Ident::new_no_ctxt("__tag".into(), f.span))),
                 // Those that change an array only work on one here.
@@ -1572,7 +1591,15 @@ impl Plainer {
         let same = matches!(&*m.obj, ast::Expr::Member(f) if plain(&f.obj) && this.is_some_and(|t| same_name(t, &f.obj)));
         // Bound, it is called later without its object.
         let same = same && how != "bind";
-        if self.this.any() && !same && self.takes(&m.obj).is_none() && !self.this.without(&m.obj) {
+        let fits = match &*m.obj {
+            ast::Expr::Ident(_) => this.is_none_or(|t| plain(t) || matches!(t, ast::Expr::Lit(_))),
+            f if self.takes(f).is_some() => true,
+            ast::Expr::Member(f) => plain(&f.obj) && this.is_some_and(|t| same_name(t, &f.obj)),
+            _ => false,
+        };
+        // A function that is computed, such as `(o.f ?? o.g).bind(o)`.
+        let computed = !fits && how == "bind" && !matches!(&*m.obj, ast::Expr::Ident(_));
+        if computed || self.this.any() && !same && self.takes(&m.obj).is_none() && !self.this.without(&m.obj) {
             // The function may take its `this`.
             let span = c.span;
             let mut args = c.args.iter().map(|a| (*a.expr).clone());
@@ -1588,12 +1615,6 @@ impl Plainer {
             };
             return Some(super::this::call(name, vec![(*m.obj).clone(), this, args], span));
         }
-        let fits = match &*m.obj {
-            ast::Expr::Ident(_) => this.is_none_or(|t| plain(t) || matches!(t, ast::Expr::Lit(_))),
-            f if self.takes(f).is_some() => true,
-            ast::Expr::Member(f) => plain(&f.obj) && this.is_some_and(|t| same_name(t, &f.obj)),
-            _ => false,
-        };
         if !fits {
             return None;
         }

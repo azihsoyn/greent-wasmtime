@@ -14,6 +14,9 @@ use super::{records::{arg, ident, text}, strip, Compiler, Ty};
 /// What the keys of symbols start with.
 pub(super) const KEY: &str = "@@:";
 
+/// And those of `Symbol.for`.
+const FOR: &str = "@@:for:";
+
 /// Whether `name` is the key of a symbol.
 pub(super) fn is_key(name: &str) -> bool {
     name.starts_with(KEY) || matches!(name, "@iterator" | "@asyncIterator")
@@ -25,7 +28,26 @@ fn call(f: &str, args: Vec<ast::ExprOrSpread>, span: Span) -> ast::Expr {
 
 /// The key of `Symbol.iterator` and the others that the language has.
 fn known(e: &ast::Expr) -> Option<(String, String)> {
+    if let ast::Expr::Call(c) = strip(e) {
+        // `Symbol.for("name")`
+        return match &c.args[..] {
+            [a] if a.spread.is_none() && super::is_member(&c.callee, "Symbol", "for") => match &*a.expr {
+                ast::Expr::Lit(ast::Lit::Str(s)) => s.value.as_str().map(|s| (format!("{FOR}{s}"), s.to_string())),
+                _ => None,
+            },
+            _ => None,
+        };
+    }
     let ast::Expr::Member(m) = strip(e) else { return None };
+    // `util.inspect.custom`
+    let inspect = |e: &ast::Expr| match e {
+        ast::Expr::Ident(i) => &*i.sym == "inspect",
+        ast::Expr::Member(ast::MemberExpr { prop: ast::MemberProp::Ident(p), .. }) => &*p.sym == "inspect",
+        _ => false,
+    };
+    if inspect(&m.obj) && matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "custom") {
+        return Some((super::primitives::CUSTOM.into(), "nodejs.util.inspect.custom".into()));
+    }
     let (ast::Expr::Ident(o), ast::MemberProp::Ident(p)) = (&*m.obj, &m.prop) else { return None };
     if &*o.sym != "Symbol" {
         return None;
@@ -66,7 +88,7 @@ impl VisitMut for Symbols {
     fn visit_mut_prop_name(&mut self, p: &mut ast::PropName) {
         if let ast::PropName::Computed(c) = p {
             // What the language does with the others is missing.
-            if let Some((_, name)) = known(&c.expr).filter(|k| k.0.starts_with(KEY) && !(self.javascript && [super::primitives::TO_PRIMITIVE, super::primitives::TAG].contains(&&*k.0))) {
+            if let Some((_, name)) = known(&c.expr).filter(|k| k.0.starts_with(KEY) && !k.0.starts_with(FOR) && !(self.javascript && [super::primitives::TO_PRIMITIVE, super::primitives::TAG].contains(&&*k.0))) {
                 self.error.get_or_insert((c.span, format!("`{name}` is not supported yet")));
             }
             if let Some(k) = self.key(&c.expr) {
@@ -196,18 +218,18 @@ pub(super) fn rewrite(m: &mut ast::Module, javascript: bool) -> Result<(), (Span
         };
         let ast::Decl::Var(v) = d else { continue };
         for d in v.decls.iter().filter(|_| v.kind == ast::VarDeclKind::Const) {
-            if let (ast::Pat::Ident(i), Some(true)) = (&d.name, d.init.as_ref().map(|e| makes(e))) {
-                if i.id.sym.is_ascii() {
-                    consts.push((i.id.sym.to_string(), i.id.span.lo.0));
-                }
+            let (ast::Pat::Ident(i), Some(init)) = (&d.name, &d.init) else { continue };
+            let shared = known(init).map(|k| k.0).filter(|k| k.starts_with(FOR));
+            if i.id.sym.is_ascii() && (makes(init) || shared.is_some()) {
+                consts.push((i.id.sym.to_string(), shared.unwrap_or_else(|| format!("{KEY}{}.{}", i.id.sym, i.id.span.lo.0))));
             }
         }
     }
     // Locals can hide them, so they have names of their own meanwhile.
-    for (name, at) in &consts {
+    for (name, key) in &consts {
         let own = format!("{name}%symbol");
         m.visit_mut_with(&mut super::nested::Global(name, &own));
-        symbols.keys.insert(own, format!("{KEY}{name}.{at}"));
+        symbols.keys.insert(own, key.clone());
     }
     m.visit_mut_with(&mut symbols);
     for (name, _) in &consts {

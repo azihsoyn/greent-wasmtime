@@ -93,6 +93,13 @@ pub(super) fn declared(files: &[Vec<ast::Stmt>]) -> HashSet<String> {
     found.declared
 }
 
+/// The names that `module` declares anywhere.
+pub(super) fn declared_in(module: &ast::Module) -> HashSet<String> {
+    let mut found = Found::default();
+    module.visit_with(&mut found);
+    found.declared
+}
+
 /// The names that `module` reads and does not declare anywhere, also not in
 /// another function, without those of Node and of this compiler.
 pub(super) fn names(module: &ast::Module) -> HashSet<String> {

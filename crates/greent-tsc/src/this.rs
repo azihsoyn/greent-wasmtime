@@ -72,6 +72,10 @@ impl Visit for Uses {
         }
         p.visit_children_with(self);
     }
+    // A variable or parameter with the name of a function can hold any other.
+    fn visit_binding_ident(&mut self, i: &ast::BindingIdent) {
+        self.with.insert(i.id.sym.to_string());
+    }
     // What is stored in is not read.
     fn visit_simple_assign_target(&mut self, t: &ast::SimpleAssignTarget) {
         match t {

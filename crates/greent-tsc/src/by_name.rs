@@ -2,13 +2,13 @@
 //! through a variable: `console[level](x)`, `Math[f](x)`, and
 //! `const slice = Array.prototype.slice; slice.call(x)`.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use swc_common::Span;
+use swc_common::{EqIgnoreSpan, Span, Spanned};
 use swc_ecma_ast as ast;
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
-use super::records::{arg, ident, text};
+use super::{commonjs::settle, records::{arg, ident, text}};
 
 /// `X.prototype.name` of a class that the language has.
 fn borrowed(e: &ast::Expr) -> bool {
@@ -159,6 +159,289 @@ impl VisitMut for Computed<'_> {
     }
 }
 
+/// The methods of the prototypes, and the static ones.
+fn methods(class: &str, on_prototype: bool) -> &'static [&'static str] {
+    match (class, on_prototype) {
+        ("Array", true) => &[
+            "at", "concat", "copyWithin", "entries", "every", "fill", "filter", "find", "findIndex", "findLast", "findLastIndex", "flat", "flatMap", "forEach", "includes", "indexOf", "join", "keys",
+            "lastIndexOf", "map", "pop", "push", "reduce", "reduceRight", "reverse", "shift", "slice", "some", "sort", "splice", "toReversed", "toSorted", "toSpliced", "toString", "unshift", "values", "with",
+        ],
+        ("String", true) => &[
+            "at", "charAt", "charCodeAt", "codePointAt", "concat", "endsWith", "includes", "indexOf", "lastIndexOf", "localeCompare", "match", "matchAll", "normalize", "padEnd", "padStart", "repeat",
+            "replace", "replaceAll", "search", "slice", "split", "startsWith", "substr", "substring", "toLowerCase", "toString", "toUpperCase", "trim", "trimEnd", "trimStart", "valueOf",
+        ],
+        ("Date", true) => &["getTime", "getTimezoneOffset", "toISOString", "toJSON", "toString", "valueOf"],
+        ("Object", true) => &["hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable", "toString", "valueOf"],
+        ("Function", true) => &["apply", "bind", "call", "toString"],
+        ("Object", false) => &[
+            "assign", "create", "defineProperties", "defineProperty", "entries", "freeze", "fromEntries", "getOwnPropertyDescriptor", "getOwnPropertyDescriptors", "getOwnPropertyNames",
+            "getOwnPropertySymbols", "getPrototypeOf", "groupBy", "hasOwn", "is", "isExtensible", "isFrozen", "isSealed", "keys", "preventExtensions", "seal", "setPrototypeOf", "values",
+        ],
+        ("Array", false) => &["from", "isArray", "of"],
+        ("Number", false) => &["isFinite", "isInteger", "isNaN", "isSafeInteger", "parseFloat", "parseInt"],
+        ("String", false) => &["fromCharCode", "fromCodePoint", "raw"],
+        ("Date", false) => &["UTC", "now", "parse"],
+        ("Promise", false) => &["all", "allSettled", "any", "race", "reject", "resolve"],
+        ("Math", false) => &MATH,
+        ("Symbol", false) => &["for", "iterator", "asyncIterator", "keyFor", "toPrimitive", "toStringTag"],
+        ("Reflect", false) => &["apply", "construct", "defineProperty", "get", "getPrototypeOf", "has", "ownKeys", "set"],
+        _ => &[],
+    }
+}
+
+/// `X.prototype.name` or `X.name`: the class, the name, and whether it is the
+/// first of these.
+fn member_of(e: &ast::Expr) -> Option<(&str, &str, bool)> {
+    let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(name), .. }) = super::strip(e) else { return None };
+    match &**obj {
+        ast::Expr::Ident(c) => Some((&c.sym, &name.sym, false)),
+        ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) if &*p.sym == "prototype" => obj.as_ident().map(|c| (&*c.sym, &*name.sym, true)),
+        _ => None,
+    }
+}
+
+/// Methods of the language that a program looks for before it uses them, as in
+/// `Array.prototype.some ? Array.prototype.some : function ...`, and methods
+/// of prototypes as values.
+struct Looked<'n> {
+    own: &'n HashSet<String>,
+    /// The functions that are needed for the values, by their names.
+    made: BTreeMap<String, (String, String)>,
+}
+
+/// What the language and every engine have.
+const FUNCTIONS: &str = "Symbol Promise Map Set WeakMap WeakSet Array Object String Number Boolean Function Date RegExp Error TypeError Uint8Array Int32Array Float64Array ArrayBuffer Proxy BigInt parseInt parseFloat isNaN setTimeout clearTimeout setInterval queueMicrotask structuredClone URL";
+const OBJECTS: &str = "JSON Math Reflect console process globalThis Intl";
+
+impl Looked<'_> {
+    /// `typeof Symbol !== "undefined"`, in either order.
+    fn known_type(&self, b: &ast::BinExpr) -> Option<bool> {
+        let same = match b.op {
+            ast::BinaryOp::EqEq | ast::BinaryOp::EqEqEq => true,
+            ast::BinaryOp::NotEq | ast::BinaryOp::NotEqEq => false,
+            _ => return None,
+        };
+        let (of, text) = match (super::strip(&b.left), super::strip(&b.right)) {
+            (ast::Expr::Unary(u), ast::Expr::Lit(ast::Lit::Str(s))) | (ast::Expr::Lit(ast::Lit::Str(s)), ast::Expr::Unary(u)) if u.op == ast::UnaryOp::TypeOf => (super::strip(&u.arg), s),
+            _ => return None,
+        };
+        let is = match of {
+            ast::Expr::Ident(i) if self.own.contains(&*i.sym) => return None,
+            ast::Expr::Ident(i) if FUNCTIONS.split(' ').any(|n| *n == *i.sym) => "function",
+            ast::Expr::Ident(i) if OBJECTS.split(' ').any(|n| *n == *i.sym) => "object",
+            e if self.is_there(e) && !matches!(member_of(e), Some(("Symbol", n, _)) if !matches!(n, "for" | "keyFor")) => "function",
+            _ => return None,
+        };
+        Some((text.value == *is) == same)
+    }
+    /// `x` in `Object(x)`.
+    fn made_object<'e>(&self, e: &'e ast::Expr) -> Option<&'e ast::Expr> {
+        let ast::Expr::Call(c) = super::strip(e) else { return None };
+        match (&c.callee, &c.args[..]) {
+            (ast::Callee::Expr(f), [x]) if x.spread.is_none() && !self.own.contains("Object") => matches!(&**f, ast::Expr::Ident(i) if &*i.sym == "Object").then_some(&*x.expr),
+            _ => None,
+        }
+    }
+    fn is_there(&self, e: &ast::Expr) -> bool {
+        member_of(e).is_some_and(|(class, name, on)| !self.own.contains(class) && methods(class, on).contains(&name))
+    }
+}
+
+/// What `e` is, if it only has `true` and `false` in it.
+pub(super) fn constant(e: &ast::Expr) -> Option<bool> {
+    match super::strip(e) {
+        ast::Expr::Lit(ast::Lit::Bool(b)) => Some(b.value),
+        ast::Expr::Unary(u) if u.op == ast::UnaryOp::Bang => constant(&u.arg).map(|v| !v),
+        ast::Expr::Bin(b) => match (b.op, constant(&b.left), constant(&b.right)) {
+            (ast::BinaryOp::LogicalAnd, Some(a), Some(b)) => Some(a && b),
+            (ast::BinaryOp::LogicalAnd, Some(false), _) => Some(false),
+            (ast::BinaryOp::LogicalOr, Some(a), Some(b)) => Some(a || b),
+            (ast::BinaryOp::LogicalOr, Some(true), _) => Some(true),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether `var` or a function is declared in `s`, which is there outside too.
+struct Declares(bool);
+
+impl Visit for Declares {
+    fn visit_var_decl(&mut self, d: &ast::VarDecl) {
+        self.0 |= d.kind == ast::VarDeclKind::Var;
+    }
+    fn visit_fn_decl(&mut self, _: &ast::FnDecl) {
+        self.0 = true;
+    }
+    fn visit_function(&mut self, _: &ast::Function) {}
+    fn visit_arrow_expr(&mut self, _: &ast::ArrowExpr) {}
+}
+
+impl VisitMut for Looked<'_> {
+    fn visit_mut_var_decl(&mut self, v: &mut ast::VarDecl) {
+        // `const { slice } = Array.prototype`
+        let mut all = Vec::new();
+        for d in std::mem::take(&mut v.decls) {
+            let of = |x: &str| methods(x, true).is_empty() || self.own.contains(x);
+            let known = d.init.as_deref().is_some_and(|e| matches!(e, ast::Expr::Member(m) if matches!((&*m.obj, &m.prop), (ast::Expr::Ident(c), ast::MemberProp::Ident(p)) if &*p.sym == "prototype" && !of(&c.sym))));
+            let parts = match (&d.name, &d.init) {
+                (ast::Pat::Object(o), Some(from)) if known => {
+                    let part = |p: &ast::ObjectPatProp| {
+                        let (key, name) = match p {
+                            ast::ObjectPatProp::Assign(a) if a.value.is_none() => (a.key.id.sym.to_string(), ast::Pat::Ident(a.key.clone())),
+                            ast::ObjectPatProp::KeyValue(kv) if kv.value.is_ident() => (super::objects::prop_name(&kv.key)?, (*kv.value).clone()),
+                            _ => return None,
+                        };
+                        let prop = ast::MemberProp::Ident(ast::IdentName::new(key.into(), d.span));
+                        let value = ast::Expr::Member(ast::MemberExpr { span: d.span, obj: from.clone(), prop });
+                        Some(ast::VarDeclarator { span: d.span, name, init: Some(Box::new(value)), definite: false })
+                    };
+                    o.props.iter().map(part).collect::<Option<Vec<_>>>()
+                }
+                _ => None,
+            };
+            match parts {
+                Some(parts) => all.extend(parts),
+                None => all.push(d),
+            }
+        }
+        v.decls = all;
+        v.visit_mut_children_with(self);
+    }
+    fn visit_mut_stmt(&mut self, s: &mut ast::Stmt) {
+        s.visit_mut_children_with(self);
+        // `typeof Symbol !== "undefined" && (f.x = 1)`
+        while let ast::Stmt::Expr(e) = s {
+            let ast::Expr::Bin(b) = super::strip(&e.expr) else { return };
+            match (b.op, constant(&b.left)) {
+                (ast::BinaryOp::LogicalAnd, Some(true)) => e.expr = Box::new(super::strip(&b.right).clone()),
+                (ast::BinaryOp::LogicalAnd, Some(false)) => *s = ast::Stmt::Empty(ast::EmptyStmt { span: e.span }),
+                _ => return,
+            }
+        }
+        let ast::Stmt::If(i) = s else { return };
+        let mut declares = Declares(false);
+        i.visit_with(&mut declares);
+        // `if (!Array.prototype.includes) ...` is for other engines.
+        if i.alt.is_none() && constant(&i.test) == Some(false) && !declares.0 {
+            *s = ast::Stmt::Empty(ast::EmptyStmt { span: i.span });
+        }
+    }
+    // The left side is no value.
+    fn visit_mut_simple_assign_target(&mut self, t: &mut ast::SimpleAssignTarget) {
+        match t {
+            ast::SimpleAssignTarget::Member(m) if member_of(&ast::Expr::Member(m.clone())).is_some() => {}
+            t => t.visit_mut_children_with(self),
+        }
+    }
+    fn visit_mut_if_stmt(&mut self, i: &mut ast::IfStmt) {
+        settle(&mut i.test, &|e| self.is_there(e));
+        i.visit_mut_children_with(self);
+    }
+    fn visit_mut_call_expr(&mut self, c: &mut ast::CallExpr) {
+        // `X.prototype.f.call(x)` and `X.f(x)` are no values.
+        match &mut c.callee {
+            ast::Callee::Expr(f) if member_of(f).is_some() => {}
+            ast::Callee::Expr(f) => match &mut **f {
+                ast::Expr::Member(m) if member_of(&m.obj).is_some_and(|m| m.2) && matches!(&m.prop, ast::MemberProp::Ident(p) if matches!(&*p.sym, "call" | "apply" | "bind")) => {}
+                f => f.visit_mut_with(self),
+            },
+            _ => {}
+        }
+        c.args.visit_mut_with(self);
+    }
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        let span = e.span();
+        let there = |e: &ast::Expr| self.is_there(e);
+        match e {
+            ast::Expr::Bin(b) if matches!(b.op, ast::BinaryOp::LogicalAnd) => settle(&mut b.left, &there),
+            ast::Expr::Cond(c) => settle(&mut c.test, &there),
+            ast::Expr::Bin(b) if self.known_type(b).is_some() => {
+                *e = ast::Expr::Lit(ast::Lit::Bool(ast::Bool { span, value: self.known_type(b).expect("it was there") }));
+                return;
+            }
+            ast::Expr::Unary(u) if u.op == ast::UnaryOp::TypeOf && there(&u.arg) => {
+                *e = text("function", span);
+                return;
+            }
+            ast::Expr::Unary(u) if u.op == ast::UnaryOp::Bang => settle(&mut u.arg, &there),
+            // `Object(x) === x`
+            ast::Expr::Bin(b) if matches!(b.op, ast::BinaryOp::EqEqEq | ast::BinaryOp::NotEqEq) && [(&b.left, &b.right), (&b.right, &b.left)].iter().any(|(o, x)| self.made_object(o).is_some_and(|o| o.is_ident() && o.eq_ignore_span(x))) => {
+                let x = if self.made_object(&b.left).is_some() { b.right.clone() } else { b.left.clone() };
+                let test = super::this::call("__isObject", vec![*x], span);
+                let not = b.op == ast::BinaryOp::NotEqEq;
+                *e = if not { ast::Expr::Unary(ast::UnaryExpr { span, op: ast::UnaryOp::Bang, arg: Box::new(test) }) } else { test };
+                return;
+            }
+            ast::Expr::Call(_) if self.made_object(e).is_some() => {
+                let mut x = self.made_object(e).expect("it was there").clone();
+                x.visit_mut_with(self);
+                *e = super::this::call("__asObject", vec![x], span);
+                return;
+            }
+            // `null != Object.isFrozen`
+            ast::Expr::Bin(b) => {
+                let nothing = |e: &ast::Expr| matches!(super::strip(e), ast::Expr::Lit(ast::Lit::Null(_))) || matches!(super::strip(e), ast::Expr::Ident(i) if &*i.sym == "undefined") || matches!(super::strip(e), ast::Expr::Unary(u) if u.op == ast::UnaryOp::Void);
+                let value = match b.op {
+                    ast::BinaryOp::EqEq | ast::BinaryOp::EqEqEq => false,
+                    ast::BinaryOp::NotEq | ast::BinaryOp::NotEqEq => true,
+                    _ => return e.visit_mut_children_with(self),
+                };
+                if nothing(&b.left) && there(&b.right) || nothing(&b.right) && there(&b.left) {
+                    *e = ast::Expr::Lit(ast::Lit::Bool(ast::Bool { span, value }));
+                    return;
+                }
+            }
+            ast::Expr::Member(_) if there(e) => {
+                if let Some((class, name, true)) = member_of(e) {
+                    if class != "Function" {
+                        let f = format!("{name}%{class}");
+                        self.made.insert(f.clone(), (class.to_string(), name.to_string()));
+                        *e = ident(&f, span);
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+        e.visit_mut_children_with(self);
+    }
+}
+
+pub(super) fn looked(module: &mut ast::Module) {
+    let own = super::undeclared::declared_in(module);
+    let mut looked = Looked { own: &own, made: BTreeMap::new() };
+    module.visit_mut_with(&mut looked);
+    let span = Span::default();
+    let on = |of: ast::Expr, name: &str| ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(of), prop: ast::MemberProp::Ident(ast::IdentName::new(name.into(), span)) });
+    let this = || ast::Expr::This(ast::ThisExpr { span });
+    let call = |f: ast::Expr, args| ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(f)), args, ..Default::default() });
+    for (id, (class, name)) in looked.made.into_iter().rev() {
+        let id = ast::Ident::new_no_ctxt(id.as_str().into(), span);
+        let a = ast::Ident::new_no_ctxt("a".into(), span);
+        let (param, value) = if class == "Object" && name != "valueOf" {
+            let f = on(on(ident("Object", span), "prototype"), &name);
+            let args = std::iter::once(this()).chain((name != "toString").then(|| ident("a", span)));
+            (ast::Pat::Ident(a.into()), call(on(f, "call"), args.map(arg).collect()))
+        } else {
+            let rest = ast::RestPat { span, dot3_token: span, arg: Box::new(ast::Pat::Ident(a.into())), type_ann: None };
+            let all = ast::ExprOrSpread { spread: Some(span), expr: Box::new(ident("a", span)) };
+            // `untyped.rs` knows which of these take any object with a length.
+            let value = if class == "Array" {
+                let of = on(on(on(ident("Array", span), "prototype"), &name), "apply");
+                call(of, vec![arg(this()), arg(ident("a", span))])
+            } else {
+                call(on(this(), &name), vec![all])
+            };
+            (ast::Pat::Rest(rest), value)
+        };
+        let body = vec![ast::Stmt::Return(ast::ReturnStmt { span, arg: Some(Box::new(value)) })];
+        let params = vec![ast::Param { span, decorators: Vec::new(), pat: param }];
+        let function = Box::new(ast::Function { span, params, body: Some(ast::FunctionBody { span, stmts: body, ..Default::default() }), ..Default::default() });
+        module.body.insert(0, ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Fn(ast::FnDecl { ident: id, declare: false, function }))));
+    }
+}
+
 pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>], own: &HashSet<String>) {
     for f in files.iter_mut() {
         let mut aliases = Aliases::default();
@@ -174,4 +457,40 @@ pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>], own: &HashSet<String>) {
     files.iter().for_each(|f| f.visit_with(&mut texts));
     let mut computed = Computed { texts: texts.0, own };
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut computed));
+}
+
+/// `x instanceof Array`, `Function`, `Object` and the classes of strings and
+/// numbers, of which there are no objects here.
+struct Instances(HashSet<String>);
+
+impl VisitMut for Instances {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        e.visit_mut_children_with(self);
+        let ast::Expr::Bin(b) = &*e else { return };
+        let ast::Expr::Ident(class) = super::strip(&b.right) else { return };
+        if b.op != ast::BinaryOp::InstanceOf || self.0.contains(&*class.sym) {
+            return;
+        }
+        let (x, span) = ((*b.left).clone(), b.span);
+        let not = |x| ast::Expr::Lit(ast::Lit::Bool(ast::Bool { span, value: x }));
+        let new = match &*class.sym {
+            "Array" => {
+                let f = ast::MemberExpr { span, obj: Box::new(ident("Array", span)), prop: ast::MemberProp::Ident(ast::IdentName::new("isArray".into(), span)) };
+                ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(ast::Expr::Member(f))), args: vec![arg(x)], ..Default::default() })
+            }
+            "Function" => {
+                let kind = ast::Expr::Unary(ast::UnaryExpr { span, op: ast::UnaryOp::TypeOf, arg: Box::new(x) });
+                ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::EqEqEq, left: Box::new(kind), right: Box::new(text("function", span)) })
+            }
+            "Object" => super::this::call("__isObject", vec![x], span),
+            "String" | "Number" | "Boolean" => ast::Expr::Seq(ast::SeqExpr { span, exprs: vec![Box::new(x), Box::new(not(false))] }),
+            _ => return,
+        };
+        *e = ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(new) });
+    }
+}
+
+pub(super) fn instances(module: &mut ast::Module) {
+    let own = super::undeclared::declared_in(module);
+    module.visit_mut_with(&mut Instances(own));
 }

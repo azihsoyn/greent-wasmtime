@@ -127,6 +127,18 @@ impl<'a> Compiler<'a> {
         let ty = self.aside(func, &first.expr)?.0;
         let mut args = c.args.clone();
         if self.library_class(ty, "RegExp").is_none() {
+            // A union with patterns in it, or any value.
+            if matches!(ty, Ty::Union(_) | Ty::Any) && matches!(method, "split" | "replace" | "replaceAll" | "search") {
+                let all = arg(ast::Expr::Lit(ast::Lit::Bool((method == "replaceAll").into())));
+                args.extend(method.starts_with("replace").then_some(all));
+                let f = if method.starts_with("replace") { "__replaceAny" } else if method == "split" { "__splitAny" } else { "__searchAny" };
+                return self.library_call(func, c.span, f, Ty::Str, args, None).map(Some);
+            }
+            if matches!(method, "match" | "matchAll" | "search") && ty != Ty::Str && self.loose_arrays(func) {
+                // It may be a pattern or anything else.
+                let given = ast::ArrayLit { span: c.span, elems: args.into_iter().map(Some).collect() };
+                return self.library_call(func, c.span, &format!("__any_{method}"), Ty::Str, vec![arg(ast::Expr::Array(given))], None).map(Some);
+            }
             if !matches!(method, "match" | "matchAll" | "search") || ty != Ty::Str {
                 return Ok(None);
             }

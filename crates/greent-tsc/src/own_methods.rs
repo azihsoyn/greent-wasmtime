@@ -1,0 +1,361 @@
+//! Methods that a program replaces in one instance, in JavaScript:
+//! `a.m = function () { ... }` and `this[k] = f`, where the class has a
+//! method `m`. The function goes to the table of the instance (`grown.rs`).
+//! The method of the class gets the name `m%own`, and `m` becomes one that
+//! looks in the table first.
+//!
+//! For names that are computed, that is only done for methods whose names the
+//! program has as a key of an object or as a string.
+
+use std::collections::{HashMap, HashSet};
+
+use swc_common::Span;
+use swc_ecma_ast as ast;
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
+
+use super::this::call;
+
+/// What the name of the method of the class ends with.
+const OWN: &str = "%own";
+
+#[derive(Default)]
+struct Class {
+    parent: Option<String>,
+    methods: HashSet<String>,
+}
+
+/// `x.m` with a name that is not computed.
+fn named(e: &ast::Expr) -> Option<(&ast::Expr, &str)> {
+    match e {
+        ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) => Some((super::strip(obj), &p.sym)),
+        _ => None,
+    }
+}
+
+fn target(a: &ast::AssignExpr) -> Option<(&ast::Expr, &str)> {
+    match &a.left {
+        ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. })) if a.op == ast::AssignOp::Assign => Some((super::strip(obj), &p.sym)),
+        _ => None,
+    }
+}
+
+/// `this.m.bind(this)`, which is the method again.
+fn binds(e: &ast::Expr, name: &str) -> bool {
+    let ast::Expr::Call(c) = e else { return false };
+    let ast::Callee::Expr(f) = &c.callee else { return false };
+    named(f).filter(|f| f.1 == "bind").and_then(|f| named(f.0)).is_some_and(|f| f.1 == name)
+}
+
+/// What the program has.
+#[derive(Default)]
+struct Found {
+    classes: HashMap<String, Class>,
+    /// The classes of which a variable holds an instance.
+    held: HashMap<String, HashSet<String>>,
+    /// The names that are stored in `this` of a class, or in a variable.
+    in_this: HashSet<(String, String)>,
+    in_variable: HashSet<(String, String)>,
+    /// The keys of objects, and strings.
+    texts: HashSet<String>,
+    /// How many arguments a method with a name gets at most.
+    given: HashMap<String, usize>,
+    /// Methods that get a list of arguments, or are read without a call.
+    any: HashSet<String>,
+    arguments: bool,
+    /// The class that `this` is an instance of.
+    this: Option<String>,
+}
+
+impl Visit for Found {
+    fn visit_class_decl(&mut self, c: &ast::ClassDecl) {
+        let methods = c.class.body.iter().filter_map(|m| match m {
+            ast::ClassMember::Method(m) if !m.is_static && m.kind == ast::MethodKind::Method => super::objects::prop_name(&m.key),
+            _ => None,
+        });
+        let parent = match c.class.super_class.as_deref() {
+            Some(ast::Expr::Ident(p)) => Some(p.sym.to_string()),
+            _ => None,
+        };
+        let name = c.ident.sym.to_string();
+        self.classes.insert(name.clone(), Class { parent, methods: methods.collect() });
+        let before = self.this.take();
+        for m in &c.class.body {
+            // Functions get no `this` of a class; those that do set it.
+            let body: Option<&dyn Fn(&mut Self)> = match m {
+                ast::ClassMember::Constructor(k) => Some(&|v| k.visit_children_with(v)),
+                ast::ClassMember::Method(m) if !m.is_static => Some(&|v| m.function.visit_children_with(v)),
+                _ => None,
+            };
+            match body {
+                Some(walk) => {
+                    self.this = Some(name.clone());
+                    walk(self);
+                    self.this = None;
+                }
+                None => m.visit_with(self),
+            }
+        }
+        self.this = before;
+    }
+    fn visit_function(&mut self, f: &ast::Function) {
+        let before = self.this.take();
+        f.visit_children_with(self);
+        self.this = before;
+    }
+    fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
+        if let (ast::Pat::Ident(i), Some(ast::Expr::New(n))) = (&d.name, d.init.as_deref()) {
+            if let ast::Expr::Ident(c) = &*n.callee {
+                self.held.entry(i.id.sym.to_string()).or_default().insert(c.sym.to_string());
+            }
+        }
+        d.visit_children_with(self);
+    }
+    fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+        if let Some((x, name)) = target(a).filter(|t| !binds(&a.right, t.1)) {
+            match (x, &self.this) {
+                (ast::Expr::This(_), Some(c)) => drop(self.in_this.insert((c.clone(), name.to_string()))),
+                (ast::Expr::Ident(i), _) => drop(self.in_variable.insert((i.sym.to_string(), name.to_string()))),
+                _ => {}
+            }
+        }
+        a.visit_children_with(self);
+    }
+    fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        let ast::Callee::Expr(f) = &c.callee else { return c.visit_children_with(self) };
+        let Some((x, name)) = named(f) else { return c.visit_children_with(self) };
+        if c.args.iter().any(|a| a.spread.is_some()) {
+            self.any.insert(name.to_string());
+        }
+        let most = self.given.entry(name.to_string()).or_default();
+        *most = c.args.len().max(*most);
+        x.visit_with(self);
+        c.args.visit_with(self);
+    }
+    fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
+        if let ast::MemberProp::Ident(p) = &m.prop {
+            self.any.insert(p.sym.to_string());
+        }
+        m.visit_children_with(self);
+    }
+    fn visit_prop(&mut self, p: &ast::Prop) {
+        match p {
+            ast::Prop::Shorthand(i) => drop(self.texts.insert(i.sym.to_string())),
+            ast::Prop::KeyValue(kv) => self.texts.extend(super::objects::prop_name(&kv.key)),
+            ast::Prop::Method(m) => self.texts.extend(super::objects::prop_name(&m.key)),
+            _ => {}
+        }
+        p.visit_children_with(self);
+    }
+    fn visit_str(&mut self, s: &ast::Str) {
+        self.texts.insert(s.value.to_string_lossy().into_owned());
+    }
+    fn visit_ident(&mut self, i: &ast::Ident) {
+        self.arguments |= &*i.sym == "arguments";
+    }
+}
+
+impl Found {
+    /// `class` and the classes that it extends.
+    fn line(&self, class: &str) -> Vec<String> {
+        let (mut out, mut at) = (Vec::new(), Some(class.to_string()));
+        while let Some(c) = at.filter(|c| !out.contains(c)) {
+            at = self.classes.get(&c).and_then(|k| k.parent.clone());
+            out.push(c);
+        }
+        out
+    }
+
+    /// The first class above that has method `name`: there it is declared.
+    fn first(&self, class: &str, name: &str) -> Option<String> {
+        self.line(class).into_iter().rfind(|c| self.classes.get(c).is_some_and(|k| k.methods.contains(name)))
+    }
+}
+
+/// The methods to change, each with the class that declares it.
+struct Change {
+    found: Found,
+    methods: HashSet<(String, String)>,
+    names: HashSet<String>,
+    class: Option<String>,
+}
+
+fn ident(name: &str, span: Span) -> ast::Expr {
+    ast::Expr::Ident(ast::Ident::new_no_ctxt(name.into(), span))
+}
+
+fn member(x: ast::Expr, name: &str, span: Span) -> ast::Expr {
+    ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(x), prop: ast::MemberProp::Ident(ast::IdentName::new(name.into(), span)) })
+}
+
+impl Change {
+    fn changed(&self, class: &str, name: &str) -> bool {
+        self.names.contains(name) && self.found.first(class, name).is_some_and(|c| self.methods.contains(&(c, name.to_string())))
+    }
+
+    /// Method `name` that looks in the table of the instance first.
+    fn finds(&self, name: &str, m: &ast::ClassMethod) -> ast::ClassMember {
+        let span = m.span;
+        let plain = !self.found.arguments && !self.found.any.contains(name) && m.function.params.iter().all(|p| matches!(p.pat, ast::Pat::Ident(_)));
+        let count = m.function.params.len().max(self.found.given.get(name).copied().unwrap_or(0));
+        let id = |i: usize| ast::Ident::new_no_ctxt(format!("%a{i}").into(), span);
+        let (params, args): (Vec<ast::Pat>, Vec<ast::ExprOrSpread>) = if plain {
+            (0..count).map(|i| (ast::Pat::Ident(id(i).into()), ast::ExprOrSpread { spread: None, expr: Box::new(ast::Expr::Ident(id(i))) })).unzip()
+        } else {
+            let all = ast::Pat::Rest(ast::RestPat { span, dot3_token: span, arg: Box::new(ast::Pat::Ident(id(0).into())), type_ann: None });
+            (vec![all], vec![ast::ExprOrSpread { spread: Some(span), expr: Box::new(ast::Expr::Ident(id(0))) }])
+        };
+        let this = || ast::Expr::This(ast::ThisExpr { span });
+        let calls = |f: ast::Expr, args: Vec<ast::ExprOrSpread>| ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(f)), args, ..Default::default() });
+        let text = ast::Expr::Lit(ast::Lit::Str(ast::Str { span, value: name.into(), raw: None }));
+        let found = call("__tableGet", vec![member(this(), super::grown::MORE, span), text], span);
+        let d = ast::VarDeclarator { span, name: ast::Pat::Ident(ast::Ident::new_no_ctxt("%f".into(), span).into()), init: Some(Box::new(found)), definite: false };
+        let d = ast::VarDecl { span, kind: ast::VarDeclKind::Const, decls: vec![d], ..Default::default() };
+        let mut given = vec![ast::ExprOrSpread { spread: None, expr: Box::new(this()) }];
+        given.extend(args.iter().cloned());
+        let test = ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::EqEqEq, left: Box::new(ident("%f", span)), right: Box::new(ident("undefined", span)) });
+        let value = ast::Expr::Cond(ast::CondExpr {
+            span,
+            test: Box::new(test),
+            cons: Box::new(calls(member(this(), &format!("{name}{OWN}"), span), args)),
+            alt: Box::new(calls(member(ident("%f", span), "call", span), given)),
+        });
+        let stmts = vec![ast::Stmt::Decl(ast::Decl::Var(Box::new(d))), ast::Stmt::Return(ast::ReturnStmt { span, arg: Some(Box::new(value)) })];
+        let params = params.into_iter().map(|pat| ast::Param { span, decorators: Vec::new(), pat }).collect();
+        let function = ast::Function { params, span, body: Some(ast::FunctionBody { span, stmts, ..Default::default() }), ..Default::default() };
+        ast::ClassMember::Method(ast::ClassMethod { function: Box::new(function), ..m.clone() })
+    }
+}
+
+impl VisitMut for Change {
+    fn visit_mut_class_decl(&mut self, c: &mut ast::ClassDecl) {
+        let before = self.class.replace(c.ident.sym.to_string());
+        c.class.visit_mut_children_with(self);
+        self.class = before;
+        let class = c.ident.sym.to_string();
+        let mut more = Vec::new();
+        for m in &mut c.class.body {
+            let ast::ClassMember::Method(m) = m else { continue };
+            let Some(name) = super::objects::prop_name(&m.key).filter(|n| !m.is_static && m.kind == ast::MethodKind::Method && self.changed(&class, n)) else { continue };
+            if self.found.first(&class, &name).as_ref() == Some(&class) {
+                more.push(self.finds(&name, m));
+            }
+            m.key = ast::PropName::Ident(ast::IdentName::new(format!("{name}{OWN}").into(), m.span));
+        }
+        c.class.body.extend(more);
+    }
+    fn visit_mut_super_prop_expr(&mut self, s: &mut ast::SuperPropExpr) {
+        s.visit_mut_children_with(self);
+        if let (ast::SuperProp::Ident(p), Some(class)) = (&mut s.prop, &self.class) {
+            if self.changed(class, &p.sym) {
+                p.sym = format!("{}{OWN}", p.sym).into();
+            }
+        }
+    }
+    fn visit_mut_callee(&mut self, c: &mut ast::Callee) {
+        match c {
+            ast::Callee::Expr(f) => match &mut **f {
+                ast::Expr::Member(m) => m.visit_mut_children_with(self),
+                f => f.visit_mut_with(self),
+            },
+            c => c.visit_mut_children_with(self),
+        }
+    }
+    fn visit_mut_assign_expr(&mut self, a: &mut ast::AssignExpr) {
+        let kept = target(a).is_some_and(|t| binds(&a.right, t.1));
+        let stores = match target(a) {
+            Some((ast::Expr::This(_), name)) if !kept => self.class.as_ref().is_some_and(|c| self.changed(c, name)),
+            Some((ast::Expr::Ident(i), name)) => self.found.held.get(&*i.sym).is_some_and(|all| all.iter().any(|c| self.changed(c, name))),
+            _ => false,
+        };
+        if stores {
+            if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &mut a.left {
+                if let ast::MemberProp::Ident(p) = &m.prop {
+                    let expr = Box::new(ast::Expr::Lit(ast::Lit::Str(ast::Str { span: p.span, value: p.sym.clone().into(), raw: None })));
+                    m.prop = ast::MemberProp::Computed(ast::ComputedPropName { span: p.span, expr });
+                }
+            }
+        }
+        if !kept {
+            a.visit_mut_children_with(self);
+        }
+    }
+    fn visit_mut_update_expr(&mut self, u: &mut ast::UpdateExpr) {
+        match &mut *u.arg {
+            ast::Expr::Member(m) => m.visit_mut_children_with(self),
+            x => x.visit_mut_with(self),
+        }
+    }
+    fn visit_mut_unary_expr(&mut self, u: &mut ast::UnaryExpr) {
+        match &mut *u.arg {
+            ast::Expr::Member(m) if u.op == ast::UnaryOp::Delete => m.visit_mut_children_with(self),
+            x => x.visit_mut_with(self),
+        }
+    }
+    fn visit_mut_opt_call(&mut self, c: &mut ast::OptCall) {
+        match &mut *c.callee {
+            ast::Expr::Member(m) => m.visit_mut_children_with(self),
+            x => x.visit_mut_with(self),
+        }
+        c.args.visit_mut_with(self);
+    }
+    fn visit_mut_simple_assign_target(&mut self, t: &mut ast::SimpleAssignTarget) {
+        match t {
+            ast::SimpleAssignTarget::Member(m) => m.visit_mut_children_with(self),
+            t => t.visit_mut_children_with(self),
+        }
+    }
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        e.visit_mut_children_with(self);
+        // Read without a call: what the object has now, or the method of the
+        // class. It is not `m`, which would find the one that replaces it.
+        let ast::Expr::Member(m) = e else { return };
+        let Some((x, name)) = named(&ast::Expr::Member(m.clone())).filter(|f| self.names.contains(f.1)).map(|(x, n)| (x.clone(), n.to_string())) else { return };
+        let span = m.span;
+        let own = format!("{name}{OWN}");
+        if matches!(&x, ast::Expr::Member(p) if matches!(&p.prop, ast::MemberProp::Ident(p) if &*p.sym == "prototype")) {
+            if matches!(named(&x), Some((ast::Expr::Ident(c), _)) if self.changed(&c.sym, &name)) {
+                *e = member(x, &own, span);
+            }
+            return;
+        }
+        let or = |a: ast::Expr, b: ast::Expr| ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::NullishCoalescing, left: Box::new(a), right: Box::new(b) });
+        let now = |x: ast::Expr| {
+            let text = ast::Expr::Lit(ast::Lit::Str(ast::Str { span, value: name.as_str().into(), raw: None }));
+            let found = call("__methodNow", vec![x.clone(), text], span);
+            or(or(found, member(x.clone(), &own, span)), member(x, &name, span))
+        };
+        let value = if matches!(x, ast::Expr::Ident(_) | ast::Expr::This(_)) {
+            now(x)
+        } else {
+            // Once, in a variable: `(x => ...)(e)`.
+            let id = ast::Ident::new_no_ctxt("x$now".into(), span);
+            let body = Box::new(ast::ArrowFunctionBody::Expr(Box::new(now(ast::Expr::Ident(id.clone())))));
+            let f = ast::Expr::Arrow(ast::ArrowExpr { span, params: vec![ast::Pat::Ident(id.into())], body, ..Default::default() });
+            let f = ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(f) });
+            ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(f)), args: vec![ast::ExprOrSpread { spread: None, expr: Box::new(x) }], ..Default::default() })
+        };
+        *e = ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(value) });
+    }
+}
+
+pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>]) {
+    let mut found = Found::default();
+    files.iter().for_each(|f| f.visit_with(&mut found));
+    let mut stored: HashSet<(String, String)> = found.in_this.clone();
+    for (x, name) in &found.in_variable {
+        stored.extend(found.held.get(x).into_iter().flatten().map(|c| (c.clone(), name.clone())));
+    }
+    for c in super::grown::grown(files, &HashSet::new()).all {
+        for above in found.line(&c) {
+            let Some(k) = found.classes.get(&above) else { continue };
+            stored.extend(k.methods.intersection(&found.texts).map(|m| (c.clone(), m.clone())));
+        }
+    }
+    let methods: HashSet<_> = stored.into_iter().filter_map(|(c, m)| Some((found.first(&c, &m)?, m))).collect();
+    if methods.is_empty() {
+        return;
+    }
+    let names = methods.iter().map(|m| m.1.clone()).collect();
+    let mut change = Change { found, methods, names, class: None };
+    files.iter_mut().for_each(|f| f.visit_mut_with(&mut change));
+}

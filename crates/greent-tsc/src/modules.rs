@@ -228,7 +228,10 @@ impl Joiner<'_> {
             self.lifted.borrow_mut().extend(names);
         }
         if name != "library.ts" && !name.starts_with("node:") {
+            super::by_name::instances(&mut module);
             if javascript {
+                super::by_name::looked(&mut module);
+                module.visit_mut_with(&mut super::protos::Spread::default());
                 super::compiled::rewrite(&mut module);
                 super::hoist::rewrite(&mut module);
             }
@@ -803,7 +806,14 @@ impl Joiner<'_> {
                 });
                 library_text = super::primitives::library(&library_text, &primitives, &format!("{NAMED}{at}"));
             }
-            if super::primitives::tags(&scripts) {
+            if super::primitives::has_key(&scripts, super::primitives::CUSTOM) {
+                let at = methods.iter().position(|m| m == super::primitives::CUSTOM).unwrap_or_else(|| {
+                    methods.push(super::primitives::CUSTOM.into());
+                    methods.len() - 1
+                });
+                library_text = super::primitives::customized(&library_text, &format!("{NAMED}{at}"));
+            }
+            if super::primitives::has_key(&scripts, super::primitives::TAG) {
                 let at = methods.iter().position(|m| m == super::primitives::TAG).unwrap_or_else(|| {
                     methods.push(super::primitives::TAG.into());
                     methods.len() - 1
