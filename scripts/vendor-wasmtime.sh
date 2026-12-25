@@ -361,4 +361,7 @@ apply . wasmtime-dense-end.patch
 # x86_64: an atomic store is an xchg instead of a mov and an mfence
 # (GREENT_CRANELIFT_STORE_XCHG=0 turns it off).
 apply . cranelift-x64-store-xchg.patch
+# aarch64 and x86_64: addresses in a loop that counts between two constants
+# (GREENT_CRANELIFT_LOOP_ADDRESS=0 turns it off).
+apply . cranelift-loop-address.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"

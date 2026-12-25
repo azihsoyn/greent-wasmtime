@@ -1000,6 +1000,31 @@ Change in time against the change turned off, on GitHub's runners (6 code layout
 - QuickJS ran on 9 N2, 3 V3 and 8 x86_64 runners, Sightglass on 14, 6 and 6. These three are the only Sightglass programs whose machine code changes. "Not measurable": two runs of the same setting differed by more.
 - Why starlingmonkey-markdown is slightly slower on arm64 has not been looked into. StarlingMonkey's compiled file grows by 0.05%.
 
+## Addresses in loops that count between constants (2026-12-26)
+
+`patches/cranelift-loop-address.patch`, `GREENT_CRANELIFT_LOOP_ADDRESS` (`=0` turns it off), aarch64 and x86_64.
+
+A C loop over static arrays often becomes a wasm loop that counts from a negative number up to 0 and adds a constant for each array to make an address. The sum has 32 bits and might wrap, so Cranelift made it with an `add` or two for each access.
+
+When the start, the step and the end are constants, the values of the count are known. If the sum does not wrap for any of them, `heap + zext(i + c)` is `(heap + c) + sext(i)` (`src/loop_address.rs`). On aarch64 `heap + c` is made once before the loop (6 for a loop at most), and on x86_64 `c` goes into the instruction. The loop of gcc-loops's `example1` goes from 16 instructions to 10 on aarch64. Wasmer's LLVM makes 11 with its default options.
+
+Change in the time of gcc-loops on GitHub's runners, from having it off:
+
+| | Runners | On | The same code | Wasmer's default |
+| --- | ---: | ---: | ---: | ---: |
+| Neoverse N2 | 10 | -13.3% | 0.0% | -14.0% |
+| Neoverse V3 | 2 | -5.1% | 0.0% | -5.7% |
+| EPYC 9V74 | 4 | -8.9% | +0.2% | -7.0% |
+| EPYC 7763 | 1 | -6.6% | +0.2% | -5.0% |
+| EPYC 9V45 | 1 | +0.8% | -0.6% | -1.8% |
+| Xeon 8370C | 1 | -4.6% | +0.1% | -6.3% |
+| Xeon 8573C | 1 | -0.2% | +0.4% | -7.6% |
+| Xeon 6975P-C | 2 | +2.8% | -3.2% | -12.7% |
+
+V3 was measured with a prototype that did not yet handle loops that compare `i` itself with the end. There were only 2 runners with a Xeon 6975P-C, where the same code differs by 3%, so nothing can be said about it. What is left of the difference on Intel is not understood.
+
+It applies only to loops whose start and end are constants. Of Sightglass's 29 programs on aarch64, the machine code changes in 16: apart from gcc-loops only in 1 to 5 functions such as `dlmalloc`, and their times cannot be told from those of the same code measured again.
+
 ## An atomic store is an xchg (2026-12-25)
 
 `patches/cranelift-x64-store-xchg.patch`, `GREENT_CRANELIFT_STORE_XCHG` (`=0` turns it off), x86_64 only.

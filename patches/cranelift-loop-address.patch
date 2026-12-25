@@ -1,0 +1,680 @@
+diff --git a/cranelift/codegen/src/context.rs b/cranelift/codegen/src/context.rs
+index a0a64a0f..d10add87 100644
+--- a/cranelift/codegen/src/context.rs
++++ b/cranelift/codegen/src/context.rs
+@@ -202,6 +202,18 @@ impl Context {
+ 
+         if opt_level != OptLevel::None {
+             self.egraph_pass(isa, ctrl_plane)?;
++            // greent patch: addresses in counted loops (`loop_address.rs`).
++            let arch = isa.triple().architecture;
++            let aarch64 = matches!(arch, target_lexicon::Architecture::Aarch64(_));
++            if aarch64 || arch == target_lexicon::Architecture::X86_64 {
++                crate::loop_address::do_loop_addresses(
++                    &mut self.func,
++                    &self.cfg,
++                    &self.loop_analysis,
++                    aarch64,
++                );
++                self.verify_if(isa)?;
++            }
+             // greent patch: shared addends (`share_addend.rs`).
+             if matches!(
+                 isa.triple().architecture,
+diff --git a/cranelift/codegen/src/lib.rs b/cranelift/codegen/src/lib.rs
+index 134e345c..f977e146 100644
+--- a/cranelift/codegen/src/lib.rs
++++ b/cranelift/codegen/src/lib.rs
+@@ -89,6 +89,7 @@ mod ctxhash;
+ mod egraph;
+ mod inst_predicates;
+ mod jump_thread;
++mod loop_address;
+ mod schedule;
+ mod share_addend;
+ mod isle_prelude;
+diff --git a/cranelift/codegen/src/loop_address.rs b/cranelift/codegen/src/loop_address.rs
+new file mode 100644
+index 00000000..cada71a1
+--- /dev/null
++++ b/cranelift/codegen/src/loop_address.rs
+@@ -0,0 +1,328 @@
++//! greent patch (on unless `GREENT_CRANELIFT_LOOP_ADDRESS=0`): addresses in a
++//! loop that counts between two constants.
++//!
++//! A wasm loop over static arrays often counts up to 0 and adds a constant to
++//! the count for each access. The sum is a 32-bit one, so an address needed an
++//! `add` (or two) of its own, as the sum could wrap. It cannot when all the
++//! values the count takes are known: then `heap + zext(i + c)` is
++//! `(heap + c) + sext(i)`, with `heap + c` made once before the loop (aarch64)
++//! or `c` in the instruction (x86_64).
++
++use crate::FxHashMap;
++use crate::cursor::{Cursor, FuncCursor};
++use crate::flowgraph::ControlFlowGraph;
++use crate::ir::condcodes::IntCC;
++use crate::ir::{
++    Block, Function, Inst, InstBuilder, InstructionData, Opcode, Value, ValueDef, types,
++};
++use crate::loop_analysis::{Loop, LoopAnalysis};
++use alloc::vec::Vec;
++
++/// Bases made before a loop at most, as each keeps a register busy in it.
++const MAX_BASES: usize = 6;
++
++/// A load or a store whose address is `heap + zext(i + c)`.
++struct Access {
++    inst: Inst,
++    heap: Value,
++    /// `c` and the offset of the instruction.
++    disp: i64,
++}
++
++/// `bases`: whether to make `heap + c` before the loop, or else to leave `c`
++/// to the instruction. Runs after the egraph pass, which would undo it.
++pub(crate) fn do_loop_addresses(
++    func: &mut Function,
++    cfg: &ControlFlowGraph,
++    loops: &LoopAnalysis,
++    bases: bool,
++) {
++    if !enabled() {
++        return;
++    }
++    let mut changed = Vec::new();
++    for lp in loops.loops() {
++        let header = loops.loop_header(lp);
++        let Some((entry, latch)) = edges(func, cfg, loops, lp) else {
++            continue;
++        };
++        let counts = counts(func, header, entry, latch);
++        let Some(rounds) = rounds(func, header, latch, &counts) else {
++            continue;
++        };
++        let mut made = FxHashMap::default();
++        for Count { i, first, step, .. } in counts {
++            // In lockstep with the count that ends the loop.
++            let Some(last) = step.checked_mul(rounds - 1).map(|d| first + d) else {
++                continue;
++            };
++            if i32::try_from(last).is_err() {
++                continue;
++            }
++            let accesses = accesses(func, loops, lp, i, (first.min(last), first.max(last)));
++            // On x86_64 a `movslq` takes the place of the `lea`s.
++            if accesses.len() < if bases { 1 } else { 2 } {
++                continue;
++            }
++            rewrite(func, header, entry, i, &accesses, bases, &mut made);
++            changed.push(lp);
++        }
++    }
++    if !changed.is_empty() {
++        remove_unused(func, loops, &changed);
++    }
++}
++
++/// The branches that enter the loop and go around it, when there is one each.
++fn edges(
++    func: &Function,
++    cfg: &ControlFlowGraph,
++    loops: &LoopAnalysis,
++    lp: Loop,
++) -> Option<(Inst, Inst)> {
++    let header = loops.loop_header(lp);
++    let (mut entry, mut latch) = (None, None);
++    for pred in cfg.pred_iter(header) {
++        let edge = if loops.is_in_loop(pred.block, lp) { &mut latch } else { &mut entry };
++        if edge.replace(pred.inst).is_some() {
++            return None;
++        }
++    }
++    let edges = (entry?, latch?);
++    let once = |inst| {
++        let dfg = &func.dfg;
++        dfg.insts[inst]
++            .branch_destination(&dfg.jump_tables, &dfg.exception_tables)
++            .iter()
++            .filter(|call| call.block(&dfg.value_lists) == header)
++            .count()
++            == 1
++    };
++    (once(edges.0) && once(edges.1)).then_some(edges)
++}
++
++/// What `inst` passes for parameter `index` of `header`.
++fn passed(func: &Function, inst: Inst, header: Block, index: usize) -> Option<Value> {
++    let dfg = &func.dfg;
++    let call = dfg.insts[inst]
++        .branch_destination(&dfg.jump_tables, &dfg.exception_tables)
++        .iter()
++        .find(|call| call.block(&dfg.value_lists) == header)?;
++    call.args(&dfg.value_lists).nth(index)?.as_value()
++}
++
++/// A parameter that starts at a constant and changes by a constant.
++struct Count {
++    i: Value,
++    next: Value,
++    first: i64,
++    step: i64,
++}
++
++fn counts(func: &Function, header: Block, entry: Inst, latch: Inst) -> Vec<Count> {
++    let count = |(index, &i): (usize, &Value)| {
++        if func.dfg.value_type(i) != types::I32 {
++            return None;
++        }
++        let first = i64::from(constant(func, passed(func, entry, header, index)?)?);
++        let next = passed(func, latch, header, index)?;
++        let (x, step) = sum(func, next)?;
++        (x == i).then_some(Count { i, next, first, step: i64::from(step) })
++    };
++    func.dfg.block_params(header).iter().enumerate().filter_map(count).collect()
++}
++
++/// How often the loop runs at most, when it goes on until a count is a constant.
++fn rounds(func: &Function, header: Block, latch: Inst, counts: &[Count]) -> Option<i64> {
++    let InstructionData::Brif { arg, blocks, .. } = func.dfg.insts[latch] else {
++        return None;
++    };
++    // The loop goes on while `tested` is not `end`.
++    let (mut tested, mut end, mut while_not) = (arg, 0, true);
++    while let Some(inst) = func.dfg.value_def(tested).inst() {
++        match func.dfg.insts[inst] {
++            InstructionData::Unary { opcode: Opcode::Uextend, arg } => tested = arg,
++            InstructionData::IntCompare {
++                opcode: Opcode::Icmp,
++                cond: cond @ (IntCC::Equal | IntCC::NotEqual),
++                args: [x, y],
++            } if func.dfg.value_type(x) == types::I32 => {
++                (tested, end) = (x, constant(func, y)?);
++                while_not = cond == IntCC::NotEqual;
++                break;
++            }
++            _ => break,
++        }
++    }
++    let taken = blocks[0].block(&func.dfg.value_lists) == header;
++    // The egraph pass may have made a test of the next value one of this one.
++    let count = counts.iter().find(|c| c.next == tested || c.i == tested)?;
++    let way = i64::from(end) - count.first;
++    // It meets `end` exactly, on the way there from `first`, so it never wraps.
++    if taken != while_not || count.step == 0 || way % count.step != 0 {
++        return None;
++    }
++    let rounds = way / count.step + i64::from(count.i == tested);
++    (rounds >= 1).then_some(rounds)
++}
++
++fn accesses(
++    func: &Function,
++    loops: &LoopAnalysis,
++    lp: Loop,
++    i: Value,
++    (least, greatest): (i64, i64),
++) -> Vec<Access> {
++    let outside = |v| match func.dfg.value_def(v) {
++        ValueDef::Param(block, _) => !loops.is_in_loop(block, lp),
++        ValueDef::Result(inst, _) => {
++            func.layout.inst_block(inst).is_some_and(|b| !loops.is_in_loop(b, lp))
++        }
++        _ => false,
++    };
++    let mut out = Vec::new();
++    let blocks = func.layout.blocks().filter(|&b| loops.is_in_loop(b, lp));
++    for inst in blocks.flat_map(|b| func.layout.block_insts(b)) {
++        let (addr, offset) = match func.dfg.insts[inst] {
++            InstructionData::Load { arg, offset, .. } => (arg, offset),
++            InstructionData::Store { args: [_, addr], offset, .. } => (addr, offset),
++            _ => continue,
++        };
++        let Some(InstructionData::Binary { opcode: Opcode::Iadd, args: [x, y] }) =
++            func.dfg.value_def(addr).inst().map(|a| func.dfg.insts[a])
++        else {
++            continue;
++        };
++        let count = |v| match func.dfg.insts[func.dfg.value_def(v).inst()?] {
++            InstructionData::Unary { opcode: Opcode::Uextend, arg } => Some(arg),
++            _ => None,
++        };
++        let (heap, mut v) = match (count(x), count(y)) {
++            (None, Some(v)) => (x, v),
++            (Some(v), None) => (y, v),
++            _ => continue,
++        };
++        if func.dfg.value_type(v) != types::I32 || !outside(heap) {
++            continue;
++        }
++        let mut c = 0i32;
++        while v != i {
++            let Some((x, more)) = sum(func, v) else { break };
++            (v, c) = (x, c.wrapping_add(more));
++        }
++        if v != i || c == 0 {
++            continue;
++        }
++        // `zext(i + c)` is `i + c`, or that and 2^32, for all values of `i`.
++        let fits = |c: &i64| least + c >= 0 && greatest + c <= i64::from(u32::MAX);
++        let c = i64::from(c);
++        if let Some(c) = [c, c + (1 << 32)].into_iter().find(fits) {
++            let disp = c + i64::from(i32::from(offset));
++            out.push(Access { inst, heap, disp });
++        }
++    }
++    out
++}
++
++fn rewrite(
++    func: &mut Function,
++    header: Block,
++    entry: Inst,
++    i: Value,
++    accesses: &[Access],
++    bases: bool,
++    made: &mut FxHashMap<(Value, i64), Value>,
++) {
++    let mut pos = FuncCursor::new(func).at_first_insertion_point(header);
++    let index = pos.ins().sextend(types::I64, i);
++    for &Access { inst, heap, disp } in accesses {
++        let base = if !bases {
++            if i32::try_from(disp).is_err() {
++                continue;
++            }
++            heap
++        } else if let Some(&base) = made.get(&(heap, disp)) {
++            base
++        } else if made.len() < MAX_BASES {
++            let mut pos = FuncCursor::new(func).at_inst(entry);
++            let c = pos.ins().iconst(types::I64, disp);
++            let base = pos.ins().iadd(heap, c);
++            made.insert((heap, disp), base);
++            base
++        } else {
++            continue;
++        };
++        let mut pos = FuncCursor::new(func).at_inst(inst);
++        let to = pos.ins().iadd(base, index);
++        let new = if bases { 0 } else { disp as i32 };
++        match &mut func.dfg.insts[inst] {
++            InstructionData::Load { arg, offset, .. } => (*arg, *offset) = (to, new.into()),
++            InstructionData::Store { args, offset, .. } => (args[1], *offset) = (to, new.into()),
++            _ => unreachable!(),
++        }
++    }
++}
++
++/// Removes the sums that no access needs any more.
++fn remove_unused(func: &mut Function, loops: &LoopAnalysis, changed: &[Loop]) {
++    let mut uses: FxHashMap<Value, u32> = FxHashMap::default();
++    for block in func.layout.blocks() {
++        for inst in func.layout.block_insts(block) {
++            for v in func.dfg.inst_values(inst) {
++                *uses.entry(v).or_default() += 1;
++            }
++        }
++    }
++    let blocks: Vec<_> = func.layout.blocks().collect();
++    for block in blocks.into_iter().rev() {
++        if !changed.iter().any(|&lp| loops.is_in_loop(block, lp)) {
++            continue;
++        }
++        let insts: Vec<_> = func.layout.block_insts(block).collect();
++        for inst in insts.into_iter().rev() {
++            if !matches!(
++                func.dfg.insts[inst].opcode(),
++                Opcode::Iadd | Opcode::Uextend | Opcode::Sextend | Opcode::Iconst
++            ) || uses.get(&func.dfg.first_result(inst)).is_some_and(|&n| n > 0)
++            {
++                continue;
++            }
++            for v in func.dfg.inst_values(inst).collect::<Vec<_>>() {
++                *uses.get_mut(&v).unwrap() -= 1;
++            }
++            func.layout.remove_inst(inst);
++        }
++    }
++}
++
++/// `v` as `x + c`.
++fn sum(func: &Function, v: Value) -> Option<(Value, i32)> {
++    let InstructionData::Binary { opcode: Opcode::Iadd, args: [x, y] } =
++        func.dfg.insts[func.dfg.value_def(v).inst()?]
++    else {
++        return None;
++    };
++    match (constant(func, x), constant(func, y)) {
++        (None, Some(c)) => Some((x, c)),
++        (Some(c), None) => Some((y, c)),
++        _ => None,
++    }
++}
++
++fn constant(func: &Function, v: Value) -> Option<i32> {
++    match func.dfg.insts[func.dfg.value_def(v).inst()?] {
++        InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } => Some(imm.bits() as i32),
++        _ => None,
++    }
++}
++
++#[cfg(feature = "std")]
++fn enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_LOOP_ADDRESS").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn enabled() -> bool {
++    true
++}
+diff --git a/cranelift/filetests/filetests/isa/aarch64/loop-address.clif b/cranelift/filetests/filetests/isa/aarch64/loop-address.clif
+new file mode 100644
+index 00000000..dadda0c2
+--- /dev/null
++++ b/cranelift/filetests/filetests/isa/aarch64/loop-address.clif
+@@ -0,0 +1,59 @@
++test compile precise-output
++set opt_level=speed
++target aarch64
++
++function %copy(i64) {
++block0(v0: i64):
++    v1 = iconst.i32 -4096
++    jump block1(v1)
++
++block1(v2: i32):
++    v3 = iconst.i32 0x17000
++    v4 = iadd v2, v3
++    v5 = uextend.i64 v4
++    v6 = iadd v0, v5
++    v7 = load.i32 v6
++    v8 = iconst.i32 0x15000
++    v9 = iadd v2, v8
++    v10 = uextend.i64 v9
++    v11 = iadd v0, v10
++    store v7, v11+8
++    v12 = iconst.i32 4
++    v13 = iadd v2, v12
++    brif v13, block1(v13), block2
++
++block2:
++    return
++}
++
++; VCode:
++; block0:
++;   movn w2, #4095
++;   add x8, x0, #94208
++;   add x7, x0, #86016
++;   add x9, x7, #8
++;   b label1
++; block1:
++;   ldr w10, [x8, w2, SXTW]
++;   str w10, [x9, w2, SXTW]
++;   add w2, w2, #4
++;   cbnz w2, label2 ; b label3
++; block2:
++;   b label1
++; block3:
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   mov w2, #-0x1000
++;   add x8, x0, #0x17, lsl #12
++;   add x7, x0, #0x15, lsl #12
++;   add x9, x7, #8
++; block1: ; offset 0x10
++;   ldr w10, [x8, w2, sxtw] ; trap: heap_oob
++;   str w10, [x9, w2, sxtw] ; trap: heap_oob
++;   add w2, w2, #4
++;   cbnz w2, #0x10
++; block2: ; offset 0x20
++;   ret
++
+diff --git a/cranelift/filetests/filetests/isa/x64/loop-address.clif b/cranelift/filetests/filetests/isa/x64/loop-address.clif
+new file mode 100644
+index 00000000..4ab3bc5a
+--- /dev/null
++++ b/cranelift/filetests/filetests/isa/x64/loop-address.clif
+@@ -0,0 +1,64 @@
++test compile precise-output
++set opt_level=speed
++target x86_64
++
++function %copy(i64) {
++block0(v0: i64):
++    v1 = iconst.i32 -4096
++    jump block1(v1)
++
++block1(v2: i32):
++    v3 = iconst.i32 0x17000
++    v4 = iadd v2, v3
++    v5 = uextend.i64 v4
++    v6 = iadd v0, v5
++    v7 = load.i32 v6
++    v8 = iconst.i32 0x15000
++    v9 = iadd v2, v8
++    v10 = uextend.i64 v9
++    v11 = iadd v0, v10
++    store v7, v11+8
++    v12 = iconst.i32 4
++    v13 = iadd v2, v12
++    brif v13, block1(v13), block2
++
++block2:
++    return
++}
++
++; VCode:
++;   pushq %rbp
++;   movq %rsp, %rbp
++; block0:
++;   movl $0xfffff000, %esi
++;   jmp     label1
++; block1:
++;   movslq %esi, %r8
++;   movl 0x17000(%rdi, %r8), %r9d
++;   movl %r9d, 0x15008(%rdi, %r8)
++;   addl $0x4, %esi
++;   jnz     label2; j label3
++; block2:
++;   jmp     label1
++; block3:
++;   movq %rbp, %rsp
++;   popq %rbp
++;   retq
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   pushq %rbp
++;   movq %rsp, %rbp
++; block1: ; offset 0x4
++;   movl $0xfffff000, %esi
++; block2: ; offset 0x9
++;   movslq %esi, %r8
++;   movl 0x17000(%rdi, %r8), %r9d ; trap: heap_oob
++;   movl %r9d, 0x15008(%rdi, %r8) ; trap: heap_oob
++;   addl $4, %esi
++;   jne 9
++; block3: ; offset 0x21
++;   movq %rbp, %rsp
++;   popq %rbp
++;   retq
++
+diff --git a/cranelift/filetests/filetests/runtests/loop-address.clif b/cranelift/filetests/filetests/runtests/loop-address.clif
+new file mode 100644
+index 00000000..69ef623f
+--- /dev/null
++++ b/cranelift/filetests/filetests/runtests/loop-address.clif
+@@ -0,0 +1,170 @@
++test interpret
++test run
++set opt_level=speed
++target x86_64
++target aarch64
++
++; Counts up to 0, as wasm loops over static arrays do: stores the count at
++; `base + zext(i + 64)` and adds up what the loop after it reads.
++function %up_to_zero() -> i64 {
++    ss0 = explicit_slot 64
++
++block0:
++    v0 = stack_addr.i64 ss0
++    v1 = iconst.i32 -64
++    jump block1(v1)
++
++block1(v2: i32):
++    v3 = iconst.i32 64
++    v4 = iadd v2, v3
++    v5 = uextend.i64 v4
++    v6 = iadd v0, v5
++    store v2, v6
++    v7 = iconst.i32 68
++    v8 = iadd v2, v7
++    v9 = uextend.i64 v8
++    v10 = iadd v0, v9
++    v11 = iconst.i32 1
++    v12 = iadd v2, v11
++    store v12, v10
++    v13 = iconst.i32 8
++    v14 = iadd v2, v13
++    brif v14, block1(v14), block2
++
++block2:
++    v20 = load.i64 v0
++    v21 = load.i64 v0+56
++    v22 = iadd v20, v21
++    return v22
++}
++; run: %up_to_zero() == 0xffffffbbffffffb8
++
++; Counts down until it is a constant, with an `icmp`, and an offset.
++function %down_to_constant() -> i32 {
++    ss0 = explicit_slot 64
++
++block0:
++    v0 = stack_addr.i64 ss0
++    v1 = iconst.i32 100
++    v2 = iconst.i32 0
++    jump block1(v1, v2)
++
++block1(v3: i32, v4: i32):
++    v5 = iconst.i32 -56
++    v6 = iadd v3, v5
++    v7 = uextend.i64 v6
++    v8 = iadd v0, v7
++    store v3, v8+16
++    v9 = load.i32 v8+16
++    v10 = iadd v4, v9
++    v11 = iconst.i32 -4
++    v12 = iadd v3, v11
++    v13 = iconst.i32 60
++    v14 = icmp eq v12, v13
++    brif v14, block2, block1(v12, v10)
++
++block2:
++    return v10
++}
++; run: %down_to_constant() == 820
++
++; A second count in lockstep with the one that ends the loop.
++function %lockstep() -> i32 {
++    ss0 = explicit_slot 64
++
++block0:
++    v0 = stack_addr.i64 ss0
++    v1 = iconst.i32 -16
++    v2 = iconst.i32 -64
++    v3 = iconst.i32 0
++    jump block1(v1, v2, v3)
++
++block1(v4: i32, v5: i32, v6: i32):
++    v7 = iconst.i32 64
++    v8 = iadd v5, v7
++    v9 = uextend.i64 v8
++    v10 = iadd v0, v9
++    store v4, v10
++    v11 = load.i32 v10
++    v12 = iadd v6, v11
++    v13 = iconst.i32 4
++    v14 = iadd v5, v13
++    v15 = iconst.i32 1
++    v16 = iadd v4, v15
++    brif v16, block1(v16, v14, v12), block2
++
++block2:
++    return v12
++}
++; run: %lockstep() == -136
++
++; `i + 4` is -4 and then 0, so it wraps: the addresses must stay as they were.
++function %wraps() -> i32 {
++    ss0 = explicit_slot 64
++
++block0:
++    v0 = stack_addr.i64 ss0
++    v1 = iconst.i64 0x7_0000_0005
++    store v1, v0
++    v2 = iconst.i32 -8
++    v3 = iconst.i32 0
++    v30 = iconst.i64 0xffff_fffc
++    v31 = isub v0, v30
++    jump block1(v2, v3)
++
++block1(v4: i32, v5: i32):
++    v6 = iconst.i32 4
++    v7 = iadd v4, v6
++    v8 = uextend.i64 v7
++    brif v7, block2, block3
++
++block2:
++    v9 = iadd v31, v8
++    v10 = load.i32 v9
++    v11 = iadd v5, v10
++    jump block4(v11)
++
++block3:
++    v12 = iadd v0, v8
++    v13 = load.i32 v12+4
++    v14 = iadd v5, v13
++    jump block4(v14)
++
++block4(v20: i32):
++    v21 = iconst.i32 4
++    v22 = iadd v4, v21
++    brif v22, block1(v22, v20), block5
++
++block5:
++    return v20
++}
++; run: %wraps() == 12
++
++; Ends on a test of the count itself: 4 rounds, the last one with 12.
++function %tests_count() -> i32 {
++    ss0 = explicit_slot 64
++
++block0:
++    v0 = stack_addr.i64 ss0
++    v1 = iconst.i32 0
++    v2 = iconst.i32 0
++    jump block1(v1, v2)
++
++block1(v3: i32, v4: i32):
++    v5 = iconst.i32 48
++    v6 = iadd v3, v5
++    v7 = uextend.i64 v6
++    v8 = iadd v0, v7
++    store v3, v8
++    v9 = load.i32 v8
++    v10 = iadd v4, v9
++    v11 = iconst.i32 4
++    v12 = iadd v3, v11
++    v13 = iconst.i32 12
++    v14 = icmp ne v3, v13
++    brif v14, block1(v12, v10), block2
++
++block2:
++    return v10
++}
++; run: %tests_count() == 24
