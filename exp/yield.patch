@@ -44,15 +44,15 @@ index 2a4232b..3420f21 100644
      })?;
      linker.func_wrap_async(WASI, "sched_yield", |mut caller: Caller<'_, Host>, (): ()| {
          Box::new(async move {
-+            static CFG: std::sync::OnceLock<[u64; 4]> = std::sync::OnceLock::new();
-+            let [min, max, gap, busy] = *CFG.get_or_init(|| {
-+                ["YS_MIN", "YS_MAX", "YS_GAP", "YS_BUSY"]
++            static CFG: std::sync::OnceLock<[u64; 5]> = std::sync::OnceLock::new();
++            let [min, max, gap, busy, far] = *CFG.get_or_init(|| {
++                ["YS_MIN", "YS_MAX", "YS_GAP", "YS_BUSY", "YS_FAR"]
 +                    .map(|n| std::env::var(n).ok().and_then(|v| v.parse().ok()).unwrap_or(0u64))
 +            });
 +            if max > 0 {
 +                let y = &mut caller.data_mut().local.yields;
-+                let again = y.1.is_some_and(|t| (t.elapsed().as_nanos() as u64) < gap);
-+                y.0 = if again { (y.0 * 2).min(max) } else { min };
++                let again = y.1.is_some_and(|t| (far..gap).contains(&(t.elapsed().as_nanos() as u64)));
++                y.0 = if again { (y.0 * 2).clamp(min, max) } else { 0 };
 +                crate::executor::pause_for(Duration::from_nanos(y.0), Duration::from_nanos(busy));
 +            }
              yield_global().await;

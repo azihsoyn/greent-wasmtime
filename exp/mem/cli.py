@@ -4,15 +4,14 @@ G, DIR, STRESS = sys.argv[1:]
 M = DIR + "/mem.wasm"
 
 
-def c(low, high, gap, busy):
-    return {"YS_MIN": str(low), "YS_MAX": str(high), "YS_GAP": str(gap), "YS_BUSY": str(busy)}
+def c(low, high, busy, far, gap=4000):
+    return {"YS_MIN": str(low), "YS_MAX": str(high), "YS_GAP": str(gap), "YS_BUSY": str(busy), "YS_FAR": str(far)}
 
 
-V = {"main": {}, "again": {}, "20": c(500, 20000, 2000, 0), "20b1": c(500, 20000, 2000, 1000),
-     "20b2": c(500, 20000, 2000, 2000), "20b20": c(500, 20000, 2000, 20000),
-     "5b2": c(500, 5000, 2000, 2000), "50b2": c(500, 50000, 2000, 2000)}
+V = {"main": {}, "again": {}, "f0": c(200, 5000, 1000, 0), "f60": c(200, 5000, 1000, 60), "f100": c(200, 5000, 1000, 100),
+     "f150": c(200, 5000, 1000, 150), "f250": c(200, 5000, 1000, 250), "f100m20": c(200, 20000, 1000, 100)}
 print(subprocess.run("lscpu | grep 'Model name'", shell=True, capture_output=True, text=True).stdout.strip())
-for what in ["trees-in-threads", "mixed", "turns", "yields", "tree"]:
+for what in ["trees-in-threads", "mixed", "turns", "spin-turns", "yields"]:
     for workers in [2, 4]:
         r = {v: [] for v in V}
         for _ in range(15):

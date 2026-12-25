@@ -47,13 +47,19 @@ fn main() {
             threads.collect::<Vec<_>>().into_iter().fold(0, |a, t| a ^ t.join().unwrap())
         }
         // Two threads that take turns, waiting with `yield_now`.
-        "turns" => {
+        "turns" | "spin-turns" => {
+            let spins = if what == "turns" { 0 } else { 63 };
             static TURN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             use std::sync::atomic::Ordering::SeqCst;
             let threads = (0..2).map(|me| std::thread::spawn(move || {
                 for i in 0..20_000 {
+                    let mut n = 0;
                     while TURN.load(SeqCst) != i * 2 + me {
-                        std::thread::yield_now();
+                        n += 1;
+                        if n > spins {
+                            n = 0;
+                            std::thread::yield_now();
+                        }
                     }
                     TURN.fetch_add(1, SeqCst);
                 }
