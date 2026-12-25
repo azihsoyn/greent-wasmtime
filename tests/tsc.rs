@@ -1340,7 +1340,7 @@ fn js_whole_functions_match_node() {
 /// Larger programs: a template engine, a scheduler, and queries over CSV.
 #[test]
 fn js_apps_match_node() {
-    for name in ["js-app-template", "js-app-scheduler", "js-app-csv"] {
+    for name in ["js-app-template", "js-app-scheduler", "js-app-csv", "js-app-store"] {
         run_file(name, "js");
     }
 }
@@ -1359,4 +1359,9 @@ fn compiled_js_matches_node() {
 #[test]
 fn js_loop_heads_match_node() {
     run_file("js-loop-heads", "js");
+}
+
+#[test]
+fn js_same_functions_match_node() {
+    run_file("js-same-functions", "js");
 }

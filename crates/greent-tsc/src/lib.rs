@@ -226,6 +226,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) 
             closure_types: Vec::new(),
             lifted: Vec::new(),
             fn_table: Vec::new(),
+            given: BTreeSet::new(),
             unions: RefCell::new(Vec::new()),
             generics: HashMap::new(),
             decls: HashMap::new(),
@@ -410,6 +411,9 @@ struct Compiler<'a> {
     closure_types: Vec<String>,
     lifted: Vec<String>,
     fn_table: Vec<String>,
+    /// The numbers of those that pass on to a function of another type,
+    /// which they capture (`give_function`).
+    given: BTreeSet<usize>,
     /// The names and lengths of functions by where they are, and of those in
     /// `fn_table`.
     functions: HashMap<u32, (String, usize)>,
@@ -922,6 +926,7 @@ impl<'a> Compiler<'a> {
         if out.contains("call $fn_is") {
             out.push_str(Self::FN_IS);
         }
+        self.equal_functions(&mut out);
         if out.contains("call $fn_own") {
             out.push_str(&self.own_function());
         }
