@@ -1293,3 +1293,9 @@ fn js_object_methods_match_node() {
 fn js_for_await_matches_node() {
     run_file("js-for-await", "js");
 }
+
+/// Classes that extend `Array`.
+#[test]
+fn js_extends_array_matches_node() {
+    run_file("js-extends-array", "js");
+}

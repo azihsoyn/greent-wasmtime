@@ -830,7 +830,8 @@ impl<'a> Compiler<'a> {
     fn plain_keys(&self, ty: Ty) -> bool {
         let Ty::Obj(c) = ty else { return false };
         let index = |n: &str| n.starts_with(|c: char| c.is_ascii_digit());
-        !self.open(c)
+        !self.is_list(ty)
+            && !self.open(c)
             && !self.classes.iter().any(|k| k.parent == Some(c))
             && !self.classes[c].fields.iter().any(|f| self.takes_undefined(f.1) || index(&f.0))
     }

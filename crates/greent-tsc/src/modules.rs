@@ -852,6 +852,9 @@ impl Joiner<'_> {
         if super::typed::buffers(&wanted) {
             library_text = library_text.replace("//%f ", "") + include_str!("buffer.ts");
         }
+        if wanted.contains(super::lists::LIST) {
+            library_text = library_text.replace("//%l ", "") + include_str!("list.ts");
+        }
         if super::intl::wanted(&wanted) {
             library_text.push_str(include_str!("intl.ts"));
         }

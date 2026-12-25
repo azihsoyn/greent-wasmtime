@@ -754,6 +754,10 @@ impl<'a> Compiler<'a> {
         // The classes with a table for the names that they do not have.
         let mut tables = Vec::new();
         for c in 0..self.classes.len() {
+            // It has no instances of its own.
+            if self.classes[c].name == "__Typed" {
+                continue;
+            }
             if let Some(p) = name.strip_prefix("get.").filter(|p| !super::infer::OF_ALL.contains(p)) {
                 if self.classes[c].name.starts_with(super::infer::SHAPE) && self.field(c, p).is_none() {
                     without.push(c);

@@ -161,7 +161,10 @@ impl<'a> Compiler<'a> {
         // Records take any object, so they come last.
         objects.sort_by_key(|t| self.record_value(*t).is_some());
         if let Some(t) = array {
-            self.expr(func, &ast::Expr::Call(call("__kind", vec![ident(VALUE, DUMMY_SP)])))?;
+            // What a list of a class that extends `Array` holds, or the array itself.
+            let lists = self.class_ids.contains_key(super::lists::LIST);
+            let of = if lists { ast::Expr::Call(call("__ownItems", vec![ident(VALUE, DUMMY_SP)])) } else { ident(VALUE, DUMMY_SP) };
+            self.expr(func, &ast::Expr::Call(call("__kind", vec![of])))?;
             func.emit("f64.const 6\nf64.eq\nif");
             self.build(func, t)?;
             func.emit("return\nend");
