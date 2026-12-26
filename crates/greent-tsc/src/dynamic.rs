@@ -104,10 +104,48 @@ impl<'a> Compiler<'a> {
         Ok(self.unknown())
     }
 
+    /// Whether functions of the program take their `this` from the caller.
+    pub(super) fn takes_this(&self) -> bool {
+        self.spec.library.contains("__takeThis")
+    }
+
+    /// Keeps the object on the stack as the `this` of the next function that
+    /// is called, which is read from one of its fields.
+    pub(super) fn keep_this(&self, func: &mut Func, ty: Ty) {
+        if self.takes_this() {
+            let t = func.temp(ty);
+            func.emit(&format!("local.tee {t}"));
+            func.this_given = Some((t, ty));
+        }
+    }
+
+    /// Gives the function in the variable `f`, of type `ty`, its `this`.
+    pub(super) fn give_this(&mut self, func: &mut Func, span: Span, (this, of): (String, Ty), f: &str, ty: Ty) -> R<()> {
+        let unknown = self.unknown();
+        func.scopes.push(Default::default());
+        func.emit(&format!("local.get {this}"));
+        self.coerce(func, span, unknown, of)?;
+        let name = format!("%t{}", func.label_ids);
+        func.label_ids += 1;
+        self.bind_local(func, &name, unknown);
+        func.emit(&format!("local.get {f}"));
+        self.library_call(func, span, "__giveThis", ty, vec![arg(ident(&name))], None)?;
+        func.scopes.pop();
+        Ok(())
+    }
+
     /// `f(args)` with `f`, of any type, on the stack.
     pub(super) fn any_call(&mut self, func: &mut Func, span: Span, args: &[ast::ExprOrSpread]) -> R<Ty> {
         self.impure(func);
+        let this = func.this_given.take().map(|t| (t, func.temp(self.unknown())));
+        if let Some((_, f)) = &this {
+            func.emit(&format!("local.tee {f}"));
+        }
         let n = self.any_args(func, span, args)?;
+        if let Some((this, f)) = this {
+            let unknown = self.unknown();
+            self.give_this(func, span, this, &f, unknown)?;
+        }
         self.dynamic.calls.insert(n);
         self.views = true;
         func.emit(&format!("call $v_call_{n}"));
@@ -462,7 +500,13 @@ impl<'a> Compiler<'a> {
             params = names.iter().map(|p| ast::Pat::Ident(ast::Ident::new_no_ctxt(p.as_str().into(), DUMMY_SP).into())).collect();
         }
         let list = ast::Expr::Array(ast::ArrayLit { span: DUMMY_SP, elems });
-        let mut body = ast::Expr::Call(call(ident("__call"), vec![arg(ident(&v)), arg(list)]));
+        let (mut callee, mut args, mut span) = ("__call", vec![arg(ident(&v)), arg(list)], DUMMY_SP);
+        if self.takes_this() {
+            // It passes on its `this`.
+            (callee, span) = ("__callThis", super::this::AROUND);
+            args.insert(1, arg(ast::Expr::Call(call(ident("__takeThis"), Vec::new()))));
+        }
+        let mut body = ast::Expr::Call(call(ident(callee), args));
         if sig.ret != Ty::Void && !self.is_unknown(sig.ret) {
             body = ast::Expr::Call(call(ident("__give"), vec![arg(body)]));
         }
@@ -472,7 +516,7 @@ impl<'a> Compiler<'a> {
         } else {
             ast::ArrowFunctionBody::Expr(Box::new(body))
         };
-        let arrow = ast::Expr::Arrow(ast::ArrowExpr { span: DUMMY_SP, params, body: Box::new(body), ..Default::default() });
+        let arrow = ast::Expr::Arrow(ast::ArrowExpr { span, params, body: Box::new(body), ..Default::default() });
         let got = self.expr_hint(func, &arrow, Some(Ty::Fn(f)))?;
         self.coerce(func, DUMMY_SP, Ty::Fn(f), got)?;
         func.emit("end");

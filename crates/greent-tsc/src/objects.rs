@@ -691,6 +691,10 @@ impl<'a> Compiler<'a> {
                     for i in 0..params.len() {
                         let _ = writeln!(s, "local.get $a{i}");
                     }
+                    if self.takes_this() {
+                        self.wanted.borrow_mut().insert("__giveThis".into());
+                        let _ = writeln!(s, "local.get {t}\nlocal.get $o\ncall $f___giveThis");
+                    }
                     let _ = writeln!(s, "local.get {t}\nstruct.get $FN{f} 0\ncall_indirect $fns (type $FT{f})");
                     return Ok(s);
                 }

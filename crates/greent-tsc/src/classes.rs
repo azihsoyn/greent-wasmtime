@@ -1543,7 +1543,14 @@ local.set $x
     ) -> R<Ty> {
         let ast::MemberProp::Ident(p) = &m.prop else {
             // `o["name"](x)` and `fs[i](x)`: what is there is a function.
+            if self.takes_this() && super::untyped::plain(&m.obj) {
+                let ty = self.expr(func, &m.obj)?;
+                self.keep_this(func, ty);
+                func.emit("drop");
+            }
+            let this = func.this_given.take();
             let ty = self.expr(func, &ast::Expr::Member(m.clone()))?;
+            func.this_given = this;
             if self.is_unknown(ty) {
                 return self.any_call(func, c.span, &c.args);
             }
@@ -1611,7 +1618,10 @@ local.set $x
             return self.has_own(func, c.span, obj, &k.expr);
         }
         if let (Some(value), false) = (self.record_value(obj), p.sym.starts_with("__")) {
+            self.keep_this(func, obj);
+            let this = func.this_given.take();
             let ty = self.record_read(func, m, obj, value, Missing::Trap)?;
+            func.this_given = this;
             if self.is_unknown(ty) {
                 return self.any_call(func, c.span, &c.args);
             }
@@ -1638,6 +1648,7 @@ local.set $x
                 };
                 return self.open_call(func, c, cid, idx, f);
             }
+            self.keep_this(func, obj);
             let mut code = format!("struct.get ${} {idx}\n", self.cname(cid));
             let before = std::mem::replace(&mut func.code, code);
             let ty = self.narrowed_read(func, false, key.as_deref(), ty);

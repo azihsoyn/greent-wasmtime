@@ -495,6 +495,12 @@ fn ticks_of_modules_match_node() {
     run_file("ticks", "mjs");
 }
 
+/// `this` of functions that are no methods of a class.
+#[test]
+fn js_this_matches_node() {
+    run_file("js-this", "js");
+}
+
 /// `const` functions used by functions before them.
 #[test]
 fn js_later_functions_match_node() {

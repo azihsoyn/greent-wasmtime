@@ -1249,10 +1249,26 @@ function __str_codePointAt(s: string, i: number = 0): number | undefined {
 
 function __functionName(f: unknown): string { return __fnName(f); }
 function __functionKind(f: unknown): string {
-  const kind = __fnKind(f) >> 16;
+  const kind = (__fnKind(f) >> 16) & 3;
   return kind === 0 ? "Function" : kind === 1 ? "AsyncFunction" : kind === 2 ? "GeneratorFunction" : "AsyncGeneratorFunction";
 }
 function __functionLength(f: unknown): number { return __fnLength(f); }
+
+// What the function that is called next has as `this`; see `this.rs`.
+let __this: unknown = undefined;
+function __takeThis(): any {
+  const t = __this;
+  __this = undefined;
+  return t;
+}
+function __giveThis(f: unknown, t: unknown): void { if ((__fnKind(f) & 262144) !== 0) __this = t; }
+function __callThis(f: unknown, t: unknown, a: unknown[]): any {
+  __giveThis(f, t);
+  return __call(f, a);
+}
+function __bindThis(f: unknown, t: unknown, first: unknown[]): (...a: any[]) => any {
+  return (...a: any[]): any => __callThis(f, t, [...first, ...a]);
+}
 // Object.prototype.toString.call(x)
 function __tag(x: unknown): string {
   let of = "Object";
@@ -2804,7 +2820,7 @@ function __otherMethod(x: unknown, name: string, a: unknown[]): unknown {
   if (kind < 2) throw new TypeError("Cannot read properties of " + (kind === 0 ? "null" : "undefined") + " (reading '" + name + "')");
   const f = __property(x, name);
   if (__kind(f) !== 5) throw new TypeError(name + " is not a function");
-  return __call(f, a);
+  return __callThis(f, x, a);
 }
 function __any_map(x: unknown, a: unknown[]): unknown { return __listOf(x, "map").map((v, i) => __call(a[0], [v, i, x])); }
 function __any_filter(x: unknown, a: unknown[]): unknown { return __listOf(x, "filter").filter((v, i) => __truthy(__call(a[0], [v, i, x]))); }
