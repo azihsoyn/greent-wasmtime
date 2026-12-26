@@ -4788,6 +4788,8 @@ class __Pattern {
   back: boolean = false;
   total: number = 1;
   loops: number = 0;
+  // What replaced its last match.
+  template: __Template | null = null;
   // While it runs: where the groups are, and the choices to go back to.
   caps: __I32 | null = null;
   stack: __I32 | null = null;
@@ -5787,14 +5789,15 @@ function __re_split(s: string, re: RegExp, limit?: number): string[] {
 }
 function __re_replace(s: string, re: RegExp, all: boolean, by: string | ((m: RegExpMatchArray) => string)): string {
   if (all && !re.global) throw new TypeError("String.prototype.replaceAll called with a non-global RegExp argument");
-  const p = re.pattern, plain = typeof by === "string" && !by.includes("$");
+  const p = re.pattern, marks = typeof by === "string" && by.includes("$");
   const parts: string[] = [];
   let from = 0, at = re.sticky && !re.global ? re.lastIndex : 0;
   while (at <= s.length && p.find(s, at, re.sticky)) {
     const a = p.caps[0], z = p.caps[1];
     parts.push(s.slice(from, a));
     if (typeof by !== "string") parts.push(by(new RegExpMatchArray(p, s)));
-    else parts.push(plain ? by : __expanded(by, new RegExpMatchArray(p, s)));
+    else if (marks) __templateOf(by, p).put(parts, p, s);
+    else parts.push(by);
     from = z;
     at = z === a ? __after(re, s, z) : z;
     if (!re.global) break;
@@ -5804,31 +5807,66 @@ function __re_replace(s: string, re: RegExp, all: boolean, by: string | ((m: Reg
   parts.push(s.slice(from));
   return parts.join("");
 }
-// `$1`, `$<name>`, `$&` and the like in what replaces a match.
-function __expanded(by: string, m: RegExpMatchArray): string {
-  let out = "";
-  const whole = m.items[0] ?? "", n = m.items.length;
-  for (let i = 0; i < by.length; i++) {
-    const c = by.charAt(i), d = by.charAt(i + 1);
-    if (c !== "$") { out += c; continue; }
-    i++;
-    if (d === "$") out += "$";
-    else if (d === "&") out += whole;
-    else if (d === "`") out += m.input.slice(0, m.index);
-    else if (d === "'") out += m.input.slice(m.index + whole.length);
-    else if (d === "<" && m.groups !== undefined && by.indexOf(">", i) > 0) {
-      const end = by.indexOf(">", i);
-      out += m.groups[by.slice(i + 1, end)] ?? "";
-      i = end;
-    } else if (d >= "0" && d <= "9") {
-      const e = by.charAt(i + 1), one = d.charCodeAt(0) - 48;
-      const two = e >= "0" && e <= "9" ? one * 10 + e.charCodeAt(0) - 48 : 0;
-      if (two > 0 && two < n) { out += m.items[two] ?? ""; i++; }
-      else if (one > 0 && one < n) out += m.items[one] ?? "";
-      else out += "$" + d;
-    } else { out += "$"; i--; }
+// What replaces a match, with `$1`, `$<name>`, `$&` and the like, in parts:
+// the number of a group, or -1 for a text, -2 for all before the match, and
+// -3 for all after it.
+class __Template {
+  of: string;
+  texts: string[] = [];
+  kinds: number[] = [];
+  constructor(by: string, p: __Pattern) {
+    this.of = by;
+    let from = 0, i = by.indexOf("$");
+    while (i >= 0 && i + 1 < by.length) {
+      const d = by.charAt(i + 1);
+      let kind = -4, end = i + 2, text = "";
+      if (d === "$") { kind = -1; text = "$"; }
+      else if (d === "&") kind = 0;
+      else if (d === "`") kind = -2;
+      else if (d === "'") kind = -3;
+      else if (d === "<" && p.names.length > 0) {
+        const close = by.indexOf(">", i);
+        if (close > 0) {
+          const k = p.names.indexOf(by.slice(i + 2, close));
+          kind = k < 0 ? -1 : p.nameOf[k];
+          end = close + 1;
+        }
+      } else if (d >= "0" && d <= "9") {
+        const e = by.charAt(i + 2), one = d.charCodeAt(0) - 48;
+        const two = e >= "0" && e <= "9" ? one * 10 + e.charCodeAt(0) - 48 : 0;
+        if (two > 0 && two < p.groups) { kind = two; end = i + 3; }
+        else if (one > 0 && one < p.groups) kind = one;
+      }
+      if (kind > -4) {
+        if (i > from) this.add(-1, by.slice(from, i));
+        this.add(kind, text);
+        from = end;
+      } else end = i + 1;
+      i = by.indexOf("$", end);
+    }
+    if (from < by.length) this.add(-1, by.slice(from));
   }
-  return out;
+  add(kind: number, text: string): void { this.kinds.push(kind); this.texts.push(text); }
+  // Adds what replaces the match that `p` has just found.
+  put(to: string[], p: __Pattern, s: string): void {
+    const caps = p.caps, kinds = this.kinds;
+    for (let i = 0; i < kinds.length; i++) {
+      const k = kinds[i];
+      if (k === -1) to.push(this.texts[i]);
+      else if (k === -2) to.push(s.slice(0, caps[0]));
+      else if (k === -3) to.push(s.slice(caps[1]));
+      else {
+        const from = caps[k * 2], end = caps[k * 2 + 1];
+        if (from >= 0 && end >= 0) to.push(s.slice(from, end));
+      }
+    }
+  }
+}
+// The same as for the match before, in most cases.
+function __templateOf(by: string, p: __Pattern): __Template {
+  const last = p.template;
+  if (last !== null && last.of === by) return last;
+  return (p.template = new __Template(by, p));
 }
 
 // --- UTF-8.

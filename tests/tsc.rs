@@ -1269,3 +1269,9 @@ fn js_object_assign_matches_node() {
 fn js_regexp_starts_matches_node() {
     run_file("js-regexp-starts", "js");
 }
+
+/// `$1`, `$<name>` and the like in what replaces a match.
+#[test]
+fn replace_templates_match_node() {
+    run_file("replace-templates", "ts");
+}
