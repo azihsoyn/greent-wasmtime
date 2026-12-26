@@ -43,9 +43,17 @@ pub(super) fn stores(c: &ast::Class, name: &str) -> bool {
     found.1
 }
 
+/// What is found while types are added.
+pub(super) struct Added {
+    /// Where the functions start that take a `this`.
+    pub(super) taken: HashSet<u32>,
+    /// Whether the names of methods can be computed.
+    pub(super) by_name: bool,
+}
+
 /// Adds the types to the statements of all files of JavaScript. For
 /// `outside`, see `infer`.
-pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<String>>) -> HashSet<u32> {
+pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<String>>) -> Added {
     // A program can have methods with these names.
     let mut own = Own(HashSet::new());
     files.iter().for_each(|f| f.visit_with(&mut own));
@@ -72,7 +80,7 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     if let Some(f) = files.first_mut() {
         f.extend(shapes);
     }
-    plainer.this.at
+    Added { taken: plainer.this.at, by_name: types.infer.by_name }
 }
 
 /// The names of the `var`s of `stmts`, a file of JavaScript, which are at its

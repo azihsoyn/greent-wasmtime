@@ -501,6 +501,12 @@ fn js_this_matches_node() {
     run_file("js-this", "js");
 }
 
+/// Methods of classes whose names are computed.
+#[test]
+fn js_method_names_match_node() {
+    run_file("js-method-names", "js");
+}
+
 /// `const` functions used by functions before them.
 #[test]
 fn js_later_functions_match_node() {

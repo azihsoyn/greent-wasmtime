@@ -2918,7 +2918,8 @@ function __any___remove(x: unknown, a: unknown[]): unknown {
 }
 function __indexed(x: unknown, k: unknown): unknown {
   if (typeof k === "number" && __kind(x) === 6) return k >= 0 && k < __size(x) && Math.floor(k) === k ? __valueAt(x, k) : undefined;
-  return __property(x, __text(k));
+  const key = __text(k);
+  return __property(x, key) ?? __methodNamed(x, key);
 }
 // `Object.assign(x, ...from)`.
 function __assignAny(x: unknown, from: unknown[]): unknown {
@@ -2968,6 +2969,11 @@ function __property(x: unknown, key: string): unknown {
     return __fieldOf(x, key);
   }
   for (const p of __pairs(x)) if (p[0] === key) return p[1];
+  return undefined;
+}
+
+// `modules.rs` adds the names of methods, if some are computed.
+function __methodNamed(x: any, key: string): unknown {
   return undefined;
 }
 

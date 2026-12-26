@@ -175,7 +175,7 @@ impl<'a> Compiler<'a> {
 
     /// `x[key]` for the `x` of any type on the stack. That of an array is
     /// read by one function (`views.rs`), others in the library.
-    fn any_element(&mut self, func: &mut Func, span: Span, key: &ast::Expr, obj: Ty) -> R<Ty> {
+    pub(super) fn any_element(&mut self, func: &mut Func, span: Span, key: &ast::Expr, obj: Ty) -> R<Ty> {
         let unknown = self.unknown();
         self.impure(func);
         self.coerce(func, span, unknown, obj)?;

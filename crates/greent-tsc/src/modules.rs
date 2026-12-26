@@ -559,8 +559,8 @@ impl Joiner<'_> {
 
     /// Adds the types to the files of JavaScript, and simplifies them as
     /// `parse` does the others.
-    fn typed(&self, scripts: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<String>>) -> R<()> {
-        let taken = super::untyped::add_types(scripts, outside);
+    fn typed(&self, scripts: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<String>>) -> R<bool> {
+        let super::untyped::Added { taken, by_name } = super::untyped::add_types(scripts, outside);
         if !taken.is_empty() {
             let mut functions = self.functions.borrow_mut();
             let mut names = Vec::new();
@@ -590,7 +590,7 @@ impl Joiner<'_> {
         }
         match simpler.error.take().or(generators.error.take()) {
             Some((span, why)) => self.err(span, why),
-            None => Ok(()),
+            None => Ok(by_name),
         }
     }
 
@@ -667,11 +667,18 @@ impl Joiner<'_> {
             }
         }
         let mut wanted: HashSet<String> = HashSet::new();
+        let mut library_text = LIBRARY.to_string();
         if !scripts.is_empty() {
             let mut outside = Idents::default();
             body.iter().for_each(|i| i.visit_with(&mut outside));
             let typed = self.files.iter().any(|f| !f.javascript && !f.built_in);
-            self.typed(&mut scripts, typed.then_some(&outside.0))?;
+            if self.typed(&mut scripts, typed.then_some(&outside.0))? {
+                let mut names = MethodNames::default();
+                scripts.iter().for_each(|s| s.visit_with(&mut names));
+                let cases: String = names.0.iter().map(|n| format!(" case \"{n}\": return x.{n};")).collect();
+                let none = "function __methodNamed(x: any, key: string): unknown {";
+                library_text = LIBRARY.replacen(none, &format!("{none} switch (key) {{{cases} }}"), 1);
+            }
             let mut names = Idents::default();
             scripts.iter().for_each(|s| s.visit_with(&mut names));
             wanted = names.0;
@@ -701,7 +708,7 @@ impl Joiner<'_> {
         let mut props = Props::default();
         body.iter().for_each(|i| i.visit_with(&mut props));
         let mut items: Vec<(HashSet<String>, HashSet<String>, bool, ast::ModuleItem)> = Vec::new();
-        for item in self.parse("library.ts", format!("{LIBRARY}{}{}", super::typed::library(&wanted), case_tables()))?.body {
+        for item in self.parse("library.ts", format!("{library_text}{}{}", super::typed::library(&wanted), case_tables()))?.body {
             let ast::ModuleItem::Stmt(ast::Stmt::Decl(d)) = &item else { continue };
             let (mut names, mut uses) = (HashSet::new(), Idents::default());
             declared(d, &mut names);
@@ -751,6 +758,19 @@ impl Joiner<'_> {
 
 /// `__upperFrom` and `__upperTo`, and the same for `lower`: the characters
 /// that have another case, in order, and that.
+/// The names of the methods of classes.
+#[derive(Default)]
+struct MethodNames(BTreeSet<String>);
+
+impl Visit for MethodNames {
+    fn visit_class_method(&mut self, m: &ast::ClassMethod) {
+        if let (ast::PropName::Ident(i), ast::MethodKind::Method, false) = (&m.key, m.kind, m.is_static) {
+            self.0.insert(i.sym.to_string());
+        }
+        m.visit_children_with(self);
+    }
+}
+
 fn case_tables() -> String {
     fn table(name: &str, other: impl Fn(char) -> String) -> String {
         let (mut from, mut to) = (String::new(), String::new());
