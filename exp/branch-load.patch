@@ -1,0 +1,182 @@
+diff --git a/cranelift/codegen/src/isa/x64/inst.isle b/cranelift/codegen/src/isa/x64/inst.isle
+index 93848d2e..30271183 100644
+--- a/cranelift/codegen/src/isa/x64/inst.isle
++++ b/cranelift/codegen/src/isa/x64/inst.isle
+@@ -4136,6 +4136,69 @@
+       (if-let true (test_band_enabled))
+       (CondResult.CC (x64_test ty a b) cc))
+ 
++;; greent patch: a load that only the comparison uses is its memory operand
++;; (`GREENT_CRANELIFT_BRANCH_LOAD`). `cmp` takes one on either side: `cmp r, m`
++;; with the condition swapped, or `cmp m, imm`.
++(decl pure branch_load (u8) bool)
++(extern constructor branch_load branch_load)
++(decl pure is_constant (Value) bool)
++(extern constructor is_constant is_constant)
++(rule 8 (emit_cmp cc (sinkable_load_32 a) b)
++      (if-let true (branch_load 1))
++      (if-let false (is_constant b))
++      (CondResult.CC (x64_cmpl_rm b a) (intcc_swap_args cc)))
++(rule 9 (emit_cmp cc (sinkable_load_64 a) b)
++      (if-let true (branch_load 1))
++      (if-let false (is_constant b))
++      (CondResult.CC (x64_cmpq_rm b a) (intcc_swap_args cc)))
++(rule 10 (emit_cmp cc (sinkable_load_32 a) (simm32_from_value b))
++      (if-let true (branch_load 2))
++      (CondResult.CC (x64_cmp_mem_32 a b) cc))
++(rule 11 (emit_cmp cc (sinkable_load_64 a) (simm32_from_value b))
++      (if-let true (branch_load 2))
++      (CondResult.CC (x64_cmp_mem_64 a b) cc))
++(rule 8 (is_nonzero (sinkable_load_32 a))
++      (if-let true (branch_load 2))
++      (CondResult.CC (x64_cmpl_mi_sxb a 0) (CC.NZ)))
++(rule 9 (is_nonzero (sinkable_load_64 a))
++      (if-let true (branch_load 2))
++      (CondResult.CC (x64_cmpq_mi_sxb a 0) (CC.NZ)))
++(decl x64_cmp_mem_32 (GprMem32 GprMemImm) ProducesFlags)
++(rule 1 (x64_cmp_mem_32 a (is_simm8 b)) (x64_cmpl_mi_sxb a b))
++(rule 0 (x64_cmp_mem_32 a (is_imm32 b)) (x64_cmpl_mi a b))
++(decl x64_cmp_mem_64 (GprMem64 GprMemImm) ProducesFlags)
++(rule 1 (x64_cmp_mem_64 a (is_simm8 b)) (x64_cmpq_mi_sxb a b))
++(rule 0 (x64_cmp_mem_64 a (is_simm32 b)) (x64_cmpq_mi a b))
++;; A byte extended with zeros compares with a constant below 256 as a byte, by
++;; the unsigned condition.
++(decl sinkable_uload8 (SinkableLoad8) Value)
++(extern extractor sinkable_uload8 sinkable_uload8)
++(decl pure unsigned_cc (IntCC) IntCC)
++(extern constructor unsigned_cc unsigned_cc)
++(rule 12 (emit_cmp cc (sinkable_uload8 a) (u8_from_iconst b))
++      (if-let true (branch_load 3))
++      (CondResult.CC (x64_cmpb_mi a b) (unsigned_cc cc)))
++(rule 10 (is_nonzero (sinkable_uload8 a))
++      (if-let true (branch_load 3))
++      (CondResult.CC (x64_cmpb_mi a 0) (CC.NZ)))
++;; Bits of a load are tested in memory.
++(rule 3 (is_nonzero_band _ (sinkable_uload8 a) (u8_from_iconst b))
++      (if-let true (branch_load 3))
++      (CondResult.CC (x64_testb_mi a b) (CC.NZ)))
++(rule 4 (is_nonzero_band $I32 (sinkable_load_32 a) (u32_from_iconst b))
++      (if-let true (branch_load 3))
++      (CondResult.CC (x64_testl_mi a b) (CC.NZ)))
++
++(rule 13 (emit_cmp cc (band $I32 (sinkable_load_32 a) (u32_from_iconst b)) (u64_from_iconst 0))
++      (if-let true (branch_load 3))
++      (CondResult.CC (x64_testl_mi a b) cc))
++(rule 14 (emit_cmp cc @ (IntCC.Equal) (band _ (sinkable_uload8 a) (u8_from_iconst b)) (u64_from_iconst 0))
++      (if-let true (branch_load 3))
++      (CondResult.CC (x64_testb_mi a b) cc))
++(rule 15 (emit_cmp cc @ (IntCC.NotEqual) (band _ (sinkable_uload8 a) (u8_from_iconst b)) (u64_from_iconst 0))
++      (if-let true (branch_load 3))
++      (CondResult.CC (x64_testb_mi a b) cc))
++
+ ;; For I128 values (held in two GPRs), the instruction sequences depend on what
+ ;; kind of condition is tested.
+ (rule 4 (emit_cmp cc a @ (value_type $I128) b)
+diff --git a/cranelift/codegen/src/isa/x64/lower/isle.rs b/cranelift/codegen/src/isa/x64/lower/isle.rs
+index 71afce90..1210ee84 100644
+--- a/cranelift/codegen/src/isa/x64/lower/isle.rs
++++ b/cranelift/codegen/src/isa/x64/lower/isle.rs
+@@ -330,6 +330,29 @@ fn store_xchg_enabled() -> bool {
+ }
+ 
+ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
++    fn branch_load(&mut self, level: u8) -> bool {
++        crate::machinst::lower::branch_load() >= level
++    }
++
++    fn sinkable_uload8(&mut self, val: Value) -> Option<SinkableLoad8> {
++        let inst = self.is_sinkable_inst(val)?;
++        let InstructionData::Load { opcode: Opcode::Uload8, offset, .. } =
++            *self.lower_ctx.data(inst)
++        else {
++            return None;
++        };
++        let addr_input = InsnInput { insn: inst, input: 0 };
++        Some(SinkableLoad8(SinkableLoad { inst, addr_input, offset: offset.into() }))
++    }
++
++    fn is_constant(&mut self, val: Value) -> bool {
++        self.lower_ctx.get_value_as_source_or_const(val).constant.is_some()
++    }
++
++    fn unsigned_cc(&mut self, cc: &IntCC) -> IntCC {
++        cc.unsigned()
++    }
++
+     fn test_band_enabled(&mut self) -> bool {
+         test_band_enabled()
+     }
+diff --git a/cranelift/codegen/src/machinst/lower.rs b/cranelift/codegen/src/machinst/lower.rs
+index 2c301157..e2b92a2d 100644
+--- a/cranelift/codegen/src/machinst/lower.rs
++++ b/cranelift/codegen/src/machinst/lower.rs
+@@ -190,6 +190,10 @@ pub struct Lower<'func, I: VCodeInst> {
+     /// instruction, this is equal to the color *at entry to* the instruction.
+     cur_scan_entry_color: Option<InstColor>,
+ 
++    /// greent patch: the color before the branch at the end of the block that
++    /// is lowered next, less the loads merged into the branch.
++    branch_entry_color: Option<InstColor>,
++
+     /// Current instruction as we scan during lowering.
+     cur_inst: Option<Inst>,
+ 
+@@ -366,6 +370,22 @@ impl ValueUseState {
+     }
+ }
+ 
++/// greent patch (on unless `GREENT_CRANELIFT_BRANCH_LOAD=0`): a load may be
++/// merged into the comparison of the branch that ends its block.
++#[cfg(feature = "std")]
++pub(crate) fn branch_load() -> u8 {
++    static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let level = std::env::var("GREENT_CRANELIFT_BRANCH_LOAD").ok();
++        level.and_then(|v| v.parse().ok()).unwrap_or(0)
++    })
++}
++
++#[cfg(not(feature = "std"))]
++pub(crate) fn branch_load() -> u8 {
++    0
++}
++
+ /// Notion of "relocation distance". This gives an estimate of how far away a symbol will be from a
+ /// reference.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+@@ -521,6 +541,7 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
+             opportunistic_defs: FxHashMap::default(),
+             inst_sunk: FxHashSet::default(),
+             cur_scan_entry_color: None,
++            branch_entry_color: None,
+             cur_inst: None,
+             ir_insts: vec![],
+             try_call_rets,
+@@ -915,6 +936,9 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
+             // Skip lowering branches; these are handled separately
+             // (see `lower_clif_branches()` below).
+             if self.f.dfg.insts[inst].opcode().is_branch() {
++                if let Some(color) = self.branch_entry_color.take() {
++                    self.cur_scan_entry_color = Some(color);
++                }
+                 continue;
+             }
+ 
+@@ -1158,6 +1182,9 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
+         // When considering code-motion opportunities, consider the current
+         // program point to be this branch.
+         self.cur_inst = Some(branch);
++        if branch_load() > 0 {
++            self.cur_scan_entry_color = Some(self.side_effect_inst_entry_colors[branch]);
++        }
+ 
+         // Lower the branch in ISLE.
+         backend
+@@ -1168,6 +1195,7 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
+                     self.f.dfg.display_inst(branch),
+                 )
+             });
++        self.branch_entry_color = self.cur_scan_entry_color.take();
+         let loc = self.srcloc(branch);
+         self.finish_ir_inst(loc);
+         // Add block param outputs for current block.
