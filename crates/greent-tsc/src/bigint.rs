@@ -45,6 +45,12 @@ pub(super) struct Used {
 }
 
 impl VisitMut for Used {
+    fn visit_mut_ident(&mut self, i: &mut ast::Ident) {
+        self.any |= super::big_typed::NAMES.contains(&&*i.sym);
+    }
+    fn visit_mut_ident_name(&mut self, i: &mut ast::IdentName) {
+        self.any |= matches!(&*i.sym, "getBigInt64" | "getBigUint64" | "setBigInt64" | "setBigUint64");
+    }
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
         if let ast::Expr::Lit(ast::Lit::BigInt(b)) = e {
             self.any = true;

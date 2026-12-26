@@ -1782,7 +1782,8 @@ impl Infer {
                             return self.element(&of);
                         }
                         if self.is_typed(&of) && number {
-                            return just(NUM | UNDEF);
+                            let big = of.class.is_some_and(|c| super::big_typed::NAMES.contains(&&*self.classes[c].name));
+                            return just(if big { ANY } else { NUM | UNDEF });
                         }
                         self.escape(&of);
                         self.named(&of, &key, text(&k.expr));

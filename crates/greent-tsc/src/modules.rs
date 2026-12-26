@@ -1260,8 +1260,11 @@ impl Joiner<'_> {
             library_text = library_text.replace("//%h ", "");
         }
         let atomics = super::typed::atomics(&wanted);
-        if atomics || super::typed::names().any(|n| wanted.contains(n)) {
+        if atomics || super::typed::names().any(|n| wanted.contains(n) && !super::big_typed::NAMES.contains(&n)) {
             library_text = library_text.replace("//%a ", "");
+        }
+        if super::big_typed::NAMES.iter().any(|n| wanted.contains(*n)) {
+            library_text = library_text.replace("//%1 ", "");
         }
         if atomics {
             library_text = library_text.replace("//%x ", "");
@@ -1291,7 +1294,7 @@ impl Joiner<'_> {
         let mut properties = super::unicode::Properties::default();
         body.iter().for_each(|i| i.visit_with(&mut properties));
         library_text.push_str(&properties.table());
-        for item in self.parse("library.ts", format!("{library_text}{}{}{}", super::typed::library(&wanted), case_tables(), if props.0.contains("normalize") { normal_tables() } else { String::new() }))?.body {
+        for item in self.parse("library.ts", format!("{library_text}{}{}{}{}", super::typed::library(&wanted), super::big_typed::library(&wanted), case_tables(), if props.0.contains("normalize") { normal_tables() } else { String::new() }))?.body {
             let mut item = item;
             if !with_setters.is_empty() {
                 item.visit_mut_with(&mut super::class_values::Named(&with_setters));

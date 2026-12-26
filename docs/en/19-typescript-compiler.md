@@ -150,6 +150,7 @@ for await (const v of ch) console.log(v);
 
 - The operations of `Atomics` on an `Int32Array` are atomic instructions on a GC array. A `SharedArrayBuffer` is the same inside as an `ArrayBuffer`, and threads can share both.
 - There is no instruction for the other integer arrays, or for a view of a buffer that was first used with elements of another size. If the buffer holds elements of 4 bytes, a `cmpxchg` of the word is repeated until it succeeds. Otherwise a lock is held for the read and the write (about 19 ns each time). Plain stores into such a buffer are not atomic with these.
+- `BigInt64Array` and `BigUint64Array` keep an element in the buffer as two words (`big_array.ts`). Every read makes a BigInt, so they are slower than arrays of numbers. `Atomics` always holds the lock for them.
 - In a program that makes no such buffer, the operations on an `Int32Array` have no call of that code. With it, a loop has to store values for after the call, and an operation takes 3 ns instead of 1.4.
 - `Atomics.wait` puts the thread in a list of those that wait, and waits on a word of its own memory. `Atomics.notify` wakes as many of the list as asked for, the oldest first. `Atomics.waitAsync` goes into the same list, and its Promise is settled on the thread that waits. As in Node, it alone does not keep a program running. In a program with `go`, a thread stays for it.
 
@@ -163,7 +164,6 @@ for await (const v of ch) console.log(v);
 
 Not there yet:
 
-- `BigInt64Array` and `BigUint64Array`.
 - `greent:threads` in the file of a `Worker`, and options such as `eval` and `stdout`.
 
 ## What is left

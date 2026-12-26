@@ -91,6 +91,7 @@ mod takes;
 mod threads;
 mod templates;
 mod this;
+mod big_typed;
 mod typed;
 mod undeclared;
 mod dynamic;
@@ -1952,6 +1953,9 @@ impl<'a> Compiler<'a> {
             if let Some(ty) = self.any_assign(func, a.span, &m, a.op.to_update(), &a.right, keep)? {
                 return Ok(ty);
             }
+            if let Some(ty) = self.big_assign(func, a.span, &m, a.op.to_update(), &a.right, keep)? {
+                return Ok(ty);
+            }
             if a.op != A::ExpAssign {
                 if let Some(ty) = self.typed_assign(func, a.span, &m, a.op.to_update(), &a.right, keep)? {
                     return Ok(ty);
@@ -2091,6 +2095,9 @@ impl<'a> Compiler<'a> {
         }
         if let ast::Expr::Member(m) = strip(&u.arg) {
             if let Some(ty) = self.record_update(func, m, u, keep)? {
+                return Ok(ty);
+            }
+            if let Some(ty) = self.big_step(func, u, m, keep)? {
                 return Ok(ty);
             }
             if let Some(ty) = self.typed_update(func, u, m, keep)? {

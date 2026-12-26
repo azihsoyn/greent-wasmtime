@@ -242,7 +242,7 @@ impl<'a> Compiler<'a> {
         if k.generic.is_some() || (k.object.is_some() && !shape) || self.is_tuple(c) || self.is_match(Ty::Obj(c)) || self.record_value(Ty::Obj(c)).is_some() {
             return false;
         }
-        let Some(name) = name else { return !self.is_typed(Ty::Obj(c)) };
+        let Some(name) = name else { return !self.has_elements(Ty::Obj(c)) };
         self.field(c, name).is_none() && !["", "get.", "set."].iter().any(|p| k.methods.contains_key(&format!("{p}{name}")) || k.generic_methods.contains_key(&format!("{p}{name}")))
     }
 
@@ -396,7 +396,7 @@ impl<'a> Compiler<'a> {
     /// `x.name = value` where `x` is of any type; `None` if it is not.
     pub(super) fn any_assign(&mut self, func: &mut Func, span: Span, m: &ast::MemberExpr, op: Option<ast::BinaryOp>, right: &ast::Expr, keep: bool) -> R<Option<Ty>> {
         let obj = self.aside(func, &m.obj)?.0;
-        if self.is_typed(obj) && matches!(m.prop, ast::MemberProp::Computed(_)) {
+        if self.has_elements(obj) && matches!(m.prop, ast::MemberProp::Computed(_)) {
             return Ok(None);
         }
         let array = if self.loose_arrays(func) { self.non_nullish(obj) } else { obj };
@@ -800,7 +800,7 @@ impl<'a> Compiler<'a> {
         let (mut held, builtin) = (Vec::new(), !name.starts_with("__") && self.decls.contains_key(&format!("__any_{name}")));
         for c in 0..self.classes.len() {
             // It has no instances of its own.
-            if self.classes[c].name == "__Typed" {
+            if matches!(&*self.classes[c].name, "__Typed" | "__BigTyped") {
                 continue;
             }
             if let Some(p) = name.strip_prefix("get.").filter(|p| !super::infer::OF_ALL.contains(p)) {
@@ -874,7 +874,7 @@ impl<'a> Compiler<'a> {
             func.emit("local.get $p_x\ncall $o_id\nend\nlocal.tee $id\ni32.const 0\ni32.ge_s\nif");
             for (c, method) in has {
                 func.emit(&format!("local.get $id\ni32.const {c}\ni32.eq\nif"));
-                if name == "__put" && self.is_typed(Ty::Obj(c)) {
+                if name == "__put" && self.has_elements(Ty::Obj(c)) {
                     let (scopes, unknown) = (func.scopes.len(), self.unknown());
                     func.scopes.push(Default::default());
                     func.emit(&format!("local.get $p_x\nref.cast {}", self.wt(Ty::Obj(c))));
@@ -887,7 +887,7 @@ impl<'a> Compiler<'a> {
                         span: DUMMY_SP,
                         op: ast::AssignOp::Assign,
                         left: ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(to)),
-                        right: Box::new(call_expr("__valueToNumber", &v)),
+                        right: Box::new(if self.is_typed(Ty::Obj(c)) { call_expr("__valueToNumber", &v) } else { ident(&v) }),
                     }))?;
                     func.emit("drop\nglobal.get $undef\nreturn\nend");
                     func.scopes.truncate(scopes);

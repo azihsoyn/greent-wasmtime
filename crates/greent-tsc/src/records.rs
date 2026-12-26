@@ -402,7 +402,7 @@ impl<'a> Compiler<'a> {
             for p in &o.props {
                 if let ast::PropOrSpread::Spread(s) = p {
                     let ty = self.type_aside(func, &s.expr)?;
-                    is |= self.record_value(ty).is_some() || self.is_unknown(ty) || self.is_typed(ty) || self.several(ty);
+                    is |= self.record_value(ty).is_some() || self.is_unknown(ty) || self.has_elements(ty) || self.several(ty);
                 }
             }
         }
@@ -417,7 +417,7 @@ impl<'a> Compiler<'a> {
                     match (self.record_value(ty), ty) {
                         (Some(v), _) => v,
                         (_, t) if self.is_unknown(t) => t,
-                        (_, t) if self.is_typed(t) || self.several(t) => self.unknown(),
+                        (_, t) if self.has_elements(t) || self.several(t) => self.unknown(),
                         (None, Ty::Obj(c)) => {
                             types.extend(self.classes[c].fields.iter().map(|f| f.1));
                             continue;
@@ -473,7 +473,7 @@ impl<'a> Compiler<'a> {
                         continue;
                     }
                     let fields = matches!(got, Ty::Obj(g) if !self.classes[g].fields.iter().any(|f| self.takes_undefined(f.1)));
-                    if self.is_unknown(got) || (any && (!fields || self.is_typed(got))) {
+                    if self.is_unknown(got) || (any && (!fields || self.has_elements(got))) {
                         if !any {
                             // As a record of what this one holds.
                             self.expr(func, &ident(&from, span))?;
@@ -649,7 +649,7 @@ impl<'a> Compiler<'a> {
     pub(super) fn always_has(&self, ty: Ty, name: &str) -> Option<bool> {
         let Ty::Obj(c) = ty else { return None };
         // The elements of a typed array have their indexes as names.
-        if self.record_value(ty).is_some() || self.open(c) || (self.is_typed(ty) && name.starts_with(|x: char| x.is_ascii_digit())) {
+        if self.record_value(ty).is_some() || self.open(c) || (self.has_elements(ty) && name.starts_with(|x: char| x.is_ascii_digit())) {
             return None;
         }
         if let Some((_, t)) = self.field(c, name) {
@@ -753,7 +753,7 @@ impl<'a> Compiler<'a> {
             return self.library_call(func, c.span, &format!("__{what}OfText"), ty, Vec::new(), None).map(Some);
         }
         // The items of a typed array are not its fields.
-        let typed = self.is_typed(ty);
+        let typed = self.has_elements(ty);
         if what == "keys" && (typed || !self.plain_keys(ty)) {
             return self.library_call(func, c.span, if self.is_unknown(ty) { "__namesOf" } else { "__keysOf" }, ty, Vec::new(), None).map(Some);
         }

@@ -46,12 +46,12 @@ const KINDS: [Kind; 9] = [
 ];
 
 pub(super) fn element_size(class: &str) -> Option<f64> {
-    KINDS.iter().find(|k| k.name == class).map(|k| f64::from(1 << k.store))
+    KINDS.iter().find(|k| k.name == class).map(|k| f64::from(1 << k.store)).or(super::big_typed::NAMES.contains(&class).then_some(8.0))
 }
 
 /// The names of the classes.
 pub(super) fn names() -> impl Iterator<Item = &'static str> {
-    KINDS.iter().map(|k| k.name).chain(["Buffer"])
+    KINDS.iter().map(|k| k.name).chain(["Buffer"]).chain(super::big_typed::NAMES)
 }
 
 /// Whether they are names of `buffer.ts`.
@@ -200,6 +200,11 @@ impl<'a> Compiler<'a> {
 
     pub(super) fn is_typed(&self, ty: Ty) -> bool {
         self.typed_kind(ty).is_some()
+    }
+
+    /// Whether it is a typed array of numbers or of BigInts.
+    pub(super) fn has_elements(&self, ty: Ty) -> bool {
+        self.is_typed(ty) || self.is_big_typed(ty)
     }
 
     pub(super) fn typed_item(&self, ty: Ty) -> Option<Ty> {

@@ -155,7 +155,7 @@ impl<'a> Compiler<'a> {
 
     /// Whether it uses what threads need: also a program that only waits.
     pub(super) fn threaded(&self) -> bool {
-        ["__go", "__startWorker", "__here", "__Atomics_wait", "__Atomics_waitAsync", "__Atomics_notify"].iter().any(|f| self.spec.library.contains(*f))
+        ["__go", "__startWorker", "__here", "__sleepOn", "__sleepAsync", "__wakeUp"].iter().any(|f| self.spec.library.contains(*f))
     }
 
     /// `__lock(p)` and the like.
@@ -164,6 +164,14 @@ impl<'a> Compiler<'a> {
         if name.starts_with("__Atomics_") && !c.args.is_empty() && c.args.iter().all(|a| a.spread.is_none()) {
             let word = format!("{name}_word");
             let words = self.class_ids.get(super::typed::WORDS).copied();
+            let big = format!("{name}_big");
+            if self.decls.contains_key(&big) {
+                let ty = self.type_aside(func, &c.args[0].expr)?;
+                if self.is_big_typed(ty) {
+                    let callee = ast::Expr::Ident(ast::Ident::new_no_ctxt(big.into(), c.span));
+                    return self.call(func, &ast::CallExpr { callee: ast::Callee::Expr(Box::new(callee)), ..c.clone() }).map(Some);
+                }
+            }
             if self.decls.contains_key(&word) && words.is_some() && self.type_aside(func, &c.args[0].expr).ok() == words.map(Ty::Obj) {
                 let callee = ast::Expr::Ident(ast::Ident::new_no_ctxt(word.into(), c.span));
                 return self.call(func, &ast::CallExpr { callee: ast::Callee::Expr(Box::new(callee)), ..c.clone() }).map(Some);

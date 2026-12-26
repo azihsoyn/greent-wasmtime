@@ -1734,3 +1734,21 @@ fn atomics_kinds_match_node() {
 fn atomics_kinds_between_threads() {
     run("atomics-kinds-threads");
 }
+
+/// `BigInt64Array`, `BigUint64Array` and the BigInts of `DataView`.
+#[test]
+fn big_arrays_match_node() {
+    run("big-arrays");
+}
+
+/// The same in JavaScript.
+#[test]
+fn js_big_arrays_match_node() {
+    run_file("js-big-arrays", "js");
+}
+
+/// `Atomics` on a `BigInt64Array` between threads.
+#[test]
+fn big_arrays_between_threads() {
+    run("big-arrays-threads");
+}

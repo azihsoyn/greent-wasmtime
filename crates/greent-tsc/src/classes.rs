@@ -1373,6 +1373,9 @@ impl<'a> Compiler<'a> {
             self.coerce(func, m.span, unknown, obj)?;
             return self.any_member(func, m.span, &m.prop, unknown);
         }
+        if let (true, ast::MemberProp::Computed(c)) = (self.is_big_typed(obj), &m.prop) {
+            return self.big_item(func, m.span, obj, &c.expr, missing);
+        }
         if let (true, true, ast::MemberProp::Computed(c)) = (self.loose_arrays(func), self.is_typed(obj), &m.prop) {
             return match self.typed_opt(func, m.span, obj, &m.obj, &c.expr)? {
                 Some(ty) => Ok(ty),
@@ -1686,7 +1689,7 @@ local.set $x
             Ty::Obj(cid) if &*p.sym == "@iterator" && self.field(cid, "@iterator").is_none() && !self.classes[cid].methods.contains_key("@iterator") && self.iterated(obj).is_some() => {
                 return Ok(obj);
             }
-            _ if &*p.sym == "reduce" && c.args.len() == 1 && self.is_typed(obj) => &one,
+            _ if &*p.sym == "reduce" && c.args.len() == 1 && self.has_elements(obj) => &one,
             _ => p,
         };
         // What a pattern is tried on becomes a string.

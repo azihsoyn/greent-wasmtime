@@ -150,6 +150,7 @@ for await (const v of ch) console.log(v);
 
 - `Int32Array` への `Atomics` の操作は、GC の配列のアトミック命令になる。`SharedArrayBuffer` は `ArrayBuffer` と同じ中身で、どちらもスレッド間で共有できる。
 - ほかの整数の配列と、別の大きさの要素で使ったバッファの view には、使える命令がない。バッファの中身が 4 バイトの要素なら、その語への `cmpxchg` を繰り返す。そうでなければ、ロックを取って読み書きする（1 回 約 19 ns）。このときのバッファへの普通の書き込みとは、アトミックにならない。
+- `BigInt64Array` と `BigUint64Array` は、要素を 2 つの語としてバッファに置く（`big_array.ts`）。読むたびに BigInt を作るので、数の配列より遅い。`Atomics` は、いつもロックを取る。
 - そのようなバッファを作らないプログラムでは、`Int32Array` の操作に、その処理の呼び出しを入れない。入れると、ループで値を退避するので、1.4 ns の操作が 3 ns になる。
 - `Atomics.wait` は、待っているスレッドの一覧に自分を入れて、自分のメモリの語で待つ。`Atomics.notify` は、一覧の古い順に、指定された数だけ起こす。`Atomics.waitAsync` も同じ一覧に入り、Promise は待ち始めたスレッドで決まる。Node と同じく、残りがこれだけになると、プログラムは待たずに終わる。`go` を使うプログラムでは、スレッドはそれを待つ。
 
@@ -163,7 +164,6 @@ for await (const v of ch) console.log(v);
 
 まだないもの:
 
-- `BigInt64Array` と `BigUint64Array`。
 - `Worker` のファイルの中での `greent:threads`、`eval`、`stdout` などのオプション。
 
 ## 残り

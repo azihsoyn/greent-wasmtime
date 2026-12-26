@@ -3184,6 +3184,7 @@ function __keysOf(x: unknown): string[] {
   }
   if (__typeName(x) === "__Record") return __pairs(x).map(p => p[0]);
   //%a if (x instanceof __Typed) x = __ownItems(x);
+  //%1 if (x instanceof __BigTyped) x = __ownItems(x);
   const out: string[] = [], n = __typeName(x) === "RegExp" ? 0 : __size(x), isArray = __kind(x) === 6;
   for (let i = 0; i < n; i++) {
     const key = isArray ? "" + i : __keyAt(x, i);
@@ -3687,6 +3688,7 @@ function __indexed(x: unknown, k: unknown): unknown {
   if (typeof k === "number" && __kind(x) === 6) return k >= 0 && k < __size(x) && Math.floor(k) === k ? __valueAt(x, k) : undefined;
   //%l if (typeof k === "number" && x instanceof __List) { const l = x.__l; return k >= 0 && k < l.length && Math.floor(k) === k ? l[k] : undefined; }
   //%a if (typeof k === "number" && x instanceof __Typed) return k >= 0 && k < x.length && Math.floor(k) === k ? x.__num(k) : undefined;
+  //%1 if (typeof k === "number" && x instanceof __BigTyped) return k >= 0 && k < x.length && Math.floor(k) === k ? x.__big(k) : undefined;
   const key = __keyText(k);
   const v = __property(x, key);
   return v === undefined ? __methodNamed(x, key) : v;
@@ -3723,6 +3725,7 @@ function __restOf(x: unknown, ...names: string[]): unknown {
 function __spreadInto(to: unknown, x: unknown): void {
   if (typeof x === "string") { for (let i = 0; i < x.length; i++) __setNamed(to, "" + i, [x.charAt(i)]); return; }
   //%a if (x instanceof __Typed) { for (let i = 0; i < x.length; i++) __setNamed(to, "" + i, [x.__num(i)]); return; }
+  //%1 if (x instanceof __BigTyped) { for (let i = 0; i < x.length; i++) __setNamed(to, "" + i, [x.__big(i)]); return; }
   if (__kind(x) >= 4) for (const k of __keysOf(x)) __setNamed(to, k, [__property(x, k)]);
 }
 
@@ -4908,7 +4911,10 @@ class ArrayBuffer {
     return all;
   }
 }
-function __ArrayBuffer_isView(x: unknown): boolean { return x instanceof __Typed || x instanceof DataView; }
+function __ArrayBuffer_isView(x: unknown): boolean {
+  //%1 if (x instanceof __BigTyped) return true;
+  return x instanceof __Typed || x instanceof DataView;
+}
 type ArrayBufferLike = ArrayBuffer;
 type ArrayBufferView = __Typed;
 
@@ -5053,6 +5059,9 @@ class __Sleeper {
   // The buffer and the byte.
   of: ArrayBuffer;
   at: number;
+  // What the word is to be, and the next one for a BigInt.
+  low: number = 0;
+  high: number | null = null;
   block: number = __block();
   woken: boolean = false;
   // Of `Atomics.waitAsync`: what to do on the thread of `home`.
@@ -5070,15 +5079,31 @@ function __sleeper(a: Int32Array, i: number): __Sleeper {
   __unlock(220);
   return new __Sleeper(of, a.byteOffset + i * 4);
 }
-// Whether the word is still `x`, for one that holds the lock.
-function __still(s: __Sleeper, x: number): boolean {
-  return (s.of.kind === 4 ? __atomic("get", s.of.b4, s.at >> 2) : s.of.word(s.at >> 2)) === (x | 0);
+//%1 function __bigSleeper(a: __BigTyped, i: number): __Sleeper {
+  //%1 i = Math.trunc(i) || 0;
+  //%1 if (!(i >= 0 && i < a.length)) throw new RangeError("Invalid atomic access index");
+  //%1 return new __Sleeper(a.buffer, a.byteOffset + i * 8);
+//%1 }
+// Whether nothing has changed the word, for one that holds the lock.
+function __still(s: __Sleeper): boolean {
+  const w = s.at >> 2, high = s.high;
+  return (s.of.kind === 4 ? __atomic("get", s.of.b4, w) : s.of.word(w)) === s.low && (high === null || s.of.word(w + 1) === high);
 }
 
 function __Atomics_wait(a: Int32Array, i: number, x: number, ms: number = Infinity): string {
   const me = __sleeper(a, i);
+  me.low = x | 0;
+  return __sleepOn(me, ms);
+}
+//%1 function __Atomics_wait_big(a: __BigTyped, i: number, x: __BigInt, ms: number = Infinity): string {
+  //%1 const me = __bigSleeper(a, i);
+  //%1 me.low = __bigLow(x);
+  //%1 me.high = __bigHigh(x);
+  //%1 return __sleepOn(me, ms);
+//%1 }
+function __sleepOn(me: __Sleeper, ms: number): string {
   __lock(220);
-  if (!__still(me, x)) { __unlock(220); return "not-equal"; }
+  if (!__still(me)) { __unlock(220); return "not-equal"; }
   __store32(me.block + 228, 0);
   __sharedStateOfWaits.push(me);
   __unlock(220);
@@ -5097,6 +5122,16 @@ function __Atomics_wait(a: Int32Array, i: number, x: number, ms: number = Infini
 
 function __Atomics_waitAsync(a: Int32Array, i: number, x: number, ms: number = Infinity): { async: false; value: "not-equal" | "timed-out" } | { async: true; value: Promise<"ok" | "timed-out"> } {
   const me = __sleeper(a, i);
+  me.low = x | 0;
+  return __sleepAsync(me, ms);
+}
+//%1 function __Atomics_waitAsync_big(a: __BigTyped, i: number, x: __BigInt, ms: number = Infinity): { async: false; value: "not-equal" | "timed-out" } | { async: true; value: Promise<"ok" | "timed-out"> } {
+  //%1 const me = __bigSleeper(a, i);
+  //%1 me.low = __bigLow(x);
+  //%1 me.high = __bigHigh(x);
+  //%1 return __sleepAsync(me, ms);
+//%1 }
+function __sleepAsync(me: __Sleeper, ms: number): { async: false; value: "not-equal" | "timed-out" } | { async: true; value: Promise<"ok" | "timed-out"> } {
   let timer: __Timer | null = null;
   let done: (r: "ok" | "timed-out") => void = (r) => {};
   const value = new Promise<"ok" | "timed-out">((resolve) => { done = resolve; });
@@ -5107,7 +5142,7 @@ function __Atomics_waitAsync(a: Int32Array, i: number, x: number, ms: number = I
     done("ok");
   };
   __lock(220);
-  const equal = __still(me, x), now = ms <= 0;
+  const equal = __still(me), now = ms <= 0;
   if (equal && !now) __sharedStateOfWaits.push(me);
   __unlock(220);
   if (!equal) return { async: false, value: "not-equal" };
@@ -5130,8 +5165,10 @@ function __Atomics_waitAsync(a: Int32Array, i: number, x: number, ms: number = I
   return { async: true, value };
 }
 
-function __Atomics_notify(a: Int32Array, i: number, count: number = Infinity): number {
-  const me = __sleeper(a, i), all = __sharedStateOfWaits;
+function __Atomics_notify(a: Int32Array, i: number, count: number = Infinity): number { return __wakeUp(__sleeper(a, i), count); }
+//%1 function __Atomics_notify_big(a: __BigTyped, i: number, count: number = Infinity): number { return __wakeUp(__bigSleeper(a, i), count); }
+function __wakeUp(me: __Sleeper, count: number): number {
+  const all = __sharedStateOfWaits;
   let n = 0;
   __lock(220);
   for (let k = 0; k < all.length && n < count;) {
@@ -5197,6 +5234,20 @@ class DataView {
     const p = this.place(at, 8), x = this.read4(p, little), y = this.read4(p + 4, little);
     return little ? __fromBits(y, x) : __fromBits(x, y);
   }
+  //%n getBigInt64(at: number, little: boolean = false): __BigInt {
+    //%n const p = this.place(at, 8), x = this.read4(p, little), y = this.read4(p + 4, little);
+    //%n return little ? __bigOfWords(x, y | 0) : __bigOfWords(y, x | 0);
+  //%n }
+  //%n getBigUint64(at: number, little: boolean = false): __BigInt {
+    //%n const p = this.place(at, 8), x = this.read4(p, little), y = this.read4(p + 4, little);
+    //%n return little ? __bigOfWords(x, y >>> 0) : __bigOfWords(y, x >>> 0);
+  //%n }
+  //%n setBigInt64(at: number, v: __BigInt, little: boolean = false): void {
+    //%n const p = this.place(at, 8), hi = __bigHigh(v), lo = __bigLow(v);
+    //%n this.write4(p, little ? lo : hi, little);
+    //%n this.write4(p + 4, little ? hi : lo, little);
+  //%n }
+  //%n setBigUint64(at: number, v: __BigInt, little: boolean = false): void { this.setBigInt64(at, v, little); }
   setUint8(at: number, v: number): void { this.buffer.setByte(this.place(at, 1), v | 0); }
   setInt8(at: number, v: number): void { this.buffer.setByte(this.place(at, 1), v | 0); }
   setUint16(at: number, v: number, little: boolean = false): void { this.write2(this.place(at, 2), v | 0, little); }
@@ -7189,7 +7240,8 @@ function __copyAll(x: unknown, made: __Copies): unknown {
     if (name === "MessagePort") throw new DOMException("Object that needs transfer was found in message but not listed in transferList", "DataCloneError");
     if (name === "Promise" || name === "WeakMap" || name === "WeakSet") __notCloned("#<" + name + ">");
     // Views of shared memory stay views of it.
-    const of = x instanceof __Typed ? __fieldOf(x, "made") : undefined;
+    let of = x instanceof __Typed ? __fieldOf(x, "made") : undefined;
+    //%1 if (x instanceof __BigTyped) of = __fieldOf(x, "made");
     if (of === null) {
       // Nothing else has its elements.
       const out = __copyOf(x);
