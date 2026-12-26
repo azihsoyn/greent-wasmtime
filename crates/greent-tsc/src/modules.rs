@@ -778,6 +778,11 @@ impl Joiner<'_> {
         if self.bigints.borrow().any {
             library_text = super::bigint::library(&library_text, &self.bigints.borrow());
         }
+        let mut parents = Parents(false);
+        body.iter().for_each(|i| i.visit_with(&mut parents));
+        if parents.0 {
+            library_text = library_text.replace("//%m ", "");
+        }
         // The library's functions, and its classes that the program uses
         // and does not declare, after the program.
         let mut library = Vec::new();
@@ -944,6 +949,16 @@ fn case_tables() -> String {
         format!("function __{name}From(): string {{ return \"{from}\"; }}\nfunction __{name}To(): string {{ return \"{to}\"; }}\n")
     }
     table("upper", |c| c.to_uppercase().collect()) + &table("lower", |c| c.to_lowercase().collect())
+}
+
+/// Whether a class extends `Map` or `Set`.
+struct Parents(bool);
+
+impl Visit for Parents {
+    fn visit_class(&mut self, c: &ast::Class) {
+        self.0 |= matches!(c.super_class.as_deref(), Some(ast::Expr::Ident(i)) if matches!(&*i.sym, "Map" | "Set"));
+        c.visit_children_with(self);
+    }
 }
 
 /// What `normalize` needs: the parts of characters, canonical ones and

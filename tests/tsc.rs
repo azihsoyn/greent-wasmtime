@@ -568,6 +568,16 @@ fn normalize_matches_node() {
 }
 
 #[test]
+fn collections_match_node() {
+    run_file("collections", "ts");
+}
+
+#[test]
+fn js_collections_match_node() {
+    run_file("js-collections", "js");
+}
+
+#[test]
 fn js_tags_match_node() {
     run_file("js-tags", "js");
 }

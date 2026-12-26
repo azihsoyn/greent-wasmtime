@@ -675,106 +675,106 @@ class __KeyPairs<K> extends __TableIterator<K, [K, K]> {
 
 class __Values<K, V> extends __TableIterator<K, V> {
   map: Map<K, V>;
-  constructor(map: Map<K, V>) { super(map.table); this.map = map; }
-  __value(): V { return this.map.items[this.at - 1]; }
+  constructor(map: Map<K, V>) { super(map.__table); this.map = map; }
+  __value(): V { return this.map.__items[this.at - 1]; }
 }
 
 class __Entries<K, V> extends __TableIterator<K, [K, V]> {
   map: Map<K, V>;
-  constructor(map: Map<K, V>) { super(map.table); this.map = map; }
-  __value(): [K, V] { return [this.table.keys[this.at - 1], this.map.items[this.at - 1]]; }
+  constructor(map: Map<K, V>) { super(map.__table); this.map = map; }
+  __value(): [K, V] { return [this.table.keys[this.at - 1], this.map.__items[this.at - 1]]; }
 }
 
 class Map<K, V> extends __Iterable<[K, V]> {
-  table: __Table<K> = new __Table<K>(8);
-  items: V[] = [];
+  __table: __Table<K> = new __Table<K>(8);
+  __items: V[] = [];
   constructor(entries?: [K, V][] | null) {
     super();
     if (entries) for (const [k, v] of entries) this.set(k, v);
   }
-  get size(): number { return this.table.size; }
+  get size(): number { return this.__table.size; }
   get(key: K): V | undefined {
-    const e = this.table.find(key, __hash(key));
-    return e < 0 ? undefined : this.items[e];
+    const e = this.__table.find(key, __hash(key));
+    return e < 0 ? undefined : this.__items[e];
   }
-  has(key: K): boolean { return this.table.find(key, __hash(key)) >= 0; }
+  has(key: K): boolean { return this.__table.find(key, __hash(key)) >= 0; }
   set(key: K, value: V): Map<K, V> {
     const hash = __hash(key);
-    const e = this.table.find(key, hash);
-    if (e >= 0) { this.items[e] = value; return this; }
-    if (this.table.full()) this.pack();
-    this.table.add(key, hash);
-    this.items.push(value);
+    const e = this.__table.find(key, hash);
+    if (e >= 0) { this.__items[e] = value; return this; }
+    if (this.__table.full()) this.__pack();
+    this.__table.add(key, hash);
+    this.__items.push(value);
     return this;
   }
   delete(key: K): boolean {
-    const e = this.table.find(key, __hash(key));
+    const e = this.__table.find(key, __hash(key));
     if (e < 0) return false;
-    this.table.hashes[e] = -1;
-    this.table.size--;
-    if (this.items.length > this.table.size * 4 + 32) this.pack();
+    this.__table.hashes[e] = -1;
+    this.__table.size--;
+    if (this.__items.length > this.__table.size * 4 + 32) this.__pack();
     return true;
   }
   clear(): void {
-    const t = this.table;
+    const t = this.__table;
     t.cleared = true;
-    t.next = this.table = new __Table<K>(8);
-    this.items = [];
+    t.next = this.__table = new __Table<K>(8);
+    this.__items = [];
   }
-  pack(): void {
-    const from = this.table, old = this.items;
-    this.table = from.packed();
+  __pack(): void {
+    const from = this.__table, old = this.__items;
+    this.__table = from.packed();
     const items: V[] = [];
     for (let i = 0; i < old.length; i++) if (from.hashes[i] >= 0) items.push(old[i]);
-    this.items = items;
+    this.__items = items;
   }
   forEach(f: (value: V, key: K, map: Map<K, V>) => void): void {
-    const it = new __Keys<K>(this.table);
-    while (it.__more()) f(this.items[it.at - 1], it.__value(), this);
+    const it = new __Keys<K>(this.__table);
+    while (it.__more()) f(this.__items[it.at - 1], it.__value(), this);
   }
-  keys(): __Iterator<K> { return new __Keys<K>(this.table); }
+  keys(): __Iterator<K> { return new __Keys<K>(this.__table); }
   values(): __Iterator<V> { return new __Values<K, V>(this); }
   entries(): __Iterator<[K, V]> { return new __Entries<K, V>(this); }
   [Symbol.iterator](): __Iterator<[K, V]> { return new __Entries<K, V>(this); }
 }
 
 class Set<T> extends __Iterable<T> {
-  table: __Table<T> = new __Table<T>(8);
+  __table: __Table<T> = new __Table<T>(8);
   constructor(values?: T[] | null) {
     super();
     if (values) for (const v of values) this.add(v);
   }
-  get size(): number { return this.table.size; }
-  has(value: T): boolean { return this.table.find(value, __hash(value)) >= 0; }
+  get size(): number { return this.__table.size; }
+  has(value: T): boolean { return this.__table.find(value, __hash(value)) >= 0; }
   add(value: T): Set<T> {
     const hash = __hash(value);
-    if (this.table.find(value, hash) >= 0) return this;
-    if (this.table.full()) this.table = this.table.packed();
-    this.table.add(value, hash);
+    if (this.__table.find(value, hash) >= 0) return this;
+    if (this.__table.full()) this.__table = this.__table.packed();
+    this.__table.add(value, hash);
     return this;
   }
   delete(value: T): boolean {
-    const t = this.table;
+    const t = this.__table;
     const e = t.find(value, __hash(value));
     if (e < 0) return false;
     t.hashes[e] = -1;
     t.size--;
-    if (t.keys.length > t.size * 4 + 32) this.table = t.packed();
+    if (t.keys.length > t.size * 4 + 32) this.__table = t.packed();
     return true;
   }
   clear(): void {
-    const t = this.table;
+    const t = this.__table;
     t.cleared = true;
-    t.next = this.table = new __Table<T>(8);
+    t.next = this.__table = new __Table<T>(8);
   }
   forEach(f: (value: T, key: T, set: Set<T>) => void): void {
-    const it = new __Keys<T>(this.table);
+    const it = new __Keys<T>(this.__table);
     while (it.__more()) { const v = it.__value(); f(v, v, this); }
   }
-  keys(): __Iterator<T> { return new __Keys<T>(this.table); }
-  values(): __Iterator<T> { return new __Keys<T>(this.table); }
-  entries(): __Iterator<[T, T]> { return new __KeyPairs<T>(this.table); }
-  [Symbol.iterator](): __Iterator<T> { return new __Keys<T>(this.table); }
+  keys(): __Iterator<T> { return new __Keys<T>(this.__table); }
+  values(): __Iterator<T> { return new __Keys<T>(this.__table); }
+  entries(): __Iterator<[T, T]> { return new __KeyPairs<T>(this.__table); }
+  [Symbol.iterator](): __Iterator<T> { return new __Keys<T>(this.__table); }
 }
 
 type ReadonlyMap<K, V> = Map<K, V>;
@@ -2355,7 +2355,14 @@ function __text(x: unknown): string {
   //% const p = __primitive(x, "string"); if (__kind(p) !== __kind(x)) return __text(p);
   //%t if (__tagOf(x) !== "") return "[object " + __tagOf(x) + "]";
   const own = __ownText(x), name = __typeName(x);
-  return own !== null ? own : name === "Map" || name === "Set" ? "[object " + name + "]" : "[object Object]";
+  return own !== null ? own : __collection(x) !== "" ? "[object " + __collection(x) + "]" : "[object Object]";
+}
+
+// "Map" or "Set", also for a class that extends one, or "".
+function __collection(x: unknown): string {
+  //%m if (x instanceof Map) return "Map"; if (x instanceof Set) return "Set";
+  const name = __typeName(x);
+  return name === "Map" || name === "Set" ? name : "";
 }
 
 // `x.constructor.name`.
@@ -2461,18 +2468,18 @@ class __Inspector {
     }
     let pairs: [string, unknown][] = [];
     let table: unknown = null, items: unknown = null, hashes: unknown = null;
+    const collection = kind === 7 ? __collection(x) : "";
     if (kind === 6) {
       if (size === 0) return "[]";
       open = "[";
       close = "]";
       isArray = true;
-    } else if (name === "Map" || name === "Set") {
+    } else if (collection !== "") {
       table = __valueAt(x, 0);
       const count = __valueAt(table, 4);
-      open = name + "(" + __text(count) + ") {";
-      if (count === 0) return open + "}";
+      open = name + "(" + __text(count) + ")" + (name === collection ? "" : " [" + collection + "]") + " {";
       hashes = __valueAt(table, 1);
-      if (name === "Map") items = __valueAt(x, 1);
+      if (collection === "Map") items = __valueAt(x, 1);
     } else if (name === "__Record") {
       pairs = __pairs(x);
       //%p if (__isRecord(x)) { const r = x as Record<string, unknown>; for (const p of pairs) { const d = r.__defined(p[0]); if (d !== null && d.__accessor()) p[1] = d; } }
@@ -2481,12 +2488,12 @@ class __Inspector {
     } else if (name !== "") open = name + " {";
     //%t const tag = kind === 7 && base === "" ? __tagOf(x) : ""; if (tag !== "" && tag !== name) open = (name === "" || name === "__Record" ? "Object" : name) + " [" + tag + "] {";
     const fields: number[] = [];
-    if (kind === 7 && table === null && name !== "__Record")
+    if (kind === 7 && name !== "__Record" && name !== "Map" && name !== "Set")
       for (let i = 0; i < size; i++) {
         const key = __keyAt(x, i);
         if (key !== "" && !(base !== "" && (key === "name" || key === "message"))) fields.push(i);
       }
-    if (kind === 7 && table === null && fields.length + pairs.length === 0) return base !== "" ? base : open + "}";
+    if (kind === 7 && fields.length + pairs.length === 0 && (table === null || __valueAt(table, 4) === 0)) return base !== "" ? base : open + "}";
     if (level > this.most) return isArray ? "[Array]" : "[" + (name === "" || name === "__Record" ? "Object" : name) + "]";
     this.seen.push(x);
     this.depth = level;
@@ -2509,7 +2516,8 @@ class __Inspector {
         out.push(items === null ? k : k + " => " + this.value(__valueAt(items, i), level + 1));
       }
       if (left > 0) out.push(this.rest(left));
-    } else {
+    }
+    if (kind === 7) {
       for (const p of pairs) out.push(this.key(p[0]) + ": " + this.value(p[1], level + 1));
       for (const i of fields) out.push(this.key(__keyAt(x, i)) + ": " + this.value(__valueAt(x, i), level + 1));
     }
@@ -2996,7 +3004,7 @@ class __Each extends __Iterator<unknown> {
     //%p if (x instanceof __Proxy && __isList(x)) x = __listFrom(x);
     const kind = __kind(x);
     if (kind < 7 || __kind(__ownItems(x)) === 6) { if (kind < 4) __iteratorOf(x); this.list = __itemsOf(x); }
-    else { const name = __typeName(x); if (name === "Map" || name === "Set") this.list = __itemsOf(x); else this.from = __iteratorOf(x); }
+    else { if (__collection(x) !== "") this.list = __itemsOf(x); else this.from = __iteratorOf(x); }
   }
   __more(): boolean {
     const list = this.list;
@@ -3016,13 +3024,13 @@ function __itemsOf(x: unknown): unknown[] {
   //%p if (x instanceof __Proxy && __isList(x)) return __listFrom(x);
   const out: unknown[] = [];
   if (typeof x === "string") { for (const c of x) out.push(c); return out; }
-  const items = __ownItems(x), name = __typeName(x);
+  const items = __ownItems(x), name = __collection(x);
   if (__kind(items) === 6) {
     const n = __size(items);
     for (let i = 0; i < n; i++) out.push(__valueAt(items, i));
     return out;
   }
-  if (name !== "Map" && name !== "Set") {
+  if (name === "") {
     const it = __iteratorOf(x);
     for (;;) {
       const r = __stepOf(it);
