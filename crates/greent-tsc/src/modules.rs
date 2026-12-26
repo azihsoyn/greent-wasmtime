@@ -231,6 +231,7 @@ impl Joiner<'_> {
             module.visit_with(&mut *self.functions.borrow_mut());
             self.lifted.borrow_mut().extend(super::nested::lift(&mut module, javascript));
             module.visit_mut_with(&mut *self.bigints.borrow_mut());
+            super::intl::rewrite(&mut module);
             super::symbols::rewrite(&mut module, javascript).or_else(|(span, why)| self.err(span, why))?;
         }
         if javascript {
@@ -828,6 +829,9 @@ impl Joiner<'_> {
         }
         if wanted.contains("URL") || wanted.contains("URLSearchParams") {
             library_text = library_text.replace("//%u ", "") + include_str!("url.ts");
+        }
+        if super::intl::wanted(&wanted) {
+            library_text.push_str(include_str!("intl.ts"));
         }
         let mut items: Vec<(HashSet<String>, HashSet<String>, bool, ast::ModuleItem)> = Vec::new();
         for item in self.parse("library.ts", format!("{library_text}{}{}{}", super::typed::library(&wanted), case_tables(), if props.0.contains("normalize") { normal_tables() } else { String::new() }))?.body {

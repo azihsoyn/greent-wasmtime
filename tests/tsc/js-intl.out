@@ -1,0 +1,96 @@
+$1,234.50 -$0.01 $0.00 [ '$1.00', '$2.35' ]
+￥1,234,568 1,234.5 26% 25.7%
+0 0 0
+5 5 5
+999 999 999
+1.2K 1.2 thousand 1234
+16K 16 thousand 1.6万
+1M 1 million 100万
+1M 1 million 100万
+1.2M 1.2 million 123万
+1.5B 1.5 billion 15億
+2T 2 trillion 2兆
+3000T 3000 trillion 3000兆
+-4.3K -4.3 thousand -4321
+0.12 0.12 0.12
+0.00 | 1.00 | -1.005 | 1,234.568 | 0.00 | -98,765.432 | NaN | ∞ | 1,000,000,000,000,000,000,000.00
+0 | 1 | -1 | 1,235 | 0 | -98,765 | NaN | ∞ | 1,000,000,000,000,000,000,000
+0 | 1 | -1.01 | 1,230 | 0.000123 | -98,800 | NaN | ∞ | 1,000,000,000,000,000,000,000
+0.0000 | 1.0000 | -1.0050 | 1,234.5678 | 0.00012345 | -98,765.4321 | NaN | ∞ | 1,000,000,000,000,000,000,000
+000 | 001 | -001.005 | 1,234.568 | 000 | -98,765.432 | NaN | ∞ | 1,000,000,000,000,000,000,000
+0 | 1 | -1.005 | 1234.568 | 0 | -98765.432 | NaN | ∞ | 1000000000000000000000
++0 | +1 | -1.005 | +1,234.568 | +0 | -98,765.432 | +NaN | +∞ | +1,000,000,000,000,000,000,000
+0 | +1 | -1.005 | +1,234.568 | 0 | -98,765.432 | NaN | +∞ | +1,000,000,000,000,000,000,000
+0 | 1 | 1.005 | 1,234.568 | 0 | 98,765.432 | NaN | ∞ | 1,000,000,000,000,000,000,000
+2/5/2024, 3:04:09 PM / 2/5/2024 / 3:04:09 PM
+Monday, February 5, 2024 / 3:04:09 PM Coordinated Universal Time / Monday, February 5, 2024 at 3:04:09 PM Coordinated Universal Time
+February 5, 2024 / 3:04:09 PM UTC / February 5, 2024 at 3:04:09 PM UTC
+Feb 5, 2024 / 3:04:09 PM / Feb 5, 2024, 3:04:09 PM
+2/5/24 / 3:04 PM / 2/5/24, 3:04 PM
+2024/2/5 15:04:09 / 2024/2/5 / 15:04:09
+2024年2月5日月曜日 / 15時04分09秒 協定世界時 / 2024年2月5日月曜日 15時04分09秒 協定世界時
+2024年2月5日 / 15:04:09 UTC / 2024年2月5日 15:04:09 UTC
+2024/02/05 / 15:04:09 / 2024/02/05 15:04:09
+2024/02/05 / 15:04 / 2024/02/05 15:04
+en-US {"year":"numeric","month":"long","day":"numeric"} December 31, 2023
+en-US {"year":"numeric","month":"2-digit","day":"2-digit"} 12/31/2023
+en-US {"month":"short","day":"numeric"} Dec 31
+en-US {"weekday":"short"} Sun
+en-US {"weekday":"long","year":"numeric","month":"long","day":"numeric"} Sunday, December 31, 2023
+en-US {"weekday":"short","month":"short","day":"numeric"} Sun, Dec 31
+en-US {"month":"long"} December
+en-US {"year":"numeric"} 2023
+en-US {"year":"numeric","month":"short"} Dec 2023
+en-US {"hour":"2-digit","minute":"2-digit"} 12:30 AM
+en-US {"hour":"numeric","minute":"2-digit","hour12":false} 00:30
+en-US {"hour":"numeric"} 12 AM
+en-US {"hour":"2-digit","minute":"2-digit","second":"2-digit","hourCycle":"h23"} 00:30:05
+en-US {"year":"numeric","month":"numeric","day":"numeric","hour":"numeric","minute":"numeric"} 12/31/2023, 12:30 AM
+en-US {"month":"short","day":"numeric","hour":"numeric","minute":"2-digit"} Dec 31, 12:30 AM
+ja-JP {"year":"numeric","month":"long","day":"numeric"} 2023年12月31日
+ja-JP {"year":"numeric","month":"2-digit","day":"2-digit"} 2023/12/31
+ja-JP {"month":"short","day":"numeric"} 12月31日
+ja-JP {"weekday":"short"} 日
+ja-JP {"weekday":"long","year":"numeric","month":"long","day":"numeric"} 2023年12月31日日曜日
+ja-JP {"weekday":"short","month":"short","day":"numeric"} 12月31日(日)
+ja-JP {"month":"long"} 12月
+ja-JP {"year":"numeric"} 2023年
+ja-JP {"year":"numeric","month":"short"} 2023年12月
+ja-JP {"hour":"2-digit","minute":"2-digit"} 00:30
+ja-JP {"hour":"numeric","minute":"2-digit","hour12":false} 0:30
+ja-JP {"hour":"numeric"} 0時
+ja-JP {"hour":"2-digit","minute":"2-digit","second":"2-digit","hourCycle":"h23"} 00:30:05
+ja-JP {"year":"numeric","month":"numeric","day":"numeric","hour":"numeric","minute":"numeric"} 2023/12/31 0:30
+ja-JP {"month":"short","day":"numeric","hour":"numeric","minute":"2-digit"} 12月31日 0:30
+2024/1/1 5:00:00 1/1/2024, 5:00:00 AM GMT+9 2023/12/31 20時 Dec, 8:00:00 PM 08:00 PM
+1st 2nd 3rd 4th 11th 12th 13th 21st 102nd 113th one other
+a, b, and c | a and b |  | x, y, or z | x、y、z
+[ 'a', 'b', 'File1', 'file2', 'file10' ] [ 'x9', 'x10' ] 0 -1
+UTC 1,000,000 1,234.5,2 object Invalid Date
+TypeError Currency code is required with currency style.
+RangeError Invalid time value
+RangeError minimumFractionDigits value is out of range.
+€9.50 Jan 1
+$123.45 [ '3.0', '1.0' ]
+-$1,234.50 USD 2.00 ($2.00)
+-$1,234.50 USD 2.00 ($2.00)
+-€1,234.50 EUR 2.00 (€2.00)
+-€1,234.50 EUR 2.00 (€2.00)
+-£1,234.50 GBP 2.00 (£2.00)
+-£1,234.50 GBP 2.00 (£2.00)
+-¥1,235 JPY 2 (¥2)
+-￥1,235 JPY 2 (￥2)
+-CN¥1,234.50 CNY 2.00 (¥2.00)
+-元 1,234.50 CNY 2.00 (￥2.00)
+-₩1,235 KRW 2 (₩2)
+-₩1,235 KRW 2 (₩2)
+-CHF 1,234.50 CHF 2.00 (CHF 2.00)
+-CHF 1,234.50 CHF 2.00 (CHF 2.00)
+-₹1,234.50 INR 2.00 (₹2.00)
+-₹1,234.50 INR 2.00 (₹2.00)
+-CA$1,234.50 CAD 2.00 ($2.00)
+-CA$1,234.50 CAD 2.00 ($2.00)
+en-US symbol USD"$1.00" EUR"€1.00" GBP"£1.00" JPY"¥1" KRW"₩1" INR"₹1.00" CNY"CN¥1.00" AUD"A$1.00" CAD"CA$1.00" MXN"MX$1.00" BRL"R$1.00" NZD"NZ$1.00" HKD"HK$1.00" TWD"NT$1.00" ILS"₪1.00" VND"₫1" PHP"₱1.00" CHF"CHF 1.00" SEK"SEK 1.00" NOK"NOK 1.00" DKK"DKK 1.00" SGD"SGD 1.00" THB"THB 1.00" IDR"IDR 1" MYR"MYR 1.00" PLN"PLN 1.00" CZK"CZK 1.00" HUF"HUF 1" TRY"TRY 1.00" ZAR"ZAR 1.00" RUB"RUB 1.00" AED"AED 1.00" SAR"SAR 1.00" CLP"CLP 1" COP"COP 1" ARS"ARS 1.00" UAH"UAH 1.00" NGN"NGN 1.00" EGP"EGP 1.00" PKR"PKR 1" BDT"BDT 1.00" ISK"ISK 1" XAF"FCFA 1" XOF"F CFA 1"
+en-US narrowSymbol USD"$1.00" EUR"€1.00" GBP"£1.00" JPY"¥1" KRW"₩1" INR"₹1.00" CNY"¥1.00" AUD"$1.00" CAD"$1.00" MXN"$1.00" BRL"R$1.00" NZD"$1.00" HKD"$1.00" TWD"$1.00" ILS"₪1.00" VND"₫1" PHP"₱1.00" CHF"CHF 1.00" SEK"kr 1.00" NOK"kr 1.00" DKK"kr 1.00" SGD"$1.00" THB"฿1.00" IDR"Rp 1" MYR"RM 1.00" PLN"zł 1.00" CZK"Kč 1.00" HUF"Ft 1" TRY"₺1.00" ZAR"R 1.00" RUB"₽1.00" AED"AED 1.00" SAR"SAR 1.00" CLP"$1" COP"$1" ARS"$1.00" UAH"₴1.00" NGN"₦1.00" EGP"E£1.00" PKR"Rs 1" BDT"৳1.00" ISK"kr 1" XAF"FCFA 1" XOF"F CFA 1"
+ja-JP symbol USD"$1.00" EUR"€1.00" GBP"£1.00" JPY"￥1" KRW"₩1" INR"₹1.00" CNY"元 1.00" AUD"A$1.00" CAD"CA$1.00" MXN"MX$1.00" BRL"R$1.00" NZD"NZ$1.00" HKD"HK$1.00" TWD"NT$1.00" ILS"₪1.00" VND"₫1" PHP"PHP 1.00" CHF"CHF 1.00" SEK"SEK 1.00" NOK"NOK 1.00" DKK"DKK 1.00" SGD"SGD 1.00" THB"THB 1.00" IDR"IDR 1" MYR"MYR 1.00" PLN"PLN 1.00" CZK"CZK 1.00" HUF"HUF 1" TRY"TRY 1.00" ZAR"ZAR 1.00" RUB"RUB 1.00" AED"AED 1.00" SAR"SAR 1.00" CLP"CLP 1" COP"COP 1" ARS"ARS 1.00" UAH"UAH 1.00" NGN"NGN 1.00" EGP"EGP 1.00" PKR"PKR 1" BDT"BDT 1.00" ISK"ISK 1" XAF"FCFA 1" XOF"F CFA 1"
+ja-JP narrowSymbol USD"$1.00" EUR"€1.00" GBP"£1.00" JPY"￥1" KRW"₩1" INR"₹1.00" CNY"￥1.00" AUD"$1.00" CAD"$1.00" MXN"$1.00" BRL"R$1.00" NZD"$1.00" HKD"$1.00" TWD"$1.00" ILS"₪1.00" VND"₫1" PHP"₱1.00" CHF"CHF 1.00" SEK"kr 1.00" NOK"kr 1.00" DKK"kr 1.00" SGD"$1.00" THB"฿1.00" IDR"Rp 1" MYR"RM 1.00" PLN"zł 1.00" CZK"Kč 1.00" HUF"Ft 1" TRY"₺1.00" ZAR"R 1.00" RUB"₽1.00" AED"AED 1.00" SAR"SAR 1.00" CLP"$1" COP"$1" ARS"$1.00" UAH"₴1.00" NGN"₦1.00" EGP"E£1.00" PKR"Rs 1" BDT"৳1.00" ISK"kr 1" XAF"FCFA 1" XOF"F CFA 1"

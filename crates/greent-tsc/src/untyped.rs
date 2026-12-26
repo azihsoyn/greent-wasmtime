@@ -1719,7 +1719,7 @@ impl VisitMut for Plainer {
             if let ast::Expr::Ident(i) = &**arg {
                 let what = match &*i.sym {
                     n if self.own.contains(n) => None,
-                    "globalThis" | "process" | "JSON" | "Math" | "Reflect" | "Atomics" | "console" | "performance" => Some("object"),
+                    "globalThis" | "process" | "Intl" | "JSON" | "Math" | "Reflect" | "Atomics" | "console" | "performance" => Some("object"),
                     "Object" | "Function" | "Array" | "String" | "Number" | "Boolean" | "Symbol" | "BigInt" | "Proxy" | "Promise" | "Date" | "RegExp" | "Map" | "Set" | "WeakMap" | "WeakSet"
                     | "WeakRef" | "Error" | "TypeError" | "RangeError" | "SyntaxError" | "ArrayBuffer" | "DataView" | "Uint8Array" | "Float64Array" | "Int32Array" | "URL" | "URLSearchParams"
                     | "TextEncoder" | "TextDecoder" | "structuredClone" | "queueMicrotask" | "setTimeout" | "setInterval" | "setImmediate" | "clearTimeout" | "clearInterval" => Some("function"),

@@ -78,6 +78,7 @@ mod typed;
 mod dynamic;
 mod unions;
 mod infer;
+mod intl;
 mod opt;
 mod untyped;
 mod values;

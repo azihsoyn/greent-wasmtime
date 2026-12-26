@@ -690,6 +690,17 @@ fn late_names_match_node() {
     run("late-names");
 }
 
+/// `Intl`, and `toLocaleString` with a locale and options.
+#[test]
+fn intl_matches_node() {
+    run_file("js-intl", "js");
+}
+
+#[test]
+fn intl_types_match_node() {
+    run("intl");
+}
+
 /// Names and properties that are not there.
 #[test]
 fn absent_names_match_node() {
