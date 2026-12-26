@@ -70,7 +70,7 @@ fn as_text(e: ast::Expr, span: Span) -> ast::Expr {
 
 /// Whether it names one of the fields that the class of records has.
 pub(super) fn own_field(p: &ast::MemberProp) -> bool {
-    matches!(p, ast::MemberProp::Ident(p) if matches!(&*p.sym, "__map" | "__names" | "__items"))
+    matches!(p, ast::MemberProp::Ident(p) if matches!(&*p.sym, "__map" | "__names" | "__items" | "__special"))
 }
 
 fn literal_key(k: &ast::PropName, span: Span) -> Option<ast::Expr> {
@@ -531,7 +531,8 @@ impl<'a> Compiler<'a> {
                 return Ok(Ty::Bool);
             }
         }
-        self.library_call(func, b.span, "__hasKey", ty, vec![arg(as_text((*b.left).clone(), b.span))], None)
+        let has = if self.has_proxies() { "__hasIn" } else { "__hasKey" };
+        self.library_call(func, b.span, has, ty, vec![arg(as_text((*b.left).clone(), b.span))], None)
     }
 
     /// `x.hasOwnProperty(key)` and `Object.hasOwn(x, key)`, with `x` on the
@@ -600,6 +601,9 @@ impl<'a> Compiler<'a> {
 
     /// `Object.keys(x)` and the like; `None` for anything else.
     pub(super) fn object_static(&mut self, func: &mut Func, c: &ast::CallExpr) -> R<Option<Ty>> {
+        if let Some(ty) = self.reflect(func, c)? {
+            return Ok(Some(ty));
+        }
         if let ([x, k], true, None) = (c.args.as_slice(), super::is_member(&c.callee, "Object", "hasOwn"), func.binding("Object")) {
             let ty = self.expr(func, &x.expr)?;
             return self.has_own(func, c.span, ty, &k.expr).map(Some);

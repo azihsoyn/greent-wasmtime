@@ -385,6 +385,9 @@ impl<'a> Compiler<'a> {
         if is("isArray") && c.args.len() == 1 {
             let ty = self.expr(func, &c.args[0].expr)?;
             match ty {
+                t if self.is_unknown(t) && self.has_proxies() => {
+                    self.library_call(func, c.span, "__isList", t, Vec::new(), None)?;
+                }
                 // 6 is an array or a tuple.
                 t if self.is_unknown(t) => {
                     let kind = self.library_call(func, c.span, "__kind", t, Vec::new(), None)?;

@@ -1214,6 +1214,11 @@ impl<'a> Compiler<'a> {
         if &*c.sym == "Array" && !self.class_ids.contains_key("Array") && !self.generic_classes.contains_key("Array") {
             return self.new_array(func, n, hint);
         }
+        if &*c.sym == "Proxy" {
+            if let Some(ty) = self.new_proxy(func, n)? {
+                return Ok(ty);
+            }
+        }
         // `new Map(x)` and `new Set(x)` take anything that can be iterated.
         let spread;
         let mut n = n;
@@ -1618,7 +1623,9 @@ local.set $x
         if obj.numeric() || obj == Ty::Bool {
             return self.primitive_method(func, c, p, obj);
         }
-        if self.is_unknown(obj) || (matches!(obj, Ty::Union(_)) && self.loose_arrays(func)) {
+        // `untyped.rs` leaves these if the program has methods of that name.
+        let calls = matches!(obj, Ty::Fn(_)) && matches!(&*p.sym, "call" | "apply");
+        if self.is_unknown(obj) || ((matches!(obj, Ty::Union(_)) || calls) && self.loose_arrays(func)) {
             let unknown = self.unknown();
             self.coerce(func, m.span, unknown, obj)?;
             return self.any_method(func, c.span, &p.sym, &c.args);

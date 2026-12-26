@@ -252,6 +252,10 @@ impl<'a> Compiler<'a> {
             return self.err(c.span, format!("`{}` is not a class", c.sym));
         };
         match self.expr_raw(func, &b.left)?.0 {
+            ty if self.is_unknown(ty) && self.has_proxies() && self.loose_arrays(func) => {
+                self.library_call(func, b.span, "__unproxied", ty, Vec::new(), None)?;
+                self.test_any(func, &classes);
+            }
             Ty::Obj(_) | Ty::Union(_) | Ty::Null => self.test_any(func, &classes),
             t => return self.err(b.left.span(), format!("{} is never an instance of a class", self.tn(t))),
         }

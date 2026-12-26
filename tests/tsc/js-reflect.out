@@ -1,0 +1,51 @@
+1 [ 'a', 'b' ] true undefined
+hi x [ 'name' ] true
+A true
+5 [ 'x' ]
+5
+7 [ 'a' ] {"a":1}
+{ value: 1, writable: true, enumerable: true, configurable: true } undefined
+1 no b no c
+[ 'x', 'y' ] 1 2
+true false [ 'b' ]
+30
+[ 'a', 'b' ] true 5
+3 5
+1 3 [ 2, 4, 6 ] [ 1, 2, 3 ] Proxy([ 1, 2, 3 ])
+[ '0=5', 'length=1', '1=6', '2=7', 'length=3' ] 3 Proxy([ 5, 6, 7 ])
+set b 5
+set c 3
+5 3 {"a":{"b":5},"c":3}
+2 2 true
+no b 1
+foo bar [ 'foo1', 'bar2' ]
+R walks true true false
+ear
+name
+eats
+walk
+{ ear: 5 }
+4 4 1 [ 'n' ]
+10 { _v: 10, v: [Getter/Setter] } {"_v":10,"v":10} [ [ '_v', 10 ], [ 'v', 10 ] ]
+{ a: 1 } 1 2 { a: 1 } {
+  a: { value: 1, writable: true, enumerable: true, configurable: false },
+  b: {
+    get: [Function: get],
+    set: undefined,
+    enumerable: false,
+    configurable: false
+  }
+}
+true true false false false true
+1 undefined false 37
+16 16 1
+Proxy({ a: 1 }) Proxy([ 1 ]) [ Proxy({}) ] Proxy(Map(1) { 1 => 2 }) { p: Proxy([]) }
+Proxy(A { x: 1 }) [object Object] true object
+undefined 2 true [ 'b' ] true { b: 2 }
+2 c 3 7 xy 5
+2 3 6
+3 5 9
+30 70 20
+4
+4
+4

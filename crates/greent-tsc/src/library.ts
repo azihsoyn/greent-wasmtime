@@ -1384,6 +1384,8 @@ function __isInstance(x: unknown, f: unknown): boolean {
   return __classIs(__classNumber(f), x);
 }
 function __constructorOf(x: unknown): any {
+  //%p if (x instanceof __Proxy) return x.__made && __kind(x.__h) === 0 ? undefined : __constructorOf(x.__made ? x.__h : x.__t);
+  //%p if (x instanceof __Prototype) return x.__of;
   if (__isRecord(x) && (x as Record<string, unknown>).__has("constructor")) return (x as Record<string, unknown>).__get("constructor");
   return __classOf(x);
 }
@@ -2265,6 +2267,7 @@ function __text(x: unknown): string {
   const kind = __kind(x);
   if (kind < 2) return kind === 0 ? "null" : "undefined";
   //%n if (x instanceof __BigInt) return __bigText(x, 10);
+  //%p if (x instanceof __Proxy && __isList(x)) return __text(__listFrom(x));
   if (kind === 5) return "function () { [native code] }";
   if (kind === 6) {
     let s = "";
@@ -2302,6 +2305,9 @@ class __Inspector {
 
   value(x: unknown, level: number): string {
     if (typeof x === "string") return this.quoted(x);
+    //%p if (x instanceof __Proxy) return x.__made ? this.value(x.__t, level) : "Proxy(" + this.value(x.__t, level) + ")";
+    //%p if (x instanceof __Defined) return x.__get === undefined ? "[Setter]" : x.__set === undefined ? "[Getter]" : "[Getter/Setter]";
+    //%p if (x instanceof __Prototype) return "{}";
     if (typeof x === "number") return x === 0 && 1 / x < 0 ? "-0" : "" + x;
     if (typeof x === "boolean") return x ? "true" : "false";
     const kind = __kind(x);
@@ -2395,6 +2401,7 @@ class __Inspector {
       if (name === "Map") items = __valueAt(x, 1);
     } else if (name === "__Record") {
       pairs = __pairs(x);
+      //%p if (__isRecord(x)) { const r = x as Record<string, unknown>; for (const p of pairs) { const d = r.__defined(p[0]); if (d !== null && d.__accessor()) p[1] = d; } }
     } else if (this.isError(x)) {
       base = "[" + this.errorText(x) + "]";
     } else if (name !== "") open = name + " {";
@@ -2708,18 +2715,30 @@ class __Record<V> {
   __names: string[] = [];
   __items: V[] = [];
   __map: Map<string, V> | null = null;
+  // Whether there are properties of `Object.defineProperty` (`reflect.ts`).
+  //%p __special: boolean = false;
+  //%p __raw(key: string): unknown { const map = this.__map; if (map !== null) return map.get(key); const i = this.__at(key); return i < 0 ? undefined : this.__items[i]; }
+  //%p __defined(key: string): __Defined | null { if (!this.__special) return null; const d = this.__raw(key); return d instanceof __Defined ? d : null; }
+  //%p __read(key: string, of: unknown): unknown { const v = this.__raw(key); return !(v instanceof __Defined) ? v : !v.__accessor() ? v.__v : v.__get === undefined ? undefined : __callThis(v.__get, of, []); }
+  //%p __setter(key: string, of: unknown, v: unknown): boolean { const d = this.__defined(key); if (d === null || !d.__accessor()) return false; if (d.__set === undefined) throw new TypeError("Cannot set property " + key + " of #<Object> which has only a getter"); __callThis(d.__set, of, [v]); return true; }
+  //%p __define(key: string, d: __Defined): void { this.__special = false; this.__put(key, d as unknown as V); this.__special = true; }
+  //%p __every(): string[] { const map = this.__map; return __ordered(map !== null ? [...map.keys()] : this.__names.slice()); }
+  //%p __shown(): string[] { return this.__every().filter(k => { const d = this.__defined(k); return d === null || d.__shown; }); }
   __at(key: string): number {
     const names = this.__names;
     for (let i = 0; i < names.length; i++) if (names[i] === key) return i;
     return -1;
   }
   __get(key: string): V | undefined {
+    //%p if (this.__special) return this.__read(key, this) as V | undefined;
     const map = this.__map;
     if (map !== null) return map.get(key);
     const i = this.__at(key);
     return i < 0 ? undefined : this.__items[i];
   }
   __put(key: string, value: V): V {
+    //%p const d = this.__defined(key);
+    //%p if (d !== null) { if (this.__setter(key, this, value)) return value; if (!d.__free) throw new TypeError("Cannot assign to read only property '" + key + "' of object '#<Object>'"); d.__v = value; return value; }
     const map = this.__map;
     if (map !== null) { map.set(key, value); return value; }
     const i = this.__at(key);
@@ -2739,6 +2758,8 @@ class __Record<V> {
     return map !== null ? map.has(key) : this.__at(key) >= 0;
   }
   __remove(key: string): boolean {
+    //%p const d = this.__defined(key);
+    //%p if (d !== null && !d.__again) throw new TypeError("Cannot delete property '" + key + "' of #<Object>");
     const map = this.__map;
     if (map !== null) { map.delete(key); return true; }
     const i = this.__at(key), names = this.__names, items = this.__items;
@@ -2749,11 +2770,13 @@ class __Record<V> {
     return true;
   }
   __keys(): string[] {
+    //%p if (this.__special) return __named(this.__shown());
     const map = this.__map;
     return __ordered(__named(map !== null ? [...map.keys()] : this.__names.slice()));
   }
   // Also those of symbols.
   __all(): string[] {
+    //%p if (this.__special) return this.__shown();
     const map = this.__map;
     return __ordered(map !== null ? [...map.keys()] : this.__names.slice());
   }
@@ -2804,6 +2827,7 @@ function __ordered(keys: string[]): string[] {
 
 // The keys and values of a record, whatever its type.
 function __pairs(x: unknown): [string, unknown][] {
+  //%p if (__isRecord(x)) { const r = x as Record<string, unknown>; if (r.__special) return r.__keys().map((k): [string, unknown] => [k, r.__get(k)]); }
   const map = __valueAt(x, 2), small = map === null, table = small ? null : __valueAt(map, 0), items = small ? __valueAt(x, 1) : __valueAt(map, 1);
   const keys = small ? __valueAt(x, 0) : __valueAt(table, 0), hashes = small ? null : __valueAt(table, 1), n = __size(keys);
   const first: [string, unknown][] = [], out: [string, unknown][] = [];
@@ -2819,6 +2843,8 @@ function __pairs(x: unknown): [string, unknown][] {
 }
 
 function __keysOf(x: unknown): string[] {
+  //%p if (x instanceof __Proxy) return x.__keys();
+  //%p if (x instanceof __Prototype) throw new TypeError("the methods of a prototype cannot be listed yet");
   if (__kind(x) === 5) {
     const fields = __classNumber(x) < 0 ? undefined : __classMember(__classNumber(x), "%fields");
     return fields === undefined ? [] : __keysOf(fields);
@@ -2833,6 +2859,7 @@ function __keysOf(x: unknown): string[] {
 }
 
 function __hasKey(x: unknown, key: string): boolean {
+  //%p if (x instanceof __Proxy) return __hasKey(x.__t, key);
   if (__isRecord(x)) return (x as Record<string, unknown>).__has(key);
   // Those that `Object.keys` does not give.
   if (x instanceof Error && (key === "message" || key === "name" || (key === "cause" && x.cause !== undefined))) return true;
@@ -2891,6 +2918,7 @@ class __Each extends __Iterator<unknown> {
   over: boolean = false;
   constructor(x: unknown) {
     super();
+    //%p if (x instanceof __Proxy && __isList(x)) x = __listFrom(x);
     const kind = __kind(x);
     if (kind < 7 || __kind(__ownItems(x)) === 6) { if (kind < 4) __iteratorOf(x); this.list = __itemsOf(x); }
     else { const name = __typeName(x); if (name === "Map" || name === "Set") this.list = __itemsOf(x); else this.from = __iteratorOf(x); }
@@ -2910,6 +2938,7 @@ function __each(x: unknown): __Each { return new __Each(x); }
 
 // All that an `any` gives when it is iterated, as it is now.
 function __itemsOf(x: unknown): unknown[] {
+  //%p if (x instanceof __Proxy && __isList(x)) return __listFrom(x);
   const out: unknown[] = [];
   if (typeof x === "string") { for (const c of x) out.push(c); return out; }
   const items = __ownItems(x), name = __typeName(x);
@@ -3050,10 +3079,11 @@ function __any_toExponential(x: unknown, a: unknown[]): unknown { if (typeof x !
 function __any_toString(x: unknown, a: unknown[]): unknown { if (typeof x === "number" && a.length > 0) return x.toString(__asNumber(a[0])); return __text(x); }
 function __any_valueOf(x: unknown, a: unknown[]): unknown { return x; }
 function __any_hasOwnProperty(x: unknown, a: unknown[]): unknown { return __hasKey(x, __textAt(a, 0)); }
-function __any_call(x: unknown, a: unknown[]): unknown { return __call(x, a.slice(1)); }
-function __any_apply(x: unknown, a: unknown[]): unknown { return __call(x, a.length > 1 ? __itemsOf(a[1]) : []); }
+function __any_call(x: unknown, a: unknown[]): unknown { return __callThis(x, a[0], a.slice(1)); }
+function __any_apply(x: unknown, a: unknown[]): unknown { return __callThis(x, a[0], a.length > 1 ? __itemsOf(a[1]) : []); }
 // `a` is the key and the value.
 function __any___put(x: unknown, a: unknown[]): unknown {
+  //%p if (x instanceof __Proxy) { x.__write(__keyText(a[0]), a[1]); return undefined; }
   const kind = __kind(x), k = a[0], v = a[1];
   if (kind < 2) throw new TypeError("Cannot set properties of " + (kind === 0 ? "null" : "undefined") + " (setting '" + __text(k) + "')");
   if (kind === 6) {
@@ -3079,6 +3109,7 @@ function __popOf(x: any): void { x.pop(); }
 function __pushTo(x: any, v: unknown): void { x.push(v); }
 function __setMember(x: unknown, key: string, a: unknown[]): unknown { return __any___put(x, [key, a[0]]); }
 function __setNamed(x: unknown, key: string, a: unknown[]): unknown {
+  //%p if (x instanceof __Proxy) { x.__write(key, a[0]); return undefined; }
   if (__isRecord(x)) { (x as Record<string, unknown>).__put(key, a[0]); return undefined; }
   if (__kind(x) === 7) {
     const n = __size(x);
@@ -3088,6 +3119,7 @@ function __setNamed(x: unknown, key: string, a: unknown[]): unknown {
 }
 function __any___remove(x: unknown, a: unknown[]): unknown {
   const key = __keyText(a[0]);
+  //%p if (x instanceof __Proxy) return x.__remove(key);
   if (__isRecord(x)) return (x as Record<string, unknown>).__remove(key);
   if (!__hasKey(x, key)) return true;
   if (__kind(x) === 7) {
@@ -3130,6 +3162,7 @@ function __spreadInto(to: unknown, x: unknown): void {
 
 // `x.key` for an `any`.
 function __property(x: unknown, key: string): unknown {
+  //%p if (x instanceof __Proxy) return x.__read(key, x);
   if (__isRecord(x)) return (x as Record<string, unknown>).__get(key);
   const kind = __kind(x);
   if (kind < 2) throw new TypeError("Cannot read properties of " + (kind === 0 ? "null" : "undefined") + " (reading '" + key + "')");
@@ -3408,6 +3441,7 @@ class __JsonWriter {
   // "" for what JSON has no text for.
   write(key: string, given: unknown): string {
     let x = given;
+    //%p if (x instanceof __Proxy) x = x.__plain();
     if (__kind(x) === 7) x = __ownJson(x);
     //%n if (x instanceof __BigInt) throw new TypeError("Do not know how to serialize a BigInt");
     const f = this.replace;

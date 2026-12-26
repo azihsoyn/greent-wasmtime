@@ -726,6 +726,10 @@ impl<'a> Compiler<'a> {
         let (mut func, params) = self.piece(&shown, n);
         self.views = true;
         func.raw_locals.push(("$id".into(), "i32".into()));
+        if self.has_proxies() && !name.contains('.') && !name.starts_with("__") {
+            self.piece_list(&mut func, 0)?;
+            self.proxy_method(&mut func, name)?;
+        }
         let mut has = Vec::new();
         // The field that is read or stored, of the classes that have it.
         let place = name.strip_prefix("get.").or_else(|| name.strip_prefix("set."));
