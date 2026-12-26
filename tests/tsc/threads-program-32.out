@@ -1,0 +1,12 @@
+cheap green lock memory need promise shar share thread [ { doc: 'a', at: [ 14, 29 ] }, { doc: 'd', at: [ 0, 8, 16 ] } ]
+memory locks [
+  { doc: 'a', score: 3.296 },
+  { doc: 'd', score: 3.296 },
+  { doc: 'b', score: 1.099 }
+] Threads share [memory]. Shared [memory] needs [locks]!
+threads [
+  { doc: 'a', score: 0.847 },
+  { doc: 'b', score: 0.847 },
+  { doc: 'c', score: 0.847 }
+] [Threads] share memory. Shared memory needs locks!
+nothing [] -

@@ -1635,6 +1635,11 @@ impl<'a> Compiler<'a> {
             (Ty::Union(u), ast::MemberProp::Ident(p)) => match self.union_field(func, u, &p.sym) {
                 Some(ty) => Ok(ty),
                 None if self.loose_arrays(func) => self.any_member(func, m.span, &m.prop, obj),
+                None if self.with_member(u, &p.sym).is_some() => {
+                    let rest = self.with_member(u, &p.sym).expect("just checked");
+                    self.from_union(func, rest);
+                    self.with_value(func, m.span, rest, |this, func, x| this.expr(func, &ast::Expr::Member(ast::MemberExpr { obj: Box::new(x), ..m.clone() })))
+                }
                 // The length of one of several tuples.
                 None if &*p.sym == "length" && self.members(u).iter().all(|t| matches!(t, Ty::Arr(_)) || matches!(t, Ty::Obj(c) if self.is_tuple(*c))) => {
                     let unknown = self.unknown();
@@ -1692,6 +1697,16 @@ impl<'a> Compiler<'a> {
             let one_of = |ls: &Vec<String>| super::objects::literal_text(&e.expr).is_none_or(|l| ls.is_empty() || ls.contains(&l));
             can(*t, &e.expr) && self.classes[c].literals.get(name).is_none_or(one_of)
         })
+    }
+
+    /// Union `u` without the strings and numbers, if these have no `name`:
+    /// after `if (e === "stop") return`, an `e` of type `"stop" | { msg: M }`
+    /// is an object, but the literals of its type are not known here.
+    fn with_member(&self, u: usize, name: &str) -> Option<Ty> {
+        let all = self.members(u);
+        let rest: Vec<Ty> = all.iter().copied().filter(|t| !matches!(t, Ty::Str | Ty::Num | Ty::Bool)).collect();
+        let fits = !self.in_javascript && !rest.is_empty() && rest.len() < all.len() && !rest.iter().any(|t| t.nullish());
+        (fits && !super::by_name::has_method(name)).then(|| self.union_of(rest))
     }
 
     /// Whether `typeof` tells the members of union `u` apart, as for a
@@ -2045,6 +2060,13 @@ local.set $x
             let has = |t: &Ty| matches!(t, Ty::Obj(k) if self.classes[*k].methods.contains_key(&*p.sym) || self.classes[*k].generic_methods.contains_key(&*p.sym) || self.field(*k, &p.sym).is_some());
             if all.iter().all(has) {
                 return self.each_method(func, c, m, obj, all);
+            }
+            if let Some(rest) = self.with_member(u, &p.sym) {
+                self.from_union(func, rest);
+                return self.with_value(func, c.span, rest, |this, func, x| {
+                    let callee = ast::Callee::Expr(Box::new(ast::Expr::Member(ast::MemberExpr { obj: Box::new(x), ..m.clone() })));
+                    this.expr(func, &ast::Expr::Call(ast::CallExpr { callee, ..c.clone() }))
+                });
             }
             if self.apart_by_typeof(u) {
                 return self.by_typeof(func, c.span, u, |x| {

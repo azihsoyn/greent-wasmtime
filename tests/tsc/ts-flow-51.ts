@@ -1,0 +1,1 @@
+type R = { id: number; g: "x" | "y" }; const a: R[] = [1, 2].map((id) => ({ id, g: id > 1 ? "x" : "y" })); console.log(a); const gs = ["x", "y"] as const; const b: R[] = [0, 1].map((id) => ({ id, g: gs[id] })); console.log(b);

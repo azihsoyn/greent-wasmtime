@@ -1,0 +1,1 @@
+type M = { a: number; b: string }; type F = { [K in keyof M]: { c(v: M[K]): string } }; const f: F = { a: { c: (v) => v.toFixed(1) }, b: { c: (v) => v + "!" } }; const m: M = { a: 1, b: "x" }; const one = <K extends keyof M>(k: K) => f[k].c(m[k]); console.log(one("a"), one("b"));

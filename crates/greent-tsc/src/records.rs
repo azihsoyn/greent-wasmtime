@@ -324,7 +324,7 @@ impl<'a> Compiler<'a> {
             // It can be the name of a method, too.
             return self.any_element(func, m.span, &key, Ty::Obj(c));
         }
-        let types: Vec<Ty> = self.classes[c].fields.iter().map(|f| f.1).collect();
+        let types = self.keyed_fields(c, &m.prop);
         if types.is_empty() {
             return self.err(m.span, format!("`{}` has no fields", self.classes[c].shown));
         }
@@ -403,7 +403,13 @@ impl<'a> Compiler<'a> {
         let all = self.union_of(fields.iter().map(|f| f.1).collect());
         self.bound(func, m, |this, func, of, key| {
             let hint = op.is_none().then_some(all);
-            let got = wide(this.expr_hint(func, right, hint)?);
+            let got = match this.expr_hint(func, right, hint)? {
+                Ty::Int => {
+                    func.emit("f64.convert_i32_s");
+                    Ty::Num
+                }
+                t => t,
+            };
             let n = func.label_ids;
             func.label_ids += 1;
             let (name, part) = (format!("%v{n}"), format!("%p{n}"));

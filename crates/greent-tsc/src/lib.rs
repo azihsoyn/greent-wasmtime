@@ -52,6 +52,7 @@ mod desugar;
 mod exports;
 mod factories;
 mod accessors;
+mod keys;
 mod known;
 mod lazy;
 mod makers;
@@ -256,6 +257,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
     let mut relearn = false;
     let no_class = ast::Class::default();
     let nowhere = undeclared::names(module);
+    let keys = keys::of(module);
     let members = generic_members::functions(module);
     loop {
         let mut c = Compiler {
@@ -335,6 +337,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             used_early: RefCell::new(BTreeSet::new()),
             absent: RefCell::new(HashSet::new()),
             nowhere: &nowhere,
+            keys: &keys,
             unsigned: HashSet::new(),
             takes: RefCell::new(Vec::new()),
             reads: RefCell::new(Vec::new()),
@@ -643,6 +646,7 @@ struct Compiler<'a> {
     absent: RefCell<HashSet<String>>,
     /// The names that are read and that nothing declares (`undeclared.rs`).
     nowhere: &'a HashSet<String>,
+    keys: &'a keys::Keys,
     /// The library's functions whose types were left out.
     unsigned: HashSet<String>,
     /// The types that an `unknown` is turned into (`takes.rs`).

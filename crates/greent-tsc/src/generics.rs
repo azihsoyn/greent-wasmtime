@@ -448,6 +448,8 @@ impl<'a> Compiler<'a> {
                     let fits = match env.get(&p) {
                         None | Some(Ty::Null) => true,
                         Some(Ty::Obj(g)) if literal && self.record_value(w).is_some() && self.classes[*g].object.is_some() => true,
+                        // `{ kind: "a" | "b" }`: the literal's strings are such.
+                        Some(Ty::Obj(g)) if literal && matches!(w, Ty::Obj(c) if self.fits_literal(c, *g)) => true,
                         Some(got) => *got != w && !self.is_unknown(w) && self.assignable(w, *got),
                     };
                     if fits && w != Ty::Null {

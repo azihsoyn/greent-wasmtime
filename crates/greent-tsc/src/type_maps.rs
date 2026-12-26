@@ -74,6 +74,18 @@ impl Visit for Indexed<'_> {
     }
 }
 
+/// How often there is an `x[k]`.
+struct ReadsBy<'k>(&'k str, usize);
+
+impl Visit for ReadsBy<'_> {
+    fn visit_member_prop(&mut self, p: &ast::MemberProp) {
+        if matches!(p, ast::MemberProp::Computed(c) if matches!(super::strip(&c.expr), ast::Expr::Ident(i) if &*i.sym == self.0)) {
+            self.1 += 1;
+        }
+        p.visit_children_with(self);
+    }
+}
+
 /// `o[k]` as `o["login"]` for the variables and their texts, and their names
 /// as they were.
 struct Keyed<'k>(&'k [(String, String, String)]);
@@ -84,6 +96,18 @@ impl VisitMut for Keyed<'_> {
             if let ast::Expr::Ident(i) = super::strip(&c.expr) {
                 if let Some((_, _, text)) = self.0.iter().find(|k| *i.sym == *k.1) {
                     *c.expr = super::records::text(text, c.span);
+                }
+            }
+        }
+        p.visit_mut_children_with(self);
+    }
+    // `{ ...o, [k]: v }`
+    fn visit_mut_prop_name(&mut self, p: &mut ast::PropName) {
+        if let ast::PropName::Computed(c) = p {
+            if let ast::Expr::Ident(i) = super::strip(&c.expr) {
+                if let Some((_, _, text)) = self.0.iter().find(|k| *i.sym == *k.1) {
+                    *p = ast::PropName::Str(ast::Str { span: c.span, value: text.as_str().into(), raw: None });
+                    return;
                 }
             }
         }
@@ -144,7 +168,16 @@ impl<'a> Compiler<'a> {
             let is_text = matches!(super::strip_ts(of), ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsStringKeyword);
             let keys = |t: &ast::TsType| matches!(t, ast::TsType::TsTypeRef(r) if is_name_of(&r.type_name, "Record") && r.type_params.as_ref().is_some_and(|a| a.params.first().is_some_and(|k| is_name(k, &p.name.sym))));
             let of_record = is_text && f.type_params.iter().flat_map(|t| &t.params).any(|q| q.constraint.as_ref().is_some_and(|t| keys(super::strip_ts(t))));
-            let Some(i) = f.params.iter().position(is_k).filter(|_| uses.found || of_record) else { continue };
+            let Some(i) = f.params.iter().position(is_k) else { continue };
+            // `rules[k].check(model[k])`: what one gives fits the other.
+            let several = |k: &str| {
+                let mut reads = ReadsBy(k, 0);
+                f.body.visit_with(&mut reads);
+                reads.1 > 1
+            };
+            if !uses.found && !of_record && (is_text || !matches!(&f.params[i].pat, ast::Pat::Ident(b) if several(&b.id.sym))) {
+                continue;
+            }
             let Some(ast::ExprOrSpread { spread: None, expr }) = args.get(i) else { continue };
             let ast::Expr::Lit(ast::Lit::Str(s)) = super::strip(expr) else { continue };
             let s = s.value.to_string_lossy();

@@ -1,0 +1,14 @@
+5000 true [
+  { id: 214, group: 'x', score: 49 },
+  { id: 312, group: 'x', score: 49 },
+  { id: 385, group: 'x', score: 49, tag: 't7' }
+] { id: 4940, group: 'z', score: 0 }
+12497500 123838
+[
+  'and',   'dog',
+  'fox',   'the',
+  'the',   'lazy',
+  'over',  'runs',
+  'brown', 'jumps',
+  'quick'
+] [ [ 'x', 1652, 231 ], [ 'y', 1643, 244 ], [ 'z', 1705, 240 ] ]

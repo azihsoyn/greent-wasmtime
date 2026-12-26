@@ -1,0 +1,1 @@
+type R = { id: number; n: number; s: string }; type Keys<T, V> = { [K in keyof T]-?: T[K] extends V ? K : never }[keyof T]; const r: R = { id: 1, n: 2, s: "q" }; const g = (k: Keys<R, number>) => r[k] + 1; console.log(g("id")); type NK = Keys<R, number>; const h = (k: NK) => r[k] * 2; console.log(h("n"));

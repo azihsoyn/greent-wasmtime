@@ -823,6 +823,18 @@ impl<'a> Compiler<'a> {
         ok
     }
 
+    /// Whether an object literal of type `got` can be a `want`, as far as the
+    /// types of its fields tell and not which strings they hold.
+    pub(super) fn fits_literal(&self, want: usize, got: usize) -> bool {
+        self.classes[want].object.is_some()
+            && self.classes[got].object.is_some()
+            && self.classes[got].fields.iter().all(|(n, _)| self.field(want, n).is_some())
+            && self.classes[want].fields.iter().all(|(n, t)| match self.field(got, n) {
+                Some((_, g)) => self.assignable(*t, g),
+                None => self.takes_undefined(*t),
+            })
+    }
+
     fn has_member(&self, want: usize, got: usize, name: &str, ty: Ty) -> bool {
         if let Some((_, t)) = self.field(got, name) {
             let literals = match (self.classes[want].literals.get(name), self.classes[got].literals.get(name)) {
@@ -1441,6 +1453,9 @@ impl<'a> Compiler<'a> {
             let r = self.object_lit(func, &o, hint);
             self.type_env.borrow_mut().pop();
             return r;
+        }
+        if let Some(ty) = self.keyed_literal(func, o, hint)? {
+            return Ok(ty);
         }
         if let Some(ty) = self.wide_spread(func, o, hint)? {
             return Ok(ty);
