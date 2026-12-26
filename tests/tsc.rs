@@ -1831,3 +1831,10 @@ fn constructors_match_node() {
 fn more_ts_gaps_match_node() {
     run("ts-gaps-2");
 }
+
+/// Narrowing at the top level, `new.target`, rest parameters that are passed
+/// on, fields of unions by name, and classes made for an interface.
+#[test]
+fn ts_gaps_3_match_node() {
+    run("ts-gaps-3");
+}

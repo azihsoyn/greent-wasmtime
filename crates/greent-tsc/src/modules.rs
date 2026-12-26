@@ -374,6 +374,7 @@ impl Joiner<'_> {
                 super::known::typeofs(&mut module);
                 super::templates::calls(&mut module);
                 module.visit_mut_with(&mut super::pairs::Pairs);
+                super::class_values::targets(&mut module);
             }
         }
         if let Some(text) = text {

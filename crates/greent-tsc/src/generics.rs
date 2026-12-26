@@ -211,6 +211,20 @@ impl<'a> Compiler<'a> {
                 return Ok(h);
             }
         }
+        // `const r: Repo<User> = new Mem()`, where `Mem<T> implements Repo<T>`.
+        if let Some((name, given)) = hint.and_then(|h| if let Ty::Obj(h) = h { self.classes[h].generic.clone() } else { None }) {
+            let decl: &'a ast::Class = self.generic_classes[&*c.sym];
+            let tps = Self::type_param_names(&decl.type_params);
+            let mut env = HashMap::new();
+            for i in decl.implements.iter().filter(|i| matches!(&*i.expr, ast::Expr::Ident(n) if *n.sym == *name)) {
+                for (t, got) in i.type_args.iter().flat_map(|a| &a.params).zip(&given) {
+                    self.unify(t, *got, &tps, &mut env);
+                }
+            }
+            if let Some(args) = tps.iter().map(|p| env.get(p).copied()).collect::<Option<Vec<Ty>>>().filter(|a| !a.is_empty()) {
+                return self.class_instance(c, args);
+            }
+        }
         if &*c.sym == "Promise" {
             return self.class_instance(c, vec![self.unknown()]);
         }

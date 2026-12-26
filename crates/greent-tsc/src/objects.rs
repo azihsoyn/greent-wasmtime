@@ -232,6 +232,26 @@ impl<'a> Compiler<'a> {
                 }
                 _ => Vec::new(),
             },
+            // `Event["type"]`
+            ast::TsType::TsIndexedAccessType(a) if depth < 100 => {
+                let names = self.literals(&a.index_type, depth + 1);
+                let of = match self.ty(&a.obj_type) {
+                    Ok(Ty::Union(u)) => self.members(u),
+                    Ok(t) => vec![t],
+                    Err(_) => return Vec::new(),
+                };
+                let mut all: Vec<String> = Vec::new();
+                for t in of {
+                    let Ty::Obj(c) = t else { return Vec::new() };
+                    for n in &names {
+                        let Some(l) = self.classes[c].literals.get(&n[1..]) else { return Vec::new() };
+                        all.extend(l.iter().cloned());
+                    }
+                }
+                let mut seen = std::collections::HashSet::new();
+                all.retain(|l| seen.insert(l.clone()));
+                all
+            }
             ast::TsType::TsTypeRef(r) if r.type_params.is_none() && depth < 100 => match &r.type_name {
                 ast::TsEntityName::Ident(i) => match self.param_literals(&i.sym) {
                     known if !known.is_empty() => known,
@@ -444,7 +464,8 @@ impl<'a> Compiler<'a> {
                     Some(w) => self.assignable(*t, *w) || self.assignable(*w, *t),
                     None => self.takes_undefined(*t),
                 });
-                params && (want.ret == Ty::Void || self.assignable(want.ret, sig.ret))
+                // What a method without a return type gives is found later.
+                params && (sig.infer || want.ret == Ty::Void || self.assignable(want.ret, sig.ret))
             }
             (Some(_), None) => false,
             (None, _) => self.takes_undefined(ty),

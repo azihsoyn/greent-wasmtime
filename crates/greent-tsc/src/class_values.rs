@@ -290,6 +290,42 @@ impl VisitMut for Target {
     }
 }
 
+/// `new.target` in TypeScript. `Object.setPrototypeOf(this, C.prototype)` in
+/// the constructor of `C`, which old compilers need for classes of errors, is left out:
+/// a `this` has its prototype.
+pub(super) fn targets(m: &mut ast::Module) {
+    /// The class around, by its name.
+    struct Prototypes(Option<String>);
+    impl Prototypes {
+        fn sets_own(&self, s: &ast::Stmt) -> bool {
+            let ast::Stmt::Expr(ast::ExprStmt { expr, .. }) = s else { return false };
+            let ast::Expr::Call(c) = &**expr else { return false };
+            let own = |e: &ast::Expr| match e {
+                ast::Expr::Ident(i) => self.0.as_deref() == Some(&*i.sym),
+                ast::Expr::MetaProp(m) => m.kind == ast::MetaPropKind::NewTarget,
+                _ => false,
+            };
+            let prototype = |e: &ast::Expr| matches!(e, ast::Expr::Member(m) if matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "prototype") && own(&m.obj));
+            super::is_member(&c.callee, "Object", "setPrototypeOf") && matches!(&c.args[..], [this, of] if this.expr.is_this() && prototype(&of.expr))
+        }
+    }
+    impl VisitMut for Prototypes {
+        fn visit_mut_class_decl(&mut self, c: &mut ast::ClassDecl) {
+            let old = self.0.replace(c.ident.sym.to_string());
+            c.visit_mut_children_with(self);
+            self.0 = old;
+        }
+        fn visit_mut_constructor(&mut self, c: &mut ast::Constructor) {
+            if let Some(b) = &mut c.body {
+                b.stmts.retain(|s| !self.sets_own(s));
+            }
+            c.visit_mut_children_with(self);
+        }
+    }
+    m.visit_mut_with(&mut Prototypes(None));
+    m.visit_mut_with(&mut Target(false));
+}
+
 /// `this` in the static blocks of a class is the class, and what they store in
 /// it is declared.
 fn set_in_blocks(c: &mut ast::ClassDecl) {

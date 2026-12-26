@@ -23,7 +23,7 @@ use std::fmt::Write as _;
 
 use swc_common::{Span, Spanned};
 use swc_ecma_ast as ast;
-use swc_ecma_visit::{Visit, VisitWith};
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
 use super::narrow::AssignedInside;
 use super::{Compiler, Func, Kind, R, Sig, Slot, Ty};
@@ -530,6 +530,39 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// `(...a) => f(...a)`, where a function with two parameters is expected,
+    /// as `(a0, a1) => f(a0, a1)`; `None` if `a` is used in another way.
+    fn passed_on(&self, e: &ast::Expr, f: usize) -> Option<ast::Expr> {
+        struct Spread<'n> {
+            name: &'n str,
+            by: Vec<ast::ExprOrSpread>,
+            others: bool,
+        }
+        impl VisitMut for Spread<'_> {
+            fn visit_mut_expr_or_spreads(&mut self, args: &mut Vec<ast::ExprOrSpread>) {
+                let spreads = |a: &ast::ExprOrSpread| a.spread.is_some() && matches!(&*a.expr, ast::Expr::Ident(i) if *i.sym == *self.name);
+                *args = std::mem::take(args).into_iter().flat_map(|a| if spreads(&a) { self.by.clone() } else { vec![a] }).collect();
+                args.visit_mut_children_with(self);
+            }
+            fn visit_mut_ident(&mut self, i: &mut ast::Ident) {
+                self.others |= *i.sym == *self.name;
+            }
+        }
+        let ast::Expr::Arrow(a) = e else { return None };
+        let Some(ast::Pat::Rest(r)) = a.params.last().filter(|_| a.type_params.is_none()) else { return None };
+        let (ast::Pat::Ident(name), None) = (&*r.arg, &r.type_ann) else { return None };
+        let sig = self.sig_of(f);
+        let given = sig.params.get(a.params.len() - 1..).filter(|_| !sig.rest)?;
+        let names: Vec<ast::Ident> = (0..given.len()).map(|i| ast::Ident::new_no_ctxt(format!("%p{i}_{}", r.span.lo.0).into(), r.span)).collect();
+        let by = names.iter().map(|n| super::records::arg(ast::Expr::Ident(n.clone()))).collect();
+        let mut spread = Spread { name: &name.id.sym, by, others: false };
+        let mut a = a.clone();
+        a.params.pop();
+        a.body.visit_mut_with(&mut spread);
+        a.params.extend(names.into_iter().map(|n| ast::Pat::Ident(n.into())));
+        (!spread.others).then_some(ast::Expr::Arrow(a))
+    }
+
     /// `(...a: [A, B]) => x` as `(a0: A, a1: B) => { const a: [A, B] = [a0, a1]; return x; }`.
     fn without_tuple(&self, e: &ast::Expr) -> R<Option<ast::Expr>> {
         let ast::Expr::Arrow(f) = e else { return Ok(None) };
@@ -571,6 +604,11 @@ impl<'a> Compiler<'a> {
     /// An arrow function or function expression, typed by its annotations
     /// or, where they are left out, by `hint`.
     pub(super) fn closure(&mut self, func: &mut Func, e: &ast::Expr, hint: Option<Ty>) -> R<Ty> {
+        if let (Some(Ty::Fn(f)), false) = (hint, self.in_javascript) {
+            if let Some(fixed) = self.passed_on(e, f) {
+                return self.closure(func, &fixed, hint);
+            }
+        }
         if let Some(Ty::Fn(f)) = hint {
             if let Some(fixed) = self.without_rest(e, f).or_else(|| self.with_rest(e, f)) {
                 return self.closure(func, &fixed, hint);

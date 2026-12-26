@@ -2986,6 +2986,7 @@ function __console_table(rows: unknown): void {
 
 // What the function of a tagged template takes first.
 type TemplateStringsArray = string[];
+type PropertyKey = string | number;
 interface ErrorOptions { cause?: unknown }
 
 // --- Records: `Record<string, V>` and `{ [k: string]: V }`.

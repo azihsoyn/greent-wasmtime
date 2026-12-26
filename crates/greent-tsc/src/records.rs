@@ -1045,8 +1045,20 @@ impl<'a> Compiler<'a> {
         if let Some(v) = self.record_value(of) {
             return Ok(v);
         }
-        let Ty::Obj(c) = of else { return self.err(t.span, "this type is not supported yet") };
         let names = self.literals(&t.index_type, 0);
+        if let (Ty::Union(u), false) = (of, names.is_empty()) {
+            // What any of them has there.
+            let mut picked = Vec::new();
+            for m in self.members(u) {
+                let Ty::Obj(c) = m else { return self.err(t.span, "this type is not supported yet") };
+                let fields = self.members_of(c, t.span)?;
+                picked.extend(fields.iter().filter(|m| names.iter().any(|n| n[1..] == *m.name)).map(|m| m.ty));
+            }
+            if !picked.is_empty() {
+                return Ok(self.union_of(picked));
+            }
+        }
+        let Ty::Obj(c) = of else { return self.err(t.span, "this type is not supported yet") };
         let fields = self.members_of(c, t.span)?;
         let picked: Vec<Ty> = fields.iter().filter(|m| names.is_empty() || names.iter().any(|n| n[1..] == *m.name)).map(|m| m.ty).collect();
         if picked.is_empty() {

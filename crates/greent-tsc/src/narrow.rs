@@ -10,6 +10,7 @@ use swc_common::Spanned;
 use swc_ecma_ast as ast;
 use swc_ecma_visit::{Visit, VisitWith};
 
+use super::nested::{direct, heads, Heads, Vars};
 use super::{strip, unions::{literal_test, typeof_test}, Compiler, Func, R, Ty};
 
 pub(super) type State = Vec<(String, Ty)>;
@@ -61,38 +62,48 @@ impl Visit for Assigned {
     }
 }
 
-/// The variables that functions in what it visits assign.
+/// The variables that functions in what it visits assign, without those that
+/// the functions declare themselves.
 #[derive(Default)]
 pub(super) struct AssignedInside {
     pub(super) vars: HashSet<String>,
+    /// What the functions, blocks and loops around declare; empty outside of
+    /// functions.
+    own: Vec<HashSet<String>>,
 }
 
 impl AssignedInside {
-    /// `own` are variables of the function itself, which hide others in all
-    /// of it.
-    fn inside<N: VisitWith<Assigned>>(&mut self, n: &N, own: &[String]) {
-        let mut a = Assigned::default();
-        n.visit_children_with(&mut a);
-        self.vars.extend(a.vars.into_iter().filter(|v| !own.contains(v)));
+    fn within(&mut self, own: HashSet<String>, n: &impl VisitWith<Self>) {
+        self.own.push(own);
+        n.visit_children_with(self);
+        self.own.pop();
+    }
+
+    /// The same for what only counts in a function.
+    fn block(&mut self, own: HashSet<String>, n: &impl VisitWith<Self>) {
+        if self.own.is_empty() { n.visit_children_with(self) } else { self.within(own, n) }
+    }
+
+    fn assigned(&mut self, name: &str) {
+        if !self.own.is_empty() && !self.own.iter().any(|o| o.contains(name)) {
+            self.vars.insert(name.into());
+        }
+    }
+
+    fn target(&mut self, e: &ast::Expr) {
+        if let ast::Expr::Ident(i) = strip(e) {
+            self.assigned(&i.sym);
+        }
     }
 }
 
-/// The parameters and the variables that the body declares outside any block.
-fn own_names<'p>(params: impl Iterator<Item = &'p ast::Pat>, body: &[ast::Stmt]) -> Vec<String> {
-    fn name(p: &ast::Pat) -> Option<String> {
-        match p {
-            ast::Pat::Ident(b) => Some(b.id.sym.to_string()),
-            ast::Pat::Assign(a) => name(&a.left),
-            _ => None,
-        }
-    }
-    let mut out: Vec<String> = params.filter_map(name).collect();
-    for s in body {
-        if let ast::Stmt::Decl(ast::Decl::Var(v)) = s {
-            out.extend(v.decls.iter().filter_map(|d| name(&d.name)));
-        }
-    }
-    out
+/// The parameters and the `var`s of a function.
+fn own_names<P: VisitWith<Heads>, B: VisitWith<Vars>>(params: &P, body: &B) -> HashSet<String> {
+    let mut vars = Vars::default();
+    body.visit_with(&mut vars);
+    let mut own = heads(params);
+    own.extend(vars.0 .0);
+    own
 }
 
 impl Visit for AssignedInside {
@@ -104,20 +115,77 @@ impl Visit for AssignedInside {
     }
 
     fn visit_function(&mut self, f: &ast::Function) {
-        let body = f.body.as_ref().map_or(&[][..], |b| &b.stmts[..]);
-        self.inside(f, &own_names(f.params.iter().map(|p| &p.pat), body));
+        self.within(own_names(&f.params, &f.body), f);
     }
 
     fn visit_arrow_expr(&mut self, a: &ast::ArrowExpr) {
-        let body = match &*a.body {
-            ast::ArrowFunctionBody::FunctionBody(b) => &b.stmts[..],
-            ast::ArrowFunctionBody::Expr(_) => &[][..],
-        };
-        self.inside(a, &own_names(a.params.iter(), body));
+        self.within(own_names(&a.params, &a.body), a);
     }
 
     fn visit_constructor(&mut self, c: &ast::Constructor) {
-        self.inside(c, &[]);
+        self.within(own_names(&c.params, &c.body), c);
+    }
+
+    // The statements of a function, or of a block.
+    fn visit_stmts(&mut self, s: &[ast::Stmt]) {
+        let own = direct(s);
+        if self.own.is_empty() {
+            s.iter().for_each(|s| s.visit_with(self));
+        } else {
+            self.own.push(own);
+            s.iter().for_each(|s| s.visit_with(self));
+            self.own.pop();
+        }
+    }
+
+    fn visit_for_stmt(&mut self, f: &ast::ForStmt) {
+        let own = match &f.init {
+            Some(ast::VarDeclOrExpr::VarDecl(v)) => v.decls.iter().flat_map(|d| heads(&d.name)).collect(),
+            _ => HashSet::new(),
+        };
+        self.block(own, f);
+    }
+
+    fn visit_for_of_stmt(&mut self, f: &ast::ForOfStmt) {
+        self.block(head_names(&f.left), f);
+    }
+
+    fn visit_for_in_stmt(&mut self, f: &ast::ForInStmt) {
+        self.block(head_names(&f.left), f);
+    }
+
+    fn visit_catch_clause(&mut self, c: &ast::CatchClause) {
+        self.block(heads(&c.param), c);
+    }
+
+    fn visit_for_head(&mut self, h: &ast::ForHead) {
+        if let ast::ForHead::Pat(p) = h {
+            heads(p).iter().for_each(|n| self.assigned(n));
+        }
+        h.visit_children_with(self);
+    }
+
+    fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+        match &a.left {
+            ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i)) => self.assigned(&i.id.sym),
+            ast::AssignTarget::Simple(ast::SimpleAssignTarget::Paren(p)) => self.target(&p.expr),
+            ast::AssignTarget::Pat(p) => heads(p).iter().for_each(|n| self.assigned(n)),
+            _ => {}
+        }
+        a.visit_children_with(self);
+    }
+
+    fn visit_update_expr(&mut self, u: &ast::UpdateExpr) {
+        self.target(&u.arg);
+        u.visit_children_with(self);
+    }
+}
+
+/// What the head of a `for` declares.
+fn head_names(h: &ast::ForHead) -> HashSet<String> {
+    match h {
+        ast::ForHead::VarDecl(v) => v.decls.iter().flat_map(|d| heads(&d.name)).collect(),
+        _ => HashSet::new(),
     }
 }
 
