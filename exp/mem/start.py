@@ -11,7 +11,7 @@ for what, args in {"version": ["--version"], "module": [M + "/module.wasm", "hel
     r = {v: [] for v in G}
     for v in G:
         subprocess.run([G[v], *args], check=True, capture_output=True)
-    for _ in range(300):
+    for _ in range(500):
         for v in random.sample(list(G), len(G)):
             t = time.perf_counter()
             subprocess.run([G[v], *args], check=True, stdout=subprocess.DEVNULL)

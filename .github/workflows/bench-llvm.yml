@@ -33,8 +33,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm]
-        n: [1, 2, 3, 4, 5, 6]
+        os: [ubuntu-24.04]
+        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -56,8 +56,6 @@ jobs:
           build main
           git apply "$GITHUB_WORKSPACE/exp/lazy-workers.patch"
           build lazy
-          build relr "-C link-arg=-Wl,-z,pack-relative-relocs"
-          build fixed "-C relocation-model=static"
           rustc -O --target wasm32-wasip1-threads ../exp/mem/threads.rs -o "$RUNNER_TEMP/threads.wasm"
           rustc -O --target wasm32-wasip2 ../exp/mem/mem.rs -o "$RUNNER_TEMP/mem.wasm"
           rustc -O --target wasm32-wasip1 ../exp/mem/mem.rs -o "$RUNNER_TEMP/module.wasm"
@@ -66,7 +64,8 @@ jobs:
         shell: bash
         run: |
           T="$RUNNER_TEMP"
-          python3 exp/mem/start.py "$T" "main=$T/b-main" "lazy=$T/b-lazy" "relr=$T/b-relr" "fixed=$T/b-fixed" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 exp/mem/start.py "$T" "main=$T/b-main" "lazy=$T/b-lazy" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ ${{ matrix.n }} = 1 ]; then python3 exp/mem/relocs.py "$T/b-lazy"; fi
 
   probe:
     if: inputs.mode == 'profile'
