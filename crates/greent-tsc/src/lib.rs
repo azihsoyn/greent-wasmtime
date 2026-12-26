@@ -33,6 +33,7 @@ use swc_common::{SourceMap, Span, Spanned, sync::Lrc};
 use swc_ecma_ast as ast;
 
 mod bigint;
+mod bits;
 mod by_name;
 mod captures;
 mod reflect;
@@ -1769,6 +1770,7 @@ impl<'a> Compiler<'a> {
             Ty::Union(_) => self.union_cond(func),
             // A string is true unless it is empty.
             Ty::Str => func.emit("struct.get $S 0\ni32.const 0\ni32.ne"),
+            Ty::Num | Ty::Opt if Self::was_i32(func) => {}
             Ty::Num | Ty::Opt => {
                 func.emit("f64.abs");
                 func.emit("f64.const 0");
@@ -2661,6 +2663,17 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// Whether `e` is an operation on bits, or one of several.
+    fn makes_bits(e: &ast::Expr) -> bool {
+        match strip(e) {
+            ast::Expr::Bin(b) => bitwise(b.op),
+            ast::Expr::Unary(u) => u.op == ast::UnaryOp::Tilde,
+            ast::Expr::Lit(ast::Lit::Num(_)) => true,
+            ast::Expr::Cond(c) => Self::makes_bits(&c.cons) && Self::makes_bits(&c.alt),
+            _ => false,
+        }
+    }
+
     /// `e` converted with ToInt32, as an i32 on the stack.
     fn operand32(&mut self, func: &mut Func, e: &ast::Expr) -> R<()> {
         if let Some(v) = self.const_value(func, e) {
@@ -2677,6 +2690,22 @@ impl<'a> Compiler<'a> {
             ast::Expr::Unary(u) if u.op == ast::UnaryOp::Tilde && (!self.has_bigints(func) || self.only_numbers(func, e)) => {
                 self.operand32(func, &u.arg)?;
                 func.emit("i32.const -1\ni32.xor");
+                Ok(())
+            }
+            ast::Expr::Cond(c) if Self::makes_bits(&c.cons) && Self::makes_bits(&c.alt) => {
+                self.cond(func, &c.test)?;
+                func.emit("if (result i32)");
+                let before = func.narrow.clone();
+                func.narrow_to(self.narrowings(func, &c.test, false));
+                self.operand32(func, &c.cons)?;
+                func.narrow.clone_from(&before);
+                func.narrow_to(self.narrowings(func, &c.test, true));
+                func.emit("else");
+                self.operand32(func, &c.alt)?;
+                func.narrow = before;
+                self.forget_assigned(func, &c.cons);
+                self.forget_assigned(func, &c.alt);
+                func.emit("end");
                 Ok(())
             }
             // Half of a number's bits.
@@ -2709,10 +2738,15 @@ impl<'a> Compiler<'a> {
             }
             Ty::Int => Ok(()),
             Ty::Num | Ty::Opt => {
-                let (x, i) = (func.temp(Ty::Num), func.temp(Ty::Int));
+                if Self::was_i32(func) {
+                    return Ok(());
+                }
+                // The low half of an i64 is right below 2^63, also for what
+                // `>>>` gives.
+                let x = func.temp(Ty::Num);
                 func.emit(&format!(
-                    "local.tee {x}\ni32.trunc_sat_f64_s\nlocal.tee {i}\nf64.convert_i32_s\nlocal.get {x}\nf64.eq\n\
-                     if (result i32)\nlocal.get {i}\nelse\nlocal.get {x}\ncall $rt_toint32\nend"
+                    "local.tee {x}\nf64.abs\nf64.const 0x1p63\nf64.lt\n\
+                     if (result i32)\nlocal.get {x}\ni64.trunc_sat_f64_s\ni32.wrap_i64\nelse\nlocal.get {x}\ncall $rt_toint32\nend"
                 ));
                 Ok(())
             }
@@ -2721,6 +2755,14 @@ impl<'a> Compiler<'a> {
                 format!("bitwise operators take numbers, not {}", self.tn(t)),
             ),
         }
+    }
+
+    /// Takes back the conversion of an i32 to the number on the stack, if
+    /// that is the last thing in the code.
+    fn was_i32(func: &mut Func) -> bool {
+        let Some(n) = ["f64.convert_i32_s\n", "f64.convert_i32_u\n"].iter().find_map(|c| func.code.strip_suffix(c)).map(str::len) else { return false };
+        func.code.truncate(n);
+        true
     }
 
     /// The i32 result of a bitwise operator as a number; `unsigned` for `>>>`.

@@ -645,6 +645,9 @@ impl Joiner<'_> {
     }
 
     fn finish(mut self, orders: &[Vec<usize>]) -> R<Joined> {
+        if !self.bigints.borrow().any {
+            self.files.iter_mut().filter(|f| !f.built_in).for_each(|f| f.stmts.visit_mut_with(&mut super::bits::Functions));
+        }
         // What each file's names mean, for those that are not its own locals.
         let mut meanings = Vec::new();
         let mut used = Vec::new();
