@@ -1485,6 +1485,7 @@ impl<'a> Compiler<'a> {
                         continue;
                     }
                     let mut stored = Ty::Void;
+                    let mut group = false;
                     let ty = match &d.init {
                         Some(init) => {
                             // An int32 is kept as an i32 in functions of every kind.
@@ -1493,7 +1494,12 @@ impl<'a> Compiler<'a> {
                                 self.operand32(func, init)?;
                                 Ty::Int
                             } else {
-                                let missing = func.tested.missing(&name);
+                                let mut missing = func.tested.missing(&name);
+                                // A group that took no part is missed where it is used.
+                                group = missing == records::Missing::Trap && ann.is_none() && self.is_group(func, init)?;
+                                if group {
+                                    missing = records::Missing::Undefined;
+                                }
                                 self.init(func, init, ann, missing)?
                             };
                             stored = got;
@@ -1517,6 +1523,9 @@ impl<'a> Compiler<'a> {
                     if d.init.is_some() {
                         let name = ast::Expr::Ident(ast::Ident::new_no_ctxt(name.into(), d.span));
                         self.narrow_assigned(func, &name, stored);
+                        if let Some(key) = group.then(|| self.var_key(func, name.as_ident().map_or("", |i| &i.sym))).flatten() {
+                            func.narrow_to(vec![(key.0, Ty::Str)]);
+                        }
                     }
                 }
             }
@@ -2540,6 +2549,7 @@ impl<'a> Compiler<'a> {
                 let ty = self.type_aside(func, &c.alt)?;
                 Some(self.non_nullish_undefined(ty)).filter(|t| !self.is_unknown(*t) && *t != Ty::Undef)
             }
+            _ if hint.is_none() => self.both_literals(func, (&c.cons, &narrow_yes), (&c.alt, &narrow_no))?,
             _ => hint,
         };
         // The result type is known once both arms are compiled.
@@ -2613,6 +2623,9 @@ impl<'a> Compiler<'a> {
                 func.emit(&format!("ref.cast {}", self.wt(want)));
                 Ok(want)
             }
+            // `Object.entries(o) as [Name, V][]`: elements that differ only in
+            // the strings that they may hold.
+            (Ty::Arr(w), Ty::Arr(g)) if self.same_fields(self.elem(w), self.elem(g)) => Ok(got),
             // `xs.map(f) as [number, number]`: a tuple of the elements.
             (Ty::Obj(c), Ty::Arr(_)) if self.is_tuple(c) => {
                 let from = format!("%list{}", func.label_ids);
@@ -2696,6 +2709,17 @@ impl<'a> Compiler<'a> {
 
     /// `left op right` for an arithmetic `op`, with `left` (of type `l`)
     /// already on the stack.
+    /// Takes a value of a union that has numbers as the number that it is.
+    fn number_in(&self, func: &mut Func, ty: Ty) -> Ty {
+        match ty {
+            Ty::Union(u) if self.members(u).contains(&Ty::Num) && !self.members(u).iter().any(|t| self.is_bigint(*t) || t.nullish()) => {
+                self.from_union(func, Ty::Num);
+                Ty::Num
+            }
+            ty => ty,
+        }
+    }
+
     fn arith(
         &mut self,
         func: &mut Func,
@@ -2744,6 +2768,13 @@ impl<'a> Compiler<'a> {
         if op != B::Add {
             l = self.date_time(l, &mut func.code);
             r = self.date_time(r, &mut code);
+        }
+        if op != B::Add && !self.in_javascript {
+            // `o[k] * 2`, where TypeScript knows that `o[k]` is a number.
+            l = self.number_in(func, l);
+            let before = std::mem::replace(&mut func.code, code);
+            r = self.number_in(func, r);
+            code = std::mem::replace(&mut func.code, before);
         }
         if !(l.numeric() && r.numeric()) {
             return self.err(
@@ -3363,8 +3394,11 @@ impl<'a> Compiler<'a> {
                             func.emit("global.get $undef");
                             return Ok(Ty::Undef);
                         }
+                    }
+                    if self.is_tuple(t) || self.library_class(Ty::Obj(t), "RegExpMatchArray").is_some() {
                         let prop = ast::MemberProp::Computed(ast::ComputedPropName { span: c.span, expr: at.clone() });
-                        return self.expr(func, &ast::Expr::Member(ast::MemberExpr { span: c.span, obj: of.expr.clone(), prop }));
+                        let read = ast::Expr::Member(ast::MemberExpr { span: c.span, obj: of.expr.clone(), prop });
+                        return self.expr_missing(func, &read, records::Missing::Undefined);
                     }
                 }
             }

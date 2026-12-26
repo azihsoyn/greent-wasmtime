@@ -235,12 +235,15 @@ impl<'a> Compiler<'a> {
             ) => {
                 let mut members = Vec::new();
                 for t in &u.types {
+                    if self.has_never(t) {
+                        continue;
+                    }
                     match self.ty(t)? {
                         Ty::Void => members.push(Ty::Undef),
                         ty => members.push(ty),
                     }
                 }
-                Ok(self.union_of(members))
+                Ok(if members.is_empty() { Ty::Void } else { self.union_of(members) })
             }
             ast::TsType::TsTypeLit(l) => self.type_lit(l),
             ast::TsType::TsTupleType(t) => self.tuple(t),
@@ -368,6 +371,22 @@ impl<'a> Compiler<'a> {
                         };
                         if p.is_static {
                             return self.err(p.span, "static fields are not supported yet");
+                        }
+                        // `readonly kind = "a"` for the parent's `kind: string`:
+                        // the same field, which gets another value.
+                        let old = self.classes[id].parent.and_then(|k| self.classes[k].fields.iter().find(|(f, _)| *f == *key.sym)).map(|f| f.1);
+                        if let (Some(old), true) = (old, p.value.is_some() || p.declare) {
+                            let new = match &p.type_ann {
+                                Some(t) => self.ty(&t.type_ann)?,
+                                None => old,
+                            };
+                            if new == old || (new.numeric() && old.numeric()) || self.assignable(old, new) {
+                                if let Some(t) = &p.type_ann {
+                                    let literals = self.literals(&t.type_ann, 0);
+                                    self.classes[id].literals.insert(key.sym.to_string(), literals);
+                                }
+                                continue;
+                            }
                         }
                         let mut ty = match (&p.type_ann, &p.value) {
                             (Some(t), _) => self.ty(&t.type_ann)?,

@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use swc_common::{Span, Spanned};
+use swc_common::{EqIgnoreSpan, Span, Spanned};
 use swc_ecma_ast as ast;
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
@@ -136,6 +136,47 @@ pub(super) fn reflect(e: &mut ast::Expr) {
 }
 
 /// The type that an initializer shows by itself.
+fn shown_binary(b: &ast::BinExpr) -> Option<ast::TsType> {
+    use ast::{BinaryOp as B, TsKeywordTypeKind as K};
+    let is = |e: &ast::Expr, kind: K| matches!(shown_type(e), Some(ast::TsType::TsKeywordType(k)) if k.kind == kind);
+    let (l, r) = (&*b.left, &*b.right);
+    let kind = match b.op {
+        B::Lt | B::LtEq | B::Gt | B::GtEq | B::EqEq | B::EqEqEq | B::NotEq | B::NotEqEq | B::In | B::InstanceOf => K::TsBooleanKeyword,
+        B::Add if is(l, K::TsStringKeyword) || is(r, K::TsStringKeyword) => K::TsStringKeyword,
+        B::Add if is(l, K::TsNumberKeyword) && is(r, K::TsNumberKeyword) => K::TsNumberKeyword,
+        // The other is no bigint then.
+        B::Sub | B::Mul | B::Div | B::Mod | B::Exp | B::BitAnd | B::BitOr | B::BitXor | B::LShift | B::RShift | B::ZeroFillRShift
+            if is(l, K::TsNumberKeyword) || is(r, K::TsNumberKeyword) =>
+        {
+            K::TsNumberKeyword
+        }
+        B::LogicalOr | B::LogicalAnd | B::NullishCoalescing => return shown_type(l).filter(|t| shown_type(r).is_some_and(|u| u.eq_ignore_span(t))),
+        _ => return None,
+    };
+    Some(keyword(kind, b.span))
+}
+
+/// The type of what a call of a function of the language gives, by its name.
+fn shown_call(c: &ast::CallExpr) -> Option<ast::TsKeywordTypeKind> {
+    use ast::TsKeywordTypeKind as K;
+    let ast::Callee::Expr(f) = &c.callee else { return None };
+    match &**f {
+        ast::Expr::Ident(i) => match &*i.sym {
+            "Number" | "parseInt" | "parseFloat" => Some(K::TsNumberKeyword),
+            "String" => Some(K::TsStringKeyword),
+            "Boolean" => Some(K::TsBooleanKeyword),
+            _ => None,
+        },
+        ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) => match (&**obj, &*p.sym) {
+            (ast::Expr::Ident(o), _) if &*o.sym == "Math" => Some(K::TsNumberKeyword),
+            (ast::Expr::Ident(o), "now") if matches!(&*o.sym, "Date" | "performance") => Some(K::TsNumberKeyword),
+            (_, "toUpperCase" | "toLowerCase" | "toFixed") => Some(K::TsStringKeyword),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 pub(super) fn shown_type(e: &ast::Expr) -> Option<ast::TsType> {
     use ast::TsKeywordTypeKind as K;
     let span = e.span();
@@ -149,6 +190,10 @@ pub(super) fn shown_type(e: &ast::Expr) -> Option<ast::TsType> {
             _ => None,
         },
         ast::Expr::Paren(p) => shown_type(&p.expr),
+        ast::Expr::Bin(b) => shown_binary(b),
+        ast::Expr::Cond(c) => shown_type(&c.cons).filter(|t| shown_type(&c.alt).is_some_and(|u| u.eq_ignore_span(t))),
+        ast::Expr::Member(m) if matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "length") => Some(keyword(K::TsNumberKeyword, span)),
+        ast::Expr::Call(c) if shown_call(c).is_some() => shown_call(c).map(|k| keyword(k, span)),
         // `NodeJS.Timeout`.
         ast::Expr::Call(c) => {
             let ast::Callee::Expr(f) = &c.callee else { return None };

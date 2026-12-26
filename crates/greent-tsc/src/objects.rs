@@ -138,6 +138,14 @@ impl<'a> Compiler<'a> {
         matches!(&self.classes[c].object, Some(Object::Shape(m)) if tuple_members(m))
     }
 
+    /// Whether two object types have the same fields of the same types.
+    pub(super) fn same_fields(&self, a: Ty, b: Ty) -> bool {
+        let (Ty::Obj(a), Ty::Obj(b)) = (a, b) else { return false };
+        let shape = |c: usize| matches!(self.classes[c].object, Some(Object::Shape(_)));
+        let (x, y) = (&self.classes[a].fields, &self.classes[b].fields);
+        shape(a) && shape(b) && x.len() == y.len() && x.iter().zip(y).all(|(x, y)| x.0 == y.0 && (x.1 == y.1 || (x.1.numeric() && y.1.numeric())))
+    }
+
     /// `[a, b]` as an instance of tuple type `c`.
     pub(super) fn tuple_lit(&mut self, func: &mut Func, a: &ast::ArrayLit, c: usize) -> R<Ty> {
         let mut props = Vec::new();
@@ -193,6 +201,22 @@ impl<'a> Compiler<'a> {
         self.add_class(name, shown, self.no_class, generic);
         let c = self.classes.last_mut().expect("added above");
         (c.object, c.env) = (Some(object), env);
+    }
+
+    /// Whether nothing can have type `t`: `{ ok: true; value: T }` with `never`
+    /// for `T`.
+    pub(super) fn has_never(&self, t: &ast::TsType) -> bool {
+        let ast::TsType::TsTypeLit(l) = super::strip_ts(t) else { return false };
+        l.members.iter().any(|m| {
+            let ast::TsTypeElement::TsPropertySignature(ast::TsPropertySignature { type_ann: Some(t), optional: false, .. }) = m else { return false };
+            match super::strip_ts(&t.type_ann) {
+                ast::TsType::TsKeywordType(k) => k.kind == ast::TsKeywordTypeKind::TsNeverKeyword,
+                ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::Ident(i), type_params: None, .. }) => {
+                    self.type_env.borrow().last().is_some_and(|e| e.get(&*i.sym) == Some(&Ty::Void))
+                }
+                _ => false,
+            }
+        })
     }
 
     /// The type a type alias stands for, with the type arguments `ta`.
@@ -989,6 +1013,8 @@ impl<'a> Compiler<'a> {
     pub(super) fn object_lit(&mut self, func: &mut Func, o: &ast::ObjectLit, hint: Option<Ty>) -> R<Ty> {
         let own = own_iterator(o);
         let o = own.as_ref().unwrap_or(o);
+        let spreads = self.spreads(func, o)?;
+        let o = spreads.as_ref().unwrap_or(o);
         let id = match hint {
             // One with getters that the type does not write as such has a type
             // of its own, which can be taken as the other.
@@ -1234,6 +1260,56 @@ impl<'a> Compiler<'a> {
             Ty::Union(u) => self.union_of(self.members(u).into_iter().filter(|m| *m != Ty::Undef).collect()),
             _ => ty,
         }
+    }
+
+    /// The type of `c ? { a: 1 } : {}`: as in TypeScript, an `a` that need not
+    /// be there. `None` unless one of the literals has all fields of the other.
+    pub(super) fn both_literals(&mut self, func: &mut Func, (a, yes): (&ast::Expr, &super::narrow::State), (b, no): (&ast::Expr, &super::narrow::State)) -> R<Option<Ty>> {
+        if self.in_javascript || !matches!((strip(a), strip(b)), (ast::Expr::Object(_), ast::Expr::Object(_))) {
+            return Ok(None);
+        }
+        let before = func.narrow.clone();
+        func.narrow_to(yes.clone());
+        let x = self.type_aside(func, a);
+        func.narrow = before.clone();
+        func.narrow_to(no.clone());
+        let y = self.type_aside(func, b);
+        func.narrow = before;
+        let (Ty::Obj(x), Ty::Obj(y)) = (x?, y?) else { return Ok(None) };
+        let (many, few) = if self.classes[x].fields.len() > self.classes[y].fields.len() { (x, y) } else { (y, x) };
+        let plain = |c: usize| matches!(self.classes[c].object, Some(Object::Shape(_)));
+        let own = |f: &(String, Ty)| f.0.starts_with("get.") || f.0.starts_with("set.");
+        if !plain(x) || !plain(y) || self.classes[many].fields.len() == self.classes[few].fields.len() || self.classes[many].fields.iter().any(own) {
+            return Ok(None);
+        }
+        if self.classes[few].fields.iter().any(|f| self.field(many, &f.0).is_none()) {
+            return Ok(None);
+        }
+        let wide = |t: Ty| if t == Ty::Int { Ty::Num } else { t };
+        let member = |(name, ty): &(String, Ty)| {
+            let other = self.field(few, name).map_or(Ty::Undef, |f| wide(f.1));
+            Member { name: name.clone(), ty: self.union_of(vec![wide(*ty), other]), literals: Vec::new() }
+        };
+        let members = self.classes[many].fields.iter().map(member).collect();
+        self.shape(a.span(), members).map(Some)
+    }
+
+    /// `{ ...o }` for an `o` that can be `undefined`, as `{ ...(o ? { ...o } : {}) }`.
+    fn spreads(&mut self, func: &mut Func, o: &ast::ObjectLit) -> R<Option<ast::ObjectLit>> {
+        let mut new = None;
+        for (i, p) in o.props.iter().enumerate() {
+            let ast::PropOrSpread::Spread(s) = p else { continue };
+            if self.in_javascript || !matches!(strip(&s.expr), ast::Expr::Ident(_) | ast::Expr::Member(_)) {
+                continue;
+            }
+            let ty = self.type_aside(func, &s.expr)?;
+            let one = matches!((ty, self.non_nullish(ty)), (Ty::Union(_), t @ Ty::Obj(_)) if self.record_value(t).is_none());
+            if one {
+                let to: &mut ast::ObjectLit = new.get_or_insert_with(|| o.clone());
+                to.props[i] = super::pairs::if_so(s, &s.expr, &s.expr);
+            }
+        }
+        Ok(new)
     }
 
     /// The fields that an object literal without an expected type has.

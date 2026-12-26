@@ -104,10 +104,8 @@ pub(super) struct Tested {
 
 impl Tested {
     pub(super) fn missing(&self, name: &str) -> Missing {
-        if self.nullish.contains(name) {
+        if self.nullish.contains(name) || self.truthy.contains(name) {
             Missing::Undefined
-        } else if self.truthy.contains(name) {
-            Missing::Key
         } else {
             Missing::Trap
         }
@@ -332,6 +330,9 @@ impl<'a> Compiler<'a> {
         if !matches!(m.prop, ast::MemberProp::Computed(_) | ast::MemberProp::Ident(_)) {
             return Ok(None);
         }
+        if let Some(c) = self.by_key(func, m)? {
+            return self.store_by_key(func, m, c, op, right, keep).map(Some);
+        }
         if !self.any_record() || own_field(&m.prop) {
             return Ok(None);
         }
@@ -362,6 +363,86 @@ impl<'a> Compiler<'a> {
         r
     }
 
+    /// The class of `o` in `o[k]` in TypeScript, where `k` is a string that is
+    /// not known here, and `o` no record.
+    fn by_key(&mut self, func: &mut Func, m: &ast::MemberExpr) -> R<Option<usize>> {
+        let ast::MemberProp::Computed(k) = &m.prop else { return Ok(None) };
+        if self.in_javascript || func.name.starts_with("__") || matches!(strip(&k.expr), ast::Expr::Lit(_)) || !self.has_strings(func, &k.expr)? {
+            return Ok(None);
+        }
+        let of = self.type_aside(func, &m.obj)?;
+        Ok(match of {
+            Ty::Obj(c) if self.record_value(of).is_none() && !self.is_tuple(c) && !self.classes[c].fields.is_empty() => Some(c),
+            _ => None,
+        })
+    }
+
+    fn has_strings(&mut self, func: &mut Func, e: &ast::Expr) -> R<bool> {
+        Ok(self.type_aside(func, e)? == Ty::Str)
+    }
+
+    /// `o[k] = v`, or with an operator, for an object of class `c`: a store in
+    /// the field that has the name, compiled for each one.
+    fn store_by_key(&mut self, func: &mut Func, m: &ast::MemberExpr, c: usize, op: Option<ast::BinaryOp>, right: &ast::Expr, keep: bool) -> R<Ty> {
+        let span = m.span;
+        let wide = |t: Ty| if t == Ty::Int { Ty::Num } else { t };
+        let fields: Vec<(String, Ty)> = self.classes[c].fields.iter().map(|f| (f.0.clone(), wide(f.1))).collect();
+        let all = self.union_of(fields.iter().map(|f| f.1).collect());
+        self.bound(func, m, |this, func, of, key| {
+            let hint = op.is_none().then_some(all);
+            let got = wide(this.expr_hint(func, right, hint)?);
+            let n = func.label_ids;
+            func.label_ids += 1;
+            let (name, part) = (format!("%v{n}"), format!("%p{n}"));
+            this.bind_local(func, &name, got);
+            let result = keep.then(|| func.temp(all));
+            for (field, ty) in &fields {
+                let test = ast::BinExpr { span, op: ast::BinaryOp::EqEqEq, left: Box::new(key.clone()), right: Box::new(text(field, span)) };
+                this.cond(func, &ast::Expr::Bin(test))?;
+                func.emit("if");
+                let place = ast::MemberExpr { span, obj: Box::new(of.clone()), prop: ast::MemberProp::Ident(ast::IdentName::new(field.as_str().into(), span)) };
+                // The program says that the value is one for the field it names.
+                let given = match got {
+                    Ty::Union(u) if op.is_none() && !this.assignable(*ty, got) && this.members(u).contains(ty) => *ty,
+                    _ => got,
+                };
+                let before = func.code.len();
+                func.scopes.push(HashMap::new());
+                let done = this.expr(func, &ident(&name, span)).and_then(|_| {
+                    if given != got {
+                        this.from_union(func, given);
+                    }
+                    this.bind_local(func, &part, given);
+                    let value = match op {
+                        None => ident(&part, span),
+                        Some(op) => ast::Expr::Bin(ast::BinExpr { span, op, left: Box::new(ast::Expr::Member(place.clone())), right: Box::new(ident(&part, span)) }),
+                    };
+                    let left = ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(place.clone()));
+                    let store = ast::AssignExpr { span, op: ast::AssignOp::Assign, left, right: Box::new(value) };
+                    this.assign(func, &store, false)?;
+                    if let Some(result) = &result {
+                        let now = this.expr(func, &ast::Expr::Member(place.clone()))?;
+                        this.coerce(func, span, all, now)?;
+                        func.emit(&format!("local.set {result}"));
+                    }
+                    Ok(())
+                });
+                func.scopes.pop();
+                if done.is_err() {
+                    // So `k` is not the name of this one.
+                    func.code.truncate(before);
+                    func.emit("unreachable");
+                }
+                func.emit("else");
+            }
+            func.emit("unreachable");
+            fields.iter().for_each(|_| func.emit("end"));
+            let Some(result) = result else { return Ok(Ty::Void) };
+            func.emit(&format!("local.get {result}"));
+            Ok(all)
+        })
+    }
+
     /// `r[key]++` and the like.
     pub(super) fn record_update(&mut self, func: &mut Func, m: &ast::MemberExpr, u: &ast::UpdateExpr, keep: bool) -> R<Option<Ty>> {
         let op = if u.op == ast::UpdateOp::PlusPlus { ast::BinaryOp::Add } else { ast::BinaryOp::Sub };
@@ -369,11 +450,12 @@ impl<'a> Compiler<'a> {
         if u.prefix || !keep {
             return self.record_assign(func, m, Some(op), &one, keep);
         }
-        if !self.any_record() {
+        let keyed = self.by_key(func, m)?.is_some();
+        if !self.any_record() && !keyed {
             return Ok(None);
         }
         let of = self.type_aside(func, &m.obj)?;
-        if self.record_value(of).is_none() {
+        if self.record_value(of).is_none() && !keyed {
             return Ok(None);
         }
         self.bound(func, m, |this, func, of, key| {
@@ -696,6 +778,17 @@ impl<'a> Compiler<'a> {
             let ty = self.expr(func, &m.obj)?;
             if let (Some(_), Some(key)) = (self.record_value(ty), key_of(&m.prop, m.span)) {
                 return self.accessor(func, u.span, ty, "__remove", vec![arg(key)]);
+            }
+            // `delete o.x`, where `x` need not be there.
+            if let (Ty::Obj(c), ast::MemberProp::Ident(p), false) = (ty, &m.prop, self.in_javascript) {
+                if self.field(c, &p.sym).is_some_and(|f| self.takes_undefined(f.1)) {
+                    func.emit("drop");
+                    let left = ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m.clone()));
+                    let right = Box::new(ident("undefined", m.span));
+                    self.assign(func, &ast::AssignExpr { span: u.span, op: ast::AssignOp::Assign, left, right }, false)?;
+                    func.emit("i32.const 1");
+                    return Ok(Ty::Bool);
+                }
             }
             if let (true, Some(key)) = (self.is_unknown(ty) || self.loose_arrays(func), key_of(&m.prop, m.span)) {
                 let unknown = self.unknown();
@@ -1034,6 +1127,11 @@ impl<'a> Compiler<'a> {
             ("Record", [_, v]) => self.record(span, self.ty(v)?),
             ("NonNullable", [t]) => Ok(self.non_nullish(self.ty(t)?)),
             ("Partial" | "Required", [t]) => {
+                // A read of a record gives `undefined` where there is nothing.
+                let of = self.ty(t)?;
+                if self.record_value(of).is_some() {
+                    return Ok(of);
+                }
                 let mut all = fields(t)?;
                 for m in &mut all {
                     if name == "Partial" {

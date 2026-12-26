@@ -1845,3 +1845,10 @@ fn ts_gaps_3_match_node() {
 fn ts_gaps_4_match_node() {
     run("ts-gaps-4");
 }
+
+/// `Result<T, never>`, generic functions in functions, stores by a key that is
+/// not known, spreads and groups that may not be there.
+#[test]
+fn ts_gaps_5_match_node() {
+    run("ts-gaps-5");
+}

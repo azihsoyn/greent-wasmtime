@@ -89,7 +89,31 @@ fn if_there(s: &mut ast::Stmt) {
     *s = ast::Stmt::Block(ast::BlockStmt { span, stmts: vec![list, when], ..Default::default() });
 }
 
+/// `...(test ? { ...of } : {})`
+pub(super) fn if_so(s: &ast::SpreadElement, test: &ast::Expr, of: &ast::Expr) -> ast::PropOrSpread {
+    let span = s.dot3_token;
+    let object = |props| Box::new(ast::Expr::Object(ast::ObjectLit { span, props }));
+    let cons = match super::strip(of) {
+        of @ ast::Expr::Object(_) => Box::new(of.clone()),
+        of => object(vec![ast::PropOrSpread::Spread(ast::SpreadElement { dot3_token: span, expr: Box::new(of.clone()) })]),
+    };
+    let expr = Box::new(ast::Expr::Cond(ast::CondExpr { span, test: Box::new(test.clone()), cons, alt: object(Vec::new()) }));
+    ast::PropOrSpread::Spread(ast::SpreadElement { dot3_token: span, expr })
+}
+
 impl VisitMut for Pairs {
+    /// `{ ...(a && { b }) }`: what is false has no fields.
+    fn visit_mut_object_lit(&mut self, o: &mut ast::ObjectLit) {
+        o.visit_mut_children_with(self);
+        for p in &mut o.props {
+            let ast::PropOrSpread::Spread(s) = p else { continue };
+            let ast::Expr::Bin(b) = super::strip(&s.expr) else { continue };
+            if b.op == ast::BinaryOp::LogicalAnd {
+                *p = if_so(s, &b.left, &b.right);
+            }
+        }
+    }
+
     fn visit_mut_stmt(&mut self, s: &mut ast::Stmt) {
         s.visit_mut_children_with(self);
         if_there(s);
