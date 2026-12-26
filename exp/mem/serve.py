@@ -6,15 +6,15 @@ servers = dict(s.split("=", 1) for s in servers)
 SECS = 6
 TICK = os.sysconf("SC_CLK_TCK")
 def unit(s):
-    n, u = re.match(r"([\d.]+)(us|ms|s)", s).groups()
-    return float(n) * {"us": 1e-3, "ms": 1, "s": 1e3}[u]
+    n, u = re.match(r"([\d.]+)(us|ms|s|m)", s).groups()
+    return float(n) * {"us": 1e-3, "ms": 1, "s": 1e3, "m": 6e4}[u]
 def wrk(path, conns, secs=SECS):
     return subprocess.Popen(["taskset", "-c", "3", "wrk", "-t1", f"-c{conns}", f"-d{secs}s", "--latency", f"http://127.0.0.1:{PORT}{path}"], stdout=subprocess.PIPE, text=True)
 def result(p):
     out = p.communicate()[0]
     if "Non-2xx" in out or "Socket errors" in out:
         print("ERRORS", out)
-    q = lambda n: unit(re.search(rf"{n}%\s+(\S+)", out)[1])
+    q = lambda n: unit(re.search(rf"^ +{n}%\s+(\S+)$", out, re.M)[1])
     return float(re.search(r"Requests/sec:\s+([\d.]+)", out)[1]), q(50), q(99)
 def cpu(pid):
     f = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
