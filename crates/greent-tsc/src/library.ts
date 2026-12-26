@@ -2416,6 +2416,7 @@ class __Inspector {
     let open = "{", close = "}", base = "", isArray = false, numbers = true, more = false;
     if (name === "RegExp") return __ownText(x) ?? "";
     if (name === "Date") return __text(__ownJson(x) ?? "Invalid Date");
+    //%u if (x instanceof URL || x instanceof URLSearchParams) return this.url(x, level);
     if (name === "RegExpMatchArray") {
       const groups = __valueAt(x, 0), index = __valueAt(x, 1), n = __size(groups);
       if (level > this.most) return "[Array]";
@@ -2536,6 +2537,16 @@ class __Inspector {
     return this.joined(isArray && out.length > 6 ? this.grouped(out, more, numbers) : out, out.length, base, open, close, level);
   }
 
+  //%u url(x: unknown, level: number): string {
+  //%u   const name = x instanceof URL ? "URL" : "URLSearchParams", out: string[] = [];
+  //%u   if (level > this.most) return x instanceof URL ? "URL {}" : "[Object]";
+  //%u   this.depth = level;
+  //%u   this.indent += 2;
+  //%u   if (x instanceof URL) for (const p of __showUrl(x)) out.push(p[0] + ": " + this.value(p[1], level + 1));
+  //%u   if (x instanceof URLSearchParams) for (const p of x) out.push(this.quoted(p[0]) + " => " + this.quoted(p[1]));
+  //%u   this.indent -= 2;
+  //%u   return out.length === 0 ? name + " {}" : this.joined(out, out.length, "", name + " {", "}", level);
+  //%u }
   rest(n: number): string { return "... " + n + " more item" + (n > 1 ? "s" : ""); }
 
   isError(x: unknown): boolean { return x instanceof Error; }

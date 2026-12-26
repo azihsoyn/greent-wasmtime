@@ -1,0 +1,19 @@
+URL {
+  href: 'http://h.i/a?b=1',
+  origin: 'http://h.i',
+  protocol: 'http:',
+  username: '',
+  password: '',
+  host: 'h.i',
+  hostname: 'h.i',
+  port: '',
+  pathname: '/a',
+  search: '?b=1',
+  searchParams: URLSearchParams { 'b' => '1' },
+  hash: ''
+} [] true b=1 URL
+TypeError Invalid URL ERR_INVALID_URL nope
+h.i /a { b: '1' }
+http://a/?q=x+y&n=3&t=true
+a=1&b=1%2C2 [ [ 'a', '1' ], [ 'b', '1,2' ] ] true
+http://a/v1/users?id=1

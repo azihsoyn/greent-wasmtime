@@ -672,6 +672,13 @@ fn date_matches_node() {
     run("date");
 }
 
+/// `URL`, `URLSearchParams` and `node:url`.
+#[test]
+fn urls_match_node() {
+    run("url");
+    run_file("js-url", "js");
+}
+
 /// Calls that never return, as a part of an expression.
 #[test]
 fn never_matches_node() {
