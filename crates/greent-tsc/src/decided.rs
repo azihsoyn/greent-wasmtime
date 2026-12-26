@@ -9,13 +9,13 @@ use super::objects::Object;
 use super::{strip, Compiler, Func, Ty};
 
 /// Whether `e` only compares variables and literals.
-fn quiet(e: &ast::Expr) -> bool {
+pub(super) fn quiet(e: &ast::Expr) -> bool {
     match strip(e) {
         ast::Expr::Ident(_) | ast::Expr::Lit(_) => true,
         ast::Expr::Unary(u) => matches!(u.op, ast::UnaryOp::Bang | ast::UnaryOp::TypeOf) && quiet(&u.arg),
         ast::Expr::Bin(b) => {
             use ast::BinaryOp as B;
-            matches!(b.op, B::EqEqEq | B::NotEqEq | B::EqEq | B::NotEq | B::LogicalAnd | B::LogicalOr | B::InstanceOf) && quiet(&b.left) && quiet(&b.right)
+            matches!(b.op, B::EqEqEq | B::NotEqEq | B::EqEq | B::NotEq | B::LogicalAnd | B::LogicalOr | B::InstanceOf | B::Lt | B::LtEq | B::Gt | B::GtEq) && quiet(&b.left) && quiet(&b.right)
         }
         _ => false,
     }

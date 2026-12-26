@@ -1,0 +1,1 @@
+interface S { w: number | "auto" | "none" } const g = (s: S) => { if (s.w === "auto" || s.w === "none") return -1; return s.w + 1; }; console.log(g({ w: 1 }), g({ w: "none" })); const h = ({ w }: S) => { switch (w) { case "auto": case "none": return w.length; default: return w * 2; } }; console.log(h({ w: "auto" }), h({ w: 8 }));

@@ -239,7 +239,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// `path` where `so_far` holds on top of what `func` knows.
-    fn path_after(&self, func: &Func, so_far: &[(String, Ty)], e: &ast::Expr) -> Option<(String, Ty)> {
+    pub(super) fn path_after(&self, func: &Func, so_far: &[(String, Ty)], e: &ast::Expr) -> Option<(String, Ty)> {
         match strip(e) {
             ast::Expr::Ident(i) => self.var_key(func, &i.sym),
             ast::Expr::This(_) => Some(("$this".into(), Ty::Obj(func.this?))),
@@ -470,7 +470,7 @@ impl<'a> Compiler<'a> {
                     }
                     (&*b.left, Box::new(move |m: Ty| !sub(m)))
                 } else {
-                    return Vec::new();
+                    return self.one_string_less(func, b, negate, so_far).into_iter().collect();
                 };
                 let Some((key, kept)) = self.kept(func, x, so_far, &*keep) else { return Vec::new() };
                 vec![(key, self.union_of(kept))]
@@ -653,7 +653,7 @@ fn unchained(test: &ast::Expr, negate: bool, equal: bool) -> Option<(Vec<ast::Ex
 }
 
 /// What `key` is narrowed to where `so_far` holds on top of what `func` knows.
-fn known(func: &Func, so_far: &[(String, Ty)], key: &str) -> Option<Ty> {
+pub(super) fn known(func: &Func, so_far: &[(String, Ty)], key: &str) -> Option<Ty> {
     so_far.iter().rev().find(|(k, _)| k == key).map(|(_, t)| *t).or_else(|| func.narrowed(key))
 }
 

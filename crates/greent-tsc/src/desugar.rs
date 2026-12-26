@@ -1655,6 +1655,11 @@ impl VisitMut for Program {
                             *e = ident(&static_name(&class, &p.sym), m.span);
                             return;
                         }
+                        // `this.name` in a static member
+                        if &*p.sym == "name" && m.obj.is_this() {
+                            m.obj = Box::new(ident(&class, m.span));
+                            return;
+                        }
                         if let Some((_, v)) = self.enums.get(&class).and_then(|v| v.iter().find(|(n, _)| *n == *p.sym)) {
                             *e = v.clone();
                             return;

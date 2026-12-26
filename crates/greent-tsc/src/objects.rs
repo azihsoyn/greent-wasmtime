@@ -51,6 +51,11 @@ pub(super) struct Member {
     pub(super) ty: Ty,
     /// The only values it can have, if its type is made of literals.
     pub(super) literals: Vec<String>,
+    /// The only strings it can have, if it can have other values too:
+    /// `number | "auto"`.
+    pub(super) strings: Vec<String>,
+    /// Whether each object has it, though perhaps as `undefined`.
+    pub(super) given: bool,
 }
 
 /// The field with the function itself in the type of a function that has fields.
@@ -219,7 +224,7 @@ impl<'a> Compiler<'a> {
                 literals.push(LEFT_OUT.into());
             }
             let ty = self.ty(ty)?;
-            members.push(Member { name: members.len().to_string(), ty: if optional { self.optional(ty) } else { ty }, literals });
+            members.push(Member { name: members.len().to_string(), ty: if optional { self.optional(ty) } else { ty }, literals, strings: Vec::new(), given: false });
         }
         if members.is_empty() {
             return self.tuple_of(t.span, &[]);
@@ -575,7 +580,7 @@ impl<'a> Compiler<'a> {
             for ty in of {
                 let own = match ty {
                     Ty::Obj(c) => self.object_members(c, t.span())?,
-                    ty @ Ty::Fn(_) => vec![Member { name: CALL.into(), ty, literals: Vec::new() }],
+                    ty @ Ty::Fn(_) => vec![Member { name: CALL.into(), ty, literals: Vec::new(), strings: Vec::new(), given: false }],
                     _ => return self.err(t.span(), "only object types can be joined with `&` yet"),
                 };
                 for members in &all {
@@ -612,6 +617,7 @@ impl<'a> Compiler<'a> {
     /// literals that have none in common.
     fn with_members(&self, mut members: Vec<Member>, own: &[Member]) -> Result<Vec<Member>, (String, bool)> {
         for m in own {
+            members.iter_mut().filter(|o| o.name == m.name).for_each(|o| o.given |= m.given);
             match members.iter_mut().find(|o| o.name == m.name) {
                 Some(o) if o.ty == m.ty && (o.literals.is_empty() || m.literals.is_empty() || o.literals == m.literals) => {
                     if o.literals.is_empty() {
@@ -664,7 +670,12 @@ impl<'a> Compiler<'a> {
                 k => k,
             });
         }
-        self.instance_with(span, "an object type", (name, keys)).map(Ty::Obj)
+        let id = self.instance_with(span, "an object type", (name, keys))?;
+        self.note_strings(id, &members);
+        for m in members.iter().filter(|m| !m.given && self.takes_undefined(m.ty)) {
+            self.may_be_left_out(id, &m.name);
+        }
+        Ok(Ty::Obj(id))
     }
 
     /// The fields of the shape that `shape` named `name`.
@@ -673,7 +684,7 @@ impl<'a> Compiler<'a> {
         fields
             .map(|(f, ty)| {
                 let mut parts = f.split(LITERAL).map(String::from);
-                Member { name: parts.next().unwrap_or_default(), ty: *ty, literals: parts.collect() }
+                Member { name: parts.next().unwrap_or_default(), ty: *ty, literals: parts.collect(), strings: Vec::new(), given: false }
             })
             .collect()
     }
@@ -742,12 +753,14 @@ impl<'a> Compiler<'a> {
                 let (None, Some(ret), None) = (&m.type_params, &m.type_ann, out.iter().find(|o| o.name == CALL)) else {
                     return self.err(m.span, "this member of an object type is not supported yet");
                 };
-                out.insert(0, Member { name: CALL.into(), ty: self.ts_signature(&m.params, &ret.type_ann)?, literals: Vec::new() });
+                out.insert(0, Member { name: CALL.into(), ty: self.ts_signature(&m.params, &ret.type_ann)?, literals: Vec::new(), strings: Vec::new(), given: false });
                 continue;
             }
+            let mut strings = Vec::new();
             let (key, optional, ty, literals) = match e {
                 ast::TsTypeElement::TsPropertySignature(p) => {
                     let Some(t) = &p.type_ann else { return self.err(p.span, "a field needs a type") };
+                    strings = self.only_strings(&t.type_ann);
                     (&p.key, p.optional, self.ty(&t.type_ann)?, self.literals(&t.type_ann, 0))
                 }
                 ast::TsTypeElement::TsMethodSignature(m) => {
@@ -756,7 +769,7 @@ impl<'a> Compiler<'a> {
                         for (name, ty) in self.member_versions(m, &k.sym)? {
                             let ty = if m.optional { self.optional(ty) } else { ty };
                             out.retain(|o| o.name != name);
-                            out.push(Member { name, ty, literals: Vec::new() });
+                            out.push(Member { name, ty, literals: Vec::new(), strings: Vec::new(), given: false });
                         }
                         continue;
                     }
@@ -776,7 +789,7 @@ impl<'a> Compiler<'a> {
                 _ => ty,
             };
             let ty = if optional { self.optional(ty) } else { ty };
-            let m = Member { name, ty, literals: if optional { Vec::new() } else { literals } };
+            let m = Member { name, ty, literals: if optional { Vec::new() } else { literals }, strings, given: !optional };
             match out.iter().position(|o| o.name == m.name) {
                 Some(i) if i < inherited => out[i] = m,
                 Some(_) => return self.err(e.span(), format!("`{}` is declared twice", m.name)),
@@ -793,6 +806,9 @@ impl<'a> Compiler<'a> {
             // An int32 until a store shows otherwise, as in a class.
             let key = (self.classes[id].name.clone(), m.name.clone());
             let ty = if m.ty == Ty::Num && !self.spec.num_fields.contains(&key) { Ty::Int } else { m.ty };
+            if !m.strings.is_empty() {
+                self.classes[id].strings.insert(m.name.clone(), m.strings);
+            }
             let mut literals = m.literals;
             literals.retain(|l| l != LEFT_OUT);
             if !literals.is_empty() {
@@ -1674,8 +1690,29 @@ impl<'a> Compiler<'a> {
         if !self.takes_undefined(*ty) {
             return self.err(span, format!("`{name}` of `{}` is missing", self.classes[id].shown));
         }
+        self.may_be_left_out(id, name);
         func.emit(self.undefined_of(*ty));
         Ok(())
+    }
+
+    /// Notes that some object of type `id` does not have field `name`.
+    pub(super) fn may_be_left_out(&self, id: usize, name: &str) {
+        if matches!(self.classes[id].object, Some(Object::Shape(_))) {
+            self.left_out.borrow_mut().insert((self.classes[id].name.clone(), name.to_string()));
+        }
+    }
+
+    /// Whether every object of type `c` has field `name`, though perhaps as
+    /// `undefined`: `{ x: undefined }`.
+    pub(super) fn always_there(&self, c: usize, name: &str) -> bool {
+        match &self.classes[c].object {
+            Some(Object::Shape(_)) => {
+                let key = (self.classes[c].name.clone(), name.to_string());
+                !self.in_javascript && !self.spec.left_out.contains(&key) && !self.left_out.borrow().contains(&key)
+            }
+            Some(Object::Decl(_)) => self.required(c, name),
+            None => !self.in_javascript && !self.added(c, name),
+        }
     }
 
     /// A value for field `idx` of `id`, converted to the field's type.
@@ -1791,7 +1828,7 @@ impl<'a> Compiler<'a> {
                 t
             };
             // An object literal of JavaScript has all of its fields.
-            let there = self.classes[c].name.starts_with(super::infer::SHAPE);
+            let there = self.classes[c].name.starts_with(super::infer::SHAPE) || self.always_there(c, &name);
             if self.takes_undefined(t) && !there {
                 // A field that is not there leaves what was.
                 let v = func.temp(t);
@@ -1848,7 +1885,7 @@ impl<'a> Compiler<'a> {
     fn extra_fields(&self, c: usize, k: usize) -> Vec<Member> {
         let visible = |n: &str| !(n.starts_with('#') || n.starts_with("__") || n == CALL || accessor_of(n).is_some() || self.hidden(k, n));
         let fields = self.classes[k].fields.iter().filter(|(n, _)| visible(n) && self.field(c, n).is_none() && self.field(c, &format!("get.{n}")).is_none());
-        fields.map(|(n, t)| Member { name: n.clone(), ty: if *t == Ty::Int { Ty::Num } else { *t }, literals: Vec::new() }).collect()
+        fields.map(|(n, t)| Member { name: n.clone(), ty: if *t == Ty::Int { Ty::Num } else { *t }, literals: Vec::new(), strings: Vec::new(), given: false }).collect()
     }
 
     /// `{ ...o, x: 1 }` where the value of `o` can be of a type with more
@@ -2098,6 +2135,19 @@ impl<'a> Compiler<'a> {
     /// The type of `c ? { a: 1 } : {}`: as in TypeScript, an `a` that need not
     /// be there. `None` unless one of the literals has all fields of the other.
     pub(super) fn both_literals(&mut self, func: &mut Func, (a, yes): (&ast::Expr, &super::narrow::State), (b, no): (&ast::Expr, &super::narrow::State)) -> R<Option<Ty>> {
+        // `on ? () => ({ id }) : () => 1`: a function that gives either.
+        let function = |e: &ast::Expr| matches!(strip(e), ast::Expr::Arrow(_) | ast::Expr::Fn(_));
+        if function(a) && function(b) && !self.in_javascript {
+            let before = func.narrow.clone();
+            func.narrow_to(yes.clone());
+            let one = self.type_aside(func, a);
+            func.narrow = before.clone();
+            func.narrow_to(no.clone());
+            let other = self.type_aside(func, b);
+            func.narrow = before;
+            let (Ok(one), Ok(other)) = (one, other) else { return Ok(None) };
+            return Ok(if one == other { None } else { self.joined_fns(&[one, other]) });
+        }
         // `[]` where the other one is an array.
         let none = |e: &ast::Expr| matches!(strip(e), ast::Expr::Array(a) if a.elems.is_empty());
         if none(a) != none(b) && !self.in_javascript {
@@ -2173,7 +2223,7 @@ impl<'a> Compiler<'a> {
         let wide = |t: Ty| if t == Ty::Int { Ty::Num } else { t };
         let member = |(name, ty): &(String, Ty)| {
             let other = self.field(few, name).map_or(Ty::Undef, |f| wide(f.1));
-            Member { name: name.clone(), ty: self.union_of(vec![wide(*ty), other]), literals: Vec::new() }
+            Member { name: name.clone(), ty: self.union_of(vec![wide(*ty), other]), literals: Vec::new(), strings: Vec::new(), given: false }
         };
         let members = self.classes[many].fields.iter().map(member).collect();
         self.shape(a.span(), members).map(Some)
@@ -2202,7 +2252,7 @@ impl<'a> Compiler<'a> {
         let mut out: Vec<Member> = Vec::new();
         let mut add = |m: Member, optional: bool, this: &Self| match out.iter_mut().find(|x| x.name == m.name) {
             Some(x) if optional => x.ty = this.union_of(vec![x.ty, this.non_nullish_undefined(m.ty)]),
-            Some(x) => (x.ty, x.literals) = (m.ty, m.literals),
+            Some(x) => (x.ty, x.literals, x.given) = (m.ty, m.literals, m.given),
             None => out.push(m),
         };
         // Methods without a return type come last: they may use the others.
@@ -2216,6 +2266,7 @@ impl<'a> Compiler<'a> {
                         return self.err(s.expr.span(), format!("{} cannot be spread into an object yet", self.tn(got)));
                     };
                     for (name, ty) in self.classes[c].fields.clone() {
+                        let given = self.always_there(c, &name);
                         // What a getter gives becomes a field. One with only a
                         // setter has `undefined`.
                         let (name, ty) = match (accessor_of(&name), ty) {
@@ -2234,7 +2285,7 @@ impl<'a> Compiler<'a> {
                         }
                         let ty = if ty == Ty::Int { Ty::Num } else { ty };
                         let literals = self.classes[c].literals.get(&name).cloned().unwrap_or_default();
-                        add(Member { name, ty, literals }, self.takes_undefined(ty), self);
+                        add(Member { name, ty, literals, strings: Vec::new(), given }, self.takes_undefined(ty) && !given, self);
                     }
                 }
                 ast::PropOrSpread::Prop(p) => {
@@ -2255,7 +2306,7 @@ impl<'a> Compiler<'a> {
                         ast::Prop::KeyValue(kv) if !self.in_javascript => const_literal(&kv.value),
                         _ => None,
                     };
-                    add(Member { name, ty, literals: literals.into_iter().collect() }, false, self);
+                    add(Member { name, ty, literals: literals.into_iter().collect(), strings: Vec::new(), given: true }, false, self);
                 }
             }
         }
@@ -2276,7 +2327,7 @@ impl<'a> Compiler<'a> {
             func.literal_this = outer;
             let ty = ty?.0;
             out.retain(|x| x.name != name);
-            out.push(Member { name, ty, literals: Vec::new() });
+            out.push(Member { name, ty, literals: Vec::new(), strings: Vec::new(), given: false });
         }
         // In the order of the literal.
         let place = |m: &Member| {

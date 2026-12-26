@@ -322,7 +322,7 @@ impl<'a> Compiler<'a> {
                 if self.hidden(c, name) {
                     let _ = write!(inner, "(if (i32.eqz (local.get $all)) (then (return (call $lit{empty})))) ");
                 }
-                if (self.classes[c].object.is_some() && self.takes_undefined(*ty) && !self.required(c, name)) || self.added(c, name) {
+                if (self.classes[c].object.is_some() && self.takes_undefined(*ty) && !self.always_there(c, name)) || self.added(c, name) {
                     let n = self.cname(c);
                     let get = format!("(struct.get ${n} {} (ref.cast (ref ${n}) (local.get $v)))", i + 1);
                     let get = if *ty == Ty::Opt { format!("(call $opt_box {get})") } else { get };
@@ -340,7 +340,7 @@ impl<'a> Compiler<'a> {
         Self::by_number(&mut out, count, "(local.get $id)", &mut |c| {
             let mut inner = String::new();
             for (i, (name, ty)) in self.classes[c].fields.iter().enumerate() {
-                if (self.classes[c].object.is_some() && self.takes_undefined(*ty) && !self.required(c, name)) || self.added(c, name) {
+                if (self.classes[c].object.is_some() && self.takes_undefined(*ty) && !self.always_there(c, name)) || self.added(c, name) {
                     let _ = writeln!(inner, "(if (i32.eq (local.get $i) (i32.const {i})) (then (return (i32.const 1))))");
                 }
             }

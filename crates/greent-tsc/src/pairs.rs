@@ -115,10 +115,42 @@ fn typed_from(c: &mut ast::CallExpr) {
     c.args = vec![super::records::arg(ast::Expr::Call(list))];
 }
 
+/// Whether nothing happens when `e` is computed.
+fn plain(e: &ast::Expr) -> bool {
+    match super::strip(e) {
+        ast::Expr::Arrow(_) | ast::Expr::Fn(_) => true,
+        ast::Expr::Unary(u) => !matches!(u.op, ast::UnaryOp::Delete) && plain(&u.arg),
+        ast::Expr::Member(m) => plain(&m.obj) && matches!(&m.prop, ast::MemberProp::Ident(_)),
+        e => super::decided::quiet(e),
+    }
+}
+
+/// `c ? [a, b] : [x, y]` as `[c ? a : x, c ? b : y]`.
+fn chosen(e: &ast::Expr) -> Option<ast::ArrayLit> {
+    let ast::Expr::Cond(c) = e else { return None };
+    let (ast::Expr::Array(yes), ast::Expr::Array(no)) = (super::strip(&c.cons), super::strip(&c.alt)) else { return None };
+    if yes.elems.len() != no.elems.len() || !super::decided::quiet(&c.test) {
+        return None;
+    }
+    let one = |(a, b): (&Option<ast::ExprOrSpread>, &Option<ast::ExprOrSpread>)| {
+        let (Some(ast::ExprOrSpread { spread: None, expr: a }), Some(ast::ExprOrSpread { spread: None, expr: b })) = (a, b) else { return None };
+        let cond = ast::CondExpr { span: c.span, test: c.test.clone(), cons: a.clone(), alt: b.clone() };
+        (plain(a) && plain(b)).then(|| Some(super::records::arg(ast::Expr::Cond(cond))))
+    };
+    let elems: Option<Vec<_>> = yes.elems.iter().zip(&no.elems).map(one).collect();
+    Some(ast::ArrayLit { span: c.span, elems: elems? })
+}
+
 /// The variables of `[a, b] = [x, y]`, each with its own value.
 fn one_by_one(d: &ast::VarDeclarator) -> Option<Vec<ast::VarDeclarator>> {
     let ast::Pat::Array(names) = &d.name else { return None };
-    let ast::Expr::Array(values) = super::strip(d.init.as_deref()?) else { return None };
+    let init = super::strip(d.init.as_deref()?);
+    let of_two = chosen(init);
+    let values = match (init, &of_two) {
+        (ast::Expr::Array(a), _) => a,
+        (_, Some(a)) => a,
+        _ => return None,
+    };
     if names.type_ann.is_some() || names.elems.is_empty() || names.elems.len() != values.elems.len() {
         return None;
     }

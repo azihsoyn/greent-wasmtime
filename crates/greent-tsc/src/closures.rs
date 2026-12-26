@@ -243,7 +243,11 @@ impl<'a> Compiler<'a> {
             };
             match &b.type_ann {
                 Some(t) if b.id.optional => params.push(self.optional(self.ty(&t.type_ann)?)),
-                Some(t) => params.push(self.ty(&t.type_ann)?),
+                Some(t) => params.push(match self.ty(&t.type_ann)? {
+                    // `(x: T) => R`, where `T` is `void`.
+                    Ty::Void if !self.in_javascript => Ty::Undef,
+                    t => t,
+                }),
                 None => return self.err(b.span(), "a parameter needs a type"),
             }
         }
@@ -846,6 +850,9 @@ impl<'a> Compiler<'a> {
                 inner.scopes[0].insert(pname.clone(), (wasm.clone(), *ty, Slot::Param(k)));
                 wasm_params.push((wasm, *ty));
             }
+            for p in &pats {
+                this_.note_param(&mut inner, p);
+            }
             if !alone && !bare {
                 inner.raw_locals.push(("$envc".to_string(), format!("(ref $C{n})")));
             }
@@ -859,6 +866,9 @@ impl<'a> Compiler<'a> {
                     inner.code.push_str(&format!("local.get $envc\nstruct.get $C{n} {k}\nlocal.set {cell}\n"));
                 }
                 inner.narrow.extend(this_.captured_narrowing(func, cname, outer, &cell));
+                if let Some(strings) = this_.strings_of(func, cname) {
+                    inner.param_strings.insert(cname.clone(), strings.clone());
+                }
                 // Nothing assigns one that is not in a cell.
                 inner.scopes[0].insert(cname.clone(), (cell, *ty, b.map_or(Slot::Param(usize::MAX), Slot::Boxed)));
             }

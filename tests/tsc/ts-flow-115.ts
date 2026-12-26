@@ -1,0 +1,1 @@
+class A { xs = [1]; get(i: number) { return this.xs[i]; } has(i: number) { return this.get(i) !== undefined; } } console.log(new A().has(3), new A().has(0)); const w = ["a", "b"]; const n = (i: number, s: string) => [w[i] === s, s === w[i], w[i] !== s, s !== w[i]]; console.log(n(0, "a"), n(1, "a"), n(2, "a"), n(2, "")); let i = 0; const t = "b"; if (t === w[++i]) console.log(i);

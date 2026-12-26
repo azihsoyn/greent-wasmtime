@@ -33,6 +33,7 @@ use swc_common::{SourceMap, Span, Spanned, sync::Lrc};
 use swc_ecma_ast as ast;
 
 mod assigns;
+mod auto_or;
 mod bigint;
 mod bits;
 mod bundles;
@@ -67,6 +68,7 @@ mod globals;
 mod grown;
 mod own_methods;
 mod pairs;
+mod peeks;
 mod guards;
 mod hoist;
 mod library;
@@ -197,6 +199,8 @@ struct Class<'m> {
     object: Option<objects::Object<'m>>,
     /// Fields whose types are made of literals, and those.
     literals: HashMap<String, Vec<String>>,
+    /// Fields of types such as `number | "auto"`, and the strings (`auto_or.rs`).
+    strings: HashMap<String, Vec<String>>,
     parent: Option<usize>,
     /// Inherited fields first; field `i` is struct field `i + 1`.
     fields: Vec<(String, Ty)>,
@@ -300,6 +304,9 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             with_null: HashSet::new(),
             null_goes: RefCell::new(Vec::new()),
             char_reads: Cell::default(),
+            shape_strings: RefCell::default(),
+            mixed_strings: RefCell::default(),
+            left_out: RefCell::default(),
             nullable: RefCell::default(),
             new_merged: RefCell::new(Vec::new()),
             evolving: HashMap::new(),
@@ -359,6 +366,8 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             spec.library = c.spec.library;
             continue;
         }
+        c.spec.mixed_strings.extend(c.mixed_strings.take());
+        c.spec.left_out.extend(c.left_out.take());
         c.spec.no_char |= c.char_reads.get() == (true, true);
         if c.spec.holes {
             c.spec.nullable.extend(c.nullable.take());
@@ -398,6 +407,11 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
         // The error may be that the type of an object is not there yet.
         if out.is_err() && c.spec.made != spec.made {
             spec.made = c.spec.made;
+            continue;
+        }
+        // The error may be that `undefined` was taken for a value.
+        if out.is_err() && c.spec.left_out != spec.left_out {
+            spec.left_out = c.spec.left_out;
             continue;
         }
         // The error may be that two object types with the same fields are two.
@@ -448,6 +462,12 @@ struct Spec {
     /// Those of them that are assigned after a closure captured them. What
     /// was known of the others at the closure holds in it.
     assigned_later: HashSet<(String, String)>,
+    /// Fields of object types (by name) that are `number | "auto"` in one
+    /// place and `number | string` in another.
+    mixed_strings: HashSet<(String, String)>,
+    /// Fields of object types (by name) that some object does not have:
+    /// `undefined` in one of the others is one that is there.
+    left_out: HashSet<(String, String)>,
     /// Array types (as TypeScript writes them) that `push` or `pop` is used
     /// on: a struct of a backing array and a length. Others are plain arrays.
     grow: HashSet<String>,
@@ -599,6 +619,11 @@ struct Compiler<'a> {
     /// For `Spec::no_char`: whether TypeScript code reads `s[i]` without a
     /// test, and whether it tests a `string` for `undefined`.
     char_reads: Cell<(bool, bool)>,
+    /// The strings of the fields of object types, as `Class::strings`, and
+    /// what to add to `Spec::mixed_strings`.
+    shape_strings: RefCell<HashMap<(usize, String), Vec<String>>>,
+    mixed_strings: RefCell<HashSet<(String, String)>>,
+    left_out: RefCell<HashSet<(String, String)>>,
     /// For `Spec::nullable`.
     nullable: RefCell<BTreeSet<String>>,
     /// Object types that have to be one, for `Spec::merged`.
@@ -803,6 +828,12 @@ struct Func {
     /// The constants (by their keys) that are never `true`: of
     /// `const m = ok && re.exec(s)`, only `false` is left of `ok`.
     never_true: HashSet<String>,
+    /// `i` and `xs` of the `for` loops around with the test `i < xs.length`.
+    each_of: Vec<Option<(String, ast::Expr)>>,
+    /// The only strings that parameters and what is captured (by name), and
+    /// constants (by key), can have, as `Class::strings`.
+    param_strings: HashMap<String, Vec<String>>,
+    strings: HashMap<String, Vec<String>>,
     assigned_inside: HashSet<String>,
     code: String,
 }
@@ -857,6 +888,9 @@ impl Func {
             perhaps: HashSet::new(),
             copies: MOST_COPIES,
             never_true: HashSet::new(),
+            each_of: Vec::new(),
+            param_strings: HashMap::new(),
+            strings: HashMap::new(),
             assigned_inside: HashSet::new(),
             code: String::new(),
         }
@@ -1305,6 +1339,8 @@ impl<'a> Compiler<'a> {
                     Some(t) => Some(self.ty(&t.type_ann)?),
                     None => None,
                 };
+                // `(x: T)`, where `T` is `void`.
+                let ann = if ann == Some(Ty::Void) && !self.in_javascript { Some(Ty::Undef) } else { ann };
                 let ann = if b.id.optional { ann.map(|t| self.optional(t)) } else { ann };
                 Ok((b.id.sym.to_string(), ann))
             }
@@ -1437,6 +1473,7 @@ impl<'a> Compiler<'a> {
             let ty = if kind == Kind::Int { self.int_param(name, i, ty.unwrap()) } else { self.plain_param(name, i, ty.unwrap()) };
             let wasm = format!("$p_{pname}");
             func.scopes[0].insert(pname, (wasm.clone(), ty, Slot::Param(i)));
+            self.note_param(&mut func, &p.pat);
             params.push((wasm, ty));
         }
         let Some(body) = &f.body else {
@@ -1847,6 +1884,7 @@ impl<'a> Compiler<'a> {
                             self.evolving.insert((func.name.clone(), key), evolving_name(&func.name, d.span));
                         }
                     }
+                    self.note_variable(func, &name, d);
                     if d.init.is_some() {
                         let name = ast::Expr::Ident(ast::Ident::new_no_ctxt(name.into(), d.span));
                         self.narrow_assigned(func, &name, stored);
@@ -1973,6 +2011,7 @@ impl<'a> Compiler<'a> {
             }
             S::While(w) => self.lp(func, None, Some(&w.test), None, &w.body, None, &[])?,
             S::For(f) => {
+                func.each_of.push(f.test.as_deref().and_then(records::each_of));
                 func.scopes.push(HashMap::new());
                 // The cells of `let` variables that closures capture: each
                 // pass has its own, which starts with the last one's value.
@@ -2014,6 +2053,7 @@ impl<'a> Compiler<'a> {
                     func.labels.pop();
                     func.emit("end");
                 }
+                func.each_of.pop();
                 func.scopes.pop();
             }
             S::DoWhile(d) => self.lp(func, Some(&d.test), None, None, &d.body, None, &[])?,
@@ -3015,6 +3055,18 @@ impl<'a> Compiler<'a> {
             }
             _ => func.narrow = self.merged(after_cons, std::mem::take(&mut func.narrow)),
         }
+        // `ok ? resolve(x) : reject(e)`
+        if !self.in_javascript && (hint == Some(Ty::Void) || (cons_ty, alt_ty) == (Ty::Void, Ty::Void)) {
+            for (ty, code, before) in [(cons_ty, cons, "if"), (alt_ty, alt, "else")] {
+                func.emit(before);
+                func.code.push_str(&code);
+                if ty != Ty::Void {
+                    func.emit("drop");
+                }
+            }
+            func.emit("end");
+            return Ok(Ty::Void);
+        }
         if cons_ty == Ty::Void {
             return self.err(c.cons.span(), "a void value has no result");
         }
@@ -3615,6 +3667,9 @@ impl<'a> Compiler<'a> {
             }
             return Ok(Ty::Bool);
         }
+        if let Some(ty) = self.beside_string(func, b)? {
+            return Ok(ty);
+        }
         let mut l = match self.beside_literal(func, b) {
             Some(missing) => self.expr_missing(func, &b.left, missing)?,
             None => self.expr_opt(func, &b.left)?,
@@ -4056,9 +4111,7 @@ impl<'a> Compiler<'a> {
             }
             if ty.nullish() && self.loose_arrays(func) || self.either_fn(func, ty) {
                 func.code.push_str(&code);
-                let unknown = self.unknown();
-                self.coerce(func, c.span, unknown, ty)?;
-                return self.any_call(func, c.span, &c.args);
+                return self.either_call(func, c.span, ty, &c.args);
             }
             if self.is_generic_fn(ty) {
                 return self.generic_call(func, c, callee);

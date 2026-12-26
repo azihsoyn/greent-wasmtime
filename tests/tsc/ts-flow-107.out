@@ -1,0 +1,9 @@
+[ { name: 'Ace', next: 8 }, { name: 'Rex', next: 5 } ]
+[
+  { kind: 'cat', n: 2, total: 9, last: 'Tom' },
+  { kind: 'dog', n: 2, total: 11, last: 'Rex' }
+]
+[ { 'COUNT(age)': 3 } ]
+ReferenceError: no column x
+SyntaxError: expected FROM, got pets
+[ { v: 7 }, { v: 7 } ]

@@ -1,0 +1,8 @@
+[ [ 'a', 9 ], [ 'c', 3 ] ] [ 'b=2' ] undefined Map(2) { 'a' => 9, 'c' => 3 }
+[ 'tea', 'ten' ] [ 'in', 'inn' ] [] 5
+┌──────────────┐
+│  the quick   │
+│  brown fox   │
+│  jumps over  │
+│ the lazy dog │
+└──────────────┘

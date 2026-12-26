@@ -1,0 +1,1 @@
+type O = { on: (() => void) | ((e: string) => number) }; const f = (o: O) => o.on("e"); f({ on: () => { console.log("on"); } }); f({ on: (e) => { console.log(e); return 1; } }); f({ on: (e: string) => { console.log(e); return 1; } }); f({ on: function (e) { console.log(e.length); return 1; } });

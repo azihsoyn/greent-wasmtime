@@ -1,0 +1,1 @@
+type E = { k: 1 } | { k: 2; n: E }; type F = { a: E | "*" }; const g = (e: E): number => e.k; const f = (x: F) => { if (x.a === "*") return 0; return g(x.a); }; console.log(f({ a: "*" }), f({ a: { k: 1 } })); const h = (a: E | "*" | "+") => a === "*" || a === "+" ? 0 : g(a); console.log(h("+"));

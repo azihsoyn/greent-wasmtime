@@ -442,7 +442,7 @@ impl<'a> Compiler<'a> {
                         _ => return Ok(None),
                     },
                 };
-                Ok(Some(Member { name: shown, ty: self.ty(of)?, literals: self.literals(of, 0) }))
+                Ok(Some(Member { name: shown, ty: self.ty(of)?, literals: self.literals(of, 0), strings: Vec::new(), given: false }))
             })?;
             let Some(mut m) = member else { continue };
             match t.optional {
@@ -773,7 +773,7 @@ impl<'a> Compiler<'a> {
             // `[]` is an array with nothing in it.
             return Ok(self.array(self.unknown()));
         }
-        let of = |(i, t): (usize, &Ty)| Member { name: i.to_string(), ty: if *t == Ty::Int { Ty::Num } else { *t }, literals: Vec::new() };
+        let of = |(i, t): (usize, &Ty)| Member { name: i.to_string(), ty: if *t == Ty::Int { Ty::Num } else { *t }, literals: Vec::new(), strings: Vec::new(), given: false };
         self.shape(span, types.iter().enumerate().map(of).collect())
     }
 

@@ -1,0 +1,1 @@
+const m = new Map([["a", new Map([[1, 2]])]]); const f = (k: string) => new Set(m.get(k)?.keys() ?? []); console.log(f("a"), f("b")); const g = (xs?: number[]) => new Set(xs); console.log(g(), g([1, 1]));

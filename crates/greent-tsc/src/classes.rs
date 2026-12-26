@@ -305,6 +305,7 @@ impl<'a> Compiler<'a> {
             decl,
             object: None,
             literals: Default::default(),
+            strings: Default::default(),
             parent: None,
             fields: Vec::new(),
             methods: Default::default(),
@@ -378,6 +379,7 @@ impl<'a> Compiler<'a> {
             let class = self.classes[id].decl;
             if let Some(p) = self.classes[id].parent {
                 self.classes[id].literals = self.classes[p].literals.clone();
+                self.classes[id].strings = self.classes[p].strings.clone();
             }
             self.type_env.borrow_mut().push(self.classes[id].env.clone());
             let mut ctor_rest = self.classes[id].parent.is_some_and(|p| self.classes[p].ctor_rest);
@@ -447,6 +449,10 @@ impl<'a> Compiler<'a> {
                         let literals = p.type_ann.as_ref().map_or(Vec::new(), |t| self.literals(&t.type_ann, 0));
                         if !p.is_optional && !literals.is_empty() {
                             self.classes[id].literals.insert(key.sym.to_string(), literals);
+                        }
+                        let strings = p.type_ann.as_ref().map_or(Vec::new(), |t| self.only_strings(&t.type_ann));
+                        if !strings.is_empty() {
+                            self.classes[id].strings.insert(key.sym.to_string(), strings);
                         }
                         // An int32 until a store shows otherwise (`Spec::num_fields`).
                         let key = (self.classes[id].name.clone(), key.sym.to_string());
@@ -738,6 +744,7 @@ impl<'a> Compiler<'a> {
                     let (pname, _) = self.binding(&p.pat)?;
                     let wasm = format!("$p_{pname}");
                     func.scopes[0].insert(pname, (wasm.clone(), ctor[i], Slot::Param(i)));
+                    self.note_param(&mut func, &p.pat);
                     params.push((wasm, ctor[i]));
                 }
                 if let Some(body) = &c.body {
@@ -799,6 +806,7 @@ impl<'a> Compiler<'a> {
                     let (pname, _) = self.binding(&p.pat)?;
                     let wasm = format!("$p_{pname}");
                     func.scopes[0].insert(pname, (wasm.clone(), sig.params[i], Slot::Param(i)));
+                    self.note_param(&mut func, &p.pat);
                     params.push((wasm, sig.params[i]));
                 }
                 let stmts = self.keyed_body(&m.function, body);
@@ -1044,7 +1052,19 @@ impl<'a> Compiler<'a> {
                     _ => false,
                 };
                 let any = matches!(super::strip(e), ast::Expr::Arrow(_) | ast::Expr::Fn(_) | ast::Expr::Array(_) | ast::Expr::Object(_));
-                self.members(u).into_iter().find(fits).or(hint.filter(|h| any && self.is_unknown(*h)))
+                let mut fit: Vec<Ty> = self.members(u).into_iter().filter(fits).collect();
+                // Of several functions, the one that gives what it does.
+                if fit.len() > 1 && matches!(fit[0], Ty::Fn(_)) && !self.in_javascript {
+                    let mut best = 0;
+                    for (i, m) in fit.iter().enumerate() {
+                        if matches!(self.aside_hint(func, e, Some(*m)), Ok((t, _)) if self.assignable(*m, t)) {
+                            best = i;
+                            break;
+                        }
+                    }
+                    fit.swap(0, best);
+                }
+                fit.first().copied().or(hint.filter(|h| any && self.is_unknown(*h)))
             }
             // `object` says nothing of what is in it.
             Some(Ty::Any) if matches!(super::strip(e), ast::Expr::Array(_) | ast::Expr::Object(_)) => None,
@@ -1271,7 +1291,7 @@ impl<'a> Compiler<'a> {
 
     /// A type for all of these functions: it takes what they all take, and
     /// gives what any of them does.
-    fn joined_fns(&self, all: &[Ty]) -> Option<Ty> {
+    pub(super) fn joined_fns(&self, all: &[Ty]) -> Option<Ty> {
         let sigs: Option<Vec<super::Sig>> = all.iter().map(|t| if let Ty::Fn(f) = t { Some(self.sig_of(*f)) } else { None }).collect();
         let sigs = sigs?;
         let longest = sigs.iter().max_by_key(|s| s.params.len())?;
@@ -1371,9 +1391,21 @@ impl<'a> Compiler<'a> {
         let mut n = n;
         if let ("Map" | "Set", Some([a])) = (&*c.sym, n.args.as_deref()) {
             if !matches!(super::strip(&a.expr), ast::Expr::Array(_)) && a.spread.is_none() {
-                let ty = self.aside(func, &a.expr)?.0;
-                if ty == Ty::Str || self.iterated(ty).is_some() || self.found_later(func, ty) {
-                    let all = ast::ExprOrSpread { spread: Some(a.span()), expr: a.expr.clone() };
+                let mut from = a.expr.clone();
+                let mut all_of = self.or_none(func, &a.expr)?.is_some();
+                if !all_of {
+                    let ty = self.aside(func, &a.expr)?.0;
+                    all_of = ty == Ty::Str || self.iterated(ty).is_some() || self.found_later(func, ty);
+                    // `new Set(m.get(k)?.keys())`
+                    let one = self.non_nullish(ty);
+                    if !all_of && !self.in_javascript && matches!(ty, Ty::Union(_)) && (matches!(one, Ty::Arr(_)) || self.iterated(one).is_some()) {
+                        all_of = true;
+                        let (span, right) = (a.span(), Box::new(ast::Expr::Array(ast::ArrayLit { span: a.span(), elems: Vec::new() })));
+                        from = Box::new(ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::NullishCoalescing, left: from, right }));
+                    }
+                }
+                if all_of {
+                    let all = ast::ExprOrSpread { spread: Some(a.span()), expr: from };
                     let all = ast::Expr::Array(ast::ArrayLit { span: a.span(), elems: vec![Some(all)] });
                     spread = ast::NewExpr { args: Some(vec![ast::ExprOrSpread { spread: None, expr: Box::new(all) }]), ..n.clone() };
                     n = &spread;
@@ -1926,9 +1958,39 @@ local.set $x
     }
 
     /// Whether something of type `ty` can be one of several functions, or
-    /// something else, in JavaScript.
+    /// something else in JavaScript.
     pub(super) fn either_fn(&self, func: &Func, ty: Ty) -> bool {
-        self.loose_arrays(func) && matches!(ty, Ty::Union(_))
+        self.loose_arrays(func) && matches!(ty, Ty::Union(_)) || self.given_by_any(func, ty).is_some()
+    }
+
+    /// What one of the functions of the union `ty` gives, in TypeScript.
+    fn given_by_any(&self, func: &Func, ty: Ty) -> Option<Ty> {
+        let Ty::Union(u) = ty else { return None };
+        if self.in_javascript || func.name.starts_with("__") {
+            return None;
+        }
+        let one = |t: Ty| if let Ty::Fn(f) = t { Some(self.sig_of(f).ret) } else { None };
+        let all: Vec<Ty> = self.members(u).into_iter().map(one).collect::<Option<_>>()?;
+        Some(if all.contains(&Ty::Void) { Ty::Void } else { all.into_iter().reduce(|a, b| self.joined(a, b))? })
+    }
+
+    /// `f(args)` with `f`, one of the functions of `ty`, on the stack.
+    pub(super) fn either_call(&mut self, func: &mut Func, span: Span, ty: Ty, args: &[ast::ExprOrSpread]) -> R<Ty> {
+        let unknown = self.unknown();
+        self.coerce(func, span, unknown, ty)?;
+        let got = self.any_call(func, span, args)?;
+        match self.given_by_any(func, ty) {
+            None => Ok(got),
+            Some(Ty::Void) => {
+                func.emit("drop");
+                Ok(Ty::Void)
+            }
+            Some(ret) => {
+                let ret = if ret == Ty::Int { Ty::Num } else { ret };
+                self.take(func, ret);
+                Ok(ret)
+            }
+        }
     }
 
     /// `obj.method(args)`.
@@ -1952,9 +2014,7 @@ local.set $x
                 return self.any_call(func, c.span, &c.args);
             }
             if self.either_fn(func, ty) {
-                let unknown = self.unknown();
-                self.coerce(func, m.span, unknown, ty)?;
-                return self.any_call(func, c.span, &c.args);
+                return self.either_call(func, c.span, ty, &c.args);
             }
             let Ty::Fn(f) = ty else { return self.err(m.span, format!("{} cannot be called", self.tn(ty))) };
             return self.call_closure(func, c.span, f, "", &c.args);
@@ -2117,9 +2177,7 @@ local.set $x
                 return self.any_call(func, c.span, &c.args);
             }
             if self.either_fn(func, ty) {
-                let unknown = self.unknown();
-                self.coerce(func, p.span, unknown, ty)?;
-                return self.any_call(func, c.span, &c.args);
+                return self.either_call(func, c.span, ty, &c.args);
             }
             let Ty::Fn(f) = ty else { return self.err(p.span, format!("{} cannot be called", self.tn(ty))) };
             return self.call_closure(func, c.span, f, "", &c.args);
@@ -2160,9 +2218,7 @@ local.set $x
             }
             if self.either_fn(func, ty) {
                 func.code.push_str(&code);
-                let unknown = self.unknown();
-                self.coerce(func, p.span, unknown, ty)?;
-                return self.any_call(func, c.span, &c.args);
+                return self.either_call(func, c.span, ty, &c.args);
             }
             let before = std::mem::replace(&mut func.code, code);
             let ty = self.as_function(func, ty);

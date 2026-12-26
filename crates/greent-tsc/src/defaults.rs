@@ -80,10 +80,57 @@ fn give(p: &mut ast::Pat) {
     o.type_ann = Some(Box::new(ast::TsTypeAnn { span, type_ann: Box::new(ast::TsType::TsTypeLit(ast::TsTypeLit { span, members })) }));
 }
 
+/// The type of `r.source`, for parameters before it with types.
+fn of_earlier(e: &ast::Expr, before: &[(String, ast::TsType)]) -> Option<ast::TsType> {
+    match super::strip(e) {
+        ast::Expr::Ident(i) => before.iter().find(|(n, _)| **n == *i.sym).map(|(_, t)| t.clone()),
+        ast::Expr::Member(m) => {
+            let ast::MemberProp::Ident(p) = &m.prop else { return None };
+            let of = of_earlier(&m.obj, before)?;
+            let lit = ast::TsLit::Str(ast::Str { span: p.span, value: p.sym.as_str().into(), raw: None });
+            let index_type = Box::new(ast::TsType::TsLitType(ast::TsLitType { span: p.span, lit }));
+            Some(ast::TsType::TsIndexedAccessType(ast::TsIndexedAccessType { span: m.span, readonly: false, obj_type: Box::new(of), index_type }))
+        }
+        _ => None,
+    }
+}
+
+/// `(r: RegExp, want = r.source)`: `want` has the type of what it reads.
+fn after<'p>(params: impl Iterator<Item = &'p mut ast::Pat>) {
+    let mut before: Vec<(String, ast::TsType)> = Vec::new();
+    for p in params {
+        let b = match p {
+            ast::Pat::Ident(b) => b,
+            ast::Pat::Assign(a) => {
+                let ast::Pat::Ident(b) = &mut *a.left else { continue };
+                if b.type_ann.is_none() {
+                    let Some(t) = shown_type(&a.right).or_else(|| of_earlier(&a.right, &before)) else { continue };
+                    b.type_ann = Some(Box::new(ast::TsTypeAnn { span: a.span, type_ann: Box::new(t) }));
+                }
+                b
+            }
+            _ => continue,
+        };
+        if let (Some(t), false) = (&b.type_ann, b.id.optional) {
+            before.push((b.id.sym.to_string(), (*t.type_ann).clone()));
+        }
+    }
+}
+
 /// The functions whose parameters nothing else gives a type.
 pub(super) struct Defaults;
 
 impl VisitMut for Defaults {
+    fn visit_mut_function(&mut self, f: &mut ast::Function) {
+        after(f.params.iter_mut().map(|p| &mut p.pat));
+        f.visit_mut_children_with(self);
+    }
+
+    fn visit_mut_arrow_expr(&mut self, a: &mut ast::ArrowExpr) {
+        after(a.params.iter_mut());
+        a.visit_mut_children_with(self);
+    }
+
     fn visit_mut_fn_decl(&mut self, f: &mut ast::FnDecl) {
         f.function.params.iter_mut().for_each(|p| give(&mut p.pat));
         f.visit_mut_children_with(self);
@@ -95,6 +142,7 @@ impl VisitMut for Defaults {
     }
 
     fn visit_mut_constructor(&mut self, c: &mut ast::Constructor) {
+        after(c.params.iter_mut().filter_map(|p| if let ast::ParamOrTsParamProp::Param(p) = p { Some(&mut p.pat) } else { None }));
         for p in &mut c.params {
             if let ast::ParamOrTsParamProp::Param(p) = p {
                 give(&mut p.pat);

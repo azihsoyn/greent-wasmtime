@@ -1,0 +1,6 @@
+quick 0:0.51 1:0.51 2:0.51
+quick AND brown 0:1.43 1:1.43
+fox OR bear 3:1.43 1:0.92 0:0.51 2:0.51
+bear NOT quick 3:0.92
+(dog OR tour) quick 1:2.12 2:1.43
+zebra -

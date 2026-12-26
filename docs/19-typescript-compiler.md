@@ -92,6 +92,9 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 - 型から計算する型（`type_maps.rs`）は、型引数が決まった実体ごとに計算する。`{ [K in keyof T]: ... }`（`as` での改名、`?`・`-?`）、`A extends B ? X : Y` と `infer`、`Exclude`・`Extract`・`Parameters`・`InstanceType`・`Uppercase` などが使える。文字列の型はリテラルを覚えていないので、型引数が表すリテラルは別に持つ。ジェネリックな関数の型引数のリテラルは、まだ伝わらない。`` `${infer A}/${infer R}` `` は文字列のリテラルから取り出し、`[H, ...T]` はタプルをつなぐ
 - ジェネリックな関数の中の `typeof x === "string"`・`x instanceof C`・`Array.isArray(x)` は、その実体の型だけで決まるなら、実行されない側を訳さない（`decided.rs`）。`T` が数値の実体では `x.toUpperCase()` を訳せないため
 - `class Schema<T> { array(): Schema<T[]> }` のように自分のクラスを包んで返すメソッドは、呼ばれた分だけ訳す（`growing.rs`）。全部を訳すと `Schema<T[][]>` … と終わらない
+- `number | "auto"` のように、文字列がリテラルだけの型は、その文字列を型の横に覚えておく。`x === "auto"` でない側では数になる（`auto_or.rs`）。同じ形のオブジェクトの型が、別の所で `number | string` と書かれていれば、絞り込まない
+- `peek() { return this.ts[this.i]; }` のように、要素を 1 つ読むだけのメソッドや関数の呼び出しは、その読み取りに置き換える（`peeks.rs`）。無いときに `undefined` でよいかは、呼んだ側の使い方で決まる。サブクラスがあるクラスでは、`#peek` と `private` のものだけ。オブジェクトの外からの呼び出し（`p.peek()`）は置き換えない
+- `{ x: undefined }` の `x` は、キーにも表示にも出る。同じ形のオブジェクトの型に `x` が無いものが 1 つでもあれば（`x?: T` や `Partial`）、区別できないので出ない（`Spec::left_out`）
 - `namespace N { ... }`（`namespaces.rs`）の宣言は、`N%x` のような名前でトップレベルに移す。`N` は、それらを export するファイルを `import * as N` したものとして扱うので、型・入れ子・ほかのファイルへの export は import と同じしくみで動く。名前空間そのものを値として使うことと、同じ名前のクラスや関数に足すことは、まだできない
 - TypeScript で値として使うクラスは、インスタンスを作る関数 `C%new` になる（`ctors.rs`）。`new (...) => T` と `typeof C` はその関数の型で、変数 `c` の `new c()` はその呼び出しになる。`===`・`instanceof`・`name`・`console.log` はクラスとして働く。型引数のあるクラス、抽象クラス、ライブラリのクラス（`Map` など）を値にすることと、値を通した静的メンバーの読み書きは、まだできない
 - `console.group` や `console.table` などは、ライブラリの関数（`__console_group` など）になる。`console.group` を使うプログラムだけ、`console.log` の行に字下げを付ける。オブジェクトリテラルの `get x()` と `set x(v)` は、`get.x` と `set.x` というフィールドの関数になる。タグ付きテンプレートは、文字列の配列を最初の引数にした呼び出しになる。`s.raw` は JavaScript のファイルだけで使える。イテレーターの `map`・`take`・`toArray` など、`Set` の `union` などもライブラリの関数（`__iter_map`・`__set_union`）で、呼ばないプログラムには入らない

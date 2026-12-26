@@ -1,0 +1,1 @@
+class P { ts = ["a"]; i = 0; peek() { return this.ts[this.i]; } eat(t: string) { if (this.peek()?.toUpperCase() === t) { this.i++; return true; } return false; } end() { return this.peek() !== undefined; } } const p = new P(); console.log(p.eat("B"), p.eat("A"), p.eat("A"), p.end(), p.i);

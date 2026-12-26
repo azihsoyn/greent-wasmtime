@@ -329,7 +329,7 @@ impl<'a> Compiler<'a> {
             let to = match tuple {
                 Some(t) => t,
                 None => {
-                    let members = items.iter().enumerate().map(|(i, t)| Member { name: i.to_string(), ty: *t, literals: Vec::new() });
+                    let members = items.iter().enumerate().map(|(i, t)| Member { name: i.to_string(), ty: *t, literals: Vec::new(), strings: Vec::new(), given: false });
                     self.shape(span, members.collect())?
                 }
             };

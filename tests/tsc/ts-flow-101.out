@@ -1,0 +1,3 @@
+[1,"two",{"a":true,"b":[null,-2.5]}]
+at 1: want \}
+at 2: want \]

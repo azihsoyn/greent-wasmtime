@@ -311,7 +311,32 @@ impl<'a> Compiler<'a> {
                 type_args = Some(Box::new(ast::TsTypeParamInstantiation { span: c.span, params: vec![Box::new(any)] }));
             }
         }
-        let ret = self.library_call(func, c.span, &name, ty, args.clone(), type_args.as_deref())?;
+        // `reduce((a, b) => { ...; return a; }, {})` of records: one of them.
+        let empty = |e: &ast::Expr| match strip(e) {
+            ast::Expr::Object(o) => o.props.is_empty(),
+            ast::Expr::Array(a) => a.elems.is_empty(),
+            _ => false,
+        };
+        let same = match (method, &args[..], &type_args) {
+            ("reduce" | "reduceRight", [f, first], None) if !self.in_javascript && !spread && empty(&first.expr) => {
+                let open = matches!(strip(&f.expr), ast::Expr::Arrow(a) if matches!(a.params.first(), Some(ast::Pat::Ident(p)) if p.type_ann.is_none()));
+                let list = matches!(strip(&first.expr), ast::Expr::Array(_));
+                open && if list { matches!(elem, Ty::Arr(_)) } else { self.record_value(elem).is_some() }
+            }
+            _ => false,
+        };
+        if same {
+            const ELEM: &str = "%elem";
+            let mut env = self.type_env.borrow().last().cloned().unwrap_or_default();
+            env.insert(ELEM.to_string(), elem);
+            self.type_env.borrow_mut().push(env);
+            type_args = Some(Box::new(ast::TsTypeParamInstantiation { span: c.span, params: vec![Box::new(type_named(ELEM, c.span))] }));
+        }
+        let ret = self.library_call(func, c.span, &name, ty, args.clone(), type_args.as_deref());
+        if same {
+            self.type_env.borrow_mut().pop();
+        }
+        let ret = ret?;
         if non_null {
             return Ok(self.non_null(func, ret));
         }
