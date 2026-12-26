@@ -1263,3 +1263,9 @@ fn js_untyped_iteration_matches_node() {
 fn js_object_assign_matches_node() {
     run_file("js-object-assign", "js");
 }
+
+/// Regular expressions that match late or only at the start.
+#[test]
+fn js_regexp_starts_matches_node() {
+    run_file("js-regexp-starts", "js");
+}

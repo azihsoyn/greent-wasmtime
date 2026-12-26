@@ -320,6 +320,12 @@ impl<'a> Compiler<'a> {
             };
             return self.there(func, of.span(), ty, "__notIterable", &name, false);
         }
+        if let Some(c) = self.library_class(ty, "RegExpMatchArray") {
+            // With `undefined` for the groups that did not match.
+            let (i, items) = self.field(c, "items").expect("it has one");
+            func.emit(&self.get_field(c, i));
+            return Ok(items);
+        }
         let shape = matches!(ty, Ty::Obj(c) if self.classes[c].name.starts_with(super::infer::SHAPE));
         if matches!(ty, Ty::Union(_)) || shape || self.found_later(func, ty) {
             let unknown = self.unknown();

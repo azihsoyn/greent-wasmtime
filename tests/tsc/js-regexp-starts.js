@@ -1,0 +1,20 @@
+// Matches that start late: groups of starts that failed must not be left.
+const show = (m) => (m === null ? "null" : m.index + ":" + JSON.stringify([...m]));
+console.log(show("aab".match(/(a)(?:(b)|(c))/)), show("abab-ac".match(/(?:(a)(b))*-(?:(a)(c)|(d))/)));
+console.log(show("xaxbxc".match(/(?=(x)(a)?)x(b)/)), show("aaab".match(/(?:(a)|b)*?(?!\1)b/)), show("abcabd".match(/(a)(?=(b)c)?b(d)/)));
+console.log(show("foo\nbar".match(/^bar/)), show("foo\nbar".match(/^bar/m)), show("foobar".match(/^foo|bar/)), show("xbar".match(/^foo|bar/)));
+console.log("aaa".replace(/^a/g, "b"), "a\na".replace(/^a/gm, "b"), "aXbX".split(/^a|X/).join("|"), "aab".replace(/(?:^a)/g, "-"));
+const g = /^a/g;
+console.log(g.test("aa"), g.lastIndex, g.test("aa"), g.lastIndex);
+const y = /^b|(a)(c)?/y;
+y.lastIndex = 1;
+console.log(show(y.exec("bab")), y.lastIndex, show(y.exec("bab")), y.lastIndex);
+console.log(show("".match(/^/)), show("ab".match(/^$/)), show("ab".match(/(^)b|b(?<=(a)b)/)), [..."a1b22".matchAll(/([a-z])(\d)(\d)?/g)].map(show).join(" "));
+const long = "x".repeat(50000);
+console.log(/^y/.test(long), long.search(/^\s*y/), /^(x+)+y/.test("xxxxxxxxxx"));
+(function () { const m = "ac".match(/(a)(b)?(c)/); console.log([...m], m, [...m].length); for (const g of m) console.log(g); const [all, a, b = "none"] = m; console.log(all, a, b); })();
+(function () { const f = (m) => [...m]; console.log(f("ac".match(/(a)(b)?/)), f([1, 2]), f("xy")); })();
+(function () { const u = (k) => new Map([["m", "ac".match(/(a)(b)?/)], ["n", 1]]).get(k); const m = u("m"); console.log([...m], m, Array.isArray(m), m.length, m[2], m.index, JSON.stringify(m)); for (const g of m) console.log(g); })();
+(function () { for (const m of "a1b".matchAll(/([a-z])(\d)?/g)) { const [, l, d] = m; console.log(l, d, [...m].map((x) => x ?? "-").join()); } })();
+(function () { const m = /(?<y>\d+)(?<z>-)?/.exec("2024"); console.log(m.groups.y, [...m].slice(1), Math.max(...[...m].filter(Boolean)), m.slice(1), m.map((x) => typeof x)); })();
+(function () { const show = (m) => (m === null ? "null" : m.index + ":" + JSON.stringify([...m])); console.log(show("ab".match(/(b)(c)?/)), show("x".match(/y/))); })();

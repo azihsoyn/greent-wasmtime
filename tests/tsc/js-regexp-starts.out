@@ -1,0 +1,24 @@
+1:["ab","a","b",null] 0:["abab-ac","a","b","a","c",null]
+2:["xb","x",null,"b"] 0:["aaab","a"] 3:["abd","a",null,"d"]
+null 4:["bar"] 0:["foo"] 1:["bar"]
+baa b
+b ||b| -ab
+true 1 false 0
+1:["a","a",null] 2 null 0
+0:[""] null 1:["b",null,"a"] 0:["a1","a","1",null] 2:["b22","b","2","2"]
+false -1 false
+[ 'ac', 'a', undefined, 'c' ] [ 'ac', 'a', undefined, 'c', index: 0, input: 'ac', groups: undefined ] 4
+ac
+a
+undefined
+c
+ac a none
+[ 'a', 'a', undefined ] [ 1, 2 ] [ 'x', 'y' ]
+[ 'a', 'a', undefined ] [ 'a', 'a', undefined, index: 0, input: 'ac', groups: undefined ] true 3 undefined 0 ["a","a",null]
+a
+a
+undefined
+a 1 a1,a,1
+b undefined b,b,-
+2024 [ '2024', undefined ] 2024 [ '2024', undefined ] [ 'string', 'string', 'undefined' ]
+1:["b","b",null] null

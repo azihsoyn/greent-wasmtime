@@ -427,8 +427,15 @@ impl<'a> Compiler<'a> {
                 }
                 // 6 is an array or a tuple.
                 t if self.is_unknown(t) => {
+                    let matched = self.class_ids.get("RegExpMatchArray").map(|&m| (self.cname(m), func.temp(t)));
+                    if let Some((_, x)) = &matched {
+                        func.emit(&format!("local.tee {x}"));
+                    }
                     let kind = self.library_call(func, c.span, "__kind", t, Vec::new(), None)?;
                     func.emit(if kind == Ty::Int { "i32.const 6\ni32.eq" } else { "f64.const 6\nf64.eq" });
+                    if let Some((class, x)) = matched {
+                        func.emit(&format!("local.get {x}\nref.test (ref ${class})\ni32.or"));
+                    }
                 }
                 Ty::Union(u) => {
                     let arrays: Vec<Ty> = self.members(u).into_iter().filter(|m| matches!(m, Ty::Arr(_))).collect();
