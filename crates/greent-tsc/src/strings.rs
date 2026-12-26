@@ -1057,11 +1057,15 @@ const EXTRA: &[(&str, &[&str], &str)] = &[
     (then (return (if (result i32) (ref.test (ref $Num) (local.get $a))
       (then (f64.eq (struct.get $Num 0 (ref.cast (ref $Num) (local.get $a))) (struct.get $Num 0 (ref.cast (ref $Num) (local.get $a)))))
       (else (i32.const 1))))))
-  (if (i32.and (ref.test (ref $Num) (local.get $a)) (ref.test (ref $Num) (local.get $b)))
-    (then (return (f64.eq (struct.get $Num 0 (ref.cast (ref $Num) (local.get $a)))
-                          (struct.get $Num 0 (ref.cast (ref $Num) (local.get $b)))))))
-  (if (i32.and (ref.test (ref $S) (local.get $a)) (ref.test (ref $S) (local.get $b)))
-    (then (return (call $str_eq (ref.cast (ref $S) (local.get $a)) (ref.cast (ref $S) (local.get $b))))))
+  (if (ref.test (ref $Num) (local.get $a))
+    (then
+      (if (i32.eqz (ref.test (ref $Num) (local.get $b))) (then (return (i32.const 0))))
+      (return (f64.eq (struct.get $Num 0 (ref.cast (ref $Num) (local.get $a)))
+                      (struct.get $Num 0 (ref.cast (ref $Num) (local.get $b)))))))
+  (if (ref.test (ref $S) (local.get $a))
+    (then
+      (if (i32.eqz (ref.test (ref $S) (local.get $b))) (then (return (i32.const 0))))
+      (return (call $str_eq (ref.cast (ref $S) (local.get $a)) (ref.cast (ref $S) (local.get $b))))))
   (i32.const 0))
 "#),
     ("$u_truthy", &[], r#"

@@ -125,11 +125,22 @@ impl<'a> Compiler<'a> {
         out.push_str(")\n");
     }
 
+    /// Puts the classes first that a value without a type is most likely of:
+    /// records, and the program's own; the errors come last.
+    pub(super) fn likely_first(&self, classes: &mut [usize]) {
+        let error = self.class_ids.get("Error").copied();
+        classes.sort_by_key(|&c| {
+            let k = &self.classes[c];
+            let rare = error.is_some_and(|e| self.subclass(c, e));
+            (self.record_value(Ty::Obj(c)).is_none(), rare, k.name.starts_with("__"), k.generic.is_some())
+        });
+    }
+
     /// `$o_id`: the number of an object's class, or -1. Asking whether a value
     /// is a `$O` is a call into the runtime, but asking whether it is of a
     /// class that nothing extends compares two numbers, so these go first.
     fn object_id(&self, out: &mut String, arrays: &[(usize, bool)]) {
-        const MOST: usize = 48;
+        const MOST: usize = 24;
         out.push_str("(func $o_id (param $v anyref) (result i32)\n");
         let none = |out: &mut String, t: &str| {
             let _ = writeln!(out, "(if (ref.test (ref {t}) (local.get $v)) (then (return (i32.const -1))))");
@@ -142,11 +153,7 @@ impl<'a> Compiler<'a> {
         let mut grows = arrays.iter().filter(|a| a.1).map(|a| format!("$V{}", a.0));
         grows.by_ref().take(1).for_each(|t| none(out, &t));
         let mut last: Vec<usize> = (0..self.classes.len()).filter(|&c| self.classes.iter().all(|k| k.parent != Some(c))).collect();
-        // Records and the program's own classes are the most likely ones.
-        last.sort_by_key(|&c| {
-            let k = &self.classes[c];
-            (self.record_value(Ty::Obj(c)).is_none(), k.name.starts_with("__"), k.generic.is_some())
-        });
+        self.likely_first(&mut last);
         for c in last.into_iter().take(MOST) {
             let _ = writeln!(out, "(if (ref.test (ref ${}) (local.get $v)) (then (return (i32.const {c}))))", self.cname(c));
         }
@@ -170,7 +177,7 @@ impl<'a> Compiler<'a> {
         let count = self.classes.len();
         self.object_id(&mut out, &arrays);
 
-        out.push_str("(func $is_fn (param $v anyref) (result i32) (i32.eq (call $v_kind (local.get $v)) (i32.const 5)))\n(func $v_kind (param $v anyref) (result i32)\n(local $id i32)\n");
+        out.push_str("(func $v_kind (param $v anyref) (result i32)\n(local $id i32)\n");
         for (test, k) in [("ref.is_null", 0), ("ref.test (ref $Und)", 1), ("ref.test (ref i31)", 2), ("ref.test (ref $Num)", 3), ("ref.test (ref $S)", 4)] {
             let _ = writeln!(out, "(if ({test} (local.get $v)) (then (return (i32.const {k}))))");
         }
@@ -189,6 +196,9 @@ impl<'a> Compiler<'a> {
             let _ = writeln!(out, "(if (ref.test (ref {}) (local.get $v)) (then (return (i32.const 6))))", of(a, grows));
         }
         out.push_str("(i32.const 6))\n");
+
+        let test = if self.has_closures() { "(ref.test (ref $CL) (local.get $v))" } else { "(i32.const 0)" };
+        let _ = writeln!(out, "(func $is_fn (param $v anyref) (result i32) {test})");
 
         // The number of a function in the table; -1 for anything else.
         out.push_str("(func $v_fn (param $v anyref) (result i32)\n");

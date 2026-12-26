@@ -775,7 +775,18 @@ impl<'a> Compiler<'a> {
             func.emit(&format!("local.get $p_x\ncall $is_fn\nif\nlocal.get $p_x\n{get}\nreturn\nend"));
         }
         if !has.is_empty() || !fields.is_empty() || !without.is_empty() || !values.is_empty() || !accessors.is_empty() || !tables.is_empty() {
-            func.emit("local.get $p_x\ncall $o_id\nlocal.tee $id\ni32.const 0\ni32.ge_s\nif");
+            // The classes that have it come first: `$o_id` has to go through
+            // all, or ask the runtime.
+            const MOST: usize = 8;
+            let with = has.iter().map(|h| h.0).chain(fields.iter().map(|f| f.0)).chain(accessors.iter().map(|a| a.0));
+            let with = with.chain(values.iter().map(|v| v.0)).chain(tables.iter().map(|t| t.0)).chain(without.iter().copied());
+            let mut with: Vec<usize> = with.filter(|&c| self.classes.iter().all(|k| k.parent != Some(c))).collect();
+            self.likely_first(&mut with);
+            func.emit("block $known (result i32)");
+            for c in with.into_iter().take(MOST) {
+                func.emit(&format!("i32.const {c}\nlocal.get $p_x\nref.test (ref ${})\nbr_if $known\ndrop", self.cname(c)));
+            }
+            func.emit("local.get $p_x\ncall $o_id\nend\nlocal.tee $id\ni32.const 0\ni32.ge_s\nif");
             for (c, method) in has {
                 func.emit(&format!("local.get $id\ni32.const {c}\ni32.eq\nif"));
                 if name == "__put" && self.is_typed(Ty::Obj(c)) {
