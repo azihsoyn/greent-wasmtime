@@ -1244,6 +1244,21 @@ impl Joiner<'_> {
                 }
             }
         }
+        super::ctors::types(&mut body);
+        // A program without JavaScript: `typed` has done this for the others.
+        if with_setters.is_empty() && !self.files.iter().any(|f| f.javascript) {
+            let made = super::ctors::rewrite(&mut body, &|n| renamed.iter().find(|(new, _)| new == n).map_or(n.into(), |(_, old)| old.clone()));
+            for (n, (name, needed, shown)) in made.functions.into_iter().enumerate() {
+                self.functions.borrow_mut().1.insert(name.clone(), needed + super::class_values::FIRST * (n + 1));
+                renamed.push((name, shown));
+            }
+            if !made.classes.is_empty() {
+                for (none, some) in [("__classIs(n: number, x: any): boolean {", &made.is), ("__classMember(n: number, key: string): any {", &made.member)] {
+                    library_text = library_text.replacen(none, &format!("{none}{some}"), 1);
+                }
+                with_setters = made.classes;
+            }
+        }
         if self.bigints.borrow().any {
             library_text = super::bigint::library(&library_text, &self.bigints.borrow());
         }

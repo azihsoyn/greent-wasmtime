@@ -1,0 +1,12 @@
+base 1 sub 1 1 3
+base 7 Base
+sub 7 Sub
+ann2
+sub 3
+true false
+sub 1 false
+second
+[class Base] { made: 8 } [class Sub extends Base]
+true false false
+sub 9
+[ 3, 2, 1 ]

@@ -46,6 +46,7 @@ mod commonjs;
 mod compiled;
 mod counters;
 mod cycles;
+mod ctors;
 mod desugar;
 mod exports;
 mod factories;
@@ -2531,6 +2532,15 @@ impl<'a> Compiler<'a> {
             return self.err(c.alt.span(), "a void value has no result");
         }
         let optional = |t: Ty| t.numeric() || matches!(t, Ty::Undef | Ty::Opt);
+        // Two functions of different types, of which one can stand for the other.
+        if let (Ty::Fn(_), Ty::Fn(_), true) = (cons_ty, alt_ty, cons_ty != alt_ty && !self.loose_arrays(func)) {
+            let fits = |want: Ty| self.assignable(want, cons_ty) && self.assignable(want, alt_ty);
+            if let Some(want) = hint.filter(|h| matches!(h, Ty::Fn(_))).into_iter().chain([alt_ty, cons_ty]).find(|t| fits(*t)) {
+                cons.push_str(&self.convert(cons_ty, want));
+                alt.push_str(&self.convert(alt_ty, want));
+                (cons_ty, alt_ty) = (want, want);
+            }
+        }
         let ty = if hint == Some(Ty::Opt) && optional(cons_ty) && optional(alt_ty) { Ty::Opt } else { self.joined(cons_ty, alt_ty) };
         cons.push_str(Self::join_code(cons_ty, ty));
         alt.push_str(Self::join_code(alt_ty, ty));

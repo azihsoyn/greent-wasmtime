@@ -1,0 +1,287 @@
+//! Classes as values in TypeScript: a class that is given to a parameter,
+//! stored or returned becomes a function that makes an instance, `C%new`.
+//! `new (...) => T` and `typeof C` are the types of such functions, and
+//! `new c()` of a variable calls it. `class_values.rs` does this for
+//! JavaScript.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
+
+use swc_common::Span;
+use swc_ecma_ast as ast;
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
+
+use super::records::{arg, ident};
+
+/// The function that makes an instance of class `name`.
+fn maker(name: &str) -> String {
+    format!("{name}%new")
+}
+
+/// The parameters of the constructor of `c`, or of the one that it inherits;
+/// `None` if they cannot be copied.
+fn params(classes: &HashMap<String, ast::Class>, c: &ast::Class) -> Option<Vec<ast::Pat>> {
+    let own = c.body.iter().find_map(|m| if let ast::ClassMember::Constructor(k) = m { k.body.as_ref().map(|_| k) } else { None });
+    let Some(k) = own else {
+        return match c.super_class.as_deref() {
+            None => Some(Vec::new()),
+            Some(ast::Expr::Ident(p)) if c.super_type_params.is_none() => params(classes, classes.get(&*p.sym)?),
+            _ => None,
+        };
+    };
+    let typed = |p: &ast::ParamOrTsParamProp| match p {
+        ast::ParamOrTsParamProp::Param(ast::Param { pat: pat @ ast::Pat::Ident(i), .. }) if i.type_ann.is_some() => Some(pat.clone()),
+        ast::ParamOrTsParamProp::Param(ast::Param { pat: pat @ ast::Pat::Rest(r), .. }) if r.type_ann.is_some() => Some(pat.clone()),
+        _ => None,
+    };
+    k.params.iter().map(typed).collect()
+}
+
+fn class_type(name: &str, span: Span) -> Box<ast::TsTypeAnn> {
+    let class = ast::TsType::TsTypeRef(ast::TsTypeRef { span, type_name: ast::TsEntityName::Ident(ast::Ident::new_no_ctxt(name.into(), span)), type_params: None });
+    Box::new(ast::TsTypeAnn { span, type_ann: Box::new(class) })
+}
+
+/// `function C%new(a: A): C { return new C(a); }`
+fn function(name: &str, mut params: Vec<ast::Pat>, span: Span) -> ast::FnDecl {
+    let mut args = Vec::new();
+    for (i, p) in params.iter_mut().enumerate() {
+        let id = ast::Ident::new_no_ctxt(format!("%p{i}").into(), span);
+        match p {
+            ast::Pat::Ident(b) => {
+                let optional = b.id.optional;
+                b.id = id.clone();
+                b.id.optional = optional;
+                args.push(arg(ast::Expr::Ident(id)));
+            }
+            ast::Pat::Rest(r) => {
+                *r.arg = ast::Pat::Ident(id.clone().into());
+                args.push(ast::ExprOrSpread { spread: Some(span), expr: Box::new(ast::Expr::Ident(id)) });
+            }
+            _ => unreachable!("`params` takes no others"),
+        }
+    }
+    let made = ast::Expr::New(ast::NewExpr { span, callee: Box::new(ident(name, span)), args: Some(args), ..Default::default() });
+    let body = ast::FunctionBody { span, stmts: vec![ast::Stmt::Return(ast::ReturnStmt { span, arg: Some(Box::new(made)) })], ..Default::default() };
+    let params = params.into_iter().map(|pat| ast::Param { span, decorators: Vec::new(), pat }).collect();
+    let return_type = Some(class_type(name, span));
+    let function = Box::new(ast::Function { span, params, body: Some(body), return_type, ..Default::default() });
+    ast::FnDecl { ident: ast::Ident::new_no_ctxt(maker(name).into(), span), declare: false, function }
+}
+
+/// Uses classes as values, where one can be.
+struct Values<'c> {
+    /// Those that can be, with the parameters of their constructors.
+    can: &'c HashMap<String, Vec<ast::Pat>>,
+    found: BTreeMap<String, Span>,
+}
+
+impl Values<'_> {
+    fn value(&mut self, e: &mut ast::Expr) {
+        match e {
+            ast::Expr::Paren(p) => self.value(&mut p.expr),
+            ast::Expr::TsAs(a) => self.value(&mut a.expr),
+            ast::Expr::TsSatisfies(a) => self.value(&mut a.expr),
+            ast::Expr::Ident(i) if self.can.contains_key(&*i.sym) => {
+                self.found.entry(i.sym.to_string()).or_insert(i.span);
+                i.sym = maker(&i.sym).into();
+            }
+            _ => {}
+        }
+    }
+}
+
+impl VisitMut for Values<'_> {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        e.visit_mut_children_with(self);
+        match e {
+            ast::Expr::Assign(a) if matches!(a.op, ast::AssignOp::Assign | ast::AssignOp::NullishAssign | ast::AssignOp::OrAssign) => self.value(&mut a.right),
+            ast::Expr::Cond(c) => {
+                self.value(&mut c.cons);
+                self.value(&mut c.alt);
+            }
+            // `c === C`, but `x.constructor === C` is known without it.
+            ast::Expr::Bin(b) => {
+                let compared = matches!(b.op, ast::BinaryOp::EqEqEq | ast::BinaryOp::NotEqEq | ast::BinaryOp::EqEq | ast::BinaryOp::NotEq);
+                let constructor = |e: &ast::Expr| matches!(super::strip(e), ast::Expr::Member(m) if matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "constructor"));
+                if compared && !constructor(&b.left) && !constructor(&b.right) {
+                    self.value(&mut b.left);
+                    self.value(&mut b.right);
+                } else if matches!(b.op, ast::BinaryOp::NullishCoalescing | ast::BinaryOp::LogicalOr | ast::BinaryOp::LogicalAnd) {
+                    self.value(&mut b.right);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn visit_mut_expr_or_spread(&mut self, a: &mut ast::ExprOrSpread) {
+        a.visit_mut_children_with(self);
+        self.value(&mut a.expr);
+    }
+    fn visit_mut_var_declarator(&mut self, d: &mut ast::VarDeclarator) {
+        d.visit_mut_children_with(self);
+        if let Some(e) = &mut d.init {
+            self.value(e);
+        }
+    }
+    fn visit_mut_class_prop(&mut self, p: &mut ast::ClassProp) {
+        p.visit_mut_children_with(self);
+        if let Some(e) = &mut p.value {
+            self.value(e);
+        }
+    }
+    fn visit_mut_return_stmt(&mut self, r: &mut ast::ReturnStmt) {
+        r.visit_mut_children_with(self);
+        if let Some(e) = &mut r.arg {
+            self.value(e);
+        }
+    }
+    fn visit_mut_arrow_function_body(&mut self, b: &mut ast::ArrowFunctionBody) {
+        b.visit_mut_children_with(self);
+        if let ast::ArrowFunctionBody::Expr(e) = b {
+            self.value(e);
+        }
+    }
+    fn visit_mut_prop(&mut self, p: &mut ast::Prop) {
+        p.visit_mut_children_with(self);
+        if let ast::Prop::Shorthand(i) = p {
+            if self.can.contains_key(&*i.sym) {
+                let key = ast::PropName::Ident(ast::IdentName::new(i.sym.clone(), i.span));
+                *p = ast::Prop::KeyValue(ast::KeyValueProp { key, value: Box::new(ast::Expr::Ident(i.clone())) });
+            }
+        }
+        if let ast::Prop::KeyValue(kv) = p {
+            self.value(&mut kv.value);
+        }
+    }
+    // `typeof C` is the type of the function.
+    fn visit_mut_ts_type(&mut self, t: &mut ast::TsType) {
+        t.visit_mut_children_with(self);
+        let ast::TsType::TsTypeQuery(ast::TsTypeQuery { span, expr_name: ast::TsTypeQueryExpr::TsEntityName(ast::TsEntityName::Ident(i)), .. }) = t else { return };
+        let Some(params) = self.can.get(&*i.sym) else { return };
+        let of = |p: &ast::Pat| match p {
+            ast::Pat::Ident(b) => ast::TsFnParam::Ident(b.clone()),
+            ast::Pat::Rest(r) => ast::TsFnParam::Rest(r.clone()),
+            _ => unreachable!("`params` takes no others"),
+        };
+        let f = ast::TsFnType { span: *span, params: params.iter().map(of).collect(), type_params: None, type_ann: class_type(&i.sym, *span) };
+        *t = ast::TsType::TsFnOrConstructorType(ast::TsFnOrConstructorType::TsFnType(f));
+    }
+}
+
+/// `interface F { (a: A): R }` and `interface C { new (a: A): R }` as types of
+/// functions.
+struct Signatures;
+
+fn signature(members: &[ast::TsTypeElement]) -> Option<ast::TsType> {
+    let (span, params, ret) = match members {
+        [ast::TsTypeElement::TsCallSignatureDecl(s)] if s.type_params.is_none() => (s.span, &s.params, s.type_ann.clone()?),
+        [ast::TsTypeElement::TsConstructSignatureDecl(s)] if s.type_params.is_none() => (s.span, &s.params, s.type_ann.clone()?),
+        _ => return None,
+    };
+    let f = ast::TsFnType { span, params: params.clone(), type_params: None, type_ann: ret };
+    Some(ast::TsType::TsFnOrConstructorType(ast::TsFnOrConstructorType::TsFnType(f)))
+}
+
+impl VisitMut for Signatures {
+    fn visit_mut_decl(&mut self, d: &mut ast::Decl) {
+        d.visit_mut_children_with(self);
+        let ast::Decl::TsInterface(i) = d else { return };
+        let Some(t) = signature(&i.body.body).filter(|_| i.extends.is_empty()) else { return };
+        *d = ast::Decl::TsTypeAlias(Box::new(ast::TsTypeAliasDecl { span: i.span, declare: false, id: i.id.clone(), type_params: i.type_params.clone(), type_ann: Box::new(t) }));
+    }
+    fn visit_mut_ts_type(&mut self, t: &mut ast::TsType) {
+        t.visit_mut_children_with(self);
+        let f = match t {
+            ast::TsType::TsTypeLit(l) => signature(&l.members),
+            // `new (a: A) => R`
+            ast::TsType::TsFnOrConstructorType(ast::TsFnOrConstructorType::TsConstructorType(f)) => {
+                let f = ast::TsFnType { span: f.span, params: f.params.clone(), type_params: f.type_params.clone(), type_ann: f.type_ann.clone() };
+                Some(ast::TsType::TsFnOrConstructorType(ast::TsFnOrConstructorType::TsFnType(f)))
+            }
+            _ => None,
+        };
+        if let Some(f) = f {
+            *t = f;
+        }
+    }
+}
+
+/// Makes types of functions of those of constructors.
+pub(super) fn types(body: &mut [ast::ModuleItem]) {
+    body.iter_mut().for_each(|i| i.visit_mut_with(&mut Signatures));
+}
+
+/// The names of variables and parameters.
+#[derive(Default)]
+struct Bound(HashSet<String>);
+
+impl Visit for Bound {
+    fn visit_binding_ident(&mut self, b: &ast::BindingIdent) {
+        self.0.insert(b.id.sym.to_string());
+    }
+}
+
+/// What is known of the functions that are made.
+#[derive(Default)]
+pub(super) struct Made {
+    /// Their names, how many parameters they have, and those of the classes.
+    pub(super) functions: Vec<(String, usize, String)>,
+    /// What the library's `__classIs` and `__classMember` do, where class `n`
+    /// has the name `$Cn`.
+    pub(super) is: String,
+    pub(super) member: String,
+    pub(super) classes: Vec<String>,
+}
+
+/// The name of a static field that everyone sees.
+fn public(m: &ast::ClassMember) -> Option<String> {
+    match m {
+        ast::ClassMember::ClassProp(ast::ClassProp { is_static: true, declare: false, key: ast::PropName::Ident(k), .. }) => Some(k.sym.to_string()),
+        _ => None,
+    }
+}
+
+/// Rewrites the statements of a program; `shown` gives the names that the
+/// source has.
+pub(super) fn rewrite(body: &mut Vec<ast::ModuleItem>, shown: &dyn Fn(&str) -> String) -> Made {
+    let mut classes = HashMap::new();
+    for i in body.iter() {
+        if let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Class(c))) = i {
+            classes.insert(c.ident.sym.to_string(), (*c.class).clone());
+        }
+    }
+    if classes.is_empty() {
+        return Made::default();
+    }
+    let mut bound = Bound::default();
+    body.iter().for_each(|i| i.visit_with(&mut bound));
+    let plain = |(name, c): (&String, &ast::Class)| {
+        let ok = c.type_params.is_none() && !c.is_abstract && !bound.0.contains(name);
+        ok.then(|| params(&classes, c)).flatten().map(|p| (name.clone(), p))
+    };
+    let can: HashMap<String, Vec<ast::Pat>> = classes.iter().filter_map(plain).collect();
+    let mut values = Values { can: &can, found: BTreeMap::new() };
+    body.iter_mut().for_each(|i| i.visit_mut_with(&mut values));
+    let found = values.found;
+    let mut made = Made::default();
+    for (n, (name, span)) in found.iter().enumerate() {
+        let params = can[name].clone();
+        let needed = params.iter().take_while(|p| matches!(p, ast::Pat::Ident(i) if !i.id.optional)).count();
+        made.functions.push((maker(name), needed, shown(name)));
+        let extends = match classes[name].super_class.as_deref() {
+            Some(ast::Expr::Ident(p)) => format!(" extends {}", shown(&p.sym)),
+            _ => String::new(),
+        };
+        let _ = write!(made.is, " if (n === {n}) return x instanceof $C{n};");
+        let _ = write!(made.member, " if (n === {n} && key === \"%extends\") return \"{extends}\";");
+        let fields: String = classes[name].body.iter().filter_map(public).map(|f| format!("{f}: $C{n}.{f}, ")).collect();
+        if !fields.is_empty() {
+            let _ = write!(made.member, " if (n === {n} && key === \"%fields\") return {{ {fields} }};");
+        }
+        made.classes.push(name.clone());
+        let f = function(name, params, *span);
+        body.push(ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Fn(f))));
+    }
+    made
+}

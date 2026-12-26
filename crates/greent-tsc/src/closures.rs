@@ -199,12 +199,21 @@ impl<'a> Compiler<'a> {
     /// The type of functions with these parameters and return type.
     pub(super) fn ts_signature(&self, list: &[ast::TsFnParam], ret: &ast::TsType) -> R<Ty> {
         let mut params = Vec::new();
+        let mut tuple = false;
         for p in list {
             let b = match p {
                 ast::TsFnParam::Ident(b) => b,
                 ast::TsFnParam::Rest(r) => {
                     let Some(t) = &r.type_ann else { return self.err(r.span, "a parameter needs a type") };
                     let ty = self.ty(&t.type_ann)?;
+                    // `...args: [A, B]` are two parameters.
+                    if let Ty::Obj(c) = ty {
+                        if self.is_tuple(c) {
+                            params.extend(self.members_of(c, r.span)?.into_iter().map(|m| m.ty));
+                            tuple = true;
+                            continue;
+                        }
+                    }
                     if !matches!(ty, Ty::Arr(_)) {
                         return self.err(r.span, "a rest parameter must be an array");
                     }
@@ -220,7 +229,7 @@ impl<'a> Compiler<'a> {
             }
         }
         let ret = self.ty(ret)?;
-        let rest = matches!(list.last(), Some(ast::TsFnParam::Rest(_)));
+        let rest = !tuple && matches!(list.last(), Some(ast::TsFnParam::Rest(_)));
         Ok(self.fn_type(Sig { params, ret, rest, infer: false }))
     }
 

@@ -391,7 +391,10 @@ impl<'a> Compiler<'a> {
             },
             ("InstanceType", [t]) => match strip_ts(t) {
                 ast::TsType::TsTypeQuery(ast::TsTypeQuery { expr_name: ast::TsTypeQueryExpr::TsEntityName(ast::TsEntityName::Ident(c)), .. }) => Ty::Obj(self.class_named(c, None)?),
-                _ => return self.err(span, "this type is not supported yet"),
+                t => match self.ty(t)? {
+                    Ty::Fn(f) => self.sig_of(f).ret,
+                    t => return self.err(span, format!("{} is not a class", self.tn(t))),
+                },
             },
             (_, [_]) if cased(name, "").is_some() => Ty::Str,
             _ => return Ok(None),

@@ -1251,6 +1251,15 @@ impl<'a> Compiler<'a> {
     }
 
     pub(super) fn new_expr(&mut self, func: &mut Func, n: &ast::NewExpr, hint: Option<Ty>) -> R<Ty> {
+        // `new c()`, where `c` is a variable that holds a class.
+        let held = match super::strip(&n.callee) {
+            ast::Expr::Ident(c) => func.binding(&c.sym).is_some() || self.globals.contains_key(&*c.sym),
+            _ => true,
+        };
+        if held && !self.loose_arrays(func) {
+            let callee = ast::Callee::Expr(n.callee.clone());
+            return self.call(func, &ast::CallExpr { span: n.span, callee, args: n.args.clone().unwrap_or_default(), ..Default::default() });
+        }
         let ast::Expr::Ident(c) = &*n.callee else {
             return self.err(n.span, "only classes can be constructed");
         };

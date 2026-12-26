@@ -307,6 +307,13 @@ impl<'a> Compiler<'a> {
         let ast::Expr::Ident(c) = &*b.right else {
             return self.err(b.right.span(), "`instanceof` needs a class name");
         };
+        // A variable that holds one.
+        if !self.in_javascript && func.binding(&c.sym).is_some_and(|(_, ty, _)| matches!(ty, Ty::Fn(_))) {
+            let unknown = self.unknown();
+            let ty = self.expr(func, &b.left)?;
+            self.coerce(func, b.left.span(), unknown, ty)?;
+            return self.library_call(func, b.span, "__isInstance", unknown, vec![super::records::arg((*b.right).clone())], None);
+        }
         let Some(classes) = self.classes_named(&c.sym) else {
             return self.err(c.span, format!("`{}` is not a class", c.sym));
         };

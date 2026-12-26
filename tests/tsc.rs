@@ -1815,3 +1815,11 @@ fn ts_gaps_match_node() {
 fn js_string_raw_matches_node() {
     run_file("js-string-raw", "js");
 }
+
+/// Classes as values in TypeScript: `new () => T` and `typeof C`. The output
+/// is that of Node for what Bun makes of the program, which has parameter
+/// properties.
+#[test]
+fn constructors_match_node() {
+    run("constructors");
+}
