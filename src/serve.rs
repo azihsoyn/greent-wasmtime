@@ -14,7 +14,7 @@ use http_body_util::{BodyExt, Full};
 use greent_wasmtime::executor::Executor;
 use hyper_util::rt::TokioIo;
 use hyper_util::server::conn::auto;
-use wasmtime::component::{Component, Linker, ResourceTable, TaskGroupId};
+use wasmtime::component::{Linker, ResourceTable, TaskGroupId};
 use hyper::header::{HeaderName, HeaderValue};
 use tokio::sync::{Semaphore, mpsc, watch};
 use wasmtime::{Config, Engine, Store, StoreContextMut, StoreLimits, StoreLimitsBuilder};
@@ -484,7 +484,7 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
     config.epoch_interruption(preempt || yield_for_timeouts).async_preemption(async_preemption);
     greent_wasmtime::cpu::Cpu::from_env()?.configure(&mut config);
     let engine = Engine::new(&config)?;
-    let component = Component::new(&engine, bytes)?;
+    let component = greent_wasmtime::embed::component(&engine, bytes)?;
     #[cfg(unix)]
     if async_preemption {
         let text = component.text().as_ptr() as usize;

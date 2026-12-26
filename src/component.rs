@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 use greent_wasmtime::runtime::{GcGate, SafepointPatcher, gated_blocking, gated_task};
-use wasmtime::component::{Component, Linker, ResourceTable, SharedThread, SharedThreadSpawner};
+use wasmtime::component::{Linker, ResourceTable, SharedThread, SharedThreadSpawner};
 use greent_wasmtime::executor::Executor;
 use greent_wasmtime::parker::{Parker, WaiterHandle};
 use wasmtime::{Config, Engine, Store, UpdateDeadline};
@@ -112,7 +112,7 @@ fn run_with(bytes: &[u8], args: &ComponentArgs, parallel: bool) -> wasmtime::Res
     // thread a lot.
     let dense = std::env::var("GREENT_DENSE_MEMORIES").map_or(true, |v| v != "false");
     engine.set_dense_memories(dense && !makes_threads(bytes));
-    let component = match Component::new(&engine, bytes) {
+    let component = match greent_wasmtime::embed::component(&engine, bytes) {
         Ok(component) => component,
         Err(e) => return refused(e),
     };

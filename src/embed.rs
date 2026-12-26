@@ -645,14 +645,18 @@ impl CachedModule {
         let Ok(code) = module.serialize() else { return };
         let mut meta = Vec::new();
         analysis.write(&mut meta);
+        self.write(&meta, &self.code(module.engine()), &code);
+    }
+
+    fn write(&self, analysis: &[u8], path: &std::path::Path, code: &[u8]) {
         let write = |path: &std::path::Path, bytes: &[u8]| {
             // Another process may read the file meanwhile: rename a whole one in.
             let tmp = path.with_extension(format!("tmp{}", std::process::id()));
             std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path))
         };
         let _ = std::fs::create_dir_all(&self.dir)
-            .and_then(|()| write(&self.analysis(), &meta))
-            .and_then(|()| write(&self.code(module.engine()), &code));
+            .and_then(|()| write(&self.analysis(), analysis))
+            .and_then(|()| write(path, code));
         self.trim();
     }
 
@@ -661,6 +665,36 @@ impl CachedModule {
     fn trim(&self) {
         trim_cache(&self.dir, CACHE_SIZE_LIMIT);
     }
+}
+
+/// `Component::new`, with greent's cache of compiled code as modules have
+/// (`GREENT_CACHE=false` turns it off).
+#[cfg(feature = "components")]
+pub fn component(engine: &Engine, bytes: &[u8]) -> wasmtime::Result<wasmtime::component::Component> {
+    use wasmtime::component::Component;
+    #[cfg(feature = "cache")]
+    if env_flag("GREENT_CACHE", true)?
+        && let Some(cached) = CachedModule::find(bytes, false)
+    {
+        let path = cached.code(engine);
+        // SAFETY: as in `CachedModule::load`. A component's bytes are never a
+        // module's, so the key is not either.
+        if let Ok(component) = unsafe { Component::deserialize_file(engine, &path) } {
+            // As in `load`, the time of the last use. A component has no
+            // analysis: the file is empty.
+            let _ = std::fs::File::options()
+                .write(true)
+                .open(cached.analysis())
+                .and_then(|f| f.set_modified(std::time::SystemTime::now()));
+            return Ok(component);
+        }
+        let component = Component::new(engine, bytes)?;
+        if let Ok(code) = component.serialize() {
+            cached.write(&[], &path, &code);
+        }
+        return Ok(component);
+    }
+    Component::new(engine, bytes)
 }
 
 #[cfg(feature = "cache")]
