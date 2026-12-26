@@ -34,7 +34,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
-        n: [1, 2, 3, 4, 5, 6, 7, 8]
+        n: [1, 2]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -52,16 +52,13 @@ jobs:
           rustup default "$RUST_TOOLCHAIN"
           cd greent
           git submodule update --init --depth 1 vendor/wasmtime-src
-          cargo build --release --locked
-          cp target/release/greent "$RUNNER_TEMP/greent-old"
-          git apply "$GITHUB_WORKSPACE/exp/file-key.patch"
-          cargo build --release --locked
+          CARGO_PROFILE_RELEASE_DEBUG=1 cargo build --release --locked
           rustc -O --target wasm32-wasip2 ../exp/mem/mem.rs -o "$RUNNER_TEMP/mem.wasm"
           rustc -O --target wasm32-wasip1 ../exp/mem/mem.rs -o "$RUNNER_TEMP/module.wasm"
 
       - name: Measure
         shell: bash
-        run: python3 exp/mem/key.py "$RUNNER_TEMP/greent-old" "$PWD/greent/target/release/greent" "$RUNNER_TEMP" | tee -a "$GITHUB_STEP_SUMMARY"
+        run: sh exp/mem/startup.sh "$PWD/greent/target/release/greent" "$RUNNER_TEMP/module.wasm"
 
   probe:
     if: inputs.mode == 'profile'
