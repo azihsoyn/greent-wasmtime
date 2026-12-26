@@ -228,6 +228,14 @@ impl<'a> Compiler<'a> {
         self.next_value(make)
     }
 
+    /// Whether it has a `[Symbol.iterator]`, in JavaScript, but what that gives
+    /// is only known when it runs.
+    pub(super) fn found_later(&self, func: &Func, ty: Ty) -> bool {
+        let Ty::Obj(c) = ty else { return false };
+        let has = self.classes[c].methods.contains_key("@iterator") || self.field(c, "@iterator").is_some();
+        has && self.loose_arrays(func) && self.iterated(ty).is_none()
+    }
+
     /// What `next()` of an iterator of type `it` gives as `value`.
     pub(super) fn next_value(&self, it: Ty) -> Option<Ty> {
         let Ty::Obj(it) = it else { return None };
@@ -294,8 +302,7 @@ impl<'a> Compiler<'a> {
     /// gives if it is not one with elements.
     pub(super) fn firsts(&mut self, func: &mut Func, c: &ast::CallExpr) -> R<Ty> {
         let ty = self.expr(func, &c.args[0].expr)?;
-        let iterates = |c: usize| self.classes[c].methods.contains_key("@iterator") || self.field(c, "@iterator").is_some();
-        if self.loose_arrays(func) && (self.is_unknown(ty) || self.record_value(ty).is_some() || matches!(ty, Ty::Union(_)) || (self.iterated(ty).is_none() && matches!(ty, Ty::Obj(c) if iterates(c)))) {
+        if self.loose_arrays(func) && (self.is_unknown(ty) || self.record_value(ty).is_some() || matches!(ty, Ty::Union(_)) || self.found_later(func, ty)) {
             let unknown = self.unknown();
             self.coerce(func, c.span, unknown, ty)?;
             return self.library_call(func, c.span, "__loose_firsts", unknown, vec![c.args[1].clone()], None);

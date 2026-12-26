@@ -97,6 +97,10 @@ impl<'a> Compiler<'a> {
     /// `x.name(args)` with `x`, of any type, on the stack.
     pub(super) fn any_method(&mut self, func: &mut Func, span: Span, name: &str, args: &[ast::ExprOrSpread]) -> R<Ty> {
         self.impure(func);
+        if name == "@iterator" && args.is_empty() && self.loose_arrays(func) {
+            let unknown = self.unknown();
+            return self.library_call(func, span, "__iterate", unknown, Vec::new(), None);
+        }
         let n = self.any_args(func, span, args)?;
         self.dynamic.members.insert((name.to_string(), n));
         self.views = true;
@@ -316,7 +320,8 @@ impl<'a> Compiler<'a> {
             };
             return self.there(func, of.span(), ty, "__notIterable", &name, false);
         }
-        if matches!(ty, Ty::Union(_)) || matches!(ty, Ty::Obj(c) if self.classes[c].name.starts_with(super::infer::SHAPE)) {
+        let shape = matches!(ty, Ty::Obj(c) if self.classes[c].name.starts_with(super::infer::SHAPE));
+        if matches!(ty, Ty::Union(_)) || shape || self.found_later(func, ty) {
             let unknown = self.unknown();
             self.coerce(func, of.span(), unknown, ty)?;
             return Ok(unknown);

@@ -3049,6 +3049,10 @@ class __Each extends __Iterator<unknown> {
   __close(): void { if (this.list === null && !this.over) { this.over = true; __return(this.from); } }
 }
 function __each(x: unknown): __Each { return new __Each(x); }
+// `x[Symbol.iterator]()`
+function __iterate(x: unknown): unknown {
+  return __kind(x) === 7 && __kind(__ownItems(x)) !== 6 && __collection(x) === "" ? __iteratorOf(x) : new __Each(x);
+}
 
 // All that an `any` gives when it is iterated, as it is now.
 function __itemsOf(x: unknown): unknown[] {

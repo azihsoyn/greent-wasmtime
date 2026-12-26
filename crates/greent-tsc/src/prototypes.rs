@@ -171,6 +171,13 @@ fn says(s: &ast::Stmt) -> Option<(String, Says)> {
                 };
                 return Some((p.to_string(), what));
             }
+            // `P.prototype[Symbol.iterator] = function* () { ... }`
+            if let (ast::MemberProp::Computed(k), ast::Expr::Fn(f)) = (&m.prop, value) {
+                if member(&k.expr).is_some_and(|(of, _)| name(of) == Some("Symbol")) {
+                    let key = ast::PropName::Computed(k.clone());
+                    return Some((prototype(&m.obj)?.to_string(), Says::Members(vec![method(key, f.function.clone(), ast::MethodKind::Method, false, span)])));
+                }
+            }
             let (of, prop) = member(&to)?;
             if let Some(p) = prototype(of) {
                 let what = match value {

@@ -43,9 +43,9 @@ fn bound(n: &impl VisitWith<Bound>) -> HashSet<String> {
 
 /// The names that something uses and does not declare itself.
 #[derive(Default)]
-struct Free {
+pub(super) struct Free {
     bound: Vec<HashSet<String>>,
-    names: HashSet<String>,
+    pub(super) names: HashSet<String>,
 }
 
 impl Free {
@@ -131,7 +131,7 @@ pub(super) struct Global<'n>(pub(super) &'n str, pub(super) &'n str);
 /// The names that parameters, a `catch` or the head of a loop declare, and
 /// type parameters.
 #[derive(Default)]
-struct Heads(HashSet<String>);
+pub(super) struct Heads(pub(super) HashSet<String>);
 
 impl Visit for Heads {
     fn visit_binding_ident(&mut self, b: &ast::BindingIdent) {
@@ -146,7 +146,7 @@ impl Visit for Heads {
 
 /// The `var`s of a function, also those in blocks.
 #[derive(Default)]
-struct Vars(Heads);
+pub(super) struct Vars(pub(super) Heads);
 
 impl Visit for Vars {
     fn visit_var_decl(&mut self, v: &ast::VarDecl) {
@@ -160,7 +160,7 @@ impl Visit for Vars {
 }
 
 /// The names that these statements themselves declare.
-fn direct<'s>(stmts: impl IntoIterator<Item = &'s ast::Stmt>) -> HashSet<String> {
+pub(super) fn direct<'s>(stmts: impl IntoIterator<Item = &'s ast::Stmt>) -> HashSet<String> {
     let mut names = Heads::default();
     for s in stmts {
         let ast::Stmt::Decl(d) = s else { continue };
@@ -177,7 +177,7 @@ fn direct<'s>(stmts: impl IntoIterator<Item = &'s ast::Stmt>) -> HashSet<String>
     names.0
 }
 
-fn heads(n: &impl VisitWith<Heads>) -> HashSet<String> {
+pub(super) fn heads(n: &impl VisitWith<Heads>) -> HashSet<String> {
     let mut names = Heads::default();
     n.visit_with(&mut names);
     names.0
@@ -202,6 +202,17 @@ impl Global<'_> {
 }
 
 impl VisitMut for Global<'_> {
+    fn visit_mut_object_pat_prop(&mut self, p: &mut ast::ObjectPatProp) {
+        match p {
+            ast::ObjectPatProp::Assign(a) => {
+                a.value.visit_mut_with(self);
+                if &*a.key.id.sym == self.0 {
+                    Rename(self.0, self.1).visit_mut_object_pat_prop(p);
+                }
+            }
+            p => p.visit_mut_children_with(self),
+        }
+    }
     fn visit_mut_function(&mut self, f: &mut ast::Function) {
         let mut names = heads(&f.params);
         names.extend(heads(&f.type_params));
@@ -471,6 +482,8 @@ struct Lift {
     lifted: Vec<ast::Stmt>,
     /// The new names, and the old ones.
     names: Vec<(String, String)>,
+    /// The variables that lifted classes take (`captures.rs`).
+    needs: super::captures::Needs,
 }
 
 impl Lift {
@@ -507,6 +520,7 @@ impl Lift {
             super::prototypes::classes(stmts);
             later(stmts);
         }
+        let needs = if self.javascript { super::captures::close(stmts, &self.needs) } else { Default::default() };
         let mut found: Vec<(String, u32, HashSet<String>)> = Vec::new();
         let mut stored = Stored::default();
         for s in stmts.iter() {
@@ -537,6 +551,9 @@ impl Lift {
         }
         for (name, at, _) in &found {
             let new = format!("{name}%{at}");
+            if let Some(n) = needs.get(name) {
+                self.needs.insert(new.clone(), n.clone());
+            }
             stmts.visit_mut_with(&mut Rename(name, &new));
             self.names.push((new, name.clone()));
         }
@@ -672,7 +689,7 @@ pub(super) fn lift(m: &mut ast::Module, javascript: bool) -> Vec<(String, String
             }
         }
     }
-    let mut lift = Lift { javascript, around: Vec::new(), lifted: Vec::new(), names: Vec::new() };
+    let mut lift = Lift { javascript, around: Vec::new(), lifted: Vec::new(), names: Vec::new(), needs: Default::default() };
     if javascript {
         let mut body = Vec::new();
         for mut i in std::mem::take(&mut m.body) {
@@ -683,6 +700,9 @@ pub(super) fn lift(m: &mut ast::Module, javascript: bool) -> Vec<(String, String
             lift.names.append(&mut found.names);
         }
         m.body = body;
+        let mut capture = super::captures::Capture::default();
+        m.visit_mut_with(&mut capture);
+        lift.names.append(&mut capture.names);
     }
     m.visit_mut_with(&mut lift);
     let mut at = 0;

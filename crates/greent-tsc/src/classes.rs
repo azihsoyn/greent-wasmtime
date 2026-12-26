@@ -1225,7 +1225,7 @@ impl<'a> Compiler<'a> {
         if let ("Map" | "Set", Some([a])) = (&*c.sym, n.args.as_deref()) {
             if !matches!(super::strip(&a.expr), ast::Expr::Array(_)) && a.spread.is_none() {
                 let ty = self.aside(func, &a.expr)?.0;
-                if ty == Ty::Str || self.iterated(ty).is_some() {
+                if ty == Ty::Str || self.iterated(ty).is_some() || self.found_later(func, ty) {
                     let all = ast::ExprOrSpread { spread: Some(a.span()), expr: a.expr.clone() };
                     let all = ast::Expr::Array(ast::ArrayLit { span: a.span(), elems: vec![Some(all)] });
                     spread = ast::NewExpr { args: Some(vec![ast::ExprOrSpread { spread: None, expr: Box::new(all) }]), ..n.clone() };
