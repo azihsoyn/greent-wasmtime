@@ -85,7 +85,7 @@ export class Channel<T> {
   recv(): Promise<IteratorResult<T, undefined>> {
     this.#lock.lock();
     if (this.#first < this.#values.length) {
-      const value = this.#values[this.#first++];
+      const value: T = this.#values[this.#first++];
       if (this.#first >= 32 && this.#first * 2 >= this.#values.length) {
         this.#values = this.#values.slice(this.#first);
         this.#first = 0;

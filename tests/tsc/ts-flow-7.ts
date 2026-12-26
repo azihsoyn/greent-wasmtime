@@ -1,0 +1,1 @@
+const xs = [1, 2, 3]; Promise.all(xs).then((x) => console.log(x)); const f = async <R,>(n: number, g: (n: number) => R) => Promise.all([n, n + 1].map((x) => g(x))); f(2, (x) => x * 2).then((x) => console.log(x));

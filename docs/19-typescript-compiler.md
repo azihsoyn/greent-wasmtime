@@ -63,6 +63,7 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 - 型の付いたコードの `[Symbol.toPrimitive]`・`valueOf` は、型が分かっている所ではメソッドの直接の呼び出しになる（`Compiler::primitive`）。型の無い値では、ライブラリの `__primitive` がクラスの番号で分かれる関数（`$v_primitive`）を呼ぶ。`[Symbol.toStringTag]` も同じ（`$v_tag`）。どちらも、これらを定義したプログラムにだけ入る。`Object.prototype.toString.call(x)`・`Object.prototype.hasOwnProperty.call(o, k)`・`Array.prototype.slice.call(x)` などは、ふつうの呼び出しに書き換える（`known.rs`）
 - 型の無い引数 `{ times = 3, when = (x: unknown) => true } = {}` は、既定値の式から型を作る（`defaults.rs`）。ほかに型を決めるものが無い関数（宣言、クラスのメソッド、型の無い `const` の関数）だけ
 - 型を書かずに作ったリテラル（`const ps = [{ x: 1, y: 2 }]`）を `Point[]` の引数に渡すと、配列の要素の型が合わない。そのときだけ、次のコンパイルでリテラルの型と `Point` を同じ型にする（`merged.rs`）
+- 正規表現は照合の途中の状態を持つので、スレッドのあるプログラムでは、スレッドごとに自分の写しで照合する（`library.ts` の `__ownPattern`）。`lastIndex` は `RegExp` のものなので、`g` や `y` の付いた正規表現を複数のスレッドで `exec` すると、位置は混ざる
 - TypeScript が同じと見る型が、ここでは別の型になることがある（`Box<any>` と `Box<number>`、再帰する型 `Json` の内と外の `Json[]`）。まず別の型のままコンパイルし、エラーになったプログラムだけ、`Box<any>` を `any`、`Json[]` を `unknown[]` として、もう一度コンパイルする（`or_any`、`cycles.rs`）。再帰する型があれば、3 回目は `Json` から作った配列（`Json[]`）も `unknown[]` にする。それでもだめなら、最初のエラーを出す
 - 定数のシンボルのキーは説明を含む（`symbols.rs`）。`console.log` はそこから `Symbol(tag)` を表示する。そのための行は、シンボルを使うプログラムにだけ入る
 - `K` が型引数の `Pick<T, K>` と `Omit<T, K>` は、どのフィールドも無いことがある型になる。`pick(o, "a", "b")` のように呼ぶ側がキーを文字列で書いていれば、結果をそのフィールドだけの新しいオブジェクトに写し、フィールドの型も決まる（`picked`）。`delete r[k]` する `const r = { ...o }` は `Partial` になる（`deletes.rs`）。ジェネリック関数の具体化の番号は、コンパイルをやり直しても変わらない（`Numbers`）。前のコンパイルで分かったことは、その名前で覚えているため

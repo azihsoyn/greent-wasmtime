@@ -1,0 +1,9 @@
+// Actors with typed messages, a bus, and results that come back through promises.
+import { go, Channel } from "greent:threads";
+type Msg = { type: "add"; n: number } | { type: "get"; reply: (n: number) => void } | { type: "stop" };
+abstract class Actor<M> { protected readonly box = new Channel<M>(16); readonly ended: Promise<number>; readonly name: string; constructor(name: string) { this.name = name; this.ended = this.loop(); } protected abstract on(m: M): boolean; private async loop() { let n = 0; for await (const m of this.box) { n++; if (!this.on(m)) break; } return n; } tell(m: M) { return this.box.send(m); } }
+class Counter extends Actor<Msg> { private total = 0; protected on(m: Msg) { switch (m.type) { case "add": this.total += m.n; return true; case "get": m.reply(this.total); return true; case "stop": return false; } } ask() { return new Promise<number>((reply) => { void this.tell({ type: "get", reply }); }); } }
+const cs = [1, 2, 3].map((i) => new Counter(`c${i}`)); await Promise.all(Array.from({ length: 30 }, (_, i) => go(async () => { await cs[i % 3].tell({ type: "add", n: i }); }))); console.log(await Promise.all(cs.map((c) => c.ask())));
+for (const c of cs) await c.tell({ type: "stop" }); console.log(await Promise.all(cs.map(async (c) => `${c.name}:${await c.ended}`)));
+type Events = { tick: { at: number }; log: string }; class Bus<E> { private subs: { [K in keyof E]?: ((e: E[K]) => void)[] } = {}; on<K extends keyof E>(k: K, f: (e: E[K]) => void) { (this.subs[k] ??= []).push(f); return this; } emit<K extends keyof E>(k: K, e: E[K]) { this.subs[k]?.forEach((f) => f(e)); } }
+const lines: string[] = []; const bus = new Bus<Events>().on("tick", ({ at }) => lines.push(`t${at}`)).on("log", (s) => lines.push(s.toUpperCase())); const at = await go(() => [3, 1, 2].sort((a, b) => a - b)); at.forEach((n) => bus.emit("tick", { at: n })); bus.emit("log", "end"); console.log(lines);

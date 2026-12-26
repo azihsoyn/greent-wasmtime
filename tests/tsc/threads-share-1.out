@@ -1,0 +1,44 @@
+[
+  '<aab> <ab> <a>',
+  '<aab> <ab> <aaab> <ab> <a>',
+  '<aab> <ab> <aaab> <ab> <aaab> <ab> <a>',
+  '<aab> <ab> <aaab> <ab> <aaab> <ab> <aaab> <ab> <a>',
+  '<aab> <ab> <aaab> <ab> <aaab> <ab> <aaab> <ab> <aaab> <ab> <a>',
+  '<aab> <ab> <aaab> <ab> <aaab> <ab> <aaab> <ab> <aaab> <ab> <aaab> <ab> <a>',
+  '<aab> <ab> <aaab> <ab> <aaab> <ab> <aaab> <ab> <aaab> <ab> <aaab> <ab> <aaab> <ab> <a>',
+  '<aab> <ab> <aaab> <ab> <aaab> <ab> <aaab> <ab> <aaab> <ab> <aaab> <ab> <aaab> <ab> <aaab> <ab> <a>'
+]
+[
+  'x|y|z0|w',
+  'x|y|z1|w',
+  'x|y|z2|w',
+  'x|y|z3|w',
+  'x|y|z4|w',
+  'x|y|z5|w',
+  'x|y|z6|w',
+  'x|y|z7|w'
+]
+[
+  3, 4, 5,  6,
+  7, 8, 9, 10
+]
+[
+  1, 1, 1, 1,
+  1, 1, 1, 1
+]
+[
+  '0a[cbc]d0',
+  '1a[cbc]d1',
+  '2a[cbc]d2',
+  '3a[cbc]d3',
+  '4a[cbc]d4',
+  '5a[cbc]d5',
+  '6a[cbc]d6',
+  '7a[cbc]d7'
+]
+[
+  false, true,
+  false, true,
+  false, true,
+  false, true
+]

@@ -1350,6 +1350,11 @@ impl Joiner<'_> {
         if ["__symbol", "__symbolAt", "__symbolFor"].iter().any(|f| wanted.contains(*f)) || keys.0.iter().any(|k| super::symbols::is_key(k)) {
             library_text = library_text.replace("//%3 ", "");
         }
+        // Threads can share a `RegExp`.
+        if ["__go", "__startWorker", "Worker"].iter().any(|f| wanted.contains(*f)) {
+            let own = |text: String, re: &str| text.replace(&format!("{re}.pattern/*own*/"), &format!("__ownPattern({re})"));
+            library_text = own(own(library_text.replace("//%4 ", ""), "re"), "this");
+        }
         if keys.0.contains("then") {
             library_text = library_text.replace("//%h ", "");
         }

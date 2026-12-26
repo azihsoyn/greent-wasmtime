@@ -1,0 +1,1 @@
+const seen = new Set<string>(); const f = <T,>(g: () => T) => g(); const ls = ["a", "b"]; const next = f(() => { if (ls.length === 0) return []; return ls.filter((l) => !seen.has(l) && !!seen.add(l)); }); console.log(next.map((l) => l + 1));

@@ -55,9 +55,20 @@ fn known(e: &ast::Expr) -> Option<Known> {
 pub(super) struct Literals(HashMap<String, Option<Known>>);
 
 impl Literals {
-    pub(super) fn of(module: &ast::Module) -> Literals {
+    /// `in_library`: whether the text there is the library's. What it calls
+    /// its variables says nothing of the program's.
+    pub(super) fn of(module: &ast::Module, in_library: impl Fn(Span) -> bool) -> Literals {
         let mut l = Literals::default();
-        module.visit_with(&mut l);
+        for i in &module.body {
+            let library = match i {
+                ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Fn(f))) => f.ident.sym.starts_with("__") && in_library(f.function.span),
+                ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Class(c))) => c.ident.sym.starts_with("__") && in_library(c.class.span),
+                _ => false,
+            };
+            if !library {
+                i.visit_with(&mut l);
+            }
+        }
         l
     }
 }
@@ -68,7 +79,7 @@ impl Visit for Literals {
             let k = d.init.as_deref().and_then(known).filter(|_| v.kind == ast::VarDeclKind::Const);
             match (&d.name, k) {
                 (ast::Pat::Ident(i), Some(k)) => {
-                    self.0.entry(i.id.sym.to_string()).and_modify(|e| *e = None).or_insert(Some(k));
+                    self.0.entry(i.id.sym.to_string()).and_modify(|e| *e = e.filter(|e| *e == k)).or_insert(Some(k));
                 }
                 (name, _) => name.visit_with(self),
             }

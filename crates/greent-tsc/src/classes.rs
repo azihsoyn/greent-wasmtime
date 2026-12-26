@@ -137,6 +137,8 @@ impl<'a> Compiler<'a> {
         // `Json[]` made of a `Json`, which has the member `unknown[]` for it.
         let elem = match elem {
             Ty::Union(u) if self.any_classes.0 > 1 && self.members(u).iter().any(|m| matches!(m, Ty::Arr(k) if self.is_unknown(self.elem(*k)))) => self.unknown(),
+            // `R[]` of a function that gives nothing.
+            Ty::Void => Ty::Undef,
             t => t,
         };
         let mut arrays = self.arrays.borrow_mut();
@@ -196,10 +198,7 @@ impl<'a> Compiler<'a> {
                 ast::TsEntityName::Ident(i) => {
                     let known = self.class_ids.contains_key(&*i.sym) || self.generic_classes.contains_key(&*i.sym) || self.generic_objects.contains_key(&*i.sym);
                     match (&*i.sym, r.type_params.as_deref().map(|ta| &ta.params[..])) {
-                        ("Array" | "ReadonlyArray", Some([t])) if !known => match self.ty(t)? {
-                            Ty::Void | Ty::Null => self.err(r.span, unsupported),
-                            e => Ok(self.array(e)),
-                        },
+                        ("Array" | "ReadonlyArray", Some([t])) if !known => Ok(self.array(self.ty(t)?)),
                         ("Readonly", Some([t])) if !known => self.ty(t),
                         ("Awaited", Some([t])) if !known => Ok(self.awaited(self.ty(t)?)),
                         // `ReturnType<typeof f>`.
@@ -235,10 +234,7 @@ impl<'a> Compiler<'a> {
                 }
                 _ => self.err(r.span, unsupported),
             },
-            ast::TsType::TsArrayType(a) => match self.ty(&a.elem_type)? {
-                Ty::Void | Ty::Null => self.err(a.span, unsupported),
-                e => Ok(self.array(e)),
-            },
+            ast::TsType::TsArrayType(a) => Ok(self.array(self.ty(&a.elem_type)?)),
             ast::TsType::TsParenthesizedType(p) => self.ty(&p.type_ann),
             ast::TsType::TsFnOrConstructorType(ast::TsFnOrConstructorType::TsFnType(f)) => self.ts_fn_type(f),
             ast::TsType::TsUnionOrIntersectionType(

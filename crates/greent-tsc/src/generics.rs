@@ -43,6 +43,14 @@ pub(super) struct Snapshot {
     fn_table: usize,
 }
 
+/// `T`.
+fn bare_name(t: &ast::TsType) -> Option<&str> {
+    match super::strip_ts(t) {
+        ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::Ident(i), type_params: None, .. }) => Some(&i.sym),
+        _ => None,
+    }
+}
+
 /// `Box` in `Box<T>`.
 fn generic_name(t: &ast::TsType) -> Option<&str> {
     match super::strip_ts(t) {
@@ -393,7 +401,7 @@ impl<'a> Compiler<'a> {
             if let (Some(h), Some(ret), false) = (hint, &f.return_type, self.in_javascript) {
                 let mut wide = HashMap::new();
                 self.unify(&ret.type_ann, h, &tps, &mut wide);
-                env.extend(wide.into_iter().filter(|(_, t)| matches!(t, Ty::Obj(c) if self.is_tuple(*c))));
+                env.extend(wide.into_iter().filter(|(_, t)| matches!(t, Ty::Obj(c) if self.is_tuple(*c) || self.has_tuple(*c))));
             }
             // What a generic function that returns a function gives, as far as
             // its parameters show it.
@@ -420,6 +428,13 @@ impl<'a> Compiler<'a> {
             if let (Some(h), Some(ret)) = (hint, shown.as_ref().filter(|_| f.return_type.is_some() || !self.in_javascript)) {
                 let mut wide = HashMap::new();
                 self.unify(ret, h, &tps, &mut wide);
+                // `return xs.reduce((a, b) => a + b, 0)` where `number |
+                // string` is expected: the sum is a number.
+                if let (Some(p), false) = (bare_name(ret), self.in_javascript) {
+                    if matches!((env.get(p), wide.get(p)), (Some(Ty::Num | Ty::Str | Ty::Bool), Some(Ty::Union(_) | Ty::Opt))) {
+                        wide.remove(p);
+                    }
+                }
                 for (p, w) in wide {
                     let fits = match env.get(&p) {
                         None | Some(Ty::Null) => true,
@@ -435,6 +450,8 @@ impl<'a> Compiler<'a> {
         for p in &tps {
             match env.get(p) {
                 Some(Ty::Null) | None if self.in_javascript => args.push(self.unknown()),
+                // The elements of a `null[]`.
+                Some(Ty::Null) if name.starts_with("__array_") => args.push(Ty::Null),
                 Some(Ty::Null) | None => {
                     let of = f.type_params.as_ref().and_then(|t| t.params.iter().find(|t| *t.name.sym == **p));
                     // One that no parameter names, as in `get<T>(k: string): T`,

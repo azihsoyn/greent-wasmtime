@@ -545,7 +545,9 @@ impl<'a> Compiler<'a> {
             }
         }
         if found.is_empty() {
-            return None;
+            // `const v: unknown = 1`: nothing runs where `v` is a `C`.
+            let never = self.is_unknown(declared) && matches!(now, Ty::Int | Ty::Num | Ty::Str | Ty::Bool);
+            return classes.first().filter(|_| never && !self.in_javascript).map(|c| (key, *c));
         }
         // A class stands for its subclasses.
         let all = found.clone();

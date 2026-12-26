@@ -252,6 +252,12 @@ impl<'a> Compiler<'a> {
         self.tuple_of(a.span, &types).map(Some)
     }
 
+    /// Whether `c` is a type such as `{ at: [number, number] }`, which a
+    /// literal only has if it is expected.
+    pub(super) fn has_tuple(&self, c: usize) -> bool {
+        self.classes[c].object.is_some() && self.classes[c].fields.iter().any(|f| matches!(f.1, Ty::Obj(t) if self.is_tuple(t)))
+    }
+
     pub(super) fn is_tuple(&self, c: usize) -> bool {
         matches!(&self.classes[c].object, Some(Object::Shape(m)) if tuple_members(m))
     }

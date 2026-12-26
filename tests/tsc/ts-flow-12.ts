@@ -1,0 +1,1 @@
+const L = /^(?<at>\d+) (?<ms>\d+)ms$/; const p = (s: string) => { const g = L.exec(s)?.groups; if (!g) return "no"; return g.ms; }; console.log(p("1 5ms"), p("x")); const h = (s: string): string => { const g = L.exec(s)?.groups; return g ? g.ms : "none"; }; console.log(h("1 5ms"), h("x"));

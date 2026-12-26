@@ -2028,12 +2028,30 @@ fn ts_form_programs_match_node() {
     }
 }
 
-/// A pool, a pipeline, one table behind a mutex, a map-reduce and k-means on
-/// green threads. The output is Node's with `greent:threads` written there for
+/// Pools, pipelines, actors, graphs of tasks, searches and tables on green
+/// threads. The output is Node's with `greent:threads` written there for
 /// one thread.
 #[test]
 fn threads_programs_match_one_thread() {
-    for i in 1..=5 {
+    for i in 1..=13 {
         run(&format!("threads-program-{i}"));
+    }
+}
+
+/// Threads that use one pattern, format, date, encoder, map or string at once.
+#[test]
+fn threads_share_objects_of_the_library() {
+    for i in 1..=5 {
+        run(&format!("threads-share-{i}"));
+    }
+}
+
+/// Lists of what functions without a value give, `null[]`, `return []` in
+/// functions without a return type, functions out of unions, and `match` with
+/// patterns whose flags only the running program knows.
+#[test]
+fn ts_flow_programs_match_node() {
+    for i in 1..=14 {
+        run(&format!("ts-flow-{i}"));
     }
 }

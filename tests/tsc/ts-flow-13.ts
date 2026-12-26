@@ -1,0 +1,1 @@
+const re = /(a+)(b)?/g; console.log("aab".match(re)?.length, "aab".match(re)!.length, "x".match(re)?.length); const f = (s: string) => s.match(re)?.length; console.log(f("aab a")); const g = (s: string) => s.match(/a/g)?.length ?? 0; console.log(g("aaa"), "aXa".match(/a/g)?.join("-"), "aXb".match(/a(X)/)?.[1]);

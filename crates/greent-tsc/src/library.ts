@@ -5500,6 +5500,9 @@ class TextDecoder {
 // the ranges of those above.
 class __Pattern {
   source: string;
+  // The thread that uses it, by its `__patterns`.
+  //%4 home: Map<string, __Pattern> = __patterns;
+  //%4 flags: string;
   code: __I32 | null = null;
   size: number = 0;
   // Two slots for each group, and those of loops.
@@ -5531,6 +5534,7 @@ class __Pattern {
 
   constructor(source: string, flags: string) {
     this.source = source;
+    //%4 this.flags = flags;
     this.ignoreCase = flags.includes("i");
     this.multiline = flags.includes("m");
     this.dotAll = flags.includes("s");
@@ -6278,6 +6282,25 @@ function __withCases(r: number[]): number[] {
 }
 
 const __patterns: Map<string, __Pattern> = new Map<string, __Pattern>();
+// A `RegExp` that several threads use has the pattern of the one that made it,
+// which holds the state of a search. Each thread searches with its own: in
+// programs with threads the compiler writes this for `re.pattern/*own*/`.
+//%4 let __theirPattern: __Pattern | null = null;
+//%4 let __samePattern: __Pattern | null = null;
+//%4 function __ownPattern(re: RegExp): __Pattern {
+//%4   const p = re.pattern;
+//%4   if (p.home === __patterns) return p;
+//%4   if (p === __theirPattern && __samePattern !== null) return __samePattern;
+//%4   const key = p.flags + "/" + p.source;
+//%4   let own = __patterns.get(key);
+//%4   if (own === undefined) {
+//%4     own = new __Pattern(p.source, p.flags);
+//%4     __patterns.set(key, own);
+//%4   }
+//%4   __theirPattern = p;
+//%4   __samePattern = own;
+//%4   return own;
+//%4 }
 // Those that are written out in the program, by their numbers.
 const __literals: (RegExp | null)[] = [];
 
@@ -6445,7 +6468,7 @@ class RegExp {
   get hasIndices(): boolean { return this.flags.includes("d"); }
   toString(): string { return "/" + this.source + "/" + this.flags; }
   __find(s: string): boolean {
-    const p = this.pattern, moves = this.global || this.sticky;
+    const p = this.pattern/*own*/, moves = this.global || this.sticky;
     const from = moves ? this.lastIndex : 0;
     if (from > s.length || !p.find(s, from, this.sticky)) {
       if (moves) this.lastIndex = 0;
@@ -6455,7 +6478,7 @@ class RegExp {
     return true;
   }
   test(s: string): boolean { return this.__find(s); }
-  exec(s: string): RegExpMatchArray | null { return this.__find(s) ? new RegExpMatchArray(this.pattern, s) : null; }
+  exec(s: string): RegExpMatchArray | null { return this.__find(s) ? new RegExpMatchArray(this.pattern/*own*/, s) : null; }
 }
 // The pattern with number `i` of those that are written out in the program.
 function __shared(source: string, flags: string, i: number): RegExp {
@@ -6590,10 +6613,21 @@ function __after(re: RegExp, s: string, i: number): number {
   }
   return i + 1;
 }
-function __re_match(s: string, re: RegExp): RegExpMatchArray | null { return re.exec(s); }
+function __re_match(s: string, re: RegExp): RegExpMatchArray | null {
+  if (!re.global) return re.exec(s);
+  // The compiler did not see the flag `g`. All matches, without an index.
+  const all = __re_matches(s, re);
+  if (all === null) return null;
+  const m = new RegExpMatchArray(re.pattern/*own*/, s);
+  m.items = new Array<string | undefined>(all.length);
+  for (let i = 0; i < all.length; i++) m.items[i] = all[i];
+  m.index = -1;
+  m.groups = undefined;
+  return m;
+}
 // `s.match(re)` with the flag `g`.
 function __re_matches(s: string, re: RegExp): string[] | null {
-  const out: string[] = [], p = re.pattern;
+  const out: string[] = [], p = re.pattern/*own*/;
   let at = 0;
   while (at <= s.length && p.find(s, at, re.sticky)) {
     const from = p.caps[0], to = p.caps[1];
@@ -6607,9 +6641,9 @@ function __re_matchAll(s: string, re: RegExp): __Iterator<RegExpMatchArray> {
   if (!re.global) throw new TypeError("String.prototype.matchAll called with a non-global RegExp argument");
   return new __Matches(re, s);
 }
-function __re_search(s: string, re: RegExp): number { return re.pattern.find(s, 0, re.sticky) ? re.pattern.caps[0] : -1; }
+function __re_search(s: string, re: RegExp): number { return re.pattern/*own*/.find(s, 0, re.sticky) ? re.pattern/*own*/.caps[0] : -1; }
 function __re_split(s: string, re: RegExp, limit?: number): string[] {
-  const out: string[] = [], p = re.pattern, max = limit ?? 4294967295;
+  const out: string[] = [], p = re.pattern/*own*/, max = limit ?? 4294967295;
   if (max === 0) return out;
   if (s === "") return p.find(s, 0, true) ? out : [""];
   let from = 0, at = 0;
@@ -6633,7 +6667,7 @@ function __re_split(s: string, re: RegExp, limit?: number): string[] {
 }
 function __re_replace(s: string, re: RegExp, all: boolean, by: string | ((m: RegExpMatchArray) => string)): string {
   if (all && !re.global) throw new TypeError("String.prototype.replaceAll called with a non-global RegExp argument");
-  const p = re.pattern, marks = typeof by === "string" && by.includes("$");
+  const p = re.pattern/*own*/, marks = typeof by === "string" && by.includes("$");
   const parts: string[] = [];
   let from = 0, at = re.sticky && !re.global ? re.lastIndex : 0;
   while (at <= s.length && p.find(s, at, re.sticky)) {

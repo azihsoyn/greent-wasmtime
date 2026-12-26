@@ -271,7 +271,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             texts: RefCell::default(),
             stores: Cell::new(false),
             overloads: HashMap::new(),
-            patterns: patterns::Literals::of(module),
+            patterns: patterns::Literals::of(module, |s| at(s).starts_with("library.ts:")),
             dispatch: BTreeSet::new(),
             lits: Vec::new(),
             str_fns: BTreeSet::new(),
@@ -715,6 +715,8 @@ struct Func {
     /// While a closure's body is compiled only to learn its return type:
     /// the type of its first `return`, once seen.
     infer_ret: Option<Option<Ty>>,
+    /// Whether that is only from `return []`, which says no type of elements.
+    empty_ret: bool,
     /// The unions narrowed here (`narrow.rs`), whether the next read gives
     /// the union all the same, and the variables that closures assign.
     narrow: narrow::State,
@@ -781,6 +783,7 @@ impl Func {
             captured: HashSet::new(),
             fixed: HashSet::new(),
             infer_ret: None,
+            empty_ret: false,
             narrow: Vec::new(),
             literal_this: None,
             hint: None,
@@ -1491,6 +1494,11 @@ impl<'a> Compiler<'a> {
             self.coerce(func, span, unknown, got)?;
             return self.coerce(func, span, want, unknown);
         }
+        if got == Ty::Void && !self.in_javascript && self.takes_undefined(want) {
+            // `[f()]`, where `f` gives nothing.
+            func.emit(self.undefined_of(want));
+            return Ok(());
+        }
         match (want, got) {
             (Ty::Opt, Ty::Opt) | (Ty::Num, Ty::Opt) => return Ok(()),
             (Ty::Opt, Ty::Int) => {
@@ -1645,7 +1653,7 @@ impl<'a> Compiler<'a> {
                                 got
                             };
                             stored = got;
-                            if got.nullish() && ann.is_none() && (got != Ty::Undef || v.kind != ast::VarDeclKind::Const || self.in_javascript) {
+                            if got.nullish() && ann.is_none() && (v.kind != ast::VarDeclKind::Const || self.in_javascript) {
                                 return self.err(d.span, format!("`{name}` needs a type"));
                             }
                             let mut ty = ann.unwrap_or(got);
@@ -1689,8 +1697,15 @@ impl<'a> Compiler<'a> {
                     },
                     None => Ty::Void,
                 };
+                let empty = !self.in_javascript && matches!(r.arg.as_deref().map(strip), Some(ast::Expr::Array(a)) if a.elems.is_empty());
+                let before = std::mem::replace(&mut func.empty_ret, empty);
                 let all = match func.infer_ret.flatten() {
                     None => ty,
+                    Some(t @ Ty::Arr(_)) if empty => {
+                        func.empty_ret = before;
+                        t
+                    }
+                    Some(Ty::Arr(_)) if before && matches!(ty, Ty::Arr(_)) => ty,
                     Some(t) if t == ty => t,
                     Some(Ty::Void) if ty != Ty::Void => self.optional(ty),
                     Some(t) if ty == Ty::Void => self.optional(t),
@@ -2812,6 +2827,12 @@ impl<'a> Compiler<'a> {
             }
             _ if self.assignable(want, got) => {
                 self.coerce(func, span, want, got)?;
+                Ok(want)
+            }
+            // `f as (x: string | number) => void`, which can hold a function
+            // of another type.
+            (Ty::Fn(_), Ty::Union(u)) if self.members(u).iter().any(|m| matches!(m, Ty::Fn(_)) && *m != want) => {
+                self.take(func, want);
                 Ok(want)
             }
             (want, Ty::Union(_)) if self.assignable(got, want) => {
