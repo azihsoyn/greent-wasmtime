@@ -59,6 +59,7 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     files.iter().for_each(|f| f.visit_with(&mut own));
     let mut extended = Extended(HashSet::new());
     files.iter_mut().for_each(super::prototypes::classes);
+    super::class_values::statics(files);
     files.iter().for_each(|f| f.visit_with(&mut extended));
     let mut plainer = Plainer { own: own.0, extended: extended.0, this: super::this::take(files) };
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut plainer));

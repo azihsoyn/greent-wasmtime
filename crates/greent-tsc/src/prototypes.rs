@@ -352,7 +352,19 @@ pub(super) fn classes(stmts: &mut Vec<ast::Stmt>) {
         made.insert(p);
     }
     let mut members: Vec<(String, ast::ClassMember)> = Vec::new();
+    // The static members that the classes have themselves come first.
     let mut statics: HashSet<(String, String)> = HashSet::new();
+    for s in stmts.iter() {
+        let ast::Stmt::Decl(ast::Decl::Class(c)) = s else { continue };
+        for m in &c.class.body {
+            let name = match m {
+                ast::ClassMember::Method(m) if m.is_static => super::objects::prop_name(&m.key),
+                ast::ClassMember::ClassProp(f) if f.is_static => super::objects::prop_name(&f.key),
+                _ => None,
+            };
+            statics.extend(name.map(|n| (c.ident.sym.to_string(), n)));
+        }
+    }
     let mut said = said.into_iter();
     stmts.retain(|_| {
         let Some((p, what)) = said.next().flatten().filter(|(p, _)| made.contains(p)) else { return true };

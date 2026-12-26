@@ -1,0 +1,498 @@
+//! Classes as values in JavaScript: `const C = A`, `{ a: A }`, `new C()`,
+//! `x instanceof C` and `x.constructor`. A class as a value is a function
+//! that makes an instance, and its number (`names.rs`) says which class it
+//! is; `library.ts` asks functions that are written here for the rest.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+
+use swc_common::{Span, Spanned};
+use swc_ecma_ast as ast;
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
+
+use super::{nested::{Global, Rename}, objects::prop_name, records::{arg, ident}, strip};
+
+/// The number of the first class is this one in the kind of a function.
+pub(super) const FIRST: usize = 1 << 20;
+
+/// Functions of the language that can be values. The first ones are also
+/// known where they are given to a function (`desugar.rs`).
+const KNOWN: [&str; 17] = ["String", "Number", "Boolean", "Object", "Array", "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "URIError", "EvalError", "Map", "Set", "WeakMap", "WeakSet", "Date"];
+
+/// The static members of each class of `files`, and what it extends.
+struct Statics {
+    of: HashMap<String, HashSet<String>>,
+    parent: HashMap<String, String>,
+}
+
+impl Statics {
+    /// The class that `name` of class `c` comes from.
+    fn origin(&self, c: &str, name: &str) -> Option<&String> {
+        let mut at = c;
+        loop {
+            if self.of.get(at)?.contains(name) {
+                return Some(self.of.get_key_value(at)?.0);
+            }
+            at = self.parent.get(at)?;
+        }
+    }
+}
+
+fn is_static(m: &ast::ClassMember) -> Option<String> {
+    match m {
+        ast::ClassMember::Method(m) if m.is_static => prop_name(&m.key),
+        ast::ClassMember::ClassProp(p) if p.is_static => prop_name(&p.key),
+        _ => None,
+    }
+}
+
+/// Whether there is a `this` of the function itself.
+#[derive(Default)]
+struct This(bool);
+
+impl Visit for This {
+    fn visit_this_expr(&mut self, _: &ast::ThisExpr) {
+        self.0 = true;
+    }
+    fn visit_function(&mut self, _: &ast::Function) {}
+    fn visit_class(&mut self, _: &ast::Class) {}
+}
+
+/// `this` in a static method of the class.
+struct Is<'c>(&'c ast::Ident);
+
+impl VisitMut for Is<'_> {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        if let ast::Expr::This(t) = e {
+            *e = ast::Expr::Ident(ast::Ident::new_no_ctxt(self.0.sym.clone(), t.span));
+            return;
+        }
+        e.visit_mut_children_with(self);
+    }
+    fn visit_mut_function(&mut self, _: &mut ast::Function) {}
+    fn visit_mut_class(&mut self, _: &mut ast::Class) {}
+}
+
+/// `B.x` as `A.x`, if `B` has it from `A`.
+struct Origins<'s>(&'s Statics);
+
+impl VisitMut for Origins<'_> {
+    fn visit_mut_member_expr(&mut self, m: &mut ast::MemberExpr) {
+        m.visit_mut_children_with(self);
+        if let (ast::Expr::Ident(c), ast::MemberProp::Ident(p)) = (&mut *m.obj, &m.prop) {
+            if let Some(from) = self.0.origin(&c.sym, &p.sym) {
+                c.sym = from.as_str().into();
+            }
+        }
+    }
+}
+
+fn classes(files: &[Vec<ast::Stmt>]) -> impl Iterator<Item = &ast::ClassDecl> {
+    files.iter().flatten().filter_map(|s| if let ast::Stmt::Decl(ast::Decl::Class(c)) = s { Some(c) } else { None })
+}
+
+/// `new.target` in a constructor: the class of what is made.
+struct Target(bool);
+
+impl VisitMut for Target {
+    fn visit_mut_constructor(&mut self, c: &mut ast::Constructor) {
+        let old = std::mem::replace(&mut self.0, true);
+        c.visit_mut_children_with(self);
+        self.0 = old;
+    }
+    fn visit_mut_function(&mut self, f: &mut ast::Function) {
+        let old = std::mem::replace(&mut self.0, false);
+        f.visit_mut_children_with(self);
+        self.0 = old;
+    }
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        e.visit_mut_children_with(self);
+        if let (true, ast::Expr::MetaProp(m)) = (self.0, &*e) {
+            if m.kind == ast::MetaPropKind::NewTarget {
+                let prop = ast::MemberProp::Ident(ast::IdentName::new("constructor".into(), m.span));
+                *e = ast::Expr::Member(ast::MemberExpr { span: m.span, obj: Box::new(ast::Expr::This(ast::ThisExpr { span: m.span })), prop });
+            }
+        }
+    }
+}
+
+/// Gives each class the static methods with a `this` that it has from
+/// others, and names the class in place of `this` in all of them.
+pub(super) fn statics(files: &mut [Vec<ast::Stmt>]) {
+    files.iter_mut().for_each(|f| f.visit_mut_with(&mut Target(false)));
+    let mut all = Statics { of: HashMap::new(), parent: HashMap::new() };
+    let mut with_this: HashMap<String, Vec<ast::ClassMember>> = HashMap::new();
+    for c in classes(files) {
+        let name = c.ident.sym.to_string();
+        all.of.insert(name.clone(), c.class.body.iter().filter_map(is_static).collect());
+        if let Some(ast::Expr::Ident(p)) = c.class.super_class.as_deref() {
+            all.parent.insert(name.clone(), p.sym.to_string());
+        }
+        let uses = |m: &&ast::ClassMember| {
+            let mut this = This::default();
+            if let ast::ClassMember::Method(m) = m {
+                m.function.body.visit_with(&mut this);
+            }
+            this.0 && is_static(m).is_some()
+        };
+        with_this.insert(name, c.class.body.iter().filter(uses).cloned().collect());
+    }
+    if all.of.values().all(|s| s.is_empty()) {
+        return;
+    }
+    for s in files.iter_mut().flatten() {
+        let ast::Stmt::Decl(ast::Decl::Class(c)) = s else { continue };
+        let name = c.ident.sym.to_string();
+        let mut own = all.of[&name].clone();
+        let mut at = &name;
+        let mut far = 0;
+        while let Some(p) = all.parent.get(at).filter(|_| far < 100) {
+            for m in with_this.get(p).into_iter().flatten() {
+                if own.insert(is_static(m).expect("it is static")) {
+                    c.class.body.push(m.clone());
+                }
+            }
+            (at, far) = (p, far + 1);
+        }
+        for m in &mut c.class.body {
+            match m {
+                ast::ClassMember::Method(m) if m.is_static => m.function.body.visit_mut_children_with(&mut Is(&c.ident)),
+                ast::ClassMember::ClassProp(p) if p.is_static => p.value.visit_mut_with(&mut Is(&c.ident)),
+                _ => {}
+            }
+        }
+    }
+    all.of = classes(files).map(|c| (c.ident.sym.to_string(), c.class.body.iter().filter_map(is_static).collect())).collect();
+    files.iter_mut().for_each(|f| f.visit_mut_with(&mut Origins(&all)));
+}
+
+/// Every name that a pattern, an import or a function declares.
+#[derive(Default)]
+struct Declared(HashSet<String>);
+
+impl Visit for Declared {
+    fn visit_binding_ident(&mut self, i: &ast::BindingIdent) {
+        self.0.insert(i.id.sym.to_string());
+    }
+    fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
+        self.0.insert(f.ident.sym.to_string());
+        f.visit_children_with(self);
+    }
+    fn visit_class_decl(&mut self, c: &ast::ClassDecl) {
+        self.0.insert(c.ident.sym.to_string());
+        c.visit_children_with(self);
+    }
+}
+
+/// What the names of classes end with while their uses are looked at.
+const MARK: &str = "%class";
+
+struct Values {
+    declared: HashSet<String>,
+    /// The classes whose constructor has a parameter before a rest parameter.
+    fixed: HashSet<String>,
+    /// The classes that are used as values.
+    used: Vec<String>,
+    /// Whether there is an `x.constructor`.
+    constructor: bool,
+}
+
+impl Values {
+    fn class(&self, e: &ast::Expr) -> Option<String> {
+        let ast::Expr::Ident(i) = strip(e) else { return None };
+        if let Some(c) = i.sym.strip_suffix(MARK) {
+            return Some(c.to_string());
+        }
+        (KNOWN.contains(&&*i.sym) && !self.declared.contains(&*i.sym)).then(|| i.sym.to_string())
+    }
+
+    /// Whether `e` can only be a class by its value.
+    fn computed(&self, e: &ast::Expr) -> bool {
+        match strip(e) {
+            ast::Expr::Ident(i) => !i.sym.ends_with(MARK) && self.declared.contains(&*i.sym),
+            ast::Expr::Member(_) | ast::Expr::Call(_) | ast::Expr::Cond(_) | ast::Expr::Bin(_) | ast::Expr::OptChain(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether `new A(...args)` spreads what is only known at run time over
+    /// parameters.
+    fn spreads(&self, n: &ast::NewExpr) -> bool {
+        let list = |a: &ast::ExprOrSpread| a.spread.is_some() && !matches!(strip(&a.expr), ast::Expr::Array(_));
+        self.class(&n.callee).is_some_and(|c| self.fixed.contains(&c)) && n.args.iter().flatten().any(list)
+    }
+
+    /// Visits what is called.
+    fn callee(&mut self, c: &mut ast::Callee) {
+        match c {
+            ast::Callee::Expr(f) => self.named(f),
+            c => c.visit_mut_with(self),
+        }
+    }
+
+    /// Visits what has a class in a place where only its name can be.
+    fn named(&mut self, e: &mut Box<ast::Expr>) {
+        if self.class(e).is_none() {
+            e.visit_mut_with(self);
+        }
+    }
+}
+
+fn call(f: &str, args: Vec<ast::Expr>, span: Span) -> ast::Expr {
+    ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(ident(f, span))), args: args.into_iter().map(arg).collect(), ..Default::default() })
+}
+
+impl VisitMut for Values {
+    fn visit_mut_class(&mut self, c: &mut ast::Class) {
+        c.super_class.iter_mut().for_each(|e| self.named(e));
+        c.body.visit_mut_with(self);
+    }
+
+    fn visit_mut_prop(&mut self, p: &mut ast::Prop) {
+        if let ast::Prop::Shorthand(i) = p {
+            let e = ast::Expr::Ident(i.clone());
+            if let Some(c) = self.class(&e) {
+                let key = ast::PropName::Ident(ast::IdentName::new(c.into(), i.span));
+                *p = ast::Prop::KeyValue(ast::KeyValueProp { key, value: Box::new(e) });
+            }
+        }
+        p.visit_mut_children_with(self);
+    }
+
+    fn visit_mut_call_expr(&mut self, c: &mut ast::CallExpr) {
+        self.callee(&mut c.callee);
+        for a in &mut c.args {
+            if !matches!(&*a.expr, ast::Expr::Ident(i) if KNOWN[..3].contains(&&*i.sym)) {
+                a.visit_mut_with(self);
+            }
+        }
+    }
+
+    fn visit_mut_member_expr(&mut self, m: &mut ast::MemberExpr) {
+        match &m.prop {
+            // What a class has as a value is asked of the value.
+            ast::MemberProp::Ident(p) if !matches!(&*p.sym, "name" | "length") => self.named(&mut m.obj),
+            ast::MemberProp::PrivateName(_) => self.named(&mut m.obj),
+            _ => m.obj.visit_mut_with(self),
+        }
+        m.prop.visit_mut_with(self);
+    }
+
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        let span = e.span();
+        if let Some(c) = self.class(e) {
+            let n = self.used.iter().position(|u| *u == c).unwrap_or_else(|| {
+                self.used.push(c);
+                self.used.len() - 1
+            });
+            *e = ident(&format!("__class{n}"), span);
+            return;
+        }
+        match e {
+            ast::Expr::New(n) if self.computed(&n.callee) || self.spreads(n) => {
+                let elems = n.args.take().unwrap_or_default().into_iter().map(Some).collect();
+                *e = call("__construct", vec![(*n.callee).clone(), ast::Expr::Array(ast::ArrayLit { span, elems })], span);
+            }
+            ast::Expr::New(n) => {
+                self.named(&mut n.callee);
+                n.args.visit_mut_with(self);
+                return;
+            }
+            ast::Expr::Bin(b) if b.op == ast::BinaryOp::InstanceOf => {
+                if self.computed(&b.right) {
+                    *e = call("__isInstance", vec![(*b.left).clone(), (*b.right).clone()], span);
+                } else {
+                    b.left.visit_mut_with(self);
+                    return;
+                }
+            }
+            ast::Expr::Member(m) if matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "constructor") => {
+                self.constructor = true;
+                *e = call("__constructorOf", vec![(*m.obj).clone()], span);
+            }
+            // `x.constructor.name` needs no class.
+            ast::Expr::Member(m) if matches!((&*m.obj, &m.prop), (ast::Expr::Member(c), ast::MemberProp::Ident(p)) if &*p.sym == "name" && matches!(&c.prop, ast::MemberProp::Ident(p) if &*p.sym == "constructor")) => {
+                if let ast::Expr::Member(c) = &mut *m.obj {
+                    c.obj.visit_mut_with(self);
+                }
+                return;
+            }
+            _ => {}
+        }
+        e.visit_mut_children_with(self);
+    }
+}
+
+/// The functions that say what the classes are that are values.
+pub(super) struct Found {
+    /// Their text. `$C{n}` stands for `names[n]`.
+    pub(super) text: String,
+    pub(super) names: Vec<String>,
+    /// The name of each class that is a value, and the number for `names.rs`.
+    pub(super) shown: Vec<(String, usize)>,
+}
+
+/// The functions that `library.ts` has for a program without such classes.
+pub(super) const ASKED: [&str; 3] = ["__classIs", "__classMember", "__classOf"];
+
+/// Gives `$C{n}` the names of the classes.
+pub(super) struct Named<'n>(pub(super) &'n [String]);
+
+impl VisitMut for Named<'_> {
+    fn visit_mut_ident(&mut self, i: &mut ast::Ident) {
+        if let Some(n) = i.sym.strip_prefix("$C").and_then(|n| n.parse::<usize>().ok()) {
+            i.sym = self.0[n].as_str().into();
+        }
+    }
+}
+
+/// Replaces the classes that are used as values in `files`, whose types have
+/// been added. `shown` gives the name that a class was declared with.
+pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> String) -> Option<Found> {
+    let mut declared = Declared::default();
+    files.iter().for_each(|f| f.visit_with(&mut declared));
+    let all: Vec<ast::ClassDecl> = classes(files).cloned().collect();
+    // Locals can hide them.
+    for c in &all {
+        let name = c.ident.sym.to_string();
+        let marked = format!("{name}{MARK}");
+        files.iter_mut().flatten().for_each(|s| s.visit_mut_with(&mut Global(&name, &marked)));
+    }
+    let own = |c: &ast::ClassDecl| {
+        c.class.body.iter().find_map(|m| if let ast::ClassMember::Constructor(k) = m { Some(k) } else { None }).map(|k| {
+            matches!(k.params.first(), Some(ast::ParamOrTsParamProp::Param(p)) if !matches!(p.pat, ast::Pat::Rest(_)))
+        })
+    };
+    let mut fixed: HashSet<String> = all.iter().filter(|c| own(c) == Some(true)).map(|c| c.ident.sym.to_string()).collect();
+    loop {
+        let from = |c: &&ast::ClassDecl| own(c).is_none() && matches!(c.class.super_class.as_deref(), Some(ast::Expr::Ident(p)) if fixed.contains(p.sym.trim_end_matches(MARK)));
+        let more: Vec<String> = all.iter().filter(from).map(|c| c.ident.sym.to_string()).filter(|c| !fixed.contains(c)).collect();
+        if more.is_empty() {
+            break;
+        }
+        fixed.extend(more);
+    }
+    let mut values = Values { fixed, declared: declared.0, used: Vec::new(), constructor: false };
+    files.iter_mut().for_each(|f| f.visit_mut_with(&mut values));
+    let mut used = values.used;
+    if values.constructor {
+        for c in &all {
+            if !used.iter().any(|u| *u == *c.ident.sym) {
+                used.push(c.ident.sym.to_string());
+            }
+        }
+    }
+    for c in &all {
+        let name = c.ident.sym.to_string();
+        let marked = format!("{name}{MARK}");
+        files.iter_mut().flatten().for_each(|s| s.visit_mut_with(&mut Rename(&marked, &name)));
+    }
+    if used.is_empty() {
+        return None;
+    }
+    let by_name: HashMap<&str, &ast::ClassDecl> = all.iter().map(|c| (&*c.ident.sym, c)).collect();
+    // A class, those that it extends, and the first that is not declared.
+    let line = |name: &str| {
+        let (mut line, mut at) = (Vec::new(), name.to_string());
+        while let Some(c) = by_name.get(&*at).filter(|_| line.len() < 1000) {
+            line.push(*c);
+            match c.class.super_class.as_deref().map(strip) {
+                Some(ast::Expr::Ident(p)) => at = p.sym.to_string(),
+                _ => return (line, None),
+            }
+        }
+        (line, Some(at))
+    };
+    let mut names = used.clone();
+    let (mut text, mut is, mut member, mut numbers) = (String::new(), String::new(), String::new(), Vec::new());
+    for (n, name) in used.iter().enumerate() {
+        let (line, foreign) = line(name);
+        // The constructor that it has, or has from another class.
+        let made = line.iter().find_map(|c| c.class.body.iter().find_map(|m| if let ast::ClassMember::Constructor(k) = m { Some(k) } else { None }));
+        let (mut params, mut rest, mut length) = (0, false, 0);
+        if let Some(k) = made {
+            let pats: Vec<&ast::Pat> = k.params.iter().filter_map(|p| if let ast::ParamOrTsParamProp::Param(p) = p { Some(&p.pat) } else { None }).collect();
+            rest = matches!(pats.last(), Some(ast::Pat::Rest(_)));
+            params = pats.len() - rest as usize;
+            length = pats.iter().take_while(|p| !matches!(p, ast::Pat::Assign(_) | ast::Pat::Rest(_))).count();
+        } else {
+            match foreign.as_deref() {
+                None => {}
+                Some("Map" | "WeakMap" | "Set" | "WeakSet") => params = 1,
+                Some("Date") => (params, length) = (7, 7),
+                Some(_) if line.is_empty() && KNOWN[..5].contains(&&**name) => (params, length) = (1, 1),
+                Some(_) => (params, length) = (2, 1),
+            }
+        }
+        let types = match &**name {
+            "Map" | "WeakMap" if line.is_empty() => "<any, any>",
+            "Set" | "WeakSet" if line.is_empty() => "<any>",
+            _ => "",
+        };
+        let mut takes: Vec<String> = (0..params).map(|i| format!("a{i}?: any")).collect();
+        let mut gives: Vec<String> = (0..params).map(|i| format!("a{i}")).collect();
+        if rest {
+            takes.push("...r: any[]".into());
+            gives.push("...r".into());
+        }
+        let (make, test) = match &**name {
+            "String" | "Number" | "Boolean" if line.is_empty() => (format!("{name}(a0)"), "false"),
+            "Object" if line.is_empty() => ("a0 === undefined || a0 === null ? {} : a0".into(), "typeof x === \"function\" || (typeof x === \"object\" && x !== null)"),
+            "Array" if line.is_empty() => {
+                takes = vec!["...r: any[]".into()];
+                ("r.length === 1 && typeof r[0] === \"number\" ? new Array<any>(r[0]) : r".into(), "Array.isArray(x)")
+            }
+            _ => (format!("new $C{n}{types}({})", gives.join(", ")), ""),
+        };
+        let test = if test.is_empty() { format!("x instanceof $C{n}") } else { test.to_string() };
+        let _ = writeln!(text, "const __class{n}: any = ({}): any => ({make});", takes.join(", "));
+        let _ = writeln!(is, "case {n}: return {test};");
+        numbers.push((shown(name), length + FIRST * (n + 1)));
+        if line.is_empty() {
+            // It is shown as a function.
+            let _ = writeln!(member, "case {n}: if (key === \"%extends\") return \"%\"; break;");
+            continue;
+        }
+        let from = line.get(1).map(|c| c.ident.sym.to_string()).or(foreign);
+        let mut keys = from.map_or(String::new(), |p| format!("case \"%extends\": return \" extends {}\";", shown(&p)));
+        let mut seen = HashSet::new();
+        let mut fields = String::new();
+        for (far, c) in line.into_iter().enumerate() {
+            for m in &c.class.body {
+                let Some(key) = is_static(m) else { continue };
+                let sets = matches!(m, ast::ClassMember::Method(m) if m.kind == ast::MethodKind::Setter);
+                let plain = !key.is_empty() && !key.starts_with(|c: char| c.is_ascii_digit()) && key.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'));
+                if !sets && plain && seen.insert(key.clone()) {
+                    names.push(c.ident.sym.to_string());
+                    let _ = write!(keys, " case \"{key}\": return $C{}.{key};", names.len() - 1);
+                    if far == 0 && matches!(m, ast::ClassMember::ClassProp(_)) {
+                        let _ = write!(fields, "{key}: $C{}.{key}, ", names.len() - 1);
+                    }
+                }
+            }
+        }
+        if !fields.is_empty() {
+            let _ = write!(keys, " case \"%fields\": return {{ {fields} }};");
+        }
+        if !keys.is_empty() {
+            let _ = writeln!(member, "case {n}: switch (key) {{ {keys} }} break;");
+        }
+    }
+    let _ = writeln!(text, "function __classIs(n: number, x: any): boolean {{ switch (n) {{ {is} }} return false; }}");
+    let _ = writeln!(text, "function __classMember(n: number, key: string): any {{ switch (n) {{ {member} }} return undefined; }}");
+    // The classes that extend others first.
+    let mut order: Vec<usize> = (0..used.len()).filter(|n| by_name.contains_key(&*used[*n])).collect();
+    order.sort_by_key(|n| std::cmp::Reverse(line(&used[*n]).0.len()));
+    let of: String = order.iter().map(|n| format!("if (x instanceof $C{n}) return __class{n};\n")).collect();
+    let known = |name: &str, test: &str| match used.iter().position(|u| u == name && !by_name.contains_key(name)) {
+        Some(n) => format!("if ({test}) return __class{n};\n"),
+        None => String::new(),
+    };
+    let first = known("String", "typeof x === \"string\"") + &known("Number", "typeof x === \"number\"") + &known("Boolean", "typeof x === \"boolean\"") + &known("Array", "Array.isArray(x)");
+    let mut last: String = KNOWN[6..].iter().map(|k| known(k, &format!("x instanceof {k}"))).collect();
+    last += &known("Error", "x instanceof Error");
+    last += &known("Object", "typeof x === \"object\"");
+    let of = if values.constructor { first + &of + &last } else { String::new() };
+    let _ = writeln!(text, "function __classOf(x: any): any {{ {of} return undefined; }}");
+    Some(Found { text, names, shown: numbers })
+}
