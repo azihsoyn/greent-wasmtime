@@ -216,7 +216,10 @@ impl Compiler<'_> {
                 first = false;
             }
             if let Some(e) = t.exprs.get(i) {
-                let ty = self.expr(func, e)?;
+                let ty = match self.in_javascript || func.name.starts_with("__") || q.raw == super::records::AS_KEY {
+                    true => self.expr(func, e)?,
+                    false => self.expr_missing(func, e, super::records::Missing::Undefined)?,
+                };
                 let span = swc_common::Spanned::span(&**e);
                 let unknown = matches!(ty, Ty::Union(u) if self.members(u).contains(&Ty::Any));
                 if &*q.raw == super::records::AS_KEY && (self.is_symbol(ty) || (unknown && self.has_symbols())) {

@@ -130,7 +130,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// `f` with an expression for the value of type `ty` on the stack.
-    fn with_value(&mut self, func: &mut Func, span: Span, ty: Ty, f: impl FnOnce(&mut Self, &mut Func, ast::Expr) -> R<Ty>) -> R<Ty> {
+    pub(super) fn with_value(&mut self, func: &mut Func, span: Span, ty: Ty, f: impl FnOnce(&mut Self, &mut Func, ast::Expr) -> R<Ty>) -> R<Ty> {
         func.scopes.push(Default::default());
         let x = format!("%pv{}", func.label_ids);
         func.label_ids += 1;

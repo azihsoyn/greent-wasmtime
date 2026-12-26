@@ -288,6 +288,9 @@ impl<'a> Compiler<'a> {
             }
             t => t,
         };
+        if let Some(types) = self.last_unknown(want, got) {
+            return self.with_value(func, span, got, |this, func, x| this.library_of(func, span, "__async_any", vec![x], &types)).map(Some);
+        }
         let Some((iterator, item)) = self.iteration(want) else { return Ok(None) };
         if self.assignable(want, got) {
             return Ok(None);
@@ -308,6 +311,16 @@ impl<'a> Compiler<'a> {
         let r = self.library_of(func, span, name, vec![ident(&it, span)], &[item]);
         func.scopes.pop();
         r.map(Some)
+    }
+
+    /// The types `T`, `R` and `N` of an `AsyncGenerator<T, R, N>` that is
+    /// given where an `AsyncIterable<T>` or the like is wanted.
+    fn last_unknown(&self, want: Ty, got: Ty) -> Option<Vec<Ty>> {
+        let (Ty::Obj(w), Ty::Obj(g)) = (want, got) else { return None };
+        let (Some((name, wants)), Some((given, types))) = (&self.classes[w].generic, &self.classes[g].generic) else { return None };
+        let ours = matches!(&**name, "AsyncGenerator" | "AsyncIterable" | "AsyncIterator") && given == "AsyncGenerator" && !self.in_javascript;
+        let last = ours && wants.len() == 3 && types.len() == 3 && wants[0] == types[0] && wants[1..] != types[1..] && wants[1..].iter().all(|t| self.is_unknown(*t));
+        last.then(|| types.clone())
     }
 
     /// `__firsts(x, n)`: `x` itself, or an array of the first `n` of what it

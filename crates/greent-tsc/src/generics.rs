@@ -43,6 +43,12 @@ pub(super) struct Snapshot {
     fn_table: usize,
 }
 
+/// Whether `e` is `(x) => ({ .. })`.
+fn gives_literal(e: &ast::Expr) -> bool {
+    matches!(super::strip(e), ast::Expr::Arrow(a) if !a.is_async && a.return_type.is_none()
+        && matches!(&*a.body, ast::ArrowFunctionBody::Expr(b) if matches!(super::strip(b), ast::Expr::Object(_))))
+}
+
 /// `T`.
 fn bare_name(t: &ast::TsType) -> Option<&str> {
     match super::strip_ts(t) {
@@ -435,9 +441,13 @@ impl<'a> Compiler<'a> {
                         wide.remove(p);
                     }
                 }
+                // `xs.map((x) => ({ id: x }))` where a `Record<string, V>[]`
+                // is expected: the literal makes a record.
+                let literal = !self.in_javascript && c.args.iter().any(|a| gives_literal(&a.expr));
                 for (p, w) in wide {
                     let fits = match env.get(&p) {
                         None | Some(Ty::Null) => true,
+                        Some(Ty::Obj(g)) if literal && self.record_value(w).is_some() && self.classes[*g].object.is_some() => true,
                         Some(got) => *got != w && !self.is_unknown(w) && self.assignable(w, *got),
                     };
                     if fits && w != Ty::Null {

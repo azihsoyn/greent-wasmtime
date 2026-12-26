@@ -1,0 +1,1 @@
+type P = readonly [x: number, y: number]; class G { readonly cells: readonly string[] = ["12", "#3"]; cost([x, y]: P): number | undefined { const c = this.cells[y]?.[x]; return c === undefined || c === "#" ? undefined : Number(c); } } const g = new G(); console.log(g.cost([0, 0]), g.cost([-1, 0]), g.cost([0, 1]), g.cost([5, 0]), g.cost([0, 9]));

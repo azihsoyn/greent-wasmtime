@@ -1,0 +1,1 @@
+const cells: readonly string[] = ["abc", "def"]; const a = (x: number, y: number) => { const c = cells[y]?.[x]; return c === undefined ? "none" : c; }; console.log(a(0, 0), a(-1, 0), a(3, 0), a(0, 5), a(0, -1));

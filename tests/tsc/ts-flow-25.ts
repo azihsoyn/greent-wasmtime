@@ -1,0 +1,1 @@
+type V = string | number | null; const f = (r: Record<string, V>[]) => r.map((x) => Object.keys(x).join() + x.id).join(); const rows: Record<string, V>[] = Array.from({ length: 2 }, (_, i) => ({ id: i, n: `a${i}` })); console.log(f(rows)); const r2: Record<string, V>[] = [1].map((i) => ({ id: i, n: null })); console.log(f(r2));

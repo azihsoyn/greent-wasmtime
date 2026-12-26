@@ -296,6 +296,9 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             with_null: HashSet::new(),
             null_goes: RefCell::new(Vec::new()),
             new_merged: RefCell::new(Vec::new()),
+            evolving: HashMap::new(),
+            unsure: Vec::new(),
+            postponed: None,
             new_methods: RefCell::new(Vec::new()),
             consts: HashMap::new(),
             assigned_inside: HashSet::new(),
@@ -338,6 +341,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             inferring: Vec::new(),
         };
         let out = c.module(module, &needs.unused(&spec.library));
+        let out = c.postponed.take().map_or(out, Err);
         let out = c.find_types(out);
         spec.numbers = c.spec.numbers.clone();
         // Another function of the library may need classes that were left out.
@@ -350,6 +354,12 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
         }
         for (shape, to) in c.null_goes.take() {
             c.spec.guesses.entry(shape).or_insert(to);
+        }
+        if c.spec.guesses == spec.guesses {
+            for name in std::mem::take(&mut c.unsure) {
+                let key = c.ty_key(c.unknown());
+                c.spec.guesses.insert(name, key);
+            }
         }
         if c.spec.guesses != spec.guesses {
             // These only grow (`learn`), so this ends.
@@ -564,6 +574,14 @@ struct Compiler<'a> {
     null_goes: RefCell<Vec<(String, TyKey)>>,
     /// Object types that have to be one, for `Spec::merged`.
     new_merged: RefCell<Vec<(String, String)>>,
+    /// The variables of TypeScript that have neither a type nor a value, by
+    /// function (or "") and key, with the name of the guess of their type.
+    evolving: HashMap<(String, String), String>,
+    /// The guesses of them that were asked for and that nothing is known of.
+    unsure: Vec<String>,
+    /// The first error after one of them was met: the next compile, which
+    /// knows more, may not have it.
+    postponed: Option<String>,
     new_methods: RefCell<Vec<(String, String, Vec<TyKey>)>>,
     /// The declaration that object types have as classes, those with type
     /// parameters, and the type aliases that are not object types.
@@ -853,6 +871,11 @@ enum Var {
 
 type R<T> = Result<T, String>;
 
+/// The name of the guess of the type of `let x;` at `span`.
+fn evolving_name(func: &str, span: Span) -> String {
+    format!("let {func} {}", span.lo.0)
+}
+
 /// Whether a `got`, stored where the guess is an int32, can be another number.
 fn leaves_int(want: Ty, got: Ty) -> bool {
     want == Ty::Int && !matches!(got, Ty::Int | Ty::Void)
@@ -989,7 +1012,13 @@ impl<'a> Compiler<'a> {
                                 self.coerce(&mut start, init.span(), ty, got)?;
                                 ty
                             }
-                            None => self.default_value(&mut start, d.span, ann, false)?,
+                            None => {
+                                if ann.is_none() && !self.in_javascript {
+                                    self.evolving.insert((String::new(), format!("$g_{name}")), evolving_name(&start.name, d.span));
+                                }
+                                let ann = ann.or_else(|| self.evolving_type(&start, &name, d.span));
+                                self.default_value(&mut start, d.span, ann, false)?
+                            }
                         };
                         if ty.nullish() || ty == Ty::Void {
                             return self.err(d.span, format!("`{name}` needs a type"));
@@ -1345,7 +1374,9 @@ impl<'a> Compiler<'a> {
     }
 
     fn function(&mut self, name: &str, f: &ast::Function, kind: Kind) -> R<String> {
-        let ret = if kind == Kind::Int { self.int_ret(name) } else { self.fns[name].ret };
+        // After an error that was put off, a function may not be declared.
+        let Some(sig) = self.fns.get(name) else { return self.err(f.span, format!("`{name}` is not known")) };
+        let ret = if kind == Kind::Int { self.int_ret(name) } else { sig.ret };
         let mut func = Func::new(name, kind, ret);
         let mut params = Vec::new();
         for (i, p) in f.params.iter().enumerate() {
@@ -1427,6 +1458,51 @@ impl<'a> Compiler<'a> {
         }
         let _ = writeln!(out, "call $f_{name}\n)");
         out
+    }
+
+    /// The type of `let x;` in TypeScript: `undefined` or one of the types
+    /// that it is given, as far as earlier compiles found them.
+    fn evolving_type(&mut self, func: &Func, name: &str, span: Span) -> Option<Ty> {
+        if self.in_javascript {
+            return None;
+        }
+        // What a function in this one gives it is not looked at.
+        if func.assigned_inside.contains(name) {
+            return Some(self.unknown());
+        }
+        let guess = evolving_name(&func.name, span);
+        match self.spec.guesses.get(&guess).cloned() {
+            Some(key) => {
+                let ty = self.key_ty(&key);
+                Some(self.union_of(vec![Ty::Undef, ty]))
+            }
+            None => {
+                self.unsure.push(guess);
+                Some(self.unknown())
+            }
+        }
+    }
+
+    /// Notes that such a variable is given a `got`.
+    fn evolve(&mut self, func: &Func, target: &ast::Expr, got: Ty) {
+        let ast::Expr::Ident(i) = strip(target) else { return };
+        let Some((key, _)) = self.var_key(func, &i.sym) else { return };
+        let of = if func.binding(&i.sym).is_some() { func.name.clone() } else { String::new() };
+        let Some(guess) = self.evolving.get(&(of, key)).cloned() else { return };
+        let got = match got {
+            Ty::Int => Ty::Num,
+            Ty::Void => Ty::Undef,
+            t => t,
+        };
+        let known = self.spec.guesses.get(&guess).cloned().map(|k| self.key_ty(&k));
+        // It may be unknown only because the variable is.
+        if self.unsure.contains(&guess) && self.is_unknown(got) || known.is_some_and(|k| self.assignable(self.union_of(vec![Ty::Undef, k]), got)) {
+            return;
+        }
+        let ty = known.map_or(got, |k| self.union_of(vec![k, got]));
+        let key = self.ty_key(ty);
+        self.unsure.push(guess.clone());
+        self.spec.guesses.insert(guess, key);
     }
 
     /// The value of `let x: T;`. `local` says the variable is a local, which
@@ -1603,7 +1679,13 @@ impl<'a> Compiler<'a> {
 
     fn stmt(&mut self, func: &mut Func, s: &ast::Stmt) -> R<()> {
         let before = self.enter(s.span());
-        let r = self.stmt_in(func, s);
+        let scopes = func.scopes.len();
+        let mut r = self.stmt_in(func, s);
+        if let (Err(e), false, false) = (&r, self.unsure.is_empty(), self.in_javascript) {
+            self.postponed.get_or_insert_with(|| e.clone());
+            func.scopes.truncate(scopes);
+            r = Ok(());
+        }
         self.in_javascript = before;
         r
     }
@@ -1675,12 +1757,20 @@ impl<'a> Compiler<'a> {
                             self.coerce(func, init.span(), ty, got)?;
                             ty
                         }
-                        None => self.default_value(func, d.span, ann, true)?,
+                        None => {
+                            let ann = ann.or_else(|| self.evolving_type(func, &name, d.span));
+                            self.default_value(func, d.span, ann, true)?
+                        }
                     };
                     if var {
                         self.bind_var(func, &name, ty, d.init.is_some());
                     } else {
                         self.bind_local(func, &name, ty);
+                    }
+                    if let (None, None, false) = (ann, &d.init, self.in_javascript) {
+                        if let Some((key, _)) = self.var_key(func, &name) {
+                            self.evolving.insert((func.name.clone(), key), evolving_name(&func.name, d.span));
+                        }
                     }
                     if d.init.is_some() {
                         let name = ast::Expr::Ident(ast::Ident::new_no_ctxt(name.into(), d.span));
@@ -2272,6 +2362,7 @@ impl<'a> Compiler<'a> {
             (Ty::Int, Ty::Num, Place::Field { class, idx, .. }) => self.demote_field(*class, *idx),
             _ => {}
         }
+        self.evolve(func, &assign_target(a), got);
         self.coerce(func, a.right.span(), ty, got)?;
         self.place_set(func, &place, ty, keep);
         self.narrow_assigned(func, &assign_target(a), got);
@@ -2499,6 +2590,8 @@ impl<'a> Compiler<'a> {
             self.end_line(func, stderr);
             return Ok(());
         }
+        // Past the end of an array of TypeScript there is `undefined` to print.
+        let missing = if self.in_javascript || func.name.starts_with("__") { records::Missing::Key } else { records::Missing::Undefined };
         // Each argument is printed as soon as it is computed. An argument that
         // may print or throw must not run after a part of the line is out, so
         // then all are computed first.
@@ -2509,7 +2602,7 @@ impl<'a> Compiler<'a> {
                     held.push(None);
                     continue;
                 }
-                let ty = self.expr_missing(func, &arg.expr, records::Missing::Key)?;
+                let ty = self.expr_missing(func, &arg.expr, missing)?;
                 if ty == Ty::Void {
                     return self.unprintable(arg.span());
                 }
@@ -2537,7 +2630,7 @@ impl<'a> Compiler<'a> {
                     func.emit(&format!("local.get {tmp}"));
                     *ty
                 }
-                _ => self.expr_missing(func, &arg.expr, records::Missing::Key)?,
+                _ => self.expr_missing(func, &arg.expr, missing)?,
             };
             match ty {
                 Ty::Int => func.emit("call $rt_int"),
@@ -2871,6 +2964,14 @@ impl<'a> Compiler<'a> {
             // `Object.entries(o) as [Name, V][]`: elements that differ only in
             // the strings that they may hold.
             (Ty::Arr(w), Ty::Arr(g)) if self.same_fields(self.elem(w), self.elem(g)) => Ok(got),
+            // `out as User` for a `Record<string, unknown>` that a program has
+            // filled: an object with those fields.
+            (Ty::Obj(c), Ty::Obj(_)) if self.record_value(got).is_some_and(|v| self.is_unknown(v)) && self.classes[c].object.is_some() => {
+                let unknown = self.unknown();
+                self.coerce(func, span, unknown, got)?;
+                self.take(func, want);
+                Ok(want)
+            }
             // `xs.map(f) as [number, number]`: a tuple of the elements.
             (Ty::Obj(c), Ty::Arr(_)) if self.is_tuple(c) => {
                 let from = format!("%list{}", func.label_ids);

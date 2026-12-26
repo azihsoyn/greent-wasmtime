@@ -1,0 +1,1 @@
+class Gd<T> { v: T; constructor(v: T) { this.v = v; } with<R>(f: (v: T) => R): R { return f(this.v); } } class A<K> { readonly #m: Gd<Map<K, number>>; readonly #f = new Gd(new Map<K, number>()); constructor() { this.#m = new Gd(new Map<K, number>()); } n() { return this.#m.with((m) => m.size) + this.#f.v.size; } } console.log(new A<string>().n());

@@ -2033,7 +2033,7 @@ fn ts_form_programs_match_node() {
 /// one thread.
 #[test]
 fn threads_programs_match_one_thread() {
-    for i in 1..=17 {
+    for i in 1..=24 {
         run(&format!("threads-program-{i}"));
     }
 }
@@ -2041,7 +2041,7 @@ fn threads_programs_match_one_thread() {
 /// Threads that use one pattern, format, date, encoder, map or string at once.
 #[test]
 fn threads_share_objects_of_the_library() {
-    for i in 1..=5 {
+    for i in 1..=8 {
         run(&format!("threads-share-{i}"));
     }
 }
@@ -2051,7 +2051,7 @@ fn threads_share_objects_of_the_library() {
 /// patterns whose flags only the running program knows.
 #[test]
 fn ts_flow_programs_match_node() {
-    for i in 1..=22 {
+    for i in 1..=36 {
         run(&format!("ts-flow-{i}"));
     }
 }

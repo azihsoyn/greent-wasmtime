@@ -198,6 +198,7 @@ pub(super) fn shown_type(e: &ast::Expr) -> Option<ast::TsType> {
             ast::UnaryOp::Bang => Some(keyword(K::TsBooleanKeyword, span)),
             _ => None,
         },
+        ast::Expr::Ident(i) if matches!(&*i.sym, "Infinity" | "NaN") => Some(keyword(K::TsNumberKeyword, span)),
         ast::Expr::Paren(p) => shown_type(&p.expr),
         ast::Expr::Bin(b) => shown_binary(b),
         ast::Expr::Cond(c) => shown_type(&c.cons).filter(|t| shown_type(&c.alt).is_some_and(|u| u.eq_ignore_span(t))),

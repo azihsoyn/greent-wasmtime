@@ -424,10 +424,10 @@ impl<'a> Compiler<'a> {
                 }
                 out
             }
-            t if unchained(t, negate).is_some() => {
+            t if unchained(t, negate, self.equals_there(func, t, negate, so_far)).is_some() => {
                 // What holds of `x?.a` where it is not undefined holds of
                 // `x.a`, and `x` is there.
-                let (objects, plain) = unchained(t, negate).expect("just checked");
+                let (objects, plain) = unchained(t, negate, true).expect("just checked");
                 let mut all = so_far.to_vec();
                 for o in objects {
                     let there = not_null(o);
@@ -556,6 +556,17 @@ impl<'a> Compiler<'a> {
         (ty != now).then_some((key, ty))
     }
 
+    /// Whether `test` says that `x?.a` is the same as a variable or field that
+    /// cannot be undefined.
+    fn equals_there(&self, func: &Func, test: &ast::Expr, negate: bool, so_far: &[(String, Ty)]) -> bool {
+        use ast::BinaryOp as B;
+        let ast::Expr::Bin(b) = strip(test) else { return false };
+        let same = if negate { matches!(b.op, B::NotEq | B::NotEqEq) } else { matches!(b.op, B::EqEq | B::EqEqEq) };
+        let chain = |e: &ast::Expr| matches!(strip(e), ast::Expr::OptChain(_));
+        let there = |e: &ast::Expr| self.known_path(func, so_far, e).is_some_and(|(_, t)| !self.is_unknown(t) && !t.nullish() && self.non_nullish(t) == t && t != Ty::Any);
+        same && (chain(&b.left) && there(&b.right) || chain(&b.right) && there(&b.left))
+    }
+
     /// `x.kind === "a"`, where only some members of the union `x` have that
     /// literal in the field.
     fn discriminated(&self, func: &Func, test: &ast::Expr, negate: bool, so_far: &[(String, Ty)]) -> Option<(String, Ty)> {
@@ -581,7 +592,8 @@ fn not_null(e: ast::Expr) -> ast::Expr {
 
 /// For a test that `a?.b.c` can only pass (or, with `negate`, fail) if it is
 /// not undefined: the objects before `?.`, and the test with `a.b.c`.
-fn unchained(test: &ast::Expr, negate: bool) -> Option<(Vec<ast::Expr>, ast::Expr)> {
+/// With `equal`, it is known that it passes only so.
+fn unchained(test: &ast::Expr, negate: bool, equal: bool) -> Option<(Vec<ast::Expr>, ast::Expr)> {
     fn plain(e: &ast::Expr, objects: &mut Vec<ast::Expr>) -> Option<ast::Expr> {
         Some(match strip(e) {
             ast::Expr::OptChain(o) => {
@@ -619,7 +631,7 @@ fn unchained(test: &ast::Expr, negate: bool) -> Option<(Vec<ast::Expr>, ast::Exp
     } else if let Some((_, neg, _, undefined)) = super::values::nullish_test(b) {
         undefined && neg != negate
     } else {
-        b.op == ast::BinaryOp::InstanceOf && !negate || literal_test(b, negate).is_some()
+        equal || b.op == ast::BinaryOp::InstanceOf && !negate || literal_test(b, negate).is_some()
     };
     if !there {
         return None;

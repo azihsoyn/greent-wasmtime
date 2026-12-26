@@ -403,7 +403,12 @@ impl<'a> Compiler<'a> {
                                 continue;
                             }
                         }
-                        let mut ty = match (&p.type_ann, &p.value) {
+                        // `x = new C(y)`, whose text does not say what type
+                        // arguments the generic class `C` gets.
+                        let inferred = matches!(p.value.as_deref().map(super::strip), Some(ast::Expr::New(n))
+                            if n.type_args.is_none() && matches!(&*n.callee, ast::Expr::Ident(c) if self.generic_classes.contains_key(&*c.sym)
+                                && matches!(p.type_ann.as_ref().map(|t| &*t.type_ann), Some(ast::TsType::TsTypeRef(r)) if r.type_params.is_none() && matches!(&r.type_name, ast::TsEntityName::Ident(t) if t.span == c.span))));
+                        let mut ty = match (p.type_ann.as_ref().filter(|_| !inferred), &p.value) {
                             (Some(t), _) => self.ty(&t.type_ann)?,
                             // What its initializer is, once an earlier compile has found it.
                             (None, Some(init)) => {
@@ -1432,7 +1437,8 @@ impl<'a> Compiler<'a> {
         if let (ast::Expr::Ident(f), ast::MemberProp::Ident(p), None) = (&*m.obj, &m.prop, m.obj.as_ident().and_then(|f| func.binding(&f.sym))) {
             if matches!(&*p.sym, "name" | "length") && self.generics.contains_key(&*f.sym) && !self.globals.contains_key(&*f.sym) {
                 if &*p.sym == "length" {
-                    let n = self.fn_lengths.get(&*f.sym).map_or(0, |n| n & 0xffff);
+                    let own = self.own.get(&*f.sym).map_or(&*f.sym, |n| n);
+                    let n = self.fn_lengths.get(own).or_else(|| self.fn_lengths.get(&*f.sym)).map_or(0, |n| n & 0xffff);
                     return Ok(Self::number(func, n as f64));
                 }
                 let name = self.own.get(&*f.sym).cloned().unwrap_or(f.sym.to_string());
@@ -1573,11 +1579,16 @@ impl<'a> Compiler<'a> {
                 self.typed_get(func, m.span, &e, missing)
             }
             (Ty::Str, ast::MemberProp::Computed(c)) => {
-                // Past the end it is "", where JavaScript has undefined.
                 let ty = self.expr(func, &c.expr)?;
                 self.coerce(func, c.span, Ty::Num, ty)?;
                 self.call_str_fn(func, "$str_char_at");
-                Ok(Ty::Str)
+                // Past the end that is "", where JavaScript has undefined.
+                if !matches!(missing, Missing::Undefined | Missing::True | Missing::Flag) || func.name.starts_with("__") {
+                    return Ok(Ty::Str);
+                }
+                let at = func.temp(Ty::Str);
+                func.emit(&format!("local.tee {at}\nstruct.get $S 0\ni32.eqz\nif (result eqref)\nglobal.get $undef\nelse\nlocal.get {at}\nend"));
+                Ok(self.optional(Ty::Str))
             }
             (Ty::Fn(_), ast::MemberProp::Ident(p)) if matches!(&*p.sym, "name" | "length") => {
                 let name = if &*p.sym == "name" { "__functionName" } else { "__functionLength" };
@@ -1619,8 +1630,10 @@ impl<'a> Compiler<'a> {
             (Ty::Union(u), ast::MemberProp::Ident(p)) => match self.union_field(func, u, &p.sym) {
                 Some(ty) => Ok(ty),
                 None if self.loose_arrays(func) => self.any_member(func, m.span, &m.prop, obj),
+                None if self.apart_by_typeof(u) => self.by_typeof(func, m.span, u, |x| ast::Expr::Member(ast::MemberExpr { obj: Box::new(x), ..m.clone() })),
                 None => self.err(m.span, format!("this property of {} is not supported yet", self.tn(obj))),
             },
+            (Ty::Union(u), ast::MemberProp::Computed(_)) if self.apart_by_typeof(u) => self.by_typeof(func, m.span, u, |x| ast::Expr::Member(ast::MemberExpr { obj: Box::new(x), ..m.clone() })),
             // A method as a value.
             (Ty::Str | Ty::Int | Ty::Num | Ty::Bool, ast::MemberProp::Ident(p)) if self.loose_arrays(func) && super::by_name::has_method(&p.sym) => self.any_member(func, m.span, &m.prop, obj),
             // One that the program gave it.
@@ -1635,6 +1648,34 @@ impl<'a> Compiler<'a> {
                 format!("this property of {} is not supported yet", self.tn(t)),
             ),
         }
+    }
+
+    /// Whether `typeof` tells the members of union `u` apart, as for a
+    /// `string | number[]`.
+    fn apart_by_typeof(&self, u: usize) -> bool {
+        let all = self.members(u);
+        let simple = |t: &Ty| matches!(t, Ty::Str | Ty::Num | Ty::Bool);
+        !self.in_javascript && all.iter().any(simple) && all.iter().filter(|t| !simple(t)).count() <= 1 && all.iter().all(|t| simple(t) || matches!(t, Ty::Arr(_) | Ty::Obj(_)))
+    }
+
+    /// `make(x)` for the value `x` of such a union on the stack, compiled
+    /// for each member.
+    fn by_typeof(&mut self, func: &mut Func, span: Span, u: usize, make: impl Fn(ast::Expr) -> ast::Expr) -> R<Ty> {
+        let mut all = self.members(u);
+        all.sort_by_key(|t| !matches!(t, Ty::Str | Ty::Num | Ty::Bool));
+        let names: Vec<String> = all.iter().map(|t| self.type_name(*t).to_string()).collect();
+        self.with_value(func, span, Ty::Union(u), |this, func, x| {
+            let test = |name: &String| {
+                let of = ast::Expr::Unary(ast::UnaryExpr { span, op: ast::UnaryOp::TypeOf, arg: Box::new(x.clone()) });
+                let name = ast::Expr::Lit(ast::Lit::Str(ast::Str { span, value: name.as_str().into(), raw: None }));
+                ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::EqEqEq, left: Box::new(of), right: Box::new(name) })
+            };
+            let last = make(x.clone());
+            let e = names[..names.len() - 1].iter().rev().fold(last, |alt, name| {
+                ast::Expr::Cond(ast::CondExpr { span, test: Box::new(test(name)), cons: Box::new(make(x.clone())), alt: Box::new(alt) })
+            });
+            this.expr(func, &e)
+        })
     }
 
     /// Calls method `name` of the object on the stack, of type `ty`.
@@ -1960,6 +2001,12 @@ local.set $x
             let has = |t: &Ty| matches!(t, Ty::Obj(k) if self.classes[*k].methods.contains_key(&*p.sym) || self.classes[*k].generic_methods.contains_key(&*p.sym) || self.field(*k, &p.sym).is_some());
             if all.iter().all(has) {
                 return self.each_method(func, c, m, obj, all);
+            }
+            if self.apart_by_typeof(u) {
+                return self.by_typeof(func, c.span, u, |x| {
+                    let callee = ast::Callee::Expr(Box::new(ast::Expr::Member(ast::MemberExpr { obj: Box::new(x), ..m.clone() })));
+                    ast::Expr::Call(ast::CallExpr { callee, ..c.clone() })
+                });
             }
         }
         let Ty::Obj(cid) = obj else {

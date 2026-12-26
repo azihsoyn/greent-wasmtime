@@ -2669,7 +2669,9 @@ class __Inspector {
       if (state === 0) return "Promise { <pending> }";
       this.seen.push(x);
       this.indent += 2;
-      const s = state === 1 ? this.value(__valueAt(x, 6), level + 1) : "<rejected> " + this.value(__valueAt(x, 1), level + 1);
+      let at = 6;
+      //%4 at = 9;
+      const s = state === 1 ? this.value(__valueAt(x, at), level + 1) : "<rejected> " + this.value(__valueAt(x, 1), level + 1);
       this.indent -= 2;
       this.seen.pop();
       return this.joined([s], 1, "Promise", "{", "}", level);
@@ -4512,9 +4514,11 @@ function __go<T>(f: () => T | Promise<T>): Promise<T> {
     __lock(220);
     __sharedState.starting.push(() => {
       const run = async (): Promise<T> => f();
+      // The thread stays until `f` is done.
+      __loop.waiting++;
       run().then(
-        (x) => home.post(() => { __loop.waiting--; resolve(x); }),
-        (e) => home.post(() => { __loop.waiting--; reject(e); }),
+        (x) => { __loop.waiting--; home.post(() => { __loop.waiting--; resolve(x); }); },
+        (e) => { __loop.waiting--; home.post(() => { __loop.waiting--; reject(e); }); },
       );
     });
     __unlock(220);
@@ -4550,22 +4554,71 @@ class __Awaited {
   waits: (() => void)[] | null = null;
   // Promises that are this one with another type.
   same: (() => void) | null = null;
+  // With threads: the one that made it, and those that wait where it is
+  // another one, at the same places as in `waits`. A lock of that thread is
+  // held for changes of `state`, `waits` and `same`.
+  //%4 home: __Inbox = __here();
+  //%4 others: (__Inbox | null)[] | null = null;
+  // Whether it had its value before anybody could see it: no lock is needed.
+  //%4 made: boolean = false;
 
   __any(): unknown { return undefined; }
   // Runs `job` as a job once this is settled.
   __on(job: () => void): void {
     this.handled = true;
+    //%4 if (this.made) { __loop.add(job); return; }
+    //%4 __lock(this.home.at + 236);
+    //%4 const settled = this.state !== 0;
+    //%4 if (!settled) this.__wait_here(job);
+    //%4 __unlock(this.home.at + 236);
+    //%4 if (settled) __loop.add(job);
+    //%4 if (this.home.at >= 0) return;
     if (this.state !== 0) { __loop.add(job); return; }
     if (this.waits === null) this.waits = [job]; else this.waits.push(job);
   }
+  // The thread stays for what another one settles.
+  //%4 __wait_here(job: () => void): void {
+  //%4   const me = __here(), away = me !== this.home;
+  //%4   let waits = this.waits;
+  //%4   if (waits === null) this.waits = waits = [];
+  //%4   waits.push(away ? () => { __loop.waiting--; job(); } : job);
+  //%4   if (!away) return;
+  //%4   __loop.waiting++;
+  //%4   let others = this.others;
+  //%4   if (others === null) this.others = others = [];
+  //%4   while (others.length < waits.length - 1) others.push(null);
+  //%4   others.push(me);
+  //%4 }
+  // Gives each job to the thread that waits.
+  //%4 __tell(waits: (() => void)[], others: (__Inbox | null)[] | null): void {
+  //%4   const me = __here();
+  //%4   for (let i = 0; i < waits.length; i++) {
+  //%4     const at = (others !== null && i < others.length ? others[i] : null) ?? this.home;
+  //%4     if (at === me) __loop.add(waits[i]); else at.post(waits[i]);
+  //%4   }
+  //%4 }
+  // Whether this one settles it. If so, it has the lock.
+  //%4 __first(): boolean {
+  //%4   __lock(this.home.at + 236);
+  //%4   if (this.state === 0) return true;
+  //%4   __unlock(this.home.at + 236);
+  //%4   return false;
+  //%4 }
   __settled(): void {
     const same = this.same, waits = this.waits;
     this.same = null;
     this.waits = null;
+    //%4 const others = this.others;
+    //%4 this.others = null;
+    //%4 __unlock(this.home.at + 236);
+    //%4 if (same !== null) same();
+    //%4 if (waits !== null) this.__tell(waits, others);
+    //%4 if (this.home.at >= 0) return;
     if (same !== null) same();
     if (waits !== null) for (const job of waits) __loop.add(job);
   }
   __reject(e: unknown): void {
+    //%4 if (!this.__first()) return;
     if (this.state !== 0) return;
     this.locked = true;
     this.state = 2;
@@ -4593,6 +4646,7 @@ class Promise<T> extends __Awaited {
   }
   __any(): unknown { return this.value; }
   __fulfill(v: T): void {
+    //%4 if (!this.__first()) return;
     if (this.state !== 0) return;
     this.locked = true;
     this.state = 1;
@@ -4692,7 +4746,10 @@ function __async_new<T>(): Promise<T> { return new Promise<T>(); }
 function __same(a: unknown, b: unknown): boolean { return a === b; }
 function __promise_new<T>(v: T): Promise<T> {
   const p = new Promise<T>();
-  p.__fulfill(v);
+  //%4 p.made = true;
+  p.locked = true;
+  p.state = 1;
+  p.value = v;
   return p;
 }
 function __promise_rejected<T>(e?: unknown): Promise<T> {
@@ -4712,9 +4769,11 @@ function __promise_resolvers<T>(): PromiseWithResolvers<T> {
 function __promise_as<T>(p: __Awaited): Promise<T> {
   const out = new Promise<T>();
   p.handled = true;
+  //%4 if (!p.__first()) { out.__adopt(p); return out; }
   if (p.state !== 0) { out.__adopt(p); return out; }
   const more = p.same;
   p.same = () => { if (more !== null) more(); out.__adopt(p); };
+  //%4 __unlock(p.home.at + 236);
   return out;
 }
 //%h function __thenable(v: any): boolean { return v !== null && typeof v === "object" && !(v instanceof __Awaited) && typeof v.then === "function"; }
@@ -4893,6 +4952,22 @@ class AsyncGenerator<T, R = any, N = any> {
   throw(e: unknown): Promise<IteratorResult<T, R>> { return this.__ask(1, undefined, e); }
   [Symbol.asyncIterator](): AsyncGenerator<T, R, N> { return this; }
 }
+// An `AsyncGenerator<T, number, undefined>` where the types of the last value
+// and of what `next` takes are not given, as in `AsyncIterable<T>`.
+class __AsyncAny<T, R, N> extends AsyncGenerator<T> {
+  from: AsyncGenerator<T, R, N>;
+  constructor(from: AsyncGenerator<T, R, N>) { super(); this.from = from; }
+  __ask(how: number, input: any, extra: unknown): Promise<IteratorResult<T, any>> {
+    const p = this.from.__ask(how, input as N | undefined, extra), out = new Promise<IteratorResult<T, any>>();
+    p.__on(() => {
+      if (p.state !== 1) { out.__reject(p.reason); return; }
+      const r = p.value;
+      if (r.done) out.__fulfill({ value: r.value, done: true }); else out.__fulfill({ value: r.value, done: false });
+    });
+    return out;
+  }
+}
+function __async_any<T, R, N>(from: AsyncGenerator<T, R, N>): AsyncGenerator<T> { return new __AsyncAny<T, R, N>(from); }
 interface AsyncIterator<T, R = any, N = any> { next(): Promise<IteratorResult<T, R>>; }
 interface AsyncIterable<T, R = any, N = any> { [Symbol.asyncIterator](): AsyncIterator<T, R, N>; }
 type AsyncIterableIterator<T, R = any, N = any> = AsyncGenerator<T, R, N>;
@@ -4936,7 +5011,9 @@ class __EachAsync {
       };
       // `out` is `got` with another type: it settles at the same time.
       got.handled = true;
+      //%4 if (!got.__first()) { settle(); return out; }
       if (got.state !== 0) settle(); else got.same = settle;
+      //%4 __unlock(got.home.at + 236);
       return out;
     }
     if (!each.__more()) { __asyncDone<unknown>(out); return out; }
