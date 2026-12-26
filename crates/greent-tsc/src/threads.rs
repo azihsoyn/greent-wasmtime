@@ -276,7 +276,7 @@ impl<'a> Compiler<'a> {
 /// The function that WASI starts threads with.
 pub(super) fn start(uncaught: Option<&str>) -> String {
     let body = match uncaught {
-        Some(f) => format!("(block $caught (result anyref) (try_table (catch $exc $caught) (call $thread_main)) (return))\n(call $f_{f})"),
+        Some(f) => format!("(block $caught (result eqref) (try_table (catch $exc $caught) (call $thread_main)) (return))\n(call $f_{f})"),
         None => "(call $thread_main)".into(),
     };
     format!("(func (export \"wasi_thread_start\") (param i32 i32)\n{body})\n")
@@ -376,9 +376,8 @@ pub(super) fn share(types: &str, body: &str, all: bool, detect: bool) -> (String
     body.push_str(&RUNTIME.replace("DETECT", if detect { "1" } else { "0" }));
     body.insert_str(0, "(import \"env\" \"memory\" (memory 1 65536 shared))\n(import \"wasi\" \"thread-spawn\" (func $rt_spawn (param i32) (result i32)))\n");
     let abstracts = |text: &str| {
-        let text = keyword(text, "anyref", "(ref null (shared any))");
+        let text = keyword(text, "eqref", "(ref null (shared eq))");
         let text = keyword(&text, "nullref", "(ref null (shared none))");
-        let text = keyword(&text, "eqref", "(ref null (shared eq))");
         let text = keyword(&text, "i31ref", "(ref null (shared i31))");
         let text = text.replace("(ref null eq)", "(ref null (shared eq))").replace("(ref i31)", "(ref (shared i31))").replace("(ref struct)", "(ref (shared struct))");
         keyword(&text, "ref.i31", "ref.i31_shared").replace("ref.null none", "ref.null (shared none)")

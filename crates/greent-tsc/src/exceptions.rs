@@ -1,4 +1,4 @@
-//! `throw`, `try`, `catch` and `finally`. A thrown value is an `anyref`, as
+//! `throw`, `try`, `catch` and `finally`. A thrown value is an `eqref`, as
 //! a union holds it, thrown with the tag `$exc`; a `catch` variable is a
 //! union of what can be thrown, narrowed with `instanceof` or `typeof`.
 //! `finally` is compiled once: what leaves the `try` (its end, a throw,
@@ -36,7 +36,7 @@ pub(super) fn start(uncaught: &str) -> String {
     format!(
         "
 (func $_start (export \"_start\")
-  (block $caught (result anyref)
+  (block $caught (result eqref)
     (try_table (catch $exc $caught) (call $main))
     (return))
   (call $f_{uncaught}))
@@ -75,7 +75,7 @@ impl<'a> Compiler<'a> {
         // An async function keeps `x` in an object, and one that threads share
         // cannot hold an `exnref`. Then it is what was thrown.
         let shared = self.threaded();
-        let (kept, clause, again) = if shared { ("anyref", "catch $exc", "throw $exc") } else { ("exnref", "catch_all_ref", "throw_ref") };
+        let (kept, clause, again) = if shared { ("eqref", "catch $exc", "throw $exc") } else { ("exnref", "catch_all_ref", "throw_ref") };
         func.raw_locals.push((x.clone(), kept.into()));
         func.raw_locals.push((how.clone(), "i32".into()));
         let guarded = Self::suspending(func, t);
@@ -172,7 +172,7 @@ impl<'a> Compiler<'a> {
         let Some(h) = &t.handler else {
             return self.block(func, &t.block.stmts);
         };
-        func.emit("block $try_done\nblock $caught (result anyref)");
+        func.emit("block $try_done\nblock $caught (result eqref)");
         let in_handler = if func.resume.is_some() { suspends(h) } else { 0 };
         if in_handler > 0 {
             func.emit("ref.null none");

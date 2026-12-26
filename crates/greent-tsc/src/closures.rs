@@ -376,7 +376,7 @@ impl<'a> Compiler<'a> {
         let Some(n) = out[at..].find(end) else { return };
         let is = |x: &str| format!("(ref.test (ref $CL) (local.get {x}))");
         let own = |x: &str| format!("(call $fn_own (ref.cast (ref $CL) (local.get {x})))");
-        let test = format!("  (if (i32.and {} {}) (then (return (ref.eq {} {}))))\n", is("$a"), is("$b"), own("$a"), own("$b"));
+        let test = format!("  (if {} (then (if {} (then (return (ref.eq {} {}))))))\n", is("$a"), is("$b"), own("$a"), own("$b"));
         out.insert_str(at + n, &test);
     }
 
@@ -393,7 +393,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// `$fn_is`: whether a value is a function of the type with number `$f`.
-    pub(super) const FN_IS: &'static str = "(func $fn_is (param $v anyref) (param $f i32) (result i32)
+    pub(super) const FN_IS: &'static str = "(func $fn_is (param $v eqref) (param $f i32) (result i32)
 (if (result i32) (ref.test (ref $CL) (local.get $v)) (then (i32.eq (struct.get $CL 1 (ref.cast (ref $CL) (local.get $v))) (local.get $f))) (else (i32.const 0))))
 ";
 
@@ -668,7 +668,7 @@ impl<'a> Compiler<'a> {
                 let cell = format!("$x{}_{cname}", inner.raw_locals.len());
                 inner.raw_locals.push((cell.clone(), held[k].clone()));
                 if alone {
-                    let cast = if held[k] == "anyref" { String::new() } else { format!("ref.cast {}\n", held[k]) };
+                    let cast = if held[k] == "eqref" { String::new() } else { format!("ref.cast {}\n", held[k]) };
                     inner.code.push_str(&format!("local.get $env\nstruct.get $CL 2\n{cast}local.set {cell}\n"));
                 } else {
                     inner.code.push_str(&format!("local.get $envc\nstruct.get $C{n} {k}\nlocal.set {cell}\n"));
@@ -905,9 +905,9 @@ impl<'a> Compiler<'a> {
         let mut out = String::new();
         for (i, sig) in self.fn_types.borrow().iter().enumerate() {
             if i == 0 {
-                out.push_str("(type $CL (sub final (struct (field i32) (field i32) (field anyref)");
+                out.push_str("(type $CL (sub final (struct (field i32) (field i32) (field eqref)");
                 // The table with its properties.
-                out.push_str(if self.own_properties() { " (field (mut anyref)))))\n" } else { ")))\n" });
+                out.push_str(if self.own_properties() { " (field (mut eqref)))))\n" } else { ")))\n" });
             }
             let _ = write!(out, "(type $FT{i} (func (param (ref null $CL))");
             for p in &sig.params {

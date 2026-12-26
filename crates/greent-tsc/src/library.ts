@@ -5590,7 +5590,7 @@ class __Pattern {
         return true;
       }
       if (only) return false;
-      i++;
+      i = (i + 1) | 0;
     }
     return false;
   }
@@ -5754,7 +5754,7 @@ class __Pattern {
         case 16: {
           const mark = sp, negative = code[(pc + 1) | 0] === 1;
           this.sp = sp;
-          const found = this.run(u, n, pc + 3, at) >= 0;
+          const found = this.run(u, n, (pc + 3) | 0, at) >= 0;
           if (found && !negative) this.keep(mark);
           else if (found) this.unwind(mark);
           sp = this.sp | 0;

@@ -379,7 +379,7 @@ impl<'a> Compiler<'a> {
                     let c = self.cname(c);
                     let _ = writeln!(objects, "(if (ref.test (ref ${c}) (local.get $v)) (then (return (call $hash_obj (ref.cast (ref ${c}) (local.get $v))))))");
                 }
-                objects += "(block $no (result anyref) (return (call $hash_obj (br_on_cast_fail $no anyref (ref $O) (local.get $v)))))\ndrop\n";
+                objects += "(block $no (result eqref) (return (call $hash_obj (br_on_cast_fail $no eqref (ref $O) (local.get $v)))))\ndrop\n";
             }
             out.push_str(&HASH_ANY.replace("OBJECT", &objects).replace("ARRAYS", &arrays));
         }
@@ -636,7 +636,7 @@ const HASH_ARRAY: &str = r#"
 "#;
 
 const HASH_ANY: &str = r#"
-(func $hash_any (param $v anyref) (result i32)
+(func $hash_any (param $v eqref) (result i32)
   (if (ref.test (ref $Num) (local.get $v)) (then (return (call $hash_num (struct.get $Num 0 (ref.cast (ref $Num) (local.get $v)))))))
   (if (ref.test (ref $S) (local.get $v)) (then (return (call $hash_str (ref.cast (ref $S) (local.get $v))))))
   (if (ref.test (ref i31) (local.get $v)) (then (return (i31.get_s (ref.cast (ref i31) (local.get $v))))))

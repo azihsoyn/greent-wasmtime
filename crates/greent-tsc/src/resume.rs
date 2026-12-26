@@ -1051,7 +1051,7 @@ impl<'a> Compiler<'a> {
             let zero = match ty.as_str() {
                 "i32" | "i64" | "f64" | "f32" => format!("{ty}.const 0\n"),
                 "exnref" => "ref.null exn\n".into(),
-                t if t.starts_with("(ref null") || t == "anyref" => "ref.null none\n".into(),
+                t if t.starts_with("(ref null") || t == "eqref" => "ref.null none\n".into(),
                 _ => continue,
             };
             at += 1;

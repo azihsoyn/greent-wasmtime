@@ -1068,7 +1068,7 @@ const EXTRA: &[(&str, &[&str], &str)] = &[
     ("$j_scan", &[], super::json::SCAN),
     // Unions (unions.rs).
     ("$u_print", &["$num_print"], r#"
-(func $u_print (param $v anyref)
+(func $u_print (param $v eqref)
   (if (ref.is_null (local.get $v)) (then (call $rt_str (i32.const 8201) (i32.const 4)) (return)))
   (if (ref.test (ref $Und) (local.get $v)) (then (call $rt_str (i32.const 8205) (i32.const 9)) (return)))
   (if (ref.test (ref i31) (local.get $v))
@@ -1079,8 +1079,8 @@ const EXTRA: &[(&str, &[&str], &str)] = &[
 "#),
     ("$u_eq", &[], r#"
 ;; `===` of what two unions hold: numbers and strings by value.
-(func $u_eq (param $a anyref) (param $b anyref) (result i32)
-  (if (ref.eq (ref.cast eqref (local.get $a)) (ref.cast eqref (local.get $b)))
+(func $u_eq (param $a eqref) (param $b eqref) (result i32)
+  (if (ref.eq (local.get $a) (local.get $b))
     (then (return (if (result i32) (ref.test (ref $Num) (local.get $a))
       (then (f64.eq (struct.get $Num 0 (ref.cast (ref $Num) (local.get $a))) (struct.get $Num 0 (ref.cast (ref $Num) (local.get $a)))))
       (else (i32.const 1))))))
@@ -1097,7 +1097,7 @@ const EXTRA: &[(&str, &[&str], &str)] = &[
 "#),
     ("$u_truthy", &[], r#"
 ;; JavaScript's truthiness of what a union holds.
-(func $u_truthy (param $v anyref) (result i32)
+(func $u_truthy (param $v eqref) (result i32)
   (local $x f64)
   (if (ref.is_null (local.get $v)) (then (return (i32.const 0))))
   (if (ref.test (ref $Und) (local.get $v)) (then (return (i32.const 0))))

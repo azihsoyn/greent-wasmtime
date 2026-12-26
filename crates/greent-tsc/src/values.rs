@@ -330,7 +330,7 @@ impl<'a> Compiler<'a> {
             func.emit("end");
             return Ok(ty);
         }
-        func.emit(&format!("block {block} (result anyref)"));
+        func.emit(&format!("block {block} (result eqref)"));
         func.code.push_str(&code.replace(CUT, "global.get $undef\n"));
         self.to_union(func, ty);
         func.emit("end");

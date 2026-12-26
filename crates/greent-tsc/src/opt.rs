@@ -20,15 +20,15 @@ pub(super) const NAME: &str = "__Opt";
 pub(super) const UNDEFINED: &str = "f64.const nan:0x8000000000001";
 
 const FUNCS: &str = r#"
-(func $opt_box (param $x f64) (result anyref)
+(func $opt_box (param $x f64) (result eqref)
   (if (i64.eq (i64.reinterpret_f64 (local.get $x)) (i64.const 0x7ff8000000000001)) (then (return (global.get $undef))))
   (struct.new $Num (local.get $x)))
 (func $opt_of (param $x f64) (result f64)
   (select (local.get $x) (f64.const nan) (f64.eq (local.get $x) (local.get $x))))
-(func $opt_take (param $v anyref) (result f64)
+(func $opt_take (param $v eqref) (result f64)
   (if (ref.test (ref $Und) (local.get $v)) (then (return (f64.const nan:0x8000000000001))))
   (call $opt_of (struct.get $Num 0 (ref.cast (ref $Num) (local.get $v)))))
-(func $opt_is (param $v anyref) (result i32)
+(func $opt_is (param $v eqref) (result i32)
   (i32.or (ref.test (ref $Num) (local.get $v)) (ref.test (ref $Und) (local.get $v))))
 (func $opt_same (param $a f64) (param $b f64) (result i32)
   (i32.or (f64.eq (local.get $a) (local.get $b))
