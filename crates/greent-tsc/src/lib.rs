@@ -79,6 +79,7 @@ mod templates;
 mod this;
 mod typed;
 mod dynamic;
+mod unicode;
 mod unions;
 mod infer;
 mod intl;

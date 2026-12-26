@@ -853,6 +853,9 @@ impl Joiner<'_> {
             library_text.push_str(include_str!("intl.ts"));
         }
         let mut items: Vec<(HashSet<String>, HashSet<String>, bool, ast::ModuleItem)> = Vec::new();
+        let mut properties = super::unicode::Properties::default();
+        body.iter().for_each(|i| i.visit_with(&mut properties));
+        library_text.push_str(&properties.table());
         for item in self.parse("library.ts", format!("{library_text}{}{}{}", super::typed::library(&wanted), case_tables(), if props.0.contains("normalize") { normal_tables() } else { String::new() }))?.body {
             let mut item = item;
             if !with_setters.is_empty() {
