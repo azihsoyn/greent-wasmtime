@@ -104,8 +104,8 @@ jobs:
         if: steps.cpu.outputs.v3 == 'true'
         run: |
           git submodule update --init --depth 1 vendor/wasmtime-src
-          git -C vendor/wasmtime-src fetch -q --depth 1 origin 27e9c8db5872dfc79fd71ef4225dc43548346d3e
-          git -C vendor/wasmtime-src checkout -q 27e9c8db5872dfc79fd71ef4225dc43548346d3e
+          git -C vendor/wasmtime-src fetch -q --depth 1 origin c242a6da145dd5476cd667be1a1be9f99651ea62
+          git -C vendor/wasmtime-src checkout -q c242a6da145dd5476cd667be1a1be9f99651ea62
           git -C vendor/wasmtime-src apply ../../exp/gap-fit.patch
 
       - name: Build the runners
@@ -160,16 +160,16 @@ jobs:
           - { os: ubuntu-24.04, shard: 8 }
           - { os: ubuntu-24.04, shard: 9 }
           - { os: ubuntu-24.04, shard: 10 }
-          - { os: ubuntu-24.04, shard: 11 }
-          - { os: ubuntu-24.04, shard: 12 }
-          - { os: ubuntu-24.04, shard: 13 }
-          - { os: ubuntu-24.04, shard: 14 }
-          - { os: ubuntu-24.04, shard: 15 }
-          - { os: ubuntu-24.04, shard: 16 }
-          - { os: ubuntu-24.04, shard: 17 }
-          - { os: ubuntu-24.04, shard: 18 }
-          - { os: ubuntu-24.04, shard: 19 }
-          - { os: ubuntu-24.04, shard: 20 }
+          - { os: ubuntu-24.04-arm, shard: 11 }
+          - { os: ubuntu-24.04-arm, shard: 12 }
+          - { os: ubuntu-24.04-arm, shard: 13 }
+          - { os: ubuntu-24.04-arm, shard: 14 }
+          - { os: ubuntu-24.04-arm, shard: 15 }
+          - { os: ubuntu-24.04-arm, shard: 16 }
+          - { os: ubuntu-24.04-arm, shard: 17 }
+          - { os: ubuntu-24.04-arm, shard: 18 }
+          - { os: ubuntu-24.04-arm, shard: 19 }
+          - { os: ubuntu-24.04-arm, shard: 20 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 340
     env:
@@ -205,10 +205,9 @@ jobs:
         run: |
           git submodule update --init --depth 1 vendor/wasmtime-src
           # The vendored code on main, then the measurement patch.
-          git -C vendor/wasmtime-src fetch -q --depth 1 origin 27e9c8db5872dfc79fd71ef4225dc43548346d3e
-          git -C vendor/wasmtime-src checkout -q 27e9c8db5872dfc79fd71ef4225dc43548346d3e
+          git -C vendor/wasmtime-src fetch -q --depth 1 origin c242a6da145dd5476cd667be1a1be9f99651ea62
+          git -C vendor/wasmtime-src checkout -q c242a6da145dd5476cd667be1a1be9f99651ea62
           git -C vendor/wasmtime-src apply ../../exp/gap-fit.patch
-          git -C vendor/wasmtime-src apply ../../exp/leaf-frame.patch
 
       - name: Build the runners
         if: steps.cpu.outputs.v3 == 'true'
@@ -225,7 +224,4 @@ jobs:
           set -o pipefail
           git clone -q https://github.com/bytecodealliance/sightglass.git "$RUNNER_TEMP/sightglass"
           git -C "$RUNNER_TEMP/sightglass" checkout -q f0d2040f4b1c521be5b763241f5c3b1146efff97
-          for p in richards/benchmark.wasm wat-bytecode-interp/wat-bytecode-interp.wasm hashset/benchmark.wasm rust-protobuf/benchmark.wasm tinygo/tinygo-regex.wasm cm-online-stats/cm-online-stats.wasm; do
-            echo "$p"
-            PROGRAM="$p" SWITCH=GREENT_CRANELIFT_LEAF_FRAME VARIANTS=012 SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass" taskset -c 1 python3 exp/wasmer/copies.py
-          done | tee -a "$GITHUB_STEP_SUMMARY"
+          SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass" ROUNDS=60 taskset -c 1 python3 exp/wasmer/compare.py | tee -a "$GITHUB_STEP_SUMMARY"
