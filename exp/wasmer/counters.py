@@ -17,6 +17,19 @@ for v, on in {"off": "0", "on": "1"}.items():
 if E.get("WITH_WASMER"):
     for v in ("volatile", "default"):
         run[v] = [E["WASMER"] + "/run", W, f"{T}/{v}.wasmu"], {}
+def stat(use, cmd, env):
+    out = f"{T}/stat.txt"
+    open(out, "w").close()
+    p = subprocess.run(["perf", "stat", "-x;", "-o", out, *(a for n in use for a in ("-e", EVENTS[n])), *cmd],
+                       env={**E, **env}, capture_output=True, text=True)
+    return p, [l.split(";") for l in open(out) if ";" in l]
+
+
+for n in list(EVENTS):
+    p, rows = stat([n], ["true"], {})
+    if p.returncode or len(rows) != 1 or not rows[0][0].isdigit():
+        print("not counted:", n, p.stderr.strip()[:300].replace("\n", " "), rows)
+        del EVENTS[n]
 got = collections.defaultdict(list)
 names = [n for n in EVENTS if n not in ("cycles", "instr")]
 for _ in range(RUNS):
@@ -24,10 +37,7 @@ for _ in range(RUNS):
         cmd, env = run[v]
         for i in range(0, len(names), 3):
             use = ["cycles", "instr", *names[i:i + 3]]
-            out = f"{T}/stat.txt"
-            p = subprocess.run(["perf", "stat", "-x;", "-o", out, *(a for n in use for a in ("-e", EVENTS[n])), *cmd],
-                               env={**E, **env}, capture_output=True, text=True)
-            rows = [l.split(";") for l in open(out) if ";" in l]
+            p, rows = stat(use, cmd, env)
             if p.returncode or len(rows) != len(use):
                 raise SystemExit(f"{v}: {p.stderr[-800:]} {rows}")
             for n, r in zip(use, rows):

@@ -1,16 +1,17 @@
 """Kilocycles of each function of a program, on greent and on Wasmer's LLVM code (after probe.py)."""
 import collections, glob, json, os, random, re, statistics as st, subprocess
 E, T, W = os.environ, os.environ["RUNNER_TEMP"], os.environ["SIGHTGLASS"] + "/benchmarks/" + os.environ["PROGRAM"]
-RUNS, PERIOD, B, data = int(E.get("RUNS", "150")), 50021, "/usr/lib/llvm-23/bin/", T + "/perf.data"
+RUNS, PERIOD, B, data = int(E.get("RUNS", "300")), 400009, "/usr/lib/llvm-23/bin/", T + "/perf.data"
 out = lambda *c: subprocess.run(c, capture_output=True, text=True, check=True).stdout
-short = lambda n: re.sub(r"[_( ].*", "", re.sub(r".*::", "", n))
-run, funcs = {}, {}
+short = lambda n: re.sub(r"\.o$", "", re.sub(r"[( ].*", "", re.sub(r".*::", "", n)))
+run, funcs, sizes = {}, {}, {}
 for v, on in {"off": "0", "on": "1"}.items():
     code = f"{T}/{v}.cwasm"
     env = {"GREENT_CRANELIFT_LEAF_FRAME": on, "SG_DENSE": "1"}
     subprocess.run([E["SGBIN"], W], env={**E, **env, "COMPILE_TO": code}, check=True, capture_output=True)
-    addr, off, _ = (int(x, 16) for x in re.search(r" \.text\s+PROGBITS\s+(\w+) (\w+) (\w+)", out(B + "llvm-readelf", "-SW", code)).groups())
+    addr, off, size = (int(x, 16) for x in re.search(r" \.text\s+PROGBITS\s+(\w+) (\w+) (\w+)", out(B + "llvm-readelf", "-SW", code)).groups())
     marks = [(int(a, 16) - addr + off, short(n)) for a, n in re.findall(r"^([0-9a-f]+) <(.*)>:$", out(B + "llvm-objdump", "-d", code), re.M)]
+    sizes[v] = off + size
     run[v], funcs[v] = ([E["SGBIN"], W], {**env, "CWASM": code, "SG_BASE": "1"}), marks
 for v in ("volatile", "default"):
     dump = f"{T}/{v}.text"
@@ -48,7 +49,7 @@ for i in range(RUNS):
         if funcs[v] is None:
             funcs[v] = marks(v)
         if v[0] == "o":
-            maps = [(int(re.search(r"BASE (\d+)", p.stderr)[1]), 1 << 26, 0)]
+            maps = [(int(re.search(r"BASE (\d+)", p.stderr)[1]), sizes[v], 0)]
         else:
             maps, at = [], 0
             for a, n in re.findall(r"TEXT (\d+) (\d+)", p.stderr):
