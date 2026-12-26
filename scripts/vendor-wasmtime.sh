@@ -367,4 +367,8 @@ apply . cranelift-loop-address.patch
 # x86_64: two float comparisons that must both hold are combined as masks
 # (GREENT_CRANELIFT_CMP_MASK=0 turns it off).
 apply . cranelift-x64-cmp-mask.patch
+# aarch64 and x86_64: a function that calls nothing and uses no stack runs
+# without a frame record; traps add its caller to the backtrace
+# (GREENT_CRANELIFT_LEAF_FRAME=0 turns it off).
+apply . cranelift-leaf-frame.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"

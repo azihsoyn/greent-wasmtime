@@ -1000,6 +1000,42 @@ Change in time against the change turned off, on GitHub's runners (6 code layout
 - QuickJS ran on 9 N2, 3 V3 and 8 x86_64 runners, Sightglass on 14, 6 and 6. These three are the only Sightglass programs whose machine code changes. "Not measurable": two runs of the same setting differed by more.
 - Why starlingmonkey-markdown is slightly slower on arm64 has not been looked into. StarlingMonkey's compiled file grows by 0.05%.
 
+## Functions without a frame record (2026-12-26)
+
+`patches/cranelift-leaf-frame.patch`, `GREENT_CRANELIFT_LEAF_FRAME` (`=0` turns it off), aarch64 and x86_64.
+
+Every wasm function saved the caller's frame pointer (and on aarch64 the return address) on entry and restored it on return, so that a backtrace can walk the stack. Wasmer's LLVM leaves this out in functions that call nothing, which is part of its lead in richards. Now a function that calls nothing and uses no stack (no spills, no saved registers, no arguments on the stack) does not do it either. The frame pointer stays the caller's, so the chain of frames is whole.
+
+- **NOPs take the place of the instructions.** Without them the code after them moves, and that alone made wat-bytecode-interp 10 to 23% slower on the EPYC 7763 and hashset 3% slower on Neoverse V3. With them most of the gain stays.
+- **Backtraces.** Walking from the frame pointer would leave out the function that called the one that trapped. The table of trapping instructions now says whether the function has no frame record, in an unused bit of the trap code, and the trap handler then takes the caller from the return address: the link register on aarch64, the top of the stack on x86_64. `tests/leaf_frame.rs` checks this.
+- **What still leaves the caller out:** the backtrace of a run that was stopped while the preemption signal had interrupted such a function (as before in the first and last instructions of any function), and profilers that walk frame pointers.
+- A function that reads its frame pointer, stack pointer or return address, or switches stacks, keeps the frame record. So does one that may stop for a garbage collection, since that is a call.
+
+Change in time on GitHub's runners, from having it off (in parentheses: the same code measured again):
+
+| | Runners | dotnet-raytracer | ocaml-raytrace | richards | wat-bytecode-interp |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Neoverse N2 | 8 | -2.7% (0.0%) | -1.0% (0.0%) | -1.9% (-0.2%) | -6.3% (-0.1%) |
+| Neoverse V3 | 2 | -1.6% (+0.2%) | -1.4% (0.0%) | -1.0% (-0.1%) | -0.8% (0.0%) |
+| EPYC 9V74 | 7 | -8.8% (-0.4%) | -2.3% (0.0%) | -2.5% (-1.3%) | -0.1% (-0.5%) |
+| EPYC 9V45 | 6 | -4.8% (-0.2%) | -1.4% (0.0%) | +0.5% (-1.0%) | -1.4% (-0.7%) |
+| EPYC 7763 | 3 | -4.3% (-0.2%) | -0.4% (+0.1%) | -1.0% (+1.1%) | -0.7% (+6.3%) |
+| Xeon 8573C | 4 | -1.0% (-0.3%) | -0.4% (-0.2%) | 0.0% (+0.9%) | -0.5% (-0.2%) |
+| Xeon 6975P-C | 8 | -0.4% (0.0%) | -0.1% (+0.1%) | +1.9% (+0.1%) | 0.0% (+0.1%) |
+
+Some programs that looked slower on x86_64 were timed again with 8 copies of each code file, which evens out where a file happens to land in memory (medians over the runners):
+
+| | Runners | cm-online-stats | richards | hashset | rust-protobuf | wat-bytecode-interp |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| EPYC 9V74 | 15 | -2.1% | -2.4% | +0.8% | +0.3% | -2.0% |
+| EPYC 7763 | 10 | -0.9% | -2.0% | +0.1% | 0.0% | +1.1% |
+| EPYC 9V45 | 4 | +2.3% | +1.0% | +1.1% | +0.6% | -0.1% |
+| Xeon 8573C | 4 | -1.1% | -0.1% | +0.6% | -0.2% | 0.0% |
+| Xeon 6975P-C | 4 | -1.2% | +0.6% | -0.6% | -0.2% | 0.0% |
+| Xeon 8370C | 2 | +3.5% | +1.4% | +0.4% | -0.1% | -5.7% |
+
+cm-online-stats is slower on every EPYC 9V45 and Xeon 8370C, and richards on every 9V45. The cause is not known. The other increases vary in sign between runners or are about 1% or less.
+
 ## Two float comparisons as masks (2026-12-26)
 
 `patches/cranelift-x64-cmp-mask.patch`, `GREENT_CRANELIFT_CMP_MASK` (`=0` turns it off), x86_64 only.
