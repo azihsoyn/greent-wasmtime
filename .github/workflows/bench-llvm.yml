@@ -79,7 +79,7 @@ jobs:
         shell: bash
         run: |
           T="$RUNNER_TEMP"
-          python3 exp/mem/serve.py "$T/spin.wasm" "lto=$T/b-lto serve" "m2048=env POOL_MEM=2097152 POOL_TABLE=65536 POOL_SCAN=1 $T/b-lto serve" "m256=env POOL_MEM=262144 POOL_TABLE=65536 POOL_SCAN=1 $T/b-lto serve" "m64=env POOL_MEM=65536 POOL_TABLE=65536 POOL_SCAN=1 $T/b-lto serve" "m256t16=env POOL_MEM=262144 POOL_TABLE=16384 POOL_SCAN=1 $T/b-lto serve" "wasmtime=$T/b-wasmtime serve -Scli" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 exp/mem/serve.py "$T/spin.wasm" "lto=$T/b-lto serve" "m256=env POOL_MEM=262144 POOL_TABLE=65536 $T/b-lto serve" "m64=env POOL_MEM=65536 POOL_TABLE=16384 $T/b-lto serve" "wasmtime=$T/b-wasmtime serve -Scli" | tee -a "$GITHUB_STEP_SUMMARY"
           PERF=$(ls /usr/lib/linux-tools/*/perf /usr/lib/linux-tools-*/perf 2>/dev/null | head -1 || true)
           sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
           export POOL_MEM=2097152 POOL_TABLE=65536 POOL_SCAN=1

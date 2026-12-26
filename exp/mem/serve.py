@@ -14,7 +14,9 @@ def result(p):
     out = p.communicate()[0]
     if "Non-2xx" in out or "Socket errors" in out:
         print("ERRORS", out)
-    q = lambda n: unit(re.search(rf"^ +{n}%\s+(\S+)$", out, re.M)[1])
+    def q(n):
+        m = re.search(rf"^ +{n}%\s+(\S+)$", out, re.M)
+        return unit(m[1]) if m else 0
     return float(re.search(r"Requests/sec:\s+([\d.]+)", out)[1]), q(50), q(99)
 def cpu(pid):
     f = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()

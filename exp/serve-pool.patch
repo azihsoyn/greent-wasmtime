@@ -1,27 +1,137 @@
 diff --git a/src/serve.rs b/src/serve.rs
-index 73e315a5..114d8aed 100644
+index 73e315a5..5f08f601 100644
 --- a/src/serve.rs
 +++ b/src/serve.rs
-@@ -473,7 +473,21 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
+@@ -16,7 +16,7 @@ use hyper_util::rt::TokioIo;
+ use hyper_util::server::conn::auto;
+ use wasmtime::component::{Linker, ResourceTable, TaskGroupId};
+ use hyper::header::{HeaderName, HeaderValue};
+-use tokio::sync::{Semaphore, mpsc, watch};
++use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
+ use wasmtime::{Config, Engine, Store, StoreContextMut, StoreLimits, StoreLimitsBuilder};
+ 
+ use crate::parse_size;
+@@ -36,6 +36,9 @@ const IDLE_INSTANCE_TIMEOUT: Duration = Duration::from_secs(1);
+ /// Wasmtime serve's default limits on connections and requests at a time.
+ const MAX_CONCURRENT_CONNECTIONS: usize = 1000;
+ const MAX_CONCURRENT_REQUESTS: usize = 1000;
++/// Tables of all instances: a component's core instances have one each or none,
++/// often two or three in all, for `MAX_CONCURRENT_REQUESTS` instances.
++const POOL_TABLES: u32 = 4000;
+ const LISTEN_BACKLOG: u32 = 4096;
+ /// Every instance yields to the other requests on its thread this often
+ /// (greent's preemption tick).
+@@ -302,6 +305,9 @@ struct Server {
+     yield_for_timeouts: bool,
+     /// Requests handled at a time.
+     requests: Semaphore,
++    /// Instances the pool has room for. Yielding requests can leave more
++    /// unfinished than that; the rest wait here for one to finish.
++    instances: Arc<Semaphore>,
+     /// Kept until the last instance is gone (workers hold the handler).
+     _active: mpsc::Sender<()>,
+     engine: Engine,
+@@ -353,6 +359,7 @@ impl HandlerState for Server {
+     type WorkerState = Worker;
+ 
+     async fn instantiate(&self) -> wasmtime::Result<Instance<Host, Expiration, Worker>> {
++        let slot = self.instances.clone().acquire_owned().await?;
+         let instance_id = self.next_instance.fetch_add(1, Ordering::Relaxed);
+         let mut store = self.new_store(instance_id)?;
+         let proxy = self.pre.instantiate_async(&mut store).await?;
+@@ -371,6 +378,7 @@ impl HandlerState for Server {
+                 max_reuse: self.max_reuse,
+                 max_concurrent_reuse: self.max_concurrent_reuse,
+                 request_timeout: request,
++                _slot: slot,
+             },
+         })
+     }
+@@ -411,6 +419,9 @@ struct Worker {
+     max_reuse: usize,
+     max_concurrent_reuse: usize,
+     request_timeout: Duration,
++    /// Its place in the pool, given back after `WorkerState::drop` has
++    /// dropped the store.
++    _slot: OwnedSemaphorePermit,
+ }
+ 
+ impl WorkerState for Worker {
+@@ -454,6 +465,15 @@ fn async_preemption_supported() -> bool {
+     false
+ }
+ 
++/// How many instances needing `each` fit in `pool` at once (at least one: a
++/// component that does not fit at all fails with Wasmtime's own error).
++fn live_instances(pool: &wasmtime::PoolingAllocationConfig, each: &wasmtime::ResourcesRequired) -> usize {
++    let room = pool.get_total_component_instances().min(pool.get_total_stacks());
++    let memories = pool.get_total_memories().checked_div(each.num_memories).unwrap_or(room);
++    let tables = pool.get_total_tables().checked_div(each.num_tables).unwrap_or(room);
++    room.min(memories).min(tables).max(1) as usize
++}
++
+ /// Serves `bytes` (a wasi:http component) on `args.addr` until killed.
+ /// GREENT_SERVE_PREEMPT=false turns the yields off,
+ /// GREENT_SERVE_ASYNC_PREEMPTION=false yields through epoch checks compiled
+@@ -473,7 +493,17 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
      config.wasm_component_model(true).wasm_component_model_async(true);
      // Wasmtime serve's default where the address space allows it: instances
      // come from preallocated slots instead of mmap per request.
 -    config.allocation_strategy(wasmtime::PoolingAllocationConfig::default());
 +    let mut pool = wasmtime::PoolingAllocationConfig::default();
++    // Core instances are only counted, not preallocated.
++    pool.total_core_instances(u32::MAX).total_tables(POOL_TABLES);
 +    let var = |n: &str| std::env::var(n).ok().map(|v| v.parse::<usize>().unwrap());
 +    if let Some(n) = var("POOL_MEM") {
-+        pool.linear_memory_keep_resident(n);
++        pool.linear_memory_keep_resident(n).pagemap_scan(wasmtime::Enabled::Yes);
 +    }
 +    if let Some(n) = var("POOL_TABLE") {
 +        pool.table_keep_resident(n);
 +    }
-+    if let Some(n) = var("POOL_BATCH") {
-+        pool.decommit_batch_size(n);
-+    }
-+    if var("POOL_SCAN").is_some() {
-+        pool.pagemap_scan(wasmtime::Enabled::Yes);
-+    }
-+    config.allocation_strategy(pool);
++    config.allocation_strategy(pool.clone());
      // A long request would otherwise keep its thread until it finishes, and
      // the requests queued behind it wait (Wasmtime serve does this only with
      // a timeout, and then traps instead of yielding).
+@@ -492,6 +522,7 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
+         // The signal handler keeps telling wasm code by these addresses.
+         std::mem::forget(component.clone());
+     }
++    let live_instances = live_instances(&pool, &component.resources_required().module_resources);
+     let mut linker = Linker::new(&engine);
+     // All of WASI plus HTTP, as Wasmtime serve gives with `-Scli`: a guest
+     // built with Rust's std for wasm32-wasip2 imports more than the `proxy` world.
+@@ -558,6 +589,7 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
+         preempt,
+         yield_for_timeouts,
+         requests: Semaphore::new(args.max_concurrent_requests),
++        instances: Arc::new(Semaphore::new(live_instances)),
+         _active: active.clone(),
+         engine,
+         pre,
+@@ -711,6 +743,26 @@ fn error_response(e: wasmtime::Error) -> hyper::Response<wasmtime_wasi_http::Was
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn live_instances_fit_in_the_pool() {
++        let mut pool = wasmtime::PoolingAllocationConfig::default();
++        pool.total_component_instances(100).total_stacks(90).total_memories(80).total_tables(120);
++        let live = |num_memories, num_tables| {
++            let each = wasmtime::ResourcesRequired {
++                num_memories,
++                num_tables,
++                max_initial_memory_size: None,
++                max_initial_table_size: None,
++                size_of_vmctx: 0,
++            };
++            live_instances(&pool, &each)
++        };
++        assert_eq!(live(0, 0), 90);
++        assert_eq!(live(1, 1), 80);
++        assert_eq!(live(1, 3), 40);
++        assert_eq!(live(1, 200), 1);
++    }
++
+     #[test]
+     fn durations_take_a_unit_or_seconds() {
+         assert_eq!(parse_duration("5"), Ok(Duration::from_secs(5)));
