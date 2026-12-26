@@ -139,7 +139,7 @@ await ch.send(1);
 for await (const v of ch) console.log(v);
 ```
 
-- `lock()` of a `Mutex` stops the green thread until it has the lock. An atomic instruction on a GC array tells whether it is free; only waiting uses words of linear memory (64 of them, used by all mutexes).
+- `lock()` of a `Mutex` stops the green thread until it has the lock. An atomic instruction on a GC array tells whether it is free; only waiting uses words of linear memory (64 of them, used by all mutexes). Before it sleeps, a thread looks 40 times whether the lock is free, as most holders are done in less time than sleeping and waking takes.
 - What the `f` of `m.run(f)` does after an `await` runs without the lock.
 - An object gets the number that a `Map` finds it by when it is first used as a key. If several threads do that at once, an atomic instruction keeps the number of the first, and all use that. `Symbol.for` gives all threads the same symbol: its table is shared and has a lock.
 - If all threads wait for channels, locks or `Atomics.notify` (a deadlock), the program ends with `Error: deadlock: all threads wait` and code 1. The threads that wait without an end are counted, and the one that wakes another takes it out of the count. So if all are in it, no thread is left that could wake one. A program with a `Worker` is not checked, because a worker that waits for messages keeps a program of Node running too.
