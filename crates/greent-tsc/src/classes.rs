@@ -1003,6 +1003,8 @@ impl<'a> Compiler<'a> {
                 let any = matches!(super::strip(e), ast::Expr::Arrow(_) | ast::Expr::Fn(_) | ast::Expr::Array(_) | ast::Expr::Object(_));
                 self.members(u).into_iter().find(fits).or(hint.filter(|h| any && self.is_unknown(*h)))
             }
+            // `object` says nothing of what is in it.
+            Some(Ty::Any) if matches!(super::strip(e), ast::Expr::Array(_) | ast::Expr::Object(_)) => None,
             h => h,
         };
         if let (ast::Expr::Arrow(a), Some(Ty::Fn(f))) = (super::strip(e), hint) {
@@ -1793,8 +1795,12 @@ local.set $x
         // `new Array(n).fill(x)`: an array of what it is filled with.
         let hint = match (super::strip(&m.obj), c.args.first()) {
             (ast::Expr::New(n), Some(a)) if &*p.sym == "fill" && n.type_args.is_none() && matches!(&*n.callee, ast::Expr::Ident(i) if &*i.sym == "Array") => {
+                let expected = func.expected.filter(|e| e.0 == c.span && matches!(e.1, Ty::Arr(_))).map(|e| e.1);
                 match self.aside(func, &a.expr)?.0 {
+                    _ if expected.is_some() => expected,
                     Ty::Int => Some(self.array(Ty::Num)),
+                    // `new Array(n).fill(null).map(f)`
+                    t if t.nullish() => Some(self.array(self.unknown())),
                     t => Some(self.array(t)),
                 }
             }

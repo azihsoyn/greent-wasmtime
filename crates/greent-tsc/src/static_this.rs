@@ -5,11 +5,13 @@
 use std::collections::HashMap;
 
 use swc_ecma_ast as ast;
-use swc_ecma_visit::{VisitMut, VisitMutWith};
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
 use super::records::{arg, ident};
 
 const CLASS: &str = "%class";
+/// The type of what it makes, where the program does not say.
+const MADE: &str = "%Made";
 
 /// `this` of a method as the parameter `%class`.
 struct This;
@@ -70,14 +72,89 @@ fn function(class: &str, m: &mut ast::ClassMethod) -> Option<(String, ast::FnDec
     Some((name, ast::FnDecl { ident, declare: false, function: f }))
 }
 
+/// `static make(n: number) { return new this(n); }`, as if it had
+/// `<%T extends C>(this: new (n: number) => %T, ..)` for its class `C`, whose
+/// constructor takes `given`.
+fn infer(class: &ast::Ident, m: &mut ast::ClassMethod, given: &[ast::TsFnParam]) {
+    struct Makes(bool);
+    impl Visit for Makes {
+        fn visit_new_expr(&mut self, n: &ast::NewExpr) {
+            self.0 |= matches!(super::strip(&n.callee), ast::Expr::This(_));
+            n.visit_children_with(self);
+        }
+        fn visit_function(&mut self, _: &ast::Function) {}
+        fn visit_class(&mut self, _: &ast::Class) {}
+    }
+    let mut makes = Makes(false);
+    m.function.body.visit_with(&mut makes);
+    if !makes.0 || !m.is_static || m.kind != ast::MethodKind::Method || m.function.this_param.is_some() {
+        return;
+    }
+    let span = m.span;
+    let of = |name: &str| ast::TsType::TsTypeRef(ast::TsTypeRef { span, type_name: ast::TsEntityName::Ident(ast::Ident::new_no_ctxt(name.into(), span)), type_params: None });
+    let ann = |t| Box::new(ast::TsTypeAnn { span, type_ann: Box::new(t) });
+    let param = ast::TsTypeParam { span, name: ast::Ident::new_no_ctxt(MADE.into(), span), is_in: false, is_out: false, is_const: false, constraint: Some(Box::new(of(&class.sym))), default: None };
+    match &mut m.function.type_params {
+        Some(all) => all.params.push(param),
+        none => *none = Some(Box::new(ast::TsTypeParamDecl { span, params: vec![param] })),
+    }
+    let made = ast::TsConstructorType { span, params: given.to_vec(), type_params: None, type_ann: ann(of(MADE)), is_abstract: false };
+    let this = ast::TsType::TsFnOrConstructorType(ast::TsFnOrConstructorType::TsConstructorType(made));
+    m.function.this_param = Some(Box::new(ast::TsThisParam { span, this_span: span, type_ann: Some(ann(this)) }));
+}
+
+/// The parameters of a constructor as those of a type, if all have types.
+fn taken(c: &ast::Class) -> Option<Option<Vec<ast::TsFnParam>>> {
+    let k = c.body.iter().find_map(|m| if let ast::ClassMember::Constructor(k) = m { Some(k) } else { None })?;
+    let one = |p: &ast::ParamOrTsParamProp| {
+        let pat = match p {
+            ast::ParamOrTsParamProp::Param(p) => p.pat.clone(),
+            ast::ParamOrTsParamProp::TsParamProp(p) => match &p.param {
+                ast::TsParamPropParam::Ident(b) => ast::Pat::Ident(b.clone()),
+                ast::TsParamPropParam::Assign(a) => ast::Pat::Assign(a.clone()),
+            },
+        };
+        match pat {
+            ast::Pat::Ident(b) if b.type_ann.is_some() => Some(ast::TsFnParam::Ident(b)),
+            ast::Pat::Rest(r) if r.type_ann.is_some() => Some(ast::TsFnParam::Rest(r)),
+            ast::Pat::Assign(a) => {
+                let ast::Pat::Ident(mut b) = *a.left else { return None };
+                if b.type_ann.is_none() {
+                    b.type_ann = Some(Box::new(ast::TsTypeAnn { span: a.span, type_ann: Box::new(super::mixins::of_default(&a.right)?) }));
+                }
+                b.id.optional = true;
+                Some(ast::TsFnParam::Ident(b))
+            }
+            _ => None,
+        }
+    };
+    Some(k.params.iter().map(one).collect())
+}
+
 /// Takes these methods out of the classes of a program.
 pub(super) fn rewrite(body: &mut Vec<ast::ModuleItem>) {
     let mut calls = Calls { parents: HashMap::new(), made: HashMap::new() };
     let mut functions = Vec::new();
+    // What the constructor of each class takes.
+    let mut given: HashMap<String, Option<Vec<ast::TsFnParam>>> = HashMap::new();
     for i in body.iter_mut() {
         let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Class(c))) = i else { continue };
         let class = c.ident.sym.to_string();
         let parent = c.class.super_class.as_ref().and_then(|s| s.as_ident()).map(|s| s.sym.to_string());
+        let takes = match (taken(&c.class), &parent) {
+            (Some(own), _) => own,
+            (None, Some(p)) => given.get(p).cloned().flatten(),
+            (None, None) if c.class.super_class.is_none() => Some(Vec::new()),
+            _ => None,
+        };
+        if let Some(takes) = &takes {
+            for m in &mut c.class.body {
+                if let ast::ClassMember::Method(m) = m {
+                    infer(&c.ident, m, takes);
+                }
+            }
+        }
+        given.insert(class.clone(), takes);
         calls.parents.insert(class.clone(), parent);
         c.class.body.retain_mut(|m| {
             let Some((name, f)) = (if let ast::ClassMember::Method(m) = m { function(&class, m) } else { None }) else { return true };

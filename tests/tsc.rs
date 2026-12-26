@@ -1946,3 +1946,12 @@ fn ts_spread_matches_node() {
         run(&format!("ts-spread-{name}"));
     }
 }
+
+/// Identity, order of evaluation, classes that make themselves, arrays of a
+/// given length and the type `object`.
+#[test]
+fn ts_forms_match_node() {
+    for name in ["identity", "order", "classes", "values", "object", "counted", "made", "money"] {
+        run(&format!("ts-forms-{name}"));
+    }
+}

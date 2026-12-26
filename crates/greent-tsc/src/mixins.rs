@@ -376,7 +376,7 @@ pub(super) fn typed(module: &mut ast::Module, names: &[(String, String)]) {
 }
 
 /// The type of a parameter with this default, if it is plain to see.
-fn of_default(e: &ast::Expr) -> Option<ast::TsType> {
+pub(super) fn of_default(e: &ast::Expr) -> Option<ast::TsType> {
     let kind = match bare(e) {
         ast::Expr::Lit(ast::Lit::Num(_)) => ast::TsKeywordTypeKind::TsNumberKeyword,
         ast::Expr::Unary(u) if u.op == ast::UnaryOp::Minus && matches!(&*u.arg, ast::Expr::Lit(ast::Lit::Num(_))) => ast::TsKeywordTypeKind::TsNumberKeyword,

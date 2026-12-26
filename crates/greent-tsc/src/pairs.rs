@@ -115,6 +115,26 @@ fn typed_from(c: &mut ast::CallExpr) {
     c.args = vec![super::records::arg(ast::Expr::Call(list))];
 }
 
+/// `Array.from({ length: n })` as `new Array(n).fill(undefined)`.
+fn counted(e: &mut ast::Expr) {
+    let ast::Expr::Call(c) = &*e else { return };
+    if c.type_args.is_some() || !super::is_member(&c.callee, "Array", "from") {
+        return;
+    }
+    let [ast::ExprOrSpread { spread: None, expr }] = &c.args[..] else { return };
+    let ast::Expr::Object(o) = super::strip(expr) else { return };
+    let [ast::PropOrSpread::Prop(p)] = &o.props[..] else { return };
+    let ast::Prop::KeyValue(ast::KeyValueProp { key: ast::PropName::Ident(k), value }) = &**p else { return };
+    if &*k.sym != "length" {
+        return;
+    }
+    let span = c.span;
+    let new = ast::Expr::New(ast::NewExpr { span, callee: Box::new(ident("Array", span)), args: Some(vec![super::records::arg((**value).clone())]), ..Default::default() });
+    let fill = ast::MemberExpr { span, obj: Box::new(new), prop: ast::MemberProp::Ident(ast::IdentName::new("fill".into(), span)) };
+    let args = vec![super::records::arg(ident("undefined", span))];
+    *e = ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(ast::Expr::Member(fill))), args, ..Default::default() });
+}
+
 impl VisitMut for Pairs {
     /// `{ ...(a && { b }) }`: what is false has no fields.
     fn visit_mut_object_lit(&mut self, o: &mut ast::ObjectLit) {
@@ -143,8 +163,28 @@ impl VisitMut for Pairs {
         typed_from(c);
     }
 
+    // `(this: void, x: number) => number`: a function is not given `this`.
+    fn visit_mut_ts_fn_type(&mut self, f: &mut ast::TsFnType) {
+        f.visit_mut_children_with(self);
+        f.params.retain(|p| !matches!(p, ast::TsFnParam::Ident(b) if &*b.id.sym == "this"));
+    }
+
+    fn visit_mut_ts_method_signature(&mut self, m: &mut ast::TsMethodSignature) {
+        m.visit_mut_children_with(self);
+        m.params.retain(|p| !matches!(p, ast::TsFnParam::Ident(b) if &*b.id.sym == "this"));
+    }
+
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
         e.visit_mut_children_with(self);
+        // `Array(n)` is `new Array(n)`.
+        if let ast::Expr::Call(c) = e {
+            if let ast::Callee::Expr(f) = &c.callee {
+                if matches!(&**f, ast::Expr::Ident(i) if &*i.sym == "Array") {
+                    *e = ast::Expr::New(ast::NewExpr { span: c.span, ctxt: c.ctxt, callee: f.clone(), args: Some(std::mem::take(&mut c.args)), type_args: c.type_args.take() });
+                }
+            }
+        }
+        counted(e);
         let first = match e {
             ast::Expr::New(n) if n.type_args.is_none() && matches!(&*n.callee, ast::Expr::Ident(i) if matches!(&*i.sym, "Map" | "WeakMap")) => n.args.as_mut().and_then(|a| a.first_mut()),
             ast::Expr::Call(c) if super::is_member(&c.callee, "Object", "fromEntries") => c.args.first_mut(),
