@@ -1,0 +1,219 @@
+//! `f.count = 1` for a function `f` of JavaScript: the property becomes a
+//! variable next to the function. This needs every use of the property to be
+//! `f.count`, so a function that is also used as a value keeps its properties,
+//! which is an error later, if anything else has a property of that name.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use swc_ecma_ast as ast;
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
+
+/// What every function has.
+const OF_ALL: [&str; 8] = ["apply", "bind", "call", "constructor", "length", "name", "prototype", "toString"];
+
+/// The functions that the statements of a file, function or block declare.
+#[derive(Default)]
+struct Declared {
+    functions: HashSet<String>,
+    /// How often each name is declared, by anything.
+    times: HashMap<String, usize>,
+}
+
+fn declares(s: &ast::Stmt) -> Option<&ast::Ident> {
+    match s {
+        ast::Stmt::Decl(ast::Decl::Fn(f)) => Some(&f.ident),
+        ast::Stmt::Decl(ast::Decl::Var(v)) => match &v.decls[..] {
+            [ast::VarDeclarator { name: ast::Pat::Ident(i), init: Some(e), .. }] if v.kind == ast::VarDeclKind::Const && matches!(&**e, ast::Expr::Arrow(_) | ast::Expr::Fn(_)) => Some(&i.id),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+impl Visit for Declared {
+    fn visit_stmt(&mut self, s: &ast::Stmt) {
+        self.functions.extend(declares(s).map(|i| i.sym.to_string()));
+        s.visit_children_with(self);
+    }
+    fn visit_binding_ident(&mut self, i: &ast::BindingIdent) {
+        *self.times.entry(i.id.sym.to_string()).or_default() += 1;
+    }
+    fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
+        *self.times.entry(f.ident.sym.to_string()).or_default() += 1;
+        f.function.visit_with(self);
+    }
+    fn visit_class_decl(&mut self, c: &ast::ClassDecl) {
+        *self.times.entry(c.ident.sym.to_string()).or_default() += 1;
+        c.class.visit_with(self);
+    }
+}
+
+#[derive(Default)]
+struct Uses {
+    /// The properties that are stored in, by the names of the variables.
+    stored: HashMap<String, BTreeSet<String>>,
+    /// Those that hold a function with a `this`.
+    with_this: HashSet<String>,
+    /// Variables that are used as values, and those with computed properties
+    /// or whose properties are listed.
+    values: HashSet<String>,
+    computed: HashSet<String>,
+    /// The names of properties of anything, with how often they are used, and
+    /// how often as `x.name` for a variable `x`.
+    names: HashMap<String, usize>,
+    on: HashMap<(String, String), usize>,
+}
+
+impl Uses {
+    fn store(&mut self, t: &ast::Expr) {
+        if let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) = t {
+            if let ast::Expr::Ident(o) = &**obj {
+                self.stored.entry(o.sym.to_string()).or_default().insert(p.sym.to_string());
+            }
+        }
+    }
+}
+
+impl Visit for Uses {
+    fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+        if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left {
+            self.store(&ast::Expr::Member(m.clone()));
+            if let (ast::Expr::Ident(o), ast::Expr::Fn(f)) = (&*m.obj, &*a.right) {
+                struct This(bool);
+                impl Visit for This {
+                    fn visit_this_expr(&mut self, _: &ast::ThisExpr) {
+                        self.0 = true;
+                    }
+                }
+                let mut this = This(false);
+                f.visit_with(&mut this);
+                if this.0 {
+                    self.with_this.insert(o.sym.to_string());
+                }
+            }
+        }
+        a.visit_children_with(self);
+    }
+    fn visit_update_expr(&mut self, u: &ast::UpdateExpr) {
+        self.store(super::strip(&u.arg));
+        u.visit_children_with(self);
+    }
+    fn visit_ident_name(&mut self, i: &ast::IdentName) {
+        *self.names.entry(i.sym.to_string()).or_default() += 1;
+    }
+    fn visit_str(&mut self, s: &ast::Str) {
+        *self.names.entry(s.value.to_string_lossy().into_owned()).or_default() += 1;
+    }
+    fn visit_object_pat_prop(&mut self, p: &ast::ObjectPatProp) {
+        if let ast::ObjectPatProp::Assign(a) = p {
+            *self.names.entry(a.key.id.sym.to_string()).or_default() += 1;
+        }
+        p.visit_children_with(self);
+    }
+    fn visit_prop(&mut self, p: &ast::Prop) {
+        if let ast::Prop::Shorthand(i) = p {
+            *self.names.entry(i.sym.to_string()).or_default() += 1;
+        }
+        p.visit_children_with(self);
+    }
+    fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
+        let ast::Expr::Ident(o) = &*m.obj else { return m.visit_children_with(self) };
+        match &m.prop {
+            ast::MemberProp::Ident(p) => *self.on.entry((o.sym.to_string(), p.sym.to_string())).or_default() += 1,
+            _ => _ = self.computed.insert(o.sym.to_string()),
+        }
+        m.prop.visit_with(self);
+    }
+    fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        // `console.log(f)` and `Object.keys(f)` show the properties.
+        let shows = matches!(&c.callee, ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Member(m) if matches!(&*m.obj, ast::Expr::Ident(i) if matches!(&*i.sym, "console" | "Object" | "Reflect"))));
+        if shows {
+            self.computed.extend(c.args.iter().filter_map(|a| match super::strip(&a.expr) {
+                ast::Expr::Ident(i) => Some(i.sym.to_string()),
+                _ => None,
+            }));
+        }
+        c.visit_children_with(self);
+    }
+    fn visit_callee(&mut self, c: &ast::Callee) {
+        if !matches!(c, ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Ident(_))) {
+            c.visit_children_with(self);
+        }
+    }
+    fn visit_binding_ident(&mut self, _: &ast::BindingIdent) {}
+    fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
+        f.function.visit_with(self);
+    }
+    fn visit_ident(&mut self, i: &ast::Ident) {
+        self.values.insert(i.sym.to_string());
+    }
+}
+
+struct Rewrite(HashMap<String, BTreeSet<String>>);
+
+fn variable(f: &str, prop: &str) -> String {
+    format!("{f}%{prop}")
+}
+
+impl Rewrite {
+    fn of(&self, m: &ast::MemberExpr) -> Option<ast::Ident> {
+        let (ast::Expr::Ident(o), ast::MemberProp::Ident(p)) = (&*m.obj, &m.prop) else { return None };
+        self.0.get(&*o.sym)?.contains(&*p.sym).then(|| ast::Ident::new_no_ctxt(variable(&o.sym, &p.sym).into(), m.span))
+    }
+}
+
+impl VisitMut for Rewrite {
+    fn visit_mut_stmts(&mut self, stmts: &mut Vec<ast::Stmt>) {
+        stmts.visit_mut_children_with(self);
+        let mut decls = Vec::new();
+        for i in stmts.iter().filter_map(declares) {
+            for p in self.0.get(&*i.sym).into_iter().flatten() {
+                let name = ast::Pat::Ident(ast::Ident::new_no_ctxt(variable(&i.sym, p).into(), i.span).into());
+                decls.push(ast::VarDeclarator { span: i.span, name, init: None, definite: false });
+            }
+        }
+        let decl = |d: ast::VarDeclarator| ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span: d.span, kind: ast::VarDeclKind::Let, decls: vec![d], ..Default::default() })));
+        stmts.splice(0..0, decls.into_iter().map(decl));
+    }
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        if let ast::Expr::Member(m) = e {
+            if let Some(i) = self.of(m) {
+                *e = ast::Expr::Ident(i);
+                return;
+            }
+        }
+        e.visit_mut_children_with(self);
+    }
+    fn visit_mut_simple_assign_target(&mut self, t: &mut ast::SimpleAssignTarget) {
+        if let ast::SimpleAssignTarget::Member(m) = t {
+            if let Some(i) = self.of(m) {
+                *t = ast::SimpleAssignTarget::Ident(i.into());
+                return;
+            }
+        }
+        t.visit_mut_children_with(self);
+    }
+}
+
+pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>]) {
+    let mut uses = Uses::default();
+    files.iter().for_each(|f| f.visit_with(&mut uses));
+    if uses.stored.is_empty() {
+        return;
+    }
+    let mut declared = Declared::default();
+    files.iter().for_each(|f| f.visit_with(&mut declared));
+    let fits = |f: &String, props: &BTreeSet<String>| {
+        let only = |p: &String| uses.names.get(p) == uses.on.get(&(f.clone(), p.clone()));
+        declared.functions.contains(f)
+            && declared.times.get(f) == Some(&1)
+            && !uses.computed.contains(f)
+            && !uses.with_this.contains(f)
+            && !props.iter().any(|p| OF_ALL.contains(&p.as_str()))
+            && (!uses.values.contains(f) || props.iter().all(only))
+    };
+    let all: HashMap<_, _> = uses.stored.iter().filter(|(f, p)| fits(f, p)).map(|(f, p)| (f.clone(), p.clone())).collect();
+    if !all.is_empty() {
+        files.iter_mut().for_each(|f| f.visit_mut_with(&mut Rewrite(all.clone())));
+    }
+}
