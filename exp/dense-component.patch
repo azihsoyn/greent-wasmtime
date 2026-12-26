@@ -1,0 +1,15 @@
+diff --git a/src/component.rs b/src/component.rs
+index f8785d82..17dfcd58 100644
+--- a/src/component.rs
++++ b/src/component.rs
+@@ -107,6 +107,10 @@ fn run_with(bytes: &[u8], args: &ComponentArgs, parallel: bool) -> wasmtime::Res
+         Ok(engine) => engine,
+         Err(e) => return refused(e),
+     };
++    // As for modules (docs/08): one thread of the host at a time runs the
++    // component, unless spawned threads run in parallel.
++    let dense = std::env::var("GREENT_DENSE_MEMORIES").map_or(true, |v| v != "false");
++    engine.set_dense_memories(dense && !parallel);
+     let component = match Component::new(&engine, bytes) {
+         Ok(component) => component,
+         Err(e) => return refused(e),
