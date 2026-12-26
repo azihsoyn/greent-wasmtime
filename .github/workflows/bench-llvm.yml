@@ -56,7 +56,8 @@ jobs:
           git submodule update --init --depth 1
           cargo build --release --locked
           cp target/release/wasmtime "$RUNNER_TEMP/wasmtime-old"
-          sed -i 's/^sha2 = { version = "[^"]*"/sha2 = { version = "0.11.3"/' Cargo.toml
+          sed -i 's/^sha2 = .*/sha2 = { version = "0.11.3", default-features = false }/' crates/cache/Cargo.toml
+          git diff
           cargo build --release
           cargo tree -i sha2@0.11.3 --depth 1
           rustc -O --target wasm32-wasip2 ../exp/mem/mem.rs -o "$RUNNER_TEMP/mem.wasm"
