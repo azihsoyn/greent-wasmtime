@@ -100,9 +100,15 @@ pub(super) fn index_signature(members: &[ast::TsTypeElement]) -> Option<&ast::Ts
 pub(super) struct Tested {
     nullish: HashSet<String>,
     truthy: HashSet<String>,
+    /// Those that are returned.
+    returned: HashSet<String>,
 }
 
 impl Tested {
+    pub(super) fn returned(&self, name: &str) -> bool {
+        self.returned.contains(name)
+    }
+
     pub(super) fn missing(&self, name: &str) -> Missing {
         if self.nullish.contains(name) || self.truthy.contains(name) {
             Missing::Undefined
@@ -150,6 +156,13 @@ impl Visit for Tested {
             self.test(&b.left);
         }
         b.visit_children_with(self);
+    }
+
+    fn visit_return_stmt(&mut self, r: &ast::ReturnStmt) {
+        if let Some(ast::Expr::Ident(i)) = r.arg.as_deref().map(strip) {
+            self.returned.insert(i.sym.to_string());
+        }
+        r.visit_children_with(self);
     }
 
     fn visit_unary_expr(&mut self, u: &ast::UnaryExpr) {

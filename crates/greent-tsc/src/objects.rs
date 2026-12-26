@@ -1552,7 +1552,61 @@ impl<'a> Compiler<'a> {
             func.emit(&format!("local.set {x}"));
             values[idx] = Some(x);
         }
+        if !self.in_javascript && !func.name.starts_with("__") {
+            self.spread_more(func, id, (c, &obj), e.span(), values, over, from, methods);
+        }
         Ok(())
+    }
+
+    /// The fields that `obj`, a `c` by its type, only has if it is of a type
+    /// with more fields: `...(ok ? { a: 1 } : o)`, whose type is `{ a }`.
+    #[allow(clippy::too_many_arguments)]
+    fn spread_more(&mut self, func: &mut Func, id: usize, (c, obj): (usize, &str), span: Span, values: &mut [Option<String>], over: &HashSet<String>, from: &mut Copied, methods: &[(usize, ast::Expr)]) {
+        let mut below: BTreeSet<usize> = (0..self.classes.len()).filter(|k| self.subclass(*k, c)).collect();
+        if self.open(c) {
+            below.extend(self.implementers(c));
+        }
+        below.remove(&c);
+        for (name, _) in self.classes[id].fields.clone() {
+            if self.field(c, &name).is_some() || over.contains(&name) || accessor_of(&name).is_some() || name.starts_with("__") {
+                continue;
+            }
+            let Some((idx, want)) = self.field(id, &name) else { continue };
+            for &k in &below {
+                // The first class that has it stands for those below it.
+                let inherited = self.classes[k].parent.is_some_and(|p| below.contains(&p) && self.field(p, &name).is_some());
+                let Some((at, ty)) = self.field(k, &name).filter(|_| !inherited) else { continue };
+                let present = self.non_nullish_undefined(ty);
+                let old = match &values[idx] {
+                    Some(old) => format!("local.get {old}"),
+                    None if self.takes_undefined(want) && !methods.iter().any(|m| m.0 == idx) => self.undefined_of(want).to_string(),
+                    None => continue,
+                };
+                if ty == Ty::Opt || super::leaves_int(want, present) || !self.assignable(want, present) {
+                    continue;
+                }
+                self.flow(want, present);
+                let x = func.temp(want);
+                let class = format!("(ref ${})", self.cname(k));
+                func.emit(&format!("{old}\nlocal.set {x}\nlocal.get {obj}\nref.test {class}\nif\nlocal.get {obj}\nref.cast {class}\nstruct.get ${} {at}", self.cname(k)));
+                let v = func.temp(ty);
+                func.emit(&format!("local.set {v}"));
+                let maybe = self.takes_undefined(ty);
+                if maybe {
+                    func.emit(&format!("local.get {v}\nref.test (ref $Und)\ni32.eqz\nif"));
+                }
+                func.emit(&format!("local.get {v}"));
+                if maybe {
+                    self.from_union(func, present);
+                }
+                func.code.push_str(&self.convert(present, want));
+                func.emit(&format!("local.set {x}\nend{}", if maybe { "\nend" } else { "" }));
+                values[idx] = Some(x);
+                if self.has_function(want) {
+                    from.insert(idx, (k, span));
+                }
+            }
+        }
     }
 
     /// `ty` without `undefined`.

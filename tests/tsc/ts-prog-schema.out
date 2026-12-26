@@ -1,0 +1,14 @@
+A 4 1 undefined
+true name: expected string, got number
+true age: expected number
+true tags[1]: expected string, got null
+true value: expected object
+red
+[
+  'idle',   'loading',
+  'failed', 'idle',
+  'idle',   'loading',
+  'done'
+]
+[ '2024-02-28', '2024-02-29', '2024-03-01' ] 1709251200000 0
+$1,234.50 1,234,567.891 SS 2 [ 'a', 'b' ] **abc 120

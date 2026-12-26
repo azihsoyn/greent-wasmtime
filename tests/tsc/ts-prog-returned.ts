@@ -1,0 +1,1 @@
+const asc = <T>(key: (x: T) => number) => (a: T, b: T) => key(a) - key(b); const ps = [{ n: "b", v: 2 }, { n: "a", v: 1 }]; console.log(ps.sort(asc((p) => p.v)).map((p) => p.n)); const not = <T>(f: (x: T) => boolean) => (x: T) => !f(x); console.log([1, 2, 3].filter(not((x) => x > 1)));

@@ -680,6 +680,12 @@ struct Func {
     /// In a closure that can suspend (`resume.rs`).
     resume: Option<resume::Resume>,
     tested: records::Tested,
+    /// The variables that can be `undefined`, though TypeScript does not
+    /// say so: a `return` gives it on, and other reads miss it.
+    perhaps: HashSet<String>,
+    /// The constants (by their keys) that are never `true`: of
+    /// `const m = ok && re.exec(s)`, only `false` is left of `ok`.
+    never_true: HashSet<String>,
     assigned_inside: HashSet<String>,
     code: String,
 }
@@ -727,6 +733,8 @@ impl Func {
             expected: None,
             resume: None,
             tested: Default::default(),
+            perhaps: HashSet::new(),
+            never_true: HashSet::new(),
             assigned_inside: HashSet::new(),
             code: String::new(),
         }
@@ -901,6 +909,9 @@ impl<'a> Compiler<'a> {
                                 let ty = ann.unwrap_or(got);
                                 if !self.assigned_inside.contains(&name) {
                                     self.narrow_stored(&mut start, format!("$g_{name}"), ty, got);
+                                }
+                                if v.kind == ast::VarDeclKind::Const {
+                                    self.note_never_true(&mut start, format!("$g_{name}"), got, init);
                                 }
                                 self.enter(d.span);
                                 self.coerce(&mut start, init.span(), ty, got)?;
@@ -1527,6 +1538,7 @@ impl<'a> Compiler<'a> {
                     }
                     let mut stored = Ty::Void;
                     let mut group = false;
+                    let mut perhaps = None;
                     let ty = match &d.init {
                         Some(init) => {
                             // An int32 is kept as an i32 in functions of every kind.
@@ -1538,10 +1550,26 @@ impl<'a> Compiler<'a> {
                                 let mut missing = func.tested.missing(&name);
                                 // A group that took no part is missed where it is used.
                                 group = missing == records::Missing::Trap && ann.is_none() && self.is_group(func, init)?;
-                                if group {
+                                // `const x = xs[i]; return x;` for a `T | undefined`.
+                                let given = missing == records::Missing::Trap
+                                    && ann.is_none()
+                                    && !group
+                                    && !self.in_javascript
+                                    && func.infer_ret.is_none()
+                                    && !func.name.starts_with("__")
+                                    && func.tested.returned(&name)
+                                    && self.takes_undefined(func.ret)
+                                    && matches!(strip(init), ast::Expr::Member(ast::MemberExpr { prop: ast::MemberProp::Computed(_), .. }));
+                                func.perhaps.remove(&name);
+                                if group || given {
                                     missing = records::Missing::Undefined;
                                 }
-                                self.init(func, init, ann, missing)?
+                                let got = self.init(func, init, ann, missing)?;
+                                if given && self.takes_undefined(got) {
+                                    perhaps = Some(self.non_nullish_undefined(got)).filter(|t| *t != got);
+                                    func.perhaps.insert(name.clone());
+                                }
+                                got
                             };
                             stored = got;
                             if got.nullish() && ann.is_none() {
@@ -1564,8 +1592,16 @@ impl<'a> Compiler<'a> {
                     if d.init.is_some() {
                         let name = ast::Expr::Ident(ast::Ident::new_no_ctxt(name.into(), d.span));
                         self.narrow_assigned(func, &name, stored);
+                        if let (ast::VarDeclKind::Const, Some(init), Some((key, _))) = (v.kind, &d.init, self.var_key(func, name.as_ident().map_or("", |i| &i.sym))) {
+                            self.note_never_true(func, key, stored, init);
+                        }
                         if let Some(key) = group.then(|| self.var_key(func, name.as_ident().map_or("", |i| &i.sym))).flatten() {
                             func.narrow_to(vec![(key.0, Ty::Str)]);
+                        }
+                        if let Some(t) = perhaps {
+                            if let Some(key) = self.var_key(func, name.as_ident().map_or("", |i| &i.sym)) {
+                                func.narrow_to(vec![(key.0, t)]);
+                            }
                         }
                     }
                 }
@@ -1597,7 +1633,8 @@ impl<'a> Compiler<'a> {
                     (Some(e), Ty::Void) if matches!(strip(e), ast::Expr::Call(_)) => self.effect(func, e)?,
                     (None, ret) if self.takes_undefined(ret) => func.emit(self.undefined_of(ret)),
                     (Some(e), ret) if ret != Ty::Void => {
-                        let ty = if func.name.starts_with("__") { self.expr_hint(func, e, Some(ret))? } else { self.init(func, e, Some(ret), records::Missing::Trap)? };
+                        let perhaps = matches!(strip(e), ast::Expr::Ident(i) if func.perhaps.contains(&*i.sym)) && self.takes_undefined(ret);
+                        let ty = if perhaps { self.expr_raw(func, e)?.0 } else if func.name.starts_with("__") { self.expr_hint(func, e, Some(ret))? } else { self.init(func, e, Some(ret), records::Missing::Trap)? };
                         if leaves_int(ret, ty) {
                             self.spec.num_returns.insert(func.name.clone());
                         }
@@ -3438,8 +3475,8 @@ impl<'a> Compiler<'a> {
         if let ast::Callee::Expr(e) = &c.callee {
             if let ast::Expr::Ident(i) = &**e {
                 if let (Some(all), None) = (self.overloads.get(&*i.sym).cloned(), func.binding(&i.sym)) {
-                    let want = self.overload(func, c.span, &i.sym, &all, None, &c.args)?;
-                    let got = self.call_one(func, c)?;
+                    let (want, wants) = self.overload(func, c, &i.sym, &all, None)?;
+                    let got = self.with_overload(c, wants, |me, c| me.call_one(func, c))?;
                     return self.overload_result(func, c.span, want, got);
                 }
             }
@@ -4130,7 +4167,8 @@ mod tests {
         fails("class A {} class B extends A { m(): void { super.m(); } }", "`A` has no method `m`");
         fails("class A { m<T>(x: T): T { return x; } } class B extends A { m(x: number): number { return x; } }", "`m` overrides a method with another signature");
         fails("class A { m(x: number): number { return x; } } class B extends A { m<T>(x: T): T { return x; } }", "`m` overrides a method with another signature");
-        fails("class A { m<T>(): void {} } new A().m();", "cannot infer `T` of `m`");
+        ok("class A { m<T>(): void {} } new A().m();");
+        fails("class A { m<T>(x: T | null): void {} } new A().m(null);", "cannot infer `T` of `m`");
         fails("class A { m<T>(x: T): T { return x; } } new A().m<number, string>(1);", "`m` takes 1 type argument");
         fails(
             "class B<T> { v: T; constructor(v: T) { this.v = v; } } class A { m<T>(x: T): void { this.m(new B<T>(x)); } } new A().m(1);",
@@ -4180,7 +4218,8 @@ mod tests {
         fails("const p = { x: 1 };\nlet r: Record<string, number> = p;", "expected Record<string, number>");
         fails("const k = 1;\nenum E { A = k }", "the value of an enum's member must be a constant");
         fails("function f(a: number, b: number = 1): number { return a + b; }\nf();", "`f` takes 1 to 2 arguments");
-        fails("function none<T>(): T[] { return []; }\nnone();", "cannot infer `T` of `none`");
+        ok("function none<T>(): T[] { return []; }\nnone();");
+        fails("function none<T>(x: T | null): T[] { return []; }\nnone(null);", "cannot infer `T` of `none`");
         fails("function id<T>(x: T): T { return x; }\nid<number, string>(1);", "`id` takes 1 type argument");
         fails("function f(u?: string): number { return u.length; }", "of undefined | string");
         fails("function f(a?: number, b?: number): void {}\nf(1, 2, 3);", "`f` takes 0 to 2 arguments");

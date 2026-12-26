@@ -297,6 +297,21 @@ function __array_flat<T>(a: T[][]): T[] {
   return out;
 }
 
+// `xs.flat(depth)`, and that of arrays with other values between them.
+function __array_flatAs<T, U>(a: T[], depth: number): U[] {
+  const out: U[] = [];
+  for (const x of a) __flatInto<U>(x, depth - 1, out);
+  return out;
+}
+
+function __flatInto<U>(v: unknown, depth: number, out: U[]): void {
+  if (depth >= 0 && Array.isArray(v)) {
+    for (const x of v) __flatInto<U>(x, depth - 1, out);
+  } else {
+    out.push(v as U);
+  }
+}
+
 function __array_flatMap<T, U>(a: T[], f: (x: T, i: number, a: T[]) => U[]): U[] {
   const out: U[] = [];
   for (let i = 0; i < a.length; i++) for (const x of f(a[i], i, a)) out.push(x);

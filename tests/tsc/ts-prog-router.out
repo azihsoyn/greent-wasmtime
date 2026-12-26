@@ -1,0 +1,11 @@
+200 application/json {"id":7,"post":"a b","by":3}
+200 application/json {"id":7,"post":"x","by":null}
+201 application/json {"a":[1,null]}
+400 application/json {"error":"empty","cause":"no body"}
+404 application/json {"error":"no route for GET /nope"}
+[
+  'GET /users/7/posts/a%20b 200',
+  'GET /users/7/posts/x 200',
+  'POST /echo 201'
+]
+Hi ANN, 3 [1,2] !

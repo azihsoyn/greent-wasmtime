@@ -264,6 +264,14 @@ impl<'a> Compiler<'a> {
             ast::TsType::TsUnionOrIntersectionType(
                 ast::TsUnionOrIntersectionType::TsIntersectionType(t),
             ) => self.intersection(t),
+            // `typeof x` of a variable whose value does not show its type.
+            ast::TsType::TsTypeQuery(ast::TsTypeQuery { span, expr_name: ast::TsTypeQueryExpr::TsEntityName(ast::TsEntityName::Ident(x)), type_args: None }) if self.top_vars.contains_key(&*x.sym) => {
+                if let Some(ty) = self.globals.get(&*x.sym).copied().or_else(|| self.named_guess(&x.sym)) {
+                    return Ok(ty);
+                }
+                self.used_early.borrow_mut().insert(x.sym.to_string());
+                self.err(*span, format!("the type of `{}` is not known here", x.sym))
+            }
             t => self.err(t.span(), unsupported),
         }
     }
@@ -2021,8 +2029,13 @@ local.set $x
         };
         let key = format!("{}.{}", self.classes[self.method_root(cid, &name)].name, name);
         let all = self.method_overloads(self.classes[cid].methods[&name].1, &name);
-        let want = if all.is_empty() { None } else { Some(self.overload(func, c.span, &name, &all, Some(cid), &c.args)?) };
-        self.args(func, c.span, &c.args, &sig.params, sig.rest, key)?;
+        let (want, wants) = if all.is_empty() {
+            (None, Vec::new())
+        } else {
+            let (want, wants) = self.overload(func, c, &name, &all, Some(cid))?;
+            (Some(want), wants)
+        };
+        self.with_overload(c, wants, |me, c| me.args(func, c.span, &c.args, &sig.params, sig.rest, key))?;
         func.emit(&format!("call ${target}"));
         if let Some(want) = want {
             return self.overload_result(func, c.span, want, sig.ret);

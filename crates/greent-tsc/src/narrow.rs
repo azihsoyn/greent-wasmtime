@@ -486,13 +486,34 @@ impl<'a> Compiler<'a> {
             }
             // A value as a condition: `null` and `undefined` are false, objects true.
             x => {
+                let never_true = !negate && self.path_after(func, so_far, x).is_some_and(|(key, _)| func.never_true.contains(&key));
                 let keep = move |m: Ty| match m {
                     Ty::Null | Ty::Undef => negate,
+                    Ty::Bool if never_true => false,
                     Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_) | Ty::Any => !negate,
                     _ => true,
                 };
                 self.kept(func, x, so_far, &keep).map(|(key, kept)| (key, self.union_of(kept))).into_iter().collect()
             }
+        }
+    }
+
+    /// Notes the constant `key` as one that is never `true`, if `init` is an
+    /// `a && b` where `b` is no boolean: a boolean is then a false `a`.
+    pub(super) fn note_never_true(&mut self, func: &mut Func, key: String, ty: Ty, init: &ast::Expr) {
+        func.never_true.remove(&key);
+        let ast::Expr::Bin(b) = super::strip(init) else { return };
+        let boolean = |me: &Self, t: Ty| t == Ty::Bool || matches!(t, Ty::Union(u) if me.members(u).contains(&Ty::Bool));
+        if b.op != ast::BinaryOp::LogicalAnd || !matches!(ty, Ty::Union(_)) || self.is_unknown(ty) || !boolean(self, ty) {
+            return;
+        }
+        let before = func.narrow.clone();
+        let known = self.narrowings(func, &b.left, false);
+        func.narrow_to(known);
+        let right = self.type_aside(func, &b.right);
+        func.narrow = before;
+        if right.is_ok_and(|t| !self.is_unknown(t) && !boolean(self, t)) {
+            func.never_true.insert(key);
         }
     }
 

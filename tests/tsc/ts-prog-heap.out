@@ -1,0 +1,9 @@
+Map(4) {
+  'a' => { dist: 0 },
+  'c' => { dist: 3, via: 'a' },
+  'b' => { dist: 4, via: 'c' },
+  'd' => { dist: 6, via: 'b' }
+}
+3 #xx/.#x/..#
+true false 3
+3 a b c undefined

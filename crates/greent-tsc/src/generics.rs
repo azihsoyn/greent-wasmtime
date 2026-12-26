@@ -79,7 +79,7 @@ impl<'a> Compiler<'a> {
         func.binding(name).is_none() && !self.globals.contains_key(name) && self.generics.contains_key(name)
     }
 
-    fn type_params(f: &ast::Function) -> Vec<String> {
+    pub(super) fn type_params(f: &ast::Function) -> Vec<String> {
         Self::type_param_names(&f.type_params)
     }
 
@@ -382,14 +382,31 @@ impl<'a> Compiler<'a> {
                 self.unify(&ret.type_ann, h, &tps, &mut wide);
                 env.extend(wide.into_iter().filter(|(_, t)| matches!(t, Ty::Obj(c) if self.is_tuple(*c))));
             }
-            self.infer(func, &pats, &c.args, &tps, &mut env)?;
+            // What a generic function that returns a function gives, as far as
+            // its parameters show it.
+            let shown = f.return_type.as_ref().map(|r| (*r.type_ann).clone()).or_else(|| returned_function(f));
+            let before = env.clone();
+            if let Err(e) = self.infer(func, &pats, &c.args, &tps, &mut env) {
+                // `xs.sort(by((x) => x.v))`: the type of `x` comes from what
+                // `sort` takes.
+                let (Some(h), Some(ret), false) = (hint, &shown, self.in_javascript) else { return Err(e) };
+                let mut wide = HashMap::new();
+                self.unify(ret, h, &tps, &mut wide);
+                wide.retain(|p, t| !before.contains_key(p) && *t != Ty::Null && !self.is_unknown(*t));
+                if wide.is_empty() {
+                    return Err(e);
+                }
+                env = before;
+                env.extend(wide);
+                self.infer(func, &pats, &c.args, &tps, &mut env)?;
+            }
             if !self.in_javascript {
                 // `keyof T` is known once `T` is.
                 self.bind_literals(f, &c.args, &mut env);
             }
-            if let (Some(h), Some(ret)) = (hint, &f.return_type) {
+            if let (Some(h), Some(ret)) = (hint, shown.as_ref().filter(|_| f.return_type.is_some() || !self.in_javascript)) {
                 let mut wide = HashMap::new();
-                self.unify(&ret.type_ann, h, &tps, &mut wide);
+                self.unify(ret, h, &tps, &mut wide);
                 for (p, w) in wide {
                     let fits = match env.get(&p) {
                         None | Some(Ty::Null) => true,
@@ -406,8 +423,15 @@ impl<'a> Compiler<'a> {
             match env.get(p) {
                 Some(Ty::Null) | None if self.in_javascript => args.push(self.unknown()),
                 Some(Ty::Null) | None => {
-                    let default = f.type_params.as_ref().and_then(|t| t.params.iter().find(|t| *t.name.sym == **p)?.default.as_ref());
-                    let Some(default) = default else {
+                    let of = f.type_params.as_ref().and_then(|t| t.params.iter().find(|t| *t.name.sym == **p));
+                    // One that no parameter names, as in `get<T>(k: string): T`,
+                    // is what it extends, or `unknown`.
+                    let nowhere = !f.params.iter().any(|q| names_type(&q.pat, p));
+                    if nowhere && of.is_some_and(|t| t.default.is_none() && t.constraint.is_none()) && !name.starts_with("__") {
+                        args.push(self.unknown());
+                        continue;
+                    }
+                    let Some(default) = of.and_then(|t| t.default.as_ref().or(t.constraint.as_ref().filter(|_| nowhere))) else {
                         return self.err(span, format!("cannot infer `{p}` of `{name}`; give it as `{name}<...>(...)`"));
                     };
                     self.type_env.borrow_mut().push(tps.iter().cloned().zip(args.iter().copied()).collect());
@@ -619,14 +643,20 @@ impl<'a> Compiler<'a> {
         }
         let mut result = Ok(());
         let mut late = None;
+        // Calls that give a function, as `by((x) => x.v)` in `xs.map(by(...))`.
+        let mut calls = Vec::new();
         for (t, a) in pairs.iter().filter(|(_, a)| !is_closure(a)) {
             if let Err(e) = self.infer_from(func, t, &a.expr, tps, env) {
+                if !self.in_javascript && matches!(super::strip(&a.expr), ast::Expr::Call(_)) {
+                    calls.push(swc_common::Spanned::span(&a.expr));
+                }
                 // It may need the types that the others give, as the function
                 // in `f(rows, [{ show: (v) => ... }])` does.
                 late.get_or_insert(e);
             }
         }
-        if let Some(e) = late.filter(|_| !tps.iter().all(|p| env.contains_key(p))) {
+        let is_closure = |a: &ast::ExprOrSpread| is_closure(a) || calls.contains(&swc_common::Spanned::span(&a.expr));
+        if let Some(e) = late.filter(|_| calls.is_empty() && !tps.iter().all(|p| env.contains_key(p))) {
             result = Err(e);
         }
         if result.is_ok() {
@@ -1020,4 +1050,30 @@ fn is_promise_of(p: &ast::TsType, t: &ast::TsType) -> bool {
     let ast::TsType::TsTypeRef(r) = p else { return false };
     let args = r.type_params.as_ref().map_or(&[][..], |a| &a.params[..]);
     name(p).is_some_and(|n| &*n == "Promise") && matches!(args, [a] if name(a).is_some() && name(a) == name(t))
+}
+
+/// The type of the function that `f` returns, if that is all it does. What
+/// that one returns is not known.
+fn returned_function(f: &ast::Function) -> Option<ast::TsType> {
+    let [ast::Stmt::Return(ast::ReturnStmt { arg: Some(e), .. })] = &f.body.as_ref()?.stmts[..] else { return None };
+    let nothing = |span| ast::TsType::TsKeywordType(ast::TsKeywordType { span, kind: ast::TsKeywordTypeKind::TsVoidKeyword });
+    match super::strip(e) {
+        ast::Expr::Arrow(a) if a.type_params.is_none() => super::desugar::fn_type(a.params.iter(), &nothing(a.span), a.span),
+        ast::Expr::Fn(g) if g.function.type_params.is_none() => super::desugar::fn_type(g.function.params.iter().map(|p| &p.pat), &nothing(g.function.span), g.function.span),
+        _ => None,
+    }
+}
+
+/// Whether the type of parameter `p` names `t`.
+fn names_type(p: &ast::Pat, t: &str) -> bool {
+    use swc_ecma_visit::{Visit, VisitWith};
+    struct Names<'n>(&'n str, bool);
+    impl Visit for Names<'_> {
+        fn visit_ident(&mut self, i: &ast::Ident) {
+            self.1 |= *i.sym == *self.0;
+        }
+    }
+    let mut n = Names(t, false);
+    p.visit_with(&mut n);
+    n.1
 }

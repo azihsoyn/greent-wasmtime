@@ -1,0 +1,1 @@
+const g = (ok: boolean, o: { v: number } | null) => { const m = ok && o; if (!m) return 0; return m.v; }; console.log(g(true, { v: 3 }), g(true, null)); for (const s of ["ab", "x"]) { const m = s.length > 0 && /a(.)/.exec(s); if (!m) continue; console.log([1].map((n) => m[n])); }

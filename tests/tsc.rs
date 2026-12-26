@@ -1964,3 +1964,15 @@ fn ts_apps_match_node() {
         run(&format!("ts-app-{name}"));
     }
 }
+
+/// Programs with a heap, a router, a validator, observables and a small VM,
+/// and the parts of them that did not compile or were wrong at first.
+#[test]
+fn ts_programs_match_node() {
+    for name in [
+        "heap", "router", "schema", "observable", "vm", "past-end", "and-match", "and-object", "sort-by", "returned", "returned-generic", "flat",
+        "flat-depth", "pipe", "overloads", "spread-choice", "spread-fields", "spread-more",
+    ] {
+        run(&format!("ts-prog-{name}"));
+    }
+}

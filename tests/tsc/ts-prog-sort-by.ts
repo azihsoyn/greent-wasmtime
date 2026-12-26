@@ -1,0 +1,1 @@
+const by = <T, K extends keyof T>(k: K, dir: 1 | -1 = 1) => (a: T, b: T) => (a[k] < b[k] ? -1 : a[k] > b[k] ? 1 : 0) * dir; const ps = [{ n: "b", v: 2 }, { n: "a", v: 1 }]; console.log([...ps].sort(by("v")).map((p) => p.n), [...ps].sort(by("n", -1)).map((p) => p.n));

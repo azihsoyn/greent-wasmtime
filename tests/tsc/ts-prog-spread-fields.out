@@ -1,0 +1,2 @@
+{ b: 'mine', a: 1 } { b: 'default', a: 2 } { b: 'default', a: 3 }
+{ b: 'd', a: 9 } { b: 'm', a: 1 }

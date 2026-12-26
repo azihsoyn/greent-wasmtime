@@ -1,0 +1,1 @@
+const get = <T, K extends keyof T>(k: K) => (x: T) => x[k]; const twice = <A, B>(f: (a: A) => B) => (a: A): B[] => [f(a), f(a)]; const ps = [{ n: "b", v: 2 }, { n: "a", v: 1 }]; console.log(ps.map(get("n")), ps.map(twice((p) => p.v)), ps.filter(twice((p) => p.v > 1)).length);
