@@ -124,7 +124,7 @@ impl<'a> Compiler<'a> {
             Ty::Obj(c) => func.emit(&self.is_class(c)),
             Ty::Arr(a) if self.grows(a) => func.emit(&format!("ref.test (ref $V{a})")),
             Ty::Arr(a) => func.emit(&format!("ref.test (ref $A{a})")),
-            Ty::Fn(f) => func.emit(&format!("ref.test (ref $FN{f})")),
+            Ty::Fn(f) => func.emit(&format!("i32.const {f}\ncall $fn_is")),
             Ty::Any => func.emit("call $is_any"),
             Ty::Void | Ty::Union(_) => func.emit("drop\ni32.const 0"),
         }

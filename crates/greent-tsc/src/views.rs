@@ -134,6 +134,9 @@ impl<'a> Compiler<'a> {
         };
         out.push_str("(if (i32.eqz (ref.test (ref struct) (local.get $v))) (then (return (i32.const -1))))\n");
         ["$Num", "$S", "$Und"].iter().for_each(|t| none(out, t));
+        if self.has_closures() {
+            none(out, "$CL");
+        }
         let mut grows = arrays.iter().filter(|a| a.1).map(|a| format!("$V{}", a.0));
         grows.by_ref().take(1).for_each(|t| none(out, &t));
         let mut last: Vec<usize> = (0..self.classes.len()).filter(|&c| self.classes.iter().all(|k| k.parent != Some(c))).collect();
@@ -171,6 +174,9 @@ impl<'a> Compiler<'a> {
         }
         let any = of(any, self.grows(any));
         let _ = writeln!(out, "(if (ref.test (ref {any}) (local.get $v)) (then (return (i32.const 6))))");
+        if self.has_closures() {
+            out.push_str("(if (ref.test (ref $CL) (local.get $v)) (then (return (i32.const 5))))\n");
+        }
         out.push_str(id);
         out.push_str(OBJECT);
         for c in (0..count).filter(|&c| self.is_tuple(c)) {
@@ -180,17 +186,17 @@ impl<'a> Compiler<'a> {
         for &(a, grows) in &arrays {
             let _ = writeln!(out, "(if (ref.test (ref {}) (local.get $v)) (then (return (i32.const 6))))", of(a, grows));
         }
-        // Of the structs, only functions are left.
-        out.push_str("(if (ref.test (ref struct) (local.get $v)) (then (return (i32.const 5))))\n(i32.const 6))\n");
+        out.push_str("(i32.const 6))\n");
 
         // The number of a function in the table; -1 for anything else.
         out.push_str("(func $v_fn (param $v anyref) (result i32)\n");
-        for (w, g) in self.adapters.borrow().iter() {
-            let t = format!("$AD_{w}_{g}");
-            let _ = writeln!(out, "(if (ref.test (ref {t}) (local.get $v)) (then (return (call $v_fn (struct.get {t} 1 (ref.cast (ref {t}) (local.get $v)))))))");
-        }
-        for f in 0..self.fn_types.borrow().len() {
-            let _ = writeln!(out, "(if (ref.test (ref $FN{f}) (local.get $v)) (then (return (struct.get $FN{f} 0 (ref.cast (ref $FN{f}) (local.get $v))))))");
+        if self.has_closures() {
+            let f = "(ref.cast (ref $CL) (local.get $v))";
+            out.push_str("(if (ref.test (ref $CL) (local.get $v)) (then\n");
+            if let Some(first) = self.first_adapter() {
+                let _ = writeln!(out, "(if (i32.ge_u (struct.get $CL 0 {f}) (i32.const {first})) (then (return (call $v_fn (struct.get $CL 2 {f})))))");
+            }
+            let _ = writeln!(out, "(return (struct.get $CL 0 {f}))))");
         }
         out.push_str("(i32.const -1))\n");
         let own: Vec<(String, usize)> = self.fn_table.iter().map(|f| self.fn_names.get(f).cloned().unwrap_or_default()).collect();
@@ -316,7 +322,7 @@ impl<'a> Compiler<'a> {
                     // What the getter of an object literal gives.
                     let get = format!("(struct.get ${n} {} (ref.cast (ref ${n}) (local.get $v)))", i + 1);
                     let to = unions::to_union_code(self.sig_of(f).ret).replace('\n', " ");
-                    let _ = writeln!(inner, "(if (i32.eq (local.get $i) (i32.const {i})) (then {get} (struct.get $FN{f} 0 {get}) (call_indirect $fns (type $FT{f})) {to} return))");
+                    let _ = writeln!(inner, "(if (i32.eq (local.get $i) (i32.const {i})) (then {get} (struct.get $CL 0 {get}) (call_indirect $fns (type $FT{f})) {to} return))");
                     continue;
                 }
                 let to = unions::to_union_code(*ty).replace('\n', " ");
