@@ -1,0 +1,9 @@
+{ async: false, value: 'not-equal' }
+{ async: false, value: 'timed-out' }
+true true
+1 1 0
+job
+s ok
+t ok
+r timed-out
+later { async: true, value: Promise { 'timed-out' } }

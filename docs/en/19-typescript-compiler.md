@@ -149,7 +149,7 @@ for await (const v of ch) console.log(v);
 ### `Atomics`
 
 - The operations of `Atomics` on an `Int32Array` are atomic instructions on a GC array. A `SharedArrayBuffer` is the same inside as an `ArrayBuffer`, and threads can share both.
-- `Atomics.wait` puts the thread in a list of those that wait, and waits on a word of its own memory. `Atomics.notify` wakes as many of the list as asked for, the oldest first.
+- `Atomics.wait` puts the thread in a list of those that wait, and waits on a word of its own memory. `Atomics.notify` wakes as many of the list as asked for, the oldest first. `Atomics.waitAsync` goes into the same list, and its Promise is settled on the thread that waits. As in Node, it alone does not keep a program running. In a program with `go`, a thread stays for it.
 
 ### `Worker`
 
@@ -161,7 +161,7 @@ for await (const v of ch) console.log(v);
 
 Not there yet:
 
-- `Atomics` on anything but an `Int32Array` (a `BigInt64Array`, or a view of a buffer that was first used with elements of another size), and `Atomics.waitAsync`.
+- `Atomics` on anything but an `Int32Array` (a `BigInt64Array`, or a view of a buffer that was first used with elements of another size).
 - `greent:threads` in the file of a `Worker`, and options such as `eval` and `stdout`.
 
 ## What is left

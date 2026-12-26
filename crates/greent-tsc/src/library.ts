@@ -4890,12 +4890,15 @@ function __Atomics_exchange(a: Int32Array, i: number, x: number): number { const
 function __Atomics_compareExchange(a: Int32Array, i: number, old: number, x: number): number { const at = __word(a, i); return __atomic("cmpxchg", a.data, at, old, x); }
 function __Atomics_isLockFree(size: number): boolean { return size === 1 || size === 2 || size === 4 || size === 8; }
 
-// A thread in `Atomics.wait`.
+// A thread in `Atomics.wait`, or what `Atomics.waitAsync` waits for.
 class __Sleeper {
   data: __I32 | null;
   at: number;
   block: number = __block();
   woken: boolean = false;
+  // Of `Atomics.waitAsync`: what to do on the thread of `home`.
+  home: __Inbox | null = null;
+  job: (() => void) | null = null;
   constructor(data: __I32 | null, at: number) { this.data = data; this.at = at; }
 }
 const __sharedStateOfWaits: __Sleeper[] = [];
@@ -4921,6 +4924,42 @@ function __Atomics_wait(a: Int32Array, i: number, x: number, ms: number = Infini
   }
 }
 
+function __Atomics_waitAsync(a: Int32Array, i: number, x: number, ms: number = Infinity): { async: false; value: "not-equal" | "timed-out" } | { async: true; value: Promise<"ok" | "timed-out"> } {
+  const at = __word(a, i);
+  const me = new __Sleeper(a.data, at);
+  let timer: __Timer | null = null;
+  let done: (r: "ok" | "timed-out") => void = (r) => {};
+  const value = new Promise<"ok" | "timed-out">((resolve) => { done = resolve; });
+  me.home = __here();
+  me.job = () => {
+    //%o __loop.waiting--;
+    if (timer !== null) __loop.stop(timer);
+    done("ok");
+  };
+  __lock(220);
+  const equal = __atomic("get", a.data, at) === (x | 0), now = ms <= 0;
+  if (equal && !now) __sharedStateOfWaits.push(me);
+  __unlock(220);
+  if (!equal) return { async: false, value: "not-equal" };
+  if (now) return { async: false, value: "timed-out" };
+  // As in Node, this alone does not keep the program running. A thread of
+  // `go` has to stay for it.
+  //%o __loop.waiting++;
+  if (ms < Infinity) {
+    timer = __loop.start(() => {
+      __lock(220);
+      const late = !me.woken;
+      if (late) __sharedStateOfWaits.splice(__sharedStateOfWaits.indexOf(me), 1);
+      __unlock(220);
+      if (!late) return;
+      //%o __loop.waiting--;
+      done("timed-out");
+    }, ms, false);
+    timer.unref();
+  }
+  return { async: true, value };
+}
+
 function __Atomics_notify(a: Int32Array, i: number, count: number = Infinity): number {
   const at = __word(a, i), all = __sharedStateOfWaits;
   let n = 0;
@@ -4930,7 +4969,8 @@ function __Atomics_notify(a: Int32Array, i: number, count: number = Infinity): n
     if (s.at !== at || s.data !== a.data) { k++; continue; }
     all.splice(k, 1);
     s.woken = true;
-    __wake(s.block + 228);
+    if (s.home !== null && s.job !== null) s.home.post(s.job);
+    else __wake(s.block + 228);
     n++;
   }
   __unlock(220);

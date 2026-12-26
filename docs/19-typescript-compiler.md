@@ -149,7 +149,7 @@ for await (const v of ch) console.log(v);
 ### `Atomics`
 
 - `Int32Array` への `Atomics` の操作は、GC の配列のアトミック命令になる。`SharedArrayBuffer` は `ArrayBuffer` と同じ中身で、どちらもスレッド間で共有できる。
-- `Atomics.wait` は、待っているスレッドの一覧に自分を入れて、自分のメモリの語で待つ。`Atomics.notify` は、一覧の古い順に、指定された数だけ起こす。
+- `Atomics.wait` は、待っているスレッドの一覧に自分を入れて、自分のメモリの語で待つ。`Atomics.notify` は、一覧の古い順に、指定された数だけ起こす。`Atomics.waitAsync` も同じ一覧に入り、Promise は待ち始めたスレッドで決まる。Node と同じく、残りがこれだけになると、プログラムは待たずに終わる。`go` を使うプログラムでは、スレッドはそれを待つ。
 
 ### `Worker`
 
@@ -161,7 +161,7 @@ for await (const v of ch) console.log(v);
 
 まだないもの:
 
-- `Int32Array` 以外（`BigInt64Array` や、最初に別の大きさの要素で使ったバッファの view）への `Atomics` と、`Atomics.waitAsync`。
+- `Int32Array` 以外（`BigInt64Array` や、最初に別の大きさの要素で使ったバッファの view）への `Atomics`。
 - `Worker` のファイルの中での `greent:threads`、`eval`、`stdout` などのオプション。
 
 ## 残り

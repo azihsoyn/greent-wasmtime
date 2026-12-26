@@ -1679,3 +1679,10 @@ fn waiting_threads_are_no_deadlock() {
         run("thread-waits");
     }
 }
+
+/// `Atomics.waitAsync`, alone and between threads.
+#[test]
+fn wait_async_gives_promises() {
+    run_file("js-wait-async", "mjs");
+    run("wait-async-threads");
+}

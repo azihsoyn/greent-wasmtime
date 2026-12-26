@@ -155,7 +155,7 @@ impl<'a> Compiler<'a> {
 
     /// Whether it uses what threads need: also a program that only waits.
     pub(super) fn threaded(&self) -> bool {
-        ["__go", "__startWorker", "__here", "__Atomics_wait", "__Atomics_notify"].iter().any(|f| self.spec.library.contains(*f))
+        ["__go", "__startWorker", "__here", "__Atomics_wait", "__Atomics_waitAsync", "__Atomics_notify"].iter().any(|f| self.spec.library.contains(*f))
     }
 
     /// `__lock(p)` and the like.
