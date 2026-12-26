@@ -214,6 +214,11 @@ impl<'a> Compiler<'a> {
                             }
                             t => match self.ty(t)? {
                                 Ty::Fn(f) => Ok(self.sig_of(f).ret),
+                                // Of one of several functions.
+                                Ty::Union(u) if self.members(u).iter().all(|t| matches!(t, Ty::Fn(_))) => {
+                                    let all = self.members(u).into_iter().filter_map(|t| if let Ty::Fn(f) = t { Some(self.sig_of(f).ret) } else { None });
+                                    Ok(self.union_of(all.collect()))
+                                }
                                 t => self.err(r.span, format!("{} is not a function", self.tn(t))),
                             },
                         },
@@ -1024,7 +1029,7 @@ impl<'a> Compiler<'a> {
             Some(Ty::Union(u)) => {
                 let fits = |m: &Ty| match super::strip(e) {
                     ast::Expr::Arrow(_) | ast::Expr::Fn(_) => matches!(m, Ty::Fn(_)),
-                    ast::Expr::Array(_) => matches!(m, Ty::Arr(_)) || matches!(m, Ty::Obj(c) if self.is_tuple(*c)),
+                    ast::Expr::Array(a) => matches!(m, Ty::Arr(_)) || matches!(m, Ty::Obj(c) if self.is_tuple(*c) && self.fits_tuple(a, *c)),
                     ast::Expr::Object(o) => matches!(m, Ty::Obj(c) if self.literal_fits(o, *c)) || self.record_value(*m).is_some(),
                     ast::Expr::New(n) => matches!((m, &*n.callee), (Ty::Obj(c), ast::Expr::Ident(i))
                         if matches!(&self.classes[*c].generic, Some((g, _)) if *g == *i.sym)),
@@ -1630,9 +1635,25 @@ impl<'a> Compiler<'a> {
             (Ty::Union(u), ast::MemberProp::Ident(p)) => match self.union_field(func, u, &p.sym) {
                 Some(ty) => Ok(ty),
                 None if self.loose_arrays(func) => self.any_member(func, m.span, &m.prop, obj),
+                // The length of one of several tuples.
+                None if &*p.sym == "length" && self.members(u).iter().all(|t| matches!(t, Ty::Arr(_)) || matches!(t, Ty::Obj(c) if self.is_tuple(*c))) => {
+                    let unknown = self.unknown();
+                    self.coerce(func, m.span, unknown, obj)?;
+                    self.any_member(func, m.span, &m.prop, unknown)?;
+                    self.from_union(func, Ty::Num);
+                    Ok(Ty::Num)
+                }
                 None if self.apart_by_typeof(u) => self.by_typeof(func, m.span, u, |x| ast::Expr::Member(ast::MemberExpr { obj: Box::new(x), ..m.clone() })),
                 None => self.err(m.span, format!("this property of {} is not supported yet", self.tn(obj))),
             },
+            // `c[0]` of a `["move", number] | ["say", string]`.
+            (Ty::Union(u), ast::MemberProp::Computed(_)) if !self.in_javascript && super::objects::field_name(&m.prop).is_some() && self.members(u).iter().all(|t| matches!(t, Ty::Obj(c) if self.is_tuple(*c))) => {
+                let name = super::objects::field_name(&m.prop).expect("just checked");
+                match self.union_field(func, u, &name) {
+                    Some(ty) => Ok(ty),
+                    None => self.err(m.span, format!("this property of {} is not supported yet", self.tn(obj))),
+                }
+            }
             (Ty::Union(u), ast::MemberProp::Computed(_)) if self.apart_by_typeof(u) => self.by_typeof(func, m.span, u, |x| ast::Expr::Member(ast::MemberExpr { obj: Box::new(x), ..m.clone() })),
             // A method as a value.
             (Ty::Str | Ty::Int | Ty::Num | Ty::Bool, ast::MemberProp::Ident(p)) if self.loose_arrays(func) && super::by_name::has_method(&p.sym) => self.any_member(func, m.span, &m.prop, obj),
@@ -1648,6 +1669,29 @@ impl<'a> Compiler<'a> {
                 format!("this property of {} is not supported yet", self.tn(t)),
             ),
         }
+    }
+
+    /// Whether `[1, "a"]` can be a value of tuple `c`, as far as its length and
+    /// its literals tell.
+    fn fits_tuple(&self, a: &ast::ArrayLit, c: usize) -> bool {
+        if a.elems.iter().any(|e| e.as_ref().is_none_or(|e| e.spread.is_some())) {
+            return true;
+        }
+        let fields = &self.classes[c].fields;
+        let can = |t: Ty, e: &ast::Expr| {
+            let kind = match super::strip(e) {
+                ast::Expr::Lit(ast::Lit::Str(_)) | ast::Expr::Tpl(_) => Ty::Str,
+                ast::Expr::Lit(ast::Lit::Num(_)) => Ty::Num,
+                ast::Expr::Lit(ast::Lit::Bool(_)) => Ty::Bool,
+                _ => return true,
+            };
+            self.assignable(t, kind)
+        };
+        a.elems.len() <= fields.len() && fields[a.elems.len()..].iter().all(|(_, t)| self.takes_undefined(*t)) && fields.iter().zip(&a.elems).all(|((name, t), e)| {
+            let Some(e) = e else { return true };
+            let one_of = |ls: &Vec<String>| super::objects::literal_text(&e.expr).is_none_or(|l| ls.is_empty() || ls.contains(&l));
+            can(*t, &e.expr) && self.classes[c].literals.get(name).is_none_or(one_of)
+        })
     }
 
     /// Whether `typeof` tells the members of union `u` apart, as for a

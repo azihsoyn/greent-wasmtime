@@ -1,0 +1,6 @@
+30 hi bo
+{"id":-1,"error":{"code":-32700,"message":"Expected property name or '}' in JSON at position 1 (line 1 column 2)"}}
+{"id":5,"error":{"code":-32601,"message":"no method none"}}
+{"id":6,"error":{"code":-32000,"message":"empty name"}}
+RpcError 7 boom RpcError: boom
+[ 12250, 12750, 13250, 13750, 14250, 14750 ]

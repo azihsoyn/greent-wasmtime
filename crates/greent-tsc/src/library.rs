@@ -225,6 +225,22 @@ impl<'a> Compiler<'a> {
                 return self.library_call_as(func, c.span, "__array_flatAs", ty, args, to);
             }
         }
+        if let ("flatMap", [f], false, false) = (method, &args[..], spread, self.in_javascript) {
+            let (code, scopes) = (func.code.len(), func.scopes.len());
+            let e = match self.library_call(func, c.span, "__array_flatMap", ty, args.clone(), None) {
+                Ok(ty) => return Ok(ty),
+                Err(e) => e,
+            };
+            // `xs.flatMap((x) => x.a ?? [])`: `xs.map(..).flat()`.
+            func.code.truncate(code);
+            func.scopes.truncate(scopes);
+            let call = |obj: ast::Expr, name: &str, args: Vec<ast::ExprOrSpread>| {
+                let prop = ast::MemberProp::Ident(ast::IdentName::new(name.into(), c.span));
+                let callee = ast::Callee::Expr(Box::new(ast::Expr::Member(ast::MemberExpr { span: c.span, obj: Box::new(obj), prop })));
+                ast::Expr::Call(ast::CallExpr { span: c.span, callee, args, ..Default::default() })
+            };
+            return self.with_value(func, c.span, ty, |this, func, x| this.expr(func, &call(call(x, "map", vec![f.clone()]), "flat", Vec::new()))).map_err(|_| e);
+        }
         if let ("filter", [f]) = (method, &args[..]) {
             if let Some(to) = self.filtered(func, &f.expr, elem)? {
                 self.library_call(func, c.span, "__array_filter", ty, args.clone(), None)?;
@@ -365,7 +381,8 @@ impl<'a> Compiler<'a> {
         let anything = matches!(func.binding(to), Some((_, Ty::Arr(k), _)) if self.elem(k) == unknown);
         if anything && !Self::suspending(func, from) {
             let ty = self.type_aside(func, from)?;
-            if self.is_unknown(ty) {
+            let lists = |t: &Ty| matches!(t, Ty::Arr(_)) || matches!(t, Ty::Obj(c) if self.is_tuple(*c));
+            if self.is_unknown(ty) || matches!(ty, Ty::Union(u) if !self.in_javascript && self.members(u).iter().all(lists)) {
                 let list = self.expr(func, &ident(to, span))?;
                 self.library_call(func, span, "__append", list, vec![arg(from.clone())], None)?;
                 return Ok(());

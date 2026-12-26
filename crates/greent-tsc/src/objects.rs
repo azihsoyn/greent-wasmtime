@@ -67,7 +67,7 @@ pub(super) enum Access {
 }
 
 /// A literal, as `Member::literals` holds it.
-fn literal_text(e: &ast::Expr) -> Option<String> {
+pub(super) fn literal_text(e: &ast::Expr) -> Option<String> {
     match strip(e) {
         ast::Expr::Lit(ast::Lit::Str(s)) => Some(format!("s{}", s.value.to_string_lossy())),
         ast::Expr::Lit(ast::Lit::Num(n)) => Some(format!("n{}", n.value)),
@@ -93,6 +93,10 @@ pub(super) fn prop_name(k: &ast::PropName) -> Option<String> {
         ast::PropName::Num(n) if n.value >= 0.0 && n.value.fract() == 0.0 => Some(n.value.to_string()),
         _ => None,
     }
+}
+
+fn is_never(t: &ast::TsType) -> bool {
+    matches!(super::strip_ts(t), ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsNeverKeyword)
 }
 
 /// The name of the field that `x.name`, `x["name"]` or `x[0]` reads.
@@ -551,7 +555,7 @@ impl<'a> Compiler<'a> {
                     _ => return self.err(t.span(), "only object types can be joined with `&` yet"),
                 };
                 for members in &all {
-                    match Self::with_members(members.clone(), &own) {
+                    match self.with_members(members.clone(), &own) {
                         Ok(m) => next.push(m),
                         // `{ kind: "a" } & { kind: "b" }` in a union is nothing.
                         Err((_, true)) if union => {}
@@ -567,10 +571,22 @@ impl<'a> Compiler<'a> {
         Ok(if made.len() == 1 { made.remove(0) } else if made.is_empty() { Ty::Void } else { self.union_of(made) })
     }
 
+    /// `a & b`, where one or both are unions with members of the other.
+    fn common(&self, a: Ty, b: Ty) -> Option<Ty> {
+        let all = |t: Ty| match t {
+            Ty::Union(u) => self.members(u),
+            Ty::Opt => vec![Ty::Num, Ty::Undef],
+            t => vec![t],
+        };
+        let of = all(b);
+        let both: Vec<Ty> = all(a).into_iter().filter(|t| of.contains(t)).collect();
+        (!both.is_empty()).then(|| self.union_of(both))
+    }
+
     /// `members` and those of another type that is joined with `&`; if a name
     /// is in both with different types, that name and whether these are
     /// literals that have none in common.
-    fn with_members(mut members: Vec<Member>, own: &[Member]) -> Result<Vec<Member>, (String, bool)> {
+    fn with_members(&self, mut members: Vec<Member>, own: &[Member]) -> Result<Vec<Member>, (String, bool)> {
         for m in own {
             match members.iter_mut().find(|o| o.name == m.name) {
                 Some(o) if o.ty == m.ty && (o.literals.is_empty() || m.literals.is_empty() || o.literals == m.literals) => {
@@ -584,7 +600,16 @@ impl<'a> Compiler<'a> {
                         return Err((m.name.clone(), true));
                     }
                 }
-                Some(_) => return Err((m.name.clone(), false)),
+                // `{ note?: string } & { note: string }`: what both allow.
+                Some(o) => match self.common(o.ty, m.ty) {
+                    Some(ty) => {
+                        o.ty = ty;
+                        if o.literals.is_empty() {
+                            o.literals = m.literals.clone();
+                        }
+                    }
+                    None => return Err((m.name.clone(), false)),
+                },
                 // The function comes first (`Inspector.value`).
                 None if m.name == CALL => members.insert(0, m.clone()),
                 None => members.push(m.clone()),
@@ -720,9 +745,12 @@ impl<'a> Compiler<'a> {
                 ast::Expr::Ident(i) => i.sym.to_string(),
                 _ => return self.err(e.span(), "a field needs a plain name"),
             };
-            if matches!(ty, Ty::Void) {
-                return self.err(e.span(), format!("the field `{name}` cannot be void"));
-            }
+            // A field of type `void` holds `undefined`, and one of type `never`
+            // is only there for what reads the type.
+            let ty = match e {
+                ast::TsTypeElement::TsPropertySignature(p) if ty == Ty::Void && !p.type_ann.as_ref().is_some_and(|t| is_never(&t.type_ann)) => Ty::Undef,
+                _ => ty,
+            };
             let ty = if optional { self.optional(ty) } else { ty };
             let m = Member { name, ty, literals: if optional { Vec::new() } else { literals } };
             match out.iter().position(|o| o.name == m.name) {
@@ -2280,14 +2308,12 @@ impl<'a> Compiler<'a> {
 
     /// `x.f === literal` and `x.f` as a condition: `x`, the field and the
     /// literal, and whether the test holds when they are equal.
-    pub(super) fn field_test(test: &ast::Expr) -> Option<(&ast::Expr, &str, String, bool)> {
+    pub(super) fn field_test(test: &ast::Expr) -> Option<(&ast::Expr, String, String, bool)> {
         use ast::BinaryOp as B;
-        fn field(e: &ast::Expr) -> Option<(&ast::Expr, &str)> {
+        fn field(e: &ast::Expr) -> Option<(&ast::Expr, String)> {
             match strip(e) {
-                ast::Expr::Member(m) => match &m.prop {
-                    ast::MemberProp::Ident(p) => Some((&m.obj, &p.sym)),
-                    _ => None,
-                },
+                // Also `x[0]` of a tuple.
+                ast::Expr::Member(m) => field_name(&m.prop).map(|p| (&*m.obj, p)),
                 _ => None,
             }
         }
@@ -2313,6 +2339,15 @@ impl<'a> Compiler<'a> {
     pub(super) fn may_hold(&self, m: Ty, field: &str, literal: &str, equal: bool) -> bool {
         let Ty::Obj(c) = m else { return true };
         match self.classes[c].literals.get(field) {
+            // A `number` is not "say". Other types may be compared with `==`.
+            None if equal && !self.in_javascript => match self.field(c, field) {
+                Some((_, t @ (Ty::Str | Ty::Num | Ty::Int | Ty::Bool))) => match literal.as_bytes()[0] {
+                    b's' => t == Ty::Str,
+                    b'n' => t.numeric(),
+                    _ => t == Ty::Bool,
+                },
+                _ => true,
+            },
             None => true,
             Some(all) if equal => all.iter().any(|l| l == literal),
             Some(all) => all.iter().any(|l| l != literal),
@@ -2398,4 +2433,18 @@ fn const_literal(e: &ast::Expr) -> Option<String> {
         ast::Expr::Lit(ast::Lit::Bool(b)) => Some(format!("b{}", b.value)),
         _ => None,
     }
+}
+
+/// `{ kind: "a", at: { x: 1 } } as const`, with `as const` at the values.
+pub(super) fn const_values(o: &ast::ObjectLit) -> ast::Expr {
+    let mut o = o.clone();
+    for p in &mut o.props {
+        let ast::PropOrSpread::Prop(p) = p else { continue };
+        let ast::Prop::KeyValue(kv) = &mut **p else { continue };
+        if literal_text(&kv.value).is_some() || matches!(strip(&kv.value), ast::Expr::Object(_)) {
+            let expr = kv.value.clone();
+            *kv.value = ast::Expr::TsConstAssertion(ast::TsConstAssertion { span: expr.span(), expr });
+        }
+    }
+    ast::Expr::Object(o)
 }

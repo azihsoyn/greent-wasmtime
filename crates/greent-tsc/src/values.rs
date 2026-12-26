@@ -196,7 +196,8 @@ impl<'a> Compiler<'a> {
         if b.op != B::NullishCoalescing {
             func.narrow_to(self.narrowings(func, &b.left, b.op == B::LogicalOr));
         }
-        let r = self.arm(func, &b.right, hint.or(Some(left)));
+        let beside = if hint.is_none() { self.empty_beside(&b.right, left) } else { None };
+        let r = self.arm(func, &b.right, hint.or(beside).or(Some(left)));
         func.narrow = state;
         self.forget_assigned(func, &b.right);
         let (mut r, right) = r?;
@@ -231,6 +232,15 @@ impl<'a> Compiler<'a> {
         func.code.push_str(&one.map_or_else(|| Self::join_code(r, ty).to_string(), |to| self.convert(r, to)));
         func.emit("end");
         Ok(ty)
+    }
+
+    /// The type of `[]` in `x ?? []`, where `x` is a `beside` that is no
+    /// array: `xs.flatMap((x) => x.name ?? [])`.
+    pub(super) fn empty_beside(&self, e: &ast::Expr, beside: Ty) -> Option<Ty> {
+        let empty = matches!(strip(e), ast::Expr::Array(a) if a.elems.is_empty());
+        let plain = |t: &Ty| matches!(t, Ty::Num | Ty::Int | Ty::Str | Ty::Bool) || matches!(t, Ty::Obj(c) if self.classes[*c].object.is_some());
+        let all = if let Ty::Union(u) = beside { self.members(u) } else { vec![beside] };
+        (empty && !self.in_javascript && all.iter().all(plain)).then(|| self.array(if beside == Ty::Int { Ty::Num } else { beside }))
     }
 
     /// `left && right;` and the like, for the right side's effect.

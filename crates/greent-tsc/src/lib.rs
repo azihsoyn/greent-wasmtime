@@ -2797,6 +2797,9 @@ impl<'a> Compiler<'a> {
                     None => self.fixed_row(func, &a.expr)?,
                     rows => rows,
                 };
+                if let (false, ast::Expr::Object(o)) = (self.in_javascript, strip(&a.expr)) {
+                    return self.expr_hint(func, &objects::const_values(o), hint);
+                }
                 self.expr_hint(func, &a.expr, hint)
             }
             E::TsSatisfies(a) => {
@@ -2863,17 +2866,30 @@ impl<'a> Compiler<'a> {
             _ if hint.is_none() => self.both_literals(func, (&c.cons, &narrow_yes), (&c.alt, &narrow_no))?,
             _ => hint,
         };
+        // `x.ok ? x.name : []`
+        let empty = |e: &ast::Expr| matches!(strip(e), ast::Expr::Array(a) if a.elems.is_empty());
+        let (mut hint_yes, mut hint_no) = (hint, hint);
+        if hint.is_none() && !self.in_javascript && empty(&c.cons) != empty(&c.alt) {
+            let (e, other, narrow) = if empty(&c.cons) { (&c.cons, &c.alt, &narrow_no) } else { (&c.alt, &c.cons, &narrow_yes) };
+            let before = func.narrow.clone();
+            func.narrow_to(narrow.clone());
+            let ty = self.type_aside(func, other);
+            func.narrow = before;
+            if let Some(t) = self.empty_beside(e, ty?) {
+                *(if empty(&c.cons) { &mut hint_yes } else { &mut hint_no }) = Some(t);
+            }
+        }
         // The result type is known once both arms are compiled.
         let bounds = func.bounds.len();
         let before = func.narrow.clone();
         func.bounds.extend(yes);
         func.narrow_to(narrow_yes);
-        let cons = self.arm(func, &c.cons, hint);
+        let cons = self.arm(func, &c.cons, hint_yes);
         func.bounds.truncate(bounds);
         let after_cons = std::mem::replace(&mut func.narrow, before);
         func.bounds.extend(no);
         func.narrow_to(narrow_no);
-        let alt = self.arm(func, &c.alt, hint);
+        let alt = self.arm(func, &c.alt, hint_no);
         func.bounds.truncate(bounds);
         let ((mut cons_ty, mut cons), (mut alt_ty, mut alt)) = (cons?, alt?);
         // An arm that never returns has the type of the other, and what is

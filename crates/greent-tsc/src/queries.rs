@@ -275,16 +275,25 @@ impl VisitMut for Queries {
 
     fn visit_mut_ts_type(&mut self, t: &mut ast::TsType) {
         // `ReturnType<typeof f>` knows more (`Compiler::ty`).
-        if matches!(t, ast::TsType::TsTypeRef(r) if matches!(&r.type_name, ast::TsEntityName::Ident(i) if &*i.sym == "ReturnType")) {
+        let of_name = |t: &ast::TsType| matches!(t, ast::TsType::TsTypeQuery(ast::TsTypeQuery { expr_name: ast::TsTypeQueryExpr::TsEntityName(ast::TsEntityName::Ident(_)), .. }));
+        if matches!(t, ast::TsType::TsTypeRef(r) if matches!(&r.type_name, ast::TsEntityName::Ident(i) if &*i.sym == "ReturnType")
+            && r.type_params.as_ref().is_some_and(|p| p.params.iter().all(|t| of_name(t))))
+        {
             return;
         }
         t.visit_mut_children_with(self);
         let new = match &*t {
-            ast::TsType::TsTypeQuery(ast::TsTypeQuery { expr_name: ast::TsTypeQueryExpr::TsEntityName(n), type_args: None, .. }) => {
+            ast::TsType::TsTypeQuery(ast::TsTypeQuery { span, expr_name: ast::TsTypeQueryExpr::TsEntityName(n), type_args: None }) => {
                 if let ast::TsEntityName::Ident(i) = n {
                     self.asked.insert(i.sym.to_string());
                 }
-                self.of_entity(n)
+                // `typeof a.b` is `(typeof a)["b"]`.
+                self.of_entity(n).or_else(|| {
+                    let ast::TsEntityName::TsQualifiedName(q) = n else { return None };
+                    let of = ast::TsTypeQuery { span: *span, expr_name: ast::TsTypeQueryExpr::TsEntityName(q.left.clone()), type_args: None };
+                    let index_type = Box::new(text_type(&q.right.sym, *span));
+                    Some(ast::TsType::TsIndexedAccessType(ast::TsIndexedAccessType { span: *span, readonly: false, obj_type: Box::new(ast::TsType::TsTypeQuery(of)), index_type }))
+                })
             }
             ast::TsType::TsTypeOperator(o) if o.op == ast::TsTypeOperatorOp::KeyOf => fields(&o.type_ann).filter(|f| !f.is_empty()).map(|f| union(o.span, f.iter().map(|(n, _)| text_type(n, o.span)).collect())),
             ast::TsType::TsIndexedAccessType(x) => match (strip_ts(&x.obj_type), strip_ts(&x.index_type)) {

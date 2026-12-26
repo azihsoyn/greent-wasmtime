@@ -1,0 +1,10 @@
+0 -> 1
+1 -> 2
+2 -> 2
+2 -> 2
+true false
+[ { id: 2, text: 'bread', done: false } ] { type: 'clear' } {
+  todos: [ { id: 2, text: 'bread', done: false } ],
+  filter: 'open',
+  next: 3
+} true 2

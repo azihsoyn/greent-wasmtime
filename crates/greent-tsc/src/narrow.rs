@@ -571,7 +571,7 @@ impl<'a> Compiler<'a> {
     /// literal in the field.
     fn discriminated(&self, func: &Func, test: &ast::Expr, negate: bool, so_far: &[(String, Ty)]) -> Option<(String, Ty)> {
         let (x, field, literal, equal) = Self::field_test(test)?;
-        let (key, kept) = self.kept(func, x, so_far, &|m| self.may_hold(m, field, &literal, equal != negate))?;
+        let (key, kept) = self.kept(func, x, so_far, &|m| self.may_hold(m, &field, &literal, equal != negate))?;
         Some((key, self.union_of(kept)))
     }
 

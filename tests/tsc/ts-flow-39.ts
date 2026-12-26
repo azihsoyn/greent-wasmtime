@@ -1,0 +1,1 @@
+const xs: { n?: string; m: number[]; ok: boolean }[] = [{ n: "a", m: [1], ok: true }, { m: [2, 3], ok: false }]; const a: string[] = xs.flatMap((x) => x.n ?? []); const b = xs.flatMap((x) => (x.ok ? x : [])); console.log(a.map((s) => s.length), b.map((x) => x.m), xs.flatMap((x) => (x.ok ? [] : "no")).join(), xs.flatMap((x) => (x.n ? [x.n.toUpperCase()] : [])));
