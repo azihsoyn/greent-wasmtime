@@ -374,4 +374,7 @@ apply . cranelift-leaf-frame.patch
 # aarch64: the even lanes of two vectors plus their odd lanes is one addp
 # (GREENT_CRANELIFT_ADDP=0 turns it off).
 apply . cranelift-aarch64-addp.patch
+# `Module::functions` says which functions keep no frame record
+# (cranelift-leaf-frame.patch), for profilers that walk frame pointers.
+apply . wasmtime-leaf-samples.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
