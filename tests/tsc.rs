@@ -1852,3 +1852,10 @@ fn ts_gaps_4_match_node() {
 fn ts_gaps_5_match_node() {
     run("ts-gaps-5");
 }
+
+/// Functions with fields of their own: `{ (x: number): number; label: string }`,
+/// `F & { cache: C }`, `Object.assign(f, ...)` and `f.n = 0`.
+#[test]
+fn function_fields_match_node() {
+    run("function-fields");
+}

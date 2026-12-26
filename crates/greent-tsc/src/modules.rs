@@ -376,6 +376,7 @@ impl Joiner<'_> {
                 module.visit_mut_with(&mut super::pairs::Pairs);
                 super::class_values::targets(&mut module);
                 super::known::values(&mut module);
+                super::function_props::typed(&mut module);
             }
         }
         if let Some(text) = text {
@@ -1312,6 +1313,11 @@ impl Joiner<'_> {
         }
         if wanted.contains("URL") || wanted.contains("URLSearchParams") {
             library_text = library_text.replace("//%u ", "") + include_str!("url.ts");
+        }
+        let mut with_fields = super::function_props::WithFields(false);
+        body.iter().for_each(|i| i.visit_with(&mut with_fields));
+        if with_fields.0 {
+            library_text = library_text.replace("//%2 ", "");
         }
         let mut keys = Keys::default();
         body.iter().for_each(|i| i.visit_with(&mut keys));

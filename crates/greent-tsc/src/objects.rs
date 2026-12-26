@@ -47,6 +47,9 @@ pub(super) struct Member {
     pub(super) literals: Vec<String>,
 }
 
+/// The field with the function itself in the type of a function that has fields.
+pub(super) const CALL: &str = "%call";
+
 /// A function that an open type needs: to read or write a field, to call a
 /// method (fields by their position), or to tell its values from others.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -136,6 +139,45 @@ impl<'a> Compiler<'a> {
 
     pub(super) fn is_tuple(&self, c: usize) -> bool {
         matches!(&self.classes[c].object, Some(Object::Shape(m)) if tuple_members(m))
+    }
+
+    /// The field with the function that an object of type `ty` is, if it is a
+    /// function with fields of its own: its class, its place and the type.
+    fn call_field(&self, ty: Ty) -> Option<(usize, usize, usize)> {
+        let Ty::Obj(c) = ty else { return None };
+        match self.field(c, CALL)? {
+            (idx, Ty::Fn(f)) => Some((c, idx, f)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn call_type(&self, ty: Ty) -> Option<Ty> {
+        self.call_field(ty).map(|(_, _, f)| Ty::Fn(f))
+    }
+
+    /// Takes such an object on the stack as its function; leaves others.
+    pub(super) fn as_function(&self, func: &mut Func, ty: Ty) -> Ty {
+        let Some((c, idx, f)) = self.call_field(ty) else { return ty };
+        func.emit(&self.get_field(c, idx));
+        Ty::Fn(f)
+    }
+
+    /// Makes one of a function on the stack. The other fields are not there
+    /// until the program stores in them.
+    pub(super) fn with_fields(&mut self, func: &mut Func, to: Ty, got: Ty) -> R<bool> {
+        let (Some((c, idx, f)), Ty::Fn(_)) = (self.call_field(to), got) else { return Ok(false) };
+        if !self.assignable(Ty::Fn(f), got) {
+            return Ok(false);
+        }
+        self.coerce(func, Span::default(), Ty::Fn(f), got)?;
+        self.spec.made.insert(self.classes[c].name.clone());
+        let own = func.temp(Ty::Fn(f));
+        func.emit(&format!("local.set {own}\ni32.const {c}"));
+        for (k, (_, ty)) in self.classes[c].fields.iter().enumerate() {
+            func.emit(&if k + 1 == idx { format!("local.get {own}") } else { self.zero(*ty).to_string() });
+        }
+        func.emit(&format!("struct.new ${}", self.cname(c)));
+        Ok(true)
     }
 
     /// Whether two object types have the same fields of the same types.
@@ -305,10 +347,12 @@ impl<'a> Compiler<'a> {
     pub(super) fn intersection(&self, t: &ast::TsIntersectionType) -> R<Ty> {
         let mut members: Vec<Member> = Vec::new();
         for t in &t.types {
-            let Ty::Obj(c) = self.ty(t)? else {
-                return self.err(t.span(), "only object types can be joined with `&` yet");
+            let own = match self.ty(t)? {
+                Ty::Obj(c) => self.object_members(c, t.span())?,
+                ty @ Ty::Fn(_) => vec![Member { name: CALL.into(), ty, literals: Vec::new() }],
+                _ => return self.err(t.span(), "only object types can be joined with `&` yet"),
             };
-            for m in self.object_members(c, t.span())? {
+            for m in own {
                 match members.iter_mut().find(|o| o.name == m.name) {
                     Some(o) if o.ty == m.ty && (o.literals.is_empty() || m.literals.is_empty() || o.literals == m.literals) => {
                         if o.literals.is_empty() {
@@ -316,6 +360,8 @@ impl<'a> Compiler<'a> {
                         }
                     }
                     Some(_) => return self.err(t.span(), format!("`{}` has two types", m.name)),
+                    // The function comes first (`Inspector.value`).
+                    None if m.name == CALL => members.insert(0, m),
                     None => members.push(m),
                 }
             }
@@ -410,6 +456,14 @@ impl<'a> Compiler<'a> {
     fn add_members(&self, elements: &[ast::TsTypeElement], out: &mut Vec<Member>) -> R<()> {
         let inherited = out.len();
         for e in elements {
+            if let ast::TsTypeElement::TsCallSignatureDecl(m) = e {
+                // `{ (x: number): number; label: string }`
+                let (None, Some(ret), None) = (&m.type_params, &m.type_ann, out.iter().find(|o| o.name == CALL)) else {
+                    return self.err(m.span, "this member of an object type is not supported yet");
+                };
+                out.insert(0, Member { name: CALL.into(), ty: self.ts_signature(&m.params, &ret.type_ann)?, literals: Vec::new() });
+                continue;
+            }
             let (key, optional, ty, literals) = match e {
                 ast::TsTypeElement::TsPropertySignature(p) => {
                     let Some(t) = &p.type_ann else { return self.err(p.span, "a field needs a type") };
@@ -631,6 +685,10 @@ impl<'a> Compiler<'a> {
             (Ty::Fn(g), Ty::Fn(w)) => {
                 self.adapters.borrow_mut().insert((w, g));
                 format!("call $adapt_{w}_{g}\n")
+            }
+            (Ty::Obj(_), Ty::Fn(_)) if self.call_field(from).is_some() => {
+                let (c, idx, f) = self.call_field(from).expect("just checked");
+                format!("{}\n{}", self.get_field(c, idx), self.convert(Ty::Fn(f), to))
             }
             (Ty::Obj(a), Ty::Obj(b)) if !self.open(b) && !self.subclass(a, b) => format!("ref.cast {}\n", self.wt(to)),
             _ => String::new(),
@@ -1331,7 +1389,7 @@ impl<'a> Compiler<'a> {
                         return self.err(s.expr.span(), format!("{} cannot be spread into an object yet", self.tn(got)));
                     };
                     for (name, ty) in self.classes[c].fields.clone() {
-                        if (name.starts_with("__") || self.marked(c, &name) || self.inner(c, &name)) && self.hidden(c, &name) {
+                        if (name.starts_with("__") || name == CALL || self.marked(c, &name) || self.inner(c, &name)) && self.hidden(c, &name) {
                             continue;
                         }
                         let ty = if ty == Ty::Int { Ty::Num } else { ty };

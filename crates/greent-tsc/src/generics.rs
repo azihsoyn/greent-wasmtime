@@ -697,6 +697,11 @@ impl<'a> Compiler<'a> {
     /// parameters, given the argument's type `got`.
     fn unify(&self, ts: &ast::TsType, got: Ty, tps: &[String], env: &mut HashMap<String, Ty>) {
         let got = if let Ty::Lit(_) = got { Ty::Str } else { got };
+        // A function with fields of its own, where a function is expected.
+        let got = match super::strip_ts(ts) {
+            ast::TsType::TsFnOrConstructorType(_) => self.call_type(got).unwrap_or(got),
+            _ => got,
+        };
         // An `any` where a function is expected gives anything, and a function
         // that may be missing gives what it gives.
         if let Ty::Union(u) = got {

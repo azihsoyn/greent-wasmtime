@@ -156,7 +156,8 @@ impl Visit for Uses {
     }
 }
 
-struct Rewrite(HashMap<String, BTreeSet<String>>);
+/// The properties by the names of the functions, and whether the file has types.
+struct Rewrite(HashMap<String, BTreeSet<String>>, bool);
 
 fn variable(f: &str, prop: &str) -> String {
     format!("{f}%{prop}")
@@ -169,9 +170,27 @@ impl Rewrite {
     }
 }
 
+impl Rewrite {
+    /// `f%n = 0;`, the first store, as `let f%n = 0;`, which has a type.
+    fn declare<'s>(&self, stmts: impl Iterator<Item = &'s mut ast::Stmt>) {
+        let mut left: HashSet<String> = self.0.iter().flat_map(|(f, ps)| ps.iter().map(move |p| variable(f, p))).collect();
+        for s in stmts {
+            let ast::Stmt::Expr(ast::ExprStmt { expr, span }) = &*s else { continue };
+            let ast::Expr::Assign(ast::AssignExpr { op: ast::AssignOp::Assign, left: ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i)), right, .. }) = &**expr else { continue };
+            if left.remove(&*i.id.sym) {
+                let d = ast::VarDeclarator { span: *span, name: ast::Pat::Ident(i.clone()), init: Some(right.clone()), definite: false };
+                *s = ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span: *span, kind: ast::VarDeclKind::Let, decls: vec![d], ..Default::default() })));
+            }
+        }
+    }
+}
+
 impl VisitMut for Rewrite {
     fn visit_mut_stmts(&mut self, stmts: &mut Vec<ast::Stmt>) {
         stmts.visit_mut_children_with(self);
+        if self.1 {
+            return self.declare(stmts.iter_mut());
+        }
         let mut decls = Vec::new();
         for i in stmts.iter().filter_map(declares) {
             for p in self.0.get(&*i.sym).into_iter().flatten() {
@@ -326,6 +345,59 @@ pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>]) {
     }
     let mut declared = Declared::default();
     files.iter().for_each(|f| f.visit_with(&mut declared));
+    let all = apart(&uses, &declared);
+    if !all.is_empty() {
+        files.iter_mut().for_each(|f| f.visit_mut_with(&mut Rewrite(all.clone(), false)));
+    }
+}
+
+/// The same for a file of TypeScript, for functions that it does not export.
+pub(super) fn typed(m: &mut ast::Module) {
+    let (mut uses, mut declared) = (Uses::default(), Declared::default());
+    m.visit_with(&mut uses);
+    m.visit_with(&mut declared);
+    let mut all = apart(&uses, &declared);
+    // `f.n = 0;` stands next to `f`.
+    struct Stores(HashSet<String>);
+    impl Visit for Stores {
+        fn visit_expr_stmt(&mut self, s: &ast::ExprStmt) {
+            if let ast::Expr::Assign(ast::AssignExpr { op: ast::AssignOp::Assign, left: ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)), .. }) = &*s.expr {
+                if let (ast::Expr::Ident(o), ast::MemberProp::Ident(p)) = (&*m.obj, &m.prop) {
+                    self.0.insert(variable(&o.sym, &p.sym));
+                }
+            }
+        }
+        fn visit_expr(&mut self, _: &ast::Expr) {}
+    }
+    let mut stores = Stores(HashSet::new());
+    m.visit_with(&mut stores);
+    all.retain(|f, ps| ps.iter().all(|p| stores.0.contains(&variable(f, p))));
+    if !all.is_empty() {
+        let mut rewrite = Rewrite(all, true);
+        m.visit_mut_with(&mut rewrite);
+        rewrite.declare(m.body.iter_mut().filter_map(|i| if let ast::ModuleItem::Stmt(s) = i { Some(s) } else { None }));
+    }
+}
+
+/// Whether TypeScript can have functions with fields of their own as values.
+pub(super) struct WithFields(pub(super) bool);
+
+impl Visit for WithFields {
+    fn visit_ts_call_signature_decl(&mut self, _: &ast::TsCallSignatureDecl) {
+        self.0 = true;
+    }
+    fn visit_ts_intersection_type(&mut self, t: &ast::TsIntersectionType) {
+        self.0 |= t.types.iter().any(|t| matches!(super::strip_ts(t), ast::TsType::TsFnOrConstructorType(_)));
+        t.visit_children_with(self);
+    }
+    fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        self.0 |= super::is_member(&c.callee, "Object", "assign") && !matches!(c.args.first().map(|a| super::strip(&a.expr)), Some(ast::Expr::Object(_)));
+        c.visit_children_with(self);
+    }
+}
+
+/// The functions whose properties can be variables.
+fn apart(uses: &Uses, declared: &Declared) -> HashMap<String, BTreeSet<String>> {
     let fits = |f: &String, props: &BTreeSet<String>| {
         let only = |p: &String| uses.names.get(p) == uses.on.get(&(f.clone(), p.clone()));
         declared.functions.contains(f)
@@ -335,8 +407,5 @@ pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>]) {
             && !props.iter().any(|p| OF_ALL.contains(&p.as_str()))
             && (!uses.values.contains(f) || props.iter().all(only))
     };
-    let all: HashMap<_, _> = uses.stored.iter().filter(|(f, p)| fits(f, p)).map(|(f, p)| (f.clone(), p.clone())).collect();
-    if !all.is_empty() {
-        files.iter_mut().for_each(|f| f.visit_mut_with(&mut Rewrite(all.clone())));
-    }
+    uses.stored.iter().filter(|(f, p)| fits(f, p)).map(|(f, p)| (f.clone(), p.clone())).collect()
 }

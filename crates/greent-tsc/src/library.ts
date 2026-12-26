@@ -2666,6 +2666,7 @@ class __Inspector {
     } else if (this.isError(x)) {
       base = "[" + this.errorText(x) + "]";
     } else if (name !== "") open = name + " {";
+    //%2 if (kind === 7 && __slotAt(x, 0) === "%call") base = this.value(__valueAt(x, 0), level);
     //%t const tag = kind === 7 && base === "" ? __tagOf(x) : ""; if (tag !== "" && tag !== name) open = (name === "" || name === "__Record" ? "Object" : name) + " [" + tag + "] {";
     const fields: number[] = [];
     if (kind === 7 && name !== "__Record" && name !== "Map" && name !== "Set")
@@ -4164,6 +4165,7 @@ class __JsonWriter {
     const kind = __kind(x);
     if (kind === 0) { __outText("null"); return true; }
     if (kind === 1 || kind === 5) return false;
+    //%2 if (kind === 7 && __slotAt(x, 0) === "%call") return false;
     const name = kind === 6 ? "" : __typeName(x);
     if (name === "__Symbol") return false;
     if (this.inside.includes(x)) throw this.circle(key, x);

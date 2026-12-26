@@ -114,6 +114,7 @@ impl<'a> Compiler<'a> {
                 (Ty::Opt, Ty::Num | Ty::Int | Ty::Undef) | (Ty::Num, Ty::Opt) => true,
                 (Ty::Any, Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_)) => true,
                 (Ty::Fn(w), Ty::Fn(g)) => self.fn_fits(w, g),
+                (Ty::Fn(_), Ty::Obj(_)) => self.call_type(got).is_some_and(|f| self.assignable(want, f)),
                 _ => false,
             }
     }
@@ -1924,6 +1925,11 @@ local.set $x
                     self.coerce(func, p.span, unknown, obj)?;
                     return self.any_method(func, c.span, &p.sym, &c.args);
                 }
+                if self.call_type(ty).is_some() {
+                    func.emit(&self.get_field(cid, idx));
+                    let Ty::Fn(f) = self.as_function(func, ty) else { unreachable!() };
+                    return self.call_closure(func, c.span, f, "", &c.args);
+                }
                 let Ty::Fn(f) = ty else {
                     return self.err(p.span, format!("{} cannot be called", self.tn(ty)));
                 };
@@ -1944,6 +1950,9 @@ local.set $x
                 self.coerce(func, p.span, unknown, ty)?;
                 return self.any_call(func, c.span, &c.args);
             }
+            let before = std::mem::replace(&mut func.code, code);
+            let ty = self.as_function(func, ty);
+            let code = std::mem::replace(&mut func.code, before);
             let Ty::Fn(f) = ty else {
                 return self.err(p.span, format!("{} cannot be called", self.tn(ty)));
             };

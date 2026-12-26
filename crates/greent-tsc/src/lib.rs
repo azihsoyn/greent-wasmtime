@@ -1392,7 +1392,7 @@ impl<'a> Compiler<'a> {
         self.check(span, want, got)?;
         self.flow(want, got);
         match (want, got) {
-            (Ty::Fn(_), Ty::Fn(_)) => func.code.push_str(&self.convert(got, want)),
+            (Ty::Fn(_), Ty::Fn(_) | Ty::Obj(_)) => func.code.push_str(&self.convert(got, want)),
             (Ty::Union(u), Ty::Fn(_)) => {
                 let to = self.members(u).into_iter().find(|m| *m == got);
                 let to = to.or_else(|| self.members(u).into_iter().find(|m| *m != Ty::Null && self.assignable(*m, got)));
@@ -2605,6 +2605,10 @@ impl<'a> Compiler<'a> {
     /// `e as T`, with `e` on the stack. Where TypeScript would believe it, a
     /// value that is not a `T` traps.
     fn cast(&mut self, func: &mut Func, span: Span, want: Ty, got: Ty) -> R<Ty> {
+        // `f as { (): void; label: string }`
+        if self.with_fields(func, want, got)? {
+            return Ok(want);
+        }
         match (want, got) {
             _ if want == got || (want.numeric() && got.numeric()) => Ok(got),
             _ if self.is_unknown(got) && !self.is_unknown(want) && want != Ty::Void => {
@@ -3537,6 +3541,10 @@ impl<'a> Compiler<'a> {
                 self.coerce(func, c.span, unknown, ty)?;
                 return self.any_call(func, c.span, &c.args);
             }
+            let mut code = code;
+            let before = std::mem::replace(&mut func.code, code);
+            let ty = self.as_function(func, ty);
+            code = std::mem::replace(&mut func.code, before);
             let Ty::Fn(f) = ty else {
                 return self.err(c.span, format!("{} cannot be called", self.tn(ty)));
             };

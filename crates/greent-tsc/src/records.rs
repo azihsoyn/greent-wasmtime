@@ -600,7 +600,7 @@ impl<'a> Compiler<'a> {
                     }
                     let Ty::Obj(g) = got else { return self.err(span, format!("{} cannot be spread into a record yet", self.tn(got))) };
                     for (f, t) in self.classes[g].fields.clone() {
-                        if (f.starts_with("__") || self.marked(g, &f) || self.inner(g, &f)) && self.hidden(g, &f) {
+                        if (f.starts_with("__") || f == super::objects::CALL || self.marked(g, &f) || self.inner(g, &f)) && self.hidden(g, &f) {
                             continue;
                         }
                         if self.takes_undefined(t) {
@@ -716,7 +716,7 @@ impl<'a> Compiler<'a> {
             // Of `Map` and `Set`.
             return self.classes[c].name != "__Record" && self.record_value(Ty::Obj(c)).is_none();
         }
-        if name == super::grown::MORE {
+        if name == super::grown::MORE || name == super::objects::CALL {
             return true;
         }
         if self.marked(c, name) || self.inner(c, name) {
@@ -938,6 +938,18 @@ impl<'a> Compiler<'a> {
             return self.expr(func, &ast::Expr::Object(o)).map(Some);
         }
         let ty = self.aside(func, &to.expr)?.0;
+        if let (Ty::Fn(_), false) = (ty, javascript) {
+            // A function with those fields.
+            let own = ast::KeyValueProp { key: ast::PropName::Ident(ast::IdentName::new(super::objects::CALL.into(), c.span)), value: to.expr.clone() };
+            let mut props = vec![ast::PropOrSpread::Prop(Box::new(ast::Prop::KeyValue(own)))];
+            for f in from {
+                match strip(&f.expr) {
+                    ast::Expr::Object(o) => props.extend(o.props.iter().cloned()),
+                    e => props.push(ast::PropOrSpread::Spread(ast::SpreadElement { dot3_token: c.span, expr: Box::new(e.clone()) })),
+                }
+            }
+            return self.expr(func, &ast::Expr::Object(ast::ObjectLit { span: c.span, props })).map(Some);
+        }
         if javascript {
             let mut known = matches!(ty, Ty::Obj(_));
             for f in from {
