@@ -889,6 +889,13 @@ impl<'a> Compiler<'a> {
         }
         let what = ["keys", "values", "entries"].into_iter().find(|n| super::is_member(&c.callee, "Object", n));
         let (Some(what), [x], true) = (what, c.args.as_slice(), func.binding("Object").is_none()) else { return Ok(None) };
+        // Those of a tuple are its items.
+        let mut items = None;
+        if !self.in_javascript && matches!(self.type_aside(func, &x.expr), Ok(Ty::Obj(k)) if self.is_tuple(k)) {
+            let of = ast::ExprOrSpread { spread: Some(c.span), expr: x.expr.clone() };
+            items = Some(arg(super::library::array_lit(&[of], c.span)));
+        }
+        let x = items.as_ref().unwrap_or(x);
         let mut ty = self.expr(func, &x.expr)?;
         if self.record_value(ty).is_some() {
             return self.accessor(func, c.span, ty, &format!("__{what}"), Vec::new()).map(Some);
@@ -900,6 +907,9 @@ impl<'a> Compiler<'a> {
         }
         if ty == Ty::Str {
             return self.library_call(func, c.span, &format!("__{what}OfText"), ty, Vec::new(), None).map(Some);
+        }
+        if let (Ty::Arr(_), "values" | "entries", false) = (ty, what, self.in_javascript) {
+            return self.library_call(func, c.span, &format!("__array_{what}List"), ty, Vec::new(), None).map(Some);
         }
         // The items of a typed array are not its fields.
         let typed = self.has_elements(ty);

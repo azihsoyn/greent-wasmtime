@@ -279,9 +279,48 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// A function of type `g` is used as one of type `w`. What the adapter
+    /// makes of `unknown` values (`given`) is compiled before it.
+    pub(super) fn adapt(&self, w: usize, g: usize) {
+        if !self.adapters.borrow_mut().insert((w, g)) || self.adapting.get() {
+            return;
+        }
+        let (want, got) = (self.sig_of(w), self.sig_of(g));
+        let item = |sig: &super::Sig, i: usize| match sig.params.get(i) {
+            Some(Ty::Arr(k)) if sig.rest && i + 1 == sig.params.len() => Some(self.elem(*k)),
+            None if sig.rest => sig.params.last().and_then(|t| if let Ty::Arr(k) = t { Some(self.elem(*k)) } else { None }),
+            t => t.copied(),
+        };
+        let mut pairs = vec![(got.ret, want.ret)];
+        if want.rest && got.rest && want.params.len() == got.params.len() {
+            pairs.extend(want.params.iter().copied().zip(got.params.iter().copied()));
+        } else {
+            pairs.extend((0..want.params.len().max(got.params.len())).filter_map(|i| Some((item(&want, i)?, item(&got, i)?))));
+        }
+        for (from, to) in pairs {
+            match (from, to) {
+                (Ty::Fn(g), Ty::Fn(w)) if g != w => self.adapt(w, g),
+                _ if self.is_unknown(from) && !self.is_unknown(to) && to != Ty::Void => _ = self.take_number(to),
+                _ => {}
+            }
+        }
+    }
+
+    /// `convert` in an adapter, where an `unknown` can hold something of
+    /// another form, such as a `number[]` that is taken as an `unknown[]`.
+    fn given(&self, from: Ty, to: Ty) -> String {
+        if self.is_unknown(from) && self.takes.borrow().contains(&to) {
+            let mut f = Func::new("", Kind::Plain, Ty::Void);
+            self.take(&mut f, to);
+            return f.code;
+        }
+        self.convert(from, to)
+    }
+
     /// `$adapt_<want>_<got>`: makes a closure of one type that calls one of
     /// another, converting the arguments and the result.
     pub(super) fn adapter_funcs(&mut self) -> String {
+
         let mut done = std::collections::BTreeSet::new();
         let mut out = String::new();
         loop {
@@ -309,7 +348,7 @@ impl<'a> Compiler<'a> {
                         if self.assignable(e, *p) {
                             self.flow(e, *p);
                         }
-                        let _ = write!(out, "local.get $a{j}\n{}", self.convert(*p, e));
+                        let _ = write!(out, "local.get $a{j}\n{}", self.given(*p, e));
                     }
                     let _ = writeln!(out, "array.new_fixed $A{k} {n}");
                     if self.grows(k) {
@@ -328,13 +367,13 @@ impl<'a> Compiler<'a> {
                         }
                         let (length, items) = if self.grows(k) { (format!("struct.get $V{k} 1"), format!("struct.get $V{k} 0\n")) } else { ("array.len".into(), String::new()) };
                         let none = if self.takes_undefined(*t) { self.undefined_of(*t) } else { "unreachable" };
-                        let _ = write!(out, "local.get $a{r}\n{length}\ni32.const {j}\ni32.gt_s\nif (result {})\nlocal.get $a{r}\n{items}i32.const {j}\narray.get $A{k}\n{}else\n{none}\nend\n", self.wt(*t), self.convert(e, *t));
+                        let _ = write!(out, "local.get $a{r}\n{length}\ni32.const {j}\ni32.gt_s\nif (result {})\nlocal.get $a{r}\n{items}i32.const {j}\narray.get $A{k}\n{}else\n{none}\nend\n", self.wt(*t), self.given(e, *t));
                     }
                     Some(p) => {
                         if self.assignable(*t, *p) {
                             self.flow(*t, *p);
                         }
-                        let _ = write!(out, "local.get $a{i}\n{}", self.convert(*p, *t));
+                        let _ = write!(out, "local.get $a{i}\n{}", self.given(*p, *t));
                     }
                     None => out.push_str("global.get $undef\n"),
                 }
@@ -346,7 +385,7 @@ impl<'a> Compiler<'a> {
                 (_, Ty::Void) => out.push_str("global.get $undef\n"),
                 (w, g) => {
                     self.flow(w, g);
-                    out.push_str(&self.convert(g, w));
+                    out.push_str(&self.given(g, w));
                 }
             }
             out.push_str(")\n");

@@ -404,10 +404,13 @@ impl<'a> Compiler<'a> {
                             // What its initializer is, once an earlier compile has found it.
                             (None, Some(init)) => {
                                 let name = format!("{}.{}", self.classes[id].name, key.sym);
-                                self.named_guess(&name).unwrap_or_else(|| {
+                                let known = self.named_guess(&name);
+                                // One with a promise may have been found before
+                                // what the promise gives.
+                                if known.is_none_or(|t| self.relearn && self.tn(t).contains("Promise<")) {
                                     self.untyped_fields.push((id, name, init));
-                                    Ty::Undef
-                                })
+                                }
+                                known.unwrap_or(Ty::Undef)
                             }
                             (None, None) => return self.err(p.span, "a field needs a type"),
                         };
@@ -927,7 +930,9 @@ impl<'a> Compiler<'a> {
             if super::leaves_int(*want, got) {
                 self.spec.num_params.insert((key.clone(), i));
             }
-            self.pass(func, a.span(), *want, got)?;
+            if key.starts_with("__") || (rest && i + 1 == params.len()) || !self.wide_copy_for(func, a.span(), (&key, i), (*want, got))? {
+                self.pass(func, a.span(), *want, got)?;
+            }
         }
         Ok(())
     }

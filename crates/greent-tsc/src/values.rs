@@ -270,7 +270,15 @@ impl<'a> Compiler<'a> {
                 return Ok(ty);
             }
         }
-        self.assign_op(func, a.span, &super::assign_target(a), op, &a.right, keep)
+        // `x ??= [] as any`: the type of `x` says what the array is.
+        let right = match strip(&a.right) {
+            ast::Expr::TsAs(e) if !self.in_javascript && matches!(&*e.type_ann, ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsAnyKeyword) => match strip(&e.expr) {
+                ast::Expr::Array(l) if l.elems.is_empty() => &e.expr,
+                _ => &a.right,
+            },
+            _ => &a.right,
+        };
+        self.assign_op(func, a.span, &super::assign_target(a), op, right, keep)
     }
 
     /// `target op= right`, as `target = target op right`.

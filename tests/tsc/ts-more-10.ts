@@ -1,0 +1,1 @@
+type Val = number | ((x: Val) => Val); const inc: Val = (x) => (x as number) + 1; const ap = (f: Val, x: Val): Val => typeof f === "function" ? f(x) : f; console.log(ap(inc, 2), ap(3, 4)); const vs: Val[] = [inc, 5]; console.log(vs.map((v) => ap(v, 1)));

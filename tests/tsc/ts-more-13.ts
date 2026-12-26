@@ -1,0 +1,1 @@
+type Nest = number | Nest[]; const f = (n: Nest): number => typeof n === "number" ? n : n.length; const xs: Nest = [1, [2, 3]]; if (typeof xs !== "number") console.log(xs.map((x) => f(x)), xs.map(f));

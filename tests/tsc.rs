@@ -1997,3 +1997,13 @@ fn ts_copies_match_node() {
         run(&format!("ts-copy-{i}"));
     }
 }
+
+/// An interpreter, a store, reports, helpers for promises and more, with
+/// recursive types of functions, async methods called through fields, literals
+/// `as const` in fields and async iterables made by hand.
+#[test]
+fn ts_more_programs_match_node() {
+    for i in 1..=24 {
+        run(&format!("ts-more-{i}"));
+    }
+}

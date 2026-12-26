@@ -426,7 +426,10 @@ impl<'a> Compiler<'a> {
                     let of = f.type_params.as_ref().and_then(|t| t.params.iter().find(|t| *t.name.sym == **p));
                     // One that no parameter names, as in `get<T>(k: string): T`,
                     // is what it extends, or `unknown`.
-                    let nowhere = !f.params.iter().any(|q| names_type(&q.pat, p));
+                    // Neither can one that only arguments that are left out
+                    // would tell.
+                    let given = if c.args.iter().any(|a| a.spread.is_some()) { usize::MAX } else { c.args.len() };
+                    let nowhere = !f.params.iter().take(given).any(|q| names_type(&q.pat, p));
                     if nowhere && of.is_some_and(|t| t.default.is_none() && t.constraint.is_none()) && !name.starts_with("__") {
                         args.push(self.unknown());
                         continue;
@@ -973,6 +976,8 @@ impl<'a> Compiler<'a> {
                         ),
                         ast::TsType::TsArrayType(_) => matches!(m, Ty::Arr(_)),
                         ast::TsType::TsTypeLit(l) => matches!(m, Ty::Obj(c) if self.like(&l.members, *c)),
+                        t if matches!(generic_name(t), Some("AsyncIterable" | "AsyncIterableIterator")) => matches!(m, Ty::Obj(c) if self.classes[*c].methods.contains_key("@asyncIterator") || self.field(*c, "@asyncIterator").is_some()),
+                        t if matches!(generic_name(t), Some("Iterable" | "IterableIterator")) => matches!(m, Ty::Arr(_) | Ty::Str) || self.iterated(*m).is_some(),
                         t => matches!((generic_name(t), m), (Some(n), Ty::Obj(c)) if matches!(&self.classes[*c].generic, Some((g, _)) if *g == *n)),
                     };
                     if let Some(i) = left.iter().position(takes) {

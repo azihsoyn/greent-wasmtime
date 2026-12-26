@@ -1,0 +1,1 @@
+class R { from: number; constructor(n: number) { this.from = n; } [Symbol.iterator](): Iterator<number> { let i = this.from; return { next: () => i > 0 ? { value: i--, done: false } : { value: undefined, done: true } }; } } console.log([...new R(3)]);

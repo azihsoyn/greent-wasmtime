@@ -1,0 +1,1 @@
+type Json = null | boolean | number | string | Json[] | { [k: string]: Json }; const size = (j: Json): number => Array.isArray(j) ? j.reduce((n: number, x) => n + size(x), 0) : j !== null && typeof j === "object" ? Object.values(j).reduce((n: number, x) => n + size(x), 0) : 1; console.log(size({ a: [1, 2, { b: null }], c: "x" }));

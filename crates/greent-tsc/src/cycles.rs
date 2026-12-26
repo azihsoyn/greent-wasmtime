@@ -71,7 +71,7 @@ impl VisitMut for Lift<'_> {
 }
 
 /// Makes `unknown` of the names that lead back to `alias`, inside of arrays,
-/// tuples, records and type arguments.
+/// tuples, records, functions and type arguments.
 struct Cut<'a> {
     alias: &'a str,
     names: &'a HashMap<String, HashSet<String>>,
@@ -87,7 +87,7 @@ impl VisitMut for Cut<'_> {
             }
         }
         let before = self.inside;
-        self.inside |= matches!(t, ast::TsType::TsArrayType(_) | ast::TsType::TsTupleType(_) | ast::TsType::TsTypeLit(_) | ast::TsType::TsTypeRef(_));
+        self.inside |= matches!(t, ast::TsType::TsFnOrConstructorType(_) | ast::TsType::TsArrayType(_) | ast::TsType::TsTupleType(_) | ast::TsType::TsTypeLit(_) | ast::TsType::TsTypeRef(_));
         t.visit_mut_children_with(self);
         self.inside = before;
     }

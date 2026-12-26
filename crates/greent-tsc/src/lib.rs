@@ -234,6 +234,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) 
     // Compile until the guesses about integers and side effects hold; they
     // only ever narrow, so this ends.
     let mut spec = Spec::default();
+    let mut relearn = false;
     let no_class = ast::Class::default();
     let nowhere = undeclared::names(module);
     let members = generic_members::functions(module);
@@ -286,6 +287,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) 
             new_flows: RefCell::new(BTreeSet::new()),
             accesses: RefCell::new(BTreeSet::new()),
             adapters: RefCell::new(BTreeSet::new()),
+            adapting: Cell::new(false),
             library: BTreeSet::new(),
             hashes: false,
             views: false,
@@ -304,6 +306,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) 
             workers: 0,
             wanted: RefCell::new(BTreeSet::new()),
             untyped_fields: Vec::new(),
+            relearn,
             top_vars: HashMap::new(),
             used_early: RefCell::new(BTreeSet::new()),
             absent: RefCell::new(HashSet::new()),
@@ -328,6 +331,8 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) 
             c.spec.guesses.entry(shape).or_insert(to);
         }
         if c.spec.guesses != spec.guesses {
+            // These only grow (`learn`), so this ends.
+            relearn = c.spec.guesses.iter().any(|(k, t)| k.starts_with(resume::GUESS) && spec.guesses.get(k) != Some(t));
             // Return types may have been found with the old ones.
             spec.guesses = c.spec.guesses;
             spec.returns.clear();
@@ -532,6 +537,9 @@ struct Compiler<'a> {
     /// The function types to turn into others (to, from), and the library's
     /// functions that are called.
     adapters: RefCell<BTreeSet<(usize, usize)>>,
+    /// Whether the functions of `takes` are made, so that adapters can ask for
+    /// no more of them.
+    adapting: Cell<bool>,
     library: BTreeSet<String>,
     /// Whether `__hash` is used (`Compiler::hash`).
     hashes: bool,
@@ -561,6 +569,8 @@ struct Compiler<'a> {
     /// Fields without a type, whose initializers are to be compiled to find
     /// it, and their classes.
     untyped_fields: Vec<(usize, String, &'a ast::Expr)>,
+    /// Whether the last compile learned what an async function gives.
+    relearn: bool,
     /// The top-level variables, and those that a closure used before they
     /// were declared.
     top_vars: HashMap<String, &'a ast::VarDeclarator>,
@@ -1028,6 +1038,7 @@ impl<'a> Compiler<'a> {
             out.push_str(&self.render("", "thread_main", &[], func));
             out.push_str(&threads::start(uncaught));
         }
+        self.adapting.set(true);
         if let Some(name) = uncaught {
             out.push_str(&self.render("", "main", &[], &start));
             out.push_str(&exceptions::start(name));

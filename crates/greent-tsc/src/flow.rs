@@ -278,6 +278,16 @@ impl<'a> Compiler<'a> {
     /// Makes an `Iterable` or `Iterator`, whichever `want` is, of the value
     /// on the stack if it is something else that can be iterated.
     pub(super) fn to_iteration(&mut self, func: &mut Func, span: Span, want: Ty, got: Ty) -> R<Option<Ty>> {
+        // `AsyncIterable<T> | Iterable<T>`, for what is only the second.
+        let want = match want {
+            Ty::Union(u) if !self.in_javascript && !matches!(got, Ty::Union(_)) && !self.assignable(want, got) => {
+                match self.members(u).into_iter().find(|m| self.iteration(*m).is_some()) {
+                    Some(m) => m,
+                    None => return Ok(None),
+                }
+            }
+            t => t,
+        };
         let Some((iterator, item)) = self.iteration(want) else { return Ok(None) };
         if self.assignable(want, got) {
             return Ok(None);

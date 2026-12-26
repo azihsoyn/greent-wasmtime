@@ -145,6 +145,11 @@ impl VisitMut for Calls {
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
         e.visit_mut_children_with(self);
         let ast::Expr::Call(c) = e else { return };
+        // `Object.create(null)` as `{}`.
+        if super::is_member(&c.callee, "Object", "create") && matches!(&c.args[..], [a] if matches!(&*a.expr, ast::Expr::Lit(ast::Lit::Null(_)))) {
+            *e = ast::Expr::Object(ast::ObjectLit { span: c.span, props: Vec::new() });
+            return;
+        }
         let Some((f, how)) = applied(c) else { return };
         let new = match f {
             ast::Expr::Ident(i) if self.0.contains_key(&*i.sym) => match how {

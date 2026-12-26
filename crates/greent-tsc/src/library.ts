@@ -228,6 +228,14 @@ function __array_filterAs<T, U>(a: T[]): U[] {
   return out;
 }
 
+// `Object.values(a)` and `Object.entries(a)`.
+function __array_valuesList<T>(a: T[]): T[] { return __array_slice(a); }
+function __array_entriesList<T>(a: T[]): [string, T][] {
+  const n = a.length, out: [string, T][] = [];
+  for (let i = 0; i < n; i = (i + 1) | 0) out.push(__pair(String(i), a[i]));
+  return out;
+}
+
 function __array_sortBy<T>(a: T[], cmp: unknown): T[] {
   if (cmp === undefined) return __array_sort0(a);
   if (__kind(cmp) !== 5) throw new TypeError("The comparison function must be either a function or undefined [" + __text(cmp) + "]");
@@ -4865,8 +4873,8 @@ class AsyncGenerator<T, R = any, N = any> {
   throw(e: unknown): Promise<IteratorResult<T, R>> { return this.__ask(1, undefined, e); }
   [Symbol.asyncIterator](): AsyncGenerator<T, R, N> { return this; }
 }
-type AsyncIterable<T, R = any, N = any> = AsyncGenerator<T, R, N>;
-type AsyncIterator<T, R = any, N = any> = AsyncGenerator<T, R, N>;
+interface AsyncIterator<T, R = any, N = any> { next(): Promise<IteratorResult<T, R>>; }
+interface AsyncIterable<T, R = any, N = any> { [Symbol.asyncIterator](): AsyncIterator<T, R, N>; }
 type AsyncIterableIterator<T, R = any, N = any> = AsyncGenerator<T, R, N>;
 
 // The end of something that is not async takes one more job, as its values do.

@@ -864,7 +864,7 @@ impl<'a> Compiler<'a> {
                 f.code
             }
             (Ty::Fn(g), Ty::Fn(w)) => {
-                self.adapters.borrow_mut().insert((w, g));
+                self.adapt(w, g);
                 format!("call $adapt_{w}_{g}\n")
             }
             (Ty::Obj(_), Ty::Fn(_)) if self.call_field(from).is_some() => {
@@ -1913,7 +1913,7 @@ impl<'a> Compiler<'a> {
         let mut out: Vec<Member> = Vec::new();
         let mut add = |m: Member, optional: bool, this: &Self| match out.iter_mut().find(|x| x.name == m.name) {
             Some(x) if optional => x.ty = this.union_of(vec![x.ty, this.non_nullish_undefined(m.ty)]),
-            Some(x) => x.ty = m.ty,
+            Some(x) => (x.ty, x.literals) = (m.ty, m.literals),
             None => out.push(m),
         };
         // Methods without a return type come last: they may use the others.
@@ -1962,7 +1962,11 @@ impl<'a> Compiler<'a> {
                     }
                     // `null` alone does not say what else the field can hold.
                     let ty = if ty.nullish() { self.unknown() } else { ty };
-                    add(Member { name, ty, literals: Vec::new() }, false, self);
+                    let literals = match &**p {
+                        ast::Prop::KeyValue(kv) if !self.in_javascript => const_literal(&kv.value),
+                        _ => None,
+                    };
+                    add(Member { name, ty, literals: literals.into_iter().collect() }, false, self);
                 }
             }
         }
@@ -2107,6 +2111,13 @@ impl<'a> Compiler<'a> {
                 }
                 return self.err(e.span, format!("`{shown}` does not implement `{}`", i.sym));
             }
+            if let "AsyncIterable" | "AsyncIterator" | "AsyncIterableIterator" = &*i.sym {
+                let has = |m| self.classes[id].methods.contains_key(m);
+                if (&*i.sym == "AsyncIterable" || has("next")) && (&*i.sym == "AsyncIterator" || has("@asyncIterator")) {
+                    continue;
+                }
+                return self.err(e.span, format!("`{shown}` does not implement `{}`", i.sym));
+            }
             self.type_env.borrow_mut().push(env.clone());
             let c = self.class_named(i, e.type_args.as_deref());
             self.type_env.borrow_mut().pop();
@@ -2154,4 +2165,15 @@ fn own_iterator(o: &ast::ObjectLit) -> Option<ast::ObjectLit> {
     let mut o = o.clone();
     o.props.retain(|p| !gives_this(p));
     Some(o)
+}
+
+/// `"a" as const` as `Compiler::literals` writes the type `"a"`.
+fn const_literal(e: &ast::Expr) -> Option<String> {
+    let ast::Expr::TsConstAssertion(a) = strip(e) else { return None };
+    match strip(&a.expr) {
+        ast::Expr::Lit(ast::Lit::Str(s)) => Some(format!("s{}", s.value.to_string_lossy())),
+        ast::Expr::Lit(ast::Lit::Num(n)) => Some(format!("n{}", n.value)),
+        ast::Expr::Lit(ast::Lit::Bool(b)) => Some(format!("b{}", b.value)),
+        _ => None,
+    }
 }
