@@ -1709,3 +1709,10 @@ fn intl_parts_match_node() {
 fn commonjs_namespaces_match_node() {
     run_file("commonjs/namespaces/main", "js");
 }
+
+/// Files that webpack has joined into one, and what JSON shows of the values
+/// of the language.
+#[test]
+fn commonjs_bundles_match_node() {
+    run_file("commonjs/bundle/main", "js");
+}

@@ -491,7 +491,7 @@ impl<'a> Compiler<'a> {
                     }
                     let Ty::Obj(g) = got else { return self.err(span, format!("{} cannot be spread into a record yet", self.tn(got))) };
                     for (f, t) in self.classes[g].fields.clone() {
-                        if (f.starts_with("__") || self.marked(g, &f)) && self.hidden(g, &f) {
+                        if (f.starts_with("__") || self.marked(g, &f) || self.inner(g, &f)) && self.hidden(g, &f) {
                             continue;
                         }
                         if self.takes_undefined(t) {
@@ -582,6 +582,23 @@ impl<'a> Compiler<'a> {
         false
     }
 
+    /// Whether field `name` of class `c` is how a class of the library works:
+    /// in JavaScript, regular expressions, promises, iterators and the like
+    /// have no properties of their own.
+    pub(super) fn inner(&self, c: usize, name: &str) -> bool {
+        if matches!(name, "__map" | "__set" | "__list" | "__url") {
+            return true;
+        }
+        let mut of = c;
+        while let Some(p) = self.classes[of].parent.filter(|&p| self.field(p, name).is_some()) {
+            of = p;
+        }
+        // By a field that no class of a program with the name would have.
+        let is = |class: &str, field: &str| self.classes[of].name.split("__c").next() == Some(class) && self.field(of, field).is_some();
+        let iterator = std::iter::successors(Some(of), |&c| self.classes[c].parent).any(|c| self.classes[c].name.starts_with("__Iterator"));
+        iterator || is("RegExp", "pattern") || is("__Awaited", "waits") || is("Promise", "waits")
+    }
+
     /// Whether field `name` of class `c` is one that an error has and does not
     /// list. A class that stores a `name` itself has it listed. So are the
     /// marked ones.
@@ -593,7 +610,7 @@ impl<'a> Compiler<'a> {
         if name == super::grown::MORE {
             return true;
         }
-        if self.marked(c, name) {
+        if self.marked(c, name) || self.inner(c, name) {
             return true;
         }
         if !matches!(name, "name" | "message" | "cause") {

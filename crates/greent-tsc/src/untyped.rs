@@ -171,6 +171,17 @@ pub(super) fn on_errors(files: &[Vec<ast::Stmt>]) -> Vec<String> {
             }
             c.visit_children_with(self);
         }
+        fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+            if let ([x, k, _], true) = (&c.args[..], super::is_member(&c.callee, "Object", "defineProperty")) {
+                if let (ast::Expr::Ident(o), ast::Expr::Lit(ast::Lit::Str(k))) = (&*x.expr, &*k.expr) {
+                    let k = k.value.to_string_lossy().into_owned();
+                    if ast::Ident::verify_symbol(&k).is_ok() {
+                        self.stored.push((o.sym.to_string(), k));
+                    }
+                }
+            }
+            c.visit_children_with(self);
+        }
         fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
             match &a.left {
                 ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i)) if made(&a.right) => _ = self.held.insert(i.id.sym.to_string()),

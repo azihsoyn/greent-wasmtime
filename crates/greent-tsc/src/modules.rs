@@ -289,6 +289,8 @@ pub(super) fn position(cm: &SourceMap, span: Span) -> String {
 
 pub(super) fn join(cm: &Lrc<SourceMap>, filename: &str, source: String, load: Load) -> R<Joined> {
     let (mut whole, mut lazy) = (HashSet::new(), HashSet::new());
+    let bundles = super::bundles::Bundles::new(load);
+    let load: Load = &|path| bundles.read(path);
     loop {
         let known = (whole.len(), lazy.len());
         let (more, later): (std::rc::Rc<std::cell::RefCell<HashSet<PathBuf>>>, std::rc::Rc<std::cell::RefCell<HashSet<PathBuf>>>) = Default::default();

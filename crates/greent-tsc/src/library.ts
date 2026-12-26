@@ -4075,7 +4075,7 @@ class __JsonWriter {
       for (const k of this.only) if (this.entry(k, __property(x, k), any)) any = true;
     } else if (name === "__Record") {
       for (const p of __pairs(x)) if (this.entry(p[0], p[1], any)) any = true;
-    } else if (name !== "Map" && name !== "Set") {
+    } else if (name !== "Map" && name !== "Set" && name !== "ArrayBuffer") {
       // Of a typed array.
       const items = __ownItems(x), n = items === x ? __size(x) : 0;
       if (items !== x) for (let i = 0; i < __size(items); i++) if (this.entry("" + i, __valueAt(items, i), any)) any = true;

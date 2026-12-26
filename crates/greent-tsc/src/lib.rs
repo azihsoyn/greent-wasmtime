@@ -35,6 +35,7 @@ use swc_ecma_ast as ast;
 mod assigns;
 mod bigint;
 mod bits;
+mod bundles;
 mod by_name;
 mod captures;
 mod reflect;
