@@ -1034,7 +1034,7 @@ Some programs that looked slower on x86_64 were timed again with 8 copies of eac
 | Xeon 6975P-C | 4 | -1.2% | +0.6% | -0.6% | -0.2% | 0.0% |
 | Xeon 8370C | 2 | +3.5% | +1.4% | +0.4% | -0.1% | -5.7% |
 
-cm-online-stats is slower on every EPYC 9V45 and Xeon 8370C, and richards on every 9V45. The cause is not known. The other increases vary in sign between runners or are below 1%.
+cm-online-stats is slower on every EPYC 9V45 and Xeon 8370C, and richards on every 9V45. The cause is not known. The other increases vary in sign between runners or are about 1% or less.
 
 ## Two float comparisons as masks (2026-12-26)
 
