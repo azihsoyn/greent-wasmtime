@@ -77,9 +77,21 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// Whether a `ty` is an object with a `then` that is no promise.
+    fn thenable(&self, ty: Ty) -> bool {
+        match ty {
+            // A dictionary may have one, in a program that has any.
+            Ty::Obj(_) if self.record_value(ty).is_some() => self.fns.contains_key("__thenable"),
+            Ty::Obj(k) => self.promise_item(ty).is_none() && (self.classes[k].methods.contains_key("then") || self.field(k, "then").is_some()),
+            Ty::Union(u) => self.members(u).into_iter().any(|m| self.thenable(m)),
+            _ => false,
+        }
+    }
+
     /// What `await` gives for a `ty`.
     pub(super) fn awaited(&self, ty: Ty) -> Ty {
         match ty {
+            t if self.thenable(t) => self.unknown(),
             Ty::Union(u) if self.promised(ty).is_some() => {
                 let members = self.members(u).into_iter().map(|m| self.promise_item(m).unwrap_or(m)).collect();
                 self.union_of(members)
@@ -146,7 +158,7 @@ impl<'a> Compiler<'a> {
         }
         let item = self.settled(ty);
         let item = want.filter(|w| self.assignable(*w, item)).unwrap_or(item);
-        let name = if self.is_unknown(ty) || self.promised(ty).is_some() { "__promise_from" } else { "__promise_new" };
+        let name = if self.is_unknown(ty) || self.thenable(ty) || self.promised(ty).is_some() { "__promise_from" } else { "__promise_new" };
         self.with_value(func, e.span(), ty, |this, func, x| this.library_of(func, e.span(), name, vec![x], &[item]))
     }
 

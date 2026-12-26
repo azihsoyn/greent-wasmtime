@@ -834,6 +834,11 @@ impl Joiner<'_> {
         if wanted.contains("URL") || wanted.contains("URLSearchParams") {
             library_text = library_text.replace("//%u ", "") + include_str!("url.ts");
         }
+        let mut keys = Keys::default();
+        body.iter().for_each(|i| i.visit_with(&mut keys));
+        if keys.0.contains("then") {
+            library_text = library_text.replace("//%h ", "");
+        }
         if super::intl::wanted(&wanted) {
             library_text.push_str(include_str!("intl.ts"));
         }
@@ -1161,6 +1166,19 @@ struct Props(HashSet<String>);
 impl Visit for Props {
     fn visit_ident_name(&mut self, i: &ast::IdentName) {
         self.0.insert(i.sym.to_string());
+    }
+}
+
+/// The names of the members of classes and object literals.
+#[derive(Default)]
+struct Keys(HashSet<String>);
+
+impl Visit for Keys {
+    fn visit_prop_name(&mut self, p: &ast::PropName) {
+        if let ast::PropName::Ident(i) = p {
+            self.0.insert(i.sym.to_string());
+        }
+        p.visit_children_with(self);
     }
 }
 

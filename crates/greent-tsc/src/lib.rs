@@ -3089,6 +3089,9 @@ impl<'a> Compiler<'a> {
         if matches!(&**callee, ast::Expr::Ident(i) if &*i.sym == "__delegated") {
             return self.delegated(func, c);
         }
+        if matches!(&**callee, ast::Expr::Ident(i) if &*i.sym == "__passed") {
+            return self.passed(func, c);
+        }
         if matches!(&**callee, ast::Expr::Ident(i) if &*i.sym == "__firsts") {
             return self.firsts(func, c);
         }

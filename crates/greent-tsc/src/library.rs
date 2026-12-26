@@ -175,7 +175,7 @@ impl<'a> Compiler<'a> {
         }
         // In JavaScript the result can have another type than the elements.
         let other = match (method, &args[..]) {
-            ("reduce", [f]) if self.loose_arrays(func) => match strip(&f.expr) {
+            ("reduce" | "reduceRight", [f]) if self.loose_arrays(func) => match strip(&f.expr) {
                 ast::Expr::Arrow(a) => match a.params.first() {
                     Some(p) => self.binding(p)?.1.is_some_and(|t| t != elem && !(t.numeric() && elem.numeric())),
                     None => false,
@@ -187,11 +187,13 @@ impl<'a> Compiler<'a> {
         let name = match (method, args.len()) {
             ("reduce", 1) if other => "__array_reduceAs".to_string(),
             ("reduce", 1) => "__array_reduce1".to_string(),
+            ("reduceRight", 1) if other => "__array_reduceRightAs".to_string(),
+            ("reduceRight", 1) => "__array_reduceRight1".to_string(),
             ("sort", 0) => "__array_sort0".to_string(),
             ("toSorted", 0) => "__array_toSorted0".to_string(),
             _ => format!("__array_{method}"),
         };
-        if !self.generics.contains_key(&name) || matches!(method, "make" | "setLength" | "reduce1" | "reduceAs" | "sort0" | "toSorted0" | "filterAs") {
+        if !self.generics.contains_key(&name) || matches!(method, "make" | "setLength" | "reduce1" | "reduceAs" | "reduceRight1" | "reduceRightAs" | "sort0" | "toSorted0" | "filterAs") {
             return self.err(c.span, format!("{} has no method `{method}` yet", self.tn(ty)));
         }
         // What a function that takes anything gives back need not be of the

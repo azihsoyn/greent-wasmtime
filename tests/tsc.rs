@@ -690,6 +690,18 @@ fn late_names_match_node() {
     run("late-names");
 }
 
+/// What is sent through `yield*`, objects with a `then`, `reduceRight`
+/// without a first value, and functions of any type where one type is expected.
+#[test]
+fn delegation_matches_node() {
+    run_file("js-delegate", "js");
+}
+
+#[test]
+fn typed_delegation_matches_node() {
+    run("delegate");
+}
+
 /// Functions in blocks that are used outside of them.
 #[test]
 fn functions_in_blocks_match_node() {

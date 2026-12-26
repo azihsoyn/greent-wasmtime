@@ -625,6 +625,25 @@ impl<'a> Compiler<'a> {
     /// Binds what `ts` (a parameter's declared type) says of the type
     /// parameters, given the argument's type `got`.
     fn unify(&self, ts: &ast::TsType, got: Ty, tps: &[String], env: &mut HashMap<String, Ty>) {
+        // An `any` where a function is expected gives anything, and a function
+        // that may be missing gives what it gives.
+        if let Ty::Union(u) = got {
+            let function = |t: &ast::TsType| matches!(super::strip_ts(t), ast::TsType::TsFnOrConstructorType(ast::TsFnOrConstructorType::TsFnType(_)));
+            let of = match super::strip_ts(ts) {
+                ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u)) => u.types.iter().map(|t| &**t).find(|t| function(t)),
+                t => Some(t).filter(|t| function(t)),
+            };
+            if let Some(of) = of {
+                if let ast::TsType::TsFnOrConstructorType(ast::TsFnOrConstructorType::TsFnType(f)) = super::strip_ts(of) {
+                    if self.is_unknown(got) {
+                        return self.unify(&f.type_ann.type_ann, got, tps, env);
+                    }
+                }
+                if let Some(f) = self.members(u).into_iter().find(|m| matches!(m, Ty::Fn(_))) {
+                    return self.unify(of, f, tps, env);
+                }
+            }
+        }
         match (super::strip_ts(ts), got) {
             (ast::TsType::TsTypeRef(r), got) => {
                 if let ast::TsEntityName::Ident(i) = &r.type_name {

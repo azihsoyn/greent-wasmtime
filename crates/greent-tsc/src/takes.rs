@@ -14,6 +14,8 @@ use super::{Compiler, Func, Kind, Slot, R, Ty};
 /// The parameter of the functions here, and the type argument they give.
 const VALUE: &str = "%value";
 const PART: &str = "%part";
+/// The function that another one wraps.
+const OTHER: &str = "%other";
 
 fn bin(op: ast::BinaryOp, left: ast::Expr, right: ast::Expr) -> ast::Expr {
     ast::Expr::Bin(ast::BinExpr { span: DUMMY_SP, op, left: Box::new(left), right: Box::new(right) })
@@ -40,8 +42,8 @@ impl<'a> Compiler<'a> {
     /// Turns the `unknown` on the stack into a `want`.
     pub(super) fn take(&self, func: &mut Func, want: Ty) {
         let convert = match want {
-            Ty::Obj(_) | Ty::Arr(_) => true,
-            Ty::Union(u) => self.members(u).iter().any(|m| matches!(m, Ty::Obj(_) | Ty::Arr(_))),
+            Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_) => true,
+            Ty::Union(u) => self.members(u).iter().any(|m| matches!(m, Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_))),
             _ => false,
         };
         if !convert {
@@ -77,8 +79,33 @@ impl<'a> Compiler<'a> {
         Ok(self.render("", &format!("take_{n}"), &[("$p_v".into(), unknown)], &func))
     }
 
+    /// A function of type `ty` that calls the function of another type.
+    fn build_function(&mut self, func: &mut Func, ty: Ty, f: usize) -> R<()> {
+        let sig = self.sig_of(f);
+        self.views = true;
+        func.emit("local.get $p_v\ncall $is_fn\ni32.eqz\nif\nunreachable\nend");
+        if sig.rest {
+            func.emit("unreachable");
+            return Ok(());
+        }
+        let names: Vec<String> = (0..sig.params.len()).map(|i| format!("%f{i}")).collect();
+        let params = names.iter().map(|n| ast::Pat::Ident(ast::Ident::new_no_ctxt(n.as_str().into(), DUMMY_SP).into())).collect();
+        let body = ast::Expr::Call(call(OTHER, names.iter().map(|n| ident(n, DUMMY_SP)).collect()));
+        let arrow = ast::ArrowExpr { params, body: Box::new(ast::ArrowFunctionBody::Expr(Box::new(body))), ..Default::default() };
+        // The closure captures it.
+        func.captured.insert(OTHER.into());
+        func.emit("local.get $p_v");
+        let unknown = self.unknown();
+        self.bind_local(func, OTHER, unknown);
+        let got = self.expr_hint(func, &ast::Expr::Arrow(arrow), Some(ty))?;
+        self.coerce(func, DUMMY_SP, ty, got)
+    }
+
     /// A new value of type `ty`, from the record or array.
     fn build(&mut self, func: &mut Func, ty: Ty) -> R<()> {
+        if let Ty::Fn(f) = ty {
+            return self.build_function(func, ty, f);
+        }
         let (f, part) = match (ty, self.record_value(ty)) {
             // The memory of a typed array is not made of anything else.
             (Ty::Arr(k), _) if k >= super::typed::STORES.len() => ("__takeArray", self.elem(k)),
@@ -121,6 +148,12 @@ impl<'a> Compiler<'a> {
         func.emit("local.get $p_v");
         self.test_any(func, &members);
         func.emit("if\nlocal.get $p_v\nreturn\nend");
+        if let Some(t) = members.iter().copied().find(|t| matches!(t, Ty::Fn(_))) {
+            self.views = true;
+            func.emit("local.get $p_v\ncall $is_fn\nif");
+            self.build(func, t)?;
+            func.emit("return\nend");
+        }
         let arrays = |t: &Ty| matches!(t, Ty::Arr(_)) || matches!(t, Ty::Obj(c) if self.is_tuple(*c));
         let objects = |t: &Ty| matches!(t, Ty::Obj(c) if self.classes[*c].object.is_some() && !self.is_tuple(*c)) || self.record_value(*t).is_some();
         let array = members.iter().copied().find(|t| arrays(t));

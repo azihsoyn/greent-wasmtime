@@ -1235,7 +1235,7 @@ impl Infer {
                 }
                 of.clone()
             }
-            "reduce" | "reduceRight" if sets.len() == 2 || (sets.len() == 1 && name == "reduce") => {
+            "reduce" | "reduceRight" if matches!(sets.len(), 1 | 2) => {
                 // What the function gives comes back in.
                 let mut acc = sets.get(1).cloned().unwrap_or_else(|| element.clone());
                 for f in sets[0].fns.clone() {
