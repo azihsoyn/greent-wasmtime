@@ -201,9 +201,10 @@ impl<'a> Compiler<'a> {
     /// parameter gets an array.
     pub(super) fn arguments(&mut self, func: &mut Func, args: &[ast::ExprOrSpread], params: &[Ty], rest: bool) -> R<Vec<ast::ExprOrSpread>> {
         let plain = params.len() - rest as usize;
+        let tuple = rest && matches!(params.last(), Some(Ty::Obj(c)) if self.is_tuple(*c));
         let mut out: Vec<ast::ExprOrSpread> = Vec::new();
         for a in args {
-            if a.spread.is_none() || (rest && out.len() >= plain) {
+            if a.spread.is_none() || (rest && !tuple && out.len() >= plain) {
                 out.push(a.clone());
                 continue;
             }

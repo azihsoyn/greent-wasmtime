@@ -62,6 +62,7 @@ mod generics;
 mod globals;
 mod grown;
 mod own_methods;
+mod pairs;
 mod guards;
 mod hoist;
 mod library;
@@ -148,6 +149,9 @@ enum Ty {
     Union(usize),
     /// In `unknown`: any object, array or function (`views.rs`).
     Any,
+    /// A string literal (an index into `Compiler::texts`): only what a type
+    /// parameter `K extends keyof T` stands for, which `ty` gives as `Str`.
+    Lit(usize),
 }
 
 impl Ty {
@@ -233,6 +237,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) 
             class_ids: HashMap::new(),
             bare: BTreeSet::new(),
             arrays: RefCell::new(vec![Ty::Int, Ty::Int, Ty::Int, Ty::Num]),
+            texts: RefCell::default(),
             stores: Cell::new(false),
             overloads: HashMap::new(),
             patterns: patterns::Literals::of(module),
@@ -353,6 +358,9 @@ struct Spec {
     /// Array types (as TypeScript writes them) that `push` or `pop` is used
     /// on: a struct of a backing array and a length. Others are plain arrays.
     grow: HashSet<String>,
+    /// Array types that `[]` is used for in TypeScript. An element that is
+    /// stored in one of them can be one more than it has, so those grow.
+    empty: HashSet<String>,
     /// The instances of generic classes: the class and its type arguments,
     /// which only name instances before it.
     class_instances: Vec<(String, Vec<TyKey>)>,
@@ -406,6 +414,8 @@ struct Compiler<'a> {
     bare: BTreeSet<usize>,
     /// Element types of the array types in use; `Ty::Arr(i)` is `$A<i>`.
     arrays: RefCell<Vec<Ty>>,
+    /// The strings that `Ty::Lit` stands for.
+    texts: RefCell<Vec<String>>,
     /// The signatures of overloaded functions.
     overloads: HashMap<String, Vec<&'a ast::Function>>,
     /// The variables that hold a literal pattern.
@@ -1091,6 +1101,7 @@ impl<'a> Compiler<'a> {
             ast::Pat::Rest(r) => match (&*r.arg, &r.type_ann) {
                 (ast::Pat::Ident(b), Some(t)) => match self.ty(&t.type_ann)? {
                     t @ Ty::Arr(_) => Ok((b.id.sym.to_string(), Some(t))),
+                    t @ Ty::Obj(c) if self.is_tuple(c) => Ok((b.id.sym.to_string(), Some(t))),
                     _ => self.err(r.span, "a rest parameter must be an array"),
                 },
                 (ast::Pat::Ident(b), None) => Ok((b.id.sym.to_string(), None)),
@@ -1850,7 +1861,7 @@ impl<'a> Compiler<'a> {
             Ty::Null | Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_) | Ty::Any => func.emit("ref.is_null\ni32.eqz"),
             Ty::Union(_) => self.union_cond(func),
             // A string is true unless it is empty.
-            Ty::Str => func.emit("struct.get $S 0\ni32.const 0\ni32.ne"),
+            Ty::Str | Ty::Lit(_) => func.emit("struct.get $S 0\ni32.const 0\ni32.ne"),
             Ty::Num | Ty::Opt if Self::was_i32(func) => {}
             Ty::Num | Ty::Opt => {
                 func.emit("f64.abs");
@@ -1976,6 +1987,17 @@ impl<'a> Compiler<'a> {
             if a.op != A::ExpAssign {
                 if let Some(ty) = self.typed_assign(func, a.span, &m, a.op.to_update(), &a.right, keep)? {
                     return Ok(ty);
+                }
+            }
+        }
+        if let (ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)), A::Assign, false) = (&a.left, a.op, func.name.starts_with("__")) {
+            if matches!(m.prop, ast::MemberProp::Computed(_)) {
+                if let Ty::Arr(k) = self.aside(func, &m.obj)?.0 {
+                    if k >= typed::STORES.len() && (self.grows(k) || self.spec.empty.contains(&self.tn(Ty::Arr(k)))) {
+                        if let Some(ty) = self.element_store(func, k, m, None, &a.right, keep)? {
+                            return Ok(ty);
+                        }
+                    }
                 }
             }
         }
@@ -3592,6 +3614,7 @@ fn console_method(callee: &ast::Callee) -> Option<u8> {
 fn strip_ts(t: &ast::TsType) -> &ast::TsType {
     match t {
         ast::TsType::TsParenthesizedType(p) => strip_ts(&p.type_ann),
+        ast::TsType::TsTypeOperator(o) if o.op == ast::TsTypeOperatorOp::ReadOnly => strip_ts(&o.type_ann),
         t => t,
     }
 }

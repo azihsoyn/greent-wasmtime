@@ -10,6 +10,7 @@ use std::collections::HashMap;
 
 use swc_common::Span;
 use swc_ecma_ast as ast;
+use swc_ecma_visit::{Visit, VisitWith};
 
 use super::objects::Member;
 use super::{strip_ts, Compiler, R, Ty};
@@ -55,6 +56,22 @@ fn cased(name: &str, s: &str) -> Option<String> {
     })
 }
 
+fn is_name(t: &ast::TsType, name: &str) -> bool {
+    matches!(super::strip_ts(t), ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::Ident(i), type_params: None, .. }) if *i.sym == *name)
+}
+
+/// Looks for rest parameters of type `E[name]`.
+struct Rests<'n> {
+    name: &'n str,
+    found: bool,
+}
+
+impl Visit for Rests<'_> {
+    fn visit_rest_pat(&mut self, r: &ast::RestPat) {
+        self.found |= matches!(r.type_ann.as_ref().map(|t| &*t.type_ann), Some(ast::TsType::TsIndexedAccessType(a)) if is_name(&a.index_type, self.name));
+    }
+}
+
 impl<'a> Compiler<'a> {
     fn env(&self) -> Env {
         self.type_env.borrow().last().cloned().unwrap_or_default()
@@ -64,8 +81,43 @@ impl<'a> Compiler<'a> {
     pub(super) fn param_literals(&self, name: &str) -> Vec<String> {
         let depth = self.type_env.borrow().len();
         match self.literal_env.borrow().last() {
-            Some((d, all)) if *d == depth => all.get(name).cloned().unwrap_or_default(),
-            _ => Vec::new(),
+            Some((d, all)) if *d == depth && all.contains_key(name) => all[name].clone(),
+            _ => match self.type_env.borrow().last().and_then(|e| e.get(name)) {
+                Some(Ty::Lit(i)) => vec![format!("s{}", self.texts.borrow()[*i])],
+                _ => Vec::new(),
+            },
+        }
+    }
+
+    /// The type of string `s` alone.
+    pub(super) fn literal(&self, s: &str) -> Ty {
+        let mut all = self.texts.borrow_mut();
+        let known = all.iter().position(|t| t == s);
+        Ty::Lit(known.unwrap_or_else(|| {
+            all.push(s.into());
+            all.len() - 1
+        }))
+    }
+
+    /// In `f(k: K, ...a: E[K])`, and with `(...a: E[K]) => void` as a
+    /// parameter, the string given as `k` says how many `a` there are: `K`
+    /// stands for that string.
+    pub(super) fn bind_literals(&self, f: &ast::Function, args: &[ast::ExprOrSpread], env: &mut Env) {
+        for p in f.type_params.iter().flat_map(|t| &t.params) {
+            let Some(of) = &p.constraint else { continue };
+            let mut rests = Rests { name: &p.name.sym, found: false };
+            f.params.visit_with(&mut rests);
+            let is_k = |q: &ast::Param| match &q.pat {
+                ast::Pat::Ident(b) => b.type_ann.as_ref().is_some_and(|t| is_name(&t.type_ann, &p.name.sym)),
+                _ => false,
+            };
+            let Some(i) = f.params.iter().position(is_k).filter(|_| rests.found) else { continue };
+            let Some(ast::ExprOrSpread { spread: None, expr }) = args.get(i) else { continue };
+            let ast::Expr::Lit(ast::Lit::Str(s)) = super::strip(expr) else { continue };
+            let s = s.value.to_string_lossy();
+            if self.with_types(env.clone(), HashMap::new(), || self.literals(of, 0)).contains(&format!("s{s}")) {
+                env.insert(p.name.sym.to_string(), self.literal(&s));
+            }
         }
     }
 
@@ -354,7 +406,11 @@ impl<'a> Compiler<'a> {
     }
 
     /// The tuple type `[A, B]`.
-    fn tuple_of(&self, span: Span, types: &[Ty]) -> R<Ty> {
+    pub(super) fn tuple_of(&self, span: Span, types: &[Ty]) -> R<Ty> {
+        if types.is_empty() {
+            // `[]` is an array with nothing in it.
+            return Ok(self.array(self.unknown()));
+        }
         let of = |(i, t): (usize, &Ty)| Member { name: i.to_string(), ty: if *t == Ty::Int { Ty::Num } else { *t }, literals: Vec::new() };
         self.shape(span, types.iter().enumerate().map(of).collect())
     }

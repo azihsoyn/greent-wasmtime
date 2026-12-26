@@ -847,6 +847,7 @@ impl<'a> Compiler<'a> {
         for f in from {
             // The fields it can have, one by one.
             let mut values = Vec::new();
+            let mut open = false;
             match strip(&f.expr) {
                 ast::Expr::Object(o) if o.props.iter().all(|p| matches!(p, ast::PropOrSpread::Prop(p) if matches!(&**p, ast::Prop::KeyValue(_) | ast::Prop::Shorthand(_)))) => {
                     for p in &o.props {
@@ -862,7 +863,25 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 e => {
-                    let ty = self.expr(func, e)?;
+                    let mut ty = self.expr(func, e)?;
+                    if ty.nullish() {
+                        func.emit("drop");
+                        continue;
+                    }
+                    if let Ty::Union(u) = ty {
+                        // One that may not be there: nothing is copied then.
+                        let there: Vec<Ty> = self.members(u).into_iter().filter(|m| !m.nullish()).collect();
+                        if let ([one @ Ty::Obj(_)], false) = (&there[..], self.is_unknown(ty)) {
+                            self.bind_local(func, "%maybe", ty);
+                            func.emit("block");
+                            self.expr(func, &ident("%maybe", c.span))?;
+                            self.test_any(func, &[*one]);
+                            func.emit("i32.eqz\nbr_if 0");
+                            self.expr(func, &ident("%maybe", c.span))?;
+                            self.from_union(func, *one);
+                            (ty, open) = (*one, true);
+                        }
+                    }
                     let Ty::Obj(s) = ty else { return self.err(f.span(), format!("`Object.assign` from {} is not supported yet", self.tn(ty))) };
                     self.bind_local(func, "%from", ty);
                     for (name, t) in self.classes[s].fields.clone() {
@@ -889,6 +908,9 @@ impl<'a> Compiler<'a> {
                     set = ast::Expr::Bin(ast::BinExpr { span: c.span, op: ast::BinaryOp::LogicalAnd, left: Box::new(ast::Expr::Bin(there)), right: Box::new(set) });
                 }
                 self.effect(func, &set)?;
+            }
+            if open {
+                func.emit("end");
             }
         }
         self.expr(func, &ident("%to", c.span))?;

@@ -12,7 +12,7 @@ use super::{Compiler, Func, R, Ty};
 pub(super) fn type_of(t: Ty) -> &'static str {
     match t {
         Ty::Int | Ty::Num | Ty::Opt => "number",
-        Ty::Str => "string",
+        Ty::Str | Ty::Lit(_) => "string",
         Ty::Bool => "boolean",
         Ty::Fn(_) => "function",
         Ty::Obj(_) | Ty::Arr(_) | Ty::Any | Ty::Null => "object",
@@ -27,7 +27,7 @@ fn order(t: &Ty) -> (u8, usize) {
         Ty::Undef => (0, 1),
         Ty::Bool => (1, 0),
         Ty::Int | Ty::Num | Ty::Opt => (2, 0),
-        Ty::Str => (3, 0),
+        Ty::Str | Ty::Lit(_) => (3, 0),
         Ty::Obj(c) => (4, c),
         Ty::Arr(a) => (5, a),
         Ty::Fn(f) => (6, f),
@@ -118,7 +118,7 @@ impl<'a> Compiler<'a> {
             Ty::Num | Ty::Int => func.emit("ref.test (ref $Num)"),
             Ty::Opt => func.emit("call $opt_is"),
             Ty::Bool => func.emit("ref.test (ref i31)"),
-            Ty::Str => func.emit("ref.test (ref $S)"),
+            Ty::Str | Ty::Lit(_) => func.emit("ref.test (ref $S)"),
             Ty::Null => func.emit("ref.is_null"),
             Ty::Undef => func.emit("ref.test (ref $Und)"),
             Ty::Obj(c) => func.emit(&self.is_class(c)),

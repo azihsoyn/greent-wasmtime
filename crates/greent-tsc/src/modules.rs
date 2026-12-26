@@ -373,6 +373,7 @@ impl Joiner<'_> {
             if name != "library.ts" && !name.starts_with("node:") {
                 super::known::typeofs(&mut module);
                 super::templates::calls(&mut module);
+                module.visit_mut_with(&mut super::pairs::Pairs);
             }
         }
         if let Some(text) = text {

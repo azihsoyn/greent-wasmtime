@@ -592,6 +592,7 @@ impl VisitMut for File {
     fn visit_mut_module(&mut self, m: &mut ast::Module) {
         let mut queries = super::queries::Queries::new(m);
         m.visit_mut_with(&mut queries);
+        queries.annotate(m);
         super::cycles::rewrite(m);
         m.visit_mut_with(&mut super::private::Private::default());
         m.visit_with(&mut self.never);
@@ -1095,6 +1096,8 @@ pub(super) struct Program {
     accessors: HashSet<String>,
     /// Enums' members and their values.
     enums: HashMap<String, Vec<(String, ast::Expr)>>,
+    /// The enums that are used as objects.
+    enum_objects: HashSet<String>,
     /// The class whose static members are being visited.
     this: Option<String>,
     /// How many patterns there are.
@@ -1180,6 +1183,51 @@ impl Program {
         }
         m.body = body;
         m.visit_mut_children_with(self);
+        let mut used: Vec<String> = self.enum_objects.drain().collect();
+        used.sort();
+        let objects: Vec<ast::ModuleItem> = used.iter().map(|n| ast::ModuleItem::Stmt(self.enum_object(n))).collect();
+        let at = m.body.iter().take_while(|i| i.is_module_decl()).count();
+        m.body.splice(at..at, objects);
+    }
+
+    /// `const E%enum: Record<string, ...> = { A: 0, "0": "A", ... }`
+    fn enum_object(&self, name: &str) -> ast::Stmt {
+        use ast::TsKeywordTypeKind as K;
+        let (span, members) = (swc_common::DUMMY_SP, &self.enums[name]);
+        let keyword = |kind| Box::new(ast::TsType::TsKeywordType(ast::TsKeywordType { span, kind }));
+        let refer = |n: &str, params: Vec<Box<ast::TsType>>| {
+            let type_params = (!params.is_empty()).then(|| Box::new(ast::TsTypeParamInstantiation { span, params }));
+            Box::new(ast::TsType::TsTypeRef(ast::TsTypeRef { span, type_name: ast::TsEntityName::Ident(ast::Ident::new_no_ctxt(n.into(), span)), type_params }))
+        };
+        let str = |s: &str| ast::Expr::Lit(ast::Lit::Str(ast::Str { span, value: s.into(), raw: None }));
+        let mut props: Vec<(String, ast::Expr)> = Vec::new();
+        for (n, v) in members {
+            props.push((n.clone(), v.clone()));
+            if let ast::Expr::Lit(ast::Lit::Num(x)) = v {
+                let key = x.value.to_string();
+                props.retain(|(k, _)| *k != key);
+                props.push((key, str(n)));
+            }
+        }
+        let numbers = props.len() > members.len();
+        // Those that are an index come first, in order.
+        let index = |k: &str| k.parse::<u32>().ok().filter(|n| n.to_string() == k);
+        props.sort_by_key(|(k, _)| index(k).map_or((1, 0), |n| (0, n)));
+        let value = if numbers {
+            let types = vec![keyword(K::TsStringKeyword), keyword(K::TsNumberKeyword)];
+            Box::new(ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(ast::TsUnionType { span, types })))
+        } else {
+            refer(name, Vec::new())
+        };
+        let type_ann = Some(Box::new(ast::TsTypeAnn { span, type_ann: refer("Record", vec![keyword(K::TsStringKeyword), value]) }));
+        let props = props.into_iter().map(|(k, v)| {
+            let key = ast::PropName::Str(ast::Str { span, value: k.into(), raw: None });
+            ast::PropOrSpread::Prop(Box::new(ast::Prop::KeyValue(ast::KeyValueProp { key, value: Box::new(v) })))
+        });
+        let init = Some(Box::new(ast::Expr::Object(ast::ObjectLit { span, props: props.collect() })));
+        let id = ast::Ident::new_no_ctxt(format!("{name}%enum").into(), span);
+        let d = ast::VarDeclarator { span, name: ast::Pat::Ident(ast::BindingIdent { id, type_ann }), init, definite: false };
+        ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span, kind: ast::VarDeclKind::Const, decls: vec![d], ..Default::default() })))
     }
 
     fn fail(&mut self, span: Span, why: &str) {
@@ -1494,8 +1542,10 @@ impl VisitMut for Program {
                         }
                     }
                     ast::MemberProp::Computed(c) => {
-                        // `E[value]`: the member's name.
-                        if let Some(v) = self.enums.get(&class).cloned() {
+                        // `E[value]`: the member's name. One without numbers
+                        // has only its members.
+                        let numbers = |v: &&Vec<(String, ast::Expr)>| v.iter().any(|(_, v)| matches!(v, ast::Expr::Lit(ast::Lit::Num(_))));
+                        if let Some(v) = self.enums.get(&class).filter(numbers).cloned() {
                             let span = m.span;
                             let str = |s: &str| ast::Expr::Lit(ast::Lit::Str(ast::Str { span, value: s.into(), raw: None }));
                             let mut value = (*c.expr).clone();
@@ -1513,6 +1563,14 @@ impl VisitMut for Program {
                     _ => {}
                 }
             }
+        }
+        // `E` itself: an object of its members.
+        if let ast::Expr::Ident(i) = e {
+            if self.enums.contains_key(&*i.sym) {
+                self.enum_objects.insert(i.sym.to_string());
+                *e = ident(&format!("{}%enum", i.sym), i.span);
+            }
+            return;
         }
         e.visit_mut_children_with(self);
     }

@@ -2,7 +2,7 @@
 //! the type that its declaration shows. Of `as const`, the types of the
 //! literals, so `(typeof NAMES)[number]` is `"a" | "b"`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use swc_common::{Span, Spanned};
 use swc_ecma_ast as ast;
@@ -19,6 +19,8 @@ enum Shown {
 pub(super) struct Queries {
     top: HashMap<String, Shown>,
     depth: usize,
+    /// The constants whose whole type is asked for.
+    asked: HashSet<String>,
 }
 
 fn union(span: Span, types: Vec<ast::TsType>) -> ast::TsType {
@@ -85,7 +87,27 @@ impl Queries {
                 _ => {}
             }
         }
-        Self { top, depth: 0 }
+        Self { top, depth: 0, asked: HashSet::new() }
+    }
+
+    /// `const c = { ... } as const` with `typeof c` somewhere: its own type
+    /// has the literals too, so it is written there.
+    pub(super) fn annotate(&mut self, m: &mut ast::Module) {
+        for item in &mut m.body {
+            let d = match item {
+                ast::ModuleItem::Stmt(ast::Stmt::Decl(d)) => d,
+                ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(e)) => &mut e.decl,
+                _ => continue,
+            };
+            let ast::Decl::Var(v) = d else { continue };
+            for d in &mut v.decls {
+                let ast::Pat::Ident(b) = &mut d.name else { continue };
+                let fixed = matches!(d.init.as_deref(), Some(ast::Expr::TsConstAssertion(a)) if a.expr.is_object());
+                if fixed && b.type_ann.is_none() && self.asked.contains(&*b.id.sym) {
+                    b.type_ann = self.of_name(&b.id.sym).map(|t| Box::new(ast::TsTypeAnn { span: b.id.span, type_ann: Box::new(t) }));
+                }
+            }
+        }
     }
 
     fn of_name(&mut self, name: &str) -> Option<ast::TsType> {
@@ -137,7 +159,13 @@ impl Queries {
             ast::Expr::Array(a) => {
                 let of: Option<Vec<ast::TsType>> = a.elems.iter().map(|e| e.as_ref().filter(|e| e.spread.is_none()).and_then(|e| self.of_value(&e.expr, fixed))).collect();
                 let of = of?;
-                if fixed {
+                // A list of one kind is an array, as its value is.
+                let kind = |t: &ast::TsType| match t {
+                    ast::TsType::TsLitType(ast::TsLitType { lit, .. }) => std::mem::discriminant(lit).into(),
+                    _ => None,
+                };
+                let plain = of.len() > 1 && kind(&of[0]).is_some() && of.iter().all(|t| kind(t) == kind(&of[0]));
+                if fixed && !plain {
                     let elem_types = of.into_iter().map(|t| ast::TsTupleElement { span, label: None, ty: Box::new(t) }).collect();
                     return Some(ast::TsType::TsTupleType(ast::TsTupleType { span, elem_types }));
                 }
@@ -184,7 +212,12 @@ impl VisitMut for Queries {
         }
         t.visit_mut_children_with(self);
         let new = match &*t {
-            ast::TsType::TsTypeQuery(ast::TsTypeQuery { expr_name: ast::TsTypeQueryExpr::TsEntityName(n), type_args: None, .. }) => self.of_entity(n),
+            ast::TsType::TsTypeQuery(ast::TsTypeQuery { expr_name: ast::TsTypeQueryExpr::TsEntityName(n), type_args: None, .. }) => {
+                if let ast::TsEntityName::Ident(i) = n {
+                    self.asked.insert(i.sym.to_string());
+                }
+                self.of_entity(n)
+            }
             ast::TsType::TsTypeOperator(o) if o.op == ast::TsTypeOperatorOp::KeyOf => fields(&o.type_ann).filter(|f| !f.is_empty()).map(|f| union(o.span, f.iter().map(|(n, _)| text_type(n, o.span)).collect())),
             ast::TsType::TsIndexedAccessType(x) => match (strip_ts(&x.obj_type), strip_ts(&x.index_type)) {
                 (ast::TsType::TsTupleType(of), ast::TsType::TsKeywordType(k)) if k.kind == ast::TsKeywordTypeKind::TsNumberKeyword && !of.elem_types.is_empty() => {

@@ -37,6 +37,7 @@ impl<'a> Compiler<'a> {
             Ty::Int | Ty::Bool => "i32".into(),
             Ty::Num | Ty::Opt => "f64".into(),
             Ty::Void => String::new(),
+            Ty::Lit(_) => self.wt(Ty::Str),
             Ty::Null => "nullref".into(),
             Ty::Undef => "(ref null $Und)".into(),
             Ty::Obj(c) if self.open(c) => "(ref null $O)".into(),
@@ -73,6 +74,7 @@ impl<'a> Compiler<'a> {
     pub(super) fn tn(&self, ty: Ty) -> String {
         match ty {
             Ty::Int | Ty::Num => "number".into(),
+            Ty::Lit(i) => format!("{:?}", self.texts.borrow()[i]),
             Ty::Opt => "number | undefined".into(),
             Ty::Bool => "boolean".into(),
             Ty::Void => "void".into(),
@@ -169,7 +171,7 @@ impl<'a> Compiler<'a> {
                 ast::TsEntityName::Ident(i) if i.sym.starts_with(super::resume::GUESS) => Ok(self.guess(&i.sym).unwrap_or(Ty::Undef)),
                 ast::TsEntityName::Ident(i) if r.type_params.is_none() => {
                     if let Some(t) = self.type_env.borrow().last().and_then(|env| env.get(&*i.sym).copied()) {
-                        return Ok(t);
+                        return Ok(if let Ty::Lit(_) = t { Ty::Str } else { t });
                     }
                     if *i.sym == *super::opt::NAME {
                         return Ok(Ty::Opt);
@@ -912,6 +914,9 @@ impl<'a> Compiler<'a> {
     }
 
     fn expr_hint_in(&mut self, func: &mut Func, e: &ast::Expr, hint: Option<Ty>) -> R<Ty> {
+        if let (Some(_), ast::Expr::TsConstAssertion(a)) = (hint, super::strip(e)) {
+            return self.expr_hint(func, &a.expr, hint);
+        }
         if let (Some(h), ast::Expr::Object(o)) = (hint, super::strip(e)) {
             if let Some((_, item)) = self.iteration(h) {
                 return self.iterator_lit(func, o, item);
@@ -1023,6 +1028,9 @@ impl<'a> Compiler<'a> {
             };
             let got = self.expr_hint(func, &el.expr, Some(elem))?;
             self.coerce(func, el.span(), elem, got)?;
+        }
+        if a.elems.is_empty() && !self.grows(k) && !self.loose_arrays(func) && !func.name.starts_with("__") {
+            self.spec.empty.insert(self.tn(Ty::Arr(k)));
         }
         func.emit(&format!("array.new_fixed $A{k} {}", a.elems.len()));
         if self.grows(k) {
@@ -1346,6 +1354,14 @@ impl<'a> Compiler<'a> {
     pub(super) fn member(&mut self, func: &mut Func, m: &ast::MemberExpr) -> R<Ty> {
         let raw = std::mem::take(&mut func.raw);
         let missing = std::mem::take(&mut func.missing);
+        // `C.name`, where `C` has no such member of its own.
+        if let (ast::Expr::Ident(c), ast::MemberProp::Ident(p), false) = (&*m.obj, &m.prop, self.in_javascript) {
+            let class = self.class_ids.contains_key(&*c.sym) || self.generic_classes.contains_key(&*c.sym);
+            if &*p.sym == "name" && class && func.binding(&c.sym).is_none() && !self.globals.contains_key(&*c.sym) && !self.top_vars.contains_key(&*c.sym) {
+                let name = self.own.get(&*c.sym).cloned().unwrap_or(c.sym.to_string());
+                return Ok(self.string_units(func, name.encode_utf16().collect()));
+            }
+        }
         if let Some(v) = self.static_value(func, m) {
             return Ok(Self::number(func, v));
         }
@@ -1451,7 +1467,9 @@ impl<'a> Compiler<'a> {
         match (obj, &m.prop) {
             (t, _) if self.is_unknown(t) => self.any_member(func, m.span, &m.prop, obj),
             (Ty::Obj(c), ast::MemberProp::Computed(_)) if Self::dynamic_key(m) && !self.is_typed(obj) => self.field_by_key(func, m, c, missing),
-            (Ty::Arr(k), ast::MemberProp::Computed(c)) if matches!(missing, Missing::Undefined | Missing::False | Missing::Flag) => {
+            // Past the end of an array that can hold `undefined`, too.
+            (Ty::Arr(k), ast::MemberProp::Computed(c)) if matches!(missing, Missing::Undefined | Missing::False | Missing::Flag) || (self.grows(k) && self.takes_undefined(self.elem(k)) && !func.name.starts_with("__")) => {
+                let missing = if missing == Missing::Trap { Missing::Undefined } else { missing };
                 let v = func.temp(obj);
                 func.emit(&format!("local.set {v}"));
                 self.index(func, &c.expr)?;

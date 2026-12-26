@@ -238,6 +238,13 @@ impl Compiler<'_> {
             "local.get {at}\nlocal.get {a}\nstruct.get $V{k} 1\ni32.lt_u\nif\nlocal.get {a}\nstruct.get $V{k} 0\nlocal.get {at}\nlocal.get {x}\narray.set $A{k}\nelse\n\
              local.get {at}\nlocal.get {a}\nstruct.get $V{k} 1\ni32.eq\nif\nlocal.get {a}\nlocal.get {x}\ncall $push_A{k}\ndrop\nelse"
         ));
+        if !self.loose_arrays(func) {
+            // TypeScript code gets no array with holes.
+            func.emit("unreachable\nend\nend");
+            let gives = if keep { self.expr(func, &name(&v))? } else { Ty::Void };
+            func.scopes.pop();
+            return Ok(Some(gives));
+        }
         // Further away, or no index at all.
         func.code.push_str(&key);
         let far = format!("%k{n}");

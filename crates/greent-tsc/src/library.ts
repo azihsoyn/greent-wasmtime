@@ -2986,6 +2986,7 @@ function __console_table(rows: unknown): void {
 
 // What the function of a tagged template takes first.
 type TemplateStringsArray = string[];
+interface ErrorOptions { cause?: unknown }
 
 // --- Records: `Record<string, V>` and `{ [k: string]: V }`.
 
@@ -3260,6 +3261,7 @@ function __fieldOf(x: unknown, key: string): unknown {
   return undefined;
 }
 
+function __pair<A, B>(a: A, b: B): [A, B] { return [a, b]; }
 function __Object_fromEntries<V>(entries: [string, V][]): Record<string, V> {
   const out: Record<string, V> = {};
   for (const [k, v] of entries) out[k] = v;

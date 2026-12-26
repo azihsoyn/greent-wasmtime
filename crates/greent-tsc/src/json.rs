@@ -400,7 +400,8 @@ impl Compiler<'_> {
             let _ = writeln!(out, "(func $j_c{c} (param $v (ref ${})) (param $d i32) (result i32)\n(local $at i32) (local $m i32) (local $r i32)\n(local.set $at (global.get $out_n))", self.cname(c));
             for (name, ty) in &fields {
                 let Some((i, _)) = self.field(c, name) else { continue };
-                let get = format!("(local.get $v) {}", self.get_field(c, i));
+                // It is a struct of this class, also if the type is an open one.
+                let get = format!("(local.get $v) struct.get ${} {i}", self.cname(c));
                 if name == super::grown::MORE {
                     let _ = writeln!(out, "{get}\n(if (i32.eqz (ref.test (ref null $Und))) (then (return (i32.const 2))))");
                 }

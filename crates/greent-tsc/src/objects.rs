@@ -116,6 +116,9 @@ fn is_one_of(x: &ast::Expr, literals: &[String], span: Span) -> ast::Expr {
 impl<'a> Compiler<'a> {
     /// `[A, B]`: an object type with the fields `0` and `1`.
     pub(super) fn tuple(&self, t: &ast::TsTupleType) -> R<Ty> {
+        if t.elem_types.is_empty() {
+            return self.tuple_of(t.span, &[]);
+        }
         let mut members = Vec::new();
         for (i, e) in t.elem_types.iter().enumerate() {
             let (ty, optional) = match &*e.ty {

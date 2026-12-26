@@ -1823,3 +1823,11 @@ fn js_string_raw_matches_node() {
 fn constructors_match_node() {
     run("constructors");
 }
+
+/// Stores right after the end of an array, enums as objects, pairs, tuples as
+/// rest parameters, and literals of type parameters. The output is that of
+/// Node for what Bun makes of the program, which has enums.
+#[test]
+fn more_ts_gaps_match_node() {
+    run("ts-gaps-2");
+}

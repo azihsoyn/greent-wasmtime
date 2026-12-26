@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 
-use swc_common::{Span, Spanned};
+use swc_common::Span;
 use swc_ecma_ast as ast;
 
 use super::objects::Object;
@@ -25,6 +25,8 @@ const MAX_CLASS_INSTANCES: usize = 500;
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) enum TyKey {
     Plain(&'static str),
+    /// A string literal.
+    Lit(String),
     Obj(String),
     Arr(Box<TyKey>),
     /// Parameters, whether the last is a rest parameter, and the result.
@@ -82,6 +84,7 @@ impl<'a> Compiler<'a> {
             Ty::Undef => TyKey::Plain("undefined"),
             Ty::Any => TyKey::Plain("object"),
             Ty::Str => TyKey::Plain("string"),
+            Ty::Lit(i) => TyKey::Lit(self.texts.borrow()[i].clone()),
             Ty::Obj(c) => TyKey::Obj(self.classes[c].name.clone()),
             Ty::Arr(a) if a < super::typed::STORES.len() => TyKey::Plain(super::typed::STORES[a].0),
             Ty::Arr(a) => TyKey::Arr(Box::new(self.ty_key(self.elem(a)))),
@@ -106,6 +109,7 @@ impl<'a> Compiler<'a> {
                 Some(k) => Ty::Arr(k),
                 None => Ty::Str,
             },
+            TyKey::Lit(s) => self.literal(s),
             TyKey::Obj(name) => Ty::Obj(self.class_ids[name]),
             TyKey::Arr(e) => self.array(self.key_ty(e)),
             TyKey::Fn(params, rest, ret) => {
@@ -285,6 +289,7 @@ impl<'a> Compiler<'a> {
             // A type that what is expected of the call gives is taken instead
             // of a narrower one.
             let hint = func.expected.filter(|(at, _)| *at == c.span).map(|(_, h)| h);
+            self.bind_literals(f, &c.args, &mut env);
             self.infer(func, &pats, &c.args, &tps, &mut env)?;
             if let (Some(h), Some(ret)) = (hint, &f.return_type) {
                 let mut wide = HashMap::new();
@@ -494,12 +499,20 @@ impl<'a> Compiler<'a> {
             }
         }
         let mut pairs: Vec<(&ast::TsType, &ast::ExprOrSpread)> = Vec::new();
+        let mut gathered = None;
         for (i, p) in params.iter().enumerate() {
             let Some(t) = ann(p) else { continue };
             match (p, super::strip_ts(t)) {
                 // Each argument is an element, but one that is spread.
                 (ast::Pat::Rest(_), ast::TsType::TsArrayType(of)) => {
                     pairs.extend(args.iter().skip(i).map(|a| (if a.spread.is_some() { t } else { &*of.elem_type }, a)));
+                }
+                // `...args: A`: all of them are the tuple `A`.
+                (ast::Pat::Rest(_), ast::TsType::TsTypeRef(r)) if matches!(&r.type_name, ast::TsEntityName::Ident(n) if tps.iter().any(|p| *p == *n.sym)) => {
+                    let ast::TsEntityName::Ident(n) = &r.type_name else { unreachable!() };
+                    if env.get(&*n.sym).is_none_or(|t| *t == Ty::Null) {
+                        gathered = Some((n.sym.to_string(), i, t));
+                    }
                 }
                 _ => pairs.extend(args.get(i).map(|a| (t, a))),
             }
@@ -525,18 +538,8 @@ impl<'a> Compiler<'a> {
                 };
                 let hint = match of {
                     ast::TsType::TsFnOrConstructorType(ast::TsFnOrConstructorType::TsFnType(ft)) => {
-                        let params: R<Vec<Ty>> = ft
-                            .params
-                            .iter()
-                            .map(|q| match q {
-                                ast::TsFnParam::Ident(b) => match &b.type_ann {
-                                    Some(ta) => self.ty(&ta.type_ann),
-                                    None => self.err(b.span(), "a parameter needs a type"),
-                                },
-                                q => self.err(q.span(), "only plain parameters are supported yet"),
-                            })
-                            .collect();
-                        params.ok().map(|params| self.fn_type(Sig { params, ret: Ty::Void, rest: false, infer: false }))
+                        let params = self.ts_params(&ft.params);
+                        params.ok().map(|(params, rest)| self.fn_type(Sig { params, ret: Ty::Void, rest, infer: false }))
                     }
                     _ => None,
                 };
@@ -555,6 +558,20 @@ impl<'a> Compiler<'a> {
                     }
                 }
             }
+        }
+        if let (Some((name, i, t)), true) = (gathered.filter(|g| !env.contains_key(&g.0)), result.is_ok()) {
+            let given = args.get(i..).unwrap_or_default();
+            let ty = match given {
+                [one] if one.spread.is_some() => self.aside(func, &one.expr)?.0,
+                all => {
+                    let mut types = Vec::new();
+                    for a in all {
+                        types.push(self.aside(func, &a.expr)?.0);
+                    }
+                    self.tuple_of(swc_common::Spanned::span(t), &types)?
+                }
+            };
+            env.insert(name, ty);
         }
         self.restore(snap);
         result
@@ -749,6 +766,18 @@ impl<'a> Compiler<'a> {
             }
             (ast::TsType::TsFnOrConstructorType(ast::TsFnOrConstructorType::TsFnType(ft)), Ty::Fn(g)) => {
                 let sig = self.sig_of(g);
+                // `(...args: A) => R`: `A` is the tuple of all.
+                if let Some((ast::TsFnParam::Rest(r), before)) = ft.params.split_last() {
+                    let left = sig.params.get(before.len()..).unwrap_or_default();
+                    let all = match left {
+                        [one] if sig.rest => Ok(*one),
+                        _ if sig.rest => Err(String::new()),
+                        all => self.tuple_of(r.span, all),
+                    };
+                    if let (Some(ta), Ok(all)) = (&r.type_ann, all) {
+                        self.unify(&ta.type_ann, all, tps, env);
+                    }
+                }
                 for (q, t) in ft.params.iter().zip(&sig.params) {
                     if let ast::TsFnParam::Ident(b) = q {
                         if let Some(ta) = &b.type_ann {
