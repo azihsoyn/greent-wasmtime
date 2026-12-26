@@ -1693,3 +1693,12 @@ fn js_function_places_match_node() {
     run_file("js-function-places", "js");
     run_file("js-function-places-2", "js");
 }
+
+/// More of `Intl`: relative times, parts, units, locales and the options in
+/// use, and programs that ask what is there.
+#[test]
+fn intl_parts_match_node() {
+    run_file("js-intl-2", "js");
+    run_file("js-intl-units", "js");
+    run_file("js-intl-asked", "js");
+}

@@ -453,6 +453,14 @@ impl VisitMut for Looked<'_> {
         i.visit_mut_children_with(self);
     }
     fn visit_mut_call_expr(&mut self, c: &mut ast::CallExpr) {
+        // `Array.prototype.concat(x)` is called on an empty array.
+        if let (ast::Callee::Expr(f), false) = (&mut c.callee, self.own.contains("Array")) {
+            if let ast::Expr::Member(m) = &mut **f {
+                if matches!(&*m.obj, ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) if &*p.sym == "prototype" && matches!(&**obj, ast::Expr::Ident(c) if &*c.sym == "Array")) {
+                    *m.obj = ast::Expr::Array(ast::ArrayLit { span: m.obj.span(), elems: Vec::new() });
+                }
+            }
+        }
         // `X.prototype.f.call(x)` and `X.f(x)` are no values.
         match &mut c.callee {
             ast::Callee::Expr(f) if self.lacks(f) => **f = super::this::call("__notThere", vec![text("this", f.span())], f.span()),

@@ -1025,6 +1025,7 @@ impl Joiner<'_> {
         let mut body = Vec::new();
         // Where the statements of each file of JavaScript go in `body`.
         let (mut scripts, mut places) = (Vec::new(), Vec::new());
+        let mut own_locale = false;
         let mut required: HashSet<usize> = self.files.iter().flat_map(|f| &f.requires).copied().collect();
         self.files.iter().flat_map(|f| &f.runs).for_each(|id| _ = required.remove(id));
         for (k, id) in orders.iter().enumerate().flat_map(|(k, o)| o.iter().enumerate().map(move |(i, id)| ((i == 0).then_some(k), *id))) {
@@ -1161,6 +1162,7 @@ impl Joiner<'_> {
             let mut names = Idents::default();
             scripts.iter().for_each(|s| s.visit_with(&mut names));
             wanted = names.0;
+            own_locale = super::primitives::has_key(&scripts, "toLocaleString");
             // A file runs where the first statement that runs it is.
             let mut runs = Runs { files: places.iter().map(|p| p.1).zip(scripts).collect() };
             let mut ready = Vec::new();
@@ -1250,7 +1252,13 @@ impl Joiner<'_> {
             library_text = library_text.replace("//%l ", "") + include_str!("list.ts");
         }
         if super::intl::wanted(&wanted) {
-            library_text.push_str(include_str!("intl.ts"));
+            let text = include_str!("intl.ts");
+            // The rewritten calls no longer have the name.
+            if own_locale {
+                library_text.push_str(&text.replace("//%y ", ""));
+            } else {
+                library_text.push_str(text);
+            }
         }
         let mut items: Vec<(HashSet<String>, HashSet<String>, bool, ast::ModuleItem)> = Vec::new();
         let mut properties = super::unicode::Properties::default();
