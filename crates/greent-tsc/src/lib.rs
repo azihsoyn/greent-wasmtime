@@ -88,6 +88,7 @@ mod strings;
 mod symbols;
 mod system;
 mod reads;
+mod type_maps;
 mod takes;
 mod threads;
 mod templates;
@@ -247,6 +248,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) 
             decls: HashMap::new(),
             instances: Vec::new(),
             type_env: RefCell::new(Vec::new()),
+            literal_env: RefCell::new(Vec::new()),
             hint_params_only: false,
             generic_classes: HashMap::new(),
             class_instances: HashMap::new(),
@@ -449,6 +451,9 @@ struct Compiler<'a> {
     decls: HashMap<String, &'a ast::Function>,
     instances: Vec<(String, Vec<Ty>)>,
     type_env: RefCell<Vec<HashMap<String, Ty>>>,
+    /// The literals that type parameters stand for, each with the number of
+    /// `type_env`s that it belongs to (`type_maps.rs`).
+    literal_env: RefCell<Vec<(usize, HashMap<String, Vec<String>>)>>,
     /// While a closure argument is compiled to infer type arguments: its
     /// hint gives the parameters only.
     hint_params_only: bool,

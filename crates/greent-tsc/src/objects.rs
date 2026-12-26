@@ -196,6 +196,7 @@ impl<'a> Compiler<'a> {
         let t = *self.aliases.get(&*i.sym)?;
         let names = Self::type_param_names(&t.type_params);
         let given = ta.map_or(&[][..], |ta| &ta.params[..]);
+        let literals = names.iter().cloned().zip(given.iter().map(|t| self.literals(t, 0))).filter(|l| !l.1.is_empty()).collect();
         let args = self.with_defaults(i, &t.type_params, given);
         let env = match args {
             Ok(args) => names.into_iter().zip(args).collect(),
@@ -204,10 +205,7 @@ impl<'a> Compiler<'a> {
         if self.type_env.borrow().len() > 100 {
             return Some(self.err(i.span, format!("`{}` stands for itself", i.sym)));
         }
-        self.type_env.borrow_mut().push(env);
-        let ty = self.ty(&t.type_ann);
-        self.type_env.borrow_mut().pop();
-        Some(ty)
+        Some(self.with_types(env, literals, || self.ty(&t.type_ann)))
     }
 
     /// The literals a type is made of; empty if it holds anything else.
@@ -217,6 +215,7 @@ impl<'a> Compiler<'a> {
                 ast::TsLit::Str(s) => vec![format!("s{}", s.value.to_string_lossy())],
                 ast::TsLit::Number(n) => vec![format!("n{}", n.value)],
                 ast::TsLit::Bool(b) => vec![format!("b{}", b.value)],
+                ast::TsLit::Tpl(t) => self.template_literals(t, depth),
                 _ => Vec::new(),
             },
             ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u)) => {
@@ -225,15 +224,21 @@ impl<'a> Compiler<'a> {
             }
             ast::TsType::TsTypeOperator(o) if o.op == ast::TsTypeOperatorOp::KeyOf => match self.ty(&o.type_ann) {
                 Ok(Ty::Obj(c)) if self.record_value(Ty::Obj(c)).is_none() => {
-                    let members = self.object_members(c, o.span).unwrap_or_default();
+                    let members = self.members_of(c, o.span).unwrap_or_default();
                     members.iter().map(|m| format!("s{}", m.name)).collect()
                 }
                 _ => Vec::new(),
             },
             ast::TsType::TsTypeRef(r) if r.type_params.is_none() && depth < 100 => match &r.type_name {
-                ast::TsEntityName::Ident(i) => self.aliases.get(&*i.sym).map_or(Vec::new(), |t| self.literals(&t.type_ann, depth + 1)),
+                ast::TsEntityName::Ident(i) => match self.param_literals(&i.sym) {
+                    known if !known.is_empty() => known,
+                    _ => self.aliases.get(&*i.sym).map_or(Vec::new(), |t| self.literals(&t.type_ann, depth + 1)),
+                },
                 _ => Vec::new(),
             },
+            ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::Ident(i), type_params: Some(p), .. }) if depth < 100 && !self.aliases.contains_key(&*i.sym) => {
+                self.made_literals(&i.sym, &p.params, depth + 1)
+            }
             _ => Vec::new(),
         }
     }

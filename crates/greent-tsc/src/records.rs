@@ -972,15 +972,18 @@ impl<'a> Compiler<'a> {
         Ok(all)
     }
 
+    /// The fields of `c`, a class or an object type.
+    pub(super) fn members_of(&self, c: usize, span: Span) -> R<Vec<Member>> {
+        if self.classes[c].object.is_some() {
+            return self.object_members(c, span);
+        }
+        let field = |(name, ty): (String, Ty)| Member { name, ty: if ty == Ty::Int { Ty::Num } else { ty }, literals: Vec::new() };
+        Ok(self.class_fields(c)?.into_iter().filter(|f| !f.0.starts_with('#')).map(field).collect())
+    }
+
     pub(super) fn made_type(&self, span: Span, name: &str, args: &[Box<ast::TsType>]) -> R<Ty> {
         let fields = |t: &ast::TsType| match self.ty(t)? {
-            Ty::Obj(c) if self.record_value(Ty::Obj(c)).is_none() => {
-                if self.classes[c].object.is_some() {
-                    return self.object_members(c, span);
-                }
-                let field = |(name, ty): (String, Ty)| Member { name, ty: if ty == Ty::Int { Ty::Num } else { ty }, literals: Vec::new() };
-                Ok(self.class_fields(c)?.into_iter().filter(|f| !f.0.starts_with('#')).map(field).collect())
-            }
+            Ty::Obj(c) if self.record_value(Ty::Obj(c)).is_none() => self.members_of(c, span),
             t => self.err(span, format!("`{name}` of {} is not supported yet", self.tn(t))),
         };
         match (name, args) {
@@ -1022,7 +1025,8 @@ impl<'a> Compiler<'a> {
         }
         let Ty::Obj(c) = of else { return self.err(t.span, "this type is not supported yet") };
         let names = self.literals(&t.index_type, 0);
-        let picked: Vec<Ty> = self.classes[c].fields.iter().filter(|f| names.is_empty() || names.contains(&format!("s{}", f.0))).map(|f| f.1).collect();
+        let fields = self.members_of(c, t.span)?;
+        let picked: Vec<Ty> = fields.iter().filter(|m| names.is_empty() || names.iter().any(|n| n[1..] == *m.name)).map(|m| m.ty).collect();
         if picked.is_empty() {
             return self.err(t.span, format!("`{}` has no such field", self.classes[c].shown));
         }

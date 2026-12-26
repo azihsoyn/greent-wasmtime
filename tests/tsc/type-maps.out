@@ -1,0 +1,26 @@
+1ann- { id: '1', name: 'ann', email: '-' }
+true none
+true undefined { name: true }
+3 { id: 2, name: 'bo', email: 'b@x' }
+2.5 xy
+red 1
+blue 3
+r1 b2
+3.5 s!
+DONE
+10
+text
+10
+circle,square
+5
+4
+30 11
+3
+GET
+[ '<id>', '<name>' ]
+n is 2
+true
+2 c
+3 a then
+root 1
+5

@@ -206,6 +206,10 @@ impl<'a> Compiler<'a> {
                             },
                         },
                         (name, Some(args)) if !known && !self.aliases.contains_key(name) && Self::makes_type(name, args.len()) => self.made_type(r.span, name, args),
+                        (name, Some(args)) if !known && !self.aliases.contains_key(name) => match self.picked_type(r.span, name, args)? {
+                            Some(t) => Ok(t),
+                            None => self.class_named(i, r.type_params.as_deref()).map(Ty::Obj),
+                        },
                         _ => self
                             .alias(i, r.type_params.as_deref())
                             .unwrap_or_else(|| self.class_named(i, r.type_params.as_deref()).map(Ty::Obj)),
@@ -247,6 +251,8 @@ impl<'a> Compiler<'a> {
             ast::TsType::TsTypeOperator(o) if o.op == ast::TsTypeOperatorOp::ReadOnly => self.ty(&o.type_ann),
             ast::TsType::TsTypeOperator(o) if o.op == ast::TsTypeOperatorOp::KeyOf => Ok(Ty::Str),
             ast::TsType::TsIndexedAccessType(t) => self.indexed_type(t),
+            ast::TsType::TsMappedType(t) => self.mapped_type(t),
+            ast::TsType::TsConditionalType(t) => self.conditional_type(t),
             ast::TsType::TsUnionOrIntersectionType(
                 ast::TsUnionOrIntersectionType::TsIntersectionType(t),
             ) => self.intersection(t),

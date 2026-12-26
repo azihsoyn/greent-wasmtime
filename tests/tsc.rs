@@ -1788,3 +1788,9 @@ fn json_typed_matches_node() {
 fn number_text_matches_node() {
     run("number-text");
 }
+
+/// Types that are computed from types: mapped and conditional ones.
+#[test]
+fn type_maps_match_node() {
+    run("type-maps");
+}
