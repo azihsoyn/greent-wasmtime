@@ -440,6 +440,33 @@ pub(super) struct Found {
     pub(super) names: Vec<String>,
     /// The name of each class that is a value, and the number for `names.rs`.
     pub(super) shown: Vec<(String, usize)>,
+    /// The same for functions of the program that make instances
+    /// (`captures.rs`), by where they start.
+    pub(super) bound: Vec<(u32, (String, usize))>,
+}
+
+/// The functions that `captures.rs` makes for classes that use variables of
+/// functions, and those classes.
+#[derive(Default)]
+struct Makers(Vec<(u32, String)>);
+
+impl Visit for Makers {
+    fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
+        if let (ast::Pat::Ident(i), Some(ast::Expr::Arrow(a))) = (&d.name, d.init.as_deref()) {
+            if i.id.sym.ends_with(super::captures::BOUND) {
+                let new = match &*a.body {
+                    ast::ArrowFunctionBody::Expr(e) => strip(e),
+                    _ => unreachable!("it is made with an expression"),
+                };
+                if let ast::Expr::New(ast::NewExpr { callee, .. }) = new {
+                    if let ast::Expr::Ident(c) = &**callee {
+                        self.0.push((a.span.lo.0, c.sym.trim_end_matches(MARK).to_string()));
+                    }
+                }
+            }
+        }
+        d.visit_children_with(self);
+    }
 }
 
 /// The functions that `library.ts` has for a program without such classes.
@@ -482,6 +509,8 @@ pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> Stri
         }
         fixed.extend(more);
     }
+    let mut bound = Makers::default();
+    files.iter().for_each(|f| f.visit_with(&mut bound));
     let mut values = Values { fixed, declared: declared.0, used: Vec::new(), constructor: false };
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut values));
     let mut used = values.used;
@@ -496,6 +525,11 @@ pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> Stri
         let name = c.ident.sym.to_string();
         let marked = format!("{name}{MARK}");
         files.iter_mut().flatten().for_each(|s| s.visit_mut_with(&mut Rename(&marked, &name)));
+    }
+    for (_, c) in &bound.0 {
+        if !used.contains(c) {
+            used.push(c.clone());
+        }
     }
     if used.is_empty() {
         return None;
@@ -593,7 +627,15 @@ pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> Stri
     // The classes that extend others first.
     let mut order: Vec<usize> = (0..used.len()).filter(|n| by_name.contains_key(&*used[*n])).collect();
     order.sort_by_key(|n| std::cmp::Reverse(line(&used[*n]).0.len()));
-    let of: String = order.iter().map(|n| format!("if (x instanceof $C{n}) return __class{n};\n")).collect();
+    // A class with variables of a function is not known by its instances.
+    let taken = |name: &str| super::captures::taken(&by_name[name].class);
+    let of: String = order
+        .iter()
+        .map(|n| match taken(&used[*n]) {
+            0 => format!("if (x instanceof $C{n}) return __class{n};\n"),
+            _ => format!("if (x instanceof $C{n}) throw new TypeError(\"`constructor` of a class that uses variables of a function is not supported yet\");\n"),
+        })
+        .collect();
     let known = |name: &str, test: &str| match used.iter().position(|u| u == name && !by_name.contains_key(name)) {
         Some(n) => format!("if ({test}) return __class{n};\n"),
         None => String::new(),
@@ -604,5 +646,11 @@ pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> Stri
     last += &known("Object", "typeof x === \"object\"");
     let of = if values.constructor { first + &of + &last } else { String::new() };
     let _ = writeln!(text, "function __classOf(x: any): any {{ {of} return undefined; }}");
-    Some(Found { text, names, shown: numbers })
+    let bound = bound.0.into_iter().map(|(at, c)| {
+        let n = used.iter().position(|u| *u == c).expect("it was added");
+        let (name, number) = &numbers[n];
+        (at, (name.clone(), number - taken(&c)))
+    });
+    let bound = bound.collect();
+    Some(Found { text, names, shown: numbers, bound })
 }

@@ -10,8 +10,9 @@
 //! ```
 //!
 //! A variable that changes, or that is declared after the class, is held in an
-//! object that all share. A class that is used as a value, and not only made
-//! and compared with, is left as it is, which is an error later.
+//! object that all share. A class that is used as a value is a function there
+//! that knows the variables, `(...a) => new A(k, ...a)`, to which
+//! `class_values.rs` gives the number of the class.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -19,7 +20,7 @@ use swc_common::Span;
 use swc_ecma_ast as ast;
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
-use super::nested::{direct, heads, Free, Global, Vars};
+use super::nested::{direct, heads, Free, Global, Rename, Vars};
 
 /// In the names of variables that classes use, which are unique.
 const MARK: &str = "%c";
@@ -344,6 +345,15 @@ impl VisitMut for Capture {
         }
         f.visit_mut_children_with(self);
     }
+    fn visit_mut_for_stmt(&mut self, f: &mut ast::ForStmt) {
+        // Each round has its own, which only changes in the body.
+        if let Some(ast::VarDeclOrExpr::VarDecl(v)) = &f.init {
+            if v.kind == ast::VarDeclKind::Let {
+                self.body(heads(&**v), &mut f.body);
+            }
+        }
+        f.visit_mut_children_with(self);
+    }
     fn visit_mut_for_in_stmt(&mut self, f: &mut ast::ForInStmt) {
         if let ast::ForHead::VarDecl(v) = &f.left {
             self.body(heads(&**v), &mut f.body);
@@ -403,6 +413,110 @@ impl Visit for Values<'_> {
     fn visit_ident(&mut self, i: &ast::Ident) {
         self.found |= *i.sym == *self.class;
     }
+}
+
+/// What the name of a class ends with where it is a function that knows the
+/// variables.
+pub(super) const BOUND: &str = "%bound";
+
+/// Replaces the uses that `Values` finds.
+struct Bind<'n>(&'n str, &'n str);
+
+impl Bind<'_> {
+    fn is(&self, e: &ast::Expr) -> bool {
+        matches!(e, ast::Expr::Ident(i) if *i.sym == *self.0)
+    }
+}
+
+impl VisitMut for Bind<'_> {
+    fn visit_mut_new_expr(&mut self, n: &mut ast::NewExpr) {
+        if !self.is(&n.callee) {
+            n.callee.visit_mut_with(self);
+        }
+        n.args.visit_mut_with(self);
+    }
+    fn visit_mut_bin_expr(&mut self, b: &mut ast::BinExpr) {
+        b.left.visit_mut_with(self);
+        if !(b.op == ast::BinaryOp::InstanceOf && self.is(&b.right)) {
+            b.right.visit_mut_with(self);
+        }
+    }
+    fn visit_mut_member_expr(&mut self, m: &mut ast::MemberExpr) {
+        if !(self.is(&m.obj) && matches!(m.prop, ast::MemberProp::Ident(_))) {
+            m.visit_mut_children_with(self);
+        }
+    }
+    fn visit_mut_prop(&mut self, p: &mut ast::Prop) {
+        if let ast::Prop::Shorthand(i) = p {
+            if *i.sym == *self.0 {
+                let key = ast::PropName::Ident(ast::IdentName::new(self.0.trim_end_matches(OWN).into(), i.span));
+                *p = ast::Prop::KeyValue(ast::KeyValueProp { key, value: Box::new(read(self.1, i.span)) });
+                return;
+            }
+        }
+        p.visit_mut_children_with(self);
+    }
+    fn visit_mut_class(&mut self, _: &mut ast::Class) {}
+    fn visit_mut_ident(&mut self, i: &mut ast::Ident) {
+        if *i.sym == *self.0 {
+            i.sym = self.1.into();
+        }
+    }
+}
+
+/// What the name of a class ends with while its uses are looked at.
+const OWN: &str = "%own";
+
+/// Declares class `name`, whose constructor has `params` parameters, as a
+/// function after it in `stmts`, for its uses as a value. `None` if one of
+/// those is in a class.
+fn bind(stmts: &mut Vec<ast::Stmt>, name: &str, with: &HashSet<String>, params: Option<usize>) -> Option<()> {
+    // A static method would need the variables, too.
+    if !with.is_empty() {
+        return None;
+    }
+    let (marked, bound) = (format!("{name}{OWN}"), format!("{name}{BOUND}"));
+    let mut out = stmts.clone();
+    // Locals can hide it.
+    out.iter_mut().for_each(|s| s.visit_mut_with(&mut Global(name, &marked)));
+    struct InClasses<'v, 'n>(&'v mut Values<'n>);
+    impl Visit for InClasses<'_, '_> {
+        fn visit_class(&mut self, c: &ast::Class) {
+            c.visit_with(self.0);
+        }
+    }
+    let mut values = Values { class: &marked, with, found: false };
+    out.iter().for_each(|s| s.visit_with(&mut InClasses(&mut values)));
+    if values.found {
+        return None;
+    }
+    out.iter_mut().filter(|s| !matches!(s, ast::Stmt::Decl(ast::Decl::Class(_)))).for_each(|s| s.visit_mut_with(&mut Bind(&marked, &bound)));
+    out.iter_mut().for_each(|s| s.visit_mut_with(&mut Rename(&marked, name)));
+    let at = out.iter().position(|s| matches!(s, ast::Stmt::Decl(ast::Decl::Class(c)) if *c.ident.sym == *name))?;
+    let ast::Stmt::Decl(ast::Decl::Class(c)) = &out[at] else { return None };
+    // Types and functions are known by where they start: these are places in
+    // the word `class` or `function`, where nothing else does.
+    let place = |n: u32| Span::new(c.class.span.lo + swc_common::BytePos(n), c.class.span.hi);
+    // `Give` adds the variables.
+    let mut args: Vec<ast::ExprOrSpread> = Vec::new();
+    let mut takes = Vec::new();
+    match params {
+        Some(n) => {
+            for i in 0..n {
+                takes.push(ast::Pat::Ident(ident(&format!("%a{i}"), place(2)).into()));
+                args.push(arg(read(&format!("%a{i}"), place(2))));
+            }
+        }
+        None => {
+            takes.push(ast::Pat::Rest(ast::RestPat { span: place(2), dot3_token: place(2), arg: Box::new(ast::Pat::Ident(ident("%a", place(2)).into())), type_ann: None }));
+            args.push(ast::ExprOrSpread { spread: Some(place(2)), expr: Box::new(read("%a", place(2))) });
+        }
+    }
+    let new = ast::Expr::New(ast::NewExpr { span: place(3), callee: Box::new(read(name, place(3))), args: Some(args), ..Default::default() });
+    let made = ast::ArrowExpr { span: place(1), params: takes, body: Box::new(ast::ArrowFunctionBody::Expr(Box::new(new))), ..Default::default() };
+    out.insert(at + 1, constant(&bound, ast::Expr::Arrow(made), place(3)));
+    *stmts = out;
+    Some(())
 }
 
 /// The method that `class.m(...)` calls.
@@ -511,6 +625,16 @@ pub(super) type Needs = HashMap<String, Vec<String>>;
 /// parameters, if it says so.
 fn takes(c: &ast::Class) -> Option<usize> {
     c.body.iter().find_map(|m| if let ast::ClassMember::Constructor(k) = m { Some(k.params.len()) } else { None })
+}
+
+/// How many variables the constructor of a class takes because of `give`.
+pub(super) fn taken(c: &ast::Class) -> usize {
+    let given = |p: &&ast::ParamOrTsParamProp| matches!(p, ast::ParamOrTsParamProp::Param(p) if matches!(&p.pat, ast::Pat::Ident(i) if i.id.sym.contains(MARK)));
+    c.body.iter().find_map(|m| if let ast::ClassMember::Constructor(k) = m { Some(k.params.iter().take_while(given).count()) } else { None }).unwrap_or(0)
+}
+
+fn has_rest(c: &ast::Class) -> bool {
+    c.body.iter().any(|m| matches!(m, ast::ClassMember::Constructor(k) if matches!(k.params.last(), Some(ast::ParamOrTsParamProp::Param(p)) if matches!(p.pat, ast::Pat::Rest(_)))))
 }
 
 /// Gives class `c` the variables `env`, of which its parent takes `up`. `None`
@@ -672,7 +796,7 @@ fn give(c: &ast::Class, env: &[String], up: &[String], parent: Option<usize>, wi
 
 /// Gives the classes declared in `stmts` the variables that they use, and says
 /// which (by their names in `stmts`). `needs` has those of the classes around.
-pub(super) fn close(stmts: &mut [ast::Stmt], needs: &Needs) -> Needs {
+pub(super) fn close(stmts: &mut Vec<ast::Stmt>, needs: &Needs) -> Needs {
     let classes: Vec<ast::ClassDecl> = stmts.iter().filter_map(|s| if let ast::Stmt::Decl(ast::Decl::Class(c)) = s { Some(c.clone()) } else { None }).collect();
     let mut env: HashMap<String, (BTreeSet<String>, HashSet<String>)> = HashMap::new();
     for c in &classes {
@@ -728,7 +852,15 @@ pub(super) fn close(stmts: &mut [ast::Stmt], needs: &Needs) -> Needs {
                 }
             }
             if others.found {
-                return Needs::new();
+                let class = &classes.iter().find(|c| *c.ident.sym == **name).expect("it is one of them").class;
+                let params = match (takes(class), &class.super_class) {
+                    _ if has_rest(class) => None,
+                    (None, None) => Some(0),
+                    (n, _) => n,
+                };
+                if bind(&mut out, name, &with[name], params).is_none() {
+                    return Needs::new();
+                }
             }
         }
         out.iter_mut().for_each(|s| s.visit_mut_with(&mut Give { class: name, with: &with[name], env: own }));
@@ -767,6 +899,6 @@ pub(super) fn close(stmts: &mut [ast::Stmt], needs: &Needs) -> Needs {
             }
         }
     }
-    stmts.clone_from_slice(&out);
+    *stmts = out;
     env
 }

@@ -6,6 +6,7 @@
 
 use std::collections::HashSet;
 
+use swc_common::Spanned;
 use swc_ecma_ast as ast;
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
@@ -466,6 +467,13 @@ impl VisitMut for Expressions {
         let name = if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i)) = &a.left { i.id.sym.to_string() } else { String::new() };
         self.stored(name, &mut a.right);
     }
+    fn visit_mut_new_expr(&mut self, n: &mut ast::NewExpr) {
+        n.visit_mut_children_with(self);
+        // `new (class { ... })()`
+        if let ast::Expr::Ident(i) = super::strip(&n.callee) {
+            *n.callee = ast::Expr::Ident(i.clone());
+        }
+    }
     fn visit_mut_key_value_prop(&mut self, p: &mut ast::KeyValueProp) {
         self.stored(super::objects::prop_name(&p.key).unwrap_or_default(), &mut p.value);
     }
@@ -473,6 +481,36 @@ impl VisitMut for Expressions {
     fn visit_mut_arrow_expr(&mut self, _: &mut ast::ArrowExpr) {}
     fn visit_mut_class(&mut self, _: &mut ast::Class) {}
     fn visit_mut_block_stmt(&mut self, _: &mut ast::BlockStmt) {}
+}
+
+/// Gives loops and `if` a block around a body that is one statement with a
+/// class in it, which then has a place to be declared.
+struct Blocks;
+
+impl VisitMut for Blocks {
+    fn visit_mut_stmt(&mut self, s: &mut ast::Stmt) {
+        s.visit_mut_children_with(self);
+        let bodies: Vec<&mut Box<ast::Stmt>> = match s {
+            ast::Stmt::For(f) => vec![&mut f.body],
+            ast::Stmt::ForOf(f) => vec![&mut f.body],
+            ast::Stmt::ForIn(f) => vec![&mut f.body],
+            ast::Stmt::While(w) => vec![&mut w.body],
+            ast::Stmt::DoWhile(w) => vec![&mut w.body],
+            ast::Stmt::If(i) => std::iter::once(&mut i.cons).chain(&mut i.alt).collect(),
+            _ => return,
+        };
+        for b in bodies {
+            let mut found = Expressions::default();
+            if !matches!(&**b, ast::Stmt::Block(_)) {
+                b.clone().visit_mut_with(&mut found);
+            }
+            if !found.classes.is_empty() {
+                let span = b.span();
+                let stmts = vec![std::mem::replace(&mut **b, ast::Stmt::Empty(ast::EmptyStmt { span }))];
+                **b = ast::Stmt::Block(ast::BlockStmt { span, stmts, ..Default::default() });
+            }
+        }
+    }
 }
 
 struct Lift {
@@ -691,6 +729,7 @@ pub(super) fn lift(m: &mut ast::Module, javascript: bool) -> Vec<(String, String
     }
     let mut lift = Lift { javascript, around: Vec::new(), lifted: Vec::new(), names: Vec::new(), needs: Default::default() };
     if javascript {
+        m.visit_mut_with(&mut Blocks);
         let mut body = Vec::new();
         for mut i in std::mem::take(&mut m.body) {
             let mut found = Expressions::default();

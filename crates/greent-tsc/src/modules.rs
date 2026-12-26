@@ -600,7 +600,14 @@ impl Joiner<'_> {
             }
             functions.0.insert(super::this::AROUND.lo.0, (String::new(), super::this::TAKES));
         }
-        let shown = |c: &str| renamed.iter().find(|(new, _)| new == c).map_or(c, |(_, old)| old).to_string();
+        let shown = |c: &str| {
+            // A class can get a new name more than once.
+            let mut at = c;
+            while let Some((_, old)) = renamed.iter().find(|(new, old)| new == at && old != at) {
+                at = old;
+            }
+            at.to_string()
+        };
         let found = super::class_values::replace(scripts, shown);
         let values = found.is_some();
         if let Some(found) = found {
@@ -613,6 +620,7 @@ impl Joiner<'_> {
                     functions.0.insert(v.decls[0].init.as_ref().expect("it has a value").span().lo.0, about);
                 }
             }
+            functions.0.extend(found.bound);
             scripts[0].append(&mut stmts);
         }
         let mut simpler = desugar::File::last();
