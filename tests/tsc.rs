@@ -525,6 +525,12 @@ fn iterator_helpers_match_node() {
     run("iterator-helpers");
 }
 
+/// Methods of arrays, strings and numbers with computed names.
+#[test]
+fn js_computed_methods_match_node() {
+    run_file("js-computed-methods", "js");
+}
+
 /// Classes as values.
 #[test]
 fn js_class_values_match_node() {

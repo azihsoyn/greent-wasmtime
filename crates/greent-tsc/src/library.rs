@@ -149,7 +149,7 @@ impl<'a> Compiler<'a> {
                 }
                 return Ok(ty);
             }
-            ("splice" | "toSpliced", 1..) if !spread => {
+            ("splice" | "toSpliced", 1..) if args.iter().take(2).all(|a| a.spread.is_none()) => {
                 let count = args.get(1).cloned().unwrap_or_else(|| arg(number(f64::INFINITY, c.span)));
                 let items = arg(array_lit(args.get(2..).unwrap_or(&[]), c.span));
                 return self.library_call(func, c.span, &format!("__array_{method}"), ty, vec![args[0].clone(), count, items], None);

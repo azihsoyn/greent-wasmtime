@@ -49,6 +49,8 @@ pub(super) struct Added {
     pub(super) taken: HashSet<u32>,
     /// Whether the names of methods can be computed.
     pub(super) by_name: bool,
+    /// Whether these can be methods of arrays, strings and numbers.
+    pub(super) on_values: bool,
     /// New functions, with the names that they show.
     pub(super) names: Vec<(String, String)>,
 }
@@ -85,7 +87,7 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     if let Some(f) = files.first_mut() {
         f.extend(shapes);
     }
-    Added { taken: plainer.this.at, by_name: types.infer.by_name, names }
+    Added { taken: plainer.this.at, by_name: types.infer.by_name, on_values: types.infer.on_values, names }
 }
 
 /// The names of the `var`s of `stmts`, a file of JavaScript, which are at its

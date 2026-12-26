@@ -124,6 +124,8 @@ struct Class {
 pub(super) struct Infer {
     /// Whether the name of a method of a class can be computed.
     pub(super) by_name: bool,
+    /// Whether such a method can be one of an array, a string or a number.
+    pub(super) on_values: bool,
     slots: HashMap<Slot, Set>,
     params: HashMap<u32, Vec<Param>>,
     classes: Vec<Class>,
@@ -1014,6 +1016,15 @@ impl Infer {
             let of = self.eval(&m.obj);
             let key = self.eval(&k.expr);
             self.named(&of, &key, true);
+            if key.bits & !(NUM | UNDEF) != 0 {
+                self.on_values |= of.bits & (STR | NUM | ARR | ANY) != 0;
+                // The method can store the arguments in an array.
+                self.escape(&of);
+                for a in c {
+                    let v = if a.spread.is_some() { just(ANY) } else { self.eval(&a.expr) };
+                    self.put(&of, &v);
+                }
+            }
             if of.class.is_some() || of.bits & ANY != 0 {
                 let all = self.classes.iter().flat_map(|c| c.methods.values()).copied().collect();
                 self.escape(&Set { fns: all, ..Set::default() });
