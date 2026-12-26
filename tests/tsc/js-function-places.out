@@ -1,0 +1,11 @@
+1,2,undefined;1,2,undefined;1,2,undefined; 4,3,undefined;4,3,undefined;4,3,undefined; undefined,undefined,undefined;undefined,undefined,undefined;undefined,undefined,undefined;
+5,8,undefined;5,8,undefined;5,8,undefined; 8,9,undefined;8,9,undefined;8,9,undefined; 4,NaN,undefined;4,NaN,undefined;4,NaN,undefined; [Function: f] { a: 5, b: 8 } [Function: g] { b: 9, a: 8 } [Function: h] { a: 4, b: NaN }
+undefined,8,undefined;undefined,8,undefined;undefined,8,undefined; false
+again,8,undefined;again,8,undefined;again,8,undefined; [ 'b', 'a' ]
+undefined,8,undefined;undefined,8,undefined;undefined,8,undefined; true [Function: f] { b: 8, a: undefined }
+103 111 undefined x,9,undefined;x,9,undefined;x,9,undefined; 14
+last k3
+5 10 e 5 e
+4 8
+{ a: 2, c: 13 } { b: 2, a: 2, c: 13 } 2 13
+f 0 h

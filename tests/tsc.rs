@@ -1686,3 +1686,10 @@ fn wait_async_gives_promises() {
     run_file("js-wait-async", "mjs");
     run("wait-async-threads");
 }
+
+/// Properties of functions, whose places are remembered by their names.
+#[test]
+fn js_function_places_match_node() {
+    run_file("js-function-places", "js");
+    run_file("js-function-places-2", "js");
+}

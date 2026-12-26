@@ -837,6 +837,25 @@ impl<'a> Compiler<'a> {
             let get = if name == "get.name" { "call $v_fname" } else { "call $v_flength\nf64.convert_i32_s\nstruct.new $Num" };
             func.emit(&format!("local.get $p_x\ncall $is_fn\nif\nlocal.get $p_x\n{get}\nreturn\nend"));
         }
+        if let (Some(p), true) = (place.filter(|p| !matches!(*p, "length" | "name")), self.decls.contains_key("__ownOf")) {
+            // A property that the program gave a function.
+            let (unknown, scopes) = (self.unknown(), func.scopes.len());
+            func.emit("local.get $p_x\nref.test (ref $CL)\nif");
+            func.scopes.push(Default::default());
+            func.emit("local.get $p_x");
+            let key = arg(ast::Expr::Lit(ast::Lit::Str(ast::Str { span: DUMMY_SP, value: p.into(), raw: None })));
+            if n == 0 {
+                self.library_call(&mut func, DUMMY_SP, "__ownNear", unknown, vec![key, near(p)], None)?;
+                func.emit("local.tee $own\nref.test (ref $Und)\ni32.eqz\nif\nlocal.get $own\nreturn\nend");
+                func.raw_locals.push(("$own".into(), "eqref".into()));
+            } else {
+                let v = self.piece_arg(&mut func, 0, unknown)?;
+                self.library_call(&mut func, DUMMY_SP, "__ownPutNear", unknown, vec![key, near(p), arg(ident(&v))], None)?;
+                func.emit("if\nglobal.get $undef\nreturn\nend");
+            }
+            func.scopes.truncate(scopes);
+            func.emit("end");
+        }
         if !has.is_empty() || !fields.is_empty() || !without.is_empty() || !values.is_empty() || !accessors.is_empty() || !tables.is_empty() || !held.is_empty() {
             // The classes that have it come first: `$o_id` has to go through
             // all, or ask the runtime.
@@ -1097,6 +1116,9 @@ impl<'a> Compiler<'a> {
                 self.piece_return(func, ty)?;
             } else {
                 let v = self.piece_arg(func, 0, value)?;
+                self.expr(func, &ident("%o"))?;
+                self.accessor(func, DUMMY_SP, Ty::Obj(c), "__putNear", vec![key.clone(), near(p), arg(ident(&v))])?;
+                func.emit("if\nglobal.get $undef\nreturn\nend");
                 self.expr(func, &ident("%o"))?;
                 let ty = self.accessor(func, DUMMY_SP, Ty::Obj(c), "__put", vec![key, arg(ident(&v))])?;
                 self.piece_return(func, ty)?;

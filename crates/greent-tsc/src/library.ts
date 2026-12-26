@@ -1495,6 +1495,18 @@ function __constructorOf(x: unknown): any {
 //%q   const t = __ownOf(f);
 //%q   if (t !== null) t.__put(key, v);
 //%q }
+//%q // The same for a name in the program, with its number; undefined or false if
+//%q // the property has to be looked for in another way.
+//%q function __ownNear(f: unknown, key: string, name: number): unknown {
+//%q   const own = __ownOf(f);
+//%q   if (own === null) return undefined;
+//%z   if (own.__under !== undefined || own.__special) return undefined;
+//%q   return own.__getNear(key, name);
+//%q }
+//%q function __ownPutNear(f: unknown, key: string, name: number, v: unknown): boolean {
+//%q   const own = __ownOf(f);
+//%q   return own !== null && own.__putNear(key, name, v);
+//%q }
 function __functionLength(f: unknown): number { return __fnLength(f); }
 
 // What the function that is called next has as `this`; see `this.rs`.
@@ -3016,6 +3028,30 @@ class __Record<V> {
     if (e < 0) return undefined;
     __near[name] = e;
     return map.__items[e];
+  }
+  // Stores in what is there, with the number of its name; false if there is
+  // none, or if it is not a plain value.
+  __putNear(key: string, name: number, value: V): boolean {
+    //%p if (this.__special) return false;
+    const map = this.__map, at = __near[name];
+    if (map === null) {
+      const names = this.__names;
+      if (at < names.length && names[at] === key) { this.__items[at] = value; return true; }
+      const i = this.__at(key);
+      if (i < 0) return false;
+      __near[name] = i;
+      this.__items[i] = value;
+      return true;
+    }
+    const table = map.__table;
+    let e = at | 0;
+    if (!(at < table.used && table.hashes[at] >= 0 && table.keys[at] === key)) {
+      e = table.find(key, __hash(key)) | 0;
+      if (e < 0) return false;
+      __near[name] = e;
+    }
+    map.__items[e] = value;
+    return true;
   }
   __put(key: string, value: V): V {
     //%p const d = this.__defined(key);
