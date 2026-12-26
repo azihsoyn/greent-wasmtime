@@ -2678,6 +2678,20 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// Whether `e` is an int32, or a sum of int32s: with the low 32 bits of
+    /// each step, the result has the same low 32 bits.
+    fn int_sum(&self, func: &Func, e: &ast::Expr) -> bool {
+        match strip(e) {
+            ast::Expr::Bin(b) if matches!(b.op, ast::BinaryOp::Add | ast::BinaryOp::Sub) => self.int_sum(func, &b.left) && self.int_sum(func, &b.right),
+            ast::Expr::Ident(i) => matches!(func.binding(&i.sym), Some((_, Ty::Int, Slot::Local(_) | Slot::Param(_)))),
+            // `__I8`, `__I16` and `__I32` of the library.
+            ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Computed(_), .. }) => {
+                matches!(strip(obj), ast::Expr::Ident(i) if matches!(func.binding(&i.sym), Some((_, Ty::Arr(0..=2), _))))
+            }
+            e => self.is_int32(func, e),
+        }
+    }
+
     /// `e` converted with ToInt32, as an i32 on the stack.
     fn operand32(&mut self, func: &mut Func, e: &ast::Expr) -> R<()> {
         if let Some(v) = self.const_value(func, e) {
@@ -2689,6 +2703,12 @@ impl<'a> Compiler<'a> {
                 self.operand32(func, &b.left)?;
                 self.operand32(func, &b.right)?;
                 func.emit(bit_op(b.op));
+                Ok(())
+            }
+            ast::Expr::Bin(b) if self.int_sum(func, e) => {
+                self.operand32(func, &b.left)?;
+                self.operand32(func, &b.right)?;
+                func.emit(if b.op == ast::BinaryOp::Add { "i32.add" } else { "i32.sub" });
                 Ok(())
             }
             ast::Expr::Unary(u) if u.op == ast::UnaryOp::Tilde && (!self.has_bigints(func) || self.only_numbers(func, e)) => {

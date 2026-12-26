@@ -2,6 +2,7 @@
 //! arrays needs the compiler: `new Array(n)`, spreads, `push` and `pop`.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 
 use swc_common::{Span, Spanned};
 use swc_ecma_ast as ast;
@@ -330,8 +331,19 @@ impl<'a> Compiler<'a> {
             }
         }
         if unions {
-            let object = "(if (ref.test (ref $O) (local.get $v)) (then (return (call $hash_obj (ref.cast (ref $O) (local.get $v))))))";
-            out.push_str(&HASH_ANY.replace("OBJECT", &(self.hash_bigint() + if self.spec.identity { object } else { "" })).replace("ARRAYS", &arrays));
+            let mut objects = self.hash_bigint();
+            if self.spec.identity {
+                // Whether a value is of a class that nothing extends compares
+                // two numbers; whether it is a `$O` is a call into the runtime.
+                const MOST: usize = 12;
+                let last = (0..self.classes.len()).filter(|&c| self.classes.iter().all(|k| k.parent != Some(c)));
+                for c in last.filter(|&c| !self.classes[c].name.starts_with("__") && Some(c) != self.bigint_class()).take(MOST) {
+                    let c = self.cname(c);
+                    let _ = writeln!(objects, "(if (ref.test (ref ${c}) (local.get $v)) (then (return (call $hash_obj (ref.cast (ref ${c}) (local.get $v))))))");
+                }
+                objects += "(block $no (result anyref) (return (call $hash_obj (br_on_cast_fail $no anyref (ref $O) (local.get $v)))))\ndrop\n";
+            }
+            out.push_str(&HASH_ANY.replace("OBJECT", &objects).replace("ARRAYS", &arrays));
         }
         out
     }

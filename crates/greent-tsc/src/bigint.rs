@@ -216,7 +216,7 @@ impl Compiler<'_> {
         let is = |v: &str| format!("(ref.test (ref ${class}) (local.get {v}))");
         let of = |v: &str| format!("(ref.cast (ref ${class}) (local.get {v}))");
         let (last, more) = if name == "$u_eq" {
-            ("  (ref.eq ", format!("  (if (i32.and {} {}) (then (return (call $f___bigSame {} {}))))\n", is("$a"), is("$b"), of("$a"), of("$b")))
+            ("  (i32.const 0))", format!("  (if (i32.and {} {}) (then (return (call $f___bigSame {} {}))))\n", is("$a"), is("$b"), of("$a"), of("$b")))
         } else {
             ("  (i32.const 1))", format!("  (if {} (then (return (f64.ne (struct.get ${class} {at} {}) (f64.const 0)))))\n", is("$v"), of("$v")))
         };

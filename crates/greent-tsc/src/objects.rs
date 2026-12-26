@@ -596,7 +596,7 @@ impl<'a> Compiler<'a> {
             out.push_str("\n(local $id i32)\n");
             let ids = self.implementers(c);
             if let Access::Is(_) = a {
-                out.push_str("local.get $o\nref.test (ref $O)\ni32.eqz\nif\ni32.const 0\nreturn\nend\nlocal.get $o\nref.cast (ref $O)\nstruct.get $O 0");
+                out.push_str("block $is (result (ref $O))\nlocal.get $o\nbr_on_cast $is anyref (ref $O)\ndrop\ni32.const 0\nreturn\nend\nstruct.get $O 0");
                 let _ = writeln!(out, "{}\nlocal.set $id\ni32.const 0", self.class_number());
                 for id in ids {
                     let _ = writeln!(out, "local.get $id\ni32.const {id}\ni32.eq\ni32.or");
