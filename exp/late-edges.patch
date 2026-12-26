@@ -1,0 +1,131 @@
+diff --git a/cranelift/codegen/src/machinst/blockorder.rs b/cranelift/codegen/src/machinst/blockorder.rs
+index e10b3d7e..cd161cc4 100644
+--- a/cranelift/codegen/src/machinst/blockorder.rs
++++ b/cranelift/codegen/src/machinst/blockorder.rs
+@@ -89,6 +89,9 @@ pub struct BlockLoweringOrder {
+     /// which is used by VCode emission to sink the blocks at the last
+     /// moment (when we actually emit bytes into the MachBuffer).
+     cold_blocks: FxHashSet<BlockIndex>,
++    /// greent patch: critical edges that may be emitted after the other blocks,
++    /// each with the level of `GREENT_CRANELIFT_LATE_EDGES` that does so.
++    late_edges: FxHashMap<BlockIndex, u8>,
+     /// Lowered blocks that are indirect branch targets.
+     indirect_branch_targets: FxHashSet<BlockIndex>,
+ }
+@@ -256,6 +259,7 @@ impl BlockLoweringOrder {
+         let mut lowered_succ_indices = Vec::new();
+         let mut cold_blocks = FxHashSet::default();
+         let mut indirect_branch_targets = FxHashSet::default();
++        let mut late_edges = FxHashMap::default();
+         let lowered_succ_ranges =
+             Vec::from_iter(lowered_order.iter().enumerate().map(|(ix, lb)| {
+                 let bindex = BlockIndex::new(ix);
+@@ -290,6 +294,20 @@ impl BlockLoweringOrder {
+                         let succ_index = lb_to_bindex[&LoweredBlock::Orig { block: succ }];
+                         lowered_succ_indices.push(succ_index);
+ 
++                        // greent patch: see `late_edges`.
++                        let inner = loop_analysis.innermost_loop(pred);
++                        let returns = f.layout.last_inst(succ).is_some_and(|last| {
++                            f.dfg.insts[last].opcode().is_return()
++                                && f.layout.block_insts(succ).take(5).count() < 5
++                        });
++                        if returns {
++                            late_edges.insert(bindex, 1);
++                        } else if inner.is_none_or(|lp| !loop_analysis.is_in_loop(succ, lp)) {
++                            late_edges.insert(bindex, 2);
++                        } else if loop_analysis.is_loop_header(succ).is_none() {
++                            late_edges.insert(bindex, 3);
++                        }
++
+                         // Edges inherit indirect branch and cold block metadata
+                         // from their successor and predecessor.
+ 
+@@ -314,6 +332,7 @@ impl BlockLoweringOrder {
+             lowered_succ_ranges,
+             blockindex_by_block,
+             cold_blocks,
++            late_edges,
+             indirect_branch_targets,
+         };
+ 
+@@ -421,6 +440,11 @@ impl BlockLoweringOrder {
+         (*opt_inst, &self.lowered_succ_indices[range.clone()])
+     }
+ 
++    /// greent patch: the level at which this critical edge is emitted late.
++    pub fn late_edge(&self, block: BlockIndex) -> Option<u8> {
++        self.late_edges.get(&block).copied()
++    }
++
+     /// Determine whether the given lowered-block index is cold.
+     pub fn is_cold(&self, block: BlockIndex) -> bool {
+         self.cold_blocks.contains(&block)
+diff --git a/cranelift/codegen/src/machinst/vcode.rs b/cranelift/codegen/src/machinst/vcode.rs
+index 7d42395e..a4d8c3ea 100644
+--- a/cranelift/codegen/src/machinst/vcode.rs
++++ b/cranelift/codegen/src/machinst/vcode.rs
+@@ -207,6 +207,23 @@ pub struct VCode<I: VCodeInst> {
+     log2_min_function_alignment: u8,
+ }
+ 
++/// greent patch: which critical edges are emitted after the other blocks
++/// (`GREENT_CRANELIFT_LATE_EDGES`): 1 for those to a short block that returns,
++/// 2 for those outside of loops too, and 3 for all but back edges.
++#[cfg(feature = "std")]
++fn late_edges_level() -> u8 {
++    static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let level = std::env::var("GREENT_CRANELIFT_LATE_EDGES").ok();
++        level.and_then(|v| v.parse().ok()).unwrap_or(0)
++    })
++}
++
++#[cfg(not(feature = "std"))]
++fn late_edges_level() -> u8 {
++    0
++}
++
+ /// greent patch (off with `GREENT_CRANELIFT_SHORT_JUMPS=0`): whether to use the
+ /// short form of near branches.
+ #[cfg(feature = "std")]
+@@ -1086,8 +1103,6 @@ impl<I: VCodeInst> VCode<I> {
+                 final_order.push(block);
+             }
+         }
+-        final_order.extend(cold_blocks.clone());
+-
+         // Compute/save info we need for the prologue: clobbers and
+         // number of spillslots.
+         //
+@@ -1134,7 +1149,29 @@ impl<I: VCodeInst> VCode<I> {
+ 
+         let is_forward_edge_cfi_enabled = self.abi.is_forward_edge_cfi_enabled();
+         let mut threaded = self.threaded_dispatch_copies(regalloc, &ra_edits_per_block);
+-        let hot = final_order.len() - cold_blocks.len();
++        // greent patch: the moves of a critical edge that does not fall through to
++        // its successor are out of the way of the edge's other side.
++        let level = late_edges_level();
++        let mut hot_blocks: SmallVec<[BlockIndex; 16]> = smallvec![];
++        let mut late: SmallVec<[BlockIndex; 16]> = smallvec![];
++        for (i, &block) in final_order.iter().enumerate() {
++            let moves = self.block_ranges.get(block.index()).len() > 1
++                || ra_edits_per_block[block.index()] > 0;
++            let next = final_order.get(i + 1);
++            if moves
++                && self.block_order.late_edge(block).is_some_and(|l| l <= level)
++                && next.is_some_and(|n| !self.block_order.succ_indices(block).1.contains(n))
++                && self.debug_value_labels.is_empty()
++            {
++                late.push(block);
++            } else {
++                hot_blocks.push(block);
++            }
++        }
++        let hot = hot_blocks.len();
++        final_order = hot_blocks;
++        final_order.extend(late);
++        final_order.extend(cold_blocks.iter().copied());
+         self.rotate_loops(&mut final_order[..hot], &ra_edits_per_block, &threaded.jumps);
+         // greent patch: `MachBuffer::tighten` moves code, so not with value labels,
+         // which keep offsets of their own.
