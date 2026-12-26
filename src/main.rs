@@ -13,7 +13,7 @@ mod component;
 mod serve;
 
 use greent_wasi::WasiCtxBuilder;
-use greent_wasmtime::embed::{DEFAULT_TICK, ExecutorKind, Options, Program};
+use greent_wasmtime::embed::{DEFAULT_TICK, ExecutorKind, GuestFile, KnownFile, Options, Program};
 use greent_wasmtime::runtime;
 #[cfg(feature = "tsc")]
 use greent_wasmtime::typed_ts;
@@ -422,53 +422,73 @@ fn lower_priority() {
 /// The guest's module, and the file it is from if that is not `path`. That of
 /// a program in TypeScript or JavaScript is compiled from it; if greent-tsc
 /// cannot do that, the module is QuickJS.
-fn read_guest(path: &str, options: &Options) -> wasmtime::Result<(Vec<u8>, Option<String>)> {
-    let read = |path: &str| greent_wasmtime::embed::read_file(path.as_ref()).map_err(|e| wasmtime::Error::msg(format!("cannot read {path}: {e}")));
+fn read_guest(path: &str, options: &Options) -> wasmtime::Result<(GuestFile, Option<String>)> {
+    let read = |path: &str| {
+        GuestFile::read(path.as_ref(), options.cache).map_err(|e| wasmtime::Error::msg(format!("cannot read {path}: {e}")))
+    };
     #[cfg(feature = "tsc")]
     if typed_ts::is_source(path) {
         let error = match typed_ts::compile(path, options.cache) {
-            Ok(wasm) => return Ok((wasm, None)),
+            Ok(wasm) => return Ok((GuestFile::compiled(wasm), None)),
             Err(e) => e,
         };
         let Ok(quickjs) = std::env::var(QUICKJS_ENV) else { return Err(wasmtime::Error::msg(error)) };
         eprintln!("greent: {error}\ngreent: running it with {quickjs}, much more slowly");
         return Ok((read(&quickjs)?, Some(quickjs)));
     }
-    let _ = options;
     Ok((read(path)?, None))
 }
 
-fn typed_source(path: &str) -> bool {
+/// The program at `args.path` if the file has not changed since a run
+/// remembered it and the cache has its code. A component runs here and ends
+/// the process.
+fn known_guest(args: &Args, options: &Options) -> wasmtime::Result<Option<Program>> {
+    if !options.cache {
+        return Ok(None);
+    }
     #[cfg(feature = "tsc")]
-    return typed_ts::is_source(path);
-    #[cfg(not(feature = "tsc"))]
-    return { let _ = path; false };
+    if typed_ts::is_source(&args.path) {
+        return Ok(None);
+    }
+    let Some(file) = KnownFile::find(args.path.as_ref()) else { return Ok(None) };
+    if file.note == 0 {
+        // An option for components only is an error, which `new_guest` gives.
+        return Ok(args.component_only.is_none().then(|| Program::from_known(options, &file)).flatten());
+    }
+    #[cfg(feature = "components")]
+    if !args.tcplisten
+        && let Some(code) = component::run_known(&file, &args.component)?
+    {
+        std::process::exit(code);
+    }
+    Ok(None)
 }
 
 /// The program at `args.path`, and the file it is from as `read_guest` gives
 /// it. A component runs here and ends the process.
-fn compile_guest(args: &mut Args, options: &Options) -> wasmtime::Result<(Program, Option<String>)> {
+fn new_guest(args: &Args, options: &Options) -> wasmtime::Result<(Program, Option<String>)> {
     let (source, from) = read_guest(&args.path, options)?;
-    args.wasi.args(from.iter().chain([&args.path]).chain(&args.rest).cloned());
     #[cfg(feature = "components")]
     {
         // A binary is returned as it is; only text is parsed here.
-        let binary = wat::parse_bytes(&source)?;
+        let binary = wat::parse_bytes(&source.bytes)?;
         if wasmparser::Parser::is_component(&binary) {
             if args.tcplisten {
                 return Err(usage_error("--tcplisten is not supported for components"));
             }
-            std::process::exit(component::run(&binary, &args.component)?);
+            std::process::exit(component::run(&binary, &source, &args.component)?);
         }
     }
     #[cfg(not(feature = "components"))]
-    if wasmparser::Parser::is_component(&source) {
+    if wasmparser::Parser::is_component(&source.bytes) {
         return Err(wasmtime::Error::msg("this greent was built without the `components` feature"));
     }
     if let Some(option) = args.component_only {
         return Err(usage_error(format!("{option} is supported only for components")));
     }
-    Ok((Program::new(options, &source)?, from))
+    let program = Program::new(options, &source.bytes)?;
+    source.remember(&source.bytes, 0);
+    Ok((program, from))
 }
 
 fn main() -> wasmtime::Result<()> {
@@ -483,7 +503,7 @@ fn main() -> wasmtime::Result<()> {
         lower_priority();
         wait_for_run();
         let options = Options::from_env()?;
-        return Program::tier_up(&options, &read_guest(&path, &options)?.0);
+        return Program::tier_up(&options, &read_guest(&path, &options)?.0.bytes);
     }
     let Some(mut args) = parse_args()? else { return Ok(()) };
     raise_fd_limit();
@@ -494,19 +514,11 @@ fn main() -> wasmtime::Result<()> {
     if let Some(n) = args.max_threads {
         options.tuning.max_threads = n;
     }
-    #[cfg(unix)]
-    let known = (!typed_source(&args.path) && args.component_only.is_none())
-        .then(|| Program::from_file(&options, args.path.as_ref()))
-        .flatten();
-    #[cfg(not(unix))]
-    let known = None;
-    let (program, from) = match known {
-        Some(program) => {
-            args.wasi.args([&args.path].into_iter().chain(&args.rest).cloned());
-            (program, None)
-        }
-        None => compile_guest(&mut args, &options)?,
+    let (program, from) = match known_guest(&args, &options)? {
+        Some(program) => (program, None),
+        None => new_guest(&args, &options)?,
     };
+    args.wasi.args(from.iter().chain([&args.path]).chain(&args.rest).cloned());
     if program.tier_pending() {
         tier_up(from.as_ref().unwrap_or(&args.path));
     }
