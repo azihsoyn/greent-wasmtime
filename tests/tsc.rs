@@ -1764,3 +1764,15 @@ fn js_gaps_9_match_node() {
 fn change_case_matches_node() {
     run("change-case");
 }
+
+/// Strings as keys, of which a joined one keeps its hash.
+#[test]
+fn string_hashes_match_node() {
+    run("string-hashes");
+}
+
+/// Threads that join, hash and compare the same strings at the same time.
+#[test]
+fn string_hashes_between_threads() {
+    run("string-hashes-threads");
+}
