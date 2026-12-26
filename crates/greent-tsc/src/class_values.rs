@@ -869,6 +869,7 @@ pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> Stri
         // The fields that a class may have of its own as the program runs.
         let mut may: HashMap<String, String> = HashMap::new();
         let mut sets = String::new();
+        let mut set = HashSet::new();
         for (far, c) in line.into_iter().enumerate() {
             let flags: HashSet<String> = c.class.body.iter().filter_map(is_static).filter_map(|n| n.strip_prefix(OWN).map(str::to_string)).collect();
             for m in &c.class.body {
@@ -881,6 +882,10 @@ pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> Stri
                 if plain && far == 0 && matches!(m, ast::ClassMember::ClassProp(_)) {
                     let own = if flags.contains(&key) { format!(" $C{n}.{OWN}{key} = true;") } else { String::new() };
                     let _ = write!(sets, " case \"{key}\": $C{n}.{key} = v;{own} return true;");
+                }
+                if setter && plain && set.insert(key.clone()) {
+                    names.push(c.ident.sym.to_string());
+                    let _ = write!(sets, " case \"{key}\": $C{}.{key} = v; return true;", names.len() - 1);
                 }
                 if flags.contains(&key) && !seen.contains(&key) {
                     names.push(c.ident.sym.to_string());

@@ -177,6 +177,13 @@ impl VisitMut for Accessors {
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
         let name = self.name.take();
         e.visit_mut_children_with(self);
+        if let ast::Expr::Call(c) = e {
+            if matches!(on_object(c), Some("defineProperty" | "defineProperties")) {
+                if let Some(ast::ExprOrSpread { spread: None, expr }) = c.args.first_mut() {
+                    in_table(expr);
+                }
+            }
+        }
         let ast::Expr::Object(o) = e else { return };
         let mut open = super::this::grows(o, name.and_then(|n| self.stored.get(&n)));
         let mut has = false;
@@ -209,6 +216,31 @@ impl VisitMut for Accessors {
     }
 }
 
+/// An object literal whose methods use `this` has a type of its own. Where
+/// properties are defined later, `Object.assign({}, literal)` makes a table.
+fn in_table(e: &mut ast::Expr) {
+    let ast::Expr::Object(o) = e else { return };
+    let takes = |p: &ast::PropOrSpread| match p {
+        ast::PropOrSpread::Prop(p) => match &**p {
+            ast::Prop::Method(m) => super::this::takes(&m.function),
+            ast::Prop::KeyValue(kv) => matches!(super::strip(&kv.value), ast::Expr::Fn(f) if super::this::takes(&f.function)),
+            _ => false,
+        },
+        _ => false,
+    };
+    if !o.props.iter().any(takes) {
+        return;
+    }
+    let span = o.span;
+    let prop = ast::MemberProp::Ident(ast::IdentName::new("assign".into(), span));
+    let f = ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(ident("Object", span)), prop });
+    // The inference knows them by where they start: this is the last brace.
+    let end = Span::new(span.hi - swc_common::BytePos(1), span.hi);
+    let empty = ast::Expr::Object(ast::ObjectLit { span: end, props: Vec::new() });
+    let args = vec![arg(empty), arg(std::mem::replace(e, ast::Expr::Invalid(ast::Invalid { span })))];
+    *e = ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(f)), args, ..Default::default() });
+}
+
 fn in_steps(o: &ast::ObjectLit) -> ast::Expr {
     let on = |f: &str, args: Vec<ast::Expr>, span: Span| {
         let prop = ast::MemberProp::Ident(ast::IdentName::new(f.into(), span));
@@ -223,7 +255,11 @@ fn in_steps(o: &ast::ObjectLit) -> ast::Expr {
     let close = |made: &mut Option<ast::Expr>, plain: &mut Vec<ast::PropOrSpread>| {
         let props = std::mem::take(plain);
         *made = Some(match made.take() {
-            None => literal(props, o.span),
+            None => {
+                let mut first = literal(props, o.span);
+                in_table(&mut first);
+                first
+            }
             Some(m) if props.is_empty() => m,
             Some(m) => {
                 let span = props[0].span();

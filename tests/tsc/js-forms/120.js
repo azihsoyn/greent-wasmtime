@@ -1,0 +1,1 @@
+const base = { greet() { return "hi " + this.who; }, get up() { return this.who.toUpperCase(); } }; const o = { who: "o" }; Object.setPrototypeOf(o, base); console.log(o.greet(), o.up); const p = Object.create(base); p.who = "p"; console.log(p.greet(), p.up);

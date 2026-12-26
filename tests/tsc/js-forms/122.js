@@ -1,0 +1,1 @@
+const base = Object.defineProperty(Object.assign({}, { greet() { return "hi " + this.who; } }), "up", { get() { return this.who.toUpperCase(); } }); const o = { who: "o" }; Object.setPrototypeOf(o, base); console.log(o.greet(), o.up);

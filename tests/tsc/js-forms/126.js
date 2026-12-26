@@ -1,0 +1,1 @@
+const o = { n: 1, inc() { this.n++; return this.extra; }, get twice() { return this.n * 2; }, set twice(v) { this.n = v / 2; } }; o.extra = "e"; console.log(o.inc(), o.twice); o.twice = 10; console.log(o.n, Object.keys(o));

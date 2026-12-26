@@ -1,0 +1,1 @@
+const g = () => 2; g.who = "g"; Object.defineProperty(g, "v", { get() { return this.who + "?"; }, set(x) { this.who = x; }, enumerable: true, configurable: true }); const fs = [g]; for (const x of fs) { x.v = "new"; console.log(x.v, x.who); }
