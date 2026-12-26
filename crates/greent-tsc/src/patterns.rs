@@ -99,13 +99,18 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// The class of a match or of its `indices`.
+    fn match_class(&self, ty: Ty) -> Option<usize> {
+        self.library_class(ty, "RegExpMatchArray").or_else(|| self.library_class(ty, "RegExpIndicesArray"))
+    }
+
     pub(super) fn is_match(&self, ty: Ty) -> bool {
-        self.library_class(ty, "RegExpMatchArray").is_some()
+        self.match_class(ty).is_some()
     }
 
     /// The array of the groups of the match on the stack; other types stay.
     pub(super) fn match_items(&self, func: &mut Func, ty: Ty) -> Ty {
-        let Some(c) = self.library_class(ty, "RegExpMatchArray") else { return ty };
+        let Some(c) = self.match_class(ty) else { return ty };
         let (i, items) = self.field(c, "items").expect("just checked");
         func.emit(&self.get_field(c, i));
         items

@@ -1211,3 +1211,10 @@ fn js_regexp_properties_matches_node() {
 fn js_array_like_matches_node() {
     run_file("js-array-like", "js");
 }
+
+/// The flag `d` of regular expressions.
+#[test]
+fn regexp_indices_matches_node() {
+    run("regexp-indices");
+    run_file("js-regexp-indices", "js");
+}

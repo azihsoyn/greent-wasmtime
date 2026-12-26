@@ -1371,9 +1371,10 @@ impl<'a> Compiler<'a> {
             let ty = self.member(func, &of);
             func.scopes.pop();
             let ty = ty?;
-            if matches!(ty, Ty::Union(_)) && missing == Missing::Trap {
-                self.take(func, Ty::Str);
-                return Ok(Ty::Str);
+            if let (Ty::Union(u), Missing::Trap) = (ty, missing) {
+                let there = self.union_of(self.members(u).into_iter().filter(|t| *t != Ty::Undef).collect());
+                self.take(func, there);
+                return Ok(there);
             }
             return Ok(ty);
         }

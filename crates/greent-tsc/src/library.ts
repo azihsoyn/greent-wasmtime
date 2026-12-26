@@ -2473,10 +2473,20 @@ class __Inspector {
         out.push("input: " + this.value(__valueAt(x, 2), level + 1));
         const named = __valueAt(x, 3);
         out.push("groups: " + (named === undefined ? "" : "[Object: null prototype] ") + this.value(named, level + 1));
+        //%i if (__valueAt(x, 4) !== undefined) out.push("indices: " + this.value(__valueAt(x, 4), level + 1));
       }
       this.indent -= 2;
       return this.joined(out, out.length, "", "[", "]", level);
     }
+    //%i if (name === "RegExpIndicesArray") {
+    //%i   const items = __valueAt(x, 0), named = __valueAt(x, 1);
+    //%i   if (level > this.most) return "[Array]";
+    //%i   this.indent += 2;
+    //%i   for (let i = 0; i < __size(items); i++) out.push(this.value(__valueAt(items, i), level + 1));
+    //%i   out.push("groups: " + (named === undefined ? "" : "[Object: null prototype] ") + this.value(named, level + 1));
+    //%i   this.indent -= 2;
+    //%i   return this.joined(out, out.length, "", "[", "]", level);
+    //%i }
     const all = __ownItems(x);
     if (all !== x) {
       const n = __size(all);
@@ -3415,7 +3425,7 @@ function __property(x: unknown, key: string): unknown {
   if (name !== "__Record") {
     if (key === "length" || __isIndex(key)) {
       // A match, or a typed array.
-      const items = name === "RegExpMatchArray" ? __fieldOf(x, "items") : __ownItems(x);
+      const items = name === "RegExpMatchArray" || name === "RegExpIndicesArray" ? __fieldOf(x, "items") : __ownItems(x);
       if (__kind(items) === 6) return key === "length" ? __size(items) : __small(key) < __size(items) ? __valueAt(items, __small(key)) : undefined;
     }
     //%g const more = __fieldOf(x, key) === undefined ? __moreOf(x) : undefined;
@@ -4694,6 +4704,7 @@ class __Pattern {
   multiline: boolean;
   dotAll: boolean;
   unicode: boolean;
+  //%i places: boolean;
   at: number = 0;
   back: boolean = false;
   total: number = 1;
@@ -4710,6 +4721,7 @@ class __Pattern {
     this.multiline = flags.includes("m");
     this.dotAll = flags.includes("s");
     this.unicode = flags.includes("u") || flags.includes("v");
+    //%i this.places = flags.includes("d");
     this.count();
     const out = this.either();
     if (this.at < source.length) this.fail(source.charAt(this.at) === ")" ? "Unmatched ')'" : "Unexpected character");
@@ -5550,6 +5562,7 @@ class RegExpMatchArray extends __Iterable<string> {
   index: number;
   input: string;
   groups: Record<string, string> | undefined = undefined;
+  //%i indices: RegExpIndicesArray | undefined = undefined;
   constructor(p: __Pattern, s: string) {
     super();
     const caps = p.caps;
@@ -5569,6 +5582,7 @@ class RegExpMatchArray extends __Iterable<string> {
       }
       this.groups = groups;
     }
+    //%i if (p.places) this.indices = new RegExpIndicesArray(p);
   }
   __strings(): string[] {
     const out: string[] = [];
@@ -5581,6 +5595,36 @@ class RegExpMatchArray extends __Iterable<string> {
   [Symbol.iterator](): __Iterator<string> { return new __ArrayValues<string>(this.__strings()); }
 }
 type RegExpExecArray = RegExpMatchArray;
+// Where the groups of a match start and end, for the flag `d`.
+class RegExpIndicesArray extends __Iterable<[number, number]> {
+  items: ([number, number] | undefined)[];
+  groups: Record<string, [number, number]> | undefined = undefined;
+  constructor(p: __Pattern) {
+    super();
+    const caps = p.caps, items = new Array<[number, number] | undefined>(p.groups);
+    for (let i = 0; i < p.groups; i++) {
+      const from = caps[i * 2], to = caps[i * 2 + 1];
+      if (from >= 0 && to >= 0) items[i] = [from, to];
+    }
+    this.items = items;
+    if (p.names.length > 0) {
+      const groups: Record<string, [number, number]> = {};
+      for (let i = 0; i < p.names.length; i++) {
+        const x = items[p.nameOf[i]];
+        if (x !== undefined) groups[p.names[i]] = x;
+      }
+      this.groups = groups;
+    }
+  }
+  [Symbol.iterator](): __Iterator<[number, number]> {
+    const out: [number, number][] = [];
+    for (const x of this.items) {
+      if (x === undefined) throw new TypeError("a group that did not match has no indices");
+      out.push(x);
+    }
+    return new __ArrayValues<[number, number]>(out);
+  }
+}
 
 class __Matches extends __Iterator<RegExpMatchArray> {
   re: RegExp;
