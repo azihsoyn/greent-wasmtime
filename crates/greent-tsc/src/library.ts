@@ -1409,6 +1409,7 @@ function __bindThis(f: unknown, t: unknown, first: unknown[]): (...a: any[]) => 
 // Object.prototype.toString.call(x)
 function __tag(x: unknown): string {
   let of = "Object";
+  //%t if (__tagOf(x) !== "") return "[object " + __tagOf(x) + "]";
   if (x === null) of = "Null";
   else if (x === undefined) of = "Undefined";
   else if (typeof x === "number") of = "Number";
@@ -1523,6 +1524,78 @@ function __otherCase(s: string, at: number, upper: boolean): string {
 function __finalSigma(s: string, i: number): boolean {
   const letter = (k: number): boolean => k >= 0 && k < s.length && (__digitOf(s.charCodeAt(k)) < 36 || s.charCodeAt(k) >= 0xC0);
   return letter(i - 1) && !letter(i + 1);
+}
+
+class __Normal {
+  parts: Map<number, string> = new Map<number, string>();
+  // With those that are not canonical.
+  more: Map<number, string> = new Map<number, string>();
+  // By 2097152 times the first and the second of a pair.
+  whole: Map<number, number> = new Map<number, number>();
+  marks: Map<number, number> = new Map<number, number>();
+  constructor() {
+    const add = (from: string, to: string[], into: Map<number, string>): void => { let i = 0; for (const c of from) into.set(c.codePointAt(0)!, to[i++]); };
+    add(__normalFrom(), __normalTo().split(","), this.parts);
+    add(__normalFromK(), __normalToK().split("\uFFFF"), this.more);
+    const pairs = [...__normalPairs()], made = [...__normalMade()], marks = [...__normalMarks()], orders = __normalOrders();
+    for (let i = 0; i < made.length; i++) this.whole.set(pairs[2 * i].codePointAt(0)! * 2097152 + pairs[2 * i + 1].codePointAt(0)!, made[i].codePointAt(0)!);
+    for (let i = 0; i < marks.length; i++) this.marks.set(marks[i].codePointAt(0)!, orders.charCodeAt(i) - 256);
+  }
+  split(s: string, compatible: boolean): number[] {
+    const out: number[] = [];
+    for (const ch of s) {
+      const c = ch.codePointAt(0)!, h = c - 0xAC00;
+      if (h >= 0 && h < 11172) {
+        out.push(0x1100 + Math.floor(h / 588), 0x1161 + Math.floor(h % 588 / 28));
+        if (h % 28 > 0) out.push(0x11A7 + h % 28);
+        continue;
+      }
+      const d = (compatible ? this.more.get(c) : undefined) ?? this.parts.get(c) ?? ch;
+      for (const p of d) out.push(p.codePointAt(0)!);
+    }
+    // Marks in the order of their classes.
+    for (let i = 1; i < out.length; i++) {
+      const c = out[i], of = this.marks.get(c) ?? 0;
+      if (of === 0) continue;
+      let k = i;
+      for (; k > 0 && (this.marks.get(out[k - 1]) ?? 0) > of; k--) out[k] = out[k - 1];
+      out[k] = c;
+    }
+    return out;
+  }
+  pair(a: number, b: number): number {
+    if (a >= 0x1100 && a < 0x1113 && b >= 0x1161 && b < 0x1176) return 0xAC00 + ((a - 0x1100) * 21 + b - 0x1161) * 28;
+    if (a >= 0xAC00 && a < 0xD7A4 && (a - 0xAC00) % 28 === 0 && b > 0x11A7 && b < 0x11C3) return a + b - 0x11A7;
+    return this.whole.get(a * 2097152 + b) ?? -1;
+  }
+  join(all: number[]): number[] {
+    const out: number[] = [];
+    let first = -1, last = 0;
+    for (const c of all) {
+      const of = this.marks.get(c) ?? 0;
+      if (first >= 0 && (last < of || (last === 0 && first === out.length - 1))) {
+        const one = this.pair(out[first], c);
+        if (one >= 0) { out[first] = one; continue; }
+      }
+      if (of === 0) first = out.length;
+      last = of;
+      out.push(c);
+    }
+    return out;
+  }
+}
+let __normalMaker: __Normal | null = null;
+function __str_normalize(s: string, form: string = "NFC"): string {
+  if (!["NFC", "NFD", "NFKC", "NFKD"].includes(form)) throw new RangeError("The normalization form should be one of NFC, NFD, NFKC, NFKD.");
+  let plain = true;
+  for (let i = 0; i < s.length && plain; i++) plain = s.charCodeAt(i) < 128;
+  if (plain) return s;
+  const n = __normalMaker ?? new __Normal();
+  __normalMaker = n;
+  const all = n.split(s, form.length === 4), out = form.endsWith("C") ? n.join(all) : all;
+  let text = "";
+  for (const c of out) text += __String_fromCodePoint(c);
+  return text;
 }
 
 // The order of a dictionary, for the characters of ASCII: signs, digits,
@@ -2280,6 +2353,7 @@ function __text(x: unknown): string {
     return s;
   }
   //% const p = __primitive(x, "string"); if (__kind(p) !== __kind(x)) return __text(p);
+  //%t if (__tagOf(x) !== "") return "[object " + __tagOf(x) + "]";
   const own = __ownText(x), name = __typeName(x);
   return own !== null ? own : name === "Map" || name === "Set" ? "[object " + name + "]" : "[object Object]";
 }
@@ -2405,6 +2479,7 @@ class __Inspector {
     } else if (this.isError(x)) {
       base = "[" + this.errorText(x) + "]";
     } else if (name !== "") open = name + " {";
+    //%t const tag = kind === 7 && base === "" ? __tagOf(x) : ""; if (tag !== "" && tag !== name) open = (name === "" || name === "__Record" ? "Object" : name) + " [" + tag + "] {";
     const fields: number[] = [];
     if (kind === 7 && table === null && name !== "__Record")
       for (let i = 0; i < size; i++) {

@@ -563,6 +563,16 @@ fn js_bigint_matches_node() {
 }
 
 #[test]
+fn normalize_matches_node() {
+    run_file("normalize", "ts");
+}
+
+#[test]
+fn js_tags_match_node() {
+    run_file("js-tags", "js");
+}
+
+#[test]
 fn js_reflect_matches_node() {
     run_file("js-reflect", "js");
     run_file("js-created", "js");

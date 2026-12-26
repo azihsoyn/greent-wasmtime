@@ -11,6 +11,7 @@ use swc_ecma_visit::{Visit, VisitWith};
 use super::objects::prop_name;
 
 pub(super) const TO_PRIMITIVE: &str = "@@:Symbol.toPrimitive";
+pub(super) const TAG: &str = "@@:Symbol.toStringTag";
 /// The function of the library that says that the program has one of these.
 pub(super) const PRIMITIVE: &str = "__primitive";
 
@@ -40,6 +41,33 @@ pub(super) fn defined(files: &[Vec<ast::Stmt>]) -> BTreeSet<String> {
     let mut found = Defined::default();
     files.iter().for_each(|f| f.visit_with(&mut found));
     found.0
+}
+
+struct Tags(bool);
+
+impl Visit for Tags {
+    fn visit_prop_name(&mut self, p: &ast::PropName) {
+        // `desugar.rs` has renamed the getters.
+        self.0 |= prop_name(p).is_some_and(|n| n.strip_prefix("get.").unwrap_or(&n) == TAG);
+        p.visit_children_with(self);
+    }
+}
+
+/// Whether the program defines a `Symbol.toStringTag`.
+pub(super) fn tags(files: &[Vec<ast::Stmt>]) -> bool {
+    let mut found = Tags(false);
+    files.iter().for_each(|f| f.visit_with(&mut found));
+    found.0
+}
+
+/// The library with those tags read, in the lines that start with `//%t `.
+pub(super) fn tagged(text: &str, named: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 256);
+    for line in text.lines() {
+        out.push_str(line.trim_start().strip_prefix("//%t ").unwrap_or(line));
+        out.push('\n');
+    }
+    out + &format!("function __tagOf(x: unknown): string {{ if (__kind(x) !== 7) return \"\"; const of: any = x, tag: unknown = of.{named}; return typeof tag === \"string\" ? tag : \"\"; }}\n")
 }
 
 /// The library with these methods called; `named` stands for the method with
