@@ -1584,3 +1584,22 @@ fn js_forms_match_node() {
 fn commonjs_exported_matches_node() {
     run_file("commonjs/exported", "js");
 }
+
+/// Texts of `JSON.stringify`: escapes, numbers, objects that hold themselves,
+/// `toJSON` and fields that are not there.
+#[test]
+fn js_json_texts_match_node() {
+    run_file("js-json-texts", "js");
+}
+
+/// `JSON.parse` and back, with wrong texts.
+#[test]
+fn js_json_values_match_node() {
+    run_file("js-json-values", "js");
+}
+
+/// Decimal texts of numbers, the nearest one of 64 bits.
+#[test]
+fn js_decimals_match_node() {
+    run_file("js-decimals", "js");
+}

@@ -213,7 +213,7 @@ function __define(x: unknown, k: unknown, about: any): unknown {
   const value = __hasKey(about, "value") || old === undefined ? about.value : old.value;
   if (get === undefined && set === undefined && shown && free && again && (!__isRecord(x) || (x as Record<string, unknown>).__defined(key) === null)) { __any___put(x, [key, value]); return x; }
   if (get === undefined && set === undefined && shown && !__isRecord(x)) { __any___put(x, [key, value]); return x; }
-  //%g if (get === undefined && set === undefined && __kind(x) === 7) {
+  //%g if (get === undefined && set === undefined && __kind(x) === 7 && !__isRecord(x)) {
   //%g   __any___put(x, [key, value]);
   //%g   const more = __moreOf(x);
   //%g   if (more !== undefined && more.__has(key)) more.__define(key, new __Defined(value, get, set, shown, free, again));

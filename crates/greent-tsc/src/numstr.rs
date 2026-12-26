@@ -14,7 +14,12 @@ pub(super) fn pow10_data() -> String {
 }
 
 pub(super) fn code() -> String {
-    CODE.replace("{POW10_LEN}", &POW10.len().to_string()).replace("{K_MIN}", &K_MIN.to_string())
+    sized(CODE)
+}
+
+/// `code` with the numbers of the table.
+pub(super) fn sized(code: &str) -> String {
+    code.replace("{POW10_LEN}", &POW10.len().to_string()).replace("{K_MIN}", &K_MIN.to_string())
 }
 
 const CODE: &str = r#"
@@ -196,4 +201,115 @@ const CODE: &str = r#"
       (i32.or (i64.lt_s (local.get $cmp) (i64.const 0))
               (i32.and (i64.eqz (local.get $cmp)) (i64.eqz (i64.and (local.get $s) (i64.const 1))))))
     (local.get $k) (local.get $neg)))
+"#;
+
+/// The way back, by Daniel Lemire: the digits as an integer times a power of
+/// ten with 126 bits. What is lost of that power only matters if the result
+/// is next to the middle between two numbers.
+pub(super) const READ: &str = r#"
+;; $w * 10^$q for $w > 0, or NaN if this does not tell which number is next.
+(func $num_scale (param $w i64) (param $q i32) (result f64)
+  (local $p f64) (local $b f64) (local $n i32) (local $lz i64) (local $k i32) (local $g1 i64) (local $g0 i64)
+  (local $lo i64) (local $hi i64) (local $t i64) (local $s i64) (local $sh i64) (local $rest i64) (local $mask i64) (local $bits i64)
+  (if (i32.eqz (local.get $q)) (then (return (f64.convert_i64_u (local.get $w)))))
+  (local.set $n (select (local.get $q) (i32.sub (i32.const 0) (local.get $q)) (i32.gt_s (local.get $q) (i32.const 0))))
+  ;; Both are exact, so one operation rounds right.
+  (if (i32.and (i64.le_u (local.get $w) (i64.const 0x20000000000000)) (i32.le_u (local.get $n) (i32.const 22)))
+    (then
+      (local.set $p (f64.const 1))
+      (local.set $b (f64.const 10))
+      (loop $power
+        (if (i32.and (local.get $n) (i32.const 1)) (then (local.set $p (f64.mul (local.get $p) (local.get $b)))))
+        (local.set $b (f64.mul (local.get $b) (local.get $b)))
+        (local.set $n (i32.shr_u (local.get $n) (i32.const 1)))
+        (br_if $power (local.get $n)))
+      (return (if (result f64) (i32.gt_s (local.get $q) (i32.const 0))
+        (then (f64.mul (f64.convert_i64_u (local.get $w)) (local.get $p)))
+        (else (f64.div (f64.convert_i64_u (local.get $w)) (local.get $p)))))))
+  (if (i32.or (i32.lt_s (local.get $q) (i32.const -292)) (i32.gt_s (local.get $q) (i32.const 308))) (then (return (f64.const nan))))
+  (if (ref.is_null (global.get $pow10))
+    (then (global.set $pow10 (array.new_data $G $pow10 (i32.const 0) (i32.const {POW10_LEN})))))
+  (local.set $k (i32.shl (i32.sub (i32.sub (i32.const 0) (local.get $q)) (i32.const {K_MIN})) (i32.const 1)))
+  (local.set $g1 (array.get $G (global.get $pow10) (local.get $k)))
+  (local.set $g0 (array.get $G (global.get $pow10) (i32.add (local.get $k) (i32.const 1))))
+  (local.set $lz (i64.clz (local.get $w)))
+  (local.set $w (i64.shl (local.get $w) (local.get $lz)))
+  ;; The product without its last 63 bits: at most 2 too large, or 1 too small.
+  (local.set $t (i64.or (i64.shl (call $mulhi (local.get $w) (local.get $g0)) (i64.const 1))
+                        (i64.shr_u (i64.mul (local.get $w) (local.get $g0)) (i64.const 63))))
+  (local.set $lo (i64.add (i64.mul (local.get $w) (local.get $g1)) (local.get $t)))
+  (local.set $hi (i64.add (call $mulhi (local.get $w) (local.get $g1)) (i64.extend_i32_u (i64.lt_u (local.get $lo) (local.get $t)))))
+  ;; Its first 54 bits, one more than a number has, and the others.
+  (local.set $s (i64.shr_u (local.get $hi) (i64.const 62)))
+  (local.set $sh (i64.add (local.get $s) (i64.const 8)))
+  (local.set $mask (i64.sub (i64.shl (i64.const 1) (local.get $sh)) (i64.const 1)))
+  (local.set $rest (i64.and (local.get $hi) (local.get $mask)))
+  (local.set $t (i64.shr_u (local.get $hi) (local.get $sh)))
+  (if (if (result i32) (i32.wrap_i64 (i64.and (local.get $t) (i64.const 1)))
+        (then (i32.and (i64.eqz (local.get $rest)) (i64.le_u (local.get $lo) (i64.const 2))))
+        (else (i32.and (i64.eq (local.get $rest) (local.get $mask)) (i64.ge_u (local.get $lo) (i64.const -2)))))
+    (then (return (f64.const nan))))
+  (local.set $t (i64.shr_u (i64.add (local.get $t) (i64.const 1)) (i64.const 1)))
+  ;; The exponent as it is stored.
+  (local.set $bits (i64.add (i64.sub (local.get $s) (local.get $lz))
+    (i64.extend_i32_s (i32.add (i32.const 1086) (i32.shr_s (i32.mul (local.get $q) (i32.const 217706)) (i32.const 16))))))
+  (if (i64.le_s (local.get $bits) (i64.const 0)) (then (return (f64.const nan))))
+  (local.set $bits (i64.add (i64.shl (local.get $bits) (i64.const 52)) (i64.sub (local.get $t) (i64.const 0x10000000000000))))
+  (if (i64.ge_u (local.get $bits) (i64.const 0x7ff0000000000000)) (then (return (f64.const nan))))
+  (f64.reinterpret_i64 (local.get $bits)))
+
+;; The decimal number from $at to $to in $s, which is known to be one, or NaN
+;; if finding it takes more.
+(func $num_read (param $s (ref null $S)) (param $at i32) (param $to i32) (result f64)
+  (local $u (ref $U)) (local $w i64) (local $n i32) (local $e i32) (local $c i32) (local $neg i32)
+  (local $seen i32) (local $more i32) (local $x i32) (local $down i32) (local $v f64)
+  (local.set $u (call $str_flat (local.get $s)))
+  (if (i32.lt_s (local.get $at) (local.get $to))
+    (then
+      (local.set $neg (i32.eq (array.get_u $U (local.get $u) (local.get $at)) (i32.const 45)))
+      (if (i32.or (local.get $neg) (i32.eq (array.get_u $U (local.get $u) (local.get $at)) (i32.const 43)))
+        (then (local.set $at (i32.add (local.get $at) (i32.const 1)))))))
+  (block $end (loop $digits
+    (br_if $end (i32.ge_s (local.get $at) (local.get $to)))
+    (local.set $c (i32.sub (array.get_u $U (local.get $u) (local.get $at)) (i32.const 48)))
+    (if (i32.le_u (local.get $c) (i32.const 9))
+      (then
+        (if (i32.lt_s (local.get $n) (i32.const 19))
+          (then
+            ;; Zeros before the first digit do not count.
+            (local.set $w (i64.add (i64.mul (local.get $w) (i64.const 10)) (i64.extend_i32_u (local.get $c))))
+            (local.set $n (i32.add (local.get $n) (i64.ne (local.get $w) (i64.const 0))))
+            (local.set $e (i32.sub (local.get $e) (local.get $seen))))
+          (else
+            (local.set $more (i32.or (local.get $more) (local.get $c)))
+            (local.set $e (i32.add (local.get $e) (i32.eqz (local.get $seen)))))))
+      (else
+        (br_if $end (i32.ne (local.get $c) (i32.const -2)))
+        (local.set $seen (i32.const 1))))
+    (local.set $at (i32.add (local.get $at) (i32.const 1)))
+    (br $digits)))
+  (if (i32.lt_s (local.get $at) (local.get $to))
+    (then
+      (if (i32.ne (i32.or (local.get $c) (i32.const 32)) (i32.const 53)) (then (return (f64.const nan))))
+      (local.set $at (i32.add (local.get $at) (i32.const 1)))
+      (if (i32.lt_s (local.get $at) (local.get $to))
+        (then
+          (local.set $down (i32.eq (array.get_u $U (local.get $u) (local.get $at)) (i32.const 45)))
+          (if (i32.or (local.get $down) (i32.eq (array.get_u $U (local.get $u) (local.get $at)) (i32.const 43)))
+            (then (local.set $at (i32.add (local.get $at) (i32.const 1)))))))
+      (block $done (loop $power
+        (br_if $done (i32.ge_s (local.get $at) (local.get $to)))
+        (local.set $x (i32.add (i32.mul (local.get $x) (i32.const 10)) (i32.sub (array.get_u $U (local.get $u) (local.get $at)) (i32.const 48))))
+        (if (i32.gt_s (local.get $x) (i32.const 100000)) (then (local.set $x (i32.const 100000))))
+        (local.set $at (i32.add (local.get $at) (i32.const 1)))
+        (br $power)))
+      (local.set $e (i32.add (local.get $e) (select (i32.sub (i32.const 0) (local.get $x)) (local.get $x) (local.get $down))))))
+  (if (i64.ne (local.get $w) (i64.const 0))
+    (then
+      (local.set $v (call $num_scale (local.get $w) (local.get $e)))
+      ;; The digits after the first 19 are less than 1 more.
+      (if (local.get $more)
+        (then (if (f64.ne (local.get $v) (call $num_scale (i64.add (local.get $w) (i64.const 1)) (local.get $e)))
+          (then (return (f64.const nan))))))))
+  (if (result f64) (local.get $neg) (then (f64.neg (local.get $v))) (else (local.get $v))))
 "#;

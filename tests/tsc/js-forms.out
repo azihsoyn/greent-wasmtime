@@ -151,6 +151,22 @@ true false false
 [ [ 8 ], true ] function
 [ 'undefined', 'function', 'sort' ] [ 'function', 'undefined', '' ] [ 'undefined', 'number', undefined ] [ 'function', 'undefined', '' ]
 [ 2, 3, 9 ]
+undefined A { p: 1 }
+1 A { p: 1, late: 1 }
+[ 'p' ]
+A { p: 1, late: 1 }
+A { p: 1 }
+A { p: 1, late: 's' }
+false
+A { p: 1, late: true } true
+A { p: 1 }
+A { p: 1, late: 1 }
+A { p: 1 }
+A { p: 1, late: 1 }
+A { p: 1 }
+A { p: 1, late: 1 }
+A { p: 1, late: 1 } A { p: 1, late: 2 }
+3
 3
 6
 3

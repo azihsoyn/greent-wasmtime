@@ -96,6 +96,7 @@ mod dynamic;
 mod unicode;
 mod unions;
 mod infer;
+mod json;
 mod intl;
 mod opt;
 mod untyped;
@@ -260,6 +261,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) 
             hashes: false,
             views: false,
             copies: false,
+            quick_json: false,
             in_javascript: false,
             javascript: needs.javascript.clone(),
             own: needs.own.clone(),
@@ -471,6 +473,8 @@ struct Compiler<'a> {
     views: bool,
     /// Whether `structuredClone` is used.
     copies: bool,
+    /// Whether `$j_start` is called (`json.rs`).
+    quick_json: bool,
     /// Where the files of JavaScript are, and whether what is being compiled
     /// is in one.
     javascript: Vec<Span>,

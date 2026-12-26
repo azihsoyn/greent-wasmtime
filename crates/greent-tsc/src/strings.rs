@@ -610,7 +610,7 @@ global.get $lit{i})
                     runtime.push_str(&self.with_bigints(name, code, c));
                     continue;
                 }
-                runtime.push_str(code);
+                runtime.push_str(&super::numstr::sized(code));
             }
         }
         if self.str_fns.contains("$str_split") {
@@ -1043,6 +1043,9 @@ const RUNTIME: &str = r#"
 const EXTRA: &[(&str, &[&str], &str)] = &[
     // In numstr.rs.
     ("$num_str", &[], ""),
+    ("$num_read", &["$num_str"], super::numstr::READ),
+    ("$out_take", &["$num_str"], super::json::CODE),
+    ("$j_scan", &[], super::json::SCAN),
     // Unions (unions.rs).
     ("$u_print", &["$num_print"], r#"
 (func $u_print (param $v anyref)

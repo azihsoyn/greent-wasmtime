@@ -1256,6 +1256,8 @@ function __decimalEnd(s: string): number {
 
 // The value of a decimal number.
 function __decimal(s: string): number {
+  const quick = __readNumber(s, 0, s.length);
+  if (quick === quick) return quick;
   let i = 0, minus = false;
   if (s.charCodeAt(0) === 45) { minus = true; i = 1; } else if (s.charCodeAt(0) === 43) i = 1;
   if (s.startsWith("Infinity", i)) return minus ? -Infinity : Infinity;
@@ -3724,12 +3726,14 @@ function __takeRecord<T>(x: unknown): Record<string, T> {
 class __JsonParser {
   text: string;
   at: number = 0;
+  keys: string[] = new Array<string>(64).fill("");
   constructor(text: string) { this.text = text; }
 
   // The next character that is not white space, or -1.
   next(): number {
     const s = this.text, n = s.length;
     let i = this.at;
+    if (i < n) { const c = s.charCodeAt(i); if (c > 32) return c; }
     while (i < n) {
       const c = s.charCodeAt(i);
       if (c !== 32 && c !== 10 && c !== 13 && c !== 9) { this.at = i; return c; }
@@ -3782,6 +3786,7 @@ class __JsonParser {
   }
 
   word(w: string): void {
+    if (__jsonSame(this.text, this.at, w)) { this.at += w.length; return; }
     for (let i = 0; i < w.length; i++) {
       if (this.at >= this.text.length || this.text.charCodeAt(this.at) !== w.charCodeAt(i)) throw this.unexpected("");
       this.at++;
@@ -3798,6 +3803,8 @@ class __JsonParser {
 
   number(first: number): number {
     const s = this.text, n = s.length, from = this.at;
+    const whole = __jsonInt(s, from);
+    if (whole === whole) { this.at = __jsonEnd(); return whole; }
     let i = from, c = first, value = 0;
     if (c === 45) {
       i++;
@@ -3827,20 +3834,29 @@ class __JsonParser {
       if (c === 43 || c === 45) this.at++;
       if (this.digits() === 0) throw new SyntaxError("Exponent part is missing a number" + this.where(this.at));
     }
-    return __toNumber(s.slice(from, this.at));
+    const x = __readNumber(s, from, this.at);
+    return x === x ? x : __toNumber(s.slice(from, this.at));
+  }
+
+  // The same names come again and again, mostly.
+  key(): string {
+    const s = this.text, from = this.at + 1, to = __jsonScan(s, from), n = to - from;
+    if (n === 0 || to >= s.length || s.charCodeAt(to) !== 34) return this.string();
+    const at = (n * 7 + s.charCodeAt(from) * 3 + s.charCodeAt(to - 1)) & 63, old = this.keys[at];
+    if (old.length === n && __jsonSame(s, from, old)) { this.at = to + 1; return old; }
+    return this.keys[at] = this.string();
   }
 
   string(): string {
     const s = this.text, n = s.length;
     let from = this.at + 1, i = from, out = "";
-    while (i < n) {
+    while ((i = __jsonScan(s, i)) < n) {
       const c = s.charCodeAt(i);
       if (c === 34) {
         this.at = i + 1;
         return out === "" ? s.slice(from, i) : out + s.slice(from, i);
       }
       if (c < 32) throw new SyntaxError("Bad control character in string literal" + this.where(i));
-      if (c !== 92) { i++; continue; }
       out += s.slice(from, i);
       i++;
       if (i >= n) { this.at = n; throw this.unexpected(""); }
@@ -3887,7 +3903,7 @@ class __JsonParser {
     if (c === 125) { this.at++; return out; }
     if (c !== 34) throw this.unexpected("Expected property name or '}'");
     while (true) {
-      const key = this.string();
+      const key = this.key();
       if (this.next() !== 58) throw this.unexpected("Expected ':' after property name");
       this.at++;
       out.__put(key, this.value());
@@ -3920,88 +3936,106 @@ function __JSON_parse(text: string, reviver?: (key: string, value: unknown) => u
   return reviver === undefined ? v : __revive("", v, reviver);
 }
 
-function __jsonString(s: string): string {
-  let out = "\"", from = 0;
-  const n = s.length;
-  for (let i = 0; i < n; i++) {
-    const c = s.charCodeAt(i);
-    if (c >= 32 && c !== 34 && c !== 92 && (c < 0xD800 || c > 0xDFFF)) continue;
-    if (c >= 0xD800 && c < 0xDC00 && i + 1 < n && s.charCodeAt(i + 1) >= 0xDC00 && s.charCodeAt(i + 1) <= 0xDFFF) { i++; continue; }
-    out += s.slice(from, i);
-    from = i + 1;
-    if (c === 34) out += "\\\"";
-    else if (c === 92) out += "\\\\";
-    else if (c === 10) out += "\\n";
-    else if (c === 13) out += "\\r";
-    else if (c === 9) out += "\\t";
-    else if (c === 8) out += "\\b";
-    else if (c === 12) out += "\\f";
-    else {
-      const hex = "0123456789abcdef";
-      out += "\\u" + hex.charAt(c >> 12) + hex.charAt((c >> 8) & 15) + hex.charAt((c >> 4) & 15) + hex.charAt(c & 15);
-    }
-  }
-  return (from === 0 ? "\"" + s : out + s.slice(from)) + "\"";
-}
-
+// What it writes is in one array (`json.rs`).
 class __JsonWriter {
   gap: string = "";
   indent: string = "\n";
   only: string[] | null = null;
   replace: ((key: string, value: unknown) => unknown) | null = null;
   inside: unknown[] = [];
+  // Where each of these is in the one before: a name, or an index.
+  names: string[] = [];
+  places: number[] = [];
+  place: number = -1;
 
-  // "" for what JSON has no text for.
-  write(key: string, given: unknown): string {
+  circle(key: string, x: unknown): TypeError {
+    const from = this.inside.indexOf(x), n = this.inside.length;
+    const of = (i: number): string => {
+      const v = this.inside[i], name = __kind(v) === 6 ? "Array" : __typeName(v);
+      return "object with constructor '" + (name === "" || name === "__Record" ? "Object" : name) + "'";
+    };
+    const step = (name: string, place: number): string => place < 0 ? "property '" + name + "'" : "index " + place;
+    let out = "Converting circular structure to JSON\n    --> starting at " + of(from);
+    for (let i = from + 1; i < n; i++) {
+      if (i === from + 3 && i < n - 1) { out += "\n    |     ..."; i = n - 1; }
+      out += "\n    |     " + step(this.names[i], this.places[i]) + " -> " + of(i);
+    }
+    return new TypeError(out + "\n    --- " + step(key, this.place) + " closes the circle");
+  }
+
+  // Whether JSON has a text for it.
+  write(key: string, given: unknown): boolean {
     let x = given;
+    let asked = false;
+    //%p if (x instanceof __Proxy) { const of: any = x; if (typeof of.toJSON === "function") { x = of.toJSON(key); asked = true; } }
     //%p if (x instanceof __Proxy) x = x.__plain();
-    if (__kind(x) === 7) x = __ownJson(x);
-    //%j if (__kind(x) === 7) { const of: any = x; if (typeof of.toJSON === "function") x = of.toJSON(key); }
+    //%j if (!asked && __kind(x) === 7) { const of: any = x; if (typeof of.toJSON === "function") { x = of.toJSON(key); asked = true; } }
+    if (!asked && __kind(x) === 7) x = __ownJson(x);
     //%n if (x instanceof __BigInt) throw new TypeError("Do not know how to serialize a BigInt");
     const f = this.replace;
     if (f !== null) x = f(key, x);
-    if (typeof x === "string") return __jsonString(x);
-    if (typeof x === "number") return x - x === 0 ? "" + x : "null";
-    if (typeof x === "boolean") return x ? "true" : "false";
+    if (typeof x === "string") { __outQuoted(x); return true; }
+    if (typeof x === "number") { if (x - x === 0) __outNumber(x); else __outText("null"); return true; }
+    if (typeof x === "boolean") { __outText(x ? "true" : "false"); return true; }
     const kind = __kind(x);
-    if (kind === 0) return "null";
-    if (kind === 1 || kind === 5 || __typeName(x) === "__Symbol") return "";
-    if (this.inside.includes(x)) throw new TypeError("Converting circular structure to JSON");
+    if (kind === 0) { __outText("null"); return true; }
+    if (kind === 1 || kind === 5) return false;
+    const name = kind === 6 ? "" : __typeName(x);
+    if (name === "__Symbol") return false;
+    if (this.inside.includes(x)) throw this.circle(key, x);
     this.inside.push(x);
-    const outer = this.indent, name = __typeName(x);
-    if (this.gap !== "") this.indent += this.gap;
-    const before = this.gap === "" ? "" : this.indent, colon = this.gap === "" ? ":" : ": ";
-    let out = "";
+    this.names.push(key);
+    this.places.push(this.place);
+    const outer = this.indent, pretty = this.gap !== "";
+    if (pretty) this.indent += this.gap;
+    let any = false;
+    __outUnit(kind === 6 ? 91 : 123);
     if (kind === 6) {
       const n = __size(x);
       for (let i = 0; i < n; i++) {
         let key = this.replace === null ? "" : "" + i;
         //%j key = "" + i;
-        const v = this.write(key, __valueAt(x, i));
-        out += (i > 0 ? "," : "") + before + (v === "" ? "null" : v);
+        if (i > 0) __outUnit(44);
+        if (pretty) __outText(this.indent);
+        this.place = i;
+        if (!this.write(key, __valueAt(x, i))) __outText("null");
       }
+      any = n > 0;
     } else if (this.only !== null) {
-      for (const k of this.only) out += this.entry(k, __property(x, k), out, before, colon);
+      for (const k of this.only) if (this.entry(k, __property(x, k), any)) any = true;
     } else if (name === "__Record") {
-      for (const p of __pairs(x)) out += this.entry(p[0], p[1], out, before, colon);
+      for (const p of __pairs(x)) if (this.entry(p[0], p[1], any)) any = true;
     } else if (name !== "Map" && name !== "Set") {
-      const n = __size(x);
+      // Of a typed array.
+      const items = __ownItems(x), n = items === x ? __size(x) : 0;
+      if (items !== x) for (let i = 0; i < __size(items); i++) if (this.entry("" + i, __valueAt(items, i), any)) any = true;
       for (let i = 0; i < n; i++) {
         const k = __keyAt(x, i);
-        if (k !== "") out += this.entry(k, __valueAt(x, i), out, before, colon);
+        if (k !== "" && this.entry(k, __valueAt(x, i), any)) any = true;
       }
       //%g const more = __moreOf(x);
-      //%g if (more !== undefined) for (const p of __pairs(more)) out += this.entry(p[0], p[1], out, before, colon);
+      //%g if (more !== undefined) for (const p of __pairs(more)) if (this.entry(p[0], p[1], any)) any = true;
     }
     this.indent = outer;
     this.inside.pop();
-    if (out !== "" && this.gap !== "") out += outer;
-    return kind === 6 ? "[" + out + "]" : "{" + out + "}";
+    this.names.pop();
+    this.places.pop();
+    if (any && pretty) __outText(outer);
+    __outUnit(kind === 6 ? 93 : 125);
+    return true;
   }
 
-  entry(key: string, value: unknown, so_far: string, before: string, colon: string): string {
-    const v = this.write(key, value);
-    return v === "" ? "" : (so_far === "" ? "" : ",") + before + __jsonString(key) + colon + v;
+  entry(key: string, value: unknown, any: boolean): boolean {
+    const at = __outAt();
+    if (any) __outUnit(44);
+    if (this.gap !== "") __outText(this.indent);
+    __outQuoted(key);
+    __outUnit(58);
+    this.place = -1;
+    if (this.gap !== "") __outUnit(32);
+    if (this.write(key, value)) return true;
+    __outCut(at);
+    return false;
   }
 }
 
@@ -4011,8 +4045,19 @@ function __JSON_stringify(x: unknown, replacer?: ((key: string, value: unknown) 
   else if (typeof space === "string") w.gap = space.slice(0, 10);
   if (typeof replacer === "function") w.replace = replacer;
   else if (replacer !== null && replacer !== undefined) w.only = replacer.map(k => "" + k);
-  const out = w.write("", x);
-  return out === "" ? "undefined" : out;
+  const at = __outAt();
+  if (w.gap === "" && w.replace === null && w.only === null) {
+    const quick = __jsonQuick(x);
+    if (quick === 1) return __outTake(at);
+    __outCut(at);
+    if (quick === 0) return "undefined";
+  }
+  try {
+    return w.write("", x) ? __outTake(at) : "undefined";
+  } catch (e) {
+    __outCut(at);
+    throw e;
+  }
 }
 
 // --- Promises, timers and the loop that runs them (promises.rs). ---

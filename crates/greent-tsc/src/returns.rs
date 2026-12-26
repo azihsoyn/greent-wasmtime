@@ -304,6 +304,70 @@ impl<'a> Compiler<'a> {
             }
             _ => return Ok(None),
         };
+        // The number in a part of a string (`numstr.rs`).
+        if let ("____readNumber", [s, from, to]) = (&*name, &c.args[..]) {
+            self.impure(func);
+            let ty = self.expr(func, &s.expr)?;
+            self.coerce(func, c.span, Ty::Str, ty)?;
+            self.operand32(func, &from.expr)?;
+            self.operand32(func, &to.expr)?;
+            self.use_str_fn("$num_read");
+            func.emit("call $num_read");
+            return Ok(Some(Ty::Num));
+        }
+        if let ("____jsonInt", [s, from]) = (&*name, &c.args[..]) {
+            self.impure(func);
+            let ty = self.expr(func, &s.expr)?;
+            self.coerce(func, c.span, Ty::Str, ty)?;
+            self.operand32(func, &from.expr)?;
+            self.use_str_fn("$j_scan");
+            func.emit("call $j_int");
+            return Ok(Some(Ty::Num));
+        }
+        if let ("____jsonEnd", []) = (&*name, &c.args[..]) {
+            self.use_str_fn("$j_scan");
+            func.emit("global.get $j_end\nf64.convert_i32_s");
+            return Ok(Some(Ty::Num));
+        }
+        if let ("____jsonScan", [s, from]) = (&*name, &c.args[..]) {
+            self.impure(func);
+            let ty = self.expr(func, &s.expr)?;
+            self.coerce(func, c.span, Ty::Str, ty)?;
+            self.operand32(func, &from.expr)?;
+            self.use_str_fn("$j_scan");
+            func.emit("call $j_scan\nf64.convert_i32_s");
+            return Ok(Some(Ty::Num));
+        }
+        if let ("____jsonSame", [s, at, key]) = (&*name, &c.args[..]) {
+            self.impure(func);
+            let ty = self.expr(func, &s.expr)?;
+            self.coerce(func, c.span, Ty::Str, ty)?;
+            self.operand32(func, &at.expr)?;
+            let ty = self.expr(func, &key.expr)?;
+            self.coerce(func, c.span, Ty::Str, ty)?;
+            self.use_str_fn("$j_scan");
+            func.emit("call $j_same");
+            return Ok(Some(Ty::Bool));
+        }
+        // The text that `JSON.stringify` writes (`json.rs`).
+        if let Some((f, from, to)) = super::json::PRIMITIVES.iter().find(|p| name.strip_prefix("__") == Some(p.0)).map(|p| (p.1, p.2, p.3)) {
+            self.impure(func);
+            for a in &c.args {
+                if from == Ty::Int {
+                    self.operand32(func, &a.expr)?;
+                } else {
+                    let ty = self.expr(func, &a.expr)?;
+                    self.coerce(func, c.span, from, ty)?;
+                }
+            }
+            self.use_str_fn("$out_take");
+            func.emit(&format!("call {f}"));
+            if to == Ty::Int {
+                func.emit("f64.convert_i32_s");
+                return Ok(Some(Ty::Num));
+            }
+            return Ok(Some(to));
+        }
         // What takes one instruction or a function of the runtime.
         let (from, code, to) = match &*name {
             "__Math_imul" => (Ty::Int, "i32.mul", Ty::Int),

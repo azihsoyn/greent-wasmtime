@@ -186,6 +186,8 @@ pub(super) fn infer(files: &[Vec<ast::Stmt>], outside: Option<&HashSet<String>>,
     for (class, x) in onto {
         if let Some(&c) = i.class_named.get(class) {
             i.classes[c].fields.insert(x.clone());
+            // It is not there until something outside of the class stores it.
+            i.slots.entry(Slot::Field(c, x.clone())).or_default().bits |= UNDEF;
         }
     }
     for name in super::typed::names().filter(|n| !i.class_named.contains_key(*n)).collect::<Vec<_>>() {

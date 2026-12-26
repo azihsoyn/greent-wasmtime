@@ -94,6 +94,8 @@ impl<'a> Compiler<'a> {
             "__ownText" => ("$v_text", self.unknown()),
             // What its `toJSON()` gives, or itself.
             "__ownJson" => ("$v_json", self.unknown()),
+            // Writes the text of it, if that takes no code of the program.
+            "__jsonQuick" => ("$j_start", Ty::Int),
             // The elements of a typed array or buffer, or itself.
             "__ownItems" => ("$v_items", self.unknown()),
             // 1 if it holds nothing that could need a copy of its own, 2 if it
@@ -124,6 +126,7 @@ impl<'a> Compiler<'a> {
             // It looks up the arrays it has copied.
             self.spec.array_ids = true;
         }
+        self.quick_json |= name == "__jsonQuick";
         self.views = true;
         func.emit(&format!("call {f}"));
         if ret == Ty::Int {
@@ -444,6 +447,9 @@ impl<'a> Compiler<'a> {
         }
         if self.copies {
             self.copy_funcs(&mut out, &arrays, id);
+        }
+        if self.quick_json {
+            self.json_funcs(&mut out, &arrays);
         }
         out
     }
