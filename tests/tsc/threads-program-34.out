@@ -1,0 +1,17 @@
+28 153 {
+  pair: 'kitten/sitting',
+  cost: 3,
+  edits: [
+    { op: 'swap', at: 0, ch: 's' },
+    { op: 'swap', at: 4, ch: 'i' },
+    { op: 'add', at: 6, ch: 'g' }
+  ]
+} [
+  'kitten/sitting',
+  'flaw/lawn',
+  'lawn/abc',
+  'saturday/sunday',
+  '/abc'
+]
+true
+232 0 532

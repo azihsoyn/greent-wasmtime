@@ -255,7 +255,12 @@ impl<'a> Compiler<'a> {
                         ty => members.push(ty),
                     }
                 }
-                Ok(if members.is_empty() { Ty::Void } else { self.union_of(members) })
+                let null = members.contains(&Ty::Null);
+                let ty = if members.is_empty() { Ty::Void } else { self.union_of(members) };
+                if null {
+                    self.with_null_too(ty);
+                }
+                Ok(ty)
             }
             ast::TsType::TsTypeLit(l) => self.type_lit(l),
             ast::TsType::TsTupleType(t) => self.tuple(t),

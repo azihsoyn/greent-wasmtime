@@ -75,9 +75,19 @@ impl<'a> Compiler<'a> {
         } else {
             self.union_of(vec![a, b])
         };
+        if a == Ty::Null || b == Ty::Null {
+            self.with_null_too(ty);
+        }
         self.flow(ty, a);
         self.flow(ty, b);
         ty
+    }
+
+    /// Notes that the program has values that are a `ty` or `null`.
+    pub(super) fn with_null_too(&self, ty: Ty) {
+        if matches!(ty, Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_)) {
+            self.nullable.borrow_mut().insert(self.tn(ty));
+        }
     }
 
     /// The code that turns a `from` into the `to` it was joined into.

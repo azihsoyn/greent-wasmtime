@@ -203,6 +203,9 @@ impl<'a> Compiler<'a> {
         if ann.is_none() && matches!(strip(e), ast::Expr::Member(_)) {
             return self.expr_missing(func, e, missing);
         }
+        if ann.is_none() && matches!(strip(e), ast::Expr::Cond(_)) {
+            self.missing_in(func, e, missing);
+        }
         if let Some(want) = ann {
             if let Some(ty) = self.typed_json(func, e, want)? {
                 return Ok(ty);
@@ -213,6 +216,18 @@ impl<'a> Compiler<'a> {
         let r = self.expr_hint(func, e, ann);
         self.loose = loose;
         r
+    }
+
+    /// `missing` for `e`, which is compiled next and is a read or a `?:` of
+    /// reads.
+    pub(super) fn missing_in(&self, func: &mut Func, e: &ast::Expr, missing: Missing) {
+        // The others are for tests, whose reads have no `undefined`.
+        let missing = if missing == Missing::Undefined && !self.in_javascript { missing } else { Missing::Trap };
+        match strip(e) {
+            ast::Expr::Member(_) => func.missing = missing,
+            ast::Expr::Cond(_) => func.arms_missing = missing,
+            _ => {}
+        }
     }
 
     fn any_record(&self) -> bool {
@@ -279,6 +294,7 @@ impl<'a> Compiler<'a> {
     /// that may be past the end.
     pub(super) fn element_or(&mut self, func: &mut Func, k: usize, v: &str, i: &str, missing: Missing) -> Ty {
         let elem = self.elem(k);
+        let holes = self.spec.holes && self.grows(k);
         let (len, items) = if self.grows(k) {
             (format!("struct.get $V{k} 1"), format!("\nstruct.get $V{k} 0"))
         } else {
@@ -287,13 +303,23 @@ impl<'a> Compiler<'a> {
         let flag = missing == Missing::Flag && matches!(elem, Ty::Num | Ty::Int | Ty::Bool | Ty::Str);
         // `undefined` is false as it is.
         let missing = if elem == Ty::Opt { Missing::Undefined } else { missing };
-        if flag {
-            func.present = Some(format!("local.get {i}\nlocal.get {v}\n{len}\ni32.lt_u\n"));
+        let mut there = format!("local.get {i}\nlocal.get {v}\n{len}\ni32.lt_u\n");
+        if flag || holes && elem == Ty::Str && matches!(missing, Missing::True | Missing::False) {
+            let is = match elem {
+                Ty::Num => "i64.reinterpret_f64\ni64.const 0x7ff8000000000001\ni64.ne",
+                _ => "ref.is_null\ni32.eqz",
+            };
+            if holes && matches!(elem, Ty::Num | Ty::Str) {
+                there.push_str(&format!("if (result i32)\nlocal.get {v}{items}\nlocal.get {i}\narray.get $A{k}\n{is}\nelse\ni32.const 0\nend\n"));
+            }
+            if flag {
+                func.present = Some(there.clone());
+            }
         }
         let one = missing == Missing::True && matches!(elem, Ty::Num | Ty::Int | Ty::Bool | Ty::Str);
         let typed = flag || one || missing == Missing::False;
         let ty = if typed { elem } else { self.optional(elem) };
-        func.emit(&format!("local.get {i}\nlocal.get {v}\n{len}\ni32.lt_u\nif (result {})", self.wt(ty)));
+        func.emit(&format!("{there}if (result {})", self.wt(ty)));
         func.emit(&format!("local.get {v}{items}\nlocal.get {i}\narray.get $A{k}\nelse"));
         if typed {
             if elem == Ty::Str {
@@ -308,7 +334,14 @@ impl<'a> Compiler<'a> {
         }
         // The element is turned into the union before the `else`.
         let at = func.code.len() - "else\n".len();
-        if !matches!(elem, Ty::Union(_) | Ty::Opt) {
+        // One that a store further away left out is `undefined`, too.
+        if holes && matches!(elem, Ty::Num) {
+            func.code.insert_str(at, "call $opt_box\n");
+        } else if holes && matches!(elem, Ty::Str | Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_)) && !self.spec.nullable.contains(&self.tn(elem)) {
+            let t = func.temp(elem);
+            let code = format!("local.tee {t}\nref.is_null\nif (result eqref)\nglobal.get $undef\nelse\nlocal.get {t}\nend\n");
+            func.code.insert_str(at, &code);
+        } else if !matches!(elem, Ty::Union(_) | Ty::Opt) {
             func.code.insert_str(at, super::unions::to_union_code(elem));
         }
         func.emit(self.undefined_of(ty));

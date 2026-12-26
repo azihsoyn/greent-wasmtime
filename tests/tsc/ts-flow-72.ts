@@ -1,0 +1,1 @@
+type D = "n" | "s"; class R { x = 1; } const isD = (s: string): s is D => s === "n" || s === "s"; const e: Partial<Record<D, R>> = {}; e["s"] = new R(); class G { #at = e; go(w: string) { const next = isD(w) ? this.#at[w] : undefined; if (!next) return "a wall"; return String(next.x); } } const g = new G(); console.log(g.go("s"), g.go("n"));

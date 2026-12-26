@@ -1,0 +1,25 @@
+> look
+Hall [east,north] with lamp
+> take lamp
+took lamp
+> take lamp
+no lamp
+> go north
+Attic
+> take old key
+took old key
+> look
+Attic [south] with rope
+> go north
+a wall
+> dance
+? dance
+> go south
+Hall
+> go east
+Garden
+> GO North
+Shed
+> inventory
+lamp, old key
+11 Set(1) { 'rope' }

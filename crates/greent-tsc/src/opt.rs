@@ -239,8 +239,22 @@ impl Compiler<'_> {
              local.get {at}\nlocal.get {a}\nstruct.get $V{k} 1\ni32.eq\nif\nlocal.get {a}\nlocal.get {x}\ncall $push_A{k}\ndrop\nelse"
         ));
         if !self.loose_arrays(func) {
-            // TypeScript code gets no array with holes.
-            func.emit("unreachable\nend\nend");
+            if elem == Ty::Bool || (self.at)(span).starts_with("library.ts:") {
+                // What is missing could not be told from `false`. The library
+                // leaves nothing out.
+                func.emit("unreachable\nend\nend");
+                let gives = if keep { self.expr(func, &name(&v))? } else { Ty::Void };
+                func.scopes.pop();
+                return Ok(Some(gives));
+            }
+            // Further away: what is between is stored later, as a rule. Until
+            // then a number is `undefined` and NaN, and others are null.
+            let hole = if elem == Ty::Num { UNDEFINED } else { self.zero(elem) };
+            self.spec.holes = true;
+            func.emit(&format!(
+                "local.get {at}\ni32.const 0\ni32.lt_s\nif\nunreachable\nend\nloop\nlocal.get {a}\n{hole}\ncall $push_A{k}\nlocal.get {at}\ni32.lt_u\nbr_if 0\nend\n\
+                 local.get {a}\nlocal.get {x}\ncall $push_A{k}\ndrop\nend\nend"
+            ));
             let gives = if keep { self.expr(func, &name(&v))? } else { Ty::Void };
             func.scopes.pop();
             return Ok(Some(gives));

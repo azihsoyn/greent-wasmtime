@@ -297,6 +297,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             new_instances: RefCell::new(Vec::new()),
             with_null: HashSet::new(),
             null_goes: RefCell::new(Vec::new()),
+            nullable: RefCell::default(),
             new_merged: RefCell::new(Vec::new()),
             evolving: HashMap::new(),
             unsure: Vec::new(),
@@ -354,6 +355,9 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
         if out.is_err() && c.spec.library != spec.library {
             spec.library = c.spec.library;
             continue;
+        }
+        if c.spec.holes {
+            c.spec.nullable.extend(c.nullable.take());
         }
         for (shape, to) in c.null_goes.take() {
             c.spec.guesses.entry(shape).or_insert(to);
@@ -464,6 +468,12 @@ struct Spec {
     orders: BTreeMap<String, Vec<String>>,
     /// Whether objects are keys of a Map or Set, so each needs a hash.
     identity: bool,
+    /// Whether TypeScript code stores in arrays at any index: elements before
+    /// it can be missing (`Compiler::element_store`).
+    holes: bool,
+    /// With `holes`, the object, array and function types that the program
+    /// joins with `null`, which have the same `Ty` without it.
+    nullable: BTreeSet<String>,
     /// Whether arrays have a number of their own too: they are keys of a
     /// `Map` or in a `Set`, or `structuredClone` is used.
     array_ids: bool,
@@ -575,6 +585,8 @@ struct Compiler<'a> {
     /// the types that values of them turned out to go to (`null_fits`).
     with_null: HashSet<usize>,
     null_goes: RefCell<Vec<(String, TyKey)>>,
+    /// For `Spec::nullable`.
+    nullable: RefCell<BTreeSet<String>>,
     /// Object types that have to be one, for `Spec::merged`.
     new_merged: RefCell<Vec<(String, String)>>,
     /// The variables of TypeScript that have neither a type nor a value, by
@@ -757,6 +769,8 @@ struct Func {
     missing: records::Missing,
     /// After a read with `Missing::Flag`: code for whether it was there.
     present: Option<String>,
+    /// `missing` for the arms of the `c ? a[i] : b[i]` that comes next.
+    arms_missing: records::Missing,
     /// The call that is compiled, and the type that is expected of it.
     expected: Option<(Span, Ty)>,
     /// In a closure that can suspend (`resume.rs`).
@@ -815,6 +829,7 @@ impl Func {
             opt: 0,
             missing: Default::default(),
             present: None,
+            arms_missing: records::Missing::Trap,
             expected: None,
             resume: None,
             tested: Default::default(),
@@ -1743,7 +1758,12 @@ impl<'a> Compiler<'a> {
                                 if group || given {
                                     missing = records::Missing::Undefined;
                                 }
-                                let got = self.init(func, init, ann, missing)?;
+                                let mut got = self.init(func, init, ann, missing)?;
+                                // `const r = f();` in a generic function, where `f` gives nothing.
+                                if got == Ty::Void && ann.is_none() && !self.in_javascript && matches!(strip(init), ast::Expr::Call(_)) {
+                                    func.emit("global.get $undef");
+                                    got = Ty::Undef;
+                                }
                                 if given && self.takes_undefined(got) {
                                     perhaps = Some(self.non_nullish_undefined(got)).filter(|t| *t != got);
                                     func.perhaps.insert(name.clone());
@@ -1825,6 +1845,8 @@ impl<'a> Compiler<'a> {
                     (None, Ty::Void) => {}
                     // `return f();`, where `f` gives nothing either.
                     (Some(e), Ty::Void) if matches!(strip(e), ast::Expr::Call(_)) => self.effect(func, e)?,
+                    // `const r = f(); return r;` where `R` is void.
+                    (Some(e), Ty::Void) if !self.in_javascript && matches!(strip(e), ast::Expr::Ident(_)) => self.effect(func, e)?,
                     (None, ret) if self.takes_undefined(ret) => func.emit(self.undefined_of(ret)),
                     (Some(e), ret) if ret != Ty::Void => {
                         let perhaps = matches!(strip(e), ast::Expr::Ident(i) if func.perhaps.contains(&*i.sym)) && self.takes_undefined(ret);
@@ -2844,6 +2866,12 @@ impl<'a> Compiler<'a> {
     }
 
     fn conditional(&mut self, func: &mut Func, c: &ast::CondExpr, hint: Option<Ty>) -> R<Ty> {
+        // `ok ? xs[i] : undefined`
+        let nothing = |e: &ast::Expr| matches!(strip(e), ast::Expr::Ident(i) if &*i.sym == "undefined");
+        let mut missing = std::mem::replace(&mut func.arms_missing, records::Missing::Trap);
+        if !self.in_javascript && (nothing(&c.cons) || nothing(&c.alt)) {
+            missing = records::Missing::Undefined;
+        }
         let (yes, no) = (
             self.facts(func, &c.test, false),
             self.facts(func, &c.test, true),
@@ -2888,11 +2916,13 @@ impl<'a> Compiler<'a> {
         let before = func.narrow.clone();
         func.bounds.extend(yes);
         func.narrow_to(narrow_yes);
+        self.missing_in(func, &c.cons, missing);
         let cons = self.arm(func, &c.cons, hint_yes);
         func.bounds.truncate(bounds);
         let after_cons = std::mem::replace(&mut func.narrow, before);
         func.bounds.extend(no);
         func.narrow_to(narrow_no);
+        self.missing_in(func, &c.alt, missing);
         let alt = self.arm(func, &c.alt, hint_no);
         func.bounds.truncate(bounds);
         let ((mut cons_ty, mut cons), (mut alt_ty, mut alt)) = (cons?, alt?);

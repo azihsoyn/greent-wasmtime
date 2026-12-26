@@ -1,0 +1,26 @@
+{
+  p: 'a(b|c)*d',
+  size: 7,
+  got: [ true, true, false, false ],
+  same: true
+}
+{
+  p: '[a-z]+@[a-z]+\\.(com|org)',
+  size: 14,
+  got: [ true, false, false ],
+  same: true
+}
+{
+  p: '[^0-9]?x.y+',
+  size: 7,
+  got: [ true, true, false, false ],
+  same: true
+}
+{
+  p: '(a?)*b|c',
+  size: 7,
+  got: [ true, true, false, false ],
+  same: true
+}
+SyntaxError: missing )
+SyntaxError: unexpected ) at 1

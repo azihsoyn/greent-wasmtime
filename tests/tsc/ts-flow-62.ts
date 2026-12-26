@@ -1,0 +1,1 @@
+const raw = ["a", "b", "c"]; const parse = (s: string): { s: string } | null => (s === "b" ? null : { s }); const all: ({ s: string } | null)[] = []; const parts: (readonly [number, ({ s: string } | null)[]])[] = [[2, [parse("c")]], [0, raw.slice(0, 2).map(parse)]]; for (const [at, es] of parts) es.forEach((e, i) => { all[at + i] = e; }); console.log(all, all.length);
