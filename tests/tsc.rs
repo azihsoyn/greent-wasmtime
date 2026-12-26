@@ -1838,3 +1838,10 @@ fn more_ts_gaps_match_node() {
 fn ts_gaps_3_match_node() {
     run("ts-gaps-3");
 }
+
+/// Loops that keep a narrowed type, elements that need not be there, functions
+/// of the language as values, getters for an interface, methods of unions.
+#[test]
+fn ts_gaps_4_match_node() {
+    run("ts-gaps-4");
+}

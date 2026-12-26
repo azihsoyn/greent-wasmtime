@@ -155,6 +155,14 @@ impl<'a> Compiler<'a> {
         };
         let given = ta.map_or(&[][..], |ta| &ta.params[..]);
         let mut args = self.with_defaults(i, params, given)?;
+        if self.generic_objects.contains_key(&*i.sym) {
+            // `Action<"add">` knows its one string.
+            for (a, t) in args.iter_mut().zip(given) {
+                if let (Ty::Str, [one]) = (*a, &self.literals(t, 0)[..]) {
+                    *a = one.strip_prefix('s').map_or(*a, |s| self.literal(s));
+                }
+            }
+        }
         if self.generic_classes.contains_key(&*i.sym) {
             // A field cannot be `void`.
             args.iter_mut().filter(|t| **t == Ty::Void).for_each(|t| *t = Ty::Undef);
@@ -656,6 +664,7 @@ impl<'a> Compiler<'a> {
     /// Binds what `ts` (a parameter's declared type) says of the type
     /// parameters, given the argument's type `got`.
     fn unify(&self, ts: &ast::TsType, got: Ty, tps: &[String], env: &mut HashMap<String, Ty>) {
+        let got = if let Ty::Lit(_) = got { Ty::Str } else { got };
         // An `any` where a function is expected gives anything, and a function
         // that may be missing gives what it gives.
         if let Ty::Union(u) = got {

@@ -1468,13 +1468,20 @@ impl<'a> Compiler<'a> {
             (t, _) if self.is_unknown(t) => self.any_member(func, m.span, &m.prop, obj),
             (Ty::Obj(c), ast::MemberProp::Computed(_)) if Self::dynamic_key(m) && !self.is_typed(obj) => self.field_by_key(func, m, c, missing),
             // Past the end of an array that can hold `undefined`, too.
-            (Ty::Arr(k), ast::MemberProp::Computed(c)) if matches!(missing, Missing::Undefined | Missing::False | Missing::Flag) || (self.grows(k) && self.takes_undefined(self.elem(k)) && !func.name.starts_with("__")) => {
+            (Ty::Arr(k), ast::MemberProp::Computed(c)) if matches!(missing, Missing::Undefined | Missing::False | Missing::True | Missing::Flag) || (self.grows(k) && self.takes_undefined(self.elem(k)) && !func.name.starts_with("__")) => {
                 let missing = if missing == Missing::Trap { Missing::Undefined } else { missing };
                 let v = func.temp(obj);
                 func.emit(&format!("local.set {v}"));
-                self.index(func, &c.expr)?;
-                let i = func.temp(Ty::Int);
-                func.emit(&format!("local.set {i}"));
+                // Nothing is at -1 or 0.5 either.
+                let i = match self.element_index(func, &c.expr)? {
+                    Some((i, _)) => i,
+                    None => {
+                        self.index(func, &c.expr)?;
+                        let i = func.temp(Ty::Int);
+                        func.emit(&format!("local.set {i}"));
+                        i
+                    }
+                };
                 Ok(self.element_or(func, k, &v, &i, missing))
             }
             (t, ast::MemberProp::Computed(c)) if self.is_typed(t) => {
@@ -1549,6 +1556,60 @@ impl<'a> Compiler<'a> {
     /// Calls method `name` of the object on the stack, of type `ty`.
     /// Whether class `c` has the getter or setter `name`: a method, or a
     /// field with a function if it is that of an object literal.
+    /// `x.m(...)` with `x`, a union of objects that all have an `m`, on the
+    /// stack: the call for the one that it is.
+    fn each_method(&mut self, func: &mut Func, c: &ast::CallExpr, m: &ast::MemberExpr, of: Ty, all: Vec<Ty>) -> R<Ty> {
+        let n = func.label_ids;
+        func.label_ids += 1;
+        let (any, one) = (format!("%any{n}"), format!("%one{n}"));
+        func.scopes.push(Default::default());
+        self.bind_local(func, &any, of);
+        let value = super::records::ident(&any, m.span);
+        let callee = ast::Expr::Member(ast::MemberExpr { obj: Box::new(super::records::ident(&one, m.span)), ..m.clone() });
+        let call = ast::CallExpr { callee: ast::Callee::Expr(Box::new(callee)), ..c.clone() };
+        let state = func.narrow.clone();
+        let mut arms = Vec::new();
+        for t in &all {
+            let before = std::mem::take(&mut func.code);
+            func.scopes.push(Default::default());
+            func.narrow = state.clone();
+            let r = self.expr(func, &value).and_then(|_| {
+                self.from_union(func, *t);
+                self.bind_local(func, &one, *t);
+                self.call(func, &call)
+            });
+            func.scopes.pop();
+            arms.push((*t, std::mem::replace(&mut func.code, before), r?));
+        }
+        self.forget_assigned(func, &c.args);
+        let nothing = arms.iter().all(|a| a.2 == Ty::Void);
+        let gives: Vec<Ty> = arms.iter().map(|a| match a.2 {
+            Ty::Void => Ty::Undef,
+            Ty::Int => Ty::Num,
+            t => t,
+        }).collect();
+        let ty = if nothing { Ty::Void } else { self.union_of(gives) };
+        let (last, count) = (arms.len() - 1, arms.len());
+        for (i, (t, code, got)) in arms.into_iter().enumerate() {
+            if i < last {
+                self.expr(func, &value)?;
+                self.test_any(func, &[t]);
+                func.emit(&if nothing { "if".to_string() } else { format!("if (result {})", self.wt(ty)) });
+            }
+            func.code.push_str(&code);
+            if !nothing {
+                let got = if got == Ty::Void { func.emit("global.get $undef"); Ty::Undef } else { got };
+                self.coerce(func, c.span, ty, got)?;
+            }
+            if i < last {
+                func.emit("else");
+            }
+        }
+        (1..count).for_each(|_| func.emit("end"));
+        func.scopes.pop();
+        Ok(ty)
+    }
+
     pub(super) fn has_accessor(&self, c: usize, name: &str) -> bool {
         self.classes[c].methods.contains_key(name) || self.field(c, name).is_some()
     }
@@ -1787,6 +1848,13 @@ local.set $x
         }
         if matches!(obj, Ty::Fn(_)) && self.loose_arrays(func) && &*p.sym == "toString" {
             return self.library_call(func, c.span, "__text", obj, Vec::new(), None);
+        }
+        if let Ty::Union(u) = obj {
+            let all = self.members(u);
+            let has = |t: &Ty| matches!(t, Ty::Obj(k) if self.classes[*k].methods.contains_key(&*p.sym) || self.classes[*k].generic_methods.contains_key(&*p.sym) || self.field(*k, &p.sym).is_some());
+            if all.iter().all(has) {
+                return self.each_method(func, c, m, obj, all);
+            }
         }
         let Ty::Obj(cid) = obj else {
             return self.err(m.span, format!("{} has no methods", self.tn(obj)));

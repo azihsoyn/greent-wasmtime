@@ -326,7 +326,7 @@ impl<'a> Compiler<'a> {
         let ty = Self::item(e.kind);
         let inside = self.typed_inside(e);
         let or = match missing {
-            Missing::Trap | Missing::Key => {
+            Missing::Trap | Missing::Key | Missing::True => {
                 self.typed_read(func, span, e, true)?;
                 return Ok(ty);
             }

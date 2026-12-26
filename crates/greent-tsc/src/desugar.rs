@@ -168,10 +168,13 @@ pub(super) fn shown_type(e: &ast::Expr) -> Option<ast::TsType> {
                 type_params: n.type_args.clone(),
             }))
         }
-        ast::Expr::Arrow(a) => {
-            let ret = a.return_type.as_ref()?;
-            fn_type(a.params.iter(), &ret.type_ann, span)
-        }
+        ast::Expr::Arrow(a) => match (&a.return_type, &*a.body) {
+            (Some(ret), _) => fn_type(a.params.iter(), &ret.type_ann, span),
+            (None, ast::ArrowFunctionBody::FunctionBody(b)) if !a.is_async && !a.is_generator && !returns_value(&b.stmts) => {
+                fn_type(a.params.iter(), &keyword(K::TsVoidKeyword, span), span)
+            }
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -182,6 +185,16 @@ pub(super) fn fn_type<'p>(params: impl Iterator<Item = &'p ast::Pat>, ret: &ast:
         .map(|p| match p {
             ast::Pat::Ident(b) if b.type_ann.is_some() => Some(ast::TsFnParam::Ident(b.clone())),
             ast::Pat::Rest(r) if r.type_ann.is_some() => Some(ast::TsFnParam::Rest(r.clone())),
+            // One with a default can be left out.
+            ast::Pat::Assign(a) => match &*a.left {
+                ast::Pat::Ident(b) => {
+                    let mut b = b.clone();
+                    b.type_ann = b.type_ann.or_else(|| shown_type(&a.right).map(ann));
+                    b.id.optional = true;
+                    b.type_ann.is_some().then_some(ast::TsFnParam::Ident(b))
+                }
+                _ => None,
+            },
             _ => None,
         })
         .collect();
@@ -368,6 +381,10 @@ impl File {
             _ => return None,
         };
         let t = slot.take().or_else(|| default.as_ref().and_then(shown_type).map(ann));
+        // A function as the default gets the types of its parameters from it.
+        if let (Some(ast::Expr::Arrow(_) | ast::Expr::Fn(_)), ast::Pat::Ident(b)) = (&default, &mut pat) {
+            b.type_ann = t.clone();
+        }
         let temp = self.temp();
         let mut id = name(&temp, span);
         id.optional = default.is_some();

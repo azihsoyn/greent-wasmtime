@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use swc_common::Span;
+use swc_common::{Span, Spanned};
 use swc_ecma_ast as ast;
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
@@ -455,4 +455,106 @@ pub(super) fn kind(name: &str) -> Option<&'static str> {
         n if among(OBJECTS, n) => Some("object"),
         _ => None,
     }
+}
+
+/// Functions of the language that are values in TypeScript, with the types of
+/// their parameters: `xs.map(Math.floor)`.
+const VALUES: [(&str, &str, &str); 9] = [
+    ("Math", "number", "abs acos acosh asin asinh atan atanh cbrt ceil clz32 cos cosh exp expm1 floor fround log log10 log1p log2 round sign sin sinh sqrt tan tanh trunc"),
+    ("Math", "number,number", "atan2 imul pow"),
+    ("Math", "...number", "hypot max min"),
+    ("Number", "unknown", "isFinite isInteger isNaN isSafeInteger"),
+    ("Number", "string", "parseFloat"),
+    ("Array", "unknown", "isArray"),
+    ("String", "...number", "fromCharCode fromCodePoint"),
+    ("JSON", "unknown", "stringify"),
+    ("Date", "string", "parse"),
+];
+
+struct Values(std::collections::HashSet<String>);
+
+impl Values {
+    /// The types of the parameters of `e`, if it is one of `VALUES`.
+    fn found(&self, e: &ast::Expr) -> Option<&'static str> {
+        let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) = e else { return None };
+        let of = obj.as_ident().filter(|of| !self.0.contains(&*of.sym))?;
+        VALUES.iter().find(|(o, _, names)| **o == *of.sym && names.split(' ').any(|n| *n == *p.sym)).map(|v| v.1)
+    }
+
+    /// `Math.max.apply(null, xs)` as `Math.max(...xs)`, and `call` likewise.
+    fn applied(&self, c: &mut ast::CallExpr) {
+        let ast::Callee::Expr(callee) = &c.callee else { return };
+        let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(how), .. }) = &**callee else { return };
+        if self.found(obj).is_none() || c.args.iter().any(|a| a.spread.is_some()) {
+            return;
+        }
+        let f = obj.clone();
+        match (&*how.sym, c.args.len()) {
+            ("call", 1..) => _ = c.args.remove(0),
+            ("apply", 2) => {
+                c.args.remove(0);
+                c.args[0].spread = Some(c.span);
+            }
+            _ => return,
+        }
+        c.callee = ast::Callee::Expr(f);
+    }
+}
+
+impl VisitMut for Values {
+    fn visit_mut_callee(&mut self, c: &mut ast::Callee) {
+        // `Math.max(a)` is a call as it is; so is `Math.max.apply(...)`.
+        if matches!(c, ast::Callee::Expr(e) if matches!(&**e, ast::Expr::Member(m) if matches!(&*m.obj, ast::Expr::Ident(_)) || matches!(&*m.obj, ast::Expr::Member(m) if m.obj.is_ident()))) {
+            return;
+        }
+        c.visit_mut_children_with(self);
+    }
+
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        if let ast::Expr::Call(c) = e {
+            self.applied(c);
+        }
+        e.visit_mut_children_with(self);
+        if let ast::Expr::Unary(ast::UnaryExpr { op: ast::UnaryOp::TypeOf, arg, span }) = &*e {
+            // `typeof Math.max`: the argument became an arrow just now.
+            if matches!(&**arg, ast::Expr::Arrow(_)) {
+                *e = ast::Expr::Lit(ast::Lit::Str(ast::Str { span: *span, value: "function".into(), raw: None }));
+            }
+            return;
+        }
+        let (Some(params), span) = (self.found(e), e.span()) else { return };
+        let (mut pats, mut args) = (Vec::new(), Vec::new());
+        for (i, t) in params.split(',').enumerate() {
+            let id = ast::Ident::new_no_ctxt(format!("%v{i}_{}", span.lo.0).into(), span);
+            let kind = match t.trim_start_matches('.') {
+                "number" => ast::TsKeywordTypeKind::TsNumberKeyword,
+                "string" => ast::TsKeywordTypeKind::TsStringKeyword,
+                _ => ast::TsKeywordTypeKind::TsUnknownKeyword,
+            };
+            let ty = Box::new(ast::TsType::TsKeywordType(ast::TsKeywordType { span, kind }));
+            let ann = |ty| Some(Box::new(ast::TsTypeAnn { span, type_ann: ty }));
+            let value = Box::new(ast::Expr::Ident(id.clone()));
+            if t.starts_with('.') {
+                let ty = Box::new(ast::TsType::TsArrayType(ast::TsArrayType { span, elem_type: ty }));
+                let arg = Box::new(ast::Pat::Ident(ast::BindingIdent { id, type_ann: None }));
+                pats.push(ast::Pat::Rest(ast::RestPat { span, dot3_token: span, arg, type_ann: ann(ty) }));
+                args.push(ast::ExprOrSpread { spread: Some(span), expr: value });
+            } else {
+                pats.push(ast::Pat::Ident(ast::BindingIdent { id, type_ann: ann(ty) }));
+                args.push(ast::ExprOrSpread { spread: None, expr: value });
+            }
+        }
+        let call = ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(e.clone())), args, ..Default::default() });
+        *e = ast::Expr::Arrow(ast::ArrowExpr { span, params: pats, body: Box::new(ast::ArrowFunctionBody::Expr(Box::new(call))), ..Default::default() });
+    }
+}
+
+/// Makes functions of those of the language that a TypeScript file uses as
+/// values.
+pub(super) fn values(m: &mut ast::Module) {
+    let mut own = super::nested::Heads::default();
+    m.visit_with(&mut own);
+    let decls = m.body.iter().filter_map(|i| if let ast::ModuleItem::Stmt(s) = i { Some(s) } else { None });
+    own.0.extend(super::nested::direct(decls));
+    m.visit_mut_with(&mut Values(own.0));
 }

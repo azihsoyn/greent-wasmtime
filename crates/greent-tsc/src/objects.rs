@@ -124,7 +124,8 @@ impl<'a> Compiler<'a> {
             let (ty, optional) = match &*e.ty {
                 ast::TsType::TsOptionalType(o) => (&*o.type_ann, true),
                 ast::TsType::TsRestType(r) => return self.err(r.span, "`...` in a tuple type is not supported yet"),
-                ty => (ty, false),
+                // `[name: string, arg?: number]`
+                ty => (ty, matches!(&e.label, Some(ast::Pat::Ident(l)) if l.id.optional)),
             };
             let literals = self.literals(ty, 0);
             let ty = self.ty(ty)?;
@@ -457,6 +458,14 @@ impl<'a> Compiler<'a> {
             };
             return literals && self.assignable(ty, t);
         }
+        // A getter is read as a field is.
+        let getter = format!("get.{name}");
+        if let Some((sig, _)) = self.classes[got].methods.get(&getter) {
+            return sig.infer || self.assignable(ty, sig.ret);
+        }
+        if let Some((_, Ty::Fn(f))) = self.field(got, &getter) {
+            return self.assignable(ty, self.sig_of(f).ret);
+        }
         match (self.classes[got].methods.get(name), self.fn_member(ty)) {
             (Some((sig, _)), Some(f)) => {
                 let want = self.sig_of(f);
@@ -687,6 +696,46 @@ impl<'a> Compiler<'a> {
         Ok(out)
     }
 
+    /// The call of getter or setter `name` of class `id`, which takes a
+    /// `given` and has to give a `want`.
+    fn accessor_arm(&mut self, id: usize, name: &str, given: Option<Ty>, want: Ty, locals: &mut String) -> R<String> {
+        self.infer_method(id, name)?;
+        let (mut s, sig, call) = if let Some((sig, d)) = self.classes[id].methods.get(name).cloned() {
+            (format!("local.get $o\nref.cast (ref ${})\n", self.cname(d)), sig, format!("call $m_{}_{name}\n", self.classes[d].name))
+        } else {
+            let Some((idx, Ty::Fn(f))) = self.field(id, name) else { unreachable!("there is one") };
+            let t = format!("$fn{f}");
+            if !locals.contains(&format!("(local {t} ")) {
+                let _ = writeln!(locals, "(local {t} (ref null $CL))");
+            }
+            let mut call = format!("local.get {t}\nstruct.get $CL 0\ncall_indirect $fns (type $FT{f})\n");
+            if self.takes_this() {
+                self.wanted.borrow_mut().insert("__giveThis".into());
+                call.insert_str(0, &format!("local.get {t}\nlocal.get $o\ncall $f___giveThis\n"));
+            }
+            let cn = self.cname(id);
+            (format!("local.get $o\nref.cast (ref ${cn})\nstruct.get ${cn} {idx}\nlocal.tee {t}\n"), self.sig_of(f), call)
+        };
+        if let (Some(got), Some(&t)) = (given, sig.params.first()) {
+            if super::leaves_int(t, got) {
+                let key = format!("{}.{name}", self.classes[self.method_root(id, name)].name);
+                self.spec.num_params.insert((key, 0));
+            }
+            if self.assignable(t, got) {
+                self.flow(t, got);
+            }
+            let _ = write!(s, "local.get $a0\n{}", self.convert(got, t));
+        }
+        s.push_str(&call);
+        if want != Ty::Void {
+            self.flow(want, sig.ret);
+            s.push_str(&self.convert(sig.ret, want));
+        } else if sig.ret != Ty::Void {
+            s.push_str("drop\n");
+        }
+        Ok(s)
+    }
+
     /// What `a` does with a value of class `id`.
     fn access_arm(&mut self, a: Access, id: usize, params: &[Ty], result: Ty, locals: &mut String) -> R<String> {
         let (Access::Get(c, f) | Access::Set(c, f) | Access::Call(c, f)) = a else { unreachable!() };
@@ -715,6 +764,7 @@ impl<'a> Compiler<'a> {
                 None if self.classes[id].methods.contains_key(&name) => {
                     Err(format!("`{name}` is a method of `{shown}`, and cannot be read as a value of `{open}` yet"))
                 }
+                None if self.has_accessor(id, &format!("get.{name}")) => self.accessor_arm(id, &format!("get.{name}"), None, want, locals),
                 None => Ok(format!("global.get $undef\n{}", self.convert(Ty::Undef, want))),
             },
             Access::Set(..) => match own {
@@ -728,6 +778,9 @@ impl<'a> Compiler<'a> {
                     let (obj, cn) = cast(self, idx);
                     Ok(format!("{obj}local.get $a0\n{}struct.set ${cn} {idx}\n", self.convert(want, ty)))
                 }
+                None if self.has_accessor(id, &format!("set.{name}")) => self.accessor_arm(id, &format!("set.{name}"), Some(want), Ty::Void, locals),
+                // JavaScript throws there.
+                None if self.has_accessor(id, &format!("get.{name}")) => Ok("unreachable\n".into()),
                 None => Err(format!("`{open}.{name}` is assigned, but `{shown}` has no such field")),
             },
             Access::Call(..) => {
@@ -923,13 +976,23 @@ impl<'a> Compiler<'a> {
         Ok(Some(self.union_of(fits.into_iter().map(Ty::Obj).collect())))
     }
 
+    fn own_accessors(&self, o: &ast::ObjectLit, c: usize) -> bool {
+        o.props.iter().any(|p| {
+            let ast::PropOrSpread::Prop(p) = p else { return false };
+            let ast::Prop::Method(m) = &**p else { return false };
+            prop_name(&m.key).is_some_and(|n| (n.starts_with("get.") || n.starts_with("set.")) && self.field(c, &n).is_none())
+        })
+    }
+
     /// An object literal: an instance of the object type `hint`, or of a type
     /// made from its values.
     pub(super) fn object_lit(&mut self, func: &mut Func, o: &ast::ObjectLit, hint: Option<Ty>) -> R<Ty> {
         let own = own_iterator(o);
         let o = own.as_ref().unwrap_or(o);
         let id = match hint {
-            Some(Ty::Obj(c)) if self.classes[c].object.is_some() => c,
+            // One with getters that the type does not write as such has a type
+            // of its own, which can be taken as the other.
+            Some(Ty::Obj(c)) if self.classes[c].object.is_some() && !self.own_accessors(o, c) => c,
             Some(t) if self.record_value(t).is_some() => return self.record_lit(func, o, t),
             // With methods that use `this`, it has only the properties that
             // are written here.

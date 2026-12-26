@@ -320,6 +320,39 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// Before a loop of TypeScript with its body at `place`: of `entry`, what
+    /// held before it, what the body assigns is taken to hold at the start of
+    /// each pass, unless an earlier compile found otherwise.
+    pub(super) fn keep_narrow(&self, func: &mut Func, place: u32, entry: State) -> State {
+        if self.in_javascript {
+            return Vec::new();
+        }
+        let wide = |k: &String| self.spec.widened.contains(&(func.name.clone(), place, k.clone()));
+        let kept: State = entry.into_iter().filter(|(k, _)| !k.contains('.') && func.narrowed(k).is_none() && !wide(k)).collect();
+        func.narrow_to(kept.clone());
+        kept
+    }
+
+    /// The body of such a loop.
+    pub(super) fn kept_body(&mut self, func: &mut Func, place: u32, kept: &State, body: &ast::Stmt) -> R<()> {
+        let r = self.stmt(func, body);
+        if r.is_err() {
+            // The types that were taken for granted may be why.
+            self.spec.widened.extend(kept.iter().map(|(k, _)| (func.name.clone(), place, k.clone())));
+        }
+        r
+    }
+
+    /// After a pass: what does not hold any more is not kept by the next
+    /// compile.
+    pub(super) fn check_kept(&mut self, func: &Func, place: u32, kept: &State) {
+        for (k, t) in kept {
+            if func.narrowed(k) != Some(*t) {
+                self.spec.widened.insert((func.name.clone(), place, k.clone()));
+            }
+        }
+    }
+
     pub(super) fn narrow_stored(&self, func: &mut Func, key: String, ty: Ty, got: Ty) {
         let got = if got == Ty::Int { Ty::Num } else { got };
         // An `any` stays one where its members could not be used otherwise,

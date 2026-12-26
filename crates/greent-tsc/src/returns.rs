@@ -427,7 +427,7 @@ impl<'a> Compiler<'a> {
                 let given = vec![ast::ExprOrSpread { spread: None, expr: a.expr.clone() }];
                 a.expr = Box::new(ast::Expr::Call(ast::CallExpr { span, callee: string, args: given, ..Default::default() }));
             }
-        } else if self.loose_arrays(func) && name.starts_with("__Number_is") && matches!(&args[..], [a] if a.spread.is_none()) {
+        } else if !func.name.starts_with("__") && name.starts_with("__Number_is") && matches!(&args[..], [a] if a.spread.is_none()) {
             // Only numbers are what these ask for.
             let ty = self.type_aside(func, &args[0].expr)?;
             if !matches!(ty, Ty::Num | Ty::Int) {

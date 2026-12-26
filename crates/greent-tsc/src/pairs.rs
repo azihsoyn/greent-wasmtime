@@ -1,7 +1,11 @@
 //! `new Map(xs.map((x) => [x.name, x]))` and `Object.fromEntries` of such a
 //! list, in TypeScript: `[a, b]` is a pair there, which TypeScript sees from
 //! what takes it. It becomes `__pair(a, b)` (`library.ts`).
+//!
+//! Other rewrites of TypeScript that need no types: `for (const x of a ?? [])`,
+//! whose `[]` has no type of its own, and the types of setters' parameters.
 
+use swc_common::EqIgnoreSpan;
 use swc_ecma_ast as ast;
 use swc_ecma_visit::{VisitMut, VisitMutWith};
 
@@ -65,7 +69,57 @@ fn mapped(e: &mut ast::Expr) {
 
 pub(super) struct Pairs;
 
+/// `for (const x of a ?? []) ...` as `const t = a; if (t != null) for (const x of t) ...`.
+fn if_there(s: &mut ast::Stmt) {
+    let ast::Stmt::ForOf(f) = s else { return };
+    let ast::Expr::Bin(b) = super::strip(&f.right) else { return };
+    if b.op != ast::BinaryOp::NullishCoalescing || !matches!(super::strip(&b.right), ast::Expr::Array(a) if a.elems.is_empty()) {
+        return;
+    }
+    let (span, list) = (f.span, b.left.clone());
+    let t = format!("%list{}", span.lo.0);
+    f.right = Box::new(ident(&t, span));
+    let name = ast::Pat::Ident(ast::Ident::new_no_ctxt(t.as_str().into(), span).into());
+    let d = ast::VarDeclarator { span, name, init: Some(list), definite: false };
+    let list = ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span, kind: ast::VarDeclKind::Const, decls: vec![d], ..Default::default() })));
+    let null = Box::new(ast::Expr::Lit(ast::Lit::Null(ast::Null { span })));
+    let test = Box::new(ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::NotEq, left: Box::new(ident(&t, span)), right: null }));
+    let each = Box::new(std::mem::replace(s, ast::Stmt::Empty(ast::EmptyStmt { span })));
+    let when = ast::Stmt::If(ast::IfStmt { span, test, cons: each, alt: None });
+    *s = ast::Stmt::Block(ast::BlockStmt { span, stmts: vec![list, when], ..Default::default() });
+}
+
 impl VisitMut for Pairs {
+    fn visit_mut_stmt(&mut self, s: &mut ast::Stmt) {
+        s.visit_mut_children_with(self);
+        if_there(s);
+    }
+
+    // A label belongs to the loop itself.
+    fn visit_mut_labeled_stmt(&mut self, l: &mut ast::LabeledStmt) {
+        l.body.visit_mut_children_with(self);
+    }
+
+    /// `set x(v)` next to `get x(): T` takes a `T`.
+    fn visit_mut_class(&mut self, c: &mut ast::Class) {
+        c.visit_mut_children_with(self);
+        let known: Vec<(ast::PropName, bool, Box<ast::TsTypeAnn>)> = c.body.iter().filter_map(|m| match m {
+            ast::ClassMember::Method(m) if m.kind == ast::MethodKind::Getter => Some((m.key.clone(), m.is_static, m.function.return_type.clone()?)),
+            _ => None,
+        }).collect();
+        for m in &mut c.body {
+            let ast::ClassMember::Method(m) = m else { continue };
+            if m.kind != ast::MethodKind::Setter {
+                continue;
+            }
+            let Some(ast::Pat::Ident(b)) = m.function.params.first_mut().map(|p| &mut p.pat) else { continue };
+            let same = |k: &&(ast::PropName, bool, Box<ast::TsTypeAnn>)| k.1 == m.is_static && k.0.eq_ignore_span(&m.key);
+            if let (None, Some(k)) = (&b.type_ann, known.iter().find(same)) {
+                b.type_ann = Some(k.2.clone());
+            }
+        }
+    }
+
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
         e.visit_mut_children_with(self);
         let first = match e {

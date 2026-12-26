@@ -26,7 +26,9 @@ pub(super) enum Missing {
     Undefined,
     /// For elements: any value that is false, with the element's type.
     False,
-    /// The same for elements that cannot be `null` or `undefined`, with code
+    /// For elements: any value that is true, with the element's type.
+    True,
+    /// As with `False`, for elements that cannot be `null` or `undefined`, with code
     /// in `Func::present` that tells whether the element was there; for
     /// others, `undefined`.
     Flag,
@@ -232,6 +234,23 @@ impl<'a> Compiler<'a> {
         r
     }
 
+    /// `a[i] === "x"` in TypeScript, where nothing need be at `i`: what the
+    /// read gives then, which is not the literal.
+    pub(super) fn beside_literal(&self, func: &Func, b: &ast::BinExpr) -> Option<Missing> {
+        use ast::BinaryOp as B;
+        if !matches!(b.op, B::EqEqEq | B::EqEq | B::NotEqEq | B::NotEq) || self.in_javascript || func.name.starts_with("__") {
+            return None;
+        }
+        if !matches!(strip(&b.left), ast::Expr::Member(m) if m.prop.is_computed()) {
+            return None;
+        }
+        match strip(&b.right) {
+            ast::Expr::Lit(ast::Lit::Str(s)) => Some(if s.value.is_empty() { Missing::True } else { Missing::False }),
+            ast::Expr::Lit(ast::Lit::Num(n)) => Some(if n.value == 0.0 { Missing::True } else { Missing::False }),
+            _ => None,
+        }
+    }
+
     /// `r[key]` with `r`, a record of `value`s, on the stack.
     pub(super) fn record_read(&mut self, func: &mut Func, m: &ast::MemberExpr, obj: Ty, value: Ty, missing: Missing) -> R<Ty> {
         let Some(key) = key_of(&m.prop, m.span) else { return self.err(m.span, "this property is not supported yet") };
@@ -260,13 +279,16 @@ impl<'a> Compiler<'a> {
         if flag {
             func.present = Some(format!("local.get {i}\nlocal.get {v}\n{len}\ni32.lt_u\n"));
         }
-        let typed = flag || missing == Missing::False;
+        let one = missing == Missing::True && matches!(elem, Ty::Num | Ty::Int | Ty::Bool | Ty::Str);
+        let typed = flag || one || missing == Missing::False;
         let ty = if typed { elem } else { self.optional(elem) };
         func.emit(&format!("local.get {i}\nlocal.get {v}\n{len}\ni32.lt_u\nif (result {})", self.wt(ty)));
         func.emit(&format!("local.get {v}{items}\nlocal.get {i}\narray.get $A{k}\nelse"));
         if typed {
             if elem == Ty::Str {
-                self.string_units(func, Vec::new());
+                self.string_units(func, if one { vec![0] } else { Vec::new() });
+            } else if one {
+                func.emit(if elem == Ty::Num { "f64.const 1" } else { "i32.const 1" });
             } else {
                 func.emit(self.zero(elem));
             }
@@ -1023,6 +1045,10 @@ impl<'a> Compiler<'a> {
                 self.shape(span, all)
             }
             ("Pick" | "Omit", [t, k]) => {
+                let of = self.ty(t)?;
+                if self.record_value(of).is_some() {
+                    return Ok(of);
+                }
                 let names = self.literals(k, 0);
                 let mut all = fields(t)?;
                 all.retain(|m| names.contains(&format!("s{}", m.name)) == (name == "Pick"));

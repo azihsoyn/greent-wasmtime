@@ -323,6 +323,10 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) 
             spec.method_instances.extend(new_methods);
             continue;
         }
+        if out.is_err() && c.spec.widened != spec.widened {
+            spec.widened = c.spec.widened;
+            continue;
+        }
         // The error may be that the type of an object is not there yet.
         if out.is_err() && c.spec.made != spec.made {
             spec.made = c.spec.made;
@@ -358,6 +362,10 @@ struct Spec {
     /// Array types (as TypeScript writes them) that `push` or `pop` is used
     /// on: a struct of a backing array and a length. Others are plain arrays.
     grow: HashSet<String>,
+    /// Loops of TypeScript, by the function and the place of the body, with
+    /// the variables that do not have the type at the end of a pass that they
+    /// were narrowed to before the loop.
+    widened: HashSet<(String, u32, String)>,
     /// Array types that `[]` is used for in TypeScript. An element that is
     /// stored in one of them can be one more than it has, so those grow.
     empty: HashSet<String>,
@@ -1674,12 +1682,16 @@ impl<'a> Compiler<'a> {
         fresh: &[(String, usize)],
     ) -> R<()> {
         let int_counter = func.counter.take();
-        // What the loop assigns is not known at the start of a pass.
+        // What the loop assigns is not known at the start of a pass, except
+        // where each pass ends as it began.
+        let place = body.span().lo.0;
+        let entry = func.narrow.clone();
         for e in [post_test, test, update].into_iter().flatten() {
             self.forget_assigned(func, e);
         }
         self.forget_assigned(func, body);
         let (breaks, continues) = flow::jumps(body);
+        let kept = if breaks || continues { Vec::new() } else { self.keep_narrow(func, place, entry) };
         let mut before = func.narrow.clone();
         let at = func.code.len();
         func.loops.push(LoopReads { at, reads: Vec::new(), counter: None, test: None });
@@ -1715,7 +1727,7 @@ impl<'a> Compiler<'a> {
         let pass = func.narrow.clone();
         self.begin_continue(func, named);
         let body_at = func.code.len();
-        self.stmt(func, body)?;
+        self.kept_body(func, place, &kept, body)?;
         self.end_continue(func, named);
         if continues {
             func.narrow = pass;
@@ -1740,6 +1752,7 @@ impl<'a> Compiler<'a> {
             (None, _) => {}
         }
         func.loops.last_mut().expect("pushed above").counter = counter;
+        self.check_kept(func, place, &kept);
         match post_test {
             Some(t) => {
                 self.cond(func, t)?;
@@ -2075,6 +2088,11 @@ impl<'a> Compiler<'a> {
         self.coerce(func, a.right.span(), ty, got)?;
         self.place_set(func, &place, ty, keep);
         self.narrow_assigned(func, &assign_target(a), got);
+        // `(m = new Map())` is a `Map`, though `m` can be undefined.
+        if let (Ty::Union(_), Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_), true, false) = (ty, got, keep, self.in_javascript) {
+            self.from_union(func, got);
+            return Ok(got);
+        }
         Ok(ty)
     }
 
@@ -2595,6 +2613,23 @@ impl<'a> Compiler<'a> {
                 func.emit(&format!("ref.cast {}", self.wt(want)));
                 Ok(want)
             }
+            // `xs.map(f) as [number, number]`: a tuple of the elements.
+            (Ty::Obj(c), Ty::Arr(_)) if self.is_tuple(c) => {
+                let from = format!("%list{}", func.label_ids);
+                func.label_ids += 1;
+                func.scopes.push(Default::default());
+                self.bind_local(func, &from, got);
+                let element = |i: usize| {
+                    let index = Box::new(ast::Expr::Lit(ast::Lit::Num(ast::Number { span, value: i as f64, raw: None })));
+                    let prop = ast::MemberProp::Computed(ast::ComputedPropName { span, expr: index });
+                    Some(records::arg(ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(records::ident(&from, span)), prop })))
+                };
+                let elems = (0..self.classes[c].fields.len()).map(element).collect();
+                let ty = self.expr_hint(func, &ast::Expr::Array(ast::ArrayLit { span, elems }), Some(want));
+                func.scopes.pop();
+                self.coerce(func, span, want, ty?)?;
+                Ok(want)
+            }
             _ => self.err(span, format!("{} cannot be taken as {}", self.tn(got), self.tn(want))),
         }
     }
@@ -3040,6 +3075,9 @@ impl<'a> Compiler<'a> {
             // An int32 constant or bitwise result next to an i32 (a field's)
             // compares as an i32.
             if li || ri {
+                if let Some(missing) = self.beside_literal(func, b).filter(|_| !li) {
+                    func.missing = missing;
+                }
                 let (l, left) = self.side(func, &b.left, li)?;
                 let (r, right) = self.side(func, &b.right, ri)?;
                 if l.numeric() && r.numeric() {
@@ -3063,7 +3101,10 @@ impl<'a> Compiler<'a> {
             }
             return Ok(Ty::Bool);
         }
-        let mut l = self.expr_opt(func, &b.left)?;
+        let mut l = match self.beside_literal(func, b) {
+            Some(missing) => self.expr_missing(func, &b.left, missing)?,
+            None => self.expr_opt(func, &b.left)?,
+        };
         if matches!(b.op, B::Add | B::Sub | B::Mul | B::Div | B::Mod) {
             return self.arith(func, b.span, b.op, l, Some(&b.left), &b.right);
         }
@@ -3312,6 +3353,21 @@ impl<'a> Compiler<'a> {
         if console_method(&c.callee).is_some() {
             self.console_log(func, c)?;
             return Ok(Ty::Void);
+        }
+        // `const [a, b = 1] = tuple`
+        if let (ast::Expr::Ident(i), [of, ast::ExprOrSpread { expr: at, .. }]) = (&**callee, &c.args[..]) {
+            if &*i.sym == "__element" {
+                if let (Ty::Obj(t), ast::Expr::Lit(ast::Lit::Num(n))) = (self.aside(func, &of.expr)?.0, &**at) {
+                    if self.is_tuple(t) {
+                        if n.value as usize >= self.classes[t].fields.len() {
+                            func.emit("global.get $undef");
+                            return Ok(Ty::Undef);
+                        }
+                        let prop = ast::MemberProp::Computed(ast::ComputedPropName { span: c.span, expr: at.clone() });
+                        return self.expr(func, &ast::Expr::Member(ast::MemberExpr { span: c.span, obj: of.expr.clone(), prop }));
+                    }
+                }
+            }
         }
         if matches!(&**callee, ast::Expr::Ident(i) if &*i.sym == "__hash") {
             return self.hash(func, c);
