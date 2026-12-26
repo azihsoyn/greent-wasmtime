@@ -652,7 +652,7 @@ impl Types {
             if self.infer.is_dictionary(c) {
                 return (s.bits & !(NULL | UNDEF) == 0 && !s.holds_functions() && self.infer.all_dictionaries(c)).then(|| or_nothing(s, dictionary(span), span));
             }
-            if s.bits & !(NULL | UNDEF) != 0 || !self.top.contains(name) || s.holds_functions() || self.grown.all.contains(name) {
+            if s.bits & !(NULL | UNDEF) != 0 || !(self.top.contains(name) || self.infer.is_typed(s)) || s.holds_functions() || self.grown.all.contains(name) {
                 return None;
             }
             let type_name = ast::TsEntityName::Ident(ast::Ident::new_no_ctxt(name.into(), span));

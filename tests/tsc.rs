@@ -1187,3 +1187,9 @@ fn buffer_matches_node() {
 fn overrides_match_node() {
     run("overrides");
 }
+
+/// JavaScript: typed arrays in parameters, fields and results.
+#[test]
+fn js_typed_matches_node() {
+    run_file("js-typed", "js");
+}

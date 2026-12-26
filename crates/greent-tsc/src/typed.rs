@@ -49,6 +49,11 @@ pub(super) fn element_size(class: &str) -> Option<f64> {
     KINDS.iter().find(|k| k.name == class).map(|k| f64::from(1 << k.store))
 }
 
+/// The names of the classes.
+pub(super) fn names() -> impl Iterator<Item = &'static str> {
+    KINDS.iter().map(|k| k.name).chain(["Buffer"])
+}
+
 /// Whether they are names of `buffer.ts`.
 pub(super) fn buffers(wanted: &std::collections::HashSet<String>) -> bool {
     ["Buffer", "atob", "btoa"].iter().any(|n| wanted.contains(*n))
@@ -302,6 +307,30 @@ impl<'a> Compiler<'a> {
             func.emit("else\nglobal.get $undef\nend");
         }
         Ok(or)
+    }
+
+    /// `a[i]` in JavaScript, with the typed array on the stack: a number, or
+    /// `undefined` past the end. `None` if `i` is not a number, with the
+    /// typed array still there.
+    pub(super) fn typed_opt(&mut self, func: &mut Func, span: Span, ty: Ty, of: &ast::Expr, index: &ast::Expr) -> R<Option<Ty>> {
+        let var = self.typed_var(func, of);
+        let (kind, class) = self.typed_kind(ty).expect("checked by the caller");
+        let of = func.temp(ty);
+        func.emit(&format!("local.set {of}"));
+        let Some((index, _)) = self.element_index(func, index)? else {
+            func.emit(&format!("local.get {of}"));
+            return Ok(None);
+        };
+        let e = Element { kind, class, of, index, var };
+        let to_opt = |func: &mut Func| if Self::item(kind) == Ty::Int { func.emit("f64.convert_i32_s") } else { Self::to_opt(func) };
+        func.emit(&format!("{}\nif (result f64)\n{}\n{}", self.typed_direct(&e), self.typed_place(&e), KINDS[kind].read));
+        to_opt(func);
+        func.emit(&format!("else\n{}if (result f64)\nlocal.get {}", self.typed_inside(&e), e.of));
+        let got = self.typed_call(func, span, &e, "__get", None)?;
+        self.coerce(func, span, Self::item(kind), got)?;
+        to_opt(func);
+        func.emit(&format!("else\n{}\nend\nend", super::opt::UNDEFINED));
+        Ok(Some(Ty::Opt))
     }
 
     fn typed_read(&mut self, func: &mut Func, span: Span, e: &Element, check: bool) -> R<()> {

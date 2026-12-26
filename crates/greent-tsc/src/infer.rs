@@ -139,6 +139,8 @@ pub(super) struct Infer {
     classes: Vec<Class>,
     class_at: HashMap<u32, usize>,
     class_named: HashMap<String, usize>,
+    /// The library's typed arrays, which are classes without members here.
+    typed: HashMap<String, usize>,
     scopes: Vec<HashMap<String, Declared>>,
     escaped: BTreeSet<u32>,
     /// Arrays and classes whose values can be anywhere.
@@ -176,6 +178,10 @@ pub(super) fn infer(files: &[Vec<ast::Stmt>], outside: Option<&HashSet<String>>,
     for c in 0..i.classes.len() {
         let Some(p) = i.classes[c].parent.clone() else { continue };
         i.classes[c].foreign |= !i.class_named.contains_key(&p);
+    }
+    for name in super::typed::names().filter(|n| !i.class_named.contains_key(*n)).collect::<Vec<_>>() {
+        i.typed.insert(name.into(), i.classes.len());
+        i.classes.push(Class { name: name.into(), foreign: true, ..Class::default() });
     }
     // The library calls these.
     if !super::primitives::defined(files).is_empty() {
@@ -634,6 +640,20 @@ impl Infer {
         self.scopes.iter().rev().find_map(|s| s.get(name)).copied()
     }
 
+    /// The typed array that `e` names.
+    fn typed_class(&self, e: &ast::Expr) -> Option<Set> {
+        let ast::Expr::Ident(i) = bare(e) else { return None };
+        if self.lookup(&i.sym).is_some() {
+            return None;
+        }
+        self.typed.get(&*i.sym).map(|c| Set { class: Some(*c), ..Set::default() })
+    }
+
+    /// Whether `of` is a typed array, or not there.
+    pub(super) fn is_typed(&self, of: &Set) -> bool {
+        of.bits & !(NULL | UNDEF) == 0 && of.fns.is_empty() && of.more.is_empty() && of.class.is_some_and(|c| self.typed.get(&self.classes[c].name) == Some(&c))
+    }
+
     fn class_of(&self, e: &ast::Expr) -> Option<usize> {
         let ast::Expr::Ident(i) = bare(e) else { return None };
         self.class_at.get(&self.lookup(&i.sym)?.at).copied()
@@ -935,6 +955,9 @@ impl Infer {
                 }
             }
         }
+        if self.is_typed(of) && matches!(x, "length" | "byteLength" | "byteOffset") {
+            return just(NUM);
+        }
         if x == "length" && of.class.is_none() && of.fns.is_empty() && of.bits != 0 && of.bits & !(STR | ARR | NULL | UNDEF) == 0 {
             return just(NUM);
         }
@@ -1093,6 +1116,9 @@ impl Infer {
                         return to.clone();
                     }
                 }
+                if let (Some(of), "from" | "of" | "alloc" | "allocUnsafe" | "concat") = (self.typed_class(&m.obj), name) {
+                    return of;
+                }
                 return match (&*i.sym, name) {
                     ("Math", _) | ("Date" | "performance", "now") | ("Number", "parseInt" | "parseFloat") => just(NUM),
                     ("Number", "isInteger" | "isNaN" | "isFinite" | "isSafeInteger") | ("Array", "isArray") => just(BOOL),
@@ -1143,6 +1169,15 @@ impl Infer {
             }
         }
         args.0.iter().for_each(|a| self.escape(a));
+        if self.is_typed(&of) {
+            return match name {
+                "slice" | "subarray" | "map" | "filter" | "fill" | "reverse" | "sort" | "copyWithin" | "toSorted" | "toReversed" | "with" => Set { bits: 0, ..of },
+                "indexOf" | "lastIndexOf" | "findIndex" => just(NUM),
+                "join" | "toString" => just(STR),
+                "includes" | "some" | "every" => just(BOOL),
+                _ => just(ANY),
+            };
+        }
         if of.class.is_some_and(|c| self.is_shape(c)) && of.bits & !(NULL | UNDEF) == 0 {
             // Functions that are stored there are called by anyone.
             return just(ANY);
@@ -1640,7 +1675,7 @@ impl Infer {
                     }
                 }
                 args.0.iter().for_each(|a| self.escape(a));
-                just(ANY)
+                self.typed_class(&n.callee).unwrap_or(just(ANY))
             }
             ast::Expr::Member(m) => {
                 if let (Some(c), ast::MemberProp::Ident(p)) = (self.class_of(&m.obj), &m.prop) {
@@ -1672,8 +1707,11 @@ impl Infer {
                             // Not known yet.
                             return of;
                         }
-                        if of.only_arrays() && key.class.is_none() && key.fns.is_empty() && key.bits & !(NUM | UNDEF) == 0 {
+                        if of.only_arrays() && number {
                             return self.element(&of);
+                        }
+                        if self.is_typed(&of) && number {
+                            return just(NUM | UNDEF);
                         }
                         self.escape(&of);
                         self.named(&of, &key, text(&k.expr));

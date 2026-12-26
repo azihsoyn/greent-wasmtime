@@ -685,10 +685,12 @@ impl<'a> Compiler<'a> {
         if ty == Ty::Str {
             return self.library_call(func, c.span, &format!("__{what}OfText"), ty, Vec::new(), None).map(Some);
         }
-        if what == "keys" && !self.plain_keys(ty) {
+        // The items of a typed array are not its fields.
+        let typed = self.is_typed(ty);
+        if what == "keys" && (typed || !self.plain_keys(ty)) {
             return self.library_call(func, c.span, "__keysOf", ty, Vec::new(), None).map(Some);
         }
-        if self.is_unknown(ty) {
+        if typed || self.is_unknown(ty) {
             return self.library_call(func, c.span, &format!("__{what}Of"), ty, Vec::new(), None).map(Some);
         }
         let Ty::Obj(id) = ty else { return self.err(x.span(), format!("`Object.{what}` of {} is not supported yet", self.tn(ty))) };

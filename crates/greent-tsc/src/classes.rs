@@ -1355,6 +1355,12 @@ impl<'a> Compiler<'a> {
             self.coerce(func, m.span, unknown, obj)?;
             return self.any_member(func, m.span, &m.prop, unknown);
         }
+        if let (true, true, ast::MemberProp::Computed(c)) = (self.loose_arrays(func), self.is_typed(obj), &m.prop) {
+            return match self.typed_opt(func, m.span, obj, &m.obj, &c.expr)? {
+                Some(ty) => Ok(ty),
+                None => self.any_element(func, m.span, &c.expr, obj),
+            };
+        }
         // `m[1]` and `m.length` of a match are those of its groups.
         if self.is_match(obj) && (matches!(m.prop, ast::MemberProp::Computed(_)) || matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "length")) {
             let items = self.match_items(func, obj);
