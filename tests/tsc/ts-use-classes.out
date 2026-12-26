@@ -1,0 +1,8 @@
+[ 'Circle#1', 'Rect#2 2x3', 'Square#3 1.5x1.5' ] [{"type":"Circle","area":3.142},{"type":"Rect","area":6},{"type":"Square","area":2.25}]
+[ 3, 1, 2 ]
+25 5
+$4.05 4.05 true
+[ 0, 2, 4 ] 3 [object Range] [ 0, 1, 4 ]
+[ 'a25', 'r1', 'a6' ]
+1 true
+25.0 true true

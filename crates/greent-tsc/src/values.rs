@@ -206,7 +206,16 @@ impl<'a> Compiler<'a> {
         if r == Ty::Void {
             return self.err(b.right.span(), "a void value has no result");
         }
-        let ty = self.joined(left, r);
+        // `keep ?? (() => true)`: two functions, of which one can stand for
+        // the other.
+        let one = match (left, r) {
+            (Ty::Fn(_), Ty::Fn(_)) if left != r && !self.loose_arrays(func) => {
+                let fits = |want: &Ty| self.assignable(*want, left) && self.assignable(*want, r);
+                hint.filter(|h| matches!(h, Ty::Fn(_))).into_iter().chain([left, r]).find(fits)
+            }
+            _ => None,
+        };
+        let ty = one.unwrap_or_else(|| self.joined(left, r));
         func.emit(&format!("if (result {})", self.wt(ty)));
         if left == Ty::Null {
             func.emit("ref.null none");
@@ -215,11 +224,11 @@ impl<'a> Compiler<'a> {
             if l != left {
                 self.from_union(func, left);
             }
-            func.code.push_str(Self::join_code(left, ty));
+            func.code.push_str(&one.map_or_else(|| Self::join_code(left, ty).to_string(), |to| self.convert(left, to)));
         }
         func.emit("else");
         func.code.push_str(&right);
-        func.code.push_str(Self::join_code(r, ty));
+        func.code.push_str(&one.map_or_else(|| Self::join_code(r, ty).to_string(), |to| self.convert(r, to)));
         func.emit("end");
         Ok(ty)
     }

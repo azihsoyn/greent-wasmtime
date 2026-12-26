@@ -645,10 +645,15 @@ impl<'a> Compiler<'a> {
         let mut late = None;
         // Calls that give a function, as `by((x) => x.v)` in `xs.map(by(...))`.
         let mut calls = Vec::new();
+        let mut objects = Vec::new();
         for (t, a) in pairs.iter().filter(|(_, a)| !is_closure(a)) {
             if let Err(e) = self.infer_from(func, t, &a.expr, tps, env) {
                 if !self.in_javascript && matches!(super::strip(&a.expr), ast::Expr::Call(_)) {
                     calls.push(swc_common::Spanned::span(&a.expr));
+                }
+                if let (ast::Expr::Object(o), false) = (super::strip(&a.expr), self.in_javascript) {
+                    objects.push((*t, o));
+                    continue;
                 }
                 // It may need the types that the others give, as the function
                 // in `f(rows, [{ show: (v) => ... }])` does.
@@ -658,6 +663,11 @@ impl<'a> Compiler<'a> {
         let is_closure = |a: &ast::ExprOrSpread| is_closure(a) || calls.contains(&swc_common::Spanned::span(&a.expr));
         if let Some(e) = late.filter(|_| calls.is_empty() && !tps.iter().all(|p| env.contains_key(p))) {
             result = Err(e);
+        }
+        for (t, o) in objects {
+            if result.is_ok() {
+                result = self.infer_object(func, t, o, tps, env);
+            }
         }
         if result.is_ok() {
             for (t, a) in pairs.iter().filter(|(_, a)| is_closure(a)) {
@@ -753,6 +763,70 @@ impl<'a> Compiler<'a> {
                 env.insert(p, self.unknown());
             }
         }
+    }
+
+    /// Binds what the object literal `o` says of the type parameters, where a
+    /// `ts` is expected: each property as an argument for the type of the
+    /// member, so that `{ map: (x) => x + 1 }` can leave out the type of `x`.
+    fn infer_object(&mut self, func: &mut Func, ts: &ast::TsType, o: &ast::ObjectLit, tps: &[String], env: &mut HashMap<String, Ty>) -> R<()> {
+        // The members, and for `Visitor<R>`, its type parameters and arguments.
+        let (members, given): (&[ast::TsTypeElement], Vec<(String, &ast::TsType)>) = match super::strip_ts(ts) {
+            ast::TsType::TsTypeLit(l) => (&l.members, Vec::new()),
+            ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::Ident(i), type_params: Some(ta), .. }) => {
+                let (params, members) = match (self.generic_objects.get(&*i.sym), self.aliases.get(&*i.sym).map(|a| (&a.type_params, super::strip_ts(&a.type_ann)))) {
+                    (Some(d), _) => (d.type_params, d.members),
+                    (None, Some((params, ast::TsType::TsTypeLit(l)))) => (params, &l.members[..]),
+                    _ => return Ok(()),
+                };
+                (members, Self::type_param_names(params).into_iter().zip(ta.params.iter().map(|t| &**t)).collect())
+            }
+            _ => return Ok(()),
+        };
+        let (mut pats, mut args) = (Vec::new(), Vec::new());
+        for p in &o.props {
+            let ast::PropOrSpread::Prop(p) = p else { continue };
+            let (key, value) = match &**p {
+                ast::Prop::KeyValue(kv) => (&kv.key, (*kv.value).clone()),
+                ast::Prop::Method(m) => (&m.key, ast::Expr::Fn(ast::FnExpr { ident: None, function: m.function.clone() })),
+                _ => continue,
+            };
+            let Some(name) = super::objects::prop_name(key) else { continue };
+            let is = |k: &ast::Expr| matches!(k, ast::Expr::Ident(k) if *k.sym == *name);
+            let ty = members.iter().find_map(|m| match m {
+                ast::TsTypeElement::TsPropertySignature(p) if is(&p.key) => p.type_ann.as_ref().map(|t| (*t.type_ann).clone()),
+                ast::TsTypeElement::TsMethodSignature(m) if is(&m.key) && m.type_params.is_none() => m.type_ann.as_ref().map(|ret| {
+                    ast::TsType::TsFnOrConstructorType(ast::TsFnOrConstructorType::TsFnType(ast::TsFnType { span: m.span, params: m.params.clone(), type_params: None, type_ann: ret.clone() }))
+                }),
+                _ => None,
+            });
+            let Some(ty) = ty else { continue };
+            let span = swc_common::Spanned::span(&ty);
+            let id = ast::Ident::new_no_ctxt("%p".into(), span);
+            pats.push(ast::Pat::Ident(ast::BindingIdent { id, type_ann: Some(Box::new(ast::TsTypeAnn { span, type_ann: Box::new(ty) })) }));
+            args.push(super::records::arg(value));
+        }
+        let pats: Vec<&ast::Pat> = pats.iter().collect();
+        if given.is_empty() {
+            return self.infer(func, &pats, &args, tps, env);
+        }
+        // What is known of the type parameters that the arguments name.
+        let mut inner = HashMap::new();
+        for (name, t) in &given {
+            self.type_env.borrow_mut().push(env.clone());
+            let ty = self.ty(t);
+            self.type_env.borrow_mut().pop();
+            if let Ok(ty) = ty {
+                inner.insert(name.clone(), ty);
+            }
+        }
+        let names: Vec<String> = given.iter().map(|g| g.0.clone()).collect();
+        self.infer(func, &pats, &args, &names, &mut inner)?;
+        for (name, t) in given {
+            if let Some(got) = inner.get(&name) {
+                self.unify(t, *got, tps, env);
+            }
+        }
+        Ok(())
     }
 
     /// Binds what `ts` (a parameter's declared type) says of the type
@@ -871,13 +945,14 @@ impl<'a> Compiler<'a> {
             (ast::TsType::TsTypeLit(l), got) => self.unify_members(&l.members, got, tps, env),
             // `T | Promise<T>`, for a value or a promise of one.
             (ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u)), got)
-                if matches!(&u.types[..], [t, p] if is_promise_of(p, t)) =>
+                if matches!(&u.types[..], [t, p] if is_promise_of(p, t) || is_promise_of(t, p)) =>
             {
+                let value = usize::from(is_promise_of(&u.types[0], &u.types[1]));
                 let got = match self.awaited(got) {
                     Ty::Void => Ty::Undef,
                     t => t,
                 };
-                self.unify(&u.types[0], got, tps, env);
+                self.unify(&u.types[value], got, tps, env);
             }
             // `A<T> | B<T> | T | null`: each member for what it can be.
             (ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u)), got)

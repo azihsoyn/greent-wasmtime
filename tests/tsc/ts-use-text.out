@@ -1,0 +1,9 @@
+[ [ 'the', 3 ], [ 'brown', 1 ], [ 'dog', 1 ] ] { the: 3, brown: 1, dog: 1 }
+[ 'the quick', 'brown fox', 'jumps over', 'the lazy dog', 'the end' ]
+name  |    v
+apple |  1.5
+fig   | 22.0
+[ 'IV', 'IX', 'XIV', 'MCMXCIV', 'MMXXIV' ]
+<b>a&lt;b</b>2
+aGVsbG8= hi a%20b%26c é✓ [ 'a', 'b', 'c' ] camel_case_word olléh
+fooBarBaz xxx c -1 true true 12 ff 3

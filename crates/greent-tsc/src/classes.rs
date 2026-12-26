@@ -1194,14 +1194,22 @@ impl<'a> Compiler<'a> {
     }
 
     /// The elements of the tuple in the variable `name`, as an array.
-    pub(super) fn tuple_items(&self, name: &str, id: usize, span: Span) -> ast::ArrayLit {
+    pub(super) fn tuple_items(&self, name: &str, id: usize, span: Span) -> ast::Expr {
         let tuple = || Box::new(ast::Expr::Ident(ast::Ident::new_no_ctxt(name.into(), span)));
         let elem = |i: usize| {
             let at = Box::new(ast::Expr::Lit(ast::Lit::Num(ast::Number { span, value: i as f64, raw: None })));
             let prop = ast::MemberProp::Computed(ast::ComputedPropName { span, expr: at });
             Some(ast::ExprOrSpread { spread: None, expr: Box::new(ast::Expr::Member(ast::MemberExpr { span, obj: tuple(), prop })) })
         };
-        ast::ArrayLit { span, elems: (0..self.classes[id].fields.len()).map(elem).collect() }
+        let (n, least) = (self.classes[id].fields.len(), self.tuple_least(id));
+        let items = ast::Expr::Array(ast::ArrayLit { span, elems: (0..n).map(elem).collect() });
+        if least == n {
+            return items;
+        }
+        // Those that were left out are not there.
+        let least = ast::Expr::Lit(ast::Lit::Num(ast::Number { span, value: least as f64, raw: None }));
+        let callee = ast::Callee::Expr(Box::new(super::records::ident("__trimmed", span)));
+        ast::Expr::Call(ast::CallExpr { span, callee, args: vec![super::records::arg(items), super::records::arg(least)], ..Default::default() })
     }
 
     /// A method of the tuple on the stack: that of an array of its elements.
@@ -1213,7 +1221,7 @@ impl<'a> Compiler<'a> {
         func.scopes.push(Default::default());
         self.bind_local(func, "%tuple", Ty::Obj(id));
         let span = m.span;
-        let obj = Box::new(ast::Expr::Array(self.tuple_items("%tuple", id, span)));
+        let obj = Box::new(self.tuple_items("%tuple", id, span));
         let m = ast::MemberExpr { span, obj, prop: m.prop.clone() };
         let c = ast::CallExpr { callee: ast::Callee::Expr(Box::new(ast::Expr::Member(m.clone()))), ..c.clone() };
         let r = self.method_call(func, &c, &m);
@@ -1489,6 +1497,13 @@ impl<'a> Compiler<'a> {
                 return self.accessor(func, m.span, obj, &format!("get.{name}"), Vec::new());
             }
             if name == "length" && self.is_tuple(c) {
+                if self.tuple_least(c) < self.classes[c].fields.len() {
+                    let (x, end) = (func.temp(obj), format!("$length{}", func.label_ids));
+                    func.label_ids += 1;
+                    let code = self.tuple_length(c, &format!("local.get {x}"), &|n| format!("f64.const {n}\nbr {end}"));
+                    func.emit(&format!("local.set {x}\nblock {end} (result f64)\n{code}\nend"));
+                    return Ok(Ty::Num);
+                }
                 func.emit("drop");
                 return Ok(Self::number(func, self.classes[c].fields.len() as f64));
             }

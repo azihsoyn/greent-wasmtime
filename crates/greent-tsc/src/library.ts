@@ -297,6 +297,13 @@ function __array_flat<T>(a: T[][]): T[] {
   return out;
 }
 
+// The elements of a tuple without those at its end that were left out.
+function __trimmed<T>(a: T[], least: number): T[] {
+  let n = a.length;
+  while (n > least && a[n - 1] === undefined) n--;
+  return n === a.length ? a : a.slice(0, n);
+}
+
 // `xs.flat(depth)`, and that of arrays with other values between them.
 function __array_flatAs<T, U>(a: T[], depth: number): U[] {
   const out: U[] = [];

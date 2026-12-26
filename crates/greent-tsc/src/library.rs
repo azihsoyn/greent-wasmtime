@@ -535,7 +535,7 @@ impl<'a> Compiler<'a> {
 
     /// Whether it is an array for `Array.isArray`: also a match is one.
     pub(super) fn like_array(&self, t: Ty) -> bool {
-        matches!(t, Ty::Arr(_)) || self.library_class(t, "RegExpMatchArray").is_some()
+        matches!(t, Ty::Arr(_)) || matches!(t, Ty::Obj(c) if self.is_tuple(c)) || self.library_class(t, "RegExpMatchArray").is_some()
     }
 
     /// `Array.from(...)` and `Array.isArray(x)`; `None` for anything else.

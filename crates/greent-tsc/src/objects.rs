@@ -18,11 +18,15 @@ use swc_ecma_ast as ast;
 use swc_ecma_visit::{Visit, VisitWith};
 
 
+use super::records::ident;
 use super::{strip, unions, Class, Compiler, Func, Kind, Ty, TyKey, R};
 
 /// Between the fields in a shape's name, and before each literal of a field.
 const FIELD: char = '\u{1}';
 const LITERAL: char = '\u{2}';
+/// Among the literals of a tuple's element: it can be left out. Those of
+/// types start with `s`, `n` or `b`.
+const LEFT_OUT: &str = "?";
 
 /// What declares an object type.
 #[derive(Clone)]
@@ -190,7 +194,10 @@ impl<'a> Compiler<'a> {
                 // `[name: string, arg?: number]`
                 ty => (ty, matches!(&e.label, Some(ast::Pat::Ident(l)) if l.id.optional)),
             };
-            let literals = self.literals(ty, 0);
+            let mut literals = self.literals(ty, 0);
+            if optional {
+                literals.push(LEFT_OUT.into());
+            }
             let ty = self.ty(ty)?;
             members.push(Member { name: i.to_string(), ty: if optional { self.optional(ty) } else { ty }, literals });
         }
@@ -224,6 +231,28 @@ impl<'a> Compiler<'a> {
 
     pub(super) fn is_tuple(&self, c: usize) -> bool {
         matches!(&self.classes[c].object, Some(Object::Shape(m)) if tuple_members(m))
+    }
+
+    /// How many elements a tuple of type `c` has at least: those before the
+    /// ones that can be left out.
+    pub(super) fn tuple_least(&self, c: usize) -> usize {
+        let Some(Object::Shape(m)) = &self.classes[c].object else { return self.classes[c].fields.len() };
+        m.iter().rposition(|m| !m.literals.iter().any(|l| l == LEFT_OUT)).map_or(0, |i| i + 1)
+    }
+
+    /// `(tuple) => length`: the code for the tuple of type `c` that `get`
+    /// reads, where `there(n)` is what a tuple with `n` elements does.
+    pub(super) fn tuple_length(&self, c: usize, get: &str, there: &dyn Fn(usize) -> String) -> String {
+        let (n, least) = (self.classes[c].fields.len(), self.tuple_least(c));
+        let cn = self.cname(c);
+        let mut out = String::new();
+        for i in (least..n).rev() {
+            let read = format!("{get}\nref.cast (ref ${cn})\nstruct.get ${cn} {}", i + 1);
+            let boxed = if self.classes[c].fields[i].1 == Ty::Opt { "\ncall $opt_box" } else { "" };
+            out.push_str(&format!("{read}{boxed}\nref.test (ref $Und)\ni32.eqz\nif\n{}\nend\n", there(i + 1)));
+        }
+        out.push_str(&there(least));
+        out
     }
 
     /// The field with the function that an object of type `ty` is, if it is a
@@ -616,8 +645,10 @@ impl<'a> Compiler<'a> {
             // An int32 until a store shows otherwise, as in a class.
             let key = (self.classes[id].name.clone(), m.name.clone());
             let ty = if m.ty == Ty::Num && !self.spec.num_fields.contains(&key) { Ty::Int } else { m.ty };
-            if !m.literals.is_empty() {
-                self.classes[id].literals.insert(m.name.clone(), m.literals);
+            let mut literals = m.literals;
+            literals.retain(|l| l != LEFT_OUT);
+            if !literals.is_empty() {
+                self.classes[id].literals.insert(m.name.clone(), literals);
             }
             fields.push((m.name, ty));
         }
@@ -1255,9 +1286,38 @@ impl<'a> Compiler<'a> {
         })
     }
 
+    /// `{ set x(v) { ... } }` where a type with the field `x` is expected: `v`
+    /// has the type of the field. Also what the type names stand for.
+    fn typed_setters(&self, o: &ast::ObjectLit, hint: Option<Ty>) -> Option<(ast::ObjectLit, HashMap<String, Ty>)> {
+        let Some(Ty::Obj(c)) = hint else { return None };
+        let mut env = HashMap::new();
+        let mut new = o.clone();
+        for (i, p) in new.props.iter_mut().enumerate() {
+            let ast::PropOrSpread::Prop(p) = p else { continue };
+            let ast::Prop::Method(m) = &mut **p else { continue };
+            let (Some(name), [param]) = (prop_name(&m.key), &mut m.function.params[..]) else { continue };
+            let (Some(x), ast::Pat::Ident(b)) = (name.strip_prefix("set."), &mut param.pat) else { continue };
+            if let (None, Some((_, ty))) = (&b.type_ann, self.field(c, x)) {
+                let of = format!("%set{i}");
+                let span = b.id.span;
+                b.type_ann = Some(Box::new(ast::TsTypeAnn { span, type_ann: Box::new(super::library::type_named(&of, span)) }));
+                env.insert(of, if ty == Ty::Int { Ty::Num } else { ty });
+            }
+        }
+        (!env.is_empty()).then_some((new, env))
+    }
+
     /// An object literal: an instance of the object type `hint`, or of a type
     /// made from its values.
     pub(super) fn object_lit(&mut self, func: &mut Func, o: &ast::ObjectLit, hint: Option<Ty>) -> R<Ty> {
+        if let Some((o, types)) = self.typed_setters(o, hint).filter(|_| !self.in_javascript) {
+            let mut env = self.type_env.borrow().last().cloned().unwrap_or_default();
+            env.extend(types);
+            self.type_env.borrow_mut().push(env);
+            let r = self.object_lit(func, &o, hint);
+            self.type_env.borrow_mut().pop();
+            return r;
+        }
         let own = own_iterator(o);
         let o = own.as_ref().unwrap_or(o);
         let spreads = self.spreads(func, o)?;
@@ -1470,6 +1530,44 @@ impl<'a> Compiler<'a> {
             self.demote_field(id, idx);
         }
         self.coerce(func, e.span(), ty, got)
+    }
+
+    /// `Object.fromEntries(e) as { a: A; b?: B }`: the record, which nothing
+    /// else has, is kept in a variable, and what is given is the object
+    /// literal of its fields. The caller ends the scope and the types.
+    pub(super) fn entries_as(&mut self, func: &mut Func, e: &ast::Expr, want: Ty) -> R<Option<ast::Expr>> {
+        let (ast::Expr::Call(c), Ty::Obj(id)) = (strip(e), want) else { return Ok(None) };
+        if self.in_javascript || !super::is_member(&c.callee, "Object", "fromEntries") || func.binding("Object").is_some() {
+            return Ok(None);
+        }
+        let fields = self.classes[id].fields.clone();
+        if self.classes[id].object.is_none() || self.record_value(want).is_some() || self.is_tuple(id) || fields.iter().any(|(n, _)| accessor_of(n).is_some() || n.starts_with("__") || n == CALL) {
+            return Ok(None);
+        }
+        let got = self.expr(func, e)?;
+        let span = e.span();
+        let from = format!("%from{}", func.label_ids);
+        func.label_ids += 1;
+        func.scopes.push(HashMap::new());
+        self.bind_local(func, &from, got);
+        let mut env = self.type_env.borrow().last().cloned().unwrap_or_default();
+        let mut props = Vec::new();
+        for (i, (name, ty)) in fields.into_iter().enumerate() {
+            let as_name = format!("%field{i}");
+            let ty = if ty == Ty::Int { Ty::Num } else { ty };
+            env.insert(as_name.clone(), ty);
+            let prop = ast::MemberProp::Computed(ast::ComputedPropName { span, expr: Box::new(super::records::text(&name, span)) });
+            let read = ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(ident(&from, span)), prop });
+            let mut value = ast::Expr::TsAs(ast::TsAsExpr { span, expr: Box::new(read), type_ann: Box::new(super::library::type_named(&as_name, span)) });
+            if self.takes_undefined(ty) {
+                let test = ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::In, left: Box::new(super::records::text(&name, span)), right: Box::new(ident(&from, span)) });
+                value = ast::Expr::Cond(ast::CondExpr { span, test: Box::new(test), cons: Box::new(value), alt: Box::new(ident("undefined", span)) });
+            }
+            let key = ast::PropName::Str(ast::Str { span, value: name.as_str().into(), raw: None });
+            props.push(ast::PropOrSpread::Prop(Box::new(ast::Prop::KeyValue(ast::KeyValueProp { key, value: Box::new(value) }))));
+        }
+        self.type_env.borrow_mut().push(env);
+        Ok(Some(ast::Expr::Object(ast::ObjectLit { span, props })))
     }
 
     /// `...e` in a literal of type `id`: the fields that both have.

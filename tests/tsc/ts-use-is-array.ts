@@ -1,0 +1,1 @@
+const p: [number, string] = [1, "a"]; console.log(Array.isArray(p)); const f = (x: [number, string] | string) => Array.isArray(x) ? x[0] : x; console.log(f(p), f("s")); const u: unknown = p; console.log(Array.isArray(u), typeof p, p instanceof Array);

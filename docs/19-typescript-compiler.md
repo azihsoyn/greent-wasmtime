@@ -67,6 +67,8 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 - `xs.sort(by((x) => x.v))` のように関数を返すジェネリック関数の型引数は、渡す先の引数の型からも決める。どの引数にも出てこない型引数は、制約の型か `unknown` にする。オーバーロードは型引数を持てる。引数は、選んだオーバーロードの型でコンパイルする（`overloads.rs`）
 - `const m = ok && re.exec(s)` の `m` は、真なら `ok` ではない（`never_true`）。`xs.flat(n)` の `n` は、数か `Infinity` のリテラルに限る
 - `{ ...o }` は、`o` の型にない欄も、値がその欄を持つ別の型なら写す。写すのは、できるオブジェクトの型にある欄だけ（`spread_more`）
+- タプルの省ける要素（`b?: number`）は、型の要素に印を付けて `number | undefined` と区別する（`LEFT_OUT`）。末尾の、値が `undefined` の省ける要素は、長さにも表示にも数えない。明示して入れた `undefined` も数えないところは Node と違う。`Array.isArray` はタプルでも真
+- ジェネリック関数に渡すオブジェクトリテラルは、プロパティごとに型引数を決める（`infer_object`。`visit(s, { circle: (c) => c.r })`）。`Object.fromEntries(e) as T` は、型の欄を持つオブジェクトを新しく作る（`entries_as`）。型にない欄は落ちる
 - `a?.f(() => a.b)` の引数の中では、`a` は `undefined` でない。クラスの欄の型 `C<T>["f"]` は、その欄の型の別名にする（`cycles.rs`）。`typeof x` は、関数やブロックの中の定数と引数にも使える（`queries.rs`）
 - `static make(n: number) { return new this(n); }` は、`this` の型を書かなくても、呼んだクラスのインスタンスを作る（引数の型はコンストラクタのもの）。`Array(n)` は `new Array(n)`、`Array.from({ length: n })` は `new Array(n).fill(undefined)` として扱う。関数の型の `this` 引数は無視する
 - `{ ...base }` で写した、`this` を使うメソッドは、新しいオブジェクトを `this` にする（`spread_this.rs`）。オブジェクトリテラルのメソッドは自分のオブジェクトをキャプチャしているので、写すときに、新しいオブジェクトをキャプチャした関数を作り直す。欄の型が変わって元のメソッドの `this` に合わないときは、コンパイルエラーになる。getter は、写すとその値の欄になる。setter だけの性質は、写すと `undefined` の欄になり、`Object.keys` には出ない

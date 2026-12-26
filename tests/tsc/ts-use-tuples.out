@@ -1,0 +1,17 @@
+[ 'a' ] [ 'b', 2 ] ["a"] ["b",2]
+1 [ 'b', 2 ]
+a
+a 5
+[ 'string' ] [ 'string', 'number' ]
+1 2
+a b-2 [ 'a' ] true
+[ '0' ] false true
+[ 'a', undefined ] 2 ["a",null]
+aundefined b2
+2 [ 'a', 4 ]
+5
+1 [ 1 ]
+2 [ 2, 'a' ]
+3 [ 3, 'b', true ]
+3 [ 4, undefined, false ]
+true two 2

@@ -624,8 +624,12 @@ pub(super) fn never(e: &ast::Expr) -> Option<&ast::Expr> {
 struct Never(HashSet<String>);
 
 impl Never {
+    fn is(t: &Option<Box<ast::TsTypeAnn>>) -> bool {
+        matches!(t, Some(t) if matches!(&*t.type_ann, ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsNeverKeyword))
+    }
+
     fn declares(f: &ast::Function) -> bool {
-        matches!(&f.return_type, Some(t) if matches!(&*t.type_ann, ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsNeverKeyword))
+        Self::is(&f.return_type)
     }
 
     /// Whether `e` is a call that never returns.
@@ -649,6 +653,22 @@ impl Visit for Never {
             self.0.insert(f.ident.sym.to_string());
         }
         f.visit_children_with(self);
+    }
+
+    // `const fail = (m: string): never => { ... }`.
+    fn visit_var_decl(&mut self, v: &ast::VarDecl) {
+        for d in v.decls.iter().filter(|_| v.kind == ast::VarDeclKind::Const) {
+            let (ast::Pat::Ident(b), Some(init)) = (&d.name, &d.init) else { continue };
+            let never = match super::strip(init) {
+                ast::Expr::Arrow(a) => !a.is_async && Self::is(&a.return_type),
+                ast::Expr::Fn(f) => !f.function.is_async && Self::declares(&f.function),
+                _ => false,
+            };
+            if never {
+                self.0.insert(b.id.sym.to_string());
+            }
+        }
+        v.visit_children_with(self);
     }
 
     fn visit_class_method(&mut self, m: &ast::ClassMethod) {
@@ -720,6 +740,16 @@ impl VisitMut for File {
                 item => item.visit_mut_with(self),
             }
         }
+    }
+
+    // `x as never` goes where nothing is expected any more.
+    fn visit_mut_ts_as_expr(&mut self, a: &mut ast::TsAsExpr) {
+        if let ast::TsType::TsKeywordType(k) = &mut *a.type_ann {
+            if k.kind == ast::TsKeywordTypeKind::TsNeverKeyword {
+                k.kind = ast::TsKeywordTypeKind::TsUnknownKeyword;
+            }
+        }
+        a.visit_mut_children_with(self);
     }
 
     // `const rest: never = x` holds what no type is left for, if anything.

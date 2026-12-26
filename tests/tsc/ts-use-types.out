@@ -1,0 +1,12 @@
+ann 4
+{ db: { host: 'h', port: 2 }, debug: false } { db: { host: 'h', port: 1 }, debug: true }
+4
+{ a: 1, c: true }
+z
+3
+1 none
+false
+UP [ 'UP', 'DOWN' ]
+true false
+1 2 Map(1) { 'a' => Set(2) { 1, 2 } }
+6

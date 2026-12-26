@@ -1976,3 +1976,15 @@ fn ts_programs_match_node() {
         run(&format!("ts-prog-{name}"));
     }
 }
+
+/// Programs with events, a Pratt parser, signals, text and computed types,
+/// and the parts of them that did not compile or were wrong at first.
+#[test]
+fn ts_uses_match_node() {
+    for name in [
+        "events", "pratt", "async", "classes", "signals", "text", "types", "never", "default-map", "promise-or", "object-of-functions", "entries",
+        "entries-mixed", "pick", "pick-loop", "tuples", "is-array",
+    ] {
+        run(&format!("ts-use-{name}"));
+    }
+}

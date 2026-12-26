@@ -1,0 +1,6 @@
+(1 + (2 * 3)) 7
+(2 ** (3 ** 2)) 512
+((1 - 2) - x) -5
+(max(1, (2 * y), sqrt(16)) / 2) 2
+SyntaxError unexpected end
+SyntaxError unexpected end

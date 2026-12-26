@@ -2580,6 +2580,13 @@ impl<'a> Compiler<'a> {
                 if let Some(ty) = self.typed_json(func, &a.expr, want)? {
                     return Ok(ty);
                 }
+                if let Some(o) = self.entries_as(func, &a.expr, want)? {
+                    let ty = self.expr_hint(func, &o, Some(want));
+                    func.scopes.pop();
+                    self.type_env.borrow_mut().pop();
+                    self.coerce(func, a.span, want, ty?)?;
+                    return Ok(want);
+                }
                 let got = self.expr_hint(func, &a.expr, Some(want))?;
                 self.cast(func, a.span, want, got)
             }
@@ -2631,7 +2638,12 @@ impl<'a> Compiler<'a> {
         // `x === undefined ? {} : x`, as for `{ a = 1 }: { a?: number } = {}`:
         // the literal is one of what `x` can be.
         let default = |b: &ast::BinExpr| b.op == ast::BinaryOp::EqEqEq && matches!(&*b.right, ast::Expr::Ident(i) if &*i.sym == "undefined") && swc_common::EqIgnoreSpan::eq_ignore_span(&b.left, &c.alt);
-        let literal = matches!(strip(&c.cons), ast::Expr::Object(_) | ast::Expr::Array(_));
+        let literal = match strip(&c.cons) {
+            ast::Expr::Object(_) | ast::Expr::Array(_) => true,
+            // `= new Map()` for a `Map<string, number>`.
+            ast::Expr::New(n) => n.type_args.is_none() && n.args.as_ref().is_none_or(|a| a.is_empty()) && matches!(&*n.callee, ast::Expr::Ident(i) if self.generic_classes.contains_key(&*i.sym)),
+            _ => false,
+        };
         let hint = match &*c.test {
             ast::Expr::Bin(b) if hint.is_none() && literal && !self.loose_arrays(func) && default(b) => {
                 let ty = self.type_aside(func, &c.alt)?;

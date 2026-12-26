@@ -464,7 +464,7 @@ impl<'a> Compiler<'a> {
                 func.scopes.push(Default::default());
                 self.bind_local(func, "%tuple", ty);
                 let items = self.tuple_items("%tuple", c, f.right.span());
-                ty = self.expr(func, &ast::Expr::Array(items))?;
+                ty = self.expr(func, &items)?;
                 func.scopes.pop();
             }
         }
