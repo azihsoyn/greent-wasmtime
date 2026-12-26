@@ -1036,6 +1036,14 @@ Some programs that looked slower on x86_64 were timed again with 8 copies of eac
 
 cm-online-stats is slower on every EPYC 9V45 and Xeon 8370C, and richards on every 9V45. The cause is not known. The other increases vary in sign between runners or are about 1% or less.
 
+## A pairwise addition is one addp (2026-12-26)
+
+`patches/cranelift-aarch64-addp.patch`, `GREENT_CRANELIFT_ADDP` (`=0` turns it off), aarch64 only.
+
+Wasm has no pairwise addition of two vectors, so a program writes `i8x16.add(i8x16.shuffle(a, b, even lanes), i8x16.shuffle(a, b, odd lanes))`. That was `uzp1`, `uzp2` and `add`; NEON's `addp` does the same in one instruction. The same shape on `i16x8` and `i32x4` is matched too, with the two shuffles in either order. Both shuffles must have the same two inputs.
+
+JSON scanners use this to turn comparisons into bit masks: 64 bytes become one 64-bit mask with four pairwise additions, where `i8x16.bitmask` takes about a dozen instructions for each 16 bytes on aarch64. A loop that only makes five such masks per 64 bytes went from 0.272 s to 0.214 s (-21%) on an Apple M-series core (medians of 5 runs). In the Ayu language's JSON reader on the same kind of machine, the first stage takes 12 to 23% less time and reading and walking a document 3 to 18% less, over 11 files; none got slower. x86_64 has no such instruction for bytes, and its code does not change.
+
 ## Two float comparisons as masks (2026-12-26)
 
 `patches/cranelift-x64-cmp-mask.patch`, `GREENT_CRANELIFT_CMP_MASK` (`=0` turns it off), x86_64 only.
