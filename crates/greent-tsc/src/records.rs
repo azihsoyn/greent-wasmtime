@@ -695,7 +695,7 @@ impl<'a> Compiler<'a> {
     /// in JavaScript, regular expressions, promises, iterators and the like
     /// have no properties of their own.
     pub(super) fn inner(&self, c: usize, name: &str) -> bool {
-        if matches!(name, "__map" | "__set" | "__list" | "__url") {
+        if matches!(name, "__map" | "__set" | "__list" | "__url" | "__target_handlers" | "__signal_reason" | "__signal_onabort" | "__signal_after" | "__event_stopped") {
             return true;
         }
         let mut of = c;

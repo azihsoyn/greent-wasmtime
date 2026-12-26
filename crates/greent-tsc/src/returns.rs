@@ -135,7 +135,7 @@ impl<'a> Compiler<'a> {
             let ty = self.fns[name].params[i];
             func.scopes[0].insert(pname.clone(), (format!("$p_{pname}"), ty, Slot::Param(i)));
         }
-        let ret = self.found(name.to_string(), f.span, &mut func, &body.stmts)?;
+        let ret = self.found(name.to_string(), f.span, &mut func, &self.keyed_body(f, body))?;
         let sig = self.fns.get_mut(name).expect("checked above");
         (sig.ret, sig.infer) = (ret, false);
         Ok(())
@@ -164,7 +164,10 @@ impl<'a> Compiler<'a> {
             }
         }
         let key = format!("{}.{name}", self.classes[def].name);
-        let ret = bound.and_then(|()| self.found(key, f.span, &mut func, &body.stmts));
+        let ret = bound.and_then(|()| {
+            let stmts = self.keyed_body(f, body);
+            self.found(key, f.span, &mut func, &stmts)
+        });
         self.type_env.borrow_mut().pop();
         let ret = ret?;
         for k in 0..self.classes.len() {

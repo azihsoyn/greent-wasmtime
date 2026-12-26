@@ -373,6 +373,7 @@ impl Joiner<'_> {
             if name != "library.ts" && !name.starts_with("node:") {
                 super::known::typeofs(&mut module);
                 super::templates::calls(&mut module);
+                super::generic_props::lift(&mut module);
                 module.visit_mut_with(&mut super::pairs::Pairs);
                 super::class_values::targets(&mut module);
                 super::known::values(&mut module);
@@ -1314,6 +1315,9 @@ impl Joiner<'_> {
         if wanted.contains("URL") || wanted.contains("URLSearchParams") {
             library_text = library_text.replace("//%u ", "") + include_str!("url.ts");
         }
+        if ["EventTarget", "Event", "AbortController", "AbortSignal"].iter().any(|n| wanted.contains(*n)) {
+            library_text += include_str!("events.ts");
+        }
         let mut with_fields = super::function_props::WithFields(false);
         body.iter().for_each(|i| i.visit_with(&mut with_fields));
         if with_fields.0 {
@@ -1341,6 +1345,8 @@ impl Joiner<'_> {
             library_text = library_text.replace("//%i ", "");
         }
         if super::typed::buffers(&wanted) {
+            // `atob` and `btoa` work on these.
+            wanted.extend(["Buffer", "Uint8Array"].map(String::from));
             library_text = library_text.replace("//%f ", "") + include_str!("buffer.ts");
         }
         if wanted.contains(super::lists::LIST) {

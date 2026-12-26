@@ -346,6 +346,14 @@ impl<'a> Compiler<'a> {
     /// `A & B`, for object types.
     pub(super) fn intersection(&self, t: &ast::TsIntersectionType) -> R<Ty> {
         let mut members: Vec<Member> = Vec::new();
+        for of in &t.types {
+            // `string & { readonly __brand: "Id" }` is a string.
+            match self.ty(of)? {
+                ty @ (Ty::Str | Ty::Num | Ty::Bool) => return Ok(ty),
+                ty if self.is_bigint(ty) || self.is_symbol(ty) => return Ok(ty),
+                _ => {}
+            }
+        }
         for t in &t.types {
             let own = match self.ty(t)? {
                 Ty::Obj(c) => self.object_members(c, t.span())?,
@@ -1139,12 +1147,12 @@ impl<'a> Compiler<'a> {
         for p in o.props.iter().skip(1).rev() {
             let mut names = over.last().expect("it starts with one").clone();
             match p {
-                _ if !self.loose_arrays(func) => {}
                 ast::PropOrSpread::Prop(p) => names.extend(match &**p {
                     ast::Prop::Shorthand(i) => Some(i.sym.to_string()),
                     ast::Prop::KeyValue(kv) => prop_name(&kv.key),
                     _ => None,
                 }),
+                ast::PropOrSpread::Spread(_) if !self.loose_arrays(func) => {}
                 ast::PropOrSpread::Spread(s) => {
                     if let Ty::Obj(c) = self.type_aside(func, &s.expr)? {
                         if self.classes[c].name.starts_with(super::infer::SHAPE) {

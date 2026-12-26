@@ -12,6 +12,7 @@ use std::collections::HashMap;
 
 use swc_common::Span;
 use swc_ecma_ast as ast;
+use swc_ecma_visit::{Visit, VisitWith};
 
 use super::objects::Object;
 use super::{Compiler, Func, R, Sig, Ty};
@@ -247,6 +248,8 @@ impl<'a> Compiler<'a> {
         for p in &tps {
             match env.get(p) {
                 Some(Ty::Null) | None if self.in_javascript => args.push(self.unknown()),
+                // Nothing can say what it is.
+                None if !self.told_by_ctor(decl, p) => args.push(self.unknown()),
                 Some(Ty::Null) | None => {
                     return self.err(n.span, format!("cannot infer `{p}` of `{}`; give it as `new {}<...>(...)`", c.sym, c.sym));
                 }
@@ -254,6 +257,23 @@ impl<'a> Compiler<'a> {
             }
         }
         self.class_instance(c, args)
+    }
+
+    /// Whether an argument of `new` could say what type parameter `p` is.
+    fn told_by_ctor(&self, decl: &'a ast::Class, p: &str) -> bool {
+        struct Names<'p>(&'p str, bool);
+        impl Visit for Names<'_> {
+            fn visit_ident(&mut self, i: &ast::Ident) {
+                self.1 |= &*i.sym == self.0;
+            }
+        }
+        let own = decl.body.iter().find_map(|m| if let ast::ClassMember::Constructor(k) = m { Some(k) } else { None });
+        let mut names = Names(p, false);
+        match own {
+            Some(k) => k.params.visit_with(&mut names),
+            None => names.1 = decl.super_class.is_some(),
+        }
+        names.1
     }
 
     /// The name of the instance of generic `name` that call `c` calls,
@@ -722,6 +742,12 @@ impl<'a> Compiler<'a> {
             }
         }
         match (super::strip_ts(ts), got) {
+            // `Tree<T>` of a `Tree<number> | undefined`.
+            (ast::TsType::TsTypeRef(ast::TsTypeRef { type_params: Some(_), type_name: ast::TsEntityName::Ident(i), .. }), Ty::Union(_))
+                if !self.aliases.contains_key(&*i.sym) && matches!(self.non_nullish(got), Ty::Obj(_) | Ty::Arr(_)) =>
+            {
+                self.unify(ts, self.non_nullish(got), tps, env)
+            }
             (ast::TsType::TsTypeRef(r), got) => {
                 if let ast::TsEntityName::Ident(i) = &r.type_name {
                     if r.type_params.is_none() && tps.iter().any(|p| *p == *i.sym) {

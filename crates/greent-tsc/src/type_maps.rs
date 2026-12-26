@@ -6,11 +6,12 @@
 //! known types. A string type does not know its literals, so those of type
 //! arguments are kept next to them (`literal_env`).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use swc_common::Span;
 use swc_ecma_ast as ast;
-use swc_ecma_visit::{Visit, VisitWith};
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
 use super::objects::Member;
 use super::{strip_ts, Compiler, R, Ty};
@@ -60,15 +61,38 @@ fn is_name(t: &ast::TsType, name: &str) -> bool {
     matches!(super::strip_ts(t), ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::Ident(i), type_params: None, .. }) if *i.sym == *name)
 }
 
-/// Looks for rest parameters of type `E[name]`.
-struct Rests<'n> {
+/// Looks for `E[name]`.
+struct Indexed<'n> {
     name: &'n str,
     found: bool,
 }
 
-impl Visit for Rests<'_> {
-    fn visit_rest_pat(&mut self, r: &ast::RestPat) {
-        self.found |= matches!(r.type_ann.as_ref().map(|t| &*t.type_ann), Some(ast::TsType::TsIndexedAccessType(a)) if is_name(&a.index_type, self.name));
+impl Visit for Indexed<'_> {
+    fn visit_ts_indexed_access_type(&mut self, a: &ast::TsIndexedAccessType) {
+        self.found |= is_name(&a.index_type, self.name);
+        a.visit_children_with(self);
+    }
+}
+
+/// `o[k]` as `o["login"]` for the variables and their texts, and their names
+/// as they were.
+struct Keyed<'k>(&'k [(String, String, String)]);
+
+impl VisitMut for Keyed<'_> {
+    fn visit_mut_member_prop(&mut self, p: &mut ast::MemberProp) {
+        if let ast::MemberProp::Computed(c) = p {
+            if let ast::Expr::Ident(i) = super::strip(&c.expr) {
+                if let Some((_, _, text)) = self.0.iter().find(|k| *i.sym == *k.1) {
+                    *c.expr = super::records::text(text, c.span);
+                }
+            }
+        }
+        p.visit_mut_children_with(self);
+    }
+    fn visit_mut_ident(&mut self, i: &mut ast::Ident) {
+        if let Some((name, ..)) = self.0.iter().find(|k| *i.sym == *k.1) {
+            i.sym = name.as_str().into();
+        }
     }
 }
 
@@ -99,19 +123,19 @@ impl<'a> Compiler<'a> {
         }))
     }
 
-    /// In `f(k: K, ...a: E[K])`, and with `(...a: E[K]) => void` as a
-    /// parameter, the string given as `k` says how many `a` there are: `K`
-    /// stands for that string.
+    /// In `f(k: K, x: E[K])`, and with `(...a: E[K]) => void` as a parameter,
+    /// the string given as `k` says what is taken, and how many: `K` stands
+    /// for that string.
     pub(super) fn bind_literals(&self, f: &ast::Function, args: &[ast::ExprOrSpread], env: &mut Env) {
         for p in f.type_params.iter().flat_map(|t| &t.params) {
             let Some(of) = &p.constraint else { continue };
-            let mut rests = Rests { name: &p.name.sym, found: false };
-            f.params.visit_with(&mut rests);
+            let mut uses = Indexed { name: &p.name.sym, found: false };
+            f.params.visit_with(&mut uses);
             let is_k = |q: &ast::Param| match &q.pat {
                 ast::Pat::Ident(b) => b.type_ann.as_ref().is_some_and(|t| is_name(&t.type_ann, &p.name.sym)),
                 _ => false,
             };
-            let Some(i) = f.params.iter().position(is_k).filter(|_| rests.found) else { continue };
+            let Some(i) = f.params.iter().position(is_k).filter(|_| uses.found) else { continue };
             let Some(ast::ExprOrSpread { spread: None, expr }) = args.get(i) else { continue };
             let ast::Expr::Lit(ast::Lit::Str(s)) = super::strip(expr) else { continue };
             let s = s.value.to_string_lossy();
@@ -119,6 +143,35 @@ impl<'a> Compiler<'a> {
                 env.insert(p.name.sym.to_string(), self.literal(&s));
             }
         }
+    }
+
+    /// The body of `f` in the instance that is being compiled: where `k: K` and
+    /// `K` stands for one string, `o[k]` reads the field with that name.
+    pub(super) fn keyed_body<'b>(&self, f: &ast::Function, body: &'b ast::FunctionBody) -> Cow<'b, Vec<ast::Stmt>> {
+        let env = self.type_env.borrow();
+        let mut keys = Vec::new();
+        for p in &f.params {
+            let ast::Pat::Ident(b) = &p.pat else { continue };
+            let Some(ann) = &b.type_ann else { continue };
+            for (name, ty) in env.last().into_iter().flatten() {
+                if let (Ty::Lit(i), true) = (ty, is_name(&ann.type_ann, name)) {
+                    if !super::nested::changes(&body.stmts, &b.id.sym) {
+                        keys.push((b.id.sym.to_string(), format!("{}%key", b.id.sym), self.texts.borrow()[*i].clone()));
+                    }
+                }
+            }
+        }
+        if keys.is_empty() {
+            return Cow::Borrowed(&body.stmts);
+        }
+        let mut stmts = body.stmts.clone();
+        for s in &mut stmts {
+            for (name, own, _) in &keys {
+                s.visit_mut_with(&mut super::nested::Global(name, own));
+            }
+            s.visit_mut_with(&mut Keyed(&keys));
+        }
+        Cow::Owned(stmts)
     }
 
     /// `f` with these type parameters, of which some stand for literals.

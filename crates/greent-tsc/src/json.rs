@@ -316,7 +316,7 @@ const ANY: &str = r#"
 
 /// The classes of the library, whose fields are not what JSON shows.
 fn in_library(name: &str) -> bool {
-    const FILES: [&str; 6] = [include_str!("library.ts"), include_str!("reflect.ts"), include_str!("url.ts"), include_str!("buffer.ts"), include_str!("list.ts"), include_str!("bigint.ts")];
+    const FILES: [&str; 7] = [include_str!("library.ts"), include_str!("reflect.ts"), include_str!("url.ts"), include_str!("buffer.ts"), include_str!("list.ts"), include_str!("bigint.ts"), include_str!("events.ts")];
     name.starts_with("__") || FILES.iter().any(|f| [' ', '<'].iter().any(|end| f.contains(&format!("class {name}{end}"))))
 }
 

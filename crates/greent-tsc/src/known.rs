@@ -13,12 +13,12 @@ use super::strip;
 
 const CLASSES: &str = "Function Object Array Number String Boolean Symbol Date Promise RegExp Error TypeError RangeError SyntaxError ReferenceError EvalError URIError Map Set WeakMap WeakSet \
     WeakRef FinalizationRegistry Proxy ArrayBuffer DataView Int8Array Uint8Array Uint8ClampedArray Int16Array Uint16Array Int32Array Uint32Array Float32Array Float64Array BigInt64Array BigUint64Array BigInt \
-    TextEncoder TextDecoder URL URLSearchParams Buffer";
+    TextEncoder TextDecoder URL URLSearchParams Buffer AbortController AbortSignal Event EventTarget";
 const FUNCTIONS: &str = "setTimeout setInterval setImmediate clearTimeout clearInterval clearImmediate queueMicrotask structuredClone parseInt parseFloat isNaN isFinite \
     encodeURIComponent decodeURIComponent encodeURI decodeURI escape unescape atob btoa";
 const OBJECTS: &str = "Atomics Math JSON console Reflect Intl performance globalThis process";
 /// Names of Node or of browsers that programs do not have here.
-const ABSENT: &str = "AbortController AbortSignal Event EventTarget MessageChannel BroadcastChannel fetch window document navigator localStorage sessionStorage XMLHttpRequest \
+const ABSENT: &str = "MessageChannel BroadcastChannel fetch window document navigator localStorage sessionStorage XMLHttpRequest \
     ActiveXObject importScripts define Deno Bun requestAnimationFrame msCrypto";
 /// Members of those that there are.
 const MEMBERS: [(&str, &str); 12] = [

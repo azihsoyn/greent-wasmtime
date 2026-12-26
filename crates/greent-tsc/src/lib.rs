@@ -58,6 +58,7 @@ mod packages;
 mod exceptions;
 mod flow;
 mod function_props;
+mod generic_props;
 mod generics;
 mod globals;
 mod grown;
@@ -1045,7 +1046,8 @@ impl<'a> Compiler<'a> {
             let d = self.top_vars[&name];
             let got = match (self.binding(&d.name), &d.init) {
                 (Ok((_, Some(ty))), _) => Ok((ty, String::new())),
-                (Ok(_), Some(init)) if desugar::shown_type(init).is_some() => {
+                // `new Map([["a", 1]])` does not show its type arguments.
+                (Ok(_), Some(init)) if desugar::shown_type(init).is_some_and(|t| !matches!(&**init, ast::Expr::New(n) if n.type_args.is_none()) || self.ty(&t).is_ok()) => {
                     let shown = desugar::shown_type(init).expect("just checked");
                     self.ty(&shown).map(|t| (t, String::new()))
                 }
@@ -1236,9 +1238,10 @@ impl<'a> Compiler<'a> {
         let Some(body) = &f.body else {
             return self.err(f.span, "a function needs a body");
         };
-        self.begin_body(&mut func, &body.stmts);
+        let stmts = self.keyed_body(f, body);
+        self.begin_body(&mut func, &*stmts);
         func.scopes.push(HashMap::new());
-        for s in &body.stmts {
+        for s in stmts.iter() {
             self.stmt(&mut func, s)?;
         }
         self.fall_off(&mut func);
@@ -4135,7 +4138,8 @@ mod tests {
         fails(&format!("{class}let b: Box<string> = new Box<number>(1);"), "expected Box<string>, found Box<number>");
         fails(&format!("{class}let b = new Box(1); console.log(b.w);"), "`Box<number>` has no field `w`");
         fails("class A { x: number = 0; }\nlet a = new A<number>();", "`A` takes no type arguments");
-        fails("class L<T> { v: T[] = []; }\nlet a = new L();", "cannot infer `T` of `L`");
+        // As nothing can say what `T` is, it is `unknown`.
+        fails("class L<T> { v: T[] = []; }\nlet a = new L(); let s: string = a;", "expected string, found L<unknown>");
         // Every instance names a larger one.
         fails("class G<T> { g: G<G<T>> | null = null; }\nlet a = new G<number>();", "more than 500 instances");
     }

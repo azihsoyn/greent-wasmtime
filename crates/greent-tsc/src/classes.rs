@@ -766,9 +766,10 @@ impl<'a> Compiler<'a> {
                     func.scopes[0].insert(pname, (wasm.clone(), sig.params[i], Slot::Param(i)));
                     params.push((wasm, sig.params[i]));
                 }
-                self.begin_body(&mut func, &body.stmts);
+                let stmts = self.keyed_body(&m.function, body);
+                self.begin_body(&mut func, &*stmts);
                 func.scopes.push(Default::default());
-                for s in &body.stmts {
+                for s in stmts.iter() {
                     self.stmt(&mut func, s)?;
                 }
                 self.fall_off(&mut func);
@@ -1248,7 +1249,7 @@ impl<'a> Compiler<'a> {
                 (ast::Expr::Lit(ast::Lit::Num(_)), None) => Ty::Num,
                 (ast::Expr::Lit(ast::Lit::Str(_)), None) => Ty::Str,
                 (e, None) => self.aside(func, e)?.0,
-                (e, Some(_)) => match self.aside(func, e)?.0 {
+                (e, Some(_)) => match if let Some((_, one)) = self.or_none(func, e)? { one } else { self.aside(func, e)?.0 } {
                     Ty::Arr(k) => self.elem(k),
                     Ty::Str => Ty::Str,
                     Ty::Obj(c) if self.is_tuple(c) && !self.classes[c].fields.is_empty() => self.tuple_elem(c).expect("it has elements"),

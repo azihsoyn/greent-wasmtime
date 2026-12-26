@@ -17,7 +17,8 @@ pub(super) const FIRST: usize = 1 << 20;
 
 /// Functions of the language that can be values. The first ones are also
 /// known where they are given to a function (`desugar.rs`).
-const KNOWN: [&str; 30] = ["String", "Number", "Boolean", "Object", "Array", "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "URIError", "EvalError", "Map", "Set", "WeakMap", "WeakSet", "Date", "RegExp", "Promise", "Uint8Array", "Uint16Array", "Uint32Array", "Int8Array", "Int16Array", "Int32Array", "Float32Array", "Float64Array", "Uint8ClampedArray", "ArrayBuffer", "DataView"];
+const KNOWN: [&str; 38] = ["String", "Number", "Boolean", "Object", "Array", "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "URIError", "EvalError", "Map", "Set", "WeakMap", "WeakSet", "Date", "RegExp", "Promise", "Uint8Array", "Uint16Array", "Uint32Array", "Int8Array", "Int16Array", "Int32Array", "Float32Array", "Float64Array", "Uint8ClampedArray", "ArrayBuffer", "DataView",
+    "URL", "URLSearchParams", "TextEncoder", "TextDecoder", "AbortController", "AbortSignal", "EventTarget", "Event"];
 
 /// The static members of each class of `files`, and what it extends.
 struct Statics {
@@ -854,6 +855,8 @@ pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> Stri
                 None => {}
                 Some("Map" | "WeakMap" | "Set" | "WeakSet") => params = 1,
                 Some("Date") => (params, length) = (7, 7),
+                Some("AbortController" | "AbortSignal" | "EventTarget" | "TextEncoder") => {}
+                Some("URLSearchParams" | "TextDecoder") => params = 1,
                 Some(_) if line.is_empty() && KNOWN[..5].contains(&&**name) => (params, length) = (1, 1),
                 Some(_) => (params, length) = (2, 1),
             }

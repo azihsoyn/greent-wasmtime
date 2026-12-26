@@ -1859,3 +1859,16 @@ fn ts_gaps_5_match_node() {
 fn function_fields_match_node() {
     run("function-fields");
 }
+
+/// Typed emitters, brands, generic functions in objects, functions that tell a
+/// type, and `AbortController`.
+#[test]
+fn ts_gaps_6_match_node() {
+    run("ts-gaps-6");
+}
+
+/// `const AC = AbortController; new AC()`, and the same for `URL` and others.
+#[test]
+fn js_library_classes_match_node() {
+    run_file("js-library-classes", "js");
+}
