@@ -598,6 +598,11 @@ fn js_class_factories_match_node() {
 }
 
 #[test]
+fn js_delete_matches_node() {
+    run_file("js-delete", "js");
+}
+
+#[test]
 fn js_captures_match_node() {
     run_file("js-captures", "js");
 }

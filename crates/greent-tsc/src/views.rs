@@ -265,7 +265,7 @@ impl<'a> Compiler<'a> {
         Self::by_number(&mut out, count, "(local.get $id)", &mut |c| {
             let mut inner = String::new();
             for (i, (name, ty)) in self.classes[c].fields.iter().enumerate() {
-                if self.classes[c].object.is_some() && self.takes_undefined(*ty) && !self.required(c, name) {
+                if (self.classes[c].object.is_some() && self.takes_undefined(*ty) && !self.required(c, name)) || self.added(c, name) {
                     let _ = writeln!(inner, "(if (i32.eq (local.get $i) (i32.const {i})) (then (return (i32.const 1))))");
                 }
             }

@@ -1,0 +1,14 @@
+C { b: 2 } C { b: 2 } [ 'b' ] false undefined
+hit
+miss {}
+{ b: 2 } undefined false
+undefined [ 'm' ]
+{ id: 1 }
+C { a: 5 } 6
+{ c: 3 }
+C { a: 1, b: 2 }
+C { b: 2 } [ 'b' ] C { a: 1, b: 2 }
+B {} A { t: 1 } true
+true true false {} {}
+1
+true

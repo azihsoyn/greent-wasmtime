@@ -43,6 +43,25 @@ pub(super) fn stores(c: &ast::Class, name: &str) -> bool {
     found.1
 }
 
+/// The names in `delete x.name`.
+fn deleted(files: &[Vec<ast::Stmt>]) -> HashSet<String> {
+    #[derive(Default)]
+    struct Deleted(HashSet<String>);
+    impl Visit for Deleted {
+        fn visit_unary_expr(&mut self, u: &ast::UnaryExpr) {
+            if let (ast::UnaryOp::Delete, ast::Expr::Member(m)) = (u.op, super::strip(&u.arg)) {
+                if let ast::MemberProp::Ident(p) = &m.prop {
+                    self.0.insert(p.sym.to_string());
+                }
+            }
+            u.visit_children_with(self);
+        }
+    }
+    let mut found = Deleted::default();
+    files.iter().for_each(|f| f.visit_with(&mut found));
+    found.0
+}
+
 /// What is stored in instances of classes from outside, as in
 /// `const p = new P(); p.x = 1`, by the names of the classes.
 fn on_instances(files: &[Vec<ast::Stmt>]) -> HashMap<String, Vec<String>> {
@@ -255,7 +274,7 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     let mut classes = Classes::default();
     files.iter().for_each(|f| f.visit_with(&mut classes));
     let line = classes.0.iter().filter_map(|(c, k)| Some((c.clone(), k.0.clone()?))).collect();
-    let mut types = Types { infer, top, classes: classes.0, onto: on_instances(files) };
+    let mut types = Types { infer, top, classes: classes.0, onto: on_instances(files), deleted: deleted(files) };
     let shapes = types.shapes();
     for f in files.iter_mut() {
         types.vars(&[], f);
@@ -523,6 +542,8 @@ struct Types {
     classes: HashMap<String, (Option<String>, HashSet<String>, Vec<String>)>,
     /// What is stored in the instances of classes from outside.
     onto: HashMap<String, Vec<String>>,
+    /// The names of the properties that are deleted.
+    deleted: HashSet<String>,
 }
 
 impl Types {
@@ -843,6 +864,12 @@ impl Types {
         let name = name.as_ref();
         let (has, stored) = members(c);
         let classes = Classes(self.classes.clone());
+        for m in &mut c.body {
+            if let ast::ClassMember::ClassProp(p) = m {
+                // It is not there after `delete x.p`.
+                p.declare |= !p.is_static && member_name(&p.key).is_some_and(|n| self.deleted.contains(&n));
+            }
+        }
         let mut fields = Vec::new();
         let sure = surely(c);
         let below = |x: &String| {
@@ -856,7 +883,7 @@ impl Types {
             }
             fields.push(ast::ClassMember::ClassProp(ast::ClassProp {
                 span: c.span,
-                declare: !sure.contains(&x),
+                declare: !sure.contains(&x) || self.deleted.contains(&x),
                 type_ann: field(&x, c.span),
                 key: ast::PropName::Ident(ast::IdentName::new(x.into(), c.span)),
                 ..Default::default()
