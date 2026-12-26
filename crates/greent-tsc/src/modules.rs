@@ -213,6 +213,7 @@ impl Joiner<'_> {
         if name != "library.ts" && !name.starts_with("node:") {
             module.visit_with(&mut *self.functions.borrow_mut());
             self.lifted.borrow_mut().extend(super::nested::lift(&mut module, javascript));
+            super::symbols::rewrite(&mut module).or_else(|(span, why)| self.err(span, why))?;
         }
         if javascript {
             // Its types come from the whole program (`finish`).
@@ -668,6 +669,7 @@ impl Joiner<'_> {
         }
         let mut wanted: HashSet<String> = HashSet::new();
         let mut library_text = LIBRARY.to_string();
+        let mut methods: Vec<String> = Vec::new();
         if !scripts.is_empty() {
             let mut outside = Idents::default();
             body.iter().for_each(|i| i.visit_with(&mut outside));
@@ -675,7 +677,8 @@ impl Joiner<'_> {
             if self.typed(&mut scripts, typed.then_some(&outside.0))? {
                 let mut names = MethodNames::default();
                 scripts.iter().for_each(|s| s.visit_with(&mut names));
-                let cases: String = names.0.iter().map(|n| format!(" case \"{n}\": return x.{n};")).collect();
+                methods = names.0.into_iter().collect();
+                let cases: String = methods.iter().enumerate().map(|(i, n)| format!(" case \"{n}\": return x.{NAMED}{i};")).collect();
                 let none = "function __methodNamed(x: any, key: string): unknown {";
                 library_text = LIBRARY.replacen(none, &format!("{none} switch (key) {{{cases} }}"), 1);
             }
@@ -709,6 +712,10 @@ impl Joiner<'_> {
         body.iter().for_each(|i| i.visit_with(&mut props));
         let mut items: Vec<(HashSet<String>, HashSet<String>, bool, ast::ModuleItem)> = Vec::new();
         for item in self.parse("library.ts", format!("{library_text}{}{}", super::typed::library(&wanted), case_tables()))?.body {
+            let mut item = item;
+            if !methods.is_empty() {
+                item.visit_mut_with(&mut NamedMethods(&methods));
+            }
             let ast::ModuleItem::Stmt(ast::Stmt::Decl(d)) = &item else { continue };
             let (mut names, mut uses) = (HashSet::new(), Idents::default());
             declared(d, &mut names);
@@ -758,6 +765,20 @@ impl Joiner<'_> {
 
 /// `__upperFrom` and `__upperTo`, and the same for `lower`: the characters
 /// that have another case, in order, and that.
+/// Stands for method `i` in the text of the library: its name need not be one
+/// that can be written after a dot.
+const NAMED: &str = "__named";
+
+struct NamedMethods<'a>(&'a [String]);
+
+impl VisitMut for NamedMethods<'_> {
+    fn visit_mut_ident_name(&mut self, n: &mut ast::IdentName) {
+        if let Some(i) = n.sym.strip_prefix(NAMED).and_then(|i| i.parse::<usize>().ok()) {
+            n.sym = self.0[i].as_str().into();
+        }
+    }
+}
+
 /// The names of the methods of classes.
 #[derive(Default)]
 struct MethodNames(BTreeSet<String>);

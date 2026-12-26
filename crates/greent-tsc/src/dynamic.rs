@@ -767,7 +767,7 @@ impl<'a> Compiler<'a> {
                     // A record's keys are strings.
                     let unknown = self.unknown();
                     func.emit("local.get $p_a0");
-                    let key = self.library_call(&mut func, DUMMY_SP, "__text", unknown, Vec::new(), None)?;
+                    let key = self.library_call(&mut func, DUMMY_SP, "__keyText", unknown, Vec::new(), None)?;
                     self.coerce(&mut func, DUMMY_SP, unknown, key)?;
                     func.emit("local.set $p_a0");
                 }

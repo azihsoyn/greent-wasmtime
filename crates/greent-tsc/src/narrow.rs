@@ -10,7 +10,7 @@ use swc_common::Spanned;
 use swc_ecma_ast as ast;
 use swc_ecma_visit::{Visit, VisitWith};
 
-use super::{strip, unions::{literal_test, type_of, typeof_test}, Compiler, Func, R, Ty};
+use super::{strip, unions::{literal_test, typeof_test}, Compiler, Func, R, Ty};
 
 pub(super) type State = Vec<(String, Ty)>;
 
@@ -342,12 +342,16 @@ impl<'a> Compiler<'a> {
                 // `typeof x === "name"`, `x === null` and `x instanceof C`.
                 let (x, keep): (&ast::Expr, Box<dyn Fn(Ty) -> bool>) = if let Some((arg, name, neg)) = typeof_test(b) {
                     let want = neg == negate;
-                    (arg, Box::new(move |m: Ty| (type_of(m) == name) == want))
+                    let me = self;
+                    // An `any` that is no object can still be a function.
+                    let functions = name == "object" && !want && self.loose_arrays(func);
+                    (arg, Box::new(move |m: Ty| (me.type_name(m) == name) == want || (functions && m == Ty::Any)))
                 } else if let Some((arg, neg, null, undef)) = super::values::nullish_test(b) {
                     let want = neg == negate;
                     (arg, Box::new(move |m: Ty| ((m == Ty::Null && null) || (m == Ty::Undef && undef)) == want))
                 } else if let Some((arg, name)) = literal_test(b, negate) {
-                    (arg, Box::new(move |m: Ty| type_of(m) == name))
+                    let me = self;
+                    (arg, Box::new(move |m: Ty| me.type_name(m) == name))
                 } else if let (B::In, ast::Expr::Lit(ast::Lit::Str(s))) = (b.op, strip(&b.left)) {
                     let (me, name) = (self, s.value.to_string_lossy().into_owned());
                     (&*b.right, Box::new(move |m: Ty| me.always_has(m, &name).is_none_or(|has| has != negate)))

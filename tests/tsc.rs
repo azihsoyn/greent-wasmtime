@@ -501,6 +501,18 @@ fn js_this_matches_node() {
     run_file("js-this", "js");
 }
 
+/// Symbols as values and as the names of properties, in JavaScript.
+#[test]
+fn js_symbols_match_node() {
+    run_file("js-symbols", "js");
+}
+
+/// `symbol` and `unique symbol`.
+#[test]
+fn symbols_match_node() {
+    run("symbols");
+}
+
 /// Methods of classes whose names are computed.
 #[test]
 fn js_method_names_match_node() {

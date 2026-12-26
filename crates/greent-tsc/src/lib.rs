@@ -60,6 +60,7 @@ mod promises;
 mod prototypes;
 mod returns;
 mod strings;
+mod symbols;
 mod system;
 mod takes;
 mod threads;
@@ -3611,7 +3612,7 @@ mod tests {
 
     #[test]
     fn unsupported_code_is_an_error_with_its_place() {
-        fails("function f(x: symbol): number { return 1; }", "t.ts:1:15");
+        fails("function f(x: bigint): number { return 1; }", "t.ts:1:15");
         fails(
             "function f(x) { return 1; }",
             "needs a `number` or `boolean` type",

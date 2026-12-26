@@ -1,0 +1,21 @@
+5 5 [ 'v' ] 2 3 true {"v":1}
+5 true
+1 true
+undefined false
+5 function
+[ 2, 4, 6 ] [ 2, 4, 6 ] function
+symbol Symbol(a) Symbol(a) a true false
+Symbol(a) [ Symbol(a) ] { s: Symbol(a) }
+r b ?
+1 [ 'b' ] true false {"b":2} [ [ 'b', 2 ] ]
+1 1
+undefined false
+[ 1, 2 ]
+1
+2
+3 [ 1, 2, 3 ]
+true 7 tag undefined {"b":1}
+1 undefined false
+1 undefined true Map(1) { Symbol() => 1 } Symbol() undefined
+5
+sym Symbol(q) obj obj obj number function sym Symbol(Symbol.iterator) undefined

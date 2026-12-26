@@ -57,11 +57,14 @@ pub(super) fn key_of(p: &ast::MemberProp, span: Span) -> Option<ast::Expr> {
     }
 }
 
+/// The `raw` text in a template that is the name of a property.
+pub(super) const AS_KEY: &str = "%key";
+
 fn as_text(e: ast::Expr, span: Span) -> ast::Expr {
     if matches!(strip(&e), ast::Expr::Lit(ast::Lit::Str(_))) {
         return e;
     }
-    let part = || ast::TplElement { span, tail: false, cooked: Some("".into()), raw: "".into() };
+    let part = || ast::TplElement { span, tail: false, cooked: Some("".into()), raw: AS_KEY.into() };
     ast::Expr::Tpl(ast::Tpl { span, exprs: vec![Box::new(e)], quasis: vec![part(), part()] })
 }
 
@@ -545,7 +548,7 @@ impl<'a> Compiler<'a> {
     /// list. A class that stores a `name` itself has it listed.
     pub(super) fn hidden(&self, c: usize, name: &str) -> bool {
         if !matches!(name, "name" | "message" | "cause") {
-            return false;
+            return super::symbols::is_key(name);
         }
         let (mut at, mut listed) = (Some(c), false);
         while let Some(c) = at {

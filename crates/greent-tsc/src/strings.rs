@@ -157,7 +157,15 @@ impl Compiler<'_> {
             }
             if let Some(e) = t.exprs.get(i) {
                 let ty = self.expr(func, e)?;
-                self.to_string(func, swc_common::Spanned::span(&**e), ty)?;
+                let span = swc_common::Spanned::span(&**e);
+                let unknown = matches!(ty, Ty::Union(u) if self.members(u).contains(&Ty::Any));
+                if &*q.raw == super::records::AS_KEY && (self.is_symbol(ty) || (unknown && self.has_symbols())) {
+                    let any = self.unknown();
+                    self.coerce(func, span, any, ty)?;
+                    self.library_call(func, span, "__keyText", any, Vec::new(), None)?;
+                } else {
+                    self.to_string(func, span, ty)?;
+                }
                 if !first {
                     func.emit("call $str_cat");
                 }

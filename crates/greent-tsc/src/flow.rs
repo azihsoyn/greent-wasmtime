@@ -453,6 +453,12 @@ impl<'a> Compiler<'a> {
                 func.scopes.pop();
             }
         }
+        if self.loose_arrays(func) && self.record_value(ty).is_some() {
+            // It can have a `[Symbol.iterator]`.
+            let unknown = self.unknown();
+            self.coerce(func, f.right.span(), unknown, ty)?;
+            ty = unknown;
+        }
         if self.is_unknown(ty) {
             ty = self.library_call(func, f.right.span(), "__each", ty, Vec::new(), None)?;
         }
