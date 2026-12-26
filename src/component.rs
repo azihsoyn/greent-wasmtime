@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 use greent_wasmtime::runtime::{GcGate, SafepointPatcher, gated_blocking, gated_task};
-use wasmtime::component::{Linker, ResourceTable, SharedThread, SharedThreadSpawner};
+use wasmtime::component::{Component, Linker, ResourceTable, SharedThread, SharedThreadSpawner};
+use greent_wasmtime::embed::{self, GuestFile, KnownFile};
 use greent_wasmtime::executor::Executor;
 use greent_wasmtime::parker::{Parker, WaiterHandle};
 use wasmtime::{Config, Engine, Store, UpdateDeadline};
@@ -45,13 +46,80 @@ impl WasiView for Host {
 
 /// Runs the component's `wasi:cli/run` and returns the exit code: the WASI 0.3
 /// one if the component exports it, else the WASI 0.2 one.
-pub fn run(bytes: &[u8], args: &ComponentArgs) -> wasmtime::Result<i32> {
-    if has_shared_spawns(bytes)
-        && let Some(code) = run_with(bytes, args, true)?
+pub fn run(bytes: &[u8], file: &GuestFile, cache: bool, args: &ComponentArgs) -> wasmtime::Result<i32> {
+    let traits = Traits::of(bytes);
+    let digest = cache.then(|| embed::digest(bytes));
+    if let Some(digest) = &digest {
+        file.remember(digest, traits.note());
+    }
+    let compile = |engine: &Engine| match &digest {
+        Some(digest) => embed::component_with_digest(engine, bytes, digest),
+        None => Component::new(engine, bytes),
+    };
+    if traits.shared_spawns
+        && let Some(code) = run_with(compile, traits, args, true)?
     {
         return Ok(code);
     }
-    Ok(run_with(bytes, args, false)?.expect("only the pinned store context is refused"))
+    Ok(run_with(compile, traits, args, false)?.expect("only the pinned store context is refused"))
+}
+
+/// As `run`, for a file that has not changed since `run` remembered it.
+/// `None` if it is not a component or its code is not in the cache.
+pub fn run_known(file: &KnownFile, args: &ComponentArgs) -> wasmtime::Result<Option<i32>> {
+    let Some(traits) = Traits::from_note(file.note) else { return Ok(None) };
+    let load = |engine: &Engine| {
+        embed::known_component(engine, file).ok_or_else(|| wasmtime::Error::new(NotCached))
+    };
+    match run_with(load, traits, args, traits.shared_spawns) {
+        Err(e) if e.is::<NotCached>() => Ok(None),
+        result => result,
+    }
+}
+
+#[derive(Debug)]
+struct NotCached;
+
+impl std::fmt::Display for NotCached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the component's code is not in the cache")
+    }
+}
+
+impl std::error::Error for NotCached {}
+
+/// What a run needs to know of the component before it compiles it.
+#[derive(Clone, Copy)]
+struct Traits {
+    /// Has a `shared` spawn.
+    shared_spawns: bool,
+    /// Can make threads of any kind.
+    makes_threads: bool,
+    uses_gc: bool,
+}
+
+/// Set in the `KnownFile::note` of every component; a module's is 0.
+const NOTE_COMPONENT: u8 = 1;
+
+impl Traits {
+    fn of(bytes: &[u8]) -> Traits {
+        Traits { shared_spawns: has_shared_spawns(bytes), makes_threads: makes_threads(bytes), uses_gc: uses_gc(bytes) }
+    }
+
+    fn note(self) -> u8 {
+        NOTE_COMPONENT
+            | u8::from(self.shared_spawns) << 1
+            | u8::from(self.makes_threads) << 2
+            | u8::from(self.uses_gc) << 3
+    }
+
+    fn from_note(note: u8) -> Option<Traits> {
+        (note & NOTE_COMPONENT != 0).then_some(Traits {
+            shared_spawns: note & 1 << 1 != 0,
+            makes_threads: note & 1 << 2 != 0,
+            uses_gc: note & 1 << 3 != 0,
+        })
+    }
 }
 
 /// Whether the error is the pinned store context's refusal (of this target,
@@ -63,7 +131,12 @@ fn pinned_refusal(e: &wasmtime::Error) -> bool {
 /// As `run`, with `shared` spawns in parallel if `parallel`. `None` if the
 /// pinned store context, which that needs, refused the component before it
 /// ran: it then runs with cooperative threads.
-fn run_with(bytes: &[u8], args: &ComponentArgs, parallel: bool) -> wasmtime::Result<Option<i32>> {
+fn run_with(
+    compile: impl FnOnce(&Engine) -> wasmtime::Result<Component>,
+    traits: Traits,
+    args: &ComponentArgs,
+    parallel: bool,
+) -> wasmtime::Result<Option<i32>> {
     let refused = |e: wasmtime::Error| if parallel && pinned_refusal(&e) { Ok(None) } else { Err(e) };
     let mut config = Config::new();
     config.wasm_component_model(true).wasm_component_model_async(true);
@@ -81,7 +154,7 @@ fn run_with(bytes: &[u8], args: &ComponentArgs, parallel: bool) -> wasmtime::Res
     // Parallel threads see each other's GC objects through one heap, which
     // only the copying collector can share; a collection stops every store at
     // a GC safepoint site, or at an epoch check.
-    let shared_gc = parallel && uses_gc(bytes);
+    let shared_gc = parallel && traits.uses_gc;
     // As for modules (docs/10): a signal makes a green thread give up its
     // worker, instead of epoch checks compiled into the wasm.
     let async_preemption = parallel
@@ -111,8 +184,8 @@ fn run_with(bytes: &[u8], args: &ComponentArgs, parallel: bool) -> wasmtime::Res
     // apart in the memory and mostly untouched, so huge pages would cost each
     // thread a lot.
     let dense = std::env::var("GREENT_DENSE_MEMORIES").map_or(true, |v| v != "false");
-    engine.set_dense_memories(dense && !makes_threads(bytes));
-    let component = match greent_wasmtime::embed::component(&engine, bytes) {
+    engine.set_dense_memories(dense && !traits.makes_threads);
+    let component = match compile(&engine) {
         Ok(component) => component,
         Err(e) => return refused(e),
     };

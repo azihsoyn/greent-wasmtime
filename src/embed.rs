@@ -555,15 +555,136 @@ struct CachedModule {
     name: String,
 }
 
+/// SHA-256 of a guest, by which the cache finds its code.
+#[cfg(feature = "cache")]
+pub type Digest = [u8; 32];
+
+#[cfg(feature = "cache")]
+pub fn digest(wasm: &[u8]) -> Digest {
+    use sha2::Digest;
+    sha2::Sha256::digest(wasm).into()
+}
+
+/// A file changed less than this before it was read may change again within
+/// the resolution of its times, and is not remembered.
+#[cfg(feature = "cache")]
+const FILE_SETTLED: Duration = Duration::from_secs(2);
+
+/// What identifies a file's content without reading it, as git takes it: the
+/// file, its size, and when its content and its inode last changed (a
+/// program cannot set the latter).
+#[cfg(feature = "cache")]
+#[derive(PartialEq)]
+struct FileStamp([i64; 7]);
+
+#[cfg(feature = "cache")]
+impl FileStamp {
+    #[cfg(unix)]
+    fn of(m: &std::fs::Metadata) -> Option<FileStamp> {
+        use std::os::unix::fs::MetadataExt;
+        let ids = [m.dev() as i64, m.ino() as i64, m.size() as i64];
+        let times = [m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()];
+        m.is_file().then(|| FileStamp([ids[0], ids[1], ids[2], times[0], times[1], times[2], times[3]]))
+    }
+
+    #[cfg(not(unix))]
+    fn of(_: &std::fs::Metadata) -> Option<FileStamp> {
+        None
+    }
+
+    fn settled(&self) -> bool {
+        let changed = Duration::from_secs(self.0[3].max(self.0[5]).max(0) as u64);
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .is_ok_and(|now| now > changed + FILE_SETTLED)
+    }
+
+    /// Where the file's `KnownFile` is kept.
+    fn path(&self) -> Option<std::path::PathBuf> {
+        let bytes: Vec<u8> = self.0.iter().flat_map(|n| n.to_le_bytes()).collect();
+        let name: String = digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+        Some(cache_dir()?.join(format!("{name}.file")))
+    }
+}
+
+/// What greent remembers of a guest's file, so that a later run finds its
+/// code in the cache without reading the file.
+#[cfg(feature = "cache")]
+pub struct KnownFile {
+    digest: Digest,
+    /// For the caller: what else it would read the guest for.
+    pub note: u8,
+}
+
+#[cfg(feature = "cache")]
+impl KnownFile {
+    /// `None` if the file has changed since it was remembered.
+    pub fn find(path: &std::path::Path) -> Option<KnownFile> {
+        let bytes = std::fs::read(FileStamp::of(&std::fs::metadata(path).ok()?)?.path()?).ok()?;
+        let (&note, digest) = bytes.split_last()?;
+        Some(KnownFile { digest: digest.try_into().ok()?, note })
+    }
+}
+
+/// A guest read from its file.
+#[cfg(feature = "cache")]
+pub struct GuestFile {
+    pub bytes: Vec<u8>,
+    /// Where to remember it, unless it is already or may still be changing.
+    record: Option<std::path::PathBuf>,
+}
+
+#[cfg(feature = "cache")]
+impl GuestFile {
+    /// `remember` does nothing unless `cache`.
+    pub fn read(path: &std::path::Path, cache: bool) -> std::io::Result<GuestFile> {
+        use std::io::Read;
+        let mut file = std::fs::File::open(path)?;
+        let before = file.metadata()?;
+        let mut bytes = Vec::new();
+        bytes.reserve_exact(before.len() as usize);
+        file.read_to_end(&mut bytes)?;
+        let after = FileStamp::of(&file.metadata()?);
+        let record = FileStamp::of(&before)
+            .filter(|stamp| cache && stamp.settled() && after.as_ref() == Some(stamp))
+            .and_then(|stamp| stamp.path())
+            .filter(|record| !record.exists());
+        Ok(GuestFile { bytes, record })
+    }
+
+    /// A guest that was compiled from its file.
+    pub fn compiled(bytes: Vec<u8>) -> GuestFile {
+        GuestFile { bytes, record: None }
+    }
+
+    /// For `KnownFile::find`: `digest` is that of what `Program::new` or
+    /// `component` is given for this file. Best effort.
+    pub fn remember(&self, digest: &Digest, note: u8) {
+        let Some(record) = &self.record else { return };
+        let mut bytes = digest.to_vec();
+        bytes.push(note);
+        // Renamed in as in `CachedModule::write`.
+        let tmp = record.with_extension(format!("tmp{}", std::process::id()));
+        let _ = std::fs::create_dir_all(record.parent().expect("a file in the cache directory"))
+            .and_then(|()| std::fs::write(&tmp, bytes))
+            .and_then(|()| std::fs::rename(&tmp, record));
+    }
+}
+
 #[cfg(feature = "cache")]
 impl CachedModule {
     fn find(wasm: &[u8], shared_structs: bool) -> Option<CachedModule> {
+        Self::of_digest(&digest(wasm), shared_structs)
+    }
+
+    /// As `find`, by the module's `digest`.
+    fn of_digest(digest: &Digest, shared_structs: bool) -> Option<CachedModule> {
         use sha2::Digest;
         let dir = cache_dir()?;
         let mut key = sha2::Sha256::new();
         key.update(env!("GREENT_SOURCE_HASH"));
         key.update([u8::from(shared_structs)]);
-        key.update(wasm);
+        key.update(digest);
         let name: String = key.finalize().iter().map(|b| format!("{b:02x}")).collect();
         Some(CachedModule { dir, name })
     }
@@ -599,6 +720,20 @@ impl CachedModule {
         // the analysis: setting it on the mapped code doubled the start.
         let _ = std::fs::File::options().write(true).open(&path).and_then(|f| f.set_modified(std::time::SystemTime::now()));
         Program::finish(options, tuning, engine, module, analysis).ok()
+    }
+
+    /// As `load`, for a component.
+    #[cfg(feature = "components")]
+    fn load_component(&self, engine: &Engine) -> Option<wasmtime::component::Component> {
+        // SAFETY: as in `load`. A component's bytes are never a module's, so
+        // the key is not either.
+        let component = unsafe { wasmtime::component::Component::deserialize_file(engine, &self.code(engine)) }.ok()?;
+        // As in `load`. A component has no analysis: the file is empty.
+        let _ = std::fs::File::options()
+            .write(true)
+            .open(self.analysis())
+            .and_then(|f| f.set_modified(std::time::SystemTime::now()));
+        Some(component)
     }
 
     /// Marks a module that `Program::tier_up` could not compile with LLVM.
@@ -671,30 +806,40 @@ impl CachedModule {
 /// (`GREENT_CACHE=false` turns it off).
 #[cfg(feature = "components")]
 pub fn component(engine: &Engine, bytes: &[u8]) -> wasmtime::Result<wasmtime::component::Component> {
-    use wasmtime::component::Component;
     #[cfg(feature = "cache")]
-    if env_flag("GREENT_CACHE", true)?
-        && let Some(cached) = CachedModule::find(bytes, false)
-    {
-        let path = cached.code(engine);
-        // SAFETY: as in `CachedModule::load`. A component's bytes are never a
-        // module's, so the key is not either.
-        if let Ok(component) = unsafe { Component::deserialize_file(engine, &path) } {
-            // As in `load`, the time of the last use. A component has no
-            // analysis: the file is empty.
-            let _ = std::fs::File::options()
-                .write(true)
-                .open(cached.analysis())
-                .and_then(|f| f.set_modified(std::time::SystemTime::now()));
-            return Ok(component);
-        }
-        let component = Component::new(engine, bytes)?;
-        if let Ok(code) = component.serialize() {
-            cached.write(&[], &path, &code);
-        }
+    if env_flag("GREENT_CACHE", true)? {
+        return component_with_digest(engine, bytes, &digest(bytes));
+    }
+    wasmtime::component::Component::new(engine, bytes)
+}
+
+/// `component` with the cache, for a caller that has the digest of `bytes`.
+#[cfg(all(feature = "components", feature = "cache"))]
+pub fn component_with_digest(
+    engine: &Engine,
+    bytes: &[u8],
+    digest: &Digest,
+) -> wasmtime::Result<wasmtime::component::Component> {
+    use wasmtime::component::Component;
+    let Some(cached) = CachedModule::of_digest(digest, false) else { return Component::new(engine, bytes) };
+    if let Some(component) = cached.load_component(engine) {
         return Ok(component);
     }
-    Component::new(engine, bytes)
+    let component = Component::new(engine, bytes)?;
+    if let Ok(code) = component.serialize() {
+        cached.write(&[], &cached.code(engine), &code);
+    }
+    Ok(component)
+}
+
+/// The component of a file that has not changed, if the cache has its code
+/// for `engine`.
+#[cfg(all(feature = "components", feature = "cache"))]
+pub fn known_component(engine: &Engine, file: &KnownFile) -> Option<wasmtime::component::Component> {
+    if !env_flag("GREENT_CACHE", true).ok()? {
+        return None;
+    }
+    CachedModule::of_digest(&file.digest, false)?.load_component(engine)
 }
 
 #[cfg(feature = "cache")]
@@ -713,7 +858,7 @@ fn trim_cache(dir: &std::path::Path, limit: u64) {
         let module = modules.entry(key).or_insert((std::time::UNIX_EPOCH, 0, Vec::new()));
         match path.extension().and_then(|e| e.to_str()) {
             // `tsc`: a module compiled from TypeScript (`typed_ts.rs`).
-            Some("analysis" | "tsc") => module.0 = meta.modified().unwrap_or(std::time::UNIX_EPOCH),
+            Some("analysis" | "tsc" | "file") => module.0 = meta.modified().unwrap_or(std::time::UNIX_EPOCH),
             Some("cwasm" | "notier") => {}
             _ => continue,
         }
@@ -793,9 +938,22 @@ impl Program {
     #[cfg(feature = "compiler")]
     pub fn new(options: &Options, wasm: &[u8]) -> wasmtime::Result<Program> {
         #[cfg(feature = "cache")]
-        let tiered = if options.tier && options.cache && !options.llvm {
+        return Self::with_digest(options, wasm, options.cache.then(|| digest(wasm)).as_ref());
+        #[cfg(not(feature = "cache"))]
+        Self::compile(options, wasm, |_, _| ())
+    }
+
+    /// `new`, for a caller that has the digest of `wasm`; `None` does not
+    /// use the cache.
+    #[cfg(all(feature = "compiler", feature = "cache"))]
+    pub fn with_digest(options: &Options, wasm: &[u8], digest: Option<&Digest>) -> wasmtime::Result<Program> {
+        let digest = digest.filter(|_| options.cache);
+        let tiered = if let Some(digest) = digest
+            && options.tier
+            && !options.llvm
+        {
             let tiered = options.tiered();
-            let cached = CachedModule::find(wasm, tiered.shared_structs);
+            let cached = CachedModule::of_digest(digest, tiered.shared_structs);
             if let Some(program) = cached.as_ref().and_then(|c| c.load(&tiered)) {
                 return Ok(program);
             }
@@ -804,33 +962,52 @@ impl Program {
             None
         };
         let shared_structs = options.shared_structs && options.tuning.shared_instance;
-        #[cfg(feature = "cache")]
-        let cached = if options.cache { CachedModule::find(wasm, shared_structs) } else { None };
-        #[cfg(feature = "cache")]
-        let loaded = cached.as_ref().and_then(|c| c.load(options));
-        #[cfg(not(feature = "cache"))]
-        let loaded = None;
-        let mut program = match loaded {
+        let cached = digest.and_then(|d| CachedModule::of_digest(d, shared_structs));
+        let mut program = match cached.as_ref().and_then(|c| c.load(options)) {
             Some(program) => program,
-            None => {
-                let rewritten = rewrite_input(wasm, shared_structs)?;
-                let analysis = Analysis::of(&rewritten);
-                let options = &analysis.options(options);
-                let mut tuning = options.tuning;
-                let engine = engine(options, &mut tuning, None)?;
-                let module = Module::new(&engine, &rewritten.wasm)?;
-                #[cfg(feature = "cache")]
+            None => Self::compile(options, wasm, |analysis, module| {
                 if let Some(c) = &cached {
-                    c.store(&analysis, &module);
+                    c.store(analysis, module);
                 }
-                Self::finish(options, tuning, engine, module, analysis)?
-            }
+            })?,
         };
-        #[cfg(feature = "cache")]
-        {
-            program.tier_pending = program.tierable && tiered.is_some_and(|c| c.tier_wanted());
-        }
+        program.tier_pending = program.tierable && tiered.is_some_and(|c| c.tier_wanted());
         Ok(program)
+    }
+
+    #[cfg(feature = "compiler")]
+    fn compile(options: &Options, wasm: &[u8], compiled: impl FnOnce(&Analysis, &Module)) -> wasmtime::Result<Program> {
+        let shared_structs = options.shared_structs && options.tuning.shared_instance;
+        let rewritten = rewrite_input(wasm, shared_structs)?;
+        let analysis = Analysis::of(&rewritten);
+        let options = &analysis.options(options);
+        let mut tuning = options.tuning;
+        let engine = engine(options, &mut tuning, None)?;
+        let module = Module::new(&engine, &rewritten.wasm)?;
+        compiled(&analysis, &module);
+        Self::finish(options, tuning, engine, module, analysis)
+    }
+
+    /// The program of a file that has not changed, if the cache has its
+    /// code. Otherwise `None`, and [`new`](Self::new) is the way.
+    #[cfg(feature = "cache")]
+    pub fn from_known(options: &Options, file: &KnownFile) -> Option<Program> {
+        if !options.cache {
+            return None;
+        }
+        let mut tiered = None;
+        if options.tier && !options.llvm {
+            let options = options.tiered();
+            let cached = CachedModule::of_digest(&file.digest, options.shared_structs)?;
+            if let Some(program) = cached.load(&options) {
+                return Some(program);
+            }
+            tiered = Some(cached);
+        }
+        let shared_structs = options.shared_structs && options.tuning.shared_instance;
+        let mut program = CachedModule::of_digest(&file.digest, shared_structs)?.load(options)?;
+        program.tier_pending = program.tierable && tiered.is_some_and(|c| c.tier_wanted());
+        Some(program)
     }
 
     /// Compiles `wasm` with LLVM into the cache, where [`new`](Self::new)
