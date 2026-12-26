@@ -114,7 +114,7 @@ In Sightglass's rust-protobuf, about half of the timed interval was the kernel p
 
 The limit is 1 MB because without one splay used 82 MB more and was no faster.
 
-Nothing changes for programs that can spawn threads, `serve`, components and embedders (the last section below extends it to the former until they spawn a thread). Threads each use a little memory in places far apart, so huge pages could cost memory for every thread.
+Nothing changes for programs that can spawn threads, `serve`, components and embedders (sections below extend it to programs that can spawn threads, until they do, and to components that make none). Threads each use a little memory in places far apart, so huge pages could cost memory for every thread.
 
 Change in time on GitHub Actions runners (4 Intel, 6 AMD, 7 Neoverse N2, 3 V3):
 
@@ -163,3 +163,18 @@ Time from start to exit of programs built for `wasm32-wasip1-threads` (8 x86_64 
 | Build trees in 4 threads | about the same | about the same |
 
 The peak memory of `stress sleepers 10000` (10,000 waiting threads), the mean of 60 runs each, did not change: −1.0 ± 1.4 MB on 8 N2 runners and −0.1 ± 0.9 MB on 8 x86_64 runners, of about 190 MB. `stress spawn 10000` takes about 1 MB more.
+
+### Components (December 26)
+
+The greent CLI does both of the above for components that make no threads too (`src/component.rs`). Components with a built-in that makes threads, parallel or cooperative (`thread.spawn-ref`, `thread.spawn-indirect`, `thread.new-indirect`), are left out, and nothing changes for `serve` and embedders.
+
+Time from start to exit of programs built for `wasm32-wasip2` (8 x86_64, 6 N2 and 2 V3 runners):
+
+| Program | Intel | AMD | N2 | V3 |
+| --- | --- | --- | --- | --- |
+| Push 8 million numbers onto a `Vec` | −23% | −37% | −35% | −32% |
+| Build and sum a tree of a million boxes | −8% | −14 to −15% | −12% | −9% |
+| Fill a `BTreeMap` with 400,000 strings | −4% | −8 to −10% | −11% | −6% |
+| Do nothing | the same | the same | the same | the same |
+
+The peak memory grows by up to about 4 MB.

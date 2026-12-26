@@ -107,6 +107,11 @@ fn run_with(bytes: &[u8], args: &ComponentArgs, parallel: bool) -> wasmtime::Res
         Ok(engine) => engine,
         Err(e) => return refused(e),
     };
+    // As for modules (docs/08). Threads' stacks, cooperative ones' too, are far
+    // apart in the memory and mostly untouched, so huge pages would cost each
+    // thread a lot.
+    let dense = std::env::var("GREENT_DENSE_MEMORIES").map_or(true, |v| v != "false");
+    engine.set_dense_memories(dense && !makes_threads(bytes));
     let component = match Component::new(&engine, bytes) {
         Ok(component) => component,
         Err(e) => return refused(e),
@@ -220,14 +225,30 @@ fn run_with(bytes: &[u8], args: &ComponentArgs, parallel: bool) -> wasmtime::Res
 
 /// Whether the component (or one nested in it) has a `shared` spawn.
 fn has_shared_spawns(bytes: &[u8]) -> bool {
+    has_canonical(bytes, |f| {
+        matches!(
+            f,
+            CanonicalFunction::ThreadSpawnRef { shared: true, .. }
+                | CanonicalFunction::ThreadSpawnIndirect { shared: true, .. }
+        )
+    })
+}
+
+/// Whether the component (or one nested in it) can make threads of any kind.
+fn makes_threads(bytes: &[u8]) -> bool {
+    has_canonical(bytes, |f| {
+        matches!(
+            f,
+            CanonicalFunction::ThreadSpawnRef { .. }
+                | CanonicalFunction::ThreadSpawnIndirect { .. }
+                | CanonicalFunction::ThreadNewIndirect { .. }
+        )
+    })
+}
+
+fn has_canonical(bytes: &[u8], is: impl Fn(CanonicalFunction) -> bool) -> bool {
     Parser::new(0).parse_all(bytes).any(|payload| match payload {
-        Ok(Payload::ComponentCanonicalSection(section)) => section.into_iter().any(|f| {
-            matches!(
-                f,
-                Ok(CanonicalFunction::ThreadSpawnRef { shared: true, .. }
-                    | CanonicalFunction::ThreadSpawnIndirect { shared: true, .. })
-            )
-        }),
+        Ok(Payload::ComponentCanonicalSection(section)) => section.into_iter().any(|f| f.is_ok_and(&is)),
         _ => false,
     })
 }
