@@ -68,7 +68,7 @@ class $Name extends __Typed {
     return $Load;
   }
   __put(i: number, v: number): void {
-    if (i >= this.length) return;
+    if (i < 0 || i >= this.length) return;
     const b = this.made, p = (this.start + i) * $Bytes;
     $Save;
   }

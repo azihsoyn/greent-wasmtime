@@ -201,7 +201,19 @@ impl<'a> Compiler<'a> {
         let (kind, class) = self.typed_kind(ty).expect("checked by the caller");
         let of = func.temp(ty);
         func.emit(&format!("local.set {of}"));
-        self.index(func, index)?;
+        if self.loose_arrays(func) {
+            // Any key: what is no index is past the end.
+            if let Some((index, _)) = self.element_index(func, index)? {
+                return Ok(Element { kind, class, of, index, var });
+            }
+            let unknown = self.unknown();
+            let got = self.expr(func, index)?;
+            self.coerce(func, index.span(), unknown, got)?;
+            let key = self.library_call(func, index.span(), "__elementKey", unknown, Vec::new(), None)?;
+            self.int32(func, index.span(), key)?;
+        } else {
+            self.index(func, index)?;
+        }
         let index = func.temp(Ty::Int);
         func.emit(&format!("local.set {index}"));
         Ok(Element { kind, class, of, index, var })
@@ -399,6 +411,24 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    /// The element before `a[i] op= v`. JavaScript has `undefined` past the
+    /// end, where the result is only seen if it is kept.
+    fn typed_old(&mut self, func: &mut Func, span: Span, e: &Element, keep: bool) -> R<Ty> {
+        if !self.loose_arrays(func) {
+            return self.typed_get(func, span, e, Missing::Trap);
+        }
+        if !keep {
+            return self.typed_get(func, span, e, Missing::False);
+        }
+        func.emit(&format!("{}if (result f64)", self.typed_inside(e)));
+        self.typed_read(func, span, e, false)?;
+        if Self::item(e.kind) == Ty::Int {
+            func.emit("f64.convert_i32_s");
+        }
+        func.emit("else\nf64.const nan\nend");
+        Ok(Ty::Num)
+    }
+
     /// `a[i] = v` and `a[i] op= v`; `None` if `a` is not a typed array.
     pub(super) fn typed_assign(&mut self, func: &mut Func, span: Span, m: &ast::MemberExpr, op: Option<ast::BinaryOp>, right: &'_ ast::Expr, keep: bool) -> R<Option<Ty>> {
         let Some(e) = self.typed_target(func, m)? else { return Ok(None) };
@@ -420,7 +450,7 @@ impl<'a> Compiler<'a> {
             }
             None => self.expr_hint(func, right, Some(Ty::Num))?,
             Some(op) => {
-                let ty = self.typed_get(func, span, &e, Missing::Trap)?;
+                let ty = self.typed_old(func, span, &e, keep)?;
                 if bitwise(op) {
                     self.int32(func, span, ty)?;
                     self.operand32(func, right)?;
@@ -450,7 +480,7 @@ impl<'a> Compiler<'a> {
     /// `a[i]++` and the like.
     pub(super) fn typed_update(&mut self, func: &mut Func, u: &ast::UpdateExpr, m: &ast::MemberExpr, keep: bool) -> R<Option<Ty>> {
         let Some(e) = self.typed_target(func, m)? else { return Ok(None) };
-        let ty = self.typed_get(func, u.span, &e, Missing::Trap)?;
+        let ty = self.typed_old(func, u.span, &e, keep)?;
         self.coerce(func, u.span, Ty::Num, ty)?;
         let old = func.temp(Ty::Num);
         func.emit(&format!("local.tee {old}\nf64.const 1"));

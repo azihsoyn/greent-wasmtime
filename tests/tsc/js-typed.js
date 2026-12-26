@@ -13,3 +13,12 @@
 { function swap(a, i, j) { [a[i], a[j]] = [a[j], a[i]]; } const x = [1, 2], y = new Int8Array([3, 4]); swap(x, 0, 1); swap(y, 0, 1); console.log(x, y); const b = new Uint16Array(3); b[-1] = 5; b[1.5] = 6; b[2] = 65537; console.log(b, b[-1], b[0]); }
 { for (const k in new Uint8Array(2)) console.log(k); console.log(Object.keys(new Int8Array([5]))); }
 { console.log(Object.entries(new Int8Array([5])), Object.values(Buffer.from("a"))); }
+{ let b; b = new Float64Array(3); b[1] = 2.5; function g(q, i) { return q[i]; } console.log(g(b, 1), g(b, 5), g([1, 2], 1), g("abc", 1), g({ 1: "x" }, 1), b[1] + b[0]); }
+{ class P { constructor() { this.buf = undefined; } fill() { this.buf = new Int32Array(4); for (let i = 0; i < 4; i++) this.buf[i] = i * i; let s = 0; for (let i = 0; i < this.buf.length; i++) s += this.buf[i]; return s; } } console.log(new P().fill()); }
+{ const b = new Uint16Array(3); for (const k of [-1, 1.5, 3, 1e10, NaN, "2", "-1", "01", null]) { b[k] = 7; b[k] += 1; } let n = -1; b[n]++; b[1] += 3; b[2]--; console.log(b.length, b[0], b[1], b[2]); }
+{ const b = new Uint8Array(2), z = 5; console.log(b[z] += 1, b[z]++, ++b[z], b[z] ^= 3, b[0] += 300, b[0]++, b[0], b[1] = 257, b[1], (b[0] ^= 1)); }
+{ console.log({ ...new Uint8Array(2) }, { a: 1, ...new Float32Array([1.5, 2]), b: 2 }); }
+{ const q = new Uint8Array(2); console.log("0" in q, "1" in q, "2" in q, 0 in q, 5 in q, "length" in q, "x" in q, "fill" in q); }
+{ const q = new Uint8Array([7, 8]); const o = { ...q }; o[1] = 9; o.z = 1; console.log(o, o[0], Object.keys(o), q); for (const k in q) console.log(k, q[k]); }
+{ const f = (x) => ({ ...x, n: 1 }); console.log(f(new Int16Array([3])), f({ a: 2 }), f([4]), f("ab")); }
+{ const q = new Uint8Array(3); console.log(Object.hasOwn(q, "1"), Object.hasOwn(q, "3"), q.hasOwnProperty(0), Object.assign({}, q)); }
