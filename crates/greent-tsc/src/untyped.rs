@@ -264,7 +264,14 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     files.iter().for_each(|f| f.visit_with(&mut extended));
     let mut plainer = Plainer { own: own.0, extended: extended.0, this: super::this::take(files) };
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut plainer));
-    let infer = infer::infer(files, outside);
+    let mut by_name = HashSet::new();
+    let infer = loop {
+        let i = infer::infer(files, outside, &by_name);
+        if i.stored_by_name.is_subset(&by_name) {
+            break i;
+        }
+        by_name.extend(i.stored_by_name);
+    };
     let top = files.iter().flatten().filter_map(|s| match s {
         ast::Stmt::Decl(ast::Decl::Class(c)) => Some(c.ident.sym.to_string()),
         _ => None,
@@ -274,7 +281,7 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     let mut classes = Classes::default();
     files.iter().for_each(|f| f.visit_with(&mut classes));
     let line = classes.0.iter().filter_map(|(c, k)| Some((c.clone(), k.0.clone()?))).collect();
-    let grown = super::grown::grown(files);
+    let grown = super::grown::grown(files, &by_name);
     for f in files.iter() {
         f.visit_with(&mut Sooner { grown: &grown, classes: &mut classes.0 });
     }
@@ -1183,12 +1190,12 @@ impl VisitMut for Types {
             let grows = match d.init.as_deref() {
                 None | Some(ast::Expr::Object(_) | ast::Expr::Array(_) | ast::Expr::Lit(ast::Lit::Null(_))) => true,
                 Some(ast::Expr::Ident(i)) if &*i.sym == "undefined" => true,
-                Some(f @ (ast::Expr::Arrow(_) | ast::Expr::Fn(_))) => {
+                // Also `const f = memo((n) => f(n - 1))`.
+                Some(e) => {
                     let mut uses = Uses { name: &i.id.sym, found: false };
-                    f.visit_with(&mut uses);
+                    e.visit_with(&mut uses);
                     uses.found
                 }
-                _ => false,
             };
             if v.kind != ast::VarDeclKind::Const || grows {
                 i.type_ann = self.function_type(&holds, span).or_else(|| any(span));

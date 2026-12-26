@@ -386,7 +386,7 @@ impl<'a> Compiler<'a> {
     /// keys that are not known here.
     pub(super) fn record_literal_type(&mut self, func: &mut Func, o: &ast::ObjectLit) -> R<Option<Ty>> {
         let computed = |p: &ast::PropOrSpread| match p {
-            ast::PropOrSpread::Prop(p) => matches!(&**p, ast::Prop::KeyValue(ast::KeyValueProp { key: ast::PropName::Computed(c), .. })
+            ast::PropOrSpread::Prop(p) => matches!(&**p, ast::Prop::KeyValue(ast::KeyValueProp { key: ast::PropName::Computed(c), .. }) | ast::Prop::Method(ast::MethodProp { key: ast::PropName::Computed(c), .. })
                 if !matches!(strip(&c.expr), ast::Expr::Lit(_))),
             _ => false,
         };

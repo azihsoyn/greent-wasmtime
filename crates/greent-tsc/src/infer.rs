@@ -42,6 +42,8 @@ pub(super) const SHAPE: &str = "%o";
 /// The values that can be somewhere.
 #[derive(Clone, Default, PartialEq, Debug)]
 pub(super) struct Set {
+    /// Classes of instances that it can also be, if it can be anything.
+    pub(super) lost: BTreeSet<usize>,
     pub(super) bits: u8,
     /// An instance of this class or of one that extends it.
     pub(super) class: Option<usize>,
@@ -131,6 +133,8 @@ pub(super) struct Infer {
     slots: HashMap<Slot, Set>,
     /// The classes with a table for other properties (`grown.rs`).
     tables: HashSet<String>,
+    /// Classes in whose instances names are stored that are not known here.
+    pub(super) stored_by_name: HashSet<String>,
     params: HashMap<u32, Vec<Param>>,
     classes: Vec<Class>,
     class_at: HashMap<u32, usize>,
@@ -165,8 +169,9 @@ pub(super) struct Infer {
 /// Infers from the statements of all files of JavaScript, whose top-level
 /// names differ. `outside` are the names that files of TypeScript use, if
 /// the program has any: what they do with values is not looked at.
-pub(super) fn infer(files: &[Vec<ast::Stmt>], outside: Option<&HashSet<String>>) -> Infer {
-    let mut i = Infer { open: outside.is_some(), tables: super::grown::grown(files).all, bigints: super::bigint::named(files), ..Infer::default() };
+/// `grown` are classes with a table that `grown.rs` does not find itself.
+pub(super) fn infer(files: &[Vec<ast::Stmt>], outside: Option<&HashSet<String>>, grown: &HashSet<String>) -> Infer {
+    let mut i = Infer { open: outside.is_some(), tables: super::grown::grown(files, grown).all, bigints: super::bigint::named(files), ..Infer::default() };
     files.iter().for_each(|f| f.visit_with(&mut Collect(&mut i)));
     for c in 0..i.classes.len() {
         let Some(p) = i.classes[c].parent.clone() else { continue };
@@ -392,6 +397,7 @@ impl Infer {
         to.bits |= from.bits;
         to.fns.extend(&from.fns);
         to.arrays.extend(&from.arrays);
+        to.lost.extend(&from.lost);
         let all: BTreeSet<usize> = to.classes().chain(from.classes()).collect();
         let shapes = all.iter().filter(|c| self.is_shape(**c)).count();
         to.class = match (to.class, from.class) {
@@ -425,6 +431,8 @@ impl Infer {
             for c in all {
                 if self.is_shape(c) {
                     self.loosen(c);
+                } else {
+                    to.lost.insert(c);
                 }
             }
         }
@@ -1078,6 +1086,9 @@ impl Infer {
                     return just(BOOL);
                 }
                 if let ("Object", "assign" | "defineProperty" | "defineProperties", Some(to)) = (&*i.sym, name, args.0.first()) {
+                    if name == "assign" {
+                        self.named_from_outside(to);
+                    }
                     if self.keyed(to) {
                         return to.clone();
                     }
@@ -1377,7 +1388,18 @@ impl Infer {
                 // A name that is computed can be any field's.
                 if (of.class.is_some() || of.bits & ANY != 0) && (key.bits & !NUM != 0 || key.class.is_some()) {
                     self.write_all();
+                    self.named_from_outside(&of);
                 }
+            }
+        }
+    }
+
+    /// Any name can be stored in the instances that `of` holds.
+    fn named_from_outside(&mut self, of: &Set) {
+        for c in of.classes().filter(|c| !self.is_shape(*c)).chain(of.lost.iter().copied()).collect::<Vec<_>>() {
+            let name = &self.classes[c].name;
+            if !self.tables.contains(name) {
+                self.stored_by_name.insert(name.clone());
             }
         }
     }
