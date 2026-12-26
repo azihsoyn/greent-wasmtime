@@ -20,7 +20,7 @@ def cpu(pid):
     f = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
     return (int(f[11]) + int(f[12])) / TICK
 print(subprocess.run("lscpu | grep 'Model name'", shell=True, capture_output=True, text=True).stdout.strip())
-rows, PORT = {}, 8100
+rows, PORT, UNIT = {}, 8100, {'mixed': 'long/s', 'after500': 'RSS_MB'}
 for _ in range(3):
     for name in random.sample(list(servers), len(servers)):
         PORT += 1
@@ -50,4 +50,4 @@ for _ in range(3):
         s.wait()
 for (what, name), r in sorted(rows.items()):
     rps, p50, p99, x, *hwm = (st.median(c) for c in zip(*r))
-    print(f"SERVE {what:6} {name:9} {rps:9.0f} req/s  p50 {p50:7.3f} ms  p99 {p99:7.3f} ms  {{'mixed': 'long/s', 'after500': 'RSS_MB'}.get(what, 'cpu us/req')} {x:8.1f}{'  max MB %.0f' % hwm[0] if hwm else ''}", flush=True)
+    print(f"SERVE {what:6} {name:9} {rps:9.0f} req/s  p50 {p50:7.3f} ms  p99 {p99:7.3f} ms  {UNIT.get(what, 'cpu us/req')} {x:8.1f}{'  max MB %.0f' % hwm[0] if hwm else ''}", flush=True)
