@@ -257,6 +257,8 @@ impl Joiner<'_> {
         let mut commonjs = false;
         if super::untyped::is_javascript(name) {
             let entry = id == 0;
+            let common = !module.body.iter().any(|i| matches!(i, ast::ModuleItem::ModuleDecl(_)));
+            module.visit_mut_with(&mut super::untyped::TopThis(common));
             commonjs = super::commonjs::to_modules(&mut module, path, entry).or_else(|(span, why)| self.err(span, why))?;
         }
         let mut file = File { of: self.of, commonjs, built_in: name.starts_with("node:"), javascript: super::untyped::is_javascript(name), ..File::default() };
@@ -707,6 +709,7 @@ impl Joiner<'_> {
             library_text = library_text.replacen(none, &format!("{none} if (true) return __JSON_stringify(x) ?? \"undefined\";"), 1);
         }
         let mut methods: Vec<String> = Vec::new();
+        let mut on_errors = super::untyped::on_errors(&scripts);
         let mut replaced: &[&str] = &[];
         if !scripts.is_empty() {
             let mut outside = Idents::default();
@@ -778,6 +781,11 @@ impl Joiner<'_> {
         if self.bigints.borrow().any {
             library_text = super::bigint::library(&library_text, &self.bigints.borrow());
         }
+        if !on_errors.is_empty() {
+            super::untyped::from_error(&mut body, &mut on_errors);
+            let fields: String = on_errors.iter().map(|n| format!(" {n}?: any;")).collect();
+            library_text = library_text.replacen("  cause?: unknown;\n", &format!("  cause?: unknown;{fields}\n"), 1);
+        }
         let mut parents = Parents(false);
         body.iter().for_each(|i| i.visit_with(&mut parents));
         if parents.0 {
@@ -798,6 +806,12 @@ impl Joiner<'_> {
         let mut props = Props::default();
         body.iter().for_each(|i| i.visit_with(&mut props));
         props.0.extend(methods.iter().cloned());
+        if props.0.contains("toJSON") {
+            library_text = library_text.replace("//%j ", "");
+        }
+        if props.0.contains("groupBy") || library_text.contains("class __Proxy ") {
+            library_text = library_text.replace("//%b ", "");
+        }
         let mut items: Vec<(HashSet<String>, HashSet<String>, bool, ast::ModuleItem)> = Vec::new();
         for item in self.parse("library.ts", format!("{library_text}{}{}{}", super::typed::library(&wanted), case_tables(), if props.0.contains("normalize") { normal_tables() } else { String::new() }))?.body {
             let mut item = item;

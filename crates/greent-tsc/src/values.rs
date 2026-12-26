@@ -395,10 +395,16 @@ impl<'a> Compiler<'a> {
             }
             e => self.expr(func, e)?,
         };
-        if ty == Ty::Void || ty.nullish() {
+        if optional && ty.nullish() {
+            // The rest of the chain never runs.
+            func.emit("drop");
+            func.code.push_str(CUT);
+            func.emit(&format!("br {block}"));
+            ty = self.unknown();
+        } else if ty == Ty::Void || ty.nullish() {
             return self.err(e.span(), format!("{} has no properties", self.tn(ty)));
         }
-        let rest = self.non_nullish(now.unwrap_or(ty));
+        let rest = if now.is_some_and(|t| t.nullish()) { ty } else { self.non_nullish(now.unwrap_or(ty)) };
         if optional && (rest != ty || matches!(ty, Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_))) {
             let x = func.temp(ty);
             func.emit(&format!("local.tee {x}"));

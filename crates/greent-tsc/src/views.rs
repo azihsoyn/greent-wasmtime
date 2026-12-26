@@ -50,6 +50,8 @@ impl<'a> Compiler<'a> {
             "__slotAt" => ("$v_key", Ty::Str),
             // Whether field `i` can be left out.
             "__optionalAt" => ("$v_optional", Ty::Bool),
+            // Of field `i`: 1 if it is a getter, 2 if it is also a setter, 0 else.
+            "__accessorAt" => ("$v_accessor", Ty::Int),
             "__valueAt" => ("$v_value", self.unknown()),
             // Its own `toString()`, or null.
             "__ownText" => ("$v_text", self.union_of(vec![Ty::Str, Ty::Null])),
@@ -245,7 +247,7 @@ impl<'a> Compiler<'a> {
                 if self.hidden(c, name) {
                     let _ = write!(inner, "(if (i32.eqz (local.get $all)) (then (return (call $lit{empty})))) ");
                 }
-                if self.classes[c].object.is_some() && self.takes_undefined(*ty) && !self.required(c, name) {
+                if (self.classes[c].object.is_some() && self.takes_undefined(*ty) && !self.required(c, name)) || self.added(c, name) {
                     let n = self.cname(c);
                     let get = format!("(struct.get ${n} {} (ref.cast (ref ${n}) (local.get $v)))", i + 1);
                     let get = if *ty == Ty::Opt { format!("(call $opt_box {get})") } else { get };
@@ -266,6 +268,20 @@ impl<'a> Compiler<'a> {
                 if self.classes[c].object.is_some() && self.takes_undefined(*ty) && !self.required(c, name) {
                     let _ = writeln!(inner, "(if (i32.eq (local.get $i) (i32.const {i})) (then (return (i32.const 1))))");
                 }
+            }
+            inner
+        });
+        out.push_str("(i32.const 0))\n");
+
+        out.push_str("(func $v_accessor (param $v anyref) (param $i i32) (result i32)\n(local $id i32)\n");
+        out.push_str(id);
+        Self::by_number(&mut out, count, "(local.get $id)", &mut |c| {
+            let fields = &self.classes[c].fields;
+            let mut inner = String::new();
+            for (i, (name, _)) in fields.iter().enumerate() {
+                let Some(name) = name.strip_prefix("get.") else { continue };
+                let how = if fields.iter().any(|f| f.0.strip_prefix("set.") == Some(name)) { 2 } else { 1 };
+                let _ = writeln!(inner, "(if (i32.eq (local.get $i) (i32.const {i})) (then (return (i32.const {how}))))");
             }
             inner
         });

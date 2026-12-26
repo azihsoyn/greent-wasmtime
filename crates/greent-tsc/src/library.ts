@@ -6,6 +6,7 @@ class Error {
   name: string = "Error";
   message: string;
   cause?: unknown;
+  // What the program stores in errors (`untyped::on_errors`).
   constructor(message?: string, options?: { cause?: unknown }) {
     this.message = message ?? "";
     if (options !== undefined) this.cause = options.cause;
@@ -2482,6 +2483,7 @@ class __Inspector {
       if (collection === "Map") items = __valueAt(x, 1);
     } else if (name === "__Record") {
       pairs = __pairs(x);
+      //%b if (__valueAt(x, 3) === true) open = "[Object: null prototype] {";
       //%p if (__isRecord(x)) { const r = x as Record<string, unknown>; for (const p of pairs) { const d = r.__defined(p[0]); if (d !== null && d.__accessor()) p[1] = d; } }
     } else if (this.isError(x)) {
       base = "[" + this.errorText(x) + "]";
@@ -2519,7 +2521,10 @@ class __Inspector {
     }
     if (kind === 7) {
       for (const p of pairs) out.push(this.key(p[0]) + ": " + this.value(p[1], level + 1));
-      for (const i of fields) out.push(this.key(__keyAt(x, i)) + ": " + this.value(__valueAt(x, i), level + 1));
+      for (const i of fields) {
+        const how = __accessorAt(x, i);
+        out.push(this.key(__keyAt(x, i)) + ": " + (how === 0 ? this.value(__valueAt(x, i), level + 1) : how === 1 ? "[Getter]" : "[Getter/Setter]"));
+      }
     }
     this.indent -= 2;
     this.seen.pop();
@@ -2794,10 +2799,13 @@ type TemplateStringsArray = string[];
 
 class __Record<V> {
   // A record of up to 8 keys is two arrays; a larger one is a `Map`.
-  // `__pairs` reads these three fields by their numbers.
+  // `__pairs` reads these three fields by their numbers, and `console.log`
+  // the next one.
   __names: string[] = [];
   __items: V[] = [];
   __map: Map<string, V> | null = null;
+  // Without a prototype, for `console.log`.
+  //%b __bare: boolean = false;
   // Whether there are properties of `Object.defineProperty` (`reflect.ts`).
   //%p __special: boolean = false;
   //%p __raw(key: string): unknown { const map = this.__map; if (map !== null) return map.get(key); const i = this.__at(key); return i < 0 ? undefined : this.__items[i]; }
@@ -2969,9 +2977,20 @@ function __Object_fromEntries<V>(entries: [string, V][]): Record<string, V> {
 
 function __Object_groupBy<T>(xs: T[], f: (x: T, i: number) => string): Record<string, T[]> {
   const out: Record<string, T[]> = {};
+  //%b out.__bare = true;
   for (let i = 0; i < xs.length; i++) {
     const k = f(xs[i], i), of = out[k];
     if (of === undefined) out[k] = [xs[i]];
+    else of.push(xs[i]);
+  }
+  return out;
+}
+
+function __Map_groupBy<T, K>(xs: T[], f: (x: T, i: number) => K): Map<K, T[]> {
+  const out = new Map<K, T[]>();
+  for (let i = 0; i < xs.length; i++) {
+    const k = f(xs[i], i), of = out.get(k);
+    if (of === undefined) out.set(k, [xs[i]]);
     else of.push(xs[i]);
   }
   return out;
@@ -2987,6 +3006,18 @@ function __iteratorOf(x: any): any {
   const make = __kind(x) < 7 ? undefined : x[Symbol.iterator];
   if (typeof make !== "function") throw new TypeError((__kind(x) === 7 ? "object" : __text(x)) + " is not iterable");
   return x[Symbol.iterator]();
+}
+// `x`, or an array of the first `n` of what it gives, or of all if `n` is
+// -1. For `const [a, b] = x`.
+function __loose_firsts(x: unknown, n: number): unknown {
+  if (__kind(x) === 6) return x;
+  const out: unknown[] = [], from: any = x;
+  for (const v of from) {
+    if (out.length === n) break;
+    out.push(v);
+    if (out.length === n) break;
+  }
+  return out;
 }
 function __stepOf(it: any): any { return it.next(); }
 function __return(it: any): void { if (typeof it.return === "function") it.return(); }
@@ -3526,6 +3557,7 @@ class __JsonWriter {
     let x = given;
     //%p if (x instanceof __Proxy) x = x.__plain();
     if (__kind(x) === 7) x = __ownJson(x);
+    //%j if (__kind(x) === 7) { const of: any = x; if (typeof of.toJSON === "function") x = of.toJSON(key); }
     //%n if (x instanceof __BigInt) throw new TypeError("Do not know how to serialize a BigInt");
     const f = this.replace;
     if (f !== null) x = f(key, x);
@@ -3544,7 +3576,9 @@ class __JsonWriter {
     if (kind === 6) {
       const n = __size(x);
       for (let i = 0; i < n; i++) {
-        const v = this.write(this.replace === null ? "" : "" + i, __valueAt(x, i));
+        let key = this.replace === null ? "" : "" + i;
+        //%j key = "" + i;
+        const v = this.write(key, __valueAt(x, i));
         out += (i > 0 ? "," : "") + before + (v === "" ? "null" : v);
       }
     } else if (this.only !== null) {

@@ -1607,6 +1607,18 @@ local.set $x
             _ if &*p.sym == "reduce" && c.args.len() == 1 && self.is_typed(obj) => &one,
             _ => p,
         };
+        // What a pattern is tried on becomes a string.
+        let mut on_text = None;
+        if let ([a], "test" | "exec", true) = (&c.args[..], &*p.sym, self.loose_arrays(func)) {
+            if a.spread.is_none() && self.library_class(obj, "RegExp").is_some() && self.type_aside(func, &a.expr)? != Ty::Str {
+                let span = a.expr.span();
+                let string = Box::new(ast::Expr::Ident(ast::Ident::new_no_ctxt("String".into(), span)));
+                let text = ast::CallExpr { span, callee: ast::Callee::Expr(string), args: vec![a.clone()], ..Default::default() };
+                let args = vec![ast::ExprOrSpread { spread: None, expr: Box::new(ast::Expr::Call(text)) }];
+                on_text = Some(ast::CallExpr { args, ..c.clone() });
+            }
+        }
+        let c = on_text.as_ref().unwrap_or(c);
         // These also take what is no array.
         if matches!(obj, Ty::Arr(_)) && matches!(&*p.sym, "concat" | "flat" | "flatMap") && self.loose_arrays(func) {
             let unknown = self.unknown();

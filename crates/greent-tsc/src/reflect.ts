@@ -172,7 +172,8 @@ function __create(proto: unknown, about: unknown): unknown {
   if (kind !== 0 && kind < 5) throw new TypeError("Object prototype may only be an Object or null: " + __text(proto));
   const name = __typeName(proto);
   if (kind === 5 || kind === 6 || (kind === 7 && name !== "" && name !== "__Record" && name !== "__Proxy")) throw new TypeError("Object.create with this prototype is not supported yet");
-  const own: any = {};
+  const own: Record<string, unknown> = {};
+  if (kind === 0) own.__bare = true;
   if (about !== undefined) __defineAll(own, about);
   return new __Proxy(own, proto, true);
 }

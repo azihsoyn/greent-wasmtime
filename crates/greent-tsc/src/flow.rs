@@ -294,6 +294,12 @@ impl<'a> Compiler<'a> {
     /// gives if it is not one with elements.
     pub(super) fn firsts(&mut self, func: &mut Func, c: &ast::CallExpr) -> R<Ty> {
         let ty = self.expr(func, &c.args[0].expr)?;
+        let iterates = |c: usize| self.classes[c].methods.contains_key("@iterator") || self.field(c, "@iterator").is_some();
+        if self.loose_arrays(func) && (self.is_unknown(ty) || self.record_value(ty).is_some() || matches!(ty, Ty::Union(_)) || (self.iterated(ty).is_none() && matches!(ty, Ty::Obj(c) if iterates(c)))) {
+            let unknown = self.unknown();
+            self.coerce(func, c.span, unknown, ty)?;
+            return self.library_call(func, c.span, "__loose_firsts", unknown, vec![c.args[1].clone()], None);
+        }
         if self.iterated(ty).is_none() || self.is_match(ty) {
             return Ok(ty);
         }
