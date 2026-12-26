@@ -27,7 +27,7 @@ pub(super) fn number(value: f64, span: Span) -> ast::Expr {
     ast::Expr::Lit(ast::Lit::Num(ast::Number { span, value, raw: None }))
 }
 
-fn array_lit(items: &[ast::ExprOrSpread], span: Span) -> ast::Expr {
+pub(super) fn array_lit(items: &[ast::ExprOrSpread], span: Span) -> ast::Expr {
     ast::Expr::Array(ast::ArrayLit { span, elems: items.iter().cloned().map(Some).collect() })
 }
 

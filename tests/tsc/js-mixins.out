@@ -1,0 +1,7 @@
+duck flies duck swims Duck { name: 'duck', legs: 2 } eel swims true false
+TaggedPair { a: 1, b: 2, tags: [ 'x', 'y' ] } 6
+hi! hi!
+X 1
+true false
+4
+1,2,undefined 0,1,2 1,2,1

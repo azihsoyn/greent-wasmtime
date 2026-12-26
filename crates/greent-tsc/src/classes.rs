@@ -808,6 +808,24 @@ impl<'a> Compiler<'a> {
         rest: bool,
         key: String,
     ) -> R<()> {
+        // Any array spread into these parameters in JavaScript, where the
+        // inference took them to be of any type.
+        let mut all = None;
+        if self.loose_arrays(func) && !rest && args.iter().any(|a| a.spread.is_some()) {
+            let name = format!("%s{}", func.label_ids);
+            func.label_ids += 1;
+            let unknown = self.unknown();
+            let list = self.array(unknown);
+            let got = self.expr_hint(func, &super::library::array_lit(args, span), Some(list))?;
+            self.bind_local(func, &name, got);
+            let element = |i: usize| ast::Expr::Member(ast::MemberExpr {
+                span,
+                obj: Box::new(super::records::ident(&name, span)),
+                prop: ast::MemberProp::Computed(ast::ComputedPropName { span, expr: Box::new(super::library::number(i as f64, span)) }),
+            });
+            all = Some((0..params.len()).map(|i| super::records::arg(element(i))).collect::<Vec<_>>());
+        }
+        let args = all.as_deref().unwrap_or(args);
         let args = &self.arguments(func, args, params, rest)?[..];
         let least = params.iter().rposition(|t| !self.takes_undefined(*t)).map_or(0, |i| i + 1);
         let args = &self.fitting(func, args, params.len())?[..];

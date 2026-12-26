@@ -1,0 +1,348 @@
+//! Functions that extend the class they are given, in JavaScript:
+//! `const M = (B) => class extends B { ... }`. A class must be known when
+//! compiling, so `M(A)` becomes a class of its own before the statement that
+//! it is in, and `M` goes away. The body is taken from the file parsed again,
+//! so each copy has spans of its own: types are kept by them.
+//!
+//! This is for functions at the top level of a file that are only called,
+//! in that file, with the names of classes or with such calls.
+
+use std::collections::HashMap;
+
+use swc_common::{BytePos, Span};
+use swc_ecma_ast as ast;
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
+
+use super::nested::Global;
+
+/// More calls inside each other than this are left as they are.
+const DEEPEST: usize = 16;
+
+/// The function that a statement declares, with its name, parameters and class.
+fn mixin(d: &ast::Decl) -> Option<(String, Vec<String>, Box<ast::Class>, String)> {
+    let name = |p: &ast::Pat| match p {
+        ast::Pat::Ident(i) => Some(i.id.sym.to_string()),
+        _ => None,
+    };
+    let given = |stmts: &[ast::Stmt]| match stmts {
+        [ast::Stmt::Return(ast::ReturnStmt { arg: Some(e), .. })] => of_class(e),
+        [ast::Stmt::Decl(ast::Decl::Class(c)), ast::Stmt::Return(ast::ReturnStmt { arg: Some(e), .. })] => {
+            matches!(&**e, ast::Expr::Ident(i) if i.sym == c.ident.sym).then(|| (c.class.clone(), c.ident.sym.to_string()))
+        }
+        _ => None,
+    };
+    let (own, params, (class, shown)) = match d {
+        ast::Decl::Fn(f) if !f.function.is_async && !f.function.is_generator => {
+            let params: Option<Vec<String>> = f.function.params.iter().map(|p| name(&p.pat)).collect();
+            (f.ident.sym.to_string(), params?, given(&f.function.body.as_ref()?.stmts)?)
+        }
+        ast::Decl::Var(v) if v.kind == ast::VarDeclKind::Const => {
+            let [d] = &v.decls[..] else { return None };
+            let own = name(&d.name)?;
+            match bare(d.init.as_deref()?) {
+                ast::Expr::Arrow(f) if !f.is_async => {
+                    let params: Option<Vec<String>> = f.params.iter().map(name).collect();
+                    let class = match &*f.body {
+                        ast::ArrowFunctionBody::Expr(e) => of_class(e),
+                        ast::ArrowFunctionBody::FunctionBody(b) => given(&b.stmts),
+                    };
+                    (own, params?, class?)
+                }
+                ast::Expr::Fn(f) if !f.function.is_async && !f.function.is_generator => {
+                    let params: Option<Vec<String>> = f.function.params.iter().map(|p| name(&p.pat)).collect();
+                    (own, params?, given(&f.function.body.as_ref()?.stmts)?)
+                }
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let extends = class.super_class.as_deref().is_some_and(|s| uses(s, &params));
+    extends.then_some((own, params, class, shown))
+}
+
+fn bare(e: &ast::Expr) -> &ast::Expr {
+    match e {
+        ast::Expr::Paren(p) => bare(&p.expr),
+        e => e,
+    }
+}
+
+fn of_class(e: &ast::Expr) -> Option<(Box<ast::Class>, String)> {
+    match bare(e) {
+        ast::Expr::Class(c) => Some((c.class.clone(), c.ident.as_ref().map_or(String::new(), |i| i.sym.to_string()))),
+        _ => None,
+    }
+}
+
+/// Whether `e` has one of `names`.
+fn uses(e: &ast::Expr, names: &[String]) -> bool {
+    struct Uses<'a>(&'a [String], bool);
+    impl Visit for Uses<'_> {
+        fn visit_ident(&mut self, i: &ast::Ident) {
+            self.1 |= self.0.iter().any(|n| **n == *i.sym);
+        }
+    }
+    let mut found = Uses(names, false);
+    e.visit_with(&mut found);
+    found.1
+}
+
+fn decl(i: &ast::ModuleItem) -> Option<&ast::Decl> {
+    match i {
+        ast::ModuleItem::Stmt(ast::Stmt::Decl(d)) => Some(d),
+        _ => None,
+    }
+}
+
+/// Where the statement of each function is, from the start of the file, and
+/// how many parameters it has.
+type Mixins = HashMap<String, (BytePos, usize)>;
+
+/// `m(A)`: the name of `m`, if this is all right.
+fn applied<'a>(e: &'a ast::Expr, mixins: &Mixins) -> Option<(&'a str, &'a [ast::ExprOrSpread])> {
+    let ast::Expr::Call(c) = bare(e) else { return None };
+    let ast::Callee::Expr(f) = &c.callee else { return None };
+    let ast::Expr::Ident(f) = bare(f) else { return None };
+    let fits = |a: &ast::ExprOrSpread| a.spread.is_none() && (matches!(bare(&a.expr), ast::Expr::Ident(_) | ast::Expr::Class(_)) || applied(&a.expr, mixins).is_some());
+    let of = mixins.get(&*f.sym)?;
+    (of.1 == c.args.len() && c.args.iter().all(fits)).then_some((&*f.sym, &c.args[..]))
+}
+
+/// How often each is named, less the calls that become classes.
+struct Others<'a> {
+    mixins: &'a Mixins,
+    left: HashMap<String, i64>,
+}
+
+impl Visit for Others<'_> {
+    fn visit_ident(&mut self, i: &ast::Ident) {
+        if self.mixins.contains_key(&*i.sym) {
+            *self.left.entry(i.sym.to_string()).or_default() += 1;
+        }
+    }
+    fn visit_expr(&mut self, e: &ast::Expr) {
+        if let (false, Some((name, _))) = (matches!(e, ast::Expr::Paren(_)), applied(e, self.mixins)) {
+            *self.left.entry(name.to_string()).or_default() -= 1;
+        }
+        e.visit_children_with(self);
+    }
+}
+
+struct Expand<'a> {
+    mixins: Mixins,
+    /// Parses the file again: its statements, and where it starts.
+    again: &'a mut dyn FnMut() -> Option<(ast::Module, BytePos)>,
+    made: Vec<ast::ClassDecl>,
+    names: Vec<(String, String)>,
+    depth: usize,
+}
+
+impl Expand<'_> {
+    fn class(&mut self, name: &str, args: Vec<ast::Ident>) -> Option<ast::Ident> {
+        let at = self.mixins.get(name)?.0;
+        let (module, start) = (self.again)()?;
+        let found = module.body.iter().filter_map(decl).find(|d| start_of(d) - start == at)?;
+        let (_, params, mut class, shown) = mixin(found)?;
+        let new = format!("{name}%{}", class.span.lo.0);
+        for (p, a) in params.iter().zip(&args) {
+            class.visit_mut_with(&mut Global(p, &a.sym));
+        }
+        if !shown.is_empty() {
+            class.visit_mut_with(&mut Global(&shown, &new));
+        }
+        if matches!(class.super_class.as_deref(), Some(ast::Expr::Ident(i)) if &*i.sym == "Object") {
+            // Every class extends it.
+            class.super_class = None;
+            for m in &mut class.body {
+                if let ast::ClassMember::Constructor(ast::Constructor { body: Some(b), .. }) = m {
+                    b.stmts.retain(|s| !matches!(s, ast::Stmt::Expr(e) if matches!(&*e.expr, ast::Expr::Call(c) if matches!(c.callee, ast::Callee::Super(_)))));
+                }
+            }
+        }
+        self.depth += 1;
+        class.visit_mut_with(self);
+        self.depth -= 1;
+        self.names.push((new.clone(), shown));
+        let ident = ast::Ident::new_no_ctxt(new.into(), class.span);
+        self.made.push(ast::ClassDecl { ident: ident.clone(), declare: false, class });
+        Some(ident)
+    }
+}
+
+fn start_of(d: &ast::Decl) -> BytePos {
+    use swc_common::Spanned;
+    let span: Span = d.span();
+    span.lo
+}
+
+impl VisitMut for Expand<'_> {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        e.visit_mut_children_with(self);
+        if self.depth >= DEEPEST {
+            return;
+        }
+        let Some((name, args)) = applied(e, &self.mixins) else { return };
+        let name = name.to_string();
+        let mut named = |e: &ast::Expr| match e {
+            ast::Expr::Ident(i) => Some(i.clone()),
+            ast::Expr::Class(c) => {
+                let (mut class, own) = (c.class.clone(), c.ident.as_ref().map_or(String::new(), |i| i.sym.to_string()));
+                let new = format!("class%{}", class.span.lo.0);
+                if !own.is_empty() {
+                    class.visit_mut_with(&mut Global(&own, &new));
+                }
+                self.names.push((new.clone(), own));
+                let ident = ast::Ident::new_no_ctxt(new.into(), class.span);
+                self.made.push(ast::ClassDecl { ident: ident.clone(), declare: false, class });
+                Some(ident)
+            }
+            _ => None,
+        };
+        let args: Option<Vec<ast::Ident>> = args.iter().map(|a| named(bare(&a.expr))).collect();
+        if let Some(c) = args.and_then(|a| self.class(&name, a)) {
+            *e = ast::Expr::Ident(c);
+        }
+    }
+    fn visit_mut_new_expr(&mut self, n: &mut ast::NewExpr) {
+        n.visit_mut_children_with(self);
+        // `new (M(A))()`
+        if let (ast::Expr::Paren(_), ast::Expr::Ident(i)) = (&*n.callee, bare(&n.callee)) {
+            n.callee = Box::new(ast::Expr::Ident(i.clone()));
+        }
+    }
+    fn visit_mut_stmts(&mut self, stmts: &mut Vec<ast::Stmt>) {
+        let outer = std::mem::take(&mut self.made);
+        for mut s in std::mem::take(stmts) {
+            s.visit_mut_with(self);
+            stmts.extend(self.made.drain(..).map(|c| ast::Stmt::Decl(ast::Decl::Class(c))));
+            stmts.push(s);
+        }
+        self.made = outer;
+    }
+    fn visit_mut_module_items(&mut self, items: &mut Vec<ast::ModuleItem>) {
+        for mut i in std::mem::take(items) {
+            i.visit_mut_with(self);
+            items.extend(self.made.drain(..).map(|c| ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Class(c)))));
+            items.push(i);
+        }
+    }
+}
+
+/// `constructor(...args) { super(...args); ... }`, which is common in such
+/// classes, with the parameters of the constructor that it calls. So these
+/// keep their types.
+pub(super) fn forward(files: &mut [Vec<ast::Stmt>]) {
+    /// The parent, and how many parameters a constructor has; `None` if there
+    /// is one that is not known.
+    type Known = HashMap<String, (Option<String>, Option<Option<usize>>)>;
+    struct Uses<'a>(&'a str, usize);
+    impl Visit for Uses<'_> {
+        fn visit_ident(&mut self, i: &ast::Ident) {
+            self.1 += (*i.sym == *self.0) as usize;
+        }
+    }
+    let is_super = |s: &ast::Stmt, name: &str| match s {
+        ast::Stmt::Expr(e) => match &*e.expr {
+            ast::Expr::Call(c) if matches!(c.callee, ast::Callee::Super(_)) => {
+                matches!(&c.args[..], [a] if a.spread.is_some() && matches!(&*a.expr, ast::Expr::Ident(i) if *i.sym == *name))
+            }
+            _ => false,
+        },
+        _ => false,
+    };
+    // The name of the rest parameter that is only given to `super`.
+    let forwards = |c: &ast::Constructor| -> Option<String> {
+        let [ast::ParamOrTsParamProp::Param(ast::Param { pat: ast::Pat::Rest(r), .. })] = &c.params[..] else { return None };
+        let ast::Pat::Ident(name) = &*r.arg else { return None };
+        let body = c.body.as_ref()?;
+        let mut uses = Uses(&name.id.sym, 0);
+        body.visit_with(&mut uses);
+        (uses.1 == 1 && body.stmts.iter().any(|s| is_super(s, &name.id.sym))).then(|| name.id.sym.to_string())
+    };
+    let mut known = Known::new();
+    let mut waiting = Vec::new();
+    for s in files.iter().flatten() {
+        let ast::Stmt::Decl(ast::Decl::Class(c)) = s else { continue };
+        let name = c.ident.sym.to_string();
+        let parent = match c.class.super_class.as_deref() {
+            Some(ast::Expr::Ident(p)) => Some(p.sym.to_string()),
+            None => None,
+            // Not a name: nothing is known of it.
+            Some(_) => Some(String::new()),
+        };
+        let own = c.class.body.iter().find_map(|m| if let ast::ClassMember::Constructor(c) = m { Some(c) } else { None });
+        let own = own.map(|k| {
+            if forwards(k).is_some() {
+                waiting.push(name.clone());
+            }
+            let fixed = k.params.iter().all(|p| matches!(p, ast::ParamOrTsParamProp::Param(p) if !matches!(p.pat, ast::Pat::Rest(_))));
+            fixed.then_some(k.params.len())
+        });
+        known.insert(name, (parent, own));
+    }
+    let count = |of: &str| -> Option<usize> {
+        let mut at = known.get(of)?.0.clone();
+        for _ in 0..known.len() {
+            let Some(name) = at else { return Some(0) };
+            let (parent, own) = known.get(&name)?;
+            match own {
+                Some(Some(n)) => return Some(*n),
+                Some(None) if !waiting.contains(&name) => return None,
+                _ => at = parent.clone(),
+            }
+        }
+        None
+    };
+    for s in files.iter_mut().flatten() {
+        let ast::Stmt::Decl(ast::Decl::Class(c)) = s else { continue };
+        let Some(n) = waiting.contains(&c.ident.sym.to_string()).then(|| count(&c.ident.sym)).flatten() else { continue };
+        for m in &mut c.class.body {
+            let ast::ClassMember::Constructor(k) = m else { continue };
+            let Some(name) = forwards(k) else { continue };
+            let ast::ParamOrTsParamProp::Param(p) = &k.params[0] else { continue };
+            // Each needs a place of its own.
+            let span = p.span;
+            if n as u32 > span.hi.0 - span.lo.0 {
+                continue;
+            }
+            let own = |i: usize| ast::Ident::new_no_ctxt(format!("{name}%{i}").into(), Span::new(BytePos(span.lo.0 + i as u32), span.hi));
+            let param = |i| ast::ParamOrTsParamProp::Param(ast::Param { span: own(i).span, decorators: Vec::new(), pat: ast::Pat::Ident(own(i).into()) });
+            k.params = (0..n).map(param).collect();
+            for s in k.body.iter_mut().flat_map(|b| &mut b.stmts).filter(|s| is_super(s, &name)) {
+                let ast::Stmt::Expr(e) = s else { continue };
+                if let ast::Expr::Call(c) = &mut *e.expr {
+                    c.args = (0..n).map(|i| super::records::arg(ast::Expr::Ident(own(i)))).collect();
+                }
+            }
+        }
+    }
+}
+
+/// Makes the classes. Gives their names, and what the program calls them.
+pub(super) fn expand(module: &mut ast::Module, start: BytePos, again: &mut dyn FnMut() -> Option<(ast::Module, BytePos)>) -> Vec<(String, String)> {
+    let mut mixins: Mixins = HashMap::new();
+    for d in module.body.iter().filter_map(decl) {
+        if let Some((name, params, ..)) = mixin(d) {
+            mixins.insert(name, (start_of(d) - start, params.len()));
+        }
+    }
+    // One that is also a value stays, and with it what it calls.
+    while !mixins.is_empty() {
+        let mut others = Others { mixins: &mixins, left: HashMap::new() };
+        module.visit_with(&mut others);
+        // Its own name is there once.
+        let stay: Vec<String> = others.left.into_iter().filter(|(_, n)| *n != 1).map(|(name, _)| name).collect();
+        if stay.is_empty() {
+            break;
+        }
+        mixins.retain(|n, _| !stay.contains(n));
+    }
+    if mixins.is_empty() {
+        return Vec::new();
+    }
+    module.body.retain(|i| !decl(i).is_some_and(|d| mixins.values().any(|m| m.0 == start_of(d) - start)));
+    let mut expand = Expand { mixins, again, made: Vec::new(), names: Vec::new(), depth: 0 };
+    module.visit_mut_with(&mut expand);
+    expand.names
+}

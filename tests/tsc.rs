@@ -543,6 +543,12 @@ fn frozen_matches_node() {
     run("frozen");
 }
 
+/// Functions that extend the class they are given.
+#[test]
+fn js_mixins_match_node() {
+    run_file("js-mixins", "js");
+}
+
 /// Classes as values.
 #[test]
 fn js_class_values_match_node() {
