@@ -438,3 +438,42 @@ fn shutdown_before_the_workers_start() {
         ex.shutdown();
     }
 }
+
+/// An executor made for a program that may have no threads starts its own with
+/// the first spawn, once, however many threads spawn together.
+#[test]
+fn threads_start_with_the_first_spawn() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+    let started = Arc::new(AtomicUsize::new(0));
+    let hook = started.clone();
+    let on_start = Box::new(move |ex: Arc<Executor>| {
+        assert_eq!(ex.workers(), 3);
+        hook.fetch_add(1, Ordering::SeqCst);
+    });
+    let ex = Executor::on_demand(3, None, Some(on_start));
+    assert_eq!(ex.block_on(async { 7 }), 7);
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!((ex.live_workers(), started.load(Ordering::SeqCst)), (0, 0));
+    let ran = Arc::new(AtomicUsize::new(0));
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                for _ in 0..100 {
+                    let ran = ran.clone();
+                    ex.spawn(async move {
+                        ran.fetch_add(1, Ordering::SeqCst);
+                    });
+                }
+            });
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ran.load(Ordering::SeqCst) < 400 || ex.live_workers() < 3 {
+        assert!(Instant::now() < deadline, "{} tasks ran", ran.load(Ordering::SeqCst));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(started.load(Ordering::SeqCst), 1);
+    ex.shutdown();
+}

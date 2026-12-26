@@ -708,7 +708,20 @@ fn release_chain(ctx: &WorkerCtx) {
 
 pub struct Executor {
     shared: Arc<Shared>,
+    /// Whether the threads run; set once `waiting` was started.
+    started: AtomicBool,
+    waiting: Mutex<Option<Waiting>>,
 }
+
+/// What an executor needs to start its threads.
+struct Waiting {
+    locals: Vec<Worker<Arc<Task>>>,
+    compact_every: Option<Duration>,
+    on_start: Option<OnStart>,
+}
+
+/// Called with the executor when its threads start.
+pub type OnStart = Box<dyn FnOnce(Arc<Executor>) + Send>;
 
 impl Executor {
     /// `compact_every`: how often the compactor looks for parked tasks to
@@ -730,6 +743,14 @@ impl Executor {
     }
 
     pub fn new(workers: usize, compact_every: Option<Duration>) -> Arc<Self> {
+        let ex = Self::on_demand(workers, compact_every, None);
+        ex.start();
+        ex
+    }
+
+    /// An executor whose threads start with the first `spawn`: a program that
+    /// makes no threads does not pay for them. `on_start` runs right after.
+    pub fn on_demand(workers: usize, compact_every: Option<Duration>, on_start: Option<OnStart>) -> Arc<Self> {
         let locals: Vec<Worker<Arc<Task>>> = (0..workers).map(|_| Worker::new_fifo()).collect();
         let shared = Arc::new(Shared {
             injector: Injector::new(),
@@ -751,6 +772,16 @@ impl Executor {
             lazy_wake: AtomicBool::new(false),
             deferred: AtomicBool::new(false),
         });
+        let waiting = Mutex::new(Some(Waiting { locals, compact_every, on_start }));
+        Arc::new(Self { shared, started: AtomicBool::new(false), waiting })
+    }
+
+    #[cold]
+    fn start(&self) {
+        // A second spawner waits here until the threads exist.
+        let mut waiting = self.waiting.lock().unwrap();
+        let Some(Waiting { locals, compact_every, on_start }) = waiting.take() else { return };
+        let shared = &self.shared;
         if let Some(every) = compact_every {
             let exec = shared.clone();
             std::thread::Builder::new()
@@ -770,7 +801,10 @@ impl Executor {
                 .spawn(move || worker_loop(id, exec, local))
                 .expect("spawn worker");
         }
-        Arc::new(Self { shared })
+        if let Some(f) = on_start {
+            f(Arc::new(Self { shared: shared.clone(), started: AtomicBool::new(true), waiting: Mutex::new(None) }));
+        }
+        self.started.store(true, Ordering::Release);
     }
 
     /// Signals every worker polling a task: green threads running wasm there
@@ -862,6 +896,9 @@ impl Executor {
     }
 
     pub fn spawn(&self, fut: impl Future<Output = ()> + Send + 'static) {
+        if !self.started.load(Ordering::Acquire) {
+            self.start();
+        }
         let fut = boxed(&self.shared, fut);
         let spare = current_ctx()
             .filter(|ctx| Arc::ptr_eq(&ctx.exec, &self.shared))

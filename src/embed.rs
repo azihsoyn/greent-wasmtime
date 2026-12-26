@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use greent_wasi::WasiCtxBuilder;
 use wasmtime::{Caller, Config, Engine, Linker, Module, Val};
 
-use crate::executor::Executor;
+use crate::executor::{Executor, OnStart};
 use crate::runtime::{self, Embedding, Ending, ThreadHooks, ThreadState, Tuning};
 
 pub use crate::runtime::{Aside, GlobalIndex, Globals, Host, InstanceGlobals, OnTrap, RunHandle, Stopped, Trapped};
@@ -545,7 +545,9 @@ impl Drop for TierLock {
 /// Where greent keeps what it compiled.
 #[cfg(feature = "cache")]
 pub(crate) fn cache_dir() -> Option<std::path::PathBuf> {
-    Some(wasmtime::Cache::from_file(None).ok()?.directory().join("greent-modules"))
+    // `Cache` would start a thread, which greent's own files have no use for.
+    static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| Some(wasmtime::CacheConfig::from_file(None).ok()?.directory()?.join("greent-modules"))).clone()
 }
 
 #[cfg(feature = "cache")]
@@ -1225,27 +1227,31 @@ impl Program {
         self.rewritten_atomics
     }
 
-    /// Starts the thread that preempts green threads running wasm with
-    /// signals, if the program uses that, until the `Program` is dropped.
-    pub fn start_preemption(&self, ex: &Arc<Executor>) {
+    /// An executor for a run of this program. Its threads start with the
+    /// guest's first thread, and with them the one that preempts green threads
+    /// running wasm with signals, if the program uses that, until the
+    /// `Program` is dropped.
+    pub fn new_executor(&self) -> Arc<Executor> {
         let preempt = cfg!(unix) && self.options.async_preemption;
-        if !preempt && !self.options.lazy_wake {
-            return;
-        }
-        if self.options.lazy_wake {
-            ex.defer_wakes();
-        }
-        let (ex, ticking, tick) = (ex.clone(), self.ticking.clone(), self.options.tick);
-        let _ = std::thread::Builder::new().name("greent-preempt".into()).spawn(move || {
-            while ticking.load(Ordering::Relaxed) {
-                std::thread::sleep(tick);
-                #[cfg(unix)]
-                if preempt {
-                    ex.preempt_running();
-                }
-                ex.tick();
+        let lazy_wake = self.options.lazy_wake;
+        let (ticking, tick) = (self.ticking.clone(), self.options.tick);
+        let on_start = move |ex: Arc<Executor>| {
+            if lazy_wake {
+                ex.defer_wakes();
             }
-        });
+            let _ = std::thread::Builder::new().name("greent-preempt".into()).spawn(move || {
+                while ticking.load(Ordering::Relaxed) {
+                    std::thread::sleep(tick);
+                    #[cfg(unix)]
+                    if preempt {
+                        ex.preempt_running();
+                    }
+                    ex.tick();
+                }
+            });
+        };
+        let on_start = (preempt || lazy_wake).then(|| Box::new(on_start) as OnStart);
+        Executor::on_demand(self.options.workers, self.options.compact, on_start)
     }
 
     /// The M:N executor `run` uses, created with the first run.
@@ -1253,11 +1259,7 @@ impl Program {
         if self.options.executor != ExecutorKind::Mn {
             wasmtime::bail!("embed::run needs the mn executor");
         }
-        Ok(self.executor.get_or_init(|| {
-            let ex = Executor::new(self.options.workers, self.options.compact);
-            self.start_preemption(&ex);
-            ex
-        }))
+        Ok(self.executor.get_or_init(|| self.new_executor()))
     }
 }
 

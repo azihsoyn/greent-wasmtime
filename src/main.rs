@@ -85,7 +85,8 @@ path is passed to the guest. Environment variables named GREENT_* switch
 individual scheduler mechanisms for experiments (see the README).";
 
 struct Args {
-    workers: usize,
+    /// `None`: one per CPU.
+    workers: Option<usize>,
     max_memory_size: Option<usize>,
     max_threads: Option<usize>,
     tick: Duration,
@@ -128,7 +129,7 @@ fn parse_size(s: &str) -> Result<usize, String> {
 
 /// `None` when --help or --version was handled.
 fn parse_args() -> wasmtime::Result<Option<Args>> {
-    let mut workers = std::thread::available_parallelism()?.get();
+    let mut workers = None;
     let mut max_memory_size = None;
     let mut max_threads = None;
     // The environment variable lets a test battery run with a finer tick.
@@ -190,8 +191,8 @@ fn parse_args() -> wasmtime::Result<Option<Args>> {
                 tcplisten = true;
             }
             "--workers" => {
-                workers = parse_number("--workers", &value()?)?;
-                if workers == 0 {
+                workers = Some(parse_number("--workers", &value()?)?);
+                if workers == Some(0) {
                     return Err(usage_error("--workers must be at least 1"));
                 }
             }
@@ -303,6 +304,7 @@ fn print_scheduler_metrics(m: &tokio::runtime::RuntimeMetrics, elapsed: Duration
 
 fn run_on_tokio(
     args: &Args,
+    workers: usize,
     engine: Engine,
     module: Module,
     tuning: runtime::Tuning,
@@ -310,7 +312,7 @@ fn run_on_tokio(
 ) -> wasmtime::Result<(i32, &'static runtime::Shared)> {
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder
-        .worker_threads(args.workers)
+        .worker_threads(workers)
         .event_interval(env_flag("GREENT_EVENT_INTERVAL", DEFAULT_EVENT_INTERVAL)?)
         .enable_all();
     if let Ok(v) = std::env::var("GREENT_GLOBAL_QUEUE_INTERVAL") {
@@ -511,7 +513,9 @@ fn main() -> wasmtime::Result<()> {
     let Some(mut args) = parse_args()? else { return Ok(()) };
     raise_fd_limit();
     let mut options = Options::from_env()?;
-    options.workers = args.workers;
+    if let Some(n) = args.workers {
+        options.workers = n;
+    }
     options.tick = args.tick;
     options.max_memory_size = args.max_memory_size;
     if let Some(n) = args.max_threads {
@@ -535,10 +539,11 @@ fn main() -> wasmtime::Result<()> {
 
     let started = Instant::now();
     let (code, shared) = match options.executor {
-        ExecutorKind::Tokio => run_on_tokio(&args, engine, module, program.run_tuning(ExecutorKind::Tokio), started)?,
+        ExecutorKind::Tokio => {
+            run_on_tokio(&args, options.workers, engine, module, program.run_tuning(ExecutorKind::Tokio), started)?
+        },
         ExecutorKind::Mn => {
-            let ex = greent_wasmtime::executor::Executor::new(args.workers, options.compact);
-            program.start_preemption(&ex);
+            let ex = program.new_executor();
             let backend = runtime::Backend::Mn(ex.clone());
             let tuning = program.run_tuning(ExecutorKind::Mn);
             let r = ex.block_on(runtime::run(engine, module, &args.wasi, tuning, options.max_memory_size, backend))?;
@@ -560,7 +565,7 @@ fn main() -> wasmtime::Result<()> {
         }
         eprintln!(
             "greent: {tuning:?} workers={} elapsed={elapsed:?} rewritten_atomics={replaced} threads_spawned={} preemptions={} parks={} wait_not_equal={} notifies_woken={}",
-            args.workers,
+            options.workers,
             s.threads_spawned.load(Ordering::Relaxed),
             s.preemptions.load(Ordering::Relaxed),
             s.parks.load(Ordering::Relaxed),
