@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 use greent_wasmtime::runtime::{GcGate, SafepointPatcher, gated_blocking, gated_task};
 use wasmtime::component::{Component, Linker, ResourceTable, SharedThread, SharedThreadSpawner};
-use greent_wasmtime::embed::{GuestFile, KnownFile};
+use greent_wasmtime::embed::{self, GuestFile, KnownFile};
 use greent_wasmtime::executor::Executor;
 use greent_wasmtime::parker::{Parker, WaiterHandle};
 use wasmtime::{Config, Engine, Store, UpdateDeadline};
@@ -46,10 +46,16 @@ impl WasiView for Host {
 
 /// Runs the component's `wasi:cli/run` and returns the exit code: the WASI 0.3
 /// one if the component exports it, else the WASI 0.2 one.
-pub fn run(bytes: &[u8], file: &GuestFile, args: &ComponentArgs) -> wasmtime::Result<i32> {
+pub fn run(bytes: &[u8], file: &GuestFile, cache: bool, args: &ComponentArgs) -> wasmtime::Result<i32> {
     let traits = Traits::of(bytes);
-    file.remember(bytes, traits.note());
-    let compile = |engine: &Engine| greent_wasmtime::embed::component(engine, bytes);
+    let digest = cache.then(|| embed::digest(bytes));
+    if let Some(digest) = &digest {
+        file.remember(digest, traits.note());
+    }
+    let compile = |engine: &Engine| match &digest {
+        Some(digest) => embed::component_with_digest(engine, bytes, digest),
+        None => Component::new(engine, bytes),
+    };
     if traits.shared_spawns
         && let Some(code) = run_with(compile, traits, args, true)?
     {
@@ -63,7 +69,7 @@ pub fn run(bytes: &[u8], file: &GuestFile, args: &ComponentArgs) -> wasmtime::Re
 pub fn run_known(file: &KnownFile, args: &ComponentArgs) -> wasmtime::Result<Option<i32>> {
     let Some(traits) = Traits::from_note(file.note) else { return Ok(None) };
     let load = |engine: &Engine| {
-        greent_wasmtime::embed::known_component(engine, file).ok_or_else(|| wasmtime::Error::new(NotCached))
+        embed::known_component(engine, file).ok_or_else(|| wasmtime::Error::new(NotCached))
     };
     match run_with(load, traits, args, traits.shared_spawns) {
         Err(e) if e.is::<NotCached>() => Ok(None),

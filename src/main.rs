@@ -13,7 +13,7 @@ mod component;
 mod serve;
 
 use greent_wasi::WasiCtxBuilder;
-use greent_wasmtime::embed::{DEFAULT_TICK, ExecutorKind, GuestFile, KnownFile, Options, Program};
+use greent_wasmtime::embed::{DEFAULT_TICK, ExecutorKind, GuestFile, KnownFile, Options, Program, digest};
 use greent_wasmtime::runtime;
 #[cfg(feature = "tsc")]
 use greent_wasmtime::typed_ts;
@@ -476,7 +476,7 @@ fn new_guest(args: &Args, options: &Options) -> wasmtime::Result<(Program, Optio
             if args.tcplisten {
                 return Err(usage_error("--tcplisten is not supported for components"));
             }
-            std::process::exit(component::run(&binary, &source, &args.component)?);
+            std::process::exit(component::run(&binary, &source, options.cache, &args.component)?);
         }
     }
     #[cfg(not(feature = "components"))]
@@ -486,8 +486,11 @@ fn new_guest(args: &Args, options: &Options) -> wasmtime::Result<(Program, Optio
     if let Some(option) = args.component_only {
         return Err(usage_error(format!("{option} is supported only for components")));
     }
-    let program = Program::new(options, &source.bytes)?;
-    source.remember(&source.bytes, 0);
+    let digest = options.cache.then(|| digest(&source.bytes));
+    let program = Program::with_digest(options, &source.bytes, digest.as_ref())?;
+    if let Some(digest) = &digest {
+        source.remember(digest, 0);
+    }
     Ok((program, from))
 }
 
