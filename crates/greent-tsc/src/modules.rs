@@ -1259,8 +1259,15 @@ impl Joiner<'_> {
         if keys.0.contains("then") {
             library_text = library_text.replace("//%h ", "");
         }
-        if super::typed::names().any(|n| wanted.contains(n)) {
+        let atomics = super::typed::atomics(&wanted);
+        if atomics || super::typed::names().any(|n| wanted.contains(n)) {
             library_text = library_text.replace("//%a ", "");
+        }
+        if atomics {
+            library_text = library_text.replace("//%x ", "");
+            if super::typed::only_words(&wanted, &props.0) {
+                library_text = library_text.replace("//%0 ", "");
+            }
         }
         if props.0.contains("indices") {
             library_text = library_text.replace("//%i ", "");
@@ -1309,7 +1316,7 @@ impl Joiner<'_> {
                 None => false,
             };
             let is_fn = matches!(d, ast::Decl::Fn(_));
-            let start = names.iter().any(|n| wanted.contains(n) || (is_fn && called(n)));
+            let start = names.iter().any(|n| wanted.contains(n) || (atomics && n == super::typed::WORDS) || (is_fn && called(n)));
             items.push((names, uses.0, start, item));
         }
         // The members of these become variables with their names, so nothing

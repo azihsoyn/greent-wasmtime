@@ -4796,6 +4796,11 @@ abstract class __Typed extends __Iterable<number> {
   __num(i: number): number { throw new Error("no elements"); }
   __items(): number[] { return []; }
   get buffer(): ArrayBuffer { throw new Error("no buffer"); }
+  //%x get byteOffset(): number { return 0; }
+  // The bytes of an element that is an integer, or 0, and an element with these
+  // bits.
+  //%x __whole(): number { return 0; }
+  //%x __as(v: number): number { return v; }
 }
 
 class __TypedValues extends __Iterator<number> {
@@ -4910,40 +4915,170 @@ type ArrayBufferView = __Typed;
 // Any buffer can be shared; this one says that it is.
 class SharedArrayBuffer extends ArrayBuffer {}
 
-function __word(a: Int32Array, i: number): number {
+// What `Atomics` does with elements that no instruction changes: of another size
+// than 4 bytes, or in a view of a buffer that holds elements of another size.
+// `op` is 0 to read, 1 to store, 2 to 6 for `add`, `sub`, `and`, `or` and `xor`,
+// and 7 to store `y` if there is `x`. Gives what was there.
+function __atomically(a: __Typed, i: number, op: number, x: number, y: number): number {
+  const size = a.__whole();
+  if (size === 0) throw new TypeError("[object " + __className(a) + "] is not an integer typed array.");
+  i = Math.trunc(i) || 0;
   if (!(i >= 0 && i < a.length)) throw new RangeError("Invalid atomic access index");
-  if (a.direct !== a.length) throw new TypeError("Atomics needs the first view of the buffer to have elements of 4 bytes");
-  return a.start + Math.trunc(i);
+  const mask = size === 4 ? -1 : size === 2 ? 0xffff : 255, v = x & mask, z = y & mask;
+  __lock(220);
+  const b = a.buffer, p = a.byteOffset + i * size;
+  if (b.kind !== 4) {
+    const old = b.bits(p, size);
+    if (op !== 0) b.setBits(p, size, __changed(op, old, v, z));
+    __unlock(220);
+    return a.__as(old);
+  }
+  __unlock(220);
+  // Other threads can change the word with instructions.
+  const at = p >> 2, shift = (p & 3) * 8;
+  while (true) {
+    const word = __atomic("get", b.b4, at), old = (word >>> shift) & mask;
+    if (op === 0) return a.__as(old);
+    const next = (word & ~(mask << shift)) | ((__changed(op, old, v, z) & mask) << shift);
+    if (__atomic("cmpxchg", b.b4, at, word, next) === word) return a.__as(old);
+  }
 }
-function __Atomics_load(a: Int32Array, i: number): number { const at = __word(a, i); return __atomic("get", a.data, at); }
-function __Atomics_store(a: Int32Array, i: number, x: number): number { const at = __word(a, i); __atomic("set", a.data, at, x); return Math.trunc(x) || 0; }
-function __Atomics_add(a: Int32Array, i: number, x: number): number { const at = __word(a, i); return __atomic("add", a.data, at, x); }
-function __Atomics_sub(a: Int32Array, i: number, x: number): number { const at = __word(a, i); return __atomic("sub", a.data, at, x); }
-function __Atomics_and(a: Int32Array, i: number, x: number): number { const at = __word(a, i); return __atomic("and", a.data, at, x); }
-function __Atomics_or(a: Int32Array, i: number, x: number): number { const at = __word(a, i); return __atomic("or", a.data, at, x); }
-function __Atomics_xor(a: Int32Array, i: number, x: number): number { const at = __word(a, i); return __atomic("xor", a.data, at, x); }
-function __Atomics_exchange(a: Int32Array, i: number, x: number): number { const at = __word(a, i); return __atomic("xchg", a.data, at, x); }
-function __Atomics_compareExchange(a: Int32Array, i: number, old: number, x: number): number { const at = __word(a, i); return __atomic("cmpxchg", a.data, at, old, x); }
+function __changed(op: number, old: number, x: number, y: number): number {
+  if (op === 1) return x;
+  if (op === 2) return (old + x) | 0;
+  if (op === 3) return (old - x) | 0;
+  if (op === 4) return old & x;
+  if (op === 5) return old | x;
+  if (op === 6) return old ^ x;
+  return old === x ? y : old;
+}
+function __word(a: Int32Array, i: number): number {
+  if (a.direct !== a.length) throw new TypeError("Atomics needs a buffer that holds elements of 4 bytes here");
+  if (i >= 0 && i < a.length) return a.start + Math.trunc(i);
+  // NaN and -0.5 are 0.
+  if (a.length === 0 || Math.trunc(i)) throw new RangeError("Invalid atomic access index");
+  return a.start;
+}
+// Calls with what is known to be an `Int32Array` are of those with `_word`. In
+// a program whose buffers all hold words, they call nothing that returns: what
+// is to be kept for after such a call would be stored in each turn of a loop.
+function __Atomics_load_word(a: Int32Array, i: number): number {
+  //%0 const at = __word(a, i); return __atomic("get", a.data, at);
+  const k = i | 0;
+  if (k === i && k >= 0 && k < a.length && a.direct === a.length) return __atomic("get", a.data, (a.start + k) | 0);
+  return __atomically(a, i, 0, 0, 0);
+}
+function __Atomics_load(a: __Typed, i: number): number {
+  return a instanceof Int32Array ? __Atomics_load_word(a, i) : __atomically(a, i, 0, 0, 0);
+}
+function __Atomics_store_word(a: Int32Array, i: number, x: number): number {
+  //%0 const at = __word(a, i); __atomic("set", a.data, at, x); return Math.trunc(x) || 0;
+  const k = i | 0;
+  if (k === i && k >= 0 && k < a.length && a.direct === a.length) __atomic("set", a.data, (a.start + k) | 0, x);
+  else __atomically(a, i, 1, x, 0);
+  return Math.trunc(x) || 0;
+}
+function __Atomics_store(a: __Typed, i: number, x: number): number {
+  if (a instanceof Int32Array) return __Atomics_store_word(a, i, x);
+  __atomically(a, i, 1, x, 0);
+  return Math.trunc(x) || 0;
+}
+function __Atomics_add_word(a: Int32Array, i: number, x: number): number {
+  //%0 const at = __word(a, i); return __atomic("add", a.data, at, x);
+  const k = i | 0;
+  if (k === i && k >= 0 && k < a.length && a.direct === a.length) return __atomic("add", a.data, (a.start + k) | 0, x);
+  return __atomically(a, i, 2, x, 0);
+}
+function __Atomics_add(a: __Typed, i: number, x: number): number {
+  return a instanceof Int32Array ? __Atomics_add_word(a, i, x) : __atomically(a, i, 2, x, 0);
+}
+function __Atomics_sub_word(a: Int32Array, i: number, x: number): number {
+  //%0 const at = __word(a, i); return __atomic("sub", a.data, at, x);
+  const k = i | 0;
+  if (k === i && k >= 0 && k < a.length && a.direct === a.length) return __atomic("sub", a.data, (a.start + k) | 0, x);
+  return __atomically(a, i, 3, x, 0);
+}
+function __Atomics_sub(a: __Typed, i: number, x: number): number {
+  return a instanceof Int32Array ? __Atomics_sub_word(a, i, x) : __atomically(a, i, 3, x, 0);
+}
+function __Atomics_and_word(a: Int32Array, i: number, x: number): number {
+  //%0 const at = __word(a, i); return __atomic("and", a.data, at, x);
+  const k = i | 0;
+  if (k === i && k >= 0 && k < a.length && a.direct === a.length) return __atomic("and", a.data, (a.start + k) | 0, x);
+  return __atomically(a, i, 4, x, 0);
+}
+function __Atomics_and(a: __Typed, i: number, x: number): number {
+  return a instanceof Int32Array ? __Atomics_and_word(a, i, x) : __atomically(a, i, 4, x, 0);
+}
+function __Atomics_or_word(a: Int32Array, i: number, x: number): number {
+  //%0 const at = __word(a, i); return __atomic("or", a.data, at, x);
+  const k = i | 0;
+  if (k === i && k >= 0 && k < a.length && a.direct === a.length) return __atomic("or", a.data, (a.start + k) | 0, x);
+  return __atomically(a, i, 5, x, 0);
+}
+function __Atomics_or(a: __Typed, i: number, x: number): number {
+  return a instanceof Int32Array ? __Atomics_or_word(a, i, x) : __atomically(a, i, 5, x, 0);
+}
+function __Atomics_xor_word(a: Int32Array, i: number, x: number): number {
+  //%0 const at = __word(a, i); return __atomic("xor", a.data, at, x);
+  const k = i | 0;
+  if (k === i && k >= 0 && k < a.length && a.direct === a.length) return __atomic("xor", a.data, (a.start + k) | 0, x);
+  return __atomically(a, i, 6, x, 0);
+}
+function __Atomics_xor(a: __Typed, i: number, x: number): number {
+  return a instanceof Int32Array ? __Atomics_xor_word(a, i, x) : __atomically(a, i, 6, x, 0);
+}
+function __Atomics_exchange_word(a: Int32Array, i: number, x: number): number {
+  //%0 const at = __word(a, i); return __atomic("xchg", a.data, at, x);
+  const k = i | 0;
+  if (k === i && k >= 0 && k < a.length && a.direct === a.length) return __atomic("xchg", a.data, (a.start + k) | 0, x);
+  return __atomically(a, i, 1, x, 0);
+}
+function __Atomics_exchange(a: __Typed, i: number, x: number): number {
+  return a instanceof Int32Array ? __Atomics_exchange_word(a, i, x) : __atomically(a, i, 1, x, 0);
+}
+function __Atomics_compareExchange_word(a: Int32Array, i: number, old: number, x: number): number {
+  //%0 const at = __word(a, i); return __atomic("cmpxchg", a.data, at, old, x);
+  const k = i | 0;
+  if (k === i && k >= 0 && k < a.length && a.direct === a.length) return __atomic("cmpxchg", a.data, (a.start + k) | 0, old, x);
+  return __atomically(a, i, 7, old, x);
+}
+function __Atomics_compareExchange(a: __Typed, i: number, old: number, x: number): number {
+  return a instanceof Int32Array ? __Atomics_compareExchange_word(a, i, old, x) : __atomically(a, i, 7, old, x);
+}
 function __Atomics_isLockFree(size: number): boolean { return size === 1 || size === 2 || size === 4 || size === 8; }
 
 // A thread in `Atomics.wait`, or what `Atomics.waitAsync` waits for.
 class __Sleeper {
-  data: __I32 | null;
+  // The buffer and the byte.
+  of: ArrayBuffer;
   at: number;
   block: number = __block();
   woken: boolean = false;
   // Of `Atomics.waitAsync`: what to do on the thread of `home`.
   home: __Inbox | null = null;
   job: (() => void) | null = null;
-  constructor(data: __I32 | null, at: number) { this.data = data; this.at = at; }
+  constructor(of: ArrayBuffer, at: number) { this.of = of; this.at = at; }
 }
 const __sharedStateOfWaits: __Sleeper[] = [];
 
-function __Atomics_wait(a: Int32Array, i: number, x: number, ms: number = Infinity): string {
-  const at = __word(a, i);
-  const me = new __Sleeper(a.data, at);
+function __sleeper(a: Int32Array, i: number): __Sleeper {
+  i = Math.trunc(i) || 0;
+  if (!(i >= 0 && i < a.length)) throw new RangeError("Invalid atomic access index");
   __lock(220);
-  if (__atomic("get", a.data, at) !== (x | 0)) { __unlock(220); return "not-equal"; }
+  const of = a.buffer;
+  __unlock(220);
+  return new __Sleeper(of, a.byteOffset + i * 4);
+}
+// Whether the word is still `x`, for one that holds the lock.
+function __still(s: __Sleeper, x: number): boolean {
+  return (s.of.kind === 4 ? __atomic("get", s.of.b4, s.at >> 2) : s.of.word(s.at >> 2)) === (x | 0);
+}
+
+function __Atomics_wait(a: Int32Array, i: number, x: number, ms: number = Infinity): string {
+  const me = __sleeper(a, i);
+  __lock(220);
+  if (!__still(me, x)) { __unlock(220); return "not-equal"; }
   __store32(me.block + 228, 0);
   __sharedStateOfWaits.push(me);
   __unlock(220);
@@ -4961,8 +5096,7 @@ function __Atomics_wait(a: Int32Array, i: number, x: number, ms: number = Infini
 }
 
 function __Atomics_waitAsync(a: Int32Array, i: number, x: number, ms: number = Infinity): { async: false; value: "not-equal" | "timed-out" } | { async: true; value: Promise<"ok" | "timed-out"> } {
-  const at = __word(a, i);
-  const me = new __Sleeper(a.data, at);
+  const me = __sleeper(a, i);
   let timer: __Timer | null = null;
   let done: (r: "ok" | "timed-out") => void = (r) => {};
   const value = new Promise<"ok" | "timed-out">((resolve) => { done = resolve; });
@@ -4973,7 +5107,7 @@ function __Atomics_waitAsync(a: Int32Array, i: number, x: number, ms: number = I
     done("ok");
   };
   __lock(220);
-  const equal = __atomic("get", a.data, at) === (x | 0), now = ms <= 0;
+  const equal = __still(me, x), now = ms <= 0;
   if (equal && !now) __sharedStateOfWaits.push(me);
   __unlock(220);
   if (!equal) return { async: false, value: "not-equal" };
@@ -4997,12 +5131,12 @@ function __Atomics_waitAsync(a: Int32Array, i: number, x: number, ms: number = I
 }
 
 function __Atomics_notify(a: Int32Array, i: number, count: number = Infinity): number {
-  const at = __word(a, i), all = __sharedStateOfWaits;
+  const me = __sleeper(a, i), all = __sharedStateOfWaits;
   let n = 0;
   __lock(220);
   for (let k = 0; k < all.length && n < count;) {
     const s = all[k];
-    if (s.at !== at || s.data !== a.data) { k++; continue; }
+    if (s.at !== me.at || s.of !== me.of) { k++; continue; }
     all.splice(k, 1);
     s.woken = true;
     if (s.home !== null && s.job !== null) s.home.post(s.job);

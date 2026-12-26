@@ -1722,3 +1722,15 @@ fn commonjs_bundles_match_node() {
 fn js_added_fields_match_node() {
     run_file("js-added-fields", "js");
 }
+
+/// `Atomics` on typed arrays other than `Int32Array`.
+#[test]
+fn atomics_kinds_match_node() {
+    run("atomics-kinds");
+}
+
+/// The same between threads.
+#[test]
+fn atomics_kinds_between_threads() {
+    run("atomics-kinds-threads");
+}

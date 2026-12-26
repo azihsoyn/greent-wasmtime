@@ -62,7 +62,7 @@ class $Name extends __Typed {
     for (let i = 0; i < n; i++) this[to + i] = from.__num(i);
   }
   __num(i: number): number { return this[i]; }
-  // An element, if the buffer holds elements of another size.
+$Atomic  // An element, if the buffer holds elements of another size.
   __get(i: number): number {
     const b = this.made, p = (this.start + i) * $Bytes;
     return $Load;

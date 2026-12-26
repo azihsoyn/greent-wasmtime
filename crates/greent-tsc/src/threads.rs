@@ -160,7 +160,18 @@ impl<'a> Compiler<'a> {
 
     /// `__lock(p)` and the like.
     pub(super) fn thread_call(&mut self, func: &mut Func, c: &ast::CallExpr, name: &str) -> R<Option<Ty>> {
+        // An `Int32Array` has functions of its own.
+        if name.starts_with("__Atomics_") && !c.args.is_empty() && c.args.iter().all(|a| a.spread.is_none()) {
+            let word = format!("{name}_word");
+            let words = self.class_ids.get(super::typed::WORDS).copied();
+            if self.decls.contains_key(&word) && words.is_some() && self.type_aside(func, &c.args[0].expr).ok() == words.map(Ty::Obj) {
+                let callee = ast::Expr::Ident(ast::Ident::new_no_ctxt(word.into(), c.span));
+                return self.call(func, &ast::CallExpr { callee: ast::Callee::Expr(Box::new(callee)), ..c.clone() }).map(Some);
+            }
+        }
         let (code, ret) = match name {
+            // One thread needs none.
+            "__lock" | "__unlock" if !self.threaded() => return Ok(Some(Ty::Void)),
             "__lock" => ("call $rt_lock", Ty::Void),
             "__unlock" => ("call $rt_unlock", Ty::Void),
             "__wake" => ("call $rt_wake", Ty::Void),
