@@ -371,4 +371,7 @@ apply . cranelift-x64-cmp-mask.patch
 # without a frame record; traps add its caller to the backtrace
 # (GREENT_CRANELIFT_LEAF_FRAME=0 turns it off).
 apply . cranelift-leaf-frame.patch
+# aarch64: the even lanes of two vectors plus their odd lanes is one addp
+# (GREENT_CRANELIFT_ADDP=0 turns it off).
+apply . cranelift-aarch64-addp.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"

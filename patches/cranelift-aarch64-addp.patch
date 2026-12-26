@@ -1,0 +1,303 @@
+diff --git a/cranelift/codegen/src/isa/aarch64/lower.isle b/cranelift/codegen/src/isa/aarch64/lower.isle
+index 10bb4c14..ca8d45da 100644
+--- a/cranelift/codegen/src/isa/aarch64/lower.isle
++++ b/cranelift/codegen/src/isa/aarch64/lower.isle
+@@ -163,6 +163,42 @@
+ (rule -2 (lower (iadd ty @ (multi_lane _ _) x y))
+       (add_vec x y (vector_size ty)))
+ 
++;; greent patch (on unless `GREENT_CRANELIFT_ADDP=0`): the even lanes of two
++;; vectors plus their odd lanes, which is how Wasm writes a pairwise addition,
++;; is one `addp` instead of `uzp1`, `uzp2` and `add`.
++(rule 8 (lower (iadd $I8X16
++                     (shuffle _ a b (u128_from_immediate 0x1e1c_1a18_1614_1210_0e0c_0a08_0604_0200))
++                     (shuffle _ a b (u128_from_immediate 0x1f1d_1b19_1715_1311_0f0d_0b09_0705_0301))))
++      (if-let true (addp_enabled))
++      (addp a b (VectorSize.Size8x16)))
++(rule 8 (lower (iadd $I8X16
++                     (shuffle _ a b (u128_from_immediate 0x1f1d_1b19_1715_1311_0f0d_0b09_0705_0301))
++                     (shuffle _ a b (u128_from_immediate 0x1e1c_1a18_1614_1210_0e0c_0a08_0604_0200))))
++      (if-let true (addp_enabled))
++      (addp a b (VectorSize.Size8x16)))
++(rule 8 (lower (iadd $I16X8
++                     (bitcast _ _ (shuffle _ a b (u128_from_immediate 0x1d1c_1918_1514_1110_0d0c_0908_0504_0100)))
++                     (bitcast _ _ (shuffle _ a b (u128_from_immediate 0x1f1e_1b1a_1716_1312_0f0e_0b0a_0706_0302)))))
++      (if-let true (addp_enabled))
++      (addp a b (VectorSize.Size16x8)))
++(rule 8 (lower (iadd $I16X8
++                     (bitcast _ _ (shuffle _ a b (u128_from_immediate 0x1f1e_1b1a_1716_1312_0f0e_0b0a_0706_0302)))
++                     (bitcast _ _ (shuffle _ a b (u128_from_immediate 0x1d1c_1918_1514_1110_0d0c_0908_0504_0100)))))
++      (if-let true (addp_enabled))
++      (addp a b (VectorSize.Size16x8)))
++(rule 8 (lower (iadd $I32X4
++                     (bitcast _ _ (shuffle _ a b (u128_from_immediate 0x1b1a1918_13121110_0b0a0908_03020100)))
++                     (bitcast _ _ (shuffle _ a b (u128_from_immediate 0x1f1e1d1c_17161514_0f0e0d0c_07060504)))))
++      (if-let true (addp_enabled))
++      (addp a b (VectorSize.Size32x4)))
++(rule 8 (lower (iadd $I32X4
++                     (bitcast _ _ (shuffle _ a b (u128_from_immediate 0x1f1e1d1c_17161514_0f0e0d0c_07060504)))
++                     (bitcast _ _ (shuffle _ a b (u128_from_immediate 0x1b1a1918_13121110_0b0a0908_03020100)))))
++      (if-let true (addp_enabled))
++      (addp a b (VectorSize.Size32x4)))
++(decl pure addp_enabled () bool)
++(extern constructor addp_enabled addp_enabled)
++
+ ;; `i128`
+ (attr rule iadd_i128 (tag i128))
+ (rule iadd_i128 -3 (lower (iadd $I128 x y))
+diff --git a/cranelift/codegen/src/isa/aarch64/lower/isle.rs b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
+index 5c75ddc5..5b96e387 100644
+--- a/cranelift/codegen/src/isa/aarch64/lower/isle.rs
++++ b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
+@@ -325,6 +325,10 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
+         self.lshl_from_u64(ty, shifted.trailing_zeros().into())
+     }
+ 
++    fn addp_enabled(&mut self) -> bool {
++        addp_enabled()
++    }
++
+     fn mask_mov_enabled(&mut self) -> bool {
+         mask_mov_enabled()
+     }
+@@ -1200,6 +1204,17 @@ fn mul_add_enabled() -> bool {
+     true
+ }
+ 
++#[cfg(feature = "std")]
++fn addp_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_ADDP").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn addp_enabled() -> bool {
++    true
++}
++
+ #[cfg(feature = "std")]
+ fn mask_mov_enabled() -> bool {
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+diff --git a/cranelift/filetests/filetests/isa/aarch64/simd-shuffle-addp.clif b/cranelift/filetests/filetests/isa/aarch64/simd-shuffle-addp.clif
+new file mode 100644
+index 00000000..51d2f6cb
+--- /dev/null
++++ b/cranelift/filetests/filetests/isa/aarch64/simd-shuffle-addp.clif
+@@ -0,0 +1,141 @@
++test compile precise-output
++target aarch64
++
++function %addp_i8x16(i8x16, i8x16) -> i8x16 {
++block0(v0: i8x16, v1: i8x16):
++  v2 = shuffle v0, v1, [0 2 4 6 8 10 12 14 16 18 20 22 24 26 28 30]
++  v3 = shuffle v0, v1, [1 3 5 7 9 11 13 15 17 19 21 23 25 27 29 31]
++  v6 = iadd v2, v3
++  return v6
++}
++
++; VCode:
++; block0:
++;   addp v0.16b, v0.16b, v1.16b
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   addp v0.16b, v0.16b, v1.16b
++;   ret
++
++function %addp_i8x16_swap(i8x16, i8x16) -> i8x16 {
++block0(v0: i8x16, v1: i8x16):
++  v2 = shuffle v0, v1, [1 3 5 7 9 11 13 15 17 19 21 23 25 27 29 31]
++  v3 = shuffle v0, v1, [0 2 4 6 8 10 12 14 16 18 20 22 24 26 28 30]
++  v6 = iadd v2, v3
++  return v6
++}
++
++; VCode:
++; block0:
++;   addp v0.16b, v0.16b, v1.16b
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   addp v0.16b, v0.16b, v1.16b
++;   ret
++
++function %addp_i16x8(i8x16, i8x16) -> i16x8 {
++block0(v0: i8x16, v1: i8x16):
++  v2 = shuffle v0, v1, [0 1 4 5 8 9 12 13 16 17 20 21 24 25 28 29]
++  v3 = shuffle v0, v1, [2 3 6 7 10 11 14 15 18 19 22 23 26 27 30 31]
++  v4 = bitcast.i16x8 little v2
++  v5 = bitcast.i16x8 little v3
++  v6 = iadd v4, v5
++  return v6
++}
++
++; VCode:
++; block0:
++;   addp v0.8h, v0.8h, v1.8h
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   addp v0.8h, v0.8h, v1.8h
++;   ret
++
++function %addp_i16x8_swap(i8x16, i8x16) -> i16x8 {
++block0(v0: i8x16, v1: i8x16):
++  v2 = shuffle v0, v1, [2 3 6 7 10 11 14 15 18 19 22 23 26 27 30 31]
++  v3 = shuffle v0, v1, [0 1 4 5 8 9 12 13 16 17 20 21 24 25 28 29]
++  v4 = bitcast.i16x8 little v2
++  v5 = bitcast.i16x8 little v3
++  v6 = iadd v4, v5
++  return v6
++}
++
++; VCode:
++; block0:
++;   addp v0.8h, v0.8h, v1.8h
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   addp v0.8h, v0.8h, v1.8h
++;   ret
++
++function %addp_i32x4(i8x16, i8x16) -> i32x4 {
++block0(v0: i8x16, v1: i8x16):
++  v2 = shuffle v0, v1, [0 1 2 3 8 9 10 11 16 17 18 19 24 25 26 27]
++  v3 = shuffle v0, v1, [4 5 6 7 12 13 14 15 20 21 22 23 28 29 30 31]
++  v4 = bitcast.i32x4 little v2
++  v5 = bitcast.i32x4 little v3
++  v6 = iadd v4, v5
++  return v6
++}
++
++; VCode:
++; block0:
++;   addp v0.4s, v0.4s, v1.4s
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   addp v0.4s, v0.4s, v1.4s
++;   ret
++
++function %addp_i32x4_swap(i8x16, i8x16) -> i32x4 {
++block0(v0: i8x16, v1: i8x16):
++  v2 = shuffle v0, v1, [4 5 6 7 12 13 14 15 20 21 22 23 28 29 30 31]
++  v3 = shuffle v0, v1, [0 1 2 3 8 9 10 11 16 17 18 19 24 25 26 27]
++  v4 = bitcast.i32x4 little v2
++  v5 = bitcast.i32x4 little v3
++  v6 = iadd v4, v5
++  return v6
++}
++
++; VCode:
++; block0:
++;   addp v0.4s, v0.4s, v1.4s
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   addp v0.4s, v0.4s, v1.4s
++;   ret
++
++function %other_vectors(i8x16, i8x16, i8x16) -> i8x16 {
++block0(v0: i8x16, v1: i8x16, v2: i8x16):
++  v3 = shuffle v0, v1, [0 2 4 6 8 10 12 14 16 18 20 22 24 26 28 30]
++  v4 = shuffle v0, v2, [1 3 5 7 9 11 13 15 17 19 21 23 25 27 29 31]
++  v5 = iadd v3, v4
++  return v5
++}
++
++; VCode:
++; block0:
++;   uzp1 v6.16b, v0.16b, v1.16b
++;   uzp2 v7.16b, v0.16b, v2.16b
++;   add v0.16b, v6.16b, v7.16b
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   uzp1 v6.16b, v0.16b, v1.16b
++;   uzp2 v7.16b, v0.16b, v2.16b
++;   add v0.16b, v6.16b, v7.16b
++;   ret
++
+diff --git a/cranelift/filetests/filetests/runtests/simd-shuffle-addp.clif b/cranelift/filetests/filetests/runtests/simd-shuffle-addp.clif
+new file mode 100644
+index 00000000..5578f85a
+--- /dev/null
++++ b/cranelift/filetests/filetests/runtests/simd-shuffle-addp.clif
+@@ -0,0 +1,70 @@
++test interpret
++test run
++set opt_level=speed
++target aarch64
++target x86_64
++target x86_64 ssse3
++target s390x
++target riscv64 has_v has_c has_zcb
++
++function %addp_i8x16(i8x16, i8x16) -> i8x16 {
++block0(v0: i8x16, v1: i8x16):
++  v2 = shuffle v0, v1, [0 2 4 6 8 10 12 14 16 18 20 22 24 26 28 30]
++  v3 = shuffle v0, v1, [1 3 5 7 9 11 13 15 17 19 21 23 25 27 29 31]
++  v6 = iadd v2, v3
++  return v6
++}
++; run: %addp_i8x16([0xc8 0xed 0x12 0x37 0x5c 0x81 0xa6 0xcb 0xf0 0x15 0x3a 0x5f 0x84 0xa9 0xce 0xf3], [0x81 0xdc 0x37 0x92 0xed 0x48 0xa3 0xfe 0x59 0xb4 0xf 0x6a 0xc5 0x20 0x7b 0xd6]) == [0xb5 0x49 0xdd 0x71 0x5 0x99 0x2d 0xc1 0x5d 0xc9 0x35 0xa1 0xd 0x79 0xe5 0x51]
++
++function %addp_i8x16_swap(i8x16, i8x16) -> i8x16 {
++block0(v0: i8x16, v1: i8x16):
++  v2 = shuffle v0, v1, [1 3 5 7 9 11 13 15 17 19 21 23 25 27 29 31]
++  v3 = shuffle v0, v1, [0 2 4 6 8 10 12 14 16 18 20 22 24 26 28 30]
++  v6 = iadd v2, v3
++  return v6
++}
++; run: %addp_i8x16_swap([0xc8 0xed 0x12 0x37 0x5c 0x81 0xa6 0xcb 0xf0 0x15 0x3a 0x5f 0x84 0xa9 0xce 0xf3], [0x81 0xdc 0x37 0x92 0xed 0x48 0xa3 0xfe 0x59 0xb4 0xf 0x6a 0xc5 0x20 0x7b 0xd6]) == [0xb5 0x49 0xdd 0x71 0x5 0x99 0x2d 0xc1 0x5d 0xc9 0x35 0xa1 0xd 0x79 0xe5 0x51]
++
++function %addp_i16x8(i8x16, i8x16) -> i16x8 {
++block0(v0: i8x16, v1: i8x16):
++  v2 = shuffle v0, v1, [0 1 4 5 8 9 12 13 16 17 20 21 24 25 28 29]
++  v3 = shuffle v0, v1, [2 3 6 7 10 11 14 15 18 19 22 23 26 27 30 31]
++  v4 = bitcast.i16x8 little v2
++  v5 = bitcast.i16x8 little v3
++  v6 = iadd v4, v5
++  return v6
++}
++; run: %addp_i16x8([0xc8 0xed 0x12 0x37 0x5c 0x81 0xa6 0xcb 0xf0 0x15 0x3a 0x5f 0x84 0xa9 0xce 0xf3], [0x81 0xdc 0x37 0x92 0xed 0x48 0xa3 0xfe 0x59 0xb4 0xf 0x6a 0xc5 0x20 0x7b 0xd6]) == [0x24da 0x4d02 0x752a 0x9d52 0x6eb8 0x4790 0x1e68 0xf740]
++
++function %addp_i16x8_swap(i8x16, i8x16) -> i16x8 {
++block0(v0: i8x16, v1: i8x16):
++  v2 = shuffle v0, v1, [2 3 6 7 10 11 14 15 18 19 22 23 26 27 30 31]
++  v3 = shuffle v0, v1, [0 1 4 5 8 9 12 13 16 17 20 21 24 25 28 29]
++  v4 = bitcast.i16x8 little v2
++  v5 = bitcast.i16x8 little v3
++  v6 = iadd v4, v5
++  return v6
++}
++; run: %addp_i16x8_swap([0xc8 0xed 0x12 0x37 0x5c 0x81 0xa6 0xcb 0xf0 0x15 0x3a 0x5f 0x84 0xa9 0xce 0xf3], [0x81 0xdc 0x37 0x92 0xed 0x48 0xa3 0xfe 0x59 0xb4 0xf 0x6a 0xc5 0x20 0x7b 0xd6]) == [0x24da 0x4d02 0x752a 0x9d52 0x6eb8 0x4790 0x1e68 0xf740]
++
++function %addp_i32x4(i8x16, i8x16) -> i32x4 {
++block0(v0: i8x16, v1: i8x16):
++  v2 = shuffle v0, v1, [0 1 2 3 8 9 10 11 16 17 18 19 24 25 26 27]
++  v3 = shuffle v0, v1, [4 5 6 7 12 13 14 15 20 21 22 23 28 29 30 31]
++  v4 = bitcast.i32x4 little v2
++  v5 = bitcast.i32x4 little v3
++  v6 = iadd v4, v5
++  return v6
++}
++; run: %addp_i32x4([0xc8 0xed 0x12 0x37 0x5c 0x81 0xa6 0xcb 0xf0 0x15 0x3a 0x5f 0x84 0xa9 0xce 0xf3], [0x81 0xdc 0x37 0x92 0xed 0x48 0xa3 0xfe 0x59 0xb4 0xf 0x6a 0xc5 0x20 0x7b 0xd6]) == [0x2b96f24 0x5308bf74 0x90db256e 0x408ad51e]
++
++function %addp_i32x4_swap(i8x16, i8x16) -> i32x4 {
++block0(v0: i8x16, v1: i8x16):
++  v2 = shuffle v0, v1, [4 5 6 7 12 13 14 15 20 21 22 23 28 29 30 31]
++  v3 = shuffle v0, v1, [0 1 2 3 8 9 10 11 16 17 18 19 24 25 26 27]
++  v4 = bitcast.i32x4 little v2
++  v5 = bitcast.i32x4 little v3
++  v6 = iadd v4, v5
++  return v6
++}
++; run: %addp_i32x4_swap([0xc8 0xed 0x12 0x37 0x5c 0x81 0xa6 0xcb 0xf0 0x15 0x3a 0x5f 0x84 0xa9 0xce 0xf3], [0x81 0xdc 0x37 0x92 0xed 0x48 0xa3 0xfe 0x59 0xb4 0xf 0x6a 0xc5 0x20 0x7b 0xd6]) == [0x2b96f24 0x5308bf74 0x90db256e 0x408ad51e]
