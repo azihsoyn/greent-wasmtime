@@ -63,8 +63,8 @@ impl<'a> Compiler<'a> {
             // Of field `i`: 1 if it is a getter, 2 if it is also a setter, 0 else.
             "__accessorAt" => ("$v_accessor", Ty::Int),
             "__valueAt" => ("$v_value", self.unknown()),
-            // Its own `toString()`, or null.
-            "__ownText" => ("$v_text", self.union_of(vec![Ty::Str, Ty::Null])),
+            // What its own `toString()` gives, or null.
+            "__ownText" => ("$v_text", self.unknown()),
             // What its `toJSON()` gives, or itself.
             "__ownJson" => ("$v_json", self.unknown()),
             // The elements of a typed array or buffer, or itself.
@@ -347,8 +347,9 @@ impl<'a> Compiler<'a> {
         out.push_str(id);
         out.push_str(OBJECT);
         Self::by_number(&mut out, count, "(local.get $id)", &mut |c| match self.classes[c].methods.get("toString") {
-            Some((sig, d)) if sig.params.is_empty() && sig.ret == Ty::Str => {
-                format!("(return (call $m_{}_toString (ref.cast (ref ${}) (local.get $v))))", self.classes[*d].name, self.cname(*d))
+            Some((sig, d)) if sig.params.is_empty() && sig.ret != Ty::Void => {
+                let to = unions::to_union_code(sig.ret).replace('\n', " ");
+                format!("(return (call $m_{}_toString (ref.cast (ref ${}) (local.get $v))) {to})", self.classes[*d].name, self.cname(*d))
             }
             _ => String::new(),
         });

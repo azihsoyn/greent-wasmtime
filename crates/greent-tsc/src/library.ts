@@ -2401,7 +2401,7 @@ function __text(x: unknown): string {
   //% const p = __primitive(x, "string"); if (__kind(p) !== __kind(x)) return __text(p);
   //%t if (__tagOf(x) !== "") return "[object " + __tagOf(x) + "]";
   const own = __ownText(x), name = __typeName(x);
-  return own !== null ? own : __collection(x) !== "" ? "[object " + __collection(x) + "]" : "[object Object]";
+  return typeof own === "string" ? own : own !== null ? __text(own) : __collection(x) !== "" ? "[object " + __collection(x) + "]" : "[object Object]";
 }
 
 // "Map" or "Set", also for a class that extends one, or "".
@@ -2459,7 +2459,7 @@ class __Inspector {
   object(x: unknown, kind: number, level: number): string {
     const name = __typeName(x), size = __size(x), out: string[] = [];
     let open = "{", close = "}", base = "", isArray = false, numbers = true, more = false;
-    if (name === "RegExp") return __ownText(x) ?? "";
+    if (name === "RegExp") return __text(x);
     if (name === "Date") return __text(__ownJson(x) ?? "Invalid Date");
     //%u if (x instanceof URL || x instanceof URLSearchParams) return this.url(x, level);
     if (name === "RegExpMatchArray") {
@@ -3276,9 +3276,45 @@ function __any_padEnd(x: unknown, a: unknown[]): unknown { const s = __stringOf(
 function __any_substring(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "substring"); return s.substring(__numberAt(a, 0, 0), __numberAt(a, 1, Infinity)); }
 function __any_localeCompare(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "localeCompare"); return s.localeCompare(__textAt(a, 0)); }
 function __any_split(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "split"); const by = __argument(a, 0), n = __numberAt(a, 1, 4294967295); let out: string[] = [s]; if (by instanceof RegExp) out = s.split(by); else if (by !== undefined) out = s.split(__text(by)); return n < out.length ? out.slice(0, n) : out; }
-function __any_replace(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "replace"), of = __argument(a, 0), by = __argument(a, 1); if (__kind(by) === 5) { const f = (m: string): string => __text(__call(by, [m])); return of instanceof RegExp ? s.replace(of, f) : s.replace(__text(of), f); } return of instanceof RegExp ? s.replace(of, __text(by)) : s.replace(__text(of), __text(by)); }
-function __any_replaceAll(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "replaceAll"), of = __argument(a, 0), by = __argument(a, 1); if (__kind(by) === 5) { const f = (m: string): string => __text(__call(by, [m])); return of instanceof RegExp ? s.replaceAll(of, f) : s.replaceAll(__text(of), f); } return of instanceof RegExp ? s.replaceAll(of, __text(by)) : s.replaceAll(__text(of), __text(by)); }
-function __any_match(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "match"), of = __argument(a, 0); return s.match(of instanceof RegExp ? of : new RegExp(__text(of))); }
+function __any_replace(x: unknown, a: unknown[]): unknown { return __replaceAny(__stringOf(x, "replace"), __argument(a, 0), __argument(a, 1), false); }
+function __any_replaceAll(x: unknown, a: unknown[]): unknown { return __replaceAny(__stringOf(x, "replaceAll"), __argument(a, 0), __argument(a, 1), true); }
+function __replaceAny(s: string, of: unknown, by: unknown, all: boolean): string {
+  const calls = __kind(by) === 5;
+  if (of instanceof RegExp) {
+    if (!calls) return __re_replace(s, of, all, __text(by));
+    return __re_replace(s, of, all, (m: RegExpMatchArray): string => {
+      const args: unknown[] = [];
+      for (const g of m.items) args.push(g);
+      args.push(m.index, m.input);
+      if (m.groups !== undefined) args.push(m.groups);
+      return __text(__call(by, args));
+    });
+  }
+  const what = __text(of);
+  if (!calls) return all ? s.replaceAll(what, __text(by)) : s.replace(what, __text(by));
+  const parts: string[] = [];
+  let from = 0, at = s.indexOf(what);
+  while (at >= 0) {
+    parts.push(s.slice(from, at), __text(__call(by, [what, at, s])));
+    from = at + what.length;
+    const next = at + Math.max(what.length, 1);
+    if (!all || next > s.length) break;
+    at = s.indexOf(what, next);
+  }
+  parts.push(s.slice(from));
+  return parts.join("");
+}
+function __any_match(x: unknown, a: unknown[]): unknown {
+  const s = __stringOf(x, "match"), of = __argument(a, 0);
+  if (of instanceof RegExp) return of.global ? __re_matches(s, of) : of.exec(s);
+  return new RegExp(of === undefined ? "" : __text(of)).exec(s);
+}
+function __any_search(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "search"), of = __argument(a, 0); return __re_search(s, of instanceof RegExp ? of : new RegExp(of === undefined ? "" : __text(of))); }
+function __any_matchAll(x: unknown, a: unknown[]): unknown {
+  const s = __stringOf(x, "matchAll"), of = __argument(a, 0), out: unknown[] = [];
+  for (const m of __re_matchAll(s, of instanceof RegExp ? of : new RegExp(of === undefined ? "" : __text(of), "g"))) out.push(m);
+  return __iterate(out);
+}
 function __any_toFixed(x: unknown, a: unknown[]): unknown { if (typeof x !== "number") throw new TypeError("toFixed is not a function"); return a.length > 0 ? x.toFixed(__asNumber(a[0])) : x.toFixed(); }
 function __any_toPrecision(x: unknown, a: unknown[]): unknown { if (typeof x !== "number") throw new TypeError("toPrecision is not a function"); return a.length > 0 ? x.toPrecision(__asNumber(a[0])) : x.toPrecision(); }
 function __any_toExponential(x: unknown, a: unknown[]): unknown { if (typeof x !== "number") throw new TypeError("toExponential is not a function"); return a.length > 0 ? x.toExponential(__asNumber(a[0])) : x.toExponential(); }
@@ -5703,7 +5739,7 @@ function __re_split(s: string, re: RegExp, limit?: number): string[] {
   return out;
 }
 function __re_replace(s: string, re: RegExp, all: boolean, by: string | ((m: RegExpMatchArray) => string)): string {
-  if (all && !re.global) throw new TypeError("replaceAll must be called with a global RegExp");
+  if (all && !re.global) throw new TypeError("String.prototype.replaceAll called with a non-global RegExp argument");
   const p = re.pattern, plain = typeof by === "string" && !by.includes("$");
   const parts: string[] = [];
   let from = 0, at = re.sticky && !re.global ? re.lastIndex : 0;
