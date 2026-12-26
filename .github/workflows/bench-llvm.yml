@@ -33,10 +33,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04]
-        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        n: [1, 2, 3, 4]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -52,10 +52,26 @@ jobs:
           rustup default "$RUST_TOOLCHAIN"
           cd greent
           git submodule update --init --depth 1 vendor/wasmtime-src
-          build() { cargo rustc --release --locked --bin greent -- $2; cp target/release/greent "$RUNNER_TEMP/b-$1"; readelf -SW target/release/greent | grep -E 'rel[ar]' | cut -c1-90; }
-          build main
-          git apply "$GITHUB_WORKSPACE/exp/lazy-workers.patch"
-          build lazy
+          T="$RUNNER_TEMP"
+          cargo build --release --locked
+          cp target/release/greent "$T/b-main"
+          export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+          CARGO_PROFILE_RELEASE_LTO=fat cargo build --release --locked --target-dir "$T/lto"
+          cp "$T/lto/release/greent" "$T/b-lto"
+          unset CARGO_PROFILE_RELEASE_CODEGEN_UNITS
+          ls -l "$T/b-main" "$T/b-lto"
+          (cd guests/http-spin && cargo build --release --locked --target wasm32-wasip2 --target-dir "$T/spin")
+          cp "$T/spin/wasm32-wasip2/release/http-spin.wasm" "$T/spin.wasm"
+          # Wasmtime's own release profile, from the commit greent is based on.
+          git init -q "$T/upstream"
+          cd "$T/upstream"
+          git fetch -q --depth 1 https://github.com/bytecodealliance/wasmtime 03f524e4af2dbef7315d03b09c00793787318bd2
+          git checkout -q FETCH_HEAD
+          git submodule update --init --depth 1
+          cargo build --profile fastest-runtime --locked
+          cp target/fastest-runtime/wasmtime "$T/b-wasmtime"
+          cd "$GITHUB_WORKSPACE/greent"
+          sudo apt-get install -y -q wrk > /dev/null
           rustc -O --target wasm32-wasip1-threads ../exp/mem/threads.rs -o "$RUNNER_TEMP/threads.wasm"
           rustc -O --target wasm32-wasip2 ../exp/mem/mem.rs -o "$RUNNER_TEMP/mem.wasm"
           rustc -O --target wasm32-wasip1 ../exp/mem/mem.rs -o "$RUNNER_TEMP/module.wasm"
@@ -64,8 +80,23 @@ jobs:
         shell: bash
         run: |
           T="$RUNNER_TEMP"
-          python3 exp/mem/start.py "$T" "main=$T/b-main" "lazy=$T/b-lazy" | tee -a "$GITHUB_STEP_SUMMARY"
-          if [ ${{ matrix.n }} = 1 ]; then python3 exp/mem/relocs.py "$T/b-lazy"; fi
+          python3 exp/mem/start.py "$T" "main=$T/b-main" "lto=$T/b-lto" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 exp/mem/serve.py "$T/spin.wasm" "greent=$T/b-main serve" "lto=$T/b-lto serve" "wasmtime=$T/b-wasmtime serve -Scli" | tee -a "$GITHUB_STEP_SUMMARY"
+          PERF=$(ls /usr/lib/linux-tools/*/perf /usr/lib/linux-tools-*/perf 2>/dev/null | head -1)
+          sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          for v in "main serve" "wasmtime serve -Scli"; do
+            taskset -c 0-2 "$T"/b-$v --addr 127.0.0.1:8099 "$T/spin.wasm" > /dev/null 2>&1 &
+            P=$!
+            sleep 4
+            taskset -c 3 wrk -t1 -c64 -d8s http://127.0.0.1:8099/ > /dev/null &
+            sleep 1
+            sudo "$PERF" record -q -g -F 1999 -p $P -o "$T/p.data" -- sleep 5 > /dev/null 2>&1 || true
+            for how in "--no-children" "--children"; do
+              echo "PROFILE $how $v"
+              sudo "$PERF" report -i "$T/p.data" $how -g none --sort symbol --stdio 2>/dev/null | grep -v '^#' | grep -v '^$' | cut -c1-150 | head -90 || true
+            done
+            kill $P; wait || true
+          done
 
   probe:
     if: inputs.mode == 'profile'
