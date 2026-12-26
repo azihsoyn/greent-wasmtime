@@ -1598,14 +1598,23 @@ function __str_toLocaleUpperCase(s: string): string { return __changeCase(s, tru
 function __str_toLocaleLowerCase(s: string): string { return __changeCase(s, false); }
 
 function __changeCase(s: string, upper: boolean): string {
-  const low = upper ? 97 : 65, high = low + 25, by = upper ? -32 : 32;
-  let out = "", from = 0;
-  for (let i = 0; i < s.length; i++) {
-    const c = s.charCodeAt(i);
-    if (c >= 128) return out + s.slice(from, i) + __otherCase(s, i, upper);
-    if (c >= low && c <= high) { out += s.slice(from, i) + String.fromCharCode(c + by); from = i + 1; }
+  const low = upper ? 97 : 65, high = (low + 25) | 0, by = upper ? -32 : 32, u = __units(s), n = s.length | 0;
+  let i = 0;
+  while (i < n) {
+    const c = u[i] & 0xffff;
+    if (c >= low && (c <= high || c >= 128)) break;
+    i = (i + 1) | 0;
   }
-  return from === 0 ? s : out + s.slice(from);
+  if (i === n) return s;
+  const out = __I16(n);
+  __copy(out, 0, u, 0, i);
+  while (i < n) {
+    const c = u[i] & 0xffff;
+    if (c >= 128) return __ofUnits(out).slice(0, i) + __otherCase(s, i, upper);
+    out[i] = c >= low && c <= high ? (c + by) | 0 : c;
+    i = (i + 1) | 0;
+  }
+  return __ofUnits(out);
 }
 
 // From `at` on, by the table of all characters that have another case.
@@ -1628,18 +1637,35 @@ function __cases(upper: boolean): __Cases {
 }
 
 function __otherCase(s: string, at: number, upper: boolean): string {
-  const cases = __cases(upper), from = cases.from, to = cases.to;
-  let out = "";
-  for (let i = at; i < s.length; ) {
-    const c = __str_codePointAt(s, i)!, size = c > 65535 ? 2 : 1;
-    if (c < 128) { out += __changeCase(s.charAt(i), upper); i++; continue; }
+  const cases = __cases(upper), from = cases.from, to = cases.to, low = upper ? 97 : 65, high = (low + 25) | 0, by = upper ? -32 : 32;
+  const u = __units(s), n = s.length | 0, first = at | 0;
+  // No character becomes more than three.
+  const out = __I16((n - first) * 3);
+  let i = first, k = 0;
+  while (i < n) {
+    let c = u[i] & 0xffff;
+    if (c < 128) {
+      out[k] = c >= low && c <= high ? (c + by) | 0 : c;
+      k = (k + 1) | 0;
+      i = (i + 1) | 0;
+      continue;
+    }
+    let size = 1;
+    if ((c & 0xfc00) === 0xd800 && i + 1 < n && (u[(i + 1) | 0] & 0xfc00) === 0xdc00) {
+      size = 2;
+      c = 65536 + ((c & 0x3ff) << 10) + (u[(i + 1) | 0] & 0x3ff);
+    }
     let lo = 0, hi = from.length;
     while (lo < hi) { const mid = (lo + hi) >> 1; if (from[mid] < c) lo = mid + 1; else hi = mid; }
-    if (!upper && c === 0x3A3) out += __finalSigma(s, i) ? "ς" : "σ";
-    else out += lo < from.length && from[lo] === c ? to[lo] : s.slice(i, i + size);
-    i += size;
+    if (lo < from.length && from[lo] === c) {
+      const t = !upper && c === 0x3A3 ? (__finalSigma(s, i) ? "ς" : "σ") : to[lo];
+      for (let j = 0; j < t.length; j++) { out[k] = t.charCodeAt(j); k = (k + 1) | 0; }
+    } else for (let j = 0; j < size; j++) { out[k] = u[(i + j) | 0]; k = (k + 1) | 0; }
+    i = (i + size) | 0;
   }
-  return out;
+  const all = __I16(k);
+  __copy(all, 0, out, 0, k);
+  return __ofUnits(all);
 }
 
 // Whether the sigma at `i` ends a word: a letter before it and none after.

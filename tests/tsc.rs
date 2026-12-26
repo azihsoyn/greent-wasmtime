@@ -1758,3 +1758,9 @@ fn big_arrays_between_threads() {
 fn js_gaps_9_match_node() {
     run_file("js-gaps-9", "js");
 }
+
+/// `toUpperCase` and `toLowerCase`, also of characters that become several.
+#[test]
+fn change_case_matches_node() {
+    run("change-case");
+}
