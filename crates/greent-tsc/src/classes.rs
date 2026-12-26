@@ -806,6 +806,9 @@ impl<'a> Compiler<'a> {
                 func.scopes.push(Default::default());
                 for s in stmts.iter() {
                     self.stmt(&mut func, s)?;
+                    if func.dead {
+                        break;
+                    }
                 }
                 self.fall_off(&mut func);
                 out.push_str(&self.render("", &format!("m_{name}_{}", method), &params, &func));
@@ -2185,6 +2188,7 @@ local.set $x
                 found
             };
             if let Some(of) = of.filter(|of| self.decls.contains_key(&format!("__{of}_{name}")) || self.generics.contains_key(&format!("__{of}_{name}"))) {
+                let p = if of == "iter" && name == "reduce" && c.args.len() == 1 { &one } else { p };
                 return self.library_method(func, c, p, of, obj);
             }
             return self.err(
@@ -2219,7 +2223,7 @@ local.set $x
         if let Some(want) = want {
             return self.overload_result(func, c.span, want, sig.ret);
         }
-        if sig.ret != obj && defs.iter().all(|d| self.method_decl(*d, &name).is_some_and(gives_this)) {
+        if sig.ret != obj && !defs.is_empty() && defs.iter().all(|d| self.method_decl(*d, &name).is_some_and(gives_this)) {
             func.emit(&format!("ref.cast (ref null ${})", self.cname(cid)));
             return Ok(obj);
         }

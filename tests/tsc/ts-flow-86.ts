@@ -1,0 +1,1 @@
+console.log(Iterator.from("héy").map((c) => c.toUpperCase()).toArray(), Iterator.from(new Set([1, 2, 3])).drop(1).toArray(), Iterator.from(new Map([["k", 1]])).toArray(), [...Iterator.from([1, 2].values())]);

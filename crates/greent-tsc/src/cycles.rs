@@ -89,6 +89,9 @@ impl VisitMut for Cut<'_> {
         }
         let before = self.inside;
         self.inside |= matches!(t, ast::TsType::TsFnOrConstructorType(_) | ast::TsType::TsArrayType(_) | ast::TsType::TsTupleType(_) | ast::TsType::TsTypeLit(_) | ast::TsType::TsTypeRef(_));
+        // The elements of `B` in `[A, ...B]` are the tuple's own: it ends where
+        // a condition says so.
+        self.inside &= !matches!(t, ast::TsType::TsRestType(_));
         t.visit_mut_children_with(self);
         self.inside = before;
     }

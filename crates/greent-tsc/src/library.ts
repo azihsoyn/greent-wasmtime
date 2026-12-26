@@ -477,6 +477,12 @@ function __iter_reduce<T, A>(it: __Iterator<T>, f: (a: A, x: T, i: number) => A,
   for (let i = 0; it.__more(); i++) a = f(a, it.__value(), i);
   return a;
 }
+function __iter_reduce1<T>(it: __Iterator<T>, f: (a: T, x: T, i: number) => T): T {
+  if (!it.__more()) throw new TypeError("Reduce of a done iterator with no initial value");
+  let a: T = it.__value();
+  for (let i = 1; it.__more(); i++) a = f(a, it.__value(), i);
+  return a;
+}
 function __iter_map<T, U>(it: __Iterator<T>, f: (x: T, i: number) => U): __Iterator<U> { return new __Mapped<T, U>(it, f); }
 function __iter_filter<T, B>(it: __Iterator<T>, f: (x: T, i: number) => B): __Iterator<T> { return new __Filtered<T, B>(it, f); }
 function __iter_take<T>(it: __Iterator<T>, n: number): __Iterator<T> { return new __Part<T>(it, 0, n); }

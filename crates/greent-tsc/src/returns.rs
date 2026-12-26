@@ -93,6 +93,9 @@ impl<'a> Compiler<'a> {
         func.scopes.push(Default::default());
         for s in stmts {
             self.stmt(func, s)?;
+            if func.dead {
+                break;
+            }
         }
         Ok(match func.infer_ret.flatten() {
             None => Ty::Void,

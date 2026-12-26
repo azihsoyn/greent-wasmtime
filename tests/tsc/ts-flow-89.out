@@ -1,0 +1,5 @@
+5
+[ 'A', 'B' ] undefined
+root: negative
+1: expected string, got number; 2: expected string, got null
+root: expected array

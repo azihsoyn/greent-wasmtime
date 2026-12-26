@@ -1,0 +1,118 @@
+//! Tests that a type decides: in `f<number>` of
+//! `function f<T>(x: T) { return typeof x === "string" ? x.length : 0; }`,
+//! `x` is never a string. What only runs otherwise is not compiled, as `x`
+//! would not have the type there that it needs.
+
+use swc_ecma_ast as ast;
+
+use super::objects::Object;
+use super::{strip, Compiler, Func, Ty};
+
+/// Whether `e` only compares variables and literals.
+fn quiet(e: &ast::Expr) -> bool {
+    match strip(e) {
+        ast::Expr::Ident(_) | ast::Expr::Lit(_) => true,
+        ast::Expr::Unary(u) => matches!(u.op, ast::UnaryOp::Bang | ast::UnaryOp::TypeOf) && quiet(&u.arg),
+        ast::Expr::Bin(b) => {
+            use ast::BinaryOp as B;
+            matches!(b.op, B::EqEqEq | B::NotEqEq | B::EqEq | B::NotEq | B::LogicalAnd | B::LogicalOr | B::InstanceOf) && quiet(&b.left) && quiet(&b.right)
+        }
+        _ => false,
+    }
+}
+
+impl Compiler<'_> {
+    /// What `test` always gives, if the types of its variables say so.
+    pub(super) fn decided(&mut self, func: &mut Func, test: &ast::Expr) -> Option<bool> {
+        use ast::BinaryOp as B;
+        if self.in_javascript || func.name.starts_with("__") {
+            return None;
+        }
+        match strip(test) {
+            ast::Expr::Unary(u) if u.op == ast::UnaryOp::Bang => self.decided(func, &u.arg).map(|b| !b),
+            ast::Expr::Bin(b) if matches!(b.op, B::LogicalAnd | B::LogicalOr) => {
+                // `true || y` and `false && y`; the right side of the others.
+                let ends = b.op == B::LogicalOr;
+                match self.decided(func, &b.left) {
+                    Some(l) if l == ends => Some(ends),
+                    Some(_) => self.decided(func, &b.right),
+                    // `x !== null && typeof x === "object"`
+                    None => self.decided(func, &b.right).filter(|r| *r == ends && quiet(&b.left)),
+                }
+            }
+            ast::Expr::Bin(b) if b.op == B::InstanceOf => {
+                let ast::Expr::Ident(name) = &*b.right else { return None };
+                let never = match self.type_of_path(func, &b.left)? {
+                    Ty::Int | Ty::Num | Ty::Str | Ty::Bool => true,
+                    Ty::Arr(_) => name.sym != *"Object" && !name.sym.ends_with("Array") && !name.sym.ends_with("Buffer"),
+                    Ty::Fn(_) => name.sym != *"Object" && name.sym != *"Function",
+                    // Two classes of which neither extends the other.
+                    Ty::Obj(c) if self.classes[c].object.is_none() => {
+                        let of = self.classes_named(&name.sym)?;
+                        of.iter().all(|t| matches!(t, Ty::Obj(o) if self.classes[*o].object.is_none() && !self.subclass(*o, c) && !self.subclass(c, *o)))
+                    }
+                    // An object type that no such class has the members of.
+                    Ty::Obj(c) => match &self.classes[c].object {
+                        Some(Object::Shape(m)) => {
+                            let of = self.classes_named(&name.sym)?;
+                            of.iter().all(|t| matches!(t, Ty::Obj(o) if m.iter().any(|m| self.field(*o, &m.name).is_none() && !self.classes[*o].methods.contains_key(&m.name))))
+                        }
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                never.then_some(false)
+            }
+            ast::Expr::Bin(b) => {
+                let (x, name, negate) = super::unions::typeof_test(b)?;
+                if !matches!(&*name, "string" | "number" | "boolean" | "object" | "function") {
+                    return None;
+                }
+                let is = match self.type_of_path(func, x)? {
+                    Ty::Int | Ty::Num => name == "number",
+                    Ty::Str => name == "string",
+                    Ty::Bool => name == "boolean",
+                    Ty::Fn(_) => name == "function",
+                    Ty::Arr(_) => name == "object",
+                    // A symbol, a bigint or a function with properties is one too.
+                    Ty::Obj(_) if matches!(&*name, "string" | "number" | "boolean") => false,
+                    Ty::Obj(c) if name == "function" => match &self.classes[c].object {
+                        None => false,
+                        Some(Object::Shape(m)) if !m.iter().any(|m| m.name == super::objects::CALL) => false,
+                        _ => return None,
+                    },
+                    _ => return None,
+                };
+                Some(is != negate)
+            }
+            ast::Expr::Call(c) if super::is_member(&c.callee, "Array", "isArray") => {
+                let [ast::ExprOrSpread { spread: None, expr }] = &c.args[..] else { return None };
+                match self.type_of_path(func, expr)? {
+                    Ty::Int | Ty::Num | Ty::Str | Ty::Bool | Ty::Fn(_) => Some(false),
+                    Ty::Arr(k) => Some(k >= super::typed::STORES.len()),
+                    Ty::Obj(c) => match &self.classes[c].object {
+                        Some(Object::Shape(_)) => Some(self.is_tuple(c)),
+                        Some(_) => None,
+                        None => {
+                            let mut up = std::iter::successors(Some(c), |c| self.classes[*c].parent);
+                            (!up.any(|c| self.classes[c].name.contains("Array"))).then_some(false)
+                        }
+                    },
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The type of `x` or `x.a`, which nothing happens in reading. `None` if
+    /// it can be missing, though its type does not say so.
+    fn type_of_path(&mut self, func: &mut Func, x: &ast::Expr) -> Option<Ty> {
+        match strip(x) {
+            ast::Expr::Ident(i) if func.perhaps.contains(&*i.sym) => None,
+            ast::Expr::Ident(i) => self.var_key(func, &i.sym).and_then(|_| self.type_aside(func, x).ok()),
+            ast::Expr::Member(m) if self.member_path(func, m).is_some() => self.type_aside(func, x).ok(),
+            _ => None,
+        }
+    }
+}

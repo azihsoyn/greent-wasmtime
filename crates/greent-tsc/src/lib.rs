@@ -81,6 +81,8 @@ mod narrow;
 mod numstr;
 mod objects;
 mod applied;
+mod decided;
+mod growing;
 mod read_only;
 mod overloads;
 mod private;
@@ -443,6 +445,9 @@ struct Spec {
     /// Variables (function, wasm name) assigned after their declaration;
     /// what a test proves about the others holds until the scope ends.
     assigned: HashSet<(String, String)>,
+    /// Those of them that are assigned after a closure captured them. What
+    /// was known of the others at the closure holds in it.
+    assigned_later: HashSet<(String, String)>,
     /// Array types (as TypeScript writes them) that `push` or `pop` is used
     /// on: a struct of a backing array and a length. Others are plain arrays.
     grow: HashSet<String>,
@@ -744,6 +749,11 @@ struct Func {
     bounds: Vec<Bound>,
     /// The loops being compiled, innermost last (`strings.rs`).
     loops: Vec<LoopReads>,
+    /// Whether nothing runs after the last statement, as a test that the
+    /// types decide leaves (`decided.rs`).
+    dead: bool,
+    /// The cells that closures made so far have.
+    captures: HashSet<String>,
     /// The counter of the `for` loop about to be compiled (`counters.rs`).
     counter: Option<counters::IntCounter>,
     /// Locals whose types `Ty` has no name for: `(name, wasm type)`.
@@ -823,6 +833,8 @@ impl Func {
             bounds: Vec::new(),
             counter: None,
             loops: Vec::new(),
+            dead: false,
+            captures: HashSet::new(),
             raw_locals: Vec::new(),
             string_reads: 0,
             captured: HashSet::new(),
@@ -951,7 +963,17 @@ impl<'a> Compiler<'a> {
         let mut inside = narrow::AssignedInside::default();
         swc_ecma_visit::VisitWith::visit_with(module, &mut inside);
         self.assigned_inside = inside.vars;
+        for s in &stmts {
+            if let ast::Stmt::Decl(ast::Decl::Var(v)) = s {
+                for d in &v.decls {
+                    if let ast::Pat::Ident(n) = &d.name {
+                        self.top_vars.insert(n.id.sym.to_string(), d);
+                    }
+                }
+            }
+        }
         // Signatures first, so calls may come before the declaration.
+        let mut later = None;
         for s in &stmts {
             if let ast::Stmt::Decl(ast::Decl::Fn(f)) = s {
                 self.decls.insert(f.ident.sym.to_string(), &f.function);
@@ -967,6 +989,12 @@ impl<'a> Compiler<'a> {
                         self.unsigned.insert(f.ident.sym.to_string());
                         continue;
                     }
+                    // `typeof x` of a variable that calls one of the others:
+                    // `find_types` needs these.
+                    Err(e) if !self.used_early.borrow().is_empty() => {
+                        later.get_or_insert(e);
+                        continue;
+                    }
                     sig => sig?,
                 };
                 if self.fns.insert(f.ident.sym.to_string(), sig).is_some() {
@@ -974,16 +1002,10 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
-        for s in &stmts {
-            if let ast::Stmt::Decl(ast::Decl::Var(v)) = s {
-                for d in &v.decls {
-                    if let ast::Pat::Ident(n) = &d.name {
-                        self.top_vars.insert(n.id.sym.to_string(), d);
-                    }
-                }
-            }
-        }
         self.infer_early();
+        if let Some(e) = later {
+            return Err(e);
+        }
         // Top-level variables are globals; their types come from annotations
         // or from compiling the initializer, in order.
         let top: Vec<ast::Stmt> = stmts
@@ -1425,6 +1447,9 @@ impl<'a> Compiler<'a> {
         func.scopes.push(HashMap::new());
         for s in stmts.iter() {
             self.stmt(&mut func, s)?;
+            if func.dead {
+                break;
+            }
         }
         self.fall_off(&mut func);
         if kind == Kind::Int {
@@ -1723,7 +1748,9 @@ impl<'a> Compiler<'a> {
     fn stmt(&mut self, func: &mut Func, s: &ast::Stmt) -> R<()> {
         let before = self.enter(s.span());
         let scopes = func.scopes.len();
+        func.dead = false;
         let mut r = self.stmt_in(func, s);
+        func.dead &= matches!(s, ast::Stmt::Block(_) | ast::Stmt::If(_));
         if let (Err(e), false, false) = (&r, self.unsure.is_empty(), self.in_javascript) {
             self.postponed.get_or_insert_with(|| e.clone());
             func.scopes.truncate(scopes);
@@ -1893,6 +1920,13 @@ impl<'a> Compiler<'a> {
                 }
                 Self::leave(func);
             }
+            S::If(i) if (func.resume.is_none() || resume::suspends(s) == 0) && self.decided(func, &i.test).is_some() => {
+                let arm = if self.decided(func, &i.test) == Some(true) { Some(&i.cons) } else { i.alt.as_ref() };
+                if let Some(arm) = arm {
+                    self.stmt(func, arm)?;
+                    func.dead |= leaves(arm);
+                }
+            }
             S::If(i) => {
                 let (yes, no) = (
                     self.facts(func, &i.test, false),
@@ -1931,6 +1965,7 @@ impl<'a> Compiler<'a> {
                 }
                 func.labels.pop();
                 func.emit("end");
+                func.dead = false;
                 if i.alt.is_none() && leaves(&i.cons) {
                     // The rest of the block runs only when the test failed.
                     func.bounds.extend(no);
@@ -2021,7 +2056,7 @@ impl<'a> Compiler<'a> {
         let kept = if breaks || continues { Vec::new() } else { self.keep_narrow(func, place, entry) };
         let mut before = func.narrow.clone();
         let at = func.code.len();
-        func.loops.push(LoopReads { at, reads: Vec::new(), counter: None, test: None });
+        func.loops.push(LoopReads::new(at, func.raw_locals.len()));
         let named = func.loop_label.take();
         let suspending = Self::suspending(func, body);
         let counter = counter.filter(|_| !suspending);
@@ -2096,6 +2131,7 @@ impl<'a> Compiler<'a> {
         func.labels.pop();
         func.emit("end");
         let reads = func.loops.pop().expect("pushed above");
+        self.spec.assigned_later.extend(reads.assigned_later().map(|n| (func.name.clone(), n.clone())));
         self.hoist_string_reads(func, reads);
         func.narrow.clear();
         func.narrow_to(before);
@@ -2132,6 +2168,10 @@ impl<'a> Compiler<'a> {
                 self.logical_effect(func, b)
             }
             ast::Expr::Unary(u) if u.op == ast::UnaryOp::Void => self.effect(func, &u.arg),
+            ast::Expr::Cond(c) if self.decided(func, &c.test).is_some() => {
+                let yes = self.decided(func, &c.test) == Some(true);
+                self.effect(func, if yes { &c.cons } else { &c.alt })
+            }
             ast::Expr::Cond(c) => {
                 self.cond(func, &c.test)?;
                 let (yes, no) = (self.narrowings(func, &c.test, false), self.narrowings(func, &c.test, true));
@@ -2162,6 +2202,10 @@ impl<'a> Compiler<'a> {
     /// A condition as an i32: JS truthiness for numbers (not 0 and not NaN).
     fn cond(&mut self, func: &mut Func, e: &ast::Expr) -> R<()> {
         use ast::BinaryOp as B;
+        if let Some(b) = self.decided(func, e) {
+            func.emit(if b { "i32.const 1" } else { "i32.const 0" });
+            return Ok(());
+        }
         if let ast::Expr::Bin(b @ ast::BinExpr { op: B::LogicalAnd | B::LogicalOr, .. }) = strip(e) {
             // Conditions of any types, without making a value of them.
             self.cond(func, &b.left)?;
@@ -2245,6 +2289,10 @@ impl<'a> Compiler<'a> {
             Var::Global(_) => self.impure(func),
             Var::Local(n, _) => {
                 self.spec.assigned.insert((func.name.clone(), n.clone()));
+                if func.captures.contains(n) {
+                    self.spec.assigned_later.insert((func.name.clone(), n.clone()));
+                }
+                func.loops.iter_mut().for_each(|l| l.sets.push(n.clone()));
             }
         }
         match (v, keep) {
@@ -2890,6 +2938,13 @@ impl<'a> Compiler<'a> {
     }
 
     fn conditional(&mut self, func: &mut Func, c: &ast::CondExpr, hint: Option<Ty>) -> R<Ty> {
+        if let Some(yes) = self.decided(func, &c.test) {
+            let arm = if yes { &c.cons } else { &c.alt };
+            return match hint {
+                Some(h) => self.expr_hint(func, arm, Some(h)),
+                None => self.expr(func, arm),
+            };
+        }
         // `ok ? xs[i] : undefined`
         let nothing = |e: &ast::Expr| matches!(strip(e), ast::Expr::Ident(i) if &*i.sym == "undefined");
         let mut missing = std::mem::replace(&mut func.arms_missing, records::Missing::Trap);

@@ -1,0 +1,6 @@
+[ 'idle->busy', 'busy->idle', 'idle->busy', 'busy->done' ] done
+no start in done { state: 'done', event: { type: 'start', job: 'z' } }
+busy
+TypeError: bad state x
+IBD
+{ idle: 4, busy: 4, done: 4 } 3

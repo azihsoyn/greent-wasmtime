@@ -19,6 +19,13 @@ use super::{strip_ts, Compiler, R, Ty};
 /// What `infer` and type parameters stand for.
 type Env = HashMap<String, Ty>;
 
+/// What the `infer`s of a type stand for, and their literals.
+#[derive(Default)]
+struct Found {
+    types: Env,
+    literals: HashMap<String, Vec<String>>,
+}
+
 fn named(t: &ast::TsType) -> Option<(&str, &[Box<ast::TsType>])> {
     let ast::TsType::TsTypeRef(r) = strip_ts(t) else { return None };
     let ast::TsEntityName::Ident(i) = &r.type_name else { return None };
@@ -59,6 +66,21 @@ fn cased(name: &str, s: &str) -> Option<String> {
 
 fn is_name(t: &ast::TsType, name: &str) -> bool {
     matches!(super::strip_ts(t), ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::Ident(i), type_params: None, .. }) if *i.sym == *name)
+}
+
+/// Writes types in the place of type parameters.
+struct Put<'t>(HashMap<String, &'t ast::TsType>);
+
+impl VisitMut for Put<'_> {
+    fn visit_mut_ts_type(&mut self, t: &mut ast::TsType) {
+        if let Some((name, [])) = named(t) {
+            if let Some(new) = self.0.get(name) {
+                *t = (*new).clone();
+                return;
+            }
+        }
+        t.visit_mut_children_with(self);
+    }
 }
 
 /// Looks for `E[name]`.
@@ -313,6 +335,22 @@ impl<'a> Compiler<'a> {
         self.with_types(env, all, f)
     }
 
+    /// `f` where the `infer`s stand for what was found.
+    fn with_found<T>(&self, found: Found, f: impl FnOnce() -> T) -> T {
+        if found.types.is_empty() {
+            return f();
+        }
+        let mut env = self.env();
+        let depth = self.type_env.borrow().len();
+        let mut all = self.literal_env.borrow().last().filter(|(d, _)| *d == depth).map(|(_, l)| l.clone()).unwrap_or_default();
+        for name in found.types.keys() {
+            all.remove(name);
+        }
+        env.extend(found.types);
+        all.extend(found.literals);
+        self.with_types(env, all, f)
+    }
+
     /// The literals of the types that only `literals` knows by name.
     pub(super) fn made_literals(&self, name: &str, args: &[Box<ast::TsType>], depth: usize) -> Vec<String> {
         match (name, args) {
@@ -434,13 +472,13 @@ impl<'a> Compiler<'a> {
         let mut out = Vec::new();
         for literals in parts {
             let one = || {
-                let mut found = Env::new();
+                let mut found = Found::default();
                 let yes = self.extends(ty, &literals, &t.extends_type, &mut found).ok()?;
                 let of = if yes { &t.true_type } else { &t.false_type };
                 if is_never(of) {
                     return Some(Vec::new());
                 }
-                Some(self.literals(of, depth)).filter(|all| found.is_empty() && !all.is_empty())
+                Some(self.with_found(found, || self.literals(of, depth))).filter(|all| !all.is_empty())
             };
             let all = match param {
                 Some(p) => self.with_type(p, ty, literals.clone(), one),
@@ -475,18 +513,13 @@ impl<'a> Compiler<'a> {
         let mut out = Vec::new();
         for (ty, literals) in parts {
             let one = || -> R<Option<Ty>> {
-                let mut found = Env::new();
+                let mut found = Found::default();
                 let yes = self.extends(ty, &literals, &t.extends_type, &mut found)?;
                 let of = if yes { &t.true_type } else { &t.false_type };
                 if is_never(of) {
                     return Ok(None);
                 }
-                if found.is_empty() {
-                    return self.ty(of).map(Some);
-                }
-                let mut env = self.env();
-                env.extend(found);
-                self.with_types(env, HashMap::new(), || self.ty(of)).map(Some)
+                self.with_found(found, || self.ty(of)).map(Some)
             };
             let got = match param {
                 Some(p) => self.with_type(p, ty, literals.clone(), one)?,
@@ -499,9 +532,14 @@ impl<'a> Compiler<'a> {
 
     /// Whether `ty`, or one of these literals, is a `want`, and what the
     /// `infer`s in this stand for.
-    fn extends(&self, ty: Ty, literals: &[String], want: &ast::TsType, found: &mut Env) -> R<bool> {
+    fn extends(&self, ty: Ty, literals: &[String], want: &ast::TsType, found: &mut Found) -> R<bool> {
+        // The type argument `"id"`
+        if let Ty::Lit(i) = ty {
+            let text = format!("s{}", self.texts.borrow()[i]);
+            return self.extends(Ty::Str, &[text], want, found);
+        }
         let want = strip_ts(want);
-        let elem = |e: &ast::TsType, found: &mut Env| match ty {
+        let elem = |e: &ast::TsType, found: &mut Found| match ty {
             Ty::Arr(k) => self.extends(self.elem(k), &[], e, found),
             Ty::Obj(c) if self.is_tuple(c) => {
                 let all = self.union_of(self.classes[c].fields.iter().map(|f| f.1).collect());
@@ -511,8 +549,21 @@ impl<'a> Compiler<'a> {
         };
         match want {
             ast::TsType::TsInferType(i) => {
-                found.insert(i.type_param.name.sym.to_string(), ty);
+                let name = i.type_param.name.sym.to_string();
+                if !literals.is_empty() {
+                    found.literals.entry(name.clone()).or_default().extend(literals.iter().cloned());
+                }
+                found.types.insert(name, ty);
                 return Ok(true);
+            }
+            ast::TsType::TsLitType(ast::TsLitType { lit: ast::TsLit::Tpl(t), .. }) => {
+                for l in literals {
+                    let Some(s) = l.strip_prefix('s') else { return Ok(false) };
+                    if !self.fits_template(s, t, found)? {
+                        return Ok(false);
+                    }
+                }
+                return Ok(!literals.is_empty());
             }
             _ if self.is_unknown(ty) && infers(want) => return Ok(false),
             ast::TsType::TsArrayType(a) => return elem(&a.elem_type, found),
@@ -599,9 +650,18 @@ impl<'a> Compiler<'a> {
                 ("Array" | "ReadonlyArray", [e]) => return elem(e, found),
                 ("Function", []) => return Ok(matches!(ty, Ty::Fn(_))),
                 (_, args) if !args.is_empty() && infers(want) => {
-                    let Ty::Obj(c) = ty else { return Ok(false) };
-                    let Some((g, given)) = self.classes[c].generic.clone().filter(|(g, given)| g == name && given.len() == args.len()) else { return Ok(false) };
-                    debug_assert_eq!(g, name);
+                    let given = match ty {
+                        Ty::Obj(c) => self.classes[c].generic.clone().filter(|(g, given)| g == name && given.len() == args.len()),
+                        _ => None,
+                    };
+                    let Some((_, given)) = given else {
+                        let Some(body) = self.written_out(name, args) else { return Ok(false) };
+                        // One that names itself has no end.
+                        if self.type_env.borrow().len() > 50 {
+                            return Ok(false);
+                        }
+                        return self.with_types(self.env(), HashMap::new(), || self.extends(ty, literals, &body, found));
+                    };
                     for (a, t) in args.iter().zip(given) {
                         if !self.extends(t, &[], a, found)? {
                             return Ok(false);
@@ -626,6 +686,71 @@ impl<'a> Compiler<'a> {
             (Ty::Void, _) => matches!(ty, Ty::Void | Ty::Undef),
             (Ty::Obj(w), Ty::Obj(g)) if w != g && !self.may_extend(w, g)? => false,
             _ => self.assignable(want, ty),
+        })
+    }
+
+    /// `Box<infer T>` of `type Box<T> = { v: T }` as `{ v: infer T }`.
+    fn written_out(&self, name: &str, args: &[Box<ast::TsType>]) -> Option<ast::TsType> {
+        let (params, mut body) = match (self.aliases.get(name), self.generic_objects.get(name)) {
+            (Some(a), _) => (&a.type_params, (*a.type_ann).clone()),
+            (None, Some(o)) if o.extends.is_empty() && o.members.iter().all(|m| matches!(m, ast::TsTypeElement::TsPropertySignature(_))) => {
+                (o.type_params, ast::TsType::TsTypeLit(ast::TsTypeLit { span: Span::default(), members: o.members.to_vec() }))
+            }
+            _ => return None,
+        };
+        let given = args.iter().map(|a| Some(&**a)).chain(std::iter::repeat(None));
+        let types = params.iter().flat_map(|p| &p.params).zip(given).filter_map(|(p, a)| Some((p.name.sym.to_string(), a.or(p.default.as_deref())?))).collect();
+        body.visit_mut_with(&mut Put(types));
+        Some(body)
+    }
+
+    /// Whether `s` is a `` `${string}:${infer A}` ``. As in TypeScript, each
+    /// type takes as little as it can: up to where the next text is first, or
+    /// one character if no text comes next.
+    fn fits_template(&self, s: &str, t: &ast::TsTplLitType, found: &mut Found) -> R<bool> {
+        let text = |q: &ast::TplElement| q.cooked.as_ref().map_or_else(|| q.raw.to_string(), |c| c.to_string_lossy().into_owned());
+        let Some((first, rest)) = t.quasis.split_first() else { return Ok(false) };
+        let Some(mut s) = s.strip_prefix(&*text(first)) else { return Ok(false) };
+        for (i, (part, q)) in t.types.iter().zip(rest).enumerate() {
+            let next = text(q);
+            let end = if i + 1 == rest.len() {
+                s.len().checked_sub(next.len()).filter(|_| s.ends_with(&*next))
+            } else if next.is_empty() {
+                s.chars().next().map(char::len_utf8)
+            } else {
+                s.find(&*next)
+            };
+            let Some(end) = end else { return Ok(false) };
+            if !self.fits_part(&s[..end], part, found)? {
+                return Ok(false);
+            }
+            s = &s[end + next.len()..];
+        }
+        Ok(s.is_empty())
+    }
+
+    fn fits_part(&self, s: &str, part: &ast::TsType, found: &mut Found) -> R<bool> {
+        let number = || s.parse::<f64>().ok().filter(|n| n.is_finite() && n.to_string() == s);
+        let part = strip_ts(part);
+        if let ast::TsType::TsInferType(i) = part {
+            return match i.type_param.constraint.as_deref().map(|c| self.ty(c)).transpose()? {
+                // `${infer N extends number}`
+                Some(Ty::Num) => match number() {
+                    Some(n) => self.extends(Ty::Num, &[format!("n{n}")], part, found),
+                    None => Ok(false),
+                },
+                Some(_) if !self.fits_part(s, i.type_param.constraint.as_deref().expect("it has one"), found)? => Ok(false),
+                _ => self.extends(Ty::Str, &[format!("s{s}")], part, found),
+            };
+        }
+        let names = self.literals(part, 0);
+        if !names.is_empty() {
+            return Ok(names.iter().any(|n| n[1..] == *s));
+        }
+        Ok(match self.ty(part)? {
+            Ty::Num => number().is_some(),
+            Ty::Bool => matches!(s, "true" | "false"),
+            _ => true,
         })
     }
 
@@ -665,7 +790,7 @@ impl<'a> Compiler<'a> {
                 };
                 let mut out = Vec::new();
                 for p in parts {
-                    if self.extends(p, &[], u, &mut Env::new())? == (name == "Extract") {
+                    if self.extends(p, &[], u, &mut Found::default())? == (name == "Extract") {
                         out.push(p);
                     }
                 }

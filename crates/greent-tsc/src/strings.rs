@@ -30,6 +30,24 @@ pub(super) struct LoopReads {
     pub(super) counter: Option<Counter>,
     /// The test's code, in place of `TEST_MARK`, when the loop may have a counter.
     pub(super) test: Option<String>,
+    /// How many cells there were before the loop, and the variables that it
+    /// assigns and that closures in it capture.
+    cells: usize,
+    pub(super) sets: Vec<String>,
+    pub(super) captures: Vec<String>,
+}
+
+impl LoopReads {
+    pub(super) fn new(at: usize, cells: usize) -> Self {
+        LoopReads { at, reads: Vec::new(), counter: None, test: None, cells, sets: Vec::new(), captures: Vec::new() }
+    }
+
+    /// The variables from before the loop that a later pass assigns after a
+    /// closure captured them.
+    pub(super) fn assigned_later(&self) -> impl Iterator<Item = &String> {
+        let before = |n: &str| n.strip_prefix("$x").and_then(|n| n.split('_').next()?.parse::<usize>().ok()).is_none_or(|i| i < self.cells);
+        self.captures.iter().filter(move |n| before(n) && self.sets.contains(n))
+    }
 }
 
 /// The counter of `for (let i = c; i < s.length; i++)`, with `c` a

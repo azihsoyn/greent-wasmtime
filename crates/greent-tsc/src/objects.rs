@@ -193,10 +193,24 @@ impl<'a> Compiler<'a> {
             return self.tuple_of(t.span, &[]);
         }
         let mut members = Vec::new();
-        for (i, e) in t.elem_types.iter().enumerate() {
+        for e in &t.elem_types {
             let (ty, optional) = match &*e.ty {
                 ast::TsType::TsOptionalType(o) => (&*o.type_ann, true),
-                ast::TsType::TsRestType(r) => return self.err(r.span, "`...` in a tuple type is not supported yet"),
+                // `[A, ...B]` of a tuple type `B`
+                ast::TsType::TsRestType(r) => {
+                    match self.ty(&r.type_ann)? {
+                        Ty::Obj(c) if self.is_tuple(c) => {
+                            for m in self.members_of(c, r.span)? {
+                                members.push(Member { name: members.len().to_string(), ..m });
+                            }
+                        }
+                        all if t.elem_types.len() == 1 => return Ok(all),
+                        // `...[]`
+                        Ty::Arr(k) if self.is_unknown(self.elem(k)) => {}
+                        _ => return self.err(r.span, "`...` of an array in a tuple type is not supported yet"),
+                    }
+                    continue;
+                }
                 // `[name: string, arg?: number]`
                 ty => (ty, matches!(&e.label, Some(ast::Pat::Ident(l)) if l.id.optional)),
             };
@@ -205,7 +219,10 @@ impl<'a> Compiler<'a> {
                 literals.push(LEFT_OUT.into());
             }
             let ty = self.ty(ty)?;
-            members.push(Member { name: i.to_string(), ty: if optional { self.optional(ty) } else { ty }, literals });
+            members.push(Member { name: members.len().to_string(), ty: if optional { self.optional(ty) } else { ty }, literals });
+        }
+        if members.is_empty() {
+            return self.tuple_of(t.span, &[]);
         }
         self.shape(t.span, members)
     }
@@ -425,6 +442,13 @@ impl<'a> Compiler<'a> {
         Some(self.with_types(env, literals, || self.ty(&t.type_ann)))
     }
 
+    /// `keyof T` of an object without properties, which is `never`.
+    fn no_keys(&self, t: &ast::TsType) -> bool {
+        let ast::TsType::TsTypeOperator(o) = super::strip_ts(t) else { return false };
+        o.op == ast::TsTypeOperatorOp::KeyOf
+            && matches!(self.ty(&o.type_ann), Ok(Ty::Obj(c)) if self.record_value(Ty::Obj(c)).is_none() && self.members_of(c, o.span).is_ok_and(|m| m.is_empty()))
+    }
+
     /// The literals a type is made of; empty if it holds anything else.
     pub(super) fn literals(&self, t: &ast::TsType, depth: usize) -> Vec<String> {
         match super::strip_ts(t) {
@@ -436,7 +460,7 @@ impl<'a> Compiler<'a> {
                 _ => Vec::new(),
             },
             ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u)) => {
-                let all: Vec<Vec<String>> = u.types.iter().map(|t| self.literals(t, depth)).collect();
+                let all: Vec<Vec<String>> = u.types.iter().filter(|t| !self.no_keys(t)).map(|t| self.literals(t, depth)).collect();
                 if all.iter().any(Vec::is_empty) { Vec::new() } else { all.concat() }
             }
             // `string & keyof T`
@@ -2295,8 +2319,15 @@ impl<'a> Compiler<'a> {
         let mut fields = Vec::new();
         for m in &members {
             let Ty::Obj(c) = m else { return None };
-            let (idx, ty) = self.field(*c, name)?;
-            fields.push((*c, idx, ty));
+            match self.field(*c, name) {
+                Some((idx, ty)) => fields.push((*c, Some(idx), ty)),
+                // Of literals, TypeScript lets one be read that only some have.
+                None if !self.in_javascript && self.classes[*c].object.is_some() && !self.classes[*c].methods.contains_key(name) && self.record_value(*m).is_none() => fields.push((*c, None, Ty::Undef)),
+                None => return None,
+            }
+        }
+        if fields.iter().all(|f| f.1.is_none()) {
+            return None;
         }
         let all: Vec<Ty> = fields.iter().map(|f| f.2).collect();
         let ty = if all.iter().all(|t| *t == Ty::Int) { Ty::Int } else { self.union_of(all) };
@@ -2306,11 +2337,15 @@ impl<'a> Compiler<'a> {
             if i + 1 < fields.len() {
                 func.emit(&format!("local.get {x}\n{}\nif (result {})", self.is_class(*c), self.wt(ty)));
             }
-            func.emit(&format!("local.get {x}"));
-            self.from_union(func, Ty::Obj(*c));
-            func.emit(&self.get_field(*c, *idx));
-            func.code.push_str(&self.convert(*t, ty));
-            self.flow(ty, *t);
+            if let Some(idx) = idx {
+                func.emit(&format!("local.get {x}"));
+                self.from_union(func, Ty::Obj(*c));
+                func.emit(&self.get_field(*c, *idx));
+                func.code.push_str(&self.convert(*t, ty));
+                self.flow(ty, *t);
+            } else {
+                func.emit(self.undefined_of(ty));
+            }
             if i + 1 < fields.len() {
                 func.emit("else");
             }

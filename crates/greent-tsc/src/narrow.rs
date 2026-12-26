@@ -377,9 +377,11 @@ impl<'a> Compiler<'a> {
     }
 
     /// What of `func`'s narrowing holds in a closure made here that captures
-    /// `cell` as `inner`: that of a variable that is never assigned.
-    pub(super) fn captured_narrowing(&self, func: &Func, cell: &str, inner: &str) -> Option<(String, Ty)> {
-        let assigned = self.spec.assigned.contains(&(func.name.clone(), cell.to_string()));
+    /// `cell`, the variable `name`, as `inner`: that of a variable that is
+    /// not assigned later, nor in another function.
+    pub(super) fn captured_narrowing(&self, func: &Func, name: &str, cell: &str, inner: &str) -> Option<(String, Ty)> {
+        let key = (func.name.clone(), cell.to_string());
+        let assigned = self.spec.assigned.contains(&key) && (self.spec.assigned_later.contains(&key) || func.assigned_inside.contains(name));
         func.narrowed(cell).filter(|_| !assigned).map(|t| (inner.to_string(), t))
     }
 

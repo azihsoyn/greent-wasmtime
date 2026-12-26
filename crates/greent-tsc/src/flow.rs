@@ -526,7 +526,7 @@ impl<'a> Compiler<'a> {
         let kept = if jumps(&f.body) == (false, false) { self.keep_narrow(func, place, entry) } else { Vec::new() };
         let before = func.narrow.clone();
         let at = func.code.len();
-        func.loops.push(LoopReads { at, reads: Vec::new(), counter: None, test: None });
+        func.loops.push(LoopReads::new(at, func.raw_locals.len()));
         let named = func.loop_label.take();
         func.emit("block");
         func.labels.push(Label::Break);
@@ -594,6 +594,7 @@ impl<'a> Compiler<'a> {
         func.labels.pop();
         func.emit("end");
         let reads = func.loops.pop().expect("pushed above");
+        self.spec.assigned_later.extend(reads.assigned_later().map(|n| (func.name.clone(), n.clone())));
         self.hoist_string_reads(func, reads);
         func.narrow = before;
         Ok(())

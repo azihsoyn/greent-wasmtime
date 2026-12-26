@@ -1,0 +1,5 @@
+{ n: 1 } { n: 2, key: 'z' }
+1 2 false 3
+x undefined true 8
+4
+2

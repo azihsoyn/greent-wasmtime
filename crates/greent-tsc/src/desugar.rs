@@ -180,6 +180,11 @@ fn shown_call(c: &ast::CallExpr) -> Option<ast::TsKeywordTypeKind> {
             (ast::Expr::Ident(o), _) if &*o.sym == "Math" => Some(K::TsNumberKeyword),
             (ast::Expr::Ident(o), "now") if matches!(&*o.sym, "Date" | "performance") => Some(K::TsNumberKeyword),
             (_, "toUpperCase" | "toLowerCase" | "toFixed") => Some(K::TsStringKeyword),
+            // `reduce(f, 0)`
+            (_, "reduce" | "reduceRight") if c.type_args.is_none() && c.args.len() == 2 => match shown_type(&c.args[1].expr) {
+                Some(ast::TsType::TsKeywordType(k)) => Some(k.kind),
+                _ => None,
+            },
             _ => None,
         },
         _ => None,

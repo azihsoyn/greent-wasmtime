@@ -1,0 +1,1 @@
+function* none(): Generator<number> {} try { none().reduce((a, b) => a + b); } catch (e) { console.log((e as Error).name); } console.log([5, 6].values().reduce((a, b, i) => a * b + i), new Set(["a", "b"]).values().reduce((a, b) => a + b));

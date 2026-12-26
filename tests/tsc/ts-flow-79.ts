@@ -1,0 +1,1 @@
+type A = [string, number]; type B = [number, ...A, boolean]; const b: B = [1, "x", 2, true]; console.log(b); type C<T extends unknown[]> = [...T, string]; const c: C<[number]> = [1, "z"], d: C<[]> = ["q"]; console.log(c, d);

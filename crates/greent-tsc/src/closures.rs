@@ -216,7 +216,15 @@ impl<'a> Compiler<'a> {
                 ast::TsFnParam::Ident(b) => b,
                 ast::TsFnParam::Rest(r) => {
                     let Some(t) = &r.type_ann else { return self.err(r.span, "a parameter needs a type") };
-                    let ty = self.ty(&t.type_ann)?;
+                    let mut ty = self.ty(&t.type_ann)?;
+                    // `(...args: never[]) => void` is any function.
+                    let elem = match super::strip_ts(&t.type_ann) {
+                        ast::TsType::TsArrayType(a) => Some(super::strip_ts(&a.elem_type)),
+                        _ => None,
+                    };
+                    if matches!(elem, Some(ast::TsType::TsKeywordType(k)) if k.kind == ast::TsKeywordTypeKind::TsNeverKeyword) {
+                        ty = self.array(self.unknown());
+                    }
                     // `...args: [A, B]` are two parameters.
                     if let Ty::Obj(c) = ty {
                         if self.is_tuple(c) {
@@ -801,6 +809,10 @@ impl<'a> Compiler<'a> {
             }
         }
         caps.sort_by(|a, b| a.0.cmp(&b.0));
+        for (_, cell, _, _) in &caps {
+            func.captures.insert(cell.clone());
+            func.loops.iter_mut().for_each(|l| l.captures.push(cell.clone()));
+        }
         let mut this_local = "$this".to_string();
         let this = match (used.this, matches!(e, ast::Expr::Arrow(_)), func.this) {
             (true, true, Some(c)) => Some(c),
@@ -846,7 +858,7 @@ impl<'a> Compiler<'a> {
                 } else {
                     inner.code.push_str(&format!("local.get $envc\nstruct.get $C{n} {k}\nlocal.set {cell}\n"));
                 }
-                inner.narrow.extend(this_.captured_narrowing(func, outer, &cell));
+                inner.narrow.extend(this_.captured_narrowing(func, cname, outer, &cell));
                 // Nothing assigns one that is not in a cell.
                 inner.scopes[0].insert(cname.clone(), (cell, *ty, b.map_or(Slot::Param(usize::MAX), Slot::Boxed)));
             }

@@ -960,7 +960,15 @@ impl<'a> Compiler<'a> {
     /// place to go on from are skipped.
     pub(super) fn stmts(&mut self, func: &mut Func, stmts: &[ast::Stmt]) -> R<()> {
         let last = if func.resume.is_some() { stmts.iter().rposition(|s| suspends(s) > 0) } else { None };
-        let Some(last) = last else { return stmts.iter().try_for_each(|s| self.stmt(func, s)) };
+        let Some(last) = last else {
+            for s in stmts {
+                self.stmt(func, s)?;
+                if func.dead {
+                    break;
+                }
+            }
+            return Ok(());
+        };
         let mut open = false;
         for (i, s) in stmts.iter().enumerate() {
             let n = if i < last { suspends(s) } else { 0 };
@@ -1106,7 +1114,9 @@ impl<'a> Compiler<'a> {
         let ast::Expr::Lit(ast::Lit::Str(name)) = &*c.args[0].expr else { unreachable!("made by `Body::learned`") };
         let name = name.value.to_string_lossy().into_owned();
         let known = self.guess(&name);
-        let ty = match self.expr_hint(func, &c.args[1].expr, known)? {
+        // One with other fields than those before is a type of its own.
+        let hint = known.filter(|k| self.in_javascript || self.same_names(&c.args[1].expr, *k));
+        let ty = match self.expr_hint(func, &c.args[1].expr, hint)? {
             Ty::Int => {
                 func.emit("f64.convert_i32_s");
                 Ty::Num
@@ -1127,6 +1137,29 @@ impl<'a> Compiler<'a> {
             self.learned_type(&name, all);
         }
         Ok(ty)
+    }
+
+    /// Whether `e` can be an `ty` by the names of its fields, if it is an
+    /// object literal and `ty` an object type.
+    fn same_names(&self, e: &ast::Expr, ty: Ty) -> bool {
+        let (ast::Expr::Object(o), Ty::Obj(c)) = (super::strip(e), ty) else { return true };
+        if self.classes[c].object.is_none() || self.record_value(ty).is_some() {
+            return true;
+        }
+        let names: Option<Vec<String>> = o
+            .props
+            .iter()
+            .map(|p| match p {
+                ast::PropOrSpread::Prop(p) => match &**p {
+                    ast::Prop::Shorthand(i) => Some(i.sym.to_string()),
+                    ast::Prop::KeyValue(kv) => super::objects::prop_name(&kv.key),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        let Some(names) = names else { return true };
+        names.iter().all(|n| self.field(c, n).is_some()) && self.classes[c].fields.iter().all(|f| names.contains(&f.0) || self.takes_undefined(f.1))
     }
 
     pub(super) fn learned_type(&mut self, name: &str, ty: Ty) {

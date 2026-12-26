@@ -88,10 +88,22 @@ impl VisitMut for Setters {
         }
     }
 
-    // `Promise.try(f, x)` as `(async () => f(x))()`.
+    // `Promise.try(f, x)` as `(async () => f(x))()`, and `Iterator.from(x)` as
+    // `x[Symbol.iterator]()`.
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
         e.visit_mut_children_with(self);
         let ast::Expr::Call(c) = e else { return };
+        if super::is_member(&c.callee, "Iterator", "from") {
+            if let [ast::ExprOrSpread { spread: None, expr }] = &c.args[..] {
+                let symbol = ast::Expr::Ident(ast::Ident::new_no_ctxt("Symbol".into(), c.span));
+                let key = ast::MemberExpr { span: c.span, obj: Box::new(symbol), prop: ast::MemberProp::Ident(ast::IdentName::new("iterator".into(), c.span)) };
+                let prop = ast::MemberProp::Computed(ast::ComputedPropName { span: c.span, expr: Box::new(ast::Expr::Member(key)) });
+                let of = Box::new(ast::Expr::Paren(ast::ParenExpr { span: expr.span(), expr: expr.clone() }));
+                c.callee = ast::Callee::Expr(Box::new(ast::Expr::Member(ast::MemberExpr { span: c.span, obj: of, prop })));
+                c.args.clear();
+            }
+            return;
+        }
         if !super::is_member(&c.callee, "Promise", "try") || c.args.first().is_none_or(|a| a.spread.is_some()) {
             return;
         }
