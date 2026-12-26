@@ -978,7 +978,7 @@ impl<'a> Compiler<'a> {
             out.push_str(promises::SLEEP);
         }
         if self.threaded() {
-            (types, out) = threads::share(&types, &out, self.spec.library.contains("__go"));
+            (types, out) = threads::share(&types, &out, self.spec.library.contains("__go"), ["__go", "__here"].iter().any(|f| self.spec.library.contains(*f)) && self.workers == 0);
         }
         let mut out = format!("(module\n{types}{out}");
         if STRING_BASE as usize + self.strings.len() > STRING_LIMIT as usize {

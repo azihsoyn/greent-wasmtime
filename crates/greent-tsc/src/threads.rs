@@ -22,6 +22,71 @@ const RUNTIME: &str = "
 ;; from 65536 on, 256 to 511 what threads that wait for a `Mutex` wait on. Of the main thread's block also: 208 the first
 ;; free block, 216 how many were made, 220 a lock for these and for
 ;; `__sharedState`.
+;;
+;; To find out that no thread can go on, 776 of the main thread's block counts
+;; the other threads, and 772 those of all that wait without an end. The one
+;; that wakes another also takes it out of 772, so if all are in there, nothing
+;; is left that could wake one. 768 is the lock of these two, 512 to 767 counts
+;; who waits at each word from 256 on, and 232 of each block is the word that
+;; its thread waits on, or 0.
+(global $rt_stuck (mut i32) (i32.const 0))
+;; Counts this thread as one more that waits; 0 if all do. With the lock.
+(func $rt_idle (result i32)
+  (i32.store (i32.const 772) (i32.add (i32.load (i32.const 772)) (i32.const 1)))
+  (global.set $rt_stuck (i32.and (i32.const DETECT) (i32.gt_s (i32.load (i32.const 772)) (i32.load (i32.const 776)))))
+  (i32.eqz (global.get $rt_stuck)))
+;; Takes the thread with the block `$b` out again, if it still waits on `$p`.
+(func $rt_busy (param $b i32) (param $p i32)
+  (if (i32.ne (i32.atomic.load offset=232 (local.get $b)) (local.get $p)) (then (return)))
+  (call $rt_lock (i32.const 768))
+  (if (i32.eq (i32.atomic.load offset=232 (local.get $b)) (local.get $p))
+    (then
+      (i32.atomic.store offset=232 (local.get $b) (i32.const 0))
+      (i32.store (i32.const 772) (i32.sub (i32.load (i32.const 772)) (i32.const 1)))))
+  (call $rt_unlock (i32.const 768)))
+;; Until word `$p` of this thread's block is not 0, or `$ms` milliseconds.
+(func $rt_wait_on (param $p i32) (param $ms f64) (local $go i32)
+  (if (f64.lt (local.get $ms) (f64.const inf))
+    (then
+      (drop (memory.atomic.wait32 (local.get $p) (i32.const 0) (i64.trunc_sat_f64_s (f64.ceil (f64.mul (local.get $ms) (f64.const 1000000))))))
+      (return)))
+  (call $rt_lock (i32.const 768))
+  ;; Before the word is read: who sets it looks here after that.
+  (i32.atomic.store offset=232 (global.get $rt_mem) (local.get $p))
+  (if (i32.atomic.load (local.get $p))
+    (then (i32.atomic.store offset=232 (global.get $rt_mem) (i32.const 0)))
+    (else (local.set $go (call $rt_idle))))
+  (call $rt_unlock (i32.const 768))
+  (if (local.get $go)
+    (then
+      (drop (memory.atomic.wait32 (local.get $p) (i32.const 0) (i64.const -1)))
+      (call $rt_busy (global.get $rt_mem) (local.get $p)))))
+;; Until the word `$p` from 256 on is not `$v`.
+(func $rt_park (param $p i32) (param $v i32) (local $go i32)
+  (call $rt_lock (i32.const 768))
+  (if (i32.eq (i32.atomic.load (local.get $p)) (local.get $v))
+    (then
+      (i32.store offset=256 (local.get $p) (i32.add (i32.load offset=256 (local.get $p)) (i32.const 1)))
+      (local.set $go (call $rt_idle))))
+  (call $rt_unlock (i32.const 768))
+  ;; The notify of the `$rt_unpark` before can come late and end this wait. The
+  ;; word only changes when one takes this thread out of the count.
+  (if (local.get $go)
+    (then (loop $again
+      (drop (memory.atomic.wait32 (local.get $p) (local.get $v) (i64.const -1)))
+      (br_if $again (i32.eq (i32.atomic.load (local.get $p)) (local.get $v)))))))
+(func $rt_start (result i32) (local $id i32)
+  (drop (i32.atomic.rmw.add (i32.const 776) (i32.const 1)))
+  (local.set $id (call $rt_spawn (i32.const 0)))
+  (if (i32.lt_s (local.get $id) (i32.const 0)) (then (drop (i32.atomic.rmw.sub (i32.const 776) (i32.const 1)))))
+  (local.get $id))
+;; Whether all others wait when this thread ends.
+(func $rt_last (result i32)
+  (call $rt_lock (i32.const 768))
+  (drop (i32.atomic.rmw.sub (i32.const 776) (i32.const 1)))
+  (global.set $rt_stuck (i32.and (i32.const DETECT) (i32.gt_s (i32.load (i32.const 772)) (i32.load (i32.const 776)))))
+  (call $rt_unlock (i32.const 768))
+  (global.get $rt_stuck))
 (global $rt_mem (mut i32) (i32.const 0))
 (func $rt_lock (param $p i32)
   (if (i32.eqz (i32.atomic.rmw.cmpxchg (local.get $p) (i32.const 0) (i32.const 1))) (then (return)))
@@ -33,7 +98,11 @@ const RUNTIME: &str = "
   (if (i32.eq (i32.atomic.rmw.xchg (local.get $p) (i32.const 0)) (i32.const 2))
     (then (drop (memory.atomic.notify (local.get $p) (i32.const 1))))))
 (func $rt_unpark (param $p i32)
+  (call $rt_lock (i32.const 768))
   (drop (i32.atomic.rmw.add (local.get $p) (i32.const 1)))
+  (i32.store (i32.const 772) (i32.sub (i32.load (i32.const 772)) (i32.load offset=256 (local.get $p))))
+  (i32.store offset=256 (local.get $p) (i32.const 0))
+  (call $rt_unlock (i32.const 768))
   (drop (memory.atomic.notify (local.get $p) (i32.const -1))))
 (global $rt_depth (mut i32) (i32.const 0))
 (func $rt_alone
@@ -44,12 +113,12 @@ const RUNTIME: &str = "
   (if (i32.eqz (global.get $rt_depth)) (then (call $rt_unlock (i32.const 224)))))
 (func $rt_wake (param $p i32)
   (i32.atomic.store (local.get $p) (i32.const 1))
+  (call $rt_busy (i32.and (local.get $p) (i32.const -8192)) (local.get $p))
   (drop (memory.atomic.notify (local.get $p) (i32.const 1))))
 ;; Until something is posted to this thread, or `$ms` milliseconds.
 (func $rt_wait (param $ms f64)
   (call $rt_flush)
-  (drop (memory.atomic.wait32 (i32.add (global.get $rt_mem) (i32.const 204)) (i32.const 0)
-    (i64.trunc_sat_f64_s (f64.ceil (f64.mul (local.get $ms) (f64.const 1000000)))))))
+  (call $rt_wait_on (i32.add (global.get $rt_mem) (i32.const 204)) (local.get $ms)))
 (func $rt_enter (local $b i32) (local $pages i32)
   (call $rt_lock (i32.const 220))
   (local.set $b (i32.load (i32.const 208)))
@@ -64,6 +133,7 @@ const RUNTIME: &str = "
         (if (i32.lt_s (memory.grow (local.get $pages)) (i32.const 0)) (then unreachable))))))
   (call $rt_unlock (i32.const 220))
   (i32.atomic.store offset=204 (local.get $b) (i32.const 0))
+  (i32.atomic.store offset=232 (local.get $b) (i32.const 0))
   (global.set $rt_mem (local.get $b))
   (global.set $rt_pos (i32.add (local.get $b) (i32.const 1024))))
 (func $rt_leave
@@ -97,7 +167,11 @@ impl<'a> Compiler<'a> {
             // Whether something was posted since it was last asked.
             "__posted" => ("i32.const 0\ni32.atomic.rmw.xchg", Ty::Bool),
             "__block" => ("global.get $rt_mem", Ty::Int),
-            "__start" => ("i32.const 0\ncall $rt_spawn", Ty::Int),
+            "__start" => ("call $rt_start", Ty::Int),
+            // Whether no thread can go on, found when this one was to wait
+            // or ended.
+            "__stuck" => ("global.get $rt_stuck", Ty::Bool),
+            "__last" => ("call $rt_last", Ty::Bool),
             // `state[0]` of a lock: 0 free, 1 held, 2 held and waited for.
             "__cas0" => {
                 let of = self.expr(func, &c.args[0].expr)?;
@@ -145,16 +219,15 @@ impl<'a> Compiler<'a> {
             "__waitFor" => {
                 self.impure(func);
                 self.operand32(func, &c.args[0].expr)?;
-                func.emit("i32.const 0");
                 let ty = self.expr(func, &c.args[1].expr)?;
                 self.coerce(func, c.span, Ty::Num, ty)?;
-                func.emit("f64.const 1000000\nf64.mul\nf64.ceil\ni64.trunc_sat_f64_s\nmemory.atomic.wait32\ndrop");
+                func.emit("call $rt_wait_on");
                 return Ok(Some(Ty::Void));
             }
             // A word of the memory that threads wait on: its value, a wait
             // while it has that value, and another value for it.
             "__seen" => ("i32.atomic.load", Ty::Int),
-            "__park" => ("i64.const -1\nmemory.atomic.wait32\ndrop", Ty::Void),
+            "__park" => ("call $rt_park", Ty::Void),
             "__unpark" => ("call $rt_unpark", Ty::Void),
             // The memory that the modules of Node use, for one thread.
             "__enter" if self.threaded() => ("call $rt_alone", Ty::Void),
@@ -194,6 +267,7 @@ impl<'a> Compiler<'a> {
         }
         self.library_function(&mut func, Span::default(), "__threadMain")?;
         self.effect(&mut func, &super::promises::run(Span::default()))?;
+        self.library_function(&mut func, Span::default(), "__threadLeft")?;
         func.emit("call $rt_leave");
         Ok(func)
     }
@@ -250,8 +324,9 @@ fn share_types(types: &str) -> String {
 }
 
 /// The module of `types` and `body` (imports first) with threads. `all`:
-/// whether they share the program's variables, as `go` needs.
-pub(super) fn share(types: &str, body: &str, all: bool) -> (String, String) {
+/// whether they share the program's variables, as `go` needs. `detect`:
+/// whether it is an error if all threads wait. A worker may wait for ever.
+pub(super) fn share(types: &str, body: &str, all: bool, detect: bool) -> (String, String) {
     let mut body = body.replace("(memory (export \"memory\") 1)", "(export \"memory\" (memory 0))");
     // Scratch and output are in the thread's own block.
     while let Some(i) = body.find(PLACE) {
@@ -298,7 +373,7 @@ pub(super) fn share(types: &str, body: &str, all: bool) -> (String, String) {
         }
     }
     let mut body = lines;
-    body.push_str(RUNTIME);
+    body.push_str(&RUNTIME.replace("DETECT", if detect { "1" } else { "0" }));
     body.insert_str(0, "(import \"env\" \"memory\" (memory 1 65536 shared))\n(import \"wasi\" \"thread-spawn\" (func $rt_spawn (param i32) (result i32)))\n");
     let abstracts = |text: &str| {
         let text = keyword(text, "anyref", "(ref null (shared any))");

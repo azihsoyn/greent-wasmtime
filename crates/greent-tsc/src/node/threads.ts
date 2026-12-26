@@ -21,6 +21,7 @@ export class Mutex {
       const seen = __seen(at);
       if (__swap0(state, 2) === 0) return;
       __park(at, seen);
+      if (__stuck()) __deadlocked();
     }
   }
 

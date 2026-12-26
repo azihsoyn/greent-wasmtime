@@ -4223,6 +4223,7 @@ class __Loop {
     }
     if (this.waiting <= 0) return false;
     __sleep(next - this.now);
+    //%o if (__stuck()) __deadlocked();
     const now = performance.now();
     this.now = now < next ? next : now;
     return true;
@@ -4298,6 +4299,16 @@ function __threadMain(): void {
   const job = __sharedState.starting.pop();
   __unlock(220);
   if (job !== undefined) job();
+}
+// When a thread has nothing left to do.
+function __threadLeft(): void {
+  //%o if (__last()) __deadlocked();
+}
+
+// Ends the program when every thread waits for another.
+function __deadlocked(): void {
+  console.error("Error: deadlock: all threads wait");
+  __wasi_proc_exit(1);
 }
 
 function __go<T>(f: () => T | Promise<T>): Promise<T> {
@@ -4900,6 +4911,7 @@ function __Atomics_wait(a: Int32Array, i: number, x: number, ms: number = Infini
   const end = performance.now() + (ms !== ms ? Infinity : Math.max(ms, 0));
   while (true) {
     __waitFor(me.block + 228, end - performance.now());
+    //%o if (__stuck()) __deadlocked();
     __lock(220);
     const woken = me.woken, late = !woken && performance.now() >= end;
     if (late) __sharedStateOfWaits.splice(__sharedStateOfWaits.indexOf(me), 1);

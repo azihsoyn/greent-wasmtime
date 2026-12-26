@@ -141,6 +141,7 @@ for await (const v of ch) console.log(v);
 - `lock()` of a `Mutex` stops the green thread until it has the lock. An atomic instruction on a GC array tells whether it is free; only waiting uses words of linear memory (64 of them, used by all mutexes).
 - What the `f` of `m.run(f)` does after an `await` runs without the lock.
 - An object gets the number that a `Map` finds it by when it is first used as a key. If several threads do that at once, an atomic instruction keeps the number of the first, and all use that. `Symbol.for` gives all threads the same symbol: its table is shared and has a lock.
+- If all threads wait for channels, locks or `Atomics.notify` (a deadlock), the program ends with `Error: deadlock: all threads wait` and code 1. The threads that wait without an end are counted, and the one that wakes another takes it out of the count. So if all are in it, no thread is left that could wake one. A program with a `Worker` is not checked, because a worker that waits for messages keeps a program of Node running too.
 - `send` and `recv` of a `Channel` give Promises. Values are not copied. A round trip between two threads takes 1.1–1.6 µs.
 - `finally` in an async function keeps the exception in an object. A shared struct cannot hold an `exnref`, so a program with threads keeps the thrown value itself and throws it again.
 - In greent, `ref.test (shared eq)` of a shared `i31` wrongly gives 0, so `===` compares booleans apart.
@@ -161,7 +162,6 @@ for await (const v of ch) console.log(v);
 Not there yet:
 
 - `Atomics` on anything but an `Int32Array` (a `BigInt64Array`, or a view of a buffer that was first used with elements of another size), and `Atomics.waitAsync`.
-- Finding out that all threads wait for channels or locks (a deadlock): the program does not end.
 - `greent:threads` in the file of a `Worker`, and options such as `eval` and `stdout`.
 
 ## What is left

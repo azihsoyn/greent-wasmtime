@@ -1657,3 +1657,25 @@ fn threads_agree_on_keys_and_symbols() {
     run("thread-identity");
     run_file("js-thread-symbols", "mjs");
 }
+
+/// Programs in which every thread waits for another end with an error: a
+/// channel that nobody sends to, two channels, two locks, a thread that never
+/// gives its result, and a lock taken twice.
+#[test]
+fn deadlocks_end_the_program() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tsc/deadlock");
+    for n in 1..=5 {
+        let file = dir.join(format!("{n}.ts"));
+        let out = Command::new(env!("CARGO_BIN_EXE_greent")).arg(&file).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && err.contains("deadlock: all threads wait"), "{n}: {err}");
+    }
+}
+
+/// Many locks and channels that are no deadlock.
+#[test]
+fn waiting_threads_are_no_deadlock() {
+    for _ in 0..5 {
+        run("thread-waits");
+    }
+}
