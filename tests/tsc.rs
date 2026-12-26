@@ -1928,3 +1928,12 @@ fn ts_more_matches_node() {
         run(&format!("ts-more-{name}"));
     }
 }
+
+/// Functions that extend the class they are given, with types.
+#[test]
+fn ts_mixins_match_node() {
+    run("ts-mixins");
+    run("ts-mixins-parents");
+    run("ts-mixins-names");
+    run_file("js-mixins-names", "js");
+}

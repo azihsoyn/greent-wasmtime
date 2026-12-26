@@ -1,0 +1,1 @@
+type Constructor<T = {}> = new (...args: any[]) => T; class User { name: string; constructor(name: string, n = 1) { this.name = name + n; } hi() { return `hi ${this.name}`; } } function Named<TBase extends Constructor>(Base: TBase) { return class Named extends Base { l = "x"; }; } class Admin extends Named(User) { k = 2; } console.log(new Admin("z").l);

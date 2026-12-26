@@ -358,7 +358,7 @@ impl Joiner<'_> {
             self.formats_json.set(true);
         }
         let javascript = super::untyped::is_javascript(name);
-        let text = (javascript && source.contains("extends")).then(|| source.clone());
+        let text = (name != "library.ts" && !name.starts_with("node:") && source.contains("extends")).then(|| source.clone());
         let fm = self.cm.new_source_file(Lrc::new(FileName::Custom(name.into())), source);
         let mut parser = Parser::new(Syntax::Typescript(TsSyntax::default()), StringInput::from(&*fm), None);
         let module = parser.parse_module();
@@ -366,6 +366,21 @@ impl Joiner<'_> {
             return self.err(e.span(), e.kind().msg());
         }
         let mut module = module.or_else(|e| self.err(e.span(), e.kind().msg()))?;
+        if let Some(text) = text {
+            let mut again = || {
+                let fm = self.cm.new_source_file(Lrc::new(FileName::Custom(name.into())), text.clone());
+                if javascript {
+                    self.javascript.borrow_mut().push(Span::new(fm.start_pos, fm.end_pos));
+                }
+                let module = Parser::new(Syntax::Typescript(TsSyntax::default()), StringInput::from(&*fm), None).parse_module().ok()?;
+                Some((module, fm.start_pos))
+            };
+            let names = super::mixins::expand(&mut module, fm.start_pos, &mut again);
+            if !javascript && !names.is_empty() {
+                super::mixins::typed(&mut module, &names);
+            }
+            self.lifted.borrow_mut().extend(names);
+        }
         if !javascript {
             let (spaces, names) = super::namespaces::flatten(&mut module).or_else(|(span, why)| self.err(span, why))?;
             self.spaces.borrow_mut().extend(spaces);
@@ -382,16 +397,6 @@ impl Joiner<'_> {
                 super::setters::typed(&mut module);
                 super::deletes::copies(&mut module);
             }
-        }
-        if let Some(text) = text {
-            let mut again = || {
-                let fm = self.cm.new_source_file(Lrc::new(FileName::Custom(name.into())), text.clone());
-                self.javascript.borrow_mut().push(Span::new(fm.start_pos, fm.end_pos));
-                let module = Parser::new(Syntax::Typescript(TsSyntax::default()), StringInput::from(&*fm), None).parse_module().ok()?;
-                Some((module, fm.start_pos))
-            };
-            let names = super::mixins::expand(&mut module, fm.start_pos, &mut again);
-            self.lifted.borrow_mut().extend(names);
         }
         if name != "library.ts" && !name.starts_with("node:") {
             super::compiled::called(&mut module);

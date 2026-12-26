@@ -1,4 +1,4 @@
-//! Functions that extend the class they are given, in JavaScript:
+//! Functions that extend the class they are given:
 //! `const M = (B) => class extends B { ... }`. A class must be known when
 //! compiling, so `M(A)` becomes a class of its own before the statement that
 //! it is in, and `M` goes away. The body is taken from the file parsed again,
@@ -119,6 +119,16 @@ impl Visit for Others<'_> {
     fn visit_ident(&mut self, i: &ast::Ident) {
         if self.mixins.contains_key(&*i.sym) {
             *self.left.entry(i.sym.to_string()).or_default() += 1;
+        }
+    }
+    fn visit_class_expr(&mut self, c: &ast::ClassExpr) {
+        // In `const M = (B) => class M extends B { .. }`, the name in the class
+        // is the class.
+        let own = c.ident.as_ref().map(|i| i.sym.to_string()).filter(|n| self.mixins.contains_key(n));
+        let before = own.as_ref().map(|n| self.left.get(n).copied().unwrap_or(0));
+        c.visit_children_with(self);
+        if let (Some(n), Some(before)) = (own, before) {
+            self.left.insert(n, before);
         }
     }
     fn visit_expr(&mut self, e: &ast::Expr) {
@@ -317,6 +327,128 @@ pub(super) fn forward(files: &mut [Vec<ast::Stmt>]) {
             }
         }
     }
+}
+
+/// What is left to do in TypeScript, for the classes with these names:
+/// `const M = mix(A)` is a name for one of them, and `constructor(...args:
+/// any[]) { super(...args); }` takes what the parent takes, with its types.
+pub(super) fn typed(module: &mut ast::Module, names: &[(String, String)]) {
+    let made = |n: &str| names.iter().any(|(new, _)| new == n);
+    let mut same = Vec::new();
+    module.body.retain(|i| {
+        let Some(ast::Decl::Var(v)) = decl(i) else { return true };
+        let (ast::VarDeclKind::Const, [d]) = (v.kind, &v.decls[..]) else { return true };
+        let (ast::Pat::Ident(b), Some(ast::Expr::Ident(c))) = (&d.name, d.init.as_deref().map(bare)) else { return true };
+        if !made(&c.sym) || b.type_ann.is_some() {
+            return true;
+        }
+        same.push((b.id.sym.to_string(), c.sym.to_string()));
+        false
+    });
+    for (name, class) in &same {
+        module.visit_mut_with(&mut Global(name, class));
+    }
+    type Constructor = Option<Vec<ast::ParamOrTsParamProp>>;
+    let mut known: HashMap<String, (Option<String>, Constructor)> = HashMap::new();
+    for i in &mut module.body {
+        let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Class(c))) = i else { continue };
+        let name = c.ident.sym.to_string();
+        let parent = c.class.super_class.as_ref().and_then(|p| p.as_ident()).map(|p| p.sym.to_string());
+        // What the parent takes; it is declared before.
+        let mut above = parent.clone();
+        let mut given: Constructor = Some(Vec::new());
+        while let Some((next, own)) = above.as_ref().and_then(|p| known.get(p)) {
+            if own.is_some() {
+                given = own.clone();
+                break;
+            }
+            above = next.clone();
+        }
+        if above.is_some() && !above.as_ref().is_some_and(|a| known.contains_key(a)) {
+            given = None;
+        }
+        if made(&name) {
+            c.class.body.retain_mut(|m| if let ast::ClassMember::Constructor(k) = m { !passes_on(k, given.as_deref()) } else { true });
+        }
+        let own = c.class.body.iter().find_map(|m| if let ast::ClassMember::Constructor(k) = m { Some(k.params.clone()) } else { None });
+        known.insert(name, (parent, own));
+    }
+}
+
+/// The type of a parameter with this default, if it is plain to see.
+fn of_default(e: &ast::Expr) -> Option<ast::TsType> {
+    let kind = match bare(e) {
+        ast::Expr::Lit(ast::Lit::Num(_)) => ast::TsKeywordTypeKind::TsNumberKeyword,
+        ast::Expr::Unary(u) if u.op == ast::UnaryOp::Minus && matches!(&*u.arg, ast::Expr::Lit(ast::Lit::Num(_))) => ast::TsKeywordTypeKind::TsNumberKeyword,
+        ast::Expr::Lit(ast::Lit::Str(_)) | ast::Expr::Tpl(_) => ast::TsKeywordTypeKind::TsStringKeyword,
+        ast::Expr::Lit(ast::Lit::Bool(_)) => ast::TsKeywordTypeKind::TsBooleanKeyword,
+        _ => return None,
+    };
+    Some(ast::TsType::TsKeywordType(ast::TsKeywordType { span: swc_common::DUMMY_SP, kind }))
+}
+
+/// Gives `constructor(...args: any[])` the parameters of the parent, `given`,
+/// if it only passes `args` on. Whether it does nothing else.
+fn passes_on(k: &mut ast::Constructor, given: Option<&[ast::ParamOrTsParamProp]>) -> bool {
+    let [ast::ParamOrTsParamProp::Param(ast::Param { pat: ast::Pat::Rest(r), .. })] = &k.params[..] else { return false };
+    let place = r.span;
+    let (Some(args), Some(body)) = (r.arg.as_ident().map(|a| a.id.sym.clone()), &mut k.body) else { return false };
+    let is_call = |s: &ast::Stmt| matches!(s, ast::Stmt::Expr(e) if matches!(&*e.expr, ast::Expr::Call(c) if matches!(c.callee, ast::Callee::Super(_))
+        && matches!(&c.args[..], [a] if a.spread.is_some() && matches!(&*a.expr, ast::Expr::Ident(i) if i.sym == args))));
+    let Some(at) = body.stmts.iter().position(is_call) else { return false };
+    if body.stmts.len() == 1 {
+        return true;
+    }
+    let Some(given) = given else { return false };
+    // Each needs a place of its own.
+    if given.len() as u32 > place.hi.0 - place.lo.0 {
+        return false;
+    }
+    let (mut params, mut passed) = (Vec::new(), Vec::new());
+    for (i, p) in given.iter().enumerate() {
+        let mut pat = match p {
+            ast::ParamOrTsParamProp::Param(p) => p.pat.clone(),
+            ast::ParamOrTsParamProp::TsParamProp(p) => match &p.param {
+                ast::TsParamPropParam::Ident(b) => ast::Pat::Ident(b.clone()),
+                ast::TsParamPropParam::Assign(a) => ast::Pat::Assign(a.clone()),
+            },
+        };
+        // A default is the parent's to give.
+        if let ast::Pat::Assign(a) = pat {
+            pat = *a.left;
+            if let ast::Pat::Ident(b) = &mut pat {
+                b.id.optional = true;
+                if b.type_ann.is_none() {
+                    let Some(ty) = of_default(&a.right) else { return false };
+                    b.type_ann = Some(Box::new(ast::TsTypeAnn { span: place, type_ann: Box::new(ty) }));
+                }
+            }
+        }
+        let span = Span::new(BytePos(place.lo.0 + i as u32), place.hi);
+        let id = || ast::Ident::new_no_ctxt(format!("{args}%{i}").into(), span);
+        let spread = match &mut pat {
+            ast::Pat::Ident(b) => {
+                let optional = b.id.optional;
+                b.id = id();
+                b.id.optional = optional;
+                None
+            }
+            ast::Pat::Rest(r) => {
+                *r.arg = ast::Pat::Ident(id().into());
+                Some(span)
+            }
+            _ => return false,
+        };
+        params.push(ast::ParamOrTsParamProp::Param(ast::Param { span, decorators: Vec::new(), pat }));
+        passed.push(ast::ExprOrSpread { spread, expr: Box::new(ast::Expr::Ident(id())) });
+    }
+    k.params = params;
+    if let ast::Stmt::Expr(e) = &mut body.stmts[at] {
+        if let ast::Expr::Call(c) = &mut *e.expr {
+            c.args = passed;
+        }
+    }
+    false
 }
 
 /// Makes the classes. Gives their names, and what the program calls them.
