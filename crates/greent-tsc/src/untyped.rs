@@ -139,66 +139,84 @@ fn surely(c: &ast::Class) -> HashSet<String> {
 /// The names that the files store in errors that they made or caught, as in
 /// `const e = new Error("x"); e.code = 1`: every error gets such a field.
 pub(super) fn on_errors(files: &[Vec<ast::Stmt>]) -> Vec<String> {
-    #[derive(Default)]
-    struct Errors {
-        held: HashSet<String>,
-        stored: Vec<(String, String)>,
+    let found = errors(files);
+    let names = found.stored.into_iter().filter(|(of, x)| found.held.contains(of) && !OF_ERRORS.contains(&&**x));
+    names.map(|(_, x)| x).collect::<std::collections::BTreeSet<_>>().into_iter().collect()
+}
+
+/// What errors have.
+const OF_ERRORS: [&str; 4] = ["name", "message", "stack", "cause"];
+
+/// Whether the files make or catch errors that a variable holds.
+fn held_errors(files: &[Vec<ast::Stmt>]) -> bool {
+    !errors(files).held.is_empty()
+}
+
+/// The variables that hold errors, and what is stored in which variable.
+#[derive(Default)]
+struct Errors {
+    held: HashSet<String>,
+    stored: Vec<(String, String)>,
+}
+
+/// `new Error(...)`, or that of a class with such a name.
+fn makes_error(e: &ast::Expr) -> bool {
+    let f = match e {
+        ast::Expr::New(n) => &n.callee,
+        ast::Expr::Call(ast::CallExpr { callee: ast::Callee::Expr(f), .. }) => f,
+        _ => return false,
+    };
+    matches!(&**f, ast::Expr::Ident(i) if i.sym.ends_with("Error"))
+}
+
+impl Visit for Errors {
+    fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
+        if let (ast::Pat::Ident(i), Some(true)) = (&d.name, d.init.as_deref().map(makes_error)) {
+            self.held.insert(i.id.sym.to_string());
+        }
+        d.visit_children_with(self);
     }
-    fn made(e: &ast::Expr) -> bool {
-        let f = match e {
-            ast::Expr::New(n) => &n.callee,
-            ast::Expr::Call(ast::CallExpr { callee: ast::Callee::Expr(f), .. }) => f,
-            _ => return false,
-        };
-        matches!(&**f, ast::Expr::Ident(i) if i.sym.ends_with("Error"))
+    // The parameter in what `compiled::error_with` makes.
+    fn visit_binding_ident(&mut self, i: &ast::BindingIdent) {
+        if i.id.sym.starts_with("%error") {
+            self.held.insert(i.id.sym.to_string());
+        }
     }
-    impl Visit for Errors {
-        fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
-            if let (ast::Pat::Ident(i), Some(true)) = (&d.name, d.init.as_deref().map(made)) {
-                self.held.insert(i.id.sym.to_string());
-            }
-            d.visit_children_with(self);
+    fn visit_catch_clause(&mut self, c: &ast::CatchClause) {
+        if let Some(ast::Pat::Ident(i)) = &c.param {
+            self.held.insert(i.id.sym.to_string());
         }
-        // The parameter in what `compiled::error_with` makes.
-        fn visit_binding_ident(&mut self, i: &ast::BindingIdent) {
-            if i.id.sym.starts_with("%error") {
-                self.held.insert(i.id.sym.to_string());
-            }
-        }
-        fn visit_catch_clause(&mut self, c: &ast::CatchClause) {
-            if let Some(ast::Pat::Ident(i)) = &c.param {
-                self.held.insert(i.id.sym.to_string());
-            }
-            c.visit_children_with(self);
-        }
-        fn visit_call_expr(&mut self, c: &ast::CallExpr) {
-            if let ([x, k, _], true) = (&c.args[..], super::is_member(&c.callee, "Object", "defineProperty")) {
-                if let (ast::Expr::Ident(o), ast::Expr::Lit(ast::Lit::Str(k))) = (&*x.expr, &*k.expr) {
-                    let k = k.value.to_string_lossy().into_owned();
-                    if ast::Ident::verify_symbol(&k).is_ok() {
-                        self.stored.push((o.sym.to_string(), k));
-                    }
+        c.visit_children_with(self);
+    }
+    fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        if let ([x, k, _], true) = (&c.args[..], super::is_member(&c.callee, "Object", "defineProperty")) {
+            if let (ast::Expr::Ident(o), ast::Expr::Lit(ast::Lit::Str(k))) = (&*x.expr, &*k.expr) {
+                let k = k.value.to_string_lossy().into_owned();
+                if ast::Ident::verify_symbol(&k).is_ok() {
+                    self.stored.push((o.sym.to_string(), k));
                 }
             }
-            c.visit_children_with(self);
         }
-        fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
-            match &a.left {
-                ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i)) if made(&a.right) => _ = self.held.insert(i.id.sym.to_string()),
-                ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) => {
-                    if let (ast::Expr::Ident(o), ast::MemberProp::Ident(p)) = (&*m.obj, &m.prop) {
-                        self.stored.push((o.sym.to_string(), p.sym.to_string()));
-                    }
-                }
-                _ => {}
-            }
-            a.visit_children_with(self);
-        }
+        c.visit_children_with(self);
     }
+    fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+        match &a.left {
+            ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i)) if makes_error(&a.right) => _ = self.held.insert(i.id.sym.to_string()),
+            ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) => {
+                if let (ast::Expr::Ident(o), ast::MemberProp::Ident(p)) = (&*m.obj, &m.prop) {
+                    self.stored.push((o.sym.to_string(), p.sym.to_string()));
+                }
+            }
+            _ => {}
+        }
+        a.visit_children_with(self);
+    }
+}
+
+fn errors(files: &[Vec<ast::Stmt>]) -> Errors {
     let mut found = Errors::default();
     files.iter().for_each(|f| f.visit_with(&mut found));
-    let names = found.stored.into_iter().filter(|(of, x)| found.held.contains(of) && !matches!(x.as_str(), "name" | "message" | "stack" | "cause"));
-    names.map(|(_, x)| x).collect::<std::collections::BTreeSet<_>>().into_iter().collect()
+    found
 }
 
 /// Takes the fields `names` out of the classes of errors in `body`, which have
@@ -262,6 +280,8 @@ pub(super) struct Added {
     pub(super) reflects: bool,
     /// Whether functions that are values get properties.
     pub(super) in_functions: bool,
+    /// Names that are stored in what can be an error.
+    pub(super) on_errors: Vec<String>,
     /// New functions, with the names that they show.
     pub(super) names: Vec<(String, String)>,
 }
@@ -278,7 +298,7 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut super::grown::Puts));
     super::by_name::rewrite(files, &super::undeclared::declared(files));
     super::prototypes::classes_of_all(files);
-    let mut new_fields = super::protos::forwarded(files);
+    let mut new_fields: Vec<_> = super::protos::forwarded(files).into_iter().collect();
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut super::prototypes::OnThis::default()));
     super::own_methods::rewrite(files);
     super::makers::rewrite(files);
@@ -294,14 +314,19 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     let mut plainer = Plainer { declared: super::undeclared::declared(files), own: own.0, extended: extended.0, this: super::this::take(files) };
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut plainer));
     let mut by_name = HashSet::new();
+    let mut unowned = std::collections::BTreeSet::new();
     let infer = loop {
-        let i = infer::infer(files, outside, &by_name, &new_fields);
-        if i.stored_by_name.is_subset(&by_name) && i.onto.is_subset(&new_fields) {
+        let mut i = infer::infer(files, outside, &by_name, &new_fields);
+        if i.stored_by_name.is_subset(&by_name) && i.onto.iter().all(|n| new_fields.contains(n)) {
             break i;
         }
+        unowned.append(&mut i.unowned);
+        let onto = std::mem::take(&mut i.onto);
+        i.add_onto(&mut new_fields, onto);
         by_name.extend(i.stored_by_name);
-        new_fields.extend(i.onto);
     };
+    unowned.extend(infer.unowned.iter().cloned());
+    let on_errors = if held_errors(files) { unowned.into_iter().filter(|x| ast::Ident::verify_symbol(x).is_ok() && !OF_ERRORS.contains(&&**x)).collect() } else { Vec::new() };
     let top = files.iter().flatten().filter_map(|s| match s {
         ast::Stmt::Decl(ast::Decl::Class(c)) => Some(c.ident.sym.to_string()),
         _ => None,
@@ -339,7 +364,7 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     if !super::undeclared::declared(files).contains("Object") {
         files.iter_mut().for_each(|f| f.visit_mut_with(&mut ObjectProto));
     }
-    Added { taken: plainer.this.at, by_name: types.infer.by_name, on_values: types.infer.on_values, reflects, in_functions: in_functions || types.infer.in_functions, names }
+    Added { taken: plainer.this.at, by_name: types.infer.by_name, on_values: types.infer.on_values, reflects, in_functions: in_functions || types.infer.in_functions, on_errors, names }
 }
 
 /// `Object.prototype` where nothing else knew what to do with it.

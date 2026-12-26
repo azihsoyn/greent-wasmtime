@@ -252,6 +252,8 @@ struct Joiner<'a> {
     /// The names of the classes that were declared in functions, and their
     /// own ones.
     lifted: std::cell::RefCell<Vec<(String, String)>>,
+    /// Names that JavaScript stores in what can be an error.
+    on_errors: std::cell::RefCell<Vec<String>>,
     functions: std::cell::RefCell<super::names::Functions>,
     /// The files that `new Worker` starts.
     workers: Vec<PathBuf>,
@@ -310,7 +312,7 @@ type Special = (HashSet<PathBuf>, std::rc::Rc<std::cell::RefCell<HashSet<PathBuf
 /// those that run when a function requires them. If that fails, there can be
 /// more of them.
 fn join_files(cm: &Lrc<SourceMap>, filename: &str, source: String, load: Load, (whole, more): Special, (lazy, later): Special) -> R<Joined> {
-    let mut j = Joiner { whole, more, lazy, later, cm, load, files: Vec::new(), ids: HashMap::new(), of: 0, formats_json: Default::default(), bigints: Default::default(), javascript: Default::default(), lifted: Default::default(), functions: Default::default(), workers: Vec::new() };
+    let mut j = Joiner { whole, more, lazy, later, cm, load, files: Vec::new(), ids: HashMap::new(), of: 0, formats_json: Default::default(), bigints: Default::default(), javascript: Default::default(), lifted: Default::default(), functions: Default::default(), on_errors: Default::default(), workers: Vec::new() };
     let main = normal(Path::new(filename));
     let mut roots = vec![j.add(&main, filename, source.clone())?];
     while let Some(path) = j.workers.get(j.of).cloned() {
@@ -920,7 +922,8 @@ impl Joiner<'_> {
             let stmts = module.body.into_iter().filter_map(|i| if let ast::ModuleItem::Stmt(s) = i { Some(s) } else { None });
             scripts[0].splice(0..0, stmts);
         }
-        let super::untyped::Added { taken, by_name, on_values, reflects, in_functions, mut names } = super::untyped::add_types(scripts, outside);
+        let super::untyped::Added { taken, by_name, on_values, reflects, in_functions, on_errors, mut names } = super::untyped::add_types(scripts, outside);
+        self.on_errors.replace(on_errors);
         names.extend(looked.read.iter().map(|n| (format!("{METHOD}{n}"), n.clone())));
         if !taken.is_empty() {
             let mut functions = self.functions.borrow_mut();
@@ -1202,6 +1205,11 @@ impl Joiner<'_> {
         }
         if self.bigints.borrow().any {
             library_text = super::bigint::library(&library_text, &self.bigints.borrow());
+        }
+        for x in self.on_errors.take() {
+            if !on_errors.contains(&x) {
+                on_errors.push(x);
+            }
         }
         if !on_errors.is_empty() {
             super::untyped::from_error(&mut body, &mut on_errors);

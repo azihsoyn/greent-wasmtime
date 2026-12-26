@@ -1716,3 +1716,9 @@ fn commonjs_namespaces_match_node() {
 fn commonjs_bundles_match_node() {
     run_file("commonjs/bundle/main", "js");
 }
+
+/// Properties that are stored in objects whose classes do not have them.
+#[test]
+fn js_added_fields_match_node() {
+    run_file("js-added-fields", "js");
+}

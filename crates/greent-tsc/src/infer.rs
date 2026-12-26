@@ -136,7 +136,9 @@ pub(super) struct Infer {
     /// Classes in whose instances names are stored that are not known here.
     pub(super) stored_by_name: HashSet<String>,
     /// Fields that are only stored from outside, with their classes.
-    pub(super) onto: BTreeSet<(String, String)>,
+    pub(super) onto: Vec<(String, String)>,
+    /// Names that no class has and that are stored in what can be anything.
+    pub(super) unowned: BTreeSet<String>,
     /// Whether anything stores a property in what can be a function.
     pub(super) in_functions: bool,
     params: HashMap<u32, Vec<Param>>,
@@ -176,7 +178,7 @@ pub(super) struct Infer {
 /// names differ. `outside` are the names that files of TypeScript use, if
 /// the program has any: what they do with values is not looked at.
 /// `grown` are classes with a table that `grown.rs` does not find itself.
-pub(super) fn infer(files: &[Vec<ast::Stmt>], outside: Option<&HashSet<String>>, grown: &HashSet<String>, onto: &BTreeSet<(String, String)>) -> Infer {
+pub(super) fn infer(files: &[Vec<ast::Stmt>], outside: Option<&HashSet<String>>, grown: &HashSet<String>, onto: &[(String, String)]) -> Infer {
     let mut i = Infer { open: outside.is_some(), tables: super::grown::grown(files, grown).all, bigints: super::bigint::named(files), ..Infer::default() };
     files.iter().for_each(|f| f.visit_with(&mut Collect(&mut i)));
     for c in 0..i.classes.len() {
@@ -1001,7 +1003,13 @@ impl Infer {
         if *of == Set::default() {
             return;
         }
-        for c in of.classes().collect::<Vec<_>>() {
+        let mut all: BTreeSet<usize> = of.classes().chain(of.lost.iter().copied()).collect();
+        if of.bits & ANY != 0 && !OF_ALL.contains(&x) && !self.classes.iter().any(|k| k.fields.contains(x) || k.setters.contains_key(x)) {
+            // No class has it, so any whose instances can be anywhere gets it.
+            all.extend(&self.loose_classes);
+            self.unowned.insert(x.to_string());
+        }
+        for c in all {
             let line = self.line(c);
             let known = |k: &usize| {
                 let k = &self.classes[*k];
@@ -1009,7 +1017,10 @@ impl Infer {
             };
             let below = (0..self.classes.len()).any(|k| self.classes[k].fields.contains(x) && self.line(k).contains(&c));
             if !self.is_shape(c) && !below && !line.iter().any(known) {
-                self.onto.insert((self.classes[c].name.clone(), x.to_string()));
+                let new = (self.classes[c].name.clone(), x.to_string());
+                if !self.onto.contains(&new) {
+                    self.onto.push(new);
+                }
             }
         }
         self.escape(&v);
@@ -1029,6 +1040,21 @@ impl Infer {
                 self.pass(f, &[v.clone()], false);
             }
         }
+    }
+
+    /// Adds `new` to the fields that `all` has, but none that a class has from
+    /// another one.
+    pub(super) fn add_onto(&self, all: &mut Vec<(String, String)>, new: Vec<(String, String)>) {
+        for n in new {
+            if !all.contains(&n) {
+                all.push(n);
+            }
+        }
+        let known: HashSet<(String, String)> = all.iter().cloned().collect();
+        all.retain(|(c, x)| {
+            let Some(&c) = self.class_named.get(c) else { return true };
+            !self.line(c).into_iter().any(|p| p != c && known.contains(&(self.classes[p].name.clone(), x.clone())))
+        });
     }
 
     /// Whether it is nothing but objects that are dictionaries, or not there.
