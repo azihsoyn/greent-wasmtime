@@ -144,10 +144,14 @@ enum From {
     Name(usize, String),
     /// All of another file.
     Namespace(usize),
+    /// A declaration of another file, whether it exports it or not.
+    Decl(usize, String),
 }
 
 #[derive(Default)]
 struct File {
+    /// Stands for a `namespace` of another file (`namespaces.rs`).
+    space: bool,
     /// 0 for the program, or 1 more than the number of the `Worker` file it
     /// is for: each has its own copy of what it imports.
     of: usize,
@@ -252,6 +256,8 @@ struct Joiner<'a> {
     /// The names of the classes that were declared in functions, and their
     /// own ones.
     lifted: std::cell::RefCell<Vec<(String, String)>>,
+    /// The namespaces of the file that `parse` has just read.
+    spaces: std::cell::RefCell<Vec<super::namespaces::Space>>,
     /// Names that JavaScript stores in what can be an error.
     on_errors: std::cell::RefCell<Vec<String>>,
     functions: std::cell::RefCell<super::names::Functions>,
@@ -312,7 +318,7 @@ type Special = (HashSet<PathBuf>, std::rc::Rc<std::cell::RefCell<HashSet<PathBuf
 /// those that run when a function requires them. If that fails, there can be
 /// more of them.
 fn join_files(cm: &Lrc<SourceMap>, filename: &str, source: String, load: Load, (whole, more): Special, (lazy, later): Special) -> R<Joined> {
-    let mut j = Joiner { whole, more, lazy, later, cm, load, files: Vec::new(), ids: HashMap::new(), of: 0, formats_json: Default::default(), bigints: Default::default(), javascript: Default::default(), lifted: Default::default(), functions: Default::default(), on_errors: Default::default(), workers: Vec::new() };
+    let mut j = Joiner { whole, more, lazy, later, cm, load, files: Vec::new(), ids: HashMap::new(), of: 0, formats_json: Default::default(), bigints: Default::default(), javascript: Default::default(), lifted: Default::default(), spaces: Default::default(), functions: Default::default(), on_errors: Default::default(), workers: Vec::new() };
     let main = normal(Path::new(filename));
     let mut roots = vec![j.add(&main, filename, source.clone())?];
     while let Some(path) = j.workers.get(j.of).cloned() {
@@ -360,6 +366,11 @@ impl Joiner<'_> {
             return self.err(e.span(), e.kind().msg());
         }
         let mut module = module.or_else(|e| self.err(e.span(), e.kind().msg()))?;
+        if !javascript {
+            let (spaces, names) = super::namespaces::flatten(&mut module).or_else(|(span, why)| self.err(span, why))?;
+            self.spaces.borrow_mut().extend(spaces);
+            self.lifted.borrow_mut().extend(names);
+        }
         if let Some(text) = text {
             let mut again = || {
                 let fm = self.cm.new_source_file(Lrc::new(FileName::Custom(name.into())), text.clone());
@@ -417,6 +428,7 @@ impl Joiner<'_> {
         self.ids.insert((self.of, path.to_path_buf()), id);
         let uses_crypto = source.contains("crypto") && !name.starts_with("node:");
         let mut module = self.parse(name, source)?;
+        let spaces = self.spaces.take();
         if uses_crypto {
             global_crypto(&mut module);
         }
@@ -442,6 +454,7 @@ impl Joiner<'_> {
         // The functions that run files, by where the imports are.
         let mut loads: HashMap<u32, String> = HashMap::new();
         let mut file = File { of: self.of, commonjs, quiet: made.as_ref().is_some_and(|m| m.quiet), built_in: name.starts_with("node:"), javascript: super::untyped::is_javascript(name), ..File::default() };
+        self.add_spaces(id, &mut file, spaces)?;
         // Jobs come before those of `process.nextTick` after the program, but
         // not in a file without `import` and `export`.
         let jobs_first = id == 0 && !commonjs && module.body.iter().any(|i| matches!(i, ast::ModuleItem::ModuleDecl(_)));
@@ -659,6 +672,26 @@ impl Joiner<'_> {
         Ok(id)
     }
 
+    /// The `namespace`s of file `id`, each as what a file of its own exports.
+    fn add_spaces(&mut self, id: usize, file: &mut File, spaces: Vec<super::namespaces::Space>) -> R<()> {
+        let first = self.files.len();
+        let at: HashMap<String, usize> = spaces.iter().enumerate().map(|(i, s)| (s.name.clone(), first + i)).collect();
+        for s in spaces {
+            let mut own = File { space: true, of: self.of, ..File::default() };
+            for (name, new) in s.members {
+                let from = at.get(&new).map_or_else(|| From::Decl(id, new.clone()), |f| From::Namespace(*f));
+                own.exports.insert(name, Source { from, span: s.span });
+            }
+            self.files.push(own);
+            let f = at[&s.name];
+            if s.exported {
+                self.export(file, s.span, s.name.clone(), From::Namespace(f))?;
+            }
+            file.imports.insert(s.name, Source { from: From::Namespace(f), span: s.span });
+        }
+        Ok(())
+    }
+
     fn export(&self, file: &mut File, span: Span, name: String, from: From) -> R<()> {
         if file.exports.contains_key(&name) {
             return self.err(span, format!("`{name}` is exported twice"));
@@ -866,6 +899,7 @@ impl Joiner<'_> {
         let span = source.span;
         match &source.from {
             From::Namespace(f) => Ok(Entity::Namespace(*f)),
+            From::Decl(f, name) => Ok(Entity::Decl(*f, name.clone())),
             From::Name(f, name) => match self.exported(*f, name, span, seen)? {
                 Some(e) => Ok(e),
                 None => {
@@ -887,6 +921,9 @@ impl Joiner<'_> {
     fn check(&self) -> R<()> {
         for (id, file) in self.files.iter().enumerate() {
             for (name, source) in file.imports.iter().filter(|(n, _)| file.decls.contains(*n)) {
+                if matches!(source.from, From::Namespace(f) if self.files[f].space) {
+                    return self.err(source.span, format!("`{name}` is a namespace and something else, which is not supported yet"));
+                }
                 return self.err(source.span, format!("`{name}` is both imported and declared"));
             }
             for source in file.imports.values().chain(file.exports.values()) {
@@ -1761,6 +1798,7 @@ impl Locals {
             }
             ast::Stmt::Decl(ast::Decl::Fn(f)) => f.function.visit_with(self),
             ast::Stmt::Decl(ast::Decl::Class(c)) => c.class.visit_with(self),
+            ast::Stmt::Decl(d) => d.visit_children_with(self),
             s => s.visit_with(self),
         }
     }
@@ -1939,7 +1977,7 @@ impl Rename<'_> {
 
     fn member_assigned(&mut self, m: &ast::MemberExpr) {
         if let ast::Expr::Ident(ns) = &*m.obj {
-            if matches!(self.names.get(&*ns.sym), Some(Entity::Namespace(_))) {
+            if matches!(self.names.get(&*ns.sym), Some(Entity::Namespace(f)) if !self.joiner.files[*f].space) {
                 self.assigned(ns);
             }
         }
@@ -2065,6 +2103,15 @@ impl VisitMut for Rename<'_> {
             ast::SimpleAssignTarget::Ident(b) => self.assigned(&b.id),
             ast::SimpleAssignTarget::Member(m) => self.member_assigned(m),
             _ => {}
+        }
+        // `N.x = 1`, of a `namespace`.
+        if let ast::SimpleAssignTarget::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) = t {
+            if self.namespace(obj).is_some_and(|f| self.joiner.files[f].space) {
+                if let Some(i) = self.member(&obj.clone(), &p.clone()) {
+                    *t = ast::SimpleAssignTarget::Ident(i.into());
+                }
+                return;
+            }
         }
         t.visit_mut_children_with(self);
     }

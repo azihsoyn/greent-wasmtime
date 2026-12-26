@@ -1794,3 +1794,11 @@ fn number_text_matches_node() {
 fn type_maps_match_node() {
     run("type-maps");
 }
+
+/// `namespace N { ... }`, with several blocks, in another, and of another
+/// file. Node does not run these: the output is that of the program that Bun
+/// makes of it.
+#[test]
+fn namespaces_match_node() {
+    run("namespaces");
+}

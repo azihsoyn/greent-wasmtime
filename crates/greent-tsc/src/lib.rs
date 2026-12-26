@@ -68,6 +68,7 @@ mod lists;
 mod mixins;
 mod modules;
 mod names;
+mod namespaces;
 mod nested;
 mod narrow;
 mod numstr;
