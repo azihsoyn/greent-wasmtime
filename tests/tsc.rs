@@ -1892,3 +1892,16 @@ fn ts_symbol_methods_match_node() {
 fn ts_pick_omit_matches_node() {
     run("ts-pick-omit");
 }
+
+/// Rest parameters that are used as arrays, generic functions that capture
+/// variables, and static methods with a `this` type.
+#[test]
+fn ts_gaps_7_matches_node() {
+    run("ts-gaps-7");
+}
+
+/// `using` and `await using`.
+#[test]
+fn ts_using_matches_node() {
+    run("ts-using");
+}

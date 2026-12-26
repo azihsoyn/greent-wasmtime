@@ -173,6 +173,9 @@ impl Visit for OwnVars {
     fn visit_class(&mut self, _: &ast::Class) {}
 }
 
+/// The type of the rest parameter that `in_tuple` makes a tuple.
+const GIVEN: &str = "%Given";
+
 impl<'a> Compiler<'a> {
     /// The type of functions with this signature.
     pub(super) fn fn_type(&self, sig: Sig) -> Ty {
@@ -563,6 +566,22 @@ impl<'a> Compiler<'a> {
         (!spread.others).then_some(ast::Expr::Arrow(a))
     }
 
+    /// `(...a) => { log(a); f(...a); }`, where a function with two parameters
+    /// is expected: `a` is a tuple of what they take.
+    fn in_tuple(&self, e: &ast::Expr, f: usize) -> R<Option<(ast::Expr, Ty)>> {
+        let ast::Expr::Arrow(a) = e else { return Ok(None) };
+        let sig = self.sig_of(f);
+        let Some(ast::Pat::Rest(r)) = a.params.last().filter(|_| a.type_params.is_none() && !sig.rest) else { return Ok(None) };
+        let (Some(given), true, None) = (sig.params.get(a.params.len() - 1..), r.arg.is_ident(), &r.type_ann) else { return Ok(None) };
+        let tuple = self.tuple_of(r.span, given)?;
+        let mut a = a.clone();
+        let Some(ast::Pat::Rest(r)) = a.params.last_mut() else { unreachable!() };
+        let name = ast::TsEntityName::Ident(ast::Ident::new_no_ctxt(GIVEN.into(), r.span));
+        let of = ast::TsType::TsTypeRef(ast::TsTypeRef { span: r.span, type_name: name, type_params: None });
+        r.type_ann = Some(Box::new(ast::TsTypeAnn { span: r.span, type_ann: Box::new(of) }));
+        Ok(Some((ast::Expr::Arrow(a), tuple)))
+    }
+
     /// `(...a: [A, B]) => x` as `(a0: A, a1: B) => { const a: [A, B] = [a0, a1]; return x; }`.
     fn without_tuple(&self, e: &ast::Expr) -> R<Option<ast::Expr>> {
         let ast::Expr::Arrow(f) = e else { return Ok(None) };
@@ -607,6 +626,14 @@ impl<'a> Compiler<'a> {
         if let (Some(Ty::Fn(f)), false) = (hint, self.in_javascript) {
             if let Some(fixed) = self.passed_on(e, f) {
                 return self.closure(func, &fixed, hint);
+            }
+            if let Some((fixed, tuple)) = self.in_tuple(e, f)? {
+                let mut env = self.type_env.borrow().last().cloned().unwrap_or_default();
+                env.insert(GIVEN.into(), tuple);
+                self.type_env.borrow_mut().push(env);
+                let done = self.closure(func, &fixed, hint);
+                self.type_env.borrow_mut().pop();
+                return done;
             }
         }
         if let Some(Ty::Fn(f)) = hint {

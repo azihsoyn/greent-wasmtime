@@ -17,6 +17,10 @@ pub(super) const KEY: &str = "@@:";
 /// And those of `Symbol.for`.
 const FOR: &str = "@@:for:";
 
+/// The methods that `using` calls (`usings.rs`).
+const DISPOSE: &str = "@@:Symbol.dispose";
+const ASYNC_DISPOSE: &str = "@@:Symbol.asyncDispose";
+
 /// Whether `name` is the key of a symbol.
 pub(super) fn is_key(name: &str) -> bool {
     name.starts_with(KEY) || matches!(name, "@iterator" | "@asyncIterator")
@@ -87,7 +91,7 @@ impl VisitMut for Symbols {
     fn visit_mut_prop_name(&mut self, p: &mut ast::PropName) {
         if let ast::PropName::Computed(c) = p {
             // What the language does with the others is missing.
-            if let Some((_, name)) = known(&c.expr).filter(|k| k.0.starts_with(KEY) && !k.0.starts_with(FOR) && ![super::primitives::TO_PRIMITIVE, super::primitives::TAG].contains(&&*k.0)) {
+            if let Some((_, name)) = known(&c.expr).filter(|k| k.0.starts_with(KEY) && !k.0.starts_with(FOR) && ![super::primitives::TO_PRIMITIVE, super::primitives::TAG, DISPOSE, ASYNC_DISPOSE].contains(&&*k.0)) {
                 self.error.get_or_insert((c.span, format!("`{name}` is not supported yet")));
             }
             if let Some(k) = self.key(&c.expr) {
@@ -211,6 +215,16 @@ fn declares(m: &ast::Module) -> bool {
         }
     }
     names.contains("Symbol")
+}
+
+/// Replaces the symbols in the interfaces of the library, `Disposable` and
+/// `AsyncDisposable`.
+pub(super) fn interfaces(m: &mut ast::Module) {
+    for i in &mut m.body {
+        if let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::TsInterface(t))) = i {
+            t.visit_mut_with(&mut Symbols::default());
+        }
+    }
 }
 
 /// Replaces the symbols of a file.

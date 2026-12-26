@@ -371,6 +371,7 @@ impl Joiner<'_> {
             self.spaces.borrow_mut().extend(spaces);
             self.lifted.borrow_mut().extend(names);
             if name != "library.ts" && !name.starts_with("node:") {
+                module.visit_mut_with(&mut super::usings::Usings);
                 super::known::typeofs(&mut module);
                 super::templates::calls(&mut module);
                 super::generic_props::lift(&mut module);
@@ -414,6 +415,8 @@ impl Joiner<'_> {
             module.visit_mut_with(&mut *self.bigints.borrow_mut());
             super::intl::rewrite(&mut module);
             super::symbols::rewrite(&mut module).or_else(|(span, why)| self.err(span, why))?;
+        } else if name == "library.ts" {
+            super::symbols::interfaces(&mut module);
         }
         if javascript {
             module.visit_mut_with(&mut super::nested::Members);
@@ -1250,6 +1253,7 @@ impl Joiner<'_> {
                 }
             }
         }
+        super::static_this::rewrite(&mut body);
         super::ctors::types(&mut body);
         // A program without JavaScript: `typed` has done this for the others.
         if with_setters.is_empty() && !self.files.iter().any(|f| f.javascript) {
