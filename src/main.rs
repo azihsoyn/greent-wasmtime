@@ -423,7 +423,7 @@ fn lower_priority() {
 /// a program in TypeScript or JavaScript is compiled from it; if greent-tsc
 /// cannot do that, the module is QuickJS.
 fn read_guest(path: &str, options: &Options) -> wasmtime::Result<(Vec<u8>, Option<String>)> {
-    let read = |path: &str| std::fs::read(path).map_err(|e| wasmtime::Error::msg(format!("cannot read {path}: {e}")));
+    let read = |path: &str| greent_wasmtime::embed::read_file(path.as_ref()).map_err(|e| wasmtime::Error::msg(format!("cannot read {path}: {e}")));
     #[cfg(feature = "tsc")]
     if typed_ts::is_source(path) {
         let error = match typed_ts::compile(path, options.cache) {
@@ -436,6 +436,39 @@ fn read_guest(path: &str, options: &Options) -> wasmtime::Result<(Vec<u8>, Optio
     }
     let _ = options;
     Ok((read(path)?, None))
+}
+
+fn typed_source(path: &str) -> bool {
+    #[cfg(feature = "tsc")]
+    return typed_ts::is_source(path);
+    #[cfg(not(feature = "tsc"))]
+    return { let _ = path; false };
+}
+
+/// The program at `args.path`, and the file it is from as `read_guest` gives
+/// it. A component runs here and ends the process.
+fn compile_guest(args: &mut Args, options: &Options) -> wasmtime::Result<(Program, Option<String>)> {
+    let (source, from) = read_guest(&args.path, options)?;
+    args.wasi.args(from.iter().chain([&args.path]).chain(&args.rest).cloned());
+    #[cfg(feature = "components")]
+    {
+        // A binary is returned as it is; only text is parsed here.
+        let binary = wat::parse_bytes(&source)?;
+        if wasmparser::Parser::is_component(&binary) {
+            if args.tcplisten {
+                return Err(usage_error("--tcplisten is not supported for components"));
+            }
+            std::process::exit(component::run(&binary, &args.component)?);
+        }
+    }
+    #[cfg(not(feature = "components"))]
+    if wasmparser::Parser::is_component(&source) {
+        return Err(wasmtime::Error::msg("this greent was built without the `components` feature"));
+    }
+    if let Some(option) = args.component_only {
+        return Err(usage_error(format!("{option} is supported only for components")));
+    }
+    Ok((Program::new(options, &source)?, from))
 }
 
 fn main() -> wasmtime::Result<()> {
@@ -461,27 +494,19 @@ fn main() -> wasmtime::Result<()> {
     if let Some(n) = args.max_threads {
         options.tuning.max_threads = n;
     }
-    let (source, from) = read_guest(&args.path, &options)?;
-    args.wasi.args(from.iter().chain([&args.path]).chain(&args.rest).cloned());
-    #[cfg(feature = "components")]
-    {
-        // A binary is returned as it is; only text is parsed here.
-        let binary = wat::parse_bytes(&source)?;
-        if wasmparser::Parser::is_component(&binary) {
-            if args.tcplisten {
-                return Err(usage_error("--tcplisten is not supported for components"));
-            }
-            std::process::exit(component::run(&binary, &args.component)?);
+    #[cfg(unix)]
+    let known = (!typed_source(&args.path) && args.component_only.is_none())
+        .then(|| Program::from_file(&options, args.path.as_ref()))
+        .flatten();
+    #[cfg(not(unix))]
+    let known = None;
+    let (program, from) = match known {
+        Some(program) => {
+            args.wasi.args([&args.path].into_iter().chain(&args.rest).cloned());
+            (program, None)
         }
-    }
-    #[cfg(not(feature = "components"))]
-    if wasmparser::Parser::is_component(&source) {
-        return Err(wasmtime::Error::msg("this greent was built without the `components` feature"));
-    }
-    if let Some(option) = args.component_only {
-        return Err(usage_error(format!("{option} is supported only for components")));
-    }
-    let program = Program::new(&options, &source)?;
+        None => compile_guest(&mut args, &options)?,
+    };
     if program.tier_pending() {
         tier_up(from.as_ref().unwrap_or(&args.path));
     }

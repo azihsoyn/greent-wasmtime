@@ -556,14 +556,97 @@ struct CachedModule {
 }
 
 #[cfg(feature = "cache")]
+fn digest(wasm: &[u8]) -> [u8; 32] {
+    use sha2::Digest;
+    sha2::Sha256::digest(wasm).into()
+}
+
+/// A file changed less than this before it was read may change again within
+/// the resolution of its times, and is not remembered.
+#[cfg(all(feature = "cache", unix))]
+const FILE_SETTLED: Duration = Duration::from_secs(2);
+
+/// What identifies a file's content without reading it, as git takes it: the
+/// file, its size, and when its content and its inode last changed (a
+/// program cannot set the latter).
+#[cfg(all(feature = "cache", unix))]
+#[derive(PartialEq)]
+struct FileStamp([i64; 7]);
+
+#[cfg(all(feature = "cache", unix))]
+impl FileStamp {
+    fn of(m: &std::fs::Metadata) -> Option<FileStamp> {
+        use std::os::unix::fs::MetadataExt;
+        m.is_file().then(|| {
+            FileStamp([
+                m.dev() as i64,
+                m.ino() as i64,
+                m.size() as i64,
+                m.mtime(),
+                m.mtime_nsec(),
+                m.ctime(),
+                m.ctime_nsec(),
+            ])
+        })
+    }
+
+    fn settled(&self) -> bool {
+        let changed = Duration::from_secs(self.0[3].max(self.0[5]).max(0) as u64);
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .is_ok_and(|now| now > changed + FILE_SETTLED)
+    }
+
+    /// Where the digest of the file's content is kept.
+    fn path(&self) -> Option<std::path::PathBuf> {
+        let bytes: Vec<u8> = self.0.iter().flat_map(|n| n.to_le_bytes()).collect();
+        let name: String = digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+        Some(cache_dir()?.join(format!("{name}.file")))
+    }
+}
+
+/// Reads a guest from `path`, and remembers its digest for
+/// [`Program::from_file`].
+#[cfg(feature = "cache")]
+pub fn read_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut wasm = Vec::new();
+    #[cfg(unix)]
+    let before = file.metadata()?;
+    #[cfg(unix)]
+    wasm.reserve_exact(before.len() as usize);
+    file.read_to_end(&mut wasm)?;
+    #[cfg(unix)]
+    if let Some(stamp) = FileStamp::of(&before)
+        && stamp.settled()
+        && FileStamp::of(&file.metadata()?).as_ref() == Some(&stamp)
+        && let Some(record) = stamp.path()
+        && !record.exists()
+    {
+        // Best effort, and renamed in as in `CachedModule::write`.
+        let tmp = record.with_extension(format!("tmp{}", std::process::id()));
+        let _ = std::fs::create_dir_all(record.parent().unwrap())
+            .and_then(|()| std::fs::write(&tmp, digest(&wasm)))
+            .and_then(|()| std::fs::rename(&tmp, &record));
+    }
+    Ok(wasm)
+}
+
+#[cfg(feature = "cache")]
 impl CachedModule {
     fn find(wasm: &[u8], shared_structs: bool) -> Option<CachedModule> {
+        Self::of_digest(&digest(wasm), shared_structs)
+    }
+
+    /// As `find`, by the module's `digest`.
+    fn of_digest(digest: &[u8; 32], shared_structs: bool) -> Option<CachedModule> {
         use sha2::Digest;
         let dir = cache_dir()?;
         let mut key = sha2::Sha256::new();
         key.update(env!("GREENT_SOURCE_HASH"));
         key.update([u8::from(shared_structs)]);
-        key.update(wasm);
+        key.update(digest);
         let name: String = key.finalize().iter().map(|b| format!("{b:02x}")).collect();
         Some(CachedModule { dir, name })
     }
@@ -713,7 +796,7 @@ fn trim_cache(dir: &std::path::Path, limit: u64) {
         let module = modules.entry(key).or_insert((std::time::UNIX_EPOCH, 0, Vec::new()));
         match path.extension().and_then(|e| e.to_str()) {
             // `tsc`: a module compiled from TypeScript (`typed_ts.rs`).
-            Some("analysis" | "tsc") => module.0 = meta.modified().unwrap_or(std::time::UNIX_EPOCH),
+            Some("analysis" | "tsc" | "file") => module.0 = meta.modified().unwrap_or(std::time::UNIX_EPOCH),
             Some("cwasm" | "notier") => {}
             _ => continue,
         }
@@ -793,9 +876,11 @@ impl Program {
     #[cfg(feature = "compiler")]
     pub fn new(options: &Options, wasm: &[u8]) -> wasmtime::Result<Program> {
         #[cfg(feature = "cache")]
+        let digest = digest(wasm);
+        #[cfg(feature = "cache")]
         let tiered = if options.tier && options.cache && !options.llvm {
             let tiered = options.tiered();
-            let cached = CachedModule::find(wasm, tiered.shared_structs);
+            let cached = CachedModule::of_digest(&digest, tiered.shared_structs);
             if let Some(program) = cached.as_ref().and_then(|c| c.load(&tiered)) {
                 return Ok(program);
             }
@@ -805,7 +890,7 @@ impl Program {
         };
         let shared_structs = options.shared_structs && options.tuning.shared_instance;
         #[cfg(feature = "cache")]
-        let cached = if options.cache { CachedModule::find(wasm, shared_structs) } else { None };
+        let cached = if options.cache { CachedModule::of_digest(&digest, shared_structs) } else { None };
         #[cfg(feature = "cache")]
         let loaded = cached.as_ref().and_then(|c| c.load(options));
         #[cfg(not(feature = "cache"))]
@@ -831,6 +916,31 @@ impl Program {
             program.tier_pending = program.tierable && tiered.is_some_and(|c| c.tier_wanted());
         }
         Ok(program)
+    }
+
+    /// The program in the file, if the cache has its code and the file has
+    /// not changed since [`read_file`] read it: neither reads nor hashes the
+    /// file. Otherwise `None`, and [`new`](Self::new) is the way.
+    #[cfg(all(feature = "cache", unix))]
+    pub fn from_file(options: &Options, path: &std::path::Path) -> Option<Program> {
+        if !options.cache {
+            return None;
+        }
+        let record = FileStamp::of(&std::fs::metadata(path).ok()?)?.path()?;
+        let digest: [u8; 32] = std::fs::read(record).ok()?.try_into().ok()?;
+        let mut tiered = None;
+        if options.tier && !options.llvm {
+            let options = options.tiered();
+            let cached = CachedModule::of_digest(&digest, options.shared_structs)?;
+            if let Some(program) = cached.load(&options) {
+                return Some(program);
+            }
+            tiered = Some(cached);
+        }
+        let shared_structs = options.shared_structs && options.tuning.shared_instance;
+        let mut program = CachedModule::of_digest(&digest, shared_structs)?.load(options)?;
+        program.tier_pending = program.tierable && tiered.is_some_and(|c| c.tier_wanted());
+        Some(program)
     }
 
     /// Compiles `wasm` with LLVM into the cache, where [`new`](Self::new)
