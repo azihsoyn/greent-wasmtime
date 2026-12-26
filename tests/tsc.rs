@@ -2007,3 +2007,13 @@ fn ts_more_programs_match_node() {
         run(&format!("ts-more-{i}"));
     }
 }
+
+/// Observables, routers, containers with typed tokens, patches of JSON and
+/// more: classes of `any`, recursive types narrowed by functions, records
+/// returned as objects, and properties with symbols as names.
+#[test]
+fn ts_wide_programs_match_node() {
+    for i in 1..=24 {
+        run(&format!("ts-wide-{i}"));
+    }
+}

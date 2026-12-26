@@ -859,6 +859,12 @@ impl<'a> Compiler<'a> {
         // Of a `Map`, an array of its entries.
         if let ([x], true, None) = (c.args.as_slice(), super::is_member(&c.callee, "Object", "fromEntries"), func.binding("Object")) {
             let ty = self.aside(func, &x.expr)?.0;
+            // `[[1, "a"]]`: numbers become the names that they are written as.
+            let numbers = |k: usize| matches!(self.elem(k), Ty::Obj(c) if self.is_tuple(c) && matches!(self.field(c, "0"), Some((_, Ty::Num | Ty::Int))));
+            if matches!(ty, Ty::Arr(k) if numbers(k)) {
+                let ty = self.expr(func, &x.expr)?;
+                return self.library_call(func, c.span, "__fromNumbered", ty, Vec::new(), None).map(Some);
+            }
             if !matches!(ty, Ty::Arr(_)) && self.iterated(ty).is_some() {
                 let all = ast::ExprOrSpread { spread: Some(c.span), expr: x.expr.clone() };
                 let all = ast::Expr::Array(ast::ArrayLit { span: c.span, elems: vec![Some(all)] });

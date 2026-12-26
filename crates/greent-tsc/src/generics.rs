@@ -190,6 +190,19 @@ impl<'a> Compiler<'a> {
         self.class_instance(i, args)
     }
 
+    /// Class `c`, or `any` for a `Box<any>`: its instances differ from those
+    /// of `Box<number>`, which TypeScript takes as one. This is only for
+    /// programs that do not compile otherwise, as `any` is slower.
+    pub(super) fn or_any(&self, c: usize) -> Ty {
+        const LIBRARY: [&str; 7] = ["library.ts:", "reflect.ts:", "url.ts:", "buffer.ts:", "list.ts:", "bigint.ts:", "events.ts:"];
+        let any = matches!(&self.classes[c].generic, Some((g, args)) if self.classes[c].object.is_none() && !g.starts_with("__") && args.iter().any(|t| self.is_unknown(*t)));
+        if !any || LIBRARY.iter().any(|f| (self.at)(self.classes[c].decl.span).starts_with(f)) {
+            return Ty::Obj(c);
+        }
+        self.any_classes.1.set(true);
+        if self.any_classes.0 { self.unknown() } else { Ty::Obj(c) }
+    }
+
     /// The type arguments `given`, and the defaults of those left out.
     pub(super) fn with_defaults(&self, i: &ast::Ident, params: &Option<Box<ast::TsTypeParamDecl>>, given: &[Box<ast::TsType>]) -> R<Vec<Ty>> {
         let params = params.as_ref().map_or(&[][..], |p| &p.params[..]);
@@ -701,6 +714,9 @@ impl<'a> Compiler<'a> {
                         self.unify(of, got, tps, env);
                         self.widen(func, of, got, &pairs, env);
                     }
+                    // What it gives may need the types that the others gave,
+                    // as in `provide(token, () => ({ log: (s) => ... }))`.
+                    Err(_) if !self.in_javascript && tps.iter().all(|p| env.contains_key(p)) => {}
                     Err(e) => {
                         result = Err(e);
                         break;

@@ -2697,7 +2697,10 @@ class __Inspector {
       base = "[" + this.errorText(x) + "]";
     } else if (name !== "") open = name + " {";
     //%2 if (kind === 7 && __slotAt(x, 0) === "%call") base = this.value(__valueAt(x, 0), level);
-    //%t const tag = kind === 7 && base === "" ? __tagOf(x) : ""; if (tag !== "" && tag !== name) open = (name === "" || name === "__Record" ? "Object" : name) + " [" + tag + "] {";
+    //%3 const symbols: [string, unknown][] = kind === 7 && collection === "" && base === "" ? __symbolSlots(x) : [];
+    //%t let tag = kind === 7 && base === "" ? __tagOf(x) : "";
+    //%t //%3 if (symbols.some((p) => p[0] === "@@:Symbol.toStringTag")) tag = "";
+    //%t if (tag !== "" && tag !== name) open = (name === "" || name === "__Record" ? "Object" : name) + " [" + tag + "] {";
     const fields: number[] = [];
     if (kind === 7 && name !== "__Record" && name !== "Map" && name !== "Set")
       for (let i = 0; i < size; i++) {
@@ -2706,6 +2709,7 @@ class __Inspector {
       }
     //%g const table_ = __moreOf(x); let grown: [string, unknown][] = []; if (table_ !== undefined) grown = __pairs(table_);
     //%g for (let i = 0; i < grown.length; i++) if (__isIndex(grown[i][0])) pairs.push(grown[i]); else fields.push(-1 - i);
+    //%3 if (symbols.length === 0)
     if (kind === 7 && fields.length + pairs.length === 0 && (table === null || __valueAt(table, 4) === 0)) return base !== "" ? base : open + "}";
     if (level > this.most) return isArray ? "[Array]" : "[" + (name === "" || name === "__Record" ? "Object" : name) + "]";
     this.seen.push(x);
@@ -2738,6 +2742,7 @@ class __Inspector {
         const how = __accessorAt(x, i);
         out.push(this.key(__keyAt(x, i)) + ": " + (how === 0 ? this.value(__valueAt(x, i), level + 1) : how === 1 ? "[Getter]" : "[Getter/Setter]"));
       }
+      //%3 for (const p of symbols) out.push(__symbolText(p[0]) + ": " + this.value(p[1], level + 1));
     }
     this.indent -= 2;
     this.seen.pop();
@@ -3299,6 +3304,12 @@ function __pair<A, B>(a: A, b: B): [A, B] { return [a, b]; }
 function __Object_fromEntries<V>(entries: [string, V][]): Record<string, V> {
   const out: Record<string, V> = {};
   for (const [k, v] of entries) out[k] = v;
+  return out;
+}
+
+function __fromNumbered<V>(entries: [number, V][]): Record<string, V> {
+  const out: Record<string, V> = {};
+  for (const [k, v] of entries) out[String(k)] = v;
   return out;
 }
 
@@ -6311,7 +6322,8 @@ let __symbolCount = 0;
 const __sharedStateOfSymbols: Map<string, __Symbol> = new Map<string, __Symbol>();
 function __symbol(description: unknown, key?: string): __Symbol {
   // Two threads can read the same count.
-  const s = new __Symbol(key ?? "@@:" + ++__symbolCount + "." + Math.random(), description === undefined ? undefined : __text(description));
+  const text = description === undefined ? undefined : __text(description);
+  const s = new __Symbol(key ?? "@@:" + ++__symbolCount + "." + Math.random() + ":" + (text ?? ""), text);
   //%o __lock(220);
   //%e __sharedStateOfMade.set(s.__key, s);
   //%o __unlock(220);
@@ -6339,22 +6351,37 @@ function __symbolNamed(key: string): __Symbol {
   //%e if (made !== undefined) return made;
   return new __Symbol(key, undefined);
 }
+// The properties of `x` that have symbols as names, by the keys of those.
+function __symbolSlots(x: unknown): [string, unknown][] {
+  const out: [string, unknown][] = [];
+  if (__isRecord(x)) {
+    const r = x as Record<string, unknown>;
+    for (const k of r.__all()) if (__isSymbolKey(k)) out.push([k, r.__get(k)]);
+  } else if (__typeName(x) === "__Record") {
+    const map = __valueAt(x, 2), table = map === null ? null : __valueAt(map, 0), items = map === null ? __valueAt(x, 1) : __valueAt(map, 1);
+    const names = table === null ? __valueAt(x, 0) : __valueAt(table, 0), hashes = table === null ? null : __valueAt(table, 1);
+    for (let i = 0, n = __size(names); i < n; i++) {
+      const k = __valueAt(names, i), hash = table === null ? 0 : __valueAt(hashes, i);
+      if (typeof k === "string" && !(typeof hash === "number" && hash < 0) && __isSymbolKey(k)) out.push([k, __valueAt(items, i)]);
+    }
+  } else for (let i = 0, n = __size(x); i < n; i++) {
+    const k = __slotAt(x, i);
+    if (__isSymbolKey(k) && !(__optionalAt(x, i) && __valueAt(x, i) === undefined)) out.push([k, __valueAt(x, i)]);
+  }
+  return out;
+}
+// As `Symbol(name)`, for the key of a symbol.
+function __symbolText(key: string): string {
+  if (!key.startsWith("@@:")) return "Symbol(Symbol." + key.slice(1) + ")";
+  if (key.startsWith("@@:for:")) return "Symbol(" + key.slice(7) + ")";
+  if (key.startsWith("@@:Symbol.")) return "Symbol(" + key.slice(3) + ")";
+  return "Symbol(" + key.slice(key.indexOf(":", 3) + 1) + ")";
+}
 // The symbols that are names of properties of `x`.
 function __symbolsOf(x: unknown): any {
   const out: any[] = [];
   if (__kind(x) === 7) {
-    const keys: string[] = [];
-    if (__isRecord(x)) keys.push(...(x as Record<string, unknown>).__all());
-    else if (__typeName(x) === "__Record") {
-      const map = __valueAt(x, 2), table = map === null ? null : __valueAt(map, 0);
-      const names = table === null ? __valueAt(x, 0) : __valueAt(table, 0), hashes = table === null ? null : __valueAt(table, 1);
-      for (let i = 0, n = __size(names); i < n; i++) {
-        const k = __valueAt(names, i), hash = table === null ? 0 : __valueAt(hashes, i);
-        if (typeof k === "string" && !(typeof hash === "number" && hash < 0)) keys.push(k);
-      }
-    }
-    else for (let i = 0, n = __size(x); i < n; i++) keys.push(__slotAt(x, i));
-    for (const k of keys) if (k.startsWith("@@:")) out.push(k.startsWith("@@:for:") ? __symbolAt(k, k.slice(7)) : __symbolNamed(k));
+    for (const [k] of __symbolSlots(x)) if (k.startsWith("@@:")) out.push(k.startsWith("@@:for:") ? __symbolAt(k, k.slice(7)) : __symbolNamed(k));
   }
   return out;
 }

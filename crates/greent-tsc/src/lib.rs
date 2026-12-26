@@ -225,11 +225,25 @@ pub fn compile_to_wat(filename: &str, source: &str) -> Result<String, String> {
 /// As `compile_to_wat`, with `load` reading what it imports.
 pub fn compile_to_wat_with(filename: &str, source: &str, load: Load) -> Result<String, String> {
     let cm: Lrc<SourceMap> = Default::default();
+    cycles::everywhere(false);
     let joined = modules::join(&cm, filename, source.into(), load)?;
-    compile_module(&cm, &joined.module, &joined.needs).map_err(|e| joined.own_names(e))
+    let (any, recursive) = (Cell::new(false), cycles::everywhere(false));
+    let e = match compile_module(&cm, &joined.module, &joined.needs, (false, &any)) {
+        Ok(out) => return Ok(out),
+        Err(e) => joined.own_names(e),
+    };
+    if !any.get() && !recursive {
+        return Err(e);
+    }
+    // Types that TypeScript takes as one can differ here. The second time some
+    // of them are `any` (`or_any`) and `unknown` (`cycles.rs`).
+    cycles::everywhere(true);
+    let joined = modules::join(&cm, filename, source.into(), load);
+    cycles::everywhere(false);
+    joined.and_then(|j| compile_module(&cm, &j.module, &j.needs, (true, &any))).map_err(|_| e)
 }
 
-fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) -> R<String> {
+fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, any_classes: (bool, &Cell<bool>)) -> R<String> {
     let at = |span: Span| modules::position(cm, span);
     // Compile until the guesses about integers and side effects hold; they
     // only ever narrow, so this ends.
@@ -306,6 +320,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) 
             workers: 0,
             wanted: RefCell::new(BTreeSet::new()),
             untyped_fields: Vec::new(),
+            any_classes,
             relearn,
             top_vars: HashMap::new(),
             used_early: RefCell::new(BTreeSet::new()),
@@ -569,6 +584,8 @@ struct Compiler<'a> {
     /// Fields without a type, whose initializers are to be compiled to find
     /// it, and their classes.
     untyped_fields: Vec<(usize, String, &'a ast::Expr)>,
+    /// Whether a `Box<any>` is an `any`, and whether there is one (`or_any`).
+    any_classes: (bool, &'a Cell<bool>),
     /// Whether the last compile learned what an async function gives.
     relearn: bool,
     /// The top-level variables, and those that a closure used before they
@@ -2612,6 +2629,12 @@ impl<'a> Compiler<'a> {
             }
             E::TsSatisfies(a) => {
                 let want = self.ty(&a.type_ann)?;
+                // It has its own type if that can be told without the other.
+                if let (ast::Expr::Object(_), false, Some(_)) = (strip(&a.expr), self.in_javascript, self.record_value(want)) {
+                    if self.type_aside(func, &a.expr).is_ok() {
+                        return self.expr(func, &a.expr);
+                    }
+                }
                 let got = self.expr_hint(func, &a.expr, Some(want))?;
                 self.check(a.span, want, got)?;
                 Ok(got)

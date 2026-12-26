@@ -127,6 +127,115 @@ fn bound(name: &ast::Ident, f: &ast::Function, c: &ast::CallExpr) -> Option<ast:
     Some(call(ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(whole) }), c.args.clone(), span))
 }
 
+/// `return out as T`, where `out` is an object that the function made and
+/// gave to nothing else, as `return (0, out) as T`: nothing can tell a copy of
+/// it from itself.
+struct Made;
+
+/// `(0, out)`
+pub(super) fn is_last_use(s: &ast::SeqExpr) -> bool {
+    matches!(&s.exprs[..], [zero, out] if zero.is_lit() && out.is_ident())
+}
+
+impl Made {
+    fn body(stmts: &mut [ast::Stmt]) {
+        /// The variables that start as `{}`, and the names that are used for
+        /// more than their properties.
+        #[derive(Default)]
+        struct Names {
+            made: HashSet<String>,
+            others: HashSet<String>,
+        }
+        impl Visit for Names {
+            fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
+                if let (ast::Pat::Ident(i), Some(ast::Expr::Object(o))) = (&d.name, d.init.as_deref().map(super::strip)) {
+                    if o.props.is_empty() && self.made.insert(i.id.sym.to_string()) {
+                        return;
+                    }
+                }
+                d.visit_children_with(self);
+            }
+            fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
+                if !m.obj.is_ident() {
+                    m.obj.visit_with(self);
+                }
+                m.prop.visit_with(self);
+            }
+            // What the method gets as `this` could be kept.
+            fn visit_callee(&mut self, c: &ast::Callee) {
+                match c {
+                    ast::Callee::Expr(e) => match &**e {
+                        ast::Expr::Member(m) => m.visit_children_with(self),
+                        e => e.visit_with(self),
+                    },
+                    c => c.visit_children_with(self),
+                }
+            }
+            fn visit_return_stmt(&mut self, r: &ast::ReturnStmt) {
+                if !matches!(r.arg.as_deref(), Some(ast::Expr::TsAs(a)) if a.expr.is_ident()) {
+                    r.visit_children_with(self);
+                }
+            }
+            // It could be used after the function returned.
+            fn visit_function(&mut self, f: &ast::Function) {
+                f.visit_children_with(&mut All(&mut self.others));
+            }
+            fn visit_arrow_expr(&mut self, f: &ast::ArrowExpr) {
+                f.visit_children_with(&mut All(&mut self.others));
+            }
+            fn visit_class(&mut self, c: &ast::Class) {
+                c.visit_children_with(&mut All(&mut self.others));
+            }
+            fn visit_ident(&mut self, i: &ast::Ident) {
+                self.others.insert(i.sym.to_string());
+            }
+        }
+        struct All<'a>(&'a mut HashSet<String>);
+        impl Visit for All<'_> {
+            fn visit_ident(&mut self, i: &ast::Ident) {
+                self.0.insert(i.sym.to_string());
+            }
+        }
+        struct Returns(HashSet<String>);
+        impl VisitMut for Returns {
+            fn visit_mut_return_stmt(&mut self, r: &mut ast::ReturnStmt) {
+                let Some(ast::Expr::TsAs(a)) = r.arg.as_deref_mut() else { return };
+                if matches!(&*a.expr, ast::Expr::Ident(i) if self.0.contains(&*i.sym)) {
+                    let span = a.expr.span();
+                    let zero = Box::new(super::library::number(0.0, span));
+                    let seq = ast::SeqExpr { span, exprs: vec![zero, a.expr.clone()] };
+                    a.expr = Box::new(ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(ast::Expr::Seq(seq)) }));
+                }
+            }
+            fn visit_mut_function(&mut self, _: &mut ast::Function) {}
+            fn visit_mut_arrow_expr(&mut self, _: &mut ast::ArrowExpr) {}
+            fn visit_mut_class(&mut self, _: &mut ast::Class) {}
+        }
+        let mut names = Names::default();
+        stmts.iter().for_each(|s| s.visit_with(&mut names));
+        names.made.retain(|n| !names.others.contains(n));
+        if !names.made.is_empty() {
+            let mut returns = Returns(names.made);
+            stmts.iter_mut().for_each(|s| s.visit_mut_with(&mut returns));
+        }
+    }
+}
+
+impl VisitMut for Made {
+    fn visit_mut_function(&mut self, f: &mut ast::Function) {
+        f.visit_mut_children_with(self);
+        if let Some(b) = &mut f.body {
+            Made::body(&mut b.stmts);
+        }
+    }
+    fn visit_mut_arrow_expr(&mut self, f: &mut ast::ArrowExpr) {
+        f.visit_mut_children_with(self);
+        if let ast::ArrowFunctionBody::FunctionBody(b) = &mut *f.body {
+            Made::body(&mut b.stmts);
+        }
+    }
+}
+
 struct Calls(HashMap<String, ast::Function>);
 
 impl VisitMut for Calls {
@@ -283,6 +392,7 @@ impl VisitMut for Classes {
 }
 
 pub(super) fn rewrite(m: &mut ast::Module) {
+    m.visit_mut_with(&mut Made);
     let mut classes = Classes::default();
     m.visit_with(&mut classes);
     m.visit_mut_with(&mut classes);

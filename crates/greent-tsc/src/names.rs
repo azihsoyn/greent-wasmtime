@@ -110,3 +110,35 @@ impl Visit for Functions {
         f.visit_children_with(self);
     }
 }
+
+/// Names the functions that are stored under symbols, once the keys of those
+/// are known (`symbols.rs`).
+pub(super) struct UnderSymbols<'a>(pub(super) &'a mut Functions);
+
+/// `[iterator]`, for the key of a symbol.
+fn of_symbol(key: &ast::PropName) -> Option<String> {
+    let ast::PropName::Ident(i) = key else { return None };
+    let name = Some(super::symbols::description(&i.sym)).filter(|_| super::symbols::is_key(&i.sym))?;
+    Some(if name.is_empty() { name } else { format!("[{name}]") })
+}
+
+impl Visit for UnderSymbols<'_> {
+    fn visit_prop(&mut self, p: &ast::Prop) {
+        match p {
+            ast::Prop::KeyValue(kv) => of_symbol(&kv.key).iter().for_each(|n| self.0.stored(n, &kv.value)),
+            ast::Prop::Method(m) => of_symbol(&m.key).iter().for_each(|n| self.0.function(&m.function, n)),
+            _ => {}
+        }
+        p.visit_children_with(self);
+    }
+    fn visit_class_prop(&mut self, p: &ast::ClassProp) {
+        if let (Some(name), Some(value)) = (of_symbol(&p.key), &p.value) {
+            self.0.stored(&name, value);
+        }
+        p.visit_children_with(self);
+    }
+    fn visit_class_method(&mut self, m: &ast::ClassMethod) {
+        of_symbol(&m.key).iter().for_each(|n| self.0.function(&m.function, n));
+        m.visit_children_with(self);
+    }
+}

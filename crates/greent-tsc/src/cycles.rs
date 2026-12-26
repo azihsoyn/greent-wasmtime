@@ -5,6 +5,7 @@
 //! of the interfaces. What names itself without an object type in between, as
 //! `type Json = string | Json[]` does, is `unknown` there.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 use swc_ecma_ast as ast;
@@ -207,13 +208,71 @@ pub(super) fn rewrite(m: &mut ast::Module) {
         }
         names.insert(t.id.sym.to_string(), used(t));
     }
+    let mut cut = HashSet::new();
     for t in m.body.iter_mut().filter_map(alias) {
         let name = t.id.sym.to_string();
         let object = matches!(super::strip_ts(&t.type_ann), ast::TsType::TsTypeLit(l) if super::records::index_signature(&l.members).is_none());
         if !object && leads(&names, &name, &name) {
+            cut.insert(name.clone());
             t.type_ann.visit_mut_with(&mut Cut { alias: &name, names: &names, inside: false });
             names.insert(name, used(t));
         }
     }
     m.body.extend(made.into_iter().map(|i| ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::TsInterface(Box::new(i))))));
+    if !cut.is_empty() {
+        SEEN.set(true);
+        m.visit_mut_with(&mut Outside { cut: &cut, on: EVERYWHERE.get(), inside: false });
+    }
+}
+
+thread_local! {
+    /// Whether `Json[]` is an `unknown[]` outside of `type Json = .. | Json[]`
+    /// too. It is one inside, and the two are not the same type. As values of
+    /// the type `Json` can be tested for more than `unknown` ones, this is for
+    /// programs that do not compile otherwise.
+    static EVERYWHERE: Cell<bool> = const { Cell::new(false) };
+    /// Whether there was such an alias.
+    static SEEN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Sets whether the next files take `Json[]` as `unknown[]` everywhere, and
+/// gives whether that made a difference for the last ones.
+pub(super) fn everywhere(on: bool) -> bool {
+    EVERYWHERE.set(on);
+    SEEN.replace(false)
+}
+
+/// `Cut` for types that are not in an alias: those of `x is Json[]`, which are
+/// compared with the members of `Json`, and all if `on`.
+struct Outside<'a> {
+    cut: &'a HashSet<String>,
+    on: bool,
+    inside: bool,
+}
+
+impl VisitMut for Outside<'_> {
+    fn visit_mut_ts_type_predicate(&mut self, p: &mut ast::TsTypePredicate) {
+        let before = std::mem::replace(&mut self.on, true);
+        p.visit_mut_children_with(self);
+        self.on = before;
+    }
+
+    fn visit_mut_ts_type(&mut self, t: &mut ast::TsType) {
+        if let ast::TsType::TsTypeRef(ast::TsTypeRef { span, type_name: ast::TsEntityName::Ident(i), type_params: None }) = t {
+            if self.on && self.inside && self.cut.contains(&*i.sym) {
+                *t = ast::TsType::TsKeywordType(ast::TsKeywordType { span: *span, kind: ast::TsKeywordTypeKind::TsUnknownKeyword });
+            }
+            return;
+        }
+        let inside = match t {
+            ast::TsType::TsArrayType(_) | ast::TsType::TsTupleType(_) => true,
+            ast::TsType::TsTypeLit(l) => super::records::index_signature(&l.members).is_some(),
+            ast::TsType::TsTypeRef(r) => matches!(&r.type_name, ast::TsEntityName::Ident(i) if matches!(&*i.sym, "Array" | "ReadonlyArray" | "Record")),
+            ast::TsType::TsFnOrConstructorType(_) => false,
+            _ => self.inside,
+        };
+        let before = std::mem::replace(&mut self.inside, inside);
+        t.visit_mut_children_with(self);
+        self.inside = before;
+    }
 }

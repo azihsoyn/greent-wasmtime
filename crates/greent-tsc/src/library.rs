@@ -347,6 +347,20 @@ impl<'a> Compiler<'a> {
             func.emit("end");
             return Ok(());
         }
+        // `...(c ? xs : [{ a: 1 }])`: the literal is one of what `to` holds.
+        if let (ast::Expr::Cond(c), Some((_, want @ Ty::Arr(_), _)), false) = (super::strip(from), func.binding(to), self.in_javascript) {
+            let literal = |e: &ast::Expr| matches!(super::strip(e), ast::Expr::Array(a) if !a.elems.is_empty());
+            if (literal(&c.cons) || literal(&c.alt)) && matches!(self.aside_hint(func, from, Some(want)), Ok((t, _)) if t == want) {
+                let got = self.expr_hint(func, from, Some(want))?;
+                func.scopes.push(HashMap::new());
+                let there = format!("%there{}", func.label_ids);
+                func.label_ids += 1;
+                self.bind_local(func, &there, got);
+                let r = self.push_all(func, span, to, &ident(&there, span));
+                func.scopes.pop();
+                return r;
+            }
+        }
         let unknown = self.unknown();
         let anything = matches!(func.binding(to), Some((_, Ty::Arr(k), _)) if self.elem(k) == unknown);
         if anything && !Self::suspending(func, from) {

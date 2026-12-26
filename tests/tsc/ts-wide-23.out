@@ -1,0 +1,5 @@
+{ Symbol(t): [Function: [t]] } [t]
+{ Symbol(Symbol.iterator): [Function: [Symbol.iterator]] }
+{ g: [GeneratorFunction: g], Symbol(t): [Function: [t]] }
+{ Symbol(t): [GeneratorFunction: [t]] }
+{ Symbol(Symbol.iterator): [GeneratorFunction: [Symbol.iterator]] }

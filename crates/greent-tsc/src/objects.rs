@@ -1541,8 +1541,14 @@ impl<'a> Compiler<'a> {
     /// else has, is kept in a variable, and what is given is the object
     /// literal of its fields. The caller ends the scope and the types.
     pub(super) fn entries_as(&mut self, func: &mut Func, e: &ast::Expr, want: Ty) -> R<Option<ast::Expr>> {
-        let (ast::Expr::Call(c), Ty::Obj(id)) = (strip(e), want) else { return Ok(None) };
-        if self.in_javascript || !super::is_member(&c.callee, "Object", "fromEntries") || func.binding("Object").is_some() {
+        let Ty::Obj(id) = want else { return Ok(None) };
+        let record = match strip(e) {
+            ast::Expr::Call(c) => super::is_member(&c.callee, "Object", "fromEntries"),
+            // `return out as T` for a record made here (`applied.rs`).
+            ast::Expr::Seq(s) if super::applied::is_last_use(s) => matches!(self.type_aside(func, e), Ok(t) if self.record_value(t).is_some()),
+            _ => false,
+        };
+        if self.in_javascript || !record || func.binding("Object").is_some() {
             return Ok(None);
         }
         let fields = self.classes[id].fields.clone();
@@ -1860,6 +1866,34 @@ impl<'a> Compiler<'a> {
             let ty = self.type_aside(func, other);
             func.narrow = before;
             return Ok(ty.ok().filter(|t| matches!(t, Ty::Arr(_)) && !self.has_elements(*t)));
+        }
+        // `{ next: f }` where the other one is an `Observer`: also one.
+        if let (false, (ast::Expr::Object(o), other, when) | (other, ast::Expr::Object(o), when)) = (self.in_javascript, match (strip(a), strip(b)) {
+            (a @ ast::Expr::Object(_), b) => (a, b, no),
+            (a, b) => (a, b, yes),
+        }) {
+            if !matches!(other, ast::Expr::Object(_)) {
+                let before = func.narrow.clone();
+                func.narrow_to(when.clone());
+                let ty = self.type_aside(func, other);
+                func.narrow = before;
+                let Ok(Ty::Obj(c)) = ty else { return Ok(None) };
+                let name = |p: &ast::PropOrSpread| match p {
+                    ast::PropOrSpread::Prop(p) => match &**p {
+                        ast::Prop::Shorthand(i) => Some(i.sym.to_string()),
+                        ast::Prop::KeyValue(kv) => prop_name(&kv.key),
+                        ast::Prop::Method(m) => prop_name(&m.key),
+                        _ => None,
+                    },
+                    ast::PropOrSpread::Spread(_) => None,
+                };
+                let Some(names) = o.props.iter().map(name).collect::<Option<Vec<String>>>() else { return Ok(None) };
+                let fits = self.classes[c].object.is_some()
+                    && self.record_value(Ty::Obj(c)).is_none()
+                    && names.iter().all(|n| self.field(c, n).is_some())
+                    && self.classes[c].fields.iter().all(|(n, t)| names.contains(n) || self.takes_undefined(*t));
+                return Ok(fits.then_some(Ty::Obj(c)));
+            }
         }
         if self.in_javascript || !matches!((strip(a), strip(b)), (ast::Expr::Object(_), ast::Expr::Object(_))) {
             return Ok(None);

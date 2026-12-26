@@ -1,0 +1,5 @@
+200 {"id":7,"full":true}
+200 {"a":[1]}
+500 empty
+404 no GET /x%20y
+500 Expected property na

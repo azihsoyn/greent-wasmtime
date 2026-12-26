@@ -483,10 +483,32 @@ impl<'a> Compiler<'a> {
             }
             ast::TsType::TsTupleType(p) if infers(want) => {
                 let Ty::Obj(c) = ty else { return Ok(false) };
-                if !self.is_tuple(c) || self.classes[c].fields.len() != p.elem_types.len() {
+                if !self.is_tuple(c) {
                     return Ok(false);
                 }
-                for (e, f) in p.elem_types.iter().zip(self.classes[c].fields.clone()) {
+                let fields = self.classes[c].fields.clone();
+                // `[infer H, ...infer T]`, `[...any, infer L]`
+                if let Some(at) = p.elem_types.iter().position(|e| matches!(&*e.ty, ast::TsType::TsRestType(_))) {
+                    let after = p.elem_types.len() - at - 1;
+                    let Some(end) = fields.len().checked_sub(after).filter(|end| *end >= at) else { return Ok(false) };
+                    let ast::TsType::TsRestType(r) = &*p.elem_types[at].ty else { unreachable!("found above") };
+                    let any = matches!(strip_ts(&r.type_ann), ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsAnyKeyword);
+                    let rest: Vec<Ty> = fields[at..end].iter().map(|f| f.1).collect();
+                    if !any && !self.extends(self.tuple_of(p.span, &rest)?, &[], &r.type_ann, found)? {
+                        return Ok(false);
+                    }
+                    let ends = p.elem_types[..at].iter().zip(&fields[..at]).chain(p.elem_types[at + 1..].iter().zip(&fields[end..]));
+                    for (e, f) in ends {
+                        if !self.extends(f.1, &[], &e.ty, found)? {
+                            return Ok(false);
+                        }
+                    }
+                    return Ok(true);
+                }
+                if fields.len() != p.elem_types.len() {
+                    return Ok(false);
+                }
+                for (e, f) in p.elem_types.iter().zip(fields) {
                     if !self.extends(f.1, &[], &e.ty, found)? {
                         return Ok(false);
                     }

@@ -1,0 +1,17 @@
+{ z: 0, Symbol(two words): { x: 1 }, Symbol(): 2, Symbol(shared): 's' }
+{
+  n: 2,
+  Symbol(Symbol.iterator): [GeneratorFunction: [Symbol.iterator]]
+} [ 1 ]
+R { v: 1, Symbol(Symbol.toStringTag): 'Rr' } [object Rr]
+{} [
+  {
+    z: 0,
+    Symbol(two words): { x: 1 },
+    Symbol(): 2,
+    Symbol(shared): 's'
+  }
+]
+{ Symbol(k1): 1, Symbol(k2): 2 }
+Map(1) { Symbol(two words) => 1 } [ Symbol(two words), Symbol() ] { s: Symbol(shared) }
+x

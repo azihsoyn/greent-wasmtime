@@ -217,7 +217,7 @@ impl<'a> Compiler<'a> {
                         },
                         _ => self
                             .alias(i, r.type_params.as_deref())
-                            .unwrap_or_else(|| self.class_named(i, r.type_params.as_deref()).map(Ty::Obj)),
+                            .unwrap_or_else(|| self.class_named(i, r.type_params.as_deref()).map(|c| self.or_any(c))),
                     }
                 }
                 ast::TsEntityName::TsQualifiedName(q)
