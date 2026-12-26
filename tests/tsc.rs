@@ -1776,3 +1776,9 @@ fn string_hashes_match_node() {
 fn string_hashes_between_threads() {
     run("string-hashes-threads");
 }
+
+/// `JSON.parse(s) as T`, which reads the type from the text at once.
+#[test]
+fn json_typed_matches_node() {
+    run("json-typed");
+}

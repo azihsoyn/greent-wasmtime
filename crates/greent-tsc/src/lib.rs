@@ -87,6 +87,7 @@ mod returns;
 mod strings;
 mod symbols;
 mod system;
+mod reads;
 mod takes;
 mod threads;
 mod templates;
@@ -283,6 +284,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) 
             nowhere: &nowhere,
             unsigned: HashSet::new(),
             takes: RefCell::new(Vec::new()),
+            reads: RefCell::new(Vec::new()),
             inferring: Vec::new(),
         };
         let out = c.module(module, &needs.unused(&spec.library));
@@ -508,6 +510,8 @@ struct Compiler<'a> {
     unsigned: HashSet<String>,
     /// The types that an `unknown` is turned into (`takes.rs`).
     takes: RefCell<Vec<Ty>>,
+    /// The types that are read from JSON (`reads.rs`).
+    reads: RefCell<Vec<Ty>>,
     /// The functions whose return type is being found.
     inferring: Vec<String>,
     spec: Spec,
@@ -905,13 +909,19 @@ impl<'a> Compiler<'a> {
         self.compile_instances(&mut out, &mut instances)?;
         // The library's functions that are called, and those they call.
         let mut done = BTreeSet::new();
-        let mut taken = 0;
+        let (mut taken, mut read) = (0, 0);
         let mut uncaught = None;
         loop {
             while taken < self.takes.borrow().len() {
                 out.push_str(&self.take_func(taken)?);
                 self.compile_instances(&mut out, &mut instances)?;
                 taken += 1;
+            }
+            if read < self.reads.borrow().len() {
+                out.push_str(&self.read_func(read)?);
+                self.compile_instances(&mut out, &mut instances)?;
+                read += 1;
+                continue;
             }
             let Some(name) = self.library.iter().find(|n| !done.contains(*n)).cloned() else {
                 // What nothing catches is printed.
@@ -2423,6 +2433,12 @@ impl<'a> Compiler<'a> {
             }
             E::TsAs(a) => {
                 let want = self.ty(&a.type_ann)?;
+                if self.json_read(func, &a.expr, want)? {
+                    return Ok(want);
+                }
+                if let Some(ty) = self.typed_json(func, &a.expr, want)? {
+                    return Ok(ty);
+                }
                 let got = self.expr_hint(func, &a.expr, Some(want))?;
                 self.cast(func, a.span, want, got)
             }

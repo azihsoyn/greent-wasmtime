@@ -1,0 +1,28 @@
+1|a|x+y|true|0.5|n
+-125|b||false||
+3|c"d|A
+|true||
+4|e||true||
+5|f||true||
+6|h|2|true||
+2 [ '1|a||true||', '2|b|t|false|0|' ] true [{"id":1,"name":"a","tags":[],"ok":true},{"id":2,"name":"b","tags":["t"],"ok":false,"v":0}]
+10 {"value":1,"left":{"value":2,"left":null,"right":null},"right":{"value":3,"left":null,"right":null,"more":[{"value":4,"left":null,"right":null}]}}
+201
+1 [ 1, null, 2 ] 3 1 z {"any":[1]} y [ [ 1, 2 ], [], [ 3 ] ] 7
+[ 1, 2.5, -300 ] r 0 null
+2
+SyntaxError Unexpected end of JSON input
+SyntaxError Expected property name or '}' in JSON at position 1 (line 1 column 2)
+SyntaxError Unexpected end of JSON input
+SyntaxError Expected ',' or '}' after property value in JSON at position 7 (line 1 column 8)
+SyntaxError Expected double-quoted property name in JSON at position 8 (line 1 column 9)
+SyntaxError Expected ',' or '}' after property value in JSON at position 8 (line 1 column 9)
+SyntaxError Unexpected number in JSON at position 7 (line 1 column 8)
+SyntaxError Unexpected non-whitespace character after JSON at position 40 (line 1 column 41)
+SyntaxError No number after minus sign in JSON at position 7 (line 1 column 8)
+SyntaxError Unterminated fractional number in JSON at position 8 (line 1 column 9)
+SyntaxError Unexpected token '}', "{"id":tru}" is not valid JSON
+SyntaxError Expected property name or '}' in JSON at position 1 (line 1 column 2)
+SyntaxError Bad control character in string literal in JSON at position 7 (line 1 column 8)
+SyntaxError Bad escaped character in JSON at position 18 (line 1 column 19)
+3 0.25 1

@@ -81,6 +81,37 @@ pub(super) const SCAN: &str = r#"
     (local.set $j (i32.add (local.get $j) (i32.const 1)))
     (br $next)))
   (i32.const 1))
+
+;; Where the value of the property $key starts, if it is at $i with its quotes
+;; and the colon; else -1.
+(func $j_key (param $s (ref null $S)) (param $i i32) (param $key (ref null $S)) (result i32)
+  (local $u (ref $U)) (local $k (ref $U)) (local $n i32) (local $m i32) (local $j i32) (local $c i32)
+  (drop (call $str_flat (local.get $s)))
+  (local.set $k (call $str_flat (local.get $key)))
+  (local.set $u (call $str_flat (local.get $s)))
+  (local.set $n (struct.get $S 0 (local.get $key)))
+  (local.set $m (struct.get $S 0 (local.get $s)))
+  (block $no
+    (br_if $no (i32.ge_u (i32.add (local.get $i) (i32.add (local.get $n) (i32.const 2))) (local.get $m)))
+    (br_if $no (i32.ne (array.get_u $U (local.get $u) (local.get $i)) (i32.const 34)))
+    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+    (block $end (loop $next
+      (br_if $end (i32.ge_u (local.get $j) (local.get $n)))
+      (br_if $no (i32.ne (array.get_u $U (local.get $k) (local.get $j)) (array.get_u $U (local.get $u) (i32.add (local.get $i) (local.get $j)))))
+      (local.set $j (i32.add (local.get $j) (i32.const 1)))
+      (br $next)))
+    (local.set $i (i32.add (local.get $i) (local.get $n)))
+    (br_if $no (i32.ne (array.get_u $U (local.get $u) (local.get $i)) (i32.const 34)))
+    (loop $space
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $no (i32.ge_u (local.get $i) (local.get $m)))
+      (local.set $c (array.get_u $U (local.get $u) (local.get $i)))
+      (br_if $space (i32.or
+        (i32.or (i32.eq (local.get $c) (i32.const 32)) (i32.eq (local.get $c) (i32.const 10)))
+        (i32.or (i32.eq (local.get $c) (i32.const 13)) (i32.eq (local.get $c) (i32.const 9))))))
+    (br_if $no (i32.ne (local.get $c) (i32.const 58)))
+    (return (i32.add (local.get $i) (i32.const 1))))
+  (i32.const -1))
 "#;
 
 pub(super) const CODE: &str = r#"

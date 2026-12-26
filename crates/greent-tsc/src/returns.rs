@@ -338,6 +338,17 @@ impl<'a> Compiler<'a> {
             func.emit("call $j_scan\nf64.convert_i32_s");
             return Ok(Some(Ty::Num));
         }
+        if let ("____jsonKey", [s, at, key]) = (&*name, &c.args[..]) {
+            self.impure(func);
+            let ty = self.expr(func, &s.expr)?;
+            self.coerce(func, c.span, Ty::Str, ty)?;
+            self.operand32(func, &at.expr)?;
+            let ty = self.expr(func, &key.expr)?;
+            self.coerce(func, c.span, Ty::Str, ty)?;
+            self.use_str_fn("$j_scan");
+            func.emit("call $j_key\nf64.convert_i32_s");
+            return Ok(Some(Ty::Num));
+        }
         if let ("____jsonSame", [s, at, key]) = (&*name, &c.args[..]) {
             self.impure(func);
             let ty = self.expr(func, &s.expr)?;

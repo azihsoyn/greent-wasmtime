@@ -4017,6 +4017,84 @@ class __JsonParser {
       if (this.next() !== 34) throw this.unexpected("Expected double-quoted property name");
     }
   }
+
+  // What `reads.rs` calls to read a value of a type. Where the text has
+  // something else, `wrong` leaves for `__jsonAs`.
+  wrong(): void { throw new SyntaxError(""); }
+  aNull(): boolean {
+    if (this.next() !== 110) return false;
+    this.word("null");
+    return true;
+  }
+  aNumber(): number {
+    const c = this.next();
+    if (c !== 45 && (c < 48 || c > 57)) this.wrong();
+    return this.number(c);
+  }
+  aString(): string {
+    if (this.next() !== 34) this.wrong();
+    return this.string();
+  }
+  aBoolean(): boolean {
+    const c = this.next();
+    if (c === 116) { this.word("true"); return true; }
+    if (c !== 102) this.wrong();
+    this.word("false");
+    return false;
+  }
+  // The start of an object, and whether a property follows.
+  open(): boolean {
+    if (this.next() !== 123) this.wrong();
+    this.at++;
+    const c = this.next();
+    if (c === 125) { this.at++; return false; }
+    if (c !== 34) this.wrong();
+    return true;
+  }
+  another(): boolean {
+    const c = this.next();
+    this.at++;
+    if (c === 125) return false;
+    if (c !== 44 || this.next() !== 34) this.wrong();
+    return true;
+  }
+  isKey(name: string): boolean {
+    const to = __jsonKey(this.text, this.at, name);
+    if (to < 0) return false;
+    this.at = to;
+    return true;
+  }
+  // A property that the type does not have. One with an escape in its name
+  // may be one that it has.
+  skip(): void {
+    const from = this.at, key = this.key();
+    if (this.at - from !== key.length + 2 || this.next() !== 58) this.wrong();
+    this.at++;
+    this.value();
+  }
+}
+
+function __jsonArray<T>(p: __JsonParser): T[] {
+  const out: T[] = [];
+  if (p.next() !== 91) p.wrong();
+  p.at++;
+  if (p.next() === 93) { p.at++; return out; }
+  while (true) {
+    out.push(__jsonRead(p) as T);
+    const c = p.next();
+    p.at++;
+    if (c === 93) return out;
+    if (c !== 44) p.wrong();
+  }
+}
+
+function __jsonAs<T>(text: string): T {
+  const p = new __JsonParser(text);
+  try {
+    const v = __jsonRead(p) as T;
+    if (p.next() < 0) return v;
+  } catch { }
+  return __JSON_parse(text) as T;
 }
 
 function __revive(key: string, x: unknown, f: (key: string, value: unknown) => unknown): unknown {

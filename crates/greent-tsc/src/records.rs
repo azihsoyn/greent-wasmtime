@@ -190,6 +190,11 @@ impl<'a> Compiler<'a> {
         if ann.is_none() && matches!(strip(e), ast::Expr::Member(_)) {
             return self.expr_missing(func, e, missing);
         }
+        if let Some(want) = ann {
+            if let Some(ty) = self.typed_json(func, e, want)? {
+                return Ok(ty);
+            }
+        }
         let any = ann.is_some_and(|t| self.is_unknown(t));
         let loose = std::mem::replace(&mut self.loose, any);
         let r = self.expr_hint(func, e, ann);
