@@ -1802,3 +1802,16 @@ fn type_maps_match_node() {
 fn namespaces_match_node() {
     run("namespaces");
 }
+
+/// `typeof` of names of the language, `s.raw` of tagged templates, and
+/// parameters that are taken apart and have a default.
+#[test]
+fn ts_gaps_match_node() {
+    run("ts-gaps");
+}
+
+/// `String.raw` as a function, in JavaScript.
+#[test]
+fn js_string_raw_matches_node() {
+    run_file("js-string-raw", "js");
+}

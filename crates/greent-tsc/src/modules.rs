@@ -370,6 +370,10 @@ impl Joiner<'_> {
             let (spaces, names) = super::namespaces::flatten(&mut module).or_else(|(span, why)| self.err(span, why))?;
             self.spaces.borrow_mut().extend(spaces);
             self.lifted.borrow_mut().extend(names);
+            if name != "library.ts" && !name.starts_with("node:") {
+                super::known::typeofs(&mut module);
+                super::templates::calls(&mut module);
+            }
         }
         if let Some(text) = text {
             let mut again = || {

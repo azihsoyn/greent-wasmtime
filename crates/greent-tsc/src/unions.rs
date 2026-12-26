@@ -181,6 +181,16 @@ impl<'a> Compiler<'a> {
         if self.undeclared(func, e) {
             return Ok(self.string_units(func, "undefined".encode_utf16().collect()));
         }
+        // A name of the language, and a class, are no values, but their kinds
+        // are known.
+        if let ast::Expr::Ident(i) = super::strip(e) {
+            let bound = func.binding(&i.sym).is_some() || self.globals.contains_key(&*i.sym) || self.top_vars.contains_key(&*i.sym);
+            let class = self.class_ids.contains_key(&*i.sym) || self.generic_classes.contains_key(&*i.sym);
+            let kind = if class { Some("function") } else { super::known::kind(&i.sym) };
+            if let Some(kind) = kind.filter(|_| !bound && !self.fns.contains_key(&*i.sym)) {
+                return Ok(self.string_units(func, kind.encode_utf16().collect()));
+            }
+        }
         // A method with types of its own is no value, but its kind is known.
         if let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) = super::strip(e) {
             if let Ok(Ty::Obj(c)) = self.type_aside(func, obj) {
@@ -232,7 +242,9 @@ impl<'a> Compiler<'a> {
     /// string comparison. `None` if `b` is not that.
     pub(super) fn typeof_compare(&mut self, func: &mut Func, b: &ast::BinExpr) -> R<Option<Ty>> {
         let Some((arg, name, negate)) = typeof_test(b) else { return Ok(None) };
-        if self.undeclared(func, arg) {
+        let unbound = |n: &str| func.binding(n).is_none() && !self.globals.contains_key(n) && !self.top_vars.contains_key(n);
+        let of_language = |n: &str| self.class_ids.contains_key(n) || self.generic_classes.contains_key(n) || super::known::kind(n).is_some();
+        if self.undeclared(func, arg) || matches!(super::strip(arg), ast::Expr::Ident(i) if unbound(&i.sym) && of_language(&i.sym)) {
             return Ok(None);
         }
         let before = std::mem::take(&mut func.code);

@@ -1468,6 +1468,7 @@ impl<'a> Compiler<'a> {
             (Ty::Str, ast::MemberProp::Ident(p)) if &*p.sym == "length" => {
                 Ok(Self::string_length(func))
             }
+            (Ty::Arr(k), ast::MemberProp::Ident(p)) if &*p.sym == "raw" && self.elem(k) == Ty::Str => self.library_call(func, m.span, "__rawOf", obj, Vec::new(), None),
             (Ty::Arr(k), ast::MemberProp::Ident(p)) if &*p.sym == "length" => {
                 if self.grows(k) {
                     func.emit(&format!("struct.get $V{k} 1"));

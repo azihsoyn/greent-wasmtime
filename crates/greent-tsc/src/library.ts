@@ -6239,7 +6239,23 @@ function __template(strings: unknown, raw: string[]): any {
   __templates.push([strings, raw]);
   return strings;
 }
+const __tagged: string[][] = [];
+function __tagStrings(strings: string[], raw: string[]): string[] {
+  __tagged.push(strings, raw);
+  return strings;
+}
+function __rawOf(strings: string[]): string[] {
+  for (let i = 0; i < __tagged.length; i += 2) if (__tagged[i] === strings) return __tagged[i + 1];
+  throw new TypeError("these are not the strings of a template");
+}
+function __String_raw(strings: any, ...v: unknown[]): string {
+  const raw: any = __rawStrings(strings), n = Number(__property(raw, "length"));
+  let text = "";
+  for (let i = 0; i < n; i++) text += String(__property(raw, String(i))) + (i + 1 < n && i < v.length ? String(v[i]) : "");
+  return text;
+}
 function __rawStrings(x: unknown): any {
+  for (let i = 0; i < __tagged.length; i += 2) if (__tagged[i] === x) return __tagged[i + 1];
   for (const t of __templates) if (t[0] === x) return t[1];
   return __property(x, "raw");
 }

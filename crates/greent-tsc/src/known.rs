@@ -16,7 +16,7 @@ const CLASSES: &str = "Function Object Array Number String Boolean Symbol Date P
     TextEncoder TextDecoder URL URLSearchParams Buffer";
 const FUNCTIONS: &str = "setTimeout setInterval setImmediate clearTimeout clearInterval clearImmediate queueMicrotask structuredClone parseInt parseFloat isNaN isFinite \
     encodeURIComponent decodeURIComponent encodeURI decodeURI escape unescape atob btoa";
-const OBJECTS: &str = "Math JSON console Reflect Intl performance globalThis process";
+const OBJECTS: &str = "Atomics Math JSON console Reflect Intl performance globalThis process";
 /// Names of Node or of browsers that programs do not have here.
 const ABSENT: &str = "AbortController AbortSignal Event EventTarget MessageChannel BroadcastChannel fetch window document navigator localStorage sessionStorage XMLHttpRequest \
     ActiveXObject importScripts define Deno Bun requestAnimationFrame msCrypto";
@@ -342,6 +342,13 @@ impl VisitMut for Known<'_> {
 
     fn visit_mut_stmt(&mut self, s: &mut ast::Stmt) {
         s.visit_mut_children_with(self);
+        self.choose(s);
+    }
+}
+
+impl Known<'_> {
+    /// The branch of an `if` whose test is known.
+    fn choose(&mut self, s: &mut ast::Stmt) {
         let ast::Stmt::If(i) = s else { return };
         let Some(answer) = self.truth(&i.test) else { return };
         let span = i.span;
@@ -364,4 +371,88 @@ impl VisitMut for Known<'_> {
 /// Whether the language has a function or class with this name.
 pub(super) fn is_function(name: &str) -> bool {
     CLASSES.split_whitespace().chain(FUNCTIONS.split_whitespace()).any(|n| n == name)
+}
+
+/// Whether something asks for the `typeof` of a name of the language.
+struct Asked<'k, 'd>(&'k Known<'d>, bool);
+
+impl Visit for Asked<'_, '_> {
+    fn visit_unary_expr(&mut self, u: &ast::UnaryExpr) {
+        self.1 |= u.op == ast::UnaryOp::TypeOf && strip(&u.arg).is_ident() && self.0.type_of(&u.arg).is_some();
+        u.visit_children_with(self);
+    }
+}
+
+/// `typeof X` in TypeScript, for a name `X` of the language or of browsers:
+/// the answer, and only the branch that it chooses.
+struct Typeof<'d>(Known<'d>);
+
+impl Typeof<'_> {
+    fn chosen(&self, test: &ast::Expr) -> Option<bool> {
+        let mut asked = Asked(&self.0, false);
+        test.visit_with(&mut asked);
+        if asked.1 { self.0.truth(test) } else { None }
+    }
+}
+
+impl VisitMut for Typeof<'_> {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        let kept = match e {
+            ast::Expr::Cond(c) => self.chosen(&c.test).map(|t| if t { c.cons.clone() } else { c.alt.clone() }),
+            ast::Expr::Bin(b) if matches!(b.op, ast::BinaryOp::LogicalAnd | ast::BinaryOp::LogicalOr) => {
+                let and = b.op == ast::BinaryOp::LogicalAnd;
+                self.chosen(&b.left).map(|t| if t == and { b.right.clone() } else { Box::new(boolean(t, b.span)) })
+            }
+            _ => None,
+        };
+        if let Some(kept) = kept {
+            *e = ast::Expr::Paren(ast::ParenExpr { span: swc_common::Spanned::span(e), expr: kept });
+        }
+        let span = swc_common::Spanned::span(e);
+        if let Some(t) = self.chosen(e).filter(|_| matches!(e, ast::Expr::Bin(_) | ast::Expr::Unary(_))) {
+            *e = boolean(t, span);
+        }
+        if let ast::Expr::Unary(ast::UnaryExpr { op: ast::UnaryOp::TypeOf, arg, .. }) = e {
+            if let Some(t) = strip(arg).is_ident().then(|| self.0.type_of(arg)).flatten() {
+                *e = super::records::text(t, span);
+            }
+        }
+        e.visit_mut_children_with(self);
+    }
+
+    fn visit_mut_stmt(&mut self, s: &mut ast::Stmt) {
+        if let ast::Stmt::If(i) = s {
+            if self.chosen(&i.test).is_some() {
+                self.0.choose(s);
+            }
+        }
+        s.visit_mut_children_with(self);
+    }
+}
+
+/// Answers what a file of TypeScript asks with `typeof`.
+pub(super) fn typeofs(m: &mut ast::Module) {
+    // `declare const window: any` declares nothing.
+    let (told, made): (Vec<_>, Vec<_>) = m.body.iter().partition(|i| {
+        let ast::ModuleItem::Stmt(ast::Stmt::Decl(d)) = i else { return false };
+        match d {
+            ast::Decl::Var(v) => v.declare,
+            ast::Decl::Fn(f) => f.declare,
+            ast::Decl::Class(c) => c.declare,
+            _ => false,
+        }
+    });
+    drop(told);
+    let declared = super::undeclared::declared_in(&ast::Module { body: made.into_iter().cloned().collect(), ..Default::default() });
+    let declared = |n: &str| declared.contains(n);
+    m.visit_mut_with(&mut Typeof(Known { declared: &declared, answers: &HashMap::new(), changed: false }));
+}
+
+/// `typeof` of what the language or Node has with this name.
+pub(super) fn kind(name: &str) -> Option<&'static str> {
+    match name {
+        n if is_function(n) => Some("function"),
+        n if among(OBJECTS, n) => Some("object"),
+        _ => None,
+    }
 }

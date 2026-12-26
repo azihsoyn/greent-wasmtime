@@ -2490,6 +2490,17 @@ impl<'a> Compiler<'a> {
             self.narrowings(func, &c.test, false),
             self.narrowings(func, &c.test, true),
         );
+        // `x === undefined ? {} : x`, as for `{ a = 1 }: { a?: number } = {}`:
+        // the literal is one of what `x` can be.
+        let default = |b: &ast::BinExpr| b.op == ast::BinaryOp::EqEqEq && matches!(&*b.right, ast::Expr::Ident(i) if &*i.sym == "undefined") && swc_common::EqIgnoreSpan::eq_ignore_span(&b.left, &c.alt);
+        let literal = matches!(strip(&c.cons), ast::Expr::Object(_) | ast::Expr::Array(_));
+        let hint = match &*c.test {
+            ast::Expr::Bin(b) if hint.is_none() && literal && !self.loose_arrays(func) && default(b) => {
+                let ty = self.type_aside(func, &c.alt)?;
+                Some(self.non_nullish_undefined(ty)).filter(|t| !self.is_unknown(*t) && *t != Ty::Undef)
+            }
+            _ => hint,
+        };
         // The result type is known once both arms are compiled.
         let bounds = func.bounds.len();
         let before = func.narrow.clone();
