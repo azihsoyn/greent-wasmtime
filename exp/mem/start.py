@@ -1,11 +1,10 @@
 """Time from start to exit of components, without and with greent's cache of compiled code."""
 import os, random, statistics as st, subprocess, sys, time
 G, M = sys.argv[1:]
-E = os.path.dirname(M) + "/empty.wat"
-open(E, "w").write("(component)")
+E = os.path.dirname(os.path.abspath(__file__)) + "/../../guests/wat/component-spawn.wat"
 V = {"off": "false", "again": "false", "cache": "true"}
 print(subprocess.run("lscpu | grep 'Model name'", shell=True, capture_output=True, text=True).stdout.strip())
-for what, args in {"version": ["--version"], "empty": [E], "hello": [M, "hello"], "map": [M, "map"]}.items():
+for what, args in {"version": ["--version"], "small": [E], "hello": [M, "hello"], "map": [M, "map"]}.items():
     r = {v: [] for v in V}
     subprocess.run([G, *args], check=True, capture_output=True)
     for _ in range(60):
