@@ -371,6 +371,7 @@ impl Joiner<'_> {
             if javascript {
                 super::set_protos::plain(&mut module);
                 super::prototypes::quoted_in(&mut module);
+                super::compiled::answered(&mut module);
                 let names = super::factories::rewrite(&mut module);
                 self.lifted.borrow_mut().extend(names);
                 super::globals::aliases_in(&mut module);

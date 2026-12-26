@@ -1642,3 +1642,10 @@ fn file_texts_match_node() {
 fn js_forms_2_match_node() {
     run_file("js-forms-2", "js");
 }
+
+/// Classes from functions that are called with arguments, functions stored on
+/// classes that use `this`, and symbols as names on prototypes.
+#[test]
+fn js_forms_3_match_node() {
+    run_file("js-forms-3", "js");
+}

@@ -1,0 +1,1 @@
+function A(v) { this.v = v; } A.prototype.toString = function () { return "A" + this.v; }; if (typeof Symbol == "function" && typeof Symbol.iterator == "symbol") { A.prototype[Symbol["for"]("nodejs.util.inspect.custom")] = A.prototype.toString; A.prototype[Symbol.toStringTag] = "AA"; } console.log(new A(3), Object.prototype.toString.call(new A(1)), String(new A(2)));

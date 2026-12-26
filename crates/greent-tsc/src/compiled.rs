@@ -274,6 +274,70 @@ impl Visit for Given<'_> {
     }
 }
 
+/// Whether `e` asks, with `typeof`, only for what a CommonJS module has:
+/// `typeof module != "undefined" && module.exports`.
+fn asks_for_module(e: &ast::Expr, typeofs: &mut bool) -> bool {
+    match open(e) {
+        ast::Expr::Bin(b) if b.op == ast::BinaryOp::LogicalAnd => asks_for_module(&b.left, typeofs) && asks_for_module(&b.right, typeofs),
+        ast::Expr::Bin(b) => {
+            let (ast::Expr::Unary(u), ast::Expr::Lit(ast::Lit::Str(s))) = (open(&b.left), open(&b.right)) else { return false };
+            let there = match b.op {
+                ast::BinaryOp::EqEq | ast::BinaryOp::EqEqEq => s.value == *"object",
+                ast::BinaryOp::NotEq | ast::BinaryOp::NotEqEq => s.value == *"undefined",
+                _ => false,
+            };
+            let is = there && u.op == ast::UnaryOp::TypeOf && (is_name(&u.arg, "module") || all_exports(&u.arg));
+            *typeofs |= is;
+            is
+        }
+        e => is_name(e, "module") || all_exports(e),
+    }
+}
+
+/// Such a question in the function around a file, if the function does not
+/// get the file's own (`universal`), is answered here, so that what is done
+/// after it stands alone.
+pub(super) fn answered(m: &mut ast::Module) {
+    struct Answers;
+    impl VisitMut for Answers {
+        fn visit_mut_if_stmt(&mut self, i: &mut ast::IfStmt) {
+            i.visit_mut_children_with(self);
+            let mut typeofs = false;
+            if asks_for_module(&i.test, &mut typeofs) && typeofs {
+                i.test = Box::new(ast::Expr::Lit(ast::Lit::Bool(ast::Bool { span: i.test.span(), value: true })));
+            }
+        }
+        fn visit_mut_function(&mut self, _: &mut ast::Function) {}
+        fn visit_mut_class(&mut self, _: &mut ast::Class) {}
+        fn visit_mut_expr(&mut self, _: &mut ast::Expr) {}
+    }
+    if m.body.iter().any(|i| !i.is_stmt()) || ["module", "exports"].iter().any(|n| super::undeclared::declared_in(m).contains(*n)) {
+        return;
+    }
+    for i in &mut m.body {
+        let ast::ModuleItem::Stmt(ast::Stmt::Expr(e)) = i else { continue };
+        let mut called = unwrap(&mut e.expr);
+        if let ast::Expr::Unary(u) = called {
+            called = unwrap(&mut u.arg);
+        }
+        let ast::Expr::Call(c) = called else { continue };
+        if c.args.iter().any(|a| parts(&a.expr).is_some()) {
+            continue;
+        }
+        let ast::Callee::Expr(f) = &mut c.callee else { continue };
+        let f = match unwrap(f) {
+            // `(function () { ... }).call(this)`
+            ast::Expr::Member(m) => unwrap(&mut m.obj),
+            f => f,
+        };
+        match f {
+            ast::Expr::Fn(f) => f.function.body.visit_mut_with(&mut Answers),
+            ast::Expr::Arrow(a) => a.body.visit_mut_with(&mut Answers),
+            _ => {}
+        }
+    }
+}
+
 fn parts(e: &ast::Expr) -> Option<(Vec<&ast::Pat>, &ast::FunctionBody)> {
     match open(e) {
         ast::Expr::Fn(f) if f.ident.is_none() && !f.function.is_async && !f.function.is_generator => Some((f.function.params.iter().map(|p| &p.pat).collect(), f.function.body.as_ref()?)),

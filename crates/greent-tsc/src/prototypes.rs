@@ -1008,7 +1008,21 @@ impl VisitMut for Quoted {
     }
 }
 
+/// `Symbol["for"]` as `Symbol.for`, which compilers write for old engines.
+struct Symbols;
+
+impl VisitMut for Symbols {
+    fn visit_mut_member_expr(&mut self, m: &mut ast::MemberExpr) {
+        m.visit_mut_children_with(self);
+        let ast::MemberProp::Computed(c) = &m.prop else { return };
+        if let (Some("Symbol"), ast::Expr::Lit(ast::Lit::Str(s))) = (name(&m.obj), super::strip(&c.expr)) {
+            m.prop = ast::MemberProp::Ident(ast::IdentName::new((&*s.value.to_string_lossy()).into(), c.span));
+        }
+    }
+}
+
 pub(super) fn quoted_in(module: &mut ast::Module) {
+    module.visit_mut_with(&mut Symbols);
     let mut names = Quoted::default();
     module.visit_with(&mut names);
     if !names.0.is_empty() {

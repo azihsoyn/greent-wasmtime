@@ -1,0 +1,1 @@
+function A(v) { this.v = v; } A.prototype.toString = function () { return "A" + this.v; }; A.prototype[Symbol.for("nodejs.util.inspect.custom")] = A.prototype.toString; console.log(new A(3), [new A(4)]);

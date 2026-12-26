@@ -1,0 +1,1 @@
+(function (g) { var D = { a: 1 }, P = { tag: "t" }, X; P.get = function () { return this.v; }; function clone(o) { var i; function X(v) { if (!(this instanceof X)) return new X(v); this.v = v + X.a; } X.prototype = P; X.clone = clone; X.a = o.a; return X; } X = clone(D); X.prototype.constructor = X; console.log(new X(2).get(), X(3).v, new X(1).tag, new X(4)); })(this);

@@ -1,0 +1,1 @@
+function D(v) { this.constructor = D; this.v = v; } D.prototype.constructor = D; D.p = 1; const f = function () { var x = this, C = x.constructor; x = new C(x); C.p = 4; return x.constructor.p; }; D.prototype.f = f; console.log(new D(1).f());
