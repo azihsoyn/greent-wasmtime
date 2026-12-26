@@ -64,6 +64,8 @@ impl<'a> Compiler<'a> {
     /// Running the declaration again keeps the variable, so closures share
     /// it, and its value if the declaration has none (`set`).
     pub(super) fn bind_var(&self, func: &mut Func, name: &str, ty: Ty, set: bool) {
+        // Outside of all blocks, a declaration runs once.
+        let once = var_scope(func) + 1 == func.scopes.len();
         func.scopes.push(HashMap::new());
         if func.captured.contains(name) {
             let b = self.box_type(ty);
@@ -76,7 +78,7 @@ impl<'a> Compiler<'a> {
             } else {
                 func.emit("drop");
             }
-        } else if set {
+        } else if set || once {
             self.bind_local(func, name, ty);
         } else {
             func.declare(name, ty);

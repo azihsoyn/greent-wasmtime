@@ -690,6 +690,18 @@ fn late_names_match_node() {
     run("late-names");
 }
 
+/// Functions in blocks that are used outside of them.
+#[test]
+fn functions_in_blocks_match_node() {
+    run_file("js-hoist", "js");
+}
+
+/// Methods of the language that are called by a computed name.
+#[test]
+fn methods_by_name_match_node() {
+    run_file("js-by-name", "js");
+}
+
 /// `Intl`, and `toLocaleString` with a locale and options.
 #[test]
 fn intl_matches_node() {
