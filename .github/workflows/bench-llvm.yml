@@ -58,7 +58,7 @@ jobs:
 
       - name: Measure
         shell: bash
-        run: python3 exp/mem/start.py "$PWD/greent/target/release/greent" "$RUNNER_TEMP/mem.wasm" | tee -a "$GITHUB_STEP_SUMMARY"
+        run: python3 exp/mem/first.py "$PWD/greent/target/release/greent" "$RUNNER_TEMP/mem.wasm" | tee -a "$GITHUB_STEP_SUMMARY"
 
   probe:
     if: inputs.mode == 'profile'
