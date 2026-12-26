@@ -17,3 +17,16 @@ for what, args in {"version": ["--version"], "module": [M + "/module.wasm", "hel
     for v in G:
         t = st.median(r[v])
         print(f"CLI {what} {v:6} guest {t:8.2f} ms, process {t:8.2f} ms, {os.path.getsize(args[0]) / 1e6 if len(args) > 1 else 0:7.1f} MB", flush=True)
+# The first run of a file, which remembers it.
+for what in ["module", "mem"]:
+    r = {v: [] for v in G}
+    for i in range(40):
+        for v in random.sample(list(G), len(G)):
+            home = f"{M}/home-{what}-{v}-{i}"
+            os.mkdir(home)
+            t = time.perf_counter()
+            subprocess.run([G[v], f"{M}/{what}.wasm", "hello"], check=True, stdout=subprocess.DEVNULL, env={**os.environ, "HOME": home, "XDG_CACHE_HOME": home})
+            r[v].append((time.perf_counter() - t) * 1e3)
+    for v in G:
+        t = st.median(r[v])
+        print(f"CLI first-{what} {v:6} guest {t:8.2f} ms, process {t:8.2f} ms, {0:7.1f} MB", flush=True)
