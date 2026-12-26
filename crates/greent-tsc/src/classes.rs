@@ -1829,6 +1829,9 @@ local.set $x
             }
             _ => None,
         };
+        if let Some(ty) = self.applied_method(func, c, &m.obj, &p.sym)? {
+            return Ok(ty);
+        }
         let start = func.code.len();
         let obj = self.expr_hint(func, &m.obj, hint)?;
         let named;
@@ -1915,6 +1918,9 @@ local.set $x
         }
         if matches!(obj, Ty::Fn(_)) && self.loose_arrays(func) && &*p.sym == "toString" {
             return self.library_call(func, c.span, "__text", obj, Vec::new(), None);
+        }
+        if let (Ty::Fn(f), "call" | "apply" | "bind") = (obj, &*p.sym) {
+            return self.applied_call(func, c, &p.sym, f);
         }
         if let Ty::Union(u) = obj {
             let all = self.members(u);

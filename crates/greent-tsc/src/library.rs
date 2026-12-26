@@ -138,7 +138,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// The call of a library function that makes an array of `to`.
-    fn library_call_as(&mut self, func: &mut Func, span: Span, name: &str, first: Ty, args: Vec<ast::ExprOrSpread>, to: Ty) -> R<Ty> {
+    pub(super) fn library_call_as(&mut self, func: &mut Func, span: Span, name: &str, first: Ty, args: Vec<ast::ExprOrSpread>, to: Ty) -> R<Ty> {
         let mut env = self.type_env.borrow().last().cloned().unwrap_or_default();
         env.insert("%to".into(), to);
         self.type_env.borrow_mut().push(env);

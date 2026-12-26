@@ -1988,3 +1988,12 @@ fn ts_uses_match_node() {
         run(&format!("ts-use-{name}"));
     }
 }
+
+/// `{ ...o }` of a value with more fields than its type says, `call`, `apply`
+/// and `bind`, and arrays given to functions that take wider ones.
+#[test]
+fn ts_copies_match_node() {
+    for i in 1..=16 {
+        run(&format!("ts-copy-{i}"));
+    }
+}

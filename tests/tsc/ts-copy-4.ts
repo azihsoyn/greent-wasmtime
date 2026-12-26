@@ -1,0 +1,1 @@
+interface One { a: number } interface Two extends One { b: string } const two: Two = { a: 1, b: "x" }; const one: One = two; const j = (x: unknown) => Object.keys(x as object); console.log(j({ ...one }), [{ ...one }], [{ ...one }][0], ((x: One) => x)({ ...one })); const z: unknown = { ...one }; console.log(z); const r: Record<string, unknown> = { ...one }; console.log(r);

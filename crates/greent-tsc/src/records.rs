@@ -603,7 +603,7 @@ impl<'a> Compiler<'a> {
                         continue;
                     }
                     let fields = matches!(got, Ty::Obj(g) if !self.classes[g].fields.iter().any(|f| self.takes_undefined(f.1)));
-                    if self.is_unknown(got) || (any && (!fields || self.has_elements(got))) {
+                    if self.is_unknown(got) || (any && (!fields || self.has_elements(got) || matches!(got, Ty::Obj(g) if !self.in_javascript && !self.wider(g).is_empty()))) {
                         if !any {
                             // As a record of what this one holds.
                             self.expr(func, &ident(&from, span))?;
@@ -1108,15 +1108,43 @@ impl<'a> Compiler<'a> {
         let of = format!("%r{}", func.label_ids);
         func.label_ids += 1;
         self.bind_local(func, &of, ty);
-        let props = self.classes[id].fields.iter().filter(|f| !taken.contains(&f.0)).map(|(name, _)| {
-            let key = ast::PropName::Str(ast::Str { span: c.span, value: name.as_str().into(), raw: None });
-            let value = Box::new(dot(ident(&of, c.span), name, c.span));
-            ast::PropOrSpread::Prop(Box::new(ast::Prop::KeyValue(ast::KeyValueProp { key, value })))
-        });
-        let rest = ast::ObjectLit { span: c.span, props: props.collect() };
-        let r = self.object_lit(func, &rest, None);
+        let rest = |me: &Self, id: usize, from: ast::Expr| {
+            let there = |n: &str| !taken.iter().any(|t| t == n) && !(n.starts_with('#') && !me.in_javascript);
+            let props = me.classes[id].fields.iter().filter(|f| there(&f.0)).map(|(name, _)| {
+                let key = ast::PropName::Str(ast::Str { span: c.span, value: name.as_str().into(), raw: None });
+                let value = Box::new(dot(from.clone(), name, c.span));
+                ast::PropOrSpread::Prop(Box::new(ast::Prop::KeyValue(ast::KeyValueProp { key, value })))
+            });
+            ast::Expr::Object(ast::ObjectLit { span: c.span, props: props.collect() })
+        };
+        let base = self.aside_hint(func, &rest(self, id, ident(&of, c.span)), None);
+        // One of a type with more fields has them in the rest.
+        let wider = if self.in_javascript || func.name.starts_with("__") { Vec::new() } else { self.wider(id) };
+        let (to, mut code) = match base {
+            Ok(b) => b,
+            Err(e) => {
+                func.scopes.pop();
+                return Err(e);
+            }
+        };
+        let x = func.binding(&of).expect("bound above").0;
+        for k in wider.into_iter().rev() {
+            let mut env = self.type_env.borrow().last().cloned().unwrap_or_default();
+            env.insert("%kind".into(), Ty::Obj(k));
+            self.type_env.borrow_mut().push(env);
+            let from = ast::Expr::TsAs(ast::TsAsExpr { span: c.span, expr: Box::new(ident(&of, c.span)), type_ann: Box::new(super::library::type_named("%kind", c.span)) });
+            let from = ast::Expr::Paren(ast::ParenExpr { span: c.span, expr: Box::new(from) });
+            let r = self.aside_hint(func, &rest(self, k, from), None);
+            self.type_env.borrow_mut().pop();
+            let (got, arm) = r?;
+            let before = std::mem::replace(&mut func.code, arm);
+            self.coerce(func, c.span, to, got)?;
+            let arm = std::mem::replace(&mut func.code, before);
+            code = format!("local.get {x}\nref.test (ref ${})\nif (result {})\n{arm}\nelse\n{code}\nend\n", self.cname(k), self.wt(to));
+        }
         func.scopes.pop();
-        r
+        func.code.push_str(&code);
+        Ok(to)
     }
 
     /// `Record<K, V>`, `Partial<T>`, `Required<T>`, `Pick<T, K>`,

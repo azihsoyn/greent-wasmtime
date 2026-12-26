@@ -24,6 +24,8 @@ use super::{strip, unions, Class, Compiler, Func, Kind, Ty, TyKey, R};
 /// Between the fields in a shape's name, and before each literal of a field.
 const FIELD: char = '\u{1}';
 const LITERAL: char = '\u{2}';
+/// The type that a spread is taken as (`wide_spread`).
+const KIND: &str = "%kind";
 /// Among the literals of a tuple's element: it can be left out. Those of
 /// types start with `s`, `n` or `b`.
 const LEFT_OUT: &str = "?";
@@ -1318,6 +1320,9 @@ impl<'a> Compiler<'a> {
             self.type_env.borrow_mut().pop();
             return r;
         }
+        if let Some(ty) = self.wide_spread(func, o, hint)? {
+            return Ok(ty);
+        }
         let own = own_iterator(o);
         let o = own.as_ref().unwrap_or(o);
         let spreads = self.spreads(func, o)?;
@@ -1654,6 +1659,134 @@ impl<'a> Compiler<'a> {
             self.spread_more(func, id, (c, &obj), e.span(), values, over, from, methods);
         }
         Ok(())
+    }
+
+    /// The types with more visible fields than `c` that a value of `c` can be
+    /// of, those that extend others first.
+    pub(super) fn wider(&self, c: usize) -> Vec<usize> {
+        let more = |k: &usize| *k != c && self.record_value(Ty::Obj(*k)).is_none() && !self.extra_fields(c, *k).is_empty();
+        let mut all: Vec<usize> = self.implementers(c).into_iter().filter(more).collect();
+        let depth = |mut k: usize| {
+            let mut n = 0;
+            while let Some(p) = self.classes[k].parent {
+                (k, n) = (p, n + 1);
+            }
+            n
+        };
+        all.sort_by_key(|k| std::cmp::Reverse(depth(*k)));
+        all
+    }
+
+    /// The fields that a copy of a `k` has and that `c` does not name.
+    fn extra_fields(&self, c: usize, k: usize) -> Vec<Member> {
+        let visible = |n: &str| !(n.starts_with('#') || n.starts_with("__") || n == CALL || accessor_of(n).is_some() || self.hidden(k, n));
+        let fields = self.classes[k].fields.iter().filter(|(n, _)| visible(n) && self.field(c, n).is_none() && self.field(c, &format!("get.{n}")).is_none());
+        fields.map(|(n, t)| Member { name: n.clone(), ty: if *t == Ty::Int { Ty::Num } else { *t }, literals: Vec::new() }).collect()
+    }
+
+    /// `{ ...o, x: 1 }` where the value of `o` can be of a type with more
+    /// fields than the type of `o` says: a literal for each of these types,
+    /// so that the copy has all fields. `None` if there is no such type.
+    fn wide_spread(&mut self, func: &mut Func, o: &ast::ObjectLit, hint: Option<Ty>) -> R<Option<Ty>> {
+        // An `unknown` takes the object as it is.
+        let hint = hint.filter(|h| self.loose || !self.is_unknown(*h));
+        if self.in_javascript || func.name.starts_with("__") || hint.is_some_and(|h| self.is_unknown(h)) || hint.is_some_and(|h| self.record_value(h).is_some()) {
+            return Ok(None);
+        }
+        let chosen = |e: &ast::Expr| matches!(strip(e), ast::Expr::TsAs(a) if matches!(&*a.type_ann, ast::TsType::TsTypeRef(r) if matches!(&r.type_name, ast::TsEntityName::Ident(i) if i.sym.starts_with(KIND))));
+        // What comes before it is computed first, unless nothing shows that.
+        let simple = |p: &ast::PropOrSpread| match p {
+            ast::PropOrSpread::Prop(p) => match &**p {
+                ast::Prop::Shorthand(_) | ast::Prop::Method(_) => true,
+                ast::Prop::KeyValue(kv) => matches!(strip(&kv.value), ast::Expr::Ident(_) | ast::Expr::Lit(_) | ast::Expr::Arrow(_) | ast::Expr::Fn(_)),
+                _ => false,
+            },
+            ast::PropOrSpread::Spread(s) => chosen(&s.expr) || matches!(strip(&s.expr), ast::Expr::Ident(_)),
+        };
+        for (i, p) in o.props.iter().enumerate() {
+            let ast::PropOrSpread::Spread(s) = p else { continue };
+            if chosen(&s.expr) || !o.props[..i].iter().all(simple) {
+                continue;
+            }
+            let Ok(Ty::Obj(c)) = self.type_aside(func, &s.expr) else { continue };
+            if self.record_value(Ty::Obj(c)).is_some() || self.is_tuple(c) {
+                continue;
+            }
+            let wider = self.wider(c);
+            if wider.is_empty() {
+                continue;
+            }
+            if wider.len() >= func.copies {
+                return self.err(s.expr.span(), "the values of these spreads can be of too many types");
+            }
+            let copies = func.copies;
+            func.copies = copies / (wider.len() + 1);
+            let r = self.wide_copy(func, o, i, (c, &wider), hint);
+            func.copies = copies;
+            if let Some(ty) = r? {
+                return Ok(Some(ty));
+            }
+        }
+        Ok(None)
+    }
+
+    /// `wide_spread` for property `i`, a spread of a `c` that can also be one
+    /// of `wider`.
+    fn wide_copy(&mut self, func: &mut Func, o: &ast::ObjectLit, i: usize, (c, wider): (usize, &[usize]), hint: Option<Ty>) -> R<Option<Ty>> {
+        let ast::PropOrSpread::Spread(s) = &o.props[i] else { unreachable!("found by `wide_spread`") };
+        let span = s.expr.span();
+        let n = func.label_ids;
+        func.label_ids += 1;
+        let from = format!("%spread{n}");
+        func.scopes.push(HashMap::new());
+        let before = func.code.clone();
+        self.expr(func, &s.expr)?;
+        self.bind_local(func, &from, Ty::Obj(c));
+        // The literal for a value of class `k`.
+        let of = |me: &mut Self, func: &mut Func, k: usize, hint: Option<Ty>| {
+            let name = format!("{KIND}{n}");
+            let mut env = me.type_env.borrow().last().cloned().unwrap_or_default();
+            env.insert(name.clone(), Ty::Obj(k));
+            me.type_env.borrow_mut().push(env);
+            let as_kind = ast::TsAsExpr { span, expr: Box::new(ident(&from, span)), type_ann: Box::new(super::library::type_named(&name, span)) };
+            let mut o = o.clone();
+            o.props[i] = ast::PropOrSpread::Spread(ast::SpreadElement { dot3_token: span, expr: Box::new(ast::Expr::TsAs(as_kind)) });
+            let r = me.aside_hint(func, &ast::Expr::Object(o), hint);
+            me.type_env.borrow_mut().pop();
+            r
+        };
+        let base = of(self, func, c, hint);
+        let (to, mut code) = match base {
+            Ok((Ty::Obj(to), code)) => (to, code),
+            Ok(_) => {
+                func.scopes.pop();
+                func.code = before;
+                return Ok(None);
+            }
+            Err(e) => {
+                func.scopes.pop();
+                return Err(e);
+            }
+        };
+        let (_, x, _) = func.binding(&from).map(|(w, t, m)| (t, w, m)).expect("bound above");
+        for &k in wider.iter().rev() {
+            let mut members = self.object_members(to, span)?;
+            members.retain(|m| m.name != CALL);
+            for m in self.extra_fields(c, k) {
+                if self.field(to, &m.name).is_none() {
+                    members.push(m);
+                }
+            }
+            let wide = self.shape(span, members)?;
+            let (got, arm) = of(self, func, k, Some(wide))?;
+            let before = std::mem::replace(&mut func.code, arm);
+            self.coerce(func, span, Ty::Obj(to), got)?;
+            let arm = std::mem::replace(&mut func.code, before);
+            code = format!("local.get {x}\nref.test (ref ${})\nif (result {})\n{arm}\nelse\n{code}\nend\n", self.cname(k), self.wt(Ty::Obj(to)));
+        }
+        func.scopes.pop();
+        func.code.push_str(&code);
+        Ok(Some(Ty::Obj(to)))
     }
 
     /// The fields that `obj`, a `c` by its type, only has if it is of a type

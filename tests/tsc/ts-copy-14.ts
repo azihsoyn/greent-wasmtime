@@ -1,0 +1,1 @@
+class B { n = 0; add(by: number) { return this.n += by; } } const b = new B(); console.log(b.add.call(b, 1), b.add.apply(b, [2]), Array.prototype.slice.call([1, 2, 3], 1), Object.prototype.hasOwnProperty.call(b, "n"), Object.prototype.toString.call([]));

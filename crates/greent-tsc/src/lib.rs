@@ -78,6 +78,8 @@ mod nested;
 mod narrow;
 mod numstr;
 mod objects;
+mod applied;
+mod read_only;
 mod overloads;
 mod private;
 mod queries;
@@ -683,6 +685,8 @@ struct Func {
     /// The variables that can be `undefined`, though TypeScript does not
     /// say so: a `return` gives it on, and other reads miss it.
     perhaps: HashSet<String>,
+    /// How many literals one with spreads may still become (`wide_spread`).
+    copies: usize,
     /// The constants (by their keys) that are never `true`: of
     /// `const m = ok && re.exec(s)`, only `false` is left of `ok`.
     never_true: HashSet<String>,
@@ -734,6 +738,7 @@ impl Func {
             resume: None,
             tested: Default::default(),
             perhaps: HashSet::new(),
+            copies: MOST_COPIES,
             never_true: HashSet::new(),
             assigned_inside: HashSet::new(),
             code: String::new(),
@@ -3754,7 +3759,17 @@ impl<'a> Compiler<'a> {
             if leaves_int(want, got) {
                 self.spec.num_params.insert((callee.clone(), i));
             }
-            self.pass(func, a.span(), want, got)?;
+            // A default, which is a constant, takes the place of `undefined`.
+            if let (Some(value), false) = (defaults[i].filter(|_| args.get(i).is_some()), int || callee.starts_with("__") || self.is_unknown(got) || self.in_javascript) {
+                if self.takes_undefined(got) && !self.takes_undefined(want) && !matches!(got, Ty::Union(u) if self.members(u).contains(&Ty::Null)) {
+                    self.or_constant(func, a.span(), (want, got), value)?;
+                    continue;
+                }
+            }
+            let copied = !callee.starts_with("__") && !(sig.rest && i + 1 == args.len()) && self.wide_copy_of(func, a.span(), (&name.sym, i), (want, got))?;
+            if !copied {
+                self.pass(func, a.span(), want, got)?;
+            }
         }
         if int {
             func.emit(&format!("call $i_{callee}"));
@@ -3763,6 +3778,34 @@ impl<'a> Compiler<'a> {
         let wrap = func.kind == Kind::Plain && self.int_version(&callee);
         func.emit(&format!("call ${}_{callee}", if wrap { "w" } else { "f" }));
         Ok(ret)
+    }
+}
+
+impl<'a> Compiler<'a> {
+    /// The value on the stack, a `got`, as a `want`, or the constant `value`
+    /// if it is `undefined`.
+    fn or_constant(&mut self, func: &mut Func, span: Span, (want, got): (Ty, Ty), value: &'a ast::Expr) -> R<()> {
+        let name = format!("%d{}", func.label_ids);
+        func.label_ids += 1;
+        func.scopes.push(HashMap::new());
+        self.bind_local(func, &name, got);
+        let x = func.binding(&name).expect("bound above").0;
+        func.emit(&format!("local.get {x}"));
+        self.test_nullish(func, got, false, true);
+        func.emit(&format!("if (result {})", self.wt(want)));
+        let default = self.init(func, value, Some(want), records::Missing::Trap)?;
+        self.coerce(func, span, want, default)?;
+        func.emit(&format!("else\nlocal.get {x}"));
+        if got == Ty::Opt {
+            self.coerce(func, span, want, Ty::Num)?;
+        } else {
+            let rest = self.non_nullish(got);
+            self.take(func, rest);
+            self.coerce(func, span, want, rest)?;
+        }
+        func.emit("end");
+        func.scopes.pop();
+        Ok(())
     }
 }
 
@@ -3813,6 +3856,9 @@ fn strip(e: &ast::Expr) -> &ast::Expr {
         e => e,
     }
 }
+
+/// The most literals that one with spreads becomes.
+const MOST_COPIES: usize = 512;
 
 /// An integer literal that fits an i32, possibly negated.
 fn int_literal(e: &ast::Expr) -> Option<i64> {

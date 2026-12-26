@@ -35,7 +35,10 @@ impl Functions {
     fn stored(&mut self, name: &str, value: &ast::Expr) {
         match value {
             ast::Expr::Paren(p) => self.stored(name, &p.expr),
-            ast::Expr::Arrow(a) => self.add(a.span.lo.0, name, count(a.params.iter()) + ((a.is_async as usize) << 16)),
+            ast::Expr::Arrow(a) => {
+                let bound = super::applied::of_bound(a, name).then(|| format!("bound {name}"));
+                self.add(a.span.lo.0, bound.as_deref().unwrap_or(name), count(a.params.iter()) + ((a.is_async as usize) << 16));
+            }
             ast::Expr::Fn(f) => self.function(&f.function, f.ident.as_ref().map_or(name, |i| &i.sym)),
             _ => {}
         }
