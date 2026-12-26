@@ -1,0 +1,15 @@
+[ 'a!', 'b!' ]
+a-b [ 'a', 'b' ]
+a-b-c
+[ 'a', 'b', 'c' ] [ 'b', 'c' ]
+[ 'a', 'b' ] true
+[ 2, 1 ] 1 [ 1, 2 ]
+Set(2) { 1, 5 }
+[ 'aa', 'bb', 'cc' ] [ 200, 400 ]
+[ 0, 4 ] true
+[ 'a', undefined ] a|a| [] bc
+TypeError
+z 0
+false undefined
+[ 2, 3, 2, 4, 6 ]
+2 [ 5 ] cba

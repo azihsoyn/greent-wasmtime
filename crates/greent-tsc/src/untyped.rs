@@ -1478,6 +1478,11 @@ impl Plainer {
             };
             let callee = match (of, member_prop(f)) {
                 ("Object", "toString") => Some(ast::Expr::Ident(ast::Ident::new_no_ctxt("__tag".into(), f.span))),
+                // Those that change an array only work on one here.
+                ("Array", "at" | "every" | "filter" | "find" | "findIndex" | "findLast" | "findLastIndex" | "flatMap" | "forEach" | "includes" | "indexOf" | "join" | "lastIndexOf" | "map" | "reduce" | "reduceRight" | "slice" | "some") => {
+                    let obj = Box::new(super::this::call("__arrayLike", vec![this.clone()], f.span));
+                    Some(ast::Expr::Member(ast::MemberExpr { span: f.span, obj, prop: f.prop.clone() }))
+                }
                 ("Array" | "String", _) | ("Object", "hasOwnProperty") => Some(ast::Expr::Member(ast::MemberExpr { span: f.span, obj: Box::new(this.clone()), prop: f.prop.clone() })),
                 _ => None,
             };
