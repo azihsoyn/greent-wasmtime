@@ -34,7 +34,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
-        n: [1, 2, 3, 4, 5, 6, 7, 8]
+        n: [1, 2, 3, 4]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -43,25 +43,28 @@ jobs:
       # main, without and with the prototype.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: main
-          path: greent
+          repository: bytecodealliance/wasmtime
+          path: wasmtime
 
       - name: Build
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target wasm32-wasip2 --target wasm32-wasip1
           rustup default "$RUST_TOOLCHAIN"
-          cd greent
-          git submodule update --init --depth 1 vendor/wasmtime-src
+          cd wasmtime
+          git log -1 --format=%H
+          grep '^sha2 = ' Cargo.toml
+          git submodule update --init --depth 1
           cargo build --release --locked
-          cp target/release/greent "$RUNNER_TEMP/greent-old"
-          git apply "$GITHUB_WORKSPACE/exp/sha2.patch"
-          cargo build --release --locked
+          cp target/release/wasmtime "$RUNNER_TEMP/wasmtime-old"
+          sed -i 's/^sha2 = { version = "[^"]*"/sha2 = { version = "0.11.3"/' Cargo.toml
+          cargo build --release
+          cargo tree -i sha2@0.11.3 --depth 1
           rustc -O --target wasm32-wasip2 ../exp/mem/mem.rs -o "$RUNNER_TEMP/mem.wasm"
           rustc -O --target wasm32-wasip1 ../exp/mem/mem.rs -o "$RUNNER_TEMP/module.wasm"
 
       - name: Measure
         shell: bash
-        run: python3 exp/mem/key.py "$RUNNER_TEMP/greent-old" "$PWD/greent/target/release/greent" "$RUNNER_TEMP" | tee -a "$GITHUB_STEP_SUMMARY"
+        run: python3 exp/mem/key-wasmtime.py "$RUNNER_TEMP/wasmtime-old" "$PWD/wasmtime/target/release/wasmtime" "$RUNNER_TEMP" | tee -a "$GITHUB_STEP_SUMMARY"
 
   probe:
     if: inputs.mode == 'profile'
