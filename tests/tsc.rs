@@ -1782,3 +1782,9 @@ fn string_hashes_between_threads() {
 fn json_typed_matches_node() {
     run("json-typed");
 }
+
+/// The text of numbers of all sizes, as strings and in JSON.
+#[test]
+fn number_text_matches_node() {
+    run("number-text");
+}

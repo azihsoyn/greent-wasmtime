@@ -166,7 +166,12 @@ pub(super) const CODE: &str = r#"
   (local $x i32) (local $rest i32) (local $n i32) (local $at i32) (local $out (ref $U))
   (local.set $x (i32.trunc_sat_f64_s (local.get $v)))
   (if (i32.or (f64.ne (f64.convert_i32_s (local.get $x)) (local.get $v)) (i32.eq (local.get $x) (i32.const 0x80000000)))
-    (then (call $out_text (call $num_str (local.get $v))) (return)))
+    (then
+      ;; NaN, the infinities, and the others.
+      (if (f64.ne (f64.sub (local.get $v) (local.get $v)) (f64.const 0)) (then (call $out_text (call $num_str (local.get $v))) (return)))
+      (local.set $out (call $out_room (i32.const 26)))
+      (global.set $out_n (i32.add (global.get $out_n) (call $num_put (local.get $out) (global.get $out_n) (local.get $v))))
+      (return)))
   (local.set $out (call $out_room (i32.const 11)))
   (local.set $at (global.get $out_n))
   (if (i32.lt_s (local.get $x) (i32.const 0))
