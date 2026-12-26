@@ -226,7 +226,7 @@ impl<'a> Compiler<'a> {
     /// member becomes an `any`.
     pub(super) fn holder(&mut self, func: &mut Func, of: &ast::Expr, ty: Ty, prop: &ast::MemberProp, sets: bool) -> R<Ty> {
         let span = right_span(of);
-        if !self.loose_arrays(func) || matches!(strip(of), ast::Expr::This(_) | ast::Expr::New(_)) {
+        if !self.loose_arrays(func) {
             return Ok(ty);
         }
         let name = field(prop);

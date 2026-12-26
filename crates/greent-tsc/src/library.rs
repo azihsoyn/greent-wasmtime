@@ -149,10 +149,10 @@ impl<'a> Compiler<'a> {
                 }
                 return Ok(ty);
             }
-            ("splice", 1..) if !spread => {
+            ("splice" | "toSpliced", 1..) if !spread => {
                 let count = args.get(1).cloned().unwrap_or_else(|| arg(number(f64::INFINITY, c.span)));
                 let items = arg(array_lit(args.get(2..).unwrap_or(&[]), c.span));
-                return self.library_call(func, c.span, "__array_splice", ty, vec![args[0].clone(), count, items], None);
+                return self.library_call(func, c.span, &format!("__array_{method}"), ty, vec![args[0].clone(), count, items], None);
             }
             ("unshift", _) => {
                 return self.library_call(func, c.span, "__array_unshift", ty, vec![arg(array_lit(args, c.span))], None);

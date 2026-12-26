@@ -65,6 +65,7 @@ mod symbols;
 mod system;
 mod takes;
 mod threads;
+mod templates;
 mod this;
 mod typed;
 mod dynamic;

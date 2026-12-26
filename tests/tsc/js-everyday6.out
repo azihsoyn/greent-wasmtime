@@ -1,0 +1,21 @@
+4 6 add
+9
+square 4 dot 0 undefined
+a|b\n|c1,23 a\n1
+true [ 'x', '' ]
+Set(4) { 1, 2, 3, 4 } Set(1) { 2 } Set(2) { 2, 3 } Set(3) { 1, 2, 4 }
+true true false
+closed
+[ 9, 25, 49 ]
+closed
+closed
+5 true true
+16 [ 'a1' ]
+1 [ 2, 1 ] [ 3, 5, 6, 1 ]
+Bob is 42 and {"a":[1,"x"]}%
+{ a: [Object] } {
+  a: { b: { c: { d: {} } } }
+} {
+  a: 1,
+  b: 2
+}

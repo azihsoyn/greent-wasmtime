@@ -144,6 +144,8 @@ struct Joiner<'a> {
     functions: std::cell::RefCell<super::names::Functions>,
     /// The files that `new Worker` starts.
     workers: Vec<PathBuf>,
+    /// Whether there is a `%j`, which `console.log` writes as JSON.
+    formats_json: std::cell::Cell<bool>,
 }
 
 /// The name of a statement before the statements of `Worker` file `k`.
@@ -166,7 +168,7 @@ pub(super) fn position(cm: &SourceMap, span: Span) -> String {
 }
 
 pub(super) fn join(cm: &Lrc<SourceMap>, filename: &str, source: String, load: Load) -> R<Joined> {
-    let mut j = Joiner { cm, load, files: Vec::new(), ids: HashMap::new(), of: 0, javascript: Default::default(), lifted: Default::default(), functions: Default::default(), workers: Vec::new() };
+    let mut j = Joiner { cm, load, files: Vec::new(), ids: HashMap::new(), of: 0, formats_json: Default::default(), javascript: Default::default(), lifted: Default::default(), functions: Default::default(), workers: Vec::new() };
     let main = normal(Path::new(filename));
     let mut roots = vec![j.add(&main, filename, source.clone())?];
     while let Some(path) = j.workers.get(j.of).cloned() {
@@ -202,6 +204,9 @@ impl Joiner<'_> {
     }
 
     fn parse(&self, name: &str, source: String) -> R<ast::Module> {
+        if name != "library.ts" && source.contains("%j") {
+            self.formats_json.set(true);
+        }
         let fm = self.cm.new_source_file(Lrc::new(FileName::Custom(name.into())), source);
         let mut parser = Parser::new(Syntax::Typescript(TsSyntax::default()), StringInput::from(&*fm), None);
         let module = parser.parse_module();
@@ -560,8 +565,8 @@ impl Joiner<'_> {
 
     /// Adds the types to the files of JavaScript, and simplifies them as
     /// `parse` does the others.
-    fn typed(&self, scripts: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<String>>, renamed: &[(String, String)]) -> R<(bool, bool)> {
-        let super::untyped::Added { taken, by_name } = super::untyped::add_types(scripts, outside);
+    fn typed(&self, scripts: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<String>>, renamed: &[(String, String)]) -> R<(bool, bool, Vec<(String, String)>)> {
+        let super::untyped::Added { taken, by_name, names } = super::untyped::add_types(scripts, outside);
         if !taken.is_empty() {
             let mut functions = self.functions.borrow_mut();
             let mut names = Vec::new();
@@ -606,7 +611,7 @@ impl Joiner<'_> {
         }
         match simpler.error.take().or(generators.error.take()) {
             Some((span, why)) => self.err(span, why),
-            None => Ok((by_name, values)),
+            None => Ok((by_name, values, names)),
         }
     }
 
@@ -684,13 +689,18 @@ impl Joiner<'_> {
         }
         let mut wanted: HashSet<String> = HashSet::new();
         let mut library_text = LIBRARY.to_string();
+        if self.formats_json.get() {
+            let none = "function __formatJson(x: unknown): string {";
+            library_text = library_text.replacen(none, &format!("{none} if (true) return __JSON_stringify(x) ?? \"undefined\";"), 1);
+        }
         let mut methods: Vec<String> = Vec::new();
         let mut replaced: &[&str] = &[];
         if !scripts.is_empty() {
             let mut outside = Idents::default();
             body.iter().for_each(|i| i.visit_with(&mut outside));
             let typed = self.files.iter().any(|f| !f.javascript && !f.built_in);
-            let (by_name, values) = self.typed(&mut scripts, typed.then_some(&outside.0), &renamed)?;
+            let (by_name, values, names) = self.typed(&mut scripts, typed.then_some(&outside.0), &renamed)?;
+            renamed.splice(0..0, names);
             if values {
                 replaced = &super::class_values::ASKED;
             }
@@ -700,7 +710,7 @@ impl Joiner<'_> {
                 methods = names.0.into_iter().collect();
                 let cases: String = methods.iter().enumerate().map(|(i, n)| format!(" case \"{n}\": return x.{NAMED}{i};")).collect();
                 let none = "function __methodNamed(x: any, key: string): unknown {";
-                library_text = LIBRARY.replacen(none, &format!("{none} switch (key) {{{cases} }}"), 1);
+                library_text = library_text.replacen(none, &format!("{none} switch (key) {{{cases} }}"), 1);
             }
             let mut names = Idents::default();
             scripts.iter().for_each(|s| s.visit_with(&mut names));
