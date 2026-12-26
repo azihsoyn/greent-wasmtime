@@ -333,26 +333,24 @@ impl Rewriter {
     }
 
     /// Before an unshared wait's atomic load: drops the value and timeout,
-    /// keeps the address, and traps out of bounds if it is past 4 GiB with
-    /// the offset (a wait checks that before alignment; the load does not).
+    /// keeps the address, and traps out of bounds if it is past the address
+    /// space (4 GiB or 2^64) with the offset (a wait checks that before alignment; the load does not).
     fn unshared_wait(&mut self, f: &mut Function, scratch: u32, memarg: &wasmparser::MemArg) -> Result<(), Error<RewriteError>> {
         f.instruction(&Instruction::Drop).instruction(&Instruction::Drop);
-        // A 64-bit address cannot pass the end of the address space with
-        // the offset without the load trapping the same way.
-        if self.is_memory64(memarg) {
-            return Ok(());
-        }
+        // The largest address of the memory's type.
+        let memory64 = self.is_memory64(memarg);
+        let (scratch, last) = if memory64 { (scratch + 1, u64::MAX) } else { (scratch, u32::MAX.into()) };
         f.instruction(&Instruction::LocalTee(scratch));
-        f.instruction(&Instruction::I64ExtendI32U);
-        f.instruction(&Instruction::I64Const(memarg.offset as i64));
-        f.instruction(&Instruction::I64Add);
-        f.instruction(&Instruction::I64Const(u32::MAX.into()));
+        if !memory64 {
+            f.instruction(&Instruction::I64ExtendI32U);
+        }
+        f.instruction(&Instruction::I64Const((last - memarg.offset) as i64));
         f.instruction(&Instruction::I64GtU);
         f.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
-        // Address and offset both u32::MAX: past the end of any 32-bit memory.
-        f.instruction(&Instruction::I32Const(-1));
+        // Address and offset both the largest: past the end of any memory.
+        f.instruction(&if memory64 { Instruction::I64Const(-1) } else { Instruction::I32Const(-1) });
         let mut end = *memarg;
-        end.offset = u32::MAX.into();
+        end.offset = last;
         end.align = 0;
         f.instruction(&Instruction::I32Load8U(self.mem_arg(end)?));
         f.instruction(&Instruction::Drop);
@@ -551,7 +549,7 @@ impl Reencode for Rewriter {
         code: &mut wasm_encoder::CodeSection,
         func: wasmparser::FunctionBody<'_>,
     ) -> Result<(), Error<RewriteError>> {
-        // The parsed locals and, last, an i32 scratch local.
+        // The parsed locals and, last, an i32 and an i64 scratch local.
         let mut locals = Vec::new();
         let mut scratch = self.func_params[self.next_body];
         self.next_body += 1;
@@ -561,6 +559,7 @@ impl Reencode for Rewriter {
             locals.push((count, self.val_type(ty)?));
         }
         locals.push((1, wasm_encoder::ValType::I32));
+        locals.push((1, wasm_encoder::ValType::I64));
         let mut f = Function::new(locals);
         let mut reader = func.get_operators_reader()?;
         while !reader.eof() {
@@ -568,7 +567,7 @@ impl Reencode for Rewriter {
                 // A wait on a memory that was not shared traps (threads
                 // proposal); greent made it shared, so trap here instead of
                 // waiting on it, perhaps for ever. A bad address traps first,
-                // in Wasmtime's order: past 4 GiB, then misaligned (as an
+                // in Wasmtime's order: past the address space, then misaligned (as an
                 // atomic load checks), then past the memory's end.
                 Operator::MemoryAtomicWait32 { memarg } if self.made_shared(&memarg) => {
                     self.unshared_wait(&mut f, scratch, &memarg)?;

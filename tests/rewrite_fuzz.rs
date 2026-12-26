@@ -453,26 +453,29 @@ fn rewritten_modules_behave_like_the_originals() {
 }
 
 /// A wait on an unshared memory traps for its address in Wasmtime's order:
-/// past 4 GiB with the offset, then misaligned, then past the memory's end,
-/// and the rewrite keeps that order (an atomic load alone checks alignment
-/// first, even past 4 GiB).
+/// past the address space (4 GiB or 2^64) with the offset, then misaligned,
+/// then past the memory's end, and the rewrite keeps that order (an atomic
+/// load alone checks alignment first, even past the address space).
 #[test]
 fn unshared_waits_trap_like_the_originals() {
     let engine = engine();
-    let mut funcs = String::new();
-    let mut n = 0;
-    for (addr, offset) in [(-1, 471869), (-1, 1), (3, 0), (65533, 0), (65536, 0), (0, 0)] {
-        for (op, value) in [("memory.atomic.wait32", "i32.const 1"), ("memory.atomic.wait64", "i64.const 1")] {
-            funcs.push_str(&format!(
-                "(func (export \"f{n}\") (result i32) ({op} offset={offset} (i32.const {addr}) ({value}) (i64.const 0)))\n"
-            ));
-            n += 1;
+    for memory in ["i32", "i64"] {
+        let mut funcs = String::new();
+        let mut n = 0;
+        for (addr, offset) in [(-1, 471869), (-1, 1), (3, 0), (65533, 0), (65536, 0), (0, 0)] {
+            for (op, value) in [("memory.atomic.wait32", "i32.const 1"), ("memory.atomic.wait64", "i64.const 1")] {
+                funcs.push_str(&format!(
+                    "(func (export \"f{n}\") (result i32) \
+                     ({op} offset={offset} ({memory}.const {addr}) ({value}) (i64.const 0)))\n"
+                ));
+                n += 1;
+            }
         }
+        let wasm = wat::parse_str(format!("(module (memory {memory} 1)\n{funcs})")).unwrap();
+        let mut tally = Tally::default();
+        compare(&engine, &wasm, &mut tally).unwrap();
+        assert_eq!(tally.calls, n);
     }
-    let wasm = wat::parse_str(format!("(module (memory 1)\n{funcs})")).unwrap();
-    let mut tally = Tally::default();
-    compare(&engine, &wasm, &mut tally).unwrap();
-    assert_eq!(tally.calls, n);
 }
 
 #[test]
