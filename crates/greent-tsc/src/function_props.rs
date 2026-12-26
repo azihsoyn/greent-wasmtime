@@ -386,6 +386,11 @@ impl Visit for WithFields {
     fn visit_ts_call_signature_decl(&mut self, _: &ast::TsCallSignatureDecl) {
         self.0 = true;
     }
+    fn visit_ts_method_signature(&mut self, m: &ast::TsMethodSignature) {
+        // A generic function (`generic_members.rs`).
+        self.0 |= matches!(&*m.key, ast::Expr::Ident(k) if &*k.sym == super::objects::CALL);
+        m.visit_children_with(self);
+    }
     fn visit_ts_intersection_type(&mut self, t: &ast::TsIntersectionType) {
         self.0 |= t.types.iter().any(|t| matches!(super::strip_ts(t), ast::TsType::TsFnOrConstructorType(_)));
         t.visit_children_with(self);

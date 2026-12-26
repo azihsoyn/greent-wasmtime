@@ -19,7 +19,7 @@ use super::{Compiler, Func, R, Sig, Ty};
 
 /// More instances of generic classes than this are taken for a class that
 /// names ever larger instances of itself.
-const MAX_CLASS_INSTANCES: usize = 500;
+pub(super) const MAX_CLASS_INSTANCES: usize = 500;
 
 /// A type that means the same in every compile: `Ty` numbers arrays,
 /// functions and unions in the order one compile meets them.
@@ -307,6 +307,12 @@ impl<'a> Compiler<'a> {
     pub(super) fn instance(&mut self, func: &mut Func, c: &ast::CallExpr, name: &str, span: Span) -> R<String> {
         let f: &'a ast::Function = self.generics[name];
         let args = self.type_args(func, c, f, name, span, HashMap::new())?;
+        self.instance_for(name, args)
+    }
+
+    /// The same for the instance with these type arguments.
+    pub(super) fn instance_for(&mut self, name: &str, args: Vec<Ty>) -> R<String> {
+        let f: &'a ast::Function = self.generics[name];
         let env = Self::type_params(f).into_iter().zip(args.iter().copied()).collect();
         let key = (name.to_string(), args);
         let idx = match self.instances.iter().position(|i| *i == key) {
@@ -335,7 +341,7 @@ impl<'a> Compiler<'a> {
 
     /// The type arguments of call `c` of `f`, given or inferred. `env` is
     /// what the type parameters around `f` stand for.
-    fn type_args(
+    pub(super) fn type_args(
         &mut self,
         func: &mut Func,
         c: &ast::CallExpr,
@@ -450,7 +456,7 @@ impl<'a> Compiler<'a> {
     fn method_envs(&self, id: usize, root: usize, name: &str, tps: &[String]) -> Vec<(String, HashMap<String, Ty>)> {
         let root = &self.classes[root].name;
         let all = self.spec.method_instances.iter().enumerate();
-        all.filter(|(_, (c, m, _))| c == root && m == name)
+        all.filter(|(_, (c, m, k))| (c == root || c == super::generic_members::ANY_CLASS && k.len() == tps.len()) && m == name)
             .map(|(i, (_, _, keys))| {
                 let mut env = self.classes[id].env.clone();
                 env.extend(tps.iter().cloned().zip(keys.iter().map(|k| self.key_ty(k))));
@@ -741,7 +747,7 @@ impl<'a> Compiler<'a> {
 
     /// Binds what `ts` (a parameter's declared type) says of the type
     /// parameters, given the argument's type `got`.
-    fn unify(&self, ts: &ast::TsType, got: Ty, tps: &[String], env: &mut HashMap<String, Ty>) {
+    pub(super) fn unify(&self, ts: &ast::TsType, got: Ty, tps: &[String], env: &mut HashMap<String, Ty>) {
         let got = if let Ty::Lit(_) = got { Ty::Str } else { got };
         // A function with fields of its own, where a function is expected.
         let got = match super::strip_ts(ts) {

@@ -724,7 +724,7 @@ impl<'a> Compiler<'a> {
             // Of `Map` and `Set`.
             return self.classes[c].name != "__Record" && self.record_value(Ty::Obj(c)).is_none();
         }
-        if name == super::grown::MORE || name == super::objects::CALL {
+        if name == super::grown::MORE || self.version(c, name).is_some_and(|(base, first)| base == super::objects::CALL || !first) || name == super::objects::CALL {
             return true;
         }
         if self.marked(c, name) || self.inner(c, name) {
@@ -900,7 +900,7 @@ impl<'a> Compiler<'a> {
         // Without private fields; those of a getter or setter have its name.
         let shown = |f: &(String, Ty)| match (f.0.strip_prefix("get."), f.1) {
             (Some(name), Ty::Fn(g)) => Some((name.to_string(), self.sig_of(g).ret)),
-            _ => (!f.0.starts_with('#') && !f.0.starts_with("set.") && !self.hidden(id, &f.0)).then(|| f.clone()),
+            _ => (!f.0.starts_with('#') && !f.0.starts_with("set.") && !self.hidden(id, &f.0)).then(|| (self.version(id, &f.0).map_or(f.0.as_str(), |v| v.0).to_string(), f.1)),
         };
         let fields: Vec<(String, Ty)> = self.classes[id].fields.iter().filter_map(shown).collect();
         if !self.plain_keys(ty) && self.loose_arrays(func) {

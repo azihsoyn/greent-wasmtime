@@ -379,6 +379,7 @@ impl Joiner<'_> {
                 super::class_values::targets(&mut module);
                 super::known::values(&mut module);
                 super::function_props::typed(&mut module);
+                super::setters::typed(&mut module);
                 super::deletes::copies(&mut module);
             }
         }
@@ -1254,6 +1255,7 @@ impl Joiner<'_> {
             }
         }
         super::static_this::rewrite(&mut body);
+        super::generic_members::rewrite(&mut body);
         super::ctors::types(&mut body);
         // A program without JavaScript: `typed` has done this for the others.
         if with_setters.is_empty() && !self.files.iter().any(|f| f.javascript) {

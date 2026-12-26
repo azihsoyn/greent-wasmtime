@@ -1905,3 +1905,17 @@ fn ts_gaps_7_matches_node() {
 fn ts_using_matches_node() {
     run("ts-using");
 }
+
+/// Generic methods of object types, and generic functions as values.
+#[test]
+fn ts_generic_values_match_node() {
+    for name in ["visitor", "container", "functions", "option", "inherited", "tools", "api", "shown", "limit"] {
+        run(&format!("ts-generic-{name}"));
+    }
+}
+
+/// Setters without types, and `x.constructor === C`.
+#[test]
+fn ts_setters_match_node() {
+    run("ts-setters");
+}

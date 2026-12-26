@@ -302,6 +302,7 @@ impl<'a> Compiler<'a> {
         for c in 0..count {
             for i in 0..self.classes[c].fields.len() {
                 let name = &self.classes[c].fields[i].0;
+                let name = self.version(c, name).map_or(name.as_str(), |v| v.0);
                 let name = name.strip_prefix("get.").unwrap_or(name).encode_utf16().collect();
                 lits.push(self.lit_index(name));
             }

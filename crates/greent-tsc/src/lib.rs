@@ -59,6 +59,7 @@ mod packages;
 mod exceptions;
 mod flow;
 mod function_props;
+mod generic_members;
 mod generic_props;
 mod generics;
 mod globals;
@@ -89,6 +90,7 @@ mod promises;
 mod protos;
 mod prototypes;
 mod returns;
+mod setters;
 mod static_this;
 mod strings;
 mod symbols;
@@ -231,6 +233,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) 
     let mut spec = Spec::default();
     let no_class = ast::Class::default();
     let nowhere = undeclared::names(module);
+    let members = generic_members::functions(module);
     loop {
         let mut c = Compiler {
             at: &at,
@@ -270,6 +273,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) 
             assigned_inside: HashSet::new(),
             no_class: &no_class,
             generic_objects: HashMap::new(),
+            members: &members,
             aliases: HashMap::new(),
             conforming: RefCell::new(Vec::new()),
             new_flows: RefCell::new(BTreeSet::new()),
@@ -499,6 +503,8 @@ struct Compiler<'a> {
     /// parameters, and the type aliases that are not object types.
     no_class: &'a ast::Class,
     generic_objects: HashMap<String, objects::ObjectDecl<'a>>,
+    /// The generic methods of object types (`generic_members.rs`).
+    members: &'a generic_members::Functions,
     aliases: HashMap<String, &'a ast::TsTypeAliasDecl>,
     /// The pairs being compared by `conforms`, what goes into `Spec::flows`,
     /// and the functions for open types' fields that are needed.
@@ -2459,7 +2465,14 @@ impl<'a> Compiler<'a> {
                 }
                 self.fn_value(func, &i.sym)
             }
-            E::Arrow(_) | E::Fn(_) => self.closure(func, e, None),
+            E::Ident(i) if self.is_generic(func, &i.sym) => match self.generic_value(func, e, None)? {
+                Some(ty) => Ok(ty),
+                None => self.err(i.span, format!("`{}` is not declared", i.sym)),
+            },
+            E::Arrow(_) | E::Fn(_) => match self.generic_value(func, e, None)? {
+                Some(ty) => Ok(ty),
+                None => self.closure(func, e, None),
+            },
             E::Ident(i) if func.binding(&i.sym).is_none() && self.is_absent(func, &i.sym) => {
                 if i.optional {
                     // `globalThis.x`
@@ -3112,6 +3125,9 @@ impl<'a> Compiler<'a> {
         if b.op == B::InstanceOf {
             return self.instance_of(func, b);
         }
+        if let Some(ty) = self.made_by(func, b)? {
+            return Ok(ty);
+        }
         if b.op == B::In {
             return self.has_key(func, b);
         }
@@ -3576,6 +3592,9 @@ impl<'a> Compiler<'a> {
                 let unknown = self.unknown();
                 self.coerce(func, c.span, unknown, ty)?;
                 return self.any_call(func, c.span, &c.args);
+            }
+            if self.is_generic_fn(ty) {
+                return self.generic_call(func, c, callee);
             }
             let mut code = code;
             let before = std::mem::replace(&mut func.code, code);

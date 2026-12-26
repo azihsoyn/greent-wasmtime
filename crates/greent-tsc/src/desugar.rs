@@ -156,6 +156,15 @@ fn shown_binary(b: &ast::BinExpr) -> Option<ast::TsType> {
     Some(keyword(kind, b.span))
 }
 
+/// `(x) => f(x)`
+pub(super) fn passing(f: &ast::Expr) -> ast::Expr {
+    let (span, x) = (f.span(), "%x");
+    let params = vec![ast::Pat::Ident(name(x, span).into())];
+    let body = call(f.clone(), vec![ident(x, span)], span);
+    let body = Box::new(ast::ArrowFunctionBody::Expr(Box::new(body)));
+    ast::Expr::Arrow(ast::ArrowExpr { span, params, body, ..Default::default() })
+}
+
 /// The type of what a call of a function of the language gives, by its name.
 fn shown_call(c: &ast::CallExpr) -> Option<ast::TsKeywordTypeKind> {
     use ast::TsKeywordTypeKind as K;
@@ -1041,11 +1050,7 @@ impl VisitMut for File {
                     _ => false,
                 };
                 if a.spread.is_none() && known {
-                    let (span, x) = (a.expr.span(), "%x");
-                    let params = vec![ast::Pat::Ident(name(x, span).into())];
-                    let body = call((*a.expr).clone(), vec![ident(x, span)], span);
-                    let body = Box::new(ast::ArrowFunctionBody::Expr(Box::new(body)));
-                    *a.expr = ast::Expr::Arrow(ast::ArrowExpr { span, params, body, ..Default::default() });
+                    *a.expr = passing(&a.expr);
                 }
             }
         }

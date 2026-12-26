@@ -35,7 +35,7 @@ pub(super) enum Object<'a> {
 #[derive(Clone, Copy)]
 pub(super) struct ObjectDecl<'a> {
     pub(super) type_params: &'a Option<Box<ast::TsTypeParamDecl>>,
-    extends: &'a [ast::TsExprWithTypeArgs],
+    pub(super) extends: &'a [ast::TsExprWithTypeArgs],
     pub(super) members: &'a [ast::TsTypeElement],
 }
 
@@ -479,7 +479,13 @@ impl<'a> Compiler<'a> {
                 }
                 ast::TsTypeElement::TsMethodSignature(m) => {
                     if m.type_params.is_some() {
-                        return self.err(m.span, "methods with type parameters are not supported in object types yet");
+                        let ast::Expr::Ident(k) = &*m.key else { return self.err(e.span(), "a field needs a plain name") };
+                        for (name, ty) in self.member_versions(m, &k.sym)? {
+                            let ty = if m.optional { self.optional(ty) } else { ty };
+                            out.retain(|o| o.name != name);
+                            out.push(Member { name, ty, literals: Vec::new() });
+                        }
+                        continue;
                     }
                     let Some(ret) = &m.type_ann else { return self.err(m.span, "a method needs a return type") };
                     (&m.key, m.optional, self.ts_signature(&m.params, &ret.type_ann)?, Vec::new())
@@ -518,7 +524,7 @@ impl<'a> Compiler<'a> {
         }
         if let Some(order) = self.spec.orders.get(&self.classes[id].name) {
             // Those that no literal has come last, as a later store adds them.
-            fields.sort_by_key(|(name, _)| if name == CALL { 0 } else { 1 + order.iter().position(|o| o == name).unwrap_or(order.len()) });
+            fields.sort_by_key(|(name, _)| if self.method_base(name) == CALL { 0 } else { 1 + order.iter().position(|o| o == name).unwrap_or(order.len()) });
         }
         self.classes[id].fields = fields;
         Ok(())
@@ -1129,6 +1135,8 @@ impl<'a> Compiler<'a> {
                 c
             }
         };
+        let versions = self.with_versions(o, id)?;
+        let o = versions.as_ref().unwrap_or(o);
         self.impure(func);
         self.spec.made.insert(self.classes[id].name.clone());
         let cn = self.cname(id);

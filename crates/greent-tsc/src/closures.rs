@@ -624,6 +624,18 @@ impl<'a> Compiler<'a> {
     /// or, where they are left out, by `hint`.
     pub(super) fn closure(&mut self, func: &mut Func, e: &ast::Expr, hint: Option<Ty>) -> R<Ty> {
         if let (Some(Ty::Fn(f)), false) = (hint, self.in_javascript) {
+            if let Some(env) = self.own_params(e, f) {
+                let mut e = e.clone();
+                match &mut e {
+                    ast::Expr::Arrow(a) => a.type_params = None,
+                    ast::Expr::Fn(f) => f.function.type_params = None,
+                    _ => unreachable!("as `own_params` says"),
+                }
+                self.type_env.borrow_mut().push(env);
+                let done = self.closure(func, &e, hint);
+                self.type_env.borrow_mut().pop();
+                return done;
+            }
             if let Some(fixed) = self.passed_on(e, f) {
                 return self.closure(func, &fixed, hint);
             }
@@ -964,7 +976,9 @@ impl<'a> Compiler<'a> {
             }
             let target = if self.int_version(name) { "w" } else { "f" };
             let _ = writeln!(out, "call ${target}_{name})");
-            let own = self.own.get(name).cloned().unwrap_or(name.to_string());
+            // An instance of a generic function has the name of that.
+            let base = name.rsplit_once("__g").map(|(base, _)| base).filter(|base| self.generics.contains_key(*base)).unwrap_or(name);
+            let own = self.own.get(base).cloned().unwrap_or(base.to_string());
             // Its kind can be kept with the name it has here.
             let kind = self.fn_lengths.get(name).filter(|_| *own != *name).map_or(0, |n| n & !0xFFFF);
             let length = self.fn_lengths.get(&own).copied().unwrap_or(sig.params.len()) | kind;

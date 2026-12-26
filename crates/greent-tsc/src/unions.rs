@@ -39,7 +39,7 @@ fn order(t: &Ty) -> (u8, usize) {
 impl<'a> Compiler<'a> {
     /// What `typeof` says of a value of type `t`.
     pub(super) fn type_name(&self, t: Ty) -> &'static str {
-        if self.is_symbol(t) { "symbol" } else if self.is_bigint(t) { "bigint" } else if self.call_type(t).is_some() { "function" } else { type_of(t) }
+        if self.is_symbol(t) { "symbol" } else if self.is_bigint(t) { "bigint" } else if self.callable(t) { "function" } else { type_of(t) }
     }
 
     /// The type of a value of any of `members`: one of them, a nullable
@@ -134,7 +134,7 @@ impl<'a> Compiler<'a> {
     fn test_typeof(&mut self, func: &mut Func, u: usize, name: &str) {
         if self.members(u).contains(&Ty::Any) {
             self.views = true;
-            let with_fields: Vec<usize> = (0..self.classes.len()).filter(|&c| self.call_type(Ty::Obj(c)).is_some()).collect();
+            let with_fields: Vec<usize> = (0..self.classes.len()).filter(|&c| self.callable(Ty::Obj(c))).collect();
             if name == "function" {
                 if with_fields.is_empty() {
                     return func.emit("call $is_fn");
@@ -335,6 +335,56 @@ impl<'a> Compiler<'a> {
             t => return self.err(b.left.span(), format!("{} is never an instance of a class", self.tn(t))),
         }
         Ok(Ty::Bool)
+    }
+
+    /// `x.constructor === C` and `Object.getPrototypeOf(x) === C.prototype` in
+    /// TypeScript, for a class of the program.
+    pub(super) fn made_by(&mut self, func: &mut Func, b: &ast::BinExpr) -> R<Option<Ty>> {
+        let negate = match b.op {
+            ast::BinaryOp::EqEqEq | ast::BinaryOp::EqEq => false,
+            ast::BinaryOp::NotEqEq | ast::BinaryOp::NotEq => true,
+            _ => return Ok(None),
+        };
+        let named = |e: &'_ ast::Expr, name: &str| match super::strip(e) {
+            ast::Expr::Member(m) if matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == name) => Some((*m.obj).clone()),
+            _ => None,
+        };
+        let of = |x: &ast::Expr, c: &ast::Expr| {
+            if let Some(x) = named(x, "constructor") {
+                return Some((x, super::strip(c).clone()));
+            }
+            let ast::Expr::Call(call) = super::strip(x) else { return None };
+            let [x] = &call.args[..] else { return None };
+            Some(((*x.expr).clone(), named(c, "prototype")?)).filter(|_| super::is_member(&call.callee, "Object", "getPrototypeOf"))
+        };
+        if self.in_javascript {
+            return Ok(None);
+        }
+        let Some((x, ast::Expr::Ident(class))) = of(&b.left, &b.right).or_else(|| of(&b.right, &b.left)) else { return Ok(None) };
+        if func.binding(&class.sym).is_some() {
+            return Ok(None);
+        }
+        let Some(classes) = self.classes_named(&class.sym) else { return Ok(None) };
+        let ids: Vec<usize> = classes.iter().filter_map(|t| if let Ty::Obj(c) = t { Some(*c) } else { None }).collect();
+        if !matches!(self.type_aside(func, &x)?, Ty::Obj(_) | Ty::Union(_)) || ids.iter().any(|c| self.classes[*c].object.is_some()) {
+            return Ok(None);
+        }
+        let ty = self.expr(func, &x)?;
+        let unknown = self.unknown();
+        self.coerce(func, x.span(), unknown, ty)?;
+        let own = func.temp(unknown);
+        func.emit(&format!("local.tee {own}"));
+        self.test_any(func, &classes);
+        let below: Vec<Ty> = (0..self.classes.len()).filter(|k| !ids.contains(k) && ids.iter().any(|c| self.subclass(*k, *c))).map(Ty::Obj).collect();
+        if !below.is_empty() {
+            func.emit(&format!("local.get {own}"));
+            self.test_any(func, &below);
+            func.emit("i32.eqz\ni32.and");
+        }
+        if negate {
+            func.emit("i32.eqz");
+        }
+        Ok(Some(Ty::Bool))
     }
 
     /// The `$Num` type, if a union is used.

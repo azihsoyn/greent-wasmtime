@@ -1012,6 +1012,9 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
+        if let Some(ty) = self.generic_value(func, super::strip(e), hint)? {
+            return Ok(ty);
+        }
         if let x @ (ast::Expr::Arrow(_) | ast::Expr::Fn(_)) = super::strip(e) {
             return self.closure(func, x, hint);
         }
@@ -1795,7 +1798,19 @@ local.set $x
             }
             _ => None,
         };
+        let start = func.code.len();
         let obj = self.expr_hint(func, &m.obj, hint)?;
+        let named;
+        let mut p = p;
+        if let Ty::Obj(cid) = obj {
+            if let Some(name) = self.member_called(func, c, cid, &p.sym, p.span)? {
+                named = ast::IdentName::new(name.into(), p.span);
+                p = &named;
+            } else if self.field(cid, &p.sym).is_some_and(|(_, t)| self.is_generic_fn(t)) {
+                func.code.truncate(start);
+                return self.generic_call(func, c, &ast::Expr::Member(m.clone()));
+            }
+        }
         let obj = if &*p.sym == "hasOwnProperty" { obj } else { self.holder(func, &m.obj, obj, &m.prop, false)? };
         // `x[Symbol.iterator]()` of what is not a class of the library.
         let values = ast::IdentName::new("values".into(), p.span);

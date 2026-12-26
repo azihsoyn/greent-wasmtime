@@ -1,0 +1,3 @@
+interface Functor { fmap<A, B>(f: (a: A) => B): (xs: A[]) => B[] } const list: Functor = { fmap: (f) => (xs) => xs.map(f) }; console.log(list.fmap((x: number) => x + 1)([1, 2]));
+interface Base { tag<T>(x: T): [string, T] } interface More extends Base { name: string } const more: More = { name: "m", tag(x) { return [this.name, x]; } }; const [n, v] = more.tag(5); console.log(n, v + 1, more.tag("z"));
+const b: Base = more; console.log(b.tag(true)); class Impl implements Base { tag<T>(x: T): [string, T] { return ["impl", x]; } } const all: Base[] = [more, new Impl(), { tag: (x) => ["lit", x] }]; console.log(all.map((t) => t.tag(1)[0]));
