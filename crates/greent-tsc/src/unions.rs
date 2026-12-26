@@ -39,7 +39,7 @@ fn order(t: &Ty) -> (u8, usize) {
 impl<'a> Compiler<'a> {
     /// What `typeof` says of a value of type `t`.
     pub(super) fn type_name(&self, t: Ty) -> &'static str {
-        if self.is_symbol(t) { "symbol" } else { type_of(t) }
+        if self.is_symbol(t) { "symbol" } else if self.is_bigint(t) { "bigint" } else { type_of(t) }
     }
 
     /// The type of a value of any of `members`: one of them, a nullable
@@ -137,9 +137,14 @@ impl<'a> Compiler<'a> {
             if name == "function" {
                 return func.emit("call $is_fn");
             }
-            if let Some(c) = self.class_ids.get("__Symbol").copied().filter(|_| matches!(name, "symbol" | "object") && self.has_symbols()) {
+            let symbol = self.class_ids.get("__Symbol").copied().filter(|_| matches!(name, "symbol" | "object") && self.has_symbols());
+            let big = self.bigint_class().filter(|_| matches!(name, "bigint" | "object"));
+            if symbol.is_some() || big.is_some() {
                 let v = func.temp(self.unknown());
-                func.emit(&format!("local.tee {v}\n{}", self.is_class(c)));
+                func.emit(&format!("local.set {v}\ni32.const 0"));
+                for c in symbol.into_iter().chain(big) {
+                    func.emit(&format!("local.get {v}\n{}\ni32.or", self.is_class(c)));
+                }
                 if name == "object" {
                     func.emit(&format!("i32.eqz\nlocal.get {v}\ncall $is_any\ni32.and"));
                     let others: Vec<Ty> = self.members(u).into_iter().filter(|m| *m != Ty::Any && self.type_name(*m) == name).collect();
@@ -187,6 +192,9 @@ impl<'a> Compiler<'a> {
         if self.members(u).contains(&Ty::Any) {
             if self.has_symbols() {
                 names.push("symbol");
+            }
+            if self.bigint_class().is_some() {
+                names.push("bigint");
             }
             names.push("function");
         }

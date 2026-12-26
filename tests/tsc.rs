@@ -551,6 +551,18 @@ fn js_mixins_match_node() {
 
 /// `valueOf`, `toString` and `Symbol.toPrimitive`.
 #[test]
+fn bigint_matches_node() {
+    run_file("bigint", "ts");
+    run_file("bigint-types", "ts");
+    run_file("bigint-random", "ts");
+}
+
+#[test]
+fn js_bigint_matches_node() {
+    run_file("js-bigint", "js");
+}
+
+#[test]
 fn js_primitives_match_node() {
     run_file("js-primitives", "js");
 }

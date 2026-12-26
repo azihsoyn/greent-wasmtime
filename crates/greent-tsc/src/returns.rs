@@ -271,6 +271,9 @@ impl<'a> Compiler<'a> {
                 match (&*i.sym, c.args.as_slice()) {
                     ("Number", [a]) if a.spread.is_none() => {
                         let ty = self.expr(func, &a.expr)?;
+                        if self.has_bigints(func) && self.may_be_bigint(ty) {
+                            return self.library_call(func, c.span, "__bigToNumber", ty, Vec::new(), None).map(Some);
+                        }
                         return self.to_number(func, a.span(), ty).map(Some);
                     }
                     ("String", [a]) if a.spread.is_none() => {
@@ -399,6 +402,9 @@ impl<'a> Compiler<'a> {
                 let r = self.call(func, &call);
                 func.scopes.pop();
                 r?;
+            }
+            t if self.is_bigint(t) => {
+                self.library_call(func, span, "__valueToNumber", t, Vec::new(), None)?;
             }
             t if self.loose_arrays(func) && t != Ty::Void => {
                 let unknown = self.unknown();

@@ -124,6 +124,8 @@ struct Class {
 pub(super) struct Infer {
     /// Whether the name of a method of a class can be computed.
     pub(super) by_name: bool,
+    /// Whether the program has BigInts, which are of any type here.
+    bigints: bool,
     /// Whether such a method can be one of an array, a string or a number.
     pub(super) on_values: bool,
     slots: HashMap<Slot, Set>,
@@ -162,7 +164,7 @@ pub(super) struct Infer {
 /// names differ. `outside` are the names that files of TypeScript use, if
 /// the program has any: what they do with values is not looked at.
 pub(super) fn infer(files: &[Vec<ast::Stmt>], outside: Option<&HashSet<String>>) -> Infer {
-    let mut i = Infer { open: outside.is_some(), ..Infer::default() };
+    let mut i = Infer { open: outside.is_some(), bigints: super::bigint::named(files), ..Infer::default() };
     files.iter().for_each(|f| f.visit_with(&mut Collect(&mut i)));
     for c in 0..i.classes.len() {
         let Some(p) = i.classes[c].parent.clone() else { continue };
@@ -1290,6 +1292,11 @@ impl Infer {
         }
     }
 
+    /// What `-` and the like give: numbers, unless a side can be a BigInt.
+    fn number(&self, l: &Set, r: &Set) -> Set {
+        just(if self.bigints && (l.bits | r.bits) & ANY != 0 { ANY } else { NUM })
+    }
+
     fn plus(&self, l: &Set, r: &Set) -> Set {
         let only = |s: &Set, bits: u8| s.bits & !bits == 0 && s.class.is_none() && s.fns.is_empty();
         if *l == Set::default() || *r == Set::default() {
@@ -1482,7 +1489,8 @@ impl Infer {
                     }
                 }
                 match u.op {
-                    ast::UnaryOp::Minus | ast::UnaryOp::Plus | ast::UnaryOp::Tilde => just(NUM),
+                    ast::UnaryOp::Minus | ast::UnaryOp::Tilde => self.number(&v, &v),
+                    ast::UnaryOp::Plus => just(NUM),
                     ast::UnaryOp::Bang | ast::UnaryOp::Delete => just(BOOL),
                     ast::UnaryOp::TypeOf => just(STR),
                     ast::UnaryOp::Void => {
@@ -1492,12 +1500,14 @@ impl Infer {
                 }
             }
             ast::Expr::Update(u) => {
+                let old = if self.bigints { self.eval(&u.arg) } else { Set::default() };
+                let new = self.number(&old, &old);
                 match bare(&u.arg) {
-                    ast::Expr::Ident(i) => self.store_name(i, &just(NUM)),
-                    ast::Expr::Member(m) => self.store_member(m, &just(NUM)),
+                    ast::Expr::Ident(i) => self.store_name(i, &new),
+                    ast::Expr::Member(m) => self.store_member(m, &new),
                     e => drop(self.eval(e)),
                 }
-                just(NUM)
+                new
             }
             ast::Expr::Bin(b) => {
                 let class = b.op == B::InstanceOf && self.class_of(&b.right).is_some();
@@ -1505,7 +1515,7 @@ impl Infer {
                 let r = if class { Set::default() } else { self.eval(&b.right) };
                 match b.op {
                     B::Add => self.plus(&l, &r),
-                    B::Sub | B::Mul | B::Div | B::Mod | B::Exp | B::BitAnd | B::BitOr | B::BitXor | B::LShift | B::RShift | B::ZeroFillRShift => just(NUM),
+                    B::Sub | B::Mul | B::Div | B::Mod | B::Exp | B::BitAnd | B::BitOr | B::BitXor | B::LShift | B::RShift | B::ZeroFillRShift => self.number(&l, &r),
                     B::LogicalAnd | B::LogicalOr | B::NullishCoalescing => {
                         let mut out = l;
                         // An object, a function or an array is never false.
@@ -1739,7 +1749,14 @@ impl Infer {
                     old
                 }
             }
-            _ => just(NUM),
+            _ => {
+                let old = match &a.left {
+                    ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i)) if self.bigints => self.eval(&ast::Expr::Ident(i.id.clone())),
+                    ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) if self.bigints => self.eval(&ast::Expr::Member(m.clone())),
+                    _ => Set::default(),
+                };
+                self.number(&old, &r)
+            }
         };
         self.store_target(&a.left, &v);
         if !v.fns.is_empty() && !matches!(a.left, ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(_))) {

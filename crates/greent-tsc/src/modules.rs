@@ -146,6 +146,7 @@ struct Joiner<'a> {
     workers: Vec<PathBuf>,
     /// Whether there is a `%j`, which `console.log` writes as JSON.
     formats_json: std::cell::Cell<bool>,
+    bigints: std::cell::RefCell<super::bigint::Used>,
 }
 
 /// The name of a statement before the statements of `Worker` file `k`.
@@ -168,7 +169,7 @@ pub(super) fn position(cm: &SourceMap, span: Span) -> String {
 }
 
 pub(super) fn join(cm: &Lrc<SourceMap>, filename: &str, source: String, load: Load) -> R<Joined> {
-    let mut j = Joiner { cm, load, files: Vec::new(), ids: HashMap::new(), of: 0, formats_json: Default::default(), javascript: Default::default(), lifted: Default::default(), functions: Default::default(), workers: Vec::new() };
+    let mut j = Joiner { cm, load, files: Vec::new(), ids: HashMap::new(), of: 0, formats_json: Default::default(), bigints: Default::default(), javascript: Default::default(), lifted: Default::default(), functions: Default::default(), workers: Vec::new() };
     let main = normal(Path::new(filename));
     let mut roots = vec![j.add(&main, filename, source.clone())?];
     while let Some(path) = j.workers.get(j.of).cloned() {
@@ -229,6 +230,7 @@ impl Joiner<'_> {
         if name != "library.ts" && !name.starts_with("node:") {
             module.visit_with(&mut *self.functions.borrow_mut());
             self.lifted.borrow_mut().extend(super::nested::lift(&mut module, javascript));
+            module.visit_mut_with(&mut *self.bigints.borrow_mut());
             super::symbols::rewrite(&mut module, javascript).or_else(|(span, why)| self.err(span, why))?;
         }
         if javascript {
@@ -762,6 +764,9 @@ impl Joiner<'_> {
                     wanted.retain(|n| !own.contains(n));
                 }
             }
+        }
+        if self.bigints.borrow().any {
+            library_text = super::bigint::library(&library_text, &self.bigints.borrow());
         }
         // The library's functions, and its classes that the program uses
         // and does not declare, after the program.

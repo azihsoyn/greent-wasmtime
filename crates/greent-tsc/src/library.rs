@@ -277,12 +277,19 @@ impl<'a> Compiler<'a> {
             Ty::Num => func.emit("call $hash_num"),
             Ty::Bool => {}
             Ty::Str => func.emit("call $hash_str"),
+            Ty::Obj(_) if self.is_bigint(ty) => {
+                self.library_call(func, c.span, "__bigHash", ty, Vec::new(), None)?;
+                func.emit("i32.trunc_sat_f64_s");
+            }
             Ty::Obj(_) => func.emit("call $hash_obj"),
             Ty::Union(_) => func.emit("call $hash_any"),
             Ty::Arr(k) if self.spec.array_ids && self.grows(k) => func.emit(&format!("call $hash_V{k}")),
             _ => func.emit("drop\ni32.const 1"),
         }
         self.hashes = true;
+        if self.bigint_class().is_some() {
+            self.library.insert("__bigHash".into());
+        }
         Ok(Ty::Int)
     }
 
@@ -309,7 +316,7 @@ impl<'a> Compiler<'a> {
         }
         if unions {
             let object = "(if (ref.test (ref $O) (local.get $v)) (then (return (call $hash_obj (ref.cast (ref $O) (local.get $v))))))";
-            out.push_str(&HASH_ANY.replace("OBJECT", if self.spec.identity { object } else { "" }).replace("ARRAYS", &arrays));
+            out.push_str(&HASH_ANY.replace("OBJECT", &(self.hash_bigint() + if self.spec.identity { object } else { "" })).replace("ARRAYS", &arrays));
         }
         out
     }
