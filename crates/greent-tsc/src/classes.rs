@@ -44,7 +44,7 @@ impl<'a> Compiler<'a> {
             Ty::Str => "(ref null $S)".into(),
             Ty::Arr(a) if self.grows(a) => format!("(ref null $V{a})"),
             Ty::Arr(a) => format!("(ref null {})", super::typed::array_name(a)),
-            Ty::Fn(f) => format!("(ref null $FN{f})"),
+            Ty::Fn(_) => "(ref null $CL)".into(),
             Ty::Union(_) | Ty::Any => "anyref".into(),
         }
     }

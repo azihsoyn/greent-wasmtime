@@ -910,6 +910,9 @@ impl<'a> Compiler<'a> {
         out.push_str(&self.string_runtime());
         out.push_str(&self.closure_funcs());
         opt::add(&mut out);
+        if out.contains("call $fn_is") {
+            out.push_str(Self::FN_IS);
+        }
         if out.contains("call $fn_own") {
             out.push_str(&self.own_function());
         }

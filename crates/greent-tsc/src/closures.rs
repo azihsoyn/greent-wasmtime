@@ -1,14 +1,19 @@
 //! Closures: arrow functions and function expressions as values.
 //!
-//! A function type `(a: A) => R` is a struct `$FN{i}` holding the number of a
-//! function of type `$FT{i}` in the table `$fns`, whose first parameter is the
+//! Every function value is a struct `$CL`: the number of a function in the
+//! table `$fns`, the number `i` of its type `(a: A) => R`, and what it
+//! captures. The function has the type `$FT{i}`, whose first parameter is the
 //! closure itself. The number rather than a function reference: calls through
 //! the table are faster, and a shared struct could hold a reference only to a
-//! shared function. A closure made at
-//! one place is a subtype `$C{n}` with one more field per variable it
-//! captures, and `this` last if it uses it. A captured variable lives in a
-//! cell, a `$B{b}` struct of one mutable field, in the function that declares
-//! it and in every closure that captures it, so all of them see its writes.
+//! shared function. One type for all, which nothing extends: asking whether a
+//! value is a function, and of which type, compares numbers. Asking for a type
+//! that others extend is a call into the runtime.
+//!
+//! A captured variable lives in a cell, a `$B{b}` struct of one mutable field,
+//! in the function that declares it and in every closure that captures it, so
+//! all of them see its writes. What a closure captures is that cell if it is
+//! the only one, and otherwise a struct `$C{n}`, one for each place that makes
+//! closures, with a field per variable, and `this` last if it uses it.
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -243,16 +248,15 @@ impl<'a> Compiler<'a> {
             done.insert((w, g));
             let (want, got) = (self.sig_of(w), self.sig_of(g));
             let number = self.fn_number(format!("$ad_{w}_{g}"));
-            self.closure_types.push(format!("(type $AD_{w}_{g} (sub final $FN{w} (struct (field i32) (field (ref null $FN{g})))))\n"));
-            let _ = writeln!(out, "(func $adapt_{w}_{g} (param $f (ref null $FN{g})) (result (ref null $FN{w}))\nlocal.get $f\nref.is_null\nif\nref.null none\nreturn\nend\ni32.const {number}\nlocal.get $f\nstruct.new $AD_{w}_{g})");
-            let _ = write!(out, "(func $ad_{w}_{g} (type $FT{w}) (param $env (ref null $FN{w}))");
+            let _ = writeln!(out, "(func $adapt_{w}_{g} (param $f (ref null $CL)) (result (ref null $CL))\nlocal.get $f\nref.is_null\nif\nref.null none\nreturn\nend\ni32.const {number}\ni32.const {w}\nlocal.get $f\nstruct.new $CL)");
+            let _ = write!(out, "(func $ad_{w}_{g} (type $FT{w}) (param $env (ref null $CL))");
             for (i, t) in want.params.iter().enumerate() {
                 let _ = write!(out, " (param $a{i} {})", self.wt(*t));
             }
             if want.ret != Ty::Void {
                 let _ = write!(out, " (result {})", self.wt(want.ret));
             }
-            let _ = writeln!(out, "\n(local $f (ref null $FN{g}))\nlocal.get $env\nref.cast (ref $AD_{w}_{g})\nstruct.get $AD_{w}_{g} 1\nlocal.tee $f");
+            let _ = writeln!(out, "\n(local $f (ref null $CL))\nlocal.get $env\nstruct.get $CL 2\nref.cast (ref $CL)\nlocal.tee $f");
             let one_by_one = want.rest && !got.rest;
             for (i, t) in got.params.iter().enumerate() {
                 if let (true, false, Ty::Arr(k)) = (got.rest && i + 1 == got.params.len(), want.rest, *t) {
@@ -291,7 +295,7 @@ impl<'a> Compiler<'a> {
                     None => out.push_str("global.get $undef\n"),
                 }
             }
-            let _ = writeln!(out, "local.get $f\nstruct.get $FN{g} 0\ncall_indirect $fns (type $FT{g})");
+            let _ = writeln!(out, "local.get $f\nstruct.get $CL 0\ncall_indirect $fns (type $FT{g})");
             match (want.ret, got.ret) {
                 (Ty::Void, Ty::Void) => {}
                 (Ty::Void, _) => out.push_str("drop\n"),
@@ -308,13 +312,30 @@ impl<'a> Compiler<'a> {
     /// `$fn_own`: the function that adapters are around, or itself.
     pub(super) fn own_function(&self) -> String {
         let mut out = String::from("(func $fn_own (param $f eqref) (result eqref)\n(loop $next\n");
-        for (w, g) in self.adapters.borrow().iter() {
-            let t = format!("$AD_{w}_{g}");
-            let _ = writeln!(out, "(if (ref.test (ref {t}) (local.get $f)) (then (local.set $f (struct.get {t} 1 (ref.cast (ref {t}) (local.get $f)))) (br $next)))");
+        if let Some(first) = self.first_adapter() {
+            let f = "(ref.cast (ref $CL) (local.get $f))";
+            let _ = writeln!(out, "(if (ref.test (ref $CL) (local.get $f)) (then (if (i32.ge_u (struct.get $CL 0 {f}) (i32.const {first})) (then (local.set $f (ref.cast (ref $CL) (struct.get $CL 2 {f}))) (br $next)))))");
         }
         out.push_str(")\nlocal.get $f)\n");
         out
     }
+
+    /// The number of the first adapter in the table; all others follow it.
+    pub(super) fn first_adapter(&self) -> Option<usize> {
+        let first = self.fn_table.iter().position(|f| f.starts_with("$ad_"))?;
+        assert!(self.fn_table[first..].iter().all(|f| f.starts_with("$ad_")), "adapters are made last");
+        Some(first)
+    }
+
+    /// Whether any function is a value.
+    pub(super) fn has_closures(&self) -> bool {
+        !self.fn_types.borrow().is_empty()
+    }
+
+    /// `$fn_is`: whether a value is a function of the type with number `$f`.
+    pub(super) const FN_IS: &'static str = "(func $fn_is (param $v anyref) (param $f i32) (result i32)
+(if (result i32) (ref.test (ref $CL) (local.get $v)) (then (i32.eq (struct.get $CL 1 (ref.cast (ref $CL) (local.get $v))) (local.get $f))) (else (i32.const 0))))
+";
 
     /// The cell type for variables of type `ty`.
     pub(super) fn box_type(&self, ty: Ty) -> usize {
@@ -558,6 +579,9 @@ impl<'a> Compiler<'a> {
         let n = self.closure_types.len();
         self.closure_types.push(String::new());
         let name = format!("cl{n}");
+        // One captured variable and nothing else, or nothing at all.
+        let alone = caps.len() == 1 && this.is_none() && !resumable;
+        let bare = caps.is_empty() && this.is_none() && !resumable;
         let build = |this_: &Self, ret: Ty| {
             let mut inner = Func::new(&name, Kind::Plain, ret);
             inner.this = this;
@@ -567,17 +591,23 @@ impl<'a> Compiler<'a> {
                 inner.scopes[0].insert(pname.clone(), (wasm.clone(), *ty, Slot::Param(k)));
                 wasm_params.push((wasm, *ty));
             }
-            inner.raw_locals.push(("$envc".to_string(), format!("(ref $C{n})")));
+            if !alone && !bare {
+                inner.raw_locals.push(("$envc".to_string(), format!("(ref $C{n})")));
+            }
             for (k, (cname, outer, ty, b)) in caps.iter().enumerate() {
                 let cell = format!("$x{}_{cname}", inner.raw_locals.len());
                 inner.raw_locals.push((cell.clone(), format!("(ref null $B{b})")));
-                inner.code.push_str(&format!("local.get $envc\nstruct.get $C{n} {}\nlocal.set {cell}\n", k + 1));
+                if alone {
+                    inner.code.push_str(&format!("local.get $env\nstruct.get $CL 2\nref.cast (ref $B{b})\nlocal.set {cell}\n"));
+                } else {
+                    inner.code.push_str(&format!("local.get $envc\nstruct.get $C{n} {k}\nlocal.set {cell}\n"));
+                }
                 inner.narrow.extend(this_.captured_narrowing(func, outer, &cell));
                 inner.scopes[0].insert(cname.clone(), (cell, *ty, Slot::Boxed(*b)));
             }
             if let Some(c) = this {
                 inner.raw_locals.push(("$this".into(), this_.wt(Ty::Obj(c))));
-                inner.code.push_str(&format!("local.get $envc\nstruct.get $C{n} {}\nlocal.set $this\n", caps.len() + 1));
+                inner.code.push_str(&format!("local.get $envc\nstruct.get $C{n} {}\nlocal.set $this\n", caps.len()));
             }
             inner.inits_done = true;
             if resumable {
@@ -636,14 +666,16 @@ impl<'a> Compiler<'a> {
         };
         let sig = Sig { params: params.iter().map(|(_, t)| *t).collect(), ret, rest, infer: false };
         let Ty::Fn(f) = self.fn_type(sig) else { unreachable!() };
-        let first = caps.len() + this.is_some() as usize + 1;
+        let first = caps.len() + this.is_some() as usize;
         let (kept, zeros) = if resumable { self.finish_resumable(&mut inner, n, first) } else { Default::default() };
         // The environment, once the closure's type is known.
-        inner.code.insert_str(0, &format!("local.get $env\nref.cast (ref $C{n})\nlocal.set $envc\n"));
+        if !alone && !bare {
+            inner.code.insert_str(0, &format!("local.get $env\nstruct.get $CL 2\nref.cast (ref $C{n})\nlocal.set $envc\n"));
+        }
         wasm_params[0].1 = Ty::Fn(f);
         self.lifted.push(self.render(&format!("(type $FT{f})"), &name, &wasm_params, &inner));
 
-        let mut fields = format!("(type $C{n} (sub final $FN{f} (struct (field i32)");
+        let mut fields = format!("(type $C{n} (struct");
         for (_, _, _, b) in &caps {
             let _ = write!(fields, " (field (ref null $B{b}))");
         }
@@ -651,15 +683,17 @@ impl<'a> Compiler<'a> {
             let _ = write!(fields, " (field {})", self.wt(Ty::Obj(c)));
         }
         fields.push_str(&kept);
-        fields.push_str(")))\n");
-        self.closure_types[n] = fields;
+        fields.push_str("))\n");
+        if !alone && !bare {
+            self.closure_types[n] = fields;
+        }
 
         self.impure(func);
         if let Some(own) = self.functions.get(&span.lo.0) {
             self.fn_names.insert(format!("${name}"), own.clone());
         }
         let number = self.fn_number(format!("${name}"));
-        func.emit(&format!("i32.const {number}"));
+        func.emit(&format!("i32.const {number}\ni32.const {f}"));
         for (_, cell, _, _) in &caps {
             func.emit(&format!("local.get {cell}"));
         }
@@ -667,7 +701,12 @@ impl<'a> Compiler<'a> {
             func.emit(&format!("local.get {this_local}"));
         }
         func.code.push_str(&zeros);
-        func.emit(&format!("struct.new $C{n}"));
+        if bare {
+            func.emit("ref.null none");
+        } else if !alone {
+            func.emit(&format!("struct.new $C{n}"));
+        }
+        func.emit("struct.new $CL");
         Ok(Ty::Fn(f))
     }
 
@@ -683,7 +722,7 @@ impl<'a> Compiler<'a> {
         }
         let wrapper = format!("$fv_{name}");
         if !self.fn_table.contains(&wrapper) {
-            let mut out = format!("(func $fv_{name} (type $FT{f}) (param $env (ref null $FN{f}))");
+            let mut out = format!("(func $fv_{name} (type $FT{f}) (param $env (ref null $CL))");
             for (k, t) in sig.params.iter().enumerate() {
                 let _ = write!(out, " (param $a{k} {})", self.wt(*t));
             }
@@ -703,7 +742,7 @@ impl<'a> Compiler<'a> {
             self.fn_names.insert(wrapper.clone(), (if name.starts_with("__") { String::new() } else { own }, length));
             // One object, so that `f === f`.
             let number = self.fn_number(wrapper);
-            let _ = writeln!(out, "(global $fo_{name} (ref $FN{f}) (struct.new $FN{f} (i32.const {number})))");
+            let _ = writeln!(out, "(global $fo_{name} (ref $CL) (struct.new $CL (i32.const {number}) (i32.const {f}) (ref.null none)))");
             self.lifted.push(out);
         }
         self.impure(func);
@@ -719,7 +758,7 @@ impl<'a> Compiler<'a> {
         })
     }
 
-    /// Calls the closure of type `$FN{f}` whose code (pushing it) is `callee`.
+    /// Calls the closure of type `Ty::Fn(f)` whose code (pushing it) is `callee`.
     pub(super) fn call_closure(&mut self, func: &mut Func, span: Span, f: usize, callee: &str, args: &[ast::ExprOrSpread]) -> R<Ty> {
         let sig = self.sig_of(f);
         let this = func.this_given.take();
@@ -730,7 +769,7 @@ impl<'a> Compiler<'a> {
             return self.err(span, format!("the function takes {} arguments", sig.params.len()));
         }
         let t = format!("$fn{}", func.raw_locals.len());
-        func.raw_locals.push((t.clone(), format!("(ref null $FN{f})")));
+        func.raw_locals.push((t.clone(), "(ref null $CL)".into()));
         func.code.push_str(callee);
         func.emit(&format!("local.tee {t}"));
         for (i, want) in sig.params.iter().enumerate() {
@@ -747,7 +786,7 @@ impl<'a> Compiler<'a> {
         if let Some(this) = this {
             self.give_this(func, span, this, &t, Ty::Fn(f))?;
         }
-        func.emit(&format!("local.get {t}\nstruct.get $FN{f} 0\ncall_indirect $fns (type $FT{f})"));
+        func.emit(&format!("local.get {t}\nstruct.get $CL 0\ncall_indirect $fns (type $FT{f})"));
         self.impure(func);
         Ok(sig.ret)
     }
@@ -756,8 +795,10 @@ impl<'a> Compiler<'a> {
     pub(super) fn closure_type_defs(&self) -> String {
         let mut out = String::new();
         for (i, sig) in self.fn_types.borrow().iter().enumerate() {
-            let _ = writeln!(out, "(type $FN{i} (sub (struct (field i32))))");
-            let _ = write!(out, "(type $FT{i} (func (param (ref null $FN{i}))");
+            if i == 0 {
+                out.push_str("(type $CL (sub final (struct (field i32) (field i32) (field anyref))))\n");
+            }
+            let _ = write!(out, "(type $FT{i} (func (param (ref null $CL))");
             for p in &sig.params {
                 let _ = write!(out, " (param {})", self.wt(*p));
             }
