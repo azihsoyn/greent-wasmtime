@@ -622,12 +622,31 @@ impl<'a> Compiler<'a> {
                 return self.call(func, &ast::CallExpr { args: vec![arg(all)], ..c.clone() }).map(Some);
             }
         }
-        let what = ["keys", "values", "entries", "freeze"].into_iter().find(|n| super::is_member(&c.callee, "Object", n));
+        let of_object = |n: &&str| super::is_member(&c.callee, "Object", n);
+        if let ([x], true) = (c.args.as_slice(), func.binding("Object").is_none()) {
+            // How much of the object can still change.
+            if let Some(i) = ["preventExtensions", "seal", "freeze"].iter().position(|n| of_object(&n)) {
+                let ty = self.expr(func, &x.expr)?;
+                let known = self.spec.library.contains("__changes");
+                if !known || matches!(ty, Ty::Int | Ty::Num | Ty::Bool | Ty::Str | Ty::Undef | Ty::Null) {
+                    return Ok(Some(ty));
+                }
+                return self.library_call(func, c.span, "__fixed", ty, vec![arg(super::library::number(i as f64 + 1.0, c.span))], None).map(Some);
+            }
+            if let Some(i) = ["isExtensible", "isSealed", "isFrozen"].iter().position(|n| of_object(&n)) {
+                let ty = self.expr(func, &x.expr)?;
+                let unknown = self.unknown();
+                self.coerce(func, c.span, unknown, ty)?;
+                self.library_call(func, c.span, "__changes", unknown, vec![arg(super::library::number(i as f64 + 1.0, c.span))], None)?;
+                if i == 0 {
+                    func.emit("i32.eqz");
+                }
+                return Ok(Some(Ty::Bool));
+            }
+        }
+        let what = ["keys", "values", "entries"].into_iter().find(|n| super::is_member(&c.callee, "Object", n));
         let (Some(what), [x], true) = (what, c.args.as_slice(), func.binding("Object").is_none()) else { return Ok(None) };
         let ty = self.expr(func, &x.expr)?;
-        if what == "freeze" {
-            return Ok(Some(ty));
-        }
         if self.record_value(ty).is_some() {
             return self.accessor(func, c.span, ty, &format!("__{what}"), Vec::new()).map(Some);
         }

@@ -1159,6 +1159,14 @@ pub(super) fn plain(e: &ast::Expr) -> bool {
 }
 
 impl VisitMut for Plainer {
+    /// A hole is an `undefined`.
+    fn visit_mut_array_lit(&mut self, a: &mut ast::ArrayLit) {
+        for x in a.elems.iter_mut().filter(|x| x.is_none()) {
+            *x = Some(super::records::arg(super::records::ident("undefined", a.span)));
+        }
+        a.visit_mut_children_with(self);
+    }
+
     /// `const { log } = console` as `const log = console.log`, and the same
     /// for `Math` and others that are no objects here.
     fn visit_mut_var_declarators(&mut self, ds: &mut Vec<ast::VarDeclarator>) {

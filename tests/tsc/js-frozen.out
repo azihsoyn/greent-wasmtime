@@ -1,0 +1,10 @@
+true false false true true
+false true false
+{ a: 5 } false true true
+true true
+true { a: { b: [ 1 ] } }
+RED r
+BLUE b
+true true undefined
+2 0 2
+undefined 3 3 -2

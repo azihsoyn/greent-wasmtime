@@ -124,7 +124,7 @@ impl Queries {
             ast::Expr::TsConstAssertion(a) => self.of_value(&a.expr, true),
             ast::Expr::TsSatisfies(a) => self.of_value(&a.expr, fixed),
             ast::Expr::Ident(i) => self.of_name(&i.sym),
-            ast::Expr::Call(c) if super::is_member(&c.callee, "Object", "freeze") && c.args.len() == 1 => self.of_value(&c.args[0].expr, fixed),
+            ast::Expr::Call(c) if ["freeze", "seal", "preventExtensions"].iter().any(|n| super::is_member(&c.callee, "Object", n)) && c.args.len() == 1 => self.of_value(&c.args[0].expr, fixed),
             ast::Expr::Lit(l) if fixed => {
                 let lit = match l {
                     ast::Lit::Str(s) => ast::TsLit::Str(s.clone()),

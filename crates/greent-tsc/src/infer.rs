@@ -1042,13 +1042,22 @@ impl Infer {
         if let ast::Expr::Ident(i) = bare(&m.obj) {
             if self.lookup(&i.sym).is_none() {
                 let args = self.arguments(c);
+                if let ("Object", "freeze" | "seal" | "preventExtensions", [x]) = (&*i.sym, name, c) {
+                    if x.spread.is_none() {
+                        // Gives what it takes, and keeps nothing.
+                        return args.0[0].clone();
+                    }
+                }
+                if let ("Object", "isFrozen" | "isSealed" | "isExtensible") = (&*i.sym, name) {
+                    return just(BOOL);
+                }
                 self.give(&i.sym, name, c);
                 if &*i.sym == "console" {
                     // Prints them, and keeps none.
                     return just(UNDEF);
                 }
                 args.0.iter().for_each(|a| self.escape(a));
-                if let ("Object", "assign" | "defineProperty" | "defineProperties" | "freeze" | "seal", Some(to)) = (&*i.sym, name, args.0.first()) {
+                if let ("Object", "assign" | "defineProperty" | "defineProperties", Some(to)) = (&*i.sym, name, args.0.first()) {
                     if self.keyed(to) {
                         return to.clone();
                     }

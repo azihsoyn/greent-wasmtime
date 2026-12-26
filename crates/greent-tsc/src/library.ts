@@ -6117,6 +6117,20 @@ function __structuredClone<T>(x: T, options?: { transfer?: unknown[] }): T {
   return __copyAll(x, made) as T;
 }
 
+// What `Object.freeze` (3), `seal` (2) and `preventExtensions` (1) were called
+// with, in programs that ask for it.
+const __fixedObjects: Map<unknown, number> = new Map<unknown, number>();
+function __fixed<T>(x: T, how: number): T {
+  if (__kind(x) >= 5) __fixedObjects.set(x, Math.max(how, __fixedObjects.get(x) ?? 0));
+  return x;
+}
+// Whether `x` is fixed at least as much as by `how`.
+function __changes(x: unknown, how: number): boolean {
+  if (__kind(x) < 5) return true;
+  const is = __fixedObjects.get(x) ?? 0;
+  return is >= how || (is > 0 && __kind(x) !== 5 && __keysOf(x).length === 0);
+}
+
 class WeakMap<K, V> {
   __map: Map<K, V> = new Map<K, V>();
   constructor(entries?: [K, V][] | null) { if (entries) for (const [k, v] of entries) this.__map.set(k, v); }
