@@ -100,6 +100,7 @@ mod this;
 mod big_typed;
 mod typed;
 mod undeclared;
+mod deletes;
 mod dynamic;
 mod unicode;
 mod unions;
@@ -300,6 +301,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) 
         };
         let out = c.module(module, &needs.unused(&spec.library));
         let out = c.find_types(out);
+        spec.numbers = c.spec.numbers.clone();
         // Another function of the library may need classes that were left out.
         let called = c.library.iter().chain(c.instances.iter().map(|i| &i.0)).filter(|n| n.starts_with("__") && !n.starts_with("__uncaught"));
         c.spec.library.extend(called.cloned());
@@ -389,6 +391,8 @@ struct Spec {
     /// Whether arrays have a number of their own too: they are keys of a
     /// `Map` or in a `Set`, or `structuredClone` is used.
     array_ids: bool,
+    /// The numbers of the instances of generic functions.
+    numbers: generics::Numbers,
     /// The return types that the source does not give, by function.
     returns: BTreeMap<String, generics::TyKey>,
     /// The types that are found from the values stored, by name and type
@@ -3397,7 +3401,8 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
-        self.call_one(func, c)
+        let got = self.call_one(func, c)?;
+        self.picked(func, c, got)
     }
 
     fn call_one(&mut self, func: &mut Func, c: &ast::CallExpr) -> R<Ty> {

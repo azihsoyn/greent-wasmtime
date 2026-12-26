@@ -1885,3 +1885,10 @@ fn ts_field_order_matches_node() {
 fn ts_symbol_methods_match_node() {
     run("ts-symbol-methods");
 }
+
+/// `pick` and `omit`, `delete o[k]`, and instances that are found in another
+/// order when a program is compiled again.
+#[test]
+fn ts_pick_omit_matches_node() {
+    run("ts-pick-omit");
+}

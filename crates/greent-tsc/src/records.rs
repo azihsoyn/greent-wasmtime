@@ -403,7 +403,15 @@ impl<'a> Compiler<'a> {
                 let place = ast::MemberExpr { span, obj: Box::new(of.clone()), prop: ast::MemberProp::Ident(ast::IdentName::new(field.as_str().into(), span)) };
                 // The program says that the value is one for the field it names.
                 let given = match got {
-                    Ty::Union(u) if op.is_none() && !this.assignable(*ty, got) && this.members(u).contains(ty) => *ty,
+                    Ty::Union(u) if op.is_none() && !this.assignable(*ty, got) => {
+                        let parts = match *ty {
+                            Ty::Union(t) => this.members(t),
+                            Ty::Opt => vec![Ty::Num, Ty::Undef],
+                            t => vec![t],
+                        };
+                        let all = this.members(u);
+                        if parts.iter().all(|p| all.contains(p)) { *ty } else { got }
+                    }
                     _ => got,
                 };
                 let before = func.code.len();
@@ -775,6 +783,14 @@ impl<'a> Compiler<'a> {
     /// `delete r[key]`.
     pub(super) fn delete(&mut self, func: &mut Func, u: &ast::UnaryExpr) -> R<Ty> {
         if let ast::Expr::Member(m) = strip(&u.arg) {
+            // `delete o[k]`, where none of the fields need be there.
+            if let Some(c) = self.by_key(func, m)? {
+                if self.classes[c].fields.iter().all(|f| self.takes_undefined(f.1)) {
+                    self.store_by_key(func, m, c, None, &ident("undefined", m.span), false)?;
+                    func.emit("i32.const 1");
+                    return Ok(Ty::Bool);
+                }
+            }
             let ty = self.expr(func, &m.obj)?;
             if let (Some(_), Some(key)) = (self.record_value(ty), key_of(&m.prop, m.span)) {
                 return self.accessor(func, u.span, ty, "__remove", vec![arg(key)]);
@@ -1161,6 +1177,15 @@ impl<'a> Compiler<'a> {
                 }
                 let names = self.literals(k, 0);
                 let mut all = fields(t)?;
+                // `K` is a type parameter: which fields there are is only
+                // known when it runs.
+                let parameter = matches!(&**k, ast::TsType::TsTypeRef(r) if matches!(&r.type_name, ast::TsEntityName::Ident(i) if self.type_env.borrow().last().is_some_and(|e| e.contains_key(&*i.sym))));
+                if names.is_empty() && parameter && self.ty(k)? == Ty::Str {
+                    for m in &mut all {
+                        (m.ty, m.literals) = (self.optional(m.ty), Vec::new());
+                    }
+                    return self.shape(span, all);
+                }
                 all.retain(|m| names.contains(&format!("s{}", m.name)) == (name == "Pick"));
                 self.shape(span, all)
             }

@@ -51,6 +51,17 @@ fn generic_name(t: &ast::TsType) -> Option<&str> {
     }
 }
 
+/// The instances of generic functions that compiles have found. A new one is
+/// no reason to compile again.
+#[derive(Clone, Default)]
+pub(super) struct Numbers(Vec<(String, Vec<TyKey>)>);
+
+impl PartialEq for Numbers {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 impl<'a> Compiler<'a> {
     pub(super) fn snapshot(&self) -> Snapshot {
         Snapshot { lifted: self.lifted.len(), closure_types: self.closure_types.len(), fn_table: self.fn_table.len() }
@@ -276,6 +287,21 @@ impl<'a> Compiler<'a> {
         names.1
     }
 
+    /// The name of instance `idx`. Its number is the same in the compiles that
+    /// follow, whatever order the instances are found in then, as what a
+    /// compile learns is kept by name.
+    fn instance_name(&mut self, idx: usize) -> String {
+        let (name, args) = &self.instances[idx];
+        let key = (name.clone(), args.iter().map(|t| self.ty_key(*t)).collect::<Vec<_>>());
+        let all = &mut self.spec.numbers.0;
+        let known = all.iter().position(|k| *k == key);
+        let n = known.unwrap_or_else(|| {
+            all.push(key);
+            all.len() - 1
+        });
+        format!("{name}__g{n}")
+    }
+
     /// The name of the instance of generic `name` that call `c` calls,
     /// declaring it if it is new.
     pub(super) fn instance(&mut self, func: &mut Func, c: &ast::CallExpr, name: &str, span: Span) -> R<String> {
@@ -290,7 +316,7 @@ impl<'a> Compiler<'a> {
                 self.instances.len() - 1
             }
         };
-        let inst = format!("{name}__g{idx}");
+        let inst = self.instance_name(idx);
         if !self.fns.contains_key(&inst) {
             self.type_env.borrow_mut().push(env);
             let sig = self.signature(f);
@@ -949,10 +975,11 @@ impl<'a> Compiler<'a> {
     pub(super) fn compile_instances(&mut self, out: &mut String, i: &mut usize) -> R<()> {
         while *i < self.instances.len() {
             let (name, args) = self.instances[*i].clone();
+            let inst = self.instance_name(*i);
             let f: &'a ast::Function = self.generics[&*name];
             let env: HashMap<String, Ty> = Self::type_params(f).into_iter().zip(args).collect();
             self.type_env.borrow_mut().push(env);
-            let code = self.compile_fn(&format!("{name}__g{i}"), f);
+            let code = self.compile_fn(&inst, f);
             self.type_env.borrow_mut().pop();
             out.push_str(&code?);
             *i += 1;

@@ -378,6 +378,7 @@ impl Joiner<'_> {
                 super::class_values::targets(&mut module);
                 super::known::values(&mut module);
                 super::function_props::typed(&mut module);
+                super::deletes::copies(&mut module);
             }
         }
         if let Some(text) = text {
