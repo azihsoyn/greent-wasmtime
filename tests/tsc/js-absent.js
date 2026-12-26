@@ -1,0 +1,7 @@
+{ console.log(typeof nope, typeof nope === "undefined", typeof Map, typeof JSON, typeof Math, typeof parseInt, typeof console); if (typeof lib !== "undefined") console.log(lib.x); const g = typeof globalThing === "function" ? globalThing : null; console.log(g); }
+{ const p = { name: "a", get up() { return this.name.toUpperCase(); }, set up(v) { this.name = v; } }; p.up = "zed"; console.log(p.up, p.name, "name" in p, delete p.name, p.name, p.x); }
+{ try { undefined.f(); } catch (e) { console.log(e.name, e.message); } try { null.x; } catch (e) { console.log(e.message); } try { (void 0)(); } catch (e) { console.log(e.name); } }
+{ console.log(escape("a b&é/ü@*_+-./あ"), unescape("%u3042%E9%20x%zz%"), encodeURI("http://a/b c?d=é"), [..."ab"].map(encodeURIComponent)); }
+{ function has4() { return typeof fetchX === "function" ? fetchX("a") : "none"; } console.log(has4()); try { if (typeof q9 === "undefined") q9(); } catch (e) { console.log(e.name, e.message); } }
+{ const root = typeof window !== "undefined" ? window : typeof global !== "undefined" ? global : {}; console.log(typeof root); const n = null; try { n.a.b; } catch (e) { console.log(e instanceof TypeError); } try { let u; u.go(1); } catch (e) { console.log(e.message); } }
+{ const o = { a: 1, get g() { return this.a; }, b: 2 }; delete o.b; console.log(o, o.g, Object.keys(o)); const r = { a: 1, b: 2 }; delete r.a; console.log(r); }

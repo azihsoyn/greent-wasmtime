@@ -961,6 +961,36 @@ function __decodeWith(s: string, leave: string): string {
 function __decodeURIComponent(s: string): string { return __decodeWith(s, ""); }
 function __decodeURI(s: string): string { return __decodeWith(s, ";/?:@&=+$,#"); }
 
+function __notDefined(of: unknown, name: string): unknown { throw new ReferenceError(name + " is not defined"); }
+function __escape(s: string): string {
+  let out = "";
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if ((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || "@*_+-./".includes(s.charAt(i))) out += s.charAt(i);
+    else out += c < 256 ? __percent(c) : "%u" + __percent(c >> 8).slice(1) + __percent(c & 255).slice(1);
+  }
+  return out;
+}
+function __unescape(s: string): string {
+  const code = (at: number, n: number): number => {
+    let v = at + n > s.length ? -1 : 0;
+    for (let k = at; k < at + n && v >= 0; k++) {
+      const d = "0123456789abcdef".indexOf(s.charAt(k).toLowerCase());
+      v = d < 0 ? -1 : v * 16 + d;
+    }
+    return v;
+  };
+  let out = "";
+  for (let i = 0; i < s.length; i++) {
+    const wide = s.charAt(i) === "%" && s.charAt(i + 1) === "u";
+    const c = s.charAt(i) !== "%" ? -1 : wide ? code(i + 2, 4) : code(i + 1, 2);
+    if (c < 0) { out += s.charAt(i); continue; }
+    out += String.fromCharCode(c);
+    i += wide ? 5 : 2;
+  }
+  return out;
+}
+
 function __Object_is(a: unknown, b: unknown): boolean {
   if (typeof a === "number" && typeof b === "number") return a === b ? a !== 0 || 1 / a === 1 / b : a !== a && b !== b;
   return a === b;

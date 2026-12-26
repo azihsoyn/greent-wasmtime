@@ -44,7 +44,7 @@ pub(super) fn stores(c: &ast::Class, name: &str) -> bool {
 }
 
 /// The names in `delete x.name`.
-fn deleted(files: &[Vec<ast::Stmt>]) -> HashSet<String> {
+pub(super) fn deleted(files: &[Vec<ast::Stmt>]) -> HashSet<String> {
     #[derive(Default)]
     struct Deleted(HashSet<String>);
     impl Visit for Deleted {
@@ -1430,7 +1430,7 @@ impl Plainer {
         match e {
             ast::Expr::Ident(i) if !self.own.contains(&*i.sym) => match &*i.sym {
                 "parseInt" => Some(2),
-                "parseFloat" | "isNaN" | "isFinite" | "encodeURIComponent" | "decodeURIComponent" | "encodeURI" | "decodeURI" => Some(1),
+                "parseFloat" | "isNaN" | "isFinite" | "encodeURIComponent" | "decodeURIComponent" | "encodeURI" | "decodeURI" | "escape" | "unescape" => Some(1),
                 _ => None,
             },
             ast::Expr::Member(m) => match &*m.obj {
@@ -1719,8 +1719,10 @@ impl VisitMut for Plainer {
             if let ast::Expr::Ident(i) = &**arg {
                 let what = match &*i.sym {
                     n if self.own.contains(n) => None,
-                    "globalThis" | "process" => Some("object"),
-                    "window" | "document" | "self" | "module" | "exports" | "define" | "require" | "Deno" | "Bun" | "importScripts" => Some("undefined"),
+                    "globalThis" | "process" | "JSON" | "Math" | "Reflect" | "Atomics" | "console" | "performance" => Some("object"),
+                    "Object" | "Function" | "Array" | "String" | "Number" | "Boolean" | "Symbol" | "BigInt" | "Proxy" | "Promise" | "Date" | "RegExp" | "Map" | "Set" | "WeakMap" | "WeakSet"
+                    | "WeakRef" | "Error" | "TypeError" | "RangeError" | "SyntaxError" | "ArrayBuffer" | "DataView" | "Uint8Array" | "Float64Array" | "Int32Array" | "URL" | "URLSearchParams"
+                    | "TextEncoder" | "TextDecoder" | "structuredClone" | "queueMicrotask" | "setTimeout" | "setInterval" | "setImmediate" | "clearTimeout" | "clearInterval" => Some("function"),
                     _ => None,
                 };
                 if let Some(what) = what {

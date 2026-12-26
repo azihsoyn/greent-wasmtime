@@ -251,6 +251,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) 
             untyped_fields: Vec::new(),
             top_vars: HashMap::new(),
             used_early: RefCell::new(BTreeSet::new()),
+            absent: RefCell::new(HashSet::new()),
             unsigned: HashSet::new(),
             takes: RefCell::new(Vec::new()),
             inferring: Vec::new(),
@@ -461,6 +462,8 @@ struct Compiler<'a> {
     /// were declared.
     top_vars: HashMap<String, &'a ast::VarDeclarator>,
     used_early: RefCell<BTreeSet<String>>,
+    /// The names that code asks for with `typeof` and that are not there.
+    absent: RefCell<HashSet<String>>,
     /// The library's functions whose types were left out.
     unsigned: HashSet<String>,
     /// The types that an `unknown` is turned into (`takes.rs`).
@@ -2289,6 +2292,7 @@ impl<'a> Compiler<'a> {
                 Ok(self.fn_value(func, &i.sym))
             }
             E::Arrow(_) | E::Fn(_) => self.closure(func, e, None),
+            E::Ident(i) if func.binding(&i.sym).is_none() && self.absent.borrow().contains(&*i.sym) => self.absent(func, i.span, &i.sym),
             E::Ident(i) => {
                 let raw = std::mem::take(&mut func.raw);
                 let (var, ty) = self.var(func, i.span, &i.sym)?;
@@ -3163,6 +3167,9 @@ impl<'a> Compiler<'a> {
             _ => false,
         };
         if let ast::Expr::Ident(i) = &**callee {
+            if !named && self.absent.borrow().contains(&*i.sym) {
+                return self.expr(func, callee);
+            }
             if !named && func.binding(&i.sym).is_none() && !self.globals.contains_key(&*i.sym) {
                 self.signed(i.span, &i.sym)?;
                 return self.err(i.span, format!("`{}` is not a function", i.sym));
@@ -3172,6 +3179,12 @@ impl<'a> Compiler<'a> {
             let (ty, code) = self.aside(func, callee)?;
             if self.is_unknown(ty) {
                 func.code.push_str(&code);
+                return self.any_call(func, c.span, &c.args);
+            }
+            if ty.nullish() && self.loose_arrays(func) {
+                func.code.push_str(&code);
+                let unknown = self.unknown();
+                self.coerce(func, c.span, unknown, ty)?;
                 return self.any_call(func, c.span, &c.args);
             }
             let Ty::Fn(f) = ty else {
