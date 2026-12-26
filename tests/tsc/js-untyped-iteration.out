@@ -1,0 +1,15 @@
+[ 1, 2, 3, 10, 20, 30 ] 6
+[ 1, 2, 3 ] [ 0, 7, 2, 3, 9 ] 3 false
+3 4
+[ 'h', 'é', 'y' ] [ 1, 2, 3, 1, 2 ] 6
+[ 3, 5, 9 ] [ 2, 3 ] [ '1', '2', '3' ] [ true, true, true ] 9 321
+TypeError
+[ 1, 2, 3, 4 ] true false 2 1 [
+  1, NaN, NaN, 1,
+  2,   3,   4
+]
+1 2
+3 undefined
+[ 1, 2 ] [ 0, 3, 5 ]
+TypeError
+TypeError

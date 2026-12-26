@@ -1,0 +1,9 @@
+P { a: 1, b: 2, c: 1, d: 1, list: [ 3 ], m: Map(0) {} } 4 [ 'a', 'b', 'c', 'd', 'list', 'm' ]
+P { a: 2, b: 1 }
+8 -1
+P { a: 1, b: 3 }
+B { n: 2, m: 2 } A { n: 'x' }
+1 2
+1 1 P { a: 5, k: 5 }
+7
+C { v: 1, same: true } own

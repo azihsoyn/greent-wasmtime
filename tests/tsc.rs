@@ -1251,3 +1251,15 @@ fn js_programs_match_node() {
 fn int_sums_match_node() {
     run_file("int-sums", "ts");
 }
+
+/// `for...of`, spreads and array methods on values without a type.
+#[test]
+fn js_untyped_iteration_matches_node() {
+    run_file("js-untyped-iteration", "js");
+}
+
+/// `Object.assign(this, { ... })`, which mostly becomes stores.
+#[test]
+fn js_object_assign_matches_node() {
+    run_file("js-object-assign", "js");
+}

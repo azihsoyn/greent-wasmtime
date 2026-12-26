@@ -246,6 +246,16 @@ impl<'a> Compiler<'a> {
 
     /// `for (const x of from) to.push(x)`.
     fn push_all(&mut self, func: &mut Func, span: Span, to: &str, from: &ast::Expr) -> R<()> {
+        let unknown = self.unknown();
+        let anything = matches!(func.binding(to), Some((_, Ty::Arr(k), _)) if self.elem(k) == unknown);
+        if anything && !Self::suspending(func, from) {
+            let ty = self.type_aside(func, from)?;
+            if self.is_unknown(ty) {
+                let list = self.expr(func, &ident(to, span))?;
+                self.library_call(func, span, "__append", list, vec![arg(from.clone())], None)?;
+                return Ok(());
+            }
+        }
         let push = ast::MemberExpr {
             span,
             obj: Box::new(ident(to, span)),
