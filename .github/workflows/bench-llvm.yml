@@ -52,15 +52,12 @@ jobs:
           rustup default "$RUST_TOOLCHAIN"
           cd greent
           git submodule update --init --depth 1 vendor/wasmtime-src
-          build() { cargo build --release --locked; cp target/release/greent "$RUNNER_TEMP/b-$1"; readelf -SW target/release/greent | grep -E 'rel[ar]' | cut -c1-90; }
+          build() { cargo rustc --release --locked --bin greent -- $2; cp target/release/greent "$RUNNER_TEMP/b-$1"; readelf -SW target/release/greent | grep -E 'rel[ar]' | cut -c1-90; }
           build main
           git apply "$GITHUB_WORKSPACE/exp/lazy-workers.patch"
           build lazy
-          export RUSTFLAGS="--cfg tokio_unstable -C link-arg=-Wl,-z,pack-relative-relocs"
-          build relr
-          export RUSTFLAGS="--cfg tokio_unstable -C relocation-model=static"
-          build fixed
-          unset RUSTFLAGS
+          build relr "-C link-arg=-Wl,-z,pack-relative-relocs"
+          build fixed "-C relocation-model=static"
           rustc -O --target wasm32-wasip1-threads ../exp/mem/threads.rs -o "$RUNNER_TEMP/threads.wasm"
           rustc -O --target wasm32-wasip2 ../exp/mem/mem.rs -o "$RUNNER_TEMP/mem.wasm"
           rustc -O --target wasm32-wasip1 ../exp/mem/mem.rs -o "$RUNNER_TEMP/module.wasm"
