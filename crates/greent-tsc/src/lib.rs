@@ -46,6 +46,7 @@ mod exceptions;
 mod flow;
 mod function_props;
 mod generics;
+mod grown;
 mod guards;
 mod library;
 mod mixins;
@@ -1885,6 +1886,9 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
+        if let (ast::AssignTarget::Simple(ast::SimpleAssignTarget::SuperProp(s)), A::Assign, false) = (&a.left, a.op, keep) {
+            return self.super_accessor(func, s, "set.", vec![ast::ExprOrSpread { spread: None, expr: a.right.clone() }]);
+        }
         let before = func.code.len();
         let (place, ty) = match &a.left {
             ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i)) => {
@@ -2339,6 +2343,8 @@ impl<'a> Compiler<'a> {
                 func.non_null = false;
                 Ok(self.non_null(func, ty?))
             }
+            // The parent's getter.
+            E::SuperProp(s) if matches!(s.prop, ast::SuperProp::Ident(_)) => self.super_accessor(func, s, "get.", Vec::new()),
             e => self.err(e.span(), "this expression is not supported yet"),
         }
     }

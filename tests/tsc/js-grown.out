@@ -1,0 +1,46 @@
+P0 { a: 1, b: 'x' } 1 x undefined [ 'a', 'b' ] {"a":1,"b":"x"} true true { a: 1, b: 'x' }
+13 2 P1 { id: 7, x: 1, y: 5 }
+14 P1 { id: 7, x: 1, y: 6, z: 1, w: 2 }
+P1 { id: 7, x: 1, z: 1, w: 2 } undefined
+1 P2 { a: 1 }
+a 1
+a 1
+hi n1! B3 { name: 'n', extra: '!', b: 1 } true B3
+n
+A4 { q: 1 } 1 true
+1 A4 { r: [ 1 ] }
+2 A4 { r: [ 1 ], s1: 2 }
+3 M5 { d: 1, e: 2 }
+V6 { x: 1, y: 2 }
+W6 { a: 1, b: 2 }
+10 10
+2
+8 A7 { v: 8 }
+[ 6, -3 ]
+Store9 { items: [ 1, 2 ], n: 9 } 2
+8 null
+cb 1
+3 3
+3 [ 'cb', 'f' ]
+T11 { '1': 3, '3': 2, a: 0, b: 1 } [ 'a', 'z' ] 1
+0
+bad E1 404 [ 'code', 'status' ]
+E1 true
+3 P13 { a: 3 }
+1
+P14 { a: 3 } { b: 1 }
+21 20 20
+A16 { first: 1, maybe: 2, m: 'm', n: 'n', last: 3 } A16 { first: 2, maybe: 2, m: 'm', n: 'n', last: 4, when: 4 } 4
+1 undefined true false 1 2
+Cfg17 { opts: { a: 1 }, a: 2, n: [ 1, 2 ] }
+1,2,3t 2 {"v":1,"kids":[{"v":2},{"v":3,"tag":"t"}]}
+N18 { v: 1, kids: [ N18 { v: 2 }, N18 { v: 3, tag: 't' } ] }
+1 string undefined A19 { extra: 1, kind: 'k', q: 2, n: 4 }
+getter function undefined B19 { q: 2, n: 4 }
+3 undefined undefined C19 { extra: 3, late: 1, q: 2, n: 4 }
+kundefined NaN
+[ [ '0', 'a' ], [ '1', 'b' ] ] 2 [ 'x', 'y' ]
+s1 2 Q21 { n: 's' }
+s1 2
+t1 Q23 { n: 't', z: 't' }
+u1

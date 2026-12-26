@@ -557,6 +557,9 @@ impl<'a> Compiler<'a> {
             // Of `Map` and `Set`.
             return self.classes[c].name != "__Record" && self.record_value(Ty::Obj(c)).is_none();
         }
+        if name == super::grown::MORE {
+            return true;
+        }
         if !matches!(name, "name" | "message" | "cause") {
             return super::symbols::is_key(name);
         }
@@ -678,6 +681,9 @@ impl<'a> Compiler<'a> {
         let ty = self.expr(func, &x.expr)?;
         if self.record_value(ty).is_some() {
             return self.accessor(func, c.span, ty, &format!("__{what}"), Vec::new()).map(Some);
+        }
+        if ty == Ty::Str {
+            return self.library_call(func, c.span, &format!("__{what}OfText"), ty, Vec::new(), None).map(Some);
         }
         if what == "keys" && !self.plain_keys(ty) {
             return self.library_call(func, c.span, "__keysOf", ty, Vec::new(), None).map(Some);

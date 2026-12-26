@@ -129,6 +129,8 @@ pub(super) struct Infer {
     /// Whether such a method can be one of an array, a string or a number.
     pub(super) on_values: bool,
     slots: HashMap<Slot, Set>,
+    /// The classes with a table for other properties (`grown.rs`).
+    tables: HashSet<String>,
     params: HashMap<u32, Vec<Param>>,
     classes: Vec<Class>,
     class_at: HashMap<u32, usize>,
@@ -164,7 +166,7 @@ pub(super) struct Infer {
 /// names differ. `outside` are the names that files of TypeScript use, if
 /// the program has any: what they do with values is not looked at.
 pub(super) fn infer(files: &[Vec<ast::Stmt>], outside: Option<&HashSet<String>>) -> Infer {
-    let mut i = Infer { open: outside.is_some(), bigints: super::bigint::named(files), ..Infer::default() };
+    let mut i = Infer { open: outside.is_some(), tables: super::grown::grown(files).all, bigints: super::bigint::named(files), ..Infer::default() };
     files.iter().for_each(|f| f.visit_with(&mut Collect(&mut i)));
     for c in 0..i.classes.len() {
         let Some(p) = i.classes[c].parent.clone() else { continue };
@@ -913,6 +915,10 @@ impl Infer {
                     .collect();
                 if !getters.is_empty() {
                     let mut out = Set::default();
+                    if self.tables.contains(&self.classes[c].name) && !self.line(c).iter().any(|k| self.classes[*k].getters.contains_key(x)) {
+                        // It can also be in the table.
+                        out = just(ANY);
+                    }
                     for g in getters {
                         let r = self.result(g);
                         self.union(&mut out, &r);
@@ -1318,6 +1324,14 @@ impl Infer {
         match t {
             ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i)) => self.store_name(&i.id, v),
             ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) => self.store_member(m, v),
+            ast::AssignTarget::Simple(ast::SimpleAssignTarget::SuperProp(s)) => {
+                let parent = self.this.last().copied().flatten().and_then(|k| self.parent(k));
+                if let (ast::SuperProp::Ident(p), Some(k)) = (&s.prop, parent) {
+                    if let Some(f) = self.line(k).iter().find_map(|k| self.classes[*k].setters.get(&*p.sym)).copied() {
+                        self.pass(f, &[v.clone()], false);
+                    }
+                }
+            }
             ast::AssignTarget::Simple(ast::SimpleAssignTarget::Paren(p)) => match bare(&p.expr) {
                 ast::Expr::Ident(i) => self.store_name(i, v),
                 ast::Expr::Member(m) => self.store_member(m, v),
