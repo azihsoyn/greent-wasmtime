@@ -1,0 +1,83 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 49db4bb6..e2a491bb 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -407,6 +407,12 @@ dependencies = [
+  "crossbeam-utils",
+ ]
+ 
++[[package]]
++name = "const-oid"
++version = "0.10.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
++
+ [[package]]
+ name = "const-siphasher"
+ version = "1.0.2"
+@@ -513,7 +519,7 @@ dependencies = [
+  "rustc-hash",
+  "serde",
+  "serde_derive",
+- "sha2",
++ "sha2 0.10.9",
+  "smallvec",
+  "target-lexicon",
+  "wasmtime-internal-core",
+@@ -676,6 +682,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
+ dependencies = [
+  "block-buffer 0.12.1",
++ "const-oid",
+  "crypto-common 0.2.2",
+ ]
+ 
+@@ -1071,7 +1078,7 @@ dependencies = [
+  "night-snapshot",
+  "parking_lot 0.13.0",
+  "rayon",
+- "sha2",
++ "sha2 0.11.3",
+  "shuttle",
+  "smallvec",
+  "swc_common",
+@@ -2342,6 +2349,17 @@ dependencies = [
+  "digest 0.10.7",
+ ]
+ 
++[[package]]
++name = "sha2"
++version = "0.11.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
++dependencies = [
++ "cfg-if",
++ "cpufeatures 0.3.1",
++ "digest 0.11.3",
++]
++
+ [[package]]
+ name = "shlex"
+ version = "2.0.1"
+@@ -3420,7 +3438,7 @@ dependencies = [
+  "rustix",
+  "serde",
+  "serde_derive",
+- "sha2",
++ "sha2 0.10.9",
+  "toml",
+  "wasmtime-environ",
+  "windows-sys 0.61.2",
+diff --git a/Cargo.toml b/Cargo.toml
+index 0614f044..69c15c55 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -36,7 +36,7 @@ night-compiler = { git = "https://github.com/bytecodealliance/nightmonkey.git",
+ night-snapshot = { git = "https://github.com/bytecodealliance/nightmonkey.git", rev = "c8ced515870d4f0470f6cf5a8ce7639846ec5e33", default-features = false, features = ["ff147"], optional = true }
+ rayon = { version = "1", optional = true }
+ # Keys greent's cache of compiled modules (`cache`; already a wasmtime-cache dependency).
+-sha2 = { version = "0.10.9", optional = true }
++sha2 = { version = "0.11.3", optional = true }
+ # Lets the CLI take .wat as well as .wasm (already a wasmtime dependency).
+ wat = { version = "1.264.0", optional = true }
+ # Only what greent uses: component-model(-async) in particular adds per-call
