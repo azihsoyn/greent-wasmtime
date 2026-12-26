@@ -1702,3 +1702,10 @@ fn intl_parts_match_node() {
     run_file("js-intl-units", "js");
     run_file("js-intl-asked", "js");
 }
+
+/// Namespaces of compiled TypeScript, `new.target`, and a package whose main
+/// file asks V8 for the callers of a function.
+#[test]
+fn commonjs_namespaces_match_node() {
+    run_file("commonjs/namespaces/main", "js");
+}

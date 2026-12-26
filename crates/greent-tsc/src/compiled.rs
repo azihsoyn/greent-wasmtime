@@ -524,6 +524,67 @@ impl Plain {
     }
 }
 
+/// `const p = new.target.prototype; ... Object.setPrototypeOf(this, p)` with
+/// `new.target.prototype` in the call.
+fn proto_given(stmts: &mut [ast::Stmt]) {
+    struct Given(String, ast::Expr);
+    impl VisitMut for Given {
+        fn visit_mut_call_expr(&mut self, c: &mut ast::CallExpr) {
+            c.visit_mut_children_with(self);
+            if super::is_member(&c.callee, "Object", "setPrototypeOf") {
+                if let Some(p) = c.args.get_mut(1).filter(|p| is_name(&p.expr, &self.0)) {
+                    *p.expr = self.1.clone();
+                }
+            }
+        }
+    }
+    let of_target = |e: &ast::Expr| matches!(e, ast::Expr::Member(m) if matches!(&*m.obj, ast::Expr::MetaProp(t) if t.kind == ast::MetaPropKind::NewTarget) && matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "prototype"));
+    let found = stmts.iter().find_map(|s| match s {
+        ast::Stmt::Decl(ast::Decl::Var(v)) => v.decls.iter().find_map(|d| match (&d.name, d.init.as_deref()) {
+            (ast::Pat::Ident(i), Some(e)) if of_target(e) => Some(Given(i.id.sym.to_string(), e.clone())),
+            _ => None,
+        }),
+        _ => None,
+    });
+    if let Some(mut given) = found {
+        stmts.iter_mut().for_each(|s| s.visit_mut_with(&mut given));
+    }
+}
+
+/// `!new.target` in `function F` is `!(this instanceof F)`.
+struct Called(Option<String>);
+
+impl VisitMut for Called {
+    fn visit_mut_fn_decl(&mut self, f: &mut ast::FnDecl) {
+        let old = self.0.replace(f.ident.sym.to_string());
+        f.function.visit_mut_children_with(self);
+        self.0 = old;
+    }
+    fn visit_mut_function(&mut self, f: &mut ast::Function) {
+        let old = self.0.take();
+        f.visit_mut_children_with(self);
+        self.0 = old;
+    }
+    fn visit_mut_constructor(&mut self, c: &mut ast::Constructor) {
+        let old = self.0.take();
+        c.visit_mut_children_with(self);
+        self.0 = old;
+    }
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        e.visit_mut_children_with(self);
+        let (Some(name), ast::Expr::Unary(u)) = (&self.0, e) else { return };
+        if u.op == ast::UnaryOp::Bang && matches!(open(&u.arg), ast::Expr::MetaProp(t) if t.kind == ast::MetaPropKind::NewTarget) {
+            let span = u.arg.span();
+            let test = ast::BinExpr { span, op: ast::BinaryOp::InstanceOf, left: Box::new(ast::Expr::This(ast::ThisExpr { span })), right: Box::new(ast::Expr::Ident(ident(name, span))) };
+            *u.arg = ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(ast::Expr::Bin(test)) });
+        }
+    }
+}
+
+pub(super) fn called(m: &mut ast::Module) {
+    m.visit_mut_with(&mut Called(None));
+}
+
 /// `Error.captureStackTrace(...)` and `Object.setPrototypeOf(this, A.prototype)`,
 /// which change nothing that a program sees here.
 fn without_effect(s: &ast::Stmt) -> bool {
@@ -888,6 +949,7 @@ impl VisitMut for Plain {
         c.visit_mut_children_with(self);
     }
     fn visit_mut_stmts(&mut self, stmts: &mut Vec<ast::Stmt>) {
+        proto_given(stmts);
         stmts.retain(|s| !without_effect(s) && helper(s).is_none_or(|h| h.0 != "__extends"));
         if extends_any(stmts) {
             let span = stmts[0].span();

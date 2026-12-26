@@ -367,6 +367,7 @@ impl Joiner<'_> {
             self.lifted.borrow_mut().extend(names);
         }
         if name != "library.ts" && !name.starts_with("node:") {
+            super::compiled::called(&mut module);
             super::by_name::instances(&mut module);
             if javascript {
                 super::set_protos::plain(&mut module);
@@ -741,6 +742,15 @@ impl Joiner<'_> {
             if let Some(about) = &about {
                 if let Some(to) = about.exported(rest, commonjs) {
                     return vec![normal(&base.join(to))];
+                }
+            }
+            // V8 gives the callers of a function to `Error.prepareStackTrace`,
+            // which `depd` needs; its file for browsers does without them.
+            let looks_up = |p: &PathBuf| (self.load)(p).is_some_and(|t| t.contains("Error.prepareStackTrace"));
+            let plain = about.as_ref().filter(|_| rest.is_empty()).and_then(|a| Some((a.browser.as_ref()?, a.main.as_deref().unwrap_or("index.js"))));
+            if let Some((browser, main)) = plain {
+                if self.paths(normal(&base.join(main)), true).iter().any(looks_up) {
+                    return self.paths(normal(&base.join(browser)), true);
                 }
             }
             let paths = match (rest, about.and_then(|a| a.main)) {
