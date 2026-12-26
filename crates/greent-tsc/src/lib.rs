@@ -271,6 +271,8 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) 
             generic_classes: HashMap::new(),
             class_instances: HashMap::new(),
             new_instances: RefCell::new(Vec::new()),
+            with_null: HashSet::new(),
+            null_goes: RefCell::new(Vec::new()),
             new_methods: RefCell::new(Vec::new()),
             consts: HashMap::new(),
             assigned_inside: HashSet::new(),
@@ -319,6 +321,9 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) 
         if out.is_err() && c.spec.library != spec.library {
             spec.library = c.spec.library;
             continue;
+        }
+        for (shape, to) in c.null_goes.take() {
+            c.spec.guesses.entry(shape).or_insert(to);
         }
         if c.spec.guesses != spec.guesses {
             // Return types may have been found with the old ones.
@@ -505,6 +510,10 @@ struct Compiler<'a> {
     generic_classes: HashMap<String, &'a ast::Class>,
     class_instances: HashMap<(String, Vec<TyKey>), usize>,
     new_instances: RefCell<Vec<(String, Vec<TyKey>)>>,
+    /// The types of object literals with a field that is only `null`, and
+    /// the types that values of them turned out to go to (`null_fits`).
+    with_null: HashSet<usize>,
+    null_goes: RefCell<Vec<(String, TyKey)>>,
     new_methods: RefCell<Vec<(String, String, Vec<TyKey>)>>,
     /// The declaration that object types have as classes, those with type
     /// parameters, and the type aliases that are not object types.
@@ -1369,6 +1378,7 @@ impl<'a> Compiler<'a> {
         if self.assignable(want, got) {
             Ok(())
         } else {
+            self.null_fits(want, got);
             self.err(
                 span,
                 format!("expected {}, found {}", self.tn(want), self.tn(got)),

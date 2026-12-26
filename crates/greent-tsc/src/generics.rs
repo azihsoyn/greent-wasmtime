@@ -117,7 +117,7 @@ impl<'a> Compiler<'a> {
             TyKey::Plain("void") => Ty::Void,
             TyKey::Plain("null") => Ty::Null,
             TyKey::Plain("undefined") => Ty::Undef,
-            TyKey::Plain("object") => Ty::Any,
+            TyKey::Plain("object" | super::objects::SELF) => Ty::Any,
             TyKey::Plain(name) => match super::typed::STORES.iter().position(|s| s.0 == *name) {
                 Some(k) => Ty::Arr(k),
                 None => Ty::Str,
@@ -136,12 +136,19 @@ impl<'a> Compiler<'a> {
     /// Adds the instances of generic classes that earlier compiles met.
     pub(super) fn declare_instances(&mut self) {
         for (i, (name, keys)) in self.spec.class_instances.clone().into_iter().enumerate() {
-            let args: Vec<Ty> = keys.iter().map(|k| self.key_ty(k)).collect();
+            let mut args: Vec<Ty> = keys.iter().map(|k| self.key_ty(k)).collect();
             let shown: Vec<String> = args.iter().map(|t| self.tn(*t)).collect();
-            self.class_instances.insert((name.clone(), keys), self.classes.len());
+            self.class_instances.insert((name.clone(), keys.clone()), self.classes.len());
             if name.starts_with('{') {
+                let shown = self.shape_shown(&Self::shape_members(&name, &args));
+                for (t, k) in args.iter_mut().zip(&keys) {
+                    let itself = matches!(k, TyKey::Fn(_, _, ret) if **ret == TyKey::Plain(super::objects::SELF));
+                    if let (Ty::Fn(f), true) = (*t, itself) {
+                        *t = self.fn_type(Sig { ret: Ty::Obj(self.classes.len()), ..self.sig_of(f) });
+                    }
+                }
                 let members = Self::shape_members(&name, &args);
-                self.add_object(format!("shape__c{i}"), self.shape_shown(&members), Object::Shape(members), None);
+                self.add_object(format!("shape__c{i}"), shown, Object::Shape(members), None);
                 continue;
             }
             let shown = match name.as_str() {

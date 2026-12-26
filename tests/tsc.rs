@@ -1955,3 +1955,12 @@ fn ts_forms_match_node() {
         run(&format!("ts-forms-{name}"));
     }
 }
+
+/// Programs with event logs, a parser, async pools and generic collections,
+/// and the parts of them that did not compile at first.
+#[test]
+fn ts_apps_match_node() {
+    for name in ["chained", "chained-types", "events", "parser", "async", "generics", "optional", "pairs", "typeof", "local-types", "null"] {
+        run(&format!("ts-app-{name}"));
+    }
+}

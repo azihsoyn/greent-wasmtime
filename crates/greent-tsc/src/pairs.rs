@@ -115,6 +115,22 @@ fn typed_from(c: &mut ast::CallExpr) {
     c.args = vec![super::records::arg(ast::Expr::Call(list))];
 }
 
+/// The variables of `[a, b] = [x, y]`, each with its own value.
+fn one_by_one(d: &ast::VarDeclarator) -> Option<Vec<ast::VarDeclarator>> {
+    let ast::Pat::Array(names) = &d.name else { return None };
+    let ast::Expr::Array(values) = super::strip(d.init.as_deref()?) else { return None };
+    if names.type_ann.is_some() || names.elems.is_empty() || names.elems.len() != values.elems.len() {
+        return None;
+    }
+    let one = |(p, x): (&Option<ast::Pat>, &Option<ast::ExprOrSpread>)| {
+        let (Some(ast::Pat::Ident(p)), Some(ast::ExprOrSpread { spread: None, expr })) = (p, x) else { return None };
+        // These have no type without the others.
+        let bare = matches!(super::strip(expr), ast::Expr::Lit(ast::Lit::Null(_)) | ast::Expr::Array(_) | ast::Expr::Object(_)) || matches!(super::strip(expr), ast::Expr::Ident(i) if &*i.sym == "undefined");
+        (!bare).then(|| ast::VarDeclarator { span: p.id.span, name: ast::Pat::Ident(p.clone()), init: Some(expr.clone()), definite: false })
+    };
+    names.elems.iter().zip(&values.elems).map(one).collect()
+}
+
 /// `Array.from({ length: n })` as `new Array(n).fill(undefined)`.
 fn counted(e: &mut ast::Expr) {
     let ast::Expr::Call(c) = &*e else { return };
@@ -161,6 +177,20 @@ impl VisitMut for Pairs {
     fn visit_mut_call_expr(&mut self, c: &mut ast::CallExpr) {
         c.visit_mut_children_with(self);
         typed_from(c);
+    }
+
+    // `const [a, b] = [x, y]` as `const a = x, b = y`.
+    fn visit_mut_var_decl(&mut self, v: &mut ast::VarDecl) {
+        v.visit_mut_children_with(self);
+        if v.kind == ast::VarDeclKind::Var {
+            return;
+        }
+        for d in std::mem::take(&mut v.decls) {
+            match one_by_one(&d) {
+                Some(all) => v.decls.extend(all),
+                None => v.decls.push(d),
+            }
+        }
     }
 
     // `(this: void, x: number) => number`: a function is not given `this`.

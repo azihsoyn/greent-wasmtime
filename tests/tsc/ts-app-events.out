@@ -1,0 +1,7 @@
+InsufficientFunds a needs 30 true InsufficientFunds: a needs 30
+[ 'opened:a', 'deposited:a' ] 5 [ 'opened', 'deposited', 'withdrawn' ]
+{
+  a: { owner: 'Ann', balance: 30, open: true },
+  b: { owner: 'Bob', balance: 0, open: false }
+}
+{ Ann: 30, Bob: 0 } 152
