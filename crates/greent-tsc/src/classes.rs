@@ -110,6 +110,8 @@ impl<'a> Compiler<'a> {
                 (Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_), Ty::Null) => true,
                 (Ty::Obj(a), Ty::Obj(b)) => self.subclass(b, a) || self.conforms(a, b),
                 (Ty::Union(u), g) => self.in_union(u, g),
+                // `Circle | Square` as a `Shape`.
+                (Ty::Obj(_), Ty::Union(u)) if !self.in_javascript => self.members(u).iter().all(|m| matches!(m, Ty::Obj(_) | Ty::Null) && self.assignable(want, *m)),
                 (Ty::Opt, Ty::Union(u)) => self.members(u).iter().all(|m| matches!(m, Ty::Num | Ty::Undef)),
                 (Ty::Opt, Ty::Num | Ty::Int | Ty::Undef) | (Ty::Num, Ty::Opt) => true,
                 (Ty::Any, Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_)) => true,

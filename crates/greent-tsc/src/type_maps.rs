@@ -135,15 +135,20 @@ impl<'a> Compiler<'a> {
             let Some(of) = &p.constraint else { continue };
             let mut uses = Indexed { name: &p.name.sym, found: false };
             f.params.visit_with(&mut uses);
+            f.return_type.visit_with(&mut uses);
             let is_k = |q: &ast::Param| match &q.pat {
                 ast::Pat::Ident(b) => b.type_ann.as_ref().is_some_and(|t| is_name(&t.type_ann, &p.name.sym)),
                 _ => false,
             };
-            let Some(i) = f.params.iter().position(is_k).filter(|_| uses.found) else { continue };
+            // `T extends Record<K, string>, K extends string`
+            let is_text = matches!(super::strip_ts(of), ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsStringKeyword);
+            let keys = |t: &ast::TsType| matches!(t, ast::TsType::TsTypeRef(r) if is_name_of(&r.type_name, "Record") && r.type_params.as_ref().is_some_and(|a| a.params.first().is_some_and(|k| is_name(k, &p.name.sym))));
+            let of_record = is_text && f.type_params.iter().flat_map(|t| &t.params).any(|q| q.constraint.as_ref().is_some_and(|t| keys(super::strip_ts(t))));
+            let Some(i) = f.params.iter().position(is_k).filter(|_| uses.found || of_record) else { continue };
             let Some(ast::ExprOrSpread { spread: None, expr }) = args.get(i) else { continue };
             let ast::Expr::Lit(ast::Lit::Str(s)) = super::strip(expr) else { continue };
             let s = s.value.to_string_lossy();
-            if self.with_types(env.clone(), HashMap::new(), || self.literals(of, 0)).contains(&format!("s{s}")) {
+            if of_record || self.with_types(env.clone(), HashMap::new(), || self.literals(of, 0)).contains(&format!("s{s}")) {
                 env.insert(p.name.sym.to_string(), self.literal(&s));
             }
         }

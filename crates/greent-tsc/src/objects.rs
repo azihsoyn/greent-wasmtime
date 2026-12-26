@@ -137,6 +137,31 @@ impl<'a> Compiler<'a> {
         self.shape(t.span, members)
     }
 
+    /// The type of `[[1, "a"], [2, "b"]] as const`: an array of tuples, if
+    /// all of them are of one type.
+    pub(super) fn fixed_rows(&mut self, func: &mut Func, e: &ast::Expr) -> R<Option<Ty>> {
+        let ast::Expr::Array(a) = strip(e) else { return Ok(None) };
+        let mut found = None;
+        for row in &a.elems {
+            let Some(ast::ExprOrSpread { spread: None, expr }) = row else { return Ok(None) };
+            let ast::Expr::Array(row) = strip(expr) else { return Ok(None) };
+            let mut types = Vec::new();
+            for e in &row.elems {
+                let Some(ast::ExprOrSpread { spread: None, expr }) = e else { return Ok(None) };
+                types.push(match self.type_aside(func, expr)? {
+                    Ty::Int => Ty::Num,
+                    t => t,
+                });
+            }
+            if types.is_empty() || found.get_or_insert_with(|| types.clone()) != &types {
+                return Ok(None);
+            }
+        }
+        let Some(types) = found.filter(|_| !self.in_javascript) else { return Ok(None) };
+        let row = self.tuple_of(a.span, &types)?;
+        Ok(Some(self.array(row)))
+    }
+
     pub(super) fn is_tuple(&self, c: usize) -> bool {
         matches!(&self.classes[c].object, Some(Object::Shape(m)) if tuple_members(m))
     }
@@ -291,6 +316,12 @@ impl<'a> Compiler<'a> {
             ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u)) => {
                 let all: Vec<Vec<String>> = u.types.iter().map(|t| self.literals(t, depth)).collect();
                 if all.iter().any(Vec::is_empty) { Vec::new() } else { all.concat() }
+            }
+            // `string & keyof T`
+            ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsIntersectionType(u)) => {
+                let all: Vec<Vec<String>> = u.types.iter().map(|t| self.literals(t, depth)).filter(|l| !l.is_empty()).collect();
+                let Some((first, rest)) = all.split_first() else { return Vec::new() };
+                first.iter().filter(|l| rest.iter().all(|r| r.contains(l))).cloned().collect()
             }
             ast::TsType::TsTypeOperator(o) if o.op == ast::TsTypeOperatorOp::KeyOf => match self.ty(&o.type_ann) {
                 Ok(Ty::Obj(c)) if self.record_value(Ty::Obj(c)).is_none() => {
@@ -624,7 +655,7 @@ impl<'a> Compiler<'a> {
                     }
                 }
             }
-            (Ty::Union(_), Ty::Union(v)) => self.members(v).into_iter().for_each(|g| self.flow(want, g)),
+            (Ty::Union(_) | Ty::Obj(_), Ty::Union(v)) => self.members(v).into_iter().for_each(|g| self.flow(want, g)),
             _ => {}
         }
     }
@@ -1374,6 +1405,16 @@ impl<'a> Compiler<'a> {
     /// The type of `c ? { a: 1 } : {}`: as in TypeScript, an `a` that need not
     /// be there. `None` unless one of the literals has all fields of the other.
     pub(super) fn both_literals(&mut self, func: &mut Func, (a, yes): (&ast::Expr, &super::narrow::State), (b, no): (&ast::Expr, &super::narrow::State)) -> R<Option<Ty>> {
+        // `[]` where the other one is an array.
+        let none = |e: &ast::Expr| matches!(strip(e), ast::Expr::Array(a) if a.elems.is_empty());
+        if none(a) != none(b) && !self.in_javascript {
+            let (other, when) = if none(a) { (b, no) } else { (a, yes) };
+            let before = func.narrow.clone();
+            func.narrow_to(when.clone());
+            let ty = self.type_aside(func, other);
+            func.narrow = before;
+            return Ok(ty.ok().filter(|t| matches!(t, Ty::Arr(_)) && !self.has_elements(*t)));
+        }
         if self.in_javascript || !matches!((strip(a), strip(b)), (ast::Expr::Object(_), ast::Expr::Object(_))) {
             return Ok(None);
         }

@@ -3,9 +3,8 @@
 //! what takes it. It becomes `__pair(a, b)` (`library.ts`).
 //!
 //! Other rewrites of TypeScript that need no types: `for (const x of a ?? [])`,
-//! whose `[]` has no type of its own, and the types of setters' parameters.
+//! whose `[]` has no type of its own, and `Float64Array.from({ length: n }, f)`.
 
-use swc_common::EqIgnoreSpan;
 use swc_ecma_ast as ast;
 use swc_ecma_visit::{VisitMut, VisitMutWith};
 
@@ -101,6 +100,21 @@ pub(super) fn if_so(s: &ast::SpreadElement, test: &ast::Expr, of: &ast::Expr) ->
     ast::PropOrSpread::Spread(ast::SpreadElement { dot3_token: span, expr })
 }
 
+/// `Float64Array.from({ length: n }, f)` as one of an array.
+fn typed_from(c: &mut ast::CallExpr) {
+    let ast::Callee::Expr(callee) = &c.callee else { return };
+    let ast::Expr::Member(m) = &**callee else { return };
+    let (ast::Expr::Ident(class), ast::MemberProp::Ident(p)) = (&*m.obj, &m.prop) else { return };
+    let typed = class.sym.ends_with("Array") && &*class.sym != "Array" && super::known::kind(&class.sym).is_some();
+    if !typed || &*p.sym != "from" || c.args.len() != 2 || !matches!(super::strip(&c.args[0].expr), ast::Expr::Object(_)) {
+        return;
+    }
+    let from = ast::MemberExpr { span: m.span, obj: Box::new(ident("Array", class.span)), prop: m.prop.clone() };
+    let args = std::mem::take(&mut c.args);
+    let list = ast::CallExpr { span: c.span, callee: ast::Callee::Expr(Box::new(ast::Expr::Member(from))), args, ..Default::default() };
+    c.args = vec![super::records::arg(ast::Expr::Call(list))];
+}
+
 impl VisitMut for Pairs {
     /// `{ ...(a && { b }) }`: what is false has no fields.
     fn visit_mut_object_lit(&mut self, o: &mut ast::ObjectLit) {
@@ -124,24 +138,9 @@ impl VisitMut for Pairs {
         l.body.visit_mut_children_with(self);
     }
 
-    /// `set x(v)` next to `get x(): T` takes a `T`.
-    fn visit_mut_class(&mut self, c: &mut ast::Class) {
+    fn visit_mut_call_expr(&mut self, c: &mut ast::CallExpr) {
         c.visit_mut_children_with(self);
-        let known: Vec<(ast::PropName, bool, Box<ast::TsTypeAnn>)> = c.body.iter().filter_map(|m| match m {
-            ast::ClassMember::Method(m) if m.kind == ast::MethodKind::Getter => Some((m.key.clone(), m.is_static, m.function.return_type.clone()?)),
-            _ => None,
-        }).collect();
-        for m in &mut c.body {
-            let ast::ClassMember::Method(m) = m else { continue };
-            if m.kind != ast::MethodKind::Setter {
-                continue;
-            }
-            let Some(ast::Pat::Ident(b)) = m.function.params.first_mut().map(|p| &mut p.pat) else { continue };
-            let same = |k: &&(ast::PropName, bool, Box<ast::TsTypeAnn>)| k.1 == m.is_static && k.0.eq_ignore_span(&m.key);
-            if let (None, Some(k)) = (&b.type_ann, known.iter().find(same)) {
-                b.type_ann = Some(k.2.clone());
-            }
-        }
+        typed_from(c);
     }
 
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {

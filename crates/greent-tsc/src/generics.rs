@@ -375,6 +375,10 @@ impl<'a> Compiler<'a> {
                 env.extend(wide.into_iter().filter(|(_, t)| matches!(t, Ty::Obj(c) if self.is_tuple(*c))));
             }
             self.infer(func, &pats, &c.args, &tps, &mut env)?;
+            if !self.in_javascript {
+                // `keyof T` is known once `T` is.
+                self.bind_literals(f, &c.args, &mut env);
+            }
             if let (Some(h), Some(ret)) = (hint, &f.return_type) {
                 let mut wide = HashMap::new();
                 self.unify(&ret.type_ann, h, &tps, &mut wide);
@@ -576,7 +580,9 @@ impl<'a> Compiler<'a> {
     /// are not closures, then closures typed by what is known so far.
     fn infer(&mut self, func: &mut Func, params: &[&ast::Pat], args: &[ast::ExprOrSpread], tps: &[String], env: &mut HashMap<String, Ty>) -> R<()> {
         let snap = self.snapshot();
-        let is_closure = |a: &ast::ExprOrSpread| matches!(super::strip(&a.expr), ast::Expr::Arrow(_) | ast::Expr::Fn(_));
+        // A generic function by its name takes its types from what is expected.
+        let generic: Vec<Span> = args.iter().filter(|a| !self.in_javascript && matches!(super::strip(&a.expr), ast::Expr::Ident(i) if self.is_generic(func, &i.sym))).map(|a| swc_common::Spanned::span(&a.expr)).collect();
+        let is_closure = |a: &ast::ExprOrSpread| matches!(super::strip(&a.expr), ast::Expr::Arrow(_) | ast::Expr::Fn(_)) || generic.contains(&swc_common::Spanned::span(&a.expr));
         fn ann(p: &ast::Pat) -> Option<&ast::TsType> {
             match p {
                 ast::Pat::Ident(b) => b.type_ann.as_ref().map(|t| &*t.type_ann),

@@ -1421,6 +1421,7 @@ impl<'a> Compiler<'a> {
                 func.code.push_str(&self.convert(got, to.unwrap_or(got)));
             }
             (Ty::Union(_), g) if !matches!(g, Ty::Union(_)) => self.to_union(func, g),
+            (Ty::Obj(_), Ty::Union(_)) => func.code.push_str(&self.convert(got, want)),
             (Ty::Num, Ty::Int) => func.emit("f64.convert_i32_s"),
             (Ty::Int, Ty::Num) => func.emit("i32.trunc_sat_f64_s"),
             _ => {}
@@ -2527,7 +2528,10 @@ impl<'a> Compiler<'a> {
                 let got = self.expr_hint(func, &a.expr, Some(want))?;
                 self.cast(func, a.span, want, got)
             }
-            E::TsConstAssertion(a) => self.expr(func, &a.expr),
+            E::TsConstAssertion(a) => {
+                let hint = self.fixed_rows(func, &a.expr)?;
+                self.expr_hint(func, &a.expr, hint)
+            }
             E::TsSatisfies(a) => {
                 let want = self.ty(&a.type_ann)?;
                 let got = self.expr_hint(func, &a.expr, Some(want))?;
@@ -3284,7 +3288,9 @@ impl<'a> Compiler<'a> {
             func.emit("end");
             return Ok(Ty::Bool);
         }
-        if (big || self.loose_arrays(func) && (l != r || compares)) && !(l.numeric() && r.numeric()) && l != Ty::Void && r != Ty::Void {
+        // `a[k] < b[k]`, where they can be numbers and strings.
+        let mixed = order.is_some() && [l, r].iter().any(|t| matches!(t, Ty::Union(_)));
+        if (big || mixed || self.loose_arrays(func) && (l != r || compares)) && !(l.numeric() && r.numeric()) && l != Ty::Void && r != Ty::Void {
             let unknown = self.unknown();
             self.coerce(func, b.left.span(), unknown, l)?;
             let before = std::mem::replace(&mut func.code, code);

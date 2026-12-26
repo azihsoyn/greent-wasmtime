@@ -1919,3 +1919,12 @@ fn ts_generic_values_match_node() {
 fn ts_setters_match_node() {
     run("ts-setters");
 }
+
+/// Tuples in `as const`, mapped names, keys as literals, functions with
+/// properties, and other forms that programs of TypeScript use.
+#[test]
+fn ts_more_matches_node() {
+    for name in ["tuples", "mapped", "guards", "matrix", "sorting", "shapes", "keys", "signal", "schema", "empty", "unions"] {
+        run(&format!("ts-more-{name}"));
+    }
+}
