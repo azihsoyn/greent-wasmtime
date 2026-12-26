@@ -1224,3 +1224,9 @@ fn regexp_indices_matches_node() {
 fn js_delete_elements_matches_node() {
     run_file("js-delete-elements", "js");
 }
+
+/// Constructor functions that can be called without `new`.
+#[test]
+fn js_without_new_matches_node() {
+    run_file("js-without-new", "js");
+}

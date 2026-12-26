@@ -1,0 +1,5 @@
+2 2 true
+P { x: 4, y: 6 }
+1 undefined 2
+[ 1, 'b' ] [ 1, 2 ]
+6 1 true
