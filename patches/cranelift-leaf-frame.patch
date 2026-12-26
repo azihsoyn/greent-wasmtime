@@ -1,0 +1,1535 @@
+diff --git a/cranelift/codegen/src/isa/aarch64/abi.rs b/cranelift/codegen/src/isa/aarch64/abi.rs
+index d9028735..06f71e47 100644
+--- a/cranelift/codegen/src/isa/aarch64/abi.rs
++++ b/cranelift/codegen/src/isa/aarch64/abi.rs
+@@ -798,12 +798,15 @@ impl ABIMachineSpec for AArch64MachineDeps {
+             });
+         }
+ 
++        if !setup_frame && flags.preserve_frame_pointers() {
++            insts.extend([Inst::Nop4, Inst::Nop4]);
++        }
+         insts
+     }
+ 
+     fn gen_epilogue_frame_restore(
+         call_conv: isa::CallConv,
+-        _flags: &settings::Flags,
++        flags: &settings::Flags,
+         _isa_flags: &aarch64_settings::Flags,
+         frame_layout: &FrameLayout,
+     ) -> SmallInstVec<Inst> {
+@@ -836,6 +839,9 @@ impl ABIMachineSpec for AArch64MachineDeps {
+             insts.extend(Self::gen_sp_reg_adjust(callee_pop_size.try_into().unwrap()));
+         }
+ 
++        if !setup_frame && flags.preserve_frame_pointers() {
++            insts.push(Inst::Nop4);
++        }
+         insts
+     }
+ 
+@@ -1497,7 +1503,10 @@ impl ABIMachineSpec for AArch64MachineDeps {
+         // Compute clobber size.
+         let clobber_size = compute_clobber_size(call_conv, &regs);
+ 
+-        let needs_linkage_frame = flags.preserve_frame_pointers()
++        let needs_linkage_frame = (flags.preserve_frame_pointers()
++            && !(crate::machinst::abi::leaf_frame_enabled()
++                && function_calls == FunctionCalls::None
++                && stackslots_size == 0))
+                 // The function arguments that are passed on the stack are addressed
+                 // relative to the Frame Pointer.
+                 || incoming_args_size > 0
+diff --git a/cranelift/codegen/src/isa/x64/abi.rs b/cranelift/codegen/src/isa/x64/abi.rs
+index ed9e4829..7201a498 100644
+--- a/cranelift/codegen/src/isa/x64/abi.rs
++++ b/cranelift/codegen/src/isa/x64/abi.rs
+@@ -622,6 +622,10 @@ impl ABIMachineSpec for X64ABIMachineSpec {
+         let r_rbp = Gpr::RBP;
+         let w_rbp = Writable::from_reg(r_rbp);
+         let mut insts = SmallVec::new();
++        if frame_layout.setup_area_size == 0 {
++            insts.push(Inst::nop(4));
++            return insts;
++        }
+         // `push %rbp`
+         // RSP before the call will be 0 % 16.  So here, it is 8 % 16.
+         insts.push(Inst::External {
+@@ -649,12 +653,16 @@ impl ABIMachineSpec for X64ABIMachineSpec {
+         _call_conv: isa::CallConv,
+         _flags: &settings::Flags,
+         _isa_flags: &x64_settings::Flags,
+-        _frame_layout: &FrameLayout,
++        frame_layout: &FrameLayout,
+     ) -> SmallInstVec<Self::I> {
+         let rbp = Gpr::RBP;
+         let rsp = Gpr::RSP;
+ 
+         let mut insts = SmallVec::new();
++        if frame_layout.setup_area_size == 0 {
++            insts.push(Inst::nop(4));
++            return insts;
++        }
+         // `mov %rbp, %rsp`
+         insts.push(Inst::External {
+             inst: asm::inst::movq_mr::new(Writable::from_reg(rsp), rbp).into(),
+@@ -1047,7 +1055,21 @@ impl ABIMachineSpec for X64ABIMachineSpec {
+         let clobber_size = compute_clobber_size(&regs);
+ 
+         // Compute setup area size.
+-        let setup_area_size = 16; // RBP, return address
++        // greent patch: only the return address if a leaf uses no stack.
++        let setup_area_size = if crate::machinst::abi::leaf_frame_enabled()
++            && flags.preserve_frame_pointers()
++            && function_calls == FunctionCalls::None
++            && matches!(call_conv, CallConv::Tail | CallConv::Fast | CallConv::SystemV)
++            && tail_args_size == 0
++            && clobber_size == 0
++            && fixed_frame_storage_size == 0
++            && stackslots_size == 0
++            && outgoing_args_size == 0
++        {
++            0
++        } else {
++            16 // RBP, return address
++        };
+ 
+         // Return FrameLayout structure.
+         FrameLayout {
+diff --git a/cranelift/codegen/src/machinst/abi.rs b/cranelift/codegen/src/machinst/abi.rs
+index d624aafa..51157de1 100644
+--- a/cranelift/codegen/src/machinst/abi.rs
++++ b/cranelift/codegen/src/machinst/abi.rs
+@@ -358,6 +358,19 @@ impl<'a> ArgsAccumulator<'a> {
+     }
+ }
+ 
++/// greent patch: whether functions that call nothing and use no stack go
++/// without a frame record although `preserve_frame_pointers` is on (off with
++/// `GREENT_CRANELIFT_LEAF_FRAME=0`). The frame pointer stays the caller's in
++/// them, so the chain of frames is whole, but a walk from inside one needs the
++/// return address too (`MachBufferFrameLayout::leaf_without_frame`).
++///
++/// Nops take the place of the record: without them, code elsewhere moves, and
++/// some programs got up to 15% slower from that alone.
++pub(crate) fn leaf_frame_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_LEAF_FRAME").is_none_or(|v| v != "0"))
++}
++
+ /// Trait implemented by machine-specific backend to provide information about
+ /// register assignments and to allow generating the specific instructions for
+ /// stack loads/saves, prologues/epilogues, etc.
+@@ -1216,6 +1229,8 @@ impl FrameLayout {
+ 
+ /// ABI object for a function body.
+ pub struct Callee<M: ABIMachineSpec> {
++    /// greent patch: an instruction reads the frame record or the stack pointer.
++    keep_frame: bool,
+     /// CLIF-level signature, possibly normalized.
+     ir_sig: ir::Signature,
+     /// Signature: arg and retval regs.
+@@ -1435,6 +1450,7 @@ impl<M: ABIMachineSpec> Callee<M> {
+         let tail_args_size = sigs[sig].sized_stack_arg_space;
+ 
+         Ok(Self {
++            keep_frame: false,
+             ir_sig: ensure_struct_return_ptr_is_returned(&f.signature),
+             sig,
+             dynamic_stackslots,
+@@ -2461,6 +2477,12 @@ impl<M: ABIMachineSpec> Callee<M> {
+             // Align the stack.
+             .and_then(|size| checked_round_up(size, mask))
+             .ok_or(CodegenError::ImplLimitExceeded)?;
++        // greent patch: see `keep_frame`.
++        let function_calls = if self.keep_frame {
++            FunctionCalls::Regular
++        } else {
++            function_calls
++        };
+         let frame_layout = M::compute_frame_layout(
+             self.call_conv,
+             &self.flags,
+@@ -2735,6 +2757,12 @@ impl<M: ABIMachineSpec> Callee<M> {
+         M::gen_stack_pair(off, lo.1.into(), hi.1.into(), self.frame_layout())
+     }
+ 
++    /// greent patch: the function needs its frame record even if it is a leaf
++    /// (`leaf_frame_enabled`).
++    pub fn keep_frame(&mut self) {
++        self.keep_frame = leaf_frame_enabled() && self.flags.preserve_frame_pointers();
++    }
++
+     /// Provide metadata to be emitted alongside machine code.
+     ///
+     /// This metadata describes the frame layout sufficiently to find
+@@ -2754,6 +2782,8 @@ impl<M: ABIMachineSpec> Callee<M> {
+         MachBufferFrameLayout {
+             frame_to_fp_offset,
+             stackslots,
++            leaf_without_frame: self.flags.preserve_frame_pointers()
++                && self.frame_layout().setup_area_size == 0,
+         }
+     }
+ }
+diff --git a/cranelift/codegen/src/machinst/buffer.rs b/cranelift/codegen/src/machinst/buffer.rs
+index 60e38014..fc540798 100644
+--- a/cranelift/codegen/src/machinst/buffer.rs
++++ b/cranelift/codegen/src/machinst/buffer.rs
+@@ -2677,6 +2677,10 @@ pub struct MachBufferFrameLayout {
+     pub frame_to_fp_offset: u32,
+     /// Offset from bottom of frame for each StackSlot,
+     pub stackslots: SecondaryMap<ir::StackSlot, MachBufferStackSlot>,
++    /// greent patch: the function calls nothing and has no frame record
++    /// although `preserve_frame_pointers` is on, so the frame pointer is its
++    /// caller's and the return address is where the call left it.
++    pub leaf_without_frame: bool,
+ }
+ 
+ /// Descriptor for a single stack slot in the compiled function.
+diff --git a/cranelift/codegen/src/machinst/lower.rs b/cranelift/codegen/src/machinst/lower.rs
+index 362df3b8..2c301157 100644
+--- a/cranelift/codegen/src/machinst/lower.rs
++++ b/cranelift/codegen/src/machinst/lower.rs
+@@ -11,8 +11,8 @@ use crate::inst_predicates::{
+ };
+ use crate::ir::{
+     ArgumentPurpose, Block, BlockArg, Constant, ConstantData, DataFlowGraph, ExternalName,
+-    Function, GlobalValue, GlobalValueData, Immediate, Inst, InstructionData, RelSourceLoc, SigRef,
+-    Signature, Type, Value, ValueDef, ValueLabelAssignments, ValueLabelStart,
++    Function, GlobalValue, GlobalValueData, Immediate, Inst, InstructionData, Opcode, RelSourceLoc,
++    SigRef, Signature, Type, Value, ValueDef, ValueLabelAssignments, ValueLabelStart,
+ };
+ use crate::machinst::valueregs::InvalidSentinel;
+ use crate::machinst::{
+@@ -901,6 +901,17 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
+                 self.cur_scan_entry_color = Some(entry_color);
+             }
+ 
++            // greent patch: these see the frame of a leaf that uses no stack.
++            if matches!(
++                self.f.dfg.insts[inst].opcode(),
++                Opcode::GetFramePointer
++                    | Opcode::GetReturnAddress
++                    | Opcode::GetStackPointer
++                    | Opcode::StackSwitch
++            ) {
++                self.vcode.vcode.abi.keep_frame();
++            }
++
+             // Skip lowering branches; these are handled separately
+             // (see `lower_clif_branches()` below).
+             if self.f.dfg.insts[inst].opcode().is_branch() {
+diff --git a/cranelift/filetests/filetests/isa/aarch64/floating-point-bitwise.clif b/cranelift/filetests/filetests/isa/aarch64/floating-point-bitwise.clif
+index b0645e47..c4f878e6 100644
+--- a/cranelift/filetests/filetests/isa/aarch64/floating-point-bitwise.clif
++++ b/cranelift/filetests/filetests/isa/aarch64/floating-point-bitwise.clif
+@@ -12,22 +12,22 @@ block0:
+ }
+ 
+ ; VCode:
+-;   stp fp, lr, [sp, #-16]!
+-;   mov fp, sp
++;   nop
++;   nop
+ ; block0:
+ ;   ldr d1, [const(0)]
+ ;   eor v0.8b, v1.8b, v1.8b
+-;   ldp fp, lr, [sp], #16
++;   nop
+ ;   ret
+ ;
+ ; Disassembled:
+ ; block0: ; offset 0x0
+-;   stp x29, x30, [sp, #-0x10]!
+-;   mov x29, sp
++;   nop
++;   nop
+ ; block1: ; offset 0x8
+ ;   ldr d1, #0x18
+ ;   eor v0.8b, v1.8b, v1.8b
+-;   ldp x29, x30, [sp], #0x10
++;   nop
+ ;   ret
+ ;   adrp x19, #0xffffffff25a29000
+ ;   .byte 0x44, 0x10, 0xe1, 0x3f
+@@ -41,26 +41,26 @@ block0:
+ }
+ 
+ ; VCode:
+-;   stp fp, lr, [sp, #-16]!
+-;   mov fp, sp
++;   nop
++;   nop
+ ; block0:
+ ;   movz w2, #33318
+ ;   movk w2, w2, #16136, LSL #16
+ ;   fmov s5, w2
+ ;   eor v0.8b, v5.8b, v5.8b
+-;   ldp fp, lr, [sp], #16
++;   nop
+ ;   ret
+ ;
+ ; Disassembled:
+ ; block0: ; offset 0x0
+-;   stp x29, x30, [sp, #-0x10]!
+-;   mov x29, sp
++;   nop
++;   nop
+ ; block1: ; offset 0x8
+ ;   mov w2, #0x8226
+ ;   movk w2, #0x3f08, lsl #16
+ ;   fmov s5, w2
+ ;   eor v0.8b, v5.8b, v5.8b
+-;   ldp x29, x30, [sp], #0x10
++;   nop
+ ;   ret
+ 
+ function %f3() -> f16 fast {
+@@ -72,22 +72,23 @@ block0:
+ }
+ 
+ ; VCode:
+-;   stp fp, lr, [sp, #-16]!
+-;   mov fp, sp
++;   nop
++;   nop
+ ; block0:
+ ;   movz w1, #14404
+ ;   fmov s3, w1
+ ;   eor v0.8b, v3.8b, v3.8b
+-;   ldp fp, lr, [sp], #16
++;   nop
+ ;   ret
+ ;
+ ; Disassembled:
+ ; block0: ; offset 0x0
+-;   stp x29, x30, [sp, #-0x10]!
+-;   mov x29, sp
++;   nop
++;   nop
+ ; block1: ; offset 0x8
+ ;   mov w1, #0x3844
+ ;   fmov s3, w1
+ ;   eor v0.8b, v3.8b, v3.8b
+-;   ldp x29, x30, [sp], #0x10
+-;   ret
+\ No newline at end of file
++;   nop
++;   ret
++
+diff --git a/cranelift/filetests/filetests/isa/aarch64/leaf-frame.clif b/cranelift/filetests/filetests/isa/aarch64/leaf-frame.clif
+new file mode 100644
+index 00000000..77b8c2c3
+--- /dev/null
++++ b/cranelift/filetests/filetests/isa/aarch64/leaf-frame.clif
+@@ -0,0 +1,157 @@
++;; greent patch: which functions keep the frame record.
++
++test compile precise-output
++set unwind_info=false
++set preserve_frame_pointers=true
++target aarch64
++
++function %load(i64) -> i32 {
++block0(v0: i64):
++    v1 = load.i32 v0
++    return v1
++}
++
++; VCode:
++;   nop
++;   nop
++; block0:
++;   ldr w0, [x0]
++;   nop
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   nop
++;   nop
++; block1: ; offset 0x8
++;   ldr w0, [x0] ; trap: heap_oob
++;   nop
++;   ret
++
++function %return_address() -> i64 {
++block0:
++    v0 = get_return_address.i64
++    return v0
++}
++
++; VCode:
++;   stp fp, lr, [sp, #-16]!
++;   mov fp, sp
++; block0:
++;   ldr x0, [fp, #8]
++;   ldp fp, lr, [sp], #16
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   stp x29, x30, [sp, #-0x10]!
++;   mov x29, sp
++; block1: ; offset 0x8
++;   ldur x0, [x29, #8]
++;   ldp x29, x30, [sp], #0x10
++;   ret
++
++function %frame_pointer() -> i64 {
++block0:
++    v0 = get_frame_pointer.i64
++    return v0
++}
++
++; VCode:
++;   stp fp, lr, [sp, #-16]!
++;   mov fp, sp
++; block0:
++;   mov x0, fp
++;   ldp fp, lr, [sp], #16
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   stp x29, x30, [sp, #-0x10]!
++;   mov x29, sp
++; block1: ; offset 0x8
++;   mov x0, x29
++;   ldp x29, x30, [sp], #0x10
++;   ret
++
++function %slot() -> i64 {
++    ss0 = explicit_slot 8
++block0:
++    v0 = stack_addr.i64 ss0
++    return v0
++}
++
++; VCode:
++;   stp fp, lr, [sp, #-16]!
++;   mov fp, sp
++;   sub sp, sp, #16
++; block0:
++;   mov x0, sp
++;   add sp, sp, #16
++;   ldp fp, lr, [sp], #16
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   stp x29, x30, [sp, #-0x10]!
++;   mov x29, sp
++;   sub sp, sp, #0x10
++; block1: ; offset 0xc
++;   mov x0, sp
++;   add sp, sp, #0x10
++;   ldp x29, x30, [sp], #0x10
++;   ret
++
++function %call(i64) -> i64 {
++    fn0 = %g(i64) -> i64
++block0(v0: i64):
++    v1 = call fn0(v0)
++    return v1
++}
++
++; VCode:
++;   stp fp, lr, [sp, #-16]!
++;   mov fp, sp
++; block0:
++;   load_ext_name_far x3, TestCase(%g)+0
++;   blr x3
++;   ldp fp, lr, [sp], #16
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   stp x29, x30, [sp, #-0x10]!
++;   mov x29, sp
++; block1: ; offset 0x8
++;   ldr x3, #0x10
++;   b #0x18
++;   udf #0 ; reloc_external Abs8 %g 0
++;   udf #0
++;   blr x3
++;   ldp x29, x30, [sp], #0x10
++;   ret
++
++function %stack_arg(i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 tail {
++block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64, v8: i64):
++    return v8
++}
++
++; VCode:
++;   stp fp, lr, [sp, #-16]!
++;   mov fp, sp
++; block0:
++;   ldr x2, [sp, #32]
++;   ldp fp, lr, [sp], #16
++;   add sp, sp, #32
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   stp x29, x30, [sp, #-0x10]!
++;   mov x29, sp
++; block1: ; offset 0x8
++;   ldur x2, [sp, #0x20]
++;   ldp x29, x30, [sp], #0x10
++;   add sp, sp, #0x20
++;   ret
++
+diff --git a/cranelift/filetests/filetests/isa/aarch64/leaf_with_preserve_frame_pointers.clif b/cranelift/filetests/filetests/isa/aarch64/leaf_with_preserve_frame_pointers.clif
+index 100209cf..0781dcf3 100644
+--- a/cranelift/filetests/filetests/isa/aarch64/leaf_with_preserve_frame_pointers.clif
++++ b/cranelift/filetests/filetests/isa/aarch64/leaf_with_preserve_frame_pointers.clif
+@@ -11,17 +11,17 @@ block0(v0: i64):
+ }
+ 
+ ; VCode:
+-;   stp fp, lr, [sp, #-16]!
+-;   mov fp, sp
++;   nop
++;   nop
+ ; block0:
+-;   ldp fp, lr, [sp], #16
++;   nop
+ ;   ret
+ ;
+ ; Disassembled:
+ ; block0: ; offset 0x0
+-;   stp x29, x30, [sp, #-0x10]!
+-;   mov x29, sp
++;   nop
++;   nop
+ ; block1: ; offset 0x8
+-;   ldp x29, x30, [sp], #0x10
++;   nop
+ ;   ret
+ 
+diff --git a/cranelift/filetests/filetests/isa/x64/issue-10906.clif b/cranelift/filetests/filetests/isa/x64/issue-10906.clif
+index 36333e23..4d3e867a 100644
+--- a/cranelift/filetests/filetests/isa/x64/issue-10906.clif
++++ b/cranelift/filetests/filetests/isa/x64/issue-10906.clif
+@@ -14,23 +14,19 @@ block0:
+ }
+ 
+ ; VCode:
+-;   pushq %rbp
+-;   movq %rsp, %rbp
++;   nopl (%rax)
+ ; block0:
+ ;   uninit  %xmm0
+ ;   pcmpeqd %xmm0, %xmm0
+-;   movq %rbp, %rsp
+-;   popq %rbp
++;   nopl (%rax)
+ ;   retq
+ ;
+ ; Disassembled:
+ ; block0: ; offset 0x0
+-;   pushq %rbp
+-;   movq %rsp, %rbp
++;   nopl (%rax)
+ ; block1: ; offset 0x4
+ ;   pcmpeqd %xmm0, %xmm0
+-;   movq %rbp, %rsp
+-;   popq %rbp
++;   nopl (%rax)
+ ;   retq
+ 
+ function %scalar_to_vector() -> i16x8 fast {
+diff --git a/cranelift/filetests/filetests/isa/x64/leaf-frame.clif b/cranelift/filetests/filetests/isa/x64/leaf-frame.clif
+new file mode 100644
+index 00000000..1a737b31
+--- /dev/null
++++ b/cranelift/filetests/filetests/isa/x64/leaf-frame.clif
+@@ -0,0 +1,160 @@
++;; greent patch: which functions keep the frame record.
++
++test compile precise-output
++set unwind_info=false
++set preserve_frame_pointers=true
++target x86_64
++
++function %load(i64) -> i32 {
++block0(v0: i64):
++    v1 = load.i32 v0
++    return v1
++}
++
++; VCode:
++;   nopl (%rax)
++; block0:
++;   movl (%rdi), %eax
++;   nopl (%rax)
++;   retq
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   nopl (%rax)
++; block1: ; offset 0x4
++;   movl (%rdi), %eax ; trap: heap_oob
++;   nopl (%rax)
++;   retq
++
++function %return_address() -> i64 {
++block0:
++    v0 = get_return_address.i64
++    return v0
++}
++
++; VCode:
++;   pushq %rbp
++;   movq %rsp, %rbp
++; block0:
++;   movq    %rbp, %rax
++;   movq 8(%rax), %rax
++;   movq %rbp, %rsp
++;   popq %rbp
++;   retq
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   pushq %rbp
++;   movq %rsp, %rbp
++; block1: ; offset 0x4
++;   movq %rbp, %rax
++;   movq 8(%rax), %rax
++;   movq %rbp, %rsp
++;   popq %rbp
++;   retq
++
++function %frame_pointer() -> i64 {
++block0:
++    v0 = get_frame_pointer.i64
++    return v0
++}
++
++; VCode:
++;   pushq %rbp
++;   movq %rsp, %rbp
++; block0:
++;   movq    %rbp, %rax
++;   movq %rbp, %rsp
++;   popq %rbp
++;   retq
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   pushq %rbp
++;   movq %rsp, %rbp
++; block1: ; offset 0x4
++;   movq %rbp, %rax
++;   movq %rbp, %rsp
++;   popq %rbp
++;   retq
++
++function %slot() -> i64 {
++    ss0 = explicit_slot 8
++block0:
++    v0 = stack_addr.i64 ss0
++    return v0
++}
++
++; VCode:
++;   pushq %rbp
++;   movq %rsp, %rbp
++;   subq $0x10, %rsp
++; block0:
++;   leaq <offset:1>+(%rsp), %rax
++;   movq %rbp, %rsp
++;   popq %rbp
++;   retq
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   pushq %rbp
++;   movq %rsp, %rbp
++;   subq $0x10, %rsp
++; block1: ; offset 0x8
++;   leaq (%rsp), %rax
++;   movq %rbp, %rsp
++;   popq %rbp
++;   retq
++
++function %call(i64) -> i64 {
++    fn0 = %g(i64) -> i64
++block0(v0: i64):
++    v1 = call fn0(v0)
++    return v1
++}
++
++; VCode:
++;   pushq %rbp
++;   movq %rsp, %rbp
++; block0:
++;   load_ext_name %g+0, %rsi
++;   call    *%rsi
++;   movq %rbp, %rsp
++;   popq %rbp
++;   retq
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   pushq %rbp
++;   movq %rsp, %rbp
++; block1: ; offset 0x4
++;   movabsq $0, %rsi ; reloc_external Abs8 %g 0
++;   callq *%rsi
++;   movq %rbp, %rsp
++;   popq %rbp
++;   retq
++
++function %stack_arg(i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 tail {
++block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64, v8: i64):
++    return v8
++}
++
++; VCode:
++;   pushq %rbp
++;   movq %rsp, %rbp
++; block0:
++;   movq <offset:0>+-0x10(%rbp), %rax
++;   movq %rbp, %rsp
++;   popq %rbp
++;   retq $0x20
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   pushq %rbp
++;   movq %rsp, %rbp
++; block1: ; offset 0x4
++;   movq 0x20(%rbp), %rax
++;   movq %rbp, %rsp
++;   popq %rbp
++;   retq $0x20
++
+diff --git a/cranelift/filetests/filetests/isa/x64/leaf_with_preserve_frame_pointers.clif b/cranelift/filetests/filetests/isa/x64/leaf_with_preserve_frame_pointers.clif
+index 8213784e..b6553d4e 100644
+--- a/cranelift/filetests/filetests/isa/x64/leaf_with_preserve_frame_pointers.clif
++++ b/cranelift/filetests/filetests/isa/x64/leaf_with_preserve_frame_pointers.clif
+@@ -11,21 +11,17 @@ block0(v0: i64):
+ }
+ 
+ ; VCode:
+-;   pushq %rbp
+-;   movq %rsp, %rbp
++;   nopl (%rax)
+ ; block0:
+ ;   movq %rdi, %rax
+-;   movq %rbp, %rsp
+-;   popq %rbp
++;   nopl (%rax)
+ ;   retq
+ ;
+ ; Disassembled:
+ ; block0: ; offset 0x0
+-;   pushq %rbp
+-;   movq %rsp, %rbp
++;   nopl (%rax)
+ ; block1: ; offset 0x4
+ ;   movq %rdi, %rax
+-;   movq %rbp, %rsp
+-;   popq %rbp
++;   nopl (%rax)
+ ;   retq
+ 
+diff --git a/crates/cranelift/src/compiled_function.rs b/crates/cranelift/src/compiled_function.rs
+index 3c7632c6..80021986 100644
+--- a/crates/cranelift/src/compiled_function.rs
++++ b/crates/cranelift/src/compiled_function.rs
+@@ -198,10 +198,18 @@ impl CompiledFunction {
+         &'a self,
+         tunables: &'a Tunables,
+     ) -> impl Iterator<Item = TrapInformation> + 'a {
+-        self.buffer
+-            .traps()
+-            .iter()
+-            .filter_map(move |t| mach_trap_to_trap(t, tunables))
++        // greent patch: Winch's and the external compiler's buffers have no
++        // layout; their functions always set up a frame.
++        let leaf_without_frame = self
++            .buffer
++            .frame_layout()
++            .is_some_and(|l| l.leaf_without_frame);
++        self.buffer.traps().iter().filter_map(move |t| {
++            Some(TrapInformation {
++                leaf_without_frame,
++                ..mach_trap_to_trap(t, tunables)?
++            })
++        })
+     }
+ 
+     /// Get the function's address map from the metadata.
+diff --git a/crates/cranelift/src/lib.rs b/crates/cranelift/src/lib.rs
+index 81ad4b10..09b54098 100644
+--- a/crates/cranelift/src/lib.rs
++++ b/crates/cranelift/src/lib.rs
+@@ -330,6 +330,7 @@ pub fn mach_trap_to_trap(trap: &MachTrap, tunables: &Tunables) -> Option<TrapInf
+     Some(TrapInformation {
+         code_offset: offset,
+         trap_code: clif_trap_to_env_trap(code, tunables)?,
++        leaf_without_frame: false,
+     })
+ }
+ 
+diff --git a/crates/environ/src/compile/trap_encoding.rs b/crates/environ/src/compile/trap_encoding.rs
+index 5c3c6452..12e2487a 100644
+--- a/crates/environ/src/compile/trap_encoding.rs
++++ b/crates/environ/src/compile/trap_encoding.rs
+@@ -125,7 +125,8 @@ impl TrapEncodingBuilder {
+         for info in traps {
+             let pos = func_start + info.code_offset;
+             assert!(pos >= self.last_offset);
+-            self.pending.push((pos, info.trap_code.as_u8()));
++            self.pending
++                .push((pos, info.trap_code.encode(info.leaf_without_frame)));
+             self.entries += 1;
+             self.last_offset = pos;
+             if self.pending.len() == TRAP_BLOCK_SIZE {
+@@ -225,6 +226,7 @@ mod tests {
+         TrapInformation {
+             code_offset,
+             trap_code: trap.into(),
++            leaf_without_frame: false,
+         }
+     }
+ 
+@@ -248,11 +250,40 @@ mod tests {
+         assert_eq!(lookup_trap_code(&section, 0x50), None);
+         assert_eq!(
+             lookup_trap_code(&section, 10),
+-            Some(Trap::MemoryOutOfBounds.into())
++            Some((Trap::MemoryOutOfBounds.into(), false))
+         );
+         assert_eq!(
+             lookup_trap_code(&section, 20),
+-            Some(Trap::StackOverflow.into())
++            Some((Trap::StackOverflow.into(), false))
+         );
+     }
++
++    /// greent patch: the flag shares a byte with the trap code.
++    #[test]
++    fn leaf_without_frame() {
++        use crate::CompiledTrap;
++        let codes: [fn() -> CompiledTrap; 4] = [
++            || CompiledTrap::Normal(Trap::StackOverflow),
++            || CompiledTrap::Normal(Trap::MemoryOutOfBounds),
++            || CompiledTrap::InternalAssert,
++            || CompiledTrap::GcHeapCorrupt,
++        ];
++        let mut traps = Vec::new();
++        for trap_code in codes {
++            for leaf_without_frame in [false, true] {
++                traps.push(TrapInformation {
++                    code_offset: 4 * traps.len() as u32,
++                    trap_code: trap_code(),
++                    leaf_without_frame,
++                });
++            }
++        }
++        let section = encode(&[(0..0x100, &traps)]);
++        assert_eq!(iterate_traps(&section).unwrap().count(), traps.len());
++        for ((pc, trap), t) in iterate_traps(&section).unwrap().zip(traps) {
++            assert_eq!((pc, &trap), (t.code_offset, &t.trap_code));
++            let found = lookup_trap_code(&section, pc as usize);
++            assert_eq!(found, Some((trap, t.leaf_without_frame)));
++        }
++    }
+ }
+diff --git a/crates/environ/src/trap_encoding.rs b/crates/environ/src/trap_encoding.rs
+index 8c2dee56..e9f7f7cb 100644
+--- a/crates/environ/src/trap_encoding.rs
++++ b/crates/environ/src/trap_encoding.rs
+@@ -12,6 +12,11 @@ pub struct TrapInformation {
+ 
+     /// Code of the trap.
+     pub trap_code: CompiledTrap,
++
++    /// greent patch: the function has no frame record (a leaf that uses no
++    /// stack), so a backtrace needs the return address from its register or
++    /// the top of the stack.
++    pub leaf_without_frame: bool,
+ }
+ 
+ /// Possible traps that can be compiled into WebAssembly modules.
+@@ -50,6 +55,30 @@ impl CompiledTrap {
+             Trap::from_u8(byte).map(CompiledTrap::Normal)
+         }
+     }
++
++    /// greent patch: `as_u8` with `TrapInformation::leaf_without_frame` in the
++    /// top bit. The two codes that have that bit set already get their own.
++    pub(crate) fn encode(&self, leaf_without_frame: bool) -> u8 {
++        match (self, leaf_without_frame) {
++            (_, false) => self.as_u8(),
++            (CompiledTrap::Normal(_), true) => {
++                debug_assert!(self.as_u8() < 0x70);
++                self.as_u8() | 0x80
++            }
++            (CompiledTrap::InternalAssert, true) => 0xFD,
++            (CompiledTrap::GcHeapCorrupt, true) => 0xFC,
++        }
++    }
++
++    /// greent patch: the inverse of `encode`.
++    fn decode(byte: u8) -> Option<(CompiledTrap, bool)> {
++        match byte {
++            0xFD => Some((CompiledTrap::InternalAssert, true)),
++            0xFC => Some((CompiledTrap::GcHeapCorrupt, true)),
++            0xFE | 0xFF => Some((CompiledTrap::from_u8(byte)?, false)),
++            _ => Some((CompiledTrap::from_u8(byte & 0x7F)?, byte & 0x80 != 0)),
++        }
++    }
+ }
+ 
+ impl From<Trap> for CompiledTrap {
+@@ -325,7 +354,9 @@ pub(crate) const TRAP_BLOCK_SIZE: usize = 128;
+ /// `TrapEncodingBuilder` in `crate::compile`, whose documentation describes
+ /// the format decoded here. Additionally the `offset` should be a relative
+ /// offset within the text section of the compilation image.
+-pub fn lookup_trap_code(section: &[u8], offset: usize) -> Option<CompiledTrap> {
++///
++/// greent patch: with the trap comes its `TrapInformation::leaf_without_frame`.
++pub fn lookup_trap_code(section: &[u8], offset: usize) -> Option<(CompiledTrap, bool)> {
+     let section = parse(section)?;
+     let offset = u32::try_from(offset).ok()?;
+ 
+@@ -340,7 +371,7 @@ pub fn lookup_trap_code(section: &[u8], offset: usize) -> Option<CompiledTrap> {
+ 
+     for (pc, byte) in section.block_entries(block)? {
+         if pc == offset {
+-            let trap = CompiledTrap::from_u8(byte);
++            let trap = CompiledTrap::decode(byte);
+             debug_assert!(trap.is_some(), "missing mapping for {byte}");
+             return trap;
+         }
+@@ -439,6 +470,6 @@ pub fn iterate_traps(section: &[u8]) -> Option<impl Iterator<Item = (u32, Compil
+     Some(
+         (0..section.block_index.len())
+             .flat_map(move |block| section.block_entries(block).into_iter().flatten())
+-            .map(|(pc, byte)| (pc, CompiledTrap::from_u8(byte).unwrap())),
++            .map(|(pc, byte)| (pc, CompiledTrap::decode(byte).unwrap().0)),
+     )
+ }
+diff --git a/crates/unwinder/src/stackwalk.rs b/crates/unwinder/src/stackwalk.rs
+index 60d33747..3f4411aa 100644
+--- a/crates/unwinder/src/stackwalk.rs
++++ b/crates/unwinder/src/stackwalk.rs
+@@ -68,6 +68,12 @@ pub struct Frame {
+ }
+ 
+ impl Frame {
++    /// greent patch: a frame that a walk cannot find, of a function that runs
++    /// without a frame record.
++    pub fn new(pc: usize, fp: usize) -> Frame {
++        Frame { pc, fp }
++    }
++
+     /// Get this frame's program counter.
+     pub fn pc(&self) -> usize {
+         self.pc
+diff --git a/crates/wasmtime/src/runtime/code_memory.rs b/crates/wasmtime/src/runtime/code_memory.rs
+index 228cd8e3..9567c6a1 100644
+--- a/crates/wasmtime/src/runtime/code_memory.rs
++++ b/crates/wasmtime/src/runtime/code_memory.rs
+@@ -752,7 +752,7 @@ impl CodeMemory {
+ 
+     /// Looks up the given offset within this module's text section and returns
+     /// the trap code associated with that instruction, if there is one.
+-    pub fn lookup_trap_code(&self, text_offset: usize) -> Option<CompiledTrap> {
++    pub fn lookup_trap_code(&self, text_offset: usize) -> Option<(CompiledTrap, bool)> {
+         lookup_trap_code(self.trap_data(), text_offset)
+     }
+ 
+diff --git a/crates/wasmtime/src/runtime/vm/interpreter.rs b/crates/wasmtime/src/runtime/vm/interpreter.rs
+index 1e627bc4..ef2400a7 100644
+--- a/crates/wasmtime/src/runtime/vm/interpreter.rs
++++ b/crates/wasmtime/src/runtime/vm/interpreter.rs
+@@ -1,7 +1,8 @@
+ use crate::error::OutOfMemory;
+ use crate::runtime::vm::vmcontext::VMArrayCallNative;
+ use crate::runtime::vm::{
+-    Instance, StoreBox, TrapRegisters, VMContext, VMOpaqueContext, f32x4, f64x2, i8x16, tls,
++    Instance, LeafReturn, StoreBox, TrapRegisters, VMContext, VMOpaqueContext, f32x4, f64x2, i8x16,
++    tls,
+ };
+ use crate::{Engine, ValRaw};
+ use core::marker;
+@@ -523,6 +524,7 @@ impl InterpreterRef<'_> {
+             pc: pc.as_ptr() as usize,
+             fp: self.vm().fp() as usize,
+             lr,
++            leaf_return: LeafReturn::None,
+         };
+         let trap = match kind {
+             Some(kind) => match kind {
+@@ -542,7 +544,8 @@ impl InterpreterRef<'_> {
+                         trap = store
+                             .modules()
+                             .code_memory_by_pc(regs.pc)
+-                            .and_then(|(code, text_offset)| code.lookup_trap_code(text_offset));
++                            .and_then(|(code, text_offset)| code.lookup_trap_code(text_offset))
++                            .map(|(trap, _)| trap);
+                     });
+                 }
+                 match trap {
+@@ -560,13 +563,13 @@ impl InterpreterRef<'_> {
+         // handler, and this activation has no Wasm frames for the backtrace, so
+         // record the trap and return to the host directly.
+         if lr.is_some() && self.vm().lr_is_host_return() {
+-            tls::with(|s| s.unwrap().record_jit_trap(regs.pc, None, trap, None));
++            tls::with(|s| s.unwrap().record_jit_trap(regs.pc, None, trap, None, None));
+             return None;
+         }
+ 
+         let handler = tls::with(|s| {
+             let s = s.unwrap();
+-            s.set_jit_trap(regs, None, trap);
++            s.set_jit_trap(regs, None, trap, false);
+             s.entry_trap_handler()
+         });
+         unsafe {
+diff --git a/crates/wasmtime/src/runtime/vm/sys/custom/traphandlers.rs b/crates/wasmtime/src/runtime/vm/sys/custom/traphandlers.rs
+index 019e97bc..0968a124 100644
+--- a/crates/wasmtime/src/runtime/vm/sys/custom/traphandlers.rs
++++ b/crates/wasmtime/src/runtime/vm/sys/custom/traphandlers.rs
+@@ -19,7 +19,7 @@ impl TrapHandler {
+ 
+ #[cfg(has_native_signals)]
+ extern "C" fn handle_trap(pc: usize, fp: usize, has_faulting_addr: bool, faulting_addr: usize) {
+-    use crate::runtime::vm::traphandlers::{TrapRegisters, TrapTest, tls};
++    use crate::runtime::vm::traphandlers::{LeafReturn, TrapRegisters, TrapTest, tls};
+ 
+     tls::with(|info| {
+         let info = match info {
+@@ -31,7 +31,12 @@ extern "C" fn handle_trap(pc: usize, fp: usize, has_faulting_addr: bool, faultin
+         } else {
+             None
+         };
+-        let regs = TrapRegisters { pc, fp, lr: None };
++        let regs = TrapRegisters {
++            pc,
++            fp,
++            lr: None,
++            leaf_return: LeafReturn::None,
++        };
+         let test = info.test_if_trap(regs, faulting_addr, |_handler| {
+             panic!("custom signal handlers are not supported on this platform");
+         });
+diff --git a/crates/wasmtime/src/runtime/vm/sys/unix/machports.rs b/crates/wasmtime/src/runtime/vm/sys/unix/machports.rs
+index 9e769af3..94058839 100644
+--- a/crates/wasmtime/src/runtime/vm/sys/unix/machports.rs
++++ b/crates/wasmtime/src/runtime/vm/sys/unix/machports.rs
+@@ -43,7 +43,7 @@
+ )]
+ 
+ use crate::runtime::module::lookup_code;
+-use crate::runtime::vm::traphandlers::{TrapRegisters, tls};
++use crate::runtime::vm::traphandlers::{LeafReturn, TrapRegisters, tls};
+ use mach2::exc::*;
+ use mach2::exception_types::*;
+ use mach2::kern_return::*;
+@@ -333,7 +333,7 @@ unsafe fn handle_exception(request: &mut ExceptionRequest) -> bool {
+                 state.__rbp as usize,
+             );
+ 
+-            let resume = |state: &mut ThreadState, pc: usize, fp: usize, fault1: usize, fault2: usize, trap: CompiledTrap| {
++            let resume = |state: &mut ThreadState, pc: usize, fp: usize, fault1: usize, fault2: usize, trap: u8, leaf: usize| {
+                 // The x86_64 ABI requires a 16-byte stack alignment for
+                 // functions, so typically we'll be 16-byte aligned. In this
+                 // case we simulate a `call` instruction by decrementing the
+@@ -353,6 +353,14 @@ unsafe fn handle_exception(request: &mut ExceptionRequest) -> bool {
+                 // the stack frame by overwriting %rip. This technically loses
+                 // the precise frame that was interrupted, but that's probably
+                 // not the end of the world anyway.
++                //
++                // greent patch: nor in a leaf without a frame record, whose
++                // return address `leaf` (0 for other functions) is at the top.
++                let leaf = if leaf != 0 {
++                    unsafe { *(state.__rsp as *const usize) }
++                } else {
++                    0
++                };
+                 if state.__rsp % 16 == 0 {
+                     state.__rsp -= 8;
+                     unsafe {
+@@ -364,7 +372,8 @@ unsafe fn handle_exception(request: &mut ExceptionRequest) -> bool {
+                 state.__rsi = fp as u64;
+                 state.__rdx = fault1 as u64;
+                 state.__rcx = fault2 as u64;
+-                state.__r8 = trap.as_u8().into();
++                state.__r8 = trap.into();
++                state.__r9 = leaf as u64;
+             };
+             let mut thread_state = ThreadState::new();
+         }
+@@ -378,11 +387,15 @@ unsafe fn handle_exception(request: &mut ExceptionRequest) -> bool {
+                 state.__fp as usize,
+             );
+ 
+-            let resume = |state: &mut ThreadState, pc: usize, fp: usize, fault1: usize, fault2: usize, trap: CompiledTrap| {
++            let resume = |state: &mut ThreadState, pc: usize, fp: usize, fault1: usize, fault2: usize, trap: u8, leaf: usize| {
+                 // Clobber LR with the faulting PC, so unwinding resumes at the
+                 // faulting instruction. The previous value of LR has been saved
+                 // by the callee (in Cranelift generated code), so no need to
+                 // stash it.
++                //
++                // greent patch: except in a leaf without a frame record
++                // (`leaf` is not 0), where LR still has the return address.
++                let leaf = if leaf != 0 { state.__lr } else { 0 };
+                 state.__lr = pc as u64;
+ 
+                 // Fill in the argument to unwind here, and set PC to it, so
+@@ -391,7 +404,8 @@ unsafe fn handle_exception(request: &mut ExceptionRequest) -> bool {
+                 state.__x[1] = fp as u64;
+                 state.__x[2] = fault1 as u64;
+                 state.__x[3] = fault2 as u64;
+-                state.__x[4] = trap.as_u8().into();
++                state.__x[4] = trap.into();
++                state.__x[5] = leaf;
+                 state.__pc = (unwind as *const ()).addr() as u64;
+             };
+             let mut thread_state = unsafe { mem::zeroed::<ThreadState>() };
+@@ -435,7 +449,7 @@ unsafe fn handle_exception(request: &mut ExceptionRequest) -> bool {
+         return false;
+     };
+ 
+-    let Some(trap) = code.lookup_trap_code(text_offset) else {
++    let Some((trap, leaf)) = code.lookup_trap_code(text_offset) else {
+         return false;
+     };
+ 
+@@ -447,7 +461,15 @@ unsafe fn handle_exception(request: &mut ExceptionRequest) -> bool {
+         None => (0, 0),
+         Some(addr) => (1, addr),
+     };
+-    resume(&mut thread_state, pc as usize, fp, fault1, fault2, trap);
++    resume(
++        &mut thread_state,
++        pc as usize,
++        fp,
++        fault1,
++        fault2,
++        trap.as_u8(),
++        usize::from(leaf),
++    );
+     let kret = unsafe {
+         thread_set_state(
+             origin_thread,
+@@ -466,16 +488,31 @@ unsafe fn handle_exception(request: &mut ExceptionRequest) -> bool {
+ /// a native backtrace once we've switched back to the thread itself. After
+ /// the backtrace is captured we can do the usual resumption back to the source
+ /// of the wasm code.
+-unsafe extern "C" fn unwind(pc: usize, fp: usize, fault1: usize, fault2: usize, trap: u8) -> ! {
++///
++/// greent patch: `leaf` is the return address if the function that trapped has
++/// no frame record, or 0.
++unsafe extern "C" fn unwind(
++    pc: usize,
++    fp: usize,
++    fault1: usize,
++    fault2: usize,
++    trap: u8,
++    leaf: usize,
++) -> ! {
+     let handler = tls::with(|state| {
+         let state = state.unwrap();
+-        let regs = TrapRegisters { pc, fp, lr: None };
++        let regs = TrapRegisters {
++            pc,
++            fp,
++            lr: None,
++            leaf_return: LeafReturn::Register(leaf),
++        };
+         let faulting_addr = match fault1 {
+             0 => None,
+             _ => Some(fault2),
+         };
+         let trap = CompiledTrap::from_u8(trap).unwrap();
+-        state.set_jit_trap(regs, faulting_addr, trap);
++        state.set_jit_trap(regs, faulting_addr, trap, leaf != 0);
+         state.entry_trap_handler()
+     });
+     unsafe {
+diff --git a/crates/wasmtime/src/runtime/vm/sys/unix/signals.rs b/crates/wasmtime/src/runtime/vm/sys/unix/signals.rs
+index 0bf19bfd..e8663f5f 100644
+--- a/crates/wasmtime/src/runtime/vm/sys/unix/signals.rs
++++ b/crates/wasmtime/src/runtime/vm/sys/unix/signals.rs
+@@ -1,7 +1,7 @@
+ //! Trap handling on Unix based on POSIX signals.
+ 
+ use crate::prelude::*;
+-use crate::runtime::vm::traphandlers::{TrapRegisters, TrapTest, tls};
++use crate::runtime::vm::traphandlers::{LeafReturn, TrapRegisters, TrapTest, tls};
+ use std::cell::RefCell;
+ use std::io;
+ use std::mem;
+@@ -254,6 +254,7 @@ unsafe fn get_trap_registers(cx: *mut libc::c_void, _signum: libc::c_int) -> Tra
+                 pc: cx.uc_mcontext.gregs[libc::REG_RIP as usize] as usize,
+                 fp: cx.uc_mcontext.gregs[libc::REG_RBP as usize] as usize,
+                 lr: None,
++                leaf_return: LeafReturn::Stack(cx.uc_mcontext.gregs[libc::REG_RSP as usize] as usize),
+             }
+         }
+         all(target_os = "linux", target_arch = "x86") => {
+@@ -262,6 +263,7 @@ unsafe fn get_trap_registers(cx: *mut libc::c_void, _signum: libc::c_int) -> Tra
+                 pc: cx.uc_mcontext.gregs[libc::REG_EIP as usize] as usize,
+                 fp: cx.uc_mcontext.gregs[libc::REG_EBP as usize] as usize,
+                 lr: None,
++                leaf_return: LeafReturn::None,
+             }
+         }
+         all(any(target_os = "linux", target_os = "android"), target_arch = "aarch64") => {
+@@ -270,6 +272,7 @@ unsafe fn get_trap_registers(cx: *mut libc::c_void, _signum: libc::c_int) -> Tra
+                 pc: cx.uc_mcontext.pc as usize,
+                 fp: cx.uc_mcontext.regs[29] as usize,
+                 lr: None,
++                leaf_return: LeafReturn::Register(cx.uc_mcontext.regs[30] as usize),
+             }
+         }
+         all(target_os = "linux", target_arch = "s390x") => {
+@@ -295,6 +298,7 @@ unsafe fn get_trap_registers(cx: *mut libc::c_void, _signum: libc::c_int) -> Tra
+                     // Stack-limit checks in the prologue happen before the frame is
+                     // set up, while the return address is still in %r14.
+                     lr: Some(cx.uc_mcontext.gregs[14] as usize),
++                    leaf_return: LeafReturn::None,
+                 }
+             }
+         }
+@@ -305,6 +309,7 @@ unsafe fn get_trap_registers(cx: *mut libc::c_void, _signum: libc::c_int) -> Tra
+                     pc: (*cx.uc_mcontext).__ss.__rip as usize,
+                     fp: (*cx.uc_mcontext).__ss.__rbp as usize,
+                     lr: None,
++                    leaf_return: LeafReturn::Stack((*cx.uc_mcontext).__ss.__rsp as usize),
+                 }
+             }
+         }
+@@ -315,6 +320,7 @@ unsafe fn get_trap_registers(cx: *mut libc::c_void, _signum: libc::c_int) -> Tra
+                     pc: (*cx.uc_mcontext).__ss.__pc as usize,
+                     fp: (*cx.uc_mcontext).__ss.__fp as usize,
+                     lr: None,
++                    leaf_return: LeafReturn::Register((*cx.uc_mcontext).__ss.__lr as usize),
+                 }
+             }
+         }
+@@ -324,6 +330,7 @@ unsafe fn get_trap_registers(cx: *mut libc::c_void, _signum: libc::c_int) -> Tra
+                 pc: cx.uc_mcontext.mc_rip as usize,
+                 fp: cx.uc_mcontext.mc_rbp as usize,
+                 lr: None,
++                leaf_return: LeafReturn::Stack(cx.uc_mcontext.mc_rsp as usize),
+             }
+         }
+         all(target_os = "linux", target_arch = "riscv64") => {
+@@ -332,6 +339,7 @@ unsafe fn get_trap_registers(cx: *mut libc::c_void, _signum: libc::c_int) -> Tra
+                 pc: cx.uc_mcontext.__gregs[libc::REG_PC] as usize,
+                 fp: cx.uc_mcontext.__gregs[libc::REG_S0] as usize,
+                 lr: None,
++                leaf_return: LeafReturn::None,
+             }
+         }
+         all(target_os = "freebsd", target_arch = "aarch64") => {
+@@ -340,6 +348,7 @@ unsafe fn get_trap_registers(cx: *mut libc::c_void, _signum: libc::c_int) -> Tra
+                 pc: cx.uc_mcontext.mc_gpregs.gp_elr as usize,
+                 fp: cx.uc_mcontext.mc_gpregs.gp_x[29] as usize,
+                 lr: None,
++                leaf_return: LeafReturn::Register(cx.uc_mcontext.mc_gpregs.gp_lr as usize),
+             }
+         }
+         all(target_os = "openbsd", target_arch = "x86_64") => {
+@@ -348,6 +357,7 @@ unsafe fn get_trap_registers(cx: *mut libc::c_void, _signum: libc::c_int) -> Tra
+                 pc: cx.sc_rip as usize,
+                 fp: cx.sc_rbp as usize,
+                 lr: None,
++                leaf_return: LeafReturn::None,
+             }
+         }
+         all(target_os = "linux", target_arch = "arm") => {
+@@ -356,6 +366,7 @@ unsafe fn get_trap_registers(cx: *mut libc::c_void, _signum: libc::c_int) -> Tra
+                 pc: cx.uc_mcontext.arm_pc as usize,
+                 fp: cx.uc_mcontext.arm_fp as usize,
+                 lr: None,
++                leaf_return: LeafReturn::None,
+             }
+         }
+         all(target_os = "redox", target_arch = "x86_64") => {
+@@ -364,6 +375,7 @@ unsafe fn get_trap_registers(cx: *mut libc::c_void, _signum: libc::c_int) -> Tra
+                 pc: cx.uc_mcontext.rip as usize,
+                 fp: cx.uc_mcontext.rbp as usize,
+                 lr: None,
++                leaf_return: LeafReturn::None,
+             }
+         }
+         _ => {
+diff --git a/crates/wasmtime/src/runtime/vm/sys/windows/vectored_exceptions.rs b/crates/wasmtime/src/runtime/vm/sys/windows/vectored_exceptions.rs
+index 49743b9c..ef827b56 100644
+--- a/crates/wasmtime/src/runtime/vm/sys/windows/vectored_exceptions.rs
++++ b/crates/wasmtime/src/runtime/vm/sys/windows/vectored_exceptions.rs
+@@ -85,7 +85,7 @@
+ //! This is all... a bit... roundabout. Sorry.
+ 
+ use crate::prelude::*;
+-use crate::runtime::vm::traphandlers::{TrapRegisters, TrapTest, tls};
++use crate::runtime::vm::traphandlers::{LeafReturn, TrapRegisters, TrapTest, tls};
+ use std::cell::Cell;
+ use std::ffi::c_void;
+ use std::io;
+@@ -212,6 +212,7 @@ unsafe extern "system" fn exception_handler(exception_info: *mut EXCEPTION_POINT
+                     pc: context.Rip as usize,
+                     fp: context.Rbp as usize,
+                     lr: None,
++                    leaf_return: LeafReturn::Stack(context.Rsp as usize),
+                 };
+             }
+             target_arch = "aarch64" => {
+@@ -219,6 +220,9 @@ unsafe extern "system" fn exception_handler(exception_info: *mut EXCEPTION_POINT
+                     pc: context.Pc as usize,
+                     fp: unsafe { context.Anonymous.Anonymous.Fp as usize },
+                     lr: None,
++                    leaf_return: LeafReturn::Register(unsafe {
++                        context.Anonymous.Anonymous.Lr as usize
++                    }),
+                 };
+             }
+             _ => {
+diff --git a/crates/wasmtime/src/runtime/vm/traphandlers.rs b/crates/wasmtime/src/runtime/vm/traphandlers.rs
+index c1b708af..4f728308 100644
+--- a/crates/wasmtime/src/runtime/vm/traphandlers.rs
++++ b/crates/wasmtime/src/runtime/vm/traphandlers.rs
+@@ -59,6 +59,21 @@ pub(crate) struct TrapRegisters {
+     /// set up its frame, while `fp` is still its caller's frame pointer. See
+     /// `set_jit_trap` for how this is used.
+     pub lr: Option<usize>,
++    /// greent patch: where the return address is if the trapping function has
++    /// no frame record (`TrapInformation::leaf_without_frame`).
++    pub leaf_return: LeafReturn,
++}
++
++/// greent patch: see `TrapRegisters::leaf_return`.
++#[derive(Clone, Copy)]
++#[allow(dead_code, reason = "each platform makes one of these")]
++pub(crate) enum LeafReturn {
++    /// Such functions are not compiled here.
++    None,
++    /// The value of the link register.
++    Register(usize),
++    /// The stack pointer; the return address is at the top of the stack.
++    Stack(usize),
+ }
+ 
+ /// Return value from `test_if_trap`.
+@@ -1113,8 +1128,8 @@ impl CallThreadState {
+                 // If doesn't yet already have a backtrace, and one's not been
+                 // captured yet, then assign one now.
+                 if !has_backtrace {
+-                    trap.backtrace = self.capture_backtrace(store.vm_store_context_mut(), None);
+-                    trap.coredumpstack = self.capture_coredump(store.vm_store_context_mut(), None);
++                    trap.backtrace = self.capture_backtrace(store.vm_store_context_mut(), None, None);
++                    trap.coredumpstack = self.capture_coredump(store.vm_store_context_mut(), None, None);
+                 }
+ 
+                 // Apply `CallKind` if we've come this far (as caught
+@@ -1180,12 +1195,15 @@ impl CallThreadState {
+         &self,
+         limits: *const VMStoreContext,
+         trap_pc_and_fp: Option<(usize, usize)>,
++        leaf_pc: Option<usize>,
+     ) -> Option<Backtrace> {
+         if !self.capture_backtrace {
+             return None;
+         }
+ 
+-        Some(unsafe { Backtrace::new_with_trap_state(limits, self.unwinder, self, trap_pc_and_fp) })
++        Some(unsafe {
++            Backtrace::new_with_trap_state(limits, self.unwinder, self, trap_pc_and_fp, leaf_pc)
++        })
+     }
+ 
+     pub(crate) fn iter<'a>(&'a self) -> impl Iterator<Item = &'a Self> + 'a {
+@@ -1243,22 +1261,28 @@ impl CallThreadState {
+         // trapping, then that's a bug in Cranelift/Winch/etc. Don't try to
+         // catch the trap and pretend this isn't wasm so the program likely
+         // aborts.
+-        let Some(trap) = code.lookup_trap_code(text_offset) else {
++        let Some((trap, leaf)) = code.lookup_trap_code(text_offset) else {
+             return TrapTest::NotWasm;
+         };
+ 
+         // If all that passed then this is indeed a wasm trap, so return the
+         // `Handler` setup in the original wasm frame.
+-        self.set_jit_trap(regs, faulting_addr, trap);
++        self.set_jit_trap(regs, faulting_addr, trap, leaf);
+         let entry_handler = self.entry_trap_handler();
+         TrapTest::Trap(entry_handler)
+     }
+ 
+     pub(crate) fn set_jit_trap(
+         &self,
+-        TrapRegisters { pc, fp, lr }: TrapRegisters,
++        TrapRegisters {
++            pc,
++            fp,
++            lr,
++            leaf_return,
++        }: TrapRegisters,
+         faulting_addr: Option<usize>,
+         trap: wasmtime_environ::CompiledTrap,
++        leaf: bool,
+     ) {
+         // The backtrace starts at the trapping PC and FP, except for stack
+         // overflows that are detected before the trapping function has set up
+@@ -1276,7 +1300,21 @@ impl CallThreadState {
+             }
+             _ => pc,
+         };
+-        self.record_jit_trap(pc, faulting_addr, trap, Some((backtrace_pc, fp)));
++        // greent patch: `fp` is the caller's in a leaf without a frame record,
++        // so the walk starts in the caller and the leaf is put before it.
++        let leaf_return = match leaf_return {
++            _ if !leaf => None,
++            LeafReturn::None => None,
++            LeafReturn::Register(pc) => Some(pc),
++            // SAFETY: such a function never moves the stack pointer, so the
++            // return address that its caller pushed is at the top.
++            LeafReturn::Stack(sp) => Some(unsafe { *(sp as *const usize) }),
++        };
++        let (start_pc, leaf_pc) = match leaf_return {
++            Some(return_pc) => (return_pc, Some(pc)),
++            None => (backtrace_pc, None),
++        };
++        self.record_jit_trap(pc, faulting_addr, trap, Some((start_pc, fp)), leaf_pc);
+     }
+ 
+     /// Records a trap at `pc`, capturing a backtrace starting from
+@@ -1284,12 +1322,16 @@ impl CallThreadState {
+     ///
+     /// If `backtrace_pc_and_fp` is `None` then the current activation has no
+     /// Wasm frames, and only older activations are included in the backtrace.
++    ///
++    /// greent patch: `leaf_pc` is where a leaf without a frame record trapped,
++    /// which `backtrace_pc_and_fp` is the caller of.
+     pub(crate) fn record_jit_trap(
+         &self,
+         pc: usize,
+         faulting_addr: Option<usize>,
+         trap: wasmtime_environ::CompiledTrap,
+         backtrace_pc_and_fp: Option<(usize, usize)>,
++        leaf_pc: Option<usize>,
+     ) {
+         let mut unwind = UnwindReason::from(TrapReason::Jit {
+             pc,
+@@ -1297,10 +1339,9 @@ impl CallThreadState {
+             trap,
+         });
+         if let UnwindReason::Trap(Ok(trap)) = &mut unwind {
+-            trap.backtrace =
+-                self.capture_backtrace(self.vm_store_context.get().as_ptr(), backtrace_pc_and_fp);
+-            trap.coredumpstack =
+-                self.capture_coredump(self.vm_store_context.get().as_ptr(), backtrace_pc_and_fp);
++            let ctx = self.vm_store_context.get().as_ptr();
++            trap.backtrace = self.capture_backtrace(ctx, backtrace_pc_and_fp, leaf_pc);
++            trap.coredumpstack = self.capture_coredump(ctx, backtrace_pc_and_fp, leaf_pc);
+         }
+         self.record_unwind(unwind);
+     }
+@@ -1324,8 +1365,9 @@ fn entry_trap_handler(vm_store_context: &VMStoreContext) -> Handler {
+ ///
+ /// Only on the thread whose innermost wasm activation was interrupted at `pc`
+ /// in a wasm function body, before it resumes; `fp` is its frame pointer
+-/// then, which heads a valid frame chain (in a prologue or an epilogue it is
+-/// the caller's).
++/// then, which heads a valid frame chain (in a prologue, an epilogue or a leaf
++/// without a frame record it is the caller's, and the backtrace leaves the
++/// caller out).
+ pub(super) unsafe fn record_preemption_trap(pc: usize, fp: usize, reason: UnwindReason) -> Handler {
+     tls::with(|state| {
+         let Some(state) = state else {
+@@ -1334,8 +1376,8 @@ pub(super) unsafe fn record_preemption_trap(pc: usize, fp: usize, reason: Unwind
+         let mut unwind = reason;
+         if let UnwindReason::Trap(Ok(trap)) = &mut unwind {
+             let ctx = state.vm_store_context.get().as_ptr();
+-            trap.backtrace = state.capture_backtrace(ctx, Some((pc, fp)));
+-            trap.coredumpstack = state.capture_coredump(ctx, Some((pc, fp)));
++            trap.backtrace = state.capture_backtrace(ctx, Some((pc, fp)), None);
++            trap.coredumpstack = state.capture_coredump(ctx, Some((pc, fp)), None);
+         }
+         state.record_unwind(unwind);
+         state.entry_trap_handler()
+diff --git a/crates/wasmtime/src/runtime/vm/traphandlers/backtrace.rs b/crates/wasmtime/src/runtime/vm/traphandlers/backtrace.rs
+index 514b9e8c..34f75844 100644
+--- a/crates/wasmtime/src/runtime/vm/traphandlers/backtrace.rs
++++ b/crates/wasmtime/src/runtime/vm/traphandlers/backtrace.rs
+@@ -75,7 +75,7 @@ impl Backtrace {
+         let unwind = store.unwinder();
+         tls::with(|state| match state {
+             Some(state) => unsafe {
+-                Self::new_with_trap_state(vm_store_context, unwind, state, None)
++                Self::new_with_trap_state(vm_store_context, unwind, state, None, None)
+             },
+             None => Backtrace(TryVec::new()),
+         })
+@@ -86,13 +86,22 @@ impl Backtrace {
+     /// If Wasm hit a trap, and we calling this from the trap handler, then the
+     /// Wasm exit trampoline didn't run, and we use the provided PC and FP
+     /// instead of looking them up in `VMStoreContext`.
++    ///
++    /// greent patch: `leaf_pc` is a PC in a function without a frame record that
++    /// the function at `trap_pc_and_fp` called.
+     pub(crate) unsafe fn new_with_trap_state(
+         vm_store_context: *const VMStoreContext,
+         unwind: &dyn Unwind,
+         state: &CallThreadState,
+         trap_pc_and_fp: Option<(usize, usize)>,
++        leaf_pc: Option<usize>,
+     ) -> Backtrace {
+         let mut frames = TryVec::new();
++        if let (Some(pc), Some((_, fp))) = (leaf_pc, trap_pc_and_fp) {
++            if frames.push(Frame::new(pc, fp)).is_err() {
++                return Backtrace(frames);
++            }
++        }
+         let f = |activation: Activation| unsafe {
+             wasmtime_unwinder::visit_frames(
+                 unwind,
+diff --git a/crates/wasmtime/src/runtime/vm/traphandlers/coredump_disabled.rs b/crates/wasmtime/src/runtime/vm/traphandlers/coredump_disabled.rs
+index e2933a3f..049a93ac 100644
+--- a/crates/wasmtime/src/runtime/vm/traphandlers/coredump_disabled.rs
++++ b/crates/wasmtime/src/runtime/vm/traphandlers/coredump_disabled.rs
+@@ -10,6 +10,7 @@ impl CallThreadState {
+         &self,
+         _ctx: *const VMStoreContext,
+         _trap_pc_and_fp: Option<(usize, usize)>,
++        _leaf_pc: Option<usize>,
+     ) -> Option<CoreDumpStack> {
+         None
+     }
+diff --git a/crates/wasmtime/src/runtime/vm/traphandlers/coredump_enabled.rs b/crates/wasmtime/src/runtime/vm/traphandlers/coredump_enabled.rs
+index 3481b36d..82878c63 100644
+--- a/crates/wasmtime/src/runtime/vm/traphandlers/coredump_enabled.rs
++++ b/crates/wasmtime/src/runtime/vm/traphandlers/coredump_enabled.rs
+@@ -25,12 +25,19 @@ impl CallThreadState {
+         &self,
+         vm_store_context: *const VMStoreContext,
+         trap_pc_and_fp: Option<(usize, usize)>,
++        leaf_pc: Option<usize>,
+     ) -> Option<CoreDumpStack> {
+         if !self.capture_coredump {
+             return None;
+         }
+         let bt = unsafe {
+-            Backtrace::new_with_trap_state(vm_store_context, self.unwinder, self, trap_pc_and_fp)
++            Backtrace::new_with_trap_state(
++                vm_store_context,
++                self.unwinder,
++                self,
++                trap_pc_and_fp,
++                leaf_pc,
++            )
+         };
+ 
+         Some(CoreDumpStack {
