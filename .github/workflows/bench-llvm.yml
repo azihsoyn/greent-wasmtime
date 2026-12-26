@@ -34,7 +34,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
-        n: [1, 2]
+        n: [1, 2, 3, 4, 5, 6]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -48,17 +48,28 @@ jobs:
 
       - name: Build
         run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target wasm32-wasip1 --target wasm32-wasip2
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target wasm32-wasip1 --target wasm32-wasip2 --target wasm32-wasip1-threads
           rustup default "$RUST_TOOLCHAIN"
           cd greent
           git submodule update --init --depth 1 vendor/wasmtime-src
-          CARGO_PROFILE_RELEASE_DEBUG=1 cargo build --release --locked
+          build() { cargo build --release --locked; cp target/release/greent "$RUNNER_TEMP/b-$1"; readelf -SW target/release/greent | grep -E 'rel[ar]' | cut -c1-90; }
+          build main
+          git apply "$GITHUB_WORKSPACE/exp/lazy-workers.patch"
+          build lazy
+          export RUSTFLAGS="--cfg tokio_unstable -C link-arg=-Wl,-z,pack-relative-relocs"
+          build relr
+          export RUSTFLAGS="--cfg tokio_unstable -C relocation-model=static"
+          build fixed
+          unset RUSTFLAGS
+          rustc -O --target wasm32-wasip1-threads ../exp/mem/threads.rs -o "$RUNNER_TEMP/threads.wasm"
           rustc -O --target wasm32-wasip2 ../exp/mem/mem.rs -o "$RUNNER_TEMP/mem.wasm"
           rustc -O --target wasm32-wasip1 ../exp/mem/mem.rs -o "$RUNNER_TEMP/module.wasm"
 
       - name: Measure
         shell: bash
-        run: sh exp/mem/startup.sh "$PWD/greent/target/release/greent" "$RUNNER_TEMP/module.wasm"
+        run: |
+          T="$RUNNER_TEMP"
+          python3 exp/mem/start.py "$T" "main=$T/b-main" "lazy=$T/b-lazy" "relr=$T/b-relr" "fixed=$T/b-fixed" | tee -a "$GITHUB_STEP_SUMMARY"
 
   probe:
     if: inputs.mode == 'profile'

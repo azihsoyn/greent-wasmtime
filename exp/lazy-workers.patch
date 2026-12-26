@@ -1,0 +1,254 @@
+diff --git a/src/embed.rs b/src/embed.rs
+index 27f9e5ef..b73ac53f 100644
+--- a/src/embed.rs
++++ b/src/embed.rs
+@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
+ use greent_wasi::WasiCtxBuilder;
+ use wasmtime::{Caller, Config, Engine, Linker, Module, Val};
+ 
+-use crate::executor::Executor;
++use crate::executor::{Executor, OnStart};
+ use crate::runtime::{self, Embedding, Ending, ThreadHooks, ThreadState, Tuning};
+ 
+ pub use crate::runtime::{Aside, GlobalIndex, Globals, Host, InstanceGlobals, OnTrap, RunHandle, Stopped, Trapped};
+@@ -545,7 +545,9 @@ impl Drop for TierLock {
+ /// Where greent keeps what it compiled.
+ #[cfg(feature = "cache")]
+ pub(crate) fn cache_dir() -> Option<std::path::PathBuf> {
+-    Some(wasmtime::Cache::from_file(None).ok()?.directory().join("greent-modules"))
++    // `Cache` would start a thread, which greent's own files have no use for.
++    static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
++    DIR.get_or_init(|| Some(wasmtime::CacheConfig::from_file(None).ok()?.directory()?.join("greent-modules"))).clone()
+ }
+ 
+ #[cfg(feature = "cache")]
+@@ -1225,27 +1227,31 @@ impl Program {
+         self.rewritten_atomics
+     }
+ 
+-    /// Starts the thread that preempts green threads running wasm with
+-    /// signals, if the program uses that, until the `Program` is dropped.
+-    pub fn start_preemption(&self, ex: &Arc<Executor>) {
++    /// An executor for a run of this program. Its threads start with the
++    /// guest's first thread, and with them the one that preempts green threads
++    /// running wasm with signals, if the program uses that, until the
++    /// `Program` is dropped.
++    pub fn new_executor(&self) -> Arc<Executor> {
+         let preempt = cfg!(unix) && self.options.async_preemption;
+-        if !preempt && !self.options.lazy_wake {
+-            return;
+-        }
+-        if self.options.lazy_wake {
+-            ex.defer_wakes();
+-        }
+-        let (ex, ticking, tick) = (ex.clone(), self.ticking.clone(), self.options.tick);
+-        let _ = std::thread::Builder::new().name("greent-preempt".into()).spawn(move || {
+-            while ticking.load(Ordering::Relaxed) {
+-                std::thread::sleep(tick);
+-                #[cfg(unix)]
+-                if preempt {
+-                    ex.preempt_running();
+-                }
+-                ex.tick();
++        let lazy_wake = self.options.lazy_wake;
++        let (ticking, tick) = (self.ticking.clone(), self.options.tick);
++        let on_start = move |ex: Arc<Executor>| {
++            if lazy_wake {
++                ex.defer_wakes();
+             }
+-        });
++            let _ = std::thread::Builder::new().name("greent-preempt".into()).spawn(move || {
++                while ticking.load(Ordering::Relaxed) {
++                    std::thread::sleep(tick);
++                    #[cfg(unix)]
++                    if preempt {
++                        ex.preempt_running();
++                    }
++                    ex.tick();
++                }
++            });
++        };
++        let on_start = (preempt || lazy_wake).then(|| Box::new(on_start) as OnStart);
++        Executor::on_demand(self.options.workers, self.options.compact, on_start)
+     }
+ 
+     /// The M:N executor `run` uses, created with the first run.
+@@ -1253,11 +1259,7 @@ impl Program {
+         if self.options.executor != ExecutorKind::Mn {
+             wasmtime::bail!("embed::run needs the mn executor");
+         }
+-        Ok(self.executor.get_or_init(|| {
+-            let ex = Executor::new(self.options.workers, self.options.compact);
+-            self.start_preemption(&ex);
+-            ex
+-        }))
++        Ok(self.executor.get_or_init(|| self.new_executor()))
+     }
+ }
+ 
+diff --git a/src/executor.rs b/src/executor.rs
+index 749353c6..efd83df7 100644
+--- a/src/executor.rs
++++ b/src/executor.rs
+@@ -708,8 +708,21 @@ fn release_chain(ctx: &WorkerCtx) {
+ 
+ pub struct Executor {
+     shared: Arc<Shared>,
++    /// Whether the threads run; set once `waiting` was started.
++    started: AtomicBool,
++    waiting: Mutex<Option<Waiting>>,
+ }
+ 
++/// What an executor needs to start its threads.
++struct Waiting {
++    locals: Vec<Worker<Arc<Task>>>,
++    compact_every: Option<Duration>,
++    on_start: Option<OnStart>,
++}
++
++/// Called with the executor when its threads start.
++pub type OnStart = Box<dyn FnOnce(Arc<Executor>) + Send>;
++
+ impl Executor {
+     /// `compact_every`: how often the compactor looks for parked tasks to
+     /// compact; `None` turns compaction off.
+@@ -730,6 +743,14 @@ impl Executor {
+     }
+ 
+     pub fn new(workers: usize, compact_every: Option<Duration>) -> Arc<Self> {
++        let ex = Self::on_demand(workers, compact_every, None);
++        ex.start();
++        ex
++    }
++
++    /// An executor whose threads start with the first `spawn`: a program that
++    /// makes no threads does not pay for them. `on_start` runs right after.
++    pub fn on_demand(workers: usize, compact_every: Option<Duration>, on_start: Option<OnStart>) -> Arc<Self> {
+         let locals: Vec<Worker<Arc<Task>>> = (0..workers).map(|_| Worker::new_fifo()).collect();
+         let shared = Arc::new(Shared {
+             injector: Injector::new(),
+@@ -751,6 +772,16 @@ impl Executor {
+             lazy_wake: AtomicBool::new(false),
+             deferred: AtomicBool::new(false),
+         });
++        let waiting = Mutex::new(Some(Waiting { locals, compact_every, on_start }));
++        Arc::new(Self { shared, started: AtomicBool::new(false), waiting })
++    }
++
++    #[cold]
++    fn start(&self) {
++        // A second spawner waits here until the threads exist.
++        let mut waiting = self.waiting.lock().unwrap();
++        let Some(Waiting { locals, compact_every, on_start }) = waiting.take() else { return };
++        let shared = &self.shared;
+         if let Some(every) = compact_every {
+             let exec = shared.clone();
+             std::thread::Builder::new()
+@@ -770,7 +801,10 @@ impl Executor {
+                 .spawn(move || worker_loop(id, exec, local))
+                 .expect("spawn worker");
+         }
+-        Arc::new(Self { shared })
++        if let Some(f) = on_start {
++            f(Arc::new(Self { shared: shared.clone(), started: AtomicBool::new(true), waiting: Mutex::new(None) }));
++        }
++        self.started.store(true, Ordering::Release);
+     }
+ 
+     /// Signals every worker polling a task: green threads running wasm there
+@@ -862,6 +896,9 @@ impl Executor {
+     }
+ 
+     pub fn spawn(&self, fut: impl Future<Output = ()> + Send + 'static) {
++        if !self.started.load(Ordering::Acquire) {
++            self.start();
++        }
+         let fut = boxed(&self.shared, fut);
+         let spare = current_ctx()
+             .filter(|ctx| Arc::ptr_eq(&ctx.exec, &self.shared))
+diff --git a/src/main.rs b/src/main.rs
+index 713e61bd..3feb9615 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -85,7 +85,8 @@ path is passed to the guest. Environment variables named GREENT_* switch
+ individual scheduler mechanisms for experiments (see the README).";
+ 
+ struct Args {
+-    workers: usize,
++    /// `None`: one per CPU.
++    workers: Option<usize>,
+     max_memory_size: Option<usize>,
+     max_threads: Option<usize>,
+     tick: Duration,
+@@ -128,7 +129,7 @@ fn parse_size(s: &str) -> Result<usize, String> {
+ 
+ /// `None` when --help or --version was handled.
+ fn parse_args() -> wasmtime::Result<Option<Args>> {
+-    let mut workers = std::thread::available_parallelism()?.get();
++    let mut workers = None;
+     let mut max_memory_size = None;
+     let mut max_threads = None;
+     // The environment variable lets a test battery run with a finer tick.
+@@ -190,8 +191,8 @@ fn parse_args() -> wasmtime::Result<Option<Args>> {
+                 tcplisten = true;
+             }
+             "--workers" => {
+-                workers = parse_number("--workers", &value()?)?;
+-                if workers == 0 {
++                workers = Some(parse_number("--workers", &value()?)?);
++                if workers == Some(0) {
+                     return Err(usage_error("--workers must be at least 1"));
+                 }
+             }
+@@ -303,6 +304,7 @@ fn print_scheduler_metrics(m: &tokio::runtime::RuntimeMetrics, elapsed: Duration
+ 
+ fn run_on_tokio(
+     args: &Args,
++    workers: usize,
+     engine: Engine,
+     module: Module,
+     tuning: runtime::Tuning,
+@@ -310,7 +312,7 @@ fn run_on_tokio(
+ ) -> wasmtime::Result<(i32, &'static runtime::Shared)> {
+     let mut builder = tokio::runtime::Builder::new_multi_thread();
+     builder
+-        .worker_threads(args.workers)
++        .worker_threads(workers)
+         .event_interval(env_flag("GREENT_EVENT_INTERVAL", DEFAULT_EVENT_INTERVAL)?)
+         .enable_all();
+     if let Ok(v) = std::env::var("GREENT_GLOBAL_QUEUE_INTERVAL") {
+@@ -511,7 +513,9 @@ fn main() -> wasmtime::Result<()> {
+     let Some(mut args) = parse_args()? else { return Ok(()) };
+     raise_fd_limit();
+     let mut options = Options::from_env()?;
+-    options.workers = args.workers;
++    if let Some(n) = args.workers {
++        options.workers = n;
++    }
+     options.tick = args.tick;
+     options.max_memory_size = args.max_memory_size;
+     if let Some(n) = args.max_threads {
+@@ -535,10 +539,11 @@ fn main() -> wasmtime::Result<()> {
+ 
+     let started = Instant::now();
+     let (code, shared) = match options.executor {
+-        ExecutorKind::Tokio => run_on_tokio(&args, engine, module, program.run_tuning(ExecutorKind::Tokio), started)?,
++        ExecutorKind::Tokio => {
++            run_on_tokio(&args, options.workers, engine, module, program.run_tuning(ExecutorKind::Tokio), started)?
++        },
+         ExecutorKind::Mn => {
+-            let ex = greent_wasmtime::executor::Executor::new(args.workers, options.compact);
+-            program.start_preemption(&ex);
++            let ex = program.new_executor();
+             let backend = runtime::Backend::Mn(ex.clone());
+             let tuning = program.run_tuning(ExecutorKind::Mn);
+             let r = ex.block_on(runtime::run(engine, module, &args.wasi, tuning, options.max_memory_size, backend))?;
+@@ -560,7 +565,7 @@ fn main() -> wasmtime::Result<()> {
+         }
+         eprintln!(
+             "greent: {tuning:?} workers={} elapsed={elapsed:?} rewritten_atomics={replaced} threads_spawned={} preemptions={} parks={} wait_not_equal={} notifies_woken={}",
+-            args.workers,
++            options.workers,
+             s.threads_spawned.load(Ordering::Relaxed),
+             s.preemptions.load(Ordering::Relaxed),
+             s.parks.load(Ordering::Relaxed),
