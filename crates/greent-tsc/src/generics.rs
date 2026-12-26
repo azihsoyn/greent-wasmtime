@@ -71,6 +71,7 @@ impl<'a> Compiler<'a> {
         self.lifted.truncate(s.lifted);
         self.closure_types.truncate(s.closure_types);
         self.fn_table.truncate(s.fn_table);
+        self.own_this.retain(|m| m.closure < s.closure_types);
     }
 
     /// Whether `name` here calls a generic function.

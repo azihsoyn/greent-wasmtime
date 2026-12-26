@@ -905,6 +905,9 @@ impl<'a> Compiler<'a> {
             self.fn_names.insert(format!("${name}"), own.clone());
         }
         let number = self.fn_number(format!("${name}"));
+        if let (Some(class), false, true) = (this, matches!(e, ast::Expr::Arrow(_)), func.literal_this.is_some()) {
+            self.own_this.push(super::spread_this::Method { closure: n, number, class, captured: caps.len(), name: String::new() });
+        }
         func.emit(&format!("i32.const {number}\ni32.const {f}"));
         for (_, cell, _, _) in &caps {
             func.emit(&format!("local.get {cell}"));

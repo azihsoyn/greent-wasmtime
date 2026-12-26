@@ -92,6 +92,7 @@ mod prototypes;
 mod returns;
 mod setters;
 mod static_this;
+mod spread_this;
 mod strings;
 mod symbols;
 mod system;
@@ -257,6 +258,8 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) 
             closure_types: Vec::new(),
             lifted: Vec::new(),
             fn_table: Vec::new(),
+            own_this: Vec::new(),
+            respread: BTreeMap::new(),
             given: BTreeSet::new(),
             unions: RefCell::new(Vec::new()),
             generics: HashMap::new(),
@@ -469,6 +472,10 @@ struct Compiler<'a> {
     closure_types: Vec<String>,
     lifted: Vec<String>,
     fn_table: Vec<String>,
+    /// The methods of object literals that use `this`, and the types that
+    /// objects are spread from and into (`spread_this.rs`).
+    own_this: Vec<spread_this::Method>,
+    respread: BTreeMap<(usize, usize), (Span, BTreeSet<String>)>,
     /// The numbers of those that pass on to a function of another type,
     /// which they capture (`give_function`).
     given: BTreeSet<usize>,
@@ -1009,6 +1016,7 @@ impl<'a> Compiler<'a> {
         out.push_str(&self.dynamic_funcs());
         out.push_str(&self.access_funcs()?);
         out.push_str(&self.adapter_funcs());
+        out.push_str(&self.spread_this_funcs()?);
         out.push_str(&self.hash_funcs());
         out.push_str(&self.array_helpers());
         out.push_str(&self.view_funcs());

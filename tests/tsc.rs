@@ -1937,3 +1937,12 @@ fn ts_mixins_match_node() {
     run("ts-mixins-names");
     run_file("js-mixins-names", "js");
 }
+
+/// `{ ...o }` where `o` has methods that use `this`, getters or setters, and
+/// spreads that come after a method of the same name.
+#[test]
+fn ts_spread_matches_node() {
+    for name in ["getters", "this", "order", "assign", "async", "defaults", "instances"] {
+        run(&format!("ts-spread-{name}"));
+    }
+}
