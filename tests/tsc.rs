@@ -1872,3 +1872,9 @@ fn ts_gaps_6_match_node() {
 fn js_library_classes_match_node() {
     run_file("js-library-classes", "js");
 }
+
+/// Objects list their fields in the order of the literals that make them.
+#[test]
+fn ts_field_order_matches_node() {
+    run("ts-field-order");
+}

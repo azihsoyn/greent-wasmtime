@@ -185,7 +185,7 @@ impl<'a> Compiler<'a> {
         let (Ty::Obj(a), Ty::Obj(b)) = (a, b) else { return false };
         let shape = |c: usize| matches!(self.classes[c].object, Some(Object::Shape(_)));
         let (x, y) = (&self.classes[a].fields, &self.classes[b].fields);
-        shape(a) && shape(b) && x.len() == y.len() && x.iter().zip(y).all(|(x, y)| x.0 == y.0 && (x.1 == y.1 || (x.1.numeric() && y.1.numeric())))
+        shape(a) && shape(b) && x.len() == y.len() && x.iter().all(|x| y.iter().any(|y| x.0 == y.0 && (x.1 == y.1 || (x.1.numeric() && y.1.numeric()))))
     }
 
     /// `[a, b]` as an instance of tuple type `c`.
@@ -516,8 +516,36 @@ impl<'a> Compiler<'a> {
             }
             fields.push((m.name, ty));
         }
+        if let Some(order) = self.spec.orders.get(&self.classes[id].name) {
+            // Those that no literal has come last, as a later store adds them.
+            fields.sort_by_key(|(name, _)| if name == CALL { 0 } else { 1 + order.iter().position(|o| o == name).unwrap_or(order.len()) });
+        }
         self.classes[id].fields = fields;
         Ok(())
+    }
+
+    /// Notes the order of the fields in a literal of object type `id`. The
+    /// first literal says it, and later ones only add fields to it.
+    fn written(&mut self, func: &Func, id: usize, names: Vec<String>) {
+        // The library's own types are written in the order that is shown.
+        if self.loose_arrays(func) || self.classes[id].object.is_none() || func.name.starts_with("__") {
+            return;
+        }
+        let order = self.spec.orders.entry(self.classes[id].name.clone()).or_default();
+        let (mut at, mut seen) = (0, HashSet::new());
+        for name in names {
+            // One that is written again stays where it was.
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            match order.iter().position(|o| *o == name) {
+                Some(i) => at = i + 1,
+                None => {
+                    order.insert(at, name);
+                    at += 1;
+                }
+            }
+        }
     }
 
     /// Whether every value of class `got` is one of object type `want`.
@@ -1118,6 +1146,7 @@ impl<'a> Compiler<'a> {
             })
             .collect();
         if let Some(order) = order.filter(|o| o.windows(2).all(|w| w[0] < w[1])) {
+            self.written(func, id, order.iter().map(|i| self.classes[id].fields[i - 1].0.clone()).collect());
             // The values are computed in the order of the fields.
             func.emit(&format!("i32.const {id}"));
             let mut props = o.props.iter().zip(order).peekable();
@@ -1163,12 +1192,13 @@ impl<'a> Compiler<'a> {
             }
             over.push(names);
         }
+        let mut names = Vec::new();
         for p in &o.props {
             let over = over.pop().expect("one for each");
             let p = match p {
                 ast::PropOrSpread::Prop(p) => p,
                 ast::PropOrSpread::Spread(s) => {
-                    self.spread_fields(func, id, &s.expr, &mut values, &over)?;
+                    self.spread_fields(func, id, &s.expr, &mut values, &over, &mut names)?;
                     continue;
                 }
             };
@@ -1184,6 +1214,7 @@ impl<'a> Compiler<'a> {
             let Some((idx, ty)) = self.field(id, &name) else {
                 return self.err(p.span(), format!("`{}` has no field `{name}`", self.classes[id].shown));
             };
+            names.push(name.clone());
             if over.contains(&name) {
                 if self.expr(func, &value)? != Ty::Void {
                     func.emit("drop");
@@ -1201,6 +1232,7 @@ impl<'a> Compiler<'a> {
             methods.retain(|(i, _)| *i != idx);
             values[idx] = Some(t);
         }
+        self.written(func, id, names);
         func.emit(&format!("i32.const {id}"));
         for (idx, v) in values.iter().enumerate().skip(1) {
             match v {
@@ -1265,7 +1297,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// `...e` in a literal of type `id`: the fields that both have.
-    fn spread_fields(&mut self, func: &mut Func, id: usize, e: &ast::Expr, values: &mut [Option<String>], over: &HashSet<String>) -> R<()> {
+    fn spread_fields(&mut self, func: &mut Func, id: usize, e: &ast::Expr, values: &mut [Option<String>], over: &HashSet<String>, names: &mut Vec<String>) -> R<()> {
         let got = self.expr(func, e)?;
         let Ty::Obj(c) = got else {
             return self.err(e.span(), format!("{} cannot be spread into an object yet", self.tn(got)));
@@ -1279,6 +1311,9 @@ impl<'a> Compiler<'a> {
         let obj = func.temp(got);
         func.emit(&format!("local.set {obj}"));
         for (k, (name, t)) in self.classes[c].fields.clone().into_iter().enumerate() {
+            if self.field(id, &name).is_some() {
+                names.push(name.clone());
+            }
             let Some((idx, want)) = self.field(id, &name).filter(|_| !over.contains(&name)) else { continue };
             func.emit(&format!("local.get {obj}\n{}", self.get_field(c, k + 1)));
             let x = func.temp(want);

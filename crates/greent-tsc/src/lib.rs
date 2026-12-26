@@ -380,6 +380,9 @@ struct Spec {
     /// to), and the object types that literals make (`objects.rs`).
     flows: BTreeSet<(String, String)>,
     made: BTreeSet<String>,
+    /// The fields of object types in the order in which literals write them,
+    /// which is the order that a program sees (`Compiler::written`).
+    orders: BTreeMap<String, Vec<String>>,
     /// Whether objects are keys of a Map or Set, so each needs a hash.
     identity: bool,
     /// Whether arrays have a number of their own too: they are keys of a
