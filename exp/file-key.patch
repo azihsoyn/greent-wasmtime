@@ -1,5 +1,5 @@
 diff --git a/src/component.rs b/src/component.rs
-index 36d00e6f..7c1b7970 100644
+index 36d00e6f..19da3af1 100644
 --- a/src/component.rs
 +++ b/src/component.rs
 @@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
@@ -8,21 +8,27 @@ index 36d00e6f..7c1b7970 100644
  use greent_wasmtime::runtime::{GcGate, SafepointPatcher, gated_blocking, gated_task};
 -use wasmtime::component::{Linker, ResourceTable, SharedThread, SharedThreadSpawner};
 +use wasmtime::component::{Component, Linker, ResourceTable, SharedThread, SharedThreadSpawner};
-+use greent_wasmtime::embed::{GuestFile, KnownFile};
++use greent_wasmtime::embed::{self, GuestFile, KnownFile};
  use greent_wasmtime::executor::Executor;
  use greent_wasmtime::parker::{Parker, WaiterHandle};
  use wasmtime::{Config, Engine, Store, UpdateDeadline};
-@@ -45,13 +46,74 @@ impl WasiView for Host {
+@@ -45,13 +46,80 @@ impl WasiView for Host {
  
  /// Runs the component's `wasi:cli/run` and returns the exit code: the WASI 0.3
  /// one if the component exports it, else the WASI 0.2 one.
 -pub fn run(bytes: &[u8], args: &ComponentArgs) -> wasmtime::Result<i32> {
 -    if has_shared_spawns(bytes)
 -        && let Some(code) = run_with(bytes, args, true)?
-+pub fn run(bytes: &[u8], file: &GuestFile, args: &ComponentArgs) -> wasmtime::Result<i32> {
++pub fn run(bytes: &[u8], file: &GuestFile, cache: bool, args: &ComponentArgs) -> wasmtime::Result<i32> {
 +    let traits = Traits::of(bytes);
-+    file.remember(bytes, traits.note());
-+    let compile = |engine: &Engine| greent_wasmtime::embed::component(engine, bytes);
++    let digest = cache.then(|| embed::digest(bytes));
++    if let Some(digest) = &digest {
++        file.remember(digest, traits.note());
++    }
++    let compile = |engine: &Engine| match &digest {
++        Some(digest) => embed::component_with_digest(engine, bytes, digest),
++        None => Component::new(engine, bytes),
++    };
 +    if traits.shared_spawns
 +        && let Some(code) = run_with(compile, traits, args, true)?
      {
@@ -37,7 +43,7 @@ index 36d00e6f..7c1b7970 100644
 +pub fn run_known(file: &KnownFile, args: &ComponentArgs) -> wasmtime::Result<Option<i32>> {
 +    let Some(traits) = Traits::from_note(file.note) else { return Ok(None) };
 +    let load = |engine: &Engine| {
-+        greent_wasmtime::embed::known_component(engine, file).ok_or_else(|| wasmtime::Error::new(NotCached))
++        embed::known_component(engine, file).ok_or_else(|| wasmtime::Error::new(NotCached))
 +    };
 +    match run_with(load, traits, args, traits.shared_spawns) {
 +        Err(e) if e.is::<NotCached>() => Ok(None),
@@ -91,7 +97,7 @@ index 36d00e6f..7c1b7970 100644
  }
  
  /// Whether the error is the pinned store context's refusal (of this target,
-@@ -63,7 +125,12 @@ fn pinned_refusal(e: &wasmtime::Error) -> bool {
+@@ -63,7 +131,12 @@ fn pinned_refusal(e: &wasmtime::Error) -> bool {
  /// As `run`, with `shared` spawns in parallel if `parallel`. `None` if the
  /// pinned store context, which that needs, refused the component before it
  /// ran: it then runs with cooperative threads.
@@ -105,7 +111,7 @@ index 36d00e6f..7c1b7970 100644
      let refused = |e: wasmtime::Error| if parallel && pinned_refusal(&e) { Ok(None) } else { Err(e) };
      let mut config = Config::new();
      config.wasm_component_model(true).wasm_component_model_async(true);
-@@ -81,7 +148,7 @@ fn run_with(bytes: &[u8], args: &ComponentArgs, parallel: bool) -> wasmtime::Res
+@@ -81,7 +154,7 @@ fn run_with(bytes: &[u8], args: &ComponentArgs, parallel: bool) -> wasmtime::Res
      // Parallel threads see each other's GC objects through one heap, which
      // only the copying collector can share; a collection stops every store at
      // a GC safepoint site, or at an epoch check.
@@ -114,7 +120,7 @@ index 36d00e6f..7c1b7970 100644
      // As for modules (docs/10): a signal makes a green thread give up its
      // worker, instead of epoch checks compiled into the wasm.
      let async_preemption = parallel
-@@ -111,8 +178,8 @@ fn run_with(bytes: &[u8], args: &ComponentArgs, parallel: bool) -> wasmtime::Res
+@@ -111,8 +184,8 @@ fn run_with(bytes: &[u8], args: &ComponentArgs, parallel: bool) -> wasmtime::Res
      // apart in the memory and mostly untouched, so huge pages would cost each
      // thread a lot.
      let dense = std::env::var("GREENT_DENSE_MEMORIES").map_or(true, |v| v != "false");
@@ -126,15 +132,19 @@ index 36d00e6f..7c1b7970 100644
          Err(e) => return refused(e),
      };
 diff --git a/src/embed.rs b/src/embed.rs
-index 3606e06c..bc265034 100644
+index 3606e06c..27f9e5ef 100644
 --- a/src/embed.rs
 +++ b/src/embed.rs
-@@ -555,15 +555,132 @@ struct CachedModule {
+@@ -555,15 +555,136 @@ struct CachedModule {
      name: String,
  }
  
++/// SHA-256 of a guest, by which the cache finds its code.
 +#[cfg(feature = "cache")]
-+fn digest(wasm: &[u8]) -> [u8; 32] {
++pub type Digest = [u8; 32];
++
++#[cfg(feature = "cache")]
++pub fn digest(wasm: &[u8]) -> Digest {
 +    use sha2::Digest;
 +    sha2::Sha256::digest(wasm).into()
 +}
@@ -185,7 +195,7 @@ index 3606e06c..bc265034 100644
 +/// code in the cache without reading the file.
 +#[cfg(feature = "cache")]
 +pub struct KnownFile {
-+    digest: [u8; 32],
++    digest: Digest,
 +    /// For the caller: what else it would read the guest for.
 +    pub note: u8,
 +}
@@ -231,11 +241,11 @@ index 3606e06c..bc265034 100644
 +        GuestFile { bytes, record: None }
 +    }
 +
-+    /// For `KnownFile::find`: `guest` is what `Program::new` or `component`
-+    /// was given for this file. Best effort.
-+    pub fn remember(&self, guest: &[u8], note: u8) {
++    /// For `KnownFile::find`: `digest` is that of what `Program::new` or
++    /// `component` is given for this file. Best effort.
++    pub fn remember(&self, digest: &Digest, note: u8) {
 +        let Some(record) = &self.record else { return };
-+        let mut bytes = digest(guest).to_vec();
++        let mut bytes = digest.to_vec();
 +        bytes.push(note);
 +        // Renamed in as in `CachedModule::write`.
 +        let tmp = record.with_extension(format!("tmp{}", std::process::id()));
@@ -252,7 +262,7 @@ index 3606e06c..bc265034 100644
 +    }
 +
 +    /// As `find`, by the module's `digest`.
-+    fn of_digest(digest: &[u8; 32], shared_structs: bool) -> Option<CachedModule> {
++    fn of_digest(digest: &Digest, shared_structs: bool) -> Option<CachedModule> {
          use sha2::Digest;
          let dir = cache_dir()?;
          let mut key = sha2::Sha256::new();
@@ -263,7 +273,7 @@ index 3606e06c..bc265034 100644
          let name: String = key.finalize().iter().map(|b| format!("{b:02x}")).collect();
          Some(CachedModule { dir, name })
      }
-@@ -601,6 +718,20 @@ impl CachedModule {
+@@ -601,6 +722,20 @@ impl CachedModule {
          Program::finish(options, tuning, engine, module, analysis).ok()
      }
  
@@ -284,10 +294,15 @@ index 3606e06c..bc265034 100644
      /// Marks a module that `Program::tier_up` could not compile with LLVM.
      fn declined(&self) -> std::path::PathBuf {
          self.dir.join(format!("{}.notier", self.name))
-@@ -676,27 +807,28 @@ pub fn component(engine: &Engine, bytes: &[u8]) -> wasmtime::Result<wasmtime::co
-     if env_flag("GREENT_CACHE", true)?
-         && let Some(cached) = CachedModule::find(bytes, false)
-     {
+@@ -671,30 +806,40 @@ impl CachedModule {
+ /// (`GREENT_CACHE=false` turns it off).
+ #[cfg(feature = "components")]
+ pub fn component(engine: &Engine, bytes: &[u8]) -> wasmtime::Result<wasmtime::component::Component> {
+-    use wasmtime::component::Component;
+     #[cfg(feature = "cache")]
+-    if env_flag("GREENT_CACHE", true)?
+-        && let Some(cached) = CachedModule::find(bytes, false)
+-    {
 -        let path = cached.code(engine);
 -        // SAFETY: as in `CachedModule::load`. A component's bytes are never a
 -        // module's, so the key is not either.
@@ -298,19 +313,38 @@ index 3606e06c..bc265034 100644
 -                .write(true)
 -                .open(cached.analysis())
 -                .and_then(|f| f.set_modified(std::time::SystemTime::now()));
-+        if let Some(component) = cached.load_component(engine) {
-             return Ok(component);
-         }
-         let component = Component::new(engine, bytes)?;
-         if let Ok(code) = component.serialize() {
+-            return Ok(component);
+-        }
+-        let component = Component::new(engine, bytes)?;
+-        if let Ok(code) = component.serialize() {
 -            cached.write(&[], &path, &code);
-+            cached.write(&[], &cached.code(engine), &code);
-         }
+-        }
++    if env_flag("GREENT_CACHE", true)? {
++        return component_with_digest(engine, bytes, &digest(bytes));
++    }
++    wasmtime::component::Component::new(engine, bytes)
++}
++
++/// `component` with the cache, for a caller that has the digest of `bytes`.
++#[cfg(all(feature = "components", feature = "cache"))]
++pub fn component_with_digest(
++    engine: &Engine,
++    bytes: &[u8],
++    digest: &Digest,
++) -> wasmtime::Result<wasmtime::component::Component> {
++    use wasmtime::component::Component;
++    let Some(cached) = CachedModule::of_digest(digest, false) else { return Component::new(engine, bytes) };
++    if let Some(component) = cached.load_component(engine) {
          return Ok(component);
      }
-     Component::new(engine, bytes)
- }
- 
+-    Component::new(engine, bytes)
++    let component = Component::new(engine, bytes)?;
++    if let Ok(code) = component.serialize() {
++        cached.write(&[], &cached.code(engine), &code);
++    }
++    Ok(component)
++}
++
 +/// The component of a file that has not changed, if the cache has its code
 +/// for `engine`.
 +#[cfg(all(feature = "components", feature = "cache"))]
@@ -319,12 +353,10 @@ index 3606e06c..bc265034 100644
 +        return None;
 +    }
 +    CachedModule::of_digest(&file.digest, false)?.load_component(engine)
-+}
-+
+ }
+ 
  #[cfg(feature = "cache")]
- fn trim_cache(dir: &std::path::Path, limit: u64) {
-     let Ok(entries) = std::fs::read_dir(dir) else { return };
-@@ -713,7 +845,7 @@ fn trim_cache(dir: &std::path::Path, limit: u64) {
+@@ -713,7 +858,7 @@ fn trim_cache(dir: &std::path::Path, limit: u64) {
          let module = modules.entry(key).or_insert((std::time::UNIX_EPOCH, 0, Vec::new()));
          match path.extension().and_then(|e| e.to_str()) {
              // `tsc`: a module compiled from TypeScript (`typed_ts.rs`).
@@ -333,33 +365,83 @@ index 3606e06c..bc265034 100644
              Some("cwasm" | "notier") => {}
              _ => continue,
          }
-@@ -792,10 +924,12 @@ impl Program {
-     /// `wasm` may also be WAT text.
+@@ -793,9 +938,22 @@ impl Program {
      #[cfg(feature = "compiler")]
      pub fn new(options: &Options, wasm: &[u8]) -> wasmtime::Result<Program> {
-+        #[cfg(feature = "cache")]
-+        let digest = digest(wasm);
          #[cfg(feature = "cache")]
-         let tiered = if options.tier && options.cache && !options.llvm {
+-        let tiered = if options.tier && options.cache && !options.llvm {
++        return Self::with_digest(options, wasm, options.cache.then(|| digest(wasm)).as_ref());
++        #[cfg(not(feature = "cache"))]
++        Self::compile(options, wasm, |_, _| ())
++    }
++
++    /// `new`, for a caller that has the digest of `wasm`; `None` does not
++    /// use the cache.
++    #[cfg(all(feature = "compiler", feature = "cache"))]
++    pub fn with_digest(options: &Options, wasm: &[u8], digest: Option<&Digest>) -> wasmtime::Result<Program> {
++        let digest = digest.filter(|_| options.cache);
++        let tiered = if let Some(digest) = digest
++            && options.tier
++            && !options.llvm
++        {
              let tiered = options.tiered();
 -            let cached = CachedModule::find(wasm, tiered.shared_structs);
-+            let cached = CachedModule::of_digest(&digest, tiered.shared_structs);
++            let cached = CachedModule::of_digest(digest, tiered.shared_structs);
              if let Some(program) = cached.as_ref().and_then(|c| c.load(&tiered)) {
                  return Ok(program);
              }
-@@ -805,7 +939,7 @@ impl Program {
+@@ -804,35 +962,54 @@ impl Program {
+             None
          };
          let shared_structs = options.shared_structs && options.tuning.shared_instance;
-         #[cfg(feature = "cache")]
+-        #[cfg(feature = "cache")]
 -        let cached = if options.cache { CachedModule::find(wasm, shared_structs) } else { None };
-+        let cached = if options.cache { CachedModule::of_digest(&digest, shared_structs) } else { None };
-         #[cfg(feature = "cache")]
-         let loaded = cached.as_ref().and_then(|c| c.load(options));
-         #[cfg(not(feature = "cache"))]
-@@ -833,6 +967,28 @@ impl Program {
+-        #[cfg(feature = "cache")]
+-        let loaded = cached.as_ref().and_then(|c| c.load(options));
+-        #[cfg(not(feature = "cache"))]
+-        let loaded = None;
+-        let mut program = match loaded {
++        let cached = digest.and_then(|d| CachedModule::of_digest(d, shared_structs));
++        let mut program = match cached.as_ref().and_then(|c| c.load(options)) {
+             Some(program) => program,
+-            None => {
+-                let rewritten = rewrite_input(wasm, shared_structs)?;
+-                let analysis = Analysis::of(&rewritten);
+-                let options = &analysis.options(options);
+-                let mut tuning = options.tuning;
+-                let engine = engine(options, &mut tuning, None)?;
+-                let module = Module::new(&engine, &rewritten.wasm)?;
+-                #[cfg(feature = "cache")]
++            None => Self::compile(options, wasm, |analysis, module| {
+                 if let Some(c) = &cached {
+-                    c.store(&analysis, &module);
++                    c.store(analysis, module);
+                 }
+-                Self::finish(options, tuning, engine, module, analysis)?
+-            }
++            })?,
+         };
+-        #[cfg(feature = "cache")]
+-        {
+-            program.tier_pending = program.tierable && tiered.is_some_and(|c| c.tier_wanted());
+-        }
++        program.tier_pending = program.tierable && tiered.is_some_and(|c| c.tier_wanted());
          Ok(program)
      }
  
++    #[cfg(feature = "compiler")]
++    fn compile(options: &Options, wasm: &[u8], compiled: impl FnOnce(&Analysis, &Module)) -> wasmtime::Result<Program> {
++        let shared_structs = options.shared_structs && options.tuning.shared_instance;
++        let rewritten = rewrite_input(wasm, shared_structs)?;
++        let analysis = Analysis::of(&rewritten);
++        let options = &analysis.options(options);
++        let mut tuning = options.tuning;
++        let engine = engine(options, &mut tuning, None)?;
++        let module = Module::new(&engine, &rewritten.wasm)?;
++        compiled(&analysis, &module);
++        Self::finish(options, tuning, engine, module, analysis)
++    }
++
 +    /// The program of a file that has not changed, if the cache has its
 +    /// code. Otherwise `None`, and [`new`](Self::new) is the way.
 +    #[cfg(feature = "cache")]
@@ -386,7 +468,7 @@ index 3606e06c..bc265034 100644
      /// with `Options::tier` finds it; the CLI runs this in a process of its
      /// own (`greent __tier`) while the program runs on Cranelift's code.
 diff --git a/src/main.rs b/src/main.rs
-index 400700ce..d6a856d4 100644
+index 400700ce..713e61bd 100644
 --- a/src/main.rs
 +++ b/src/main.rs
 @@ -13,7 +13,7 @@ mod component;
@@ -394,11 +476,11 @@ index 400700ce..d6a856d4 100644
  
  use greent_wasi::WasiCtxBuilder;
 -use greent_wasmtime::embed::{DEFAULT_TICK, ExecutorKind, Options, Program};
-+use greent_wasmtime::embed::{DEFAULT_TICK, ExecutorKind, GuestFile, KnownFile, Options, Program};
++use greent_wasmtime::embed::{DEFAULT_TICK, ExecutorKind, GuestFile, KnownFile, Options, Program, digest};
  use greent_wasmtime::runtime;
  #[cfg(feature = "tsc")]
  use greent_wasmtime::typed_ts;
-@@ -422,22 +422,75 @@ fn lower_priority() {
+@@ -422,22 +422,78 @@ fn lower_priority() {
  /// The guest's module, and the file it is from if that is not `path`. That of
  /// a program in TypeScript or JavaScript is compiled from it; if greent-tsc
  /// cannot do that, the module is QuickJS.
@@ -460,7 +542,7 @@ index 400700ce..d6a856d4 100644
 +            if args.tcplisten {
 +                return Err(usage_error("--tcplisten is not supported for components"));
 +            }
-+            std::process::exit(component::run(&binary, &source, &args.component)?);
++            std::process::exit(component::run(&binary, &source, options.cache, &args.component)?);
 +        }
 +    }
 +    #[cfg(not(feature = "components"))]
@@ -470,15 +552,18 @@ index 400700ce..d6a856d4 100644
 +    if let Some(option) = args.component_only {
 +        return Err(usage_error(format!("{option} is supported only for components")));
 +    }
-+    let program = Program::new(options, &source.bytes)?;
-+    source.remember(&source.bytes, 0);
++    let digest = options.cache.then(|| digest(&source.bytes));
++    let program = Program::with_digest(options, &source.bytes, digest.as_ref())?;
++    if let Some(digest) = &digest {
++        source.remember(digest, 0);
++    }
 +    Ok((program, from))
 +}
 +
  fn main() -> wasmtime::Result<()> {
      #[cfg(feature = "components")]
      if std::env::args().nth(1).as_deref() == Some("serve") {
-@@ -450,7 +503,7 @@ fn main() -> wasmtime::Result<()> {
+@@ -450,7 +506,7 @@ fn main() -> wasmtime::Result<()> {
          lower_priority();
          wait_for_run();
          let options = Options::from_env()?;
@@ -487,7 +572,7 @@ index 400700ce..d6a856d4 100644
      }
      let Some(mut args) = parse_args()? else { return Ok(()) };
      raise_fd_limit();
-@@ -461,27 +514,11 @@ fn main() -> wasmtime::Result<()> {
+@@ -461,27 +517,11 @@ fn main() -> wasmtime::Result<()> {
      if let Some(n) = args.max_threads {
          options.tuning.max_threads = n;
      }
