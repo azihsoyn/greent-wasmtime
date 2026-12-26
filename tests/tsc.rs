@@ -1635,3 +1635,10 @@ fn file_texts_match_node() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), std::fs::read_to_string(file.with_extension("out")).unwrap());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Prototypes of functions and objects, functions used as methods, and
+/// callbacks of `replace` that return nothing.
+#[test]
+fn js_forms_2_match_node() {
+    run_file("js-forms-2", "js");
+}

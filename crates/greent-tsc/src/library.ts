@@ -2447,7 +2447,7 @@ function __text(x: unknown): string {
   if (kind < 2) return kind === 0 ? "null" : "undefined";
   //%n if (x instanceof __BigInt) return __bigText(x, 10);
   //%p if (x instanceof __Proxy && __isList(x)) return __text(__listFrom(x));
-  if (kind === 5) return "function () { [native code] }";
+  if (kind === 5) return "function " + __functionName(x) + "() { [native code] }";
   if (kind === 6) {
     let s = "";
     const n = __size(x);
@@ -2963,11 +2963,23 @@ class __Record<V> {
   //%p __special: boolean = false;
   // Where to look for what is not here: methods with computed names.
   //%w __behind: __Record<V> | null = null;
+  // The prototype that `Object.setPrototypeOf` gave it.
+  //%z __under: unknown = undefined;
   //%p __raw(key: string): unknown { const map = this.__map; if (map !== null) return map.get(key); const i = this.__at(key); return i < 0 ? undefined : this.__items[i]; }
   //%p __defined(key: string): __Defined | null { if (!this.__special) return null; const d = this.__raw(key); return d instanceof __Defined ? d : null; }
-  //%p __read(key: string, of: unknown): unknown { const v = this.__raw(key); return !(v instanceof __Defined) ? v : !v.__accessor() ? v.__v : v.__get === undefined ? undefined : __callThis(v.__get, of, []); }
+  //%p __read(key: string, of: unknown): unknown {
+  //%z   if (this.__under !== undefined && !this.__has(key)) return __readFor(this.__under, key, of);
+  //%p   const v = this.__raw(key); return !(v instanceof __Defined) ? v : !v.__accessor() ? v.__v : v.__get === undefined ? undefined : __callThis(v.__get, of, []);
+  //%p }
   //%p __setter(key: string, of: unknown, v: unknown): boolean { const d = this.__defined(key); if (d === null || !d.__accessor()) return false; if (d.__set === undefined) throw new TypeError("Cannot set property " + key + " of #<Object> which has only a getter"); __callThis(d.__set, of, [v]); return true; }
-  //%p __define(key: string, d: __Defined): void { this.__special = false; this.__put(key, d as unknown as V); this.__special = true; }
+  //%p __define(key: string, d: __Defined): void {
+  //%z   const under = this.__under;
+  //%z   this.__under = undefined;
+  //%p   this.__special = false;
+  //%p   this.__put(key, d as unknown as V);
+  //%p   this.__special = true;
+  //%z   this.__under = under;
+  //%p }
   //%p __every(): string[] { const map = this.__map; return __ordered(map !== null ? [...map.keys()] : this.__names.slice()); }
   //%p __shown(): string[] { return this.__every().filter(k => { const d = this.__defined(k); return d === null || d.__shown; }); }
   __at(key: string): number {
@@ -2977,6 +2989,7 @@ class __Record<V> {
   }
   __get(key: string): V | undefined {
     //%w if (this.__behind !== null && !this.__has(key)) return this.__behind.__get(key);
+    //%z if (this.__under !== undefined && !this.__has(key)) return __readFor(this.__under, key, this) as V | undefined;
     //%p if (this.__special) return this.__read(key, this) as V | undefined;
     const map = this.__map;
     if (map !== null) return map.get(key);
@@ -2986,6 +2999,7 @@ class __Record<V> {
   // The same for a name in the program, with its number.
   __getNear(key: string, name: number): V | undefined {
     //%w if (this.__behind !== null && !this.__has(key)) return this.__behind.__get(key);
+    //%z if (this.__under !== undefined && !this.__has(key)) return __readFor(this.__under, key, this) as V | undefined;
     //%p if (this.__special) return this.__read(key, this) as V | undefined;
     const map = this.__map, at = __near[name];
     if (map === null) {
@@ -3006,6 +3020,7 @@ class __Record<V> {
   __put(key: string, value: V): V {
     //%p const d = this.__defined(key);
     //%p if (d !== null) { if (this.__setter(key, this, value)) return value; if (!d.__free) throw new TypeError("Cannot assign to read only property '" + key + "' of object '#<Object>'"); d.__v = value; return value; }
+    //%z if (this.__under !== undefined && !this.__has(key) && __inheritedSet(this.__under, key, this, value)) return value;
     const map = this.__map;
     if (map !== null) { map.set(key, value); return value; }
     const i = this.__at(key);
@@ -3112,6 +3127,16 @@ function __pairs(x: unknown): [string, unknown][] {
   return first;
 }
 
+// `Function.prototype.toString.call(x)`. The text of a function is not known.
+function __sourceOf(x: unknown): string {
+  if (__kind(x) !== 5) throw new TypeError("Function.prototype.toString requires that 'this' be a Function");
+  return "function " + __functionName(x) + "() { [native code] }";
+}
+// `Object.keys(x)`
+function __namesOf(x: unknown): string[] {
+  if (__kind(x) < 2) throw new TypeError("Cannot convert undefined or null to object");
+  return typeof x === "string" ? __keysOfText(x) : typeof x === "number" ? [] : __keysOf(x);
+}
 function __keysOf(x: unknown): string[] {
   //%p if (x instanceof __Proxy) return x.__keys();
   //%p if (x instanceof __Prototype) throw new TypeError("the methods of a prototype cannot be listed yet");
@@ -3142,8 +3167,11 @@ function __within(x: unknown, key: string): boolean {
 }
 function __hasKey(x: unknown, key: string): boolean {
   //%p if (x instanceof __Proxy) return __hasKey(x.__t, key);
+  //%p if (x instanceof __Prototype && key === "constructor") return true;
   if (__isRecord(x)) return (x as Record<string, unknown>).__has(key);
   if (key === "length" && (typeof x === "string" || __kind(x) === 6)) return true;
+  //%q const own = __kind(x) === 5 ? __ownOf(x) : null;
+  //%q if (own !== null && own.__has(key)) return true;
   //%r const named = __onLists.get(x);
   //%r if (named !== undefined && (named as Record<string, unknown>).__has(key)) return true;
   if (typeof x === "string") return __isIndex(key) && __small(key) < x.length;
@@ -3202,6 +3230,10 @@ function __noOtherClass(name: string): any { throw new Error("a class cannot be 
 // `Object.setPrototypeOf(x, p)`. A class has the static members of what it
 // extends already.
 function __setProto(x: unknown, p: unknown): any {
+  //%z if (__kind(p) !== 0 && __kind(p) < 5) throw new TypeError("Object prototype may only be an Object or null: " + __text(p));
+  //%z if (__kind(x) === 5 && __classNumber(x) < 0) { if (__ownOf(x) === null) { const t: Record<string, unknown> = {}; __setFnTable(x, t); } const own = __ownOf(x); if (own !== null) own.__under = p; return x; }
+  //%z if (__isRecord(x)) { (x as Record<string, unknown>).__under = p; return x; }
+  //%z if (x instanceof __Proxy && x.__made) { x.__h = p; return x; }
   if (__kind(x) === 5 || (p === null && __isRecord(x))) return x;
   throw new TypeError("Object.setPrototypeOf of this object is not supported yet");
 }
@@ -3559,6 +3591,7 @@ function __setNamed(x: unknown, key: string, a: unknown[]): unknown {
   //%p if (x instanceof __Proxy) { x.__write(key, a[0]); return undefined; }
   if (__isRecord(x)) { (x as Record<string, unknown>).__put(key, a[0]); return undefined; }
   //%c if (__kind(x) === 5 && __classStore(__classNumber(x), key, a[0])) return undefined;
+  //%z if (__kind(x) === 5 && __inheritedSet(x, key, x, a[0])) return undefined;
   //%q if (__kind(x) === 5 && key !== "name" && key !== "length" && __classMember(__classNumber(x), key) === undefined) { __giveOwn(x, key, a[0]); return undefined; }
   if (__kind(x) === 7) {
     const n = __size(x);
@@ -3634,10 +3667,10 @@ function __entriesOfText(s: string): [string, unknown][] {
   for (let i = 0; i < s.length; i++) out.push(["" + i, s.charAt(i)]);
   return out;
 }
-function __valuesOf(x: unknown): unknown[] { return __keysOf(x).map((k) => __property(x, k)); }
+function __valuesOf(x: unknown): unknown[] { return __namesOf(x).map((k) => __property(x, k)); }
 function __entriesOf(x: unknown): [string, unknown][] {
   const out: [string, unknown][] = [];
-  for (const k of __keysOf(x)) out.push([k, __property(x, k)]);
+  for (const k of __namesOf(x)) out.push([k, __property(x, k)]);
   return out;
 }
 // (A `Record` as the type of `to` would put that class in every program.)
@@ -3678,6 +3711,7 @@ function __property(x: unknown, key: string): unknown {
     if (kind === 6) return __size(x);
   }
   //%q const own = kind === 5 ? __ownOf(x) : null;
+  //%z if (own !== null && (own.__has(key) || own.__under !== undefined)) return own.__read(key, x);
   //%q if (own !== null && own.__has(key)) return own.__get(key);
   if (kind === 5) return key === "name" ? __functionName(x) : key === "length" ? __functionLength(x) : __classMember(__classNumber(x), key);
   if (typeof x === "string") return __isIndex(key) && __small(key) < x.length ? x.charAt(__small(key)) : undefined;

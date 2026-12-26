@@ -1,0 +1,1 @@
+function init(a) { var n = a.length, r = new a.constructor(n); if (n && typeof a[0] == "string") r.index = a.index; return r; } const q = init([1, 2]); q[0] = 5; q[1] = 6; console.log(q, q.length, Array.isArray(q));

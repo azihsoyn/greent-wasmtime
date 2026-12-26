@@ -1,0 +1,1 @@
+const base = { hi() { return "hi " + this.name; }, k: 1 }; const o = { name: "o" }; Object.setPrototypeOf(o, base); console.log(o.hi(), o.k, Object.keys(o), o.hasOwnProperty("k")); console.log("k" in o, "z" in o);

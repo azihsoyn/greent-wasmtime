@@ -596,3 +596,95 @@ impl VisitMut for Spread {
         self.list(&mut b.stmts);
     }
 }
+
+/// The fields that classes get from functions that `forward` made methods, as
+/// in `function clear() { this.size = 0; } A.prototype.clear = clear;`, if
+/// the class itself does not store them.
+pub(super) fn forwarded(files: &[Vec<ast::Stmt>]) -> std::collections::BTreeSet<(String, String)> {
+    /// The functions that something calls with its own `this`.
+    #[derive(Default)]
+    struct OnThis(Vec<String>);
+    impl Visit for OnThis {
+        fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+            if let ast::Callee::Expr(f) = &c.callee {
+                let on_this = matches!(c.args.first(), Some(a) if a.spread.is_none() && matches!(&*a.expr, ast::Expr::This(_)));
+                if let (Some((ast::Expr::Ident(of), "call" | "apply")), true) = (member(f), on_this) {
+                    self.0.push(of.sym.to_string());
+                }
+            }
+            c.visit_children_with(self);
+        }
+        fn visit_function(&mut self, _: &ast::Function) {}
+        fn visit_class(&mut self, _: &ast::Class) {}
+    }
+    /// What a function stores in its `this`, and whom it gives it to.
+    fn of(f: &ast::Function) -> (Vec<String>, Vec<String>) {
+        let (mut stored, mut calls) = (super::untyped::Stored(Vec::new()), OnThis::default());
+        f.visit_children_with(&mut stored);
+        f.visit_children_with(&mut calls);
+        (stored.0, calls.0)
+    }
+    #[derive(Default)]
+    struct All {
+        functions: HashMap<String, (Vec<String>, Vec<String>)>,
+        classes: HashMap<String, (Option<String>, HashSet<String>, Vec<String>)>,
+        /// Variables with a function that has a name.
+        others: HashMap<String, String>,
+    }
+    impl Visit for All {
+        fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
+            if let (ast::Pat::Ident(i), Some(init)) = (&d.name, d.init.as_deref().map(strip)) {
+                match init {
+                    ast::Expr::Ident(f) => _ = self.others.insert(i.id.sym.to_string(), f.sym.to_string()),
+                    ast::Expr::Fn(f) => _ = self.functions.insert(i.id.sym.to_string(), of(&f.function)),
+                    _ => {}
+                }
+            }
+            d.visit_children_with(self);
+        }
+        fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
+            self.functions.insert(f.ident.sym.to_string(), of(&f.function));
+            f.visit_children_with(self);
+        }
+        fn visit_class_decl(&mut self, c: &ast::ClassDecl) {
+            let mut stored = super::untyped::Stored(Vec::new());
+            c.class.body.visit_with(&mut stored);
+            let mut calls = Vec::new();
+            for m in &c.class.body {
+                if let ast::ClassMember::Method(m) = m {
+                    if !m.is_static {
+                        calls.append(&mut of(&m.function).1);
+                    }
+                }
+            }
+            let parent = c.class.super_class.as_deref().and_then(|e| strip(e).as_ident()).map(|i| i.sym.to_string());
+            self.classes.insert(c.ident.sym.to_string(), (parent, stored.0.into_iter().collect(), calls));
+            c.visit_children_with(self);
+        }
+    }
+    let mut all = All::default();
+    files.iter().for_each(|f| f.visit_with(&mut all));
+    let mut out = std::collections::BTreeSet::new();
+    for (class, (_, _, calls)) in &all.classes {
+        let (mut seen, mut todo) = (HashSet::new(), calls.clone());
+        while let Some(f) = todo.pop() {
+            if !seen.insert(f.clone()) {
+                continue;
+            }
+            todo.extend(all.others.get(&f).cloned());
+            let Some((stored, calls)) = all.functions.get(&f) else { continue };
+            todo.extend(calls.iter().cloned());
+            for x in stored {
+                let (mut at, mut has, mut far) = (Some(class), false, 0);
+                while let Some((parent, own, _)) = at.and_then(|c| all.classes.get(c)).filter(|_| far < 100) {
+                    has |= own.contains(x);
+                    (at, far) = (parent.as_ref(), far + 1);
+                }
+                if !has {
+                    out.insert((class.clone(), x.clone()));
+                }
+            }
+        }
+    }
+    out
+}

@@ -1,0 +1,1 @@
+const g = (...a) => a.join("-"); const h = { x: 1, get y() { return this.x + this.z; } }; Object.setPrototypeOf(g, h); g.z = 4; console.log(g.x, g.y, g(1, 2), g.nope); g.x = 9; console.log(g.x, h.x, g.y);

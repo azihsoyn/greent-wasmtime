@@ -296,6 +296,13 @@ pub(super) fn any(files: &[Vec<ast::Stmt>]) -> bool {
             }
             c.visit_children_with(self);
         }
+        // `Object[name](f, ...)` and the function itself as a value.
+        fn visit_str(&mut self, s: &ast::Str) {
+            self.1 |= s.value == *"defineProperty";
+        }
+        fn visit_ident(&mut self, i: &ast::Ident) {
+            self.1 |= &*i.sym == "$$Object_defineProperty";
+        }
     }
     let mut stores = Stores(&called, false, &classes.0);
     files.iter().for_each(|f| f.visit_with(&mut stores));

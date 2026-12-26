@@ -97,6 +97,7 @@ mod unicode;
 mod unions;
 mod infer;
 mod json;
+mod set_protos;
 mod intl;
 mod opt;
 mod untyped;

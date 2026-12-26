@@ -1,0 +1,1 @@
+class A { m() { return 1; } } class B extends A {} const f = B.prototype.zap; console.log(f, B.prototype.zip === undefined, B.prototype.m && 1, typeof A.prototype.m); if (!A.prototype.nope) console.log("none");

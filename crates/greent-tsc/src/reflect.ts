@@ -141,11 +141,14 @@ function __readFor(x: unknown, key: string, of: unknown): unknown {
   if (__kind(x) === 0) return undefined;
   if (x instanceof __Proxy) return x.__read(key, of);
   if (__isRecord(x)) return (x as Record<string, unknown>).__read(key, of);
+  //%z if (__kind(x) === 5) { const own = __ownOf(x); if (own !== null && key !== "name" && key !== "length") return own.__read(key, of); }
   const v = __property(x, key);
   return v === undefined ? __methodNamed(x, key) : v;
 }
 function __hasIn(x: unknown, key: string): boolean {
   if (x instanceof __Proxy) return x.__has(key);
+  //%z const under = __underOf(x);
+  //%z if (under !== undefined && under !== null && !__hasKey(x, key)) return __hasIn(under, key);
   return __kind(x) > 1 && __hasKey(x, key);
 }
 // Whether a prototype has a setter for `key`, which is then called.
@@ -154,10 +157,24 @@ function __inheritedSet(x: unknown, key: string, of: unknown, v: unknown): boole
     if (!x.__made) return false;
     if (__hasKey(x.__t, key)) x = x.__t; else x = x.__h;
   }
+  //%z if (__kind(x) === 5) x = __ownOf(x);
+  //%z const under = __underOf(x);
+  //%z if (under !== undefined && under !== null && !__hasKey(x, key)) return __inheritedSet(under, key, of, v);
   return __isRecord(x) && (x as Record<string, unknown>).__setter(key, of, v);
 }
+//%z function __underOf(x: unknown): unknown {
+//%z   if (__kind(x) === 5) x = __ownOf(x);
+//%z   return __isRecord(x) ? (x as Record<string, unknown>).__under : undefined;
+//%z }
 // All that `for...in` goes through.
 function __inherited(x: unknown): unknown {
+  //%z const under = __underOf(x);
+  //%z if (under !== undefined) {
+  //%z   const all: any = {};
+  //%z   for (const k of __keysOf(x)) all[k] = true;
+  //%z   if (under !== null) for (const k of __keysOf(__inherited(under))) all[k] = true;
+  //%z   return all;
+  //%z }
   if (!(x instanceof __Proxy) || !x.__made) return x;
   const out: any = {};
   for (let o: unknown = x; o instanceof __Proxy; o = o.__h) {
@@ -171,6 +188,10 @@ function __inherited(x: unknown): unknown {
 function __create(proto: unknown, about: unknown): unknown {
   const kind = __kind(proto);
   if (kind !== 0 && kind < 5) throw new TypeError("Object prototype may only be an Object or null: " + __text(proto));
+  if (proto instanceof __Prototype && proto.__plain) {
+    const plain: Record<string, unknown> = {};
+    return about === undefined ? plain : __defineAll(plain, about);
+  }
   const name = __typeName(proto);
   if (kind === 5 || kind === 6 || (kind === 7 && name !== "" && name !== "__Record" && name !== "__Proxy")) throw new TypeError("Object.create with this prototype is not supported yet");
   const own: Record<string, unknown> = {};
@@ -211,6 +232,7 @@ function __define(x: unknown, k: unknown, about: any): unknown {
   };
   const shown = flag("enumerable"), free = flag("writable"), again = flag("configurable");
   const value = __hasKey(about, "value") || old === undefined ? about.value : old.value;
+  //%z if (__isRecord(x) && __underOf(x) !== undefined) { (x as Record<string, unknown>).__define(key, new __Defined(value, get, set, shown, free, again)); return x; }
   if (get === undefined && set === undefined && shown && free && again && (!__isRecord(x) || (x as Record<string, unknown>).__defined(key) === null)) { __any___put(x, [key, value]); return x; }
   if (get === undefined && set === undefined && shown && !__isRecord(x)) { __any___put(x, [key, value]); return x; }
   //%g if (get === undefined && set === undefined && __kind(x) === 7 && !__isRecord(x)) {
@@ -253,7 +275,9 @@ function __describeAll(x: unknown): unknown {
 // `C.prototype`, and what `Object.getPrototypeOf` gives for an instance.
 class __Prototype {
   __of: any;
-  constructor(c: unknown) { this.__of = c; }
+  // Whether it is `Object.prototype`.
+  __plain: boolean;
+  constructor(c: unknown) { this.__of = c; this.__plain = __kind(c) === 5 && __functionName(c) === "Object"; }
 }
 const __prototypes = new Map<unknown, __Prototype>();
 function __prototype(c: unknown): unknown {
@@ -264,11 +288,16 @@ function __prototype(c: unknown): unknown {
   return p;
 }
 function __protoOf(x: unknown, c: unknown): unknown {
+  if (x instanceof __Prototype && x.__plain) return null;
+  if (__isRecord(x) && (x as Record<string, unknown>).__bare) return null;
   if (x instanceof __Proxy) return x.__made ? x.__h : __protoOf(x.__t, c);
+  //%z if (__underOf(x) !== undefined) return __underOf(x);
   if (x instanceof __Prototype || __kind(x) === 5) throw new TypeError("Object.getPrototypeOf of a class or a prototype is not supported yet");
   // The program names `Object`, but not the class of `x`.
   const name = __typeName(x), plain = __kind(x) === 7 && (name === "" || name === "Object" || name === "__Record");
-  return __prototype(!plain && __functionName(c) === "Object" ? "of " + (__kind(x) === 6 ? "Array" : name) : c);
+  const p = __prototype(!plain && __functionName(c) === "Object" ? "of " + (__kind(x) === 6 ? "Array" : name) : c);
+  if (plain && p instanceof __Prototype) p.__plain = true;
+  return p;
 }
 function __getFor(x: unknown, k: unknown, of: unknown): unknown { return __readFor(x, __keyText(k), of); }
 function __setOf(x: unknown, k: unknown, v: unknown): boolean { __any___put(x, [k, v]); return true; }

@@ -495,6 +495,35 @@ impl VisitMut for Looked<'_> {
             }
         }
         let span = e.span();
+        // `Function.prototype.call.call(f, ...)` is `f.call(...)`, and so for
+        // `apply` and `bind`.
+        if let ast::Expr::Call(c) = &mut *e {
+            let of = |m: &ast::MemberExpr| {
+                let Some(("Function", name @ ("call" | "apply" | "bind"), true)) = member_of(&m.obj) else { return None };
+                matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "call").then(|| name.to_string())
+            };
+            let name = match &c.callee {
+                ast::Callee::Expr(f) => f.as_member().and_then(of),
+                _ => None,
+            };
+            if let Some(name) = name.filter(|_| !self.own.contains("Function") && c.args.first().is_some_and(|a| a.spread.is_none())) {
+                let f = c.args.remove(0).expr;
+                let obj = Box::new(ast::Expr::Paren(ast::ParenExpr { span: f.span(), expr: f }));
+                c.callee = ast::Callee::Expr(Box::new(ast::Expr::Member(ast::MemberExpr { span, obj, prop: ast::MemberProp::Ident(ast::IdentName::new(name.into(), span)) })));
+            }
+        }
+        // `Function.prototype.toString.call(f)`
+        if let ast::Expr::Call(c) = &*e {
+            if let (ast::Callee::Expr(f), [ast::ExprOrSpread { spread: None, expr: x }]) = (&c.callee, &c.args[..]) {
+                let of = |m: &ast::MemberExpr| matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "call") && member_of(&m.obj) == Some(("Function", "toString", true));
+                if matches!(&**f, ast::Expr::Member(m) if of(m)) && !self.own.contains("Function") {
+                    let mut x = (**x).clone();
+                    x.visit_mut_with(self);
+                    *e = super::this::call("__sourceOf", vec![x], span);
+                    return;
+                }
+            }
+        }
         let there = |e: &ast::Expr| self.is_there(e);
         // `Symbol.observable`, which only some libraries add.
         if self.lacks(e) {

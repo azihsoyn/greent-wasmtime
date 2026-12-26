@@ -70,7 +70,7 @@ fn as_text(e: ast::Expr, span: Span) -> ast::Expr {
 
 /// Whether it names one of the fields that the class of records has.
 pub(super) fn own_field(p: &ast::MemberProp) -> bool {
-    matches!(p, ast::MemberProp::Ident(p) if matches!(&*p.sym, "__map" | "__names" | "__items" | "__special" | "__bare" | "__behind"))
+    matches!(p, ast::MemberProp::Ident(p) if matches!(&*p.sym, "__map" | "__names" | "__items" | "__special" | "__bare" | "__behind" | "__under"))
 }
 
 fn literal_key(k: &ast::PropName, span: Span) -> Option<ast::Expr> {
@@ -519,7 +519,7 @@ impl<'a> Compiler<'a> {
     /// `key in x`.
     pub(super) fn has_key(&mut self, func: &mut Func, b: &ast::BinExpr) -> R<Ty> {
         let ty = self.expr(func, &b.right)?;
-        if self.record_value(ty).is_some() {
+        if self.record_value(ty).is_some() && !self.sets_prototypes() {
             return self.accessor(func, b.span, ty, "__has", vec![arg(as_text((*b.left).clone(), b.span))]);
         }
         if let (Ty::Obj(c), true) = (ty, matches!(strip(&b.left), ast::Expr::Lit(ast::Lit::Str(s)) if s.value == *"cause")) {
@@ -545,6 +545,11 @@ impl<'a> Compiler<'a> {
         }
         let has = if self.has_proxies() { "__hasIn" } else if matches!(ty, Ty::Fn(_)) || self.is_unknown(ty) && self.top_vars.contains_key("__class0") { "__within" } else { "__hasKey" };
         self.library_call(func, b.span, has, ty, vec![arg(as_text((*b.left).clone(), b.span))], None)
+    }
+
+    /// Whether records can have a prototype (`set_protos.rs`).
+    fn sets_prototypes(&self) -> bool {
+        self.decls.contains_key("__underOf")
     }
 
     /// `x.hasOwnProperty(key)` and `Object.hasOwn(x, key)`, with `x` on the
@@ -711,9 +716,14 @@ impl<'a> Compiler<'a> {
         }
         let what = ["keys", "values", "entries"].into_iter().find(|n| super::is_member(&c.callee, "Object", n));
         let (Some(what), [x], true) = (what, c.args.as_slice(), func.binding("Object").is_none()) else { return Ok(None) };
-        let ty = self.expr(func, &x.expr)?;
+        let mut ty = self.expr(func, &x.expr)?;
         if self.record_value(ty).is_some() {
             return self.accessor(func, c.span, ty, &format!("__{what}"), Vec::new()).map(Some);
+        }
+        if matches!(ty, Ty::Union(_)) && !self.is_unknown(ty) && self.loose_arrays(func) {
+            let unknown = self.unknown();
+            self.coerce(func, c.span, unknown, ty)?;
+            ty = unknown;
         }
         if ty == Ty::Str {
             return self.library_call(func, c.span, &format!("__{what}OfText"), ty, Vec::new(), None).map(Some);
@@ -721,7 +731,7 @@ impl<'a> Compiler<'a> {
         // The items of a typed array are not its fields.
         let typed = self.is_typed(ty);
         if what == "keys" && (typed || !self.plain_keys(ty)) {
-            return self.library_call(func, c.span, "__keysOf", ty, Vec::new(), None).map(Some);
+            return self.library_call(func, c.span, if self.is_unknown(ty) { "__namesOf" } else { "__keysOf" }, ty, Vec::new(), None).map(Some);
         }
         if typed || self.is_unknown(ty) || matches!(ty, Ty::Fn(_)) {
             return self.library_call(func, c.span, &format!("__{what}Of"), ty, Vec::new(), None).map(Some);

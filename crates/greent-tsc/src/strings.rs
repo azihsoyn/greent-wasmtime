@@ -208,6 +208,24 @@ impl Compiler<'_> {
         if let Some(ty) = self.pattern_method(func, c, name)? {
             return Ok(ty);
         }
+        let mut texts = None;
+        if let ("replace" | "replaceAll", [_, by], true) = (&*name.sym, &c.args[..], self.loose_arrays(func)) {
+            // What a function gives becomes a text.
+            let body = match super::strip(&by.expr) {
+                ast::Expr::Arrow(ast::ArrowExpr { body, .. }) => match &**body {
+                    ast::ArrowFunctionBody::FunctionBody(b) => Some(b),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let (Some(b), ast::Expr::Arrow(f)) = (body, super::strip(&by.expr)) {
+                let body = Box::new(ast::ArrowFunctionBody::FunctionBody(super::patterns::as_texts(b.clone())));
+                let mut c = c.clone();
+                c.args[1].expr = Box::new(ast::Expr::Arrow(ast::ArrowExpr { body, ..f.clone() }));
+                texts = Some(c);
+            }
+        }
+        let c = texts.as_ref().unwrap_or(c);
         let (min, max) = match method {
             "charAt" | "repeat" => (1, 1),
             "slice" | "substring" => (0, 2),

@@ -369,6 +369,7 @@ impl Joiner<'_> {
         if name != "library.ts" && !name.starts_with("node:") {
             super::by_name::instances(&mut module);
             if javascript {
+                super::set_protos::plain(&mut module);
                 super::prototypes::quoted_in(&mut module);
                 let names = super::factories::rewrite(&mut module);
                 self.lifted.borrow_mut().extend(names);
@@ -934,7 +935,7 @@ impl Joiner<'_> {
             }
             at.to_string()
         };
-        let found = super::class_values::replace(scripts, shown);
+        let found = super::class_values::replace(scripts, shown, reflects);
         let values = found.is_some();
         if let Some(found) = found {
             let mut module = self.parse("classes.js", found.text)?;
@@ -1126,6 +1127,9 @@ impl Joiner<'_> {
                 if super::grown::any(&scripts) {
                     library_text = library_text.replace("//%g ", "");
                 }
+            }
+            if super::set_protos::any(&scripts) {
+                library_text = library_text.replace("//%z ", "").replace("//%q ", "");
             }
             if in_functions {
                 library_text = library_text.replace("//%q ", "");

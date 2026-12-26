@@ -1,0 +1,1 @@
+function rest(func) { return function () { return func.apply(this, [1]); }; } const g = rest(function (x) { var i = 3; while (i--) { if (!w) { var w = new Map(); } } return function () { return x.call(this, w.size); }; }); try { console.log(g()()); } catch (e) { console.log("err"); }

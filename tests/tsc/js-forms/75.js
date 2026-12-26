@@ -1,0 +1,1 @@
+var create = Object.create; function beget(p) { return p ? create(p) : {}; } function B() {} function C(v) { this.v = v; this.l = []; } C.prototype = beget(B.prototype); C.prototype.constructor = C; C.prototype.get = function () { return this.v; }; const c = new C(4); console.log(c.get(), c instanceof B, c instanceof C, c);

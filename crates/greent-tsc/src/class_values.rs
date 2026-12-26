@@ -463,6 +463,14 @@ impl VisitMut for Methods<'_> {
             }
             at = match c.class.super_class.as_deref() {
                 Some(ast::Expr::Ident(p)) => self.classes.get(&*p.sym),
+                None => {
+                    // `if (A.prototype.m)` of a class without it.
+                    let has = c.class.body.iter().any(|k| matches!(k, ast::ClassMember::Method(k) if prop_name(&k.key).as_deref() == Some(&*name.sym)));
+                    if !has && !super::by_name::has_method(&name.sym) {
+                        *e = ident("undefined", m.span);
+                    }
+                    return;
+                }
                 _ => None,
             };
         }
@@ -636,6 +644,14 @@ impl VisitMut for Values {
         }
         match e {
             ast::Expr::New(n) if self.computed(&n.callee) || self.spreads(n) => {
+                // `new x.constructor(3)` for an array or a plain object.
+                if matches!(strip(&n.callee), ast::Expr::Member(m) if matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "constructor") && !m.obj.is_this()) {
+                    for c in ["Array", "Object"] {
+                        if !self.declared.contains(c) && !self.used.iter().any(|u| u == c) {
+                            self.used.push(c.into());
+                        }
+                    }
+                }
                 let elems = n.args.take().unwrap_or_default().into_iter().map(Some).collect();
                 *e = call("__construct", vec![(*n.callee).clone(), ast::Expr::Array(ast::ArrayLit { span, elems })], span);
             }
@@ -721,7 +737,8 @@ impl VisitMut for Named<'_> {
 
 /// Replaces the classes that are used as values in `files`, whose types have
 /// been added. `shown` gives the name that a class was declared with.
-pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> String) -> Option<Found> {
+/// `reflects`: whether the program has the code of `reflect.ts`.
+pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> String, reflects: bool) -> Option<Found> {
     let mut declared = Declared::default();
     files.iter().for_each(|f| f.visit_with(&mut declared));
     let all: Vec<ast::ClassDecl> = classes(files).cloned().collect();
@@ -842,7 +859,7 @@ pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> Stri
         numbers.push((shown(name), length + FIRST * (n + 1)));
         if line.is_empty() {
             // It is shown as a function.
-            let _ = writeln!(member, "case {n}: switch (key) {{ case \"%extends\": return \"%\";{} }} break;", super::globals::members(name, files));
+            let _ = writeln!(member, "case {n}: switch (key) {{ case \"%extends\": return \"%\";{} }} break;", super::globals::members(name, files, reflects));
             continue;
         }
         let from = line.get(1).map(|c| c.ident.sym.to_string()).or(foreign);

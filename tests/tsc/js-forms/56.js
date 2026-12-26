@@ -1,0 +1,1 @@
+const o = { a: 1 }; Object.setPrototypeOf(o, null); console.log(o.a, o.b); Object.setPrototypeOf(o, { b: 2 }); console.log(o.b); Object.setPrototypeOf(o, { b: 3, c: 4 }); console.log(o.b, o.c, JSON.stringify(o), o); for (const k in o) console.log(k);

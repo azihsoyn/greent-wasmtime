@@ -1,0 +1,1 @@
+let t; const get = () => { if (t === undefined) t = { a: 1, b: { c: 2 } }; return Object.entries(t).length; }; console.log(get()); let u; const f = (x) => { if (x) u = { k: 1 }; return Object.keys(u).join(); }; try { f(0); } catch (e) { console.log(e.message); } console.log(f(1));
