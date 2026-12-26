@@ -41,8 +41,9 @@ for _ in range(3):
         time.sleep(0.5)
         short = result(wrk("/", 4, SECS - 1))
         rows.setdefault(("mixed", name), []).append((*short, result(long)[0]))
+        rows[("mixed", name)][-1] += (int(re.search(r"VmHWM:\s+(\d+)", open(f"/proc/{s.pid}/status").read())[1]) / 1024,)
         s.kill()
         s.wait()
 for (what, name), r in sorted(rows.items()):
-    rps, p50, p99, x = (st.median(c) for c in zip(*r))
-    print(f"SERVE {what:6} {name:9} {rps:9.0f} req/s  p50 {p50:7.3f} ms  p99 {p99:7.3f} ms  {'long/s' if what == 'mixed' else 'cpu us/req'} {x:8.1f}", flush=True)
+    rps, p50, p99, x, *hwm = (st.median(c) for c in zip(*r))
+    print(f"SERVE {what:6} {name:9} {rps:9.0f} req/s  p50 {p50:7.3f} ms  p99 {p99:7.3f} ms  {'long/s' if what == 'mixed' else 'cpu us/req'} {x:8.1f}{'  max MB %.0f' % hwm[0] if hwm else ''}", flush=True)

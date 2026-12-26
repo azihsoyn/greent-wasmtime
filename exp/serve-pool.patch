@@ -1,0 +1,27 @@
+diff --git a/src/serve.rs b/src/serve.rs
+index 73e315a5..114d8aed 100644
+--- a/src/serve.rs
++++ b/src/serve.rs
+@@ -473,7 +473,21 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
+     config.wasm_component_model(true).wasm_component_model_async(true);
+     // Wasmtime serve's default where the address space allows it: instances
+     // come from preallocated slots instead of mmap per request.
+-    config.allocation_strategy(wasmtime::PoolingAllocationConfig::default());
++    let mut pool = wasmtime::PoolingAllocationConfig::default();
++    let var = |n: &str| std::env::var(n).ok().map(|v| v.parse::<usize>().unwrap());
++    if let Some(n) = var("POOL_MEM") {
++        pool.linear_memory_keep_resident(n);
++    }
++    if let Some(n) = var("POOL_TABLE") {
++        pool.table_keep_resident(n);
++    }
++    if let Some(n) = var("POOL_BATCH") {
++        pool.decommit_batch_size(n);
++    }
++    if var("POOL_SCAN").is_some() {
++        pool.pagemap_scan(wasmtime::Enabled::Yes);
++    }
++    config.allocation_strategy(pool);
+     // A long request would otherwise keep its thread until it finishes, and
+     // the requests queued behind it wait (Wasmtime serve does this only with
+     // a timeout, and then traps instead of yielding).

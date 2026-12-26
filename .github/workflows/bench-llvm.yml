@@ -53,13 +53,12 @@ jobs:
           cd greent
           git submodule update --init --depth 1 vendor/wasmtime-src
           T="$RUNNER_TEMP"
-          cargo build --release --locked
-          cp target/release/greent "$T/b-main"
+          git apply ../exp/serve-pool.patch
           export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
           CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_LTO=fat cargo build --release --locked --target-dir "$T/lto"
           cp "$T/lto/release/greent" "$T/b-lto"
           unset CARGO_PROFILE_RELEASE_CODEGEN_UNITS
-          ls -l "$T/b-main" "$T/b-lto"
+          ls -l "$T/b-lto"
           (cd guests/http-spin && cargo build --release --locked --target wasm32-wasip2 --target-dir "$T/spin")
           cp "$T/spin/wasm32-wasip2/release/http-spin.wasm" "$T/spin.wasm"
           # Wasmtime's own release profile, from the commit greent is based on.
@@ -80,14 +79,14 @@ jobs:
         shell: bash
         run: |
           T="$RUNNER_TEMP"
-          python3 exp/mem/serve.py "$T/spin.wasm" "greent=$T/b-main serve" "lto=$T/b-lto serve" "wasmtime=$T/b-wasmtime serve -Scli" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 exp/mem/serve.py "$T/spin.wasm" "lto=$T/b-lto serve" "batch=env POOL_BATCH=32 $T/b-lto serve" "mem=env POOL_MEM=2097152 POOL_SCAN=1 $T/b-lto serve" "both=env POOL_MEM=2097152 POOL_TABLE=65536 POOL_SCAN=1 $T/b-lto serve" "wasmtime=$T/b-wasmtime serve -Scli" "wt-both=$T/b-wasmtime serve -Scli -Opooling-memory-keep-resident=2097152 -Opooling-table-keep-resident=65536 -Opooling-pagemap-scan=y" | tee -a "$GITHUB_STEP_SUMMARY"
           PERF=$(ls /usr/lib/linux-tools/*/perf /usr/lib/linux-tools-*/perf 2>/dev/null | head -1 || true)
           sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
           for v in "lto serve" "wasmtime serve -Scli"; do
             taskset -c 0-2 "$T"/b-$v --addr 127.0.0.1:8099 "$T/spin.wasm" > /dev/null 2>&1 &
             P=$!
             sleep 4
-            taskset -c 3 wrk -t1 -c64 -d8s http://127.0.0.1:8099/ > /dev/null &
+            taskset -c 3 wrk -t1 -c1 -d8s http://127.0.0.1:8099/ > /dev/null &
             sleep 1
             sudo "$PERF" record -q -g -F 1999 -p $P -o "$T/p.data" -- sleep 5 > /dev/null 2>&1 || true
             for how in "--no-children" "--children"; do
