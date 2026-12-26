@@ -1181,12 +1181,35 @@ const EXTRA: &[(&str, &[&str], &str)] = &[
   (array.copy $U $U (local.get $out) (i32.const 0) (local.get $u) (local.get $a) (local.get $n))
   (local.get $out))
 "#),
-    ("$str_sub", &["$u_piece"], r#"
+    ("$str_is", &[], r#"
+;; Whether $s is the one code unit $c.
+(func $str_is (param $s (ref null $S)) (param $c i32) (result i32)
+  (if (i32.ne (struct.get $S 0 (local.get $s)) (i32.const 1)) (then (return (i32.const 0))))
+  (i32.eq (array.get_u $U (call $str_flat (local.get $s)) (i32.const 0)) (local.get $c)))
+"#),
+    ("$char", &[], r#"
+;; The string of code unit $c, which is below 128. Each thread makes it once.
+(global $chars (mut (ref null $SS)) (ref.null none))
+(func $char (param $c i32) (result (ref null $S))
+  (local $s (ref null $S))
+  (if (ref.is_null (global.get $chars)) (then (global.set $chars (array.new_default $SS (i32.const 128)))))
+  (local.set $s (array.get $SS (global.get $chars) (local.get $c)))
+  (if (ref.is_null (local.get $s))
+    (then
+      (local.set $s (struct.new $S (i32.const 1) (array.new $U (local.get $c) (i32.const 1)) (ref.null none) (ref.null none)))
+      (array.set $SS (global.get $chars) (local.get $c) (local.get $s))))
+  (local.get $s))
+"#),
+    ("$str_sub", &["$u_piece", "$char"], r#"
 ;; A string of the code units [$a, $b) of $s; 0 <= $a <= $b <= its length.
 (func $str_sub (param $s (ref null $S)) (param $a i32) (param $b i32) (result (ref null $S))
-  (local $n i32)
+  (local $n i32) (local $c i32)
   (local.set $n (i32.sub (local.get $b) (local.get $a)))
   (if (i32.eq (local.get $n) (struct.get $S 0 (local.get $s))) (then (return (local.get $s))))
+  (if (i32.eq (local.get $n) (i32.const 1))
+    (then
+      (local.set $c (array.get_u $U (call $str_flat (local.get $s)) (local.get $a)))
+      (if (i32.lt_u (local.get $c) (i32.const 128)) (then (return (call $char (local.get $c)))))))
   (struct.new $S (local.get $n) (call $u_piece (call $str_flat (local.get $s)) (local.get $a) (local.get $n)) (ref.null none) (ref.null none)))
 "#),
     ("$str_next", &[], r#"

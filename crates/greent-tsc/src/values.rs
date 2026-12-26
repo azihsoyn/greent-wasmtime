@@ -111,6 +111,10 @@ impl<'a> Compiler<'a> {
             }
             Ty::Null | Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_) if null => func.emit("ref.is_null"),
             Ty::Undef if undef => func.emit("drop\ni32.const 1"),
+            Ty::Str if undef && !self.in_javascript => {
+                self.char_reads.set((self.char_reads.get().0, true));
+                func.emit(if self.spec.no_char { "global.get $no_char\nref.eq" } else { "drop\ni32.const 0" });
+            }
             Ty::Opt if undef => func.emit("i64.reinterpret_f64\ni64.const 0x7ff8000000000001\ni64.eq"),
             _ => func.emit("drop\ni32.const 0"),
         }

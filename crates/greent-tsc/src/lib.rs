@@ -297,6 +297,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             new_instances: RefCell::new(Vec::new()),
             with_null: HashSet::new(),
             null_goes: RefCell::new(Vec::new()),
+            char_reads: Cell::default(),
             nullable: RefCell::default(),
             new_merged: RefCell::new(Vec::new()),
             evolving: HashMap::new(),
@@ -356,6 +357,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             spec.library = c.spec.library;
             continue;
         }
+        c.spec.no_char |= c.char_reads.get() == (true, true);
         if c.spec.holes {
             c.spec.nullable.extend(c.nullable.take());
         }
@@ -471,6 +473,10 @@ struct Spec {
     /// Whether TypeScript code stores in arrays at any index: elements before
     /// it can be missing (`Compiler::element_store`).
     holes: bool,
+    /// Whether a `string` can be a character past the end of another one, which
+    /// the program tests for: `peek() { return s[i]; }` and `peek() ===
+    /// undefined`. It is an empty string of its own, `$no_char`.
+    no_char: bool,
     /// With `holes`, the object, array and function types that the program
     /// joins with `null`, which have the same `Ty` without it.
     nullable: BTreeSet<String>,
@@ -585,6 +591,9 @@ struct Compiler<'a> {
     /// the types that values of them turned out to go to (`null_fits`).
     with_null: HashSet<usize>,
     null_goes: RefCell<Vec<(String, TyKey)>>,
+    /// For `Spec::no_char`: whether TypeScript code reads `s[i]` without a
+    /// test, and whether it tests a `string` for `undefined`.
+    char_reads: Cell<(bool, bool)>,
     /// For `Spec::nullable`.
     nullable: RefCell<BTreeSet<String>>,
     /// Object types that have to be one, for `Spec::merged`.
@@ -1178,6 +1187,9 @@ impl<'a> Compiler<'a> {
             // Before the globals that start with it; imports come first.
             out.insert_str(RUNTIME.len(), "(global $undef (ref $Und) (struct.new $Und))\n");
         }
+        if out.contains("$no_char") {
+            out.insert_str(RUNTIME.len(), NO_CHAR);
+        }
         system::add(&mut out);
         if out.contains("call $rt_sleep") {
             out.insert_str(0, promises::SLEEP_IMPORT);
@@ -1601,6 +1613,18 @@ impl<'a> Compiler<'a> {
             // `[f()]`, where `f` gives nothing.
             func.emit(self.undefined_of(want));
             return Ok(());
+        }
+        if let (Ty::Union(_), Ty::Str, false) = (want, got, self.in_javascript) {
+            if self.takes_undefined(want) {
+                if !self.is_unknown(want) {
+                    self.char_reads.set((self.char_reads.get().0, true));
+                }
+                if self.spec.no_char && !func.name.starts_with("__") {
+                    let t = func.temp(Ty::Str);
+                    func.emit(&format!("local.tee {t}\nglobal.get $no_char\nref.eq\nif (result eqref)\nglobal.get $undef\nelse\nlocal.get {t}\nend"));
+                    return Ok(());
+                }
+            }
         }
         match (want, got) {
             (Ty::Opt, Ty::Opt) | (Ty::Num, Ty::Opt) => return Ok(()),
@@ -3615,8 +3639,17 @@ impl<'a> Compiler<'a> {
             return Ok(Ty::Bool);
         }
         if (l, r) == (Ty::Str, Ty::Str) && matches!(b.op, B::EqEqEq | B::EqEq | B::NotEqEq | B::NotEq) {
-            func.code.push_str(&code);
-            func.emit("call $str_eq");
+            match Self::const_string(&b.right).as_deref() {
+                // `c === "("`
+                Some([unit]) => {
+                    self.use_str_fn("$str_is");
+                    func.emit(&format!("i32.const {unit}\ncall $str_is"));
+                }
+                _ => {
+                    func.code.push_str(&code);
+                    func.emit("call $str_eq");
+                }
+            }
             if matches!(b.op, B::NotEqEq | B::NotEq) {
                 func.emit("i32.eqz");
             }
@@ -4157,6 +4190,9 @@ fn strip(e: &ast::Expr) -> &ast::Expr {
         e => e,
     }
 }
+
+/// See `Spec::no_char`.
+const NO_CHAR: &str = "(global $no_char (ref $S) (struct.new $S (i32.const 0) (array.new_default $U (i32.const 0)) (ref.null none) (ref.null none)))\n";
 
 /// The most literals that one with spreads becomes.
 const MOST_COPIES: usize = 512;

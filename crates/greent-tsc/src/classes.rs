@@ -1594,6 +1594,13 @@ impl<'a> Compiler<'a> {
                 self.call_str_fn(func, "$str_char_at");
                 // Past the end that is "", where JavaScript has undefined.
                 if !matches!(missing, Missing::Undefined | Missing::True | Missing::Flag) || func.name.starts_with("__") {
+                    if missing == Missing::Trap && !self.in_javascript && !(self.at)(m.span).starts_with("library.ts:") {
+                        self.char_reads.set((true, self.char_reads.get().1));
+                        if self.spec.no_char {
+                            let at = func.temp(Ty::Str);
+                            func.emit(&format!("local.tee {at}\nstruct.get $S 0\ni32.eqz\nif (result (ref null $S))\nglobal.get $no_char\nelse\nlocal.get {at}\nend"));
+                        }
+                    }
                     return Ok(Ty::Str);
                 }
                 let at = func.temp(Ty::Str);
