@@ -1649,3 +1649,11 @@ fn js_forms_2_match_node() {
 fn js_forms_3_match_node() {
     run_file("js-forms-3", "js");
 }
+
+/// Threads that use the same objects as keys for the first time at once, and
+/// `Symbol.for` on several threads.
+#[test]
+fn threads_agree_on_keys_and_symbols() {
+    run("thread-identity");
+    run_file("js-thread-symbols", "mjs");
+}

@@ -1217,6 +1217,10 @@ impl Joiner<'_> {
         if wanted.contains("__symbolsOf") {
             library_text = library_text.replace("//%e ", "");
         }
+        // Threads of `go` have the same symbols.
+        if wanted.contains("__go") {
+            library_text = library_text.replace("//%o ", "");
+        }
         if props.0.contains("toJSON") {
             library_text = library_text.replace("//%j ", "");
         }

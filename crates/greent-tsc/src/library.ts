@@ -5874,27 +5874,34 @@ class __Symbol {
   valueOf(): __Symbol { return this; }
 }
 let __symbolCount = 0;
-const __symbolsFor: Map<string, __Symbol> = new Map<string, __Symbol>();
+const __sharedStateOfSymbols: Map<string, __Symbol> = new Map<string, __Symbol>();
 function __symbol(description: unknown, key?: string): __Symbol {
   // Two threads can read the same count.
   const s = new __Symbol(key ?? "@@:" + ++__symbolCount + "." + Math.random(), description === undefined ? undefined : __text(description));
-  //%e __symbolsMade.set(s.__key, s);
+  //%o __lock(220);
+  //%e __sharedStateOfMade.set(s.__key, s);
+  //%o __unlock(220);
   return s;
 }
 // The one symbol with this key.
 function __symbolAt(key: string, description: string): __Symbol {
-  const old = __symbolsFor.get(key);
-  if (old !== undefined) return old;
-  const s = new __Symbol(key, description);
-  __symbolsFor.set(key, s);
+  //%o __lock(220);
+  let s = __sharedStateOfSymbols.get(key);
+  if (s === undefined) {
+    s = new __Symbol(key, description);
+    __sharedStateOfSymbols.set(key, s);
+  }
+  //%o __unlock(220);
   return s;
 }
 function __symbolFor(name: unknown): __Symbol { return __symbolAt("@@:for:" + __text(name), __text(name)); }
 function __symbolKeyFor(s: __Symbol): string | undefined { return s.__key.startsWith("@@:for:") ? s.description : undefined; }
 //%e // The symbols of a program that asks for those of an object.
-//%e const __symbolsMade: Map<string, __Symbol> = new Map<string, __Symbol>();
+//%e const __sharedStateOfMade: Map<string, __Symbol> = new Map<string, __Symbol>();
 function __symbolNamed(key: string): __Symbol {
-  //%e const made = __symbolsMade.get(key);
+  //%o __lock(220);
+  //%e const made = __sharedStateOfMade.get(key);
+  //%o __unlock(220);
   //%e if (made !== undefined) return made;
   return new __Symbol(key, undefined);
 }
