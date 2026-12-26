@@ -1,0 +1,149 @@
+diff --git a/src/component.rs b/src/component.rs
+index f8785d82..36d00e6f 100644
+--- a/src/component.rs
++++ b/src/component.rs
+@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
+ use std::sync::{Arc, OnceLock, Weak};
+ use std::time::Duration;
+ use greent_wasmtime::runtime::{GcGate, SafepointPatcher, gated_blocking, gated_task};
+-use wasmtime::component::{Component, Linker, ResourceTable, SharedThread, SharedThreadSpawner};
++use wasmtime::component::{Linker, ResourceTable, SharedThread, SharedThreadSpawner};
+ use greent_wasmtime::executor::Executor;
+ use greent_wasmtime::parker::{Parker, WaiterHandle};
+ use wasmtime::{Config, Engine, Store, UpdateDeadline};
+@@ -107,7 +107,12 @@ fn run_with(bytes: &[u8], args: &ComponentArgs, parallel: bool) -> wasmtime::Res
+         Ok(engine) => engine,
+         Err(e) => return refused(e),
+     };
+-    let component = match Component::new(&engine, bytes) {
++    // As for modules (docs/08). Threads' stacks, cooperative ones' too, are far
++    // apart in the memory and mostly untouched, so huge pages would cost each
++    // thread a lot.
++    let dense = std::env::var("GREENT_DENSE_MEMORIES").map_or(true, |v| v != "false");
++    engine.set_dense_memories(dense && !makes_threads(bytes));
++    let component = match greent_wasmtime::embed::component(&engine, bytes) {
+         Ok(component) => component,
+         Err(e) => return refused(e),
+     };
+@@ -220,14 +225,30 @@ fn run_with(bytes: &[u8], args: &ComponentArgs, parallel: bool) -> wasmtime::Res
+ 
+ /// Whether the component (or one nested in it) has a `shared` spawn.
+ fn has_shared_spawns(bytes: &[u8]) -> bool {
++    has_canonical(bytes, |f| {
++        matches!(
++            f,
++            CanonicalFunction::ThreadSpawnRef { shared: true, .. }
++                | CanonicalFunction::ThreadSpawnIndirect { shared: true, .. }
++        )
++    })
++}
++
++/// Whether the component (or one nested in it) can make threads of any kind.
++fn makes_threads(bytes: &[u8]) -> bool {
++    has_canonical(bytes, |f| {
++        matches!(
++            f,
++            CanonicalFunction::ThreadSpawnRef { .. }
++                | CanonicalFunction::ThreadSpawnIndirect { .. }
++                | CanonicalFunction::ThreadNewIndirect { .. }
++        )
++    })
++}
++
++fn has_canonical(bytes: &[u8], is: impl Fn(CanonicalFunction) -> bool) -> bool {
+     Parser::new(0).parse_all(bytes).any(|payload| match payload {
+-        Ok(Payload::ComponentCanonicalSection(section)) => section.into_iter().any(|f| {
+-            matches!(
+-                f,
+-                Ok(CanonicalFunction::ThreadSpawnRef { shared: true, .. }
+-                    | CanonicalFunction::ThreadSpawnIndirect { shared: true, .. })
+-            )
+-        }),
++        Ok(Payload::ComponentCanonicalSection(section)) => section.into_iter().any(|f| f.is_ok_and(&is)),
+         _ => false,
+     })
+ }
+diff --git a/src/embed.rs b/src/embed.rs
+index f0c624a8..3606e06c 100644
+--- a/src/embed.rs
++++ b/src/embed.rs
+@@ -645,14 +645,18 @@ impl CachedModule {
+         let Ok(code) = module.serialize() else { return };
+         let mut meta = Vec::new();
+         analysis.write(&mut meta);
++        self.write(&meta, &self.code(module.engine()), &code);
++    }
++
++    fn write(&self, analysis: &[u8], path: &std::path::Path, code: &[u8]) {
+         let write = |path: &std::path::Path, bytes: &[u8]| {
+             // Another process may read the file meanwhile: rename a whole one in.
+             let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+             std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path))
+         };
+         let _ = std::fs::create_dir_all(&self.dir)
+-            .and_then(|()| write(&self.analysis(), &meta))
+-            .and_then(|()| write(&self.code(module.engine()), &code));
++            .and_then(|()| write(&self.analysis(), analysis))
++            .and_then(|()| write(path, code));
+         self.trim();
+     }
+ 
+@@ -663,6 +667,36 @@ impl CachedModule {
+     }
+ }
+ 
++/// `Component::new`, with greent's cache of compiled code as modules have
++/// (`GREENT_CACHE=false` turns it off).
++#[cfg(feature = "components")]
++pub fn component(engine: &Engine, bytes: &[u8]) -> wasmtime::Result<wasmtime::component::Component> {
++    use wasmtime::component::Component;
++    #[cfg(feature = "cache")]
++    if env_flag("GREENT_CACHE", true)?
++        && let Some(cached) = CachedModule::find(bytes, false)
++    {
++        let path = cached.code(engine);
++        // SAFETY: as in `CachedModule::load`. A component's bytes are never a
++        // module's, so the key is not either.
++        if let Ok(component) = unsafe { Component::deserialize_file(engine, &path) } {
++            // As in `load`, the time of the last use. A component has no
++            // analysis: the file is empty.
++            let _ = std::fs::File::options()
++                .write(true)
++                .open(cached.analysis())
++                .and_then(|f| f.set_modified(std::time::SystemTime::now()));
++            return Ok(component);
++        }
++        let component = Component::new(engine, bytes)?;
++        if let Ok(code) = component.serialize() {
++            cached.write(&[], &path, &code);
++        }
++        return Ok(component);
++    }
++    Component::new(engine, bytes)
++}
++
+ #[cfg(feature = "cache")]
+ fn trim_cache(dir: &std::path::Path, limit: u64) {
+     let Ok(entries) = std::fs::read_dir(dir) else { return };
+diff --git a/src/serve.rs b/src/serve.rs
+index e33db52c..73e315a5 100644
+--- a/src/serve.rs
++++ b/src/serve.rs
+@@ -14,7 +14,7 @@ use http_body_util::{BodyExt, Full};
+ use greent_wasmtime::executor::Executor;
+ use hyper_util::rt::TokioIo;
+ use hyper_util::server::conn::auto;
+-use wasmtime::component::{Component, Linker, ResourceTable, TaskGroupId};
++use wasmtime::component::{Linker, ResourceTable, TaskGroupId};
+ use hyper::header::{HeaderName, HeaderValue};
+ use tokio::sync::{Semaphore, mpsc, watch};
+ use wasmtime::{Config, Engine, Store, StoreContextMut, StoreLimits, StoreLimitsBuilder};
+@@ -484,7 +484,7 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
+     config.epoch_interruption(preempt || yield_for_timeouts).async_preemption(async_preemption);
+     greent_wasmtime::cpu::Cpu::from_env()?.configure(&mut config);
+     let engine = Engine::new(&config)?;
+-    let component = Component::new(&engine, bytes)?;
++    let component = greent_wasmtime::embed::component(&engine, bytes)?;
+     #[cfg(unix)]
+     if async_preemption {
+         let text = component.text().as_ptr() as usize;

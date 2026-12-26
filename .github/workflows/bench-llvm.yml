@@ -52,13 +52,13 @@ jobs:
           rustup default "$RUST_TOOLCHAIN"
           cd greent
           git submodule update --init --depth 1 vendor/wasmtime-src
-          git apply "$GITHUB_WORKSPACE/exp/dense-component.patch"
+          git apply "$GITHUB_WORKSPACE/exp/component-cache.patch"
           cargo build --release --locked
           rustc -O --target wasm32-wasip2 ../exp/mem/mem.rs -o "$RUNNER_TEMP/mem.wasm"
 
       - name: Measure
         shell: bash
-        run: python3 exp/mem/component.py "$PWD/greent/target/release/greent" "$RUNNER_TEMP/mem.wasm" | tee -a "$GITHUB_STEP_SUMMARY"
+        run: python3 exp/mem/start.py "$PWD/greent/target/release/greent" "$RUNNER_TEMP/mem.wasm" | tee -a "$GITHUB_STEP_SUMMARY"
 
   probe:
     if: inputs.mode == 'profile'
