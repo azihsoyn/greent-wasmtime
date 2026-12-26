@@ -412,7 +412,7 @@ impl Joiner<'_> {
             self.lifted.borrow_mut().extend(super::nested::lift(&mut module, javascript));
             module.visit_mut_with(&mut *self.bigints.borrow_mut());
             super::intl::rewrite(&mut module);
-            super::symbols::rewrite(&mut module, javascript).or_else(|(span, why)| self.err(span, why))?;
+            super::symbols::rewrite(&mut module).or_else(|(span, why)| self.err(span, why))?;
         }
         if javascript {
             module.visit_mut_with(&mut super::nested::Members);
@@ -1318,6 +1318,7 @@ impl Joiner<'_> {
         if ["EventTarget", "Event", "AbortController", "AbortSignal"].iter().any(|n| wanted.contains(*n)) {
             library_text += include_str!("events.ts");
         }
+        library_text = super::primitives::typed(library_text, &body);
         let mut with_fields = super::function_props::WithFields(false);
         body.iter().for_each(|i| i.visit_with(&mut with_fields));
         if with_fields.0 {

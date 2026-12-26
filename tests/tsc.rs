@@ -1878,3 +1878,10 @@ fn js_library_classes_match_node() {
 fn ts_field_order_matches_node() {
     run("ts-field-order");
 }
+
+/// `Symbol.toPrimitive`, `Symbol.toStringTag`, `valueOf` and calls through
+/// prototypes in typed code.
+#[test]
+fn ts_symbol_methods_match_node() {
+    run("ts-symbol-methods");
+}

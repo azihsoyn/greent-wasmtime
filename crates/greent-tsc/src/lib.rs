@@ -276,6 +276,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) 
             views: false,
             copies: false,
             quick_json: false,
+            primitives: false,
             in_javascript: false,
             javascript: needs.javascript.clone(),
             own: needs.own.clone(),
@@ -509,6 +510,8 @@ struct Compiler<'a> {
     copies: bool,
     /// Whether `$j_start` is called (`json.rs`).
     quick_json: bool,
+    /// Whether `$v_primitive` or `$v_tag` is called.
+    primitives: bool,
     /// Where the files of JavaScript are, and whether what is being compiled
     /// is in one.
     javascript: Vec<Span>,
@@ -2668,7 +2671,7 @@ impl<'a> Compiler<'a> {
                 if let Some(ty) = self.big_unary(func, u.span, ty, false)? {
                     return Ok(ty);
                 }
-                if ty == Ty::Str || self.is_unknown(ty) || self.loose_arrays(func) && ty.is_ref() {
+                if matches!(ty, Ty::Str | Ty::Obj(_)) || self.is_unknown(ty) || self.loose_arrays(func) && ty.is_ref() {
                     ty = self.to_number(func, u.arg.span(), ty)?;
                 }
                 self.check(u.arg.span(), Ty::Num, ty)?;
@@ -3188,6 +3191,25 @@ impl<'a> Compiler<'a> {
         if matches!(b.op, B::Lt | B::LtEq | B::Gt | B::GtEq) {
             l = self.date_time(l, &mut func.code);
             r = self.date_time(r, &mut code);
+            if !self.loose_arrays(func) {
+                let of_left = self.primitive(func, b.left.span(), l, "number")?;
+                let said = of_left.is_some();
+                l = of_left.unwrap_or(l);
+                let before = std::mem::replace(&mut func.code, code);
+                let of_right = self.primitive(func, b.right.span(), r, "number")?;
+                r = of_right.unwrap_or(r);
+                // Two strings or not is only known when it runs.
+                let mixed = matches!(l, Ty::Union(_)) || matches!(r, Ty::Union(_));
+                if (said || of_right.is_some()) && mixed {
+                    let unknown = self.unknown();
+                    self.coerce(func, b.right.span(), unknown, r)?;
+                    let right = std::mem::replace(&mut func.code, before);
+                    self.coerce(func, b.left.span(), unknown, l)?;
+                    (l, r, code) = (unknown, unknown, right);
+                } else {
+                    code = std::mem::replace(&mut func.code, before);
+                }
+            }
         }
         if (l, r) == (Ty::Str, Ty::Str) && matches!(b.op, B::Lt | B::LtEq | B::Gt | B::GtEq) {
             func.code.push_str(&code);

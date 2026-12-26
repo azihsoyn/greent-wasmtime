@@ -103,9 +103,9 @@ impl Compiler<'_> {
 
     /// `a + b` with string `a` or `b`; the other is turned into a string.
     pub(super) fn string_add(&mut self, func: &mut Func, span: Span, l: Ty, r: Ty, code: String) -> R<Ty> {
-        self.to_string(func, span, l)?;
+        self.added_text(func, span, l)?;
         func.code.push_str(&code);
-        self.to_string(func, span, r)?;
+        self.added_text(func, span, r)?;
         func.emit("call $str_cat");
         Ok(Ty::Str)
     }
@@ -115,8 +115,54 @@ impl Compiler<'_> {
         self.loose_arrays(func) && self.decls.contains_key(super::primitives::PRIMITIVE)
     }
 
+    /// The text of a side of `+`, which asks an object for its `valueOf()`
+    /// before its `toString()`.
+    fn added_text(&mut self, func: &mut Func, span: Span, ty: Ty) -> R<()> {
+        if self.is_unknown(ty) && self.decls.contains_key(super::primitives::PRIMITIVE) {
+            return self.library_call(func, span, "__textOf", ty, Vec::new(), None).map(|_| ());
+        }
+        let ty = self.primitive(func, span, ty, "default")?.unwrap_or(ty);
+        self.to_string(func, span, ty)
+    }
+
+    /// What the object on the stack says that it is as a primitive value, with
+    /// `[Symbol.toPrimitive](how)`, or with `valueOf()` where no string is
+    /// asked for. `None`, with the object still there, if it has neither.
+    pub(super) fn primitive(&mut self, func: &mut Func, span: Span, ty: Ty, how: &str) -> R<Option<Ty>> {
+        let Ty::Obj(c) = ty else { return Ok(None) };
+        // Dates and bigints have their own ways.
+        if self.is_bigint(ty) || self.library_class(ty, "Date").is_some() {
+            return Ok(None);
+        }
+        let method = |name: &str| match self.classes[c].methods.get(name) {
+            Some((sig, _)) => Some(sig.params.len()),
+            None => match self.field(c, name) {
+                Some((_, Ty::Fn(f))) => Some(self.fn_types.borrow()[f].params.len()),
+                _ => None,
+            },
+        };
+        let (name, args) = if let Some(n) = method(super::primitives::TO_PRIMITIVE) {
+            let how = super::records::arg(super::records::text(how, span));
+            (super::primitives::TO_PRIMITIVE, if n == 0 { Vec::new() } else { vec![how] })
+        } else if how != "string" && method("valueOf") == Some(0) {
+            ("valueOf", Vec::new())
+        } else {
+            return Ok(None);
+        };
+        let got = self.accessor(func, span, ty, name, args)?;
+        if matches!(got, Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_) | Ty::Void) {
+            return self.err(span, format!("{} has to say what it is as a string, a number or the like", self.tn(ty)));
+        }
+        Ok(Some(got))
+    }
+
     /// Turns the value of type `ty` on the stack into a string, as `String(v)`.
     pub(super) fn to_string(&mut self, func: &mut Func, span: Span, ty: Ty) -> R<()> {
+        if !self.loose_arrays(func) {
+            if let Some(got) = self.primitive(func, span, ty, "string")? {
+                return self.to_string(func, span, got);
+            }
+        }
         match ty {
             // It can have more to say than its `toString`.
             Ty::Obj(_) | Ty::Union(_) if self.has_primitives(func) => {

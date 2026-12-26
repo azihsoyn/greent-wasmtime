@@ -92,6 +92,10 @@ impl<'a> Compiler<'a> {
             "__plainList" => ("$v_plain", { let any = self.unknown(); self.array(any) }),
             // What its own `toString()` gives, or null.
             "__ownText" => ("$v_text", self.unknown()),
+            // What it says that it is as a primitive value, or itself.
+            "__ownPrimitive" => ("$v_primitive", self.unknown()),
+            // Its `[Symbol.toStringTag]`, or null.
+            "__ownTag" => ("$v_tag", self.unknown()),
             // What its `toJSON()` gives, or itself.
             "__ownJson" => ("$v_json", self.unknown()),
             // Writes the text of it, if that takes no code of the program.
@@ -127,6 +131,7 @@ impl<'a> Compiler<'a> {
             self.spec.array_ids = true;
         }
         self.quick_json |= name == "__jsonQuick";
+        self.primitives |= matches!(name, "__ownPrimitive" | "__ownTag");
         self.views = true;
         func.emit(&format!("call {f}"));
         if ret == Ty::Int {
@@ -428,6 +433,10 @@ impl<'a> Compiler<'a> {
         });
         out.push_str("))\n(ref.null none))\n");
 
+        if self.primitives {
+            self.primitive_funcs(&mut out, count, id);
+        }
+
         for (f, method) in [("$v_json", "toJSON"), ("$v_items", "__items")] {
             let of = |c: usize| self.classes[c].methods.get(method).filter(|(sig, _)| sig.params.is_empty() && sig.ret != Ty::Void);
             let _ = writeln!(out, "(func {f} (param $v eqref) (result eqref)\n(local $id i32)");
@@ -455,6 +464,57 @@ impl<'a> Compiler<'a> {
     }
 
     /// What `structuredClone` is made of.
+    /// `$v_primitive` and `$v_tag`, for typed code; see `primitives.rs`.
+    fn primitive_funcs(&mut self, out: &mut String, count: usize, id: &str) {
+        use super::primitives::{HINTS, TAG, TO_PRIMITIVE};
+        // The method or function `name` of class `c`, given `$v` and `arg`.
+        let call = |this: &Self, c: usize, name: &str, arg: &str| -> Option<String> {
+            let n = this.cname(c);
+            let (code, sig) = if let Some((sig, d)) = this.classes[c].methods.get(name) {
+                let given = if sig.params.is_empty() { "" } else { arg };
+                (format!("(call $m_{}_{name} (ref.cast (ref ${}) (local.get $v)) {given})", this.classes[*d].name, this.cname(*d)), sig.clone())
+            } else {
+                let Some((i, Ty::Fn(f))) = this.field(c, name) else { return None };
+                let sig = this.sig_of(f);
+                let given = if sig.params.is_empty() { "" } else { arg };
+                let own = format!("(local.set $f (struct.get ${n} {i} (ref.cast (ref ${n}) (local.get $v))))");
+                let function = "(if (result eqref) (ref.is_null (local.get $f)) (then (local.get $v)) (else ";
+                (format!("{own}\n{function}(call_indirect $fns (type $FT{f}) (local.get $f) {given} (struct.get $CL 0 (local.get $f)))"), sig)
+            };
+            let fits = sig.ret != Ty::Void && sig.params.iter().all(|p| *p == Ty::Str) && sig.params.len() <= !arg.is_empty() as usize;
+            let to = unions::to_union_code(sig.ret).replace('\n', " ");
+            let end = if code.contains("(else ") { "))" } else { "" };
+            fits.then(|| if end.is_empty() { format!("(return {code} {to})") } else { format!("{code} {to}{end}\nreturn") })
+        };
+        let how = HINTS.map(|h| self.lit_index(h.encode_utf16().collect()));
+        let closure = if self.has_closures() { "(local $f (ref null $CL))" } else { "" };
+        let _ = writeln!(out, "(func $v_how (param $how i32) (result (ref null $S))\n(if (i32.eqz (local.get $how)) (then (return (call $lit{}))))\n(if (result (ref null $S)) (i32.eq (local.get $how) (i32.const 1)) (then (call $lit{})) (else (call $lit{}))))", how[0], how[1], how[2]);
+        let _ = writeln!(out, "(func $v_primitive (param $v eqref) (param $how i32) (result eqref)\n(local $id i32) {closure}");
+        out.push_str(id);
+        out.push_str(OBJECT);
+        Self::by_number(out, count, "(local.get $id)", &mut |c| {
+            // Dates and the library's others have their own ways.
+            if self.classes[c].name.starts_with("__") || self.library_class(Ty::Obj(c), "Date").is_some() {
+                return String::new();
+            }
+            let given = call(self, c, TO_PRIMITIVE, "(call $v_how (local.get $how))");
+            given.or_else(|| call(self, c, "valueOf", "").map(|v| format!("(if (i32.ne (local.get $how) (i32.const 1)) (then {v}))"))).unwrap_or_default()
+        });
+        out.push_str("))\n(local.get $v))\n");
+        let _ = writeln!(out, "(func $v_tag (param $v eqref) (result eqref)\n(local $id i32) {closure}");
+        out.push_str(id);
+        out.push_str(OBJECT);
+        let getter = format!("get.{TAG}");
+        Self::by_number(out, count, "(local.get $id)", &mut |c| match self.field(c, TAG) {
+            Some((i, t)) if !matches!(t, Ty::Fn(_)) => {
+                let (n, to) = (self.cname(c), unions::to_union_code(t).replace('\n', " "));
+                format!("(return (struct.get ${n} {i} (ref.cast (ref ${n}) (local.get $v))) {to})")
+            }
+            _ => call(self, c, &getter, "").unwrap_or_default(),
+        });
+        out.push_str("))\n(ref.null none))\n");
+    }
+
     fn copy_funcs(&self, out: &mut String, arrays: &[(usize, bool)], id: &str) {
         let count = self.classes.len();
         // Strings and numbers never change, and functions cannot be copied.
