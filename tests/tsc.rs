@@ -549,6 +549,12 @@ fn js_mixins_match_node() {
     run_file("js-mixins", "js");
 }
 
+/// `valueOf`, `toString` and `Symbol.toPrimitive`.
+#[test]
+fn js_primitives_match_node() {
+    run_file("js-primitives", "js");
+}
+
 /// Classes as values.
 #[test]
 fn js_class_values_match_node() {

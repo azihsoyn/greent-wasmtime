@@ -229,7 +229,7 @@ impl Joiner<'_> {
         if name != "library.ts" && !name.starts_with("node:") {
             module.visit_with(&mut *self.functions.borrow_mut());
             self.lifted.borrow_mut().extend(super::nested::lift(&mut module, javascript));
-            super::symbols::rewrite(&mut module).or_else(|(span, why)| self.err(span, why))?;
+            super::symbols::rewrite(&mut module, javascript).or_else(|(span, why)| self.err(span, why))?;
         }
         if javascript {
             // Its types come from the whole program (`finish`).
@@ -739,6 +739,15 @@ impl Joiner<'_> {
                 let cases: String = methods.iter().enumerate().map(case).collect();
                 let none = "function __methodNamed(x: any, key: string): unknown {";
                 library_text = library_text.replacen(none, &format!("{none} const of: any = x; switch (key) {{{cases} }}"), 1);
+            }
+            let primitives = super::primitives::defined(&scripts);
+            if !primitives.is_empty() {
+                let known = methods.iter().position(|m| m == super::primitives::TO_PRIMITIVE);
+                let at = known.unwrap_or_else(|| {
+                    methods.push(super::primitives::TO_PRIMITIVE.into());
+                    methods.len() - 1
+                });
+                library_text = super::primitives::library(&library_text, &primitives, &format!("{NAMED}{at}"));
             }
             let mut names = Idents::default();
             scripts.iter().for_each(|s| s.visit_with(&mut names));

@@ -168,6 +168,13 @@ pub(super) fn infer(files: &[Vec<ast::Stmt>], outside: Option<&HashSet<String>>)
         let Some(p) = i.classes[c].parent.clone() else { continue };
         i.classes[c].foreign |= !i.class_named.contains_key(&p);
     }
+    // The library calls these.
+    if !super::primitives::defined(files).is_empty() {
+        for name in ["valueOf", "toString", super::primitives::TO_PRIMITIVE] {
+            let fns = i.classes.iter().filter_map(|c| c.methods.get(name)).copied().collect();
+            i.escape(&Set { fns, ..Set::default() });
+        }
+    }
     loop {
         i.changed = false;
         i.scopes.push(HashMap::new());
