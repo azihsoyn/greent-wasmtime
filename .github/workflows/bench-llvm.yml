@@ -71,8 +71,8 @@ jobs:
       fail-fast: false
       matrix:
         # Several runners, as the x86_64 ones have different CPUs.
-        os: [ubuntu-24.04, ubuntu-24.04-arm]
-        n: [1, 2, 3]
+        os: [ubuntu-24.04]
+        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     env:
@@ -83,7 +83,8 @@ jobs:
       - id: cpu
         run: |
           lscpu | grep 'Model name'
-          echo "v3=true" >> "$GITHUB_OUTPUT"
+          # Only the CPU with the widest gap in richards.
+          if lscpu | grep -q '9V45'; then echo "v3=true" >> "$GITHUB_OUTPUT"; fi
 
       - name: Install Rust
         if: steps.cpu.outputs.v3 == 'true'
@@ -131,6 +132,8 @@ jobs:
           lscpu | grep 'Model name' | tee "$RUNNER_TEMP/prof/cpu.txt"
           PROGRAM=richards/benchmark.wasm python3 exp/wasmer/probe.py
           PROGRAM=richards/benchmark.wasm taskset -c 1 python3 exp/wasmer/funcs.py | tee "$RUNNER_TEMP/prof/gcc.log"
+          PROGRAM=richards/benchmark.wasm WITH_WASMER=1 taskset -c 1 python3 exp/wasmer/counters.py | tee -a "$RUNNER_TEMP/prof/gcc.log"
+          PROGRAM=cm-online-stats/cm-online-stats.wasm taskset -c 1 python3 exp/wasmer/counters.py | tee -a "$RUNNER_TEMP/prof/gcc.log"
 
       - if: steps.cpu.outputs.v3 == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
