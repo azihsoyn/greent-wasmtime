@@ -1,11 +1,11 @@
-import { strings, writeAll } from "greent:sys";
+import { strings, writeAll, writeText } from "greent:sys";
 
 export class WriteStream {
   fd: number;
   isTTY: boolean = false;
   constructor(fd: number) { this.fd = fd; }
   write(data: string | Uint8Array): boolean {
-    if (typeof data === "string") writeAll(this.fd, __bytes(data), __size8(data), "");
+    if (typeof data === "string") writeText(this.fd, data);
     else writeAll(this.fd, __raw(data), data.length, "");
     return true;
   }

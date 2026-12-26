@@ -14,7 +14,7 @@
 //! the `case` or the `catch` that has it, and is there. The number is in
 //! `$rs`, and 0 once the place is reached.
 //!
-//! An async function makes a promise of class `__Async` in the same way, and
+//! An async function makes a promise in the same way, and
 //! `await x` is `%p.__wait(x)` and a `__suspend()`: the closure is called again
 //! by a job when `x` is settled.
 
@@ -35,6 +35,7 @@ pub(super) struct Finds {
     yields: bool,
     suspends: usize,
     returns: bool,
+    tries: bool,
 }
 
 impl Visit for Finds {
@@ -48,6 +49,11 @@ impl Visit for Finds {
 
     fn visit_await_expr(&mut self, _: &ast::AwaitExpr) {
         self.yields = true;
+    }
+
+    fn visit_try_stmt(&mut self, t: &ast::TryStmt) {
+        self.tries = true;
+        t.visit_children_with(self);
     }
 
     fn visit_return_stmt(&mut self, r: &ast::ReturnStmt) {
@@ -151,7 +157,13 @@ struct Body<'p> {
     result: Option<String>,
     /// Whether it can `await`.
     waits: bool,
+    /// Whether it is that of an async function without `await`, which needs
+    /// no closure: it settles the promise and returns it.
+    direct: bool,
 }
+
+/// Makes the promise of an async function.
+const ASYNC: &str = "__async_new";
 
 /// The type arguments of `Promise<T>` and the like.
 fn type_args(ret: Option<&ast::TsType>, names: &[&str]) -> Vec<Box<ast::TsType>> {
@@ -182,13 +194,40 @@ impl Rewrite {
         let ty = given.unwrap_or_else(|| Box::new(named_type(&guess, Vec::new(), span)));
         let ended = super::returns::ends(&stmts);
         let mut out = Vec::new();
-        let mut body = Body { pass: self, me: me.clone(), item: None, result, waits: true };
+        let mut has = Finds::default();
+        stmts.iter().for_each(|s| s.visit_with(&mut has));
+        // A `finally` can still change what it returns.
+        let direct = !has.yields && !has.tries;
+        let mut body = Body { pass: self, me: me.clone(), item: None, result, waits: true, direct };
         body.stmts(stmts, &mut out);
-        if let (Some(name), false) = (&body.result, ended) {
-            out.push(effect(body.learned(name, ident("undefined", span), span)));
+        if !ended {
+            let mut v = ident("undefined", span);
+            if let Some(name) = &body.result {
+                v = body.learned(name, v, span);
+            }
+            if direct {
+                v = method(&me, "__resolve", vec![v], span);
+            }
+            if direct || body.result.is_some() {
+                out.push(effect(v));
+            }
         }
-        out.push(body.done(span));
-        started(&me, "__Async", vec![ty], out, method(&me, "__promise", Vec::new(), span), span)
+        if !direct || !ended {
+            out.push(body.done(span));
+        }
+        if direct {
+            let e = self.name("%e", span);
+            let param = Some(ast::Pat::Ident(ast::Ident::new_no_ctxt(e.as_str().into(), span).into()));
+            let of = |stmts| ast::BlockStmt { span, stmts, ..Default::default() };
+            let end = ast::Stmt::Return(ast::ReturnStmt { span, arg: Some(Box::new(ident(&me, span))) });
+            let failed = of(vec![effect(method(&me, "__reject", vec![ident(&e, span)], span)), end]);
+            let handler = Some(ast::CatchClause { span, param, body: failed });
+            return vec![
+                declare(ast::VarDeclKind::Const, &me, None, Some(made(ASYNC, vec![ty], span)), span),
+                ast::Stmt::Try(Box::new(ast::TryStmt { span, block: of(out), handler, finalizer: None })),
+            ];
+        }
+        started(&me, ASYNC, vec![ty], out, ident(&me, span), span)
     }
 
     /// `for await (const x of xs) { ... }`:
@@ -247,24 +286,28 @@ impl Rewrite {
         let any = || ast::TsType::TsKeywordType(ast::TsKeywordType { span, kind: ast::TsKeywordTypeKind::TsAnyKeyword });
         let types = vec![next(named_type(&item, Vec::new(), span)), next(any()), next(any())];
         let mut out = Vec::new();
-        let mut body = Body { pass: self, me: me.clone(), item: find, result: None, waits };
+        let mut body = Body { pass: self, me: me.clone(), item: find, result: None, waits, direct: false };
         body.stmts(stmts, &mut out);
         out.push(body.done(span));
         started(&me, if waits { "AsyncGenerator" } else { "Generator" }, types, out, ident(&me, span), span)
     }
 }
 
-/// `const me = new class<types>(); me.__start(body); return result;`
+/// `new class<types>()`, or a call of the function `class`.
+fn made(class: &str, types: Vec<Box<ast::TsType>>, span: Span) -> ast::Expr {
+    let type_args = Some(Box::new(ast::TsTypeParamInstantiation { span, params: types }));
+    let callee = Box::new(ident(class, span));
+    if class == ASYNC {
+        ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(callee), args: Vec::new(), type_args, ..Default::default() })
+    } else {
+        ast::Expr::New(ast::NewExpr { span, callee, args: Some(Vec::new()), type_args, ..Default::default() })
+    }
+}
+
+/// `const me = made; me.__start(body); return result;`
 fn started(me: &str, class: &str, types: Vec<Box<ast::TsType>>, body: Vec<ast::Stmt>, result: ast::Expr, span: Span) -> Vec<ast::Stmt> {
-    let made = ast::Expr::New(ast::NewExpr {
-        span,
-        callee: Box::new(ident(class, span)),
-        args: Some(Vec::new()),
-        type_args: Some(Box::new(ast::TsTypeParamInstantiation { span, params: types })),
-        ..Default::default()
-    });
     vec![
-        declare(ast::VarDeclKind::Const, me, None, Some(made), span),
+        declare(ast::VarDeclKind::Const, me, None, Some(made(class, types, span)), span),
         effect(method(me, "__start", vec![resumable(body, span)], span)),
         ast::Stmt::Return(ast::ReturnStmt { span, arg: Some(Box::new(result)) }),
     ]
@@ -274,9 +317,10 @@ fn started(me: &str, class: &str, types: Vec<Box<ast::TsType>>, body: Vec<ast::S
 /// `body` is that of one.
 pub(super) fn async_guess(body: &[ast::Stmt]) -> Option<&str> {
     let [ast::Stmt::Decl(ast::Decl::Var(v)), ..] = body else { return None };
-    let ast::Expr::New(n) = &**v.decls.first()?.init.as_ref()? else { return None };
-    match (&*n.callee, &n.type_args.as_ref()?.params[..]) {
-        (ast::Expr::Ident(c), [t]) if &*c.sym == "__Async" => match &**t {
+    let ast::Expr::Call(n) = &**v.decls.first()?.init.as_ref()? else { return None };
+    let ast::Callee::Expr(f) = &n.callee else { return None };
+    match (&**f, &n.type_args.as_ref()?.params[..]) {
+        (ast::Expr::Ident(c), [t]) if &*c.sym == ASYNC => match &**t {
             ast::TsType::TsTypeRef(r) => match &r.type_name {
                 ast::TsEntityName::Ident(i) if i.sym.starts_with(GUESS) => Some(&i.sym),
                 _ => None,
@@ -307,7 +351,8 @@ fn resumable(stmts: Vec<ast::Stmt>, span: Span) -> ast::Expr {
 impl Body<'_> {
     /// `return false`: the body has ended.
     fn done(&self, span: Span) -> ast::Stmt {
-        ast::Stmt::Return(ast::ReturnStmt { span, arg: Some(Box::new(boolean(false, span))) })
+        let arg = if self.direct { ident(&self.me, span) } else { boolean(false, span) };
+        ast::Stmt::Return(ast::ReturnStmt { span, arg: Some(Box::new(arg)) })
     }
 
     fn suspend(&self, span: Span) -> ast::Stmt {
@@ -361,9 +406,16 @@ impl Body<'_> {
                     } else if self.waits && self.item.is_some() {
                         e = self.wait(e, r.span, out);
                     }
-                    out.push(effect(method(&self.me, "__returned", vec![e], r.span)));
-                } else if let Some(name) = &self.result {
-                    out.push(effect(self.learned(name, ident("undefined", r.span), r.span)));
+                    out.push(effect(method(&self.me, if self.direct { "__resolve" } else { "__returned" }, vec![e], r.span)));
+                } else {
+                    let mut v = ident("undefined", r.span);
+                    if let Some(name) = &self.result {
+                        v = self.learned(name, v, r.span);
+                    }
+                    if self.direct {
+                        v = method(&self.me, "__resolve", vec![v], r.span);
+                    }
+                    out.push(effect(v));
                 }
                 out.push(self.done(r.span));
             }

@@ -369,15 +369,21 @@ impl Compiler<'_> {
     fn split_fn(&self) -> String {
         let Ty::Arr(k) = self.array(Ty::Str) else { unreachable!() };
         let (result, wrap) = if self.grows(k) {
-            (format!("(ref null $V{k})"), format!("(struct.new $V{k} (local.get $a) (array.len (local.get $a)){})", if self.spec.array_ids { " (i32.const 0)" } else { "" }))
+            (format!("(ref null $V{k})"), format!("(struct.new $V{k} (local.get $a) (local.get $count){})", if self.spec.array_ids { " (i32.const 0)" } else { "" }))
         } else {
             (format!("(ref null $A{k})"), "(local.get $a)".to_string())
+        };
+        // An array that does not grow has to have the right length.
+        let end = if self.grows(k) {
+            String::new()
+        } else {
+            format!("(local.set $b (local.get $a))\n  (local.set $a (array.new_default $A{k} (local.get $count)))\n  (array.copy $A{k} $A{k} (local.get $a) (i32.const 0) (local.get $b) (i32.const 0) (local.get $count))")
         };
         format!(
             r#"
 (func $str_split (param $s (ref null $S)) (param $sep (ref null $S)) (param $lim f64) (result {result})
   (local $max i32) (local $len i32) (local $m i32) (local $count i32) (local $at i32) (local $i i32) (local $next i32)
-  (local $a (ref $A{k}))
+  (local $a (ref $A{k})) (local $b (ref $A{k}))
   (local.set $max (call $rt_toint32 (local.get $lim)))
   (local.set $len (struct.get $S 0 (local.get $s)))
   (local.set $m (struct.get $S 0 (local.get $sep)))
@@ -393,26 +399,22 @@ impl Compiler<'_> {
         (local.set $i (i32.add (local.get $i) (i32.const 1)))
         (br $l)))
       (return {wrap})))
-  ;; Count the pieces, then cut them.
-  (if (local.get $max) (then
-    (local.set $count (i32.const 1))
-    (block $done (loop $l
-      (br_if $done (i32.ge_u (local.get $count) (local.get $max)))
+  (local.set $a (array.new_default $A{k} (i32.const 8)))
+  (block $done
+    (br_if $done (i32.eqz (local.get $max)))
+    (loop $l
       (local.set $next (call $str_index (local.get $s) (local.get $sep) (f64.convert_i32_u (local.get $at))))
-      (br_if $done (i32.lt_s (local.get $next) (i32.const 0)))
+      (if (i32.eq (local.get $count) (array.len (local.get $a))) (then
+        (local.set $b (local.get $a))
+        (local.set $a (array.new_default $A{k} (i32.shl (local.get $count) (i32.const 1))))
+        (array.copy $A{k} $A{k} (local.get $a) (i32.const 0) (local.get $b) (i32.const 0) (local.get $count))))
+      (array.set $A{k} (local.get $a) (local.get $count) (call $str_sub (local.get $s) (local.get $at)
+        (select (local.get $len) (local.get $next) (i32.lt_s (local.get $next) (i32.const 0)))))
       (local.set $count (i32.add (local.get $count) (i32.const 1)))
+      (br_if $done (i32.lt_s (local.get $next) (i32.const 0)))
       (local.set $at (i32.add (local.get $next) (local.get $m)))
-      (br $l)))))
-  (local.set $a (array.new_default $A{k} (local.get $count)))
-  (local.set $at (i32.const 0))
-  (block $done (loop $l
-    (br_if $done (i32.ge_u (local.get $i) (local.get $count)))
-    (local.set $next (call $str_index (local.get $s) (local.get $sep) (f64.convert_i32_u (local.get $at))))
-    (if (i32.lt_s (local.get $next) (i32.const 0)) (then (local.set $next (local.get $len))))
-    (array.set $A{k} (local.get $a) (local.get $i) (call $str_sub (local.get $s) (local.get $at) (local.get $next)))
-    (local.set $at (i32.add (local.get $next) (local.get $m)))
-    (local.set $i (i32.add (local.get $i) (i32.const 1)))
-    (br $l)))
+      (br_if $l (i32.lt_u (local.get $count) (local.get $max)))))
+  {end}
   {wrap})
 "#
         )
@@ -1103,15 +1105,40 @@ const EXTRA: &[(&str, &[&str], &str)] = &[
       (return)))
   (call $str_print (call $num_str (local.get $x))))
 "#),
-    ("$str_sub", &[], r#"
+    ("$u_piece", &[], r#"
+;; The $n code units of $u from $a on. A few of them take no call into the
+;; runtime.
+(func $u_piece (param $u (ref null $U)) (param $a i32) (param $n i32) (result (ref $U))
+  (local $out (ref $U))
+  (block $more
+  (block $b8
+  (block $b7
+  (block $b6
+  (block $b5
+  (block $b4
+  (block $b3
+  (block $b2
+  (block $b1
+    (br_table $more $b1 $b2 $b3 $b4 $b5 $b6 $b7 $b8 $more (local.get $n)))
+  (return (array.new_fixed $U 1 (array.get_u $U (local.get $u) (local.get $a)))))
+  (return (array.new_fixed $U 2 (array.get_u $U (local.get $u) (local.get $a)) (array.get_u $U (local.get $u) (i32.add (local.get $a) (i32.const 1))))))
+  (return (array.new_fixed $U 3 (array.get_u $U (local.get $u) (local.get $a)) (array.get_u $U (local.get $u) (i32.add (local.get $a) (i32.const 1))) (array.get_u $U (local.get $u) (i32.add (local.get $a) (i32.const 2))))))
+  (return (array.new_fixed $U 4 (array.get_u $U (local.get $u) (local.get $a)) (array.get_u $U (local.get $u) (i32.add (local.get $a) (i32.const 1))) (array.get_u $U (local.get $u) (i32.add (local.get $a) (i32.const 2))) (array.get_u $U (local.get $u) (i32.add (local.get $a) (i32.const 3))))))
+  (return (array.new_fixed $U 5 (array.get_u $U (local.get $u) (local.get $a)) (array.get_u $U (local.get $u) (i32.add (local.get $a) (i32.const 1))) (array.get_u $U (local.get $u) (i32.add (local.get $a) (i32.const 2))) (array.get_u $U (local.get $u) (i32.add (local.get $a) (i32.const 3))) (array.get_u $U (local.get $u) (i32.add (local.get $a) (i32.const 4))))))
+  (return (array.new_fixed $U 6 (array.get_u $U (local.get $u) (local.get $a)) (array.get_u $U (local.get $u) (i32.add (local.get $a) (i32.const 1))) (array.get_u $U (local.get $u) (i32.add (local.get $a) (i32.const 2))) (array.get_u $U (local.get $u) (i32.add (local.get $a) (i32.const 3))) (array.get_u $U (local.get $u) (i32.add (local.get $a) (i32.const 4))) (array.get_u $U (local.get $u) (i32.add (local.get $a) (i32.const 5))))))
+  (return (array.new_fixed $U 7 (array.get_u $U (local.get $u) (local.get $a)) (array.get_u $U (local.get $u) (i32.add (local.get $a) (i32.const 1))) (array.get_u $U (local.get $u) (i32.add (local.get $a) (i32.const 2))) (array.get_u $U (local.get $u) (i32.add (local.get $a) (i32.const 3))) (array.get_u $U (local.get $u) (i32.add (local.get $a) (i32.const 4))) (array.get_u $U (local.get $u) (i32.add (local.get $a) (i32.const 5))) (array.get_u $U (local.get $u) (i32.add (local.get $a) (i32.const 6))))))
+  (return (array.new_fixed $U 8 (array.get_u $U (local.get $u) (local.get $a)) (array.get_u $U (local.get $u) (i32.add (local.get $a) (i32.const 1))) (array.get_u $U (local.get $u) (i32.add (local.get $a) (i32.const 2))) (array.get_u $U (local.get $u) (i32.add (local.get $a) (i32.const 3))) (array.get_u $U (local.get $u) (i32.add (local.get $a) (i32.const 4))) (array.get_u $U (local.get $u) (i32.add (local.get $a) (i32.const 5))) (array.get_u $U (local.get $u) (i32.add (local.get $a) (i32.const 6))) (array.get_u $U (local.get $u) (i32.add (local.get $a) (i32.const 7))))))
+  (local.set $out (array.new_default $U (local.get $n)))
+  (array.copy $U $U (local.get $out) (i32.const 0) (local.get $u) (local.get $a) (local.get $n))
+  (local.get $out))
+"#),
+    ("$str_sub", &["$u_piece"], r#"
 ;; A string of the code units [$a, $b) of $s; 0 <= $a <= $b <= its length.
 (func $str_sub (param $s (ref null $S)) (param $a i32) (param $b i32) (result (ref null $S))
-  (local $n i32) (local $u (ref null $U))
+  (local $n i32)
   (local.set $n (i32.sub (local.get $b) (local.get $a)))
   (if (i32.eq (local.get $n) (struct.get $S 0 (local.get $s))) (then (return (local.get $s))))
-  (local.set $u (array.new_default $U (local.get $n)))
-  (array.copy $U $U (local.get $u) (i32.const 0) (call $str_flat (local.get $s)) (local.get $a) (local.get $n))
-  (struct.new $S (local.get $n) (local.get $u) (ref.null none) (ref.null none)))
+  (struct.new $S (local.get $n) (call $u_piece (call $str_flat (local.get $s)) (local.get $a) (local.get $n)) (ref.null none) (ref.null none)))
 "#),
     ("$str_next", &[], r#"
 ;; Where the code point at $i of $s ends: after a surrogate pair, or one unit.

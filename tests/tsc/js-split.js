@@ -1,0 +1,3 @@
+const t = "a,b,,cc,ddd"; const o = []; for (const x of [",", ",,", "", "a", "ddd", "zz", t, "a,b,,cc,dddd"]) for (const l of [undefined, 0, 1, 2, 3, -1, 100]) o.push(JSON.stringify(t.split(x, l)));
+console.log(o.join("\n")); for (const n of [7, 8, 9, 15, 16, 17, 100]) { const p = new Array(n).fill("x").join("-").split("-"); p.push("end"); console.log(p.length, p[p.length - 1], p[n - 1], p[n + 1]); }
+const w = "abcdefghijklmnopqrstuvwxyz"; for (let i = 0; i < 12; i++) console.log(w.slice(3, 3 + i), w.substring(26 - i), w.substr(i, 9)); console.log("".split(","), "".split(""), ("ab" + "cd".repeat(100)).split("dc").length);

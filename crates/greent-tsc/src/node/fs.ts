@@ -1,4 +1,4 @@
-import { Contents, PATH, Place, SystemError, strings, textAt, writeAll } from "greent:sys";
+import { Contents, PATH, Place, SystemError, strings, textAt, writeAll, writeText } from "greent:sys";
 
 const BASE = 65536;
 // WASI's rights: fd_read, fd_seek, fd_tell, fd_readdir, fd_filestat_get; and
@@ -36,10 +36,11 @@ export function readFileSync(path: string | number, options?: string | Encoding 
     }
     let all: Contents;
     try {
-      all = new Contents(fd, typeof path === "string" ? __load64(BASE + 32) : 0, name);
+      all = new Contents(fd, typeof path === "string" ? __load64(BASE + 32) : 0, name, text);
     } finally {
       if (typeof path === "string" && fd !== 0) __wasi_fd_close(fd);
     }
+    if (all.text !== null) return all.text;
     return text ? __utf8(all.bytes, 0, all.size) : __buffer(all.bytes, all.size);
   } finally {
     __leave();
@@ -51,7 +52,7 @@ function write(path: string | number, data: string | Uint8Array, flags: number, 
   try {
     const fd = typeof path === "number" ? path : open(path, flags, WRITE, append);
     try {
-      if (typeof data === "string") writeAll(fd, __bytes(data), __size8(data), "");
+      if (typeof data === "string") writeText(fd, data);
       else writeAll(fd, __raw(data), data.length, "");
     } finally {
       if (typeof path === "string") __wasi_fd_close(fd);
