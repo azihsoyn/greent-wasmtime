@@ -1008,6 +1008,11 @@ impl<'a> Compiler<'a> {
             if let Some(ty) = self.chosen_literal(func, o, u)? {
                 return Ok(ty);
             }
+            if self.spreads_union(func, o) {
+                if let Some(ty) = self.wide_spread(func, o, hint)? {
+                    return Ok(ty);
+                }
+            }
         }
         // Of a union, the member that such an expression can be.
         let hint = match hint {

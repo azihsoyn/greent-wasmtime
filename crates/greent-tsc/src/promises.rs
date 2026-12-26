@@ -273,6 +273,10 @@ impl<'a> Compiler<'a> {
             Some(t) if t.params.len() == 1 => Some(self.settled(self.ty(&t.params[0])?)),
             _ => hint,
         };
+        if let ("withResolvers", []) = (name, c.args.as_slice()) {
+            let item = hint.unwrap_or_else(|| self.unknown());
+            return self.library_of(func, span, "__promise_resolvers", Vec::new(), &[item]).map(Some);
+        }
         let undefined = ident("undefined", span);
         let e = match c.args.as_slice() {
             [] => &undefined,

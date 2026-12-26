@@ -472,6 +472,19 @@ impl<'a> Compiler<'a> {
                 let mut all: Vec<String> = Vec::new();
                 for t in of {
                     let Ty::Obj(c) = t else { return Vec::new() };
+                    // Its fields come later, while types are declared.
+                    if self.classes[c].object.is_some() && self.classes[c].fields.is_empty() {
+                        for m in self.members_of(c, a.span).unwrap_or_default() {
+                            if !names.iter().any(|n| n[1..] == *m.name) || m.ty == Ty::Void {
+                                continue;
+                            }
+                            if m.literals.is_empty() {
+                                return Vec::new();
+                            }
+                            all.extend(m.literals);
+                        }
+                        continue;
+                    }
                     for n in &names {
                         if matches!(self.field(c, &n[1..]), Some((_, Ty::Void))) {
                             continue;
@@ -510,7 +523,6 @@ impl<'a> Compiler<'a> {
 
     /// `A & B`, for object types.
     pub(super) fn intersection(&self, t: &ast::TsIntersectionType) -> R<Ty> {
-        let mut members: Vec<Member> = Vec::new();
         for of in &t.types {
             // `string & { readonly __brand: "Id" }` is a string.
             match self.ty(of)? {
@@ -519,27 +531,66 @@ impl<'a> Compiler<'a> {
                 _ => {}
             }
         }
+        // `(A | B) & C` is `A & C | B & C`.
+        let mut all: Vec<Vec<Member>> = vec![Vec::new()];
+        let mut union = false;
         for t in &t.types {
-            let own = match self.ty(t)? {
-                Ty::Obj(c) => self.object_members(c, t.span())?,
-                ty @ Ty::Fn(_) => vec![Member { name: CALL.into(), ty, literals: Vec::new() }],
-                _ => return self.err(t.span(), "only object types can be joined with `&` yet"),
+            let of = match self.ty(t)? {
+                Ty::Union(u) => self.members(u).into_iter().filter(|m| !m.nullish()).collect(),
+                ty => vec![ty],
             };
-            for m in own {
-                match members.iter_mut().find(|o| o.name == m.name) {
-                    Some(o) if o.ty == m.ty && (o.literals.is_empty() || m.literals.is_empty() || o.literals == m.literals) => {
-                        if o.literals.is_empty() {
-                            o.literals = m.literals;
-                        }
+            union |= of.len() > 1;
+            if all.len() * of.len() > 64 {
+                return self.err(t.span(), "this type has too many members");
+            }
+            let mut next = Vec::new();
+            for ty in of {
+                let own = match ty {
+                    Ty::Obj(c) => self.object_members(c, t.span())?,
+                    ty @ Ty::Fn(_) => vec![Member { name: CALL.into(), ty, literals: Vec::new() }],
+                    _ => return self.err(t.span(), "only object types can be joined with `&` yet"),
+                };
+                for members in &all {
+                    match Self::with_members(members.clone(), &own) {
+                        Ok(m) => next.push(m),
+                        // `{ kind: "a" } & { kind: "b" }` in a union is nothing.
+                        Err((_, true)) if union => {}
+                        Err((name, _)) => return self.err(t.span(), format!("`{name}` has two types")),
                     }
-                    Some(_) => return self.err(t.span(), format!("`{}` has two types", m.name)),
-                    // The function comes first (`Inspector.value`).
-                    None if m.name == CALL => members.insert(0, m),
-                    None => members.push(m),
                 }
             }
+            all = next;
         }
-        self.shape(t.span, members)
+        // The next compile has all that are missing.
+        let made: Vec<R<Ty>> = all.into_iter().map(|m| self.shape(t.span, m)).collect();
+        let mut made: Vec<Ty> = made.into_iter().collect::<R<_>>()?;
+        Ok(if made.len() == 1 { made.remove(0) } else if made.is_empty() { Ty::Void } else { self.union_of(made) })
+    }
+
+    /// `members` and those of another type that is joined with `&`; if a name
+    /// is in both with different types, that name and whether these are
+    /// literals that have none in common.
+    fn with_members(mut members: Vec<Member>, own: &[Member]) -> Result<Vec<Member>, (String, bool)> {
+        for m in own {
+            match members.iter_mut().find(|o| o.name == m.name) {
+                Some(o) if o.ty == m.ty && (o.literals.is_empty() || m.literals.is_empty() || o.literals == m.literals) => {
+                    if o.literals.is_empty() {
+                        o.literals = m.literals.clone();
+                    }
+                }
+                Some(o) if o.ty == m.ty => {
+                    o.literals.retain(|l| m.literals.contains(l));
+                    if o.literals.is_empty() {
+                        return Err((m.name.clone(), true));
+                    }
+                }
+                Some(_) => return Err((m.name.clone(), false)),
+                // The function comes first (`Inspector.value`).
+                None if m.name == CALL => members.insert(0, m.clone()),
+                None => members.push(m.clone()),
+            }
+        }
+        Ok(members)
     }
 
     /// The object type with these fields. If there is none, the next compile
@@ -1736,7 +1787,7 @@ impl<'a> Compiler<'a> {
     /// `{ ...o, x: 1 }` where the value of `o` can be of a type with more
     /// fields than the type of `o` says: a literal for each of these types,
     /// so that the copy has all fields. `None` if there is no such type.
-    fn wide_spread(&mut self, func: &mut Func, o: &ast::ObjectLit, hint: Option<Ty>) -> R<Option<Ty>> {
+    pub(super) fn wide_spread(&mut self, func: &mut Func, o: &ast::ObjectLit, hint: Option<Ty>) -> R<Option<Ty>> {
         // An `unknown` takes the object as it is.
         let hint = hint.filter(|h| self.loose || !self.is_unknown(*h));
         if self.in_javascript || func.name.starts_with("__") || hint.is_some_and(|h| self.is_unknown(h)) || hint.is_some_and(|h| self.record_value(h).is_some()) {
@@ -1757,7 +1808,25 @@ impl<'a> Compiler<'a> {
             if chosen(&s.expr) || !o.props[..i].iter().all(simple) {
                 continue;
             }
-            let Ok(Ty::Obj(c)) = self.type_aside(func, &s.expr) else { continue };
+            let c = match self.type_aside(func, &s.expr) {
+                Ok(Ty::Obj(c)) => c,
+                Ok(Ty::Union(u)) => {
+                    let kinds: Vec<usize> = self.members(u).into_iter().filter_map(|m| if let Ty::Obj(c) = m { Some(c) } else { None }).collect();
+                    let plain = kinds.iter().all(|c| self.record_value(Ty::Obj(*c)).is_none() && !self.is_tuple(*c));
+                    if kinds.len() < 2 || kinds.len() != self.members(u).len() || !plain {
+                        continue;
+                    }
+                    if kinds.len() >= func.copies {
+                        return self.err(s.expr.span(), "the values of these spreads can be of too many types");
+                    }
+                    let copies = func.copies;
+                    func.copies = copies / kinds.len();
+                    let r = self.union_copy(func, o, i, (Ty::Union(u), &kinds), hint);
+                    func.copies = copies;
+                    return r.map(Some);
+                }
+                _ => continue,
+            };
             if self.record_value(Ty::Obj(c)).is_some() || self.is_tuple(c) {
                 continue;
             }
@@ -1777,6 +1846,68 @@ impl<'a> Compiler<'a> {
             }
         }
         Ok(None)
+    }
+
+    /// Whether `o` has a spread of a value that can be of several types.
+    pub(super) fn spreads_union(&mut self, func: &mut Func, o: &ast::ObjectLit) -> bool {
+        !self.in_javascript
+            && o.props.iter().any(|p| match p {
+                ast::PropOrSpread::Spread(s) => match self.type_aside(func, &s.expr) {
+                    Ok(Ty::Union(u)) => self.members(u).iter().all(|m| matches!(m, Ty::Obj(_))),
+                    _ => false,
+                },
+                _ => false,
+            })
+    }
+
+    /// `wide_spread` for property `i`, a spread of a value of type `all`, one
+    /// of `kinds`: a literal for each.
+    fn union_copy(&mut self, func: &mut Func, o: &ast::ObjectLit, i: usize, (all, kinds): (Ty, &[usize]), hint: Option<Ty>) -> R<Ty> {
+        let ast::PropOrSpread::Spread(s) = &o.props[i] else { unreachable!("found by `wide_spread`") };
+        let span = s.expr.span();
+        let n = func.label_ids;
+        func.label_ids += 1;
+        let from = format!("%spread{n}");
+        let name = format!("{KIND}{n}");
+        self.expr(func, &s.expr)?;
+        func.scopes.push(HashMap::new());
+        self.bind_local(func, &from, all);
+        let mut arms = Vec::new();
+        for k in kinds {
+            let mut env = self.type_env.borrow().last().cloned().unwrap_or_default();
+            env.insert(name.clone(), Ty::Obj(*k));
+            self.type_env.borrow_mut().push(env);
+            let as_kind = ast::TsAsExpr { span, expr: Box::new(ident(&from, span)), type_ann: Box::new(super::library::type_named(&name, span)) };
+            let mut o = o.clone();
+            o.props[i] = ast::PropOrSpread::Spread(ast::SpreadElement { dot3_token: span, expr: Box::new(ast::Expr::TsAs(as_kind)) });
+            let o = ast::Expr::Object(o);
+            // Where one of several types is expected, the copy shows which.
+            let r = match hint {
+                Some(to @ Ty::Union(_)) => match self.aside_hint(func, &o, None) {
+                    Ok((got, code)) if self.assignable(to, got) => Ok((got, code)),
+                    _ => self.aside_hint(func, &o, hint),
+                },
+                hint => self.aside_hint(func, &o, hint),
+            };
+            self.type_env.borrow_mut().pop();
+            arms.push(r?);
+        }
+        let to = hint.unwrap_or_else(|| self.union_of(arms.iter().map(|a| a.0).collect()));
+        let (_, x, _) = func.binding(&from).map(|(w, t, m)| (t, w, m)).expect("bound above");
+        let mut code = String::new();
+        for (k, (got, arm)) in kinds.iter().zip(arms).rev() {
+            let before = std::mem::replace(&mut func.code, arm);
+            self.coerce(func, span, to, got)?;
+            let arm = std::mem::replace(&mut func.code, before);
+            code = if code.is_empty() {
+                arm
+            } else {
+                format!("local.get {x}\n{}\nif (result {})\n{arm}\nelse\n{code}\nend\n", self.is_class(*k), self.wt(to))
+            };
+        }
+        func.scopes.pop();
+        func.code.push_str(&code);
+        Ok(to)
     }
 
     /// `wide_spread` for property `i`, a spread of a `c` that can also be one

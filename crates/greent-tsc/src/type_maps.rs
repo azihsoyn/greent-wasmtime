@@ -591,8 +591,22 @@ impl<'a> Compiler<'a> {
             (Ty::Any, _) => matches!(ty, Ty::Any | Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_)),
             (_, Ty::Null) => want == Ty::Null || matches!(want, Ty::Union(u) if self.members(u).contains(&Ty::Null)),
             (Ty::Void, _) => matches!(ty, Ty::Void | Ty::Undef),
+            (Ty::Obj(w), Ty::Obj(g)) if w != g && !self.may_extend(w, g)? => false,
             _ => self.assignable(want, ty),
         })
+    }
+
+    /// Whether object type `g` has the members of `w`, by their names and
+    /// literals. While types are declared, `assignable` sees no fields yet.
+    fn may_extend(&self, w: usize, g: usize) -> R<bool> {
+        if [w, g].iter().any(|c| self.classes[*c].object.is_none() || self.record_value(Ty::Obj(*c)).is_some()) {
+            return Ok(true);
+        }
+        let got = self.members_of(g, Span::default())?;
+        Ok(self.members_of(w, Span::default())?.iter().all(|m| match got.iter().find(|o| o.name == m.name) {
+            Some(o) => m.literals.is_empty() || !o.literals.is_empty() && o.literals.iter().all(|l| m.literals.contains(l)),
+            None => self.takes_undefined(m.ty),
+        }))
     }
 
     /// The tuple type `[A, B]`.

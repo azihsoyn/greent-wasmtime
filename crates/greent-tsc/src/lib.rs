@@ -1473,6 +1473,14 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// Whether union `got` can hold a function that needs another type to be
+    /// one of union `want`.
+    fn other_function(&self, want: Ty, got: Ty) -> bool {
+        let (Ty::Union(w), Ty::Union(g)) = (want, got) else { return false };
+        let want = self.members(w);
+        !self.in_javascript && want.iter().any(|m| matches!(m, Ty::Fn(_))) && self.members(g).iter().any(|m| matches!(m, Ty::Fn(_)) && !want.contains(m))
+    }
+
     /// Checks `got` against `want` and converts an integer to an f64. An f64
     /// where an integer is wanted happens only in a compile that has already
     /// recorded the variable as f64 for the next one, whose output is thrown away.
@@ -1523,6 +1531,10 @@ impl<'a> Compiler<'a> {
         }
         self.check(span, want, got)?;
         self.flow(want, got);
+        if self.other_function(want, got) {
+            self.take(func, want);
+            return Ok(());
+        }
         match (want, got) {
             (Ty::Fn(_), Ty::Fn(_) | Ty::Obj(_)) => func.code.push_str(&self.convert(got, want)),
             (Ty::Union(u), Ty::Fn(_)) => {
@@ -2268,7 +2280,16 @@ impl<'a> Compiler<'a> {
             self.from_union(func, got);
             return Ok(got);
         }
-        Ok(ty)
+        // `f(s = "a")`, where `s` is a `string | undefined`.
+        match (ty, got) {
+            (Ty::Union(_), Ty::Str | Ty::Bool | Ty::Num | Ty::Int) if keep && !self.in_javascript => {
+                let got = if got == Ty::Int { Ty::Num } else { got };
+                self.from_union(func, got);
+                Ok(got)
+            }
+            (Ty::Opt, Ty::Num | Ty::Int) if !self.in_javascript => Ok(Ty::Num),
+            _ => Ok(ty),
+        }
     }
 
     fn update(&mut self, func: &mut Func, u: &ast::UpdateExpr, keep: bool) -> R<Ty> {
@@ -2822,6 +2843,10 @@ impl<'a> Compiler<'a> {
         match (want, got) {
             _ if want == got || (want.numeric() && got.numeric()) => Ok(got),
             _ if self.is_unknown(got) && !self.is_unknown(want) && want != Ty::Void => {
+                self.take(func, want);
+                Ok(want)
+            }
+            _ if self.other_function(want, got) => {
                 self.take(func, want);
                 Ok(want)
             }

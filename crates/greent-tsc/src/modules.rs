@@ -187,8 +187,8 @@ impl File {
 
 /// Names of the language that the library uses. A program that declares one
 /// gets another name for its own.
-const LANGUAGE: [&str; 27] = [
-    "AggregateError", "ArrayBuffer", "Date", "Error", "Generator", "Iterable", "IterableIterator", "Iterator", "IteratorResult", "Map", "Partial", "Pick", "Promise", "PromiseLike", "Proxy", "RangeError", "Readonly", "Record",
+const LANGUAGE: [&str; 28] = [
+    "AggregateError", "ArrayBuffer", "Date", "Error", "Generator", "Iterable", "IterableIterator", "Iterator", "IteratorResult", "Map", "Partial", "Pick", "Promise", "PromiseLike", "PromiseWithResolvers", "Proxy", "RangeError", "Readonly", "Record",
     "ReferenceError", "RegExp", "Set", "SyntaxError", "TypeError", "WeakMap", "WeakRef", "WeakSet", "DataView",
 ];
 

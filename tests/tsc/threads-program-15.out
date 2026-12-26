@@ -1,0 +1,12 @@
+(fn x x)                     a -> a
+(fn x (fn y x))              a -> b -> a
+(fn f (fn x (f (f x))))      (a -> a) -> a -> a
+((+ 1) 2)                    num
+(if ((< 1) 2) 3 4)           num
+(if 1 2 3)                   TypeError: num is not bool
+(fn x (x x))                 TypeError: infinite type
+(let id (fn x x) (id 5))     num
+(fn x y)                     ReferenceError: y
+(+ true)                     TypeError: num is not bool
+((+ 1)                       SyntaxError: end
+(fn a (if a ((+ 1) 1) 0))    bool -> num

@@ -4686,6 +4686,7 @@ class Promise<T> extends __Awaited {
   }
 }
 type PromiseLike<T> = Promise<T>;
+type PromiseWithResolvers<T> = { promise: Promise<T>; resolve: (value?: T | Promise<T>) => void; reject: (reason?: unknown) => void };
 
 function __async_new<T>(): Promise<T> { return new Promise<T>(); }
 function __same(a: unknown, b: unknown): boolean { return a === b; }
@@ -4698,6 +4699,14 @@ function __promise_rejected<T>(e?: unknown): Promise<T> {
   const p = new Promise<T>();
   p.__reject(e);
   return p;
+}
+function __promise_resolvers<T>(): PromiseWithResolvers<T> {
+  const promise = new Promise<T>();
+  return {
+    promise,
+    resolve: (v?: T | Promise<T>) => { if (!promise.locked) promise.__resolve(v); },
+    reject: (e?: unknown) => { if (!promise.locked) promise.__reject(e); },
+  };
 }
 // `p` with another type for its value.
 function __promise_as<T>(p: __Awaited): Promise<T> {

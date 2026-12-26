@@ -1,0 +1,15 @@
+[
+  { w: 'banana', b: 'annb$aa', same: true, r: 'banana' },
+  { w: 'mississippi', b: 'ipssm$pissii', same: true, r: 'mississippi' },
+  { w: 'abracadabra', b: 'ard$rcaaaabb', same: true, r: 'abracadabra' },
+  { w: '', b: '$', same: true, r: '' },
+  { w: 'aaaaaaab', b: 'b$aaaaaaa', same: true, r: 'a{7}b' }
+]
+=a -b =c =d +e
+-x +y
+=one =two
+[
+  't1: [i0/t1] ann ',
+  't2: [i0/t2][i1/t2] ann ',
+  't3: [i0/t3][i1/t3][i2/t3] ann '
+]
