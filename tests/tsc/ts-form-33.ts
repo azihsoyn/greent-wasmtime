@@ -1,0 +1,2 @@
+interface User { id: number; name: string; tags?: string[]; boss?: User } const users = [{ id: 1, name: "a" }, { id: 2, name: "b" }]; const show = (us: User[]) => us.map((u) => `${u.id}${u.name}${u.tags?.length ?? "-"}`).join(); console.log(show(users), users); users.push({ id: 3, name: "c" }); console.log(users.length, users[2]);
+const byId = new Map(users.map((u) => [u.id, u])); const look = (m: Map<number, User>, k: number) => m.get(k)?.name; console.log(look(byId, 2));

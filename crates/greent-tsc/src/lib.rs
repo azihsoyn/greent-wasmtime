@@ -70,6 +70,7 @@ mod guards;
 mod hoist;
 mod library;
 mod lists;
+mod merged;
 mod mixins;
 mod modules;
 mod names;
@@ -108,6 +109,7 @@ mod big_typed;
 mod typed;
 mod undeclared;
 mod usings;
+mod defaults;
 mod deletes;
 mod dynamic;
 mod unicode;
@@ -228,7 +230,7 @@ pub fn compile_to_wat_with(filename: &str, source: &str, load: Load) -> Result<S
     cycles::everywhere(false);
     let joined = modules::join(&cm, filename, source.into(), load)?;
     let (any, recursive) = (Cell::new(false), cycles::everywhere(false));
-    let e = match compile_module(&cm, &joined.module, &joined.needs, (false, &any)) {
+    let e = match compile_module(&cm, &joined.module, &joined.needs, (0, &any)) {
         Ok(out) => return Ok(out),
         Err(e) => joined.own_names(e),
     };
@@ -240,10 +242,13 @@ pub fn compile_to_wat_with(filename: &str, source: &str, load: Load) -> Result<S
     cycles::everywhere(true);
     let joined = modules::join(&cm, filename, source.into(), load);
     cycles::everywhere(false);
-    joined.and_then(|j| compile_module(&cm, &j.module, &j.needs, (true, &any))).map_err(|_| e)
+    let Ok(joined) = joined else { return Err(e) };
+    let again = |how: u8| compile_module(&cm, &joined.module, &joined.needs, (how, &any));
+    // The third time also the arrays that are made of a `Json` (`array`).
+    again(1).or_else(|_| if recursive { again(2) } else { Err(String::new()) }).map_err(|_| e)
 }
 
-fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, any_classes: (bool, &Cell<bool>)) -> R<String> {
+fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, any_classes: (u8, &Cell<bool>)) -> R<String> {
     let at = |span: Span| modules::position(cm, span);
     // Compile until the guesses about integers and side effects hold; they
     // only ever narrow, so this ends.
@@ -290,6 +295,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             new_instances: RefCell::new(Vec::new()),
             with_null: HashSet::new(),
             null_goes: RefCell::new(Vec::new()),
+            new_merged: RefCell::new(Vec::new()),
             new_methods: RefCell::new(Vec::new()),
             consts: HashMap::new(),
             assigned_inside: HashSet::new(),
@@ -373,6 +379,24 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             spec.made = c.spec.made;
             continue;
         }
+        // The error may be that two object types with the same fields are two.
+        let known = spec.merged.len();
+        if out.is_err() {
+            for (from, to) in c.new_merged.take() {
+                // Several can say something of one type.
+                let mut end = &to;
+                while let Some(next) = spec.merged.get(end) {
+                    end = next;
+                }
+                if *end != from {
+                    let end = end.clone();
+                    spec.merged.entry(from).or_insert(end);
+                }
+            }
+        }
+        if spec.merged.len() != known {
+            continue;
+        }
         let out = out?;
         if c.spec == spec {
             return Ok(out);
@@ -420,6 +444,8 @@ struct Spec {
     /// to), and the object types that literals make (`objects.rs`).
     flows: BTreeSet<(String, String)>,
     made: BTreeSet<String>,
+    /// Object types that are taken as another one (`merged.rs`).
+    merged: BTreeMap<String, String>,
     /// The fields of object types in the order in which literals write them,
     /// which is the order that a program sees (`Compiler::written`).
     orders: BTreeMap<String, Vec<String>>,
@@ -536,6 +562,8 @@ struct Compiler<'a> {
     /// the types that values of them turned out to go to (`null_fits`).
     with_null: HashSet<usize>,
     null_goes: RefCell<Vec<(String, TyKey)>>,
+    /// Object types that have to be one, for `Spec::merged`.
+    new_merged: RefCell<Vec<(String, String)>>,
     new_methods: RefCell<Vec<(String, String, Vec<TyKey>)>>,
     /// The declaration that object types have as classes, those with type
     /// parameters, and the type aliases that are not object types.
@@ -584,8 +612,9 @@ struct Compiler<'a> {
     /// Fields without a type, whose initializers are to be compiled to find
     /// it, and their classes.
     untyped_fields: Vec<(usize, String, &'a ast::Expr)>,
-    /// Whether a `Box<any>` is an `any`, and whether there is one (`or_any`).
-    any_classes: (bool, &'a Cell<bool>),
+    /// Whether a `Box<any>` is an `any` (1), and `Json[]` always an `unknown[]`
+    /// (2); and whether there is a `Box<any>` (`or_any`).
+    any_classes: (u8, &'a Cell<bool>),
     /// Whether the last compile learned what an async function gives.
     relearn: bool,
     /// The top-level variables, and those that a closure used before they
@@ -934,6 +963,14 @@ impl<'a> Compiler<'a> {
                                 let missing = start.tested.missing(&name);
                                 // A function can call itself by its name.
                                 // So can one that is given to another function.
+                                let shown = match ann {
+                                    None if !self.in_javascript && calls_later(init, &name) => desugar::shown_itself(init),
+                                    _ => None,
+                                };
+                                let ann = match shown {
+                                    Some(t) => Some(self.ty(&t)?),
+                                    None => ann,
+                                };
                                 if let Some(t) = ann.filter(|_| calls_later(init, &name)) {
                                     self.globals.insert(name.clone(), t);
                                 }
@@ -1423,6 +1460,9 @@ impl<'a> Compiler<'a> {
             Ok(())
         } else {
             self.null_fits(want, got);
+            if !self.in_javascript {
+                self.merge(want, got);
+            }
             self.err(
                 span,
                 format!("expected {}, found {}", self.tn(want), self.tn(got)),
@@ -1605,7 +1645,7 @@ impl<'a> Compiler<'a> {
                                 got
                             };
                             stored = got;
-                            if got.nullish() && ann.is_none() {
+                            if got.nullish() && ann.is_none() && (got != Ty::Undef || v.kind != ast::VarDeclKind::Const || self.in_javascript) {
                                 return self.err(d.span, format!("`{name}` needs a type"));
                             }
                             let mut ty = ann.unwrap_or(got);
@@ -2624,7 +2664,10 @@ impl<'a> Compiler<'a> {
                 self.cast(func, a.span, want, got)
             }
             E::TsConstAssertion(a) => {
-                let hint = self.fixed_rows(func, &a.expr)?;
+                let hint = match self.fixed_rows(func, &a.expr)? {
+                    None => self.fixed_row(func, &a.expr)?,
+                    rows => rows,
+                };
                 self.expr_hint(func, &a.expr, hint)
             }
             E::TsSatisfies(a) => {
@@ -2739,6 +2782,19 @@ impl<'a> Compiler<'a> {
         func.code.push_str(&alt);
         func.emit("end");
         Ok(ty)
+    }
+
+    /// `x === 1` in a function with `x: T`, where `T` is `string` now.
+    fn never_equal(&self, b: &ast::BinExpr, l: Ty, r: Ty) -> bool {
+        use ast::BinaryOp as B;
+        let kind = |t: Ty| match t {
+            Ty::Int | Ty::Num => 1,
+            Ty::Str => 2,
+            Ty::Bool => 3,
+            _ => 0,
+        };
+        let differ = kind(l) != kind(r) && kind(l) != 0 && kind(r) != 0;
+        differ && matches!(b.op, B::EqEqEq | B::NotEqEq) && self.type_env.borrow().last().is_some_and(|e| !e.is_empty())
     }
 
     /// `e as T`, with `e` on the stack. Where TypeScript would believe it, a
@@ -3261,6 +3317,11 @@ impl<'a> Compiler<'a> {
                     func.code.push_str(&left);
                     return self.num_cmp(func, b, l, r, right);
                 }
+                if self.never_equal(b, l, r) {
+                    let no = i32::from(b.op == B::NotEqEq);
+                    func.emit(&format!("{left}\ndrop\n{right}\ndrop\ni32.const {no}"));
+                    return Ok(Ty::Bool);
+                }
                 if !matches!((l, r), (Ty::Union(_), _) | (_, Ty::Union(_))) && !self.loose_arrays(func) && !self.is_bigint(l) && !self.is_bigint(r) {
                     return self.err(b.span, format!("`{}` on {} and {}", b.op.as_str(), self.tn(l), self.tn(r)));
                 }
@@ -3425,6 +3486,10 @@ impl<'a> Compiler<'a> {
                 matches!(b.op, B::EqEqEq | B::EqEq),
                 matches!(b.op, B::NotEqEq | B::NotEq),
             );
+            if self.never_equal(b, l, r) {
+                func.emit(&format!("drop\n{code}\ndrop\ni32.const {}", i32::from(ne)));
+                return Ok(Ty::Bool);
+            }
             if !(eq || ne) || !(self.assignable(l, r) || self.assignable(r, l)) {
                 return self.err(
                     b.span,
@@ -3455,6 +3520,11 @@ impl<'a> Compiler<'a> {
         }
         if l.numeric() && r.numeric() {
             return self.num_cmp(func, b, l, r, code);
+        }
+        if self.never_equal(b, l, r) {
+            let no = i32::from(b.op == B::NotEqEq);
+            func.emit(&format!("drop\n{code}\ndrop\ni32.const {no}"));
+            return Ok(Ty::Bool);
         }
         if l != r {
             return self.err(

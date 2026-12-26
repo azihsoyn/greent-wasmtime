@@ -1,0 +1,1 @@
+const f = <K, V>(g: (x: number) => Iterable<readonly [K, V]>, r: (a: V) => V): [K, V][] => [...g(3)].map(([k, v]): [K, V] => [k, r(v)]); console.log(f((n) => [["a", n]], (a) => a + 1)); console.log(f((n) => [["a", n], ["b", 1]], (a) => a + 1)); console.log(f((n) => { return [["a", n]]; }, (a) => a + 1));

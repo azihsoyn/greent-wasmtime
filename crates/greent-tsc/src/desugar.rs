@@ -233,6 +233,24 @@ pub(super) fn shown_type(e: &ast::Expr) -> Option<ast::TsType> {
     }
 }
 
+/// The type of `function (a: A): R { .. }`.
+fn shown_function(e: &ast::Expr) -> Option<ast::TsType> {
+    let ast::Expr::Fn(f) = e else { return None };
+    let ret = f.function.return_type.as_ref()?;
+    fn_type(f.function.params.iter().map(|p| &p.pat), &ret.type_ann, f.function.span)
+}
+
+/// The type of a value that a function in it can use by its own name.
+pub(super) fn shown_itself(e: &ast::Expr) -> Option<ast::TsType> {
+    match e {
+        ast::Expr::Paren(p) => shown_itself(&p.expr),
+        ast::Expr::Fn(f) if f.function.type_params.is_none() => shown_function(e),
+        ast::Expr::Arrow(a) if a.type_params.is_none() => shown_type(e),
+        ast::Expr::TsAs(_) => shown_type(e),
+        _ => None,
+    }
+}
+
 /// `(a: A) => R`, if every parameter has a type.
 pub(super) fn fn_type<'p>(params: impl Iterator<Item = &'p ast::Pat>, ret: &ast::TsType, span: Span) -> Option<ast::TsType> {
     let params: Option<Vec<ast::TsFnParam>> = params
@@ -532,7 +550,7 @@ impl File {
             let ast::Stmt::Decl(ast::Decl::Var(v)) = s else { return false };
             let [d] = v.decls.as_slice() else { return false };
             let (ast::Pat::Ident(b), Some(init)) = (&d.name, &d.init) else { return false };
-            matches!(&**init, ast::Expr::Arrow(_) | ast::Expr::Fn(_) | ast::Expr::Call(_)) && uses(init, &b.id.sym)
+            matches!(&**init, ast::Expr::Arrow(_) | ast::Expr::Fn(_) | ast::Expr::Call(_) | ast::Expr::TsAs(_)) && uses(init, &b.id.sym)
         };
         let mut i = 0;
         while i < stmts.len() {
@@ -540,10 +558,7 @@ impl File {
                 let ast::Stmt::Decl(ast::Decl::Var(v)) = &mut stmts[i] else { unreachable!() };
                 let ast::Pat::Ident(b) = v.decls[0].name.clone() else { unreachable!() };
                 let init = *v.decls[0].init.clone().expect("checked above");
-                let shown = match &init {
-                    ast::Expr::Fn(f) => f.function.return_type.as_ref().and_then(|r| fn_type(f.function.params.iter().map(|p| &p.pat), &r.type_ann, b.id.span)),
-                    e => shown_type(e),
-                };
+                let shown = shown_function(&init).or_else(|| shown_type(&init));
                 if let Some(t) = b.type_ann.clone().or_else(|| shown.map(ann)) {
                     let id = b.id.clone();
                     let set = assign(ast::Expr::Ident(b.id), init).map(stmt).expect("a name");
@@ -702,7 +717,7 @@ impl VisitMut for File {
                 ast::Pat::Rest(r) => r.type_ann.is_some(),
                 _ => true,
             });
-            if b.type_ann.is_some() || !typed || a.is_async {
+            if b.type_ann.is_some() || !typed || (a.is_async && a.type_params.is_none()) {
                 continue;
             }
             let body = match &*a.body {
@@ -721,6 +736,7 @@ impl VisitMut for File {
                 body: Some(body),
                 type_params: a.type_params.clone(),
                 return_type: a.return_type.clone(),
+                is_async: a.is_async,
                 ..Default::default()
             };
             let f = ast::Decl::Fn(ast::FnDecl { ident: b.id.clone(), declare: false, function: Box::new(function) });

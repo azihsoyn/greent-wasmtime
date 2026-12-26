@@ -1,0 +1,7 @@
+[ 50, 11, 32, 23 ] 2
+[ 0, 1 ]
+[ 2, 3 ]
+[ 4 ]
+stop true
+fast
+[ 'TypeError', 1, 'none' ]

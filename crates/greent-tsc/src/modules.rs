@@ -395,6 +395,8 @@ impl Joiner<'_> {
                 super::known::values(&mut module);
                 super::function_props::typed(&mut module);
                 super::setters::typed(&mut module);
+                module.visit_mut_with(&mut super::defaults::Defaults);
+                super::defaults::iterators(&mut module);
                 super::applied::rewrite(&mut module);
                 super::deletes::copies(&mut module);
             }

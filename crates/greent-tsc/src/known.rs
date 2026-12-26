@@ -459,7 +459,7 @@ pub(super) fn kind(name: &str) -> Option<&'static str> {
 
 /// Functions of the language that are values in TypeScript, with the types of
 /// their parameters: `xs.map(Math.floor)`.
-const VALUES: [(&str, &str, &str); 9] = [
+const VALUES: [(&str, &str, &str); 12] = [
     ("Math", "number", "abs acos acosh asin asinh atan atanh cbrt ceil clz32 cos cosh exp expm1 floor fround log log10 log1p log2 round sign sin sinh sqrt tan tanh trunc"),
     ("Math", "number,number", "atan2 imul pow"),
     ("Math", "...number", "hypot max min"),
@@ -469,6 +469,9 @@ const VALUES: [(&str, &str, &str); 9] = [
     ("String", "...number", "fromCharCode fromCodePoint"),
     ("JSON", "unknown", "stringify"),
     ("Date", "string", "parse"),
+    ("Date", "", "now"),
+    ("performance", "", "now"),
+    ("Math", "", "random"),
 ];
 
 struct Values(std::collections::HashSet<String>);
@@ -562,7 +565,7 @@ impl VisitMut for Values {
         }
         let (Some(params), span) = (self.found(e), e.span()) else { return };
         let (mut pats, mut args) = (Vec::new(), Vec::new());
-        for (i, t) in params.split(',').enumerate() {
+        for (i, t) in params.split(',').filter(|t| !t.is_empty()).enumerate() {
             let id = ast::Ident::new_no_ctxt(format!("%v{i}_{}", span.lo.0).into(), span);
             let kind = match t.trim_start_matches('.') {
                 "number" => ast::TsKeywordTypeKind::TsNumberKeyword,
@@ -583,7 +586,10 @@ impl VisitMut for Values {
             }
         }
         let call = ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(e.clone())), args, ..Default::default() });
-        *e = ast::Expr::Arrow(ast::ArrowExpr { span, params: pats, body: Box::new(ast::ArrowFunctionBody::Expr(Box::new(call))), ..Default::default() });
+        // The type of `now` in `{ now = Date.now } = {}`.
+        let number = || Box::new(ast::TsType::TsKeywordType(ast::TsKeywordType { span, kind: ast::TsKeywordTypeKind::TsNumberKeyword }));
+        let return_type = params.is_empty().then(|| Box::new(ast::TsTypeAnn { span, type_ann: number() }));
+        *e = ast::Expr::Arrow(ast::ArrowExpr { span, params: pats, return_type, body: Box::new(ast::ArrowFunctionBody::Expr(Box::new(call))), ..Default::default() });
     }
 }
 

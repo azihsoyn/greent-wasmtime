@@ -1,0 +1,1 @@
+type P<T> = (i: number) => { v: T; i: number } | null; const many = <T,>(p: P<T>): P<T[]> => (i) => { const v: T[] = []; for (let r = p(i); r && i < 9; r = p(i)) { v.push(r.v); i = r.i + 1; } return { v, i }; }; type Sx = number | string | Sx[]; const one: P<Sx> = (i) => ({ v: i, i }); const m = many(one); console.log(m(6)); const a: P<Sx> = m; console.log(a(7));

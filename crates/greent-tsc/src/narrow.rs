@@ -583,7 +583,17 @@ fn unchained(test: &ast::Expr, negate: bool) -> Option<(Vec<ast::Expr>, ast::Exp
     fn plain(e: &ast::Expr, objects: &mut Vec<ast::Expr>) -> Option<ast::Expr> {
         Some(match strip(e) {
             ast::Expr::OptChain(o) => {
-                let ast::OptChainBase::Member(m) = &*o.base else { return None };
+                let m = match &*o.base {
+                    ast::OptChainBase::Member(m) => m,
+                    // `a?.b.test(s)`
+                    ast::OptChainBase::Call(c) => {
+                        let f = plain(&c.callee, objects)?;
+                        if o.optional {
+                            objects.push(f.clone());
+                        }
+                        return Some(ast::Expr::Call(ast::CallExpr { span: c.span, ctxt: c.ctxt, callee: ast::Callee::Expr(Box::new(f)), args: c.args.clone(), type_args: c.type_args.clone() }));
+                    }
+                };
                 let obj = plain(&m.obj, objects)?;
                 if o.optional {
                     objects.push(obj.clone());

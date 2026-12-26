@@ -1278,9 +1278,13 @@ impl<'a> Compiler<'a> {
         }
         let Ty::Obj(c) = of else { return self.err(t.span, "this type is not supported yet") };
         let fields = self.members_of(c, t.span)?;
-        let picked: Vec<Ty> = fields.iter().filter(|m| names.is_empty() || names.iter().any(|n| n[1..] == *m.name)).map(|m| m.ty).collect();
+        let mut picked: Vec<Ty> = fields.iter().filter(|m| names.is_empty() || names.iter().any(|n| n[1..] == *m.name)).map(|m| m.ty).collect();
         if picked.is_empty() {
             return self.err(t.span, format!("`{}` has no such field", self.classes[c].shown));
+        }
+        // `never` adds nothing: `{ [K in keyof T]: T[K] extends V ? K : never }[keyof T]`.
+        if picked.iter().any(|t| *t != Ty::Void) {
+            picked.retain(|t| *t != Ty::Void);
         }
         Ok(self.union_of(picked))
     }

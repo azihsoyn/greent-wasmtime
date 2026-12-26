@@ -123,7 +123,7 @@ impl<'a> Compiler<'a> {
                 None => Ty::Str,
             },
             TyKey::Lit(s) => self.literal(s),
-            TyKey::Obj(name) => Ty::Obj(self.class_ids[name]),
+            TyKey::Obj(name) => Ty::Obj(self.taken_as(self.class_ids[name])),
             TyKey::Arr(e) => self.array(self.key_ty(e)),
             TyKey::Fn(params, rest, ret) => {
                 let params = params.iter().map(|t| self.key_ty(t)).collect();
@@ -168,7 +168,7 @@ impl<'a> Compiler<'a> {
         let class = self.generic_classes.get(&*i.sym).map(|d| &d.type_params);
         let Some(params) = class.or_else(|| self.generic_objects.get(&*i.sym).map(|d| d.type_params)) else {
             return match (self.class_ids.get(&*i.sym), ta) {
-                (Some(&c), None) => Ok(c),
+                (Some(&c), None) => Ok(self.taken_as(c)),
                 (Some(_), Some(_)) => self.err(i.span, format!("`{}` takes no type arguments", i.sym)),
                 (None, _) => self.err(i.span, format!("`{}` is not a type", i.sym)),
             };
@@ -200,7 +200,7 @@ impl<'a> Compiler<'a> {
             return Ty::Obj(c);
         }
         self.any_classes.1.set(true);
-        if self.any_classes.0 { self.unknown() } else { Ty::Obj(c) }
+        if self.any_classes.0 > 0 { self.unknown() } else { Ty::Obj(c) }
     }
 
     /// The type arguments `given`, and the defaults of those left out.
@@ -236,7 +236,7 @@ impl<'a> Compiler<'a> {
     /// The class for `key`, which errors call `what`.
     pub(super) fn instance_with(&self, span: Span, what: &str, key: (String, Vec<TyKey>)) -> R<usize> {
         if let Some(&c) = self.class_instances.get(&key) {
-            return Ok(c);
+            return Ok(self.taken_as(c));
         }
         if self.class_instances.len() >= MAX_CLASS_INSTANCES {
             return self.err(span, format!("{what} needs more than {MAX_CLASS_INSTANCES} instances of generic classes"));
@@ -707,7 +707,12 @@ impl<'a> Compiler<'a> {
                 };
                 self.type_env.borrow_mut().pop();
                 self.hint_params_only = true;
-                let got = self.aside_hint(func, &a.expr, hint);
+                // `(w) => [[w, 1]]` for a `(w: T) => Iterable<[K, V]>`.
+                let given = match of {
+                    ast::TsType::TsFnOrConstructorType(ast::TsFnOrConstructorType::TsFnType(ft)) if !self.in_javascript => super::pairs::fixed(&a.expr, &ft.type_ann.type_ann),
+                    _ => None,
+                };
+                let got = self.aside_hint(func, given.as_ref().unwrap_or(&a.expr), hint);
                 self.hint_params_only = false;
                 match got {
                     Ok((got, _)) => {
@@ -932,6 +937,23 @@ impl<'a> Compiler<'a> {
                     if let ("Record", [_, value], Some(v)) = (&*i.sym, &ta.params[..], self.record_value(got)) {
                         return self.unify(value, v, tps, env);
                     }
+                    // `{ a: 1 }` for a `Record<K, number>`: `K` is a string.
+                    if let ("Record", [key, value], Ty::Obj(c)) = (&*i.sym, &ta.params[..], got) {
+                        if self.classes[c].object.is_some() && !self.is_tuple(c) && !self.class_ids.contains_key("Record") {
+                            self.unify(key, Ty::Str, tps, env);
+                            let types: Vec<Ty> = self.classes[c].fields.iter().map(|f| f.1).collect();
+                            // `[]` alone says less than the others.
+                            let empty = |t: &Ty| matches!(t, Ty::Arr(k) if self.is_unknown(self.elem(*k)));
+                            let first = types.iter().find(|t| !empty(t)).or(types.first());
+                            if let Some(t) = first {
+                                self.unify(value, *t, tps, env);
+                            }
+                            return;
+                        }
+                    }
+                    if let ("Partial" | "Required", [of], false) = (&*i.sym, &ta.params[..], self.aliases.contains_key(&*i.sym)) {
+                        return self.unify(of, got, tps, env);
+                    }
                     // An alias or object type with type parameters: what its
                     // declaration says of them, and that of what stands for them.
                     let alias = self.aliases.get(&*i.sym).map(|t| (&t.type_params, Err(&*t.type_ann)));
@@ -1016,6 +1038,8 @@ impl<'a> Compiler<'a> {
                 }
             }
             (ast::TsType::TsArrayType(a), Ty::Arr(k)) => self.unify(&a.elem_type, self.elem(k), tps, env),
+            // `[w.length, 1]` where nothing said yet that it is a pair.
+            (ast::TsType::TsTupleType(t), Ty::Arr(k)) => t.elem_types.iter().for_each(|t| self.unify(&t.ty, self.elem(k), tps, env)),
             (ast::TsType::TsTupleType(t), Ty::Obj(c)) => {
                 for (i, t) in t.elem_types.iter().enumerate() {
                     if let Some((_, ty)) = self.field(c, &i.to_string()) {

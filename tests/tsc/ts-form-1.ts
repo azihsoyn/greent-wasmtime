@@ -1,0 +1,1 @@
+const f = (n: number, { times = 3, when = (_e: unknown) => true } = {}) => when(n) ? n * times : 0; console.log(f(2), f(2, { times: 4 }), f(1, { when: (e) => e === 2 })); function g(n: number, { a = 1, b = "x" } = {}) { return a + b + n; } console.log(g(1), g(1, { b: "q" }));

@@ -1,0 +1,1 @@
+const n = 3; const a = [n % 2 ? "odd" : "even", n] as const; console.log(a[1] + 1, a[0].length); function* g(n: number) { yield [n % 2 ? "odd" : "even", n] as const; if (n % 3 === 0) yield ["three", n] as const; } for (const [k, v] of g(3)) console.log(k.length, v + 1);

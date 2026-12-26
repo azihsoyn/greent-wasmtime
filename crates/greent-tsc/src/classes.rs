@@ -82,7 +82,10 @@ impl<'a> Compiler<'a> {
             Ty::Undef => "undefined".into(),
             Ty::Obj(c) => self.classes[c].shown.clone(),
             Ty::Arr(a) if a < super::typed::STORES.len() => super::typed::STORES[a].0.into(),
-            Ty::Arr(a) => format!("{}[]", self.tn(self.elem(a))),
+            Ty::Arr(a) => match self.elem(a) {
+                t @ (Ty::Union(_) | Ty::Fn(_)) if !self.is_unknown(t) => format!("({})[]", self.tn(t)),
+                t => format!("{}[]", self.tn(t)),
+            },
             Ty::Str => "string".into(),
             Ty::Fn(f) => self.fn_type_name(f),
             Ty::Any => "object".into(),
@@ -131,6 +134,11 @@ impl<'a> Compiler<'a> {
     }
 
     pub(super) fn array(&self, elem: Ty) -> Ty {
+        // `Json[]` made of a `Json`, which has the member `unknown[]` for it.
+        let elem = match elem {
+            Ty::Union(u) if self.any_classes.0 > 1 && self.members(u).iter().any(|m| matches!(m, Ty::Arr(k) if self.is_unknown(self.elem(*k)))) => self.unknown(),
+            t => t,
+        };
         let mut arrays = self.arrays.borrow_mut();
         let own = super::typed::STORES.len();
         let i = match arrays.iter().skip(own).position(|t| *t == elem) {
@@ -558,7 +566,10 @@ impl<'a> Compiler<'a> {
             };
             let _ = write!(out, "(type $C_{} ({sub} (struct (field {number})", c.name);
             for (_, t) in &c.fields {
-                let _ = write!(out, " (field (mut {}))", self.wt(*t));
+                // A field of type `never`, as in types that are made to pick
+                // from: no object has it.
+                let t = if *t == Ty::Void { Ty::Undef } else { *t };
+                let _ = write!(out, " (field (mut {}))", self.wt(t));
             }
             out.push_str(")))\n");
         }
@@ -1051,6 +1062,11 @@ impl<'a> Compiler<'a> {
             Some(t @ Ty::Arr(_)) => t,
             Some(Ty::Obj(c)) if self.is_tuple(c) => return self.tuple_lit(func, a, c),
             Some(t) if self.loose && self.is_unknown(t) => self.array(t),
+            // `[[k, 1]]` for an `Iterable<[K, V]>`.
+            Some(t) if !self.in_javascript && self.iterated(t).is_some_and(|item| !self.is_unknown(item)) => {
+                let item = self.iterated(t).expect("just seen");
+                self.array(item)
+            }
             // Without a hint, what every element is.
             _ => self.elements_type(func, a)?,
         };
@@ -1408,6 +1424,17 @@ impl<'a> Compiler<'a> {
             let class = self.class_ids.contains_key(&*c.sym) || self.generic_classes.contains_key(&*c.sym);
             if &*p.sym == "name" && class && func.binding(&c.sym).is_none() && !self.globals.contains_key(&*c.sym) && !self.top_vars.contains_key(&*c.sym) {
                 let name = self.own.get(&*c.sym).cloned().unwrap_or(c.sym.to_string());
+                return Ok(self.string_units(func, name.encode_utf16().collect()));
+            }
+        }
+        // `f.name` for a generic function, which is no value by itself.
+        if let (ast::Expr::Ident(f), ast::MemberProp::Ident(p), None) = (&*m.obj, &m.prop, m.obj.as_ident().and_then(|f| func.binding(&f.sym))) {
+            if matches!(&*p.sym, "name" | "length") && self.generics.contains_key(&*f.sym) && !self.globals.contains_key(&*f.sym) {
+                if &*p.sym == "length" {
+                    let n = self.fn_lengths.get(&*f.sym).map_or(0, |n| n & 0xffff);
+                    return Ok(Self::number(func, n as f64));
+                }
+                let name = self.own.get(&*f.sym).cloned().unwrap_or(f.sym.to_string());
                 return Ok(self.string_units(func, name.encode_utf16().collect()));
             }
         }

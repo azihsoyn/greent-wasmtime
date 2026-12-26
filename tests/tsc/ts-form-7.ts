@@ -1,0 +1,1 @@
+const fact = function (n: number): number { return n ? n * fact(n - 1) : 1; }; console.log(fact(4)); const h = () => { const g = function* (n: number): Generator<number> { yield n; if (n) yield* g(n - 1); }; return [...g(2)]; }; console.log(h());

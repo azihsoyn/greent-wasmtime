@@ -1,0 +1,1 @@
+const eq = <T,>(x: T, y: T | string) => x === y; console.log(eq("a", "a"), eq(1, 1), eq(1, "1")); function kind<T>(x: T): string { if (x === "a") return "A"; if (x !== true) return "other"; return "yes"; } console.log(kind("a"), kind(1), kind(true), kind.name, kind.length);

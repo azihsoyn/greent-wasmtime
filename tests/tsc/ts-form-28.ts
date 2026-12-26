@@ -1,0 +1,1 @@
+const f = <T, K, V>(xs: T[], g: (x: T) => Iterable<readonly [K, V]>, r: (a: V, b: V) => V): [K, V][] => xs.flatMap((x) => [...g(x)].map(([k, v]): [K, V] => [k, r(v, v)])); console.log(f(["a", "bb"], (w) => [[w.length, 1]], (a, b) => a + b), f(["a"], (w) => [[w, 1]], (a, b) => a + b), f([1], (w) => [[w, "q"], [2, "r"]], (a, b) => a + b));

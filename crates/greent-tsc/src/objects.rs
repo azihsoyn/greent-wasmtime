@@ -231,6 +231,27 @@ impl<'a> Compiler<'a> {
         Ok(Some(self.array(row)))
     }
 
+    /// The type of `["a", 1] as const`: a tuple, if its elements are not all
+    /// of one type.
+    pub(super) fn fixed_row(&mut self, func: &mut Func, e: &ast::Expr) -> R<Option<Ty>> {
+        let ast::Expr::Array(a) = strip(e) else { return Ok(None) };
+        if self.in_javascript || a.elems.len() < 2 || a.elems.iter().any(|e| e.as_ref().is_none_or(|e| e.spread.is_some())) {
+            return Ok(None);
+        }
+        let mut types = Vec::new();
+        for e in a.elems.iter().flatten() {
+            types.push(match self.type_aside(func, &e.expr)? {
+                Ty::Int => Ty::Num,
+                Ty::Void => return Ok(None),
+                t => t,
+            });
+        }
+        if types.iter().all(|t| *t == types[0]) {
+            return Ok(None);
+        }
+        self.tuple_of(a.span, &types).map(Some)
+    }
+
     pub(super) fn is_tuple(&self, c: usize) -> bool {
         matches!(&self.classes[c].object, Some(Object::Shape(m)) if tuple_members(m))
     }
@@ -421,6 +442,19 @@ impl<'a> Compiler<'a> {
                 }
                 _ => Vec::new(),
             },
+            ast::TsType::TsConditionalType(c) if depth < 100 => self.conditional_literals(c, depth + 1),
+            // `Key<Row, number>`
+            ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::Ident(i), type_params: Some(p), .. }) if depth < 100 && self.aliases.get(&*i.sym).is_some_and(|a| a.type_params.is_some()) => {
+                let alias = self.aliases[&*i.sym];
+                let names = Self::type_param_names(&alias.type_params);
+                let (mut env, mut known) = (HashMap::new(), HashMap::new());
+                for (name, t) in names.into_iter().zip(&p.params) {
+                    let Ok(ty) = self.ty(t) else { return Vec::new() };
+                    env.insert(name.clone(), ty);
+                    known.insert(name, self.literals(t, depth + 1));
+                }
+                self.with_types(env, known, || self.literals(&alias.type_ann, depth + 1))
+            }
             // `Event["type"]`
             ast::TsType::TsIndexedAccessType(a) if depth < 100 => {
                 let names = self.literals(&a.index_type, depth + 1);
@@ -433,6 +467,9 @@ impl<'a> Compiler<'a> {
                 for t in of {
                     let Ty::Obj(c) = t else { return Vec::new() };
                     for n in &names {
+                        if matches!(self.field(c, &n[1..]), Some((_, Ty::Void))) {
+                            continue;
+                        }
                         let Some(l) = self.classes[c].literals.get(&n[1..]) else { return Vec::new() };
                         all.extend(l.iter().cloned());
                     }
@@ -1866,6 +1903,20 @@ impl<'a> Compiler<'a> {
             let ty = self.type_aside(func, other);
             func.narrow = before;
             return Ok(ty.ok().filter(|t| matches!(t, Ty::Arr(_)) && !self.has_elements(*t)));
+        }
+        // `[k, "asc"] as const` where the other one is a pair: also one.
+        let items = |e: &ast::Expr| match strip(e) {
+            ast::Expr::Array(a) => a.elems.len(),
+            ast::Expr::TsConstAssertion(c) => c.expr.as_array().map_or(0, |a| a.elems.len()),
+            _ => 0,
+        };
+        if (items(a) > 0) != (items(b) > 0) && !self.in_javascript {
+            let (other, when, n) = if items(a) > 0 { (b, no, items(a)) } else { (a, yes, items(b)) };
+            let before = func.narrow.clone();
+            func.narrow_to(when.clone());
+            let ty = self.type_aside(func, other);
+            func.narrow = before;
+            return Ok(ty.ok().filter(|t| matches!(t, Ty::Obj(c) if self.is_tuple(*c) && self.classes[*c].fields.len() == n)));
         }
         // `{ next: f }` where the other one is an `Observer`: also one.
         if let (false, (ast::Expr::Object(o), other, when) | (other, ast::Expr::Object(o), when)) = (self.in_javascript, match (strip(a), strip(b)) {

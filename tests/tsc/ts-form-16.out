@@ -1,0 +1,18 @@
+465 15
+eng  { n: 2, mean: 110, min: 100, max: 120, median: 110, sd: 10 }
+ops  { n: 2, mean: 87.5, min: 80, max: 95, median: 87.5, sd: 7.5 }
+hr   { n: 1, mean: 70, min: 70, max: 70, median: 70, sd: 0 }
+[ 'eng:120', 'eng:100', 'hr:70', 'ops:95', 'ops:80' ]
+4 {
+  id: 1,
+  dept: 'eng',
+  pay: 100,
+  at: 2024-01-01T00:00:00.000Z,
+  name: 'Engineering'
+}
+id,dept,pay,at
+1,eng,100,2024-01-01
+2,ops,80,2024-02-01
+3,eng,120,2024-03-01
+4,hr,70,2024-04-01
+5,ops,95,2024-05-01

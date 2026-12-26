@@ -1,0 +1,1 @@
+class C { [Symbol.asyncIterator](): AsyncIterator<number, undefined> { let i = 0; return { next: () => Promise.resolve(i++ < 2 ? { value: i, done: false } : { value: undefined, done: true }) }; } } const f = async (s: AsyncIterable<number>) => { for await (const x of s) console.log(x); }; f(new C());

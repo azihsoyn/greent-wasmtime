@@ -389,6 +389,36 @@ impl<'a> Compiler<'a> {
         self.shape(t.span, out)
     }
 
+    /// The literals of `A extends B ? K : never`, if it has nothing else.
+    pub(super) fn conditional_literals(&self, t: &ast::TsConditionalType, depth: usize) -> Vec<String> {
+        let Ok(ty) = self.ty(&t.check_type) else { return Vec::new() };
+        let literals = self.literals(&t.check_type, depth);
+        let param = named(&t.check_type).filter(|(n, args)| args.is_empty() && self.env().contains_key(*n)).map(|(n, _)| n);
+        let parts: Vec<Vec<String>> = match param {
+            Some(_) if literals.len() > 1 => literals.into_iter().map(|l| vec![l]).collect(),
+            _ => vec![literals],
+        };
+        let mut out = Vec::new();
+        for literals in parts {
+            let one = || {
+                let mut found = Env::new();
+                let yes = self.extends(ty, &literals, &t.extends_type, &mut found).ok()?;
+                let of = if yes { &t.true_type } else { &t.false_type };
+                if is_never(of) {
+                    return Some(Vec::new());
+                }
+                Some(self.literals(of, depth)).filter(|all| found.is_empty() && !all.is_empty())
+            };
+            let all = match param {
+                Some(p) => self.with_type(p, ty, literals.clone(), one),
+                None => one(),
+            };
+            let Some(all) = all else { return Vec::new() };
+            out.extend(all);
+        }
+        out
+    }
+
     /// `A extends B ? X : Y`; for a type parameter `A`, that of each member of
     /// the union that it stands for.
     pub(super) fn conditional_type(&self, t: &ast::TsConditionalType) -> R<Ty> {

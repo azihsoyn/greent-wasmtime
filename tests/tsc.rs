@@ -2017,3 +2017,23 @@ fn ts_wide_programs_match_node() {
         run(&format!("ts-wide-{i}"));
     }
 }
+
+/// Caches, breakers, graphs, plugins, parsers and tables: parameters whose
+/// types only their defaults tell, function expressions that name themselves,
+/// arrays of a recursive type and keys picked by the types of fields.
+#[test]
+fn ts_form_programs_match_node() {
+    for i in 1..=35 {
+        run(&format!("ts-form-{i}"));
+    }
+}
+
+/// A pool, a pipeline, one table behind a mutex, a map-reduce and k-means on
+/// green threads. The output is Node's with `greent:threads` written there for
+/// one thread.
+#[test]
+fn threads_programs_match_one_thread() {
+    for i in 1..=5 {
+        run(&format!("threads-program-{i}"));
+    }
+}

@@ -225,3 +225,69 @@ impl VisitMut for Pairs {
         }
     }
 }
+
+/// The closure `f` with `as const` at the array literals that it returns for
+/// the tuples in `ret`, `[K, V]` or a list of those, if there are any.
+pub(super) fn fixed(f: &ast::Expr, ret: &ast::TsType) -> Option<ast::Expr> {
+    fn tuple(t: &ast::TsType) -> bool {
+        match super::strip_ts(t) {
+            ast::TsType::TsTypeOperator(o) if o.op == ast::TsTypeOperatorOp::ReadOnly => tuple(&o.type_ann),
+            ast::TsType::TsTupleType(t) => t.elem_types.len() > 1,
+            _ => false,
+        }
+    }
+    fn list(t: &ast::TsType) -> bool {
+        match super::strip_ts(t) {
+            ast::TsType::TsTypeOperator(o) if o.op == ast::TsTypeOperatorOp::ReadOnly => list(&o.type_ann),
+            ast::TsType::TsArrayType(a) => tuple(&a.elem_type),
+            ast::TsType::TsTypeRef(r) => {
+                let known = matches!(&r.type_name, ast::TsEntityName::Ident(i) if matches!(&*i.sym, "Array" | "ReadonlyArray" | "Iterable"));
+                known && matches!(r.type_params.as_deref(), Some(p) if matches!(&p.params[..], [t] if tuple(t)))
+            }
+            _ => false,
+        }
+    }
+    struct Fixed {
+        list: bool,
+        found: bool,
+    }
+    impl Fixed {
+        fn literal(&mut self, e: &mut ast::Expr) {
+            match e {
+                ast::Expr::Paren(p) => self.literal(&mut p.expr),
+                ast::Expr::Array(a) if self.list => {
+                    self.list = false;
+                    a.elems.iter_mut().flatten().filter(|e| e.spread.is_none()).for_each(|e| self.literal(&mut e.expr));
+                    self.list = true;
+                }
+                ast::Expr::Array(a) => {
+                    let span = a.span;
+                    *e = ast::Expr::TsConstAssertion(ast::TsConstAssertion { span, expr: Box::new(e.clone()) });
+                    self.found = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    impl VisitMut for Fixed {
+        fn visit_mut_return_stmt(&mut self, r: &mut ast::ReturnStmt) {
+            if let Some(e) = &mut r.arg {
+                self.literal(e);
+            }
+        }
+        fn visit_mut_expr(&mut self, _: &mut ast::Expr) {}
+        fn visit_mut_function(&mut self, _: &mut ast::Function) {}
+        fn visit_mut_class(&mut self, _: &mut ast::Class) {}
+    }
+    let mut to = Fixed { list: list(ret), found: false };
+    if !to.list && !tuple(ret) {
+        return None;
+    }
+    let mut f = super::strip(f).clone();
+    let ast::Expr::Arrow(a) = &mut f else { return None };
+    match &mut *a.body {
+        ast::ArrowFunctionBody::Expr(e) => to.literal(e),
+        ast::ArrowFunctionBody::FunctionBody(b) => b.stmts.visit_mut_with(&mut to),
+    }
+    to.found.then_some(f)
+}
