@@ -1431,7 +1431,7 @@ impl Plainer {
         match e {
             ast::Expr::Ident(i) if !self.own.contains(&*i.sym) => match &*i.sym {
                 "parseInt" => Some(2),
-                "parseFloat" | "isNaN" | "isFinite" | "encodeURIComponent" | "decodeURIComponent" | "encodeURI" | "decodeURI" | "escape" | "unescape" => Some(1),
+                "parseFloat" | "isNaN" | "isFinite" | "encodeURIComponent" | "decodeURIComponent" | "encodeURI" | "decodeURI" | "escape" | "unescape" | "atob" | "btoa" => Some(1),
                 _ => None,
             },
             ast::Expr::Member(m) => match &*m.obj {
@@ -1728,7 +1728,7 @@ impl VisitMut for Plainer {
                     n if self.own.contains(n) => None,
                     "globalThis" | "process" | "Intl" | "JSON" | "Math" | "Reflect" | "Atomics" | "console" | "performance" => Some("object"),
                     "Object" | "Function" | "Array" | "String" | "Number" | "Boolean" | "Symbol" | "BigInt" | "Proxy" | "Promise" | "Date" | "RegExp" | "Map" | "Set" | "WeakMap" | "WeakSet"
-                    | "WeakRef" | "Error" | "TypeError" | "RangeError" | "SyntaxError" | "ArrayBuffer" | "DataView" | "Uint8Array" | "Float64Array" | "Int32Array" | "URL" | "URLSearchParams"
+                    | "WeakRef" | "Error" | "TypeError" | "RangeError" | "SyntaxError" | "ArrayBuffer" | "DataView" | "Uint8Array" | "Float64Array" | "Int32Array" | "Buffer" | "URL" | "URLSearchParams"
                     | "TextEncoder" | "TextDecoder" | "structuredClone" | "queueMicrotask" | "setTimeout" | "setInterval" | "setImmediate" | "clearTimeout" | "clearInterval" => Some("function"),
                     _ => None,
                 };

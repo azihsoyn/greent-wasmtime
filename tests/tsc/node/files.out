@@ -1,5 +1,6 @@
 17 [ 'héllo', '日本 😀', 'more', '' ] 24 true
 [ 0, 200, 255, 10 ] 4 true true
+true 17 aMOpbGxv <Buffer 68 c3 a9 6c> 25
 true false [ 'a', 'bin' ] [ 'b', 'x.txt' ]
 ENOENT: no such file or directory, open 'greent-fs-test/none' true
 EISDIR: illegal operation on a directory, read true

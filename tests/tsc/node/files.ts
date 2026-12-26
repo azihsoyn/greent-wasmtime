@@ -13,6 +13,7 @@ const text = readFileSync(file, "utf8");
 console.log(text.length, text.split("\n"), readFileSync(file).length, readFileSync(file, { encoding: "utf-8" }) === text);
 writeFileSync(dir + "/bin", new Uint8Array([0, 200, 255, 10]));
 console.log([...readFileSync(dir + "/bin")], fs.statSync(dir + "/bin").size, fs.statSync(dir).isDirectory(), fs.statSync(file).isFile());
+const raw = readFileSync(file); console.log(raw.toString() === text, `${raw}`.length, raw.toString("base64", 0, 6), raw.subarray(0, 4), Buffer.concat([raw, Buffer.from("!")]).length);
 console.log(existsSync(file), existsSync(dir + "/none"), fs.readdirSync(dir).sort(), fs.readdirSync(dir + "/a").sort());
 function attempt(f: () => void): void { try { f(); console.log("ok"); } catch (e) { console.log((e as Error).message, e instanceof Error); } }
 attempt(() => { readFileSync(dir + "/none", "utf8"); });

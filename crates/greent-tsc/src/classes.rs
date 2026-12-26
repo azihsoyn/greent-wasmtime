@@ -431,7 +431,7 @@ impl<'a> Compiler<'a> {
                             if sig.infer {
                                 (sig.ret, sig.infer) = (old.ret, old.infer);
                             }
-                            if old.params != sig.params || old.ret != sig.ret {
+                            if (old.params != sig.params || old.ret != sig.ret) && !self.stands_for(&sig, old) {
                                 return self.err(
                                     m.span,
                                     format!("`{name}` overrides a method with another signature"),
@@ -557,6 +557,14 @@ impl<'a> Compiler<'a> {
                 *t = Ty::Int;
             }
         }
+    }
+
+    /// Whether a method like `sig` can be called where one like `old` is
+    /// expected: it can take more and give less, and have more parameters if
+    /// they are optional. `dispatcher` converts the values.
+    fn stands_for(&self, sig: &super::Sig, old: &super::Sig) -> bool {
+        let takes = |(i, t): (usize, &Ty)| old.params.get(i).map_or(self.takes_undefined(*t), |o| self.assignable(*t, *o));
+        !sig.rest && !old.rest && !old.infer && sig.params.iter().enumerate().all(takes) && (old.ret == sig.ret || old.ret == Ty::Void || (sig.ret != Ty::Void && self.assignable(old.ret, sig.ret)))
     }
 
     /// The class that first declares the method `name` that `c` has.
@@ -1750,7 +1758,7 @@ local.set $x
         self.impure(func);
         let defs = self.defs(cid, &name);
         let target = match defs.as_slice() {
-            [d] => {
+            [d] if self.classes[*d].methods.get(&name).is_none_or(|(s, _)| s.params == sig.params && s.ret == sig.ret) => {
                 if !self.subclass(cid, *d) {
                     func.emit(&format!("ref.cast (ref null ${})", self.cname(*d)));
                 }
@@ -1798,9 +1806,9 @@ local.set $x
     }
 
     /// `$d_<C>_<method>`: calls the method of the instance's class.
-    pub(super) fn dispatcher(&self, c: usize, name: &str) -> String {
-        let (sig, _) = &self.classes[c].methods[name];
-        let cn = &self.classes[c].name;
+    pub(super) fn dispatcher(&mut self, c: usize, name: &str) -> String {
+        let sig = self.classes[c].methods[name].0.clone();
+        let cn = self.classes[c].name.clone();
         let mut out = format!("(func $d_{cn}_{name} (param $this {})", self.wt(Ty::Obj(c)));
         for (i, t) in sig.params.iter().enumerate() {
             let _ = write!(out, " (param $a{i} {})", self.wt(*t));
@@ -1812,14 +1820,33 @@ local.set $x
         let _ = writeln!(out, "struct.get $C_{cn} 0{}\nlocal.set $id", self.class_number());
         let impls = self.impls(c, name);
         let call = |d: usize| {
+            let own = self.classes[d].methods.get(name).map_or(sig.clone(), |m| m.0.clone());
             let mut s = String::from("local.get $this\n");
             if !self.subclass(c, d) {
                 let _ = writeln!(s, "ref.cast (ref null ${})", self.cname(d));
             }
-            for i in 0..sig.params.len() {
-                let _ = writeln!(s, "local.get $a{i}");
+            for (i, want) in own.params.iter().enumerate() {
+                match sig.params.get(i) {
+                    None => _ = writeln!(s, "{}", self.undefined_of(*want)),
+                    Some(got) => {
+                        let _ = writeln!(s, "local.get $a{i}");
+                        if got != want {
+                            self.flow(*want, *got);
+                            s.push_str(&self.convert(*got, *want));
+                        }
+                    }
+                }
             }
-            let _ = writeln!(s, "call $m_{}_{name}\nreturn", self.classes[d].name);
+            let _ = writeln!(s, "call $m_{}_{name}", self.classes[d].name);
+            match (sig.ret, own.ret) {
+                (want, got) if want == got => {}
+                (Ty::Void, _) => s.push_str("drop\n"),
+                (want, got) => {
+                    self.flow(want, got);
+                    s.push_str(&self.convert(got, want));
+                }
+            }
+            s.push_str("return\n");
             s
         };
         for (i, (d, ks)) in impls.iter().enumerate() {

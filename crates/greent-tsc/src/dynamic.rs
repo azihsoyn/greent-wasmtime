@@ -364,6 +364,9 @@ impl<'a> Compiler<'a> {
     /// `x.name = value` where `x` is of any type; `None` if it is not.
     pub(super) fn any_assign(&mut self, func: &mut Func, span: Span, m: &ast::MemberExpr, op: Option<ast::BinaryOp>, right: &ast::Expr, keep: bool) -> R<Option<Ty>> {
         let obj = self.aside(func, &m.obj)?.0;
+        if self.is_typed(obj) && matches!(m.prop, ast::MemberProp::Computed(_)) {
+            return Ok(None);
+        }
         let array = if self.loose_arrays(func) { self.non_nullish(obj) } else { obj };
         let element = matches!((array, &m.prop), (Ty::Arr(_), ast::MemberProp::Computed(_)));
         let absent = matches!(self.non_nullish(obj), Ty::Obj(c) if self.not_in_class(c, field(&m.prop).as_deref()));
@@ -775,6 +778,25 @@ impl<'a> Compiler<'a> {
             func.emit("local.get $p_x\ncall $o_id\nlocal.tee $id\ni32.const 0\ni32.ge_s\nif");
             for (c, method) in has {
                 func.emit(&format!("local.get $id\ni32.const {c}\ni32.eq\nif"));
+                if name == "__put" && self.is_typed(Ty::Obj(c)) {
+                    let (scopes, unknown) = (func.scopes.len(), self.unknown());
+                    func.scopes.push(Default::default());
+                    func.emit(&format!("local.get $p_x\nref.cast {}", self.wt(Ty::Obj(c))));
+                    self.bind_local(&mut func, "%o", Ty::Obj(c));
+                    let k = self.piece_arg(&mut func, 0, unknown)?;
+                    let v = self.piece_arg(&mut func, 1, unknown)?;
+                    let prop = ast::ComputedPropName { span: DUMMY_SP, expr: Box::new(call_expr("__elementKey", &k)) };
+                    let to = ast::MemberExpr { span: DUMMY_SP, obj: Box::new(ident("%o")), prop: ast::MemberProp::Computed(prop) };
+                    self.expr(&mut func, &ast::Expr::Assign(ast::AssignExpr {
+                        span: DUMMY_SP,
+                        op: ast::AssignOp::Assign,
+                        left: ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(to)),
+                        right: Box::new(call_expr("__valueToNumber", &v)),
+                    }))?;
+                    func.emit("drop\nglobal.get $undef\nreturn\nend");
+                    func.scopes.truncate(scopes);
+                    continue;
+                }
                 if n > 0 && matches!(name, "__put" | "__remove") {
                     // A record's keys are strings.
                     let unknown = self.unknown();
@@ -1054,6 +1076,11 @@ fn field(p: &ast::MemberProp) -> Option<String> {
         ast::MemberProp::Ident(i) => Some(i.sym.to_string()),
         _ => None,
     }
+}
+
+/// `f(x)`, with the name of a variable.
+fn call_expr(f: &str, x: &str) -> ast::Expr {
+    ast::Expr::Call(call(ident(f), vec![arg(ident(x))]))
 }
 
 /// Code that pushes the `n` arguments of a function that `piece` begins.

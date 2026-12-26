@@ -2481,6 +2481,7 @@ class __Inspector {
     if (all !== x) {
       const n = __size(all);
       if (name !== "ArrayBuffer" && name !== "SharedArrayBuffer") {
+        //%f if (name === "Buffer") { let s = "<Buffer"; for (let i = 0; i < n && i < 50; i++) { const b = __valueAt(all, i); if (typeof b === "number") s += (b < 16 ? " 0" : " ") + b.toString(16); } return s + (n > 50 ? " ... " + (n - 50) + " more byte" + (n > 51 ? "s" : "") : "") + ">"; }
         if (n === 0) return name + "(0) []";
         if (level > this.most) return "[" + name + "]";
         this.indent += 2;
@@ -3283,6 +3284,12 @@ function __any___put(x: unknown, a: unknown[]): unknown {
   }
   __setNamed(x, __keyText(k), a.slice(1));
   return undefined;
+}
+// The element of a typed array that `x[k]` is, or one that none has.
+function __elementKey(k: unknown): number {
+  if (typeof k === "number") return k >= 0 && Math.floor(k) === k ? k : 2147483647;
+  const key = __keyText(k);
+  return __isIndex(key) ? __small(key) : 2147483647;
 }
 function __popOf(x: any): void { x.pop(); }
 function __pushTo(x: any, v: unknown): void { x.push(v); }
