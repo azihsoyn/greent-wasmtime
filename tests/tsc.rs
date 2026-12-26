@@ -1752,3 +1752,9 @@ fn js_big_arrays_match_node() {
 fn big_arrays_between_threads() {
     run("big-arrays-threads");
 }
+
+/// Names of functions of the language, `Error.captureStackTrace` and `EvalError`.
+#[test]
+fn js_gaps_9_match_node() {
+    run_file("js-gaps-9", "js");
+}

@@ -944,6 +944,10 @@ class URIError extends Error {
   constructor(message?: string, options?: { cause?: unknown }) { super(message, options); this.name = "URIError"; }
 }
 
+class EvalError extends Error {
+  constructor(message?: string, options?: { cause?: unknown }) { super(message, options); this.name = "EvalError"; }
+}
+
 function __percent(byte: number): string {
   const digits = "0123456789ABCDEF";
   return "%" + digits.charAt(byte >> 4) + digits.charAt(byte & 15);

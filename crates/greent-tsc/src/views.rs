@@ -239,7 +239,7 @@ impl<'a> Compiler<'a> {
             let _ = writeln!(out, "(return (struct.get $CL 0 {f}))))");
         }
         out.push_str("(i32.const -1))\n");
-        let own: Vec<(String, usize)> = self.fn_table.iter().map(|f| self.fn_names.get(f).cloned().unwrap_or_default()).collect();
+        let own: Vec<(String, usize)> = self.fn_table.iter().map(|f| self.fn_names.get(f).map(|(n, k)| (super::globals::shown(n), *k)).unwrap_or_default()).collect();
         let shown: Vec<usize> = own.iter().map(|f| self.lit_index(f.0.encode_utf16().collect())).collect();
         let empty = self.lit_index(Vec::new());
         out.push_str("(func $v_fname (param $v eqref) (result (ref null $S))\n");

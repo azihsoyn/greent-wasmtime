@@ -360,3 +360,8 @@ impl VisitMut for Known<'_> {
         }
     }
 }
+
+/// Whether the language has a function or class with this name.
+pub(super) fn is_function(name: &str) -> bool {
+    CLASSES.split_whitespace().chain(FUNCTIONS.split_whitespace()).any(|n| n == name)
+}
