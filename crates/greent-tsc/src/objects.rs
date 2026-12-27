@@ -957,7 +957,9 @@ impl<'a> Compiler<'a> {
         }
         // One that is written again stays where it was.
         let mut seen = HashSet::new();
-        let names: Vec<String> = names.into_iter().filter(|n| seen.insert(n.clone())).collect();
+        let mut names: Vec<String> = names.into_iter().filter(|n| seen.insert(n.clone())).collect();
+        // Names that are numbers come first, in their order.
+        names.sort_by_key(|n| n.parse::<u32>().ok().filter(|i| *i != u32::MAX && i.to_string() == *n).map_or((1, 0), |i| (0, i)));
         let class = &self.classes[id].name;
         let all = self.spec.literal_orders.entry(class.clone()).or_default();
         if all.contains(&names) {
@@ -2621,14 +2623,15 @@ impl<'a> Compiler<'a> {
         let mut new = None;
         for (i, p) in o.props.iter().enumerate() {
             let ast::PropOrSpread::Spread(s) = p else { continue };
-            if self.in_javascript || !matches!(strip(&s.expr), ast::Expr::Ident(_) | ast::Expr::Member(_)) {
+            let there = all_there(&s.expr);
+            if self.in_javascript || there.is_none() && !matches!(strip(&s.expr), ast::Expr::Ident(_) | ast::Expr::Member(_)) {
                 continue;
             }
             let ty = self.type_aside(func, &s.expr)?;
             let one = matches!((ty, self.non_nullish(ty)), (Ty::Union(_), t @ Ty::Obj(_)) if self.record_value(t).is_none());
             if one {
                 let to: &mut ast::ObjectLit = new.get_or_insert_with(|| o.clone());
-                to.props[i] = super::pairs::if_so(s, &s.expr, &s.expr);
+                to.props[i] = super::pairs::if_so(s, &s.expr, there.as_ref().unwrap_or(&s.expr));
             }
         }
         Ok(new)
@@ -3039,4 +3042,24 @@ fn one_order(literals: &[Vec<String>], mut names: Vec<String>) -> Vec<String> {
         out.push(names.remove(next));
     }
     out
+}
+
+/// `a.b?.c` as `a.b.c`, for where it is known to be there.
+fn all_there(e: &ast::Expr) -> Option<ast::Expr> {
+    fn plain(e: &ast::Expr) -> Option<ast::Expr> {
+        let of = |m: &ast::MemberExpr| match &m.prop {
+            ast::MemberProp::Computed(_) => None,
+            _ => Some(ast::Expr::Member(ast::MemberExpr { obj: Box::new(plain(&m.obj)?), ..m.clone() })),
+        };
+        match strip(e) {
+            ast::Expr::Ident(_) | ast::Expr::This(_) => Some(strip(e).clone()),
+            ast::Expr::Member(m) => of(m),
+            ast::Expr::OptChain(c) => match &*c.base {
+                ast::OptChainBase::Member(m) => of(m),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    matches!(strip(e), ast::Expr::OptChain(_)).then(|| plain(e)).flatten()
 }

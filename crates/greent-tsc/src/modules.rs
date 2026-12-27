@@ -530,6 +530,7 @@ impl Joiner<'_> {
                 super::class_values::targets(&mut module);
                 super::known::values(&mut module);
                 super::function_props::typed(&mut module);
+                super::quoted::plain(&mut module);
                 super::setters::typed(&mut module);
                 super::growing::on_call(&mut module);
                 super::peeks::rewrite(&mut module);

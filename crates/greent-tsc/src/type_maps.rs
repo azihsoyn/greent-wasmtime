@@ -595,6 +595,27 @@ impl<'a> Compiler<'a> {
             let v = self.with_types(self.env(), HashMap::new(), || self.with_type(name, Ty::Str, Vec::new(), || self.ty(of)))?;
             return self.record(t.span, if t.optional.is_some() { self.optional(v) } else { v });
         }
+        // `{ [E in Event as E["type"]]: (e: E) => void }`: a member for each
+        // object of the union.
+        if let (true, Some(n)) = (names.is_empty(), &t.name_type) {
+            let all = match self.ty(over)? {
+                Ty::Union(u) if !self.is_unknown(Ty::Union(u)) => self.members(u),
+                one => vec![one],
+            };
+            if all.iter().all(|m| matches!(m, Ty::Obj(c) if self.record_value(*m).is_none() && !self.classes[*c].literals.is_empty())) {
+                let mut out: Vec<Member> = Vec::new();
+                for one in all {
+                    let (names, ty) = self.with_type(name, one, Vec::new(), || -> R<(Vec<String>, Ty)> { Ok((self.literals(n, 0), self.ty(of)?)) })?;
+                    let ty = if t.optional.is_some() { self.optional(ty) } else { ty };
+                    for l in names {
+                        if !out.iter().any(|o| o.name == l[1..]) {
+                            out.push(Member { name: l[1..].to_string(), ty, literals: Vec::new(), strings: Vec::new(), given: t.optional.is_none() });
+                        }
+                    }
+                }
+                return self.shape(t.span, out);
+            }
+        }
         if names.is_empty() {
             // Of any name.
             let any = match strip_ts(over) {

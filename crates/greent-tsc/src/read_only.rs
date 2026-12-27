@@ -398,7 +398,9 @@ impl Compiler<'_> {
             },
             _ => false,
         };
-        if !(self.copies_items((to, got)) || pairs || cast && listed) || !listed && !matches!(self.type_aside(func, obj), Ok(Ty::Arr(_))) {
+        // `plugins.filter(Boolean) as Plugin[]` of a `(Plugin | false)[]`
+        let fewer = cast && matches!(got, Ty::Arr(g) if matches!(self.elem(g), Ty::Union(_)) && !self.is_unknown(self.elem(g)) && self.elem(g) != self.elem(k) && self.assignable(self.elem(g), self.elem(k)));
+        if !(self.copies_items((to, got)) || pairs || fewer || cast && listed) || !listed && !matches!(self.type_aside(func, obj), Ok(Ty::Arr(_))) {
             return Ok(got);
         }
         self.same_items(to, got);

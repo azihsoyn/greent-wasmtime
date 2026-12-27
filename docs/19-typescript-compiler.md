@@ -174,6 +174,7 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 - `on<K extends Ev["type"]>(k: K, f: (e: Extract<Ev, { type: K }>) => void)` の `K` は、呼び出しが渡す文字列そのものを表す。その関数の中の `k === "x"` は、コンパイルするときに決まる（`type_maps.rs`、`decided.rs`）
 - `string[] | number[]` のメソッドは、型ごとに 1 回ずつコンパイルする。その中で型の合わない `===` は偽になる。関数の配列の合併型は実行中に見分けられないので、`unknown` として呼ぶ
 - mixin の作るクラスの `this.speak?.()` は、上下のどのクラスにも `speak` がなければ `undefined` になる（`mixins.rs`）
+- 引用符や数字の名前（`"content-type": string`、`404: string`、クラスの `"max-age" = 0`）は、前処理でふつうの名前にする（`quoted.rs`）。`.` を含む名前は、narrowing の区切りと重なるのでまだ受けない
 - `t === "end" ? { t, code: 0 } : { t }` は 1 つの型 `{ t: string, code?: number }` になる。`{ t: "start" } | { t: "end", code: number }` が要る所には、文字列だけが見分ける値として、そのまま渡せる（`objects.rs` の `told_by_strings`）。中身の文字列は確かめない
 - `if (!o[k]) o[k] = []; o[k].push(x)` のように、変数 `k` で選ぶ要素やフィールドの型も絞り込む。`k` が変わったとき、どれかの要素に代入したとき、ほかの関数を呼んだときは忘れる（`narrow.rs`）
 - `(o[k] ??= []).push(x)` の `??=` は、`k` が指すフィールドが空のときだけ右辺を計算する。結果の型は、右辺が `undefined` にならなければ `undefined` を含まない（`records.rs`）
