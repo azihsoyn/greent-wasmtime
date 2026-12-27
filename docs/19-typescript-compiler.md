@@ -164,6 +164,9 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 - 関数の値（`tests.every(t => t(row))` の `t` など）に渡すオブジェクトや配列も、同じように写しを渡す。どの関数が呼ばれるかは分からないので、その引数の型を受け取る関数の値のうち 1 つでも、引数を変えたり取っておいたりするなら、エラーのままにする（`Spec.changing`）。引数をそのまま名前のある関数に渡すときは、渡した先も調べる
 - 自分の関数の中で自分を使う表（`const FN = { SUM: …, AVG: … FN.SUM(xs) … }`）は、`satisfies` が付いていても、`keyof typeof FN` を先に使っていてもよい
 - `undefined as T` は、後で値を入れる変数やフィールドのためのもので、型は `T | undefined` になる
+- `(t["n"] as number)++` や `(o.n as number) += 2` は、`t["n"] = (t["n"] as number) + 1` と同じになる（`pairs.rs`）。`f().n` のように 2 回読むと結果が変わりうるものは、まだエラーになる
+- `const { [k]: _, ...rest } = x` の `k` は、文字列リテラルの型か、フィールドの名前のどれかになる。どれかは実行するまで分からないときは、フィールドごとに場合分けする（`records.rs`）。フィールドが 17 個以上の型では、まだエラーになる
+- `{}` から始まる変数の型を調べている間は、`yield` や `await` の型の推測を取り消すことがある。必要なクラスがまだ無いだけの回で取り消すと、コンパイルが終わらなくなる（`Filled::missing`）
 - `() => Promise<number>` は `() => Promise<unknown>` として使える。関数が返すときに Promise を変換する（`promises.rs` の `promise_as`）。どの変換が要るかは `Spec` が覚える。`Promise<number>[]` を `Promise<unknown>[]` にすることはまだできない
 - 型を書かない `const api = { a() { api.b(); } }` は、型をリテラルから決める。中の関数が使う `api` の型は、次のコンパイルで決まる（`own_name.rs`）
 - `Record` でないオブジェクトの `(p ?? {}) as Record<string, unknown>` は写しになる。そこへ書き込んでも `p` は変わらない

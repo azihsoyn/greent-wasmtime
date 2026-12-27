@@ -1733,6 +1733,27 @@ impl<'a> Compiler<'a> {
             .filter_map(|a| if let ast::Expr::Lit(ast::Lit::Str(s)) = &*a.expr { Some(s.value.to_string_lossy().into_owned()) } else { None })
             .collect();
         if taken.len() + 1 != c.args.len() {
+            // One rest for each field that the key can name.
+            let fields: Vec<String> = self.classes[id].fields.iter().map(|f| f.0.clone()).filter(|n| !n.starts_with('#') && !taken.contains(n)).collect();
+            let at = c.args.iter().skip(1).position(|a| !a.expr.is_lit()).map(|i| i + 1);
+            if let (Some(at), true) = (at.filter(|at| c.args[*at].expr.is_ident()), !self.in_javascript && fields.len() <= 16) {
+                return self.with_value(func, c.span, ty, |this, func, x| {
+                    let call = |key: Option<&str>| {
+                        let mut c = c.clone();
+                        *c.args[0].expr = x.clone();
+                        match key {
+                            Some(k) => *c.args[at].expr = text(k, c.span),
+                            None => drop(c.args.remove(at)),
+                        }
+                        ast::Expr::Call(c)
+                    };
+                    let e = fields.iter().rev().fold(call(None), |alt, name| {
+                        let test = ast::Expr::Bin(ast::BinExpr { span: c.span, op: ast::BinaryOp::EqEqEq, left: c.args[at].expr.clone(), right: Box::new(text(name, c.span)) });
+                        ast::Expr::Cond(ast::CondExpr { span: c.span, test: Box::new(test), cons: Box::new(call(Some(name))), alt: Box::new(alt) })
+                    });
+                    this.expr(func, &e)
+                });
+            }
             return self.err(c.span, "the rest of an object without a key that is computed is not supported yet");
         }
         func.scopes.push(HashMap::new());

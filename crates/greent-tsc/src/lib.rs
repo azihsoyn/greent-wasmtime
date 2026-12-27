@@ -439,8 +439,15 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             let key = c.ty_key(Ty::Num);
             c.spec.guesses.extend(c.filled.never_filled().into_iter().map(|name| (name, key.clone())));
         }
+        let resumed = |k: &str| k.starts_with(resume::GUESS) || k.contains(" again ");
         if c.filled.changed() {
-            c.spec.guesses.retain(|k, _| !k.starts_with(resume::GUESS) && !k.contains(" again "));
+            c.spec.guesses.retain(|k, _| !resumed(k));
+        } else if c.filled.missing() {
+            // What this compile learned of these may be wrong, but what the
+            // ones before it did is not. Without that, the classes that were
+            // missing would never be added below.
+            c.spec.guesses.retain(|k, _| !resumed(k));
+            c.spec.guesses.extend(spec.guesses.iter().filter(|(k, _)| resumed(k)).map(|(k, t)| (k.clone(), t.clone())));
         }
         if c.spec.guesses != spec.guesses {
             // These only grow (`learn`), so this ends.

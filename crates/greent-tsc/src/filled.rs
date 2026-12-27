@@ -11,6 +11,8 @@ use super::{strip, Compiler, Func, Ty};
 pub(super) struct Filled {
     all: Vec<(String, String, String, String, swc_common::Span, Kind)>,
     changed: bool,
+    /// Whether a type of one was not there yet: the next compile has it.
+    missing: bool,
     /// Those of whose elements nothing is known.
     open: Vec<String>,
     /// Whether no element of one of them, or of a `{}`, is known for sure.
@@ -22,6 +24,10 @@ impl Filled {
     /// out about async functions may be wrong then.
     pub(super) fn changed(&self) -> bool {
         self.changed
+    }
+
+    pub(super) fn missing(&self) -> bool {
+        self.missing
     }
 
     /// Those that nothing was put into: numbers, as nothing else is known.
@@ -105,7 +111,7 @@ impl Compiler<'_> {
             return None;
         };
         let ty = self.container(kind, elem);
-        self.filled.changed |= ty.is_none();
+        self.filled.missing |= ty.is_none();
         ty
     }
 
@@ -225,7 +231,7 @@ impl Compiler<'_> {
         }
         let known = self.known_as(&at.guess);
         let Some(to) = self.widened(known, &at.path, got) else {
-            self.filled.changed = true;
+            self.filled.missing = true;
             return;
         };
         // A `?` that is unknown takes everything, and says nothing.
@@ -240,7 +246,7 @@ impl Compiler<'_> {
     /// that.
     fn fill_empty(&mut self, at: At, kind: Kind) {
         let Some(one) = self.container(kind, Ty::Num) else {
-            self.filled.changed = true;
+            self.filled.missing = true;
             return;
         };
         let has = |me: &Self, t: Ty| {

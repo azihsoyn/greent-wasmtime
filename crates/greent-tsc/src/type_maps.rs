@@ -124,6 +124,21 @@ impl Visit for ReadsBy<'_> {
     }
 }
 
+/// `...rest` in a pattern (`desugar.rs`).
+fn is_rest(c: &ast::CallExpr) -> bool {
+    matches!(&c.callee, ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Ident(i) if &*i.sym == "__rest"))
+}
+
+/// Whether there is a `const { [k]: _, ...rest } = x`.
+struct LeftOut<'k>(&'k str, bool);
+
+impl Visit for LeftOut<'_> {
+    fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        self.1 |= is_rest(c) && c.args.iter().skip(1).any(|a| matches!(&*a.expr, ast::Expr::Ident(i) if &*i.sym == self.0));
+        c.visit_children_with(self);
+    }
+}
+
 /// `o[k]` as `o["login"]` for the variables and their texts, and their names
 /// as they were.
 struct Keyed<'k>(&'k [(String, String, String)]);
@@ -141,7 +156,7 @@ impl VisitMut for Keyed<'_> {
     }
     // `this.on(k, f)`: the method is for this key as well.
     fn visit_mut_call_expr(&mut self, c: &mut ast::CallExpr) {
-        if matches!(&c.callee, ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Member(m) if m.obj.is_this())) {
+        if matches!(&c.callee, ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Member(m) if m.obj.is_this())) || is_rest(c) {
             for a in c.args.iter_mut().filter(|a| a.spread.is_none()) {
                 if let ast::Expr::Ident(i) = super::strip(&a.expr) {
                     if let Some((_, _, text)) = self.0.iter().find(|k| *i.sym == *k.1) {
@@ -226,7 +241,12 @@ impl<'a> Compiler<'a> {
                 f.body.visit_with(&mut reads);
                 reads.1 > 1
             };
-            if !uses.found && !of_record && (is_text || !matches!(&f.params[i].pat, ast::Pat::Ident(b) if several(&b.id.sym))) {
+            let mut left = LeftOut("", false);
+            if let ast::Pat::Ident(b) = &f.params[i].pat {
+                left.0 = &b.id.sym;
+                f.body.visit_with(&mut left);
+            }
+            if !uses.found && !of_record && !left.1 && (is_text || !matches!(&f.params[i].pat, ast::Pat::Ident(b) if several(&b.id.sym))) {
                 continue;
             }
             let Some(ast::ExprOrSpread { spread: None, expr }) = args.get(i) else { continue };

@@ -378,6 +378,56 @@ where
     }
 }
 
+/// `(o.n as number) += 2` as `o.n = (o.n as number) + 2`, and the same for
+/// `++` and `--`, if reading `o.n` twice makes no difference.
+fn cast_target(e: &ast::Expr) -> Option<ast::Expr> {
+    fn plain(e: &ast::Expr) -> bool {
+        match super::strip(e) {
+            ast::Expr::Ident(_) | ast::Expr::This(_) | ast::Expr::Lit(_) => true,
+            ast::Expr::Member(m) => plain(&m.obj) && if let ast::MemberProp::Computed(k) = &m.prop { plain(&k.expr) } else { true },
+            ast::Expr::TsAs(a) => plain(&a.expr),
+            ast::Expr::TsNonNull(n) => plain(&n.expr),
+            _ => false,
+        }
+    }
+    let place = |e: &ast::Expr| -> Option<ast::AssignTarget> {
+        match super::desugar::uncast(e) {
+            ast::Expr::Member(m) if plain(e) => Some(m.clone().into()),
+            ast::Expr::Ident(i) => Some(ast::BindingIdent::from(i.clone()).into()),
+            _ => None,
+        }
+    };
+    let bin = |span, op, left: &ast::Expr, right| Box::new(ast::Expr::Bin(ast::BinExpr { span, op, left: Box::new(left.clone()), right }));
+    match e {
+        ast::Expr::Update(u) => {
+            let of = super::strip(&u.arg);
+            if !of.is_ts_as() {
+                return None;
+            }
+            let one = || Box::new(ast::Expr::Lit(ast::Lit::Num(ast::Number { span: u.span, value: 1.0, raw: None })));
+            let (to, back) = if u.op == ast::UpdateOp::PlusPlus { (ast::BinaryOp::Add, ast::BinaryOp::Sub) } else { (ast::BinaryOp::Sub, ast::BinaryOp::Add) };
+            let set = ast::Expr::Assign(ast::AssignExpr { span: u.span, op: ast::AssignOp::Assign, left: place(of)?, right: bin(u.span, to, of, one()) });
+            Some(if u.prefix { set } else { *bin(u.span, back, &set, one()) })
+        }
+        ast::Expr::Assign(a) => {
+            let of = match &a.left {
+                ast::AssignTarget::Simple(ast::SimpleAssignTarget::Paren(p)) => super::strip(&p.expr).clone(),
+                ast::AssignTarget::Simple(ast::SimpleAssignTarget::TsAs(t)) => ast::Expr::TsAs(t.clone()),
+                _ => return None,
+            };
+            if !of.is_ts_as() {
+                return None;
+            }
+            let right = match a.op {
+                ast::AssignOp::Assign => a.right.clone(),
+                op => bin(a.span, op.to_update()?, &of, a.right.clone()),
+            };
+            Some(ast::Expr::Assign(ast::AssignExpr { span: a.span, op: ast::AssignOp::Assign, left: place(&of)?, right }))
+        }
+        _ => None,
+    }
+}
+
 impl VisitMut for Pairs {
     fn visit_mut_stmts(&mut self, all: &mut Vec<ast::Stmt>) {
         all.visit_mut_children_with(self);
@@ -469,6 +519,9 @@ impl VisitMut for Pairs {
     }
 
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        if let Some(new) = cast_target(e) {
+            *e = new;
+        }
         e.visit_mut_children_with(self);
         // `Array(n)` is `new Array(n)`.
         if let ast::Expr::Call(c) = e {
