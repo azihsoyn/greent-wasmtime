@@ -350,7 +350,8 @@ impl<'a> Compiler<'a> {
                 type_args = Some(Box::new(ast::TsTypeParamInstantiation { span: c.span, params: vec![Box::new(any)] }));
             }
         }
-        // `reduce((a, b) => { ...; return a; }, {})` of records: one of them.
+        // `reduce((a, b) => { ...; return a; }, {})` of records: one of them,
+        // or the record that is expected.
         let empty = |e: &ast::Expr| match strip(e) {
             ast::Expr::Object(o) => o.props.is_empty(),
             ast::Expr::Array(a) => a.elems.is_empty(),
@@ -360,19 +361,21 @@ impl<'a> Compiler<'a> {
             ("reduce" | "reduceRight", [f, first], None) if !self.in_javascript && !spread && empty(&first.expr) => {
                 let open = matches!(strip(&f.expr), ast::Expr::Arrow(a) if matches!(a.params.first(), Some(ast::Pat::Ident(p)) if p.type_ann.is_none()));
                 let list = matches!(strip(&first.expr), ast::Expr::Array(_));
-                open && if list { matches!(elem, Ty::Arr(_)) } else { self.record_value(elem).is_some() }
+                let fits = |t: &Ty| if list { matches!(t, Ty::Arr(_)) } else { self.record_value(*t).is_some() };
+                let hint = func.expected.filter(|(at, _)| *at == c.span).map(|(_, h)| self.non_nullish(h));
+                hint.filter(fits).or(Some(elem).filter(fits)).filter(|_| open)
             }
-            _ => false,
+            _ => None,
         };
-        if same {
+        if let Some(same) = same {
             const ELEM: &str = "%elem";
             let mut env = self.type_env.borrow().last().cloned().unwrap_or_default();
-            env.insert(ELEM.to_string(), elem);
+            env.insert(ELEM.to_string(), same);
             self.type_env.borrow_mut().push(env);
             type_args = Some(Box::new(ast::TsTypeParamInstantiation { span: c.span, params: vec![Box::new(type_named(ELEM, c.span))] }));
         }
         let ret = self.library_call(func, c.span, &name, ty, args.clone(), type_args.as_deref());
-        if same {
+        if same.is_some() {
             self.type_env.borrow_mut().pop();
         }
         let ret = ret?;

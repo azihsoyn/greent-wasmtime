@@ -39,6 +39,7 @@ export class Process {
   exit(code?: number): never {
     // Only the thread of a `Worker` ends.
     if (__self.id !== 0) throw new __ThreadExit(code ?? this.code ?? 0);
+    __ending(code ?? this.code ?? 0);
     __flush();
     __wasi_proc_exit(code ?? this.code ?? 0);
     throw new Error("the program has ended");

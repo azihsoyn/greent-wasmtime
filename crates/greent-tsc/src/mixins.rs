@@ -7,9 +7,9 @@
 //! This is for functions at the top level of a file that are only called,
 //! in that file, with the names of classes or with such calls.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use swc_common::{BytePos, Span};
+use swc_common::{BytePos, Span, Spanned};
 use swc_ecma_ast as ast;
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
@@ -348,6 +348,7 @@ pub(super) fn typed(module: &mut ast::Module, names: &[(String, String)]) {
     for (name, class) in &same {
         module.visit_mut_with(&mut Global(name, class));
     }
+    without_members(module, &made);
     type Constructor = Option<Vec<ast::ParamOrTsParamProp>>;
     let mut known: HashMap<String, (Option<String>, Constructor)> = HashMap::new();
     for i in &mut module.body {
@@ -372,6 +373,112 @@ pub(super) fn typed(module: &mut ast::Module, names: &[(String, String)]) {
         }
         let own = c.class.body.iter().find_map(|m| if let ast::ClassMember::Constructor(k) = m { Some(k.params.clone()) } else { None });
         known.insert(name, (parent, own));
+    }
+}
+
+/// `this.speak?.()` in a class that a mixin made is `undefined` if none of the
+/// classes above and below it has a `speak`: the type that the mixin asks for
+/// says that it may be missing.
+fn without_members(module: &mut ast::Module, made: &impl Fn(&str) -> bool) {
+    struct Without(HashSet<String>);
+    impl Without {
+        /// Whether `e` ends early because of a member that is missing.
+        fn ends(&self, e: &ast::Expr) -> bool {
+            match bare(e) {
+                ast::Expr::OptChain(o) => {
+                    let of = match &*o.base {
+                        ast::OptChainBase::Call(c) => &c.callee,
+                        ast::OptChainBase::Member(m) => &m.obj,
+                    };
+                    let missing = |e: &ast::Expr| match bare(e) {
+                        ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) => obj.is_this() && !self.0.contains(&*p.sym),
+                        _ => false,
+                    };
+                    o.optional && missing(of) || self.ends(of)
+                }
+                ast::Expr::Member(m) => self.ends(&m.obj),
+                ast::Expr::Call(c) => c.callee.as_expr().is_some_and(|f| self.ends(f)),
+                _ => false,
+            }
+        }
+    }
+    impl VisitMut for Without {
+        fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+            if matches!(e, ast::Expr::OptChain(_)) && self.ends(e) {
+                *e = ast::Expr::Ident(ast::Ident::new_no_ctxt("undefined".into(), e.span()));
+                return;
+            }
+            if let ast::Expr::Bin(b) = e {
+                if b.op == ast::BinaryOp::NullishCoalescing && self.ends(&b.left) {
+                    *e = std::mem::replace(&mut *b.right, ast::Expr::Invalid(ast::Invalid { span: b.span }));
+                    return self.visit_mut_expr(e);
+                }
+            }
+            e.visit_mut_children_with(self);
+        }
+        // They have a `this` of their own.
+        fn visit_mut_function(&mut self, _: &mut ast::Function) {}
+        fn visit_mut_class(&mut self, _: &mut ast::Class) {}
+    }
+    let mut classes: HashMap<String, (Option<String>, HashSet<String>)> = HashMap::new();
+    for i in &module.body {
+        let Some(ast::Decl::Class(c)) = decl(i) else { continue };
+        let parent = match c.class.super_class.as_deref().map(bare) {
+            None => None,
+            Some(ast::Expr::Ident(p)) => Some(p.sym.to_string()),
+            // One that is not known has no entry.
+            Some(_) => Some(String::new()),
+        };
+        let mut own = HashSet::new();
+        for m in &c.class.body {
+            let key = match m {
+                ast::ClassMember::Method(m) => &m.key,
+                ast::ClassMember::ClassProp(p) => &p.key,
+                ast::ClassMember::Constructor(k) => {
+                    for p in &k.params {
+                        if let ast::ParamOrTsParamProp::TsParamProp(ast::TsParamProp { param: ast::TsParamPropParam::Ident(p), .. }) = p {
+                            own.insert(p.id.sym.to_string());
+                        }
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            own.extend(super::objects::prop_name(key));
+        }
+        classes.insert(c.ident.sym.to_string(), (parent, own));
+    }
+    // The classes from `name` up, if the file has them all.
+    let above = |name: &str| {
+        let (mut out, mut at) = (Vec::new(), Some(name.to_string()));
+        while let Some(n) = at {
+            let (parent, _) = classes.get(&n).filter(|_| !out.contains(&n))?;
+            out.push(n);
+            at = parent.clone();
+        }
+        Some(out)
+    };
+    for i in &mut module.body {
+        let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Class(c))) = i else { continue };
+        let name = c.ident.sym.to_string();
+        if !made(&name) {
+            continue;
+        }
+        let Some(mut related) = above(&name) else { continue };
+        for k in classes.keys() {
+            if let Some(up) = above(k).filter(|up| up.contains(&name)) {
+                related.extend(up);
+            }
+        }
+        let mut without = Without(related.iter().flat_map(|c| classes[c].1.iter().cloned()).collect());
+        for m in &mut c.class.body {
+            match m {
+                ast::ClassMember::Method(m) if !m.is_static => m.function.visit_mut_children_with(&mut without),
+                ast::ClassMember::ClassProp(p) if !p.is_static => p.value.visit_mut_with(&mut without),
+                ast::ClassMember::Constructor(k) => k.body.visit_mut_with(&mut without),
+                _ => {}
+            }
+        }
     }
 }
 

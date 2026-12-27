@@ -457,10 +457,14 @@ impl<'a> Compiler<'a> {
                     // the same field, which gets another value.
                     let old = self.classes[id].parent.and_then(|k| self.classes[k].fields.iter().find(|(f, _)| *f == *key.sym)).map(|f| f.1);
                     if let (Some(old), true) = (old, p.value.is_some() || p.declare || self.is_abstract_field(id, &key.sym)) {
-                        let new = match &p.type_ann {
+                        let mut new = match &p.type_ann {
                             Some(t) => self.ty(&t.type_ann)?,
                             None => old,
                         };
+                        // `code;`, which only the constructor gives a value.
+                        if self.is_unknown(new) && !self.is_unknown(old) && p.value.is_none() {
+                            new = old;
+                        }
                         if new == old || (new.numeric() && old.numeric()) || self.assignable(old, new) {
                             if let Some(t) = &p.type_ann {
                                 let literals = self.literals(&t.type_ann, 0);
@@ -1689,7 +1693,12 @@ impl<'a> Compiler<'a> {
             ast::MemberProp::Computed(_) if !func.raw && !func.narrow.is_empty() => self.member_path(func, m).filter(|(k, _)| k.ends_with(']')),
             _ => None,
         };
+        // The library's functions that read it change nothing.
+        let before = element.is_some().then(|| func.narrow.clone());
         let got = self.member_as_it_is(func, m)?;
+        if let Some(before) = before {
+            func.narrow = before;
+        }
         match element.map(|(k, ty)| (func.narrowed(&k), ty)) {
             Some((Some(t), ty)) if ty == got => {
                 self.from_union(func, t);
@@ -2089,7 +2098,7 @@ impl<'a> Compiler<'a> {
 
     /// What `make(one, t)` gives for the value on the stack, a union `of` the
     /// types `all`: `one` is the value as the `t` that it is.
-    fn each_member(&mut self, func: &mut Func, span: Span, of: Ty, all: Vec<Ty>, mut make: impl FnMut(&mut Self, &mut Func, ast::Expr, Ty) -> R<Ty>) -> R<Ty> {
+    pub(super) fn each_member(&mut self, func: &mut Func, span: Span, of: Ty, all: Vec<Ty>, mut make: impl FnMut(&mut Self, &mut Func, ast::Expr, Ty) -> R<Ty>) -> R<Ty> {
         let n = func.label_ids;
         func.label_ids += 1;
         let (any, one) = (format!("%any{n}"), format!("%one{n}"));
@@ -2105,7 +2114,10 @@ impl<'a> Compiler<'a> {
             let r = self.expr(func, &value).and_then(|_| {
                 self.from_union(func, *t);
                 self.bind_local(func, &one, *t);
-                make(self, func, super::records::ident(&one, span), *t)
+                self.one_of += 1;
+                let r = make(self, func, super::records::ident(&one, span), *t);
+                self.one_of -= 1;
+                r
             });
             func.scopes.pop();
             arms.push((*t, std::mem::replace(&mut func.code, before), r?));
@@ -2467,6 +2479,13 @@ local.set $x
             let arrays = all.iter().filter(|t| matches!(t, Ty::Arr(_))).count();
             if !self.in_javascript && arrays > 0 && lists.len() == arrays && all.iter().all(|t| matches!(t, Ty::Arr(_)) || has(t)) {
                 return self.each_method(func, c, m, obj, all);
+            }
+            // `((v: string) => R)[] | ((v: number) => R)[]`, which nothing tells
+            // apart as the program runs.
+            if !self.in_javascript && all.iter().all(|t| matches!(t, Ty::Arr(k) if matches!(self.elem(*k), Ty::Fn(_)))) {
+                let unknown = self.unknown();
+                self.coerce(func, m.span, unknown, obj)?;
+                return self.any_method(func, c.span, &p.sym, &c.args);
             }
             if let Some(rest) = self.with_member(u, &p.sym) {
                 self.from_union(func, rest);

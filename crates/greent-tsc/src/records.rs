@@ -319,6 +319,7 @@ impl<'a> Compiler<'a> {
     /// properties.
     pub(super) fn named_record(&self, span: Span, values: Vec<Ty>, members: Vec<super::objects::Member>) -> R<Ty> {
         let mut value = self.union_of(values);
+        let others = value;
         for m in &members {
             let there = match m.ty {
                 Ty::Opt => Ty::Num,
@@ -335,7 +336,22 @@ impl<'a> Compiler<'a> {
         }
         let shape = self.shape(span, members)?;
         self.wanted.borrow_mut().insert(NAMED.into());
-        self.instance_with(span, "`Record`", (NAMED.into(), vec![self.ty_key(value), self.ty_key(shape)])).map(Ty::Obj)
+        let mut key = vec![self.ty_key(value), self.ty_key(shape)];
+        if others != value && !self.in_javascript {
+            key.push(self.ty_key(others));
+        }
+        self.instance_with(span, "`Record`", (NAMED.into(), key)).map(Ty::Obj)
+    }
+
+    /// The type of the other properties of record `ty`, if those that it knows
+    /// have values of more types: `string` for a `Record<string, string> &
+    /// { children?: Child[] }`.
+    fn others_of(&self, ty: Ty) -> Option<Ty> {
+        let Ty::Obj(c) = ty else { return None };
+        match &self.classes[c].generic {
+            Some((g, args)) if g == NAMED => args.get(2).copied(),
+            _ => None,
+        }
     }
 
     /// The object type with the properties that record `ty` knows.
@@ -511,6 +527,7 @@ impl<'a> Compiler<'a> {
     pub(super) fn record_read(&mut self, func: &mut Func, m: &ast::MemberExpr, obj: Ty, value: Ty, missing: Missing) -> R<Ty> {
         let Some(key) = key_of(&m.prop, m.span) else { return self.err(m.span, "this property is not supported yet") };
         let named = self.named_field(obj, &key);
+        let literal = matches!(strip(&key), ast::Expr::Lit(ast::Lit::Str(_)));
         let ty = self.accessor(func, m.span, obj, "__get", vec![arg(key)])?;
         if let Some(field) = named {
             if ty != Ty::Opt || !field.numeric() && field != Ty::Opt {
@@ -518,6 +535,16 @@ impl<'a> Compiler<'a> {
             }
             return Ok(field);
         }
+        // Only for a name: another key can be one of those that it knows.
+        let value = match self.others_of(obj).filter(|_| literal) {
+            Some(others) if missing != Missing::Trap => {
+                let to = self.optional(others);
+                self.from_union(func, to);
+                return Ok(to);
+            }
+            Some(others) => others,
+            None => value,
+        };
         if missing != Missing::Trap {
             return Ok(ty);
         }
@@ -781,6 +808,22 @@ impl<'a> Compiler<'a> {
         })
     }
 
+    /// After `o[k] = right` or `o[k] ??= right`: if `right` is there, `o[k]` is.
+    pub(super) fn stored_by_key(&mut self, func: &mut Func, m: &ast::MemberExpr, op: Option<ast::BinaryOp>, right: &ast::Expr) {
+        if self.in_javascript || func.name.starts_with("__") {
+            return;
+        }
+        super::narrow::forget_elements(func);
+        if !matches!(op, None | Some(ast::BinaryOp::NullishCoalescing | ast::BinaryOp::LogicalOr)) {
+            return;
+        }
+        let Some((key, ty)) = self.member_path(func, m).filter(|(k, _)| k.ends_with(']')) else { return };
+        let there = self.non_nullish(ty);
+        if there != ty && self.sure_value(func, right) {
+            func.narrow_to(vec![(key, there)]);
+        }
+    }
+
     /// Whether `e` is never `null` or `undefined` by its type.
     fn sure_value(&mut self, func: &mut Func, e: &ast::Expr) -> bool {
         match strip(e) {
@@ -900,7 +943,15 @@ impl<'a> Compiler<'a> {
                             t => vec![t],
                         };
                         let all = this.members(u);
-                        if parts.iter().all(|p| all.contains(p)) { *ty } else { got }
+                        let both: Vec<Ty> = parts.iter().copied().filter(|p| all.contains(p)).collect();
+                        if both.len() == parts.len() {
+                            *ty
+                        } else if both.is_empty() {
+                            got
+                        } else {
+                            // A `number` of a `number | boolean` for an `a?: number`.
+                            this.union_of(both)
+                        }
                     }
                     _ => got,
                 };
@@ -1485,7 +1536,13 @@ impl<'a> Compiler<'a> {
         if let ([x], true) = (c.args.as_slice(), func.binding("Object").is_none()) {
             // How much of the object can still change.
             if let Some(i) = ["preventExtensions", "seal", "freeze"].iter().position(|n| of_object(&n)) {
-                let ty = self.expr(func, &x.expr)?;
+                // The literal is made as what is expected of it.
+                let hint = match &c.type_args {
+                    Some(t) if t.params.len() == 1 => Some(self.ty(&t.params[0])?),
+                    _ => func.expected.filter(|(at, _)| *at == c.span).map(|(_, h)| h),
+                };
+                let hint = hint.filter(|_| !self.in_javascript && matches!(strip(&x.expr), ast::Expr::Object(_) | ast::Expr::Array(_)));
+                let ty = self.expr_hint(func, &x.expr, hint)?;
                 let known = self.spec.library.contains("__changes");
                 if !known || matches!(ty, Ty::Int | Ty::Num | Ty::Bool | Ty::Str | Ty::Undef | Ty::Null) {
                     return Ok(Some(ty));
@@ -1782,6 +1839,17 @@ impl<'a> Compiler<'a> {
             let names = c.args[1..].iter().map(|a| arg(as_text((*a.expr).clone(), c.span))).collect();
             return self.library_call(func, c.span, "__restOf", ty, names, None);
         }
+        if let Ty::Union(u) = ty {
+            // `const { id, ...rest } = shape`, a union of objects.
+            let all = self.members(u);
+            if all.iter().all(|t| matches!(t, Ty::Obj(_))) {
+                return self.each_member(func, c.span, ty, all, |this, func, one, _| {
+                    let mut c = c.clone();
+                    c.args[0] = arg(one);
+                    this.object_rest(func, &c)
+                });
+            }
+        }
         let Ty::Obj(id) = ty else { return self.err(c.span, format!("the rest of {} is not supported yet", self.tn(ty))) };
         let taken: Vec<String> = c.args[1..]
             .iter()
@@ -1824,7 +1892,15 @@ impl<'a> Compiler<'a> {
             });
             ast::Expr::Object(ast::ObjectLit { span: c.span, props: props.collect() })
         };
-        let base = self.aside_hint(func, &rest(self, id, ident(&of, c.span)), None);
+        // `ok: true` of a member of a union stays one.
+        let hint = if self.in_javascript || self.classes[id].object.is_none() || self.classes[id].literals.values().all(|l| l.is_empty()) {
+            None
+        } else {
+            let mut members = self.members_of(id, c.span)?;
+            members.retain(|m| !taken.contains(&m.name));
+            if members.iter().all(|m| m.literals.is_empty()) { None } else { Some(self.shape(c.span, members)?) }
+        };
+        let base = self.aside_hint(func, &rest(self, id, ident(&of, c.span)), hint);
         // One of a type with more fields has them in the rest.
         let wider = if self.in_javascript || func.name.starts_with("__") { Vec::new() } else { self.wider(id) };
         let (to, mut code) = match base {
@@ -1958,13 +2034,17 @@ impl<'a> Compiler<'a> {
             t => self.err(span, format!("`{name}` of {} is not supported yet", self.tn(t))),
         };
         match (name, args) {
+            // `Record<never, never>` is `{}`.
+            ("Record", [k, _]) if super::type_maps::is_never(k) => self.shape(span, Vec::new()),
             ("Record", [_, v]) => self.record(span, self.ty(v)?),
             ("NonNullable", [t]) => Ok(self.non_nullish(self.ty(t)?)),
             ("Partial" | "Required", [t]) => {
                 // A read of a record gives `undefined` where there is nothing.
                 let of = self.ty(t)?;
-                if self.record_value(of).is_some() {
-                    return Ok(of);
+                if let Some(v) = self.record_value(of) {
+                    self.partial[0].set(true);
+                    let wide = name == "Partial" && self.spec.partial_records && !self.takes_undefined(v);
+                    return if wide { self.record(span, self.optional(v)) } else { Ok(of) };
                 }
                 let mut all = fields(t)?;
                 for m in &mut all {

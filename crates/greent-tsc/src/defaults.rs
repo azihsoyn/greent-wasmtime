@@ -133,6 +133,22 @@ impl VisitMut for Defaults {
         a.visit_mut_children_with(self);
     }
 
+    // `((x: number, { y } = { y: 2 }) => x + y)(1)`
+    fn visit_mut_call_expr(&mut self, c: &mut ast::CallExpr) {
+        if let ast::Callee::Expr(f) = &mut c.callee {
+            let mut f = &mut **f;
+            while let ast::Expr::Paren(p) = f {
+                f = &mut p.expr;
+            }
+            match f {
+                ast::Expr::Arrow(a) => a.params.iter_mut().for_each(give),
+                ast::Expr::Fn(f) => f.function.params.iter_mut().for_each(|p| give(&mut p.pat)),
+                _ => {}
+            }
+        }
+        c.visit_mut_children_with(self);
+    }
+
     fn visit_mut_fn_decl(&mut self, f: &mut ast::FnDecl) {
         f.function.params.iter_mut().for_each(|p| give(&mut p.pat));
         f.visit_mut_children_with(self);

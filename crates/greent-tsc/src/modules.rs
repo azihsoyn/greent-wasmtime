@@ -18,26 +18,27 @@ use super::{desugar, resume, R};
 const LIBRARY: &str = include_str!("library.ts");
 
 /// The name of `export default` with a value or with an unnamed declaration.
-/// The global `crypto`, if the file uses it, as an import of `node:crypto`.
-fn global_crypto(m: &mut ast::Module) {
-    let mut free = super::nested::Free::default();
-    m.visit_with(&mut free);
-    let mut declared_here = HashSet::new();
+/// The names that a file declares or imports at its top.
+fn declared_at_top(m: &ast::Module) -> HashSet<String> {
+    let mut out = HashSet::new();
     for i in &m.body {
         match i {
-            ast::ModuleItem::Stmt(ast::Stmt::Decl(d)) => declared(d, &mut declared_here),
-            ast::ModuleItem::ModuleDecl(ast::ModuleDecl::Import(i)) => declared_here.extend(i.specifiers.iter().map(|s| s.local().sym.to_string())),
-            ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(e)) => declared(&e.decl, &mut declared_here),
+            ast::ModuleItem::Stmt(ast::Stmt::Decl(d)) => declared(d, &mut out),
+            ast::ModuleItem::ModuleDecl(ast::ModuleDecl::Import(i)) => out.extend(i.specifiers.iter().map(|s| s.local().sym.to_string())),
+            ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(e)) => declared(&e.decl, &mut out),
             _ => {}
         }
     }
-    if !free.names.contains("crypto") || declared_here.contains("crypto") {
-        return;
-    }
+    out
+}
+
+/// Adds an import of the module `from` as `local`. A `script` without imports
+/// stays one, so it gets a `require`.
+fn add_import(m: &mut ast::Module, local: &str, from: &str, script: bool) {
     let span = m.span;
-    let local = ast::Ident::new_no_ctxt("crypto".into(), span);
-    let from = ast::Str { span, value: "node:crypto".into(), raw: None };
-    let item = if m.body.iter().any(|i| i.is_module_decl()) {
+    let local = ast::Ident::new_no_ctxt(local.into(), span);
+    let from = ast::Str { span, value: from.into(), raw: None };
+    let item = if !script || m.body.iter().any(|i| i.is_module_decl()) {
         let specifiers = vec![ast::ImportSpecifier::Namespace(ast::ImportStarAsSpecifier { span, local })];
         ast::ModuleItem::ModuleDecl(ast::ModuleDecl::Import(ast::ImportDecl { span, specifiers, src: Box::new(from), type_only: false, with: None, phase: Default::default() }))
     } else {
@@ -46,6 +47,142 @@ fn global_crypto(m: &mut ast::Module) {
         ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span, kind: ast::VarDeclKind::Const, decls: vec![d], ..Default::default() }))))
     };
     m.body.insert(0, item);
+}
+
+/// The global `crypto`, if the file uses it, as an import of `node:crypto`.
+fn global_crypto(m: &mut ast::Module) {
+    let mut free = super::nested::Free::default();
+    m.visit_with(&mut free);
+    if free.names.contains("crypto") && !declared_at_top(m).contains("crypto") {
+        add_import(m, "crypto", "node:crypto", true);
+    }
+}
+
+/// `EventEmitter<{ done: [number] }>` as `EventEmitter`, whose listeners take
+/// anything.
+fn emitters(m: &mut ast::Module) {
+    struct Plain(HashSet<String>);
+    impl VisitMut for Plain {
+        fn visit_mut_class(&mut self, c: &mut ast::Class) {
+            if matches!(c.super_class.as_deref(), Some(ast::Expr::Ident(i)) if self.0.contains(&*i.sym)) {
+                c.super_type_params = None;
+            }
+            c.visit_mut_children_with(self);
+        }
+        fn visit_mut_new_expr(&mut self, n: &mut ast::NewExpr) {
+            if matches!(&*n.callee, ast::Expr::Ident(i) if self.0.contains(&*i.sym)) {
+                n.type_args = None;
+            }
+            n.visit_mut_children_with(self);
+        }
+        fn visit_mut_ts_type_ref(&mut self, r: &mut ast::TsTypeRef) {
+            if matches!(&r.type_name, ast::TsEntityName::Ident(i) if self.0.contains(&*i.sym)) {
+                r.type_params = None;
+            }
+            r.visit_mut_children_with(self);
+        }
+    }
+    let mut names = HashSet::new();
+    for i in &m.body {
+        let ast::ModuleItem::ModuleDecl(ast::ModuleDecl::Import(i)) = i else { continue };
+        if matches!(&*i.src.value.to_string_lossy(), "events" | "node:events") {
+            let emitter = |s: &&ast::ImportSpecifier| match s {
+                ast::ImportSpecifier::Named(n) => n.imported.as_ref().map_or(n.local.sym.to_string(), |i| i.atom().to_string()) == "EventEmitter",
+                ast::ImportSpecifier::Default(_) => true,
+                ast::ImportSpecifier::Namespace(_) => false,
+            };
+            names.extend(i.specifiers.iter().filter(emitter).map(|s| s.local().sym.to_string()));
+        }
+    }
+    if !names.is_empty() {
+        m.visit_mut_with(&mut Plain(names));
+    }
+}
+
+/// `process.stdin`, and what `node:fs` has for streams, as imports of modules
+/// of their own, so that only programs that use them hold the code for them.
+fn streams(m: &mut ast::Module, script: bool) {
+    const FILES: [&str; 2] = ["createReadStream", "ReadStream"];
+    const INPUT: &str = "__stdin$";
+    const OF_FS: &str = "__files$";
+    const EXITS: &str = "__exits$";
+    struct Parts {
+        process: bool,
+        /// The names of all of `node:fs`.
+        fs: HashSet<String>,
+        /// The same of `node:path`, which is its own `posix`.
+        path: HashSet<String>,
+        found: HashSet<&'static str>,
+    }
+    impl VisitMut for Parts {
+        fn visit_mut_member_expr(&mut self, m: &mut ast::MemberExpr) {
+            m.visit_mut_children_with(self);
+            if let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) = &*m.obj {
+                if &*p.sym == "posix" && matches!(&**obj, ast::Expr::Ident(i) if self.path.contains(&*i.sym)) {
+                    m.obj = obj.clone();
+                    return;
+                }
+            }
+            let (ast::Expr::Ident(of), ast::MemberProp::Ident(p)) = (&*m.obj, &m.prop) else { return };
+            let to = if self.process && &*of.sym == "process" && &*p.sym == "stdin" {
+                INPUT
+            } else if self.process && &*of.sym == "process" && matches!(&*p.sym, "on" | "once" | "off" | "addListener" | "removeListener" | "removeAllListeners" | "listenerCount" | "emit") {
+                EXITS
+            } else if FILES.contains(&&*p.sym) && self.fs.contains(&*of.sym) {
+                OF_FS
+            } else {
+                return;
+            };
+            self.found.insert(to);
+            let span = of.span;
+            m.obj = Box::new(ast::Expr::Ident(ast::Ident::new_no_ctxt(to.into(), span)));
+            if to == EXITS {
+                let all = std::mem::replace(&mut m.obj, Box::new(ast::Expr::Invalid(ast::Invalid { span })));
+                m.obj = Box::new(ast::Expr::Member(ast::MemberExpr { span, obj: all, prop: ast::MemberProp::Ident(ast::IdentName::new("events".into(), span)) }));
+            }
+        }
+    }
+    let mut parts = Parts { process: !declared_at_top(m).contains("process"), fs: HashSet::new(), path: HashSet::new(), found: HashSet::new() };
+    let mut own = Vec::new();
+    for i in &mut m.body {
+        let ast::ModuleItem::ModuleDecl(ast::ModuleDecl::Import(i)) = i else { continue };
+        let from = i.src.value.to_string_lossy().into_owned();
+        match from.strip_prefix("node:").unwrap_or(&from) {
+            "process" => parts.process |= i.specifiers.iter().any(|s| &*s.local().sym == "process"),
+            // `import { posix as path } from "node:path"`
+            "path" => {
+                let posix = |s: &ast::ImportSpecifier| matches!(s, ast::ImportSpecifier::Named(n) if &*n.imported.as_ref().map_or(n.local.sym.to_string(), |i| i.atom().to_string()) == "posix");
+                let (taken, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut i.specifiers).into_iter().partition(posix);
+                i.specifiers = rest;
+                parts.path.extend(i.specifiers.iter().filter(|s| !s.is_named()).map(|s| s.local().sym.to_string()));
+                for s in taken {
+                    let all = ast::ImportSpecifier::Namespace(ast::ImportStarAsSpecifier { span: i.span, local: s.local().clone() });
+                    own.push(ast::ModuleItem::ModuleDecl(ast::ModuleDecl::Import(ast::ImportDecl { specifiers: vec![all], ..i.clone() })));
+                }
+            }
+            "fs" => {
+                let streams = |s: &ast::ImportSpecifier| match s {
+                    ast::ImportSpecifier::Named(n) => FILES.contains(&&*n.imported.as_ref().map_or(n.local.sym.to_string(), |i| i.atom().to_string())),
+                    _ => false,
+                };
+                let (taken, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut i.specifiers).into_iter().partition(streams);
+                i.specifiers = rest;
+                parts.fs.extend(i.specifiers.iter().filter(|s| !s.is_named()).map(|s| s.local().sym.to_string()));
+                if !taken.is_empty() {
+                    let src = Box::new(ast::Str { span: i.span, value: "greent:files".into(), raw: None });
+                    own.push(ast::ModuleItem::ModuleDecl(ast::ModuleDecl::Import(ast::ImportDecl { specifiers: taken, src, ..i.clone() })));
+                }
+            }
+            _ => {}
+        }
+    }
+    m.body.splice(0..0, own);
+    m.visit_mut_with(&mut parts);
+    for (name, from) in [(INPUT, "greent:stdin"), (OF_FS, "greent:files"), (EXITS, "greent:exits")] {
+        if parts.found.contains(name) {
+            add_import(m, name, from, script);
+        }
+    }
 }
 
 const DEFAULT: &str = "default";
@@ -239,6 +376,14 @@ fn node_module(spec: &str) -> Option<&'static str> {
         "worker_threads" => include_str!("node/worker_threads.ts"),
         "os" => include_str!("node/os.ts"),
         "tty" => include_str!("node/tty.ts"),
+        "timers/promises" => include_str!("node/timers_promises.ts"),
+        "querystring" => include_str!("node/querystring.ts"),
+        "readline" => include_str!("node/readline.ts"),
+        "readline/promises" => include_str!("node/readline_promises.ts"),
+        "greent:stdin" => include_str!("node/stdin.ts"),
+        "greent:exits" => include_str!("node/exits.ts"),
+        "greent:files" => include_str!("node/files.ts"),
+        "greent:streams" => include_str!("node/streams.ts"),
         "crypto" => include_str!("node/crypto.ts"),
         "child_process" => include_str!("node/child_process.ts"),
         _ => return None,
@@ -358,6 +503,7 @@ impl Joiner<'_> {
             self.formats_json.set(true);
         }
         let javascript = super::untyped::is_javascript(name);
+        let has_bare = source.contains("Object.create(null)");
         let text = (name != "library.ts" && !name.starts_with("node:") && source.contains("extends")).then(|| source.clone());
         let fm = self.cm.new_source_file(Lrc::new(FileName::Custom(name.into())), source);
         let mut parser = Parser::new(Syntax::Typescript(TsSyntax::default()), StringInput::from(&*fm), None);
@@ -392,6 +538,8 @@ impl Joiner<'_> {
                 super::generic_props::lift(&mut module);
                 if !javascript {
                     module.visit_mut_with(&mut super::objects::LabeledRests);
+                    module.visit_mut_with(&mut super::own_name::Satisfied);
+                    module.visit_mut_with(&mut super::type_maps::NoInfer);
                     module.visit_mut_with(&mut super::untyped_params::Untyped::default());
                     module.visit_mut_with(&mut super::begun::Casts);
                     module.visit_mut_with(&mut super::resume::FromAsync);
@@ -403,6 +551,7 @@ impl Joiner<'_> {
                 super::class_values::targets(&mut module);
                 super::known::values(&mut module);
                 super::function_props::typed(&mut module);
+                super::quoted::plain(&mut module);
                 super::setters::typed(&mut module);
                 super::growing::on_call(&mut module);
                 super::peeks::rewrite(&mut module);
@@ -413,6 +562,10 @@ impl Joiner<'_> {
                 super::applied::rewrite(&mut module);
                 super::deletes::copies(&mut module);
             }
+        }
+        if name.starts_with("node:") && has_bare {
+            // `Object.create(null)`
+            super::applied::rewrite(&mut module);
         }
         if name != "library.ts" && !name.starts_with("node:") {
             super::compiled::called(&mut module);
@@ -472,10 +625,18 @@ impl Joiner<'_> {
         self.files.push(File::default());
         self.ids.insert((self.of, path.to_path_buf()), id);
         let uses_crypto = source.contains("crypto") && !name.starts_with("node:");
+        let has_emitters = source.contains("events") && !name.starts_with("node:") && !super::untyped::is_javascript(name);
+        let has_streams = ["stdin", "ReadStream", "process.on", "process.emit", "posix"].iter().any(|n| source.contains(n)) && !name.starts_with("node:");
         let mut module = self.parse(name, source)?;
         let spaces = self.spaces.take();
         if uses_crypto {
             global_crypto(&mut module);
+        }
+        if has_emitters {
+            emitters(&mut module);
+        }
+        if has_streams {
+            streams(&mut module, super::untyped::is_javascript(name));
         }
         let mut made = None;
         if super::untyped::is_javascript(name) {
@@ -1345,6 +1506,9 @@ impl Joiner<'_> {
         if wanted.contains("__go") {
             library_text = library_text.replace("//%o ", "");
         }
+        if wanted.contains("__setAtExit") {
+            library_text = library_text.replace("//%A ", "");
+        }
         if props.0.contains("toJSON") {
             library_text = library_text.replace("//%j ", "");
         }
@@ -2064,8 +2228,11 @@ impl Rename<'_> {
     }
 
     fn member_assigned(&mut self, m: &ast::MemberExpr) {
+        // `process.exitCode = 1` stores in what `node:process` has as its default.
+        let named = |f: &File| matches!(&m.prop, ast::MemberProp::Ident(p) if f.exports.contains_key(&*p.sym));
+        let of_default = |f: &File| f.mixed() && f.exports.contains_key(DEFAULT) && !named(f);
         if let ast::Expr::Ident(ns) = &*m.obj {
-            if matches!(self.names.get(&*ns.sym), Some(Entity::Namespace(f)) if !self.joiner.files[*f].space) {
+            if matches!(self.names.get(&*ns.sym), Some(Entity::Namespace(f)) if !self.joiner.files[*f].space && !of_default(&self.joiner.files[*f])) {
                 self.assigned(ns);
             }
         }

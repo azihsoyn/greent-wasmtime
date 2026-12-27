@@ -20,6 +20,8 @@ pub(super) type State = Vec<(String, Ty)>;
 pub(super) struct Assigned {
     vars: HashSet<String>,
     fields: HashSet<String>,
+    /// Whether elements can change: by a store, or by any call.
+    elements: bool,
 }
 
 impl Assigned {
@@ -35,10 +37,16 @@ impl Assigned {
         if let ast::MemberProp::Ident(p) = &m.prop {
             self.fields.insert(p.sym.to_string());
         }
+        self.elements |= m.prop.is_computed();
     }
 }
 
 impl Visit for Assigned {
+    fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        self.elements |= !keeps_elements(c);
+        c.visit_children_with(self);
+    }
+
     fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
         match &a.left {
             ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i)) => _ = self.vars.insert(i.sym.to_string()),
@@ -230,6 +238,9 @@ impl<'a> Compiler<'a> {
         for f in &a.fields {
             forget_field(all, f);
         }
+        if a.elements {
+            all.retain(|(k, _)| !k.contains(".["));
+        }
     }
 
     /// The key and declared type of a variable, `this`, or a field of one;
@@ -259,6 +270,10 @@ impl<'a> Compiler<'a> {
     }
 
     fn member_after(&self, func: &Func, so_far: &[(String, Ty)], m: &ast::MemberExpr) -> Option<(String, Ty)> {
+        if let Some(by) = self.key_variable(func, &m.prop) {
+            let (key, ty) = self.path_after(func, so_far, &m.obj)?;
+            return Some((format!("{key}.[{by}]"), self.any_of(known(func, so_far, &key).unwrap_or(ty))?));
+        }
         let name = super::objects::field_name(&m.prop)?;
         let (key, ty) = self.path_after(func, so_far, &m.obj)?;
         let c = match known(func, so_far, &key).unwrap_or(ty) {
@@ -274,6 +289,34 @@ impl<'a> Compiler<'a> {
         };
         let (_, ty) = self.field(c, &name)?;
         Some((format!("{key}.{name}"), ty))
+    }
+
+    /// The key of variable `k` in `o[k]`, if no other function assigns it.
+    fn key_variable(&self, func: &Func, p: &ast::MemberProp) -> Option<String> {
+        let ast::MemberProp::Computed(c) = p else { return None };
+        let ast::Expr::Ident(k) = strip(&c.expr) else { return None };
+        if self.in_javascript || func.name.starts_with("__") {
+            return None;
+        }
+        let shared = if func.binding(&k.sym).is_none() { &self.assigned_inside } else { &func.assigned_inside };
+        if shared.contains(&*k.sym) {
+            return None;
+        }
+        self.var_key(func, &k.sym).filter(|(_, t)| matches!(t, Ty::Str | Ty::Num | Ty::Int)).map(|k| k.0)
+    }
+
+    /// The type of `o[k]` for an `o` of type `of`, if it is a union.
+    fn any_of(&self, of: Ty) -> Option<Ty> {
+        let ty = match of {
+            Ty::Arr(k) => self.elem(k),
+            Ty::Obj(c) => match self.record_value(of) {
+                Some(v) => v,
+                None if self.is_tuple(c) || self.classes[c].object.is_none() || self.classes[c].fields.is_empty() => return None,
+                None => self.union_of(self.classes[c].fields.iter().map(|f| if f.1 == Ty::Int { Ty::Num } else { f.1 }).collect()),
+            },
+            _ => return None,
+        };
+        matches!(ty, Ty::Union(_)).then_some(ty)
     }
 
     /// `e` as the union it was declared with, whatever narrowed it, and the
@@ -369,7 +412,14 @@ impl<'a> Compiler<'a> {
     /// compile.
     pub(super) fn check_kept(&mut self, func: &Func, place: u32, kept: &State) {
         for (k, t) in kept {
-            if func.narrowed(k) != Some(*t) {
+            // A pass can end with less: `f = { kind: "call", f, x }`, where `f`
+            // was any kind of node.
+            let less = |now: Ty| match (*t, now) {
+                (Ty::Union(all), Ty::Union(now)) => self.members(now).iter().all(|m| self.members(all).contains(m)),
+                (Ty::Union(all), now) => self.members(all).contains(&now),
+                _ => false,
+            };
+            if !func.narrowed(k).is_some_and(|now| now == *t || less(now)) {
                 self.spec.widened.insert((func.name.clone(), place, k.clone()));
             }
         }
@@ -396,6 +446,17 @@ impl<'a> Compiler<'a> {
             return Some((wasm, ty));
         }
         self.globals.get(name).map(|&ty| (format!("$g_{name}"), ty))
+    }
+
+    /// Forgets what is known of `o[k]` for a variable `k` that changes.
+    pub(super) fn forget_by(&self, func: &mut Func, k: &str) {
+        if func.narrow.is_empty() {
+            return;
+        }
+        if let Some((key, _)) = self.var_key(func, k) {
+            let by = format!(".[{key}]");
+            func.narrow.retain(|(k, _)| !k.contains(&by));
+        }
     }
 
     /// What of `func`'s narrowing holds in a closure made here that captures
@@ -779,7 +840,9 @@ pub(super) fn known(func: &Func, so_far: &[(String, Ty)], key: &str) -> Option<T
 
 /// Forgets the variable or field `key` and the fields under it.
 fn forget(all: &mut State, key: &str) {
-    all.retain(|(k, _)| !k.strip_prefix(key).is_some_and(|rest| rest.is_empty() || rest.starts_with('.')));
+    // `o[k]` is another one once `k` is.
+    let by = format!(".[{key}]");
+    all.retain(|(k, _)| !k.contains(&by) && !k.strip_prefix(key).is_some_and(|rest| rest.is_empty() || rest.starts_with('.')));
 }
 
 /// Forgets what is known of elements of arrays, which a call may change.

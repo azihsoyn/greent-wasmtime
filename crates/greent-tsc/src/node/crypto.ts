@@ -42,8 +42,9 @@ function primes(n: number): number[] {
   return out;
 }
 
-const SINES: number[] = [];
-const CUBES: number[] = [];
+// Made before any thread starts, since all threads use them.
+const SINES: number[] = Array.from({ length: 64 }, (_, i) => Math.floor(Math.abs(Math.sin(i + 1)) * 4294967296) | 0);
+const CUBES: number[] = primes(64).map((p) => cube(p));
 const TURNS = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
 
 function md5(s: Int32Array, w: Int32Array): void {
@@ -131,8 +132,6 @@ export class Hash {
       ? primes(8).map((p) => { const r = Math.sqrt(p); return (r - Math.floor(r)) * 4294967296 | 0; })
       : [0x67452301, 0xefcdab89 | 0, 0x98badcfe | 0, 0x10325476, 0xc3d2e1f0 | 0];
     first.forEach((x, i) => { this.state[i] = x; });
-    if (this.kind === 0 && SINES.length === 0) for (let i = 1; i <= 64; i++) SINES.push(Math.floor(Math.abs(Math.sin(i)) * 4294967296) | 0);
-    if (this.kind === 2 && CUBES.length === 0) for (const p of primes(64)) CUBES.push(cube(p));
   }
   private block(b: Uint8Array, at: number): void {
     const w = this.words;

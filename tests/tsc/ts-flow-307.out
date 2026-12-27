@@ -1,0 +1,33 @@
+[ '1', 't' ]
+[ '1', 't' ] { a: NaN, b: true }
+[ '1', 't' ]
+{ a: 1, b: true } 2
+{ a: 1, b: true } 2
+{ a: 1, b: true }
+{ a: 1, b: true }
+{ a: 1, b: true }
+{ a: 1, b: true }
+{ a: 1, b: true } 2
+{ a: 1, b: 'x' } 2
+{ a: 1, b: 1 } 2
+{ b: true }
+{ a: 1, b: true } 2
+2 { a: 1, b: true }
+2
+{ a: 1, b: true }
+{ a: 1, b: true } { a: 1, b: true }
+{ id: 1 } undefined false
+[ 'x' ] true
+{ id: 1, name: 'n', tags: [ 'x' ], next: null }
+[ { a: 1, b: 's' } ] [ [ 'x', { a: 1, b: 's' } ], [ 'y', { b: 't' } ] ] 2
+2 1
+{ a: 1, b: 'x' }
+0 1 {} { c: 'q' }
+true
+{ a: 1, b: true }
+{ a: 1, b: true }
+{ a: 1, b: true }
+a 1
+b true
+a 1
+b true

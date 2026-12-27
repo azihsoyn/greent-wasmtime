@@ -242,9 +242,26 @@ impl<'a> Compiler<'a> {
 
     /// The instance of generic class `i` with these type arguments. If there
     /// is none, the next compile has it, and this one fails.
-    fn class_instance(&self, i: &ast::Ident, args: Vec<Ty>) -> R<usize> {
+    fn class_instance(&self, i: &ast::Ident, mut args: Vec<Ty>) -> R<usize> {
+        for (at, t) in args.iter_mut().enumerate() {
+            if *t == Ty::Void && !i.sym.starts_with("__") && self.keeps(&i.sym, at, 0) {
+                *t = Ty::Undef;
+            }
+        }
         let key = (i.sym.to_string(), args.iter().map(|t| self.ty_key(*t)).collect::<Vec<_>>());
         self.instance_with(i.span, &format!("`{}`", i.sym), key)
+    }
+
+    /// Whether generic class `name` or one that it extends has a field of the
+    /// type of its type parameter `at`. A `void` there is an `undefined`.
+    fn keeps(&self, name: &str, at: usize, depth: usize) -> bool {
+        let Some(decl) = self.generic_classes.get(name) else { return false };
+        let tps = Self::type_param_names(&decl.type_params);
+        let Some(p) = tps.get(at) else { return false };
+        let is = |t: &ast::TsType| matches!(super::strip_ts(t), ast::TsType::TsTypeRef(r) if r.type_params.is_none() && matches!(&r.type_name, ast::TsEntityName::Ident(i) if *i.sym == **p));
+        decl.body.iter().any(|m| matches!(m, ast::ClassMember::ClassProp(f) if !f.is_static && f.type_ann.as_ref().is_some_and(|t| is(&t.type_ann))))
+            || depth < 20
+                && matches!(decl.super_class.as_deref(), Some(ast::Expr::Ident(s)) if decl.super_type_params.iter().flat_map(|a| &a.params).enumerate().any(|(k, t)| is(t) && self.keeps(&s.sym, k, depth + 1)))
     }
 
     /// The class for `key`, which errors call `what`.
@@ -296,6 +313,7 @@ impl<'a> Compiler<'a> {
                 Some(Ty::Null) | None if self.in_javascript => args.push(self.unknown()),
                 // Nothing can say what it is.
                 None if n.args.as_ref().is_none_or(|a| a.is_empty()) || !self.told_by_ctor(decl, p) => args.push(self.unknown()),
+                Some(Ty::Null) if matches!(&*c.sym, "Map" | "Set") => args.push(self.unknown()),
                 // `new Set(x)` of an `any`
                 None if matches!(&*c.sym, "Map" | "Set") && matches!(n.args.as_deref(), Some([a]) if self.type_aside(func, &a.expr).is_ok_and(|t| self.is_unknown(t) || matches!(t, Ty::Arr(k) if self.is_unknown(self.elem(k))))) => args.push(self.unknown()),
                 Some(Ty::Null) | None => {
@@ -415,6 +433,7 @@ impl<'a> Compiler<'a> {
             self.bind_literals(f, &c.args, &mut env);
             if !self.in_javascript {
                 self.bind_tables(func, (&f.type_params, &pats), &c.args, &mut env);
+                self.bind_keys((&f.type_params, &pats), &c.args, &mut env);
             }
             // A tuple that is expected says that `[a, b]` is one, and a
             // `{ t: "n"; v: number } | { t: "s"; v: string }` that an object
@@ -463,6 +482,13 @@ impl<'a> Compiler<'a> {
                     if matches!((env.get(p), wide.get(p)), (Some(Ty::Num | Ty::Str | Ty::Bool), Some(Ty::Union(_) | Ty::Opt))) {
                         wide.remove(p);
                     }
+                    // The same for a `Map` where a `Map | Promise<Map>` is.
+                    if let (Some(got), Some(Ty::Union(u))) = (env.get(p), wide.get(p)) {
+                        let all = self.members(*u);
+                        if all.len() == 2 && all.contains(got) && all.iter().any(|t| t != got && self.awaited(*t) == *got) {
+                            wide.remove(p);
+                        }
+                    }
                 }
                 // `xs.map((x) => ({ id: x }))` where a `Record<string, V>[]`
                 // is expected: the literal makes a record.
@@ -473,6 +499,9 @@ impl<'a> Compiler<'a> {
                         // `get(CLOCK)` of a `Token<Clock>` gives a `Clock`,
                         // though a `Clock | null` is expected.
                         Some(_) if !self.in_javascript && f.params.iter().any(|q| self.held_by_class(super::ctors::annotation(&q.pat), &p, 0)) => false,
+                        // `return xs.reduce((a, b) => ...)` of a `number[]` where
+                        // a `number | null` is expected.
+                        Some(_) if !self.in_javascript && matches!(&*name, "__array_reduce1" | "__array_reduceRight1") => false,
                         // The elements of the array whose method this is. The
                         // new array becomes another one later (`fresh_as`).
                         Some(Ty::Obj(_)) if !self.in_javascript && matches!(w, Ty::Obj(_)) && name.starts_with("__array_") && matches!(super::ctors::annotation(&f.params[0].pat).map(super::strip_ts), Some(ast::TsType::TsArrayType(a)) if bare_name(&a.elem_type) == Some(&p)) => false,
@@ -496,6 +525,9 @@ impl<'a> Compiler<'a> {
                 Some(Ty::Null) | None if self.in_javascript => args.push(self.unknown()),
                 // The elements of a `null[]`.
                 Some(Ty::Null) if name.starts_with("__array_") => args.push(Ty::Null),
+                // `keys.map((k) => [k, null])`
+                Some(Ty::Null) if name == "__pair" => args.push(Ty::Null),
+                Some(Ty::Null) if matches!(&*name, "__Object_fromEntries" | "__recordAs") => args.push(self.unknown()),
                 Some(Ty::Null) | None => {
                     let of = f.type_params.as_ref().and_then(|t| t.params.iter().find(|t| *t.name.sym == **p));
                     // One that no parameter names, as in `get<T>(k: string): T`,
@@ -514,15 +546,29 @@ impl<'a> Compiler<'a> {
                         args.push(self.unknown());
                         continue;
                     }
-                    let Some(default) = of.and_then(|t| t.default.as_ref().or(t.constraint.as_ref().filter(|_| nowhere))) else {
+                    // `K` of `f<K extends Kind>(s: Extract<Shape, { kind: K }>)`
+                    // is any `Kind`: a type that is chosen tells nothing.
+                    let chosen = env.get(p).is_none() && !self.in_javascript && !name.starts_with("__");
+                    let Some(default) = of.and_then(|t| t.default.as_ref().or(t.constraint.as_ref().filter(|c| nowhere || chosen && !self.literals(c, 0).is_empty()))) else {
                         return self.err(span, format!("cannot infer `{p}` of `{name}`; give it as `{name}<...>(...)`"));
                     };
                     self.type_env.borrow_mut().push(tps.iter().cloned().zip(args.iter().copied()).collect());
                     let ty = self.ty(default);
                     self.type_env.borrow_mut().pop();
-                    args.push(ty?);
+                    let ty = ty?;
+                    // `sleep(1, null)` for `sleep<T = void>(ms: number, v?: T)`
+                    let null = env.get(p) == Some(&Ty::Null) && !self.assignable(ty, Ty::Null) && !name.starts_with("__");
+                    args.push(if null { self.unknown() } else { ty });
                 }
                 Some(t) => args.push(*t),
+            }
+        }
+        // `nap<void>(1)` of `nap<T>(ms: number, v?: T)`: `v` is a value.
+        if !self.in_javascript && !name.starts_with("__") {
+            for (p, t) in tps.iter().zip(&mut args) {
+                if *t == Ty::Void && f.params.iter().any(|q| matches!(&q.pat, ast::Pat::Ident(b) if b.type_ann.as_ref().and_then(|t| super::generics::bare_name(&t.type_ann)) == Some(p))) {
+                    *t = Ty::Undef;
+                }
             }
         }
         Ok(args)
@@ -1165,6 +1211,22 @@ impl<'a> Compiler<'a> {
                 };
                 self.unify(&u.types[value], got, tps, env);
             }
+            // `T | null` for a number, and `T | Promise<T> | undefined` or
+            // `Awaitable<T> | undefined`: without what can be missing.
+            (ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u)), got) if self.or_missing(u, got, tps) => {
+                let left: Vec<Ty> = match got {
+                    Ty::Union(m) => self.members(m).into_iter().filter(|m| !u.types.iter().any(|t| nullish_keyword(t) == Some(*m))).collect(),
+                    one => vec![one],
+                };
+                let types: Vec<Box<ast::TsType>> = u.types.iter().filter(|t| nullish_keyword(t).is_none()).cloned().collect();
+                if !left.is_empty() {
+                    let rest = match <[Box<ast::TsType>; 1]>::try_from(types) {
+                        Ok([one]) => *one,
+                        Err(types) => ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(ast::TsUnionType { span: u.span, types })),
+                    };
+                    self.unify(&rest, self.union_of(left), tps, env);
+                }
+            }
             // `A<T> | B<T> | T | null`: each member for what it can be.
             (ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u)), got)
                 if matches!(got, Ty::Union(_)) || u.types.iter().filter(|t| generic_name(t).is_some() || matches!(super::strip_ts(t), ast::TsType::TsTypeLit(_))).count() > 1 =>
@@ -1259,6 +1321,18 @@ impl<'a> Compiler<'a> {
             }
             _ => {}
         }
+    }
+
+    /// Whether union `u` in TypeScript is a type parameter, a type and its
+    /// promise, or an alias with type arguments, or else `null` or `undefined`.
+    fn or_missing(&self, u: &ast::TsUnionType, got: Ty, tps: &[String]) -> bool {
+        let rest: Vec<&ast::TsType> = u.types.iter().map(|t| &**t).filter(|t| nullish_keyword(t).is_none()).collect();
+        !self.in_javascript && rest.len() < u.types.len() && !matches!(got, Ty::Null | Ty::Undef | Ty::Void) && !self.is_unknown(got)
+            && match rest[..] {
+                [t] => bare_name(t).is_some_and(|n| tps.iter().any(|p| p == n)) && !matches!(got, Ty::Union(_)) || generic_name(t).is_some_and(|n| self.aliases.contains_key(n)),
+                [t, p] => is_promise_of(p, t) || is_promise_of(t, p),
+                _ => false,
+            }
     }
 
     /// Whether `t` is a `Token<p>` or a union with one, where `Token` is a
@@ -1365,6 +1439,15 @@ impl<'a> Compiler<'a> {
             *i += 1;
         }
         Ok(())
+    }
+}
+
+/// The type of `null` and `undefined`, if `t` is one of them.
+fn nullish_keyword(t: &ast::TsType) -> Option<Ty> {
+    match super::strip_ts(t) {
+        ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsNullKeyword => Some(Ty::Null),
+        ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsUndefinedKeyword => Some(Ty::Undef),
+        _ => None,
     }
 }
 

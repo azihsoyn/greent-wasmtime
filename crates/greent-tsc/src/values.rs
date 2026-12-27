@@ -338,6 +338,7 @@ impl<'a> Compiler<'a> {
     pub(super) fn logical_assign(&mut self, func: &mut Func, a: &ast::AssignExpr, op: ast::BinaryOp, keep: bool) -> R<Ty> {
         if let ast::Expr::Member(m) = super::assign_target(a) {
             if let Some(ty) = self.record_assign(func, &m, Some(op), &a.right, keep)? {
+                self.stored_by_key(func, &m, Some(op), &a.right);
                 return Ok(ty);
             }
             if let Some(ty) = self.any_assign(func, a.span, &m, Some(op), &a.right, keep)? {

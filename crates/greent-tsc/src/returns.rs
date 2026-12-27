@@ -518,6 +518,12 @@ impl<'a> Compiler<'a> {
                 func.scopes.pop();
                 r?;
             }
+            // `Number(q.n)` of a `string | string[] | undefined`
+            Ty::Union(_) if !func.name.starts_with("__") => {
+                let unknown = self.unknown();
+                self.coerce(func, span, unknown, ty)?;
+                return self.to_number(func, span, unknown);
+            }
             t if self.is_bigint(t) => {
                 self.library_call(func, span, "__valueToNumber", t, Vec::new(), None)?;
             }

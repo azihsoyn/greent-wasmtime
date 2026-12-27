@@ -1,0 +1,34 @@
+{ status: 'open', owner: 'Ann', balance: 0, holds: 0, version: 1 }
+{ status: 'open', owner: 'Bob', balance: 0, holds: 0, version: 1 }
+large deposit to acc-1: $1,234.56
+{ status: 'open', owner: 'Ann', balance: 123456, holds: 0, version: 2 }
+{"code":"refused/funds","message":"$1,234.56 is less than $9,999.99"}
+{"code":"conflict","message":"expected version 1, found 2"}
+{"code":"refused/unknown","message":"account is new"}
+done undone (refused/unknown) refused/funds
+{ status: 'open', owner: 'Bob', balance: 23000, holds: 0, version: 6 }
+{ status: 'closed', owner: 'Bob', balance: 0, holds: 0, version: 8 }
+{"code":"refused/closed","message":"account is closed"}
+true RangeError: bad amount: 0.5
+TypeError bad account id: x
+{
+  opened: 2,
+  deposited: 3,
+  held: 2,
+  released: 2,
+  withdrawn: 2,
+  closed: 1
+} 29
+acc-1 2 deposited salary $1,234.56
+acc-2 2 deposited acc-1>acc-2:23456 $234.56
+acc-2 5 deposited undo acc-2>acc-3:100 $1.00
+acc-2 6 withdrawn cash $4.56
+acc-2 7 withdrawn payout $230.00
+{ in: 147012, out: 23456, owners: [ 'Ann', 'Bob' ] }
+{ done: 180, refused: 0, audits: 20 } [ [ 9, '7338a227' ], [ 19, '9dc447fe' ], [ 29, 'ba195e19' ] ]
+80000 [
+  9930, 10070,
+  9930, 10070,
+  9930, 10070,
+  9930, 10070
+] true

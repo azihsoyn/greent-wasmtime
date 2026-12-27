@@ -19,3 +19,8 @@ export async function rm(path: string, options?: { recursive?: boolean; force?: 
 export async function unlink(path: string): Promise<void> { fs.unlinkSync(path); }
 export async function rename(from: string, to: string): Promise<void> { fs.renameSync(from, to); }
 export async function copyFile(from: string, to: string): Promise<void> { fs.copyFileSync(from, to); }
+export async function access(path: string, mode?: number): Promise<void> { fs.accessSync(path, mode); }
+export async function mkdtemp(prefix: string): Promise<string> { return fs.mkdtempSync(prefix); }
+export async function lstat(path: string): Promise<fs.Stats> { return fs.lstatSync(path); }
+export async function rmdir(path: string): Promise<void> { fs.rmdirSync(path); }
+export { constants } from "node:fs";

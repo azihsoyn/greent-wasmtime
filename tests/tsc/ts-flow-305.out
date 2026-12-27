@@ -1,0 +1,11 @@
+false
+text 1 { 'x-count': 1, plain: 'p', 'content-type': 'text' } {"x-count":1,"plain":"p","content-type":"text"}
+Cache { 'max-age': 3 } false true
+{ '200': 'yes', '404': 'none', ok: 'o' } none { '100': 'c', '200': 'yes', '404': 'none', ok: 'o' }
+{ '4': 3, '5': 2, b: 1 } [ 1, 2, 3 ] {"1":"a","3":2,"x":1}
+HI
+Set(1) { 2 }
+0
+[ 'a', 'b' ]
+a b
+{ port: 1, db: { host: 'h', pool: { max: 9 } } } { port: 2, db: { host: 'h', pool: { max: 5 } } } false

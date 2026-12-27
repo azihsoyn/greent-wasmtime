@@ -878,8 +878,10 @@ impl<'a> Compiler<'a> {
             let (key, optional, ty, literals) = match e {
                 ast::TsTypeElement::TsPropertySignature(p) => {
                     let Some(t) = &p.type_ann else { return self.err(p.span, "a field needs a type") };
+                    // First, as its error ends a type without end.
+                    let ty = self.ty(&t.type_ann)?;
                     strings = self.only_strings(&t.type_ann);
-                    (&p.key, p.optional, self.ty(&t.type_ann)?, self.literals(&t.type_ann, 0))
+                    (&p.key, p.optional, ty, self.literals(&t.type_ann, 0))
                 }
                 ast::TsTypeElement::TsMethodSignature(m) => {
                     if m.type_params.is_some() {
@@ -957,7 +959,9 @@ impl<'a> Compiler<'a> {
         }
         // One that is written again stays where it was.
         let mut seen = HashSet::new();
-        let names: Vec<String> = names.into_iter().filter(|n| seen.insert(n.clone())).collect();
+        let mut names: Vec<String> = names.into_iter().filter(|n| seen.insert(n.clone())).collect();
+        // Names that are numbers come first, in their order.
+        names.sort_by_key(|n| n.parse::<u32>().ok().filter(|i| *i != u32::MAX && i.to_string() == *n).map_or((1, 0), |i| (0, i)));
         let class = &self.classes[id].name;
         let all = self.spec.literal_orders.entry(class.clone()).or_default();
         if all.contains(&names) {
@@ -1081,6 +1085,53 @@ impl<'a> Compiler<'a> {
             (Ty::Union(_) | Ty::Obj(_), Ty::Union(v)) => self.members(v).into_iter().for_each(|g| self.flow(want, g)),
             _ => {}
         }
+    }
+
+    /// The members of the union `want` that an object of the literal type `got`
+    /// can be, if the strings in it tell which: what `k === "b" ? { k, n: 1 }
+    /// : { k }` gives has one type, `{ k: string, n?: number }`, and goes where
+    /// a `{ k: "a" } | { k: "b", n: number }` is expected.
+    fn told_by_strings(&self, want: Ty, got: Ty) -> Vec<Ty> {
+        let (Ty::Union(u), Ty::Obj(g), false) = (want, got, self.in_javascript) else { return Vec::new() };
+        if !matches!(self.classes[g].object, Some(Object::Shape(_))) || self.is_tuple(g) || self.record_value(got).is_some() {
+            return Vec::new();
+        }
+        let fits = |m: &Ty| {
+            let Ty::Obj(w) = *m else { return false };
+            let of = &self.classes[w];
+            let told = of.literals.keys().any(|n| self.field(g, n).is_some() && !self.classes[g].literals.contains_key(n));
+            told && of.object.is_some() && of.fields.iter().all(|(n, t)| self.field(g, n).is_some_and(|(_, x)| self.assignable(*t, x) || self.assignable(x, *t)))
+        };
+        let fit: Vec<Ty> = self.members(u).into_iter().filter(fits).collect();
+        // Each of its fields is one of them, or can be missing.
+        let known = |n: &str| fit.iter().any(|m| matches!(m, Ty::Obj(w) if self.field(*w, n).is_some()));
+        if self.classes[g].fields.iter().all(|(n, _)| known(n)) { fit } else { Vec::new() }
+    }
+
+    /// Whether each type that a `got` can be of is one of the union `want`, or
+    /// can be as far as the strings in it tell.
+    pub(super) fn fits_by_strings(&self, want: Ty, got: Ty) -> bool {
+        let fits = |g: Ty| self.assignable(want, g) || !self.told_by_strings(want, g).is_empty();
+        match got {
+            Ty::Union(v) => self.members(v).into_iter().all(fits),
+            _ => fits(got),
+        }
+    }
+
+    /// Takes a `got` as the union `want`, which it is only as far as the
+    /// strings in it tell. `false` if it cannot be one.
+    pub(super) fn flow_by_strings(&self, want: Ty, got: Ty) -> bool {
+        if !self.fits_by_strings(want, got) {
+            return false;
+        }
+        for g in if let Ty::Union(v) = got { self.members(v) } else { vec![got] } {
+            if self.assignable(want, g) {
+                self.flow(want, g);
+            } else {
+                self.told_by_strings(want, g).into_iter().for_each(|w| self.flow(w, g));
+            }
+        }
+        true
     }
 
     /// Whether values of other classes go where object type `c` is expected.
@@ -1231,6 +1282,9 @@ impl<'a> Compiler<'a> {
                 format!("{}\n{}", self.get_field(c, idx), self.convert(Ty::Fn(f), to))
             }
             (Ty::Obj(a), Ty::Obj(b)) if !self.open(b) && !self.subclass(a, b) => format!("ref.cast {}\n", self.wt(to)),
+            // A `(b: boolean) => void` that is taken for a `(n: number) =>
+            // void`: calling it with a number is an error of the program.
+            (Ty::Num | Ty::Int | Ty::Opt | Ty::Bool, _) | (_, Ty::Num | Ty::Int | Ty::Opt | Ty::Bool) if from != Ty::Void && to != Ty::Void && self.wt(from) != self.wt(to) => "unreachable\n".into(),
             _ => String::new(),
         }
     }
@@ -1280,8 +1334,16 @@ impl<'a> Compiler<'a> {
                 let _ = writeln!(out, "(ref.test (ref ${}) (local.get $o)))", self.cname(c));
                 continue;
             }
-            let ids = self.implementers(c);
+            let mut ids = self.implementers(c);
             if let Access::Is(_) = a {
+                // One that takes a boolean goes where a `{ w(v: any): void }`
+                // is, and this goes where one that takes a number is. The
+                // first is still none that takes a number.
+                if !self.in_javascript {
+                    let name = &self.classes[c].name;
+                    let direct = |id: usize| id == c || self.spec.flows.contains(&(self.classes[id].name.clone(), name.clone()));
+                    ids.retain(|&id| self.classes[id].object.is_none() || direct(id) || self.conforms(c, id));
+                }
                 out.push_str("block $is (result (ref $O))\nlocal.get $o\nbr_on_cast $is eqref (ref $O)\ndrop\ni32.const 0\nreturn\nend\nstruct.get $O 0");
                 let _ = writeln!(out, "{}\nlocal.set $id\ni32.const 0", self.class_number());
                 for id in ids {
@@ -1400,7 +1462,13 @@ impl<'a> Compiler<'a> {
                     }
                     self.flow(want, ty);
                     let (obj, cn) = cast(self, idx);
-                    Ok(format!("{obj}struct.get ${cn} {idx}\n{}", self.convert(ty, want)))
+                    // One that is not there yet, read as an optional one.
+                    let to = match want {
+                        Ty::Opt if ty == Ty::Num && self.begun(id, &name) => String::new(),
+                        Ty::Union(_) if !matches!(ty, Ty::Union(_)) && self.begun(id, &name) => Self::begun_code(ty).into(),
+                        _ => self.convert(ty, want),
+                    };
+                    Ok(format!("{obj}struct.get ${cn} {idx}\n{to}"))
                 }
                 None if self.classes[id].methods.contains_key(&name) => {
                     // `s.transform?.(m)` with `transform?(m: M): S`.
@@ -1752,6 +1820,12 @@ impl<'a> Compiler<'a> {
     /// An object literal: an instance of the object type `hint`, or of a type
     /// made from its values.
     pub(super) fn object_lit(&mut self, func: &mut Func, o: &ast::ObjectLit, hint: Option<Ty>) -> R<Ty> {
+        if let Some(ty) = hint.and_then(|h| self.made_for(func, h)) {
+            let before = std::mem::replace(&mut self.beginning, true);
+            let made = self.object_lit(func, o, Some(ty));
+            self.beginning = before;
+            return made;
+        }
         let without = self.cast_without_over(func, o);
         let o = without.as_ref().unwrap_or(o);
         if let Some((o, types)) = self.typed_setters(o, hint).filter(|_| !self.in_javascript) {
@@ -2574,14 +2648,15 @@ impl<'a> Compiler<'a> {
         let mut new = None;
         for (i, p) in o.props.iter().enumerate() {
             let ast::PropOrSpread::Spread(s) = p else { continue };
-            if self.in_javascript || !matches!(strip(&s.expr), ast::Expr::Ident(_) | ast::Expr::Member(_)) {
+            let there = all_there(&s.expr);
+            if self.in_javascript || there.is_none() && !matches!(strip(&s.expr), ast::Expr::Ident(_) | ast::Expr::Member(_)) {
                 continue;
             }
             let ty = self.type_aside(func, &s.expr)?;
             let one = matches!((ty, self.non_nullish(ty)), (Ty::Union(_), t @ Ty::Obj(_)) if self.record_value(t).is_none());
             if one {
                 let to: &mut ast::ObjectLit = new.get_or_insert_with(|| o.clone());
-                to.props[i] = super::pairs::if_so(s, &s.expr, &s.expr);
+                to.props[i] = super::pairs::if_so(s, &s.expr, there.as_ref().unwrap_or(&s.expr));
             }
         }
         Ok(new)
@@ -2992,4 +3067,24 @@ fn one_order(literals: &[Vec<String>], mut names: Vec<String>) -> Vec<String> {
         out.push(names.remove(next));
     }
     out
+}
+
+/// `a.b?.c` as `a.b.c`, for where it is known to be there.
+fn all_there(e: &ast::Expr) -> Option<ast::Expr> {
+    fn plain(e: &ast::Expr) -> Option<ast::Expr> {
+        let of = |m: &ast::MemberExpr| match &m.prop {
+            ast::MemberProp::Computed(_) => None,
+            _ => Some(ast::Expr::Member(ast::MemberExpr { obj: Box::new(plain(&m.obj)?), ..m.clone() })),
+        };
+        match strip(e) {
+            ast::Expr::Ident(_) | ast::Expr::This(_) => Some(strip(e).clone()),
+            ast::Expr::Member(m) => of(m),
+            ast::Expr::OptChain(c) => match &*c.base {
+                ast::OptChainBase::Member(m) => of(m),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    matches!(strip(e), ast::Expr::OptChain(_)).then(|| plain(e)).flatten()
 }

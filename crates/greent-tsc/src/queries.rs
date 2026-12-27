@@ -327,6 +327,16 @@ impl VisitMut for Queries {
                     Some(union(x.span, of.elem_types.iter().map(|e| (*e.ty).clone()).collect()))
                 }
                 (ast::TsType::TsArrayType(of), ast::TsType::TsKeywordType(k)) if k.kind == ast::TsKeywordTypeKind::TsNumberKeyword => Some((*of.elem_type).clone()),
+                // `("a" | "b")[] | { ... }`: what each of them has there.
+                (ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u)), by)
+                    if u.types.iter().all(|t| match strip_ts(t) {
+                        ast::TsType::TsTupleType(_) | ast::TsType::TsArrayType(_) => matches!(by, ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsNumberKeyword),
+                        t => fields(t).is_some(),
+                    }) =>
+                {
+                    let each = |t: &Box<ast::TsType>| ast::TsType::TsIndexedAccessType(ast::TsIndexedAccessType { obj_type: t.clone(), ..x.clone() });
+                    Some(union(x.span, u.types.iter().map(each).collect()))
+                }
                 (of, by) => fields(of).and_then(|f| {
                     let names: Vec<&ast::TsType> = match by {
                         ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u)) => u.types.iter().map(|t| &**t).collect(),

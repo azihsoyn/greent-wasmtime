@@ -93,6 +93,7 @@ mod objects;
 mod applied;
 mod decided;
 mod growing;
+mod quoted;
 mod read_only;
 mod overloads;
 mod private;
@@ -333,6 +334,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             promise_casts: RefCell::default(),
             alias_args: RefCell::default(),
             wide_maps: RefCell::default(),
+            partial: Default::default(),
             record_vars: RefCell::default(),
             any_templates: RefCell::default(),
             booleans: RefCell::default(),
@@ -342,6 +344,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             filled: filled::Filled::default(),
             split: HashSet::new(),
             unsure: Vec::new(),
+            one_of: 0,
             postponed: None,
             unlearned: Cell::new(false),
             new_methods: RefCell::new(Vec::new()),
@@ -477,6 +480,11 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
         // The error may be that the type of an object is not there yet.
         if out.is_err() && c.spec.made != spec.made {
             spec.made = c.spec.made;
+            continue;
+        }
+        // Or that a `Partial<Record<string, V>>` takes no `undefined` yet.
+        if out.is_err() && !spec.partial_records && c.partial.iter().all(|p| p.get()) {
+            spec.partial_records = true;
             continue;
         }
         // Or that an object is a record in another place.
@@ -631,12 +639,19 @@ struct Spec {
     /// class, which does not know the literals of its type parameters. It is a
     /// record everywhere then (`type_maps.rs`).
     wide_maps: HashSet<u32>,
+    /// Whether a `Partial<Record<string, V>>` is a record of `V | undefined`,
+    /// for programs that store an `undefined` in one.
+    partial_records: bool,
     /// The variables without a type whose object literals are records.
     record_vars: HashMap<String, TyKey>,
     /// The unions that the program writes with `false` and no other boolean,
     /// as in `Plugin | false`, and those with a boolean that can be `true`
     /// (`Compiler::only_false`).
     booleans: HashSet<(TyKey, bool)>,
+    /// The object types that are cast to one with the same fields, such as the
+    /// `Partial<User>` of `out as User`, with that type: their literals are
+    /// `User`s that begin without some fields. `None` if there are more.
+    made_as: BTreeMap<String, Option<TyKey>>,
     /// With `holes`, the object, array and function types that the program
     /// joins with `null`, which have the same `Ty` without it.
     nullable: BTreeSet<String>,
@@ -779,6 +794,9 @@ struct Compiler<'a> {
     alias_args: RefCell<HashMap<String, Vec<(Ty, Option<Vec<Ty>>)>>>,
     /// See `Spec::wide_maps`.
     wide_maps: RefCell<HashSet<u32>>,
+    /// Whether there is a `Partial` of a record, and whether some value did not
+    /// fit only since it can be `undefined`.
+    partial: [std::cell::Cell<bool>; 2],
     /// The conditional types that are looked at for a string of any text
     /// (`type_maps.rs`).
     any_templates: RefCell<HashSet<u32>>,
@@ -798,6 +816,8 @@ struct Compiler<'a> {
     split: HashSet<String>,
     /// The guesses of them that were asked for and that nothing is known of.
     unsure: Vec<String>,
+    /// How many `each_member`s are being compiled now.
+    one_of: usize,
     /// The first error after one of them was met: the next compile, which
     /// knows more, may not have it.
     postponed: Option<String>,
@@ -1972,6 +1992,9 @@ impl<'a> Compiler<'a> {
         } else {
             self.null_fits(want, got);
             if !self.in_javascript {
+                if self.takes_undefined(got) && self.assignable(want, self.non_nullish_undefined(got)) {
+                    self.partial[1].set(true);
+                }
                 self.merge(want, got);
             }
             self.err(
@@ -2012,6 +2035,10 @@ impl<'a> Compiler<'a> {
             if want == Ty::Int {
                 func.emit("i32.trunc_sat_f64_s");
             }
+            return Ok(());
+        }
+        // An `any` where an `object | null` is expected.
+        if self.is_unknown(want) && self.is_unknown(got) && self.wt(want) == self.wt(got) {
             return Ok(());
         }
         if self.loose_arrays(func) && want != Ty::Void && got != Ty::Void && !self.assignable(want, got) {
@@ -2078,6 +2105,28 @@ impl<'a> Compiler<'a> {
             func.emit(&format!("local.tee {t}\nglobal.get $undef\nref.eq\nif (result eqref)\nref.null none\nelse\nlocal.get {t}\nend"));
             self.take(func, want);
             return Ok(());
+        }
+        if !self.assignable(want, got) && self.flow_by_strings(want, got) {
+            // Both are an `eqref`, or `got` becomes one as it is.
+            return Ok(());
+        }
+        // `codec.write(w, v)` for each of the codecs that `codec` can be, a
+        // `Codec<any>` in the source: `v` is what this one takes.
+        if let (Ty::Union(u), true, false) = (got, self.one_of > 0, self.in_javascript || self.assignable(want, got)) {
+            let all = self.members(u);
+            let there = |t: Ty| all.contains(&if t == Ty::Int { Ty::Num } else { t });
+            match want {
+                Ty::Union(w) if self.members(w).into_iter().all(there) => return Ok(()),
+                Ty::Opt if there(Ty::Num) && there(Ty::Undef) => {
+                    func.emit("call $opt_take");
+                    return Ok(());
+                }
+                t if there(t) => {
+                    self.take(func, want);
+                    return Ok(());
+                }
+                _ => {}
+            }
         }
         self.check(span, want, got)?;
         self.flow(want, got);
@@ -2816,12 +2865,15 @@ impl<'a> Compiler<'a> {
         }
         if let ast::Expr::Member(m) = assign_target(a) {
             if let Some(ty) = self.record_assign(func, &m, a.op.to_update(), &a.right, keep)? {
+                self.stored_by_key(func, &m, a.op.to_update(), &a.right);
                 return Ok(ty);
             }
             if let Some(ty) = self.set_accessor(func, a.span, &m, a.op.to_update(), &a.right, keep)? {
+                self.stored_by_key(func, &m, a.op.to_update(), &a.right);
                 return Ok(ty);
             }
             if let Some(ty) = self.any_assign(func, a.span, &m, a.op.to_update(), &a.right, keep)? {
+                self.stored_by_key(func, &m, a.op.to_update(), &a.right);
                 return Ok(ty);
             }
             if let Some(ty) = self.big_assign(func, a.span, &m, a.op.to_update(), &a.right, keep)? {
@@ -2838,6 +2890,7 @@ impl<'a> Compiler<'a> {
                 if let Ty::Arr(k) = self.aside(func, &m.obj)?.0 {
                     if k >= typed::STORES.len() && (self.grows(k) || self.spec.empty.contains(&self.tn(Ty::Arr(k)))) {
                         if let Some(ty) = self.element_store(func, k, m, None, &a.right, keep)? {
+                            self.stored_by_key(func, m, None, &a.right);
                             return Ok(ty);
                         }
                     }
@@ -2966,6 +3019,10 @@ impl<'a> Compiler<'a> {
             _ => {}
         };
         func.old = None;
+        if let ast::Expr::Ident(i) = strip(&u.arg) {
+            // `xs[i]` is another one.
+            self.forget_by(func, &i.sym);
+        }
         if let Some((key, Ty::Union(_))) = self.path(func, &u.arg) {
             if func.narrowed(&key) == Some(Ty::Num) {
                 let op = if u.op == ast::UpdateOp::PlusPlus { ast::BinaryOp::Add } else { ast::BinaryOp::Sub };
@@ -3435,10 +3492,16 @@ impl<'a> Compiler<'a> {
                 self.expr_hint(func, &a.expr, hint)
             }
             E::TsSatisfies(a) => {
-                let want = self.ty(&a.type_ann)?;
+                let mut want = self.ty(&a.type_ann)?;
+                if matches!(strip(&a.expr), ast::Expr::Arrow(_)) {
+                    want = self.non_nullish(want);
+                }
                 // It has its own type if that can be told without the other.
-                if let (ast::Expr::Object(_), false, Some(_)) = (strip(&a.expr), self.in_javascript, self.record_value(want)) {
-                    if self.type_aside(func, &a.expr).is_ok() {
+                let functions = |o: &ast::ObjectLit| !o.props.is_empty() && o.props.iter().all(|p| matches!(p, ast::PropOrSpread::Prop(p) if matches!(&**p, ast::Prop::KeyValue(kv) if matches!(strip(&kv.value), ast::Expr::TsSatisfies(_)))));
+                let inner = if let ast::Expr::TsConstAssertion(c) = strip(&a.expr) { strip(&c.expr) } else { strip(&a.expr) };
+                if let (ast::Expr::Object(o), false) = (inner, self.in_javascript) {
+                    let own = functions(o) || self.record_value(want).is_some() && strip(&a.expr).is_object();
+                    if own && self.type_aside(func, &a.expr).is_ok() {
                         return self.expr(func, &a.expr);
                     }
                 }
@@ -3501,6 +3564,8 @@ impl<'a> Compiler<'a> {
         let default = |b: &ast::BinExpr| b.op == ast::BinaryOp::EqEqEq && matches!(&*b.right, ast::Expr::Ident(i) if &*i.sym == "undefined") && swc_common::EqIgnoreSpan::eq_ignore_span(&b.left, &c.alt);
         let literal = match strip(&c.cons) {
             ast::Expr::Object(_) | ast::Expr::Array(_) => true,
+            // `= (a, b) => a === b` for an `(a: T, b: T) => boolean`.
+            ast::Expr::Arrow(a) => a.params.iter().any(|p| matches!(p, ast::Pat::Ident(b) if b.type_ann.is_none())),
             // `= new Map()` for a `Map<string, number>`.
             ast::Expr::New(n) => n.type_args.is_none() && n.args.as_ref().is_none_or(|a| a.is_empty()) && matches!(&*n.callee, ast::Expr::Ident(i) if self.generic_classes.contains_key(&*i.sym)),
             _ => false,
@@ -3603,7 +3668,8 @@ impl<'a> Compiler<'a> {
         Ok(ty)
     }
 
-    /// `x === 1` in a function with `x: T`, where `T` is `string` now.
+    /// `x === 1` in a function with `x: T`, where `T` is `string` now, or in
+    /// `xs.some((x) => x === 1)` for the `string[]` of a `string[] | number[]`.
     fn never_equal(&self, b: &ast::BinExpr, l: Ty, r: Ty) -> bool {
         use ast::BinaryOp as B;
         let kind = |t: Ty| match t {
@@ -3613,7 +3679,7 @@ impl<'a> Compiler<'a> {
             _ => 0,
         };
         let differ = kind(l) != kind(r) && kind(l) != 0 && kind(r) != 0;
-        differ && matches!(b.op, B::EqEqEq | B::NotEqEq) && self.type_env.borrow().last().is_some_and(|e| !e.is_empty())
+        differ && matches!(b.op, B::EqEqEq | B::NotEqEq) && (self.one_of > 0 || self.type_env.borrow().last().is_some_and(|e| !e.is_empty()))
     }
 
     /// Whether `want` is a record of functions, and object type `got` has
@@ -3697,8 +3763,40 @@ impl<'a> Compiler<'a> {
                 self.take(func, want);
                 Ok(want)
             }
+            // `(a as Record<string, Json>)[k]` of such a type: the record, or one
+            // of the elements of an array.
+            (Ty::Obj(_), Ty::Union(u)) if !self.in_javascript && !func.name.starts_with("__") && self.record_value(want).is_some()
+                && self.members(u).iter().any(|m| matches!(m, Ty::Arr(_)))
+                && self.members(u).iter().any(|m| self.record_value(*m).is_some() && self.assignable(want, *m)) =>
+            {
+                let (unknown, t) = (self.unknown(), func.temp(got));
+                let fit = self.members(u).into_iter().filter(|m| self.record_value(*m).is_some() && self.assignable(want, *m)).collect();
+                let fit = self.union_of(fit);
+                let lists: Vec<Ty> = self.members(u).into_iter().filter(|m| matches!(m, Ty::Arr(_))).collect();
+                func.emit(&format!("local.tee {t}"));
+                self.test_any(func, &lists);
+                func.emit(&format!("if (result {})\nlocal.get {t}", self.wt(want)));
+                self.coerce(func, span, unknown, got)?;
+                self.take(func, want);
+                func.emit(&format!("else\nlocal.get {t}"));
+                self.from_union(func, fit);
+                self.coerce(func, span, want, fit)?;
+                func.emit("end");
+                Ok(want)
+            }
             (want, Ty::Union(_)) if self.assignable(got, want) => {
                 self.from_union(func, want);
+                Ok(want)
+            }
+            // `v as { a: Json[] }` of a `type Json = string | Json[] |
+            // { [k: string]: Json }`, which says as little as `unknown`.
+            (want, Ty::Union(u)) if !self.in_javascript && !func.name.starts_with("__") && !self.is_unknown(want)
+                && self.members(u).iter().any(|m| self.record_value(*m).is_some())
+                && (if let Ty::Union(w) = want { self.members(w) } else { vec![want] }).iter().any(|m| matches!(m, Ty::Obj(_) | Ty::Arr(_)) && self.record_value(*m).is_none() && !self.members(u).contains(m)) =>
+            {
+                let unknown = self.unknown();
+                self.coerce(func, span, unknown, got)?;
+                self.take(func, want);
                 Ok(want)
             }
             // `v as string | null` of a `string | boolean`: one that both have.
@@ -3716,6 +3814,18 @@ impl<'a> Compiler<'a> {
                 let fit = self.union_of(fit);
                 self.from_union(func, fit);
                 self.coerce(func, span, want, fit)?;
+                Ok(want)
+            }
+            // `out as User` of a `Partial<User>`.
+            (Ty::Obj(w), Ty::Obj(g)) if !self.in_javascript && !func.name.starts_with("__") && !self.subclass(w, g) && self.conforms(g, w) && self.twins(w, g) => {
+                let key = self.ty_key(want);
+                let made = self.spec.made_as.entry(self.classes[g].name.clone()).or_insert_with(|| Some(key.clone()));
+                if made.as_ref().is_some_and(|m| *m != key) {
+                    *made = None;
+                }
+                let unknown = self.unknown();
+                self.coerce(func, span, unknown, got)?;
+                self.take(func, want);
                 Ok(want)
             }
             (Ty::Obj(w), Ty::Obj(g)) if self.subclass(w, g) || self.conforms(g, w) => {

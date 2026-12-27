@@ -1,4 +1,4 @@
-import { Contents, PATH, Place, SystemError, strings, textAt, writeAll, writeText } from "greent:sys";
+import { Contents, PATH, Place, SystemError, randomInto, strings, textAt, writeAll, writeText } from "greent:sys";
 
 const BASE = 65536;
 // WASI's rights: fd_read, fd_seek, fd_tell, fd_readdir, fd_filestat_get; and
@@ -6,6 +6,9 @@ const BASE = 65536;
 const READ = 2 + 4 + 32 + 16384 + 2097152, WRITE = 64;
 
 type Encoding = { encoding?: string | null; flag?: string };
+
+// For `greent:files`.
+export function __openToRead(path: string): number { return open(path, 0, READ, false); }
 
 function open(path: string, flags: number, rights: number, append: boolean): number {
   const p = new Place(path, "open", PATH);
@@ -215,3 +218,23 @@ export function renameSync(from: string, to: string): void {
   }
 }
 export function copyFileSync(from: string, to: string): void { writeFileSync(to, readFileSync(from)); }
+
+class Constants { F_OK: number = 0; R_OK: number = 4; W_OK: number = 2; X_OK: number = 1; }
+export const constants = new Constants();
+// WASI does not tell who may do what: this only asks whether the file exists.
+export function accessSync(path: string, mode?: number): void { stat(path, 1, "access"); }
+export function mkdtempSync(prefix: string): string {
+  const letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+  while (true) {
+    const from = new Uint8Array(6);
+    randomInto(from, 0, 6);
+    let path = prefix;
+    for (const b of from) path += letters[b % letters.length];
+    try {
+      mkdirSync(path);
+      return path;
+    } catch (e) {
+      if (!(e instanceof SystemError) || e.code !== "EEXIST") throw e;
+    }
+  }
+}

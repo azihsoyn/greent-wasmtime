@@ -279,7 +279,7 @@ impl<'a> Compiler<'a> {
             Some(w) => self.assignable(*t, *w) || self.assignable(*w, *t),
             None => self.takes_undefined(*t),
         });
-        params && (want.ret == Ty::Void || self.assignable(want.ret, got.ret) || (got.ret == Ty::Void && self.takes_undefined(want.ret)))
+        params && (want.ret == Ty::Void || self.assignable(want.ret, got.ret) || self.fits_by_strings(want.ret, got.ret) || (got.ret == Ty::Void && self.takes_undefined(want.ret)))
     }
 
     /// Whether a `got` is a `want` as it is, when it can be assigned to one.
@@ -397,6 +397,8 @@ impl<'a> Compiler<'a> {
                     Some(p) => {
                         if self.assignable(*t, *p) {
                             self.flow(*t, *p);
+                        } else {
+                            self.flow_by_strings(*t, *p);
                         }
                         let _ = write!(out, "local.get $a{i}\n{}", self.given(*p, *t));
                     }
@@ -409,7 +411,9 @@ impl<'a> Compiler<'a> {
                 (Ty::Void, _) => out.push_str("drop\n"),
                 (_, Ty::Void) => out.push_str("global.get $undef\n"),
                 (w, g) => {
-                    self.flow(w, g);
+                    if self.assignable(w, g) || !self.flow_by_strings(w, g) {
+                        self.flow(w, g);
+                    }
                     out.push_str(&self.given(g, w));
                 }
             }

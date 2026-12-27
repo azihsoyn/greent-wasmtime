@@ -107,6 +107,37 @@ fn satisfied(e: &ast::Expr) -> Option<&ast::Expr> {
     Some(super::strip(&s.expr)).filter(|o| o.is_object() && says(o))
 }
 
+/// `{ add: (a, b) => a + b } satisfies Record<string, Op>`: each function gets
+/// the types of its parameters from `Record<string, Op>["add"]`, so that the
+/// object has a type of its own.
+pub(super) struct Satisfied;
+
+impl VisitMut for Satisfied {
+    fn visit_mut_ts_satisfies_expr(&mut self, s: &mut ast::TsSatisfiesExpr) {
+        s.visit_mut_children_with(self);
+        let mut e = &mut *s.expr;
+        while let ast::Expr::Paren(ast::ParenExpr { expr, .. }) | ast::Expr::TsConstAssertion(ast::TsConstAssertion { expr, .. }) = e {
+            e = expr;
+        }
+        let ast::Expr::Object(o) = e else { return };
+        for p in &mut o.props {
+            let ast::PropOrSpread::Prop(p) = p else { continue };
+            let ast::Prop::KeyValue(kv) = &mut **p else { continue };
+            let Some(name) = super::objects::prop_name(&kv.key) else { continue };
+            let untyped = |p: &ast::Pat| matches!(p, ast::Pat::Ident(b) if b.type_ann.is_none());
+            if !matches!(super::strip(&kv.value), ast::Expr::Arrow(a) if a.params.iter().any(untyped)) {
+                continue;
+            }
+            let span = s.span;
+            let lit = ast::TsLit::Str(ast::Str { span, value: name.into(), raw: None });
+            let index_type = Box::new(ast::TsType::TsLitType(ast::TsLitType { span, lit }));
+            let type_ann = Box::new(ast::TsType::TsIndexedAccessType(ast::TsIndexedAccessType { span, readonly: false, obj_type: s.type_ann.clone(), index_type }));
+            let expr = std::mem::replace(&mut kv.value, Box::new(ast::Expr::Invalid(ast::Invalid { span })));
+            kv.value = Box::new(ast::Expr::TsSatisfies(ast::TsSatisfiesExpr { span, expr, type_ann }));
+        }
+    }
+}
+
 /// The statement that stores the object, if `v` is to be split.
 fn split(v: &mut ast::VarDecl) -> Option<ast::Stmt> {
     let [d] = v.decls.as_mut_slice() else { return None };

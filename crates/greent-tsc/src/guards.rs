@@ -38,6 +38,22 @@ impl<'a> Compiler<'a> {
         Some((&arg.expr, says, f))
     }
 
+    /// The type parameters of `f`, if the call `c` says all of them with
+    /// parameters that are literals: `is(t, "word")`.
+    fn by_literals(&self, f: &ast::Function, c: &ast::CallExpr) -> Option<(HashMap<String, Ty>, HashMap<String, Vec<String>>)> {
+        let (mut env, mut literals) = (self.type_env.borrow().last().cloned().unwrap_or_default(), HashMap::new());
+        for p in f.type_params.iter().flat_map(|t| &t.params) {
+            let at = f.params.iter().position(|q| match super::ctors::annotation(&q.pat).map(super::strip_ts) {
+                Some(ast::TsType::TsTypeRef(r)) => r.type_params.is_none() && matches!(&r.type_name, ast::TsEntityName::Ident(i) if i.sym == p.name.sym),
+                _ => false,
+            })?;
+            let text = super::objects::literal_text(strip(&c.args.get(at)?.expr))?;
+            env.insert(p.name.sym.to_string(), if text.starts_with('n') { Ty::Num } else if text.starts_with('b') { Ty::Bool } else { Ty::Str });
+            literals.insert(p.name.sym.to_string(), vec![text]);
+        }
+        (!literals.is_empty() && !self.in_javascript).then_some((env, literals))
+    }
+
     /// Of `now`, what is a `want`, or with `negate` what is not.
     fn told(&self, now: Ty, want: Ty, negate: bool) -> Option<Ty> {
         let members = |t: Ty| if let Ty::Union(u) = t { self.members(u) } else { vec![t] };
@@ -59,6 +75,13 @@ impl<'a> Compiler<'a> {
         let (x, says, f) = self.told_by(func, c)?;
         let (key, ty) = now(x)?;
         let told = match &says.type_ann {
+            // `t is Extract<Token, { kind: K }>` for a `kind: K` that is given
+            // as a literal.
+            Some(t) if self.by_literals(f, c).is_some() => {
+                let (env, literals) = self.by_literals(f, c).expect("just seen");
+                let want = self.with_types(env, literals, || self.ty(&t.type_ann)).ok()?;
+                self.told(ty, want, negate)
+            }
             // `x is T` for a `T | null`.
             _ if f.type_params.is_some() => {
                 let Ty::Union(u) = ty else { return None };

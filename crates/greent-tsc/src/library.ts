@@ -2991,7 +2991,7 @@ function __console_dir(x: unknown, options: { depth?: number | null } = {}): voi
   console.log(new __Inspector().value(x, depth === null || depth === Infinity ? -1e9 : depth === undefined ? 0 : 2 - depth));
 }
 
-function __console_table(rows: unknown): void {
+function __console_table(rows: unknown, only?: string[]): void {
   if (__kind(rows) < 6) { console.log(rows); return; }
   const keys = (x: unknown): string[] => {
     if (__kind(x) !== 6) return __keysOf(x);
@@ -3000,14 +3000,14 @@ function __console_table(rows: unknown): void {
     return all;
   };
   const show = (x: unknown): string => new __Inspector().value(x, __kind(x) === 7 && __keysOf(x).length > 2 ? 3 : 2);
-  const names = keys(rows), columns: string[] = [], cells: Map<string, string>[] = [], values: string[] = [];
+  const names = keys(rows), columns: string[] = only ?? [], cells: Map<string, string>[] = [], values: string[] = [];
   let single = false;
   for (const name of names) {
     const row = __property(rows, name), cell = new Map<string, string>();
     let value = "";
     if (__kind(row) > 5) {
       for (const k of keys(row)) {
-        if (!columns.includes(k)) columns.push(k);
+        if (only === undefined && !columns.includes(k)) columns.push(k);
         cell.set(k, show(__property(row, k)));
       }
     } else {
@@ -4462,7 +4462,10 @@ class __Loop {
     if (t.job !== null) { t.job = null; if (t.kept) this.waiting--; }
   }
 
-  run(): void { while (this.step()) {} }
+  run(): void {
+    while (this.step()) {}
+    //%A __ending(-1);
+  }
 
   // Forgets all that is left to do.
   clear(): void {
@@ -4477,6 +4480,15 @@ class __Loop {
   }
 }
 const __loop: __Loop = new __Loop();
+
+// What `process.on("exit", f)` was given runs once, when the program ends
+// (`node/exits.ts`).
+//%A let __atExit: ((code: number) => void) | null = null;
+//%A function __setAtExit(f: (code: number) => void): void { __atExit = f; }
+function __ending(code: number): void {
+  //%A const f = __atExit;
+  //%A if (f !== null) { __atExit = null; f(code); }
+}
 
 // --- Threads (threads.rs). ---
 
