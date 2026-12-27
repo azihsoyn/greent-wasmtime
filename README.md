@@ -213,7 +213,7 @@ The difference is the scheduling. The connections and instances run on greent's 
 | with the long ones: p50 / p99 | 0.87 ms / 67 ms | 0.41 ms / 4.3 ms |
 | long requests per second | 588 | 610 |
 
-`GREENT_SERVE_ASYNC_PREEMPTION=false` yields through epoch checks compiled into the wasm instead (2.1 ms / 10 ms, and 542 long requests per second), `GREENT_SERVE_EXECUTOR=tokio` runs everything on tokio (with epoch checks), `GREENT_SERVE_WORKER_IO=false` leaves sockets and timers to a thread of their own (on Linux an idle worker waits for them by default and runs the request that arrives), and `GREENT_SERVE_PREEMPT=false` turns the yields off. With short requests only, the two serve the same on macOS: about 23,000 WASI 0.2 requests per second (an instance per request) and 90,000 WASI 0.3 ones with keep-alive on 64 connections. On Linux `greent serve` is faster:
+`GREENT_SERVE_ASYNC_PREEMPTION=false` yields through epoch checks compiled into the wasm instead (2.1 ms / 10 ms, and 542 long requests per second), `GREENT_SERVE_EXECUTOR=tokio` runs everything on tokio (with epoch checks), `GREENT_SERVE_WORKER_IO=false` leaves sockets and timers to a thread of their own (on Linux an idle worker waits for them by default and runs the request that arrives, and that thread helps only while long requests run), and `GREENT_SERVE_PREEMPT=false` turns the yields off. With short requests only, the two serve the same on macOS: about 23,000 WASI 0.2 requests per second (an instance per request) and 90,000 WASI 0.3 ones with keep-alive on 64 connections. On Linux `greent serve` is faster:
 
 | Short WASI 0.2 requests, `greent serve` over `wasmtime serve` | 1 connection | 4 | 16 | 64 |
 | --- | ---: | ---: | ---: | ---: |

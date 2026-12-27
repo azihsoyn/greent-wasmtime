@@ -622,7 +622,12 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
             // The current-thread runtime handles sockets and timers while it
             // blocks; the accept loop itself runs on this thread.
             if worker_io {
-                exec.drive_io(Box::new(move |fut| runtime.block_on(fut)));
+                let runtime = Arc::new(runtime);
+                let poll = runtime.clone();
+                exec.drive_io(
+                    Box::new(move |fut| runtime.block_on(fut)),
+                    Box::new(move || poll.block_on(tokio::task::yield_now())),
+                );
             } else {
                 std::thread::Builder::new()
                     .name("greent-io".into())
