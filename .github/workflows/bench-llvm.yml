@@ -79,7 +79,7 @@ jobs:
         shell: bash
         run: |
           T="$RUNNER_TEMP"
-          ROUNDS=5 python3 exp/mem/serve.py "$T/spin.wasm" "off=$T/b-lto serve" "on=env WORKER_IO=1 $T/b-lto serve" "lazy=env WORKER_IO=1 LAZY=100 $T/b-lto serve" "both=env WORKER_IO=1 LAZY=100 ALONE=1 $T/b-lto serve" "wasmtime=$T/b-wasmtime serve -Scli" | tee -a "$GITHUB_STEP_SUMMARY"
+          ROUNDS=5 python3 exp/mem/serve.py "$T/spin.wasm" "off=$T/b-lto serve" "on=env WORKER_IO=1 $T/b-lto serve" "lazy=env WORKER_IO=1 LAZY=100 ALONE=16 $T/b-lto serve" "both=env WORKER_IO=1 LAZY=100 ALONE=64 $T/b-lto serve" "wasmtime=$T/b-wasmtime serve -Scli" | tee -a "$GITHUB_STEP_SUMMARY"
 
   probe:
     if: inputs.mode == 'profile'

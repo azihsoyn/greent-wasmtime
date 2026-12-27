@@ -1,5 +1,5 @@
 diff --git a/src/executor.rs b/src/executor.rs
-index 6970fe28..d4dc5a61 100644
+index 6970fe28..94fa7582 100644
 --- a/src/executor.rs
 +++ b/src/executor.rs
 @@ -213,6 +213,10 @@ struct Shared {
@@ -8,8 +8,8 @@ index 6970fe28..d4dc5a61 100644
      lazy_wake: AtomicBool,
 +    /// A deferred task that waits longer has the next wakes sent at once.
 +    defer_limit: AtomicU64,
-+    /// Defer only while no other worker is awake.
-+    defer_alone: AtomicBool,
++    /// Defer only after this many wakes in a row with no other worker awake.
++    defer_alone: AtomicU32,
      deferred: AtomicBool,
      /// When each worker started the preempted task it polls, in ns since
      /// `epoch`; 0 while it polls another task or none.
@@ -78,7 +78,25 @@ index 6970fe28..d4dc5a61 100644
  }
  
  /// With more preempted tasks than this per worker waiting, a wake stops none.
-@@ -239,12 +301,19 @@ impl Shared {
+@@ -231,6 +293,17 @@ const PREEMPTED_PER_WORKER: usize = 4;
+ pub type GuestRelease = Box<dyn Fn(u32, u32) -> usize + Send + Sync>;
+ 
+ impl Shared {
++    /// Whether no other worker was awake at this and the last wakes.
++    fn alone(&self, ctx: &WorkerCtx) -> bool {
++        let need = self.defer_alone.load(Ordering::Relaxed);
++        if need == 0 {
++            return true;
++        }
++        let n = if self.idle.busy() <= 1 { ctx.alone.get().saturating_add(1) } else { 0 };
++        ctx.alone.set(n);
++        n >= need
++    }
++
+     fn schedule_woken(self: &Arc<Self>, task: Arc<Task>) {
+         let local = match current_ctx().filter(|ctx| Arc::ptr_eq(&ctx.exec, self)) {
+             Some(ctx) => {
+@@ -239,11 +312,18 @@ impl Shared {
                  if let Some(prev) = prev {
                      ctx.local.push(prev);
                  }
@@ -93,12 +111,11 @@ index 6970fe28..d4dc5a61 100644
                  if self.lazy_wake.load(Ordering::Relaxed)
                      && !had_prev
                      && !ctx.deferred_wake.get()
++                    && self.alone(ctx)
                      && self.idle.would_wake()
-+                    && (!self.defer_alone.load(Ordering::Relaxed) || self.idle.busy() <= 1)
                  {
                      let eager = ctx.eager_wakes.get();
-                     if eager == 0 {
-@@ -278,6 +347,12 @@ impl Shared {
+@@ -278,6 +358,12 @@ impl Shared {
          if alone {
              self.preempt_batch();
          }
@@ -111,7 +128,7 @@ index 6970fe28..d4dc5a61 100644
      }
  
      /// With every worker busy, stops the task that has run longest of those
-@@ -334,6 +409,9 @@ struct WorkerCtx {
+@@ -334,6 +420,9 @@ struct WorkerCtx {
      id: usize,
      exec: Arc<Shared>,
      local: Worker<Arc<Task>>,
@@ -121,7 +138,16 @@ index 6970fe28..d4dc5a61 100644
      /// The task that asked (`yield_to_global`) to be requeued on the global queue.
      requeue_global: Cell<*const Task>,
      /// The task whose poll is on this worker's stack (it owns the resumer frame
-@@ -427,6 +505,7 @@ const DEFER_LIMIT: Duration = Duration::from_micros(5);
+@@ -349,6 +438,8 @@ struct WorkerCtx {
+     handoffs: Cell<u32>,
+     /// A task went to this worker's empty runnext without waking a sleeper.
+     deferred_wake: Cell<bool>,
++    /// Wakes in a row with no other worker awake.
++    alone: Cell<u32>,
+     deferred_at: Cell<Option<Instant>>,
+     /// Wakes to send at once before deferring again: the last deferred task
+     /// waited too long (`DEFER_LIMIT`) for the running one to park.
+@@ -427,6 +518,7 @@ const DEFER_LIMIT: Duration = Duration::from_micros(5);
  const EAGER_WAKES: u32 = 64;
  
  thread_local! {
@@ -129,11 +155,11 @@ index 6970fe28..d4dc5a61 100644
      /// This worker's context; set once when the worker starts and never freed
      /// while the thread runs. A raw pointer: no RefCell/Rc work on hot paths.
      static CURRENT: Cell<*const WorkerCtx> = const { Cell::new(std::ptr::null()) };
-@@ -820,10 +899,13 @@ impl Executor {
+@@ -820,10 +912,13 @@ impl Executor {
              gc_pauses: AtomicUsize::new(0),
              live_workers: AtomicUsize::new(0),
              lazy_wake: AtomicBool::new(false),
-+            defer_alone: AtomicBool::new(false),
++            defer_alone: AtomicU32::new(0),
 +            defer_limit: AtomicU64::new(DEFER_LIMIT.as_nanos() as u64),
              deferred: AtomicBool::new(false),
              batch_since: (0..workers).map(|_| AtomicU64::new(0)).collect(),
@@ -143,11 +169,11 @@ index 6970fe28..d4dc5a61 100644
          });
          let waiting = Mutex::new(Some(Waiting { locals, compact_every, on_start }));
          Arc::new(Self { shared, started: AtomicBool::new(false), waiting })
-@@ -870,6 +952,12 @@ impl Executor {
+@@ -870,6 +965,12 @@ impl Executor {
      /// worker: the running thread usually blocks soon and this worker runs it.
      /// The caller must call `tick` periodically, which wakes one if the task
      /// still waits (a thread that runs on without blocking or preemption).
-+    pub fn defer_wakes_for(&self, limit: Duration, alone: bool) {
++    pub fn defer_wakes_for(&self, limit: Duration, alone: u32) {
 +        self.shared.defer_alone.store(alone, Ordering::Relaxed);
 +        self.shared.defer_limit.store(limit.as_nanos() as u64, Ordering::Relaxed);
 +        self.defer_wakes();
@@ -156,7 +182,7 @@ index 6970fe28..d4dc5a61 100644
      pub fn defer_wakes(&self) {
          self.shared.lazy_wake.store(true, Ordering::Relaxed);
      }
-@@ -881,6 +969,63 @@ impl Executor {
+@@ -881,6 +982,63 @@ impl Executor {
          self.shared.prompt_after.store(after.as_nanos() as u64, Ordering::Relaxed);
      }
  
@@ -220,7 +246,7 @@ index 6970fe28..d4dc5a61 100644
      /// For a ticker: wakes a sleeper if a wake was deferred since the last
      /// tick and work is still visible.
      pub fn tick(&self) {
-@@ -1058,7 +1203,7 @@ fn run_task(ctx: &WorkerCtx, task: Arc<Task>) {
+@@ -1058,7 +1216,7 @@ fn run_task(ctx: &WorkerCtx, task: Arc<Task>) {
      release_chain(ctx);
      if ctx.deferred_wake.get()
          && let Some(at) = ctx.deferred_at.take()
@@ -229,7 +255,7 @@ index 6970fe28..d4dc5a61 100644
      {
          ctx.eager_wakes.set(EAGER_WAKES);
      }
-@@ -1175,6 +1320,8 @@ fn worker_loop(id: usize, exec: Arc<Shared>, local: Worker<Arc<Task>>) {
+@@ -1175,6 +1333,8 @@ fn worker_loop(id: usize, exec: Arc<Shared>, local: Worker<Arc<Task>>) {
          id,
          exec: exec.clone(),
          local,
@@ -238,7 +264,15 @@ index 6970fe28..d4dc5a61 100644
          requeue_global: Cell::new(std::ptr::null()),
          owner: Cell::new(std::ptr::null()),
          owner_cx: Cell::new(None),
-@@ -1191,7 +1338,7 @@ fn worker_loop(id: usize, exec: Arc<Shared>, local: Worker<Arc<Task>>) {
+@@ -1183,6 +1343,7 @@ fn worker_loop(id: usize, exec: Arc<Shared>, local: Worker<Arc<Task>>) {
+         chain_ready: RefCell::new(std::collections::VecDeque::with_capacity(HANDOFF_LIMIT as usize)),
+         handoffs: Cell::new(0),
+         deferred_wake: Cell::new(false),
++        alone: Cell::new(0),
+         deferred_at: Cell::new(None),
+         eager_wakes: Cell::new(0),
+         spare_tasks: RefCell::new(Vec::new()),
+@@ -1191,7 +1352,7 @@ fn worker_loop(id: usize, exec: Arc<Shared>, local: Worker<Arc<Task>>) {
      CURRENT.with(|c| c.set(Rc::as_ptr(&ctx)));
      let mut tick: u32 = 0;
      let mut spinning = false;
@@ -247,7 +281,7 @@ index 6970fe28..d4dc5a61 100644
      exec.live_workers.fetch_add(1, Ordering::SeqCst);
      loop {
          tick = tick.wrapping_add(1);
-@@ -1211,7 +1358,7 @@ fn worker_loop(id: usize, exec: Arc<Shared>, local: Worker<Arc<Task>>) {
+@@ -1211,7 +1372,7 @@ fn worker_loop(id: usize, exec: Arc<Shared>, local: Worker<Arc<Task>>) {
  }
  
  /// Counts a worker's sleeps and the wakes it sends.
@@ -256,7 +290,7 @@ index 6970fe28..d4dc5a61 100644
  
  impl idle::Events for Counters<'_> {
      fn parking(&mut self) {
-@@ -1220,6 +1367,36 @@ impl idle::Events for Counters<'_> {
+@@ -1220,6 +1381,36 @@ impl idle::Events for Counters<'_> {
      fn woke_one(&mut self) {
          inc(&self.0.wakes_sent);
      }
@@ -415,7 +449,7 @@ index 3d367485..099288a3 100644
 +    }
  }
 diff --git a/src/serve.rs b/src/serve.rs
-index cb76a343..03fdf7fe 100644
+index cb76a343..90cfd577 100644
 --- a/src/serve.rs
 +++ b/src/serve.rs
 @@ -574,6 +574,9 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
@@ -423,7 +457,7 @@ index cb76a343..03fdf7fe 100644
              // timeouts every worker running one now and then: the timeouts
              // are checked when the guest yields.
 +            if let Ok(us) = std::env::var("LAZY") {
-+                exec.defer_wakes_for(Duration::from_micros(us.parse()?), std::env::var("ALONE").is_ok());
++                exec.defer_wakes_for(Duration::from_micros(us.parse()?), std::env::var("ALONE").map_or(0, |n| n.parse().unwrap()));
 +            }
              let check_every = timeout_check.map(|d| (d.as_nanos() / YIELD_EVERY.as_nanos()).max(1));
              let exec = exec.clone();
