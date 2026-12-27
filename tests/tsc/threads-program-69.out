@@ -1,0 +1,36 @@
+[
+  'closed-open->open',
+  'open-kick->open',
+  'open-close->closed',
+  'closed-lock->locked',
+  'locked-unlock->locked',
+  'locked-unlock->locked',
+  'locked-unlock->alarm',
+  'alarm-after->locked',
+  'locked-unlock->closed'
+] {
+  value: 'open',
+  context: {
+    code: null,
+    tries: 0,
+    opened: 2,
+    log: [ 'click', 'thud 3', 'click', 'click' ]
+  },
+  step: 10
+} true false false
+{
+  value: 'broken',
+  context: {
+    code: 'x',
+    tries: 0,
+    opened: 2,
+    log: [ 'click', 'thud 3', 'click', 'click', 'click', 'crash' ]
+  },
+  step: 13
+} true open
+{
+  value: 'moving',
+  context: { at: 5, stops: [ 0, 2, 9, 11 ], moved: 183, served: 59 },
+  step: 382
+} 2408 7001 { idle: 195, moving: 11896, doors: 3010 }
+4 398

@@ -1617,6 +1617,15 @@ impl Joiner<'_> {
         for name in hides {
             let new = format!("{name}%static");
             body.iter_mut().for_each(|i| i.visit_mut_with(&mut super::nested::Global(&name, &new)));
+            // What the library asks the classes that are values.
+            for (names, uses, _, item) in &mut items {
+                if with_setters.contains(&name) && names.iter().any(|n| super::class_values::ASKED.contains(&n.as_str())) {
+                    item.visit_mut_with(&mut super::nested::Global(&name, &new));
+                    if uses.remove(&name) {
+                        uses.insert(new.clone());
+                    }
+                }
+            }
             let shown = renamed.iter().find(|(n, _)| *n == name).map_or(name, |(_, old)| old.clone());
             renamed.insert(0, (new, shown));
         }

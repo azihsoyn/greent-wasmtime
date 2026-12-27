@@ -258,12 +258,14 @@ impl<'a> Compiler<'a> {
         let r = self.arm(func, other, hint.or(beside).or(Some(left)));
         func.narrow = state;
         self.forget_assigned(func, other);
-        let (mut r, right) = r?;
+        let (mut r, mut right) = r?;
         if super::desugar::never(&b.right).is_some() {
             r = left;
         }
         if r == Ty::Void {
-            return self.err(b.right.span(), "a void value has no result");
+            // `x && f(x)`, where `f` returns nothing.
+            right.push_str("global.get $undef\n");
+            r = Ty::Undef;
         }
         // `keep ?? (() => true)`: two functions, of which one can stand for
         // the other.

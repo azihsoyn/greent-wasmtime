@@ -591,7 +591,11 @@ impl<'a> Compiler<'a> {
                     Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_) | Ty::Any => !negate,
                     _ => true,
                 };
-                self.kept(func, x, so_far, &keep).map(|(key, kept)| (key, self.union_of(kept))).into_iter().collect()
+                let mut all: Vec<(String, Ty)> = self.kept(func, x, so_far, &keep).map(|(key, kept)| (key, self.union_of(kept))).into_iter().collect();
+                if !func.held.is_empty() {
+                    all.extend(self.held_narrowings(func, x, negate, so_far));
+                }
+                all
             }
         }
     }

@@ -438,6 +438,12 @@ impl<'a> Compiler<'a> {
                 let to = unions::to_union_code(sig.ret).replace('\n', " ");
                 format!("(return (call $m_{}_toString (ref.cast (ref ${}) (local.get $v))) {to})", self.classes[*d].name, self.cname(*d))
             }
+            // `toString(encoding?: string)`
+            Some((sig, d)) if !sig.rest && sig.ret != Ty::Void && sig.params.iter().all(|t| self.takes_undefined(*t)) => {
+                let args: Vec<&str> = sig.params.iter().map(|t| self.undefined_of(*t)).collect();
+                let of = format!("(ref.cast (ref ${}) (local.get $v))", self.cname(*d));
+                format!("{of}\n{}\ncall $m_{}_toString\n{}\nreturn", args.join("\n"), self.classes[*d].name, unions::to_union_code(sig.ret))
+            }
             _ => String::new(),
         });
         out.push_str("))\n(ref.null none))\n");

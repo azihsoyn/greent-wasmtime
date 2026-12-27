@@ -350,7 +350,12 @@ impl<'a> Compiler<'a> {
         loop {
             // One may need another.
             let next = self.adapters.borrow().iter().find(|a| !done.contains(*a)).copied();
-            let Some((w, g)) = next else { return out };
+            let Some((w, g)) = next else {
+                for (w, g) in self.adapters_in.borrow().iter() {
+                    let _ = writeln!(out, "(func $adapt_in_{w}_{g} (param $v eqref) (result eqref)\n(if (ref.test (ref $CL) (local.get $v)) (then (if (i32.eq (struct.get $CL 1 (ref.cast (ref $CL) (local.get $v))) (i32.const {g})) (then (return (call $adapt_{w}_{g} (ref.cast (ref $CL) (local.get $v))))))))\n(local.get $v))");
+                }
+                return out;
+            };
             done.insert((w, g));
             self.note_adapted(w, g);
             let (want, got) = (self.sig_of(w), self.sig_of(g));

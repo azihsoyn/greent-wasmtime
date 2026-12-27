@@ -1,0 +1,41 @@
+0 scan people [
+  { name: 'p13', age: 49 },
+  { name: 'p17', age: 47 },
+  { name: 'p25', age: 43 },
+  { name: 'p29', age: 41 }
+]
+1 scan people > index orders.person > group 5 [
+  { city: 'Lima', n: 45, total: 3092.5 },
+  { city: 'Kyoto', n: 45, total: 2986.25 },
+  { city: 'Accra', n: 40, total: 2365 },
+  { city: 'Oslo', n: 40, total: 2330 },
+  { city: null, n: 30, total: 1726.25 }
+]
+2 scan people > group 1 [ { 'count(*)': 9 } ]
+3 SqlError: unexpected "|" at 12 
+4 scan orders [
+  {
+    'orders.id': 3,
+    'orders.person': 39,
+    'orders.amount': 72.75,
+    'orders.paid': false
+  }
+]
+5 scan orders > index people.id > group 60 [
+  { who: 'p0', spread: 115 },
+  { who: 'p14', spread: 115 },
+  { who: 'p21', spread: 115 }
+]
+6 SqlError: unknown column nope at -1 
+7 scan people > loop people [
+  { 'a.name': 'p0', 'b.name': 'p50' },
+  { 'a.name': 'p1', 'b.name': 'p51' }
+]
+8 scan people [
+  { name: 'p15' },
+  { name: 'p25' },
+  { name: 'p35' },
+  { name: 'p45' },
+  { name: 'p55' }
+]
+9 scan people [ { s: "it's", n: 5 } ]

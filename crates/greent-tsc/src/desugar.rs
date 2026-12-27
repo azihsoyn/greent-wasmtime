@@ -754,11 +754,41 @@ impl Never {
         Self::is(&f.return_type)
     }
 
+    /// Whether `f` is a function without a return type that only throws: what
+    /// it gives is `never`. That of a declared function is `void`.
+    fn throws(f: &ast::Expr) -> bool {
+        struct Returns(bool);
+        impl Visit for Returns {
+            fn visit_return_stmt(&mut self, _: &ast::ReturnStmt) {
+                self.0 = true;
+            }
+            fn visit_function(&mut self, _: &ast::Function) {}
+            fn visit_arrow_expr(&mut self, _: &ast::ArrowExpr) {}
+            fn visit_class(&mut self, _: &ast::Class) {}
+        }
+        let body = match f {
+            ast::Expr::Arrow(a) if !a.is_async && a.return_type.is_none() => match &*a.body {
+                ast::ArrowFunctionBody::FunctionBody(b) => b,
+                _ => return false,
+            },
+            ast::Expr::Fn(f) if !f.function.is_async && !f.function.is_generator && f.function.return_type.is_none() => match &f.function.body {
+                Some(b) => b,
+                None => return false,
+            },
+            _ => return false,
+        };
+        let mut returns = Returns(false);
+        body.stmts.visit_with(&mut returns);
+        !returns.0 && super::returns::ends(&body.stmts)
+    }
+
     /// Whether `e` is a call that never returns.
     fn called(&self, e: &ast::Expr) -> bool {
         let ast::Expr::Call(ast::CallExpr { callee: ast::Callee::Expr(f), .. }) = super::strip(e) else { return false };
-        match &**f {
+        match super::strip(f) {
             ast::Expr::Ident(i) => self.0.contains(&*i.sym),
+            // `x ?? (() => { throw new Error("no x"); })()`
+            f @ (ast::Expr::Arrow(_) | ast::Expr::Fn(_)) => Self::throws(f),
             ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) => match &**obj {
                 ast::Expr::This(_) => self.0.contains(&format!("this.{}", p.sym)),
                 ast::Expr::Ident(o) => &*o.sym == "process" && &*p.sym == "exit",
@@ -785,7 +815,7 @@ impl Visit for Never {
                 ast::Expr::Arrow(a) => !a.is_async && Self::is(&a.return_type),
                 ast::Expr::Fn(f) => !f.function.is_async && Self::declares(&f.function),
                 _ => false,
-            };
+            } || Self::throws(super::strip(init));
             if never {
                 self.0.insert(b.id.sym.to_string());
             }

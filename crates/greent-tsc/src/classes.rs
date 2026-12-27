@@ -1617,6 +1617,12 @@ impl<'a> Compiler<'a> {
                     let taken = ast::Expr::TsAs(ast::TsAsExpr { span: a.span(), expr: from.clone(), type_ann: any });
                     spread = ast::NewExpr { args: Some(vec![ast::ExprOrSpread { spread: None, expr: Box::new(taken) }]), ..n.clone() };
                     n = &spread;
+                } else if &*c.sym == "Map" && !self.in_javascript && matches!(self.type_aside(func, &a.expr)?, Ty::Arr(k) if matches!(self.elem(k), Ty::Arr(e) if matches!(self.elem(e), Ty::Num | Ty::Str))) {
+                    // `[n, n * n] as const`: an array of two numbers.
+                    let callee = ast::Callee::Expr(Box::new(super::records::ident("__pairsOf", a.span())));
+                    let pairs = ast::Expr::Call(ast::CallExpr { span: a.span(), callee, args: vec![super::records::arg((*from).clone())], ..Default::default() });
+                    spread = ast::NewExpr { args: Some(vec![super::records::arg(pairs)]), ..n.clone() };
+                    n = &spread;
                 } else if all_of {
                     let all = ast::ExprOrSpread { spread: Some(a.span()), expr: from };
                     let all = ast::Expr::Array(ast::ArrayLit { span: a.span(), elems: vec![Some(all)] });

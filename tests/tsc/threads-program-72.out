@@ -1,0 +1,27 @@
+nothing provides payment
+a cycle: a -> b -> a
+ann saves $7.80 (bulk)
+ord_1 ann $44.18
+ord_1 paid r-ord_1-1-$44.18
+ann -> paid
+slow saves $12.50 (big)
+ord_2 slow $237.50
+ord_2 paid r-ord_2-2-$237.50
+slow -> paid
+ord_3 flaky $1.20
+ord_3 paid r-ord_3-3-$1.20
+flaky -> paid
+poor saves $25.00 (big)
+ord_4 poor $475.00
+ord_4 failed Declined: no funds
+poor -> failed
+ord_5 down $19.99
+ord_5 failed TypeError: offline
+down -> failed
+bob: 9 of ABC-02, 2 left
+bob: nope is no sku
+bob: QQQ-99 is not sold
+bob: nothing ordered
+[ 'Lamp:18', 'Desk:2', 'Pen:489' ] $282.88 [ 'poor', 'slow', 'ann', 'down', 'flaky' ]
+true no order ord_99
+500 true true true

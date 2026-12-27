@@ -1265,6 +1265,21 @@ impl<'a> Compiler<'a> {
             (Ty::Num, Ty::Opt) => "call $opt_of\n".into(),
             (Ty::Int, Ty::Opt) => "f64.convert_i32_s\n".into(),
             (Ty::Undef, Ty::Opt) => format!("drop\n{}\n", super::opt::UNDEFINED),
+            // `ok?: (e: A) => boolean` read as `ok?: (e: A | B) => boolean`.
+            (Ty::Union(u), Ty::Union(w)) if !self.in_javascript => {
+                let to = self.members(w);
+                let Some(want) = to.iter().find_map(|t| if let Ty::Fn(f) = t { Some(*f) } else { None }) else { return String::new() };
+                let mut out = String::new();
+                for t in self.members(u) {
+                    let Ty::Fn(got) = t else { continue };
+                    if !to.contains(&t) {
+                        self.adapt(want, got);
+                        self.adapters_in.borrow_mut().insert((want, got));
+                        let _ = writeln!(out, "call $adapt_in_{want}_{got}");
+                    }
+                }
+                out
+            }
             (Ty::Union(_), Ty::Union(_)) => String::new(),
             (Ty::Obj(_), _) if self.promise_goes(to, from).is_some() => self.promise_as(self.promise_goes(to, from).expect("just checked")),
             (from, Ty::Union(_)) => unions::to_union_code(from).into(),

@@ -1503,6 +1503,11 @@ impl<'a> Compiler<'a> {
                 let ty = self.expr(func, &x.expr)?;
                 return self.library_call(func, c.span, "__fromNumbered", ty, Vec::new(), None).map(Some);
             }
+            // `[n, n * n] as const`: an array of two numbers.
+            if matches!(ty, Ty::Arr(k) if !self.in_javascript && matches!(self.elem(k), Ty::Arr(e) if matches!(self.elem(e), Ty::Num | Ty::Str))) {
+                let ty = self.expr(func, &x.expr)?;
+                return self.library_call(func, c.span, "__fromRows", ty, Vec::new(), None).map(Some);
+            }
             // `[string, number][]` where a `Record<string, number | string>` is
             // expected: a record of numbers first.
             let want = func.expected.filter(|(at, _)| *at == c.span && !self.in_javascript).and_then(|(_, h)| match h {

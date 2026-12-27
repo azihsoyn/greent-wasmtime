@@ -3322,6 +3322,15 @@ function __fromNumbered<V>(entries: [number, V][]): Record<string, V> {
   return out;
 }
 
+/// The same where both are numbers.
+function __fromRows<V>(entries: V[][]): Record<string, V> {
+  const out: Record<string, V> = {};
+  for (const e of entries) out[String(e[0]!)] = e[1]!;
+  return out;
+}
+
+function __pairsOf<V>(rows: V[][]): [V, V][] { return rows.map((r): [V, V] => [r[0]!, r[1]!]); }
+
 function __Object_groupBy<T>(xs: T[], f: (x: T, i: number) => string): Record<string, T[]> {
   const out: Record<string, T[]> = {};
   //%b out.__bare = true;

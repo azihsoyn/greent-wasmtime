@@ -297,6 +297,12 @@ impl<'a> Compiler<'a> {
                     self.unify(t, *got, &tps, &mut env);
                 }
             }
+            // `const r: Result<User> = new Bad()`, where `Bad<T> extends Result<T>`.
+            if !self.in_javascript && matches!(decl.super_class.as_deref(), Some(ast::Expr::Ident(n)) if *n.sym == *name) {
+                for (t, got) in decl.super_type_params.iter().flat_map(|a| &a.params).zip(&given) {
+                    self.unify(t, *got, &tps, &mut env);
+                }
+            }
             if let Some(args) = tps.iter().map(|p| env.get(p).copied()).collect::<Option<Vec<Ty>>>().filter(|a| !a.is_empty()) {
                 return self.class_instance(c, args);
             }
@@ -1065,6 +1071,7 @@ impl<'a> Compiler<'a> {
     /// expected is one.
     fn infer_from(&mut self, func: &mut Func, ts: &ast::TsType, e: &ast::Expr, tps: &[String], env: &mut HashMap<String, Ty>) -> R<()> {
         let mut ts = super::strip_ts(ts);
+        let whole = ts;
         if let ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u)) = ts {
             let array = |t: &&Box<ast::TsType>| matches!(super::strip_ts(t), ast::TsType::TsArrayType(_) | ast::TsType::TsTupleType(_));
             if let Some(t) = u.types.iter().find(array) {
@@ -1093,8 +1100,89 @@ impl<'a> Compiler<'a> {
         }
         self.infer_phantom(func, ts, e, tps, env);
         let (got, _) = self.aside(func, e)?;
-        self.unify(ts, got, tps, env);
+        // `list(x)` for a `T | T[]`, where `x` is one or an array of them.
+        let several = !self.in_javascript && matches!(got, Ty::Union(_)) && !self.is_unknown(got);
+        self.unify(if several { whole } else { ts }, got, tps, env);
         Ok(())
+    }
+
+    /// `list(x)` for a `list<T>(x: T | T[] | undefined)`, where `x` is a
+    /// `number | string | string[]`: no `T` fits an array of one of several
+    /// types as it is, so there is a call for each that `x` can be.
+    pub(super) fn call_for_each(&mut self, func: &mut Func, c: &ast::CallExpr) -> R<Option<Ty>> {
+        let (ast::Callee::Expr(callee), None, false) = (&c.callee, &c.type_args, self.in_javascript || func.name.starts_with("__")) else { return Ok(None) };
+        let ast::Expr::Ident(i) = &**callee else { return Ok(None) };
+        let Some(f) = self.generics.get(&*i.sym).copied().filter(|_| func.binding(&i.sym).is_none()) else { return Ok(None) };
+        let tps = Self::type_params(f);
+        let ([p], Some(a)) = (&tps[..], c.args.first()) else { return Ok(None) };
+        let Some(ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u))) = f.params.first().and_then(|q| super::ctors::annotation(&q.pat)).map(super::strip_ts) else { return Ok(None) };
+        let list = u.types.iter().any(|t| matches!(super::strip_ts(t), ast::TsType::TsArrayType(a) if bare_name(&a.elem_type) == Some(p)));
+        if !list || a.spread.is_some() || f.params.iter().skip(1).any(|q| names_type(&q.pat, p)) || matches!(super::strip(&a.expr), ast::Expr::Lit(_) | ast::Expr::Array(_) | ast::Expr::Object(_) | ast::Expr::Arrow(_) | ast::Expr::Fn(_)) {
+            return Ok(None);
+        }
+        let Ok(Ty::Union(m)) = self.type_aside(func, &a.expr) else { return Ok(None) };
+        let Some((_, of)) = self.one_or_more(u, &tps, m) else { return Ok(None) };
+        let all = self.members(m);
+        let lists: Vec<Ty> = all.iter().filter_map(|t| if let Ty::Arr(k) = t { Some(self.elem(*k)) } else { None }).collect();
+        if lists.iter().all(|t| *t == of) {
+            return Ok(None);
+        }
+        let got = self.expr(func, &a.expr)?;
+        let ty = self.each_member(func, c.span, got, all, |this, func, one, t| {
+            let of = match t {
+                Ty::Arr(k) => this.elem(k),
+                Ty::Null | Ty::Undef => lists[0],
+                t => t,
+            };
+            let mut c = c.clone();
+            c.args[0] = super::records::arg(one);
+            let name = "%each";
+            let params = vec![Box::new(super::library::type_named(name, c.span))];
+            c.type_args = Some(Box::new(ast::TsTypeParamInstantiation { span: c.span, params }));
+            let mut env = this.type_env.borrow().last().cloned().unwrap_or_default();
+            env.insert(name.into(), of);
+            this.type_env.borrow_mut().push(env);
+            let r = this.call_one(func, &c);
+            this.type_env.borrow_mut().pop();
+            r
+        })?;
+        self.forget_assigned(func, &c.args);
+        super::narrow::forget_elements(func);
+        Ok(Some(ty))
+    }
+
+    /// For a `T | T[] | undefined`, `T` and what it is where a value of one of
+    /// the types `m` is given.
+    fn one_or_more(&self, u: &ast::TsUnionType, tps: &[String], m: usize) -> Option<(String, Ty)> {
+        let left: Vec<&ast::TsType> = u.types.iter().filter(|t| nullish_keyword(t).is_none()).map(|t| super::strip_ts(t)).collect();
+        let [a, b] = left[..] else { return None };
+        let list = |t: &ast::TsType| match t {
+            ast::TsType::TsArrayType(a) => bare_name(&a.elem_type).map(str::to_string),
+            _ => None,
+        };
+        let (one, of) = if let Some(of) = list(b) { (a, of) } else { (b, list(a)?) };
+        if bare_name(one) != Some(&of) || !tps.contains(&of) {
+            return None;
+        }
+        let mut all = Vec::new();
+        let mut lists = 0;
+        for t in self.members(m) {
+            match t {
+                _ if u.types.iter().any(|x| nullish_keyword(x) == Some(t)) => {}
+                Ty::Arr(k) => {
+                    lists += 1;
+                    match self.elem(k) {
+                        Ty::Union(e) if !self.is_unknown(Ty::Union(e)) => all.extend(self.members(e)),
+                        t => all.push(t),
+                    }
+                }
+                t => all.push(t),
+            }
+        }
+        if lists == 0 || all.iter().any(|t| self.is_unknown(*t)) {
+            return None;
+        }
+        Some((of, self.union_of(all)))
     }
 
     /// Binds what `ts` (a parameter's declared type) says of the type
@@ -1225,6 +1313,14 @@ impl<'a> Compiler<'a> {
                         Err(types) => ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(ast::TsUnionType { span: u.span, types })),
                     };
                     self.unify(&rest, self.union_of(left), tps, env);
+                }
+            }
+            // `T | T[] | undefined` for a `number | string | string[]`: one of
+            // them, or an array of them.
+            (ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u)), Ty::Union(m)) if !self.in_javascript && self.one_or_more(u, tps, m).is_some() => {
+                let (p, of) = self.one_or_more(u, tps, m).expect("just checked");
+                if matches!(env.get(&p), None | Some(Ty::Null)) {
+                    env.insert(p, of);
                 }
             }
             // `A<T> | B<T> | T | null`: each member for what it can be.

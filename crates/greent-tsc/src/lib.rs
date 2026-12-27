@@ -78,6 +78,7 @@ mod pairs;
 mod peeks;
 mod guards;
 mod heirs;
+mod held;
 mod hoist;
 mod library;
 mod lists;
@@ -286,6 +287,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
     let null_names = begun::nulls(module);
     let keys = keys::of(module);
     let members = generic_members::functions(module);
+    let guards = std::rc::Rc::new(guards::Guards::of(module));
     let stored_names = aliases::stored(module, &|s| at(s).starts_with("library.ts:"));
     let named_functions = read_only::functions(module, &|s| at(s).starts_with("library.ts:"));
     loop {
@@ -349,6 +351,8 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             unlearned: Cell::new(false),
             new_methods: RefCell::new(Vec::new()),
             consts: HashMap::new(),
+            constants: HashSet::new(),
+            guards: guards.clone(),
             assigned_inside: HashSet::new(),
             top_groups: Vec::new(),
             steady: read_only::steady(module, &|s| at(s).starts_with("library.ts:")),
@@ -365,6 +369,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             new_flows: RefCell::new(BTreeSet::new()),
             accesses: RefCell::new(BTreeSet::new()),
             adapters: RefCell::new(BTreeSet::new()),
+            adapters_in: RefCell::new(BTreeSet::new()),
             adapting: Cell::new(false),
             library: BTreeSet::new(),
             hashes: false,
@@ -725,6 +730,9 @@ struct Compiler<'a> {
     empties: HashMap<u32, Box<ast::TsType>>,
     /// The fields that the program stores into (`instances.rs`).
     stored_fields: HashSet<String>,
+    /// The constants at the top of the program that are declared so far.
+    constants: HashSet<String>,
+    guards: std::rc::Rc<guards::Guards>,
     assigned_inside: HashSet<String>,
     fns: HashMap<String, Sig>,
     globals: HashMap<String, Ty>,
@@ -843,6 +851,8 @@ struct Compiler<'a> {
     /// The function types to turn into others (to, from), and the library's
     /// functions that are called.
     adapters: RefCell<BTreeSet<(usize, usize)>>,
+    /// Those for a function that is one of several things (`$adapt_in_`).
+    adapters_in: RefCell<BTreeSet<(usize, usize)>>,
     /// Whether the functions of `takes` are made, so that adapters can ask for
     /// no more of them.
     adapting: Cell<bool>,
@@ -1052,6 +1062,8 @@ struct Func {
     param_strings: HashMap<String, Vec<String>>,
     /// See `linked.rs`.
     links: Vec<linked::Link>,
+    /// The constants that hold tests of variables.
+    held: Vec<held::Held>,
     /// See `phantom.rs`.
     phantoms: HashMap<String, phantom::Phantom>,
     strings: HashMap<String, Vec<String>>,
@@ -1116,6 +1128,7 @@ impl Func {
             param_strings: HashMap::new(),
             phantoms: HashMap::new(),
             links: Vec::new(),
+            held: Vec::new(),
             strings: HashMap::new(),
             assigned_inside: HashSet::new(),
             code: String::new(),
@@ -1391,6 +1404,10 @@ impl<'a> Compiler<'a> {
                         start.emit(&format!("global.set $g_{name}"));
                         self.globals.insert(name.clone(), ty);
                         self.note_filled(&start, &name, d, true);
+                        if v.kind == ast::VarDeclKind::Const {
+                            self.constants.insert(name.clone());
+                        }
+                        self.note_held(&mut start, &name, v.kind, d);
                         if self.is_null_var(&start, d, v.kind) {
                             self.evolving.insert((String::new(), format!("$g_{name}")), evolving_name(&start.name, d.span));
                         }
@@ -2338,6 +2355,7 @@ impl<'a> Compiler<'a> {
                     self.note_filled(func, &name, d, false);
                     self.note_variable(func, &name, d);
                     self.note_link(func, &name, v.kind, d);
+                    self.note_held(func, &name, v.kind, d);
                     if d.init.is_some() {
                         let name = ast::Expr::Ident(ast::Ident::new_no_ctxt(name.into(), d.span));
                         self.narrow_assigned(func, &name, stored);
@@ -3479,6 +3497,15 @@ impl<'a> Compiler<'a> {
                         return Ok(want);
                     }
                 }
+                // `x as readonly Rule<A | B>[]` of a `Rule<A>[] | Rule<B>[]`: a
+                // new array, as nothing is stored in this one.
+                let reads = matches!(&*a.type_ann, ast::TsType::TsTypeOperator(o) if o.op == ast::TsTypeOperatorOp::ReadOnly);
+                if reads && !self.in_javascript && !self.assignable(want, got) && self.arrays_fit(want, got) {
+                    let unknown = self.unknown();
+                    self.coerce(func, a.span, unknown, got)?;
+                    self.take(func, want);
+                    return Ok(want);
+                }
                 self.cast(func, a.span, want, got)
             }
             E::TsConstAssertion(a) => {
@@ -3640,11 +3667,11 @@ impl<'a> Compiler<'a> {
             func.emit("end");
             return Ok(Ty::Void);
         }
-        if cons_ty == Ty::Void {
-            return self.err(c.cons.span(), "a void value has no result");
-        }
-        if alt_ty == Ty::Void {
-            return self.err(c.alt.span(), "a void value has no result");
+        for (ty, code) in [(&mut cons_ty, &mut cons), (&mut alt_ty, &mut alt)] {
+            if *ty == Ty::Void {
+                code.push_str("global.get $undef\n");
+                *ty = Ty::Undef;
+            }
         }
         let optional = |t: Ty| t.numeric() || matches!(t, Ty::Undef | Ty::Opt);
         // Two functions of different types, of which one can stand for the other.
@@ -3699,6 +3726,20 @@ impl<'a> Compiler<'a> {
             && from.params.iter().zip(&to.params).all(|(p, got)| self.assignable(*p, *got))
             && !matches!(to.ret, Ty::Void)
             && self.assignable(from.ret, to.ret)
+    }
+
+    /// Whether `got` is an array, or one of several, whose elements can each be
+    /// one of those of the array `want`.
+    fn arrays_fit(&self, want: Ty, got: Ty) -> bool {
+        let Ty::Arr(w) = want else { return false };
+        let of = self.elem(w);
+        let all = |t: Ty| if let Ty::Union(u) = t { self.members(u) } else { vec![t] };
+        let twins = |t: Ty| matches!((of, t), (Ty::Obj(a), Ty::Obj(b)) if self.twins(a, b));
+        let one = |t: Ty| self.assignable(of, t) || self.assignable(t, of) || twins(t);
+        !self.is_unknown(got) && all(got).into_iter().all(|t| match t {
+            Ty::Arr(k) => all(self.elem(k)).into_iter().all(one),
+            t => matches!(t, Ty::Null | Ty::Undef),
+        })
     }
 
     /// `e as T`, with `e` on the stack. Where TypeScript would believe it, a
@@ -4734,6 +4775,9 @@ impl<'a> Compiler<'a> {
             }
         }
         self.fill_by_call(func, c);
+        if let Some(ty) = self.call_for_each(func, c)? {
+            return Ok(ty);
+        }
         let got = self.call_one(func, c)?;
         if !narrow::keeps_elements(c) {
             narrow::forget_elements(func);

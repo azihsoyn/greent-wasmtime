@@ -48,6 +48,7 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 - `URL` と `URLSearchParams` は、URL Standard のとおりに書いたクラス（`url.ts`）で、名前を使うプログラムにだけ入る。ASCII 以外のホスト名は、変換の表が要るので `TypeError` にする
 - 自分自身を含む型の別名（`type E = { k: "neg"; e: E } | …`）は、中のオブジェクト型を interface にする（`cycles.rs`）。`type Json = string | Json[]` や `type V = number | ((x: V) => V)` のように、オブジェクト型を挟まずに自分を含むところは `unknown` になる。`unknown` を受ける関数型に、別の型を受ける関数を渡した時は、アダプターが値を変換する（`given`）。`{ k: x, … }` が union のどの型かが `x` の値で決まるときは、実行時に選ぶ（`chosen_literal`）。`{ ...o, a: 1 }` は `o` の型と同じになる（`spread_member`）。自分自身を含む `{ pos } & (A | B)` は、先に交差を中へ配って、オブジェクト型の union にする（`cycles.rs` の `Joined`）
 - 型ガード（`x is T`、`asserts x`、`asserts x is T`）は、条件と文の後で型を絞る（`guards.rs`）。`xs.filter((x) => x !== null)` は、TypeScript と同じ条件で、残る要素の型の配列になる。`unknown` を絞った先がオブジェクト型や配列なら、読むたびに `as` と同じ変換を通る（`takes.rs`）
+- 型ガードは、宣言した所から探す（`guards.rs` の `Guards`）。関数の中、引数、クラス・interface・オブジェクトのメソッド、`this is T`、`type Guard<T> = (x: unknown) => x is T` のような名前つきの型でもよい。関数の型は何を見分けるかを覚えないので、`X extends Guard<infer T>` から `T` は求まらない
 - `#x` は、名前が `#` で始まるフィールドかメソッドになる（`private.rs`）。親クラスにも `#x` があるときのために、子クラスの側には位置の番号が付く。表示・JSON・`Object.keys` には出ない。static な getter と setter は関数になり、`C.x += v` は両方を呼ぶ（`desugar.rs`）。`WeakMap` と `WeakSet` は、WebAssembly に弱い参照がないので、キーを持ち続ける。`structuredClone` は、struct と配列をそのまま写してから中の参照を写し直し、写したものを番号で覚える（`views.rs`）。クラスのインスタンスは同じクラスのまま写る（Node ではただのオブジェクトになる）
 - `JSON.parse(s) as T` と `const x: T = JSON.parse(s)` は、`T` が配列かオブジェクトの型なら、型ごとに作った関数で文字列から直接 `T` を作る（`reads.rs`）。フィールドは型の順に探し、型にない名前は読み飛ばす。文字列が型と合わないときは例外で抜け、汎用の値を作ってから変換する方法（`takes.rs`）で最初からやり直す。だからエラーは今までと同じものが出る。
 - 型としての `typeof x` は、そのファイルの定数や関数の宣言から分かる型に置き換わる（`queries.rs`）。`as const` の中は、リテラルの型になる。`(typeof NAMES)[number]` や `(typeof Level)[keyof typeof Level]` も、同じところで union に書き換える。import した定数の `typeof` は、まだできない
@@ -80,6 +81,7 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 - ジェネリック関数に渡すオブジェクトリテラルは、プロパティごとに型引数を決める（`infer_object`。`visit(s, { circle: (c) => c.r })`）。`Object.fromEntries(e) as T` は、型の欄を持つオブジェクトを新しく作る（`entries_as`）。型にない欄は落ちる
 - `a?.f(() => a.b)` の引数の中では、`a` は `undefined` でない。クラスの欄の型 `C<T>["f"]` は、その欄の型の別名にする（`cycles.rs`）。`typeof x` は、関数やブロックの中の定数と引数にも使える（`queries.rs`）
 - `static make(n: number) { return new this(n); }` は、`this` の型を書かなくても、呼んだクラスのインスタンスを作る（引数の型はコンストラクタのもの）。`Array(n)` は `new Array(n)`、`Array.from({ length: n })` は `new Array(n).fill(undefined)` として扱う。関数の型の `this` 引数は無視する
+- static ブロックの中の `this` はクラスになる。ほかのクラスに継承されていないクラスの static メソッドでも同じ（`static_this.rs`）。`return this` で終わる static メソッドの `R.add(a).add(b)` は、`(R.add(a), R.add(b))` に直す。型を書いていないフィールドは、コンストラクタで代入する引数の型になる（`untyped_params.rs`）
 - `{ ...base }` で写した、`this` を使うメソッドは、新しいオブジェクトを `this` にする（`spread_this.rs`）。オブジェクトリテラルのメソッドは自分のオブジェクトをキャプチャしているので、写すときに、新しいオブジェクトをキャプチャした関数を作り直す。欄の型が変わって元のメソッドの `this` に合わないときは、コンパイルエラーになる。getter は、写すとその値の欄になる。setter だけの性質は、写すと `undefined` の欄になり、`Object.keys` には出ない
 - `const M = <T extends Ctor>(B: T) => class extends B { ... }` のように、もらったクラスを継承する関数（`mixins.rs`）は、`M(A)` ごとに 1 つのクラスになる。`constructor(...args: any[]) { super(...args); ... }` の引数は、親のコンストラクタの引数と型になる。使えるのは、同じファイルの一番外側にある関数を、クラスの名前か別のそういう呼び出しを渡して呼ぶときだけ
 - `[[1, 2], [3, 4]] as const` の行はタプルになる（全部の行が同じ型のとき）。`f(o, "name")` の `K extends keyof T` は、`T` が決まってから文字列そのものになるので、`T[K]` はその欄の型になる。`c ? xs : []` の `[]` は `xs` の型になる。関数の中の `const f = () => v; f.set = ...;` は `Object.assign(f, { set: ... })` になる（すぐ後ろに並ぶ代入だけ）
@@ -96,6 +98,7 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 - `peek() { return this.ts[this.i]; }` のように、要素を 1 つ読むだけのメソッドや関数の呼び出しは、その読み取りに置き換える（`peeks.rs`）。無いときに `undefined` でよいかは、呼んだ側の使い方で決まる。サブクラスがあるクラスでは、`#peek` と `private` のものだけ。オブジェクトの外からの呼び出し（`p.peek()`）は置き換えない
 - `{ x: undefined }` の `x` は、キーにも表示にも出る。同じ形のオブジェクトの型に `x` が無いものが 1 つでもあれば（`x?: T` や `Partial`）、区別できないので出ない（`Spec::left_out`）
 - `const { value, done } = x` のように 1 つのオブジェクトから取り出した変数は、`done` を調べると `value` も絞り込まれる（`linked.rs`）。調べる式を `x.done` に読み替えて `x` の型を絞り、残った型の `value` を使う。どちらかに代入するプログラムでは絞り込まない
+- `const ok = typeof x === "string"; if (ok) x.length` のように、テストを入れた定数でも絞り込む（`held.rs`）。TypeScript と同じく、テストの中の変数が代入し直されないときだけ。内側の関数の中と、フィールドのテストでは絞り込まない
 - `type Token<T> = symbol & { [brand]: T }` のような印付きの型は、値としては symbol や文字列のまま。`T` は変数ごとに覚えておき、`get<T>(t: Token<T>): T` を呼ぶときに使う（`phantom.rs`）
 - `k === "amount" ? f(e[k]) : ...` の `e[k]` は `e["amount"]` に置き換える（`known_keys.rs`）。`w[kind](v)` は、引数の合うメソッドごとの呼び出しに分け、実行時に名前で選ぶ
 - `{ ... } as const` の表を `Record` を取る関数に渡すと、その場で `Record` を作って渡す。表に書き込む関数を呼んでも、元の表は変わらない（TypeScript の型では、書き込みは普通できない）

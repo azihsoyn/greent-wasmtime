@@ -126,6 +126,79 @@ fn field(p: &mut ast::ClassProp) {
     p.type_ann = any(p.span, list);
 }
 
+/// What a constructor stores in the fields of `this`.
+#[derive(Default)]
+struct Stores(Vec<(String, ast::Expr)>);
+
+impl swc_ecma_visit::Visit for Stores {
+    fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+        use swc_ecma_visit::VisitWith;
+        if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left {
+            let name = match &m.prop {
+                ast::MemberProp::Ident(p) => p.sym.to_string(),
+                ast::MemberProp::PrivateName(p) => format!("#{}", p.name),
+                ast::MemberProp::Computed(_) => String::new(),
+            };
+            if m.obj.is_this() {
+                self.0.push((name, (*a.right).clone()));
+            }
+        }
+        a.right.visit_with(self);
+    }
+    fn visit_function(&mut self, _: &ast::Function) {}
+    fn visit_class(&mut self, _: &ast::Class) {}
+}
+
+/// `readonly #store;` with `this.#store = store` in the constructor: the field
+/// has the type of the parameter.
+fn stored(c: &mut ast::Class) {
+    use swc_ecma_visit::VisitWith;
+    let mut stores = Stores::default();
+    let mut params: Vec<(String, Box<ast::TsType>)> = Vec::new();
+    for m in &c.body {
+        let ast::ClassMember::Constructor(k) = m else { continue };
+        k.body.visit_with(&mut stores);
+        for p in &k.params {
+            let ast::ParamOrTsParamProp::Param(p) = p else { continue };
+            let ast::Pat::Ident(b) = &p.pat else { continue };
+            if let (Some(t), false) = (&b.type_ann, b.id.optional) {
+                params.push((b.id.sym.to_string(), t.type_ann.clone()));
+            }
+        }
+    }
+    let of = |name: &str| {
+        let mut found: Option<Box<ast::TsType>> = None;
+        for (_, e) in stores.0.iter().filter(|s| s.0 == name) {
+            let t = match super::strip(e) {
+                ast::Expr::Ident(i) => params.iter().find(|p| p.0 == *i.sym).map(|p| p.1.clone())?,
+                _ => return None,
+            };
+            if found.as_ref().is_some_and(|f| !swc_common::EqIgnoreSpan::eq_ignore_span(f, &t)) {
+                return None;
+            }
+            found = Some(t);
+        }
+        found
+    };
+    for m in &mut c.body {
+        let (name, span, none, ann) = match m {
+            ast::ClassMember::ClassProp(p) if !p.is_static && !p.declare && !p.definite && !p.is_abstract && p.value.is_none() => match &p.key {
+                ast::PropName::Ident(k) => (k.sym.to_string(), p.span, false, &mut p.type_ann),
+                _ => continue,
+            },
+            ast::ClassMember::PrivateProp(p) if !p.is_static && !p.definite && p.value.is_none() => (format!("#{}", p.key.name), p.span, true, &mut p.type_ann),
+            _ => continue,
+        };
+        if ann.is_none() {
+            *ann = match of(&name) {
+                Some(type_ann) => Some(Box::new(ast::TsTypeAnn { span, type_ann })),
+                None if none => any(span, false),
+                None => None,
+            };
+        }
+    }
+}
+
 /// `const off = on(() => off());`: the type of `off` is known one compile
 /// later, as that of a variable that gets its value after a function that uses
 /// it (`Compiler::evolving_type`).
@@ -176,6 +249,10 @@ impl VisitMut for Untyped {
         self.0 += 1;
         a.visit_mut_children_with(self);
         self.0 -= 1;
+    }
+    fn visit_mut_class(&mut self, c: &mut ast::Class) {
+        stored(c);
+        c.visit_mut_children_with(self);
     }
     fn visit_mut_class_prop(&mut self, p: &mut ast::ClassProp) {
         field(p);

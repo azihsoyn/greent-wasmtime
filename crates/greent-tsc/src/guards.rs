@@ -1,49 +1,332 @@
 //! Functions that tell a type: `function isCat(a: Animal): a is Cat`,
 //! `function assert(x: unknown): asserts x`, and `xs.filter((x) => x !== null)`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
-use swc_common::Spanned;
+use swc_common::{BytePos, EqIgnoreSpan, Span, Spanned};
 use swc_ecma_ast as ast;
+use swc_ecma_visit::{Visit, VisitWith};
 
 use super::{strip, Compiler, Func, R, Ty};
 
-impl<'a> Compiler<'a> {
-    /// The argument that the call `c` tells about, what it says of it, and
-    /// the function.
-    fn told_by<'c>(&self, func: &Func, c: &'c ast::CallExpr) -> Option<(&'c ast::Expr, &'a ast::TsTypePredicate, &'a ast::Function)> {
-        let ast::Callee::Expr(callee) = &c.callee else { return None };
-        let f: &'a ast::Function = match strip(callee) {
-            ast::Expr::Ident(i) if func.binding(&i.sym).is_none() => self.decls.get(&*i.sym).copied()?,
-            ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) if matches!(&**obj, ast::Expr::This(_)) => {
-                let mut class = func.this;
-                loop {
-                    let k = &self.classes[class?];
-                    let own = k.decl.body.iter().find_map(|m| match m {
-                        ast::ClassMember::Method(m) if matches!(&m.key, ast::PropName::Ident(i) if i.sym == p.sym) => Some(&*m.function),
-                        _ => None,
-                    });
-                    match own {
-                        Some(f) => break f,
-                        None => class = k.parent,
+/// A function that tells a type, as it is written.
+struct Written {
+    says: ast::TsTypePredicate,
+    /// The names and types of its parameters.
+    params: Vec<Option<(String, Option<ast::TsType>)>>,
+    type_params: Option<Box<ast::TsTypeParamDecl>>,
+}
+
+#[derive(Clone)]
+enum Source {
+    Written(Rc<Written>),
+    /// `Guard<string>`, a name for the type of one.
+    Named(Rc<ast::TsTypeRef>),
+}
+
+/// A guard, and what the type parameters around it are.
+struct Guard {
+    of: Rc<Written>,
+    env: Option<HashMap<String, Ty>>,
+}
+
+fn param(p: &ast::Pat) -> Option<(String, Option<ast::TsType>)> {
+    let p = if let ast::Pat::Assign(a) = p { &*a.left } else { p };
+    p.as_ident().map(|b| (b.id.sym.to_string(), b.type_ann.as_ref().map(|t| (*t.type_ann).clone())))
+}
+
+fn type_param(p: &ast::TsFnParam) -> Option<(String, Option<ast::TsType>)> {
+    if let ast::TsFnParam::Ident(b) = p { Some((b.id.sym.to_string(), b.type_ann.as_ref().map(|t| (*t.type_ann).clone()))) } else { None }
+}
+
+impl Source {
+    fn of(ret: Option<&ast::TsTypeAnn>, type_params: &Option<Box<ast::TsTypeParamDecl>>, params: impl FnOnce() -> Vec<Option<(String, Option<ast::TsType>)>>) -> Option<Self> {
+        let ast::TsType::TsTypePredicate(says) = &*ret?.type_ann else { return None };
+        Some(Source::Written(Rc::new(Written { says: says.clone(), params: params(), type_params: type_params.clone() })))
+    }
+
+    fn function(f: &ast::Function) -> Option<Self> {
+        Self::of(f.return_type.as_deref(), &f.type_params, || f.params.iter().map(|p| param(&p.pat)).collect())
+    }
+
+    fn method(m: &ast::TsMethodSignature) -> Option<Self> {
+        Self::of(m.type_ann.as_deref(), &m.type_params, || m.params.iter().map(type_param).collect())
+    }
+
+    fn value(e: &ast::Expr) -> Option<Self> {
+        match strip(e) {
+            ast::Expr::Arrow(a) => Self::of(a.return_type.as_deref(), &a.type_params, || a.params.iter().map(param).collect()),
+            ast::Expr::Fn(f) => Self::function(&f.function),
+            _ => None,
+        }
+    }
+
+    fn ty(t: &ast::TsType) -> Option<Self> {
+        match super::strip_ts(t) {
+            ast::TsType::TsFnOrConstructorType(ast::TsFnOrConstructorType::TsFnType(f)) => Self::of(Some(&f.type_ann), &f.type_params, || f.params.iter().map(type_param).collect()),
+            ast::TsType::TsTypeRef(r) if r.type_name.is_ident() => Some(Source::Named(Rc::new(r.clone()))),
+            _ => None,
+        }
+    }
+
+    /// The function in `name: T = e`, if it can be a guard.
+    fn declared(ann: Option<&ast::TsTypeAnn>, e: Option<&ast::Expr>) -> Option<Self> {
+        e.and_then(Self::value).or_else(|| Self::ty(&ann?.type_ann))
+    }
+
+    fn member(m: &ast::TsTypeElement) -> Option<(&str, Self)> {
+        match m {
+            ast::TsTypeElement::TsPropertySignature(p) => Some((&p.key.as_ident()?.sym, Self::ty(&p.type_ann.as_ref()?.type_ann)?)),
+            ast::TsTypeElement::TsMethodSignature(m) => Some((&m.key.as_ident()?.sym, Self::method(m)?)),
+            _ => None,
+        }
+    }
+
+    fn class_member(m: &ast::ClassMember) -> Option<(&str, Self)> {
+        match m {
+            ast::ClassMember::Method(m) => Some((&m.key.as_ident()?.sym, Self::function(&m.function)?)),
+            ast::ClassMember::ClassProp(p) => Some((&p.key.as_ident()?.sym, Self::declared(p.type_ann.as_deref(), p.value.as_deref())?)),
+            _ => None,
+        }
+    }
+
+    /// Whether the other says the same of the same parameter.
+    fn same(&self, other: &Self) -> bool {
+        let (Source::Written(a), Source::Written(b)) = (self, other) else { return false };
+        a.at() == b.at() && a.says.type_ann.eq_ignore_span(&b.says.type_ann)
+    }
+}
+
+impl Written {
+    /// Which parameter it tells about.
+    fn at(&self) -> Option<usize> {
+        let ast::TsThisTypeOrIdent::Ident(name) = &self.says.param_name else { return None };
+        self.params.iter().position(|p| p.as_ref().is_some_and(|p| *p.0 == *name.sym))
+    }
+}
+
+/// The guards of a program that are not functions at the top.
+#[derive(Default)]
+pub(super) struct Guards {
+    /// By name, what each variable with it holds, and the code that sees it.
+    names: HashMap<String, Vec<(Span, Option<Source>)>>,
+    /// By name, the members, if all say the same.
+    members: HashMap<String, Option<Source>>,
+    /// The types that are guards, by name.
+    types: HashSet<String>,
+    around: Vec<Span>,
+}
+
+impl Guards {
+    pub(super) fn of(module: &ast::Module) -> Self {
+        let mut all = Guards { around: vec![Span::new(BytePos(0), BytePos(u32::MAX))], ..Default::default() };
+        // A name for a name of a guard is found the next time.
+        for _ in 0..2 {
+            for i in &module.body {
+                if let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::TsTypeAlias(t))) = i {
+                    if Source::ty(&t.type_ann).is_some_and(|s| all.is_guard(&s)) {
+                        all.types.insert(t.id.sym.to_string());
                     }
                 }
             }
+        }
+        module.visit_with(&mut all);
+        all.names.retain(|_, all| all.iter().any(|s| s.1.is_some()));
+        all
+    }
+
+    fn is_guard(&self, s: &Source) -> bool {
+        match s {
+            Source::Written(_) => true,
+            Source::Named(r) => r.type_name.as_ident().is_some_and(|n| self.types.contains(&*n.sym)),
+        }
+    }
+
+    /// What the `name` that `at` sees holds.
+    fn named(&self, name: &str, at: Span) -> Option<&Source> {
+        let sees = self.names.get(name)?.iter().filter(|(s, _)| s.lo <= at.lo && at.hi <= s.hi);
+        sees.min_by_key(|(s, _)| s.hi.0 - s.lo.0)?.1.as_ref()
+    }
+
+    fn name(&mut self, name: &str, s: Option<Source>) {
+        let s = s.filter(|s| self.is_guard(s));
+        let around = *self.around.last().expect("the program is around");
+        self.names.entry(name.into()).or_default().push((around, s));
+    }
+
+    fn member(&mut self, name: &str, s: Source) {
+        if !self.is_guard(&s) {
+            return;
+        }
+        match self.members.get_mut(name) {
+            None => _ = self.members.insert(name.into(), Some(s)),
+            Some(known) => {
+                if !known.as_ref().is_some_and(|k| k.same(&s)) {
+                    *known = None;
+                }
+            }
+        }
+    }
+
+    fn within(&mut self, span: Span, f: impl FnOnce(&mut Self)) {
+        // What is made from other code has no place of its own.
+        let span = if span.is_dummy() { *self.around.last().expect("the program is around") } else { span };
+        self.around.push(span);
+        f(self);
+        self.around.pop();
+    }
+}
+
+impl Visit for Guards {
+    fn visit_function(&mut self, f: &ast::Function) {
+        self.within(f.span, |s| f.visit_children_with(s));
+    }
+    fn visit_arrow_expr(&mut self, a: &ast::ArrowExpr) {
+        self.within(a.span, |s| a.visit_children_with(s));
+    }
+    fn visit_constructor(&mut self, c: &ast::Constructor) {
+        self.within(c.span, |s| c.visit_children_with(s));
+    }
+    fn visit_block_stmt(&mut self, b: &ast::BlockStmt) {
+        self.within(b.span, |s| b.visit_children_with(s));
+    }
+    fn visit_for_stmt(&mut self, f: &ast::ForStmt) {
+        self.within(f.span, |s| f.visit_children_with(s));
+    }
+    fn visit_for_of_stmt(&mut self, f: &ast::ForOfStmt) {
+        self.within(f.span, |s| f.visit_children_with(s));
+    }
+    // The names in types are of no variables.
+    fn visit_ts_type(&mut self, _: &ast::TsType) {}
+    fn visit_ts_type_ann(&mut self, _: &ast::TsTypeAnn) {}
+    fn visit_ts_type_alias_decl(&mut self, t: &ast::TsTypeAliasDecl) {
+        if let ast::TsType::TsTypeLit(l) = &*t.type_ann {
+            l.members.iter().filter_map(Source::member).for_each(|(n, s)| self.member(n, s));
+        }
+    }
+    fn visit_ts_interface_decl(&mut self, i: &ast::TsInterfaceDecl) {
+        i.body.body.iter().filter_map(Source::member).for_each(|(n, s)| self.member(n, s));
+    }
+    fn visit_class(&mut self, c: &ast::Class) {
+        c.body.iter().filter_map(Source::class_member).for_each(|(n, s)| self.member(n, s));
+        c.visit_children_with(self);
+    }
+    fn visit_object_lit(&mut self, o: &ast::ObjectLit) {
+        for p in &o.props {
+            let found = match p {
+                ast::PropOrSpread::Prop(p) => match &**p {
+                    ast::Prop::KeyValue(k) => k.key.as_ident().zip(Source::value(&k.value)),
+                    ast::Prop::Method(m) => m.key.as_ident().zip(Source::function(&m.function)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((name, s)) = found {
+                self.member(&name.sym, s);
+            }
+        }
+        o.visit_children_with(self);
+    }
+    fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
+        self.name(&f.ident.sym, Source::function(&f.function));
+        f.visit_children_with(self);
+    }
+    fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
+        match &d.name {
+            ast::Pat::Ident(b) => self.name(&b.id.sym, Source::declared(b.type_ann.as_deref(), d.init.as_deref())),
+            p => p.visit_with(self),
+        }
+        d.init.visit_with(self);
+    }
+    fn visit_binding_ident(&mut self, b: &ast::BindingIdent) {
+        self.name(&b.id.sym, Source::declared(b.type_ann.as_deref(), None));
+    }
+    fn visit_assign_pat_prop(&mut self, p: &ast::AssignPatProp) {
+        self.name(&p.key.id.sym, None);
+        p.visit_children_with(self);
+    }
+}
+
+impl<'a> Compiler<'a> {
+    /// The argument that the call `c` tells about, and the guard that it calls.
+    fn told_by<'c>(&self, func: &Func, c: &'c ast::CallExpr) -> Option<(&'c ast::Expr, Guard)> {
+        let ast::Callee::Expr(callee) = &c.callee else { return None };
+        let (guard, this) = match strip(callee) {
+            ast::Expr::Ident(i) => {
+                let f = if func.binding(&i.sym).is_none() { self.decls.get(&*i.sym) } else { None };
+                let of = match f {
+                    Some(f) => Source::function(f)?,
+                    None => self.guards.named(&i.sym, c.span)?.clone(),
+                };
+                (self.guard_from(&of)?, None)
+            }
+            ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) => (self.member_guard(func, obj, &p.sym)?, Some(&**obj)),
             _ => return None,
         };
-        let Some(ast::TsType::TsTypePredicate(says)) = f.return_type.as_deref().map(|t| &*t.type_ann) else { return None };
-        let ast::TsThisTypeOrIdent::Ident(name) = &says.param_name else { return None };
-        let at = f.params.iter().position(|p| matches!(&p.pat, ast::Pat::Ident(b) if b.id.sym == name.sym))?;
-        let arg = c.args.get(at).filter(|_| c.args.iter().all(|a| a.spread.is_none()))?;
-        Some((&arg.expr, says, f))
+        // `isRound(): this is Round`
+        if let ast::TsThisTypeOrIdent::TsThisType(_) = &guard.of.says.param_name {
+            return this.map(|t| (t, guard));
+        }
+        let arg = c.args.get(guard.of.at()?).filter(|_| c.args.iter().all(|a| a.spread.is_none()))?;
+        Some((&arg.expr, guard))
+    }
+
+    /// The guard that `s` is: also `is: Guard<T>` for a `type Guard<T> = (x:
+    /// unknown) => x is T`.
+    fn guard_from(&self, s: &Source) -> Option<Guard> {
+        let r = match s {
+            Source::Written(of) => return Some(Guard { of: of.clone(), env: None }),
+            Source::Named(r) => r,
+        };
+        let alias = *self.aliases.get(&*r.type_name.as_ident()?.sym)?;
+        let mut env = HashMap::new();
+        for (i, p) in alias.type_params.iter().flat_map(|a| &a.params).enumerate() {
+            let given = r.type_params.as_ref().and_then(|a| a.params.get(i)).or(p.default.as_ref())?;
+            env.insert(p.name.sym.to_string(), self.ty(given).ok()?);
+        }
+        self.with_types(env.clone(), HashMap::new(), || {
+            let mut guard = self.guard_from(&Source::ty(&alias.type_ann)?)?;
+            guard.env.get_or_insert(env);
+            Some(guard)
+        })
+    }
+
+    /// The guard `name` of `obj`.
+    fn member_guard(&self, func: &Func, obj: &ast::Expr, name: &str) -> Option<Guard> {
+        let any = self.guards.members.get(name)?;
+        let mut at = match strip(obj) {
+            ast::Expr::This(_) => func.this,
+            _ => match self.path(func, obj).map(|(k, t)| func.narrowed(&k).unwrap_or(t)) {
+                Some(Ty::Obj(c)) => Some(c),
+                _ => None,
+            },
+        };
+        while let Some(c) = at {
+            let k = &self.classes[c];
+            let own = match &k.object {
+                None => k.decl.body.iter().filter_map(Source::class_member).find(|m| m.0 == name),
+                Some(super::objects::Object::Decl(d)) => d.members.iter().filter_map(Source::member).find(|m| m.0 == name),
+                Some(super::objects::Object::Shape(_)) => None,
+            };
+            if let Some((_, s)) = own {
+                let mut guard = self.with_types(k.env.clone(), HashMap::new(), || self.guard_from(&s))?;
+                guard.env.get_or_insert_with(|| k.env.clone());
+                return Some(guard);
+            }
+            at = k.parent;
+        }
+        // An object without a declared type: if all members of this name say
+        // the same.
+        self.guard_from(any.as_ref()?)
     }
 
     /// The type parameters of `f`, if the call `c` says all of them with
     /// parameters that are literals: `is(t, "word")`.
-    fn by_literals(&self, f: &ast::Function, c: &ast::CallExpr) -> Option<(HashMap<String, Ty>, HashMap<String, Vec<String>>)> {
+    fn by_literals(&self, f: &Guard, c: &ast::CallExpr) -> Option<(HashMap<String, Ty>, HashMap<String, Vec<String>>)> {
         let (mut env, mut literals) = (self.type_env.borrow().last().cloned().unwrap_or_default(), HashMap::new());
-        for p in f.type_params.iter().flat_map(|t| &t.params) {
-            let at = f.params.iter().position(|q| match super::ctors::annotation(&q.pat).map(super::strip_ts) {
+        for p in f.of.type_params.iter().flat_map(|t| &t.params) {
+            let at = f.of.params.iter().position(|q| match q.as_ref().and_then(|q| q.1.as_ref()).map(super::strip_ts) {
                 Some(ast::TsType::TsTypeRef(r)) => r.type_params.is_none() && matches!(&r.type_name, ast::TsEntityName::Ident(i) if i.sym == p.name.sym),
                 _ => false,
             })?;
@@ -72,24 +355,28 @@ impl<'a> Compiler<'a> {
 
     /// What the call `c` tells when it is true, or with `negate` when false.
     pub(super) fn guard_narrowing(&self, func: &Func, c: &ast::CallExpr, negate: bool, now: impl Fn(&ast::Expr) -> Option<(String, Ty)>) -> Option<(String, Ty)> {
-        let (x, says, f) = self.told_by(func, c)?;
+        let (x, f) = self.told_by(func, c)?;
         let (key, ty) = now(x)?;
-        let told = match &says.type_ann {
+        let told = match &f.of.says.type_ann {
             // `t is Extract<Token, { kind: K }>` for a `kind: K` that is given
             // as a literal.
-            Some(t) if self.by_literals(f, c).is_some() => {
-                let (env, literals) = self.by_literals(f, c).expect("just seen");
+            Some(t) if self.by_literals(&f, c).is_some() => {
+                let (env, literals) = self.by_literals(&f, c).expect("just seen");
                 let want = self.with_types(env, literals, || self.ty(&t.type_ann)).ok()?;
                 self.told(ty, want, negate)
             }
             // `x is T` for a `T | null`.
-            _ if f.type_params.is_some() => {
+            _ if f.of.type_params.is_some() => {
                 let Ty::Union(u) = ty else { return None };
                 let left: Vec<Ty> = self.members(u).into_iter().filter(|m| m.nullish() == negate).collect();
                 (!left.is_empty()).then(|| self.union_of(left))
             }
             Some(t) => {
-                let want = self.ty(&t.type_ann).ok()?;
+                let want = match f.env {
+                    Some(env) => self.with_types(env, HashMap::new(), || self.ty(&t.type_ann)),
+                    None => self.ty(&t.type_ann),
+                };
+                let want = want.ok()?;
                 // An object of any type passes the test for a record of
                 // `unknown`s. It is used as what it is.
                 if !negate && !self.in_javascript && self.is_unknown(ty) && self.record_value(want).is_some_and(|v| self.is_unknown(v)) {
@@ -104,8 +391,8 @@ impl<'a> Compiler<'a> {
 
     /// After the statement `c`, a call: what `asserts x` says.
     pub(super) fn asserted(&self, func: &mut Func, c: &ast::CallExpr) {
-        let Some((x, says, _)) = self.told_by(func, c).filter(|g| g.1.asserts) else { return };
-        let all = match says.type_ann {
+        let Some((x, guard)) = self.told_by(func, c).filter(|g| g.1.of.says.asserts) else { return };
+        let all = match guard.of.says.type_ann {
             None => self.narrowings(func, x, false),
             Some(_) => self.guard_narrowing(func, c, false, |x| self.path(func, x).map(|(k, t)| (k.clone(), func.narrowed(&k).unwrap_or(t)))).into_iter().collect(),
         };
@@ -138,9 +425,9 @@ impl<'a> Compiler<'a> {
                 }
                 _ => None,
             },
-            ast::Expr::Ident(i) if func.binding(&i.sym).is_none() => {
-                let arg = ast::ExprOrSpread { spread: None, expr: Box::new(ast::Expr::Ident(i.clone())) };
-                let c = ast::CallExpr { span: i.span(), callee: ast::Callee::Expr(Box::new(f.clone())), args: vec![arg], ..Default::default() };
+            e @ (ast::Expr::Ident(_) | ast::Expr::Member(_)) => {
+                let arg = ast::ExprOrSpread { spread: None, expr: Box::new(e.clone()) };
+                let c = ast::CallExpr { span: e.span(), callee: ast::Callee::Expr(Box::new(f.clone())), args: vec![arg], ..Default::default() };
                 self.guard_narrowing(func, &c, false, |_| Some((String::new(), elem))).map(|(_, t)| t)
             }
             _ => None,
