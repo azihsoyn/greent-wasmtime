@@ -104,6 +104,10 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 - 型の上では文字列に `null` はないが、`x as string` は `null` を持ちうる。その検査をするのは、そういう cast のあるプログラムだけ（`Spec::null_strings`）
 - `P | false` は、真偽値との union として持つ。`p ? p.x : 0` や `p !== false` で真偽値を除くのは、プログラムがその union を `false` で書いていて、同じ型の union で真偽値が `true` になりうるものを、書きも作りもしないときだけ（`narrow.rs` の `only_false`）
 - `[T, ...T[]]` は `T[]` になる。配列の rest を持つほかのタプルは、まだ使えない
+- クラスは、型引数 `S extends string` がどの文字列かを知らない。そのため `{ [P in S]: V }` は、クラスの中では `Record`、外ではオブジェクトになる。それが理由でコンパイルできないときは、その型をどこでも `Record` にする（`Spec::wide_maps`）
+- `new Machine(table)` の型引数がフィールドから決まらないときは、`const table: Table<S, E>` の別名の引数から取る（`alias_args`）
+- `table[xs[i]]`・`xs[i] in table`・`map.get(xs[i])`・`set.has(xs[i])`・`list.includes(xs[i])` は、`i` が終わりを越えていれば `undefined` を探す。`table[x] > 0` は、`Record` に `x` がなければ false になる。配列の `xs[i] > 0` は、まだ trap する
+- `v` に型のない `(v = start()) => ...` は、既定値を返すだけの関数を作り、その戻り値の型を使う（`defaults.rs` の `computed`）。その関数は呼ばれない。既定値が名前で使えるのは、ファイルの一番外で 1 回だけ宣言したものに限る
 - `number` を入れる `Record`・`Map`・`Set` は、`unknown` を入れるものと持ち方が違う。引数を読むだけの関数には、配列と同じように写しを渡す（`read_only.rs`）。関数がそれを書き換えるか、取っておくか、返すなら、その呼び出しはエラーになる。`xs.map(f)` のように作ったばかりでほかに持ち主のない配列は、いつでも広い型の配列にできる
 - `() => Promise<number>` は `() => Promise<unknown>` として使える。関数が返すときに Promise を変換する（`promises.rs` の `promise_as`）。どの変換が要るかは `Spec` が覚える。`Promise<number>[]` を `Promise<unknown>[]` にすることはまだできない
 - 型を書かない `const api = { a() { api.b(); } }` は、型をリテラルから決める。中の関数が使う `api` の型は、次のコンパイルで決まる（`own_name.rs`）

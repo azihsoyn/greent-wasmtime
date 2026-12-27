@@ -399,6 +399,7 @@ impl Joiner<'_> {
                 super::growing::on_call(&mut module);
                 super::peeks::rewrite(&mut module);
                 module.visit_mut_with(&mut super::defaults::Defaults);
+                super::defaults::computed(&mut module);
                 super::defaults::iterators(&mut module);
                 super::applied::rewrite(&mut module);
                 super::deletes::copies(&mut module);

@@ -105,6 +105,10 @@ greent-tsc is written in Rust and parses with swc, so it can be built into green
 - Strings have no `null` in the types, but `x as string` can hold one. Only a program with such a cast pays for the tests (`Spec::null_strings`)
 - `P | false` is held as a union with a boolean. A test such as `p ? p.x : 0` or `p !== false` takes the boolean away if the program writes that union with `false`, and never makes or writes a union of these types in which the boolean can be `true` (`only_false`, `narrow.rs`)
 - `[T, ...T[]]` is a `T[]`. Other tuples with a rest of an array are not supported
+- A class does not know which strings its type parameter `S extends string` stands for, so `{ [P in S]: V }` is a record in it and an object outside. If a program does not compile because of that, the type becomes a record everywhere (`Spec::wide_maps`)
+- `new Machine(table)` takes type arguments from the alias in `const table: Table<S, E>` where the fields do not tell them (`alias_args`)
+- `table[xs[i]]`, `xs[i] in table`, `map.get(xs[i])`, `set.has(xs[i])` and `list.includes(xs[i])` look for `undefined` if `i` is past the end. `table[x] > 0` is false if the record has no `x`. For arrays, `xs[i] > 0` still traps there
+- `(v = start()) => ...` without a type for `v`: a function that returns the default value, and that nothing calls, tells the type (`defaults.rs`, `computed`). The value may only name what is declared once, at the top of the file
 - A `() => Promise<number>` can be a `() => Promise<unknown>`: the promise is converted when the function returns it (`promise_as`, `promises.rs`). `Spec` remembers which conversions a program needs. A `Promise<number>[]` cannot be a `Promise<unknown>[]` yet
 - `const api = { a() { api.b(); } }` without a type gets it from the literal, and what its functions say of `api` follows in the next compile (`own_name.rs`)
 - `(p ?? {}) as Record<string, unknown>` of an object that is no record is a copy, so a store into it does not change `p`

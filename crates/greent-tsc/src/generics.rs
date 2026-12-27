@@ -1037,6 +1037,12 @@ impl<'a> Compiler<'a> {
                             Err(t) => self.unify(t, got, &names, &mut inner),
                             Ok(members) => self.unify_members(members, got, &names, &mut inner),
                         }
+                        // `const t: Table<Events>` says what the fields do not.
+                        if let Some((_, Some(args))) = self.alias_args.borrow().get(&*i.sym).and_then(|all| all.iter().find(|a| a.0 == got)) {
+                            for (name, t) in names.iter().zip(args) {
+                                inner.entry(name.clone()).or_insert(*t);
+                            }
+                        }
                         for (name, t) in names.iter().zip(&ta.params) {
                             if let Some(got) = inner.get(name) {
                                 self.unify(t, *got, tps, env);

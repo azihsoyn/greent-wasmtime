@@ -1464,7 +1464,13 @@ impl Program {
         let new = static_name(class, &static_member(m)?);
         match m {
             ast::ClassMember::ClassProp(p) => {
-                Some(vec![var(ast::VarDeclKind::Let, name(&new, p.span), p.type_ann.clone(), p.value.as_deref().cloned())])
+                // A type that was only taken from `new Map([["a", 1]])` lacks
+                // the type arguments, where `Map` is the same text.
+                let made = matches!((p.value.as_deref().map(super::strip), p.type_ann.as_ref().map(|t| &*t.type_ann)), (Some(ast::Expr::New(n)), Some(ast::TsType::TsTypeRef(r)))
+                    if n.type_args.is_none() && n.args.as_ref().is_some_and(|a| !a.is_empty()) && r.type_params.is_none()
+                        && matches!((&*n.callee, &r.type_name), (ast::Expr::Ident(c), ast::TsEntityName::Ident(t)) if t.span == c.span));
+                let t = p.type_ann.clone().filter(|_| !made);
+                Some(vec![var(ast::VarDeclKind::Let, name(&new, p.span), t, p.value.as_deref().cloned())])
             }
             ast::ClassMember::Method(f) => {
                 let decl = |n: &str, function| ast::Stmt::Decl(ast::Decl::Fn(ast::FnDecl { ident: name(n, f.span), declare: false, function }));

@@ -478,6 +478,10 @@ impl<'a> Compiler<'a> {
             }
         }
         let names = self.literals(over, 0);
+        if !names.is_empty() && t.name_type.is_none() && self.spec.wide_maps.contains(&t.span.lo.0) {
+            let v = self.with_types(self.env(), HashMap::new(), || self.with_type(name, Ty::Str, Vec::new(), || self.ty(of)))?;
+            return self.record(t.span, if t.optional.is_some() { self.optional(v) } else { v });
+        }
         if names.is_empty() {
             // Of any name.
             let any = match strip_ts(over) {
@@ -489,6 +493,9 @@ impl<'a> Compiler<'a> {
                     Ok(_) => self.shape(t.span, Vec::new()),
                     Err(e) => Err(e),
                 };
+            }
+            if matches!(named(over), Some((n, [])) if self.env().contains_key(n)) && !(self.at)(t.span).starts_with("library.ts:") {
+                self.wide_maps.borrow_mut().insert(t.span.lo.0);
             }
             let v = self.with_type(name, Ty::Str, Vec::new(), || self.ty(of))?;
             return self.record(t.span, if t.optional.is_some() { self.optional(v) } else { v });

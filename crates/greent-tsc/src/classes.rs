@@ -207,7 +207,14 @@ impl<'a> Compiler<'a> {
                                 if let "setTimeout" | "setInterval" | "setImmediate" = &*f.sym {
                                     return self.timer(r.span);
                                 }
+                                // It may be declared further down.
+                                let found = |sig: &super::Sig| !sig.infer;
                                 match self.fns.get(&*f.sym) {
+                                    // Found by this compile, for the next one.
+                                    sig if !self.in_javascript && self.decls.get(&*f.sym).is_some_and(|d| d.return_type.is_none()) && !sig.is_some_and(found) => Ok(self.named_guess(&format!("%returns {}", f.sym)).unwrap_or_else(|| {
+                                        self.asked_returns.borrow_mut().insert(f.sym.to_string());
+                                        self.unknown()
+                                    })),
                                     Some(sig) => Ok(sig.ret),
                                     None => self.err(f.span, format!("the return type of `{}` is not known here", f.sym)),
                                 }
@@ -2154,6 +2161,14 @@ local.set $x
         if let Ty::Arr(k) = obj {
             func.non_null = non_null;
             return self.array_method(func, c, k, p);
+        }
+        // `map.get(xs[i])`, where nothing need be at `i`.
+        if let ("has" | "get" | "delete", [a], false) = (&*p.sym, &c.args[..], self.in_javascript) {
+            let of = if let Ty::Obj(o) = obj { self.classes[o].generic.as_ref().filter(|g| matches!(&*g.0, "Map" | "Set")).map(|g| (o, g.1[0])) } else { None };
+            let key = of.filter(|(o, _)| (self.at)(self.classes[*o].decl.span).starts_with("library.ts:")).map(|(_, k)| k);
+            if a.spread.is_none() && key.is_some_and(|k| !self.takes_undefined(k)) && self.may_be_past_end(func, &a.expr, false) {
+                return self.search_missing(func, obj, p, &a.expr);
+            }
         }
         if obj == Ty::Str {
             // These turn what they get into numbers or text themselves.

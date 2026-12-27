@@ -1,0 +1,22 @@
+1
+false [ false, -1 ]
+1
+2 -1
+2
+2 3 undefined
+2 undefined
+[ 2, -2 ]
+[ [ 1, 0 ], [ 2, -1 ] ]
+{ kind: 'ok', k: 'q', v: 1 } true
+true 0 1
+1
+1
+1
+1 undefined
+((1 + (2 * 3)) - 4)
+((1 + (2 * 3)) - 4)
+true [ 1, 2 ] 1
+false false false true [ 'a' ] true
+[ 1, undefined, undefined ]
+[ 1, undefined, false ]
+1

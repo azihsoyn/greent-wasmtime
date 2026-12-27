@@ -464,14 +464,25 @@ impl<'a> Compiler<'a> {
         let given = ta.map_or(&[][..], |ta| &ta.params[..]);
         let literals = names.iter().cloned().zip(given.iter().map(|t| self.literals(t, 0))).filter(|l| !l.1.is_empty()).collect();
         let args = self.with_defaults(i, &t.type_params, given);
-        let env = match args {
+        let env: HashMap<String, Ty> = match args {
             Ok(args) => names.into_iter().zip(args).collect(),
             Err(e) => return Some(Err(e)),
         };
         if self.type_env.borrow().len() > 100 {
             return Some(self.err(i.span, format!("`{}` stands for itself", i.sym)));
         }
-        Some(self.with_types(env, literals, || self.ty(&t.type_ann)))
+        let args: Vec<Ty> = Self::type_param_names(&t.type_params).iter().filter_map(|n| env.get(n).copied()).collect();
+        let got = self.with_types(env, literals, || self.ty(&t.type_ann));
+        if let (Ok(ty @ (Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_) | Ty::Union(_))), false, false) = (&got, args.is_empty(), self.in_javascript) {
+            let mut all = self.alias_args.borrow_mut();
+            let made = all.entry(i.sym.to_string()).or_default();
+            match made.iter_mut().find(|m| m.0 == *ty) {
+                Some(m) if m.1.as_ref().is_some_and(|a| *a != args) => m.1 = None,
+                Some(_) => {}
+                None => made.push((*ty, Some(args))),
+            }
+        }
+        Some(got)
     }
 
     /// `keyof T` of an object without properties, which is `never`.
@@ -1429,10 +1440,42 @@ impl<'a> Compiler<'a> {
         ty.map(Some)
     }
 
+    /// Those of `fits` that the types of the values in `o` allow, as far as
+    /// these are variables, fields or what a call gives.
+    fn fitting_types(&mut self, func: &mut Func, o: &ast::ObjectLit, fits: &[usize]) -> Vec<usize> {
+        let mut left = fits.to_vec();
+        for p in &o.props {
+            let ast::PropOrSpread::Prop(p) = p else { return left };
+            let (name, value) = match &**p {
+                ast::Prop::Shorthand(i) => (Some(i.sym.to_string()), ast::Expr::Ident(i.clone())),
+                ast::Prop::KeyValue(kv) if matches!(super::strip(&kv.value), ast::Expr::Ident(_) | ast::Expr::Member(_) | ast::Expr::Call(_)) => (prop_name(&kv.key), (*kv.value).clone()),
+                _ => continue,
+            };
+            let Some(name) = name else { continue };
+            let types: Vec<Option<Ty>> = left.iter().map(|c| self.field(*c, &name).map(|f| f.1)).collect();
+            if left.len() < 2 || types.iter().all(|t| *t == types[0]) {
+                continue;
+            }
+            let Ok(got) = self.type_aside(func, &value) else { continue };
+            if !self.is_unknown(got) && got != Ty::Void {
+                let mut types = types.iter();
+                left.retain(|_| types.next().copied().flatten().is_some_and(|t| self.assignable(t, got)));
+            }
+        }
+        left
+    }
+
     /// `{ kind: x, ... }` as a member of union `u`, where only the value of
     /// `x` says which one; `None` if that is known already.
     pub(super) fn chosen_literal(&mut self, func: &mut Func, o: &ast::ObjectLit, u: usize) -> R<Option<Ty>> {
         let fits: Vec<usize> = self.members(u).into_iter().filter_map(|m| if let Ty::Obj(c) = m { Some(c) } else { None }).filter(|c| self.literal_fits(o, *c)).collect();
+        let fits = match self.fitting_types(func, o, &fits) {
+            left if left.is_empty() => fits,
+            left => match (left[..].first(), left.len() < fits.len()) {
+                (Some(one), true) if left.len() == 1 => return self.object_lit(func, o, Some(Ty::Obj(*one))).map(Some),
+                _ => left,
+            },
+        };
         let [first, .., last] = fits[..] else { return Ok(None) };
         let mut props = Vec::new();
         for p in &o.props {

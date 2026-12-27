@@ -313,6 +313,8 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             mixed_strings: RefCell::default(),
             left_out: RefCell::default(),
             promise_casts: RefCell::default(),
+            alias_args: RefCell::default(),
+            wide_maps: RefCell::default(),
             booleans: RefCell::default(),
             nullable: RefCell::default(),
             new_merged: RefCell::new(Vec::new()),
@@ -354,6 +356,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             relearn,
             top_vars: HashMap::new(),
             used_early: RefCell::new(BTreeSet::new()),
+            asked_returns: RefCell::default(),
             absent: RefCell::new(HashSet::new()),
             nowhere: &nowhere,
             keys: &keys,
@@ -426,6 +429,13 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             spec.made = c.spec.made;
             continue;
         }
+        // Or that an object is a record in another place.
+        c.spec.wide_maps.extend(c.wide_maps.take());
+        if out.is_err() && c.spec.wide_maps != spec.wide_maps {
+            spec.wide_maps = c.spec.wide_maps;
+            continue;
+        }
+        c.spec.wide_maps = spec.wide_maps.clone();
         // Or that `false` was taken for a boolean.
         if out.is_err() && c.spec.booleans != spec.booleans {
             spec.booleans = c.spec.booleans;
@@ -530,6 +540,10 @@ struct Spec {
     /// The `T`s for which some `Promise<A>` becomes a `Promise<T>` where a
     /// value only changes its type (`Compiler::promise_as`).
     promise_casts: HashSet<TyKey>,
+    /// Where a `{ [K in S]: V }` is, of which `S` is any string somewhere: in a
+    /// class, which does not know the literals of its type parameters. It is a
+    /// record everywhere then (`type_maps.rs`).
+    wide_maps: HashSet<u32>,
     /// The unions that the program writes with `false` and no other boolean,
     /// as in `Plugin | false`, and those with a boolean that can be `true`
     /// (`Compiler::only_false`).
@@ -658,6 +672,11 @@ struct Compiler<'a> {
     left_out: RefCell<HashSet<(String, String)>>,
     /// See `Spec::promise_casts`.
     promise_casts: RefCell<Vec<Ty>>,
+    /// The type arguments that made each type of a generic alias; `None` if
+    /// others made the same type.
+    alias_args: RefCell<HashMap<String, Vec<(Ty, Option<Vec<Ty>>)>>>,
+    /// See `Spec::wide_maps`.
+    wide_maps: RefCell<HashSet<u32>>,
     /// See `Spec::booleans`.
     booleans: RefCell<Vec<(Ty, bool)>>,
     /// For `Spec::nullable`.
@@ -731,6 +750,8 @@ struct Compiler<'a> {
     /// were declared.
     top_vars: HashMap<String, &'a ast::VarDeclarator>,
     used_early: RefCell<BTreeSet<String>>,
+    /// Functions of which a type names what they return, and which do not say.
+    asked_returns: RefCell<BTreeSet<String>>,
     /// The names that code asks for with `typeof` and that are not there.
     absent: RefCell<HashSet<String>>,
     /// The names that are read and that nothing declares (`undeclared.rs`).
@@ -1041,6 +1062,11 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
+        for s in &stmts {
+            if let ast::Stmt::Decl(ast::Decl::Fn(f)) = s {
+                self.decls.insert(f.ident.sym.to_string(), &f.function);
+            }
+        }
         self.declare_classes(&stmts)?;
         let mut inside = narrow::AssignedInside::default();
         swc_ecma_visit::VisitWith::visit_with(module, &mut inside);
@@ -1058,7 +1084,6 @@ impl<'a> Compiler<'a> {
         let mut later = None;
         for s in &stmts {
             if let ast::Stmt::Decl(ast::Decl::Fn(f)) = s {
-                self.decls.insert(f.ident.sym.to_string(), &f.function);
                 if f.function.type_params.is_some() {
                     if self.generics.insert(f.ident.sym.to_string(), &f.function).is_some() {
                         return self.err(f.ident.span, format!("`{}` is declared twice", f.ident.sym));
@@ -1349,6 +1374,11 @@ impl<'a> Compiler<'a> {
                 (Err(e), _) => Err(e),
             };
             self.found_type(&name, d.span, got, &mut first);
+        }
+        for name in self.asked_returns.take() {
+            let Some(f) = self.decls.get(&name).copied().filter(|_| self.fns.contains_key(&name)) else { continue };
+            let got = self.infer_fn(&name, f).map(|()| (self.fns[&name].ret, String::new()));
+            self.found_type(&format!("%returns {name}"), f.span, got, &mut first);
         }
         match first {
             Some(e) if out.is_ok() => Err(e),
@@ -2098,7 +2128,11 @@ impl<'a> Compiler<'a> {
             }
             S::While(w) => self.lp(func, None, Some(&w.test), None, &w.body, None, &[])?,
             S::For(f) => {
-                func.each_of.push(f.test.as_deref().and_then(records::each_of));
+                let each = f.test.as_deref().and_then(records::each_of);
+                // Not where the body moves on by itself, or changes the array's variable.
+                let set = captures::assigned(&*f.body);
+                let same = |(i, xs): &(String, ast::Expr)| !set.contains(i) && !matches!(strip(xs), ast::Expr::Ident(x) if set.contains(&*x.sym));
+                func.each_of.push(each.filter(same));
                 func.scopes.push(HashMap::new());
                 // The cells of `let` variables that closures capture: each
                 // pass has its own, which starts with the last one's value.
@@ -3151,6 +3185,18 @@ impl<'a> Compiler<'a> {
                 *(if empty(&c.cons) { &mut hint_yes } else { &mut hint_no }) = Some(t);
             }
         }
+        // `x ? x.fields : {}`, where these are a record.
+        let bare = |e: &ast::Expr| matches!(strip(e), ast::Expr::Object(o) if o.props.is_empty());
+        if hint.is_none() && !self.in_javascript && !func.name.starts_with("__") && bare(&c.cons) != bare(&c.alt) {
+            let (other, narrow) = if bare(&c.cons) { (&c.alt, &narrow_no) } else { (&c.cons, &narrow_yes) };
+            let before = func.narrow.clone();
+            func.narrow_to(narrow.clone());
+            let ty = self.type_aside(func, other);
+            func.narrow = before;
+            if let Some(t) = ty.ok().filter(|t| self.record_value(*t).is_some()) {
+                *(if bare(&c.cons) { &mut hint_yes } else { &mut hint_no }) = Some(t);
+            }
+        }
         // The result type is known once both arms are compiled.
         let bounds = func.bounds.len();
         let before = func.narrow.clone();
@@ -3798,7 +3844,10 @@ impl<'a> Compiler<'a> {
         if b.op == B::In {
             return self.has_key(func, b);
         }
-        if let Some(op) = cmp32(b.op) {
+        // `table[x] > 0`, where nothing need be at `x`.
+        let order = matches!(b.op, B::Lt | B::LtEq | B::Gt | B::GtEq);
+        let (lack_l, lack_r) = (order && self.may_lack(func, &b.left), order && self.may_lack(func, &b.right));
+        if let Some(op) = cmp32(b.op).filter(|_| !lack_l && !lack_r) {
             let (li, ri) = (self.is_int32(func, &b.left), self.is_int32(func, &b.right));
             if li && ri {
                 self.operand32(func, &b.left)?;
@@ -3843,6 +3892,9 @@ impl<'a> Compiler<'a> {
         if let Some(ty) = self.beside_string(func, b)? {
             return Ok(ty);
         }
+        if lack_l {
+            func.missing = records::Missing::Undefined;
+        }
         let mut l = match self.beside_literal(func, b) {
             Some(missing) => self.expr_missing(func, &b.left, missing)?,
             None => self.expr_opt(func, &b.left)?,
@@ -3861,6 +3913,9 @@ impl<'a> Compiler<'a> {
             self.operand32(func, &b.right)?;
             func.emit(bit_op(b.op));
             return Ok(self.from_int32(func, b.op == B::ZeroFillRShift));
+        }
+        if lack_r {
+            func.missing = records::Missing::Undefined;
         }
         let (mut r, mut code) = self.aside_opt(func, &b.right)?;
         if l == Ty::Opt || r == Ty::Opt {

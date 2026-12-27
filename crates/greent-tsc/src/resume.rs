@@ -650,6 +650,10 @@ impl Body<'_> {
                 a.expr = Box::new(self.take(*a.expr, out));
                 E::TsAs(a)
             }
+            E::TsConstAssertion(mut a) => {
+                a.expr = Box::new(self.take(*a.expr, out));
+                E::TsConstAssertion(a)
+            }
             E::TsNonNull(mut a) => {
                 a.expr = Box::new(self.take(*a.expr, out));
                 E::TsNonNull(a)

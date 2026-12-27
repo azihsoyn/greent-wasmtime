@@ -248,7 +248,9 @@ impl Compiler<'_> {
                 first = false;
             }
             if let Some(e) = t.exprs.get(i) {
-                let ty = match self.in_javascript || func.name.starts_with("__") || q.raw == super::records::AS_KEY {
+                // `table[xs[i]]` past the end looks for "undefined".
+                let there = q.raw == super::records::AS_KEY && !self.may_be_past_end(func, e, true);
+                let ty = match self.in_javascript || func.name.starts_with("__") || there {
                     true => self.expr(func, e)?,
                     false => self.expr_missing(func, e, super::records::Missing::Undefined)?,
                 };

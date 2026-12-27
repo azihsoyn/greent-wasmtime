@@ -1,0 +1,11 @@
+yes 6 4 230 [
+  '20:closed->open',
+  '120:open->half',
+  '125:half->open',
+  '225:open->half',
+  '230:half->closed'
+]
+gave up after 3 [ 'TypeError: no 1', 'TypeError: no 2', 'TypeError: no 3' ]
+[ 'b', 'a' ] 1 6
+[ [ 1, 0 ], [ 2, 0 ], [ 3, 10 ], [ 4, 20 ] ]
+enough

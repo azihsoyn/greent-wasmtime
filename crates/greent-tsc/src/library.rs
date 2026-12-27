@@ -148,12 +148,49 @@ impl<'a> Compiler<'a> {
         r
     }
 
+    /// Whether `e` is an `xs[i]`, which can be past the end; with `plain`, of
+    /// strings or numbers.
+    pub(super) fn may_be_past_end(&mut self, func: &mut Func, e: &ast::Expr, plain: bool) -> bool {
+        let ast::Expr::Member(m @ ast::MemberExpr { obj, prop: ast::MemberProp::Computed(_), .. }) = super::strip(e) else { return false };
+        !self.in_javascript && !super::records::in_loop(func, m) && !func.name.starts_with("__") && matches!(self.type_aside(func, obj), Ok(Ty::Arr(k)) if !self.takes_undefined(self.elem(k)) && (!plain || self.elem(k) == Ty::Str || self.elem(k).numeric()))
+    }
+
+    /// `xs.includes(ys[i])`, with `xs`, a map or a set on the stack: nothing is found if there
+    /// is nothing at `i`.
+    pub(super) fn search_missing(&mut self, func: &mut Func, ty: Ty, name: &ast::IdentName, e: &ast::Expr) -> R<Ty> {
+        let span = name.span;
+        self.with_value(func, span, ty, |this, func, xs| {
+            let got = this.expr_missing(func, e, super::records::Missing::Undefined)?;
+            this.with_value(func, span, got, |this, func, x| {
+                let callee = ast::MemberExpr { span, obj: Box::new(xs), prop: ast::MemberProp::Ident(name.clone()) };
+                let callee = ast::Callee::Expr(Box::new(ast::Expr::Member(callee)));
+                let call = ast::Expr::Call(ast::CallExpr { span, callee, args: vec![arg(x.clone())], ..Default::default() });
+                if !this.takes_undefined(got) {
+                    return this.expr(func, &call);
+                }
+                let none = match &*name.sym {
+                    "get" => ident("undefined", span),
+                    "indexOf" | "lastIndexOf" => number(-1.0, span),
+                    _ => ast::Expr::Lit(ast::Lit::Bool(ast::Bool { span, value: false })),
+                };
+                let test = ast::BinExpr { span, op: ast::BinaryOp::EqEqEq, left: Box::new(x), right: Box::new(ident("undefined", span)) };
+                let all = ast::CondExpr { span, test: Box::new(ast::Expr::Bin(test)), cons: Box::new(none), alt: Box::new(call) };
+                this.expr(func, &ast::Expr::Cond(all))
+            })
+        })
+    }
+
     pub(super) fn array_method(&mut self, func: &mut Func, c: &ast::CallExpr, k: usize, name: &ast::IdentName) -> R<Ty> {
         let non_null = std::mem::take(&mut func.non_null);
         let (ty, elem) = (Ty::Arr(k), self.elem(k));
         let args = &c.args;
         let spread = args.iter().any(|a| a.spread.is_some());
         let method = &*name.sym;
+        if let ("includes" | "indexOf" | "lastIndexOf", [a], false) = (method, &args[..], spread) {
+            if self.may_be_past_end(func, &a.expr, false) && !self.takes_undefined(elem) {
+                return self.search_missing(func, ty, name, &a.expr);
+            }
+        }
         match (method, args.len()) {
             ("push", 1) if !spread => return self.push(func, k, &args[0].expr),
             ("push", _) => {

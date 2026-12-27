@@ -206,6 +206,12 @@ impl Visit for Tested {
     }
 }
 
+/// Whether `m` is `xs[i]` in a loop with the test `i < xs.length`.
+pub(super) fn in_loop(func: &Func, m: &ast::MemberExpr) -> bool {
+    let each = |(i, of): &(String, ast::Expr)| matches!(&m.prop, ast::MemberProp::Computed(c) if matches!(strip(&c.expr), ast::Expr::Ident(x) if *x.sym == **i)) && swc_common::EqIgnoreSpan::eq_ignore_span(of, &*m.obj);
+    func.each_of.iter().flatten().any(each)
+}
+
 /// `i` and `xs`, if `test` is `i < xs.length`.
 pub(super) fn each_of(test: &ast::Expr) -> Option<(String, ast::Expr)> {
     let ast::Expr::Bin(ast::BinExpr { op: ast::BinaryOp::Lt, left, right, .. }) = strip(test) else { return None };
@@ -349,6 +355,12 @@ impl<'a> Compiler<'a> {
         r
     }
 
+    /// Whether `e` is a `table[x]` of a record of numbers in TypeScript.
+    pub(super) fn may_lack(&mut self, func: &mut Func, e: &ast::Expr) -> bool {
+        let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Computed(_), .. }) = strip(e) else { return false };
+        !self.in_javascript && !func.name.starts_with("__") && self.type_aside(func, obj).is_ok_and(|t| self.record_value(t) == Some(Ty::Num))
+    }
+
     /// `a[i] === "x"` in TypeScript, where nothing need be at `i`: what the
     /// read gives then, which is not the literal.
     pub(super) fn beside_literal(&self, func: &Func, b: &ast::BinExpr) -> Option<Missing> {
@@ -382,8 +394,7 @@ impl<'a> Compiler<'a> {
         };
         let ast::Expr::Member(m) = strip(item) else { unreachable!("as `read` says") };
         // In a loop over them, one is there.
-        let each = |(i, of): &(String, ast::Expr)| matches!(&m.prop, ast::MemberProp::Computed(c) if matches!(strip(&c.expr), ast::Expr::Ident(x) if *x.sym == **i)) && swc_common::EqIgnoreSpan::eq_ignore_span(of, &*m.obj);
-        if func.each_of.iter().flatten().any(each) {
+        if in_loop(func, m) {
             return Ok(None);
         }
         let k = match self.type_aside(func, &m.obj) {
