@@ -464,6 +464,9 @@ impl<'a> Compiler<'a> {
                         // `get(CLOCK)` of a `Token<Clock>` gives a `Clock`,
                         // though a `Clock | null` is expected.
                         Some(_) if !self.in_javascript && f.params.iter().any(|q| self.held_by_class(super::ctors::annotation(&q.pat), &p, 0)) => false,
+                        // The elements of the array whose method this is. The
+                        // new array becomes another one later (`fresh_as`).
+                        Some(Ty::Obj(_)) if !self.in_javascript && matches!(w, Ty::Obj(_)) && name.starts_with("__array_") && matches!(super::ctors::annotation(&f.params[0].pat).map(super::strip_ts), Some(ast::TsType::TsArrayType(a)) if bare_name(&a.elem_type) == Some(&p)) => false,
                         Some(Ty::Obj(g)) if literal && self.record_value(w).is_some() && self.classes[*g].object.is_some() => true,
                         // `{ kind: "a" | "b" }`: the literal's strings are such.
                         Some(Ty::Obj(g)) if literal && matches!(w, Ty::Obj(c) if self.fits_literal(c, *g)) => true,

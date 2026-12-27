@@ -407,6 +407,24 @@ impl<'a> Compiler<'a> {
                 return self.closure(func, &super::desugar::passing(e), hint).map(Some);
             }
         }
+        // `totals(rows, total)`, where `total` reads objects with some of the
+        // fields that `rows` have.
+        if let (ast::Expr::Ident(i), Some(Ty::Fn(f)), false) = (e, hint, self.in_javascript) {
+            if let Some(own) = self.fns.get(&*i.sym).filter(|_| func.binding(&i.sym).is_none() && !i.sym.starts_with("__")).cloned() {
+                let given = self.sig_of(f).params;
+                let copies = |(want, got): (&Ty, &Ty)| !self.assignable(*want, *got) && self.copies_items((*want, *got));
+                if !own.rest && own.params.len() <= given.len() && own.params.iter().zip(&given).any(copies) {
+                    return self.closure(func, &super::desugar::passing_all(e, own.params.len()), hint).map(Some);
+                }
+            }
+        }
+        // `text: (k: K) => string = String`
+        if let (ast::Expr::Ident(i), Some(Ty::Fn(f)), false) = (e, hint, self.in_javascript) {
+            let ours = func.binding(&i.sym).is_some() || self.globals.contains_key(&*i.sym) || self.class_ids.contains_key(&*i.sym) || self.fns.contains_key(&*i.sym) || self.generics.contains_key(&*i.sym);
+            if matches!(&*i.sym, "String" | "Number" | "Boolean") && !ours && !self.sig_of(f).params.is_empty() {
+                return self.closure(func, &super::desugar::passing_all(e, 1), hint).map(Some);
+            }
+        }
         // `same: (a: T, b: T) => boolean = Object.is`
         if let (ast::Expr::Member(m), Some(Ty::Fn(f)), false) = (e, hint, self.in_javascript) {
             if let (ast::Expr::Ident(of), ast::MemberProp::Ident(p)) = (&*m.obj, &m.prop) {

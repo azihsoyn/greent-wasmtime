@@ -287,7 +287,7 @@ impl Compiler<'_> {
                 let there = q.raw == super::records::AS_KEY && !self.may_be_past_end(func, e, true);
                 let ty = match self.in_javascript || func.name.starts_with("__") || there {
                     true => self.expr(func, e)?,
-                    false => self.expr_missing(func, e, super::records::Missing::Undefined)?,
+                    false => self.expr_missing(func, super::opt::sure(e), super::records::Missing::Undefined)?,
                 };
                 let span = swc_common::Spanned::span(&**e);
                 let unknown = matches!(ty, Ty::Union(u) if self.members(u).contains(&Ty::Any));

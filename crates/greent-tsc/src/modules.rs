@@ -1458,6 +1458,7 @@ impl Joiner<'_> {
         }
         super::heirs::records(&mut body);
         super::heirs::getters(&mut body);
+        super::heirs::arrows(&mut body);
         let mut own = HashSet::new();
         for item in &body {
             if let ast::ModuleItem::Stmt(ast::Stmt::Decl(d)) = item {

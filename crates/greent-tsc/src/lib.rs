@@ -293,6 +293,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             classes: Vec::new(),
             class_ids: HashMap::new(),
             bare: BTreeSet::new(),
+            bound: HashMap::new(),
             arrays: RefCell::new(vec![Ty::Int, Ty::Int, Ty::Int, Ty::Num]),
             texts: RefCell::default(),
             stores: Cell::new(false),
@@ -653,6 +654,9 @@ struct Compiler<'a> {
     classes: Vec<Class<'a>>,
     class_ids: HashMap<String, usize>,
     /// The classes with instances that no constructor made (`reflect.rs`).
+    /// Methods that are read through an optional member of an interface, and
+    /// the type of the closures (`bound_method`).
+    bound: HashMap<(usize, String), Ty>,
     bare: BTreeSet<usize>,
     /// Element types of the array types in use; `Ty::Arr(i)` is `$A<i>`.
     arrays: RefCell<Vec<Ty>>,
@@ -2075,6 +2079,8 @@ impl<'a> Compiler<'a> {
         let before = self.enter(s.span());
         let scopes = func.scopes.len();
         func.dead = false;
+        // What a read in the statement before was asked for ends there.
+        func.missing = records::Missing::Trap;
         let mut r = self.stmt_in(func, s);
         func.dead &= matches!(s, ast::Stmt::Block(_) | ast::Stmt::If(_));
         if let (Err(e), false, false) = (&r, self.unsure.is_empty() && !self.may_be_filled(), self.in_javascript) {
@@ -2575,7 +2581,7 @@ impl<'a> Compiler<'a> {
             func.emit("end");
             return Ok(());
         }
-        if matches!(strip(e), ast::Expr::Member(_)) {
+        if matches!(opt::sure(e), ast::Expr::Member(_)) {
             func.missing = records::Missing::False;
         }
         func.opt = opt::id(e);
@@ -3321,6 +3327,8 @@ impl<'a> Compiler<'a> {
                 self.check(a.span, want, got)?;
                 Ok(got)
             }
+            // Where what is not there is asked for, it is not taken away again.
+            E::TsNonNull(n) if func.missing != records::Missing::Trap && matches!(opt::sure(e), E::Member(_)) => self.expr(func, &n.expr),
             E::TsNonNull(n) => {
                 if let ast::Expr::Call(c) = strip(&n.expr) {
                     func.non_null = matches!(&c.callee, ast::Callee::Expr(e) if matches!(&**e, ast::Expr::Member(_)));
@@ -3498,6 +3506,16 @@ impl<'a> Compiler<'a> {
         !self.in_javascript && plain && self.record_value(want).is_some_and(|v| fields.iter().all(|(name, t)| !name.contains(['.', '#', '%']) && is(v, *t)))
     }
 
+    /// Whether functions of type `from` give all that those of type `to` do,
+    /// and more, for the same arguments.
+    fn gives_more(&self, to: usize, from: usize) -> bool {
+        let (to, from) = (self.sig_of(to), self.sig_of(from));
+        !to.rest && !from.rest && from.params.len() <= to.params.len()
+            && from.params.iter().zip(&to.params).all(|(p, got)| self.assignable(*p, *got))
+            && !matches!(to.ret, Ty::Void)
+            && self.assignable(from.ret, to.ret)
+    }
+
     /// `e as T`, with `e` on the stack. Where TypeScript would believe it, a
     /// value that is not a `T` traps.
     fn cast(&mut self, func: &mut Func, span: Span, want: Ty, got: Ty) -> R<Ty> {
@@ -3568,6 +3586,30 @@ impl<'a> Compiler<'a> {
             }
             (Ty::Obj(w), Ty::Obj(g)) if self.subclass(w, g) || self.conforms(g, w) => {
                 func.emit(&format!("ref.cast {}", self.wt(want)));
+                Ok(want)
+            }
+            // `get as () => T` of a `() => T | undefined`: a function that
+            // calls it and takes what it gives as that.
+            (Ty::Fn(w), Ty::Fn(g)) if !self.in_javascript && !func.name.starts_with("__") && self.gives_more(w, g) => {
+                let (to, from) = (self.sig_of(w), format!("%as{}", func.label_ids));
+                func.label_ids += 1;
+                func.scopes.push(Default::default());
+                self.bind_local(func, &from, got);
+                func.fixed.insert(from.clone());
+                let mut f = desugar::passing_all(&records::ident(&from, span), to.params.len());
+                if let ast::Expr::Arrow(a) = &mut f {
+                    if let ast::ArrowFunctionBody::Expr(e) = &mut *a.body {
+                        let t = ast::TsTypeRef { span, type_name: ast::TsEntityName::Ident(ast::Ident::new_no_ctxt("%as".into(), span)), type_params: None };
+                        **e = ast::Expr::TsAs(ast::TsAsExpr { span, expr: e.clone(), type_ann: Box::new(ast::TsType::TsTypeRef(t)) });
+                    }
+                }
+                let mut env = self.type_env.borrow().last().cloned().unwrap_or_default();
+                env.insert("%as".into(), to.ret);
+                self.type_env.borrow_mut().push(env);
+                let ty = self.expr_hint(func, &f, Some(want));
+                self.type_env.borrow_mut().pop();
+                func.scopes.pop();
+                self.coerce(func, span, want, ty?)?;
                 Ok(want)
             }
             // `Object.entries(o) as [Name, V][]`: elements that differ only in
@@ -4031,7 +4073,7 @@ impl<'a> Compiler<'a> {
                 };
             }
             // On booleans: `a && b` as `if a then b else false`.
-            let l = if b.op == B::LogicalOr { self.expr_missing(func, &b.left, records::Missing::False)? } else { self.expr(func, &b.left)? };
+            let l = if b.op == B::LogicalOr { self.expr_missing(func, opt::sure(&b.left), records::Missing::False)? } else { self.expr(func, &b.left)? };
             if l != Ty::Bool {
                 return self.logical_value(func, b, (l, l), hint, missing);
             }
@@ -4073,10 +4115,12 @@ impl<'a> Compiler<'a> {
             return self.call(func, &ast::CallExpr { span: b.span, callee: ast::Callee::Expr(callee), args, ..Default::default() });
         }
         if b.op == B::NullishCoalescing {
-            if matches!(strip(&b.left), ast::Expr::Member(_)) {
+            if matches!(opt::sure(&b.left), ast::Expr::Member(_)) {
                 func.missing = records::Missing::Flag;
             }
             let (l, now) = self.expr_raw(func, &b.left)?;
+            // Not for a read that comes later.
+            func.missing = records::Missing::Trap;
             return self.logical_value(func, b, (l, now), hint, missing);
         }
         if let Some(ty) = self.typeof_compare(func, b)? {

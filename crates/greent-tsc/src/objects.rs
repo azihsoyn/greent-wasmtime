@@ -1300,6 +1300,25 @@ impl<'a> Compiler<'a> {
         Ok(s)
     }
 
+    /// `$bound_<C>_<m>`, which gives method `name` of an instance of class `c`
+    /// as a function that calls it on this instance.
+    fn bound_method(&mut self, c: usize, name: &str) -> R<Ty> {
+        if let Some(&ty) = self.bound.get(&(c, name.to_string())) {
+            return Ok(ty);
+        }
+        self.infer_method(c, name)?;
+        let own = format!("$bound_{}_{name}", self.classes[c].name);
+        let mut func = super::Func::new(&own, super::Kind::Plain, Ty::Void);
+        func.scopes.push(HashMap::new());
+        func.emit("local.get $o");
+        let ty = self.method_value(&mut func, swc_common::DUMMY_SP, c, name)?;
+        func.ret = ty;
+        let code = self.render("", &own[1..], &[("$o".to_string(), Ty::Obj(c))], &func);
+        self.lifted.push(code);
+        self.bound.insert((c, name.to_string()), ty);
+        Ok(ty)
+    }
+
     /// What `a` does with a value of class `id`.
     fn access_arm(&mut self, a: Access, id: usize, params: &[Ty], result: Ty, locals: &mut String) -> R<String> {
         let (Access::Get(c, f) | Access::Set(c, f) | Access::Call(c, f)) = a else { unreachable!() };
@@ -1326,7 +1345,14 @@ impl<'a> Compiler<'a> {
                     Ok(format!("{obj}struct.get ${cn} {idx}\n{}", self.convert(ty, want)))
                 }
                 None if self.classes[id].methods.contains_key(&name) => {
-                    Err(format!("`{name}` is a method of `{shown}`, and cannot be read as a value of `{open}` yet"))
+                    // `s.transform?.(m)` with `transform?(m: M): S`.
+                    let Some(f) = self.fn_member(want) else {
+                        return Err(format!("`{name}` is a method of `{shown}`, and cannot be read as a value of `{open}` yet"));
+                    };
+                    let ty = self.bound_method(id, &name)?;
+                    self.flow(Ty::Fn(f), ty);
+                    let (cn, own) = (self.cname(id), self.classes[id].name.clone());
+                    Ok(format!("local.get $o\nref.cast (ref ${cn})\ncall $bound_{own}_{name}\n{}{}", self.convert(ty, Ty::Fn(f)), self.convert(Ty::Fn(f), want)))
                 }
                 None if self.has_accessor(id, &format!("get.{name}")) => self.accessor_arm(id, &format!("get.{name}"), None, want, locals),
                 None => Ok(format!("global.get $undef\n{}", self.convert(Ty::Undef, want))),

@@ -1,0 +1,13 @@
+a{0,}·b                            110 { states: 4, cached: 2 }
+(a·b|c·d){1,}·e{0,1}               110 { states: 14, cached: 4 }
+[a-c]{2,3}                         100 { states: 5, cached: 4 }
+\d{1,}·\.·\d{1,}{0,1}              110 { states: 9, cached: 3 }
+[^x-z]{0,}                         101 { states: 3, cached: 1 }
+(a|b){0,}·a·b·b                    110 { states: 8, cached: 3 }
+(x{2,2}|ε)                         110 { states: 4, cached: 2 }
+(a -> missing )
+*a -> nothing to repeat at 0
+a{x -> bad {
+[ab -> missing ]
+a) -> unexpected ) at 1
+0

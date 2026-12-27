@@ -141,7 +141,7 @@ impl<'a> Compiler<'a> {
     /// Comparing with `null` or `undefined`; `None` if `b` does not.
     pub(super) fn nullish_compare(&mut self, func: &mut Func, b: &ast::BinExpr) -> R<Option<Ty>> {
         let Some((x, negate, null, undef)) = nullish_test(b) else { return Ok(None) };
-        if matches!(strip(x), ast::Expr::Member(_)) {
+        if matches!(super::opt::sure(x), ast::Expr::Member(_)) {
             func.missing = if undef { super::records::Missing::Flag } else { super::records::Missing::Undefined };
         }
         func.opt = super::opt::id(x);
@@ -229,6 +229,13 @@ impl<'a> Compiler<'a> {
         if b.op != B::NullishCoalescing {
             func.narrow_to(self.narrowings(func, &b.left, b.op == B::LogicalOr));
         }
+        // `total(rows ?? [])`: `[]` is a list like `rows`, which can become
+        // another one as a whole (`read_only.rs`).
+        let empty = matches!(strip(&b.right), ast::Expr::Array(a) if a.elems.is_empty()) && !self.in_javascript;
+        let hint = hint.filter(|h| {
+            let object = |t: Ty| matches!(t, Ty::Arr(k) if matches!(self.elem(k), Ty::Obj(_)));
+            !empty || *h == left || !object(*h) || !object(left)
+        });
         let beside = if hint.is_none() { self.empty_beside(&b.right, left) } else { None };
         // `p ?? {}`, where a `p` has properties that `{}` has not.
         let beside = match (beside, left, strip(&b.right)) {
@@ -300,10 +307,11 @@ impl<'a> Compiler<'a> {
         use ast::BinaryOp as B;
         let mut state = func.narrow.clone();
         if b.op == B::NullishCoalescing {
-            if matches!(strip(&b.left), ast::Expr::Member(_)) {
+            if matches!(super::opt::sure(&b.left), ast::Expr::Member(_)) {
                 func.missing = super::records::Missing::Undefined;
             }
             let l = self.expr_raw(func, &b.left)?.0;
+            func.missing = super::records::Missing::Trap;
             self.test_nullish(func, l, true, true);
         } else {
             self.cond(func, &b.left)?;

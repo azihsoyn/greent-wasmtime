@@ -1,0 +1,11 @@
+let longx = 1;
+let y = x;
+let lox = 1;
+let y = x; 6
+2 const lox = 1;
+const y = x;
+true true let longx = 1; true true false
+  1 const lox = 1;
+  2 const y = x;
+kw:const@0 id:lox@6 op:=@10 num:1@12 op:;@13 kw:const@15 id:y@21 op:=@23 id:x@25 op:;@26
+2

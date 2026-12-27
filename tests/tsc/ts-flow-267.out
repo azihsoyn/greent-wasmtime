@@ -1,0 +1,5 @@
+<li class=done>milk</li><li>eggs</li> 3 3
+<li>tea</li> 4 4
+<li class=done>milk</li><li class=done>eggs</li> 5
+left 0,was 0,left 2,was 2,left 1,was 1 2
+[ 2, 3 ] [ 2, 3 ] [ 1 ] [ 4 ] [ 2, 3 ] 4 2

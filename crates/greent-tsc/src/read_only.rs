@@ -308,6 +308,7 @@ impl Compiler<'_> {
         if !(self.copies_items((to, got)) || pairs || cast && listed) || !listed && !matches!(self.type_aside(func, obj), Ok(Ty::Arr(_))) {
             return Ok(got);
         }
+        self.same_items(to, got);
         self.library_call_as(func, c.span, "__array_filterAs", got, Vec::new(), self.elem(k))?;
         Ok(to)
     }
@@ -336,7 +337,7 @@ impl Compiler<'_> {
 
     /// Whether these are arrays, records, maps or sets of which one can hold
     /// the items of the other, or a record and an object with such fields.
-    fn copies_items(&self, (want, got): (Ty, Ty)) -> bool {
+    pub(super) fn copies_items(&self, (want, got): (Ty, Ty)) -> bool {
         if want == got || self.in_javascript {
             return false;
         }
@@ -363,6 +364,11 @@ impl Compiler<'_> {
         if instances && !self.assignable(want, got) && self.assignable(to, from) {
             return true;
         }
+        // `{ q: number; z: string }[]` for a `{ q: number }[]`: the copy has
+        // the same objects.
+        if matches!((to, from), (Ty::Obj(_), Ty::Obj(_))) && self.assignable(to, from) {
+            return true;
+        }
         self.is_unknown(to) || self.is_unknown(from) || matches!(to, Ty::Union(u) if match from {
             Ty::Union(f) => self.members(f).iter().all(|m| self.members(u).contains(m)),
             _ => self.members(u).contains(&from),
@@ -379,6 +385,24 @@ impl Compiler<'_> {
             _ => return None,
         };
         (a == b).then(|| (kind, to.clone(), from.clone()))
+    }
+
+    /// The copy of an array, a map or the like holds the same objects where they fit as they are,
+    /// which the read of one as an `unknown` has to know.
+    fn same_items(&self, want: Ty, got: Ty) {
+        let pairs = match (want, got) {
+            (Ty::Arr(to), Ty::Arr(from)) => vec![(self.elem(to), self.elem(from))],
+            _ => match (self.collections(want, got), self.record_value(want), self.record_value(got)) {
+                (Some((_, to, from)), ..) => to.into_iter().zip(from).collect(),
+                (None, Some(to), Some(from)) => vec![(to, from)],
+                _ => Vec::new(),
+            },
+        };
+        for (to, from) in pairs {
+            if matches!((to, from), (Ty::Obj(_), Ty::Obj(_))) && self.assignable(to, from) {
+                self.flow(to, from);
+            }
+        }
     }
 
     fn copy_items(&mut self, func: &mut Func, span: Span, all: &[&ast::Function], i: usize, (want, got): (Ty, Ty)) -> R<bool> {
@@ -411,6 +435,7 @@ impl Compiler<'_> {
         if all.is_empty() || !all.iter().all(reads) {
             return Ok(false);
         }
+        self.same_items(want, got);
         let Ty::Arr(to) = want else {
             self.with_value(func, span, got, |this, func, x| {
                 if let Some((_, mut args, from)) = collections {

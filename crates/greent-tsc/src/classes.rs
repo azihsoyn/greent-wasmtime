@@ -405,6 +405,20 @@ impl<'a> Compiler<'a> {
         (0..self.classes.len()).try_for_each(|id| self.check_implements(id))
     }
 
+    /// Whether field `name` of the parent of class `id` is one that it only
+    /// asks for: `abstract name: string`.
+    fn is_abstract_field(&self, id: usize, name: &str) -> bool {
+        let mut at = self.classes[id].parent;
+        while let Some(c) = at {
+            let of = |m: &&ast::ClassMember| matches!(m, ast::ClassMember::ClassProp(p) if matches!(&p.key, ast::PropName::Ident(k) if *k.sym == *name));
+            if let Some(ast::ClassMember::ClassProp(p)) = self.classes[c].decl.body.iter().find(of) {
+                return p.is_abstract;
+            }
+            at = self.classes[c].parent;
+        }
+        false
+    }
+
     /// The fields and methods of class `id`, whose parent has its own.
     fn declare_members(&mut self, id: usize) -> R<()> {
         if self.classes[id].object.is_some() {
@@ -436,7 +450,7 @@ impl<'a> Compiler<'a> {
                     // `readonly kind = "a"` for the parent's `kind: string`:
                     // the same field, which gets another value.
                     let old = self.classes[id].parent.and_then(|k| self.classes[k].fields.iter().find(|(f, _)| *f == *key.sym)).map(|f| f.1);
-                    if let (Some(old), true) = (old, p.value.is_some() || p.declare) {
+                    if let (Some(old), true) = (old, p.value.is_some() || p.declare || self.is_abstract_field(id, &key.sym)) {
                         let new = match &p.type_ann {
                             Some(t) => self.ty(&t.type_ann)?,
                             None => old,
@@ -505,7 +519,9 @@ impl<'a> Compiler<'a> {
                         );
                     }
                     let name = key.sym.to_string();
-                    if fields.iter().any(|(f, _)| *f == name) {
+                    // `heirs::arrows` makes a method of such a field.
+                    let both = class.body.iter().any(|o| matches!(o, ast::ClassMember::ClassProp(p) if p.span == m.span));
+                    if !both && fields.iter().any(|(f, _)| *f == name) {
                         return self.err(m.span, format!("`{name}` is a field"));
                     }
                     if m.function.type_params.is_some() {

@@ -71,7 +71,7 @@ impl Compiler<'_> {
     /// Whether `e` is `xs[i]` with an array of numbers, which may be past the
     /// end, next to a number (`beside`): there, `undefined` counts as NaN.
     pub(super) fn as_nan(&mut self, func: &mut Func, e: &ast::Expr, beside: bool) -> bool {
-        let ast::Expr::Member(m @ ast::MemberExpr { obj, prop: ast::MemberProp::Computed(_), .. }) = super::strip(e) else { return false };
+        let ast::Expr::Member(m @ ast::MemberExpr { obj, prop: ast::MemberProp::Computed(_), .. }) = sure(e) else { return false };
         beside
             && func.missing == super::records::Missing::Trap
             && !self.in_javascript
@@ -320,5 +320,13 @@ impl Compiler<'_> {
 
     fn element_is_number(&mut self, func: &mut Func, e: &ast::Expr) -> R<bool> {
         Ok(self.is_int32(func, e) || matches!(self.aside_opt(func, e)?.0, Ty::Num | Ty::Int | Ty::Opt))
+    }
+}
+
+/// `xs[i]` for `xs[i]!`, which says nothing about a value that is not there.
+pub(super) fn sure(e: &ast::Expr) -> &ast::Expr {
+    match super::strip(e) {
+        ast::Expr::TsNonNull(n) => sure(&n.expr),
+        e => e,
     }
 }

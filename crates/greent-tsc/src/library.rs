@@ -153,7 +153,7 @@ impl<'a> Compiler<'a> {
     /// Whether `e` is an `xs[i]`, which can be past the end; with `plain`, of
     /// strings or numbers.
     pub(super) fn may_be_past_end(&mut self, func: &mut Func, e: &ast::Expr, plain: bool) -> bool {
-        let ast::Expr::Member(m @ ast::MemberExpr { obj, prop: ast::MemberProp::Computed(_), .. }) = super::strip(e) else { return false };
+        let ast::Expr::Member(m @ ast::MemberExpr { obj, prop: ast::MemberProp::Computed(_), .. }) = super::opt::sure(e) else { return false };
         !self.in_javascript && !super::records::in_loop(func, m) && !func.name.starts_with("__") && matches!(self.type_aside(func, obj), Ok(Ty::Arr(k)) if !self.takes_undefined(self.elem(k)) && (!plain || self.elem(k) == Ty::Str || self.elem(k).numeric()))
     }
 
@@ -162,7 +162,7 @@ impl<'a> Compiler<'a> {
     pub(super) fn search_missing(&mut self, func: &mut Func, ty: Ty, name: &ast::IdentName, e: &ast::Expr) -> R<Ty> {
         let span = name.span;
         self.with_value(func, span, ty, |this, func, xs| {
-            let got = this.expr_missing(func, e, super::records::Missing::Undefined)?;
+            let got = this.expr_missing(func, super::opt::sure(e), super::records::Missing::Undefined)?;
             this.with_value(func, span, got, |this, func, x| {
                 let callee = ast::MemberExpr { span, obj: Box::new(xs), prop: ast::MemberProp::Ident(name.clone()) };
                 let callee = ast::Callee::Expr(Box::new(ast::Expr::Member(callee)));
