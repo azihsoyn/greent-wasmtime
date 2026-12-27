@@ -992,7 +992,7 @@ impl<'a> Compiler<'a> {
                         }
                         continue;
                     }
-                    let fields = matches!(got, Ty::Obj(g) if !self.classes[g].fields.iter().any(|f| self.takes_undefined(f.1)));
+                    let fields = matches!(got, Ty::Obj(g) if !self.classes[g].fields.iter().any(|f| self.takes_undefined(f.1) || self.begun(g, &f.0)));
                     if self.is_unknown(got) || (any && (!fields || self.has_elements(got) || matches!(got, Ty::Obj(g) if !self.in_javascript && !self.wider(g).is_empty()))) {
                         if !any {
                             // As a record of what this one holds.
@@ -1014,7 +1014,7 @@ impl<'a> Compiler<'a> {
                         if (f.starts_with("__") || f == super::objects::CALL || self.marked(g, &f) || self.inner(g, &f)) && self.hidden(g, &f) {
                             continue;
                         }
-                        if self.takes_undefined(t) {
+                        if self.takes_undefined(t) || self.begun(g, &f) {
                             return self.err(span, "an object with optional fields cannot be spread into a record yet");
                         }
                         self.expr(func, &this(span))?;
@@ -1178,7 +1178,7 @@ impl<'a> Compiler<'a> {
         }
         if let Some((_, t)) = self.field(c, name) {
             let always = self.classes[c].object.is_none() && !self.added(c, name);
-            return (always || !self.takes_undefined(t)).then_some(true);
+            return (always || !self.takes_undefined(t) && !self.begun(c, name)).then_some(true);
         }
         let k = &self.classes[c];
         if k.methods.contains_key(name) || k.methods.contains_key(&format!("get.{name}")) {
@@ -1569,7 +1569,7 @@ impl<'a> Compiler<'a> {
         !self.is_list(ty)
             && !self.open(c)
             && self.leaf(c)
-            && !self.classes[c].fields.iter().any(|f| self.takes_undefined(f.1) || index(&f.0))
+            && !self.classes[c].fields.iter().any(|f| self.takes_undefined(f.1) || index(&f.0) || self.begun(c, &f.0))
     }
 
     /// `__rest(o, "a", "b")`: `o` without those fields, for `...rest` in a

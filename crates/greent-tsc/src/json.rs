@@ -414,7 +414,10 @@ impl Compiler<'_> {
                     continue;
                 }
                 let key = lit(self, &format!(",{}:", quoted(name)));
-                let (value, always) = self.json_value(&get, *ty);
+                let (value, always) = match self.begun(c, name) {
+                    true => self.json_value(&format!("{get} {}", Self::begun_code(*ty).replace('\n', " ")), self.unknown()),
+                    false => self.json_value(&get, *ty),
+                };
                 let _ = writeln!(out, "(local.set $m (global.get $out_n))\n(call $out_text (call $lit{key}))\n{value}");
                 if !always {
                     out.push_str("(if (i32.eqz (local.get $r)) (then (global.set $out_n (local.get $m))))\n");

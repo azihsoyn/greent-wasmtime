@@ -83,7 +83,7 @@ impl<'a> Compiler<'a> {
                 wants.push(want);
                 fits = fits
                     && match got {
-                        Some(got) => self.assignable(want, *got) && literal_fits(&f.params[i.min(last)].pat, &args[i].expr),
+                        Some(got) => (self.assignable(want, *got) || self.made_as(func, &args[i].expr, want)) && literal_fits(&f.params[i.min(last)].pat, &args[i].expr),
                         None => self.literal_is(func, &args[i].expr, want),
                     };
             }
@@ -95,6 +95,13 @@ impl<'a> Compiler<'a> {
             return Err(e);
         }
         self.err(span, format!("no overload of `{name}` takes these arguments"))
+    }
+
+    /// Whether `e`, such as `xs.map(f)`, makes an array that can be a `want`
+    /// where that is asked for (`fresh_as`).
+    fn made_as(&mut self, func: &mut Func, e: &ast::Expr, want: Ty) -> bool {
+        let made = matches!(strip(e), ast::Expr::Call(c) if matches!(&c.callee, ast::Callee::Expr(f) if matches!(strip(f), ast::Expr::Member(_))));
+        !self.in_javascript && made && matches!(want, Ty::Arr(_) | Ty::Union(_)) && matches!(self.aside_hint(func, e, Some(want)), Ok((got, _)) if self.assignable(want, got))
     }
 
     /// Whether `e`, a function, an object or an array written out, can be a

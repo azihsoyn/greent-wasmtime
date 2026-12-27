@@ -392,6 +392,7 @@ impl Joiner<'_> {
                 super::generic_props::lift(&mut module);
                 if !javascript {
                     module.visit_mut_with(&mut super::objects::LabeledRests);
+                    module.visit_mut_with(&mut super::begun::Casts);
                     let own = super::undeclared::declared_in(&module);
                     self.lifted.borrow_mut().extend(super::error_fields::rewrite(&mut module, &own));
                 }

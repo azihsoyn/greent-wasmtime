@@ -105,6 +105,8 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 - 無い文字列（`split` の足りない部分、当てはまらなかったグループ、範囲の外の `words[i]`）は、`string` 型のまま内部では `null` で持ち、プログラムには `undefined` に見える（`Spec::lost_strings`）。変数・フィールド・引数・戻り値・`Map` のキーのどこに置いてもよい。`.length` やメソッドの呼び出し、`<` での比較はトラップする。`null` を文字列に cast するプログラム（`Spec::null_casts`）では、`null` は `null` のまま
 - 範囲の外の数値は、計算と大小比較では `NaN` になる。`const x = xs[i]` のように変数へ置く所や、`[xs[i - 1], x]` のような配列の中では、今もトラップする
 - `for (let i = 1; i < xs.length - 1; i++)` の中の `xs[i - 1]`・`xs[i]`・`xs[i + 1]` は必ずあるので、無い場合のコードを作らない（`records.rs` の `Each`）
+- `{} as User` は、フィールドを後から入れる `User` になる。ジェネリック関数の中の `{} as T` も同じ。無いことがありうるフィールドには、無いことを表す値を入れる（`Spec::begun`）。数値は専用の NaN、真偽値は 2、ほかは `null`。表示・比較・検査では `undefined` に見え、`Object.keys`・`in`・JSON には出ない。型に `null` があるフィールドは `undefined` との union で持つ。ほかの型のフィールドには費用がかからない（`begun.rs`）
+- `T extends Record<string, (s: S, n: number) => S>` への `create({ add: (s, n) => s + n })`: 関数の引数の型は制約から取り、`T` はそうして決まるリテラルの型になる（`arms.rs`）
 - `P | false` は、真偽値との union として持つ。`p ? p.x : 0` や `p !== false` で真偽値を除くのは、プログラムがその union を `false` で書いていて、同じ型の union で真偽値が `true` になりうるものを、書きも作りもしないときだけ（`narrow.rs` の `only_false`）
 - `[T, ...T[]]` は `T[]` になる。配列の rest を持つほかのタプルは、まだ使えない
 - クラスは、型引数 `S extends string` がどの文字列かを知らない。そのため `{ [P in S]: V }` は、クラスの中では `Record`、外ではオブジェクトになる。それが理由でコンパイルできないときは、その型をどこでも `Record` にする（`Spec::wide_maps`）

@@ -441,6 +441,7 @@ impl<'a> Compiler<'a> {
                 self.infer(func, &pats, &c.args, &tps, &mut env)?;
             }
             if !self.in_javascript {
+                self.bind_arms(func, &f.type_params, &pats, &c.args, &mut env);
                 // `keyof T` is known once `T` is.
                 self.bind_literals(f, &c.args, &mut env);
             }
@@ -668,6 +669,7 @@ impl<'a> Compiler<'a> {
                 self.bind_tables(func, (&decl.type_params, &pats), args, &mut env);
             }
             self.infer(func, &pats, args, &tps, &mut env)?;
+            self.bind_arms(func, &decl.type_params, &pats, args, &mut env);
         } else if let (Some(ast::Expr::Ident(p)), Some(given)) = (decl.super_class.as_deref(), &decl.super_type_params) {
             if let Some(&parent) = self.generic_classes.get(&*p.sym) {
                 let parents = self.infer_ctor(func, parent, args)?;

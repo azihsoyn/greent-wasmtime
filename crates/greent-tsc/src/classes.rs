@@ -1757,6 +1757,18 @@ impl<'a> Compiler<'a> {
             let of_error = matches!(&*name, "message" | "name") && self.has_accessor(c, &format!("get.{name}"));
             if let Some((idx, ty)) = self.field(c, &name).filter(|_| !of_error) {
                 func.emit(&self.get_field(c, idx));
+                if self.begun(c, &name) {
+                    if matches!(missing, Missing::Undefined | Missing::Flag | Missing::Key) {
+                        if ty == Ty::Num {
+                            return Ok(Ty::Opt);
+                        }
+                        func.code.push_str(Self::begun_code(ty));
+                        return Ok(self.optional(ty));
+                    }
+                    if ty == Ty::Bool {
+                        func.emit("i32.const 1\ni32.and");
+                    }
+                }
                 // What a generator returned: nothing if it had ended before.
                 if let (Some((g, args)), "value", Missing::Trap) = (&self.classes[c].generic, &*name, missing) {
                     if g == "__Done" && !self.takes_undefined(args[0]) {
@@ -2660,6 +2672,9 @@ local.set $x
             format!("local.get {t}")
         };
         if let (Ty::Obj(c), Some(name)) = (ty, field_name(&m.prop)) {
+            if sets {
+                self.stored_later(func, c, &name);
+            }
             return match self.field(c, &name) {
                 Some((idx, fty)) => Ok((
                     Place::Field {

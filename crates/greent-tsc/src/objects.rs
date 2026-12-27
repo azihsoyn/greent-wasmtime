@@ -916,6 +916,12 @@ impl<'a> Compiler<'a> {
             // An int32 until a store shows otherwise, as in a class.
             let key = (self.classes[id].name.clone(), m.name.clone());
             let ty = if m.ty == Ty::Num && !self.spec.num_fields.contains(&key) { Ty::Int } else { m.ty };
+            // `next: Node | null`, which some object does not have yet.
+            let ty = if matches!(ty, Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_)) && self.null_names.contains(&m.name) && self.begun(id, &m.name) {
+                self.union_of(vec![ty, Ty::Null, Ty::Undef])
+            } else {
+                ty
+            };
             if !m.strings.is_empty() {
                 self.classes[id].strings.insert(m.name.clone(), m.strings);
             }
@@ -1853,9 +1859,12 @@ impl<'a> Compiler<'a> {
         if self.open(id) { format!("\nref.cast (ref ${})", self.cname(id)) } else { String::new() }
     }
 
-    fn missing_field(&self, func: &mut Func, span: Span, id: usize, idx: usize) -> R<()> {
-        let (name, ty) = &self.classes[id].fields[idx - 1];
+    fn missing_field(&mut self, func: &mut Func, span: Span, id: usize, idx: usize) -> R<()> {
+        let (name, ty) = &self.classes[id].fields[idx - 1].clone();
         if !self.takes_undefined(*ty) {
+            if self.beginning && self.begin_field(func, id, idx) {
+                return Ok(());
+            }
             return self.err(span, format!("`{name}` of `{}` is missing", self.classes[id].shown));
         }
         self.may_be_left_out(id, name);
@@ -1995,7 +2004,14 @@ impl<'a> Compiler<'a> {
                 t
             };
             // An object literal of JavaScript has all of its fields.
-            let there = self.classes[c].name.starts_with(super::infer::SHAPE) || self.always_there(c, &name);
+            let begun = getter.is_none() && self.begun(c, &name);
+            let t = if begun {
+                func.code.push_str(Self::begun_code(t));
+                self.union_of(vec![if t == Ty::Int { Ty::Num } else { t }, Ty::Undef])
+            } else {
+                t
+            };
+            let there = !begun && (self.classes[c].name.starts_with(super::infer::SHAPE) || self.always_there(c, &name));
             if self.takes_undefined(t) && !there {
                 // A field that is not there leaves what was.
                 let v = func.temp(t);
@@ -2004,7 +2020,13 @@ impl<'a> Compiler<'a> {
                     Some(old) => func.emit(&format!("local.get {old}")),
                     // It is stored later, if there is nothing then.
                     None if methods.iter().any(|m| m.0 == idx) => func.emit("ref.null none"),
-                    None => self.missing_field(func, e.span(), id, idx)?,
+                    None => {
+                        let before = self.beginning;
+                        self.beginning |= begun;
+                        let r = self.missing_field(func, e.span(), id, idx);
+                        self.beginning = before;
+                        r?
+                    }
                 }
                 func.emit(&format!("else\nlocal.get {v}"));
                 let present = self.non_nullish_undefined(t);

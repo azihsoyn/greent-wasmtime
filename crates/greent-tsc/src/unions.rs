@@ -210,7 +210,13 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
+        // `typeof xs[i]` past the end, and of a field that is not there yet.
+        if !self.in_javascript && !func.name.starts_with("__") && matches!(super::strip(e), ast::Expr::Member(_)) {
+            func.missing = super::records::Missing::Undefined;
+        }
         let ty = self.expr(func, e)?;
+        func.missing = super::records::Missing::Trap;
+        let ty = self.boxed(func, ty);
         let Ty::Union(u) = ty else {
             if ty == Ty::Str && self.spec.null_strings && !func.name.starts_with("__") {
                 let [null, string] = [if self.lost_strings() { "undefined" } else { "object" }, "string"].map(|t| self.lit_index(t.encode_utf16().collect()));

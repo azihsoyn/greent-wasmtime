@@ -1,0 +1,13 @@
+{ a: 1, b: 'x' }
+{ a: 1, b: 'q' }
+{ c: true, a: 1 }
+{ a: 2, b: 4 } { a: [ 'x', 'a' ] }
+6 { v: 4, next: null } {} true
+{ v: 1, left: { v: 2 } } undefined 2
+{ port: 2, host: 'h', tls: { cert: 'c', key: 'k' } } { host: 'q' }
+{} { hits: 2, last: 'b' }
+{ n: 42, l: 2 }
+[ 2, 'AB' ]
+15
+{ t: 'ul:li:i1|li:i2' } { t: 'p:1:|2:a' }
+{"v":5,"l":{"v":2,"l":{"v":1,"l":null,"r":null},"r":null},"r":{"v":8,"l":null,"r":null}} 1 true

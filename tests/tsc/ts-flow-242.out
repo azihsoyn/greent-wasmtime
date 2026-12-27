@@ -1,0 +1,17 @@
+{
+  id: 1,
+  name: 'ann',
+  email: 'a@b',
+  admin: false,
+  tags: [ 'x' ],
+  born: 2001-02-03T00:00:00.000Z
+} 3 1 false
+id -> expected integer
+name -> at least 2 characters
+email -> does not match /^\S+@\S+$/
+admin -> expected boolean
+tags.1 -> expected string, got number
+tags.2 -> expected string, got null
+born -> expected string, got number
+SchemaError (root): expected object 1
+{ ok: false, issues: [ { path: [], message: 'odd' } ] } { ok: true, value: 4 }

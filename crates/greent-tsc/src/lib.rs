@@ -32,6 +32,7 @@ use std::fmt::Write;
 use swc_common::{SourceMap, Span, Spanned, sync::Lrc};
 use swc_ecma_ast as ast;
 
+mod arms;
 mod assigns;
 mod auto_or;
 mod bigint;
@@ -114,6 +115,7 @@ mod takes;
 mod threads;
 mod templates;
 mod this;
+mod begun;
 mod big_typed;
 mod typed;
 mod undeclared;
@@ -276,6 +278,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
     let mut relearn = false;
     let no_class = ast::Class::default();
     let nowhere = undeclared::names(module);
+    let null_names = begun::nulls(module);
     let keys = keys::of(module);
     let members = generic_members::functions(module);
     loop {
@@ -376,6 +379,9 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             asked_returns: RefCell::default(),
             absent: RefCell::new(HashSet::new()),
             nowhere: &nowhere,
+            null_names: &null_names,
+            begun: RefCell::default(),
+            beginning: false,
             keys: &keys,
             unsigned: HashSet::new(),
             takes: RefCell::new(Vec::new()),
@@ -396,6 +402,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
         }
         c.spec.mixed_strings.extend(c.mixed_strings.take());
         c.spec.left_out.extend(c.left_out.take());
+        c.spec.begun.extend(c.begun.take());
         let casts: Vec<TyKey> = c.promise_casts.take().into_iter().map(|t| c.ty_key(t)).collect();
         c.spec.promise_casts.extend(casts);
         let booleans: Vec<(TyKey, bool)> = c.booleans.take().into_iter().map(|(t, can)| (c.ty_key(t), can)).collect();
@@ -470,6 +477,11 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             continue;
         }
         // The error may be that `undefined` was taken for a value.
+        if out.is_err() && c.spec.begun != spec.begun {
+            spec.begun = c.spec.begun;
+            spec.num_fields = c.spec.num_fields;
+            continue;
+        }
         if out.is_err() && c.spec.left_out != spec.left_out {
             spec.left_out = c.spec.left_out;
             continue;
@@ -528,6 +540,9 @@ struct Spec {
     /// Fields of object types (by name) that some object does not have:
     /// `undefined` in one of the others is one that is there.
     left_out: HashSet<(String, String)>,
+    /// The types, and their fields, of which some object starts without the
+    /// field: `{} as T` (`begun.rs`).
+    begun: HashSet<(String, String)>,
     /// Array types (as TypeScript writes them) that `push` or `pop` is used
     /// on: a struct of a backing array and a length. Others are plain arrays.
     grow: HashSet<String>,
@@ -811,6 +826,12 @@ struct Compiler<'a> {
     absent: RefCell<HashSet<String>>,
     /// The names that are read and that nothing declares (`undeclared.rs`).
     nowhere: &'a HashSet<String>,
+    /// The properties that can be `null` (`begun.rs`).
+    null_names: &'a HashSet<String>,
+    /// For `Spec::begun`.
+    begun: RefCell<HashSet<(String, String)>>,
+    /// Whether the literal compiled now is that of `{} as T`.
+    beginning: bool,
     keys: &'a keys::Keys,
     /// The library's functions whose types were left out.
     unsigned: HashSet<String>,
@@ -1390,6 +1411,7 @@ impl<'a> Compiler<'a> {
         out.push_str(&self.view_funcs());
         out.push_str(&self.string_runtime());
         out.push_str(&self.closure_funcs());
+        begun::add(&mut out);
         opt::add(&mut out);
         if out.contains("call $fn_is") {
             out.push_str(Self::FN_IS);
@@ -1910,6 +1932,13 @@ impl<'a> Compiler<'a> {
                 return Ok(());
             }
             _ => {}
+        }
+        if self.is_begun_null(want, got) {
+            // `n = n.next`, which can be `null`, of an object that began empty.
+            let t = func.temp(got);
+            func.emit(&format!("local.tee {t}\nglobal.get $undef\nref.eq\nif (result eqref)\nref.null none\nelse\nlocal.get {t}\nend"));
+            self.take(func, want);
+            return Ok(());
         }
         self.check(span, want, got)?;
         self.flow(want, got);
@@ -3194,7 +3223,11 @@ impl<'a> Compiler<'a> {
                     func.emit("ref.null none");
                     return Ok(Ty::Str);
                 }
-                let mut got = self.expr_hint(func, &a.expr, Some(want))?;
+                let begins = self.begins(func, &a.expr, want);
+                let before = std::mem::replace(&mut self.beginning, begins);
+                let got = self.expr_hint(func, if begins { desugar::uncast(&a.expr) } else { &a.expr }, Some(want));
+                self.beginning = before;
+                let mut got = got?;
                 if let (Ty::Arr(w), Ty::Arr(g)) = (want, got) {
                     // `Object.entries(o) as [string, any][]`
                     if want != got && !self.assignable(want, got) && !self.same_fields(self.elem(w), self.elem(g)) {

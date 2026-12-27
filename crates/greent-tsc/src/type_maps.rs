@@ -64,7 +64,7 @@ fn cased(name: &str, s: &str) -> Option<String> {
     })
 }
 
-fn is_name(t: &ast::TsType, name: &str) -> bool {
+pub(super) fn is_name(t: &ast::TsType, name: &str) -> bool {
     matches!(super::strip_ts(t), ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::Ident(i), type_params: None, .. }) if *i.sym == *name)
 }
 
