@@ -94,83 +94,32 @@ jobs:
 
   probe:
     if: inputs.mode == 'profile'
-    name: profile ${{ matrix.os }} ${{ matrix.n }}
+    name: https ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        # Several runners, as the x86_64 ones have different CPUs.
-        os: [ubuntu-24.04]
-        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
-    env:
-      LLVM_SYS_231_PREFIX: /usr/lib/llvm-23
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - id: cpu
-        run: |
-          lscpu | grep 'Model name'
-          # Only the CPU with the gap in keccak.
-          if lscpu | grep -q '9V45'; then echo "v3=true" >> "$GITHUB_OUTPUT"; fi
-
-      - name: Install Rust
-        if: steps.cpu.outputs.v3 == 'true'
-        run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
-          rustup default "$RUST_TOOLCHAIN"
-
-      - name: Install LLVM 23
-        if: steps.cpu.outputs.v3 == 'true'
-        run: |
-          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
-          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
-            | sudo tee /etc/apt/sources.list.d/llvm.list
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends llvm-23-dev libpolly-23-dev
-
-      - name: Vendor patched wasmtime
-        if: steps.cpu.outputs.v3 == 'true'
-        run: |
-          git submodule update --init --depth 1 vendor/wasmtime-src
-          git -C vendor/wasmtime-src fetch -q --depth 1 origin c242a6da145dd5476cd667be1a1be9f99651ea62
-          git -C vendor/wasmtime-src checkout -q c242a6da145dd5476cd667be1a1be9f99651ea62
-          git -C vendor/wasmtime-src apply ../../exp/gap-fit.patch
-
-      - name: Build the runners
-        if: steps.cpu.outputs.v3 == 'true'
-        run: |
-          (cd exp/sg && cargo build --release --locked)
-
-      - name: Wasmer
-        if: steps.cpu.outputs.v3 == 'true'
-        run: bash exp/wasmer/setup.sh
-
-      - name: Profile
-        if: steps.cpu.outputs.v3 == 'true'
-        shell: bash
-        run: |
-          set -o pipefail
-          sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" linux-tools-common llvm-23
-          sudo sysctl -w kernel.perf_event_paranoid=1 kernel.perf_event_max_sample_rate=50000
-          git clone -q https://github.com/bytecodealliance/sightglass.git "$RUNNER_TEMP/sightglass"
-          git -C "$RUNNER_TEMP/sightglass" checkout -q f0d2040f4b1c521be5b763241f5c3b1146efff97
-          export SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass"
-          mkdir -p "$RUNNER_TEMP/prof"
-          lscpu | grep 'Model name' | tee "$RUNNER_TEMP/prof/cpu.txt"
-          PROGRAM=shootout/shootout-keccak.wasm python3 exp/wasmer/probe.py
-          PROGRAM=shootout/shootout-keccak.wasm taskset -c 1 python3 exp/wasmer/funcs.py | tee "$RUNNER_TEMP/prof/gcc.log"
-
-      - if: always() && steps.cpu.outputs.v3 == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          name: prof-${{ matrix.os }}-${{ matrix.n }}
-          path: |
-            ${{ runner.temp }}/prof/*.txt
-            ${{ runner.temp }}/prof/*.log
-            ${{ runner.temp }}/prof/*.tar
-            ${{ runner.temp }}/prof/**/*.txt
-          retention-days: 7
+          ref: wasmtime-1224
+      - run: |
+          set -eo pipefail
+          rustup toolchain install 1.100.1 --profile minimal --target wasm32-wasip2 --target wasm32-wasip3
+          rustup default 1.100.1
+          git submodule update --init --depth 1 vendor/wasmtime-src
+          git fetch -q --depth 1 origin exp-runtimes
+          git show FETCH_HEAD:exp/ring.patch > "$RUNNER_TEMP/ring.patch"
+          git -C vendor/wasmtime-src apply "$RUNNER_TEMP/ring.patch"
+          cargo build --release
+          cargo tree -i ring | head -3
+          (cd vendor/wasmtime-src && cargo build --release -p test-programs --target wasm32-wasip2 --bin p2_api_proxy_streaming --target-dir "$RUNNER_TEMP/tp")
+          target/release/greent serve --addr 127.0.0.1:8099 "$RUNNER_TEMP/tp/wasm32-wasip2/release/p2_api_proxy_streaming.wasm" > "$RUNNER_TEMP/log" 2>&1 &
+          sleep 5
+          curl -sS -m 60 -H "url: https://example.com/" -H "url: https://github.com/robots.txt" -H "url: https://expired.badssl.com/" http://127.0.0.1:8099/hash-all | sed 's/^/HTTPS /'
+          sed 's/^/LOG /' "$RUNNER_TEMP/log"
 
   bench:
     if: inputs.mode == 'bench'
