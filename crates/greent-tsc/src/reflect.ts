@@ -193,6 +193,16 @@ function __create(proto: unknown, about: unknown): unknown {
     return about === undefined ? plain : __defineAll(plain, about);
   }
   const name = __typeName(proto);
+  if (proto instanceof Error) {
+    // Another error of the same kind, which has what the first one has now.
+    const m = proto.message;
+    const e: any = name === "Error" ? new Error(m) : name === "TypeError" ? new TypeError(m) : name === "RangeError" ? new RangeError(m) : name === "SyntaxError" ? new SyntaxError(m) : name === "ReferenceError" ? new ReferenceError(m) : undefined;
+    if (e !== undefined) {
+      e.name = proto.name;
+      for (const k of __keysOf(proto)) __any___put(e, [k, __fieldOf(proto, k)]);
+      return about === undefined ? e : __defineAll(e, about);
+    }
+  }
   if (kind === 5 || kind === 6 || (kind === 7 && name !== "" && name !== "__Record" && name !== "__Proxy")) throw new TypeError("Object.create with this prototype is not supported yet");
   const own: Record<string, unknown> = {};
   if (kind === 0) own.__bare = true;
@@ -241,6 +251,8 @@ function __define(x: unknown, k: unknown, about: any): unknown {
   //%g   if (more !== undefined && more.__has(key)) more.__define(key, new __Defined(value, get, set, shown, free, again));
   //%g   return x;
   //%g }
+  // Its fields can always be listed and set again.
+  if (get === undefined && set === undefined && x instanceof Error) { __any___put(x, [key, value]); return x; }
   if (!__isRecord(x)) throw new TypeError("Object.defineProperty of this object is not supported yet");
   (x as Record<string, unknown>).__define(key, new __Defined(value, get, set, shown, free, again));
   return x;

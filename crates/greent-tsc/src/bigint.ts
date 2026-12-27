@@ -234,6 +234,30 @@ function __bigLogic(a: __BigInt, b: __BigInt, op: number): __BigInt {
   for (let i = 0; i < n; i++) out[i] = 16777215 - out[i];
   return __bigNot(__bigMake(out, false));
 }
+// The words of `x` in two's complement, and the BigInt of two words. `high` has
+// the sign.
+function __bigLow(x: __BigInt): number {
+  if (x.__m === null) return x.__n | 0;
+  const p = __bigBits(x, 2);
+  return p[0] | (p[1] << 24);
+}
+function __bigHigh(x: __BigInt): number {
+  if (x.__m === null) return Math.floor(x.__n / 4294967296) | 0;
+  const p = __bigBits(x, 3);
+  return (p[1] >>> 8) | (p[2] << 16);
+}
+function __bigOfWords(low: number, high: number): __BigInt {
+  const l = low >>> 0;
+  if (high >= -2097152 && high < 2097152) return __bigSmall(high * 4294967296 + l);
+  // The absolute value.
+  let a = high, b = l;
+  if (high < 0) {
+    a = l === 0 ? -high : -high - 1;
+    b = l === 0 ? 0 : 4294967296 - l;
+  }
+  return __bigMake([b % 16777216, Math.floor(b / 16777216) + (a % 65536) * 256, Math.floor(a / 65536)], high < 0);
+}
+
 function __bigAnd(a: __BigInt, b: __BigInt): __BigInt { return __bigLogic(a, b, 0); }
 function __bigOr(a: __BigInt, b: __BigInt): __BigInt { return __bigLogic(a, b, 1); }
 function __bigXor(a: __BigInt, b: __BigInt): __BigInt { return __bigLogic(a, b, 2); }

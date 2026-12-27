@@ -944,6 +944,10 @@ class URIError extends Error {
   constructor(message?: string, options?: { cause?: unknown }) { super(message, options); this.name = "URIError"; }
 }
 
+class EvalError extends Error {
+  constructor(message?: string, options?: { cause?: unknown }) { super(message, options); this.name = "EvalError"; }
+}
+
 function __percent(byte: number): string {
   const digits = "0123456789ABCDEF";
   return "%" + digits.charAt(byte >> 4) + digits.charAt(byte & 15);
@@ -1594,14 +1598,23 @@ function __str_toLocaleUpperCase(s: string): string { return __changeCase(s, tru
 function __str_toLocaleLowerCase(s: string): string { return __changeCase(s, false); }
 
 function __changeCase(s: string, upper: boolean): string {
-  const low = upper ? 97 : 65, high = low + 25, by = upper ? -32 : 32;
-  let out = "", from = 0;
-  for (let i = 0; i < s.length; i++) {
-    const c = s.charCodeAt(i);
-    if (c >= 128) return out + s.slice(from, i) + __otherCase(s, i, upper);
-    if (c >= low && c <= high) { out += s.slice(from, i) + String.fromCharCode(c + by); from = i + 1; }
+  const low = upper ? 97 : 65, high = (low + 25) | 0, by = upper ? -32 : 32, u = __units(s), n = s.length | 0;
+  let i = 0;
+  while (i < n) {
+    const c = u[i] & 0xffff;
+    if (c >= low && (c <= high || c >= 128)) break;
+    i = (i + 1) | 0;
   }
-  return from === 0 ? s : out + s.slice(from);
+  if (i === n) return s;
+  const out = __I16(n);
+  __copy(out, 0, u, 0, i);
+  while (i < n) {
+    const c = u[i] & 0xffff;
+    if (c >= 128) return __ofUnits(out).slice(0, i) + __otherCase(s, i, upper);
+    out[i] = c >= low && c <= high ? (c + by) | 0 : c;
+    i = (i + 1) | 0;
+  }
+  return __ofUnits(out);
 }
 
 // From `at` on, by the table of all characters that have another case.
@@ -1624,18 +1637,35 @@ function __cases(upper: boolean): __Cases {
 }
 
 function __otherCase(s: string, at: number, upper: boolean): string {
-  const cases = __cases(upper), from = cases.from, to = cases.to;
-  let out = "";
-  for (let i = at; i < s.length; ) {
-    const c = __str_codePointAt(s, i)!, size = c > 65535 ? 2 : 1;
-    if (c < 128) { out += __changeCase(s.charAt(i), upper); i++; continue; }
+  const cases = __cases(upper), from = cases.from, to = cases.to, low = upper ? 97 : 65, high = (low + 25) | 0, by = upper ? -32 : 32;
+  const u = __units(s), n = s.length | 0, first = at | 0;
+  // No character becomes more than three.
+  const out = __I16((n - first) * 3);
+  let i = first, k = 0;
+  while (i < n) {
+    let c = u[i] & 0xffff;
+    if (c < 128) {
+      out[k] = c >= low && c <= high ? (c + by) | 0 : c;
+      k = (k + 1) | 0;
+      i = (i + 1) | 0;
+      continue;
+    }
+    let size = 1;
+    if ((c & 0xfc00) === 0xd800 && i + 1 < n && (u[(i + 1) | 0] & 0xfc00) === 0xdc00) {
+      size = 2;
+      c = 65536 + ((c & 0x3ff) << 10) + (u[(i + 1) | 0] & 0x3ff);
+    }
     let lo = 0, hi = from.length;
     while (lo < hi) { const mid = (lo + hi) >> 1; if (from[mid] < c) lo = mid + 1; else hi = mid; }
-    if (!upper && c === 0x3A3) out += __finalSigma(s, i) ? "ς" : "σ";
-    else out += lo < from.length && from[lo] === c ? to[lo] : s.slice(i, i + size);
-    i += size;
+    if (lo < from.length && from[lo] === c) {
+      const t = !upper && c === 0x3A3 ? (__finalSigma(s, i) ? "ς" : "σ") : to[lo];
+      for (let j = 0; j < t.length; j++) { out[k] = t.charCodeAt(j); k = (k + 1) | 0; }
+    } else for (let j = 0; j < size; j++) { out[k] = u[(i + j) | 0]; k = (k + 1) | 0; }
+    i = (i + size) | 0;
   }
-  return out;
+  const all = __I16(k);
+  __copy(all, 0, out, 0, k);
+  return __ofUnits(all);
 }
 
 // Whether the sigma at `i` ends a word: a letter before it and none after.
@@ -3184,6 +3214,7 @@ function __keysOf(x: unknown): string[] {
   }
   if (__typeName(x) === "__Record") return __pairs(x).map(p => p[0]);
   //%a if (x instanceof __Typed) x = __ownItems(x);
+  //%1 if (x instanceof __BigTyped) x = __ownItems(x);
   const out: string[] = [], n = __typeName(x) === "RegExp" ? 0 : __size(x), isArray = __kind(x) === 6;
   for (let i = 0; i < n; i++) {
     const key = isArray ? "" + i : __keyAt(x, i);
@@ -3687,6 +3718,7 @@ function __indexed(x: unknown, k: unknown): unknown {
   if (typeof k === "number" && __kind(x) === 6) return k >= 0 && k < __size(x) && Math.floor(k) === k ? __valueAt(x, k) : undefined;
   //%l if (typeof k === "number" && x instanceof __List) { const l = x.__l; return k >= 0 && k < l.length && Math.floor(k) === k ? l[k] : undefined; }
   //%a if (typeof k === "number" && x instanceof __Typed) return k >= 0 && k < x.length && Math.floor(k) === k ? x.__num(k) : undefined;
+  //%1 if (typeof k === "number" && x instanceof __BigTyped) return k >= 0 && k < x.length && Math.floor(k) === k ? x.__big(k) : undefined;
   const key = __keyText(k);
   const v = __property(x, key);
   return v === undefined ? __methodNamed(x, key) : v;
@@ -3723,6 +3755,7 @@ function __restOf(x: unknown, ...names: string[]): unknown {
 function __spreadInto(to: unknown, x: unknown): void {
   if (typeof x === "string") { for (let i = 0; i < x.length; i++) __setNamed(to, "" + i, [x.charAt(i)]); return; }
   //%a if (x instanceof __Typed) { for (let i = 0; i < x.length; i++) __setNamed(to, "" + i, [x.__num(i)]); return; }
+  //%1 if (x instanceof __BigTyped) { for (let i = 0; i < x.length; i++) __setNamed(to, "" + i, [x.__big(i)]); return; }
   if (__kind(x) >= 4) for (const k of __keysOf(x)) __setNamed(to, k, [__property(x, k)]);
 }
 
@@ -3984,6 +4017,84 @@ class __JsonParser {
       if (this.next() !== 34) throw this.unexpected("Expected double-quoted property name");
     }
   }
+
+  // What `reads.rs` calls to read a value of a type. Where the text has
+  // something else, `wrong` leaves for `__jsonAs`.
+  wrong(): void { throw new SyntaxError(""); }
+  aNull(): boolean {
+    if (this.next() !== 110) return false;
+    this.word("null");
+    return true;
+  }
+  aNumber(): number {
+    const c = this.next();
+    if (c !== 45 && (c < 48 || c > 57)) this.wrong();
+    return this.number(c);
+  }
+  aString(): string {
+    if (this.next() !== 34) this.wrong();
+    return this.string();
+  }
+  aBoolean(): boolean {
+    const c = this.next();
+    if (c === 116) { this.word("true"); return true; }
+    if (c !== 102) this.wrong();
+    this.word("false");
+    return false;
+  }
+  // The start of an object, and whether a property follows.
+  open(): boolean {
+    if (this.next() !== 123) this.wrong();
+    this.at++;
+    const c = this.next();
+    if (c === 125) { this.at++; return false; }
+    if (c !== 34) this.wrong();
+    return true;
+  }
+  another(): boolean {
+    const c = this.next();
+    this.at++;
+    if (c === 125) return false;
+    if (c !== 44 || this.next() !== 34) this.wrong();
+    return true;
+  }
+  isKey(name: string): boolean {
+    const to = __jsonKey(this.text, this.at, name);
+    if (to < 0) return false;
+    this.at = to;
+    return true;
+  }
+  // A property that the type does not have. One with an escape in its name
+  // may be one that it has.
+  skip(): void {
+    const from = this.at, key = this.key();
+    if (this.at - from !== key.length + 2 || this.next() !== 58) this.wrong();
+    this.at++;
+    this.value();
+  }
+}
+
+function __jsonArray<T>(p: __JsonParser): T[] {
+  const out: T[] = [];
+  if (p.next() !== 91) p.wrong();
+  p.at++;
+  if (p.next() === 93) { p.at++; return out; }
+  while (true) {
+    out.push(__jsonRead(p) as T);
+    const c = p.next();
+    p.at++;
+    if (c === 93) return out;
+    if (c !== 44) p.wrong();
+  }
+}
+
+function __jsonAs<T>(text: string): T {
+  const p = new __JsonParser(text);
+  try {
+    const v = __jsonRead(p) as T;
+    if (p.next() < 0) return v;
+  } catch { }
+  return __JSON_parse(text) as T;
 }
 
 function __revive(key: string, x: unknown, f: (key: string, value: unknown) => unknown): unknown {
@@ -4075,7 +4186,7 @@ class __JsonWriter {
       for (const k of this.only) if (this.entry(k, __property(x, k), any)) any = true;
     } else if (name === "__Record") {
       for (const p of __pairs(x)) if (this.entry(p[0], p[1], any)) any = true;
-    } else if (name !== "Map" && name !== "Set") {
+    } else if (name !== "Map" && name !== "Set" && name !== "ArrayBuffer") {
       // Of a typed array.
       const items = __ownItems(x), n = items === x ? __size(x) : 0;
       if (items !== x) for (let i = 0; i < __size(items); i++) if (this.entry("" + i, __valueAt(items, i), any)) any = true;
@@ -4796,6 +4907,11 @@ abstract class __Typed extends __Iterable<number> {
   __num(i: number): number { throw new Error("no elements"); }
   __items(): number[] { return []; }
   get buffer(): ArrayBuffer { throw new Error("no buffer"); }
+  //%x get byteOffset(): number { return 0; }
+  // The bytes of an element that is an integer, or 0, and an element with these
+  // bits.
+  //%x __whole(): number { return 0; }
+  //%x __as(v: number): number { return v; }
 }
 
 class __TypedValues extends __Iterator<number> {
@@ -4903,47 +5019,199 @@ class ArrayBuffer {
     return all;
   }
 }
-function __ArrayBuffer_isView(x: unknown): boolean { return x instanceof __Typed || x instanceof DataView; }
+function __ArrayBuffer_isView(x: unknown): boolean {
+  //%1 if (x instanceof __BigTyped) return true;
+  return x instanceof __Typed || x instanceof DataView;
+}
 type ArrayBufferLike = ArrayBuffer;
 type ArrayBufferView = __Typed;
 
 // Any buffer can be shared; this one says that it is.
 class SharedArrayBuffer extends ArrayBuffer {}
 
-function __word(a: Int32Array, i: number): number {
+// What `Atomics` does with elements that no instruction changes: of another size
+// than 4 bytes, or in a view of a buffer that holds elements of another size.
+// `op` is 0 to read, 1 to store, 2 to 6 for `add`, `sub`, `and`, `or` and `xor`,
+// and 7 to store `y` if there is `x`. Gives what was there.
+function __atomically(a: __Typed, i: number, op: number, x: number, y: number): number {
+  const size = a.__whole();
+  if (size === 0) throw new TypeError("[object " + __className(a) + "] is not an integer typed array.");
+  i = Math.trunc(i) || 0;
   if (!(i >= 0 && i < a.length)) throw new RangeError("Invalid atomic access index");
-  if (a.direct !== a.length) throw new TypeError("Atomics needs the first view of the buffer to have elements of 4 bytes");
-  return a.start + Math.trunc(i);
+  const mask = size === 4 ? -1 : size === 2 ? 0xffff : 255, v = x & mask, z = y & mask;
+  __lock(220);
+  const b = a.buffer, p = a.byteOffset + i * size;
+  if (b.kind !== 4) {
+    const old = b.bits(p, size);
+    if (op !== 0) b.setBits(p, size, __changed(op, old, v, z));
+    __unlock(220);
+    return a.__as(old);
+  }
+  __unlock(220);
+  // Other threads can change the word with instructions.
+  const at = p >> 2, shift = (p & 3) * 8;
+  while (true) {
+    const word = __atomic("get", b.b4, at), old = (word >>> shift) & mask;
+    if (op === 0) return a.__as(old);
+    const next = (word & ~(mask << shift)) | ((__changed(op, old, v, z) & mask) << shift);
+    if (__atomic("cmpxchg", b.b4, at, word, next) === word) return a.__as(old);
+  }
 }
-function __Atomics_load(a: Int32Array, i: number): number { const at = __word(a, i); return __atomic("get", a.data, at); }
-function __Atomics_store(a: Int32Array, i: number, x: number): number { const at = __word(a, i); __atomic("set", a.data, at, x); return Math.trunc(x) || 0; }
-function __Atomics_add(a: Int32Array, i: number, x: number): number { const at = __word(a, i); return __atomic("add", a.data, at, x); }
-function __Atomics_sub(a: Int32Array, i: number, x: number): number { const at = __word(a, i); return __atomic("sub", a.data, at, x); }
-function __Atomics_and(a: Int32Array, i: number, x: number): number { const at = __word(a, i); return __atomic("and", a.data, at, x); }
-function __Atomics_or(a: Int32Array, i: number, x: number): number { const at = __word(a, i); return __atomic("or", a.data, at, x); }
-function __Atomics_xor(a: Int32Array, i: number, x: number): number { const at = __word(a, i); return __atomic("xor", a.data, at, x); }
-function __Atomics_exchange(a: Int32Array, i: number, x: number): number { const at = __word(a, i); return __atomic("xchg", a.data, at, x); }
-function __Atomics_compareExchange(a: Int32Array, i: number, old: number, x: number): number { const at = __word(a, i); return __atomic("cmpxchg", a.data, at, old, x); }
+function __changed(op: number, old: number, x: number, y: number): number {
+  if (op === 1) return x;
+  if (op === 2) return (old + x) | 0;
+  if (op === 3) return (old - x) | 0;
+  if (op === 4) return old & x;
+  if (op === 5) return old | x;
+  if (op === 6) return old ^ x;
+  return old === x ? y : old;
+}
+function __word(a: Int32Array, i: number): number {
+  if (a.direct !== a.length) throw new TypeError("Atomics needs a buffer that holds elements of 4 bytes here");
+  if (i >= 0 && i < a.length) return a.start + Math.trunc(i);
+  // NaN and -0.5 are 0.
+  if (a.length === 0 || Math.trunc(i)) throw new RangeError("Invalid atomic access index");
+  return a.start;
+}
+// Calls with what is known to be an `Int32Array` are of those with `_word`. In
+// a program whose buffers all hold words, they call nothing that returns: what
+// is to be kept for after such a call would be stored in each turn of a loop.
+function __Atomics_load_word(a: Int32Array, i: number): number {
+  //%0 const at = __word(a, i); return __atomic("get", a.data, at);
+  const k = i | 0;
+  if (k === i && k >= 0 && k < a.length && a.direct === a.length) return __atomic("get", a.data, (a.start + k) | 0);
+  return __atomically(a, i, 0, 0, 0);
+}
+function __Atomics_load(a: __Typed, i: number): number {
+  return a instanceof Int32Array ? __Atomics_load_word(a, i) : __atomically(a, i, 0, 0, 0);
+}
+function __Atomics_store_word(a: Int32Array, i: number, x: number): number {
+  //%0 const at = __word(a, i); __atomic("set", a.data, at, x); return Math.trunc(x) || 0;
+  const k = i | 0;
+  if (k === i && k >= 0 && k < a.length && a.direct === a.length) __atomic("set", a.data, (a.start + k) | 0, x);
+  else __atomically(a, i, 1, x, 0);
+  return Math.trunc(x) || 0;
+}
+function __Atomics_store(a: __Typed, i: number, x: number): number {
+  if (a instanceof Int32Array) return __Atomics_store_word(a, i, x);
+  __atomically(a, i, 1, x, 0);
+  return Math.trunc(x) || 0;
+}
+function __Atomics_add_word(a: Int32Array, i: number, x: number): number {
+  //%0 const at = __word(a, i); return __atomic("add", a.data, at, x);
+  const k = i | 0;
+  if (k === i && k >= 0 && k < a.length && a.direct === a.length) return __atomic("add", a.data, (a.start + k) | 0, x);
+  return __atomically(a, i, 2, x, 0);
+}
+function __Atomics_add(a: __Typed, i: number, x: number): number {
+  return a instanceof Int32Array ? __Atomics_add_word(a, i, x) : __atomically(a, i, 2, x, 0);
+}
+function __Atomics_sub_word(a: Int32Array, i: number, x: number): number {
+  //%0 const at = __word(a, i); return __atomic("sub", a.data, at, x);
+  const k = i | 0;
+  if (k === i && k >= 0 && k < a.length && a.direct === a.length) return __atomic("sub", a.data, (a.start + k) | 0, x);
+  return __atomically(a, i, 3, x, 0);
+}
+function __Atomics_sub(a: __Typed, i: number, x: number): number {
+  return a instanceof Int32Array ? __Atomics_sub_word(a, i, x) : __atomically(a, i, 3, x, 0);
+}
+function __Atomics_and_word(a: Int32Array, i: number, x: number): number {
+  //%0 const at = __word(a, i); return __atomic("and", a.data, at, x);
+  const k = i | 0;
+  if (k === i && k >= 0 && k < a.length && a.direct === a.length) return __atomic("and", a.data, (a.start + k) | 0, x);
+  return __atomically(a, i, 4, x, 0);
+}
+function __Atomics_and(a: __Typed, i: number, x: number): number {
+  return a instanceof Int32Array ? __Atomics_and_word(a, i, x) : __atomically(a, i, 4, x, 0);
+}
+function __Atomics_or_word(a: Int32Array, i: number, x: number): number {
+  //%0 const at = __word(a, i); return __atomic("or", a.data, at, x);
+  const k = i | 0;
+  if (k === i && k >= 0 && k < a.length && a.direct === a.length) return __atomic("or", a.data, (a.start + k) | 0, x);
+  return __atomically(a, i, 5, x, 0);
+}
+function __Atomics_or(a: __Typed, i: number, x: number): number {
+  return a instanceof Int32Array ? __Atomics_or_word(a, i, x) : __atomically(a, i, 5, x, 0);
+}
+function __Atomics_xor_word(a: Int32Array, i: number, x: number): number {
+  //%0 const at = __word(a, i); return __atomic("xor", a.data, at, x);
+  const k = i | 0;
+  if (k === i && k >= 0 && k < a.length && a.direct === a.length) return __atomic("xor", a.data, (a.start + k) | 0, x);
+  return __atomically(a, i, 6, x, 0);
+}
+function __Atomics_xor(a: __Typed, i: number, x: number): number {
+  return a instanceof Int32Array ? __Atomics_xor_word(a, i, x) : __atomically(a, i, 6, x, 0);
+}
+function __Atomics_exchange_word(a: Int32Array, i: number, x: number): number {
+  //%0 const at = __word(a, i); return __atomic("xchg", a.data, at, x);
+  const k = i | 0;
+  if (k === i && k >= 0 && k < a.length && a.direct === a.length) return __atomic("xchg", a.data, (a.start + k) | 0, x);
+  return __atomically(a, i, 1, x, 0);
+}
+function __Atomics_exchange(a: __Typed, i: number, x: number): number {
+  return a instanceof Int32Array ? __Atomics_exchange_word(a, i, x) : __atomically(a, i, 1, x, 0);
+}
+function __Atomics_compareExchange_word(a: Int32Array, i: number, old: number, x: number): number {
+  //%0 const at = __word(a, i); return __atomic("cmpxchg", a.data, at, old, x);
+  const k = i | 0;
+  if (k === i && k >= 0 && k < a.length && a.direct === a.length) return __atomic("cmpxchg", a.data, (a.start + k) | 0, old, x);
+  return __atomically(a, i, 7, old, x);
+}
+function __Atomics_compareExchange(a: __Typed, i: number, old: number, x: number): number {
+  return a instanceof Int32Array ? __Atomics_compareExchange_word(a, i, old, x) : __atomically(a, i, 7, old, x);
+}
 function __Atomics_isLockFree(size: number): boolean { return size === 1 || size === 2 || size === 4 || size === 8; }
 
 // A thread in `Atomics.wait`, or what `Atomics.waitAsync` waits for.
 class __Sleeper {
-  data: __I32 | null;
+  // The buffer and the byte.
+  of: ArrayBuffer;
   at: number;
+  // What the word is to be, and the next one for a BigInt.
+  low: number = 0;
+  high: number | null = null;
   block: number = __block();
   woken: boolean = false;
   // Of `Atomics.waitAsync`: what to do on the thread of `home`.
   home: __Inbox | null = null;
   job: (() => void) | null = null;
-  constructor(data: __I32 | null, at: number) { this.data = data; this.at = at; }
+  constructor(of: ArrayBuffer, at: number) { this.of = of; this.at = at; }
 }
 const __sharedStateOfWaits: __Sleeper[] = [];
 
-function __Atomics_wait(a: Int32Array, i: number, x: number, ms: number = Infinity): string {
-  const at = __word(a, i);
-  const me = new __Sleeper(a.data, at);
+function __sleeper(a: Int32Array, i: number): __Sleeper {
+  i = Math.trunc(i) || 0;
+  if (!(i >= 0 && i < a.length)) throw new RangeError("Invalid atomic access index");
   __lock(220);
-  if (__atomic("get", a.data, at) !== (x | 0)) { __unlock(220); return "not-equal"; }
+  const of = a.buffer;
+  __unlock(220);
+  return new __Sleeper(of, a.byteOffset + i * 4);
+}
+//%1 function __bigSleeper(a: __BigTyped, i: number): __Sleeper {
+  //%1 i = Math.trunc(i) || 0;
+  //%1 if (!(i >= 0 && i < a.length)) throw new RangeError("Invalid atomic access index");
+  //%1 return new __Sleeper(a.buffer, a.byteOffset + i * 8);
+//%1 }
+// Whether nothing has changed the word, for one that holds the lock.
+function __still(s: __Sleeper): boolean {
+  const w = s.at >> 2, high = s.high;
+  return (s.of.kind === 4 ? __atomic("get", s.of.b4, w) : s.of.word(w)) === s.low && (high === null || s.of.word(w + 1) === high);
+}
+
+function __Atomics_wait(a: Int32Array, i: number, x: number, ms: number = Infinity): string {
+  const me = __sleeper(a, i);
+  me.low = x | 0;
+  return __sleepOn(me, ms);
+}
+//%1 function __Atomics_wait_big(a: __BigTyped, i: number, x: __BigInt, ms: number = Infinity): string {
+  //%1 const me = __bigSleeper(a, i);
+  //%1 me.low = __bigLow(x);
+  //%1 me.high = __bigHigh(x);
+  //%1 return __sleepOn(me, ms);
+//%1 }
+function __sleepOn(me: __Sleeper, ms: number): string {
+  __lock(220);
+  if (!__still(me)) { __unlock(220); return "not-equal"; }
   __store32(me.block + 228, 0);
   __sharedStateOfWaits.push(me);
   __unlock(220);
@@ -4961,8 +5229,17 @@ function __Atomics_wait(a: Int32Array, i: number, x: number, ms: number = Infini
 }
 
 function __Atomics_waitAsync(a: Int32Array, i: number, x: number, ms: number = Infinity): { async: false; value: "not-equal" | "timed-out" } | { async: true; value: Promise<"ok" | "timed-out"> } {
-  const at = __word(a, i);
-  const me = new __Sleeper(a.data, at);
+  const me = __sleeper(a, i);
+  me.low = x | 0;
+  return __sleepAsync(me, ms);
+}
+//%1 function __Atomics_waitAsync_big(a: __BigTyped, i: number, x: __BigInt, ms: number = Infinity): { async: false; value: "not-equal" | "timed-out" } | { async: true; value: Promise<"ok" | "timed-out"> } {
+  //%1 const me = __bigSleeper(a, i);
+  //%1 me.low = __bigLow(x);
+  //%1 me.high = __bigHigh(x);
+  //%1 return __sleepAsync(me, ms);
+//%1 }
+function __sleepAsync(me: __Sleeper, ms: number): { async: false; value: "not-equal" | "timed-out" } | { async: true; value: Promise<"ok" | "timed-out"> } {
   let timer: __Timer | null = null;
   let done: (r: "ok" | "timed-out") => void = (r) => {};
   const value = new Promise<"ok" | "timed-out">((resolve) => { done = resolve; });
@@ -4973,7 +5250,7 @@ function __Atomics_waitAsync(a: Int32Array, i: number, x: number, ms: number = I
     done("ok");
   };
   __lock(220);
-  const equal = __atomic("get", a.data, at) === (x | 0), now = ms <= 0;
+  const equal = __still(me), now = ms <= 0;
   if (equal && !now) __sharedStateOfWaits.push(me);
   __unlock(220);
   if (!equal) return { async: false, value: "not-equal" };
@@ -4996,13 +5273,15 @@ function __Atomics_waitAsync(a: Int32Array, i: number, x: number, ms: number = I
   return { async: true, value };
 }
 
-function __Atomics_notify(a: Int32Array, i: number, count: number = Infinity): number {
-  const at = __word(a, i), all = __sharedStateOfWaits;
+function __Atomics_notify(a: Int32Array, i: number, count: number = Infinity): number { return __wakeUp(__sleeper(a, i), count); }
+//%1 function __Atomics_notify_big(a: __BigTyped, i: number, count: number = Infinity): number { return __wakeUp(__bigSleeper(a, i), count); }
+function __wakeUp(me: __Sleeper, count: number): number {
+  const all = __sharedStateOfWaits;
   let n = 0;
   __lock(220);
   for (let k = 0; k < all.length && n < count;) {
     const s = all[k];
-    if (s.at !== at || s.data !== a.data) { k++; continue; }
+    if (s.at !== me.at || s.of !== me.of) { k++; continue; }
     all.splice(k, 1);
     s.woken = true;
     if (s.home !== null && s.job !== null) s.home.post(s.job);
@@ -5063,6 +5342,20 @@ class DataView {
     const p = this.place(at, 8), x = this.read4(p, little), y = this.read4(p + 4, little);
     return little ? __fromBits(y, x) : __fromBits(x, y);
   }
+  //%n getBigInt64(at: number, little: boolean = false): __BigInt {
+    //%n const p = this.place(at, 8), x = this.read4(p, little), y = this.read4(p + 4, little);
+    //%n return little ? __bigOfWords(x, y | 0) : __bigOfWords(y, x | 0);
+  //%n }
+  //%n getBigUint64(at: number, little: boolean = false): __BigInt {
+    //%n const p = this.place(at, 8), x = this.read4(p, little), y = this.read4(p + 4, little);
+    //%n return little ? __bigOfWords(x, y >>> 0) : __bigOfWords(y, x >>> 0);
+  //%n }
+  //%n setBigInt64(at: number, v: __BigInt, little: boolean = false): void {
+    //%n const p = this.place(at, 8), hi = __bigHigh(v), lo = __bigLow(v);
+    //%n this.write4(p, little ? lo : hi, little);
+    //%n this.write4(p + 4, little ? hi : lo, little);
+  //%n }
+  //%n setBigUint64(at: number, v: __BigInt, little: boolean = false): void { this.setBigInt64(at, v, little); }
   setUint8(at: number, v: number): void { this.buffer.setByte(this.place(at, 1), v | 0); }
   setInt8(at: number, v: number): void { this.buffer.setByte(this.place(at, 1), v | 0); }
   setUint16(at: number, v: number, little: boolean = false): void { this.write2(this.place(at, 2), v | 0, little); }
@@ -7055,7 +7348,8 @@ function __copyAll(x: unknown, made: __Copies): unknown {
     if (name === "MessagePort") throw new DOMException("Object that needs transfer was found in message but not listed in transferList", "DataCloneError");
     if (name === "Promise" || name === "WeakMap" || name === "WeakSet") __notCloned("#<" + name + ">");
     // Views of shared memory stay views of it.
-    const of = x instanceof __Typed ? __fieldOf(x, "made") : undefined;
+    let of = x instanceof __Typed ? __fieldOf(x, "made") : undefined;
+    //%1 if (x instanceof __BigTyped) of = __fieldOf(x, "made");
     if (of === null) {
       // Nothing else has its elements.
       const out = __copyOf(x);

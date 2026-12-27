@@ -12,7 +12,7 @@ use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 use super::strip;
 
 const CLASSES: &str = "Function Object Array Number String Boolean Symbol Date Promise RegExp Error TypeError RangeError SyntaxError ReferenceError EvalError URIError Map Set WeakMap WeakSet \
-    WeakRef FinalizationRegistry Proxy ArrayBuffer DataView Int8Array Uint8Array Uint8ClampedArray Int16Array Uint16Array Int32Array Uint32Array Float32Array Float64Array BigInt \
+    WeakRef FinalizationRegistry Proxy ArrayBuffer DataView Int8Array Uint8Array Uint8ClampedArray Int16Array Uint16Array Int32Array Uint32Array Float32Array Float64Array BigInt64Array BigUint64Array BigInt \
     TextEncoder TextDecoder URL URLSearchParams Buffer";
 const FUNCTIONS: &str = "setTimeout setInterval setImmediate clearTimeout clearInterval clearImmediate queueMicrotask structuredClone parseInt parseFloat isNaN isFinite \
     encodeURIComponent decodeURIComponent encodeURI decodeURI escape unescape atob btoa";
@@ -359,4 +359,9 @@ impl VisitMut for Known<'_> {
             *s = ast::Stmt::Block(ast::BlockStmt { span, stmts: vec![decl, std::mem::replace(s, *nothing())], ..Default::default() });
         }
     }
+}
+
+/// Whether the language has a function or class with this name.
+pub(super) fn is_function(name: &str) -> bool {
+    CLASSES.split_whitespace().chain(FUNCTIONS.split_whitespace()).any(|n| n == name)
 }

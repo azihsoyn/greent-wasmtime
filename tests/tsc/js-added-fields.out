@@ -1,0 +1,8 @@
+A { a: 1 } [ 'b' ]
+[
+  B { b: 1, range: [ 1, 2 ], loc: { line: 1 } },
+  A { a: 1, range: [ 1, 2 ], loc: { line: 1 } }
+] [ 1, 2 ] true [{"b":1,"range":[1,2],"loc":{"line":1}},{"a":1,"range":[1,2],"loc":{"line":1}}]
+Map(1) { 'k' => A { a: 1, tag: 5 } } false
+Below { x: 1, mark: 1 } Base { x: 1, mark: 's' } undefined 3
+Line 1 4

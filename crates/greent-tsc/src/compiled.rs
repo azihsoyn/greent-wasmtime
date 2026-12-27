@@ -622,6 +622,38 @@ fn without_effect(s: &ast::Stmt) -> bool {
     super::is_member(&c.callee, "Object", "setPrototypeOf") && matches!(&c.args[..], [a, b] if this(&a.expr) && of_class(open(&b.expr)))
 }
 
+/// `Error.captureStackTrace(o)` stores a stack in what is no error; an error
+/// has its own.
+struct Captured;
+
+impl VisitMut for Captured {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        e.visit_mut_children_with(self);
+        let ast::Expr::Call(c) = &*e else { return };
+        if !super::is_member(&c.callee, "Error", "captureStackTrace") {
+            return;
+        }
+        let Some(ast::ExprOrSpread { spread: None, expr: of }) = c.args.first() else { return };
+        // A constructor's own call changes nothing: see `without_effect`.
+        if !matches!(&**of, ast::Expr::Ident(i) if &*i.sym != "_this") {
+            return;
+        }
+        let (span, of) = (c.span, of.clone());
+        let name = |n: &str| Box::new(ast::Expr::Ident(ast::Ident::new_no_ctxt(n.into(), span)));
+        let stack = |obj| ast::MemberExpr { span, obj, prop: ast::MemberProp::Ident(ast::IdentName::new("stack".into(), span)) };
+        let new = ast::Expr::New(ast::NewExpr { span, callee: name("Error"), args: Some(Vec::new()), ..Default::default() });
+        let store = ast::Expr::Assign(ast::AssignExpr {
+            span,
+            op: ast::AssignOp::Assign,
+            left: ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(stack(of.clone()))),
+            right: Box::new(ast::Expr::Member(stack(Box::new(new)))),
+        });
+        let store = Box::new(ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(store) }));
+        let is = Box::new(ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::InstanceOf, left: of, right: name("Error") }));
+        *e = ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::LogicalOr, left: is, right: store });
+    }
+}
+
 /// `createErrorClass((_super) => function E(a) { _super(this); ... })`, of
 /// `rxjs`, as `class E extends Error { constructor(a) { super(); ... } }`.
 fn error_class(e: &ast::Expr) -> Option<ast::Expr> {
@@ -1066,6 +1098,7 @@ fn errors(m: &ast::Module) -> HashSet<String> {
 
 pub(super) fn rewrite(m: &mut ast::Module) {
     inherits(m);
+    m.visit_mut_with(&mut Captured);
     let babel = babel(m);
     let assigned = super::captures::assigned(m);
     m.visit_mut_with(&mut Plain { assigned, errors: errors(m) });

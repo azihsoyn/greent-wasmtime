@@ -190,6 +190,11 @@ impl<'a> Compiler<'a> {
         if ann.is_none() && matches!(strip(e), ast::Expr::Member(_)) {
             return self.expr_missing(func, e, missing);
         }
+        if let Some(want) = ann {
+            if let Some(ty) = self.typed_json(func, e, want)? {
+                return Ok(ty);
+            }
+        }
         let any = ann.is_some_and(|t| self.is_unknown(t));
         let loose = std::mem::replace(&mut self.loose, any);
         let r = self.expr_hint(func, e, ann);
@@ -402,7 +407,7 @@ impl<'a> Compiler<'a> {
             for p in &o.props {
                 if let ast::PropOrSpread::Spread(s) = p {
                     let ty = self.type_aside(func, &s.expr)?;
-                    is |= self.record_value(ty).is_some() || self.is_unknown(ty) || self.is_typed(ty) || self.several(ty);
+                    is |= self.record_value(ty).is_some() || self.is_unknown(ty) || self.has_elements(ty) || self.several(ty);
                 }
             }
         }
@@ -417,7 +422,7 @@ impl<'a> Compiler<'a> {
                     match (self.record_value(ty), ty) {
                         (Some(v), _) => v,
                         (_, t) if self.is_unknown(t) => t,
-                        (_, t) if self.is_typed(t) || self.several(t) => self.unknown(),
+                        (_, t) if self.has_elements(t) || self.several(t) => self.unknown(),
                         (None, Ty::Obj(c)) => {
                             types.extend(self.classes[c].fields.iter().map(|f| f.1));
                             continue;
@@ -473,7 +478,7 @@ impl<'a> Compiler<'a> {
                         continue;
                     }
                     let fields = matches!(got, Ty::Obj(g) if !self.classes[g].fields.iter().any(|f| self.takes_undefined(f.1)));
-                    if self.is_unknown(got) || (any && (!fields || self.is_typed(got))) {
+                    if self.is_unknown(got) || (any && (!fields || self.has_elements(got))) {
                         if !any {
                             // As a record of what this one holds.
                             self.expr(func, &ident(&from, span))?;
@@ -491,7 +496,7 @@ impl<'a> Compiler<'a> {
                     }
                     let Ty::Obj(g) = got else { return self.err(span, format!("{} cannot be spread into a record yet", self.tn(got))) };
                     for (f, t) in self.classes[g].fields.clone() {
-                        if (f.starts_with("__") || self.marked(g, &f)) && self.hidden(g, &f) {
+                        if (f.starts_with("__") || self.marked(g, &f) || self.inner(g, &f)) && self.hidden(g, &f) {
                             continue;
                         }
                         if self.takes_undefined(t) {
@@ -582,6 +587,23 @@ impl<'a> Compiler<'a> {
         false
     }
 
+    /// Whether field `name` of class `c` is how a class of the library works:
+    /// in JavaScript, regular expressions, promises, iterators and the like
+    /// have no properties of their own.
+    pub(super) fn inner(&self, c: usize, name: &str) -> bool {
+        if matches!(name, "__map" | "__set" | "__list" | "__url") {
+            return true;
+        }
+        let mut of = c;
+        while let Some(p) = self.classes[of].parent.filter(|&p| self.field(p, name).is_some()) {
+            of = p;
+        }
+        // By a field that no class of a program with the name would have.
+        let is = |class: &str, field: &str| self.classes[of].name.split("__c").next() == Some(class) && self.field(of, field).is_some();
+        let iterator = std::iter::successors(Some(of), |&c| self.classes[c].parent).any(|c| self.classes[c].name.starts_with("__Iterator"));
+        iterator || is("RegExp", "pattern") || is("__Awaited", "waits") || is("Promise", "waits")
+    }
+
     /// Whether field `name` of class `c` is one that an error has and does not
     /// list. A class that stores a `name` itself has it listed. So are the
     /// marked ones.
@@ -593,7 +615,7 @@ impl<'a> Compiler<'a> {
         if name == super::grown::MORE {
             return true;
         }
-        if self.marked(c, name) {
+        if self.marked(c, name) || self.inner(c, name) {
             return true;
         }
         if !matches!(name, "name" | "message" | "cause") {
@@ -632,7 +654,7 @@ impl<'a> Compiler<'a> {
     pub(super) fn always_has(&self, ty: Ty, name: &str) -> Option<bool> {
         let Ty::Obj(c) = ty else { return None };
         // The elements of a typed array have their indexes as names.
-        if self.record_value(ty).is_some() || self.open(c) || (self.is_typed(ty) && name.starts_with(|x: char| x.is_ascii_digit())) {
+        if self.record_value(ty).is_some() || self.open(c) || (self.has_elements(ty) && name.starts_with(|x: char| x.is_ascii_digit())) {
             return None;
         }
         if let Some((_, t)) = self.field(c, name) {
@@ -736,7 +758,7 @@ impl<'a> Compiler<'a> {
             return self.library_call(func, c.span, &format!("__{what}OfText"), ty, Vec::new(), None).map(Some);
         }
         // The items of a typed array are not its fields.
-        let typed = self.is_typed(ty);
+        let typed = self.has_elements(ty);
         if what == "keys" && (typed || !self.plain_keys(ty)) {
             return self.library_call(func, c.span, if self.is_unknown(ty) { "__namesOf" } else { "__keysOf" }, ty, Vec::new(), None).map(Some);
         }

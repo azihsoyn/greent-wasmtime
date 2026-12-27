@@ -569,6 +569,8 @@ const HASHES: &str = r#"
   (i32.and (i32.wrap_i64 (i64.xor (local.get $b) (i64.shr_u (local.get $b) (i64.const 29)))) (i32.const 0x3FFFFFFF)))
 (func $hash_str (param $s (ref null $S)) (result i32)
   (local $u (ref null $U)) (local $i i32) (local $n i32) (local $h i32)
+  (if (ref.test (ref i31) (struct.get $S 2 (local.get $s)))
+    (then (return (i31.get_u (ref.cast (ref i31) (struct.get $S 2 (local.get $s)))))))
   (local.set $n (struct.get $S 0 (local.get $s)))
   (local.set $u (call $str_flat (local.get $s)))
   (block (loop
@@ -577,7 +579,10 @@ const HASHES: &str = r#"
     (local.set $i (i32.add (local.get $i) (i32.const 1)))
     (br 0)))
   (local.set $h (i32.mul (i32.xor (local.get $h) (i32.shr_u (local.get $h) (i32.const 15))) (i32.const 0x9E3779B1)))
-  (i32.shr_u (local.get $h) (i32.const 2)))
+  (local.set $h (i32.shr_u (local.get $h) (i32.const 2)))
+  ;; With threads the parts stay, as another thread may be reading them.
+  (if (ref.is_null (struct.get $S 2 (local.get $s))) (then (struct.set $S 2 (local.get $s) (ref.i31 (local.get $h)))))
+  (local.get $h))
 "#;
 
 /// How a new number is kept: by one thread, and by the first of several. The

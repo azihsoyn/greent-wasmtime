@@ -48,6 +48,16 @@ const CONSOLE: [&str; 5] = ["log", "info", "debug", "warn", "error"];
 /// The classes that can be values (`class_values.rs`).
 const CLASSES: [&str; 17] = ["String", "Number", "Boolean", "Object", "Array", "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "Map", "Set", "WeakMap", "WeakSet", "Date", "RegExp", "Promise"];
 
+/// The name that JavaScript gives the function in such a variable.
+pub(super) fn shown(name: &str) -> String {
+    let Some(own) = name.strip_prefix("$$") else { return name.into() };
+    match own.split_once('_') {
+        Some((of, method)) if STATICS.iter().any(|s| s.0 == of && s.1 == method) => method.into(),
+        _ if super::known::is_function(own) => own.into(),
+        _ => name.into(),
+    }
+}
+
 fn value(name: &str) -> String {
     format!("$${name}")
 }

@@ -1,0 +1,7 @@
+function max() { [native code] } max function parseInt() { [native code] } function isNaN() { [native code] } [ 'keys' ]
+string
+TypeError: m string
+X: a
+EvalError true true x
+URIError true
+$$x

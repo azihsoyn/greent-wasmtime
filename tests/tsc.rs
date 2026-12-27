@@ -1709,3 +1709,82 @@ fn intl_parts_match_node() {
 fn commonjs_namespaces_match_node() {
     run_file("commonjs/namespaces/main", "js");
 }
+
+/// Files that webpack has joined into one, and what JSON shows of the values
+/// of the language.
+#[test]
+fn commonjs_bundles_match_node() {
+    run_file("commonjs/bundle/main", "js");
+}
+
+/// Properties that are stored in objects whose classes do not have them.
+#[test]
+fn js_added_fields_match_node() {
+    run_file("js-added-fields", "js");
+}
+
+/// `Atomics` on typed arrays other than `Int32Array`.
+#[test]
+fn atomics_kinds_match_node() {
+    run("atomics-kinds");
+}
+
+/// The same between threads.
+#[test]
+fn atomics_kinds_between_threads() {
+    run("atomics-kinds-threads");
+}
+
+/// `BigInt64Array`, `BigUint64Array` and the BigInts of `DataView`.
+#[test]
+fn big_arrays_match_node() {
+    run("big-arrays");
+}
+
+/// The same in JavaScript.
+#[test]
+fn js_big_arrays_match_node() {
+    run_file("js-big-arrays", "js");
+}
+
+/// `Atomics` on a `BigInt64Array` between threads.
+#[test]
+fn big_arrays_between_threads() {
+    run("big-arrays-threads");
+}
+
+/// Names of functions of the language, `Error.captureStackTrace` and `EvalError`.
+#[test]
+fn js_gaps_9_match_node() {
+    run_file("js-gaps-9", "js");
+}
+
+/// `toUpperCase` and `toLowerCase`, also of characters that become several.
+#[test]
+fn change_case_matches_node() {
+    run("change-case");
+}
+
+/// Strings as keys, of which a joined one keeps its hash.
+#[test]
+fn string_hashes_match_node() {
+    run("string-hashes");
+}
+
+/// Threads that join, hash and compare the same strings at the same time.
+#[test]
+fn string_hashes_between_threads() {
+    run("string-hashes-threads");
+}
+
+/// `JSON.parse(s) as T`, which reads the type from the text at once.
+#[test]
+fn json_typed_matches_node() {
+    run("json-typed");
+}
+
+/// The text of numbers of all sizes, as strings and in JSON.
+#[test]
+fn number_text_matches_node() {
+    run("number-text");
+}

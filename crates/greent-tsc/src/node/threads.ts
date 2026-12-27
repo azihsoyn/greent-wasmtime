@@ -18,6 +18,12 @@ export class Mutex {
     if (__cas0(state) === 0) return;
     __here();
     while (true) {
+      // Most holders are done in less time than it takes to sleep and to be
+      // woken. Reads leave the word with the holder's core.
+      for (let i = 0; i < 40; i = (i + 1) | 0) {
+        if (__atomic("get", state, 0) === 0 && __cas0(state) === 0) return;
+        for (let j = 0; j < 16; j = (j + 1) | 0) { }
+      }
       const seen = __seen(at);
       if (__swap0(state, 2) === 0) return;
       __park(at, seen);

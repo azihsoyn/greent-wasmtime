@@ -1,0 +1,7 @@
+3n 7n
+{ t: BigUint64Array(2) [ 0n, 13835058055282163712n ] } ["0","13835058055282163712"]
+BigInt64Array(2) [ 0n, 5n ] [ 2n ] Uint8Array(2) [ 0, 7 ]
+TypeError Cannot convert 5 to a BigInt
+TypeError Cannot convert 5 to a BigInt
+undefined 0n -1n 2 { value: 0, done: false }
+function function

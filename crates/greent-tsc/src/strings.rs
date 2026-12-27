@@ -52,10 +52,13 @@ pub(super) fn assigns(code: &str, name: &str) -> bool {
 }
 
 impl Compiler<'_> {
-    /// The string types, inside the module's recursive group.
+    /// The string types, inside the module's recursive group. A string has
+    /// its length, its units, and before these are joined its two parts. A
+    /// joined one has its hash in the place of the first part, once it is
+    /// known (`hash_str`).
     pub(super) fn string_types() -> &'static str {
         "(type $U (array (mut i16)))
-(type $S (struct (field i32) (field (mut (ref null $U))) (field (mut (ref null $S))) (field (mut (ref null $S)))))
+(type $S (struct (field i32) (field (mut (ref null $U))) (field (mut eqref)) (field (mut (ref null $S)))))
 (type $SS (array (mut (ref null $S))))
 "
     }
@@ -656,16 +659,23 @@ impl ExprSpan for ast::ExprOrSpread {
 }
 
 const RUNTIME: &str = r#"
-;; The code units of $s, flattening it first: a walk with a stack of its own,
-;; so ropes of any depth flatten, filling from the end.
+;; The code units of $s. Only the test is here, so that callers which inline
+;; this stay small.
 (func $str_flat (param $s (ref null $S)) (result (ref $U))
-  (local $out (ref null $U)) (local $f (ref null $U)) (local $stack (ref null $SS))
-  (local $big (ref null $SS)) (local $sp i32) (local $pos i32) (local $t (ref null $S))
-  (local $r (ref null $S)) (local $n i32)
   block $done (result (ref $U))
     local.get $s
     struct.get $S 1
     br_on_non_null $done
+    local.get $s
+    call $str_flatten
+  end)
+
+;; Flattens $s: a walk with a stack of its own, so ropes of any depth flatten,
+;; filling from the end.
+(func $str_flatten (param $s (ref null $S)) (result (ref $U))
+  (local $out (ref null $U)) (local $f (ref null $U)) (local $stack (ref null $SS))
+  (local $big (ref null $SS)) (local $sp i32) (local $pos i32) (local $t (ref null $S))
+  (local $r (ref null $S)) (local $n i32)
     local.get $s
     struct.get $S 0
     local.tee $pos
@@ -719,6 +729,7 @@ const RUNTIME: &str = r#"
             local.get $sp
             local.get $t
             struct.get $S 2
+            ref.cast (ref null $S)
             array.set $SS
             local.get $sp
             i32.const 1
@@ -741,6 +752,7 @@ const RUNTIME: &str = r#"
           array.copy $U $U
           local.get $t
           struct.get $S 2
+          ref.cast (ref null $S)
           local.set $t
           br $walk
         end
@@ -778,8 +790,7 @@ const RUNTIME: &str = r#"
     ref.null none
     struct.set $S 3
     local.get $out
-    ref.as_non_null
-  end)
+    ref.as_non_null)
 
 (func $str_cat (param $a (ref null $S)) (param $b (ref null $S)) (result (ref null $S))
   (local $la i32) (local $lb i32) (local $n i32) (local $u (ref null $U))
@@ -842,55 +853,26 @@ const RUNTIME: &str = r#"
   struct.new $S)
 
 (func $str_eq (param $a (ref null $S)) (param $b (ref null $S)) (result i32)
-  (local $n i32) (local $x (ref null $U)) (local $y (ref null $U)) (local $i i32)
-  local.get $a
-  local.get $b
-  ref.eq
-  if
-    i32.const 1
-    return
-  end
-  local.get $a
-  struct.get $S 0
-  local.tee $n
-  local.get $b
-  struct.get $S 0
-  i32.ne
-  if
-    i32.const 0
-    return
-  end
-  local.get $a
-  call $str_flat
-  local.set $x
-  local.get $b
-  call $str_flat
-  local.set $y
-  block $diff
+  (local $n i32) (local $x (ref $U)) (local $y (ref $U)) (local $i i32)
+  (if (ref.eq (local.get $a) (local.get $b)) (then (return (i32.const 1))))
+  (local.set $n (struct.get $S 0 (local.get $a)))
+  (if (i32.ne (local.get $n) (struct.get $S 0 (local.get $b))) (then (return (i32.const 0))))
+  ;; No reference is kept over a call here: it would be read from the stack
+  ;; again for each unit.
+  block $rope
+    (local.set $x (br_on_null $rope (struct.get $S 1 (local.get $a))))
+    (local.set $y (br_on_null $rope (struct.get $S 1 (local.get $b))))
     loop $l
-      local.get $i
-      local.get $n
-      i32.ge_u
-      if
-        i32.const 1
-        return
-      end
-      local.get $x
-      local.get $i
-      array.get_u $U
-      local.get $y
-      local.get $i
-      array.get_u $U
-      i32.ne
-      br_if $diff
-      local.get $i
-      i32.const 1
-      i32.add
-      local.set $i
+      (if (i32.ge_u (local.get $i) (local.get $n)) (then (return (i32.const 1))))
+      (if (i32.ne (array.get_u $U (local.get $x) (local.get $i)) (array.get_u $U (local.get $y) (local.get $i)))
+        (then (return (i32.const 0))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
       br $l
     end
   end
-  i32.const 0)
+  (drop (call $str_flat (local.get $a)))
+  (drop (call $str_flat (local.get $b)))
+  (call $str_eq (local.get $a) (local.get $b)))
 
 (func $str_code (param $s (ref null $S)) (param $i i32) (result f64)
   local.get $i
