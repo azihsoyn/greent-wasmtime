@@ -61,6 +61,14 @@ jobs:
           ls -l "$T/b-lto"
           (cd guests/http-spin && cargo build --release --locked --target wasm32-wasip2 --target-dir "$T/spin")
           cp "$T/spin/wasm32-wasip2/release/http-spin.wasm" "$T/spin.wasm"
+          # Wasmtime's own release profile, from the commit greent is based on.
+          git init -q "$T/upstream"
+          cd "$T/upstream"
+          git fetch -q --depth 1 https://github.com/bytecodealliance/wasmtime 03f524e4af2dbef7315d03b09c00793787318bd2
+          git checkout -q FETCH_HEAD
+          git submodule update --init --depth 1
+          cargo build --profile fastest-runtime --locked
+          cp target/fastest-runtime/wasmtime "$T/b-wasmtime"
           cd "$GITHUB_WORKSPACE/greent"
           sudo apt-get install -y -q wrk > /dev/null
           rustc -O --target wasm32-wasip1-threads ../exp/mem/threads.rs -o "$RUNNER_TEMP/threads.wasm"
@@ -71,7 +79,7 @@ jobs:
         shell: bash
         run: |
           T="$RUNNER_TEMP"
-          ROUNDS=5 python3 exp/mem/serve.py "$T/spin.wasm" "off=$T/b-lto serve" "each=env PROMPT_MODE=1 $T/b-lto serve" "alone=env PROMPT_MODE=2 $T/b-lto serve" "few=env PROMPT_MODE=3 $T/b-lto serve" | tee -a "$GITHUB_STEP_SUMMARY"
+          ROUNDS=5 python3 exp/mem/serve.py "$T/spin.wasm" "off=$T/b-lto serve" "on=env WORKER_IO=1 $T/b-lto serve" "wasmtime=$T/b-wasmtime serve -Scli" | tee -a "$GITHUB_STEP_SUMMARY"
 
   probe:
     if: inputs.mode == 'profile'

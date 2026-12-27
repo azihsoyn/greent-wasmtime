@@ -1,204 +1,382 @@
 diff --git a/src/executor.rs b/src/executor.rs
-index efd83df7..e0b49394 100644
+index 6970fe28..d50bb1e3 100644
 --- a/src/executor.rs
 +++ b/src/executor.rs
-@@ -214,6 +214,14 @@ struct Shared {
-     /// (`Executor::defer_wakes`), and whether one did since the last tick.
-     lazy_wake: AtomicBool,
-     deferred: AtomicBool,
-+    /// When each worker started the preempted task it polls, in ns since
-+    /// `epoch`; 0 while it polls another task or none.
-+    batch_since: Vec<AtomicU64>,
-+    /// A preempted task runs at least this long (ns) before a task that a
-+    /// thread outside the workers wakes stops it; `u64::MAX` for never.
-+    prompt_after: AtomicU64,
-+    mode: u32,
-+    epoch: Instant,
+@@ -221,6 +221,57 @@ struct Shared {
+     /// thread outside the workers wakes stops it; `u64::MAX` for never.
+     prompt_after: AtomicU64,
+     epoch: Instant,
++    io: std::sync::OnceLock<Io>,
++}
++
++/// Runs a future on the calling thread and handles I/O while it is pending.
++pub type BlockOn = Box<dyn Fn(Pin<&mut dyn Future<Output = ()>>) + Send + Sync>;
++
++/// Who waits for I/O (`Executor::drive_io`): one idle worker, which then runs
++/// the task it woke itself, or the `greent-io` thread while workers are busy.
++struct Io {
++    block_on: BlockOn,
++    held: AtomicBool,
++    /// The worker that waits, plus 1; 0 for none.
++    worker: AtomicUsize,
++    /// Wakes the future the waiting thread blocks on.
++    waker: Mutex<Option<Waker>>,
++    /// The thread should take over / give up.
++    want: AtomicBool,
++    give_up: AtomicBool,
++    thread: std::sync::OnceLock<Thread>,
++    releases: AtomicU64,
++    seen: AtomicU64,
++}
++
++impl Io {
++    fn wake(&self) {
++        let waker = self.waker.lock().unwrap().take();
++        if let Some(w) = waker {
++            w.wake();
++        }
++    }
++
++    /// Handles I/O until `done`; `wake` has it checked again.
++    fn drive(&self, done: impl Fn() -> bool) {
++        let fut = std::pin::pin!(std::future::poll_fn(|cx| {
++            *self.waker.lock().unwrap() = Some(cx.waker().clone());
++            if done() { Poll::Ready(()) } else { Poll::Pending }
++        }));
++        (self.block_on)(fut);
++    }
++
++    fn release(&self) {
++        self.releases.fetch_add(1, Ordering::Relaxed);
++        self.held.store(false, Ordering::SeqCst);
++    }
++
++    fn call_thread(&self) {
++        self.want.store(true, Ordering::Release);
++        if let Some(t) = self.thread.get() {
++            t.unpark();
++        }
++    }
  }
  
- /// Returns the dead part of a guest stack to the OS: (lo, sp) -> bytes.
-@@ -251,12 +259,52 @@ impl Shared {
-             }
-             None => Some(task),
-         };
-+        // With a queue of woken tasks already, stopping a task for each only
-+        // makes the stopped ones wait longer.
-+        let mode = self.mode;
-+        let alone = local.is_some()
-+            && mode != 0
-+            && (mode == 1 || self.injector.is_empty())
-+            && (mode != 3 || self.preempted.len() <= 4 * self.stealers.len());
-         if let Some(task) = local {
-             self.injector.push(task);
+ /// With more preempted tasks than this per worker waiting, a wake stops none.
+@@ -239,6 +290,12 @@ impl Shared {
+                 if let Some(prev) = prev {
+                     ctx.local.push(prev);
+                 }
++                // Woken by the I/O this idle worker waits for: it runs the task.
++                if ctx.driving.get() && !had_prev && !ctx.got.get() {
++                    ctx.got.set(true);
++                    self.io.get().expect("the worker waits for I/O").wake();
++                    return;
++                }
+                 // Only a wake that would happen is worth deferring: with every
+                 // worker busy, or one spinning, the old path costs nothing.
+                 if self.lazy_wake.load(Ordering::Relaxed)
+@@ -278,6 +335,12 @@ impl Shared {
+         if alone {
+             self.preempt_batch();
          }
-         // Even for runnext: the waker may keep running, and then a woken
-         // spinner steals the task (Go's `ready` calls `wakep` the same way).
-         self.wake_one();
-+        #[cfg(unix)]
-+        if alone {
-+            self.preempt_batch();
++        // The next idle worker waits for I/O itself.
++        if IO_THREAD.with(|t| t.get()) && self.idle.busy() <= 1 {
++            let io = self.io.get().expect("the I/O thread runs");
++            io.give_up.store(true, Ordering::Release);
++            io.wake();
 +        }
-+    }
-+
-+    /// With every worker busy, stops the task that has run longest of those
-+    /// that used up a time slice before, so its worker takes the new one now
-+    /// instead of at the next tick.
-+    #[cfg(unix)]
-+    fn preempt_batch(&self) {
-+        let after = self.prompt_after.load(Ordering::Relaxed);
-+        if after == u64::MAX || !self.idle.all_busy() {
-+            return;
-+        }
-+        let Some(id) = self.take_batch(self.epoch.elapsed().as_nanos() as u64, after) else { return };
-+        let thread = self.threads[id].load(Ordering::Relaxed);
-+        if thread != 0 && self.polling[id].load(Ordering::Relaxed) {
-+            crate::preempt::signal(thread as libc::pthread_t);
-+        }
-+    }
-+
-+    /// The worker whose preempted task has run longest, if for `after` ns at
-+    /// `now`. Each run of a task is returned once: the next wake stops another.
-+    #[cfg(unix)]
-+    fn take_batch(&self, now: u64, after: u64) -> Option<usize> {
-+        let (since, id) = (0..self.batch_since.len())
-+            .map(|id| (self.batch_since[id].load(Ordering::Relaxed), id))
-+            .filter(|(since, _)| *since != 0)
-+            .min()?;
-+        let won = now.saturating_sub(since) >= after
-+            && self.batch_since[id].compare_exchange(since, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok();
-+        won.then_some(id)
      }
  
-     /// Wakes a sleeper as the new spinner, unless someone is already spinning.
-@@ -771,6 +819,10 @@ impl Executor {
-             live_workers: AtomicUsize::new(0),
-             lazy_wake: AtomicBool::new(false),
-             deferred: AtomicBool::new(false),
-+            batch_since: (0..workers).map(|_| AtomicU64::new(0)).collect(),
-+            prompt_after: AtomicU64::new(u64::MAX),
-+            epoch: Instant::now(),
-+            mode: std::env::var("PROMPT_MODE").map_or(0, |v| v.parse().unwrap()),
+     /// With every worker busy, stops the task that has run longest of those
+@@ -334,6 +397,9 @@ struct WorkerCtx {
+     id: usize,
+     exec: Arc<Shared>,
+     local: Worker<Arc<Task>>,
++    /// This worker waits for I/O, and has queued a task for itself since.
++    driving: Cell<bool>,
++    got: Cell<bool>,
+     /// The task that asked (`yield_to_global`) to be requeued on the global queue.
+     requeue_global: Cell<*const Task>,
+     /// The task whose poll is on this worker's stack (it owns the resumer frame
+@@ -427,6 +493,7 @@ const DEFER_LIMIT: Duration = Duration::from_micros(5);
+ const EAGER_WAKES: u32 = 64;
+ 
+ thread_local! {
++    static IO_THREAD: Cell<bool> = const { Cell::new(false) };
+     /// This worker's context; set once when the worker starts and never freed
+     /// while the thread runs. A raw pointer: no RefCell/Rc work on hot paths.
+     static CURRENT: Cell<*const WorkerCtx> = const { Cell::new(std::ptr::null()) };
+@@ -824,6 +891,7 @@ impl Executor {
+             batch_since: (0..workers).map(|_| AtomicU64::new(0)).collect(),
+             prompt_after: AtomicU64::new(u64::MAX),
+             epoch: Instant::now(),
++            io: std::sync::OnceLock::new(),
          });
          let waiting = Mutex::new(Some(Waiting { locals, compact_every, on_start }));
          Arc::new(Self { shared, started: AtomicBool::new(false), waiting })
-@@ -821,6 +873,13 @@ impl Executor {
-         self.shared.lazy_wake.store(true, Ordering::Relaxed);
+@@ -881,6 +949,56 @@ impl Executor {
+         self.shared.prompt_after.store(after.as_nanos() as u64, Ordering::Relaxed);
      }
  
-+    /// Lets a task woken by a thread outside the workers (I/O) stop one that
-+    /// used up a time slice before and has now run for `after`, if no worker
-+    /// is free, instead of waiting for `preempt_running`.
-+    pub fn preempt_for_wakes(&self, after: Duration) {
-+        self.shared.prompt_after.store(after.as_nanos() as u64, Ordering::Relaxed);
++    /// Has idle workers wait for I/O through `block_on`, so the task it wakes
++    /// runs without waking another thread. The caller must call `io_tick`
++    /// periodically.
++    pub fn drive_io(&self, block_on: BlockOn) {
++        let set = self.shared.io.set(Io {
++            block_on,
++            held: AtomicBool::new(false),
++            worker: AtomicUsize::new(0),
++            waker: Mutex::new(None),
++            want: AtomicBool::new(true),
++            give_up: AtomicBool::new(false),
++            thread: std::sync::OnceLock::new(),
++            releases: AtomicU64::new(0),
++            seen: AtomicU64::new(0),
++        });
++        assert!(set.is_ok(), "drive_io called once");
++        let exec = self.shared.clone();
++        let _ = self.shared.idle.on_wake.set(Box::new(move |id| {
++            let io = exec.io.get().expect("set above");
++            std::sync::atomic::fence(Ordering::SeqCst);
++            if io.worker.load(Ordering::SeqCst) == id + 1 {
++                io.wake();
++            }
++        }));
++        let exec = self.shared.clone();
++        let thread = std::thread::Builder::new().name("greent-io".into()).spawn(move || {
++            IO_THREAD.with(|t| t.set(true));
++            let io = exec.io.get().expect("set above");
++            loop {
++                while !io.want.swap(false, Ordering::Acquire) {
++                    std::thread::park();
++                }
++                if !io.held.swap(true, Ordering::SeqCst) {
++                    io.drive(|| io.give_up.swap(false, Ordering::Acquire));
++                    io.release();
++                }
++            }
++        });
++        let _ = self.shared.io.get().expect("set above").thread.set(thread.expect("spawn I/O thread").thread().clone());
++    }
++
++    /// For a ticker: has the I/O thread wait if nobody has since the last tick.
++    pub fn io_tick(&self) {
++        let Some(io) = self.shared.io.get() else { return };
++        let n = io.releases.load(Ordering::Relaxed);
++        if io.seen.swap(n, Ordering::Relaxed) == n && !io.held.load(Ordering::Relaxed) {
++            io.call_thread();
++        }
 +    }
 +
      /// For a ticker: wakes a sleeper if a wake was deferred since the last
      /// tick and work is still visible.
      pub fn tick(&self) {
-@@ -987,6 +1046,10 @@ fn run_task(ctx: &WorkerCtx, task: Arc<Task>) {
-     ctx.exec.polling[ctx.id].store(true, Ordering::Relaxed);
-     let ready = fut.as_mut().poll(&mut cx).is_ready();
-     ctx.exec.polling[ctx.id].store(false, Ordering::Relaxed);
-+    // Mostly 0 already: the workers' entries share cache lines.
-+    if ctx.exec.batch_since[ctx.id].load(Ordering::Relaxed) != 0 {
-+        ctx.exec.batch_since[ctx.id].store(0, Ordering::Relaxed);
-+    }
-     task.chain_worker.store(NO_WORKER, Ordering::Relaxed);
-     ctx.owner.set(std::ptr::null());
-     ctx.owner_cx.set(None);
-@@ -1036,7 +1099,7 @@ fn find_task(ctx: &WorkerCtx, tick: u32, steal: bool) -> Option<Arc<Task>> {
-     let exec = &ctx.exec;
-     let runnext = &exec.runnext[ctx.id];
-     if tick % FAIRNESS_INTERVAL == 0 {
--        if let Some(t) = steal_preempted(exec) {
-+        if let Some(t) = take_preempted(ctx) {
-             return Some(t);
-         }
-         if let Some(t) = steal_into(ctx, |l| exec.injector.steal_batch_and_pop(l)) {
-@@ -1060,7 +1123,7 @@ fn find_task(ctx: &WorkerCtx, tick: u32, steal: bool) -> Option<Arc<Task>> {
-     }
-     // Before stealing: a steal can wait `LOCAL_QUEUE_GRACE` per victim, and a
-     // preempted green thread is often the one another thread waits for.
--    if let Some(t) = steal_preempted(exec) {
-+    if let Some(t) = take_preempted(ctx) {
-         return Some(t);
-     }
-     if !steal {
-@@ -1082,6 +1145,15 @@ fn find_task(ctx: &WorkerCtx, tick: u32, steal: bool) -> Option<Arc<Task>> {
-     t
+@@ -1175,6 +1293,8 @@ fn worker_loop(id: usize, exec: Arc<Shared>, local: Worker<Arc<Task>>) {
+         id,
+         exec: exec.clone(),
+         local,
++        driving: Cell::new(false),
++        got: Cell::new(false),
+         requeue_global: Cell::new(std::ptr::null()),
+         owner: Cell::new(std::ptr::null()),
+         owner_cx: Cell::new(None),
+@@ -1191,7 +1311,7 @@ fn worker_loop(id: usize, exec: Arc<Shared>, local: Worker<Arc<Task>>) {
+     CURRENT.with(|c| c.set(Rc::as_ptr(&ctx)));
+     let mut tick: u32 = 0;
+     let mut spinning = false;
+-    let mut events = Counters(&exec.stats[id]);
++    let mut events = Counters(&exec.stats[id], &ctx);
+     exec.live_workers.fetch_add(1, Ordering::SeqCst);
+     loop {
+         tick = tick.wrapping_add(1);
+@@ -1211,7 +1331,7 @@ fn worker_loop(id: usize, exec: Arc<Shared>, local: Worker<Arc<Task>>) {
  }
  
-+fn take_preempted(ctx: &WorkerCtx) -> Option<Arc<Task>> {
-+    let exec = &ctx.exec;
-+    let t = steal_preempted(exec)?;
-+    if exec.prompt_after.load(Ordering::Relaxed) != u64::MAX {
-+        exec.batch_since[ctx.id].store(exec.epoch.elapsed().as_nanos() as u64, Ordering::Relaxed);
-+    }
-+    Some(t)
-+}
-+
- /// One at a time: a batch would land in the local queue, ahead of woken tasks.
- fn steal_preempted(exec: &Shared) -> Option<Arc<Task>> {
-     loop {
-@@ -1148,3 +1220,23 @@ impl idle::Events for Counters<'_> {
+ /// Counts a worker's sleeps and the wakes it sends.
+-struct Counters<'a>(&'a WorkerStats);
++struct Counters<'a>(&'a WorkerStats, &'a WorkerCtx);
+ 
+ impl idle::Events for Counters<'_> {
+     fn parking(&mut self) {
+@@ -1220,6 +1340,30 @@ impl idle::Events for Counters<'_> {
+     fn woke_one(&mut self) {
          inc(&self.0.wakes_sent);
+     }
++    fn wait(&mut self, woken: &crate::sync::AtomicBool) -> idle::Wait {
++        let ctx = self.1;
++        let Some(io) = ctx.exec.io.get() else { return idle::Wait::Park };
++        if io.held.swap(true, Ordering::SeqCst) {
++            return idle::Wait::Park;
++        }
++        ctx.got.set(false);
++        ctx.driving.set(true);
++        ctx.exec.idle.last.store(ctx.id + 1, Ordering::Relaxed);
++        io.worker.store(ctx.id + 1, Ordering::SeqCst);
++        // Pairs with the fence in `drive_io`'s `on_wake`.
++        std::sync::atomic::fence(Ordering::SeqCst);
++        io.drive(|| ctx.got.get() || woken.load(Ordering::Acquire));
++        io.worker.store(0, Ordering::SeqCst);
++        ctx.exec.idle.last.store(0, Ordering::Relaxed);
++        ctx.driving.set(false);
++        io.release();
++        // Others run tasks too: more I/O is likely before this worker is back.
++        let me = usize::from(woken.load(Ordering::Relaxed));
++        if ctx.exec.idle.busy() > me {
++            io.call_thread();
++        }
++        if ctx.got.get() { idle::Wait::Found } else { idle::Wait::Woken }
++    }
+ }
+ 
+ #[cfg(all(test, unix))]
+@@ -1241,3 +1385,4 @@ mod tests {
+         assert_eq!(s.take_batch(960, 50), None);
      }
  }
 +
-+#[cfg(all(test, unix))]
-+mod tests {
-+    use super::*;
-+
-+    #[test]
-+    fn a_wake_stops_the_task_that_ran_longest_once() {
-+        let ex = Executor::on_demand(3, None, None);
-+        let s = &ex.shared;
-+        // No worker polls a preempted task.
-+        assert_eq!(s.take_batch(1000, 50), None);
-+        s.batch_since[1].store(900, Ordering::Relaxed);
-+        s.batch_since[2].store(800, Ordering::Relaxed);
-+        // The oldest one has not run for long enough.
-+        assert_eq!(s.take_batch(849, 50), None);
-+        assert_eq!(s.take_batch(960, 50), Some(2));
-+        assert_eq!(s.take_batch(960, 50), Some(1));
-+        assert_eq!(s.take_batch(960, 50), None);
-+    }
-+}
 diff --git a/src/idle.rs b/src/idle.rs
-index 7d396cd4..3d367485 100644
+index 3d367485..099288a3 100644
 --- a/src/idle.rs
 +++ b/src/idle.rs
-@@ -71,6 +71,11 @@ impl Idle {
+@@ -21,6 +21,21 @@ pub struct Idle {
+     spinning: AtomicUsize,
+     /// Set by `close`: workers that find no task end.
+     closed: AtomicBool,
++    /// Called with the id of a worker that was just woken: it may wait in
++    /// `Events::wait` instead of being parked.
++    pub on_wake: std::sync::OnceLock<Box<dyn Fn(usize) + Send + Sync>>,
++    /// The worker in `Events::wait`, plus 1: woken only if no other sleeps.
++    pub last: AtomicUsize,
++}
++
++/// How `Events::wait` ended.
++pub enum Wait {
++    /// Nothing to wait for but a wake: park the thread.
++    Park,
++    /// The worker was woken, or the wait ended for no reason.
++    Woken,
++    /// The worker queued a task for itself meanwhile.
++    Found,
+ }
+ 
+ /// Callbacks for the executor's counters.
+@@ -29,6 +44,10 @@ pub trait Events {
+     fn parking(&mut self) {}
+     /// This worker woke a sleeper.
+     fn woke_one(&mut self) {}
++    /// Waits for `woken` in place of parking.
++    fn wait(&mut self, _woken: &AtomicBool) -> Wait {
++        Wait::Park
++    }
+ }
+ 
+ impl Idle {
+@@ -39,6 +58,8 @@ impl Idle {
+             idle_count: AtomicUsize::new(0),
+             spinning: AtomicUsize::new(0),
+             closed: AtomicBool::new(false),
++            on_wake: std::sync::OnceLock::new(),
++            last: AtomicUsize::new(0),
+         }
+     }
+ 
+@@ -71,6 +92,11 @@ impl Idle {
          self.spinning.load(Ordering::Relaxed) == 0 && self.idle_count.load(Ordering::Relaxed) != 0
      }
  
-+    /// Whether no worker is asleep or looking for work.
-+    pub fn all_busy(&self) -> bool {
-+        self.spinning.load(Ordering::Relaxed) == 0 && self.idle_count.load(Ordering::Relaxed) == 0
++    /// How many workers do not sleep.
++    pub fn busy(&self) -> usize {
++        self.sleepers.len() - self.idle_count.load(Ordering::Relaxed)
 +    }
 +
-     /// Wakes a sleeper as the new spinner, unless someone is already spinning.
-     /// Call after making work visible. True if a sleeper was woken.
-     pub fn wake_one(&self) -> bool {
+     /// Whether no worker is asleep or looking for work.
+     pub fn all_busy(&self) -> bool {
+         self.spinning.load(Ordering::Relaxed) == 0 && self.idle_count.load(Ordering::Relaxed) == 0
+@@ -89,16 +115,24 @@ impl Idle {
+         }
+         let id = {
+             let mut idle = self.idle.lock().unwrap();
+-            let Some(id) = idle.pop() else {
++            let Some(mut id) = idle.pop() else {
+                 self.spinning.fetch_sub(1, Ordering::AcqRel);
+                 return false;
+             };
++            if id + 1 == self.last.load(Ordering::Relaxed) {
++                if let Some(other) = idle.last_mut() {
++                    std::mem::swap(other, &mut id);
++                }
++            }
+             self.idle_count.store(idle.len(), Ordering::Relaxed);
+             id
+         };
+         let s = &self.sleepers[id];
+         s.woken.store(true, Ordering::Release);
+         s.thread.unpark();
++        if let Some(f) = self.on_wake.get() {
++            f(id);
++        }
+         true
+     }
+ 
+@@ -189,10 +223,7 @@ impl Idle {
+         // Work in another worker's queue is a spinner's to steal: one is
+         // searching, and the last to stop wakes a sleeper if work is left.
+         if self.spinning.load(Ordering::SeqCst) == 0 && has_work() {
+-            let mut idle = self.idle.lock().unwrap();
+-            if let Some(pos) = idle.iter().position(|&i| i == id) {
+-                idle.swap_remove(pos);
+-                self.idle_count.store(idle.len(), Ordering::Relaxed);
++            if self.unlist(id) {
+                 return false;
+             }
+             // A waker already popped us; fall through to consume its wake.
+@@ -200,8 +231,23 @@ impl Idle {
+         events.parking();
+         let me = &self.sleepers[id];
+         while !me.woken.swap(false, Ordering::Acquire) {
+-            me.thread.park();
++            match events.wait(&me.woken) {
++                Wait::Park => me.thread.park(),
++                Wait::Woken => {}
++                // Otherwise a waker popped us: consume its wake.
++                Wait::Found if self.unlist(id) => return false,
++                Wait::Found => {}
++            }
+         }
+         true
+     }
++
++    /// Takes worker `id` off the list of sleepers; false if a waker did.
++    fn unlist(&self, id: usize) -> bool {
++        let mut idle = self.idle.lock().unwrap();
++        let Some(pos) = idle.iter().position(|&i| i == id) else { return false };
++        idle.swap_remove(pos);
++        self.idle_count.store(idle.len(), Ordering::Relaxed);
++        true
++    }
+ }
 diff --git a/src/serve.rs b/src/serve.rs
-index d321ba38..cb76a343 100644
+index cb76a343..d32c72cd 100644
 --- a/src/serve.rs
 +++ b/src/serve.rs
-@@ -46,6 +46,9 @@ const LISTEN_BACKLOG: u32 = 4096;
- /// Every instance yields to the other requests on its thread this often
- /// (greent's preemption tick).
- const YIELD_EVERY: Duration = greent_wasmtime::embed::DEFAULT_TICK;
-+/// A guest that used up a time slice before runs at least this long before a
-+/// request that finds no free worker stops it.
-+const PREEMPT_AFTER: Duration = Duration::from_micros(50);
- /// With timeouts, a guest running alone yields this often (or at its
- /// smallest timeout) so they are checked (Wasmtime serve's epoch period).
- const TIMEOUT_CHECK_EVERY: Duration = Duration::from_millis(50);
-@@ -567,6 +570,7 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
-         let io = runtime.handle().clone();
-         let exec = Executor::new(std::thread::available_parallelism()?.get(), None);
-         if async_preemption {
-+            exec.preempt_for_wakes(PREEMPT_AFTER);
-             // Signals only workers running a task while others wait, and with
-             // timeouts every worker running one now and then: the timeouts
-             // are checked when the guest yields.
+@@ -581,6 +581,7 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
+                 loop {
+                     std::thread::sleep(YIELD_EVERY);
+                     ticks += 1;
++                    exec.io_tick();
+                     match check_every {
+                         Some(n) if ticks % n == 0 => exec.preempt_all(),
+                         _ => exec.preempt_running(),
+@@ -611,7 +612,13 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
+         Spawner::Greent { exec, io } => {
+             // The current-thread runtime drives sockets and timers while it
+             // blocks; the accept loop itself runs on this thread.
+-            std::thread::Builder::new().name("greent-io".into()).spawn(move || runtime.block_on(std::future::pending::<()>()))?;
++            if std::env::var("WORKER_IO").is_ok() {
++                exec.drive_io(Box::new(move |fut| runtime.block_on(fut)));
++            } else {
++                std::thread::Builder::new()
++                    .name("greent-io".into())
++                    .spawn(move || runtime.block_on(std::future::pending::<()>()))?;
++            }
+             let _in_tokio = io.enter();
+             exec.block_on(serve(addr, shutdown_addr, handler, spawner.clone(), connections, active, drained))
+         }

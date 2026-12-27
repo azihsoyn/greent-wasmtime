@@ -36,7 +36,7 @@ for _ in range(ROUNDS):
                 assert s.poll() is None, name
                 time.sleep(0.05)
         result(wrk("/", 16, 1))
-        for what, conns in [("one", 1), ("busy", 64)]:
+        for what, conns in [("one", 1), ("four", 4), ("sixteen", 16), ("busy", 64)]:
             c = cpu(s.pid)
             rps, p50, p99 = result(wrk("/", conns))
             rows.setdefault((what, name), []).append((rps, p50, p99, (cpu(s.pid) - c) / (rps * SECS) * 1e6))
@@ -59,4 +59,4 @@ for (what, name), r in sorted(rows.items()):
     if what != "one":
         print("ROUNDS", what, name, " ".join(f"{x[0]:.0f}/{x[1]:.2f}/{x[2]:.1f}/{x[3]:.0f}" for x in r))
     rps, p50, p99, x, *hwm = (st.median(c) for c in zip(*r))
-    print(f"SERVE {what:6} {name:9} {rps:9.0f} req/s  p50 {p50:7.3f} ms  p99 {p99:7.3f} ms  {UNIT.get(what, 'cpu us/req')} {x:8.1f}{'  max MB %.0f' % hwm[0] if hwm else ''}", flush=True)
+    print(f"SERVE {what:8} {name:9} {rps:9.0f} req/s  p50 {p50:7.3f} ms  p99 {p99:7.3f} ms  {UNIT.get(what, 'cpu us/req')} {x:8.1f}{'  max MB %.0f' % hwm[0] if hwm else ''}", flush=True)
