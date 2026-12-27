@@ -82,6 +82,7 @@ jobs:
         run: |
           T="$RUNNER_TEMP"
           TUNED="$T/b-wasmtime serve -Scli -Opooling-pagemap-scan=y"
+          python3 exp/mem/persist.py "$T/spin.wasm" "greent=$T/b-main serve" "new=$T/b-new serve" "tuned=$TUNED -Opooling-memory-keep-resident=65536 -Opooling-table-keep-resident=16384" | tee -a "$GITHUB_STEP_SUMMARY"
           ROUNDS=5 python3 exp/mem/serve.py "$T/spin.wasm" "greent=$T/b-main serve" "new=$T/b-new serve" "tuned=$TUNED -Opooling-memory-keep-resident=65536 -Opooling-table-keep-resident=16384" "wasmtime=$T/b-wasmtime serve -Scli" | tee -a "$GITHUB_STEP_SUMMARY"
           sudo apt-get install -y -q "linux-tools-$(uname -r)" linux-tools-common > /dev/null
           PERF=$(ls /usr/lib/linux-tools/*/perf /usr/lib/linux-tools-*/perf 2>/dev/null | head -1 || true)

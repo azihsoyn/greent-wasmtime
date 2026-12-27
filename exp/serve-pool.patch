@@ -1,8 +1,17 @@
 diff --git a/src/executor.rs b/src/executor.rs
-index 9f2f37d8..432fec37 100644
+index 9f2f37d8..a5be2132 100644
 --- a/src/executor.rs
 +++ b/src/executor.rs
-@@ -228,11 +228,20 @@ struct Shared {
+@@ -105,6 +105,8 @@ struct Task {
+     stack_hint: AtomicUsize,
+     /// Compactor pass during which the task last went IDLE.
+     idle_pass: AtomicU32,
++    /// How often in a row a run of the task ended with a preemption.
++    preemptions: AtomicU32,
+     /// In `Shared::tasks`. A task is listed when it first parks: one that
+     /// never parks has no stack to compact, and spawns skip the list's lock.
+     listed: AtomicBool,
+@@ -228,11 +230,20 @@ struct Shared {
  
  /// Runs a future on the calling thread and handles I/O while it is pending.
  pub type BlockOn = Box<dyn Fn(Pin<&mut dyn Future<Output = ()>>) + Send + Sync>;
@@ -14,7 +23,7 @@ index 9f2f37d8..432fec37 100644
  struct Io {
      block_on: BlockOn,
 +    poll: PollIo,
-+    /// Ticks left since a worker was last seen in a long task (`see_long`).
++    /// Ticks left since a long task last ran (`see_long`, `run_task`).
 +    /// Only then is the thread worth its context switches: otherwise a busy
 +    /// worker is soon back to look for I/O itself.
 +    long: AtomicUsize,
@@ -23,18 +32,20 @@ index 9f2f37d8..432fec37 100644
      held: AtomicBool,
      /// The worker that waits, plus 1; 0 for none.
      worker: AtomicUsize,
-@@ -252,6 +261,10 @@ struct Io {
+@@ -252,6 +263,12 @@ struct Io {
  /// A wait that ends sooner had its I/O ready before.
  const LATE_IO: Duration = Duration::from_micros(3);
  const LATE_TURNS: usize = 64;
 +/// How many ticks after a long task the I/O thread helps out.
 +const LONG_TICKS: usize = 10;
++/// A task preempted this often in a row is a long one.
++const LONG_PREEMPTIONS: u32 = 3;
 +/// A busy worker looks for I/O before every this many tasks (as in tokio).
 +const POLL_IO_EVERY: u32 = 61;
  
  impl Io {
      fn wake(&self) {
-@@ -261,6 +274,21 @@ impl Io {
+@@ -261,6 +278,21 @@ impl Io {
          }
      }
  
@@ -56,7 +67,7 @@ index 9f2f37d8..432fec37 100644
      /// Handles I/O until `done`; `wake` has it checked again.
      fn drive(&self, done: impl Fn() -> bool) {
          let fut = std::pin::pin!(std::future::poll_fn(|cx| {
-@@ -362,10 +390,12 @@ impl Shared {
+@@ -362,10 +394,12 @@ impl Shared {
              self.preempt_batch();
          }
          // The next idle worker waits for I/O itself.
@@ -72,7 +83,7 @@ index 9f2f37d8..432fec37 100644
          }
      }
  
-@@ -999,11 +1029,14 @@ impl Executor {
+@@ -999,11 +1033,14 @@ impl Executor {
      }
  
      /// Has idle workers wait for I/O through `block_on`, so the task it wakes
@@ -90,7 +101,7 @@ index 9f2f37d8..432fec37 100644
              held: AtomicBool::new(false),
              worker: AtomicUsize::new(0),
              waker: Mutex::new(None),
-@@ -1050,6 +1083,7 @@ impl Executor {
+@@ -1050,6 +1087,7 @@ impl Executor {
      /// For a ticker: has the I/O thread wait if nobody has since the last tick.
      pub fn io_tick(&self) {
          let Some(io) = self.shared.io.get() else { return };
@@ -98,7 +109,39 @@ index 9f2f37d8..432fec37 100644
          let n = io.releases.load(Ordering::Relaxed);
          if io.seen.swap(n, Ordering::Relaxed) == n && !io.held.load(Ordering::Relaxed) {
              io.call_thread();
-@@ -1383,6 +1417,13 @@ fn worker_loop(id: usize, exec: Arc<Shared>, local: Worker<Arc<Task>>) {
+@@ -1150,6 +1188,7 @@ impl Executor {
+             chain_worker: AtomicUsize::new(NO_WORKER),
+             stack_hint: AtomicUsize::new(0),
+             idle_pass: AtomicU32::new(0),
++            preemptions: AtomicU32::new(0),
+             listed: AtomicBool::new(false),
+             guest_stack: AtomicU64::new(0),
+             guest_sp: AtomicUsize::new(0),
+@@ -1227,6 +1266,9 @@ fn run_task(ctx: &WorkerCtx, task: Arc<Task>) {
+         ctx.exec.batch_since[ctx.id].store(0, Ordering::Relaxed);
+     }
+     task.chain_worker.store(NO_WORKER, Ordering::Relaxed);
++    if ctx.requeue_global.get() != me && task.preemptions.load(Ordering::Relaxed) != 0 {
++        task.preemptions.store(0, Ordering::Relaxed);
++    }
+     ctx.owner.set(std::ptr::null());
+     ctx.owner_cx.set(None);
+     ctx.current.set(std::ptr::null());
+@@ -1262,6 +1304,13 @@ fn run_task(ctx: &WorkerCtx, task: Arc<Task>) {
+     }
+     // Woken while running: a self-wake from a yield, or a notify that raced the park.
+     if ctx.requeue_global.get() == me {
++        let n = task.preemptions.load(Ordering::Relaxed) + 1;
++        task.preemptions.store(n, Ordering::Relaxed);
++        if n >= LONG_PREEMPTIONS
++            && let Some(io) = ctx.exec.io.get()
++        {
++            io.long.store(LONG_TICKS, Ordering::Relaxed);
++        }
+         ctx.exec.preempted.push(task);
+         ctx.exec.wake_one();
+     } else {
+@@ -1383,6 +1432,13 @@ fn worker_loop(id: usize, exec: Arc<Shared>, local: Worker<Arc<Task>>) {
      exec.live_workers.fetch_add(1, Ordering::SeqCst);
      loop {
          tick = tick.wrapping_add(1);
@@ -112,7 +155,7 @@ index 9f2f37d8..432fec37 100644
          let Some(t) = exec.idle.next_task_or_closed(
              id,
              &mut spinning,
-@@ -1434,7 +1475,7 @@ impl idle::Events for Counters<'_> {
+@@ -1434,7 +1490,7 @@ impl idle::Events for Counters<'_> {
          if turns > 0 {
              io.late.store(turns - 1, Ordering::Relaxed);
          }
@@ -121,7 +164,7 @@ index 9f2f37d8..432fec37 100644
              io.call_thread();
          }
          if ctx.got.get() { idle::Wait::Found } else { idle::Wait::Woken }
-@@ -1469,7 +1510,12 @@ mod tests {
+@@ -1469,7 +1525,12 @@ mod tests {
          let io = runtime.handle().clone();
          let ex = Executor::new(3, None);
          ex.defer_wakes_when_alone();
