@@ -214,7 +214,18 @@ struct Shared {
     /// (`Executor::defer_wakes`), and whether one did since the last tick.
     lazy_wake: AtomicBool,
     deferred: AtomicBool,
+    /// When each worker started the preempted task it polls, in ns since
+    /// `epoch`; 0 while it polls another task or none.
+    batch_since: Vec<AtomicU64>,
+    /// A preempted task runs at least this long (ns) before a task that a
+    /// thread outside the workers wakes stops it; `u64::MAX` for never.
+    prompt_after: AtomicU64,
+    epoch: Instant,
 }
+
+/// With more preempted tasks than this per worker waiting, a wake stops none.
+#[cfg(unix)]
+const PREEMPTED_PER_WORKER: usize = 4;
 
 /// Returns the dead part of a guest stack to the OS: (lo, sp) -> bytes.
 pub type GuestRelease = Box<dyn Fn(u32, u32) -> usize + Send + Sync>;
@@ -251,12 +262,51 @@ impl Shared {
             }
             None => Some(task),
         };
+        // With a queue already, of woken tasks or of ones stopped before,
+        // stopping another only makes the stopped ones wait longer.
+        #[cfg(unix)]
+        let alone = local.is_some()
+            && self.injector.is_empty()
+            && self.preempted.len() <= PREEMPTED_PER_WORKER * self.stealers.len();
         if let Some(task) = local {
             self.injector.push(task);
         }
         // Even for runnext: the waker may keep running, and then a woken
         // spinner steals the task (Go's `ready` calls `wakep` the same way).
         self.wake_one();
+        #[cfg(unix)]
+        if alone {
+            self.preempt_batch();
+        }
+    }
+
+    /// With every worker busy, stops the task that has run longest of those
+    /// that used up a time slice before, so its worker takes the new one now
+    /// instead of at the next tick.
+    #[cfg(unix)]
+    fn preempt_batch(&self) {
+        let after = self.prompt_after.load(Ordering::Relaxed);
+        if after == u64::MAX || !self.idle.all_busy() {
+            return;
+        }
+        let Some(id) = self.take_batch(self.epoch.elapsed().as_nanos() as u64, after) else { return };
+        let thread = self.threads[id].load(Ordering::Relaxed);
+        if thread != 0 && self.polling[id].load(Ordering::Relaxed) {
+            crate::preempt::signal(thread as libc::pthread_t);
+        }
+    }
+
+    /// The worker whose preempted task has run longest, if for `after` ns at
+    /// `now`. Each run of a task is returned once: the next wake stops another.
+    #[cfg(unix)]
+    fn take_batch(&self, now: u64, after: u64) -> Option<usize> {
+        let (since, id) = (0..self.batch_since.len())
+            .map(|id| (self.batch_since[id].load(Ordering::Relaxed), id))
+            .filter(|(since, _)| *since != 0)
+            .min()?;
+        let won = now.saturating_sub(since) >= after
+            && self.batch_since[id].compare_exchange(since, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok();
+        won.then_some(id)
     }
 
     /// Wakes a sleeper as the new spinner, unless someone is already spinning.
@@ -771,6 +821,9 @@ impl Executor {
             live_workers: AtomicUsize::new(0),
             lazy_wake: AtomicBool::new(false),
             deferred: AtomicBool::new(false),
+            batch_since: (0..workers).map(|_| AtomicU64::new(0)).collect(),
+            prompt_after: AtomicU64::new(u64::MAX),
+            epoch: Instant::now(),
         });
         let waiting = Mutex::new(Some(Waiting { locals, compact_every, on_start }));
         Arc::new(Self { shared, started: AtomicBool::new(false), waiting })
@@ -819,6 +872,13 @@ impl Executor {
     /// still waits (a thread that runs on without blocking or preemption).
     pub fn defer_wakes(&self) {
         self.shared.lazy_wake.store(true, Ordering::Relaxed);
+    }
+
+    /// Lets a task woken by a thread outside the workers (I/O) stop one that
+    /// used up a time slice before and has now run for `after`, if no worker
+    /// is free and few tasks wait, instead of waiting for `preempt_running`.
+    pub fn preempt_for_wakes(&self, after: Duration) {
+        self.shared.prompt_after.store(after.as_nanos() as u64, Ordering::Relaxed);
     }
 
     /// For a ticker: wakes a sleeper if a wake was deferred since the last
@@ -987,6 +1047,10 @@ fn run_task(ctx: &WorkerCtx, task: Arc<Task>) {
     ctx.exec.polling[ctx.id].store(true, Ordering::Relaxed);
     let ready = fut.as_mut().poll(&mut cx).is_ready();
     ctx.exec.polling[ctx.id].store(false, Ordering::Relaxed);
+    // Mostly 0 already: the workers' entries share cache lines.
+    if ctx.exec.batch_since[ctx.id].load(Ordering::Relaxed) != 0 {
+        ctx.exec.batch_since[ctx.id].store(0, Ordering::Relaxed);
+    }
     task.chain_worker.store(NO_WORKER, Ordering::Relaxed);
     ctx.owner.set(std::ptr::null());
     ctx.owner_cx.set(None);
@@ -1036,7 +1100,7 @@ fn find_task(ctx: &WorkerCtx, tick: u32, steal: bool) -> Option<Arc<Task>> {
     let exec = &ctx.exec;
     let runnext = &exec.runnext[ctx.id];
     if tick % FAIRNESS_INTERVAL == 0 {
-        if let Some(t) = steal_preempted(exec) {
+        if let Some(t) = take_preempted(ctx) {
             return Some(t);
         }
         if let Some(t) = steal_into(ctx, |l| exec.injector.steal_batch_and_pop(l)) {
@@ -1060,7 +1124,7 @@ fn find_task(ctx: &WorkerCtx, tick: u32, steal: bool) -> Option<Arc<Task>> {
     }
     // Before stealing: a steal can wait `LOCAL_QUEUE_GRACE` per victim, and a
     // preempted green thread is often the one another thread waits for.
-    if let Some(t) = steal_preempted(exec) {
+    if let Some(t) = take_preempted(ctx) {
         return Some(t);
     }
     if !steal {
@@ -1080,6 +1144,15 @@ fn find_task(ctx: &WorkerCtx, tick: u32, steal: bool) -> Option<Arc<Task>> {
         inc(&exec.stats[ctx.id].steals);
     }
     t
+}
+
+fn take_preempted(ctx: &WorkerCtx) -> Option<Arc<Task>> {
+    let exec = &ctx.exec;
+    let t = steal_preempted(exec)?;
+    if exec.prompt_after.load(Ordering::Relaxed) != u64::MAX {
+        exec.batch_since[ctx.id].store(exec.epoch.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    Some(t)
 }
 
 /// One at a time: a batch would land in the local queue, ahead of woken tasks.
@@ -1146,5 +1219,25 @@ impl idle::Events for Counters<'_> {
     }
     fn woke_one(&mut self) {
         inc(&self.0.wakes_sent);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wake_stops_the_task_that_ran_longest_once() {
+        let ex = Executor::on_demand(3, None, None);
+        let s = &ex.shared;
+        // No worker polls a preempted task.
+        assert_eq!(s.take_batch(1000, 50), None);
+        s.batch_since[1].store(900, Ordering::Relaxed);
+        s.batch_since[2].store(800, Ordering::Relaxed);
+        // The oldest one has not run for long enough.
+        assert_eq!(s.take_batch(849, 50), None);
+        assert_eq!(s.take_batch(960, 50), Some(2));
+        assert_eq!(s.take_batch(960, 50), Some(1));
+        assert_eq!(s.take_batch(960, 50), None);
     }
 }
