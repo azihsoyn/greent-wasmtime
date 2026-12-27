@@ -222,6 +222,7 @@ impl VisitMut for Defaults {
     }
 }
 
+/// The names that are used.
 #[derive(Default)]
 struct Names(HashSet<String>);
 
@@ -379,6 +380,8 @@ impl VisitMut for NoPrototype {
 
 /// What the rest of the compiler should not see.
 struct Plain {
+    /// The classes of the file that extend an error.
+    errors: HashSet<String>,
     /// The variables that are set after they are declared.
     assigned: HashSet<String>,
 }
@@ -393,7 +396,181 @@ impl Plain {
     }
 }
 
+/// `Error.captureStackTrace(...)` and `Object.setPrototypeOf(this, A.prototype)`,
+/// which change nothing that a program sees here.
+fn without_effect(s: &ast::Stmt) -> bool {
+    let e = match s {
+        ast::Stmt::Expr(e) => match open(&e.expr) {
+            // `this.stack = new Error().stack`
+            ast::Expr::Assign(a) if a.op == ast::AssignOp::Assign => {
+                let stack = |m: &ast::MemberExpr| matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "stack");
+                let to = matches!(&a.left, ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) if stack(m) && matches!(&*m.obj, ast::Expr::This(_)));
+                return to && matches!(open(&a.right), ast::Expr::Member(m) if stack(m) && matches!(open(&m.obj), ast::Expr::New(_)));
+            }
+            e => e,
+        },
+        // `if (Error.captureStackTrace) ...`
+        ast::Stmt::If(i) if i.alt.as_deref().is_none_or(without_effect) => {
+            let test = match open(&i.test) {
+                ast::Expr::Bin(b) => match open(&b.left) {
+                    ast::Expr::Unary(u) if u.op == ast::UnaryOp::TypeOf => open(&u.arg),
+                    _ => return false,
+                },
+                e => e,
+            };
+            let known = matches!(test, ast::Expr::Member(m) if is_name(&m.obj, "Error") && matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "captureStackTrace"));
+            return known && without_effect(&i.cons);
+        }
+        ast::Stmt::Block(b) => return !b.stmts.is_empty() && b.stmts.iter().all(without_effect),
+        _ => return false,
+    };
+    let ast::Expr::Call(c) = e else { return false };
+    if super::is_member(&c.callee, "Error", "captureStackTrace") {
+        return true;
+    }
+    let of_class = |e: &ast::Expr| matches!(e, ast::Expr::Member(m) if matches!(&*m.obj, ast::Expr::Ident(_) | ast::Expr::MetaProp(_)) && matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "prototype"));
+    let this = |e: &ast::Expr| matches!(open(e), ast::Expr::This(_)) || is_name(e, "_this");
+    super::is_member(&c.callee, "Object", "setPrototypeOf") && matches!(&c.args[..], [a, b] if this(&a.expr) && of_class(open(&b.expr)))
+}
+
+/// `Object.assign(new Error(m), { a: 1 })` as `((e) => { e.a = 1; return e; })(new Error(m))`.
+fn error_with(e: &ast::Expr) -> Option<ast::Expr> {
+    let ast::Expr::Call(c) = e else { return None };
+    let [to, from] = &c.args[..] else { return None };
+    let (ast::Expr::New(n), ast::Expr::Object(o)) = (open(&to.expr), open(&from.expr)) else { return None };
+    let error = matches!(&*n.callee, ast::Expr::Ident(i) if i.sym.ends_with("Error"));
+    if !error || !super::is_member(&c.callee, "Object", "assign") || to.spread.is_some() || from.spread.is_some() {
+        return None;
+    }
+    let span = c.span;
+    let it = format!("%error{}", span.lo.0);
+    let mut stmts = Vec::new();
+    for p in &o.props {
+        let ast::PropOrSpread::Prop(p) = p else { return None };
+        let (name, value) = match &**p {
+            ast::Prop::Shorthand(i) => (ast::IdentName::new(i.sym.clone(), i.span), ast::Expr::Ident(i.clone())),
+            ast::Prop::KeyValue(ast::KeyValueProp { key: ast::PropName::Ident(k), value }) => (k.clone(), (**value).clone()),
+            _ => return None,
+        };
+        let left = ast::MemberExpr { span, obj: Box::new(ast::Expr::Ident(ident(&it, span))), prop: ast::MemberProp::Ident(name) };
+        let left = ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(left));
+        let set = ast::Expr::Assign(ast::AssignExpr { span, op: ast::AssignOp::Assign, left, right: Box::new(value) });
+        stmts.push(ast::Stmt::Expr(ast::ExprStmt { span, expr: Box::new(set) }));
+    }
+    let mut arguments = super::nested::Arguments::default();
+    o.visit_with(&mut arguments);
+    let mut waits = Waits::default();
+    o.visit_with(&mut waits);
+    if arguments.0 || waits.0 {
+        return None;
+    }
+    stmts.push(ast::Stmt::Return(ast::ReturnStmt { span, arg: Some(Box::new(ast::Expr::Ident(ident(&it, span)))) }));
+    let body = ast::ArrowFunctionBody::FunctionBody(ast::FunctionBody { span, stmts, ..Default::default() });
+    let f = ast::ArrowExpr { span, params: vec![ast::Pat::Ident(ident(&it, span).into())], body: Box::new(body), ..Default::default() };
+    let f = ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(ast::Expr::Arrow(f)) });
+    Some(ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(f)), args: vec![to.clone()], ..Default::default() }))
+}
+
+/// `await` and `yield`, but not in functions inside.
+#[derive(Default)]
+struct Waits(bool);
+
+impl Visit for Waits {
+    fn visit_await_expr(&mut self, _: &ast::AwaitExpr) {
+        self.0 = true;
+    }
+    fn visit_yield_expr(&mut self, _: &ast::YieldExpr) {
+        self.0 = true;
+    }
+    fn visit_function(&mut self, _: &ast::Function) {}
+    fn visit_arrow_expr(&mut self, _: &ast::ArrowExpr) {}
+}
+
+/// `name = "E"` in a class of an error as `this.name = "E"` after `super()`:
+/// all errors have the fields that the program stores in any.
+pub(super) fn error_fields(c: &mut ast::Class, errors: &HashSet<String>) {
+    if !matches!(c.super_class.as_deref(), Some(ast::Expr::Ident(i)) if i.sym.ends_with("Error") || errors.contains(&*i.sym)) {
+        return;
+    }
+    let span = c.span;
+    let is_super = |s: &ast::Stmt| matches!(s, ast::Stmt::Expr(e) if matches!(&*e.expr, ast::Expr::Call(c) if matches!(c.callee, ast::Callee::Super(_))));
+    let made = c.body.iter().find_map(|m| if let ast::ClassMember::Constructor(k) = m { Some(k) } else { None });
+    let mut hidden = HashSet::new();
+    let after = match made {
+        Some(k) => {
+            // Its parameters and variables can hide what the values use.
+            k.visit_with(&mut Bound(&mut hidden));
+            match k.body.as_ref().and_then(|b| b.stmts.iter().position(is_super)) {
+                Some(n) => n + 1,
+                None => return,
+            }
+        }
+        None => 1,
+    };
+    let made = made.is_some();
+    let field = |m: &ast::ClassMember| match m {
+        ast::ClassMember::ClassProp(p) if !p.is_static => {
+            let (ast::PropName::Ident(k), Some(v)) = (&p.key, &p.value) else { return None };
+            let to = ast::MemberExpr { span: p.span, obj: Box::new(ast::Expr::This(ast::ThisExpr { span: p.span })), prop: ast::MemberProp::Ident(k.clone()) };
+            let left = ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(to));
+            let set = ast::Expr::Assign(ast::AssignExpr { span: p.span, op: ast::AssignOp::Assign, left, right: v.clone() });
+            Some(ast::Stmt::Expr(ast::ExprStmt { span: p.span, expr: Box::new(set) }))
+        }
+        _ => None,
+    };
+    let sets: Vec<ast::Stmt> = c.body.iter().filter_map(field).collect();
+    let mut used = Names::default();
+    sets.visit_with(&mut used);
+    if sets.is_empty() || !used.0.is_disjoint(&hidden) {
+        return;
+    }
+    c.body.retain(|m| field(m).is_none());
+    if !made {
+        // Another class of the program can take more.
+        let rest = !matches!(c.super_class.as_deref(), Some(ast::Expr::Ident(i)) if super::prototypes::is_error(&i.sym));
+        let names: &[&str] = if rest { &["%all"] } else { &["%message", "%options"] };
+        let args = names.iter().map(|n| ast::ExprOrSpread { spread: rest.then_some(span), expr: Box::new(ast::Expr::Ident(ident(n, span))) }).collect();
+        let call = ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Super(ast::Super { span }), args, ..Default::default() });
+        let body = ast::FunctionBody { span, stmts: vec![ast::Stmt::Expr(ast::ExprStmt { span, expr: Box::new(call) })], ..Default::default() };
+        let pat = |n: &str| {
+            let name = ast::Pat::Ident(ident(n, span).into());
+            if rest { ast::Pat::Rest(ast::RestPat { span, dot3_token: span, arg: Box::new(name), type_ann: None }) } else { name }
+        };
+        let params = names.iter().map(|n| ast::ParamOrTsParamProp::Param(ast::Param { span, decorators: Vec::new(), pat: pat(n) })).collect();
+        let key = ast::PropName::Ident(ast::IdentName::new("constructor".into(), span));
+        c.body.push(ast::ClassMember::Constructor(ast::Constructor { span, key, params, body: Some(body), ..Default::default() }));
+    }
+    for m in &mut c.body {
+        if let ast::ClassMember::Constructor(k) = m {
+            k.body.as_mut().expect("it has one").stmts.splice(after..after, sets.clone());
+        }
+    }
+}
+
+/// The names that are declared.
+struct Bound<'n>(&'n mut HashSet<String>);
+
+impl Visit for Bound<'_> {
+    fn visit_binding_ident(&mut self, i: &ast::BindingIdent) {
+        self.0.insert(i.id.sym.to_string());
+    }
+}
+
 impl VisitMut for Plain {
+    fn visit_mut_class(&mut self, c: &mut ast::Class) {
+        error_fields(c, &self.errors);
+        c.visit_mut_children_with(self);
+    }
+    fn visit_mut_stmts(&mut self, stmts: &mut Vec<ast::Stmt>) {
+        stmts.retain(|s| !without_effect(s));
+        stmts.visit_mut_children_with(self);
+    }
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        e.visit_mut_children_with(self);
+        if let Some(new) = error_with(e) {
+            *e = new;
+        }
+    }
     fn visit_mut_for_of_stmt(&mut self, f: &mut ast::ForOfStmt) {
         f.visit_mut_children_with(self);
         self.each(&mut f.left, &mut f.body);
@@ -469,9 +646,33 @@ fn tslib(m: &mut ast::Module) -> bool {
 }
 
 /// Rewrites a file of JavaScript.
+/// The classes of a file that extend an error.
+fn errors(m: &ast::Module) -> HashSet<String> {
+    #[derive(Default)]
+    struct Extends(Vec<(String, String)>);
+    impl Visit for Extends {
+        fn visit_class_decl(&mut self, c: &ast::ClassDecl) {
+            if let Some(ast::Expr::Ident(p)) = c.class.super_class.as_deref() {
+                self.0.push((c.ident.sym.to_string(), p.sym.to_string()));
+            }
+            c.visit_children_with(self);
+        }
+    }
+    let mut extends = Extends::default();
+    m.visit_with(&mut extends);
+    let mut out = HashSet::new();
+    loop {
+        let more: Vec<String> = extends.0.iter().filter(|(c, p)| !out.contains(c) && (p.ends_with("Error") || out.contains(p))).map(|(c, _)| c.clone()).collect();
+        if more.is_empty() {
+            return out;
+        }
+        out.extend(more);
+    }
+}
+
 pub(super) fn rewrite(m: &mut ast::Module) {
     let assigned = super::captures::assigned(m);
-    m.visit_mut_with(&mut Plain { assigned });
+    m.visit_mut_with(&mut Plain { assigned, errors: errors(m) });
     let mut helpers: HashSet<String> = if tslib(m) { TSLIB.iter().map(|n| n.to_string()).collect() } else { HashSet::new() };
     for i in &mut m.body {
         let ast::ModuleItem::Stmt(s) = i else { continue };

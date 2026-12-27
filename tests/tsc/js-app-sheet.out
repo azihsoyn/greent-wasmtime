@@ -1,0 +1,7 @@
+  |    A |     B |       C |       D | E | F | G | H | I | J | K | L | M | N | O | P | Q | R | S | T | U | V | W | X | Y | Z |   AA
+1 |    3 |    19 |  #CYCLE |  #NAME? |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   | text
+2 |  4.5 |  7.25 |  #CYCLE | #SYNTAX |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |
+3 | 11.5 | small | #DIV/0! |       9 |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |
+12 AAA 0
+[ '133', '167.5', 'big', '0.04' ]
+CellError cell error #CYCLE true true

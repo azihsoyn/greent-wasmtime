@@ -156,8 +156,9 @@ function __array_indexOf<T>(a: T[], v: T, from: number = 0): number {
   return -1;
 }
 
-function __array_lastIndexOf<T>(a: T[], v: T): number {
-  for (let i = a.length - 1; i >= 0; i--) if (a[i] === v) return i;
+function __array_lastIndexOf<T>(a: T[], v: T, from: number = Infinity): number {
+  const n = a.length, k = from !== from ? 0 : Math.trunc(from);
+  for (let i = k < 0 ? n + k : Math.min(k, n - 1); i >= 0; i--) if (a[i] === v) return i;
   return -1;
 }
 
@@ -1422,6 +1423,26 @@ function __str_at(s: string, i: number): string | undefined {
 function __str_substr(s: string, from: number, length: number = Infinity): string {
   const start = from < 0 ? Math.max(s.length + from, 0) : from;
   return length <= 0 ? "" : s.slice(start, start + length);
+}
+
+function __str_trimLeft(s: string): string { return s.trimStart(); }
+function __str_trimRight(s: string): string { return s.trimEnd(); }
+// Whether no half of a pair stands alone.
+function __str_isWellFormed(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0xd800 || c > 0xdfff) continue;
+    const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+    if (c > 0xdbff || next < 0xdc00 || next > 0xdfff) return false;
+    i++;
+  }
+  return true;
+}
+function __str_toWellFormed(s: string): string {
+  if (__str_isWellFormed(s)) return s;
+  let out = "";
+  for (const c of s) out += c.length === 1 && c >= "\ud800" && c <= "\udfff" ? "\ufffd" : c;
+  return out;
 }
 
 function __str_codePointAt(s: string, i: number = 0): number | undefined {
@@ -3300,9 +3321,9 @@ function __any_flatMap(x: unknown, a: unknown[]): unknown { const out: unknown[]
 function __any_flat(x: unknown, a: unknown[]): unknown { return __flatten(__listOf(x, "flat"), a.length > 0 ? __asNumber(a[0]) : 1); }
 function __any_reduce(x: unknown, a: unknown[]): unknown { const list = __listOf(x, "reduce"), n = list.length; let i = 0; if (a.length < 2 && n === 0) throw new TypeError("Reduce of empty array with no initial value"); let sum: unknown = a.length > 1 ? a[1] : list[0]; if (a.length < 2) i = 1; for (; i < n; i++) { const k = i; sum = __call(a[0], [sum, list[k], k, x]); } return sum; }
 function __any_reduceRight(x: unknown, a: unknown[]): unknown { const list = __listOf(x, "reduceRight"), n = list.length; let i = 0; if (a.length < 2 && n === 0) throw new TypeError("Reduce of empty array with no initial value"); let sum: unknown = a.length > 1 ? a[1] : list[n - 1]; if (a.length < 2) i = 1; for (; i < n; i++) { const k = n - 1 - i; sum = __call(a[0], [sum, list[k], k, x]); } return sum; }
-function __any_includes(x: unknown, a: unknown[]): unknown { if (typeof x === "string") return x.includes(__textAt(a, 0)); return __listOf(x, "includes").includes(__argument(a, 0)); }
-function __any_indexOf(x: unknown, a: unknown[]): unknown { if (typeof x === "string") return x.indexOf(__textAt(a, 0)); return __listOf(x, "indexOf").indexOf(__argument(a, 0)); }
-function __any_lastIndexOf(x: unknown, a: unknown[]): unknown { if (typeof x === "string") return x.lastIndexOf(__textAt(a, 0)); return __listOf(x, "lastIndexOf").lastIndexOf(__argument(a, 0)); }
+function __any_includes(x: unknown, a: unknown[]): unknown { const from = __numberAt(a, 1, 0); if (typeof x === "string") return x.includes(__textAt(a, 0), from); return __listOf(x, "includes").includes(__argument(a, 0), from); }
+function __any_indexOf(x: unknown, a: unknown[]): unknown { const from = __numberAt(a, 1, 0); if (typeof x === "string") return x.indexOf(__textAt(a, 0), from); return __listOf(x, "indexOf").indexOf(__argument(a, 0), from); }
+function __any_lastIndexOf(x: unknown, a: unknown[]): unknown { if (typeof x === "string") return x.lastIndexOf(__textAt(a, 0), __numberAt(a, 1, Infinity)); return __listOf(x, "lastIndexOf").lastIndexOf(__argument(a, 0), a.length > 1 ? __numberAt(a, 1, 0) : Infinity); }
 function __any_join(x: unknown, a: unknown[]): unknown { return __listOf(x, "join").map((v) => __kind(v) < 2 ? "" : __text(v)).join(a.length > 0 && a[0] !== undefined ? __text(a[0]) : ","); }
 function __any_slice(x: unknown, a: unknown[]): unknown { const from = __numberAt(a, 0, 0), to = __numberAt(a, 1, Infinity); if (typeof x === "string") return x.slice(from, to); return __listOf(x, "slice").slice(from, to); }
 function __any_concat(x: unknown, a: unknown[]): unknown { if (typeof x === "string") { let s: string = x; for (const v of a) s += __text(v); return s; } const out: unknown[] = [...__listOf(x, "concat")]; for (const v of a) { if (Array.isArray(v)) for (const w of __itemsOf(v)) out.push(w); else out.push(v); } return out; }
@@ -3315,8 +3336,8 @@ function __any_toLowerCase(x: unknown, a: unknown[]): unknown { const s = __stri
 function __any_trim(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "trim"); return s.trim(); }
 function __any_trimStart(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "trimStart"); return s.trimStart(); }
 function __any_trimEnd(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "trimEnd"); return s.trimEnd(); }
-function __any_startsWith(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "startsWith"); return a.length > 1 ? s.startsWith(__textAt(a, 0), __asNumber(a[1])) : s.startsWith(__textAt(a, 0)); }
-function __any_endsWith(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "endsWith"); return a.length > 1 ? s.endsWith(__textAt(a, 0), __asNumber(a[1])) : s.endsWith(__textAt(a, 0)); }
+function __any_startsWith(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "startsWith"); return s.startsWith(__textAt(a, 0), __numberAt(a, 1, 0)); }
+function __any_endsWith(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "endsWith"); return s.endsWith(__textAt(a, 0), __numberAt(a, 1, Infinity)); }
 function __any_charAt(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "charAt"); return s.charAt(__numberAt(a, 0, 0)); }
 function __any_charCodeAt(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "charCodeAt"); return s.charCodeAt(__numberAt(a, 0, 0)); }
 function __any_codePointAt(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "codePointAt"); return s.codePointAt(__numberAt(a, 0, 0)); }
@@ -3324,6 +3345,21 @@ function __any_repeat(x: unknown, a: unknown[]): unknown { const s = __stringOf(
 function __any_padStart(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "padStart"); return s.padStart(__numberAt(a, 0, 0), a.length > 1 ? __text(a[1]) : " "); }
 function __any_padEnd(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "padEnd"); return s.padEnd(__numberAt(a, 0, 0), a.length > 1 ? __text(a[1]) : " "); }
 function __any_substring(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "substring"); return s.substring(__numberAt(a, 0, 0), __numberAt(a, 1, Infinity)); }
+function __any_trimLeft(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "trimLeft"); return s.trimStart(); }
+function __any_trimRight(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "trimRight"); return s.trimEnd(); }
+function __any_substr(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "substr"); return s.substr(__numberAt(a, 0, 0), __numberAt(a, 1, Infinity)); }
+function __any_normalize(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "normalize"); return s.normalize(a.length > 0 && a[0] !== undefined ? __text(a[0]) : "NFC"); }
+function __any_toLocaleUpperCase(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "toLocaleUpperCase"); return s.toUpperCase(); }
+function __any_toLocaleLowerCase(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "toLocaleLowerCase"); return s.toLowerCase(); }
+function __any_isWellFormed(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "isWellFormed"); return s.isWellFormed(); }
+function __any_toWellFormed(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "toWellFormed"); return s.toWellFormed(); }
+function __any_copyWithin(x: unknown, a: unknown[]): unknown { const list = __listOf(x, "copyWithin"); return __any_put_all(x, [...list].copyWithin(__numberAt(a, 0, 0), __numberAt(a, 1, 0), __numberAt(a, 2, Infinity))); }
+function __any_put_all(x: unknown, all: unknown[]): unknown { for (let i = 0; i < all.length; i++) __putAt(x, i, all[i]); return x; }
+function __any_toReversed(x: unknown, a: unknown[]): unknown { return [...__listOf(x, "toReversed")].reverse(); }
+function __any_toSorted(x: unknown, a: unknown[]): unknown { const list = [...__listOf(x, "toSorted")], by = __argument(a, 0); if (by === undefined) return list.sort(); return list.sort((p, q) => __valueToNumber(__call(by, [p, q]))); }
+function __any_toSpliced(x: unknown, a: unknown[]): unknown { const list = [...__listOf(x, "toSpliced")]; if (a.length === 0) return list; list.splice(__numberAt(a, 0, 0), a.length > 1 ? __numberAt(a, 1, 0) : Infinity, ...a.slice(2)); return list; }
+function __any_with(x: unknown, a: unknown[]): unknown { const list = [...__listOf(x, "with")], n = list.length, k = Math.trunc(__numberAt(a, 0, 0)), i = k < 0 ? n + k : k; if (!(i >= 0 && i < n)) throw new RangeError("Invalid index : " + k); list[i] = __argument(a, 1); return list; }
+function __any_toLocaleString(x: unknown, a: unknown[]): unknown { if (typeof x === "number") return x.toLocaleString(a.length > 0 && a[0] !== undefined ? __text(a[0]) : "en-US"); if (__kind(x) === 6) return __listOf(x, "").map((v) => __kind(v) < 2 ? "" : __text(__any_toLocaleString(v, a))).join(","); return __text(x); }
 function __any_localeCompare(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "localeCompare"); return s.localeCompare(__textAt(a, 0)); }
 function __any_split(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "split"); const by = __argument(a, 0), n = __numberAt(a, 1, 4294967295); let out: string[] = [s]; if (by instanceof RegExp) out = s.split(by); else if (by !== undefined) out = s.split(__text(by)); return n < out.length ? out.slice(0, n) : out; }
 function __any_replace(x: unknown, a: unknown[]): unknown { return __replaceAny(__stringOf(x, "replace"), __argument(a, 0), __argument(a, 1), false); }
