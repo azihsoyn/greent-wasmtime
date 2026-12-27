@@ -412,7 +412,14 @@ impl<'a> Compiler<'a> {
     /// compile.
     pub(super) fn check_kept(&mut self, func: &Func, place: u32, kept: &State) {
         for (k, t) in kept {
-            if func.narrowed(k) != Some(*t) {
+            // A pass can end with less: `f = { kind: "call", f, x }`, where `f`
+            // was any kind of node.
+            let less = |now: Ty| match (*t, now) {
+                (Ty::Union(all), Ty::Union(now)) => self.members(now).iter().all(|m| self.members(all).contains(m)),
+                (Ty::Union(all), now) => self.members(all).contains(&now),
+                _ => false,
+            };
+            if !func.narrowed(k).is_some_and(|now| now == *t || less(now)) {
                 self.spec.widened.insert((func.name.clone(), place, k.clone()));
             }
         }

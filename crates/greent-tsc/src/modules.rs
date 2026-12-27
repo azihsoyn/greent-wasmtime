@@ -538,6 +538,8 @@ impl Joiner<'_> {
                 super::generic_props::lift(&mut module);
                 if !javascript {
                     module.visit_mut_with(&mut super::objects::LabeledRests);
+                    module.visit_mut_with(&mut super::own_name::Satisfied);
+                    module.visit_mut_with(&mut super::type_maps::NoInfer);
                     module.visit_mut_with(&mut super::untyped_params::Untyped::default());
                     module.visit_mut_with(&mut super::begun::Casts);
                     module.visit_mut_with(&mut super::resume::FromAsync);

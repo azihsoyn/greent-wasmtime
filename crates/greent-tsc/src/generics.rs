@@ -242,9 +242,26 @@ impl<'a> Compiler<'a> {
 
     /// The instance of generic class `i` with these type arguments. If there
     /// is none, the next compile has it, and this one fails.
-    fn class_instance(&self, i: &ast::Ident, args: Vec<Ty>) -> R<usize> {
+    fn class_instance(&self, i: &ast::Ident, mut args: Vec<Ty>) -> R<usize> {
+        for (at, t) in args.iter_mut().enumerate() {
+            if *t == Ty::Void && !i.sym.starts_with("__") && self.keeps(&i.sym, at, 0) {
+                *t = Ty::Undef;
+            }
+        }
         let key = (i.sym.to_string(), args.iter().map(|t| self.ty_key(*t)).collect::<Vec<_>>());
         self.instance_with(i.span, &format!("`{}`", i.sym), key)
+    }
+
+    /// Whether generic class `name` or one that it extends has a field of the
+    /// type of its type parameter `at`. A `void` there is an `undefined`.
+    fn keeps(&self, name: &str, at: usize, depth: usize) -> bool {
+        let Some(decl) = self.generic_classes.get(name) else { return false };
+        let tps = Self::type_param_names(&decl.type_params);
+        let Some(p) = tps.get(at) else { return false };
+        let is = |t: &ast::TsType| matches!(super::strip_ts(t), ast::TsType::TsTypeRef(r) if r.type_params.is_none() && matches!(&r.type_name, ast::TsEntityName::Ident(i) if *i.sym == **p));
+        decl.body.iter().any(|m| matches!(m, ast::ClassMember::ClassProp(f) if !f.is_static && f.type_ann.as_ref().is_some_and(|t| is(&t.type_ann))))
+            || depth < 20
+                && matches!(decl.super_class.as_deref(), Some(ast::Expr::Ident(s)) if decl.super_type_params.iter().flat_map(|a| &a.params).enumerate().any(|(k, t)| is(t) && self.keeps(&s.sym, k, depth + 1)))
     }
 
     /// The class for `key`, which errors call `what`.
@@ -416,6 +433,7 @@ impl<'a> Compiler<'a> {
             self.bind_literals(f, &c.args, &mut env);
             if !self.in_javascript {
                 self.bind_tables(func, (&f.type_params, &pats), &c.args, &mut env);
+                self.bind_keys((&f.type_params, &pats), &c.args, &mut env);
             }
             // A tuple that is expected says that `[a, b]` is one, and a
             // `{ t: "n"; v: number } | { t: "s"; v: string }` that an object

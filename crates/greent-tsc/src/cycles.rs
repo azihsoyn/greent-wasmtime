@@ -282,6 +282,115 @@ fn members(m: &mut ast::Module) {
     m.body.extend(all.made.into_values().map(|a| ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::TsTypeAlias(Box::new(a))))));
 }
 
+/// Object types and aliases of other types by name, with the names of their
+/// type parameters.
+type Plain = HashMap<String, Option<(Vec<String>, ast::TsType)>>;
+
+fn plain(m: &ast::Module) -> Plain {
+    let params = |p: &Option<Box<ast::TsTypeParamDecl>>| p.iter().flat_map(|p| &p.params).map(|p| p.name.sym.to_string()).collect::<Vec<_>>();
+    let mut all = Plain::new();
+    for i in &m.body {
+        let d = match i {
+            ast::ModuleItem::Stmt(ast::Stmt::Decl(d)) => d,
+            ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(e)) => &e.decl,
+            _ => continue,
+        };
+        let (name, t) = match d {
+            ast::Decl::TsTypeAlias(t) => (&t.id, Some((params(&t.type_params), (*t.type_ann).clone()))),
+            ast::Decl::TsInterface(t) => {
+                let own = ast::TsType::TsTypeLit(ast::TsTypeLit { span: t.span, members: t.body.body.clone() });
+                (&t.id, t.extends.is_empty().then(|| (params(&t.type_params), own)))
+            }
+            ast::Decl::Class(c) => (&c.ident, None),
+            _ => continue,
+        };
+        all.entry(name.sym.to_string()).and_modify(|t| *t = None).or_insert(t);
+    }
+    all
+}
+
+/// Type arguments in place of the type parameters.
+struct Given<'a>(HashMap<&'a str, &'a ast::TsType>);
+
+impl VisitMut for Given<'_> {
+    fn visit_mut_ts_type(&mut self, t: &mut ast::TsType) {
+        if let ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::Ident(i), type_params: None, .. }) = t {
+            if let Some(given) = self.0.get(&*i.sym) {
+                *t = (*given).clone();
+                return;
+            }
+        }
+        t.visit_mut_children_with(self);
+    }
+}
+
+/// The object types that `t` is a union of, with the members of each. `None`
+/// if it is something else, or if a name has two types.
+fn objects(t: &ast::TsType, names: &Plain, depth: usize) -> Option<Vec<Vec<ast::TsTypeElement>>> {
+    use ast::TsUnionOrIntersectionType as U;
+    let all = match super::strip_ts(t) {
+        ast::TsType::TsTypeLit(l) if super::records::index_and_others(&l.members).is_none() => vec![l.members.clone()],
+        ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::Ident(i), type_params, .. }) if depth < 20 => {
+            let args: Vec<&ast::TsType> = type_params.iter().flat_map(|p| &p.params).map(|t| &**t).collect();
+            match (names.get(&*i.sym), &args[..]) {
+                (None, [of]) if &*i.sym == "Readonly" => objects(of, names, depth + 1)?,
+                (Some(Some((params, t))), args) if params.len() == args.len() => {
+                    let mut t = t.clone();
+                    t.visit_mut_with(&mut Given(params.iter().map(|p| &**p).zip(args.iter().copied()).collect()));
+                    objects(&t, names, depth + 1)?
+                }
+                _ => return None,
+            }
+        }
+        ast::TsType::TsUnionOrIntersectionType(U::TsUnionType(u)) => u.types.iter().map(|t| objects(t, names, depth)).collect::<Option<Vec<_>>>()?.concat(),
+        ast::TsType::TsUnionOrIntersectionType(U::TsIntersectionType(u)) => {
+            let key = |m: &ast::TsTypeElement| match m {
+                ast::TsTypeElement::TsPropertySignature(p) => Some(p.key.as_ident()?.sym.clone()),
+                ast::TsTypeElement::TsMethodSignature(m) => Some(m.key.as_ident()?.sym.clone()),
+                _ => None,
+            };
+            let mut all = vec![Vec::new()];
+            for t in &u.types {
+                let mut next = Vec::new();
+                for own in objects(t, names, depth)? {
+                    for members in &all {
+                        let mut members: Vec<ast::TsTypeElement> = members.clone();
+                        for m in &own {
+                            let name = key(m)?;
+                            if members.iter().any(|o| key(o).is_some_and(|o| o == name)) {
+                                return None;
+                            }
+                            members.push(m.clone());
+                        }
+                        next.push(members);
+                    }
+                }
+                all = next;
+            }
+            all
+        }
+        _ => return None,
+    };
+    (all.len() <= 64).then_some(all)
+}
+
+/// `{ pos: Pos } & ({ k: "neg"; e: E } | { k: "num" })` as the union of
+/// `{ pos: Pos; k: "neg"; e: E }` and `{ pos: Pos; k: "num" }`.
+struct Joined<'a>(&'a Plain);
+
+impl VisitMut for Joined<'_> {
+    fn visit_mut_ts_type(&mut self, t: &mut ast::TsType) {
+        if let ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsIntersectionType(u)) = t {
+            let span = u.span;
+            if let Some(all) = objects(t, self.0, 0) {
+                let mut types: Vec<_> = all.into_iter().map(|members| Box::new(ast::TsType::TsTypeLit(ast::TsTypeLit { span, members }))).collect();
+                *t = if types.len() == 1 { *types.remove(0) } else { ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(ast::TsUnionType { span, types })) };
+            }
+        }
+        t.visit_mut_children_with(self);
+    }
+}
+
 /// Rewrites the type aliases of a file that name themselves.
 pub(super) fn rewrite(m: &mut ast::Module) {
     fields(m);
@@ -300,7 +409,9 @@ pub(super) fn rewrite(m: &mut ast::Module) {
         return;
     }
     let mut made = Vec::new();
+    let known = plain(m);
     for t in m.body.iter_mut().filter_map(alias).filter(|t| own.iter().any(|o| *o == *t.id.sym)) {
+        t.type_ann.visit_mut_with(&mut Joined(&known));
         // `type L = { next: L | null }` declares an object type already.
         if !matches!(super::strip_ts(&t.type_ann), ast::TsType::TsTypeLit(_)) {
             let from = t.clone();

@@ -457,10 +457,14 @@ impl<'a> Compiler<'a> {
                     // the same field, which gets another value.
                     let old = self.classes[id].parent.and_then(|k| self.classes[k].fields.iter().find(|(f, _)| *f == *key.sym)).map(|f| f.1);
                     if let (Some(old), true) = (old, p.value.is_some() || p.declare || self.is_abstract_field(id, &key.sym)) {
-                        let new = match &p.type_ann {
+                        let mut new = match &p.type_ann {
                             Some(t) => self.ty(&t.type_ann)?,
                             None => old,
                         };
+                        // `code;`, which only the constructor gives a value.
+                        if self.is_unknown(new) && !self.is_unknown(old) && p.value.is_none() {
+                            new = old;
+                        }
                         if new == old || (new.numeric() && old.numeric()) || self.assignable(old, new) {
                             if let Some(t) = &p.type_ann {
                                 let literals = self.literals(&t.type_ann, 0);
@@ -2094,7 +2098,7 @@ impl<'a> Compiler<'a> {
 
     /// What `make(one, t)` gives for the value on the stack, a union `of` the
     /// types `all`: `one` is the value as the `t` that it is.
-    fn each_member(&mut self, func: &mut Func, span: Span, of: Ty, all: Vec<Ty>, mut make: impl FnMut(&mut Self, &mut Func, ast::Expr, Ty) -> R<Ty>) -> R<Ty> {
+    pub(super) fn each_member(&mut self, func: &mut Func, span: Span, of: Ty, all: Vec<Ty>, mut make: impl FnMut(&mut Self, &mut Func, ast::Expr, Ty) -> R<Ty>) -> R<Ty> {
         let n = func.label_ids;
         func.label_ids += 1;
         let (any, one) = (format!("%any{n}"), format!("%one{n}"));

@@ -1,0 +1,17 @@
+<section style="max-width:320px;margin-top:0;color:red"><h2>Todos (1)</h2><ul><li><input type="checkbox"> write &lt;code&gt;</li><li class="done"><input type="checkbox" checked> say &quot;hi&quot; &amp; go</li></ul><hr></section>
+cleanup
+<section style="max-width:320px;margin-top:0;color:red"><h2>Todos (0)</h2><ul><li class="done"><input type="checkbox" checked> write &lt;code&gt;</li><li class="done"><input type="checkbox" checked> say &quot;hi&quot; &amp; go</li></ul><hr></section>
+cleanup
+<section style="max-width:320px;margin-top:0;color:red"><h2>Todos (2)</h2><ul><li class="done"><input type="checkbox" checked> write &lt;code&gt;</li></ul><hr></section>
+cleanup
+<section style="max-width:320px;margin-top:0;color:red"><h2>Todos (2)</h2><ul><li><input type="checkbox"> say &quot;hi&quot; &amp; go</li><li><input type="checkbox"> new</li></ul><hr></section>
+cleanup
+4 3 Signal(all) 3 15
+[ 'n=10 total=0', 'n=11 total=10', 'n=13 total=21' ] <b>4</b>
+35 [
+  'home',
+  '<h1>Hello Jürgen</h1>',
+  '<h1>a</h1><p data-post="41">Post 42</p>',
+  '<table><tr><td>0</td><td>0</td><td>0</td></tr><tr><td>0</td><td>1</td><td>2</td></tr></table>',
+  '404 /none'
+] 21722

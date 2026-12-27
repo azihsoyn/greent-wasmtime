@@ -878,8 +878,10 @@ impl<'a> Compiler<'a> {
             let (key, optional, ty, literals) = match e {
                 ast::TsTypeElement::TsPropertySignature(p) => {
                     let Some(t) = &p.type_ann else { return self.err(p.span, "a field needs a type") };
+                    // First, as its error ends a type without end.
+                    let ty = self.ty(&t.type_ann)?;
                     strings = self.only_strings(&t.type_ann);
-                    (&p.key, p.optional, self.ty(&t.type_ann)?, self.literals(&t.type_ann, 0))
+                    (&p.key, p.optional, ty, self.literals(&t.type_ann, 0))
                 }
                 ast::TsTypeElement::TsMethodSignature(m) => {
                     if m.type_params.is_some() {
@@ -1280,6 +1282,9 @@ impl<'a> Compiler<'a> {
                 format!("{}\n{}", self.get_field(c, idx), self.convert(Ty::Fn(f), to))
             }
             (Ty::Obj(a), Ty::Obj(b)) if !self.open(b) && !self.subclass(a, b) => format!("ref.cast {}\n", self.wt(to)),
+            // A `(b: boolean) => void` that is taken for a `(n: number) =>
+            // void`: calling it with a number is an error of the program.
+            (Ty::Num | Ty::Int | Ty::Opt | Ty::Bool, _) | (_, Ty::Num | Ty::Int | Ty::Opt | Ty::Bool) if from != Ty::Void && to != Ty::Void && self.wt(from) != self.wt(to) => "unreachable\n".into(),
             _ => String::new(),
         }
     }
@@ -1329,8 +1334,16 @@ impl<'a> Compiler<'a> {
                 let _ = writeln!(out, "(ref.test (ref ${}) (local.get $o)))", self.cname(c));
                 continue;
             }
-            let ids = self.implementers(c);
+            let mut ids = self.implementers(c);
             if let Access::Is(_) = a {
+                // One that takes a boolean goes where a `{ w(v: any): void }`
+                // is, and this goes where one that takes a number is. The
+                // first is still none that takes a number.
+                if !self.in_javascript {
+                    let name = &self.classes[c].name;
+                    let direct = |id: usize| id == c || self.spec.flows.contains(&(self.classes[id].name.clone(), name.clone()));
+                    ids.retain(|&id| self.classes[id].object.is_none() || direct(id) || self.conforms(c, id));
+                }
                 out.push_str("block $is (result (ref $O))\nlocal.get $o\nbr_on_cast $is eqref (ref $O)\ndrop\ni32.const 0\nreturn\nend\nstruct.get $O 0");
                 let _ = writeln!(out, "{}\nlocal.set $id\ni32.const 0", self.class_number());
                 for id in ids {
@@ -1449,7 +1462,13 @@ impl<'a> Compiler<'a> {
                     }
                     self.flow(want, ty);
                     let (obj, cn) = cast(self, idx);
-                    Ok(format!("{obj}struct.get ${cn} {idx}\n{}", self.convert(ty, want)))
+                    // One that is not there yet, read as an optional one.
+                    let to = match want {
+                        Ty::Opt if ty == Ty::Num && self.begun(id, &name) => String::new(),
+                        Ty::Union(_) if !matches!(ty, Ty::Union(_)) && self.begun(id, &name) => Self::begun_code(ty).into(),
+                        _ => self.convert(ty, want),
+                    };
+                    Ok(format!("{obj}struct.get ${cn} {idx}\n{to}"))
                 }
                 None if self.classes[id].methods.contains_key(&name) => {
                     // `s.transform?.(m)` with `transform?(m: M): S`.
@@ -1801,6 +1820,12 @@ impl<'a> Compiler<'a> {
     /// An object literal: an instance of the object type `hint`, or of a type
     /// made from its values.
     pub(super) fn object_lit(&mut self, func: &mut Func, o: &ast::ObjectLit, hint: Option<Ty>) -> R<Ty> {
+        if let Some(ty) = hint.and_then(|h| self.made_for(func, h)) {
+            let before = std::mem::replace(&mut self.beginning, true);
+            let made = self.object_lit(func, o, Some(ty));
+            self.beginning = before;
+            return made;
+        }
         let without = self.cast_without_over(func, o);
         let o = without.as_ref().unwrap_or(o);
         if let Some((o, types)) = self.typed_setters(o, hint).filter(|_| !self.in_javascript) {

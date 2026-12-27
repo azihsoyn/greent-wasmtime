@@ -113,6 +113,21 @@ impl Compiler<'_> {
         !self.in_javascript && !func.name.starts_with("__") && matches!(uncast(e), ast::Expr::Object(_)) && matches!(want, Ty::Obj(c) if self.classes[c].object.is_some())
     }
 
+    /// Whether `a` and `b` are object types with fields of the same names.
+    pub(super) fn twins(&self, a: usize, b: usize) -> bool {
+        let (a, b) = (&self.classes[a], &self.classes[b]);
+        a.object.is_some() && b.object.is_some() && a.fields.len() == b.fields.len() && a.fields.iter().all(|f| b.fields.iter().any(|g| g.0 == f.0))
+    }
+
+    /// The type that a literal for a `t` is made as (`Spec::made_as`).
+    pub(super) fn made_for(&self, func: &Func, t: Ty) -> Option<Ty> {
+        let Ty::Obj(c) = t else { return None };
+        if self.in_javascript || self.spec.made_as.is_empty() || func.name.starts_with("__") {
+            return None;
+        }
+        self.spec.made_as.get(&self.classes[c].name)?.as_ref().map(|k| self.key_ty(k))
+    }
+
     /// The code for a field that is not there yet; false if there is none.
     pub(super) fn begin_field(&mut self, func: &mut Func, id: usize, idx: usize) -> bool {
         let (name, ty) = self.classes[id].fields[idx - 1].clone();

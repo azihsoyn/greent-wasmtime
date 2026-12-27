@@ -32,7 +32,7 @@ fn named(t: &ast::TsType) -> Option<(&str, &[Box<ast::TsType>])> {
     Some((&i.sym, r.type_params.as_ref().map_or(&[][..], |p| &p.params[..])))
 }
 
-fn is_never(t: &ast::TsType) -> bool {
+pub(super) fn is_never(t: &ast::TsType) -> bool {
     matches!(strip_ts(t), ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsNeverKeyword)
 }
 
@@ -66,6 +66,19 @@ fn cased(name: &str, s: &str) -> Option<String> {
 
 pub(super) fn is_name(t: &ast::TsType, name: &str) -> bool {
     matches!(super::strip_ts(t), ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::Ident(i), type_params: None, .. }) if *i.sym == *name)
+}
+
+/// `NoInfer<T>` as `T`.
+pub(super) struct NoInfer;
+
+impl VisitMut for NoInfer {
+    fn visit_mut_ts_type(&mut self, t: &mut ast::TsType) {
+        t.visit_mut_children_with(self);
+        let ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::Ident(i), type_params: Some(p), .. }) = t else { return };
+        if let ("NoInfer", [_]) = (&*i.sym, &p.params[..]) {
+            *t = *p.params.remove(0);
+        }
+    }
 }
 
 /// Writes types in the place of type parameters.
@@ -302,6 +315,46 @@ impl<'a> Compiler<'a> {
             },
             _ => None,
         })
+    }
+
+    /// Whether `t` has a `Record<S, V>` for a type parameter `name` that is `S`.
+    fn has_keys(&self, t: &ast::TsType, name: &str, depth: usize) -> bool {
+        let any = |members: &[ast::TsTypeElement], name: &str| {
+            members.iter().any(|m| matches!(m, ast::TsTypeElement::TsPropertySignature(p) if p.type_ann.as_ref().is_some_and(|t| self.has_keys(&t.type_ann, name, depth + 1))))
+        };
+        match strip_ts(t) {
+            _ if depth > 8 => false,
+            ast::TsType::TsTypeLit(l) => any(&l.members, name),
+            ast::TsType::TsMappedType(m) => m.type_param.constraint.as_ref().is_some_and(|c| is_name(c, name)),
+            ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::Ident(i), type_params: Some(p), .. }) => match (&*i.sym, &p.params[..]) {
+                ("Record", [k, _]) => is_name(k, name),
+                ("Readonly" | "Partial", [t]) => self.has_keys(t, name, depth + 1),
+                (of, args) => args.iter().enumerate().filter(|a| is_name(a.1, name)).any(|(at, _)| {
+                    let own = |types: &Option<Box<ast::TsTypeParamDecl>>| types.iter().flat_map(|t| &t.params).nth(at).map(|p| p.name.sym.to_string());
+                    match (self.generic_objects.get(of), self.aliases.get(of)) {
+                        (Some(g), _) => own(g.type_params).is_some_and(|n| any(g.members, &n)),
+                        (None, Some(a)) => own(&a.type_params).is_some_and(|n| self.has_keys(&a.type_ann, &n, depth + 1)),
+                        _ => false,
+                    }
+                }),
+            },
+            _ => false,
+        }
+    }
+
+    /// The `S extends string` of `machine({ states: { idle: ..., busy: ... } })`
+    /// for a `states: Record<S, State>`, whatever the values are: a string.
+    pub(super) fn bind_keys(&self, (types, params): (&Option<Box<ast::TsTypeParamDecl>>, &[&ast::Pat]), args: &[ast::ExprOrSpread], env: &mut Env) {
+        for p in types.iter().flat_map(|t| &t.params) {
+            let text = p.constraint.as_ref().is_some_and(|c| matches!(strip_ts(c), ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsStringKeyword));
+            let told = |(q, a): (&&ast::Pat, &ast::ExprOrSpread)| {
+                let ast::Pat::Ident(b) = q else { return false };
+                a.spread.is_none() && super::strip(&a.expr).is_object() && b.type_ann.as_ref().is_some_and(|t| self.has_keys(&t.type_ann, &p.name.sym, 0))
+            };
+            if text && !env.contains_key(&*p.name.sym) && params.iter().zip(args).any(told) {
+                env.insert(p.name.sym.to_string(), Ty::Str);
+            }
+        }
     }
 
     /// Whether `t` is a `Record<string, "int" | "text">`.

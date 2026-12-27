@@ -1,0 +1,16 @@
+98 0202094b7265697320e2ad950001000000000000e03f000000000000f4bf id,name,kind,points,tags,parent,hidden
+Kreis ⭕ Map(2) { 'r' => 3, 'z' => -300 } { x: 0.6666666666666666, y: 4 } 1 true
+RangeError: need 1 bytes at 40, have 0
+Error: 1 bytes are left
+[
+  [ 1, true ],
+  [ 1, true ],
+  [ 1, true ],
+  [ 2, true ],
+  [ 6, true ],
+  [ 8, true ]
+]
+48056 ac5ad8b4 [ [ 4, 1 ], [ 1, 2 ], [ 2, 3 ], [ 3, 3 ] ]
+12 16506 0.343 [ 'fb17cbe8', '6bd06d49', 'd272fea5' ]
+48056 true of dog green quick jumps of blocks green ov
+the checksum does not match

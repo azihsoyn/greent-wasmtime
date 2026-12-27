@@ -459,13 +459,14 @@ pub(super) fn kind(name: &str) -> Option<&'static str> {
 
 /// Functions of the language that are values in TypeScript, with the types of
 /// their parameters: `xs.map(Math.floor)`.
-const VALUES: [(&str, &str, &str); 12] = [
+const VALUES: [(&str, &str, &str); 13] = [
     ("Math", "number", "abs acos acosh asin asinh atan atanh cbrt ceil clz32 cos cosh exp expm1 floor fround log log10 log1p log2 round sign sin sinh sqrt tan tanh trunc"),
     ("Math", "number,number", "atan2 imul pow"),
     ("Math", "...number", "hypot max min"),
     ("Number", "unknown", "isFinite isInteger isNaN isSafeInteger"),
     ("Number", "string", "parseFloat"),
     ("Array", "unknown", "isArray"),
+    ("Object", "unknown,unknown", "is"),
     ("String", "...number", "fromCharCode fromCodePoint"),
     ("JSON", "unknown", "stringify"),
     ("Date", "string", "parse"),
