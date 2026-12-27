@@ -1,5 +1,5 @@
 diff --git a/cranelift/codegen/src/jump_thread.rs b/cranelift/codegen/src/jump_thread.rs
-index 67a7066..4292469 100644
+index 67a7066f..42924695 100644
 --- a/cranelift/codegen/src/jump_thread.rs
 +++ b/cranelift/codegen/src/jump_thread.rs
 @@ -8,6 +8,10 @@
@@ -116,7 +116,7 @@ index 67a7066..4292469 100644
                  let args: Vec<_> = pos
 diff --git a/cranelift/filetests/filetests/isa/aarch64/jump-thread-select.clif b/cranelift/filetests/filetests/isa/aarch64/jump-thread-select.clif
 new file mode 100644
-index 0000000..0034063
+index 00000000..0034063e
 --- /dev/null
 +++ b/cranelift/filetests/filetests/isa/aarch64/jump-thread-select.clif
 @@ -0,0 +1,134 @@
@@ -256,7 +256,7 @@ index 0000000..0034063
 +
 diff --git a/cranelift/filetests/filetests/runtests/jump-thread-select.clif b/cranelift/filetests/filetests/runtests/jump-thread-select.clif
 new file mode 100644
-index 0000000..ed973e0
+index 00000000..ed973e0a
 --- /dev/null
 +++ b/cranelift/filetests/filetests/runtests/jump-thread-select.clif
 @@ -0,0 +1,85 @@

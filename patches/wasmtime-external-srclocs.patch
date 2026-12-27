@@ -1,8 +1,8 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index a71a4c0..3013855 100644
+index ec336b34..43779bac 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -1655,6 +1655,7 @@ dependencies = [
+@@ -1627,6 +1627,7 @@ dependencies = [
  name = "greent-llvm"
  version = "0.1.0"
  dependencies = [
@@ -11,7 +11,7 @@ index a71a4c0..3013855 100644
   "object 0.40.0",
   "wasmtime-environ",
 diff --git a/cranelift/codegen/src/machinst/buffer.rs b/cranelift/codegen/src/machinst/buffer.rs
-index 7af51c9..561dfd8 100644
+index 7af51c97..561dfd8a 100644
 --- a/cranelift/codegen/src/machinst/buffer.rs
 +++ b/cranelift/codegen/src/machinst/buffer.rs
 @@ -466,11 +466,13 @@ impl DerefMut for MachBufferFinalized {
@@ -46,10 +46,10 @@ index 7af51c9..561dfd8 100644
              }),
              nop_units: Vec::new(),
 diff --git a/crates/cranelift/src/compiler.rs b/crates/cranelift/src/compiler.rs
-index fc8dc9d..eb8796e 100644
+index a5c57c18..115c9028 100644
 --- a/crates/cranelift/src/compiler.rs
 +++ b/crates/cranelift/src/compiler.rs
-@@ -880,7 +880,9 @@ impl wasmtime_environ::Compiler for Compiler {
+@@ -941,7 +941,9 @@ impl wasmtime_environ::Compiler for Compiler {
                  input.body.clone(),
              ) {
                  return Ok(CompiledFunctionBody {
@@ -60,7 +60,7 @@ index fc8dc9d..eb8796e 100644
                      needs_gc_heap: false,
                  });
              }
-@@ -1785,7 +1787,11 @@ impl Compiler {
+@@ -1846,7 +1848,11 @@ impl Compiler {
      }
  
      /// greent patch: code from the external compiler as a `CompiledFunction`.
@@ -73,7 +73,7 @@ index fc8dc9d..eb8796e 100644
          let call_kind = match self.isa.triple().architecture {
              target_lexicon::Architecture::Aarch64(_) => (cranelift_codegen::binemit::Reloc::Arm64Call, 0),
              _ => (cranelift_codegen::binemit::Reloc::X86CallPCRel4, -4),
-@@ -1813,15 +1819,25 @@ impl Compiler {
+@@ -1874,15 +1880,25 @@ impl Compiler {
                  code: crate::env_trap_to_clif(trap),
              })
              .collect();
@@ -102,7 +102,7 @@ index fc8dc9d..eb8796e 100644
      }
  
 diff --git a/crates/environ/src/compile/mod.rs b/crates/environ/src/compile/mod.rs
-index c51b492..66a64b5 100644
+index c51b492e..66a64b56 100644
 --- a/crates/environ/src/compile/mod.rs
 +++ b/crates/environ/src/compile/mod.rs
 @@ -65,6 +65,9 @@ pub struct ExternalCode {

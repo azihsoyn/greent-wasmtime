@@ -1,5 +1,5 @@
 diff --git a/crates/wasmtime/src/runtime/vm/libcalls.rs b/crates/wasmtime/src/runtime/vm/libcalls.rs
-index 511b143..96641a0 100644
+index 0bc9b279..976300c8 100644
 --- a/crates/wasmtime/src/runtime/vm/libcalls.rs
 +++ b/crates/wasmtime/src/runtime/vm/libcalls.rs
 @@ -265,9 +265,11 @@ fn memory_grow(
@@ -18,10 +18,10 @@ index 511b143..96641a0 100644
      }
      let object = Growable::Memory(instance, memory_index);
 diff --git a/crates/wasmtime/src/runtime/vm/memory.rs b/crates/wasmtime/src/runtime/vm/memory.rs
-index d727b65..cd73471 100644
+index 3f59a3d5..9a04540d 100644
 --- a/crates/wasmtime/src/runtime/vm/memory.rs
 +++ b/crates/wasmtime/src/runtime/vm/memory.rs
-@@ -365,7 +365,7 @@ impl Memory {
+@@ -375,7 +375,7 @@ impl Memory {
      ) -> Result<Option<usize>, Error> {
          let result = match self {
              Memory::Local(mem) => mem.grow(delta_pages, limiter).await?,
@@ -31,7 +31,7 @@ index d727b65..cd73471 100644
          match result {
              Some((old, _new)) => Ok(Some(old)),
 diff --git a/crates/wasmtime/src/runtime/vm/memory/shared_memory.rs b/crates/wasmtime/src/runtime/vm/memory/shared_memory.rs
-index 9bab3cf..c732529 100644
+index 9bab3cf3..c7325294 100644
 --- a/crates/wasmtime/src/runtime/vm/memory/shared_memory.rs
 +++ b/crates/wasmtime/src/runtime/vm/memory/shared_memory.rs
 @@ -115,10 +115,52 @@ impl SharedMemory {

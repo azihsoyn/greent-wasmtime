@@ -1,8 +1,8 @@
 diff --git a/crates/wasmtime/src/engine.rs b/crates/wasmtime/src/engine.rs
-index 27efe2ec..cc3c71e6 100644
+index 1431cfb4..1a4615fc 100644
 --- a/crates/wasmtime/src/engine.rs
 +++ b/crates/wasmtime/src/engine.rs
-@@ -951,7 +951,9 @@ impl Engine {
+@@ -955,7 +955,9 @@ impl Engine {
      /// stacks does, would take much more memory. Off by default.
      ///
      /// Turn it on only if no two threads run guest code in one memory: while a
@@ -14,10 +14,10 @@ index 27efe2ec..cc3c71e6 100644
      pub fn set_dense_memories(&self, dense: bool) {
          self.inner.dense_memories.store(dense, Ordering::Relaxed);
 diff --git a/crates/wasmtime/src/runtime/memory.rs b/crates/wasmtime/src/runtime/memory.rs
-index e89afa0d..e748cf8a 100644
+index f17bd390..19a25315 100644
 --- a/crates/wasmtime/src/runtime/memory.rs
 +++ b/crates/wasmtime/src/runtime/memory.rs
-@@ -1032,8 +1032,11 @@ pub unsafe trait LinearMemory: Any + Send + Sync {
+@@ -1094,8 +1094,11 @@ pub unsafe trait LinearMemory: Any + Send + Sync {
  
      /// greent patch: called right after the memory is created when
      /// [`Engine::set_dense_memories`](crate::Engine::set_dense_memories) is on.
@@ -30,7 +30,7 @@ index e89afa0d..e748cf8a 100644
  }
  
  /// A copy-on-write image of the initial contents of a linear memory.
-@@ -1346,6 +1349,13 @@ pub struct SharedMemory {
+@@ -1408,6 +1411,13 @@ pub struct SharedMemory {
  }
  
  impl SharedMemory {
@@ -58,10 +58,10 @@ index 0037aaec..cec49650 100644
          // Two equal semi-spaces, as the copying collector lays out a heap of
          // its own (`round_down_heap_capacity`).
 diff --git a/crates/wasmtime/src/runtime/vm/memory.rs b/crates/wasmtime/src/runtime/vm/memory.rs
-index feaac7c5..37771bdf 100644
+index 44a8bbe8..fddf9e72 100644
 --- a/crates/wasmtime/src/runtime/vm/memory.rs
 +++ b/crates/wasmtime/src/runtime/vm/memory.rs
-@@ -174,7 +174,7 @@ impl Memory {
+@@ -175,7 +175,7 @@ impl Memory {
          let mut allocation = creator.new_memory(&request)?;
  
          if engine.dense_memories() {
@@ -70,7 +70,7 @@ index feaac7c5..37771bdf 100644
          }
          let memory = LocalMemory::new(ty, &memory_tunables, allocation, memory_image)?;
          Ok(if ty.shared {
-@@ -508,6 +508,11 @@ pub struct LocalMemory {
+@@ -518,6 +518,11 @@ pub struct LocalMemory {
  }
  
  impl LocalMemory {
@@ -83,10 +83,10 @@ index feaac7c5..37771bdf 100644
          ty: &wasmtime_environ::Memory,
          memory_tunables: &MemoryTunables<'_>,
 diff --git a/crates/wasmtime/src/runtime/vm/memory/mmap.rs b/crates/wasmtime/src/runtime/vm/memory/mmap.rs
-index fb499a2e..c1dfa926 100644
+index 5bc31123..b9ed4e3a 100644
 --- a/crates/wasmtime/src/runtime/vm/memory/mmap.rs
 +++ b/crates/wasmtime/src/runtime/vm/memory/mmap.rs
-@@ -253,7 +253,7 @@ unsafe impl LinearMemory for MmapMemory {
+@@ -276,7 +276,7 @@ unsafe impl LinearMemory for MmapMemory {
              }
  
              if self.dense {
@@ -95,7 +95,7 @@ index fb499a2e..c1dfa926 100644
              }
              self.mmap = try_new::<Arc<_>>(new_mmap)?;
              self.populated = 0;
-@@ -325,8 +325,8 @@ unsafe impl LinearMemory for MmapMemory {
+@@ -348,8 +348,8 @@ unsafe impl LinearMemory for MmapMemory {
          Ok(true)
      }
  

@@ -604,6 +604,8 @@ Sightglass's default suite of 29 programs, on 8 arm64 GitHub runners, over 8 cod
 
 `patches/wasmtime-mask32.patch`, `GREENT_CRANELIFT_MASK32` (`=0` turns it off). Code that keeps 32-bit values in `i64` takes the low 32 bits with `x & 0xffffffff` again and again.
 
+(When greent moved to upstream of 2026-12-24, the x86_64 `mov` was upstream too, so the patch keeps only the rules for a shift and a mask.)
+
 - x86_64: the constant in an `and` is a sign-extended 32-bit one, so `0xffffffff` was loaded from memory each time. It is now a 32-bit `mov`, which clears the upper half. `(x << k) & mask`, where the result is the low 32 bits of the shifted value, is one 32-bit shift.
 - arm64: the same shift and mask become one 32-bit `lsl`. `(x >> k) & mask`, where the mask is a run of ones from bit 0, becomes one `ubfx`.
 
@@ -1492,7 +1494,7 @@ Numbers are the increase with the change off (+ means the change saves).
 | change | Sightglass x86_64 | Sightglass arm64 | QuickJS instructions, 2 runs (arm64) | verdict |
 | --- | ---: | ---: | ---: | --- |
 | EDGE_SINK | +0.85% | +0.91% | +4.83%, +3.15% | fewer instructions broadly; saves 1–2% of QuickJS's time (2026-12-18, below) |
-| EPILOGUE_ADD (x64) | +0.32% | — | — | helps broadly (same as upstream #15674) |
+| EPILOGUE_ADD (x64) | +0.32% | — | — | helps broadly (same as upstream #15674, which replaces it since 2026-12-24) |
 | STACK_SLACK (aarch64) | — | +0.34% | +0.32%, +0.64% | helps broadly |
 | CMP_CONST (aarch64) | — | −0.00% | +1.76%, +1.30% | helps QuickJS |
 | SMALL_BR_TABLE | +0.09% | +0.02% | +1.07%, +0.70% | helps QuickJS |

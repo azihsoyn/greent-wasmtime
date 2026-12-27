@@ -1,8 +1,8 @@
 diff --git a/cranelift/codegen/src/isa/aarch64/inst.isle b/cranelift/codegen/src/isa/aarch64/inst.isle
-index f4a259f9..a986fc16 100644
+index 7229dd1e..b23975ba 100644
 --- a/cranelift/codegen/src/isa/aarch64/inst.isle
 +++ b/cranelift/codegen/src/isa/aarch64/inst.isle
-@@ -3829,6 +3829,16 @@
+@@ -3836,6 +3836,16 @@
              (_ Unit (emit (MInst.LoadP64 dst1 dst2 amode flags))))
          (value_regs dst1 dst2)))
  
@@ -20,10 +20,10 @@ index f4a259f9..a986fc16 100644
  ;; widths.
  (attr aarch64_store8 (veri chain))
 diff --git a/cranelift/codegen/src/isa/aarch64/lower.isle b/cranelift/codegen/src/isa/aarch64/lower.isle
-index 2f3399fc..3621dfd4 100644
+index d7e5523e..d7e1f463 100644
 --- a/cranelift/codegen/src/isa/aarch64/lower.isle
 +++ b/cranelift/codegen/src/isa/aarch64/lower.isle
-@@ -2902,32 +2902,32 @@
+@@ -2965,32 +2965,32 @@
  (rule store_i8_aarch64_store8 (lower
         (store (little_or_native_endian flags) value @ (value_type $I8) address offset))
        (side_effect

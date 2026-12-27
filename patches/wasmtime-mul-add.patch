@@ -1,8 +1,8 @@
 diff --git a/cranelift/codegen/src/isa/aarch64/lower.isle b/cranelift/codegen/src/isa/aarch64/lower.isle
-index cec4716..7a9133c 100644
+index 173329cd..f3cc1abb 100644
 --- a/cranelift/codegen/src/isa/aarch64/lower.isle
 +++ b/cranelift/codegen/src/isa/aarch64/lower.isle
-@@ -949,6 +949,15 @@
+@@ -960,6 +960,15 @@
  
  ;;;; Rules for `imul` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
  
@@ -19,7 +19,7 @@ index cec4716..7a9133c 100644
  (rule imul_base_case -3 (lower (imul (ty_int_ref_scalar_64_extract ty) x y))
        (madd ty x y (zero_reg)))
 diff --git a/cranelift/codegen/src/isa/aarch64/lower/isle.rs b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
-index 9f525fa..5c75ddc 100644
+index 9f525fa2..5c75ddc5 100644
 --- a/cranelift/codegen/src/isa/aarch64/lower/isle.rs
 +++ b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
 @@ -316,6 +316,15 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
@@ -58,7 +58,7 @@ index 9f525fa..5c75ddc 100644
      static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 diff --git a/cranelift/filetests/filetests/isa/aarch64/mul-add-const.clif b/cranelift/filetests/filetests/isa/aarch64/mul-add-const.clif
 new file mode 100644
-index 0000000..0386888
+index 00000000..03868884
 --- /dev/null
 +++ b/cranelift/filetests/filetests/isa/aarch64/mul-add-const.clif
 @@ -0,0 +1,97 @@
@@ -161,7 +161,7 @@ index 0000000..0386888
 +
 diff --git a/cranelift/filetests/filetests/runtests/mul-add-const.clif b/cranelift/filetests/filetests/runtests/mul-add-const.clif
 new file mode 100644
-index 0000000..014bfad
+index 00000000..014bfad2
 --- /dev/null
 +++ b/cranelift/filetests/filetests/runtests/mul-add-const.clif
 @@ -0,0 +1,579 @@

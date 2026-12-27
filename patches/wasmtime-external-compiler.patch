@@ -1,8 +1,8 @@
 diff --git a/cranelift/codegen/src/isa/aarch64/abi.rs b/cranelift/codegen/src/isa/aarch64/abi.rs
-index 7bc6207..ea6033b 100644
+index 162f5911..ea50f0a4 100644
 --- a/cranelift/codegen/src/isa/aarch64/abi.rs
 +++ b/cranelift/codegen/src/isa/aarch64/abi.rs
-@@ -1261,6 +1261,9 @@ impl ABIMachineSpec for AArch64MachineDeps {
+@@ -1271,6 +1271,9 @@ impl ABIMachineSpec for AArch64MachineDeps {
              // register restores" for this ABI (so as to work with
              // Wasmtime).
              (isa::CallConv::PreserveAll, true) => ALL_CLOBBERS,
@@ -13,10 +13,10 @@ index 7bc6207..ea6033b 100644
              // On Mach-O, the compact unwind info properly describes how are callee-save
              // registers restored during unwinding.
 diff --git a/cranelift/codegen/src/isa/x64/abi.rs b/cranelift/codegen/src/isa/x64/abi.rs
-index 50755dc..d01fab4 100644
+index 0133c974..1ba1b324 100644
 --- a/cranelift/codegen/src/isa/x64/abi.rs
 +++ b/cranelift/codegen/src/isa/x64/abi.rs
-@@ -960,6 +960,9 @@ impl ABIMachineSpec for X64ABIMachineSpec {
+@@ -967,6 +967,9 @@ impl ABIMachineSpec for X64ABIMachineSpec {
              // Wasmtime).
              (isa::CallConv::PreserveAll, true) => ALL_CLOBBERS,
              (isa::CallConv::Winch, _) => ALL_CLOBBERS,
@@ -27,7 +27,7 @@ index 50755dc..d01fab4 100644
              (isa::CallConv::WindowsFastcall, false) => WINDOWS_CLOBBERS,
              (isa::CallConv::PreserveAll, _) => NO_CLOBBERS,
 diff --git a/cranelift/codegen/src/machinst/buffer.rs b/cranelift/codegen/src/machinst/buffer.rs
-index 364471f..7af51c9 100644
+index 364471f3..7af51c97 100644
 --- a/cranelift/codegen/src/machinst/buffer.rs
 +++ b/cranelift/codegen/src/machinst/buffer.rs
 @@ -465,6 +465,34 @@ impl DerefMut for MachBufferFinalized {
@@ -66,7 +66,7 @@ index 364471f..7af51c9 100644
      pub fn apply_base_srcloc(&mut self, base_srcloc: SourceLoc) {
          for loc in &mut self.inner.srclocs {
 diff --git a/crates/cranelift/src/builder.rs b/crates/cranelift/src/builder.rs
-index 06f5bf3..f0d3ac4 100644
+index 06f5bf35..f0d3ac41 100644
 --- a/crates/cranelift/src/builder.rs
 +++ b/crates/cranelift/src/builder.rs
 @@ -23,6 +23,7 @@ struct Builder {
@@ -109,10 +109,10 @@ index 06f5bf3..f0d3ac4 100644
  
  impl fmt::Debug for Builder {
 diff --git a/crates/cranelift/src/compiler.rs b/crates/cranelift/src/compiler.rs
-index f545762..cec76ff 100644
+index 57b610ec..db1ba076 100644
 --- a/crates/cranelift/src/compiler.rs
 +++ b/crates/cranelift/src/compiler.rs
-@@ -90,6 +90,8 @@ pub struct Compiler {
+@@ -93,6 +93,8 @@ pub struct Compiler {
      cache_store: Option<Arc<dyn CacheStore>>,
      clif_dir: Option<path::PathBuf>,
      pub(crate) wmemcheck: bool,
@@ -121,7 +121,7 @@ index f545762..cec76ff 100644
  }
  
  impl Drop for Compiler {
-@@ -136,6 +138,7 @@ impl Compiler {
+@@ -139,6 +141,7 @@ impl Compiler {
          linkopts: LinkOptions,
          clif_dir: Option<path::PathBuf>,
          wmemcheck: bool,
@@ -129,7 +129,7 @@ index f545762..cec76ff 100644
      ) -> Compiler {
          let _ = wmemcheck;
          Compiler {
-@@ -147,6 +150,7 @@ impl Compiler {
+@@ -151,6 +154,7 @@ impl Compiler {
              cache_store,
              clif_dir,
              wmemcheck,
@@ -137,7 +137,7 @@ index f545762..cec76ff 100644
          }
      }
  
-@@ -828,6 +832,40 @@ impl wasmtime_environ::Compiler for Compiler {
+@@ -889,6 +893,40 @@ impl wasmtime_environ::Compiler for Compiler {
              .unwrap_module_type_index();
          let wasm_func_ty = types[sig].unwrap_func();
  
@@ -178,7 +178,7 @@ index f545762..cec76ff 100644
          let mut compiler = self.function_compiler();
  
          let context = &mut compiler.cx.codegen_context;
-@@ -1345,7 +1383,10 @@ impl wasmtime_environ::Compiler for Compiler {
+@@ -1406,7 +1444,10 @@ impl wasmtime_environ::Compiler for Compiler {
  
  impl InliningCompiler for Compiler {
      fn calls(&self, func_body: &CompiledFunctionBody, calls: &mut IndexSet<FuncKey>) -> Result<()> {
@@ -190,7 +190,7 @@ index f545762..cec76ff 100644
          debug_assert!(func_body.code.is::<Option<Box<CompilerContext>>>());
          let cx = func_body
              .code
-@@ -1369,7 +1410,9 @@ impl InliningCompiler for Compiler {
+@@ -1430,7 +1471,9 @@ impl InliningCompiler for Compiler {
      }
  
      fn size(&self, func_body: &CompiledFunctionBody) -> u32 {
@@ -201,7 +201,7 @@ index f545762..cec76ff 100644
          debug_assert!(func_body.code.is::<Option<Box<CompilerContext>>>());
          let cx = func_body
              .code
-@@ -1387,7 +1430,9 @@ impl InliningCompiler for Compiler {
+@@ -1448,7 +1491,9 @@ impl InliningCompiler for Compiler {
          func_body: &mut CompiledFunctionBody,
          get_callee: &'a mut dyn FnMut(FuncKey, CallSite) -> Option<&'a CompiledFunctionBody>,
      ) -> Result<()> {
@@ -212,7 +212,7 @@ index f545762..cec76ff 100644
          debug_assert!(func_body.code.is::<Option<Box<CompilerContext>>>());
          let code = func_body
              .code
-@@ -1431,8 +1476,10 @@ impl InliningCompiler for Compiler {
+@@ -1492,8 +1537,10 @@ impl InliningCompiler for Compiler {
                      .is_some_and(|block| caller.layout.is_cold(block));
                  match (self.0)(callee, CallSite { is_cold }) {
                      None => InlineCommand::KeepCall,
@@ -224,7 +224,7 @@ index f545762..cec76ff 100644
                          debug_assert!(func_body.code.is::<Option<Box<CompilerContext>>>());
                          let cx = func_body
                              .code
-@@ -1458,7 +1505,9 @@ impl InliningCompiler for Compiler {
+@@ -1519,7 +1566,9 @@ impl InliningCompiler for Compiler {
          symbol: &str,
      ) -> Result<()> {
          log::trace!("finish compiling {symbol:?}");
@@ -235,7 +235,7 @@ index f545762..cec76ff 100644
          debug_assert!(func_body.code.is::<Option<Box<CompilerContext>>>());
          let cx = func_body
              .code
-@@ -1683,6 +1732,47 @@ impl Compiler {
+@@ -1744,6 +1793,47 @@ impl Compiler {
          results
      }
  
@@ -282,9 +282,9 @@ index f545762..cec76ff 100644
 +
      fn function_compiler(&self) -> FunctionCompiler<'_> {
          let saved_context = self.contexts.lock().unwrap().pop();
-         FunctionCompiler {
+         let mut cx = saved_context
 diff --git a/crates/cranelift/src/lib.rs b/crates/cranelift/src/lib.rs
-index 837c9cb..20ff7e2 100644
+index c5b3cf9d..f156f3ce 100644
 --- a/crates/cranelift/src/lib.rs
 +++ b/crates/cranelift/src/lib.rs
 @@ -237,11 +237,28 @@ fn wasm_call_conv(isa: &dyn TargetIsa, tunables: &Tunables) -> CallConv {
@@ -317,7 +317,7 @@ index 837c9cb..20ff7e2 100644
  fn wasm_call_signature(
      isa: &dyn TargetIsa,
 diff --git a/crates/environ/src/compile/mod.rs b/crates/environ/src/compile/mod.rs
-index 0c57a0a..c51b492 100644
+index 0c57a0a2..c51b492e 100644
 --- a/crates/environ/src/compile/mod.rs
 +++ b/crates/environ/src/compile/mod.rs
 @@ -31,6 +31,42 @@ pub use self::module_types::*;
@@ -377,7 +377,7 @@ index 0c57a0a..c51b492 100644
  
  /// Description of compiler settings returned by [`CompilerBuilder::settings`].
 diff --git a/crates/environ/src/tunables.rs b/crates/environ/src/tunables.rs
-index b68adf9..681d7d1 100644
+index b68adf9e..681d7d16 100644
 --- a/crates/environ/src/tunables.rs
 +++ b/crates/environ/src/tunables.rs
 @@ -95,6 +95,11 @@ define_tunables! {
@@ -401,10 +401,10 @@ index b68adf9..681d7d1 100644
      }
  
 diff --git a/crates/wasmtime/src/compile/code_builder.rs b/crates/wasmtime/src/compile/code_builder.rs
-index 6915e9f..0762e6a 100644
+index 3372917f..de981ad6 100644
 --- a/crates/wasmtime/src/compile/code_builder.rs
 +++ b/crates/wasmtime/src/compile/code_builder.rs
-@@ -859,6 +859,7 @@ impl std::hash::Hash for HashedEngineCompileEnv<'_> {
+@@ -886,6 +886,7 @@ impl std::hash::Hash for HashedEngineCompileEnv<'_> {
          self.0.tunables().hash(hasher);
          self.0.features().hash(hasher);
          config.wmemcheck.hash(hasher);
@@ -413,7 +413,7 @@ index 6915e9f..0762e6a 100644
          // Catch accidental bugs of reusing across crate versions.
          config.module_version.hash(hasher);
 diff --git a/crates/wasmtime/src/config.rs b/crates/wasmtime/src/config.rs
-index ddab284..5d82120 100644
+index b5bc41ef..88bb18cd 100644
 --- a/crates/wasmtime/src/config.rs
 +++ b/crates/wasmtime/src/config.rs
 @@ -200,6 +200,8 @@ struct CompilerConfig {
@@ -447,7 +447,7 @@ index ddab284..5d82120 100644
      #[track_caller]
      #[cfg(any(feature = "cranelift", feature = "winch"))]
      fn compiler_config_mut(&mut self) -> &mut CompilerConfig {
-@@ -825,6 +835,26 @@ impl Config {
+@@ -832,6 +842,26 @@ impl Config {
          self
      }
  
@@ -474,7 +474,7 @@ index ddab284..5d82120 100644
      /// XXX: MMU interruption is not yet fully landed; this config flag, not yet
      /// plumbed through to the CLI, serves as a feature flag that keeps its
      /// landed portions from kicking in.
-@@ -2955,6 +2985,20 @@ impl Config {
+@@ -2958,6 +2988,20 @@ impl Config {
  
          self.tunables.configure(&mut tunables);
  
@@ -495,7 +495,7 @@ index ddab284..5d82120 100644
          // greent patch: an instance shared by several stores must not be
          // written while running, and lazy table init writes its tables.
          if tunables.pinned_store_context {
-@@ -3412,6 +3456,9 @@ impl Config {
+@@ -3419,6 +3463,9 @@ impl Config {
          }
  
          compiler.wmemcheck(self.compiler_config_mut().wmemcheck);
@@ -506,7 +506,7 @@ index ddab284..5d82120 100644
          let compiler = compiler.build()?;
  
 diff --git a/crates/wasmtime/src/engine/serialization.rs b/crates/wasmtime/src/engine/serialization.rs
-index bf2d73c..61ee591 100644
+index bf2d73c6..61ee591d 100644
 --- a/crates/wasmtime/src/engine/serialization.rs
 +++ b/crates/wasmtime/src/engine/serialization.rs
 @@ -353,6 +353,7 @@ impl Metadata<'_> {

@@ -1,8 +1,8 @@
 diff --git a/crates/cranelift/src/compiler.rs b/crates/cranelift/src/compiler.rs
-index 8080df7..4b19048 100644
+index 19204704..a5c57c18 100644
 --- a/crates/cranelift/src/compiler.rs
 +++ b/crates/cranelift/src/compiler.rs
-@@ -649,6 +649,10 @@ impl Compiler {
+@@ -694,6 +694,10 @@ impl Compiler {
                  // raise any errors that occur below so this is fine.
                  sig.returns.clear();
                  sig.call_conv = CallConv::PreserveAll;
@@ -13,7 +13,7 @@ index 8080df7..4b19048 100644
                  (builtin, sig)
              }
              _ => unreachable!(),
-@@ -658,7 +662,17 @@ impl Compiler {
+@@ -703,7 +707,17 @@ impl Compiler {
          let mut compiler = self.function_compiler();
          let func = ir::Function::with_name_signature(key_to_name(key), wasm_sig.clone());
          let (mut builder, block0) = compiler.builder(func);
@@ -32,7 +32,7 @@ index 8080df7..4b19048 100644
  
          // Debug-assert that this is the right kind of vmctx, and then
          // additionally perform the "routine of the exit trampoline" of saving
-@@ -687,7 +701,11 @@ impl Compiler {
+@@ -732,7 +746,11 @@ impl Compiler {
  
          // Now it's time to delegate to the actual builtin. Forward all our own
          // arguments to the libcall itself.
@@ -46,7 +46,7 @@ index 8080df7..4b19048 100644
              &mut builder,
              &mut alias_regions,
 diff --git a/crates/cranelift/src/func_environ.rs b/crates/cranelift/src/func_environ.rs
-index 7d54224..e9fb83f 100644
+index b7e25a99..f8e85ae5 100644
 --- a/crates/cranelift/src/func_environ.rs
 +++ b/crates/cranelift/src/func_environ.rs
 @@ -136,7 +136,7 @@ impl BuiltinFunctions {
@@ -95,7 +95,7 @@ index 7d54224..e9fb83f 100644
      fuel_consumed: i64,
  
      /// Function-local support for translating stack-switching operations.
-@@ -342,6 +349,7 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
+@@ -347,6 +354,7 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
              fuel_var: Variable::reserved_value(),
              epoch_deadline_var: Variable::reserved_value(),
              epoch_ptr_var: Variable::reserved_value(),
@@ -103,7 +103,7 @@ index 7d54224..e9fb83f 100644
  
              // Start with at least one fuel being consumed because even empty
              // functions should consume at least some fuel.
-@@ -912,7 +920,7 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
+@@ -919,7 +927,7 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
      fn epoch_function_entry(&mut self, builder: &mut FunctionBuilder<'_>) {
          // greent patch: a signal stops the wasm instead (`async_preemption`).
          if self.tunables.async_preemption {
@@ -112,7 +112,7 @@ index 7d54224..e9fb83f 100644
              return;
          }
          debug_assert!(self.epoch_deadline_var.is_reserved_value());
-@@ -989,13 +997,35 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
+@@ -996,13 +1004,35 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
      /// until a collection of a shared GC heap patches it in
      /// (`Tunables::gc_safepoint_sites`). Its return address has a stack map,
      /// unlike the places a signal stops wasm.
@@ -152,7 +152,7 @@ index 7d54224..e9fb83f 100644
      }
  
      fn epoch_ptr(&mut self, builder: &mut FunctionBuilder<'_>) -> ir::Value {
-@@ -6367,6 +6397,7 @@ impl FuncEnvironment<'_> {
+@@ -6411,6 +6441,7 @@ impl FuncEnvironment<'_> {
          if self.tunables.consume_fuel && self.is_reachable() {
              self.fuel_function_exit(builder);
          }
@@ -161,10 +161,10 @@ index 7d54224..e9fb83f 100644
          Ok(())
      }
 diff --git a/crates/cranelift/src/func_environ/gc.rs b/crates/cranelift/src/func_environ/gc.rs
-index fdc8683..90dd6fc 100644
+index 872cff0d..33c9cb3e 100644
 --- a/crates/cranelift/src/func_environ/gc.rs
 +++ b/crates/cranelift/src/func_environ/gc.rs
-@@ -472,10 +472,10 @@ fn read_cont_ref_at_addr(
+@@ -518,10 +518,10 @@ fn read_cont_ref_at_addr(
      let flags = ir::MemFlagsData::trusted().with_alias_region(Some(region));
      let contref = builder
          .ins()
@@ -178,10 +178,10 @@ index fdc8683..90dd6fc 100644
          func_env,
          &mut builder.cursor(),
 diff --git a/crates/environ/src/vmoffsets.rs b/crates/environ/src/vmoffsets.rs
-index d1a922d..aa29119 100644
+index 78bb72e9..b32640bd 100644
 --- a/crates/environ/src/vmoffsets.rs
 +++ b/crates/environ/src/vmoffsets.rs
-@@ -207,13 +207,13 @@ macro_rules! define_vm_type_offsets {
+@@ -205,13 +205,13 @@ macro_rules! define_vm_type_offsets {
              "` field of `", stringify!($Name), "`."
          )]
          #[inline]
@@ -197,7 +197,7 @@ index d1a922d..aa29119 100644
          }
          define_vm_type_offsets!(@fields $Name ($p, $o)
              prefix(
-@@ -673,7 +673,7 @@ pub mod offsets {
+@@ -671,7 +671,7 @@ pub mod offsets {
  /// its fields, and so are not generated by `for_each_vm_type!`.
  impl<P: PtrSize> offsets::VMStoreContext<P> {
      /// The offset of the `gc_heap.base` field within a `VMStoreContext`.
@@ -206,7 +206,7 @@ index d1a922d..aa29119 100644
          let offset = self.gc_heap() + self.0.vm_memory_definition().base();
          debug_assert!(offset < self.last_wasm_exit_trampoline_fp());
          offset
-@@ -681,7 +681,7 @@ impl<P: PtrSize> offsets::VMStoreContext<P> {
+@@ -679,7 +679,7 @@ impl<P: PtrSize> offsets::VMStoreContext<P> {
  
      /// The offset of the `gc_heap.current_length` field within a
      /// `VMStoreContext`.
@@ -216,10 +216,10 @@ index d1a922d..aa29119 100644
          debug_assert!(offset < self.last_wasm_exit_trampoline_fp());
          offset
 diff --git a/crates/environ/src/vmtypes.rs b/crates/environ/src/vmtypes.rs
-index d5cd813..89a25b2 100644
+index 0bc43159..c339a71b 100644
 --- a/crates/environ/src/vmtypes.rs
 +++ b/crates/environ/src/vmtypes.rs
-@@ -534,6 +534,14 @@ macro_rules! for_each_vm_type {
+@@ -545,6 +545,14 @@ macro_rules! for_each_vm_type {
                  #[readonly]
                  #[can_move]
                  pub thread_tables: usize,
@@ -235,10 +235,10 @@ index d5cd813..89a25b2 100644
  
              /// The fixed-layout state shared between a record/replay guest
 diff --git a/crates/wasmtime/src/config.rs b/crates/wasmtime/src/config.rs
-index 7ee3bbc..edecb7d 100644
+index a278af30..bd3729ca 100644
 --- a/crates/wasmtime/src/config.rs
 +++ b/crates/wasmtime/src/config.rs
-@@ -3037,6 +3037,10 @@ impl Config {
+@@ -3040,6 +3040,10 @@ impl Config {
          }
          if tunables.gc_safepoint_sites {
              ensure!(tunables.async_preemption, "gc_safepoint_sites needs async_preemption");
@@ -248,12 +248,12 @@ index 7ee3bbc..edecb7d 100644
 +            );
          }
  
-         // Debuggers set watchpoints through linear memories' shadows.
+         // Debuggers set watchpoints, and replay tracks the memory written
 diff --git a/crates/wasmtime/src/runtime/instance.rs b/crates/wasmtime/src/runtime/instance.rs
-index 38dc01a..4d385bc 100644
+index e2117a12..4a5982c1 100644
 --- a/crates/wasmtime/src/runtime/instance.rs
 +++ b/crates/wasmtime/src/runtime/instance.rs
-@@ -386,6 +386,10 @@ impl Instance {
+@@ -382,6 +382,10 @@ impl Instance {
                  let defs = instance.id.get_mut(store).defined_table_definitions();
                  store.set_thread_tables(defs.as_ptr() as usize);
              }
@@ -265,10 +265,10 @@ index 38dc01a..4d385bc 100644
  
          let needs_startup = instance.id.get_mut(store).needs_startup();
 diff --git a/crates/wasmtime/src/runtime/store.rs b/crates/wasmtime/src/runtime/store.rs
-index 5b89f25..8c45392 100644
+index e71189df..051fd247 100644
 --- a/crates/wasmtime/src/runtime/store.rs
 +++ b/crates/wasmtime/src/runtime/store.rs
-@@ -860,6 +860,9 @@ impl<T> Store<T> {
+@@ -862,6 +862,9 @@ impl<T> Store<T> {
              }
          }
          self.init_thread_state(module, template)?;
@@ -278,7 +278,7 @@ index 5b89f25..8c45392 100644
          self.inner.thread_globals_taken = true;
          Ok(())
      }
-@@ -2469,6 +2472,11 @@ impl StoreOpaque {
+@@ -2501,6 +2504,11 @@ impl StoreOpaque {
          self.vm_store_context.thread_tables = defs;
      }
  
@@ -291,10 +291,10 @@ index 5b89f25..8c45392 100644
      /// called from a shared instance; its definition must be refreshed
      /// (`refresh_thread_table`) after the table changes size.
 diff --git a/crates/wasmtime/src/runtime/vm/instance.rs b/crates/wasmtime/src/runtime/vm/instance.rs
-index 8078b05..adaec0d 100644
+index 2e728727..eeaee18e 100644
 --- a/crates/wasmtime/src/runtime/vm/instance.rs
 +++ b/crates/wasmtime/src/runtime/vm/instance.rs
-@@ -1149,7 +1149,7 @@ impl Instance {
+@@ -1165,7 +1165,7 @@ impl Instance {
          let mut passive = Vec::new();
          // Only a module that writes its tables keeps them per thread.
          if !module.per_thread_tables {
@@ -303,7 +303,7 @@ index 8078b05..adaec0d 100644
          }
          for (def, (_, table)) in self.tables.iter() {
              let ty = module.tables[module.table_index(def)].clone();
-@@ -1173,7 +1173,7 @@ impl Instance {
+@@ -1189,7 +1189,7 @@ impl Instance {
              ensure!(!seg.needs_gc_rooting, "per-thread element segments hold funcrefs only");
              passive.push(seg.elements.iter().copied().collect());
          }
@@ -312,7 +312,7 @@ index 8078b05..adaec0d 100644
      }
  
      /// greent patch: where this instance's `VMTableDefinition`s start.
-@@ -2080,6 +2080,8 @@ pub struct ThreadTemplate {
+@@ -2096,6 +2096,8 @@ pub struct ThreadTemplate {
      /// The module registry of the instance's store, shared with the stores
      /// that adopt the module; `None` if it cannot be shared.
      pub(crate) modules: Option<alloc::sync::Arc<crate::module::ModuleRegistry>>,
@@ -322,10 +322,10 @@ index 8078b05..adaec0d 100644
  
  impl core::fmt::Debug for ThreadTemplate {
 diff --git a/crates/wasmtime/src/runtime/vm/vmcontext.rs b/crates/wasmtime/src/runtime/vm/vmcontext.rs
-index 458d29c..e385b6d 100644
+index 180d37d1..40eee21f 100644
 --- a/crates/wasmtime/src/runtime/vm/vmcontext.rs
 +++ b/crates/wasmtime/src/runtime/vm/vmcontext.rs
-@@ -1124,6 +1124,7 @@ impl Default for VMStoreContext {
+@@ -1125,6 +1125,7 @@ impl Default for VMStoreContext {
              thread_globals: UnsafeCell::new([0; THREAD_GLOBAL_WORDS]),
              thread_globals_overflow: 0,
              thread_tables: 0,

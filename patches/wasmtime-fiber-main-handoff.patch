@@ -1,5 +1,5 @@
 diff --git a/src/lib.rs b/src/lib.rs
-index cda35f5..e28b1a1 100644
+index cda35f55..e28b1a1d 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -243,6 +243,36 @@ impl<'a, Resume, Yield, Return> Fiber<'a, Resume, Yield, Return> {
@@ -64,7 +64,7 @@ index cda35f5..e28b1a1 100644
          inner: imp::Suspend,
          initial: Resume,
 diff --git a/src/stackswitch/aarch64.rs b/src/stackswitch/aarch64.rs
-index fa67dc3..8079756 100644
+index fa67dc37..80797561 100644
 --- a/src/stackswitch/aarch64.rs
 +++ b/src/stackswitch/aarch64.rs
 @@ -65,6 +65,55 @@ pub(crate) unsafe extern "C" fn wasmtime_fiber_switch_(top_of_stack: *mut u8 /*
@@ -124,7 +124,7 @@ index fa67dc3..8079756 100644
      top_of_stack: *mut u8,
      entry_point: extern "C" fn(*mut u8, *mut u8) -> *mut u8,
 diff --git a/src/stackswitch/x86_64.rs b/src/stackswitch/x86_64.rs
-index d5247c7..7ea60a3 100644
+index d5247c77..7ea60a30 100644
 --- a/src/stackswitch/x86_64.rs
 +++ b/src/stackswitch/x86_64.rs
 @@ -53,6 +53,44 @@ pub(crate) unsafe extern "C" fn wasmtime_fiber_switch_(top_of_stack: *mut u8 /*
@@ -173,7 +173,7 @@ index d5247c7..7ea60a3 100644
      top_of_stack: *mut u8,
      entry_point: extern "C" fn(*mut u8, *mut u8) -> *mut u8,
 diff --git a/src/unix.rs b/src/unix.rs
-index adb49ea..1403def 100644
+index adb49eaf..1403deff 100644
 --- a/src/unix.rs
 +++ b/src/unix.rs
 @@ -284,6 +284,14 @@ impl Fiber {

@@ -1,5 +1,5 @@
 diff --git a/json-from-wast/src/build.rs b/json-from-wast/src/build.rs
-index 50fb8cc..7831036 100644
+index 50fb8cc7..78310360 100644
 --- a/json-from-wast/src/build.rs
 +++ b/json-from-wast/src/build.rs
 @@ -552,6 +552,9 @@ fn null_heap_ty(ty: HeapType<'_>) -> Result<crate::CoreConst> {
@@ -13,7 +13,7 @@ index 50fb8cc..7831036 100644
          }
          _ => bail!("unsupported heap type found in `ref.null`"),
 diff --git a/wasm-encoder/src/core/code.rs b/wasm-encoder/src/core/code.rs
-index eb76df2..61bad3a 100644
+index eb76df23..61bad3ab 100644
 --- a/wasm-encoder/src/core/code.rs
 +++ b/wasm-encoder/src/core/code.rs
 @@ -1346,6 +1346,17 @@ pub enum Instruction<'a> {
@@ -53,7 +53,7 @@ index eb76df2..61bad3a 100644
              Instruction::ContBind {
                  argument_index,
 diff --git a/wasm-encoder/src/core/data.rs b/wasm-encoder/src/core/data.rs
-index c57678f..41c2a10 100644
+index c57678f5..41c2a102 100644
 --- a/wasm-encoder/src/core/data.rs
 +++ b/wasm-encoder/src/core/data.rs
 @@ -84,26 +84,43 @@ impl DataSection {
@@ -104,7 +104,7 @@ index c57678f..41c2a10 100644
                  offset.encode(&mut self.bytes);
              }
 diff --git a/wasm-encoder/src/core/elements.rs b/wasm-encoder/src/core/elements.rs
-index 4138d64..e60face 100644
+index 4138d645..e60facec 100644
 --- a/wasm-encoder/src/core/elements.rs
 +++ b/wasm-encoder/src/core/elements.rs
 @@ -105,9 +105,18 @@ impl ElementSection {
@@ -129,7 +129,7 @@ index 4138d64..e60face 100644
          let mut encode_type = false;
          match &segment.mode {
 diff --git a/wasm-encoder/src/core/globals.rs b/wasm-encoder/src/core/globals.rs
-index 5e3873f..2d63505 100644
+index 5e3873f2..2d635056 100644
 --- a/wasm-encoder/src/core/globals.rs
 +++ b/wasm-encoder/src/core/globals.rs
 @@ -16,6 +16,7 @@ use alloc::vec::Vec;
@@ -160,7 +160,7 @@ index 5e3873f..2d63505 100644
      }
  }
 diff --git a/wasm-encoder/src/core/instructions.rs b/wasm-encoder/src/core/instructions.rs
-index d81d49c..3a345aa 100644
+index d81d49cf..3a345aac 100644
 --- a/wasm-encoder/src/core/instructions.rs
 +++ b/wasm-encoder/src/core/instructions.rs
 @@ -3633,6 +3633,69 @@ impl<'a> InstructionSink<'a> {
@@ -234,7 +234,7 @@ index d81d49c..3a345aa 100644
      pub fn i32_atomic_load(&mut self, memarg: MemArg) -> &mut Self {
          self.sink.push(0xFE);
 diff --git a/wasm-encoder/src/core/types.rs b/wasm-encoder/src/core/types.rs
-index 4a18e4b..9b83da6 100644
+index 4a18e4bf..9b83da60 100644
 --- a/wasm-encoder/src/core/types.rs
 +++ b/wasm-encoder/src/core/types.rs
 @@ -476,6 +476,12 @@ pub enum AbstractHeapType {
@@ -260,7 +260,7 @@ index 4a18e4b..9b83da6 100644
      }
  }
 diff --git a/wasm-encoder/src/reencode.rs b/wasm-encoder/src/reencode.rs
-index 143d7eb..81fb071 100644
+index 143d7eb3..81fb071a 100644
 --- a/wasm-encoder/src/reencode.rs
 +++ b/wasm-encoder/src/reencode.rs
 @@ -1126,6 +1126,8 @@ pub mod utils {
@@ -344,7 +344,7 @@ index 143d7eb..81fb071 100644
              wasmparser::ElementKind::Active {
                  table_index,
 diff --git a/wasm-mutate/src/mutators/add_global.rs b/wasm-mutate/src/mutators/add_global.rs
-index 9142cdb..857f87f 100644
+index 9142cdb6..857f87fb 100644
 --- a/wasm-mutate/src/mutators/add_global.rs
 +++ b/wasm-mutate/src/mutators/add_global.rs
 @@ -27,6 +27,7 @@ impl Mutator for AddGlobalMutator {
@@ -356,7 +356,7 @@ index 9142cdb..857f87f 100644
  
          let mut globals = GlobalSection::new();
 diff --git a/wasm-mutate/src/mutators/peephole.rs b/wasm-mutate/src/mutators/peephole.rs
-index 8b813c7..c2f8419 100644
+index 8b813c7b..c2f84192 100644
 --- a/wasm-mutate/src/mutators/peephole.rs
 +++ b/wasm-mutate/src/mutators/peephole.rs
 @@ -327,6 +327,7 @@ impl PeepholeMutator {
@@ -368,7 +368,7 @@ index 8b813c7..c2f8419 100644
                                      // Add to globals
                                      new_global_section.global(ty, &init);
 diff --git a/wasm-smith/src/core.rs b/wasm-smith/src/core.rs
-index b14d262..a336435 100644
+index b14d2628..a336435f 100644
 --- a/wasm-smith/src/core.rs
 +++ b/wasm-smith/src/core.rs
 @@ -906,7 +906,10 @@ impl Module {
@@ -404,7 +404,7 @@ index b14d262..a336435 100644
      }
  
 diff --git a/wasm-smith/src/core/code_builder.rs b/wasm-smith/src/core/code_builder.rs
-index 68c922f..8ebe223 100644
+index 68c922f3..8ebe223a 100644
 --- a/wasm-smith/src/core/code_builder.rs
 +++ b/wasm-smith/src/core/code_builder.rs
 @@ -1011,6 +1011,7 @@ impl CodeBuilderAllocations {
@@ -416,7 +416,7 @@ index 68c922f..8ebe223 100644
              module.defined_globals.push((global_idx, init));
  
 diff --git a/wasm-smith/src/core/terminate.rs b/wasm-smith/src/core/terminate.rs
-index ac1fd8e..413b850 100644
+index ac1fd8ef..413b8505 100644
 --- a/wasm-smith/src/core/terminate.rs
 +++ b/wasm-smith/src/core/terminate.rs
 @@ -24,6 +24,7 @@ impl Module {
@@ -428,7 +428,7 @@ index ac1fd8e..413b850 100644
          self.defined_globals
              .push((fuel_global, ConstExpr::i32_const(default_fuel as i32)));
 diff --git a/wasmparser/src/binary_reader.rs b/wasmparser/src/binary_reader.rs
-index 6bb3e45..ee45a90 100644
+index 6bb3e456..ee45a90c 100644
 --- a/wasmparser/src/binary_reader.rs
 +++ b/wasmparser/src/binary_reader.rs
 @@ -1776,6 +1776,14 @@ impl<'a> BinaryReader<'a> {
@@ -447,7 +447,7 @@ index 6bb3e45..ee45a90 100644
              0x11 => visitor.visit_i64_atomic_load(self.read_atomic_memarg(3)?),
              0x12 => visitor.visit_i32_atomic_load8_u(self.read_atomic_memarg(0)?),
 diff --git a/wasmparser/src/lib.rs b/wasmparser/src/lib.rs
-index 2c365d1..360be37 100644
+index 2c365d15..360be37e 100644
 --- a/wasmparser/src/lib.rs
 +++ b/wasmparser/src/lib.rs
 @@ -769,6 +769,16 @@ macro_rules! _for_each_operator_group {
@@ -468,7 +468,7 @@ index 2c365d1..360be37 100644
  
              // Typed Function references
 diff --git a/wasmparser/src/readers/core/data.rs b/wasmparser/src/readers/core/data.rs
-index 85c0b46..9909812 100644
+index 85c0b46c..99098121 100644
 --- a/wasmparser/src/readers/core/data.rs
 +++ b/wasmparser/src/readers/core/data.rs
 @@ -19,6 +19,8 @@ use core::ops::Range;
@@ -498,7 +498,7 @@ index 85c0b46..9909812 100644
              data: data.remaining_buffer(),
              range: segment_start..data.range().end,
 diff --git a/wasmparser/src/readers/core/elements.rs b/wasmparser/src/readers/core/elements.rs
-index 4d6ac29..60a55df 100644
+index 4d6ac29d..60a55df1 100644
 --- a/wasmparser/src/readers/core/elements.rs
 +++ b/wasmparser/src/readers/core/elements.rs
 @@ -22,6 +22,8 @@ use core::ops::Range;
@@ -533,7 +533,7 @@ index 4d6ac29..60a55df 100644
      }
  }
 diff --git a/wasmparser/src/readers/core/globals.rs b/wasmparser/src/readers/core/globals.rs
-index 6413db8..d54edfb 100644
+index 6413db8d..d54edfb4 100644
 --- a/wasmparser/src/readers/core/globals.rs
 +++ b/wasmparser/src/readers/core/globals.rs
 @@ -39,13 +39,16 @@ impl<'a> FromReader<'a> for GlobalType {
@@ -557,7 +557,7 @@ index 6413db8..d54edfb 100644
      }
  }
 diff --git a/wasmparser/src/readers/core/types.rs b/wasmparser/src/readers/core/types.rs
-index 2e13629..6de688e 100644
+index 2e136298..6de688e5 100644
 --- a/wasmparser/src/readers/core/types.rs
 +++ b/wasmparser/src/readers/core/types.rs
 @@ -1107,6 +1107,8 @@ impl RefType {
@@ -710,7 +710,7 @@ index 2e13629..6de688e 100644
  
  /// Represents a tag kind.
 diff --git a/wasmparser/src/resources.rs b/wasmparser/src/resources.rs
-index 0100551..4257f51 100644
+index 01005514..4257f515 100644
 --- a/wasmparser/src/resources.rs
 +++ b/wasmparser/src/resources.rs
 @@ -67,6 +67,18 @@ pub trait WasmModuleResources {
@@ -759,7 +759,7 @@ index 0100551..4257f51 100644
      fn is_subtype(&self, a: ValType, b: ValType) -> bool {
          T::is_subtype(self, a, b)
 diff --git a/wasmparser/src/validator.rs b/wasmparser/src/validator.rs
-index 1ee7ed9..bec7ad0 100644
+index 1ee7ed98..bec7ad03 100644
 --- a/wasmparser/src/validator.rs
 +++ b/wasmparser/src/validator.rs
 @@ -338,6 +338,12 @@ impl WasmFeatures {
@@ -786,7 +786,7 @@ index 1ee7ed9..bec7ad0 100644
          );
  
 diff --git a/wasmparser/src/validator/component_types.rs b/wasmparser/src/validator/component_types.rs
-index 4dc02b7..0d76405 100644
+index 4dc02b7f..0d764051 100644
 --- a/wasmparser/src/validator/component_types.rs
 +++ b/wasmparser/src/validator/component_types.rs
 @@ -4223,7 +4223,11 @@ impl<'a> SubtypeCx<'a> {
@@ -802,7 +802,7 @@ index 4dc02b7..0d76405 100644
              bail!(offset, "global types differ in mutability")
          }
 diff --git a/wasmparser/src/validator/core.rs b/wasmparser/src/validator/core.rs
-index 01410f0..406cf1f 100644
+index 01410f05..406cf1fc 100644
 --- a/wasmparser/src/validator/core.rs
 +++ b/wasmparser/src/validator/core.rs
 @@ -61,7 +61,14 @@ impl ModuleState {
@@ -1036,7 +1036,7 @@ index 01410f0..406cf1f 100644
 +    Ok(is_default && matches!(ops.read()?, crate::Operator::End) && ops.eof())
 +}
 diff --git a/wasmparser/src/validator/operators.rs b/wasmparser/src/validator/operators.rs
-index 1569963..84e3f42 100644
+index 15699630..84e3f422 100644
 --- a/wasmparser/src/validator/operators.rs
 +++ b/wasmparser/src/validator/operators.rs
 @@ -74,6 +74,9 @@ pub(crate) struct OperatorValidator {
@@ -1510,7 +1510,7 @@ index 1569963..84e3f42 100644
          self.pop_concrete_ref(true, type_index)?;
          self.push_operand(elem_ty)?;
 diff --git a/wasmparser/src/validator/types.rs b/wasmparser/src/validator/types.rs
-index 55f099f..322625c 100644
+index 55f099fb..322625c6 100644
 --- a/wasmparser/src/validator/types.rs
 +++ b/wasmparser/src/validator/types.rs
 @@ -1187,7 +1187,8 @@ impl TypeList {
@@ -1541,7 +1541,7 @@ index 55f099f..322625c 100644
                  HeapType::Abstract { shared, ty }
              }
 diff --git a/wasmprinter/src/lib.rs b/wasmprinter/src/lib.rs
-index 024dcd7..7a591f4 100644
+index 024dcd7e..7a591f4f 100644
 --- a/wasmprinter/src/lib.rs
 +++ b/wasmprinter/src/lib.rs
 @@ -1238,6 +1238,8 @@ impl Printer<'_, '_> {
@@ -1590,7 +1590,7 @@ index 024dcd7..7a591f4 100644
                  self.result.write_str("...")?;
              } else {
 diff --git a/wasmprinter/src/operator.rs b/wasmprinter/src/operator.rs
-index 9442f12..8e333ff 100644
+index 9442f127..8e333ff6 100644
 --- a/wasmprinter/src/operator.rs
 +++ b/wasmprinter/src/operator.rs
 @@ -709,6 +709,17 @@ macro_rules! define_visit {
@@ -1627,7 +1627,7 @@ index 9442f12..8e333ff 100644
      (name ContBind) => ("cont.bind");
      (name Suspend) => ("suspend");
 diff --git a/wast/src/core/binary.rs b/wast/src/core/binary.rs
-index abff4b4..f04f18b 100644
+index abff4b45..f04f18b2 100644
 --- a/wast/src/core/binary.rs
 +++ b/wast/src/core/binary.rs
 @@ -455,6 +455,8 @@ impl From<HeapType<'_>> for wasm_encoder::HeapType {
@@ -1724,7 +1724,7 @@ index abff4b4..f04f18b 100644
          sink.array_atomic_get((&i.ordering).into(), i.inner.unwrap_u32());
      }
 diff --git a/wast/src/core/expr.rs b/wast/src/core/expr.rs
-index 20b80a2..ed93732 100644
+index 20b80a23..ed937326 100644
 --- a/wast/src/core/expr.rs
 +++ b/wast/src/core/expr.rs
 @@ -1044,6 +1044,20 @@ instructions! {
@@ -1749,7 +1749,7 @@ index 20b80a2..ed93732 100644
          // proposal: simd
          //
 diff --git a/wast/src/core/memory.rs b/wast/src/core/memory.rs
-index 94f484d..5c6b732 100644
+index 94f484d1..5c6b7327 100644
 --- a/wast/src/core/memory.rs
 +++ b/wast/src/core/memory.rs
 @@ -117,6 +117,9 @@ pub struct Data<'a> {
@@ -1791,7 +1791,7 @@ index 94f484d..5c6b732 100644
      }
  }
 diff --git a/wast/src/core/resolve/deinline_import_export.rs b/wast/src/core/resolve/deinline_import_export.rs
-index cf8426f..6504b75 100644
+index cf8426fd..6504b755 100644
 --- a/wast/src/core/resolve/deinline_import_export.rs
 +++ b/wast/src/core/resolve/deinline_import_export.rs
 @@ -92,6 +92,7 @@ pub fn run(fields: &mut Vec<ModuleField>) {
@@ -1811,7 +1811,7 @@ index cf8426f..6504b75 100644
                      }
  
 diff --git a/wast/src/core/resolve/names.rs b/wast/src/core/resolve/names.rs
-index be3a488..2b41c38 100644
+index be3a488f..2b41c385 100644
 --- a/wast/src/core/resolve/names.rs
 +++ b/wast/src/core/resolve/names.rs
 @@ -409,6 +409,21 @@ impl<'a, 'b> ExprResolver<'a, 'b> {
@@ -1837,7 +1837,7 @@ index be3a488..2b41c38 100644
                  self.resolver.resolve(&mut i.mem, Ns::Memory)?;
              }
 diff --git a/wast/src/core/table.rs b/wast/src/core/table.rs
-index dfdd80b..e825fd3 100644
+index dfdd80b8..e825fd3a 100644
 --- a/wast/src/core/table.rs
 +++ b/wast/src/core/table.rs
 @@ -133,6 +133,9 @@ pub struct Elem<'a> {
@@ -1878,7 +1878,7 @@ index dfdd80b..e825fd3 100644
      }
  }
 diff --git a/wast/src/core/types.rs b/wast/src/core/types.rs
-index 274fbfb..c82ba6a 100644
+index 274fbfb8..c82ba6ac 100644
 --- a/wast/src/core/types.rs
 +++ b/wast/src/core/types.rs
 @@ -194,6 +194,12 @@ pub enum AbstractHeapType {
@@ -1963,7 +1963,7 @@ index 274fbfb..c82ba6a 100644
          }
      }
 diff --git a/wast/src/lib.rs b/wast/src/lib.rs
-index 12018f4..20c7ca9 100644
+index 12018f43..20c7ca91 100644
 --- a/wast/src/lib.rs
 +++ b/wast/src/lib.rs
 @@ -469,6 +469,9 @@ pub mod kw {
@@ -1977,7 +1977,7 @@ index 12018f4..20c7ca9 100644
      custom_keyword!(noextern);
      custom_keyword!(noexn);
 diff --git a/wit-component/src/encoding.rs b/wit-component/src/encoding.rs
-index 8665e55..ea9b1e5 100644
+index 8665e553..ea9b1e5a 100644
 --- a/wit-component/src/encoding.rs
 +++ b/wit-component/src/encoding.rs
 @@ -1309,6 +1309,7 @@ impl<'a> EncodingState<'a> {
@@ -1997,7 +1997,7 @@ index 8665e55..ea9b1e5 100644
                  &match ty {
                      ValType::I64 => ConstExpr::i64_const(0),
 diff --git a/wit-component/src/encoding/fixup.rs b/wit-component/src/encoding/fixup.rs
-index d74e6bc..cf6939d 100644
+index d74e6bca..cf6939d5 100644
 --- a/wit-component/src/encoding/fixup.rs
 +++ b/wit-component/src/encoding/fixup.rs
 @@ -340,6 +340,7 @@ impl FixupModule {
@@ -2009,7 +2009,7 @@ index d74e6bc..cf6939d 100644
              )?;
  
 diff --git a/wit-component/src/linking.rs b/wit-component/src/linking.rs
-index 0291cbf..5139003 100644
+index 0291cbf3..5139003c 100644
 --- a/wit-component/src/linking.rs
 +++ b/wit-component/src/linking.rs
 @@ -495,6 +495,7 @@ fn make_env_module<'a>(
@@ -2037,7 +2037,7 @@ index 0291cbf..5139003 100644
                      )
                      .unwrap()
 diff --git a/wit-component/src/linking/metadata.rs b/wit-component/src/linking/metadata.rs
-index f23fa21..cb25e81 100644
+index f23fa215..cb25e81c 100644
 --- a/wit-component/src/linking/metadata.rs
 +++ b/wit-component/src/linking/metadata.rs
 @@ -647,6 +647,7 @@ impl<'a> Metadata<'a> {

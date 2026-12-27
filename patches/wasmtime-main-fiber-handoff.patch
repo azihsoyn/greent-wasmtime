@@ -1,8 +1,8 @@
 diff --git a/src/runtime.rs b/src/runtime.rs
-index d0b6edc..262f772 100644
+index 62875ac4..4a542514 100644
 --- a/src/runtime.rs
 +++ b/src/runtime.rs
-@@ -98,6 +98,8 @@ pub use debug::*;
+@@ -95,6 +95,8 @@ pub use debug::*;
  pub use exception::*;
  pub use externals::*;
  pub use func::*;
@@ -12,7 +12,7 @@ index d0b6edc..262f772 100644
  pub use instance::{Instance, InstancePre};
  pub use instantiate::CompiledModule;
 diff --git a/src/runtime/fiber.rs b/src/runtime/fiber.rs
-index 3f8676d..ef64a75 100644
+index 8f544c50..ba5d0214 100644
 --- a/src/runtime/fiber.rs
 +++ b/src/runtime/fiber.rs
 @@ -97,6 +97,15 @@ pub(crate) struct AsyncState {
@@ -121,7 +121,7 @@ index 3f8676d..ef64a75 100644
      /// Suspend this fiber with `yield_` as the reason.
      ///
      /// This function will suspend the current fiber and only return after the
-@@ -442,6 +527,123 @@ pub(crate) struct StoreFiber<'a> {
+@@ -442,6 +527,124 @@ pub(crate) struct StoreFiber<'a> {
      /// Any attempt to resume a fiber with a different store than the one with
      /// which it was created will panic.
      id: StoreId,
@@ -206,7 +206,7 @@ index 3f8676d..ef64a75 100644
 +    unsafe {
 +        let (me_prev_tls, me_rest) =
 +            me_fiber.prior.take().expect("running fiber saved its prior state").0.split();
-+        let FiberResumeState { tls: to_tls, mpk, stack_limit, executor } =
++        let FiberResumeState { tls: to_tls, mpk, stack_limit, executor, activation_count } =
 +            to_fiber.state.take().unwrap().into_inner();
 +        let (me_tls, to_prev_tls) = AsyncWasmCallState::handoff(me_prev_tls, to_tls);
 +
@@ -216,7 +216,8 @@ index 3f8676d..ef64a75 100644
 +        let to_state = to_store.fiber_async_state_mut();
 +        to_state.parked_fiber = None;
 +        to_state.installed_slot = Some(slot);
-+        let prior = install_rest(to_store, to_fiber, to_prev_tls, mpk, stack_limit, executor);
++        let prior =
++            install_rest(to_store, to_fiber, to_prev_tls, mpk, stack_limit, executor, activation_count);
 +        to_fiber.prior = Some(SendPrior(prior));
 +    }
 +}
@@ -245,7 +246,7 @@ index 3f8676d..ef64a75 100644
  }
  
  struct RawFiber<'a>(WasmtimeFiber<'a>);
-@@ -621,29 +823,9 @@ impl FiberResumeState {
+@@ -629,33 +832,9 @@ impl FiberResumeState {
          store: &mut StoreOpaque,
          fiber: &mut StoreFiber<'_>,
      ) -> PriorFiberResumeState {
@@ -259,10 +260,14 @@ index 3f8676d..ef64a75 100644
 -            .unwrap_or(ptr::null_mut()..ptr::null_mut());
 -        let mut executor = self.executor;
 -        store.swap_executor(&mut executor);
+-        let count = store.vm_store_context_mut().activation_count.get_mut();
+-        let activation_count = *count;
+-        *count += self.activation_count;
 -        PriorFiberResumeState {
 -            tls,
 -            mpk,
 -            executor,
+-            activation_count,
 -            stack_limit: store.replace_stack_limit(self.stack_limit),
 -            async_guard_range: store.replace_async_guard_range(async_guard_range),
 -
@@ -272,13 +277,13 @@ index 3f8676d..ef64a75 100644
 -            current_suspend: store.replace_current_suspend(None),
 -            current_future_cx: store.replace_current_future_cx(None),
 -        }
-+        let FiberResumeState { tls, mpk, stack_limit, executor } = self;
++        let FiberResumeState { tls, mpk, stack_limit, executor, activation_count } = self;
 +        let tls = unsafe { tls.push() };
-+        unsafe { install_rest(store, fiber, tls, mpk, stack_limit, executor) }
++        unsafe { install_rest(store, fiber, tls, mpk, stack_limit, executor, activation_count) }
      }
  
      fn dispose(self) {
-@@ -651,6 +833,39 @@ impl FiberResumeState {
+@@ -664,6 +843,44 @@ impl FiberResumeState {
      }
  }
  
@@ -290,6 +295,7 @@ index 3f8676d..ef64a75 100644
 +    mpk: Option<ProtectionMask>,
 +    stack_limit: usize,
 +    executor: Executor,
++    activation_count: usize,
 +) -> PriorFiberResumeState {
 +    let mpk = swap_mpk_states(mpk);
 +    let async_guard_range = fiber
@@ -300,10 +306,14 @@ index 3f8676d..ef64a75 100644
 +        .unwrap_or(ptr::null_mut()..ptr::null_mut());
 +    let mut executor = executor;
 +    store.swap_executor(&mut executor);
++    let count = store.vm_store_context_mut().activation_count.get_mut();
++    let prior_activation_count = *count;
++    *count += activation_count;
 +    PriorFiberResumeState {
 +        tls,
 +        mpk,
 +        executor,
++        activation_count: prior_activation_count,
 +        stack_limit: store.replace_stack_limit(stack_limit),
 +        async_guard_range: store.replace_async_guard_range(async_guard_range),
 +
@@ -318,7 +328,7 @@ index 3f8676d..ef64a75 100644
  impl StoreOpaque {
      /// Helper function to swap the `stack_limit` field in the `VMStoreContext`
      /// within this store.
-@@ -694,7 +909,43 @@ struct PriorFiberResumeState {
+@@ -709,7 +926,53 @@ struct PriorFiberResumeState {
  
  impl PriorFiberResumeState {
      unsafe fn replace(self, store: &mut StoreOpaque) -> FiberResumeState {
@@ -338,8 +348,17 @@ index 3f8676d..ef64a75 100644
 +            current_suspend,
 +            current_future_cx,
 +            executor,
++            activation_count,
 +        } = self;
-+        let rest = PriorRest { mpk, stack_limit, async_guard_range, current_suspend, current_future_cx, executor };
++        let rest = PriorRest {
++            mpk,
++            stack_limit,
++            async_guard_range,
++            current_suspend,
++            current_future_cx,
++            executor,
++            activation_count,
++        };
 +        (tls, rest)
 +    }
 +}
@@ -352,6 +371,7 @@ index 3f8676d..ef64a75 100644
 +    current_suspend: Option<NonNull<WasmtimeSuspend>>,
 +    current_future_cx: Option<NonNull<Context<'static>>>,
 +    executor: Executor,
++    activation_count: usize,
 +}
 +
 +impl PriorRest {
@@ -363,7 +383,7 @@ index 3f8676d..ef64a75 100644
          let mpk = swap_mpk_states(self.mpk);
          // No need to save `_my_guard` since we can re-infer it from the fiber
          // that this state is attached to.
-@@ -742,65 +993,33 @@ fn resume_fiber<'a>(
+@@ -764,65 +1027,33 @@ fn resume_fiber<'a>(
  ) -> Result<WasmtimeComplete, StoreFiberYield> {
      assert_eq!(store.id(), fiber.id);
  
@@ -452,7 +472,7 @@ index 3f8676d..ef64a75 100644
  }
  
  /// Create a new `StoreFiber` which runs the specified closure.
-@@ -899,6 +1118,8 @@ where
+@@ -922,6 +1153,8 @@ where
          engine,
          id,
          fiber: Some(RawFiber(fiber).into()),
@@ -462,10 +482,10 @@ index 3f8676d..ef64a75 100644
  }
  
 diff --git a/src/runtime/func.rs b/src/runtime/func.rs
-index 19840f9..2f2aa98 100644
+index 7b2d6790..2073728d 100644
 --- a/src/runtime/func.rs
 +++ b/src/runtime/func.rs
-@@ -2126,6 +2126,28 @@ impl<T> Caller<'_, T> {
+@@ -2380,6 +2380,28 @@ impl<T> Caller<'_, T> {
              .with_blocking(|_store, cx| cx.block_on(core::future::poll_fn(poll)))
      }
  
@@ -495,10 +515,10 @@ index 19840f9..2f2aa98 100644
          Caller {
              store: self.store.as_context_mut(),
 diff --git a/src/runtime/vm/traphandlers.rs b/src/runtime/vm/traphandlers.rs
-index 14d5a88..89f41d3 100644
+index 1789904b..2b540a48 100644
 --- a/src/runtime/vm/traphandlers.rs
 +++ b/src/runtime/vm/traphandlers.rs
-@@ -1459,6 +1459,15 @@ pub(crate) mod tls {
+@@ -1520,6 +1520,15 @@ pub(crate) mod tls {
          pub fn get() -> Ptr {
              tls_get().0
          }
@@ -514,7 +534,7 @@ index 14d5a88..89f41d3 100644
      }
  
      pub use raw::initialize as tls_eager_initialize;
-@@ -1559,6 +1568,49 @@ pub(crate) mod tls {
+@@ -1620,6 +1629,49 @@ pub(crate) mod tls {
              assert!(self.state.is_null());
          }
  

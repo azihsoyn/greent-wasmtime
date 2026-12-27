@@ -1,8 +1,8 @@
 diff --git a/crates/cranelift/src/func_environ.rs b/crates/cranelift/src/func_environ.rs
-index f44da473..11e7f793 100644
+index 7a0f499c..c817272f 100644
 --- a/crates/cranelift/src/func_environ.rs
 +++ b/crates/cranelift/src/func_environ.rs
-@@ -2820,13 +2820,19 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
+@@ -2842,13 +2842,19 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
          callee: ir::Value,
          cold_blocks: bool,
      ) -> WasmResult<Option<(ir::Value, ir::Value)>> {
@@ -23,7 +23,7 @@ index f44da473..11e7f793 100644
  
          let trap_code = match check {
              // `funcref_ptr` is checked at runtime that its type matches,
-@@ -2855,7 +2861,10 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
+@@ -2877,7 +2883,10 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
              CheckIndirectCallTypeSignature::StaticTrap => return Ok(None),
          };
  
@@ -36,10 +36,10 @@ index f44da473..11e7f793 100644
  
      fn check_indirect_call_type_signature(
 diff --git a/crates/environ/src/compile/module_environ.rs b/crates/environ/src/compile/module_environ.rs
-index f3b8bc00..4db68303 100644
+index 6ad399da..07094db6 100644
 --- a/crates/environ/src/compile/module_environ.rs
 +++ b/crates/environ/src/compile/module_environ.rs
-@@ -122,6 +122,12 @@ pub struct ModuleTranslation<'data> {
+@@ -126,6 +126,12 @@ pub struct ModuleTranslation<'data> {
      /// module-relative source locations.
      pub wasm_module_offset: u64,
  
@@ -52,7 +52,7 @@ index f3b8bc00..4db68303 100644
      /// References to the function bodies.
      pub function_body_inputs: PrimaryMap<DefinedFuncIndex, FunctionBodyData<'data>>,
  
-@@ -358,6 +364,7 @@ impl<'data> ModuleTranslation<'data> {
+@@ -363,6 +369,7 @@ impl<'data> ModuleTranslation<'data> {
              passive_elem_map: Default::default(),
              branch_hints: HashMap::default(),
              start_func: None,
@@ -60,7 +60,7 @@ index f3b8bc00..4db68303 100644
              global_initializers: Vec::new(),
              passive_elements: Default::default(),
              table_initialization: Default::default(),
-@@ -938,6 +945,31 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
+@@ -943,6 +950,31 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
                  let cnt = usize::try_from(count).unwrap();
                  self.result.function_body_inputs.reserve_exact(cnt);
                  self.result.debuginfo.wasm_file.code_section_offset = unchecked_range.start;
@@ -92,7 +92,7 @@ index f3b8bc00..4db68303 100644
              }
  
              Payload::CodeSectionEntry(body) => {
-@@ -975,6 +1007,23 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
+@@ -980,6 +1012,23 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
                      }
                      self.result.module.per_thread_tables = per_thread;
                  }
@@ -116,7 +116,7 @@ index f3b8bc00..4db68303 100644
                  let func_index =
                      self.result.code_index + self.result.module.num_imported_funcs as u32;
                  let func_index = FuncIndex::from_u32(func_index);
-@@ -1742,7 +1791,34 @@ impl ModuleTranslation<'_> {
+@@ -1747,7 +1796,34 @@ impl ModuleTranslation<'_> {
      pub fn finalize_table_init(&mut self, tunables: &Tunables, types: &mut ModuleTypesBuilder) {
          if tunables.table_lazy_init {
              self.try_func_table_init();
@@ -151,7 +151,7 @@ index f3b8bc00..4db68303 100644
  
          // If any table has a non-null initializers, or if there's any active
          // data segments, then a startup function is unconditionally required to
-@@ -1893,6 +1969,13 @@ impl ModuleTranslation<'_> {
+@@ -1898,6 +1974,13 @@ impl ModuleTranslation<'_> {
          self.table_initialization.segments = segments.try_collect().panic_on_oom();
      }
  
@@ -165,7 +165,7 @@ index f3b8bc00..4db68303 100644
      /// Helper function to ratchet the `startup` function for this module as
      /// `Always`.
      fn require_startup_func(&mut self, types: &mut ModuleTypesBuilder) {
-@@ -1915,6 +1998,17 @@ impl ModuleTranslation<'_> {
+@@ -1920,6 +2003,17 @@ impl ModuleTranslation<'_> {
      }
  }
  

@@ -1,5 +1,5 @@
 diff --git a/crates/cranelift/src/obj.rs b/crates/cranelift/src/obj.rs
-index b19e2e9..a7c151d 100644
+index b19e2e97..a7c151dc 100644
 --- a/crates/cranelift/src/obj.rs
 +++ b/crates/cranelift/src/obj.rs
 @@ -83,6 +83,9 @@ pub struct ModuleTextBuilder<'a> {

@@ -1,8 +1,8 @@
 diff --git a/crates/cranelift/src/alias_region.rs b/crates/cranelift/src/alias_region.rs
-index 5d8254e5..33f73520 100644
+index cbf5d83d..11d09895 100644
 --- a/crates/cranelift/src/alias_region.rs
 +++ b/crates/cranelift/src/alias_region.rs
-@@ -623,6 +623,19 @@ impl<'a, Offsets> Field<'a, Offsets> {
+@@ -620,6 +620,19 @@ impl<'a, Offsets> Field<'a, Offsets> {
              .store(flags, value, ptr, i32::try_from(self.offset).unwrap());
      }
  
@@ -23,10 +23,10 @@ index 5d8254e5..33f73520 100644
      /// if one would otherwise be specified.
      ///
 diff --git a/crates/cranelift/src/func_environ.rs b/crates/cranelift/src/func_environ.rs
-index 11e7f793..8231793a 100644
+index c817272f..3c8d54e8 100644
 --- a/crates/cranelift/src/func_environ.rs
 +++ b/crates/cranelift/src/func_environ.rs
-@@ -4982,17 +4982,16 @@ impl FuncEnvironment<'_> {
+@@ -5015,17 +5015,16 @@ impl FuncEnvironment<'_> {
          // the value 0 to the `VMContext`'s slot for this passive data segment.
          let vmctx = self.vmctx_val(&mut pos);
          let new_length = pos.ins().iconst(I32, 0);

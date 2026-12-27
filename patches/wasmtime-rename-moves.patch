@@ -1,5 +1,5 @@
 diff --git a/cranelift/codegen/src/machinst/compile.rs b/cranelift/codegen/src/machinst/compile.rs
-index 4d1a0a8..18b07c7 100644
+index 4d1a0a8f..18b07c7a 100644
 --- a/cranelift/codegen/src/machinst/compile.rs
 +++ b/cranelift/codegen/src/machinst/compile.rs
 @@ -77,6 +77,9 @@ pub fn compile<B: LowerBackend + TargetIsa>(
@@ -13,7 +13,7 @@ index 4d1a0a8..18b07c7 100644
  
      // Run the regalloc checker, if requested.
 diff --git a/cranelift/codegen/src/machinst/mod.rs b/cranelift/codegen/src/machinst/mod.rs
-index 06b727e..f45f4a0 100644
+index 06b727e0..f45f4a01 100644
 --- a/cranelift/codegen/src/machinst/mod.rs
 +++ b/cranelift/codegen/src/machinst/mod.rs
 @@ -274,6 +274,7 @@ pub mod isle;
@@ -26,7 +26,7 @@ index 06b727e..f45f4a0 100644
  pub use vcode::*;
 diff --git a/cranelift/codegen/src/machinst/rename_moves.rs b/cranelift/codegen/src/machinst/rename_moves.rs
 new file mode 100644
-index 0000000..47af436
+index 00000000..47af4361
 --- /dev/null
 +++ b/cranelift/codegen/src/machinst/rename_moves.rs
 @@ -0,0 +1,596 @@
@@ -627,7 +627,7 @@ index 0000000..47af436
 +    true
 +}
 diff --git a/cranelift/codegen/src/machinst/slot_copies.rs b/cranelift/codegen/src/machinst/slot_copies.rs
-index 3db85af..60731a2 100644
+index 3db85aff..60731a27 100644
 --- a/cranelift/codegen/src/machinst/slot_copies.rs
 +++ b/cranelift/codegen/src/machinst/slot_copies.rs
 @@ -4,7 +4,6 @@
@@ -674,7 +674,7 @@ index 3db85af..60731a2 100644
      }
  
 diff --git a/cranelift/codegen/src/machinst/vcode.rs b/cranelift/codegen/src/machinst/vcode.rs
-index f7e618a..89b585f 100644
+index f7e618a9..89b585f5 100644
 --- a/cranelift/codegen/src/machinst/vcode.rs
 +++ b/cranelift/codegen/src/machinst/vcode.rs
 @@ -24,13 +24,11 @@ use crate::ranges::Ranges;
@@ -984,7 +984,7 @@ index f7e618a..89b585f 100644
      /// to a slot next to `slot`, where edit `k` spills `reg` to `slot`, and
      /// nothing in between is a call or a safepoint. Either the later spill can
 diff --git a/cranelift/filetests/filetests/isa/aarch64/bti.clif b/cranelift/filetests/filetests/isa/aarch64/bti.clif
-index 6732d06..eb298e0 100644
+index 6732d063..eb298e04 100644
 --- a/cranelift/filetests/filetests/isa/aarch64/bti.clif
 +++ b/cranelift/filetests/filetests/isa/aarch64/bti.clif
 @@ -116,8 +116,7 @@ block2:
@@ -1015,7 +1015,7 @@ index 6732d06..eb298e0 100644
  ;   mov x0, x8
  ;   ret
 diff --git a/cranelift/filetests/filetests/isa/aarch64/bti_with_csdb.clif b/cranelift/filetests/filetests/isa/aarch64/bti_with_csdb.clif
-index 33c34e4..e4093b2 100644
+index 33c34e4e..e4093b28 100644
 --- a/cranelift/filetests/filetests/isa/aarch64/bti_with_csdb.clif
 +++ b/cranelift/filetests/filetests/isa/aarch64/bti_with_csdb.clif
 @@ -117,8 +117,7 @@ block2:
@@ -1047,7 +1047,7 @@ index 33c34e4..e4093b2 100644
  ;   ret
 diff --git a/cranelift/filetests/filetests/isa/aarch64/rename-moves.clif b/cranelift/filetests/filetests/isa/aarch64/rename-moves.clif
 new file mode 100644
-index 0000000..5e742ed
+index 00000000..5e742edc
 --- /dev/null
 +++ b/cranelift/filetests/filetests/isa/aarch64/rename-moves.clif
 @@ -0,0 +1,64 @@
@@ -1116,7 +1116,7 @@ index 0000000..5e742ed
 +;   add sp, sp, #0x20
 +;   ret
 diff --git a/cranelift/filetests/filetests/isa/aarch64/tail-call-grow-frame-unwind.clif b/cranelift/filetests/filetests/isa/aarch64/tail-call-grow-frame-unwind.clif
-index 5bf76e9..1b57181 100644
+index 5bf76e90..1b571819 100644
 --- a/cranelift/filetests/filetests/isa/aarch64/tail-call-grow-frame-unwind.clif
 +++ b/cranelift/filetests/filetests/isa/aarch64/tail-call-grow-frame-unwind.clif
 @@ -31,7 +31,7 @@ block0(v0: i64):
@@ -1129,7 +1129,7 @@ index 5bf76e9..1b57181 100644
  ; nextln:                 DW_CFA_advance_loc (1)
  ; nextln:                 DW_CFA_def_cfa_offset (16)
 diff --git a/cranelift/filetests/filetests/isa/aarch64/tail-call-grow-frame.clif b/cranelift/filetests/filetests/isa/aarch64/tail-call-grow-frame.clif
-index a6bee56..af945c7 100644
+index a6bee56f..af945c72 100644
 --- a/cranelift/filetests/filetests/isa/aarch64/tail-call-grow-frame.clif
 +++ b/cranelift/filetests/filetests/isa/aarch64/tail-call-grow-frame.clif
 @@ -44,8 +44,7 @@ block0(v0: i64):
@@ -1191,271 +1191,9 @@ index a6bee56..af945c7 100644
  ;   mov x3, x19
  ;   mov x2, x11
  ;   ldp x19, x20, [sp], #0x10
-diff --git a/cranelift/filetests/filetests/isa/x64/ishl.clif b/cranelift/filetests/filetests/isa/x64/ishl.clif
-index aff6658..7bc8e0b 100644
---- a/cranelift/filetests/filetests/isa/x64/ishl.clif
-+++ b/cranelift/filetests/filetests/isa/x64/ishl.clif
-@@ -73,7 +73,6 @@ block0(v0: i128, v1: i64):
- ;   movq %rsp, %rbp
- ; block0:
- ;   movq %rdx, %rcx
--;   movq %rdx, %r8
- ;   movq %rdi, %rdx
- ;   shlq %cl, %rdx
- ;   shlq %cl, %rsi
-@@ -99,7 +98,6 @@ block0(v0: i128, v1: i64):
- ;   movq %rsp, %rbp
- ; block1: ; offset 0x4
- ;   movq %rdx, %rcx
--;   movq %rdx, %r8
- ;   movq %rdi, %rdx
- ;   shlq %cl, %rdx
- ;   shlq %cl, %rsi
-@@ -129,7 +127,6 @@ block0(v0: i128, v1: i32):
- ;   movq %rsp, %rbp
- ; block0:
- ;   movq %rdx, %rcx
--;   movq %rdx, %r8
- ;   movq %rdi, %rdx
- ;   shlq %cl, %rdx
- ;   shlq %cl, %rsi
-@@ -155,7 +152,6 @@ block0(v0: i128, v1: i32):
- ;   movq %rsp, %rbp
- ; block1: ; offset 0x4
- ;   movq %rdx, %rcx
--;   movq %rdx, %r8
- ;   movq %rdi, %rdx
- ;   shlq %cl, %rdx
- ;   shlq %cl, %rsi
-@@ -185,7 +181,6 @@ block0(v0: i128, v1: i16):
- ;   movq %rsp, %rbp
- ; block0:
- ;   movq %rdx, %rcx
--;   movq %rdx, %r8
- ;   movq %rdi, %rdx
- ;   shlq %cl, %rdx
- ;   shlq %cl, %rsi
-@@ -211,7 +206,6 @@ block0(v0: i128, v1: i16):
- ;   movq %rsp, %rbp
- ; block1: ; offset 0x4
- ;   movq %rdx, %rcx
--;   movq %rdx, %r8
- ;   movq %rdi, %rdx
- ;   shlq %cl, %rdx
- ;   shlq %cl, %rsi
-@@ -241,7 +235,6 @@ block0(v0: i128, v1: i8):
- ;   movq %rsp, %rbp
- ; block0:
- ;   movq %rdx, %rcx
--;   movq %rdx, %r8
- ;   movq %rdi, %rdx
- ;   shlq %cl, %rdx
- ;   shlq %cl, %rsi
-@@ -267,7 +260,6 @@ block0(v0: i128, v1: i8):
- ;   movq %rsp, %rbp
- ; block1: ; offset 0x4
- ;   movq %rdx, %rcx
--;   movq %rdx, %r8
- ;   movq %rdi, %rdx
- ;   shlq %cl, %rdx
- ;   shlq %cl, %rsi
-diff --git a/cranelift/filetests/filetests/isa/x64/mul_overflow_flag_consumers.clif b/cranelift/filetests/filetests/isa/x64/mul_overflow_flag_consumers.clif
-index e245cc4..21d4a3c 100644
---- a/cranelift/filetests/filetests/isa/x64/mul_overflow_flag_consumers.clif
-+++ b/cranelift/filetests/filetests/isa/x64/mul_overflow_flag_consumers.clif
-@@ -333,8 +333,7 @@ block0(v0: i64, v1: i32, v2: i64):
- ;   movl (%rdi), %r10d
- ;   movq %rsi, %rax
- ;   imull %r10d ;; implicit: %eax, %edx
--;   movl %eax, %eax
--;   movq %rax, %rdx
-+;   movl %eax, %edx
- ;   movq %rsi, %rax
- ;   movq %rdx, %rsi
- ;   imull %r10d ;; implicit: %eax, %edx
-@@ -353,8 +352,7 @@ block0(v0: i64, v1: i32, v2: i64):
- ;   movl (%rdi), %r10d ; trap: heap_oob
- ;   movq %rsi, %rax
- ;   imull %r10d
--;   movl %eax, %eax
--;   movq %rax, %rdx
-+;   movl %eax, %edx
- ;   movq %rsi, %rax
- ;   movq %rdx, %rsi
- ;   imull %r10d
-diff --git a/cranelift/filetests/filetests/isa/x64/simd-widen-mul.clif b/cranelift/filetests/filetests/isa/x64/simd-widen-mul.clif
-index 1c319e0..8e6b66a 100644
---- a/cranelift/filetests/filetests/isa/x64/simd-widen-mul.clif
-+++ b/cranelift/filetests/filetests/isa/x64/simd-widen-mul.clif
-@@ -741,12 +741,10 @@ block0(v0: i32x4, v1: i64):
- ;   movdqa %xmm0, %xmm3
- ;   movq %rdi, %xmm0
- ;   pshufd $0x44, %xmm0, %xmm1
--;   movdqa %xmm3, %xmm2
--;   pshufd $0x50, %xmm2, %xmm0
-+;   pshufd $0x50, %xmm3, %xmm0
- ;   pshufd $0x50, %xmm1, %xmm2
- ;   pmuludq %xmm2, %xmm0
--;   movdqa %xmm3, %xmm2
--;   pshufd $0xfa, %xmm2, %xmm2
-+;   pshufd $0xfa, %xmm3, %xmm2
- ;   pshufd $0xfa, %xmm1, %xmm1
- ;   pmuludq %xmm1, %xmm2
- ;   paddq %xmm2, %xmm0
-@@ -762,12 +760,10 @@ block0(v0: i32x4, v1: i64):
- ;   movdqa %xmm0, %xmm3
- ;   movq %rdi, %xmm0
- ;   pshufd $0x44, %xmm0, %xmm1
--;   movdqa %xmm3, %xmm2
--;   pshufd $0x50, %xmm2, %xmm0
-+;   pshufd $0x50, %xmm3, %xmm0
- ;   pshufd $0x50, %xmm1, %xmm2
- ;   pmuludq %xmm2, %xmm0
--;   movdqa %xmm3, %xmm2
--;   pshufd $0xfa, %xmm2, %xmm2
-+;   pshufd $0xfa, %xmm3, %xmm2
- ;   pshufd $0xfa, %xmm1, %xmm1
- ;   pmuludq %xmm1, %xmm2
- ;   paddq %xmm2, %xmm0
-diff --git a/cranelift/filetests/filetests/isa/x64/sshr.clif b/cranelift/filetests/filetests/isa/x64/sshr.clif
-index 88013ba..decf6ab 100644
---- a/cranelift/filetests/filetests/isa/x64/sshr.clif
-+++ b/cranelift/filetests/filetests/isa/x64/sshr.clif
-@@ -80,7 +80,6 @@ block0(v0: i128, v1: i64):
- ;   movq %rsp, %rbp
- ; block0:
- ;   movq %rdx, %rcx
--;   movq %rdx, %r9
- ;   shrq %cl, %rdi
- ;   movq %rsi, %r8
- ;   sarq %cl, %r8
-@@ -110,7 +109,6 @@ block0(v0: i128, v1: i64):
- ;   movq %rsp, %rbp
- ; block1: ; offset 0x4
- ;   movq %rdx, %rcx
--;   movq %rdx, %r9
- ;   shrq %cl, %rdi
- ;   movq %rsi, %r8
- ;   sarq %cl, %r8
-@@ -144,7 +142,6 @@ block0(v0: i128, v1: i32):
- ;   movq %rsp, %rbp
- ; block0:
- ;   movq %rdx, %rcx
--;   movq %rdx, %r9
- ;   shrq %cl, %rdi
- ;   movq %rsi, %r8
- ;   sarq %cl, %r8
-@@ -174,7 +171,6 @@ block0(v0: i128, v1: i32):
- ;   movq %rsp, %rbp
- ; block1: ; offset 0x4
- ;   movq %rdx, %rcx
--;   movq %rdx, %r9
- ;   shrq %cl, %rdi
- ;   movq %rsi, %r8
- ;   sarq %cl, %r8
-@@ -208,7 +204,6 @@ block0(v0: i128, v1: i16):
- ;   movq %rsp, %rbp
- ; block0:
- ;   movq %rdx, %rcx
--;   movq %rdx, %r9
- ;   shrq %cl, %rdi
- ;   movq %rsi, %r8
- ;   sarq %cl, %r8
-@@ -238,7 +233,6 @@ block0(v0: i128, v1: i16):
- ;   movq %rsp, %rbp
- ; block1: ; offset 0x4
- ;   movq %rdx, %rcx
--;   movq %rdx, %r9
- ;   shrq %cl, %rdi
- ;   movq %rsi, %r8
- ;   sarq %cl, %r8
-@@ -272,7 +266,6 @@ block0(v0: i128, v1: i8):
- ;   movq %rsp, %rbp
- ; block0:
- ;   movq %rdx, %rcx
--;   movq %rdx, %r9
- ;   shrq %cl, %rdi
- ;   movq %rsi, %r8
- ;   sarq %cl, %r8
-@@ -302,7 +295,6 @@ block0(v0: i128, v1: i8):
- ;   movq %rsp, %rbp
- ; block1: ; offset 0x4
- ;   movq %rdx, %rcx
--;   movq %rdx, %r9
- ;   shrq %cl, %rdi
- ;   movq %rsi, %r8
- ;   sarq %cl, %r8
-diff --git a/cranelift/filetests/filetests/isa/x64/ushr.clif b/cranelift/filetests/filetests/isa/x64/ushr.clif
-index b7d6b37..bf08ca0 100644
---- a/cranelift/filetests/filetests/isa/x64/ushr.clif
-+++ b/cranelift/filetests/filetests/isa/x64/ushr.clif
-@@ -72,7 +72,6 @@ block0(v0: i128, v1: i64):
- ;   pushq %rbp
- ;   movq %rsp, %rbp
- ; block0:
--;   movq %rdx, %rax
- ;   movq %rdx, %rcx
- ;   shrq %cl, %rdi
- ;   movq %rsi, %r8
-@@ -99,7 +98,6 @@ block0(v0: i128, v1: i64):
- ;   pushq %rbp
- ;   movq %rsp, %rbp
- ; block1: ; offset 0x4
--;   movq %rdx, %rax
- ;   movq %rdx, %rcx
- ;   shrq %cl, %rdi
- ;   movq %rsi, %r8
-@@ -130,7 +128,6 @@ block0(v0: i128, v1: i32):
- ;   pushq %rbp
- ;   movq %rsp, %rbp
- ; block0:
--;   movq %rdx, %rax
- ;   movq %rdx, %rcx
- ;   shrq %cl, %rdi
- ;   movq %rsi, %r8
-@@ -157,7 +154,6 @@ block0(v0: i128, v1: i32):
- ;   pushq %rbp
- ;   movq %rsp, %rbp
- ; block1: ; offset 0x4
--;   movq %rdx, %rax
- ;   movq %rdx, %rcx
- ;   shrq %cl, %rdi
- ;   movq %rsi, %r8
-@@ -188,7 +184,6 @@ block0(v0: i128, v1: i16):
- ;   pushq %rbp
- ;   movq %rsp, %rbp
- ; block0:
--;   movq %rdx, %rax
- ;   movq %rdx, %rcx
- ;   shrq %cl, %rdi
- ;   movq %rsi, %r8
-@@ -215,7 +210,6 @@ block0(v0: i128, v1: i16):
- ;   pushq %rbp
- ;   movq %rsp, %rbp
- ; block1: ; offset 0x4
--;   movq %rdx, %rax
- ;   movq %rdx, %rcx
- ;   shrq %cl, %rdi
- ;   movq %rsi, %r8
-@@ -246,7 +240,6 @@ block0(v0: i128, v1: i8):
- ;   pushq %rbp
- ;   movq %rsp, %rbp
- ; block0:
--;   movq %rdx, %rax
- ;   movq %rdx, %rcx
- ;   shrq %cl, %rdi
- ;   movq %rsi, %r8
-@@ -273,7 +266,6 @@ block0(v0: i128, v1: i8):
- ;   pushq %rbp
- ;   movq %rsp, %rbp
- ; block1: ; offset 0x4
--;   movq %rdx, %rax
- ;   movq %rdx, %rcx
- ;   shrq %cl, %rdi
- ;   movq %rsi, %r8
 diff --git a/cranelift/filetests/filetests/runtests/rename-moves.clif b/cranelift/filetests/filetests/runtests/rename-moves.clif
 new file mode 100644
-index 0000000..30a006f
+index 00000000..30a006f6
 --- /dev/null
 +++ b/cranelift/filetests/filetests/runtests/rename-moves.clif
 @@ -0,0 +1,295 @@

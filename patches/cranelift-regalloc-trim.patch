@@ -1,6 +1,6 @@
 diff --git a/cranelift/filetests/filetests/isa/aarch64/regalloc-trim-loop.clif b/cranelift/filetests/filetests/isa/aarch64/regalloc-trim-loop.clif
 new file mode 100644
-index 0000000..f77cdb4
+index 00000000..f77cdb49
 --- /dev/null
 +++ b/cranelift/filetests/filetests/isa/aarch64/regalloc-trim-loop.clif
 @@ -0,0 +1,137 @@
@@ -142,7 +142,7 @@ index 0000000..f77cdb4
 +;   ret
 +
 diff --git a/regalloc2/src/ion/process.rs b/regalloc2/src/ion/process.rs
-index 880ea68..bc583aa 100644
+index 880ea684..bc583aa5 100644
 --- a/regalloc2/src/ion/process.rs
 +++ b/regalloc2/src/ion/process.rs
 @@ -656,126 +656,12 @@ impl<'a, F: Function> Env<'a, F> {

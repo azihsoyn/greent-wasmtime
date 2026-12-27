@@ -1,8 +1,8 @@
 diff --git a/crates/cranelift/src/func_environ.rs b/crates/cranelift/src/func_environ.rs
-index c59d815..8f12815 100644
+index 016ae3d5..b849911a 100644
 --- a/crates/cranelift/src/func_environ.rs
 +++ b/crates/cranelift/src/func_environ.rs
-@@ -2349,6 +2349,16 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
+@@ -2371,6 +2371,16 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
              .special_param(ArgumentPurpose::VMContext)
              .unwrap();
  
@@ -20,7 +20,7 @@ index c59d815..8f12815 100644
              self.direct_call_defined_function(
                  wasm_call_args,
 diff --git a/crates/environ/src/module.rs b/crates/environ/src/module.rs
-index dcabb8c..541e8b5 100644
+index dcabb8c2..541e8b5d 100644
 --- a/crates/environ/src/module.rs
 +++ b/crates/environ/src/module.rs
 @@ -589,6 +589,21 @@ impl Module {

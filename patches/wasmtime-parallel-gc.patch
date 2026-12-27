@@ -1,5 +1,5 @@
 diff --git a/crates/wasmtime/src/runtime/vm/gc/enabled/copying.rs b/crates/wasmtime/src/runtime/vm/gc/enabled/copying.rs
-index ca0ea4a..71d897b 100644
+index e78a8cf3..57bd7d9c 100644
 --- a/crates/wasmtime/src/runtime/vm/gc/enabled/copying.rs
 +++ b/crates/wasmtime/src/runtime/vm/gc/enabled/copying.rs
 @@ -10,8 +10,8 @@
@@ -21,7 +21,7 @@ index ca0ea4a..71d897b 100644
  use wasmtime_environ::{
      GcArrayLayout, GcStructLayout, GcTypeLayouts, POISON, VMGcKind, VMSharedTypeIndex, gc_assert,
  };
-@@ -764,7 +766,10 @@ unsafe impl GcHeap for CopyingHeap {
+@@ -765,7 +767,10 @@ unsafe impl GcHeap for CopyingHeap {
      }
  
      fn end_shared_collection(&mut self) -> (core::ops::Range<u32>, u32) {
@@ -33,7 +33,7 @@ index ca0ea4a..71d897b 100644
          self.drop_shared_chunk();
          result
      }
-@@ -1218,6 +1223,16 @@ impl CopyingCollection<'_, '_> {
+@@ -1219,6 +1224,16 @@ impl CopyingCollection<'_, '_> {
          self.heap.initialize_worklist();
          self.heap.live_waitqueues.clear();
  
@@ -50,7 +50,7 @@ index ca0ea4a..71d897b 100644
          self.process_roots()?;
  
          self.phase = CopyingCollectionPhase::ProcessWorklist;
-@@ -1371,6 +1386,510 @@ impl Drop for CopyingCollection<'_, '_> {
+@@ -1372,6 +1387,510 @@ impl Drop for CopyingCollection<'_, '_> {
      }
  }
  

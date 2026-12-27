@@ -1,8 +1,8 @@
 diff --git a/crates/cranelift/src/func_environ.rs b/crates/cranelift/src/func_environ.rs
-index 574c11b..c59d815 100644
+index 17a23640..016ae3d5 100644
 --- a/crates/cranelift/src/func_environ.rs
 +++ b/crates/cranelift/src/func_environ.rs
-@@ -858,6 +858,10 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
+@@ -865,6 +865,10 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
      }
  
      fn epoch_function_entry(&mut self, builder: &mut FunctionBuilder<'_>) {
@@ -13,7 +13,7 @@ index 574c11b..c59d815 100644
          debug_assert!(self.epoch_deadline_var.is_reserved_value());
          self.epoch_deadline_var = builder.declare_var(ir::types::I64);
          // Let epoch_check_full load the current deadline and call def_var
-@@ -945,6 +949,9 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
+@@ -952,6 +956,9 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
      }
  
      fn epoch_check(&mut self, builder: &mut FunctionBuilder<'_>) {
@@ -24,7 +24,7 @@ index 574c11b..c59d815 100644
  
          // Load new epoch and check against the cached deadline.
 diff --git a/crates/environ/src/tunables.rs b/crates/environ/src/tunables.rs
-index 7286420..b68adf9 100644
+index 72864205..b68adf9e 100644
 --- a/crates/environ/src/tunables.rs
 +++ b/crates/environ/src/tunables.rs
 @@ -90,6 +90,11 @@ define_tunables! {
@@ -48,10 +48,10 @@ index 7286420..b68adf9 100644
      }
  
 diff --git a/crates/wasmtime/src/config.rs b/crates/wasmtime/src/config.rs
-index f7d8ebf..ddab284 100644
+index d4cb9cfe..b5bc41ef 100644
 --- a/crates/wasmtime/src/config.rs
 +++ b/crates/wasmtime/src/config.rs
-@@ -809,6 +809,14 @@ impl Config {
+@@ -816,6 +816,14 @@ impl Config {
          self
      }
  
@@ -66,7 +66,7 @@ index f7d8ebf..ddab284 100644
      /// greent patch: keep the `VMStoreContext` pointer in the pinned register
      /// (x21 / r15) and the module's first mutable globals in the
      /// `VMStoreContext`. Only one instance per store may use them.
-@@ -2952,6 +2960,10 @@ impl Config {
+@@ -2955,6 +2963,10 @@ impl Config {
          if tunables.pinned_store_context {
              tunables.table_lazy_init = false;
          }
@@ -75,10 +75,10 @@ index f7d8ebf..ddab284 100644
 +            ensure!(!tunables.debug_guest, "async_preemption runs the engine's code, not copies");
 +        }
  
-         // Debuggers set watchpoints through linear memories' shadows.
-         tunables.memory_watchpoints = tunables.debug_guest;
+         // Debuggers set watchpoints, and replay tracks the memory written
+         // since each checkpoint, through linear memories' shadows.
 diff --git a/crates/wasmtime/src/engine/serialization.rs b/crates/wasmtime/src/engine/serialization.rs
-index b150e34..bf2d73c 100644
+index b150e343..bf2d73c6 100644
 --- a/crates/wasmtime/src/engine/serialization.rs
 +++ b/crates/wasmtime/src/engine/serialization.rs
 @@ -352,6 +352,7 @@ impl Metadata<'_> {
@@ -98,10 +98,10 @@ index b150e34..bf2d73c 100644
          Self::check_bool(
              guard_before_linear_memory,
 diff --git a/crates/wasmtime/src/runtime.rs b/crates/wasmtime/src/runtime.rs
-index 1304546..1f9c2f1 100644
+index 7828c593..73dafa01 100644
 --- a/crates/wasmtime/src/runtime.rs
 +++ b/crates/wasmtime/src/runtime.rs
-@@ -113,7 +113,7 @@ pub use store::{
+@@ -110,7 +110,7 @@ pub use store::{
      AsContext, AsContextMut, CallHook, Store, StoreContext, StoreContextMut, StoreHookState,
      UpdateDeadline,
  };
@@ -111,7 +111,7 @@ index 1304546..1f9c2f1 100644
  pub use types::*;
  pub use v128::V128;
 diff --git a/crates/wasmtime/src/runtime/module.rs b/crates/wasmtime/src/runtime/module.rs
-index 7011fe3..210f1c9 100644
+index 7011fe3b..210f1c92 100644
 --- a/crates/wasmtime/src/runtime/module.rs
 +++ b/crates/wasmtime/src/runtime/module.rs
 @@ -662,6 +662,19 @@ impl Module {
@@ -135,10 +135,10 @@ index 7011fe3..210f1c9 100644
      /// several stores (`Store::adopt_shared_module`) without changing what
      /// any thread observes. It needs a memory and every memory shared, which
 diff --git a/crates/wasmtime/src/runtime/store.rs b/crates/wasmtime/src/runtime/store.rs
-index f64cdbc..f48c695 100644
+index ab987f73..0cf765b4 100644
 --- a/crates/wasmtime/src/runtime/store.rs
 +++ b/crates/wasmtime/src/runtime/store.rs
-@@ -2396,18 +2396,31 @@ impl StoreOpaque {
+@@ -2428,18 +2428,31 @@ impl StoreOpaque {
      ///
      /// Only for code called from wasm, which runs on that store's behalf.
      pub(crate) unsafe fn running_pinned_store() -> Option<NonNull<dyn VMStore>> {
@@ -181,22 +181,22 @@ index f64cdbc..f48c695 100644
      }
  
 diff --git a/crates/wasmtime/src/runtime/vm.rs b/crates/wasmtime/src/runtime/vm.rs
-index 2c979be..b2c3440 100644
+index b8aec7ec..d265111b 100644
 --- a/crates/wasmtime/src/runtime/vm.rs
 +++ b/crates/wasmtime/src/runtime/vm.rs
-@@ -115,6 +115,7 @@ pub use crate::runtime::vm::instance::{
- };
+@@ -116,6 +116,7 @@ pub use crate::runtime::vm::instance::{
  pub use crate::runtime::vm::interpreter::*;
+ pub use crate::runtime::vm::memory::WATCH_CLEAN;
  pub(crate) use crate::runtime::vm::instance::PassiveElementSegment;
 +pub use crate::runtime::vm::libcalls::{PreemptTrap, preempt_running_wasm};
  #[cfg(feature = "debug")]
  pub use crate::runtime::vm::memory::WATCH_DEBUG;
  pub use crate::runtime::vm::memory::{Memory, ShadowMemory, SharedMemory};
 diff --git a/crates/wasmtime/src/runtime/vm/libcalls.rs b/crates/wasmtime/src/runtime/vm/libcalls.rs
-index 3e28372..511b143 100644
+index 2442bf6a..0bc9b279 100644
 --- a/crates/wasmtime/src/runtime/vm/libcalls.rs
 +++ b/crates/wasmtime/src/runtime/vm/libcalls.rs
-@@ -373,6 +373,58 @@ unsafe impl HostResultHasUnwindSentinel for TableGrowResult {
+@@ -372,6 +372,58 @@ unsafe impl<T: HostResultHasUnwindSentinel> HostResultHasUnwindSentinel for With
      }
  }
  
@@ -256,10 +256,10 @@ index 3e28372..511b143 100644
  /// (shared) instance; its per-thread state is the calling store's own.
  fn is_foreign(instance: InstanceId) -> bool {
 diff --git a/crates/wasmtime/src/runtime/vm/traphandlers.rs b/crates/wasmtime/src/runtime/vm/traphandlers.rs
-index d876ee0..8b612c7 100644
+index 2a7f54d9..c53e81ad 100644
 --- a/crates/wasmtime/src/runtime/vm/traphandlers.rs
 +++ b/crates/wasmtime/src/runtime/vm/traphandlers.rs
-@@ -1315,6 +1315,33 @@ fn entry_trap_handler(vm_store_context: &VMStoreContext) -> Handler {
+@@ -1376,6 +1376,33 @@ fn entry_trap_handler(vm_store_context: &VMStoreContext) -> Handler {
      }
  }
  

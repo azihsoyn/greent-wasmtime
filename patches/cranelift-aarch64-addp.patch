@@ -1,5 +1,5 @@
 diff --git a/cranelift/codegen/src/isa/aarch64/lower.isle b/cranelift/codegen/src/isa/aarch64/lower.isle
-index 10bb4c14..ca8d45da 100644
+index 54375040..2904ad62 100644
 --- a/cranelift/codegen/src/isa/aarch64/lower.isle
 +++ b/cranelift/codegen/src/isa/aarch64/lower.isle
 @@ -163,6 +163,42 @@

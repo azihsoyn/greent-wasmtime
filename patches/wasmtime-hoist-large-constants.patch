@@ -1,5 +1,5 @@
 diff --git a/cranelift/codegen/meta/src/shared/settings.rs b/cranelift/codegen/meta/src/shared/settings.rs
-index 1324948..d740e8d 100644
+index 1324948b..d740e8d8 100644
 --- a/cranelift/codegen/meta/src/shared/settings.rs
 +++ b/cranelift/codegen/meta/src/shared/settings.rs
 @@ -87,6 +87,22 @@ pub(crate) fn define() -> SettingGroup {
@@ -26,10 +26,10 @@ index 1324948..d740e8d 100644
          "enable_verifier",
          "Run the Cranelift IR verifier at strategic times during compilation.",
 diff --git a/cranelift/codegen/src/context.rs b/cranelift/codegen/src/context.rs
-index 1e1d1ff..e49aa3d 100644
+index 32d36166..523227cf 100644
 --- a/cranelift/codegen/src/context.rs
 +++ b/cranelift/codegen/src/context.rs
-@@ -400,6 +400,14 @@ impl Context {
+@@ -432,6 +432,14 @@ impl Context {
              ctrl_plane,
              &mut self.cfg,
              fisa.flags.enable_licm(),
@@ -45,7 +45,7 @@ index 1e1d1ff..e49aa3d 100644
          pass.run();
          log::debug!("egraph stats: {:?}", pass.stats);
 diff --git a/cranelift/codegen/src/egraph/mod.rs b/cranelift/codegen/src/egraph/mod.rs
-index ba4c0d9..2b2cbc8 100644
+index ba4c0d91..2b2cbc8c 100644
 --- a/cranelift/codegen/src/egraph/mod.rs
 +++ b/cranelift/codegen/src/egraph/mod.rs
 @@ -132,6 +132,8 @@ pub struct EgraphPass<'a> {
@@ -91,7 +91,7 @@ index ba4c0d9..2b2cbc8 100644
                      domtree: &self.domtree,
                      cfg: &*self.cfg,
 diff --git a/cranelift/codegen/src/opts.rs b/cranelift/codegen/src/opts.rs
-index 34680ab..238b749 100644
+index 34680ab9..238b7494 100644
 --- a/cranelift/codegen/src/opts.rs
 +++ b/cranelift/codegen/src/opts.rs
 @@ -466,6 +466,14 @@ impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
@@ -110,7 +110,7 @@ index 34680ab..238b749 100644
          let div_const::MS64 { mul_by, shift_by } = div_const::magic_s64(d);
          generated_code::DivConstMagicS64::S64 {
 diff --git a/cranelift/codegen/src/opts/remat.isle b/cranelift/codegen/src/opts/remat.isle
-index 251c479..2957113 100644
+index 251c4790..29571133 100644
 --- a/cranelift/codegen/src/opts/remat.isle
 +++ b/cranelift/codegen/src/opts/remat.isle
 @@ -35,8 +35,13 @@
@@ -129,7 +129,7 @@ index 251c479..2957113 100644
        (remat x))
  (rule (simplify x @ (f64const _ _))
 diff --git a/cranelift/codegen/src/settings.rs b/cranelift/codegen/src/settings.rs
-index 4bdff71..80aeeca 100644
+index 4bdff718..80aeeca1 100644
 --- a/cranelift/codegen/src/settings.rs
 +++ b/cranelift/codegen/src/settings.rs
 @@ -500,6 +500,7 @@ regalloc_checker = false
@@ -142,7 +142,7 @@ index 4bdff71..80aeeca 100644
  use_colocated_libcalls = false
 diff --git a/cranelift/filetests/filetests/egraph/hoist-large-constants-off.clif b/cranelift/filetests/filetests/egraph/hoist-large-constants-off.clif
 new file mode 100644
-index 0000000..080de08
+index 00000000..080de089
 --- /dev/null
 +++ b/cranelift/filetests/filetests/egraph/hoist-large-constants-off.clif
 @@ -0,0 +1,91 @@
@@ -239,7 +239,7 @@ index 0000000..080de08
 +
 diff --git a/cranelift/filetests/filetests/egraph/hoist-large-constants-x64.clif b/cranelift/filetests/filetests/egraph/hoist-large-constants-x64.clif
 new file mode 100644
-index 0000000..a250b10
+index 00000000..a250b107
 --- /dev/null
 +++ b/cranelift/filetests/filetests/egraph/hoist-large-constants-x64.clif
 @@ -0,0 +1,92 @@
@@ -337,7 +337,7 @@ index 0000000..a250b10
 +
 diff --git a/cranelift/filetests/filetests/egraph/hoist-large-constants.clif b/cranelift/filetests/filetests/egraph/hoist-large-constants.clif
 new file mode 100644
-index 0000000..4160235
+index 00000000..41602357
 --- /dev/null
 +++ b/cranelift/filetests/filetests/egraph/hoist-large-constants.clif
 @@ -0,0 +1,91 @@
@@ -433,7 +433,7 @@ index 0000000..4160235
 +; }
 +
 diff --git a/crates/wasmtime/src/engine.rs b/crates/wasmtime/src/engine.rs
-index ca368e0..408cac6 100644
+index eca24568..471a3387 100644
 --- a/crates/wasmtime/src/engine.rs
 +++ b/crates/wasmtime/src/engine.rs
 @@ -525,6 +525,7 @@ information about this check\

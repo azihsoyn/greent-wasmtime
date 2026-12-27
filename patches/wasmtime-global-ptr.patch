@@ -1,8 +1,8 @@
 diff --git a/crates/wasmtime/src/runtime/externals/global.rs b/crates/wasmtime/src/runtime/externals/global.rs
-index d707f79..2a58563 100644
+index 86b69a34..fe98690b 100644
 --- a/crates/wasmtime/src/runtime/externals/global.rs
 +++ b/crates/wasmtime/src/runtime/externals/global.rs
-@@ -176,6 +176,20 @@ impl Global {
+@@ -184,6 +184,20 @@ impl Global {
          self._get_numeric(store.as_context().0)
      }
  

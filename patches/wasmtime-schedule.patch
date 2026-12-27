@@ -1,8 +1,8 @@
 diff --git a/cranelift/codegen/src/context.rs b/cranelift/codegen/src/context.rs
-index e49aa3d..2e12d15 100644
+index 523227cf..c0b54922 100644
 --- a/cranelift/codegen/src/context.rs
 +++ b/cranelift/codegen/src/context.rs
-@@ -208,6 +208,8 @@ impl Context {
+@@ -216,6 +216,8 @@ impl Context {
                  target_lexicon::Architecture::Aarch64(_)
              ) {
                  crate::share_addend::do_share_addends(&mut self.func);
@@ -12,7 +12,7 @@ index e49aa3d..2e12d15 100644
              }
          }
 diff --git a/cranelift/codegen/src/lib.rs b/cranelift/codegen/src/lib.rs
-index 5c3a47a..134e345 100644
+index c5a875e3..bd20beef 100644
 --- a/cranelift/codegen/src/lib.rs
 +++ b/cranelift/codegen/src/lib.rs
 @@ -89,6 +89,7 @@ mod ctxhash;
@@ -25,7 +25,7 @@ index 5c3a47a..134e345 100644
  mod nan_canonicalization;
 diff --git a/cranelift/codegen/src/schedule.rs b/cranelift/codegen/src/schedule.rs
 new file mode 100644
-index 0000000..fa65fe2
+index 00000000..fa65fe2a
 --- /dev/null
 +++ b/cranelift/codegen/src/schedule.rs
 @@ -0,0 +1,216 @@
@@ -247,7 +247,7 @@ index 0000000..fa65fe2
 +}
 diff --git a/cranelift/filetests/filetests/isa/aarch64/schedule.clif b/cranelift/filetests/filetests/isa/aarch64/schedule.clif
 new file mode 100644
-index 0000000..af114b2
+index 00000000..af114b22
 --- /dev/null
 +++ b/cranelift/filetests/filetests/isa/aarch64/schedule.clif
 @@ -0,0 +1,92 @@
@@ -345,7 +345,7 @@ index 0000000..af114b2
 +
 diff --git a/cranelift/filetests/filetests/runtests/schedule.clif b/cranelift/filetests/filetests/runtests/schedule.clif
 new file mode 100644
-index 0000000..8d66ea3
+index 00000000..8d66ea3e
 --- /dev/null
 +++ b/cranelift/filetests/filetests/runtests/schedule.clif
 @@ -0,0 +1,395 @@

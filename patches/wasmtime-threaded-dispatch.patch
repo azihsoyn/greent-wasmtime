@@ -1,5 +1,5 @@
 diff --git a/cranelift/codegen/src/isa/aarch64/inst/emit.rs b/cranelift/codegen/src/isa/aarch64/inst/emit.rs
-index e377d23..fe623be 100644
+index 6f9baf12..7b16e409 100644
 --- a/cranelift/codegen/src/isa/aarch64/inst/emit.rs
 +++ b/cranelift/codegen/src/isa/aarch64/inst/emit.rs
 @@ -797,6 +797,121 @@ impl EmitInfo {
@@ -124,7 +124,7 @@ index e377d23..fe623be 100644
  impl MachInstEmit for Inst {
      type State = EmitState;
      type Info = EmitInfo;
-@@ -3656,93 +3771,11 @@ impl MachInstEmit for Inst {
+@@ -3660,93 +3775,11 @@ impl MachInstEmit for Inst {
              &Inst::Word8 { data } => {
                  sink.put8(data);
              }
@@ -220,7 +220,7 @@ index e377d23..fe623be 100644
  
                  // Lowering produces an EmitIsland before using a JTSequence, so we can safely
                  // disable the worst-case-size check in this case.
-@@ -4207,6 +4240,17 @@ impl MachInstEmit for Inst {
+@@ -4211,6 +4244,17 @@ impl MachInstEmit for Inst {
          );
      }
  
@@ -239,7 +239,7 @@ index e377d23..fe623be 100644
          self.print_with_state(state)
      }
 diff --git a/cranelift/codegen/src/isa/aarch64/inst/mod.rs b/cranelift/codegen/src/isa/aarch64/inst/mod.rs
-index 6a5fa1f..b4cc536 100644
+index dd00e95d..42e69320 100644
 --- a/cranelift/codegen/src/isa/aarch64/inst/mod.rs
 +++ b/cranelift/codegen/src/isa/aarch64/inst/mod.rs
 @@ -1212,6 +1212,19 @@ impl MachInst for Inst {
@@ -263,10 +263,10 @@ index 6a5fa1f..b4cc536 100644
          match self {
              &Inst::ULoad8 { .. }
 diff --git a/cranelift/codegen/src/isa/x64/inst/emit.rs b/cranelift/codegen/src/isa/x64/inst/emit.rs
-index fe724b9..f4d7744 100644
+index ddbac4a0..049ce10f 100644
 --- a/cranelift/codegen/src/isa/x64/inst/emit.rs
 +++ b/cranelift/codegen/src/isa/x64/inst/emit.rs
-@@ -107,6 +107,81 @@ fn emit_reloc(sink: &mut MachBuffer<Inst>, kind: Reloc, name: &ExternalName, add
+@@ -105,6 +105,81 @@ fn emit_reloc(sink: &mut MachBuffer<Inst>, kind: Reloc, name: &ExternalName, add
      sink.add_reloc(kind, name, addend);
  }
  
@@ -303,7 +303,7 @@ index fe724b9..f4d7744 100644
 +    // -- jump table entries
 +
 +    // Load base address of jump table.
-+    asm::inst::leaq_rm::new(tmp1, Amode::rip_relative(table)).emit(sink, info, state);
++    asm::inst::lea_rm64::new(tmp1, Amode::rip_relative(table)).emit(sink, info, state);
 +
 +    // Load value out of the jump table. It's a relative offset to the target block, so it
 +    // might be negative; use a sign-extension.
@@ -320,10 +320,10 @@ index fe724b9..f4d7744 100644
 +    inst.emit(sink, info, state);
 +
 +    // Add base of jump table to jump-table-sourced block offset.
-+    asm::inst::addq_rm::new(tmp1, tmp2).emit(sink, info, state);
++    asm::inst::add_rm64::new(tmp1, tmp2).emit(sink, info, state);
 +
 +    // Branch to computed address.
-+    asm::inst::jmpq_m::new(tmp1.to_reg()).emit(sink, info, state);
++    asm::inst::jmp_m64::new(tmp1.to_reg()).emit(sink, info, state);
 +
 +    if share {
 +        return None;
@@ -348,7 +348,7 @@ index fe724b9..f4d7744 100644
  /// The top-level emit function.
  ///
  /// Important!  Do not add improved (shortened) encoding cases to existing
-@@ -725,14 +800,7 @@ pub(crate) fn emit(
+@@ -723,14 +798,7 @@ pub(crate) fn emit(
              uncond_jmp(sink, *not_taken);
          }
  
@@ -364,7 +364,7 @@ index fe724b9..f4d7744 100644
              // This sequence is *one* instruction in the vcode, and is expanded only here at
              // emission time, because we cannot allow the regalloc to insert spills/reloads in
              // the middle; we depend on hardcoded PC-rel addressing below.
-@@ -741,54 +809,8 @@ pub(crate) fn emit(
+@@ -739,54 +807,8 @@ pub(crate) fn emit(
              // maximum range of 2 GB. If we later consider using shorter-range label references,
              // this will need to be revisited.
  
@@ -380,7 +380,7 @@ index fe724b9..f4d7744 100644
 -
 -            // Load base address of jump table.
 -            let start_of_jumptable = sink.get_label();
--            asm::inst::leaq_rm::new(tmp1, Amode::rip_relative(start_of_jumptable))
+-            asm::inst::lea_rm64::new(tmp1, Amode::rip_relative(start_of_jumptable))
 -                .emit(sink, info, state);
 -
 -            // Load value out of the jump table. It's a relative offset to the target block, so it
@@ -398,10 +398,10 @@ index fe724b9..f4d7744 100644
 -            inst.emit(sink, info, state);
 -
 -            // Add base of jump table to jump-table-sourced block offset.
--            asm::inst::addq_rm::new(tmp1, tmp2).emit(sink, info, state);
+-            asm::inst::add_rm64::new(tmp1, tmp2).emit(sink, info, state);
 -
 -            // Branch to computed address.
--            asm::inst::jmpq_m::new(tmp1.to_reg()).emit(sink, info, state);
+-            asm::inst::jmp_m64::new(tmp1.to_reg()).emit(sink, info, state);
 -
 -            // Emit jump table (table of 32-bit offsets).
 -            sink.bind_label(start_of_jumptable, state.ctrl_plane_mut());
@@ -422,10 +422,10 @@ index fe724b9..f4d7744 100644
  
          Inst::TrapIf { cc, trap_code } => {
 diff --git a/cranelift/codegen/src/isa/x64/inst/mod.rs b/cranelift/codegen/src/isa/x64/inst/mod.rs
-index f6e72f9..07a0d4e 100644
+index 77ffc969..efc63a92 100644
 --- a/cranelift/codegen/src/isa/x64/inst/mod.rs
 +++ b/cranelift/codegen/src/isa/x64/inst/mod.rs
-@@ -1414,6 +1414,14 @@ impl MachInst for Inst {
+@@ -1426,6 +1426,14 @@ impl MachInst for Inst {
          }
      }
  
@@ -440,7 +440,7 @@ index f6e72f9..07a0d4e 100644
      fn is_mem_access(&self) -> bool {
          panic!("TODO FILL ME OUT")
      }
-@@ -1675,6 +1683,17 @@ impl MachInstEmit for Inst {
+@@ -1699,6 +1707,17 @@ impl MachInstEmit for Inst {
          emit::emit(self, sink, info, state);
      }
  
@@ -459,7 +459,7 @@ index f6e72f9..07a0d4e 100644
          PrettyPrint::pretty_print(self, 0)
      }
 diff --git a/cranelift/codegen/src/machinst/mod.rs b/cranelift/codegen/src/machinst/mod.rs
-index 2f30b03..6af471d 100644
+index 2f30b036..6af471dd 100644
 --- a/cranelift/codegen/src/machinst/mod.rs
 +++ b/cranelift/codegen/src/machinst/mod.rs
 @@ -434,6 +434,18 @@ pub trait MachInst: Clone + Debug {
@@ -507,7 +507,7 @@ index 2f30b03..6af471d 100644
      fn pretty_print_inst(&self, state: &mut Self::State) -> String;
  }
 diff --git a/cranelift/codegen/src/machinst/vcode.rs b/cranelift/codegen/src/machinst/vcode.rs
-index 57f47f9..7732e53 100644
+index 57f47f9b..7732e534 100644
 --- a/cranelift/codegen/src/machinst/vcode.rs
 +++ b/cranelift/codegen/src/machinst/vcode.rs
 @@ -730,6 +730,109 @@ impl<I: VCodeInst> VCode<I> {
@@ -764,7 +764,7 @@ index 57f47f9..7732e53 100644
 +}
 diff --git a/cranelift/filetests/filetests/isa/x64/threaded-dispatch.clif b/cranelift/filetests/filetests/isa/x64/threaded-dispatch.clif
 new file mode 100644
-index 0000000..905f55b
+index 00000000..905f55b9
 --- /dev/null
 +++ b/cranelift/filetests/filetests/isa/x64/threaded-dispatch.clif
 @@ -0,0 +1,189 @@

@@ -1,8 +1,8 @@
 diff --git a/cranelift/codegen/src/context.rs b/cranelift/codegen/src/context.rs
-index 0e327d53..a0a64a0f 100644
+index c0f2dd18..538f7cda 100644
 --- a/cranelift/codegen/src/context.rs
 +++ b/cranelift/codegen/src/context.rs
-@@ -412,6 +412,9 @@ impl Context {
+@@ -444,6 +444,9 @@ impl Context {
                          target_lexicon::Architecture::Aarch64(_)
                      )
                  }),

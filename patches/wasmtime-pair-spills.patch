@@ -1,5 +1,5 @@
 diff --git a/cranelift/codegen/src/isa/aarch64/abi.rs b/cranelift/codegen/src/isa/aarch64/abi.rs
-index d4494f11..d9028735 100644
+index 516eb8ed..08227e48 100644
 --- a/cranelift/codegen/src/isa/aarch64/abi.rs
 +++ b/cranelift/codegen/src/isa/aarch64/abi.rs
 @@ -481,6 +481,23 @@ impl ABIMachineSpec for AArch64MachineDeps {
@@ -27,7 +27,7 @@ index d4494f11..d9028735 100644
          to_reg: Writable<Reg>,
          from_reg: Reg,
 diff --git a/cranelift/codegen/src/machinst/abi.rs b/cranelift/codegen/src/machinst/abi.rs
-index e677369e..6d43725d 100644
+index 3b6bc54c..07f6b718 100644
 --- a/cranelift/codegen/src/machinst/abi.rs
 +++ b/cranelift/codegen/src/machinst/abi.rs
 @@ -426,6 +426,17 @@ pub trait ABIMachineSpec {
@@ -48,7 +48,7 @@ index e677369e..6d43725d 100644
      /// Generate a store to the stack.
      fn gen_store_stack(mem: StackAMode, from_reg: Reg, ty: Type) -> Self::I;
  
-@@ -2667,6 +2678,24 @@ impl<M: ABIMachineSpec> Callee<M> {
+@@ -2677,6 +2688,24 @@ impl<M: ABIMachineSpec> Callee<M> {
          <M>::gen_load_stack(from, to_reg.map(Reg::from), ty)
      }
  
