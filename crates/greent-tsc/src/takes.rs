@@ -152,6 +152,10 @@ impl<'a> Compiler<'a> {
 
     fn take_union(&mut self, func: &mut Func, u: usize) -> R<()> {
         let members = self.members(u);
+        if self.in_union(u, Ty::Null) {
+            // The tests for objects do not take it.
+            func.emit("local.get $p_v\nref.is_null\nif\nref.null none\nreturn\nend");
+        }
         func.emit("local.get $p_v");
         self.test_any(func, &members);
         func.emit("if\nlocal.get $p_v\nreturn\nend");

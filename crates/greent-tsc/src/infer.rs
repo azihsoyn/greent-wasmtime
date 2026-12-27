@@ -135,6 +135,8 @@ pub(super) struct Infer {
     tables: HashSet<String>,
     /// Classes in whose instances names are stored that are not known here.
     pub(super) stored_by_name: HashSet<String>,
+    /// Whether anything stores a property in what can be a function.
+    pub(super) in_functions: bool,
     params: HashMap<u32, Vec<Param>>,
     classes: Vec<Class>,
     class_at: HashMap<u32, usize>,
@@ -978,6 +980,7 @@ impl Infer {
 
     fn write(&mut self, of: &Set, x: &str, v: &Set) {
         let v = self.kept(v);
+        self.in_functions |= !of.fns.is_empty() && !super::function_props::OF_ALL.contains(&x);
         if self.only_dictionary(of) {
             return self.escape(&v);
         }
@@ -1413,6 +1416,7 @@ impl Infer {
                     return self.write(&of, &x, v);
                 }
                 let key = self.eval(&k.expr);
+                self.in_functions |= !of.fns.is_empty();
                 if self.keyed(&of) {
                     return self.escape(v);
                 }

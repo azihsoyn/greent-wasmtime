@@ -248,7 +248,8 @@ impl<'a> Compiler<'a> {
             done.insert((w, g));
             let (want, got) = (self.sig_of(w), self.sig_of(g));
             let number = self.fn_number(format!("$ad_{w}_{g}"));
-            let _ = writeln!(out, "(func $adapt_{w}_{g} (param $f (ref null $CL)) (result (ref null $CL))\nlocal.get $f\nref.is_null\nif\nref.null none\nreturn\nend\ni32.const {number}\ni32.const {w}\nlocal.get $f\nstruct.new $CL)");
+            let table = if self.own_properties() { "\nref.null none" } else { "" };
+            let _ = writeln!(out, "(func $adapt_{w}_{g} (param $f (ref null $CL)) (result (ref null $CL))\nlocal.get $f\nref.is_null\nif\nref.null none\nreturn\nend\ni32.const {number}\ni32.const {w}\nlocal.get $f{table}\nstruct.new $CL)");
             let _ = write!(out, "(func $ad_{w}_{g} (type $FT{w}) (param $env (ref null $CL))");
             for (i, t) in want.params.iter().enumerate() {
                 let _ = write!(out, " (param $a{i} {})", self.wt(*t));
@@ -307,6 +308,12 @@ impl<'a> Compiler<'a> {
             }
             out.push_str(")\n");
         }
+    }
+
+    /// Whether the program stores properties in functions that it also uses as
+    /// values; `library.ts` has `__ownOf` then.
+    pub(super) fn own_properties(&self) -> bool {
+        self.decls.contains_key("__ownOf")
     }
 
     /// `$fn_own`: the function that adapters are around, or itself.
@@ -735,6 +742,9 @@ impl<'a> Compiler<'a> {
         } else if !alone {
             func.emit(&format!("struct.new $C{n}"));
         }
+        if self.own_properties() {
+            func.emit("ref.null none");
+        }
         func.emit("struct.new $CL");
         Ok(Ty::Fn(f))
     }
@@ -771,7 +781,8 @@ impl<'a> Compiler<'a> {
             self.fn_names.insert(wrapper.clone(), (if name.starts_with("__") { String::new() } else { own }, length));
             // One object, so that `f === f`.
             let number = self.fn_number(wrapper);
-            let _ = writeln!(out, "(global $fo_{name} (ref $CL) (struct.new $CL (i32.const {number}) (i32.const {f}) (ref.null none)))");
+            let table = if self.own_properties() { " (ref.null none)" } else { "" };
+            let _ = writeln!(out, "(global $fo_{name} (ref $CL) (struct.new $CL (i32.const {number}) (i32.const {f}) (ref.null none){table}))");
             self.lifted.push(out);
         }
         self.impure(func);
@@ -825,7 +836,9 @@ impl<'a> Compiler<'a> {
         let mut out = String::new();
         for (i, sig) in self.fn_types.borrow().iter().enumerate() {
             if i == 0 {
-                out.push_str("(type $CL (sub final (struct (field i32) (field i32) (field anyref))))\n");
+                out.push_str("(type $CL (sub final (struct (field i32) (field i32) (field anyref)");
+                // The table with its properties.
+                out.push_str(if self.own_properties() { " (field (mut anyref)))))\n" } else { ")))\n" });
             }
             let _ = write!(out, "(type $FT{i} (func (param (ref null $CL))");
             for p in &sig.params {
