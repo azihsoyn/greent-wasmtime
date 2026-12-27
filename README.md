@@ -213,7 +213,20 @@ The difference is the scheduling. The connections and instances run on greent's 
 | with the long ones: p50 / p99 | 0.87 ms / 67 ms | 0.41 ms / 4.3 ms |
 | long requests per second | 588 | 610 |
 
-`GREENT_SERVE_ASYNC_PREEMPTION=false` yields through epoch checks compiled into the wasm instead (2.1 ms / 10 ms, and 542 long requests per second), `GREENT_SERVE_EXECUTOR=tokio` runs everything on tokio (with epoch checks), `GREENT_SERVE_WORKER_IO=false` leaves sockets and timers to a thread of their own (on Linux an idle worker waits for them by default and runs the request that arrives), and `GREENT_SERVE_PREEMPT=false` turns the yields off. With short requests only, `greent serve` and `wasmtime serve` serve the same: about 23,000 WASI 0.2 requests per second (an instance per request) and 90,000 WASI 0.3 ones with keep-alive on 64 connections.
+`GREENT_SERVE_ASYNC_PREEMPTION=false` yields through epoch checks compiled into the wasm instead (2.1 ms / 10 ms, and 542 long requests per second), `GREENT_SERVE_EXECUTOR=tokio` runs everything on tokio (with epoch checks), `GREENT_SERVE_WORKER_IO=false` leaves sockets and timers to a thread of their own (on Linux an idle worker waits for them by default and runs the request that arrives), and `GREENT_SERVE_PREEMPT=false` turns the yields off. With short requests only, the two serve the same on macOS: about 23,000 WASI 0.2 requests per second (an instance per request) and 90,000 WASI 0.3 ones with keep-alive on 64 connections. On Linux `greent serve` is faster:
+
+| Short WASI 0.2 requests, `greent serve` over `wasmtime serve` | 1 connection | 4 | 16 | 64 |
+| --- | ---: | ---: | ---: | ---: |
+| Intel Xeon 6975P (2 runners) | 0.94x | 1.9x | 2.2x | 2.2x |
+| Intel Xeon 6973P (1) | 1.5x | 1.8x | 2.1x | 2.0x |
+| Intel Xeon 8573C (3) | 1.4x | 1.9x | 2.0x | 2.0x |
+| AMD EPYC 9V45 (2) | 1.5x | 1.5x | 1.8x | 1.8x |
+| AMD EPYC 9V74 (1) | 1.5x | 1.5x | 1.6x | 1.6x |
+| AMD EPYC 7763 (1) | 1.4x | 1.4x | 1.6x | 1.6x |
+| Neoverse V3 (1) | 1.4x | 1.2x | 1.7x | 1.7x |
+| Neoverse N2 (9) | 1.4x | 1.5x | 1.5x | 1.5x |
+
+Requests per second on GitHub's 4-core runners, the server on three cores and the client on one, both with their default settings (December 2026; medians over the runners).
 
 On Linux 6.7 and later, `greent serve` keeps up to 64 KiB of each memory and 16 KiB of each table a request used, and restores the pages the request wrote instead of giving them back to the OS (`wasmtime serve` does so with `-O pooling-memory-keep-resident`, `-O pooling-table-keep-resident` and `-O pooling-pagemap-scan`, off by default). On GitHub's 4-core runners this serves 1.4 to 2.3 times as many short WASI 0.2 requests on 64 connections.
 
