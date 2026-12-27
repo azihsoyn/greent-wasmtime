@@ -604,6 +604,21 @@ impl<'a> Compiler<'a> {
             .map(|i| (i + 1, self.classes[c].fields[i].1))
     }
 
+    /// The instances that no constructor made.
+    pub(super) fn bare_funcs(&self) -> String {
+        let mut out = String::new();
+        for &id in &self.bare {
+            let name = &self.classes[id].name;
+            let _ = writeln!(out, "(func $bare_{name} (result (ref null $C_{name}))\ni32.const {id}");
+            for (_, t) in &self.classes[id].fields {
+                let zero = if self.is_unknown(*t) { "global.get $undef" } else { self.zero(*t) };
+                let _ = writeln!(out, "{zero}");
+            }
+            let _ = writeln!(out, "struct.new $C_{name})");
+        }
+        out
+    }
+
     /// `$new_<C>`, `$ctor_<C>` and the methods the class defines.
     pub(super) fn class_funcs(&mut self, id: usize) -> R<String> {
         if self.classes[id].object.is_some() {
@@ -1475,6 +1490,10 @@ impl<'a> Compiler<'a> {
                 None if self.loose_arrays(func) => self.any_member(func, m.span, &m.prop, obj),
                 None => self.err(m.span, format!("this property of {} is not supported yet", self.tn(obj))),
             },
+            // A method as a value.
+            (Ty::Str | Ty::Int | Ty::Num | Ty::Bool, ast::MemberProp::Ident(p)) if self.loose_arrays(func) && super::by_name::has_method(&p.sym) => self.any_member(func, m.span, &m.prop, obj),
+            // One that the program gave it.
+            (Ty::Arr(_), ast::MemberProp::Ident(p)) if self.loose_arrays(func) && !super::by_name::has_method(&p.sym) => self.any_member(func, m.span, &m.prop, obj),
             // It has no such property.
             (Ty::Str | Ty::Int | Ty::Num | Ty::Bool, ast::MemberProp::Ident(p)) if self.loose_arrays(func) && !super::by_name::has_method(&p.sym) => {
                 func.emit("drop\nglobal.get $undef");
@@ -1680,7 +1699,8 @@ local.set $x
         }
         let c = on_text.as_ref().unwrap_or(c);
         // These also take what is no array.
-        if matches!(obj, Ty::Arr(_)) && matches!(&*p.sym, "concat" | "flat" | "flatMap") && self.loose_arrays(func) {
+        let other = !super::by_name::has_method(&p.sym) && !p.sym.starts_with(['@', '_']);
+        if matches!(obj, Ty::Arr(_)) && (other || matches!(&*p.sym, "concat" | "flat" | "flatMap")) && self.loose_arrays(func) {
             let unknown = self.unknown();
             self.coerce(func, m.span, unknown, obj)?;
             return self.any_method(func, c.span, &p.sym, &c.args);

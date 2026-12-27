@@ -211,13 +211,13 @@ fn returns_value(stmts: &[ast::Stmt]) -> bool {
 }
 
 /// Whether `n` uses the variable `name`.
-fn uses<N: VisitWith<Uses>>(n: &N, name: &str) -> bool {
+pub(super) fn uses<N: VisitWith<Uses>>(n: &N, name: &str) -> bool {
     let mut u = Uses(name.to_string(), false);
     n.visit_with(&mut u);
     u.1
 }
 
-struct Uses(String, bool);
+pub(super) struct Uses(String, bool);
 
 impl Visit for Uses {
     fn visit_ident(&mut self, i: &ast::Ident) {

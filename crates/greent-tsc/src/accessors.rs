@@ -1,0 +1,220 @@
+//! `Object.defineProperties(P.prototype, about)` in JavaScript, as one
+//! `Object.defineProperty` for each property. `about` is an object literal, or
+//! a variable that is only used to build one:
+//! `var about = { a: { configurable: true } }; about.a.get = function () {}`,
+//! which is what Bublé makes of getters. Also the classes that Babel makes.
+
+use std::collections::HashMap;
+
+use swc_common::Spanned;
+use swc_ecma_ast as ast;
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
+
+use super::objects::prop_name;
+use super::records::{arg, ident};
+
+fn literal(e: &ast::Expr) -> Option<&ast::ObjectLit> {
+    if let ast::Expr::Object(o) = super::strip(e) { Some(o) } else { None }
+}
+
+fn member_name(m: &ast::MemberExpr) -> Option<String> {
+    if let ast::MemberProp::Ident(p) = &m.prop { Some(p.sym.to_string()) } else { None }
+}
+
+/// `about`, `a`, `get` and the function in `about.a.get = function () {}`.
+fn part(s: &ast::Stmt) -> Option<(String, String, String, &ast::Expr)> {
+    let ast::Stmt::Expr(e) = s else { return None };
+    let ast::Expr::Assign(a) = &*e.expr else { return None };
+    let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left else { return None };
+    let (ast::Expr::Member(of), ast::AssignOp::Assign, ast::Expr::Fn(_)) = (&*m.obj, a.op, &*a.right) else { return None };
+    let ast::Expr::Ident(about) = &*of.obj else { return None };
+    Some((about.sym.to_string(), member_name(of)?, member_name(m)?, &a.right))
+}
+
+/// `P.prototype` and `about` in `Object.defineProperties(P.prototype, about)`.
+fn defines(s: &ast::Stmt) -> Option<(&ast::Expr, &ast::Expr)> {
+    let ast::Stmt::Expr(e) = s else { return None };
+    let ast::Expr::Call(c) = &*e.expr else { return None };
+    let [to, about] = &c.args[..] else { return None };
+    let on_prototype = matches!(&*to.expr, ast::Expr::Member(m) if member_name(m).as_deref() == Some("prototype"));
+    (on_prototype && super::is_member(&c.callee, "Object", "defineProperties")).then_some((&*to.expr, &*about.expr))
+}
+
+struct Count<'n>(&'n str, usize);
+
+impl Visit for Count<'_> {
+    fn visit_ident(&mut self, i: &ast::Ident) {
+        self.1 += (*i.sym == *self.0) as usize;
+    }
+}
+
+fn split(to: &ast::Expr, about: &ast::ObjectLit, out: &mut Vec<ast::Stmt>) -> Option<()> {
+    let mut made = Vec::new();
+    for p in &about.props {
+        let ast::PropOrSpread::Prop(p) = p else { return None };
+        let ast::Prop::KeyValue(kv) = &**p else { return None };
+        let (span, name) = (kv.value.span(), prop_name(&kv.key)?);
+        literal(&kv.value)?;
+        let f = ast::MemberExpr { span, obj: Box::new(ident("Object", span)), prop: ast::MemberProp::Ident(ast::IdentName::new("defineProperty".into(), span)) };
+        let key = ast::Expr::Lit(ast::Lit::Str(ast::Str { span, value: name.into(), raw: None }));
+        let args = vec![arg(to.clone()), arg(key), arg((*kv.value).clone())];
+        let call = ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(ast::Expr::Member(f))), args, ..Default::default() };
+        made.push(ast::Stmt::Expr(ast::ExprStmt { span, expr: Box::new(ast::Expr::Call(call)) }));
+    }
+    out.extend(made);
+    Some(())
+}
+
+/// The variables of `stmts` that only build such an object.
+fn built(stmts: &[ast::Stmt]) -> HashMap<String, ast::ObjectLit> {
+    let mut found = HashMap::new();
+    for s in stmts {
+        let Some(name) = defines(s).and_then(|(_, about)| if let ast::Expr::Ident(i) = about { Some(i.sym.to_string()) } else { None }) else { continue };
+        let first = stmts.iter().find_map(|s| {
+            let ast::Stmt::Decl(ast::Decl::Var(v)) = s else { return None };
+            v.decls.iter().find(|d| matches!(&d.name, ast::Pat::Ident(i) if *i.id.sym == *name)).and_then(|d| literal(d.init.as_deref()?))
+        });
+        let Some(mut about) = first.cloned() else { continue };
+        let parts: Vec<_> = stmts.iter().filter_map(part).filter(|p| p.0 == name).collect();
+        let mut uses = Count(&name, 0);
+        stmts.iter().for_each(|s| s.visit_with(&mut uses));
+        // Its declaration, its parts and this statement.
+        if uses.1 != parts.len() + 2 {
+            continue;
+        }
+        let all = parts.iter().all(|(_, of, what, f)| {
+            about.props.iter_mut().any(|p| {
+                let ast::PropOrSpread::Prop(p) = p else { return false };
+                let ast::Prop::KeyValue(kv) = &mut **p else { return false };
+                if prop_name(&kv.key).as_ref() != Some(of) {
+                    return false;
+                }
+                let ast::Expr::Object(o) = &mut *kv.value else { return false };
+                let key = ast::PropName::Ident(ast::IdentName::new(what.as_str().into(), f.span()));
+                o.props.push(ast::PropOrSpread::Prop(Box::new(ast::Prop::KeyValue(ast::KeyValueProp { key, value: Box::new((*f).clone()) }))));
+                true
+            })
+        });
+        if all {
+            found.insert(name, about);
+        }
+    }
+    found
+}
+
+/// `_createClass(C, [{ key: "a", value: function a() {} }], [...])`, a helper
+/// of Babel, as a statement for each method and accessor of `C`.
+fn created(s: &ast::Stmt, out: &mut Vec<ast::Stmt>) -> Option<()> {
+    let (e, back) = match s {
+        ast::Stmt::Expr(e) => (&e.expr, false),
+        ast::Stmt::Return(r) => (r.arg.as_ref()?, true),
+        _ => return None,
+    };
+    let ast::Expr::Call(c) = super::strip(e) else { return None };
+    let ast::Callee::Expr(f) = &c.callee else { return None };
+    if !matches!(&**f, ast::Expr::Ident(i) if i.sym.trim_start_matches('_').starts_with("createClass")) {
+        return None;
+    }
+    let of = c.args.first().filter(|a| a.expr.is_ident())?;
+    let span = c.span;
+    let member = |obj: ast::Expr, name: &str| ast::MemberExpr { span, obj: Box::new(obj), prop: ast::MemberProp::Ident(ast::IdentName::new(name.into(), span)) };
+    let mut made = Vec::new();
+    for (a, is_static) in c.args[1..].iter().zip([false, true]) {
+        let list = match super::strip(&a.expr) {
+            ast::Expr::Array(list) => list,
+            ast::Expr::Lit(ast::Lit::Null(_)) => continue,
+            _ => return None,
+        };
+        let to = || if is_static { (*of.expr).clone() } else { ast::Expr::Member(member((*of.expr).clone(), "prototype")) };
+        for p in &list.elems {
+            let about = literal(&p.as_ref()?.expr)?;
+            let mut name = None;
+            let mut value = None;
+            let mut rest = Vec::new();
+            for p in &about.props {
+                let ast::PropOrSpread::Prop(one) = p else { return None };
+                let ast::Prop::KeyValue(kv) = &**one else { return None };
+                match prop_name(&kv.key)?.as_str() {
+                    "key" => match &*kv.value {
+                        ast::Expr::Lit(ast::Lit::Str(s)) => name = Some(s.value.as_str()?.to_string()),
+                        _ => return None,
+                    },
+                    "value" => value = Some(kv.value.clone()),
+                    _ => rest.push(p.clone()),
+                }
+            }
+            let name = name?;
+            let e = match value {
+                Some(right) => {
+                    let left = ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(member(to(), &name)));
+                    ast::Expr::Assign(ast::AssignExpr { span, op: ast::AssignOp::Assign, left, right })
+                }
+                None => {
+                    let key = ast::Expr::Lit(ast::Lit::Str(ast::Str { span, value: name.into(), raw: None }));
+                    let args = vec![arg(to()), arg(key), arg(ast::Expr::Object(ast::ObjectLit { span, props: rest }))];
+                    let callee = ast::Callee::Expr(Box::new(ast::Expr::Member(member(ident("Object", span), "defineProperty"))));
+                    ast::Expr::Call(ast::CallExpr { span, callee, args, ..Default::default() })
+                }
+            };
+            made.push(ast::Stmt::Expr(ast::ExprStmt { span, expr: Box::new(e) }));
+        }
+    }
+    out.extend(made);
+    if back {
+        out.push(ast::Stmt::Return(ast::ReturnStmt { span, arg: Some(of.expr.clone()) }));
+    }
+    Some(())
+}
+
+pub(super) struct Accessors;
+
+fn rewrite(stmts: Vec<ast::Stmt>) -> Vec<ast::Stmt> {
+    let mut split_up = Vec::with_capacity(stmts.len());
+    for s in stmts {
+        if created(&s, &mut split_up).is_none() {
+            split_up.push(s);
+        }
+    }
+    let stmts = split_up;
+    if !stmts.iter().any(|s| defines(s).is_some()) {
+        return stmts;
+    }
+    let built = built(&stmts);
+    let mut out = Vec::with_capacity(stmts.len());
+    for mut s in stmts {
+        if part(&s).is_some_and(|p| built.contains_key(&p.0)) {
+            continue;
+        }
+        if let ast::Stmt::Decl(ast::Decl::Var(v)) = &mut s {
+            v.decls.retain(|d| !matches!(&d.name, ast::Pat::Ident(i) if built.contains_key(&*i.id.sym)));
+            if v.decls.is_empty() {
+                continue;
+            }
+        }
+        let done = defines(&s).and_then(|(to, about)| {
+            let about = match about {
+                ast::Expr::Ident(i) => built.get(&*i.sym)?,
+                e => literal(e)?,
+            };
+            split(to, about, &mut out)
+        });
+        if done.is_none() {
+            out.push(s);
+        }
+    }
+    out
+}
+
+impl VisitMut for Accessors {
+    fn visit_mut_stmts(&mut self, stmts: &mut Vec<ast::Stmt>) {
+        *stmts = rewrite(std::mem::take(stmts));
+        stmts.visit_mut_children_with(self);
+    }
+    fn visit_mut_module(&mut self, m: &mut ast::Module) {
+        if m.body.iter().all(|i| matches!(i, ast::ModuleItem::Stmt(_))) {
+            let stmts = std::mem::take(&mut m.body).into_iter().map(ast::ModuleItem::expect_stmt).collect();
+            m.body = rewrite(stmts).into_iter().map(ast::ModuleItem::Stmt).collect();
+        }
+        m.visit_mut_children_with(self);
+    }
+}

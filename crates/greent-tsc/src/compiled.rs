@@ -397,6 +397,17 @@ impl Visit for OfModules<'_> {
 /// `_interopRequireWildcard` is `__importStar`.
 fn babel(m: &mut ast::Module) -> Vec<String> {
     let mut found = Vec::new();
+    // `function _typeof(o) { return _typeof = ..., _typeof(o); }` for engines
+    // whose symbols are objects.
+    for i in &mut m.body {
+        let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Fn(f))) = i else { continue };
+        let (Some(b), [ast::Param { pat: ast::Pat::Ident(p), .. }]) = (&mut f.function.body, &f.function.params[..]) else { continue };
+        if &*f.ident.sym == "_typeof" {
+            let arg = Box::new(ast::Expr::Ident(p.id.clone()));
+            let value = ast::Expr::Unary(ast::UnaryExpr { span: b.span, op: ast::UnaryOp::TypeOf, arg });
+            b.stmts = vec![ast::Stmt::Return(ast::ReturnStmt { span: b.span, arg: Some(Box::new(value)) })];
+        }
+    }
     for i in &m.body {
         let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Fn(f))) = i else { continue };
         let name = &*f.ident.sym;

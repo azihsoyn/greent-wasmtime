@@ -317,9 +317,12 @@ impl Joiner<'_> {
         if name != "library.ts" && !name.starts_with("node:") {
             super::by_name::instances(&mut module);
             if javascript {
+                super::globals::aliases_in(&mut module);
                 super::by_name::looked(&mut module);
                 module.visit_mut_with(&mut super::protos::Spread::default());
                 super::compiled::rewrite(&mut module);
+                module.visit_mut_with(&mut super::accessors::Accessors);
+                super::hoist::functions(&mut module);
                 super::hoist::rewrite(&mut module);
             }
             module.visit_with(&mut *self.functions.borrow_mut());
@@ -1015,6 +1018,9 @@ impl Joiner<'_> {
             if super::grown::any(&scripts) {
                 library_text = library_text.replace("//%g ", "");
             }
+            if super::grown::on_lists(&scripts) {
+                library_text = library_text.replace("//%r ", "");
+            }
             if in_functions {
                 library_text = library_text.replace("//%q ", "");
             }
@@ -1100,6 +1106,9 @@ impl Joiner<'_> {
         let mut props = Props::default();
         body.iter().for_each(|i| i.visit_with(&mut props));
         props.0.extend(methods.iter().cloned());
+        if wanted.contains("__symbolsOf") {
+            library_text = library_text.replace("//%e ", "");
+        }
         if props.0.contains("toJSON") {
             library_text = library_text.replace("//%j ", "");
         }

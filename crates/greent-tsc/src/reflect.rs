@@ -316,6 +316,23 @@ impl Compiler<'_> {
         self.decls.contains_key(HERE)
     }
 
+    /// `Object.create(P.prototype)`: an instance whose constructor does not run.
+    pub(super) fn bare_instance(&mut self, func: &mut Func, c: &ast::CallExpr) -> R<Option<Ty>> {
+        let [ast::ExprOrSpread { spread: None, expr }] = &c.args[..] else { return Ok(None) };
+        if on_object(c) != Some("create") || !is_prototype(expr) || func.binding("Object").is_some() {
+            return Ok(None);
+        }
+        let ast::Expr::Member(m) = super::strip(expr) else { return Ok(None) };
+        let ast::Expr::Ident(of) = &*m.obj else { return Ok(None) };
+        let Some(&id) = self.class_ids.get(&*of.sym) else { return Ok(None) };
+        if self.classes[id].decl.is_abstract || self.classes[id].object.is_some() {
+            return Ok(None);
+        }
+        self.bare.insert(id);
+        func.emit(&format!("call $bare_{}", self.classes[id].name));
+        Ok(Some(Ty::Obj(id)))
+    }
+
     /// `Object.create(x)` and the others; `None` for anything else.
     pub(super) fn reflect(&mut self, func: &mut Func, c: &ast::CallExpr) -> R<Option<Ty>> {
         if !self.has_proxies() || !self.loose_arrays(func) || func.binding("Object").is_some() || c.args.iter().any(|a| a.spread.is_some()) {

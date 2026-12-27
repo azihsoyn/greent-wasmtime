@@ -373,7 +373,7 @@ impl<'a> Compiler<'a> {
                 vec![(key, self.union_of(kept))]
             }
             ast::Expr::Call(c) if super::is_member(&c.callee, "Array", "isArray") && c.args.len() == 1 && func.binding("Array").is_none() => {
-                let keep = |m: Ty| matches!(m, Ty::Arr(_)) != negate;
+                let keep = |m: Ty| self.like_array(m) != negate;
                 if let Some((key, now)) = self.known_path(func, so_far, &c.args[0].expr).filter(|(_, t)| self.is_unknown(*t)) {
                     return if negate { Vec::new() } else { vec![(key, if now == Ty::Any { now } else { self.array(self.unknown()) })] };
                 }

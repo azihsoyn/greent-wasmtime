@@ -302,7 +302,13 @@ impl<'a> Compiler<'a> {
                 (ast::Expr::Array(ast::ArrayLit { span, elems }), items)
             }
             e => {
-                let ty = self.aside(func, e)?.0;
+                let mut ty = self.aside(func, e)?.0;
+                let mut e = e.clone();
+                if self.is_unknown(ty) && self.loose_arrays(func) {
+                    // Whatever it has, in an array.
+                    e = ast::Expr::Array(ast::ArrayLit { span, elems: vec![Some(ast::ExprOrSpread { spread: Some(span), expr: Box::new(e) })] });
+                    ty = self.array(self.unknown());
+                }
                 let item = match ty {
                     Ty::Arr(k) => self.elem(k),
                     t => match self.iterated(t) {

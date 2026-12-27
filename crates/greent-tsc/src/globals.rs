@@ -13,7 +13,7 @@ use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 use super::undeclared;
 
 /// Functions, and their parameters as values.
-const FUNCTIONS: [(&str, &str); 19] = [
+const FUNCTIONS: [(&str, &str); 20] = [
     ("setTimeout", "f, ms, ...a"),
     ("setInterval", "f, ms, ...a"),
     ("setImmediate", "f, ...a"),
@@ -33,6 +33,7 @@ const FUNCTIONS: [(&str, &str); 19] = [
     ("escape", "x"),
     ("unescape", "x"),
     ("atob", "x"),
+    ("btoa", "x"),
 ];
 
 const MATH: [&str; 34] = [
@@ -385,9 +386,9 @@ impl Visit for Counts {
 }
 
 /// What a variable can be another name of.
-const ALIASED: [&str; 24] = [
+const ALIASED: [&str; 25] = [
     "Object", "Array", "Number", "String", "Boolean", "Date", "Promise", "Map", "Set", "WeakMap", "WeakSet", "RegExp", "Symbol", "Error", "TypeError", "RangeError", "SyntaxError",
-    "ReferenceError", "Reflect", "Math", "JSON", "console", "Intl", "Buffer",
+    "ReferenceError", "Reflect", "Math", "JSON", "console", "Intl", "Buffer", "performance",
 ];
 
 /// `const O = Object` makes `O` another name, and `const { keys } = Object`
@@ -395,13 +396,20 @@ const ALIASED: [&str; 24] = [
 struct Aliases<'n> {
     counts: HashMap<String, usize>,
     outside: Option<&'n HashSet<String>>,
-    of: HashMap<String, String>,
+    /// What each is another name of.
+    of: HashMap<String, ast::Expr>,
+    /// Variables that say whether the language has something.
+    answers: HashMap<String, bool>,
 }
 
 impl Aliases<'_> {
     fn global(&self, e: &ast::Expr) -> Option<String> {
         let ast::Expr::Ident(i) = super::strip(e) else { return None };
-        let n = self.of.get(&*i.sym).map_or(&*i.sym, |n| n);
+        let n = match self.of.get(&*i.sym) {
+            Some(ast::Expr::Ident(n)) => &*n.sym,
+            Some(_) => return None,
+            None => &*i.sym,
+        };
         let known = ALIASED.contains(&n) || FUNCTIONS.iter().any(|f| f.0 == n);
         (known && !self.counts.contains_key(n)).then(|| n.to_string())
     }
@@ -439,8 +447,16 @@ impl VisitMut for Aliases<'_> {
                 }
                 (ast::Pat::Ident(i), Some(init)) => {
                     let once = self.counts.get(&*i.sym) == Some(&1) && !self.outside.is_some_and(|o| o.contains(&*i.sym));
-                    if let (true, Some(n)) = (once, self.global(init)) {
-                        self.of.insert(i.sym.to_string(), n);
+                    if once {
+                        let counts = &self.counts;
+                        let declared = |n: &str| counts.contains_key(n);
+                        if let Some(n) = self.global(init) {
+                            self.of.insert(i.sym.to_string(), ident(&n, i.span));
+                        } else if let Some(m) = super::known::member(init, &declared) {
+                            self.of.insert(i.sym.to_string(), m);
+                        } else if let Some(answer) = (super::known::Known { declared: &declared, answers: &self.answers, changed: false }).answer(init) {
+                            self.answers.insert(i.sym.to_string(), answer);
+                        }
                     }
                     decls.push(d);
                 }
@@ -452,8 +468,20 @@ impl VisitMut for Aliases<'_> {
     }
 }
 
+/// `e`, a name or members of one, as if it were written at `span`.
+fn at(e: &ast::Expr, span: Span) -> ast::Expr {
+    match super::strip(e) {
+        ast::Expr::Ident(i) => ident(&i.sym, span),
+        ast::Expr::Member(m) => match &m.prop {
+            ast::MemberProp::Ident(p) => ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(at(&m.obj, span)), prop: ast::MemberProp::Ident(ast::IdentName::new(p.sym.clone(), span)) }),
+            _ => unreachable!("only names"),
+        },
+        _ => unreachable!("only names"),
+    }
+}
+
 /// Puts the names that `Aliases` found in the place of the others.
-struct Direct(HashMap<String, String>);
+struct Direct(HashMap<String, ast::Expr>);
 
 impl VisitMut for Direct {
     fn visit_mut_var_decl(&mut self, d: &mut ast::VarDecl) {
@@ -469,7 +497,8 @@ impl VisitMut for Direct {
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
         if let ast::Expr::Ident(i) = e {
             if let Some(n) = self.0.get(&*i.sym) {
-                i.sym = n.as_str().into();
+                *e = at(n, i.span);
+                return;
             }
         }
         e.visit_mut_children_with(self);
@@ -477,7 +506,7 @@ impl VisitMut for Direct {
     fn visit_mut_prop(&mut self, p: &mut ast::Prop) {
         if let ast::Prop::Shorthand(i) = p {
             if let Some(n) = self.0.get(&*i.sym) {
-                let value = Box::new(ident(n, i.span));
+                let value = Box::new(at(n, i.span));
                 *p = ast::Prop::KeyValue(ast::KeyValueProp { key: ast::PropName::Ident(ast::IdentName::new(i.sym.clone(), i.span)), value });
             }
             return;
@@ -486,13 +515,118 @@ impl VisitMut for Direct {
     }
 }
 
-fn aliases(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<String>>) {
+/// Gives variables that are other names for something of the language a name
+/// that no other variable has, `Counts` of whose names is not 1.
+struct Apart {
+    again: HashMap<String, usize>,
+    made: usize,
+}
+
+impl Apart {
+    fn scope(&mut self, stmts: &mut Vec<ast::Stmt>) {
+        let mut names: Vec<String> = Vec::new();
+        for d in stmts.iter().filter_map(|s| if let ast::Stmt::Decl(ast::Decl::Var(v)) = s { Some(&v.decls) } else { None }).flatten() {
+            if let (ast::Pat::Ident(i), Some(init)) = (&d.name, &d.init) {
+                let builtin = |n: &str| ALIASED.contains(&n) && !self.again.contains_key(n);
+                let of_language = matches!(super::strip(init), ast::Expr::Ident(i) if builtin(&i.sym)) || super::known::member(init, &|n| self.again.contains_key(n)).is_some();
+                if of_language && self.again.contains_key(&*i.id.sym) {
+                    names.push(i.id.sym.to_string());
+                }
+            }
+        }
+        for n in names {
+            let mut own = Counts::default();
+            stmts.iter().filter(|s| matches!(s, ast::Stmt::Decl(_))).for_each(|s| match s {
+                ast::Stmt::Decl(ast::Decl::Var(v)) => v.decls.iter().for_each(|d| d.name.visit_with(&mut own)),
+                ast::Stmt::Decl(ast::Decl::Fn(f)) => own.add(&f.ident),
+                _ => {}
+            });
+            if own.0.get(&n) == Some(&1) && !super::nested::changes(stmts, &n) {
+                self.made += 1;
+                let new = format!("{n}%u{}", self.made);
+                stmts.iter_mut().for_each(|s| s.visit_mut_with(&mut super::nested::Global(&n, &new)));
+            }
+        }
+    }
+}
+
+/// `let f = () => {}` as a `const`, if nothing stores in `f`. Functions above
+/// it can use it then.
+struct Constant(HashSet<String>);
+
+impl VisitMut for Constant {
+    fn visit_mut_var_decl(&mut self, v: &mut ast::VarDecl) {
+        let fixed = |d: &ast::VarDeclarator| matches!(&d.name, ast::Pat::Ident(i) if !self.0.contains(&*i.id.sym)) && matches!(d.init.as_deref(), Some(ast::Expr::Arrow(_) | ast::Expr::Fn(_)));
+        if v.kind == ast::VarDeclKind::Let && v.decls.iter().all(fixed) {
+            v.kind = ast::VarDeclKind::Const;
+        }
+        v.visit_mut_children_with(self);
+    }
+}
+
+impl VisitMut for Apart {
+    fn visit_mut_stmts(&mut self, stmts: &mut Vec<ast::Stmt>) {
+        self.scope(stmts);
+        stmts.visit_mut_children_with(self);
+    }
+}
+
+/// `aliases` for a file of JavaScript before anything else looks at it.
+pub(super) fn aliases_in(module: &mut ast::Module) {
+    struct Exported(HashSet<String>);
+    impl Visit for Exported {
+        fn visit_export_decl(&mut self, e: &ast::ExportDecl) {
+            let mut counts = Counts::default();
+            e.visit_with(&mut counts);
+            self.0.extend(counts.0.into_keys());
+        }
+        fn visit_named_export(&mut self, e: &ast::NamedExport) {
+            for s in &e.specifiers {
+                if let ast::ExportSpecifier::Named(ast::ExportNamedSpecifier { orig: ast::ModuleExportName::Ident(i), .. }) = s {
+                    self.0.insert(i.sym.to_string());
+                }
+            }
+        }
+    }
+    let mut exported = Exported(HashSet::new());
+    module.visit_with(&mut exported);
+    let mut counts = Counts::default();
+    module.visit_with(&mut counts);
+    counts.0.retain(|_, n| *n > 1);
+    let assigned = super::captures::assigned(module);
+    module.visit_mut_with(&mut Constant(assigned));
+    if module.body.iter().all(|i| matches!(i, ast::ModuleItem::Stmt(_))) {
+        let mut stmts: Vec<ast::Stmt> = std::mem::take(&mut module.body).into_iter().map(ast::ModuleItem::expect_stmt).collect();
+        let mut apart = Apart { again: counts.0, made: 0 };
+        stmts.visit_mut_with(&mut apart);
+        module.body = stmts.into_iter().map(ast::ModuleItem::Stmt).collect();
+    }
+    aliases(std::slice::from_mut(module), Some(&exported.0));
+}
+
+fn aliases<N>(files: &mut [N], outside: Option<&HashSet<String>>)
+where
+    N: VisitWith<Counts>,
+    N: for<'n> VisitMutWith<Aliases<'n>> + VisitMutWith<Direct> + for<'d> VisitMutWith<super::known::Known<'d>>,
+{
     let mut counts = Counts::default();
     files.iter().for_each(|f| f.visit_with(&mut counts));
-    let mut found = Aliases { counts: counts.0, outside, of: HashMap::new() };
-    files.iter_mut().for_each(|f| f.visit_mut_with(&mut found));
-    if !found.of.is_empty() {
-        let mut direct = Direct(found.of);
-        files.iter_mut().for_each(|f| f.visit_mut_with(&mut direct));
+    let mut found = Aliases { counts: counts.0, outside, of: HashMap::new(), answers: HashMap::new() };
+    // One can say more about another.
+    loop {
+        let before = found.answers.len();
+        files.iter_mut().for_each(|f| f.visit_mut_with(&mut found));
+        let more = !found.of.is_empty() || found.answers.len() > before;
+        if !found.of.is_empty() {
+            let mut direct = Direct(std::mem::take(&mut found.of));
+            files.iter_mut().for_each(|f| f.visit_mut_with(&mut direct));
+        }
+        let counts = &found.counts;
+        let declared = |n: &str| counts.contains_key(n);
+        let mut known = super::known::Known { declared: &declared, answers: &found.answers, changed: false };
+        files.iter_mut().for_each(|f| f.visit_mut_with(&mut known));
+        if !known.changed && !more {
+            break;
+        }
     }
 }

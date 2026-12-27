@@ -100,7 +100,7 @@ function __unproxied(x: unknown): unknown {
 }
 function __isList(x: unknown): boolean {
   while (x instanceof __Proxy) { if (x.__made) return false; x = x.__t; }
-  return __kind(x) === 6;
+  return __kind(x) === 6 || __typeName(x) === "RegExpMatchArray" || __typeName(x) === "__List";
 }
 function __listFrom(p: __Proxy): unknown[] {
   const out: unknown[] = [], n = p.__length();
@@ -141,7 +141,8 @@ function __readFor(x: unknown, key: string, of: unknown): unknown {
   if (__kind(x) === 0) return undefined;
   if (x instanceof __Proxy) return x.__read(key, of);
   if (__isRecord(x)) return (x as Record<string, unknown>).__read(key, of);
-  return __property(x, key) ?? __methodNamed(x, key);
+  const v = __property(x, key);
+  return v === undefined ? __methodNamed(x, key) : v;
 }
 function __hasIn(x: unknown, key: string): boolean {
   if (x instanceof __Proxy) return x.__has(key);

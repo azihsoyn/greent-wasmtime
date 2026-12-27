@@ -165,6 +165,73 @@ impl Visit for Tables {
 }
 
 /// Whether a class has the field.
+/// The names of variables and properties that get an array, and of those in
+/// whose properties something is stored.
+#[derive(Default)]
+struct Lists {
+    arrays: HashSet<String>,
+    stored: HashSet<String>,
+}
+
+fn plain(e: &ast::Expr) -> &ast::Expr {
+    match e {
+        ast::Expr::Paren(p) => plain(&p.expr),
+        ast::Expr::TsAs(a) => plain(&a.expr),
+        e => e,
+    }
+}
+
+fn last_name(e: &ast::Expr) -> Option<String> {
+    match plain(e) {
+        ast::Expr::Ident(i) => Some(i.sym.to_string()),
+        ast::Expr::Member(ast::MemberExpr { prop: ast::MemberProp::Ident(p), .. }) => Some(p.sym.to_string()),
+        _ => None,
+    }
+}
+
+impl Lists {
+    fn given(&mut self, name: Option<String>, value: &ast::Expr) {
+        let array = match plain(value) {
+            ast::Expr::Array(_) => true,
+            ast::Expr::New(n) => matches!(&*n.callee, ast::Expr::Ident(i) if &*i.sym == "Array"),
+            _ => false,
+        };
+        if array {
+            self.arrays.extend(name);
+        }
+    }
+}
+
+impl Visit for Lists {
+    fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
+        if let (ast::Pat::Ident(i), Some(init)) = (&d.name, &d.init) {
+            self.given(Some(i.id.sym.to_string()), init);
+        }
+        d.visit_children_with(self);
+    }
+    fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+        match &a.left {
+            ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i)) => self.given(Some(i.id.sym.to_string()), &a.right),
+            ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) => {
+                self.given(last_name(&ast::Expr::Member(m.clone())), &a.right);
+                if matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym != "length") {
+                    self.stored.extend(last_name(&m.obj));
+                }
+            }
+            _ => {}
+        }
+        a.visit_children_with(self);
+    }
+}
+
+/// Whether arrays may have properties with names: the library keeps them in
+/// the lines that start with `//%r `.
+pub(super) fn on_lists(files: &[Vec<ast::Stmt>]) -> bool {
+    let mut found = Lists::default();
+    files.iter().for_each(|f| f.visit_with(&mut found));
+    found.stored.iter().any(|n| found.arrays.contains(n))
+}
+
 pub(super) fn any(files: &[Vec<ast::Stmt>]) -> bool {
     let mut found = Tables(false);
     files.iter().for_each(|f| f.visit_with(&mut found));

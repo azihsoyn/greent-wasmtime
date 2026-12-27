@@ -1116,6 +1116,15 @@ impl Infer {
                         return args.0[0].clone();
                     }
                 }
+                if let ("Object", "create", [x]) = (&*i.sym, name, c) {
+                    // An instance, without its constructor.
+                    if let ast::Expr::Member(m) = bare(&x.expr) {
+                        let of = matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "prototype").then(|| self.class_of(&m.obj)).flatten();
+                        if of.is_some() {
+                            return Set { class: of, ..Set::default() };
+                        }
+                    }
+                }
                 if let ("Object", "isFrozen" | "isSealed" | "isExtensible") = (&*i.sym, name) {
                     return just(BOOL);
                 }

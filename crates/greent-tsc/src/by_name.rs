@@ -178,6 +178,8 @@ fn methods(class: &str, on_prototype: bool) -> &'static [&'static str] {
             "getOwnPropertySymbols", "getPrototypeOf", "groupBy", "hasOwn", "is", "isExtensible", "isFrozen", "isSealed", "keys", "preventExtensions", "seal", "setPrototypeOf", "values",
         ],
         ("Array", false) => &["from", "isArray", "of"],
+        ("ArrayBuffer", false) => &["isView"],
+        ("Symbol", true) => &["toString", "valueOf"],
         ("Number", false) => &["isFinite", "isInteger", "isNaN", "isSafeInteger", "parseFloat", "parseInt"],
         ("String", false) => &["fromCharCode", "fromCodePoint", "raw"],
         ("Date", false) => &["UTC", "now", "parse"],
@@ -286,6 +288,15 @@ impl Looked<'_> {
         let ast::Expr::Call(c) = super::strip(e) else { return None };
         match (&c.callee, &c.args[..]) {
             (ast::Callee::Expr(f), [x]) if x.spread.is_none() && !self.own.contains("Object") => matches!(&**f, ast::Expr::Ident(i) if &*i.sym == "Object").then_some(&*x.expr),
+            _ => None,
+        }
+    }
+    /// `x` and `name` in `x.name === Object.prototype.name`.
+    fn inherits(&self, l: &ast::Expr, r: &ast::Expr) -> Option<(ast::Expr, String)> {
+        let (x, of) = if matches!(member_of(r), Some(("Object", _, true))) { (l, r) } else { (r, l) };
+        let Some(("Object", name @ ("toString" | "valueOf"), true)) = member_of(of) else { return None };
+        match super::strip(x) {
+            ast::Expr::Member(m) if member_of(x).is_none_or(|m| !m.2) && !self.own.contains("Object") && matches!(&m.prop, ast::MemberProp::Ident(p) if *p.sym == *name) => Some(((*m.obj).clone(), name.to_string())),
             _ => None,
         }
     }
@@ -404,6 +415,15 @@ impl VisitMut for Looked<'_> {
         }
         if !self.own.contains("Date") {
             of_date(e);
+            // A text of now, whatever its arguments are.
+            if let ast::Expr::Call(c) = e {
+                if matches!(&c.callee, ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Ident(i) if &*i.sym == "Date")) {
+                    let now = ast::Expr::New(ast::NewExpr { span: c.span, callee: Box::new(ident("Date", c.span)), args: Some(Vec::new()), ..Default::default() });
+                    let of = ast::MemberExpr { span: c.span, obj: Box::new(now), prop: ast::MemberProp::Ident(ast::IdentName::new("toString".into(), c.span)) };
+                    c.callee = ast::Callee::Expr(Box::new(ast::Expr::Member(of)));
+                    c.args.clear();
+                }
+            }
         }
         let span = e.span();
         let there = |e: &ast::Expr| self.is_there(e);
@@ -414,11 +434,25 @@ impl VisitMut for Looked<'_> {
                 *e = ast::Expr::Lit(ast::Lit::Bool(ast::Bool { span, value: self.known_type(b).expect("it was there") }));
                 return;
             }
+            // Every value has these.
+            ast::Expr::Unary(u) if u.op == ast::UnaryOp::TypeOf && matches!(&*u.arg, ast::Expr::Member(m) if matches!(&m.prop, ast::MemberProp::Ident(p) if matches!(&*p.sym, "toString" | "valueOf" | "hasOwnProperty")) && matches!(&*m.obj, ast::Expr::Ident(i) if !matches!(&*i.sym, "Object" | "Number" | "String"))) => {
+                let ast::Expr::Member(m) = &*u.arg else { unreachable!("just checked") };
+                *e = super::this::call("__typeofCommon", vec![(*m.obj).clone(), (*u.arg).clone()], span);
+                return;
+            }
             ast::Expr::Unary(u) if u.op == ast::UnaryOp::TypeOf && there(&u.arg) => {
-                *e = text("function", span);
+                let symbol = matches!(member_of(&u.arg), Some(("Symbol", name, false)) if !matches!(name, "for" | "keyFor"));
+                *e = text(if symbol { "symbol" } else { "function" }, span);
                 return;
             }
             ast::Expr::Unary(u) if u.op == ast::UnaryOp::Bang => settle(&mut u.arg, &there),
+            // `x.toString === Object.prototype.toString`
+            ast::Expr::Bin(b) if matches!(b.op, ast::BinaryOp::EqEqEq | ast::BinaryOp::NotEqEq | ast::BinaryOp::EqEq | ast::BinaryOp::NotEq) && self.inherits(&b.left, &b.right).is_some() => {
+                let (x, name) = self.inherits(&b.left, &b.right).expect("it was there");
+                let test = super::this::call("__inheritsPlain", vec![x, text(&name, span)], span);
+                let not = matches!(b.op, ast::BinaryOp::NotEqEq | ast::BinaryOp::NotEq);
+                *e = if not { ast::Expr::Unary(ast::UnaryExpr { span, op: ast::UnaryOp::Bang, arg: Box::new(test) }) } else { test };
+            }
             // `Object(x) === x`
             ast::Expr::Bin(b) if matches!(b.op, ast::BinaryOp::EqEqEq | ast::BinaryOp::NotEqEq) && [(&b.left, &b.right), (&b.right, &b.left)].iter().any(|(o, x)| self.made_object(o).is_some_and(|o| o.is_ident() && o.eq_ignore_span(x))) => {
                 let x = if self.made_object(&b.left).is_some() { b.right.clone() } else { b.left.clone() };

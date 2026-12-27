@@ -47,6 +47,8 @@ mod counters;
 mod cycles;
 mod desugar;
 mod exports;
+mod accessors;
+mod known;
 mod lazy;
 mod makers;
 mod packages;
@@ -220,6 +222,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) 
             spec: spec.clone(),
             classes: Vec::new(),
             class_ids: HashMap::new(),
+            bare: BTreeSet::new(),
             arrays: RefCell::new(vec![Ty::Int, Ty::Int, Ty::Int, Ty::Num]),
             stores: Cell::new(false),
             overloads: HashMap::new(),
@@ -386,6 +389,8 @@ struct Compiler<'a> {
     at: &'a dyn Fn(Span) -> String,
     classes: Vec<Class<'a>>,
     class_ids: HashMap<String, usize>,
+    /// The classes with instances that no constructor made (`reflect.rs`).
+    bare: BTreeSet<usize>,
     /// Element types of the array types in use; `Ty::Arr(i)` is `$A<i>`.
     arrays: RefCell<Vec<Ty>>,
     /// The signatures of overloaded functions.
@@ -926,6 +931,7 @@ impl<'a> Compiler<'a> {
         for (c, m) in std::mem::take(&mut self.dispatch) {
             out.push_str(&self.dispatcher(c, &m));
         }
+        out.push_str(&self.bare_funcs());
         out.push_str(&self.dynamic_funcs());
         out.push_str(&self.access_funcs()?);
         out.push_str(&self.adapter_funcs());
@@ -2816,6 +2822,8 @@ impl<'a> Compiler<'a> {
                 self.int32(func, span, ty)
             }
             Ty::Int => Ok(()),
+            // An i32, too.
+            Ty::Bool if self.loose_arrays(func) => Ok(()),
             Ty::Num | Ty::Opt => {
                 if Self::was_i32(func) {
                     return Ok(());
