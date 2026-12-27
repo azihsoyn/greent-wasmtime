@@ -2580,7 +2580,9 @@ impl<'a> Compiler<'a> {
             r = self.boxed(func, r);
             code = std::mem::replace(&mut func.code, before);
         }
-        if op == B::Add && (l == Ty::Str || r == Ty::Str) && !self.has_primitives(func) {
+        // Only objects can say what they are as a primitive value.
+        let plain = |t: Ty| t.numeric() || matches!(t, Ty::Str | Ty::Bool | Ty::Null | Ty::Undef | Ty::Opt);
+        if op == B::Add && (l == Ty::Str || r == Ty::Str) && (plain(l) && plain(r) || !self.has_primitives(func)) {
             return self.string_add(func, span, l, r, code);
         }
         if self.is_unknown(l) || self.is_unknown(r) || (self.loose_arrays(func) && !(l.numeric() && r.numeric())) {
@@ -3019,6 +3021,34 @@ impl<'a> Compiler<'a> {
         }
         let compares = matches!(b.op, B::Lt | B::LtEq | B::Gt | B::GtEq) && l.is_ref();
         let big = (self.is_bigint(l) || self.is_bigint(r) || self.has_bigints(func) && (self.may_be_bigint(l) || self.may_be_bigint(r))) && l != Ty::Void && r != Ty::Void;
+        let order = [B::Lt, B::LtEq, B::Gt, B::GtEq].iter().position(|o| *o == b.op);
+        if let (Some(op), true) = (order, self.is_unknown(l) && r.numeric() || l.numeric() && self.is_unknown(r)) {
+            // Most often both are numbers: then the library is not asked.
+            let first = l.numeric();
+            let (x, n) = (func.temp(self.unknown()), func.temp(Ty::Num));
+            if first {
+                self.coerce(func, b.left.span(), Ty::Num, l)?;
+                func.emit(&format!("local.set {n}"));
+                func.code.push_str(&code);
+                func.emit(&format!("local.set {x}"));
+            } else {
+                func.emit(&format!("local.set {x}"));
+                func.code.push_str(&code);
+                self.coerce(func, b.right.span(), Ty::Num, r)?;
+                func.emit(&format!("local.set {n}"));
+            }
+            let number = format!("local.get {x}\nref.cast (ref $Num)\nstruct.get $Num 0");
+            let boxed = format!("local.get {n}\nstruct.new $Num");
+            let sides = if first { format!("local.get {n}\n{number}") } else { format!("{number}\nlocal.get {n}") };
+            func.emit(&format!("local.get {x}\nref.test (ref $Num)\nif (result i32)\n{sides}\nf64.{}\nelse", ["lt", "le", "gt", "ge"][op]));
+            let get = format!("local.get {x}\n");
+            let (left, right) = if first { (boxed, get) } else { (get, format!("{boxed}\n")) };
+            func.emit(left.trim_end());
+            let unknown = self.unknown();
+            self.dynamic_call(func, b.span, "__compared", unknown, (unknown, right), Some(op as f64))?;
+            func.emit("end");
+            return Ok(Ty::Bool);
+        }
         if (big || self.loose_arrays(func) && (l != r || compares)) && !(l.numeric() && r.numeric()) && l != Ty::Void && r != Ty::Void {
             let unknown = self.unknown();
             self.coerce(func, b.left.span(), unknown, l)?;
@@ -3028,7 +3058,7 @@ impl<'a> Compiler<'a> {
             done?;
             (l, r) = (unknown, unknown);
         }
-        if let (true, Some(op)) = (self.is_unknown(l) || self.is_unknown(r), [B::Lt, B::LtEq, B::Gt, B::GtEq].iter().position(|o| *o == b.op)) {
+        if let (true, Some(op)) = (self.is_unknown(l) || self.is_unknown(r), order) {
             return self.dynamic_call(func, b.span, "__compared", l, (r, code), Some(op as f64));
         }
         if l.is_ref() || r.is_ref() {

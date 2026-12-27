@@ -45,6 +45,12 @@ fn ident(name: &str) -> ast::Expr {
     ast::Expr::Ident(ast::Ident::new_no_ctxt(name.into(), DUMMY_SP))
 }
 
+/// The number of `name` in `__near` of the library. Two names can share one.
+fn near(name: &str) -> ast::ExprOrSpread {
+    let n = name.bytes().fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b.into()));
+    arg(ast::Expr::Lit(ast::Lit::Num(f64::from((n ^ n >> 10) & 1023).into())))
+}
+
 fn arg(e: ast::Expr) -> ast::ExprOrSpread {
     ast::ExprOrSpread { spread: None, expr: Box::new(e) }
 }
@@ -1032,7 +1038,7 @@ impl<'a> Compiler<'a> {
         func.emit(&self.get_field(c, i));
         let key = ast::Expr::Lit(ast::Lit::Str(ast::Str { span, value: name.into(), raw: None }));
         self.impure(func);
-        self.library_call(func, span, "__tableGet", table, vec![arg(key)], None)
+        self.library_call(func, span, "__tableNear", table, vec![arg(key), near(name)], None)
     }
 
     /// Whether an object of class `c` has a table, and `name` can only be
@@ -1061,7 +1067,7 @@ impl<'a> Compiler<'a> {
             self.bind_local(func, "%o", Ty::Obj(c));
             if get {
                 self.expr(func, &ident("%o"))?;
-                let ty = self.accessor(func, DUMMY_SP, Ty::Obj(c), "__get", vec![key])?;
+                let ty = self.accessor(func, DUMMY_SP, Ty::Obj(c), "__getNear", vec![key, near(p)])?;
                 self.piece_return(func, ty)?;
             } else {
                 let v = self.piece_arg(func, 0, value)?;

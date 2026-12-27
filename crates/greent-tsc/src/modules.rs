@@ -780,9 +780,14 @@ impl Joiner<'_> {
                     let of_class = names.classes.contains(n).then(|| format!(" return x.{NAMED}{i};"));
                     format!(" case \"{n}\":{}{}", value.unwrap_or_default(), of_class.unwrap_or(" return undefined;".into()))
                 };
-                let cases: String = methods.iter().enumerate().map(case).collect();
+                // By their lengths first, which takes one comparison.
+                let mut lengths: std::collections::BTreeMap<usize, String> = Default::default();
+                for m in methods.iter().enumerate() {
+                    lengths.entry(m.1.encode_utf16().count()).or_default().push_str(&case(m));
+                }
+                let cases: String = lengths.iter().map(|(n, all)| format!(" case {n}: switch (key) {{{all} }} return undefined;")).collect();
                 let none = "function __methodNamed(x: any, key: string): unknown {";
-                library_text = library_text.replacen(none, &format!("{none} const of: any = x; switch (key) {{{cases} }}"), 1);
+                library_text = library_text.replacen(none, &format!("{none} const of: any = x; switch (key.length) {{{cases} }}"), 1);
             }
             (library_text, with_setters) = super::grown::with_setters(library_text, &scripts);
             if super::prototypes::any_marked(&scripts) {
