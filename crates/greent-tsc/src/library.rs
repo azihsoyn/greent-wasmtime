@@ -192,6 +192,19 @@ impl<'a> Compiler<'a> {
                 return r;
             }
         }
+        if let ("find" | "findLast", [f], false) = (method, &args[..], spread) {
+            let to = self.filtered(func, &f.expr, elem)?.map(|to| self.optional(to));
+            if let Some(to @ (Ty::Union(_) | Ty::Opt)) = to {
+                let got = self.library_call(func, c.span, &format!("__array_{method}"), ty, args.clone(), None)?;
+                if let Ty::Union(_) = got {
+                    if to == Ty::Opt {
+                        self.coerce(func, c.span, to, got)?;
+                    }
+                    return Ok(to);
+                }
+                return Ok(got);
+            }
+        }
         // `sort(f)` for an `f` that may be `undefined`.
         if let ("sort" | "toSorted", [f]) = (method, &args[..]) {
             let ty_f = if spread || matches!(strip(&f.expr), ast::Expr::Arrow(_) | ast::Expr::Fn(_)) { Ty::Num } else { self.type_aside(func, &f.expr)? };
@@ -271,6 +284,22 @@ impl<'a> Compiler<'a> {
 
     /// `for (const x of from) to.push(x)`.
     fn push_all(&mut self, func: &mut Func, span: Span, to: &str, from: &ast::Expr) -> R<()> {
+        if let Some((list, one)) = self.or_none(func, from)? {
+            let got = self.expr(func, list)?;
+            let v = func.temp(got);
+            func.emit(&format!("local.set {v}\nblock\nlocal.get {v}"));
+            self.test_any(func, &[Ty::Null, Ty::Undef]);
+            func.emit(&format!("br_if 0\nlocal.get {v}"));
+            self.from_union(func, one);
+            func.scopes.push(HashMap::new());
+            let there = format!("%there{}", func.label_ids);
+            func.label_ids += 1;
+            self.bind_local(func, &there, one);
+            self.push_all(func, span, to, &ident(&there, span))?;
+            func.scopes.pop();
+            func.emit("end");
+            return Ok(());
+        }
         let unknown = self.unknown();
         let anything = matches!(func.binding(to), Some((_, Ty::Arr(k), _)) if self.elem(k) == unknown);
         if anything && !Self::suspending(func, from) {
@@ -306,6 +335,19 @@ impl<'a> Compiler<'a> {
         let r = self.for_of(func, &f);
         func.loop_label = label;
         r
+    }
+
+    /// The `a` of `...(a ?? [])`, and its type when it is there, if that is
+    /// something other than an array to go through.
+    pub(super) fn or_none<'e>(&mut self, func: &mut Func, e: &'e ast::Expr) -> R<Option<(&'e ast::Expr, Ty)>> {
+        let ast::Expr::Bin(b) = strip(e) else { return Ok(None) };
+        let none = matches!(strip(&b.right), ast::Expr::Array(a) if a.elems.is_empty());
+        if b.op != ast::BinaryOp::NullishCoalescing || !none || self.in_javascript {
+            return Ok(None);
+        }
+        let ty = self.type_aside(func, &b.left)?;
+        let one = self.non_nullish(ty);
+        Ok((matches!(ty, Ty::Union(_)) && one != ty && self.iterated(one).is_some()).then_some((&*b.left, one)))
     }
 
     /// `__hash(x)`: a number from 0 up that is the same for equal keys.
@@ -419,7 +461,7 @@ impl<'a> Compiler<'a> {
         let ty = match (&n.type_args, hint) {
             (Some(t), _) if t.params.len() == 1 => self.array(self.ty(&t.params[0])?),
             (_, Some(t @ Ty::Arr(_))) => t,
-            _ => return self.err(n.span, "give the type of the elements: `new Array<...>(...)`"),
+            _ => self.array(self.unknown()),
         };
         let Ty::Arr(k) = ty else { unreachable!() };
         if args.len() != 1 || args[0].spread.is_some() {

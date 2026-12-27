@@ -135,7 +135,7 @@ impl<'a> Compiler<'a> {
             let ty = self.fns[name].params[i];
             func.scopes[0].insert(pname.clone(), (format!("$p_{pname}"), ty, Slot::Param(i)));
         }
-        let ret = self.found(name.to_string(), f.span, &mut func, &body.stmts)?;
+        let ret = self.found(name.to_string(), f.span, &mut func, &self.keyed_body(f, body))?;
         let sig = self.fns.get_mut(name).expect("checked above");
         (sig.ret, sig.infer) = (ret, false);
         Ok(())
@@ -164,7 +164,10 @@ impl<'a> Compiler<'a> {
             }
         }
         let key = format!("{}.{name}", self.classes[def].name);
-        let ret = bound.and_then(|()| self.found(key, f.span, &mut func, &body.stmts));
+        let ret = bound.and_then(|()| {
+            let stmts = self.keyed_body(f, body);
+            self.found(key, f.span, &mut func, &stmts)
+        });
         self.type_env.borrow_mut().pop();
         let ret = ret?;
         for k in 0..self.classes.len() {
@@ -201,9 +204,10 @@ impl<'a> Compiler<'a> {
     /// parameter gets an array.
     pub(super) fn arguments(&mut self, func: &mut Func, args: &[ast::ExprOrSpread], params: &[Ty], rest: bool) -> R<Vec<ast::ExprOrSpread>> {
         let plain = params.len() - rest as usize;
+        let tuple = rest && matches!(params.last(), Some(Ty::Obj(c)) if self.is_tuple(*c));
         let mut out: Vec<ast::ExprOrSpread> = Vec::new();
         for a in args {
-            if a.spread.is_none() || (rest && out.len() >= plain) {
+            if a.spread.is_none() || (rest && !tuple && out.len() >= plain) {
                 out.push(a.clone());
                 continue;
             }
@@ -426,7 +430,7 @@ impl<'a> Compiler<'a> {
                 let given = vec![ast::ExprOrSpread { spread: None, expr: a.expr.clone() }];
                 a.expr = Box::new(ast::Expr::Call(ast::CallExpr { span, callee: string, args: given, ..Default::default() }));
             }
-        } else if self.loose_arrays(func) && name.starts_with("__Number_is") && matches!(&args[..], [a] if a.spread.is_none()) {
+        } else if !func.name.starts_with("__") && name.starts_with("__Number_is") && matches!(&args[..], [a] if a.spread.is_none()) {
             // Only numbers are what these ask for.
             let ty = self.type_aside(func, &args[0].expr)?;
             if !matches!(ty, Ty::Num | Ty::Int) {

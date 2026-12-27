@@ -23,7 +23,7 @@ use std::fmt::Write as _;
 
 use swc_common::{Span, Spanned};
 use swc_ecma_ast as ast;
-use swc_ecma_visit::{Visit, VisitWith};
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
 use super::narrow::AssignedInside;
 use super::{Compiler, Func, Kind, R, Sig, Slot, Ty};
@@ -198,13 +198,30 @@ impl<'a> Compiler<'a> {
 
     /// The type of functions with these parameters and return type.
     pub(super) fn ts_signature(&self, list: &[ast::TsFnParam], ret: &ast::TsType) -> R<Ty> {
+        let (params, rest) = self.ts_params(list)?;
+        let ret = self.ty(ret)?;
+        Ok(self.fn_type(Sig { params, ret, rest, infer: false }))
+    }
+
+    /// The parameters of a function type, and whether the last is a rest
+    /// parameter.
+    pub(super) fn ts_params(&self, list: &[ast::TsFnParam]) -> R<(Vec<Ty>, bool)> {
         let mut params = Vec::new();
+        let mut tuple = false;
         for p in list {
             let b = match p {
                 ast::TsFnParam::Ident(b) => b,
                 ast::TsFnParam::Rest(r) => {
                     let Some(t) = &r.type_ann else { return self.err(r.span, "a parameter needs a type") };
                     let ty = self.ty(&t.type_ann)?;
+                    // `...args: [A, B]` are two parameters.
+                    if let Ty::Obj(c) = ty {
+                        if self.is_tuple(c) {
+                            params.extend(self.members_of(c, r.span)?.into_iter().map(|m| m.ty));
+                            tuple = true;
+                            continue;
+                        }
+                    }
                     if !matches!(ty, Ty::Arr(_)) {
                         return self.err(r.span, "a rest parameter must be an array");
                     }
@@ -219,9 +236,7 @@ impl<'a> Compiler<'a> {
                 None => return self.err(b.span(), "a parameter needs a type"),
             }
         }
-        let ret = self.ty(ret)?;
-        let rest = matches!(list.last(), Some(ast::TsFnParam::Rest(_)));
-        Ok(self.fn_type(Sig { params, ret, rest, infer: false }))
+        Ok((params, !tuple && matches!(list.last(), Some(ast::TsFnParam::Rest(_)))))
     }
 
     pub(super) fn fn_type_name(&self, i: usize) -> String {
@@ -515,13 +530,92 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// `(...a) => f(...a)`, where a function with two parameters is expected,
+    /// as `(a0, a1) => f(a0, a1)`; `None` if `a` is used in another way.
+    fn passed_on(&self, e: &ast::Expr, f: usize) -> Option<ast::Expr> {
+        struct Spread<'n> {
+            name: &'n str,
+            by: Vec<ast::ExprOrSpread>,
+            others: bool,
+        }
+        impl VisitMut for Spread<'_> {
+            fn visit_mut_expr_or_spreads(&mut self, args: &mut Vec<ast::ExprOrSpread>) {
+                let spreads = |a: &ast::ExprOrSpread| a.spread.is_some() && matches!(&*a.expr, ast::Expr::Ident(i) if *i.sym == *self.name);
+                *args = std::mem::take(args).into_iter().flat_map(|a| if spreads(&a) { self.by.clone() } else { vec![a] }).collect();
+                args.visit_mut_children_with(self);
+            }
+            fn visit_mut_ident(&mut self, i: &mut ast::Ident) {
+                self.others |= *i.sym == *self.name;
+            }
+        }
+        let ast::Expr::Arrow(a) = e else { return None };
+        let Some(ast::Pat::Rest(r)) = a.params.last().filter(|_| a.type_params.is_none()) else { return None };
+        let (ast::Pat::Ident(name), None) = (&*r.arg, &r.type_ann) else { return None };
+        let sig = self.sig_of(f);
+        let given = sig.params.get(a.params.len() - 1..).filter(|_| !sig.rest)?;
+        let names: Vec<ast::Ident> = (0..given.len()).map(|i| ast::Ident::new_no_ctxt(format!("%p{i}_{}", r.span.lo.0).into(), r.span)).collect();
+        let by = names.iter().map(|n| super::records::arg(ast::Expr::Ident(n.clone()))).collect();
+        let mut spread = Spread { name: &name.id.sym, by, others: false };
+        let mut a = a.clone();
+        a.params.pop();
+        a.body.visit_mut_with(&mut spread);
+        a.params.extend(names.into_iter().map(|n| ast::Pat::Ident(n.into())));
+        (!spread.others).then_some(ast::Expr::Arrow(a))
+    }
+
+    /// `(...a: [A, B]) => x` as `(a0: A, a1: B) => { const a: [A, B] = [a0, a1]; return x; }`.
+    fn without_tuple(&self, e: &ast::Expr) -> R<Option<ast::Expr>> {
+        let ast::Expr::Arrow(f) = e else { return Ok(None) };
+        let Some(ast::Pat::Rest(ast::RestPat { span, arg, type_ann: Some(t), .. })) = f.params.last() else { return Ok(None) };
+        let Ty::Obj(c) = self.ty(&t.type_ann)? else { return Ok(None) };
+        if !self.is_tuple(c) {
+            return Ok(None);
+        }
+        let (span, n) = (*span, self.classes[c].fields.len());
+        let mut f = f.clone();
+        f.params.pop();
+        let name = |i: usize| ast::Ident::new_no_ctxt(format!("%t{i}").into(), span);
+        for i in 0..n {
+            let index = ast::TsLit::Number(ast::Number { span, value: i as f64, raw: None });
+            let of = ast::TsIndexedAccessType { span, readonly: false, obj_type: t.type_ann.clone(), index_type: Box::new(ast::TsType::TsLitType(ast::TsLitType { span, lit: index })) };
+            let type_ann = Some(Box::new(ast::TsTypeAnn { span, type_ann: Box::new(ast::TsType::TsIndexedAccessType(of)) }));
+            f.params.push(ast::Pat::Ident(ast::BindingIdent { id: name(i), type_ann }));
+        }
+        let mut pat = (**arg).clone();
+        if let ast::Pat::Ident(b) = &mut pat {
+            b.type_ann = Some(t.clone());
+        }
+        let all = ast::ArrayLit { span, elems: (0..n).map(|i| Some(super::records::arg(ast::Expr::Ident(name(i))))).collect() };
+        let d = ast::VarDeclarator { span, name: pat, init: Some(Box::new(ast::Expr::Array(all))), definite: false };
+        let first = ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span, kind: ast::VarDeclKind::Const, decls: vec![d], ..Default::default() })));
+        *f.body = match *f.body {
+            ast::ArrowFunctionBody::FunctionBody(mut b) => {
+                b.stmts.insert(0, first);
+                ast::ArrowFunctionBody::FunctionBody(b)
+            }
+            ast::ArrowFunctionBody::Expr(e) => {
+                let stmts = vec![first, ast::Stmt::Return(ast::ReturnStmt { span: e.span(), arg: Some(e) })];
+                ast::ArrowFunctionBody::FunctionBody(ast::FunctionBody { span, stmts, ..Default::default() })
+            }
+        };
+        Ok(Some(ast::Expr::Arrow(f)))
+    }
+
     /// An arrow function or function expression, typed by its annotations
     /// or, where they are left out, by `hint`.
     pub(super) fn closure(&mut self, func: &mut Func, e: &ast::Expr, hint: Option<Ty>) -> R<Ty> {
+        if let (Some(Ty::Fn(f)), false) = (hint, self.in_javascript) {
+            if let Some(fixed) = self.passed_on(e, f) {
+                return self.closure(func, &fixed, hint);
+            }
+        }
         if let Some(Ty::Fn(f)) = hint {
             if let Some(fixed) = self.without_rest(e, f).or_else(|| self.with_rest(e, f)) {
                 return self.closure(func, &fixed, hint);
             }
+        }
+        if let Some(fixed) = self.without_tuple(e)? {
+            return self.closure(func, &fixed, hint);
         }
         let (span, pats, body, ret_ann): (Span, Vec<&ast::Pat>, Body, _) = match e {
             ast::Expr::Arrow(a) => {

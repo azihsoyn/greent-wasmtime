@@ -12,7 +12,7 @@ use super::{Compiler, Func, R, Ty};
 pub(super) fn type_of(t: Ty) -> &'static str {
     match t {
         Ty::Int | Ty::Num | Ty::Opt => "number",
-        Ty::Str => "string",
+        Ty::Str | Ty::Lit(_) => "string",
         Ty::Bool => "boolean",
         Ty::Fn(_) => "function",
         Ty::Obj(_) | Ty::Arr(_) | Ty::Any | Ty::Null => "object",
@@ -27,7 +27,7 @@ fn order(t: &Ty) -> (u8, usize) {
         Ty::Undef => (0, 1),
         Ty::Bool => (1, 0),
         Ty::Int | Ty::Num | Ty::Opt => (2, 0),
-        Ty::Str => (3, 0),
+        Ty::Str | Ty::Lit(_) => (3, 0),
         Ty::Obj(c) => (4, c),
         Ty::Arr(a) => (5, a),
         Ty::Fn(f) => (6, f),
@@ -39,7 +39,7 @@ fn order(t: &Ty) -> (u8, usize) {
 impl<'a> Compiler<'a> {
     /// What `typeof` says of a value of type `t`.
     pub(super) fn type_name(&self, t: Ty) -> &'static str {
-        if self.is_symbol(t) { "symbol" } else if self.is_bigint(t) { "bigint" } else { type_of(t) }
+        if self.is_symbol(t) { "symbol" } else if self.is_bigint(t) { "bigint" } else if self.call_type(t).is_some() { "function" } else { type_of(t) }
     }
 
     /// The type of a value of any of `members`: one of them, a nullable
@@ -118,7 +118,7 @@ impl<'a> Compiler<'a> {
             Ty::Num | Ty::Int => func.emit("ref.test (ref $Num)"),
             Ty::Opt => func.emit("call $opt_is"),
             Ty::Bool => func.emit("ref.test (ref i31)"),
-            Ty::Str => func.emit("ref.test (ref $S)"),
+            Ty::Str | Ty::Lit(_) => func.emit("ref.test (ref $S)"),
             Ty::Null => func.emit("ref.is_null"),
             Ty::Undef => func.emit("ref.test (ref $Und)"),
             Ty::Obj(c) => func.emit(&self.is_class(c)),
@@ -134,15 +134,23 @@ impl<'a> Compiler<'a> {
     fn test_typeof(&mut self, func: &mut Func, u: usize, name: &str) {
         if self.members(u).contains(&Ty::Any) {
             self.views = true;
+            let with_fields: Vec<usize> = (0..self.classes.len()).filter(|&c| self.call_type(Ty::Obj(c)).is_some()).collect();
             if name == "function" {
-                return func.emit("call $is_fn");
+                if with_fields.is_empty() {
+                    return func.emit("call $is_fn");
+                }
+                let v = func.temp(self.unknown());
+                func.emit(&format!("local.tee {v}\ncall $is_fn"));
+                with_fields.iter().for_each(|c| func.emit(&format!("local.get {v}\n{}\ni32.or", self.is_class(*c))));
+                return;
             }
             let symbol = self.class_ids.get("__Symbol").copied().filter(|_| matches!(name, "symbol" | "object") && self.has_symbols());
             let big = self.bigint_class().filter(|_| matches!(name, "bigint" | "object"));
-            if symbol.is_some() || big.is_some() {
+            let fields = with_fields.into_iter().filter(|_| name == "object");
+            if symbol.is_some() || big.is_some() || fields.clone().next().is_some() {
                 let v = func.temp(self.unknown());
                 func.emit(&format!("local.set {v}\ni32.const 0"));
-                for c in symbol.into_iter().chain(big) {
+                for c in symbol.into_iter().chain(big).chain(fields) {
                     func.emit(&format!("local.get {v}\n{}\ni32.or", self.is_class(c)));
                 }
                 if name == "object" {
@@ -180,6 +188,16 @@ impl<'a> Compiler<'a> {
     pub(super) fn type_of_expr(&mut self, func: &mut Func, e: &ast::Expr) -> R<Ty> {
         if self.undeclared(func, e) {
             return Ok(self.string_units(func, "undefined".encode_utf16().collect()));
+        }
+        // A name of the language, and a class, are no values, but their kinds
+        // are known.
+        if let ast::Expr::Ident(i) = super::strip(e) {
+            let bound = func.binding(&i.sym).is_some() || self.globals.contains_key(&*i.sym) || self.top_vars.contains_key(&*i.sym);
+            let class = self.class_ids.contains_key(&*i.sym) || self.generic_classes.contains_key(&*i.sym);
+            let kind = if class { Some("function") } else { super::known::kind(&i.sym) };
+            if let Some(kind) = kind.filter(|_| !bound && !self.fns.contains_key(&*i.sym)) {
+                return Ok(self.string_units(func, kind.encode_utf16().collect()));
+            }
         }
         // A method with types of its own is no value, but its kind is known.
         if let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) = super::strip(e) {
@@ -232,7 +250,9 @@ impl<'a> Compiler<'a> {
     /// string comparison. `None` if `b` is not that.
     pub(super) fn typeof_compare(&mut self, func: &mut Func, b: &ast::BinExpr) -> R<Option<Ty>> {
         let Some((arg, name, negate)) = typeof_test(b) else { return Ok(None) };
-        if self.undeclared(func, arg) {
+        let unbound = |n: &str| func.binding(n).is_none() && !self.globals.contains_key(n) && !self.top_vars.contains_key(n);
+        let of_language = |n: &str| self.class_ids.contains_key(n) || self.generic_classes.contains_key(n) || super::known::kind(n).is_some();
+        if self.undeclared(func, arg) || matches!(super::strip(arg), ast::Expr::Ident(i) if unbound(&i.sym) && of_language(&i.sym)) {
             return Ok(None);
         }
         let before = std::mem::take(&mut func.code);
@@ -295,6 +315,13 @@ impl<'a> Compiler<'a> {
         let ast::Expr::Ident(c) = &*b.right else {
             return self.err(b.right.span(), "`instanceof` needs a class name");
         };
+        // A variable that holds one.
+        if !self.in_javascript && func.binding(&c.sym).is_some_and(|(_, ty, _)| matches!(ty, Ty::Fn(_))) {
+            let unknown = self.unknown();
+            let ty = self.expr(func, &b.left)?;
+            self.coerce(func, b.left.span(), unknown, ty)?;
+            return self.library_call(func, b.span, "__isInstance", unknown, vec![super::records::arg((*b.right).clone())], None);
+        }
         let Some(classes) = self.classes_named(&c.sym) else {
             return self.err(c.span, format!("`{}` is not a class", c.sym));
         };

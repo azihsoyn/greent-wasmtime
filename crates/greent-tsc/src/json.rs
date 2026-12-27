@@ -316,7 +316,7 @@ const ANY: &str = r#"
 
 /// The classes of the library, whose fields are not what JSON shows.
 fn in_library(name: &str) -> bool {
-    const FILES: [&str; 6] = [include_str!("library.ts"), include_str!("reflect.ts"), include_str!("url.ts"), include_str!("buffer.ts"), include_str!("list.ts"), include_str!("bigint.ts")];
+    const FILES: [&str; 7] = [include_str!("library.ts"), include_str!("reflect.ts"), include_str!("url.ts"), include_str!("buffer.ts"), include_str!("list.ts"), include_str!("bigint.ts"), include_str!("events.ts")];
     name.starts_with("__") || FILES.iter().any(|f| [' ', '<'].iter().any(|end| f.contains(&format!("class {name}{end}"))))
 }
 
@@ -339,7 +339,7 @@ impl Compiler<'_> {
     /// Whether the fields of class `c` are all that JSON shows of it.
     fn json_fields(&self, c: usize) -> bool {
         let k = &self.classes[c];
-        let special = |n: &str| n == "toJSON" || n.starts_with("get.") || n.starts_with("set.");
+        let special = |n: &str| n == "toJSON" || n == super::objects::CALL || n.starts_with("get.") || n.starts_with("set.");
         if self.is_tuple(c) || k.methods.contains_key("toJSON") || k.fields.iter().any(|f| special(&f.0)) {
             return false;
         }
@@ -400,7 +400,8 @@ impl Compiler<'_> {
             let _ = writeln!(out, "(func $j_c{c} (param $v (ref ${})) (param $d i32) (result i32)\n(local $at i32) (local $m i32) (local $r i32)\n(local.set $at (global.get $out_n))", self.cname(c));
             for (name, ty) in &fields {
                 let Some((i, _)) = self.field(c, name) else { continue };
-                let get = format!("(local.get $v) {}", self.get_field(c, i));
+                // It is a struct of this class, also if the type is an open one.
+                let get = format!("(local.get $v) struct.get ${} {i}", self.cname(c));
                 if name == super::grown::MORE {
                     let _ = writeln!(out, "{get}\n(if (i32.eqz (ref.test (ref null $Und))) (then (return (i32.const 2))))");
                 }

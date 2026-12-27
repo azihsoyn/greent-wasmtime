@@ -17,7 +17,8 @@ pub(super) const FIRST: usize = 1 << 20;
 
 /// Functions of the language that can be values. The first ones are also
 /// known where they are given to a function (`desugar.rs`).
-const KNOWN: [&str; 30] = ["String", "Number", "Boolean", "Object", "Array", "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "URIError", "EvalError", "Map", "Set", "WeakMap", "WeakSet", "Date", "RegExp", "Promise", "Uint8Array", "Uint16Array", "Uint32Array", "Int8Array", "Int16Array", "Int32Array", "Float32Array", "Float64Array", "Uint8ClampedArray", "ArrayBuffer", "DataView"];
+const KNOWN: [&str; 38] = ["String", "Number", "Boolean", "Object", "Array", "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "URIError", "EvalError", "Map", "Set", "WeakMap", "WeakSet", "Date", "RegExp", "Promise", "Uint8Array", "Uint16Array", "Uint32Array", "Int8Array", "Int16Array", "Int32Array", "Float32Array", "Float64Array", "Uint8ClampedArray", "ArrayBuffer", "DataView",
+    "URL", "URLSearchParams", "TextEncoder", "TextDecoder", "AbortController", "AbortSignal", "EventTarget", "Event"];
 
 /// The static members of each class of `files`, and what it extends.
 struct Statics {
@@ -288,6 +289,42 @@ impl VisitMut for Target {
             }
         }
     }
+}
+
+/// `new.target` in TypeScript. `Object.setPrototypeOf(this, C.prototype)` in
+/// the constructor of `C`, which old compilers need for classes of errors, is left out:
+/// a `this` has its prototype.
+pub(super) fn targets(m: &mut ast::Module) {
+    /// The class around, by its name.
+    struct Prototypes(Option<String>);
+    impl Prototypes {
+        fn sets_own(&self, s: &ast::Stmt) -> bool {
+            let ast::Stmt::Expr(ast::ExprStmt { expr, .. }) = s else { return false };
+            let ast::Expr::Call(c) = &**expr else { return false };
+            let own = |e: &ast::Expr| match e {
+                ast::Expr::Ident(i) => self.0.as_deref() == Some(&*i.sym),
+                ast::Expr::MetaProp(m) => m.kind == ast::MetaPropKind::NewTarget,
+                _ => false,
+            };
+            let prototype = |e: &ast::Expr| matches!(e, ast::Expr::Member(m) if matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "prototype") && own(&m.obj));
+            super::is_member(&c.callee, "Object", "setPrototypeOf") && matches!(&c.args[..], [this, of] if this.expr.is_this() && prototype(&of.expr))
+        }
+    }
+    impl VisitMut for Prototypes {
+        fn visit_mut_class_decl(&mut self, c: &mut ast::ClassDecl) {
+            let old = self.0.replace(c.ident.sym.to_string());
+            c.visit_mut_children_with(self);
+            self.0 = old;
+        }
+        fn visit_mut_constructor(&mut self, c: &mut ast::Constructor) {
+            if let Some(b) = &mut c.body {
+                b.stmts.retain(|s| !self.sets_own(s));
+            }
+            c.visit_mut_children_with(self);
+        }
+    }
+    m.visit_mut_with(&mut Prototypes(None));
+    m.visit_mut_with(&mut Target(false));
 }
 
 /// `this` in the static blocks of a class is the class, and what they store in
@@ -818,6 +855,8 @@ pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> Stri
                 None => {}
                 Some("Map" | "WeakMap" | "Set" | "WeakSet") => params = 1,
                 Some("Date") => (params, length) = (7, 7),
+                Some("AbortController" | "AbortSignal" | "EventTarget" | "TextEncoder") => {}
+                Some("URLSearchParams" | "TextDecoder") => params = 1,
                 Some(_) if line.is_empty() && KNOWN[..5].contains(&&**name) => (params, length) = (1, 1),
                 Some(_) => (params, length) = (2, 1),
             }

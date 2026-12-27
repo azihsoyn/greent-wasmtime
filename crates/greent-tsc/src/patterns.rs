@@ -86,6 +86,16 @@ fn ident(name: &str, span: Span) -> ast::Expr {
 }
 
 impl<'a> Compiler<'a> {
+    /// Whether TypeScript reads `m[1]` with a match `m`.
+    pub(super) fn is_group(&mut self, func: &mut Func, e: &ast::Expr) -> R<bool> {
+        let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Computed(k), .. }) = super::strip(e) else { return Ok(false) };
+        if self.in_javascript || func.name.starts_with("__") || !matches!(super::strip(&k.expr), ast::Expr::Lit(ast::Lit::Num(n)) if n.value > 0.0) {
+            return Ok(false);
+        }
+        let ty = self.type_aside(func, obj)?;
+        Ok(self.library_class(ty, "RegExpMatchArray").is_some())
+    }
+
     pub(super) fn library_class(&self, ty: Ty, name: &str) -> Option<usize> {
         // A field that a class of the program with that name has not.
         let field = match name {

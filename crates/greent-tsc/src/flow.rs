@@ -498,7 +498,9 @@ impl<'a> Compiler<'a> {
         let (xs, i) = (func.temp(ty), func.temp(Ty::Int));
         let next = (ty == Ty::Str).then(|| func.temp(Ty::Int));
         func.emit(&format!("local.set {xs}\ni32.const 0\nlocal.set {i}"));
+        let (entry, place) = (func.narrow.clone(), f.body.span().lo.0);
         self.forget_assigned(func, &f.body);
+        let kept = if jumps(&f.body) == (false, false) { self.keep_narrow(func, place, entry) } else { Vec::new() };
         let before = func.narrow.clone();
         let at = func.code.len();
         func.loops.push(LoopReads { at, reads: Vec::new(), counter: None, test: None });
@@ -555,7 +557,8 @@ impl<'a> Compiler<'a> {
         } else {
             self.bind_var(func, &name, elem, true);
         }
-        self.stmt(func, &f.body)?;
+        self.kept_body(func, place, &kept, &f.body)?;
+        self.check_kept(func, place, &kept);
         func.scopes.pop();
         self.end_continue(func, named);
         match next {

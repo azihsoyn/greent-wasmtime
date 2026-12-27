@@ -1,0 +1,31 @@
+24
+bad: x
+negative
+true { ok: true, value: 5 }
+[
+  { type: 'num', v: 1 },
+  { type: 'op', v: '+' },
+  { type: 'num', v: 23 }
+]
+a 1 there
+a none not there
+{ a: 1 } { a: 1, b: 'x', n: 2, q: 4, half: 2 }
+4 { x: 3 } 2 undefined
+{ size: 1, name: 'none' } { size: 2, name: 'none' }
+{ x: 23, y: 23, label: 'p' } 24 23
+{ x: 0.5, y: 23, label: 'q' } { x: 0.5, y: 23, label: 'q' }
+{ name: 'n' } true
+{ idle: 2, busy: 1 }
+idle I 2
+busy B 1
+[ 0, 1, 2 ] [ 3, 2, 1 ] [ 0, 4, 8 ]
+ab--false abc--true a****true
+[ 1, 2, 3 ] [ { id: 1, n: 'b' } ]
+a circle Circle { kind: 'circle' }
+a rect Rect { kind: 'rect' }
+a square Square { kind: 'square', sides: 4 }
+[ 'a|1.00', 'b|2.50' ]
+3 2
+[ [ 1, 'a' ], [ 2, 'b' ] ]
+1 none A no  no undefined
+4 [ 'a', 'a' ] [ 1, 1 ] [ 1, 'b' ]

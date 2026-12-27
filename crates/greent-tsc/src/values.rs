@@ -316,7 +316,7 @@ impl<'a> Compiler<'a> {
         func.label_ids += 1;
         func.labels.push(Label::Other);
         let before = std::mem::take(&mut func.code);
-        let ty = self.chain_link(func, o, &block);
+        let ty = self.chain_link(func, o, &block, true);
         let code = std::mem::replace(&mut func.code, before);
         func.labels.pop();
         let ty = ty?;
@@ -337,12 +337,14 @@ impl<'a> Compiler<'a> {
         Ok(self.optional(ty))
     }
 
-    fn chain_link(&mut self, func: &mut Func, o: &ast::OptChainExpr, block: &str) -> R<Ty> {
+    fn chain_link(&mut self, func: &mut Func, o: &ast::OptChainExpr, block: &str, open: bool) -> R<Ty> {
         match &*o.base {
             ast::OptChainBase::Member(m) => {
                 let obj = self.chain_object(func, &m.obj, o.optional, block)?;
+                // `a?.[i]`, and not `a?.[i].x`: what reads it can take `undefined`.
+                let missing = if open && !self.in_javascript { super::records::Missing::Undefined } else { super::records::Missing::Trap };
                 let m = ast::MemberExpr { span: m.span, obj, prop: m.prop.clone() };
-                let ty = self.expr(func, &ast::Expr::Member(m));
+                let ty = self.expr_missing(func, &ast::Expr::Member(m), missing);
                 func.scopes.pop();
                 ty
             }
@@ -402,7 +404,7 @@ impl<'a> Compiler<'a> {
     fn chain_object(&mut self, func: &mut Func, e: &ast::Expr, optional: bool, block: &str) -> R<Box<ast::Expr>> {
         let mut now = None;
         let mut ty = match strip(e) {
-            ast::Expr::OptChain(o) => self.chain_link(func, o, block)?,
+            ast::Expr::OptChain(o) => self.chain_link(func, o, block, optional)?,
             e if optional => {
                 if matches!(e, ast::Expr::Member(_)) {
                     func.missing = super::records::Missing::Undefined;

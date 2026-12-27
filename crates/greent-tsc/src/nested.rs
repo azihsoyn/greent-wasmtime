@@ -408,6 +408,44 @@ impl Visit for This {
     fn visit_class(&mut self, _: &ast::Class) {}
 }
 
+/// The same for a function of TypeScript with type parameters: a value has one
+/// type, so only the top level can have those.
+fn generic(d: &ast::Decl, javascript: bool) -> Option<(String, u32)> {
+    let ast::Decl::Fn(f) = d else { return None };
+    let mut this = This(false);
+    f.function.visit_children_with(&mut this);
+    (!javascript && f.function.type_params.is_some() && !this.0).then(|| (f.ident.sym.to_string(), f.function.span.lo.0))
+}
+
+/// `const f = <T>(x: T) => ...` as `function f<T>(x: T) { ... }`.
+fn function(v: &ast::VarDecl) -> Option<ast::FnDecl> {
+    let [ast::VarDeclarator { name: ast::Pat::Ident(name), init: Some(e), .. }] = &v.decls[..] else { return None };
+    let ast::Expr::Arrow(a) = super::strip(e) else { return None };
+    if v.kind != ast::VarDeclKind::Const || name.type_ann.is_some() || a.type_params.is_none() {
+        return None;
+    }
+    let body = match &*a.body {
+        ast::ArrowFunctionBody::FunctionBody(b) => b.clone(),
+        ast::ArrowFunctionBody::Expr(e) => {
+            let stmts = vec![ast::Stmt::Return(ast::ReturnStmt { span: a.span, arg: Some(e.clone()) })];
+            ast::FunctionBody { span: a.span, stmts, ..Default::default() }
+        }
+    };
+    let function = ast::Function {
+        params: a.params.iter().map(|p| ast::Param { span: p.span(), decorators: Vec::new(), pat: p.clone() }).collect(),
+        span: a.span,
+        body: Some(body),
+        is_async: a.is_async,
+        is_generator: a.is_generator,
+        type_params: a.type_params.clone(),
+        return_type: a.return_type.clone(),
+        ..Default::default()
+    };
+    let mut this = This(false);
+    function.visit_children_with(&mut this);
+    (!this.0).then(|| ast::FnDecl { ident: name.id.clone(), declare: false, function: Box::new(function) })
+}
+
 /// The name of a class, interface or type alias, and where it is.
 fn type_of(d: &ast::Decl) -> Option<(String, u32)> {
     match d {
@@ -551,6 +589,8 @@ impl Lift {
             if let ast::Stmt::Decl(ast::Decl::Var(v)) = s {
                 if let Some(c) = declaration(v) {
                     *s = ast::Stmt::Decl(ast::Decl::Class(c));
+                } else if let Some(f) = function(v).filter(|_| !self.javascript) {
+                    *s = ast::Stmt::Decl(ast::Decl::Fn(f));
                 }
             }
         }
@@ -564,7 +604,7 @@ impl Lift {
         let mut stored = Stored::default();
         for s in stmts.iter() {
             let ast::Stmt::Decl(d) = s else { continue };
-            let Some((name, at)) = type_of(d) else { continue };
+            let Some((name, at)) = type_of(d).or_else(|| generic(d, self.javascript)) else { continue };
             if found.is_empty() {
                 stmts.visit_with(&mut stored);
             }
@@ -598,7 +638,7 @@ impl Lift {
         }
         let mut classes = Vec::new();
         stmts.retain(|s| {
-            let out = matches!(s, ast::Stmt::Decl(d) if type_of(d).is_some_and(|(_, at)| found.iter().any(|f| f.1 == at)));
+            let out = matches!(s, ast::Stmt::Decl(d) if type_of(d).or_else(|| generic(d, self.javascript)).is_some_and(|(_, at)| found.iter().any(|f| f.1 == at)));
             if out {
                 classes.push(s.clone());
             }

@@ -1,0 +1,42 @@
+1 3 -1
+1 5 -1
+6 -1 -1
+123--- none
+123!
+number 1
+string one
+number 1
+true false false false false false false
+[ true, false, false, true ] [ false, true, true, false ] [ false, true, false, true ] [ false, true, false, true ]
+true false true false
+. undefined undefined 1 none
+[ 10, 21, 32 ]
+6 [ 8, 10 ]
+push 5
+pop 1
+push 4
+pop undefined
+{ a: 1, c: 3 }
+[ 'Y' ]
+Map(1) { 'a' => Map(2) { 'x' => 1, 'y' => 2 } }
+[ 1, 2 ] 9 [ 1, NaN ]
+max 3
+min 1
+[ 1 ] [ true, false ] [ 'A', 'B' ]
+1024 function 5
+1 3
+3 undefined
+10 stored
+8 undefined
+9 undefined
+xy xyxy
+a b
+a c
+a b 2
+meow1 1
+woof woof dog
+2
+false false true false
+12n52bb
+13null3
+1161 11

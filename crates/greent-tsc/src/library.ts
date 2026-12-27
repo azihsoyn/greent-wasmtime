@@ -2666,6 +2666,7 @@ class __Inspector {
     } else if (this.isError(x)) {
       base = "[" + this.errorText(x) + "]";
     } else if (name !== "") open = name + " {";
+    //%2 if (kind === 7 && __slotAt(x, 0) === "%call") base = this.value(__valueAt(x, 0), level);
     //%t const tag = kind === 7 && base === "" ? __tagOf(x) : ""; if (tag !== "" && tag !== name) open = (name === "" || name === "__Record" ? "Object" : name) + " [" + tag + "] {";
     const fields: number[] = [];
     if (kind === 7 && name !== "__Record" && name !== "Map" && name !== "Set")
@@ -2986,6 +2987,8 @@ function __console_table(rows: unknown): void {
 
 // What the function of a tagged template takes first.
 type TemplateStringsArray = string[];
+type PropertyKey = string | number;
+interface ErrorOptions { cause?: unknown }
 
 // --- Records: `Record<string, V>` and `{ [k: string]: V }`.
 
@@ -3260,6 +3263,7 @@ function __fieldOf(x: unknown, key: string): unknown {
   return undefined;
 }
 
+function __pair<A, B>(a: A, b: B): [A, B] { return [a, b]; }
 function __Object_fromEntries<V>(entries: [string, V][]): Record<string, V> {
   const out: Record<string, V> = {};
   for (const [k, v] of entries) out[k] = v;
@@ -4161,6 +4165,7 @@ class __JsonWriter {
     const kind = __kind(x);
     if (kind === 0) { __outText("null"); return true; }
     if (kind === 1 || kind === 5) return false;
+    //%2 if (kind === 7 && __slotAt(x, 0) === "%call") return false;
     const name = kind === 6 ? "" : __typeName(x);
     if (name === "__Symbol") return false;
     if (this.inside.includes(x)) throw this.circle(key, x);
@@ -6239,7 +6244,23 @@ function __template(strings: unknown, raw: string[]): any {
   __templates.push([strings, raw]);
   return strings;
 }
+const __tagged: string[][] = [];
+function __tagStrings(strings: string[], raw: string[]): string[] {
+  __tagged.push(strings, raw);
+  return strings;
+}
+function __rawOf(strings: string[]): string[] {
+  for (let i = 0; i < __tagged.length; i += 2) if (__tagged[i] === strings) return __tagged[i + 1];
+  throw new TypeError("these are not the strings of a template");
+}
+function __String_raw(strings: any, ...v: unknown[]): string {
+  const raw: any = __rawStrings(strings), n = Number(__property(raw, "length"));
+  let text = "";
+  for (let i = 0; i < n; i++) text += String(__property(raw, String(i))) + (i + 1 < n && i < v.length ? String(v[i]) : "");
+  return text;
+}
 function __rawStrings(x: unknown): any {
+  for (let i = 0; i < __tagged.length; i += 2) if (__tagged[i] === x) return __tagged[i + 1];
   for (const t of __templates) if (t[0] === x) return t[1];
   return __property(x, "raw");
 }

@@ -37,6 +37,7 @@ impl<'a> Compiler<'a> {
             Ty::Int | Ty::Bool => "i32".into(),
             Ty::Num | Ty::Opt => "f64".into(),
             Ty::Void => String::new(),
+            Ty::Lit(_) => self.wt(Ty::Str),
             Ty::Null => "nullref".into(),
             Ty::Undef => "(ref null $Und)".into(),
             Ty::Obj(c) if self.open(c) => "(ref null $O)".into(),
@@ -73,6 +74,7 @@ impl<'a> Compiler<'a> {
     pub(super) fn tn(&self, ty: Ty) -> String {
         match ty {
             Ty::Int | Ty::Num => "number".into(),
+            Ty::Lit(i) => format!("{:?}", self.texts.borrow()[i]),
             Ty::Opt => "number | undefined".into(),
             Ty::Bool => "boolean".into(),
             Ty::Void => "void".into(),
@@ -112,6 +114,7 @@ impl<'a> Compiler<'a> {
                 (Ty::Opt, Ty::Num | Ty::Int | Ty::Undef) | (Ty::Num, Ty::Opt) => true,
                 (Ty::Any, Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_)) => true,
                 (Ty::Fn(w), Ty::Fn(g)) => self.fn_fits(w, g),
+                (Ty::Fn(_), Ty::Obj(_)) => self.call_type(got).is_some_and(|f| self.assignable(want, f)),
                 _ => false,
             }
     }
@@ -169,7 +172,7 @@ impl<'a> Compiler<'a> {
                 ast::TsEntityName::Ident(i) if i.sym.starts_with(super::resume::GUESS) => Ok(self.guess(&i.sym).unwrap_or(Ty::Undef)),
                 ast::TsEntityName::Ident(i) if r.type_params.is_none() => {
                     if let Some(t) = self.type_env.borrow().last().and_then(|env| env.get(&*i.sym).copied()) {
-                        return Ok(t);
+                        return Ok(if let Ty::Lit(_) = t { Ty::Str } else { t });
                     }
                     if *i.sym == *super::opt::NAME {
                         return Ok(Ty::Opt);
@@ -206,6 +209,10 @@ impl<'a> Compiler<'a> {
                             },
                         },
                         (name, Some(args)) if !known && !self.aliases.contains_key(name) && Self::makes_type(name, args.len()) => self.made_type(r.span, name, args),
+                        (name, Some(args)) if !known && !self.aliases.contains_key(name) => match self.picked_type(r.span, name, args)? {
+                            Some(t) => Ok(t),
+                            None => self.class_named(i, r.type_params.as_deref()).map(Ty::Obj),
+                        },
                         _ => self
                             .alias(i, r.type_params.as_deref())
                             .unwrap_or_else(|| self.class_named(i, r.type_params.as_deref()).map(Ty::Obj)),
@@ -229,12 +236,15 @@ impl<'a> Compiler<'a> {
             ) => {
                 let mut members = Vec::new();
                 for t in &u.types {
+                    if self.has_never(t) {
+                        continue;
+                    }
                     match self.ty(t)? {
                         Ty::Void => members.push(Ty::Undef),
                         ty => members.push(ty),
                     }
                 }
-                Ok(self.union_of(members))
+                Ok(if members.is_empty() { Ty::Void } else { self.union_of(members) })
             }
             ast::TsType::TsTypeLit(l) => self.type_lit(l),
             ast::TsType::TsTupleType(t) => self.tuple(t),
@@ -247,6 +257,8 @@ impl<'a> Compiler<'a> {
             ast::TsType::TsTypeOperator(o) if o.op == ast::TsTypeOperatorOp::ReadOnly => self.ty(&o.type_ann),
             ast::TsType::TsTypeOperator(o) if o.op == ast::TsTypeOperatorOp::KeyOf => Ok(Ty::Str),
             ast::TsType::TsIndexedAccessType(t) => self.indexed_type(t),
+            ast::TsType::TsMappedType(t) => self.mapped_type(t),
+            ast::TsType::TsConditionalType(t) => self.conditional_type(t),
             ast::TsType::TsUnionOrIntersectionType(
                 ast::TsUnionOrIntersectionType::TsIntersectionType(t),
             ) => self.intersection(t),
@@ -360,6 +372,22 @@ impl<'a> Compiler<'a> {
                         };
                         if p.is_static {
                             return self.err(p.span, "static fields are not supported yet");
+                        }
+                        // `readonly kind = "a"` for the parent's `kind: string`:
+                        // the same field, which gets another value.
+                        let old = self.classes[id].parent.and_then(|k| self.classes[k].fields.iter().find(|(f, _)| *f == *key.sym)).map(|f| f.1);
+                        if let (Some(old), true) = (old, p.value.is_some() || p.declare) {
+                            let new = match &p.type_ann {
+                                Some(t) => self.ty(&t.type_ann)?,
+                                None => old,
+                            };
+                            if new == old || (new.numeric() && old.numeric()) || self.assignable(old, new) {
+                                if let Some(t) = &p.type_ann {
+                                    let literals = self.literals(&t.type_ann, 0);
+                                    self.classes[id].literals.insert(key.sym.to_string(), literals);
+                                }
+                                continue;
+                            }
                         }
                         let mut ty = match (&p.type_ann, &p.value) {
                             (Some(t), _) => self.ty(&t.type_ann)?,
@@ -738,9 +766,10 @@ impl<'a> Compiler<'a> {
                     func.scopes[0].insert(pname, (wasm.clone(), sig.params[i], Slot::Param(i)));
                     params.push((wasm, sig.params[i]));
                 }
-                self.begin_body(&mut func, &body.stmts);
+                let stmts = self.keyed_body(&m.function, body);
+                self.begin_body(&mut func, &*stmts);
                 func.scopes.push(Default::default());
-                for s in &body.stmts {
+                for s in stmts.iter() {
                     self.stmt(&mut func, s)?;
                 }
                 self.fall_off(&mut func);
@@ -906,6 +935,9 @@ impl<'a> Compiler<'a> {
     }
 
     fn expr_hint_in(&mut self, func: &mut Func, e: &ast::Expr, hint: Option<Ty>) -> R<Ty> {
+        if let (Some(_), ast::Expr::TsConstAssertion(a)) = (hint, super::strip(e)) {
+            return self.expr_hint(func, &a.expr, hint);
+        }
         if let (Some(h), ast::Expr::Object(o)) = (hint, super::strip(e)) {
             if let Some((_, item)) = self.iteration(h) {
                 return self.iterator_lit(func, o, item);
@@ -1017,6 +1049,9 @@ impl<'a> Compiler<'a> {
             };
             let got = self.expr_hint(func, &el.expr, Some(elem))?;
             self.coerce(func, el.span(), elem, got)?;
+        }
+        if a.elems.is_empty() && !self.grows(k) && !self.loose_arrays(func) && !func.name.starts_with("__") {
+            self.spec.empty.insert(self.tn(Ty::Arr(k)));
         }
         func.emit(&format!("array.new_fixed $A{k} {}", a.elems.len()));
         if self.grows(k) {
@@ -1214,7 +1249,7 @@ impl<'a> Compiler<'a> {
                 (ast::Expr::Lit(ast::Lit::Num(_)), None) => Ty::Num,
                 (ast::Expr::Lit(ast::Lit::Str(_)), None) => Ty::Str,
                 (e, None) => self.aside(func, e)?.0,
-                (e, Some(_)) => match self.aside(func, e)?.0 {
+                (e, Some(_)) => match if let Some((_, one)) = self.or_none(func, e)? { one } else { self.aside(func, e)?.0 } {
                     Ty::Arr(k) => self.elem(k),
                     Ty::Str => Ty::Str,
                     Ty::Obj(c) if self.is_tuple(c) && !self.classes[c].fields.is_empty() => self.tuple_elem(c).expect("it has elements"),
@@ -1245,6 +1280,15 @@ impl<'a> Compiler<'a> {
     }
 
     pub(super) fn new_expr(&mut self, func: &mut Func, n: &ast::NewExpr, hint: Option<Ty>) -> R<Ty> {
+        // `new c()`, where `c` is a variable that holds a class.
+        let held = match super::strip(&n.callee) {
+            ast::Expr::Ident(c) => func.binding(&c.sym).is_some() || self.globals.contains_key(&*c.sym),
+            _ => true,
+        };
+        if held && !self.loose_arrays(func) {
+            let callee = ast::Callee::Expr(n.callee.clone());
+            return self.call(func, &ast::CallExpr { span: n.span, callee, args: n.args.clone().unwrap_or_default(), ..Default::default() });
+        }
         let ast::Expr::Ident(c) = &*n.callee else {
             return self.err(n.span, "only classes can be constructed");
         };
@@ -1331,6 +1375,14 @@ impl<'a> Compiler<'a> {
     pub(super) fn member(&mut self, func: &mut Func, m: &ast::MemberExpr) -> R<Ty> {
         let raw = std::mem::take(&mut func.raw);
         let missing = std::mem::take(&mut func.missing);
+        // `C.name`, where `C` has no such member of its own.
+        if let (ast::Expr::Ident(c), ast::MemberProp::Ident(p), false) = (&*m.obj, &m.prop, self.in_javascript) {
+            let class = self.class_ids.contains_key(&*c.sym) || self.generic_classes.contains_key(&*c.sym);
+            if &*p.sym == "name" && class && func.binding(&c.sym).is_none() && !self.globals.contains_key(&*c.sym) && !self.top_vars.contains_key(&*c.sym) {
+                let name = self.own.get(&*c.sym).cloned().unwrap_or(c.sym.to_string());
+                return Ok(self.string_units(func, name.encode_utf16().collect()));
+            }
+        }
         if let Some(v) = self.static_value(func, m) {
             return Ok(Self::number(func, v));
         }
@@ -1436,12 +1488,21 @@ impl<'a> Compiler<'a> {
         match (obj, &m.prop) {
             (t, _) if self.is_unknown(t) => self.any_member(func, m.span, &m.prop, obj),
             (Ty::Obj(c), ast::MemberProp::Computed(_)) if Self::dynamic_key(m) && !self.is_typed(obj) => self.field_by_key(func, m, c, missing),
-            (Ty::Arr(k), ast::MemberProp::Computed(c)) if matches!(missing, Missing::Undefined | Missing::False | Missing::Flag) => {
+            // Past the end of an array that can hold `undefined`, too.
+            (Ty::Arr(k), ast::MemberProp::Computed(c)) if matches!(missing, Missing::Undefined | Missing::False | Missing::True | Missing::Flag) || (self.grows(k) && self.takes_undefined(self.elem(k)) && !func.name.starts_with("__")) => {
+                let missing = if missing == Missing::Trap { Missing::Undefined } else { missing };
                 let v = func.temp(obj);
                 func.emit(&format!("local.set {v}"));
-                self.index(func, &c.expr)?;
-                let i = func.temp(Ty::Int);
-                func.emit(&format!("local.set {i}"));
+                // Nothing is at -1 or 0.5 either.
+                let i = match self.element_index(func, &c.expr)? {
+                    Some((i, _)) => i,
+                    None => {
+                        self.index(func, &c.expr)?;
+                        let i = func.temp(Ty::Int);
+                        func.emit(&format!("local.set {i}"));
+                        i
+                    }
+                };
                 Ok(self.element_or(func, k, &v, &i, missing))
             }
             (t, ast::MemberProp::Computed(c)) if self.is_typed(t) => {
@@ -1462,6 +1523,7 @@ impl<'a> Compiler<'a> {
             (Ty::Str, ast::MemberProp::Ident(p)) if &*p.sym == "length" => {
                 Ok(Self::string_length(func))
             }
+            (Ty::Arr(k), ast::MemberProp::Ident(p)) if &*p.sym == "raw" && self.elem(k) == Ty::Str => self.library_call(func, m.span, "__rawOf", obj, Vec::new(), None),
             (Ty::Arr(k), ast::MemberProp::Ident(p)) if &*p.sym == "length" => {
                 if self.grows(k) {
                     func.emit(&format!("struct.get $V{k} 1"));
@@ -1515,6 +1577,60 @@ impl<'a> Compiler<'a> {
     /// Calls method `name` of the object on the stack, of type `ty`.
     /// Whether class `c` has the getter or setter `name`: a method, or a
     /// field with a function if it is that of an object literal.
+    /// `x.m(...)` with `x`, a union of objects that all have an `m`, on the
+    /// stack: the call for the one that it is.
+    fn each_method(&mut self, func: &mut Func, c: &ast::CallExpr, m: &ast::MemberExpr, of: Ty, all: Vec<Ty>) -> R<Ty> {
+        let n = func.label_ids;
+        func.label_ids += 1;
+        let (any, one) = (format!("%any{n}"), format!("%one{n}"));
+        func.scopes.push(Default::default());
+        self.bind_local(func, &any, of);
+        let value = super::records::ident(&any, m.span);
+        let callee = ast::Expr::Member(ast::MemberExpr { obj: Box::new(super::records::ident(&one, m.span)), ..m.clone() });
+        let call = ast::CallExpr { callee: ast::Callee::Expr(Box::new(callee)), ..c.clone() };
+        let state = func.narrow.clone();
+        let mut arms = Vec::new();
+        for t in &all {
+            let before = std::mem::take(&mut func.code);
+            func.scopes.push(Default::default());
+            func.narrow = state.clone();
+            let r = self.expr(func, &value).and_then(|_| {
+                self.from_union(func, *t);
+                self.bind_local(func, &one, *t);
+                self.call(func, &call)
+            });
+            func.scopes.pop();
+            arms.push((*t, std::mem::replace(&mut func.code, before), r?));
+        }
+        self.forget_assigned(func, &c.args);
+        let nothing = arms.iter().all(|a| a.2 == Ty::Void);
+        let gives: Vec<Ty> = arms.iter().map(|a| match a.2 {
+            Ty::Void => Ty::Undef,
+            Ty::Int => Ty::Num,
+            t => t,
+        }).collect();
+        let ty = if nothing { Ty::Void } else { self.union_of(gives) };
+        let (last, count) = (arms.len() - 1, arms.len());
+        for (i, (t, code, got)) in arms.into_iter().enumerate() {
+            if i < last {
+                self.expr(func, &value)?;
+                self.test_any(func, &[t]);
+                func.emit(&if nothing { "if".to_string() } else { format!("if (result {})", self.wt(ty)) });
+            }
+            func.code.push_str(&code);
+            if !nothing {
+                let got = if got == Ty::Void { func.emit("global.get $undef"); Ty::Undef } else { got };
+                self.coerce(func, c.span, ty, got)?;
+            }
+            if i < last {
+                func.emit("else");
+            }
+        }
+        (1..count).for_each(|_| func.emit("end"));
+        func.scopes.pop();
+        Ok(ty)
+    }
+
     pub(super) fn has_accessor(&self, c: usize, name: &str) -> bool {
         self.classes[c].methods.contains_key(name) || self.field(c, name).is_some()
     }
@@ -1754,6 +1870,13 @@ local.set $x
         if matches!(obj, Ty::Fn(_)) && self.loose_arrays(func) && &*p.sym == "toString" {
             return self.library_call(func, c.span, "__text", obj, Vec::new(), None);
         }
+        if let Ty::Union(u) = obj {
+            let all = self.members(u);
+            let has = |t: &Ty| matches!(t, Ty::Obj(k) if self.classes[*k].methods.contains_key(&*p.sym) || self.classes[*k].generic_methods.contains_key(&*p.sym) || self.field(*k, &p.sym).is_some());
+            if all.iter().all(has) {
+                return self.each_method(func, c, m, obj, all);
+            }
+        }
         let Ty::Obj(cid) = obj else {
             return self.err(m.span, format!("{} has no methods", self.tn(obj)));
         };
@@ -1803,6 +1926,11 @@ local.set $x
                     self.coerce(func, p.span, unknown, obj)?;
                     return self.any_method(func, c.span, &p.sym, &c.args);
                 }
+                if self.call_type(ty).is_some() {
+                    func.emit(&self.get_field(cid, idx));
+                    let Ty::Fn(f) = self.as_function(func, ty) else { unreachable!() };
+                    return self.call_closure(func, c.span, f, "", &c.args);
+                }
                 let Ty::Fn(f) = ty else {
                     return self.err(p.span, format!("{} cannot be called", self.tn(ty)));
                 };
@@ -1823,6 +1951,9 @@ local.set $x
                 self.coerce(func, p.span, unknown, ty)?;
                 return self.any_call(func, c.span, &c.args);
             }
+            let before = std::mem::replace(&mut func.code, code);
+            let ty = self.as_function(func, ty);
+            let code = std::mem::replace(&mut func.code, before);
             let Ty::Fn(f) = ty else {
                 return self.err(p.span, format!("{} cannot be called", self.tn(ty)));
             };

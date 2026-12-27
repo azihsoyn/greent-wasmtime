@@ -84,14 +84,14 @@ impl<'a> Compiler<'a> {
     /// The type of the elements for which `f`, given to `filter`, is true, if
     /// it is not just `elem`.
     pub(super) fn filtered(&mut self, func: &mut Func, f: &ast::Expr, elem: Ty) -> R<Option<Ty>> {
-        let Ty::Union(_) = elem else { return Ok(None) };
+        let union = matches!(elem, Ty::Union(_));
         let told = match strip(f) {
             ast::Expr::Arrow(a) => match (a.return_type.as_deref().map(|t| &*t.type_ann), &a.params[..], &*a.body) {
                 (Some(ast::TsType::TsTypePredicate(p)), ..) => match &p.type_ann {
                     Some(t) => self.told(elem, self.ty(&t.type_ann)?, false),
                     None => None,
                 },
-                (None, [ast::Pat::Ident(p)], ast::ArrowFunctionBody::Expr(body)) => {
+                (None, [ast::Pat::Ident(p)], ast::ArrowFunctionBody::Expr(body)) if union => {
                     let before = (std::mem::take(&mut func.code), func.narrow.clone());
                     func.scopes.push(HashMap::new());
                     self.bind_local(func, &p.id.sym, elem);

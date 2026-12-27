@@ -2049,7 +2049,7 @@ impl VisitMut for Plainer {
                     "globalThis" | "process" | "Intl" | "JSON" | "Math" | "Reflect" | "Atomics" | "console" | "performance" => Some("object"),
                     "Object" | "Function" | "Array" | "String" | "Number" | "Boolean" | "Symbol" | "BigInt" | "Proxy" | "Promise" | "Date" | "RegExp" | "Map" | "Set" | "WeakMap" | "WeakSet"
                     | "WeakRef" | "Error" | "TypeError" | "RangeError" | "SyntaxError" | "ArrayBuffer" | "DataView" | "Uint8Array" | "Float64Array" | "Int32Array" | "BigInt64Array" | "BigUint64Array" | "Buffer" | "URL" | "URLSearchParams"
-                    | "TextEncoder" | "TextDecoder" | "structuredClone" | "queueMicrotask" | "setTimeout" | "setInterval" | "setImmediate" | "clearTimeout" | "clearInterval" => Some("function"),
+                    | "TextEncoder" | "TextDecoder" | "AbortController" | "AbortSignal" | "EventTarget" | "Event" | "structuredClone" | "queueMicrotask" | "setTimeout" | "setInterval" | "setImmediate" | "clearTimeout" | "clearInterval" => Some("function"),
                     _ => None,
                 };
                 if let Some(what) = what {

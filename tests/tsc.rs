@@ -1788,3 +1788,87 @@ fn json_typed_matches_node() {
 fn number_text_matches_node() {
     run("number-text");
 }
+
+/// Types that are computed from types: mapped and conditional ones.
+#[test]
+fn type_maps_match_node() {
+    run("type-maps");
+}
+
+/// `namespace N { ... }`, with several blocks, in another, and of another
+/// file. Node does not run these: the output is that of the program that Bun
+/// makes of it.
+#[test]
+fn namespaces_match_node() {
+    run("namespaces");
+}
+
+/// `typeof` of names of the language, `s.raw` of tagged templates, and
+/// parameters that are taken apart and have a default.
+#[test]
+fn ts_gaps_match_node() {
+    run("ts-gaps");
+}
+
+/// `String.raw` as a function, in JavaScript.
+#[test]
+fn js_string_raw_matches_node() {
+    run_file("js-string-raw", "js");
+}
+
+/// Classes as values in TypeScript: `new () => T` and `typeof C`. The output
+/// is that of Node for what Bun makes of the program, which has parameter
+/// properties.
+#[test]
+fn constructors_match_node() {
+    run("constructors");
+}
+
+/// Stores right after the end of an array, enums as objects, pairs, tuples as
+/// rest parameters, and literals of type parameters. The output is that of
+/// Node for what Bun makes of the program, which has enums.
+#[test]
+fn more_ts_gaps_match_node() {
+    run("ts-gaps-2");
+}
+
+/// Narrowing at the top level, `new.target`, rest parameters that are passed
+/// on, fields of unions by name, and classes made for an interface.
+#[test]
+fn ts_gaps_3_match_node() {
+    run("ts-gaps-3");
+}
+
+/// Loops that keep a narrowed type, elements that need not be there, functions
+/// of the language as values, getters for an interface, methods of unions.
+#[test]
+fn ts_gaps_4_match_node() {
+    run("ts-gaps-4");
+}
+
+/// `Result<T, never>`, generic functions in functions, stores by a key that is
+/// not known, spreads and groups that may not be there.
+#[test]
+fn ts_gaps_5_match_node() {
+    run("ts-gaps-5");
+}
+
+/// Functions with fields of their own: `{ (x: number): number; label: string }`,
+/// `F & { cache: C }`, `Object.assign(f, ...)` and `f.n = 0`.
+#[test]
+fn function_fields_match_node() {
+    run("function-fields");
+}
+
+/// Typed emitters, brands, generic functions in objects, functions that tell a
+/// type, and `AbortController`.
+#[test]
+fn ts_gaps_6_match_node() {
+    run("ts-gaps-6");
+}
+
+/// `const AC = AbortController; new AC()`, and the same for `URL` and others.
+#[test]
+fn js_library_classes_match_node() {
+    run_file("js-library-classes", "js");
+}

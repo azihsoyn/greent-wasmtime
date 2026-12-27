@@ -10,8 +10,9 @@
 
 use std::collections::HashMap;
 
-use swc_common::{Span, Spanned};
+use swc_common::Span;
 use swc_ecma_ast as ast;
+use swc_ecma_visit::{Visit, VisitWith};
 
 use super::objects::Object;
 use super::{Compiler, Func, R, Sig, Ty};
@@ -25,6 +26,8 @@ const MAX_CLASS_INSTANCES: usize = 500;
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) enum TyKey {
     Plain(&'static str),
+    /// A string literal.
+    Lit(String),
     Obj(String),
     Arr(Box<TyKey>),
     /// Parameters, whether the last is a rest parameter, and the result.
@@ -82,6 +85,7 @@ impl<'a> Compiler<'a> {
             Ty::Undef => TyKey::Plain("undefined"),
             Ty::Any => TyKey::Plain("object"),
             Ty::Str => TyKey::Plain("string"),
+            Ty::Lit(i) => TyKey::Lit(self.texts.borrow()[i].clone()),
             Ty::Obj(c) => TyKey::Obj(self.classes[c].name.clone()),
             Ty::Arr(a) if a < super::typed::STORES.len() => TyKey::Plain(super::typed::STORES[a].0),
             Ty::Arr(a) => TyKey::Arr(Box::new(self.ty_key(self.elem(a)))),
@@ -106,6 +110,7 @@ impl<'a> Compiler<'a> {
                 Some(k) => Ty::Arr(k),
                 None => Ty::Str,
             },
+            TyKey::Lit(s) => self.literal(s),
             TyKey::Obj(name) => Ty::Obj(self.class_ids[name]),
             TyKey::Arr(e) => self.array(self.key_ty(e)),
             TyKey::Fn(params, rest, ret) => {
@@ -151,6 +156,14 @@ impl<'a> Compiler<'a> {
         };
         let given = ta.map_or(&[][..], |ta| &ta.params[..]);
         let mut args = self.with_defaults(i, params, given)?;
+        if self.generic_objects.contains_key(&*i.sym) {
+            // `Action<"add">` knows its one string.
+            for (a, t) in args.iter_mut().zip(given) {
+                if let (Ty::Str, [one]) = (*a, &self.literals(t, 0)[..]) {
+                    *a = one.strip_prefix('s').map_or(*a, |s| self.literal(s));
+                }
+            }
+        }
         if self.generic_classes.contains_key(&*i.sym) {
             // A field cannot be `void`.
             args.iter_mut().filter(|t| **t == Ty::Void).for_each(|t| *t = Ty::Undef);
@@ -166,7 +179,11 @@ impl<'a> Compiler<'a> {
         if given.len() < least || given.len() > n {
             return self.err(i.span, format!("`{}` takes {n} type argument{}", i.sym, if n == 1 { "" } else { "s" }));
         }
-        let mut args: Vec<Ty> = given.iter().map(|t| self.ty(t)).collect::<R<_>>()?;
+        // Fields of type `void` hold `undefined`; `never` stays apart.
+        let field = |t: &ast::TsType| matches!(super::strip_ts(t), ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsVoidKeyword);
+        let values = !self.generic_classes.contains_key(&*i.sym);
+        let arg = |t: &ast::TsType| if values && field(t) { Ok(Ty::Undef) } else { self.ty(t) };
+        let mut args: Vec<Ty> = given.iter().map(|t| arg(t)).collect::<R<_>>()?;
         for p in &params[given.len()..] {
             let env = params.iter().map(|p| p.name.sym.to_string()).zip(args.iter().copied()).collect();
             self.type_env.borrow_mut().push(env);
@@ -207,6 +224,20 @@ impl<'a> Compiler<'a> {
                 return Ok(h);
             }
         }
+        // `const r: Repo<User> = new Mem()`, where `Mem<T> implements Repo<T>`.
+        if let Some((name, given)) = hint.and_then(|h| if let Ty::Obj(h) = h { self.classes[h].generic.clone() } else { None }) {
+            let decl: &'a ast::Class = self.generic_classes[&*c.sym];
+            let tps = Self::type_param_names(&decl.type_params);
+            let mut env = HashMap::new();
+            for i in decl.implements.iter().filter(|i| matches!(&*i.expr, ast::Expr::Ident(n) if *n.sym == *name)) {
+                for (t, got) in i.type_args.iter().flat_map(|a| &a.params).zip(&given) {
+                    self.unify(t, *got, &tps, &mut env);
+                }
+            }
+            if let Some(args) = tps.iter().map(|p| env.get(p).copied()).collect::<Option<Vec<Ty>>>().filter(|a| !a.is_empty()) {
+                return self.class_instance(c, args);
+            }
+        }
         if &*c.sym == "Promise" {
             return self.class_instance(c, vec![self.unknown()]);
         }
@@ -217,6 +248,8 @@ impl<'a> Compiler<'a> {
         for p in &tps {
             match env.get(p) {
                 Some(Ty::Null) | None if self.in_javascript => args.push(self.unknown()),
+                // Nothing can say what it is.
+                None if !self.told_by_ctor(decl, p) => args.push(self.unknown()),
                 Some(Ty::Null) | None => {
                     return self.err(n.span, format!("cannot infer `{p}` of `{}`; give it as `new {}<...>(...)`", c.sym, c.sym));
                 }
@@ -224,6 +257,23 @@ impl<'a> Compiler<'a> {
             }
         }
         self.class_instance(c, args)
+    }
+
+    /// Whether an argument of `new` could say what type parameter `p` is.
+    fn told_by_ctor(&self, decl: &'a ast::Class, p: &str) -> bool {
+        struct Names<'p>(&'p str, bool);
+        impl Visit for Names<'_> {
+            fn visit_ident(&mut self, i: &ast::Ident) {
+                self.1 |= &*i.sym == self.0;
+            }
+        }
+        let own = decl.body.iter().find_map(|m| if let ast::ClassMember::Constructor(k) = m { Some(k) } else { None });
+        let mut names = Names(p, false);
+        match own {
+            Some(k) => k.params.visit_with(&mut names),
+            None => names.1 = decl.super_class.is_some(),
+        }
+        names.1
     }
 
     /// The name of the instance of generic `name` that call `c` calls,
@@ -285,6 +335,13 @@ impl<'a> Compiler<'a> {
             // A type that what is expected of the call gives is taken instead
             // of a narrower one.
             let hint = func.expected.filter(|(at, _)| *at == c.span).map(|(_, h)| h);
+            self.bind_literals(f, &c.args, &mut env);
+            // A tuple that is expected says that `[a, b]` is one.
+            if let (Some(h), Some(ret), false) = (hint, &f.return_type, self.in_javascript) {
+                let mut wide = HashMap::new();
+                self.unify(&ret.type_ann, h, &tps, &mut wide);
+                env.extend(wide.into_iter().filter(|(_, t)| matches!(t, Ty::Obj(c) if self.is_tuple(*c))));
+            }
             self.infer(func, &pats, &c.args, &tps, &mut env)?;
             if let (Some(h), Some(ret)) = (hint, &f.return_type) {
                 let mut wide = HashMap::new();
@@ -309,8 +366,10 @@ impl<'a> Compiler<'a> {
                     let Some(default) = default else {
                         return self.err(span, format!("cannot infer `{p}` of `{name}`; give it as `{name}<...>(...)`"));
                     };
-                    let ty = self.ty(default)?;
-                    args.push(ty);
+                    self.type_env.borrow_mut().push(tps.iter().cloned().zip(args.iter().copied()).collect());
+                    let ty = self.ty(default);
+                    self.type_env.borrow_mut().pop();
+                    args.push(ty?);
                 }
                 Some(t) => args.push(*t),
             }
@@ -494,6 +553,7 @@ impl<'a> Compiler<'a> {
             }
         }
         let mut pairs: Vec<(&ast::TsType, &ast::ExprOrSpread)> = Vec::new();
+        let mut gathered = None;
         for (i, p) in params.iter().enumerate() {
             let Some(t) = ann(p) else { continue };
             match (p, super::strip_ts(t)) {
@@ -501,15 +561,27 @@ impl<'a> Compiler<'a> {
                 (ast::Pat::Rest(_), ast::TsType::TsArrayType(of)) => {
                     pairs.extend(args.iter().skip(i).map(|a| (if a.spread.is_some() { t } else { &*of.elem_type }, a)));
                 }
+                // `...args: A`: all of them are the tuple `A`.
+                (ast::Pat::Rest(_), ast::TsType::TsTypeRef(r)) if matches!(&r.type_name, ast::TsEntityName::Ident(n) if tps.iter().any(|p| *p == *n.sym)) => {
+                    let ast::TsEntityName::Ident(n) = &r.type_name else { unreachable!() };
+                    if env.get(&*n.sym).is_none_or(|t| *t == Ty::Null) {
+                        gathered = Some((n.sym.to_string(), i, t));
+                    }
+                }
                 _ => pairs.extend(args.get(i).map(|a| (t, a))),
             }
         }
         let mut result = Ok(());
+        let mut late = None;
         for (t, a) in pairs.iter().filter(|(_, a)| !is_closure(a)) {
             if let Err(e) = self.infer_from(func, t, &a.expr, tps, env) {
-                result = Err(e);
-                break;
+                // It may need the types that the others give, as the function
+                // in `f(rows, [{ show: (v) => ... }])` does.
+                late.get_or_insert(e);
             }
+        }
+        if let Some(e) = late.filter(|_| !tps.iter().all(|p| env.contains_key(p))) {
+            result = Err(e);
         }
         if result.is_ok() {
             for (t, a) in pairs.iter().filter(|(_, a)| is_closure(a)) {
@@ -525,19 +597,10 @@ impl<'a> Compiler<'a> {
                 };
                 let hint = match of {
                     ast::TsType::TsFnOrConstructorType(ast::TsFnOrConstructorType::TsFnType(ft)) => {
-                        let params: R<Vec<Ty>> = ft
-                            .params
-                            .iter()
-                            .map(|q| match q {
-                                ast::TsFnParam::Ident(b) => match &b.type_ann {
-                                    Some(ta) => self.ty(&ta.type_ann),
-                                    None => self.err(b.span(), "a parameter needs a type"),
-                                },
-                                q => self.err(q.span(), "only plain parameters are supported yet"),
-                            })
-                            .collect();
-                        params.ok().map(|params| self.fn_type(Sig { params, ret: Ty::Void, rest: false, infer: false }))
+                        let params = self.ts_params(&ft.params);
+                        params.ok().map(|(params, rest)| self.fn_type(Sig { params, ret: Ty::Void, rest, infer: false }))
                     }
+                    ast::TsType::TsTypeRef(r) => self.alias_params(r).map(|(params, rest)| self.fn_type(Sig { params, ret: Ty::Void, rest, infer: false })),
                     _ => None,
                 };
                 self.type_env.borrow_mut().pop();
@@ -556,8 +619,36 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
+        if let (Some((name, i, t)), true) = (gathered.filter(|g| !env.contains_key(&g.0)), result.is_ok()) {
+            let given = args.get(i..).unwrap_or_default();
+            let ty = match given {
+                [one] if one.spread.is_some() => self.aside(func, &one.expr)?.0,
+                all => {
+                    let mut types = Vec::new();
+                    for a in all {
+                        types.push(self.aside(func, &a.expr)?.0);
+                    }
+                    self.tuple_of(swc_common::Spanned::span(t), &types)?
+                }
+            };
+            env.insert(name, ty);
+        }
         self.restore(snap);
         result
+    }
+
+    /// The parameters of `F<T>`, where `type F<T> = (x: T) => ...`, as far as
+    /// the type arguments are known.
+    fn alias_params(&self, r: &ast::TsTypeRef) -> Option<(Vec<Ty>, bool)> {
+        let ast::TsEntityName::Ident(i) = &r.type_name else { return None };
+        let alias = self.aliases.get(&*i.sym)?;
+        let ast::TsType::TsFnOrConstructorType(ast::TsFnOrConstructorType::TsFnType(ft)) = super::strip_ts(&alias.type_ann) else { return None };
+        let given = r.type_params.iter().flat_map(|g| &g.params).map(|t| self.ty(t).ok());
+        let env = Self::type_param_names(&alias.type_params).into_iter().zip(given).filter_map(|(n, t)| Some((n, t?))).collect();
+        self.type_env.borrow_mut().push(env);
+        let params = self.ts_params(&ft.params);
+        self.type_env.borrow_mut().pop();
+        params.ok()
     }
 
     /// In JavaScript a closure's parameter has the type of all that comes into
@@ -625,6 +716,12 @@ impl<'a> Compiler<'a> {
     /// Binds what `ts` (a parameter's declared type) says of the type
     /// parameters, given the argument's type `got`.
     fn unify(&self, ts: &ast::TsType, got: Ty, tps: &[String], env: &mut HashMap<String, Ty>) {
+        let got = if let Ty::Lit(_) = got { Ty::Str } else { got };
+        // A function with fields of its own, where a function is expected.
+        let got = match super::strip_ts(ts) {
+            ast::TsType::TsFnOrConstructorType(_) => self.call_type(got).unwrap_or(got),
+            _ => got,
+        };
         // An `any` where a function is expected gives anything, and a function
         // that may be missing gives what it gives.
         if let Ty::Union(u) = got {
@@ -645,6 +742,12 @@ impl<'a> Compiler<'a> {
             }
         }
         match (super::strip_ts(ts), got) {
+            // `Tree<T>` of a `Tree<number> | undefined`.
+            (ast::TsType::TsTypeRef(ast::TsTypeRef { type_params: Some(_), type_name: ast::TsEntityName::Ident(i), .. }), Ty::Union(_))
+                if !self.aliases.contains_key(&*i.sym) && matches!(self.non_nullish(got), Ty::Obj(_) | Ty::Arr(_)) =>
+            {
+                self.unify(ts, self.non_nullish(got), tps, env)
+            }
             (ast::TsType::TsTypeRef(r), got) => {
                 if let ast::TsEntityName::Ident(i) = &r.type_name {
                     if r.type_params.is_none() && tps.iter().any(|p| *p == *i.sym) {
@@ -702,7 +805,7 @@ impl<'a> Compiler<'a> {
             }
             // `A<T> | B<T> | T | null`: each member for what it can be.
             (ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u)), got)
-                if matches!(got, Ty::Union(_)) || u.types.iter().filter(|t| generic_name(t).is_some()).count() > 1 =>
+                if matches!(got, Ty::Union(_)) || u.types.iter().filter(|t| generic_name(t).is_some() || matches!(super::strip_ts(t), ast::TsType::TsTypeLit(_))).count() > 1 =>
             {
                 use ast::TsKeywordTypeKind as K;
                 let mut left = if let Ty::Union(m) = got { self.members(m) } else { vec![got] };
@@ -718,6 +821,7 @@ impl<'a> Compiler<'a> {
                                 | (K::TsBooleanKeyword, Ty::Bool)
                         ),
                         ast::TsType::TsArrayType(_) => matches!(m, Ty::Arr(_)),
+                        ast::TsType::TsTypeLit(l) => matches!(m, Ty::Obj(c) if self.like(&l.members, *c)),
                         t => matches!((generic_name(t), m), (Some(n), Ty::Obj(c)) if matches!(&self.classes[*c].generic, Some((g, _)) if *g == *n)),
                     };
                     if let Some(i) = left.iter().position(takes) {
@@ -749,6 +853,18 @@ impl<'a> Compiler<'a> {
             }
             (ast::TsType::TsFnOrConstructorType(ast::TsFnOrConstructorType::TsFnType(ft)), Ty::Fn(g)) => {
                 let sig = self.sig_of(g);
+                // `(...args: A) => R`: `A` is the tuple of all.
+                if let Some((ast::TsFnParam::Rest(r), before)) = ft.params.split_last() {
+                    let left = sig.params.get(before.len()..).unwrap_or_default();
+                    let all = match left {
+                        [one] if sig.rest => Ok(*one),
+                        _ if sig.rest => Err(String::new()),
+                        all => self.tuple_of(r.span, all),
+                    };
+                    if let (Some(ta), Ok(all)) = (&r.type_ann, all) {
+                        self.unify(&ta.type_ann, all, tps, env);
+                    }
+                }
                 for (q, t) in ft.params.iter().zip(&sig.params) {
                     if let ast::TsFnParam::Ident(b) = q {
                         if let Some(ta) = &b.type_ann {
@@ -788,6 +904,16 @@ impl<'a> Compiler<'a> {
             }
             c = self.classes[k].parent;
         }
+    }
+
+    /// Whether class `c` has all these fields, with the same literals.
+    fn like(&self, members: &[ast::TsTypeElement], c: usize) -> bool {
+        members.iter().all(|m| {
+            let ast::TsTypeElement::TsPropertySignature(p) = m else { return true };
+            let (ast::Expr::Ident(k), Some(t)) = (&*p.key, &p.type_ann) else { return true };
+            let literals = self.literals(&t.type_ann, 0);
+            self.field(c, &k.sym).is_some() && (literals.is_empty() || self.classes[c].literals.get(&*k.sym).is_none_or(|l| *l == literals))
+        })
     }
 
     /// The fields and methods of an object type, for a `got` that has them.

@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use swc_common::{Span, Spanned};
+use swc_common::{EqIgnoreSpan, Span, Spanned};
 use swc_ecma_ast as ast;
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
@@ -136,6 +136,47 @@ pub(super) fn reflect(e: &mut ast::Expr) {
 }
 
 /// The type that an initializer shows by itself.
+fn shown_binary(b: &ast::BinExpr) -> Option<ast::TsType> {
+    use ast::{BinaryOp as B, TsKeywordTypeKind as K};
+    let is = |e: &ast::Expr, kind: K| matches!(shown_type(e), Some(ast::TsType::TsKeywordType(k)) if k.kind == kind);
+    let (l, r) = (&*b.left, &*b.right);
+    let kind = match b.op {
+        B::Lt | B::LtEq | B::Gt | B::GtEq | B::EqEq | B::EqEqEq | B::NotEq | B::NotEqEq | B::In | B::InstanceOf => K::TsBooleanKeyword,
+        B::Add if is(l, K::TsStringKeyword) || is(r, K::TsStringKeyword) => K::TsStringKeyword,
+        B::Add if is(l, K::TsNumberKeyword) && is(r, K::TsNumberKeyword) => K::TsNumberKeyword,
+        // The other is no bigint then.
+        B::Sub | B::Mul | B::Div | B::Mod | B::Exp | B::BitAnd | B::BitOr | B::BitXor | B::LShift | B::RShift | B::ZeroFillRShift
+            if is(l, K::TsNumberKeyword) || is(r, K::TsNumberKeyword) =>
+        {
+            K::TsNumberKeyword
+        }
+        B::LogicalOr | B::LogicalAnd | B::NullishCoalescing => return shown_type(l).filter(|t| shown_type(r).is_some_and(|u| u.eq_ignore_span(t))),
+        _ => return None,
+    };
+    Some(keyword(kind, b.span))
+}
+
+/// The type of what a call of a function of the language gives, by its name.
+fn shown_call(c: &ast::CallExpr) -> Option<ast::TsKeywordTypeKind> {
+    use ast::TsKeywordTypeKind as K;
+    let ast::Callee::Expr(f) = &c.callee else { return None };
+    match &**f {
+        ast::Expr::Ident(i) => match &*i.sym {
+            "Number" | "parseInt" | "parseFloat" => Some(K::TsNumberKeyword),
+            "String" => Some(K::TsStringKeyword),
+            "Boolean" => Some(K::TsBooleanKeyword),
+            _ => None,
+        },
+        ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) => match (&**obj, &*p.sym) {
+            (ast::Expr::Ident(o), _) if &*o.sym == "Math" => Some(K::TsNumberKeyword),
+            (ast::Expr::Ident(o), "now") if matches!(&*o.sym, "Date" | "performance") => Some(K::TsNumberKeyword),
+            (_, "toUpperCase" | "toLowerCase" | "toFixed") => Some(K::TsStringKeyword),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 pub(super) fn shown_type(e: &ast::Expr) -> Option<ast::TsType> {
     use ast::TsKeywordTypeKind as K;
     let span = e.span();
@@ -149,6 +190,10 @@ pub(super) fn shown_type(e: &ast::Expr) -> Option<ast::TsType> {
             _ => None,
         },
         ast::Expr::Paren(p) => shown_type(&p.expr),
+        ast::Expr::Bin(b) => shown_binary(b),
+        ast::Expr::Cond(c) => shown_type(&c.cons).filter(|t| shown_type(&c.alt).is_some_and(|u| u.eq_ignore_span(t))),
+        ast::Expr::Member(m) if matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "length") => Some(keyword(K::TsNumberKeyword, span)),
+        ast::Expr::Call(c) if shown_call(c).is_some() => shown_call(c).map(|k| keyword(k, span)),
         // `NodeJS.Timeout`.
         ast::Expr::Call(c) => {
             let ast::Callee::Expr(f) = &c.callee else { return None };
@@ -168,10 +213,13 @@ pub(super) fn shown_type(e: &ast::Expr) -> Option<ast::TsType> {
                 type_params: n.type_args.clone(),
             }))
         }
-        ast::Expr::Arrow(a) => {
-            let ret = a.return_type.as_ref()?;
-            fn_type(a.params.iter(), &ret.type_ann, span)
-        }
+        ast::Expr::Arrow(a) => match (&a.return_type, &*a.body) {
+            (Some(ret), _) => fn_type(a.params.iter(), &ret.type_ann, span),
+            (None, ast::ArrowFunctionBody::FunctionBody(b)) if !a.is_async && !a.is_generator && !returns_value(&b.stmts) => {
+                fn_type(a.params.iter(), &keyword(K::TsVoidKeyword, span), span)
+            }
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -182,6 +230,16 @@ pub(super) fn fn_type<'p>(params: impl Iterator<Item = &'p ast::Pat>, ret: &ast:
         .map(|p| match p {
             ast::Pat::Ident(b) if b.type_ann.is_some() => Some(ast::TsFnParam::Ident(b.clone())),
             ast::Pat::Rest(r) if r.type_ann.is_some() => Some(ast::TsFnParam::Rest(r.clone())),
+            // One with a default can be left out.
+            ast::Pat::Assign(a) => match &*a.left {
+                ast::Pat::Ident(b) => {
+                    let mut b = b.clone();
+                    b.type_ann = b.type_ann.or_else(|| shown_type(&a.right).map(ann));
+                    b.id.optional = true;
+                    b.type_ann.is_some().then_some(ast::TsFnParam::Ident(b))
+                }
+                _ => None,
+            },
             _ => None,
         })
         .collect();
@@ -368,6 +426,10 @@ impl File {
             _ => return None,
         };
         let t = slot.take().or_else(|| default.as_ref().and_then(shown_type).map(ann));
+        // A function as the default gets the types of its parameters from it.
+        if let (Some(ast::Expr::Arrow(_) | ast::Expr::Fn(_)), ast::Pat::Ident(b)) = (&default, &mut pat) {
+            b.type_ann = t.clone();
+        }
         let temp = self.temp();
         let mut id = name(&temp, span);
         id.optional = default.is_some();
@@ -592,6 +654,7 @@ impl VisitMut for File {
     fn visit_mut_module(&mut self, m: &mut ast::Module) {
         let mut queries = super::queries::Queries::new(m);
         m.visit_mut_with(&mut queries);
+        queries.annotate(m);
         super::cycles::rewrite(m);
         m.visit_mut_with(&mut super::private::Private::default());
         m.visit_with(&mut self.never);
@@ -1095,6 +1158,8 @@ pub(super) struct Program {
     accessors: HashSet<String>,
     /// Enums' members and their values.
     enums: HashMap<String, Vec<(String, ast::Expr)>>,
+    /// The enums that are used as objects.
+    enum_objects: HashSet<String>,
     /// The class whose static members are being visited.
     this: Option<String>,
     /// How many patterns there are.
@@ -1180,6 +1245,51 @@ impl Program {
         }
         m.body = body;
         m.visit_mut_children_with(self);
+        let mut used: Vec<String> = self.enum_objects.drain().collect();
+        used.sort();
+        let objects: Vec<ast::ModuleItem> = used.iter().map(|n| ast::ModuleItem::Stmt(self.enum_object(n))).collect();
+        let at = m.body.iter().take_while(|i| i.is_module_decl()).count();
+        m.body.splice(at..at, objects);
+    }
+
+    /// `const E%enum: Record<string, ...> = { A: 0, "0": "A", ... }`
+    fn enum_object(&self, name: &str) -> ast::Stmt {
+        use ast::TsKeywordTypeKind as K;
+        let (span, members) = (swc_common::DUMMY_SP, &self.enums[name]);
+        let keyword = |kind| Box::new(ast::TsType::TsKeywordType(ast::TsKeywordType { span, kind }));
+        let refer = |n: &str, params: Vec<Box<ast::TsType>>| {
+            let type_params = (!params.is_empty()).then(|| Box::new(ast::TsTypeParamInstantiation { span, params }));
+            Box::new(ast::TsType::TsTypeRef(ast::TsTypeRef { span, type_name: ast::TsEntityName::Ident(ast::Ident::new_no_ctxt(n.into(), span)), type_params }))
+        };
+        let str = |s: &str| ast::Expr::Lit(ast::Lit::Str(ast::Str { span, value: s.into(), raw: None }));
+        let mut props: Vec<(String, ast::Expr)> = Vec::new();
+        for (n, v) in members {
+            props.push((n.clone(), v.clone()));
+            if let ast::Expr::Lit(ast::Lit::Num(x)) = v {
+                let key = x.value.to_string();
+                props.retain(|(k, _)| *k != key);
+                props.push((key, str(n)));
+            }
+        }
+        let numbers = props.len() > members.len();
+        // Those that are an index come first, in order.
+        let index = |k: &str| k.parse::<u32>().ok().filter(|n| n.to_string() == k);
+        props.sort_by_key(|(k, _)| index(k).map_or((1, 0), |n| (0, n)));
+        let value = if numbers {
+            let types = vec![keyword(K::TsStringKeyword), keyword(K::TsNumberKeyword)];
+            Box::new(ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(ast::TsUnionType { span, types })))
+        } else {
+            refer(name, Vec::new())
+        };
+        let type_ann = Some(Box::new(ast::TsTypeAnn { span, type_ann: refer("Record", vec![keyword(K::TsStringKeyword), value]) }));
+        let props = props.into_iter().map(|(k, v)| {
+            let key = ast::PropName::Str(ast::Str { span, value: k.into(), raw: None });
+            ast::PropOrSpread::Prop(Box::new(ast::Prop::KeyValue(ast::KeyValueProp { key, value: Box::new(v) })))
+        });
+        let init = Some(Box::new(ast::Expr::Object(ast::ObjectLit { span, props: props.collect() })));
+        let id = ast::Ident::new_no_ctxt(format!("{name}%enum").into(), span);
+        let d = ast::VarDeclarator { span, name: ast::Pat::Ident(ast::BindingIdent { id, type_ann }), init, definite: false };
+        ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span, kind: ast::VarDeclKind::Const, decls: vec![d], ..Default::default() })))
     }
 
     fn fail(&mut self, span: Span, why: &str) {
@@ -1494,8 +1604,10 @@ impl VisitMut for Program {
                         }
                     }
                     ast::MemberProp::Computed(c) => {
-                        // `E[value]`: the member's name.
-                        if let Some(v) = self.enums.get(&class).cloned() {
+                        // `E[value]`: the member's name. One without numbers
+                        // has only its members.
+                        let numbers = |v: &&Vec<(String, ast::Expr)>| v.iter().any(|(_, v)| matches!(v, ast::Expr::Lit(ast::Lit::Num(_))));
+                        if let Some(v) = self.enums.get(&class).filter(numbers).cloned() {
                             let span = m.span;
                             let str = |s: &str| ast::Expr::Lit(ast::Lit::Str(ast::Str { span, value: s.into(), raw: None }));
                             let mut value = (*c.expr).clone();
@@ -1513,6 +1625,14 @@ impl VisitMut for Program {
                     _ => {}
                 }
             }
+        }
+        // `E` itself: an object of its members.
+        if let ast::Expr::Ident(i) = e {
+            if self.enums.contains_key(&*i.sym) {
+                self.enum_objects.insert(i.sym.to_string());
+                *e = ident(&format!("{}%enum", i.sym), i.span);
+            }
+            return;
         }
         e.visit_mut_children_with(self);
     }
