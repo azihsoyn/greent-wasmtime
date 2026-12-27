@@ -1279,6 +1279,10 @@ impl<'a> Compiler<'a> {
             return Ok(());
         }
         if self.loose_arrays(func) && want != Ty::Void && got != Ty::Void && !self.assignable(want, got) {
+            if self.is_unknown(want) && self.is_unknown(got) {
+                // One of them is without `null` or `undefined`, after a test.
+                return Ok(());
+            }
             // JavaScript finds out as it runs.
             let unknown = self.unknown();
             self.coerce(func, span, unknown, got)?;

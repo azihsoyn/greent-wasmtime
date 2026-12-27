@@ -353,6 +353,8 @@ fn call(f: &str, args: Vec<ast::Expr>, span: Span) -> ast::Expr {
 }
 
 impl VisitMut for Values {
+    /// Its key is an expression, but not a value.
+    fn visit_mut_ts_property_signature(&mut self, _: &mut ast::TsPropertySignature) {}
     fn visit_mut_class(&mut self, c: &mut ast::Class) {
         c.super_class.iter_mut().for_each(|e| self.named(e));
         c.body.visit_mut_with(self);
@@ -594,7 +596,7 @@ pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> Stri
         numbers.push((shown(name), length + FIRST * (n + 1)));
         if line.is_empty() {
             // It is shown as a function.
-            let _ = writeln!(member, "case {n}: if (key === \"%extends\") return \"%\"; break;");
+            let _ = writeln!(member, "case {n}: switch (key) {{ case \"%extends\": return \"%\";{} }} break;", super::globals::members(name, files));
             continue;
         }
         let from = line.get(1).map(|c| c.ident.sym.to_string()).or(foreign);

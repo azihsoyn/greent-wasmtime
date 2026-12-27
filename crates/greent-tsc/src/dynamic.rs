@@ -757,6 +757,7 @@ impl<'a> Compiler<'a> {
         let (mut without, mut values) = (Vec::new(), Vec::new());
         // The classes with a table for the names that they do not have.
         let mut tables = Vec::new();
+        let (mut held, builtin) = (Vec::new(), !name.starts_with("__") && self.decls.contains_key(&format!("__any_{name}")));
         for c in 0..self.classes.len() {
             // It has no instances of its own.
             if self.classes[c].name == "__Typed" {
@@ -779,6 +780,10 @@ impl<'a> Compiler<'a> {
                 },
                 // A function in a property of an object literal.
                 (None, None) if matches!(self.field(c, name), Some((_, Ty::Fn(_)))) => has.push((c, name.into())),
+                // One of any type can hold a function. The library has a
+                // method with this name, which is for other values.
+                (None, None) if builtin && !in_table && !super::infer::OF_ALL.contains(&name) && self.record_value(Ty::Obj(c)).is_some_and(|v| self.is_unknown(v)) => held.push(c),
+                (None, None) if builtin && matches!(self.field(c, name), Some((_, t)) if self.is_unknown(t)) => held.push(c),
                 _ => {}
             }
         }
@@ -790,12 +795,12 @@ impl<'a> Compiler<'a> {
             let get = if name == "get.name" { "call $v_fname" } else { "call $v_flength\nf64.convert_i32_s\nstruct.new $Num" };
             func.emit(&format!("local.get $p_x\ncall $is_fn\nif\nlocal.get $p_x\n{get}\nreturn\nend"));
         }
-        if !has.is_empty() || !fields.is_empty() || !without.is_empty() || !values.is_empty() || !accessors.is_empty() || !tables.is_empty() {
+        if !has.is_empty() || !fields.is_empty() || !without.is_empty() || !values.is_empty() || !accessors.is_empty() || !tables.is_empty() || !held.is_empty() {
             // The classes that have it come first: `$o_id` has to go through
             // all, or ask the runtime.
             const MOST: usize = 8;
             let with = has.iter().map(|h| h.0).chain(fields.iter().map(|f| f.0)).chain(accessors.iter().map(|a| a.0));
-            let with = with.chain(values.iter().map(|v| v.0)).chain(tables.iter().map(|t| t.0)).chain(without.iter().copied());
+            let with = with.chain(values.iter().map(|v| v.0)).chain(tables.iter().map(|t| t.0)).chain(without.iter().copied()).chain(held.iter().copied());
             let mut with: Vec<usize> = with.filter(|&c| self.classes.iter().all(|k| k.parent != Some(c))).collect();
             self.likely_first(&mut with);
             func.emit("block $known (result i32)");
@@ -884,6 +889,16 @@ impl<'a> Compiler<'a> {
                 func.scopes.pop();
                 func.emit("end");
             }
+            for c in held {
+                func.emit(&format!("local.get $id\ni32.const {c}\ni32.eq\nif"));
+                func.scopes.push(Default::default());
+                self.piece_list(&mut func, 0)?;
+                let key = ast::Expr::Lit(ast::Lit::Str(ast::Str { span: DUMMY_SP, value: name.into(), raw: None }));
+                let ty = self.call(&mut func, &call(ident("__otherMethod"), vec![arg(ident("%x")), arg(key), arg(ident("%a"))]))?;
+                self.piece_return(&mut func, ty)?;
+                func.scopes.pop();
+                func.emit("end");
+            }
             for (c, p) in values {
                 func.emit(&format!("local.get $id\ni32.const {c}\ni32.eq\nif\nlocal.get $p_x\nref.cast (ref ${})", self.cname(c)));
                 let ty = self.method_value(&mut func, DUMMY_SP, c, p)?;
@@ -923,6 +938,13 @@ impl<'a> Compiler<'a> {
         let text = |s: &str| arg(ast::Expr::Lit(ast::Lit::Str(ast::Str { span: DUMMY_SP, value: s.into(), raw: None })));
         let library = format!("__any_{name}");
         self.piece_list(&mut func, 0)?;
+        if self.decls.contains_key(&library) && !name.starts_with("__") && !matches!(name, "call" | "apply" | "bind" | "toString" | "valueOf") && self.top_vars.contains_key("__class0") {
+            // A static method of a class that is a value.
+            func.emit("local.get $p_x\ncall $is_fn\nif");
+            let ty = self.call(&mut func, &call(ident("__otherMethod"), vec![arg(ident("%x")), text(name), arg(ident("%a"))]))?;
+            self.piece_return(&mut func, ty)?;
+            func.emit("end");
+        }
         let last = if let Some(p) = name.strip_prefix("get.") {
             call(ident("__property"), vec![arg(ident("%x")), text(p)])
         } else if let Some(p) = name.strip_prefix("set.") {

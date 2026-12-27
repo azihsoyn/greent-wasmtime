@@ -587,7 +587,7 @@ impl Joiner<'_> {
     /// Adds the types to the files of JavaScript, and simplifies them as
     /// `parse` does the others.
     fn typed(&self, scripts: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<String>>, renamed: &[(String, String)]) -> R<(bool, bool, bool, bool, Vec<(String, String)>)> {
-        if let Some(text) = super::globals::rewrite(scripts) {
+        if let Some(text) = super::globals::rewrite(scripts, outside) {
             let module = self.parse("globals.js", text)?;
             let stmts = module.body.into_iter().filter_map(|i| if let ast::ModuleItem::Stmt(s) = i { Some(s) } else { None });
             scripts[0].splice(0..0, stmts);
