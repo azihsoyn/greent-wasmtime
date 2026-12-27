@@ -666,6 +666,31 @@ fn node_modules_match_node() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `node:timers/promises`, `node:querystring` and `parseArgs` of `node:util`.
+#[test]
+fn more_node_modules_match_node() {
+    run("node/modules");
+}
+
+/// Streams of files, `node:readline` and `process.stdin`.
+#[test]
+fn input_matches_node() {
+    use std::io::Write;
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tsc/node/input.ts");
+    let dir = std::env::temp_dir().join(format!("greent-node-input-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut greent = Command::new(env!("CARGO_BIN_EXE_greent"));
+    greent.current_dir(&dir).args(["--dir", "."]).arg(&file);
+    greent.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let mut child = greent.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(b"Ann\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let want = std::fs::read_to_string(file.with_extension("out")).unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), want);
+}
+
 /// `Date`, with UTC as the local time.
 #[test]
 fn date_matches_node() {

@@ -1,0 +1,44 @@
+a 3 undefined null
+tick
+tick
+tick
+AbortError The operation was aborted ABORT_ERR
+x [ 1, 2 ]
+[Object: null prototype] {
+  a: [ '1', '2' ],
+  b: 'x y',
+  c: '',
+  d: 'p q',
+  e: '%zz'
+} NaN 1
+a=1&a=x%20y&b=true&c=%C3%A9&d= a%26b
+ERR_PARSE_ARGS_INVALID_OPTION_VALUE Option '-n' argument is ambiguous.
+Did you forget to specify the option argument for '-n'?
+To specify an option argument starting with a dash use '--name=-XYZ' or '-n-XYZ'.
+ERR_PARSE_ARGS_INVALID_OPTION_VALUE Option '--name' argument is ambiguous.
+Did you forget to specify the option argument for '--name'?
+To specify an option argument starting with a dash use '--name=-XYZ'.
+ERR_PARSE_ARGS_UNKNOWN_OPTION Unknown option '--zz'
+ERR_PARSE_ARGS_UNKNOWN_OPTION Unknown option '-z'
+ERR_PARSE_ARGS_INVALID_OPTION_VALUE Option '-n, --name <value>' argument missing
+ERR_PARSE_ARGS_INVALID_OPTION_VALUE Option '-l, --loud' does not take an argument
+ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL Unexpected argument 'p'. This command does not take positional arguments
+ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL Unexpected argument 'q'. This command does not take positional arguments
+[Object: null prototype] { name: '=3' } []
+ERR_PARSE_ARGS_UNKNOWN_OPTION Unknown option '--no-loud'
+ERR_PARSE_ARGS_INVALID_OPTION_VALUE Option '-n' argument is ambiguous.
+Did you forget to specify the option argument for '-n'?
+To specify an option argument starting with a dash use '--name=-XYZ' or '-n-XYZ'.
+ERR_PARSE_ARGS_INVALID_OPTION_VALUE Option '--name' argument is ambiguous.
+Did you forget to specify the option argument for '--name'?
+To specify an option argument starting with a dash use '--name=-XYZ'.
+ERR_PARSE_ARGS_UNKNOWN_OPTION Unknown option '--zz'. To specify a positional argument starting with a '-', place it at the end of the command after '--', as in '-- "--zz"
+ERR_PARSE_ARGS_UNKNOWN_OPTION Unknown option '-z'. To specify a positional argument starting with a '-', place it at the end of the command after '--', as in '-- "-z"
+ERR_PARSE_ARGS_INVALID_OPTION_VALUE Option '-n, --name <value>' argument missing
+ERR_PARSE_ARGS_INVALID_OPTION_VALUE Option '-l, --loud' does not take an argument
+[Object: null prototype] {} [ 'p' ]
+[Object: null prototype] { loud: true, name: '5' } [ 'q' ]
+[Object: null prototype] { name: '=3' } []
+ERR_PARSE_ARGS_UNKNOWN_OPTION Unknown option '--no-loud'. To specify a positional argument starting with a '-', place it at the end of the command after '--', as in '-- "--no-loud"
+[ 'a', 'b' ] 81 false [ 'p' ]
+red green

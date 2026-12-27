@@ -520,9 +520,20 @@ impl<'a> Compiler<'a> {
                     self.type_env.borrow_mut().push(tps.iter().cloned().zip(args.iter().copied()).collect());
                     let ty = self.ty(default);
                     self.type_env.borrow_mut().pop();
-                    args.push(ty?);
+                    let ty = ty?;
+                    // `sleep(1, null)` for `sleep<T = void>(ms: number, v?: T)`
+                    let null = env.get(p) == Some(&Ty::Null) && !self.assignable(ty, Ty::Null) && !name.starts_with("__");
+                    args.push(if null { self.unknown() } else { ty });
                 }
                 Some(t) => args.push(*t),
+            }
+        }
+        // `nap<void>(1)` of `nap<T>(ms: number, v?: T)`: `v` is a value.
+        if !self.in_javascript && !name.starts_with("__") {
+            for (p, t) in tps.iter().zip(&mut args) {
+                if *t == Ty::Void && f.params.iter().any(|q| matches!(&q.pat, ast::Pat::Ident(b) if b.type_ann.as_ref().and_then(|t| super::generics::bare_name(&t.type_ann)) == Some(p))) {
+                    *t = Ty::Undef;
+                }
             }
         }
         Ok(args)

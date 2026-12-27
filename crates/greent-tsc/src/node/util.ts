@@ -38,3 +38,79 @@ export function deprecate(f: any, message: string, code?: string): any {
     return f(...args);
   };
 }
+
+export function stripVTControlCharacters(s: string): string {
+  return s.replace(/[\u001B\u009B][[\]()#;?]*(?:(?:(?:(?:;[-a-zA-Z\d\/\#&.:=?%@~_]+)*|[a-zA-Z\d]+(?:;[-a-zA-Z\d\/\#&.:=?%@~_]*)*)?(?:\u0007|\u001B\u005C|\u009C))|(?:(?:\d{1,4}(?:;\d{0,4})*)?[\dA-PR-TZcf-nq-uy=><~]))/g, "");
+}
+
+type Option = { type: "string" | "boolean"; short?: string; multiple?: boolean; default?: string | boolean | string[] | boolean[] };
+type Config = { args?: string[]; options?: unknown; strict?: boolean; allowPositionals?: boolean; allowNegative?: boolean };
+type Value = string | boolean | (string | boolean)[] | undefined;
+class ParseError extends TypeError {
+  code: string;
+  constructor(message: string, code: string) { super(message); this.code = code; }
+}
+
+export function parseArgs(config: Config = {}): { values: Record<string, any>; positionals: string[] } {
+  const options = (config.options ?? {}) as Record<string, Option>, strict = config.strict ?? true, free = config.allowPositionals ?? !strict;
+  const args = config.args ?? process.argv.slice(2);
+  const values: Record<string, any> = Object.create(null), positionals: string[] = [];
+  const shorts = new Map<string, string>();
+  for (const [name, o] of Object.entries(options)) if (o.short !== undefined) shorts.set(o.short, name);
+  const store = (name: string, shown: string, v: string | undefined): void => {
+    let known = options[name], to = name, value: string | boolean = v ?? true;
+    if (known === undefined && config.allowNegative === true && v === undefined && name.startsWith("no-")) {
+      const other = options[name.slice(3)];
+      if (other !== undefined && other.type === "boolean") { known = other; to = name.slice(3); value = false; }
+    }
+    if (strict) {
+      if (known === undefined) {
+        const hint = free ? ". To specify a positional argument starting with a '-', place it at the end of the command after '--', as in '-- " + JSON.stringify(shown) : "";
+        throw new ParseError("Unknown option '" + shown + "'" + hint, "ERR_PARSE_ARGS_UNKNOWN_OPTION");
+      }
+      const both = (known.short !== undefined ? "-" + known.short + ", " : "") + "--" + to;
+      if (known.type === "string" && v === undefined) throw new ParseError("Option '" + both + " <value>' argument missing", "ERR_PARSE_ARGS_INVALID_OPTION_VALUE");
+      if (known.type === "boolean" && v !== undefined) throw new ParseError("Option '" + both + "' does not take an argument", "ERR_PARSE_ARGS_INVALID_OPTION_VALUE");
+    }
+    if (known !== undefined && known.multiple === true) {
+      const old = values[to];
+      if (Array.isArray(old)) old.push(value);
+      else values[to] = [value];
+    } else values[to] = value;
+  };
+  const text = (name: string): boolean => options[name]?.type === "string";
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--") {
+      for (const rest of args.slice(i + 1)) positionals.push(rest);
+      break;
+    }
+    if (a.startsWith("--")) {
+      const at = a.indexOf("=");
+      if (at > 2) store(a.slice(2, at), a.slice(0, at), a.slice(at + 1));
+      else if (text(a.slice(2)) && i + 1 < args.length) store(a.slice(2), a, strict ? following(args[++i], a, a.slice(2)) : args[++i]);
+      else store(a.slice(2), a, undefined);
+    } else if (a.length > 1 && a.startsWith("-")) {
+      for (let k = 1; k < a.length; k++) {
+        const name = shorts.get(a[k]) ?? a[k];
+        if (!text(name)) { store(name, "-" + a[k], undefined); continue; }
+        if (k + 1 < a.length) store(name, "-" + a[k], a.slice(k + 1));
+        else store(name, "-" + a[k], i + 1 >= args.length ? undefined : strict ? following(args[++i], "-" + a[k], name) : args[++i]);
+        break;
+      }
+    } else {
+      if (!free) throw new ParseError("Unexpected argument '" + a + "'. This command does not take positional arguments", "ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL");
+      positionals.push(a);
+    }
+  }
+  if (strict && !free && positionals.length > 0) throw new ParseError("Unexpected argument '" + positionals[0] + "'. This command does not take positional arguments", "ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL");
+  for (const [name, o] of Object.entries(options)) if (o.default !== undefined && values[name] === undefined) values[name] = o.default as Value;
+  return { values, positionals };
+}
+function following(value: string, shown: string, name: string): string {
+  if (value.length > 1 && value.startsWith("-")) {
+    const use = shown.startsWith("--") ? "'" + shown + "=-XYZ'" : "'--" + name + "=-XYZ' or '" + shown + "-XYZ'";
+    throw new ParseError("Option '" + shown + "' argument is ambiguous.\nDid you forget to specify the option argument for '" + shown + "'?\nTo specify an option argument starting with a dash use " + use + ".", "ERR_PARSE_ARGS_INVALID_OPTION_VALUE");
+  }
+  return value;
+}
