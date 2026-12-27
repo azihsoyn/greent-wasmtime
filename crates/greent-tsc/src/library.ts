@@ -4779,6 +4779,9 @@ class __Pattern {
   nameOf: number[] = [];
   // Characters below 256 that a match can start with, if that is known.
   first: __I32 | null = null;
+  // A character that is in every match, or -1.
+  must: number = -1;
+  deep: number = 0;
   ignoreCase: boolean;
   multiline: boolean;
   dotAll: boolean;
@@ -4854,8 +4857,11 @@ class __Pattern {
   }
 
   either(): number[] {
+    this.deep++;
     const all = [this.sequence()];
     while (this.eat("|")) all.push(this.sequence());
+    this.deep--;
+    if (this.deep === 0 && all.length > 1) this.must = -1;
     let out = all[all.length - 1];
     for (let i = all.length - 2; i >= 0; i--) {
       const a = all[i];
@@ -4869,10 +4875,20 @@ class __Pattern {
       const from = this.groups;
       let part = this.term();
       part = this.repeated(part, from);
+      if (this.deep === 1) this.needs(part);
       if (this.back) out = part.concat(out);
       else for (const x of part) out.push(x);
     }
     return out;
+  }
+  // Remembers a character that `part`, which every match has, starts with.
+  // One that is no letter, digit or space is rarer in most texts.
+  needs(part: number[]): void {
+    if (part.length < 2) return;
+    const i = part[0] === 8 ? 2 : part[0] === 18 && part[1] > 0 ? 4 : 0;
+    if (part.length < i + 2 || part[i] !== 1) return;
+    const c = part[i + 1], old = this.must;
+    if (old < 0 || !__common(c) || __common(old)) this.must = c;
   }
   digits(): number {
     const from = this.at;
@@ -5174,7 +5190,9 @@ class __Pattern {
       }
       if (op === 8) pc += 2;
       else if (op === 9) pc += 3;
-      else if (op === 12) pc += 1;
+      else if (op >= 10 && op <= 13) pc += 1;
+      else if (op === 16) pc += code[pc + 2];
+      else if (op === 17) pc += 2;
       else if (op === 5) { if (code[pc + 1] < 0) return false; pc += code[pc + 1]; }
       else if (op === 6 || op === 7) {
         if (!this.starts(pc + 2, bits, depth + 1)) return false;
@@ -5190,8 +5208,9 @@ class __Pattern {
   // Looks for a match in `s` from `from`, or only there. The groups are in
   // `caps` then.
   find(s: string, from: number, only: boolean): boolean {
-    const u = __units(s), n = s.length | 0, caps = this.caps, slots = this.slots | 0, first = this.first;
-    let i = from | 0;
+    const u = __units(s), n = s.length | 0, caps = this.caps, slots = this.slots | 0, first = this.first, must = this.must | 0;
+    // Where `must` is next, once it has been looked for.
+    let i = from | 0, next = -1;
     // One that starts with `^` matches only there.
     if (!this.multiline && this.code[0] === 10) only = true;
     // A run that finds nothing leaves the groups as they were.
@@ -5204,6 +5223,11 @@ class __Pattern {
           i = (i + 1) | 0;
         }
         if (i >= n) return false;
+      }
+      if (must >= 0 && next < i && !only) {
+        next = i;
+        while (next < n && (u[next] & 0xffff) !== must) next = (next + 1) | 0;
+        if (next >= n) return false;
       }
       this.sp = 0;
       const end = this.run(u, n, 0, i);
@@ -5466,6 +5490,10 @@ class __Pattern {
     for (let i = ((this.sp | 0) - 3) | 0; i >= mark; i = (i - 3) | 0) if (stack[i] < 0) caps[(-1 - stack[i]) | 0] = stack[(i + 1) | 0];
     this.sp = mark | 0;
   }
+}
+
+function __common(c: number): boolean {
+  return c === 32 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
 }
 
 // The other case of the characters that `i` treats as one: ASCII, Latin-1,
