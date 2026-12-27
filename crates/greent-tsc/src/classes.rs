@@ -1472,8 +1472,14 @@ impl<'a> Compiler<'a> {
             }
             (Ty::Union(u), ast::MemberProp::Ident(p)) => match self.union_field(func, u, &p.sym) {
                 Some(ty) => Ok(ty),
+                None if self.loose_arrays(func) => self.any_member(func, m.span, &m.prop, obj),
                 None => self.err(m.span, format!("this property of {} is not supported yet", self.tn(obj))),
             },
+            // It has no such property.
+            (Ty::Str | Ty::Int | Ty::Num | Ty::Bool, ast::MemberProp::Ident(p)) if self.loose_arrays(func) && !super::by_name::has_method(&p.sym) => {
+                func.emit("drop\nglobal.get $undef");
+                Ok(Ty::Undef)
+            }
             (t, _) => self.err(
                 m.span,
                 format!("this property of {} is not supported yet", self.tn(t)),
@@ -1600,6 +1606,12 @@ local.set $x
         out
     }
 
+    /// Whether something of type `ty` can be one of several functions, or
+    /// something else, in JavaScript.
+    pub(super) fn either_fn(&self, func: &Func, ty: Ty) -> bool {
+        self.loose_arrays(func) && matches!(ty, Ty::Union(_))
+    }
+
     /// `obj.method(args)`.
     pub(super) fn method_call(
         &mut self,
@@ -1618,6 +1630,11 @@ local.set $x
             let ty = self.expr(func, &ast::Expr::Member(m.clone()))?;
             func.this_given = this;
             if self.is_unknown(ty) {
+                return self.any_call(func, c.span, &c.args);
+            }
+            if self.either_fn(func, ty) {
+                let unknown = self.unknown();
+                self.coerce(func, m.span, unknown, ty)?;
                 return self.any_call(func, c.span, &c.args);
             }
             let Ty::Fn(f) = ty else { return self.err(m.span, format!("{} cannot be called", self.tn(ty))) };
@@ -1734,6 +1751,11 @@ local.set $x
             if self.is_unknown(ty) {
                 return self.any_call(func, c.span, &c.args);
             }
+            if self.either_fn(func, ty) {
+                let unknown = self.unknown();
+                self.coerce(func, p.span, unknown, ty)?;
+                return self.any_call(func, c.span, &c.args);
+            }
             let Ty::Fn(f) = ty else { return self.err(p.span, format!("{} cannot be called", self.tn(ty))) };
             return self.call_closure(func, c.span, f, "", &c.args);
         }
@@ -1747,7 +1769,7 @@ local.set $x
             let key = self.member_path(func, m).map(|(k, _)| k);
             if self.open(cid) {
                 let ty = key.as_deref().and_then(|k| func.narrowed(k)).unwrap_or(ty);
-                if self.is_unknown(ty) {
+                if self.is_unknown(ty) || self.either_fn(func, ty) {
                     let unknown = self.unknown();
                     self.coerce(func, p.span, unknown, obj)?;
                     return self.any_method(func, c.span, &p.sym, &c.args);
@@ -1764,6 +1786,12 @@ local.set $x
             code = std::mem::replace(&mut func.code, before);
             if self.is_unknown(ty) {
                 func.code.push_str(&code);
+                return self.any_call(func, c.span, &c.args);
+            }
+            if self.either_fn(func, ty) {
+                func.code.push_str(&code);
+                let unknown = self.unknown();
+                self.coerce(func, p.span, unknown, ty)?;
                 return self.any_call(func, c.span, &c.args);
             }
             let Ty::Fn(f) = ty else {

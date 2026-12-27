@@ -46,6 +46,10 @@ mod compiled;
 mod counters;
 mod cycles;
 mod desugar;
+mod exports;
+mod lazy;
+mod makers;
+mod packages;
 mod exceptions;
 mod flow;
 mod function_props;
@@ -2335,7 +2339,7 @@ impl<'a> Compiler<'a> {
                     // Inside the function itself, the next compile knows.
                     let _ = self.infer_fn(&i.sym, f);
                 }
-                Ok(self.fn_value(func, &i.sym))
+                self.fn_value(func, &i.sym)
             }
             E::Arrow(_) | E::Fn(_) => self.closure(func, e, None),
             E::Ident(i) if func.binding(&i.sym).is_none() && self.is_absent(func, &i.sym) => {
@@ -3333,7 +3337,7 @@ impl<'a> Compiler<'a> {
                 func.code.push_str(&code);
                 return self.any_call(func, c.span, &c.args);
             }
-            if ty.nullish() && self.loose_arrays(func) {
+            if ty.nullish() && self.loose_arrays(func) || self.either_fn(func, ty) {
                 func.code.push_str(&code);
                 let unknown = self.unknown();
                 self.coerce(func, c.span, unknown, ty)?;

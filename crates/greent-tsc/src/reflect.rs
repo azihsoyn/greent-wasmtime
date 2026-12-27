@@ -60,6 +60,30 @@ impl Visit for Uses {
     }
 }
 
+/// `x === P.prototype` as `(x, false)`, in a program that has no prototypes as
+/// values.
+struct Never;
+
+impl VisitMut for Never {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        e.visit_mut_children_with(self);
+        let ast::Expr::Bin(b) = e else { return };
+        let equal = match b.op {
+            ast::BinaryOp::EqEqEq | ast::BinaryOp::EqEq => true,
+            ast::BinaryOp::NotEqEq | ast::BinaryOp::NotEq => false,
+            _ => return,
+        };
+        let x = match (is_prototype(&b.left), is_prototype(&b.right)) {
+            (true, false) => &b.right,
+            (false, true) => &b.left,
+            _ => return,
+        };
+        let span = b.span;
+        let known = Box::new(ast::Expr::Lit(ast::Lit::Bool(ast::Bool { span, value: !equal })));
+        *e = ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(ast::Expr::Seq(ast::SeqExpr { span, exprs: vec![x.clone(), known] })) });
+    }
+}
+
 struct Rewrite {
     creates: bool,
 }
@@ -270,6 +294,7 @@ pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>]) -> bool {
     let mut uses = Uses::default();
     files.iter().for_each(|f| f.visit_with(&mut uses));
     if !uses.any && !uses.creates {
+        files.iter_mut().for_each(|f| f.visit_mut_with(&mut Never));
         return false;
     }
     let mut r = Rewrite { creates: uses.creates };

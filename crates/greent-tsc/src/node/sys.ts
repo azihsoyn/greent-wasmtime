@@ -188,3 +188,31 @@ export class Place {
   }
 }
 export const PATH = BASE + 128;
+
+// The type of an open file, or 0: 2 is a character device, 3 a directory, 4 a
+// file.
+export function fileType(fd: number): number {
+  __enter();
+  try {
+    __room(32);
+    return __wasi_fd_fdstat_get(fd, BASE) === 0 ? __load8(BASE) : 0;
+  } finally {
+    __leave();
+  }
+}
+
+// `n` random bytes.
+export function randomInto(to: Uint8Array, from: number, n: number): void {
+  __enter();
+  try {
+    const most = 65536;
+    __room(most);
+    for (let done = 0; done < n; done += most) {
+      const size = Math.min(most, n - done);
+      __wasi_random_get(BASE, size);
+      for (let i = 0; i < size; i++) to[from + done + i] = __load8(BASE + i);
+    }
+  } finally {
+    __leave();
+  }
+}

@@ -267,6 +267,7 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     files.iter_mut().for_each(super::prototypes::classes);
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut super::prototypes::OnThis::default()));
     super::own_methods::rewrite(files);
+    super::makers::rewrite(files);
     super::lists::rewrite(files);
     let reflects = super::reflect::rewrite(files);
     super::mixins::forward(files);
@@ -279,12 +280,14 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     let mut plainer = Plainer { declared: super::undeclared::declared(files), own: own.0, extended: extended.0, this: super::this::take(files) };
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut plainer));
     let mut by_name = HashSet::new();
+    let mut new_fields = std::collections::BTreeSet::new();
     let infer = loop {
-        let i = infer::infer(files, outside, &by_name);
-        if i.stored_by_name.is_subset(&by_name) {
+        let i = infer::infer(files, outside, &by_name, &new_fields);
+        if i.stored_by_name.is_subset(&by_name) && i.onto.is_subset(&new_fields) {
             break i;
         }
         by_name.extend(i.stored_by_name);
+        new_fields.extend(i.onto);
     };
     let top = files.iter().flatten().filter_map(|s| match s {
         ast::Stmt::Decl(ast::Decl::Class(c)) => Some(c.ident.sym.to_string()),
@@ -302,6 +305,12 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     // `length` of a list is no field of its class.
     classes.0.insert(super::lists::LIST.into(), (None, HashSet::from(["length".to_string()]), Vec::new()));
     let mut onto = on_instances(files);
+    for (class, x) in new_fields {
+        let names = onto.entry(class).or_default();
+        if !names.contains(&x) {
+            names.push(x);
+        }
+    }
     onto.retain(|c, _| !grown.all.contains(c));
     let mut types = Types { infer, top, classes: classes.0, onto, deleted: deleted(files), grown };
     let shapes = types.shapes();

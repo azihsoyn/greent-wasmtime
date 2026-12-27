@@ -287,8 +287,159 @@ impl Spread {
             }
         }
         self.aliases(&mut out);
+        let out = unrolled(out);
         *stmts = self.members(out);
     }
+}
+
+/// The text of `e`, given those of variables.
+fn text_of(e: &ast::Expr, texts: &HashMap<String, String>) -> Option<String> {
+    match strip(e) {
+        ast::Expr::Lit(ast::Lit::Str(s)) => Some(s.value.to_string_lossy().into_owned()),
+        ast::Expr::Ident(i) => texts.get(&*i.sym).cloned(),
+        ast::Expr::Bin(b) if b.op == ast::BinaryOp::Add => Some(text_of(&b.left, texts)? + &text_of(&b.right, texts)?),
+        ast::Expr::Tpl(t) => {
+            let mut out = String::new();
+            for (i, q) in t.quasis.iter().enumerate() {
+                out += &q.cooked.as_ref()?.to_string_lossy();
+                if let Some(e) = t.exprs.get(i) {
+                    out += &text_of(e, texts)?;
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+/// `P.prototype[...] = value` in a loop.
+fn computed(s: &ast::Stmt) -> bool {
+    let ast::Stmt::Expr(e) = s else { return false };
+    let ast::Expr::Assign(a) = strip(&e.expr) else { return false };
+    matches!(target(a), Some(ast::Expr::Member(m)) if matches!(m.prop, ast::MemberProp::Computed(_)) && prototype(&m.obj).is_some())
+}
+
+/// The list, the variable and the statements of `[...].forEach(function (x) {
+/// ... })` and `for (const x of [...]) { ... }`.
+fn each(s: &ast::Stmt) -> Option<(&ast::ArrayLit, &str, Vec<ast::Stmt>)> {
+    match s {
+        ast::Stmt::ForOf(f) if !f.is_await => {
+            let ast::ForHead::VarDecl(v) = &f.left else { return None };
+            let [ast::VarDeclarator { name: ast::Pat::Ident(x), .. }] = &v.decls[..] else { return None };
+            let body = match &*f.body {
+                ast::Stmt::Block(b) => b.stmts.clone(),
+                s => vec![s.clone()],
+            };
+            Some((strip(&f.right).as_array()?, &x.id.sym, body))
+        }
+        ast::Stmt::Expr(e) => {
+            let ast::Expr::Call(c) = strip(&e.expr) else { return None };
+            let ast::Callee::Expr(f) = &c.callee else { return None };
+            let (of, name) = member(f)?;
+            let [ast::ExprOrSpread { spread: None, expr }] = &c.args[..] else { return None };
+            let (params, body): (Vec<&ast::Pat>, _) = match strip(expr) {
+                ast::Expr::Fn(f) if !f.function.is_async && !f.function.is_generator => (f.function.params.iter().map(|p| &p.pat).collect(), f.function.body.as_ref()?.stmts.clone()),
+                ast::Expr::Arrow(a) if !a.is_async => {
+                    let body = match &*a.body {
+                        ast::ArrowFunctionBody::FunctionBody(b) => b.stmts.clone(),
+                        ast::ArrowFunctionBody::Expr(e) => vec![statement((**e).clone())],
+                    };
+                    (a.params.iter().collect(), body)
+                }
+                _ => return None,
+            };
+            let [ast::Pat::Ident(x)] = params[..] else { return None };
+            (name == "forEach").then_some((strip(of).as_array()?, &*x.id.sym, body))
+        }
+        _ => None,
+    }
+}
+
+/// `x[n]` and `x` as what they are for one element of the list.
+struct Element<'e> {
+    x: &'e str,
+    all: &'e ast::Expr,
+}
+
+impl VisitMut for Element<'_> {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        if let (ast::Expr::Member(m), ast::Expr::Array(a)) = (&*e, self.all) {
+            if let (ast::Expr::Ident(i), ast::MemberProp::Computed(k)) = (&*m.obj, &m.prop) {
+                if let (true, ast::Expr::Lit(ast::Lit::Num(n))) = (*i.sym == *self.x, strip(&k.expr)) {
+                    if let Some(Some(v)) = a.elems.get(n.value as usize) {
+                        *e = (*v.expr).clone();
+                        return;
+                    }
+                }
+            }
+        }
+        if matches!(e, ast::Expr::Ident(i) if *i.sym == *self.x) {
+            *e = self.all.clone();
+            return;
+        }
+        e.visit_mut_children_with(self);
+    }
+}
+
+/// Loops over a list of texts that give a prototype methods, as the
+/// statements for each: `["a", "b"].forEach(function (k) { P.prototype[k] =
+/// function () { return k; }; })`.
+fn unrolled(stmts: Vec<ast::Stmt>) -> Vec<ast::Stmt> {
+    if !stmts.iter().any(|s| computed(s) || each(s).is_some_and(|(_, _, b)| b.iter().any(computed))) {
+        return stmts;
+    }
+    let mut texts = HashMap::new();
+    for s in &stmts {
+        let ast::Stmt::Decl(ast::Decl::Var(v)) = s else { continue };
+        for d in &v.decls {
+            if let (ast::Pat::Ident(i), Some(t)) = (&d.name, d.init.as_deref().and_then(|e| text_of(e, &texts))) {
+                if !nested::changes(&stmts, &i.id.sym) {
+                    texts.insert(i.id.sym.to_string(), t);
+                }
+            }
+        }
+    }
+    let named = |s: &mut ast::Stmt| {
+        let ast::Stmt::Expr(e) = s else { return };
+        let ast::Expr::Assign(a) = &mut *e.expr else { return };
+        let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &mut a.left else { return };
+        let ast::MemberProp::Computed(k) = &m.prop else { return };
+        if let Some(t) = text_of(&k.expr, &texts).filter(|_| prototype(&m.obj).is_some()) {
+            m.prop = ast::MemberProp::Ident(ast::IdentName::new(t.into(), k.span));
+        }
+    };
+    let mut out = Vec::new();
+    for mut s in stmts {
+        let Some((list, x, body)) = each(&s).filter(|(_, x, b)| b.iter().any(computed) && nested::direct(b.iter()).is_empty() && !super::captures::assigned(b).contains(*x)) else {
+            named(&mut s);
+            out.push(s);
+            continue;
+        };
+        // Only values that mean the same in any function.
+        let known = |e: &ast::Expr| match strip(e) {
+            ast::Expr::Lit(l) => Some(ast::Expr::Lit(l.clone())),
+            e => text_of(e, &texts).map(|t| super::records::text(&t, e.span())),
+        };
+        let one = |e: &ast::Expr| match strip(e) {
+            ast::Expr::Array(a) => {
+                let elems: Option<Vec<_>> = a.elems.iter().map(|e| Some(Some(super::records::arg(known(&e.as_ref().filter(|e| e.spread.is_none())?.expr)?)))).collect();
+                Some(ast::Expr::Array(ast::ArrayLit { span: a.span, elems: elems? }))
+            }
+            e => known(e),
+        };
+        let all: Option<Vec<ast::Expr>> = list.elems.iter().map(|e| one(&e.as_ref().filter(|e| e.spread.is_none())?.expr)).collect();
+        let Some(all) = all.filter(|a| a.len() <= 64) else {
+            out.push(s);
+            continue;
+        };
+        for e in &all {
+            let mut body = body.clone();
+            body.visit_mut_with(&mut Element { x, all: e });
+            body.iter_mut().for_each(&named);
+            out.append(&mut body);
+        }
+    }
+    out
 }
 
 /// `function (...a) { return f.apply(this, a); }`

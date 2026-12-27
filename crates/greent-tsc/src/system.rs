@@ -12,6 +12,7 @@ const WASI: &[(&str, &str)] = &[
     ("environ_get", "ii"),
     ("environ_sizes_get", "ii"),
     ("fd_close", "i"),
+    ("fd_fdstat_get", "ii"),
     ("fd_filestat_get", "ii"),
     ("fd_prestat_dir_name", "iii"),
     ("fd_prestat_get", "ii"),
@@ -25,6 +26,7 @@ const WASI: &[(&str, &str)] = &[
     ("path_rename", "iiiiii"),
     ("path_unlink_file", "iii"),
     ("proc_exit", "i"),
+    ("random_get", "ii"),
 ];
 
 /// Grows the memory to have `$n` bytes from 65536 on.

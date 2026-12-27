@@ -6590,6 +6590,12 @@ function __put(out: __I16, at: number, v: number, width: number, after: number):
 
 function __pad(n: number, width: number): string { return ("" + n).padStart(width, "0"); }
 
+// What `new Date(x)` is given in JavaScript.
+function __dateFrom(x: any): number | string | Date {
+  if (typeof x === "string" || typeof x === "number") return x;
+  if (x instanceof Date) return x;
+  return x === undefined ? NaN : +x;
+}
 class Date {
   __time: number;
   constructor(from?: number | string | Date, m?: number, d: number = 1, h: number = 0, min: number = 0, s: number = 0, ms: number = 0) {
@@ -6833,6 +6839,8 @@ class WeakSet<T> {
 class __NoModule extends Error {
   code: string = "MODULE_NOT_FOUND";
 }
+// A function of one of Node's modules that is not there yet.
+function __lacks(name: string): any { return (...a: any[]): any => { throw new Error("`" + name + "` is not supported by greent-tsc yet"); }; }
 function __noModule(name: unknown): any { throw new __NoModule("Cannot find module '" + __text(name) + "'"); }
 
 // `Object(x)`: a string or number stays what it is, as there are no objects

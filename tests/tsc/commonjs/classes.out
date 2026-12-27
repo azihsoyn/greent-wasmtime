@@ -1,0 +1,45 @@
+== minified0
+8
+== minified1
+5
+== minified2
+true
+== minified3
+5
+== minified4
+2 6
+== minified5
+[ 103, 105, true, false ] [ 107, 109, true, false ]
+== minified6
+false false true
+false
+== minified7
+B { t: 1 }
+== minified8
+false false false false false
+== minified9
+true true
+== minified10
+$s $ms
+== minified11
+$s $ms 1
+== minified12
+undefined
+undefined 3 undefined undefined
+== minified13
+a b
+a
+== minified14
+object true true
+== minified15
+false
+== results16
+true C { x: 2 } 1 2
+== results17
+true atrue1 zfalseundefined [ 'raw', 'o', 'n' ] {"raw":"a","o":false,"n":1}
+== results18
+1 9 false
+== results19
+true C { x: 3 }
+== results20
+2 true

@@ -1,7 +1,8 @@
 //! Files of JavaScript that use `require` and `module.exports` get `import`
-//! and `export` instead. An `import` runs before everything else in its file,
-//! so a file may only be required before the first statement that does more
-//! than declare something. What does not fit is an error.
+//! and `export` instead. A file that is required runs where the `import` is
+//! (`modules.rs`), as in Node. In a function or a condition, only a file that
+//! does no more than declare something can be required. Files that use their
+//! exports as an object are made simpler first (`exports.rs`).
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -18,11 +19,11 @@ type Fail = (Span, String);
 pub(super) const OWN_DEFAULT: &str = "default%";
 
 /// The name of the export for `exports.k`.
-fn own(k: &str) -> &str {
+pub(super) fn own(k: &str) -> &str {
     if k == "default" { OWN_DEFAULT } else { k }
 }
 
-fn is_undefined(e: &ast::Expr) -> bool {
+pub(super) fn is_undefined(e: &ast::Expr) -> bool {
     matches!(e, ast::Expr::Unary(u) if u.op == ast::UnaryOp::Void && matches!(&*u.arg, ast::Expr::Lit(_)))
 }
 
@@ -84,7 +85,7 @@ pub(super) fn required(e: &ast::Expr) -> Option<&ast::Str> {
     }
 }
 
-fn is_name(e: &ast::Expr, name: &str) -> bool {
+pub(super) fn is_name(e: &ast::Expr, name: &str) -> bool {
     matches!(e, ast::Expr::Ident(i) if &*i.sym == name)
 }
 
@@ -102,7 +103,7 @@ pub(super) fn all_exports(e: &ast::Expr) -> bool {
 }
 
 /// `k` in `exports.k` and `module.exports.k`.
-fn exported(e: &ast::Expr) -> Option<&ast::IdentName> {
+pub(super) fn exported(e: &ast::Expr) -> Option<&ast::IdentName> {
     member(e).filter(|(of, _)| all_exports(of)).map(|(_, k)| k)
 }
 
@@ -116,7 +117,7 @@ pub(super) fn target(a: &ast::AssignExpr) -> Option<ast::Expr> {
 
 /// Whether the test of `if (typeof module !== "undefined" && module.exports)`
 /// is one that holds in such a file.
-fn holds(e: &ast::Expr) -> bool {
+pub(super) fn holds(e: &ast::Expr) -> bool {
     let known = |e: &ast::Expr| matches!(e, ast::Expr::Ident(i) if matches!(&*i.sym, "module" | "exports" | "require"));
     let kind = |e: &ast::Expr| matches!(e, ast::Expr::Unary(u) if u.op == ast::UnaryOp::TypeOf && (known(&u.arg) || all_exports(&u.arg)));
     match e {
@@ -171,6 +172,9 @@ fn quiet(e: &ast::Expr) -> bool {
         }),
         ast::Expr::New(n) => matches!(&*n.callee, ast::Expr::Ident(i) if matches!(&*i.sym, "Map" | "Set" | "WeakMap" | "Array")) && n.args.iter().flatten().all(|a| quiet(&a.expr)),
         ast::Expr::Assign(a) => quiet(&a.right),
+        ast::Expr::Bin(b) => quiet(&b.left) && quiet(&b.right),
+        ast::Expr::Cond(c) => quiet(&c.test) && quiet(&c.cons) && quiet(&c.alt),
+        ast::Expr::Tpl(t) => t.exprs.iter().all(|e| quiet(e)),
         e => required(e).is_some(),
     }
 }
@@ -226,6 +230,18 @@ fn imported(d: &ast::VarDeclarator) -> Option<(ast::Str, Vec<ast::ImportSpecifie
     }
 }
 
+/// What the file needs to know of the others.
+pub(super) struct About<'p> {
+    /// Whether there is a module of this name.
+    pub(super) there: &'p dyn Fn(&str) -> bool,
+    /// Whether that runs when a function first requires it.
+    pub(super) lazy: &'p dyn Fn(&str) -> bool,
+    /// All exports are used as one value.
+    pub(super) whole: bool,
+    /// This file runs when a function first requires it.
+    pub(super) own_lazy: bool,
+}
+
 struct File<'p> {
     entry: bool,
     path: &'p Path,
@@ -242,12 +258,19 @@ struct File<'p> {
     modules: HashMap<String, ast::Str>,
     whole: bool,
     /// The names of modules that are required inside expressions.
-    inline: HashMap<String, String>,
-    /// Whether only declarations came before.
-    first: bool,
+    inline: HashMap<String, (String, Span)>,
+    /// The imports that may never run.
+    maybe: HashSet<Span>,
+    about: &'p About<'p>,
     /// How many names functions and blocks import.
     inner: usize,
     in_function: bool,
+    /// Whether it is in a part of a statement that may not run.
+    in_part: bool,
+    /// Whether errors are caught here.
+    in_try: bool,
+    /// The exports that are given after everything else.
+    last: Vec<(Span, String, Box<ast::Expr>)>,
     fail: Option<Fail>,
 }
 
@@ -256,13 +279,19 @@ impl File<'_> {
         self.fail.get_or_insert((span, why.into()));
     }
 
+    /// Visits what may not run.
+    fn part(&mut self, visit: impl FnOnce(&mut Self)) {
+        let was = std::mem::replace(&mut self.in_part, true);
+        visit(self);
+        self.in_part = was;
+    }
+
     fn import(&mut self, span: Span, src: &ast::Str, specifiers: Vec<ast::ImportSpecifier>) {
-        let name = src.value.to_string_lossy();
-        if name.starts_with('.') && (!self.first || self.in_function) {
-            self.error(span, "`require` of a file after other statements, or in a function, is not supported yet");
+        if self.in_function || self.in_part {
+            self.maybe.insert(span);
         }
         let d = ast::ImportDecl { span, specifiers, src: Box::new(src.clone()), type_only: false, with: None, phase: ast::ImportPhase::Evaluation };
-        self.out.insert(0, ast::ModuleItem::ModuleDecl(ast::ModuleDecl::Import(d)));
+        self.out.push(ast::ModuleItem::ModuleDecl(ast::ModuleDecl::Import(d)));
     }
 
     fn export(&mut self, span: Span, local: &str, name: &str) {
@@ -348,7 +377,6 @@ impl File<'_> {
     }
 
     fn stmt(&mut self, s: ast::Stmt) {
-        let still = self.first && quiet_stmt(&s);
         match s {
             ast::Stmt::Decl(ast::Decl::Var(v)) => {
                 let kind = v.kind;
@@ -361,7 +389,6 @@ impl File<'_> {
             ast::Stmt::Expr(e) => self.expr(e.span, e.expr),
             s => self.push(s),
         }
-        self.first = still;
     }
 
     /// A statement that is an expression.
@@ -374,7 +401,7 @@ impl File<'_> {
             if let (ast::Callee::Expr(f), [m, _]) = (&c.callee, &c.args[..]) {
                 if let (true, Some(src)) = (is_name(f, "__exportStar"), required(&m.expr)) {
                     let d = ast::ExportAll { span, src: Box::new(src.clone()), type_only: false, with: None };
-                    return self.out.insert(0, ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportAll(d)));
+                    return self.out.push(ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportAll(d)));
                 }
             }
             // `Object.defineProperty(exports, "a", { get: function () { return m.a; } })`
@@ -388,7 +415,9 @@ impl File<'_> {
                         let d = ast::NamedExport { span, specifiers: vec![ast::ExportSpecifier::Named(s)], src: Some(Box::new(src.clone())), type_only: false, with: None };
                         return self.out.push(ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportNamed(d)));
                     }
-                    return self.give(span, &name, Box::new(value.clone()));
+                    // The getter runs when the export is read.
+                    self.last.push((span, name, Box::new(value.clone())));
+                    return;
                 }
             }
         }
@@ -466,7 +495,10 @@ impl VisitMut for File<'_> {
         for s in stmts.iter_mut() {
             let ast::Stmt::Decl(ast::Decl::Var(v)) = s else { continue };
             for d in std::mem::take(&mut v.decls) {
-                let Some((src, mut specifiers)) = imported(&d) else {
+                let Some((src, mut specifiers)) = imported(&d).filter(|(src, _)| {
+                    let name = src.value.to_string_lossy();
+                    !(self.about.lazy)(&name) && (!self.in_try || (self.about.there)(&name))
+                }) else {
                     v.decls.push(d);
                     continue;
                 };
@@ -509,23 +541,61 @@ impl VisitMut for File<'_> {
 
     fn visit_mut_if_stmt(&mut self, i: &mut ast::IfStmt) {
         settle(&mut i.test, &holds);
-        i.visit_mut_children_with(self);
+        i.test.visit_mut_with(self);
+        self.part(|f| {
+            i.cons.visit_mut_with(f);
+            i.alt.visit_mut_with(f);
+        });
+    }
+    fn visit_mut_try_stmt(&mut self, t: &mut ast::TryStmt) {
+        let was = std::mem::replace(&mut self.in_try, t.handler.is_some());
+        t.block.visit_mut_with(self);
+        self.in_try = was;
+        t.handler.visit_mut_with(self);
+        t.finalizer.visit_mut_with(self);
+    }
+    fn visit_mut_switch_case(&mut self, c: &mut ast::SwitchCase) {
+        self.part(|f| c.visit_mut_children_with(f));
+    }
+    fn visit_mut_catch_clause(&mut self, c: &mut ast::CatchClause) {
+        self.part(|f| c.visit_mut_children_with(f));
+    }
+    fn visit_mut_cond_expr(&mut self, c: &mut ast::CondExpr) {
+        c.test.visit_mut_with(self);
+        self.part(|f| {
+            c.cons.visit_mut_with(f);
+            c.alt.visit_mut_with(f);
+        });
+    }
+    fn visit_mut_bin_expr(&mut self, b: &mut ast::BinExpr) {
+        b.left.visit_mut_with(self);
+        match b.op {
+            ast::BinaryOp::LogicalAnd | ast::BinaryOp::LogicalOr | ast::BinaryOp::NullishCoalescing => self.part(|f| b.right.visit_mut_with(f)),
+            _ => b.right.visit_mut_with(self),
+        }
     }
 
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
         let span = e.span();
         if let Some(src) = required(e).cloned() {
             let name = src.value.to_string_lossy().into_owned();
-            let local = match self.inline.get(&name) {
+            // `try { x = require("x"); } catch {}`
+            if self.in_try && !(self.about.there)(&name) {
+                let callee = ast::Callee::Expr(Box::new(ast::Expr::Ident(ident("__noModule", span))));
+                let args = vec![ast::ExprOrSpread { spread: None, expr: Box::new(super::records::text(&name, span)) }];
+                *e = ast::Expr::Call(ast::CallExpr { span, callee, args, ..Default::default() });
+                return;
+            }
+            let (local, at) = match self.inline.get(&name) {
                 Some(l) => l.clone(),
                 None => {
                     let local = format!("%require{}", self.inline.len());
                     self.import(span, &src, vec![ast::ImportSpecifier::Default(ast::ImportDefaultSpecifier { span, local: ident(&local, span) })]);
-                    self.inline.insert(name, local.clone());
-                    local
+                    self.inline.insert(name, (local.clone(), span));
+                    (local, span)
                 }
             };
-            *e = ast::Expr::Ident(ident(&local, span));
+            *e = super::lazy::after(at, ast::Expr::Ident(ident(&local, span)));
             return;
         }
         // `typeof module !== "undefined" && module.exports && f()`
@@ -632,9 +702,18 @@ impl VisitMut for Hiding {
     }
 }
 
-/// Rewrites a file. Gives whether it is one with `require` or
+/// What a file with `require` or `module.exports` is like.
+pub(super) struct Made {
+    /// The imports that may never run.
+    pub(super) maybe: HashSet<Span>,
+    /// Whether it only declares things, so that it does not matter when it
+    /// runs.
+    pub(super) quiet: bool,
+}
+
+/// Rewrites a file. Gives nothing if it is not one with `require` or
 /// `module.exports`.
-pub(super) fn to_modules(m: &mut ast::Module, path: &Path, entry: bool) -> Result<bool, Fail> {
+pub(super) fn to_modules(m: &mut ast::Module, path: &Path, entry: bool, about: &About) -> Result<Option<Made>, Fail> {
     let mut uses = Uses(false);
     m.visit_with(&mut uses);
     if uses.0 {
@@ -643,9 +722,9 @@ pub(super) fn to_modules(m: &mut ast::Module, path: &Path, entry: bool) -> Resul
         m.visit_with(&mut uses);
     }
     if !uses.0 || m.body.iter().any(|i| matches!(i, ast::ModuleItem::ModuleDecl(_))) {
-        return Ok(false);
+        return Ok(None);
     }
-    let stmts: Vec<ast::Stmt> = std::mem::take(&mut m.body).into_iter().filter_map(|i| if let ast::ModuleItem::Stmt(s) = i { Some(s) } else { None }).collect();
+    let mut stmts: Vec<ast::Stmt> = std::mem::take(&mut m.body).into_iter().filter_map(|i| if let ast::ModuleItem::Stmt(s) = i { Some(s) } else { None }).collect();
     let mut declared = HashSet::new();
     for s in &stmts {
         if let ast::Stmt::Decl(d) = s {
@@ -653,6 +732,49 @@ pub(super) fn to_modules(m: &mut ast::Module, path: &Path, entry: bool) -> Resul
         }
     }
     super::untyped::var_names(&stmts, &mut declared);
+    if ["require", "module", "exports"].iter().any(|n| declared.contains(*n)) {
+        stmts.visit_mut_with(&mut super::untyped::TopThis(true));
+        m.body = stmts.into_iter().map(ast::ModuleItem::Stmt).collect();
+        return Ok(None);
+    }
+    let quiet = stmts.iter().all(quiet_stmt);
+    let made = |(body, maybe)| (body, Made { maybe, quiet });
+    let mut plain = stmts.clone();
+    plain.visit_mut_with(&mut super::untyped::TopThis(true));
+    let (body, made) = match convert(plain, declared.clone(), path, entry, about, Vec::new()) {
+        Ok(done) if !about.whole && !about.own_lazy => made(done),
+        _ => {
+            stmts.visit_mut_with(&mut ThisExports);
+            let (stmts, exports) = super::exports::rewrite(stmts, &declared);
+            for s in &stmts {
+                if let ast::Stmt::Decl(d) = s {
+                    super::modules::declared(d, &mut declared);
+                }
+            }
+            made(convert(stmts, declared, path, entry, about, exports)?)
+        }
+    };
+    m.body = body;
+    Ok(Some(made))
+}
+
+/// `this` outside functions as `exports`.
+struct ThisExports;
+
+impl VisitMut for ThisExports {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        match e {
+            ast::Expr::This(t) => *e = ast::Expr::Ident(ident("exports", t.span)),
+            e => e.visit_mut_children_with(self),
+        }
+    }
+    fn visit_mut_function(&mut self, _: &mut ast::Function) {}
+    fn visit_mut_class(&mut self, _: &mut ast::Class) {}
+}
+
+/// The statements with `import` and `export`, and the imports that may never
+/// run. `exports` are more exports: the variables, and their names.
+fn convert(stmts: Vec<ast::Stmt>, declared: HashSet<String>, path: &Path, entry: bool, about: &About, exports: Vec<(String, String)>) -> Result<(Vec<ast::ModuleItem>, HashSet<Span>), Fail> {
     let mut later = HashMap::new();
     let mut given = HashSet::new();
     for s in &stmts {
@@ -684,24 +806,26 @@ pub(super) fn to_modules(m: &mut ast::Module, path: &Path, entry: bool) -> Resul
         modules: HashMap::new(),
         whole: false,
         inline: HashMap::new(),
-        first: true,
+        maybe: HashSet::new(),
+        about,
         inner: 0,
         in_function: false,
+        in_part: about.own_lazy,
+        in_try: false,
+        last: Vec::new(),
         fail: None,
     };
-    if ["require", "module", "exports"].iter().any(|n| f.declared.contains(*n)) {
-        m.body = stmts.into_iter().map(ast::ModuleItem::Stmt).collect();
-        return Ok(false);
-    }
     stmts.into_iter().for_each(|s| f.stmt(s));
+    for (span, name, value) in std::mem::take(&mut f.last) {
+        f.give(span, &name, value);
+    }
     match f.fail {
         Some(e) => Err(e),
         None => {
-            // They were put in front one by one.
-            let n = f.out.iter().take_while(|i| matches!(i, ast::ModuleItem::ModuleDecl(ast::ModuleDecl::Import(_)))).count();
-            f.out[..n].reverse();
-            m.body = f.out;
-            Ok(true)
+            for (local, name) in exports {
+                f.export(Span::default(), &local, &name);
+            }
+            Ok((f.out, f.maybe))
         }
     }
 }

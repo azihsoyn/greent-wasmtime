@@ -93,7 +93,7 @@ impl<'a> Compiler<'a> {
 
     /// Whether the value of type `ty` on the stack is `null` or `undefined`,
     /// as asked.
-    fn test_nullish(&self, func: &mut Func, ty: Ty, null: bool, undef: bool) {
+    pub(super) fn test_nullish(&self, func: &mut Func, ty: Ty, null: bool, undef: bool) {
         match ty {
             Ty::Union(_) => {
                 let hits: Vec<Ty> = [(null, Ty::Null), (undef, Ty::Undef)].into_iter().filter(|h| h.0).map(|h| h.1).collect();

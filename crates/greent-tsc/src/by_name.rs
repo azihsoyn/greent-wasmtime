@@ -189,6 +189,53 @@ fn methods(class: &str, on_prototype: bool) -> &'static [&'static str] {
     }
 }
 
+/// Whether some value of the language has a property of this name.
+pub(super) fn has_method(name: &str) -> bool {
+    const MORE: [&str; 9] = ["length", "constructor", "description", "toFixed", "toPrecision", "toExponential", "toLocaleString", "trimLeft", "trimRight"];
+    MORE.contains(&name) || ["Array", "String", "Date", "Object", "Function"].iter().any(|c| methods(c, true).contains(&name)) || name.starts_with("toLocale")
+}
+
+/// The arguments of `new Date(...)` and `Date.UTC(...)` as numbers, if there
+/// is more than one, and as something that `Date` knows otherwise.
+fn of_date(e: &mut ast::Expr) {
+    let (args, alone) = match e {
+        ast::Expr::New(n) if matches!(&*n.callee, ast::Expr::Ident(i) if &*i.sym == "Date") => match &mut n.args {
+            Some(a) => (a, true),
+            None => return,
+        },
+        ast::Expr::Call(c) if super::is_member(&c.callee, "Date", "UTC") => (&mut c.args, false),
+        _ => return,
+    };
+    if args.iter().any(|a| a.spread.is_some()) {
+        return;
+    }
+    let one = alone && args.len() == 1;
+    for a in args {
+        let span = a.expr.span();
+        let x = std::mem::replace(&mut a.expr, Box::new(ast::Expr::Invalid(ast::Invalid { span })));
+        a.expr = match &*x {
+            ast::Expr::Lit(ast::Lit::Num(_)) => x,
+            ast::Expr::Lit(ast::Lit::Str(_)) if one => x,
+            _ if one => Box::new(ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(ident("__dateFrom", span))), args: vec![arg(*x)], ..Default::default() })),
+            _ => Box::new(ast::Expr::Unary(ast::UnaryExpr { span, op: ast::UnaryOp::Plus, arg: x })),
+        };
+    }
+}
+
+/// `Function("return this")()`
+fn all_globals(e: &ast::Expr) -> bool {
+    let ast::Expr::Call(c) = super::strip(e) else { return false };
+    let ast::Callee::Expr(f) = &c.callee else { return false };
+    let (f, args) = match super::strip(f) {
+        ast::Expr::Call(ast::CallExpr { callee: ast::Callee::Expr(f), args, .. }) => (f, &args[..]),
+        ast::Expr::New(n) => (&n.callee, n.args.as_deref().unwrap_or_default()),
+        _ => return false,
+    };
+    c.args.is_empty()
+        && matches!(super::strip(f), ast::Expr::Ident(i) if &*i.sym == "Function")
+        && matches!(args, [a] if matches!(super::strip(&a.expr), ast::Expr::Lit(ast::Lit::Str(s)) if s.value.to_string_lossy().trim_end_matches(';') == "return this"))
+}
+
 /// `X.prototype.name` or `X.name`: the class, the name, and whether it is the
 /// first of these.
 fn member_of(e: &ast::Expr) -> Option<(&str, &str, bool)> {
@@ -351,6 +398,13 @@ impl VisitMut for Looked<'_> {
         c.args.visit_mut_with(self);
     }
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        if all_globals(e) && !self.own.contains("Function") {
+            *e = ident("globalThis", e.span());
+            return;
+        }
+        if !self.own.contains("Date") {
+            of_date(e);
+        }
         let span = e.span();
         let there = |e: &ast::Expr| self.is_there(e);
         match e {
