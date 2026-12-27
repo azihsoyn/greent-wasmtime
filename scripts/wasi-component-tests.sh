@@ -12,7 +12,7 @@ BIN=$(cd "$(dirname "${GREENT_BIN:-target/release/greent}")" && pwd)/$(basename 
 OUT=$(pwd)/target/wasi-component-tests
 TESTS="
 p2_sleep p2_random p2_big_random_buf p2_stream_pollable_correct
-p2_pollable_correct p2_adapter_badfd p2_file_read_write p2_close_preopen
+p2_pollable_correct p2adapted_adapter_badfd p2_file_read_write p2_close_preopen
 p2_nofollow_errors p2_path_exists p2_path_open_create_existing
 p2_path_open_missing p2_remove_nonempty_directory p2_symlink_create
 p2_fd_advise p2_symlink_filestat p2_remove_directory p2_dangling_symlink
@@ -21,6 +21,10 @@ p2_path_filestat p2_path_link p2_path_open_dirfd_not_dir p2_path_open_preopen
 p2_path_open_read_write p2_path_rename p2_path_symlink_trailing_slashes
 p2_symlink_loop p2_unlink_file_trailing_slashes p2_dangling_fd p2_empty_write
 p2_file_settime_overflow p2_clocks_zero_wait p2_clock_time_get
+p2_file_get_flags p2_file_pread_pwrite p2_file_read_write_interleaved
+p2_file_stream_offsets p2_file_truncation p2_file_unbuffered_write
+p2_path_open_lots p2_poll_files p2_read_directory p2_readlink
+p2_sleep_quickly_but_lots p2_unicode_output
 p3_big_random_buf p3_clocks_sleep p3_file_settime_overflow p3_file_write
 p3_file_write_chunked p3_filesystem_file_read_write p3_random_imports
 p3_readdir
