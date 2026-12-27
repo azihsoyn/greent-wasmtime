@@ -1,0 +1,82 @@
+{ a: 2 } {"a":2}
+{ '': 1 } {"":1}
+{ 'a\nb': 1, aA: 2 } {"a\nb":1,"aA":2}
+SyntaxError Expected ',' or '}' after property value in JSON at position 6 (line 1 column 7)
+SyntaxError Unterminated string in JSON at position 3 (line 1 column 4)
+SyntaxError Bad control character in string literal in JSON at position 3 (line 1 column 4)
+SyntaxError Unexpected token ']', "[tru]" is not valid JSON
+[ true, false, null ] [true,false,null]
+SyntaxError Unexpected end of JSON input
+SyntaxError Unexpected non-whitespace character after JSON at position 4 (line 1 column 5)
+SyntaxError Expected ',' or ']' after array element in JSON at position 4 (line 1 column 5)
+😀 "😀"
+SyntaxError Bad escaped character in JSON at position 3 (line 1 column 4)
+{ x: { x: { x: [Array] } } } {"x":{"x":{"x":[{"x":1}]}}}
+[ { id: 1, di: 2 }, { di: 3, id: 4 } ] [{"id":1,"di":2},{"di":3,"id":4}]
+1500 1500
+-0 0
+SyntaxError Unexpected number in JSON at position 1 (line 1 column 2)
+SyntaxError Unterminated fractional number in JSON at position 2 (line 1 column 3)
+SyntaxError No number after minus sign in JSON at position 1 (line 1 column 2)
+[ 1.25, Infinity ] [1.25,null]
+SyntaxError Bad Unicode escape in JSON at position 5 (line 1 column 6)
+ ""
+[] []
+SyntaxError Unexpected token '}', "{"a":tru}" is not valid JSON
+SyntaxError Unterminated string in JSON at position 4 (line 1 column 5)
+{
+  k1: 1,
+  k2: 22,
+  k3: 3,
+  k4: 4,
+  k5: 5,
+  k6: 6,
+  k7: 7,
+  k8: 8,
+  k9: 9,
+  k10: 10
+} {"k1":1,"k2":22,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":8,"k9":9,"k10":10}
+{ '1': 2, '2': 1, b: 3 } {"1":2,"2":1,"b":3}
+{ '@type': 'x' } {"@type":"x"}
+SyntaxError Unexpected end of JSON input
+{"k0":{"i":0,"s":"v0"},"k1":{"i":1,"s":"v1"},"k2":{"i":2,"s":"v2"},"k4":{"i":4,"s":"v4"},"k5":{"i":5,"s":"v5"},"k6":{"i":6,"s":"v6"},"k7":{"i":7,"s":"v7"},"k8":{"i":8,"s":"v8"},"k9":{"i":9,"s":"v9"},"k10":{"i":10,"s":"v10"},"k11":{"i":11,"s":"v11"},"k12":{"i":12,"s":"v12"},"k13":{"i":13,"s":"v13"},"k14":{"i":14,"s":"v14"},"k15":{"i":15,"s":"v15"},"k16":{"i":16,"s":"v16"},"k17":{"i":17,"s":"v17"},"k18":{"i":18,"s":"v18"},"k19":{"i":19,"s":"v19"},"k20":{"i":20,"s":"v20"},"k21":{"i":21,"s":"v21"},"k22":{"i":22,"s":"v22"},"k23":{"i":23,"s":"v23"},"k24":{"i":24,"s":"v24"},"k25":{"i":25,"s":"v25"},"k26":{"i":26,"s":"v26"},"k27":{"i":27,"s":"v27"},"k28":{"i":28,"s":"v28"},"k29":{"i":29,"s":"v29"},"k40":[null,{"i":1,"s":"v1"}]}
+{"c":{},"x1":2}
+{"z":2}
+[{"p":1,"q":"s"},{"p":1,"q":"s","r":[1.5,"x",null,true]}]
+{"p":1,"q":"s","r":[1.5,"x",null,true],"late":1}
+{"d":"1970-01-01T00:00:00.005Z","n":{},"arr":{"0":0,"1":0,"2":0}}
+0 0
+-0 -0
+00 Unexpected number in JSON at position 1 (line 1 column 2)
+01 Unexpected number in JSON at position 1 (line 1 column 2)
+-01 Unexpected number in JSON at position 2 (line 1 column 3)
+- No number after minus sign in JSON at position 1 (line 1 column 2)
+--1 No number after minus sign in JSON at position 1 (line 1 column 2)
+1 1
+12 12
+-12 -12
+123456789012345 123456789012345
+1234567890123456 1234567890123456
+9007199254740993 9007199254740992
+-9007199254740993 -9007199254740992
+1.5 1.5
+1e3 1000
+1E3 1000
+1. Unterminated fractional number in JSON at position 2 (line 1 column 3)
+1e Exponent part is missing a number in JSON at position 2 (line 1 column 3)
+1x Unexpected non-whitespace character after JSON at position 1 (line 1 column 2)
+1U Unexpected non-whitespace character after JSON at position 1 (line 1 column 2)
+1u Unexpected non-whitespace character after JSON at position 1 (line 1 column 2)
+5  5
+[1,2,-3] [1,2,-3]
+[1 ,2] [1,2]
+[1,2 Expected ',' or ']' after array element in JSON at position 4 (line 1 column 5)
+1, Unexpected non-whitespace character after JSON at position 1 (line 1 column 2)
+"1" "1"
+[0] [0]
+[-0,0] [0,0]
+[10.25,3e-2,4] [10.25,0.03,4]
+{"a":1} {"a":1}
+{"a":-} No number after minus sign in JSON at position 6 (line 1 column 7)
++1 Unexpected token '+', "+1" is not valid JSON
+.5 Unexpected token '.', ".5" is not valid JSON
