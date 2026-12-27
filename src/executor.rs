@@ -298,7 +298,13 @@ impl Shared {
         }
         let n = if self.idle.busy() <= 1 { ctx.alone.get().saturating_add(1) } else { 0 };
         ctx.alone.set(n);
-        n >= ALONE_WAKES
+        if n >= ALONE_WAKES {
+            return true;
+        }
+        // A worker that wakes others is never alone: try without now and then.
+        let k = ctx.not_alone.get().wrapping_add(1);
+        ctx.not_alone.set(k);
+        k % PROBE_EVERY < 2 * ALONE_WAKES
     }
 
     fn schedule_woken(self: &Arc<Self>, task: Arc<Task>) {
@@ -437,6 +443,10 @@ struct WorkerCtx {
     deferred_wake: Cell<bool>,
     /// Wakes in a row with no other worker awake.
     alone: Cell<u32>,
+    /// Wakes while `alone` was too low to defer them.
+    not_alone: Cell<u32>,
+    /// Deferred tasks in a row that waited longer than `ALONE_LIMIT`.
+    waited: Cell<u32>,
     deferred_at: Cell<Option<Instant>>,
     /// Wakes to send at once before deferring again: the last deferred task
     /// waited too long (`DEFER_LIMIT`) for the running one to park.
@@ -517,6 +527,11 @@ const EAGER_WAKES: u32 = 64;
 /// before one is deferred, and its `DEFER_LIMIT`.
 const ALONE_WAKES: u32 = 16;
 const ALONE_LIMIT: Duration = Duration::from_micros(100);
+/// Tasks in a row over the limit before wakes are sent at once.
+const ALONE_WAITED: u32 = 4;
+/// Out of this many wakes that are not deferred, `2 * ALONE_WAKES` are, to
+/// find out whether the other workers were awake only because of them.
+const PROBE_EVERY: u32 = 512;
 
 thread_local! {
     static IO_THREAD: Cell<bool> = const { Cell::new(false) };
@@ -1218,9 +1233,17 @@ fn run_task(ctx: &WorkerCtx, task: Arc<Task>) {
     release_chain(ctx);
     if ctx.deferred_wake.get()
         && let Some(at) = ctx.deferred_at.take()
-        && at.elapsed() > if ctx.exec.lazy_alone.load(Ordering::Relaxed) { ALONE_LIMIT } else { DEFER_LIMIT }
     {
-        ctx.eager_wakes.set(EAGER_WAKES);
+        let eager = if ctx.exec.lazy_alone.load(Ordering::Relaxed) {
+            let n = if at.elapsed() > ALONE_LIMIT { ctx.waited.get() + 1 } else { 0 };
+            ctx.waited.set(n % ALONE_WAITED);
+            n == ALONE_WAITED
+        } else {
+            at.elapsed() > DEFER_LIMIT
+        };
+        if eager {
+            ctx.eager_wakes.set(EAGER_WAKES);
+        }
     }
     if ready {
         let fut = slot.take().expect("a finished task had its future");
@@ -1346,6 +1369,8 @@ fn worker_loop(id: usize, exec: Arc<Shared>, local: Worker<Arc<Task>>) {
         handoffs: Cell::new(0),
         deferred_wake: Cell::new(false),
         alone: Cell::new(0),
+        not_alone: Cell::new(0),
+        waited: Cell::new(0),
         deferred_at: Cell::new(None),
         eager_wakes: Cell::new(0),
         spare_tasks: RefCell::new(Vec::new()),
@@ -1397,7 +1422,8 @@ impl idle::Events for Counters<'_> {
         std::sync::atomic::fence(Ordering::SeqCst);
         let begin = Instant::now();
         io.drive(|| ctx.got.get() || woken.load(Ordering::Acquire));
-        let late = ctx.got.get() && begin.elapsed() < LATE_IO;
+        // With one connection there is nobody the I/O waited for.
+        let late = ctx.got.get() && ctx.alone.get() < ALONE_WAKES && begin.elapsed() < LATE_IO;
         io.worker.store(0, Ordering::SeqCst);
         ctx.exec.idle.last.store(0, Ordering::Relaxed);
         ctx.driving.set(false);
