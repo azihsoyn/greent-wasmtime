@@ -1565,3 +1565,22 @@ fn commonjs_methods_match_node() {
 fn js_factories_match_node() {
     run_file("js-factories", "js");
 }
+
+/// `o.m?.(x)`.
+#[test]
+fn optional_methods_match_node() {
+    run("optional-methods");
+}
+
+/// The ways in which published packages write classes, copies, errors and
+/// tests for methods.
+#[test]
+fn js_forms_match_node() {
+    run_file("js-forms", "js");
+}
+
+/// What `require` gives for a function in `exports.default`.
+#[test]
+fn commonjs_exported_matches_node() {
+    run_file("commonjs/exported", "js");
+}

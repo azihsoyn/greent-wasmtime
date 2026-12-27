@@ -1,0 +1,2 @@
+class S { constructor() { this.t = [1]; } clone() { const c = Object.create(S.prototype, Object.getOwnPropertyDescriptors(this)); c.t = this.t.slice(); return c; } n() { return this.t.length; } } const a = new S(), b = a.clone(); b.t.push(2); console.log(a.n(), b.n(), b instanceof S, b);
+var si = typeof Symbol !== "undefined" ? Symbol.iterator : "@@iterator"; function f(l) { if (l[si] != null) { var i = l[si](); return i.next().value; } return 0; } console.log(f([3]), f("ab"), f({}));

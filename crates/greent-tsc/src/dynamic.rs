@@ -38,6 +38,12 @@ fn of_functions(name: &str) -> bool {
     super::function_props::OF_ALL.contains(&name)
 }
 
+/// The methods that arrays have and other iterable objects do not.
+const OF_LISTS: [&str; 32] = [
+    "at", "concat", "every", "fill", "filter", "find", "findIndex", "findLast", "findLastIndex", "flat", "flatMap", "forEach", "includes", "indexOf", "join", "lastIndexOf",
+    "map", "pop", "push", "reduce", "reduceRight", "reverse", "shift", "slice", "some", "sort", "splice", "toReversed", "toSorted", "toSpliced", "unshift", "with",
+];
+
 /// The methods that change an array, so they are called on the array itself.
 const CHANGE: [&str; 8] = ["fill", "pop", "push", "reverse", "shift", "sort", "splice", "unshift"];
 
@@ -768,7 +774,16 @@ impl<'a> Compiler<'a> {
         if name == "__put" && n == 2 {
             self.list_store(&mut func);
         }
-        let in_table = (self.takes_this() || matches!(name, "toString" | "valueOf")) && n != LIST && !name.contains('.') && !name.starts_with("__") && !name.starts_with('@');
+        if let (true, Some(&c)) = (OF_LISTS.contains(&name), self.class_ids.get("RegExpMatchArray")) {
+            // A match is an array.
+            let (class, unknown) = (self.cname(c), self.unknown());
+            func.emit(&format!("local.get $p_x\nref.test (ref ${class})\nif\nlocal.get $p_x\nref.cast (ref ${class})"));
+            let (i, items) = self.field(c, "items").expect("it has one");
+            func.emit(&self.get_field(c, i));
+            self.coerce(&mut func, DUMMY_SP, unknown, items)?;
+            func.emit(&format!("{}\ncall ${shown}\nreturn\nend", passed(n).trim_start()));
+        }
+        let in_table = (self.takes_this() || matches!(name, "toString" | "valueOf")) && n != LIST && !name.contains('.') && !name.starts_with("__") && (!name.starts_with('@') || name.starts_with("@@"));
         let mut has = Vec::new();
         // The field that is read or stored, of the classes that have it.
         let place = name.strip_prefix("get.").or_else(|| name.strip_prefix("set."));
@@ -976,7 +991,11 @@ impl<'a> Compiler<'a> {
             func.emit("end");
         }
         let last = if let Some(p) = name.strip_prefix("get.") {
-            call(ident("__property"), vec![arg(ident("%x")), text(p)])
+            let method = format!("{}{p}", super::modules::METHOD);
+            match self.decls.contains_key(&method) {
+                true => call(ident("__propertyOrMethod"), vec![arg(ident("%x")), text(p), arg(ident(&method))]),
+                false => call(ident("__property"), vec![arg(ident("%x")), text(p)]),
+            }
         } else if let Some(p) = name.strip_prefix("set.") {
             call(ident("__setMember"), vec![arg(ident("%x")), text(p), arg(ident("%a"))])
         } else if name == "__put" || name == "__remove" || self.decls.contains_key(&library) {
@@ -1107,7 +1126,7 @@ impl<'a> Compiler<'a> {
             "push" | "unshift" => (Vec::new(), true),
             "splice" => (vec![Ty::Num, Ty::Num], n > 2),
             "fill" => (vec![e, Ty::Num, Ty::Num], false),
-            "sort" => (vec![self.fn_type(Sig { params: vec![e, e], ret: Ty::Num, rest: false, infer: false })], false),
+            "sort" => (vec![self.unknown()], false),
             _ => (Vec::new(), false),
         };
         let mut args = Vec::new();

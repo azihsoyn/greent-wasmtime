@@ -1,8 +1,8 @@
 // The parts of `node:crypto` for random numbers and hashes.
 import { randomInto } from "greent:sys";
 
-export function randomFillSync<T extends Uint8Array>(to: T, from: number = 0, n?: number): T {
-  randomInto(to, from, n ?? to.length - from);
+export function randomFillSync(to: any, from: number = 0, n?: number): any {
+  randomInto(to as Uint8Array, from, n ?? to.length - from);
   return to;
 }
 // Not generic, so that it can be a value.

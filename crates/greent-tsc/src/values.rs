@@ -356,8 +356,26 @@ impl<'a> Compiler<'a> {
                     },
                     _ => (None, false),
                 };
+                let scopes = func.scopes.len();
                 let callee = match m {
-                    Some(m) if o.optional => return self.err(m.span, "`?.` before the arguments of a method is not supported yet"),
+                    // `a.m?.(x)`
+                    Some(m) if o.optional => {
+                        let obj = self.chain_object(func, &m.obj, optional, block)?;
+                        let ty = obj.as_ident().and_then(|i| func.binding(&i.sym)).map(|b| b.1);
+                        let member = Box::new(ast::Expr::Member(ast::MemberExpr { span: m.span, obj, prop: m.prop.clone() }));
+                        let there = match (ty, &m.prop) {
+                            (Some(Ty::Obj(c)), ast::MemberProp::Ident(p)) => self.classes[c].methods.contains_key(&*p.sym),
+                            (Some(Ty::Str | Ty::Arr(_)), ast::MemberProp::Ident(_)) => true,
+                            _ => false,
+                        };
+                        if there {
+                            member
+                        } else {
+                            let value = self.chain_object(func, &member, true, block)?;
+                            // Functions of TypeScript do not take their object.
+                            if self.loose_arrays(func) { member } else { value }
+                        }
+                    }
                     Some(m) => {
                         let obj = self.chain_object(func, &m.obj, optional, block)?;
                         Box::new(ast::Expr::Member(ast::MemberExpr { span: m.span, obj, prop: m.prop.clone() }))
@@ -372,7 +390,7 @@ impl<'a> Compiler<'a> {
                     ..Default::default()
                 };
                 let ty = self.call(func, &call);
-                func.scopes.pop();
+                func.scopes.truncate(scopes);
                 ty
             }
         }

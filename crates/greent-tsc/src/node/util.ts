@@ -22,3 +22,19 @@ export function promisify(f: (...args: any[]) => any): (...args: any[]) => Promi
     f(...args, (e: any, x: any): void => { if (e) reject(e); else resolve(x); });
   });
 }
+
+// The compiler takes out the calls that it knows, with the names of classes.
+export function inherits(ctor: any, superCtor: any): void {
+  throw new Error("util.inherits is only supported as a statement with the names of two classes");
+}
+
+export function deprecate(f: any, message: string, code?: string): any {
+  let warned = false;
+  return (...args: any[]): any => {
+    if (!warned) {
+      warned = true;
+      console.error("DeprecationWarning: " + message);
+    }
+    return f(...args);
+  };
+}

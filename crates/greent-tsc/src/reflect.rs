@@ -355,7 +355,7 @@ impl Compiler<'_> {
         if name.starts_with("__define") {
             let ty = self.aside(func, &c.args[0].expr)?.0;
             let ty = self.non_nullish(ty);
-            if matches!(ty, Ty::Obj(_)) && self.record_value(ty).is_none() && !self.is_unknown(ty) {
+            if matches!(ty, Ty::Obj(c) if self.field(c, super::grown::MORE).is_none()) && self.record_value(ty).is_none() && !self.is_unknown(ty) {
                 return self.err(c.span, "properties can only be defined on object literals yet");
             }
         }

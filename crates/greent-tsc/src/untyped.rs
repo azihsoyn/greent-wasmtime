@@ -263,6 +263,7 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     files.iter().for_each(|f| f.visit_with(&mut own));
     let mut extended = Extended(HashSet::new());
     super::assigns::rewrite(files);
+    super::prototypes::quoted(files);
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut super::grown::Puts));
     super::by_name::rewrite(files, &super::undeclared::declared(files));
     files.iter_mut().for_each(super::prototypes::classes);
@@ -1587,12 +1588,33 @@ impl VisitMut for Parents<'_> {
                 None => break,
             }
         }
+        let has = |c: &ast::Class, name: &str| c.body.iter().any(|m| matches!(m, ast::ClassMember::Method(m) if !m.is_static && member_name(&m.key).as_deref() == Some(name)));
+        if root.ends_with("Error") && (has(c, "message") || has(c, "get.message")) && !has(c, "toString") {
+            // The one of `Error` does not ask `get message()`.
+            let span = c.span;
+            let this = |name: &str| {
+                let prop = ast::MemberProp::Ident(ast::IdentName::new(name.into(), span));
+                ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(ast::Expr::This(ast::ThisExpr { span })), prop })
+            };
+            let value = super::this::call("__errorLine", vec![this("name"), this("message")], span);
+            let body = ast::FunctionBody { span, stmts: vec![ast::Stmt::Return(ast::ReturnStmt { span, arg: Some(Box::new(value)) })], ..Default::default() };
+            let function = Box::new(ast::Function { span, body: Some(body), ..Default::default() });
+            let key = ast::PropName::Ident(ast::IdentName::new("toString".into(), span));
+            c.body.push(ast::ClassMember::Method(ast::ClassMethod { span, key, function, kind: ast::MethodKind::Method, ..Default::default() }));
+        }
         for m in &mut c.body {
             let ast::ClassMember::Method(m) = m else { continue };
             if m.is_static || m.kind != ast::MethodKind::Method {
                 continue;
             }
-            let Some((n, ret)) = member_name(&m.key).and_then(|k| overridden(root, &k, m.span)) else { continue };
+            let name = member_name(&m.key);
+            if name.as_deref() == Some("toString") && m.function.params.is_empty() && !m.function.is_async && !m.function.is_generator {
+                // So does the one that it overrides.
+                m.function.return_type = Some(Box::new(ast::TsTypeAnn { span: m.span, type_ann: keyword(ast::TsKeywordTypeKind::TsStringKeyword, m.span) }));
+                m.function.body.iter_mut().for_each(|b| b.stmts.visit_mut_with(&mut Strings));
+                continue;
+            }
+            let Some((n, ret)) = name.and_then(|k| overridden(root, &k, m.span)) else { continue };
             // With other parameters it is an error (`classes.rs`).
             if m.function.params.len() == n {
                 for p in &mut m.function.params {
@@ -1664,8 +1686,26 @@ impl Plainer {
         let ast::Expr::Member(m) = &**callee else { return None };
         let ast::MemberProp::Ident(how) = &m.prop else { return None };
         let how = &*how.sym;
-        if !matches!(how, "call" | "apply" | "bind") || self.own.contains(how) || c.args.iter().any(|a| a.spread.is_some()) {
+        // `Array.prototype.slice.call(x)` whatever other methods there are.
+        let known = |e: &ast::Expr| match e {
+            ast::Expr::Member(f) => match &*f.obj {
+                ast::Expr::Array(a) => a.elems.is_empty(),
+                ast::Expr::Member(p) => member_prop(p) == "prototype" && matches!(&*p.obj, ast::Expr::Ident(i) if super::by_name::methods(&i.sym, true).contains(&&*member_prop(f)) && !self.declared.contains(&*i.sym)),
+                _ => false,
+            },
+            _ => false,
+        };
+        if !matches!(how, "call" | "apply" | "bind") || self.own.contains(how) && !known(&m.obj) {
             return None;
+        }
+        if c.args.iter().any(|a| a.spread.is_some()) {
+            // `f.bind(t, ...xs)`
+            if how != "bind" || c.args[0].spread.is_some() {
+                return None;
+            }
+            let elems = c.args[1..].iter().cloned().map(Some).collect();
+            let first = ast::Expr::Array(ast::ArrayLit { span: c.span, elems });
+            return Some(super::this::call("__bindThis", vec![(*m.obj).clone(), (*c.args[0].expr).clone(), first], c.span));
         }
         let this = c.args.first().map(|a| &*a.expr);
         // `[].slice.call(x, 1)` as `x.slice(1)`, and what an object is.
@@ -1762,6 +1802,12 @@ impl Plainer {
                 let rest = ast::Pat::Rest(ast::RestPat { span, dot3_token: span, arg: Box::new(ast::Pat::Ident(id.into())), type_ann: any_array(span) });
                 let body = Box::new(ast::ArrowFunctionBody::Expr(Box::new(call(args))));
                 Some(ast::Expr::Arrow(ast::ArrowExpr { span, params: vec![rest], body, ..Default::default() }))
+            }
+            // The arguments are computed now.
+            "bind" => {
+                let elems = args.into_iter().map(Some).collect();
+                let this = ast::Expr::Ident(ast::Ident::new_no_ctxt("undefined".into(), span));
+                Some(super::this::call("__bindThis", vec![*f, this, ast::Expr::Array(ast::ArrayLit { span, elems })], span))
             }
             _ => None,
         }

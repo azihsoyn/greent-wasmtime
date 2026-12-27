@@ -657,6 +657,7 @@ impl<'a> Compiler<'a> {
             (None, Body::Block(b)) => {
                 let (mut probe, _) = build(self, Ty::Void);
                 match self.body_type(&mut probe, &b.stmts)? {
+                    Ty::Null | Ty::Undef if self.loose_arrays(func) => Some(self.unknown()),
                     Ty::Null => return self.err(span, "the function needs a return type"),
                     t => Some(t),
                 }
@@ -692,6 +693,11 @@ impl<'a> Compiler<'a> {
                     None if got == Ty::Int => {
                         inner.emit("f64.convert_i32_s");
                         Ty::Num
+                    }
+                    None if matches!(got, Ty::Null | Ty::Undef) && self.loose_arrays(func) => {
+                        let any = self.unknown();
+                        self.coerce(&mut inner, x.span(), any, got)?;
+                        any
                     }
                     None if got == Ty::Null => return self.err(x.span(), "the function needs a return type"),
                     None => got,

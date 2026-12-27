@@ -482,6 +482,11 @@ impl VisitMut for File<'_> {
         f.visit_mut_children_with(self);
         self.in_function = was;
     }
+    fn visit_mut_constructor(&mut self, c: &mut ast::Constructor) {
+        let was = std::mem::replace(&mut self.in_function, true);
+        c.visit_mut_children_with(self);
+        self.in_function = was;
+    }
     fn visit_mut_arrow_expr(&mut self, f: &mut ast::ArrowExpr) {
         let was = std::mem::replace(&mut self.in_function, true);
         f.visit_mut_children_with(self);
@@ -680,11 +685,37 @@ pub(super) fn dot_default(m: &mut ast::MemberExpr) {
 }
 
 /// Gives locals with the names of the module's own variables other names.
-struct Hiding;
+/// Those are `exports` and others, or the variables that this holds for the
+/// names of exports: `var a = exports.a()` in a function reads the outer `a`.
+struct Hiding(Option<HashMap<String, String>>);
+
+/// The exports that are read, by name.
+struct Reads<'n>(&'n mut HashSet<String>);
+
+impl Visit for Reads<'_> {
+    fn visit_expr(&mut self, e: &ast::Expr) {
+        self.0.extend(exported(e).map(|k| k.sym.to_string()));
+        e.visit_children_with(self);
+    }
+}
 
 impl Hiding {
-    fn within<N: VisitWith<super::nested::Bound> + VisitMutWith<Rename<'static>>>(&self, n: &mut N) {
+    fn within<N>(&self, n: &mut N)
+    where
+        N: VisitWith<super::nested::Bound> + for<'n> VisitWith<Reads<'n>> + for<'n> VisitMutWith<Rename<'n>>,
+    {
         let own = super::nested::bound(n);
+        if let Some(exports) = &self.0 {
+            if !exports.values().any(|v| own.contains(v)) {
+                return;
+            }
+            let mut read = HashSet::new();
+            n.visit_with(&mut Reads(&mut read));
+            for v in read.iter().filter_map(|k| exports.get(k)).filter(|v| own.contains(*v)).collect::<HashSet<_>>() {
+                n.visit_mut_with(&mut Rename(v, &format!("{v}%1")));
+            }
+            return;
+        }
         for (name, new) in [("exports", "exports%1"), ("module", "module%1"), ("require", "require%1")] {
             if own.contains(name) {
                 n.visit_mut_with(&mut Rename(name, new));
@@ -733,6 +764,9 @@ pub(super) struct Made {
     pub(super) quiet: bool,
 }
 
+/// The variable for a function that is the default export.
+const ONE: &str = "%one";
+
 /// `exports.default = f; ... module.exports = exports.default;
 /// module.exports.default = exports.default;`, which a plugin of Babel adds, as
 /// `module.exports = f; f.default = f;`.
@@ -743,7 +777,20 @@ fn one_export(stmts: &mut Vec<ast::Stmt>) {
         Some((target(a)?, &a.right))
     }
     let is_default = |e: &ast::Expr| exported(e).is_some_and(|k| &*k.sym == "default");
-    let Some(all) = stmts.iter().position(|s| stored(s).is_some_and(|(to, v)| all_exports(&to) && is_default(v))) else { return };
+    let Some(mut all) = stmts.iter().position(|s| stored(s).is_some_and(|(to, v)| all_exports(&to) && is_default(v))) else { return };
+    // `exports.default = function () {}`
+    if let Some(at) = stmts[..all].iter().rposition(|s| stored(s).is_some_and(|(to, v)| is_default(&to) && matches!(v, ast::Expr::Fn(_) | ast::Expr::Arrow(_)))) {
+        if let ast::Stmt::Expr(ast::ExprStmt { expr, .. }) = &mut stmts[at] {
+            if let ast::Expr::Assign(a) = &mut **expr {
+                let span = a.span;
+                let value = std::mem::replace(&mut a.right, Box::new(ast::Expr::Ident(ident(ONE, span))));
+                let d = ast::VarDeclarator { span, name: ast::Pat::Ident(ident(ONE, span).into()), init: Some(value), definite: false };
+                let v = ast::VarDecl { span, kind: ast::VarDeclKind::Const, decls: vec![d], ..Default::default() };
+                stmts.insert(at, ast::Stmt::Decl(ast::Decl::Var(Box::new(v))));
+                all += 1;
+            }
+        }
+    }
     let named = |s: &ast::Stmt| stored(s).is_some_and(|(to, v)| is_default(&to) && v.is_ident());
     let Some(at) = stmts.iter().rposition(named) else { return };
     let ast::Stmt::Expr(ast::ExprStmt { expr, .. }) = &mut stmts[at] else { return };
@@ -769,7 +816,7 @@ pub(super) fn to_modules(m: &mut ast::Module, path: &Path, entry: bool, about: &
     let mut uses = Uses(false);
     m.visit_with(&mut uses);
     if uses.0 {
-        m.visit_mut_with(&mut Hiding);
+        m.visit_mut_with(&mut Hiding(None));
         uses.0 = false;
         m.visit_with(&mut uses);
     }
@@ -791,6 +838,19 @@ pub(super) fn to_modules(m: &mut ast::Module, path: &Path, entry: bool, about: &
     }
     stmts.visit_mut_with(&mut Dotted);
     one_export(&mut stmts);
+    let mut same = HashMap::new();
+    for s in &stmts {
+        let ast::Stmt::Expr(e) = s else { continue };
+        let ast::Expr::Assign(a) = &*e.expr else { continue };
+        if let Some((names, ast::Expr::Ident(i))) = chain(a) {
+            if declared.contains(&*i.sym) {
+                same.extend(names.into_iter().map(|n| (n, i.sym.to_string())));
+            }
+        }
+    }
+    if !same.is_empty() {
+        stmts.visit_mut_with(&mut Hiding(Some(same)));
+    }
     let quiet = stmts.iter().all(quiet_stmt);
     let made = |(body, maybe)| (body, Made { maybe, quiet });
     let mut plain = stmts.clone();

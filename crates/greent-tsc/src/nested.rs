@@ -744,6 +744,57 @@ fn on_the_spot(s: &mut ast::Stmt) -> Option<(&mut ast::Expr, bool)> {
     })
 }
 
+/// Between the names in one that stands for `m.A` (`Members`).
+const OF: &str = "%of%";
+
+/// `m.A` as a name, for passes that know classes only by their names.
+fn member_name(e: &ast::Expr) -> Option<String> {
+    match e {
+        ast::Expr::Paren(p) => member_name(&p.expr),
+        ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) => obj.as_ident().map(|o| format!("{}{OF}{}", o.sym, p.sym)),
+        _ => None,
+    }
+}
+
+/// `m.A` again.
+pub(super) struct Members;
+
+impl VisitMut for Members {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        if let ast::Expr::Ident(i) = e {
+            if let Some((of, name)) = i.sym.split_once(OF) {
+                let obj = Box::new(ast::Expr::Ident(ast::Ident::new_no_ctxt(of.into(), i.span)));
+                *e = ast::Expr::Member(ast::MemberExpr { span: i.span, obj, prop: ast::MemberProp::Ident(ast::IdentName::new(name.into(), i.span)) });
+            }
+            return;
+        }
+        e.visit_mut_children_with(self);
+    }
+}
+
+/// Whether there is an `__extends(...)`.
+struct Extends(bool);
+
+impl Visit for Extends {
+    fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        self.0 |= matches!(&c.callee, ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Ident(f) if &*f.sym == "__extends"));
+        c.visit_children_with(self);
+    }
+}
+
+/// Whether there is an `__extends(B, p)`.
+fn extended(stmts: &[ast::Stmt], p: &str) -> bool {
+    stmts.iter().any(|s| match s {
+        ast::Stmt::Expr(e) => match &*e.expr {
+            ast::Expr::Call(c) => {
+                matches!(&c.callee, ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Ident(f) if &*f.sym == "__extends")) && matches!(&c.args[..], [_, q] if matches!(&*q.expr, ast::Expr::Ident(q) if &*q.sym == p))
+            }
+            _ => false,
+        },
+        _ => false,
+    })
+}
+
 /// `(function (a) { ... })(b)` with `b` in the place of `a`, so that a class in
 /// it can extend `b`.
 fn another_name(s: &mut ast::Stmt, assigned: &HashSet<String>) {
@@ -763,6 +814,16 @@ fn another_name(s: &mut ast::Stmt, assigned: &HashSet<String>) {
         if let (ast::Pat::Ident(p), ast::Expr::Ident(v)) = (&f.function.params[at].pat, &*c.args[at].expr) {
             let (p, v) = (p.id.sym.to_string(), v.sym.to_string());
             if (p == v || !names.0.contains(&v)) && !assigned.contains(&p) && !assigned.contains(&v) {
+                body.visit_mut_with(&mut Global(&p, &v));
+                f.function.params.remove(at);
+                c.args.remove(at);
+                continue;
+            }
+        }
+        // `(function (_super) { __extends(B, _super); ... })(m.A)`
+        if let (ast::Pat::Ident(p), Some(v)) = (&f.function.params[at].pat, member_name(&c.args[at].expr)) {
+            let p = p.id.sym.to_string();
+            if extended(&body.stmts, &p) && !assigned.contains(&p) {
                 body.visit_mut_with(&mut Global(&p, &v));
                 f.function.params.remove(at);
                 c.args.remove(at);
@@ -830,6 +891,15 @@ impl VisitMut for Inside {
     fn visit_mut_stmts(&mut self, stmts: &mut Vec<ast::Stmt>) {
         stmts.visit_mut_children_with(self);
         *stmts = std::mem::take(stmts).into_iter().flat_map(one_by_one).collect();
+        let extends = |s: &ast::Stmt| {
+            let mut extends = Extends(false);
+            s.visit_with(&mut extends);
+            extends.0
+        };
+        if stmts.iter().any(extends) {
+            let assigned = super::captures::assigned(stmts);
+            stmts.iter_mut().for_each(|s| another_name(s, &assigned));
+        }
         let (mut at, mut any) = (0, false);
         while at < stmts.len() {
             let before = stmts[at].clone();
@@ -979,7 +1049,7 @@ fn holds(s: &ast::Stmt) -> Option<&ast::Ident> {
 
 /// Every name that is used.
 #[derive(Default)]
-struct Used(HashSet<String>);
+pub(super) struct Used(pub(super) HashSet<String>);
 
 impl Visit for Used {
     fn visit_ident(&mut self, i: &ast::Ident) {

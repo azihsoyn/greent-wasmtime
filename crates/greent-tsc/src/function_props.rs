@@ -98,6 +98,13 @@ impl Visit for Uses {
         self.store(super::strip(&u.arg));
         u.visit_children_with(self);
     }
+    fn visit_unary_expr(&mut self, u: &ast::UnaryExpr) {
+        // `delete f.x`
+        if let (ast::UnaryOp::Delete, ast::Expr::Member(m)) = (u.op, super::strip(&u.arg)) {
+            self.computed.extend(m.obj.as_ident().map(|i| i.sym.to_string()));
+        }
+        u.visit_children_with(self);
+    }
     fn visit_ident_name(&mut self, i: &ast::IdentName) {
         *self.names.entry(i.sym.to_string()).or_default() += 1;
     }
@@ -280,6 +287,12 @@ pub(super) fn any(files: &[Vec<ast::Stmt>]) -> bool {
             if let (true, Some(to)) = (super::is_member(&c.callee, "Object", "assign"), c.args.first()) {
                 let to = super::strip(&to.expr);
                 self.1 |= matches!(to, ast::Expr::Arrow(_) | ast::Expr::Fn(_)) || self.function(to);
+            }
+            if ["defineProperty", "defineProperties"].iter().any(|n| super::is_member(&c.callee, "Object", n)) {
+                let of_all = |a: &ast::ExprOrSpread| matches!(super::strip(&a.expr), ast::Expr::Lit(ast::Lit::Str(s)) if OF_ALL.contains(&&*s.value.to_string_lossy()));
+                // Those of classes are elsewhere.
+                let to = c.args.first().map(|a| super::strip(&a.expr)).filter(|to| !matches!(to, ast::Expr::Ident(i) if self.2.contains(&*i.sym)));
+                self.1 |= to.is_some_and(|to| self.function(to)) && !c.args.get(1).is_some_and(of_all);
             }
             c.visit_children_with(self);
         }

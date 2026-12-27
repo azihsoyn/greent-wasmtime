@@ -22,7 +22,7 @@ const ABSENT: &str = "AbortController AbortSignal Event EventTarget MessageChann
     ActiveXObject importScripts define Deno Bun requestAnimationFrame msCrypto";
 /// Members of those that there are.
 const MEMBERS: [(&str, &str); 12] = [
-    ("Object", "keys values entries fromEntries freeze isFrozen seal isSealed preventExtensions isExtensible is assign hasOwn create defineProperty defineProperties getPrototypeOf \
+    ("Object", "keys values entries fromEntries freeze isFrozen seal isSealed preventExtensions isExtensible is assign hasOwn create setPrototypeOf defineProperty defineProperties getPrototypeOf \
         getOwnPropertyNames getOwnPropertySymbols getOwnPropertyDescriptor getOwnPropertyDescriptors prototype"),
     ("Array", "isArray from of prototype"),
     ("ArrayBuffer", "isView prototype"),
@@ -304,13 +304,28 @@ impl VisitMut for Known<'_> {
     }
 
     fn visit_mut_stmts(&mut self, stmts: &mut Vec<ast::Stmt>) {
-        for mut s in std::mem::take(stmts) {
+        let mut rest = std::mem::take(stmts).into_iter();
+        while let Some(mut s) = rest.next() {
             let asked = s.is_if_stmt();
             s.visit_mut_with(self);
             match s {
                 ast::Stmt::Block(b) if asked && plain(&b) => stmts.extend(b.stmts),
                 s => stmts.push(s),
             }
+            // `if (true) return;`: what comes next never runs.
+            if asked && matches!(stmts.last(), Some(ast::Stmt::Return(_) | ast::Stmt::Throw(_))) {
+                break;
+            }
+        }
+        if rest.len() > 0 {
+            let mut vars = Vars::default();
+            let (kept, dropped): (Vec<_>, Vec<_>) = rest.partition(|s| matches!(s, ast::Stmt::Decl(ast::Decl::Fn(_))));
+            dropped.iter().for_each(|s| s.visit_with(&mut vars));
+            stmts.extend(kept);
+            stmts.extend(vars.0.into_iter().map(|i| {
+                let d = ast::VarDeclarator { span: i.span, name: ast::Pat::Ident(i.into()), init: None, definite: false };
+                ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span: d.span, decls: vec![d], ..Default::default() })))
+            }));
         }
     }
 

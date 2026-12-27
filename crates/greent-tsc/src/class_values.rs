@@ -17,7 +17,7 @@ pub(super) const FIRST: usize = 1 << 20;
 
 /// Functions of the language that can be values. The first ones are also
 /// known where they are given to a function (`desugar.rs`).
-const KNOWN: [&str; 28] = ["String", "Number", "Boolean", "Object", "Array", "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "URIError", "EvalError", "Map", "Set", "WeakMap", "WeakSet", "Date", "RegExp", "Promise", "Uint8Array", "Uint16Array", "Uint32Array", "Int8Array", "Int16Array", "Int32Array", "Float32Array", "Float64Array", "Uint8ClampedArray"];
+const KNOWN: [&str; 30] = ["String", "Number", "Boolean", "Object", "Array", "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "URIError", "EvalError", "Map", "Set", "WeakMap", "WeakSet", "Date", "RegExp", "Promise", "Uint8Array", "Uint16Array", "Uint32Array", "Int8Array", "Int16Array", "Int32Array", "Float32Array", "Float64Array", "Uint8ClampedArray", "ArrayBuffer", "DataView"];
 
 /// The static members of each class of `files`, and what it extends.
 struct Statics {
@@ -827,6 +827,11 @@ pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> Stri
                 (format!("a0 instanceof ArrayBuffer ? new {name}(a0) : new {name}(typeof a0 === \"object\" ? Array.from(a0 as any).map((v: any): number => Number(v)) : a0 === undefined ? 0 : Number(a0))"), "")
             }
             "RegExp" if line.is_empty() => ("a0 instanceof RegExp ? new RegExp(a0.source, a1 === undefined ? a0.flags : String(a1)) : new RegExp(a0 === undefined ? \"(?:)\" : String(a0), a1 === undefined ? \"\" : String(a1))".into(), "x instanceof RegExp"),
+            "ArrayBuffer" if line.is_empty() => ("new ArrayBuffer(Number(a0))".into(), ""),
+            "DataView" if line.is_empty() => {
+                takes.push("a2?: any".into());
+                ("new DataView(a0, a1, a2)".into(), "")
+            }
             "Promise" if line.is_empty() => ("new Promise<any>(a0)".into(), "x instanceof Promise"),
             _ if line.first().is_some_and(|c| super::makers::asks(&c.class)) => (format!("new $C{n}({}).{}()", gives.join(", "), super::makers::MADE), ""),
             _ => (format!("new $C{n}{types}({})", gives.join(", ")), ""),

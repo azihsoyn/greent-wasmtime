@@ -444,6 +444,12 @@ impl<'a> Compiler<'a> {
         func.label_ids += 1;
         self.bind_local(func, &of, ty);
         let this = |span| ident(&of, span);
+        if o.props.is_empty() && self.bare_literals.contains(&o.span.lo.0) {
+            if let Some((at, _)) = self.field(c, "__bare") {
+                self.expr(func, &this(o.span))?;
+                func.emit(&format!("i32.const 1\nstruct.set ${} {at}", self.cname(c)));
+            }
+        }
         let any = self.record_value(ty).is_some_and(|t| self.is_unknown(t));
         let loose = std::mem::replace(&mut self.loose, any);
         for p in &o.props {
@@ -657,6 +663,11 @@ impl<'a> Compiler<'a> {
         if let ([x, k], true, None) = (c.args.as_slice(), super::is_member(&c.callee, "Object", "hasOwn"), func.binding("Object")) {
             let ty = self.expr(func, &x.expr)?;
             return self.has_own(func, c.span, ty, &k.expr).map(Some);
+        }
+        if let ([x, p], true, true, None) = (c.args.as_slice(), self.loose_arrays(func), super::is_member(&c.callee, "Object", "setPrototypeOf"), func.binding("Object")) {
+            let args = vec![(*x.expr).clone(), (*p.expr).clone()];
+            let ast::Expr::Call(c) = super::this::call("__setProto", args, c.span) else { unreachable!() };
+            return self.call(func, &c).map(Some);
         }
         if super::is_member(&c.callee, "Object", "assign") && func.binding("Object").is_none() && c.args.iter().all(|a| a.spread.is_none()) {
             if let Some(ty) = self.assign_fields(func, c)? {

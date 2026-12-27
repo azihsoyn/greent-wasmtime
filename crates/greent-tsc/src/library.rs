@@ -192,6 +192,13 @@ impl<'a> Compiler<'a> {
                 return r;
             }
         }
+        // `sort(f)` for an `f` that may be `undefined`.
+        if let ("sort" | "toSorted", [f]) = (method, &args[..]) {
+            let ty_f = if spread || matches!(strip(&f.expr), ast::Expr::Arrow(_) | ast::Expr::Fn(_)) { Ty::Num } else { self.type_aside(func, &f.expr)? };
+            if ty_f == Ty::Undef || self.is_unknown(ty_f) {
+                return self.library_call(func, c.span, &format!("__array_{method}By"), ty, args.clone(), None);
+            }
+        }
         // In JavaScript the result can have another type than the elements.
         let other = match (method, &args[..]) {
             ("reduce" | "reduceRight", [f]) if self.loose_arrays(func) => match strip(&f.expr) {

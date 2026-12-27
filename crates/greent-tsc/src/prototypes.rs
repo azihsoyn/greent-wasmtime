@@ -113,7 +113,12 @@ fn created(e: &ast::Expr) -> Option<&str> {
         [_, about] => matches!(&*about.expr, ast::Expr::Object(o) if matches!(&o.props[..], [ast::PropOrSpread::Prop(p)] if matches!(&**p, ast::Prop::KeyValue(kv) if super::objects::prop_name(&kv.key).as_deref() == Some("constructor")))),
         _ => false,
     };
-    (fits && super::is_member(&c.callee, "Object", "create")).then(|| prototype(&c.args[0].expr))?
+    // `Q && Q.prototype`
+    let of = match super::strip(&c.args.first()?.expr) {
+        ast::Expr::Bin(b) if b.op == ast::BinaryOp::LogicalAnd && name(&b.left).is_some() && name(&b.left) == prototype(&b.right) => &b.right,
+        e => e,
+    };
+    (fits && super::is_member(&c.callee, "Object", "create")).then(|| prototype(of))?
 }
 
 /// What a statement says of a class.
@@ -209,6 +214,11 @@ fn defined(name: &str, o: &ast::ObjectLit) -> Option<Vec<ast::ClassMember>> {
 
 /// The class that statement `s` is about, and what it says.
 fn says(s: &ast::Stmt) -> Option<(String, Says)> {
+    // `if (Q) P.__proto__ = Q;`
+    if let ast::Stmt::If(ast::IfStmt { test, cons, alt: None, .. }) = s {
+        let q = name(test)?;
+        return says(cons).filter(|s| matches!(&s.1, Says::Extends(of) if of == q));
+    }
     let ast::Stmt::Expr(e) = s else { return None };
     match &*e.expr {
         ast::Expr::Assign(a) if a.op == ast::AssignOp::Assign => {
@@ -231,6 +241,9 @@ fn says(s: &ast::Stmt) -> Option<(String, Says)> {
                 }
             }
             let (of, prop) = member(&to)?;
+            if let ("__proto__", Some(p), Some(q)) = (prop, name(of), name(value)) {
+                return Some((p.to_string(), Says::Extends(q.to_string())));
+            }
             if let Some(p) = prototype(of) {
                 let what = match value {
                     ast::Expr::Fn(f) => Says::Members(vec![method(key(prop, span), f.function.clone(), ast::MethodKind::Method, false, span)]),
@@ -490,6 +503,10 @@ fn this_of_super(stmts: &mut Vec<ast::Stmt>, parent: &str) -> bool {
         return false;
     }
     stmts.pop();
+    // What is given to the parent can use `_this` later.
+    let mut early = super::nested::Used::default();
+    call.args.visit_with(&mut early);
+    let early = early.0.contains(&this);
     let ast::Stmt::Decl(ast::Decl::Var(v)) = stmts[at].clone() else { return false };
     let part = |decls: Vec<ast::VarDeclarator>| (!decls.is_empty()).then(|| ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { decls, ..(*v).clone() }))));
     let span = call.span;
@@ -498,8 +515,18 @@ fn this_of_super(stmts: &mut Vec<ast::Stmt>, parent: &str) -> bool {
     own.init = Some(Box::new(ast::Expr::This(ast::ThisExpr { span })));
     let mut after = v.decls[n + 1..].to_vec();
     after.visit_mut_with(&mut AsThis(&this));
-    after.insert(0, own);
-    let new = [part(v.decls[..n].to_vec()), Some(ast::Stmt::Expr(ast::ExprStmt { span, expr: Box::new(ast::Expr::Call(call)) })), part(after)];
+    let mut before = v.decls[..n].to_vec();
+    let mut set = None;
+    if early {
+        let ast::Pat::Ident(i) = &own.name else { return false };
+        let left = ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i.clone()));
+        let e = ast::Expr::Assign(ast::AssignExpr { span, op: ast::AssignOp::Assign, left, right: own.init.take().expect("just set") });
+        set = Some(ast::Stmt::Expr(ast::ExprStmt { span, expr: Box::new(e) }));
+        before.push(own);
+    } else {
+        after.insert(0, own);
+    }
+    let new = [part(before), Some(ast::Stmt::Expr(ast::ExprStmt { span, expr: Box::new(ast::Expr::Call(call)) })), set, part(after)];
     stmts.splice(at..=at, new.into_iter().flatten());
     true
 }
@@ -510,7 +537,8 @@ pub(super) fn is_error(name: &str) -> bool {
 }
 
 /// The class of function `f`, or nothing if it cannot be one.
-fn class(p: &str, f: &ast::Function, extends: Option<&str>, span: Span) -> Option<ast::Class> {
+/// `empty`: whether the constructor that it extends does nothing.
+fn class(p: &str, f: &ast::Function, extends: Option<&str>, empty: bool, span: Span) -> Option<ast::Class> {
     let mut body = f.body.clone()?;
     if let Some(at) = body.stmts.iter().position(|s| !gives_back(s, p)).filter(|&at| guard(&body.stmts[at], p)) {
         body.stmts.remove(at);
@@ -535,7 +563,7 @@ fn class(p: &str, f: &ast::Function, extends: Option<&str>, span: Span) -> Optio
             c.args = if error && !returned { Vec::new() } else { args };
             supers += 1;
         }
-        if supers == 0 && error {
+        if supers == 0 && (error || empty) {
             let callee = ast::Callee::Super(ast::Super { span });
             let call = ast::Expr::Call(ast::CallExpr { span, callee, ..Default::default() });
             body.stmts.insert(0, ast::Stmt::Expr(ast::ExprStmt { span, expr: Box::new(call) }));
@@ -593,6 +621,8 @@ pub(super) fn classes(stmts: &mut Vec<ast::Stmt>) {
             }
         }
     }
+    let empty = |s: &ast::Stmt| function(s).filter(|(_, f)| f.body.as_ref().is_some_and(|b| b.stmts.is_empty())).map(|(i, _)| i.sym.to_string());
+    let empty: HashSet<String> = stmts.iter().filter_map(empty).collect();
     let mut made: HashSet<String> = HashSet::new();
     let mut called = HashSet::new();
     for s in stmts.iter_mut() {
@@ -610,7 +640,7 @@ pub(super) fn classes(stmts: &mut Vec<ast::Stmt>) {
                     Says::Extends(parent) if *q == p => Some(&**parent),
                     _ => None,
                 });
-                let Some(class) = class(&p, f, extends, s.span()) else { continue };
+                let Some(class) = class(&p, f, extends, extends.is_some_and(|q| empty.contains(q)), s.span()) else { continue };
                 if without_new(f, &p) {
                     called.insert(p.clone());
                 }
@@ -826,5 +856,79 @@ impl VisitMut for OnThis {
             self.hides.insert(k);
         }
         *e = ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(all) });
+    }
+}
+
+/// The names of methods that are no identifiers, as in `"a/b"() { ... }`.
+#[derive(Default)]
+struct Quoted(HashSet<String>);
+
+impl Quoted {
+    fn add(&mut self, name: &str) {
+        // Those that a name in the text format of WebAssembly can have.
+        let fits = |c: char| c.is_ascii_alphanumeric() || "_$@/:-+*~!?=<>&|^#".contains(c);
+        if name.chars().all(fits) && name.starts_with(|c: char| !c.is_ascii_digit()) {
+            self.0.insert(name.to_string());
+        }
+    }
+}
+
+impl Visit for Quoted {
+    fn visit_class_method(&mut self, m: &ast::ClassMethod) {
+        match &m.key {
+            ast::PropName::Str(s) => self.add(&s.value.to_string_lossy()),
+            // It was one before.
+            ast::PropName::Ident(i) if i.sym.contains(|c: char| "/:-+*~!?=<>&|^#".contains(c)) => self.add(&i.sym),
+            _ => {}
+        }
+        m.visit_children_with(self);
+    }
+    // `P.prototype["a/b"] = ...`
+    fn visit_simple_assign_target(&mut self, t: &ast::SimpleAssignTarget) {
+        if let ast::SimpleAssignTarget::Member(m) = t {
+            if let (Some(_), ast::MemberProp::Computed(c)) = (prototype(&m.obj), &m.prop) {
+                if let ast::Expr::Lit(ast::Lit::Str(s)) = super::strip(&c.expr) {
+                    self.add(&s.value.to_string_lossy());
+                }
+            }
+        }
+        t.visit_children_with(self);
+    }
+}
+
+impl VisitMut for Quoted {
+    fn visit_mut_member_prop(&mut self, p: &mut ast::MemberProp) {
+        p.visit_mut_children_with(self);
+        let ast::MemberProp::Computed(c) = p else { return };
+        let ast::Expr::Lit(ast::Lit::Str(s)) = super::strip(&c.expr) else { return };
+        let name = s.value.to_string_lossy();
+        if self.0.contains(&*name) {
+            *p = ast::MemberProp::Ident(ast::IdentName::new((&*name).into(), c.span));
+        }
+    }
+    fn visit_mut_prop_name(&mut self, p: &mut ast::PropName) {
+        p.visit_mut_children_with(self);
+        let ast::PropName::Str(s) = p else { return };
+        let name = s.value.to_string_lossy();
+        if self.0.contains(&*name) {
+            *p = ast::PropName::Ident(ast::IdentName::new((&*name).into(), s.span));
+        }
+    }
+}
+
+pub(super) fn quoted_in(module: &mut ast::Module) {
+    let mut names = Quoted::default();
+    module.visit_with(&mut names);
+    if !names.0.is_empty() {
+        module.visit_mut_with(&mut names);
+    }
+}
+
+/// Methods with such names as those with any other.
+pub(super) fn quoted(files: &mut [Vec<ast::Stmt>]) {
+    let mut names = Quoted::default();
+    files.iter().for_each(|f| f.visit_with(&mut names));
+    if !names.0.is_empty() {
+        files.iter_mut().for_each(|f| f.visit_mut_with(&mut names));
     }
 }
