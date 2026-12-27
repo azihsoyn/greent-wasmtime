@@ -576,12 +576,12 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
         let exec = Executor::new(std::thread::available_parallelism()?.get(), None);
         if async_preemption {
             exec.preempt_for_wakes(PREEMPT_AFTER);
-            // Signals only workers running a task while others wait, and with
-            // timeouts every worker running one now and then: the timeouts
-            // are checked when the guest yields.
             if worker_io {
                 exec.defer_wakes_when_alone();
             }
+            // Signals only workers running a task while others wait, and with
+            // timeouts every worker running one now and then: the timeouts
+            // are checked when the guest yields.
             let check_every = timeout_check.map(|d| (d.as_nanos() / YIELD_EVERY.as_nanos()).max(1));
             let exec = exec.clone();
             std::thread::Builder::new().name("greent-preempt".into()).spawn(move || {
