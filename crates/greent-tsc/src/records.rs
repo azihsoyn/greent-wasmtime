@@ -1406,7 +1406,14 @@ impl<'a> Compiler<'a> {
             }
             // `[string, number][]` where a `Record<string, number | string>` is
             // expected: a record of numbers first.
-            let want = func.expected.filter(|(at, _)| *at == c.span && !self.in_javascript).and_then(|(_, h)| self.record_value(h));
+            let want = func.expected.filter(|(at, _)| *at == c.span && !self.in_javascript).and_then(|(_, h)| match h {
+                // `string | Json[] | { [k: string]: Json }`
+                Ty::Union(u) if !self.is_unknown(h) => {
+                    let all: Vec<Ty> = self.members(u).into_iter().filter_map(|t| self.record_value(t)).collect();
+                    if let [one] = all[..] { Some(one) } else { None }
+                }
+                h => self.record_value(h),
+            });
             let value = match ty {
                 Ty::Arr(k) => match self.elem(k) {
                     Ty::Obj(t) if self.is_tuple(t) && matches!(self.field(t, "0"), Some((_, Ty::Str))) => self.field(t, "1").map(|f| f.1),
@@ -1415,7 +1422,7 @@ impl<'a> Compiler<'a> {
                 _ => None,
             };
             if let (Some(to), Some(from)) = (want, value.map(|t| if t == Ty::Int { Ty::Num } else { t })) {
-                if to != from && !self.is_unknown(from) && !matches!(strip(&x.expr), ast::Expr::Array(_)) && self.assignable(to, from) {
+                if to != from && (!self.is_unknown(from) || self.is_unknown(to)) && !matches!(strip(&x.expr), ast::Expr::Array(_)) && self.assignable(to, from) {
                     let made = self.library_of(func, c.span, "__Object_fromEntries", vec![(*x.expr).clone()], &[from])?;
                     return self.with_value(func, c.span, made, |this, func, r| this.library_of(func, c.span, "__recordAs", vec![r], &[to, from])).map(Some);
                 }

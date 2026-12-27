@@ -4250,6 +4250,9 @@ impl<'a> Compiler<'a> {
         if b.op == B::NullishCoalescing {
             if matches!(opt::sure(&b.left), ast::Expr::Member(_)) {
                 func.missing = records::Missing::Flag;
+            } else if strip(&b.left).is_cond() {
+                // `(c ? f() : xs[i]) ?? y`
+                self.missing_in(func, &b.left, records::Missing::Undefined);
             }
             let (l, now) = self.expr_raw(func, &b.left)?;
             // Not for a read that comes later.

@@ -1235,10 +1235,17 @@ impl<'a> Compiler<'a> {
                         self.unify(&ta.type_ann, all, tps, env);
                     }
                 }
-                for (q, t) in ft.params.iter().zip(&sig.params) {
+                // `(a: A, b: B) => C` of a `(...xs: number[]) => number`: both
+                // are numbers.
+                let last = sig.params.len().saturating_sub(1);
+                let taken = |i: usize| match (sig.rest, sig.params.get(i.min(last))) {
+                    (true, Some(Ty::Arr(k))) if i >= last => Some(self.elem(*k)),
+                    _ => sig.params.get(i).copied(),
+                };
+                for (q, t) in ft.params.iter().enumerate().filter_map(|(i, q)| Some((q, taken(i)?))) {
                     if let ast::TsFnParam::Ident(b) = q {
                         if let Some(ta) = &b.type_ann {
-                            self.unify(&ta.type_ann, *t, tps, env);
+                            self.unify(&ta.type_ann, t, tps, env);
                         }
                     }
                 }

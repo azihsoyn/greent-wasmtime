@@ -238,6 +238,30 @@ impl VisitMut for Made {
 
 struct Calls(HashMap<String, ast::Function>);
 
+/// `function (this: unknown, ...a: A) { return f.apply(this, a); }`: a function
+/// value has no `this` here, so what is handed on makes no difference.
+fn hands_on(f: &mut ast::Function, with: &HashMap<String, ast::Function>) {
+    use ast::TsKeywordTypeKind as K;
+    struct Handed<'a>(&'a HashMap<String, ast::Function>);
+    impl VisitMut for Handed<'_> {
+        fn visit_mut_call_expr(&mut self, c: &mut ast::CallExpr) {
+            c.visit_mut_children_with(self);
+            if !matches!(applied(c), Some((ast::Expr::Ident(i), _)) if !self.0.contains_key(&*i.sym)) {
+                return;
+            }
+            if let Some(a) = c.args.first_mut().filter(|a| a.spread.is_none() && a.expr.is_this()) {
+                *a.expr = ident("undefined", a.expr.span());
+            }
+        }
+        fn visit_mut_function(&mut self, _: &mut ast::Function) {}
+        fn visit_mut_class(&mut self, _: &mut ast::Class) {}
+    }
+    let any = |t: &ast::TsType| matches!(t, ast::TsType::TsKeywordType(k) if matches!(k.kind, K::TsUnknownKeyword | K::TsAnyKeyword));
+    if f.this_param.as_ref().is_some_and(|t| t.type_ann.as_ref().is_some_and(|t| any(&t.type_ann))) {
+        f.body.visit_mut_with(&mut Handed(with));
+    }
+}
+
 impl VisitMut for Calls {
     fn visit_mut_fn_decl(&mut self, f: &mut ast::FnDecl) {
         f.function.visit_mut_children_with(self);
@@ -252,6 +276,9 @@ impl VisitMut for Calls {
     }
 
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        if let ast::Expr::Fn(f) = e {
+            hands_on(&mut f.function, &self.0);
+        }
         e.visit_mut_children_with(self);
         let ast::Expr::Call(c) = e else { return };
         // `Object.create(null)` as `{}`.
