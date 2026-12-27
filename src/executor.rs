@@ -105,6 +105,8 @@ struct Task {
     stack_hint: AtomicUsize,
     /// Compactor pass during which the task last went IDLE.
     idle_pass: AtomicU32,
+    /// How often in a row a run of the task ended with a preemption.
+    preemptions: AtomicU32,
     /// In `Shared::tasks`. A task is listed when it first parks: one that
     /// never parks has no stack to compact, and spawns skip the list's lock.
     listed: AtomicBool,
@@ -236,7 +238,7 @@ pub type PollIo = Box<dyn Fn() + Send + Sync>;
 struct Io {
     block_on: BlockOn,
     poll: PollIo,
-    /// Ticks left since a worker was last seen in a long task (`see_long`).
+    /// Ticks left since a long task last ran (`see_long`, `run_task`).
     /// Only then is the thread worth its context switches: otherwise a busy
     /// worker is soon back to look for I/O itself.
     long: AtomicUsize,
@@ -263,6 +265,8 @@ const LATE_IO: Duration = Duration::from_micros(3);
 const LATE_TURNS: usize = 64;
 /// How many ticks after a long task the I/O thread helps out.
 const LONG_TICKS: usize = 10;
+/// A task preempted this often in a row is a long one.
+const LONG_PREEMPTIONS: u32 = 3;
 /// A busy worker looks for I/O before every this many tasks (as in tokio).
 const POLL_IO_EVERY: u32 = 61;
 
@@ -1184,6 +1188,7 @@ impl Executor {
             chain_worker: AtomicUsize::new(NO_WORKER),
             stack_hint: AtomicUsize::new(0),
             idle_pass: AtomicU32::new(0),
+            preemptions: AtomicU32::new(0),
             listed: AtomicBool::new(false),
             guest_stack: AtomicU64::new(0),
             guest_sp: AtomicUsize::new(0),
@@ -1261,6 +1266,9 @@ fn run_task(ctx: &WorkerCtx, task: Arc<Task>) {
         ctx.exec.batch_since[ctx.id].store(0, Ordering::Relaxed);
     }
     task.chain_worker.store(NO_WORKER, Ordering::Relaxed);
+    if ctx.requeue_global.get() != me && task.preemptions.load(Ordering::Relaxed) != 0 {
+        task.preemptions.store(0, Ordering::Relaxed);
+    }
     ctx.owner.set(std::ptr::null());
     ctx.owner_cx.set(None);
     ctx.current.set(std::ptr::null());
@@ -1296,6 +1304,13 @@ fn run_task(ctx: &WorkerCtx, task: Arc<Task>) {
     }
     // Woken while running: a self-wake from a yield, or a notify that raced the park.
     if ctx.requeue_global.get() == me {
+        let n = task.preemptions.load(Ordering::Relaxed) + 1;
+        task.preemptions.store(n, Ordering::Relaxed);
+        if n >= LONG_PREEMPTIONS
+            && let Some(io) = ctx.exec.io.get()
+        {
+            io.long.store(LONG_TICKS, Ordering::Relaxed);
+        }
         ctx.exec.preempted.push(task);
         ctx.exec.wake_one();
     } else {
