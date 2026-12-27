@@ -55,6 +55,8 @@ mod factories;
 mod accessors;
 mod keys;
 mod known;
+mod last_uses;
+mod empties;
 mod lazy;
 mod makers;
 mod packages;
@@ -335,6 +337,8 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             assigned_inside: HashSet::new(),
             top_groups: Vec::new(),
             steady: read_only::steady(module, &|s| at(s).starts_with("library.ts:")),
+            last_casts: last_uses::last_casts(module),
+            empties: empties::types(module),
             stored_fields: instances::stored(module, &|s| at(s).starts_with("library.ts:")),
             no_class: &no_class,
             generic_objects: HashMap::new(),
@@ -367,6 +371,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             relearn,
             top_vars: HashMap::new(),
             used_early: RefCell::new(BTreeSet::new()),
+            late_error: None,
             heir: Cell::new(None),
             asked_returns: RefCell::default(),
             absent: RefCell::new(HashSet::new()),
@@ -637,6 +642,10 @@ struct Compiler<'a> {
     top_groups: Vec<String>,
     /// Arguments that are arrays which never change (`read_only.rs`).
     steady: HashSet<u32>,
+    /// Casts of objects that nothing uses afterwards (`last_uses.rs`).
+    last_casts: HashSet<u32>,
+    /// The types of array and object literals where an `unknown` is wanted (`empties.rs`).
+    empties: HashMap<u32, Box<ast::TsType>>,
     /// The fields that the program stores into (`instances.rs`).
     stored_fields: HashSet<String>,
     assigned_inside: HashSet<String>,
@@ -786,6 +795,8 @@ struct Compiler<'a> {
     /// were declared.
     top_vars: HashMap<String, &'a ast::VarDeclarator>,
     used_early: RefCell<BTreeSet<String>>,
+    /// What a class lacked, if `find_types` can find it.
+    late_error: Option<String>,
     /// What `this` is in the interface that the next `object_members` reads,
     /// for one that extends it.
     heir: Cell<Option<Ty>>,
@@ -1106,10 +1117,7 @@ impl<'a> Compiler<'a> {
                 self.decls.insert(f.ident.sym.to_string(), &f.function);
             }
         }
-        self.declare_classes(&stmts)?;
-        let mut inside = narrow::AssignedInside::default();
-        swc_ecma_visit::VisitWith::visit_with(module, &mut inside);
-        self.assigned_inside = inside.vars;
+        // Before the classes, which can name `typeof x`.
         for s in &stmts {
             if let ast::Stmt::Decl(ast::Decl::Var(v)) = s {
                 for d in &v.decls {
@@ -1119,8 +1127,16 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
+        match self.declare_classes(&stmts) {
+            // `f!: typeof x`: as for functions below.
+            Err(e) if !self.used_early.borrow().is_empty() => _ = self.late_error.get_or_insert(e),
+            r => r?,
+        }
+        let mut inside = narrow::AssignedInside::default();
+        swc_ecma_visit::VisitWith::visit_with(module, &mut inside);
+        self.assigned_inside = inside.vars;
         // Signatures first, so calls may come before the declaration.
-        let mut later = None;
+        let mut later = self.late_error.take();
         for s in &stmts {
             if let ast::Stmt::Decl(ast::Decl::Fn(f)) = s {
                 if f.function.type_params.is_some() {
@@ -1321,6 +1337,15 @@ impl<'a> Compiler<'a> {
                 if self.dynamic_step(&mut out)? {
                     self.compile_instances(&mut out, &mut instances)?;
                     continue;
+                }
+                // Fields that are read through another type, as those of a
+                // `Handler<string>` as a `Handler<any>`, can need adapters,
+                // and these can need more of what is above.
+                if !self.in_javascript && !self.accesses.borrow().is_empty() {
+                    self.access_funcs()?;
+                    if taken < self.takes.borrow().len() {
+                        continue;
+                    }
                 }
                 break;
             };
@@ -3167,7 +3192,8 @@ impl<'a> Compiler<'a> {
                 // `Object.fromEntries(all) as Record<string, number>`: nothing
                 // else has the record, so it can become another one.
                 if let (Some(to), Some(from), false) = (self.record_value(want), self.record_value(got), self.in_javascript) {
-                    let made = matches!(strip(&a.expr), E::Call(c) if is_member(&c.callee, "Object", "fromEntries"));
+                    let made = matches!(strip(&a.expr), E::Call(c) if is_member(&c.callee, "Object", "fromEntries")) || self.last_casts.contains(&a.span.lo.0)
+                        || matches!(strip(&a.expr), E::Seq(s) if applied::is_last_use(s));
                     if made && want != got && self.is_unknown(from) && !self.is_unknown(to) && !func.name.starts_with("__") {
                         let from = [to, from];
                         self.with_value(func, a.span, got, |this, func, x| this.library_of(func, a.span, "__recordAs", vec![x], &from))?;

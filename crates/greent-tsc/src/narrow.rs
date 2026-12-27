@@ -457,6 +457,13 @@ impl<'a> Compiler<'a> {
                 all.extend(self.narrow_more(func, &plain, negate, &all));
                 all
             }
+            t if self.with_field(func, t, negate, so_far).is_some() => {
+                let mut all = so_far.to_vec();
+                all.extend(self.with_field(func, t, negate, so_far));
+                let more = self.narrow_more(func, t, negate, &all);
+                all.extend(more);
+                all
+            }
             t if self.discriminated(func, t, negate, so_far).is_some() => {
                 self.discriminated(func, t, negate, so_far).into_iter().collect()
             }
@@ -647,6 +654,33 @@ impl<'a> Compiler<'a> {
         let chain = |e: &ast::Expr| matches!(strip(e), ast::Expr::OptChain(_));
         let there = |e: &ast::Expr| self.known_path(func, so_far, e).is_some_and(|(_, t)| !self.is_unknown(t) && !t.nullish() && self.non_nullish(t) == t && t != Ty::Any);
         same && (chain(&b.left) && there(&b.right) || chain(&b.right) && there(&b.left))
+    }
+
+    /// `x.a` as a condition, or `x.a !== undefined`: `x` is one of the members
+    /// of its union that have an `a`.
+    fn with_field(&self, func: &Func, test: &ast::Expr, negate: bool, so_far: &[(String, Ty)]) -> Option<(String, Ty)> {
+        if self.in_javascript || func.name.starts_with("__") {
+            return None;
+        }
+        let e = match strip(test) {
+            ast::Expr::Bin(b) => {
+                let (e, neg, _, undef) = super::values::nullish_test(b)?;
+                (undef && neg != negate).then(|| strip(e))?
+            }
+            e if !negate => e,
+            _ => return None,
+        };
+        let ast::Expr::Member(m) = e else { return None };
+        let name = super::objects::field_name(&m.prop)?;
+        let has = |t: Ty| match t {
+            Ty::Obj(c) if matches!(self.classes[c].object, Some(super::objects::Object::Shape(_))) => self.field(c, &name).is_some_and(|(_, t)| t != Ty::Undef),
+            _ => true,
+        };
+        let (key, declared) = self.path_after(func, so_far, &m.obj)?;
+        let Ty::Union(u) = known(func, so_far, &key).unwrap_or(declared) else { return None };
+        let all = self.members(u);
+        let kept: Vec<Ty> = all.iter().copied().filter(|t| has(*t)).collect();
+        (!kept.is_empty() && kept.len() < all.len()).then(|| (key, self.union_of(kept)))
     }
 
     /// `x.kind === "a"`, where only some members of the union `x` have that

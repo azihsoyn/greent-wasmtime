@@ -133,6 +133,11 @@ greent-tsc is written in Rust and parses with swc, so it can be built into green
 - `Promise.allSettled([a, b])` of promises of different types gives a tuple, as `Promise.all` does
 - `T extends { default: unknown }` holds only if `T` always has a `default`. The literals of a table keep their types also where `O` is inside of the type of the parameter, such as `options: O` in `command({ options: { port: { kind: "number" } } })`
 - In `o.short ? a : b`, `a` is not compiled if the type argument of `o` has no `short` (`decided.rs`)
+- A `[]` or `{ ... }` that is put where an `unknown` is wanted is made with the type that the same place is cast to, as in `(v.a as string[]).push("x")`, if there is only one such type (`empties.rs`). Before, the cast made a copy, and what the program wrote was lost without a message. A place that is cast to several types, or a value that is cast under another name, still gives a copy
+- A `Record<string, unknown>` that a function made with `{}` and casts at its end, as in `return { values: values as Record<string, V> }`, is made into another `Record` (`last_uses.rs`)
+- The `[]` in `r.exec(s) ?? []` is a match without groups
+- After `x instanceof Map`, `x.get(k)` gives `undefined` for a `Map` whose keys have another type
+- `infer` in a conditional type also works in methods (`run(i: I): infer O`) and in `O | Promise<O>`. Before, the type did not match, and a value could become `undefined` without a message
 - A `() => Promise<number>` can be a `() => Promise<unknown>`: the promise is converted when the function returns it (`promise_as`, `promises.rs`). `Spec` remembers which conversions a program needs. A `Promise<number>[]` cannot be a `Promise<unknown>[]` yet
 - `const api = { a() { api.b(); } }` without a type gets it from the literal, and what its functions say of `api` follows in the next compile (`own_name.rs`)
 - `(p ?? {}) as Record<string, unknown>` of an object that is no record is a copy, so a store into it does not change `p`

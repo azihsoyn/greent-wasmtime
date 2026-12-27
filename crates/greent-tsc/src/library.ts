@@ -6693,6 +6693,12 @@ class RegExpMatchArray extends __Iterable<string> {
   toJSON(): unknown { return this.items; }
 }
 type RegExpExecArray = RegExpMatchArray;
+// `[]` in `const [, a, b] = r.exec(s) ?? []`.
+function __noMatch(): RegExpMatchArray {
+  const m = new RegExp("").exec("")!;
+  m.items = new Array<string | undefined>(100);
+  return m;
+}
 // Where the groups of a match start and end, for the flag `d`.
 class RegExpIndicesArray extends __Iterable<[number, number]> {
   items: ([number, number] | undefined)[];

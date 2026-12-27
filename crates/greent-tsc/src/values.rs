@@ -239,10 +239,14 @@ impl<'a> Compiler<'a> {
             (beside, ..) => beside,
         };
         let hint = hint.filter(|h| beside.is_none() || *h != left);
-        self.missing_in(func, &b.right, missing);
-        let r = self.arm(func, &b.right, hint.or(beside).or(Some(left)));
+        // `r.exec(s) ?? []`: a match without groups.
+        let none = matches!(strip(&b.right), ast::Expr::Array(a) if a.elems.is_empty()) && !self.in_javascript && self.library_class(left, "RegExpMatchArray").is_some();
+        let none = none.then(|| super::this::call("__noMatch", Vec::new(), b.right.span()));
+        let other = none.as_ref().unwrap_or(&b.right);
+        self.missing_in(func, other, missing);
+        let r = self.arm(func, other, hint.or(beside).or(Some(left)));
         func.narrow = state;
-        self.forget_assigned(func, &b.right);
+        self.forget_assigned(func, other);
         let (mut r, right) = r?;
         if super::desugar::never(&b.right).is_some() {
             r = left;

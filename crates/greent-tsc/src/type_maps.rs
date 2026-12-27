@@ -710,6 +710,17 @@ impl<'a> Compiler<'a> {
                 return Ok(!literals.is_empty());
             }
             _ if self.is_unknown(ty) && infers(want) => return Ok(false),
+            // `O | Promise<infer O>`: the `infer` that stands alone comes last.
+            ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u)) if infers(want) => {
+                let alone = |t: &ast::TsType| matches!(strip_ts(t), ast::TsType::TsInferType(_));
+                let (last, first): (Vec<&ast::TsType>, Vec<&ast::TsType>) = u.types.iter().map(|t| &**t).partition(|t| alone(t));
+                for t in first.into_iter().chain(last) {
+                    if self.extends(ty, literals, t, found)? {
+                        return Ok(true);
+                    }
+                }
+                return Ok(false);
+            }
             // `{ required: true } | { default: unknown }`
             ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u))
                 if matches!(ty, Ty::Obj(_)) && u.types.iter().all(|t| matches!(strip_ts(t), ast::TsType::TsTypeLit(_))) =>
@@ -788,11 +799,19 @@ impl<'a> Compiler<'a> {
                 let Ty::Obj(c) = ty else { return Ok(false) };
                 let all = self.members_of(c, l.span)?;
                 for m in &l.members {
-                    let ast::TsTypeElement::TsPropertySignature(p) = m else { return self.err(l.span, "this type is not supported yet") };
-                    let (ast::Expr::Ident(i), Some(t)) = (&*p.key, &p.type_ann) else { return self.err(p.span, "this type is not supported yet") };
+                    let (key, optional, t) = match m {
+                        ast::TsTypeElement::TsPropertySignature(ast::TsPropertySignature { key, optional, type_ann: Some(t), .. }) => (key, *optional, Cow::Borrowed(&*t.type_ann)),
+                        // `run(x: infer I): infer O`
+                        ast::TsTypeElement::TsMethodSignature(ast::TsMethodSignature { span, key, optional, params, type_ann: Some(t), type_params: None, .. }) => {
+                            let f = ast::TsFnType { span: *span, params: params.clone(), type_params: None, type_ann: t.clone() };
+                            (key, *optional, Cow::Owned(ast::TsType::TsFnOrConstructorType(ast::TsFnOrConstructorType::TsFnType(f))))
+                        }
+                        _ => return self.err(l.span, "this type is not supported yet"),
+                    };
+                    let ast::Expr::Ident(i) = &**key else { return self.err(l.span, "this type is not supported yet") };
                     match all.iter().find(|m| *m.name == *i.sym) {
-                        Some(m) if self.extends(m.ty, &m.literals, &t.type_ann, found)? => {}
-                        None if p.optional => {}
+                        Some(m) if self.extends(m.ty, &m.literals, &t, found)? => {}
+                        None if optional => {}
                         _ => return Ok(false),
                     }
                 }
@@ -850,7 +869,7 @@ impl<'a> Compiler<'a> {
     fn written_out(&self, name: &str, args: &[Box<ast::TsType>]) -> Option<ast::TsType> {
         let (params, mut body) = match (self.aliases.get(name), self.generic_objects.get(name)) {
             (Some(a), _) => (&a.type_params, (*a.type_ann).clone()),
-            (None, Some(o)) if o.extends.is_empty() && o.members.iter().all(|m| matches!(m, ast::TsTypeElement::TsPropertySignature(_))) => {
+            (None, Some(o)) if o.extends.is_empty() && o.members.iter().all(|m| matches!(m, ast::TsTypeElement::TsPropertySignature(_) | ast::TsTypeElement::TsMethodSignature(_))) => {
                 (o.type_params, ast::TsType::TsTypeLit(ast::TsTypeLit { span: Span::default(), members: o.members.to_vec() }))
             }
             _ => return None,

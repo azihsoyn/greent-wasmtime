@@ -294,7 +294,18 @@ impl Compiler<'_> {
         let all = if let Ty::Union(u) = want { self.members(u) } else { vec![want] };
         let lists: Vec<Ty> = all.into_iter().filter(|t| matches!(t, Ty::Arr(_))).collect();
         let &[to @ Ty::Arr(k)] = &lists[..] else { return Ok(got) };
-        if !(self.copies_items((to, got)) || cast && listed) || !listed && !matches!(self.type_aside(func, obj), Ok(Ty::Arr(_))) {
+        // `[string, unknown][]` as `[unknown, unknown][]`
+        let pairs = match (self.elem(k), got) {
+            (Ty::Obj(w), Ty::Arr(g)) => match self.elem(g) {
+                Ty::Obj(g) if w != g && self.is_tuple(w) && self.is_tuple(g) => {
+                    let (w, g) = (&self.classes[w].fields, &self.classes[g].fields);
+                    w.len() == g.len() && w.iter().zip(g).all(|(w, g)| self.assignable(w.1, g.1))
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        if !(self.copies_items((to, got)) || pairs || cast && listed) || !listed && !matches!(self.type_aside(func, obj), Ok(Ty::Arr(_))) {
             return Ok(got);
         }
         self.library_call_as(func, c.span, "__array_filterAs", got, Vec::new(), self.elem(k))?;

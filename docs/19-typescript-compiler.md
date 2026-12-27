@@ -132,6 +132,11 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 - 型の違う Promise の `Promise.allSettled([a, b])` は、`Promise.all` と同じく組（タプル）を返す
 - `T extends { default: unknown }` は、`T` に `default` が必ずあるときだけ成り立つ。`command({ options: { port: { kind: "number" } } })` の `options: O` のように、引数の型の中にある `O` でもリテラルの型が残る
 - `o.short ? a : b` で、`o` の型引数に `short` が無ければ、`a` はコンパイルしない（`decided.rs`）
+- `unknown` の場所に置いた `[]` や `{ … }` は、同じ場所への型変換（`(v.a as string[]).push("x")`）が 1 種類だけなら、最初からその型で作る（`empties.rs`）。以前は型変換が写しを作り、書き込みが黙って消えていた。同じ場所を 2 種類以上の型に変換するときや、別の名前から変換するときは、今も写しになる
+- `return { values: values as Record<string, V> }` のように、その関数が `{}` から作った `Record<string, unknown>` を最後に型変換するときは、別の `Record` に作り替える（`last_uses.rs`）
+- `r.exec(s) ?? []` の `[]` は、グループの無い一致になる
+- `x instanceof Map` のあとの `x.get(k)` は、キーの型が合わない `Map` では `undefined` になる
+- 条件型の `infer` は、メソッド（`run(i: I): infer O`）と `O | Promise<O>` の中でも使える。以前は当てはまらないとされ、値が黙って `undefined` になることがあった
 - `number` を入れる `Record`・`Map`・`Set` は、`unknown` を入れるものと持ち方が違う。引数を読むだけの関数には、配列と同じように写しを渡す（`read_only.rs`）。関数がそれを書き換えるか、取っておくか、返すなら、その呼び出しはエラーになる。`xs.map(f)` のように作ったばかりでほかに持ち主のない配列は、いつでも広い型の配列にできる
 - `() => Promise<number>` は `() => Promise<unknown>` として使える。関数が返すときに Promise を変換する（`promises.rs` の `promise_as`）。どの変換が要るかは `Spec` が覚える。`Promise<number>[]` を `Promise<unknown>[]` にすることはまだできない
 - 型を書かない `const api = { a() { api.b(); } }` は、型をリテラルから決める。中の関数が使う `api` の型は、次のコンパイルで決まる（`own_name.rs`）
