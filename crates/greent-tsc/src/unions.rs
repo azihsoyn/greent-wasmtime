@@ -244,25 +244,26 @@ impl<'a> Compiler<'a> {
     /// `typeof`.
     fn undeclared(&self, func: &Func, e: &ast::Expr) -> bool {
         let ast::Expr::Ident(i) = super::strip(e) else { return false };
-        let n = &*i.sym;
-        let is = self.loose_arrays(func)
-            && n != "undefined"
+        let is = self.loose_arrays(func) && self.is_unknown_name(func, &i.sym);
+        if is {
+            self.absent.borrow_mut().insert(i.sym.to_string());
+        }
+        is
+    }
+
+    pub(super) fn is_unknown_name(&self, func: &Func, n: &str) -> bool {
+        n != "undefined"
             && func.binding(n).is_none()
             && !self.globals.contains_key(n)
             && !self.top_vars.contains_key(n)
             && !self.fns.contains_key(n)
             && !self.generics.contains_key(n)
             && !self.class_ids.contains_key(n)
-            && !self.generic_classes.contains_key(n);
-        if is {
-            self.absent.borrow_mut().insert(n.to_string());
-        }
-        is
+            && !self.generic_classes.contains_key(n)
     }
 
     /// The use of a name that is nowhere declared, after a `typeof` of it: it
-    /// throws if the program comes there. Without a `typeof`, it is an error
-    /// of the compiler.
+    /// throws if the program comes there.
     pub(super) fn absent(&mut self, func: &mut Func, span: swc_common::Span, name: &str) -> R<Ty> {
         let unknown = self.unknown();
         func.emit("global.get $undef");

@@ -1311,3 +1311,9 @@ fn js_table_methods_match_node() {
 fn js_stored_values_match_node() {
     run_file("js-stored-values", "js");
 }
+
+/// Names that nothing declares.
+#[test]
+fn js_undeclared_matches_node() {
+    run_file("js-undeclared", "js");
+}

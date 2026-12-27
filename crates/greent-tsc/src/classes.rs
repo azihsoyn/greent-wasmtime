@@ -1233,6 +1233,9 @@ impl<'a> Compiler<'a> {
         let ast::Expr::Ident(c) = &*n.callee else {
             return self.err(n.span, "only classes can be constructed");
         };
+        if self.is_absent(func, &c.sym) {
+            return self.absent(func, c.span, &c.sym);
+        }
         if &*c.sym == "Array" && !self.class_ids.contains_key("Array") && !self.generic_classes.contains_key("Array") {
             return self.new_array(func, n, hint);
         }

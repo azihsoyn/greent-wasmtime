@@ -80,6 +80,7 @@ mod threads;
 mod templates;
 mod this;
 mod typed;
+mod undeclared;
 mod dynamic;
 mod unicode;
 mod unions;
@@ -201,6 +202,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) 
     // only ever narrow, so this ends.
     let mut spec = Spec::default();
     let no_class = ast::Class::default();
+    let nowhere = undeclared::names(module);
     loop {
         let mut c = Compiler {
             at: &at,
@@ -259,6 +261,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) 
             top_vars: HashMap::new(),
             used_early: RefCell::new(BTreeSet::new()),
             absent: RefCell::new(HashSet::new()),
+            nowhere: &nowhere,
             unsigned: HashSet::new(),
             takes: RefCell::new(Vec::new()),
             inferring: Vec::new(),
@@ -471,6 +474,8 @@ struct Compiler<'a> {
     used_early: RefCell<BTreeSet<String>>,
     /// The names that code asks for with `typeof` and that are not there.
     absent: RefCell<HashSet<String>>,
+    /// The names that are read and that nothing declares (`undeclared.rs`).
+    nowhere: &'a HashSet<String>,
     /// The library's functions whose types were left out.
     unsigned: HashSet<String>,
     /// The types that an `unknown` is turned into (`takes.rs`).
@@ -2303,7 +2308,14 @@ impl<'a> Compiler<'a> {
                 Ok(self.fn_value(func, &i.sym))
             }
             E::Arrow(_) | E::Fn(_) => self.closure(func, e, None),
-            E::Ident(i) if func.binding(&i.sym).is_none() && self.absent.borrow().contains(&*i.sym) => self.absent(func, i.span, &i.sym),
+            E::Ident(i) if func.binding(&i.sym).is_none() && self.is_absent(func, &i.sym) => {
+                if i.optional {
+                    // `globalThis.x`
+                    func.emit("global.get $undef");
+                    return Ok(self.unknown());
+                }
+                self.absent(func, i.span, &i.sym)
+            }
             E::Ident(i) => {
                 let raw = std::mem::take(&mut func.raw);
                 let (var, ty) = self.var(func, i.span, &i.sym)?;
@@ -3241,10 +3253,11 @@ impl<'a> Compiler<'a> {
             _ => false,
         };
         if let ast::Expr::Ident(i) = &**callee {
-            if !named && self.absent.borrow().contains(&*i.sym) {
+            if !named && !i.optional && func.binding(&i.sym).is_none() && self.is_absent(func, &i.sym) {
                 return self.expr(func, callee);
             }
-            if !named && func.binding(&i.sym).is_none() && !self.globals.contains_key(&*i.sym) {
+            let undefined = i.optional && self.is_absent(func, &i.sym);
+            if !named && !undefined && func.binding(&i.sym).is_none() && !self.globals.contains_key(&*i.sym) {
                 self.signed(i.span, &i.sym)?;
                 return self.err(i.span, format!("`{}` is not a function", i.sym));
             }

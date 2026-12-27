@@ -917,6 +917,10 @@ impl VisitMut for File {
             if let (ast::Expr::Ident(g), ast::MemberProp::Ident(p)) = (&*m.obj, &m.prop) {
                 if &*g.sym == "globalThis" {
                     *e = ident(&p.sym, m.span);
+                    if let ast::Expr::Ident(i) = e {
+                        // It is `undefined` if there is no such name.
+                        i.optional = true;
+                    }
                     return;
                 }
             }
