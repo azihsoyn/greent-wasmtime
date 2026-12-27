@@ -296,6 +296,7 @@ impl<'a> Compiler<'a> {
                 Some(Ty::Null) | None if self.in_javascript => args.push(self.unknown()),
                 // Nothing can say what it is.
                 None if n.args.as_ref().is_none_or(|a| a.is_empty()) || !self.told_by_ctor(decl, p) => args.push(self.unknown()),
+                Some(Ty::Null) if matches!(&*c.sym, "Map" | "Set") => args.push(self.unknown()),
                 // `new Set(x)` of an `any`
                 None if matches!(&*c.sym, "Map" | "Set") && matches!(n.args.as_deref(), Some([a]) if self.type_aside(func, &a.expr).is_ok_and(|t| self.is_unknown(t) || matches!(t, Ty::Arr(k) if self.is_unknown(self.elem(k))))) => args.push(self.unknown()),
                 Some(Ty::Null) | None => {
@@ -480,6 +481,9 @@ impl<'a> Compiler<'a> {
                         // `get(CLOCK)` of a `Token<Clock>` gives a `Clock`,
                         // though a `Clock | null` is expected.
                         Some(_) if !self.in_javascript && f.params.iter().any(|q| self.held_by_class(super::ctors::annotation(&q.pat), &p, 0)) => false,
+                        // `return xs.reduce((a, b) => ...)` of a `number[]` where
+                        // a `number | null` is expected.
+                        Some(_) if !self.in_javascript && matches!(&*name, "__array_reduce1" | "__array_reduceRight1") => false,
                         // The elements of the array whose method this is. The
                         // new array becomes another one later (`fresh_as`).
                         Some(Ty::Obj(_)) if !self.in_javascript && matches!(w, Ty::Obj(_)) && name.starts_with("__array_") && matches!(super::ctors::annotation(&f.params[0].pat).map(super::strip_ts), Some(ast::TsType::TsArrayType(a)) if bare_name(&a.elem_type) == Some(&p)) => false,
@@ -503,6 +507,9 @@ impl<'a> Compiler<'a> {
                 Some(Ty::Null) | None if self.in_javascript => args.push(self.unknown()),
                 // The elements of a `null[]`.
                 Some(Ty::Null) if name.starts_with("__array_") => args.push(Ty::Null),
+                // `keys.map((k) => [k, null])`
+                Some(Ty::Null) if name == "__pair" => args.push(Ty::Null),
+                Some(Ty::Null) if matches!(&*name, "__Object_fromEntries" | "__recordAs") => args.push(self.unknown()),
                 Some(Ty::Null) | None => {
                     let of = f.type_params.as_ref().and_then(|t| t.params.iter().find(|t| *t.name.sym == **p));
                     // One that no parameter names, as in `get<T>(k: string): T`,
@@ -1186,6 +1193,22 @@ impl<'a> Compiler<'a> {
                 };
                 self.unify(&u.types[value], got, tps, env);
             }
+            // `T | null` for a number, and `T | Promise<T> | undefined` or
+            // `Awaitable<T> | undefined`: without what can be missing.
+            (ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u)), got) if self.or_missing(u, got, tps) => {
+                let left: Vec<Ty> = match got {
+                    Ty::Union(m) => self.members(m).into_iter().filter(|m| !u.types.iter().any(|t| nullish_keyword(t) == Some(*m))).collect(),
+                    one => vec![one],
+                };
+                let types: Vec<Box<ast::TsType>> = u.types.iter().filter(|t| nullish_keyword(t).is_none()).cloned().collect();
+                if !left.is_empty() {
+                    let rest = match <[Box<ast::TsType>; 1]>::try_from(types) {
+                        Ok([one]) => *one,
+                        Err(types) => ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(ast::TsUnionType { span: u.span, types })),
+                    };
+                    self.unify(&rest, self.union_of(left), tps, env);
+                }
+            }
             // `A<T> | B<T> | T | null`: each member for what it can be.
             (ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u)), got)
                 if matches!(got, Ty::Union(_)) || u.types.iter().filter(|t| generic_name(t).is_some() || matches!(super::strip_ts(t), ast::TsType::TsTypeLit(_))).count() > 1 =>
@@ -1280,6 +1303,18 @@ impl<'a> Compiler<'a> {
             }
             _ => {}
         }
+    }
+
+    /// Whether union `u` in TypeScript is a type parameter, a type and its
+    /// promise, or an alias with type arguments, or else `null` or `undefined`.
+    fn or_missing(&self, u: &ast::TsUnionType, got: Ty, tps: &[String]) -> bool {
+        let rest: Vec<&ast::TsType> = u.types.iter().map(|t| &**t).filter(|t| nullish_keyword(t).is_none()).collect();
+        !self.in_javascript && rest.len() < u.types.len() && !matches!(got, Ty::Null | Ty::Undef | Ty::Void) && !self.is_unknown(got)
+            && match rest[..] {
+                [t] => bare_name(t).is_some_and(|n| tps.iter().any(|p| p == n)) && !matches!(got, Ty::Union(_)) || generic_name(t).is_some_and(|n| self.aliases.contains_key(n)),
+                [t, p] => is_promise_of(p, t) || is_promise_of(t, p),
+                _ => false,
+            }
     }
 
     /// Whether `t` is a `Token<p>` or a union with one, where `Token` is a
@@ -1386,6 +1421,15 @@ impl<'a> Compiler<'a> {
             *i += 1;
         }
         Ok(())
+    }
+}
+
+/// The type of `null` and `undefined`, if `t` is one of them.
+fn nullish_keyword(t: &ast::TsType) -> Option<Ty> {
+    match super::strip_ts(t) {
+        ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsNullKeyword => Some(Ty::Null),
+        ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsUndefinedKeyword => Some(Ty::Undef),
+        _ => None,
     }
 }
 

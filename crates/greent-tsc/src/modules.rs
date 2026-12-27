@@ -110,11 +110,19 @@ fn streams(m: &mut ast::Module, script: bool) {
         process: bool,
         /// The names of all of `node:fs`.
         fs: HashSet<String>,
+        /// The same of `node:path`, which is its own `posix`.
+        path: HashSet<String>,
         found: HashSet<&'static str>,
     }
     impl VisitMut for Parts {
         fn visit_mut_member_expr(&mut self, m: &mut ast::MemberExpr) {
             m.visit_mut_children_with(self);
+            if let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) = &*m.obj {
+                if &*p.sym == "posix" && matches!(&**obj, ast::Expr::Ident(i) if self.path.contains(&*i.sym)) {
+                    m.obj = obj.clone();
+                    return;
+                }
+            }
             let (ast::Expr::Ident(of), ast::MemberProp::Ident(p)) = (&*m.obj, &m.prop) else { return };
             let to = if self.process && &*of.sym == "process" && &*p.sym == "stdin" {
                 INPUT
@@ -134,13 +142,24 @@ fn streams(m: &mut ast::Module, script: bool) {
             }
         }
     }
-    let mut parts = Parts { process: !declared_at_top(m).contains("process"), fs: HashSet::new(), found: HashSet::new() };
+    let mut parts = Parts { process: !declared_at_top(m).contains("process"), fs: HashSet::new(), path: HashSet::new(), found: HashSet::new() };
     let mut own = Vec::new();
     for i in &mut m.body {
         let ast::ModuleItem::ModuleDecl(ast::ModuleDecl::Import(i)) = i else { continue };
         let from = i.src.value.to_string_lossy().into_owned();
         match from.strip_prefix("node:").unwrap_or(&from) {
             "process" => parts.process |= i.specifiers.iter().any(|s| &*s.local().sym == "process"),
+            // `import { posix as path } from "node:path"`
+            "path" => {
+                let posix = |s: &ast::ImportSpecifier| matches!(s, ast::ImportSpecifier::Named(n) if &*n.imported.as_ref().map_or(n.local.sym.to_string(), |i| i.atom().to_string()) == "posix");
+                let (taken, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut i.specifiers).into_iter().partition(posix);
+                i.specifiers = rest;
+                parts.path.extend(i.specifiers.iter().filter(|s| !s.is_named()).map(|s| s.local().sym.to_string()));
+                for s in taken {
+                    let all = ast::ImportSpecifier::Namespace(ast::ImportStarAsSpecifier { span: i.span, local: s.local().clone() });
+                    own.push(ast::ModuleItem::ModuleDecl(ast::ModuleDecl::Import(ast::ImportDecl { specifiers: vec![all], ..i.clone() })));
+                }
+            }
             "fs" => {
                 let streams = |s: &ast::ImportSpecifier| match s {
                     ast::ImportSpecifier::Named(n) => FILES.contains(&&*n.imported.as_ref().map_or(n.local.sym.to_string(), |i| i.atom().to_string())),
@@ -605,7 +624,7 @@ impl Joiner<'_> {
         self.ids.insert((self.of, path.to_path_buf()), id);
         let uses_crypto = source.contains("crypto") && !name.starts_with("node:");
         let has_emitters = source.contains("events") && !name.starts_with("node:") && !super::untyped::is_javascript(name);
-        let has_streams = ["stdin", "ReadStream", "process.on", "process.emit"].iter().any(|n| source.contains(n)) && !name.starts_with("node:");
+        let has_streams = ["stdin", "ReadStream", "process.on", "process.emit", "posix"].iter().any(|n| source.contains(n)) && !name.starts_with("node:");
         let mut module = self.parse(name, source)?;
         let spaces = self.spaces.take();
         if uses_crypto {
