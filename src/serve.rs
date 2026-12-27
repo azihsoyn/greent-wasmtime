@@ -565,12 +565,20 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
     // Every connection and the handler hold a sender; `recv` returns `None`
     // once all are dropped.
     let (active, drained) = mpsc::channel(1);
+    // Idle workers wait for I/O themselves, which needs the ticker below;
+    // GREENT_SERVE_WORKER_IO=false leaves I/O to a thread of its own. macOS
+    // wakes a thread so cheaply that it gains nothing.
+    let worker_io = async_preemption
+        && std::env::var("GREENT_SERVE_WORKER_IO").map_or(cfg!(target_os = "linux"), |v| v != "false");
     let (runtime, spawner) = if greent_executor {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         let io = runtime.handle().clone();
         let exec = Executor::new(std::thread::available_parallelism()?.get(), None);
         if async_preemption {
             exec.preempt_for_wakes(PREEMPT_AFTER);
+            if worker_io {
+                exec.defer_wakes_when_alone();
+            }
             // Signals only workers running a task while others wait, and with
             // timeouts every worker running one now and then: the timeouts
             // are checked when the guest yields.
@@ -581,6 +589,8 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
                 loop {
                     std::thread::sleep(YIELD_EVERY);
                     ticks += 1;
+                    exec.io_tick();
+                    exec.tick();
                     match check_every {
                         Some(n) if ticks % n == 0 => exec.preempt_all(),
                         _ => exec.preempt_running(),
@@ -609,9 +619,15 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
     match &spawner {
         Spawner::Tokio => runtime.block_on(serve(addr, shutdown_addr, handler, spawner, connections, active, drained)),
         Spawner::Greent { exec, io } => {
-            // The current-thread runtime drives sockets and timers while it
+            // The current-thread runtime handles sockets and timers while it
             // blocks; the accept loop itself runs on this thread.
-            std::thread::Builder::new().name("greent-io".into()).spawn(move || runtime.block_on(std::future::pending::<()>()))?;
+            if worker_io {
+                exec.drive_io(Box::new(move |fut| runtime.block_on(fut)));
+            } else {
+                std::thread::Builder::new()
+                    .name("greent-io".into())
+                    .spawn(move || runtime.block_on(std::future::pending::<()>()))?;
+            }
             let _in_tokio = io.enter();
             exec.block_on(serve(addr, shutdown_addr, handler, spawner.clone(), connections, active, drained))
         }

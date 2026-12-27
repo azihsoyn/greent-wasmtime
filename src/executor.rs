@@ -213,6 +213,8 @@ struct Shared {
     /// Whether a task put in an empty runnext may skip waking a sleeper
     /// (`Executor::defer_wakes`), and whether one did since the last tick.
     lazy_wake: AtomicBool,
+    /// `defer_wakes_when_alone`.
+    lazy_alone: AtomicBool,
     deferred: AtomicBool,
     /// When each worker started the preempted task it polls, in ns since
     /// `epoch`; 0 while it polls another task or none.
@@ -221,6 +223,64 @@ struct Shared {
     /// thread outside the workers wakes stops it; `u64::MAX` for never.
     prompt_after: AtomicU64,
     epoch: Instant,
+    io: std::sync::OnceLock<Io>,
+}
+
+/// Runs a future on the calling thread and handles I/O while it is pending.
+pub type BlockOn = Box<dyn Fn(Pin<&mut dyn Future<Output = ()>>) + Send + Sync>;
+
+/// Who waits for I/O (`Executor::drive_io`): one idle worker, which then runs
+/// the task it woke itself, or the `greent-io` thread while workers are busy.
+struct Io {
+    block_on: BlockOn,
+    held: AtomicBool,
+    /// The worker that waits, plus 1; 0 for none.
+    worker: AtomicUsize,
+    /// Wakes the future the waiting thread blocks on.
+    waker: Mutex<Option<Waker>>,
+    /// The thread should take over / give up.
+    want: AtomicBool,
+    give_up: AtomicBool,
+    thread: std::sync::OnceLock<Thread>,
+    releases: AtomicU64,
+    seen: AtomicU64,
+    /// Turns after which the thread is called even with no other worker busy:
+    /// I/O was ready before the last worker waited for it.
+    late: AtomicUsize,
+}
+
+/// A wait that ends sooner had its I/O ready before.
+const LATE_IO: Duration = Duration::from_micros(3);
+const LATE_TURNS: usize = 64;
+
+impl Io {
+    fn wake(&self) {
+        let waker = self.waker.lock().unwrap().take();
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+
+    /// Handles I/O until `done`; `wake` has it checked again.
+    fn drive(&self, done: impl Fn() -> bool) {
+        let fut = std::pin::pin!(std::future::poll_fn(|cx| {
+            *self.waker.lock().unwrap() = Some(cx.waker().clone());
+            if done() { Poll::Ready(()) } else { Poll::Pending }
+        }));
+        (self.block_on)(fut);
+    }
+
+    fn release(&self) {
+        self.releases.fetch_add(1, Ordering::Relaxed);
+        self.held.store(false, Ordering::SeqCst);
+    }
+
+    fn call_thread(&self) {
+        self.want.store(true, Ordering::Release);
+        if let Some(t) = self.thread.get() {
+            t.unpark();
+        }
+    }
 }
 
 /// With more preempted tasks than this per worker waiting, a wake stops none.
@@ -231,6 +291,16 @@ const PREEMPTED_PER_WORKER: usize = 4;
 pub type GuestRelease = Box<dyn Fn(u32, u32) -> usize + Send + Sync>;
 
 impl Shared {
+    /// Whether this worker may defer a wake (`defer_wakes_when_alone`).
+    fn may_defer(&self, ctx: &WorkerCtx) -> bool {
+        if !self.lazy_alone.load(Ordering::Relaxed) {
+            return true;
+        }
+        let n = if self.idle.busy() <= 1 { ctx.alone.get().saturating_add(1) } else { 0 };
+        ctx.alone.set(n);
+        n >= ALONE_WAKES
+    }
+
     fn schedule_woken(self: &Arc<Self>, task: Arc<Task>) {
         let local = match current_ctx().filter(|ctx| Arc::ptr_eq(&ctx.exec, self)) {
             Some(ctx) => {
@@ -239,11 +309,18 @@ impl Shared {
                 if let Some(prev) = prev {
                     ctx.local.push(prev);
                 }
+                // Woken by the I/O this idle worker waits for: it runs the task.
+                if ctx.driving.get() && !had_prev && !ctx.got.get() {
+                    ctx.got.set(true);
+                    self.io.get().expect("the worker waits for I/O").wake();
+                    return;
+                }
                 // Only a wake that would happen is worth deferring: with every
                 // worker busy, or one spinning, the old path costs nothing.
                 if self.lazy_wake.load(Ordering::Relaxed)
                     && !had_prev
                     && !ctx.deferred_wake.get()
+                    && self.may_defer(ctx)
                     && self.idle.would_wake()
                 {
                     let eager = ctx.eager_wakes.get();
@@ -277,6 +354,12 @@ impl Shared {
         #[cfg(unix)]
         if alone {
             self.preempt_batch();
+        }
+        // The next idle worker waits for I/O itself.
+        if IO_THREAD.with(|t| t.get()) && self.idle.busy() <= 1 {
+            let io = self.io.get().expect("the I/O thread runs");
+            io.give_up.store(true, Ordering::Release);
+            io.wake();
         }
     }
 
@@ -334,6 +417,9 @@ struct WorkerCtx {
     id: usize,
     exec: Arc<Shared>,
     local: Worker<Arc<Task>>,
+    /// This worker waits for I/O, and has queued a task for itself since.
+    driving: Cell<bool>,
+    got: Cell<bool>,
     /// The task that asked (`yield_to_global`) to be requeued on the global queue.
     requeue_global: Cell<*const Task>,
     /// The task whose poll is on this worker's stack (it owns the resumer frame
@@ -349,6 +435,8 @@ struct WorkerCtx {
     handoffs: Cell<u32>,
     /// A task went to this worker's empty runnext without waking a sleeper.
     deferred_wake: Cell<bool>,
+    /// Wakes in a row with no other worker awake.
+    alone: Cell<u32>,
     deferred_at: Cell<Option<Instant>>,
     /// Wakes to send at once before deferring again: the last deferred task
     /// waited too long (`DEFER_LIMIT`) for the running one to park.
@@ -425,8 +513,13 @@ fn recycle_future(ctx: &WorkerCtx, fut: BoxFuture) {
 /// and keeps computing would otherwise run in series with it).
 const DEFER_LIMIT: Duration = Duration::from_micros(5);
 const EAGER_WAKES: u32 = 64;
+/// `defer_wakes_when_alone`: the wakes in a row with no other worker awake
+/// before one is deferred, and its `DEFER_LIMIT`.
+const ALONE_WAKES: u32 = 16;
+const ALONE_LIMIT: Duration = Duration::from_micros(100);
 
 thread_local! {
+    static IO_THREAD: Cell<bool> = const { Cell::new(false) };
     /// This worker's context; set once when the worker starts and never freed
     /// while the thread runs. A raw pointer: no RefCell/Rc work on hot paths.
     static CURRENT: Cell<*const WorkerCtx> = const { Cell::new(std::ptr::null()) };
@@ -820,10 +913,12 @@ impl Executor {
             gc_pauses: AtomicUsize::new(0),
             live_workers: AtomicUsize::new(0),
             lazy_wake: AtomicBool::new(false),
+            lazy_alone: AtomicBool::new(false),
             deferred: AtomicBool::new(false),
             batch_since: (0..workers).map(|_| AtomicU64::new(0)).collect(),
             prompt_after: AtomicU64::new(u64::MAX),
             epoch: Instant::now(),
+            io: std::sync::OnceLock::new(),
         });
         let waiting = Mutex::new(Some(Waiting { locals, compact_every, on_start }));
         Arc::new(Self { shared, started: AtomicBool::new(false), waiting })
@@ -874,11 +969,76 @@ impl Executor {
         self.shared.lazy_wake.store(true, Ordering::Relaxed);
     }
 
+    /// `defer_wakes`, but only once no other worker was awake for a while (one
+    /// connection to a server, say), and then for tasks that run longer.
+    pub fn defer_wakes_when_alone(&self) {
+        self.shared.lazy_alone.store(true, Ordering::Relaxed);
+        self.defer_wakes();
+    }
+
     /// Lets a task woken by a thread outside the workers (I/O) stop one that
     /// used up a time slice before and has now run for `after`, if no worker
     /// is free and few tasks wait, instead of waiting for `preempt_running`.
     pub fn preempt_for_wakes(&self, after: Duration) {
         self.shared.prompt_after.store(after.as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    /// Has idle workers wait for I/O through `block_on`, so the task it wakes
+    /// runs without waking another thread. The caller must call `io_tick`
+    /// periodically.
+    pub fn drive_io(&self, block_on: BlockOn) {
+        let set = self.shared.io.set(Io {
+            block_on,
+            held: AtomicBool::new(false),
+            worker: AtomicUsize::new(0),
+            waker: Mutex::new(None),
+            want: AtomicBool::new(true),
+            give_up: AtomicBool::new(false),
+            thread: std::sync::OnceLock::new(),
+            releases: AtomicU64::new(0),
+            seen: AtomicU64::new(0),
+            late: AtomicUsize::new(0),
+        });
+        assert!(set.is_ok(), "drive_io called once");
+        let exec = self.shared.clone();
+        let _ = self.shared.idle.on_wake.set(Box::new(move |id| {
+            let io = exec.io.get().expect("set above");
+            std::sync::atomic::fence(Ordering::SeqCst);
+            if io.worker.load(Ordering::SeqCst) == id + 1 {
+                io.wake();
+            }
+        }));
+        let exec = self.shared.clone();
+        let thread = std::thread::Builder::new().name("greent-io".into()).spawn(move || {
+            IO_THREAD.with(|t| t.set(true));
+            let io = exec.io.get().expect("set above");
+            loop {
+                while !io.want.swap(false, Ordering::Acquire) {
+                    std::thread::park();
+                }
+                if !io.held.swap(true, Ordering::SeqCst) {
+                    io.drive(|| io.give_up.swap(false, Ordering::Acquire));
+                    io.release();
+                    // A worker that went to sleep before the release did not
+                    // take over: either it sees the release, or this sees it.
+                    std::sync::atomic::fence(Ordering::SeqCst);
+                    if exec.idle.busy() == 0 && !io.held.load(Ordering::SeqCst) {
+                        io.want.store(true, Ordering::Release);
+                    }
+                }
+            }
+        });
+        let thread = thread.expect("spawn the I/O thread").thread().clone();
+        let _ = self.shared.io.get().expect("set above").thread.set(thread);
+    }
+
+    /// For a ticker: has the I/O thread wait if nobody has since the last tick.
+    pub fn io_tick(&self) {
+        let Some(io) = self.shared.io.get() else { return };
+        let n = io.releases.load(Ordering::Relaxed);
+        if io.seen.swap(n, Ordering::Relaxed) == n && !io.held.load(Ordering::Relaxed) {
+            io.call_thread();
+        }
     }
 
     /// For a ticker: wakes a sleeper if a wake was deferred since the last
@@ -1058,7 +1218,7 @@ fn run_task(ctx: &WorkerCtx, task: Arc<Task>) {
     release_chain(ctx);
     if ctx.deferred_wake.get()
         && let Some(at) = ctx.deferred_at.take()
-        && at.elapsed() > DEFER_LIMIT
+        && at.elapsed() > if ctx.exec.lazy_alone.load(Ordering::Relaxed) { ALONE_LIMIT } else { DEFER_LIMIT }
     {
         ctx.eager_wakes.set(EAGER_WAKES);
     }
@@ -1175,6 +1335,8 @@ fn worker_loop(id: usize, exec: Arc<Shared>, local: Worker<Arc<Task>>) {
         id,
         exec: exec.clone(),
         local,
+        driving: Cell::new(false),
+        got: Cell::new(false),
         requeue_global: Cell::new(std::ptr::null()),
         owner: Cell::new(std::ptr::null()),
         owner_cx: Cell::new(None),
@@ -1183,6 +1345,7 @@ fn worker_loop(id: usize, exec: Arc<Shared>, local: Worker<Arc<Task>>) {
         chain_ready: RefCell::new(std::collections::VecDeque::with_capacity(HANDOFF_LIMIT as usize)),
         handoffs: Cell::new(0),
         deferred_wake: Cell::new(false),
+        alone: Cell::new(0),
         deferred_at: Cell::new(None),
         eager_wakes: Cell::new(0),
         spare_tasks: RefCell::new(Vec::new()),
@@ -1191,7 +1354,7 @@ fn worker_loop(id: usize, exec: Arc<Shared>, local: Worker<Arc<Task>>) {
     CURRENT.with(|c| c.set(Rc::as_ptr(&ctx)));
     let mut tick: u32 = 0;
     let mut spinning = false;
-    let mut events = Counters(&exec.stats[id]);
+    let mut events = Counters(&exec.stats[id], &ctx);
     exec.live_workers.fetch_add(1, Ordering::SeqCst);
     loop {
         tick = tick.wrapping_add(1);
@@ -1211,7 +1374,7 @@ fn worker_loop(id: usize, exec: Arc<Shared>, local: Worker<Arc<Task>>) {
 }
 
 /// Counts a worker's sleeps and the wakes it sends.
-struct Counters<'a>(&'a WorkerStats);
+struct Counters<'a>(&'a WorkerStats, &'a WorkerCtx);
 
 impl idle::Events for Counters<'_> {
     fn parking(&mut self) {
@@ -1219,6 +1382,36 @@ impl idle::Events for Counters<'_> {
     }
     fn woke_one(&mut self) {
         inc(&self.0.wakes_sent);
+    }
+    fn wait(&mut self, woken: &crate::sync::AtomicBool) -> idle::Wait {
+        let ctx = self.1;
+        let Some(io) = ctx.exec.io.get() else { return idle::Wait::Park };
+        if io.held.swap(true, Ordering::SeqCst) {
+            return idle::Wait::Park;
+        }
+        ctx.got.set(false);
+        ctx.driving.set(true);
+        ctx.exec.idle.last.store(ctx.id + 1, Ordering::Relaxed);
+        io.worker.store(ctx.id + 1, Ordering::SeqCst);
+        // Pairs with the fence in `drive_io`'s `on_wake`.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        let begin = Instant::now();
+        io.drive(|| ctx.got.get() || woken.load(Ordering::Acquire));
+        let late = ctx.got.get() && begin.elapsed() < LATE_IO;
+        io.worker.store(0, Ordering::SeqCst);
+        ctx.exec.idle.last.store(0, Ordering::Relaxed);
+        ctx.driving.set(false);
+        io.release();
+        // Others run tasks too: more I/O is likely before this worker is back.
+        let me = usize::from(woken.load(Ordering::Relaxed));
+        let turns = if late { LATE_TURNS } else { io.late.load(Ordering::Relaxed) };
+        if turns > 0 {
+            io.late.store(turns - 1, Ordering::Relaxed);
+        }
+        if turns > 0 || ctx.exec.idle.busy() > me {
+            io.call_thread();
+        }
+        if ctx.got.get() { idle::Wait::Found } else { idle::Wait::Woken }
     }
 }
 
@@ -1239,5 +1432,58 @@ mod tests {
         assert_eq!(s.take_batch(960, 50), Some(2));
         assert_eq!(s.take_batch(960, 50), Some(1));
         assert_eq!(s.take_batch(960, 50), None);
+    }
+
+    /// Tasks that wait for I/O: one at a time (an idle worker takes over the
+    /// wait) and more than there are workers.
+    #[test]
+    fn idle_workers_wait_for_io() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let io = runtime.handle().clone();
+        let ex = Executor::new(3, None);
+        ex.defer_wakes_when_alone();
+        ex.drive_io(Box::new(move |fut| runtime.block_on(fut)));
+        let stop = Arc::new(AtomicBool::new(false));
+        let ticker = std::thread::spawn({
+            let (ex, stop) = (ex.clone(), stop.clone());
+            move || {
+                while !stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(1));
+                    ex.io_tick();
+                    ex.tick();
+                }
+            }
+        });
+        for pairs in [1, 2, 8] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            for _ in 0..pairs {
+                let (mut a, mut b) = {
+                    let _in_tokio = io.enter();
+                    tokio::net::UnixStream::pair().unwrap()
+                };
+                ex.spawn(async move {
+                    let mut x = [0];
+                    while b.read_exact(&mut x).await.is_ok() {
+                        b.write_all(&[x[0].wrapping_add(1)]).await.unwrap();
+                    }
+                });
+                let tx = tx.clone();
+                ex.spawn(async move {
+                    let mut x = [0];
+                    for _ in 0..2000 {
+                        a.write_all(&x).await.unwrap();
+                        a.read_exact(&mut x).await.unwrap();
+                    }
+                    tx.send(x[0]).unwrap();
+                });
+            }
+            for _ in 0..pairs {
+                let last = rx.recv_timeout(Duration::from_secs(60)).expect("a task was not woken");
+                assert_eq!(last, (2000 % 256) as u8);
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        ticker.join().unwrap();
     }
 }

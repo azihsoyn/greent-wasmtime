@@ -21,6 +21,21 @@ pub struct Idle {
     spinning: AtomicUsize,
     /// Set by `close`: workers that find no task end.
     closed: AtomicBool,
+    /// Called with the id of a worker that was just woken: it may wait in
+    /// `Events::wait` instead of being parked.
+    pub on_wake: std::sync::OnceLock<Box<dyn Fn(usize) + Send + Sync>>,
+    /// The worker in `Events::wait`, plus 1: woken only if no other sleeps.
+    pub last: AtomicUsize,
+}
+
+/// How `Events::wait` ended.
+pub enum Wait {
+    /// Nothing to wait for but a wake: park the thread.
+    Park,
+    /// The worker was woken, or the wait ended for no reason.
+    Woken,
+    /// The worker queued a task for itself meanwhile.
+    Found,
 }
 
 /// Callbacks for the executor's counters.
@@ -29,6 +44,10 @@ pub trait Events {
     fn parking(&mut self) {}
     /// This worker woke a sleeper.
     fn woke_one(&mut self) {}
+    /// Waits for `woken` in place of parking.
+    fn wait(&mut self, _woken: &AtomicBool) -> Wait {
+        Wait::Park
+    }
 }
 
 impl Idle {
@@ -39,6 +58,8 @@ impl Idle {
             idle_count: AtomicUsize::new(0),
             spinning: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
+            on_wake: std::sync::OnceLock::new(),
+            last: AtomicUsize::new(0),
         }
     }
 
@@ -71,6 +92,11 @@ impl Idle {
         self.spinning.load(Ordering::Relaxed) == 0 && self.idle_count.load(Ordering::Relaxed) != 0
     }
 
+    /// How many workers do not sleep.
+    pub fn busy(&self) -> usize {
+        self.sleepers.len() - self.idle_count.load(Ordering::Relaxed)
+    }
+
     /// Whether no worker is asleep or looking for work.
     pub fn all_busy(&self) -> bool {
         self.spinning.load(Ordering::Relaxed) == 0 && self.idle_count.load(Ordering::Relaxed) == 0
@@ -89,16 +115,24 @@ impl Idle {
         }
         let id = {
             let mut idle = self.idle.lock().unwrap();
-            let Some(id) = idle.pop() else {
+            let Some(mut id) = idle.pop() else {
                 self.spinning.fetch_sub(1, Ordering::AcqRel);
                 return false;
             };
+            if id + 1 == self.last.load(Ordering::Relaxed) {
+                if let Some(other) = idle.last_mut() {
+                    std::mem::swap(other, &mut id);
+                }
+            }
             self.idle_count.store(idle.len(), Ordering::Relaxed);
             id
         };
         let s = &self.sleepers[id];
         s.woken.store(true, Ordering::Release);
         s.thread.unpark();
+        if let Some(f) = self.on_wake.get() {
+            f(id);
+        }
         true
     }
 
@@ -189,10 +223,7 @@ impl Idle {
         // Work in another worker's queue is a spinner's to steal: one is
         // searching, and the last to stop wakes a sleeper if work is left.
         if self.spinning.load(Ordering::SeqCst) == 0 && has_work() {
-            let mut idle = self.idle.lock().unwrap();
-            if let Some(pos) = idle.iter().position(|&i| i == id) {
-                idle.swap_remove(pos);
-                self.idle_count.store(idle.len(), Ordering::Relaxed);
+            if self.unlist(id) {
                 return false;
             }
             // A waker already popped us; fall through to consume its wake.
@@ -200,8 +231,23 @@ impl Idle {
         events.parking();
         let me = &self.sleepers[id];
         while !me.woken.swap(false, Ordering::Acquire) {
-            me.thread.park();
+            match events.wait(&me.woken) {
+                Wait::Park => me.thread.park(),
+                Wait::Woken => {}
+                // Otherwise a waker popped us: consume its wake.
+                Wait::Found if self.unlist(id) => return false,
+                Wait::Found => {}
+            }
         }
+        true
+    }
+
+    /// Takes worker `id` off the list of sleepers; false if a waker did.
+    fn unlist(&self, id: usize) -> bool {
+        let mut idle = self.idle.lock().unwrap();
+        let Some(pos) = idle.iter().position(|&i| i == id) else { return false };
+        idle.swap_remove(pos);
+        self.idle_count.store(idle.len(), Ordering::Relaxed);
         true
     }
 }
